@@ -60,6 +60,7 @@ use super::dir::{
 use super::fat;
 use super::mount_opts::ExfatOpts;
 use super::volume::{ExfatVolume, FileId, Home, Place, Stream};
+use narf_lib::tcb_arena::TcbArc;
 
 /// One reassembled directory entry: the primary file entry plus
 /// the stream extension and the decoded UTF-16 name.
@@ -130,7 +131,7 @@ impl ExfatNodeState {
 /// or a file/directory reached via lookup.
 #[derive(Debug)]
 pub struct ExfatNode<B: BlockDevice> {
-    pub volume: Arc<ExfatVolume<B>>,
+    pub volume: TcbArc<ExfatVolume<B>>,
     /// What [`FileId::node`] has.
     pub state: Arc<IrqSafeSpinLock<ExfatNodeState>>,
     /// What every node of the file shares: where its entry is, its size and
@@ -178,7 +179,7 @@ fn now_ns() -> u64 {
 /// Put `times` into the entry at `home`, if there still is one. The caller
 /// holds the volume's write lock.
 pub(crate) async fn write_times_locked<B: BlockDevice + 'static>(
-    volume: Arc<ExfatVolume<B>>,
+    volume: TcbArc<ExfatVolume<B>>,
     home: Home,
     times: ExfatTimes,
 ) -> Result<(), FsError> {
@@ -199,7 +200,7 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
     /// Construct the root node from the volume's
     /// `first_cluster_of_root_directory`. The root has no
     /// containing dirent, so its size/attributes are synthetic.
-    pub fn new_root(volume: Arc<ExfatVolume<B>>, first_cluster: u32) -> Self {
+    pub fn new_root(volume: TcbArc<ExfatVolume<B>>, first_cluster: u32) -> Self {
         let file_id = Arc::clone(&volume.root_id);
         Self {
             volume,
@@ -2124,7 +2125,7 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
     /// when it is renamed; its inode number moves with its entry.
     fn dcache_identity(&self) -> (usize, u64, u64) {
         (
-            Arc::as_ptr(&self.volume) as *const () as usize,
+            TcbArc::as_ptr(&self.volume) as *const () as usize,
             0,
             self.ancestors
                 .last()
@@ -2302,7 +2303,7 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
                 .as_any()
                 .and_then(|any| any.downcast_ref::<ExfatNode<B>>())
                 .ok_or(FsError::CrossDevice)?;
-            if !Arc::ptr_eq(&self.volume, &dest.volume) {
+            if !TcbArc::ptr_eq(&self.volume, &dest.volume) {
                 return Err(FsError::CrossDevice);
             }
             let _old_mutation = self.names_change(&[old_name]);

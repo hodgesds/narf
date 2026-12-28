@@ -13,6 +13,7 @@ use crate::amdgpu_cs::Submitter;
 use core::future::Future;
 use core::pin::Pin;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 const fn cmd(nr: u32) -> u32 {
     0xc000_0000 | (0x64 << 8) | nr
@@ -121,7 +122,7 @@ impl Submitter for Instant {
         _vm: &'a crate::amdgpu_vm::VmState,
         _submission: &'a crate::amdgpu_cs::Submission,
         _health: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-        _deps: &'a [alloc::sync::Arc<dyn narf_filesystem::DrmFence>],
+        _deps: &'a [narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<alloc::boxed::Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         alloc::boxed::Box::pin(async { Ok(1 << 32 | 7) })
     }
@@ -386,7 +387,7 @@ fn rdna2_visible_vram_eviction_roundtrip_and_pins() -> TestResult {
             _: &'a crate::amdgpu_vm::VmState,
             _: &'a crate::amdgpu_cs::Submission,
             _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-            _: &'a [Arc<dyn narf_filesystem::DrmFence>],
+            _: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
         ) -> Pin<alloc::boxed::Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
             alloc::boxed::Box::pin(async { Err(FsError::Unsupported) })
         }
@@ -757,7 +758,7 @@ fn rdna2_hidden_readback_preserves_vm_and_rolls_back_failure() -> TestResult {
             _: u64,
             _: u64,
             _: Arc<dyn Send + Sync>,
-        ) -> Result<Arc<dyn narf_filesystem::DrmFence>, FsError> {
+        ) -> Result<TcbArc<dyn narf_filesystem::DrmFence>, FsError> {
             Ok(Arc::new(Done))
         }
     }
@@ -900,7 +901,7 @@ fn rdna2_hidden_readback_preserves_vm_and_rolls_back_failure() -> TestResult {
         }
     }
     let moving = Arc::new(Moving(core::sync::atomic::AtomicBool::new(false)));
-    let fence: Arc<dyn narf_filesystem::DrmFence> = moving.clone();
+    let fence: TcbArc<dyn narf_filesystem::DrmFence> = moving.clone();
     object.dma_buf().resv.add_fence(
         fence.clone(),
         narf_filesystem::dma_buf::DmaResvUsage::Kernel,

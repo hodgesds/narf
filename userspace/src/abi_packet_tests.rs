@@ -2138,7 +2138,7 @@ fn smoke_abi_packet_bond_ioctls() -> TestResult {
             "SIOCBONDENSLAVE",
         )?;
         narf_net::iface::register(FIXED, [0x02, 0, 0, 0, 0xb1, 0x02], capture_send);
-        narf_net::iface::set_device_control(FIXED, alloc::sync::Arc::new(FixedAddress));
+        narf_net::iface::set_device_control(FIXED, narf_lib::tcb_arena::TcbArc::new(FixedAddress));
         expect(
             request(SIOCBONDENSLAVE, BOND, FIXED.as_bytes()) == Some(EADDRNOTAVAIL),
             "a slave that refuses the bond's address: its driver's errno",
@@ -2781,7 +2781,7 @@ fn smoke_abi_netlink_tc_taprio_cbs_etf_and_ethtool_mm() -> TestResult {
     }
     with_setup(|| {
         let ifindex = nic(true)?;
-        let ctrl = alloc::sync::Arc::new(TsnNic::new());
+        let ctrl = narf_lib::tcb_arena::TcbArc::new(TsnNic::new());
         narf_net::iface::set_device_control(NIC, ctrl.clone());
 
         // 1. NETLINK_ROUTE (0): configure taprio, cbs (queue 0), and etf (queue 1).
@@ -3092,7 +3092,7 @@ fn smoke_abi_af_xdp_user_umem_and_mmap_rings() -> TestResult {
         crate::handlers::install_address_space_lookup(lookup_xdp_as);
         let res = (|| {
             let ifindex = nic(true)?;
-            let xsk_nic = alloc::sync::Arc::new(XskTestNic::new());
+            let xsk_nic = narf_lib::tcb_arena::TcbArc::new(XskTestNic::new());
             narf_net::iface::set_device_control(NIC, xsk_nic.clone());
 
             // Open standard Linux AF_XDP (44), SOCK_RAW (3), protocol 0.

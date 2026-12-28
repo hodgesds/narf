@@ -32,6 +32,7 @@ use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::adapter::{Adapter, Gate, Host, Pass, MEMBER};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Period of the monitor, which is also Linux's for looking after the state
 /// of the controller (`MPT_POLLING_INTERVAL`).
@@ -155,7 +156,7 @@ pub(crate) struct Units {
     settled: AtomicBool,
     disks: IrqSafeSpinLock<Vec<Published>>,
     /// Units that are no disks, by target.
-    others: IrqSafeSpinLock<Vec<(u32, Arc<ScsiDevice>)>>,
+    others: IrqSafeSpinLock<Vec<(u32, TcbArc<ScsiDevice>)>>,
 }
 
 impl Units {

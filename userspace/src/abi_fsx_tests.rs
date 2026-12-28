@@ -5750,7 +5750,7 @@ fn smoke_abi_fsx_fs_path_dual_write() -> TestResult {
         if root.mount_id != mount_root.mount_id {
             return Err("the root pin names a different mount than the mount root");
         }
-        if !alloc::sync::Arc::ptr_eq(&root.dentry, &mount_root.dentry) {
+        if !narf_lib::tcb_arena::TcbArc::ptr_eq(&root.dentry, &mount_root.dentry) {
             return Err("the root pin is not the mount root dentry");
         }
         if narf_filesystem::Dentry::d_path(&root.dentry, &mount_root.dentry).as_deref() != Some("/")
@@ -5775,9 +5775,9 @@ fn smoke_abi_fsx_fs_path_dual_write() -> TestResult {
             crate::handlers::pwd_pin(CHILD).ok_or("an fs_struct copy installed no pwd pin")?;
         let child_root =
             crate::handlers::root_pin(CHILD).ok_or("an fs_struct copy installed no root pin")?;
-        let copied = alloc::sync::Arc::ptr_eq(&child_pwd.dentry, &sub.dentry)
+        let copied = narf_lib::tcb_arena::TcbArc::ptr_eq(&child_pwd.dentry, &sub.dentry)
             && child_pwd.mount_id == sub.mount_id
-            && alloc::sync::Arc::ptr_eq(&child_root.dentry, &root.dentry)
+            && narf_lib::tcb_arena::TcbArc::ptr_eq(&child_root.dentry, &root.dentry)
             && child_root.mount_id == root.mount_id;
         crate::handlers::__test_fs_release(CHILD);
         if !copied {

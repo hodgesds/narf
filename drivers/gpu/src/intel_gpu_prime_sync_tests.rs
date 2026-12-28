@@ -14,11 +14,12 @@ use core::{
 use narf_filesystem::{dma_buf::*, DrmFence, InstallFdError, IoctlContext};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_arena::TcbArc;
 
 struct Cpu {
     bytes: SharedRegistryLock<[u8; 32]>,
-    input: SharedRegistryLock<Option<Vec<Arc<dyn DrmFence>>>>,
-    exported: SharedRegistryLock<Vec<Arc<dyn DrmFence>>>,
+    input: SharedRegistryLock<Option<Vec<TcbArc<dyn DrmFence>>>>,
+    exported: SharedRegistryLock<Vec<TcbArc<dyn DrmFence>>>,
     lookups: AtomicUsize,
     parks: AtomicUsize,
     fault: AtomicBool,
@@ -69,7 +70,7 @@ impl IoctlContext for Cpu {
     fn nonblocking(&self) -> bool {
         false
     }
-    fn sync_file_fences(&self, fd: i32) -> Option<Vec<Arc<dyn DrmFence>>> {
+    fn sync_file_fences(&self, fd: i32) -> Option<Vec<TcbArc<dyn DrmFence>>> {
         assert!(RESERVATIONS.try_lock().is_some());
         self.lookups.fetch_add(1, Ordering::Relaxed);
         if fd == 7 {
@@ -80,7 +81,7 @@ impl IoctlContext for Cpu {
     }
     fn install_sync_file(
         &self,
-        fences: Vec<Arc<dyn DrmFence>>,
+        fences: Vec<TcbArc<dyn DrmFence>>,
         report: &mut dyn FnMut(i32) -> Result<(), FsError>,
     ) -> Result<i32, InstallFdError> {
         report(9).map_err(InstallFdError::Report)?;
@@ -231,7 +232,7 @@ fn smoke_intel_prime_import_shared_aliases_cpu_direction_and_sync_file_export() 
         run(alias.ioctl_user(DMA_BUF_IOCTL_EXPORT_SYNC_FILE, 0, &cpu)),
         Ok(0)
     );
-    let exact: Arc<dyn DrmFence> = reader.clone();
+    let exact: TcbArc<dyn DrmFence> = reader.clone();
     assert!(Arc::ptr_eq(&cpu.exported.lock()[0], &exact));
     let writer = Foreign::new(&object, 92, 1);
     *cpu.input.lock() = Some(vec![writer.clone()]);
@@ -381,7 +382,7 @@ fn smoke_intel_prime_mapping_and_shared_fences_outlive_handles_and_descriptors()
     let mapping = file.mmap_backing(0, PAGE as usize).unwrap();
     let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
     let foreign = Foreign::new(&object, 95, 1);
-    let raw: Arc<dyn DrmFence> = foreign.clone();
+    let raw: TcbArc<dyn DrmFence> = foreign.clone();
     let cpu = Cpu::new();
     *cpu.input.lock() = Some(vec![raw]);
     cpu.request(2, 7);

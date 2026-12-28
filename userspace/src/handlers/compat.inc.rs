@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Per-task cwd state ────────────────────────────────────────────
 //
@@ -93,8 +94,8 @@ static CWD_TABLE: TaskMapTable<alloc::string::String> =
 /// unmounts.
 #[derive(Clone, Default)]
 struct FsMounts {
-    root: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
-    pwd: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+    root: Option<narf_lib::tcb_arena::TcbArc<narf_filesystem::SuperActive>>,
+    pwd: Option<narf_lib::tcb_arena::TcbArc<narf_filesystem::SuperActive>>,
 }
 
 static FS_MOUNTS_TABLE: TaskMapTable<FsMounts> = [const { TaskMapShard::new() }; TASK_MAP_SHARDS];
@@ -115,11 +116,11 @@ static FS_MOUNTS_TABLE: TaskMapTable<FsMounts> = [const { TaskMapShard::new() };
 #[derive(Clone, Debug)]
 pub struct FsPath {
     /// The directory itself.
-    pub dentry: alloc::sync::Arc<narf_filesystem::Dentry>,
+    pub dentry: narf_lib::tcb_arena::TcbArc<narf_filesystem::Dentry>,
     /// Which attachment the dentry belongs to.
     pub mount_id: u64,
     /// The superblock pin — `None` is the initial root, which nothing unmounts.
-    pub active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+    pub active: Option<narf_lib::tcb_arena::TcbArc<narf_filesystem::SuperActive>>,
 }
 
 /// One fs_struct's two pins, keyed by [`fs_key`] exactly as the three
@@ -148,7 +149,7 @@ fn task_map_take<V>(table: &TaskMapTable<V>, task: u64) -> Option<V> {
 fn set_fs_mount_key(
     key: u64,
     root: bool,
-    active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+    active: Option<narf_lib::tcb_arena::TcbArc<narf_filesystem::SuperActive>>,
 ) {
     let previous = {
         let mut shard = FS_MOUNTS_TABLE[task_map_shard(key)].map.lock();
@@ -171,7 +172,7 @@ fn set_fs_mount_key(
 pub(crate) fn mount_active_at(
     task: u64,
     path: &str,
-) -> Option<alloc::sync::Arc<narf_filesystem::SuperActive>> {
+) -> Option<narf_lib::tcb_arena::TcbArc<narf_filesystem::SuperActive>> {
     mount_reference_at(task, path).map(|(_, _, active)| active)
 }
 
@@ -181,7 +182,7 @@ pub(crate) fn mount_active_at(
 pub(crate) fn mount_reference_at(
     task: u64,
     path: &str,
-) -> Option<(u64, bool, alloc::sync::Arc<narf_filesystem::SuperActive>)> {
+) -> Option<(u64, bool, narf_lib::tcb_arena::TcbArc<narf_filesystem::SuperActive>)> {
     if task == current_task_id() {
         if let Some(place) = checked_path::place_of(path) {
             return Some(place.mount_reference());
@@ -218,8 +219,8 @@ pub(crate) fn accessed_at(ops: &dyn narf_filesystem::FileOps, path: &str) {
 pub(crate) fn set_fs_pwd(
     task: u64,
     user_abs: alloc::string::String,
-    active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
-    pin: Option<(alloc::sync::Arc<narf_filesystem::Dentry>, u64)>,
+    active: Option<narf_lib::tcb_arena::TcbArc<narf_filesystem::SuperActive>>,
+    pin: Option<(narf_lib::tcb_arena::TcbArc<narf_filesystem::Dentry>, u64)>,
 ) {
     let key = fs_key(task);
     task_map_set(&CWD_TABLE, key, user_abs);
@@ -643,8 +644,8 @@ pub(crate) fn set_cwd(task: u64, path: &str) {
 /// unchanged — `chroot_fs_refs` moving a cwd at the old root onto the new one.
 pub(crate) fn set_fs_pwd_mount(
     task: u64,
-    active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
-    pin: Option<(alloc::sync::Arc<narf_filesystem::Dentry>, u64)>,
+    active: Option<narf_lib::tcb_arena::TcbArc<narf_filesystem::SuperActive>>,
+    pin: Option<(narf_lib::tcb_arena::TcbArc<narf_filesystem::Dentry>, u64)>,
 ) {
     let key = fs_key(task);
     set_fs_mount_key(key, false, active.clone());
@@ -863,7 +864,7 @@ pub(crate) fn task_chrooted(task: u64) -> bool {
     };
     // Where nothing is mounted at the root of the namespace, nobody has it.
     namespace_root_path(task)
-        .is_none_or(|top| root.mount_id != top.mount_id || !Arc::ptr_eq(&root.dentry, &top.dentry))
+        .is_none_or(|top| root.mount_id != top.mount_id || !TcbArc::ptr_eq(&root.dentry, &top.dentry))
 }
 
 /// [`normalize_abs`] of the host path `host`. No `..` leads out of the root of
@@ -1192,7 +1193,7 @@ pub(crate) struct PinnedResolved {
     pub mount: narf_filesystem::MountLink,
     /// Directory dentry reached: the target itself for a directory, the
     /// parent for a leaf / magic / exe link.
-    pub dir: alloc::sync::Arc<narf_filesystem::Dentry>,
+    pub dir: narf_lib::tcb_arena::TcbArc<narf_filesystem::Dentry>,
     /// Classification of the final component when the walk finished it.
     pub target: Option<narf_filesystem::PinnedTarget>,
     /// Components the walk did not consume (empty when fully resolved).
@@ -1206,7 +1207,7 @@ pub(crate) struct PinnedResolved {
 impl PinnedResolved {
     /// The target directory dentry when the walk fully resolved to one
     /// — the dentry a `chdir` / `chroot` installs as the new pin.
-    pub(crate) fn target_dentry(&self) -> Option<alloc::sync::Arc<narf_filesystem::Dentry>> {
+    pub(crate) fn target_dentry(&self) -> Option<narf_lib::tcb_arena::TcbArc<narf_filesystem::Dentry>> {
         match self.target {
             Some(narf_filesystem::PinnedTarget::Directory) => Some(self.dir.clone()),
             _ => None,
@@ -2037,7 +2038,7 @@ const SYMLOOP_MAX: usize = 40;
 /// a component "crosses a mount", which the single-fs fast walk cannot see.
 fn current_single_mount_root(
     path: &str,
-) -> Option<(alloc::sync::Arc<narf_filesystem::Dentry>, &str, u64)> {
+) -> Option<(narf_lib::tcb_arena::TcbArc<narf_filesystem::Dentry>, &str, u64)> {
     let (root, rel_start, mount_id) = if let Some(namespace) = current_mount_namespace() {
         namespace.resolve_absolute_single_mount_with_root(path, |_fs, root, rel, mount_id| {
             (root, path.len() - rel.len(), mount_id)
@@ -3039,8 +3040,8 @@ pub(crate) fn resolve_dir_absolute(
 /// alone. Refs #3177.
 fn resolve_dir_dentry_absolute(
     path: &str,
-) -> Option<(alloc::sync::Arc<narf_filesystem::Dentry>, u64)> {
-    fn walk(path: &str) -> Option<(alloc::sync::Arc<narf_filesystem::Dentry>, u64)> {
+) -> Option<(narf_lib::tcb_arena::TcbArc<narf_filesystem::Dentry>, u64)> {
+    fn walk(path: &str) -> Option<(narf_lib::tcb_arena::TcbArc<narf_filesystem::Dentry>, u64)> {
         current_resolve_absolute_with_root_identity(path, |fs, root, rel, (mount_id, _)| {
             if rel.is_empty() && fs.root_file().is_some() {
                 return None;
@@ -3692,7 +3693,7 @@ pub(crate) fn looked_up_object(
     follow: bool,
 ) -> Option<(
     alloc::sync::Arc<dyn narf_filesystem::FileOps>,
-    alloc::sync::Arc<narf_filesystem::SuperActive>,
+    narf_lib::tcb_arena::TcbArc<narf_filesystem::SuperActive>,
 )> {
     if let Some((file, opened)) = checked_path::open_file_at(&found.path) {
         return Some((file, opened.mount_reference()?));
@@ -7420,7 +7421,7 @@ pub(crate) fn current_resolve_absolute<R, F>(path: &str, resolve: F) -> Option<R
 where
     F: FnOnce(
         &dyn narf_filesystem::FsInstance,
-        alloc::sync::Arc<narf_filesystem::Dentry>,
+        narf_lib::tcb_arena::TcbArc<narf_filesystem::Dentry>,
         &str,
     ) -> R,
 {
@@ -7440,7 +7441,7 @@ fn current_resolve_walked_with_root_identity<R, F>(path: &str, resolve: F) -> Op
 where
     F: FnOnce(
         &dyn narf_filesystem::FsInstance,
-        alloc::sync::Arc<narf_filesystem::Dentry>,
+        narf_lib::tcb_arena::TcbArc<narf_filesystem::Dentry>,
         &str,
         (u64, bool),
     ) -> R,
@@ -7458,7 +7459,7 @@ pub(crate) fn current_resolve_absolute_with_root_identity<R, F>(path: &str, reso
 where
     F: FnOnce(
         &dyn narf_filesystem::FsInstance,
-        alloc::sync::Arc<narf_filesystem::Dentry>,
+        narf_lib::tcb_arena::TcbArc<narf_filesystem::Dentry>,
         &str,
         (u64, bool),
     ) -> R,
@@ -7495,7 +7496,7 @@ where
 
 pub(crate) fn current_fs_arc_at(
     path: &str,
-) -> Option<alloc::sync::Arc<dyn narf_filesystem::FsInstance>> {
+) -> Option<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>> {
     if let Some(place) = checked_path::place_of(path) {
         return Some(place.mount_fs());
     }
@@ -7688,7 +7689,7 @@ fn current_path_is_mount_root(path: &str) -> bool {
 pub(crate) fn current_mount_arc(
     authority: &narf_capabilities::Cap<narf_filesystem::MountPoint, narf_capabilities::Grant>,
     path: &str,
-    fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance>,
+    fs: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>,
 ) -> Result<
     narf_capabilities::Cap<narf_filesystem::MountPoint, narf_capabilities::Write>,
     narf_filesystem::FsError,
@@ -7700,7 +7701,7 @@ pub(crate) fn current_mount_arc(
 pub(crate) fn current_mount_arc_with_flags(
     authority: &narf_capabilities::Cap<narf_filesystem::MountPoint, narf_capabilities::Grant>,
     path: &str,
-    fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance>,
+    fs: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>,
     flags: u64,
 ) -> Result<
     narf_capabilities::Cap<narf_filesystem::MountPoint, narf_capabilities::Write>,
@@ -7715,7 +7716,7 @@ pub(crate) fn current_mount_arc_with_flags(
 pub(crate) fn current_mount_arc_with_source(
     authority: &narf_capabilities::Cap<narf_filesystem::MountPoint, narf_capabilities::Grant>,
     path: &str,
-    fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance>,
+    fs: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>,
     flags: u64,
     devname: Option<&str>,
 ) -> Result<
@@ -8638,7 +8639,7 @@ fn root_dir_key_prefix(key: u64) -> Option<alloc::string::String> {
 fn set_root_dir(
     task: u64,
     root: alloc::string::String,
-    pin: Option<(alloc::sync::Arc<narf_filesystem::Dentry>, u64)>,
+    pin: Option<(narf_lib::tcb_arena::TcbArc<narf_filesystem::Dentry>, u64)>,
 ) {
     let active = mount_active_at(task, &normalize_abs(&root));
     set_fs_root(task, root, active, pin);
@@ -8709,8 +8710,8 @@ pub(crate) fn chroot_fs_refs(
     old_root: &str,
     new_root: &str,
     put_old: &str,
-    active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
-    new_root_pin: Option<(alloc::sync::Arc<narf_filesystem::Dentry>, u64)>,
+    active: Option<narf_lib::tcb_arena::TcbArc<narf_filesystem::SuperActive>>,
+    new_root_pin: Option<(narf_lib::tcb_arena::TcbArc<narf_filesystem::Dentry>, u64)>,
 ) {
     let ns = mount_namespace_of(task);
     let caller = fs_key(task);
@@ -8799,8 +8800,8 @@ pub(crate) fn chroot_fs_refs(
 pub(crate) fn set_fs_root(
     task: u64,
     root: alloc::string::String,
-    active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
-    pin: Option<(alloc::sync::Arc<narf_filesystem::Dentry>, u64)>,
+    active: Option<narf_lib::tcb_arena::TcbArc<narf_filesystem::SuperActive>>,
+    pin: Option<(narf_lib::tcb_arena::TcbArc<narf_filesystem::Dentry>, u64)>,
 ) {
     let key = fs_key(task);
     set_root_dir_key(key, root);
@@ -11914,7 +11915,7 @@ fn opened_executable(
     ops: Arc<dyn narf_filesystem::FileOps>,
     path: &str,
     mount: Option<(u64, bool)>,
-    active: Option<Arc<narf_filesystem::SuperActive>>,
+    active: Option<TcbArc<narf_filesystem::SuperActive>>,
     run: Option<Arc<narf_filesystem::write_count::WriteCount>>,
 ) -> crate::proc_identity::ExecutableFile {
     use crate::fd::names;

@@ -9,6 +9,7 @@ use super::JobFence;
 use alloc::sync::Arc;
 use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 type Ip = (u32, u32, u32);
 /// Completed history retained per logical entity; pending fences are never
@@ -20,7 +21,7 @@ struct Entity {
     card: u32,
     context: u32,
     ip: Ip,
-    jobs: narf_lib::tcb_arena::TcbVec<Arc<JobFence>>,
+    jobs: narf_lib::tcb_arena::TcbVec<TcbArc<JobFence>>,
     recycled: narf_lib::tcb_arena::TcbVec<(u64, u64)>,
 }
 #[derive(Debug)]
@@ -44,7 +45,7 @@ impl History {
         // Dropping the final reference may destroy an old backend owner.
         drop(removed);
     }
-    pub fn record(&self, context: u32, ip: Ip, job: Arc<JobFence>) {
+    pub fn record(&self, context: u32, ip: Ip, job: TcbArc<JobFence>) {
         let old = self
             .0
             .lock()
@@ -83,7 +84,7 @@ impl History {
                 Some((_, last)) => *last = prune.seq,
                 None => e.recycled.push((prune.seq, prune.seq)),
             }
-            e.jobs.retain(|f| !Arc::ptr_eq(f, prune));
+            e.jobs.retain(|f| !TcbArc::ptr_eq(f, prune));
         }
         let position = e
             .jobs
@@ -108,7 +109,7 @@ impl History {
         context: u32,
         ip: Ip,
         ticket: u64,
-    ) -> Option<Result<Option<Arc<JobFence>>, FsError>> {
+    ) -> Option<Result<Option<TcbArc<JobFence>>, FsError>> {
         let all = self.0.lock();
         let e = all
             .iter()

@@ -18,6 +18,7 @@ use narf_arch::x86_64::mce_core::{self as mce, BankError};
 use super::{get_or_create_child, get_root, kobject_add_fallible_attr, kstrtobool, Kobject};
 use crate::fsopts::{kstrtoint, kstrtou64};
 use crate::FsError;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `bank<N>` for every possible bank: the kobject API takes `&'static str`
 /// names.
@@ -80,7 +81,7 @@ where
     super::kobject_add_writable_attr(dev, name, show, store);
 }
 
-fn populate_device(dev: &Arc<Kobject>, cpu: usize) {
+fn populate_device(dev: &TcbArc<Kobject>, cpu: usize) {
     add_rw(
         dev,
         "check_interval",
@@ -162,7 +163,7 @@ pub(super) fn populate() {
     }
 }
 
-fn machinecheck_dev(cpu: usize) -> Option<Arc<Kobject>> {
+fn machinecheck_dev(cpu: usize) -> Option<TcbArc<Kobject>> {
     get_root()
         .get_child("devices")?
         .get_child("system")?

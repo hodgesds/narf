@@ -13,6 +13,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 #[cfg(feature = "kernel")]
 use async_trait::async_trait;
+use narf_lib::tcb_arena::TcbArc;
 #[cfg(feature = "kernel")]
 use narf_net::Interface;
 
@@ -652,7 +653,7 @@ pub trait WirelessNetIface: Interface {
         _name: &str,
         _iftype: u32,
         _mac: Option<[u8; 6]>,
-    ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+    ) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
         Err(WirelessError::NotSupported)
     }
 
@@ -687,7 +688,7 @@ pub trait WirelessNetIface: Interface {
         _name: &str,
         _iftype: u32,
         _mac: Option<[u8; 6]>,
-    ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+    ) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
         Err(WirelessError::NotSupported)
     }
     /// Native teardown must be retained beyond cancellation of this borrowed

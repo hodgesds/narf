@@ -21,6 +21,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::class::ExtconDevice;
 use crate::typec::{TypecConnector, TypecMux};
+use narf_lib::tcb_arena::TcbArc;
 
 /// All registered Type-C connector instances.
 ///
@@ -108,7 +109,7 @@ pub fn typec_register(conn: Arc<TypecConnector>) {
 /// holds the port in its `typec/` directory.
 pub fn typec_register_with_parent(
     conn: Arc<TypecConnector>,
-    parent: Option<Arc<narf_filesystem::sysfs::Kobject>>,
+    parent: Option<TcbArc<narf_filesystem::sysfs::Kobject>>,
 ) {
     {
         let mut registry = TYPEC_REGISTRY.lock();

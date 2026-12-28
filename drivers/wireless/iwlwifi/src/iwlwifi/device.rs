@@ -9,12 +9,7 @@
 use super::connection::{Beacon, Connection};
 use super::progress::{PendingTx, Transmit, Work};
 use super::{runtime::Hardware, scan_api, station_api};
-use alloc::{
-    boxed::Box,
-    collections::VecDeque,
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     future::{poll_fn, Future},
     pin::Pin,
@@ -23,6 +18,7 @@ use core::{
 };
 use narf_ipc::{Consumer, Producer};
 use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use narf_wireless::{
@@ -33,7 +29,7 @@ use narf_wireless::{
 pub struct Device {
     #[cfg(any(test, feature = "kernel-test"))]
     test_name: Option<&'static str>,
-    me: Weak<Self>,
+    me: TcbWeak<Self>,
     radio_control: Arc<narf_wireless::ap_control::ExclusiveControl>,
     scan_generation: Arc<super::scheduled_epoch::Epoch>,
     mode: AtomicU32,
@@ -333,7 +329,7 @@ impl Device {
         mut hardware: Box<Hardware>,
         parsed: &super::ParsedUcode<'_>,
         firmware: &[u8],
-    ) -> Result<Arc<Self>, &'static str> {
+    ) -> Result<TcbArc<Self>, &'static str> {
         hardware.prepare_station_profile(parsed)?;
         Self::validate_station_profile(&hardware)?;
         let mac = hardware.start(parsed).await?;
@@ -355,7 +351,7 @@ impl Device {
                 hardware.version(3, 0xfc).map(|version| version.1),
                 None | Some(1 | 99)
             );
-        Ok(Arc::new_cyclic(|me| Self {
+        Ok(TcbArc::new_cyclic(|me| Self {
             #[cfg(any(test, feature = "kernel-test"))]
             test_name: None,
             me: me.clone(),
@@ -502,14 +498,14 @@ impl Device {
         Ok(())
     }
 
-    pub fn start_pumps(self: &Arc<Self>) -> Result<(), &'static str> {
+    pub fn start_pumps(self: &TcbArc<Self>) -> Result<(), &'static str> {
         let authority =
             narf_net::trusted_net_authority().and_then(|authority| authority.derive().ok());
         self.start_pumps_with_authority(authority.as_ref())
     }
 
     fn start_pumps_with_authority(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         authority: Option<&narf_capabilities::Cap<narf_net::NetIface, narf_capabilities::Grant>>,
     ) -> Result<(), &'static str> {
         self.publish_with_registration(authority, |authority, interface| {
@@ -520,7 +516,7 @@ impl Device {
     }
 
     fn publish_with_registration(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         authority: Option<&narf_capabilities::Cap<narf_net::NetIface, narf_capabilities::Grant>>,
         register: impl FnOnce(
             &narf_capabilities::Cap<narf_net::NetIface, narf_capabilities::Grant>,
@@ -589,7 +585,7 @@ impl Device {
             "iwlwifi-mld",
             TcbArc::new(SystemPm(self.clone())),
         );
-        super::ptp::register(&(self.clone() as Arc<dyn super::ptp::Gp2>));
+        super::ptp::register(&(self.clone() as TcbArc<dyn super::ptp::Gp2>));
         let device = self.clone();
         let pump = async move {
             device.pump().await;
@@ -736,7 +732,7 @@ impl Device {
         ACTIVE
             .lock()
             .as_ref()
-            .is_some_and(|d| core::ptr::eq(Arc::as_ptr(d), self))
+            .is_some_and(|d| core::ptr::eq(TcbArc::as_ptr(d), self))
     }
     fn policy_current(&self) -> Result<(), &'static str> {
         match self.policy_fence.lock().as_ref() {
@@ -783,7 +779,7 @@ impl Device {
         }
         self.closing.store(false, Ordering::Release);
     }
-    fn start_repair(self: &Arc<Self>, state: &mut State) {
+    fn start_repair(self: &TcbArc<Self>, state: &mut State) {
         state.mlme = None;
         self.ftm_restart();
         self.time_sync_lost();
@@ -819,7 +815,7 @@ impl Device {
 
     /// Runtime thermal commands (cooling-state cTDP, host TX backoff) on
     /// the ordered control slot (thermal.rs).
-    fn start_thermal(self: &Arc<Self>) {
+    fn start_thermal(self: &TcbArc<Self>) {
         let Some(mut slot) = self.control.try_lock() else {
             return;
         };
@@ -881,7 +877,7 @@ impl Device {
         self.closing.store(false, Ordering::Release);
         Ok(())
     }
-    fn start_close(self: &Arc<Self>, state: &mut State) {
+    fn start_close(self: &TcbArc<Self>, state: &mut State) {
         state.clear_transmit();
         state.eapol.clear();
         self.retire_receive_ipc(state);
@@ -1021,7 +1017,7 @@ impl Device {
     /// Nonblocking drain used both by the executor and synchronous IP
     /// waits. Dispatch to the network stack only after releasing state:
     /// an ARP/ICMP response can call send_frame synchronously.
-    fn step(self: &Arc<Self>, cx: Option<&mut Context<'_>>) -> Vec<Delivery> {
+    fn step(self: &TcbArc<Self>, cx: Option<&mut Context<'_>>) -> Vec<Delivery> {
         if self.current_iftype() == super::monitor_wire::IFTYPE {
             self.monitor_step(cx);
             return Vec::new();
@@ -1063,7 +1059,7 @@ impl Device {
         outcome.data
     }
 
-    fn step_owned(self: &Arc<Self>, mut cx: Option<&mut Context<'_>>) -> StepOutcome {
+    fn step_owned(self: &TcbArc<Self>, mut cx: Option<&mut Context<'_>>) -> StepOutcome {
         let mut outcome = StepOutcome::default();
         let mut output = Vec::new();
         let epoch = self.generation.load(Ordering::Acquire);
@@ -1461,7 +1457,7 @@ impl Device {
         poll_fn(|cx| self.poll_control(cx)).await;
     }
 
-    fn start_control(self: &Arc<Self>, state: &mut State) {
+    fn start_control(self: &TcbArc<Self>, state: &mut State) {
         let Some(mut slot) = self.control.try_lock() else {
             return;
         };
@@ -1552,7 +1548,7 @@ impl Device {
         }));
     }
 
-    async fn pump(self: Arc<Self>) {
+    async fn pump(self: TcbArc<Self>) {
         loop {
             // Provider retirement wakes this owner immediately. The bounded
             // AP timer also re-invokes generic cap epochs, which have no wake
@@ -1927,7 +1923,7 @@ impl WirelessNetIface for Device {
         name: &str,
         iftype: u32,
         mac: Option<[u8; 6]>,
-    ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+    ) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
         // iwlwifi's interface limits never pair a monitor with another vif.
         if self.current_iftype() == super::monitor_wire::IFTYPE {
             return Err(WirelessError::Busy);
@@ -3162,7 +3158,7 @@ impl WirelessNetIface for Device {
 
 // The kernel's routing API uses function pointers. Keep the interface
 // owner alive; the PCI function remains bound until kernel shutdown.
-static ACTIVE: IrqSafeSpinLock<Option<Arc<Device>>> = IrqSafeSpinLock::new(None);
+static ACTIVE: IrqSafeSpinLock<Option<TcbArc<Device>>> = IrqSafeSpinLock::new(None);
 
 fn send_frame(bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let device = ACTIVE.lock().clone().ok_or(())?;
@@ -3243,7 +3239,7 @@ impl super::ptp::Gp2 for Device {
     }
 }
 
-struct SystemPm(Arc<Device>);
+struct SystemPm(TcbArc<Device>);
 fn pm_error(error: WirelessError) -> narf_power::device_pm::DevicePmError {
     if error == WirelessError::Busy {
         narf_power::device_pm::DevicePmError::Busy
@@ -3271,7 +3267,7 @@ impl narf_power::system_pm::AsyncSystemPm for SystemPm {
     }
 }
 
-struct RegisteredDevice(Arc<Device>);
+struct RegisteredDevice(TcbArc<Device>);
 impl Interface for RegisteredDevice {
     fn name(&self) -> &str {
         self.0.name()

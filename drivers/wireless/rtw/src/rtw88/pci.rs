@@ -35,6 +35,7 @@ use narf_wireless::{
 use super::efuse;
 use super::power;
 use super::regs::*;
+use narf_lib::tcb_arena::TcbArc;
 
 /// One bound RTW88 device. Holds the BAR2 register mapping + the EFUSE-
 /// derived MAC. Every live function keeps its own lifecycle and name.
@@ -50,7 +51,7 @@ pub struct Rtw88Device {
     pub(super) sibling: Option<Arc<super::sibling::Sibling>>,
     /// Retained RTL8822BE native owner; its lifecycle backs `interface`.
     pub(super) b22: Option<Arc<super::native8822b::Owner8822b>>,
-    pub(super) interface: Option<Arc<super::interface::Native>>,
+    pub(super) interface: Option<TcbArc<super::interface::Native>>,
     pub link_up: AtomicBool,
     pub rx_ring: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     pub tx_ring: IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>,
@@ -498,7 +499,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     } else {
         dev.diagnostic_name = narf_net::iface::register_static("wlan%d", mac, send_frame_unimpl);
     }
-    let dev = Arc::new(dev);
+    let dev = TcbArc::new(dev);
     if interface.is_none() {
         narf_wireless::registry::register(dev.clone());
     }
@@ -526,7 +527,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     Ok(())
 }
 
-pub(super) fn schedule_owner(owner: Arc<Rtw88Device>) {
+pub(super) fn schedule_owner(owner: TcbArc<Rtw88Device>) {
     if (owner.firmware.is_none() && owner.sibling.is_none() && owner.b22.is_none())
         || owner.interface.is_none()
     {
@@ -756,7 +757,7 @@ unsafe fn bring_up_mode(
         .or_else(|| b22.as_ref().map(|owner| owner.lifecycle()));
     let interface = station_lifecycle.map(|lifecycle| {
         let name = name.unwrap_or_else(|| narf_net::iface::reserve_name("wlan%d"));
-        Arc::new(super::interface::Device::new(
+        TcbArc::new(super::interface::Device::new(
             name,
             mac,
             lifecycle,
@@ -821,7 +822,7 @@ pub fn with_controller<R>(f: impl FnOnce(&Rtw88Device) -> R) -> Option<R> {
 
 struct Provisioning {
     firmware: Arc<super::firmware_native::Firmware>,
-    interface: Arc<super::interface::Native>,
+    interface: TcbArc<super::interface::Native>,
 }
 fn provisioning(controller: Option<&Rtw88Device>) -> Result<Provisioning, super::FirmwareError> {
     use super::firmware_lifecycle::Stage;
@@ -1074,7 +1075,7 @@ mod provision_tests {
         let firmware = Arc::new(unsafe {
             super::super::firmware_native::Firmware::new(device, cap, registers, factory)
         });
-        let interface = Arc::new(super::super::interface::Device::new(
+        let interface = TcbArc::new(super::super::interface::Device::new(
             "rtw88-provision-fixture",
             mac,
             firmware.lifecycle(),
@@ -1142,7 +1143,7 @@ mod provision_tests {
         }
         controller.device_id = RTL_DEV_8822CE;
         let original = controller.interface.take().unwrap();
-        let mismatched = Arc::new(super::super::interface::Device::new(
+        let mismatched = TcbArc::new(super::super::interface::Device::new(
             "rtw88-wrong-lifecycle",
             controller.mac,
             Arc::new(super::super::firmware_lifecycle::Lifecycle::new(
@@ -1181,7 +1182,7 @@ mod provision_tests {
         if functions::any() {
             return TestResult::Skip("physical RTW88 functions present");
         }
-        struct Cleanup(Vec<Arc<Rtw88Device>>);
+        struct Cleanup(Vec<TcbArc<Rtw88Device>>);
         impl Drop for Cleanup {
             fn drop(&mut self) {
                 for owner in &self.0 {
@@ -1243,10 +1244,10 @@ mod provision_tests {
         drop(second_step);
         drop(held);
         let removed = functions::begin_remove(first.bus_addr).unwrap();
-        if !Arc::ptr_eq(&removed, &first)
+        if !TcbArc::ptr_eq(&removed, &first)
             || functions::get(first.bus_addr).is_some()
             || functions::Claim::acquire(first.bus_addr).is_ok()
-            || functions::get(second.bus_addr).is_none_or(|owner| !Arc::ptr_eq(&owner, &second))
+            || functions::get(second.bus_addr).is_none_or(|owner| !TcbArc::ptr_eq(&owner, &second))
         {
             return TestResult::Fail("quarantine escaped its original BDF");
         }
@@ -1258,7 +1259,7 @@ mod provision_tests {
             .publish(fresh.clone());
         cleanup.0.push(fresh.clone());
         functions::reclaimed(&first);
-        if functions::get(fresh.bus_addr).is_none_or(|owner| !Arc::ptr_eq(&owner, &fresh)) {
+        if functions::get(fresh.bus_addr).is_none_or(|owner| !TcbArc::ptr_eq(&owner, &fresh)) {
             return TestResult::Fail("stale removal released a new function owner");
         }
         TestResult::Pass

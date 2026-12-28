@@ -35,12 +35,13 @@ use crate::format::*;
 use crate::fs::{OpenInode, Stat as JStat};
 use crate::write::{NewKind, SetAttr};
 use crate::Jffs2Volume;
+use narf_lib::tcb_arena::TcbArc;
 
 /// One inode as the VFS sees it.
 pub struct Jffs2Node {
     /// Before `vol`, which can go with it.
     _open: Arc<OpenInode>,
-    vol: Arc<Jffs2Volume>,
+    vol: TcbArc<Jffs2Volume>,
     ino: u32,
     /// The inode as last read, for the synchronous hooks.
     snap: IrqSafeSpinLock<JStat>,
@@ -85,7 +86,7 @@ fn split_dev(dev: u64) -> (u32, u32) {
 impl Jffs2Node {
     /// A node for `ino`, which is there: the caller has the filesystem locked,
     /// or means the root.
-    pub(crate) fn new(vol: Arc<Jffs2Volume>, ino: u32, st: JStat) -> Arc<Self> {
+    pub(crate) fn new(vol: TcbArc<Jffs2Volume>, ino: u32, st: JStat) -> Arc<Self> {
         Arc::new(Self {
             _open: vol.open.open(ino),
             vol,
@@ -176,7 +177,7 @@ impl Jffs2Node {
             .as_any()
             .and_then(|a| a.downcast_ref::<Jffs2Node>())
             .ok_or(FsError::CrossDevice)?;
-        if !Arc::ptr_eq(&self.vol, &other.vol) {
+        if !TcbArc::ptr_eq(&self.vol, &other.vol) {
             return Err(FsError::CrossDevice);
         }
         Ok(other)
@@ -324,7 +325,7 @@ impl DirOps for Jffs2Node {
 
     fn dcache_identity(&self) -> (usize, u64, u64) {
         (
-            Arc::as_ptr(&self.vol) as *const () as usize,
+            TcbArc::as_ptr(&self.vol) as *const () as usize,
             0,
             u64::from(self.ino),
         )

@@ -103,7 +103,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
-use narf_lib::tcb_arena::{TcbDeque, TcbVec};
+use narf_lib::tcb_arena::{TcbArc, TcbDeque, TcbVec};
 
 use narf_capabilities::{Cap, Read, Write};
 use narf_io::sg::PageList;
@@ -429,7 +429,7 @@ struct SchedTag {
 
 /// A request in the scheduler.
 struct SchedReq {
-    entry: Arc<Entry>,
+    entry: TcbArc<Entry>,
     tag: SchedTag,
 }
 
@@ -745,9 +745,9 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(path: &Path<'_>, hctx: usize, req: Req) -> Arc<Self> {
+    fn new(path: &Path<'_>, hctx: usize, req: Req) -> TcbArc<Self> {
         let user_tag = req.user_tag;
-        Arc::new(Self {
+        TcbArc::new(Self {
             hctx,
             key: path.key,
             inner: path.inner.clone(),
@@ -966,7 +966,7 @@ impl Entry {
 
 /// The future of one submission.
 struct PartFuture {
-    entry: Arc<Entry>,
+    entry: TcbArc<Entry>,
     idx: usize,
     finished: bool,
 }
@@ -1095,14 +1095,14 @@ struct Hctx {
     sched_tags: Tags,
     /// Requests waiting for a tag, the scheduler's if there is one, oldest
     /// first.
-    waiting: TcbDeque<Arc<Entry>>,
+    waiting: TcbDeque<TcbArc<Entry>>,
     /// The requests at the device, by tag (`tags->rqs`).
-    running: TcbVec<Option<Arc<Entry>>>,
+    running: TcbVec<Option<TcbArc<Entry>>>,
 }
 
 impl Hctx {
     /// Take a tag of the device for `entry` in this hardware queue, `hctx`.
-    fn start(&mut self, hctx: usize, entry: &Arc<Entry>) -> u32 {
+    fn start(&mut self, hctx: usize, entry: &TcbArc<Entry>) -> u32 {
         let num = self.tags.take();
         let at = num as usize;
         if self.running.len() <= at {
@@ -1133,7 +1133,7 @@ pub struct HctxTags {
 struct PlugList {
     task: u64,
     depth: u32,
-    entries: TcbVec<Arc<Entry>>,
+    entries: TcbVec<TcbArc<Entry>>,
 }
 
 #[derive(Default)]
@@ -1150,7 +1150,7 @@ struct StageState {
 
 /// A request to send to the device: its hardware queue and tag there, and
 /// its scheduler tag.
-type Picked = (Arc<Entry>, usize, u32, Option<SchedTag>);
+type Picked = (TcbArc<Entry>, usize, u32, Option<SchedTag>);
 
 impl StageState {
     /// The request to go to the device next: one that waits on `hctx`, or
@@ -1618,8 +1618,8 @@ impl Stage {
     /// submitters have not looked, and with `restless` once also those that
     /// their drivers always wake. Returns whether any gave its tag back.
     fn reap(&self, restless: bool) -> bool {
-        let mut woken: Vec<Arc<Entry>> = Vec::new();
-        let all = |e: &&Arc<Entry>| {
+        let mut woken: Vec<TcbArc<Entry>> = Vec::new();
+        let all = |e: &&TcbArc<Entry>| {
             if e.wake.restless.load(Ordering::SeqCst) {
                 restless
             } else {
@@ -1715,7 +1715,7 @@ impl Stage {
     }
 
     /// Move a plug's requests to their hardware queues and kick them.
-    fn flush_entries(&self, entries: TcbVec<Arc<Entry>>, knobs: &QueueKnobs) {
+    fn flush_entries(&self, entries: TcbVec<TcbArc<Entry>>, knobs: &QueueKnobs) {
         if entries.is_empty() {
             return;
         }
@@ -1738,13 +1738,13 @@ impl Stage {
     }
 
     /// Flush the plug holding `entry`, if one does. Returns whether it did.
-    fn flush_plug_of(&self, entry: &Arc<Entry>, knobs: &QueueKnobs) -> bool {
+    fn flush_plug_of(&self, entry: &TcbArc<Entry>, knobs: &QueueKnobs) -> bool {
         let entries = {
             let mut st = self.st.lock();
             let Some(plug) = st
                 .plugs
                 .iter_mut()
-                .find(|p| p.entries.iter().any(|e| Arc::ptr_eq(e, entry)))
+                .find(|p| p.entries.iter().any(|e| TcbArc::ptr_eq(e, entry)))
             else {
                 return false;
             };
@@ -1755,7 +1755,7 @@ impl Stage {
     }
 
     /// Take a queued entry whose submitters all went away off its list.
-    fn withdraw(&self, entry: &Arc<Entry>) {
+    fn withdraw(&self, entry: &TcbArc<Entry>) {
         let scheduled = {
             let mut st = self.st.lock();
             if entry.still_queued() {
@@ -1763,15 +1763,15 @@ impl Stage {
                 return;
             }
             for plug in st.plugs.iter_mut() {
-                plug.entries.retain(|e| !Arc::ptr_eq(e, entry));
+                plug.entries.retain(|e| !TcbArc::ptr_eq(e, entry));
             }
             if let Some(h) = st.hctx.get_mut(entry.hctx) {
-                h.waiting.retain(|e| !Arc::ptr_eq(e, entry));
+                h.waiting.retain(|e| !TcbArc::ptr_eq(e, entry));
             }
             let req = st
                 .sched
                 .as_mut()
-                .and_then(|s| s.withdraw(|r| Arc::ptr_eq(&r.entry, entry)));
+                .and_then(|s| s.withdraw(|r| TcbArc::ptr_eq(&r.entry, entry)));
             let scheduled = req.is_some();
             if let Some(req) = req {
                 st.put_sched_tag(req.tag);
@@ -1813,7 +1813,7 @@ impl Stage {
             }
             let queued = st.hctx.iter().flat_map(|h| &h.waiting);
             let scheduled = st.sched.iter().flat_map(|s| s.iter().map(|r| &r.entry));
-            let entries: Vec<Arc<Entry>> = queued
+            let entries: Vec<TcbArc<Entry>> = queued
                 .chain(scheduled)
                 .filter(|e| e.writes)
                 .cloned()
@@ -1855,7 +1855,7 @@ impl Stage {
 /// writes completed before it was submitted, not those at the device.
 pub(crate) struct FlushBarrier {
     knobs: Arc<QueueKnobs>,
-    entries: TcbVec<Arc<Entry>>,
+    entries: TcbVec<TcbArc<Entry>>,
 }
 
 impl FlushBarrier {
@@ -2162,7 +2162,7 @@ impl Path<'_> {
         // 2. Merge with a request in the scheduler, or with one still waiting
         // on this hardware queue.
         if merges {
-            let join = |e: &Arc<Entry>| {
+            let join = |e: &TcbArc<Entry>| {
                 e.try_merge(&req, self.key)
                     .map(|(idx, front)| ((e.clone(), idx), front))
             };
@@ -2232,7 +2232,7 @@ pub fn install_ioprio(lookup: IoprioLookup) {
     let _ = IOPRIO.set(lookup);
 }
 
-fn part(entry: Arc<Entry>, idx: usize) -> BoxedCompletion {
+fn part(entry: TcbArc<Entry>, idx: usize) -> BoxedCompletion {
     Box::pin(PartFuture {
         entry,
         idx,

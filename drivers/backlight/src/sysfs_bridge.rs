@@ -66,6 +66,7 @@ use narf_filesystem::sysfs::{
 use narf_filesystem::FsError;
 
 use crate::{panel_owner, BacklightDevice, BacklightKind};
+use narf_lib::tcb_arena::TcbArc;
 
 // ── per-device props (power + requested level) ────────────────────────
 
@@ -167,7 +168,7 @@ pub fn populate_backlight_class() {
     sync_publication();
 }
 
-fn register_one(class: Arc<narf_filesystem::sysfs::Kobject>, dev: Arc<dyn BacklightDevice>) {
+fn register_one(class: TcbArc<narf_filesystem::sysfs::Kobject>, dev: Arc<dyn BacklightDevice>) {
     let name = dev.name();
     let kobj = class_device_register(class, name);
 

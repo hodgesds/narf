@@ -113,7 +113,7 @@ impl LatencyDevice {
     }
 }
 
-type Vol = Arc<BtrfsVolume<LatencyDevice>>;
+type Vol = TcbArc<BtrfsVolume<LatencyDevice>>;
 type Job = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
 /// Run `jobs` on CPUs 1..=4 round-robin and wait for all of them.

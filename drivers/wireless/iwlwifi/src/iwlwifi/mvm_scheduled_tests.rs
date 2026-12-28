@@ -6,6 +6,7 @@
 //! current-capability controls. Firmware/radio execution stays modeled.
 use super::*;
 use narf_capabilities::Invoke;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::DeferredReplySink;
 use narf_wireless::ap_control::RadioControlAuthority;
 use narf_wireless::{NetDetectMatch, NetDetectScanPlan, SchedScanRequest};
@@ -288,7 +289,7 @@ impl Control {
         self.harness.as_ref().unwrap()
     }
     fn authority(&self) -> R<RadioControlAuthority> {
-        let iface: Arc<dyn WirelessNetIface> = self.h().device.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = self.h().device.clone();
         RadioControlAuthority::bind(
             self.admin.clone(),
             &iface,

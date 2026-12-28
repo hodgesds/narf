@@ -11,6 +11,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::{Context, Poll, Waker};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 const VA: u64 = 0xffff_8001_0236_5000;
 const CMD: u32 = 0xc028_6400 | (drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_VA);
@@ -34,7 +35,7 @@ impl crate::amdgpu_cs::Submitter for Engine {
         _: &'a VmState,
         _: &'a crate::amdgpu_cs::Submission,
         _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-        _: &'a [Arc<dyn narf_filesystem::DrmFence>],
+        _: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         self.submitted.fetch_add(1, Ordering::AcqRel);
         Box::pin(async { Err(FsError::Unsupported) })

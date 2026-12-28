@@ -32,6 +32,7 @@ use narf_memory::{
 };
 
 use crate::fd::{Description, OpenFileDescription};
+use narf_lib::tcb_arena::TcbArc;
 
 #[path = "mapped_file/futex_index.rs"]
 mod futex_index;
@@ -642,7 +643,7 @@ pub(crate) struct MappingProvenance {
     /// fork copy of the mapping, so a lazily detached filesystem with a
     /// mapping left is not synced and torn down until the last one goes.
     /// Held for its drop.
-    pub(crate) _mount: Option<Arc<narf_filesystem::SuperActive>>,
+    pub(crate) _mount: Option<TcbArc<narf_filesystem::SuperActive>>,
     /// The open file, for the rows of the mapping to hold.
     pub(crate) file: Option<Weak<OpenFileDescription>>,
 }

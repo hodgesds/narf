@@ -18,7 +18,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_aml::Value;
@@ -29,6 +28,7 @@ use narf_init::InitResult;
 use narf_interrupts::dispatch::IrqStatus;
 use narf_interrupts::shared_intx::{SharedLine, Trigger};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_memory::ioremap::{ioremap, MmioAttrs};
 use narf_scheduler::workqueue::{schedule_work, WorkFn, WorkRef, WorkStruct};
 
@@ -44,7 +44,7 @@ struct Generation {
     /// Where the ID is mapped, for good.
     at: u64,
     id: [u8; SIZE],
-    node: Option<Arc<Kobject>>,
+    node: Option<TcbArc<Kobject>>,
 }
 
 static GENERATIONS: IrqSafeSpinLock<Vec<Generation>> = IrqSafeSpinLock::new(Vec::new());
@@ -146,7 +146,7 @@ fn of_irq(blob: &[u8], path: &str) -> Option<(u32, bool)> {
 }
 
 /// The platform device of the node at `path` (`of_platform_device_create`).
-fn of_device(path: &str, base: u64) -> Arc<Kobject> {
+fn of_device(path: &str, base: u64) -> TcbArc<Kobject> {
     use narf_filesystem::sysfs::{
         get_or_create_child, get_root, kobject_add_uevent_attr, kobject_emit_uevent,
     };

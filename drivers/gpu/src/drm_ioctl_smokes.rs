@@ -61,6 +61,7 @@ use crate::drm_uapi::{
 };
 use alloc::format;
 use alloc::string::String;
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Setup helpers ──────────────────────────────────────────────────────
 
@@ -3880,18 +3881,18 @@ impl narf_filesystem::DrmFence for PendingTestFence {
 /// fd 7 is a sync_file holding `import`; exports are captured.
 struct DmaBufCtx {
     bytes: narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<u8>>,
-    import: Arc<dyn narf_filesystem::DrmFence>,
+    import: TcbArc<dyn narf_filesystem::DrmFence>,
     exported: narf_lib::sync::SharedRegistryLock<
-        Option<alloc::vec::Vec<Arc<dyn narf_filesystem::DrmFence>>>,
+        Option<alloc::vec::Vec<TcbArc<dyn narf_filesystem::DrmFence>>>,
     >,
 }
 
 impl DmaBufCtx {
-    fn new(import: Arc<dyn narf_filesystem::DrmFence>) -> Self {
+    fn new(import: TcbArc<dyn narf_filesystem::DrmFence>) -> Self {
         Self::with_len(64, import)
     }
 
-    fn with_len(len: usize, import: Arc<dyn narf_filesystem::DrmFence>) -> Self {
+    fn with_len(len: usize, import: TcbArc<dyn narf_filesystem::DrmFence>) -> Self {
         Self {
             bytes: narf_lib::sync::SharedRegistryLock::new(vec![0u8; len]),
             import,
@@ -3929,12 +3930,12 @@ impl narf_filesystem::IoctlContext for DmaBufCtx {
     fn sync_file_fences(
         &self,
         fd: i32,
-    ) -> Option<alloc::vec::Vec<Arc<dyn narf_filesystem::DrmFence>>> {
+    ) -> Option<alloc::vec::Vec<TcbArc<dyn narf_filesystem::DrmFence>>> {
         (fd == 7).then(|| vec![self.import.clone()])
     }
     fn install_sync_file(
         &self,
-        fences: alloc::vec::Vec<Arc<dyn narf_filesystem::DrmFence>>,
+        fences: alloc::vec::Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
         report: &mut dyn FnMut(i32) -> Result<(), FsError>,
     ) -> Result<i32, narf_filesystem::InstallFdError> {
         report(5).map_err(narf_filesystem::InstallFdError::Report)?;
@@ -3970,7 +3971,7 @@ fn check_shared_reservation(
     first: &Arc<dyn FileOps>,
     second: &Arc<dyn FileOps>,
 ) -> Result<(), &'static str> {
-    let fence: Arc<dyn narf_filesystem::DrmFence> = Arc::new(PendingTestFence(0x77));
+    let fence: TcbArc<dyn narf_filesystem::DrmFence> = Arc::new(PendingTestFence(0x77));
     let ctx = DmaBufCtx::new(fence.clone());
     if dma_buf_ioctl(first, &ctx, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 2, 7) != Some(0) {
         return Err("IMPORT_SYNC_FILE(WRITE) on the PRIME dma-buf failed");
@@ -4041,7 +4042,7 @@ fn smoke_drm_virtgpu_prime_exports_share_dma_resv() -> TestResult {
     if let Err(message) = check_shared_reservation(&first, &second) {
         return TestResult::Fail(message);
     }
-    let gpu_write: Arc<dyn narf_filesystem::DrmFence> = Arc::new(PendingTestFence(0x99));
+    let gpu_write: TcbArc<dyn narf_filesystem::DrmFence> = Arc::new(PendingTestFence(0x99));
     resource.dma_buf.resv.add_fence(
         gpu_write.clone(),
         narf_filesystem::dma_buf::DmaResvUsage::Write,
@@ -4116,7 +4117,7 @@ fn write_atomic_in_fence(ctx: &DmaBufCtx, flags: u32, fd: i32) {
 /// pending fences hit the bounded kernel-only fallback; TEST_ONLY validates but
 /// does not consume the fence.
 fn smoke_drm_atomic_in_fence_validation_and_wait() -> TestResult {
-    let pending: Arc<dyn narf_filesystem::DrmFence> = Arc::new(PendingTestFence(0xa1));
+    let pending: TcbArc<dyn narf_filesystem::DrmFence> = Arc::new(PendingTestFence(0xa1));
     let ctx = DmaBufCtx::with_len(128, pending);
 
     write_atomic_in_fence(&ctx, 0, 7);

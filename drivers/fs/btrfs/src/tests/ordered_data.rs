@@ -10,6 +10,7 @@
 
 use super::commit_handover::{crash_image, poll_n};
 use super::*;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 /// Hold the next data write before its device write until the guard drops.
 struct HoldDataWrite;
@@ -39,7 +40,7 @@ fn pattern(tag: u8, len: usize) -> Vec<u8> {
         .collect()
 }
 
-fn reads_back(vol: &Arc<BtrfsVolume<narf_block::SyncBlock>>, name: &str, want: &[u8]) -> bool {
+fn reads_back(vol: &TcbArc<BtrfsVolume<narf_block::SyncBlock>>, name: &str, want: &[u8]) -> bool {
     use narf_filesystem::FsInstance;
     match poll_once(vol.root().lookup_async(name)) {
         Some(Ok(file)) => read_all(&file, want.len() + 16).as_deref() == Some(want),

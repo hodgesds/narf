@@ -190,7 +190,7 @@ pub trait DrmCard: Send + Sync {
     /// Default: no hwmon device under the device directory.
     fn populate_hwmon_device_dir(
         &self,
-        _dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>,
+        _dev_kobj: &narf_lib::tcb_arena::TcbArc<narf_filesystem::sysfs::Kobject>,
     ) {
     }
 

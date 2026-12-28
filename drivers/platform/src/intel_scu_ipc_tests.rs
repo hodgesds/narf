@@ -24,6 +24,7 @@ use narf_lib::errno::{EBUSY, EINVAL, EIO, ETIMEDOUT};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 /// What the fake mailbox does with the next commands.
 #[derive(Debug, Default)]
@@ -137,7 +138,7 @@ impl ScuIpcIo for FakeIpc {
 
 /// Register a fake mailbox as the IPC device.
 pub(crate) fn register_fake(
-    parent: Option<&Arc<Kobject>>,
+    parent: Option<&TcbArc<Kobject>>,
 ) -> Result<(Arc<FakeIpc>, Arc<IntelScuIpcDev>), &'static str> {
     let fake = FakeIpc::new();
     let dev = intel_scu_ipc_register(

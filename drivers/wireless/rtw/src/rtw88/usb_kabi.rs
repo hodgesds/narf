@@ -54,6 +54,7 @@ use super::platform::narf_lib::sync::IrqSafeSpinLock;
 use super::platform::{self, narf_console};
 use super::usb::{self, Endpoints, Speed};
 use super::usb_driver::{self, Backend, Factory, Station};
+use narf_lib::tcb_arena::TcbArc;
 
 /// KABI exports this binding calls.
 mod ffi {
@@ -541,7 +542,7 @@ impl Io for Bulk {
 static BOUND: AtomicBool = AtomicBool::new(false);
 
 /// The bound function's station shell, once published.
-static STATION: IrqSafeSpinLock<Option<Arc<Station>>> = IrqSafeSpinLock::new(None);
+static STATION: IrqSafeSpinLock<Option<TcbArc<Station>>> = IrqSafeSpinLock::new(None);
 
 /// `module_usb_driver(rtw_8821cu_driver)` / `(rtw_8822bu_driver)`: every
 /// VID/PID of both id tables, with their vendor-specific interface triple.
@@ -722,7 +723,7 @@ async fn attach(config: Arc<[u8]>, endpoints: Endpoints) -> Result<(), Error> {
     let mac = factory.mac();
     let lifecycle: Arc<Lifecycle<Backend>> =
         Arc::new(Lifecycle::new(did).on(super::phy8821c::Interface::Usb { vendor, product }));
-    let station = Arc::new(Station::new(
+    let station = TcbArc::new(Station::new(
         super::iface_module::SHELL_NAME,
         mac,
         lifecycle.clone(),
@@ -779,7 +780,7 @@ async fn drive(
 }
 
 /// The bound station shell, once published (for the module's netdev).
-pub(super) fn station() -> Option<Arc<Station>> {
+pub(super) fn station() -> Option<TcbArc<Station>> {
     STATION.lock().clone()
 }
 

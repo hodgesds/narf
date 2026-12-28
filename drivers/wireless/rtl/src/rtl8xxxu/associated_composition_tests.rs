@@ -5,6 +5,7 @@
 //! Real retained Device/USB/MLME/RSNA across associated passive visits.
 use super::*;
 use crate::rtl8xxxu::{ht_runtime::Grant, packet_codec, ps_null};
+use narf_lib::tcb_arena::TcbArc;
 #[path = "associated_active_composition_tests.rs"]
 mod active;
 #[path = "ht40_composition_tests.rs"]
@@ -387,7 +388,7 @@ impl AssociatedFixture {
             drive(Service::start(receiver, power, clock))?.map_err(|_| "EU associated service")?;
         let name = narf_net::iface::register("wlan%d", factory.mac, send_associated);
         narf_net::iface::set_link_state(&name, true);
-        let device = Arc::new(Device::new(&name, service));
+        let device = TcbArc::new(Device::new(&name, service));
         *ACTIVE_ASSOCIATED.lock() = Some(device.clone());
         narf_net::iface::install_rx_handler(narf_net::tcp_stack::rx_handler);
         narf_net::iface::install_rx_drain(drain_associated);

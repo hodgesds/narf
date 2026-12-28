@@ -8,6 +8,7 @@
 use super::*;
 use crate::intel_gpu_error::{coredump, Reason};
 use narf_filesystem::FileOps;
+use narf_lib::tcb_arena::TcbArc;
 
 fn node(file: &dyn FileOps, user: &dyn IoctlContext, cmd: u32) -> Result<u64, FsError> {
     let mut call = core::pin::pin!(file.ioctl_user(cmd, 64, user));
@@ -1150,7 +1151,7 @@ kernel_test_in!(
 
 struct Output {
     wire: User,
-    fences: SharedRegistryLock<Vec<Arc<dyn DrmFence>>>,
+    fences: SharedRegistryLock<Vec<TcbArc<dyn DrmFence>>>,
     fail: core::sync::atomic::AtomicBool,
 }
 impl IoctlContext for Output {
@@ -1168,7 +1169,7 @@ impl IoctlContext for Output {
     }
     fn install_sync_file(
         &self,
-        fences: Vec<Arc<dyn DrmFence>>,
+        fences: Vec<TcbArc<dyn DrmFence>>,
         report: &mut dyn FnMut(i32) -> Result<(), FsError>,
     ) -> Result<i32, narf_filesystem::InstallFdError> {
         report(17).map_err(narf_filesystem::InstallFdError::Report)?;
@@ -1247,7 +1248,7 @@ fn smoke_i915_capture_faultable_output_rollback_and_exact_native_fence() -> Test
         (17u64 << 32) | 0x12345678
     );
     let exported = user.fences.lock().pop().unwrap();
-    let exact: Arc<dyn DrmFence> = CompletionFence::as_drm_fence(&fence);
+    let exact: TcbArc<dyn DrmFence> = CompletionFence::as_drm_fence(&fence);
     assert!(Arc::ptr_eq(&exported, &exact));
     armed(&mut gt, &w, &fence, 601);
     let bytes = capture(&gt, &w, 59);

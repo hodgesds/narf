@@ -6821,7 +6821,7 @@ fn mount_bpffs(at: &str) -> Option<MountHandle> {
         .mount_arc(
             mount_authority(),
             at,
-            alloc::sync::Arc::new(narf_filesystem::bpffs::BpfFs::new()),
+            narf_lib::tcb_arena::TcbArc::new(narf_filesystem::bpffs::BpfFs::new()),
         )
         .ok()
 }
@@ -6831,7 +6831,7 @@ fn mount_tmpfs(at: &str) -> Option<MountHandle> {
         .mount_arc(
             mount_authority(),
             at,
-            alloc::sync::Arc::new(MemFs::new("tmpfs")),
+            narf_lib::tcb_arena::TcbArc::new(MemFs::new("tmpfs")),
         )
         .ok()
 }
@@ -7080,7 +7080,7 @@ fn smoke_abi_bpf_pin_permissions() -> TestResult {
     const OWNER: u32 = 1000;
     const OTHER: u32 = 1001;
     with_setup(|| {
-        let fs = alloc::sync::Arc::new(narf_filesystem::bpffs::BpfFs::new());
+        let fs = narf_lib::tcb_arena::TcbArc::new(narf_filesystem::bpffs::BpfFs::new());
         let root = fs.root_dir();
         // As Linux mounts it: everybody may pin.
         root.set_dir_mode(0o1777);

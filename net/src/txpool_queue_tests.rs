@@ -31,6 +31,7 @@ use crate::iface;
 use crate::rss::RssConfig;
 use crate::tcp::core::{self, Tcb};
 use crate::txq::{TxBackpressure, TxCharge, TxQueue, TxQueueGeometry, TxRefusal};
+use narf_lib::tcb_arena::TcbArc;
 
 const QUEUES: usize = 4;
 /// igc's indirection table length (`RssConfig::standard(count, 128)`).
@@ -42,7 +43,7 @@ const RSS_TABLE: usize = 128;
 #[derive(Debug)]
 struct RssNic {
     rss: RssConfig,
-    queues: Vec<Arc<TxQueue>>,
+    queues: Vec<TcbArc<TxQueue>>,
 }
 
 impl RssNic {
@@ -65,7 +66,7 @@ impl TxBackpressure for RssNic {
     fn tx_queue_count(&self) -> u16 {
         QUEUES as u16
     }
-    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<TxQueue>> {
         self.queues.get(usize::from(q)).cloned()
     }
     fn tx_select_queue(&self, frame: &[u8]) -> u16 {

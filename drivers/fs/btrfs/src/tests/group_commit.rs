@@ -10,6 +10,7 @@
 
 use super::*;
 use narf_filesystem::{FileOps, FsInstance};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 /// The simulated running operation below: joined, released, done.
 static RUNNING_JOINED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -34,7 +35,7 @@ fn counters<B: narf_block::BlockDevice>(vol: &BtrfsVolume<B>) -> (u64, u64) {
 }
 
 fn create(
-    vol: &Arc<BtrfsVolume<narf_block::ram::RamBlockDevice>>,
+    vol: &TcbArc<BtrfsVolume<narf_block::ram::RamBlockDevice>>,
     name: &str,
 ) -> Result<Arc<dyn FileOps>, &'static str> {
     let file = poll_once(vol.root().create(name))

@@ -53,6 +53,7 @@ use crate::syscall::{SyscallReturn, TrapContext};
 
 use crate::errno::to_ret as err;
 use crate::errno::*;
+use narf_lib::tcb_arena::TcbArc;
 
 fn ok(v: u64) -> SyscallReturn {
     SyscallReturn::ok(v)
@@ -118,9 +119,9 @@ const PAGE_SIZE: usize = 4096;
 /// A filesystem context under construction (fsopen / fspick).
 struct FsContext {
     fsname: String,
-    created: Option<Arc<dyn FsInstance>>,
+    created: Option<TcbArc<dyn FsInstance>>,
     /// The active reference that `fc->root` is, until the context is closed.
-    active: Option<Arc<SuperActive>>,
+    active: Option<TcbArc<SuperActive>>,
     options: BTreeMap<String, Option<String>>,
     /// `fc->sb_flags` / `fc->sb_flags_mask`: what `vfs_parse_sb_flag` took
     /// out of the parameter stream (`ro`, `rw`, `sync`, ...). They never
@@ -214,7 +215,7 @@ fn require_mountpoint(path: &str) -> Result<(), i64> {
 /// A detached mount (fsmount / open_tree) awaiting move_mount.
 #[derive(Clone)]
 struct MountObject {
-    fs: Arc<dyn FsInstance>,
+    fs: TcbArc<dyn FsInstance>,
     /// The mounts below the root.
     descendants: alloc::vec::Vec<TreeMount>,
     /// The root mount's `MNT_*` set: what it was cloned or made with, and
@@ -227,7 +228,7 @@ struct MountObject {
     /// mount is a member of its peer group while still detached.
     propagation: MountPropagation,
     /// The root mount's reference on its superblock ([`TreeMount::active`]).
-    active: Option<Arc<SuperActive>>,
+    active: Option<TcbArc<SuperActive>>,
 }
 
 // Detached lookup/clone reference: Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
@@ -267,7 +268,7 @@ impl MountObject {
         (self.descendants.iter()).rfind(|mount| path_at_or_under(path, &mount.path))
     }
 
-    fn node_at(&self, path: &str) -> Result<Arc<dyn FsInstance>, i64> {
+    fn node_at(&self, path: &str) -> Result<TcbArc<dyn FsInstance>, i64> {
         let (fs, rel) =
             self.covering(path)
                 .map_or((&self.fs, path.trim_start_matches('/')), |mount| {
@@ -463,14 +464,14 @@ impl MountObject {
 /// `held`, or for a mount that was only walked through ([`CloneFor::Walk`]) and
 /// so holds none itself, that of whoever has the superblock active.
 fn reference_of(
-    held: &Option<Arc<SuperActive>>,
-    fs: &Arc<dyn FsInstance>,
-) -> Option<Arc<SuperActive>> {
+    held: &Option<TcbArc<SuperActive>>,
+    fs: &TcbArc<dyn FsInstance>,
+) -> Option<TcbArc<SuperActive>> {
     held.clone().or_else(|| narf_filesystem::active_of(&**fs))
 }
 
-fn same_reference(a: &Option<Arc<SuperActive>>, b: &Option<Arc<SuperActive>>) -> bool {
-    matches!((a, b), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+fn same_reference(a: &Option<TcbArc<SuperActive>>, b: &Option<TcbArc<SuperActive>>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if TcbArc::ptr_eq(a, b))
 }
 
 static CONTEXTS: IrqSafeSpinLock<Option<BTreeMap<u64, FsContext>>> = IrqSafeSpinLock::new(None);
@@ -515,7 +516,7 @@ fn set_detached_attr(
     replace: bool,
 ) -> Result<(), i64> {
     let taken = if recursive { usize::MAX } else { 1 };
-    let filesystems = |mount: &MountObject| -> alloc::vec::Vec<Arc<dyn FsInstance>> {
+    let filesystems = |mount: &MountObject| -> alloc::vec::Vec<TcbArc<dyn FsInstance>> {
         core::iter::once(&mount.fs)
             .chain(mount.descendants.iter().map(|mount| &mount.fs))
             .take(taken)
@@ -537,7 +538,7 @@ fn set_detached_attr(
     for fs in &before {
         can_idmap_mount(&attr.idmap, fs, replace)?;
     }
-    let mapped: alloc::vec::Vec<Arc<dyn FsInstance>> = before
+    let mapped: alloc::vec::Vec<TcbArc<dyn FsInstance>> = before
         .iter()
         .filter_map(|fs| idmap_mount(&attr.idmap, fs))
         .collect();
@@ -551,7 +552,7 @@ fn set_detached_attr(
             return Err((EINVAL, mapped));
         };
         let now = filesystems(mount);
-        let same = before.iter().zip(&now).all(|(a, b)| Arc::ptr_eq(a, b));
+        let same = before.iter().zip(&now).all(|(a, b)| TcbArc::ptr_eq(a, b));
         if !mapped.is_empty() && !same {
             // Another request mapped it first.
             return Err((EPERM, mapped));
@@ -566,7 +567,7 @@ fn set_detached_attr(
         }
         let mut mapped = mapped.into_iter();
         let mut replaced = alloc::vec::Vec::with_capacity(now.len());
-        let mut swap = |fs: &mut Arc<dyn FsInstance>| {
+        let mut swap = |fs: &mut TcbArc<dyn FsInstance>| {
             if let Some(mapped) = mapped.next() {
                 replaced.push(core::mem::replace(fs, mapped));
             }
@@ -627,7 +628,7 @@ fn mount_of(task: u64, fd_no: u32) -> Option<(u64, Arc<dyn FileOps>)> {
 }
 
 /// Convenience wrapper for filesystem consumers without mount options.
-pub fn build_fs(fsname: &str) -> Option<Arc<dyn FsInstance>> {
+pub fn build_fs(fsname: &str) -> Option<TcbArc<dyn FsInstance>> {
     build_fs_with_options(fsname, "", 0, 0).ok().flatten()
 }
 
@@ -637,7 +638,7 @@ pub fn build_fs_with_options(
     options: &str,
     uid: u32,
     gid: u32,
-) -> Result<Option<Arc<dyn FsInstance>>, FsError> {
+) -> Result<Option<TcbArc<dyn FsInstance>>, FsError> {
     crate::handlers::mount_types::register_mount_types();
     // `get_fs_type` autoload (#3978): an unregistered explicit
     // type loads its staged `fs-<name>` .ko first; root never
@@ -659,7 +660,7 @@ fn build_fs_from_source(
     uid: u32,
     gid: u32,
     read_only: bool,
-) -> Result<Arc<dyn FsInstance>, FsError> {
+) -> Result<TcbArc<dyn FsInstance>, FsError> {
     let source = apply_chroot(source);
     fs_type
         .init(&narf_filesystem::MountRequest {
@@ -779,7 +780,7 @@ fn filesystem_reconfigure_options(context: &FsContext) -> String {
 /// writers), so of the files still open for write only an active swap file
 /// answers -EBUSY.
 pub(crate) fn reconfigure_super(
-    fs: &Arc<dyn FsInstance>,
+    fs: &TcbArc<dyn FsInstance>,
     sb_flags: u64,
     sb_mask: u64,
     fs_options: &str,
@@ -879,7 +880,7 @@ struct MountObjectFile {
     root: IrqSafeSpinLock<MountRoot>,
     /// The mount's reference on its superblock, which the fd (`f_path.mnt`)
     /// keeps when `move_mount` attaches the mount.
-    _active: Option<Arc<SuperActive>>,
+    _active: Option<TcbArc<SuperActive>>,
 }
 
 /// The attached mounts that a [`MountObjectFile`] is open for, by the ids of
@@ -926,7 +927,7 @@ impl MountRoot {
         }
     }
 
-    fn of(fs: &Arc<dyn FsInstance>) -> Self {
+    fn of(fs: &TcbArc<dyn FsInstance>) -> Self {
         fs.root_file()
             .map_or_else(|| Self::Directory(fs.root()), Self::File)
     }
@@ -944,9 +945,9 @@ impl Drop for FsContextFile {
 }
 
 /// What is mounted, if `file` was returned by `fsmount(2)` or `open_tree(2)`.
-pub(crate) fn detached_mount(file: &dyn FileOps) -> Option<Arc<dyn FsInstance>> {
+pub(crate) fn detached_mount(file: &dyn FileOps) -> Option<TcbArc<dyn FsInstance>> {
     let id = file.mount_object_id()?;
-    with_mounts(|mounts| mounts.get(&id).map(|mount| Arc::clone(&mount.fs)))
+    with_mounts(|mounts| mounts.get(&id).map(|mount| TcbArc::clone(&mount.fs)))
 }
 
 impl Drop for MountObjectFile {
@@ -1247,7 +1248,7 @@ fn mapping_user_ns(userns_fd: u64) -> Result<MappingUserNs, i64> {
 /// `replace` is `MOUNT_KATTR_IDMAP_REPLACE`: the mount was only just cloned.
 fn can_idmap_mount(
     change: &IdmapChange,
-    fs: &Arc<dyn FsInstance>,
+    fs: &TcbArc<dyn FsInstance>,
     replace: bool,
 ) -> Result<(), i64> {
     match change {
@@ -1280,7 +1281,10 @@ fn can_idmap_mount(
 
 /// `do_idmap_mount`: `fs` as the mount shows it after `change`; `None` when
 /// that is as before.
-fn idmap_mount(change: &IdmapChange, fs: &Arc<dyn FsInstance>) -> Option<Arc<dyn FsInstance>> {
+fn idmap_mount(
+    change: &IdmapChange,
+    fs: &TcbArc<dyn FsInstance>,
+) -> Option<TcbArc<dyn FsInstance>> {
     use narf_filesystem::idmap::IdmappedFs;
     match change {
         IdmapChange::Keep => None,

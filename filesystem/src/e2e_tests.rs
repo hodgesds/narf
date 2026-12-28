@@ -25,7 +25,6 @@
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -552,8 +551,8 @@ kernel_test_in!("filesystem/e2e", smoke_e2e_efi_mount_selects_only_gpt_esp);
 
 fn test_fat_factory(
     _dev: TcbArc<dyn BlockDeviceSync>,
-) -> Result<Arc<dyn crate::FsInstance>, crate::FsError> {
-    Ok(Arc::new(crate::MemFs::new("test-fat")))
+) -> Result<TcbArc<dyn crate::FsInstance>, crate::FsError> {
+    Ok(TcbArc::new(crate::MemFs::new("test-fat")))
 }
 
 // The distro PID 1 is rooted at /mnt, while firmware-facing NARF paths use

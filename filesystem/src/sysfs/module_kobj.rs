@@ -35,25 +35,26 @@ use super::{
     Kobject,
 };
 use crate::FsError;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Names of the built-in modules that published a parameter.
 static BUILTIN: IrqSafeSpinLock<TcbVec<ArenaString>> = IrqSafeSpinLock::new(TcbVec::new());
 
-fn kset() -> Arc<Kobject> {
+fn kset() -> TcbArc<Kobject> {
     get_or_create_child(&get_root(), "module")
 }
 
 /// `/sys/module/<name>/` if it exists.
-pub fn find_module_kobject(name: &str) -> Option<Arc<Kobject>> {
+pub fn find_module_kobject(name: &str) -> Option<TcbArc<Kobject>> {
     get_root().get_child("module")?.get_child(name)
 }
 
 /// `/sys/module/<name>/`, created with its `uevent` file (mode 0200:
 /// write-only, `module_uevent`) when it does not exist yet.
-pub fn module_kobject(name: &str) -> Arc<Kobject> {
+pub fn module_kobject(name: &str) -> TcbArc<Kobject> {
     let k = get_or_create_child(&kset(), name);
     if !k.has_attr("uevent") {
-        let weak = Arc::downgrade(&k);
+        let weak = TcbArc::downgrade(&k);
         // module_uevent has no show: reading is refused.
         kobject_add_fallible_attr(&k, "uevent", || Err(FsError::PermissionDenied));
         k.modes.lock().insert("uevent", 0o200);
@@ -87,7 +88,7 @@ pub fn is_builtin_module(name: &str) -> bool {
     BUILTIN.lock().iter().any(|n| n.as_str() == name)
 }
 
-fn builtin_parameters(module: &str) -> Arc<Kobject> {
+fn builtin_parameters(module: &str) -> TcbArc<Kobject> {
     {
         let mut g = BUILTIN.lock();
         if !g.iter().any(|n| n.as_str() == module) {

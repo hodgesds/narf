@@ -11,6 +11,7 @@ use narf_capabilities::{Cap, Invoke, Write};
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::Interface;
 use narf_wireless::{ap_control::ApControlAuthority, WirelessNetIface};
+use narf_lib::tcb_arena::TcbArc;
 const OWN: [u8; 6] = [2, 3, 4, 5, 6, 7];
 const PEER: [u8; 6] = [2, 0x73, 2, 3, 4, 5];
 /// The P2P GO netdev's own (interface) address.
@@ -684,7 +685,7 @@ impl Interface for Adapter {
 }
 struct Bound {
     device: Arc<Device>,
-    iface: Arc<dyn WirelessNetIface>,
+    iface: TcbArc<dyn WirelessNetIface>,
     cap: Cap<narf_net::NetIface, Write>,
     admin: narf_net::AdminHandle,
     source: Arc<Source>,
@@ -754,7 +755,7 @@ impl Bound {
         })
         .unwrap()
         .admin;
-        let iface: Arc<dyn WirelessNetIface> = device.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = device.clone();
         narf_wireless::registry::register(iface.clone());
         narf_net::iface::set_link_state(&name, true);
         Self {

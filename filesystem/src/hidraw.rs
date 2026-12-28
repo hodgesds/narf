@@ -74,6 +74,7 @@ use crate::{
     FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat, POLL_ERR, POLL_HUP, POLL_IN,
     POLL_OUT, POLL_RDNORM, POLL_WRNORM,
 };
+use narf_lib::tcb_arena::TcbArc;
 
 /// The hidraw character major. Linux takes a dynamic one
 /// (`alloc_chrdev_region` in `hidraw_init`); 243 is what that allocation
@@ -268,7 +269,7 @@ struct NodeState {
     exist: bool,
     /// `hidraw->open`.
     open: u32,
-    lists: narf_lib::tcb_arena::TcbVec<Arc<HidrawList>>,
+    lists: narf_lib::tcb_arena::TcbVec<TcbArc<HidrawList>>,
 }
 
 /// One hidraw minor (`struct hidraw`).
@@ -330,7 +331,7 @@ impl HidrawNode {
 
     /// `hidraw_open`: `-ENODEV` once the device is gone.
     fn open_list(self: &Arc<Self>) -> Result<Arc<dyn FileOps>, FsError> {
-        let list = Arc::new(HidrawList::new());
+        let list = TcbArc::new(HidrawList::new());
         {
             let mut st = self.state.lock();
             if !st.exist {
@@ -347,10 +348,10 @@ impl HidrawNode {
     }
 
     /// `hidraw_release` + `drop_ref(hidraw, 0)`.
-    fn release(&self, list: &Arc<HidrawList>) {
+    fn release(&self, list: &TcbArc<HidrawList>) {
         let free = {
             let mut st = self.state.lock();
-            st.lists.retain(|l| !Arc::ptr_eq(l, list));
+            st.lists.retain(|l| !TcbArc::ptr_eq(l, list));
             st.open = st.open.saturating_sub(1);
             st.open == 0 && !st.exist
         };
@@ -438,7 +439,7 @@ impl HidrawNode {
 /// own.
 pub struct HidrawFile {
     node: Arc<HidrawNode>,
-    list: Option<Arc<HidrawList>>,
+    list: Option<TcbArc<HidrawList>>,
 }
 
 impl core::fmt::Debug for HidrawFile {
@@ -460,7 +461,7 @@ impl Drop for HidrawFile {
 }
 
 impl HidrawFile {
-    fn list(&self) -> Result<&Arc<HidrawList>, FsError> {
+    fn list(&self) -> Result<&TcbArc<HidrawList>, FsError> {
         // Only an O_PATH descriptor has no list, and the syscall layer
         // refuses I/O on those first.
         self.list.as_ref().ok_or(FsError::BadFd)
@@ -906,7 +907,7 @@ pub fn node_of(hid: &Arc<HidDevice>) -> Option<Arc<HidrawNode>> {
 }
 
 /// `&hid->dev.kobj`: where `hid` is in sysfs, once it is there.
-pub fn kobject_of(hid: &Arc<HidDevice>) -> Option<Arc<Kobject>> {
+pub fn kobject_of(hid: &Arc<HidDevice>) -> Option<TcbArc<Kobject>> {
     PUBLISHED
         .lock()
         .iter()
@@ -921,8 +922,8 @@ struct Published {
     hid: Arc<HidDevice>,
     node: Option<Arc<HidrawNode>>,
     /// The `BBBB:VVVV:PPPP.NNNN` kobject and the parent it hangs off.
-    kobj: Arc<Kobject>,
-    parent: Arc<Kobject>,
+    kobj: TcbArc<Kobject>,
+    parent: TcbArc<Kobject>,
 }
 
 static PUBLISHED: IrqSafeSpinLock<TcbVec<Published>> = IrqSafeSpinLock::new(TcbVec::new());
@@ -940,7 +941,7 @@ fn to_sys_root(kobj: &Kobject) -> String {
     "../".repeat(sys_rel(kobj).split('/').count())
 }
 
-fn bus_hid_devices() -> Arc<Kobject> {
+fn bus_hid_devices() -> TcbArc<Kobject> {
     let root = get_root();
     let bus = get_or_create_child(&root, "bus");
     let hid = get_or_create_child(&bus, "hid");
@@ -951,7 +952,7 @@ fn bus_hid_devices() -> Arc<Kobject> {
 /// transport has no sysfs node of its own: a platform device, so udev's
 /// `path_id` finds a subsystem on the parent walk (see the `narf-input`
 /// parent in `sysfs::publish_input_device`).
-fn platform_parent() -> Arc<Kobject> {
+fn platform_parent() -> TcbArc<Kobject> {
     let root = get_root();
     let devices = get_or_create_child(&root, "devices");
     let platform = get_or_create_child(&devices, "platform");
@@ -970,7 +971,7 @@ fn platform_parent() -> Arc<Kobject> {
 /// The kobject at `path` below `/sys` (created as plain directories where
 /// missing — the transport owns the real ones), or the platform fallback
 /// when `path` is empty.
-fn resolve_parent(path: &str) -> Arc<Kobject> {
+fn resolve_parent(path: &str) -> TcbArc<Kobject> {
     let path = path.trim_start_matches('/');
     let path = path.strip_prefix("sys/").unwrap_or(path);
     if path.is_empty() {
@@ -1016,9 +1017,9 @@ fn connect(hid: &Arc<HidDevice>) -> Option<Arc<HidrawNode>> {
 
 /// The sysfs objects one publication built.
 struct Built {
-    parent: Arc<Kobject>,
-    kobj: Arc<Kobject>,
-    raw: Option<Arc<Kobject>>,
+    parent: TcbArc<Kobject>,
+    kobj: TcbArc<Kobject>,
+    raw: Option<TcbArc<Kobject>>,
 }
 
 /// Build the sysfs subtree of `hid` (and of `node`, its hidraw minor).

@@ -19,6 +19,7 @@ use super::dir::DirEntry as MinixDirEntry;
 use super::inode::Inode;
 use super::superblock::{magic, Superblock};
 use super::{MinixVersion, NameLen};
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Pure-logic tests ────────────────────────────────────────────────
 
@@ -999,7 +1000,7 @@ fn unnamed_files() -> Result<(), &'static str> {
         build_minix3_image_writable(),
     ))?;
     let root = volume.root();
-    let free = |volume: &Arc<MinixVolume<RamBlockDevice>>| {
+    let free = |volume: &TcbArc<MinixVolume<RamBlockDevice>>| {
         poll_once(volume.statfs())
             .and_then(|r| r.ok())
             .map(|stat| (stat.blocks_free, stat.files_free))
@@ -2665,7 +2666,7 @@ const RACE_LBA_B: u64 = 62;
 /// snapshots) and the mounted volume.
 fn mount_deferred_volume() -> Option<(
     alloc::sync::Arc<DeferredDmaDevice>,
-    alloc::sync::Arc<super::volume::MinixVolume<DeferredDmaDevice>>,
+    narf_lib::tcb_arena::TcbArc<super::volume::MinixVolume<DeferredDmaDevice>>,
 )> {
     use narf_lib::id::DomainId;
 
@@ -2972,7 +2973,7 @@ kernel_test_in!(
 /// 4096, so it mounts unchanged.
 fn mount_deferred_volume_lbs4096() -> Option<(
     alloc::sync::Arc<DeferredDmaDevice>,
-    alloc::sync::Arc<super::volume::MinixVolume<DeferredDmaDevice>>,
+    narf_lib::tcb_arena::TcbArc<super::volume::MinixVolume<DeferredDmaDevice>>,
 )> {
     use narf_lib::id::DomainId;
 

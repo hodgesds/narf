@@ -95,6 +95,7 @@ use crate::pci::{AqBoardRevision, AqPciDev};
 use crate::ptp::{AqPtp, AqPtpState};
 use crate::ring::AqRxFrame;
 use crate::vec::{AqVec, TxRingRef, AQ_VEC_TX_ID};
+use narf_lib::tcb_arena::TcbArc;
 
 /// NAPI budget of one `aq_vec_poll` pass (`NAPI_POLL_WEIGHT`).
 pub const AQ_NAPI_BUDGET: i32 = 64;
@@ -1349,7 +1350,7 @@ impl AqNic {
     /// `aq_nic_ndev_register`: prepare the hardware, MACsec init, the
     /// permanent MAC (random when invalid), allocate `cfg.vecs`
     /// vectors, carrier off + TX disabled, `register_netdev`.
-    pub fn aq_nic_ndev_register(self: &Arc<Self>) -> AqResult {
+    pub fn aq_nic_ndev_register(self: &TcbArc<Self>) -> AqResult {
         if let Err(e) = self.aq_nic_ndev_prepare() {
             crate::macsec::aq_macsec_free(&mut self.lock());
             return Err(e);
@@ -1409,7 +1410,7 @@ impl AqNic {
     /// bad-PTP quirk), per-vector ring alloc + init, PTP init, carrier
     /// off. (The PTP state keeps a handle on the NIC — Linux's
     /// `container_of` from the PHC and the poll work — hence `Arc`.)
-    pub fn aq_nic_init(self: &Arc<Self>) -> AqResult {
+    pub fn aq_nic_init(self: &TcbArc<Self>) -> AqResult {
         {
             let mut g = self.lock();
             g.power_state = AQ_HW_POWER_STATE_D0;
@@ -1461,7 +1462,7 @@ impl AqNic {
                 let irqvecs = g.irqvecs;
                 // `irqvecs > AQ_HW_PTP_IRQS ? irqvecs - AQ_HW_PTP_IRQS : 0`
                 let ptp_isr_vec = irqvecs.saturating_sub(AQ_HW_PTP_IRQS);
-                crate::ptp::aq_ptp_init(&mut g, ptp_isr_vec, Arc::downgrade(self))?;
+                crate::ptp::aq_ptp_init(&mut g, ptp_isr_vec, TcbArc::downgrade(self))?;
                 crate::ptp::aq_ptp_ring_alloc(&mut g)?;
                 crate::ptp::aq_ptp_ring_init(&mut g)?;
             }
@@ -1476,7 +1477,7 @@ impl AqNic {
     /// (first pass immediately); then either the polling timer or the
     /// per-vector IRQs (+ PTP and link IRQs, `hw_irq_enable`); real TX/RX
     /// queue counts per TC; TX queues on.
-    pub fn aq_nic_start(self: &Arc<Self>) -> AqResult {
+    pub fn aq_nic_start(self: &TcbArc<Self>) -> AqResult {
         let (is_polling, link_irq_vec, aq_vecs, tcs) = {
             let mut g = self.lock();
             let ops = g.aq_hw_ops;
@@ -1662,7 +1663,7 @@ impl AqNic {
 
     // ── service timer / task ────────────────────────────────────────
 
-    fn service_timer_start(self: &Arc<Self>) {
+    fn service_timer_start(self: &TcbArc<Self>) {
         let gen = self.service_gen.fetch_add(1, Ordering::AcqRel) + 1;
         if !self.timers.load(Ordering::Acquire) {
             return;
@@ -1679,7 +1680,7 @@ impl AqNic {
     /// timer was deleted, the device was surprise-unplugged, or a
     /// watchdog reset restarted the device (which arms a fresh
     /// service generation).
-    pub fn aq_nic_service_task(self: &Arc<Self>, gen: u32) -> bool {
+    pub fn aq_nic_service_task(self: &TcbArc<Self>, gen: u32) -> bool {
         let (ev, unplugged, schedule, warned, reset) = {
             let mut g = self.lock();
             if self.service_gen.load(Ordering::Acquire) != gen {
@@ -1791,7 +1792,7 @@ impl AqNic {
 
     // ── polling timer ───────────────────────────────────────────────
 
-    fn polling_timer_start(self: &Arc<Self>) {
+    fn polling_timer_start(self: &TcbArc<Self>) {
         let gen = self.poll_gen.fetch_add(1, Ordering::AcqRel) + 1;
         if !self.timers.load(Ordering::Acquire) {
             return;
@@ -1827,7 +1828,7 @@ impl AqNic {
     /// Start the poll task of every enabled NAPI instance — the vectors'
     /// and the PTP one ([`crate::vec::aq_napi_poll_task`]). Fixtures without
     /// tasks poll by hand.
-    fn aq_napi_start(self: &Arc<Self>) {
+    fn aq_napi_start(self: &TcbArc<Self>) {
         if !self.tasks_enabled() {
             return;
         }
@@ -2305,7 +2306,7 @@ impl AqNic {
     /// vectors (reallocating when the count changed; a failure returns
     /// with the device closed) and `dev_open` it again.
     pub fn aq_nic_setup_tc_mqprio(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         tcs: u32,
         prio_tc_map: Option<[u8; 8]>,
     ) -> AqResult {
@@ -2386,7 +2387,7 @@ impl AqNic {
 
 /// `aq_nic_service_timer_cb` + `aq_nic_service_task`: run now, then
 /// every `AQ_CFG_SERVICE_TIMER_INTERVAL` until stopped.
-async fn aq_nic_service_timer(nic: Arc<AqNic>, gen: u32) {
+async fn aq_nic_service_timer(nic: TcbArc<AqNic>, gen: u32) {
     loop {
         if !nic.aq_nic_service_task(gen) {
             return;
@@ -2397,7 +2398,7 @@ async fn aq_nic_service_timer(nic: Arc<AqNic>, gen: u32) {
 
 /// `polling_timer`: armed `AQ_CFG_POLLING_TIMER_INTERVAL` after start,
 /// then `aq_nic_polling_timer_cb` + re-arm every interval until stopped.
-async fn aq_nic_polling_timer(nic: Arc<AqNic>, gen: u32) {
+async fn aq_nic_polling_timer(nic: TcbArc<AqNic>, gen: u32) {
     loop {
         narf_time::sleep_ms(u64::from(crate::hw::AQ_CFG_POLLING_TIMER_INTERVAL)).await;
         if !nic.aq_nic_polling_timer_cb(gen).await {

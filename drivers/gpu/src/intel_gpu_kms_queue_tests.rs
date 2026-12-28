@@ -6,6 +6,7 @@
 //! architectures. Only its hardware session is substituted with Device.
 use super::*;
 use narf_filesystem::DrmFence;
+use narf_lib::tcb_arena::TcbArc;
 
 struct Worker {
     device: Device,
@@ -461,7 +462,7 @@ fn intel_kms_input_fences_are_owned_and_wait_without_display_transaction() -> Te
     let queue = queue::Queue::new(mode.clone());
     let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let cpu = Cpu::new();
-    let dependency: Arc<dyn DrmFence> = Arc::new(InputFence);
+    let dependency: TcbArc<dyn DrmFence> = Arc::new(InputFence);
     let weak = Arc::downgrade(&dependency);
     cpu.inputs.lock().push(dependency);
     let request = Request::Atomic(OwnedAtomic {

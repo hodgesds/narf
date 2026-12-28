@@ -4,6 +4,7 @@
 
 //! Independent AP/probe observer around actual native firmware/USB/Device.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Default)]
 struct Probes {
@@ -259,7 +260,7 @@ impl Harness {
             .map_err(|_| "probe actual native service")?;
         drive(service.park())?.map_err(|_| "probe initial administrative park")?;
         let name = narf_net::iface::register("wlan%d", factory.mac, send_probe_device);
-        let device = Arc::new(Device::new(&name, service));
+        let device = TcbArc::new(Device::new(&name, service));
         device
             .bind_admin(narf_net::iface::lookup(&name).ok_or("probe actual registration")?)
             .map_err(|_| "probe actual admin target")?;

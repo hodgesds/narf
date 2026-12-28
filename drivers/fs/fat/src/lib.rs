@@ -109,7 +109,7 @@ use narf_filesystem::{registry, DirOps, FsError, FsInstance, MountPoint};
 use narf_lib::id::DomainId;
 
 /// Mount a FAT volume sitting on `device` and register it with the
-/// global VFS at `path`. Bridges the `Arc<FatVolume<B>>` returned by
+/// global VFS at `path`. Bridges the `TcbArc<FatVolume<B>>` returned by
 /// `FatVolume::mount` (which `FsInstance` is implemented on directly)
 /// and `VfsRegistry::mount`'s by-value `F: FsInstance` parameter via
 /// a thin newtype.
@@ -132,12 +132,12 @@ pub async fn mount_fat<B: BlockDevice + 'static>(
     registry().mount(authority, path, FatMount(vol))
 }
 
-/// `FsInstance` adapter that owns an `Arc<FatVolume<B>>`. Forwards
+/// `FsInstance` adapter that owns an `TcbArc<FatVolume<B>>`. Forwards
 /// `root` / `name` through; the inner Arc keeps the volume alive
 /// for as long as the VFS holds the mount, and any `Cap<MountPoint,_>`
 /// derived dentry retains a path back to the live volume.
 #[cfg(feature = "builtin")]
-struct FatMount<B: BlockDevice + 'static>(Arc<volume::FatVolume<B>>);
+struct FatMount<B: BlockDevice + 'static>(narf_lib::tcb_arena::TcbArc<volume::FatVolume<B>>);
 
 #[cfg(feature = "builtin")]
 impl<B: BlockDevice + 'static> FsInstance for FatMount<B> {
@@ -226,7 +226,7 @@ pub fn register_initcalls() {
 #[cfg(feature = "builtin")]
 fn fat_factory(
     dev: TcbArc<dyn narf_block::BlockDeviceSync>,
-) -> Result<Arc<dyn FsInstance>, FsError> {
+) -> Result<TcbArc<dyn FsInstance>, FsError> {
     use narf_block::SyncBlock;
 
     // SyncBlock::new returns Arc<SyncBlock> — exactly the
@@ -236,7 +236,7 @@ fn fat_factory(
         async_dev,
         DomainId::DRIVER_0,
     ))?;
-    Ok(vol as Arc<dyn FsInstance>)
+    Ok(vol as TcbArc<dyn FsInstance>)
 }
 
 /// Register named mount constructors without mounting a volume.
@@ -262,7 +262,8 @@ pub fn register_fstypes() {
 #[cfg(all(feature = "builtin", not(feature = "module-only")))]
 fn build_named(
     request: &narf_filesystem::MountRequest<'_>,
-) -> Result<alloc::sync::Arc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
+) -> Result<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError>
+{
     let opts = mount_opts::parse(request.options, request.uid, request.gid, request.umask)?;
     let name = request
         .source
@@ -280,5 +281,5 @@ fn build_named(
         DomainId::DRIVER_0,
         opts,
     ))?;
-    Ok(vol as alloc::sync::Arc<dyn FsInstance>)
+    Ok(vol as narf_lib::tcb_arena::TcbArc<dyn FsInstance>)
 }

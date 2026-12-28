@@ -21,6 +21,7 @@ use narf_wireless::{
     WirelessNetIface,
 };
 type Error = wmi_runtime::Error;
+use narf_lib::tcb_arena::TcbArc;
 use wmi_runtime::receive_permission;
 #[path = "interface_ap.rs"]
 mod ap;
@@ -176,7 +177,7 @@ pub(super) struct Device<T: Hif + HostMemory + HttMemory> {
         Option<narf_capabilities::Cap<narf_net::NetIface, narf_capabilities::Write>>,
     >,
     /// The control-only P2P_DEVICE wdev (`interface_p2p.rs`).
-    p2p_wdev: IrqSafeSpinLock<Option<Arc<p2p_wdev::P2pWdev>>>,
+    p2p_wdev: IrqSafeSpinLock<Option<TcbArc<p2p_wdev::P2pWdev>>>,
     /// This netdev is the P2P client (iftype 8, `interface_p2p_client.rs`):
     /// its station paths run on the client slot (`StationGuard`).
     client: bool,
@@ -1601,7 +1602,7 @@ fn reconnect_owner(mac: [u8; 6]) -> narf_wireless::reconnect::Owner {
         permanent_mac: mac,
     }
 }
-static ACTIVE: IrqSafeSpinLock<Option<Arc<Native>>> = IrqSafeSpinLock::new(None);
+static ACTIVE: IrqSafeSpinLock<Option<TcbArc<Native>>> = IrqSafeSpinLock::new(None);
 /// The interface name retired by the last recovery/suspend generation.
 static REBIND: IrqSafeSpinLock<Option<String>> = IrqSafeSpinLock::new(None);
 /// Record the retired generation's name for the next publication.
@@ -1648,7 +1649,9 @@ pub(super) fn retire(radio: &Arc<Mutex<Radio<super::boot::PciBoot>>>) {
     remember_rebind(device.name());
 }
 /// The published station of exactly this radio generation, if any.
-pub(super) fn active_for(radio: &Arc<Mutex<Radio<super::boot::PciBoot>>>) -> Option<Arc<Native>> {
+pub(super) fn active_for(
+    radio: &Arc<Mutex<Radio<super::boot::PciBoot>>>,
+) -> Option<TcbArc<Native>> {
     ACTIVE
         .lock()
         .as_ref()
@@ -1704,7 +1707,7 @@ fn publish_with_mac(
     features: RadioFeatures,
     frequencies: Vec<u16>,
     wake: (Arc<super::irq::Signal>, bool),
-) -> Result<Arc<Native>, Error> {
+) -> Result<TcbArc<Native>, Error> {
     narf_wireless::reg::db::ensure_domain().map_err(|_| Error::Unsupported)?;
     let authority = narf_net::trusted_net_authority()
         .and_then(|cap| cap.derive().ok())
@@ -1715,7 +1718,7 @@ fn publish_with_mac(
             return Err(Error::Failed);
         }
         let (name, rebound) = generation_name();
-        let device = Arc::new(Device::new(name, mac, radio, features, frequencies));
+        let device = TcbArc::new(Device::new(name, mac, radio, features, frequencies));
         let registration = narf_net::registry()
             .register(&authority, Registered(device.clone()))
             .map_err(|_| Error::Unsupported)?;
@@ -1782,7 +1785,7 @@ fn publish_with_mac(
         Ok(device)
     })
 }
-fn spawn_replay(device: Arc<Native>) {
+fn spawn_replay(device: TcbArc<Native>) {
     // Built in the heap: the state of a scan and an association is large, and by
     // value it would be on the stack of the worker's poll.
     narf_scheduler::spawn(crate::ath10k::platform::future_heap::build(
@@ -1805,7 +1808,7 @@ pub(super) fn admit_generation<R>(
 pub(super) fn publish(
     radio: Arc<Mutex<Radio<super::boot::PciBoot>>>,
     quarantine: Arc<AtomicBool>,
-) -> Result<Arc<Native>, Error> {
+) -> Result<TcbArc<Native>, Error> {
     let r = radio.try_lock().ok_or(Error::Failed)?;
     let mac = r.station_publishable()?;
     let source = r.htt.wmi.htc.transport.current_sources();
@@ -1830,7 +1833,7 @@ pub(super) fn publish(
 pub(super) async fn wait_publish(
     radio: Arc<Mutex<Radio<super::boot::PciBoot>>>,
     quarantine: Arc<AtomicBool>,
-) -> Result<Arc<Native>, Error> {
+) -> Result<TcbArc<Native>, Error> {
     loop {
         if quarantine.load(Ordering::Acquire) {
             return Err(Error::Failed);
@@ -2155,7 +2158,7 @@ impl WirelessNetIface for Native {
         name: &str,
         iftype: u32,
         mac: Option<[u8; 6]>,
-    ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+    ) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
         if self.monitor_mode() {
             return Err(WirelessError::Busy);
         }
@@ -2182,7 +2185,7 @@ impl WirelessNetIface for Native {
         name: &str,
         iftype: u32,
         mac: Option<[u8; 6]>,
-    ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+    ) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
         self.new_p2p_wdev(authority, name, iftype, mac).await
     }
     fn max_remain_on_channel_duration_ms(&self) -> u32 {
@@ -2361,7 +2364,7 @@ impl WirelessNetIface for Native {
         Err(WirelessError::NotSupported)
     }
 }
-struct Registered(Arc<Native>);
+struct Registered(TcbArc<Native>);
 impl Interface for Registered {
     fn name(&self) -> &str {
         self.0.name()

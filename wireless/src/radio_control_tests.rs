@@ -6,6 +6,7 @@
 //! Native started-wdev/CNM/RF receipts are separate driver preconditions.
 use super::super::{RadioControlAuthority, RadioInterfaceIdentity};
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 #[path = "radio_control_emission_tests.rs"]
 mod emission;
 fn radio(fixture: &Fixture) -> Result<RadioControlAuthority, WirelessError> {
@@ -173,7 +174,7 @@ fn namesake_fresh_bind() -> Result<(), &'static str> {
             Registered(replacement.clone()),
         )
         .map_err(|_| "fresh namesake typed device")?;
-    let iface: Arc<dyn WirelessNetIface> = replacement;
+    let iface: TcbArc<dyn WirelessNetIface> = replacement;
     crate::registry::register(iface.clone());
     narf_net::iface::set_link_state(&name, true);
     let index = narf_net::iface::lookup(&name)

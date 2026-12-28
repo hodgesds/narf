@@ -126,7 +126,7 @@ struct Area {
     device: TcbArc<dyn BlockDeviceSync>,
     /// Keeps the superblock of a swap file alive on a mount that is detached
     /// lazily (`si->swap_file->f_path.mnt`).
-    mount: Option<Arc<SuperActive>>,
+    mount: Option<TcbArc<SuperActive>>,
 }
 
 static AREAS: IrqSafeSpinLock<TcbVec<Area>> = IrqSafeSpinLock::new(TcbVec::new());
@@ -219,7 +219,7 @@ pub fn any_file_on(dev: u64, which: impl Fn(&str) -> bool) -> bool {
 }
 
 /// Whether an active swap file is on `fs`: it must stay writable.
-pub fn any_in(fs: &Arc<dyn FsInstance>) -> bool {
+pub fn any_in(fs: &TcbArc<dyn FsInstance>) -> bool {
     any_active()
         && (AREAS.lock().iter())
             .any(|area| (area.mount.as_ref()).is_some_and(|mount| mount.is_of(fs)))
@@ -267,7 +267,7 @@ impl Reservation {
     fn new(
         path: String,
         file: Arc<dyn FileOps>,
-        mount: Option<Arc<SuperActive>>,
+        mount: Option<TcbArc<SuperActive>>,
     ) -> Result<Self, SwapOnError> {
         let device = file.swap_device().ok_or(SwapOnError::Invalid)?;
         let backing = Backing::of(file.as_ref()).ok_or(SwapOnError::Invalid)?;
@@ -563,7 +563,7 @@ async fn sync_and_map(
 pub fn activate(
     path: String,
     file: Arc<dyn FileOps>,
-    mount: Option<Arc<SuperActive>>,
+    mount: Option<TcbArc<SuperActive>>,
     options: SwapOnOptions,
     in_use: impl FnOnce() -> bool,
 ) -> Result<(), SwapOnError> {

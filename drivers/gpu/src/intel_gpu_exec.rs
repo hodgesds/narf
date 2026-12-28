@@ -216,7 +216,7 @@ impl ExecRequest {
         user: &dyn IoctlContext,
         address: u64,
         gem: &GemState,
-        syncobjs: &narf_lib::sync::IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>,
+        syncobjs: &narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>,
     ) -> Result<(Self, crate::intel_gpu_exec_sync::SyncRequest), FsError> {
         let wire = ExecWire::read(user, address, true)?;
         let sync = crate::intel_gpu_exec_sync::SyncRequest::read(user, &wire.request, syncobjs)?;

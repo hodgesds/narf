@@ -8,6 +8,7 @@
 //! and waits for every lease before touching DMA or queue configuration.
 
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RecoveryStatus {
@@ -597,7 +598,7 @@ pub(super) fn link_sample(status: LinkStatus) -> crate::publish::LinkSample {
 }
 
 pub(super) fn spawn_pumps(
-    device: Arc<I40eNic>,
+    device: TcbArc<I40eNic>,
     rx: Producer<Frame, RX_RING_N>,
     tx: Consumer<Frame, TX_RING_N>,
 ) {
@@ -656,7 +657,7 @@ pub(super) fn spawn_pumps(
     });
 }
 
-async fn recovery_pump(device: Arc<I40eNic>) {
+async fn recovery_pump(device: TcbArc<I40eNic>) {
     loop {
         let retired = {
             let mut runtime = device.runtime.lock();
@@ -739,7 +740,7 @@ async fn recovery_pump(device: Arc<I40eNic>) {
     }
 }
 
-async fn admin_pump(device: Arc<I40eNic>) {
+async fn admin_pump(device: TcbArc<I40eNic>) {
     let mut refresh = false;
     let mut generation = 0;
     loop {
@@ -797,7 +798,7 @@ async fn admin_pump(device: Arc<I40eNic>) {
 }
 
 async fn queue_pump(
-    device: Arc<I40eNic>,
+    device: TcbArc<I40eNic>,
     index: usize,
     rx: Arc<IrqSafeSpinLock<Producer<Frame, RX_RING_N>>>,
 ) {
@@ -904,7 +905,7 @@ async fn queue_pump(
     }
 }
 
-async fn tx_pump(device: Arc<I40eNic>, mut tx: Consumer<Frame, TX_RING_N>) {
+async fn tx_pump(device: TcbArc<I40eNic>, mut tx: Consumer<Frame, TX_RING_N>) {
     while let Ok(frame) = tx.recv().await {
         // Zero-copy (P-F): hand the frame's own DMA buffer to the ring instead
         // of copying its payload into a freshly-allocated one. The buffer is

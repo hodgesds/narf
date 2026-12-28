@@ -16,6 +16,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const DEV: &str = "\\_SB.SCAI";
 
@@ -188,7 +189,7 @@ kernel_test_in!(
 /// A battery published for the hook smoke, removed again on drop.
 struct TestBattery {
     name: &'static str,
-    kobj: Arc<Kobject>,
+    kobj: TcbArc<Kobject>,
 }
 
 impl TestBattery {

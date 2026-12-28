@@ -25,6 +25,7 @@ use core::{
 use narf_capabilities::{Cap, Read};
 use narf_firmware::FirmwareBlob;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 use narf_wifi_fixtures::udp_ipv4;
 use narf_wireless::reg::{self, RegFlags, RegRule, RegulatoryDomain};
 type TestDevice = Device<Arc<Model>, WideEnvironment>;
@@ -363,7 +364,7 @@ impl Owner {
         model.inject(&peer.lock().beacon(), 0)?;
         radio.poll()?;
         let name = narf_net::iface::reserve_name("ar9-wide%d");
-        let device = Arc::new(Device::new(name, Arc::new(Mutex::new(radio)))?);
+        let device = TcbArc::new(Device::new(name, Arc::new(Mutex::new(radio)))?);
         device.admit_for_test();
         narf_net::iface::register(name, local, send);
         narf_net::iface::set_link_state(name, true);

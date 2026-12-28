@@ -8,6 +8,7 @@ use super::*;
 use alloc::collections::BTreeMap;
 use core::sync::atomic::AtomicUsize;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 /// In-memory regular file usable as a loop backing file.
 struct RamFile(IrqSafeSpinLock<Vec<u8>>);
@@ -486,7 +487,7 @@ fn a_mount_holds_the_device() -> Result<(), &'static str> {
         crate::wait_sync(fd.ioctl_user(LOOP_SET_FD, 5, &ctx)).map_err(|_| "set-fd")?;
         let device = find_device(220).ok_or("device missing")?;
         let block = narf_block::find_block_device("loop220").ok_or("not registered")?;
-        let fs: Arc<dyn crate::FsInstance> = Arc::new(OnDevice {
+        let fs: TcbArc<dyn crate::FsInstance> = Arc::new(OnDevice {
             files: crate::MemFs::new("ext4"),
             device: narf_block::SyncBlock::new(block),
             last_write: Arc::clone(&last_write),

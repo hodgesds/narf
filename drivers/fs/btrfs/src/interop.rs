@@ -36,6 +36,7 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use narf_filesystem::{DirOps, FileOps, FsError};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Verdict-line prefix the host matches.
 pub const MARKER: &str = "ROOTRW-INTEROP:";
@@ -429,7 +430,7 @@ pub const ATTRS: (u32, u32, u32, u64, u64) = (
 /// unsupported mode), then `mount -o remount,ro` (writes refused) and back
 /// to `rw` (systemd-shutdown and systemd-remount-fs).
 async fn run_files(
-    fs: &Arc<dyn narf_filesystem::FsInstance>,
+    fs: &TcbArc<dyn narf_filesystem::FsInstance>,
     root: &Arc<dyn DirOps>,
 ) -> Result<(), &'static str> {
     use crate::write::{FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE, FALLOC_FL_ZERO_RANGE};

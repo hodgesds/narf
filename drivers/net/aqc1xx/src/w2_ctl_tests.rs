@@ -18,6 +18,7 @@ use narf_net::nic::{
 };
 
 use crate::fw_tests::{fake_netif, FwFake, MPI_CONTROL, MPI_CONTROL2};
+use narf_lib::tcb_arena::TcbArc;
 
 fn send(_: &[u8], _: narf_net::TxMeta) -> core::result::Result<(), ()> {
     Ok(())
@@ -54,7 +55,7 @@ fn smoke_aqc_w2_ethtool_repeated_sets_reach_firmware() -> TestResult {
         [2, 0x17, 0xb6, 0, 0, 1],
         send,
     ));
-    narf_net::iface::set_device_control(&name.0, Arc::new(nif));
+    narf_net::iface::set_device_control(&name.0, TcbArc::new(nif));
     let run = |b: &mut [u8]| narf_net::ethtool::execute(&name.0, b);
 
     // SPAUSEPARAM rx + tx twice: two firmware writes of 0x18.
@@ -177,7 +178,7 @@ fn smoke_aqc_w2_vlan_filter_needs_device_present() -> TestResult {
         [2, 0x17, 0xb6, 0, 0, 2],
         send,
     ));
-    narf_net::iface::set_device_control(&name.0, Arc::new(nif));
+    narf_net::iface::set_device_control(&name.0, TcbArc::new(nif));
     // NETIF_F_HW_VLAN_CTAG_FILTER (bit 9) toggleable and active.
     narf_net::iface::set_hw_features(&name.0, 1 << 9, 1 << 9);
     let q = narf_net::iface::ETH_P_8021Q;

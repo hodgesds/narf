@@ -22,6 +22,7 @@ use super::*;
 use crate::smbus::{I2cFunc, SmbusOp};
 use crate::xfer::*;
 use crate::{I2cBus, I2cError, I2cOp};
+use narf_lib::tcb_arena::TcbArc;
 
 fn run<F: core::future::Future>(f: F) -> F::Output {
     narf_scheduler::block_on_spin(f)
@@ -182,7 +183,7 @@ fn ptr<T>(v: &mut T) -> u64 {
     v as *mut T as u64
 }
 
-fn walk(path: &str) -> Option<Arc<Kobject>> {
+fn walk(path: &str) -> Option<TcbArc<Kobject>> {
     let mut k = get_root();
     for c in path.split('/').filter(|c| !c.is_empty()) {
         k = k.get_child(c)?;

@@ -10,13 +10,13 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 
 use narf_memory::hugepage::HugeSize;
 use narf_memory::hugetlb::{self, HugeTlbError};
 
 use super::{get_or_create_child, kobject_add_attr, kobject_add_writable_attr, Kobject};
 use crate::FsError;
+use narf_lib::tcb_arena::TcbArc;
 
 fn errno(e: HugeTlbError) -> FsError {
     match e {
@@ -45,7 +45,7 @@ fn store_nr(size: HugeSize, obey_mempolicy: bool, buf: &[u8]) -> Result<(), FsEr
 }
 
 /// Add one hstate's attributes to `dir`.
-fn add_hstate_attrs(dir: &Arc<Kobject>, size: HugeSize) {
+fn add_hstate_attrs(dir: &TcbArc<Kobject>, size: HugeSize) {
     // `nr_hugepages_show_common`: `"%lu\n"` of `nr_huge_pages`.
     kobject_add_writable_attr(
         dir,
@@ -104,7 +104,7 @@ fn add_hstate_attrs(dir: &Arc<Kobject>, size: HugeSize) {
 
 /// `hugetlb_sysfs_init`: `/sys/kernel/mm/hugepages/` and one directory per
 /// hstate.
-pub(super) fn populate(mm: &Arc<Kobject>) {
+pub(super) fn populate(mm: &TcbArc<Kobject>) {
     let hugepages = get_or_create_child(mm, "hugepages");
     for size in hugetlb::hstates() {
         let dir = get_or_create_child(&hugepages, &hstate_name(size));
@@ -115,7 +115,7 @@ pub(super) fn populate(mm: &Arc<Kobject>) {
 /// `hugetlb_register_node`: `nodeN/hugepages/hugepages-<size>kB/` with
 /// `per_node_hstate_attrs` (`nr_hugepages`, `free_hugepages`,
 /// `surplus_hugepages`) and the demote pair, all over that node's split.
-pub(super) fn populate_node(node_kobj: &Arc<Kobject>, node: u32) {
+pub(super) fn populate_node(node_kobj: &TcbArc<Kobject>, node: u32) {
     let nid = node as usize;
     let hugepages = get_or_create_child(node_kobj, "hugepages");
     for size in hugetlb::hstates() {
@@ -166,7 +166,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 /// The mode `stat` reports for attribute `name` of `dir`: the declared
 /// override, else 0644/0444 by writability. `Kobject::attr_mode` alone
 /// holds only the overrides.
-fn vfs_mode(dir: &Arc<Kobject>, name: &str) -> Option<u16> {
+fn vfs_mode(dir: &TcbArc<Kobject>, name: &str) -> Option<u16> {
     use crate::DirOps;
     let file = super::SysKobjDir { kobj: dir.clone() }.lookup(name)?;
     Some(file.stat().mode.perms)

@@ -24,7 +24,7 @@ use super::{
 use crate::format;
 use crate::volume::BtrfsVolume;
 
-type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 
 fn read_phys(dev: &WritableSparseDevice, offset: u64, len: usize) -> Vec<u8> {
     let bs = u64::from(dev.lba_size());

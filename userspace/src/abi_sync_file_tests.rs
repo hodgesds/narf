@@ -30,6 +30,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use narf_filesystem::dma_buf::DmaBufObject;
 use narf_filesystem::{FileOps, FsFuture, Mode, Stat};
+use narf_lib::tcb_arena::TcbArc;
 
 const DRM_IOCTL_VIRTGPU_EXECBUFFER: u64 = 0xC040_6442;
 const VIRTGPU_EXECBUF_FENCE_FD_OUT: u32 = 0x02;
@@ -65,8 +66,8 @@ struct TestFence {
 }
 
 impl TestFence {
-    fn new(context: u64, seqno: u64) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(context: u64, seqno: u64) -> TcbArc<Self> {
+        TcbArc::new(Self {
             signalled: AtomicBool::new(false),
             signal_on_wait: false,
             waits: AtomicU32::new(0),
@@ -75,8 +76,8 @@ impl TestFence {
         })
     }
 
-    fn completing_on_wait(context: u64) -> Arc<Self> {
-        Arc::new(Self {
+    fn completing_on_wait(context: u64) -> TcbArc<Self> {
+        TcbArc::new(Self {
             signalled: AtomicBool::new(false),
             signal_on_wait: true,
             waits: AtomicU32::new(0),
@@ -132,7 +133,7 @@ fn plain_stat() -> Stat {
 /// Render-node double: EXECBUFFER succeeds and FENCE_FD_OUT receives
 /// `fence` (or the signalled stub when `None`).
 struct FenceSource {
-    fence: Option<Arc<TestFence>>,
+    fence: Option<TcbArc<TestFence>>,
 }
 
 impl FileOps for FenceSource {
@@ -156,10 +157,10 @@ impl FileOps for FenceSource {
             Err(narf_filesystem::FsError::Unsupported)
         }
     }
-    fn drm_execbuf_fence(&self) -> Option<Arc<dyn narf_filesystem::DrmFence>> {
+    fn drm_execbuf_fence(&self) -> Option<TcbArc<dyn narf_filesystem::DrmFence>> {
         self.fence
             .clone()
-            .map(|fence| fence as Arc<dyn narf_filesystem::DrmFence>)
+            .map(|fence| fence as TcbArc<dyn narf_filesystem::DrmFence>)
     }
     fn drm_execbuf_context(&self, _ring_idx: u32) -> Option<u64> {
         // A context no test fence uses, so no wait is elided.
@@ -227,7 +228,7 @@ fn ioctl(fd: i32, cmd: u64, arg: u64) -> Option<i64> {
 }
 
 /// Mint a real sync_file through EXECBUFFER(FENCE_FD_OUT).
-fn sync_file_for(fence: Option<Arc<TestFence>>) -> Result<i32, &'static str> {
+fn sync_file_for(fence: Option<TcbArc<TestFence>>) -> Result<i32, &'static str> {
     let render = install_ops(Arc::new(FenceSource { fence }))?;
     let mut execbuf = [0u8; 64];
     execbuf[0..4].copy_from_slice(&VIRTGPU_EXECBUF_FENCE_FD_OUT.to_ne_bytes());

@@ -50,7 +50,7 @@ pub mod write;
 mod tests;
 
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 
 use narf_drivers_storage_mtd::{registry as mtd_registry, MtdInfo};
 use narf_filesystem::fs_registry::MountRequest;
@@ -61,6 +61,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::compr::ComprMode;
 use crate::format::{JFFS2_MAX_NAME_LEN, JFFS2_SUPER_MAGIC, PAGE_SIZE};
 use crate::fs::{Jffs2, OpenInodes, Options};
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 
 /// Options a mount was given, as `jffs2_show_options` prints them.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -106,7 +108,7 @@ pub struct Jffs2Volume {
     pub(crate) dev: u64,
     mtd_index: i32,
     opts: IrqSafeSpinLock<MountOpts>,
-    self_weak: Weak<Jffs2Volume>,
+    self_weak: TcbWeak<Jffs2Volume>,
 }
 
 impl core::fmt::Debug for Jffs2Volume {
@@ -119,7 +121,11 @@ impl core::fmt::Debug for Jffs2Volume {
 
 impl Jffs2Volume {
     /// `jffs2_fill_super`: scan `mtd` and build the filesystem.
-    pub fn mount(mtd: Arc<MtdInfo>, read_only: bool, options: &str) -> Result<Arc<Self>, FsError> {
+    pub fn mount(
+        mtd: Arc<MtdInfo>,
+        read_only: bool,
+        options: &str,
+    ) -> Result<TcbArc<Self>, FsError> {
         let opts = parse_options(options, mtd.size())?;
         let index = mtd.index();
         let fs = scan::mount(
@@ -129,7 +135,7 @@ impl Jffs2Volume {
                 compr: opts.compr.unwrap_or(ComprMode::Priority),
             },
         )?;
-        Ok(Arc::new_cyclic(|weak| Self {
+        Ok(TcbArc::new_cyclic(|weak| Self {
             open: Arc::clone(&fs.open),
             fs: Mutex::new(fs),
             dev: narf_filesystem::inode_id::alloc_anon_dev(),
@@ -147,7 +153,7 @@ impl Jffs2Volume {
         fs
     }
 
-    fn arc(&self) -> Arc<Self> {
+    fn arc(&self) -> TcbArc<Self> {
         self.self_weak.upgrade().expect("volume alive while in use")
     }
 }
@@ -288,9 +294,9 @@ pub fn resolve_source(source: &str) -> Result<Arc<MtdInfo>, FsError> {
     mtd_registry::get(index).ok_or(FsError::NoDevice)
 }
 
-fn build(req: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
+fn build(req: &MountRequest<'_>) -> Result<TcbArc<dyn FsInstance>, FsError> {
     let mtd = resolve_source(req.source)?;
-    let fs = Jffs2Volume::mount(mtd, req.read_only, req.options)? as Arc<dyn FsInstance>;
+    let fs = Jffs2Volume::mount(mtd, req.read_only, req.options)? as TcbArc<dyn FsInstance>;
     if req.read_only {
         // The superblock itself is read-only (mountinfo's per-sb `ro`).
         use narf_filesystem::sb_flags::{update, RDONLY};

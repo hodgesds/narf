@@ -41,6 +41,7 @@ use narf_power::power_supply_ext::{
 };
 
 use crate::battery_hook::{acpi_bid, method_path, AcpiMethods, Battery, BatteryHook};
+use narf_lib::tcb_arena::TcbArc;
 
 /// `Debug` naming the type only: the backends hold a firmware handle.
 macro_rules! opaque_debug {
@@ -878,8 +879,8 @@ pub mod ideapad {
     }
 
     impl Ideapad {
-        pub fn new(acpi: Arc<dyn AcpiMethods>, vpc: &str, rapid_charge: bool) -> Arc<Self> {
-            Arc::new(Self {
+        pub fn new(acpi: Arc<dyn AcpiMethods>, vpc: &str, rapid_charge: bool) -> TcbArc<Self> {
+            TcbArc::new(Self {
                 acpi,
                 vpc: String::from(vpc),
                 rapid_charge,
@@ -962,7 +963,7 @@ pub mod ideapad {
 
     /// `battery_hook` ("Ideapad Battery Extension").
     #[derive(Debug)]
-    pub struct Hook(pub Arc<Ideapad>);
+    pub struct Hook(pub TcbArc<Ideapad>);
 
     impl BatteryHook for Hook {
         fn name(&self) -> &'static str {
@@ -1020,8 +1021,8 @@ pub mod hp {
     }
 
     impl Hp {
-        pub fn new(acpi: Arc<dyn AcpiMethods>, wmi_method: &str) -> Arc<Self> {
-            Arc::new(Self {
+        pub fn new(acpi: Arc<dyn AcpiMethods>, wmi_method: &str) -> TcbArc<Self> {
+            TcbArc::new(Self {
                 acpi,
                 wmi_method: String::from(wmi_method),
                 behaviour: AtomicI32::new(ext::CHARGE_BEHAVIOUR_AUTO),
@@ -1138,7 +1139,7 @@ pub mod hp {
 
     /// `hp_wmi_charge_battery_hook` ("HP WMI charge control").
     #[derive(Debug)]
-    pub struct Hook(pub Arc<Hp>);
+    pub struct Hook(pub TcbArc<Hp>);
 
     impl BatteryHook for Hook {
         fn name(&self) -> &'static str {
@@ -1160,7 +1161,7 @@ pub mod hp {
 
     /// Seed the cached behaviour from the firmware (it keeps inhibit
     /// across reboot) and register; nothing when the read fails.
-    pub fn setup(hp: Arc<Hp>) -> Option<crate::battery_hook::HookId> {
+    pub fn setup(hp: TcbArc<Hp>) -> Option<crate::battery_hook::HookId> {
         let behaviour = mode_to_behaviour(hp.mode_read().ok()?)?;
         hp.behaviour.store(behaviour, Ordering::Release);
         Some(crate::battery_hook::battery_hook_register(Arc::new(Hook(
@@ -1205,8 +1206,12 @@ pub mod acer {
     }
 
     impl Acer {
-        pub fn new(acpi: Arc<dyn AcpiMethods>, wmi_method: &str, health_mode: bool) -> Arc<Self> {
-            Arc::new(Self {
+        pub fn new(
+            acpi: Arc<dyn AcpiMethods>,
+            wmi_method: &str,
+            health_mode: bool,
+        ) -> TcbArc<Self> {
+            TcbArc::new(Self {
                 acpi,
                 wmi_method: String::from(wmi_method),
                 health_mode,
@@ -1326,7 +1331,7 @@ pub mod acer {
 
     /// The hook ("Acer Battery Extension").
     #[derive(Debug)]
-    pub struct Hook(pub Arc<Acer>);
+    pub struct Hook(pub TcbArc<Acer>);
 
     impl BatteryHook for Hook {
         fn name(&self) -> &'static str {

@@ -2003,7 +2003,7 @@ const RACE_LBA_B: u64 = 62;
 /// snapshots) and the mounted volume.
 fn mount_deferred_volume() -> Option<(
     alloc::sync::Arc<DeferredDmaDevice>,
-    alloc::sync::Arc<super::volume::FatVolume<DeferredDmaDevice>>,
+    narf_lib::tcb_arena::TcbArc<super::volume::FatVolume<DeferredDmaDevice>>,
 )> {
     use narf_lib::id::DomainId;
 
@@ -2051,7 +2051,7 @@ kernel_test_in!(
 
 type DeferredFileFixture = (
     alloc::sync::Arc<DeferredDmaDevice>,
-    alloc::sync::Arc<super::volume::FatVolume<DeferredDmaDevice>>,
+    narf_lib::tcb_arena::TcbArc<super::volume::FatVolume<DeferredDmaDevice>>,
     alloc::sync::Arc<dyn narf_filesystem::FileOps>,
 );
 

@@ -20,8 +20,9 @@
 //! executor does no capacity-aware placement.
 
 use super::{get_or_create_child, kobject_add_attr, Kobject};
-use alloc::{format, sync::Arc, vec, vec::Vec};
+use alloc::{format, vec, vec::Vec};
 use narf_bus::of_cpu;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `SCHED_CAPACITY_SHIFT`.
 const SCHED_CAPACITY_SHIFT: u32 = 10;
@@ -69,7 +70,7 @@ fn capacities(blob: Option<&[u8]>, n: u32, aff_of: &dyn Fn(u32) -> Option<u32>) 
 }
 
 /// `cpu<N>/cpu_capacity` for every CPU.
-pub(super) fn populate(cpu_dir: &Arc<Kobject>, n: u32) {
+pub(super) fn populate(cpu_dir: &TcbArc<Kobject>, n: u32) {
     let caps = capacities(
         of_cpu::boot_blob(),
         n,
@@ -78,7 +79,7 @@ pub(super) fn populate(cpu_dir: &Arc<Kobject>, n: u32) {
     publish(cpu_dir, &caps);
 }
 
-fn publish(cpu_dir: &Arc<Kobject>, caps: &[u64]) {
+fn publish(cpu_dir: &TcbArc<Kobject>, caps: &[u64]) {
     for (cpu, &cap) in caps.iter().enumerate() {
         let kobj = get_or_create_child(cpu_dir, &format!("cpu{cpu}"));
         kobject_add_attr(&kobj, "cpu_capacity", move || format!("{cap}\n"));

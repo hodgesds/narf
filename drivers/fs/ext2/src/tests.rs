@@ -3466,7 +3466,7 @@ fn mount_ext4_data(
     device: alloc::sync::Arc<narf_block::ram::RamBlockDevice>,
 ) -> Result<
     (
-        alloc::sync::Arc<crate::volume::Ext2Volume<narf_block::ram::RamBlockDevice>>,
+        narf_lib::tcb_arena::TcbArc<crate::volume::Ext2Volume<narf_block::ram::RamBlockDevice>>,
         alloc::sync::Arc<dyn narf_filesystem::FileOps>,
     ),
     &'static str,
@@ -10120,7 +10120,7 @@ fn mount_through_boot_only_guard(
     image: Vec<u8>,
 ) -> (
     Result<
-        alloc::sync::Arc<crate::volume::Ext2Volume<narf_block::SyncBlock>>,
+        narf_lib::tcb_arena::TcbArc<crate::volume::Ext2Volume<narf_block::SyncBlock>>,
         narf_filesystem::FsError,
     >,
     narf_lib::tcb_arena::TcbArc<CountingMemDisk>,
@@ -10274,7 +10274,7 @@ impl narf_block::BlockDevice for RecordingDiscardBlock {
 /// ranges) and the mounted volume.
 fn fitrim_fixture() -> Option<(
     alloc::sync::Arc<RecordingDiscardBlock>,
-    alloc::sync::Arc<crate::volume::Ext2Volume<RecordingDiscardBlock>>,
+    narf_lib::tcb_arena::TcbArc<crate::volume::Ext2Volume<RecordingDiscardBlock>>,
 )> {
     use narf_block::ram::RamBlockDevice;
     use narf_lib::id::DomainId;
@@ -12919,7 +12919,7 @@ kernel_test_in!(
 fn mount_2553(
     img: Vec<u8>,
 ) -> Result<
-    alloc::sync::Arc<crate::volume::Ext2Volume<narf_block::ram::RamBlockDevice>>,
+    narf_lib::tcb_arena::TcbArc<crate::volume::Ext2Volume<narf_block::ram::RamBlockDevice>>,
     &'static str,
 > {
     use narf_block::ram::RamBlockDevice;

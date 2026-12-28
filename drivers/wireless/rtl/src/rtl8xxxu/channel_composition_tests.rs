@@ -15,6 +15,7 @@ use super::*;
 use core::sync::atomic::AtomicBool;
 use narf_capabilities::{Cap, Read};
 use narf_firmware::FirmwareBlob;
+use narf_lib::tcb_arena::TcbArc;
 
 #[path = "active_composition_tests.rs"]
 mod active_composition_tests;
@@ -211,7 +212,7 @@ impl Fixture {
             .map_err(|_| "EU channel native service")?;
         let name = narf_net::iface::register("wlan%d", factory.mac, send_channel);
         narf_net::iface::set_link_state(&name, true);
-        let device = Arc::new(Device::new(&name, service));
+        let device = TcbArc::new(Device::new(&name, service));
         *ACTIVE_CHANNEL.lock() = Some(device.clone());
         narf_net::iface::install_rx_handler(narf_net::tcp_stack::rx_handler);
         narf_net::iface::install_rx_drain(drain_channel);

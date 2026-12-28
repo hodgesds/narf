@@ -1321,7 +1321,7 @@ impl Ixgbe {
     pub unsafe fn bring_up(
         device: &BusDevice,
         cap: &Cap<BusDeviceCap, Write>,
-    ) -> Result<Arc<Self>, IxgbeError> {
+    ) -> Result<TcbArc<Self>, IxgbeError> {
         // SAFETY: same caller-authority as `bring_up_with_config`.
         unsafe { Self::bring_up_with_config(device, cap, queues::QueueConfig::single()) }
     }
@@ -1343,7 +1343,7 @@ impl Ixgbe {
         device: &BusDevice,
         cap: &Cap<BusDeviceCap, Write>,
         queue_config: queues::QueueConfig,
-    ) -> Result<Arc<Self>, IxgbeError> {
+    ) -> Result<TcbArc<Self>, IxgbeError> {
         let dma_device =
             narf_bus::dma::configure_masked(device, u64::MAX).map_err(|_| IxgbeError::NoMemory)?;
 
@@ -1612,7 +1612,7 @@ impl Ixgbe {
             }
         }
 
-        let ixgbe = Arc::new(Self {
+        let ixgbe = TcbArc::new(Self {
             dma_device,
             mmio,
             tx_queues,
@@ -3849,7 +3849,7 @@ impl Ixgbe {
     /// stop its engine, scrub its tables, install the `xfrmdev_ops` and
     /// advertise `esp-hw-offload` / `esp-tx-csum-hw-offload` on the
     /// published interface.
-    pub fn init_ipsec_offload(self: &Arc<Self>) {
+    pub fn init_ipsec_offload(self: &TcbArc<Self>) {
         let env = self.ipsec_env();
         {
             let mut bank = queues::MmioBank::new(&self.mmio);
@@ -3862,7 +3862,7 @@ impl Ixgbe {
         }
         let name = self.ifname();
         let ops = Arc::new(ipsec::IxgbeXfrmOps::new(IxgbeIpsecPort {
-            dev: Arc::downgrade(self),
+            dev: TcbArc::downgrade(self),
         }));
         if narf_net::xfrm::device::set_xfrmdev_ops(name, ops) {
             let _ =
@@ -4084,7 +4084,7 @@ impl narf_power::device_pm::DevicePmOps for Ixgbe {
 }
 
 /// Arena-backed `DevicePmOps` handle; the device stays driver-private.
-struct IxgbePm(Arc<Ixgbe>);
+struct IxgbePm(TcbArc<Ixgbe>);
 
 impl narf_power::device_pm::DevicePmOps for IxgbePm {
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
@@ -4101,7 +4101,7 @@ impl narf_power::device_pm::DevicePmOps for IxgbePm {
 /// xfrm registry until the interface goes, and must not keep a detached
 /// device alive.
 struct IxgbeIpsecPort {
-    dev: alloc::sync::Weak<Ixgbe>,
+    dev: narf_lib::tcb_arena::TcbWeak<Ixgbe>,
 }
 
 impl ipsec::IpsecPort for IxgbeIpsecPort {
@@ -4123,7 +4123,7 @@ impl ipsec::IpsecPort for IxgbeIpsecPort {
 /// through untouched. Installed by `probe` after `iface::register`.
 #[derive(Debug)]
 pub struct IxgbeMtuControl {
-    controller: Arc<Ixgbe>,
+    controller: TcbArc<Ixgbe>,
 }
 
 impl narf_net::iface::DeviceControl for IxgbeMtuControl {
@@ -4320,7 +4320,7 @@ impl crate::HwNic for Ixgbe {
 //
 // The full `Ixgbe` struct owns MMIO + DMA rings and can't be cloned,
 // so the registry holds this thin adapter instead. It owns its
-// `Arc<Ixgbe>` and delegates every method to the struct's own
+// `TcbArc<Ixgbe>` and delegates every method to the struct's own
 // per-device `Interface` / `HwNic` impls — the rings are borrowed
 // out of the controller, so each port's frame rings are its own
 // (i40e's `I40eNicIface` pattern). The old zero-sized sentinel
@@ -4330,7 +4330,7 @@ impl crate::HwNic for Ixgbe {
 #[derive(Debug)]
 pub struct IxgbeNic {
     /// This port's controller; the rings are borrowed out of it.
-    nic: Arc<Ixgbe>,
+    nic: TcbArc<Ixgbe>,
 }
 
 impl narf_net::Interface for IxgbeNic {
@@ -4345,7 +4345,7 @@ impl narf_net::Interface for IxgbeNic {
         // change makes read the programmed `mtu` lock — the branch's
         // old singleton `with_controller` lookup is gone on main
         // (#1633, indexed now) and this Nic already holds its own
-        // `Arc<Ixgbe>`, so per-port MTU comes from `self.nic`.
+        // `TcbArc<Ixgbe>`, so per-port MTU comes from `self.nic`.
         <Ixgbe as narf_net::Interface>::mtu(&self.nic)
     }
     fn link_up(&self) -> bool {
@@ -4494,14 +4494,14 @@ impl Ixgbe {
 /// #795). The vec never shrinks: detaches quiesce the device in
 /// place instead of removing its slot, so a live controller's
 /// cookie stays valid for the kernel lifetime.
-static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<Arc<Ixgbe>>> =
+static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<TcbArc<Ixgbe>>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
 /// The probed controller at `index`, if it is live (probed and not
 /// quiesced by detach/suspend). The index is the cookie probe
 /// assigned (see `CONTROLLERS`); it is stable because the vec never
 /// shrinks.
-fn live_controller(index: usize) -> Option<Arc<Ixgbe>> {
+fn live_controller(index: usize) -> Option<TcbArc<Ixgbe>> {
     CONTROLLERS
         .lock()
         .get(index)
@@ -4612,7 +4612,7 @@ fn ixgbe_link_sample(links: u32) -> crate::publish::LinkSample {
 /// PHC registry handle for one ixgbe port (#4076): weak, so an
 /// open `/dev/ptpN` never keeps a detached controller alive.
 #[derive(Debug)]
-struct IxgbePhcDevice(alloc::sync::Weak<Ixgbe>);
+struct IxgbePhcDevice(narf_lib::tcb_arena::TcbWeak<Ixgbe>);
 impl narf_time::phc::HardwareClock for IxgbePhcDevice {
     fn read_ns(&self) -> Result<u64, i32> {
         self.0.upgrade().ok_or(19)?.clock_read_ns()
@@ -4710,7 +4710,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     narf_net::iface::set_driver_info(&name, "ixgbe", Some("0.1.0"), bus_info);
     narf_net::iface::set_device_control(
         &name,
-        Arc::new(IxgbeMtuControl {
+        TcbArc::new(IxgbeMtuControl {
             controller: dev.clone(),
         }),
     );
@@ -4728,7 +4728,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // PTP hardware clock (#4076): register before publishing the
     // datapath so ethtool ts_info never reports a clock index
     // that /dev/ptpN cannot open. Detach unregisters it.
-    let phc = narf_time::phc::register(Arc::new(IxgbePhcDevice(Arc::downgrade(&dev))));
+    let phc = narf_time::phc::register(Arc::new(IxgbePhcDevice(TcbArc::downgrade(&dev))));
     dev.phc_index.store(phc as i32, Ordering::Release);
     narf_filesystem::devfs_ptp::register();
     dev.init_ipsec_offload();
@@ -4760,7 +4760,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 }
 
 fn spawn_pumps(
-    device: Arc<Ixgbe>,
+    device: TcbArc<Ixgbe>,
     stack_tx_cons: Consumer<Frame, TX_RING_N>,
     tx_prods: Vec<Producer<Frame, TX_RING_N>>,
     tx_cons: Vec<Consumer<Frame, TX_RING_N>>,
@@ -4806,8 +4806,8 @@ fn spawn_pumps(
     }
     // `dev_watchdog`: a timer every `watchdog_timeo` (5 s) that queues
     // the reset when a transmit is stuck; it stops with the device.
-    let weak: alloc::sync::Weak<dyn narf_net::watchdog::NetdevWatchdog> =
-        Arc::downgrade(&device) as _;
+    let weak: narf_lib::tcb_arena::TcbWeak<dyn narf_net::watchdog::NetdevWatchdog> =
+        TcbArc::downgrade(&device) as _;
     narf_net::watchdog::DevWatchdog::start_for_device(weak, TX_TIMEOUT_NS);
     if link_task {
         let d = device.clone();
@@ -4828,7 +4828,7 @@ fn spawn_pumps(
 /// comes first (the timed pass is the whole service without a
 /// vector). The task skips its pass while the device is quiesced or
 /// `recover` is running, and publishes carrier changes.
-async fn ixgbe_link_task(device: Arc<Ixgbe>) {
+async fn ixgbe_link_task(device: TcbArc<Ixgbe>) {
     let mut d = link::AsyncDelay;
     let tick_ns = u64::from(link::SERVICE_TICK_MS) * 1_000_000;
     loop {
@@ -5007,7 +5007,7 @@ fn link_reset_error(e: link::LinkError) -> IxgbeError {
     }
 }
 
-async fn ixgbe_rx_pump(device: Arc<Ixgbe>, q: usize, observe_link: bool) {
+async fn ixgbe_rx_pump(device: TcbArc<Ixgbe>, q: usize, observe_link: bool) {
     // Zero-copy (P-F): take the device-filled DMA buffer straight out of the RX
     // descriptor as a Frame (refilling the slot), with no copy through a scratch
     // buffer + freshly-allocated frame.
@@ -5065,7 +5065,7 @@ async fn ixgbe_rx_pump(device: Arc<Ixgbe>, q: usize, observe_link: bool) {
     }
 }
 
-async fn ixgbe_tx_pump(device: Arc<Ixgbe>, q: usize, mut tx_cons: Consumer<Frame, TX_RING_N>) {
+async fn ixgbe_tx_pump(device: TcbArc<Ixgbe>, q: usize, mut tx_cons: Consumer<Frame, TX_RING_N>) {
     // Zero-copy (P-F): DMA each frame straight out of its own buffer and honor
     // the TxMeta the stack set, instead of copying the payload into a per-slot
     // buffer and forcing plain metadata.
@@ -5079,7 +5079,7 @@ async fn ixgbe_tx_pump(device: Arc<Ixgbe>, q: usize, mut tx_cons: Consumer<Frame
 /// `vt_mailbox_pump_step` no-ops until `configure_vmdq` runs, so the
 /// tick costs nothing on a non-VT device. (Linux takes the mailbox
 /// interrupt; the transmit watchdog is the core `dev_watchdog`.)
-async fn ixgbe_mailbox_pump(device: Arc<Ixgbe>) {
+async fn ixgbe_mailbox_pump(device: TcbArc<Ixgbe>) {
     let tick = narf_time::ns_to_cycles(MAILBOX_POLL_NS);
     loop {
         narf_time::sleep_cycles(tick).await;
@@ -5208,7 +5208,7 @@ pub fn is_probed() -> bool {
 
 /// The live probed controller at `index`, if it exists (see
 /// `live_controller`).
-pub fn controller(index: usize) -> Option<Arc<Ixgbe>> {
+pub fn controller(index: usize) -> Option<TcbArc<Ixgbe>> {
     live_controller(index)
 }
 
@@ -5224,7 +5224,7 @@ pub fn with_controller_mut<R>(index: usize, f: impl FnOnce(&mut Ixgbe) -> R) -> 
         .lock()
         .get_mut(index)
         .filter(|c| !*c.quiesced.lock())
-        .map(|a| f(Arc::get_mut(a).expect("Ixgbe static has multiple owners")))
+        .map(|a| f(TcbArc::get_mut(a).expect("Ixgbe static has multiple owners")))
 }
 
 /// ixgbe PTP clock codec (#4076): the SYSTIM block igb/igc

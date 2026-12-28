@@ -10,8 +10,9 @@
 use super::snapshots::check_ref_counts;
 use super::*;
 use narf_filesystem::{DirOps, FileOps, FsInstance};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
-type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 type Dir = Arc<dyn DirOps>;
 
 fn result(r: Result<(), &'static str>) -> TestResult {

@@ -206,7 +206,7 @@ pub async fn mount(
     devices: Vec<Arc<SyncBlock>>,
     subvol: Option<Subvol>,
     read_only: bool,
-) -> Result<Arc<BtrfsVolume<SyncBlock>>, FsError> {
+) -> Result<TcbArc<BtrfsVolume<SyncBlock>>, FsError> {
     mount_with(source, devices, subvol, read_only, false).await
 }
 
@@ -219,7 +219,7 @@ pub async fn mount_with(
     subvol: Option<Subvol>,
     read_only: bool,
     nologreplay: bool,
-) -> Result<Arc<BtrfsVolume<SyncBlock>>, FsError> {
+) -> Result<TcbArc<BtrfsVolume<SyncBlock>>, FsError> {
     let what = alloc::format!("{subvol:?}");
     // Boxed out of line: a mount's sub-futures are large, and held inline
     // (or merely `Box::pin`ed, whose poll LLVM inlines into the caller)
@@ -252,7 +252,7 @@ async fn mount_inner(
     subvol: Option<Subvol>,
     read_only: bool,
     nologreplay: bool,
-) -> Result<Arc<BtrfsVolume<SyncBlock>>, FsError> {
+) -> Result<TcbArc<BtrfsVolume<SyncBlock>>, FsError> {
     let _serial = MOUNT_LOCK.lock().await;
     let device_name = registered_device_name(source);
     let first = devices.first().cloned().ok_or(FsError::NotFound)?;

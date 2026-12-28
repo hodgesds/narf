@@ -27,7 +27,6 @@
 use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
 
 use narf_block::BlockDevice;
 use narf_filesystem::sysfs::{
@@ -38,12 +37,13 @@ use narf_filesystem::FsError;
 use crate::format as fmt;
 use crate::space_info::{self, SpaceInfo, SpaceReport, NR_RAID_TYPES, RAID_ATTRS};
 use crate::volume::BtrfsVolume;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 /// The directory a filesystem's attributes live in, and the mount they
 /// read through.
 pub(crate) struct Handle<B: BlockDevice> {
-    dir: Arc<Kobject>,
-    view: Weak<BtrfsVolume<B>>,
+    dir: TcbArc<Kobject>,
+    view: TcbWeak<BtrfsVolume<B>>,
 }
 
 impl<B: BlockDevice> core::fmt::Debug for Handle<B> {
@@ -119,7 +119,7 @@ pub(crate) fn uuid_string(uuid: &[u8; 16]) -> String {
 
 /// The space report, read through the registering mount.
 fn report_of<B: BlockDevice + 'static>(
-    view: &Weak<BtrfsVolume<B>>,
+    view: &TcbWeak<BtrfsVolume<B>>,
 ) -> Result<SpaceReport, FsError> {
     let vol = view.upgrade().ok_or(FsError::NotFound)?;
     narf_filesystem::wait_sync(space_info::report(&vol))
@@ -140,7 +140,7 @@ fn info_of(report: &SpaceReport, kind: u64) -> SpaceInfo {
 }
 
 /// Add a read-only attribute computed from the volume.
-fn add_vol_attr<B, F>(dir: &Kobject, view: &Weak<BtrfsVolume<B>>, name: &'static str, show: F)
+fn add_vol_attr<B, F>(dir: &Kobject, view: &TcbWeak<BtrfsVolume<B>>, name: &'static str, show: F)
 where
     B: BlockDevice + 'static,
     F: Fn(&BtrfsVolume<B>) -> Result<String, FsError> + Send + Sync + 'static,
@@ -155,8 +155,11 @@ where
 /// Register everything below `/sys/fs/btrfs/<fsid>/` (`dir`) but
 /// `quota_override` (Linux `btrfs_sysfs_add_mounted`): the top-level
 /// attributes, `features/`, `allocation/` and `devinfo/`.
-pub(crate) fn register<B: BlockDevice + 'static>(vol: &Arc<BtrfsVolume<B>>, dir: &Arc<Kobject>) {
-    let view = Arc::downgrade(vol);
+pub(crate) fn register<B: BlockDevice + 'static>(
+    vol: &TcbArc<BtrfsVolume<B>>,
+    dir: &TcbArc<Kobject>,
+) {
+    let view = TcbArc::downgrade(vol);
     *vol.sysfs_handle().lock() = Some(Handle {
         dir: dir.clone(),
         view: view.clone(),
@@ -181,7 +184,7 @@ pub(crate) fn register<B: BlockDevice + 'static>(vol: &Arc<BtrfsVolume<B>>, dir:
 /// `evicting` now, and `evicted` and `failed` evictions since mount. A
 /// `pending` count that stays up with nothing holding the files open is
 /// space waiting on the reaper.
-fn register_debug<B: BlockDevice + 'static>(dir: &Arc<Kobject>, view: &Weak<BtrfsVolume<B>>) {
+fn register_debug<B: BlockDevice + 'static>(dir: &TcbArc<Kobject>, view: &TcbWeak<BtrfsVolume<B>>) {
     let debug = get_or_create_child(dir, "debug");
     add_vol_attr(&debug, view, "orphans", |vol| {
         let stats = vol.orphan_stats();
@@ -193,7 +196,7 @@ fn register_debug<B: BlockDevice + 'static>(dir: &Arc<Kobject>, view: &Weak<Btrf
 }
 
 /// `btrfs_attrs`, read-only ones.
-fn register_top<B: BlockDevice + 'static>(dir: &Kobject, view: &Weak<BtrfsVolume<B>>) {
+fn register_top<B: BlockDevice + 'static>(dir: &Kobject, view: &TcbWeak<BtrfsVolume<B>>) {
     // `label[0] ? "%s\n" : "%s"`.
     add_vol_attr(dir, view, "label", |vol| {
         let raw = narf_filesystem::wait_sync(vol.read_raw_superblock())?;
@@ -234,7 +237,7 @@ fn register_top<B: BlockDevice + 'static>(dir: &Kobject, view: &Weak<BtrfsVolume
 
 /// `/sys/fs/btrfs/<fsid>/features/`: one file per feature the filesystem
 /// has, reading `1`.
-fn register_features<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>, dir: &Arc<Kobject>) {
+fn register_features<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>, dir: &TcbArc<Kobject>) {
     let features = get_or_create_child(dir, "features");
     let sb = vol.superblock();
     for (name, compat_ro, bit) in FEATURES {
@@ -255,8 +258,8 @@ fn register_features<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>, dir: &Arc<K
 /// mixed one).
 fn register_allocation<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
-    dir: &Arc<Kobject>,
-    view: &Weak<BtrfsVolume<B>>,
+    dir: &TcbArc<Kobject>,
+    view: &TcbWeak<BtrfsVolume<B>>,
 ) {
     let allocation = get_or_create_child(dir, "allocation");
     let v = view.clone();
@@ -320,8 +323,8 @@ pub(crate) fn sync_allocation<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) {
 /// `allocation/<type>/<profile>/{total_bytes,used_bytes}` (`raid_attrs`):
 /// the length and used bytes of the type's groups of that profile.
 fn add_raid_dir<B: BlockDevice + 'static>(
-    type_dir: &Arc<Kobject>,
-    view: &Weak<BtrfsVolume<B>>,
+    type_dir: &TcbArc<Kobject>,
+    view: &TcbWeak<BtrfsVolume<B>>,
     kind: u64,
     index: usize,
 ) {
@@ -390,7 +393,7 @@ pub(crate) fn sync_devinfo<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) {
 
 fn handle<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
-) -> Option<(Arc<Kobject>, Weak<BtrfsVolume<B>>)> {
+) -> Option<(TcbArc<Kobject>, TcbWeak<BtrfsVolume<B>>)> {
     vol.sysfs_handle()
         .lock()
         .as_ref()

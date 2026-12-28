@@ -252,3 +252,71 @@ made readable through the TCB key.
   subset is the sibling shared-registry programme, not
   silently claimed here. `frame_tcb_tagged` stays false
   until FRAME closure + PKS hardware verification.
+
+## No-gaps final closure (same PR, cap/registry)
+
+- **Interior census zero.** Tree-wide `TcbVec<Arc<..>>` is 0
+  (was 34). Every interior payload migrated to
+  `TcbArc`/`TcbWeak` with its owning type: block dispatch
+  `Entry` and `ScsiDevice`; bus `AerListener`; GPU
+  `JobFence`, `DmaFence`, `DrmFence`; filesystem `Dentry`,
+  `Kobject`, `FsInstance`, `SuperActive`, `HidrawList`,
+  `SgFile`, firmware `TcbArc<[u8]>`; net `TxQueue`, `DmaPool`,
+  netfilter `Live`, wireguard `Peer`, TCP `Tcb` cells; power
+  `AcpiDevice`, `PowerSupplyExt`; device-private registries
+  `Igc`, asix `Port`, ath11k `PciNetdev`.
+- **NIC device objects are arena-backed, not PM wrappers
+  only.** The controller objects themselves moved to
+  `TcbArc` (atheros/e100/e1000/ena/forcedeth/i40e/igb/igc/
+  ixgbe/realtek/tg3 NICs, ath11k/asix ports, iwlwifi
+  devices); the PM wrapper now holds a `TcbArc` device, so
+  no plain `Arc` device object sits behind the registry.
+- **aarch64 alias-complete.** Arena frames are carved from
+  2 MiB superchunks whose direct-map block descriptor is
+  retyped Tagged Normal (break-before-make, whole block
+  exclusively arena-owned) before publication, and the
+  adopted early pool's image blocks get the same treatment.
+  The direct-map alias is therefore tag-checked exactly
+  like the window; `stats.alias_blocks` is the census. The
+  earlier "direct-map alias remains Normal" remainder is
+  closed, not documented around.
+- **No for-life FRAME-heap fallback.** Pre-install
+  allocations are bump-carved from a dedicated static early
+  pool (4 MiB, 2 MiB aligned) with bucket free lists, never
+  the global heap; provider refusal post-install fails the
+  allocation instead of spilling to a caller-keyed heap. At
+  install the provider tags the pool pages, drains its free
+  lists into the arena, and carves its remainder as chunk
+  space — live `TcbBox`/`TcbArc` payloads migrate into the
+  arena by ownership transfer (bytes cannot move under live
+  shared pointers; pages become TCB-tagged and frees recycle
+  as arena blocks). `early_pool_stats` is the census;
+  `stats.early_tagged` states whether tagging succeeded.
+  aarch64 install moved after the MMU handoff and kernel-slot
+  reservation so the provider can map/tag at install.
+- **`frame_tcb_tagged` is census-backed, not asserted.**
+  `narf_lib::boundary::frame_tcb_tagged()` reads the
+  live-verified bit frame records only after every
+  trap-table range tagged `FRAME_TCB` on every alias
+  (x86_64 frame confinement); any tagging failure clears
+  it. It stays false on aarch64, where FRAME is the untagged
+  domain by design and the gate refuses closure, and with
+  confinement off. The stale "stays false until FRAME
+  closure + PKS hardware verification" line is superseded:
+  tagging is implemented and live-verified in software;
+  PKS silicon behaviour remains the verification fixture's
+  verdict, not this bit's.
+- **Fence/net/wireless seams.** `DrmFence`/`DmaFence`
+  payloads are `TcbArc<dyn ..>`; `completion_hint` and
+  `drm_leaves` take the fence's own `&TcbArc<dyn ..>`
+  explicitly because a `TcbArc<Self>` receiver breaks dyn
+  compatibility. Net `DeviceControl`/`TxBackpressure`
+  payloads and `NetdevWatchdog` weaks, and the wireless
+  `WirelessNetIface` registry payload, moved to
+  `TcbArc`/`TcbWeak` with their device objects (ath11k
+  netdevs, iwlwifi devices/children). Writeback hosts are
+  `WritebackOpsRef`: arena volumes by `TcbWeak`, plain-`Arc`
+  inode nodes (ext2/FUSE) by `Weak` — inode nodes stay on
+  the tree-wide `Arc<dyn FileOps>`/`Arc<dyn DirOps>` seam,
+  which is the named remainder of this closure, not a
+  silently-claimed migration.

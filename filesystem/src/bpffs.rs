@@ -71,6 +71,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat};
+use narf_lib::tcb_arena::TcbArc;
 
 // Inode identity, Linux `kernel/bpf/inode.c`: every bpffs mount is its own
 // superblock (`get_tree_nodev`) with its own anonymous `st_dev`; the root is
@@ -824,12 +825,12 @@ mod smoke {
 
         const BPF_AT: &str = "/bpffs-smoke";
         const MEM_AT: &str = "/bpffs-smoke-not";
-        let fs = Arc::new(BpfFs::new());
+        let fs = TcbArc::new(BpfFs::new());
         let Ok(bpf_handle) = registry().mount_arc(&authority, BPF_AT, fs.clone()) else {
             return TestResult::Fail("mounting bpffs failed");
         };
         let Ok(mem_handle) =
-            registry().mount_arc(&authority, MEM_AT, Arc::new(MemFs::new("tmpfs")))
+            registry().mount_arc(&authority, MEM_AT, TcbArc::new(MemFs::new("tmpfs")))
         else {
             let _ = registry().unmount(&bpf_handle, BPF_AT);
             return TestResult::Fail("mounting the control tmpfs failed");

@@ -12,6 +12,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_block::scsi_device::{self, ScsiData, ScsiDevice, ScsiInfo, ScsiResult, ScsiTransport};
 use narf_filesystem::scsi_ioctl::{SgIoHdr, INTERFACE_ID, SG_IO, SG_IO_HDR_LEN};
+use narf_lib::tcb_arena::TcbArc;
 
 const EFAULT: i64 = -14;
 const EAGAIN: i64 = -11;
@@ -45,7 +46,7 @@ impl ScsiTransport for Unit {
 }
 
 struct Fixture {
-    device: Arc<ScsiDevice>,
+    device: TcbArc<ScsiDevice>,
     path: Vec<u8>,
 }
 

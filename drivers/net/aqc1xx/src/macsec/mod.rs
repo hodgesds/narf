@@ -51,7 +51,7 @@ pub(crate) mod mss_ingress_registers;
 #[cfg(feature = "builtin")]
 pub(crate) mod tests;
 
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -71,6 +71,8 @@ use crate::hw_atl::utils_defs::{
 use crate::nic::{AqNic, AqNicInner};
 use macsec_api::*;
 use macsec_struct::*;
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 
 /// `ETH_P_PAE`.
 const ETH_P_PAE: u32 = 0x888E;
@@ -1623,14 +1625,14 @@ fn aq_check_txsa_expiration(nic: &mut AqMacsecNic<'_>) {
 /// (Linux reaches the NIC through `macsec_netdev_priv(ctx->netdev)`).
 #[derive(Debug)]
 pub struct AqMacsecOps {
-    nic: Weak<AqNic>,
+    nic: TcbWeak<AqNic>,
 }
 
 impl AqMacsecOps {
     /// The ops of `nic` (`aq_macsec_ops`).
-    pub fn new(nic: &Arc<AqNic>) -> Self {
+    pub fn new(nic: &TcbArc<AqNic>) -> Self {
         Self {
-            nic: Arc::downgrade(nic),
+            nic: TcbArc::downgrade(nic),
         }
     }
 
@@ -1812,7 +1814,7 @@ pub fn aq_macsec_init(nic: &mut AqNicInner) -> AqResult {
 
 /// `nic->ndev->macsec_ops = &aq_macsec_ops`: offer [`AqMacsecOps`] on
 /// the registered interface when `aq_macsec_init` enabled MACsec.
-pub fn aq_macsec_register_ops(nic: &Arc<AqNic>) {
+pub fn aq_macsec_register_ops(nic: &TcbArc<AqNic>) {
     let name = nic.ndev.ifname.get();
     if name.is_empty() || nic.lock().macsec_cfg.is_none() {
         return;

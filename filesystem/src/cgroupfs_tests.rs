@@ -3969,7 +3969,7 @@ fn smoke_cgroup_namespace_mount_root_and_events() -> TestResult {
         attach_pid(&top, READER).map_err(|()| "attaching the namespace's process failed")?;
         unshare_cgroup_ns(READER);
         let mount_ns = crate::MountNamespace::snapshot_global();
-        let fs = Arc::new(CgroupFs::in_namespace(&cgroup_namespace_of(READER)));
+        let fs = TcbArc::new(CgroupFs::in_namespace(&cgroup_namespace_of(READER)));
         mount_ns
             .mount_arc(&crate::bootstrap_mount_authority(), POINT, fs.clone())
             .map_err(|_| "mounting cgroup2 in the mount namespace failed")?;

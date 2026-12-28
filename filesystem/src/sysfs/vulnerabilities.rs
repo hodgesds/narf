@@ -8,7 +8,7 @@
 
 use super::{get_or_create_child, kobject_add_attr, Kobject};
 use crate::procfs::vulnerability_facts;
-use alloc::{format, string::String, sync::Arc};
+use alloc::{format, string::String};
 use narf_arch::speculation::{self, State, X86Controls};
 use narf_arch::x86_64::cpu_bugs::{
     CpuBug, CpuFacts, ARCH_CAP_GDS_NO, ARCH_CAP_IBRS_ALL, ARCH_CAP_ITS_NO, ARCH_CAP_MMIO_NO,
@@ -19,6 +19,7 @@ use narf_arch::x86_64::spec_ctrl::{
     spectre_v2_bug_present, spectre_v2_status, ssb_status, SpectreV2Status, SsbMode, SsbStatus,
 };
 use narf_lib::cpumask::CpuMask;
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Clone, Copy)]
 enum Vulnerability {
@@ -309,7 +310,7 @@ impl Vulnerability {
     }
 }
 
-pub(super) fn populate(cpu_dir: &Arc<Kobject>, online_mask: fn() -> CpuMask) {
+pub(super) fn populate(cpu_dir: &TcbArc<Kobject>, online_mask: fn() -> CpuMask) {
     let dir = get_or_create_child(cpu_dir, "vulnerabilities");
     for (name, issue) in [
         ("spectre_v2", Vulnerability::SpectreV2),

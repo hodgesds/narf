@@ -61,6 +61,7 @@ use super::{TypecConnector, TypecDataRole};
 use crate::fwnode::relative_link;
 use crate::usb_role::kstrtobool;
 use crate::usb_role::sysfs::store_error;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `enum usb_pd_svdm_ver`.
 pub const SVDM_VER_1_0: u8 = 0;
@@ -126,7 +127,7 @@ struct AltState {
     /// `plug[]`).
     partner_mode: Option<Weak<TypecAltmode>>,
     plug_modes: [Option<Weak<TypecAltmode>>; 2],
-    node: Option<Arc<Kobject>>,
+    node: Option<TcbArc<Kobject>>,
 }
 
 /// `struct altmode` / `struct typec_altmode`.
@@ -278,7 +279,7 @@ impl TypecAltmode {
         self.st.lock().driver = driver;
     }
     /// The mode's sysfs node, once published.
-    pub fn kobject(&self) -> Option<Arc<Kobject>> {
+    pub fn kobject(&self) -> Option<TcbArc<Kobject>> {
         self.st.lock().node.clone()
     }
     /// `typec_altmode_get_partner`: a partner or plug mode's port mode, a
@@ -437,7 +438,7 @@ pub fn typec_altmode_get_data_role(alt: &TypecAltmode) -> Option<TypecDataRole> 
 // ── Registration ──────────────────────────────────────────────────────
 
 /// The parent device's node, when it is published.
-fn parent_node(conn: &TypecConnector, parent: AltmodeParent) -> Option<Arc<Kobject>> {
+fn parent_node(conn: &TypecConnector, parent: AltmodeParent) -> Option<TcbArc<Kobject>> {
     let port = conn.port_node()?;
     let port_name = String::from(port.name());
     match parent {
@@ -794,7 +795,7 @@ fn description_show(a: &TypecAltmode) -> String {
 }
 
 /// The `/sys/bus/typec` directory (`bus_register(&typec_bus)`).
-pub fn bus_dir() -> Arc<Kobject> {
+pub fn bus_dir() -> TcbArc<Kobject> {
     let root = narf_filesystem::sysfs::get_root();
     let bus = get_or_create_child(&get_or_create_child(&root, "bus"), "typec");
     let _ = get_or_create_child(&bus, "devices");
@@ -804,7 +805,7 @@ pub fn bus_dir() -> Arc<Kobject> {
 
 /// `device_add` of an alternate mode under `parent`: the node with its
 /// groups, the bus links, then `KOBJ_ADD`. Idempotent.
-fn publish(alt: &Arc<TypecAltmode>, parent: &Arc<Kobject>) {
+fn publish(alt: &Arc<TypecAltmode>, parent: &TcbArc<Kobject>) {
     if alt.kobject().is_some() || !alt.is_registered() {
         return;
     }
@@ -870,7 +871,7 @@ fn publish(alt: &Arc<TypecAltmode>, parent: &Arc<Kobject>) {
 }
 
 /// `device_del`: `KOBJ_REMOVE`, the bus link, the node.
-fn unpublish(alt: &TypecAltmode, node: &Arc<Kobject>) {
+fn unpublish(alt: &TypecAltmode, node: &TcbArc<Kobject>) {
     kobject_emit_uevent(node, UeventAction::Remove);
     if let Some(devices) = bus_dir().get_child("devices") {
         devices.remove_symlink(node.name());

@@ -11,6 +11,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
     task::Waker,
 };
+use narf_lib::tcb_arena::TcbArc;
 use narf_wireless::{
     ap_control::{RadioControlAuthority, RadioEmissionAuthority},
     WirelessNetIface,
@@ -39,7 +40,7 @@ impl Origin {
 }
 pub(super) struct Request {
     pub cancel: Arc<AtomicBool>,
-    pub native: Arc<super::p2p_client::Native>,
+    pub native: TcbArc<super::p2p_client::Native>,
     emission: RadioEmissionAuthority,
     role: narf_net::native_emission::Lifetime,
     pump: Waker,
@@ -54,7 +55,7 @@ impl Request {
         generation: NonZeroU64,
         role: narf_net::native_emission::Lifetime,
         pump: Waker,
-        native: Arc<super::p2p_client::Native>,
+        native: TcbArc<super::p2p_client::Native>,
         origin: Origin,
     ) -> Result<Arc<Self>, &'static str> {
         authority

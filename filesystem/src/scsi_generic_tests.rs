@@ -95,7 +95,7 @@ impl ScsiTransport for Unit {
 /// A registered unit, taken away at the end.
 struct Rig {
     unit: Arc<Unit>,
-    device: Arc<ScsiDevice>,
+    device: TcbArc<ScsiDevice>,
 }
 
 const SYSFS_PARENT: &str = "pcifffd:00/fffd:00:01.0/smoke-hba";
@@ -140,7 +140,7 @@ impl Rig {
         link.strip_prefix("scsi_generic/").map(String::from)
     }
 
-    fn sysfs(&self) -> Option<Arc<Kobject>> {
+    fn sysfs(&self) -> Option<TcbArc<Kobject>> {
         crate::sysfs::block_host::scsi_kobject(self.device.info())
     }
 

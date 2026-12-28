@@ -15,7 +15,7 @@
 //! The record is kept here, not in the filesystems, so that it holds for every
 //! type. A superblock without one belongs to the initial user namespace.
 
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -23,10 +23,11 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::tcb_map::TcbMap;
 
 use crate::{FsInstance, NsOwner};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 struct Owned {
     /// Tells the superblock from a later one that gets the same identity.
-    fs: Weak<dyn FsInstance>,
+    fs: TcbWeak<dyn FsInstance>,
     owner: Arc<dyn NsOwner>,
 }
 
@@ -43,7 +44,7 @@ static OWNED: IrqSafeSpinLock<TcbMap<usize, Owned>> = IrqSafeSpinLock::new(TcbMa
 
 /// `fs`, which was just made, belongs to `owner`; `None` is the initial user
 /// namespace. One that exists already keeps the owner it has.
-pub fn record(fs: &Arc<dyn FsInstance>, owner: Option<Arc<dyn NsOwner>>) {
+pub fn record(fs: &TcbArc<dyn FsInstance>, owner: Option<Arc<dyn NsOwner>>) {
     release_unused();
     let Some(owner) = owner else {
         return;
@@ -54,7 +55,7 @@ pub fn record(fs: &Arc<dyn FsInstance>, owner: Option<Arc<dyn NsOwner>>) {
     }
     let identity = fs.backing_identity();
     let new = Owned {
-        fs: Arc::downgrade(fs),
+        fs: TcbArc::downgrade(fs),
         owner,
     };
     let mut owned = OWNED.lock();

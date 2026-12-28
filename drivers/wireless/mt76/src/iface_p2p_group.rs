@@ -19,8 +19,9 @@
 use super::*;
 use crate::mt7921::firmware_transport::{self as transport, State};
 use crate::mt7921::vif_slots::{Allocation, Link};
-use alloc::sync::Weak;
 use core::sync::atomic::AtomicU8;
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 
 /// Published netdev; the native group vif may or may not be open.
 const LIVE: u8 = 0;
@@ -36,7 +37,7 @@ pub(crate) struct P2pGroupIface {
     name: String,
     mac: [u8; 6],
     cookie: u64,
-    parent: Weak<Mt76Iface>,
+    parent: TcbWeak<Mt76Iface>,
     physical: u64,
     allocation: Allocation,
     phase: AtomicU8,
@@ -61,7 +62,7 @@ impl Mt76Iface {
         name: &str,
         iftype: u32,
         mac: Option<[u8; 6]>,
-    ) -> Result<Arc<P2pGroupIface>, WirelessError> {
+    ) -> Result<TcbArc<P2pGroupIface>, WirelessError> {
         if iftype != 8 {
             return Err(WirelessError::NotSupported);
         }
@@ -111,11 +112,11 @@ impl Mt76Iface {
             .and_then(|cap| cap.derive().ok())
             .ok_or(WirelessError::Denied)?;
         let allocation = self.vif_slots.lock().reserve().map_err(map_error)?;
-        let group = Arc::new(P2pGroupIface {
+        let group = TcbArc::new(P2pGroupIface {
             name: name.into(),
             mac,
             cookie: NEXT_COOKIE.fetch_add(1, Ordering::Relaxed),
-            parent: Arc::downgrade(&parent),
+            parent: TcbArc::downgrade(&parent),
             physical: self.wiphy_id(),
             allocation,
             phase: AtomicU8::new(LIVE),
@@ -174,7 +175,7 @@ impl Mt76Iface {
                 group.phase.store(GONE, Ordering::Release);
                 self.vif_slots.lock().release_retired(group.allocation);
                 let mut slot = self.p2p_group.lock();
-                if slot.as_ref().is_some_and(|g| Arc::ptr_eq(g, &group)) {
+                if slot.as_ref().is_some_and(|g| TcbArc::ptr_eq(g, &group)) {
                     *slot = None;
                 }
             }
@@ -193,13 +194,13 @@ impl Mt76Iface {
 
 impl P2pGroupIface {
     /// The parent while this exact group netdev is its published child.
-    fn current(&self) -> Result<Arc<Mt76Iface>, WirelessError> {
+    fn current(&self) -> Result<TcbArc<Mt76Iface>, WirelessError> {
         let parent = self.parent.upgrade().ok_or(WirelessError::Denied)?;
         let physical = {
             ACTIVE
                 .lock()
                 .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(active, &parent))
+                .is_some_and(|active| TcbArc::ptr_eq(active, &parent))
         };
         let child = {
             parent
@@ -490,7 +491,7 @@ impl Interface for P2pGroupIface {
     }
 }
 
-struct Registered(Arc<P2pGroupIface>);
+struct Registered(TcbArc<P2pGroupIface>);
 impl Interface for Registered {
     fn name(&self) -> &str {
         self.0.name()

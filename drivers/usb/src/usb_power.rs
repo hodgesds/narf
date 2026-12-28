@@ -50,6 +50,7 @@ use narf_power::runtime_pm::RpmStatus;
 use narf_power::runtime_pm_sysfs::{self, RpmSysfsState, RuntimePmSysfs};
 
 use crate::usbdev::UsbDev;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `usbcore.autosuspend`: the idle delay, in seconds, a newly attached
 /// device starts with (`usb_autosuspend_delay`). NARF's default is its
@@ -395,7 +396,7 @@ fn sscanf_int(buf: &[u8]) -> Option<i64> {
 }
 
 /// Populate `power/` under device `dev`'s kobject `k`.
-pub(crate) fn publish_device(k: &Arc<Kobject>, dev: &Arc<UsbDev>) {
+pub(crate) fn publish_device(k: &TcbArc<Kobject>, dev: &Arc<UsbDev>) {
     track(dev);
     let power = get_or_create_child(k, "power");
     {

@@ -6,6 +6,7 @@
 use super::*;
 use narf_filesystem::{FileSystemType, FsError, FsInstance, MountOwner, MountRequest};
 use narf_lib::sync::Once;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Composition point for the Linux ABI's linked filesystem drivers. No
 /// constructor runs here, so fsopen can query support without side effects.
@@ -80,7 +81,7 @@ struct OverlayLayer {
     path: alloc::string::String,
     dir: Arc<dyn narf_filesystem::DirOps>,
     /// Keeps the mount's superblock active (`ofs->fs`, `ovl_upper_mnt`).
-    mount: Arc<narf_filesystem::SuperActive>,
+    mount: TcbArc<narf_filesystem::SuperActive>,
     /// `__mnt_is_readonly` of the mount that `dir` was found on.
     read_only: bool,
 }
@@ -101,7 +102,7 @@ impl OverlayLayer {
         Ok(Self {
             path,
             dir,
-            mount: Arc::clone(&mount.active),
+            mount: TcbArc::clone(&mount.active),
             read_only,
         })
     }
@@ -155,7 +156,7 @@ fn overlay_layer(path: &str, checked: bool) -> Result<OverlayLayer, FsError> {
     overlay_layer_at(&walked)
 }
 
-fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
+fn build_overlay(r: &MountRequest<'_>) -> Result<TcbArc<dyn FsInstance>, FsError> {
     let opts = if r.options.is_empty() {
         r.source
     } else {
@@ -294,7 +295,8 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
         lowers.push(layer.dir);
         mounts.push(layer.mount);
     }
-    let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> = match (upperdir, workdir) {
+    let fs: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> = match (upperdir, workdir)
+    {
         (Some(upper_path), Some(work_path)) => {
             let upper = overlay_layer(upper_path, checked)?;
             let work = overlay_layer(work_path, checked)?;
@@ -324,14 +326,14 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
             }
             mounts.push(upper.mount);
             mounts.push(work.mount);
-            alloc::sync::Arc::new(
+            narf_lib::tcb_arena::TcbArc::new(
                 narf_filesystem::OverlayFs::new("overlay", upper.dir, lowers)
                     .with_options(overlay_opts)
                     .mounted_by(mounter)
                     .on_mounts(mounts),
             )
         }
-        (None, None) => alloc::sync::Arc::new(
+        (None, None) => narf_lib::tcb_arena::TcbArc::new(
             narf_filesystem::OverlayFs::new_read_only("overlay", lowers)
                 .with_options(overlay_opts)
                 .mounted_by(mounter)
@@ -342,7 +344,7 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
     Ok(fs)
 }
 
-fn build_fuse(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
+fn build_fuse(r: &MountRequest<'_>) -> Result<TcbArc<dyn FsInstance>, FsError> {
     let options = narf_filesystem::fuse_conn::FuseMountOptions::parse(r.options)?;
     let task = current_task_id();
     // `make_kuid`/`make_kgid`: `fuse_parse_param` refuses an id that the
@@ -373,7 +375,7 @@ fn build_fuse(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
         })
         .filter(|subtype| !subtype.is_empty())
         .unwrap_or("fuse");
-    let fs = alloc::sync::Arc::new(
+    let fs = narf_lib::tcb_arena::TcbArc::new(
         narf_filesystem::fuse_conn::FuseFs::new(subtype, conn).with_access(
             narf_filesystem::fuse_conn::FuseAccess {
                 user_id,
@@ -408,11 +410,11 @@ fn build_fuse(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
     // it serves traffic, and a failed negotiation leaves the connection
     // uninitialized exactly as an aborted Linux connection would.
     if let Ok(unique) = fs.send_init() {
-        let init_fs = alloc::sync::Arc::clone(&fs);
+        let init_fs = narf_lib::tcb_arena::TcbArc::clone(&fs);
         narf_scheduler::spawn(async move {
             let _ = init_fs.process_init_reply(unique).await;
         });
     }
-    let fs_dyn: alloc::sync::Arc<dyn narf_filesystem::FsInstance> = fs;
+    let fs_dyn: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> = fs;
     Ok(fs_dyn)
 }

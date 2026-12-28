@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use narf_block::disk_policy::{self, DiskPolicy};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 fn check(ok: bool, message: &'static str) -> Result<(), &'static str> {
     if ok {
@@ -39,7 +40,7 @@ fn with_disk(body: impl FnOnce(u32, &Kobject) -> Result<(), &'static str>) -> Te
     verdict(outcome)
 }
 
-fn directory(name: &str) -> Option<Arc<Kobject>> {
+fn directory(name: &str) -> Option<TcbArc<Kobject>> {
     ["devices", "virtual", "block", name]
         .iter()
         .try_fold(get_root(), |at, part| at.get_child(part))

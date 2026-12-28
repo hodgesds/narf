@@ -17,8 +17,9 @@
 //! and never returned to the frame allocator, so a keyed page
 //! can never be reused under its key. Growth therefore cannot
 //! re-key a structure to a caller domain: every buffer a
-//! `TcbVec` ever holds is arena-backed (or, pre-install, a
-//! flagged global-heap fallback it migrates out of on growth).
+//! `TcbVec` ever holds is arena-backed (pre-install buffers
+//! carve from the dedicated early pool this provider adopts
+//! at install; there is no global-heap fallback).
 //!
 //! Keying is gated on frame confinement, exactly like the trap
 //! tables: with `frame_confinement=off` key 15 is still the
@@ -36,9 +37,10 @@
 //! or MTE the pages stay untagged dedicated pages, reachable
 //! like FRAME and never tagged to a registering domain. Both
 //! degradations are stated, not silent: see [`stats`]. The
-//! direct-map alias of an arena frame stays Normal memory
-//! (the same alias shape as the per-domain slab windows);
-//! the window pointer is the checked path.
+//! direct-map alias is closed too: arena frames carve from
+//! 2 MiB superchunks whose direct-map block is retyped
+//! Tagged Normal before any frame is published, so the
+//! untagged alias faults in scope like the window pointer.
 //!
 //! Allocation shape: 64 KiB chunks served by a bump cursor
 //! plus power-of-two free lists (32 B..=64 KiB); larger
@@ -114,9 +116,19 @@ static ARENA: IrqSafeSpinLock<Arena> = IrqSafeSpinLock::new(Arena {
 /// tag 14 on aarch64. Set at install from the frame-confinement
 /// gate and, on aarch64, from what the CPU has.
 static KEYING: AtomicBool = AtomicBool::new(false);
+/// Whether the adopted early pool's pages were actually
+/// TCB-tagged at install (false = confinement off / no
+/// backend / tagging refused; the pool is still dedicated
+/// static storage, never heap, and stats say so).
+static EARLY_TAGGED: AtomicBool = AtomicBool::new(false);
+/// Direct-map 2 MiB blocks retyped Tagged Normal (aarch64
+/// alias closure census; zero on x86_64, where the leaf key
+/// is written on every alias by pageattr instead).
+static ALIAS_BLOCKS: AtomicUsize = AtomicUsize::new(0);
 static CHUNKS: AtomicUsize = AtomicUsize::new(0);
 static KEYED_CHUNKS: AtomicUsize = AtomicUsize::new(0);
 static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
+static EARLY_DRAINING: AtomicBool = AtomicBool::new(false);
 
 /// Arena census for boot logs / tests: chunks carved, chunks
 /// actually TCB-keyed (the rest are the stated degradations:
@@ -128,6 +140,10 @@ pub struct TcbArenaStats {
     pub keyed_chunks: usize,
     pub live_bytes: usize,
     pub keying: bool,
+    /// Early pool adopted at install and its pages TCB-tagged.
+    pub early_tagged: bool,
+    /// aarch64 direct-map blocks retyped Tagged Normal.
+    pub alias_blocks: usize,
 }
 
 pub fn stats() -> TcbArenaStats {
@@ -136,6 +152,8 @@ pub fn stats() -> TcbArenaStats {
         keyed_chunks: KEYED_CHUNKS.load(Ordering::Relaxed),
         live_bytes: LIVE_BYTES.load(Ordering::Relaxed),
         keying: KEYING.load(Ordering::Relaxed),
+        early_tagged: EARLY_TAGGED.load(Ordering::Relaxed),
+        alias_blocks: ALIAS_BLOCKS.load(Ordering::Relaxed),
     }
 }
 
@@ -152,7 +170,120 @@ pub fn install(key_pages: bool) -> bool {
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let key_pages = false;
     KEYING.store(key_pages, Ordering::Release);
-    narf_lib::tcb_arena::install_tcb_arena(alloc, dealloc)
+    // Adopt the early pool before opening the provider:
+    // tag its pages first, so a recycled pool block is
+    // TCB-tagged from first reuse, then install (which drains
+    // the pool free lists into the arena and closes early
+    // allocation), then carve the pool remainder as chunk
+    // space. Install runs at boot quiescence (frame, after
+    // the MMU handoff, before domain dispatch), so tagging
+    // live early allocations cannot race a domain scope.
+    if key_pages {
+        EARLY_TAGGED.store(tag_early_pool(), Ordering::Release);
+    }
+    // Seed the live-byte census with adopted early allocations
+    // and mark the free-list drain inside install: drained
+    // blocks were never counted, so their recycle must not
+    // subtract (install quiescence makes the flag race-free).
+    LIVE_BYTES.fetch_add(
+        narf_lib::tcb_arena::early_pool_live_bytes(),
+        Ordering::Relaxed,
+    );
+    EARLY_DRAINING.store(true, Ordering::Release);
+    let installed = narf_lib::tcb_arena::install_tcb_arena(alloc, dealloc);
+    EARLY_DRAINING.store(false, Ordering::Release);
+    if !installed {
+        LIVE_BYTES.fetch_sub(
+            narf_lib::tcb_arena::early_pool_live_bytes(),
+            Ordering::Relaxed,
+        );
+    }
+    if installed {
+        adopt_early_remainder();
+    }
+    installed
+}
+
+/// Tag the early pool's pages `FRAME_TCB`. x86_64: leaf key
+/// 15 on every alias via pageattr (the pool is dedicated
+/// pages). aarch64: retype its 2 MiB image blocks Tagged
+/// Normal and store tag 14 on every granule; handed-out
+/// pointers already carry tag 14, so they become the checked
+/// path and the untagged image alias faults in scope.
+fn tag_early_pool() -> bool {
+    let (base, bytes, _used) = narf_lib::tcb_arena::early_pool_range();
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: dedicated static pool pages, leaked to the
+        // arena for the kernel's lifetime; every scope that
+        // touches pool storage allows key 15 or runs all-allow,
+        // the arena-chunk contract.
+        unsafe {
+            crate::pageattr::set_va_range_protection_key(
+                base,
+                bytes,
+                narf_lib::id::DomainId::FRAME_TCB.raw(),
+            )
+            .is_ok()
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let Some(root) = crate::bpf_text::kernel_root_for_mapping() else {
+            return false;
+        };
+        let mut at = base & !(0xFu64 << 56);
+        let end = at + bytes;
+        while at < end {
+            // SAFETY: the pool is 2 MiB aligned and a whole
+            // number of blocks, exclusively arena-owned; boot
+            // quiescence per `install`.
+            if !unsafe {
+                crate::aarch64::paging::retag_block_2mb_tagged(root, crate::VirtAddr::new(at))
+            } {
+                return false;
+            }
+            ALIAS_BLOCKS.fetch_add(1, Ordering::Relaxed);
+            at += 1 << 21;
+        }
+        // Store tag 14 on every granule through the tagged
+        // pointer shape owners already hold.
+        let tagged = narf_arch::aarch64::mte::with_tag(base & !(0xFu64 << 56), TCB_TAG);
+        let mut off = 0u64;
+        while off < bytes {
+            // SAFETY: inside the pool just retyped Tagged
+            // Normal; 16-byte granule steps.
+            unsafe { narf_arch::aarch64::mte::stg((tagged + off) as *mut u8) };
+            off += 16;
+        }
+        true
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _ = (base, bytes);
+        false
+    }
+}
+
+/// Carve the early pool's unclaimed remainder as the arena's
+/// first chunk space. The cursor is stable now (install
+/// closed early allocation; a racing claim retires its span
+/// instead of handing it out, and that span simply becomes
+/// chunk bytes). On aarch64 the chunk pointer carries tag 14
+/// like every arena pointer.
+fn adopt_early_remainder() {
+    let (base, bytes, used) = narf_lib::tcb_arena::early_pool_range();
+    if used >= bytes {
+        return;
+    }
+    let mut arena = ARENA.lock();
+    if arena.chunk_end != 0 {
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    let base = narf_arch::aarch64::mte::with_tag(base & !(0xFu64 << 56), TCB_TAG);
+    arena.cursor = (base + used) as usize;
+    arena.chunk_end = (base + bytes) as usize;
 }
 
 /// Bucket for a block of `size` bytes (already at least
@@ -173,6 +304,46 @@ fn block_size(layout: Layout) -> usize {
 #[cfg(target_arch = "aarch64")]
 static WINDOW_NEXT: AtomicU64 = AtomicU64::new(TCB_BASE);
 
+/// Current aarch64 superchunk: physical base of the 2 MiB
+/// block whose direct-map descriptor was retyped Tagged
+/// Normal, and the next uncarved page index in it
+/// (512 = exhausted / none). Its own lock, so window mapping
+/// still runs without the arena lock; the lock is held only
+/// to claim frames (and, once per superchunk, to retype).
+#[cfg(target_arch = "aarch64")]
+static SUPERCHUNK: IrqSafeSpinLock<(u64, usize)> = IrqSafeSpinLock::new((0, 512));
+
+/// Claim `pages` fresh frames for the TCB window from a
+/// retyped 2 MiB superchunk (alias closure, module header).
+/// A request past one superchunk gets a fresh aligned run
+/// with every block retyped the same way. Failure leaks the
+/// frames: alias state is not the plain Normal the frame
+/// allocator expects back.
+#[cfg(target_arch = "aarch64")]
+fn claim_window_frames(pages: usize) -> Option<u64> {
+    if pages > 512 {
+        let order = pages.next_power_of_two().trailing_zeros() as u8;
+        let base = crate::frame::alloc_pages(order).ok()?;
+        let phys = base.start_address().raw();
+        if phys & ((1 << 21) - 1) != 0 || !retag_direct_blocks(phys, pages) {
+            return None;
+        }
+        return Some(phys);
+    }
+    let mut superchunk = SUPERCHUNK.lock();
+    if superchunk.1 + pages > 512 {
+        let base = crate::frame::alloc_pages(9).ok()?;
+        let phys = base.start_address().raw();
+        if phys & ((1 << 21) - 1) != 0 || !retag_direct_blocks(phys, 512) {
+            return None;
+        }
+        *superchunk = (phys, 0);
+    }
+    let phys = superchunk.0 + (superchunk.1 * PAGE) as u64;
+    superchunk.1 += pages;
+    Some(phys)
+}
+
 /// `1 << order` fresh pages in the aarch64 TCB window, Tagged
 /// Normal with [`TCB_TAG`] on every granule, the first `bytes`
 /// zeroed: the tagged address of the first one.
@@ -183,19 +354,20 @@ static WINDOW_NEXT: AtomicU64 = AtomicU64::new(TCB_BASE);
 /// after its first page is leaked rather than freed under its tag.
 #[cfg(target_arch = "aarch64")]
 fn map_window_pages(order: u8, bytes: usize) -> Option<usize> {
-    let base = crate::frame::alloc_pages(order).ok()?;
+    let pages = 1usize << order;
+    let frames_phys = claim_window_frames(pages)?;
     let len = (PAGE as u64) << order;
     let claimed = WINDOW_NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
         next.checked_add(len).filter(|end| *end <= TCB_END)
     });
     let Ok(window) = claimed else {
-        crate::frame::free_pages(base, order);
+        // Frames leak: their direct-map block is already
+        // retyped, so they are not the plain Normal frames
+        // the allocator expects back.
         return None;
     };
     for offset in (0..len).step_by(PAGE) {
-        let frame = crate::frame::PhysFrame::containing(crate::PhysAddr::new(
-            base.start_address().raw() + offset,
-        ));
+        let frame = crate::frame::PhysFrame::containing(crate::PhysAddr::new(frames_phys + offset));
         // SAFETY: an address of the window that only this call has,
         // and a fresh frame that nothing else uses.
         let mapped = unsafe {
@@ -206,9 +378,8 @@ fn map_window_pages(order: u8, bytes: usize) -> Option<usize> {
             )
         };
         if !mapped {
-            if offset == 0 {
-                crate::frame::free_pages(base, order);
-            }
+            // Span and frames leak (never remapped or reused
+            // under the tag); the allocation fails, never a heap.
             return None;
         }
     }
@@ -241,14 +412,36 @@ fn window_block(size: usize) -> *mut u8 {
 /// on every alias when keying is on, zero them, and only then
 /// publish to the bump cursor. Returns false (allocating
 /// nothing the caller can observe) when pages or keying fail;
-/// the lib seam then falls back to the global heap for that
-/// buffer, flagged, rather than failing the registration.
+/// the allocation then fails rather than spilling to a
+/// caller-keyed heap.
 ///
 /// Called with the arena lock held. Keying allocates nothing
-/// (`pageattr::key_fresh_frames`: a static registry, and page
-/// numbers on the stack), so there is no recursion into this
-/// lock; the frame allocator and CPA path are the same ones
-/// trap-table tagging already runs under.
+/// Retype the direct-map 2 MiB blocks covering `pages` frames
+/// at `phys` to Tagged Normal. Whole blocks only: callers
+/// pass superchunk-aligned extents they exclusively own.
+#[cfg(target_arch = "aarch64")]
+fn retag_direct_blocks(phys: u64, pages: usize) -> bool {
+    let Some(root) = crate::bpf_text::kernel_root_for_mapping() else {
+        return false;
+    };
+    let bytes = (pages * PAGE) as u64;
+    let mut at = phys & !((1u64 << 21) - 1);
+    let end = phys + bytes;
+    while at < end {
+        let direct_va = crate::PhysAddr::new(at).kernel_mut_ptr::<u8>() as u64;
+        // SAFETY: superchunk extent exclusively arena-owned,
+        // nothing published into it yet (superchunk claim).
+        if !unsafe {
+            crate::aarch64::paging::retag_block_2mb_tagged(root, crate::VirtAddr::new(direct_va))
+        } {
+            return false;
+        }
+        ALIAS_BLOCKS.fetch_add(1, Ordering::Relaxed);
+        at += 1 << 21;
+    }
+    true
+}
+
 fn carve_chunk(arena: &mut Arena) -> bool {
     let Ok(base) = crate::frame::alloc_pages(CHUNK_ORDER) else {
         return false;
@@ -351,7 +544,7 @@ fn alloc_run(layout: Layout) -> *mut u8 {
                 }
                 // else: partially keyed run leaks (recorded in
                 // pageattr, never reused) and the allocation
-                // fails over to the flagged global fallback.
+                // fails rather than spilling to a heap.
                 return core::ptr::null_mut();
             }
             done += batch;
@@ -428,7 +621,9 @@ unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
         return;
     }
     let need = block_size(layout);
-    LIVE_BYTES.fetch_sub(need, Ordering::Relaxed);
+    if !EARLY_DRAINING.load(Ordering::Acquire) {
+        LIVE_BYTES.fetch_sub(need, Ordering::Relaxed);
+    }
     let mut arena = ARENA.lock();
     match bucket_for(need) {
         Some(bucket) => {
@@ -486,9 +681,19 @@ fn smoke_tcb_arena_keying_state() -> TestResult {
             return TestResult::Fail("aarch64 arena pointer outside TCB window");
         }
     }
-    let (total, live, _at_install) = narf_lib::tcb_arena::fallback_stats();
-    if live > total {
-        return TestResult::Fail("fallback census live exceeds total");
+    let (total, live, at_install) = narf_lib::tcb_arena::early_pool_stats();
+    if live > total || at_install > total {
+        return TestResult::Fail("early-pool census inconsistent");
+    }
+    if !narf_lib::tcb_arena::early_pool_adopted() {
+        return TestResult::Fail("early pool not adopted at install");
+    }
+    if stats.keying && !stats.early_tagged {
+        return TestResult::Fail("keying on but early pool not TCB-tagged");
+    }
+    #[cfg(target_arch = "aarch64")]
+    if stats.keying && stats.alias_blocks == 0 {
+        return TestResult::Fail("keying on but no direct-map alias block retyped");
     }
     TestResult::Pass
 }

@@ -12,7 +12,7 @@ use crate::mount_opts::Discard;
 use narf_filesystem::{DirOps, FileOps, FsInstance};
 use narf_lib::tcb_arena::TcbArc;
 
-type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 
 fn mount(device: &TcbArc<WritableSparseDevice>) -> Result<Vol, &'static str> {
     mount_writable(device.clone()).map_err(|_| "the image did not mount")

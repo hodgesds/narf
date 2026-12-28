@@ -606,7 +606,7 @@ fn smoke_ixgbe_multi_instance_cookie_dispatch() -> TestResult {
         Some(c) => c,
         None => return TestResult::Fail("controller(0) vanished across re-probe"),
     };
-    if alloc::sync::Arc::as_ptr(&after) != alloc::sync::Arc::as_ptr(&ctrl) {
+    if narf_lib::tcb_arena::TcbArc::as_ptr(&after) != narf_lib::tcb_arena::TcbArc::as_ptr(&ctrl) {
         return TestResult::Fail("re-probe replaced controller(0)");
     }
     // The adapter's rx_ring is the NIC's own ring object: compare
@@ -6001,7 +6001,7 @@ fn fake_sriov_enabled(num_vfs: u16) -> narf_bus::sriov::SriovEnabled {
 fn smoke_ixgbe_phc_clock() -> TestResult {
     use narf_net::nic::NicControl;
     let fixture = SriovFixture::new();
-    let device = alloc::sync::Arc::new(fixture.device);
+    let device = narf_lib::tcb_arena::TcbArc::new(fixture.device);
     if device.clock_set_ns(1_500_000_001).is_err() || device.clock_read_ns() != Ok(1_500_000_001) {
         return TestResult::Fail("ixgbe SYSTIM set/read round-trip wrong");
     }
@@ -6057,7 +6057,7 @@ fn smoke_ixgbe_phc_clock() -> TestResult {
         return TestResult::Fail("ixgbe hwtstamp disable refused");
     }
     let index = narf_time::phc::register(alloc::sync::Arc::new(super::IxgbePhcDevice(
-        alloc::sync::Arc::downgrade(&device),
+        narf_lib::tcb_arena::TcbArc::downgrade(&device),
     )));
     device
         .phc_index

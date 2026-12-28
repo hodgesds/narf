@@ -60,7 +60,7 @@ fn mkfs(args: &Args, name: &str, size: u64, tag: u64) -> Result<std::path::PathB
     Ok(img)
 }
 
-fn mount(img: &Path) -> Result<Arc<dyn FsInstance>, String> {
+fn mount(img: &Path) -> Result<TcbArc<dyn FsInstance>, String> {
     let (fsid, node, _) = dev::image_identity(img);
     let dev = TcbArc::new(RecDev::open(img, 512, fsid, node));
     narf::register_root(dev, &fsid)?;

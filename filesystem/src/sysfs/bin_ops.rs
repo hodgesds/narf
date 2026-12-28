@@ -12,13 +12,14 @@
 //! three for one attribute of one kobject without changing the kobject
 //! layout every other projection shares.
 
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::Kobject;
 use crate::FsError;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 /// Fallible bin read: bytes from `offset` into the buffer.
 pub type BinRead = Arc<dyn Fn(u64, &mut [u8]) -> Result<usize, FsError> + Send + Sync>;
@@ -58,17 +59,17 @@ impl core::fmt::Debug for BinOps {
     }
 }
 
-type Entry = (Weak<Kobject>, &'static str, BinOps);
+type Entry = (TcbWeak<Kobject>, &'static str, BinOps);
 
 static OPS: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Attach `ops` to attribute `name` of `kobj` (replacing earlier ones).
-pub fn set(kobj: &Arc<Kobject>, name: &'static str, ops: BinOps) {
+pub fn set(kobj: &TcbArc<Kobject>, name: &'static str, ops: BinOps) {
     let mut g = OPS.lock();
     g.retain(|(k, n, _)| {
-        k.strong_count() > 0 && !(core::ptr::eq(k.as_ptr(), Arc::as_ptr(kobj)) && *n == name)
+        k.strong_count() > 0 && !(core::ptr::eq(k.as_ptr(), TcbArc::as_ptr(kobj)) && *n == name)
     });
-    g.push((Arc::downgrade(kobj), name, ops));
+    g.push((TcbArc::downgrade(kobj), name, ops));
 }
 
 /// Drop every attribute's operations on `kobj`.

@@ -748,8 +748,10 @@ fn smoke_abi_proc2_unshare_newns_copies_current_namespace() -> TestResult {
                 None => return Err("first unshare did not install a namespace"),
             };
             let auth = narf_filesystem::bootstrap_mount_authority();
-            let private: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-                alloc::sync::Arc::new(narf_filesystem::VirtiofsMount::new("nested-private"));
+            let private: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new(
+                    "nested-private",
+                ));
             if first.mount_arc(&auth, "/nested-private", private).is_err() {
                 return Err("private mount setup failed");
             }

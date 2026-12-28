@@ -72,6 +72,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::{
     bootstrap_mount_authority, registry, resolve, DirOps, FileType, FsError, FsInstance, Initramfs,
@@ -329,7 +330,7 @@ fn smoke_mount_pin_hooks_pin_and_release_inner() -> TestResult {
     let handle = match registry().mount_arc_with_source(
         &auth,
         "/fme-pin-disk",
-        Arc::new(MemFs::new("pin-disk-fs")),
+        TcbArc::new(MemFs::new("pin-disk-fs")),
         0,
         Some("/dev/stub_disk"),
     ) {
@@ -648,7 +649,11 @@ fn smoke_mount_lookup_identity_survives_callback_overmount() -> TestResult {
         }
         let selected = ns.resolve_absolute_with_root_identity(FILE, |fs, root, rel, identity| {
             let mounted = ns
-                .mount_arc(&auth, BASE, Arc::new(MemFs::new("identity-namespace-top")))
+                .mount_arc(
+                    &auth,
+                    BASE,
+                    TcbArc::new(MemFs::new("identity-namespace-top")),
+                )
                 .is_ok();
             let inode = crate::resolve_dentry(root, rel).ok();
             mounted
@@ -891,13 +896,13 @@ fn smoke_ns_overmount_stacks() -> TestResult {
     const PATH: &str = "/ns-stack";
 
     if ns
-        .mount_arc(&auth, PATH, alloc::sync::Arc::new(MemFs::new("ns-bottom")))
+        .mount_arc(&auth, PATH, TcbArc::new(MemFs::new("ns-bottom")))
         .is_err()
     {
         return TestResult::Fail("ns bottom mount failed");
     }
     if ns
-        .mount_arc(&auth, PATH, alloc::sync::Arc::new(MemFs::new("ns-top")))
+        .mount_arc(&auth, PATH, TcbArc::new(MemFs::new("ns-top")))
         .is_err()
     {
         return TestResult::Fail("ns overmount rejected — namespace lacks stacking");
@@ -1916,7 +1921,7 @@ kernel_test_in!(
 // Callers pass BLOCKING closures (block-I/O resolvers busy-spin in
 // `poll_blocking`), so holding the IRQ-disabling lock across the closure
 // deadlocked the box under an SMP statx storm. The fix clones the
-// `Arc<dyn FsInstance>` + relative path out, DROPS the lock, THEN runs the
+// `TcbArc<dyn FsInstance>` + relative path out, DROPS the lock, THEN runs the
 // closure.
 //
 // To prove the lock is no longer held across the closure, we perform a
@@ -2288,9 +2293,9 @@ fn smoke_mount_namespace_unmount_drops_after_unlock() -> TestResult {
     const PATH: &str = "/fme11-drop";
     REENTRANT_DROP_RAN.store(0, Ordering::Relaxed);
     let backing = MemFs::new("fme11-drop-backing");
-    let fs = Arc::new(ReentrantDropFs {
+    let fs = TcbArc::new(ReentrantDropFs {
         root: FsInstance::root(&backing),
-    }) as Arc<dyn FsInstance>;
+    }) as TcbArc<dyn FsInstance>;
     let auth = bootstrap_mount_authority();
     let ns = crate::initial_mount_ns();
     if ns.mount_arc(&auth, PATH, fs).is_err() {

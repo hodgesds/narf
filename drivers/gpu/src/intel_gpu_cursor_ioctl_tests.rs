@@ -9,6 +9,7 @@ use super::*;
 use crate::intel_gpu_aux::MmioWindow;
 use crate::intel_gpu_kms::{tests::MockPlatform, Device};
 use narf_filesystem::DrmFence;
+use narf_lib::tcb_arena::TcbArc;
 // Linux drm.h: DRM_IOWR(0xbb, struct drm_mode_cursor2), nine u32 fields.
 const CURSOR2: u32 = drm_uapi::iowr(b'd' as u32, 0xbb, 36);
 struct Worker {
@@ -509,7 +510,7 @@ fn smoke_intel_cursor_writer_dependency_and_handle_close_keep_only_owned_resourc
     let (gem, handle) = make_gem();
     let object = gem.object(handle).unwrap();
     let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
-    let fence = Arc::new(Gate(AtomicBool::new(false)));
+    let fence = TcbArc::new(Gate(AtomicBool::new(false)));
     object.import_fences(vec![fence.clone()], true);
     drop(object);
     request(&cpu, 3, handle, 2, 3);

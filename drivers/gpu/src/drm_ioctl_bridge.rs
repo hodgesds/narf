@@ -34,6 +34,7 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_filesystem::{dma_buf::DmaResvUsage, FsError, IoctlContext};
 use narf_io::DmaBuffer;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use crate::drm::ioctl::{dispatch, DrmIoctlError, DrmIoctlResult, IoctlCmd};
 use crate::drm::render_node::DrmFileCtx;
@@ -226,7 +227,7 @@ pub(crate) struct VirtGpuResource {
     host_owned: bool,
     /// Fence of the last EXECBUFFER that referenced this BO. VIRTGPU_WAIT
     /// consults it the way Linux waits on the GEM object's reservation.
-    pub(crate) last_fence: narf_lib::sync::IrqSafeSpinLock<Option<Arc<VirtGpuFence>>>,
+    pub(crate) last_fence: narf_lib::sync::IrqSafeSpinLock<Option<TcbArc<VirtGpuFence>>>,
     /// The buffer's dma-buf reservation and name, shared by every PRIME fd
     /// and imported handle naming this resource (they share this `Arc`'d
     /// resource). EXECBUFFER adds its fence as a WRITE fence, as Linux
@@ -247,17 +248,19 @@ pub(crate) struct VirtGpuFence {
     /// by whichever query observes it, so the reap instant is the signal
     /// time NARF can report.
     signalled_at_ns: AtomicU64,
+    self_weak: TcbWeak<Self>,
 }
 
 impl VirtGpuFence {
     fn new(
         transport: Arc<narf_drivers_virtio::gpu_pci::SubmittedFence>,
         context: u64,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+    ) -> TcbArc<Self> {
+        TcbArc::new_cyclic(|self_weak| Self {
             transport,
             context,
             signalled_at_ns: AtomicU64::new(0),
+            self_weak: self_weak.clone(),
         })
     }
 
@@ -333,10 +336,11 @@ impl crate::drm::syncobj::DmaFence for VirtGpuFence {
 
     /// A sync_file of a device fence holds the fence itself.
     fn drm_leaves(
-        self: alloc::sync::Arc<Self>,
-    ) -> Option<Vec<alloc::sync::Arc<dyn narf_filesystem::DrmFence>>> {
+        &self,
+        _this: &TcbArc<dyn crate::drm::syncobj::DmaFence>,
+    ) -> Option<Vec<TcbArc<dyn narf_filesystem::DrmFence>>> {
         Some(vec![
-            self as alloc::sync::Arc<dyn narf_filesystem::DrmFence>,
+            self.self_weak.upgrade()? as TcbArc<dyn narf_filesystem::DrmFence>
         ])
     }
 }
@@ -592,12 +596,12 @@ pub struct VirtGpuRenderState {
     context_ready: AtomicBool,
     /// Per-open DRM syncobj table (like Linux's per-DRM-file syncobj IDR). The
     /// DRM native context creates syncobjs during device init and rendering.
-    syncobjs: narf_lib::sync::IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>,
+    syncobjs: narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>,
     /// Successful FENCE_FD_OUT submissions awaiting fd installation, keyed by
     /// the submitting task. The syscall layer consumes its own entry right
     /// after dispatch, so concurrent ioctls sharing one DRM fd cannot attach
     /// one another's sync_file fence.
-    pending_execbuf_fences: narf_lib::sync::IrqSafeSpinLock<Vec<(u64, Arc<VirtGpuFence>)>>,
+    pending_execbuf_fences: narf_lib::sync::IrqSafeSpinLock<Vec<(u64, TcbArc<VirtGpuFence>)>>,
 }
 
 impl core::fmt::Debug for VirtGpuRenderState {
@@ -617,13 +621,15 @@ impl VirtGpuRenderState {
             context_ring_mask: AtomicU64::new(0),
             context_explicit_debug_name: AtomicBool::new(false),
             context_ready: AtomicBool::new(false),
-            syncobjs: narf_lib::sync::IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new()),
+            syncobjs: narf_lib::sync::SharedRegistryLock::new(
+                crate::drm::syncobj::SyncObjTable::new(),
+            ),
             pending_execbuf_fences: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
         }
     }
 
     /// Consume the calling task's FENCE_FD_OUT submission fence.
-    pub(crate) fn take_execbuf_fence(&self) -> Option<Arc<dyn narf_filesystem::DrmFence>> {
+    pub(crate) fn take_execbuf_fence(&self) -> Option<TcbArc<dyn narf_filesystem::DrmFence>> {
         let task = narf_scheduler::current_task_id().raw();
         let mut pending = self.pending_execbuf_fences.lock();
         let index = pending.iter().rposition(|(owner, _)| *owner == task)?;
@@ -1211,7 +1217,7 @@ impl VirtGpuRenderState {
     #[cfg(feature = "amdgpu")]
     pub(crate) fn syncobjs(
         &self,
-    ) -> &narf_lib::sync::IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable> {
+    ) -> &narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable> {
         &self.syncobjs
     }
     /// Whether `handle` is one of this open's virtio-gpu buffers.
@@ -1305,7 +1311,7 @@ pub(crate) async fn wait_virtgpu_render(
 fn virtgpu_wait_request(
     arg: usize,
     state: &VirtGpuRenderState,
-) -> Result<(Option<Arc<VirtGpuFence>>, bool), FsError> {
+) -> Result<(Option<TcbArc<VirtGpuFence>>, bool), FsError> {
     const VIRTGPU_WAIT_NOWAIT: u32 = 1;
     let req: drm_uapi::DrmVirtGpuWaitUapi = read_uapi(arg)?;
     let resource = state.find(req.handle).ok_or(FsError::NotFound)?;
@@ -1725,7 +1731,7 @@ fn dispatch_virtgpu_render_inner(
             // Resolve every handle before submission. Clone the input fences
             // so the IRQ-safe table lock is never held while waiting for GPU
             // completion or for a pipeline slot.
-            let input_fences: Vec<Arc<dyn crate::drm::syncobj::DmaFence>> = {
+            let input_fences: Vec<TcbArc<dyn crate::drm::syncobj::DmaFence>> = {
                 let table = state.syncobjs.lock();
                 for dep in &out_syncobjs {
                     table.get(dep.handle).map_err(|_| invalid_at(line!()))?;
@@ -1803,7 +1809,7 @@ fn dispatch_virtgpu_render_inner(
             for resource in referenced.iter().flatten() {
                 *resource.last_fence.lock() = Some(fence.clone());
                 resource.dma_buf.resv.add_fence(
-                    fence.clone() as Arc<dyn narf_filesystem::DrmFence>,
+                    fence.clone() as TcbArc<dyn narf_filesystem::DrmFence>,
                     narf_filesystem::dma_buf::DmaResvUsage::Write,
                 );
             }
@@ -1817,7 +1823,7 @@ fn dispatch_virtgpu_render_inner(
             // and consume RESET-marked inputs. Handles were prevalidated; if
             // a racing DESTROY removed one meanwhile, it has no remaining
             // userspace observer and can be skipped safely.
-            let sync_fence: Arc<dyn crate::drm::syncobj::DmaFence> = fence;
+            let sync_fence: TcbArc<dyn crate::drm::syncobj::DmaFence> = fence;
             let mut table = state.syncobjs.lock();
             for dep in &in_syncobjs {
                 if dep.reset {
@@ -5920,9 +5926,10 @@ pub(crate) fn wait_atomic_in_fences(arg: u64, context: &dyn IoctlContext) -> Res
                 continue;
             }
             if context.restart_on(FENCE_REPOLL_NS, &mut || {
-                fence
-                    .clone()
-                    .completion_hint(narf_time::monotonic_ns().saturating_add(FENCE_REPOLL_NS))
+                fence.completion_hint(
+                    &fence,
+                    narf_time::monotonic_ns().saturating_add(FENCE_REPOLL_NS),
+                )
             }) {
                 return Err(FsError::WouldBlock);
             }

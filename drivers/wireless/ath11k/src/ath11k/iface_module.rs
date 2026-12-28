@@ -79,6 +79,7 @@ use super::mac_frame::{self as frame, freq_band, Band};
 use super::mac_reg::chan_flag;
 use super::platform::{self, Console, IrqSafeSpinLock, Mutex};
 use super::runtime::{Port, ScanLease, Shared};
+use narf_lib::tcb_arena::TcbArc;
 
 type Io = super::core::Bar0;
 type Irq = super::ce::MsiCeIrq;
@@ -241,9 +242,9 @@ pub struct ModuleNetdev {
 }
 
 /// The one radio (WCN6855 has one pdev). Callbacks find it here.
-static NETDEV: IrqSafeSpinLock<Option<Arc<ModuleNetdev>>> = IrqSafeSpinLock::new(None);
+static NETDEV: IrqSafeSpinLock<Option<TcbArc<ModuleNetdev>>> = IrqSafeSpinLock::new(None);
 
-fn netdev() -> Option<Arc<ModuleNetdev>> {
+fn netdev() -> Option<TcbArc<ModuleNetdev>> {
     NETDEV.lock().clone()
 }
 
@@ -798,7 +799,7 @@ impl ModuleNetdev {
     /// Publish cached station observations at a bounded diagnostic cadence,
     /// through the existing WIFI-v2 extension. Never requests hardware stats,
     /// changes power save or polls a register. No serial logging on this path.
-    async fn station_reports(self: Arc<Self>) {
+    async fn station_reports(self: TcbArc<Self>) {
         use narf_wireless::module_wire as wire;
         loop {
             narf_module_rt::time::sleep_ms(5_000).await;
@@ -1281,7 +1282,7 @@ impl ModuleNetdev {
 
     /// Independent data delivery; a full batch cooperates then drains the
     /// remaining software backlog without waiting for another hardware IRQ.
-    async fn run_data(self: Arc<Self>) {
+    async fn run_data(self: TcbArc<Self>) {
         loop {
             let n = self.service_once().await;
             if self.shared.is_dead() || self.dead.load(Ordering::Acquire) {
@@ -1299,7 +1300,7 @@ impl ModuleNetdev {
     }
 
     /// The MAC control loop task.
-    async fn run(self: Arc<Self>) {
+    async fn run(self: TcbArc<Self>) {
         loop {
             self.service_mac_once().await;
             if self.shared.is_dead() || self.dead.load(Ordering::Acquire) {
@@ -1412,7 +1413,7 @@ impl ModuleNetdev {
         Ok(())
     }
 
-    async fn tx_pump(self: Arc<Self>) {
+    async fn tx_pump(self: TcbArc<Self>) {
         loop {
             let (queued, pending) = {
                 let _gate = self.tx_gate.lock().await;
@@ -1998,7 +1999,7 @@ pub fn register_pci_module(
         return String::from("wlan?");
     }
     let wiphy = encode_register_wiphy(ifindex, mac_addr, &mac);
-    let dev = Arc::new(ModuleNetdev {
+    let dev = TcbArc::new(ModuleNetdev {
         mac_addr,
         vdev_id,
         ifindex,
@@ -2132,7 +2133,7 @@ const POWER_DOWN_BUDGET_MS: u64 = 10_000;
 /// upcall (module exit or the kernel's shutdown hook, where nothing else
 /// may run the executor for us). `true` when the device was powered down
 /// in time.
-fn power_down_sync(dev: Arc<ModuleNetdev>, deinit: bool) -> bool {
+fn power_down_sync(dev: TcbArc<ModuleNetdev>, deinit: bool) -> bool {
     let done = Arc::new(AtomicU32::new(0));
     let flag = done.clone();
     platform::spawn(async move {

@@ -40,7 +40,7 @@
 #![allow(dead_code)]
 
 use alloc::boxed::Box;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicI32, Ordering};
@@ -76,6 +76,8 @@ use crate::hw_atl2::internal::{
 };
 use crate::nic::{AqNic, AqNicInner, AQ_NAPI_BUDGET};
 use crate::ring::{AqRing, AqRingParam, AqRxFrame, AtlRingType, TxTsEvent, TxTsHook};
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 
 /// `enum aq_ptp_state`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -288,7 +290,7 @@ pub struct PtpWork {
 #[derive(Debug, Default)]
 pub struct AqPtp {
     /// `aq_nic` (Linux's `container_of` target).
-    pub owner: Weak<AqNic>,
+    pub owner: TcbWeak<AqNic>,
     /// `struct kernel_hwtstamp_config hwtstamp_config`.
     pub hwtstamp_config: HwTstampConfig,
     /// `ptp_clock`: the `narf_time::phc` index.
@@ -1146,7 +1148,7 @@ pub(crate) fn aq_ptp_napi_poll_work(nic: &AqNic) -> i32 {
 /// `aq_ptp_isr` → `napi_schedule(&aq_ptp->napi)`: the PTP NAPI poll task
 /// polls (`aq_ptp_poll` passes until one completes under budget and
 /// re-enables the PTP vector); the interrupt thread does not.
-pub fn aq_ptp_isr(nic: &Arc<AqNic>) {
+pub fn aq_ptp_isr(nic: &TcbArc<AqNic>) {
     let napi = nic.lock().aq_ptp.as_ref().map(|p| p.napi.clone());
     if let Some(napi) = napi {
         napi.napi_schedule();
@@ -1297,7 +1299,7 @@ pub fn aq_ptp_service_task(nic: &mut AqNicInner) {
 
 /// `aq_ptp_irq_alloc`: `request_irq` on MSI-X / MSI vector
 /// `idx_ptp_vector` for [`aq_ptp_isr`]; `-EINVAL` without one.
-pub fn aq_ptp_irq_alloc(nic: &Arc<AqNic>) -> AqResult {
+pub fn aq_ptp_irq_alloc(nic: &TcbArc<AqNic>) -> AqResult {
     let Some(idx_ptp_vector) = nic.lock().aq_ptp.as_ref().map(|p| p.idx_ptp_vector) else {
         return Ok(());
     };
@@ -1683,7 +1685,7 @@ pub fn aq_ptp_clock_init(nic: &mut AqNicInner, state: AqPtpState) {
 /// the clock enabled on TSG clock 0, the ethertype and four L3/L4
 /// filters reserved, and the clock set (`AQ_PTP_FIRST_INIT`). `owner`
 /// is the NIC the PHC and the poll work reach back to.
-pub fn aq_ptp_init(nic: &mut AqNicInner, idx_ptp_vec: u32, owner: Weak<AqNic>) -> AqResult {
+pub fn aq_ptp_init(nic: &mut AqNicInner, idx_ptp_vec: u32, owner: TcbWeak<AqNic>) -> AqResult {
     let a1_ptp = nic.hw.is_chip_feature(ATL_HW_CHIP_ATLANTIC);
     let a2_ptp = nic.hw.is_chip_feature(ATL_HW_CHIP_ANTIGUA);
     let ops = nic.aq_hw_ops;
@@ -1887,7 +1889,7 @@ fn cancel_delayed_work_sync(ptp: &mut AqPtp) {
 
 /// The `poll_sync` delayed work: sleep, run the callback under the NIC
 /// lock, deliver its EXTTS events, re-arm while it asks to.
-async fn aq_ptp_poll_sync_work(nic: Arc<AqNic>, gen: u32, delay_ms: u32) {
+async fn aq_ptp_poll_sync_work(nic: TcbArc<AqNic>, gen: u32, delay_ms: u32) {
     let mut delay = delay_ms;
     loop {
         narf_time::sleep_ms(u64::from(delay)).await;
@@ -2083,7 +2085,7 @@ pub fn aq_ptp_get_stats(nic: &AqNicInner, data: &mut Vec<u64>) {
 /// runs the `aq_ptp_*` callback.
 #[derive(Debug)]
 pub struct AqPtpClock {
-    nic: Weak<AqNic>,
+    nic: TcbWeak<AqNic>,
     n_ext_ts: u32,
     n_per_out: u32,
     pps: bool,

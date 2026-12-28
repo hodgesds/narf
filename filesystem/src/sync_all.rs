@@ -30,7 +30,6 @@
 //! could not be started. `reboot(2)` does not sync (Linux: "reboot doesn't
 //! sync: do that yourself before calling this").
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbArc;
@@ -61,7 +60,7 @@ pub struct SyncReport {
 
 /// `syncfs` one filesystem through its root (or, for a file-rooted mount,
 /// its root file).
-pub async fn sync_one(fs: &Arc<dyn FsInstance>) -> Result<(), FsError> {
+pub async fn sync_one(fs: &TcbArc<dyn FsInstance>) -> Result<(), FsError> {
     match fs.root_file() {
         Some(file) => file.syncfs().await,
         None => fs.root().syncfs().await,
@@ -71,7 +70,7 @@ pub async fn sync_one(fs: &Arc<dyn FsInstance>) -> Result<(), FsError> {
 /// `iterate_supers(sync_fs_one_sb, &wait)` over `filesystems`: every one is
 /// synced even if an earlier one fails (Linux `sync(2)` ignores per-sb
 /// errors). Returns `(synced, failed)`.
-pub async fn sync_filesystems(filesystems: &[Arc<dyn FsInstance>]) -> (usize, usize) {
+pub async fn sync_filesystems(filesystems: &[TcbArc<dyn FsInstance>]) -> (usize, usize) {
     let mut failed = 0;
     for fs in filesystems {
         if sync_one(fs).await.is_err() {
@@ -240,8 +239,8 @@ mod tests {
             return TestResult::Fail("the baseline sync(2) did not finish");
         };
         let auth = crate::bootstrap_mount_authority();
-        let shared = Arc::new(CountFs::default());
-        let private = Arc::new(CountFs::default());
+        let shared = TcbArc::new(CountFs::default());
+        let private = TcbArc::new(CountFs::default());
         let a = "/__narf_sync_a";
         let b = "/__narf_sync_b";
         let c = "/__narf_sync_bind";

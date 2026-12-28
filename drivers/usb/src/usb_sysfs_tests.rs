@@ -18,7 +18,7 @@ use crate::xhci::PortSpeed;
 
 const PCI: &str = "devices/pci0000:c6/0000:c6:00.4";
 
-fn lookup(path: &str) -> Option<Arc<narf_filesystem::sysfs::Kobject>> {
+fn lookup(path: &str) -> Option<TcbArc<narf_filesystem::sysfs::Kobject>> {
     let mut k = narf_filesystem::sysfs::sysfs_root();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         k = k.get_child(part)?;

@@ -62,10 +62,11 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::format::*;
 use crate::fs::*;
 use crate::UbifsVolume;
+use narf_lib::tcb_arena::TcbArc;
 
 /// One inode as the VFS sees it.
 pub struct UbifsNode {
-    vol: Arc<UbifsVolume>,
+    vol: TcbArc<UbifsVolume>,
     inode: Inode,
     self_weak: Weak<UbifsNode>,
     /// The fscrypt key, once the inode is unlocked (`i_crypt_info`).
@@ -121,7 +122,7 @@ fn ts_ns((sec, nsec): (i64, u32)) -> narf_filesystem::WallNs {
 }
 
 impl UbifsNode {
-    pub(crate) fn new(vol: Arc<UbifsVolume>, inode: Inode) -> Arc<Self> {
+    pub(crate) fn new(vol: TcbArc<UbifsVolume>, inode: Inode) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
             vol,
             inode,
@@ -547,7 +548,7 @@ impl DirOps for UbifsNode {
             return None;
         }
         let child = child.as_any()?.downcast_ref::<UbifsNode>()?;
-        if !Arc::ptr_eq(&child.vol, &self.vol) {
+        if !TcbArc::ptr_eq(&child.vol, &self.vol) {
             return None;
         }
         Some(Box::pin(async move { self.file_open_check(child) }))
@@ -555,7 +556,7 @@ impl DirOps for UbifsNode {
 
     fn dcache_identity(&self) -> (usize, u64, u64) {
         (
-            Arc::as_ptr(&self.vol) as *const () as usize,
+            TcbArc::as_ptr(&self.vol) as *const () as usize,
             0,
             u64::from(self.inode.inum),
         )

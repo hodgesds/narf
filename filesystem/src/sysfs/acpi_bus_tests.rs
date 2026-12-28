@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 fn s(v: &str) -> String {
     String::from(v)
@@ -99,7 +100,7 @@ fn fixture() -> Vec<AcpiSysfsDevice> {
     alloc::vec![root, sybus, pci0, bridge, power, scu, button]
 }
 
-fn walk(root: &Arc<Kobject>, path: &[&str]) -> Result<Arc<Kobject>, &'static str> {
+fn walk(root: &TcbArc<Kobject>, path: &[&str]) -> Result<TcbArc<Kobject>, &'static str> {
     path.iter()
         .try_fold(root.clone(), |node, part| node.get_child(part))
         .ok_or("expected sysfs directory missing")

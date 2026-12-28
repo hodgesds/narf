@@ -34,7 +34,7 @@ pub struct DriverPm {
     name: TcbString,
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
-    ops: Arc<dyn DriverPowerOps>,
+    ops: TcbArc<dyn DriverPowerOps>,
     pub runtime: TcbArc<RuntimePmDevice>,
     system: AtomicBool,
     /// The idle poll is asking the driver. It looks at `system` after it set
@@ -288,7 +288,7 @@ pub fn register(
     name: &str,
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
-    ops: Arc<dyn DriverPowerOps>,
+    ops: TcbArc<dyn DriverPowerOps>,
 ) -> TcbArc<DriverPm> {
     let pm = create(name, cap, device, ops, Arc::new(SchedulerEnv));
     DEVICES.lock().push(pm.clone());
@@ -319,7 +319,7 @@ fn create(
     name: &str,
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
-    ops: Arc<dyn DriverPowerOps>,
+    ops: TcbArc<dyn DriverPowerOps>,
     env: Arc<dyn crate::runtime_pm::RpmEnv>,
 ) -> TcbArc<DriverPm> {
     let parent = narf_bus::pci::upstream_bridge(&device)

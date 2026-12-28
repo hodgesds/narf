@@ -28,6 +28,7 @@ use crate::handlers::{copy_user_cstr, current_task_id};
 use crate::syscall::{SyscallReturn, TrapContext};
 
 use crate::errno::{to_ret as err, *};
+use narf_lib::tcb_arena::TcbArc;
 
 // open-flag bits we honour (shared with the generic open path).
 const O_NONBLOCK: u64 = 0o4000;
@@ -95,8 +96,8 @@ fn namespace_id(task: u64) -> u64 {
 }
 
 /// Build a mount of the IPC namespace visible to the calling task.
-pub fn mount_current_namespace() -> Arc<dyn narf_filesystem::FsInstance> {
-    Arc::new(narf_filesystem::MqueueFs::new(namespace_id(
+pub fn mount_current_namespace() -> TcbArc<dyn narf_filesystem::FsInstance> {
+    TcbArc::new(narf_filesystem::MqueueFs::new(namespace_id(
         current_task_id(),
     )))
 }
@@ -706,7 +707,7 @@ pub(crate) fn mount_reference(
     task: u64,
     path: &str,
     mount_id: Option<u64>,
-) -> Option<(bool, Arc<narf_filesystem::SuperActive>)> {
+) -> Option<(bool, TcbArc<narf_filesystem::SuperActive>)> {
     let (id, root, active) = crate::handlers::mount_reference_at(task, path)?;
     (Some(id) == mount_id).then_some((root, active))
 }

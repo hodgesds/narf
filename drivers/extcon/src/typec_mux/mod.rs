@@ -48,6 +48,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::fwnode::{fwnode_connection_find_matches, fwnode_property_present, DevconMatch, Fwnode};
 use crate::typec::Orientation;
 use crate::usb_role::SysfsParent;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `TYPEC_MUX_MAX_DEVS`: switches (or muxes) one connector may drive.
 pub const TYPEC_MUX_MAX_DEVS: usize = 3;
@@ -283,8 +284,8 @@ pub struct ClassDevice {
     /// `typec_switch_dev_type.name` / `typec_mux_dev_type.name`.
     devtype: &'static str,
     registered: AtomicBool,
-    kobj: IrqSafeSpinLock<Option<Arc<Kobject>>>,
-    parent: IrqSafeSpinLock<Option<Arc<Kobject>>>,
+    kobj: IrqSafeSpinLock<Option<TcbArc<Kobject>>>,
+    parent: IrqSafeSpinLock<Option<TcbArc<Kobject>>>,
 }
 
 impl ClassDevice {
@@ -323,7 +324,7 @@ impl ClassDevice {
         self.registered.store(false, Ordering::Release);
     }
     /// The device's sysfs node, once published.
-    pub fn kobject(&self) -> Option<Arc<Kobject>> {
+    pub fn kobject(&self) -> Option<TcbArc<Kobject>> {
         self.kobj.lock().clone()
     }
 }
@@ -484,14 +485,14 @@ pub fn typec_mux_unregister(mux: &Arc<TypecMuxDev>) {
 }
 
 /// Publish a [`SysfsParent::Deferred`] switch under its parent node.
-pub fn typec_switch_publish_under(sw: &Arc<TypecSwitchDev>, parent: &Arc<Kobject>) {
+pub fn typec_switch_publish_under(sw: &Arc<TypecSwitchDev>, parent: &TcbArc<Kobject>) {
     if sw.dev.is_registered() {
         sysfs::publish(&sw.dev, Some(parent));
     }
 }
 
 /// Publish a [`SysfsParent::Deferred`] mux under its parent node.
-pub fn typec_mux_publish_under(mux: &Arc<TypecMuxDev>, parent: &Arc<Kobject>) {
+pub fn typec_mux_publish_under(mux: &Arc<TypecMuxDev>, parent: &TcbArc<Kobject>) {
     if mux.dev.is_registered() {
         sysfs::publish(&mux.dev, Some(parent));
     }

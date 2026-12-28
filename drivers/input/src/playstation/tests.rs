@@ -31,6 +31,7 @@ use super::report::{
     SensorClock, FEATURE_SEED, INPUT_SEED, OUTPUT_SEED,
 };
 use super::Model;
+use narf_lib::tcb_arena::TcbArc;
 
 type Record = (u16, u16, i32);
 
@@ -283,7 +284,7 @@ fn read(client: &Reader) -> Vec<Record> {
         .collect()
 }
 
-fn supply(last: u8) -> Option<Arc<Kobject>> {
+fn supply(last: u8) -> Option<TcbArc<Kobject>> {
     let name = format!("ps-controller-battery-{}", address(last));
     let class = class_register("power_supply");
     let link = class.get_symlink(&name)?;

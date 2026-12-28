@@ -22,6 +22,7 @@ use crate::htree::{
     dx_node_limit, dx_root_limit, hash_version, DX_NODE_HEAD_OFF, DX_ROOT_HEAD_OFF,
 };
 use crate::volume::Ext2Volume;
+use narf_lib::tcb_arena::TcbArc;
 
 const BS: usize = 65536;
 
@@ -108,7 +109,7 @@ fn indexed_image() -> Vec<u8> {
     img
 }
 
-type Volume = Arc<Ext2Volume<RamBlockDevice>>;
+type Volume = TcbArc<Ext2Volume<RamBlockDevice>>;
 
 fn mount(lbs: u32, img: Vec<u8>) -> Option<Result<Volume, FsError>> {
     let device = RamBlockDevice::from_image(lbs, img);

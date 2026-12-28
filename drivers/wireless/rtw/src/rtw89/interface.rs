@@ -14,6 +14,7 @@ use super::{
 use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use narf_wireless::{
@@ -181,7 +182,7 @@ impl alloc::task::Wake for SleepWake {
         self.0.raise();
     }
 }
-struct SleepTarget<I: Io>(alloc::sync::Weak<Device<I>>);
+struct SleepTarget<I: Io>(narf_lib::tcb_arena::TcbWeak<Device<I>>);
 impl<I: Io> core::fmt::Debug for SleepTarget<I> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("Rtw89SleepOriginalTarget")
@@ -387,7 +388,7 @@ impl<I: Io + 'static> Device<I> {
             })
             .collect())
     }
-    pub(super) fn bind_sleep_target(this: &Arc<Self>) -> bool {
+    pub(super) fn bind_sleep_target(this: &TcbArc<Self>) -> bool {
         let Some(snapshot) = narf_net::iface::snapshot_all()
             .into_iter()
             .find(|entry| entry.name == this.name)
@@ -395,7 +396,7 @@ impl<I: Io + 'static> Device<I> {
             return false;
         };
         *this.registration.lock() = narf_net::iface::OpenStopEvent::observe(&snapshot);
-        let target = Arc::new(SleepTarget(Arc::downgrade(this)));
+        let target = Arc::new(SleepTarget(TcbArc::downgrade(this)));
         if !narf_net::iface::set_open_stop_target(&snapshot, target.clone()) {
             return false;
         }
@@ -1983,7 +1984,7 @@ impl<I: Io + 'static> super::endpoints::Endpoint for Device<I> {
         Device::drain(self)
     }
 }
-pub(super) fn publish<I: Io + 'static>(device: Arc<Device<I>>) -> Result<(), Error> {
+pub(super) fn publish<I: Io + 'static>(device: TcbArc<Device<I>>) -> Result<(), Error> {
     if device.retired.load(Ordering::Acquire) || device.published.load(Ordering::Acquire) {
         return Err(Error::State);
     }
@@ -1996,7 +1997,7 @@ pub(super) fn publish<I: Io + 'static>(device: Arc<Device<I>>) -> Result<(), Err
         .register(&authority, Registered(device.clone()))
         .is_err()
     {
-        super::endpoints::remove(Arc::as_ptr(&device) as *const ());
+        super::endpoints::remove(TcbArc::as_ptr(&device) as *const ());
         return Err(Error::Profile);
     }
     narf_net::iface::register_with_context(
@@ -2007,7 +2008,7 @@ pub(super) fn publish<I: Io + 'static>(device: Arc<Device<I>>) -> Result<(), Err
     );
     let bound = Device::bind_sleep_target(&device);
     if !bound {
-        super::endpoints::remove(Arc::as_ptr(&device) as *const ());
+        super::endpoints::remove(TcbArc::as_ptr(&device) as *const ());
         narf_net::iface::unregister(&device.name);
         narf_net::registry().unregister(&device.name);
         return Err(Error::State);
@@ -2075,7 +2076,7 @@ fn withdraw_inner<I: Io + 'static>(device: &Device<I>, keep: bool) {
 pub(super) fn published<I: Io + 'static>(device: &Device<I>) -> bool {
     device.published.load(Ordering::Acquire)
 }
-struct Registered<I: Io>(Arc<Device<I>>);
+struct Registered<I: Io>(TcbArc<Device<I>>);
 impl<I: Io + 'static> Interface for Registered<I> {
     fn name(&self) -> &str {
         self.0.name()

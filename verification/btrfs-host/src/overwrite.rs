@@ -375,7 +375,7 @@ pub fn run(args: &Args) -> Result<String, String> {
         },
     )?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let open = |img: &Path| -> Result<(TcbArc<RecDev>, Arc<dyn FsInstance>), String> {
+    let open = |img: &Path| -> Result<(TcbArc<RecDev>, TcbArc<dyn FsInstance>), String> {
         let dev = TcbArc::new(RecDev::open(img, 512, fsid, nodesize));
         narf::register_root(dev.clone(), &fsid)?;
         Ok((

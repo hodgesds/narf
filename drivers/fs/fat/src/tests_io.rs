@@ -38,6 +38,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use super::drive;
 use crate::volume::FatVolume;
 use crate::FatVersion;
+use narf_lib::tcb_arena::TcbArc;
 
 const LBS: usize = 512;
 
@@ -434,11 +435,11 @@ impl Image {
     }
 }
 
-fn mount(dev: &Arc<CountingDevice>) -> Option<Arc<FatVolume<CountingDevice>>> {
+fn mount(dev: &Arc<CountingDevice>) -> Option<TcbArc<FatVolume<CountingDevice>>> {
     drive(FatVolume::mount(dev.clone(), DomainId::DRIVER_0))?.ok()
 }
 
-fn lookup(volume: &Arc<FatVolume<CountingDevice>>, name: &str) -> Option<Arc<dyn FileOps>> {
+fn lookup(volume: &TcbArc<FatVolume<CountingDevice>>, name: &str) -> Option<Arc<dyn FileOps>> {
     drive(volume.root().lookup_async(name))?.ok()
 }
 

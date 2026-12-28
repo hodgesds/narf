@@ -12,6 +12,7 @@ use crate::host::block_on;
 use crate::model::{join, parent, Model, Node};
 use crate::narf::dir_at;
 use crate::rng::Rng;
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Clone, Debug)]
 pub enum Op {
@@ -143,7 +144,7 @@ fn name_of(path: &str) -> &str {
 }
 
 impl Workload {
-    pub fn new(seed: u64, model: Model, fs: &Arc<dyn FsInstance>) -> Self {
+    pub fn new(seed: u64, model: Model, fs: &TcbArc<dyn FsInstance>) -> Self {
         let block_size = block_on(fs.statfs()).expect("statfs").block_size as usize;
         Self {
             rng: Rng::new(seed),

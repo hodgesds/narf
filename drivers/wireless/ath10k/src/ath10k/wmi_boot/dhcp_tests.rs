@@ -10,6 +10,7 @@ use alloc::{string::String, sync::Arc};
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::Interface;
 use narf_wireless::{AssociateRequest, ScanRequest, SecurityConfig, WirelessError};
+use narf_lib::tcb_arena::TcbArc;
 #[path = "associated_scan_conversation_tests.rs"]
 mod associated_scan_conversation_tests;
 #[path = "beacon_hint_conversation_tests.rs"]
@@ -327,7 +328,7 @@ impl Harness {
             five_ghz_policy()
         })));
         let current = policy.clone();
-        let device = Arc::new(Device::for_test(
+        let device = TcbArc::new(Device::for_test(
             &name,
             OWN,
             Arc::new(Mutex::new(radio)),

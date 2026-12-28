@@ -19,6 +19,7 @@ use crate::platform::net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use crate::platform::wireless::WirelessNetIface;
 use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 use narf_wireless::{
     AssociateRequest, BssInfo, ScanRequest, SecurityConfig, WirelessConfig, WirelessError,
 };
@@ -421,33 +422,42 @@ type PmFuture<'a> =
 trait Endpoint: Send + Sync {
     fn send(&self, bytes: &[u8], meta: crate::platform::net::TxMeta) -> Result<(), ()>;
     fn drain(&self) -> bool;
-    fn system_park(self: Arc<Self>) -> PmFuture<'static>;
-    fn system_resume(self: Arc<Self>) -> PmFuture<'static>;
+    fn system_park(&self) -> PmFuture<'static>;
+    fn system_resume(&self) -> PmFuture<'static>;
     /// Disconnect: close admission terminally, return the netdev name
     /// for registry withdrawal.
     fn withdraw(&self) -> String;
+    /// Identity of the wrapped device allocation, for retract checks
+    /// against the published adapter.
+    fn device_ptr(&self) -> *const ();
 }
+struct EndpointDevice<C: ControlIo, B: PacketIo, E: Environment>(TcbArc<Device<C, B, E>>);
 impl<C: ControlIo + 'static, B: PacketIo + 'static, E: Environment + 'static> Endpoint
-    for Device<C, B, E>
+    for EndpointDevice<C, B, E>
 {
     fn send(&self, bytes: &[u8], meta: crate::platform::net::TxMeta) -> Result<(), ()> {
-        self.enqueue(bytes, meta)
+        self.0.enqueue(bytes, meta)
     }
     fn drain(&self) -> bool {
-        Device::drain(self)
+        Device::drain(&self.0)
     }
-    fn system_park(self: Arc<Self>) -> PmFuture<'static> {
-        Box::pin(async move { Device::system_park(&self).await })
+    fn system_park(&self) -> PmFuture<'static> {
+        let device = self.0.clone();
+        Box::pin(async move { Device::system_park(&device).await })
     }
-    fn system_resume(self: Arc<Self>) -> PmFuture<'static> {
-        Box::pin(async move { Device::system_resume(&self).await })
+    fn system_resume(&self) -> PmFuture<'static> {
+        let device = self.0.clone();
+        Box::pin(async move { Device::system_resume(&device).await })
     }
     fn withdraw(&self) -> String {
-        self.close();
-        self.name.clone()
+        self.0.close();
+        self.0.name.clone()
+    }
+    fn device_ptr(&self) -> *const () {
+        TcbArc::as_ptr(&self.0).cast()
     }
 }
-static ACTIVE: IrqSafeSpinLock<Option<Arc<dyn Endpoint>>> = IrqSafeSpinLock::new(None);
+static ACTIVE: IrqSafeSpinLock<Option<TcbArc<dyn Endpoint>>> = IrqSafeSpinLock::new(None);
 static CLAIMED: AtomicBool = AtomicBool::new(false);
 /// The USB function (controller, slot) the claim belongs to, built in:
 /// a disconnect of any other dongle must not withdraw this station.
@@ -500,12 +510,12 @@ pub(crate) fn withdraw_active(controller: u8, slot_id: u8) -> Option<String> {
 /// The disconnect came on another CPU while `device` was being published:
 /// take back what it may have missed. Harmless where it found everything.
 #[cfg(feature = "builtin")]
-fn retract<D>(device: &Arc<D>, name: &str) {
+fn retract<D>(device: &TcbArc<D>, name: &str) {
     let stale = {
         let mut active = ACTIVE.lock();
         let ours = active
             .as_ref()
-            .is_some_and(|active| core::ptr::addr_eq(Arc::as_ptr(active), Arc::as_ptr(device)));
+            .is_some_and(|active| active.device_ptr() == TcbArc::as_ptr(device).cast::<()>());
         if ours {
             active.take()
         } else {
@@ -565,7 +575,7 @@ pub(super) fn classify_attach_admission(
 }
 pub async fn wait_attach(
     firmware: Arc<Firmware<UsbControl>>,
-) -> Result<Arc<Device<UsbControl, UsbIo, NativeEnvironment>>, service_runtime::Error> {
+) -> Result<TcbArc<Device<UsbControl, UsbIo, NativeEnvironment>>, service_runtime::Error> {
     loop {
         if firmware.status().stage != super::firmware_transport::Stage::RadioReady
             || firmware.calibration().is_none()
@@ -602,7 +612,7 @@ pub async fn wait_attach(
 /// broader channel/rate profiles remain separate explicit software stages.
 pub async fn attach(
     firmware: Arc<Firmware<UsbControl>>,
-) -> Result<Arc<Device<UsbControl, UsbIo, NativeEnvironment>>, service_runtime::Error> {
+) -> Result<TcbArc<Device<UsbControl, UsbIo, NativeEnvironment>>, service_runtime::Error> {
     if firmware.status().stage != super::firmware_transport::Stage::RadioReady
         || firmware.calibration().is_none()
     {
@@ -662,7 +672,7 @@ pub async fn attach(
     // before publication, rather than leave an RX stream running under DOWN.
     crate::future_heap::build(|| service.park()).await?;
     let name = crate::platform::net::iface::reserve_name("wlan%d");
-    let device = Arc::new(Device::from_boxed_service(name, service));
+    let device = TcbArc::new(Device::from_boxed_service(name, service));
     #[cfg(feature = "builtin")]
     {
         // A disconnect during attach removed the DEVICES entry (and
@@ -674,7 +684,7 @@ pub async fn attach(
         crate::platform::net::registry()
             .register(&authority, Registered(device.clone()))
             .map_err(|_| service_runtime::Error::Profile)?;
-        *ACTIVE.lock() = Some(device.clone());
+        *ACTIVE.lock() = Some(TcbArc::new(EndpointDevice(device.clone())));
         crate::platform::net::iface::register(name, device.mac, send);
         crate::platform::net::iface::set_link_state(name, false);
         let registration =
@@ -695,7 +705,7 @@ pub async fn attach(
     // an administrative target, so it is open from publication on.
     #[cfg(feature = "module")]
     {
-        *ACTIVE.lock() = Some(device.clone());
+        *ACTIVE.lock() = Some(TcbArc::new(EndpointDevice(device.clone())));
         crate::platform::scheduler::spawn(device.clone().module_open());
         crate::module_netdev::attach_usb(
             device.clone(),
@@ -731,7 +741,7 @@ where
         self.failed.load(Ordering::Acquire)
     }
     fn watchdog_step(
-        self: Arc<Self>,
+        self: TcbArc<Self>,
     ) -> core::pin::Pin<Box<dyn core::future::Future<Output = ()> + Send>> {
         Box::pin(async move { self.watchdog().await })
     }
@@ -1087,7 +1097,7 @@ fn wireless_error(error: service_runtime::Error) -> WirelessError {
         _ => WirelessError::HardwareError,
     }
 }
-struct Registered<C: ControlIo, B: PacketIo, E: Environment>(Arc<Device<C, B, E>>);
+struct Registered<C: ControlIo, B: PacketIo, E: Environment>(TcbArc<Device<C, B, E>>);
 impl<C: ControlIo + 'static, B: PacketIo + 'static, E: Environment + 'static> Interface
     for Registered<C, B, E>
 {

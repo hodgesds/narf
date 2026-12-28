@@ -2327,7 +2327,7 @@ struct RegisteredLun {
     idx: usize,
     controller: u8,
     slot_id: u8,
-    device: alloc::sync::Arc<ScsiDevice>,
+    device: narf_lib::tcb_arena::TcbArc<ScsiDevice>,
 }
 
 static SCSI_LUNS: IrqSafeSpinLock<Vec<RegisteredLun>> = IrqSafeSpinLock::new(Vec::new());

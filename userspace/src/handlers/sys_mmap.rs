@@ -3846,11 +3846,11 @@ mod tests {
         let mut contents = vec![0u8; 8192];
         contents[..8].copy_from_slice(b"LOWER-P0");
         contents[4096..4104].copy_from_slice(b"LOWER-P1");
-        let lower = Arc::new(narf_filesystem::MemFs::with_seeds(
+        let lower = TcbArc::new(narf_filesystem::MemFs::with_seeds(
             "ov677-lower",
             &[("pagefile", contents.as_slice())],
         ));
-        let upper = Arc::new(narf_filesystem::MemFs::new("ov677-upper"));
+        let upper = TcbArc::new(narf_filesystem::MemFs::new("ov677-upper"));
         let overlay = narf_filesystem::OverlayFs::new(
             "ov677",
             upper.root(),

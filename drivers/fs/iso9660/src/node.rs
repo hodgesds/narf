@@ -36,6 +36,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use super::dir::{read_directory_record, DirectoryRecord};
 use super::volume::Iso9660Volume;
 use super::SECTOR_SIZE;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Per-node state. ISO 9660 files/directories are immutable — a
 /// node only needs its starting extent + size + cached `Stat`.
@@ -49,7 +50,7 @@ pub struct Iso9660NodeState {
 /// A file or directory in an ISO 9660 volume.
 #[derive(Debug)]
 pub struct Iso9660Node<B: BlockDevice> {
-    pub volume: Arc<Iso9660Volume<B>>,
+    pub volume: TcbArc<Iso9660Volume<B>>,
     pub state: IrqSafeSpinLock<Iso9660NodeState>,
     /// `st_ino`: see [`isofs_get_ino`].
     ino: u64,
@@ -84,7 +85,7 @@ impl<B: BlockDevice + 'static> Iso9660Node<B> {
     /// (the record's logical block and byte offset in it; ignored for a
     /// directory — see [`isofs_get_ino`]).
     pub fn from_record(
-        volume: Arc<Iso9660Volume<B>>,
+        volume: TcbArc<Iso9660Volume<B>>,
         record: &DirectoryRecord,
         (block, offset): (u64, u64),
     ) -> Self {
@@ -159,7 +160,7 @@ impl<B: BlockDevice + 'static> Iso9660Node<B> {
     /// Node for a record found while scanning a directory. A directory's
     /// times come from its own "." record, as Linux reads it.
     async fn from_scanned(
-        volume: &Arc<Iso9660Volume<B>>,
+        volume: &TcbArc<Iso9660Volume<B>>,
         record: &DirectoryRecord,
         pos: (u64, u64),
     ) -> Result<Self, FsError> {
@@ -382,7 +383,11 @@ impl<B: BlockDevice + 'static> DirOps for Iso9660Node<B> {
     }
 
     fn dcache_identity(&self) -> (usize, u64, u64) {
-        (Arc::as_ptr(&self.volume) as *const () as usize, 0, self.ino)
+        (
+            TcbArc::as_ptr(&self.volume) as *const () as usize,
+            0,
+            self.ino,
+        )
     }
 
     fn rcu_walkable(&self) -> bool {
@@ -512,7 +517,7 @@ impl<B: BlockDevice + 'static> DirOps for Iso9660Node<B> {
 /// directory records carry the same `(extent_lba, data_length)`
 /// pair for their own bodies.
 async fn scan_directory<B: BlockDevice + 'static>(
-    volume: &Arc<Iso9660Volume<B>>,
+    volume: &TcbArc<Iso9660Volume<B>>,
     state: &IrqSafeSpinLock<Iso9660NodeState>,
     visit: &mut (dyn FnMut(String, DirectoryRecord, (u64, u64)) -> bool + Send),
 ) -> Result<(), FsError> {

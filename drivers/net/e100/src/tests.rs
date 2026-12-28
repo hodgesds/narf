@@ -190,7 +190,7 @@ kernel_test_in!("drivers/net/e100", smoke_e100_advertisement);
 
 // ── live ──────────────────────────────────────────────────────────
 
-fn live() -> Option<Arc<Port>> {
+fn live() -> Option<TcbArc<Port>> {
     netdev::ports().first().cloned()
 }
 

@@ -10,7 +10,7 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_block::BlockDevice;
@@ -27,6 +27,7 @@ use crate::format::{self, BtrfsKey};
 use crate::inode::InodeItem;
 use crate::out_of_line::boxed;
 use crate::volume::BtrfsVolume;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 /// Linux `STATX_BASIC_STATS` — the fields this driver populates.
 const STATX_BASIC_STATS: u32 = 0x7ff;
@@ -372,7 +373,7 @@ pub fn nested_write_action(
 /// subvolume's fs-tree root reached by descending a `ROOT_ITEM` directory entry.
 #[derive(Debug)]
 pub struct BtrfsNode<B: BlockDevice + 'static> {
-    vol: Weak<BtrfsVolume<B>>,
+    vol: TcbWeak<BtrfsVolume<B>>,
     tree_root: Option<u64>,
     tree_id: Option<u64>,
     ino: u64,
@@ -382,7 +383,7 @@ pub struct BtrfsNode<B: BlockDevice + 'static> {
 
 impl<B: BlockDevice + 'static> BtrfsNode<B> {
     pub fn new(
-        vol: Weak<BtrfsVolume<B>>,
+        vol: TcbWeak<BtrfsVolume<B>>,
         tree_root: Option<u64>,
         ino: u64,
         inode: InodeItem,
@@ -399,7 +400,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     }
 
     fn new_in_subvolume(
-        vol: Weak<BtrfsVolume<B>>,
+        vol: TcbWeak<BtrfsVolume<B>>,
         tree_root: u64,
         tree_id: u64,
         ino: u64,
@@ -547,7 +548,11 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     /// — owner and other entries from the outer triplets, the group triplet
     /// on the mask (on `group::` without one), named entries untouched — and
     /// store it as `btrfs_set_acl` does. No ACL, nothing to do.
-    async fn acl_chmod_locked(&self, vol: &Arc<BtrfsVolume<B>>, perms: u16) -> Result<(), FsError> {
+    async fn acl_chmod_locked(
+        &self,
+        vol: &TcbArc<BtrfsVolume<B>>,
+        perms: u16,
+    ) -> Result<(), FsError> {
         use narf_filesystem::{AclType, PosixAcl};
         let raw = match <Self as FileOps>::get_xattr(self, AclType::Access.xattr_name()).await {
             Ok(raw) => raw,
@@ -595,7 +600,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     /// [`Self::set_acl`] with the decoded ACL and the inode lock held.
     async fn set_acl_locked(
         &self,
-        vol: &Arc<BtrfsVolume<B>>,
+        vol: &TcbArc<BtrfsVolume<B>>,
         ty: narf_filesystem::AclType,
         acl: Option<narf_filesystem::PosixAcl>,
     ) -> Result<(), FsError> {
@@ -627,7 +632,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
         if let Some(blob) = &blob {
             crate::write::check_xattr_size(vol, ty.xattr_name(), blob)?;
         }
-        let vol = Arc::clone(vol);
+        let vol = TcbArc::clone(vol);
         autogrow!(
             vol,
             async {
@@ -650,7 +655,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     /// The volume this node reads through. `NotFound` once the filesystem was
     /// unmounted. A deleted subvolume's tree stays for as long as a node of it
     /// does ([`crate::dead_roots`]).
-    fn volume(&self) -> Result<Arc<BtrfsVolume<B>>, FsError> {
+    fn volume(&self) -> Result<TcbArc<BtrfsVolume<B>>, FsError> {
         self.vol.upgrade().ok_or(FsError::NotFound)
     }
 
@@ -662,7 +667,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     /// tracked live (descent tracks it; an untracked tree's
     /// pinned root may be stale, so writing through it could
     /// resurrect a superseded tree).
-    fn write_volume(&self) -> Result<Arc<BtrfsVolume<B>>, FsError> {
+    fn write_volume(&self) -> Result<TcbArc<BtrfsVolume<B>>, FsError> {
         let vol = self.volume()?;
         let Some(id) = self.tree_id else {
             return Ok(vol);
@@ -1084,7 +1089,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
             }
             let vol = self.volume()?;
             let source_vol = source.volume()?;
-            if !Arc::ptr_eq(&vol, &source_vol) {
+            if !TcbArc::ptr_eq(&vol, &source_vol) {
                 return Err(FsError::CrossDevice);
             }
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
@@ -1258,7 +1263,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     /// tree in the root tree and enter it at its root directory (inode 256).
     async fn load_child(
         &self,
-        vol: &Arc<BtrfsVolume<B>>,
+        vol: &TcbArc<BtrfsVolume<B>>,
         entry: &BtrfsDirEntry,
     ) -> Result<Arc<BtrfsNode<B>>, FsError> {
         match entry.location.item_type {

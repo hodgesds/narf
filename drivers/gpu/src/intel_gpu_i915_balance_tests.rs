@@ -8,6 +8,7 @@ use super::super::super::{engines_param, exec as legacy_exec, make_buffers, set_
 use super::*;
 use crate::intel_gpu_engine::EngineSet;
 use narf_filesystem::{DirOps, DrmFence};
+use narf_lib::tcb_arena::TcbArc;
 
 fn registered(
     gt: &mut GuCGt<Window, Arena>,
@@ -555,7 +556,7 @@ fn smoke_i915_xe_shared_wb_reservations_syncobjs_and_private_vm_lifetimes() -> T
         accepted
     };
     let output = core.fence().unwrap();
-    let exact: Arc<dyn DrmFence> = crate::intel_gpu_fence::CompletionFence::as_drm_fence(&legacy);
+    let exact: TcbArc<dyn DrmFence> = crate::intel_gpu_fence::CompletionFence::as_drm_fence(&legacy);
     assert!(crate::drm::syncobj::to_drm_leaves(&output)
         .iter()
         .any(|f| Arc::ptr_eq(f, &exact)));

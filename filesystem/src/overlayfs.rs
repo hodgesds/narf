@@ -31,6 +31,7 @@ use crate::{
     FsIoctlReply, FsMappingRange, FsStatx, InodeAttrs, InodeKey, NewDirAttrs, NewTimes, Stat,
     StatSync, WallNs, FS_PRIVILEGED_FL,
 };
+use narf_lib::tcb_arena::TcbArc;
 
 /// Prefix used by NARF's backing-store whiteout representation.
 pub const WHITEOUT_PREFIX: &str = ".wh.";
@@ -960,10 +961,10 @@ pub struct OverlayFs {
     /// `DirOps` need not keep its instance alive (btrfs nodes hold only a
     /// weak volume reference), so an overlay built from `instance.root()`
     /// owns the instance too.
-    pinned: TcbVec<Arc<dyn FsInstance>>,
+    pinned: TcbVec<TcbArc<dyn FsInstance>>,
     /// The superblocks that the layers are on (`clone_private_mount`): an
     /// unmount of one goes ahead, and the overlay has it until its own.
-    layer_mounts: IrqSafeSpinLock<TcbVec<Arc<crate::SuperActive>>>,
+    layer_mounts: IrqSafeSpinLock<TcbVec<TcbArc<crate::SuperActive>>>,
 }
 
 impl fmt::Debug for OverlayFs {
@@ -1064,13 +1065,13 @@ impl OverlayFs {
 
     /// Keep `instance` alive for as long as this overlay: its root (or a
     /// directory in it) is one of the layers.
-    pub fn pin_instance(mut self, instance: Arc<dyn FsInstance>) -> Self {
+    pub fn pin_instance(mut self, instance: TcbArc<dyn FsInstance>) -> Self {
         self.pinned.push(instance);
         self
     }
 
     /// Keep the superblocks of the layers active for as long as this overlay.
-    pub fn on_mounts(mut self, layers: Vec<Arc<crate::SuperActive>>) -> Self {
+    pub fn on_mounts(mut self, layers: Vec<TcbArc<crate::SuperActive>>) -> Self {
         self.layer_mounts = IrqSafeSpinLock::new(layers.into_iter().collect());
         self
     }
@@ -1078,7 +1079,7 @@ impl OverlayFs {
 
 impl FsInstance for OverlayFs {
     /// `ovl_put_super` -> `ovl_free_fs`.
-    fn put_super(&self) -> Vec<Arc<crate::SuperActive>> {
+    fn put_super(&self) -> Vec<TcbArc<crate::SuperActive>> {
         core::mem::take(&mut *self.layer_mounts.lock())
             .into_iter()
             .collect()

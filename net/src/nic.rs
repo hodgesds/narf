@@ -2327,7 +2327,7 @@ mod tests {
             [2, 3, 4, 5, 6, 8],
             send,
         ));
-        crate::iface::set_device_control(&name.0, Arc::new(Counts));
+        crate::iface::set_device_control(&name.0, TcbArc::new(Counts));
         let mut b = [0; 24];
         put(&mut b, 0, 0x37);
         b[8] = 0x14;

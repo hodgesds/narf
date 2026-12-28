@@ -18,8 +18,9 @@ use narf_lib::id::DomainId;
 use super::mount_opts::{ErrorsMode, FatOpts};
 use super::tests::{build_fat12_image, poll_once};
 use super::volume::FatVolume;
+use narf_lib::tcb_arena::TcbArc;
 
-type Volume = Arc<FatVolume<RamBlockDevice>>;
+type Volume = TcbArc<FatVolume<RamBlockDevice>>;
 
 /// Clusters of one sector.
 const CLUSTER: usize = 512;

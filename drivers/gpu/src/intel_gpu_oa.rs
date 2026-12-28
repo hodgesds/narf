@@ -30,6 +30,7 @@ use narf_filesystem::{
     FileOps, FileType, FsError, FsFuture, IoctlContext, MmapBacking, MmapLifetime, Mode,
     PrivatePfnMap, ReadOptions, Stat, POLL_ERR, POLL_HUP, POLL_IN,
 };
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{mutex::Mutex, readiness::Readiness, sync::IrqSafeSpinLock};
 
 /// DEFAULT_POLL_FREQUENCY_HZ 200.
@@ -1156,7 +1157,7 @@ pub(crate) async fn observation(
     param: u64,
     user: &dyn IoctlContext,
     queues: QueueLookup<'_>,
-    syncobjs: Option<narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<SyncObjTable>>>,
+    syncobjs: Option<narf_lib::tcb_arena::TcbArc<narf_lib::sync::SharedRegistryLock<SyncObjTable>>>,
 ) -> Result<u64, FsError> {
     errno(match op {
         0 => open(backend, param, user, queues, Gate::PHYSICAL, syncobjs).await,
@@ -1182,7 +1183,7 @@ pub(crate) async fn open(
     user: &dyn IoctlContext,
     queues: QueueLookup<'_>,
     gate: Gate,
-    syncobjs: Option<narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<SyncObjTable>>>,
+    syncobjs: Option<narf_lib::tcb_arena::TcbArc<narf_lib::sync::SharedRegistryLock<SyncObjTable>>>,
 ) -> Result<u64, Error> {
     let device = device_of(backend.as_deref())?;
     let backend = backend.ok_or(FsError::NoDevice)?;
@@ -1648,12 +1649,12 @@ pub(crate) fn add_config(
 
 /// xe_oa_register: `metrics` and `oa` telemetry under the card's primary-minor node.
 /// NARF publishes them only with the OA opt-in, when the unit can exist.
-static METRICS: [IrqSafeSpinLock<Option<Arc<narf_filesystem::sysfs::Kobject>>>; 64] =
+static METRICS: [IrqSafeSpinLock<Option<TcbArc<narf_filesystem::sysfs::Kobject>>>; 64] =
     [const { IrqSafeSpinLock::new(None) }; 64];
-static OA_NODES: [IrqSafeSpinLock<Option<Arc<narf_filesystem::sysfs::Kobject>>>; 64] =
+static OA_NODES: [IrqSafeSpinLock<Option<TcbArc<narf_filesystem::sysfs::Kobject>>>; 64] =
     [const { IrqSafeSpinLock::new(None) }; 64];
 
-pub(crate) fn populate_card(card: u32, node: &Arc<narf_filesystem::sysfs::Kobject>) {
+pub(crate) fn populate_card(card: u32, node: &TcbArc<narf_filesystem::sysfs::Kobject>) {
     if enabled() {
         install_metrics(card, node);
         install_oa(card, node);
@@ -1686,7 +1687,7 @@ pub(crate) fn oa_status_string(card: u32) -> alloc::string::String {
     )
 }
 
-fn install_oa(card: u32, node: &Arc<narf_filesystem::sysfs::Kobject>) {
+fn install_oa(card: u32, node: &TcbArc<narf_filesystem::sysfs::Kobject>) {
     let Some(slot) = OA_NODES.get(card as usize) else {
         return;
     };
@@ -1717,7 +1718,7 @@ fn install_oa(card: u32, node: &Arc<narf_filesystem::sysfs::Kobject>) {
         *slot = Some(oa_kobj);
     }
 }
-fn install_metrics(card: u32, node: &Arc<narf_filesystem::sysfs::Kobject>) {
+fn install_metrics(card: u32, node: &TcbArc<narf_filesystem::sysfs::Kobject>) {
     let Some(slot) = METRICS.get(card as usize) else {
         return;
     };
@@ -1754,7 +1755,7 @@ fn metrics_remove(card: u32, uuid: &[u8; 36]) {
     }
 }
 #[cfg(feature = "kernel-test")]
-pub(crate) fn install_metrics_for_test(card: u32, node: &Arc<narf_filesystem::sysfs::Kobject>) {
+pub(crate) fn install_metrics_for_test(card: u32, node: &TcbArc<narf_filesystem::sysfs::Kobject>) {
     install_metrics(card, node);
     install_oa(card, node);
 }
@@ -2408,7 +2409,7 @@ pub(crate) struct File {
     session: Arc<Session>,
     backend: Arc<dyn UserBackend>,
     gate: Gate,
-    syncobjs: Option<narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<SyncObjTable>>>,
+    syncobjs: Option<narf_lib::tcb_arena::TcbArc<narf_lib::sync::SharedRegistryLock<SyncObjTable>>>,
 }
 impl core::fmt::Debug for File {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

@@ -356,7 +356,7 @@ fn adapter(model: &Arc<Model>, cpus: u16) -> Result<Adapter, ComError> {
 /// A port on a model, taken apart when dropped.
 struct Rig {
     model: Arc<Model>,
-    port: Arc<Port>,
+    port: TcbArc<Port>,
     pollers: Vec<IrqSafeSpinLock<Poller>>,
 }
 

@@ -33,8 +33,9 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{build_ext4_extent_image_sized, poll_once, put_u32};
 use crate::volume::Ext2Volume;
+use narf_lib::tcb_arena::TcbArc;
 
-type Volume = Arc<Ext2Volume<RamBlockDevice>>;
+type Volume = TcbArc<Ext2Volume<RamBlockDevice>>;
 
 const ADD_KEY: u32 = 0xc050_6617;
 const REMOVE_KEY: u32 = 0xc040_6618;
@@ -200,7 +201,7 @@ fn mount(device: Arc<RamBlockDevice>) -> Result<Volume, &'static str> {
 }
 
 fn dir<B: BlockDevice + 'static>(
-    volume: &Arc<Ext2Volume<B>>,
+    volume: &TcbArc<Ext2Volume<B>>,
     parent: &Arc<dyn DirOps>,
     name: &str,
 ) -> Option<Arc<dyn DirOps>> {
@@ -209,7 +210,7 @@ fn dir<B: BlockDevice + 'static>(
 }
 
 fn ino_of<B: BlockDevice + 'static>(
-    volume: &Arc<Ext2Volume<B>>,
+    volume: &TcbArc<Ext2Volume<B>>,
     dir_ino: u32,
     disk_name: &[u8],
 ) -> Option<u32> {
@@ -219,7 +220,7 @@ fn ino_of<B: BlockDevice + 'static>(
 }
 
 fn set_context<B: BlockDevice + 'static>(
-    volume: &Arc<Ext2Volume<B>>,
+    volume: &TcbArc<Ext2Volume<B>>,
     ino: u32,
     ctx: &[u8],
 ) -> bool {
@@ -247,7 +248,7 @@ fn names(dir: &Arc<dyn DirOps>) -> Vec<alloc::string::String> {
 /// `hello.txt` (file nonce fixed, one block of the plaintext), and
 /// `/plain/p` unencrypted. Returns `/enc`'s inode number.
 fn populate<B: BlockDevice + 'static>(
-    volume: &Arc<Ext2Volume<B>>,
+    volume: &TcbArc<Ext2Volume<B>>,
     cx: &Cx,
 ) -> Result<u32, &'static str> {
     let root = volume.root();
@@ -623,7 +624,7 @@ kernel_test_in!(
 fn mount_inline<B: BlockDevice + 'static>(
     device: Arc<B>,
     inlinecrypt: bool,
-) -> Result<Arc<Ext2Volume<B>>, &'static str> {
+) -> Result<TcbArc<Ext2Volume<B>>, &'static str> {
     let policy = crate::mount_opts::PolicyOptions {
         inlinecrypt,
         ..Default::default()
@@ -656,7 +657,7 @@ fn reference_block(disk: &[u8]) -> Result<(), &'static str> {
 
 /// Unlock a fresh mount and read `hello.txt` back.
 fn read_back<B: BlockDevice + 'static>(
-    volume: &Arc<Ext2Volume<B>>,
+    volume: &TcbArc<Ext2Volume<B>>,
     cx: &Cx,
 ) -> Result<(), &'static str> {
     let root = volume.root();

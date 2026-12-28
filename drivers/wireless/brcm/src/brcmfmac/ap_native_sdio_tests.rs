@@ -13,6 +13,7 @@ use narf_drivers_sdio::{
     card::tests::Model,
     card::{Card, Config},
 };
+use narf_lib::tcb_arena::TcbArc;
 type SdioRuntime = Runtime<SdioTransport<Card<Model>>>;
 type SdioDevice = Device<SdioRuntime>;
 static ACTIVE_SDIO: IrqSafeSpinLock<Option<Arc<SdioDevice>>> = IrqSafeSpinLock::new(None);
@@ -34,7 +35,7 @@ fn sdio_shell(name: String, station: Station<SdioRuntime>) -> Arc<SdioDevice> {
     let vht_capabilities = station.vht_capabilities();
     let (rx, consumer) = narf_ipc::channel();
     let (producer, tx) = narf_ipc::channel();
-    let device = Arc::new(Device {
+    let device = TcbArc::new(Device {
         state: Mutex::new(State {
             station,
             rx,
@@ -81,7 +82,7 @@ fn sdio_shell(name: String, station: Station<SdioRuntime>) -> Arc<SdioDevice> {
 }
 struct SdioBound {
     device: Arc<SdioDevice>,
-    iface: Arc<dyn WirelessNetIface>,
+    iface: TcbArc<dyn WirelessNetIface>,
     bus: sdio_ap_model::Handle,
     host: Option<Model>,
     proof: Arc<crate::brcmfmac::provision::Proof>,
@@ -255,7 +256,7 @@ impl SdioBound {
         })
         .map_err(|_| "SDIO AP original admin")?
         .admin;
-        let iface: Arc<dyn WirelessNetIface> = device.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = device.clone();
         narf_wireless::registry::register(iface.clone());
         // Production attachment binds this exact receiver's ndo open/stop
         // target before administrative UP. Exercise the same AP DOWN
@@ -1198,7 +1199,7 @@ fn secondary_ap(joined: bool) -> Result<(), &'static str> {
         })
         .map_err(|_| "SDIO secondary admin authority")?
         .admin;
-        let iface: Arc<dyn WirelessNetIface> = vap.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = vap.clone();
         let source = Arc::new(Source::new());
         let authority = ApControlAuthority::bind(
             admin,
@@ -1529,7 +1530,7 @@ fn p2p_go() -> Result<(), &'static str> {
         })
         .map_err(|_| "SDIO GO admin authority")?
         .admin;
-        let iface: Arc<dyn WirelessNetIface> = go.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = go.clone();
         let source = Arc::new(Source::new());
         let authority = ApControlAuthority::bind(
             admin,

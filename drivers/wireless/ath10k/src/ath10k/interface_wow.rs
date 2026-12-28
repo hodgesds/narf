@@ -10,6 +10,7 @@
 //! be in D3) no worker, control path or recovery can reach its BAR/CE/WMI.
 use super::*;
 use core::task::{Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 use narf_wireless::{WowlanConfig, WowlanSupport};
 use wmi_runtime::wow;
 
@@ -67,7 +68,7 @@ impl<V> Slot<V> {
 
 /// A WoW-armed generation awaiting system resume.
 pub(in crate::ath10k) struct Suspended<T: Hif + HostMemory + HttMemory> {
-    device: Arc<Device<T>>,
+    device: TcbArc<Device<T>>,
     resume: Arc<Slot<()>>,
     resumed: Arc<Slot<Result<wow::WakeReport, Error>>>,
 }
@@ -121,7 +122,7 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
     /// [`Arming::armed`] awaited.
     #[allow(clippy::type_complexity)]
     pub(in crate::ath10k) fn wow_suspend(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
     ) -> Result<Option<(Arming<T>, impl core::future::Future<Output = ()> + 'static)>, Error> {
         let Some(config) = self.wow.config.lock().clone() else {
             return Ok(None);
@@ -203,7 +204,7 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
 
 /// A WoW suspend whose holder task is running but not yet acknowledged.
 pub(in crate::ath10k) struct Arming<T: Hif + HostMemory + HttMemory> {
-    device: Arc<Device<T>>,
+    device: TcbArc<Device<T>>,
     armed: Arc<Slot<Result<(), Error>>>,
     resume: Arc<Slot<()>>,
     resumed: Arc<Slot<Result<wow::WakeReport, Error>>>,
@@ -246,7 +247,7 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Suspended<T> {
         self.device.kick();
         Ok(report)
     }
-    pub(in crate::ath10k) fn device(&self) -> &Arc<Device<T>> {
+    pub(in crate::ath10k) fn device(&self) -> &TcbArc<Device<T>> {
         &self.device
     }
 }

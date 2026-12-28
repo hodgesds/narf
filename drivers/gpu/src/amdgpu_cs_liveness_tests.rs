@@ -7,6 +7,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::SharedRegistryLock;
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 struct Faults {
     ring: u32,
     ready: AtomicBool,
@@ -18,7 +19,7 @@ impl Submitter for Faults {
         _: &'a VmState,
         _: &'a Submission,
         _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-        _: &'a [Arc<dyn narf_filesystem::DrmFence>],
+        _: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
@@ -185,7 +186,7 @@ fn cs_kernel_dependency_wait_refuses_terminal_card() -> TestResult {
     // it need not wait for a timeout or the quarantined admission mutex.
     let result = narf_scheduler::block_on_spin(wait_kernel(
         CARD,
-        alloc::vec![Arc::new(Never) as Arc<dyn narf_filesystem::DrmFence>],
+        alloc::vec![Arc::new(Never) as TcbArc<dyn narf_filesystem::DrmFence>],
         narf_time::monotonic_ns(),
         false,
     ));
@@ -223,7 +224,7 @@ fn cs_kill_ends_the_wait_for_a_reset() -> TestResult {
             _: &'a VmState,
             _: &'a Submission,
             _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-            _: &'a [Arc<dyn narf_filesystem::DrmFence>],
+            _: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
         ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
             Box::pin(async { Err(FsError::Canceled) })
         }
@@ -354,15 +355,15 @@ fn cs_refuses_a_space_that_maps_an_abandoned_clear() -> TestResult {
         }
     }
     #[derive(Debug)]
-    struct Clearer(SharedRegistryLock<Vec<Arc<Fence>>>);
+    struct Clearer(SharedRegistryLock<Vec<TcbArc<Fence>>>);
     impl crate::amdgpu_gem::VramClear for Clearer {
         fn clear(
             &self,
             _: u64,
             _: u64,
             _: Arc<dyn Send + Sync>,
-        ) -> Result<Arc<dyn narf_filesystem::DrmFence>, FsError> {
-            let fence = Arc::new(Fence(AtomicU8::new(0)));
+        ) -> Result<TcbArc<dyn narf_filesystem::DrmFence>, FsError> {
+            let fence = TcbArc::new(Fence(AtomicU8::new(0)));
             self.0.lock().push(fence.clone());
             Ok(fence)
         }
@@ -470,7 +471,7 @@ fn cs_job_fence_reports_its_engines_signal_time() -> TestResult {
             _: &'a VmState,
             _: &'a Submission,
             _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-            _: &'a [Arc<dyn narf_filesystem::DrmFence>],
+            _: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
         ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
             Box::pin(async { Err(FsError::Unsupported) })
         }
@@ -531,7 +532,7 @@ impl Submitter for WaitRecorder {
         _: &'a VmState,
         _: &'a Submission,
         _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-        _: &'a [Arc<dyn narf_filesystem::DrmFence>],
+        _: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
@@ -573,7 +574,7 @@ fn cs_job_fence_wait_parks_on_the_engines_wait() -> TestResult {
     let recorder = Arc::new(WaitRecorder::new());
     let engine: Arc<dyn Submitter> = recorder.clone();
     let fence = JobFence::new(&engine, CARD, 7, 1);
-    let wait = |fence: &Arc<JobFence>| crate::drm::syncobj::DmaFence::wait(&**fence, 1_000_000);
+    let wait = |fence: &TcbArc<JobFence>| crate::drm::syncobj::DmaFence::wait(&**fence, 1_000_000);
     if wait(&fence) || recorder.calls() != 1 {
         return TestResult::Fail("an uncompleted fence did not park on the engine's wait once");
     }

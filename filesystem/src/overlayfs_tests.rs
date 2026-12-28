@@ -20,6 +20,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::overlayfs::{OverlayOpts, OverlayRequest, WHITEOUT_PREFIX};
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, MemFs, OverlayFs};
+use narf_lib::tcb_arena::TcbArc;
 
 const REDIRECT: &str = "trusted.overlay.redirect";
 const METACOPY: &str = "trusted.overlay.metacopy";
@@ -38,7 +39,7 @@ pub(crate) fn now<F: Future>(future: F) -> F::Output {
 }
 
 pub(crate) fn layer(name: &'static str) -> Arc<dyn DirOps> {
-    let fs: Arc<dyn FsInstance> = Arc::new(MemFs::new(name));
+    let fs: TcbArc<dyn FsInstance> = Arc::new(MemFs::new(name));
     fs.root()
 }
 

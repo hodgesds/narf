@@ -1174,7 +1174,7 @@ sysfs, and rtnetlink consume the same snapshots rather than constructing
 compatibility-only values.
 
 Wired drivers may install `iface::set_device_control(name,
-Arc<dyn DeviceControl>)` after registration. `DeviceControl::configure`
+TcbArc<dyn DeviceControl>)` after registration. `DeviceControl::configure`
 receives the proposed `DeviceConfig` (MTU, MAC, promiscuity, all-multicast and
 hardware-address lists) with the registry lock released. The multicast list has
 the groups of IPv6 addresses, but not 224.0.0.1 nor those of sockets

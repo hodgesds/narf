@@ -500,7 +500,7 @@ impl Drop for ControlLease<'_> {
 
 // Failed initialization retains all DMA and BAR ownership. A failed reset
 // cannot prove that the controller has stopped touching its old rings.
-static RETAINED: IrqSafeSpinLock<TcbVec<Arc<Igc>>> = IrqSafeSpinLock::new(TcbVec::new());
+static RETAINED: IrqSafeSpinLock<TcbVec<TcbArc<Igc>>> = IrqSafeSpinLock::new(TcbVec::new());
 static NEXT_COOKIE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IrqRoute {
@@ -676,14 +676,14 @@ impl Igc {
     pub unsafe fn bring_up(
         device: &BusDevice,
         cap: &Cap<BusDeviceCap, Write>,
-    ) -> Result<Arc<Self>, IgcError> {
+    ) -> Result<TcbArc<Self>, IgcError> {
         pci_current(cap, || Self::bring_up_current(device, cap))?
     }
 
     fn bring_up_current(
         device: &BusDevice,
         cap: &Cap<BusDeviceCap, Write>,
-    ) -> Result<Arc<Self>, IgcError> {
+    ) -> Result<TcbArc<Self>, IgcError> {
         narf_bus::pci::prepare_memory_probe(cap, device).map_err(|_| IgcError::BarMapFailed)?;
         // SAFETY: caller's exclusive ownership contract.
         let mmio = unsafe { map_bar_control(device, 0) }.map_err(|_| IgcError::BarMapFailed)?;
@@ -734,7 +734,7 @@ impl Igc {
         let irq_vector = irq_routes.first().map(|r| r.vector);
         let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
         let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
-        let controller = Arc::new(Self {
+        let controller = TcbArc::new(Self {
             hw,
             device: *device,
             dma,
@@ -876,7 +876,7 @@ impl Igc {
     }
     /// Each queue's own TX pool, in queue order, for the stack's zero-copy
     /// acquire: a frame is built in the pool of the queue it is sent on.
-    fn tx_pools(&self) -> Vec<Arc<narf_io::pool::DmaPool>> {
+    fn tx_pools(&self) -> Vec<TcbArc<narf_io::pool::DmaPool>> {
         self.queues().iter().map(|q| q.tx_pool().clone()).collect()
     }
     /// The CPU queue `q`'s MSI-X vector is delivered to, where its receive
@@ -1965,7 +1965,7 @@ impl narf_net::txq::TxBackpressure for Igc {
     fn tx_queue_count(&self) -> u16 {
         self.num_queues() as u16
     }
-    fn tx_queue(&self, q: u16) -> Option<Arc<narf_net::txq::TxQueue>> {
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<narf_net::txq::TxQueue>> {
         self.queues
             .get(usize::from(q))
             .map(|queue| queue.txq().clone())
@@ -2073,7 +2073,7 @@ impl narf_power::device_pm::DevicePmOps for Igc {
 }
 
 /// Arena-backed `DevicePmOps` handle; the controller stays driver-private.
-struct IgcPm(Arc<Igc>);
+struct IgcPm(TcbArc<Igc>);
 
 impl narf_power::device_pm::DevicePmOps for IgcPm {
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
@@ -2124,7 +2124,7 @@ pub fn with_controller<R>(f: impl FnOnce(&Igc) -> R) -> Option<R> {
         .cloned();
     c.map(|c| f(&c))
 }
-fn by_cookie(cookie: u64) -> Option<Arc<Igc>> {
+fn by_cookie(cookie: u64) -> Option<TcbArc<Igc>> {
     RETAINED
         .lock()
         .iter()
@@ -2191,7 +2191,8 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     enable_receive_coalescing(&name);
     narf_net::iface::set_tx_backpressure(&name, controller.clone());
     controller.ifname.set(name);
-    let clock = narf_time::phc::register(Arc::new(control::PhcDevice(Arc::downgrade(&controller))));
+    let clock =
+        narf_time::phc::register(Arc::new(control::PhcDevice(TcbArc::downgrade(&controller))));
     controller.phc_index.store(clock as i32, Ordering::Release);
     narf_filesystem::devfs_ptp::register();
     for q in controller.queues().iter() {
@@ -2201,7 +2202,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // `igc_probe` set, registered with the netdev (`register_netdev`).
     let _ = narf_net::bypass::classifier::register_xdp_device(
         controller.name(),
-        Arc::new(IgcXdp(Arc::downgrade(&controller))),
+        Arc::new(IgcXdp(TcbArc::downgrade(&controller))),
     );
     let _ = core::fmt::write(
         &mut narf_console::Writer,
@@ -2368,7 +2369,7 @@ impl crate::HwNic for IgcNic {
 }
 
 #[derive(Debug)]
-struct IgcInterface(Arc<Igc>);
+struct IgcInterface(TcbArc<Igc>);
 impl narf_net::Interface for IgcInterface {
     fn name(&self) -> &str {
         self.0.name()
@@ -2632,7 +2633,7 @@ fn rx_napi_done(
 }
 
 fn spawn_pumps(
-    device: Arc<Igc>,
+    device: TcbArc<Igc>,
     rx_prod: Producer<Frame, RX_RING_N>,
     mut tx_cons: Consumer<Frame, TX_RING_N>,
 ) {
@@ -2740,8 +2741,8 @@ fn spawn_pumps(
     );
     // `dev_watchdog`: a timer every `watchdog_timeo` (5 s) that queues the
     // reset when a queue's transmit is stuck; it stops with the device.
-    let weak: alloc::sync::Weak<dyn narf_net::watchdog::NetdevWatchdog> =
-        Arc::downgrade(&device) as _;
+    let weak: narf_lib::tcb_arena::TcbWeak<dyn narf_net::watchdog::NetdevWatchdog> =
+        TcbArc::downgrade(&device) as _;
     narf_net::watchdog::DevWatchdog::start_for_device(weak, IGC_TX_TIMEOUT_NS);
     narf_scheduler::spawn_with_spec(
         async move {
@@ -3280,7 +3281,7 @@ impl Igc {
 /// controller weakly: the registry outlives a removed device until
 /// `remove` unregisters it.
 #[derive(Debug)]
-pub(crate) struct IgcXdp(alloc::sync::Weak<Igc>);
+pub(crate) struct IgcXdp(narf_lib::tcb_arena::TcbWeak<Igc>);
 
 impl narf_net::bypass::classifier::XdpDevice for IgcXdp {
     /// `igc_bpf` → `igc_xdp_set_prog` for `XDP_SETUP_PROG`.

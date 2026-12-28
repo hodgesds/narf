@@ -28,6 +28,7 @@ use core::cmp::Ordering;
 use core::task::Waker;
 use narf_filesystem::{InodeKey, SuperActive};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `l_type` values from POSIX `struct flock`.
 pub const F_RDLCK: i16 = 0;
@@ -89,7 +90,7 @@ impl FileKey {
     /// LINUX-GAP: a file in the upper layer of an overlay is that layer's own, so
     /// on a filesystem with an `st_dev` (tmpfs) a lock through the overlay meets
     /// one in the layer.
-    pub fn of(ops: &Arc<dyn FileOps>, active: Option<&Arc<SuperActive>>) -> Self {
+    pub fn of(ops: &Arc<dyn FileOps>, active: Option<&TcbArc<SuperActive>>) -> Self {
         let object = Arc::as_ptr(ops) as *const () as usize;
         let (dev, ino) = (ops.inode_attrs().dev, ops.ino());
         let mut key = ops.inode_key();

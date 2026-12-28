@@ -376,7 +376,83 @@ pub trait InodeWritebackOps: Send + Sync {
     }
 }
 
-type HostPin = Arc<dyn InodeWritebackOps>;
+/// A weak reference to the object implementing [`InodeWritebackOps`] for one
+/// inode: an arena-backed volume (`TcbWeak`, the migrated shared seam) or a
+/// plain-`Arc` inode node (ext2/FUSE nodes are returned through the tree-wide
+/// `Arc<dyn FileOps>`/`Arc<dyn DirOps>` seam, so the node object itself stays
+/// on that seam; only the volume seam is arena-backed). Either way the
+/// reference is weak: a dirty inode pins its host through [`HostPin`], a
+/// clean one does not keep it alive.
+#[derive(Clone)]
+pub enum WritebackOpsRef {
+    /// Arena-backed host (a migrated volume).
+    Arena(TcbWeak<dyn InodeWritebackOps>),
+    /// Plain-`Arc` host (an inode node on the `FileOps` seam).
+    Plain(Weak<dyn InodeWritebackOps>),
+}
+
+impl core::fmt::Debug for WritebackOpsRef {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Arena(_) => f.write_str("WritebackOpsRef::Arena(..)"),
+            Self::Plain(_) => f.write_str("WritebackOpsRef::Plain(..)"),
+        }
+    }
+}
+
+impl<T: InodeWritebackOps + 'static> From<TcbWeak<T>> for WritebackOpsRef {
+    fn from(ops: TcbWeak<T>) -> Self {
+        let ops: TcbWeak<dyn InodeWritebackOps> = ops;
+        Self::Arena(ops)
+    }
+}
+
+impl<T: InodeWritebackOps + 'static> From<Weak<T>> for WritebackOpsRef {
+    fn from(ops: Weak<T>) -> Self {
+        let ops: Weak<dyn InodeWritebackOps> = ops;
+        Self::Plain(ops)
+    }
+}
+
+impl From<TcbWeak<dyn InodeWritebackOps>> for WritebackOpsRef {
+    fn from(ops: TcbWeak<dyn InodeWritebackOps>) -> Self {
+        Self::Arena(ops)
+    }
+}
+
+impl From<Weak<dyn InodeWritebackOps>> for WritebackOpsRef {
+    fn from(ops: Weak<dyn InodeWritebackOps>) -> Self {
+        Self::Plain(ops)
+    }
+}
+
+impl WritebackOpsRef {
+    fn upgrade(&self) -> Option<HostPin> {
+        match self {
+            Self::Arena(ops) => ops.upgrade().map(HostPin::Arena),
+            Self::Plain(ops) => ops.upgrade().map(HostPin::Plain),
+        }
+    }
+}
+
+/// A strong pin on an inode's writeback host, held while the inode is dirty
+/// or on a writeback list. See [`WritebackOpsRef`] for the two host shapes.
+#[derive(Clone)]
+enum HostPin {
+    Arena(TcbArc<dyn InodeWritebackOps>),
+    Plain(Arc<dyn InodeWritebackOps>),
+}
+
+impl core::ops::Deref for HostPin {
+    type Target = dyn InodeWritebackOps;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Arena(ops) => &**ops,
+            Self::Plain(ops) => &**ops,
+        }
+    }
+}
 
 // ── i_state ─────────────────────────────────────────────────────────────
 
@@ -427,7 +503,7 @@ pub struct WbInode {
     cache: Arc<PageCache>,
     fs_id: u32,
     ino: u64,
-    ops: Weak<dyn InodeWritebackOps>,
+    ops: WritebackOpsRef,
     /// `inode->i_state`. Written under `i_lock`, read without it.
     i_state: AtomicU32,
     i_lock: IrqSafeSpinLock<InodeLocked>,
@@ -462,7 +538,7 @@ impl WbInode {
         cache: Arc<PageCache>,
         fs_id: u32,
         ino: u64,
-        ops: Weak<dyn InodeWritebackOps>,
+        ops: impl Into<WritebackOpsRef>,
     ) -> Arc<Self> {
         debug_assert!(
             cache.bdi().is_some_and(|b| TcbArc::ptr_eq(b, bdi)),
@@ -473,7 +549,7 @@ impl WbInode {
             cache,
             fs_id,
             ino,
-            ops,
+            ops: ops.into(),
             i_state: AtomicU32::new(0),
             i_lock: IrqSafeSpinLock::new(InodeLocked {
                 pin: None,
@@ -2076,7 +2152,7 @@ impl LateInodes {
     /// `name` labels the superblock and `ops` is its volume, which has to be
     /// the owner of this: a volume with something to write is kept until it is
     /// written, or [`BackingDevInfo::unregister_and_wait`] lets it go.
-    pub fn new(name: &str, ops: Weak<dyn InodeWritebackOps>) -> Self {
+    pub fn new(name: &str, ops: impl Into<WritebackOpsRef>) -> Self {
         let bdi = BackingDevInfo::register(name);
         let cache = Arc::new(PageCache::new());
         cache.attach_bdi(&bdi);

@@ -95,7 +95,7 @@ impl Bound {
         })
         .map_err(|_| "monitor original administrative owner")?
         .admin;
-        let iface: Arc<dyn WirelessNetIface> = device.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = device.clone();
         narf_wireless::registry::register(iface);
         run(device.monitor_fixture_setup(database.clone()))
             .map_err(|_| "monitor actual format discovery/target binding")?;

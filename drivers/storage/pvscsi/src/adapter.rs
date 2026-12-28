@@ -46,6 +46,7 @@ use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::ring::{self, state, Completion, PAGE};
+use narf_lib::tcb_arena::TcbArc;
 
 /// How long each step of the escalation is given (Linux waits 2 s for an
 /// abort).
@@ -211,7 +212,7 @@ pub struct Adapter {
     rescan: AtomicBool,
     disks: IrqSafeSpinLock<Vec<Published>>,
     /// Units that are no disks, by target.
-    others: IrqSafeSpinLock<Vec<(u32, Arc<ScsiDevice>)>>,
+    others: IrqSafeSpinLock<Vec<(u32, TcbArc<ScsiDevice>)>>,
     attachment: Option<Attachment>,
 }
 
@@ -1007,18 +1008,18 @@ impl Adapter {
     }
 
     /// The unit at `target`:`lun` that is no disk.
-    fn other(&self, target: u32, lun: u8) -> Option<Arc<ScsiDevice>> {
+    fn other(&self, target: u32, lun: u8) -> Option<TcbArc<ScsiDevice>> {
         self.others
             .lock()
             .iter()
             .find(|(t, d)| *t == target && d.info().lun == u64::from(lun))
-            .map(|(_, d)| Arc::clone(d))
+            .map(|(_, d)| TcbArc::clone(d))
     }
 
     fn remove_target(&self, target: u32, lun: u8) {
         if let Some(d) = self.other(target, lun) {
             scsi_device::remove(&d);
-            self.others.lock().retain(|(_, o)| !Arc::ptr_eq(o, &d));
+            self.others.lock().retain(|(_, o)| !TcbArc::ptr_eq(o, &d));
         }
         let gone = {
             let mut g = self.disks.lock();

@@ -9,6 +9,7 @@ use narf_capabilities::{Cap, Invoke};
 use narf_ipc::{Consumer, Producer};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 
 #[path = "control_wdev_tests.rs"]
@@ -145,7 +146,7 @@ impl WirelessNetIface for Radio {
         name: &str,
         iftype: u32,
         mac: Option<[u8; 6]>,
-    ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+    ) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
         control_wdev::lifecycle::create(self, authority, name, iftype, mac).await
     }
     fn get_wireless_info(&self) -> crate::WirelessIfaceInfo {
@@ -593,7 +594,7 @@ struct Fixture {
     _binding: Binding,
     ifindex: u32,
     radio: Arc<Radio>,
-    iface: Arc<dyn WirelessNetIface>,
+    iface: TcbArc<dyn WirelessNetIface>,
     source: Arc<Source>,
     admin: AdminHandle,
     daemon: Cap<narf_net::stack::StackDaemon, Invoke>,
@@ -613,7 +614,7 @@ fn fixture() -> Result<Fixture, &'static str> {
     let name = narf_net::iface::register("ap-current-proof%d", [2, 0, 0, 0, 0x76, 0x40], reject);
     let binding = Binding(name.clone());
     let radio = Arc::new(Radio::new(name.clone()));
-    let iface: Arc<dyn WirelessNetIface> = radio.clone();
+    let iface: TcbArc<dyn WirelessNetIface> = radio.clone();
     let authority = narf_net::bootstrap_authority();
     let cap = narf_net::registry()
         .register(&authority, Registered(radio.clone()))
@@ -737,7 +738,8 @@ fn ap_authority_fences_mode_aba_receiver_replacement_and_closed_source() -> Test
         Err(_) => return TestResult::Fail("new source could not bind current AP"),
     };
     crate::registry::unregister(fixture.radio.name());
-    let replacement: Arc<dyn WirelessNetIface> = Arc::new(Radio::new(fixture.radio.name.clone()));
+    let replacement: TcbArc<dyn WirelessNetIface> =
+        Arc::new(Radio::new(fixture.radio.name.clone()));
     crate::registry::register(replacement);
     if replacement_guard.current() != Err(WirelessError::Denied) {
         return TestResult::Fail("same-name replacement resurrected the old AP object");

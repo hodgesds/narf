@@ -25,7 +25,7 @@ const DEV_UUID: usize = format::SUPERBLOCK_DEV_ITEM_OFFSET + format::DEV_ITEM_UU
 const SUPER_BLOCKS: u16 = (format::SUPERBLOCK_SIZE / 512) as u16;
 
 type Disk = TcbArc<WritableSparseDevice>;
-type Volume = Arc<BtrfsVolume<SyncBlock>>;
+type Volume = TcbArc<BtrfsVolume<SyncBlock>>;
 
 fn read_super(disk: &Disk, offset: u64) -> Result<Vec<u8>, &'static str> {
     let mut raw = alloc::vec![0u8; format::SUPERBLOCK_SIZE];

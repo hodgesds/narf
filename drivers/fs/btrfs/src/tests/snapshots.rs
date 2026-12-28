@@ -36,7 +36,7 @@ const ROOT_SV: u64 = 256; // @
 const HOME_SV: u64 = 257; // @home
 const SNAPSHOTS: &[u64] = &[259, 260, 261, 262, 263];
 
-type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 
 fn mount_id(dev: &TcbArc<WritableSparseDevice>, id: u64) -> Result<Vol, FsError> {
     let async_dev =

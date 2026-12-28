@@ -12,7 +12,7 @@ use super::*;
 use narf_filesystem::{DirOps, FileOps, FsInstance};
 use narf_lib::tcb_arena::TcbArc;
 
-type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 
 /// `(transactions committed, log syncs)`.
 fn counters(vol: &Vol) -> (u64, u64) {

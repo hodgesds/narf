@@ -22,6 +22,7 @@
 use super::*;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Debug)]
 struct CpuBacking {
@@ -126,7 +127,7 @@ fn alias_count(phys: u64) -> usize {
 
 /// The pending clear or move of a card's buffer: its KERNEL fences. The
 /// bytes under them are not the buffer's yet, so nothing may read them.
-fn unsettled(object: &GemObject) -> Vec<Arc<dyn narf_filesystem::DrmFence>> {
+fn unsettled(object: &GemObject) -> Vec<TcbArc<dyn narf_filesystem::DrmFence>> {
     if object.card.is_none() {
         // No card's engine works on a software object.
         return Vec::new();

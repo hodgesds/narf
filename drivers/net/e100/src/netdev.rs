@@ -12,10 +12,10 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_bus::pci::cmd;
 use narf_bus::{BusDevice, BusDeviceCap, ProbeError};
@@ -61,7 +61,7 @@ const EOPNOTSUPP: i32 = 95;
 /// A bound device and its frame rings.
 #[derive(Debug)]
 pub struct Port {
-    pub dev: Arc<E100>,
+    pub dev: TcbArc<E100>,
     /// A frame-ring consumer attached: received frames are copied to it.
     mirror: AtomicBool,
     rx_producer: IrqSafeSpinLock<Producer<Frame, RX_RING_N>>,
@@ -71,14 +71,14 @@ pub struct Port {
 
 /// Every bound device. The index is the cookie of its interrupt and of the
 /// stack's transmit function; entries are never removed.
-static PORTS: IrqSafeSpinLock<Vec<Arc<Port>>> = IrqSafeSpinLock::new(Vec::new());
+static PORTS: IrqSafeSpinLock<Vec<TcbArc<Port>>> = IrqSafeSpinLock::new(Vec::new());
 
-pub fn port(index: usize) -> Option<Arc<Port>> {
+pub fn port(index: usize) -> Option<TcbArc<Port>> {
     PORTS.lock().get(index).cloned()
 }
 
 /// Every bound port, by probe order.
-pub fn ports() -> Vec<Arc<Port>> {
+pub fn ports() -> Vec<TcbArc<Port>> {
     PORTS.lock().clone()
 }
 
@@ -135,7 +135,7 @@ impl Port {
 /// Receive: woken by the interrupt, polls until the ring is empty, then lets
 /// the device interrupt again. The deadline covers a lost interrupt; a
 /// device without one is polled.
-async fn rx_pump(port: Arc<Port>, handoff: Arc<SoftirqHandoff>) {
+async fn rx_pump(port: TcbArc<Port>, handoff: Arc<SoftirqHandoff>) {
     let idle = narf_time::ns_to_cycles(1_000_000);
     loop {
         // Taken before the poll, so an interrupt in between is not lost.
@@ -163,21 +163,21 @@ async fn rx_pump(port: Arc<Port>, handoff: Arc<SoftirqHandoff>) {
 }
 
 /// Carries on where the pump's run was cut short.
-async fn rx_deferral(port: Arc<Port>, handoff: Arc<SoftirqHandoff>) {
+async fn rx_deferral(port: TcbArc<Port>, handoff: Arc<SoftirqHandoff>) {
     loop {
         handoff.taken().await;
         napi::deferral_run(|| port.napi_poll(), &handoff, narf_time::monotonic_ns).await;
     }
 }
 
-async fn tx_pump(port: Arc<Port>, mut frames: Consumer<Frame, TX_RING_N>) {
+async fn tx_pump(port: TcbArc<Port>, mut frames: Consumer<Frame, TX_RING_N>) {
     while let Ok(frame) = frames.recv().await {
         let _ = port.dev.transmit(frame.payload());
     }
 }
 
 /// `e100_watchdog`'s timer.
-async fn service(port: Arc<Port>) {
+async fn service(port: TcbArc<Port>) {
     loop {
         if port.dev.service().is_some() {
             port.publish_link();
@@ -186,7 +186,7 @@ async fn service(port: Arc<Port>) {
     }
 }
 
-fn spawn_tasks(port: &Arc<Port>, frames: Consumer<Frame, TX_RING_N>) {
+fn spawn_tasks(port: &TcbArc<Port>, frames: Consumer<Frame, TX_RING_N>) {
     let cpu = port
         .dev
         .vector()
@@ -199,7 +199,7 @@ fn spawn_tasks(port: &Arc<Port>, frames: Consumer<Frame, TX_RING_N>) {
     narf_scheduler::spawn_with_spec(rx_pump(port.clone(), handoff), napi::rx_pump_spec(cpu));
     narf_scheduler::spawn(tx_pump(port.clone(), frames));
     narf_scheduler::spawn(service(port.clone()));
-    let weak: Weak<dyn narf_net::watchdog::NetdevWatchdog> = Arc::downgrade(port) as _;
+    let weak: TcbWeak<dyn narf_net::watchdog::NetdevWatchdog> = TcbArc::downgrade(port) as _;
     narf_net::watchdog::DevWatchdog::start_for_device(weak, WATCHDOG_MS * 1_000_000);
 }
 
@@ -247,7 +247,7 @@ impl AsyncSystemPm for Port {
 }
 
 /// Arena-backed PM handle; the port stays driver-private.
-struct PortPm(Arc<Port>);
+struct PortPm(TcbArc<Port>);
 
 impl narf_power::device_pm::DevicePmOps for PortPm {
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
@@ -274,7 +274,7 @@ impl AsyncSystemPm for PortPm {
 
 /// The port as the network registries hold it.
 #[derive(Debug)]
-struct Nic(Arc<Port>);
+struct Nic(TcbArc<Port>);
 
 impl narf_net::Interface for Nic {
     fn name(&self) -> &str {
@@ -663,7 +663,7 @@ fn bind(
     device: &BusDevice,
     cap: &Cap<BusDeviceCap, Write>,
     ich: bool,
-) -> Result<Arc<E100>, E100Error> {
+) -> Result<TcbArc<E100>, E100Error> {
     use narf_bus::pci;
     pci::set_command(cap, device, cmd::MEM_SPACE).map_err(|_| E100Error::Pci)?;
     let revision = pci::read_config32(cap, device, 0x08).map_err(|_| E100Error::Pci)? as u8;
@@ -695,7 +695,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
     })?;
     let (rx_producer, rx_consumer) = channel::<Frame, RX_RING_N>();
     let (tx_producer, tx_consumer) = channel::<Frame, TX_RING_N>();
-    let port = Arc::new(Port {
+    let port = TcbArc::new(Port {
         dev,
         mirror: AtomicBool::new(false),
         rx_producer: IrqSafeSpinLock::new(rx_producer),

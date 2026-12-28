@@ -44,7 +44,9 @@
 ## 3. Public interface
 
 A `DrmFence` may provide a cancellable `completion_hint` with an absolute
-monotonic deadline. `IoctlContext::restart_on` optionally arms a hint before
+monotonic deadline; the hint receives the fence's own
+`&TcbArc<dyn DrmFence>` explicitly (a `TcbArc<Self>` receiver would break
+dyn compatibility), and fence payloads are arena-backed `TcbArc`s. `IoctlContext::restart_on` optionally arms a hint before
 an interruptible retry. The caller always samples the actual fence again and
 bounds the park for a backend without interrupt notification or a lost IRQ.
 DMA-buf CPU access waits use this contract for pending reservation fences.
@@ -862,7 +864,7 @@ create the file. The panic handler does not enter filesystem transactions.
 
 ### 3.0c System-wide sync
 
-`all_mounted_filesystems() -> Vec<Arc<dyn FsInstance>>` lists every
+`all_mounted_filesystems() -> Vec<TcbArc<dyn FsInstance>>` lists every
 filesystem mounted in the initial table or in any live private mount
 namespace, and every superblock a lazy unmount detached while files on it
 are still open (§3.5.2), one per superblock (`backing_identity`;
@@ -1365,7 +1367,7 @@ pub trait FileOps {
         -> Option<u32>;
     fn disarm_readiness(&self, task_id: u64) -> bool;
     fn poll_requires_rescan(&self) -> bool;
-    fn drm_execbuf_fence(&self) -> Option<Arc<dyn DrmFence>>;
+    fn drm_execbuf_fence(&self) -> Option<TcbArc<dyn DrmFence>>;
     fn drm_execbuf_context(&self, ring_idx: u32) -> Option<u64>;
     fn tty_fg_pgrp(&self) -> Option<u64>;
     fn tty_session(&self) -> Option<u64>;
@@ -1419,10 +1421,10 @@ pub trait ReservedFd: Send + Debug {
     fn install(self: Box<Self>, file: Arc<dyn FileOps>, status_flags: u32)
         -> Result<i32, FsError>; // fd_install; drop without = put_unused_fd
 }
-fn sync_file_fences(&self, fd: i32) -> Option<Vec<Arc<dyn DrmFence>>>;
+fn sync_file_fences(&self, fd: i32) -> Option<Vec<TcbArc<dyn DrmFence>>>;
 fn install_sync_file(
     &self,
-    fences: Vec<Arc<dyn DrmFence>>,
+    fences: Vec<TcbArc<dyn DrmFence>>,
     report: &mut dyn FnMut(i32) -> Result<(), FsError>,
 ) -> Result<i32, InstallFdError>;
 fn restart_after(&self, repoll_ns: u64) -> bool; // default false
@@ -1463,7 +1465,7 @@ pub mod dma_buf {
     pub enum DmaResvUsage { Kernel, Write, Read, Bookkeep }
     pub fn dma_resv_usage_rw(write: bool) -> DmaResvUsage;
     pub struct DmaResv;        // add_fence(fence, usage), fences(usage), generation()
-    pub struct DmaResvFence;   // new(Arc<dyn DrmFence>): immutable identity
+    pub struct DmaResvFence;   // new(TcbArc<dyn DrmFence>): immutable identity
     pub struct DmaResvSnapshot<'a>; // has_fences(usage), pending(usage), is_current()
     pub struct DmaResvRetired; // drop after releasing driver admission locks
     // DmaResv::snapshot() polls outside locks; add_prepared(snapshot, batch)
@@ -2773,7 +2775,7 @@ pub trait FsInstance {
 
 impl VfsRegistry /* and MountNamespace */ {
     pub fn mount_arc_on_top(&self, a: &Cap<MountPoint, Grant>, path: &str,
-        fs: Arc<dyn FsInstance>, flags: u64, devname: Option<&str>)
+        fs: TcbArc<dyn FsInstance>, flags: u64, devname: Option<&str>)
         -> Result<Cap<MountPoint, Write>, FsError>;
     pub fn bind_mount_on_top(&self, a: &Cap<MountPoint, Grant>, source: &str,
         target: &str) -> Result<Cap<MountPoint, Write>, FsError>;
@@ -3395,8 +3397,8 @@ the source file and its backing inode instead of exposing a directory.
 This identity rule follows Linux `b90c984d615e8ce2af96f5b1411a962d83fed2ad`,
 `fs/namespace.c::clone_mnt` / `__do_loopback`; NARF retains its own
 capability-gated mount registry and filesystem adapters.
-`clone_filesystem_subtree(source: &Arc<dyn FsInstance>, rel: &str) ->
-Result<Arc<dyn FsInstance>, FsError>` retains a file or directory inside an
+`clone_filesystem_subtree(source: &TcbArc<dyn FsInstance>, rel: &str) ->
+Result<TcbArc<dyn FsInstance>, FsError>` retains a file or directory inside an
 already-owned filesystem attachment without publishing a mount. Its caller
 resolves symlinks and mount crossings; it uses the existing clone adapters.
 `clone_tree_at` retains either a file or a directory subtree as a detached
@@ -3417,10 +3419,10 @@ what the target had.
 ```rust
 pub struct SuperActive; // one per superblock, shared through Arc
 impl SuperActive {
-    pub fn filesystem(&self) -> Option<&Arc<dyn FsInstance>>; // None once shut down
+    pub fn filesystem(&self) -> Option<&TcbArc<dyn FsInstance>>; // None once shut down
     pub fn sb_noexec(&self) -> bool; // SB_I_NOEXEC: super_magic::sb_noexec(fs.magic())
 }
-pub async fn sync_filesystem(fs: &Arc<dyn FsInstance>) -> Result<(), FsError>;
+pub async fn sync_filesystem(fs: &TcbArc<dyn FsInstance>) -> Result<(), FsError>;
 pub async fn flush_deactivations();
 ```
 
@@ -5871,7 +5873,7 @@ pub fn claimed_with(name: &str) -> Vec<&'static str>; // itself, its disk, its p
 pub fn device_is_active(name: &str) -> bool;       // one of those is an area
 pub fn device_holds_area(name: &str) -> bool;      // or holds a swap file
 pub fn any_file_on(dev: u64, which: impl Fn(&str) -> bool) -> bool;
-pub fn any_in(fs: &Arc<dyn FsInstance>) -> bool;
+pub fn any_in(fs: &TcbArc<dyn FsInstance>) -> bool;
 pub fn totals() -> (u64, u64);                     // si_swapinfo, in pages
 // FileOps
 fn swap_device(&self) -> Option<TcbArc<dyn BlockDeviceSync>>;

@@ -109,6 +109,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 
 use narf_lib::id::DomainId;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::{
     DrmFence, FileOps, FsError, FsFuture, InstallFdError, IoctlContext, NetNs, OpenedFile,
@@ -407,12 +408,12 @@ impl IoctlContext for ScopedIoctlContext<'_> {
         check_shared_file(&file)?;
         self.service_instance(|inner| inner.install_file_flags(file, cloexec, status_flags))
     }
-    fn sync_file_fences(&self, fd: i32) -> Option<Vec<Arc<dyn DrmFence>>> {
+    fn sync_file_fences(&self, fd: i32) -> Option<Vec<TcbArc<dyn DrmFence>>> {
         self.service(|inner| inner.sync_file_fences(fd))
     }
     fn install_sync_file(
         &self,
-        fences: Vec<Arc<dyn DrmFence>>,
+        fences: Vec<TcbArc<dyn DrmFence>>,
         report: &mut dyn FnMut(i32) -> Result<(), FsError>,
     ) -> Result<i32, InstallFdError> {
         // Re-home each fence behind a shared header before the
@@ -496,7 +497,7 @@ fn check_shared_file(file: &Arc<dyn FileOps>) -> Result<(), FsError> {
 /// names are copied out at wrap time so no `&str` into instance
 /// memory escapes.
 struct SharedFence {
-    inner: Option<Arc<dyn DrmFence>>,
+    inner: Option<TcbArc<dyn DrmFence>>,
     instance: DomainId,
     driver_name: alloc::string::String,
     timeline_name: alloc::string::String,
@@ -511,7 +512,7 @@ impl core::fmt::Debug for SharedFence {
 }
 
 impl SharedFence {
-    fn inner(&self) -> &Arc<dyn DrmFence> {
+    fn inner(&self) -> &TcbArc<dyn DrmFence> {
         self.inner.as_ref().expect("fence present")
     }
 }
@@ -530,14 +531,18 @@ impl DrmFence for SharedFence {
         let _scope = enter_instance(self.instance);
         self.inner().is_signalled()
     }
-    fn completion_hint(self: Arc<Self>, deadline_ns: u64) -> Option<FsFuture<'static, bool>> {
+    fn completion_hint(
+        &self,
+        _this: &TcbArc<dyn DrmFence>,
+        deadline_ns: u64,
+    ) -> Option<FsFuture<'static, bool>> {
         let inner = {
             let _scope = enter_instance(self.instance);
             self.inner().clone()
         };
         let hint = {
             let _scope = enter_instance(self.instance);
-            inner.completion_hint(deadline_ns)
+            inner.completion_hint(&inner, deadline_ns)
         };
         hint.map(|hint| scope_future(self.instance, hint))
     }
@@ -582,9 +587,9 @@ impl DrmFence for SharedFence {
 /// and its copied names allocate under a FRAME crossing with the
 /// instance key unioned, so reading the inner names is rights-safe
 /// while nothing retained lands in the instance window.
-pub fn shared_fence(fence: Arc<dyn DrmFence>, instance: DomainId) -> Arc<dyn DrmFence> {
+pub fn shared_fence(fence: TcbArc<dyn DrmFence>, instance: DomainId) -> TcbArc<dyn DrmFence> {
     let _crossing = CrossingScope::enter(DomainId::FRAME, Some(instance));
-    Arc::new(SharedFence {
+    TcbArc::new(SharedFence {
         driver_name: alloc::string::String::from(fence.driver_name()),
         timeline_name: alloc::string::String::from(fence.timeline_name()),
         inner: Some(fence),
@@ -798,7 +803,7 @@ mod tests {
     struct RecordingContext {
         copy_domain: Arc<AtomicU64>,
         installed: narf_lib::sync::IrqSafeSpinLock<Option<Arc<dyn FileOps>>>,
-        fences: narf_lib::sync::IrqSafeSpinLock<Vec<Arc<dyn DrmFence>>>,
+        fences: narf_lib::sync::IrqSafeSpinLock<Vec<TcbArc<dyn DrmFence>>>,
     }
     impl RecordingContext {
         fn new(copy_domain: Arc<AtomicU64>) -> Self {
@@ -830,7 +835,7 @@ mod tests {
         }
         fn install_sync_file(
             &self,
-            fences: Vec<Arc<dyn DrmFence>>,
+            fences: Vec<TcbArc<dyn DrmFence>>,
             report: &mut dyn FnMut(i32) -> Result<(), FsError>,
         ) -> Result<i32, InstallFdError> {
             self.copy_domain.store(
@@ -1169,7 +1174,7 @@ mod tests {
         let fence_drop = Arc::new(AtomicU64::new(u64::MAX));
         {
             let _instance = enter_instance(DomainId::DRIVER_2);
-            let fence: Arc<dyn DrmFence> = Arc::new(TestFence(fence_drop.clone()));
+            let fence: TcbArc<dyn DrmFence> = Arc::new(TestFence(fence_drop.clone()));
             let mut report = |_fd: i32| Ok(());
             if scoped.install_sync_file(alloc::vec![fence], &mut report) != Ok(4) {
                 return TestResult::Fail("install_sync_file refused");

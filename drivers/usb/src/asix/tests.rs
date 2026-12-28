@@ -586,7 +586,7 @@ kernel_test_in!("drivers/usb/asix", smoke_asix_sleep);
 /// An adapter with its interface and tasks.
 struct Rig {
     a: Arc<Adapter>,
-    port: Arc<Port>,
+    port: TcbArc<Port>,
 }
 
 impl Drop for Rig {

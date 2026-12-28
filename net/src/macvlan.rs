@@ -370,7 +370,7 @@ fn register(
         .and_then(|()| iface::lookup_uid(lower.uid).ok_or(ENODEV));
     match linked {
         Ok(lower) => {
-            let control = Arc::new(filter::MacvlanControl { id, uid });
+            let control = TcbArc::new(filter::MacvlanControl { id, uid });
             iface::set_device_control(&name, control);
             iface::set_ndo_open_stop(&name, filter::macvlan_open_stop);
             transfer_features(&name, &lower);

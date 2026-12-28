@@ -494,7 +494,7 @@ pub struct DevfreqConfig {
     /// The parent device's sysfs node: the device goes under its
     /// `devfreq/` directory, with a `device` link to it. `None` puts it
     /// under `/sys/devices/virtual/devfreq`.
-    pub parent: Option<Arc<narf_filesystem::sysfs::Kobject>>,
+    pub parent: Option<TcbArc<narf_filesystem::sysfs::Kobject>>,
     /// The device's OPPs (`dev_pm_opp_get_opp_table(dev)`).
     pub opp_table: Arc<OppTable>,
     pub profile: DevfreqProfile,
@@ -911,7 +911,7 @@ impl Devfreq {
     }
 
     /// The device's sysfs directory.
-    pub fn kobject(&self) -> Option<Arc<narf_filesystem::sysfs::Kobject>> {
+    pub fn kobject(&self) -> Option<TcbArc<narf_filesystem::sysfs::Kobject>> {
         self.regs.lock().sysfs.as_ref().map(|n| n.kobj.clone())
     }
 

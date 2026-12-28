@@ -142,7 +142,7 @@ fn entries(dir: &Arc<dyn DirOps>) -> Result<usize, String> {
 /// finds `want` entries in `dir_name`.
 fn judge(
     img: &Path,
-    mount: &dyn Fn() -> Result<Arc<dyn FsInstance>, String>,
+    mount: &dyn Fn() -> Result<TcbArc<dyn FsInstance>, String>,
     dir_name: &str,
     want: usize,
 ) -> Result<(), String> {
@@ -186,7 +186,7 @@ fn run_large(args: &Args, nodesize: u32, files: usize) -> Result<String, String>
     )?;
     let before = fst_shape(&img)?;
     let (fsid, node, _) = dev::image_identity(&img);
-    let mount = || -> Result<Arc<dyn FsInstance>, String> {
+    let mount = || -> Result<TcbArc<dyn FsInstance>, String> {
         let dev = TcbArc::new(RecDev::open(&img, 512, fsid, node));
         narf::register_root(dev, &fsid)?;
         Ok(narf::mount_root_rw(&fsid, "@", &[])?.remove(0))
@@ -237,7 +237,7 @@ fn run_bitmap(args: &Args) -> Result<String, String> {
         return Err("bitmap fixture has no FREE_SPACE_BITMAP".into());
     }
     let (fsid, node, _) = dev::image_identity(&img);
-    let mount = || -> Result<Arc<dyn FsInstance>, String> {
+    let mount = || -> Result<TcbArc<dyn FsInstance>, String> {
         let dev = TcbArc::new(RecDev::open(&img, 512, fsid, node));
         narf::register_root(dev, &fsid)?;
         // Not a production-root shape (mixed block groups): mounted under

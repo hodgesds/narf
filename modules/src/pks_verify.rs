@@ -350,17 +350,17 @@ mod imp {
     /// caller-keyed chunk would accept the write. With
     /// confinement off the arena is dedicated FRAME pages by
     /// design; the step skips naming that state and the
-    /// fallback census, never claiming keying.
+    /// early-pool census, never claiming keying.
     fn step_tcb_arena(tally: &mut Tally, initial: pks::SavedPkrs) {
         let stats = narf_memory::tcb_arena::stats();
-        let (fb_total, fb_live, fb_at_install) = narf_lib::tcb_arena::fallback_stats();
+        let (fb_total, fb_live, fb_at_install) = narf_lib::tcb_arena::early_pool_stats();
         if !stats.keying {
             tally.skip(
                 "tcb-arena-keyed",
                 &format!(
                     "detail=confinement-off-or-no-backend arena-dedicated-frame-pages \
-                     chunks={} keyed_chunks={} fallback_total={fb_total} \
-                     fallback_live={fb_live} fallback_at_install={fb_at_install}",
+                     chunks={} keyed_chunks={} early_total={fb_total} \
+                     early_live={fb_live} early_at_install={fb_at_install}",
                     stats.chunks, stats.keyed_chunks
                 ),
             );
@@ -388,8 +388,8 @@ mod imp {
             read.vector.is_none() && is_pk_refusal(write, true) && stats.keyed_chunks > 0,
             &format!(
                 "read_vector={:?} write_vector={:?} write_error_code={:#x} \
-                 chunks={} keyed_chunks={} live_bytes={} fallback_total={fb_total} \
-                 fallback_live={fb_live} fallback_at_install={fb_at_install}",
+                 chunks={} keyed_chunks={} live_bytes={} early_total={fb_total} \
+                 early_live={fb_live} early_at_install={fb_at_install}",
                 read.vector,
                 write.vector,
                 write.error_code,

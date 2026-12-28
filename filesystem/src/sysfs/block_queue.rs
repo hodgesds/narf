@@ -125,11 +125,11 @@ fn feature_attr(
 
 /// `queue/scheduler`: `elv_iosched_show` / `elv_iosched_store`.
 fn add_scheduler_attr(
-    queue: &Arc<Kobject>,
+    queue: &TcbArc<Kobject>,
     dev: &TcbWeak<dyn BlockDeviceSync>,
     knobs: &Arc<QueueKnobs>,
 ) {
-    let dir = Arc::downgrade(queue);
+    let dir = TcbArc::downgrade(queue);
     let (iosched_dev, iosched_knobs) = (dev.clone(), knobs.clone());
     knob_attr(
         queue,
@@ -174,7 +174,7 @@ fn add_scheduler_attr(
 /// `queue/iosched/` (`elv_register_queue`): the settings of the disk's
 /// scheduler, while it has one.
 fn update_iosched(
-    queue: &Arc<Kobject>,
+    queue: &TcbArc<Kobject>,
     dev: &TcbWeak<dyn BlockDeviceSync>,
     knobs: &Arc<QueueKnobs>,
 ) {
@@ -206,7 +206,7 @@ fn update_iosched(
 }
 
 /// Populate a whole disk's `queue/` directory (`blk_register_queue`).
-fn add_queue_attrs(queue: &Arc<Kobject>, entry: &RegisteredBlockDevice) {
+fn add_queue_attrs(queue: &TcbArc<Kobject>, entry: &RegisteredBlockDevice) {
     let knobs = &entry.knobs;
     let dev: TcbWeak<dyn BlockDeviceSync> = TcbArc::downgrade(&entry.dev);
 
@@ -398,7 +398,7 @@ fn add_queue_attrs(queue: &Arc<Kobject>, entry: &RegisteredBlockDevice) {
 /// with an inline encryption profile, its attributes and `modes/` files
 /// as visible for the profile's capabilities, which are fixed for the
 /// disk's lifetime.
-fn add_crypto_attrs(queue: &Arc<Kobject>, dev: &dyn BlockDeviceSync) {
+fn add_crypto_attrs(queue: &TcbArc<Kobject>, dev: &dyn BlockDeviceSync) {
     let Some(profile) = dev.crypto_profile() else {
         return;
     };
@@ -440,7 +440,7 @@ fn add_inflight(kobj: &Kobject, entry: &RegisteredBlockDevice) {
 }
 
 /// The gendisk attributes of a whole disk (`disk_attrs`, `disk_events_attrs`).
-pub(super) fn add_disk_attrs(kobj: &Arc<Kobject>, entry: &RegisteredBlockDevice, no_part: bool) {
+pub(super) fn add_disk_attrs(kobj: &TcbArc<Kobject>, entry: &RegisteredBlockDevice, no_part: bool) {
     let dev: TcbWeak<dyn BlockDeviceSync> = TcbArc::downgrade(&entry.dev);
     add_inflight(kobj, entry);
     // `bdev_alignment_offset(disk->part0)` / `bdev_discard_alignment`:
@@ -493,7 +493,7 @@ pub(super) fn add_disk_attrs(kobj: &Arc<Kobject>, entry: &RegisteredBlockDevice,
 
 /// The attributes of a partition (`part_attrs`): its start and its
 /// alignment relative to the disk's physical blocks and discard granules.
-pub(super) fn add_partition_attrs(kobj: &Arc<Kobject>, entry: &RegisteredBlockDevice) {
+pub(super) fn add_partition_attrs(kobj: &TcbArc<Kobject>, entry: &RegisteredBlockDevice) {
     let dev: TcbWeak<dyn BlockDeviceSync> = TcbArc::downgrade(&entry.dev);
     add_inflight(kobj, entry);
     limit_attr(kobj, "start", &dev, |l| line(l.topo.start_sector));

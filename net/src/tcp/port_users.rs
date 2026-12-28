@@ -11,13 +11,13 @@
 //! The locks are leaves: nobody locks a connection or a table under one.
 
 use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::core::Tcb;
 use super::state_machine::TcpState;
+use narf_lib::tcb_arena::TcbArc;
 
 /// What decides whether two sockets may share a port (`sk_reuse`,
 /// `sk_reuseport`, `sk_uid`). A passive child has its listener's.
@@ -45,7 +45,7 @@ pub struct PortUser {
     pub time_wait: bool,
 }
 
-type SharedTcb = Arc<IrqSafeSpinLock<Tcb>>;
+type SharedTcb = TcbArc<IrqSafeSpinLock<Tcb>>;
 
 struct User {
     tcb: SharedTcb,

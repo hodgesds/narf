@@ -38,6 +38,7 @@ use crate::tcp::options::{encode_data_options, OptionsState, MAX_TCP_OPTION_SPAC
 use crate::tcp::recovery::{CaState, XmitTimer};
 use crate::tcp::sack::SackBlock;
 use crate::tcp::state_machine::TcpState;
+use narf_lib::tcb_arena::TcbArc;
 
 static CAPTURE: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
 
@@ -2330,13 +2331,13 @@ type PeerSegment = ([u8; 4], [u8; 4], Vec<u8>);
 /// driver contract: one descriptor per frame, stop below 2 free, wake at 4.
 #[derive(Debug)]
 struct FakeNic {
-    queue: Arc<TxQueue>,
+    queue: TcbArc<TxQueue>,
     ring: IrqSafeSpinLock<FakeRing>,
     /// A connection to resume from inside the next transmit, the way an
     /// acknowledgement processed during the send re-enters the sender.
     reenter: ::core::sync::atomic::AtomicU32,
     /// The queue object after a resize; `queue` is then the stale one.
-    replacement: IrqSafeSpinLock<Option<Arc<TxQueue>>>,
+    replacement: IrqSafeSpinLock<Option<TcbArc<TxQueue>>>,
     /// Frames offered, accepted or not.
     offers: ::core::sync::atomic::AtomicU32,
     /// Answer `Busy` without stopping the queue: a driver breaking the
@@ -2373,14 +2374,14 @@ impl FakeNic {
         FAKE_RING_LEN - 1 - ring.held.len() as u32
     }
     /// The queue object the driver currently uses.
-    fn current(&self) -> Arc<TxQueue> {
+    fn current(&self) -> TcbArc<TxQueue> {
         self.replacement
             .lock()
             .clone()
             .unwrap_or_else(|| self.queue.clone())
     }
     /// `ethtool -G`: a new queue object for the same ring.
-    fn replace_queue(&self) -> Arc<TxQueue> {
+    fn replace_queue(&self) -> TcbArc<TxQueue> {
         let queue = TxQueue::new(TxQueueGeometry {
             ring_len: FAKE_RING_LEN,
             max_frame_descs: 2,
@@ -2475,7 +2476,7 @@ impl TxBackpressure for FakeNic {
     fn tx_queue_count(&self) -> u16 {
         1
     }
-    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<TxQueue>> {
         (q == 0).then(|| self.current())
     }
     fn tx_select_queue(&self, _frame: &[u8]) -> u16 {

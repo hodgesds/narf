@@ -8,11 +8,12 @@
 use super::*;
 use crate::host::block_on;
 use narf_filesystem::{FileOps, FsInstance};
+use narf_lib::tcb_arena::TcbArc;
 
 // The harness models one boot's block registry and scheduler.
 static BOOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn fixture(name: &str) -> (PathBuf, Vec<Arc<dyn FsInstance>>) {
+fn fixture(name: &str) -> (PathBuf, Vec<TcbArc<dyn FsInstance>>) {
     host::init();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/btrfs-host-file-loading")

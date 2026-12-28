@@ -3833,7 +3833,7 @@ fn truncate_on_open(
     task: u64,
     ops: &Arc<dyn narf_filesystem::FileOps>,
     path: Option<&str>,
-    active: Option<Arc<narf_filesystem::SuperActive>>,
+    active: Option<TcbArc<narf_filesystem::SuperActive>>,
     denied: u32,
 ) -> Result<u32, i64> {
     let stat = ops.stat();
@@ -3895,7 +3895,7 @@ fn truncate_event(changed_mode: bool) -> u32 {
 fn read_only_mount_errno(
     task: u64,
     ops: &Arc<dyn narf_filesystem::FileOps>,
-    active: Option<Arc<narf_filesystem::SuperActive>>,
+    active: Option<TcbArc<narf_filesystem::SuperActive>>,
     flags: u64,
 ) -> i64 {
     const O_TRUNC: u64 = 0o1000;
@@ -6244,11 +6244,11 @@ pub(crate) type UnixNodeKey = (
 
 /// The [`UnixNodeKey`] of an inode.
 fn unix_inode_key(
-    superblock: &alloc::sync::Arc<narf_filesystem::SuperActive>,
+    superblock: &narf_lib::tcb_arena::TcbArc<narf_filesystem::SuperActive>,
     inode: narf_filesystem::InodeKey,
 ) -> UnixNodeKey {
     (
-        alloc::sync::Arc::as_ptr(superblock) as usize,
+        narf_lib::tcb_arena::TcbArc::as_ptr(superblock) as usize,
         inode,
         None,
         alloc::string::String::new(),
@@ -6325,7 +6325,7 @@ pub(crate) fn unix_find_path(path: &str) -> Result<(Option<UnixNodeKey>, Option<
 pub(crate) struct UnixInode {
     node: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
     mnt_flags: u64,
-    active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+    active: Option<narf_lib::tcb_arena::TcbArc<narf_filesystem::SuperActive>>,
 }
 
 impl UnixInode {

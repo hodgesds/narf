@@ -1735,7 +1735,7 @@ mod tests {
                 .any(|r| r.route == 1 && r.uid() == uid.map(u64::from))
         }
         /// Publish the snapshot in sysfs and return the device's node.
-        fn publish(&self) -> Option<alloc::sync::Arc<narf_filesystem::sysfs::Kobject>> {
+        fn publish(&self) -> Option<narf_lib::tcb_arena::TcbArc<narf_filesystem::sysfs::Kobject>> {
             super::super::sysfs::publish_domain(&self.current);
             narf_filesystem::sysfs::get_root()
                 .get_child("bus")?

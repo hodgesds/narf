@@ -254,7 +254,7 @@ fn reservation(args: &Args) -> Result<String, String> {
     let dir = args.workdir.join("release");
     let img = mkfs(&dir, 6 << 30, 1, FEATURES)?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let mount = || -> Result<(TcbArc<RecDev>, Arc<dyn FsInstance>), String> {
+    let mount = || -> Result<(TcbArc<RecDev>, TcbArc<dyn FsInstance>), String> {
         let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
         narf::register_root(dev.clone(), &fsid)?;
         Ok((
@@ -635,7 +635,7 @@ fn crash_case(args: &Args, case: &Case) -> Result<String, String> {
         case.features,
     )?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let open = |recording: bool| -> Result<(TcbArc<RecDev>, Arc<dyn FsInstance>), String> {
+    let open = |recording: bool| -> Result<(TcbArc<RecDev>, TcbArc<dyn FsInstance>), String> {
         let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
         dev.set_recording(recording);
         narf::register_root(dev.clone(), &fsid)?;
@@ -861,7 +861,7 @@ fn dir_orphan(args: &Args) -> Result<String, String> {
     let dir = args.workdir.join("release-dir-orphan");
     let img = mkfs(&dir, 512 << 20, 0x0d1, FEATURES)?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let mount = || -> Result<Arc<dyn FsInstance>, String> {
+    let mount = || -> Result<TcbArc<dyn FsInstance>, String> {
         let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
         narf::register_root(dev, &fsid)?;
         Ok(narf::mount_root_rw_notreelog(&fsid, "@", &[])?.remove(0))
@@ -1367,7 +1367,7 @@ fn group_commit(args: &Args) -> Result<String, String> {
     let dir = args.workdir.join("release-group-commit");
     let img = mkfs(&dir, 512 << 20, 0x6c, FEATURES)?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let open = |recording: bool| -> Result<(TcbArc<RecDev>, Arc<dyn FsInstance>), String> {
+    let open = |recording: bool| -> Result<(TcbArc<RecDev>, TcbArc<dyn FsInstance>), String> {
         let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
         dev.set_recording(recording);
         narf::register_root(dev.clone(), &fsid)?;

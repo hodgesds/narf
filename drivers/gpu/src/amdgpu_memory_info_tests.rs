@@ -13,6 +13,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use narf_filesystem::FsError;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 const CARD: u32 = 0xfef0;
 
@@ -32,7 +33,7 @@ impl gem::VramClear for NoClear {
         _: u64,
         _: u64,
         _: Arc<dyn Send + Sync>,
-    ) -> Result<Arc<dyn narf_filesystem::DrmFence>, FsError> {
+    ) -> Result<TcbArc<dyn narf_filesystem::DrmFence>, FsError> {
         Err(FsError::Unsupported)
     }
 }

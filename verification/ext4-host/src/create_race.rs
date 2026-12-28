@@ -218,7 +218,8 @@ pub(crate) fn run(o: &Opts, seed: u64) -> Result<String, String> {
         .ok_or("an empty leaf")?;
 
     let dev = TcbArc::new(ImageDev::open(&fx.image, 512));
-    let fs: Arc<dyn FsInstance> = crate::narf::mount(dev)?;
+    let fs: TcbArc<dyn FsInstance> =
+        crate::narf::mount(dev as TcbArc<dyn narf_block::BlockDeviceSync>)?;
     // Each phase reports on its own, so one failing does not hide another.
     let mut passed = Vec::new();
     let mut failed = Vec::new();

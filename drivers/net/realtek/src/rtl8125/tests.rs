@@ -666,7 +666,7 @@ fn smoke_rtl8125_model() -> TestResult {
     }
     with_test_nic(|nic| {
         let iface = super::Rtl8125Nic {
-            nic: alloc::sync::Arc::new(nic),
+            nic: narf_lib::tcb_arena::TcbArc::new(nic),
             name: "rtl8125",
         };
         if iface.model() != NicModel::RealtekRtl8125 {

@@ -7,10 +7,11 @@
 
 use super::*;
 use narf_filesystem::FsInstance;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 const PAGE: usize = 4096;
 
-type ReleaseVol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type ReleaseVol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 
 /// What one measured operation did: `Err` if it failed, else the chunks it
 /// added and the most tree blocks one of its steps reserved for its extents.

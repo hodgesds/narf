@@ -15,6 +15,7 @@ use core::{
     task::{Context, Waker},
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 use narf_wifi_fixtures::{udp_ipv4, NetworkPlan};
 type TestDevice = Device<Arc<Model>, Arc<Env>>;
 static ACTIVE_TEST: IrqSafeSpinLock<Option<Arc<TestDevice>>> = IrqSafeSpinLock::new(None);
@@ -59,7 +60,7 @@ impl Harness {
         .unwrap();
         let radio: Arc<Mutex<TestRadio>> = Arc::new(Mutex::new(radio));
         let name = narf_net::iface::reserve_name("ar9-native%d");
-        let device = Arc::new(Device::new(name, radio).unwrap());
+        let device = TcbArc::new(Device::new(name, radio).unwrap());
         device.admit_for_test();
         *ACTIVE_TEST.lock() = Some(device.clone());
         narf_net::iface::register(name, plan.station, send);

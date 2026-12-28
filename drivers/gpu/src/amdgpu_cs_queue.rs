@@ -7,6 +7,7 @@
 //! sched_main.c). Hardware emission and recovery stay with the backend.
 use super::*;
 use core::task::Waker;
+use narf_lib::tcb_arena::TcbArc;
 
 /// A Navi48 gang shares hardware lanes with two single-ring workers. Keep a
 /// dispatch milestone on each affected lane of this context. Dropping the job
@@ -58,7 +59,7 @@ impl LaneTails {
 
 pub(crate) trait SchedJob {
     fn health(&self) -> &narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>;
-    fn deps(&self) -> &[Arc<dyn narf_filesystem::DrmFence>];
+    fn deps(&self) -> &[TcbArc<dyn narf_filesystem::DrmFence>];
     fn order(&self) -> Option<&LaneOrder>;
 }
 
@@ -347,14 +348,14 @@ mod tests {
     struct Job {
         seq: usize,
         health: narf_lib::tcb_arena::TcbArc<Health>,
-        deps: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+        deps: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
         order: Option<LaneOrder>,
     }
     impl SchedJob for Job {
         fn health(&self) -> &narf_lib::tcb_arena::TcbArc<Health> {
             &self.health
         }
-        fn deps(&self) -> &[Arc<dyn narf_filesystem::DrmFence>] {
+        fn deps(&self) -> &[TcbArc<dyn narf_filesystem::DrmFence>] {
             &self.deps
         }
         fn order(&self) -> Option<&LaneOrder> {
@@ -367,7 +368,7 @@ mod tests {
             health: ctx.clone(),
             deps: gate
                 .into_iter()
-                .map(|g| g.clone() as Arc<dyn narf_filesystem::DrmFence>)
+                .map(|g| g.clone() as TcbArc<dyn narf_filesystem::DrmFence>)
                 .collect(),
             order: None,
         }
@@ -397,7 +398,7 @@ mod tests {
         let a = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let b = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let c = narf_lib::tcb_arena::TcbArc::new(Health::default());
-        let gate = Arc::new(Gate(AtomicBool::new(false)));
+        let gate = TcbArc::new(Gate(AtomicBool::new(false)));
         assert!(q.try_push(job(1, &a, Some(&gate))).unwrap());
         assert!(!q.try_push(job(2, &a, None)).unwrap());
         assert!(poll(&q).is_pending());
@@ -487,7 +488,7 @@ mod tests {
     fn amd_closed_queue_wakes_blocked_job_and_rejects_new_reservations() -> TestResult {
         let q = SubmitQueue::new();
         let ctx = narf_lib::tcb_arena::TcbArc::new(Health::default());
-        let gate = Arc::new(Gate(AtomicBool::new(false)));
+        let gate = TcbArc::new(Gate(AtomicBool::new(false)));
         q.try_push(job(1, &ctx, Some(&gate))).unwrap();
         let wakes = Arc::new(WakeCount(core::sync::atomic::AtomicUsize::new(0)));
         let waker = Waker::from(wakes.clone());
@@ -549,7 +550,7 @@ mod tests {
         let gangs = SubmitQueue::new();
         let a = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let b = narf_lib::tcb_arena::TcbArc::new(Health::default());
-        let gate = Arc::new(Gate(AtomicBool::new(false)));
+        let gate = TcbArc::new(Gate(AtomicBool::new(false)));
         let push = |q: &SubmitQueue<Job>, mask, gang, mut j: Job| {
             let health = j.health.clone();
             health

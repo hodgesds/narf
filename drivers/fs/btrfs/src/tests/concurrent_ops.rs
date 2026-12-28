@@ -14,8 +14,9 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU32, Ordering};
 use narf_filesystem::{DirOps, FileOps, FsInstance};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
-type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 type Job = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
 /// Run each `(cpu, job)` on its CPU and wait for all of them.

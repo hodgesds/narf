@@ -9,9 +9,9 @@
 //! without holding the registry lock and attach the result in their namespace.
 
 use crate::{FsError, FsInstance};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 mod builtins;
@@ -96,8 +96,8 @@ pub fn check_disk_blocks(
 }
 
 /// Source/options constructor retained for drivers and external filesystems.
-pub type FsBuilder = fn(source: &str, data: &str) -> Result<Arc<dyn FsInstance>, FsError>;
-pub type FsInit = fn(&MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError>;
+pub type FsBuilder = fn(source: &str, data: &str) -> Result<TcbArc<dyn FsInstance>, FsError>;
+pub type FsInit = fn(&MountRequest<'_>) -> Result<TcbArc<dyn FsInstance>, FsError>;
 
 #[derive(Clone, Copy, Debug)]
 enum Constructor {
@@ -166,7 +166,7 @@ impl FileSystemType {
         self
     }
 
-    pub fn init(&self, request: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
+    pub fn init(&self, request: &MountRequest<'_>) -> Result<TcbArc<dyn FsInstance>, FsError> {
         let normalized;
         let mut request_view;
         let request = if self.requires_device {
@@ -242,7 +242,7 @@ pub fn try_register_fs_type(fs_type: FileSystemType) -> bool {
 /// check keeps a module from unregistering a built-in that replaced
 /// its name after it registered. Returns whether an entry was
 /// removed. Live mounts are unaffected: they hold their
-/// `Arc<dyn FsInstance>`, not the descriptor.
+/// `TcbArc<dyn FsInstance>`, not the descriptor.
 pub fn unregister_fs_type_if(name: &str, init: FsInit) -> bool {
     let mut guard = FSTYPES.lock();
     let types = guard.get_or_insert_with(builtins::types);

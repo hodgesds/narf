@@ -6,6 +6,7 @@
 // LUT and joint primary/color capability remains deliberately absent.
 use super::*;
 use crate::intel_gpu_gt::Gen12Platform;
+use narf_lib::tcb_arena::TcbArc;
 fn families() -> [Gen12Platform; 4] {
     [
         Gen12Platform::TigerLake,
@@ -175,7 +176,7 @@ fn smoke_gen12_cursor_raw_writer_handle_close_and_queued_move() -> TestResult {
     let (gem, handle) = make_gem();
     let object = gem.object(handle).unwrap();
     let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
-    let gate = Arc::new(Gate(AtomicBool::new(false)));
+    let gate = TcbArc::new(Gate(AtomicBool::new(false)));
     object.import_fences(vec![gate.clone()], true);
     drop(object);
     request(&cpu, 3, handle, 1, 2);

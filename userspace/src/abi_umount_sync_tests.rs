@@ -21,6 +21,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_filesystem::{DirEntry, DirOps, FileOps, FsFuture, FsInstance};
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
 const O_DIRECTORY: u64 = 0o200_000;
@@ -75,7 +76,7 @@ fn with_count_fs(
 ) -> TestResult {
     with_setup(|| {
         let at = path.to_str().map_err(|_| "fixture path is not UTF-8")?;
-        let fs = Arc::new(CountFs::default());
+        let fs = TcbArc::new(CountFs::default());
         let handle = registry()
             .mount_arc(&bootstrap_mount_authority(), at, fs.clone())
             .map_err(|_| "mounting the counting filesystem failed")?;
@@ -256,7 +257,7 @@ fn with_count_files_fs(
     with_setup(|| {
         let at = path.to_str().map_err(|_| "fixture path is not UTF-8")?;
         let files = MemFs::with_seeds("umount-sync-files", &[("f", &ONE_PAGE[..])]);
-        let fs = Arc::new(CountFilesFs {
+        let fs = TcbArc::new(CountFilesFs {
             root: Arc::new(CountFilesDir {
                 files: FsInstance::root(&files),
                 syncs: AtomicUsize::new(0),

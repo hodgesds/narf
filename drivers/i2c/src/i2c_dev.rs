@@ -66,6 +66,7 @@ use crate::registry::{self, I2cAdapter};
 use crate::smbus::I2cFunc;
 use crate::xfer::{self, errno::*};
 use crate::I2cMsg;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `I2C_MAJOR` (include/linux/i2c-dev.h).
 pub const I2C_MAJOR: u32 = 89;
@@ -138,12 +139,12 @@ impl I2cDevNode {
 
 struct Published {
     adapter: Arc<I2cAdapter>,
-    dir: Arc<Kobject>,
+    dir: TcbArc<Kobject>,
     node: Arc<I2cDevNode>,
 }
 
 static PUBLISHED: IrqSafeSpinLock<Vec<Arc<Published>>> = IrqSafeSpinLock::new(Vec::new());
-static CLIENT_DIRS: IrqSafeSpinLock<Vec<(Arc<I2cClient>, Arc<Kobject>)>> =
+static CLIENT_DIRS: IrqSafeSpinLock<Vec<(Arc<I2cClient>, TcbArc<Kobject>)>> =
     IrqSafeSpinLock::new(Vec::new());
 
 /// The relative symlink sysfs stores for a link in directory `from_dir`
@@ -161,7 +162,7 @@ fn rel_link(from_dir: &str, to: &str) -> String {
     out
 }
 
-fn sys_child(path: &[&str]) -> Arc<Kobject> {
+fn sys_child(path: &[&str]) -> TcbArc<Kobject> {
     let mut k = get_root();
     for c in path {
         k = get_or_create_child(&k, c);
@@ -170,7 +171,7 @@ fn sys_child(path: &[&str]) -> Arc<Kobject> {
 }
 
 /// `/sys/bus/i2c/{devices,drivers}` (`bus_register(&i2c_bus_type)`).
-fn bus_devices() -> Arc<Kobject> {
+fn bus_devices() -> TcbArc<Kobject> {
     let _ = sys_child(&["bus", "i2c", "drivers"]);
     sys_child(&["bus", "i2c", "devices"])
 }
@@ -178,7 +179,7 @@ fn bus_devices() -> Arc<Kobject> {
 /// The adapter's parent directory under `/sys/devices`: the driver's
 /// [`crate::I2cBus::sysfs_parent`] when that device is published,
 /// `/sys/devices` itself otherwise (a parentless `device_add`).
-fn parent_dir(adapter: &I2cAdapter) -> Arc<Kobject> {
+fn parent_dir(adapter: &I2cAdapter) -> TcbArc<Kobject> {
     let devices = sys_child(&["devices"]);
     adapter
         .bus()
@@ -315,7 +316,7 @@ pub fn detach_adapter(adapter: &Arc<I2cAdapter>) {
     parent_of(&entry.dir).map(|p| p.remove_child(&name));
 }
 
-fn parent_of(dir: &Arc<Kobject>) -> Option<Arc<Kobject>> {
+fn parent_of(dir: &TcbArc<Kobject>) -> Option<TcbArc<Kobject>> {
     let path = dir.path();
     let parent = path.rsplit_once('/')?.0;
     let mut k = get_root();
@@ -339,7 +340,7 @@ fn published(adapter: &I2cAdapter) -> Option<Arc<Published>> {
 
 /// The adapter device's sysfs directory (`/sys/devices/.../i2c-<N>`), while
 /// it is published: what a DRM connector's `ddc` link points at.
-pub fn adapter_kobject(adapter: &I2cAdapter) -> Option<Arc<Kobject>> {
+pub fn adapter_kobject(adapter: &I2cAdapter) -> Option<TcbArc<Kobject>> {
     published(adapter).map(|p| p.dir.clone())
 }
 

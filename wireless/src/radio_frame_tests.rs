@@ -4,6 +4,7 @@
 
 //! Actual station IFINDEX deferred FRAME boundary; no native RF/ACK fabricated.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::{build_replies_with_endpoint, ReplyOptions, RequestContext};
 static TARGET: AtomicU32 = AtomicU32::new(0);
 static EVENTS: IrqSafeSpinLock<Vec<(u64, Vec<u8>)>> = IrqSafeSpinLock::new(Vec::new());
@@ -430,7 +431,7 @@ fn late_completion() -> Result<(), &'static str> {
         })
         .map_err(|_| "late FRAME original delegated grant")?
         .admin;
-        let iface: Arc<dyn WirelessNetIface> = late.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = late.clone();
         crate::registry::register(iface);
         narf_net::iface::set_link_state(late.name(), true);
         let ifindex = narf_net::iface::lookup(late.name())

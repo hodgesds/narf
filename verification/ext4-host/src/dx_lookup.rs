@@ -166,7 +166,7 @@ fn cold(
     op: impl FnOnce(&Arc<dyn DirOps>) -> Result<(), String>,
 ) -> Result<usize, String> {
     let dev = TcbArc::new(ReadLog::new(image));
-    let fs = crate::narf::mount(dev.clone())?;
+    let fs = crate::narf::mount(dev.clone() as TcbArc<dyn BlockDeviceSync>)?;
     let result = (|| {
         let lib = run_io("open /usr/lib", crate::narf::dir_at(&fs.root(), "/usr/lib"))?;
         dev.start();
@@ -242,7 +242,7 @@ fn fixture_run(
     // Every name, by its inode; the unlinked one and absent ones are not
     // found; the created one is.
     let dev = TcbArc::new(ReadLog::new(&fx.image));
-    let fs: Arc<dyn FsInstance> = crate::narf::mount(dev)?;
+    let fs: TcbArc<dyn FsInstance> = crate::narf::mount(dev as TcbArc<dyn BlockDeviceSync>)?;
     let swept = (|| -> Result<usize, String> {
         let lib = run_io("open /usr/lib", crate::narf::dir_at(&fs.root(), "/usr/lib"))?;
         let mut n = 0usize;

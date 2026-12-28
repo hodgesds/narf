@@ -14,6 +14,7 @@ use core::{
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::{Interface, TxMeta};
 use narf_wifi_fixtures::{udp_ipv4, ApPhase, DhcpServer, FakeAp, NetworkPlan};
 use narf_wireless::eapol::{KeyFrame, KeyMgmt, Ptk};
@@ -607,7 +608,7 @@ impl Harness {
         let lifecycle = Arc::new(Lifecycle::new(0xc822));
         let rebound = name.is_some();
         let name = name.unwrap_or_else(|| narf_net::iface::reserve_name("r88-native%d"));
-        let device = Arc::new(Device::new(name, own, lifecycle.clone(), env.clone()));
+        let device = TcbArc::new(Device::new(name, own, lifecycle.clone(), env.clone()));
         if native_dispatch {
             crate::rtw88::interface::publish(device.clone()).unwrap();
         } else {

@@ -44,6 +44,7 @@ use crate::typec_mux::{
     class_match, collect, publish, ClassDevice, TypecMuxFuture, TypecMuxState, TYPEC_MUX_MAX_DEVS,
 };
 use crate::usb_role::SysfsParent;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `typec_retimer_set_fn_t`. Errors are positive Linux errnos. May
 /// sleep: the class calls it from task context with no spinlock held.
@@ -148,7 +149,7 @@ pub fn typec_retimer_unregister(retimer: &Arc<TypecRetimerDev>) {
 /// Publish a [`SysfsParent::Deferred`] retimer under its parent node.
 pub fn typec_retimer_publish_under(
     retimer: &Arc<TypecRetimerDev>,
-    parent: &Arc<narf_filesystem::sysfs::Kobject>,
+    parent: &TcbArc<narf_filesystem::sysfs::Kobject>,
 ) {
     if retimer.dev.is_registered() {
         crate::typec_mux::sysfs::publish(&retimer.dev, Some(parent));

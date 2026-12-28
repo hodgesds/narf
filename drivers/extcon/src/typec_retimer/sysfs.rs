@@ -26,12 +26,11 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
-
 use narf_filesystem::sysfs::{class_register, Kobject};
+use narf_lib::tcb_arena::TcbArc;
 
 /// `/sys/class/typec_retimer` (`class_register(&retimer_class)`).
-pub fn class_dir() -> Arc<Kobject> {
+pub fn class_dir() -> TcbArc<Kobject> {
     class_register("typec_retimer")
 }
 

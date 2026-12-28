@@ -2113,7 +2113,7 @@ kernel_test_in!(
 
 fn smoke_filesystems_lists_unmounted_registered_types() -> TestResult {
     use crate::FsError;
-    fn unused_builder(_: &str, _: &str) -> Result<Arc<dyn crate::FsInstance>, FsError> {
+    fn unused_builder(_: &str, _: &str) -> Result<TcbArc<dyn crate::FsInstance>, FsError> {
         Err(FsError::InvalidData)
     }
     crate::register_fstype("unmounted-nodev-fixture", unused_builder);

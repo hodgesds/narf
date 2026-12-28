@@ -255,14 +255,14 @@ const POLL_ONCE_LIMIT: u32 = 1 << 20;
 /// Mount a `NARFBTR1` sparse image on a fresh `RamBlockDevice` (512-byte LBAs).
 fn mount_sparse(
     sparse: &[u8],
-) -> Result<Arc<BtrfsVolume<narf_block::ram::RamBlockDevice>>, FsError> {
+) -> Result<TcbArc<BtrfsVolume<narf_block::ram::RamBlockDevice>>, FsError> {
     use narf_block::ram::RamBlockDevice;
     let device = RamBlockDevice::from_image(512, decode_sparse(sparse));
     poll_once(BtrfsVolume::mount(device, DomainId::DRIVER_0)).ok_or(FsError::InvalidData)?
 }
 
 /// Mount the primary (uncompressed) fixture.
-fn mount_fixture() -> Result<Arc<BtrfsVolume<narf_block::ram::RamBlockDevice>>, FsError> {
+fn mount_fixture() -> Result<TcbArc<BtrfsVolume<narf_block::ram::RamBlockDevice>>, FsError> {
     mount_sparse(FIXTURE_SPARSE)
 }
 
@@ -338,7 +338,9 @@ impl narf_block::BlockDeviceSync for SparseImageDevice {
 
 /// Mount a sparse image through the `SyncBlock` adapter (sparse-backed, so a
 /// large logical image costs only its non-zero payload in RAM).
-fn mount_sparse_device(sparse: &[u8]) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
+fn mount_sparse_device(
+    sparse: &[u8],
+) -> Result<TcbArc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
     let (total, runs) = decode_sparse_runs(sparse);
     let dev: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(SparseImageDevice {
         runs,
@@ -361,7 +363,7 @@ fn sparse_async_device(sparse: &[u8]) -> Arc<narf_block::SyncBlock> {
 
 fn mount_sparse_devices(
     sparse: &[&[u8]],
-) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
+) -> Result<TcbArc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
     let devices = sparse
         .iter()
         .map(|image| sparse_async_device(image))
@@ -527,7 +529,7 @@ fn blank_writable(total: u64) -> TcbArc<WritableSparseDevice> {
 /// Mount a writable sparse-backed device (fresh `SyncBlock` over `dev`).
 fn mount_writable(
     dev: TcbArc<WritableSparseDevice>,
-) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
+) -> Result<TcbArc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
     let async_dev = narf_block::SyncBlock::new(dev as TcbArc<dyn narf_block::BlockDeviceSync>);
     poll_once(BtrfsVolume::mount(async_dev, DomainId::DRIVER_0)).ok_or(FsError::InvalidData)?
 }
@@ -538,7 +540,7 @@ fn writable_sparse_devices(sparse: &[&[u8]]) -> Vec<TcbArc<WritableSparseDevice>
 
 fn mount_writable_devices(
     devices: &[TcbArc<WritableSparseDevice>],
-) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
+) -> Result<TcbArc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
     let async_devices = devices
         .iter()
         .cloned()
@@ -8009,7 +8011,7 @@ fn smoke_btrfs_autodetect_and_mount() -> TestResult {
         Some(Ok(v)) => v,
         _ => return TestResult::Fail("mount via SyncBlock adapter failed"),
     };
-    let fs: Arc<dyn FsInstance> = vol;
+    let fs: TcbArc<dyn FsInstance> = vol;
     let entries = match poll_once(fs.root().enumerate_async(0, 64)) {
         Some(Ok(e)) => e,
         _ => return TestResult::Fail("auto-mounted root enumerate failed"),
@@ -11812,7 +11814,7 @@ kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_link_new_name);
 /// disk.
 fn mount_through_boot_only_guard(
     device: &TcbArc<WritableSparseDevice>,
-) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
+) -> Result<TcbArc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
     use narf_block::disk_policy::{DiskPolicy, PolicyGuard};
     let guard = TcbArc::new(PolicyGuard::new(
         "btrfs-ro-test",
@@ -11975,7 +11977,7 @@ fn patch_feature_flags(
 
 fn mount_writable_ro(
     dev: TcbArc<WritableSparseDevice>,
-) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
+) -> Result<TcbArc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
     let async_dev = narf_block::SyncBlock::new(dev as TcbArc<dyn narf_block::BlockDeviceSync>);
     poll_once(BtrfsVolume::mount_devices_read_only(
         alloc::vec![async_dev],
@@ -13372,7 +13374,7 @@ fn recording(sparse: &[u8]) -> TcbArc<RecordingDevice> {
 
 fn mount_recording(
     dev: &TcbArc<RecordingDevice>,
-) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
+) -> Result<TcbArc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
     let async_dev =
         narf_block::SyncBlock::new(dev.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     poll_once(BtrfsVolume::mount(async_dev, DomainId::DRIVER_0)).ok_or(FsError::InvalidData)?
@@ -13586,7 +13588,7 @@ kernel_test_in!(
 
 // ── truncate / fallocate / punch / zero-range / remount ────────────
 
-type SyncVol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type SyncVol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 
 fn file_layout(vol: &SyncVol, ino: u64) -> Vec<crate::write::fileops::FileItem> {
     let (fs_root, _) = vol.fs_tree_root();
@@ -14300,7 +14302,7 @@ kernel_test_in!("drivers/fs/btrfs/bigtree", smoke_btrfs_bigtree_nvme);
 /// Hundreds of creates, mkdirs, writes, renames and unlinks in fresh
 /// directories, then a sync and a full read-back.
 async fn bigtree_workload<B: narf_block::BlockDevice + 'static>(
-    vol: &Arc<BtrfsVolume<B>>,
+    vol: &TcbArc<BtrfsVolume<B>>,
     report: impl Fn(&str, FsError),
 ) -> Result<(), &'static str> {
     use narf_filesystem::FsInstance;
@@ -14413,8 +14415,8 @@ async fn bigtree_workload<B: narf_block::BlockDevice + 'static>(
 /// the futures interleave at every await, which is what exposes an operation
 /// that reads tree state outside the lock under which it stages its edits.
 async fn racing_writers<B: narf_block::BlockDevice + 'static>(
-    vol: &Arc<BtrfsVolume<B>>,
-    other: Option<&Arc<BtrfsVolume<B>>>,
+    vol: &TcbArc<BtrfsVolume<B>>,
+    other: Option<&TcbArc<BtrfsVolume<B>>>,
     tag: &str,
     report: &dyn Fn(&str, FsError),
 ) -> Result<(), &'static str> {

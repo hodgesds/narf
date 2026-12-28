@@ -7,6 +7,7 @@
 use super::*;
 use crate::registry::ControlWdev;
 use narf_capabilities::Write;
+use narf_lib::tcb_arena::TcbArc;
 type RecordedManagementTx = (u64, u32, Vec<u8>, bool, u32, bool);
 
 struct ControlRadio {
@@ -250,7 +251,7 @@ impl Interface for RegisteredControl {
 }
 struct Child {
     radio: Arc<ControlRadio>,
-    iface: Arc<dyn WirelessNetIface>,
+    iface: TcbArc<dyn WirelessNetIface>,
     cap: Cap<narf_net::NetIface, Write>,
     admin: AdminHandle,
     registration: ControlWdev,
@@ -302,7 +303,7 @@ fn child_at(
         narf_net::registry().register_control(&grant, RegisteredControl(radio.clone()))
     }
     .map_err(|_| "actual control-interface grant registration")?;
-    let iface: Arc<dyn WirelessNetIface> = radio.clone();
+    let iface: TcbArc<dyn WirelessNetIface> = radio.clone();
     let registration = crate::registry::register_control(&parent.iface, iface.clone())
         .map_err(|_| "actual parent-bound control wdev registration")?;
     *radio.metadata.lock() = Some((cap, registration));

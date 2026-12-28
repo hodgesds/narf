@@ -29,7 +29,7 @@ fn register_fstypes() {
 
 /// Mount `dev` read-write under `narf.disks=all` (every disk writable): a
 /// fresh boot's registry, then the named `ext4` constructor.
-pub fn mount(dev: TcbArc<dyn BlockDeviceSync>) -> Result<Arc<dyn FsInstance>, String> {
+pub fn mount(dev: TcbArc<dyn BlockDeviceSync>) -> Result<TcbArc<dyn FsInstance>, String> {
     mount_with(dev, "", false)
 }
 
@@ -38,7 +38,7 @@ pub fn mount_with(
     dev: TcbArc<dyn BlockDeviceSync>,
     options: &str,
     read_only: bool,
-) -> Result<Arc<dyn FsInstance>, String> {
+) -> Result<TcbArc<dyn FsInstance>, String> {
     register_fstypes();
     narf_block::registry::__reset_for_test();
     narf_drivers_fs_ext2::registry::__reset_for_test();
@@ -152,7 +152,7 @@ pub fn image_uuid(image: &std::path::Path) -> [u8; 16] {
 pub fn mount_root_rw(
     dev: TcbArc<dyn BlockDeviceSync>,
     uuid: &[u8; 16],
-) -> Result<Arc<dyn FsInstance>, FsError> {
+) -> Result<TcbArc<dyn FsInstance>, FsError> {
     register_fstypes();
     narf_block::registry::__reset_for_test();
     narf_drivers_fs_ext2::registry::__reset_for_test();

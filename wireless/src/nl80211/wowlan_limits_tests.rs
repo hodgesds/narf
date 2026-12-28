@@ -4,6 +4,7 @@
 
 //! Per-family WoW bounds through actual generic-netlink GET/SET routing.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 struct Data {
     base: InterfaceStub,
@@ -140,7 +141,7 @@ fn family_limits() -> Result<(), &'static str> {
     let _default_cleanup = CacheNetdev("wow-default-limits");
     let _connac_cleanup = CacheNetdev("wow-connac-limits");
     for iface in [
-        default.clone() as Arc<dyn crate::WirelessNetIface>,
+        default.clone() as TcbArc<dyn crate::WirelessNetIface>,
         connac.clone(),
     ] {
         narf_net::iface::register(iface.name(), iface.mac(), |_, _| Ok(()));

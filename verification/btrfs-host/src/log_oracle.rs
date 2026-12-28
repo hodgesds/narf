@@ -71,7 +71,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     fixture::unsparse(&fixture::testdata().join("fixture-fst.img.sparse"), &img);
     linux::check(&img, true).map_err(|e| format!("pristine FST fixture: {e}"))?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let mount = |path: &Path| -> Result<Arc<dyn FsInstance>, String> {
+    let mount = |path: &Path| -> Result<TcbArc<dyn FsInstance>, String> {
         let dev = TcbArc::new(RecDev::open(path, 512, fsid, nodesize));
         narf::register_root(dev, &fsid)?;
         // Not a production-root shape (mixed block groups): mounted under

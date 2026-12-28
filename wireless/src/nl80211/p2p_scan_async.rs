@@ -23,6 +23,7 @@
 //! wiphy; NARF keeps the netdev and WDEV caches separate, so an ifindex
 //! `GET_SCAN` never returns P2P-device results and vice versa.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const WDEV: u16 = 153;
 /// `NL80211_MCGRP_SCAN`.
@@ -140,7 +141,7 @@ pub(super) fn handle(
     dump_request: Option<&Window>,
     context: RequestContext<'_>,
     slot: Option<&narf_net::netlink_generic::DeferredRequest>,
-    iface: Arc<dyn crate::WirelessNetIface>,
+    iface: TcbArc<dyn crate::WirelessNetIface>,
 ) -> Result<Vec<GenlReply>, i32> {
     let id = crate::registry::control_for(iface.as_ref())
         .ok_or(ENODEV)?

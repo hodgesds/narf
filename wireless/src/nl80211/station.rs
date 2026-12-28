@@ -22,6 +22,7 @@ use core::{
     future::Future,
     sync::atomic::{AtomicU64, Ordering},
 };
+use narf_lib::tcb_arena::TcbArc;
 
 pub(super) const ENOLINK: i32 = 67;
 pub(super) const ENOTCONN: i32 = 107;
@@ -264,7 +265,7 @@ pub(super) fn set_control_port_for_link(
 /// The owners that disconnected and still need their association torn
 /// down (`schedule_work(&wdev->disconnect_wk)`), run by a spawned task.
 pub(super) async fn autodisconnect(
-    iface: Arc<dyn crate::WirelessNetIface>,
+    iface: TcbArc<dyn crate::WirelessNetIface>,
     namespace: u64,
     index: u32,
     portid: u32,
@@ -392,7 +393,7 @@ fn key_allowed(iface: &dyn crate::WirelessNetIface) -> Result<(), i32> {
 /// `SET_REKEY_OFFLOAD` command itself has NEED_NETDEV_UP; that check and
 /// the namespace-admin check happen in `station_handle` before this point.
 pub(super) fn set_rekey_offload(
-    iface: Arc<dyn crate::WirelessNetIface>,
+    iface: TcbArc<dyn crate::WirelessNetIface>,
     attrs: &[(u16, &[u8])],
 ) -> Result<Vec<GenlReply>, i32> {
     // `NL80211_ATTR_REKEY_DATA` = 122; nested enum nl80211_rekey_data:
@@ -839,7 +840,7 @@ pub(super) fn authenticate_key(
 
 /// `nl80211_new_key`.
 pub(super) fn new_key(
-    iface: Arc<dyn crate::WirelessNetIface>,
+    iface: TcbArc<dyn crate::WirelessNetIface>,
     attrs: &[(u16, &[u8])],
 ) -> Result<Vec<GenlReply>, i32> {
     let mut k = parse_key(attrs)?;
@@ -886,7 +887,7 @@ pub(super) fn new_key(
 /// `_mgmt_key` / `_beacon_key` only record the choice); Extended Key ID
 /// `SET_TX` is not advertised.
 pub(super) fn set_key(
-    iface: Arc<dyn crate::WirelessNetIface>,
+    iface: TcbArc<dyn crate::WirelessNetIface>,
     attrs: &[(u16, &[u8])],
 ) -> Result<Vec<GenlReply>, i32> {
     let k = parse_key(attrs)?;
@@ -929,7 +930,7 @@ pub(super) fn set_key(
 
 /// `nl80211_del_key`.
 pub(super) fn del_key(
-    iface: Arc<dyn crate::WirelessNetIface>,
+    iface: TcbArc<dyn crate::WirelessNetIface>,
     attrs: &[(u16, &[u8])],
 ) -> Result<Vec<GenlReply>, i32> {
     let mut k = parse_key(attrs)?;
@@ -1000,7 +1001,7 @@ pub(super) fn station_tx_power(
 
 /// `nl80211_set_station` → `ieee80211_change_station` for the AP's entry.
 pub(super) fn set_station(
-    iface: Arc<dyn crate::WirelessNetIface>,
+    iface: TcbArc<dyn crate::WirelessNetIface>,
     attrs: &[(u16, &[u8])],
 ) -> Result<Vec<GenlReply>, i32> {
     if !iface.supports_external_supplicant() {
@@ -1209,7 +1210,7 @@ pub(super) fn native_ap_control(
 
 /// `nl80211_tx_control_port`.
 pub(super) fn tx_control_port(
-    iface: Arc<dyn crate::WirelessNetIface>,
+    iface: TcbArc<dyn crate::WirelessNetIface>,
     attrs: &[(u16, &[u8])],
     context: &RequestContext<'_>,
 ) -> Result<Vec<GenlReply>, i32> {
@@ -1414,7 +1415,7 @@ pub(crate) fn wdev_id(wiphy: u32, ifindex: u32) -> u64 {
 /// `nl80211_set_power_save` / `nl80211_get_power_save`.
 pub(super) fn power_save(
     command: u8,
-    iface: Arc<dyn crate::WirelessNetIface>,
+    iface: TcbArc<dyn crate::WirelessNetIface>,
     attrs: &[(u16, &[u8])],
     namespace: u64,
 ) -> Result<Vec<GenlReply>, i32> {

@@ -133,7 +133,7 @@ fn teardown() {
     narf_filesystem::sysfs::__reset_for_test();
 }
 
-fn hwmon0() -> Option<Arc<narf_filesystem::sysfs::Kobject>> {
+fn hwmon0() -> Option<TcbArc<narf_filesystem::sysfs::Kobject>> {
     narf_filesystem::sysfs::sysfs_root()
         .get_child("class")
         .and_then(|c| c.get_child("hwmon"))

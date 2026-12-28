@@ -28,7 +28,7 @@ use narf_lib::tcb_arena::TcbArc;
 use narf_block::{BlockDevice, BlockFeature, BlockOp, BlockRequest, LbaRange, QosHint};
 use narf_capabilities::{Cap, Read, Write};
 use narf_driver_runtime::DomainId;
-use narf_filesystem::writeback::{self, BackingDevInfo, InodeWritebackOps, WbInode, WbReason};
+use narf_filesystem::writeback::{self, BackingDevInfo, WbInode, WbReason};
 use narf_filesystem::{
     BlockMapping, DirOps, FolioSlice, FsError, FsInstance, PageCache, PAGE_SIZE,
 };
@@ -58,6 +58,7 @@ pub(crate) mod uninit;
 pub(crate) mod xattr;
 
 use map_seq::MapError;
+use narf_lib::tcb_arena::TcbWeak;
 
 /// Cap → DmaBuffer pair owned by an Ext2Volume. The cap is minted
 /// once at `mount()` via `narf_io::register_with_cap` and is the
@@ -106,7 +107,7 @@ struct VolumeIo {
 impl Drop for VolumeIo {
     fn drop(&mut self) {
         // Every buffer is back in the pool by the time the volume drops (an
-        // in-flight op holds an Arc<Ext2Volume>, so the volume outlives it).
+        // in-flight op holds an TcbArc<Ext2Volume>, so the volume outlives it).
         for &cap in &self.pool {
             unregister(cap);
         }
@@ -319,7 +320,7 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// ([`Self::setup_system_zone`]), sorted and disjoint.
     system_zone: IrqSafeSpinLock<Arc<Vec<super::extent::ZoneRange>>>,
     pub domain: DomainId,
-    pub self_weak: Weak<Ext2Volume<B>>,
+    pub self_weak: TcbWeak<Ext2Volume<B>>,
     /// Per-volume scratch buffer pool + free list. Wrapped in a spinlock
     /// guarding only the pop/push of the free list and the synchronous
     /// byte-copy — never held across an `await` (the lock would otherwise
@@ -832,7 +833,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     ///
     /// A device that reports [`BlockDevice::is_read_only`] is mounted as by
     /// [`Self::mount_read_only`].
-    pub async fn mount(device: Arc<B>, domain: DomainId) -> Result<Arc<Self>, FsError> {
+    pub async fn mount(device: Arc<B>, domain: DomainId) -> Result<TcbArc<Self>, FsError> {
         Self::mount_with(device, domain, false, false, Default::default()).await
     }
 
@@ -843,7 +844,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// replayed to the device and marked empty, and the superblock's
     /// `RECOVER` cleared. On a device that cannot be written that recovery
     /// fails the mount with EROFS instead, and nothing is written at all.
-    pub async fn mount_read_only(device: Arc<B>, domain: DomainId) -> Result<Arc<Self>, FsError> {
+    pub async fn mount_read_only(
+        device: Arc<B>,
+        domain: DomainId,
+    ) -> Result<TcbArc<Self>, FsError> {
         Self::mount_with(device, domain, true, false, Default::default()).await
     }
 
@@ -860,7 +864,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         read_only: bool,
         noload: bool,
         policy: super::mount_opts::PolicyOptions,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         Self::mount_with(device, domain, read_only, noload, policy).await
     }
 
@@ -957,7 +961,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         read_only_requested: bool,
         noload: bool,
         policy: super::mount_opts::PolicyOptions,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         let read_only_requested = read_only_requested || device.is_read_only();
         let lbs = device.logical_block_size() as usize;
         if lbs == 0 || 1024 % lbs != 0 && lbs % 1024 != 0 {
@@ -1083,7 +1087,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .iter()
             .map(|gd| u64::from(gd.free_blocks_count))
             .sum();
-        let volume = Arc::new_cyclic(|self_weak| Ext2Volume {
+        let volume = TcbArc::new_cyclic(|self_weak| Ext2Volume {
             device,
             superblock,
             group_descs,
@@ -1331,7 +1335,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok((wrote, (journal, jio.inode)))
     }
 
-    /// Static block-map walk usable before the `Arc<Ext2Volume>`
+    /// Static block-map walk usable before the `TcbArc<Ext2Volume>`
     /// exists. Mirrors `map_block` but takes all state by reference.
     /// Only used during the journal-replay path at mount.
     async fn map_block_static(
@@ -2082,7 +2086,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     pub(crate) fn new_wb_inode(
         &self,
         inode_no: u32,
-        ops: Weak<dyn InodeWritebackOps>,
+        ops: impl Into<narf_filesystem::writeback::WritebackOpsRef>,
     ) -> Arc<WbInode> {
         let incarnation = self
             .incarnations

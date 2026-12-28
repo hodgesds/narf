@@ -7,6 +7,7 @@
 //! while the previous one is still being written.
 
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 /// A frozen commit's nodes stay in the node cache as dirty entries for its
 /// whole write-out ([`crate::volume::__test_node_cache_dirty_entries`]).
@@ -357,7 +358,7 @@ fn poweroff_sync() -> Result<(), &'static str> {
     use narf_filesystem::FsInstance;
     let device = writable_sparse(FIXTURE_FST_SPARSE);
     let vol = mount_writable(device.clone()).map_err(|_| "fixture did not mount")?;
-    let fs: Arc<dyn FsInstance> = vol.clone();
+    let fs: TcbArc<dyn FsInstance> = vol.clone();
     let root = vol.root();
     let body = |tag: u8, len: usize| -> Vec<u8> {
         (0..len).map(|i| tag ^ (i as u8).wrapping_mul(31)).collect()
@@ -459,7 +460,7 @@ fn flush_failure() -> Result<(), &'static str> {
     use narf_filesystem::FsInstance;
     let device = writable_sparse(FIXTURE_FST_SPARSE);
     let vol = mount_writable(device.clone()).map_err(|_| "fixture did not mount")?;
-    let fs: Arc<dyn FsInstance> = vol.clone();
+    let fs: TcbArc<dyn FsInstance> = vol.clone();
     let base = vol.superblock().generation;
     let file = match poll_once(vol.root().create("flushed")) {
         Some(Ok(file)) => file,

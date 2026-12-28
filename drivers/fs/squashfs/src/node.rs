@@ -15,13 +15,15 @@ use narf_filesystem::{
     FsStatxTimestamp, Mode, Stat,
 };
 
+use narf_lib::tcb_arena::TcbArc;
+
 use crate::volume::{DiskInode, DiskKind, SquashfsVolume};
 
 const STATX_BASIC_STATS: u32 = 0x07ff;
 
 #[derive(Debug)]
 pub struct SquashfsNode<B: BlockDevice> {
-    volume: Arc<SquashfsVolume<B>>,
+    volume: TcbArc<SquashfsVolume<B>>,
     inode: DiskInode,
     /// The volume's shared `MAP_SHARED` identity anchor for this
     /// inode's on-disk reference, minted on first use (see
@@ -32,7 +34,7 @@ pub struct SquashfsNode<B: BlockDevice> {
 }
 
 impl<B: BlockDevice + 'static> SquashfsNode<B> {
-    pub fn new(volume: Arc<SquashfsVolume<B>>, inode: DiskInode) -> Self {
+    pub fn new(volume: TcbArc<SquashfsVolume<B>>, inode: DiskInode) -> Self {
         Self {
             volume,
             inode,
@@ -265,7 +267,7 @@ impl<B: BlockDevice + 'static> DirOps for SquashfsNode<B> {
 
     fn dcache_identity(&self) -> (usize, u64, u64) {
         (
-            Arc::as_ptr(&self.volume) as *const () as usize,
+            TcbArc::as_ptr(&self.volume) as *const () as usize,
             0,
             self.inode.inode_ref.encode(),
         )

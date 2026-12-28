@@ -5,6 +5,7 @@
 use super::*;
 use core::sync::atomic::{AtomicU64, AtomicUsize};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 fn navi48_transfer_lost_generation_is_not_successful_completion() -> TestResult {
     let value = Arc::new(AtomicU64::new(0));
@@ -81,7 +82,7 @@ fn navi48_transfer_stale_queue_retires_only_unsubmitted_resources() -> TestResul
             address: 0x1000,
             bytes: 4096,
         },
-        fence: Arc::new(ClearFence::new(Arc::new(|| Some(0)))),
+        fence: TcbArc::new(ClearFence::new(Arc::new(|| Some(0)))),
         _held: Some(Arc::new(Held(held.clone()))),
     };
     let mut state = ClearState {
@@ -129,7 +130,7 @@ fn navi48_transfer_quiesce_retains_inflight_until_reset_proof() -> TestResult {
                 address: 0x1000,
                 bytes: 4096,
             },
-            fence: Arc::new(ClearFence::new(Arc::new(|| Some(0)))),
+            fence: TcbArc::new(ClearFence::new(Arc::new(|| Some(0)))),
             _held: Some(Arc::new(Held(dropped.clone()))),
         });
         ResetClearer {
@@ -177,7 +178,7 @@ fn navi48_quiesce_keeps_finished_clears_complete() -> TestResult {
         (value != u64::MAX).then_some(value as u32)
     }));
     let request = |seq: u64| {
-        let fence = Arc::new(ClearFence::new(clearer.0.progress.clone()));
+        let fence = TcbArc::new(ClearFence::new(clearer.0.progress.clone()));
         fence.seq.store(seq, Ordering::Release);
         clearer.0.state.lock().inflight.push_back(Clear {
             work: Work::Fill {
@@ -543,7 +544,7 @@ fn navi48_lost_upload_keeps_actual_placement_and_gpu_ptes() -> TestResult {
             _: &'a crate::amdgpu_vm::VmState,
             _: &'a crate::amdgpu_cs::Submission,
             _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-            _: &'a [Arc<dyn narf_filesystem::DrmFence>],
+            _: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
         ) -> Pin<alloc::boxed::Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
             alloc::boxed::Box::pin(async move {
                 assert_ne!(self.lost.progress.load(Ordering::Acquire), u64::MAX);
@@ -632,7 +633,7 @@ fn navi48_lost_upload_keeps_actual_placement_and_gpu_ptes() -> TestResult {
     entries[0] = plain_handle;
     let initial = Arc::new(AtomicU64::new(u64::MAX));
     let seen = initial.clone();
-    let fence = Arc::new(ClearFence::new(Arc::new(move || {
+    let fence = TcbArc::new(ClearFence::new(Arc::new(move || {
         let value = seen.load(Ordering::Acquire);
         (value != u64::MAX).then_some(value as u32)
     })));
@@ -722,7 +723,7 @@ fn navi48_transfer_final_completion_releases_queue_source_before_commit() -> Tes
     let progress = Arc::new(AtomicU64::new(0));
     let seen = progress.clone();
     let clearer = VramClearer::new(Arc::new(move || Some(seen.load(Ordering::Acquire) as u32)));
-    let fence = Arc::new(ClearFence::new(clearer.0.progress.clone()));
+    let fence = TcbArc::new(ClearFence::new(clearer.0.progress.clone()));
     fence.seq.store(1, Ordering::Release);
     object
         .dma_buf()

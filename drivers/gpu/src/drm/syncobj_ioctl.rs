@@ -37,7 +37,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
-use narf_lib::sync::IrqSafeSpinLock;
 
 use super::syncobj::{self as so, SyncObjCore, SyncObjTable, WaitPoll};
 use crate::drm_ioctl_bridge::{copy_in, copy_out};
@@ -80,6 +79,7 @@ pub enum Step {
     /// absolute, so re-executing it later is the same request.
     Pending { restartable: bool },
 }
+use narf_lib::tcb_arena::TcbArc;
 use Step::{Done, Pending};
 
 fn le32(b: &[u8], at: usize) -> u32 {
@@ -122,7 +122,7 @@ fn read_points(ptr: u64, count: usize) -> Result<Vec<u64>, FsError> {
 
 /// `drm_syncobj_array_find`: handles copied in, each resolved (-ENOENT).
 fn find_array(
-    table: &IrqSafeSpinLock<SyncObjTable>,
+    table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
     ptr: u64,
     count: usize,
 ) -> Result<Vec<narf_lib::tcb_arena::TcbArc<SyncObjCore>>, FsError> {
@@ -131,7 +131,7 @@ fn find_array(
 }
 
 fn lookup(
-    table: &IrqSafeSpinLock<SyncObjTable>,
+    table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
     handle: u32,
 ) -> Option<narf_lib::tcb_arena::TcbArc<SyncObjCore>> {
     table.lock().get(handle).ok().map(|o| o.core().clone())
@@ -146,7 +146,7 @@ pub fn find_fence_step(
     point: u64,
     flags: u64,
     started_ns: u64,
-) -> Result<Option<Arc<dyn so::DmaFence>>, Result<u64, FsError>> {
+) -> Result<Option<TcbArc<dyn so::DmaFence>>, Result<u64, FsError>> {
     if flags & !u64::from(so::SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT) != 0 {
         return Err(Err(FsError::InvalidData));
     }
@@ -169,7 +169,7 @@ pub fn find_fence_step(
 pub fn step(
     nr: u32,
     arg: usize,
-    table: &IrqSafeSpinLock<SyncObjTable>,
+    table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
     timeline: bool,
     ctx: Option<&dyn IoctlContext>,
     started_ns: u64,
@@ -183,7 +183,7 @@ pub fn step(
 fn step_inner(
     nr: u32,
     arg: usize,
-    table: &IrqSafeSpinLock<SyncObjTable>,
+    table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
     timeline: bool,
     ctx: Option<&dyn IoctlContext>,
     started_ns: u64,
@@ -587,7 +587,7 @@ impl EventFds {
         Ok(())
     }
 
-    pub fn take_ready(&mut self, fence: Option<&Arc<dyn so::DmaFence>>) -> Self {
+    pub fn take_ready(&mut self, fence: Option<&TcbArc<dyn so::DmaFence>>) -> Self {
         let Some((first, _)) = self.0.iter().next() else {
             return Self::default();
         };
@@ -612,7 +612,7 @@ impl EventFds {
         Self(ready)
     }
 
-    pub fn deliver(self, payload: Option<Arc<dyn so::DmaFence>>) {
+    pub fn deliver(self, payload: Option<TcbArc<dyn so::DmaFence>>) {
         for (_point, events) in self.0 {
             for event in events {
                 event.deliver(payload.clone());
@@ -622,7 +622,7 @@ impl EventFds {
 }
 
 impl EventFd {
-    pub fn deliver(self, payload: Option<Arc<dyn so::DmaFence>>) {
+    pub fn deliver(self, payload: Option<TcbArc<dyn so::DmaFence>>) {
         if self.available {
             signal_file(self.file);
             return;
@@ -656,13 +656,13 @@ fn signal_file(file: Arc<dyn FileOps>) {
     }
 }
 
-pub(crate) async fn signal_eventfd(fence: Arc<dyn so::DmaFence>, file: Arc<dyn FileOps>) {
+pub(crate) async fn signal_eventfd(fence: TcbArc<dyn so::DmaFence>, file: Arc<dyn FileOps>) {
     while !fence.is_signalled() {
         if Arc::strong_count(&file) == 1 {
             return;
         }
         let until = narf_time::monotonic_ns().saturating_add(1_000_000);
-        hint_or_timeout(fence.clone().completion_hint(until), until).await;
+        hint_or_timeout(fence.completion_hint(&fence, until), until).await;
     }
     signal_file(file);
 }
@@ -673,7 +673,7 @@ pub(crate) async fn signal_eventfd(fence: Arc<dyn so::DmaFence>, file: Arc<dyn F
 pub async fn dispatch(
     nr: u32,
     arg: usize,
-    table: &IrqSafeSpinLock<SyncObjTable>,
+    table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
     timeline: bool,
     ctx: &dyn IoctlContext,
 ) -> Option<Result<u64, FsError>> {
@@ -703,7 +703,7 @@ pub async fn dispatch(
 pub fn dispatch_sync(
     nr: u32,
     arg: usize,
-    table: &IrqSafeSpinLock<SyncObjTable>,
+    table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
     timeline: bool,
 ) -> Option<Result<u64, FsError>> {
     if !is_syncobj_ioctl(nr) {

@@ -7,8 +7,9 @@
 
 use super::*;
 use narf_filesystem::FsInstance;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
-type LockVol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type LockVol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 
 /// Poll `future` once with a waker that does nothing.
 fn poll_step<T>(future: &mut narf_filesystem::FsFuture<'_, T>) -> Option<Result<T, FsError>> {

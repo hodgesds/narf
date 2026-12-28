@@ -18,6 +18,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{QdiscKind, TxBackpressure, TxCharge, TxQueue, TxQueueGeometry, TxRefusal};
 use crate::iface::{self, TxSkbInfo};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Frames the interface's ordinary copy hook was handed.
 static HOOKED: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
@@ -25,7 +26,7 @@ static HOOKED: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
 static HOOK_REFUSES: AtomicBool = AtomicBool::new(false);
 /// The queue a refusing hook stops first (`netif_tx_stop_queue` before
 /// `NETDEV_TX_BUSY`).
-static STOP_ON_REFUSE: IrqSafeSpinLock<Option<Arc<TxQueue>>> = IrqSafeSpinLock::new(None);
+static STOP_ON_REFUSE: IrqSafeSpinLock<Option<TcbArc<TxQueue>>> = IrqSafeSpinLock::new(None);
 
 fn hook(frame: &[u8], _: crate::TxMeta) -> Result<(), ()> {
     if HOOK_REFUSES.load(Ordering::SeqCst) {
@@ -43,7 +44,7 @@ fn hook(frame: &[u8], _: crate::TxMeta) -> Result<(), ()> {
 /// answers busy (`NETDEV_TX_BUSY` after `netif_tx_stop_queue`).
 #[derive(Debug)]
 struct QdiscNic {
-    queue: IrqSafeSpinLock<Arc<TxQueue>>,
+    queue: IrqSafeSpinLock<TcbArc<TxQueue>>,
     posted: IrqSafeSpinLock<Vec<Vec<u8>>>,
     room: AtomicU32,
     hand_back: AtomicBool,
@@ -80,7 +81,7 @@ impl QdiscNic {
             bql: AtomicBool::new(false),
         })
     }
-    fn q(&self) -> Arc<TxQueue> {
+    fn q(&self) -> TcbArc<TxQueue> {
         self.queue.lock().clone()
     }
     fn take(&self, bytes: &[u8]) -> Result<(), TxRefusal> {
@@ -106,7 +107,7 @@ impl TxBackpressure for QdiscNic {
     fn tx_queue_count(&self) -> u16 {
         1
     }
-    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<TxQueue>> {
         (q == 0).then(|| self.q())
     }
     fn tx_select_queue(&self, _frame: &[u8]) -> u16 {
@@ -786,7 +787,7 @@ kernel_test_in!(
 /// picks (`frame[14] % 4`).
 #[derive(Debug)]
 struct MqNic {
-    queues: Vec<Arc<TxQueue>>,
+    queues: Vec<TcbArc<TxQueue>>,
     posted: IrqSafeSpinLock<Vec<(u16, u8)>>,
 }
 
@@ -810,7 +811,7 @@ impl TxBackpressure for MqNic {
     fn tx_queue_count(&self) -> u16 {
         4
     }
-    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<TxQueue>> {
         self.queues.get(usize::from(q)).cloned()
     }
     fn tx_select_queue(&self, frame: &[u8]) -> u16 {

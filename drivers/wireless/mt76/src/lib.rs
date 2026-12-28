@@ -39,6 +39,7 @@
 //! ownership tests on both architectures. These do not establish RF acceptance.
 
 #![no_std]
+#![feature(arbitrary_self_types)]
 #![allow(dead_code)]
 
 extern crate alloc;

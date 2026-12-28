@@ -597,7 +597,7 @@ fn smoke_uevent_e2e_sysfs_write_add_triggers_emit() -> TestResult {
     let kobj = class_device_register(class_input, "input99-e2e");
     // Mirror the parent-inputN production wiring: a WRITABLE `uevent` attr whose
     // store closure emits a netlink uevent for this kobject (weak ref, no cycle).
-    let weak = Arc::downgrade(&kobj);
+    let weak = TcbArc::downgrade(&kobj);
     kobject_add_writable_attr(
         &kobj,
         "uevent",
@@ -837,7 +837,7 @@ fn smoke_uevent_e2e_coldplug_broadcasts_add() -> TestResult {
     let class_rtc = class_register("rtc");
     let kobj = class_device_register(class_rtc, "coldplug-rtc0");
     kobj.add_symlink("subsystem", "../../class/rtc");
-    let weak = Arc::downgrade(&kobj);
+    let weak = TcbArc::downgrade(&kobj);
     kobject_add_writable_attr(
         &kobj,
         "uevent",

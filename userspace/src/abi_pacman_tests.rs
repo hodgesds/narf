@@ -20,13 +20,13 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_block::ram::RamBlockDevice;
 use narf_filesystem::FsInstance;
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const O_RDONLY: u64 = 0;
 const O_WRONLY: u64 = 1;
@@ -254,7 +254,7 @@ fn with_btrfs_at(at: &str, body: impl FnOnce() -> Result<(), &'static str>) -> T
             .mount_arc(
                 &bootstrap_mount_authority(),
                 at,
-                Arc::clone(&volume) as Arc<dyn FsInstance>,
+                TcbArc::clone(&volume) as TcbArc<dyn FsInstance>,
             )
             .map_err(|_| "attaching the btrfs fixture failed")?;
         let outcome = body();

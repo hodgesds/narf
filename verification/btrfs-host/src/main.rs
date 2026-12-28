@@ -34,7 +34,6 @@ mod file_loading_tests;
 use narf_lib::tcb_arena::TcbArc;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Instant;
 
 use crate::dev::RecDev;
@@ -200,7 +199,7 @@ fn drop_nested(t: &mut FlatTree, nested: &[String]) {
 
 fn mount_subvolid(
     id: u64,
-) -> Result<Arc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
+) -> Result<TcbArc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
     let fstype =
         narf_filesystem::lookup_fstype("btrfs").ok_or(narf_filesystem::FsError::NotFound)?;
     let source = format!("/dev/{}", narf::PART);

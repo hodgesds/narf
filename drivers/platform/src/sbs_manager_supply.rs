@@ -12,7 +12,7 @@ use super::{
     IchSmbusTransport, ManagerKind, SbsError, SbsTransport, SelectorKind, ADDR_MANAGER_OR_SELECTOR,
     CMD_SELECTOR_STATE,
 };
-use alloc::{format, string::String, sync::Arc};
+use alloc::{format, string::String};
 use narf_filesystem::sysfs::{
     acpi_bus, class_glue, kobject_add_attr, kobject_add_fallible_attr, kobject_add_uevent_attr,
     Kobject,
@@ -77,7 +77,7 @@ fn charge_type(
 }
 
 fn attach(
-    node: &Arc<Kobject>,
+    node: &TcbArc<Kobject>,
     ltc1760: bool,
     read: impl Fn(u8) -> Result<u16, SbsError> + Copy + Send + Sync + 'static,
 ) {
@@ -174,7 +174,7 @@ mod tests {
         let ltc = Kobject::new_root("test-sbsm-ltc1760");
         attach(&plain, false, fake);
         attach(&ltc, true, fake);
-        let shows = |node: &Arc<Kobject>, key: &str, value: &str| {
+        let shows = |node: &TcbArc<Kobject>, key: &str, value: &str| {
             node.attr_show_result(key).as_deref() == Ok(value)
         };
         let set = |state: u32, cont: u32, turbo: u32| {

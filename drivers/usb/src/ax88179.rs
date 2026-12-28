@@ -73,6 +73,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::class_registry::{register_class_driver_with_unbind, UsbClassMatch, UsbProbeError};
 use crate::device::USBDevice;
 use crate::r8152::{find_rtl_endpoints, find_rtl_interrupt_endpoint};
+use narf_lib::tcb_arena::TcbArc;
 
 // Wire constants/tables/codec shared with ax88179.ko
 // (`narf-drivers-usb-ax88179`); see that crate's codec.
@@ -844,7 +845,7 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
     narf_net::iface::set_offloads(&assigned, ax88179_offloads());
     let _ = narf_net::iface::set_device_control(
         &assigned,
-        Arc::new(AxDeviceControl {
+        TcbArc::new(AxDeviceControl {
             device: device.clone(),
             idx,
         }),

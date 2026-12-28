@@ -29,6 +29,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{AddressSpace, VirtAddr};
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
@@ -225,8 +226,8 @@ fn fat12_image(data: &[u8]) -> alloc::vec::Vec<u8> {
     img
 }
 
-fn fat_volume() -> Result<Arc<narf_drivers_fs_fat::volume::FatVolume<RamBlockDevice>>, &'static str>
-{
+fn fat_volume(
+) -> Result<TcbArc<narf_drivers_fs_fat::volume::FatVolume<RamBlockDevice>>, &'static str> {
     let image = fat12_image(&content(3 * PAGE as usize - 100));
     let device = RamBlockDevice::from_image(512, image);
     crate::handlers::poll_io_to_completion(narf_drivers_fs_fat::volume::FatVolume::mount(
@@ -238,7 +239,7 @@ fn fat_volume() -> Result<Arc<narf_drivers_fs_fat::volume::FatVolume<RamBlockDev
 }
 
 fn fat_open(
-    volume: &Arc<narf_drivers_fs_fat::volume::FatVolume<RamBlockDevice>>,
+    volume: &TcbArc<narf_drivers_fs_fat::volume::FatVolume<RamBlockDevice>>,
 ) -> Result<Arc<dyn FileOps>, &'static str> {
     crate::handlers::poll_io_to_completion(volume.root().lookup_async("NARF.TXT"))
         .and_then(|r| r.ok())
@@ -375,7 +376,7 @@ pub(crate) fn minix3_image(data: &[u8]) -> alloc::vec::Vec<u8> {
 }
 
 fn minix_volume(
-) -> Result<Arc<narf_drivers_fs_minix::volume::MinixVolume<RamBlockDevice>>, &'static str> {
+) -> Result<TcbArc<narf_drivers_fs_minix::volume::MinixVolume<RamBlockDevice>>, &'static str> {
     let image = minix3_image(&content(3 * PAGE as usize - 100));
     let device = RamBlockDevice::from_image(512, image);
     crate::handlers::poll_io_to_completion(narf_drivers_fs_minix::volume::MinixVolume::mount(
@@ -387,7 +388,7 @@ fn minix_volume(
 }
 
 fn minix_open(
-    volume: &Arc<narf_drivers_fs_minix::volume::MinixVolume<RamBlockDevice>>,
+    volume: &TcbArc<narf_drivers_fs_minix::volume::MinixVolume<RamBlockDevice>>,
 ) -> Result<Arc<dyn FileOps>, &'static str> {
     crate::handlers::poll_io_to_completion(volume.root().lookup_async("hi.txt"))
         .and_then(|r| r.ok())
@@ -411,7 +412,7 @@ kernel_test_in!(
 /// version-0 file reports no cache generation and stays out of the
 /// retained cache by design (#720), and the cacheable path is what
 /// this scenario exercises.
-fn ninep_volume() -> Result<Arc<narf_drivers_fs_9p::volume::NinepVolume>, &'static str> {
+fn ninep_volume() -> Result<TcbArc<narf_drivers_fs_9p::volume::NinepVolume>, &'static str> {
     let seed = content(3 * PAGE as usize - 100);
     let transport = narf_drivers_fs_9p::loopback::LoopbackTransport::new(&[("narf.txt", &seed)]);
     let t: Arc<dyn narf_drivers_fs_9p::session::Transport> = transport;
@@ -436,7 +437,7 @@ fn ninep_volume() -> Result<Arc<narf_drivers_fs_9p::volume::NinepVolume>, &'stat
 }
 
 fn ninep_open(
-    volume: &Arc<narf_drivers_fs_9p::volume::NinepVolume>,
+    volume: &TcbArc<narf_drivers_fs_9p::volume::NinepVolume>,
 ) -> Result<Arc<dyn FileOps>, &'static str> {
     crate::handlers::poll_io_to_completion(volume.root().lookup_async("narf.txt"))
         .and_then(|r| r.ok())
@@ -474,7 +475,7 @@ pub(crate) fn btrfs_decode_sparse(sparse: &[u8]) -> alloc::vec::Vec<u8> {
 /// the driver's own create/write path.
 pub(crate) fn btrfs_volume_with_file(
     seed: &[u8],
-) -> Result<Arc<narf_drivers_fs_btrfs::volume::BtrfsVolume<RamBlockDevice>>, &'static str> {
+) -> Result<TcbArc<narf_drivers_fs_btrfs::volume::BtrfsVolume<RamBlockDevice>>, &'static str> {
     btrfs_volume_with_file_on(BTRFS_FIXTURE_SPARSE, seed)
 }
 
@@ -490,7 +491,7 @@ pub(crate) const BTRFS_FST_FIXTURE_SPARSE: &[u8] =
 pub(crate) fn btrfs_volume_with_file_on(
     sparse: &[u8],
     seed: &[u8],
-) -> Result<Arc<narf_drivers_fs_btrfs::volume::BtrfsVolume<RamBlockDevice>>, &'static str> {
+) -> Result<TcbArc<narf_drivers_fs_btrfs::volume::BtrfsVolume<RamBlockDevice>>, &'static str> {
     let device = RamBlockDevice::from_image(512, btrfs_decode_sparse(sparse));
     let volume = crate::handlers::poll_io_to_completion(
         narf_drivers_fs_btrfs::volume::BtrfsVolume::mount(device, narf_lib::id::DomainId::DRIVER_0),
@@ -510,7 +511,7 @@ pub(crate) fn btrfs_volume_with_file_on(
 }
 
 fn btrfs_open(
-    volume: &Arc<narf_drivers_fs_btrfs::volume::BtrfsVolume<RamBlockDevice>>,
+    volume: &TcbArc<narf_drivers_fs_btrfs::volume::BtrfsVolume<RamBlockDevice>>,
 ) -> Result<Arc<dyn FileOps>, &'static str> {
     crate::handlers::poll_io_to_completion(volume.root().lookup_async("narf.txt"))
         .and_then(|r| r.ok())

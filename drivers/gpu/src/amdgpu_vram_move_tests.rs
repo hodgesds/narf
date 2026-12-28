@@ -9,6 +9,7 @@ use super::*;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_arena::TcbArc;
 
 /// A fence the test signals by hand: an in-flight job, a clear, or a move
 /// fence.
@@ -88,7 +89,7 @@ impl VramClear for FakeClear {
         address: u64,
         bytes: u64,
         held: Arc<dyn Send + Sync>,
-    ) -> Result<Arc<dyn narf_filesystem::DrmFence>, FsError> {
+    ) -> Result<TcbArc<dyn narf_filesystem::DrmFence>, FsError> {
         self.calls.fetch_add(1, Ordering::AcqRel);
         if self.virt != 0 {
             // SAFETY: the fixture owns the visible pool's memory for its
@@ -773,7 +774,7 @@ impl crate::amdgpu_cs::Submitter for Jobs {
         _: &'a crate::amdgpu_vm::VmState,
         _: &'a crate::amdgpu_cs::Submission,
         _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-        _: &'a [Arc<dyn narf_filesystem::DrmFence>],
+        _: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
     ) -> core::pin::Pin<
         alloc::boxed::Box<dyn core::future::Future<Output = Result<u64, FsError>> + Send + 'a>,
     > {

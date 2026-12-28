@@ -19,10 +19,10 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 
 use super::block_host::rel_link;
 use super::{class_register, get_or_create_child, get_root, Kobject};
+use narf_lib::tcb_arena::TcbArc;
 
 /// `sysfs_create_link(kobj, target, name)`: a link in `kobj` to `target`,
 /// stored relative as kernfs stores it.
@@ -37,10 +37,10 @@ pub fn sysfs_create_link(kobj: &Kobject, target: &Kobject, name: &str) {
 /// already has another device of that name (`device_add` fails with
 /// `-EEXIST` creating the class link).
 pub fn class_device_with_parent(
-    parent: &Arc<Kobject>,
+    parent: &TcbArc<Kobject>,
     class: &'static str,
     name: &str,
-) -> Option<Arc<Kobject>> {
+) -> Option<TcbArc<Kobject>> {
     class_device_add(parent, Some(parent), class, name)
 }
 
@@ -49,17 +49,17 @@ pub fn class_device_with_parent(
 /// `/sys/class/<class>/<name>` pointing at it. Returns the device's
 /// directory (the existing one when called again), `None` when the class
 /// already has another device of that name.
-pub fn class_device_virtual(class: &'static str, name: &str) -> Option<Arc<Kobject>> {
+pub fn class_device_virtual(class: &'static str, name: &str) -> Option<TcbArc<Kobject>> {
     let virtual_dir = get_or_create_child(&get_or_create_child(&get_root(), "devices"), "virtual");
     class_device_add(&virtual_dir, None, class, name)
 }
 
 fn class_device_add(
-    glue_parent: &Arc<Kobject>,
-    parent: Option<&Arc<Kobject>>,
+    glue_parent: &TcbArc<Kobject>,
+    parent: Option<&TcbArc<Kobject>>,
     class: &'static str,
     name: &str,
-) -> Option<Arc<Kobject>> {
+) -> Option<TcbArc<Kobject>> {
     let class_dir = class_register(class);
     let glue = get_or_create_child(glue_parent, class);
     // The class directory names each of its devices once: a directory of

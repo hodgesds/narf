@@ -6,6 +6,7 @@
 use super::*;
 use alloc::{boxed::Box, vec};
 use core::future::Future;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::DeferredRequest;
 
 pub(super) enum Operation {
@@ -52,7 +53,7 @@ fn errno(error: crate::WirelessError) -> i32 {
 }
 
 pub(super) fn defer(
-    iface: Arc<dyn crate::WirelessNetIface>,
+    iface: TcbArc<dyn crate::WirelessNetIface>,
     admin: narf_net::AdminHandle,
     slot: Option<&DeferredRequest>,
     namespace: u64,
@@ -220,7 +221,7 @@ pub(super) fn defer(
 }
 
 pub(super) fn defer_frame(
-    iface: Arc<dyn crate::WirelessNetIface>,
+    iface: TcbArc<dyn crate::WirelessNetIface>,
     admin: narf_net::AdminHandle,
     slot: Option<&DeferredRequest>,
     namespace: u64,

@@ -156,7 +156,7 @@ fn mount_count(image: &std::path::Path) -> u32 {
 
 fn mount(
     dev: &TcbArc<RacingDev>,
-) -> Result<Arc<narf_drivers_fs_ext2::volume::Ext2Volume<narf_block::SyncBlock>>, String> {
+) -> Result<TcbArc<narf_drivers_fs_ext2::volume::Ext2Volume<narf_block::SyncBlock>>, String> {
     let dev: TcbArc<dyn BlockDeviceSync> = dev.clone();
     crate::host::block_on(narf_drivers_fs_ext2::registry::mount_async(dev, false))
         .map_err(|e| format!("mount: {e:?}"))
@@ -179,7 +179,7 @@ fn racing_first_mounts(image: &std::path::Path, dev: &TcbArc<RacingDev>) -> Resu
     for thread in threads {
         volumes.push(thread.join().expect("mount thread")?);
     }
-    if !Arc::ptr_eq(&volumes[0], &volumes[1]) {
+    if !TcbArc::ptr_eq(&volumes[0], &volumes[1]) {
         return Err("concurrent mounts returned different volumes".into());
     }
     let mounted = sb_field(image, "Filesystem features");

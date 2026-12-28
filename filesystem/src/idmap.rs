@@ -281,23 +281,23 @@ pub fn caps_without_root(value: &[u8]) -> Vec<u8> {
 
 /// A filesystem as an ID-mapped mount shows it.
 pub struct IdmappedFs {
-    inner: Arc<dyn FsInstance>,
+    inner: TcbArc<dyn FsInstance>,
     map: Arc<IdMap>,
 }
 
 impl IdmappedFs {
     /// Mount `fs` with `map`, in place of any it has.
-    pub fn mapped(fs: &Arc<dyn FsInstance>, map: Arc<IdMap>) -> Arc<dyn FsInstance> {
-        Arc::new(Self {
+    pub fn mapped(fs: &TcbArc<dyn FsInstance>, map: Arc<IdMap>) -> TcbArc<dyn FsInstance> {
+        TcbArc::new(Self {
             inner: Self::unmapped(fs),
             map,
         })
     }
 
     /// `fs` without an ID mapping.
-    pub fn unmapped(fs: &Arc<dyn FsInstance>) -> Arc<dyn FsInstance> {
+    pub fn unmapped(fs: &TcbArc<dyn FsInstance>) -> TcbArc<dyn FsInstance> {
         fs.idmapped()
-            .map_or_else(|| Arc::clone(fs), |(inner, _)| inner)
+            .map_or_else(|| TcbArc::clone(fs), |(inner, _)| inner)
     }
 }
 
@@ -1426,7 +1426,7 @@ impl FileOps for IdmappedFile {
         self.inner.drm_take_out_fences()
     }
 
-    fn drm_execbuf_fence(&self) -> Option<Arc<dyn DrmFence>> {
+    fn drm_execbuf_fence(&self) -> Option<TcbArc<dyn DrmFence>> {
         self.inner.drm_execbuf_fence()
     }
 
@@ -1747,13 +1747,13 @@ impl IoctlContext for IdmappedContext<'_> {
         self.inner.process_id()
     }
 
-    fn sync_file_fences(&self, fd: i32) -> Option<Vec<Arc<dyn DrmFence>>> {
+    fn sync_file_fences(&self, fd: i32) -> Option<Vec<TcbArc<dyn DrmFence>>> {
         self.inner.sync_file_fences(fd)
     }
 
     fn install_sync_file(
         &self,
-        fences: Vec<Arc<dyn DrmFence>>,
+        fences: Vec<TcbArc<dyn DrmFence>>,
         report: &mut dyn FnMut(i32) -> Result<(), FsError>,
     ) -> Result<i32, InstallFdError> {
         self.inner.install_sync_file(fences, report)
@@ -1790,8 +1790,8 @@ impl IoctlContext for IdmappedContext<'_> {
 }
 
 impl FsInstance for IdmappedFs {
-    fn idmapped(&self) -> Option<(Arc<dyn FsInstance>, Arc<IdMap>)> {
-        Some((Arc::clone(&self.inner), Arc::clone(&self.map)))
+    fn idmapped(&self) -> Option<(TcbArc<dyn FsInstance>, Arc<IdMap>)> {
+        Some((TcbArc::clone(&self.inner), Arc::clone(&self.map)))
     }
 
     fn root(&self) -> Arc<dyn DirOps> {
@@ -1834,7 +1834,7 @@ impl FsInstance for IdmappedFs {
         self.inner.kill_sb()
     }
 
-    fn put_super(&self) -> Vec<Arc<crate::SuperActive>> {
+    fn put_super(&self) -> Vec<TcbArc<crate::SuperActive>> {
         self.inner.put_super()
     }
 

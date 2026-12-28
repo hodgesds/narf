@@ -53,7 +53,7 @@ fn probed(env: &Arc<ManualEnv>) -> TcbArc<RuntimePmDevice> {
     dev
 }
 
-fn group_over(dev: &TcbArc<RuntimePmDevice>) -> Arc<Kobject> {
+fn group_over(dev: &TcbArc<RuntimePmDevice>) -> TcbArc<Kobject> {
     let power = Kobject::new_root("power");
     let dev = dev.clone();
     populate_group(

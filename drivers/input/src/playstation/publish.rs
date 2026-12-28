@@ -29,6 +29,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::report::Battery;
 use super::{Fault, Pad};
+use narf_lib::tcb_arena::TcbArc;
 
 // ── LEDs ──────────────────────────────────────────────────────────────
 
@@ -235,8 +236,8 @@ const SUPPLIES: &str = "power_supply";
 
 /// `/sys/class/power_supply/ps-controller-battery-<address>`.
 pub(super) struct Supply {
-    node: Arc<Kobject>,
-    parent: Option<Arc<Kobject>>,
+    node: TcbArc<Kobject>,
+    parent: Option<TcbArc<Kobject>>,
 }
 
 impl Supply {

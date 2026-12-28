@@ -1619,8 +1619,8 @@ fn smoke_abi_initial_mount_ns_shares_the_registry() -> TestResult {
         // Mount through the REGISTRY, not through either namespace object —
         // that is the path the initial namespace has to observe.
         let auth = narf_filesystem::bootstrap_mount_authority();
-        let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-            alloc::sync::Arc::new(narf_filesystem::VirtiofsMount::new("nstree-probe"));
+        let fs: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+            narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new("nstree-probe"));
         let handle = match narf_filesystem::registry().mount_arc(&auth, "/abi-nstree-probe", fs) {
             Ok(h) => h,
             Err(_) => return Err("could not mount the probe filesystem in the registry"),

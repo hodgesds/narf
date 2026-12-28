@@ -34,7 +34,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 
 use narf_lib::id::DomainId;
 use narf_memory::slab::domain::{self, DomainSlabStats, N_DOMAINS};
@@ -44,6 +43,7 @@ use super::{
     kobject_add_writable_attr, Kobject,
 };
 use crate::FsError;
+use narf_lib::tcb_arena::TcbArc;
 
 fn parse_bytes(buf: &[u8]) -> Result<usize, FsError> {
     let s = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
@@ -85,7 +85,7 @@ fn stat(domain: DomainId, f: fn(&DomainSlabStats) -> String) -> impl Fn() -> Str
 }
 
 /// Populate `/sys/kernel/mm/domain_slab/`.
-pub(super) fn populate(mm: &Arc<Kobject>) {
+pub(super) fn populate(mm: &TcbArc<Kobject>) {
     let dir = get_or_create_child(mm, "domain_slab");
     kobject_add_writable_attr(
         &dir,

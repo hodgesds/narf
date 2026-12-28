@@ -44,6 +44,7 @@ pub mod host_status {
     pub const DID_TRANSPORT_DISRUPTED: u8 = 0x0e;
 }
 use host_status::{DID_NO_CONNECT, DID_OK};
+use narf_lib::tcb_arena::TcbArc;
 
 /// A command's data and which way it goes.
 #[derive(Debug)]
@@ -649,10 +650,10 @@ pub enum Change {
 }
 
 /// Told of each device, outside the registry's lock.
-pub type ChangeHook = fn(&Arc<ScsiDevice>, Change);
+pub type ChangeHook = fn(&TcbArc<ScsiDevice>, Change);
 
 struct Registry {
-    devices: narf_lib::tcb_arena::TcbVec<Arc<ScsiDevice>>,
+    devices: narf_lib::tcb_arena::TcbVec<TcbArc<ScsiDevice>>,
     hook: Option<ChangeHook>,
 }
 
@@ -665,8 +666,8 @@ static REGISTRY: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(Registry {
 pub const DEFAULT_SG_TIMEOUT_MS: u32 = 60_000;
 
 /// Register a logical unit (`scsi_sysfs_add_sdev`).
-pub fn add(info: ScsiInfo, transport: Arc<dyn ScsiTransport>) -> Arc<ScsiDevice> {
-    let device = Arc::new(ScsiDevice {
+pub fn add(info: ScsiInfo, transport: Arc<dyn ScsiTransport>) -> TcbArc<ScsiDevice> {
+    let device = TcbArc::new(ScsiDevice {
         info,
         transport,
         gone: AtomicBool::new(false),
@@ -688,12 +689,12 @@ pub fn add(info: ScsiInfo, transport: Arc<dyn ScsiTransport>) -> Arc<ScsiDevice>
 
 /// Take a logical unit away (`__scsi_remove_device`). No command is sent to
 /// it from here on.
-pub fn remove(device: &Arc<ScsiDevice>) {
+pub fn remove(device: &TcbArc<ScsiDevice>) {
     device.gone.store(true, Ordering::Release);
     let (known, hook) = {
         let mut registry = REGISTRY.lock();
         let before = registry.devices.len();
-        registry.devices.retain(|d| !Arc::ptr_eq(d, device));
+        registry.devices.retain(|d| !TcbArc::ptr_eq(d, device));
         (registry.devices.len() != before, registry.hook)
     };
     if let (true, Some(hook)) = (known, hook) {
@@ -702,7 +703,7 @@ pub fn remove(device: &Arc<ScsiDevice>) {
 }
 
 /// The logical unit that block device `name` is.
-pub fn of_disk(name: &str) -> Option<Arc<ScsiDevice>> {
+pub fn of_disk(name: &str) -> Option<TcbArc<ScsiDevice>> {
     REGISTRY
         .lock()
         .devices
@@ -712,7 +713,7 @@ pub fn of_disk(name: &str) -> Option<Arc<ScsiDevice>> {
 }
 
 /// Every registered logical unit.
-pub fn devices() -> Vec<Arc<ScsiDevice>> {
+pub fn devices() -> Vec<TcbArc<ScsiDevice>> {
     REGISTRY.lock().devices.iter().cloned().collect()
 }
 

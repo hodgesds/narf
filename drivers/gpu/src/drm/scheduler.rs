@@ -45,11 +45,11 @@
 //! - `drivers/gpu/drm/scheduler/sched_fence.c` — output fence model.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::syncobj::DmaFence;
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Errors ─────────────────────────────────────────────────────────────
 
@@ -96,8 +96,8 @@ pub struct JobFence {
 
 impl JobFence {
     /// Construct an unsignalled job fence.
-    pub fn pending() -> Arc<Self> {
-        Arc::new(JobFence {
+    pub fn pending() -> TcbArc<Self> {
+        TcbArc::new(JobFence {
             signalled: AtomicBool::new(false),
         })
     }
@@ -151,10 +151,10 @@ impl JobPayload for NoopPayload {
 pub struct Job {
     /// Fences this job is gated on.  All must be signalled before
     /// `execute` runs.  Linux: `job->dependencies` xarray.
-    pub deps_in: narf_lib::tcb_arena::TcbVec<Arc<dyn DmaFence>>,
+    pub deps_in: narf_lib::tcb_arena::TcbVec<TcbArc<dyn DmaFence>>,
     /// Fence signalled on retire.  Exposed to consumers (syncobj,
     /// other jobs) via `Arc::clone`.
-    pub fence_out: Arc<JobFence>,
+    pub fence_out: TcbArc<JobFence>,
     /// Driver pushbuf / IB / class payload.
     pub payload: Box<dyn JobPayload>,
 }
@@ -270,9 +270,9 @@ impl Sched {
     pub fn submit(
         &mut self,
         ctx_id: u32,
-        deps_in: Vec<Arc<dyn DmaFence>>,
+        deps_in: Vec<TcbArc<dyn DmaFence>>,
         payload: Box<dyn JobPayload>,
-    ) -> Result<Arc<JobFence>, SchedError> {
+    ) -> Result<TcbArc<JobFence>, SchedError> {
         let cap = self.queue_cap;
         let ctx = self
             .contexts

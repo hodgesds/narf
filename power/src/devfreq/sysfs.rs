@@ -23,7 +23,6 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
@@ -48,11 +47,11 @@ const PAGE_SIZE: usize = 4096;
 
 /// A registered device's sysfs nodes.
 pub(super) struct Node {
-    pub(super) kobj: Arc<Kobject>,
+    pub(super) kobj: TcbArc<Kobject>,
     /// The directory `kobj` is a child of.
-    holder: Arc<Kobject>,
+    holder: TcbArc<Kobject>,
     /// The parent device's node, which holds the `devfreq` glue directory.
-    parent: Option<Arc<Kobject>>,
+    parent: Option<TcbArc<Kobject>>,
 }
 
 /// `class_create("devfreq")` and the `devfreq_summary` debugfs file.
@@ -93,7 +92,7 @@ pub(super) fn rel_link(from_dir: &str, to: &str) -> String {
 }
 
 /// `device_register(&devfreq->dev)` for the class device.
-pub(super) fn add(df: &TcbArc<Devfreq>, parent: Option<&Arc<Kobject>>) -> Node {
+pub(super) fn add(df: &TcbArc<Devfreq>, parent: Option<&TcbArc<Kobject>>) -> Node {
     let class = class_register("devfreq");
     let holder = match parent {
         Some(p) => get_or_create_child(p, "devfreq"),

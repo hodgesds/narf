@@ -593,7 +593,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         g.push(bond.clone());
         NR_BONDS.store(g.len(), Ordering::Release);
     }
-    let _ = iface::set_device_control(&name, Arc::new(main::BondControl { id }));
+    let _ = iface::set_device_control(&name, TcbArc::new(main::BondControl { id }));
     // `bond_setup`: `NETIF_F_HW_VLAN_CTAG_FILTER | NETIF_F_HW_VLAN_STAG_FILTER`,
     // by which the VLAN ids registered on the bond come to it.
     iface::set_hw_features(&name, main::BOND_VLAN_FILTER, main::BOND_VLAN_FILTER);

@@ -43,6 +43,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Whether userspace may write an attribute, per the Linux ABI
 /// (numeric modes are the filesystem layer's to assign).
@@ -313,7 +314,6 @@ pub fn retimer_attrs(
 // hotplug event) programs or tears down the PCIe tunnel, exactly
 // as `security::authorize_device` documents.
 
-use alloc::sync::Arc;
 use narf_filesystem::sysfs::{
     get_or_create_child, get_root, kobject_add_attr, kobject_add_writable_attr,
     kobject_remove_attr, Kobject,
@@ -328,7 +328,7 @@ use super::topology::Domain;
 /// `authorized` target at a route a replacement may reuse.
 static PUBLISHED: IrqSafeSpinLock<Vec<(u32, Vec<String>)>> = IrqSafeSpinLock::new(Vec::new());
 
-fn devices_dir() -> Arc<Kobject> {
+fn devices_dir() -> TcbArc<Kobject> {
     let root = get_root();
     let bus = get_or_create_child(&root, "bus");
     let tb = get_or_create_child(&bus, "thunderbolt");

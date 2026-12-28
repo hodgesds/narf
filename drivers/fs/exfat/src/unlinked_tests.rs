@@ -20,8 +20,9 @@ use narf_lib::id::DomainId;
 use super::mount_opts::{ErrorsPolicy, ExfatOpts};
 use super::tests::{build_exfat_image, poll_once};
 use super::volume::ExfatVolume;
+use narf_lib::tcb_arena::TcbArc;
 
-type Volume = Arc<ExfatVolume<RamBlockDevice>>;
+type Volume = TcbArc<ExfatVolume<RamBlockDevice>>;
 
 /// Clusters of one sector.
 const CLUSTER: usize = 512;

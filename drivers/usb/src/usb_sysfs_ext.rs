@@ -70,6 +70,7 @@ pub fn urbnum(controller: u8, slot: u8) -> u32 {
 // ── quirks ──────────────────────────────────────────────────────────
 
 use crate::usb_quirks::DevKey;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `kstrtobool` (lib/kstrtox.c).
 pub fn kstrtobool(buf: &[u8]) -> Result<bool, FsError> {
@@ -151,7 +152,7 @@ fn parent_hub_descriptor(dev: &UsbDev) -> Option<crate::hub::HubDescriptor> {
 // ── publish ─────────────────────────────────────────────────────────
 
 /// The extra attributes of device `dev` on its kobject `k`.
-pub(crate) fn publish_device(k: &Arc<Kobject>, dev: &Arc<UsbDev>) {
+pub(crate) fn publish_device(k: &TcbArc<Kobject>, dev: &Arc<UsbDev>) {
     {
         let dev = dev.clone();
         kobject_add_attr(k, "bmAttributes", move || {
@@ -187,7 +188,7 @@ pub(crate) fn publish_device(k: &Arc<Kobject>, dev: &Arc<UsbDev>) {
 }
 
 /// The extra attributes of root hub `hub` on its kobject `k`.
-pub(crate) fn publish_root_hub(k: &Arc<Kobject>, hub: &RootHub) {
+pub(crate) fn publish_root_hub(k: &TcbArc<Kobject>, hub: &RootHub) {
     // The root hub's one configuration (`root_hub_descriptors`), nothing
     // while it is unconfigured.
     let busnum = hub.busnum;

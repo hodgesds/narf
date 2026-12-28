@@ -10,6 +10,7 @@ mod client;
 #[path = "ap_go_native_tests.rs"]
 mod go;
 use narf_capabilities::{Cap, Invoke};
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::DeferredReplySink;
 use narf_wireless::ap_control::ApControlAuthority;
 
@@ -373,7 +374,7 @@ impl Model {
 
 enum Callback {
     NativeLoss,
-    ClientRetire(Arc<crate::iwlwifi::p2p_client::Native>),
+    ClientRetire(TcbArc<crate::iwlwifi::p2p_client::Native>),
     SetUnauthorized(Box<ApControlAuthority>),
 }
 impl core::fmt::Debug for Callback {
@@ -509,11 +510,11 @@ impl Fixture {
             daemon,
         })
     }
-    fn device(&self) -> &Arc<Device> {
+    fn device(&self) -> &TcbArc<Device> {
         self.guard.device()
     }
     fn authority(&self) -> R<ApControlAuthority> {
-        let iface: Arc<dyn WirelessNetIface> = self.device().clone();
+        let iface: TcbArc<dyn WirelessNetIface> = self.device().clone();
         let link = narf_net::iface::lookup(self.device().name()).ok_or("AP netdev disappeared")?;
         ApControlAuthority::bind(
             self.admin.clone(),

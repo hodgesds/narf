@@ -7,6 +7,7 @@
 //! the worker boundary. Linux drm_atomic_helper_setup_commit/commit_tail model.
 use super::*;
 use narf_filesystem::{DrmFence, InstallFdError};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 
 const MAX_COMMITS: usize = 32;
@@ -115,11 +116,11 @@ pub(super) struct Job {
     plan: Plan,
     open: u64,
     epoch: u64,
-    dependencies: narf_lib::tcb_arena::TcbVec<Arc<dyn DrmFence>>,
+    dependencies: narf_lib::tcb_arena::TcbVec<TcbArc<dyn DrmFence>>,
     reservation: Option<FlipEventReservation>,
     owner: Option<Events>,
-    completion: Arc<Completion>,
-    predecessor: Option<Arc<Completion>>,
+    completion: TcbArc<Completion>,
+    predecessor: Option<TcbArc<Completion>>,
     _dumb: Option<DumbPin>,
     _blobs: narf_lib::tcb_arena::TcbVec<BlobPin>,
 }
@@ -134,7 +135,7 @@ struct Projection {
     owner: u64,
     crtc: Crtc,
     color: (u32, u32, u32),
-    completion: Arc<Completion>,
+    completion: TcbArc<Completion>,
 }
 struct State {
     jobs: narf_lib::tcb_arena::TcbDeque<Job>,
@@ -156,7 +157,7 @@ impl From<FsError> for SubmitError {
         Self::Io(error)
     }
 }
-pub(super) type Submitted = Option<(Arc<Completion>, bool, bool)>;
+pub(super) type Submitted = Option<(TcbArc<Completion>, bool, bool)>;
 impl Queue {
     pub(super) fn new(mode: ModeState) -> Self {
         Self {
@@ -300,13 +301,13 @@ impl Queue {
             // The queue is bounded by MAX_COMMITS above; the
             // arena deque grows like `Vec` (panic on OOM).
         }
-        let completion = Arc::new(Completion::new());
+        let completion = TcbArc::new(Completion::new());
         if let Some(ptr) = plan.out.take() {
             context.write(ptr, &(-1i32).to_le_bytes())?;
-            match context
-                .install_sync_file(vec![completion.clone() as Arc<dyn DrmFence>], &mut |fd| {
-                    context.write(ptr, &fd.to_le_bytes())
-                }) {
+            match context.install_sync_file(
+                vec![completion.clone() as TcbArc<dyn DrmFence>],
+                &mut |fd| context.write(ptr, &fd.to_le_bytes()),
+            ) {
                 Ok(_) => {}
                 Err(InstallFdError::NoDescriptor) => return Err(SubmitError::NoDescriptor),
                 Err(InstallFdError::Report(error)) => {

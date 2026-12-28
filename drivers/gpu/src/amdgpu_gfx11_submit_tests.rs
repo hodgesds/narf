@@ -13,6 +13,7 @@ use crate::amdgpu_gart::tests as gart;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 /// A test layout with distinctive bases, so a wrong window shows up as a
 /// wrong dword rather than a right-looking one. The HDP values are test
@@ -2025,7 +2026,7 @@ fn phoenix_wait_idle_sees_foreign_fences_during_a_reset() -> TestResult {
     };
     let object = client.gem.object(client.handle).unwrap();
     assert_eq!(busy(), Ok(0));
-    let fence = Arc::new(Foreign(AtomicBool::new(false)));
+    let fence = TcbArc::new(Foreign(AtomicBool::new(false)));
     object
         .dma_buf()
         .resv
@@ -2158,7 +2159,7 @@ fn phoenix_reset_ends_waits_under_the_placement_gate() -> TestResult {
     }
     const CARD: u32 = 0x9d31_0839;
     let (engine, _backend) = phoenix_engine(CARD, 53);
-    let never = || alloc::vec![Arc::new(Never) as Arc<dyn narf_filesystem::DrmFence>];
+    let never = || alloc::vec![Arc::new(Never) as TcbArc<dyn narf_filesystem::DrmFence>];
     let now = narf_time::monotonic_ns();
     let wait = |holds_gate| crate::amdgpu_cs::wait_kernel(CARD, never(), now, holds_gate);
     let (mut held, mut free) = (Box::pin(wait(true)), Box::pin(wait(false)));
@@ -2268,8 +2269,8 @@ fn gfx11_submit_queues_behind_signalled_later_fence() -> TestResult {
     let (_gem, vm, _handle) = client_space(CARD, VA, 0x2000);
     let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
     submitter.install_preamble(1).unwrap();
-    let gate = Arc::new(Gate::new());
-    let dep = gate.clone() as Arc<dyn narf_filesystem::DrmFence>;
+    let gate = TcbArc::new(Gate::new());
+    let dep = gate.clone() as TcbArc<dyn narf_filesystem::DrmFence>;
     let sub = gfx_submission(7, VA);
     // Both submits return at once, though the first job's dependency is
     // still unsignalled and nothing has emitted yet.
@@ -2358,8 +2359,8 @@ fn gfx11_queued_job_hold_survives_ring_progress() -> TestResult {
     let (_gem, vm, _handle) = client_space(CARD, VA, 0x2000);
     let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
     submitter.install_preamble(1).unwrap();
-    let gate = Arc::new(Gate::new());
-    let dep = gate.clone() as Arc<dyn narf_filesystem::DrmFence>;
+    let gate = TcbArc::new(Gate::new());
+    let dep = gate.clone() as TcbArc<dyn narf_filesystem::DrmFence>;
     let sub = gfx_submission(7, VA);
     let queued = match run(submitter.submit(&vm, &sub, &health, &[dep])) {
         Ok(t) => t,
@@ -2630,7 +2631,7 @@ fn gfx11_ready_context_emits_and_retires_its_own_ticket() -> TestResult {
     driver.install_preamble(2).unwrap();
     let a = narf_lib::tcb_arena::TcbArc::new(Health::default());
     let b = narf_lib::tcb_arena::TcbArc::new(Health::default());
-    let gate = Arc::new(Gate(AtomicBool::new(false)));
+    let gate = TcbArc::new(Gate(AtomicBool::new(false)));
     let first = gfx_submission(7, VA);
     let mut second = gfx_submission(8, VA);
     let (handle, page) = gart::page(&gem);
@@ -2645,7 +2646,7 @@ fn gfx11_ready_context_emits_and_retires_its_own_ticket() -> TestResult {
     let receipt_b = vm
         .entity_receipt(b.timeline(0, false), &b, &engine)
         .unwrap();
-    let dependency: Arc<dyn narf_filesystem::DrmFence> = gate.clone();
+    let dependency: TcbArc<dyn narf_filesystem::DrmFence> = gate.clone();
     let blocked = run(driver.submit(&vm, &first, &a, core::slice::from_ref(&dependency))).unwrap();
     receipt_a.record(blocked);
     let independent = run(driver.submit(&vm, &second, &b, &[])).unwrap();

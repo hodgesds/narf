@@ -95,10 +95,11 @@ pub fn register_initcalls() {
 /// reason and try the next candidate device.
 fn ext_factory(
     dev: narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>,
-) -> Result<alloc::sync::Arc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
+) -> Result<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError>
+{
     let read_only = dev.is_read_only();
     let volume = registry::mount(dev, read_only)?;
-    Ok(volume as alloc::sync::Arc<dyn narf_filesystem::FsInstance>)
+    Ok(volume as narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>)
 }
 
 /// Register named mount constructors without mounting a volume.
@@ -122,7 +123,8 @@ pub fn register_fstypes() {
 ///   truthful.
 fn build_named(
     request: &narf_filesystem::MountRequest<'_>,
-) -> Result<alloc::sync::Arc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
+) -> Result<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError>
+{
     use narf_filesystem::FsError;
     use volume::sb_state::Refusal;
 
@@ -143,11 +145,11 @@ fn build_named(
     if !read_only && volume.is_read_only() {
         return match volume.refusal() {
             Some(Refusal::ReadOnlyFeature) => {
-                Ok(volume as alloc::sync::Arc<dyn narf_filesystem::FsInstance>)
+                Ok(volume as narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>)
             }
             Some(Refusal::Unsupported(_)) => Err(FsError::InvalidData),
             Some(Refusal::Gate(_)) | None => Err(FsError::ReadOnly),
         };
     }
-    Ok(volume as alloc::sync::Arc<dyn narf_filesystem::FsInstance>)
+    Ok(volume as narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>)
 }

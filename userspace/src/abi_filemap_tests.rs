@@ -33,6 +33,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{AddressSpace, VirtAddr};
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
@@ -47,7 +48,7 @@ fn lookup_filemap_as() -> Option<Arc<AddressSpace>> {
 }
 
 struct Fixture {
-    volume: Arc<Ext2Volume<RamBlockDevice>>,
+    volume: TcbArc<Ext2Volume<RamBlockDevice>>,
     aspace: Arc<AddressSpace>,
     /// fd of the file opened through the name `data`.
     fd_data: u64,
@@ -55,7 +56,7 @@ struct Fixture {
     fd_link: u64,
 }
 
-fn open_name(volume: &Arc<Ext2Volume<RamBlockDevice>>, name: &str) -> Option<Arc<dyn FileOps>> {
+fn open_name(volume: &TcbArc<Ext2Volume<RamBlockDevice>>, name: &str) -> Option<Arc<dyn FileOps>> {
     match crate::handlers::poll_io_to_completion(volume.root().lookup_async(name)) {
         Some(Ok(ops)) => Some(ops),
         _ => None,

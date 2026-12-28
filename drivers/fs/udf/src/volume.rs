@@ -41,6 +41,7 @@ use super::descriptor::{
 };
 use super::icb::{read_long_ad, LongAd};
 use super::{AVDP_PRIMARY_SECTOR, SECTOR_SIZE};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 // ── DMA / cap holder ────────────────────────────────────────────────
 
@@ -74,7 +75,7 @@ impl Drop for VolumeIo {
 pub struct UdfVolume<B: BlockDevice> {
     pub device: Arc<B>,
     pub domain: DomainId,
-    pub self_weak: Weak<UdfVolume<B>>,
+    pub self_weak: TcbWeak<UdfVolume<B>>,
     /// The superblock's `st_dev`, allocated at mount.
     pub dev: u64,
     /// `udf_sb_info`'s ownership and permission overrides — UDF records
@@ -197,7 +198,7 @@ impl<B: BlockDevice + 'static> UdfVolume<B> {
     ///      (ECMA-167 §4/14.1.15).
     ///
     /// Requires `device.logical_block_size() == 2048`.
-    pub async fn mount(device: Arc<B>, domain: DomainId) -> Result<Arc<Self>, FsError> {
+    pub async fn mount(device: Arc<B>, domain: DomainId) -> Result<TcbArc<Self>, FsError> {
         Self::mount_with_opts(device, domain, crate::mount_opts::UdfOpts::default()).await
     }
 
@@ -206,7 +207,7 @@ impl<B: BlockDevice + 'static> UdfVolume<B> {
         device: Arc<B>,
         domain: DomainId,
         opts: crate::mount_opts::UdfOpts,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         match device.logical_block_size() as usize {
             SECTOR_SIZE => {}
             // The disk's blocks are above the volume's: EINVAL.
@@ -362,7 +363,7 @@ impl<B: BlockDevice + 'static> UdfVolume<B> {
             }
         };
 
-        Ok(Arc::new_cyclic(|self_weak| UdfVolume {
+        Ok(TcbArc::new_cyclic(|self_weak| UdfVolume {
             device,
             domain,
             self_weak: self_weak.clone(),
@@ -453,7 +454,7 @@ impl<B: BlockDevice + 'static> UdfVolume<B> {
         Ok(())
     }
 
-    /// `read_sector` variant usable before the `Arc<UdfVolume>`
+    /// `read_sector` variant usable before the `TcbArc<UdfVolume>`
     /// exists — `mount()` calls this through a `&VolumeIo` directly.
     async fn read_sector_into(
         device: &B,

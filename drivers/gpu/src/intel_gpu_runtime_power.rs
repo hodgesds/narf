@@ -308,7 +308,7 @@ fn lookup(index: u32) -> Option<narf_lib::tcb_arena::TcbArc<Control>> {
 /// core device; it is installed once (its `runtime_control_status` marks it).
 /// Resolve at each callback so early sysfs publication and reset cannot pin
 /// an old incarnation. Current CAP_SYS_ADMIN is checked at each store.
-pub(crate) fn populate_card(index: u32, parent: &Arc<Kobject>) {
+pub(crate) fn populate_card(index: u32, parent: &TcbArc<Kobject>) {
     if crate::drm_registry::card(index).is_none_or(|card| card.vendor_id() != 0x8086) {
         return;
     }

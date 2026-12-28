@@ -35,6 +35,7 @@ pub mod locks;
 pub(crate) mod names;
 mod read_index;
 pub(crate) mod readahead;
+use narf_lib::tcb_arena::TcbArc;
 pub(crate) use read_index::ResolvedFd;
 use read_index::{ReadIndex, SharedTable};
 
@@ -155,7 +156,7 @@ pub(crate) struct OpenFileDescription {
     /// opened through — Linux's `file::f_path.mnt`, whose reference keeps a
     /// lazily detached mount, and so its superblock, alive until `__fput`
     /// drops it last. Dropped with the description, after its `Drop` ran.
-    mount: IrqSafeSpinLock<Option<Arc<narf_filesystem::SuperActive>>>,
+    mount: IrqSafeSpinLock<Option<TcbArc<narf_filesystem::SuperActive>>>,
     /// The rights among Landlock's `TRUNCATE` and `IOCTL_DEV` that the opener
     /// did not have (`landlock_file(file)->allowed_access`, inverted). Decided
     /// by the open and kept, whoever uses the file later.
@@ -447,7 +448,7 @@ impl OpenFileDescription {
     /// Hold `active`, the superblock of the mount this file was opened
     /// through, for as long as the description lives. A file opened on one
     /// path has one mount; naming it again replaces the reference.
-    pub(crate) fn hold_mount(&self, active: Option<Arc<narf_filesystem::SuperActive>>) {
+    pub(crate) fn hold_mount(&self, active: Option<TcbArc<narf_filesystem::SuperActive>>) {
         let previous = core::mem::replace(&mut *self.mount.lock(), active);
         // Released outside the lock: it may be the superblock's last.
         drop(previous);
@@ -470,7 +471,7 @@ impl OpenFileDescription {
     /// Another reference on the superblock this description holds — what
     /// `path_get(&file->f_path)` takes for a cwd set by `fchdir`, a mapping
     /// (`vma->vm_file`) or an executable (`mm->exe_file`).
-    pub(crate) fn mount_reference(&self) -> Option<Arc<narf_filesystem::SuperActive>> {
+    pub(crate) fn mount_reference(&self) -> Option<TcbArc<narf_filesystem::SuperActive>> {
         self.mount.lock().clone()
     }
 
@@ -1653,7 +1654,7 @@ impl FdReservation {
     pub(crate) fn get_write_access(
         &mut self,
         ops: &Arc<dyn FileOps>,
-        active: Option<Arc<SuperActive>>,
+        active: Option<TcbArc<SuperActive>>,
     ) -> Result<(), i64> {
         self.writer = get_write_access(ops, active.as_deref())?;
         Ok(())

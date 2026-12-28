@@ -24,6 +24,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{AddressSpace, VirtAddr};
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
@@ -1021,7 +1022,7 @@ fn killed_reader(device: &Arc<HangDevice>) -> Result<(), &'static str> {
     const LEN: usize = 64 * 1024;
     let want: alloc::vec::Vec<u8> = (0..LEN).map(|i| (i % 253) as u8).collect();
     type Volume = narf_drivers_fs_btrfs::volume::BtrfsVolume<HangDevice>;
-    let mount = || -> Result<Arc<Volume>, &'static str> {
+    let mount = || -> Result<TcbArc<Volume>, &'static str> {
         crate::handlers::poll_io_to_completion(Volume::mount(
             device.clone(),
             narf_lib::id::DomainId::DRIVER_0,

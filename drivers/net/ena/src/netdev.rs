@@ -11,11 +11,11 @@
 //! and the stack's way to the transmit queues.
 
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Poll, Waker};
-use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_bus::{BusDevice, BusDeviceCap, ProbeError};
 use narf_capabilities::{Cap, Write};
@@ -89,15 +89,15 @@ pub struct Port {
 }
 
 /// Every bound device. Cookies are never used twice.
-static PORTS: IrqSafeSpinLock<Vec<Arc<Port>>> = IrqSafeSpinLock::new(Vec::new());
+static PORTS: IrqSafeSpinLock<Vec<TcbArc<Port>>> = IrqSafeSpinLock::new(Vec::new());
 static NEXT_COOKIE: AtomicU64 = AtomicU64::new(0);
 
 /// Every bound port, by probe order.
-pub fn ports() -> Vec<Arc<Port>> {
+pub fn ports() -> Vec<TcbArc<Port>> {
     PORTS.lock().clone()
 }
 
-fn by_cookie(cookie: u64) -> Option<Arc<Port>> {
+fn by_cookie(cookie: u64) -> Option<TcbArc<Port>> {
     PORTS.lock().iter().find(|p| p.cookie == cookie).cloned()
 }
 
@@ -484,7 +484,7 @@ impl TxBackpressure for Port {
     fn tx_queue_count(&self) -> u16 {
         self.dev.active()
     }
-    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<TxQueue>> {
         if q >= self.dev.active() {
             return None;
         }
@@ -543,7 +543,7 @@ impl TxBackpressure for Port {
 
 /// A queue's poller: woken by its interrupt, polls until the rings are
 /// empty, then lets the interrupt come again.
-async fn pump(port: Arc<Port>, q: usize, handoff: Arc<SoftirqHandoff>) {
+async fn pump(port: TcbArc<Port>, q: usize, handoff: Arc<SoftirqHandoff>) {
     let mut p = Poller::new(&port, q);
     let mut m = Moderation::default();
     while !port.dev.removed.load(Ordering::Acquire) {
@@ -568,14 +568,14 @@ async fn pump(port: Arc<Port>, q: usize, handoff: Arc<SoftirqHandoff>) {
 }
 
 /// Carries on where the pump's run was cut short.
-async fn deferral(port: Arc<Port>, q: usize, handoff: Arc<SoftirqHandoff>) {
+async fn deferral(port: TcbArc<Port>, q: usize, handoff: Arc<SoftirqHandoff>) {
     let mut p = Poller::new(&port, q);
     while port.while_here(handoff.taken()).await.is_some() {
         napi::deferral_run(|| port.napi_poll(&mut p), &handoff, narf_time::monotonic_ns).await;
     }
 }
 
-async fn tx_pump(port: Arc<Port>, mut frames: Consumer<Frame, TX_RING_N>) {
+async fn tx_pump(port: TcbArc<Port>, mut frames: Consumer<Frame, TX_RING_N>) {
     while let Some(Ok(frame)) = port.while_here(frames.recv()).await {
         let meta = frame.tx_meta();
         let _ = port.send(frame.payload(), &meta);
@@ -584,7 +584,7 @@ async fn tx_pump(port: Arc<Port>, mut frames: Consumer<Frame, TX_RING_N>) {
 
 /// `ena_timer_service`, `ena_intr_msix_mgmnt` and `ena_fw_reset_device`: a
 /// look at the device every second, and whenever it says something.
-async fn service(port: Arc<Port>) {
+async fn service(port: TcbArc<Port>) {
     let dev = &port.dev;
     let mut due = Deadline::after_ms(SERVICE_MS);
     while !dev.removed.load(Ordering::Acquire) {
@@ -621,7 +621,7 @@ impl Port {
     }
 }
 
-fn spawn_tasks(port: &Arc<Port>, frames: Consumer<Frame, TX_RING_N>) {
+fn spawn_tasks(port: &TcbArc<Port>, frames: Consumer<Frame, TX_RING_N>) {
     for q in 0..port.dev.queues.len() {
         if port.dev.vector(q).is_none() {
             break;
@@ -636,7 +636,7 @@ fn spawn_tasks(port: &Arc<Port>, frames: Consumer<Frame, TX_RING_N>) {
     let any = narf_scheduler::TaskSpec::kernel_any;
     narf_scheduler::spawn_with_spec(tx_pump(port.clone(), frames), any());
     narf_scheduler::spawn_with_spec(service(port.clone()), any());
-    let weak: Weak<dyn narf_net::watchdog::NetdevWatchdog> = Arc::downgrade(port) as _;
+    let weak: TcbWeak<dyn narf_net::watchdog::NetdevWatchdog> = TcbArc::downgrade(port) as _;
     narf_net::watchdog::DevWatchdog::start_for_device(weak, TX_TIMEOUT_NS);
 }
 
@@ -650,7 +650,7 @@ impl narf_net::watchdog::NetdevWatchdog for Port {
 }
 
 /// Arena-backed `DevicePmOps` handle; the device stays driver-private.
-struct EnaPm(Arc<Port>);
+struct EnaPm(TcbArc<Port>);
 
 impl narf_power::device_pm::DevicePmOps for EnaPm {
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
@@ -711,7 +711,7 @@ impl DeviceControl for Port {
 
 /// The port as the network registries hold it.
 #[derive(Debug)]
-struct Nic(Arc<Port>);
+struct Nic(TcbArc<Port>);
 
 impl narf_net::Interface for Nic {
     fn name(&self) -> &str {
@@ -825,10 +825,10 @@ fn admin_hook(name: &str, up: bool) {
 pub fn adopt(
     dev: Adapter,
     function: Option<Arc<PciFunction>>,
-) -> (Arc<Port>, Consumer<Frame, TX_RING_N>) {
+) -> (TcbArc<Port>, Consumer<Frame, TX_RING_N>) {
     let (rx_producer, rx_consumer) = channel::<Frame, RX_RING_N>();
     let (tx_producer, tx_consumer) = channel::<Frame, TX_RING_N>();
-    let port = Arc::new(Port {
+    let port = TcbArc::new(Port {
         dev,
         cookie: NEXT_COOKIE.fetch_add(1, Ordering::Relaxed),
         function,
@@ -848,7 +848,7 @@ pub fn adopt(
 }
 
 /// `register_netdev`: the interface, with the queues it starts with.
-pub fn publish_port(port: &Arc<Port>, bus_info: String) {
+pub fn publish_port(port: &TcbArc<Port>, bus_info: String) {
     let dev = &port.dev;
     let name = publish::publish_netdev_with_context(
         dev.mac,
@@ -866,7 +866,7 @@ pub fn publish_port(port: &Arc<Port>, bus_info: String) {
     let _ = iface::set_open_stop(&name, admin_hook);
     let _ = narf_net::bypass::classifier::register_xdp_device(
         &name,
-        Arc::new(EnaXdp(Arc::downgrade(port))),
+        Arc::new(EnaXdp(TcbArc::downgrade(port))),
     );
     narf_power::device_pm::register_device_pm_ops(&name, TcbArc::new(EnaPm(port.clone())));
     if let Some(auth) = narf_net::trusted_net_authority().and_then(|a| a.derive().ok()) {
@@ -874,7 +874,7 @@ pub fn publish_port(port: &Arc<Port>, bus_info: String) {
     }
 }
 
-fn bind(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<Arc<Port>, ComError> {
+fn bind(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<TcbArc<Port>, ComError> {
     let (function, bars, revision) =
         PciFunction::open(device, cap).map_err(|_| ComError::NotReady)?;
     let function = Arc::new(function);
@@ -911,7 +911,7 @@ fn bind(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<Arc<Port>, C
 
 /// `ena_probe`. A second probe of a bound function does nothing.
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), ProbeError> {
-    let bound = |p: &Arc<Port>| {
+    let bound = |p: &TcbArc<Port>| {
         p.function
             .as_ref()
             .is_some_and(|f| f.device.addr == device.addr)
@@ -946,11 +946,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
 
 /// Take a port that has no PCI function away again.
 #[cfg(any(test, feature = "kernel-test"))]
-pub fn forget(port: &Arc<Port>) {
+pub fn forget(port: &TcbArc<Port>) {
     port.remove();
 }
 
-fn port_at(device: &BusDevice) -> Option<Arc<Port>> {
+fn port_at(device: &BusDevice) -> Option<TcbArc<Port>> {
     ports().into_iter().find(|p| {
         p.function
             .as_ref()

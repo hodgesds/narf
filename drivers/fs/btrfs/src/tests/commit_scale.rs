@@ -6,8 +6,9 @@
 
 use super::*;
 use narf_filesystem::FsInstance;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
-type ScaleVol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type ScaleVol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 
 /// `(blocks, root level, free extents)` of the committed free-space tree.
 fn fst_shape(vol: &ScaleVol) -> Option<(usize, u8, usize)> {

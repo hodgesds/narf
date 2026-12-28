@@ -36,6 +36,7 @@ use crate::platform::{
 };
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 const VENDOR: u16 = 0x8086;
 
@@ -802,7 +803,7 @@ impl network::Nic for Igb {
 }
 
 /// Probed controllers, for the exit quiesce.
-static CONTROLLERS: platform::Lock<Vec<Arc<Igb>>> = platform::Lock::new(Vec::new());
+static CONTROLLERS: platform::Lock<Vec<TcbArc<Igb>>> = platform::Lock::new(Vec::new());
 
 fn alloc_pages(device: &BusDevice, count: usize) -> Result<Vec<DmaBuffer>, i32> {
     let mut pages = Vec::new();
@@ -856,7 +857,7 @@ fn bring_up(token: u64) -> Result<(), i32> {
             None
         }
     };
-    let igb = Arc::new(Igb {
+    let igb = TcbArc::new(Igb {
         device,
         mmio,
         mac,

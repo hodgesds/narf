@@ -78,7 +78,7 @@ pub struct Ext2NodeState {
 /// node per on-disk inode and every path to the file shares it.
 #[derive(Debug)]
 pub struct Ext2Node<B: BlockDevice + 'static> {
-    pub volume: Arc<Ext2Volume<B>>,
+    pub volume: TcbArc<Ext2Volume<B>>,
     pub(crate) inode_no: u32,
     /// This node's own `Arc`, for handing out `Arc<dyn …>` views of it
     /// (`as_dir`) without minting a second node.
@@ -151,7 +151,11 @@ impl<B: BlockDevice + 'static> Drop for Ext2Node<B> {
 impl<B: BlockDevice + 'static> Ext2Node<B> {
     /// Build the cache's node for `inode_no`. Called by `Ext2Volume` under
     /// its icache lock; nothing else may construct a node.
-    pub(crate) fn new_cached(volume: Arc<Ext2Volume<B>>, inode_no: u32, inode: Inode) -> Arc<Self> {
+    pub(crate) fn new_cached(
+        volume: TcbArc<Ext2Volume<B>>,
+        inode_no: u32,
+        inode: Inode,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|self_weak: &Weak<Self>| {
             let ops: Weak<dyn InodeWritebackOps> = self_weak.clone();
             let wb = volume.new_wb_inode(inode_no, ops);
@@ -2377,7 +2381,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             return None;
         }
         let child = child.as_any()?.downcast_ref::<Ext2Node<B>>()?;
-        if !Arc::ptr_eq(&child.volume, &self.volume) {
+        if !TcbArc::ptr_eq(&child.volume, &self.volume) {
             return None;
         }
         Some(Box::pin(self.file_open_check(child)))
@@ -2405,7 +2409,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
 
     fn dcache_identity(&self) -> (usize, u64, u64) {
         (
-            Arc::as_ptr(&self.volume) as *const () as usize,
+            TcbArc::as_ptr(&self.volume) as *const () as usize,
             0,
             u64::from(self.inode_no),
         )
@@ -2779,7 +2783,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     ) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let (volume_id, _, new_parent) = new_dir.dcache_identity();
-            if volume_id != Arc::as_ptr(&self.volume) as *const () as usize {
+            if volume_id != TcbArc::as_ptr(&self.volume) as *const () as usize {
                 return Err(FsError::Unsupported);
             }
             let new_parent = u32::try_from(new_parent).map_err(|_| FsError::InvalidData)?;
@@ -2796,7 +2800,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             let source = node
                 .as_any()
                 .and_then(|any| any.downcast_ref::<Ext2Node<B>>())
-                .filter(|source| Arc::ptr_eq(&source.volume, &self.volume))
+                .filter(|source| TcbArc::ptr_eq(&source.volume, &self.volume))
                 .ok_or(FsError::CrossDevice)?;
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let disk = self.prepare_link(source.inode_no, name).await?;
@@ -2848,7 +2852,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
                 return Err(FsError::Unsupported);
             }
             let (volume_id, _, new_parent) = new_dir.dcache_identity();
-            if volume_id != Arc::as_ptr(&self.volume) as *const () as usize {
+            if volume_id != TcbArc::as_ptr(&self.volume) as *const () as usize {
                 return Err(FsError::Unsupported);
             }
             let new_parent = u32::try_from(new_parent).map_err(|_| FsError::InvalidData)?;

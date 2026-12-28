@@ -29,6 +29,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{AddressSpace, VirtAddr};
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
@@ -44,7 +45,7 @@ fn lookup_coh9p_as() -> Option<Arc<AddressSpace>> {
 
 struct Fixture {
     aspace: Arc<AddressSpace>,
-    volume: Arc<narf_drivers_fs_9p::volume::NinepVolume>,
+    volume: TcbArc<narf_drivers_fs_9p::volume::NinepVolume>,
     transport: Arc<narf_drivers_fs_9p::loopback::LoopbackTransport>,
     fd1: u64,
 }
@@ -64,7 +65,7 @@ fn install_fd(ops: &Arc<dyn FileOps>) -> Result<u64, &'static str> {
 }
 
 fn open_narf(
-    volume: &Arc<narf_drivers_fs_9p::volume::NinepVolume>,
+    volume: &TcbArc<narf_drivers_fs_9p::volume::NinepVolume>,
 ) -> Result<Arc<dyn FileOps>, &'static str> {
     crate::handlers::poll_io_to_completion(volume.root().lookup_async("narf.txt"))
         .and_then(|r| r.ok())

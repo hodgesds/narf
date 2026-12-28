@@ -3561,8 +3561,8 @@ fn smoke_abi_ioerrno_link_stays_in_the_mount_namespace() -> TestResult {
             let ns = crate::handlers::current_mount_namespace()
                 .ok_or("unshare did not install a mount namespace")?;
             let auth = narf_filesystem::bootstrap_mount_authority();
-            let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-                alloc::sync::Arc::new(MemFs::with_seeds("lns-private", &[]));
+            let fs: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+                narf_lib::tcb_arena::TcbArc::new(MemFs::with_seeds("lns-private", &[]));
             if ns.mount_arc(&auth, "/abi-lns/d", fs).is_err() {
                 return Err("the private mount failed");
             }

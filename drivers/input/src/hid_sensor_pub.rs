@@ -124,6 +124,7 @@ use narf_filesystem::sysfs::{
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::hid_sensor::{self, HidSensorKind, SensorEvent};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Which transport produced a published sensor.
 ///
@@ -872,7 +873,7 @@ pub mod tests {
         hid_sensor::__reset_sensor_ring_for_test();
     }
 
-    fn device_kobj(id: SensorId) -> Option<Arc<narf_filesystem::sysfs::Kobject>> {
+    fn device_kobj(id: SensorId) -> Option<TcbArc<narf_filesystem::sysfs::Kobject>> {
         let class = class_register("iio");
         class.get_child(&alloc::format!("iio:device{}", id.0))
     }

@@ -57,6 +57,7 @@ use crate::fwnode::relative_link;
 use crate::typec_mux::{TypecAltmodeRef, TypecMuxData, TypecMuxState, TYPEC_STATE_SAFE};
 use crate::usb_role::sysfs::store_error;
 use crate::usb_role::UsbRoleWork;
+use narf_lib::tcb_arena::TcbArc;
 
 /// An op in progress. Ops may sleep.
 pub type AltmodeFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -207,7 +208,7 @@ pub fn typec_altmode_sysfs_notify(alt: &TypecAltmode, group: Option<&str>, attr:
 }
 
 /// `device_add_groups(dev, drv->dev_groups)`.
-fn add_groups(alt: &Arc<TypecAltmode>, node: &Arc<Kobject>, groups: &[AltmodeAttributeGroup]) {
+fn add_groups(alt: &Arc<TypecAltmode>, node: &TcbArc<Kobject>, groups: &[AltmodeAttributeGroup]) {
     for group in groups {
         node.remove_child(group.name);
         let dir = Kobject::new_child(node.clone(), group.name);
@@ -245,7 +246,7 @@ pub fn typec_altmode_schedule_work(work: UsbRoleWork) {
     crate::usb_role::run_work(work);
 }
 
-fn driver_dir(name: &str) -> Arc<Kobject> {
+fn driver_dir(name: &str) -> TcbArc<Kobject> {
     get_or_create_child(&get_or_create_child(&bus_dir(), "drivers"), name)
 }
 

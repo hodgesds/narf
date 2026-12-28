@@ -101,6 +101,7 @@ use crate::amdgpu_pm4_defs as pm4;
 use crate::amdgpu_uapi as uapi;
 use crate::amdgpu_vm::{Geometry, VmState};
 use crate::amdgpu_vmid::{GrabRequest, Grant, VmidManager};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Errors the encoder and the ring backend report; mapped to [`FsError`]
 /// at the [`Submitter`](crate::amdgpu_cs::Submitter) boundary.
@@ -2043,7 +2044,7 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
         vm: &'a VmState,
         submission: &'a crate::amdgpu_cs::Submission,
         health: &'a narf_lib::tcb_arena::TcbArc<Health>,
-        deps: &'a [Arc<dyn narf_filesystem::DrmFence>],
+        deps: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async move {
             if health.lost_vram() {

@@ -143,6 +143,7 @@ use core::{
 use narf_bus::{BusDevice, BusDeviceCap, ModuleWirelessEventFn};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
 use narf_ipc::{Consumer, Producer};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 
@@ -445,7 +446,7 @@ struct Session {
     event: Option<ModuleWirelessEventFn>,
     operation: Mutex<Option<Operation>>,
     /// Published wiphy shell, if this session completed `REGISTER_WIPHY`.
-    wiphy: IrqSafeSpinLock<Option<Arc<ModuleWiphy>>>,
+    wiphy: IrqSafeSpinLock<Option<TcbArc<ModuleWiphy>>>,
 }
 
 struct Current;
@@ -2595,7 +2596,7 @@ fn register_wiphy(session: &Arc<Session>, request: &[u8]) -> Result<Vec<u8>, i32
     }
     let wiphy_id = alloc_wiphy_id()?;
     let ciphers: &'static [u32] = Box::leak(decoded.ciphers.into_boxed_slice());
-    let shell = Arc::new(ModuleWiphy {
+    let shell = TcbArc::new(ModuleWiphy {
         name: name.clone(),
         mac: decoded.mac,
         wiphy_id,

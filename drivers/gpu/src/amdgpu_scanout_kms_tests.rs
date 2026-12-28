@@ -13,6 +13,7 @@ use crate::drm::card::{Card, Crtc};
 use core::future::Future;
 use core::task::{Context, Poll, Waker};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 const MASTER: u64 = 0x5070;
 const OTHER: u64 = 0x5060;
@@ -643,7 +644,7 @@ fn kms_commit_of_resident_buffers_does_not_wait_for_a_reset() -> TestResult {
             _: &'a crate::amdgpu_vm::VmState,
             _: &'a crate::amdgpu_cs::Submission,
             _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-            _: &'a [Arc<dyn narf_filesystem::DrmFence>],
+            _: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
         ) -> Pin<alloc::boxed::Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
             alloc::boxed::Box::pin(async { Err(FsError::Canceled) })
         }

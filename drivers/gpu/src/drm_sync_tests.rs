@@ -24,6 +24,7 @@ use narf_lib::sync::SharedRegistryLock;
 use crate::amdgpu_uapi as u;
 use crate::drm::syncobj::{self as so, BinaryFence, DmaFence, SyncObjCore, SyncObjTable};
 use crate::drm::syncobj_ioctl::{dispatch_sync, step, Step};
+use narf_lib::tcb_arena::TcbArc;
 
 const ETIME: u64 = (-62i64) as u64;
 const EOPNOTSUPP: u64 = (-95i64) as u64;
@@ -219,7 +220,7 @@ fn sync_timeline_gc_and_iterative_release() -> TestResult {
     // quadratic; the signalled-point loop above covers that public path.
     let mut head = None;
     for p in 1..=50_000u64 {
-        head = Some(so::FenceChain::new(head, gate.clone(), p) as Arc<dyn DmaFence>);
+        head = Some(so::FenceChain::new(head, gate.clone(), p) as TcbArc<dyn DmaFence>);
     }
     pending.replace_fence(head);
     drop(pending);
@@ -300,7 +301,7 @@ fn sync_timeline_points_never_nest() -> TestResult {
     dst.add_point(src.fence().unwrap(), 1);
     let kept = so::to_drm_leaves(&dst.fence().unwrap());
     let held = |fence: &Arc<DeviceFence>| {
-        let fence: Arc<dyn DrmFence> = fence.clone();
+        let fence: TcbArc<dyn DrmFence> = fence.clone();
         kept.iter().any(|leaf| Arc::ptr_eq(leaf, &fence))
     };
     if kept.len() != 4 || [1, 3, 4, 5].iter().any(|&i| !held(&fences[i])) {
@@ -649,7 +650,7 @@ kernel_test_in!("drivers/gpu/drm-sync", sync_timeline_ioctls);
 /// fd 200 (their leaves recorded), an eventfd double at fd 300.
 struct Files {
     files: SharedRegistryLock<Vec<Arc<dyn FileOps>>>,
-    syncs: SharedRegistryLock<Vec<Vec<Arc<dyn DrmFence>>>>,
+    syncs: SharedRegistryLock<Vec<Vec<TcbArc<dyn DrmFence>>>>,
     full: AtomicBool,
     hint: SharedRegistryLock<Option<FsFuture<'static, bool>>>,
 }
@@ -700,12 +701,12 @@ impl IoctlContext for Files {
         files.push(file);
         Ok(99 + files.len() as i32)
     }
-    fn sync_file_fences(&self, fd: i32) -> Option<Vec<Arc<dyn DrmFence>>> {
+    fn sync_file_fences(&self, fd: i32) -> Option<Vec<TcbArc<dyn DrmFence>>> {
         self.syncs.lock().get((fd - 200) as usize).cloned()
     }
     fn install_sync_file(
         &self,
-        fences: Vec<Arc<dyn DrmFence>>,
+        fences: Vec<TcbArc<dyn DrmFence>>,
         report: &mut dyn FnMut(i32) -> Result<(), FsError>,
     ) -> Result<i32, narf_filesystem::InstallFdError> {
         if self.full.load(Ordering::SeqCst) {
@@ -1125,7 +1126,7 @@ const fn amd(nr: u32) -> u32 {
 /// once they signal — `issued` moves only at emit time, never at submit.
 /// A job with no dependencies still issues at once, as before.
 struct QueuedJob {
-    deps: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+    deps: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
 }
 
 struct Engine {
@@ -1190,7 +1191,7 @@ impl crate::amdgpu_cs::Submitter for Engine {
         _vm: &'a crate::amdgpu_vm::VmState,
         s: &'a crate::amdgpu_cs::Submission,
         _health: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-        deps: &'a [alloc::sync::Arc<dyn narf_filesystem::DrmFence>],
+        deps: &'a [narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async move {
             let ib = s.ibs[0];

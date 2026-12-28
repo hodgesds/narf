@@ -39,7 +39,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_block::{BlockDevice, BlockError, BlockOp, BlockRequest, LbaRange, QosHint};
 use narf_capabilities::{Cap, Read, Write};
@@ -144,7 +144,7 @@ pub struct ExfatVolume<B: BlockDevice> {
     /// case-insensitive name comparison — populated during mount.
     pub upcase: Arc<UpcaseTable>,
     pub domain: DomainId,
-    pub self_weak: Weak<ExfatVolume<B>>,
+    pub self_weak: TcbWeak<ExfatVolume<B>>,
     io: IrqSafeSpinLock<VolumeIo>,
     /// The superblock's `st_dev`, allocated at mount.
     pub dev: u64,
@@ -467,7 +467,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     /// Mount an exFAT volume. Reads sector 0, validates the
     /// signatures, walks the root directory cluster chain to load
     /// the up-case table, and returns a ready-to-use Arc.
-    pub async fn mount(device: Arc<B>, domain: DomainId) -> Result<Arc<Self>, FsError> {
+    pub async fn mount(device: Arc<B>, domain: DomainId) -> Result<TcbArc<Self>, FsError> {
         // A kernel-internal mount has no mounting task: init's ids and
         // `init_fs.umask`, as Linux's own early mounts get.
         Self::mount_with_opts(
@@ -483,7 +483,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         device: Arc<B>,
         domain: DomainId,
         opts: crate::mount_opts::ExfatOpts,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         let lbs = device.logical_block_size() as usize;
         let buffer = alloc_staging(lbs.max(MAX_SECTOR_BYTES), domain)
             .map_err(|_| FsError::Io(narf_block::BlockError::IOError))?;
@@ -561,7 +561,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
 
         let dev = narf_filesystem::inode_id::alloc_anon_dev();
         let now = narf_time::now_wall().as_nanos().max(0) as u64;
-        Ok(Arc::new_cyclic(|self_weak: &Weak<Self>| {
+        Ok(TcbArc::new_cyclic(|self_weak: &TcbWeak<Self>| {
             let removed = Arc::new(RemovedFiles::new(LateInodes::new(
                 &alloc::format!("exfat-{dev}"),
                 self_weak.clone(),
@@ -888,7 +888,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         let Some(volume) = self.self_weak.upgrade() else {
             return false;
         };
-        let volume: Arc<dyn FsInstance> = volume;
+        let volume: TcbArc<dyn FsInstance> = volume;
         sb_flags::of(&volume) & sb_flags::RDONLY != 0
     }
 

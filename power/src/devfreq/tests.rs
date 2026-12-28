@@ -160,7 +160,7 @@ impl Dev {
             .unwrap_or(Err(FsError::ReadOnly))
     }
 
-    fn sub(&self, dir: &str) -> Option<Arc<Kobject>> {
+    fn sub(&self, dir: &str) -> Option<TcbArc<Kobject>> {
         self.df.kobject()?.get_child(dir)
     }
 }
@@ -194,7 +194,7 @@ fn add_with(
     governor: &str,
     profile: DevfreqProfile,
     data: GovernorData,
-    parent: Option<Arc<Kobject>>,
+    parent: Option<TcbArc<Kobject>>,
 ) -> Result<Dev, FsError> {
     let f = fake(t, profile.initial_freq);
     let df = run(devfreq_add_device(

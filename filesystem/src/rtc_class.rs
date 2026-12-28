@@ -280,7 +280,7 @@ static IRQ_DATA: IrqSafeSpinLock<u64> = IrqSafeSpinLock::new(0);
 /// `rtc->irq_queue`: `POLL_IN` while [`IRQ_DATA`] is non-zero.
 static READY: Readiness = Readiness::new(0);
 /// `/sys/class/rtc/rtc0`, once sysfs published it.
-static RTC0: IrqSafeSpinLock<Option<Arc<Kobject>>> = IrqSafeSpinLock::new(None);
+static RTC0: IrqSafeSpinLock<Option<TcbArc<Kobject>>> = IrqSafeSpinLock::new(None);
 
 /// A test clock (`fn() -> i64` as usize), 0 for the wall clock.
 static CLOCK: AtomicUsize = AtomicUsize::new(0);
@@ -1428,7 +1428,7 @@ pub fn max_user_freq_store(buf: &[u8]) -> Result<(), FsError> {
 
 /// Called by `populate_rtc_class` for `/sys/class/rtc/rtc0`: `name`,
 /// `max_user_freq` and, with alarm hardware that can wake, `wakealarm`.
-pub fn add_sysfs_attrs(rtc0: &Arc<Kobject>) {
+pub fn add_sysfs_attrs(rtc0: &TcbArc<Kobject>) {
     *RTC0.lock() = Some(rtc0.clone());
     add_name_attr(rtc0);
     kobject_add_writable_attr(

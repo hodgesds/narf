@@ -56,7 +56,7 @@ pub fn mount_default(
     dev: TcbArc<dyn BlockDeviceSync>,
     fsid: &[u8; 16],
     subvol: &str,
-) -> Result<Arc<dyn FsInstance>, String> {
+) -> Result<TcbArc<dyn FsInstance>, String> {
     register_fstypes();
     narf_block::registry::__reset_for_test();
     disk_policy::__reset_root_for_test();
@@ -124,7 +124,7 @@ pub fn mount_root_rw(
     fsid: &[u8; 16],
     root_subvol: &str,
     others: &[&str],
-) -> Result<Vec<Arc<dyn FsInstance>>, String> {
+) -> Result<Vec<TcbArc<dyn FsInstance>>, String> {
     mount_root_with(fsid, root_subvol, others, "")
 }
 
@@ -135,7 +135,7 @@ pub fn mount_root_rw_notreelog(
     fsid: &[u8; 16],
     root_subvol: &str,
     others: &[&str],
-) -> Result<Vec<Arc<dyn FsInstance>>, String> {
+) -> Result<Vec<TcbArc<dyn FsInstance>>, String> {
     mount_root_with(fsid, root_subvol, others, ",notreelog")
 }
 
@@ -144,7 +144,7 @@ fn mount_root_with(
     root_subvol: &str,
     others: &[&str],
     extra: &str,
-) -> Result<Vec<Arc<dyn FsInstance>>, String> {
+) -> Result<Vec<TcbArc<dyn FsInstance>>, String> {
     let uuid = uuid_string(fsid);
     let cmdline =
         format!("root=UUID={uuid} rootflags=subvol=/{root_subvol},{FSTAB_OPTS}{extra} rw");

@@ -14,7 +14,7 @@
 //! With a program installed every receive queue has a transmit queue of its
 //! own beside the stack's, so that neither waits for the other.
 
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -263,7 +263,7 @@ pub fn execute(
 /// The device as the XDP core knows it. Holds the port weakly: the registry
 /// may outlive a device that was pulled.
 #[derive(Debug)]
-pub struct EnaXdp(pub Weak<Port>);
+pub struct EnaXdp(pub narf_lib::tcb_arena::TcbWeak<Port>);
 
 impl XdpDevice for EnaXdp {
     /// `ena_xdp` for `XDP_SETUP_PROG`.

@@ -32,7 +32,7 @@
 //!   overwrite.
 
 use alloc::boxed::Box;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -47,6 +47,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::mount_opts::PolicyOptions;
 use crate::volume::Ext2Volume;
+use narf_lib::tcb_arena::TcbWeak;
 
 type Volume = Ext2Volume<SyncBlock>;
 
@@ -63,7 +64,7 @@ pub(crate) type Registration = Arc<AtomicBool>;
 struct Entry {
     /// The identity of the registered device the volume mounts.
     key: usize,
-    volume: Weak<Volume>,
+    volume: TcbWeak<Volume>,
     registered: Registration,
 }
 
@@ -74,7 +75,7 @@ fn device_key(dev: &TcbArc<dyn BlockDeviceSync>) -> usize {
 }
 
 enum Lookup {
-    Live(Arc<Volume>),
+    Live(TcbArc<Volume>),
     /// Dropped, its teardown not yet finished.
     Dying,
     Vacant,
@@ -98,10 +99,10 @@ fn lookup(key: usize) -> Lookup {
 }
 
 fn share(
-    existing: Arc<Volume>,
+    existing: TcbArc<Volume>,
     read_only: bool,
     policy: PolicyOptions,
-) -> Result<Arc<Volume>, FsError> {
+) -> Result<TcbArc<Volume>, FsError> {
     if existing.is_read_only() != read_only {
         return Err(FsError::Busy);
     }
@@ -114,7 +115,7 @@ fn share(
 /// The volume on `dev`: the one already mounted, or a new mount.
 /// `read_only` is what the caller asked for; a refused read-write request
 /// is the caller's to report (the named `ext4` constructor does).
-pub fn mount(dev: TcbArc<dyn BlockDeviceSync>, read_only: bool) -> Result<Arc<Volume>, FsError> {
+pub fn mount(dev: TcbArc<dyn BlockDeviceSync>, read_only: bool) -> Result<TcbArc<Volume>, FsError> {
     mount_wait(mount_async(dev, read_only))
 }
 
@@ -122,7 +123,7 @@ pub fn mount(dev: TcbArc<dyn BlockDeviceSync>, read_only: bool) -> Result<Arc<Vo
 pub async fn mount_async(
     dev: TcbArc<dyn BlockDeviceSync>,
     read_only: bool,
-) -> Result<Arc<Volume>, FsError> {
+) -> Result<TcbArc<Volume>, FsError> {
     mount_with_options_async(dev, read_only, false, PolicyOptions::default()).await
 }
 
@@ -135,11 +136,11 @@ pub fn mount_with_options(
     read_only: bool,
     noload: bool,
     policy: PolicyOptions,
-) -> Result<Arc<Volume>, FsError> {
+) -> Result<TcbArc<Volume>, FsError> {
     mount_wait(mount_with_options_async(dev, read_only, noload, policy))
 }
 
-type Construction = Pin<Box<dyn Future<Output = Result<Arc<Volume>, FsError>>>>;
+type Construction = Pin<Box<dyn Future<Output = Result<TcbArc<Volume>, FsError>>>>;
 
 /// The new volume's mount, built in this frame straight into the heap and
 /// polled through the box: its state stays out of the caller's poll frame,
@@ -166,7 +167,7 @@ pub async fn mount_with_options_async(
     read_only: bool,
     noload: bool,
     policy: PolicyOptions,
-) -> Result<Arc<Volume>, FsError> {
+) -> Result<TcbArc<Volume>, FsError> {
     let key = device_key(&dev);
     loop {
         let serial = MOUNT_LOCK.lock().await;
@@ -194,7 +195,7 @@ pub async fn mount_with_options_async(
         volume.register(registered.clone());
         MOUNTED.lock().push(Entry {
             key,
-            volume: Arc::downgrade(&volume),
+            volume: TcbArc::downgrade(&volume),
             registered,
         });
         drop(serial);

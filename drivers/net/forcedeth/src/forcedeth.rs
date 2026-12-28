@@ -110,7 +110,6 @@
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 
-use alloc::sync::Arc;
 use narf_driver_runtime::{
     map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId, Lock as IrqSafeSpinLock,
     MmioRegion, Write,
@@ -980,7 +979,7 @@ impl ForcedethNic {
     pub unsafe fn bring_up(
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
-    ) -> Result<Arc<Self>, NicError> {
+    ) -> Result<TcbArc<Self>, NicError> {
         let dma_device = narf_bus::dma::configure_masked(device, DMA_MASK_DESC_V2)
             .map_err(|_| NicError::NoMemory)?;
 
@@ -1190,7 +1189,7 @@ impl ForcedethNic {
         let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
         let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
 
-        let nic = Arc::new(Self {
+        let nic = TcbArc::new(Self {
             mmio,
             tx_ring,
             tx_pool,
@@ -1439,7 +1438,7 @@ impl ForcedethNic {
 
     /// Live carrier read: the same BMSR double-read
     /// [`Self::refresh_link_state`] performs, without the `&mut`
-    /// store. The RX pump holds only an `Arc<ForcedethNic>`, so the
+    /// store. The RX pump holds only an `TcbArc<ForcedethNic>`, so the
     /// publication path (issue #791) samples through this.
     ///
     /// A failed MII transaction reports the last-known state
@@ -1898,7 +1897,7 @@ impl ForcedethNic {
 }
 
 /// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
-struct ForcedethPm(Arc<ForcedethNic>);
+struct ForcedethPm(TcbArc<ForcedethNic>);
 
 impl narf_power::device_pm::DevicePmOps for ForcedethPm {
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
@@ -1929,7 +1928,7 @@ impl narf_power::device_pm::DevicePmOps for ForcedethNic {
 /// traffic instead of being dropped by a singleton slot (issue
 /// #795). The vec never shrinks, so a live controller's cookie
 /// stays valid for the kernel lifetime.
-static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<Arc<ForcedethNic>>> =
+static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<TcbArc<ForcedethNic>>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
 /// `SendCtxFn` registered with `narf_net::iface` at probe time. Routes
@@ -2052,7 +2051,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 }
 
 fn spawn_pumps(
-    device: Arc<ForcedethNic>,
+    device: TcbArc<ForcedethNic>,
     rx_prod: Producer<Frame, RX_RING_N>,
     tx_cons: Consumer<Frame, TX_RING_N>,
 ) {
@@ -2072,12 +2071,12 @@ fn spawn_pumps(
 
     // `dev_watchdog`: a timer every `watchdog_timeo` (5 s) that queues
     // the reset when a transmit is stuck; it stops with the device.
-    let weak: alloc::sync::Weak<dyn narf_net::watchdog::NetdevWatchdog> =
-        Arc::downgrade(&device) as _;
+    let weak: narf_lib::tcb_arena::TcbWeak<dyn narf_net::watchdog::NetdevWatchdog> =
+        TcbArc::downgrade(&device) as _;
     narf_net::watchdog::DevWatchdog::start_for_device(weak, TX_TIMEOUT_NS);
 }
 
-async fn forcedeth_rx_pump(device: Arc<ForcedethNic>, mut rx_prod: Producer<Frame, RX_RING_N>) {
+async fn forcedeth_rx_pump(device: TcbArc<ForcedethNic>, mut rx_prod: Producer<Frame, RX_RING_N>) {
     // Carrier refresh (issue #791): see the probe comment — with IRQ
     // delivery masked in this stage, this polled pump is the family's
     // link observer; a BMSR transition republishes the metadata.
@@ -2130,7 +2129,7 @@ async fn forcedeth_rx_pump(device: Arc<ForcedethNic>, mut rx_prod: Producer<Fram
     }
 }
 
-async fn forcedeth_tx_pump(device: Arc<ForcedethNic>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
+async fn forcedeth_tx_pump(device: TcbArc<ForcedethNic>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
     while let Ok(frame) = tx_cons.recv().await {
         let _ = device.transmit(frame.payload(), &TxMeta::plain());
     }
@@ -2204,7 +2203,7 @@ fn name_for(did: u16) -> &'static str {
 
 /// One probed port, as the net stack sees it.
 ///
-/// This owns its `Arc<ForcedethNic>` rather than looking the
+/// This owns its `TcbArc<ForcedethNic>` rather than looking the
 /// controller up in a module-level static. That is what makes
 /// multiple ports work: `Interface::rx_ring` / `tx_ring` return
 /// references borrowed from `&self`, so an interface with no storage
@@ -2215,7 +2214,7 @@ fn name_for(did: u16) -> &'static str {
 #[derive(Debug)]
 pub struct ForcedethHwNic {
     /// This port's controller; the rings are borrowed out of it.
-    nic: Arc<ForcedethNic>,
+    nic: TcbArc<ForcedethNic>,
     /// Pre-publish fallback name, used by [`narf_net::Interface::name`]
     /// before probe publishes the dynamic `eth%d` name.
     name: &'static str,
@@ -2301,7 +2300,7 @@ pub fn is_probed() -> bool {
 /// The probed controller at `index`, if it exists. The index is the
 /// cookie probe assigned (see `CONTROLLERS`); it is stable for the
 /// kernel lifetime because the vec never shrinks.
-pub fn controller(index: usize) -> Option<Arc<ForcedethNic>> {
+pub fn controller(index: usize) -> Option<TcbArc<ForcedethNic>> {
     CONTROLLERS.lock().get(index).cloned()
 }
 
@@ -2317,7 +2316,7 @@ pub fn with_controller_mut<R>(index: usize, f: impl FnOnce(&mut ForcedethNic) ->
     CONTROLLERS
         .lock()
         .get_mut(index)
-        .map(|a| f(Arc::get_mut(a).expect("ForcedethNic static has multiple owners")))
+        .map(|a| f(TcbArc::get_mut(a).expect("ForcedethNic static has multiple owners")))
 }
 
 // ── Smoke tests ─────────────────────────────────────────────────────
@@ -2455,7 +2454,7 @@ mod tests {
             Some(c) => c,
             None => return TestResult::Fail("controller(0) vanished across re-probe"),
         };
-        if Arc::as_ptr(&after) != Arc::as_ptr(&ctrl) {
+        if TcbArc::as_ptr(&after) != TcbArc::as_ptr(&ctrl) {
             return TestResult::Fail("re-probe replaced controller(0)");
         }
         let ring_ptr =

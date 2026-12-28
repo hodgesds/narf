@@ -86,7 +86,7 @@ kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_check_node_structure);
 
 /// The fixture with `nodes` after its end, the one at index `i` at the logical
 /// address `LOGICAL + i * SECTOR`.
-fn trees(nodes: Vec<Vec<u8>>) -> Option<Arc<BtrfsVolume<narf_block::SyncBlock>>> {
+fn trees(nodes: Vec<Vec<u8>>) -> Option<TcbArc<BtrfsVolume<narf_block::SyncBlock>>> {
     let (total, mut runs) = decode_sparse_runs(FIXTURE_SPARSE);
     let length = nodes.len() as u64 * SECTOR;
     for (i, mut node) in nodes.into_iter().enumerate() {

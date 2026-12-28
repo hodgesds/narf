@@ -27,6 +27,7 @@
 use crate::platform::{self, ffi, network, time::Deadline, BusDevice, DmaBuffer, Lock, MmioRegion};
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU8, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 const NAME: &[u8] = b"rtl8139";
 
@@ -283,9 +284,9 @@ struct Rtl8139 {
     tx_errors: AtomicU32,
 }
 
-static DEVICES: Lock<Vec<Arc<Rtl8139>>> = Lock::new(Vec::new());
+static DEVICES: Lock<Vec<TcbArc<Rtl8139>>> = Lock::new(Vec::new());
 
-fn lookup(token: u64) -> Option<Arc<Rtl8139>> {
+fn lookup(token: u64) -> Option<TcbArc<Rtl8139>> {
     DEVICES
         .lock()
         .iter()

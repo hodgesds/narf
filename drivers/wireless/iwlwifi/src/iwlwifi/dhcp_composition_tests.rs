@@ -11,6 +11,7 @@ use super::super::runtime::model::{self, Published, TxTrace};
 use super::*;
 use alloc::vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 use narf_wifi_fixtures::{udp_ipv4, ApPhase, DhcpServer, FakeAp, NetworkPlan};
 
 #[cfg(feature = "kernel-test")]
@@ -1524,7 +1525,7 @@ impl Wire {
     }
 }
 
-static HARNESS: IrqSafeSpinLock<Option<(Arc<Device>, Box<Wire>)>> = IrqSafeSpinLock::new(None);
+static HARNESS: IrqSafeSpinLock<Option<(TcbArc<Device>, Box<Wire>)>> = IrqSafeSpinLock::new(None);
 
 fn service() -> R<bool> {
     HARNESS
@@ -1585,7 +1586,7 @@ struct NativeModel {
     six: Option<SixModel>,
 }
 struct Guard {
-    device: Option<Arc<Device>>,
+    device: Option<TcbArc<Device>>,
     policy_db: Arc<narf_wireless::reg::db::Database>,
     #[cfg(feature = "kernel-test")]
     owner: Option<narf_wireless::nl80211::ConnectionOwnerFixture>,
@@ -2098,7 +2099,7 @@ impl Guard {
             owner: None,
         })
     }
-    fn device(&self) -> &Arc<Device> {
+    fn device(&self) -> &TcbArc<Device> {
         self.device.as_ref().unwrap()
     }
     #[cfg(feature = "kernel-test")]

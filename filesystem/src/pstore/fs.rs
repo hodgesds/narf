@@ -13,7 +13,7 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::Ordering;
@@ -29,25 +29,26 @@ use crate::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, InodeAttrs, Mode,
     MountRequest, ReaddirEntry, Stat, WallNs, DIR_POS_FIRST,
 };
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 /// `pstore_sb`: the superblock while it is mounted.
-static SUPERBLOCK: IrqSafeSpinLock<Weak<PstoreFs>> = IrqSafeSpinLock::new(Weak::new());
+static SUPERBLOCK: IrqSafeSpinLock<Option<TcbWeak<PstoreFs>>> = IrqSafeSpinLock::new(None);
 
 /// The `pstore` superblock (`pstore_get_tree`), made by the first mount.
-pub(crate) fn mount(request: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
-    if let Some(mounted) = SUPERBLOCK.lock().upgrade() {
+pub(crate) fn mount(request: &MountRequest<'_>) -> Result<TcbArc<dyn FsInstance>, FsError> {
+    if let Some(mounted) = SUPERBLOCK.lock().as_ref().and_then(TcbWeak::upgrade) {
         return Ok(mounted);
     }
     set_options(request.options);
     let vars = REGISTERED
         .load(Ordering::Acquire)
         .then(|| Box::new(efi::Firmware) as Box<dyn EfiVars>);
-    let new = Arc::new(PstoreFs::new(vars, !may_write()));
+    let new = TcbArc::new(PstoreFs::new(vars, !may_write()));
     let mut superblock = SUPERBLOCK.lock();
-    if let Some(mounted) = superblock.upgrade() {
+    if let Some(mounted) = superblock.as_ref().and_then(TcbWeak::upgrade) {
         return Ok(mounted);
     }
-    *superblock = Arc::downgrade(&new);
+    *superblock = Some(TcbArc::downgrade(&new));
     Ok(new)
 }
 

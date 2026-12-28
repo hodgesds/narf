@@ -13,6 +13,8 @@ use super::super::super::super::super::{
 use super::super::super::super::station::Admission;
 use super::*;
 use narf_lib::mutex::Mutex;
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 use narf_net::{Frame, Interface, TxMeta};
 use narf_wireless::{AssociateRequest, ScanRequest, SecurityConfig, WirelessNetIface};
 
@@ -193,7 +195,7 @@ impl Environment for DeviceEnvironment {
         &self,
         channel: u8,
     ) -> Option<core::pin::Pin<Box<dyn Future<Output = Result<(), StationError>> + Send>>> {
-        let device = self.device.lock().upgrade()?;
+        let device = self.device.lock().as_ref().and_then(TcbWeak::upgrade)?;
         Some(
             match device.schedule(
                 super::super::super::super::super::interface::supervisor::Operation::Retune(
@@ -208,7 +210,7 @@ impl Environment for DeviceEnvironment {
     fn recovery(
         &self,
     ) -> Option<core::pin::Pin<Box<dyn Future<Output = Result<(), StationError>> + Send>>> {
-        let device = self.device.lock().upgrade()?;
+        let device = self.device.lock().as_ref().and_then(TcbWeak::upgrade)?;
         let pending = device
             .schedule(super::super::super::super::super::interface::supervisor::Operation::Recover);
         Some(match pending {
@@ -588,7 +590,7 @@ impl Harness {
         packet.model.lock().peer = Some(peer.clone());
         let name = narf_net::iface::reserve_name("ee-native%d");
         let irq = Arc::new(IrqFixture::default());
-        let device = Arc::new(Device::new(
+        let device = TcbArc::new(Device::new(
             name,
             Arc::new(Mutex::new(Some(owner))),
             factory,
@@ -611,7 +613,7 @@ impl Harness {
             },
             1,
         ));
-        *device.environment_for_test().device.lock() = Arc::downgrade(&device);
+        *device.environment_for_test().device.lock() = Some(TcbArc::downgrade(&device));
         device.admit_for_test();
         if context {
             device.attach_stack_for_test().unwrap();
@@ -741,7 +743,7 @@ impl Drop for Harness {
             let mut active = ACTIVE_TEST.lock();
             if active
                 .as_ref()
-                .is_some_and(|device| Arc::ptr_eq(device, &self.device))
+                .is_some_and(|device| TcbArc::ptr_eq(device, &self.device))
             {
                 *active = None;
             }

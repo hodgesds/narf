@@ -572,7 +572,7 @@ pub fn __type_count_for_test(owner: u64) -> usize {
 /// request's type name to the registration record; the record — not
 /// the catalog copy — carries the owner and ops, so an unregistered
 /// type fails here even if a stale descriptor was looked up first.
-fn module_fs_init(request: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
+fn module_fs_init(request: &MountRequest<'_>) -> Result<TcbArc<dyn FsInstance>, FsError> {
     let entry = TYPES
         .lock()
         .iter()
@@ -590,7 +590,7 @@ fn module_fs_init(request: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsE
 fn mount(
     entry: &narf_lib::tcb_arena::TcbArc<FsTypeEntry>,
     request: &MountRequest<'_>,
-) -> Result<Arc<dyn FsInstance>, FsError> {
+) -> Result<TcbArc<dyn FsInstance>, FsError> {
     let owner = entry.owner;
     let pinned = owner != crate::symbols::KERNEL_MODULE_ID.0;
     if pinned && !crate::pin_module(crate::symbols::ModuleId(owner)) {
@@ -652,7 +652,7 @@ fn mount(
         },
     };
     LIVE_INSTANCES.lock().push(owner);
-    Ok(Arc::new(ModuleFsInstance {
+    Ok(TcbArc::new(ModuleFsInstance {
         entry: entry.clone(),
         instance,
         root,

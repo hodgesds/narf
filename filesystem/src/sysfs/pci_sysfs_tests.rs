@@ -20,8 +20,9 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use crate::sysfs::pci_dev::{device_kobj, kstrtoul0, sriov_caps_with, sriov_errno};
 use crate::sysfs::{bin_ops, get_root, pci_config_read, Kobject};
 use crate::FsError;
+use narf_lib::tcb_arena::TcbArc;
 
-fn pci_functions() -> Vec<(BusDevice, PcieAddr, Arc<Kobject>)> {
+fn pci_functions() -> Vec<(BusDevice, PcieAddr, TcbArc<Kobject>)> {
     crate::sysfs::populate_pci_devices();
     narf_bus::snapshot()
         .into_iter()

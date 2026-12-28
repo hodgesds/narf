@@ -32,6 +32,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, MmapLifetime, Mode, Stat,
@@ -568,7 +569,7 @@ impl FileOps for DriCardFile {
     }
 
     /// Consume this task's pending fenced-EXECBUFFER fence for FENCE_FD_OUT.
-    fn drm_execbuf_fence(&self) -> Option<Arc<dyn narf_filesystem::DrmFence>> {
+    fn drm_execbuf_fence(&self) -> Option<TcbArc<dyn narf_filesystem::DrmFence>> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.virtgpu.take_execbuf_fence()
@@ -2666,7 +2667,7 @@ impl FileOps for DriRenderFile {
     }
 
     /// Consume this task's pending fenced-EXECBUFFER fence for FENCE_FD_OUT.
-    fn drm_execbuf_fence(&self) -> Option<Arc<dyn narf_filesystem::DrmFence>> {
+    fn drm_execbuf_fence(&self) -> Option<TcbArc<dyn narf_filesystem::DrmFence>> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.virtgpu.take_execbuf_fence()
@@ -3450,7 +3451,7 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
         }
         narf_filesystem::wait_sync(crate::amdgpu_navi22_platform::pp_dpm_mclk())
     }
-    fn populate_hwmon_device_dir(&self, dev_kobj: &Arc<narf_filesystem::sysfs::Kobject>) {
+    fn populate_hwmon_device_dir(&self, dev_kobj: &TcbArc<narf_filesystem::sysfs::Kobject>) {
         if self.rdna4() {
             crate::amdgpu_navi48_power::publish_device_hwmon(dev_kobj);
         } else if self.rdna2() {

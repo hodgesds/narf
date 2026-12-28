@@ -25,6 +25,7 @@ use super::{bits, tell, tell_with_parent, Event};
 use crate::fd::names::{self, FileName};
 use crate::fd::{Description, OpenFileDescription, ResolvedFd};
 use crate::handlers::{self, current_task_id, poll_blocking};
+use narf_lib::tcb_arena::TcbArc;
 
 /// What a caller named to have it watched: a `struct path`.
 pub(crate) struct Target {
@@ -35,7 +36,7 @@ pub(crate) struct Target {
     pub(crate) ino: u64,
     pub(crate) file: Arc<dyn FileOps>,
     /// `None` for what is on no mount.
-    pub(crate) superblock: Option<Arc<SuperActive>>,
+    pub(crate) superblock: Option<TcbArc<SuperActive>>,
     /// The mount and its id.
     pub(crate) mount: Option<(u64, MountView)>,
 }
@@ -50,7 +51,7 @@ impl Target {
 
     pub(crate) fn new(
         file: Arc<dyn FileOps>,
-        superblock: Option<Arc<SuperActive>>,
+        superblock: Option<TcbArc<SuperActive>>,
         mount: Option<(u64, MountView)>,
     ) -> Self {
         let kind = file.stat().mode.file_type;

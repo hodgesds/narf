@@ -49,6 +49,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use super::OpenFileDescription;
 use crate::fsnotify::mark;
 use crate::fsnotify::object::{self, Inode, Object};
+use narf_lib::tcb_arena::TcbArc;
 
 /// The directory that a file without a name is, or was, in (`d_parent`).
 #[derive(Clone, Debug)]
@@ -149,7 +150,7 @@ impl FileName {
     }
 
     /// The superblock that the file is on (`f_path.mnt->mnt_sb`).
-    pub(crate) fn superblock(&self) -> Option<Arc<SuperActive>> {
+    pub(crate) fn superblock(&self) -> Option<TcbArc<SuperActive>> {
         self.view.as_ref()?.superblock()
     }
 
@@ -501,7 +502,7 @@ pub(crate) fn bind_again(file: &Arc<OpenFileDescription>, source: &OpenFileDescr
 pub(crate) fn bind_name(
     file: &Arc<OpenFileDescription>,
     name: FileName,
-    active: Option<Arc<SuperActive>>,
+    active: Option<TcbArc<SuperActive>>,
 ) {
     file.hold_mount(active);
     let key = if name.orphan {

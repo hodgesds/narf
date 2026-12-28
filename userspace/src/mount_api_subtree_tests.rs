@@ -8,6 +8,7 @@
 
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 fn check(f: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
     match f() {
@@ -17,7 +18,7 @@ fn check(f: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
 }
 
 /// A private mount of `fs` at `path` in a detached tree.
-fn tree_mount(path: &str, fs: Arc<dyn FsInstance>) -> TreeMount {
+fn tree_mount(path: &str, fs: TcbArc<dyn FsInstance>) -> TreeMount {
     TreeMount {
         path: String::from(path),
         fs,
@@ -29,7 +30,7 @@ fn tree_mount(path: &str, fs: Arc<dyn FsInstance>) -> TreeMount {
 }
 
 fn fixture() -> Result<(MountObject, u64), &'static str> {
-    let fs: Arc<dyn FsInstance> = Arc::new(narf_filesystem::MemFs::new("detached-parent"));
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(narf_filesystem::MemFs::new("detached-parent"));
     let root = fs.root();
     let sub = crate::handlers::poll_blocking(root.mkdir("sub"))
         .and_then(Result::ok)
@@ -46,11 +47,12 @@ fn fixture() -> Result<(MountObject, u64), &'static str> {
     crate::handlers::poll_blocking(root.symlink("absolute", "/sub"))
         .and_then(Result::ok)
         .ok_or("absolute symlink creation failed")?;
-    let mounted: Arc<dyn FsInstance> = Arc::new(narf_filesystem::MemFs::with_seeds(
+    let mounted: TcbArc<dyn FsInstance> = TcbArc::new(narf_filesystem::MemFs::with_seeds(
         "detached-child",
         &[("child-marker", b"child")],
     ));
-    let unrelated: Arc<dyn FsInstance> = Arc::new(narf_filesystem::MemFs::new("detached-sibling"));
+    let unrelated: TcbArc<dyn FsInstance> =
+        TcbArc::new(narf_filesystem::MemFs::new("detached-sibling"));
     Ok((
         MountObject {
             fs,
@@ -194,7 +196,7 @@ kernel_test_in!(
 fn smoke_detached_absolute_link_uses_caller_root() -> TestResult {
     check(|| {
         let (base, _) = fixture()?;
-        let host: Arc<dyn FsInstance> = Arc::new(narf_filesystem::MemFs::new("caller-root"));
+        let host: TcbArc<dyn FsInstance> = TcbArc::new(narf_filesystem::MemFs::new("caller-root"));
         let host_sub = crate::handlers::poll_blocking(host.root().mkdir("target"))
             .and_then(Result::ok)
             .ok_or("caller directory creation failed")?;

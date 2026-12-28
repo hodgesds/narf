@@ -92,7 +92,7 @@ pub fn register_initcalls() {
 
 /// Root auto-mount factory: mount the btrfs volume on a synchronously-bridged
 /// block device.
-fn btrfs_factory(dev: TcbArc<dyn BlockDeviceSync>) -> Result<Arc<dyn FsInstance>, FsError> {
+fn btrfs_factory(dev: TcbArc<dyn BlockDeviceSync>) -> Result<TcbArc<dyn FsInstance>, FsError> {
     let devices = discover_members(dev.clone());
     // A disk `narf.disks=` protects is mounted as it is, its log with it.
     let guarded = dev.is_read_only();
@@ -133,7 +133,7 @@ pub fn parse_mount_subvol(options: &str) -> Result<Option<volume::Subvol>, FsErr
 /// and a read-only request (`MS_RDONLY`, `fsconfig(ro)`, or `ro` in the data).
 fn btrfs_fstype_builder(
     request: &narf_filesystem::MountRequest<'_>,
-) -> Result<Arc<dyn FsInstance>, FsError> {
+) -> Result<TcbArc<dyn FsInstance>, FsError> {
     let options = mount_opts::parse(request.options)?;
     let source = request.source;
     let name = source.strip_prefix("/dev/").unwrap_or(source);

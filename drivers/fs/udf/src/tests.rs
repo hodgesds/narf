@@ -1001,7 +1001,8 @@ fn build_udf_dated_image() -> Vec<u8> {
 
 fn mount_udf(
     img: Vec<u8>,
-) -> Option<alloc::sync::Arc<crate::volume::UdfVolume<narf_block::ram::RamBlockDevice>>> {
+) -> Option<narf_lib::tcb_arena::TcbArc<crate::volume::UdfVolume<narf_block::ram::RamBlockDevice>>>
+{
     use narf_block::ram::RamBlockDevice;
     use narf_lib::id::DomainId;
     let device = RamBlockDevice::from_image(SECTOR_SIZE as u32, img);

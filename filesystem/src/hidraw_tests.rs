@@ -35,6 +35,7 @@ use crate::hidraw::{
 use crate::sysfs::{get_root, Kobject};
 use crate::uevent::{UeventAction, UeventEnv, UeventReader};
 use crate::{FileOps, FileType, FsError, FsInstance, IoctlContext};
+use narf_lib::tcb_arena::TcbArc;
 
 const POLL_IN: u32 = crate::POLL_IN;
 const POLL_OUT: u32 = crate::POLL_OUT;
@@ -229,7 +230,7 @@ fn minor_of(dev: &Arc<HidDevice>) -> Result<u32, &'static str> {
     Ok(node_of(dev).ok_or("device has no hidraw node")?.minor())
 }
 
-fn walk(path: &str) -> Option<Arc<Kobject>> {
+fn walk(path: &str) -> Option<TcbArc<Kobject>> {
     let mut k = get_root();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         k = k.get_child(part)?;
@@ -379,7 +380,7 @@ fn smoke_hidraw_sysfs_topology_and_uevents() -> TestResult {
             .drain(64)
             .iter()
             .all(|e| !e.devpath.starts_with(&format!("/{hid_path}")))
-            || !walk(&hid_path).is_some_and(|k| Arc::ptr_eq(&k, &hid))
+            || !walk(&hid_path).is_some_and(|k| TcbArc::ptr_eq(&k, &hid))
         {
             return Err("hook replay republished a published device");
         }

@@ -267,7 +267,7 @@ pub(crate) fn run(o: &Opts, seed: u64) -> Result<String, String> {
     let readdir_names = names_into(&hash_seed, version, leaves[other].start, end(other), "r")?;
 
     let image = TcbArc::new(ImageDev::open(&fx.image, 512));
-    let fs = crate::narf::mount(image)?;
+    let fs = crate::narf::mount(image as TcbArc<dyn narf_block::BlockDeviceSync>)?;
     let result = (|| -> Result<String, String> {
         let lib = run_io("open /usr/lib", crate::narf::dir_at(&fs.root(), "/usr/lib"))?;
         // Unraced first: the name is there.

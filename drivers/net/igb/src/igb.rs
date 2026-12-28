@@ -1039,7 +1039,7 @@ impl IgbStats {
 // NOT programmed: firmware handoff via CTRL_EXT.DRV_LOAD (NARF's igb
 // never claims DRV_LOAD, so there is nothing to release) and PTP
 // suspend (no PTP clock exists in this driver). The async pumps are
-// not torn down on detach — they hold an `Arc<Igb>` — but every
+// not torn down on detach — they hold an `TcbArc<Igb>` — but every
 // datapath entry point fails fast once `detached` is set, so a
 // parked pump can no longer touch the device.
 
@@ -1948,7 +1948,7 @@ impl Igb {
     pub unsafe fn bring_up(
         device: &BusDevice,
         cap: &Cap<BusDeviceCap, Write>,
-    ) -> Result<Arc<Self>, IgbError> {
+    ) -> Result<TcbArc<Self>, IgbError> {
         let dma_device = narf_bus::dma::configure_masked(device, u64::MAX)
             .map_err(|_| IgbError::BarMapFailed)?;
 
@@ -2219,7 +2219,7 @@ impl Igb {
         // consumer on the same ring would split frames between the two.
         core::mem::drop(rx_prod);
 
-        let igb = Arc::new(Self {
+        let igb = TcbArc::new(Self {
             dma_device,
             mmio,
             mac,
@@ -4546,7 +4546,7 @@ impl Igb {
 /// through untouched. Installed by `probe` after `iface::register`.
 #[derive(Debug)]
 pub struct IgbMtuControl {
-    controller: Arc<Igb>,
+    controller: TcbArc<Igb>,
 }
 
 impl narf_net::iface::DeviceControl for IgbMtuControl {
@@ -4656,7 +4656,7 @@ impl narf_net::nic::NicControl for IgbMtuControl {
 
 /// One probed port, as the net stack sees it.
 ///
-/// This owns its `Arc<Igb>` rather than looking the controller up
+/// This owns its `TcbArc<Igb>` rather than looking the controller up
 /// in a module-level static. That is what makes multiple ports work:
 /// `Interface::rx_ring` / `tx_ring` return references borrowed from
 /// `&self`, so an interface with no storage of its own has to hand
@@ -4666,7 +4666,7 @@ impl narf_net::nic::NicControl for IgbMtuControl {
 #[derive(Debug)]
 pub struct IgbNic {
     /// This port's controller; the rings are borrowed out of it.
-    nic: Arc<Igb>,
+    nic: TcbArc<Igb>,
     /// Pre-publish fallback name, used by [`narf_net::Interface::name`]
     /// before probe publishes the dynamic `eth%d` name.
     name: &'static str,
@@ -4968,7 +4968,7 @@ mod pm {
 }
 
 /// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
-struct IgbPm(Arc<Igb>);
+struct IgbPm(TcbArc<Igb>);
 
 impl narf_power::device_pm::DevicePmOps for IgbPm {
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
@@ -5011,13 +5011,13 @@ impl Igb {
 /// vec never shrinks: detaches mark the device in place instead of
 /// removing its slot, so a live controller's cookie stays valid for
 /// the kernel lifetime.
-static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<Arc<Igb>>> =
+static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<TcbArc<Igb>>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
 /// The probed controller at `index`, if it is live (probed and not
 /// detached). The index is the cookie probe assigned (see
 /// `CONTROLLERS`); it is stable because the vec never shrinks.
-fn live_controller(index: usize) -> Option<Arc<Igb>> {
+fn live_controller(index: usize) -> Option<TcbArc<Igb>> {
     CONTROLLERS
         .lock()
         .get(index)
@@ -5029,7 +5029,7 @@ fn live_controller(index: usize) -> Option<Arc<Igb>> {
 /// `/dev/ptpN` never keeps a detached controller alive; reads
 /// after detach fail ENODEV through the clock methods.
 #[derive(Debug)]
-struct IgbPhcDevice(alloc::sync::Weak<Igb>);
+struct IgbPhcDevice(narf_lib::tcb_arena::TcbWeak<Igb>);
 impl narf_time::phc::HardwareClock for IgbPhcDevice {
     fn read_ns(&self) -> Result<u64, i32> {
         self.0.upgrade().ok_or(19)?.clock_read_ns()
@@ -5093,7 +5093,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     };
     // MTU hook (issue #802): clone for the hook before `dev` is
     // shared; installed after `iface::register` below.
-    let mtu_control = Arc::new(IgbMtuControl {
+    let mtu_control = TcbArc::new(IgbMtuControl {
         controller: dev.clone(),
     });
     narf_drivers::record_bound(narf_drivers::BoundDriver {
@@ -5130,7 +5130,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // PTP hardware clock (#4076): register before publishing the
     // datapath so ethtool ts_info never reports a clock index
     // that /dev/ptpN cannot open. Detach unregisters it.
-    let phc = narf_time::phc::register(Arc::new(IgbPhcDevice(Arc::downgrade(&dev))));
+    let phc = narf_time::phc::register(Arc::new(IgbPhcDevice(TcbArc::downgrade(&dev))));
     dev.phc_index.store(phc as i32, Ordering::Release);
     narf_filesystem::devfs_ptp::register();
     // Device-PM registration (#793): system suspend fans out
@@ -5202,7 +5202,7 @@ fn igb_send_frame_owned(
 /// the RX-mirror attach note for the interface name (names are
 /// lowest-free-allocated and reused), and unregister the interface.
 /// Idempotent: an out-of-range index or an already-detached device
-/// does nothing. The async pumps are not joined (they hold `Arc<Igb>`
+/// does nothing. The async pumps are not joined (they hold `TcbArc<Igb>`
 /// clones), but every datapath entry point fails fast once detached,
 /// so a parked pump can no longer touch the device. The
 /// `CONTROLLERS` slot is kept so other controllers' cookies stay
@@ -5238,7 +5238,7 @@ pub fn igb_rx_pump_step() -> bool {
     // across the synchronous stack dispatch: ARP dispatch can
     // synchronously send a queued packet, and a drain step that held
     // the vec lock across it would deadlock reacquiring it.
-    let controllers: alloc::vec::Vec<Arc<Igb>> = CONTROLLERS
+    let controllers: alloc::vec::Vec<TcbArc<Igb>> = CONTROLLERS
         .lock()
         .iter()
         .filter(|c| !c.detached.load(Ordering::Acquire))
@@ -5316,7 +5316,7 @@ pub fn is_probed() -> bool {
 
 /// The live probed controller at `index`, if it exists (see
 /// `live_controller`).
-pub fn controller(index: usize) -> Option<Arc<Igb>> {
+pub fn controller(index: usize) -> Option<TcbArc<Igb>> {
     live_controller(index)
 }
 
@@ -5335,7 +5335,7 @@ pub(crate) fn rx_task_specs(
     (pump, narf_net::napi::rx_deferral_spec(cpu))
 }
 
-fn spawn_tx_pump(device: Arc<Igb>, tx_cons: Consumer<Frame, TX_RING_N>) {
+fn spawn_tx_pump(device: TcbArc<Igb>, tx_cons: Consumer<Frame, TX_RING_N>) {
     // Steady-state RX: an IRQ-driven (polled fallback) task that drains
     // the ring and dispatches each frame into the kernel TCP stack. It
     // shares the `rx_head` lock with the synchronous `igb_rx_pump_step`
@@ -5374,8 +5374,8 @@ fn spawn_tx_pump(device: Arc<Igb>, tx_cons: Consumer<Frame, TX_RING_N>) {
 
     // `dev_watchdog`: a timer every `watchdog_timeo` (5 s) that queues
     // the reset when a transmit is stuck; it stops with the device.
-    let weak: alloc::sync::Weak<dyn narf_net::watchdog::NetdevWatchdog> =
-        Arc::downgrade(&device) as _;
+    let weak: narf_lib::tcb_arena::TcbWeak<dyn narf_net::watchdog::NetdevWatchdog> =
+        TcbArc::downgrade(&device) as _;
     narf_net::watchdog::DevWatchdog::start_for_device(weak, TX_TIMEOUT_NS);
 }
 
@@ -5407,7 +5407,7 @@ fn igb_napi_done(device: &Igb) -> bool {
 /// The receive deferral task (ksoftirqd): takes the ring over when the
 /// pump's softirq run ends with work left, polls it in bounded runs while
 /// sharing the CPU, and hands it back once a poll leaves budget unused.
-async fn igb_rx_deferral(device: Arc<Igb>, handoff: Arc<narf_net::napi::SoftirqHandoff>) {
+async fn igb_rx_deferral(device: TcbArc<Igb>, handoff: Arc<narf_net::napi::SoftirqHandoff>) {
     loop {
         handoff.taken().await;
         let poll = || igb_napi_poll(&device);
@@ -5416,7 +5416,7 @@ async fn igb_rx_deferral(device: Arc<Igb>, handoff: Arc<narf_net::napi::SoftirqH
 }
 
 async fn igb_rx_pump(
-    device: Arc<Igb>,
+    device: TcbArc<Igb>,
     deferral_task: bool,
     handoff: Arc<narf_net::napi::SoftirqHandoff>,
 ) {
@@ -5474,7 +5474,7 @@ async fn igb_rx_pump(
     }
 }
 
-async fn igb_tx_pump(device: Arc<Igb>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
+async fn igb_tx_pump(device: TcbArc<Igb>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
     while let Ok(frame) = tx_cons.recv().await {
         let _ = device.tx_frame(&frame);
     }
@@ -5692,7 +5692,7 @@ mod tests {
         let Some((igb, _backing)) = fixture_igb_vt() else {
             return TestResult::Fail("igb PHC fixture allocation failed");
         };
-        let igb = alloc::sync::Arc::new(igb);
+        let igb = narf_lib::tcb_arena::TcbArc::new(igb);
         if igb.clock_set_ns(1_500_000_001).is_err() || igb.clock_read_ns() != Ok(1_500_000_001) {
             return TestResult::Fail("igb SYSTIM set/read round-trip wrong");
         }
@@ -5761,7 +5761,7 @@ mod tests {
             return TestResult::Fail("igb hwtstamp disable refused");
         }
         let index = narf_time::phc::register(alloc::sync::Arc::new(super::IgbPhcDevice(
-            alloc::sync::Arc::downgrade(&igb),
+            narf_lib::tcb_arena::TcbArc::downgrade(&igb),
         )));
         igb.phc_index.store(index as i32, Ordering::Release);
         let registered = control.clock_index() == index as i32
@@ -6383,7 +6383,7 @@ mod tests {
             return TestResult::Fail("mailbox pump fixture allocation failed");
         };
         let ctl = super::IgbMtuControl {
-            controller: alloc::sync::Arc::new(igb),
+            controller: narf_lib::tcb_arena::TcbArc::new(igb),
         };
         if DeviceControl::nic(&ctl).is_none() {
             return TestResult::Fail("IgbMtuControl does not expose NicControl");
@@ -6409,7 +6409,7 @@ mod tests {
         };
         igb._msix = None;
         let ctl = super::IgbMtuControl {
-            controller: alloc::sync::Arc::new(igb),
+            controller: narf_lib::tcb_arena::TcbArc::new(igb),
         };
         if ctl.set_sriov_num_vfs(2) != Err(95) {
             return TestResult::Fail("enable without MSI-X was not EOPNOTSUPP");

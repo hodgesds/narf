@@ -5,6 +5,7 @@
 // Native submit dependencies use the actual GuC CT state machine and fences.
 use super::*;
 use crate::intel_gpu_exec_sync::SyncRequest;
+use narf_lib::tcb_arena::TcbArc;
 
 fn submitted(
     gt: &mut GuCGt<Window, Arena>,
@@ -167,7 +168,7 @@ fn smoke_submit_fence_composites_keep_foreign_and_syncobj_completion() -> TestRe
     let (_, producer) = gt
         .submit_user_batch(100, UserContext::new(), UserBatch(batch))
         .unwrap();
-    let foreign = Arc::new(Foreign(AtomicBool::new(false)));
+    let foreign = TcbArc::new(Foreign(AtomicBool::new(false)));
     let core = so::SyncObjCore::new(None);
     core.add_point(
         so::from_drm_leaves(alloc::vec![
@@ -177,7 +178,7 @@ fn smoke_submit_fence_composites_keep_foreign_and_syncobj_completion() -> TestRe
     );
     core.add_point(so::from_drm_leaves(alloc::vec![foreign.clone()]), 11);
     let leaves = so::to_drm_leaves(&core.fence().unwrap());
-    let exact: Arc<dyn DrmFence> = crate::intel_gpu_fence::CompletionFence::as_drm_fence(&producer);
+    let exact: TcbArc<dyn DrmFence> = crate::intel_gpu_fence::CompletionFence::as_drm_fence(&producer);
     assert!(leaves.iter().any(|f| Arc::ptr_eq(f, &exact)));
     assert_eq!(leaves.len(), 2);
     user.files.lock().insert(9, leaves);

@@ -783,7 +783,7 @@ pub struct Hardware {
     #[cfg(feature = "builtin")]
     p2p_go: Option<alloc::sync::Arc<super::p2p_go::Native>>,
     #[cfg(feature = "builtin")]
-    p2p_client: Option<alloc::sync::Arc<super::p2p_client::Native>>,
+    p2p_client: Option<narf_lib::tcb_arena::TcbArc<super::p2p_client::Native>>,
     #[cfg(feature = "builtin")]
     client_request: Option<alloc::sync::Arc<super::p2p_client_request::Request>>,
     #[cfg(feature = "builtin")]

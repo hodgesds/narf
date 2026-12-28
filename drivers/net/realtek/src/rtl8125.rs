@@ -66,6 +66,7 @@ mod link;
 mod power;
 use link::LinkState;
 pub use link::{LinkInfo, LinkPhase};
+use narf_lib::tcb_arena::TcbArc;
 
 #[cfg(feature = "builtin")]
 mod tests;
@@ -736,7 +737,7 @@ pub struct RtlNic {
     recovering: AtomicBool,
     failed: AtomicBool,
     #[cfg(feature = "builtin")]
-    tx_queue: Arc<narf_net::txq::TxQueue>,
+    tx_queue: TcbArc<narf_net::txq::TxQueue>,
     /// IDT vector wired to MSI-X entry 0, when MSI-X is enabled.
     irq_vector: core::sync::atomic::AtomicU16,
     /// Live MSI-X table — kept alive so the device's MSI-X enable
@@ -1020,7 +1021,7 @@ impl RtlNic {
     /// # Safety
     /// Caller owns the device's BAR + cfg windows exclusively for
     /// the duration of init.
-    pub unsafe fn bring_up(device: &BusDevice) -> Result<Arc<Self>, NicError> {
+    pub unsafe fn bring_up(device: &BusDevice) -> Result<TcbArc<Self>, NicError> {
         // RTL8125 ships its operational registers in BAR2 (MMIO).
         // BAR0/1 are the legacy I/O alias path we don't use.
         // SAFETY: caller-asserted exclusive ownership.
@@ -1121,7 +1122,7 @@ impl RtlNic {
         #[cfg(feature = "builtin")]
         let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
 
-        let rtl = Arc::new(Self {
+        let rtl = TcbArc::new(Self {
             mmio,
             tx_ring,
             tx_pool,
@@ -1913,7 +1914,7 @@ impl narf_net::txq::TxBackpressure for RtlNic {
     fn tx_queue_count(&self) -> u16 {
         1
     }
-    fn tx_queue(&self, q: u16) -> Option<Arc<narf_net::txq::TxQueue>> {
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<narf_net::txq::TxQueue>> {
         (q == 0).then(|| self.tx_queue.clone())
     }
     fn tx_select_queue(&self, _: &[u8]) -> u16 {
@@ -2577,7 +2578,7 @@ impl RtlNic {
 /// #1631). The vec never shrinks, so a live controller's cookie
 /// stays valid for the kernel lifetime.
 #[cfg(feature = "builtin")]
-static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<Arc<RtlNic>>> =
+static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<TcbArc<RtlNic>>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
 /// `SendCtxFn` registered with `narf_net::iface` at probe time. Routes
@@ -2763,7 +2764,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         let name = ctrl.ifname();
         let _ = narf_net::iface::set_device_control(
             name,
-            Arc::new(narf_net::nic_wire::Control(control::Native(ctrl.clone()))),
+            TcbArc::new(narf_net::nic_wire::Control(control::Native(ctrl.clone()))),
         );
         let initial = crate::features::mtu_transition(ctrl.mac_version_opt(), 1500)
             .map(offloads_for_program)
@@ -2788,10 +2789,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 }
 
 #[cfg(feature = "builtin")]
-fn spawn_pumps(device: Arc<RtlNic>, tx_cons: Consumer<Frame, TX_RING_N>) {
-    let watched: Arc<dyn narf_net::watchdog::NetdevWatchdog> = device.clone();
+fn spawn_pumps(device: TcbArc<RtlNic>, tx_cons: Consumer<Frame, TX_RING_N>) {
+    let watched: TcbArc<dyn narf_net::watchdog::NetdevWatchdog> = device.clone();
     narf_net::watchdog::DevWatchdog::start_for_device(
-        Arc::downgrade(&watched),
+        TcbArc::downgrade(&watched),
         TX_TIMEOUT_MS * 1_000_000,
     );
     // NAPI polls on the CPU that takes the interrupt.
@@ -2812,7 +2813,7 @@ fn spawn_pumps(device: Arc<RtlNic>, tx_cons: Consumer<Frame, TX_RING_N>) {
 }
 
 #[cfg(feature = "builtin")]
-async fn rtl8125_rx_pump(device: Arc<RtlNic>) {
+async fn rtl8125_rx_pump(device: TcbArc<RtlNic>) {
     let mut last_sample = crate::publish::LinkSample::DOWN;
     loop {
         let irq = device.irq_vector();
@@ -2918,7 +2919,7 @@ fn rtl8125_rx_drain() -> bool {
 }
 
 #[cfg(feature = "builtin")]
-async fn rtl8125_tx_pump(device: Arc<RtlNic>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
+async fn rtl8125_tx_pump(device: TcbArc<RtlNic>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
     while let Ok(frame) = tx_cons.recv().await {
         while let Err(NicError::TxRingFull) = device.transmit(frame.payload(), &TxMeta::plain()) {
             narf_scheduler::yield_now().await;
@@ -2944,7 +2945,7 @@ pub fn register_pci_driver() {
 
 /// One probed port, as the net stack sees it.
 ///
-/// This owns its `Arc<RtlNic>` rather than looking the controller up
+/// This owns its `TcbArc<RtlNic>` rather than looking the controller up
 /// in a module-level static. That is what makes multiple ports work:
 /// `Interface::rx_ring` / `tx_ring` return references borrowed from
 /// `&self`, so an interface with no storage of its own has to hand
@@ -2955,7 +2956,7 @@ pub fn register_pci_driver() {
 #[cfg(feature = "builtin")]
 pub struct Rtl8125Nic {
     /// This port's controller; the rings are borrowed out of it.
-    nic: Arc<RtlNic>,
+    nic: TcbArc<RtlNic>,
     /// Pre-publish fallback name, used by [`narf_net::Interface::name`]
     /// before probe publishes the dynamic `eth%d` name.
     name: &'static str,
@@ -3099,7 +3100,7 @@ pub fn is_probed() -> bool {
 /// cookie probe assigned (see `CONTROLLERS`); it is stable for the
 /// kernel lifetime because the vec never shrinks.
 #[cfg(feature = "builtin")]
-pub fn controller(index: usize) -> Option<Arc<RtlNic>> {
+pub fn controller(index: usize) -> Option<TcbArc<RtlNic>> {
     CONTROLLERS.lock().get(index).cloned()
 }
 
@@ -3117,7 +3118,7 @@ pub fn with_controller_mut<R>(index: usize, f: impl FnOnce(&mut RtlNic) -> R) ->
     CONTROLLERS
         .lock()
         .get_mut(index)
-        .map(|a| f(Arc::get_mut(a).expect("RtlNic static has multiple owners")))
+        .map(|a| f(TcbArc::get_mut(a).expect("RtlNic static has multiple owners")))
 }
 
 #[cfg(feature = "module")]

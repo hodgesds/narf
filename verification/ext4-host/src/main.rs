@@ -195,7 +195,7 @@ fn sb_field(image: &Path, name: &str) -> String {
 /// recorded overhead (which Linux recomputes to the same value), the
 /// superblock's free counts, and `f_bavail` less the root reserve and
 /// `ext4_calculate_resv_clusters`' min(2%, 4096) blocks.
-fn check_statfs(image: &Path, fs: &Arc<dyn narf_filesystem::FsInstance>) -> Result<(), String> {
+fn check_statfs(image: &Path, fs: &TcbArc<dyn narf_filesystem::FsInstance>) -> Result<(), String> {
     let st = host::block_on(fs.statfs()).map_err(|e| format!("statfs: {e:?}"))?;
     let field = |name: &str| -> Result<u64, String> {
         sb_field(image, name)
@@ -1132,7 +1132,7 @@ fn crash_one(
             if after_commit && matches!(model, CutModel::Prefix) {
                 // NARF recovers its own log, to the tree e2fsck reached.
                 let ro = TcbArc::new(ImageDev::open(&narf_image, 512));
-                let fs = narf::mount_with(ro, "", true)
+                let fs = narf::mount_with(ro as TcbArc<dyn narf_block::BlockDeviceSync>, "", true)
                     .map_err(|e| format!("cut {cut}: NARF recovery mount: {e}"))?;
                 drop(fs);
                 narf_block::registry::__reset_for_test();
@@ -1289,7 +1289,7 @@ fn abort(o: &Opts, seed: u64) -> Result<String, String> {
     };
     let fx = fixture::build(&o.workdir, &name, &spec, seed);
     let dev = TcbArc::new(ImageDev::open(&fx.image, 512));
-    let fs = narf::mount(dev.clone())?;
+    let fs = narf::mount(dev.clone() as TcbArc<dyn narf_block::BlockDeviceSync>)?;
     let root = fs.root();
     let mut rng = rng::Rng::new(seed);
     let kept: Vec<u8> = (0..64 * 1024).map(|_| rng.next() as u8).collect();

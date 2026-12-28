@@ -14,14 +14,14 @@
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::sync::Arc;
 
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::dql;
 
 /// `HZ` of the jiffies BQL counts in.
 const HZ: u64 = narf_scheduler::narf_time::timer::HZ;
 
-fn txq_of(dev: &str, queue: u16) -> Option<Arc<narf_net::txq::TxQueue>> {
+fn txq_of(dev: &str, queue: u16) -> Option<TcbArc<narf_net::txq::TxQueue>> {
     narf_net::iface::lookup(dev)?
         .tx_backpressure()?
         .tx_queue(queue)

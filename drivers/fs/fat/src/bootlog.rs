@@ -244,7 +244,7 @@ impl Session {
 
 /// Every root-directory name on `volume`.
 async fn root_names<B: BlockDevice + 'static>(
-    volume: &Arc<FatVolume<B>>,
+    volume: &TcbArc<FatVolume<B>>,
 ) -> Result<Vec<String>, FsError> {
     let root = volume.root();
     let mut names = Vec::new();
@@ -262,7 +262,7 @@ async fn root_names<B: BlockDevice + 'static>(
 /// True when `volume`'s root carries [`MARKER_FILE`] holding `token`. Reads
 /// only; this is how the boot medium is positively identified.
 pub async fn marker_present<B: BlockDevice + 'static>(
-    volume: &Arc<FatVolume<B>>,
+    volume: &TcbArc<FatVolume<B>>,
     token: &str,
 ) -> Result<bool, FsError> {
     let root = volume.root();
@@ -279,7 +279,7 @@ pub async fn marker_present<B: BlockDevice + 'static>(
 /// Check `volume` for the boot-medium marker and, when it matches, create
 /// the next log file (header written). `Ok(None)`: not the boot medium.
 pub async fn open_session<B: BlockDevice + 'static>(
-    volume: &Arc<FatVolume<B>>,
+    volume: &TcbArc<FatVolume<B>>,
     token: &str,
     cap: u64,
     header: &[u8],

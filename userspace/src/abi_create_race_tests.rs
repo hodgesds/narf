@@ -28,6 +28,7 @@ use narf_filesystem::{
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
 const O_WRONLY: u64 = 0o1;
@@ -178,7 +179,7 @@ fn with_race_dir(
         .mount_arc(
             &bootstrap_mount_authority(),
             at,
-            Arc::new(RaceFs { root: root.clone() }),
+            TcbArc::new(RaceFs { root: root.clone() }),
         )
         .map_err(|_| "fixture: mounting the racing directory failed")?;
     let result = body(&root);

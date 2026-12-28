@@ -73,6 +73,7 @@ use super::{ConnectorState, Orientation, PortDataCaps, TypecConnector, TypecData
 use crate::fwnode::{relative_link, software_node_notify, software_node_notify_remove};
 use crate::usb_role::sysfs::store_error;
 use crate::usb_role::{kstrtobool, sysfs_streq};
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Capability and state types ────────────────────────────────────────
 
@@ -242,22 +243,22 @@ pub struct TypecCableDesc {
 #[derive(Debug, Default)]
 pub(crate) struct PortClass {
     pub(crate) id: Option<u32>,
-    parent: Option<Arc<Kobject>>,
-    node: Option<Arc<Kobject>>,
+    parent: Option<TcbArc<Kobject>>,
+    node: Option<TcbArc<Kobject>>,
     partner: Option<PartnerState>,
     cable: Option<CableState>,
 }
 
 impl PortClass {
     /// The port's node, while published.
-    pub(crate) fn port_node(&self) -> Option<Arc<Kobject>> {
+    pub(crate) fn port_node(&self) -> Option<TcbArc<Kobject>> {
         self.node.clone()
     }
     pub(crate) fn has_partner(&self) -> bool {
         self.partner.is_some()
     }
     /// The partner's node, while published.
-    pub(crate) fn partner_node(&self) -> Option<Arc<Kobject>> {
+    pub(crate) fn partner_node(&self) -> Option<TcbArc<Kobject>> {
         self.partner.as_ref().and_then(|p| p.node.clone())
     }
 }
@@ -267,13 +268,13 @@ struct PartnerState {
     desc: TypecPartnerDesc,
     /// `typec_partner.num_altmodes`; negative until the driver sets it.
     num_altmodes: i32,
-    node: Option<Arc<Kobject>>,
+    node: Option<TcbArc<Kobject>>,
 }
 
 #[derive(Debug)]
 struct CableState {
     desc: TypecCableDesc,
-    node: Option<Arc<Kobject>>,
+    node: Option<TcbArc<Kobject>>,
     plugs: Vec<PlugState>,
 }
 
@@ -282,7 +283,7 @@ struct PlugState {
     index: u8,
     /// `typec_plug.num_altmodes`; negative until the driver sets it.
     num_altmodes: i32,
-    node: Option<Arc<Kobject>>,
+    node: Option<TcbArc<Kobject>>,
 }
 
 // ── Formats ───────────────────────────────────────────────────────────
@@ -565,11 +566,11 @@ fn yes_no(b: bool) -> String {
 // ── Tree helpers ──────────────────────────────────────────────────────
 
 /// `/sys/class/typec`.
-pub fn class_dir() -> Arc<Kobject> {
+pub fn class_dir() -> TcbArc<Kobject> {
     class_register("typec")
 }
 
-fn virtual_container() -> Arc<Kobject> {
+fn virtual_container() -> TcbArc<Kobject> {
     let devices = get_or_create_child(&get_root(), "devices");
     let virt = get_or_create_child(&devices, "virtual");
     get_or_create_child(&virt, "typec")
@@ -577,7 +578,7 @@ fn virtual_container() -> Arc<Kobject> {
 
 /// Whether `node` is still reachable from the current sysfs root (a test
 /// that resets sysfs drops the whole tree).
-pub(crate) fn is_attached(node: &Arc<Kobject>) -> bool {
+pub(crate) fn is_attached(node: &TcbArc<Kobject>) -> bool {
     let path = node.path();
     let mut cur = get_root();
     for part in path
@@ -590,7 +591,7 @@ pub(crate) fn is_attached(node: &Arc<Kobject>) -> bool {
             None => return false,
         }
     }
-    Arc::ptr_eq(&cur, node)
+    TcbArc::ptr_eq(&cur, node)
 }
 
 /// A fresh class device `name` under `parent`: `uevent`, `subsystem`, the
@@ -598,11 +599,11 @@ pub(crate) fn is_attached(node: &Arc<Kobject>) -> bool {
 /// (`device_add_class_symlinks`). A stale node of the same name is
 /// replaced.
 fn new_device(
-    container: &Arc<Kobject>,
+    container: &TcbArc<Kobject>,
     name: &str,
-    device: Option<&Arc<Kobject>>,
+    device: Option<&TcbArc<Kobject>>,
     uevent: String,
-) -> Arc<Kobject> {
+) -> TcbArc<Kobject> {
     container.remove_child(name);
     let node = Kobject::new_child(container.clone(), name);
     kobject_add_uevent_attr(&node, uevent);
@@ -931,7 +932,7 @@ pub(crate) fn republish_if_stale(conn: &Arc<TypecConnector>) {
 /// the capability ([`TypecConnector::set_capability`]) and operations;
 /// [`publish_port`] then adds the device. Used through
 /// `crate::typec_class::typec_register`.
-pub(crate) fn assign_port(conn: &TypecConnector, id: u32, parent: Option<Arc<Kobject>>) {
+pub(crate) fn assign_port(conn: &TypecConnector, id: u32, parent: Option<TcbArc<Kobject>>) {
     let mut g = conn.inner.lock();
     g.class.id = Some(id);
     g.class.parent = parent;
@@ -1505,7 +1506,7 @@ impl TypecConnector {
     }
 
     /// The port's sysfs node, while published.
-    pub(crate) fn port_node(&self) -> Option<Arc<Kobject>> {
+    pub(crate) fn port_node(&self) -> Option<TcbArc<Kobject>> {
         self.inner.lock().class.node.clone()
     }
 }

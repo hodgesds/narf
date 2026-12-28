@@ -50,6 +50,7 @@ use super::dir::{
     attr, calculate_checksum, DirEntry as RawDirEntry, FatTimes, LfnEntry, LFN_ENTRY_LAST_MASK,
 };
 use super::volume::{EntryLocator, FatVolume};
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Debug, Copy, Clone)]
 pub struct FatNodeState {
@@ -81,7 +82,7 @@ impl ChainPosition {
 
 #[derive(Debug)]
 pub struct FatNode<B: BlockDevice> {
-    pub volume: Arc<FatVolume<B>>,
+    pub volume: TcbArc<FatVolume<B>>,
     dcache_cluster: u32,
     /// Shared with the file's other nodes (see [`EntryLocator`]).
     pub state: Arc<IrqSafeSpinLock<FatNodeState>>,
@@ -105,7 +106,7 @@ const SFN_LEN: usize = 11;
 /// the cursor crosses a sector boundary) — no raw `phys_addr`
 /// access leaks out of `volume.rs`.
 struct DirectoryScanner<B: BlockDevice> {
-    volume: Arc<FatVolume<B>>,
+    volume: TcbArc<FatVolume<B>>,
     /// Current cluster (or 0 for the FAT12/16 fixed root region).
     current_cluster: Option<u32>,
     sector_in_cluster: u32,
@@ -131,7 +132,7 @@ struct DirectoryScanner<B: BlockDevice> {
 }
 
 impl<B: BlockDevice + 'static> DirectoryScanner<B> {
-    fn new(volume: Arc<FatVolume<B>>, first_cluster: u32) -> Self {
+    fn new(volume: TcbArc<FatVolume<B>>, first_cluster: u32) -> Self {
         Self {
             volume,
             current_cluster: Some(first_cluster),
@@ -411,7 +412,7 @@ enum DirSlotWrite {
 
 impl<B: BlockDevice + 'static> FatNode<B> {
     pub fn new(
-        volume: Arc<FatVolume<B>>,
+        volume: TcbArc<FatVolume<B>>,
         first_cluster: u32,
         stat: Stat,
         times: FatTimes,
@@ -1739,7 +1740,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
 
     fn dcache_identity(&self) -> (usize, u64, u64) {
         (
-            Arc::as_ptr(&self.volume) as *const () as usize,
+            TcbArc::as_ptr(&self.volume) as *const () as usize,
             0,
             u64::from(self.dcache_cluster),
         )

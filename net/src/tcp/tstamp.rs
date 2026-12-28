@@ -24,13 +24,15 @@
 //! calls on one tail skb do (the flags add up, the newer key stays).
 
 use alloc::collections::VecDeque;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::core::Tcb;
 use crate::sock_tstamp::{self as ts, SockTstamp, Sockcm, StatsFn, TcpOptStats, TcpTsMark, TxReq};
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 
 /// Requests a connection keeps (unacknowledged `sendmsg` calls that asked
 /// for timestamps); the oldest go first past it.
@@ -92,8 +94,8 @@ pub fn opt_stats(t: &Tcb) -> TcpOptStats {
 }
 
 /// The connection's statistics source for its reports.
-fn stats_fn(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> StatsFn {
-    let weak: Weak<IrqSafeSpinLock<Tcb>> = Arc::downgrade(arc);
+fn stats_fn(arc: &TcbArc<IrqSafeSpinLock<Tcb>>) -> StatsFn {
+    let weak: TcbWeak<IrqSafeSpinLock<Tcb>> = TcbArc::downgrade(arc);
     StatsFn(Arc::new(move || match weak.upgrade() {
         Some(arc) => opt_stats(&arc.lock()).encode(),
         None => TcpOptStats::default().encode(),
@@ -103,7 +105,7 @@ fn stats_fn(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> StatsFn {
 /// `tcp_tx_timestamp(sk, sockc)`: `sendmsg` queued bytes through
 /// `last_byte_seq`; the request keys on that byte.
 pub(crate) fn tcp_tx_timestamp(
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &TcbArc<IrqSafeSpinLock<Tcb>>,
     t: &mut Tcb,
     sk: &Arc<SockTstamp>,
     sockc: &Sockcm,

@@ -16,6 +16,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use crate::atime::{needs_update, touch_atime, touch_dir_atime};
 use crate::idmap::{IdMap, IdRange, IdmappedFs};
 use crate::{mnt_flags, DirOps, FsInstance, MemFs, OverlayFs, WallNs};
+use narf_lib::tcb_arena::TcbArc;
 
 const OLD: WallNs = 1_000_000_000;
 
@@ -181,7 +182,7 @@ kernel_test_in!(
 /// `atime_needs_update` leaves an inode alone whose owner the mount does not
 /// know.
 fn smoke_atime_idmapped_owner_must_be_known() -> TestResult {
-    let fs: Arc<dyn FsInstance> = Arc::new(MemFs::new("atime-idmap"));
+    let fs: TcbArc<dyn FsInstance> = Arc::new(MemFs::new("atime-idmap"));
     let root = fs.root();
     for (name, uid) in [("known", 5), ("unknown", 5000)] {
         if now(root.create_with_attrs(name, 0o640, uid, uid)).is_err() {

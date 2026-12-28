@@ -832,7 +832,7 @@ fn e2e_mount_pin_blocks_provider_unload() -> TestResult {
     let handle = match narf_filesystem::registry().mount_arc_with_source(
         &auth,
         "/e2e_pin_mnt",
-        alloc::sync::Arc::new(narf_filesystem::MemFs::new("e2e-pin-fs")),
+        narf_lib::tcb_arena::TcbArc::new(narf_filesystem::MemFs::new("e2e-pin-fs")),
         0,
         Some("/dev/e2e_pin_disk"),
     ) {

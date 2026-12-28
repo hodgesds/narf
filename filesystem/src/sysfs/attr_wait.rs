@@ -24,7 +24,7 @@
 //! `POLLPRI` edge still comes from `kobject_notify`, as in Linux
 //! (`kernfs_fop_poll`).
 
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Poll, Waker};
 use narf_lib::tcb_arena::TcbVec;
@@ -32,6 +32,7 @@ use narf_lib::tcb_arena::TcbVec;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::Kobject;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 /// The wait behind a blocking attribute.
 pub trait AttrWait: Send + Sync {
@@ -45,7 +46,7 @@ pub trait AttrWait: Send + Sync {
     fn disarm(&self, id: u64);
 }
 
-type Entry = (Weak<Kobject>, &'static str, Arc<dyn AttrWait>);
+type Entry = (TcbWeak<Kobject>, &'static str, Arc<dyn AttrWait>);
 
 static WAITS: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Whether any blocking attribute exists: the read fast path skips the
@@ -54,30 +55,30 @@ static ANY: AtomicBool = AtomicBool::new(false);
 
 /// Make reads of `kobj`'s attribute `name` wait on `wait` (see the module
 /// docs). The attribute itself is registered as usual.
-pub fn kobject_set_attr_wait(kobj: &Arc<Kobject>, name: &'static str, wait: Arc<dyn AttrWait>) {
+pub fn kobject_set_attr_wait(kobj: &TcbArc<Kobject>, name: &'static str, wait: Arc<dyn AttrWait>) {
     let mut waits = WAITS.lock();
     waits.retain(|(k, n, _)| {
-        k.strong_count() > 0 && !(k.as_ptr() == Arc::as_ptr(kobj) && *n == name)
+        k.strong_count() > 0 && !(k.as_ptr() == TcbArc::as_ptr(kobj) && *n == name)
     });
-    waits.push((Arc::downgrade(kobj), name, wait));
+    waits.push((TcbArc::downgrade(kobj), name, wait));
     ANY.store(true, Ordering::Release);
 }
 
-fn lookup(kobj: &Arc<Kobject>, name: &str) -> Option<Arc<dyn AttrWait>> {
+fn lookup(kobj: &TcbArc<Kobject>, name: &str) -> Option<Arc<dyn AttrWait>> {
     if !ANY.load(Ordering::Acquire) {
         return None;
     }
     WAITS
         .lock()
         .iter()
-        .find(|(k, n, _)| k.as_ptr() == Arc::as_ptr(kobj) && *n == name)
+        .find(|(k, n, _)| k.as_ptr() == TcbArc::as_ptr(kobj) && *n == name)
         .map(|(_, _, w)| w.clone())
 }
 
 /// Whether a read of the attribute at `offset` must wait. Only the read
 /// that generates the value waits: a later read at the end of the text is
 /// the `seq_read` that finds no record and returns 0 without a show.
-pub(crate) fn read_blocked(kobj: &Arc<Kobject>, name: &str, offset: u64) -> bool {
+pub(crate) fn read_blocked(kobj: &TcbArc<Kobject>, name: &str, offset: u64) -> bool {
     offset == 0 && lookup(kobj, name).is_some_and(|w| !w.ready())
 }
 
@@ -85,7 +86,7 @@ pub(crate) fn read_blocked(kobj: &Arc<Kobject>, name: &str, offset: u64) -> bool
 /// one. Registers first, then checks, so a wake between the two is never
 /// lost.
 pub(crate) fn arm_exclusive(
-    kobj: &Arc<Kobject>,
+    kobj: &TcbArc<Kobject>,
     name: &str,
     id: u64,
     interest: u32,
@@ -101,7 +102,7 @@ pub(crate) fn arm_exclusive(
 }
 
 /// Drop the attribute wait's registration under `id`, if it has a wait.
-pub(crate) fn disarm(kobj: &Arc<Kobject>, name: &str, id: u64) {
+pub(crate) fn disarm(kobj: &TcbArc<Kobject>, name: &str, id: u64) {
     if let Some(wait) = lookup(kobj, name) {
         wait.disarm(id);
     }

@@ -293,7 +293,7 @@ pub(crate) fn set_config_callback(
         Ok(n) => n,
         Err(e) => return e,
     };
-    let ops = Arc::new(ModuleDeviceControl {
+    let ops = TcbArc::new(ModuleDeviceControl {
         owner,
         callback,
         cookie,

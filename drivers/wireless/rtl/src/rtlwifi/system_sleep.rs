@@ -4,6 +4,7 @@
 
 //! System sleep and inactive power save share the retained transition owner.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 #[cfg(feature = "builtin")]
 use narf_power::{
     device_pm::DevicePmError,
@@ -11,7 +12,7 @@ use narf_power::{
 };
 
 struct PrepareGuard<I: Port<Buffer = M> + 'static, M: Memory + 'static, E: Environment + 'static> {
-    device: Arc<Device<I, M, E>>,
+    device: TcbArc<Device<I, M, E>>,
     committed: bool,
 }
 impl<I: Port<Buffer = M> + 'static, M: Memory + 'static, E: Environment + 'static> Drop
@@ -40,11 +41,11 @@ where
     M: Memory + 'static,
     E: recovery::Rebuild<I, M> + 'static,
 {
-    pub(crate) async fn prepare_sleep(self: &Arc<Self>) -> Result<(), Error> {
+    pub(crate) async fn prepare_sleep(self: &TcbArc<Self>) -> Result<(), Error> {
         self.prepare_sleep_as(supervisor::Operation::Suspend).await
     }
     pub(crate) async fn prepare_sleep_as(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         operation: supervisor::Operation,
     ) -> Result<(), Error> {
         {
@@ -68,7 +69,7 @@ where
 
     /// Called by the same retained worker after an abandoned system-PM
     /// prepare. Existing hardware work completes before its resume is queued.
-    pub(crate) fn service_sleep_rollback(self: &Arc<Self>) {
+    pub(crate) fn service_sleep_rollback(self: &TcbArc<Self>) {
         if self.removed.load(Ordering::Acquire) {
             return;
         }
@@ -86,7 +87,10 @@ where
         }
     }
 
-    async fn transition(self: &Arc<Self>, operation: supervisor::Operation) -> Result<(), Error> {
+    async fn transition(
+        self: &TcbArc<Self>,
+        operation: supervisor::Operation,
+    ) -> Result<(), Error> {
         // The caller can drive existing work without depending on another
         // scheduler task (including when a synchronous PM bridge polls it).
         loop {
@@ -249,7 +253,7 @@ where
 
 #[cfg(feature = "builtin")]
 pub(super) struct SystemPm {
-    pub(super) device: Weak<Native>,
+    pub(super) device: TcbWeak<Native>,
     pub(super) config: IrqSafeSpinLock<Option<narf_bus::pci::SavedPciConfig>>,
     /// Armed RTL8821AE WoWLAN PCI wake route; the function is in D3hot
     /// while this is held.

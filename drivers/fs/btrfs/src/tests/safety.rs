@@ -23,8 +23,9 @@ use super::{
 use crate::btree::{self, internal_blockptr, internal_child_slot, level, nritems};
 use crate::format::{self, le64, BtrfsKey};
 use crate::volume::BtrfsVolume;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
-type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 
 // ── Helpers ─────────────────────────────────────────────────────────
 

@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! PM upcalls use the same module lifetime/domain gate as packet callbacks.
-use alloc::{format, sync::Arc, vec::Vec};
+use alloc::{format, vec::Vec};
 use narf_lib::sync::IrqSafeSpinLock;
 type Callback = extern "C" fn(u64, u32) -> i32;
 struct Driver {
@@ -56,7 +56,7 @@ pub fn register(owner: u64, token: u64, callback: Callback) -> i32 {
         &format!("module-{owner}-{token}"),
         cap,
         device,
-        Arc::new(Driver {
+        narf_lib::tcb_arena::TcbArc::new(Driver {
             owner,
             token,
             callback,

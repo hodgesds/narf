@@ -2168,29 +2168,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         unsafe {
             aarch64::init_traps();
         }
-        // Dynamic TCB arena (cap-table slots, registries):
-        // frame confinement reclaims tag 14 (SCRATCH's) for
-        // the TCB, so arena pages map Tagged Normal in the
-        // TCB window with tag-14 pointers; with
-        // `frame_confinement=off` or no MTE they stay untagged
-        // dedicated pages — reachable like FRAME, never
-        // tagged to a registering domain either way. Provider
-        // allocation fails over to the flagged global fallback
-        // until the frame allocator and kernel slots are up.
-        narf_memory::tcb_arena::install({
-            let mut on = true;
-            for token in narf_boot::cmdline().split_whitespace() {
-                if token == "frame_confinement" {
-                    on = true;
-                } else if let Some(v) = token
-                    .strip_prefix("frame_confinement")
-                    .and_then(|r| r.strip_prefix('='))
-                {
-                    on = !matches!(v, "off" | "0" | "no" | "false");
-                }
-            }
-            on
-        });
+        // Dynamic TCB arena installs after the MMU handoff and
+        // kernel-slot reservation below: before that, Tcb*
+        // allocations are early-pool storage (never heap),
+        // adopted and tagged at install.
         let _ = writeln!(
             console::Writer,
             "  vbar_el1: loaded — 16 EL1 vectors routed"
@@ -4094,6 +4075,34 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         let _ = writeln!(console::Writer, "  bpf: slot reservation failed: {e:?}");
                     }
                 }
+                // Dynamic TCB arena (cap-table slots, registries):
+                // frame confinement reclaims tag 14 (SCRATCH's)
+                // for the TCB, so arena pages map Tagged Normal
+                // in the TCB window with tag-14 pointers and
+                // their direct-map blocks are retyped Tagged
+                // Normal too (alias closure); with
+                // `frame_confinement=off` or no MTE they stay
+                // untagged dedicated pages — reachable like
+                // FRAME, never tagged to a registering domain
+                // either way. Installed here, after the MMU
+                // handoff and slot reservation, so the provider
+                // can map and tag immediately; pre-install
+                // allocations are early-pool storage adopted
+                // and tagged by this install, never heap.
+                narf_memory::tcb_arena::install({
+                    let mut on = true;
+                    for token in narf_boot::cmdline().split_whitespace() {
+                        if token == "frame_confinement" {
+                            on = true;
+                        } else if let Some(v) = token
+                            .strip_prefix("frame_confinement")
+                            .and_then(|r| r.strip_prefix('='))
+                        {
+                            on = !matches!(v, "off" | "0" | "no" | "false");
+                        }
+                    }
+                    on
+                });
                 // The kernel-stack slot is reserved now; give the boot CPU its
                 // overflow and IRQ stacks before the first task stack exists.
                 crate::aarch64::trap::init_percpu_stacks();
@@ -5341,7 +5350,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             //
             // 2. fs-factory registry walk — every FS driver
             //    (ext2/3/4, FAT, future) registers an
-            //    `TcbArc<dyn BlockDeviceSync> -> Arc<dyn FsInstance>`
+            //    `TcbArc<dyn BlockDeviceSync> -> TcbArc<dyn FsInstance>`
             //    factory at `Stage::Subsys`. `try_mount_root` walks
             //    `narf_block::block_devices()`, runs
             //    `detect_filesystem` on each, looks up the matching

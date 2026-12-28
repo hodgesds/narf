@@ -5,9 +5,10 @@
 //! Common Device::step regression over the actual RFH and native TX queues.
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 struct Fixture {
-    device: Option<Arc<Device>>,
+    device: Option<TcbArc<Device>>,
     firmware: super::super::runtime::model::Firmware,
     producer: Producer<Frame, TX_RING_N>,
     policy_db: Arc<narf_wireless::reg::db::Database>,

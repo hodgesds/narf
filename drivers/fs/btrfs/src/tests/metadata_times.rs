@@ -20,8 +20,9 @@
 
 use super::*;
 use narf_filesystem::FsInstance;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
-type Vol = Arc<BtrfsVolume<narf_block::ram::RamBlockDevice>>;
+type Vol = TcbArc<BtrfsVolume<narf_block::ram::RamBlockDevice>>;
 
 /// 2001-09-09, safely before any wall clock a test runs under.
 const SENTINEL: (i64, u32) = (1_000_000_000, 0);

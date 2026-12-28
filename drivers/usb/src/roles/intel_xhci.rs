@@ -291,7 +291,7 @@ pub struct IntelXhciSwDevice {
     sw_fwnode: Fwnode,
     provider: Arc<IntelXhciUsbSw>,
     sw: Arc<UsbRoleSwitch>,
-    kobj: IrqSafeSpinLock<Option<Arc<Kobject>>>,
+    kobj: IrqSafeSpinLock<Option<TcbArc<Kobject>>>,
 }
 
 impl core::fmt::Debug for IntelXhciSwDevice {
@@ -319,7 +319,7 @@ impl IntelXhciSwDevice {
     pub fn provider(&self) -> &Arc<IntelXhciUsbSw> {
         &self.provider
     }
-    pub fn kobject(&self) -> Option<Arc<Kobject>> {
+    pub fn kobject(&self) -> Option<TcbArc<Kobject>> {
         self.kobj.lock().clone()
     }
 }
@@ -430,7 +430,7 @@ pub fn intel_xhci_usb_remove(dev: &Arc<IntelXhciSwDevice>) {
 
 /// The canonical node of PCI function `addr`, named as
 /// `narf_filesystem::sysfs` names it (`pci<seg>:<bus>/<seg>:<bus>:<dev>.<fn>`).
-fn pci_function_kobj(addr: PcieAddr) -> Option<Arc<Kobject>> {
+fn pci_function_kobj(addr: PcieAddr) -> Option<TcbArc<Kobject>> {
     get_root()
         .get_child("devices")?
         .get_child(&format!("pci{:04x}:{:02x}", addr.segment, addr.bus))?
@@ -440,7 +440,7 @@ fn pci_function_kobj(addr: PcieAddr) -> Option<Arc<Kobject>> {
         ))
 }
 
-fn pci_function_hook(kobj: &Arc<Kobject>, device: narf_bus::BusDevice) {
+fn pci_function_hook(kobj: &TcbArc<Kobject>, device: narf_bus::BusDevice) {
     let narf_bus::BusAddr::Pcie(addr) = device.addr else {
         return;
     };
@@ -467,7 +467,7 @@ pub fn pdev_uevent_body() -> String {
 /// LINUX-GAP: the bus's `driver_override` attribute, the driver
 /// directory's `bind` / `unbind` / `uevent`, the `/proc/iomem` entry of the
 /// resource and the `KOBJ_BIND` uevent are not produced.
-fn publish(dev: &Arc<IntelXhciSwDevice>, pci: &Arc<Kobject>) {
+fn publish(dev: &Arc<IntelXhciSwDevice>, pci: &TcbArc<Kobject>) {
     let node = {
         let mut slot = dev.kobj.lock();
         if slot.is_some() {

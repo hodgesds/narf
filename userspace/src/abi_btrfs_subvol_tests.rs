@@ -7,13 +7,13 @@
 //! file on a disk filesystem.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_block::ram::RamBlockDevice;
 use narf_drivers_fs_btrfs::volume::BtrfsVolume;
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const SUBVOL_CREATE: u64 = 0x5000_940e;
 const SUBVOL_CREATE_V2: u64 = 0x5000_9418;
@@ -29,7 +29,7 @@ const SUBVOL_SPEC_BY_ID: u64 = 1 << 4;
 /// Neither the owner of the mount's root nor in its group.
 const USER: u32 = 1000;
 
-type Volume = Arc<BtrfsVolume<RamBlockDevice>>;
+type Volume = TcbArc<BtrfsVolume<RamBlockDevice>>;
 
 /// Run `body` with a writable btrfs at `at`. Its root directory belongs to
 /// `0:0`, mode 0755, and holds the file `narf.txt`.
@@ -363,7 +363,7 @@ fn smoke_abi_btrfs_new_subvolume_through_an_idmapped_mount() -> TestResult {
         if chown(AT, STORED, STORED) != Some(0) {
             return Err("giving the root directory to a mapped user failed");
         }
-        let plain: Arc<dyn narf_filesystem::FsInstance> = volume.clone();
+        let plain: TcbArc<dyn narf_filesystem::FsInstance> = volume.clone();
         let mapped = IdmappedFs::mapped(&plain, IdMap::new(ids(), ids()));
         let handle = registry()
             .mount_arc(&bootstrap_mount_authority(), MAPPED, mapped)
@@ -405,7 +405,7 @@ fn smoke_abi_btrfs_subvol_ioctls_go_by_the_opened_mount() -> TestResult {
         if call(Syscall::Unshare.raw(), a0(CLONE_NEWNS)) != Some(0) {
             return Err("unshare(CLONE_NEWNS) failed");
         }
-        let cover = Arc::new(MemFs::with_seeds("abi-btrfs-ns", &[]));
+        let cover = TcbArc::new(MemFs::with_seeds("abi-btrfs-ns", &[]));
         let covered = crate::handlers::current_mount_namespace().is_some_and(|ns| {
             ns.mount_arc_on_top(&bootstrap_mount_authority(), AT, cover, 0, None)
                 .is_ok()

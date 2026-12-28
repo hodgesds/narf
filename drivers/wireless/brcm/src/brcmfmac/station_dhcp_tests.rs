@@ -15,6 +15,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 use narf_wifi_fixtures::udp_ipv4;
 
 #[path = "ap_native_tests.rs"]
@@ -94,7 +95,7 @@ fn shell(name: String, station: Station<TestAdapter>) -> Arc<ModelDevice> {
     let wowl = station.wowl();
     let (rx, consumer) = narf_ipc::channel();
     let (producer, tx) = narf_ipc::channel();
-    let device = Arc::new(Device {
+    let device = TcbArc::new(Device {
         state: Mutex::new(State {
             station,
             rx,

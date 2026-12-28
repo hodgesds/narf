@@ -218,7 +218,7 @@ pub(super) fn publish(path: &str, name: &'static str, slot: u8, info: &SbsInfo) 
 }
 
 fn attach(
-    node: &Arc<narf_filesystem::sysfs::Kobject>,
+    node: &TcbArc<narf_filesystem::sysfs::Kobject>,
     name: &'static str,
     date: ManufactureDate,
     serial: u16,

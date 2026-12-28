@@ -22,6 +22,7 @@ use crate::cred::Cred;
 use crate::errno::{to_ret as err, *};
 use crate::handlers::{copy_from_user_vec, current_task_id, task_capable_in_own_ns, CAP_SYS_ADMIN};
 use crate::syscall::{SyscallReturn, TrapContext};
+use narf_lib::tcb_arena::TcbArc;
 
 /// `landlock_abi_version` of Linux 7.1.
 const ABI_VERSION: u64 = 9;
@@ -329,7 +330,7 @@ fn node_from_fd(task: u64, fd: i32) -> Result<(Node, Object, bool), i64> {
             .ok_or(EBADFD)?
     } else {
         Node::Inode {
-            superblock: Arc::as_ptr(&superblock) as usize,
+            superblock: TcbArc::as_ptr(&superblock) as usize,
             key,
         }
     };

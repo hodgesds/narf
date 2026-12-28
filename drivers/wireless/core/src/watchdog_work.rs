@@ -17,11 +17,10 @@
 //! itself withdrawn the run frees the work instead (the
 //! `cancel_delayed_work_sync` of the Linux stop path, from the work's side).
 
-use alloc::{
-    boxed::Box,
-    sync::{Arc, Weak},
-};
+use alloc::boxed::Box;
 use core::{future::Future, pin::Pin};
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 use narf_scheduler::workqueue::{
     queue_delayed_work, system_wq, DelayedWork, WorkFn, WorkFuture, WorkRef,
 };
@@ -31,7 +30,7 @@ pub trait Watchdog: Send + Sync + 'static {
     /// The device has been withdrawn: the work stops re-queueing.
     fn watchdog_stopped(&self) -> bool;
     /// One watchdog period's step. The future owns the device for its run.
-    fn watchdog_step(self: Arc<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+    fn watchdog_step(self: TcbArc<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 }
 
 /// The device's watchdog delayed work.
@@ -39,14 +38,14 @@ pub trait Watchdog: Send + Sync + 'static {
 struct WatchdogWork<D: Watchdog> {
     /// First field: the work function's `WorkRef` is this struct.
     dw: DelayedWork,
-    device: Weak<D>,
+    device: TcbWeak<D>,
     /// The re-queue delay in jiffies.
     period: u64,
 }
 
 /// Queue `device`'s watchdog every `period_ms`, the first run one period
 /// from now. The work lives until a run finds the device stopped.
-pub fn start<D: Watchdog>(device: &Arc<D>, period_ms: u64) {
+pub fn start<D: Watchdog>(device: &TcbArc<D>, period_ms: u64) {
     start_jiffies(
         device,
         narf_time::timer::ns_to_jiffies(period_ms.saturating_mul(1_000_000)),
@@ -54,7 +53,7 @@ pub fn start<D: Watchdog>(device: &Arc<D>, period_ms: u64) {
 }
 
 /// [`start`] with the period in jiffies (tests use a short one).
-pub fn start_jiffies<D: Watchdog>(device: &Arc<D>, period: u64) {
+pub fn start_jiffies<D: Watchdog>(device: &TcbArc<D>, period: u64) {
     let work = Box::leak(Box::new(WatchdogWork {
         // Built-in domain scoping (#4011 S4, census in
         // `docs/BUILTIN_DOMAIN_SCOPING.md`): the watchdog step runs
@@ -72,7 +71,7 @@ pub fn start_jiffies<D: Watchdog>(device: &Arc<D>, period: u64) {
             false,
             narf_scheduler::workqueue::DomainId::DRIVER_0,
         ),
-        device: Arc::downgrade(device),
+        device: TcbArc::downgrade(device),
         period,
     }));
     queue(work);

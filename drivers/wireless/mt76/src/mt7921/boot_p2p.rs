@@ -6,14 +6,12 @@
 //! drops a published command, actual BSS owner or serialization lease.
 use super::*;
 use crate::platform::ap_control::RadioControlAuthority;
-use alloc::{
-    boxed::Box,
-    sync::{Arc, Weak},
-};
+use alloc::{boxed::Box, sync::Arc};
 use core::{
     future::Future,
     sync::atomic::{AtomicBool, Ordering},
 };
+use narf_lib::tcb_arena::TcbWeak;
 #[path = "boot_p2p_management.rs"]
 pub(crate) mod management;
 #[path = "boot_p2p_management_tx.rs"]
@@ -41,7 +39,7 @@ impl Drop for Caller {
     }
 }
 pub(crate) async fn request(
-    iface: Weak<crate::iface::p2p::P2pDeviceIface>,
+    iface: TcbWeak<crate::iface::p2p::P2pDeviceIface>,
     authority: Arc<RadioControlAuthority>,
     operation: Request,
 ) -> Result<(), Error> {
@@ -106,7 +104,7 @@ pub(crate) async fn request(
 /// Cancellation drops only the borrowed waiter; it cannot strand a stopped
 /// or uncertain native owner between the two phases.
 pub(crate) async fn delete(
-    iface: Weak<crate::iface::p2p::P2pDeviceIface>,
+    iface: TcbWeak<crate::iface::p2p::P2pDeviceIface>,
     authority: Arc<RadioControlAuthority>,
 ) -> Result<crate::platform::ap_control::RadioControlRetirement, Error> {
     let concrete = iface.upgrade().ok_or(Error::Authority)?;
@@ -164,7 +162,7 @@ pub(crate) async fn delete(
 /// This exact body is shared by Hardware and native command/DMA fixtures.
 pub(super) async fn delete_session<B: Backend>(
     session: &mut Session<B>,
-    iface: Weak<crate::iface::p2p::P2pDeviceIface>,
+    iface: TcbWeak<crate::iface::p2p::P2pDeviceIface>,
     authority: Arc<RadioControlAuthority>,
     alive: Arc<AtomicBool>,
     expected_mac: [u8; 6],
@@ -196,7 +194,7 @@ pub(super) async fn delete_session<B: Backend>(
 }
 
 pub(crate) async fn maintenance(
-    iface: Weak<crate::iface::p2p::P2pDeviceIface>,
+    iface: TcbWeak<crate::iface::p2p::P2pDeviceIface>,
 ) -> Result<(), Error> {
     let concrete = iface.upgrade().ok_or(Error::Authority)?;
     concrete.cleanup_current().map_err(|_| Error::Authority)?;
@@ -222,7 +220,7 @@ pub(crate) async fn maintenance(
 /// Used unchanged by Hardware and native hardware-model composition.
 pub(super) async fn run_session<B: Backend>(
     session: &mut Session<B>,
-    iface: Weak<crate::iface::p2p::P2pDeviceIface>,
+    iface: TcbWeak<crate::iface::p2p::P2pDeviceIface>,
     authority: Arc<RadioControlAuthority>,
     operation: Request,
     alive: Arc<AtomicBool>,
@@ -366,7 +364,7 @@ pub(super) async fn run_session<B: Backend>(
 }
 pub(super) async fn maintain_session<B: Backend>(
     session: &mut Session<B>,
-    iface: Weak<crate::iface::p2p::P2pDeviceIface>,
+    iface: TcbWeak<crate::iface::p2p::P2pDeviceIface>,
     expected_mac: [u8; 6],
 ) -> Result<(), Error> {
     let concrete = iface.upgrade().ok_or(Error::Authority)?;

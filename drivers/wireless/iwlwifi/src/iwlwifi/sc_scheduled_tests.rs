@@ -6,6 +6,7 @@
 //! RFH allocations. Only firmware execution/radio remain fixture supplied.
 use super::*;
 use narf_capabilities::{Cap, Invoke};
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::{
     build_replies_with_endpoint, DeferredReplySink, ReplyOptions, RequestContext,
 };
@@ -291,11 +292,11 @@ impl Control {
             ifindex,
         })
     }
-    fn device(&self) -> &Arc<Device> {
+    fn device(&self) -> &TcbArc<Device> {
         self.fixture.as_ref().unwrap().device()
     }
     fn authority(&self) -> R<RadioControlAuthority> {
-        let iface: Arc<dyn WirelessNetIface> = self.device().clone();
+        let iface: TcbArc<dyn WirelessNetIface> = self.device().clone();
         RadioControlAuthority::bind(
             self.admin.clone(),
             &iface,

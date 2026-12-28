@@ -40,6 +40,7 @@ use crate::acpi_device_pm::{
 use crate::pci_pm::{PciPlatformWake, PciState};
 use crate::pci_wake::{self, Namespace, PowerOp, Topology, WakeError};
 use crate::Power;
+use narf_lib::tcb_arena::TcbArc;
 
 const ENODEV: i32 = 19;
 const EPERM: i32 = 1;
@@ -70,10 +71,10 @@ pub struct AcpiPciPlatform {
     platform: Cap<Power, Grant>,
     device: BusDevice,
     /// `ACPI_COMPANION(&pdev->dev)`.
-    companion: Option<Arc<AcpiDevice>>,
+    companion: Option<TcbArc<AcpiDevice>>,
     /// The companions `acpi_pci_propagate_wakeup` walks: the upstream
     /// bridges' (nearest first), then the host bridge's.
-    upstream: TcbVec<Arc<AcpiDevice>>,
+    upstream: TcbVec<TcbArc<AcpiDevice>>,
 }
 
 impl fmt::Debug for AcpiPciPlatform {
@@ -156,7 +157,7 @@ impl AcpiPciPlatform {
     }
 
     /// `ACPI_COMPANION(&pdev->dev)`.
-    pub fn companion(&self) -> Option<&Arc<AcpiDevice>> {
+    pub fn companion(&self) -> Option<&TcbArc<AcpiDevice>> {
         self.companion.as_ref()
     }
 

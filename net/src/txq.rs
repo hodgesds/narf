@@ -90,7 +90,7 @@
 //! [`TxQueue::is_stopped`] (`netif_tx_queue_stopped`). The qdisc bulks
 //! frames up to what BQL allows (`qdisc_avail_bulklimit`).
 
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbWeak;
@@ -98,6 +98,7 @@ use narf_lib::tcb_arena::{TcbBox, TcbDeque, TcbString, TcbVec};
 
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 /// What the device reports for one transmit ring.
@@ -126,7 +127,7 @@ pub trait TxBackpressure: core::fmt::Debug + Send + Sync {
     /// Number of transmit queues.
     fn tx_queue_count(&self) -> u16;
     /// Shared state of queue `q`.
-    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>>;
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<TxQueue>>;
     /// The queue this frame's flow maps to (`ndo_select_queue`). Must be a
     /// pure function of the flow so a connection stays on one queue.
     fn tx_select_queue(&self, frame: &[u8]) -> u16;
@@ -470,7 +471,7 @@ pub struct TxQueue {
     bstats_packets: AtomicU64,
     backlog: AtomicU64,
     /// This queue, for `__netif_schedule` to list it.
-    me: Weak<TxQueue>,
+    me: TcbWeak<TxQueue>,
     /// `dev_queue->dql`.
     dql: crate::dql::Dql,
     /// The driver reports its bytes (`netdev_tx_sent_queue` /
@@ -485,7 +486,7 @@ impl TxQueue {
     /// of descriptors is free (igc `igc_maybe_stop_tx(ring, DESC_NEEDED)`),
     /// wake at twice that (`TX_WAKE_THRESHOLD`), both bounded by what an
     /// empty ring offers so a small ring still wakes.
-    pub fn new(geometry: TxQueueGeometry) -> Arc<Self> {
+    pub fn new(geometry: TxQueueGeometry) -> TcbArc<Self> {
         Self::build(geometry, false)
     }
 
@@ -493,11 +494,11 @@ impl TxQueue {
     /// limits (igc: `netdev_tx_sent_queue` in `igc_tx_map`,
     /// `netdev_tx_completed_queue` in `igc_clean_tx_irq`,
     /// `netdev_tx_reset_queue` in `igc_clean_tx_ring`).
-    pub fn with_bql(geometry: TxQueueGeometry) -> Arc<Self> {
+    pub fn with_bql(geometry: TxQueueGeometry) -> TcbArc<Self> {
         Self::build(geometry, true)
     }
 
-    fn build(geometry: TxQueueGeometry, uses_bql: bool) -> Arc<Self> {
+    fn build(geometry: TxQueueGeometry, uses_bql: bool) -> TcbArc<Self> {
         let usable = geometry.ring_len.saturating_sub(1).max(1);
         let stop_thrs = geometry.max_frame_descs.clamp(1, usable);
         let wake_thrs = geometry
@@ -507,7 +508,7 @@ impl TxQueue {
         // A queue registered from a module/driver domain is locked
         // from syscall and DRIVER_0 TX alike; its lists/qdisc state
         // live in TCB-arena containers.
-        Arc::new_cyclic(|me| Self {
+        TcbArc::new_cyclic(|me| Self {
             geometry,
             stop_thrs,
             wake_thrs,
@@ -1468,7 +1469,7 @@ impl TxQueue {
         let current = driver
             .as_ref()
             .and_then(|d| d.tx_queue(dev.queue))
-            .is_some_and(|q| core::ptr::eq(Arc::as_ptr(&q), self));
+            .is_some_and(|q| core::ptr::eq(TcbArc::as_ptr(&q), self));
         let (Some(snap), Some(driver), true) = (snap, driver, current) else {
             self.qdisc_purge(snap);
             return;
@@ -1758,7 +1759,7 @@ pub fn set_dev_weight(weight: Option<u32>, rx_bias: Option<u32>, tx_bias: Option
 /// on that CPU's high-priority workqueue pool. Raising is one queued work
 /// (`raise_softirq_irqoff`); running it takes the whole list.
 struct OutputQueue {
-    list: IrqSafeSpinLock<TcbVec<Arc<TxQueue>>>,
+    list: IrqSafeSpinLock<TcbVec<TcbArc<TxQueue>>>,
     work: WorkStruct,
 }
 
@@ -1858,7 +1859,7 @@ fn carrier_ok(dev: &crate::iface::NetIfaceSnapshot) -> bool {
     dev.carrier || !dev.carrier_known
 }
 
-fn for_each_tx_queue(dev: &crate::iface::NetIfaceSnapshot, f: impl Fn(&Arc<TxQueue>)) {
+fn for_each_tx_queue(dev: &crate::iface::NetIfaceSnapshot, f: impl Fn(&TcbArc<TxQueue>)) {
     let Some(driver) = dev.tx_backpressure() else {
         return;
     };
@@ -1930,7 +1931,7 @@ pub enum RootQdisc {
 }
 
 struct RootEntry {
-    driver: Weak<dyn TxBackpressure>,
+    driver: TcbWeak<dyn TxBackpressure>,
     root: RootQdisc,
 }
 
@@ -1948,12 +1949,12 @@ static ROOTS: IrqSafeSpinLock<[Option<RootEntry>; MAX_ROOT_QDISCS]> =
 /// `dev->qdisc` of the device `driver` serves. `attach_default_qdiscs`
 /// gives a multi-queue device `mq` (handle 0) and a single-queue one its
 /// queue's qdisc.
-pub fn root_qdisc(driver: &Arc<dyn TxBackpressure>) -> RootQdisc {
+pub fn root_qdisc(driver: &TcbArc<dyn TxBackpressure>) -> RootQdisc {
     ROOTS
         .lock()
         .iter()
         .flatten()
-        .find(|e| core::ptr::addr_eq(e.driver.as_ptr(), Arc::as_ptr(driver)))
+        .find(|e| core::ptr::addr_eq(e.driver.as_ptr(), TcbArc::as_ptr(driver)))
         .map(|e| e.root)
         .unwrap_or(if driver.tx_queue_count() > 1 {
             RootQdisc::Mq { handle: 0 }
@@ -1964,7 +1965,7 @@ pub fn root_qdisc(driver: &Arc<dyn TxBackpressure>) -> RootQdisc {
 
 /// Record `dev->qdisc` for `driver`'s device; entries of contracts that
 /// went away are dropped.
-pub(crate) fn set_root_qdisc(driver: &Arc<dyn TxBackpressure>, root: RootQdisc) {
+pub(crate) fn set_root_qdisc(driver: &TcbArc<dyn TxBackpressure>, root: RootQdisc) {
     let mut roots = ROOTS.lock();
     for slot in roots.iter_mut() {
         if slot.as_ref().is_some_and(|e| e.driver.strong_count() == 0) {
@@ -1974,19 +1975,19 @@ pub(crate) fn set_root_qdisc(driver: &Arc<dyn TxBackpressure>, root: RootQdisc) 
     if let Some(e) = roots
         .iter_mut()
         .flatten()
-        .find(|e| core::ptr::addr_eq(e.driver.as_ptr(), Arc::as_ptr(driver)))
+        .find(|e| core::ptr::addr_eq(e.driver.as_ptr(), TcbArc::as_ptr(driver)))
     {
         e.root = root;
     } else if let Some(slot) = roots.iter_mut().find(|slot| slot.is_none()) {
         *slot = Some(RootEntry {
-            driver: Arc::downgrade(driver),
+            driver: TcbArc::downgrade(driver),
             root,
         });
     }
 }
 
 /// `dev->qdisc->ops->id` (`IFLA_QDISC`).
-pub fn root_qdisc_id(driver: &Arc<dyn TxBackpressure>) -> &'static str {
+pub fn root_qdisc_id(driver: &TcbArc<dyn TxBackpressure>) -> &'static str {
     match root_qdisc(driver) {
         RootQdisc::Mq { .. } => "mq",
         RootQdisc::Queues => driver
@@ -2063,14 +2064,14 @@ pub(crate) enum QdiscXmit {
 #[derive(Debug)]
 pub struct TxAccount {
     id: u32,
-    queue: Arc<TxQueue>,
+    queue: TcbArc<TxQueue>,
     queued: AtomicU32,
     throttled: AtomicBool,
     waiting: AtomicBool,
 }
 
 impl TxAccount {
-    pub fn new(id: u32, queue: Arc<TxQueue>) -> Arc<Self> {
+    pub fn new(id: u32, queue: TcbArc<TxQueue>) -> Arc<Self> {
         Arc::new(Self {
             id,
             queue,
@@ -2079,7 +2080,7 @@ impl TxAccount {
             waiting: AtomicBool::new(false),
         })
     }
-    pub fn queue(&self) -> &Arc<TxQueue> {
+    pub fn queue(&self) -> &TcbArc<TxQueue> {
         &self.queue
     }
     /// Bytes handed to the device and not yet completed.
@@ -2211,7 +2212,7 @@ pub const TX_POOL_GROW_STEP: usize = 8;
 /// shared-allocation sweep). Past the cap a pool simply does not
 /// grow this round; the next dry frame re-queues it.
 pub const MAX_POOL_GROW: usize = 256;
-static POOL_GROW: IrqSafeSpinLock<[Option<Arc<narf_io::pool::DmaPool>>; MAX_POOL_GROW]> =
+static POOL_GROW: IrqSafeSpinLock<[Option<TcbArc<narf_io::pool::DmaPool>>; MAX_POOL_GROW]> =
     IrqSafeSpinLock::new([const { None }; MAX_POOL_GROW]);
 // Built-in domain scoping (#4011 S4): pool growth runs in DRIVER_0
 // ("net") with the TX action it feeds. Audit: `prefill` allocates
@@ -2231,10 +2232,10 @@ static POOL_GROW_WORK: WorkStruct = WorkStruct::new_in_domain(
 /// each skb as it is built; a pool that starts small and grows when the
 /// traffic needs it is NARF's equivalent, without the up-front reservation
 /// of a pool sized for the ring's worst case.
-pub fn tx_pool_grow(pool: &Arc<narf_io::pool::DmaPool>) {
+pub fn tx_pool_grow(pool: &TcbArc<narf_io::pool::DmaPool>) {
     {
         let mut list = POOL_GROW.lock();
-        if list.iter().flatten().any(|p| Arc::ptr_eq(p, pool)) {
+        if list.iter().flatten().any(|p| TcbArc::ptr_eq(p, pool)) {
             return;
         }
         match list.iter_mut().find(|slot| slot.is_none()) {

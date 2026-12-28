@@ -12,6 +12,7 @@ use crate::rtw88::{
     station_power8821c::{Request as StationRequest, Source as StationSource},
 };
 use core::sync::atomic::AtomicU64;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::{Interface, TxMeta};
 use narf_wireless::reg::db::Database;
 use narf_wireless::{AssociateRequest, ScanRequest, SecurityConfig, WirelessNetIface};
@@ -438,7 +439,7 @@ impl Harness {
         };
         let lifecycle = Arc::new(f.lifecycle);
         let name = narf_net::iface::reserve_name("c21-native%d");
-        let device = Arc::new(Device::new(
+        let device = TcbArc::new(Device::new(
             name,
             OWN,
             lifecycle.clone(),

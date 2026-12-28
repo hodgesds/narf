@@ -6,6 +6,7 @@
 use super::*;
 use core::sync::atomic::AtomicUsize;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 struct EmptyDir;
 impl narf_filesystem::DirOps for EmptyDir {
@@ -120,7 +121,7 @@ kernel_test_in!(
 fn smoke_detached_mount_last_close_releases_tree_and_attrs() -> TestResult {
     let root_released = Arc::new(AtomicUsize::new(0));
     let child_released = Arc::new(AtomicUsize::new(0));
-    let fs: Arc<dyn FsInstance> = Arc::new(ReleaseProbe(root_released.clone()));
+    let fs: TcbArc<dyn FsInstance> = Arc::new(ReleaseProbe(root_released.clone()));
     // An independently retained namespace mount must survive handle close.
     let namespace_mount = fs.clone();
     let root = MountRoot::of(&fs);
@@ -210,7 +211,7 @@ kernel_test_in!(
 fn smoke_mount_operation_pins_attrs_after_concurrent_close() -> TestResult {
     const TASK: u64 = 0x4d4f_554e_5402;
     let released = Arc::new(AtomicUsize::new(0));
-    let fs: Arc<dyn FsInstance> = Arc::new(ReleaseProbe(released.clone()));
+    let fs: TcbArc<dyn FsInstance> = Arc::new(ReleaseProbe(released.clone()));
     let root = MountRoot::of(&fs);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     with_mounts(|mounts| {
@@ -271,14 +272,14 @@ fn smoke_detached_mount_keeps_its_superblock() -> TestResult {
     const BELOW: &str = "/__narf_detached_top/below";
     let auth = narf_filesystem::bootstrap_mount_authority();
     let registry = narf_filesystem::registry();
-    let active = |fs: &Arc<dyn FsInstance>| narf_filesystem::active_of(&**fs).is_some();
+    let active = |fs: &TcbArc<dyn FsInstance>| narf_filesystem::active_of(&**fs).is_some();
     for (purpose, want) in [
         (CloneFor::Detached, [true, true]),
         (CloneFor::Walk, [true, false]),
     ] {
         let mounted =
-            ["top", "below"].map(|name| Arc::new(narf_filesystem::MemFs::new(name)) as Arc<_>);
-        let [top, below]: &[Arc<dyn FsInstance>; 2] = &mounted;
+            ["top", "below"].map(|name| TcbArc::new(narf_filesystem::MemFs::new(name)) as Arc<_>);
+        let [top, below]: &[TcbArc<dyn FsInstance>; 2] = &mounted;
         let _ = crate::handlers::poll_blocking(top.root().mkdir("below"));
         let (Ok(on_top), Ok(on_below)) = (
             registry.mount_arc(&auth, TOP, top.clone()),
@@ -324,7 +325,7 @@ kernel_test_in!(
 /// So does a filesystem context, from `FSCONFIG_CMD_CREATE` on: what was made
 /// and never mounted is shut down with the last descriptor.
 fn smoke_fscontext_keeps_its_superblock() -> TestResult {
-    let fs: Arc<dyn FsInstance> = Arc::new(narf_filesystem::MemFs::new("context"));
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(narf_filesystem::MemFs::new("context"));
     let Ok(active) = narf_filesystem::activate_created(&fs, Some("none")) else {
         return TestResult::Fail("a new filesystem did not become active");
     };

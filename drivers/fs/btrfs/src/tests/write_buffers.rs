@@ -7,8 +7,9 @@
 
 use super::*;
 use narf_filesystem::FsInstance;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
-type BufVol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type BufVol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 
 /// A mounted `@` of the tall fixture with room for 64 MiB of data.
 fn roomy_volume() -> Result<BufVol, &'static str> {

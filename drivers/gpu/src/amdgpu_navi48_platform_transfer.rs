@@ -14,6 +14,8 @@
 //! DCC word), as Linux's move blit reads and writes it.
 use super::*;
 use narf_filesystem::{dma_buf::DmaResvUsage, FsError};
+use narf_lib::mutex::SharedMutex;
+use narf_lib::tcb_arena::TcbArc;
 
 /// The kernel's CPU-mapped transfer window. Each queued/inflight request
 /// retains it independently of its mover or caller. Once its last owner
@@ -24,7 +26,7 @@ struct Stage {
     /// One migration uses the window at a time.
     access: SharedMutex<()>,
     /// The last chunk queued through the window, cancelled waiter or not.
-    last: narf_lib::sync::SharedRegistryLock<Option<Arc<ClearFence>>>,
+    last: narf_lib::sync::SharedRegistryLock<Option<TcbArc<ClearFence>>>,
 }
 #[derive(Clone)]
 struct Mover {
@@ -56,7 +58,11 @@ pub(super) fn mover(
 impl VramClearer {
     /// Queue one copy behind every earlier fill/copy; `held` stays retained
     /// until the copy leaves the ring.
-    fn enqueue(&self, work: Work, held: Arc<dyn Send + Sync>) -> Result<Arc<ClearFence>, FsError> {
+    fn enqueue(
+        &self,
+        work: Work,
+        held: Arc<dyn Send + Sync>,
+    ) -> Result<TcbArc<ClearFence>, FsError> {
         let Work::Copy {
             src, dst, bytes, ..
         } = work
@@ -72,7 +78,7 @@ impl VramClearer {
         if crate::amdgpu_navi48_interrupts::failed() || (self.0.progress)().is_none() {
             return Err(FsError::NoDevice);
         }
-        let fence = Arc::new(ClearFence::new(self.0.progress.clone()));
+        let fence = TcbArc::new(ClearFence::new(self.0.progress.clone()));
         let start = {
             let mut state = self.0.state.lock();
             state.queued.try_reserve(1).map_err(|_| FsError::NoSpace)?;
@@ -149,7 +155,7 @@ impl Mover {
         object: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
         work: Work,
         held: Arc<dyn Send + Sync>,
-    ) -> Result<Arc<ClearFence>, FsError> {
+    ) -> Result<TcbArc<ClearFence>, FsError> {
         let held = Arc::new((held, self.stage.clone())) as Arc<dyn Send + Sync>;
         let done = self.clearer.enqueue(work, held)?;
         object

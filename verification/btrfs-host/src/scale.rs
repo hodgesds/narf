@@ -427,7 +427,7 @@ fn run_shape(args: &Args, shape: Shape, rounds: usize, full: bool) -> Result<Str
         },
     )?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let mount = || -> Result<Arc<dyn FsInstance>, String> {
+    let mount = || -> Result<TcbArc<dyn FsInstance>, String> {
         let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
         narf::register_root(dev, &fsid)?;
         Ok(narf::mount_root_rw_notreelog(&fsid, "@", &[])?.remove(0))

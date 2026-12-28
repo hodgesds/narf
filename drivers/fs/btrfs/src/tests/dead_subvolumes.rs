@@ -13,8 +13,9 @@ use crate::volume::Subvol;
 use crate::write::drop_tree::{drop_step, Step};
 use alloc::string::String;
 use narf_filesystem::{DirOps, FileOps, FsInstance};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
-type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 type Dir = Arc<dyn DirOps>;
 type Outcome = Result<(), &'static str>;
 

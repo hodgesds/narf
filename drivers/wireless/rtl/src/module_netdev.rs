@@ -43,6 +43,7 @@ use narf_wireless::{AssociateRequest, BssInfo, ScanRequest, SecurityConfig, Wire
 
 use crate::platform::wireless::WirelessNetIface;
 use crate::platform::{self, Console, IrqSafeSpinLock};
+use narf_lib::tcb_arena::TcbArc;
 
 /// KABI exports the netdev glue calls.
 mod ffi {
@@ -165,9 +166,9 @@ struct Netdev {
     last_scan: IrqSafeSpinLock<Vec<BssInfo>>,
 }
 
-static NETDEV: IrqSafeSpinLock<Option<Arc<Netdev>>> = IrqSafeSpinLock::new(None);
+static NETDEV: IrqSafeSpinLock<Option<TcbArc<Netdev>>> = IrqSafeSpinLock::new(None);
 
-fn netdev() -> Option<Arc<Netdev>> {
+fn netdev() -> Option<TcbArc<Netdev>> {
     NETDEV.lock().clone()
 }
 
@@ -649,7 +650,7 @@ fn register(
         return Err(Error::Netdev(rc));
     }
     let wiphy = encode_register_wiphy(ifindex, mac, device.as_deref());
-    *NETDEV.lock() = Some(Arc::new(Netdev {
+    *NETDEV.lock() = Some(TcbArc::new(Netdev {
         ifindex,
         usb: false,
         session,
@@ -727,7 +728,7 @@ pub(crate) fn attach_usb(device: Arc<Station>, send: Send) -> Result<Published, 
     if rc != 0 {
         return Err(Error::Netdev(rc));
     }
-    let netdev = Arc::new(Netdev {
+    let netdev = TcbArc::new(Netdev {
         ifindex,
         usb: true,
         session: 0,
@@ -789,7 +790,7 @@ fn security_from_params(ssid: &[u8]) -> Option<SecurityConfig> {
 /// Retry interval of the parameter-driven SME.
 const AUTOCONNECT_RETRY_NS: u64 = 5_000_000_000;
 
-async fn autoconnect(netdev: Arc<Netdev>, device: Arc<Station>) {
+async fn autoconnect(netdev: TcbArc<Netdev>, device: Arc<Station>) {
     let ssid = param("ssid");
     if ssid.is_empty() {
         log(format_args!(

@@ -404,7 +404,7 @@ pub fn owner_of(addr: BusAddr) -> Arc<dyn RuntimePmSysfs> {
 
 /// [`narf_filesystem::sysfs::PciFunctionHook`]: the function's `power/`
 /// directory gets the group (`dpm_sysfs_add`).
-fn pci_function_hook(kobj: &Arc<Kobject>, device: BusDevice) {
+fn pci_function_hook(kobj: &TcbArc<Kobject>, device: BusDevice) {
     let power = get_or_create_child(kobj, "power");
     let addr = device.addr;
     populate_group(&power, Arc::new(move || owner_of(addr)));

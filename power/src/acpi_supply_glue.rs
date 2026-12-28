@@ -25,12 +25,11 @@
 //! A supply whose namespace object has no ACPI device in sysfs (no scan
 //! published it) keeps a parentless directory in `/sys/class/power_supply`.
 
-use alloc::sync::Arc;
-
 use narf_filesystem::sysfs::acpi_bus::{acpi_device_kobj, acpi_platform_device};
 use narf_filesystem::sysfs::class_glue::{class_device_with_parent, sysfs_create_link};
 use narf_filesystem::sysfs::{class_device_register, class_register, kobject_emit_uevent, Kobject};
 use narf_filesystem::uevent::UeventAction;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `platform_driver.driver.name` of each driver.
 const BATTERY_DRIVER: &str = "acpi-battery";
@@ -39,7 +38,7 @@ const THERMAL_DRIVER: &str = "acpi-thermal";
 
 /// A supply with no parent device: `/sys/class/power_supply/<name>`;
 /// `None` when the class already has a device of that name.
-fn parentless_supply(name: &str) -> Option<Arc<Kobject>> {
+fn parentless_supply(name: &str) -> Option<TcbArc<Kobject>> {
     let class = class_register("power_supply");
     if class.get_symlink(name).is_some() || class.get_child(name).is_some() {
         return None;
@@ -55,7 +54,7 @@ fn parentless_supply(name: &str) -> Option<Arc<Kobject>> {
 /// A battery with an ACPI device gets that device's wakeup source, as
 /// `acpi_battery_add` does once its supply is registered
 /// (`device_init_wakeup(&device->dev, 1)`).
-pub(crate) fn battery_supply_dir(handle: &str, name: &str) -> Option<Arc<Kobject>> {
+pub(crate) fn battery_supply_dir(handle: &str, name: &str) -> Option<TcbArc<Kobject>> {
     let _ = acpi_platform_device(handle, BATTERY_DRIVER);
     match acpi_device_kobj(handle) {
         Some(adev) => {
@@ -73,11 +72,11 @@ pub(crate) fn battery_supply_dir(handle: &str, name: &str) -> Option<Arc<Kobject
 /// the ACPI device's `power_supply` glue directory once it is empty
 /// (`device_del` → `cleanup_glue_dir`). Only `node` itself is removed: a
 /// directory of that name that is not `node` stays.
-pub(crate) fn battery_supply_dir_remove(handle: &str, node: &Arc<Kobject>) {
+pub(crate) fn battery_supply_dir_remove(handle: &str, node: &TcbArc<Kobject>) {
     let name = node.name();
-    let holds = |dir: &Arc<Kobject>| {
+    let holds = |dir: &TcbArc<Kobject>| {
         dir.get_child(name)
-            .is_some_and(|child| Arc::ptr_eq(&child, node))
+            .is_some_and(|child| TcbArc::ptr_eq(&child, node))
     };
     let class = class_register("power_supply");
     if holds(&class) {
@@ -101,7 +100,7 @@ pub(crate) fn battery_supply_dir_remove(handle: &str, node: &Arc<Kobject>) {
 
 /// The `power_supply` device directory of the AC adapter of namespace
 /// object `handle`, named `name`; `None` as for a battery.
-pub(crate) fn ac_supply_dir(handle: &str, name: &str) -> Option<Arc<Kobject>> {
+pub(crate) fn ac_supply_dir(handle: &str, name: &str) -> Option<TcbArc<Kobject>> {
     match acpi_platform_device(handle, AC_DRIVER) {
         Some(pdev) => class_device_with_parent(&pdev, "power_supply", name),
         None => parentless_supply(name),

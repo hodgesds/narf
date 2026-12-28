@@ -29,6 +29,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{AddressSpace, VirtAddr};
 
 use crate::abi_test_support::*;
+#[cfg(feature = "container")]
+use narf_lib::tcb_arena::TcbArc;
 
 const PAGE: u64 = 4096;
 /// The fixture segment's virtual address. Page-congruent with its file
@@ -652,10 +654,9 @@ fn smoke_execve_fs_interp_not_relocated_nor_slurped() -> TestResult {
     }
     // A memfs ld.so mounted ONLY in the private namespace.
     let interp = build_interp_elf();
-    let fs: Arc<dyn narf_filesystem::FsInstance> = Arc::new(narf_filesystem::MemFs::with_programs(
-        "pxld",
-        &[("ld.so", interp.as_slice())],
-    ));
+    let fs: TcbArc<dyn narf_filesystem::FsInstance> = TcbArc::new(
+        narf_filesystem::MemFs::with_programs("pxld", &[("ld.so", interp.as_slice())]),
+    );
     let auth = narf_filesystem::bootstrap_mount_authority();
     if crate::handlers::current_mount_arc(&auth, "/pxinterp", fs).is_err() {
         return finish(TestResult::Fail("private mount of /pxinterp failed"));
@@ -809,7 +810,7 @@ fn smoke_execve_fs_interp_segments_hold_the_mount() -> TestResult {
     }
     let interp = build_interp_elf();
     let files = narf_filesystem::MemFs::with_programs("pxld", &[("ld.so", interp.as_slice())]);
-    let fs = Arc::new(SyncCountFs {
+    let fs = TcbArc::new(SyncCountFs {
         root: Arc::new(SyncCountDir {
             files: narf_filesystem::FsInstance::root(&files),
             syncs: core::sync::atomic::AtomicUsize::new(0),
@@ -817,7 +818,7 @@ fn smoke_execve_fs_interp_segments_hold_the_mount() -> TestResult {
     });
     let syncs = || fs.root.syncs.load(Ordering::Acquire);
     let auth = narf_filesystem::bootstrap_mount_authority();
-    let mounted: Arc<dyn narf_filesystem::FsInstance> = fs.clone();
+    let mounted: TcbArc<dyn narf_filesystem::FsInstance> = fs.clone();
     if crate::handlers::current_mount_arc(&auth, "/pxinterp", mounted).is_err() {
         return finish(TestResult::Fail("private mount of /pxinterp failed"));
     }

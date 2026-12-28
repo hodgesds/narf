@@ -2333,7 +2333,7 @@ pub struct E1000 {
     tx_pool: alloc::vec::Vec<DmaBuffer>,
     /// Shared zero-copy TX pool. Stack acquisition and completion reclaim use
     /// this same free-list, so the steady-state path allocates no pages.
-    tx_zc_pool: Arc<DmaPool>,
+    tx_zc_pool: TcbArc<DmaPool>,
     /// Driver-side TX producer/clean cursors plus buffers owned by hardware.
     /// The IRQ handler never takes this lock; it only acknowledges ICR.
     tx_state: IrqSafeSpinLock<TxQueueState>,
@@ -2402,7 +2402,7 @@ pub struct E1000 {
     pub tx_ipc_ring: IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>,
     /// Set by `detach_device`: every datapath entry point fails fast
     /// once this is set (igb pattern, spec §3 / issue #789). The async
-    /// pumps are not torn down on detach — they hold `Arc<E1000>` —
+    /// pumps are not torn down on detach — they hold `TcbArc<E1000>` —
     /// but they can no longer touch the device through a gated entry.
     detached: AtomicBool,
     /// Set by `suspend`, cleared by `resume`: the datapath gates
@@ -2872,7 +2872,7 @@ impl E1000 {
 
         let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
         let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
-        let tx_zc_pool = Arc::new(DmaPool::new_for(
+        let tx_zc_pool = TcbArc::new(DmaPool::new_for(
             dma_device.clone(),
             MAX_TSO_FRAME,
             crate::BUILTIN_DOMAIN,
@@ -3884,7 +3884,7 @@ impl E1000 {
     // and reused), and unregister the interface; suspend of a
     // detached device fails, and every datapath entry point fails
     // fast once `detached` or `suspended` is set, so a parked pump
-    // holding an `Arc<E1000>` can no longer touch the device.
+    // holding an `TcbArc<E1000>` can no longer touch the device.
     //
     // Linux order followed loosely (classic `e1000_suspend` →
     // `__e1000_shutdown`, `e1000_resume` in `e1000_main.c`): suspend
@@ -4414,7 +4414,7 @@ impl narf_power::device_pm::DevicePmOps for E1000 {
 }
 
 /// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
-struct E1000Pm(Arc<E1000>);
+struct E1000Pm(TcbArc<E1000>);
 
 impl narf_power::device_pm::DevicePmOps for E1000Pm {
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
@@ -4435,13 +4435,13 @@ impl narf_power::device_pm::DevicePmOps for E1000Pm {
 /// vec never shrinks: detaches mark the device in place instead of
 /// removing its slot, so a live controller's cookie stays valid for
 /// the kernel lifetime.
-static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<Arc<E1000>>> =
+static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<TcbArc<E1000>>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
 /// The probed controller at `index`, if it is live (probed and not
 /// detached). The index is the cookie probe assigned (see
 /// `CONTROLLERS`); it is stable because the vec never shrinks.
-fn live_controller(index: usize) -> Option<Arc<E1000>> {
+fn live_controller(index: usize) -> Option<TcbArc<E1000>> {
     CONTROLLERS
         .lock()
         .get(index)
@@ -4454,7 +4454,7 @@ fn live_controller(index: usize) -> Option<Arc<E1000>> {
 /// (`e1000_set_mac`), as before.
 #[derive(Debug)]
 pub struct E1000MtuControl {
-    controller: Arc<E1000>,
+    controller: TcbArc<E1000>,
 }
 
 impl narf_net::iface::DeviceControl for E1000MtuControl {
@@ -4543,7 +4543,7 @@ impl narf_net::nic::NicControl for E1000MtuControl {
 /// lowest-free-allocated and reused), and unregister the interface.
 /// Idempotent: an out-of-range index or an already-detached device
 /// does nothing. The async pumps are not joined (they hold
-/// `Arc<E1000>` clones), but every datapath entry point fails fast
+/// `TcbArc<E1000>` clones), but every datapath entry point fails fast
 /// once detached, so a parked pump can no longer touch the device.
 /// The `CONTROLLERS` slot is kept so other controllers' cookies
 /// stay valid.
@@ -4569,7 +4569,7 @@ pub fn e1000_detach(index: usize) {
 /// PHC registry handle for one e1000e port (#4076): weak, so an
 /// open `/dev/ptpN` never keeps a detached controller alive.
 #[derive(Debug)]
-struct E1000PhcDevice(alloc::sync::Weak<E1000>);
+struct E1000PhcDevice(narf_lib::tcb_arena::TcbWeak<E1000>);
 impl narf_time::phc::HardwareClock for E1000PhcDevice {
     fn read_ns(&self) -> Result<u64, i32> {
         self.0.upgrade().ok_or(19)?.clock_read_ns()
@@ -4625,7 +4625,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         Err(_) => return Err(narf_bus::ProbeError::BadDevice),
     };
     *dev_inner.rx_ipc_prod.lock() = Some(rx_prod);
-    let dev = Arc::new(dev_inner);
+    let dev = TcbArc::new(dev_inner);
     // Retain before any ring DMA address reaches the device; the
     // index is this instance's send-path cookie (see `CONTROLLERS`).
     let index = {
@@ -4668,7 +4668,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // registry commits the new MTU.
     let _ = narf_net::iface::set_device_control(
         &name,
-        Arc::new(E1000MtuControl {
+        TcbArc::new(E1000MtuControl {
             controller: dev.clone(),
         }),
     );
@@ -4690,7 +4690,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // open. Classic 8254x parts register nothing. Detach
     // unregisters.
     if ptp_capable(dev.did) {
-        let phc = narf_time::phc::register(Arc::new(E1000PhcDevice(Arc::downgrade(&dev))));
+        let phc = narf_time::phc::register(Arc::new(E1000PhcDevice(TcbArc::downgrade(&dev))));
         dev.phc_index.store(phc as i32, Ordering::Release);
         narf_filesystem::devfs_ptp::register();
     }
@@ -4744,7 +4744,7 @@ pub(crate) fn rx_task_specs(
     (pump, narf_net::napi::rx_deferral_spec(cpu))
 }
 
-fn spawn_pumps(device: Arc<E1000>, tx_cons: Consumer<Frame, TX_RING_N>) {
+fn spawn_pumps(device: TcbArc<E1000>, tx_cons: Consumer<Frame, TX_RING_N>) {
     // NAPI polls on the CPU the vector is delivered to (the interrupt
     // core placed it); without one (polled) on a CPU of its own.
     let cpu = device
@@ -4779,8 +4779,8 @@ fn spawn_pumps(device: Arc<E1000>, tx_cons: Consumer<Frame, TX_RING_N>) {
 
     // `dev_watchdog`: a timer every `watchdog_timeo` (5 s) that queues
     // the reset when a transmit is stuck; it stops with the device.
-    let weak: alloc::sync::Weak<dyn narf_net::watchdog::NetdevWatchdog> =
-        Arc::downgrade(&device) as _;
+    let weak: narf_lib::tcb_arena::TcbWeak<dyn narf_net::watchdog::NetdevWatchdog> =
+        TcbArc::downgrade(&device) as _;
     narf_net::watchdog::DevWatchdog::start_for_device(weak, TX_TIMEOUT_NS);
 }
 
@@ -4801,7 +4801,7 @@ fn e1000_napi_poll(device: &E1000) -> (u32, bool) {
 /// The receive deferral task (ksoftirqd): takes the ring over when the
 /// pump's softirq run ends with work left, polls it in bounded runs while
 /// sharing the CPU, and hands it back once it drains.
-async fn e1000_rx_deferral(device: Arc<E1000>, handoff: Arc<narf_net::napi::SoftirqHandoff>) {
+async fn e1000_rx_deferral(device: TcbArc<E1000>, handoff: Arc<narf_net::napi::SoftirqHandoff>) {
     loop {
         handoff.taken().await;
         let poll = || e1000_napi_poll(&device);
@@ -4810,7 +4810,7 @@ async fn e1000_rx_deferral(device: Arc<E1000>, handoff: Arc<narf_net::napi::Soft
 }
 
 async fn e1000_rx_pump(
-    device: Arc<E1000>,
+    device: TcbArc<E1000>,
     deferral_task: bool,
     handoff: Arc<narf_net::napi::SoftirqHandoff>,
 ) {
@@ -4882,7 +4882,7 @@ async fn e1000_rx_pump(
     }
 }
 
-async fn e1000_tx_pump(device: Arc<E1000>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
+async fn e1000_tx_pump(device: TcbArc<E1000>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
     while let Ok(frame) = tx_cons.recv().await {
         let _ = device.tx(frame.payload());
     }
@@ -5052,7 +5052,7 @@ pub fn rx_pump_step() -> bool {
     // driver owns until it re-arms the slot after dispatch returns.
     // Clone the handles out first so no `CONTROLLERS` lock is held
     // across the synchronous stack dispatch.
-    let controllers: alloc::vec::Vec<Arc<E1000>> = CONTROLLERS
+    let controllers: alloc::vec::Vec<TcbArc<E1000>> = CONTROLLERS
         .lock()
         .iter()
         .filter(|c| !c.detached.load(Ordering::Acquire))
@@ -5250,7 +5250,7 @@ fn name_for(did: u16) -> &'static str {
 }
 
 /// The `narf_net::Interface` + `HwNic` adapter probe registers for
-/// one e1000 instance. Holds the instance's `Arc<E1000>` directly:
+/// one e1000 instance. Holds the instance's `TcbArc<E1000>` directly:
 /// the old zero-sized `E1000Nic` resolved every call through the
 /// module-level `CONTROLLER` singleton, so a second 8254x's
 /// interface reported the first port's MAC, link state, and rings
@@ -5260,7 +5260,7 @@ fn name_for(did: u16) -> &'static str {
 /// (matching the old `e1000_ifname()` default).
 #[derive(Debug)]
 pub struct E1000Nic {
-    nic: Arc<E1000>,
+    nic: TcbArc<E1000>,
 }
 
 impl narf_net::Interface for E1000Nic {
@@ -5366,7 +5366,7 @@ pub fn instance_count() -> usize {
 /// `tx_state`/`rx_head` locks, which are held only across the
 /// bounded descriptor post/drain, never across the DD poll.
 /// Returns `None` for an out-of-range index or a detached device.
-pub fn controller(index: usize) -> Option<Arc<E1000>> {
+pub fn controller(index: usize) -> Option<TcbArc<E1000>> {
     live_controller(index)
 }
 
@@ -7015,7 +7015,7 @@ mod tests {
             for _ in 0..TX_RING_LEN {
                 tx_pool.push(alloc_coherent(4096, crate::BUILTIN_DOMAIN).unwrap());
             }
-            let tx_zc_pool = alloc::sync::Arc::new(DmaPool::new(
+            let tx_zc_pool = narf_lib::tcb_arena::TcbArc::new(DmaPool::new(
                 super::MAX_TSO_FRAME,
                 crate::BUILTIN_DOMAIN,
                 TX_RING_LEN,
@@ -7156,7 +7156,7 @@ mod tests {
             return TestResult::Fail("classic 82540 claimed a PTP clock");
         }
         device.did = super::E1000E_DEV_82574L;
-        let device = alloc::sync::Arc::new(device);
+        let device = narf_lib::tcb_arena::TcbArc::new(device);
         if device.clock_set_ns(1_500_000_001).is_err()
             || device.clock_read_ns() != Ok(1_500_000_001)
         {
@@ -7212,7 +7212,7 @@ mod tests {
             return TestResult::Fail("e1000e TX/RX timestamp capture delivery wrong");
         }
         let index = narf_time::phc::register(alloc::sync::Arc::new(super::E1000PhcDevice(
-            alloc::sync::Arc::downgrade(&device),
+            narf_lib::tcb_arena::TcbArc::downgrade(&device),
         )));
         device
             .phc_index
@@ -7519,7 +7519,8 @@ mod tests {
         const VLAN: [u8; 6] = [0x02, 0, 0, 0, 0, 9];
         const GROUP: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0];
         let mut fixture = TxTimeoutFixture::new();
-        let device = alloc::sync::Arc::new(fixture.device.take().expect("fixture device"));
+        let device =
+            narf_lib::tcb_arena::TcbArc::new(fixture.device.take().expect("fixture device"));
         let control = super::E1000MtuControl {
             controller: device.clone(),
         };

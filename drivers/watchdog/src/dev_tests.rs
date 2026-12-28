@@ -23,6 +23,7 @@ use crate::class::{
 };
 use crate::dev::{lookup, nodes, option, Node};
 use crate::i6300esb::{self, Esb, Regs};
+use narf_lib::tcb_arena::TcbArc;
 
 // ── the nodes over a model device ─────────────────────────────────────
 
@@ -144,7 +145,7 @@ impl Bench {
             .open_instance_checked(true)?
             .ok_or(FsError::NotFound)
     }
-    fn dir(&self) -> Option<Arc<Kobject>> {
+    fn dir(&self) -> Option<TcbArc<Kobject>> {
         // The class directory has a link to it.
         let name = self.node.name();
         narf_filesystem::sysfs::class_register("watchdog").get_symlink(&name)?;

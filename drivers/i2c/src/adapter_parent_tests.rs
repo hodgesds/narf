@@ -29,6 +29,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::*;
 use crate::{I2cBus, I2cError, I2cOp};
+use narf_lib::tcb_arena::TcbArc;
 
 fn check(ok: bool, what: &'static str) -> Result<(), &'static str> {
     ok.then_some(()).ok_or(what)
@@ -77,7 +78,7 @@ fn bus(name: &str, parent: Option<&str>, companion: Option<&str>) -> Arc<dyn I2c
 }
 
 /// The directory at sysfs path `path` (`/sys/...`).
-fn dir_at(path: &str) -> Option<Arc<Kobject>> {
+fn dir_at(path: &str) -> Option<TcbArc<Kobject>> {
     let mut k = get_root();
     for c in path
         .trim_start_matches("/sys")
@@ -108,7 +109,7 @@ fn free_acpi_devices() -> Vec<(String, String)> {
 }
 
 /// Undo `acpi_platform_device` for `pdev`.
-fn remove_platform_device(pdev: &Arc<Kobject>) {
+fn remove_platform_device(pdev: &TcbArc<Kobject>) {
     let name = String::from(pdev.name());
     acpi_unbind_one(pdev);
     let bus = get_or_create_child(&get_or_create_child(&get_root(), "bus"), "platform");

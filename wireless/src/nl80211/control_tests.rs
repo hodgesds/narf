@@ -6,6 +6,7 @@ use super::*;
 use alloc::boxed::Box;
 use narf_ipc::{Consumer, Producer};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 
 #[path = "ibss_parse_tests.rs"]
@@ -47,8 +48,8 @@ impl Drop for CacheNetdev {
         narf_net::iface::unregister(self.0);
     }
 }
-fn cache_netdev(name: &'static str) -> (CacheNetdev, Arc<dyn crate::WirelessNetIface>, u32) {
-    let iface: Arc<dyn crate::WirelessNetIface> = Arc::new(InterfaceStub {
+fn cache_netdev(name: &'static str) -> (CacheNetdev, TcbArc<dyn crate::WirelessNetIface>, u32) {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = Arc::new(InterfaceStub {
         name,
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
@@ -562,7 +563,7 @@ fn smoke_nl80211_interface_name_attribute() -> TestResult {
 kernel_test_in!("wireless/nl80211", smoke_nl80211_interface_name_attribute);
 
 fn smoke_nl80211_authority_and_scan_completion() -> TestResult {
-    let iface: Arc<dyn crate::WirelessNetIface> = Arc::new(InterfaceStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = Arc::new(InterfaceStub {
         name: "nlwifi-test",
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
@@ -939,7 +940,7 @@ fn smoke_nl80211_supplicant_interop() -> TestResult {
     super::register();
     let _restore = SinkRestore(install_event_sink(interop_sink));
 
-    let iface: Arc<dyn crate::WirelessNetIface> = Arc::new(OffloadStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = Arc::new(OffloadStub {
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
     });
@@ -1224,7 +1225,7 @@ fn smoke_nl80211_wpa3_sae_connect() -> TestResult {
     // End to end: SAE association selects the WPA3 BSS and emits a success event.
     super::register();
     let _restore = SinkRestore(install_event_sink(interop_sink));
-    let iface: Arc<dyn crate::WirelessNetIface> = Arc::new(OffloadStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = Arc::new(OffloadStub {
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
     });
@@ -1522,7 +1523,7 @@ fn smoke_nl80211_userspace_sme_mlme() -> TestResult {
         external_status: core::sync::atomic::AtomicU32::new(0xffff),
         assoc_comeback: core::sync::atomic::AtomicBool::new(false),
     });
-    let iface: Arc<dyn crate::WirelessNetIface> = stub.clone();
+    let iface: TcbArc<dyn crate::WirelessNetIface> = stub.clone();
     narf_net::iface::register(SME_NAME, SME_MAC, |_, _| Ok(()));
     crate::registry::register(iface.clone());
     let ifindex = match narf_net::netlink_route::ifindex_for_name(SME_NAME) {
@@ -1696,7 +1697,7 @@ fn smoke_nl80211_userspace_sme_mlme() -> TestResult {
     }
 
     // A driver that does not run its SME in userspace rejects the MLME path.
-    let plain: Arc<dyn crate::WirelessNetIface> = Arc::new(InterfaceStub {
+    let plain: TcbArc<dyn crate::WirelessNetIface> = Arc::new(InterfaceStub {
         name: "wlan-nosme",
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
@@ -2053,7 +2054,7 @@ fn smoke_nl80211_ap_mode() -> TestResult {
         sta_added: core::sync::atomic::AtomicU32::new(0),
         sta_deleted: core::sync::atomic::AtomicU32::new(0),
     });
-    let iface: Arc<dyn crate::WirelessNetIface> = stub.clone();
+    let iface: TcbArc<dyn crate::WirelessNetIface> = stub.clone();
     narf_net::iface::register(AP_NAME, AP_MAC, |_, _| Ok(()));
     crate::registry::register(iface.clone());
     let ifindex = match narf_net::netlink_route::ifindex_for_name(AP_NAME) {
@@ -2170,7 +2171,7 @@ fn smoke_nl80211_ap_mode() -> TestResult {
     }
 
     // A non-AP driver rejects the AP path with EOPNOTSUPP.
-    let plain: Arc<dyn crate::WirelessNetIface> = Arc::new(InterfaceStub {
+    let plain: TcbArc<dyn crate::WirelessNetIface> = Arc::new(InterfaceStub {
         name: "wlan-noap",
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
@@ -2219,7 +2220,7 @@ fn roam_connect(mlo: bool) -> TestResult {
         tx: IrqSafeSpinLock::new(None),
         mlo_roams: core::sync::atomic::AtomicUsize::new(0),
     });
-    let iface: Arc<dyn crate::WirelessNetIface> = stub.clone();
+    let iface: TcbArc<dyn crate::WirelessNetIface> = stub.clone();
     narf_net::iface::register(ROAM_NAME, iface.mac(), |_, _| Ok(()));
     crate::registry::register(iface.clone());
     let ifindex = match narf_net::netlink_route::ifindex_for_name(ROAM_NAME) {
@@ -2363,7 +2364,7 @@ fn smoke_nl80211_passive_only_wiphy_scan_limit_and_connect_discovery() -> TestRe
         tx: IrqSafeSpinLock::new(None),
         associated: core::sync::atomic::AtomicBool::new(false),
     });
-    let iface: Arc<dyn crate::WirelessNetIface> = stub.clone();
+    let iface: TcbArc<dyn crate::WirelessNetIface> = stub.clone();
     narf_net::iface::register(PASSIVE_NAME, PASSIVE_MAC, |_, _| Ok(()));
     crate::registry::register(iface.clone());
     let ifindex = match narf_net::netlink_route::ifindex_for_name(PASSIVE_NAME) {
@@ -2504,7 +2505,7 @@ impl crate::WirelessNetIface for HeldBssStub {
 /// misses the connected BSS still dumps it, as NL80211_BSS_STATUS_ASSOCIATED,
 /// so wpa_supplicant keeps finding its current network.
 fn smoke_nl80211_scan_table_holds_the_connected_bss() -> TestResult {
-    let iface: Arc<dyn crate::WirelessNetIface> = Arc::new(HeldBssStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = Arc::new(HeldBssStub {
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
     });
@@ -2589,7 +2590,7 @@ kernel_test_in!(
 /// and the DISCONNECT event leads with NL80211_ATTR_WIPHY, then IFINDEX,
 /// REASON_CODE and DISCONNECTED_BY_AP, on the mlme group.
 fn smoke_nl80211_driver_disconnect_matches_cfg80211_disconnected() -> TestResult {
-    let iface: Arc<dyn crate::WirelessNetIface> = Arc::new(HeldBssStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = Arc::new(HeldBssStub {
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
     });

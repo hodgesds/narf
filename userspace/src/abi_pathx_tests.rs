@@ -3183,7 +3183,7 @@ fn smoke_abi_pathx_statfs_reports_the_superblock_magic() -> TestResult {
             ("/abi-sfm-devtmpfs", "devtmpfs", 0x0102_1994),
             ("/abi-sfm-tmpfs", "tmpfs", 0x0102_1994),
         ] {
-            let fs = alloc::sync::Arc::new(StatfsNamedFs {
+            let fs = narf_lib::tcb_arena::TcbArc::new(StatfsNamedFs {
                 name,
                 root: MemFs::new("abi-sfm").root(),
             });
@@ -3261,7 +3261,7 @@ fn smoke_abi_pathx_statfs_reports_the_superblock_magic() -> TestResult {
 
         // The session-writable overlay NARF puts over a read-only installed
         // root stands in for that filesystem.
-        let lower = alloc::sync::Arc::new(StatfsNamedFs {
+        let lower = narf_lib::tcb_arena::TcbArc::new(StatfsNamedFs {
             name: "btrfs",
             root: MemFs::new("abi-sfm-lower").root(),
         });
@@ -4276,7 +4276,7 @@ fn smoke_abi_pathx_getdents64_does_not_repeat_on_disk_dots() -> TestResult {
             return Err("unshare(CLONE_NEWNS) failed");
         }
         let auth = bootstrap_mount_authority();
-        let fs = alloc::sync::Arc::new(OnDiskDotsFs);
+        let fs = narf_lib::tcb_arena::TcbArc::new(OnDiskDotsFs);
         if crate::handlers::current_mount_arc(&auth, "/abi-gdd-ondisk", fs).is_err() {
             return Err("could not mount the on-disk-dots fixture");
         }

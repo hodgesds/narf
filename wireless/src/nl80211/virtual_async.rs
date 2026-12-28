@@ -10,11 +10,12 @@ use core::{
     future::Future,
     sync::atomic::{AtomicBool, Ordering},
 };
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::{DeferredAuthority, DeferredRequest};
 
 struct Creation {
     authority: RadioControlAuthority,
-    child: IrqSafeSpinLock<Option<(Arc<dyn crate::WirelessNetIface>, core::num::NonZeroU64)>>,
+    child: IrqSafeSpinLock<Option<(TcbArc<dyn crate::WirelessNetIface>, core::num::NonZeroU64)>>,
     published: AtomicBool,
 }
 impl core::fmt::Debug for Creation {
@@ -36,7 +37,7 @@ impl DeferredAuthority for Creation {
                     .is_some_and(|wdev| wdev.current_for(child.as_ref()))
                 && crate::registry::list()
                     .iter()
-                    .any(|actual| Arc::ptr_eq(actual, &child))
+                    .any(|actual| TcbArc::ptr_eq(actual, &child))
         })
     }
     fn delivered(&self) {
@@ -70,7 +71,7 @@ impl DeferredAuthority for Deletion {
     }
 }
 fn bind(
-    iface: &Arc<dyn crate::WirelessNetIface>,
+    iface: &TcbArc<dyn crate::WirelessNetIface>,
     admin: narf_net::AdminHandle,
     namespace: u64,
     slot: &DeferredRequest,
@@ -90,7 +91,7 @@ fn bind(
         .map_err(virtual_interface_errno)
 }
 pub(super) fn create(
-    iface: Arc<dyn crate::WirelessNetIface>,
+    iface: TcbArc<dyn crate::WirelessNetIface>,
     admin: narf_net::AdminHandle,
     namespace: u64,
     name: narf_net::iface::KeptName,
@@ -153,7 +154,7 @@ pub(super) fn create(
     Ok(Vec::new())
 }
 pub(super) fn delete(
-    iface: Arc<dyn crate::WirelessNetIface>,
+    iface: TcbArc<dyn crate::WirelessNetIface>,
     admin: narf_net::AdminHandle,
     namespace: u64,
     slot: Option<&DeferredRequest>,

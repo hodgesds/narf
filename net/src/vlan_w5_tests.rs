@@ -23,6 +23,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::iface;
 use crate::rx_mode::{retry_busy, BusyDriver};
 use crate::vlan::{self, garp, mrp};
+use narf_lib::tcb_arena::TcbArc;
 
 const REAL_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x7b, 0x01];
 
@@ -169,7 +170,7 @@ impl crate::nic::NicControl for RealOps {
 /// -EOPNOTSUPP.
 fn smoke_vlan_ethtool_ops_follow_real_dev() -> TestResult {
     let real = Real::new(0x7b01);
-    iface::set_device_control(&real.name, Arc::new(RealOps));
+    iface::set_device_control(&real.name, TcbArc::new(RealOps));
     let r = (|| {
         let v = add_vlan(&real, "vw5e.7", 7, None).map_err(|_| "newlink")?;
         let r = (|| {

@@ -35,10 +35,11 @@ use narf_filesystem::{
 use super::dir::{clear_entry, find_entry, DirEntry as MxDirEntry};
 use super::inode::{mode, Inode};
 use super::volume::MinixVolume;
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Debug)]
 pub struct MinixNode<B: BlockDevice> {
-    pub volume: Arc<MinixVolume<B>>,
+    pub volume: TcbArc<MinixVolume<B>>,
     pub ino: u32,
     /// The volume's shared cell holding this inode's cached decode
     /// (see `MinixVolume::inode_cell`). Every node minted for the
@@ -58,7 +59,7 @@ pub struct MinixNode<B: BlockDevice> {
 }
 
 impl<B: BlockDevice + 'static> MinixNode<B> {
-    pub fn new(volume: Arc<MinixVolume<B>>, ino: u32) -> Self {
+    pub fn new(volume: TcbArc<MinixVolume<B>>, ino: u32) -> Self {
         let inode = volume.inode_cell(ino);
         Self {
             volume,
@@ -68,7 +69,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         }
     }
 
-    pub fn new_with_inode(volume: Arc<MinixVolume<B>>, ino: u32, decoded: Inode) -> Self {
+    pub fn new_with_inode(volume: TcbArc<MinixVolume<B>>, ino: u32, decoded: Inode) -> Self {
         // The decode seeds the shared cell only if it is empty; a
         // cell another open already filled holds the current state
         // and wins over a decode made moments ago (see
@@ -1234,7 +1235,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
 
     fn dcache_identity(&self) -> (usize, u64, u64) {
         (
-            Arc::as_ptr(&self.volume) as *const () as usize,
+            TcbArc::as_ptr(&self.volume) as *const () as usize,
             0,
             u64::from(self.ino),
         )
@@ -1648,7 +1649,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
     ) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let (volume_id, _, new_parent) = new_dir.dcache_identity();
-            if volume_id != Arc::as_ptr(&self.volume) as *const () as usize {
+            if volume_id != TcbArc::as_ptr(&self.volume) as *const () as usize {
                 return Err(FsError::CrossDevice);
             }
             let new_parent = u32::try_from(new_parent).map_err(|_| FsError::InvalidData)?;
@@ -1674,7 +1675,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
     ) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let (volume_id, _, new_parent) = new_dir.dcache_identity();
-            if volume_id != Arc::as_ptr(&self.volume) as *const () as usize {
+            if volume_id != TcbArc::as_ptr(&self.volume) as *const () as usize {
                 return Err(FsError::CrossDevice);
             }
             let new_parent = u32::try_from(new_parent).map_err(|_| FsError::InvalidData)?;
@@ -1689,7 +1690,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             let source = node
                 .as_any()
                 .and_then(|any| any.downcast_ref::<MinixNode<B>>())
-                .filter(|source| Arc::ptr_eq(&source.volume, &self.volume))
+                .filter(|source| TcbArc::ptr_eq(&source.volume, &self.volume))
                 .ok_or(FsError::CrossDevice)?;
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             self.link_open(source, name).await

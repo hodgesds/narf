@@ -10,6 +10,7 @@ use core::{
     pin::Pin,
     task::{Context, Poll, Waker},
 };
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Operation {
@@ -40,7 +41,7 @@ where
     E: Rebuild<I, M> + 'static,
 {
     pub(crate) fn schedule(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         operation: Operation,
     ) -> Result<impl Future<Output = Result<(), Error>> + Send + 'static, Error> {
         let result = {

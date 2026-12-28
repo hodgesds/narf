@@ -29,6 +29,7 @@ use narf_filesystem::sysfs::{kobject_add_attr, kobject_add_fallible_writable_att
 use narf_filesystem::FsError;
 use narf_init::InitResult;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_power::pci_pm::{EcamSleepIo, PciSleepIo};
 
 /// `PVPANIC_PANICKED`: the kernel is dead.
@@ -131,7 +132,7 @@ fn notify() {
 }
 
 /// `devm_pvpanic_probe`; `node` is the device's directory in sysfs.
-fn bind(register: Register, node: Option<Arc<Kobject>>) -> Arc<Instance> {
+fn bind(register: Register, node: Option<TcbArc<Kobject>>) -> Arc<Instance> {
     let i = Arc::new(Instance::new(register));
     INSTANCES.lock().push(i.clone());
     narf_console::register_panic_notifier(notify);
@@ -141,7 +142,7 @@ fn bind(register: Register, node: Option<Arc<Kobject>>) -> Arc<Instance> {
     i
 }
 
-fn publish(node: &Arc<Kobject>, i: &Arc<Instance>) {
+fn publish(node: &TcbArc<Kobject>, i: &Arc<Instance>) {
     let capability = i.capability;
     kobject_add_attr(node, "capability", move || format!("{capability:x}\n"));
     let (show, store) = (i.clone(), i.clone());
@@ -212,7 +213,7 @@ fn pci_probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
 }
 
 /// Give a bound function's directory its attributes.
-fn pci_publish(node: &Arc<Kobject>, device: BusDevice) {
+fn pci_publish(node: &TcbArc<Kobject>, device: BusDevice) {
     let i = PCI
         .lock()
         .iter()

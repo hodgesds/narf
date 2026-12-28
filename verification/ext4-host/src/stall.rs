@@ -185,7 +185,7 @@ fn write_all(file: &Arc<dyn FileOps>, offset: u64, data: &[u8]) -> Result<(), St
 
 struct Mounted {
     dev: TcbArc<GateDev>,
-    fs: Arc<dyn FsInstance>,
+    fs: TcbArc<dyn FsInstance>,
     dir: Arc<dyn DirOps>,
 }
 
@@ -194,7 +194,7 @@ impl Mounted {
         let image = TcbArc::new(ImageDev::open(image, 512));
         image.set_recording(true);
         let dev = TcbArc::new(GateDev::new(image));
-        let fs = crate::narf::mount(dev.clone())?;
+        let fs = crate::narf::mount(dev.clone() as TcbArc<dyn BlockDeviceSync>)?;
         let dir = run_io("mkdir /stall", fs.root().mkdir("stall"))?;
         Ok(Self { dev, fs, dir })
     }

@@ -175,7 +175,7 @@ pub trait DeviceControl: core::fmt::Debug + Send + Sync {
 
 #[derive(Debug)]
 struct Control {
-    ops: Arc<dyn DeviceControl>,
+    ops: TcbArc<dyn DeviceControl>,
     busy: core::sync::atomic::AtomicBool,
 }
 
@@ -203,7 +203,7 @@ pub type SendFrameCtxFn = fn(u64, crate::Frame, crate::TxMeta) -> Result<(), ()>
 /// shared recycler lock when an interface exposes multiple TX queues.
 #[derive(Debug)]
 struct TxPoolSet {
-    pools: TcbVec<Arc<DmaPool>>,
+    pools: TcbVec<TcbArc<DmaPool>>,
     next: AtomicUsize,
     /// True when the driver has dedicated forwarder cores and wants TCP flows
     /// pinned to one queue. Shared-core drivers keep the cheaper RR policy.
@@ -211,7 +211,7 @@ struct TxPoolSet {
 }
 
 impl TxPoolSet {
-    fn new(pools: Vec<Arc<DmaPool>>, flow_affine: bool) -> Option<Self> {
+    fn new(pools: Vec<TcbArc<DmaPool>>, flow_affine: bool) -> Option<Self> {
         (!pools.is_empty() && pools.len() <= u16::MAX as usize + 1).then_some(Self {
             pools: pools.into_iter().collect(),
             next: AtomicUsize::new(0),
@@ -219,7 +219,7 @@ impl TxPoolSet {
         })
     }
 
-    fn acquire_pool(&self) -> Option<(u16, &Arc<DmaPool>)> {
+    fn acquire_pool(&self) -> Option<(u16, &TcbArc<DmaPool>)> {
         let len = self.pools.len();
         let queue = self.next.fetch_add(1, Ordering::Relaxed) % len;
         self.acquire_pool_on(queue)
@@ -231,7 +231,7 @@ impl TxPoolSet {
         dst: [u8; 4],
         src_port: u16,
         dst_port: u16,
-    ) -> Option<(u16, &Arc<DmaPool>)> {
+    ) -> Option<(u16, &TcbArc<DmaPool>)> {
         if !self.flow_affine {
             return self.acquire_pool();
         }
@@ -239,11 +239,11 @@ impl TxPoolSet {
         self.acquire_pool_on(queue)
     }
 
-    fn acquire_pool_on(&self, queue: usize) -> Option<(u16, &Arc<DmaPool>)> {
+    fn acquire_pool_on(&self, queue: usize) -> Option<(u16, &TcbArc<DmaPool>)> {
         Some((queue as u16, self.pools.get(queue)?))
     }
 
-    fn pool(&self, queue: u16) -> Option<Arc<DmaPool>> {
+    fn pool(&self, queue: u16) -> Option<TcbArc<DmaPool>> {
         self.pools.get(queue as usize).cloned()
     }
 }
@@ -422,7 +422,7 @@ pub struct NetIfaceEntry {
     pub send_frame: Option<SendFrameFn>,
     /// The driver's transmit-queue contract ([`crate::txq::TxBackpressure`]).
     /// `None` ⇒ every transmit uses the plain hooks and a full ring drops.
-    pub tx_backpressure: Option<Arc<dyn crate::txq::TxBackpressure>>,
+    pub tx_backpressure: Option<TcbArc<dyn crate::txq::TxBackpressure>>,
     send_frame_context: Option<(u64, SendFrameCtxFn)>,
     /// Queue-local recycling pools backing zero-copy TX (`Some` iff
     /// `send_frame` is). The stack chooses a pool once in [`tx_acquire`] and
@@ -899,7 +899,7 @@ pub fn enable_zero_copy_tx(name: &str, send_frame: SendFrameFn, buf_len: usize, 
     if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain {
         return;
     }
-    let pool = Arc::new(DmaPool::new(buf_len, DomainId::DRIVER_0, cap));
+    let pool = TcbArc::new(DmaPool::new(buf_len, DomainId::DRIVER_0, cap));
     // Queue setup is the only place this generic pool may allocate. The
     // packet path below uses `try_acquire`, so an empty pool falls back to the
     // driver's regular send path instead of allocating in a hot poll.
@@ -918,7 +918,7 @@ pub fn enable_zero_copy_tx(name: &str, send_frame: SendFrameFn, buf_len: usize, 
 pub fn enable_zero_copy_tx_pool(
     name: &str,
     send_frame: SendFrameFn,
-    pool: Arc<DmaPool>,
+    pool: TcbArc<DmaPool>,
     headroom: usize,
 ) {
     enable_zero_copy_tx_pools(name, send_frame, alloc::vec![pool], headroom);
@@ -932,7 +932,7 @@ pub fn enable_zero_copy_tx_pool(
 pub fn enable_zero_copy_tx_pools(
     name: &str,
     send_frame: SendFrameFn,
-    pools: Vec<Arc<DmaPool>>,
+    pools: Vec<TcbArc<DmaPool>>,
     headroom: usize,
 ) {
     enable_zero_copy_tx_pools_with_affinity(name, send_frame, pools, headroom, false);
@@ -944,7 +944,7 @@ pub fn enable_zero_copy_tx_pools(
 pub fn enable_zero_copy_tx_pools_with_affinity(
     name: &str,
     send_frame: SendFrameFn,
-    pools: Vec<Arc<DmaPool>>,
+    pools: Vec<TcbArc<DmaPool>>,
     headroom: usize,
     flow_affine: bool,
 ) {
@@ -968,7 +968,7 @@ pub fn enable_zero_copy_tx_context(
     name: &str,
     cookie: u64,
     send: SendFrameCtxFn,
-    pools: Vec<Arc<DmaPool>>,
+    pools: Vec<TcbArc<DmaPool>>,
     headroom: usize,
     flow_affine: bool,
 ) {
@@ -3411,7 +3411,7 @@ pub struct NetIfaceSnapshot {
     /// without re-entering the global interface registry lock per packet.
     tx_pools: Option<TcbArc<TxPoolSet>>,
     tx_headroom: usize,
-    tx_backpressure: Option<Arc<dyn crate::txq::TxBackpressure>>,
+    tx_backpressure: Option<TcbArc<dyn crate::txq::TxBackpressure>>,
 }
 
 /// The IPv4 5-tuple a zero-copy transmit picks its queue's pool by
@@ -3432,7 +3432,7 @@ impl NetIfaceSnapshot {
     }
 
     /// The driver's transmit-queue contract, if it implements one.
-    pub fn tx_backpressure(&self) -> Option<&Arc<dyn crate::txq::TxBackpressure>> {
+    pub fn tx_backpressure(&self) -> Option<&TcbArc<dyn crate::txq::TxBackpressure>> {
         self.tx_backpressure.as_ref()
     }
 
@@ -3444,7 +3444,7 @@ impl NetIfaceSnapshot {
         &self,
         driver: &dyn crate::txq::TxBackpressure,
         q: u16,
-    ) -> Option<Arc<crate::txq::TxQueue>> {
+    ) -> Option<TcbArc<crate::txq::TxQueue>> {
         let txq = driver.tx_queue(q)?;
         (txq.is_active() && txq.qdisc_kind() == crate::txq::QdiscKind::Fq).then_some(txq)
     }
@@ -3730,7 +3730,7 @@ impl NetIfaceSnapshot {
     fn tx_acquire_from_pool(
         &self,
         len: usize,
-        (queue, pool): (u16, &Arc<DmaPool>),
+        (queue, pool): (u16, &TcbArc<DmaPool>),
     ) -> Option<crate::Frame> {
         if self.tx_headroom + len > pool.buf_len() {
             return None;
@@ -4093,7 +4093,7 @@ impl NetIfaceSnapshot {
     /// `dev_queue_xmit_nit`).
     fn dev_queue_xmit(
         &self,
-        driver: &Arc<dyn crate::txq::TxBackpressure>,
+        driver: &TcbArc<dyn crate::txq::TxBackpressure>,
         skb: TxSkb<'_>,
         meta: crate::TxMeta,
         info: TxSkbInfo,
@@ -4207,7 +4207,7 @@ impl NetIfaceSnapshot {
     /// answered `NETDEV_TX_BUSY`.
     fn hard_start_xmit(
         &self,
-        driver: &Arc<dyn crate::txq::TxBackpressure>,
+        driver: &TcbArc<dyn crate::txq::TxBackpressure>,
         txq: &crate::txq::TxQueue,
         q: u16,
         skb: TxSkb<'_>,
@@ -4263,7 +4263,7 @@ impl NetIfaceSnapshot {
     #[allow(clippy::too_many_arguments)]
     fn noqueue_xmit(
         &self,
-        driver: &Arc<dyn crate::txq::TxBackpressure>,
+        driver: &TcbArc<dyn crate::txq::TxBackpressure>,
         txq: &crate::txq::TxQueue,
         q: u16,
         skb: TxSkb<'_>,
@@ -4319,7 +4319,7 @@ impl NetIfaceSnapshot {
     /// a refused frame is freed (`NET_XMIT_DROP`, `Err`).
     fn dev_direct_xmit(
         &self,
-        driver: &Arc<dyn crate::txq::TxBackpressure>,
+        driver: &TcbArc<dyn crate::txq::TxBackpressure>,
         skb: TxSkb<'_>,
         meta: crate::TxMeta,
         info: TxSkbInfo,
@@ -4659,7 +4659,7 @@ fn with_dev<R>(net_ns_id: u64, ifindex: u32, f: impl FnOnce(&mut NetIfaceEntry) 
 /// Install a driver's transmit-queue contract after registration. From then
 /// on TCP offers its data through [`crate::txq::TxBackpressure::try_xmit`]
 /// and waits when a queue is stopped instead of losing the segment.
-pub fn set_tx_backpressure(name: &str, driver: Arc<dyn crate::txq::TxBackpressure>) -> bool {
+pub fn set_tx_backpressure(name: &str, driver: TcbArc<dyn crate::txq::TxBackpressure>) -> bool {
     let dev = {
         let mut g = IFACES.lock();
         let Some(e) = g
@@ -4682,7 +4682,7 @@ pub fn set_tx_backpressure(name: &str, driver: Arc<dyn crate::txq::TxBackpressur
 
 /// Install a driver's MTU, MAC and receive-filter control after registration.
 /// Re-registration deliberately clears the old device's control hook.
-pub fn set_device_control(name: &str, ops: Arc<dyn DeviceControl>) -> bool {
+pub fn set_device_control(name: &str, ops: TcbArc<dyn DeviceControl>) -> bool {
     let mut g = IFACES.lock();
     let Some(e) = g
         .as_mut()
@@ -4697,7 +4697,7 @@ pub fn set_device_control(name: &str, ops: Arc<dyn DeviceControl>) -> bool {
     true
 }
 
-pub fn device_control(name: &str) -> Option<Arc<dyn DeviceControl>> {
+pub fn device_control(name: &str) -> Option<TcbArc<dyn DeviceControl>> {
     let g = IFACES.lock();
     g.as_ref()?
         .iter()
@@ -6391,8 +6391,8 @@ mod zc_tx_tests {
         use narf_lib::id::DomainId;
 
         let name = register("zc-queues-selftest", [2, 0, 0, 0, 0, 2], dummy_send);
-        let q0 = Arc::new(DmaPool::new(2048, DomainId::DRIVER_0, 2));
-        let q1 = Arc::new(DmaPool::new(2048, DomainId::DRIVER_0, 2));
+        let q0 = TcbArc::new(DmaPool::new(2048, DomainId::DRIVER_0, 2));
+        let q1 = TcbArc::new(DmaPool::new(2048, DomainId::DRIVER_0, 2));
         if q0.prefill(2) != 2 || q1.prefill(2) != 2 {
             return TestResult::Fail("could not prefill queue-local TX pools");
         }
@@ -6435,8 +6435,8 @@ mod zc_tx_tests {
         use narf_lib::id::DomainId;
 
         let name = register("zc-flow-selftest", [2, 0, 0, 0, 0, 3], dummy_send);
-        let q0 = Arc::new(DmaPool::new(2048, DomainId::DRIVER_0, 2));
-        let q1 = Arc::new(DmaPool::new(2048, DomainId::DRIVER_0, 2));
+        let q0 = TcbArc::new(DmaPool::new(2048, DomainId::DRIVER_0, 2));
+        let q1 = TcbArc::new(DmaPool::new(2048, DomainId::DRIVER_0, 2));
         if q0.prefill(2) != 2 || q1.prefill(2) != 2 {
             return TestResult::Fail("could not prefill flow-affine TX pools");
         }
@@ -6485,8 +6485,8 @@ mod zc_tx_tests {
         use narf_lib::id::DomainId;
 
         let name = register("zc-bound-selftest", [2, 0, 0, 0, 0, 4], dummy_send);
-        let q0 = Arc::new(DmaPool::new(2048, DomainId::DRIVER_0, 1));
-        let q1 = Arc::new(DmaPool::new(2048, DomainId::DRIVER_0, 1));
+        let q0 = TcbArc::new(DmaPool::new(2048, DomainId::DRIVER_0, 1));
+        let q1 = TcbArc::new(DmaPool::new(2048, DomainId::DRIVER_0, 1));
         if q0.prefill(1) != 1 || q1.prefill(1) != 1 {
             return TestResult::Fail("could not prefill bound-queue TX pools");
         }
@@ -6820,7 +6820,7 @@ mod device_control_tests {
     /// set meanwhile stays, and so does a queue length it set itself.
     fn smoke_iface_device_control_commits_its_own_change() -> TestResult {
         let name = register("ctl-test%d", [2, 0, 0, 0, 0, 1], send);
-        set_device_control(&name, Arc::new(MovingAddress(name.clone())));
+        set_device_control(&name, TcbArc::new(MovingAddress(name.clone())));
         let index = ifindex_of(&name).unwrap_or(0);
         let set = dev_set_promiscuity(0, index, 1);
         let len = change_tx_queue_len(&name, 77);

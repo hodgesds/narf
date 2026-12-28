@@ -20,6 +20,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use narf_filesystem::{FileOps, FsFuture, Mode, Stat};
+use narf_lib::tcb_arena::TcbArc;
 
 /// `_IOWR('d'=0x64, 0x2e, struct drm_prime_handle)` — 12-byte payload.
 const DRM_IOCTL_PRIME_FD_TO_HANDLE: u64 = 0xC00C_642E;
@@ -80,8 +81,8 @@ struct FakeDeviceFence {
 }
 
 impl FakeDeviceFence {
-    fn new(context: u64) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(context: u64) -> TcbArc<Self> {
+        TcbArc::new(Self {
             signalled: AtomicBool::new(false),
             waits: AtomicU32::new(0),
             context,
@@ -111,7 +112,7 @@ impl narf_filesystem::DrmFence for FakeDeviceFence {
 /// Render-node double that hands the syscall layer one exact asynchronous
 /// device fence after each successful EXECBUFFER.
 struct FakeFencedRenderNode {
-    fence: Arc<FakeDeviceFence>,
+    fence: TcbArc<FakeDeviceFence>,
 }
 
 impl FileOps for FakeFencedRenderNode {
@@ -141,7 +142,7 @@ impl FileOps for FakeFencedRenderNode {
             Err(narf_filesystem::FsError::Unsupported)
         }
     }
-    fn drm_execbuf_fence(&self) -> Option<Arc<dyn narf_filesystem::DrmFence>> {
+    fn drm_execbuf_fence(&self) -> Option<TcbArc<dyn narf_filesystem::DrmFence>> {
         Some(self.fence.clone())
     }
     fn drm_execbuf_context(&self, ring_idx: u32) -> Option<u64> {

@@ -18,6 +18,7 @@ use core::sync::atomic::AtomicU32;
 use narf_capabilities::{Cap, Read};
 use narf_firmware::FirmwareBlob;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 use narf_wifi_fixtures::udp_ipv4;
 use narf_wireless::reg::{self, RegFlags, RegRule, RegulatoryDomain};
 type TestDevice = Device<Arc<Model>, ChannelEnvironment>;
@@ -166,7 +167,7 @@ impl Owner {
         radio.start()?;
         model.inject(&peer.lock().beacon(), 0)?;
         radio.poll()?;
-        let device = Arc::new(Device::new(
+        let device = TcbArc::new(Device::new(
             narf_net::iface::reserve_name("ar9-channel%d"),
             Arc::new(Mutex::new(radio)),
         )?);
