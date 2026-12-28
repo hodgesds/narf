@@ -1570,6 +1570,23 @@ window, `RTAX_QUICKACK` has every segment acknowledged, a locked `RTAX_RTO_MIN` 
 shortest timeout, and `RTAX_CC_ALGO` is the congestion control, which a socket may
 change unless it is locked (`EPERM`).
 
+**What is known of a path.** `tcp::metrics` keeps, by namespace, source and
+destination, what the last connections between two addresses found out
+(`tcp_metrics_hash`): the round trip and its variation, the congestion window, its
+threshold and the reordering. A connection says so when it goes to TIME-WAIT or
+closes from LAST-ACK (`tcp_update_metrics`), and only one that was open has a say. The
+next connection takes the threshold and the reordering, and its first timeout from the
+round trip if that is longer than the one of its handshake (`tcp_init_metrics`). The
+values begin with those of the route; one that the route locks stays, and a locked
+`RTAX_CWND` is the most that the window may be. The table has 16384 chains (8192 on
+a machine with less than 512 MiB) of six entries at most, of which the oldest goes for
+a new one, and an entry holds for an hour. With `net.ipv4.tcp_no_metrics_save` a
+connection neither adds nor changes one, and with `tcp_no_ssthresh_metrics_save`, which
+is on, none keeps or takes a threshold. The generic netlink family `tcp_metrics` (id
+0x1C, resolved by name) shows the entries of the caller's namespace (`GET`, also as a
+dump) to anyone, and deletes those about one address or all of them (`DEL`) for a
+caller with CAP_NET_ADMIN in the initial user namespace.
+
 **Routes with several next hops.** RTA_MULTIPATH gives a route next hops, each
 with a device or a gateway that is checked as that of a route with one, its own
 RTNH_F_ONLINK and a weight of 1 to 256. An IPv4 one is one route (`route::Hop`):
@@ -1953,7 +1970,7 @@ when the generation moved between passes; a dumpit error ends the dump in
 that advertises `GENL_CMD_CAP_DUMP` needs a dumpit (`EOPNOTSUPP` without one); the
 request callback only gets do-requests. `answer(request, options, context,
 endpoint)` is the `Answer` to one request. All families here (MACsec, WireGuard,
-ethtool, netdev, `nlctrl`) and nl80211 list this way.
+ethtool, netdev, `tcp_metrics`, `nlctrl`) and nl80211 list this way.
 Generic control errors honor `NETLINK_CAP_ACK` and `NETLINK_EXT_ACK` with the
 same capped echo and diagnostic-TLV rules as rtnetlink.
 
@@ -2642,7 +2659,8 @@ accept queue are each full with more entries than its `listen(2)` backlog, which
 a later `listen(2)` changes (`set_backlog`). A SYN that finds the SYN queue full
 is answered with a SYN cookie (below), one that finds the accept queue full is
 dropped. Without SYN cookies the last quarter of `net.ipv4.tcp_max_syn_backlog`
-is not given out either (`tcp_conn_request`). A handshake that completes while
+is only for peers a connection was open to in the last hour (`tcp_conn_request`,
+`tcp_peer_is_proven`). A handshake that completes while
 the accept queue is full leaves the child SYN-RECEIVED for the peer's next ACK,
 or resets it with `net.ipv4.tcp_abort_on_overflow`; a `TCP_DEFER_ACCEPT` child
 whose data finds the queue full is reset and reaped. Under `TCP_DEFER_ACCEPT` a

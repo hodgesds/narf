@@ -80,6 +80,7 @@ fn smoke_abi_tcp_sysctl_ranges() -> TestResult {
         ("ipv4/tcp_mtu_probing", U8),
         ("ipv4/tcp_moderate_rcvbuf", U8),
         ("ipv4/tcp_no_metrics_save", U8),
+        ("ipv4/tcp_no_ssthresh_metrics_save", (0, 1)),
         ("ipv4/tcp_early_retrans", (0, 4)),
         ("ipv4/tcp_syn_retries", (1, 127)),
         ("ipv4/tcp_syn_linear_timeouts", (0, 127)),

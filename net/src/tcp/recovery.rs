@@ -51,7 +51,7 @@ pub(crate) const RESOURCE_PROBE_INTERVAL_NS: u64 = 500_000_000;
 /// `TCP_THIN_LINEAR_RETRIES`.
 const THIN_LINEAR_RETRIES: u32 = 6;
 /// `TCP_INFINITE_SSTHRESH`.
-const INFINITE_SSTHRESH: u32 = u32::MAX;
+pub(super) const INFINITE_SSTHRESH: u32 = u32::MAX;
 
 /// `enum tcp_ca_state`, as `tcpi_ca_state` reports it.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -2220,7 +2220,6 @@ pub(crate) fn syn_acked(t: &mut Tcb, tsecr: Option<u32>) {
     }
     t.loss.marked = false;
     clear_xmit_timer(t);
-    t.rtt.syn_fallback();
     // `tcp_try_undo_spurious_syn`: the timeout was for nothing if the peer
     // echoes our first SYN or SYN-ACK.
     let first = t.syn_tsval.map(|(first, _)| first);
@@ -2235,6 +2234,8 @@ pub(crate) fn syn_acked(t: &mut Tcb, tsecr: Option<u32>) {
     // "ssthresh may have been reduced unnecessarily during. 3WHS. Restore it
     // back to its initial default."
     t.cong.ssthresh = INFINITE_SSTHRESH;
+    super::metrics::init(t);
+    let segs = segs.min(t.cong.cwnd_clamp);
     t.cong.cwnd = t.cong.mss.min(path_mss(t)).saturating_mul(segs);
     t.rto_count = 0;
     t.loss.total_rto = 0;

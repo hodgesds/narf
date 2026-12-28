@@ -76,6 +76,7 @@ use super::congestion::{
     CcError, CcState, CongestionControl, Cubic, Reno,
 };
 use super::dst;
+use super::metrics;
 use super::options::{
     encode_data_options, encode_syn_options, OptionsState, ParsedOptions, SynOptionPolicy, MIN_MSS,
 };
@@ -2299,13 +2300,17 @@ enum SynAdmission {
 /// half-open children than the `listen(2)` backlog, or with
 /// `net.ipv4.tcp_syncookies` = 2, the answer is a cookie; with
 /// `tcp_syncookies` = 0 there is none, and the last quarter of
-/// `net.ipv4.tcp_max_syn_backlog` is not given out either (Linux keeps it
-/// for peers it has metrics of, and NARF keeps none). A SYN that `reopens` a
+/// `net.ipv4.tcp_max_syn_backlog` is for peers that are `proven`: those a
+/// connection was open to in the last hour. A SYN that `reopens` a
 /// TIME-WAIT connection comes from a real peer and is not limited by the SYN
 /// queue. A listener that is stopping, or whose accept queue is full, takes
 /// nothing. The check and the charge are one critical section, so concurrent
 /// SYNs cannot over-admit.
-fn admit_syn(listen_arc: &Arc<IrqSafeSpinLock<Tcb>>, reopens: bool) -> SynAdmission {
+fn admit_syn(
+    listen_arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    reopens: bool,
+    proven: &dyn Fn() -> bool,
+) -> SynAdmission {
     let mut l = listen_arc.lock();
     let syncookies = l.ctl.syncookies.unsigned();
     let max_syn_backlog = i64::from(l.ctl.max_syn_backlog.int());
@@ -2341,7 +2346,7 @@ fn admit_syn(listen_arc: &Arc<IrqSafeSpinLock<Tcb>>, reopens: bool) -> SynAdmiss
         }
         mib::count(&l, Mib::SyncookiesSent, 1);
         SynAdmission::Cookie
-    } else if !reopens && syncookies == 0 && free < max_syn_backlog >> 2 {
+    } else if !reopens && syncookies == 0 && free < max_syn_backlog >> 2 && !proven() {
         SynAdmission::Drop
     } else {
         l.syn_queue_len += 1;
@@ -2917,6 +2922,7 @@ pub fn release(id: u32) {
 #[doc(hidden)]
 pub fn __reset_for_test() {
     port_users::clear();
+    metrics::__reset_for_test();
     if let Some(m) = TOMBSTONES.lock().as_mut() {
         m.clear();
     }
@@ -7814,7 +7820,10 @@ fn answer_syn4(
     if crate::ip_local::is_broadcast_or_multicast_on(&egress.dev.name, dst) {
         return listen_drop(listen_arc);
     }
-    let admission = admit_syn(listen_arc, listener.tw_isn.is_some());
+    let way = &listener.way;
+    let (here, peer) = ((dst, hdr.dst_port).into(), (src, hdr.src_port).into());
+    let proven = || metrics::peer_is_proven(way.net_ns_id, way.by, way.oif, here, peer);
+    let admission = admit_syn(listen_arc, listener.tw_isn.is_some(), &proven);
     if admission == SynAdmission::Drop {
         return;
     }
@@ -7975,7 +7984,10 @@ fn answer_syn6(
     let Some(mac) = nexthop_mac6(listener, src, dst, hdr) else {
         return listen_drop(listen_arc);
     };
-    let admission = admit_syn(listen_arc, listener.tw_isn.is_some());
+    let way = &listener.way;
+    let (here, peer) = ((dst, hdr.dst_port).into(), (src, hdr.src_port).into());
+    let proven = || metrics::peer_is_proven(way.net_ns_id, way.by, way.oif6(&src), here, peer);
+    let admission = admit_syn(listen_arc, listener.tw_isn.is_some(), &proven);
     if admission == SynAdmission::Drop {
         return;
     }
@@ -9168,6 +9180,7 @@ fn handle_in_last_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, parsed: 
         let id = arc.lock().id;
         {
             let mut t = arc.lock();
+            metrics::update(&t);
             t.state = TcpState::Closed;
             t.drop_cause = Some(DropCause::Graceful);
         }
@@ -9389,6 +9402,7 @@ fn handle_ack(
         };
         let tcb: &mut Tcb = &mut t;
         tcb.cc.on_ack_sample(&mut tcb.cong, sample);
+        tcb.cong.clamp();
     }
     // `tcp_check_space` → `tcp_new_space`: a writer that ran out of
     // buffer gets room for twice the congestion window
@@ -10435,7 +10449,7 @@ mod syn_queue_tests {
         let Some(arc) = lookup_tcb(a) else {
             return TestResult::Fail("setup: no listener");
         };
-        kt_assert_eq!(admit_syn(&arc, false), SynAdmission::Cookie);
+        kt_assert_eq!(admit_syn(&arc, false, &|| false), SynAdmission::Cookie);
         let sent = |id| __with_tcb(id, |t| t.synq_overflow_ns != 0);
         kt_assert_eq!(
             [a, b, other].map(sent),

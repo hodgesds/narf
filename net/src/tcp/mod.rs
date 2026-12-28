@@ -16,6 +16,8 @@
 //! - [`options`] — TCP option parsing/emit (MSS, WS, TS, SACK).
 //! - [`dst`] — what a connection takes from the metrics of its route.
 //! - [`mem`] — what the buffers of a connection may take.
+//! - `metrics` — what connections found out about the path, for the next ones.
+//! - [`metrics_genl`] — `ip tcp_metrics`.
 //! - [`port_users`] — the connections that have each local port.
 //! - [`socket_buf`] — send queue + receive reassembly buffer.
 //! - [`mib`] — the `TcpExt` counters of `/proc/net/netstat`.
@@ -33,6 +35,8 @@ pub mod congestion;
 pub mod core;
 pub mod dst;
 pub mod mem;
+pub(crate) mod metrics;
+pub mod metrics_genl;
 pub mod mib;
 pub mod options;
 pub mod port_users;

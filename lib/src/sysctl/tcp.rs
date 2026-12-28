@@ -255,6 +255,9 @@ tunables! {
     /// `tcp_no_metrics_save`: not 0, what a connection found out about the path to its
     /// peer is not kept for the next one.
     no_metrics_save = 0;
+    /// `tcp_no_ssthresh_metrics_save`: not 0, that goes for its slow start threshold in
+    /// any case.
+    no_ssthresh_metrics_save = 1;
     /// `tcp_notsent_lowat`: a socket is writable while less than this is unsent,
     /// unless `TCP_NOTSENT_LOWAT` says another number.
     notsent_lowat = u32::MAX as i64;

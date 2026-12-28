@@ -155,6 +155,7 @@ pub(crate) fn install() {
         "ipv4/tcp_mtu_probing", mtu_probing, 0, U8_MAX;
         "ipv4/tcp_moderate_rcvbuf", moderate_rcvbuf, 0, U8_MAX;
         "ipv4/tcp_no_metrics_save", no_metrics_save, 0, U8_MAX;
+        "ipv4/tcp_no_ssthresh_metrics_save", no_ssthresh_metrics_save, 0, 1;
         "ipv4/tcp_early_retrans", early_retrans, 0, 4;
         // `MAX_TCP_SYNCNT`.
         "ipv4/tcp_syn_retries", syn_retries, 1, 127;

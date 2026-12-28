@@ -13,6 +13,7 @@ use narf_lib::sysctl::tcp::Namespace;
 use narf_scheduler::narf_time;
 
 use super::core::{Tcb, TIME_WAIT_NS};
+use super::metrics;
 use super::mib::{self, Mib};
 
 /// A connection's place among those that its namespace keeps
@@ -45,6 +46,7 @@ pub(super) fn begin(t: &mut Tcb, ns: u64) {
     /// `4 * HZ`.
     const SHORT_NS: u64 = 4_000_000_000;
     if t.tw_place.is_none() {
+        metrics::update(t);
         t.tw_place = Place::take(&t.ctl);
         let counter = match &t.tw_place {
             None => Mib::TimeWaitOverflow,

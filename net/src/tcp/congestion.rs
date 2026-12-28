@@ -145,6 +145,8 @@ impl From<CapError> for CcError {
 pub struct CcState {
     /// Sender-side congestion window in bytes.
     pub cwnd: u32,
+    /// `snd_cwnd_clamp`: the most that it may be, in segments.
+    pub cwnd_clamp: u32,
     /// Slow-start threshold in bytes.
     pub ssthresh: u32,
     /// Accumulated bytes ack'd since the last cwnd bump (for the
@@ -263,6 +265,7 @@ impl CcState {
         let mss = mss.max(536); // RFC 9293 §3.7.1 floor
         Self {
             cwnd: mss.saturating_mul(10),
+            cwnd_clamp: u32::MAX,
             ssthresh: u32::MAX,
             bytes_acked_in_window: 0,
             mss,
@@ -275,6 +278,11 @@ impl CcState {
             cycles_per_ms: 1_000_000,
             bbr: BbrState::default(),
         }
+    }
+
+    /// Keep the window at `snd_cwnd_clamp` at most.
+    pub fn clamp(&mut self) {
+        self.cwnd = self.cwnd.min(self.cwnd_clamp.saturating_mul(self.mss));
     }
 
     /// Fresh BBR model, on (re)selecting BBR mid-connection: Linux

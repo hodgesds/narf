@@ -7,10 +7,12 @@
 
 //! What a connection takes from the metrics of its route (`__sk_dst_get(sk)`).
 
+use core::net::{IpAddr, SocketAddr};
+
 use crate::iface;
 use crate::pkt::IP_PROTO_TCP;
 use crate::route::metrics::{Metric, Metrics};
-use crate::route::{Flow4, SocketFlow};
+use crate::route::{Flow4, RouteBy, SocketFlow};
 
 use super::core::{lookup_tcb, Tcb};
 use super::tunables;
@@ -18,39 +20,63 @@ use super::tunables;
 /// `TCP_INIT_CWND`.
 const INIT_CWND: u32 = 10;
 
-/// The metrics of the route that the segments of `t` take.
+/// The metrics of the route that the segments from `here` to `peer` take, out of the
+/// device `oif` alone if that is not 0.
 #[inline(never)]
-fn of_route(t: &Tcb) -> Metrics {
-    let bound = match t.oif {
+pub(super) fn between(
+    net_ns_id: u64,
+    by: RouteBy,
+    oif: u32,
+    here: SocketAddr,
+    peer: SocketAddr,
+) -> Metrics {
+    let bound = match oif {
         0 => None,
-        oif => iface::by_index_in(t.net_ns_id, oif),
+        oif => iface::by_index_in(net_ns_id, oif),
     };
     let oif = bound.as_ref().map(|dev| dev.name.as_str());
-    if t.is_ipv6 {
-        let flow = crate::ipv6::route::Flow6 {
-            by: t.route_by,
-            src: t.route_src6,
-            proto: IP_PROTO_TCP,
-            sport: t.local_port,
-            dport: t.remote_port,
-            ..Default::default()
-        };
-        return crate::ipv6::route::metrics_in(t.net_ns_id, &t.remote_addr6, oif, &flow);
+    let (sport, dport) = (here.port(), peer.port());
+    match (here.ip(), peer.ip()) {
+        (IpAddr::V4(source), IpAddr::V4(destination)) => {
+            let sent = SocketFlow {
+                by,
+                src: source.octets(),
+                proto: IP_PROTO_TCP,
+                sport,
+                dport,
+            };
+            let flow = Flow4 {
+                oif,
+                ..Flow4::sent(net_ns_id, destination.octets(), &sent)
+            };
+            let route = crate::route::lookup_raw(&flow);
+            route.map(|alias| alias.metrics.get()).unwrap_or_default()
+        }
+        (IpAddr::V6(source), IpAddr::V6(destination)) => {
+            let flow = crate::ipv6::route::Flow6 {
+                by,
+                src: source.octets(),
+                proto: IP_PROTO_TCP,
+                sport,
+                dport,
+                ..Default::default()
+            };
+            crate::ipv6::route::metrics_in(net_ns_id, &destination.octets(), oif, &flow)
+        }
+        _ => Metrics::default(),
     }
-    let sent = SocketFlow {
-        by: t.route_by,
-        src: t.local_addr,
-        proto: IP_PROTO_TCP,
-        sport: t.local_port,
-        dport: t.remote_port,
+}
+
+/// The metrics of the route that the segments of `t` take.
+fn of_route(t: &Tcb) -> Metrics {
+    let (here, peer): (IpAddr, IpAddr) = if t.is_ipv6 {
+        (t.route_src6.into(), t.remote_addr6.into())
+    } else {
+        (t.local_addr.into(), t.remote_addr.into())
     };
-    let flow = Flow4 {
-        oif,
-        ..Flow4::sent(t.net_ns_id, t.remote_addr, &sent)
-    };
-    crate::route::lookup_raw(&flow)
-        .map(|alias| alias.metrics.get())
-        .unwrap_or_default()
+    let here = SocketAddr::new(here, t.local_port);
+    let peer = SocketAddr::new(peer, t.remote_port);
+    between(t.net_ns_id, t.route_by, t.oif, here, peer)
 }
 
 /// The headers of a segment without options.
