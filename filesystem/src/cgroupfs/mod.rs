@@ -3552,8 +3552,13 @@ impl DirOps for CgroupDir {
                 out.push((f.to_string(), FileType::File));
             }
         }
-        for name in self.cg.children.lock().keys() {
-            out.push((String::from(name.as_str()), FileType::Dir));
+        let children = crate::tcb_map::list_locked(
+            &self.cg.children,
+            |children| children.len(),
+            |children, names| names.extend(children.keys().map(|n| String::from(n.as_str()))),
+        );
+        for name in children.unwrap_or_default() {
+            out.push((name, FileType::Dir));
         }
         out.into_iter().skip(cursor).take(max).collect()
     }

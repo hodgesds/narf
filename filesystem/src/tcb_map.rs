@@ -25,11 +25,15 @@
 //! `TcbString` plus the `Ord`/`Eq`/`Borrow<str>` surface a map
 //! key needs, over the same arena bytes.
 
+use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::cmp::Ordering;
 use core::fmt;
 
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
+
+use crate::FsError;
 
 /// Arena-backed string with the ordering/borrow surface of
 /// `String`, for registry names and map keys.
@@ -184,6 +188,32 @@ impl core::hash::Hash for ArenaString {
     }
 }
 
+/// List what `lock` guards. The buffer, whose size a program decides with how
+/// many names it makes, is allocated without the lock: under it an allocation
+/// may not wait for memory, and one of many pages often fails. `most` says how
+/// many items `fill` adds at the most.
+pub(crate) fn list_locked<M, T>(
+    lock: &IrqSafeSpinLock<M>,
+    most: impl Fn(&M) -> usize,
+    fill: impl Fn(&M, &mut Vec<T>),
+) -> Result<Vec<T>, FsError> {
+    let mut room = 0;
+    loop {
+        let mut out = Vec::new();
+        out.try_reserve_exact(room)
+            .map_err(|_| FsError::OutOfMemory)?;
+        let guard = lock.lock();
+        let listed: &M = &guard;
+        let most = most(listed);
+        if most <= out.capacity() {
+            fill(listed, &mut out);
+            drop(guard);
+            return Ok(out);
+        }
+        room = most;
+    }
+}
+
 /// Sorted arena map: the `BTreeMap` surface the filesystem
 /// registries/caches use, over one arena buffer.
 pub struct TcbMap<K, V> {
@@ -199,6 +229,13 @@ impl<K, V> TcbMap<K, V> {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Room for `additional` more keys, or an error where there is no memory
+    /// for them (`Vec::try_reserve`). The buffer is one piece, so for a map
+    /// that a program can fill this comes before [`Self::insert`].
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), ()> {
+        self.entries.try_reserve(additional)
     }
 
     pub fn is_empty(&self) -> bool {

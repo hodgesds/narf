@@ -32,7 +32,7 @@ use core::any::Any;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
-use crate::tcb_map::{ArenaString, TcbMap};
+use crate::tcb_map::{list_locked, ArenaString, TcbMap};
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard, OnceLock};
 use narf_lib::tcb_arena::{TcbBox, TcbVec};
@@ -3549,15 +3549,18 @@ impl DirMap {
     }
 
     /// `may_create`'s `IS_DEADDIR`, then [`Self::has_room_for`]: whether `name`
-    /// can be linked.
-    fn check_room(&self, name: &str) -> Result<(), FsError> {
+    /// can be linked. Where it can, there is memory for it in the maps too.
+    fn make_room(&mut self, name: &str) -> Result<(), FsError> {
         if self.dead {
             return Err(FsError::NotFound);
         }
         if !self.has_room_for(name) {
             return Err(FsError::NoSpace);
         }
-        Ok(())
+        self.by_name
+            .try_reserve(1)
+            .and_then(|()| self.by_offset.try_reserve(1))
+            .map_err(|()| FsError::OutOfMemory)
     }
 
     /// `vfs_rmdir`: a directory without names is dead from here on.
@@ -3572,7 +3575,7 @@ impl DirMap {
     /// `mtree_alloc_cyclic` over `DIR_OFFSET_MIN..=DIR_OFFSET_MAX` from
     /// `next_offset`.
     fn alloc_offset(&mut self) -> Result<u64, FsError> {
-        self.check_room("")?;
+        self.make_room("")?;
         let mut offset = self.next_offset.clamp(DIR_OFFSET_MIN, DIR_OFFSET_MAX);
         // At least one offset is free, so this ends within one lap.
         while self.by_offset.contains_key(&offset) {
@@ -3592,7 +3595,7 @@ impl DirMap {
 
     /// Link `entry` under `name`, returning the entry it replaces. A name
     /// already linked keeps its offset; a new one takes the next free offset
-    /// ([`Self::check_room`] answers ahead of time whether there is one).
+    /// ([`Self::make_room`] answers ahead of time whether there is one).
     fn insert(&mut self, name: String, entry: Entry) -> Result<Option<Entry>, FsError> {
         if let Some(slot) = self.by_name.get_mut(name.as_str()) {
             return Ok(Some(core::mem::replace(&mut slot.entry, entry)));
@@ -3639,9 +3642,9 @@ impl DirMap {
     /// `DIR_OFFSET_EOD`. New names take higher offsets, so a listing never
     /// meets an entry created after it started (until the offsets wrap).
     /// Each entry's `next` is the offset of the one after it, or `EOD`.
-    fn readdir(&self, pos: u64, max: usize) -> Vec<crate::ReaddirEntry> {
+    fn readdir(&self, pos: u64, max: usize, out: &mut Vec<crate::ReaddirEntry>) {
         if pos >= DIR_OFFSET_EOD {
-            return Vec::new();
+            return;
         }
         let start = if pos <= crate::DIR_POS_FIRST {
             DIR_OFFSET_MAX
@@ -3654,7 +3657,6 @@ impl DirMap {
             .iter()
             .rev()
             .peekable();
-        let mut out = Vec::new();
         while out.len() < max {
             let Some((_, name)) = walk.next() else {
                 break;
@@ -3669,7 +3671,6 @@ impl DirMap {
                 next,
             });
         }
-        out
     }
 }
 
@@ -3807,6 +3808,23 @@ impl MemDir {
     fn take_names(&self) -> TcbMap<ArenaString, DirSlot> {
         let entries = core::mem::replace(&mut *self.entries.lock(), DirMap::new());
         entries.by_name
+    }
+
+    /// Up to `max` names from the `cursor`-th on.
+    fn list(&self, cursor: usize, max: usize) -> Result<Vec<(String, FileType)>, FsError> {
+        list_locked(
+            &self.entries,
+            |entries| entries.len().saturating_sub(cursor).min(max),
+            |entries, out| {
+                out.extend(
+                    entries
+                        .iter()
+                        .skip(cursor)
+                        .take(max)
+                        .map(|(name, entry)| (String::from(name.as_str()), entry_file_type(entry))),
+                );
+            },
+        )
     }
 
     /// Re-read whether this directory now holds the ACL of kind `ty`, so
@@ -4046,7 +4064,7 @@ impl MemDir {
             }
             // `shmem_rename2`'s `simple_offset_add(new_dentry)`: a new name
             // needs an offset before anything moves.
-            entries.check_room(new_name)?;
+            entries.make_room(new_name)?;
             let source = entries.remove(old_name).ok_or(FsError::NotFound)?;
             // A replaced destination loses its name — for a file that is a
             // link count going down (and possibly to zero), for a directory
@@ -4118,7 +4136,7 @@ impl MemDir {
             }
             Self::validate_replacement(source, target)?;
         }
-        destination_entries.check_room(new_name)?;
+        destination_entries.make_room(new_name)?;
         let source = source_entries.remove(old_name).ok_or(FsError::NotFound)?;
         let source_is_dir = Self::entry_is_dir(&source);
         Self::adjust_entry_nlink(&source, 0);
@@ -4154,7 +4172,7 @@ impl MemDir {
             return Err(FsError::Busy);
         }
         let linked = Self::clone_linkable(source.get(old_name).ok_or(FsError::NotFound)?)?;
-        target.check_room(new_name)?;
+        target.make_room(new_name)?;
         Self::adjust_entry_nlink(&linked, 1);
         target.insert(new_name.to_string(), linked)?;
         drop(locked);
@@ -4233,12 +4251,7 @@ impl DirOps for MemDir {
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
-        let g = self.entries.lock();
-        g.iter()
-            .skip(cursor)
-            .take(max)
-            .map(|(name, entry)| (String::from(name.as_str()), entry_file_type(entry)))
-            .collect()
+        self.list(cursor, max).unwrap_or_default()
     }
 
     fn enumerate_async<'a>(
@@ -4246,12 +4259,18 @@ impl DirOps for MemDir {
         cursor: usize,
         max: usize,
     ) -> FsFuture<'a, Vec<(String, FileType)>> {
-        Box::pin(async move { Ok(self.enumerate(cursor, max)) })
+        Box::pin(async move { self.list(cursor, max) })
     }
 
     /// `offset_readdir` over this directory's [`DirMap`] offsets.
     fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<crate::ReaddirEntry>> {
-        Box::pin(async move { Ok(self.entries.lock().readdir(pos, max)) })
+        Box::pin(async move {
+            list_locked(
+                &self.entries,
+                |entries| entries.len().min(max),
+                |entries, out| entries.readdir(pos, max, out),
+            )
+        })
     }
 
     fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
@@ -4671,7 +4690,7 @@ impl DirOps for MemDir {
             // AT_SYMLINK_FOLLOW). Directories can't be hard-linked
             // (Linux: EPERM).
             let aliased = Self::clone_linkable(g.get(old_name).ok_or(FsError::NotFound)?)?;
-            g.check_room(new_name)?;
+            g.make_room(new_name)?;
             Self::adjust_entry_nlink(&aliased, 1);
             g.insert(new_name.to_string(), aliased)?;
             drop(g);
@@ -4761,7 +4780,7 @@ impl DirOps for MemDir {
             // the bytes already written through the fd are visible under
             // the name the instant it appears.
             let entry = Entry::Node(Arc::clone(&node));
-            g.check_room(name)?;
+            g.make_room(name)?;
             // `linkat(AT_EMPTY_PATH)` on an O_TMPFILE fd is what gives the
             // inode its first name: Linux's `shmem_tmpfile` leaves
             // `i_nlink == 0` and `vfs_link` -> `inc_nlink` raises it here.

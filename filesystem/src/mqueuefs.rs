@@ -10,7 +10,7 @@
 //! queue descriptions retain the queue after unlink, and [`MqueueFs`] exposes
 //! the same live names and queue-status files through the VFS.
 
-use crate::tcb_map::{ArenaString, TcbMap};
+use crate::tcb_map::{list_locked, ArenaString, TcbMap};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -783,16 +783,21 @@ impl DirOps for MqueueDir {
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
-        with_registry(|registry| {
-            registry
-                .names
-                .keys()
-                .filter(|(namespace, _)| *namespace == self.namespace)
-                .skip(cursor)
-                .take(max)
-                .map(|(_, name)| (String::from(name.as_str()), FileType::File))
-                .collect()
-        })
+        list_locked(
+            &REGISTRY,
+            |registry| registry.as_ref().map_or(0, |r| r.names.len()),
+            |registry, out| {
+                let names = registry.iter().flat_map(|r| r.names.keys());
+                out.extend(
+                    names
+                        .filter(|(namespace, _)| *namespace == self.namespace)
+                        .skip(cursor)
+                        .take(max)
+                        .map(|(_, name)| (String::from(name.as_str()), FileType::File)),
+                );
+            },
+        )
+        .unwrap_or_default()
     }
 
     fn dir_mode(&self) -> u16 {

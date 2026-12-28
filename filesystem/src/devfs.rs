@@ -2114,18 +2114,21 @@ fn dynamic_lookup_dir(nodes: &IrqSafeSpinLock<DynamicMap>, name: &str) -> Option
 }
 
 pub(crate) fn dynamic_enumerate(nodes: &IrqSafeSpinLock<DynamicMap>) -> Vec<(String, FileType)> {
-    nodes
-        .lock()
-        .iter()
-        .map(|(name, node)| {
-            let file_type = match node {
-                DynamicNode::Node(node) => node.metadata.lock().file_type,
-                DynamicNode::Symlink { .. } => FileType::Symlink,
-                DynamicNode::Directory(_) => FileType::Dir,
-            };
-            (String::from(name.as_str()), file_type)
-        })
-        .collect()
+    crate::tcb_map::list_locked(
+        nodes,
+        |nodes| nodes.len(),
+        |nodes, out| {
+            out.extend(nodes.iter().map(|(name, node)| {
+                let file_type = match node {
+                    DynamicNode::Node(node) => node.metadata.lock().file_type,
+                    DynamicNode::Symlink { .. } => FileType::Symlink,
+                    DynamicNode::Directory(_) => FileType::Dir,
+                };
+                (String::from(name.as_str()), file_type)
+            }));
+        },
+    )
+    .unwrap_or_default()
 }
 
 pub(crate) fn dynamic_symlink(
