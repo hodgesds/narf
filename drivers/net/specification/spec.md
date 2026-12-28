@@ -1037,7 +1037,9 @@ polling, transmits and ethtool out until the device is back. A driver that
 answers `Nic::wake_on_lan` gets the two ethtool operations and the wake flag of
 its function (`module_wake.rs`). `atheros.ko`, `forcedeth.ko`, `i40e.ko`,
 `igb.ko`, `mlx4_en.ko`, `mlx5_core.ko`, `rtl8139.ko`, `tg3.ko` and `vmxnet3.ko`
-do it.
+do it. A driver with a datapath of its own, `ixgbe.ko`, registers the
+callback itself (`module_sleep.rs`): it lets no new pass start, asks to be
+called again while one runs, and holds them all for the time of the call.
 
 ### 3.4 Receive mode (`ndo_set_rx_mode`)
 
@@ -1340,7 +1342,9 @@ ids (`BUILTIN_ONLY_DEV_IDS`) and leaves the 82599/X540 ids to the module.
 The two sets partition the built-in match table; the
 `smoke_ixgbe_link_mac_family_table` kernel test checks that no id is in both and
 none is in neither. The x86_64 release kernel selects the feature and
-`packaging/release-modules.toml` autoloads `ixgbe.ko`.
+`packaging/release-modules.toml` autoloads `ixgbe.ko`. The module sleeps with
+`ixgbe/pm.rs` and `ixgbe/wol.rs` of the built-in driver, resets the MAC on
+resume and runs the program of its probe again with empty rings.
 
 ### Wired module bring-up (atl1c)
 

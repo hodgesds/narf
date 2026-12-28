@@ -364,6 +364,7 @@ pub fn is_x540_or_newer(device_id: u16) -> bool {
 }
 
 /// `ixgbe_mac_e610`.
+#[cfg(feature = "builtin")]
 pub const fn is_e610(device_id: u16) -> bool {
     matches!(
         device_id,

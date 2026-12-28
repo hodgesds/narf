@@ -6,9 +6,9 @@
 //!
 //! The built-in driver keeps its Linux-ported MAC/PHY/SFP/flow-control
 //! code (`ixgbe/link.rs`, `sfp.rs`, `phy.rs`, `fc.rs`, `hic.rs`, `dcb.rs`,
-//! `queues.rs`) under `crate::ixgbe`, which only compiles with the
-//! kernel crates. Those seven files are written against the [`RegBank`]
-//! and [`Delay`] traits and need nothing from the kernel but a clock and a
+//! `queues.rs`, `pm.rs`, `wol.rs`) under `crate::ixgbe`, which only compiles
+//! with the kernel crates. Those nine files are written against the
+//! [`RegBank`] and [`Delay`] traits and need nothing from the kernel but a clock and a
 //! responsive spin. This module includes the same files for the `module`
 //! build and gives them:
 //!
@@ -36,10 +36,14 @@ pub mod hic;
 pub mod link;
 #[path = "ixgbe/phy.rs"]
 pub mod phy;
+#[path = "ixgbe/pm.rs"]
+pub mod pm;
 #[path = "ixgbe/queues.rs"]
 pub mod queues;
 #[path = "ixgbe/sfp.rs"]
 pub mod sfp;
+#[path = "ixgbe/wol.rs"]
+pub mod wol;
 
 unsafe extern "C" {
     /// KSYMTAB export: monotonic nanoseconds since boot.
@@ -185,6 +189,9 @@ pub const MODULE_DEV_IDS: &[u16] = &[
     IXGBE_DEV_82599_QSFP_SF_QP,
 ];
 
+/// X550 and later, which the module leaves to the built-in driver.
+pub const BUILTIN_ONLY_DEV_IDS: &[u16] = &[];
+
 pub(crate) const REG_CTRL: u64 = 0x00000;
 pub(crate) const REG_CTRL_EXT: u64 = 0x00018;
 pub(crate) const REG_EERD: u64 = 0x10010;
@@ -195,6 +202,7 @@ pub(crate) const REG_GPIE: u64 = 0x00898;
 pub(crate) const REG_EIAM_EX0: u64 = 0x00AD0;
 pub(crate) const REG_RXCTRL: u64 = 0x03000;
 pub(crate) const REG_LINKS: u64 = 0x042A4;
+pub(crate) const REG_FCTRL: u64 = 0x05080;
 
 pub(crate) const RXCTRL_RXEN: u32 = 1 << 0;
 pub(crate) const LINKS_UP: u32 = 1 << 30;
@@ -206,6 +214,10 @@ pub(crate) const EERD_START: u32 = 1 << 0;
 pub(crate) const EERD_DONE: u32 = 1 << 1;
 pub(crate) const EERD_ADDR_SHIFT: u32 = 2;
 pub(crate) const RXDCTL_ENABLE: u32 = 1 << 25;
+pub(crate) const FCTRL_MPE: u32 = 1 << 8;
+pub(crate) const FCTRL_UPE: u32 = 1 << 9;
+pub(crate) const FCTRL_BAM: u32 = 1 << 10;
+pub(crate) const SRRCTL_DESCTYPE_ADV_ONEBUF: u32 = 1 << 25;
 
 /// The EEPROM data word of an EERD value (bits 31:16; Linux
 /// `ixgbe_read_eerd_buffer_generic`).

@@ -49,6 +49,8 @@ const IXGBE_RAH0: u64 = 0x0A204;
 const IXGBE_CTRL: u64 = 0x00000;
 const IXGBE_EERD: u64 = 0x10010;
 const IXGBE_SECRXSTAT: u64 = 0x08D04;
+const IXGBE_WUC: u64 = 0x05800;
+const IXGBE_WUFC: u64 = 0x05808;
 
 const IXGBE_CTRL_LNK_RST: u32 = 0x0000_0008;
 const IXGBE_CTRL_RST: u32 = 0x0400_0000;
@@ -68,6 +70,8 @@ const IXGBE_GPIE_MSIX_MODE: u32 = 0x0000_0010;
 const IXGBE_GPIE_EIAME: u32 = 0x4000_0000;
 const IXGBE_LINKS_UP: u32 = 0x4000_0000;
 const IXGBE_LINKS_SPEED_10G: u32 = 0x3000_0000;
+const IXGBE_WUC_PME_EN: u32 = 0x0000_0002;
+const IXGBE_WUFC_MAG: u32 = 0x0000_0002;
 const IXGBE_EERD_DONE: u32 = 0x0000_0002;
 const IXGBE_RXDADV_ERR_CE: u32 = 0x0100_0000;
 const IXGBE_RXDADV_ERR_OSE: u32 = 0x1000_0000;
@@ -100,6 +104,11 @@ struct Port {
     tx_frames: Vec<Vec<u8>>,
     rx_frames: Vec<Vec<u8>>,
     txdctl_writes: Vec<u32>,
+    /// `narf_register_device_pm`, `narf_netif_set_ethtool_callback`.
+    sleep_callback: usize,
+    ethtool_callback: usize,
+    /// `device_set_wakeup_enable` as the driver left it.
+    wakeup: Option<bool>,
 }
 
 struct Model {
@@ -517,6 +526,54 @@ extern "C" fn narf_netif_set_link_info(
     0
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn narf_register_device_pm(dev: u64, callback: usize, cookie: u64) -> i32 {
+    assert_eq!(cookie, dev);
+    with_port(dev, |p| p.sleep_callback = callback);
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn narf_pci_pm_op(dev: u64, op: u32, arg: u32) -> i32 {
+    assert_eq!(op, 4, "device_set_wakeup_enable");
+    with_port(dev, |p| p.wakeup = Some(arg != 0));
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn narf_netif_set_ethtool_callback(
+    dev: u64,
+    ifindex: u32,
+    version: u32,
+    callback: usize,
+    cookie: u64,
+    _: *const u8,
+    names_len: usize,
+) -> i32 {
+    assert_eq!((version, cookie, names_len), (2, dev, 0));
+    with_port(dev, |p| {
+        assert_eq!(ifindex, p.ifindex);
+        p.ethtool_callback = callback;
+    });
+    0
+}
+
+/// `ETH_OP_SET_WOL`.
+fn set_wol(token: u64, wolopts: u32) -> i32 {
+    let mut info = [0u8; 16];
+    info[4..8].copy_from_slice(&wolopts.to_ne_bytes());
+    let mut len = 0;
+    ethtool(
+        token,
+        27,
+        info.as_ptr(),
+        info.len(),
+        core::ptr::null_mut(),
+        0,
+        &mut len,
+    )
+}
+
 fn send(token: u64, frame: &[u8]) -> i32 {
     net_tx(token, frame.as_ptr(), frame.len())
 }
@@ -794,6 +851,88 @@ fn link_down_is_published_and_gates_tx() {
         Some((1, 10_000, 2))
     );
     assert_eq!(send(token, &[0u8; 60]), 0);
+}
+
+/// `__ixgbe_shutdown` and `ixgbe_resume`, with registers that are gone after
+/// the sleep.
+#[test]
+fn a_sleep_arms_the_magic_packet_and_resume_programs_the_port_again() {
+    let _g = serial();
+    let token = new_port(DEV_82599_KX4);
+    with_port(token, |p| p.msix = true);
+    assert_eq!(probe_c(token, 0), 0);
+    let state = device_state(token).unwrap();
+    // Every KX4 board wakes, by the magic packet at first.
+    assert_eq!(state.wol(), (0x2e, 0x20));
+    with_port(token, |p| {
+        assert_eq!(p.sleep_callback, system_sleep as usize);
+        assert_eq!(p.ethtool_callback, ethtool as usize);
+        assert_eq!(p.wakeup, Some(true));
+    });
+    assert_eq!(set_wol(token, 1), -95, "no link change");
+    assert_eq!(send(token, &[1u8; 60]), 0);
+
+    // A pass that runs is waited for.
+    state.rx_busy.store(true, Ordering::Release);
+    assert_eq!(system_sleep(token, 1, 0), 1);
+    state.rx_busy.store(false, Ordering::Release);
+    assert_eq!(system_sleep(token, 1, 0), 0);
+    assert_eq!(send(token, &[2u8; 60]), -100);
+    assert_eq!(set_wol(token, 0), -16);
+    let rings = with_port(token, |p| {
+        assert_eq!(p.reg(IXGBE_WUFC), IXGBE_WUFC_MAG);
+        assert_eq!(p.reg(IXGBE_WUC), IXGBE_WUC_PME_EN);
+        assert_eq!(p.reg(IXGBE_RXCTRL) & IXGBE_RXCTRL_RXEN, 0);
+        assert_eq!(p.reg(IXGBE_TXDCTL0) & IXGBE_TXDCTL_ENABLE, 0);
+        assert_eq!(p.reg(IXGBE_RXDCTL0) & IXGBE_RXDCTL_ENABLE, 0);
+        assert_eq!(p.reg(IXGBE_CTRL_EXT) & IXGBE_CTRL_EXT_DRV_LOAD, 0);
+        assert_eq!(p.link.last(), Some(&(0, 0, 0)));
+        let rings = (p.tx_ring(), p.rx_ring());
+        p.regs.clear();
+        p.regs
+            .insert(IXGBE_LINKS, IXGBE_LINKS_UP | IXGBE_LINKS_SPEED_10G);
+        rings
+    });
+    // The poller and the vector touch nothing meanwhile.
+    assert_eq!(datapath_poll(token), 0);
+    assert_eq!(datapath_irq(token), 0);
+    assert_eq!(with_port(token, |p| p.regs.len()), 1);
+
+    assert_eq!(system_sleep(token, 2, 0), 0);
+    with_port(token, |p| {
+        assert_eq!((p.reg(IXGBE_WUFC), p.reg(IXGBE_WUC)), (0, 0));
+        assert_eq!((p.tx_ring(), p.rx_ring()), rings);
+        assert_eq!((p.reg(IXGBE_TDH0), p.reg(IXGBE_TDT0)), (0, 0));
+        assert_eq!(p.reg(IXGBE_RDT0), (RX_RING_LEN - 1) as u32);
+        assert_eq!(p.reg(IXGBE_MAXFRS) >> 16, 1518);
+        assert_ne!(p.reg(IXGBE_RXCTRL) & IXGBE_RXCTRL_RXEN, 0);
+        assert_ne!(p.reg(IXGBE_CTRL_EXT) & IXGBE_CTRL_EXT_DRV_LOAD, 0);
+        assert_eq!(
+            p.reg(IXGBE_RAL0).to_le_bytes(),
+            [MAC[0], MAC[1], MAC[2], MAC[3]]
+        );
+        assert_eq!(p.reg(IXGBE_RAH0) >> 31, 1);
+        assert_eq!(p.reg(IXGBE_IVAR0) & 0xFFFF, 0x8080);
+        assert_eq!((p.reg(IXGBE_EIAC), p.reg(IXGBE_EIMS_EX0)), (1, 1));
+        let dd_eop = IXGBE_RXD_STAT_DD | IXGBE_RXD_STAT_EOP;
+        p.rx_complete(0, dd_eop, 60, &[3; 60]);
+    });
+    assert_eq!(datapath_poll(token), 0);
+    assert_eq!(send(token, &[4u8; 60]), 0);
+    with_port(token, |p| {
+        assert_eq!(p.link.last(), Some(&(1, 10_000, 2)));
+        assert_eq!(p.rx_frames, std::vec![std::vec![3u8; 60]]);
+        assert_eq!(p.tx_frames.last(), Some(&std::vec![4u8; 60]));
+    });
+
+    // With no filter nothing is armed.
+    assert_eq!(set_wol(token, 0), 0);
+    assert_eq!(system_sleep(token, 1, 0), 0);
+    with_port(token, |p| {
+        assert_eq!(p.wakeup, Some(false));
+        assert_eq!((p.reg(IXGBE_WUFC), p.reg(IXGBE_WUC)), (0, 0));
+    });
+    assert_eq!(system_sleep(token, 2, 0), 0);
 }
 
 #[test]
