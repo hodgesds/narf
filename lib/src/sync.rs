@@ -630,6 +630,28 @@ impl HeldPlainLock {
     }
 }
 
+/// Keeps the calling task's CPU for it, as the holder of a plain lock is kept:
+/// for a lock word of a crate below the scheduler whose holder others spin for.
+/// It is not a spin lock to those who ask whether one is held, so the holder may
+/// allocate as any task does. Take it before the attempt.
+#[must_use = "dropping it lets the caller be preempted again"]
+#[derive(Debug)]
+pub struct HolderPin(core::marker::PhantomData<*const ()>);
+
+/// See [`HolderPin`].
+#[inline]
+pub fn pin_holder() -> HolderPin {
+    plain_lock_preempt(true);
+    HolderPin(core::marker::PhantomData)
+}
+
+impl Drop for HolderPin {
+    #[inline]
+    fn drop(&mut self) {
+        plain_lock_preempt(false);
+    }
+}
+
 /// How many plain [`SpinLock`]s and [`TicketSpinLock`]s this CPU
 /// holds, or `None` where that is not counted (host builds).
 #[inline]

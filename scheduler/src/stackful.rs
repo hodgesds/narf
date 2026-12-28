@@ -13389,6 +13389,16 @@ pub mod tests {
         if preempt_count() != depth_before {
             return TestResult::Fail("plain lock leaked its preemption pin");
         }
+        // The same pin for a lock word of a crate below: the holder stays, and
+        // is no spin lock holder to the allocator.
+        let pin = narf_lib::sync::pin_holder();
+        if preempt_count() != depth_before + 1 || plain_spinlocks_held() != held_before {
+            return TestResult::Fail("a holder's pin did not only disable preemption");
+        }
+        drop(pin);
+        if preempt_count() != depth_before {
+            return TestResult::Fail("a holder's pin was not taken back");
+        }
         TestResult::Pass
     }
     kernel_test_in!("scheduler/stackful", smoke_plain_lock_pins_its_holder);
