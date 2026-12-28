@@ -45,23 +45,18 @@
 //!     for 255 bytes (`usb_get_configuration`).
 //!   - `IGNORE_REMOTE_WAKEUP`: the device is never asked to wake the host
 //!     (`usb_power::wakeup_devices`).
+//!   - `DISCONNECT_SUSPEND`: the device's port goes off in a sleep of the
+//!     system, and the device is reset after it (`system_sleep::cut_off`).
 //!   - `DEVICE_QUALIFIER` / `CONFIG_INTF_STRINGS`: they stop reads NARF
 //!     never makes (the qualifier in `check_highspeed`, configuration
 //!     and interface strings).
 //! - Recorded only (LINUX-GAP):
 //!   - `NO_LPM`: it forces the device's LPM capability to "no", and NARF
 //!     enables no USB link power management.
-//!   - `DISCONNECT_SUSPEND`: system suspend halts the controller without
-//!     disabling the quirked device's port (`usb_port_disable`).
 //!   - `SHORT_SET_ADDRESS_REQ_TIMEOUT`: Address Device runs with the
 //!     controller's fixed command timeout, not 500 ms below such a hub.
 //!   - `ENDPOINT_IGNORE`: class drivers parse their own descriptors, and
 //!     there is no `usb_endpoint_ignore` table to drop endpoints with.
-//!
-//! LINUX-GAP: `usb_amd_resume_quirk` recognises the Taishan chipset (an
-//! AMD 1022:145c SMBus with neither older SMBus present) but not Yangtze,
-//! a Hudson-2 SMBus (1022:780b) at revision 0x39–0x3a: the PCI registry
-//! keeps no revision, so a Hudson-2-family SMBus counts as not Yangtze.
 
 use alloc::format;
 use alloc::string::String;
@@ -282,17 +277,32 @@ pub fn interface_quirks(vid: u16, configs: &[Vec<u8>], honor_bnuminterfaces: boo
 /// `amd_chipset_sb_type_init`): the chipset is Yangtze or Taishan.
 fn amd_chipset_resume_bug() -> bool {
     let devices = narf_bus::registry::devices();
-    let has = |vendor: u16, device: u16| {
+    let find = |vendor: u16, device: u16| {
         devices
             .iter()
-            .any(|d| d.id.vendor == vendor && d.id.device == device)
+            .find(|d| d.id.vendor == vendor && d.id.device == device)
     };
     // An ATI SBx00 SMBus makes it SB600/700/800; a Hudson-2 SMBus makes
-    // it Hudson-2, Bolton or Yangtze by revision (see the LINUX-GAP above).
-    if has(0x1002, 0x4385) || has(0x1022, 0x780b) {
+    // it Hudson-2, Bolton or Yangtze by revision.
+    if find(0x1002, 0x4385).is_some() {
         return false;
     }
-    has(0x1022, 0x145c)
+    match find(0x1022, 0x780b) {
+        Some(smbus) => revision(smbus.addr).is_some_and(is_yangtze),
+        None => find(0x1022, 0x145c).is_some(),
+    }
+}
+
+/// Whether a Hudson-2 SMBus of this PCI revision is Yangtze's.
+pub(crate) fn is_yangtze(revision: u8) -> bool {
+    matches!(revision, 0x39..=0x3a)
+}
+
+fn revision(addr: narf_bus::BusAddr) -> Option<u8> {
+    const PCI_REVISION_ID: u16 = 0x08;
+    let authority = narf_bus::registry::bootstrap_registry_authority();
+    let (handle, cap) = narf_bus::registry::claim_device_cap(&authority, addr).ok()?;
+    narf_bus::pci::read_config8(&cap, &handle.device, PCI_REVISION_ID).ok()
 }
 
 #[cfg(feature = "kernel-test")]

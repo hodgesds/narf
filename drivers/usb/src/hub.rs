@@ -1144,6 +1144,22 @@ impl UsbHub {
         Ok(())
     }
 
+    /// `hub_port_disable` for a USB 2 port: the device behind it is cut off
+    /// until the port is reset.
+    pub(crate) async fn port_disable(&self, xhci_dev: &Xhci, port: u8) -> Result<(), HubError> {
+        let _ = xhci_dev
+            .control_out(
+                self.slot_id,
+                RT_HOST_TO_DEV_CLASS_OTHER,
+                REQ_CLEAR_FEATURE,
+                PORT_ENABLE,
+                port as u16,
+                &[],
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Resume a previously suspended downstream port. Clears
     /// `PORT_SUSPEND` so the hub un-gates D+/D-; the device sees
     /// the resume signaling and exits Suspend after T_RSMRCY

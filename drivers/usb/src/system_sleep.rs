@@ -44,6 +44,8 @@ struct Armed {
     devices: Vec<Sleeper>,
     /// Hub ports that suspended, in the order they went down.
     ports: Vec<(u8, u8)>,
+    /// A device lost its port ([`cut_off`]), so that it needs a reset.
+    cut_off: bool,
 }
 
 /// The hub ports between the devices in `slots` and the root hub, each
@@ -121,6 +123,7 @@ async fn arm(xhci: &Xhci) -> Armed {
             armed.devices.push(device);
         }
     }
+    armed.cut_off = cut_off(xhci).await;
     let port_of = |slot| usb_power::hub_port_of(xhci.id(), slot);
     let slots: Vec<u8> = armed.devices.iter().map(|d| d.slot).collect();
     for (slot, port) in ports_above(&slots, port_of) {
@@ -144,6 +147,24 @@ async fn arm(xhci: &Xhci) -> Armed {
         }
     }
     armed
+}
+
+/// `usb_port_disable` of `usb_suspend`, for the devices with
+/// `USB_QUIRK_DISCONNECT_SUSPEND`. Whether there is one.
+async fn cut_off(xhci: &Xhci) -> bool {
+    let devices = usb_power::devices_to_cut_off(xhci.id());
+    for device in &devices {
+        match device.hub_port {
+            Some((slot, port)) => {
+                if let Some(hub) = hub(xhci, slot) {
+                    // Without it the device may end the sleep, no more.
+                    let _ = hub.port_disable(xhci, port).await;
+                }
+            }
+            None => xhci.disable_root_port(device.root_port),
+        }
+    }
+    !devices.is_empty()
 }
 
 /// `usb_port_resume` and `finish_port_resume` for what [`arm`] did.
@@ -202,7 +223,7 @@ async fn resume(xhci: &Xhci, armed: &Armed) {
         let _user = xhci.sleep_user();
         disarm(xhci, armed).await;
     }
-    if slept || !kept {
+    if slept || !kept || armed.cut_off {
         // The class drivers resume next. They must not find a device that lost
         // its state.
         Box::pin(reset_resume::run(xhci, kept)).await;

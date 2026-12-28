@@ -89,6 +89,9 @@ struct Entry {
     /// `USB_QUIRK_RESET_RESUME`: the device needs a reset after each resume.
     /// It gets one after a system sleep (`reset_resume`).
     reset_resume: bool,
+    /// `USB_QUIRK_DISCONNECT_SUSPEND`: the device ends every sleep at once
+    /// unless its port is off.
+    disconnect: bool,
     connect_ns: u64,
     suspended: bool,
     since_ns: u64,
@@ -205,6 +208,7 @@ pub(crate) fn track(dev: &UsbDev) {
         // device may not be reset.
         persist: quirks & crate::usb_quirks::flags::RESET == 0,
         reset_resume: quirks & crate::usb_quirks::flags::RESET_RESUME != 0,
+        disconnect: quirks & crate::usb_quirks::flags::DISCONNECT_SUSPEND != 0,
         connect_ns: now,
         suspended: false,
         since_ns: now,
@@ -384,6 +388,16 @@ fn device_woke(at: impl Fn(&Entry) -> bool) {
 }
 
 pub(crate) fn root_port_woke(controller: u8, port: u8) {
+/// The devices of `controller` whose port has to be off in a sleep of the
+/// system (`USB_QUIRK_DISCONNECT_SUSPEND`). A SuperSpeed port is in U3 then,
+/// which is all that `hub_port_disable` does with it.
+pub(crate) fn devices_to_cut_off(controller: u8) -> Vec<Sleeper> {
+    matching(|e| e.key.0 == controller && e.disconnect && !e.super_speed)
+        .iter()
+        .map(Sleeper::from)
+        .collect()
+}
+
     device_woke(|e| e.key.0 == controller && e.hub_port.is_none() && e.root_port == port);
 }
 

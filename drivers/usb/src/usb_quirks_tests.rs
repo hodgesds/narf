@@ -191,6 +191,62 @@ fn smoke_usb_quirks_interval() -> TestResult {
 }
 kernel_test_in!("drivers/usb/quirks", smoke_usb_quirks_interval);
 
+/// AMD's Yangtze has the SMBus of its forerunners at a revision of its own.
+fn smoke_usb_quirks_yangtze_revision() -> TestResult {
+    // Hudson-2, Bolton, and what comes after Yangtze.
+    if [0x14, 0x18, 0x38, 0x3b]
+        .into_iter()
+        .any(usb_quirks::is_yangtze)
+    {
+        return TestResult::Fail("another chipset counts as Yangtze");
+    }
+    if ![0x39, 0x3a].into_iter().all(usb_quirks::is_yangtze) {
+        return TestResult::Fail("Yangtze is not recognised");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/quirks", smoke_usb_quirks_yangtze_revision);
+
+/// The port of a DISCONNECT_SUSPEND device goes off in a sleep, unless it is a
+/// SuperSpeed one.
+fn smoke_usb_quirks_disconnect_suspend() -> TestResult {
+    usbdev::__reset_for_test();
+    crate::usb_power::__reset_for_test();
+    usb_quirks::__reset_for_test();
+    for (slot, speed, quirks) in [
+        (3, PortSpeed::High, usb_quirks::flags::DISCONNECT_SUSPEND),
+        (4, PortSpeed::Super, usb_quirks::flags::DISCONNECT_SUSPEND),
+        (5, PortSpeed::High, 0),
+    ] {
+        let dev = usbdev::__spec_for_test(UsbDevSpec {
+            controller: 6,
+            slot,
+            busnum: 7,
+            devnum: slot,
+            root_port: slot,
+            route: 0,
+            devpath: alloc::format!("{slot}"),
+            speed,
+            descriptor: descriptor(0x12d1, 0x15bb),
+            configs: alloc::vec![alloc::vec![9, 2, 9, 0, 0, 1, 0, 0x80, 50]],
+            config: 1,
+        });
+        usb_quirks::set((dev.controller, dev.slot, dev.generation), quirks);
+        crate::usb_power::track(&dev);
+    }
+    let cut: Vec<u8> = crate::usb_power::devices_to_cut_off(6)
+        .iter()
+        .map(|device| device.slot)
+        .collect();
+    usb_quirks::__reset_for_test();
+    crate::usb_power::__reset_for_test();
+    if cut != [3] {
+        return TestResult::Fail("the wrong ports go off in a sleep");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/quirks", smoke_usb_quirks_disconnect_suspend);
+
 /// A quirked device's `quirks`, `avoid_reset_quirk` and `power/` files.
 fn smoke_usb_quirks_device_files() -> TestResult {
     const PCI: &str = "devices/pci0000:c6/0000:c6:00.4";

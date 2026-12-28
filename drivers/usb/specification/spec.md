@@ -1840,7 +1840,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   - **Quirks (`usb_quirks`, tables in `usb_quirks_table`):**
     `usbdev::register` sets `udev->quirks` from drivers/usb/core/quirks.c's
     `usb_quirk_list` (plus `usb_amd_resume_quirk_list` on an AMD Taishan
-    root port), toggled by `usbcore.quirks` (`VID:PID:letters`, 0644,
+    or Yangtze root port), toggled by `usbcore.quirks` (`VID:PID:letters`, 0644,
     `quirks_param_set`), before it reads the configurations; the
     interface list is matched once they are read. `usb_quirks::of*`
     answers consumers. Honoured: STRING_FETCH_255, RESET_RESUME (reset
@@ -1848,10 +1848,10 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     off, no reset after a sleep),
     HONOR_BNUMINTERFACES, DELAY_INIT, LINEAR_{U,}FRAME_INTR_BINTERVAL
     (xHCI endpoint context), DELAY_CTRL_MSG (xHCI control path),
-    HUB_SLOW_RESET, NO_BOS, FORCE_ONE_CONFIG, WINDOWS_CONFIG_REQ_SIZE.
-    LINUX-GAP (recorded only): NO_LPM, IGNORE_REMOTE_WAKEUP,
-    DISCONNECT_SUSPEND, SHORT_SET_ADDRESS_REQ_TIMEOUT, ENDPOINT_IGNORE,
-    and Yangtze detection (no PCI revision in the registry).
+    IGNORE_REMOTE_WAKEUP (never asked to wake), DISCONNECT_SUSPEND (the port
+    goes off in a system sleep), HUB_SLOW_RESET, NO_BOS, FORCE_ONE_CONFIG, WINDOWS_CONFIG_REQ_SIZE.
+    LINUX-GAP (recorded only): NO_LPM, SHORT_SET_ADDRESS_REQ_TIMEOUT,
+    ENDPOINT_IGNORE.
   - **`power/` (`usb_power`):** the generic runtime-PM group
     (`narf_power::runtime_pm_sysfs`) plus `autosuspend`, `level`,
     `connected_duration`, `active_duration` and, except on hubs,
