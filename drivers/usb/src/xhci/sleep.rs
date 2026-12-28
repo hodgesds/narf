@@ -584,6 +584,13 @@ impl Xhci {
         self.portsc(port).is_some_and(|v| v & op::PORTSC_PED != 0)
     }
 
+    /// `xhci_disable_port`: root port `port` goes off until it is reset.
+    pub(crate) fn disable_root_port(&self, port: u8) {
+        if let Some(portsc) = self.portsc(port) {
+            self.write_portsc(port, neutral(portsc) | op::PORTSC_PED);
+        }
+    }
+
     pub(super) fn regs(&self) -> MmioRegs {
         MmioRegs {
             mmio: self.mmio,

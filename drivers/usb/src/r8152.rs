@@ -63,7 +63,7 @@
 //! `PLA_BACKUP` on the GbE generations, with the other as fallback)
 //! and validated; a device that reports no valid address fails the
 //! bind — no address is ever invented. Carrier / speed / duplex
-//! come from `PLA_PHYSTATUS`, sampled by the RX pump and published
+//! come from `PLA_PHYSTATUS`, sampled by the link task and published
 //! through `narf_net::iface::set_link_metadata`.
 //!
 //! Publication: each bound device registers as `usb-rtl{N}` via
@@ -99,6 +99,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -111,6 +112,7 @@ use crate::class_registry::{
     register_class_driver_with_unbind, SuspendOutcome, UsbClassMatch, UsbProbeError,
 };
 use crate::device::USBDevice;
+use crate::usbnet;
 use crate::xhci::{EndpointConfig, EndpointKind};
 
 // Wire constants/types/codec shared with r8152.ko
@@ -6389,9 +6391,8 @@ pub fn r8152_offloads() -> narf_net::OffloadCapabilities {
 /// Wake-on-LAN options, one flag per Linux `WAKE_*` bit. Bind
 /// records the device's current options (Linux's
 /// `saved_wolopts` initialised from `__rtl_get_wol` at probe);
-/// `apply_wol` programs a new set. Programming is only the
-/// register state — actually waking from suspend waits on the
-/// per-NIC suspend path, which does not exist yet.
+/// `apply_wol` programs a new set, which wakes the system from a
+/// sleep if `power/wakeup` allows it.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct WolOpts {
     /// Wake on link change (`WAKE_PHY`).
@@ -6484,9 +6485,8 @@ async fn apply_wol_op(dev: &USBDevice, op: WolOp) -> Result<(), ()> {
 }
 
 /// Program `opts` into the chip (Linux `__rtl_set_wol`). The
-/// USB remote-wakeup arming (`device_set_wakeup_enable` in
-/// Linux) has no NARF equivalent yet — it rides with the
-/// per-NIC suspend work, not this register programming.
+/// callers that change the options set `power/wakeup`, which is
+/// the rest of it (`device_set_wakeup_enable`).
 pub async fn apply_wol(dev: &USBDevice, opts: WolOpts) -> Result<(), ()> {
     for op in wol_ops(opts) {
         apply_wol_op(dev, op).await?;
@@ -6725,6 +6725,11 @@ pub fn mtu_transition(
     Ok((desired, next_pending))
 }
 
+// ── The system sleep ─────────────────────────────────────────────
+
+#[path = "r8152_sleep.rs"]
+mod sleep;
+
 /// One bound RTL device.
 #[derive(Clone, Debug)]
 pub struct RtlDevice {
@@ -6734,9 +6739,8 @@ pub struct RtlDevice {
     /// version-switched PHY init and later version-gated
     /// programming such as RX VLAN enable).
     pub version: RtlVersion,
-    /// Wake-on-LAN options snapshotted at bind (the device's
-    /// current register state); reprogrammed via `apply_wol`
-    /// by the suspend path (#1256).
+    /// Wake-on-LAN options (`saved_wolopts`): those of the device
+    /// at bind, then those that ethtool set.
     pub wol_opts: WolOpts,
     pub mac: [u8; 6],
     pub bulk_in_dci: u8,
@@ -6791,12 +6795,12 @@ pub static RTL_DEVICES: IrqSafeSpinLock<Vec<RtlDevice>> = IrqSafeSpinLock::new(V
 
 /// Driver control hook installed on each bound r8152 iface
 /// (issue #1258). `configure` is synchronous while USB control
-/// transfers are async, so it validates and records only: the RX
-/// pump applies a pending `PLA_RMS` write on its next turn.
+/// transfers are async, so it validates and records only: `link_task`
+/// applies a pending `PLA_RMS` write.
 /// Registry metadata therefore commits after validation, with
-/// hardware following within one pump turn — a transient window,
-/// never a permanent divergence — and a failed pump write stays
-/// pending for the next turn. Non-MTU fields are deliberately
+/// hardware following within a second — a transient window,
+/// never a permanent divergence — and a failed write stays
+/// pending for the next look. Non-MTU fields are deliberately
 /// untouched here: MAC / promiscuity / address changes keep
 /// their existing registry-only behavior.
 #[derive(Debug)]
@@ -6808,7 +6812,7 @@ impl narf_net::iface::DeviceControl for RtlControl {
     fn configure(&self, desired: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
         let mut g = RTL_DEVICES.lock();
         let Some(rec) = g.get_mut(self.idx) else {
-            return Err(19);
+            return Err(ENODEV);
         };
         let live = !rec.detached && rec.pump_running;
         let (mtu, pending) =
@@ -6817,9 +6821,15 @@ impl narf_net::iface::DeviceControl for RtlControl {
         rec.pending_rms = pending;
         Ok(())
     }
+
+    fn nic(&self) -> Option<&dyn narf_net::nic::NicControl> {
+        Some(self)
+    }
 }
 
-/// Take a pending `PLA_RMS` reprogram for the RX pump to apply.
+const ENODEV: i32 = 19;
+
+/// Take a pending `PLA_RMS` reprogram for `link_task` to apply.
 fn take_pending_rms(idx: usize) -> Option<u16> {
     RTL_DEVICES
         .lock()
@@ -6827,8 +6837,8 @@ fn take_pending_rms(idx: usize) -> Option<u16> {
         .and_then(|rec| rec.pending_rms.take())
 }
 
-/// Restore a `PLA_RMS` reprogram the pump failed to apply, so
-/// the next turn retries it.
+/// Restore a `PLA_RMS` reprogram that could not be applied, so
+/// the next look retries it.
 fn restore_pending_rms(idx: usize, rms: u16) {
     if let Some(rec) = RTL_DEVICES.lock().get_mut(idx) {
         rec.pending_rms = Some(rms);
@@ -6846,14 +6856,26 @@ pub fn tx_target(idx: usize) -> Option<(u8, u8)> {
         .map(|d| (d.slot_id, d.bulk_out_dci))
 }
 
-/// Ship one built TX segment on the device's bulk-OUT endpoint.
-/// The net stack's send hook is sync; bridge to the async
-/// bulk_out via block_on (called from TX paths that are not
-/// inside an executor poll — same contract as CDC-NCM's send).
-fn rtl_send_segment(controller: u8, slot_id: u8, bulk_out_dci: u8, seg: &[u8]) -> Result<(), ()> {
+/// Resume the port of the device record at `idx`, if it is parked (#1256). A
+/// device on a root port never parks (`hub_port` is `None`). The record lock is
+/// never held across the resume.
+async fn resume_parked(idx: usize) -> Result<(), ()> {
+    let parked = {
+        let g = RTL_DEVICES.lock();
+        g.get(idx)
+            .filter(|d| !d.detached && d.suspended)
+            .and_then(|d| Some((d.controller, d.hub_port?)))
+    };
+    let Some((controller, (hub_slot, port))) = parked else {
+        return Ok(());
+    };
     let c = crate::xhci::controller_by_id(controller).ok_or(())?;
-    narf_scheduler::block_on(async move { c.bulk_out(slot_id, bulk_out_dci, seg).await })
-        .map_err(|_| ())?;
+    if !resume_r8152_port(&c, hub_slot, port).await {
+        return Err(());
+    }
+    // It opens a fresh idle window, so that what follows does not flap the
+    // port straight back into suspend.
+    crate::attach::mark_port_activity(controller, hub_slot, port);
     Ok(())
 }
 
@@ -6868,40 +6890,26 @@ fn rtl_send_segment(controller: u8, slot_id: u8, bulk_out_dci: u8, seg: &[u8]) -
 /// no shared TX-path code is touched.
 fn rtl_send_frame(idx: usize, frame: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     // TX-demand resume (#1256): a parked device's port is
-    // gated, so a bulk-OUT would fail. Resume first; on
-    // failure fail fast rather than sending into a gated port.
-    // Root-port devices never park (hub_port None), so this
-    // is a no-op for them. The record lock is never held
-    // across the resume await: read, release, resume,
-    // re-resolve via tx_target.
-    let resume_needed = {
+    // gated, so a bulk-OUT would fail. While the system sleeps
+    // the port is not even resumed.
+    let (controller, slot_id) = {
         let g = RTL_DEVICES.lock();
-        g.get(idx).and_then(|d| {
-            if d.detached {
-                None
-            } else {
-                d.hub_port
-                    .filter(|_| d.suspended)
-                    .map(|hp| (hp, d.controller))
-            }
-        })
+        let rec = g.get(idx).filter(|d| !d.detached).ok_or(())?;
+        (rec.controller, rec.slot_id)
     };
-    if let Some(((hub_slot, port), controller)) = resume_needed {
-        let Some(c) = crate::xhci::controller_by_id(controller) else {
-            return Err(());
-        };
-        let resumed = narf_scheduler::block_on(resume_r8152_port(&c, hub_slot, port));
-        if !resumed {
-            return Err(());
-        }
-        // Waking for TX opens a fresh idle window, so a TX
-        // burst does not flap the port straight back into
-        // suspend (the pump's RX marking alone would let a
-        // TX-only flow idle-expire).
-        crate::attach::mark_port_activity(controller, hub_slot, port);
+    if usbnet::is_asleep(controller, slot_id) {
+        return Err(());
     }
+    narf_scheduler::block_on(resume_parked(idx))?;
     let (slot_id, bulk_out_dci) = tx_target(idx).ok_or(())?;
-    let controller = RTL_DEVICES.lock().get(idx).ok_or(())?.controller;
+    let send = |seg: &[u8]| {
+        // The net stack's send hook is sync, and `usbnet::send`
+        // waits for the transfer. The TX paths are not inside an
+        // executor poll.
+        usbnet::send(controller, slot_id, bulk_out_dci, seg)
+            .map(|_| ())
+            .map_err(|_| ())
+    };
     // RTL8157 (VER_16) speaks the v2 TX descriptor format;
     // every other version speaks v1. The builders differ in
     // descriptor length, the opts3/opts4 tail, padding, and
@@ -6920,7 +6928,7 @@ fn rtl_send_frame(idx: usize, frame: &[u8], meta: narf_net::TxMeta) -> Result<()
     };
     let mut seg = Vec::new();
     if build(frame, meta, &mut seg).is_ok() {
-        return rtl_send_segment(controller, slot_id, bulk_out_dci, &seg);
+        return send(&seg);
     }
     // Hardware encode failed. Only TCP super-frames get the
     // software fallback; anything else is a rejected request.
@@ -6942,7 +6950,7 @@ fn rtl_send_frame(idx: usize, frame: &[u8], meta: narf_net::TxMeta) -> Result<()
     for s in &segments {
         let mut seg = Vec::new();
         build(s, seg_meta, &mut seg)?;
-        rtl_send_segment(controller, slot_id, bulk_out_dci, &seg)?;
+        send(&seg)?;
     }
     Ok(())
 }
@@ -6973,64 +6981,39 @@ async fn read_station_address(dev: &USBDevice, gen: RtlGen) -> Result<[u8; 6], (
     Err(())
 }
 
-/// Full bind for an addressed RTL8152/8153 device: configuration,
-/// endpoint setup, MAC-level bring-up, station-address read,
-/// netdev publication, RX pump. Returns the device-record index.
-async fn bind(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<usize, ()> {
-    use core::fmt::Write;
-    // Fetch the configuration descriptor (two-step like xpad:
-    // 9-byte header for wTotalLength, then the full blob).
-    let mut hdr = [0u8; 9];
-    device
-        .get_config_descriptor(0, &mut hdr)
-        .await
-        .map_err(|_| ())?;
-    let total = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
-    if !(9..=4096).contains(&total) {
-        return Err(());
-    }
-    let mut cfg = vec![0u8; total];
-    device
-        .get_config_descriptor(0, &mut cfg)
-        .await
-        .map_err(|_| ())?;
-    let cfg_value = cfg[5];
-    let (in_ep, out_ep) = find_rtl_endpoints(&cfg).ok_or(())?;
-    device
-        .control_out(
-            0x00,
-            crate::hid::STD_REQ_SET_CONFIGURATION,
-            cfg_value as u16,
-            0,
-            &[],
-        )
-        .await
-        .map_err(|_| ())?;
+/// Set the endpoints of a device that has its configuration `cfg`, at the bind
+/// and after a reset.
+async fn set_endpoints(
+    device: &USBDevice,
+    cfg: &[u8],
+) -> Result<(EndpointConfig, EndpointConfig), ()> {
+    let (in_ep, out_ep) = find_rtl_endpoints(cfg).ok_or(())?;
     device
         .configure_endpoints(&[in_ep, out_ep])
         .await
         .map_err(|_| ())?;
-    let bulk_in_dci = ((in_ep.ep_addr & 0x0F) * 2) + 1;
-    let bulk_out_dci = (out_ep.ep_addr & 0x0F) * 2;
+    Ok((in_ep, out_ep))
+}
 
-    // ── MAC-level bring-up over the OCP protocol ──
+/// `rtl_ops.init` and `hw_phy_work`: MAC-level bring-up over the OCP protocol, at
+/// the bind and after a reset. Returns the raw chip version.
+async fn init_chip(device: &USBDevice) -> Result<u16, ()> {
     // Soft reset; CR_RST is self-clearing. Poll cooperatively
     // (scheduler yield between reads — never a busy spin on a
     // hardware register) and proceed even if it never clears:
     // the datapath enable below is the real gate.
-    ocp_write_byte(&device, MCU_TYPE_PLA, PLA_CR, CR_RST).await?;
+    ocp_write_byte(device, MCU_TYPE_PLA, PLA_CR, CR_RST).await?;
     for _ in 0..200 {
-        let cr = ocp_read_byte(&device, MCU_TYPE_PLA, PLA_CR).await?;
+        let cr = ocp_read_byte(device, MCU_TYPE_PLA, PLA_CR).await?;
         if cr & CR_RST == 0 {
             break;
         }
         narf_scheduler::yield_now().await;
     }
     // Chip version: drives the version-switched PHY init below
-    // (issue #881); the generation comes from the PID.
-    let version_raw = ocp_read_word(&device, MCU_TYPE_PLA, PLA_TCR1).await?;
+    // (issue #881).
+    let version_raw = ocp_read_word(device, MCU_TYPE_PLA, PLA_TCR1).await?;
     let version = version_from_tcr1(version_raw);
-    let gen = generation_for_pid(device.product_id());
     // USB/LPM init layer for the chip version (Linux `*_init`,
     // probe-time in Linux, so it runs before the PHY init
     // sequence here). The burst-size word, link bit, test-IO bit
@@ -7040,23 +7023,23 @@ async fn bind(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<usiz
     // down, no test-IO-off, no DACK) so the init layer adds no
     // new bind failure mode. VER_14 / TEST_01 / unknown versions
     // are a no-op here (reset defaults).
-    let burst_size = ocp_read_word(&device, MCU_TYPE_USB, USB_BURST_SIZE)
+    let burst_size = ocp_read_word(device, MCU_TYPE_USB, USB_BURST_SIZE)
         .await
         .unwrap_or(0);
-    let link_ok = ocp_read_byte(&device, MCU_TYPE_PLA, PLA_PHYSTATUS)
+    let link_ok = ocp_read_byte(device, MCU_TYPE_PLA, PLA_PHYSTATUS)
         .await
         .map(|b| b & PHYSTAT_LINK != 0)
         .unwrap_or(false);
-    let test_io_off = ocp_read_byte(&device, MCU_TYPE_PLA, PLA_TEST_IO_REG)
+    let test_io_off = ocp_read_byte(device, MCU_TYPE_PLA, PLA_TEST_IO_REG)
         .await
         .map(|b| b & TEST_IO_REG_BIT5 != 0)
         .unwrap_or(false);
-    let dack_det = ocp_read_word(&device, MCU_TYPE_PLA, PLA_POL_GPIO_CTRL)
+    let dack_det = ocp_read_word(device, MCU_TYPE_PLA, PLA_POL_GPIO_CTRL)
         .await
         .map(|w| w & DACK_DET_EN != 0)
         .unwrap_or(false);
     apply_usb_init(
-        &device,
+        device,
         version,
         device.speed(),
         burst_size,
@@ -7081,37 +7064,93 @@ async fn bind(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<usiz
     // PHY/firmware init for the chip version, before CR RE/TE
     // enable. Unknown versions are a no-op here (reset
     // defaults); every known version runs its `*_hw_phy_cfg`.
-    apply_phy_init(&device, version, fw).await?;
-    // Station address from the device itself — never invented.
-    let mac = read_station_address(&device, gen).await?;
+    apply_phy_init(device, version, fw).await?;
+    Ok(version_raw)
+}
+
+/// Set the filters and the receiver, for frames of up to `rms` bytes, and turn
+/// the datapath on.
+async fn enable_datapath(device: &USBDevice, version: RtlVersion, rms: u16) -> Result<(), ()> {
     // Multicast table wide open (RCR_AM does the policy), then the
     // accept filters, then the receive-size bound.
-    ocp_write_dword(&device, MCU_TYPE_PLA, PLA_MAR, 0xFFFF_FFFF).await?;
-    ocp_write_dword(&device, MCU_TYPE_PLA, PLA_MAR + 4, 0xFFFF_FFFF).await?;
-    let rcr = ocp_read_dword(&device, MCU_TYPE_PLA, PLA_RCR).await?;
-    ocp_write_dword(&device, MCU_TYPE_PLA, PLA_RCR, rcr_with_accept_filters(rcr)).await?;
-    ocp_write_word(&device, MCU_TYPE_PLA, PLA_RMS, rx_max_size(gen)).await?;
+    ocp_write_dword(device, MCU_TYPE_PLA, PLA_MAR, 0xFFFF_FFFF).await?;
+    ocp_write_dword(device, MCU_TYPE_PLA, PLA_MAR + 4, 0xFFFF_FFFF).await?;
+    let rcr = ocp_read_dword(device, MCU_TYPE_PLA, PLA_RCR).await?;
+    ocp_write_dword(device, MCU_TYPE_PLA, PLA_RCR, rcr_with_accept_filters(rcr)).await?;
+    ocp_write_word(device, MCU_TYPE_PLA, PLA_RMS, rms).await?;
     // RX VLAN tag reporting (Linux rtl_rx_vlan_en, always on
     // here: untagged traffic is unaffected — the tag bit is
     // simply never set — and tagged traffic needs the tag in
     // opts2 for the pump splice below).
     let (vlan_addr, vlan_bits) = rx_vlan_enable(version);
-    pla_word_set_bits(&device, vlan_addr, vlan_bits).await?;
-    // Snapshot the device's current WoL options (best-effort).
-    let wol_opts = read_wol_opts(&device).await;
+    pla_word_set_bits(device, vlan_addr, vlan_bits).await?;
     // RX aggregation timers (Linux `r8153_set_rx_early_timeout`
     // at enable time): the early timeout plus, for the 8153B /
     // 8156 families, the extra aggregation timer. Versions
     // without a ported init layer program neither.
     if let Some((early, extra)) = rx_aggregation_timers(version, device.speed()) {
-        ocp_write_word(&device, MCU_TYPE_USB, USB_RX_EARLY_TIMEOUT, early).await?;
+        ocp_write_word(device, MCU_TYPE_USB, USB_RX_EARLY_TIMEOUT, early).await?;
         if let Some(extra) = extra {
-            ocp_write_word(&device, MCU_TYPE_USB, USB_RX_EXTRA_AGGR_TMR, extra).await?;
+            ocp_write_word(device, MCU_TYPE_USB, USB_RX_EXTRA_AGGR_TMR, extra).await?;
         }
     }
     // Enable receiver + transmitter.
-    let cr = ocp_read_byte(&device, MCU_TYPE_PLA, PLA_CR).await?;
-    ocp_write_byte(&device, MCU_TYPE_PLA, PLA_CR, cr_with_datapath_enabled(cr)).await?;
+    let cr = ocp_read_byte(device, MCU_TYPE_PLA, PLA_CR).await?;
+    ocp_write_byte(device, MCU_TYPE_PLA, PLA_CR, cr_with_datapath_enabled(cr)).await
+}
+
+/// Full bind for an addressed RTL8152/8153 device: configuration,
+/// endpoint setup, MAC-level bring-up, station-address read,
+/// netdev publication, RX pump. Returns the device-record index.
+async fn bind(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<usize, ()> {
+    use core::fmt::Write;
+    // Fetch the configuration descriptor (two-step like xpad:
+    // 9-byte header for wTotalLength, then the full blob).
+    let mut hdr = [0u8; 9];
+    device
+        .get_config_descriptor(0, &mut hdr)
+        .await
+        .map_err(|_| ())?;
+    let total = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
+    if !(9..=4096).contains(&total) {
+        return Err(());
+    }
+    let mut cfg = vec![0u8; total];
+    device
+        .get_config_descriptor(0, &mut cfg)
+        .await
+        .map_err(|_| ())?;
+    let cfg_value = cfg[5];
+    device
+        .control_out(
+            0x00,
+            crate::hid::STD_REQ_SET_CONFIGURATION,
+            cfg_value as u16,
+            0,
+            &[],
+        )
+        .await
+        .map_err(|_| ())?;
+    let (in_ep, out_ep) = set_endpoints(&device, &cfg).await?;
+    let bulk_in_dci = ((in_ep.ep_addr & 0x0F) * 2) + 1;
+    let bulk_out_dci = (out_ep.ep_addr & 0x0F) * 2;
+
+    let gen = generation_for_pid(device.product_id());
+    let version_raw = init_chip(&device).await?;
+    let version = version_from_tcr1(version_raw);
+    // Station address from the device itself — never invented.
+    let mac = read_station_address(&device, gen).await?;
+    // Those of the device, or none for one that cannot wake.
+    let wakes = cfg.get(7).is_some_and(|attributes| attributes & 0x20 != 0);
+    let wol_opts = if wakes {
+        read_wol_opts(&device).await
+    } else {
+        apply_wol(&device, WolOpts::default()).await?;
+        WolOpts::default()
+    };
+    let wake_enabled = wol_opts != WolOpts::default();
+    usbnet::set_wakeup_enable(device.controller_id(), device.slot_id(), wake_enabled);
+    enable_datapath(&device, version, rx_max_size(gen)).await?;
 
     // ── Record + publication ──
     let idx = {
@@ -7181,12 +7220,12 @@ async fn bind(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<usiz
         mac[4],
         mac[5]
     );
-    // Initial link sample, then the RX pump owns the device.
+    // Initial link sample, then the tasks own the device.
     sample_link(&device, idx).await;
-    let pump_dev = device.clone();
-    crate::giveback::spawn_giveback(device.controller_id(), async move {
-        rx_pump(pump_dev, idx).await;
-    });
+    let adapter = usbnet::attach(device.clone(), Box::new(sleep::Sleep { idx }));
+    let controller = device.controller_id();
+    crate::giveback::spawn_giveback(controller, rx_pump(adapter.clone(), idx, bulk_in_dci));
+    narf_scheduler::spawn(link_task(adapter, device, idx));
     Ok(idx)
 }
 
@@ -7210,56 +7249,91 @@ async fn sample_link(device: &USBDevice, idx: usize) {
     narf_net::iface::set_link_metadata(&name, carrier, speed, duplex);
 }
 
-/// RX pump-stop predicate: the pump runs until its record's flag
-/// clears (device removal — the detach follow-on — clears it) or
-/// the record vanishes.
-fn pump_should_continue(idx: usize) -> bool {
+/// What the tasks do next (#1256): a parked device has no transfer, and its
+/// port is gated. The detach dominates.
+fn pump_action(idx: usize) -> crate::attach::NicPumpAction {
     let g = RTL_DEVICES.lock();
-    g.get(idx).map(|d| d.pump_running).unwrap_or(false)
+    g.get(idx).map_or(crate::attach::NicPumpAction::Exit, |d| {
+        crate::attach::nic_pump_action(d.detached, d.suspended, d.pump_running)
+    })
 }
 
-/// Supervised RX pump: post bulk-IN reads, walk each aggregation
+/// Supervised RX pump: walk each aggregation
 /// buffer, hand every frame to the stack. Stops after a bounded
 /// run of consecutive transfer errors (a removed device surfaces
 /// as persistent errors) or when the record's flag clears.
-async fn rx_pump(device: Arc<USBDevice>, idx: usize) {
-    let bulk_in_dci = {
-        let g = RTL_DEVICES.lock();
-        let Some(rec) = g.get(idx) else {
-            return;
-        };
-        rec.bulk_in_dci
-    };
-    let mut buf = vec![0u8; RX_BUF_LEN];
-    let mut errors = 0u32;
-    let mut turns = 0u32;
-    while pump_should_continue(idx) {
-        // Park decision (#1256): a parked pump yields without
-        // issuing transfers — a gated port would fail them and
-        // the 16-error bound would kill the pump — and without
-        // counting errors or sampling link (the device is
-        // gated). Detach dominates: it clears `pump_running`,
-        // so the loop condition exits. The yield loop matches
-        // the pump's existing empty-poll arm; a timer-based
-        // park sleep is follow-up polish, not correctness.
-        let action = {
+async fn rx_pump(adapter: Arc<usbnet::Adapter>, idx: usize, bulk_in_dci: u8) {
+    let address = crate::bulk::in_address(bulk_in_dci);
+    let controller = adapter.device().controller_id();
+    let action = || pump_action(idx);
+    usbnet::pump(&adapter, address, RX_BUF_LEN, action, |data| {
+        let dev = {
             let g = RTL_DEVICES.lock();
             g.get(idx)
-                .map(|d| crate::attach::nic_pump_action(d.detached, d.suspended, d.pump_running))
-                .unwrap_or(crate::attach::NicPumpAction::Exit)
+                .map(|d| (d.iface_name.clone(), d.hub_port, d.version))
         };
-        match action {
-            crate::attach::NicPumpAction::Exit => break,
-            crate::attach::NicPumpAction::Park => {
-                narf_scheduler::yield_now().await;
-                continue;
+        if let Some((name, hub_port, version)) = dev {
+            let mut delivered = 0usize;
+            // RTL8157 (VER_16) speaks the v2 descriptor
+            // format; every other version speaks v1. The
+            // two walks differ in stride, length
+            // semantics, and checksum bit positions, so
+            // the wrong parser desyncs the stream.
+            let segs = if uses_rx_desc_v2(version) {
+                parse_rx_aggregate_v2(data)
+            } else {
+                parse_rx_aggregate(data)
+            };
+            for seg in segs {
+                let raw = &data[seg.offset..seg.offset + seg.len];
+                // With CPCR_RX_VLAN / RCR1 VLAN enabled
+                // at bind, the chip strips a VLAN tag
+                // and reports it in opts2 (the Linux
+                // hwaccel contract) — splice it back so
+                // the stack sees the wire frame. This
+                // splice is the one silicon assumption
+                // in this lane: if hardware shows the
+                // tag inline after all, drop the splice.
+                let mut frame = match seg.vlan_tag {
+                    Some(tag) => insert_vlan_tag(raw, tag).unwrap_or_else(|| raw.to_vec()),
+                    None => raw.to_vec(),
+                };
+                // RX checksum channel: a device-verified
+                // corrupt frame is dropped here (the
+                // stack has no RX metadata consumer, so a
+                // mark would be dead data — the drop is
+                // the outcome software verification
+                // would produce). See
+                // `rx_segment_deliverable`.
+                if !rx_segment_deliverable(seg.csum, &frame) {
+                    continue;
+                }
+                narf_net::iface::on_rx_frame_from(&name, &mut frame);
+                delivered += 1;
             }
-            crate::attach::NicPumpAction::Transfer => {}
+            // Real traffic keeps the port's idle clock
+            // fresh (#1256): only delivered frames mark
+            // activity, never empty bulk-IN polls, so an
+            // idle NIC still becomes a suspend candidate
+            // after the 30 s window.
+            if delivered > 0 {
+                if let Some((hub_slot, port)) = hub_port {
+                    crate::attach::mark_port_activity(controller, hub_slot, port);
+                }
+            }
         }
-        // MTU-change path (issue #1258): apply a pending
-        // `PLA_RMS` reprogram before posting reads, so the
-        // receive bound tracks the registry MTU. A failed write
-        // stays pending for the next turn.
+    })
+    .await;
+    let mut g = RTL_DEVICES.lock();
+    if let Some(rec) = g.get_mut(idx) {
+        rec.pump_running = false;
+    }
+}
+
+/// Follow the link, and apply an MTU that was set (issue #1258), so that the
+/// receive bound tracks the registry MTU.
+async fn link_task(adapter: Arc<usbnet::Adapter>, device: Arc<USBDevice>, idx: usize) {
+    while let Some(turn) = adapter.turn(|| pump_action(idx)).await {
         if let Some(rms) = take_pending_rms(idx) {
             if ocp_write_word(&device, MCU_TYPE_PLA, PLA_RMS, rms)
                 .await
@@ -7268,86 +7342,9 @@ async fn rx_pump(device: Arc<USBDevice>, idx: usize) {
                 restore_pending_rms(idx, rms);
             }
         }
-        match device.bulk_in(bulk_in_dci, &mut buf).await {
-            Ok(n) if n > 0 => {
-                errors = 0;
-                let dev = {
-                    let g = RTL_DEVICES.lock();
-                    g.get(idx)
-                        .map(|d| (d.iface_name.clone(), d.hub_port, d.version))
-                };
-                if let Some((name, hub_port, version)) = dev {
-                    let mut delivered = 0usize;
-                    // RTL8157 (VER_16) speaks the v2 descriptor
-                    // format; every other version speaks v1. The
-                    // two walks differ in stride, length
-                    // semantics, and checksum bit positions, so
-                    // the wrong parser desyncs the stream.
-                    let segs = if uses_rx_desc_v2(version) {
-                        parse_rx_aggregate_v2(&buf[..n])
-                    } else {
-                        parse_rx_aggregate(&buf[..n])
-                    };
-                    for seg in segs {
-                        let raw = &buf[seg.offset..seg.offset + seg.len];
-                        // With CPCR_RX_VLAN / RCR1 VLAN enabled
-                        // at bind, the chip strips a VLAN tag
-                        // and reports it in opts2 (the Linux
-                        // hwaccel contract) — splice it back so
-                        // the stack sees the wire frame. This
-                        // splice is the one silicon assumption
-                        // in this lane: if hardware shows the
-                        // tag inline after all, drop the splice.
-                        let mut frame = match seg.vlan_tag {
-                            Some(tag) => insert_vlan_tag(raw, tag).unwrap_or_else(|| raw.to_vec()),
-                            None => raw.to_vec(),
-                        };
-                        // RX checksum channel: a device-verified
-                        // corrupt frame is dropped here (the
-                        // stack has no RX metadata consumer, so a
-                        // mark would be dead data — the drop is
-                        // the outcome software verification
-                        // would produce). See
-                        // `rx_segment_deliverable`.
-                        if !rx_segment_deliverable(seg.csum, &frame) {
-                            continue;
-                        }
-                        narf_net::iface::on_rx_frame_from(&name, &mut frame);
-                        delivered += 1;
-                    }
-                    // Real traffic keeps the port's idle clock
-                    // fresh (#1256): only delivered frames mark
-                    // activity, never empty bulk-IN polls, so an
-                    // idle NIC still becomes a suspend candidate
-                    // after the 30 s window.
-                    if delivered > 0 {
-                        if let Some((hub_slot, port)) = hub_port {
-                            crate::attach::mark_port_activity(
-                                device.controller_id(),
-                                hub_slot,
-                                port,
-                            );
-                        }
-                    }
-                }
-            }
-            Ok(_) => narf_scheduler::yield_now().await,
-            Err(_) => {
-                errors += 1;
-                if errors >= 16 {
-                    break;
-                }
-                narf_scheduler::yield_now().await;
-            }
-        }
-        turns = turns.wrapping_add(1);
-        if turns % 32 == 0 {
-            sample_link(&device, idx).await;
-        }
-    }
-    let mut g = RTL_DEVICES.lock();
-    if let Some(rec) = g.get_mut(idx) {
-        rec.pump_running = false;
+        sample_link(&device, idx).await;
+        drop(turn);
+        narf_time::sleep_ms(1_000).await;
     }
 }
 
@@ -7357,8 +7354,8 @@ async fn rx_pump(device: Arc<USBDevice>, idx: usize) {
 // suspend hook BEFORE gating the port (a gated port blocks all
 // transfers, including the arming transfer). The hook parks the
 // datapath (the pump's park branch) and arms wakeup in two
-// steps: (1) reprogram the chip's wake filter from the
-// bind-time snapshot via apply_wol — a failed filter program
+// steps: (1) program the chip's wake filter with the
+// Wake-on-LAN options via apply_wol — a failed filter program
 // is ParkFailed, because gating without the wake filter would
 // leave the device unable to wake on magic packet; (2)
 // SET_FEATURE(DEVICE_REMOTE_WAKEUP) — a stall here only
@@ -7366,8 +7363,8 @@ async fn rx_pump(device: Arc<USBDevice>, idx: usize) {
 // device cannot signal, but TX-demand resume still works;
 // same as HID's "nothing enables remote wakeup" state).
 // Resume re-opens the port and clears the park flag; link
-// state restores via the pump's existing 32-turn sampling,
-// which resumes with the pump — no separate re-probe. The
+// state restores via `link_task`, which goes on with the
+// pump — no separate re-probe. The
 // wake-watch step resumes a port only on an observed
 // remote-wakeup edge, so idle ports stay suspended (an
 // unconditional resume would defeat autosuspend + WoL).
@@ -7427,20 +7424,24 @@ async fn suspend_r8152_port(controller: u8, hub_slot: u8, port: u8) -> SuspendOu
     // Set the park flag only if the record is still live
     // (a detach in between wins; the pass's gating of a
     // device-less port is harmless).
-    let mut g = RTL_DEVICES.lock();
-    match g.iter_mut().find(|d| {
-        d.controller == controller
-            && !d.detached
-            && d.hub_port == Some((hub_slot, port))
-            && d.slot_id == slot_id
-    }) {
-        Some(rec) => {
+    let live = {
+        let mut g = RTL_DEVICES.lock();
+        let rec = g.iter_mut().find(|d| {
+            d.controller == controller
+                && !d.detached
+                && d.hub_port == Some((hub_slot, port))
+                && d.slot_id == slot_id
+        });
+        rec.map(|rec| {
             rec.suspended = true;
             rec.wakeup_armed = armed;
-            SuspendOutcome::Parked
-        }
-        None => SuspendOutcome::NotMine,
+        })
+    };
+    if live.is_none() {
+        return SuspendOutcome::NotMine;
     }
+    usbnet::park(controller, slot_id).await;
+    SuspendOutcome::Parked
 }
 
 /// Resume one parked r8152 port: re-open the hub port, then
@@ -7466,14 +7467,18 @@ pub async fn resume_r8152_port(xhci_dev: &crate::xhci::Xhci, hub_slot: u8, port:
     if crate::attach::hub_port_is_suspended(xhci_dev.id(), hub_slot, port) {
         return false;
     }
-    let mut g = RTL_DEVICES.lock();
-    match g.get_mut(idx) {
-        Some(rec) if !rec.detached && rec.suspended => {
-            rec.suspended = false;
-            true
+    let slot_id = {
+        let mut g = RTL_DEVICES.lock();
+        match g.get_mut(idx) {
+            Some(rec) if !rec.detached && rec.suspended => {
+                rec.suspended = false;
+                rec.slot_id
+            }
+            _ => return false,
         }
-        _ => false,
-    }
+    };
+    usbnet::unpark(xhci_dev.id(), slot_id);
+    true
 }
 
 /// Hub ports holding a parked (suspended, non-detached) r8152
@@ -7550,8 +7555,7 @@ fn probe(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<(), UsbPr
 }
 
 /// Detach hook for a slot: tombstone every RTL record bound to
-/// it and unregister its net iface. The pump exits at its next
-/// `pump_should_continue` check once `pump_running` clears;
+/// it and unregister its net iface. Its tasks end;
 /// TX resolves to `None` instead of retargeting a later device
 /// (records are never removed — the ECM/NCM rule: net-registry
 /// TX cookies are record indices). Unknown slots no-op; repeat
@@ -7580,6 +7584,7 @@ fn probe(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<(), UsbPr
 /// contract with an unconditional `Ok(())` (#893: a hook
 /// reports failure with `Err(())`, never by panicking).
 pub fn detach_r8152_slot(controller: u8, slot_id: u8) -> Result<(), ()> {
+    usbnet::detach(controller, slot_id);
     let ifaces: Vec<String> = {
         let mut g = RTL_DEVICES.lock();
         let mut names = Vec::new();
@@ -7600,27 +7605,19 @@ pub fn detach_r8152_slot(controller: u8, slot_id: u8) -> Result<(), ()> {
 }
 
 /// Wholesale variant of [`detach_r8152_slot`] for controller
-/// recovery (`attach::detach_all_bindings`): tombstone every
-/// RTL binding on `controller` and unregister its net iface,
-/// regardless of slot. Infallible and idempotent, same pump-exit and
-/// never-remove reasoning as [`detach_r8152_slot`], and the
-/// same #789 mirror verdict (no clear call owed).
-pub fn detach_all_r8152(controller: u8) {
-    let ifaces: Vec<String> = {
-        let mut g = RTL_DEVICES.lock();
-        let mut names = Vec::new();
-        for dev in g
-            .iter_mut()
-            .filter(|d| d.controller == controller && !d.detached)
-        {
-            dev.detached = true;
-            dev.pump_running = false;
-            names.push(dev.iface_name.clone());
-        }
-        names
+/// recovery (`attach::detach_all_bindings`): every RTL binding on
+/// `controller` goes, but for those of the devices in the slots `keep`, which
+/// go on after the reset. Same #789 mirror verdict (no clear call owed).
+pub fn detach_all_r8152(controller: u8, keep: &[u8]) {
+    let slots: Vec<u8> = {
+        let g = RTL_DEVICES.lock();
+        let live = g
+            .iter()
+            .filter(|d| d.controller == controller && !d.detached);
+        live.map(|d| d.slot_id).collect()
     };
-    for name in ifaces {
-        let _ = narf_net::iface::unregister(&name);
+    for slot_id in slots.into_iter().filter(|slot| !keep.contains(slot)) {
+        let _ = detach_r8152_slot(controller, slot_id);
     }
 }
 
@@ -8586,7 +8583,7 @@ pub mod tests {
             RTL_DEVICES.lock().clear();
             return TestResult::Fail("repeat/unknown detach must not change the registry");
         }
-        detach_all_r8152(0);
+        detach_all_r8152(0, &[]);
         if tx_target(1).is_some() || narf_net::iface::lookup(&name9).is_some() {
             RTL_DEVICES.lock().clear();
             return TestResult::Fail("wholesale detach must clear every binding");

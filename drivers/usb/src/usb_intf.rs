@@ -322,7 +322,7 @@ pub fn ep0_descriptor(dev: &UsbDev) -> [u8; 7] {
     let maxp0 = u16::from(dev.descriptor[7]);
     let maxp = if dev.slot == 0 {
         64
-    } else if matches!(dev.speed, PortSpeed::Super | PortSpeed::SuperPlus) {
+    } else if matches!(dev.speed(), PortSpeed::Super | PortSpeed::SuperPlus) {
         if maxp0 <= 16 {
             1u16 << maxp0
         } else {
@@ -341,7 +341,7 @@ pub fn ep0_descriptor(dev: &UsbDev) -> [u8; 7] {
 /// named `name`, bound to `usb` (`usb_generic_driver_probe` binds every
 /// device, authorized or not).
 pub(crate) fn publish_device(k: &Arc<Kobject>, path: &str, name: &str, dev: &UsbDev) {
-    publish_endpoint(k, ep0_descriptor(dev), dev.speed);
+    publish_endpoint(k, ep0_descriptor(dev), dev.speed());
     k.add_symlink(
         String::from("driver"),
         format!("{}bus/usb/drivers/usb", up_to_root(path)),
@@ -421,7 +421,7 @@ fn publish_setting(dev: &UsbDev, k: &Arc<Kobject>, iface: u8) -> Vec<String> {
     }
     alt_endpoints(config, iface, alt)
         .into_iter()
-        .map(|d| publish_endpoint(k, d, dev.speed))
+        .map(|d| publish_endpoint(k, d, dev.speed()))
         .collect()
 }
 

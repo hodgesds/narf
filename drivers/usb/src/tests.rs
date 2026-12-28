@@ -9800,6 +9800,20 @@ fn smoke_uac_bind_plan_uac2_clock_selector() -> TestResult {
 }
 kernel_test_in!("drivers/usb/uac", smoke_uac_bind_plan_uac2_clock_selector);
 
+/// After a reset only the clock selector is set at once. The interface, the rate
+/// and the mixer have their own time.
+fn smoke_uac_reset_sets_the_clock_selector() -> TestResult {
+    use crate::uac::{build_bind_plan, choose_stream_default, reset_steps, UacTopology};
+    let topo = UacTopology::parse(&uac2_selector_clock_mixer_config()).expect("topo");
+    let choice = choose_stream_default(&topo.streams[0], topo.version).expect("choice");
+    let plan = build_bind_plan(&topo, 1, &[choice]);
+    if reset_steps(plan.clone()) != plan[2..4] {
+        return TestResult::Fail("a reset sends more or less than the selector's requests");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/uac", smoke_uac_reset_sets_the_clock_selector);
+
 fn smoke_uac_selector_pin_switch_needed() -> TestResult {
     use crate::uac::{record_response, selector_pin_switch_needed, BindOutcome, ResponseSlot};
     let mut outcome = BindOutcome::default();
@@ -12311,6 +12325,58 @@ kernel_test_in!(
     smoke_uvc_v4l2_controls_from_descriptors_e2e
 );
 
+/// `uvc_resume` after a reset: the streaming interface gets
+/// SET_INTERFACE(0) before anything else, then the control that somebody
+/// changed gets its value again. The others are the camera's own.
+fn smoke_uvc_reset_resume_restores_the_controls() -> TestResult {
+    narf_drivers_video::devfs_bridge::__reset_for_test();
+    crate::uvc::__reset_uvc_for_test();
+    let transport = Arc::new(FixtureTransport::new(false, false, Vec::new()));
+    transport.set_control_table(uvc_fixture_control_table());
+    let bound = narf_scheduler::block_on(crate::uvc::try_bind_video_with_transport(
+        &*transport,
+        7,
+        &uvc_fixture_config_blob_with_controls(),
+        None,
+    ));
+    let Ok(idx) = bound else {
+        return TestResult::Fail("bind against the modelled controls camera failed");
+    };
+    let node = crate::uvc::UVC_DEVICES.lock()[idx].video_node;
+    const BRIGHTNESS: u32 = 0x0098_0900;
+    let set = crate::uvc::control_set_with(&*transport, node, BRIGHTNESS, 10);
+    if narf_scheduler::block_on(set).is_err() {
+        return TestResult::Fail("setting the brightness failed");
+    }
+    let before = transport.log().len();
+    narf_scheduler::block_on(crate::uvc::reset_resume_with(&*transport, 7));
+    let sent = transport.log().split_off(before);
+    if !matches!(
+        &sent[..],
+        [FixtureXfer::SetInterface { alt: 0, .. }, FixtureXfer::SetControl(2, 0x02, value)]
+            if value[..] == [10, 0]
+    ) {
+        return TestResult::Fail("wrong requests after the reset");
+    }
+    // A camera on another slot was not reset.
+    narf_scheduler::block_on(crate::uvc::reset_resume_with(&*transport, 8));
+    if transport.log().len() != before + sent.len() {
+        return TestResult::Fail("another device's reset reached the camera");
+    }
+    // After a reset of the controller it stays, if it goes on.
+    crate::uvc::detach_all_uvc(0, &[7]);
+    let kept = crate::uvc::is_bound(0, 7);
+    crate::uvc::detach_all_uvc(0, &[]);
+    if !kept || crate::uvc::is_bound(0, 7) {
+        return TestResult::Fail("the wrong camera went with the reset");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/uvc",
+    smoke_uvc_reset_resume_restores_the_controls
+);
+
 /// Menu and boolean controls and the frame rate, end to end against the
 /// modelled camera: auto exposure is read through GET_RES (no GET_MIN/MAX,
 /// which UVC does not define for it) and exposed as a V4L2 menu of the
@@ -13216,7 +13282,7 @@ fn smoke_uvc_detach_drops_binding_and_node() -> TestResult {
     if crate::uvc::attached_uvc_count() != 1 {
         return TestResult::Fail("repeat/unknown detach must not change the registry");
     }
-    crate::uvc::detach_all_uvc(0);
+    crate::uvc::detach_all_uvc(0, &[]);
     if crate::uvc::attached_uvc_count() != 0 {
         return TestResult::Fail("wholesale detach must clear every binding");
     }

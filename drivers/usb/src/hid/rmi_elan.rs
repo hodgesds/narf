@@ -2670,6 +2670,53 @@ fn deliver_aside(binding: &Arc<RmiElanBinding>) -> usize {
     pushed
 }
 
+/// Whether a pad is bound on `slot_id`.
+pub(crate) fn is_bound(controller: u8, slot_id: u8) -> bool {
+    let bindings = RMI_ELAN_DEVICES.of(controller).lock();
+    bindings.iter().any(|b| b.slot_id == slot_id)
+}
+
+/// `hid_reset_resume` for the pad `dev`: its interface is started again, and an
+/// Elan pad gets its mode and its LED back. The modes of an RMI4 pad follow in
+/// [`resume_binding`], as Linux has one function for both kinds of resume.
+/// False if the pad cannot go on.
+pub(crate) async fn reset_resume(xhci_dev: &Xhci, dev: &crate::usbdev::UsbDev, cfg: &[u8]) -> bool {
+    let binding = {
+        let bindings = RMI_ELAN_DEVICES.of(xhci_dev.id()).lock();
+        bindings.iter().find(|b| b.slot_id == dev.slot).cloned()
+    };
+    let Some(binding) = binding else {
+        return false;
+    };
+    let _ = binding
+        .pump
+        .lock()
+        .release_all(binding.x_range, binding.y_range, &binding.evdev_node);
+    let Some(hi) = super::raw::restart_published(dev, cfg, binding.interface_num).await else {
+        return false;
+    };
+    let len = u32::from(hi.in_ep.max_packet).max(64);
+    if xhci_dev
+        .arm_interrupt_in(dev.slot, binding.in_dci, len)
+        .is_err()
+    {
+        return false;
+    }
+    let RmiElanKind::Elan { io, .. } = &binding.kind else {
+        return true;
+    };
+    // hid-elan of Linux leaves a pad that was reset in its mouse mode.
+    let lit = binding.mute_led.lock().driven();
+    io.with(|io| {
+        let done = io.set_feature(&elan::encode_absolute_mode_feature());
+        if lit {
+            let _ = io.set_feature(&elan::encode_mute_led(true));
+        }
+        done.is_ok()
+    })
+    .unwrap_or(false)
+}
+
 /// Suspend every touchpad bound on `controller`; returns how many
 /// refused.
 pub(crate) async fn suspend_touchpads(controller: u8) -> usize {
@@ -3001,10 +3048,13 @@ pub fn recovery_rebind_action(epoch_changed: bool, binding_present: bool) -> Rec
 /// userspace never saw the releases — a stuck contact survived
 /// the recovery that was supposed to clear it. Same release the
 /// pump-error and mouse-mode paths already perform.
-pub fn unregister_all_rmi_elan(controller: u8) {
+///
+/// The pads in the slots `keep` stay: they go on ([`reset_resume`]).
+pub fn unregister_all_rmi_elan(controller: u8, keep: &[u8]) {
     let bindings: Vec<Arc<RmiElanBinding>> = {
         let g = RMI_ELAN_DEVICES.of(controller).lock();
-        g.clone()
+        let gone = g.iter().filter(|b| !keep.contains(&b.slot_id));
+        gone.cloned().collect()
     };
     for binding in &bindings {
         if recovery_rebind_action(true, true) == RecoveryRebindAction::ReleaseAndReprobe {

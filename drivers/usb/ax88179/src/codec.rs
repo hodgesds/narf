@@ -66,11 +66,13 @@ pub const AX_MEDIUM_EN_125MHZ: u16 = 0x08;
 pub const AX_MEDIUM_PS: u16 = 0x200;
 /// Monitor mode + bits.
 pub const AX_MONITOR_MOD: u16 = 0x24;
+pub const AX_MONITOR_MODE_RWLC: u8 = 0x02;
 pub const AX_MONITOR_MODE_RWMP: u8 = 0x04;
 pub const AX_MONITOR_MODE_PMEPOL: u8 = 0x20;
 pub const AX_MONITOR_MODE_PMETYPE: u8 = 0x40;
 /// PHY power / reset control + bits.
 pub const AX_PHYPWR_RSTCTL: u16 = 0x26;
+pub const AX_PHYPWR_RSTCTL_BZ: u16 = 0x0010;
 pub const AX_PHYPWR_RSTCTL_IPRL: u16 = 0x0020;
 pub const AX_PHYPWR_RSTCTL_AT: u16 = 0x1000;
 /// RX bulk-IN queue control.

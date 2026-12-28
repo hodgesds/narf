@@ -10,8 +10,8 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::hid::raw::{
-    hid_interface_offsets, hid_name, hid_phys, leds_off, max_input_report, parse_interface,
-    slot_name, with_id_byte, BOOT_KEYBOARD,
+    hid_interface_offsets, hid_name, hid_phys, interface, leds_off, max_input_report,
+    parse_interface, slot_name, with_id_byte, BOOT_KEYBOARD,
 };
 use crate::usbdev::{self, UsbDevSpec};
 use crate::xhci::{EndpointKind, PortSpeed};
@@ -79,6 +79,23 @@ fn smoke_raw_interface_walk() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/hid/raw", smoke_raw_interface_walk);
+
+/// `hid_reset_resume` finds the interface of a binding again.
+fn smoke_raw_interface_by_number() -> TestResult {
+    let cfg = yubikey_config();
+    let Some(&at) = hid_interface_offsets(&cfg).last() else {
+        return TestResult::Fail("no HID interface");
+    };
+    let number = cfg[at + 2];
+    if interface(&cfg, number) != parse_interface(&cfg, at) {
+        return TestResult::Fail("another interface was found");
+    }
+    if interface(&cfg, 200).is_some() {
+        return TestResult::Fail("an interface that is not there was found");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/hid/raw", smoke_raw_interface_by_number);
 
 fn smoke_raw_max_input_report() -> TestResult {
     if max_input_report(FIDO_REPORT_DESCRIPTOR) != 64 {

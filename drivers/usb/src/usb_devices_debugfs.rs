@@ -673,7 +673,7 @@ pub(crate) fn device_record(
         port,
         count,
         devnum: dev.devnum,
-        speed: dev.speed,
+        speed: dev.speed(),
         maxchild,
         descriptor: &dev.descriptor,
         configs: dev.configs.iter().map(Vec::as_slice).collect(),

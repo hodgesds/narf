@@ -14,6 +14,7 @@
 //! supervisor, its disks and the drivers start nothing new. Then the devices
 //! whose `power/wakeup` allows it may wake the system, and the bus goes down
 //! (`xhci::sleep`). The controllers themselves follow in the device phase.
+//! EHCI, OHCI and UHCI controllers do the same in `legacy::sleep`.
 //!
 //! Hibernation leaves the buses up, because the image may go to a USB disk.
 
@@ -29,26 +30,28 @@ use crate::attach::HUBS;
 use crate::hub::UsbHub;
 use crate::usb_power::Sleeper;
 use crate::xhci::{self, Xhci};
-use crate::{attach, control, msc, reset_resume, usb_power};
+use crate::{attach, control, legacy, msc, reset_resume, usb_power};
 
 /// `USB_RESUME_TIMEOUT` and TRSMRCY: a hub port signals the resume, then
 /// the device has time to recover (`usb_port_resume`).
-const PORT_RESUME_MS: u64 = 40 + 10;
+pub(crate) const PORT_RESUME_MS: u64 = 40 + 10;
 /// `usb_port_suspend`: a device has up to 10 ms to suspend.
-const PORT_SUSPEND_MS: u64 = 10;
+pub(crate) const PORT_SUSPEND_MS: u64 = 10;
 
 /// What wakes the system on one controller.
 #[derive(Debug, Default)]
-struct Armed {
+pub(crate) struct Armed {
     /// The devices with remote wakeup set.
-    devices: Vec<Sleeper>,
+    pub(crate) devices: Vec<Sleeper>,
     /// Hub ports that suspended, in the order they went down.
-    ports: Vec<(u8, u8)>,
+    pub(crate) ports: Vec<(u8, u8)>,
+    /// A device lost its port ([`cut_off`]), so that it needs a reset.
+    cut_off: bool,
 }
 
 /// The hub ports between the devices in `slots` and the root hub, each
 /// after every port behind it. `port_of` gives the hub port of a slot.
-fn ports_above(slots: &[u8], port_of: impl Fn(u8) -> Option<(u8, u8)>) -> Vec<(u8, u8)> {
+pub(crate) fn ports_above(slots: &[u8], port_of: impl Fn(u8) -> Option<(u8, u8)>) -> Vec<(u8, u8)> {
     let port_of = &port_of;
     // USB allows five hubs in a row.
     let above =
@@ -121,6 +124,7 @@ async fn arm(xhci: &Xhci) -> Armed {
             armed.devices.push(device);
         }
     }
+    armed.cut_off = cut_off(xhci).await;
     let port_of = |slot| usb_power::hub_port_of(xhci.id(), slot);
     let slots: Vec<u8> = armed.devices.iter().map(|d| d.slot).collect();
     for (slot, port) in ports_above(&slots, port_of) {
@@ -144,6 +148,24 @@ async fn arm(xhci: &Xhci) -> Armed {
         }
     }
     armed
+}
+
+/// `usb_port_disable` of `usb_suspend`, for the devices with
+/// `USB_QUIRK_DISCONNECT_SUSPEND`. Whether there is one.
+async fn cut_off(xhci: &Xhci) -> bool {
+    let devices = usb_power::devices_to_cut_off(xhci.id());
+    for device in &devices {
+        match device.hub_port {
+            Some((slot, port)) => {
+                if let Some(hub) = hub(xhci, slot) {
+                    // Without it the device may end the sleep, no more.
+                    let _ = hub.port_disable(xhci, port).await;
+                }
+            }
+            None => xhci.disable_root_port(device.root_port),
+        }
+    }
+    !devices.is_empty()
 }
 
 /// `usb_port_resume` and `finish_port_resume` for what [`arm`] did.
@@ -202,7 +224,7 @@ async fn resume(xhci: &Xhci, armed: &Armed) {
         let _user = xhci.sleep_user();
         disarm(xhci, armed).await;
     }
-    if slept || !kept {
+    if slept || !kept || armed.cut_off {
         // The class drivers resume next. They must not find a device that lost
         // its state.
         Box::pin(reset_resume::run(xhci, kept)).await;
@@ -230,6 +252,7 @@ impl UsbSystemPm {
                 None => resume(&xhci, &Armed::default()).await,
             }
         }
+        legacy::sleep::resume_all(&armed).await;
     }
 }
 
@@ -246,6 +269,15 @@ impl AsyncSystemPm for UsbSystemPm {
             for xhci in xhci::controllers() {
                 match suspend(&xhci).await {
                     Ok(armed) => self.armed.lock().push((xhci.id(), armed)),
+                    Err(error) => {
+                        self.resume_all().await;
+                        return Err(error);
+                    }
+                }
+            }
+            for controller in legacy::controllers() {
+                match legacy::sleep::suspend(&controller).await {
+                    Ok(armed) => self.armed.lock().push((controller.id(), armed)),
                     Err(error) => {
                         self.resume_all().await;
                         return Err(error);

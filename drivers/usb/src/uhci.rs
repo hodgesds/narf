@@ -114,7 +114,12 @@ impl PortSc {
     pub const RESUME_DETECT: u16 = 1 << 6;
     pub const LOW_SPEED_DEVICE: u16 = 1 << 8;
     pub const PORT_RESET: u16 = 1 << 9;
+    pub const OVERCURRENT: u16 = 1 << 10;
+    pub const OVERCURRENT_CHANGE: u16 = 1 << 11; // W1C
     pub const SUSPEND: u16 = 1 << 12;
+    /// Bits cleared by W1C masks.
+    pub const RWC_MASK: u16 =
+        Self::CONNECT_STATUS_CHANGE | Self::PORT_ENABLE_CHANGE | Self::OVERCURRENT_CHANGE;
 
     pub fn connected(self) -> bool {
         self.0 & Self::CURRENT_CONNECT_STATUS != 0

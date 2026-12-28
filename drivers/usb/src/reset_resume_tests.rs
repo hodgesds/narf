@@ -125,6 +125,32 @@ fn smoke_usb_persist_decision() -> TestResult {
 }
 kernel_test_in!("drivers/usb/reset-resume", smoke_usb_persist_decision);
 
+/// `hub_port_init`: a reset may make a SuperSpeed device faster. Any other
+/// change of the speed means another device.
+fn smoke_usb_persist_device_may_come_back_faster() -> TestResult {
+    use PortSpeed::{Full, High, Super, SuperPlus};
+    let allowed = [(High, High), (SuperPlus, SuperPlus), (Super, SuperPlus)];
+    let refused = [(SuperPlus, Super), (Full, High), (High, Super)];
+    if !allowed.iter().all(|&(was, is)| may_change_speed(was, is))
+        || refused.iter().any(|&(was, is)| may_change_speed(was, is))
+    {
+        return TestResult::Fail("the wrong change of the speed counts as the same device");
+    }
+    let disk = device(DISK, None, 0, 8);
+    disk.set_link(Link {
+        speed: SuperPlus,
+        lanes: (2, 2),
+    });
+    if disk.speed() != SuperPlus || disk.link().lanes != (2, 2) {
+        return TestResult::Fail("the device kept its old link");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/reset-resume",
+    smoke_usb_persist_device_may_come_back_faster
+);
+
 /// A device whose only interface is of `class`.
 fn device(slot: u8, parent_slot: Option<u8>, route: Route, class: u8) -> UsbDev {
     let config = alloc::vec![9, 2, 18, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 0, class, 0, 0, 0];
@@ -176,6 +202,7 @@ fn insert_tree() {
     usbdev::__insert_dev_for_test(device(DISK, Some(HUB), 1, 8));
     msc::__insert_msc_on_for_test(CONTROLLER, DISK, 512);
     let camera = usbdev::__insert_dev_for_test(device(CAMERA, Some(HUB), 2, 14));
+    // A driver that no camera is bound to.
     let _ = camera.claim(0, Owner::Driver("uvcvideo"));
 }
 
@@ -207,10 +234,15 @@ fn kept_devices() -> Result<(), &'static str> {
         return Err("the wrong drivers go on after a reset");
     }
     let unused = device(9, None, 0, 0xff);
-    let keyboard = device(9, None, 0, CLASS_HID);
     let _ = unused.claim(0, Owner::File(1));
-    if !goes_on(&unused) || goes_on(&keyboard) {
-        return Err("a device without a driver goes on, one with a HID driver does not");
+    if !goes_on(&unused) {
+        return Err("a device without a driver does not go on");
+    }
+    // RNDIS has the name of a driver that goes on, but it does not.
+    let rndis = device(9, None, 0, 2);
+    let _ = rndis.claim(0, Owner::Driver("cdc_ether"));
+    if goes_on(&rndis) {
+        return Err("a device with a driver that has no reset_resume goes on");
     }
 
     // A full-speed disk behind a high-speed hub gets the same place again.

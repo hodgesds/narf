@@ -89,6 +89,9 @@ struct Entry {
     /// `USB_QUIRK_RESET_RESUME`: the device needs a reset after each resume.
     /// It gets one after a system sleep (`reset_resume`).
     reset_resume: bool,
+    /// `USB_QUIRK_DISCONNECT_SUSPEND`: the device ends every sleep at once
+    /// unless its port is off.
+    disconnect: bool,
     connect_ns: u64,
     suspended: bool,
     since_ns: u64,
@@ -196,7 +199,7 @@ pub(crate) fn track(dev: &UsbDev) {
                 .configs
                 .first()
                 .is_some_and(|c| c.get(7).is_some_and(|a| a & 0x20 != 0)),
-        super_speed: matches!(dev.speed, PortSpeed::Super | PortSpeed::SuperPlus),
+        super_speed: matches!(dev.speed(), PortSpeed::Super | PortSpeed::SuperPlus),
         runtime_auto: None,
         delay_ms: AUTOSUSPEND_DELAY_S
             .load(Ordering::Relaxed)
@@ -205,6 +208,7 @@ pub(crate) fn track(dev: &UsbDev) {
         // device may not be reset.
         persist: quirks & crate::usb_quirks::flags::RESET == 0,
         reset_resume: quirks & crate::usb_quirks::flags::RESET_RESUME != 0,
+        disconnect: quirks & crate::usb_quirks::flags::DISCONNECT_SUSPEND != 0,
         connect_ns: now,
         suspended: false,
         since_ns: now,
@@ -366,11 +370,30 @@ pub(crate) fn suspended_devices(controller: u8) -> Vec<Sleeper> {
     devices
 }
 
+/// The holder of the wakeup source of the device in `(controller, slot)`.
+pub(crate) fn wakeup_device(controller: u8, slot: u8) -> Option<WakeupDevice> {
+    let g = DEVICES.lock();
+    let e = g
+        .iter()
+        .find(|e| (e.key.0, e.key.1) == (controller, slot))?;
+    Some(WakeupDevice::Usb(e.name))
+}
+
 /// The devices of `controller` that may wake the system (`device_may_wakeup`).
 pub(crate) fn wakeup_devices(controller: u8) -> Vec<Sleeper> {
     matching(|e| e.key.0 == controller)
         .iter()
         .filter(|e| wakeup::device_may_wakeup(WakeupDevice::Usb(e.name)))
+        .map(Sleeper::from)
+        .collect()
+}
+
+/// The devices of `controller` whose port has to be off in a sleep of the
+/// system (`USB_QUIRK_DISCONNECT_SUSPEND`). A SuperSpeed port is in U3 then,
+/// which is all that `hub_port_disable` does with it.
+pub(crate) fn devices_to_cut_off(controller: u8) -> Vec<Sleeper> {
+    matching(|e| e.key.0 == controller && e.disconnect && !e.super_speed)
+        .iter()
         .map(Sleeper::from)
         .collect()
 }
@@ -408,12 +431,14 @@ fn root_hub_device(busnum: u8) -> WakeupDevice {
     WakeupDevice::Usb(UsbName::new(busnum, []))
 }
 
-/// `power/wakeup` of the root hub of bus `busnum`, whose kobject is `k`. It can
-/// always wake the system (`usb_add_hcd`), and does so for a connect or a
-/// disconnect once the file says `enabled`.
-pub(crate) fn publish_root_hub(k: &Arc<Kobject>, busnum: u8) {
-    let device = wakeup::usb_device_init_wakeup(UsbName::new(busnum, []), true, false);
-    pm_wakeup_attr_group(k, device, true);
+/// `power/wakeup` of root hub `hub`, whose kobject is `k`. It can wake the
+/// system (`usb_add_hcd`) unless its controller has a fault there, and does so
+/// for a connect or a disconnect once the file says `enabled`.
+pub(crate) fn publish_root_hub(k: &Arc<Kobject>, hub: &crate::usbdev::RootHub) {
+    let capable = crate::legacy::controller_by_id(hub.controller)
+        .is_none_or(|controller| controller.root_hub_can_wake());
+    let device = wakeup::usb_device_init_wakeup(UsbName::new(hub.busnum, []), capable, false);
+    pm_wakeup_attr_group(k, device, capable);
 }
 
 /// `do_remote_wakeup` of a controller's USB 2 or USB 3 root hub.

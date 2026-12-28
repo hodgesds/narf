@@ -103,6 +103,9 @@ use crate::usb_port::{may_attempt, note_attempt, HubId};
 use crate::usbdev::{Owner, UsbDev};
 use crate::xhci::{EndpointConfig, EndpointKind, PortSpeed, Route, Topology};
 
+#[path = "legacy_sleep.rs"]
+pub(crate) mod sleep;
+
 /// Which legacy controller flavour a [`LegacyController`] drives.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -142,7 +145,7 @@ pub(crate) const MAX_LEGACY_CONTROLLERS: usize = 16;
 /// Register window: MMIO BAR (EHCI/OHCI) or I/O-port BAR (UHCI,
 /// x86_64 only — aarch64 has no I/O-port space to drive it with).
 #[derive(Debug)]
-enum Regs {
+enum Window {
     Mmio(MmioRegion),
     // I/O-port base is only read on x86_64; aarch64 has no I/O
     // space, so the field is intentionally unread there.
@@ -150,62 +153,109 @@ enum Regs {
     Io(u16),
 }
 
-impl Regs {
+impl Window {
     fn read32(&self, off: u64) -> u32 {
         match self {
             // SAFETY: BAR mapped by probe; offsets are the
             // controller's own register map, bounds-checked by
             // the callers against the BAR length at bring-up.
-            Regs::Mmio(m) => unsafe { m.read32(off) },
+            Window::Mmio(m) => unsafe { m.read32(off) },
             #[cfg(target_arch = "x86_64")]
             // SAFETY: I/O BAR base from the PCI function we own.
-            Regs::Io(base) => unsafe { narf_arch::x86_64::io_port::inl(base + off as u16) },
+            Window::Io(base) => unsafe { narf_arch::x86_64::io_port::inl(base + off as u16) },
             #[cfg(not(target_arch = "x86_64"))]
-            Regs::Io(_) => u32::MAX,
+            Window::Io(_) => u32::MAX,
         }
     }
     fn write32(&self, off: u64, v: u32) {
         match self {
             // SAFETY: as read32; exclusive ownership from probe.
-            Regs::Mmio(m) => unsafe { m.write32(off, v) },
+            Window::Mmio(m) => unsafe { m.write32(off, v) },
             #[cfg(target_arch = "x86_64")]
             // SAFETY: as read32.
-            Regs::Io(base) => unsafe { narf_arch::x86_64::io_port::outl(base + off as u16, v) },
+            Window::Io(base) => unsafe { narf_arch::x86_64::io_port::outl(base + off as u16, v) },
             #[cfg(not(target_arch = "x86_64"))]
-            Regs::Io(_) => {}
+            Window::Io(_) => {}
         }
     }
     fn read16(&self, off: u64) -> u16 {
         match self {
             // SAFETY: as read32.
-            Regs::Mmio(m) => unsafe { m.read16(off) },
+            Window::Mmio(m) => unsafe { m.read16(off) },
             #[cfg(target_arch = "x86_64")]
             // SAFETY: as read32.
-            Regs::Io(base) => unsafe { narf_arch::x86_64::io_port::inw(base + off as u16) },
+            Window::Io(base) => unsafe { narf_arch::x86_64::io_port::inw(base + off as u16) },
             #[cfg(not(target_arch = "x86_64"))]
-            Regs::Io(_) => u16::MAX,
+            Window::Io(_) => u16::MAX,
         }
     }
     fn write16(&self, off: u64, v: u16) {
         match self {
             // SAFETY: as read32.
-            Regs::Mmio(m) => unsafe { m.write16(off, v) },
+            Window::Mmio(m) => unsafe { m.write16(off, v) },
             #[cfg(target_arch = "x86_64")]
             // SAFETY: as read32.
-            Regs::Io(base) => unsafe { narf_arch::x86_64::io_port::outw(base + off as u16, v) },
+            Window::Io(base) => unsafe { narf_arch::x86_64::io_port::outw(base + off as u16, v) },
             #[cfg(not(target_arch = "x86_64"))]
-            Regs::Io(_) => {}
+            Window::Io(_) => {}
         }
     }
     fn write8(&self, off: u64, v: u8) {
         match self {
             // SAFETY: as read32.
-            Regs::Mmio(m) => unsafe { m.write8(off, v) },
+            Window::Mmio(m) => unsafe { m.write8(off, v) },
             #[cfg(target_arch = "x86_64")]
             // SAFETY: as read32.
-            Regs::Io(base) => unsafe { narf_arch::x86_64::io_port::outb(base + off as u16, v) },
+            Window::Io(base) => unsafe { narf_arch::x86_64::io_port::outb(base + off as u16, v) },
             #[cfg(not(target_arch = "x86_64"))]
-            Regs::Io(_) => {}
+            Window::Io(_) => {}
+        }
+    }
+}
+
+/// The registers of a controller. In a sleep of the system they are out of
+/// reach (`HCD_FLAG_HW_ACCESSIBLE`): reads give all ones, and writes go nowhere.
+#[derive(Debug)]
+struct Regs {
+    window: Window,
+    asleep: AtomicBool,
+}
+
+impl Regs {
+    fn new(window: Window) -> Self {
+        Self {
+            window,
+            asleep: AtomicBool::new(false),
+        }
+    }
+    fn asleep(&self) -> bool {
+        self.asleep.load(Ordering::SeqCst)
+    }
+    fn read32(&self, off: u64) -> u32 {
+        if self.asleep() {
+            return u32::MAX;
+        }
+        self.window.read32(off)
+    }
+    fn write32(&self, off: u64, v: u32) {
+        if !self.asleep() {
+            self.window.write32(off, v);
+        }
+    }
+    fn read16(&self, off: u64) -> u16 {
+        if self.asleep() {
+            return u16::MAX;
+        }
+        self.window.read16(off)
+    }
+    fn write16(&self, off: u64, v: u16) {
+        if !self.asleep() {
+            self.window.write16(off, v);
+        }
+    }
+    fn write8(&self, off: u64, v: u8) {
+        if !self.asleep() {
+            self.window.write8(off, v);
         }
     }
 }
@@ -533,6 +583,9 @@ pub struct LegacyController {
     irq_pending: AtomicBool,
     irq_count: AtomicU64,
     running: AtomicBool,
+    /// The PCI function, for what is in its configuration space.
+    function: Option<(BusDevice, Cap<BusDeviceCap, Write>)>,
+    sleep: sleep::Sleep,
 }
 
 impl core::fmt::Debug for LegacyController {
@@ -680,6 +733,7 @@ pub fn probe(
     };
     // INTx after publication: the handler walks CONTROLLERS.
     install_intx(&controller, &device, &cap);
+    sleep::register_pm(&controller, &device, &cap);
     log_line(format_args!(
         "  {}{}: {:04x}:{:04x} at {:?} ports={} companions={}",
         kind.name(),
@@ -721,7 +775,7 @@ fn bring_up(
             }
             narf_bus::pci::set_command(cap, device, cmd::MEM_SPACE | cmd::BUS_MASTER)
                 .map_err(|_| "pci command")?;
-            let regs = Regs::Mmio(mmio);
+            let regs = Regs::new(Window::Mmio(mmio));
             let cap_word = regs.read32(0);
             let cap_length = (cap_word & 0xFF) as u64;
             if cap_word == u32::MAX || !(0x10..=0x80).contains(&cap_length) {
@@ -747,7 +801,7 @@ fn bring_up(
             }
             narf_bus::pci::set_command(cap, device, cmd::MEM_SPACE | cmd::BUS_MASTER)
                 .map_err(|_| "pci command")?;
-            let regs = Regs::Mmio(mmio);
+            let regs = Regs::new(Window::Mmio(mmio));
             let revision = regs.read32(crate::ohci::regs::HC_REVISION as u64);
             if revision & 0xFF != 0x10 {
                 return Err("bad HcRevision");
@@ -783,7 +837,7 @@ fn bring_up(
                     (v & !0xFFFF) | u32::from(crate::uhci::pci_legacy::RELEASE_SMI),
                 );
             }
-            (Regs::Io(bar.phys.raw() as u16), 0, 2, 0)
+            (Regs::new(Window::Io(bar.phys.raw() as u16)), 0, 2, 0)
         }
     };
 
@@ -818,6 +872,8 @@ fn bring_up(
         irq_pending: AtomicBool::new(false),
         irq_count: AtomicU64::new(0),
         running: AtomicBool::new(false),
+        function: Some((*device, *cap)),
+        sleep: sleep::Sleep::new(),
     };
     let started = match kind {
         Kind::Ehci => controller.ehci_start(),
@@ -835,9 +891,9 @@ fn bring_up(
 }
 
 fn regs_len(regs: &Regs) -> u64 {
-    match regs {
-        Regs::Mmio(m) => m.len,
-        Regs::Io(_) => 0x20,
+    match &regs.window {
+        Window::Mmio(m) => m.len,
+        Window::Io(_) => 0x20,
     }
 }
 
@@ -868,6 +924,36 @@ fn ehci_claim_ownership(device: &BusDevice, cap: &Cap<BusDeviceCap, Write>, eecp
     }
 }
 
+/// `INTR_MASK` of the EHCI driver.
+const EHCI_INTERRUPTS: u32 = crate::ehci::UsbSts::USB_INTERRUPT
+    | crate::ehci::UsbSts::ERROR_INTERRUPT
+    | crate::ehci::UsbSts::PORT_CHANGE_DETECT
+    | crate::ehci::UsbSts::HOST_SYSTEM_ERROR
+    | crate::ehci::UsbSts::INTERRUPT_ON_ASYNC_ADVANCE;
+/// `USBCMD` of a running EHCI controller. An interrupt comes at most one
+/// microframe late.
+const EHCI_COMMAND: u32 = crate::ehci::UsbCmd::RUN_STOP
+    | crate::ehci::UsbCmd::PERIODIC_SCHEDULE_ENABLE
+    | crate::ehci::UsbCmd::ASYNC_SCHEDULE_ENABLE
+    | 1 << 16;
+/// The interrupts of a running OHCI controller.
+const OHCI_INTERRUPTS: u32 = crate::ohci::intr::MASTER_INTERRUPT_ENABLE
+    | crate::ohci::intr::WRITEBACK_DONE_HEAD
+    | crate::ohci::intr::ROOT_HUB_STATUS_CHANGE
+    | crate::ohci::intr::UNRECOVERABLE_ERROR
+    | crate::ohci::intr::SCHEDULING_OVERRUN;
+/// The lists that an OHCI controller works on.
+const OHCI_LISTS: u32 = crate::ohci::HcControl::PERIODIC_LIST_ENABLE
+    | crate::ohci::HcControl::CONTROL_LIST_ENABLE
+    | crate::ohci::HcControl::BULK_LIST_ENABLE;
+/// `USBINTR` of a running UHCI controller: timeout and CRC, resume, interrupt
+/// on complete, short packet.
+const UHCI_INTERRUPTS: u16 = 0xF;
+/// `USBCMD` of a running UHCI controller.
+const UHCI_COMMAND: u16 = crate::uhci::UsbCmd::RUN_STOP
+    | crate::uhci::UsbCmd::CONFIGURE_FLAG
+    | crate::uhci::UsbCmd::MAX_PACKET;
+
 /// A qTD that is not active and leads nowhere.
 fn write_stop_qtd(arena: &Arena, slot: u32) {
     let phys = arena.slot_phys(slot);
@@ -879,6 +965,18 @@ fn write_stop_qtd(arena: &Arena, slot: u32) {
 impl LegacyController {
     fn op(&self, off: usize) -> u64 {
         self.op_off + off as u64
+    }
+
+    /// Where the schedules are.
+    fn ehci_set_schedules(&self) {
+        use crate::ehci::op_regs;
+        let (base, head) = {
+            let inner = self.inner.lock();
+            (inner.arena.base(), inner.arena.slot_phys(inner.async_head))
+        };
+        self.regs.write32(self.op(op_regs::CTRLDSSEGMENT), 0);
+        self.regs.write32(self.op(op_regs::PERIODICLISTBASE), base);
+        self.regs.write32(self.op(op_regs::ASYNCLISTADDR), head);
     }
 
     fn ehci_start(&self) -> Result<(), &'static str> {
@@ -901,7 +999,8 @@ impl LegacyController {
         // Schedule memory: periodic frame list of terminated
         // entries; async ring with one reclaim-head dummy QH
         // whose overlay qTD is terminated/inactive.
-        {
+        // A controller that starts again after a sleep has them already.
+        if self.inner.lock().async_head == 0 {
             let mut inner = self.inner.lock();
             let base = inner.arena.base();
             for i in 0..1024u32 {
@@ -920,35 +1019,14 @@ impl LegacyController {
             inner.stop_qtd = stop;
             write_stop_qtd(&inner.arena, stop);
         }
-        let base = self.inner.lock().arena.base();
-        let head_phys = {
-            let inner = self.inner.lock();
-            inner.arena.slot_phys(inner.async_head)
-        };
-        self.regs.write32(self.op(op_regs::CTRLDSSEGMENT), 0);
-        self.regs.write32(self.op(op_regs::PERIODICLISTBASE), base);
-        self.regs
-            .write32(self.op(op_regs::ASYNCLISTADDR), head_phys);
+        self.ehci_set_schedules();
         self.regs.write32(self.op(op_regs::FRINDEX), 0);
         // Clear latched status, enable interrupts.
         self.regs.write32(self.op(op_regs::USBSTS), 0x3F);
-        self.regs.write32(
-            self.op(op_regs::USBINTR),
-            UsbSts::USB_INTERRUPT
-                | UsbSts::ERROR_INTERRUPT
-                | UsbSts::PORT_CHANGE_DETECT
-                | UsbSts::HOST_SYSTEM_ERROR
-                | UsbSts::INTERRUPT_ON_ASYNC_ADVANCE,
-        );
-        // Run with both schedules; interrupt threshold 1
-        // microframe for prompt completion.
-        self.regs.write32(
-            self.op(op_regs::USBCMD),
-            UsbCmd::RUN_STOP
-                | UsbCmd::PERIODIC_SCHEDULE_ENABLE
-                | UsbCmd::ASYNC_SCHEDULE_ENABLE
-                | (1 << 16),
-        );
+        self.regs
+            .write32(self.op(op_regs::USBINTR), EHCI_INTERRUPTS);
+        // Run with both schedules.
+        self.regs.write32(self.op(op_regs::USBCMD), EHCI_COMMAND);
         if !wait_until(100, || {
             self.regs.read32(self.op(op_regs::USBSTS)) & UsbSts::HC_HALTED == 0
         }) {
@@ -1022,23 +1100,15 @@ impl LegacyController {
                 | intr::ROOT_HUB_STATUS_CHANGE
                 | intr::OWNERSHIP_CHANGE,
         );
-        self.regs.write32(
-            regs::HC_INTERRUPT_ENABLE as u64,
-            intr::MASTER_INTERRUPT_ENABLE
-                | intr::WRITEBACK_DONE_HEAD
-                | intr::ROOT_HUB_STATUS_CHANGE
-                | intr::UNRECOVERABLE_ERROR
-                | intr::SCHEDULING_OVERRUN,
-        );
+        self.regs
+            .write32(regs::HC_INTERRUPT_ENABLE as u64, OHCI_INTERRUPTS);
         // Operational with periodic/control/bulk lists enabled,
-        // CBSR 1:1.
-        let control = HcControl(
-            HcControl::PERIODIC_LIST_ENABLE
-                | HcControl::CONTROL_LIST_ENABLE
-                | HcControl::BULK_LIST_ENABLE,
-        )
-        .with_hcfs(Hcfs::Operational);
+        // CBSR 1:1. The firmware said whether the wakeup is wired up.
+        let wired = control & HcControl::REMOTE_WAKEUP_CONNECTED;
+        let control = HcControl(OHCI_LISTS | wired).with_hcfs(Hcfs::Operational);
         self.regs.write32(regs::HC_CONTROL as u64, control.0);
+        // DeviceRemoteWakeupEnable: a connect ends a suspend of the bus.
+        self.regs.write32(regs::HC_RH_STATUS as u64, 1 << 15);
         // Root-hub global power, then per-port power.
         self.regs.write32(regs::HC_RH_STATUS as u64, 1 << 16);
         for port in 0..self.n_ports {
@@ -1052,7 +1122,7 @@ impl LegacyController {
     }
 
     fn uhci_start(&self) -> Result<(), &'static str> {
-        use crate::uhci::{regs, UsbCmd, UsbSts};
+        use crate::uhci::{regs, UsbCmd};
         // Global reset (asserted >= 10 ms), then HC reset.
         self.regs.write16(regs::USBCMD as u64, UsbCmd::GLOBAL_RESET);
         delay_ms(50);
@@ -1066,8 +1136,9 @@ impl LegacyController {
             return Err("uhci reset timeout");
         }
         // Skeleton: frame list -> interrupt QH -> async QH ->
-        // terminate. Both QHs start with terminated elements.
-        {
+        // terminate. Both QHs start with terminated elements. A controller
+        // that starts again after a sleep has them already.
+        if self.inner.lock().uhci_intr_qh == 0 {
             let mut inner = self.inner.lock();
             let intr_qh = inner.arena.alloc().ok_or("arena")?;
             let async_qh = inner.arena.alloc().ok_or("arena")?;
@@ -1084,20 +1155,27 @@ impl LegacyController {
                 inner.arena.write32(base + i * 4, intr_phys | 0b110);
             }
         }
-        let base = self.inner.lock().arena.base();
-        self.regs.write32(regs::FRBASEADD as u64, base);
-        self.regs.write16(regs::FRNUM as u64, 0);
-        self.regs.write8(regs::SOFMOD as u64, 0x40);
-        self.regs.write16(regs::USBSTS as u64, 0x3F);
-        // Timeout/CRC, resume, interrupt-on-complete, short packet.
-        self.regs.write16(regs::USBINTR as u64, 0xF);
-        self.regs.write16(
-            regs::USBCMD as u64,
-            UsbCmd::RUN_STOP | UsbCmd::CONFIGURE_FLAG | UsbCmd::MAX_PACKET,
-        );
-        let _ = UsbSts::HC_HALTED;
+        self.uhci_configure();
+        self.uhci_run();
         delay_ms(20);
         Ok(())
+    }
+
+    /// `configure_hc`: frames of 1 ms, from the start of the frame list.
+    fn uhci_configure(&self) {
+        use crate::uhci::regs;
+        let base = self.inner.lock().arena.base();
+        self.regs.write8(regs::SOFMOD as u64, 0x40);
+        self.regs.write32(regs::FRBASEADD as u64, base);
+        self.regs.write16(regs::FRNUM as u64, 0);
+    }
+
+    /// `start_rh`.
+    fn uhci_run(&self) {
+        use crate::uhci::regs;
+        self.regs.write16(regs::USBSTS as u64, 0x3F);
+        self.regs.write16(regs::USBINTR as u64, UHCI_INTERRUPTS);
+        self.regs.write16(regs::USBCMD as u64, UHCI_COMMAND);
     }
 
     /// Stop the controller (detach / fatal error): schedules
@@ -1168,6 +1246,10 @@ fn legacy_isr() {
 
 impl LegacyController {
     fn ack_interrupt(&self) -> bool {
+        // The line is shared with controllers that are awake.
+        if self.regs.asleep() {
+            return false;
+        }
         match self.kind {
             Kind::Ehci => {
                 use crate::ehci::{op_regs, UsbSts};
@@ -3612,17 +3694,10 @@ impl LegacyController {
         );
     }
 
-    /// Reclaim a companion-released EHCI port after disconnect.
-    fn ehci_reclaim_port(&self, port: u8) {
-        use crate::ehci::{op_regs, PortSc};
-        let off = self.op(op_regs::PORTSC_BASE + usize::from(port - 1) * 4);
-        let v = self.regs.read32(off);
-        if v & PortSc::PORT_OWNER != 0 && v & PortSc::CURRENT_CONNECT_STATUS == 0 {
-            self.regs.write32(
-                off,
-                (v & !PortSc::RWC_MASK & !PortSc::PORT_OWNER) | PortSc::PORT_POWER,
-            );
-        }
+    /// Whether a companion has the EHCI port `port`. The hardware gives it
+    /// back when its device goes (EHCI §4.2.2), or with a reset.
+    fn companion_owns(&self, port: u8) -> bool {
+        self.port_status(port).1 & crate::ehci::PortSc::PORT_OWNER != 0
     }
 
     async fn ohci_port_reset(&self, port: u8) -> PortOutcome {
@@ -4486,6 +4561,7 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
     let mut root_companion: Vec<u8> = Vec::new();
     let mut root_retry: BTreeMap<u8, u64> = BTreeMap::new();
     loop {
+        controller.begin_round().await;
         // A controller may show the end of a cycle only after it took the
         // doorbell back.
         controller.ack_advance();
@@ -4542,15 +4618,7 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
         }
         Box::pin(clear_translators(&controller, &bound)).await;
         run_authorization(&controller, &mut bound).await;
-        // Companion-released ports: reclaim after disconnect.
-        root_companion.retain(|port| {
-            if controller.port_connected(*port) {
-                true
-            } else {
-                controller.ehci_reclaim_port(*port);
-                false
-            }
-        });
+        root_companion.retain(|&port| controller.companion_owns(port));
         // Root connects.
         for port in 1..=controller.n_ports {
             if root_slot.contains_key(&port) || root_companion.contains(&port) {
@@ -4782,6 +4850,7 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
                 Box::pin(crate::usb_port::apply_legacy_hub_power(&hub.usb, &empty)).await;
             }
         }
+        controller.end_round();
         narf_time::sleep_ms(10).await;
     }
 }
@@ -4944,20 +5013,20 @@ mod legacy_tests {
 
     /// A controller over ordinary memory in place of its registers. It
     /// "runs" when the test moves the frame counter.
-    fn rig(kind: Kind) -> Option<(LegacyController, DmaBuffer)> {
+    pub(super) fn rig(kind: Kind) -> Option<(LegacyController, DmaBuffer)> {
         let window = narf_io::alloc_coherent_masked(4096, DomainId::HOST, 0xFFFF_FFFF).ok()?;
         let mut arena = Arena::new(&narf_io::DmaDevice::coherent())?;
         let heads = [arena.alloc()?, arena.alloc()?, arena.alloc()?];
         let stop_qtd = arena.alloc()?;
         write_stop_qtd(&arena, stop_qtd);
-        let regs = Regs::Mmio(MmioRegion {
+        let regs = Regs::new(Window::Mmio(MmioRegion {
             phys: window.phys_addr(),
             virt: window.as_mut_ptr() as u64,
             len: 0x100,
             kind: narf_bus::BarKind::Mmio32 {
                 prefetchable: false,
             },
-        });
+        }));
         if kind == Kind::Ohci {
             let control = crate::ohci::HcControl(0).with_hcfs(crate::ohci::Hcfs::Operational);
             regs.write32(crate::ohci::regs::HC_CONTROL as u64, control.0);
@@ -4992,6 +5061,8 @@ mod legacy_tests {
             irq_pending: AtomicBool::new(false),
             irq_count: AtomicU64::new(0),
             running: AtomicBool::new(true),
+            function: None,
+            sleep: sleep::Sleep::new(),
         };
         Some((controller, window))
     }

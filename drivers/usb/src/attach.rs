@@ -1144,7 +1144,7 @@ pub(crate) fn take_hub(controller: u8, slot_id: u8) -> Option<HubBinding> {
 ///
 /// What this drops, exactly: the supervisor-pumped classes are
 /// cleared from their own registries (boot + report keyboards,
-/// mouse, touchpad, RMI/Elan touchpad, consumer, generic, ACM, xpad), every bound
+/// mouse, tablet, touchpad, RMI/Elan touchpad, consumer, generic, ACM, xpad), every bound
 /// MSC device is removed from `MSC_DEVICES` and unpublished via
 /// `msc::unbind_all_msc`, every bound fingerprint reader (including
 /// WBDI-bridged sensors) is removed and unpublished via
@@ -1185,23 +1185,24 @@ pub(crate) fn detach_bindings_except(controller: u8, keep: &[u8]) {
     hid::clear_boot_keyboards(controller);
     hid::keyboard::unregister_all_keyboards(controller);
     mouse::clear_mice(controller);
-    hid::touchpad::unregister_all_touchpads(controller);
-    hid::rmi_elan::unregister_all_rmi_elan(controller);
+    hid::wacom::detach_all(controller, keep);
+    hid::touchpad::unregister_all_touchpads(controller, keep);
+    hid::rmi_elan::unregister_all_rmi_elan(controller, keep);
     hid::consumer::clear_consumers(controller);
     hid::generic::unregister_all_generic(controller);
-    hid::raw::detach_all(controller);
-    crate::cdc_acm::clear_acm(controller);
-    crate::serial::port::clear_serial(controller);
+    hid::raw::detach_all(controller, keep);
+    crate::cdc_acm::clear_acm(controller, keep);
+    crate::serial::port::clear_serial(controller, keep);
     crate::xpad::clear_xpad(controller);
     crate::msc::unbind_all_msc(controller, keep);
     crate::fingerprint::unbind_all_fp(controller);
-    crate::cdc_ncm::detach_all_ncm(controller);
-    crate::r8152::detach_all_r8152(controller);
-    crate::cdc_ecm::detach_all_ecm(controller);
+    crate::cdc_ncm::detach_all_ncm(controller, keep);
+    crate::r8152::detach_all_r8152(controller, keep);
+    crate::cdc_ecm::detach_all_ecm(controller, keep);
     crate::rndis::detach_all_rndis(controller);
-    crate::ax88179::detach_all_ax(controller);
-    crate::asix::detach_all(controller);
-    crate::uvc::detach_all_uvc(controller);
+    crate::ax88179::detach_all_ax(controller, keep);
+    crate::asix::detach_all(controller, keep);
+    crate::uvc::detach_all_uvc(controller, keep);
     HUBS.of(controller)
         .lock()
         .retain(|h| keep.contains(&h.hub.slot_id));
@@ -1343,7 +1344,7 @@ impl Addressed {
                 None => dev.root_port,
                 Some(_) => crate::usb_sysfs_ext::port_on_parent(dev),
             },
-            speed: dev.speed,
+            speed: dev.speed(),
             route: dev.route,
             root_port: dev.root_port,
             parent_hub_slot: dev.parent_slot,
@@ -1951,7 +1952,7 @@ async fn settle_outcome(
     // types, by the boot protocol.
     if hid::raw::has_boot_keyboard(&usb)
         && boot_keyboard_authorized(xhci_dev.id(), slot_id)
-        && hid::try_bind_kbd_already_addressed(xhci_dev, slot_id, port, usb.speed, usb.hub_port())
+        && hid::try_bind_kbd_already_addressed(xhci_dev, slot_id, port, usb.speed(), usb.hub_port())
             .await
             .is_ok()
     {

@@ -3532,7 +3532,8 @@ const SPIN_UP_MS: u64 = 30_000;
 
 /// `usb_stor_reset_resume` and `uas_reset_resume`: the device in `slot_id` was
 /// reset, addressed and configured again. Its pipes are set up as they were, and
-/// its disks go on. After an error the device has to be bound anew.
+/// its disks go on, but for those whose medium was changed ([`change_medium`]).
+/// After an error the device has to be bound anew.
 pub(crate) async fn reset_resume(xhci: &Xhci, slot_id: u8, cfg: &[u8]) -> Result<(), MscError> {
     let disks = disks_in(xhci.id(), slot_id);
     let mut units = Vec::new();
@@ -3561,16 +3562,67 @@ pub(crate) async fn reset_resume(xhci: &Xhci, slot_id: u8, cfg: &[u8]) -> Result
         }
     }
     let ready_by = narf_time::Deadline::after_ms(SPIN_UP_MS);
-    for (unit, ways, removable) in &units {
+    for (unit, ways, removable) in units {
         if !unit
-            .ready_after_reset(xhci, ways, *removable, ready_by)
+            .ready_after_reset(xhci, ways, removable, ready_by)
             .await
         {
-            // LINUX-GAP: the other logical units are bound anew with it.
-            return Err(MscError::NotMsc);
+            change_medium(unit);
         }
     }
     Ok(())
+}
+
+/// `sdev->changed`: nobody goes on with a disk whose medium was changed. The
+/// block devices of this logical `unit` go, those of the others on the device
+/// stay. Once the resume is over, a task looks at the new medium
+/// (`sd_revalidate_disk`).
+fn change_medium(mut unit: MscDevice) {
+    withdraw_unit(unit.generation);
+    let Some(xhci) = xhci::controller_by_id(unit.controller) else {
+        return;
+    };
+    let slot_id = unit.slot_id;
+    let device = xhci.device_generation(slot_id);
+    crate::class_registry::spawn_probe((unit.controller, slot_id), async move {
+        let _work = xhci.begin_work().await;
+        if device.is_none() || xhci.device_generation(slot_id) != device {
+            return;
+        }
+        unit.cmd16 = false;
+        {
+            // The other units use the interface already.
+            let Some(_interface) =
+                MscIoClaim::acquire(unit.controller, slot_id, MSC_IO_CLAIM_MS, false)
+            else {
+                return;
+            };
+            // A unit without a medium has no block device, as in the bind.
+            if unit.read_geometry(&*xhci).await.is_err() {
+                return;
+            }
+        }
+        register_msc_block_device(insert_device(unit));
+    });
+}
+
+/// [`detach_msc`] for the logical unit that was bound as `generation` alone.
+fn withdraw_unit(generation: u64) {
+    let idx = {
+        let mut units = MSC_DEVICES.lock();
+        let is_it = |unit: &Option<MscDevice>| {
+            unit.as_ref()
+                .is_some_and(|unit| unit.generation == generation)
+        };
+        let idx = units.iter().position(is_it);
+        if let Some(idx) = idx {
+            units[idx] = None;
+        }
+        idx
+    };
+    if let Some(idx) = idx {
+        unregister_msc_block_device(idx);
+    }
 }
 
 /// Keep each BOT command within the xHCI endpoint's single-page DMA buffer,
@@ -3851,6 +3903,46 @@ mod block_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/msc", smoke_msc_fua_preflights_whole_request);
+
+    /// A changed medium takes the block device of its logical unit alone.
+    fn smoke_msc_changed_medium_leaves_the_other_units() -> TestResult {
+        /// A controller that no test machine has.
+        const CONTROLLER: u8 = 6;
+        let unit = |lun| MscDevice {
+            slot_id: 9,
+            bulk_in: 3,
+            bulk_out: 2,
+            lun,
+            interface: 0,
+            lba_bytes: 512,
+            last_lba: 2047,
+            cmd16: false,
+            generation: 0,
+            tag: IrqSafeSpinLock::new(1),
+            hub_port: None,
+            controller: CONTROLLER,
+            uas: None,
+        };
+        let (kept, changed) = (insert_device(unit(0)), insert_device(unit(1)));
+        let disk = |idx| UsbMscBlockDevice::from_index(idx).map(|disk| disk.generation);
+        let (before, generation) = (disk(kept), disk(changed));
+        if let Some(generation) = generation {
+            withdraw_unit(generation);
+        }
+        let (after, gone) = (disk(kept), disk(changed));
+        detach_msc(CONTROLLER, 9);
+        if gone.is_some() {
+            return TestResult::Fail("a disk with another medium kept its block device");
+        }
+        if after.is_none() || after != before {
+            return TestResult::Fail("another logical unit lost its block device");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/msc",
+        smoke_msc_changed_medium_leaves_the_other_units
+    );
 
     /// A system suspend waits for a command that runs, and the block layer
     /// keeps new ones back until the resume. The disk is on no slot, and no

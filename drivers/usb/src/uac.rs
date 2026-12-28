@@ -2608,21 +2608,8 @@ pub async fn try_bind_audio_already_addressed(
     ids: (u16, u16),
     cfg: &[u8],
 ) -> Result<usize, UacError> {
-    let mut topo = UacTopology::parse(cfg)?;
-    topo.apply_rate_control_quirk(ids.0, ids.1);
+    let (topo, choices, plan) = plan_for(ids, cfg)?;
     let ac_iface = topo.ac_iface;
-    let cfg_value = if cfg.len() >= 9 { cfg[5] } else { 1 };
-
-    let mut choices: Vec<StreamChoice> = Vec::new();
-    for stream in &topo.streams {
-        if let Some(c) = choose_stream_default(stream, topo.version) {
-            choices.push(c);
-        }
-    }
-    // Playback streams first, matching the plan's documented order.
-    choices.sort_by_key(|c| c.capture);
-
-    let plan = build_bind_plan(&topo, cfg_value, &choices);
     let outcome = execute_bind_plan(xhci_dev, slot_id, &plan).await?;
 
     // Find iso endpoints in any AudioStreaming alt setting. May be
@@ -2669,6 +2656,64 @@ pub async fn try_bind_audio_already_addressed(
         controller: xhci_dev.id(),
     });
     Ok(idx)
+}
+
+/// The topology of the device `ids` with the configuration `cfg`, the streams to
+/// use of it, and the conversation of its bind.
+fn plan_for(
+    ids: (u16, u16),
+    cfg: &[u8],
+) -> Result<(UacTopology, Vec<StreamChoice>, Vec<ControlStep>), UacError> {
+    let mut topo = UacTopology::parse(cfg)?;
+    topo.apply_rate_control_quirk(ids.0, ids.1);
+    let cfg_value = if cfg.len() >= 9 { cfg[5] } else { 1 };
+
+    let mut choices: Vec<StreamChoice> = Vec::new();
+    for stream in &topo.streams {
+        if let Some(c) = choose_stream_default(stream, topo.version) {
+            choices.push(c);
+        }
+    }
+    // Playback streams first, matching the plan's documented order.
+    choices.sort_by_key(|c| c.capture);
+
+    let plan = build_bind_plan(&topo, cfg_value, &choices);
+    Ok((topo, choices, plan))
+}
+
+/// The steps of a bind that a device needs again after a reset: its clock
+/// selectors are at their defaults. The next `prepare` of a stream selects the
+/// interface and the rate, and [`resume_uac_devices`] sets the mixer.
+pub(crate) fn reset_steps(mut plan: Vec<ControlStep>) -> Vec<ControlStep> {
+    plan.retain(|step| {
+        step.set_selector_pin_if_differs.is_some()
+            || matches!(step.slot, ResponseSlot::ClockSelectorCur { .. })
+    });
+    plan
+}
+
+/// `usb_audio_resume` as `reset_resume`: the device in `slot_id` was reset.
+/// Its open streams were stopped before the sleep.
+pub(crate) async fn reset_resume(
+    xhci_dev: &crate::xhci::Xhci,
+    slot_id: u8,
+    ids: (u16, u16),
+    cfg: &[u8],
+) -> Result<(), UacError> {
+    let (_, _, plan) = plan_for(ids, cfg)?;
+    execute_bind_plan(xhci_dev, slot_id, &reset_steps(plan)).await?;
+    let controller = xhci_dev.id();
+    let cards: Vec<_> = {
+        let devices = UAC_DEVICES.lock();
+        let here = devices
+            .iter()
+            .filter(|d| (d.controller, d.slot_id) == (controller, slot_id));
+        here.filter_map(|d| d.card.clone()).collect()
+    };
+    for card in cards {
+        card.was_reset();
+    }
+    Ok(())
 }
 
 /// Unbind every UAC device on `slot_id` of `controller`: unregister its sound

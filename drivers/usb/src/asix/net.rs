@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 use core::future::poll_fn;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use core::task::{Poll, Waker};
+use core::task::Poll;
 
 use narf_drivers_net_core::publish::{self, IfName, LinkSample};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -45,6 +45,7 @@ use super::chip::{burst, AsixError, Bus, Chip, Pipe};
 use super::hw::{self, Family, Filter, Framer, Model};
 use super::selftest;
 use crate::device::UsbError;
+use crate::usbnet::{Wakers, WAKE_MAGIC, WAKE_PHY};
 
 const EIO: i32 = 5;
 const EBUSY: i32 = 16;
@@ -76,52 +77,6 @@ pub fn errno(e: AsixError) -> i32 {
         AsixError::NoPhy | AsixError::Gone => ENODEV,
         AsixError::Invalid => EINVAL,
         AsixError::Unsupported => EOPNOTSUPP,
-    }
-}
-
-// ── waiting ───────────────────────────────────────────────────────────
-
-/// The tasks to wake when something changes.
-#[derive(Debug)]
-struct Wakers(IrqSafeSpinLock<Vec<Waker>>);
-
-impl Wakers {
-    const fn new() -> Self {
-        Self(IrqSafeSpinLock::new(Vec::new()))
-    }
-    fn add(&self, waker: &Waker) {
-        let mut all = self.0.lock();
-        if !all.iter().any(|w| w.will_wake(waker)) {
-            all.push(waker.clone());
-        }
-    }
-    /// Wake them all. Call after the change is there to be seen.
-    fn wake(&self) {
-        let all = core::mem::take(&mut *self.0.lock());
-        all.into_iter().for_each(Waker::wake);
-    }
-    /// Wait until `ready` has something; `None` at the time `until`.
-    async fn wait<T>(
-        &self,
-        until: Option<Deadline>,
-        mut ready: impl FnMut() -> Option<T>,
-    ) -> Option<T> {
-        let mut nap = until.map(narf_time::sleep_until);
-        poll_fn(|cx| {
-            if let Some(found) = ready() {
-                return Poll::Ready(Some(found));
-            }
-            self.add(cx.waker());
-            // It may have come before the registration.
-            if let Some(found) = ready() {
-                return Poll::Ready(Some(found));
-            }
-            match &mut nap {
-                Some(nap) => core::future::Future::poll(Pin::new(nap), cx).map(|()| None),
-                None => Poll::Pending,
-            }
-        })
-        .await
     }
 }
 
@@ -313,6 +268,13 @@ impl Port {
     pub fn is_removed(&self) -> bool {
         self.removed.load(Ordering::Acquire)
     }
+
+    /// The pipes work again after a reset. No halt is left.
+    pub(crate) async fn reset_resume(&self) -> bool {
+        self.halted.store(0, Ordering::Release);
+        self.bus.restart().await.is_ok()
+    }
+
     fn gone(&self) -> Option<()> {
         self.is_removed().then_some(())
     }
@@ -1232,10 +1194,6 @@ impl Port {
 
 /// The time a few requests to the device may take.
 const SOON_MS: u64 = 5_000;
-
-/// `WAKE_PHY` and `WAKE_MAGIC`.
-const WAKE_PHY: u32 = 1 << 0;
-const WAKE_MAGIC: u32 = 1 << 5;
 
 impl NicControl for Port {
     fn channels_supported(&self) -> bool {

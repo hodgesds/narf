@@ -179,8 +179,9 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   interfaces through usbhid (`hid::raw::bind_unclaimed`) and
   pumps them. EHCI root ports that train
   full/low-speed are released to a companion OHCI/UHCI via
-  `PORTSC.PortOwner`; with no companion they are logged and
-  left (EHCI has no TT of its own). UHCI is x86_64-only (I/O
+  `PORTSC.PortOwner`, which has the port until the hardware takes
+  it back when the device goes (`companion_owns`); with no
+  companion they are logged and left (EHCI has no TT of its own). UHCI is x86_64-only (I/O
   BAR); other architectures decline its probe.
   `USBDevice` is the unified class-driver handle across xHCI
   and legacy controllers: `controller_id()` is in one space
@@ -363,6 +364,12 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     event (`XHCI_COMP_MODE_QUIRK`): their supervisor looks at the ports every
     2 s and resets such a port, until each port was in U0 once. A sleep or a
     controller reset starts that again.
+  - A port of a SuperSpeed hub hangs in SS.Inactive or in compliance mode
+    (`UsbHub::needs_warm_reset`, `hub_port_warm_reset_required`). Its reset is
+    a warm one then, also the next one if a hot reset left it so
+    (`hub_port_reset`). The walk over the ports of a hub frees a hanging port
+    without a device by itself, and has the device of any other one enumerated
+    again (`port_event`).
   - USB persist (`reset_resume`, Linux `usb_reset_and_verify_device`): a device
     whose port is off after the sleep, or whose controller or hub was reset,
     goes on as the same device if its `power/persist` allows it. So does one
@@ -372,7 +379,9 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     number with those from before (`usbdev::unchanged`,
     `descriptors_changed`). Without a serial number two devices of a kind look
     the same, as in Linux. Then its configuration is set again. A device that
-    fails any of this is disconnected, with all devices behind it.
+    fails any of this is disconnected, with all devices behind it. The speed
+    has to be the one from before, but a SuperSpeed device may come back faster
+    (`may_change_speed`, `hub_port_init`).
   - The device keeps its slot number and its generation
     (`Xhci::take_slot`, `Xhci::readdress_device`), so its records, its number,
     its sysfs entries and open usbfs files stay. Receipts of earlier transfers
@@ -380,11 +389,27 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   - Hubs, disks (Bulk-Only and UAS) and devices without a driver go on in
     this way. A disk keeps its block device. Its requests wait until the pipes
     are set up again, its unit attentions are cleared, and it has up to 30 s
-    to spin up (`msc::reset_resume`). If a disk says that its removable medium
-    was changed, it is bound anew. The interfaces that a disk has for usbhid
-    or usbfs are unbound, and the supervisor probes them again
-    (`unbind_marked_interfaces`, `rebind_marked_interfaces`). A device with any
-    other driver is disconnected, and the supervisor enumerates it again.
+    to spin up (`msc::reset_resume`). If a logical unit says that its removable
+    medium was changed, its block devices go, and the unit gets new ones for the
+    new medium after the resume (`change_medium`). The other units of the
+    device go on. Interfaces that a program uses through usbfs are unbound, and
+    the supervisor probes them again (`unbind_marked_interfaces`,
+    `rebind_marked_interfaces`). `reset_resume::DRIVERS` lists the other class
+    drivers that go on: those that have a `reset_resume` in Linux. A device
+    with any other driver is disconnected, and the supervisor enumerates it
+    again.
+  - HID (`hid::raw::reset_resume`, `hid_reset_resume`): an interface goes on if
+    it still has the same report descriptor. It gets SET_IDLE and its
+    endpoints, a report that was on its way out is given up, and its input
+    driver sets the LEDs, the touch mode and the wheel resolution again
+    (`HidDriver::reset_resume`). An interface that cannot go on is bound again
+    alone. Precision touchpads, RMI4 and Elan pads and Wacom tablets do the
+    same and get their modes back.
+  - Serial: a CDC-ACM device hangs up the tty that somebody has open, as
+    `acm_reset_resume` does: the file reads its end, and the same
+    `/dev/ttyACM<N>` can be opened again with its settings
+    (`cdc_acm_bridge::hang_up`). Of the vendor adapters only the CH341 goes on.
+    The system resume of both sends the line settings again.
   - The hook does this parents first, before it lets go of the controller and
     before the class drivers resume, so it waits for none of them. While a
     driver still binds, or if the controller failed, it leaves every device to
@@ -416,15 +441,57 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     medium before. It sends the flush without asking for the mode pages, since
     it cannot clear a stall that the question may cause. If the medium was
     changed, the driver is bound anew (`module_usb::rebind`).
-  - LINUX-GAP: of the built-in drivers only those of hubs and disks have a
-    `reset_resume`. A controller other than xHCI has no USB persist, and every
-    device behind it is enumerated again. If the
-    medium of one logical unit was changed, all units of the device are bound
-    anew. A SuperSpeed device that comes back at the other SuperSpeed rate
-    counts as another device, and a hub port gets no warm reset. Of a module's
-    driver only the single transfers and the requests to its disks count as
-    work, unless its PM callback waits for more. The Wake-on-LAN setting of a
-    USB NIC does not change its `power/wakeup`.
+  - Cameras and sound cards: a camera gets SET_INTERFACE(0) and the controls
+    that somebody changed, and its stream starts again as after any sleep
+    (`uvc::reset_resume_with`). A sound card gets its clock selector back. The
+    rate and the mixer follow as after any sleep (`uac::reset_resume`).
+  - Network adapters (`usbnet`): the tasks of a driver use its device in turns
+    (`Adapter::turn`). The sleep takes their transfers back, waits up to 2 s
+    until no turn is left, and refuses frames from then on. Then the driver
+    puts its chip to sleep (`Chip::suspend`), and at the resume it starts it
+    (`Chip::resume`), with the link down until the chip reports it. After a
+    reset the bus sets the endpoints again first (`Chip::restart`). CDC-NCM
+    goes on only if the device takes the frame format from before. RNDIS has no
+    `reset_resume`, as in Linux, so such a device is bound anew. `asix` does
+    the same with tasks of its own.
+  - Wake-on-LAN (`ethtool -s <if> wol`): the r8152 and the LAN95xx turn the
+    `power/wakeup` of their device on and off with it, as their Linux drivers
+    do, and the r8152 also at the bind. With `ax88179` and `asix` it only sets
+    what the chip looks for, and `power/wakeup` is the user's. An r8152 sleeps
+    out of band (`rtl8152_down` and its variants). A LAN95xx sets its frame
+    filters and goes into SUSPEND0, into SUSPEND1 if it waits for a cable, or
+    into SUSPEND2 if nothing is to wake it.
+  - The port of a device with `USB_QUIRK_DISCONNECT_SUSPEND` goes off once
+    everything is suspended (`cut_off`), and the device gets a reset at the
+    resume.
+  - EHCI, OHCI and UHCI controllers (`legacy_sleep.rs`): the same hook holds
+    each of them, which ends the round of its supervisor (up to 10 s), sets
+    remote wakeup, suspends the hub ports above and cuts off as on xHCI. No
+    disk driver works behind them, so there is nothing to flush. Then the bus
+    stops: EHCI suspends each of its ports and halts (`ehci_bus_suspend`),
+    OHCI stops its lists and goes to UsbSuspend (`ohci_rh_suspend`), UHCI goes
+    into Global Suspend if the root hub may wake the system and otherwise only
+    halts (`suspend_rh`). Queued transfers stay in the schedules and go on
+    after the sleep. A wakeup that is pending refuses the suspend.
+  - Their PM callbacks turn the interrupts off, and the PCI layer uses D3.
+    `Regs::asleep` keeps everybody off the registers there. The root hub has
+    `power/wakeup`, off by default. The faults of single models that Linux
+    knows are in `wakes_from_bus`, `suspends_ports_first`, `uhci_wakes` and
+    `keeps_wake_signal`.
+  - At the resume a controller kept its state if EHCI still has `CONFIGFLAG`,
+    OHCI is in UsbSuspend or UsbResume without a list, and UHCI is stopped in
+    Global Suspend (`uhci_kept`; as in Linux, one that slept without it never
+    counts). The hook then signals the resume. Any other controller starts
+    anew with all ports off (`restart`), and the supervisor detaches its
+    devices and enumerates them again. EHCI comes after its companions, since
+    it takes all ports when it starts.
+  - For the snapshot of a hibernation EHCI and OHCI stop their lists and keep
+    the bus awake, and UHCI goes into Global Suspend. The restored image
+    starts all of them anew.
+  - LINUX-GAP: a controller other than xHCI has no USB persist: after a lost
+    state every device behind it is enumerated again. Of a module's driver
+    only the single transfers and the requests to its disks count as work,
+    unless its PM callback waits for more.
 - Which CPU: supervisors, class pumps without completions of their own and
   module requests run on any CPU. The slot table lock is waited for when
   another CPU holds it; `NotReady` from it means a controller reset only.
@@ -637,8 +704,8 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   three pumps park in place (yield without transfers, error
   counts, or link sampling; `pump_running` stays true, so
   resume needs no re-spawn) and detach dominates park. r8152
-  additionally reprograms its chip wake filter from the
-  bind-time snapshot via `apply_wol` — a failed filter program
+  additionally programs its chip wake filter with its
+  Wake-on-LAN options via `apply_wol` — a failed filter program
   is `ParkFailed`, because gating without the wake filter
   would leave the device unable to wake on magic packet — and
   then issues SET_FEATURE(DEVICE_REMOTE_WAKEUP) (USB 2.0
@@ -658,8 +725,8 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   observed remote-wakeup edge — the `C_PORT_SUSPEND` change
   bit (bit 2 of the high half, i.e. bit 18) of the hub port
   status word — because an unconditional resume would defeat
-  autosuspend and WoL. r8152 link state restores via the
-  pump's existing 32-turn sampling once unparked; ECM link
+  autosuspend and WoL. r8152 link state restores via its
+  link task once unparked; ECM link
   state re-reports via its notification pump. Root-port NICs
   never park (no hub to gate them). SuperSpeed/U3 is out of
   scope: the hub layer is USB-2.0-centric, so this covers the
@@ -952,11 +1019,11 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   TX adds `opts3 = len << 4` and `opts4 = TX_SIG` with a tighter
   checksum transport-offset cap (0x3FF). RX VLAN tags are delivered in-band: with VLAN
   receive enabled the driver splices the tag reported in the RX
-  descriptor back into the frame for the stack. Wake-on-LAN options are snapshotted from the device
-  at bind and programmed through the `PLA_CRWECR` config window
-  (`MAGIC` / link-on-wake / unicast / broadcast / multicast);
-  USB remote-wakeup arming is not yet wired (per-NIC suspend
-  remainder).
+  descriptor back into the frame for the stack. Wake-on-LAN options are those of the device
+  at bind, or none if its configuration has no remote wakeup. `ethtool` sets
+  them through the `PLA_CRWECR` config window
+  (`MAGIC` / link-on-wake / unicast / broadcast / multicast), and
+  they decide about `power/wakeup` (see system sleep).
 - `ax88179` binds the ASIX AX88179 (USB 3.0 GbE, reference PID
   `0b95:1790` only in v1) over vendor control transfers (`bRequest`
   is the access class: MAC `0x01`, PHY `0x02`, EEPROM `0x04`,
@@ -983,6 +1050,9 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   no verdict channel in `on_rx_frame_from`) and the multicast
   filter is programmed via the stack's `DeviceControl` hook
   (Linux `set_multicast` semantics, `ether_crc` filter hash).
+  A device without that endpoint has its link sampled every second.
+  Wake-on-LAN (magic packet, link change) and the sleep of the chip follow
+  `ax88179_suspend` and `ax88179_resume`.
   VLAN and jumbo frames remain follow-ups (ungrounded per
   audit §6).
 - `r8152` installs an `iface::DeviceControl` at bind, so registry
@@ -993,11 +1063,11 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   never reprogram, matching Linux, which leaves `PLA_RMS`
   untouched for VER_01/02/07. Because `configure` is synchronous
   and USB control transfers are async, the hook records a
-  pending bound the RX pump applies on its next turn; registry
+  pending bound that the link task applies; registry
   metadata commits after validation, with hardware following
-  within one pump turn. Version-specific FIFO tuning from
+  within a second. Version-specific FIFO tuning from
   Linux's `change_mtu` variants (`PLA_MTPS`, `PLA_TXFIFO_*`) is
-  not programmed by this path.
+  programmed at the resume from a system sleep, not by this path.
 - `lan95xx` is the core driver for the SMSC/Microchip LAN95xx
   USB 2.0 10/100 family (LAN9500 / 9500A / 9512 / 9514 / 9530 /
   9730 / 89530, issue #788): vendor control transport (`0xA1` /
@@ -1011,13 +1081,13 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   datasheet copy exists in the workspace. Deliberate limits:
   station address from EEPROM only (a device reporting no valid
   address fails the bind; the EEPROM-less fallback is a
-  follow-up); external PHY fails the bind; link state is
-  published once from the bind-time PHY read (the
-  interrupt-endpoint link-change task is a follow-up);
-  multicast programming is not implemented (receive-own only);
+  follow-up); external PHY fails the bind;
   RX checksum offload stays disabled (no RX verdict channel on
-  the USB RX path); no TSO, no VLAN insert/strip, no
-  suspend/WoL, no hub-combo verification yet.
+  the USB RX path); no TSO, no VLAN insert/strip,
+  no hub-combo verification yet. The status endpoint reports link
+  changes, and without one the PHY is read every second. The system
+  sleep and Wake-on-LAN (link change, magic packet, unicast, multicast,
+  broadcast, ARP) are in `lan95xx_sleep.rs`.
 - Address Device reserves a slot before DMA setup, retains Input/Device
   Contexts plus EP0 ring/page before DCBAA publication, and adopts them only
   after the exact command TRB succeeds. Address, Configure, Evaluate, Disable
@@ -1030,8 +1100,8 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   `asix_common.c`, `ax88172a.c` and `usbnet.c`, with the parts of phylib
   and `mii.c` they rest on (`src/asix/phy.rs`, DP83TD510E 10BASE-T1L
   included). `asix::register()` adds it to the class registry;
-  `asix::detach_all(controller)` drops the adapters of a controller that
-  is reset.
+  `asix::detach_all(controller, keep)` drops the adapters of a controller that
+  is reset, but for those that go on after it.
   - **Tasks.** One task owns the chip: every register access, link
     change, filter, address and `ethtool` request goes through it, so
     endpoint 0 has one user. Two more move received and sent frames, one
@@ -1600,13 +1670,13 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   via `dispatch_unbind` on the supervisor's detach path; NCM
   binding stays in the attach cascade and r8152 binding stays in
   its class-registry probe, and both probes decline nothing they
-  previously accepted. `cdc_ncm::detach_all_ncm()` and
-  `r8152::detach_all_r8152()` are the wholesale variants for
+  previously accepted. `cdc_ncm::detach_all_ncm(controller, keep)` and
+  `r8152::detach_all_r8152(controller, keep)` are the wholesale variants for
   controller-recovery teardown. `cdc_ecm::detach_ecm_slot(slot_id)`
   is ECM's equivalent slot teardown (same tombstone +
   unregister contract, collect-then-unregister so the net
   registry lock is never taken under the ECM registry lock)
-  with `cdc_ecm::detach_all_ecm()` as its wholesale variant.
+  with `cdc_ecm::detach_all_ecm(controller, keep)` as its wholesale variant.
   Indices are not recycled; a
   replugged adapter republishes under a fresh index.
 - `uvc::detach_uvc(slot_id)` is UVC's publication teardown — drop
@@ -1817,7 +1887,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   - **Quirks (`usb_quirks`, tables in `usb_quirks_table`):**
     `usbdev::register` sets `udev->quirks` from drivers/usb/core/quirks.c's
     `usb_quirk_list` (plus `usb_amd_resume_quirk_list` on an AMD Taishan
-    root port), toggled by `usbcore.quirks` (`VID:PID:letters`, 0644,
+    or Yangtze root port), toggled by `usbcore.quirks` (`VID:PID:letters`, 0644,
     `quirks_param_set`), before it reads the configurations; the
     interface list is matched once they are read. `usb_quirks::of*`
     answers consumers. Honoured: STRING_FETCH_255, RESET_RESUME (reset
@@ -1825,10 +1895,10 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     off, no reset after a sleep),
     HONOR_BNUMINTERFACES, DELAY_INIT, LINEAR_{U,}FRAME_INTR_BINTERVAL
     (xHCI endpoint context), DELAY_CTRL_MSG (xHCI control path),
-    HUB_SLOW_RESET, NO_BOS, FORCE_ONE_CONFIG, WINDOWS_CONFIG_REQ_SIZE.
-    LINUX-GAP (recorded only): NO_LPM, IGNORE_REMOTE_WAKEUP,
-    DISCONNECT_SUSPEND, SHORT_SET_ADDRESS_REQ_TIMEOUT, ENDPOINT_IGNORE,
-    and Yangtze detection (no PCI revision in the registry).
+    IGNORE_REMOTE_WAKEUP (never asked to wake), DISCONNECT_SUSPEND (the port
+    goes off in a system sleep), HUB_SLOW_RESET, NO_BOS, FORCE_ONE_CONFIG, WINDOWS_CONFIG_REQ_SIZE.
+    LINUX-GAP (recorded only): NO_LPM, SHORT_SET_ADDRESS_REQ_TIMEOUT,
+    ENDPOINT_IGNORE.
   - **`power/` (`usb_power`):** the generic runtime-PM group
     (`narf_power::runtime_pm_sysfs`) plus `autosuspend`, `level`,
     `connected_duration`, `active_duration` and, except on hubs,

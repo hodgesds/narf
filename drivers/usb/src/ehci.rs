@@ -242,6 +242,15 @@ impl PortSc {
     pub const PORT_POWER: u32 = 1 << 12;
     /// Port Owner: 0 = EHCI, 1 = companion (OHCI/UHCI).
     pub const PORT_OWNER: u32 = 1 << 13;
+    /// Port Test Control, bits [19:16], and its Force_Enable.
+    pub const TEST_MASK: u32 = 0xF << 16;
+    pub const TEST_FORCE_ENABLE: u32 = 0x5 << 16;
+    /// What wakes the system from a suspended controller.
+    pub const WAKE_ON_CONNECT: u32 = 1 << 20;
+    pub const WAKE_ON_DISCONNECT: u32 = 1 << 21;
+    pub const WAKE_ON_OVERCURRENT: u32 = 1 << 22;
+    pub const WAKE_MASK: u32 =
+        Self::WAKE_ON_CONNECT | Self::WAKE_ON_DISCONNECT | Self::WAKE_ON_OVERCURRENT;
     /// Bits cleared by W1C masks.
     pub const RWC_MASK: u32 =
         Self::CONNECT_STATUS_CHANGE | Self::PORT_ENABLE_CHANGE | Self::OVERCURRENT_CHANGE;

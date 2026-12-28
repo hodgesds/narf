@@ -403,7 +403,12 @@ pub fn publish_device_at(controller_path: &str, dev: &Arc<UsbDev>) {
     static_attr(&k, "bDeviceProtocol", format!("{:02x}\n", d[6]));
     static_attr(&k, "bMaxPacketSize0", format!("{}\n", d[7]));
     static_attr(&k, "bNumConfigurations", format!("{}\n", d[17]));
-    static_attr(&k, "speed", format!("{}\n", speed_text(dev.speed)));
+    {
+        let dev = dev.clone();
+        kobject_add_attr(&k, "speed", move || {
+            format!("{}\n", speed_text(dev.speed()))
+        });
+    }
     static_attr(&k, "version", format!("{}\n", version_text(dev.bcd_usb())));
     for (name, value) in [
         ("manufacturer", &dev.manufacturer),
@@ -447,7 +452,7 @@ pub fn publish_device_at(controller_path: &str, dev: &Arc<UsbDev>) {
             dev.active_config()
                 .map(|c| {
                     // SuperSpeed counts bMaxPower in 8 mA units, others 2 mA.
-                    let unit = if matches!(dev.speed, PortSpeed::Super | PortSpeed::SuperPlus) {
+                    let unit = if matches!(dev.speed(), PortSpeed::Super | PortSpeed::SuperPlus) {
                         8
                     } else {
                         2
