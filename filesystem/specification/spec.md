@@ -221,10 +221,11 @@ is not checked, and a `writev(2)` or `readv(2)` of several segments is one
 event, not one for each.
 
 `FileOps::message_ops()` is `Some` for a device whose every read and write is
-one whole message (`/dev/fuse`). `MessageOps::read_message(max, copy)` gives the
+one whole message (`/dev/fuse`, `/dev/net/tun`). `MessageOps::read_message(max, copy)` gives the
 next one of at most `max` bytes to `copy`, which puts it into the caller's
 buffer. `write_message(len, fetch)` takes one of `len` bytes or refuses it, and
-has `fetch` copy the parts it wants. All read and write calls use them in place
+has `fetch` copy the parts it wants; `write_message_parts(parts, fetch)` is the
+same for a `writev(2)` with buffers of those lengths. All read and write calls use them in place
 of `read` and `write`, also for a length of 0, and leave the position alone. A
 blocking read waits for a message in each of them; LINUX-GAP: in `io_submit(2)`
 it is `EAGAIN`.
@@ -4417,6 +4418,8 @@ caller can distinguish policy exhaustion from exhausted backing storage.
 `FsError::FileTooLarge` is a size past what the filesystem can represent
 (`s_maxbytes`: `inode_newsize_ok`, `ext4_insert_range`) and maps to Linux
 `EFBIG`, distinct from a malformed range (`InvalidData`/`EINVAL`).
+`FsError::MessageTooLong` is a message that a device cannot pass on in one piece
+and maps to Linux `EMSGSIZE`.
 `FsError::ArgumentListTooLong` is a well-formed caller-supplied list or record
 longer than the interface accepts and maps to Linux `E2BIG` (7 on every
 architecture, `include/uapi/asm-generic/errno-base.h`) — for example an Xe

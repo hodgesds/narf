@@ -3136,6 +3136,7 @@ fn open_impl_reserved(
                         narf_filesystem::FsError::OutOfMemory => 12,
                         narf_filesystem::FsError::QuotaExceeded => 122,
                         narf_filesystem::FsError::FileTooLarge => 27, // EFBIG
+                        narf_filesystem::FsError::MessageTooLong => 90, // EMSGSIZE
                         narf_filesystem::FsError::ArgumentListTooLong => 7, // E2BIG
                         // ENOTCONN. No `open` path produces it today — it is
                         // the qgroup ioctls' answer for "quotas are off" — but
@@ -7456,6 +7457,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::OutOfMemory => 12,
         narf_filesystem::FsError::QuotaExceeded => 122,
         narf_filesystem::FsError::FileTooLarge => 27, // EFBIG
+        narf_filesystem::FsError::MessageTooLong => 90, // EMSGSIZE
         narf_filesystem::FsError::ArgumentListTooLong => 7, // E2BIG
         // ENOTCONN — see `FsError::NotConnected`.
         narf_filesystem::FsError::NotConnected => 107,
@@ -14869,9 +14871,7 @@ fn transfer_iovecs_at(
 ) -> Result<(u64, usize), i64> {
     if let Some(device) = endpoint.ops.message_ops() {
         let moved = if is_write {
-            handler_sys_write::write_message(endpoint, device, count, |at, part| {
-                handler_sys_writev::fill_from_iovecs(iovecs, at, part)
-            })?
+            handler_sys_writev::write_message_vector(endpoint, device, iovecs)?
         } else {
             handler_sys_read::read_message(device, count, |message| {
                 handler_sys_readv::scatter_to_iovecs(iovecs, 0, message)

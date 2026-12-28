@@ -1007,6 +1007,9 @@ pub enum FsError {
     /// Maps to Linux `EFBIG`, distinct from a range the caller got wrong
     /// (`EINVAL`).
     FileTooLarge,
+    /// A message is longer than the device can pass on in one piece. Maps to
+    /// Linux `EMSGSIZE`.
+    MessageTooLong,
     /// A caller-supplied list or record is longer than the interface accepts.
     /// Maps to Linux `E2BIG` (7 on every architecture,
     /// `include/uapi/asm-generic/errno-base.h`).
@@ -1461,6 +1464,16 @@ pub trait MessageOps {
     /// part of it that begins at its first argument. A device looks at the front
     /// before it finds room for the rest.
     fn write_message(&self, len: usize, fetch: &mut MessageFetch<'_>) -> Result<usize, FsError>;
+
+    /// [`Self::write_message`] for a `writev(2)`, whose buffers have the lengths
+    /// `parts`. Few devices care how the caller laid the message out.
+    fn write_message_parts(
+        &self,
+        parts: &[usize],
+        fetch: &mut MessageFetch<'_>,
+    ) -> Result<usize, FsError> {
+        self.write_message(parts.iter().sum(), fetch)
+    }
 }
 
 /// Fault-contained userspace access for device ioctls, including nested
