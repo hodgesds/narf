@@ -52,7 +52,7 @@ use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 use super::addrs::AddrScope;
 use super::exception::ExceptionTable;
 use crate::fib_rules::{FibRule, RuleSet, Shown};
-use crate::netlink_route::{RTM_DELROUTE, RTN_UNICAST};
+use crate::netlink_route::{RTM_DELROUTE, RTM_NEWROUTE, RTN_UNICAST};
 use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, PrefixTrie};
@@ -195,7 +195,7 @@ impl NamespacedRoute {
         if !rule.finds_source() || flow.src != [0; 16] {
             return true;
         }
-        super::addrs::pick_source_in(self.net_ns_id, &route.iface, dst)
+        super::addrs::source_for(self.net_ns_id, &route.iface, dst)
             .is_some_and(|source| rule.has_source(key(&source)))
     }
 
@@ -366,7 +366,7 @@ impl Tables {
                 } else {
                     other_in(others, id)?
                 };
-                let (node, at) = pol_route(table, dst, oif, flow, ask)?;
+                let (node, at) = pol_route(net_ns_id, table, dst, oif, flow, ask)?;
                 let found = &table.items(node)[at];
                 let answer = match refusal(found.kind) {
                     Some(errno) => refused(errno)?,
@@ -544,9 +544,11 @@ fn learned_limit(iface: &str) -> usize {
 /// Install or refresh a route a Router Advertisement gave. It stands beside
 /// a configured route to the same prefix instead of replacing it. Returns
 /// false, and installs nothing, when the interface has [`learned_limit`] of
-/// its kind (default routers or on-link prefixes) already.
+/// its kind (default routers or on-link prefixes) already. The listeners are told of a
+/// new one, and of another preference; one with another metric takes the place of it.
 pub(crate) fn learn_in(net_ns_id: u64, route: Route) -> bool {
     let limit = learned_limit(&route.iface);
+    let replaced;
     {
         let routes = ROUTES.of_mut(net_ns_id);
         let mut tables = routes.lock();
@@ -560,11 +562,23 @@ pub(crate) fn learn_in(net_ns_id: u64, route: Route) -> bool {
                 route.gateway,
             )
         });
-        if let Some((node, at)) = known {
+        let same = known.filter(|(node, at)| g.items(*node)[*at].route.metric == route.metric);
+        if let Some((node, at)) = same {
             let r = &mut g.items_mut(node)[at];
             r.route.valid_deadline_ns = route.valid_deadline_ns;
-            r.route.pref = route.pref;
+            let old = core::mem::replace(&mut r.route.pref, route.pref);
+            drop(tables);
+            if old != route.pref {
+                tell(net_ns_id, RTM_NEWROUTE, route);
+            }
             return true;
+        }
+        replaced = known.map(|(node, at)| g.items(node)[at].route.clone());
+        if known.is_some() {
+            remove_from(g, &route.prefix, route.prefix_len, |r| {
+                let (prefix, len) = (&route.prefix, route.prefix_len);
+                r.is_learned(net_ns_id, prefix, len, &route.iface, route.gateway)
+            });
         }
         let held = g
             .inner_first()
@@ -577,10 +591,20 @@ pub(crate) fn learn_in(net_ns_id: u64, route: Route) -> bool {
         if held >= limit {
             return false;
         }
-        insert_sorted(g, NamespacedRoute::new(net_ns_id, route, true));
+        insert_sorted(g, NamespacedRoute::new(net_ns_id, route.clone(), true));
     }
+    if let Some(replaced) = replaced {
+        tell(net_ns_id, RTM_DELROUTE, replaced);
+    }
+    tell(net_ns_id, RTM_NEWROUTE, route);
     super::timer::arm_gc();
     true
+}
+
+/// `inet6_rt_notify` for a route that a router advertised.
+fn tell(net_ns_id: u64, msg_type: u16, route: Route) {
+    let group = Group::of_one(TABLE_MAIN, RTN_UNICAST, route);
+    crate::netlink_route::rtmsg_routes6(net_ns_id, msg_type, &[group]);
 }
 
 /// The neighbours `failed` did not answer. A route through one is used only
@@ -669,10 +693,19 @@ pub(crate) fn forget_learned_in(
     iface: &str,
     gateway: Option<[u8; 16]>,
 ) {
-    let routes = ROUTES.of(net_ns_id);
-    let _ = remove_from(&mut routes.lock().main, prefix, prefix_len, |r| {
-        r.is_learned(net_ns_id, prefix, prefix_len, iface, gateway)
-    });
+    let is_it = |r: &NamespacedRoute| r.is_learned(net_ns_id, prefix, prefix_len, iface, gateway);
+    let gone = {
+        let routes = ROUTES.of(net_ns_id);
+        let mut tables = routes.lock();
+        let g = &mut tables.main;
+        let known = position(g, prefix, prefix_len, is_it);
+        let gone = known.map(|(node, at)| g.items(node)[at].route.clone());
+        remove_from(g, prefix, prefix_len, is_it);
+        gone
+    };
+    if let Some(gone) = gone {
+        tell(net_ns_id, RTM_DELROUTE, gone);
+    }
     forget_orphaned_redirects();
 }
 
@@ -1029,6 +1062,7 @@ fn table_lookup(
 /// `flow` take to `dst` (`fib6_table_lookup`, `fib6_select_path`). One of several
 /// that share the packets is picked out of any device but with [`Oif::Only`].
 fn pol_route(
+    net_ns_id: u64,
     g: &mut Fib6,
     dst: &[u8; 16],
     oif: Oif<'_>,
@@ -1039,11 +1073,11 @@ fn pol_route(
         Oif::First(_) => Oif::Any,
         oif => oif,
     };
-    let (node, at) = choose(g, dst, best, ask)?;
+    let (node, at) = choose(net_ns_id, g, dst, best, ask)?;
     let held = g.items(node);
     let picked = if held.len() > 1 {
         let hash = flow.multipath_hash(dst);
-        let answering = sysctl::all(sysctl::Key::Forwarding) == 0;
+        let answering = sysctl::all(net_ns_id, sysctl::Key::Forwarding) == 0;
         change::select_path(held, at, hash, answering)
     } else {
         at
@@ -1052,7 +1086,7 @@ fn pol_route(
     match oif {
         Oif::Only(name) if !leaves_by(name) => Some((node, at)),
         Oif::First(name) if !leaves_by(name) => {
-            choose(g, dst, Oif::Only(name), ask).or(Some((node, picked)))
+            choose(net_ns_id, g, dst, Oif::Only(name), ask).or(Some((node, picked)))
         }
         _ => Some((node, picked)),
     }
@@ -1061,9 +1095,15 @@ fn pol_route(
 /// The place of the route to `dst`: one through a router that does not answer
 /// only if there is no other, not even a less specific one. A router
 /// itself does not look at that (`net->ipv6.devconf_all->forwarding`).
-fn choose(routes: &mut Fib6, dst: &[u8; 16], oif: Oif<'_>, ask: &mut bool) -> Option<(At, usize)> {
+fn choose(
+    net_ns_id: u64,
+    routes: &mut Fib6,
+    dst: &[u8; 16],
+    oif: Oif<'_>,
+    ask: &mut bool,
+) -> Option<(At, usize)> {
     let now = monotonic_ns();
-    let answering = if sysctl::all(sysctl::Key::Forwarding) == 0 {
+    let answering = if sysctl::all(net_ns_id, sysctl::Key::Forwarding) == 0 {
         select_up(routes, dst, oif, now, Some(ask))
     } else {
         None

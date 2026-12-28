@@ -104,6 +104,7 @@ pub mod usbfs;
 mod usbnet;
 pub mod uvc;
 pub mod uvc_ctrl;
+mod uvc_probe;
 pub mod wbdi;
 pub mod xhci;
 pub mod xpad;

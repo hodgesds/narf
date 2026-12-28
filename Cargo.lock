@@ -3678,6 +3678,7 @@ dependencies = [
  "narf-crypto",
  "narf-firmware",
  "narf-kernel-test",
+ "narf-lib",
  "narf-scheduler",
  "narf-time",
 ]

@@ -470,7 +470,7 @@ impl PsockSocket for SocketFile {
 
     fn psock_meta(&self) -> SkMeta {
         let mut m = SkMeta {
-            family: u32::from(self.domain),
+            family: u32::from(self.family()),
             ..SkMeta::default()
         };
         let wired = match &*self.state.lock() {

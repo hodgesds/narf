@@ -616,11 +616,11 @@ narf_usb_serial_rx(dev, port, data, len) -> i32
 narf_usb_wait(dev, urb, timeout_ns) -> i32
 narf_usb_set_interface(dev, iface, alt, callback, cookie, out_urb) -> i32
 narf_usb_video_register(dev, vs_iface, event, cookie, out_node) -> i32
-narf_usb_video_request(dev, node, out[5]) -> i32
+narf_usb_video_request(dev, node, out[4]) -> i32
 narf_usb_video_done(dev, node, seq, status) -> i32
 narf_usb_video_frame(dev, node, data, len) -> i32
-narf_usb_video_interval(dev, node, out_interval) -> i32
 narf_usb_video_ctrl_request(dev, node, out[6]) -> i32
+narf_usb_video_ctrl_data(dev, node, seq, out, len) -> i32
 narf_usb_video_ctrl_done(dev, node, seq, status, data, len) -> i32
 ```
 
@@ -674,14 +674,14 @@ All eighteen require `BusDevice`. Their path is `kabi.rs` → `narf_bus::module_
   for `uvcvideo.ko`: the kernel builds the node's formats from the
   device's own VideoStreaming descriptors, each STREAMON / STREAMOFF is
   posted as a numbered request through the module's event callback and
-  waits (5 s) for the module's `narf_usb_video_done`, so a refused
-  PROBE/COMMIT fails the ioctl, and the module hands over whole frames
-  with `narf_usb_video_frame`. A start request carries the
-  `VIDIOC_S_PARM` frame interval (`narf_usb_video_interval`). The kernel
-  also builds the node's V4L2 controls itself, sending each VideoControl
-  class request it needs through a one-at-a-time control relay
-  (`narf_usb_video_ctrl_request` / `narf_usb_video_ctrl_done`) that the
-  module carries to its camera between its own EP0 requests. A WWAN sink (for `cdc_mbim.ko`) is the
+  waits (5 s) for the module's `narf_usb_video_done`, so a stream that
+  cannot start fails the ioctl, and the module hands over whole frames
+  with `narf_usb_video_frame`. The kernel builds the node's V4L2 controls
+  and negotiates its formats itself, sending each class request it needs,
+  PROBE and COMMIT included, through a one-at-a-time control relay
+  (`narf_usb_video_ctrl_request` / `narf_usb_video_ctrl_data` /
+  `narf_usb_video_ctrl_done`) that the module carries to its camera
+  between its own EP0 requests. A WWAN sink (for `cdc_mbim.ko`) is the
   next extension.
   A storage module instead publishes a disk through the
   [block datapath](#block-datapath).

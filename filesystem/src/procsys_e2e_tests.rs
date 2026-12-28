@@ -352,7 +352,7 @@ fn e2e_ipv6_forwarding_propagates_to_accessor() -> TestResult {
     }
 
     let fwd = sys_net::ipv6_forwarding();
-    let raw = narf_lib::sysctl::ipv6::all(narf_lib::sysctl::ipv6::Key::Forwarding);
+    let raw = narf_lib::sysctl::ipv6::all(0, narf_lib::sysctl::ipv6::Key::Forwarding);
 
     // Restore.
     narf_lib::sysctl::ipv6::__reset_for_test();

@@ -13,7 +13,7 @@
 //! inside would deadlock the executor's own timer/IRQ wakes.
 //!
 //! Design: a single `IrqSafeSpinLock` protects `{ locked: bool,
-//! waiters: VecDeque<(WaiterId, Waker)> }`. Acquire path: if
+//! waiters: TcbDeque<(WaiterId, Waker)> }`. Acquire path: if
 //! `locked == false`, take it and return `Ready`; otherwise push
 //! our `(id, waker)` (or update the waker if we already have a
 //! slot) and return `Pending`. Release path (guard `Drop`): pop
@@ -26,9 +26,6 @@
 //! section involves I/O, allocation, or any other code that may
 //! suspend.
 
-extern crate alloc;
-
-use alloc::collections::VecDeque;
 use core::cell::UnsafeCell;
 use core::fmt;
 use core::future::Future;
@@ -38,6 +35,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use crate::sync::IrqSafeSpinLock;
+use crate::tcb_arena::TcbDeque;
 use crate::tracepoint;
 
 /// Monotonic identifier for a parked `LockFuture`. Distinguishes
@@ -63,7 +61,9 @@ pub struct Mutex<T: ?Sized> {
 
 struct MutexInner {
     locked: bool,
-    waiters: VecDeque<(WaiterId, Waker)>,
+    /// Of tasks of any domain, for whoever releases the lock: in the TCB
+    /// arena, not in the heap of the domain that waited first.
+    waiters: TcbDeque<(WaiterId, Waker)>,
     /// Linux `MUTEX_FLAG_HANDOFF`: the waiter at the front has been woken
     /// once and found the lock taken by someone who never queued. The next
     /// release hands the lock to it directly instead of freeing it.
@@ -97,7 +97,7 @@ impl<T> Mutex<T> {
         Self {
             inner: IrqSafeSpinLock::new(MutexInner {
                 locked: false,
-                waiters: VecDeque::new(),
+                waiters: TcbDeque::new(),
                 handoff: false,
                 granted: None,
             }),

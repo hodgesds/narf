@@ -99,7 +99,7 @@ use narf_bus::{BusDevice, BusDeviceCap, MatchKind, MmioRegion, PciMatch, ProbeEr
 use narf_capabilities::{Cap, Write};
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_power::device_pm::{DevicePmError, DevicePmOps};
 
 use crate::amd_ccp::{
@@ -215,7 +215,7 @@ pub struct CcpDevice {
     name: String,
     variant: Variant,
     queues: Vec<QueueInfo>,
-    hw: IrqSafeSpinLock<Hw>,
+    hw: SharedRegistryLock<Hw>,
     /// Completion arrives by interrupt: waiters sleep until the
     /// handler wakes them instead of re-polling the status registers.
     irq_driven: AtomicBool,
@@ -517,7 +517,7 @@ impl CcpDevice {
             name,
             variant,
             queues,
-            hw: IrqSafeSpinLock::new(Hw {
+            hw: SharedRegistryLock::new(Hw {
                 mmio,
                 q: states,
                 cmd: VecDeque::new(),

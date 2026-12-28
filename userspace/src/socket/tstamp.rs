@@ -268,10 +268,7 @@ impl SocketFile {
         // timestamp report `serr->port` is 0 and the origin is TIMESTAMPING:
         // no `msg_name` (`msg_namelen` stays 0).
         let (data, peer) = match &entry {
-            ErrQueueEntry::Ext(ext) => {
-                let peer = make_sockaddr_in(u32::from_be_bytes(ext.name_ip), ext.name_port);
-                (&ext.payload[..], Some(peer))
-            }
+            ErrQueueEntry::Ext(ext) => (&ext.payload[..], Some(ext.name(self.family()))),
             ErrQueueEntry::Ext6(ext) => {
                 let scope = ext.scope_of(&ext.name_ip);
                 let peer = make_sockaddr_in6_scoped(ext.name_ip, ext.name_port, scope);
@@ -328,31 +325,13 @@ impl SocketFile {
         );
         let mut offender = [0u8; 16];
         if tsflags & ts::SOF_TIMESTAMPING_OPT_CMSG != 0 && skb.iif != 0 {
-            if let Some(iph) = skb.ipv4_header() {
-                let saddr = [iph[12], iph[13], iph[14], iph[15]];
+            if let Some((saddr, rx)) = inet4_rx_of(skb) {
                 offender[..2].copy_from_slice(&(AF_INET).to_ne_bytes());
                 offender[4..8].copy_from_slice(&saddr);
-                let daddr = u32::from_be_bytes([iph[16], iph[17], iph[18], iph[19]]);
-                let ihl = usize::from(iph[0] & 0xf) * 4;
-                let dport = skb
-                    .network_offset
-                    .and_then(|o| skb.data.get(o + ihl + 2..o + ihl + 4))
-                    .map_or(0, |p| u16::from_be_bytes([p[0], p[1]]));
                 // `ipv4_datagram_support_cmsg` fills `ipi_spec_dst` with the
-                // clone's source; `ipi_ifindex` is the `iif` the report set.
-                let rx = super::Inet4RxInfo {
-                    dst: daddr,
-                    dport,
-                    ifindex: skb.iif,
-                    spec_dst: u32::from_be_bytes(saddr),
-                    ttl: iph[8],
-                    tos: iph[1],
-                    gso_size: 0,
-                    tstamp_ns: 0,
-                    hwtstamp_ns: None,
-                    pkt_len: 0,
-                };
-                ip_cmsgs(&rx, &mut out);
+                // clone's source.
+                let spec_dst = u32::from_be_bytes(saddr);
+                ip_cmsgs(&super::Inet4RxInfo { spec_dst, ..rx }, &mut out);
             }
         }
         let mut errhdr = Vec::with_capacity(32);
@@ -367,9 +346,13 @@ impl SocketFile {
     /// (the report has an `iif`, whatever `SOF_TIMESTAMPING_OPT_CMSG`
     /// says) — the `IPV6_PKTINFO` / `IPV6_HOPLIMIT` / `IPV6_TCLASS` records
     /// the socket asked for (`ip6_datagram_recv_common_ctl` /
-    /// `_specific_ctl`), then `IPV6_RECVERR` with the offender
-    /// `sockaddr_in6`.
-    pub(crate) fn ipv6_recv_error_tstamp_cmsgs(&self, skb: &TstampSkb) -> Vec<Cmsg> {
+    /// `_specific_ctl`), those of `ip_cmsg_recv` when it went over IPv4, then
+    /// `IPV6_RECVERR` with the offender `sockaddr_in6`.
+    pub(crate) fn ipv6_recv_error_tstamp_cmsgs(
+        &self,
+        skb: &TstampSkb,
+        ip_cmsgs: impl FnOnce(&super::Inet4RxInfo, &mut Vec<Cmsg>),
+    ) -> Vec<Cmsg> {
         let tsflags = self.tstamp.tsflags();
         let mut out = ts::sock_recv_timestamp(
             self.rcv_ts_mode(),
@@ -386,22 +369,22 @@ impl SocketFile {
         let mut offender = [0u8; SOCKADDR_IN6_LEN];
         if skb.iif != 0 {
             offender[..2].copy_from_slice(&(AF_INET6).to_ne_bytes());
-            let (pktinfo, hoplimit, tclass) = self.inet6_ancillary_options();
+            let asked = self.inet6_cmsg_options();
             if let Some(ip6) = skb.ipv6_header() {
                 let mut saddr = [0u8; 16];
                 saddr.copy_from_slice(&ip6[8..24]);
                 let mut daddr = [0u8; 16];
                 daddr.copy_from_slice(&ip6[24..40]);
-                if pktinfo {
+                if asked.pktinfo {
                     let mut info = [0u8; 20];
                     info[..16].copy_from_slice(&daddr);
                     info[16..].copy_from_slice(&skb.iif.to_ne_bytes());
                     out.push((SOL_IPV6, 50, info.to_vec()));
                 }
-                if hoplimit {
+                if asked.hoplimit {
                     out.push((SOL_IPV6, 52, i32::from(ip6[7]).to_ne_bytes().to_vec()));
                 }
-                if tclass {
+                if asked.tclass {
                     let tc = (ip6[0] & 0x0f) << 4 | ip6[1] >> 4;
                     out.push((SOL_IPV6, 67, i32::from(tc).to_ne_bytes().to_vec()));
                 }
@@ -411,21 +394,17 @@ impl SocketFile {
                 if saddr[0] == 0xfe && saddr[1] & 0xc0 == 0x80 {
                     offender[24..28].copy_from_slice(&skb.iif.to_ne_bytes());
                 }
-            } else if let Some(iph) = skb.ipv4_header() {
+            } else if let Some((saddr, rx)) = inet4_rx_of(skb) {
                 // A v4 packet on a dual-stack socket: v4-mapped.
-                let mut daddr = [0u8; 16];
-                daddr[10] = 0xff;
-                daddr[11] = 0xff;
-                daddr[12..].copy_from_slice(&iph[16..20]);
-                if pktinfo {
+                if asked.pktinfo {
                     let mut info = [0u8; 20];
-                    info[..16].copy_from_slice(&daddr);
+                    info[..16].copy_from_slice(&inet6_dgram::v4_mapped(rx.dst));
                     info[16..].copy_from_slice(&skb.iif.to_ne_bytes());
                     out.push((SOL_IPV6, 50, info.to_vec()));
                 }
-                offender[18] = 0xff;
-                offender[19] = 0xff;
-                offender[20..24].copy_from_slice(&iph[12..16]);
+                let saddr = inet6_dgram::v4_mapped(u32::from_be_bytes(saddr));
+                offender[8..24].copy_from_slice(&saddr);
+                ip_cmsgs(&rx, &mut out);
             }
         }
         let mut errhdr = Vec::with_capacity(16 + SOCKADDR_IN6_LEN);
@@ -520,6 +499,31 @@ pub(crate) enum LoopbackFlow {
 
 /// `LOOPBACK_IFINDEX`.
 const LO_IFINDEX: u32 = 1;
+
+/// The source address of the IPv4 packet that a timestamp report has a copy
+/// of, and what `ip_cmsg_recv` says of it. Its `ipi_ifindex` is the `iif` that
+/// the report set.
+fn inet4_rx_of(skb: &TstampSkb) -> Option<([u8; 4], super::Inet4RxInfo)> {
+    let iph = skb.ipv4_header()?;
+    let ihl = usize::from(iph[0] & 0xf) * 4;
+    let dport = skb
+        .network_offset
+        .and_then(|o| skb.data.get(o + ihl + 2..o + ihl + 4))
+        .map_or(0, |p| u16::from_be_bytes([p[0], p[1]]));
+    let rx = super::Inet4RxInfo {
+        dst: u32::from_be_bytes([iph[16], iph[17], iph[18], iph[19]]),
+        dport,
+        ifindex: skb.iif,
+        spec_dst: 0,
+        ttl: iph[8],
+        tos: iph[1],
+        gso_size: 0,
+        tstamp_ns: 0,
+        hwtstamp_ns: None,
+        pkt_len: 0,
+    };
+    Some(([iph[12], iph[13], iph[14], iph[15]], rx))
+}
 
 /// The frame `loopback_xmit` sees for `payload` on `flow`: an Ethernet
 /// header with `lo`'s zero addresses (`eth_header`), the IP header and the

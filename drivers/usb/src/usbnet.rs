@@ -24,6 +24,7 @@ use core::task::{Poll, Waker};
 use async_trait::async_trait;
 use narf_bus::wakeup;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::waker_list::WakerList;
 use narf_power::system_pm::{AsyncSystemPm, SystemPmFuture};
 use narf_time::Deadline;
 
@@ -53,24 +54,20 @@ pub(crate) const WAKE_MAGIC: u32 = 1 << 5;
 
 /// The tasks to wake when something changes.
 #[derive(Debug)]
-pub(crate) struct Wakers(IrqSafeSpinLock<Vec<Waker>>);
+pub(crate) struct Wakers(WakerList);
 
 impl Wakers {
     pub(crate) const fn new() -> Self {
-        Self(IrqSafeSpinLock::new(Vec::new()))
+        Self(WakerList::new())
     }
 
     pub(crate) fn add(&self, waker: &Waker) {
-        let mut all = self.0.lock();
-        if !all.iter().any(|w| w.will_wake(waker)) {
-            all.push(waker.clone());
-        }
+        self.0.add(waker);
     }
 
     /// Wake them all. Call after the change is there to be seen.
     pub(crate) fn wake(&self) {
-        let all = core::mem::take(&mut *self.0.lock());
-        all.into_iter().for_each(Waker::wake);
+        self.0.wake_all();
     }
 
     /// Wait until `ready` has something; `None` at the time `until`.

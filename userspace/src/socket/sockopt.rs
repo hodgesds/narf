@@ -164,8 +164,6 @@ pub const ICMP6_FILTER: u32 = 1;
 const IPV6_MIN_MTU: i32 = 1280;
 /// `IPV6_DEFAULT_MCASTHOPS` (`include/net/ipv6.h`).
 const IPV6_DEFAULT_MCASTHOPS: i32 = 1;
-/// `ipv6.devconf_all->hop_limit` default (`IPV6_DEFAULT_HOPLIMIT`).
-pub(super) const IPV6_DEFAULT_HOPLIMIT: i32 = 64;
 const IPV6_PMTUDISC_OMIT: i32 = 5;
 
 /// `IPV6_PREFER_SRC_*` (`include/uapi/linux/in6.h`).
@@ -493,26 +491,41 @@ pub fn igmp_snapshot_in(ns: u64) -> Vec<narf_filesystem::procfs::net::IgmpSnapsh
         .collect()
 }
 
+/// `igmp6_mc_seq_show`: the groups of the sockets on each device, and those that it is in
+/// by itself.
 pub fn igmp6_snapshot_in(ns: u64) -> Vec<narf_filesystem::procfs::net::Igmp6Snapshot> {
-    let mut all_nodes = [0; 16];
-    all_nodes[0] = 0xff;
-    all_nodes[1] = 1;
-    all_nodes[15] = 1;
-    let mut link_local = all_nodes;
-    link_local[1] = 2;
-    multicast_groups(ns, &IP6_MC_GROUPS, &[all_nodes, link_local])
+    use narf_net::ipv6::mcast;
+    let mut devices: Vec<(u32, String)> = narf_net::iface::snapshot_all_in(ns)
         .into_iter()
-        .map(
-            |(ifindex, iface, group, users)| narf_filesystem::procfs::net::Igmp6Snapshot {
-                ifindex,
-                iface,
-                group,
-                users,
-                flags: 0,
-                timer: 0,
-            },
-        )
-        .collect()
+        .map(|dev| (dev.ifindex, dev.name))
+        .filter(|(ifindex, _)| *ifindex != LOOPBACK_IFINDEX)
+        .collect();
+    devices.push((LOOPBACK_IFINDEX, String::from("lo")));
+    devices.sort_unstable();
+    let mut out = Vec::new();
+    for (ifindex, name) in devices {
+        let mut groups = mcast::own_groups(ns, &name);
+        let last = (ns, ifindex, [0xff; 16]);
+        for ((.., group), users) in IP6_MC_GROUPS.lock().range((ns, ifindex, [0; 16])..=last) {
+            *groups.entry(*group).or_default() += users;
+        }
+        let Some(iface) = ifindex_ifname(ns, ifindex) else {
+            continue;
+        };
+        let shown =
+            groups.into_iter().map(
+                |(group, users)| narf_filesystem::procfs::net::Igmp6Snapshot {
+                    ifindex,
+                    iface: String::from(&*iface),
+                    group,
+                    users,
+                    flags: mcast::flags(&group),
+                    timer: 0,
+                },
+            );
+        out.extend(shown);
+    }
+    out
 }
 
 /// Source of `sock_gen_cookie` values.
@@ -538,10 +551,14 @@ pub(super) fn host_joined_v4(ns: u64, ifindex: u32, group: u32) -> bool {
     group == IGMP_ALL_HOSTS || IP_MC_GROUPS.lock().contains_key(&(ns, ifindex, group))
 }
 
-/// `ipv6_chk_mcast_addr`: the all-nodes groups are joined on every device.
+/// `ipv6_chk_mcast_addr`: the all-nodes groups are joined on every device, and others by
+/// what it is.
 pub(super) fn host_joined_v6(ns: u64, ifindex: u32, group: &[u8; 16]) -> bool {
     let all_nodes = group[2..15] == [0; 13] && group[15] == 1 && matches!(group[1], 1 | 2);
-    all_nodes || IP6_MC_GROUPS.lock().contains_key(&(ns, ifindex, *group))
+    all_nodes
+        || IP6_MC_GROUPS.lock().contains_key(&(ns, ifindex, *group))
+        || ifindex_name(ns, ifindex)
+            .is_some_and(|name| narf_net::ipv6::mcast::own_groups(ns, &name).contains_key(group))
 }
 
 /// `ip_mc_destroy_dev` / `ipv6_mc_destroy_dev`: a device that ends or moves to
@@ -845,11 +862,18 @@ impl SocketFile {
     pub(super) fn release_multicast(&self) {
         let ns = self.net_ns_id();
         let mut guard = self.options.lock();
-        let opts = &mut *guard;
-        for m in core::mem::take(&mut opts.ext.ip_mc_list) {
+        for m in core::mem::take(&mut guard.ext.ip_mc_list) {
             mc_dec_v4(ns, m.ifindex, m.group);
         }
-        for m in core::mem::take(&mut opts.ext.ipv6_mc_list) {
+        drop(guard);
+        self.leave_groups_v6();
+    }
+
+    /// `__ipv6_sock_mc_close`.
+    pub(super) fn leave_groups_v6(&self) {
+        let ns = self.net_ns_id();
+        let left = core::mem::take(&mut self.options.lock().ext.ipv6_mc_list);
+        for m in left {
             mc_dec_v6(ns, m.ifindex, m.group);
         }
     }
@@ -869,8 +893,8 @@ impl SocketFile {
                 Some(self.icmp_filter_set(name, value))
             }
             IPPROTO_IP if self.ip_level_applies() => self.ip_set(name, value),
-            IPPROTO_IP if self.domain == AF_INET6 => Some(ENOPROTOOPT_R),
-            IPPROTO_IPV6 if self.domain == AF_INET6 => self.ipv6_set(name, value),
+            IPPROTO_IP if self.family() == AF_INET6 => Some(ENOPROTOOPT_R),
+            IPPROTO_IPV6 if self.family() == AF_INET6 => self.ipv6_set(name, value),
             IPPROTO_ICMPV6 if self.domain == AF_INET6 && self.kind == SOCK_RAW => {
                 self.icmp6_set(name, value)
             }
@@ -897,7 +921,7 @@ impl SocketFile {
                 Some(self.icmp_filter_get(name, buf))
             }
             IPPROTO_IP if self.ip_level_applies() => self.ip_get(name, buf),
-            IPPROTO_IPV6 if self.domain == AF_INET6 => self.ipv6_get(name, buf),
+            IPPROTO_IPV6 if self.family() == AF_INET6 => self.ipv6_get(name, buf),
             IPPROTO_ICMPV6 if self.domain == AF_INET6 && self.kind == SOCK_RAW => {
                 self.icmp6_get(name, buf)
             }

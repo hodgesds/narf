@@ -101,6 +101,7 @@ use narf_drivers_i2c::I2cBus;
 use narf_input::evdev::{DeviceId, DeviceNode};
 use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::i2c_hid::{I2cHidDriver, I2cHidError, RetryPolicy};
 
@@ -335,7 +336,8 @@ impl Drop for GpioIrqLine {
 /// GPIO block per system, so the pin number alone keys the lookup;
 /// extending to multi-controller systems would key on
 /// `(controller_name_hash, pin)`.
-static PIN_WAKES: IrqSafeSpinLock<Vec<(u16, &'static GpioWake)>> = IrqSafeSpinLock::new(Vec::new());
+static PIN_WAKES: IrqSafeSpinLock<TcbVec<(u16, &'static GpioWake)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// GPIO ISR shim. Publishes/wakes every device whose pin matches.
 fn on_gpio_irq(pin: u16) {
@@ -355,7 +357,8 @@ fn on_gpio_irq(pin: u16) {
 /// state moved touches the bus. A laptop has one or two such
 /// pumps, so the spurious wake is one extra bus read per pump
 /// per LED change, not a fan-out.
-static LED_PUMP_WAKES: IrqSafeSpinLock<Vec<&'static GpioWake>> = IrqSafeSpinLock::new(Vec::new());
+static LED_PUMP_WAKES: IrqSafeSpinLock<TcbVec<&'static GpioWake>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// `DeviceNode::set_led_sink` hook for I2C-HID nodes (issue
 /// #2824, G42): an LED-state change — userspace `EV_LED` write,

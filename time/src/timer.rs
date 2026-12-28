@@ -37,8 +37,9 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, IrqSafeSpinLockGuard};
 use narf_lib::tracepoint::{self, Tp};
+use narf_memory::SharedAlloc;
 
 /// `HZ`: jiffies per second.
 pub const HZ: u64 = 1000;
@@ -934,7 +935,10 @@ fn run_base(base: &'static TimerBase) -> u64 {
             if tracepoint::enabled(Tp::TimerExpireEntry) {
                 tracepoint::timer_expire_entry(head as usize, jiffies(), f as usize, baseclk);
             }
-            f(TimerRef(head));
+            // As in the interrupt (`run_hrtimer`): a round may run nested in a
+            // task that waits, and what the callback allocates is not that
+            // task's protection domain's.
+            with_shared_alloc(|| f(TimerRef(head)));
             tracepoint::timer_expire_exit(head as usize);
             ran += 1;
             // `t` may be freed by now: only its address is compared.
@@ -1297,7 +1301,10 @@ fn process_timeout(r: TimerRef) {
 }
 
 /// `schedule_timeout`-style coarse timeout handle.
-pub struct TimeoutHandle(Box<TimeoutNode>);
+///
+/// The node is a shared (FRAME-keyed) allocation: arming or expiring another
+/// timer of the same bucket writes its links, from whatever domain runs.
+pub struct TimeoutHandle(Box<TimeoutNode, SharedAlloc>);
 
 impl core::fmt::Debug for TimeoutHandle {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1310,12 +1317,15 @@ impl core::fmt::Debug for TimeoutHandle {
 impl TimeoutHandle {
     /// A new, idle timeout. `flags` as for [`TimerList::new`].
     pub fn new(flags: u32) -> Self {
-        Self(Box::new(TimeoutNode {
-            timer: TimerList::new(process_timeout, flags),
-            waker: IrqSafeSpinLock::new(None),
-            owner_task: AtomicU64::new(0),
-            site: AtomicPtr::new(ptr::null_mut()),
-        }))
+        Self(Box::new_in(
+            TimeoutNode {
+                timer: TimerList::new(process_timeout, flags),
+                waker: IrqSafeSpinLock::new(None),
+                owner_task: AtomicU64::new(0),
+                site: AtomicPtr::new(ptr::null_mut()),
+            },
+            SharedAlloc,
+        ))
     }
 
     /// (Re)arm to wake `waker` at jiffy `expires`; the caller is recorded as
@@ -1353,6 +1363,13 @@ impl TimeoutHandle {
     /// Whether the timeout is still pending.
     pub fn is_pending(&self) -> bool {
         self.0.timer.is_pending()
+    }
+
+    /// Address of the wheel node (tests: it must not sit in a domain slab
+    /// window).
+    #[doc(hidden)]
+    pub fn __node_addr_for_test(&self) -> usize {
+        &*self.0 as *const TimeoutNode as usize
     }
 }
 

@@ -509,26 +509,24 @@ fn smoke_module_datapath_video_node() -> TestResult {
         {
             return TestResult::Fail("a request was pending before any STREAMON");
         }
+        narf_drivers_video::v4l2_ioctl::__stream_for_test(&mut dev.lock());
         if module_usb::video_frame(OWNER, token, node, b"FRAME") != 0
             || module_usb::video_frame(OTHER, token, node, b"FRAME") != ENODEV
             || module_usb::video_frame(OWNER, token, node, &[]) != EINVAL
         {
             return TestResult::Fail("frame delivery ownership or bounds not enforced");
         }
-        if dev.lock().pop_frame().map(|f| f.data) != Some(b"FRAME".to_vec()) {
+        let taken = narf_drivers_video::v4l2_ioctl::__take_frame_for_test(&mut dev.lock());
+        if taken != Some(b"FRAME".to_vec()) {
             return TestResult::Fail("delivered frame did not reach the node");
         }
-        // OWNER is no loaded module, so the call gate refuses to enter it:
-        // STREAMON must fail, not succeed with nothing streaming.
-        let start = narf_scheduler::block_on(crate::module_video::__start_for_test(
-            node,
-            narf_drivers_video::v4l2_ioctl::PixFormat {
-                width: 640,
-                height: 480,
-                fourcc: YUYV,
-            },
-        ));
-        if start != Err(19) {
+        // OWNER is no loaded module, so the call gate refuses to enter it and
+        // the COMMIT never gets to the camera: STREAMON must fail, not succeed
+        // with nothing streaming.
+        let control = dev.lock().control;
+        let start = crate::module_video::__start_for_test(node, control);
+        let start = narf_scheduler::block_on(start);
+        if start != Err(5) {
             return TestResult::Fail("STREAMON succeeded without the module answering");
         }
         super::__retire_for_test(token);
@@ -547,13 +545,13 @@ kernel_test_in!(
     smoke_module_datapath_video_node
 );
 
-/// The module video node's control relay and frame interval, with the test
-/// playing the module: the kernel builds the node's controls (menus and
-/// booleans included) from the camera's answers carried through
-/// `narf_usb_video_ctrl_request` / `_ctrl_done`, a V4L2 set reaches the
-/// module as the camera's own value, a refused transfer fails the ioctl,
-/// and a start request carries the `VIDIOC_S_PARM` interval.
-fn smoke_module_video_control_relay_and_interval() -> TestResult {
+/// The module video node's control relay, with the test playing the module:
+/// the kernel builds the node's controls (menus and booleans included) from
+/// the camera's answers carried through `narf_usb_video_ctrl_request` /
+/// `_ctrl_done`, a V4L2 set reaches the module as the camera's own value, a
+/// refused transfer fails the ioctl, and the stream starts once the camera
+/// is committed to it.
+fn smoke_module_video_control_relay_and_start() -> TestResult {
     use core::future::Future;
     use core::task::{Context, Poll, Waker};
     const POWER_LINE: u32 = 0x0098_0918;
@@ -699,26 +697,47 @@ fn smoke_module_video_control_relay_and_interval() -> TestResult {
         {
             return TestResult::Fail("an answered relay must leave nothing waiting");
         }
-        // The start request carries the S_PARM interval: 15 fps on the
-        // default YUYV 640x480 table.
-        dev.lock().frame_interval = 666_667;
-        let mut start = crate::module_video::__start_for_test(
-            node,
-            narf_drivers_video::v4l2_ioctl::PixFormat {
-                width: 640,
-                height: 480,
-                fourcc: u32::from_le_bytes(*b"YUYV"),
-            },
-        );
+        // STREAMON commits the camera, over the VideoStreaming interface, to
+        // its answer. Only then it asks the module to start.
+        let mut control = dev.lock().control;
+        control.frame_interval = 666_666;
+        control.max_payload_transfer_size = 3072;
+        control.max_video_frame_size = 614_400;
+        let mut start = crate::module_video::__start_for_test(node, control);
         let mut cx = Context::from_waker(Waker::noop());
         let _ = start.as_mut().poll(&mut cx);
-        let Ok([seq, op, ..]) = crate::module_video::request(0, 0, node) else {
-            return TestResult::Fail("STREAMON posted no start request");
+        let Ok([seq, request, selector, unit, len, first]) =
+            crate::module_video::ctrl_request(0, 0, node)
+        else {
+            return TestResult::Fail("STREAMON sent no COMMIT");
         };
-        if op != crate::module_video::VIDEO_OP_START
-            || crate::module_video::interval(0, 0, node) != Ok(666_667)
+        let sent = control.encode_for(0x0100);
+        let mut data = [0u8; 26];
+        if [request, selector, unit, len] != [1, 2, 0, 26]
+            || first.to_le_bytes() != sent[..4]
+            || crate::module_video::ctrl_data(0, 0, node, seq, &mut data) != Ok(())
+            || data != sent[..]
         {
-            return TestResult::Fail("the start request must carry the S_PARM interval");
+            return TestResult::Fail("COMMIT must carry the camera's answer");
+        }
+        if crate::module_video::ctrl_data(0, 0, node, seq, &mut data[..25]) != Err(-22)
+            || crate::module_video::ctrl_data(0, 0, node, seq + 1, &mut data) != Err(-22)
+            || crate::module_video::request(0, 0, node) != Err(-11)
+        {
+            return TestResult::Fail("a payload must be read whole, and nothing starts before");
+        }
+        let _ = crate::module_video::ctrl_done(0, 0, node, seq, 0, &[]);
+        let deadline = narf_time::Deadline::after_ns(5_000_000_000);
+        let [seq, op, payload, frame] = loop {
+            if let Ok(request) = crate::module_video::request(0, 0, node) {
+                break request;
+            }
+            if deadline.expired() || start.as_mut().poll(&mut cx).is_ready() {
+                return TestResult::Fail("STREAMON posted no start request");
+            }
+        };
+        if op != crate::module_video::VIDEO_OP_START || (payload, frame) != (3072, 614_400) {
+            return TestResult::Fail("the start request must carry the sizes of the stream");
         }
         let _ = crate::module_video::done(0, 0, node, seq, 0);
         // The driver polls with a 1 ms sleep, and the CPU that runs the
@@ -735,7 +754,7 @@ fn smoke_module_video_control_relay_and_interval() -> TestResult {
 }
 kernel_test_in!(
     "drivers/usb/module-datapath",
-    smoke_module_video_control_relay_and_interval
+    smoke_module_video_control_relay_and_start
 );
 
 /// The completion of a request waits for its turn while a poller or an
