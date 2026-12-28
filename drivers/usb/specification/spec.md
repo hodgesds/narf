@@ -1244,6 +1244,14 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   `V4L2_BUF_FLAG_ERROR`. One `VIDIOC_DQBUF` at a time waits, which a signal
   or `VIDIOC_STREAMOFF` ends. `poll` reports `POLLERR` while nothing streams
   or no buffer was queued yet.
+- Controls follow `uvc_ctrl.c`: GET_INFO tells at bind which can be set, a
+  request for several is checked whole before the camera is asked for
+  anything and reports `error_idx`, and a control that an automatic one has
+  (exposure, focus, white balance temperature, hue) is
+  `V4L2_CTRL_FLAG_INACTIVE` and `EACCES` to set. `V4L2_EVENT_CTRL` goes to
+  every open that subscribed, one event for each control with its last value.
+  `VIDIOC_S_PRIORITY` keeps opens of a lower priority from changing anything
+  (`EBUSY`).
   The composition (bind, negotiate, activate, deactivate, pump)
   is generic over the narrow `UvcTransport` seam (control in/out,
   endpoint configuration, isochronous receive, bulk receive); production implements

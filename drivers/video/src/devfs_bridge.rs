@@ -119,6 +119,11 @@ pub struct VideoDevice {
     /// queue: from the `REQBUFS` that made the pool to the one that frees it,
     /// or to the last close.
     pub(crate) owner: Option<Weak<IrqSafeSpinLock<crate::v4l2_ioctl::FdEvents>>>,
+    /// How many opens there are of each `enum v4l2_priority`
+    /// (`v4l2_prio_state`).
+    pub(crate) opens: [usize; 4],
+    /// The files that subscribed to events.
+    pub(crate) listeners: Vec<Weak<IrqSafeSpinLock<crate::v4l2_ioctl::FdEvents>>>,
     /// Whoever sets the queue up, starts or stops it has it to themselves
     /// (`vb2_queue::lock`).
     pub(crate) queue_lock: Arc<narf_lib::mutex::Mutex<()>>,
@@ -176,6 +181,8 @@ impl VideoDevice {
             stream_ops: None,
             buffers: Vec::new(),
             owner: None,
+            opens: [0; 4],
+            listeners: Vec::new(),
             queue_lock: Arc::new(narf_lib::mutex::Mutex::new(())),
             releasing: false,
             sequence: 0,
@@ -195,6 +202,12 @@ impl VideoDevice {
         let initial = crate::v4l2_ioctl::initial_format(&self.formats, Some(control));
         (self.format, self.control) = initial;
         self.default_format = self.control.format_index;
+    }
+
+    /// `v4l2_prio_max`: the highest priority of an open, 0 without one.
+    pub(crate) fn highest_priority(&self) -> u32 {
+        let highest = self.opens.iter().rposition(|opens| *opens != 0);
+        highest.unwrap_or(0) as u32
     }
 
     /// Deliver a freshly captured frame from the driver's capture pump.
@@ -505,14 +518,21 @@ fn register_sysfs(idx: usize, camera_name: &str) {
 #[derive(Debug)]
 struct VideoOpen {
     dev: Arc<IrqSafeSpinLock<VideoDevice>>,
-    /// V4L2 event state (`SUBSCRIBE_EVENT`/`DQEVENT`).
+    /// V4L2 event state (`SUBSCRIBE_EVENT`/`DQEVENT`) and priority.
     events: Arc<IrqSafeSpinLock<crate::v4l2_ioctl::FdEvents>>,
+    /// Counted in [`VideoDevice::opens`]. The devfs node itself is not.
+    counted: bool,
 }
 
 impl Drop for VideoOpen {
     fn drop(&mut self) {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        if self.counted {
+            let mut dev = self.dev.lock();
+            let priority = self.events.lock().priority as usize;
+            dev.opens[priority] = dev.opens[priority].saturating_sub(1);
+        }
         crate::v4l2_ioctl::release(&self.dev, &self.events);
     }
 }
@@ -537,12 +557,23 @@ pub struct VideoFile {
 
 impl VideoFile {
     pub fn new(dev: Arc<IrqSafeSpinLock<VideoDevice>>) -> Self {
-        let readiness = dev.lock().readiness.clone();
-        let events = Arc::new(IrqSafeSpinLock::new(crate::v4l2_ioctl::FdEvents::new()));
+        Self::with(dev, false)
+    }
+
+    fn with(dev: Arc<IrqSafeSpinLock<VideoDevice>>, counted: bool) -> Self {
+        let events = crate::v4l2_ioctl::FdEvents::new();
+        let readiness = {
+            let mut dev = dev.lock();
+            if counted {
+                dev.opens[events.priority as usize] += 1;
+            }
+            dev.readiness.clone()
+        };
         VideoFile {
             open: Arc::new(VideoOpen {
                 dev: dev.clone(),
-                events,
+                events: Arc::new(IrqSafeSpinLock::new(events)),
+                counted,
             }),
             dev,
             readiness,
@@ -690,7 +721,7 @@ impl FileOps for VideoFile {
     /// Linux ref: `v4l2_open` → `v4l2_fh_init` per `struct file`.
     fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
         Ok(Some(
-            Arc::new(VideoFile::new(self.dev.clone())) as Arc<dyn FileOps>
+            Arc::new(VideoFile::with(self.dev.clone(), true)) as Arc<dyn FileOps>
         ))
     }
 
@@ -2272,9 +2303,11 @@ pub mod v4l2_tests {
         if set(AE_MODE, 3) != 0 || m.get_i32(4) != 3 {
             return TestResult::Fail("S_CTRL must accept an offered menu item");
         }
-        // A boolean takes any non-zero value as 1.
-        if set(AUTO_FOCUS, 7) != 0 || m.get_i32(4) != 1 || set(AUTO_FOCUS, 0) != 0 {
-            return TestResult::Fail("S_CTRL must normalise a boolean");
+        // A boolean goes from 0 to 1.
+        for (value, taken) in [(7, 1), (-1, 0), (0, 0)] {
+            if set(AUTO_FOCUS, value) != 0 || m.get_i32(4) != taken {
+                return TestResult::Fail("S_CTRL must clamp a boolean");
+            }
         }
         if set(PRIVACY, 1) != eno(13) {
             return TestResult::Fail("S_CTRL on a read-only control must be EACCES");
@@ -2283,7 +2316,16 @@ pub mod v4l2_tests {
         for off in (0..232).step_by(4) {
             m.put_u32(off, 0);
         }
+        // The heading of the user controls comes first.
         m.put_u32(0, 0x8000_0000);
+        if ioctl(&dev, &m, ioc(DIR_WR, 103, 232)) != 0
+            || m.get_u32(0) != 0x0098_0001
+            || m.get_u32(4) != 6
+            || m.get_u32(72) != 0x44
+        {
+            return TestResult::Fail("QUERY_EXT_CTRL must report the class first");
+        }
+        m.put_u32(0, 0x8000_0000 | 0x0098_0001);
         if ioctl(&dev, &m, ioc(DIR_WR, 103, 232)) != 0
             || m.get_u32(0) != BRIGHTNESS
             || m.get_u32(4) != 1
@@ -2907,65 +2949,316 @@ pub mod v4l2_tests {
         if ioctl(&dev, &m, ioc(DIR_WR, 72, 32)) != 0 || m.get_i32(ctrl_off + 12) != 64 {
             return TestResult::Fail("S_EXT_CTRLS should clamp to 64");
         }
-        // Unknown id → EINVAL with error_idx = 0.
+        // Unknown id → EINVAL before any control is read: error_idx = count.
         setup(0);
         m.put_u32(ctrl_off, 0xDEAD_BEEF);
-        if ioctl(&dev, &m, ioc(DIR_WR, 71, 32)) != eno(22) || m.get_u32(8) != 0 {
-            return TestResult::Fail("unknown id should be EINVAL with error_idx 0");
+        if ioctl(&dev, &m, ioc(DIR_WR, 71, 32)) != eno(22) || m.get_u32(8) != 1 {
+            return TestResult::Fail("unknown id should be EINVAL with error_idx 1");
         }
         TestResult::Pass
     }
     kernel_test_in!("drivers/video/v4l2", ext_ctrls_get_set_clamp);
 
-    /// Subscribe to a control's events, change it, and dequeue the resulting
-    /// V4L2_EVENT_CTRL; the queue then reports ENOENT.
+    /// The request `nr` (71 G, 72 S, 73 TRY_EXT_CTRLS) for the controls
+    /// `wanted`. Returns the values, and the `error_idx`.
+    fn ext_ctrls(
+        dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+        m: &Mock,
+        nr: u32,
+        which: u32,
+        wanted: &[(u32, i32)],
+    ) -> (u64, Vec<i32>, u32) {
+        const AT: usize = 256;
+        for (off, value) in [
+            (0, which),
+            (4, wanted.len() as u32),
+            (8, 77),
+            (12, 0),
+            (16, 0),
+        ] {
+            m.put_u32(off, value);
+        }
+        m.put_u32(24, ARG as u32 + AT as u32);
+        m.put_u32(28, 0);
+        for (i, (id, value)) in wanted.iter().enumerate() {
+            m.put_u32(AT + i * 20, *id);
+            m.put_u32(AT + i * 20 + 4, 0);
+            m.put_u32(AT + i * 20 + 8, 0);
+            m.put_u32(AT + i * 20 + 12, *value as u32);
+        }
+        let ret = ioctl(dev, m, ioc(DIR_WR, nr, 32));
+        let values = (0..wanted.len()).map(|i| m.get_i32(AT + i * 20 + 12));
+        (ret, values.collect(), m.get_u32(8))
+    }
+
+    /// A request for several controls tells which one failed, and changes
+    /// nothing unless all of it is good.
+    fn ext_ctrls_are_checked_first() -> TestResult {
+        const BRIGHTNESS: u32 = 0x0098_0900;
+        const CONTRAST: u32 = 0x0098_0901;
+        const UNKNOWN: u32 = 0x0098_0980;
+        const USER: u32 = 0x0098_0000;
+        let dev = fresh("c");
+        let m = Mock::new(true);
+        let good = [(BRIGHTNESS, 5), (CONTRAST, 100)];
+        if ext_ctrls(&dev, &m, 72, USER, &good) != (0, vec![5, 64], 0) {
+            return TestResult::Fail("S_EXT_CTRLS of a class should set both");
+        }
+        let bad = [(BRIGHTNESS, 7), (UNKNOWN, 1)];
+        for (nr, index) in [(71, 2), (72, 2), (73, 1)] {
+            let (ret, _, at) = ext_ctrls(&dev, &m, nr, 0, &bad);
+            if ret != eno(22) || at != index {
+                return TestResult::Fail("error_idx should say how far the request came");
+            }
+        }
+        // The heading of a class has no value.
+        if ext_ctrls(&dev, &m, 71, 0, &[(USER | 1, 0)]).0 != eno(13) {
+            return TestResult::Fail("G_EXT_CTRLS of a heading should be EACCES");
+        }
+        let both = [(BRIGHTNESS, 0), (CONTRAST, 0)];
+        for (which, want) in [
+            (0, [5, 64]),
+            (0x0f00_0000, [0, 32]),  // default
+            (0x0f02_0000, [-64, 0]), // minimum
+            (0x0f03_0000, [64, 64]), // maximum
+        ] {
+            if ext_ctrls(&dev, &m, 71, which, &both) != (0, want.to_vec(), 0) {
+                return TestResult::Fail("G_EXT_CTRLS should tell the values and their limits");
+            }
+            let refused = ext_ctrls(&dev, &m, 72, which, &both);
+            if which != 0 && (refused.0 != eno(22) || refused.2 != 2) {
+                return TestResult::Fail("the limits cannot be set");
+            }
+            // Put back what the first round changed.
+            ext_ctrls(&dev, &m, 72, 0, &good);
+        }
+        // Media requests, and a class that the controls are not of.
+        for which in [0x0f01_0000, 0x009a_0000] {
+            if ext_ctrls(&dev, &m, 71, which, &both).0 != eno(22) {
+                return TestResult::Fail("G_EXT_CTRLS of another class should be EINVAL");
+            }
+        }
+        m.put_u32(0, 0);
+        m.put_u32(4, 1025);
+        if ioctl(&dev, &m, ioc(DIR_WR, 71, 32)) != eno(22) {
+            return TestResult::Fail("a request has up to 1024 controls");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", ext_ctrls_are_checked_first);
+
+    /// A control that another one has is marked and cannot be set, unless the
+    /// request takes it over. A value goes to the nearest step.
+    fn automatic_controls_keep_theirs() -> TestResult {
+        use crate::v4l2_ioctl::ControlState;
+        const AE_MODE: u32 = 0x009a_0901;
+        const EXPOSURE: u32 = 0x009a_0902;
+        let dev = fresh("c");
+        let m = Mock::new(true);
+        let mut ae = ControlState::integer(AE_MODE, "Auto Exposure", 0, 3, 1, 3, 3);
+        ae.ctrl_type = 3;
+        ae.menu_mask = 0b1010;
+        ae.menu = crate::uvc::control::EXPOSURE_AUTO_MENU;
+        let exposure = ControlState::integer(EXPOSURE, "Exposure Time, Absolute", 1, 100, 10, 1, 1);
+        let index = dev.lock().index;
+        if !set_controls(index, vec![ae, exposure]) {
+            return TestResult::Fail("installing the control list failed");
+        }
+        let inactive = || {
+            m.put_u32(0, EXPOSURE);
+            ioctl(&dev, &m, ioc(DIR_WR, 36, 68)) == 0 && m.get_u32(56) & 0x10 != 0
+        };
+        if !inactive() || ext_ctrls(&dev, &m, 72, 0, &[(EXPOSURE, 21)]).0 != eno(13) {
+            return TestResult::Fail("the camera has the exposure");
+        }
+        m.put_u32(0, EXPOSURE);
+        m.put_u32(4, 21);
+        if ioctl(&dev, &m, ioc(DIR_WR, 28, 8)) != eno(13) {
+            return TestResult::Fail("S_CTRL of what the camera has should be EACCES");
+        }
+        if ext_ctrls(&dev, &m, 73, 0, &[(EXPOSURE, 21)]) != (0, vec![21], 0) {
+            return TestResult::Fail("TRY_EXT_CTRLS looks at the value alone");
+        }
+        let both = [(AE_MODE, 1), (EXPOSURE, 21)];
+        if ext_ctrls(&dev, &m, 72, 0, &both) != (0, vec![1, 21], 0) || inactive() {
+            return TestResult::Fail("a request may take the exposure over");
+        }
+        for (value, taken) in [(-5, 1), (15, 11), (16, 21), (99, 100), (200, 100)] {
+            if ext_ctrls(&dev, &m, 72, 0, &[(EXPOSURE, value)]) != (0, vec![taken], 0) {
+                return TestResult::Fail("a value should go to the nearest step");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", automatic_controls_keep_theirs);
+
+    /// While an open has a higher priority, the others change nothing.
+    fn priority_keeps_others_out() -> TestResult {
+        let dev = fresh("c");
+        let m = Mock::new(true);
+        let node = VideoFile::new(dev.clone());
+        let open = || node.open_instance_checked(true).ok().flatten();
+        let (Some(first), Some(second)) = (open(), open()) else {
+            return TestResult::Fail("open");
+        };
+        let set = |file: &dyn FileOps, priority: u32| {
+            m.put_u32(0, priority);
+            file_ioctl(file, &m, ioc(DIR_W, 68, 4))
+        };
+        let highest = || {
+            let got = file_ioctl(&*second, &m, ioc(DIR_R, 67, 4)) == 0;
+            got.then(|| m.get_u32(0))
+        };
+        let brightness = |file: &dyn FileOps| {
+            m.put_u32(0, 0x0098_0900);
+            m.put_u32(4, 3);
+            file_ioctl(file, &m, ioc(DIR_WR, 28, 8))
+        };
+        if highest() != Some(2) || set(&*first, 0) != eno(22) || set(&*first, 4) != eno(22) {
+            return TestResult::Fail("an open should start with the default priority");
+        }
+        if set(&*first, 3) != 0 || highest() != Some(3) {
+            return TestResult::Fail("S_PRIORITY should succeed");
+        }
+        if brightness(&*second) != eno(16) || set(&*second, 3) != eno(16) {
+            return TestResult::Fail("a lower priority should be EBUSY");
+        }
+        m.put_u32(0, 0x0098_0900);
+        if brightness(&*first) != 0 || file_ioctl(&*second, &m, ioc(DIR_WR, 27, 8)) != 0 {
+            return TestResult::Fail("the owner may change it, and all may read it");
+        }
+        drop(first);
+        if highest() != Some(2) || brightness(&*second) != 0 {
+            return TestResult::Fail("the priority should go with its open");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", priority_keeps_others_out);
+
+    /// A file hears of what others do to the controls that it subscribed to,
+    /// once for each control.
     fn events_subscribe_ctrl_dqevent() -> TestResult {
         const BRIGHTNESS: u32 = 0x0098_0900;
+        const CONTRAST: u32 = 0x0098_0901;
         let dev = fresh("c");
         let m = Mock::new(true);
         let events = Arc::new(IrqSafeSpinLock::new(crate::v4l2_ioctl::FdEvents::new()));
-
-        // SUBSCRIBE_EVENT(V4L2_EVENT_CTRL, brightness).
-        m.put_u32(0, 3);
-        m.put_u32(4, BRIGHTNESS);
-        m.put_u32(8, 0);
-        if ioctl_ev(&dev, &m, ioc(DIR_W, 90, 32), &events) != 0 {
+        let subscribe = |nr: u32, ev_type: u32, id: u32, flags: u32| {
+            m.put_u32(0, ev_type);
+            m.put_u32(4, id);
+            m.put_u32(8, flags);
+            ioctl_ev(&dev, &m, ioc(DIR_W, nr, 32), &events)
+        };
+        let set = |id: u32, value: u32| {
+            m.put_u32(0, id);
+            m.put_u32(4, value);
+            // By another file.
+            ioctl(&dev, &m, ioc(DIR_WR, 28, 8)) == 0
+        };
+        // type@0, u@8 (changes, type, value@16), pending@72, sequence@76, id@96
+        let dequeue = || match ioctl_ev(&dev, &m, ioc(DIR_R, 89, 136), &events) {
+            0 if m.get_u32(0) == 3 => Ok([96, 8, 16, 72, 76].map(|off| m.get_u32(off))),
+            e => Err(e),
+        };
+        if subscribe(90, 2, 0, 0) != eno(22) || subscribe(90, 3, 0xDEAD, 0) != eno(22) {
+            return TestResult::Fail("a camera has events of its controls alone");
+        }
+        if subscribe(90, 3, BRIGHTNESS, 0) != 0 || subscribe(90, 3, 0x0098_0001, 1) != 0 {
             return TestResult::Fail("SUBSCRIBE_EVENT should succeed");
         }
-        // Nothing queued yet → DQEVENT is ENOENT.
-        if ioctl_ev(&dev, &m, ioc(DIR_R, 89, 136), &events) != eno(2) {
+        if dequeue() != Err(eno(2)) {
             return TestResult::Fail("empty DQEVENT should be ENOENT");
         }
-        // S_CTRL brightness = 10 emits a control-change event.
-        m.put_u32(0, BRIGHTNESS);
-        m.put_u32(4, 10);
-        if ioctl_ev(&dev, &m, ioc(DIR_WR, 28, 8), &events) != 0 {
+        // V4L2_EVENT_SUB_FL_SEND_INITIAL: its value and flags.
+        if subscribe(90, 3, CONTRAST, 1) != 0 || dequeue() != Ok([CONTRAST, 3, 32, 0, 0]) {
+            return TestResult::Fail("the control's state should come first");
+        }
+        if !set(BRIGHTNESS, 10) || !set(CONTRAST, 5) || !set(BRIGHTNESS, 11) {
             return TestResult::Fail("S_CTRL should succeed");
         }
-        if !events.lock().has_events() {
-            return TestResult::Fail("S_CTRL should queue a CTRL event");
+        // The second change of the brightness took the place of the first.
+        if dequeue() != Ok([CONTRAST, 1, 5, 1, 2]) || dequeue() != Ok([BRIGHTNESS, 1, 11, 0, 3]) {
+            return TestResult::Fail("each control should have one event with its last value");
         }
-        // DQEVENT returns it: type@0, changes@8 (payload+0), value@16 (payload+8),
-        // id@96.
-        for off in 0..34 {
-            m.put_u32(off * 4, 0);
+        // What the file does itself it knows, unless it asks to be told.
+        m.put_u32(0, BRIGHTNESS);
+        m.put_u32(4, 12);
+        if ioctl_ev(&dev, &m, ioc(DIR_WR, 28, 8), &events) != 0 || events.lock().has_events() {
+            return TestResult::Fail("a file should not hear of its own change");
         }
-        if ioctl_ev(&dev, &m, ioc(DIR_R, 89, 136), &events) != 0 {
-            return TestResult::Fail("DQEVENT should return the event");
+        if !set(BRIGHTNESS, 13) || subscribe(91, 3, BRIGHTNESS, 0) != 0 {
+            return TestResult::Fail("UNSUBSCRIBE_EVENT should succeed");
         }
-        if m.get_u32(0) != 3 || m.get_u32(96) != BRIGHTNESS {
-            return TestResult::Fail("event type/id mismatch");
+        if dequeue() != Err(eno(2)) {
+            return TestResult::Fail("an event should go with its subscription");
         }
-        if m.get_u32(8) != 1 || m.get_i32(16) != 10 {
-            return TestResult::Fail("event payload should carry CH_VALUE + value 10");
+        // V4L2_EVENT_SUB_FL_ALLOW_FEEDBACK
+        if subscribe(90, 3, BRIGHTNESS, 2) != 0 {
+            return TestResult::Fail("SUBSCRIBE_EVENT should succeed again");
         }
-        // Drained.
-        if ioctl_ev(&dev, &m, ioc(DIR_R, 89, 136), &events) != eno(2) {
-            return TestResult::Fail("DQEVENT should be ENOENT after draining");
+        m.put_u32(0, BRIGHTNESS);
+        m.put_u32(4, 14);
+        if ioctl_ev(&dev, &m, ioc(DIR_WR, 28, 8), &events) != 0
+            || dequeue() != Ok([BRIGHTNESS, 1, 14, 0, 5])
+        {
+            return TestResult::Fail("a file that asks for it should hear of its own change");
+        }
+        // V4L2_EVENT_ALL
+        if subscribe(91, 0, 0, 0) != 0 || events.lock().has_subscriptions() {
+            return TestResult::Fail("UNSUBSCRIBE_EVENT should take them all");
         }
         TestResult::Pass
     }
     kernel_test_in!("drivers/video/v4l2", events_subscribe_ctrl_dqevent);
+
+    /// A blocking DQEVENT waits for a change, and `poll` tells of it.
+    fn dqevent_waits_for_an_event() -> TestResult {
+        const BRIGHTNESS: u32 = 0x0098_0900;
+        let dev = fresh("c");
+        let m = Mock::new(true);
+        let blocking = Mock::new(false);
+        let file = VideoFile::new(dev.clone());
+        m.put_u32(0, 3);
+        m.put_u32(4, BRIGHTNESS);
+        m.put_u32(8, 0);
+        if file_ioctl(&file, &m, ioc(DIR_W, 90, 32)) != 0 {
+            return TestResult::Fail("SUBSCRIBE_EVENT should succeed");
+        }
+        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut call = file.ioctl_user(ioc(DIR_R, 89, 136), ARG, &blocking);
+        if call.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("DQEVENT should wait");
+        }
+        m.put_u32(0, BRIGHTNESS);
+        m.put_u32(4, 9);
+        if ioctl(&dev, &m, ioc(DIR_WR, 28, 8)) != 0 || wakes.0.load(Ordering::Relaxed) == 0 {
+            return TestResult::Fail("a change should wake DQEVENT");
+        }
+        if file.poll_readiness() != POLL_PRI {
+            return TestResult::Fail("poll should tell of the event");
+        }
+        if !matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(0))) || blocking.get_u32(16) != 9 {
+            return TestResult::Fail("DQEVENT should give the event");
+        }
+        drop(call);
+        // An unplugged camera ends the wait.
+        let mut call = file.ioctl_user(ioc(DIR_R, 89, 136), ARG, &blocking);
+        if call.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("DQEVENT should wait for the next event");
+        }
+        wakes.0.store(0, Ordering::Relaxed);
+        let index = dev.lock().index;
+        if !unregister_video(index) || wakes.0.load(Ordering::Relaxed) == 0 {
+            return TestResult::Fail("the end of the camera should wake DQEVENT");
+        }
+        if !matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(e)) if e == eno(19)) {
+            return TestResult::Fail("DQEVENT should be ENODEV without the camera");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", dqevent_waits_for_an_event);
 
     /// CROPCAP and the two crop limits of G_SELECTION report the full frame.
     /// A camera has no crop rectangle and nothing sets one.

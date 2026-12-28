@@ -10651,7 +10651,7 @@ impl crate::uvc::UvcTransport for FixtureTransport {
         // a unit control. An unmodelled (unit, selector) answers
         // zero bytes — a short read the production query treats as
         // "skip this control".
-        if matches!(b_request, 0x81 | 0x82 | 0x83 | 0x84 | 0x85 | 0x87) && (w_value >> 8) != 0 {
+        if matches!(b_request, 0x81..=0x87) && (w_value >> 8) != 0 {
             let unit = (w_index >> 8) as u8;
             let selector = (w_value >> 8) as u8;
             state.log.push(FixtureXfer::GetControl {
@@ -10670,6 +10670,11 @@ impl crate::uvc::UvcTransport for FixtureTransport {
             let answer: Vec<u8> = if b_request == 0x85 {
                 // GET_LEN answers the 2-byte little-endian length.
                 (c.len as u16).to_le_bytes().to_vec()
+            } else if b_request == 0x86 {
+                // GET_INFO: the camera supports GET_CUR and SET_CUR, but
+                // for the auto exposure priority.
+                let priority = (unit, selector) == (1, 0x03);
+                alloc::vec![if priority { 1 } else { 3 }]
             } else {
                 let value = match b_request {
                     0x82 => c.min,
@@ -12099,17 +12104,17 @@ fn smoke_uvc_v4l2_controls_from_descriptors_e2e() -> TestResult {
         return TestResult::Fail("node must advertise exactly the descriptor controls + ranges");
     }
     // The bind-time query must have asked the device for every
-    // advertised control's length and value — 6 queries per integer
+    // advertised control's length and value — 7 queries per integer
     // control (GET_LEN + GET_MIN + GET_MAX + GET_RES + GET_DEF +
-    // GET_CUR) and 3 for the boolean focus-auto (GET_LEN + GET_DEF +
-    // GET_CUR: UVC defines no range for it).
+    // GET_CUR + GET_INFO) and 4 for the boolean focus-auto (GET_LEN +
+    // GET_DEF + GET_CUR + GET_INFO: UVC defines no range for it).
     let log = transport.log();
     let get_ctls = log
         .iter()
         .filter(|x| matches!(x, FixtureXfer::GetControl { unit, .. } if *unit != 0))
         .count();
-    if get_ctls != 8 * 6 + 3 {
-        return TestResult::Fail("bind must query 6 requests per integer control, 3 per boolean");
+    if get_ctls != 8 * 7 + 4 {
+        return TestResult::Fail("bind must query 7 requests per integer control, 4 per boolean");
     }
     // Drive the real dispatch.
     let events: FixtureEvents = Arc::new(IrqSafeSpinLock::new(
@@ -12342,6 +12347,11 @@ fn smoke_uvc_menu_controls_and_frame_rate_e2e() -> TestResult {
             .any(|x| matches!(x, FixtureXfer::SetControl(2, 0x05, p) if p.as_slice() == [3]))
     {
         return TestResult::Fail("power-line frequency = auto must reach SET_CUR");
+    }
+    // The camera says that it does not let this one be set.
+    let before = sets();
+    if set(AE_PRIORITY, 1) != Ok(fixture_eno(13)) || sets() != before {
+        return TestResult::Fail("a control without SET_CUR must be read-only");
     }
     if set(WB_AUTO, 9) != Ok(0)
         || ctx.get_i32(4) != 1
