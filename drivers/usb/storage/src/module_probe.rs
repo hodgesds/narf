@@ -47,6 +47,9 @@ const NAME: &[u8] = b"usb-storage";
 const MATCH_INTERFACE: u16 = (1 << 1) | (1 << 2) | (1 << 3);
 /// Its flag for a driver that goes on after a reset of the device.
 const DRIVER_RESET_RESUME: u16 = 1 << 4;
+/// Its flag for a driver whose device may suspend while nobody uses it. The
+/// kernel keeps the device awake during the requests to its disk.
+const DRIVER_SUPPORTS_AUTOSUSPEND: u16 = 1 << 5;
 /// Standard `SET_CONFIGURATION`.
 const STD_REQ_SET_CONFIGURATION: u8 = 0x09;
 
@@ -970,7 +973,7 @@ pub fn register() {
         narf_register_usb_driver(
             NAME.as_ptr(),
             NAME.len(),
-            MATCH_INTERFACE | DRIVER_RESET_RESUME,
+            MATCH_INTERFACE | DRIVER_RESET_RESUME | DRIVER_SUPPORTS_AUTOSUSPEND,
             0,
             0,
             codec::INTERFACE_CLASS,

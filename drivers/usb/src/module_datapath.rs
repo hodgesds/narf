@@ -54,9 +54,11 @@ use narf_bus::module_usb::{self, Completion, Datapath};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
 
+use crate::class_registry as registry;
 use crate::device::{BulkToken, USBDevice, UsbError};
 use crate::serial::devfs_bridge;
 use crate::serial::ChipFamily;
+use crate::usb_power::DriverPm;
 use crate::usbdev::Owner;
 use crate::xhci::{EndpointConfig, EndpointKind};
 
@@ -78,6 +80,7 @@ const EPROTO: i32 = -71;
 const EOVERFLOW: i32 = -75;
 const ETIMEDOUT: i32 = -110;
 const EIO: i32 = -5;
+const EHOSTUNREACH: i32 = -113;
 
 /// Standard `SET_ADDRESS`: the xHCI controller owns device addressing, so a
 /// module may not issue it on EP0.
@@ -101,6 +104,9 @@ fn errno(error: UsbError) -> i32 {
 enum Pending {
     /// A control or configure future runs in its own task.
     Future,
+    /// [`autopm_get`] waits until the device is awake. It is no use of the
+    /// device, which may be reset meanwhile.
+    Waking,
     /// A posted bulk or isochronous TD; the pump polls its receipt.
     Bulk {
         receipt: BulkToken,
@@ -158,6 +164,10 @@ struct Context {
     video: Option<u32>,
     /// The device was reset, and the module does not know it yet.
     reset: bool,
+    /// `usage_count`: the references that keep the device awake.
+    usage: u32,
+    /// `intf->needs_remote_wakeup`.
+    needs_remote_wakeup: bool,
 }
 
 struct ModulePort {
@@ -239,6 +249,8 @@ pub(crate) fn open(owner: u64, token: u64, device: Arc<USBDevice>, config: &[u8]
         alt_settings: Vec::new(),
         video: None,
         reset: false,
+        usage: 0,
+        needs_remote_wakeup: false,
     });
     true
 }
@@ -314,6 +326,12 @@ async fn stop_td(device: &USBDevice, receipt: &BulkToken, isoch: bool) -> Result
 
 // ── Reset over a system sleep (`crate::reset_resume`) ───────────────
 
+fn pending(ctx: &Context) -> bool {
+    ctx.urbs
+        .iter()
+        .any(|u| matches!(&u.state, State::Pending(p) if !matches!(p, Pending::Waking)))
+}
+
 /// Whether the module that drives the device behind `token` can go on after a
 /// reset. A request that still runs would be lost, and an alternate setting is
 /// the module's own to select again, so with either it cannot.
@@ -322,7 +340,7 @@ pub(crate) fn reset_resumes(token: u64) -> bool {
         let contexts = CONTEXTS.lock();
         let ctx = contexts.iter().find(|c| c.token == token);
         ctx.filter(|c| c.alt_settings.is_empty())
-            .filter(|c| !c.urbs.iter().any(|u| matches!(u.state, State::Pending(_))))
+            .filter(|c| !pending(c))
             .map(|c| c.owner)
     };
     owner.is_some_and(crate::class_registry::module_reset_resumes)
@@ -349,6 +367,143 @@ pub(crate) async fn reset_resume(token: u64) -> Result<(), i32> {
     Ok(())
 }
 
+// ── Runtime PM (`crate::usb_power`) ─────────────────────────────────
+
+/// The controller and the slot of the device behind `token`.
+fn place(token: u64) -> (u8, u8) {
+    let [_, _, _, _, _, _, controller, slot] = token.to_be_bytes();
+    (controller, slot)
+}
+
+/// What the module that drives the device behind `token` says about an
+/// autosuspend. A pending request counts as a use of the device.
+pub(crate) fn autosuspend(token: u64) -> DriverPm {
+    let found = {
+        let contexts = CONTEXTS.lock();
+        let ctx = contexts.iter().find(|c| c.token == token);
+        ctx.map(|c| (c.owner, c.usage == 0 && !pending(c), c.needs_remote_wakeup))
+    };
+    match found {
+        Some((owner, idle, needs_remote_wakeup)) if registry::module_autosuspends(owner) => {
+            DriverPm {
+                idle,
+                needs_remote_wakeup,
+                reset_resume: reset_resumes(token),
+            }
+        }
+        _ => DriverPm::ACTIVE,
+    }
+}
+
+/// `usb_mark_last_busy`: the device's idle time starts anew.
+fn mark_last_busy(token: u64) {
+    let (controller, slot) = place(token);
+    if let Some((hub, port)) = crate::usb_power::hub_port_of(controller, slot) {
+        crate::attach::mark_port_activity(controller, hub, port);
+    }
+}
+
+/// Count a user of the device.
+fn hold_awake(owner: u64, token: u64) -> Result<(), i32> {
+    let mut contexts = CONTEXTS.lock();
+    let ctx = find(&mut contexts, owner, token)?;
+    ctx.usage = ctx.usage.checked_add(1).ok_or(EOVERFLOW)?;
+    Ok(())
+}
+
+/// Wake the device for a user that [`hold_awake`] counts: whether it was reset
+/// for that. After an error it counts no longer.
+async fn wake(owner: u64, token: u64) -> Result<bool, i32> {
+    let (controller, slot) = place(token);
+    if let Some(dev) = crate::usbdev::find(controller, slot) {
+        crate::usb_power::autoresume(&dev).await;
+    }
+    if crate::usb_power::is_suspended(controller, slot) {
+        let _ = autopm_put(owner, token);
+        return Err(EHOSTUNREACH);
+    }
+    if !context_live(owner, token) {
+        return Err(ENODEV);
+    }
+    Ok(take_reset(owner, token))
+}
+
+fn autopm_get(owner: u64, token: u64, done: Completion) -> Result<u64, i32> {
+    let id = {
+        let mut contexts = CONTEXTS.lock();
+        let ctx = find(&mut contexts, owner, token)?;
+        if ctx.urbs.len() >= MAX_URBS {
+            return Err(ENOSPC);
+        }
+        let id = next_urb_id()?;
+        ctx.usage = ctx.usage.checked_add(1).ok_or(EOVERFLOW)?;
+        ctx.urbs.push(Urb {
+            id,
+            endpoint: 0,
+            state: State::Pending(Pending::Waking),
+            done,
+        });
+        id
+    };
+    narf_scheduler::spawn(async move {
+        let (status, was_reset) = match wake(owner, token).await {
+            Ok(was_reset) => (0, was_reset),
+            Err(e) => (e, false),
+        };
+        finish(owner, token, id, status, usize::from(was_reset), Vec::new()).await;
+    });
+    Ok(id)
+}
+
+fn autopm_get_now(owner: u64, token: u64) -> i32 {
+    if let Err(e) = hold_awake(owner, token) {
+        return e;
+    }
+    let (controller, slot) = place(token);
+    if !crate::usb_power::is_suspended(controller, slot) {
+        return i32::from(take_reset(owner, token));
+    }
+    // The resume polls its controller by itself, as every xHCI wait.
+    let woken = narf_scheduler::block_on_spin(alloc::boxed::Box::pin(wake(owner, token)));
+    woken.map_or_else(|e| e, i32::from)
+}
+
+fn autopm_put(owner: u64, token: u64) -> i32 {
+    {
+        let mut contexts = CONTEXTS.lock();
+        let Ok(ctx) = find(&mut contexts, owner, token) else {
+            return ENODEV;
+        };
+        let Some(usage) = ctx.usage.checked_sub(1) else {
+            return EINVAL;
+        };
+        ctx.usage = usage;
+    }
+    mark_last_busy(token);
+    0
+}
+
+fn needs_remote_wakeup(owner: u64, token: u64, on: bool) -> i32 {
+    match find(&mut CONTEXTS.lock(), owner, token) {
+        Ok(ctx) => {
+            ctx.needs_remote_wakeup = on;
+            0
+        }
+        Err(e) => e,
+    }
+}
+
+/// An error for a request to a device that runtime PM has suspended. Its driver
+/// has to use [`autopm_get`] first.
+fn awake(token: u64) -> Result<(), i32> {
+    let (controller, slot) = place(token);
+    if crate::usb_power::is_suspended(controller, slot) {
+        Err(EHOSTUNREACH)
+    } else {
+        Ok(())
+    }
+}
+
 fn take_reset(owner: u64, token: u64) -> bool {
     find(&mut CONTEXTS.lock(), owner, token).is_ok_and(|ctx| core::mem::take(&mut ctx.reset))
 }
@@ -359,10 +514,10 @@ fn rebind(owner: u64, token: u64) {
     if !context_live(owner, token) {
         return;
     }
-    let [_, _, _, _, _, _, controller, slot] = token.to_be_bytes();
+    let (controller, slot) = place(token);
     if let Some(dev) = crate::usbdev::find(controller, slot) {
         let held = |(iface, owner): (u8, Owner)| match owner {
-            Owner::Driver("usbhid") | Owner::File(_) => None,
+            Owner::Driver("usbhid" | "usbkbd") | Owner::File(_) => None,
             Owner::Driver(_) => Some(iface),
         };
         if let Some(iface) = dev.claims().into_iter().find_map(held) {
@@ -424,6 +579,7 @@ pub(crate) fn endpoint_from_config(config: &[u8], address: u8) -> Result<Endpoin
 }
 
 fn configure(owner: u64, token: u64, endpoints: &[u8], done: Completion) -> Result<u64, i32> {
+    awake(token)?;
     let (id, device, eps) = {
         let mut contexts = CONTEXTS.lock();
         let ctx = find(&mut contexts, owner, token)?;
@@ -543,6 +699,7 @@ pub(crate) fn endpoints_for_alt(
 /// the descriptor, then send `SET_INTERFACE`. Refused with `-EBUSY` while a
 /// request is still pending on one of the endpoints being dropped.
 fn set_interface(owner: u64, token: u64, iface: u8, alt: u8, done: Completion) -> Result<u64, i32> {
+    awake(token)?;
     let (id, device, old, new) = {
         let mut contexts = CONTEXTS.lock();
         let ctx = find(&mut contexts, owner, token)?;
@@ -649,6 +806,7 @@ fn control(
     if bm_request_type & 0x7f == 0 && b_request == STD_REQ_SET_ADDRESS {
         return Err(EINVAL);
     }
+    awake(token)?;
     let w_value = u16::from_le_bytes([v0, v1]);
     let w_index = u16::from_le_bytes([i0, i1]);
     let (id, device) = {
@@ -706,6 +864,7 @@ fn transfer(
     if (is_in && !data.is_empty()) || (!is_in && data.len() != len) {
         return Err(EINVAL);
     }
+    awake(token)?;
     let (id, start_pump, controller) = {
         let mut contexts = CONTEXTS.lock();
         let ctx = find(&mut contexts, owner, token)?;
@@ -863,7 +1022,7 @@ fn poll_pending(device: &USBDevice, pending: &Pending) -> Option<(i32, usize, Ve
             Ok(None) => None,
             Err(e) => Some((errno(e), 0, Vec::new())),
         },
-        Pending::Future | Pending::Stopping => None,
+        Pending::Future | Pending::Waking | Pending::Stopping => None,
     }
 }
 
@@ -880,7 +1039,7 @@ fn pump_once(owner: u64, token: u64) -> Option<(Vec<Completion>, bool)> {
             continue;
         };
         let result = match pending {
-            Pending::Future | Pending::Stopping => continue,
+            Pending::Future | Pending::Waking | Pending::Stopping => continue,
             pending => poll_pending(&device, pending),
         };
         match result {
@@ -960,7 +1119,7 @@ fn cancel(owner: u64, token: u64, id: u64) -> i32 {
             State::Done { .. } | State::Pending(Pending::Stopping) => return 0,
             // A control/configure transfer and a staged interrupt-OUT TRB
             // run to their real completion; the module keeps polling.
-            State::Pending(Pending::Future) | State::Pending(Pending::InterruptOut { .. }) => {
+            State::Pending(Pending::Future | Pending::Waking | Pending::InterruptOut { .. }) => {
                 return EBUSY;
             }
             State::Pending(Pending::InterruptIn { .. }) => {
@@ -1246,7 +1405,7 @@ fn wait(owner: u64, token: u64, id: u64, timeout_ns: u64) -> i32 {
             State::Done { .. } => return 0,
             // Control/configure futures and bulk stops run in kernel tasks;
             // an inline wait cannot drive them.
-            State::Pending(Pending::Future) => return EOPNOTSUPP,
+            State::Pending(Pending::Future | Pending::Waking) => return EOPNOTSUPP,
             State::Pending(Pending::Stopping) => return EBUSY,
             State::Pending(_) => {}
         }
@@ -1350,6 +1509,10 @@ static DATAPATH: Datapath = Datapath {
     video_ctrl_done,
     take_reset,
     rebind,
+    autopm_get,
+    autopm_get_now,
+    autopm_put,
+    needs_remote_wakeup,
 };
 
 /// Install the datapath hooks behind the `narf_usb_*` exports. Idempotent;

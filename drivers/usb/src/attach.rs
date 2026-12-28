@@ -570,20 +570,37 @@ pub async fn idle_suspend_pass(xhci_dev: &crate::xhci::Xhci) -> usize {
     // suspend the root port itself (PLS=U3 + wake enables).
     // The root-port default stays "on" (Daniel call owed), so
     // this only fires on an explicit opt-in.
-    for (root_port, slot, remote_wakeup) in crate::usb_power::root_suspend_candidates(xhci_dev.id())
-    {
-        if remote_wakeup {
+    for (root_port, slot, wakes) in crate::usb_power::root_suspend_candidates(xhci_dev.id()) {
+        if wakes {
             // SET_FEATURE(DEVICE_REMOTE_WAKEUP=1), recipient
             // device (USB 2.0 §9.4.9); failure does not block
             // suspend — wake-on-connect/disconnect still arms.
             let _ = xhci_dev.control_out(slot, 0x00, 3, 1, 0, &[]).await;
         }
+        let dev = crate::usbdev::find(xhci_dev.id(), slot);
+        if let Some(dev) = &dev {
+            crate::usb2_lpm::disable(xhci_dev, dev).await;
+        }
         if xhci_dev.root_port_suspend(root_port) {
             crate::usb_power::note_root_port_suspend(xhci_dev.id(), root_port, true);
             suspended += 1;
+        } else if let Some(dev) = &dev {
+            let _ = crate::usb2_lpm::enable(xhci_dev, dev).await;
         }
     }
     suspended
+}
+
+/// The device on port `port` of hub `hub_slot` is gone. The supervisor walks
+/// the hub and enumerates what is there.
+pub(crate) fn forget_child(controller: u8, hub_slot: u8, port: u8) {
+    let bit = 1u64 << (u32::from(port) & 63);
+    let mut hubs = HUBS.of(controller).lock();
+    if let Some(h) = hubs.iter_mut().find(|h| h.hub.slot_id == hub_slot) {
+        h.bound_downstream &= !bit;
+        h.suspended_downstream &= !bit;
+        h.walk_pending = true;
+    }
 }
 
 /// Resume a previously suspended downstream port — called by a
@@ -594,8 +611,12 @@ pub async fn idle_suspend_pass(xhci_dev: &crate::xhci::Xhci) -> usize {
 /// [`mark_port_activity`]): re-resolving by a cached index
 /// after the await could clear the wrong hub's suspend bit
 /// if a detach shifted [`HUBS`] in between (#892).
+///
+/// A device with `USB_QUIRK_RESET_RESUME` is reset, and its drivers take it up
+/// again before this returns ([`crate::reset_resume::after_port_resume`]).
 pub async fn resume_port(xhci_dev: &crate::xhci::Xhci, parent_hub_slot: u8, port: u8) {
     let bit = 1u64 << (port as u32 & 63);
+    crate::reset_resume::wait_for_reset(xhci_dev.id(), parent_hub_slot, port).await;
     let hub_copy: Option<crate::hub::UsbHub> = {
         let g = HUBS.of(xhci_dev.id()).lock();
         match g.iter().find(|h| h.hub.slot_id == parent_hub_slot) {
@@ -606,6 +627,18 @@ pub async fn resume_port(xhci_dev: &crate::xhci::Xhci, parent_hub_slot: u8, port
     let h = match hub_copy {
         Some(h) => h,
         None => return,
+    };
+    let reset = crate::usb_power::resets_on_resume(xhci_dev.id(), parent_hub_slot, port);
+    let turn = match reset {
+        Some(slot) => match crate::reset_resume::ResumeTurn::take(xhci_dev.id(), slot) {
+            Some(turn) => Some(turn),
+            None => {
+                // Another task was faster.
+                crate::reset_resume::wait_for_reset(xhci_dev.id(), parent_hub_slot, port).await;
+                return;
+            }
+        },
+        None => None,
     };
     // Issue CLEAR_FEATURE(PORT_SUSPEND) + ack the change bit without
     // holding the registry lock across the .await.
@@ -620,7 +653,14 @@ pub async fn resume_port(xhci_dev: &crate::xhci::Xhci, parent_hub_slot: u8, port
             }
         }
         crate::usb_power::note_port_suspend(xhci_dev.id(), parent_hub_slot, port, false);
+        if let Some(slot) = reset {
+            crate::reset_resume::after_port_resume(xhci_dev, slot).await;
+        }
+        if let Some(slot) = crate::usb_power::slot_on(xhci_dev.id(), parent_hub_slot, port) {
+            crate::usbfs::notify_resume(xhci_dev.id(), Some(slot));
+        }
     }
+    drop(turn);
 }
 
 /// CLEAR_TT_BUFFER on the parent hub of a split-transaction
@@ -1566,20 +1606,6 @@ async fn bind_hub(xhci_dev: &Xhci, a: &Addressed) -> Result<AttachOutcome, ()> {
     Ok(AttachOutcome::Hub)
 }
 
-/// Whether the boot keyboard interface of the device in `slot`, if it has
-/// one, may bind.
-fn boot_keyboard_authorized(controller: u8, slot: u8) -> bool {
-    let Some(dev) = crate::usbdev::find(controller, slot) else {
-        return true;
-    };
-    let Some(cfg) = dev.configs.first() else {
-        return true;
-    };
-    hid::find_boot_keyboard(cfg)
-        .ok()
-        .is_none_or(|(i, _)| crate::usb_authorization::interface_authorized(&dev, i))
-}
-
 // ── Authorization in place ──────────────────────────────────────────
 
 /// Resume the hub port `dev` sits on if the idle pass suspended it
@@ -1658,6 +1684,7 @@ pub(crate) async fn unconfigure_in_place(
     crate::usb_port::remove_hub_ports(dev);
     let dcis = xhci_dev.configured_dcis(dev.slot, dev.generation);
     drop_endpoints(xhci_dev, dev, &dcis).await?;
+    crate::usb2_lpm::disable(xhci_dev, dev).await;
     // The device is unconfigured whatever it answers (usb_set_configuration
     // "All the old state is gone").
     let _ = xhci_dev
@@ -1714,7 +1741,7 @@ pub(crate) async fn unbind_interface_forced(
     match dev.owner(iface) {
         None => {}
         Some(Owner::File(_)) => crate::usbfs::disconnect_interface(dev, iface).await,
-        Some(Owner::Driver("usbhid")) if hid::raw::binds_interface(controller, dev.slot, iface) => {
+        Some(Owner::Driver(_)) if hid::raw::binds_interface(controller, dev.slot, iface) => {
             resume_for_change(xhci_dev, dev).await;
             let dcis = interface_dcis(xhci_dev, dev, &[iface]);
             hid::raw::unbind_interface(controller, dev.slot, iface).await;
@@ -1740,8 +1767,7 @@ pub(crate) async fn unbind_interface_forced(
                 .map(|(i, _)| i)
                 .filter(|&i| hid::raw::binds_interface(controller, dev.slot, i))
                 .collect();
-            let released =
-                dev.release_drivers(|i, o| *o == Owner::Driver("usbhid") && raw.contains(&i));
+            let released = dev.release_drivers(|i, _| raw.contains(&i));
             let dcis = interface_dcis(xhci_dev, dev, &released);
             if drop_endpoints(xhci_dev, dev, &dcis).await.is_ok() && dev.claims().is_empty() {
                 rebind_in_place(xhci_dev, dev).await;
@@ -1948,16 +1974,6 @@ async fn settle_outcome(
     if hid::raw::bind_unclaimed(&usb).await > 0 {
         return AttachOutcome::RawHid;
     }
-    // LINUX-GAP: a keyboard whose report descriptor cannot be used still
-    // types, by the boot protocol.
-    if hid::raw::has_boot_keyboard(&usb)
-        && boot_keyboard_authorized(xhci_dev.id(), slot_id)
-        && hid::try_bind_kbd_already_addressed(xhci_dev, slot_id, port, usb.speed(), usb.hub_port())
-            .await
-            .is_ok()
-    {
-        return AttachOutcome::Keyboard;
-    }
     log_unknown_device_classes(xhci_dev, slot_id, port).await;
     AttachOutcome::Unbound
 }
@@ -1996,9 +2012,14 @@ async fn class_cascade(
     // see the configuration without them.
     let authorized_view =
         |cfg: alloc::vec::Vec<u8>| match crate::usbdev::find(xhci_dev.id(), slot_id) {
-            Some(dev) => crate::usb_intf::strip_interfaces(&cfg, |i| {
-                crate::usb_authorization::interface_authorized(&dev, i)
-            }),
+            Some(dev) => {
+                let (vid, pid) = (dev.vendor(), dev.product_id());
+                let quirks = crate::usb_quirks::of_dev(&dev);
+                let parsed = crate::usb_quirks::without_ignored_endpoints(vid, pid, quirks, &cfg);
+                crate::usb_intf::strip_interfaces(parsed.as_deref().unwrap_or(&cfg), |i| {
+                    crate::usb_authorization::interface_authorized(&dev, i)
+                })
+            }
             None => cfg,
         };
     if let Some(cfg_blob) = fetch_full_config(xhci_dev, slot_id)

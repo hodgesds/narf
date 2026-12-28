@@ -249,8 +249,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   allocations, const-asserted overfetch-safe against the VL805's
   four-TRB prefetch, so Linux's `XHCI_TRB_OVERFETCH` dummy page
   is not needed; `XHCI_LPM_SUPPORT` remains unimplemented with
-  the rest of U1/U2 LPM (no PORTPMSC programming on any
-  controller).
+  the rest of U1/U2 LPM (no USB 3 port gets a PORTPMSC timeout).
 - Each supervisor waits between cycles in `supervisor_wait::park`, which
   ends on a kick of its controller: `Xhci::kick_supervisor()` (an API
   caller with work for the supervisor's pumps), and internally every Port
@@ -426,11 +425,19 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     until they resume or prepare them, which selects the interface and the
     rate again (`StreamState::need_setup`). The mixer gets its values back at
     the resume (`usb_audio_suspend`, `usb_audio_resume`).
-  - Hibernation leaves the buses up, since the image may go to a USB disk:
-    the controllers only halt and run around the snapshot. The resumed image
-    resets every controller, and USB persist sets the devices up again as after
-    a sleep. A power-off that failed runs them again
-    instead, because the image that is then dropped may be on a USB disk.
+  - Hibernation: the hook only holds the controllers and waits for the work in
+    progress, since memory for the image may still go to a USB disk. Disks go
+    on (`Sleep::disks_run`). The callbacks of the device phase take the bus
+    down with its controller, as above. For the snapshot nothing is armed
+    (`hcd_pci_freeze`). The thaw wakes the bus, and the image may go to a USB
+    disk. For the power-off the devices and root hubs that may wake the
+    machine are armed (`hcd_pci_suspend` as `.poweroff`), and the `power/wakeup`
+    of the controller decides about it. The resumed image resets every
+    controller, and USB persist sets the devices up again as after a sleep
+    (`hcd_pci_restore`). A power-off that failed wakes the bus instead, because
+    the image that is then dropped may be on a USB disk. In a boot that
+    restores an image nobody holds the controllers: they halt before the jump,
+    and run again if there is none.
   - A module's driver goes on after a reset if it registered with
     `DRIVER_RESET_RESUME`, no request of it runs and it selected no alternate
     setting (`module_datapath::reset_resumes`). Its endpoints are configured
@@ -482,16 +489,24 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     OHCI is in UsbSuspend or UsbResume without a list, and UHCI is stopped in
     Global Suspend (`uhci_kept`; as in Linux, one that slept without it never
     counts). The hook then signals the resume. Any other controller starts
-    anew with all ports off (`restart`), and the supervisor detaches its
-    devices and enumerates them again. EHCI comes after its companions, since
-    it takes all ports when it starts.
-  - For the snapshot of a hibernation EHCI and OHCI stop their lists and keep
-    the bus awake, and UHCI goes into Global Suspend. The restored image
-    starts all of them anew.
-  - LINUX-GAP: a controller other than xHCI has no USB persist: after a lost
-    state every device behind it is enumerated again. Of a module's driver
-    only the single transfers and the requests to its disks count as work,
-    unless its PM callback waits for more.
+    anew with all ports off (`restart`). EHCI comes after its companions, since
+    it takes all ports when it starts. It gives a companion's ports back by a
+    reset (`ehci_hand_over`).
+  - USB persist (`legacy_persist.rs`): once all buses are up, the hook has the
+    supervisor of each controller look at its devices, between two rounds and
+    while the controller is still held (`Round::Persist`, at most 30 s). What
+    happens to a device is decided as on xHCI (`reset_resume::decide`). One
+    that is reset gets its old address again, so that it keeps its entry in the
+    device table. All of its descriptors and its serial number have to be the
+    same. Then its configuration and endpoints are set, a hub powers its ports,
+    and the drivers go on: hubs, HID, the network adapters and modules that say
+    so. The port of any other device that lost its state goes off, and the
+    supervisor detaches the device and enumerates what is there.
+  - Hibernation goes as on xHCI (`take_down`, `bring_up`), and the restored
+    image starts all of them anew. In the boot that restores it, EHCI and OHCI
+    only stop their lists, and UHCI goes into Global Suspend. A controller that
+    loses its state between the snapshot and the power-off starts at once, but
+    its devices are set up again only at the end, by the supervisor.
 - Which CPU: supervisors, class pumps without completions of their own and
   module requests run on any CPU. The slot table lock is waited for when
   another CPU holds it; `NotReady` from it means a controller reset only.
@@ -596,6 +611,20 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   `wHubCharacteristics[6:5]` encoding programmed into the high-speed hub's
   own xHCI Slot Context. A low/full-speed child's `Topology` carries the TT
   hub slot and port plus `mtt` (set when the hub runs multiple TTs).
+- Runtime suspend follows `autosuspend_check` (`usb_power::autosuspend_check`).
+  A device stays awake as long as a driver without autosuspend has it, a
+  program has its usbfs node open (unless it used ALLOW_SUSPEND), or a driver
+  needs a remote wakeup that the device does not offer. `usb_power::DriverPm`
+  says for each driver whether it supports autosuspend: that takes a driver
+  that resumes the port before it uses the device. A module says so when it
+  registers (`DRIVER_SUPPORTS_AUTOSUSPEND`), counts its uses with
+  `narf_usb_autopm_get` and `_put`, and the kernel counts the requests to its
+  disks. LINUX-GAP: hubs and sound cards stay awake.
+- A device with `USB_QUIRK_RESET_RESUME` may suspend if every driver of it can
+  go on after a reset and none needs a wakeup. `attach::resume_port` resets it
+  once its port is awake (`reset_resume::after_port_resume`), before the driver
+  that asked goes on. Other tasks wait meanwhile. A device that does not come
+  back is disconnected, and the supervisor looks at its port again.
 - Hub downstream idle-suspend: the supervisor marks ports bound via
   `attach::mark_ports_bound`, which also stamps each port's
   last-activity tick (a port's idle window runs from bind). Class
@@ -726,7 +755,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   bit (bit 2 of the high half, i.e. bit 18) of the hub port
   status word — because an unconditional resume would defeat
   autosuspend and WoL. r8152 link state restores via its
-  link task once unparked; ECM link
+  status task once unparked; ECM link
   state re-reports via its notification pump. Root-port NICs
   never park (no hub to gate them). SuperSpeed/U3 is out of
   scope: the hub layer is USB-2.0-centric, so this covers the
@@ -734,11 +763,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   SET_FEATURE(DEVICE_REMOTE_WAKEUP) stalls parks unarmed.
   Merge-order notes: the r8152 RX-checksum verdict (#1374) is
   driver-local pure logic, unaffected by suspend; the pending
-  PLA_RMS MTU write (#1375) is applied by the RX pump on its
-  next turn — whoever lands second must verify the park check
-  sits before transfers but does not bypass a pending
-  application, so the first post-resume pump turn still
-  applies it.
+  PLA_RMS MTU write (#1375) waits while the port sleeps.
 - Fingerprint matching has a single authority (issue #918):
   `narf_drivers_fingerprint::FINGERPRINT_DEVICES` (31 entries: the
   scaffold table union the pre-#918 USB table). The USB binder owns
@@ -988,7 +1013,10 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   shared or default-device TX path. The published station address is read
   from the device at bind (never synthesised); a device that reports no
   valid address fails the bind. Link state is republished through
-  `iface::set_link_metadata` as the driver samples it.
+  `iface::set_link_metadata` as the driver samples it. `r8152` does so when
+  a report of its interrupt endpoint disagrees with the state that it knows
+  (`intr_callback`), and after a sleep. A device without that endpoint does
+  not bind.
 - `r8152` binds with a version-switched PHY init: the chip version
   decoded from the `PLA_TCR1` field selects a table of OCP/SRAM/MDIO
   register writes (EEE/ALDPS configuration, flow-control
@@ -1063,9 +1091,9 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   never reprogram, matching Linux, which leaves `PLA_RMS`
   untouched for VER_01/02/07. Because `configure` is synchronous
   and USB control transfers are async, the hook records a
-  pending bound that the link task applies; registry
-  metadata commits after validation, with hardware following
-  within a second. Version-specific FIFO tuning from
+  pending bound that a task applies (`apply_mtu`), after a sleep
+  if there is one; registry metadata commits after validation,
+  with hardware following. Version-specific FIFO tuning from
   Linux's `change_mtu` variants (`PLA_MTPS`, `PLA_TXFIFO_*`) is
   programmed at the resume from a system sleep, not by this path.
 - `lan95xx` is the core driver for the SMSC/Microchip LAN95xx
@@ -1848,7 +1876,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   LINEAR_{U,}FRAME_INTR_BINTERVAL quirks), the active configuration and
   altsettings, the interface claims as `Driver=` and a bound hub's port
   count as `MxCh`. `B:` is always 0/800 us: xhci-hcd claims no periodic
-  bandwidth. LINUX-GAP: ENDPOINT_IGNORE drops nothing (as above).
+  bandwidth.
 - `usb_sysfs` publishes the Linux topology under the xHCI's PCI
   kobject:
   - **Root hubs (`usbN`):** published at Stage::Late, so empty buses
@@ -1901,7 +1929,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     unless `USB_QUIRK_NO_BOS` (`usb_get_bos_descriptor`: 5-byte header,
     then the set, capped at one page; the walk stops at a capability
     shorter than `bos_desc_len`) and keeps `Bos::lpm_capable`
-    (`usb_device_supports_lpm`; LINUX-GAP: no USB LPM uses it yet).
+    (`usb_device_supports_lpm`).
   - **Quirks (`usb_quirks`, tables in `usb_quirks_table`):**
     `usbdev::register` sets `udev->quirks` from drivers/usb/core/quirks.c's
     `usb_quirk_list` (plus `usb_amd_resume_quirk_list` on an AMD Taishan
@@ -1909,14 +1937,33 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     `quirks_param_set`), before it reads the configurations; the
     interface list is matched once they are read. `usb_quirks::of*`
     answers consumers. Honoured: STRING_FETCH_255, RESET_RESUME (reset
-    after a system sleep, no autosuspend), NO_SET_INTF (usbfs), RESET (persist
+    after every resume), NO_SET_INTF (usbfs), RESET (persist
     off, no reset after a sleep),
     HONOR_BNUMINTERFACES, DELAY_INIT, LINEAR_{U,}FRAME_INTR_BINTERVAL
     (xHCI endpoint context), DELAY_CTRL_MSG (xHCI control path),
     IGNORE_REMOTE_WAKEUP (never asked to wake), DISCONNECT_SUSPEND (the port
     goes off in a system sleep), HUB_SLOW_RESET, NO_BOS, FORCE_ONE_CONFIG, WINDOWS_CONFIG_REQ_SIZE.
-    LINUX-GAP (recorded only): NO_LPM, SHORT_SET_ADDRESS_REQ_TIMEOUT,
-    ENDPOINT_IGNORE.
+    ENDPOINT_IGNORE leaves the endpoints of `usb_endpoint_ignore` out of
+    `UsbDev::parsed_configs`, which drivers, usbfs and sysfs work with; the
+    raw descriptors keep them. Behind a hub with
+    SHORT_SET_ADDRESS_REQ_TIMEOUT a device on an EHCI, OHCI or UHCI
+    controller has 500 ms to take its address, not 5 s. An xHCI gives up
+    after 250 ms behind any hub. NO_LPM makes the device one without link
+    power management (`bos::supports_lpm`).
+  - **USB 2 link power management (`usb2_lpm`, `xhci/l1.rs`):** the xHCI lets
+    the link of a device go into L1 between two transfers
+    (`xhci_set_usb2_hardware_lpm`). It takes a full or high speed device on a
+    root port that is not a hub and is `lpm_capable`, an xHCI 1.0 controller,
+    and a port whose Supported Protocol Capability has HLC. The port gets HIRD,
+    or with BLC a BESL, PORTHLPMC and the Max Exit Latency of the slot. It is
+    on from the enumeration if the BOS says BESL. A port that is built in
+    counts in Linux too, but its `connect_type` is unknown here. It goes off
+    before the port suspends, in a system sleep, with the configuration and
+    with the device, and comes back when the device resumes. `power/` has
+    `usb2_hardware_lpm`, `usb2_lpm_l1_timeout` and `usb2_lpm_besl` for such a
+    device; the supervisor carries out a written `usb2_hardware_lpm`.
+    LINUX-GAP: no USB 3 link goes into U1 or U2 (`usb_enable_lpm` in hub.c,
+    `xhci_enable_usb3_lpm_timeout` in xhci.c).
   - **`power/` (`usb_power`):** the generic runtime-PM group
     (`narf_power::runtime_pm_sysfs`) plus `autosuspend`, `level`,
     `connected_duration`, `active_duration` and, except on hubs,
@@ -1971,7 +2018,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     device, else the first) and set. Its HID interfaces bind through usbhid
     (`AttachOutcome::RawHid`): keyboards, mice, consumer controls, game pads
     and authenticators alike. A boot keyboard whose report descriptor cannot
-    be used is bound by the boot protocol. Else the device stays addressed for usbfs
+    be used goes to usbkbd. Else the device stays addressed for usbfs
     (`AttachOutcome::Unbound`). The supervisor counts both as claimed.
 - `hid::raw` is usbhid, on every host controller (`bind_interface`). An
   xHCI's supervisor pumps it with `pump_all`, that of an EHCI, OHCI or UHCI
@@ -2004,14 +2051,19 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     Interrupt-OUT reports go one at a time: the endpoint has one buffer.
     One that takes longer than 5 s is taken back on EHCI, OHCI and UHCI; on
     xHCI the next one waits until it is over. Unbinding ends the wait.
-  - A boot keyboard whose report descriptor cannot be used is switched to
-    the boot protocol and has that protocol's report descriptor.
+  - `hid::usbkbd` gets a boot keyboard whose report descriptor cannot be
+    read or does not parse, if its one endpoint is an interrupt IN
+    (`usb_kbd_probe`). The claim is `usbkbd`'s. It has an evdev node with the
+    keys of `usb_kbd_keycode` and five LEDs, which go out by SET_REPORT, and
+    no `/dev/hidrawN`. After a reset it is unbound and probed again. Linux
+    does not ask for the boot protocol; here SET_PROTOCOL is sent, and a
+    refusal is ignored. A device that `hid_ignore` names is left alone, while
+    Linux's usbkbd would take it.
   - Raw-bound devices stay out of idle suspend.
   - The interfaces that a driver of their own takes are registered too, and
-    their reports teed: the boot-protocol keyboard with
-    `register_binder_interface`, PTP and RMI4 / Elan touch pads and Wacom
-    tablets with `publish` and `tee`. So every HID interface has a
-    `/dev/hidrawN`.
+    their reports teed: PTP and RMI4 / Elan touch pads and Wacom
+    tablets with `publish` and `tee`. So every HID interface but usbkbd's has
+    a `/dev/hidrawN`.
   - `unbind_interface` releases one interface's binding (usbfs
     DISCONNECT, a deauthorized interface) and `detach` those of a device.
     The interface's pump gate stays closed from then on
@@ -2037,10 +2089,13 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     ALLOW_SUSPEND, WAIT_FOR_RESUME. A fd without write access gets EPERM;
     reaping works after disconnect; unknown commands are ENOTTY.
   - **GET_CAPABILITIES** is ZERO_PACKET, NO_PACKET_SIZE_LIM,
-    REAP_AFTER_DISCONNECT, DROP_PRIVILEGES and CONNINFO_EX: no MMAP, no
-    streams, no scatter-gather, no BULK_CONTINUATION (as on every xHCI
-    host), and no SUSPEND (suspend ioctls behave as on a `!CONFIG_PM`
-    kernel).
+    REAP_AFTER_DISCONNECT, DROP_PRIVILEGES, CONNINFO_EX and SUSPEND: no
+    MMAP, no streams, no scatter-gather, no BULK_CONTINUATION (as on every xHCI
+    host).
+  - **Runtime PM:** an open file keeps the device awake. ALLOW_SUSPEND ends
+    that until FORBID_SUSPEND, which resumes the device, or until
+    WAIT_FOR_RESUME returns, once the device resumed or is gone
+    (`usbfs::keeps_awake`, `notify_resume`).
   - **URB engine (`usbfs::engine`):** per-file queue, ordered per
     endpoint; the oldest URB of an endpoint is posted in page-sized TDs
     with bulk receipts (`Xhci::begin_bulk_*` / `begin_interrupt_*`), so

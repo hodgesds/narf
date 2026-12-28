@@ -184,6 +184,61 @@ kernel_test_in!(
     smoke_legacy_sleep_holds_the_supervisor
 );
 
+/// The resume has the supervisor look after the devices while it holds the
+/// controller, and a suspend waits for the end of that.
+fn smoke_legacy_sleep_asks_for_persist() -> TestResult {
+    let Some((c, _window)) = rig(Kind::Ehci) else {
+        return TestResult::Skip("no DMA memory");
+    };
+    c.hold();
+    if c.sleep.try_round().is_some() {
+        return TestResult::Fail("a round on a held controller");
+    }
+    c.sleep.users.fetch_or(PERSIST_ASKED, Ordering::SeqCst);
+    if c.sleep.try_round() != Some(Round::Persist) || c.sleep.try_round().is_some() {
+        return TestResult::Fail("the supervisor does not look after the devices once");
+    }
+    // The hook gave up waiting.
+    c.release();
+    if c.sleep.try_round().is_some() {
+        return TestResult::Fail("a round while the devices are set up");
+    }
+    c.end_persist();
+    if c.sleep.try_round() != Some(Round::Normal) {
+        return TestResult::Fail("no round after the sleep");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/legacy-sleep",
+    smoke_legacy_sleep_asks_for_persist
+);
+
+/// An EHCI that starts anew gives the ports of its companion back.
+fn smoke_legacy_sleep_ehci_hands_ports_over() -> TestResult {
+    let Some((mut c, _window)) = rig(Kind::Ehci) else {
+        return TestResult::Skip("no DMA memory");
+    };
+    c.n_companions = 1;
+    c.regs.write32(c.op(op_regs::USBSTS), UsbSts::HC_HALTED);
+    c.write_port(1, CONNECTED | PortSc::PORT_OWNER);
+    if !block_on_spin(c.ehci_bus_suspend(false)) || *c.sleep.companion_ports.lock() != [1] {
+        return TestResult::Fail("the suspend did not see the companion's port");
+    }
+    // The controller took the port. Its device is not a fast one, so that a
+    // reset does not enable the port.
+    c.write_port(1, CONNECTED);
+    block_on_spin(c.ehci_hand_over(&[1]));
+    if !c.companion_owns(1) {
+        return TestResult::Fail("the companion did not get its port back");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/legacy-sleep",
+    smoke_legacy_sleep_ehci_hands_ports_over
+);
+
 fn smoke_legacy_sleep_ehci_controller() -> TestResult {
     let Some((c, _window)) = rig(Kind::Ehci) else {
         return TestResult::Skip("no DMA memory");
@@ -293,6 +348,53 @@ fn smoke_legacy_sleep_uhci_controller() -> TestResult {
 kernel_test_in!(
     "drivers/usb/legacy-sleep",
     smoke_legacy_sleep_uhci_controller
+);
+
+/// The snapshot and the power-off of a hibernation put the bus to sleep with
+/// its controller. In between it is awake, and still held. A boot that restores
+/// an image only stops the lists.
+fn smoke_legacy_sleep_around_an_image() -> TestResult {
+    let Some((c, _window)) = rig(Kind::Ohci) else {
+        return TestResult::Skip("no DMA memory");
+    };
+    let c = Arc::new(c);
+    c.ohci_start_lists();
+    if block_on_spin(hold_for_image(&c)).is_err() || c.halted() {
+        return TestResult::Fail("the bus is not awake for the memory of the image");
+    }
+    for _ in 0..2 {
+        if take_down(&c, false, false).is_err() || !c.regs.asleep.load(Ordering::SeqCst) {
+            return TestResult::Fail("the controller did not sleep");
+        }
+        // The register window is open again to look at the bus.
+        c.regs.asleep.store(false, Ordering::SeqCst);
+        let control = c.hc_control();
+        c.regs.asleep.store(true, Ordering::SeqCst);
+        if control.hcfs() != Hcfs::Suspend || !ohci_kept(control.0) {
+            return TestResult::Fail("the bus did not sleep");
+        }
+        bring_up(&c);
+        if c.regs.asleep.load(Ordering::SeqCst)
+            || c.halted()
+            || c.hc_control().0 & OHCI_LISTS != OHCI_LISTS
+            || !c.sleep.held()
+        {
+            return TestResult::Fail("the bus is not awake for the image");
+        }
+    }
+    c.release();
+    if c.pause().is_err() || c.halted() || c.hc_control().0 & OHCI_LISTS != 0 {
+        return TestResult::Fail("the lists run while the image comes back");
+    }
+    c.unpause();
+    if c.sleep.held() || c.hc_control().0 & OHCI_LISTS != OHCI_LISTS {
+        return TestResult::Fail("the controller did not go on without an image");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/legacy-sleep",
+    smoke_legacy_sleep_around_an_image
 );
 
 /// A companion keeps the port that it got until the hardware takes it back.

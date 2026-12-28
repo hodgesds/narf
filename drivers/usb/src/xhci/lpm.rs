@@ -20,9 +20,9 @@
 //! NARF already answers the capability questions —
 //! `Xhci::root_hub_lpm_capable` (HCSPARAMS3 exit latencies) and
 //! BOS `lpm_capable` (`usb_device_supports_lpm`) — but programs
-//! no LPM state: no PORTPMSC write exists anywhere in the tree,
-//! which is why the VL805 firmware slice (#3565) left Linux's
-//! `XHCI_LPM_SUPPORT` quirk unimplemented. This module is the
+//! no USB 3 LPM state, which is why the VL805 firmware slice
+//! (#3565) left Linux's `XHCI_LPM_SUPPORT` quirk unimplemented.
+//! This module is the
 //! pure half of closing that: the PORTPMSC field encode/decode,
 //! the quirk gate that decides whether this controller may do
 //! LPM at all, and the timeout plan. The MMIO setter is
@@ -30,9 +30,9 @@
 //!
 //! Deliberately not here (remainder on #3747): enabling LPM in
 //! enumeration (device `SET_FEATURE(U1_ENABLE/U2_ENABLE)`, SEL
-//! computation, timeout policy defaults), and USB2 L1/BESL
-//! (the USB2 PORTPMSC layout differs). Nothing calls the setter
-//! yet, so port behaviour is unchanged.
+//! computation, timeout policy defaults). Nothing calls the setter
+//! yet, so port behaviour is unchanged. USB 2 ports have another
+//! PORTPMSC, see `l1`.
 
 /// PORTPMSC offset within the 16-byte port register set
 /// (xHCI 1.2 §5.4.8: PORTSC / PORTPMSC / PORTLI / PORTHLPMC).
@@ -216,15 +216,12 @@ mod tests {
 // Linux `usb_enable_lpm` (drivers/usb/core/hub.c): compute
 // SEL from the BOS SuperSpeed exit latencies, send
 // SET_FEATURE(U1_ENABLE/U2_ENABLE) with the SEL in wIndex,
-// then program PORTPMSC timeouts. USB2 L1 uses
-// SET_FEATURE(L1_ENABLE) with BESL in wIndex bits 8..11.
+// then program PORTPMSC timeouts.
 
 /// `USB_DEVICE_U1_ENABLE` feature selector.
 pub const FEATURE_U1_ENABLE: u16 = 48;
 /// `USB_DEVICE_U2_ENABLE` feature selector.
 pub const FEATURE_U2_ENABLE: u16 = 49;
-/// `USB_DEVICE_L1_ENABLE` (USB2 LPM) feature selector.
-pub const FEATURE_L1_ENABLE: u16 = 48;
 
 /// System Exit Latency (µs): device U1/U2 exit latency plus
 /// hub decode latency, as Linux `usb_calc_sel` sums them.
@@ -239,7 +236,7 @@ pub fn calc_sel_us(device_exit_us: u32, hub_decode_us: u32) -> u16 {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct LpmFeatureRequest {
     pub feature: u16,
-    /// wIndex: SEL for U1/U2, BESL<<8 for L1.
+    /// wIndex: SEL for U1/U2.
     pub w_index: u16,
 }
 
@@ -264,13 +261,6 @@ pub fn plan_u1_u2_enable(
         return None;
     }
     Some([u1, u2])
-}
-
-/// USB2 L1 BESL encode: Best Effort Service Latency value
-/// 0..=15 in wIndex bits 8..11, HIRD in bits 0..3 (Linux
-/// `usb_enable_l1`); values clamp to the field width.
-pub fn l1_w_index(besl: u8, hird: u8) -> u16 {
-    (u16::from(besl.min(15)) << 8) | u16::from(hird.min(15))
 }
 
 /// LPM default policy admission: Linux enables U1/U2 by
@@ -299,8 +289,6 @@ mod enable_tests {
         assert!(plan_u1_u2_enable(LpmTimeouts::DISABLED, 0, 0).is_none());
         let plan = plan_u1_u2_enable(LpmTimeouts { u1: 0, u2: 6 }, 0, 100).unwrap();
         assert!(plan[0].is_none() && plan[1].is_some());
-        assert_eq!(l1_w_index(4, 2), (4 << 8) | 2);
-        assert_eq!(l1_w_index(99, 99), (15 << 8) | 15);
         assert!(lpm_default_enabled(true, false, true));
         assert!(!lpm_default_enabled(true, true, true));
     }

@@ -52,3 +52,40 @@ kernel_test_in!(
     "drivers/usb/system-sleep",
     smoke_usb_bus_sleeps_after_its_drivers
 );
+
+/// What a bus armed stays with its controller until the bus wakes, and says
+/// which root ports keep their link over a power-off. No controller has these
+/// numbers.
+fn smoke_usb_armed_devices_stay_with_their_bus() -> TestResult {
+    let armed = |root_ports: &[u8]| Armed {
+        devices: root_ports
+            .iter()
+            .map(|&root_port| Sleeper {
+                slot: 1,
+                hub_port: None,
+                root_port,
+                super_speed: false,
+                remote_wakeup: true,
+            })
+            .collect(),
+        ..Armed::default()
+    };
+    keep_armed(0xFD, armed(&[2, 5]));
+    keep_armed(0xFE, armed(&[7]));
+    let ports = (armed_root_ports(0xFD), armed_root_ports(0xFE));
+    let taken = (take_armed(0xFD), take_armed(0xFE));
+    if ports.0 != [2, 5] || ports.1 != [7] {
+        return TestResult::Fail("the wrong ports wake the system");
+    }
+    if taken.0.devices.len() != 2 || taken.1.devices.len() != 1 {
+        return TestResult::Fail("a bus got what another one armed");
+    }
+    if !armed_root_ports(0xFD).is_empty() || !take_armed(0xFE).devices.is_empty() {
+        return TestResult::Fail("a bus that is awake still has armed devices");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/system-sleep",
+    smoke_usb_armed_devices_stay_with_their_bus
+);

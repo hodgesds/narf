@@ -126,16 +126,16 @@ pub use narf_drivers_usb_r8152::codec::{
     RxCsumResult,
 };
 pub use narf_drivers_usb_r8152::codec::{
-    BYTE_EN_BYTE, BYTE_EN_DWORD, BYTE_EN_WORD, CPCR_RX_VLAN, CR_RE, CR_RST, CR_TE, MCU_TYPE_PLA,
-    MCU_TYPE_USB, OCP_READ_CHUNK, PHYSTAT_1000M, PHYSTAT_100M, PHYSTAT_10M, PHYSTAT_FULL_DUP,
-    PHYSTAT_LINK, PLA_BACKUP, PLA_CPCR, PLA_CR, PLA_IDR, PLA_MAR, PLA_PHYSTATUS, PLA_RCR, PLA_RCR1,
-    PLA_RMS, PLA_TCR1, RCR1_INNER_VLAN, RCR1_OUTER_VLAN, RD_IPV4_CS, RD_IPV4_CS_V2, RD_IPV6_CS,
-    RD_IPV6_CS_V2, RD_TCP_CS, RD_TCP_CS_V2, RD_UDP_CS, RD_UDP_CS_V2, REQT_READ, REQT_WRITE,
-    REQ_GET_REGS, REQ_SET_REGS, RX_BUF_LEN, RX_DESC_ALIGN, RX_DESC_LEN, RX_DESC_V2_ALIGN,
-    RX_DESC_V2_LEN, RX_FCS_LEN, RX_IPF, RX_IPF_V2, RX_LEN_MASK, RX_MIN_FRAME, RX_TCPF, RX_TCPF_V2,
-    RX_UDPF, RX_UDPF_V2, RX_V2_LEN_MASK, RX_V2_LEN_SHIFT, RX_V2_VER_MASK, RX_V2_VLAN_TAG_BIT,
-    RX_VLAN_TAG_BIT, TCR1_VERSION_MASK, TX_DESC_V2_ALIGN, TX_DESC_V2_LEN, TX_FS, TX_LEN_MASK,
-    TX_LS, TX_V2_LEN_SHIFT, TX_V2_SIG,
+    link_changed, BYTE_EN_BYTE, BYTE_EN_DWORD, BYTE_EN_WORD, CPCR_RX_VLAN, CR_RE, CR_RST, CR_TE,
+    INTR_LEN, MAX_INTR_ERRORS, MCU_TYPE_PLA, MCU_TYPE_USB, OCP_READ_CHUNK, PHYSTAT_1000M,
+    PHYSTAT_100M, PHYSTAT_10M, PHYSTAT_FULL_DUP, PHYSTAT_LINK, PLA_BACKUP, PLA_CPCR, PLA_CR,
+    PLA_IDR, PLA_MAR, PLA_PHYSTATUS, PLA_RCR, PLA_RCR1, PLA_RMS, PLA_TCR1, RCR1_INNER_VLAN,
+    RCR1_OUTER_VLAN, RD_IPV4_CS, RD_IPV4_CS_V2, RD_IPV6_CS, RD_IPV6_CS_V2, RD_TCP_CS, RD_TCP_CS_V2,
+    RD_UDP_CS, RD_UDP_CS_V2, REQT_READ, REQT_WRITE, REQ_GET_REGS, REQ_SET_REGS, RX_BUF_LEN,
+    RX_DESC_ALIGN, RX_DESC_LEN, RX_DESC_V2_ALIGN, RX_DESC_V2_LEN, RX_FCS_LEN, RX_IPF, RX_IPF_V2,
+    RX_LEN_MASK, RX_MIN_FRAME, RX_TCPF, RX_TCPF_V2, RX_UDPF, RX_UDPF_V2, RX_V2_LEN_MASK,
+    RX_V2_LEN_SHIFT, RX_V2_VER_MASK, RX_V2_VLAN_TAG_BIT, RX_VLAN_TAG_BIT, TCR1_VERSION_MASK,
+    TX_DESC_V2_ALIGN, TX_DESC_V2_LEN, TX_FS, TX_LEN_MASK, TX_LS, TX_V2_LEN_SHIFT, TX_V2_SIG,
 };
 
 // ── PLA register map (init-table registers; datapath subset
@@ -6567,8 +6567,7 @@ fn walk_rtl_endpoints(
                     }
                 }
                 3 if is_in => {
-                    // Interrupt-IN endpoint (AX88179 link-status
-                    // channel; r8152 ignores it).
+                    // Interrupt-IN endpoint: the link status.
                     interrupt_in = Some(EndpointConfig {
                         ep_addr,
                         max_packet,
@@ -6795,12 +6794,12 @@ pub static RTL_DEVICES: IrqSafeSpinLock<Vec<RtlDevice>> = IrqSafeSpinLock::new(V
 
 /// Driver control hook installed on each bound r8152 iface
 /// (issue #1258). `configure` is synchronous while USB control
-/// transfers are async, so it validates and records only: `link_task`
-/// applies a pending `PLA_RMS` write.
+/// transfers are async, so it validates and records only: `apply_mtu`
+/// does the pending `PLA_RMS` write.
 /// Registry metadata therefore commits after validation, with
-/// hardware following within a second — a transient window,
-/// never a permanent divergence — and a failed write stays
-/// pending for the next look. Non-MTU fields are deliberately
+/// hardware following — a transient window,
+/// never a permanent divergence — and a failed write is
+/// tried again. Non-MTU fields are deliberately
 /// untouched here: MAC / promiscuity / address changes keep
 /// their existing registry-only behavior.
 #[derive(Debug)]
@@ -6819,6 +6818,10 @@ impl narf_net::iface::DeviceControl for RtlControl {
             mtu_transition(rec.version, rec.mtu, rec.pending_rms, desired.mtu, live)?;
         rec.mtu = mtu;
         rec.pending_rms = pending;
+        drop(g);
+        if pending.is_some() {
+            narf_scheduler::spawn(apply_mtu(self.idx));
+        }
         Ok(())
     }
 
@@ -6829,7 +6832,7 @@ impl narf_net::iface::DeviceControl for RtlControl {
 
 const ENODEV: i32 = 19;
 
-/// Take a pending `PLA_RMS` reprogram for `link_task` to apply.
+/// Take a pending `PLA_RMS` reprogram for [`apply_mtu`].
 fn take_pending_rms(idx: usize) -> Option<u16> {
     RTL_DEVICES
         .lock()
@@ -6837,11 +6840,11 @@ fn take_pending_rms(idx: usize) -> Option<u16> {
         .and_then(|rec| rec.pending_rms.take())
 }
 
-/// Restore a `PLA_RMS` reprogram that could not be applied, so
-/// the next look retries it.
+/// Restore a `PLA_RMS` reprogram that could not be applied, unless
+/// there is a newer one.
 fn restore_pending_rms(idx: usize, rms: u16) {
     if let Some(rec) = RTL_DEVICES.lock().get_mut(idx) {
-        rec.pending_rms = Some(rms);
+        rec.pending_rms = rec.pending_rms.or(Some(rms));
     }
 }
 
@@ -6981,18 +6984,19 @@ async fn read_station_address(dev: &USBDevice, gen: RtlGen) -> Result<[u8; 6], (
     Err(())
 }
 
+/// The endpoints for receiving, sending and the status.
+type Endpoints = (EndpointConfig, EndpointConfig, EndpointConfig);
+
 /// Set the endpoints of a device that has its configuration `cfg`, at the bind
-/// and after a reset.
-async fn set_endpoints(
-    device: &USBDevice,
-    cfg: &[u8],
-) -> Result<(EndpointConfig, EndpointConfig), ()> {
+/// and after a reset. All three have to be there (`rtl_check_vendor_ok`).
+async fn set_endpoints(device: &USBDevice, cfg: &[u8]) -> Result<Endpoints, ()> {
     let (in_ep, out_ep) = find_rtl_endpoints(cfg).ok_or(())?;
+    let intr_ep = find_rtl_interrupt_endpoint(cfg).ok_or(())?;
     device
-        .configure_endpoints(&[in_ep, out_ep])
+        .configure_endpoints(&[in_ep, out_ep, intr_ep])
         .await
         .map_err(|_| ())?;
-    Ok((in_ep, out_ep))
+    Ok((in_ep, out_ep, intr_ep))
 }
 
 /// `rtl_ops.init` and `hw_phy_work`: MAC-level bring-up over the OCP protocol, at
@@ -7131,7 +7135,7 @@ async fn bind(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<usiz
         )
         .await
         .map_err(|_| ())?;
-    let (in_ep, out_ep) = set_endpoints(&device, &cfg).await?;
+    let (in_ep, out_ep, intr_ep) = set_endpoints(&device, &cfg).await?;
     let bulk_in_dci = ((in_ep.ep_addr & 0x0F) * 2) + 1;
     let bulk_out_dci = (out_ep.ep_addr & 0x0F) * 2;
 
@@ -7225,7 +7229,12 @@ async fn bind(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<usiz
     let adapter = usbnet::attach(device.clone(), Box::new(sleep::Sleep { idx }));
     let controller = device.controller_id();
     crate::giveback::spawn_giveback(controller, rx_pump(adapter.clone(), idx, bulk_in_dci));
-    narf_scheduler::spawn(link_task(adapter, device, idx));
+    crate::giveback::spawn_giveback(
+        controller,
+        status_task(adapter, device, idx, intr_ep.ep_addr),
+    );
+    // One that was set before the adapter was there.
+    narf_scheduler::spawn(apply_mtu(idx));
     Ok(idx)
 }
 
@@ -7330,19 +7339,71 @@ async fn rx_pump(adapter: Arc<usbnet::Adapter>, idx: usize, bulk_in_dci: u8) {
     }
 }
 
-/// Follow the link, and apply an MTU that was set (issue #1258), so that the
-/// receive bound tracks the registry MTU.
-async fn link_task(adapter: Arc<usbnet::Adapter>, device: Arc<USBDevice>, idx: usize) {
-    while let Some(turn) = adapter.turn(|| pump_action(idx)).await {
-        if let Some(rms) = take_pending_rms(idx) {
-            if ocp_write_word(&device, MCU_TYPE_PLA, PLA_RMS, rms)
-                .await
-                .is_err()
-            {
-                restore_pending_rms(idx, rms);
+/// Follow the link by the reports of the interrupt endpoint (`intr_callback`,
+/// `set_carrier`).
+async fn status_task(
+    adapter: Arc<usbnet::Adapter>,
+    device: Arc<USBDevice>,
+    idx: usize,
+    address: u8,
+) {
+    let action = || pump_action(idx);
+    let mut receiver = usbnet::Receiver::new(&adapter, address, INTR_LEN);
+    let mut errors = 0;
+    let mut slept = false;
+    while let Some(turn) = adapter.turn(action).await {
+        if core::mem::take(&mut slept) {
+            // The look of `rtl8152_runtime_resume`.
+            sample_link(&device, idx).await;
+        }
+        match receiver.receive(&turn, action).await {
+            Ok(Some(n)) => {
+                errors = 0;
+                if link_changed(receiver.data(n), last_link(idx)) {
+                    sample_link(&device, idx).await;
+                }
+            }
+            Ok(None) => slept = true,
+            Err(_) => {
+                errors += 1;
+                if errors >= MAX_INTR_ERRORS {
+                    break;
+                }
+                narf_scheduler::yield_now().await;
             }
         }
-        sample_link(&device, idx).await;
+    }
+}
+
+/// The last `PLA_PHYSTATUS` of the device at `idx`.
+fn last_link(idx: usize) -> Option<u8> {
+    let g = RTL_DEVICES.lock();
+    g.get(idx).map(|rec| rec.link_byte).filter(|&b| b != 0xFF)
+}
+
+/// Program an MTU that was set (issue #1258), so that the receive bound tracks
+/// the registry MTU. A device that sleeps gets it once it is awake, and a write
+/// that failed is tried again as long as the device is there.
+async fn apply_mtu(idx: usize) {
+    let place = {
+        let g = RTL_DEVICES.lock();
+        g.get(idx).map(|rec| (rec.controller, rec.slot_id))
+    };
+    let Some(adapter) = place.and_then(|(controller, slot)| usbnet::of(controller, slot)) else {
+        return;
+    };
+    while let Some(turn) = adapter.turn(|| pump_action(idx)).await {
+        let Some(rms) = take_pending_rms(idx) else {
+            return;
+        };
+        let device = adapter.device();
+        if ocp_write_word(device, MCU_TYPE_PLA, PLA_RMS, rms)
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        restore_pending_rms(idx, rms);
         drop(turn);
         narf_time::sleep_ms(1_000).await;
     }
@@ -7363,7 +7424,7 @@ async fn link_task(adapter: Arc<usbnet::Adapter>, device: Arc<USBDevice>, idx: u
 // device cannot signal, but TX-demand resume still works;
 // same as HID's "nothing enables remote wakeup" state).
 // Resume re-opens the port and clears the park flag; link
-// state restores via `link_task`, which goes on with the
+// state restores via `status_task`, which goes on with the
 // pump — no separate re-probe. The
 // wake-watch step resumes a port only on an observed
 // remote-wakeup edge, so idle ports stay suspended (an
@@ -7552,6 +7613,14 @@ fn probe(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<(), UsbPr
         }
     });
     Ok(())
+}
+
+/// Whether the driver has the device in `slot_id`.
+pub(crate) fn is_bound(controller: u8, slot_id: u8) -> bool {
+    RTL_DEVICES
+        .lock()
+        .iter()
+        .any(|d| (d.controller, d.slot_id) == (controller, slot_id) && !d.detached)
 }
 
 /// Detach hook for a slot: tombstone every RTL record bound to
@@ -8372,7 +8441,7 @@ pub mod tests {
     fn smoke_r8152_endpoint_finder() -> TestResult {
         // Modelled RTL8153 configuration: config header, a vendor
         // interface (class 0xFF) with bulk IN 0x81 / OUT 0x02 and
-        // an interrupt endpoint that must be ignored.
+        // an interrupt endpoint.
         #[rustfmt::skip]
         let cfg: &[u8] = &[
             9, 2, 32, 0, 1, 1, 0, 0x80, 0x32, // config
@@ -8388,6 +8457,9 @@ pub mod tests {
         if i.ep_addr != 0x81 || o.ep_addr != 0x02 || i.max_packet != 1024 {
             return TestResult::Fail("modelled endpoints decoded wrong");
         }
+        if find_rtl_interrupt_endpoint(cfg).map(|e| (e.ep_addr, e.interval)) != Some((0x83, 8)) {
+            return TestResult::Fail("modelled interrupt endpoint decoded wrong");
+        }
         // A CDC-class config has no vendor interface → no match.
         #[rustfmt::skip]
         let cdc: &[u8] = &[
@@ -8402,6 +8474,31 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/r8152", smoke_r8152_endpoint_finder);
+
+    /// `intr_callback`: the driver looks at the link when a report disagrees
+    /// with what it knows, and not at every report.
+    fn smoke_r8152_link_reports() -> TestResult {
+        let (up, down) = ([0x04, 0], [0xfb, 0xff]);
+        let linked = Some(PHYSTAT_LINK | PHYSTAT_1000M);
+        let cases: [(&[u8], Option<u8>, bool); 8] = [
+            (&up, None, true),
+            (&up, Some(0), true),
+            (&up, linked, false),
+            (&down, None, false),
+            (&down, Some(0), false),
+            (&down, linked, true),
+            // Too short to say anything.
+            (&up[..1], None, false),
+            (&[], linked, false),
+        ];
+        for (report, last, want) in cases {
+            if link_changed(report, last) != want {
+                return TestResult::Fail("a link report was misread");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/r8152", smoke_r8152_link_reports);
 
     fn smoke_r8152_modelled_bind_conversation() -> TestResult {
         // Walk the bind's register conversation against a modelled

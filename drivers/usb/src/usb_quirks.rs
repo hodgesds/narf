@@ -17,10 +17,10 @@
 //! - Honoured as in Linux:
 //!   - `STRING_FETCH_255`: string reads skip the 255-byte request
 //!     (`usb_string_sub`; `hid::identity::fetch_product_string`).
-//!   - `RESET_RESUME`: the device is reset after every system sleep
-//!     (`usb_resume_device`; `reset_resume`). The idle pass never
-//!     autosuspends it (LINUX-GAP: `autosuspend_check` allows that if every
-//!     driver has `reset_resume`; `usb_power`).
+//!   - `RESET_RESUME`: the device is reset after every resume, also from an
+//!     autosuspend, which needs a `reset_resume` in each of its drivers
+//!     (`usb_resume_device`, `autosuspend_check`; `reset_resume`,
+//!     `usb_power`).
 //!   - `NO_SET_INTF`: usbfs answers SET_INTERFACE as a STALL without
 //!     sending it (`usb_set_interface`).
 //!   - `RESET`: `power/persist` starts off (`usb_detect_quirks`), and the
@@ -50,13 +50,16 @@
 //!   - `DEVICE_QUALIFIER` / `CONFIG_INTF_STRINGS`: they stop reads NARF
 //!     never makes (the qualifier in `check_highspeed`, configuration
 //!     and interface strings).
-//! - Recorded only (LINUX-GAP):
-//!   - `NO_LPM`: it forces the device's LPM capability to "no", and NARF
-//!     enables no USB link power management.
-//!   - `SHORT_SET_ADDRESS_REQ_TIMEOUT`: Address Device runs with the
-//!     controller's fixed command timeout, not 500 ms below such a hub.
-//!   - `ENDPOINT_IGNORE`: class drivers parse their own descriptors, and
-//!     there is no `usb_endpoint_ignore` table to drop endpoints with.
+//!   - `ENDPOINT_IGNORE`: the endpoints of the table `usb_endpoint_ignore` are
+//!     left out of the configurations that drivers, usbfs and sysfs work with
+//!     (`usb_parse_endpoint`; [`without_ignored_endpoints`]). The raw
+//!     descriptors still have them.
+//!   - `SHORT_SET_ADDRESS_REQ_TIMEOUT`: a device behind such a hub has 500 ms
+//!     to take its address (`hub_set_address`). On an xHCI every device has
+//!     less than that already (`xhci::event_wait::Wait`).
+//!   - `NO_LPM`: the device counts as one without link power management
+//!     (`usb_device_supports_lpm`), so its link never goes into L1
+//!     ([`crate::usb2_lpm`]). No link goes into U1 or U2, with or without it.
 
 use alloc::format;
 use alloc::string::String;
@@ -66,7 +69,7 @@ use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::usb_quirks_table::{
-    USB_AMD_RESUME_QUIRK_LIST, USB_INTERFACE_QUIRK_LIST, USB_QUIRK_LIST,
+    USB_AMD_RESUME_QUIRK_LIST, USB_ENDPOINT_IGNORE, USB_INTERFACE_QUIRK_LIST, USB_QUIRK_LIST,
 };
 use crate::usbdev::UsbDev;
 use crate::xhci::{EndpointConfig, EndpointKind, PortSpeed, Xhci};
@@ -271,6 +274,24 @@ pub fn interface_quirks(vid: u16, configs: &[Vec<u8>], honor_bnuminterfaces: boo
         .iter()
         .filter(|e| e.0 == vid && triples.contains(&(e.1, e.2, e.3)))
         .fold(0, |q, e| q | e.4)
+}
+
+/// What `usb_parse_configuration` keeps of `config` if the device has
+/// `ENDPOINT_IGNORE` and the table names an endpoint of it
+/// (`usb_endpoint_is_ignored`). `None` if it keeps everything.
+pub fn without_ignored_endpoints(
+    vid: u16,
+    pid: u16,
+    quirks: u32,
+    config: &[u8],
+) -> Option<Vec<u8>> {
+    if quirks & ENDPOINT_IGNORE == 0 {
+        return None;
+    }
+    // The reserved bits of the address do not count.
+    let ignored =
+        |iface: u8, address: u8| USB_ENDPOINT_IGNORE.contains(&(vid, pid, iface, address & 0x8f));
+    crate::usb_intf::strip_endpoints(config, |iface, address| !ignored(iface, address))
 }
 
 /// `usb_hcd_amd_remote_wakeup_quirk` (drivers/usb/host/pci-quirks.c

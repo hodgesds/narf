@@ -7,7 +7,8 @@
 //   xhci_bus_resume, xhci_stop_device, xhci_ring_device.
 // - drivers/usb/host/xhci-pci.c (GPL-2.0): xhci_pci_suspend,
 //   xhci_pci_resume, xhci_pci_poweroff_late.
-//   Original authors: Sarah Sharp; Mathias Nyman
+// - drivers/usb/core/hcd-pci.c (GPL-2.0+): usb_hcd_pci_pm_ops.
+//   Original authors: Sarah Sharp; Mathias Nyman; David Brownell
 // Linux kernel credits: see LICENSES.md.
 
 //! System sleep of one controller.
@@ -22,7 +23,13 @@
 //! The resume runs the other way. A controller that kept its state goes on
 //! where it stopped. One that lost it is reset, and the devices behind it
 //! are set up again (Linux `xhci_resume` with `reset_registers`).
+//!
+//! Around a hibernation image the bus sleeps and wakes with its controller, in
+//! the callbacks of the device phase (`hcd_pci_freeze`, `hcd_pci_poweroff`).
+//! The asynchronous phase only holds the controller, and in between the disks
+//! run, since the image may go to one of them.
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
@@ -45,6 +52,7 @@ use super::{
     TRB_TYPE_SET_TR_DEQUEUE_CMD, TRB_TYPE_SHIFT, TRB_TYPE_STOP_ENDPOINT_CMD,
     TRB_TYPE_TRANSFER_EVENT,
 };
+use crate::system_sleep;
 
 /// `XHCI_MAX_HALT_USEC * 2`: how long the controller may take to halt.
 const HALT_MS: u64 = 64;
@@ -106,6 +114,12 @@ pub(super) struct Sleep {
     users: AtomicU32,
     /// Work that waits for the end of the suspend.
     released: WaitQueue,
+    /// The controller is held, but the disks go on: it is awake for a
+    /// hibernation image.
+    disks_run: AtomicBool,
+    /// The bus sleep may set wakeups up. Not for the snapshot of a
+    /// hibernation (`choose_wakeup`).
+    wakes: AtomicBool,
     /// The slot doorbells are shut: transfers queue without starting.
     doorbells_shut: IrqSafeSpinLock<bool>,
     /// Stopped events come from the suspend's own Stop Endpoint commands.
@@ -122,7 +136,7 @@ pub(super) struct Sleep {
     lost: AtomicBool,
     /// The supervisor has yet to look for devices lost in the sleep.
     check_ports: AtomicBool,
-    /// This kernel halted the controller to power the machine off. Not set
+    /// This kernel took the controller down to power the machine off. Not set
     /// in a hibernation image, which is taken before.
     powered_off: AtomicBool,
 }
@@ -171,6 +185,8 @@ impl Sleep {
         Self {
             users: AtomicU32::new(0),
             released: WaitQueue::new(),
+            disks_run: AtomicBool::new(false),
+            wakes: AtomicBool::new(true),
             doorbells_shut: IrqSafeSpinLock::new(false),
             stopping: AtomicBool::new(false),
             interrupted: IrqSafeSpinLock::new(None),
@@ -188,7 +204,7 @@ impl Sleep {
         self.users
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |users| {
                 let shut = if joins {
-                    users == HELD
+                    users == HELD && !self.disks_run.load(Ordering::SeqCst)
                 } else {
                     users & HELD != 0
                 };
@@ -218,7 +234,15 @@ impl Sleep {
         self.users.load(Ordering::SeqCst) & HELD != 0
     }
 
+    fn let_disks_run(&self, on: bool) {
+        self.disks_run.store(on, Ordering::SeqCst);
+        if on {
+            self.released.wake(RELEASED);
+        }
+    }
+
     fn release(&self) {
+        self.disks_run.store(false, Ordering::SeqCst);
         self.users.fetch_and(!HELD, Ordering::SeqCst);
         self.released.wake(RELEASED);
     }
@@ -543,6 +567,17 @@ impl Xhci {
         self.sleep.held()
     }
 
+    /// Whether a disk has to wait for the end of a suspend.
+    pub(crate) fn holds_disks(&self) -> bool {
+        self.sleep.held() && !self.sleep.disks_run.load(Ordering::SeqCst)
+    }
+
+    /// Whether the disks run on a controller that is held. Everything else
+    /// waits.
+    pub(crate) fn let_disks_run(&self, on: bool) {
+        self.sleep.let_disks_run(on);
+    }
+
     /// Wait until nothing runs any more on a controller that a suspend holds.
     pub(crate) async fn quiet_in_sleep(&self) -> bool {
         self.sleep.drained(WORK_MS).await
@@ -565,6 +600,12 @@ impl Xhci {
         self.stuck_ports.forget();
         self.sleep.check_ports.store(true, Ordering::SeqCst);
         self.sleep.release();
+        self.wake_supervisor();
+    }
+
+    /// Have the supervisor look at every port, as after a sleep.
+    pub(crate) fn request_port_check(&self) {
+        self.sleep.check_ports.store(true, Ordering::SeqCst);
         self.wake_supervisor();
     }
 
@@ -609,8 +650,10 @@ impl Xhci {
 
     /// `xhci_bus_suspend` on a controller held by [`Self::hold_for_sleep`].
     /// A controller that does not work is left for the reset of the resume.
-    /// After an error [`Self::resume_bus`] brings the bus back.
-    pub(crate) async fn suspend_bus(&self) -> Result<(), DevicePmError> {
+    /// After an error [`Self::resume_bus`] brings the bus back. No root hub
+    /// wakes the system if `wakes` is false.
+    pub(crate) async fn suspend_bus(&self, wakes: bool) -> Result<(), DevicePmError> {
+        self.sleep.wakes.store(wakes, Ordering::SeqCst);
         if !self.sleep.drained(WORK_MS).await {
             return Err(DevicePmError::Busy);
         }
@@ -773,7 +816,8 @@ impl Xhci {
 
     /// Whether the root hub that `port` is on may wake the system.
     fn root_hub_wakes(&self, port: u8) -> bool {
-        crate::usb_power::root_hub_may_wake(self.id(), self.port_protocol(port) == 3)
+        self.sleep.wakes.load(Ordering::SeqCst)
+            && crate::usb_power::root_hub_may_wake(self.id(), self.port_protocol(port) == 3)
     }
 
     /// Whether a device or a port wakes the system right now.
@@ -1009,21 +1053,67 @@ impl Xhci {
         Ok(())
     }
 
-    /// Whether the controller still has the registers of this kernel. One
-    /// that lost power, or is out of reach, does not.
-    fn keeps_registers(&self) -> bool {
-        let regs = self.regs();
-        let dcbaa = u64::from(regs.read(Reg::Op(op::OP_DCBAAP)))
-            | u64::from(regs.read(Reg::Op(op::OP_DCBAAP + 4))) << 32;
-        dcbaa == self.dcbaa.dma_addr().raw()
-    }
-
     /// The restored hibernation image finds a controller that the boot
     /// kernel used (`power_lost` in `xhci_pci_resume`).
     fn restore_after_power_loss(&self) {
         self.sleep.hold();
+        *self.sleep.registers.lock() = None;
         self.sleep.lost.store(true, Ordering::SeqCst);
         self.sleep.asleep.store(false, Ordering::SeqCst);
+    }
+
+    /// Put the bus and the controller to sleep in the device phase of a
+    /// hibernation: `usb_suspend` for the devices, `xhci_bus_suspend` and
+    /// `hcd_pci_freeze` or `hcd_pci_suspend`. After an error both are awake.
+    fn take_down(&self, bus_wakes: bool, wakes: bool) -> Result<(), DevicePmError> {
+        self.let_disks_run(false);
+        // The tasks that this waits for use the controller by polling it, as
+        // it does.
+        let bus = Box::pin(system_sleep::take_down(self, bus_wakes));
+        let result =
+            narf_scheduler::block_on_spin(bus).and_then(|()| self.suspend_controller(wakes));
+        if result.is_err() {
+            let _ = self.bring_up();
+        }
+        result
+    }
+
+    /// The other way round (`hcd_pci_resume`, `xhci_bus_resume`, `usb_resume`).
+    /// The controller stays held, and its disks run.
+    fn bring_up(&self) -> Result<(), DevicePmError> {
+        if self.sleep.asleep() {
+            // One that does not answer is reset with its bus.
+            let _ = self.resume_controller();
+        }
+        narf_scheduler::block_on_spin(Box::pin(system_sleep::bring_up(self)));
+        self.let_disks_run(true);
+        if self.needs_recovery() {
+            Err(DevicePmError::DriverError)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Stop the controller and nothing else, in a boot that restores an image:
+    /// nobody holds the controller there.
+    fn pause(&self) -> Result<(), DevicePmError> {
+        if halt(&self.regs(), self.quirks) {
+            Ok(())
+        } else {
+            Err(DevicePmError::DriverError)
+        }
+    }
+
+    fn unpause(&self) -> Result<(), DevicePmError> {
+        let regs = self.regs();
+        regs.write(USBCMD, regs.read(USBCMD) | op::USBCMD_RS);
+        let running = regs.wait(USBSTS, op::USBSTS_HCH, 0, RUN_MS);
+        self.wake_supervisor();
+        if running {
+            Ok(())
+        } else {
+            Err(DevicePmError::DriverError)
+        }
     }
 }
 
@@ -1054,49 +1144,45 @@ impl DevicePmOps for ControllerPm {
     fn resume(&self) -> Result<(), DevicePmError> {
         self.xhci.resume_controller()
     }
-    /// The controller only pauses for the snapshot. The image may go to a
-    /// USB disk, so nothing else is taken down.
+    /// `hcd_pci_freeze`: nothing wakes the system during the snapshot.
     fn freeze(&self) -> Result<(), DevicePmError> {
-        if halt(&self.xhci.regs(), self.xhci.quirks) {
-            Ok(())
+        if self.xhci.held_for_sleep() {
+            self.xhci.take_down(false, false)
         } else {
-            Err(DevicePmError::DriverError)
+            self.xhci.pause()
         }
     }
     fn thaw(&self) -> Result<(), DevicePmError> {
-        let regs = self.xhci.regs();
-        regs.write(USBCMD, regs.read(USBCMD) | op::USBCMD_RS);
-        let running = regs.wait(USBSTS, op::USBSTS_HCH, 0, RUN_MS);
-        self.xhci.wake_supervisor();
-        if running {
-            Ok(())
+        if self.xhci.held_for_sleep() {
+            self.xhci.bring_up()
         } else {
-            Err(DevicePmError::DriverError)
+            self.xhci.unpause()
         }
     }
+    /// `hcd_pci_suspend`: a device or a port may wake the machine from S4.
     fn poweroff(&self) -> Result<(), DevicePmError> {
         self.choose_d3();
-        self.xhci.prepare_d3();
-        if let Err(error) = self.freeze() {
-            self.xhci.quirks.d3_refused(&self.xhci.regs());
-            return Err(error);
+        let xhci = &self.xhci;
+        if xhci.held_for_sleep() {
+            xhci.take_down(true, narf_bus::wakeup::device_may_wakeup(&self.device))?;
+        } else {
+            xhci.prepare_d3();
+            if let Err(error) = xhci.pause() {
+                xhci.quirks.d3_refused(&xhci.regs());
+                return Err(error);
+            }
         }
-        self.xhci.sleep.powered_off.store(true, Ordering::SeqCst);
+        xhci.sleep.powered_off.store(true, Ordering::SeqCst);
         Ok(())
     }
-    /// The next boot is slow on some machines with a port in U3. Runtime PM
-    /// may have put a port there.
+    /// The next boot is slow on some machines with a port in U3.
     fn poweroff_late(&self) -> Result<(), DevicePmError> {
         let xhci = &self.xhci;
         if !xhci.quirks.no_u3_at_boot {
             return Ok(());
         }
         let armed: Vec<u8> = if narf_bus::wakeup::device_may_wakeup(&self.device) {
-            crate::usb_power::suspended_devices(xhci.id())
-                .iter()
-                .filter(|device| device.hub_port.is_none() && device.remote_wakeup)
-                .map(|device| device.root_port)
-                .collect()
+            system_sleep::armed_root_ports(xhci.id())
         } else {
             Vec::new()
         };
@@ -1115,14 +1201,18 @@ impl DevicePmOps for ControllerPm {
         Ok(())
     }
     /// In the restored image, or after a power-off that failed. The second
-    /// finds the controller as [`Self::poweroff`] left it, and it goes on:
-    /// the image that is now obsolete may be on a USB disk.
+    /// finds the controller as [`Self::poweroff`] left it, and wakes it as
+    /// after any sleep: the image that is now obsolete may be on a USB disk.
+    /// The first resets it (`PMSG_RESTORE`), which the bus does later.
     fn restore(&self) -> Result<(), DevicePmError> {
         let xhci = &self.xhci;
-        xhci.leave_d3();
-        if xhci.sleep.powered_off.swap(false, Ordering::SeqCst) && xhci.keeps_registers() {
+        if xhci.sleep.powered_off.swap(false, Ordering::SeqCst) {
+            if !xhci.sleep.asleep() {
+                xhci.leave_d3();
+            }
             return self.thaw();
         }
+        xhci.leave_d3();
         xhci.restore_after_power_loss();
         Ok(())
     }

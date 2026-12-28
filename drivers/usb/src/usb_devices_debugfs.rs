@@ -14,7 +14,7 @@
 //! its `E:` endpoints.
 //!
 //! Configurations are parsed from the raw descriptors NARF keeps
-//! ([`UsbDev::configs`]) into what `usb_parse_configuration` stores:
+//! ([`UsbDev::parsed_configs`]) into what `usb_parse_configuration` stores:
 //! interfaces in order of first appearance, altsettings in order, duplicate
 //! altsettings and endpoints dropped, `bNumInterfaces` / `bNumEndpoints`
 //! counted, and `usb_parse_endpoint`'s bInterval (with the device's
@@ -30,8 +30,7 @@
 //! the same there.
 //!
 //! LINUX-GAPs: EHCI, OHCI and UHCI reserve bandwidth in Linux, and their
-//! `B:` lines are not filled here; `USB_QUIRK_ENDPOINT_IGNORE` drops no endpoint (NARF has no
-//! `usb_endpoint_ignore` table, see [`crate::usb_quirks`]); a configuration
+//! `B:` lines are not filled here; a configuration
 //! `usb_parse_configuration` rejects (bad type or length, which fails
 //! enumeration on Linux) is left out of the device's record.
 
@@ -676,7 +675,7 @@ pub(crate) fn device_record(
         speed: dev.speed(),
         maxchild,
         descriptor: &dev.descriptor,
-        configs: dev.configs.iter().map(Vec::as_slice).collect(),
+        configs: dev.parsed_configs().iter().map(Vec::as_slice).collect(),
         manufacturer: dev.manufacturer.as_deref(),
         product: dev.product.as_deref(),
         serial: dev.serial.as_deref(),

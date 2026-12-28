@@ -402,6 +402,39 @@ kernel_test_in!(
     smoke_xhci_hold_drains_and_keeps_new_work_out
 );
 
+/// Between the snapshot and the power-off of a hibernation the disks run on a
+/// controller that is held, and nothing else does. The bus sleeps only without
+/// them.
+fn smoke_xhci_disks_run_for_the_image() -> TestResult {
+    let sleep = Sleep::new();
+    sleep.hold();
+    let mut disk = sleep.enter(true);
+    if poll(&mut disk).is_some() {
+        return TestResult::Fail("a disk ran on a controller that goes to sleep");
+    }
+    sleep.let_disks_run(true);
+    let Some(command) = poll(&mut disk) else {
+        return TestResult::Fail("a disk cannot take the image");
+    };
+    if poll(&mut sleep.enter(false)).is_some() {
+        return TestResult::Fail("the supervisor runs during a hibernation");
+    }
+    sleep.let_disks_run(false);
+    drop(command);
+    if sleep.users.load(Ordering::SeqCst) != HELD || poll(&mut sleep.enter(true)).is_some() {
+        return TestResult::Fail("a disk started before the power-off");
+    }
+    // The next suspend starts without it.
+    sleep.let_disks_run(true);
+    sleep.release();
+    sleep.hold();
+    if poll(&mut sleep.enter(true)).is_some() {
+        return TestResult::Fail("a disk ran in the suspend after a hibernation");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/xhci/sleep", smoke_xhci_disks_run_for_the_image);
+
 /// The Stopped events of the suspend do not reach the transfer's owner, and
 /// the first one of an endpoint is kept. Real completions pass. A shut
 /// doorbell does not ring.
