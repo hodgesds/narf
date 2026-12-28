@@ -808,3 +808,17 @@ fn smoke_hub_port_test_encoding() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/hub", smoke_hub_port_test_encoding);
+
+/// USB 3.2, tables 10-9 and 10-17: a SuperSpeed port has a link state in place
+/// of PORT_SUSPEND.
+fn smoke_hub_super_speed_link_state() -> TestResult {
+    if link_state_index(4, LINK_U3) != 0x0304 || link_state_index(4, LINK_U0) != 0x0004 {
+        return TestResult::Fail("the index of PORT_LINK_STATE is wrong");
+    }
+    // Connected, enabled and powered, with the link in U3, U0 and U2.
+    if !link_in_u3(0x0263) || link_in_u3(0x0203) || link_in_u3(0x0243) {
+        return TestResult::Fail("the link state was read wrongly");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/hub", smoke_hub_super_speed_link_state);

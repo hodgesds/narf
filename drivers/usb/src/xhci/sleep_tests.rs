@@ -236,10 +236,10 @@ fn port(state: PortLinkState, bits: u32) -> u32 {
 /// port stays armed for connect or disconnect.
 fn smoke_xhci_ports_go_to_u3() -> TestResult {
     let on = op::PORTSC_CCS | op::PORTSC_PED;
-    let step = port_suspend_step(port(
-        PortLinkState::U0,
-        on | op::PORTSC_WCE | op::PORTSC_CSC,
-    ));
+    let step = port_suspend_step(
+        port(PortLinkState::U0, on | op::PORTSC_WCE | op::PORTSC_CSC),
+        false,
+    );
     let asleep = port(PortLinkState::U3Suspended, op::PORTSC_CCS | op::PORTSC_LWS);
     if step
         != (PortStep {
@@ -258,7 +258,7 @@ fn smoke_xhci_ports_go_to_u3() -> TestResult {
         port(PortLinkState::Polling, op::PORTSC_CCS),
         port(PortLinkState::U3Suspended, on),
     ] {
-        if port_suspend_step(quiet) != untouched {
+        if port_suspend_step(quiet, false) != untouched {
             return TestResult::Fail("a port that is not in U0 was written");
         }
     }
@@ -272,6 +272,36 @@ fn smoke_xhci_ports_go_to_u3() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/xhci/sleep", smoke_xhci_ports_go_to_u3);
+
+/// Once `power/wakeup` of the root hub is on, a port with a device wakes the
+/// system when it goes, an empty one when a device comes, and a change that is
+/// there already keeps the system awake.
+fn smoke_xhci_root_hub_wakes_on_connect() -> TestResult {
+    let empty = port(PortLinkState::RxDetect, 0);
+    let on = op::PORTSC_CCS | op::PORTSC_PED;
+    let written = |portsc| port_suspend_step(portsc, true).write;
+    if written(empty) != Some(empty | op::PORTSC_WCE | op::PORTSC_WOE)
+        || written(port(PortLinkState::U0, on))
+            != Some(port(
+                PortLinkState::U3Suspended,
+                op::PORTSC_CCS | op::PORTSC_LWS | op::PORTSC_WDE | op::PORTSC_WOE,
+            ))
+    {
+        return TestResult::Fail("a port does not wake on connect or disconnect");
+    }
+    let changed = empty | op::PORTSC_CSC;
+    if !wake_pending(changed, true) || wake_pending(changed, false) || wake_pending(empty, true) {
+        return TestResult::Fail("a connect change counts only if the root hub may wake");
+    }
+    if !wake_pending(port(PortLinkState::Resume, on), false) {
+        return TestResult::Fail("a device wakes the system whatever its root hub may do");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/xhci/sleep",
+    smoke_xhci_root_hub_wakes_on_connect
+);
 
 /// A USB 2 port signals the resume first and a USB 3 port goes straight to
 /// U0. Ports that the suspend did not touch, or that lost their device, are

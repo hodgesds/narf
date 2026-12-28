@@ -28,7 +28,7 @@ use narf_power::system_pm::{AsyncSystemPm, SystemPmFuture, SystemSleepState};
 use crate::attach::HUBS;
 use crate::hub::UsbHub;
 use crate::usb_power::Sleeper;
-use crate::xhci::{self, PortSpeed, Xhci};
+use crate::xhci::{self, Xhci};
 use crate::{attach, control, msc, reset_resume, usb_power};
 
 /// `USB_RESUME_TIMEOUT` and TRSMRCY: a hub port signals the resume, then
@@ -42,7 +42,7 @@ const PORT_SUSPEND_MS: u64 = 10;
 struct Armed {
     /// The devices with remote wakeup set.
     devices: Vec<Sleeper>,
-    /// Hub ports with PORT_SUSPEND set, in the order they went down.
+    /// Hub ports that suspended, in the order they went down.
     ports: Vec<(u8, u8)>,
 }
 
@@ -106,26 +106,39 @@ async fn resume_idle_devices(xhci: &Xhci) {
     }
 }
 
-/// `usb_port_suspend` for every device whose `power/wakeup` allows it to wake
-/// the system. Many hubs pass a wakeup on only from a suspended port, so the
-/// ports above such a device suspend too.
+/// `usb_port_suspend` for every device. One whose `power/wakeup` allows it may
+/// wake the system. Many USB 2 hubs pass a wakeup on only from a suspended
+/// port, so the ports above such a device suspend. The other USB 2 ports
+/// follow the root hub's (global suspend).
 async fn arm(xhci: &Xhci) -> Armed {
     let mut armed = Armed::default();
     for device in usb_power::wakeup_devices(xhci.id()) {
         // A device that refuses does not prevent the suspend.
         if set_remote_wakeup(xhci, &device, true).await {
+            if let Some(hub) = hub(xhci, device.slot).filter(UsbHub::is_super_speed) {
+                hub.wake_from_ports(xhci).await;
+            }
             armed.devices.push(device);
         }
     }
+    let port_of = |slot| usb_power::hub_port_of(xhci.id(), slot);
     let slots: Vec<u8> = armed.devices.iter().map(|d| d.slot).collect();
-    for (slot, port) in ports_above(&slots, |s| usb_power::hub_port_of(xhci.id(), s)) {
-        // LINUX-GAP: a SuperSpeed hub's port would go to U3 on its own.
-        let Some(hub) = hub(xhci, slot)
-            .filter(|hub| !matches!(hub.speed, PortSpeed::Super | PortSpeed::SuperPlus))
-        else {
+    for (slot, port) in ports_above(&slots, port_of) {
+        let Some(hub) = hub(xhci, slot).filter(|hub| !hub.is_super_speed()) else {
             continue;
         };
         if hub.port_suspend(xhci, port).await.is_ok() {
+            armed.ports.push((slot, port));
+            narf_time::sleep_ms(PORT_SUSPEND_MS).await;
+        }
+    }
+    // SuperSpeed has no global suspend: every link goes to U3 by itself, and a
+    // hub's own only after those behind it.
+    for (slot, port) in ports_above(&usb_power::slots(xhci.id()), port_of) {
+        let Some(hub) = hub(xhci, slot).filter(UsbHub::is_super_speed) else {
+            continue;
+        };
+        if hub.enter_u3(xhci, port).await.is_ok() {
             armed.ports.push((slot, port));
             narf_time::sleep_ms(PORT_SUSPEND_MS).await;
         }
@@ -137,6 +150,12 @@ async fn arm(xhci: &Xhci) -> Armed {
 async fn disarm(xhci: &Xhci, armed: &Armed) {
     for &(slot, port) in armed.ports.iter().rev() {
         if let Some(hub) = hub(xhci, slot) {
+            if hub.is_super_speed() {
+                if hub.leave_u3(xhci, port).await.is_ok_and(|moved| moved) {
+                    narf_time::sleep_ms(PORT_RESUME_MS).await;
+                }
+                continue;
+            }
             if attach::hub_port_suspend_change(xhci, slot, port).await == Some(true) {
                 usb_power::hub_port_woke(xhci.id(), slot, port);
             }

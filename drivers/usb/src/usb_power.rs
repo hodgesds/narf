@@ -396,6 +396,38 @@ pub(crate) fn persist_enabled(dev: &UsbDev) -> bool {
     entry(key_of(dev)).is_some_and(|e| e.persist)
 }
 
+/// The slots of all devices of `controller`.
+pub(crate) fn slots(controller: u8) -> Vec<u8> {
+    matching(|e| e.key.0 == controller)
+        .iter()
+        .map(|e| e.slot)
+        .collect()
+}
+
+fn root_hub_device(busnum: u8) -> WakeupDevice {
+    WakeupDevice::Usb(UsbName::new(busnum, []))
+}
+
+/// `power/wakeup` of the root hub of bus `busnum`, whose kobject is `k`. It can
+/// always wake the system (`usb_add_hcd`), and does so for a connect or a
+/// disconnect once the file says `enabled`.
+pub(crate) fn publish_root_hub(k: &Arc<Kobject>, busnum: u8) {
+    let device = wakeup::usb_device_init_wakeup(UsbName::new(busnum, []), true, false);
+    pm_wakeup_attr_group(k, device, true);
+}
+
+/// `do_remote_wakeup` of a controller's USB 2 or USB 3 root hub.
+pub(crate) fn root_hub_may_wake(controller: u8, usb3: bool) -> bool {
+    wakeup::device_may_wakeup(root_hub_device(crate::usbdev::bus_number(controller, usb3)))
+}
+
+/// `pm_wakeup_event` of `usb_hcd_resume_root_hub`: a port of the root hub ended
+/// the sleep.
+pub(crate) fn root_hub_woke(controller: u8, usb3: bool) {
+    let device = root_hub_device(crate::usbdev::bus_number(controller, usb3));
+    wakeup::pm_wakeup_event(device, 0);
+}
+
 /// The hub slot and port that the device in `slot` sits on; `None` on a
 /// root port.
 pub(crate) fn hub_port_of(controller: u8, slot: u8) -> Option<(u8, u8)> {

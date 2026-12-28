@@ -151,6 +151,18 @@ pub const HUB_DESC_TYPE: u8 = 0x29;
 const SS_HUB_DESC_TYPE: u8 = 0x2a;
 const SS_HUB_DESC_LEN: usize = 12;
 const REQ_SET_HUB_DEPTH: u8 = 12;
+/// `USB_PORT_FEAT_LINK_STATE`, with the state in the high byte of the index.
+const PORT_LINK_STATE: u16 = 5;
+/// `USB_PORT_FEAT_REMOTE_WAKE_MASK`, with the events in the high byte of the
+/// index: connect, disconnect and over-current.
+const PORT_REMOTE_WAKE_MASK: u16 = 27;
+const WAKE_ON_EVERYTHING: u16 = 0b111 << 8;
+/// `USB_SS_PORT_LS_U0` and `USB_SS_PORT_LS_U3`, and their place in the port
+/// status.
+const LINK_U0: u16 = 0;
+const LINK_U3: u16 = 3;
+const PSTAT_LINK_SHIFT: u32 = 5;
+const PSTAT_LINK_MASK: u32 = 0xf;
 
 // `bmRequestType` discriminators.
 pub const RT_HOST_TO_DEV_CLASS_OTHER: u8 = 0x23;
@@ -1011,6 +1023,59 @@ impl UsbHub {
         Ok(())
     }
 
+    pub(crate) fn is_super_speed(&self) -> bool {
+        matches!(self.speed, PortSpeed::Super | PortSpeed::SuperPlus)
+    }
+
+    async fn set_port_feature(
+        &self,
+        xhci_dev: &Xhci,
+        feature: u16,
+        index: u16,
+    ) -> Result<(), HubError> {
+        xhci_dev
+            .control_out(
+                self.slot_id,
+                RT_HOST_TO_DEV_CLASS_OTHER,
+                REQ_SET_FEATURE,
+                feature,
+                index,
+                &[],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// `usb_port_suspend` on a SuperSpeed hub: the link of `port` goes to U3.
+    pub(crate) async fn enter_u3(&self, xhci_dev: &Xhci, port: u8) -> Result<(), HubError> {
+        self.set_port_feature(xhci_dev, PORT_LINK_STATE, link_state_index(port, LINK_U3))
+            .await
+    }
+
+    /// `usb_port_resume` on a SuperSpeed hub. Whether the link had to be
+    /// brought back to U0: the device may have done that. The change bit of the
+    /// link state is left to the walk over the ports.
+    pub(crate) async fn leave_u3(&self, xhci_dev: &Xhci, port: u8) -> Result<bool, HubError> {
+        if !link_in_u3(self.port_status(xhci_dev, port).await?) {
+            return Ok(false);
+        }
+        self.set_port_feature(xhci_dev, PORT_LINK_STATE, link_state_index(port, LINK_U0))
+            .await?;
+        Ok(true)
+    }
+
+    /// `hub_suspend` of a SuperSpeed hub that may wake the system: it does so
+    /// for a connect, a disconnect and an over-current on every port.
+    pub(crate) async fn wake_from_ports(&self, xhci_dev: &Xhci) {
+        for port in 1..=self.descriptor.num_ports {
+            let index = u16::from(port) | WAKE_ON_EVERYTHING;
+            // One that refuses does not prevent the suspend.
+            let _ = self
+                .set_port_feature(xhci_dev, PORT_REMOTE_WAKE_MASK, index)
+                .await;
+        }
+    }
+
     /// Put a downstream port into a compliance test mode
     /// (SET_FEATURE(PORT_TEST), selector in wIndex's high
     /// byte). Test equipment only — the port leaves normal
@@ -1193,6 +1258,16 @@ impl UsbHub {
             Ok((PortSpeed::Full, (1, 1)))
         }
     }
+}
+
+/// The index of SET_FEATURE(PORT_LINK_STATE) (`hub_set_port_link_state`).
+const fn link_state_index(port: u8, state: u16) -> u16 {
+    port as u16 | state << 8
+}
+
+/// `port_is_suspended` for a port of a SuperSpeed hub.
+const fn link_in_u3(status: u32) -> bool {
+    status >> PSTAT_LINK_SHIFT & PSTAT_LINK_MASK == LINK_U3 as u32
 }
 
 /// Hub transaction-translator recovery for split-transaction errors (census

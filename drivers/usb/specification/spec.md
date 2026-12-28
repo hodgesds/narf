@@ -301,6 +301,10 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     (`control::remote_wakeup`), and the USB 2 hub ports between it and the
     root port are suspended, the nearest to the device first. What woke is
     counted in its wakeup source.
+  - Every link behind a SuperSpeed hub goes to U3 by itself, those behind a hub
+    before its own (`UsbHub::enter_u3`, `usb_port_suspend`), and back to U0
+    after the sleep. A SuperSpeed hub that may wake the system does so for the
+    events of its ports (PORT_REMOTE_WAKE_MASK, `hub_suspend`).
   - Devices that runtime PM had suspended resume first, so that their
     `power/wakeup` counts and not what their driver armed (`choose_wakeup`).
     The driver that parked one takes it up again after the sleep
@@ -309,9 +313,11 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     suspend bit) and sends every enabled root port in U0 to U3. Queued
     transfers stay queued: their Stopped events are dropped, new transfers
     are queued without a doorbell, and the resume rings every endpoint. An
-    over-current port refuses the suspend. Connect, disconnect and
-    over-current do not wake the system, because Linux does not let a root
-    hub wake it by default.
+    over-current port refuses the suspend. Each root hub has a
+    `power/wakeup`, `disabled` at first as in Linux. Once it is `enabled`, its
+    ports wake the system for a connect or a disconnect and for an
+    over-current, and a change that is there already refuses the suspend
+    (`usb_power::root_hub_may_wake`).
   - The controller itself sleeps in the device phase, one `xhci<N>` entry
     each, a PCI one behind `narf_power::pci_pm` (D3, PME; wake is enabled by
     default as in `usb_hcd_pci_probe`). It refuses when its bus is not
@@ -410,18 +416,14 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     it cannot clear a stall that the question may cause. If the medium was
     changed, the driver is bound anew (`module_usb::rebind`).
   - LINUX-GAP: of the built-in drivers only those of hubs and disks have a
-    `reset_resume`. After hibernation,
-    and on a controller other than xHCI, there is no USB persist, and every
-    device is enumerated again. If the medium of one logical unit was changed,
-    all units of the device are bound anew. A SuperSpeed device that comes back
-    at the other SuperSpeed rate counts as another device, and a hub port gets
-    no warm reset.
-    SuperSpeed devices behind a hub get no U3 of their own, so one that may
-    wake the system relies on its hub's link. The root hubs have no
-    `power/wakeup`, so a connect cannot be made to wake the system. Of a
-    module's driver only the single transfers and the requests to its disks
-    count as work, unless its PM callback waits for more. The Wake-on-LAN
-    setting of a USB NIC does not change its `power/wakeup`.
+    `reset_resume`. After hibernation, and on a controller other than xHCI,
+    there is no USB persist, and every device is enumerated again. If the
+    medium of one logical unit was changed, all units of the device are bound
+    anew. A SuperSpeed device that comes back at the other SuperSpeed rate
+    counts as another device, and a hub port gets no warm reset. Of a module's
+    driver only the single transfers and the requests to its disks count as
+    work, unless its PM callback waits for more. The Wake-on-LAN setting of a
+    USB NIC does not change its `power/wakeup`.
 - Which CPU: supervisors, class pumps without completions of their own and
   module requests run on any CPU. The slot table lock is waited for when
   another CPU holds it; `NotReady` from it means a controller reset only.

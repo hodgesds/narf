@@ -437,6 +437,7 @@ fn smoke_bus_wakeup_usb_device() -> TestResult {
     let name = wakeup::UsbName::new(250, [12, 1, 23]);
     if alloc::format!("{name}") != "250-12.1.23"
         || alloc::format!("{}", wakeup::UsbName::new(250, [12])) != "250-12"
+        || alloc::format!("{}", wakeup::UsbName::new(250, [])) != "usb250"
     {
         return TestResult::Fail("the name is not the device's dev_name");
     }

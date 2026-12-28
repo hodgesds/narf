@@ -377,7 +377,7 @@ fn usb3_port(xhci: &Xhci, port: u8) -> bool {
 static BUS_NUMBERS: IrqSafeSpinLock<Vec<(u8, bool)>> = IrqSafeSpinLock::new(Vec::new());
 
 /// The number of a controller's bus, given when it is first asked for.
-fn bus_number(controller: u8, usb3: bool) -> u8 {
+pub(crate) fn bus_number(controller: u8, usb3: bool) -> u8 {
     let mut buses = BUS_NUMBERS.lock();
     let known = buses.iter().position(|b| *b == (controller, usb3));
     let at = known.unwrap_or_else(|| {

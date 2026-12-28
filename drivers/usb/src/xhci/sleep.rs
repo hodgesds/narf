@@ -384,6 +384,21 @@ pub(super) struct PortStep {
     pub(super) moves: bool,
 }
 
+/// The change bits that `xhci_hub_status_data` reports.
+const CHANGES: u32 = op::PORTSC_CSC
+    | op::PORTSC_PEC
+    | op::PORTSC_OCC
+    | op::PORTSC_PLC
+    | op::PORTSC_WRC
+    | op::PORTSC_CEC;
+
+/// `HCD_WAKEUP_PENDING`: a port asks for the wake right now. A device does so
+/// with the resume signal, and the port itself with a change if its root hub
+/// may wake the system.
+pub(super) fn wake_pending(portsc: u32, hub_wakes: bool) -> bool {
+    link(portsc) == Some(PortLinkState::Resume) || hub_wakes && portsc & CHANGES != 0
+}
+
 /// `xhci_port_state_to_neutral`.
 pub(super) fn neutral(portsc: u32) -> u32 {
     PortStatus::clear_changes_value(portsc, 0) & !(op::PORTSC_LWS | op::PORTSC_WPR)
@@ -398,14 +413,22 @@ fn link(portsc: u32) -> Option<PortLinkState> {
     PortLinkState::from_portsc(portsc)
 }
 
-/// `xhci_bus_suspend` for one port: an enabled port in U0 goes to U3. The
-/// wake on connect, disconnect and over-current is off, because Linux does
-/// not let a root hub wake the system by default. A device's own remote
-/// wakeup does not need these bits.
-pub(super) fn port_suspend_step(portsc: u32) -> PortStep {
+/// `xhci_bus_suspend` for one port: an enabled port in U0 goes to U3. If the
+/// root hub may wake the system (`hub_wakes`), the port does so for an
+/// over-current and for a connect, or for a disconnect if it has a device. A
+/// device's own remote wakeup does not need these bits.
+pub(super) fn port_suspend_step(portsc: u32, hub_wakes: bool) -> PortStep {
     let before = neutral(portsc);
     let moves = portsc & op::PORTSC_PED != 0 && link(portsc) == Some(PortLinkState::U0);
     let mut after = before & !WAKE_BITS;
+    if hub_wakes {
+        after |= op::PORTSC_WOE;
+        after |= if portsc & op::PORTSC_CCS != 0 {
+            op::PORTSC_WDE
+        } else {
+            op::PORTSC_WCE
+        };
+    }
     if moves {
         after = with_link(after, PortLinkState::U3Suspended);
     }
@@ -708,7 +731,11 @@ impl Xhci {
             if portsc & op::PORTSC_OCA != 0 {
                 return Err(DevicePmError::Busy);
             }
-            let step = port_suspend_step(portsc);
+            let hub_wakes = self.root_hub_wakes(port);
+            let step = port_suspend_step(portsc, hub_wakes);
+            if step.moves && hub_wakes && portsc & op::PORTSC_CSC != 0 {
+                return Err(DevicePmError::Busy);
+            }
             if let Some(value) = step.write {
                 writes.push((port, value, step.moves));
             }
@@ -724,7 +751,30 @@ impl Xhci {
         if moved {
             narf_time::sleep_ms(PORTS_SETTLE_MS).await;
         }
+        // hcd_bus_suspend: "Did we race with a root-hub wakeup event?"
+        let raced = |port| {
+            self.root_hub_wakes(port)
+                && self
+                    .portsc(port)
+                    .is_some_and(|portsc| wake_pending(portsc, true))
+        };
+        if (1..=self.caps.max_ports).any(raced) {
+            return Err(DevicePmError::Busy);
+        }
         Ok(())
+    }
+
+    /// Whether the root hub that `port` is on may wake the system.
+    fn root_hub_wakes(&self, port: u8) -> bool {
+        crate::usb_power::root_hub_may_wake(self.id(), self.port_protocol(port) == 3)
+    }
+
+    /// Whether a device or a port wakes the system right now.
+    fn any_wake_pending(&self) -> bool {
+        (1..=self.caps.max_ports).any(|port| {
+            self.portsc(port)
+                .is_some_and(|portsc| wake_pending(portsc, self.root_hub_wakes(port)))
+        })
     }
 
     /// Bring the bus back after [`Self::suspend_bus`], whether that ended
@@ -780,6 +830,9 @@ impl Xhci {
             let step = port_resume_step(portsc, ours.contains(&port), usb3);
             if step.moves && link(portsc) == Some(PortLinkState::Resume) {
                 crate::usb_power::root_port_woke(self.id(), port);
+            }
+            if wake_pending(portsc, true) {
+                crate::usb_power::root_hub_woke(self.id(), usb3);
             }
             if let Some(value) = step.write {
                 self.write_portsc(port, value);
@@ -855,19 +908,12 @@ impl Xhci {
         }
         // HCD_WAKEUP_PENDING again (`suspend_common`): a device may have
         // asked for the wake while the controller stopped.
-        if wakes && !self.sleep.lost.load(Ordering::SeqCst) && self.device_wakes() {
+        if wakes && !self.sleep.lost.load(Ordering::SeqCst) && self.any_wake_pending() {
             self.resume_controller()?;
             return Err(DevicePmError::Busy);
         }
         self.put_to_sleep();
         Ok(())
-    }
-
-    /// `HCD_WAKEUP_PENDING`: a device wakes the system right now.
-    fn device_wakes(&self) -> bool {
-        (1..=self.caps.max_ports)
-            .filter_map(|port| self.portsc(port))
-            .any(|v| link(v) == Some(PortLinkState::Resume))
     }
 
     /// What `xhci_pci_suspend` does before `xhci_suspend`.
@@ -893,7 +939,7 @@ impl Xhci {
             let _ = halt(&regs, self.quirks);
             return Ok(());
         }
-        if wakes && self.device_wakes() {
+        if wakes && self.any_wake_pending() {
             return Err(DevicePmError::Busy);
         }
         for port in 1..=self.caps.max_ports {

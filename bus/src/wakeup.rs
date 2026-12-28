@@ -69,7 +69,8 @@ impl WakeupError {
 }
 
 /// The place of a USB device: its bus, and the port on the root hub and on each
-/// hub below it. It displays as the `dev_name` (`1-2.3`).
+/// hub below it. The root hub itself has none. It displays as the `dev_name`
+/// (`1-2.3`, `usb1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct UsbName {
     bus: u8,
@@ -91,6 +92,9 @@ impl UsbName {
 
 impl core::fmt::Display for UsbName {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.ports[0] == 0 {
+            return write!(f, "usb{}", self.bus);
+        }
         write!(f, "{}-{}", self.bus, self.ports[0])?;
         for port in self.ports.iter().skip(1).take_while(|port| **port != 0) {
             write!(f, ".{port}")?;
