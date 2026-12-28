@@ -448,6 +448,60 @@ pub unsafe fn set_pages_protection_key(pages: &[PhysFrame], key: u8) -> Result<(
     Ok(())
 }
 
+/// Most frames one [`key_fresh_frames`] call takes.
+pub(crate) const FRESH_BATCH: usize = 16;
+
+/// [`set_pages_protection_key`] for frames the frame allocator has just
+/// handed out: at most [`FRESH_BATCH`], each once.
+///
+/// The TCB arena keys its chunks with its own lock held, so this must
+/// neither allocate from the arena nor take a lock whose holder may: the
+/// page numbers stay on the stack, and the RAM and memory-type registries,
+/// which grow in the arena, are not asked. They have nothing to say here.
+/// A frame from the allocator is System RAM, and a retyped one never goes
+/// back to it.
+///
+/// # Safety
+/// As [`set_pages_protection_key`].
+pub(crate) unsafe fn key_fresh_frames(frames: &[PhysFrame], key: u8) -> Result<(), PageAttrError> {
+    if key >= 16 {
+        return Err(PageAttrError::BadKey);
+    }
+    let root = kernel_root()?;
+    let mut numbers = [0u64; FRESH_BATCH];
+    let Some(pfns) = numbers.get_mut(..frames.len()) else {
+        return Err(PageAttrError::Unsupported);
+    };
+    for (pfn, frame) in pfns.iter_mut().zip(frames) {
+        *pfn = frame.start_address().raw() >> 12;
+    }
+    {
+        let _guard = KEYED_LOCK.lock();
+        if pfns.iter().any(|pfn| keyed_get(*pfn).is_some())
+            || KEYED_COUNT.load(Ordering::Acquire) + pfns.len() > KEYED_LEN * 3 / 4
+        {
+            return Err(PageAttrError::Busy);
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: forwarded contract; `root` is the recorded kernel root.
+        if let Err(error) = unsafe { x86::rekey(root, frames, key, true) } {
+            // Back to key 0, as `set_pages_protection_key` does. A frame that
+            // cannot go back is recorded, so its reuse is refused.
+            // SAFETY: same frames, still exclusively owned.
+            if unsafe { x86::rekey(root, frames, 0, false) }.is_err() {
+                record_keyed(pfns, key);
+            }
+            return Err(error);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = root;
+    record_keyed(pfns, key);
+    Ok(())
+}
+
 fn record_keyed(pfns: &[u64], key: u8) {
     let _guard = KEYED_LOCK.lock();
     let mut recorded = 0;
