@@ -46,6 +46,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 use narf_lib::tcb_map::{TcbMap, TcbQueue};
 
+use narf_lib::byte_queue::ByteQueue;
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
@@ -711,8 +712,44 @@ impl Default for CanAddr {
 /// reassembled transport payload.
 #[derive(Clone, Debug)]
 struct CanMessage {
-    data: Vec<u8>,
+    data: Arc<CanData>,
     addr: CanAddr,
+}
+
+/// The bytes of a [`CanMessage`]. A reader has a reference to
+/// them, and copies them with the socket's lock free.
+#[derive(Debug)]
+enum CanData {
+    Piece(Vec<u8>),
+    /// What a J1939 transfer brought frame by frame, which can
+    /// be megabytes.
+    Blocks(ByteQueue),
+}
+
+impl CanData {
+    fn piece(data: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self::Piece(data))
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Piece(data) => data.len(),
+            Self::Blocks(data) => data.len(),
+        }
+    }
+
+    /// Copies as much as `dst` has room for, and returns how
+    /// much that was.
+    fn copy_to(&self, dst: &mut [u8]) -> usize {
+        match self {
+            Self::Piece(data) => {
+                let n = data.len().min(dst.len());
+                dst[..n].copy_from_slice(&data[..n]);
+                n
+            }
+            Self::Blocks(data) => data.copy_to(0, dst),
+        }
+    }
 }
 
 /// BCM opcodes and flags (include/uapi/linux/can/bcm.h).
@@ -1233,7 +1270,7 @@ fn bcm_build(
 
 fn bcm_message(data: Vec<u8>, ifindex: u32) -> CanMessage {
     CanMessage {
-        data,
+        data: CanData::piece(data),
         addr: CanAddr {
             ifindex,
             ..CanAddr::default()
@@ -1999,7 +2036,7 @@ fn isotp_offer(
                 return (actions, messages, pending_error);
             }
             messages.push(CanMessage {
-                data: data[..len].to_vec(),
+                data: CanData::piece(data[..len].to_vec()),
                 addr: bound,
             });
         }
@@ -2077,7 +2114,7 @@ fn isotp_offer(
             if rx.data.len() >= rx.total {
                 let rx = state.rx.take().expect("rx checked above");
                 messages.push(CanMessage {
-                    data: rx.data,
+                    data: CanData::piece(rx.data),
                     addr: bound,
                 });
             } else if state.fc.bs > 0
@@ -2185,9 +2222,12 @@ const J1939_HOLD_TIMEOUT_NS: u64 = 550_000_000;
 /// `J1939_MAX_TP_PACKET_SIZE`: longer messages take the
 /// extended protocol.
 const J1939_MAX_TP: usize = 255 * 7;
-/// The longest message taken. The wire format has room for
-/// 7 * 0xffffff bytes.
-const J1939_MAX_PAYLOAD: usize = 0x00ff_ffff;
+/// `J1939_MAX_ETP_PACKET_SIZE`: the longest message of all.
+const J1939_MAX_ETP: usize = 0x00ff_ffff * 7;
+/// The longest message received. Linux keeps one in a buffer in
+/// one piece, which has 4 MiB (`KMALLOC_MAX_SIZE`) with the 320
+/// bytes of `struct skb_shared_info` at its end.
+const J1939_MAX_RX: usize = (4 << 20) - 320;
 // `enum j1939_xtp_abort`.
 const J1939_ABORT_BUSY: u8 = 1;
 const J1939_ABORT_RESOURCE: u8 = 2;
@@ -2238,7 +2278,7 @@ struct J1939RxSession {
     src_name: u64,
     dest_addr: u8,
     total: usize,
-    data: Vec<u8>,
+    data: ByteQueue,
     /// Next packet index expected, 1-based.
     next_packet: u32,
     block_start: u32,
@@ -2501,6 +2541,9 @@ impl J1939State {
 
 impl CanSock {
     fn j1939_send(&self, buf: &[u8], addr: Option<CanAddr>) -> Result<usize, i32> {
+        if buf.len() > J1939_MAX_ETP {
+            return Err(errno::EMSGSIZE);
+        }
         let now = now_ns();
         // What a transfer sends from, copied before the lock.
         let mut long = Vec::new();
@@ -2583,7 +2626,7 @@ impl CanSock {
                         enqueue_err_locked(
                             &mut inner,
                             CanMessage {
-                                data: buf.to_vec(),
+                                data: CanData::piece(buf.to_vec()),
                                 addr: CanAddr {
                                     ifindex: bound.ifindex,
                                     name: bound.name,
@@ -2602,10 +2645,7 @@ impl CanSock {
                     let bam = dest_addr == j1939::NO_ADDR;
                     let etp = buf.len() > J1939_MAX_TP;
                     if bam && etp {
-                        return Err(errno::EMSGSIZE);
-                    }
-                    if buf.len() > J1939_MAX_PAYLOAD {
-                        return Err(errno::EMSGSIZE);
+                        return Err(errno::EDESTADDRREQ);
                     }
                     let packets = j1939_packets(buf.len());
                     let cm = if etp {
@@ -2900,9 +2940,13 @@ fn j1939_offer(state: &mut J1939State, ifindex: u32, frame: &CanFrame, now: u64)
                     }
                     // `j1939_xtp_rx_rts_session_new`: each protocol has its
                     // sizes.
-                    let refused = if total <= CAN_MAX_DLEN || etp != (total > J1939_MAX_TP) {
+                    let transport = match etp {
+                        true => J1939_MAX_TP + 1..=J1939_MAX_ETP,
+                        false => CAN_MAX_DLEN + 1..=J1939_MAX_TP,
+                    };
+                    let refused = if !transport.contains(&total) {
                         Some(J1939_ABORT_FAULT)
-                    } else if total > J1939_MAX_PAYLOAD {
+                    } else if total > J1939_MAX_RX {
                         Some(J1939_ABORT_RESOURCE)
                     } else {
                         None
@@ -2924,7 +2968,7 @@ fn j1939_offer(state: &mut J1939State, ifindex: u32, frame: &CanFrame, now: u64)
                         src_name,
                         dest_addr,
                         total,
-                        data: Vec::new(),
+                        data: ByteQueue::new(),
                         next_packet: 1,
                         block_start: 1,
                         since_cts: 0,
@@ -3069,7 +3113,7 @@ fn j1939_offer(state: &mut J1939State, ifindex: u32, frame: &CanFrame, now: u64)
                     {
                         if state.errqueue {
                             err_messages.push(CanMessage {
-                                data: tx.data,
+                                data: CanData::piece(tx.data),
                                 addr: CanAddr {
                                     ifindex,
                                     name: bound.name,
@@ -3150,7 +3194,7 @@ fn j1939_offer(state: &mut J1939State, ifindex: u32, frame: &CanFrame, now: u64)
             let take = (payload.len() - 1).min(session.total - session.data.len());
             // Bytes that came, not those that were announced: one
             // frame asks for no more memory than it has data.
-            if session.data.try_reserve(take).is_err() {
+            if session.data.push(&payload[1..1 + take]) < take {
                 let session = state.rx.remove(index);
                 if let Some(dest) = local.filter(|_| !session.bam) {
                     let refusal = j1939_abort(
@@ -3165,14 +3209,13 @@ fn j1939_offer(state: &mut J1939State, ifindex: u32, frame: &CanFrame, now: u64)
                 }
                 return (actions, messages, err_messages, pending_error);
             }
-            session.data.extend_from_slice(&payload[1..1 + take]);
             session.next_packet += 1;
             session.since_cts += 1;
             session.deadline = Some(now.saturating_add(J1939_TP_TIMEOUT_NS));
             if session.data.len() >= session.total {
                 let session = state.rx.remove(index);
                 messages.push(CanMessage {
-                    data: session.data,
+                    data: Arc::new(CanData::Blocks(session.data)),
                     addr: CanAddr {
                         ifindex,
                         name: session.src_name,
@@ -3213,7 +3256,7 @@ fn j1939_offer(state: &mut J1939State, ifindex: u32, frame: &CanFrame, now: u64)
     if state.accepts(ifindex, pgn, src_addr, dest_addr) {
         let _ = prio;
         messages.push(CanMessage {
-            data: payload.to_vec(),
+            data: CanData::piece(payload.to_vec()),
             addr: CanAddr {
                 ifindex,
                 name: src_name,
@@ -3314,10 +3357,11 @@ impl ProtoState {
 }
 
 fn enqueue_locked(inner: &mut SockInner, message: CanMessage) -> bool {
-    let charge = message.data.len() + crate::raw_sock::SKB_TRUESIZE_OVERHEAD;
-    if inner.rmem + charge > inner.rcvbuf {
+    // `__sock_queue_rcv_skb`: the last one may go over.
+    if inner.rmem >= inner.rcvbuf {
         return false;
     }
+    let charge = message.data.len() + crate::raw_sock::SKB_TRUESIZE_OVERHEAD;
     inner.rmem += charge;
     inner.queue.push_back(message);
     true
@@ -3579,7 +3623,7 @@ impl CanSock {
         peek: bool,
         errqueue: bool,
     ) -> Result<(usize, usize, CanAddr), i32> {
-        let result = {
+        let message = {
             let mut inner = self.inner.lock();
             let queue = if errqueue {
                 &mut inner.err_queue
@@ -3602,12 +3646,11 @@ impl CanSock {
                     );
                 }
             }
-            let copied = message.data.len().min(buf.len());
-            buf[..copied].copy_from_slice(&message.data[..copied]);
-            (copied, message.data.len(), message.addr)
+            message
         };
         self.wake_readers();
-        Ok(result)
+        let copied = message.data.copy_to(buf);
+        Ok((copied, message.data.len(), message.addr))
     }
 
     pub fn set_broadcast(&self, value: bool) {
@@ -4083,7 +4126,7 @@ impl CanSock {
                         };
                         if admit {
                             messages.push(CanMessage {
-                                data: frame.pack(),
+                                data: CanData::piece(frame.pack()),
                                 addr: CanAddr {
                                     ifindex,
                                     ..CanAddr::default()
@@ -5060,10 +5103,11 @@ mod kernel_smoke {
                     to_receiver.extend(frames.into_iter().map(|(_, frame, _)| frame));
                 }
             }
-            if sender.tx.is_some()
-                || !matches!(received.as_slice(), [m]
-                    if m.data.len() == len && m.data.iter().all(|b| *b == 0x5a))
-            {
+            let whole = |m: &CanMessage| {
+                let mut data = alloc::vec![0; len + 1];
+                m.data.copy_to(&mut data) == len && data[..len].iter().all(|b| *b == 0x5a)
+            };
+            if sender.tx.is_some() || received.len() != 1 || !received.iter().all(whole) {
                 return TestResult::Fail("the message did not arrive whole");
             }
         }
@@ -5127,17 +5171,25 @@ mod kernel_smoke {
             (false, 8, J1939_ABORT_FAULT),
             (false, 1786, J1939_ABORT_FAULT),
             (true, 1785, J1939_ABORT_FAULT),
-            (true, 0x0100_0000, J1939_ABORT_RESOURCE),
+            (true, J1939_MAX_ETP + 1, J1939_ABORT_FAULT),
+            (true, J1939_MAX_ETP, J1939_ABORT_RESOURCE),
+            (true, J1939_MAX_RX + 1, J1939_ABORT_RESOURCE),
         ] {
             let mut st = state(false, false, 100);
-            let (actions, _, _, _) = j1939_offer(&mut st, IFINDEX, &rts(etp, size, PGN), NOW);
+            let (actions, _, _, _) =
+                j1939_offer(&mut st, IFINDEX, &rts(etp, size as u32, PGN), NOW);
             if !is_abort(&actions, reason, PGN) || !st.rx.is_empty() {
                 return TestResult::Fail("a size of the other transport was not refused");
             }
         }
-        for (etp, size) in [(false, 9), (false, 1785), (true, 1786)] {
+        for (etp, size) in [
+            (false, 9),
+            (false, 1785),
+            (true, 1786),
+            (true, J1939_MAX_RX),
+        ] {
             let mut st = state(false, false, 100);
-            let _ = j1939_offer(&mut st, IFINDEX, &rts(etp, size, PGN), NOW);
+            let _ = j1939_offer(&mut st, IFINDEX, &rts(etp, size as u32, PGN), NOW);
             if st.rx.len() != 1 {
                 return TestResult::Fail("a size of the transport was refused");
             }

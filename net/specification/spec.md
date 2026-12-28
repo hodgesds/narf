@@ -4467,8 +4467,12 @@ options), all with Linux delivery semantics and one shared
 protocol timer (`can::tick`). An ISO-TP message has at most 8300 bytes, the
 default `max_pdu_size`; an empty or a longer one is `EINVAL`, and an announced longer one is
 refused with an overflow flow-control frame. At most 64 of its frames are built
-at once, and the timer goes on with the rest. A J1939 receiver without memory
-for the data that comes aborts with reason 2 (`J1939_XTP_ABORT_RESOURCE`). A
+at once, and the timer goes on with the rest. A J1939 message has at most
+7 * 0xffffff bytes (`EMSGSIZE`; a broadcast of more than 1785 `EDESTADDRREQ`). A
+receiver collects one in pages, and refuses one of more than 4 MiB less 320 bytes,
+which Linux has no buffer for, or for whose data there is no memory, with reason 2
+(`J1939_XTP_ABORT_RESOURCE`). A receive queue takes messages until it holds
+`SO_RCVBUF` bytes, so the last may go over. A
 J1939 clear-to-send for packet 0, or for more
 packets at once than the message has (255 of an extended one), cancels the
 transfer: the peer gets an abort with reason 5 (`J1939_XTP_ABORT_FAULT`) and
