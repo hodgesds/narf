@@ -5,14 +5,16 @@
 //! Live Unix, loopback TCP, raw IP and ping sockets for Linux procfs sequence files.
 
 use super::{
-    SocketFile, SocketState, UnixAddr, AF_INET, AF_INET6, AF_UNIX, IPPROTO_ICMP, IPPROTO_ICMPV6,
-    SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
+    tcp_diag, SocketFile, SocketState, UnixAddr, AF_INET, AF_INET6, AF_UNIX, IPPROTO_ICMP,
+    IPPROTO_ICMPV6, IPPROTO_TCP, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
 };
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::ops::Bound;
 use core::sync::atomic::Ordering;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_net::netlink_diag::UserTcpPlace;
 
 // Address family, socket type, IP protocol, inode.
 type SocketKey = (u16, u32, u32, u64);
@@ -97,62 +99,68 @@ pub(super) fn raw_sockets_in(
     sockets_in(AF_INET, namespace, Some(SOCK_RAW), Some(protocol))
 }
 
-/// TCP endpoints implemented by local rings rather than the network stack.
-/// Wired listeners/connections already appear in the stack's snapshot; a
-/// bound-only socket has not entered the TCP hash tables and is omitted too.
+/// A few of the TCP sockets of the address family `family` behind `from`, by protocol
+/// and inode, each with the place behind it, and none when there are no more. One that
+/// is being closed is there without what it is.
+pub(super) fn tcp_sockets_behind(
+    family: u16,
+    from: UserTcpPlace,
+) -> Vec<(UserTcpPlace, Option<Arc<SocketFile>>)> {
+    const AT_ONCE: usize = 32;
+    let first = (family, SOCK_STREAM, from.protocol, from.inode);
+    let last = (family, SOCK_STREAM, u32::MAX, u64::MAX);
+    let behind = (Bound::Excluded(first), Bound::Included(last));
+    // As in `sockets_in`, no reference is let go of under the lock.
+    let sockets: Vec<_> = SOCKETS
+        .lock()
+        .range(behind)
+        .take(AT_ONCE)
+        .map(|(key, socket)| (*key, socket.clone()))
+        .collect();
+    let of = |((_, _, protocol, inode), socket): (SocketKey, Weak<SocketFile>)| {
+        (UserTcpPlace { protocol, inode }, socket.upgrade())
+    };
+    sockets.into_iter().map(of).collect()
+}
+
+/// The TCP socket of the address family `family` with the inode `inode`.
+pub(super) fn tcp_socket(family: u16, inode: u64) -> Option<Arc<SocketFile>> {
+    // As socket(2) had the protocol.
+    let weak = [0, IPPROTO_TCP].into_iter().find_map(|protocol| {
+        let key = (family, SOCK_STREAM, protocol, inode);
+        SOCKETS.lock().get(&key).cloned()
+    });
+    weak?.upgrade()
+}
+
+/// The TCP sockets of `namespace` that the network stack does not know: both ends of the
+/// connections within this host, and listeners that only this host reaches. A socket
+/// that is only bound is in no TCP hash table and in no listing either.
 pub fn tcp4_loopback_snapshot_in(namespace: u64) -> Vec<narf_filesystem::procfs::net::TcbSnapshot> {
+    let narrow = |addr: [u8; 16]| [addr[0], addr[1], addr[2], addr[3]];
     sockets_in(AF_INET, namespace, Some(SOCK_STREAM), None)
-        .filter_map(|socket| {
-            let state = socket.state.lock();
-            let (local_addr, local_port, remote_addr, remote_port, state_code, rx_queue) =
-                match &*state {
-                    SocketState::InetListener {
-                        addr,
-                        port,
-                        listening: true,
-                        listen_id: None,
-                        pending,
-                        ..
-                    } => (*addr, *port, 0, 0, 0x0a, pending.len() as u32),
-                    SocketState::InetConnected {
-                        local_addr,
-                        local_port,
-                        peer_addr,
-                        peer_port,
-                        rx,
-                        ..
-                    } => (
-                        *local_addr,
-                        *local_port,
-                        *peer_addr,
-                        *peer_port,
-                        1, // ESTABLISHED, as in the ring path's TCP_INFO.
-                        rx.len() as u32,
-                    ),
-                    _ => return None,
-                };
-            Some(narf_filesystem::procfs::net::TcbSnapshot {
-                local_addr: local_addr.to_be_bytes(),
-                local_port,
-                remote_addr: remote_addr.to_be_bytes(),
-                remote_port,
-                state_code,
-                // Ring writes are delivered directly to the peer's receive
-                // queue: there are no unacknowledged packets or TCP timers.
-                tx_queue: 0,
-                rx_queue,
-                retrnsmt: 0,
-                timer_active: 0,
-                timer_expires: 0,
-                probes_out: 0,
-                rto: 0,
-                ack_timeout: 0,
-                snd_cwnd: 0,
-                snd_ssthresh: 0,
-                uid: socket.sk_uid,
-                timeout: 0,
-                inode: socket.inode.ino,
-            })
+        .filter_map(|socket| tcp_diag::listed(&socket))
+        .map(|socket| narf_filesystem::procfs::net::TcbSnapshot {
+            local_addr: narrow(socket.local_addr),
+            local_port: socket.local_port,
+            remote_addr: narrow(socket.remote_addr),
+            remote_port: socket.remote_port,
+            state_code: socket.state,
+            // What is written is with the receiver at once: there are no
+            // unacknowledged segments and no timers.
+            tx_queue: 0,
+            rx_queue: socket.rx_queue,
+            retrnsmt: 0,
+            timer_active: 0,
+            timer_expires: 0,
+            probes_out: 0,
+            rto: 0,
+            ack_timeout: 0,
+            snd_cwnd: 0,
+            snd_ssthresh: 0,
+            uid: socket.uid,
+            timeout: 0,
+            inode: socket.inode,
         })
         .collect()
 }
@@ -162,48 +170,19 @@ pub fn tcp6_loopback_snapshot_in(
     namespace: u64,
 ) -> Vec<narf_filesystem::procfs::net::Tcb6Snapshot> {
     sockets_in(AF_INET6, namespace, Some(SOCK_STREAM), None)
-        .filter_map(|socket| {
-            let state = socket.state.lock();
-            let (local_addr, local_port, remote_addr, remote_port, state_code, rx_queue) =
-                match &*state {
-                    SocketState::Inet6Listener {
-                        addr,
-                        port,
-                        listening: true,
-                        listen_id: None,
-                        pending,
-                        ..
-                    } => (*addr, *port, [0; 16], 0, 0x0a, pending.len() as u32),
-                    SocketState::Inet6Connected {
-                        local_addr,
-                        local_port,
-                        peer_addr,
-                        peer_port,
-                        rx,
-                        ..
-                    } => (
-                        *local_addr,
-                        *local_port,
-                        *peer_addr,
-                        *peer_port,
-                        1,
-                        rx.len() as u32,
-                    ),
-                    _ => return None,
-                };
-            Some(narf_filesystem::procfs::net::Tcb6Snapshot {
-                local_addr,
-                local_port,
-                remote_addr,
-                remote_port,
-                state_code,
-                tx_queue: 0,
-                rx_queue,
-                retrnsmt: 0,
-                uid: socket.sk_uid,
-                timeout: 0,
-                inode: socket.inode.ino,
-            })
+        .filter_map(|socket| tcp_diag::listed(&socket))
+        .map(|socket| narf_filesystem::procfs::net::Tcb6Snapshot {
+            local_addr: socket.local_addr,
+            local_port: socket.local_port,
+            remote_addr: socket.remote_addr,
+            remote_port: socket.remote_port,
+            state_code: socket.state,
+            tx_queue: 0,
+            rx_queue: socket.rx_queue,
+            retrnsmt: 0,
+            uid: socket.uid,
+            timeout: 0,
+            inode: socket.inode,
         })
         .collect()
 }
@@ -226,7 +205,7 @@ pub fn raw4_snapshot_in(namespace: u64) -> Vec<narf_filesystem::procfs::net::Raw
                 protocol: *protocol as u8,
                 remote_addr: peer.map_or([0; 4], |(addr, _)| addr.to_be_bytes()),
                 state_code: if peer.is_some() { 1 } else { 7 },
-                uid: socket.sk_uid,
+                uid: socket.sk_uid(),
                 inode: socket.inode.ino,
             })
         })
@@ -251,7 +230,7 @@ pub fn raw6_snapshot_in(namespace: u64) -> Vec<narf_filesystem::procfs::net::Raw
                 protocol: *protocol as u8,
                 remote_addr: peer.map_or([0; 16], |(addr, _)| addr),
                 state_code: if peer.is_some() { 1 } else { 7 },
-                uid: socket.sk_uid,
+                uid: socket.sk_uid(),
                 inode: socket.inode.ino,
             })
         })
@@ -268,7 +247,7 @@ pub(crate) fn render_unix(namespace: u64) -> Vec<u8> {
                 SocketState::UnixListener { addr, .. } => (0x10000, 1, Some(addr.clone()), inode),
                 SocketState::UnixBound { addr } => (0, 1, Some(addr.clone()), inode),
                 SocketState::UnixConnected { local_addr, .. } => {
-                    if socket.unix_pending_accept.load(Ordering::Acquire) {
+                    if socket.pending_accept.load(Ordering::Acquire) {
                         (0, 2, local_addr.clone(), 0)
                     } else {
                         (0, 3, local_addr.clone(), inode)

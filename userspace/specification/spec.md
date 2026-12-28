@@ -5018,7 +5018,8 @@ AF_INET one takes an IPv4 connection before an AF_INET6 one, and one on the
 address before one on any (`compute_score`). The accepted socket has the family
 of its listener, whatever that of the connecting one; `accept`, `getsockname`,
 `getpeername`, `/proc/net/tcp6` and `sock_diag` give the addresses of an AF_INET6
-socket v4-mapped.
+socket v4-mapped. Both list the ends of a connection within the host as those of
+any other, in the state that `TCP_INFO` gives (`socket/tcp_diag.rs`).
 
 Two stream sockets share a port, for AF_INET and AF_INET6 alike, when they are
 bound to distinct interfaces, when both have `SO_REUSEPORT` and one uid

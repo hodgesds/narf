@@ -2169,7 +2169,16 @@ Linux socket-state mask and emits `inet_diag_msg` records from the
 transport tables of the namespace, a few at a time as they are read, followed by
 `NLMSG_DONE`. `netlink_diag::answer(net_ns_id, request, user)` answers one
 request; `UserSockets::udp` gives it the sockets of programs behind a
-`UserUdpPlace`. Aligned requests may be batched, their sequences remain
+`UserUdpPlace`, and `UserSockets::tcp` those TCP sockets that the stack does not
+know, the ends of connections within the host and listeners that only it reaches,
+behind a `UserTcpPlace`. A listener has the number of connections that wait for
+accept(2) as its receive queue and its backlog as its send queue. A dump lists the
+sockets with `idiag_sport` and `idiag_dport`, where these are not 0, that the
+attribute `INET_DIAG_REQ_BYTECODE` picks (`netlink_diag/filter.rs`): the program is
+checked first (`inet_diag_bc_audit`, `EINVAL`; a mark needs CAP_NET_ADMIN, else
+`EPERM`). A request that is no dump gives one socket, the connection between the
+addresses or else the unconnected socket that takes what is sent to the local one,
+or `ENOENT`. Aligned requests may be batched, their sequences remain
 independent, and `NLM_F_ACK` adds a zero-error acknowledgement after a
 successful query that is no dump. Messages without `NLM_F_REQUEST` return `EINVAL`.
 Errnos follow `sock_diag_rcv_msg` / `inet_diag`: unknown message types and

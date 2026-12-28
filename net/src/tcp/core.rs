@@ -2995,6 +2995,8 @@ pub struct Tcb6Snapshot {
     pub retrnsmt: u32,
     /// `ipv6_only_sock` of a listener.
     pub v6only: bool,
+    /// `sk_max_ack_backlog` of a listener.
+    pub backlog: u32,
 }
 
 /// Authoritative subset of Linux `struct tcp_info`. Fields absent here are
@@ -3198,9 +3200,7 @@ pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<TcbSnapshot> {
                 remote_port: t.remote_port,
                 state_code: tcp_state_code(t.state),
                 tx_queue: t.send_buf.len() as u32,
-                // RecvBuf exposes free_window; rx_queue is the in-order
-                // bytes waiting for the user, i.e. limit - free_window.
-                rx_queue: (t.recv_buf.limit as u32).saturating_sub(t.recv_buf.free_window()),
+                rx_queue: waiting(&t),
                 retrnsmt: t.rto_count,
                 timer_active,
                 timer_expires: if deadline == 0 {
@@ -3231,6 +3231,15 @@ pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<TcbSnapshot> {
         }
     }
     out
+}
+
+/// What waits for the user at a socket (`get_tcp4_sock`): the bytes received in order,
+/// which are what the window is short of its limit, or a listener's connections.
+fn waiting(tcb: &Tcb) -> u32 {
+    if tcb.state == TcpState::Listen {
+        return tcb.accept_queue.len() as u32;
+    }
+    (tcb.recv_buf.limit as u32).saturating_sub(tcb.recv_buf.free_window())
 }
 
 pub fn snapshot6_in(net_ns_id: u64) -> alloc::vec::Vec<Tcb6Snapshot> {
@@ -3304,9 +3313,10 @@ pub fn connections_from(
             remote_port: tcb.remote_port,
             state_code: tcp_state_code(tcb.state),
             tx_queue: tcb.send_buf.len().min(u32::MAX as usize) as u32,
-            rx_queue: (tcb.recv_buf.limit as u32).saturating_sub(tcb.recv_buf.free_window()),
+            rx_queue: waiting(&tcb),
             retrnsmt: tcb.rto_count,
             v6only: tcb.v6only,
+            backlog: tcb.backlog.min(u32::MAX as usize) as u32,
         });
         let at = TcbPlace {
             shard: from.shard,

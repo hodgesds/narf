@@ -5177,7 +5177,10 @@ kernel's own UDP endpoints.
 endpoints in the selected namespace. Stack-backed listeners appear only once;
 unconnected or merely-bound streams are omitted. Ring receive queues report
 buffered bytes (pending connections for listeners), with no synthetic packet
-retransmission or timer values. Closing the socket removes its inode from the
+retransmission or timer values. An end whose own side alone is shut down is in
+FIN_WAIT2 and one with a peer that shut down in CLOSE_WAIT; past both it is gone.
+One that waits for accept(2) has the inode 0 and the uid of its listener, and then
+those of who accepts it. Closing the socket removes its inode from the
 table. IPv6 socket table headers use Linux's `remote_address` label, including
 `tcp6`, `udp6`, and `raw6`, so lsof accepts their inode-bearing rows.
 `/proc/net/sockstat` and `sockstat6` expose Linux's line and field names and

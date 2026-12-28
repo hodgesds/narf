@@ -17,6 +17,7 @@ use crate::abi_proc2_tests::read_proc_file;
 use crate::socket::SocketFile;
 use alloc::vec::Vec;
 
+mod diag;
 mod error_queue;
 mod headers;
 mod listener;

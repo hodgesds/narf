@@ -78,6 +78,7 @@ pub(crate) mod packet;
 pub(crate) mod pfkey;
 pub(crate) mod proc_sockets;
 mod sockopt;
+mod tcp_diag;
 pub(crate) mod tcp_port;
 mod tstamp;
 mod udp_demux;
@@ -100,6 +101,7 @@ pub(crate) use scm::{collect_if_needed, note_close, ScmRightsFile};
 pub(crate) use send_ctl::SendIpCmsg;
 pub use sockopt::{igmp6_snapshot_in, igmp_snapshot_in};
 pub use sockopt::{timeo_ns, SockOptExt};
+pub use tcp_diag::waiting_within_host;
 use tcp_port::TcpAddr;
 pub(crate) use tstamp::{ErrQueueEntry, SendTsCmsg};
 
@@ -1369,6 +1371,10 @@ pub struct SocketFile {
     /// `sk->sk_uid`: the creator's fsuid (Linux `sock_init_data` →
     /// `current_fsuid()`). The uid column of `/proc/net/{tcp,udp}*`.
     sk_uid: u32,
+    /// `sk->sk_uid` of the end of a connection within the host that a listener
+    /// accepts: the listener's, and then the fsuid of who accepts it
+    /// (`sock_graft`). `u32::MAX`, which is no uid, for any other socket.
+    child_uid: AtomicU32,
     /// `sk->sk_memcg`: the memory cgroup of the task that made or accepted the
     /// socket, to which its buffers are charged. Only TCP and UDP have it.
     memcg: IrqSafeSpinLock<SockMemcg>,
@@ -1383,8 +1389,9 @@ pub struct SocketFile {
     /// `Weak` owners); upgrading this bridges read(2)/write(2) onto the same
     /// dispatch path as recv(2)/send(2).
     self_weak: Weak<SocketFile>,
-    /// A queued Unix server endpoint has no file inode visible until accept.
-    unix_pending_accept: AtomicBool,
+    /// The end of a connection within the host that waits in the accept queue
+    /// has no file inode visible until accept.
+    pending_accept: AtomicBool,
     /// unix_dgram_connect marks both endpoints established, even when only
     /// one of them has an outgoing peer. A self-connect needs no second lock.
     unix_dgram_established: AtomicBool,
@@ -2673,6 +2680,10 @@ impl SocketFile {
             }
         }
         *self.memcg.lock() = memcg;
+        // `sock_graft`.
+        self.child_uid
+            .store(crate::handlers::current_fsuid(), Ordering::Release);
+        self.pending_accept.store(false, Ordering::Release);
         self.charge_accepted();
     }
 
@@ -2695,12 +2706,20 @@ impl SocketFile {
         let _before = core::mem::replace(&mut *self.own_memory.lock(), memory);
     }
 
+    /// `sk_uid`: whose the socket is, a stream socket that was accepted or not.
+    fn sk_uid(&self) -> u32 {
+        match self.child_uid.load(Ordering::Acquire) {
+            u32::MAX => self.sk_uid,
+            uid => uid,
+        }
+    }
+
     /// What the packets of this socket, whose options are `options`, are routed
     /// by.
     fn route_by(&self, options: &SockOptions) -> narf_net::route::RouteBy {
         narf_net::route::RouteBy {
             mark: options.ext.mark,
-            uid: self.sk_uid,
+            uid: self.sk_uid(),
             tos: options.ip_tos as u8,
         }
     }
@@ -2735,7 +2754,7 @@ impl SocketFile {
     /// Called at every point a socket is wired to a kernel TCB (listen,
     /// accept, connect), so it also records the TCB's socket identity.
     fn apply_tcp_options_to_tcb(&self, id: u32) {
-        crate::handlers::set_tcb_socket(id, self.sk_uid, self.inode.ino);
+        crate::handlers::set_tcb_socket(id, self.sk_uid(), self.inode.ino);
         narf_net::tcp::core::set_memcg(id, self.memcg.lock().clone());
         self.tcp_share_port(id);
         narf_net::tcp_stack::set_rx_tstamp(id, self.rx_tstamp_wanted.load(Ordering::Acquire));
@@ -3037,6 +3056,7 @@ impl SocketFile {
             protocol,
             inode: narf_filesystem::inode_id::PseudoFs::Sock.new_inode(),
             sk_uid: crate::handlers::current_fsuid(),
+            child_uid: AtomicU32::new(u32::MAX),
             memcg: IrqSafeSpinLock::new(
                 matches!(domain, AF_INET | AF_INET6)
                     .then(SockMemcg::current)
@@ -3045,7 +3065,7 @@ impl SocketFile {
             own_memory: IrqSafeSpinLock::new(Default::default()),
             landlock: crate::landlock::domain_of(crate::handlers::current_task_id()),
             self_weak: self_weak.clone(),
-            unix_pending_accept: AtomicBool::new(pending_accept),
+            pending_accept: AtomicBool::new(pending_accept),
             unix_dgram_established: AtomicBool::new(false),
             state: IrqSafeSpinLock::new(state),
             options: IrqSafeSpinLock::new(options),
@@ -9797,12 +9817,15 @@ impl SocketFile {
                 let net_admin = self.opener_net_admin.load(Ordering::Acquire);
                 let user = narf_net::netlink_diag::UserSockets {
                     udp: udp_diag::sockets_from,
+                    tcp: tcp_diag::sockets_from,
+                    tcp_traits: tcp_diag::traits,
                     tcp_identity: crate::handlers::tcb_socket,
                     tcp_ulp_info: if net_admin {
                         ktls::diag_ulp_info
                     } else {
                         |_| None
                     },
+                    net_admin,
                 };
                 let task = netlink_queue::CurrentTask::new(self);
                 for (request, answer) in netlink_queue::requests(buf, dest_portid, false) {
@@ -11156,8 +11179,9 @@ impl SocketFile {
                         info[0] = 0x0A;
                         None
                     }
-                    SocketState::InetConnected { .. } | SocketState::Inet6Connected { .. } => {
-                        info[0] = 0x01;
+                    SocketState::InetConnected { rx, tx, .. }
+                    | SocketState::Inet6Connected { rx, tx, .. } => {
+                        info[0] = tcp_diag::state_of(rx, tx);
                         None
                     }
                     _ => {
@@ -12362,7 +12386,7 @@ impl SocketFile {
                 match &mut *state {
                     SocketState::UnixListener { pending, .. } => {
                         if let Some(s) = pending.pop_front() {
-                            s.unix_pending_accept.store(false, Ordering::Release);
+                            s.pending_accept.store(false, Ordering::Release);
                             self.set_listener_readiness(!pending.is_empty());
                             // peer_wait wake (#4094): accept drained
                             // a slot for a parked blocking connect.

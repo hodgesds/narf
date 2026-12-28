@@ -348,7 +348,8 @@ impl SocketFile {
     /// it starts with the listener's options, timestamping state and device.
     fn tcp_child_within_host(&self, client: &Self, to: SocketAddr, dev: u32) -> Arc<Self> {
         let child =
-            Self::with_protocol_in(self.family(), SOCK_STREAM, 0, self.net_ns_id(), false, None);
+            Self::with_protocol_in(self.family(), SOCK_STREAM, 0, self.net_ns_id(), true, None);
+        child.child_uid.store(self.sk_uid(), Ordering::Release);
         child.inherit_tstamp(self);
         let syn = client.options.lock().ip_fields();
         let mut options = self.options.lock().clone();
