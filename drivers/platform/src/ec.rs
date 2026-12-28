@@ -50,8 +50,8 @@ use core::task::{Poll, Waker};
 use narf_aml::ec::{CMD_QR_EC, CMD_RD_EC, CMD_WR_EC};
 use narf_aml::ec_transaction::{self, transaction, EcPorts};
 use narf_drivers::{Driver, DriverEnv, DriverFuture};
-use narf_lib::notifier::NotifierChain;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::notifier::NotifierChain;
 
 #[derive(Debug)]
 pub enum DriverError {

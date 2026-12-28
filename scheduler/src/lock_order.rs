@@ -44,6 +44,17 @@ pub fn before(map: &LockMap, nest: u8) {
     }
 }
 
+/// The nesting level for the next of a chain of locks made at one place, each
+/// taken with the one before it held ([`lockdep::chained`]).
+#[inline]
+pub fn chained(map: &LockMap) -> u8 {
+    if lockdep::CHECKED {
+        lockdep::chained_sleeping(own(), map)
+    } else {
+        0
+    }
+}
+
 /// The caller has the lock until it drops the result, on the same stack. `waited`
 /// is whether it called [`before`].
 #[inline]

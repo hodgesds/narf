@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Related Linux source: kernel/notifier.c.
+
 //! Callback lists that are walked with nothing locked: [`NotifierChain`].
 //!
 //! A `Vec` of callbacks under a spin lock is easy to walk with the lock still
@@ -10,10 +12,13 @@
 //!
 //! Linux has `atomic_notifier_head`, walked under RCU, and
 //! `blocking_notifier_head`, walked under an rwsem. Both let a callback run
-//! while another one is being added.
+//! while another one is being added, and both wait for running callbacks when one
+//! is taken off, as this does ([`CallbackGate`]).
 
-use crate::sync::IrqSafeSpinLock;
-use crate::tcb_arena::{TcbArc, TcbVec};
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
+
+use crate::callback_gate::CallbackGate;
 
 /// Names one callback of a chain, to take it off again.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -21,6 +26,7 @@ pub struct NotifierId(u64);
 
 struct Entry<F: ?Sized> {
     id: u64,
+    gate: CallbackGate,
     call: F,
 }
 
@@ -60,7 +66,11 @@ impl<E: 'static> NotifierChain<E> {
     {
         let mut entries = self.entries.lock();
         let id = entries.last + 1;
-        let entry: Shared<E> = TcbArc::new(Entry { id, call });
+        let entry: Shared<E> = TcbArc::new(Entry {
+            id,
+            gate: CallbackGate::new(),
+            call,
+        });
         entries.last = id;
         entries.list.push(entry);
         NotifierId(id)
@@ -68,17 +78,24 @@ impl<E: 'static> NotifierChain<E> {
 
     /// Take a callback off. False if it is gone already.
     ///
-    /// Another CPU may be inside the callback, or about to enter it, when this
-    /// returns, as with Linux's `atomic_notifier_chain_unregister` before the
-    /// grace period. What the closure owns lives until it is through.
+    /// Nobody is in the callback any more when this returns, nor enters it, if
+    /// the caller may sleep and has no lock. Otherwise somebody may still be in it,
+    /// and so may be the caller, whom this does not wait for:
+    /// [`CallbackGate::close_and_wait`]. What the closure owns lives until all are
+    /// through.
+    #[track_caller]
     pub fn unregister(&self, id: NotifierId) -> bool {
         let gone = {
             let mut entries = self.entries.lock();
             let index = entries.list.iter().position(|entry| entry.id == id.0);
             index.map(|index| entries.list.remove(index))
         };
+        let Some(gone) = gone else {
+            return false;
+        };
+        gone.gate.close_and_wait();
         // The closure is dropped here, unlocked: what it owns may do anything.
-        gone.is_some()
+        true
     }
 
     /// Call every callback that was registered when this began, and is still
@@ -88,7 +105,8 @@ impl<E: 'static> NotifierChain<E> {
         let end = self.entries.lock().last;
         let mut done = 0;
         while let Some(entry) = self.after(done, end) {
-            (entry.call)(event);
+            // Taken off in this moment, it is not called.
+            let _ = entry.gate.run(|| (entry.call)(event));
             done = entry.id;
         }
     }
@@ -114,9 +132,15 @@ impl<E: 'static> NotifierChain<E> {
     }
 
     /// Take every callback off, as [`Self::unregister`] does one.
+    #[track_caller]
     pub fn clear(&self) {
         let gone = core::mem::take(&mut self.entries.lock().list);
-        drop(gone);
+        for entry in gone.iter() {
+            entry.gate.close();
+        }
+        for entry in gone.iter() {
+            entry.gate.close_and_wait();
+        }
     }
 }
 
@@ -152,9 +176,9 @@ mod tests {
         ORDER.store(0, Ordering::Relaxed);
         LATE.store(0, Ordering::Relaxed);
         LOCKED.store(0, Ordering::Relaxed);
-        let held = crate::sync::irq_safe_locks_held().unwrap_or(0);
+        let held = narf_lib::sync::irq_safe_locks_held().unwrap_or(0);
         CHAIN.register(move |&event| {
-            if crate::sync::irq_safe_locks_held().unwrap_or(0) != held {
+            if narf_lib::sync::irq_safe_locks_held().unwrap_or(0) != held {
                 LOCKED.fetch_add(1, Ordering::Relaxed);
             }
             if event == 1 {
@@ -184,7 +208,10 @@ mod tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("lib/notifier", smoke_notifier_callback_may_use_the_chain);
+    kernel_test_in!(
+        "scheduler/notifier",
+        smoke_notifier_callback_may_use_the_chain
+    );
 
     /// A callback taken off by an earlier one of the same event is not called,
     /// and what it owns is dropped with the chain unlocked.
@@ -231,5 +258,56 @@ mod tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("lib/notifier", smoke_notifier_unregister_in_a_callback);
+    kernel_test_in!(
+        "scheduler/notifier",
+        smoke_notifier_unregister_in_a_callback
+    );
+
+    /// Who takes a callback off may let go of what it works on. A callback that
+    /// another task was in went on after that.
+    fn smoke_notifier_unregister_waits_for_the_callback() -> TestResult {
+        static CHAIN: NotifierChain<()> = NotifierChain::new();
+        static INSIDE: AtomicU32 = AtomicU32::new(0);
+        static OVER: AtomicU32 = AtomicU32::new(0);
+        static SEEN: AtomicU32 = AtomicU32::new(0);
+        static ID: IrqSafeSpinLock<Option<NotifierId>> = IrqSafeSpinLock::new(None);
+        CHAIN.clear();
+        INSIDE.store(0, Ordering::Release);
+        OVER.store(0, Ordering::Release);
+        SEEN.store(0, Ordering::Release);
+        *ID.lock() = Some(CHAIN.register(|()| {
+            INSIDE.store(1, Ordering::Release);
+            // Until the other task is about to take it off, and a little longer.
+            let deadline = narf_time::Deadline::after_ms(2_000);
+            while INSIDE.load(Ordering::Acquire) == 1 && !deadline.expired() {
+                crate::device_lock::give_way();
+            }
+            for _ in 0..3 {
+                crate::device_lock::give_way();
+            }
+            OVER.store(1, Ordering::Release);
+        }));
+        crate::__reset_queues_for_test();
+        crate::spawn_stackful(async { CHAIN.call(&()) });
+        crate::spawn(async {
+            while INSIDE.load(Ordering::Acquire) == 0 {
+                crate::yield_now().await;
+            }
+            INSIDE.store(2, Ordering::Release);
+            let id = ID.lock().take();
+            let gone = id.is_some_and(|id| CHAIN.unregister(id));
+            let seen = u32::from(gone) + OVER.load(Ordering::Acquire);
+            SEEN.store(seen, Ordering::Release);
+        });
+        crate::run_until_empty();
+        CHAIN.clear();
+        if SEEN.load(Ordering::Acquire) != 2 {
+            return TestResult::Fail("the callback still ran when it was taken off");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/notifier",
+        smoke_notifier_unregister_waits_for_the_callback
+    );
 }

@@ -95,6 +95,7 @@ pub mod bootstrap_slot_plan;
 pub mod budget;
 #[cfg(target_arch = "x86_64")]
 pub mod cache_allocation;
+pub mod callback_gate;
 pub mod callback_state;
 #[cfg(feature = "cgroup")]
 pub mod cgroup;
@@ -112,6 +113,7 @@ pub mod frame_close;
 pub mod isolation;
 pub mod loadavg;
 pub mod lock_order;
+pub mod notifier;
 pub mod numa;
 pub mod pelt;
 pub mod policy;
