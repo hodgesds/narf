@@ -189,8 +189,7 @@ fn populate(card: u32, dir: &DebugDir) {
             DebugFile::show(0o444, move |out| {
                 let state = crate::drm_registry::mode_state(card)
                     .ok_or(narf_filesystem::FsError::NoDevice)?;
-                let text = crate::drm_kms_debugfs::framebuffer_text(&state.lock());
-                out.push_str(&text);
+                out.push_str(&crate::drm_kms_debugfs::framebuffer_text(&state));
                 Ok(())
             })
         });

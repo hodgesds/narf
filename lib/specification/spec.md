@@ -873,7 +873,9 @@ their `range` of nothing is empty where the standard one panics. `TcbChunks`
 names a row by its place in constant time; `swap_remove` and `remove_range` are
 for the many, and `insert` and `remove` move the rows behind the place.
 `TcbQueue` pushes and pops at both ends in constant time. `try_reserve` and
-`try_reserve_one` are for whoever has an errno for having no memory.
+`try_reserve_one` are for whoever has an errno for having no memory, and
+`lock_with_chunk` takes the lock of a `TcbChunks` with room for one more row,
+whose chunk it allocated with the lock free.
 `ByteQueue::push` takes as many bytes as there is memory for and returns how
 many that were.
 

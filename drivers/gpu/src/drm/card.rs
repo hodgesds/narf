@@ -23,6 +23,7 @@
 //! - `struct drm_crtc` in `include/drm/drm_crtc.h`.
 
 use super::gem::GemTable;
+use super::objects::ObjectTable;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -414,8 +415,33 @@ pub enum CardError {
     BadGemHandle,
     /// Invalid dimensions (zero width or height).
     InvalidDimensions,
-    /// Maximum number of framebuffers reached.
-    TooManyFbs,
+    /// No memory for one more object (ENOMEM).
+    OutOfMemory,
+}
+
+/// `drm_framebuffer_init`'s copy of `current->comm`.
+fn maker_comm() -> narf_lib::tcb_arena::TcbString {
+    narf_lib::tcb_arena::TcbString::copy_from_str(&crate::drm_file::current_comm())
+}
+
+/// The table of a card's property blobs, which leaves out the number that the
+/// Intel primary planes' `IN_FORMATS` blob has.
+const fn blob_table() -> ObjectTable<PropertyBlob> {
+    ObjectTable::with_reserved(0x4000_0040)
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+impl ObjectTable<DumbBacking> {
+    /// Add a buffer that no ioctl made.
+    pub(crate) fn push(&mut self, backing: DumbBacking) {
+        let handle = backing.gem_handle;
+        assert!(self.insert(handle, backing).is_ok(), "a second buffer");
+    }
+}
+
+/// The dumb buffer that the offset `mmap_offset` of `MAP_DUMB` names.
+fn dumb_handle_of(mmap_offset: u64) -> Option<u32> {
+    u32::try_from(mmap_offset >> 12).ok()
 }
 
 /// Dumb-buffer allocation: physical frames + size kept alive on the Card
@@ -1387,15 +1413,16 @@ pub struct Card {
     /// CRTCs.
     pub crtcs: narf_lib::tcb_arena::TcbVec<Crtc>,
     /// Registered framebuffers (created by ADDFB2, removed by RMFB).
-    pub framebuffers: narf_lib::tcb_map::TcbChunks<Framebuffer>,
-    /// Next framebuffer id to assign.
-    pub(crate) next_fb_id: u32,
+    pub framebuffers: ObjectTable<Framebuffer>,
+    /// The framebuffers of [`CLOSED_FB_OWNER`], which
+    /// [`Card::collect_closed_fbs`] looks at.
+    closed_fbs: narf_lib::tcb_arena::TcbVec<u32>,
     /// Excludes synchronous KMS writes while an Intel async transaction has
     /// dropped the mode-state lock to wait for the real display latch.
     #[cfg(feature = "intel")]
     intel_transaction: bool,
     #[cfg(feature = "intel")]
-    intel_deferred_owners: narf_lib::tcb_arena::TcbVec<u64>,
+    intel_deferred_owners: narf_lib::tcb_map::TcbChunks<u64>,
     /// Registered Intel native display owner; independent of color capability
     /// and of native_atomic, which other DRM vendors also use.
     #[cfg(feature = "intel")]
@@ -1450,15 +1477,15 @@ pub struct Card {
     pub gem: GemTable,
     /// Dumb-buffer physical backings. Kept alive here so the memory
     /// is freed when the GEM handle is destroyed (DESTROY_DUMB / GEM_CLOSE).
-    pub dumb_backings: narf_lib::tcb_map::TcbChunks<DumbBacking>,
+    pub dumb_backings: ObjectTable<DumbBacking>,
     /// The dumb buffers' part of each open's handle table
     /// (`drm_file::object_idr`): `(open, gem_handle)` while that open holds
     /// the handle. A buffer has one number on the card, which names it only
     /// in the opens listed here. Each entry owns one reference of its
-    /// [`DumbBacking`].
-    dumb_handles: narf_lib::tcb_arena::TcbVec<(u64, u32)>,
+    /// [`DumbBacking`]. Sorted.
+    dumb_handles: narf_lib::tcb_map::TcbChunks<(u64, u32)>,
     /// VirGL resources imported from a render-node dma-buf for KMS scanout.
-    pub(crate) virtgpu_imports: narf_lib::tcb_arena::TcbVec<VirtGpuImport>,
+    pub(crate) virtgpu_imports: ObjectTable<VirtGpuImport>,
     /// KMS property blobs created through MODE_CREATEPROPBLOB.
     /// Per-CRTC committed timing and MODE_ID blob ([`CommittedMode`]).
     pub committed_modes: narf_lib::tcb_arena::TcbVec<CommittedMode>,
@@ -1474,9 +1501,13 @@ pub struct Card {
     /// x/y (drm_atomic_helper_set_config). Read through
     /// [`Card::primary_placement`].
     pub(crate) primary_placements: narf_lib::tcb_arena::TcbVec<(u32, Placement)>,
-    pub(crate) property_blobs: narf_lib::tcb_map::TcbChunks<PropertyBlob>,
-    /// Next non-zero property-blob id.
-    pub(crate) next_property_blob_id: u32,
+    pub(crate) property_blobs: ObjectTable<PropertyBlob>,
+    /// The blobs that their creator let go of and something still names, which
+    /// [`Card::collect_blobs`] looks at.
+    released_blobs: narf_lib::tcb_arena::TcbVec<u32>,
+    /// The bytes of all blobs together.
+    #[cfg(feature = "intel")]
+    blob_bytes: usize,
     /// Monotonic vblank sequence reported in flip-complete events.
     pub vblank_seq: u32,
     /// Monotonic-ns time of the next simulated vblank at/after which a queued
@@ -1500,25 +1531,25 @@ pub struct Card {
     /// Opens whose master has its unique name (the bus id) filled in by
     /// SET_VERSION 1.1+ (drm_set_busid). GET_UNIQUE answers an empty name
     /// until then, which libdrm's drmOpenByName depends on.
-    pub(crate) unique_masters: narf_lib::tcb_arena::TcbVec<u64>,
+    pub(crate) unique_masters: narf_lib::tcb_map::TcbChunks<u64>,
     /// Dumb-buffer backings [`Card::release_file_framebuffers`] and
     /// [`Card::release_file_dumb_handles`] removed, for the caller to free
     /// once the card lock is dropped.
-    released_backing: narf_lib::tcb_arena::TcbVec<(u64, u8)>,
+    released_backing: narf_lib::tcb_map::TcbChunks<(u64, u8)>,
     /// Issued DRM magic tokens: `(magic, open_id, authenticated)`. One magic
     /// per open, allocated on its first `GET_MAGIC` and kept for the life of
     /// the fd (a repeat `GET_MAGIC` returns the same value). `AUTH_MAGIC`
     /// consumes an entry by setting `authenticated`, so the same magic cannot
     /// authenticate twice. Linux analogue: `drm_master::magic_map` (an idr
     /// based at 1) plus `drm_file::magic`.
-    magics: narf_lib::tcb_arena::TcbVec<(u32, u64, bool)>,
+    magics: narf_lib::tcb_map::TcbChunks<(u32, u64, bool)>,
     /// Next magic to hand out. Starts at 1: magic 0 is never valid, matching
     /// `idr_init_base(&master->magic_map, 1)`.
     next_magic: u32,
     /// Opens that have held master since they opened (`drm_file::was_master`,
     /// set by drm_set_master): such a file counts as authenticated and keeps
     /// the pid it opened with (drm_file_update_pid). Pruned at close.
-    was_master: narf_lib::tcb_arena::TcbVec<u64>,
+    was_master: narf_lib::tcb_map::TcbChunks<u64>,
     /// Real sink data for native-driver connectors (see [`NativeOutput`]).
     pub native: narf_lib::tcb_arena::TcbVec<NativeOutput>,
     /// The hardware vblank clock of a driver that scans out natively;
@@ -1557,7 +1588,7 @@ pub struct Card {
     pub gfx12_modifiers: bool,
     /// Each dumb BO's GEM_METADATA tiling flags and GFX12_DCC creation flag
     /// (amdgpu_bo_get_tiling_flags), by handle; a BO not listed has none.
-    pub bo_tiling: narf_lib::tcb_arena::TcbVec<(u32, u64, bool)>,
+    pub bo_tiling: ObjectTable<(u64, bool)>,
     /// Connectors carrying "Content Protection" (and "HDCP Content Type")
     /// (`drm_connector_attach_content_protection_property`). Empty unless
     /// a driver attached them.
@@ -1780,12 +1811,12 @@ impl Card {
             connectors: narf_lib::tcb_arena::TcbVec::new(),
             encoders: narf_lib::tcb_arena::TcbVec::new(),
             crtcs: narf_lib::tcb_arena::TcbVec::new(),
-            framebuffers: narf_lib::tcb_map::TcbChunks::new(),
-            next_fb_id: 1,
+            framebuffers: ObjectTable::new(),
+            closed_fbs: narf_lib::tcb_arena::TcbVec::new(),
             #[cfg(feature = "intel")]
             intel_transaction: false,
             #[cfg(feature = "intel")]
-            intel_deferred_owners: narf_lib::tcb_arena::TcbVec::new(),
+            intel_deferred_owners: narf_lib::tcb_map::TcbChunks::new(),
             #[cfg(feature = "intel")]
             intel_ctm: false,
             #[cfg(feature = "intel")]
@@ -1819,22 +1850,24 @@ impl Card {
             #[cfg(feature = "intel")]
             intel_restore_pending: false,
             gem: GemTable::new(),
-            dumb_backings: narf_lib::tcb_map::TcbChunks::new(),
-            dumb_handles: narf_lib::tcb_arena::TcbVec::new(),
-            virtgpu_imports: narf_lib::tcb_arena::TcbVec::new(),
-            property_blobs: narf_lib::tcb_map::TcbChunks::new(),
+            dumb_backings: ObjectTable::new(),
+            dumb_handles: narf_lib::tcb_map::TcbChunks::new(),
+            virtgpu_imports: ObjectTable::new(),
+            property_blobs: blob_table(),
+            released_blobs: narf_lib::tcb_arena::TcbVec::new(),
+            #[cfg(feature = "intel")]
+            blob_bytes: 0,
             committed_modes: narf_lib::tcb_arena::TcbVec::new(),
             console_fb: None,
             primary_placements: narf_lib::tcb_arena::TcbVec::new(),
-            next_property_blob_id: 1,
             vblank_seq: 0,
             next_vblank_ns: 0,
             current_master: AtomicU64::new(0),
-            unique_masters: narf_lib::tcb_arena::TcbVec::new(),
-            released_backing: narf_lib::tcb_arena::TcbVec::new(),
-            magics: narf_lib::tcb_arena::TcbVec::new(),
+            unique_masters: narf_lib::tcb_map::TcbChunks::new(),
+            released_backing: narf_lib::tcb_map::TcbChunks::new(),
+            magics: narf_lib::tcb_map::TcbChunks::new(),
             next_magic: 1,
-            was_master: narf_lib::tcb_arena::TcbVec::new(),
+            was_master: narf_lib::tcb_map::TcbChunks::new(),
             native: narf_lib::tcb_arena::TcbVec::new(),
             vblank_source: None,
             plane_formats: None,
@@ -1845,7 +1878,7 @@ impl Card {
             native_planes: narf_lib::tcb_arena::TcbVec::new(),
             overlay_formats: None,
             gfx12_modifiers: false,
-            bo_tiling: narf_lib::tcb_arena::TcbVec::new(),
+            bo_tiling: ObjectTable::new(),
             content_protection: narf_lib::tcb_arena::TcbVec::new(),
             connector_core: narf_lib::tcb_arena::TcbVec::new(),
         }
@@ -2371,9 +2404,7 @@ impl Card {
 
     /// Look up a dumb backing by GEM handle.
     pub fn dumb_backing(&self, gem_handle: u32) -> Option<&DumbBacking> {
-        self.dumb_backings
-            .iter()
-            .find(|b| b.gem_handle == gem_handle)
+        self.dumb_backings.get(gem_handle)
     }
 
     /// Look up a PRIME-imported VirGL resource by its local GEM handle.
@@ -2382,8 +2413,7 @@ impl Card {
         gem_handle: u32,
     ) -> Option<&Arc<crate::drm_ioctl_bridge::VirtGpuResource>> {
         self.virtgpu_imports
-            .iter()
-            .find(|entry| entry.gem_handle == gem_handle)
+            .get(gem_handle)
             .map(|entry| &entry.resource)
     }
 
@@ -2391,8 +2421,8 @@ impl Card {
     /// it is another open's, or a framebuffer keeps it past its handle.
     pub(crate) fn virtgpu_import_unheld_by(&self, open: u64, gem_handle: u32) -> bool {
         self.virtgpu_imports
-            .iter()
-            .any(|entry| entry.gem_handle == gem_handle && entry.open != Some(open))
+            .get(gem_handle)
+            .is_some_and(|entry| entry.open != Some(open))
     }
 
     /// Register a shared VirGL object under an exact handle of `open`.
@@ -2405,23 +2435,22 @@ impl Card {
         self.gem
             .alloc_at(handle, 0, resource.len())
             .map_err(|_| CardError::BadGemHandle)?;
-        self.virtgpu_imports.push(VirtGpuImport {
+        let import = VirtGpuImport {
             gem_handle: handle,
             resource,
             open: Some(open),
             refcount: 1,
-        });
-        Ok(())
+        };
+        self.virtgpu_imports.insert(handle, import).map_err(|()| {
+            let _ = self.gem.free(handle);
+            CardError::OutOfMemory
+        })
     }
 
     /// `drm_gem_handle_delete`: the handle goes; a framebuffer may keep the
     /// object.
     pub(crate) fn close_virtgpu_handle(&mut self, handle: u32) -> bool {
-        if let Some(entry) = self
-            .virtgpu_imports
-            .iter_mut()
-            .find(|entry| entry.gem_handle == handle)
-        {
+        if let Some(entry) = self.virtgpu_imports.get_mut(handle) {
             entry.open = None;
         }
         self.remove_virtgpu_import(handle)
@@ -2429,19 +2458,14 @@ impl Card {
 
     /// Drop one GEM/framebuffer reference to an imported VirGL object.
     pub(crate) fn remove_virtgpu_import(&mut self, handle: u32) -> bool {
-        let Some(pos) = self
-            .virtgpu_imports
-            .iter()
-            .position(|entry| entry.gem_handle == handle)
-        else {
+        let Some(entry) = self.virtgpu_imports.get_mut(handle) else {
             return false;
         };
-        let entry = &mut self.virtgpu_imports[pos];
         entry.refcount = entry.refcount.saturating_sub(1);
         if entry.refcount != 0 {
             return true;
         }
-        self.virtgpu_imports.swap_remove(pos);
+        self.virtgpu_imports.remove(handle);
         let _ = self.gem.free(handle);
         true
     }
@@ -2455,7 +2479,7 @@ impl Card {
             .intel_blob_copy_bytes
             .checked_add(bytes)
             .filter(|n| *n <= crate::intel_gpu_color::MAX_COLOR_BLOB_TOTAL)
-            .ok_or(CardError::TooManyFbs)?;
+            .ok_or(CardError::OutOfMemory)?;
         self.intel_blob_copy_bytes = total;
         Ok(true)
     }
@@ -2482,38 +2506,41 @@ impl Card {
             if data.len() > crate::intel_gpu_color::MAX_COLOR_BLOB {
                 return Err(CardError::InvalidDimensions);
             }
-            let used = self
-                .property_blobs
-                .iter()
-                .try_fold(0usize, |n, b| n.checked_add(b.data.len()))
-                .ok_or(CardError::TooManyFbs)?;
-            if used
-                .checked_add(data.len())
-                .is_none_or(|n| n > crate::intel_gpu_color::MAX_COLOR_BLOB_TOTAL)
-            {
-                return Err(CardError::TooManyFbs);
+            let used = self.blob_bytes.checked_add(data.len());
+            if used.is_none_or(|n| n > crate::intel_gpu_color::MAX_COLOR_BLOB_TOTAL) {
+                return Err(CardError::OutOfMemory);
             }
         }
-        if self.property_blobs.len() >= 4096 {
-            return Err(CardError::TooManyFbs);
+        #[cfg(feature = "intel")]
+        let bytes = data.len();
+        let id = self
+            .property_blobs
+            .insert_with(|id| PropertyBlob {
+                id,
+                data,
+                owner: None,
+                user: true,
+            })
+            .map_err(|()| CardError::OutOfMemory)?;
+        #[cfg(feature = "intel")]
+        {
+            self.blob_bytes += bytes;
         }
-        let mut id = self.next_property_blob_id.max(1);
-        while id == 0x4000_0040 || self.property_blobs.iter().any(|blob| blob.id == id) {
-            id = id.wrapping_add(1).max(1);
-        }
-        self.next_property_blob_id = id.wrapping_add(1).max(1);
-        self.property_blobs.push(PropertyBlob {
-            id,
-            data,
-            owner: None,
-            user: true,
-        });
         Ok(id)
+    }
+
+    /// Free blob `id`.
+    fn free_blob(&mut self, id: u32) {
+        let _blob = self.property_blobs.remove(id);
+        #[cfg(feature = "intel")]
+        {
+            self.blob_bytes -= _blob.map_or(0, |blob| blob.data.len());
+        }
     }
 
     /// Record that open `owner` created blob `id` (CREATEPROPBLOB).
     pub(crate) fn set_blob_owner(&mut self, id: u32, owner: u64) {
-        if let Some(b) = self.property_blobs.iter_mut().find(|b| b.id == id) {
+        if let Some(b) = self.property_blobs.get_mut(id) {
             b.owner = Some(owner);
         }
     }
@@ -2522,8 +2549,8 @@ impl Card {
     pub(crate) fn destroy_owned_blob(&mut self, id: u32, owner: u64) -> Result<(), bool> {
         let blob = self
             .property_blobs
-            .iter()
-            .find(|b| b.id == id && b.user)
+            .get(id)
+            .filter(|b| b.user)
             .ok_or(false)?;
         if blob.owner.is_some_and(|o| o != owner) {
             return Err(true);
@@ -2534,40 +2561,37 @@ impl Card {
             Err(false)
         }
     }
-    /// drm_property_destroy_user_blobs: a closing open's blobs go (those a
-    /// committed property still names stay until it lets them go).
-    pub fn release_file_blobs(&mut self, owner: u64) {
-        for b in self
-            .property_blobs
-            .iter_mut()
-            .filter(|b| b.owner == Some(owner))
-        {
-            b.user = false;
+    /// drm_property_destroy_user_blobs: up to `most` blobs of a closing open
+    /// that come after blob `from` go (those a committed property still names
+    /// stay until it lets them go). Returns the blob to go on from.
+    pub(crate) fn release_file_blobs(&mut self, owner: u64, from: u32, most: usize) -> Option<u32> {
+        let mut from = from;
+        for _ in 0..most {
+            let blob = |b: &PropertyBlob| b.user && b.owner == Some(owner);
+            from = self.property_blobs.next_after(from, blob)?.id;
+            self.destroy_property_blob(from);
         }
-        self.collect_blobs();
+        Some(from)
     }
 
     /// Look up a KMS property blob by id.
     pub(crate) fn property_blob(&self, id: u32) -> Option<&[u8]> {
-        self.property_blobs
-            .iter()
-            .find(|blob| blob.id == id)
-            .map(|blob| blob.data.as_slice())
+        self.property_blobs.get(id).map(|blob| blob.data.as_slice())
     }
 
     /// Destroy a KMS property blob. Returns false for an unknown id (or one
     /// already destroyed). A blob a committed property still names stays
     /// readable until that property lets it go, as Linux's reference does.
     pub(crate) fn destroy_property_blob(&mut self, id: u32) -> bool {
-        let Some(blob) = self
-            .property_blobs
-            .iter_mut()
-            .find(|blob| blob.id == id && blob.user)
-        else {
+        let Some(blob) = self.property_blobs.get_mut(id).filter(|blob| blob.user) else {
             return false;
         };
         blob.user = false;
-        self.collect_blobs();
+        if self.blob_referenced(id) {
+            self.released_blobs.push(id);
+        } else {
+            self.free_blob(id);
+        }
         true
     }
 
@@ -2622,8 +2646,9 @@ impl Card {
         };
         // A kernel blob: no file owns or can destroy it; the committed mode
         // keeps it alive.
-        if let Some(b) = self.property_blobs.iter_mut().find(|b| b.id == blob) {
+        if let Some(b) = self.property_blobs.get_mut(blob) {
             b.user = false;
+            self.released_blobs.push(blob);
         }
         self.committed_modes.retain(|m| m.crtc != crtc);
         self.committed_modes.push(CommittedMode {
@@ -2770,13 +2795,15 @@ impl Card {
     /// Free destroyed blobs no committed property names any more (the last
     /// `drm_property_blob_put`).
     pub(crate) fn collect_blobs(&mut self) {
-        let keep: Vec<bool> = self
-            .property_blobs
-            .iter()
-            .map(|b| b.user || self.blob_referenced(b.id))
-            .collect();
-        let mut keep = keep.into_iter();
-        self.property_blobs.retain(|_| keep.next().unwrap_or(true));
+        let mut at = 0;
+        while let Some(&id) = self.released_blobs.get(at) {
+            if self.blob_referenced(id) {
+                at += 1;
+            } else {
+                self.released_blobs.swap_remove(at);
+                self.free_blob(id);
+            }
+        }
     }
 
     /// The color management of CRTC `crtc`, when it has the properties.
@@ -2786,21 +2813,39 @@ impl Card {
 
     /// Look up a dumb backing by mmap offset.
     pub fn dumb_backing_by_offset(&self, mmap_offset: u64) -> Option<&DumbBacking> {
-        self.dumb_backings
-            .iter()
-            .find(|b| b.mmap_offset == mmap_offset)
+        self.dumb_backing(dumb_handle_of(mmap_offset)?)
+            .filter(|b| b.mmap_offset == mmap_offset)
+    }
+
+    /// The place of `(open, gem_handle)` among the handles, or where it belongs.
+    fn dumb_handle_place(&self, open: u64, gem_handle: u32) -> Result<usize, usize> {
+        let wanted = (open, gem_handle);
+        let at = self.dumb_handles.partition_point(|held| *held < wanted);
+        if self.dumb_handles.get(at) == Some(&wanted) {
+            Ok(at)
+        } else {
+            Err(at)
+        }
     }
 
     /// Whether open `open` holds the dumb buffer handle `gem_handle`.
     pub fn holds_dumb_handle(&self, open: u64, gem_handle: u32) -> bool {
-        self.dumb_handles.contains(&(open, gem_handle))
+        self.dumb_handle_place(open, gem_handle).is_ok()
     }
 
     /// Give a dumb buffer just made by [`Self::register_dumb_backing`] to
     /// `open`: the reference it was made with becomes that open's handle
-    /// (`drm_gem_handle_create` in `drm_mode_create_dumb`).
-    pub fn grant_dumb_handle(&mut self, open: u64, gem_handle: u32) {
-        self.dumb_handles.push((open, gem_handle));
+    /// (`drm_gem_handle_create` in `drm_mode_create_dumb`). False where there
+    /// is no memory for it.
+    pub fn grant_dumb_handle(&mut self, open: u64, gem_handle: u32) -> bool {
+        let Err(at) = self.dumb_handle_place(open, gem_handle) else {
+            return true;
+        };
+        if self.dumb_handles.try_reserve_one().is_err() {
+            return false;
+        }
+        self.dumb_handles.insert(at, (open, gem_handle));
+        true
     }
 
     /// Open `open`'s handle for the dumb buffer `gem_handle`: the one it has,
@@ -2810,11 +2855,15 @@ impl Card {
         if self.holds_dumb_handle(open, gem_handle) {
             return true;
         }
-        let held = self.retain_dumb_backing(gem_handle).is_some();
-        if held {
-            self.dumb_handles.push((open, gem_handle));
+        if self.retain_dumb_backing(gem_handle).is_none() {
+            return false;
         }
-        held
+        let is_open = self.grant_dumb_handle(open, gem_handle);
+        if !is_open {
+            // Not the last reference: the caller has the buffer.
+            let _ = self.remove_dumb_backing(gem_handle);
+        }
+        is_open
     }
 
     /// `drm_gem_handle_delete`: close `open`'s handle `gem_handle` and drop
@@ -2822,22 +2871,35 @@ impl Card {
     /// second close included; nothing is dropped then. Otherwise what
     /// [`Self::remove_dumb_backing`] returns.
     pub fn close_dumb_handle(&mut self, open: u64, gem_handle: u32) -> Option<Option<(u64, u8)>> {
-        let pos = self
-            .dumb_handles
-            .iter()
-            .position(|&held| held == (open, gem_handle))?;
-        self.dumb_handles.swap_remove(pos);
+        let at = self.dumb_handle_place(open, gem_handle).ok()?;
+        self.dumb_handles.remove(at);
         Some(self.remove_dumb_backing(gem_handle))
     }
 
-    /// `drm_gem_release` for open `open`: close every dumb buffer handle it
-    /// still holds. A backing that goes with one waits in
-    /// [`Card::take_released_backing`].
-    pub fn release_file_dumb_handles(&mut self, open: u64) {
-        while let Some(&(_, gem_handle)) = self.dumb_handles.iter().find(|held| held.0 == open) {
-            if let Some(Some(backing)) = self.close_dumb_handle(open, gem_handle) {
-                self.released_backing.push(backing);
+    /// `drm_gem_release` for open `open`: close up to `most` of the dumb buffer
+    /// handles it still holds. A backing that goes with one waits in
+    /// [`Card::take_released_backing`]. Returns whether more may be left.
+    pub fn release_file_dumb_handles(&mut self, open: u64, most: usize) -> bool {
+        let first = self.dumb_handles.partition_point(|held| held.0 < open);
+        let end = self.dumb_handles.partition_point(|held| held.0 <= open);
+        let end = end.min(first.saturating_add(most));
+        for at in first..end {
+            let (_, gem_handle) = self.dumb_handles[at];
+            if let Some(backing) = self.remove_dumb_backing(gem_handle) {
+                self.free_later(backing);
             }
+        }
+        self.dumb_handles.remove_range(first, end, |_| {});
+        end - first == most
+    }
+
+    /// Have the caller free `backing` once the card lock is dropped, if there is
+    /// memory to note it.
+    fn free_later(&mut self, backing: (u64, u8)) {
+        if self.released_backing.try_reserve_one().is_ok() {
+            self.released_backing.push(backing);
+        } else {
+            crate::drm_ioctl_bridge::free_backing_pages(backing.0, backing.1);
         }
     }
 
@@ -2848,10 +2910,7 @@ impl Card {
         &mut self,
         gem_handle: u32,
     ) -> Option<(u64, usize, Arc<narf_filesystem::dma_buf::DmaBufObject>)> {
-        let backing = self
-            .dumb_backings
-            .iter_mut()
-            .find(|b| b.gem_handle == gem_handle)?;
+        let backing = self.dumb_backings.get_mut(gem_handle)?;
         backing.refcount = backing.refcount.checked_add(1)?;
         Some((backing.phys, backing.byte_len, Arc::clone(&backing.dma_buf)))
     }
@@ -2867,11 +2926,10 @@ impl Card {
         mmap_offset: u64,
         len: usize,
     ) -> Option<u32> {
-        let backing = self
-            .dumb_backings
-            .iter_mut()
-            .find(|b| b.mmap_offset == mmap_offset)?;
-        if len > backing.byte_len || !self.dumb_handles.contains(&(open, backing.gem_handle)) {
+        let gem_handle = dumb_handle_of(mmap_offset)?;
+        let is_held = self.holds_dumb_handle(open, gem_handle);
+        let backing = self.dumb_backings.get_mut(gem_handle)?;
+        if len > backing.byte_len || backing.mmap_offset != mmap_offset || !is_held {
             return None;
         }
         backing.refcount = backing.refcount.checked_add(1)?;
@@ -2906,10 +2964,10 @@ impl Card {
         let handle = self
             .gem
             .alloc(phys, byte_len)
-            .map_err(|_| CardError::TooManyFbs)?;
+            .map_err(|_| CardError::OutOfMemory)?;
         // Fake mmap offset = handle << 12. Must not alias a real file offset.
         let mmap_offset = (handle as u64) << 12;
-        self.dumb_backings.push(DumbBacking {
+        let backing = DumbBacking {
             gem_handle: handle,
             phys,
             byte_len,
@@ -2917,7 +2975,11 @@ impl Card {
             mmap_offset,
             refcount: 1,
             dma_buf: Default::default(),
-        });
+        };
+        if self.dumb_backings.insert(handle, backing).is_err() {
+            let _ = self.gem.free(handle);
+            return Err(CardError::OutOfMemory);
+        }
         Ok(handle)
     }
 
@@ -2930,11 +2992,7 @@ impl Card {
     /// stays allocated until the buffer is truly freed so its number can't be
     /// reused for a different backing while lookups still key on it.
     pub fn remove_dumb_backing(&mut self, gem_handle: u32) -> Option<(u64, u8)> {
-        let pos = self
-            .dumb_backings
-            .iter()
-            .position(|b| b.gem_handle == gem_handle)?;
-        let b = &mut self.dumb_backings[pos];
+        let b = self.dumb_backings.get_mut(gem_handle)?;
         b.refcount = b.refcount.saturating_sub(1);
         if b.refcount > 0 {
             return None;
@@ -2959,7 +3017,8 @@ impl Card {
         if still_mapped {
             return None;
         }
-        let removed = self.dumb_backings.swap_remove(pos);
+        let removed = self.dumb_backings.remove(gem_handle)?;
+        self.bo_tiling.remove(gem_handle);
         let _ = self.gem.free(gem_handle);
         Some((removed.phys, removed.order))
     }
@@ -3036,14 +3095,13 @@ impl Card {
                 let object = self.gem.lookup(gem_handle).ok_or(CardError::BadGemHandle)?;
                 let bo_size = self
                     .dumb_backings
-                    .iter()
-                    .find(|b| b.gem_handle == gem_handle)
+                    .get(gem_handle)
                     .map_or(object.size as u64, |b| b.byte_len as u64);
                 let (tiling, dcc) = self
                     .bo_tiling
-                    .iter()
-                    .find(|t| t.0 == gem_handle)
-                    .map_or((0, false), |t| (t.1, t.2));
+                    .get(gem_handle)
+                    .copied()
+                    .unwrap_or((0, false));
                 let formats = self.plane_formats.unwrap_or(&[]);
                 let modifier = m::check_amdgpu_fb(
                     cmd,
@@ -3115,11 +3173,7 @@ impl Card {
             if two && u64::from(cmd.pitches[1]) < chroma_line {
                 return Err(CardError::InvalidDimensions);
             }
-            if let Some(b) = self
-                .dumb_backings
-                .iter()
-                .find(|b| b.gem_handle == gem_handle)
-            {
+            if let Some(b) = self.dumb_backings.get(gem_handle) {
                 if (b.byte_len as u64) < u64::from(height - 1) * u64::from(pitch) + line {
                     return Err(CardError::InvalidDimensions);
                 }
@@ -3139,43 +3193,33 @@ impl Card {
             )
         };
         let format = PixelFormat::from_fourcc(cmd.pixel_format).ok_or(CardError::UnknownFormat)?;
-        if self.framebuffers.len() >= 4096 {
-            return Err(CardError::TooManyFbs);
-        }
-        let id = self.next_fb_id;
-        self.next_fb_id = self.next_fb_id.wrapping_add(1).max(1);
+        let id = self
+            .framebuffers
+            .insert_with(|id| Framebuffer {
+                id,
+                width,
+                height,
+                format,
+                pitch,
+                gem_handle,
+                offsets,
+                chroma_pitch,
+                modifier,
+                bo: None,
+                creator: None,
+                #[cfg(feature = "intel")]
+                intel: None,
+                comm: maker_comm(),
+            })
+            .map_err(|()| CardError::OutOfMemory)?;
         // The framebuffer takes a reference on its backing buffer so it
         // survives the client closing the GEM handle (Linux drm_framebuffer
         // holds a gem object ref). Non-dumb handles have no backing to pin.
-        if let Some(b) = self
-            .dumb_backings
-            .iter_mut()
-            .find(|b| b.gem_handle == gem_handle)
-        {
+        if let Some(b) = self.dumb_backings.get_mut(gem_handle) {
             b.refcount = b.refcount.saturating_add(1);
-        } else if let Some(imported) = self
-            .virtgpu_imports
-            .iter_mut()
-            .find(|entry| entry.gem_handle == gem_handle)
-        {
+        } else if let Some(imported) = self.virtgpu_imports.get_mut(gem_handle) {
             imported.refcount = imported.refcount.saturating_add(1);
         }
-        self.framebuffers.push(Framebuffer {
-            id,
-            width,
-            height,
-            format,
-            pitch,
-            gem_handle,
-            offsets,
-            chroma_pitch,
-            modifier,
-            bo: None,
-            creator: None,
-            #[cfg(feature = "intel")]
-            intel: None,
-            comm: narf_lib::tcb_arena::TcbString::copy_from_str(&crate::drm_file::current_comm()),
-        });
         Ok(id)
     }
 
@@ -3235,29 +3279,25 @@ impl Card {
             return Err(CardError::UnknownFormat);
         }
         let format = PixelFormat::from_fourcc(cmd.pixel_format).ok_or(CardError::UnknownFormat)?;
-        if self.framebuffers.len() >= 4096 {
-            return Err(CardError::TooManyFbs);
-        }
         let two = info.num_planes == 2;
-        let id = self.next_fb_id;
-        self.next_fb_id = self.next_fb_id.wrapping_add(1).max(1);
-        self.framebuffers.push(Framebuffer {
-            id,
-            width: cmd.width,
-            height: cmd.height,
-            format,
-            pitch: cmd.pitches[0],
-            gem_handle: cmd.handles[0],
-            offsets: [cmd.offsets[0], if two { cmd.offsets[1] } else { 0 }],
-            chroma_pitch: if two { cmd.pitches[1] } else { 0 },
-            modifier,
-            bo: Some(FbBo { object, owner }),
-            creator: None,
-            #[cfg(feature = "intel")]
-            intel: None,
-            comm: narf_lib::tcb_arena::TcbString::copy_from_str(&crate::drm_file::current_comm()),
-        });
-        Ok(id)
+        self.framebuffers
+            .insert_with(|id| Framebuffer {
+                id,
+                width: cmd.width,
+                height: cmd.height,
+                format,
+                pitch: cmd.pitches[0],
+                gem_handle: cmd.handles[0],
+                offsets: [cmd.offsets[0], if two { cmd.offsets[1] } else { 0 }],
+                chroma_pitch: if two { cmd.pitches[1] } else { 0 },
+                modifier,
+                bo: Some(FbBo { object, owner }),
+                creator: None,
+                #[cfg(feature = "intel")]
+                intel: None,
+                comm: maker_comm(),
+            })
+            .map_err(|()| CardError::OutOfMemory)
     }
 
     /// Native Intel discovery is separate from the generic legacy-copy formats.
@@ -3396,9 +3436,6 @@ impl Card {
         if object.pxp_key() != 0 && !self.intel_pxp_planes {
             return Err(CardError::InvalidDimensions);
         }
-        if self.framebuffers.len() >= 4096 {
-            return Err(CardError::TooManyFbs);
-        }
         // XR30 refusals precede even the Xe framebuffer storage attribute.
         if xr30 && !object.scanout() {
             if !xe || object.vm_bound() {
@@ -3406,28 +3443,27 @@ impl Card {
             }
             object.mark_scanout();
         }
-        let id = self.next_fb_id;
-        self.next_fb_id = self.next_fb_id.wrapping_add(1).max(1);
-        self.framebuffers.push(Framebuffer {
-            id,
-            width: cmd.width,
-            height: cmd.height,
-            format,
-            pitch,
-            gem_handle: cmd.handles[0],
-            offsets: [0, 0],
-            chroma_pitch: 0,
-            modifier,
-            bo: None,
-            creator: None,
-            intel: Some(IntelFb {
-                object,
-                owner,
-                ccs: None,
-            }),
-            comm: narf_lib::tcb_arena::TcbString::copy_from_str(&crate::drm_file::current_comm()),
-        });
-        Ok(id)
+        self.framebuffers
+            .insert_with(|id| Framebuffer {
+                id,
+                width: cmd.width,
+                height: cmd.height,
+                format,
+                pitch,
+                gem_handle: cmd.handles[0],
+                offsets: [0, 0],
+                chroma_pitch: 0,
+                modifier,
+                bo: None,
+                creator: None,
+                intel: Some(IntelFb {
+                    object,
+                    owner,
+                    ccs: None,
+                }),
+                comm: maker_comm(),
+            })
+            .map_err(|()| CardError::OutOfMemory)
     }
 
     /// [`Self::addfb2_intel`] for a compressed Tile4 modifier
@@ -3492,31 +3528,27 @@ impl Card {
             }
             object.mark_scanout();
         }
-        if self.framebuffers.len() >= 4096 {
-            return Err(CardError::TooManyFbs);
-        }
-        let id = self.next_fb_id;
-        self.next_fb_id = self.next_fb_id.wrapping_add(1).max(1);
-        self.framebuffers.push(Framebuffer {
-            id,
-            width: cmd.width,
-            height: cmd.height,
-            format,
-            pitch: cmd.pitches[0],
-            gem_handle: cmd.handles[0],
-            offsets: [0, planes.aux.map_or(0, |(offset, _)| offset)],
-            chroma_pitch: planes.aux.map_or(0, |(_, pitch)| pitch),
-            modifier,
-            bo: None,
-            creator: None,
-            intel: Some(IntelFb {
-                object,
-                owner,
-                ccs: Some(planes),
-            }),
-            comm: narf_lib::tcb_arena::TcbString::copy_from_str(&crate::drm_file::current_comm()),
-        });
-        Ok(id)
+        self.framebuffers
+            .insert_with(|id| Framebuffer {
+                id,
+                width: cmd.width,
+                height: cmd.height,
+                format,
+                pitch: cmd.pitches[0],
+                gem_handle: cmd.handles[0],
+                offsets: [0, planes.aux.map_or(0, |(offset, _)| offset)],
+                chroma_pitch: planes.aux.map_or(0, |(_, pitch)| pitch),
+                modifier,
+                bo: None,
+                creator: None,
+                intel: Some(IntelFb {
+                    object,
+                    owner,
+                    ccs: Some(planes),
+                }),
+                comm: maker_comm(),
+            })
+            .map_err(|()| CardError::OutOfMemory)
     }
 
     /// CRTCs whose primary is a framebuffer open `owner` made.
@@ -3537,32 +3569,40 @@ impl Card {
     /// buffer's backing waits in [`Card::take_released_backing`]. Returns
     /// how many went.
     pub fn release_file_framebuffers(&mut self, owner: u64) -> usize {
+        self.release_some_framebuffers(owner, 0, usize::MAX).0
+    }
+    /// [`Self::release_file_framebuffers`] for up to `most` framebuffers after
+    /// number `from`: how many went, and the number to go on from.
+    pub(crate) fn release_some_framebuffers(
+        &mut self,
+        owner: u64,
+        from: u32,
+        most: usize,
+    ) -> (usize, Option<u32>) {
         #[cfg(feature = "intel")]
         if self.intel_transaction {
             if !self.intel_deferred_owners.contains(&owner) {
                 self.intel_deferred_owners.push(owner);
             }
-            return 0;
+            return (0, None);
         }
-        let ids: Vec<u32> = self
-            .framebuffers
-            .iter()
-            .filter(|fb| fb.owner() == Some(owner))
-            .map(|fb| fb.id)
-            .collect();
-        for &id in &ids {
+        let mut from = from;
+        for gone in 0..most {
+            let own = |fb: &Framebuffer| fb.owner() == Some(owner);
+            let Some(id) = self.framebuffers.next_after(from, own).map(|fb| fb.id) else {
+                return (gone, None);
+            };
             if let Ok(Some(backing)) = self.rmfb(id) {
-                self.released_backing.push(backing);
+                self.free_later(backing);
             }
+            from = id;
         }
-        ids.len()
+        (most, Some(from))
     }
     /// The `(phys, order)` backings released framebuffers and dumb buffer
     /// handles left to free.
-    pub fn take_released_backing(&mut self) -> Vec<(u64, u8)> {
+    pub fn take_released_backing(&mut self) -> narf_lib::tcb_map::TcbChunks<(u64, u8)> {
         core::mem::take(&mut self.released_backing)
-            .into_iter()
-            .collect()
     }
 
     #[cfg(feature = "intel")]
@@ -3607,11 +3647,12 @@ impl Card {
         if self.gem.lookup(gem_handle).is_none() {
             return false;
         }
-        self.bo_tiling.retain(|t| t.0 != gem_handle);
-        if tiling_flags != 0 || gfx12_dcc {
-            self.bo_tiling.push((gem_handle, tiling_flags, gfx12_dcc));
-        }
-        true
+        self.bo_tiling.remove(gem_handle);
+        (tiling_flags == 0 && !gfx12_dcc)
+            || self
+                .bo_tiling
+                .insert(gem_handle, (tiling_flags, gfx12_dcc))
+                .is_ok()
     }
 
     /// Remove a previously registered framebuffer (RMFB), turning off any
@@ -3630,23 +3671,20 @@ impl Card {
         if self.console_fb == Some(fb_id) {
             return Err(CardError::UnknownFb);
         }
-        let fb = self
-            .framebuffers
-            .iter()
-            .find(|fb| fb.id == fb_id)
-            .ok_or(CardError::UnknownFb)?;
+        let fb = self.framebuffers.get(fb_id).ok_or(CardError::UnknownFb)?;
         if fb.owner().is_some_and(|o| o != owner) {
             return Err(CardError::UnknownFb);
         }
         if !self.fb_shown(fb_id) {
             return self.rmfb(fb_id);
         }
-        if let Some(fb) = self.framebuffers.iter_mut().find(|fb| fb.id == fb_id) {
+        if let Some(fb) = self.framebuffers.get_mut(fb_id) {
             match fb.bo.as_mut() {
                 Some(bo) => bo.owner = CLOSED_FB_OWNER,
                 None if fb.creator.is_some() => fb.creator = Some(CLOSED_FB_OWNER),
-                None => {}
+                None => return Ok(None),
             }
+            self.closed_fbs.push(fb_id);
         }
         Ok(None)
     }
@@ -3670,17 +3708,16 @@ impl Card {
     /// of (a GEM buffer, a card-table dumb buffer or an import). Returns
     /// dumb backings to buddy-free.
     pub fn collect_closed_fbs(&mut self) -> Vec<(u64, u8)> {
-        let closed: Vec<u32> = self
-            .framebuffers
-            .iter()
-            .filter(|fb| fb.owner() == Some(CLOSED_FB_OWNER))
-            .map(|fb| fb.id)
-            .filter(|&id| !self.fb_shown(id))
-            .collect();
-        closed
-            .into_iter()
-            .filter_map(|id| self.rmfb(id).ok().flatten())
-            .collect()
+        let mut freed = Vec::new();
+        for id in core::mem::take(&mut self.closed_fbs) {
+            if self.fb_shown(id) {
+                self.closed_fbs.push(id);
+            } else {
+                // One that a closing open's modeset removed is gone already.
+                freed.extend(self.rmfb(id).ok().flatten());
+            }
+        }
+        freed
     }
 
     /// drm_client_modeset_commit for the console (lastclose with no master):
@@ -3702,9 +3739,7 @@ impl Card {
         {
             Some(id) => id,
             None => {
-                let id = self.next_fb_id;
-                self.next_fb_id = self.next_fb_id.wrapping_add(1).max(1);
-                self.framebuffers.push(Framebuffer {
+                let Ok(id) = self.framebuffers.insert_with(|id| Framebuffer {
                     id,
                     width: mode.width,
                     height: mode.height,
@@ -3718,10 +3753,10 @@ impl Card {
                     creator: None,
                     #[cfg(feature = "intel")]
                     intel: None,
-                    comm: narf_lib::tcb_arena::TcbString::copy_from_str(
-                        &crate::drm_file::current_comm(),
-                    ),
-                });
+                    comm: maker_comm(),
+                }) else {
+                    return;
+                };
                 self.console_fb = Some(id);
                 id
             }
@@ -3740,14 +3775,10 @@ impl Card {
         if self.console_fb == Some(fb_id) {
             return Err(CardError::UnknownFb);
         }
-        let pos = self
+        let fb = self
             .framebuffers
-            .iter()
-            .position(|fb| fb.id == fb_id)
+            .remove(fb_id)
             .ok_or(CardError::UnknownFb)?;
-        // Order-preserving: `framebuffers` is creation order, which
-        // debugfs `framebuffer` walks (drm_for_each_fb).
-        let fb = self.framebuffers.remove(pos);
         let mut disabled = Vec::new();
         // drm_framebuffer_remove: a plane still scanning this framebuffer is
         // disabled, and with the primary plane its CRTC (atomic_remove_fb
@@ -3809,16 +3840,13 @@ impl Card {
 
     /// Record `open` as the maker of framebuffer `fb_id` (generic ADDFB).
     pub fn set_fb_creator(&mut self, fb_id: u32, open: u64) {
-        if let Some(fb) = self.framebuffers.iter_mut().find(|fb| fb.id == fb_id) {
+        if let Some(fb) = self.framebuffers.get_mut(fb_id) {
             fb.creator = Some(open);
         }
     }
     /// Look up a framebuffer by id.
     pub fn framebuffer(&self, fb_id: u32) -> Result<&Framebuffer, CardError> {
-        self.framebuffers
-            .iter()
-            .find(|fb| fb.id == fb_id)
-            .ok_or(CardError::UnknownFb)
+        self.framebuffers.get(fb_id).ok_or(CardError::UnknownFb)
     }
 }
 

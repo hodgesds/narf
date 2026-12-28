@@ -1934,9 +1934,7 @@ fn fence_to_handle(
     const EOPNOTSUPP: i64 = 95;
     match what {
         uapi::AMDGPU_FENCE_TO_HANDLE_GET_SYNCOBJ => {
-            let handle = open
-                .syncobjs
-                .lock()
+            let handle = crate::drm::syncobj_ioctl::lock_with_room(open.syncobjs)?
                 .create_with_fence(fence)
                 .map_err(|_| FsError::OutOfMemory)?;
             report(handle)?;

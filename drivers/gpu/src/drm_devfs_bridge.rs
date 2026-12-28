@@ -325,6 +325,17 @@ impl DriCardFile {
     }
 }
 
+/// Free the buffers that went with what was released, once `card` is free.
+fn free_released_backing(
+    mut card: narf_lib::sync::IrqSafeSpinLockGuard<'_, crate::drm::card::Card>,
+) {
+    let released = card.take_released_backing();
+    drop(card);
+    for (phys, order) in released {
+        crate::drm_ioctl_bridge::free_backing_pages(phys, order);
+    }
+}
+
 impl Drop for DriCardFile {
     fn drop(&mut self) {
         let _instance_scope =
@@ -343,20 +354,43 @@ impl Drop for DriCardFile {
                 mode_state.lock().close_virtgpu_handle(handle);
             }
         }
+        // What this open has, a few at a time: it may be a lot, and the card is
+        // locked meanwhile.
+        #[cfg(feature = "amdgpu")]
+        let mut shown = alloc::vec::Vec::new();
+        if let Some(mode) = crate::drm_registry::mode_state(self.index) {
+            const STEP: usize = 64;
+            #[cfg(feature = "amdgpu")]
+            {
+                shown = mode.lock().crtcs_showing_owner(self.open_id);
+            }
+            // drm_fb_release: every framebuffer on its fb list, each
+            // removed as RMFB removes it (atomic_remove_fb: the CRTC
+            // showing it goes off and its connectors are detached).
+            let mut from = Some(0);
+            while let Some(after) = from {
+                let mut card = mode.lock();
+                from = card.release_some_framebuffers(self.open_id, after, STEP).1;
+                free_released_backing(card);
+            }
+            // drm_gem_release: its dumb buffer handles.
+            let mut is_more = true;
+            while is_more {
+                let mut card = mode.lock();
+                is_more = card.release_file_dumb_handles(self.open_id, STEP);
+                free_released_backing(card);
+            }
+            // drm_property_destroy_user_blobs.
+            let mut from = Some(0);
+            while let Some(after) = from {
+                from = mode.lock().release_file_blobs(self.open_id, after, STEP);
+            }
+        }
         // drm_master_release: if this fd held DRM master, drop it so the device
         // is free for the next session's SET_MASTER (greeter→user handoff).
         let was_master = if let Some(ms) = crate::drm_registry::mode_state(self.index) {
             let mut ms = ms.lock();
             let was_master = ms.is_master(self.open_id);
-            // drm_fb_release: every framebuffer on its fb list, each
-            // removed as RMFB removes it (atomic_remove_fb: the CRTC
-            // showing it goes off and its connectors are detached).
-            #[cfg(feature = "amdgpu")]
-            let shown = ms.crtcs_showing_owner(self.open_id);
-            ms.release_file_framebuffers(self.open_id);
-            // drm_gem_release: its dumb buffer handles.
-            ms.release_file_dumb_handles(self.open_id);
-            ms.release_file_blobs(self.open_id);
             ms.release_unique(self.open_id);
             #[cfg(feature = "amdgpu")]
             if crate::drm_registry::driver_name(self.index) == Some("amdgpu") {
@@ -377,11 +411,6 @@ impl Drop for DriCardFile {
             }
             ms.master_release(self.open_id);
             ms.magic_release(self.open_id);
-            let released = ms.take_released_backing();
-            drop(ms);
-            for (phys, order) in released {
-                crate::drm_ioctl_bridge::free_backing_pages(phys, order);
-            }
             was_master
         } else {
             false

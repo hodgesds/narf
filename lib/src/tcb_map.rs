@@ -378,20 +378,34 @@ impl<T> TcbChunks<T> {
         let len = self.len.checked_add(more).ok_or(())?;
         for chunk in self.len / Self::CHUNK..len.div_ceil(Self::CHUNK) {
             let rows = (len - chunk * Self::CHUNK).min(Self::CHUNK);
-            let (group, chunk) = (chunk / Self::GROUP, chunk % Self::GROUP);
-            if group == self.groups.len() {
-                self.groups.try_reserve(1)?;
-                self.groups.push(TcbVec::new());
-            }
-            let chunks = &mut self.groups[group];
-            if chunk == chunks.len() {
-                chunks.try_reserve(1)?;
-                chunks.push(TcbVec::new());
-            }
-            let have = chunks[chunk].len();
-            chunks[chunk].try_reserve(rows - have)?;
+            let chunk = self.open_chunk(chunk)?;
+            chunk.try_reserve(rows - chunk.len())?;
         }
         Ok(())
+    }
+
+    /// The chunk numbered `chunk`, which the table has or which is its next one.
+    fn open_chunk(&mut self, chunk: usize) -> Result<&mut TcbVec<T>, ()> {
+        let (group, chunk) = (chunk / Self::GROUP, chunk % Self::GROUP);
+        if group == self.groups.len() {
+            self.groups.try_reserve(1)?;
+            self.groups.push(TcbVec::new());
+        }
+        let chunks = &mut self.groups[group];
+        if chunk == chunks.len() {
+            chunks.try_reserve(1)?;
+            chunks.push(TcbVec::new());
+        }
+        Ok(&mut chunks[chunk])
+    }
+
+    /// Whether one more row fits without an allocation.
+    fn has_room(&self) -> bool {
+        let chunk = self.len / Self::CHUNK;
+        self.groups
+            .get(chunk / Self::GROUP)
+            .and_then(|chunks| chunks.get(chunk % Self::GROUP))
+            .is_some_and(|rows| rows.len() < rows.capacity())
     }
 
     pub fn push(&mut self, row: T) {
@@ -466,6 +480,9 @@ impl<T> TcbChunks<T> {
     /// `gone`. Those behind them move up once, however many go.
     pub fn remove_range(&mut self, from: usize, to: usize, mut gone: impl FnMut(T)) {
         assert!(from <= to && to <= self.len, "TcbChunks: no such rows");
+        if from == to {
+            return;
+        }
         for at in to..self.len {
             self.swap(at - (to - from), at);
         }
@@ -526,6 +543,40 @@ impl<T> TcbChunks<T> {
 
     pub fn iter_mut(&mut self) -> ChunksIterMut<'_, T> {
         self.groups.iter_mut().flatten().flatten()
+    }
+}
+
+/// The guard that `lock` takes, once one more row fits in the table that `table`
+/// picks of what it guards. The chunk for that row is allocated with the lock
+/// free. An error where there is no memory for it.
+pub fn lock_with_chunk<G, T>(
+    lock: impl Fn() -> G,
+    table: impl Fn(&mut G::Target) -> &mut TcbChunks<T>,
+) -> Result<G, ()>
+where
+    G: DerefMut,
+{
+    loop {
+        let mut guard = lock();
+        let rows = table(&mut guard);
+        if rows.has_room() {
+            return Ok(guard);
+        }
+        // Twice the rows of the last chunk, as an array grows that is pushed to.
+        let last = rows.len % TcbChunks::<T>::CHUNK;
+        drop(guard);
+        let mut fresh = TcbVec::new();
+        fresh.try_reserve_exact((2 * last).clamp(4, TcbChunks::<T>::CHUNK))?;
+        let mut guard = lock();
+        let rows = table(&mut guard);
+        let chunk = rows.open_chunk(rows.len / TcbChunks::<T>::CHUNK)?;
+        // Unless somebody else was faster.
+        if chunk.capacity() < fresh.capacity() {
+            fresh.append(chunk);
+            core::mem::swap(chunk, &mut fresh);
+        }
+        // `fresh` is the smaller chunk now, which goes with the lock free.
+        drop(guard);
     }
 }
 
@@ -1118,6 +1169,31 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("lib/tcb_map", smoke_tcb_set_and_queue);
+
+    /// `lock_with_chunk` hands the guard out with room for a row, however many
+    /// there are, and moves none of them.
+    fn smoke_tcb_chunks_grow_with_the_lock_free() -> TestResult {
+        let table = crate::sync::IrqSafeSpinLock::new(TcbChunks::<[u64; 128]>::new());
+        for n in 0..200u64 {
+            let Ok(mut rows) = lock_with_chunk(|| table.lock(), |rows| rows) else {
+                return TestResult::Fail("no room for a row");
+            };
+            if !rows.has_room() {
+                return TestResult::Fail("a guard without room for a row");
+            }
+            rows.push([n; 128]);
+        }
+        let mut rows = table.lock();
+        if !rows.iter().map(|row| row[0]).eq(0..200) {
+            return TestResult::Fail("a row was lost or moved");
+        }
+        rows.truncate(33);
+        if !rows.has_room() {
+            return TestResult::Fail("the room of rows that are gone is lost");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("lib/tcb_map", smoke_tcb_chunks_grow_with_the_lock_free);
 
     /// The chunks do what a `Vec` does over many of them.
     fn smoke_tcb_chunks_match_a_vec() -> TestResult {

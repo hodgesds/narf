@@ -2191,8 +2191,17 @@ fn map_err(e: DrmIoctlError) -> FsError {
             | crate::drm::card::CardError::UnknownEncoder
             | crate::drm::card::CardError::UnknownFb,
         ) => FsError::NotFound,
+        DrmIoctlError::Card(crate::drm::card::CardError::OutOfMemory) => FsError::OutOfMemory,
         DrmIoctlError::Invalid | DrmIoctlError::Card(_) => invalid_at(line!()),
     }
+}
+
+/// Lock a card with room for one more framebuffer.
+fn lock_with_fb_room(
+    mode_state: &narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+) -> Result<narf_lib::sync::IrqSafeSpinLockGuard<'_, crate::drm::card::Card>, FsError> {
+    crate::drm::objects::lock_with_room(mode_state, |card| &mut card.framebuffers)
+        .map_err(|()| FsError::OutOfMemory)
 }
 
 // ── Entry point ──────────────────────────────────────────────────────
@@ -2811,8 +2820,14 @@ fn handle_getresources(
         // SAFETY: Valid MMIO bounds or trusted driver environment
         unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const DrmModeCardResUapi) };
 
-    let (res, crtcs, connectors, encoders, fbs) = {
-        let mut card = mode_state.lock();
+    // Room for the numbers of every framebuffer, made before the lock.
+    let mut fbs: Vec<u32> = Vec::new();
+    let (res, crtcs, connectors, encoders) = {
+        let mut card = narf_lib::sync::lock_with_room(
+            || mode_state.lock(),
+            &mut fbs,
+            |card: &crate::drm::card::Card| card.framebuffers.len(),
+        );
         // Run the existing dispatch path for the count fields.
         let res = match dispatch(&mut card, 0xA0, &[], ctx).map_err(map_err)? {
             DrmIoctlResult::GetResources(r) => r,
@@ -2824,8 +2839,8 @@ fn handle_getresources(
         let connectors: Vec<u32> = card.connector_ids().collect();
         let encoders: Vec<u32> = card.encoder_ids().collect();
         let own = |fb: &&crate::drm::card::Framebuffer| fb.owner() == Some(open_id);
-        let fbs: Vec<u32> = card.framebuffers.iter().filter(own).map(|f| f.id).collect();
-        (res, crtcs, connectors, encoders, fbs)
+        fbs.extend(card.framebuffers.iter().filter(own).map(|f| f.id));
+        (res, crtcs, connectors, encoders)
     };
 
     // Helper to write an id array to user memory iff (a) the user
@@ -5753,7 +5768,9 @@ fn create_property_blob_owned(
     kept.try_reserve_exact(len)
         .map_err(|()| FsError::OutOfMemory)?;
     kept.extend_from_slice(&data);
-    let result = mode.lock().add_property_blob(kept);
+    let result = crate::drm::objects::lock_with_room(mode, |card| &mut card.property_blobs)
+        .map_err(|()| FsError::OutOfMemory)?
+        .add_property_blob(kept);
     let id = result.map_err(|_| FsError::OutOfMemory)?;
     bytes[12..16].copy_from_slice(&id.to_le_bytes());
     Ok(())
@@ -7703,7 +7720,7 @@ fn cursor_universal_native(
         return Err(invalid_at(line!()));
     }
     let requests = {
-        let mut card = mode_state.lock();
+        let mut card = lock_with_fb_room(mode_state)?;
         if let Some(a) = admission {
             a.check(&card)?;
         }
@@ -7733,6 +7750,7 @@ fn cursor_universal_native(
             }
             .map_err(|e| match e {
                 crate::drm::card::CardError::BadGemHandle => FsError::NotFound,
+                crate::drm::card::CardError::OutOfMemory => FsError::OutOfMemory,
                 _ => invalid_at(line!()),
             })?;
             wrapped = Some(id);
@@ -8005,19 +8023,20 @@ fn handle_create_dumb(
     // calling open's.
     let registered = {
         let mut card = mode_state.lock();
-        let registered = card.register_dumb_backing(phys, size as usize, order);
-        if let Ok(handle) = registered {
-            card.grant_dumb_handle(open_id, handle);
-        }
-        registered
+        card.register_dumb_backing(phys, size as usize, order)
+            .ok()
+            .filter(|&handle| {
+                let is_granted = card.grant_dumb_handle(open_id, handle);
+                if !is_granted {
+                    let _ = card.remove_dumb_backing(handle);
+                }
+                is_granted
+            })
     };
-    let handle = match registered {
-        Ok(handle) => handle,
-        Err(_) => {
-            // Nothing names the pages: they go back at once.
-            free_backing_pages(phys, order);
-            return Err(invalid_at(line!()));
-        }
+    let Some(handle) = registered else {
+        // Nothing names the pages: they go back at once.
+        free_backing_pages(phys, order);
+        return Err(FsError::OutOfMemory);
     };
 
     // Write back the result.
@@ -10111,7 +10130,10 @@ fn handle_generic(
         Vec::new()
     };
     let result = {
-        let mut card = mode_state.lock();
+        let mut card = match IoctlCmd::from_raw(nr) {
+            IoctlCmd::ModeAddFb | IoctlCmd::ModeAddFb2 => lock_with_fb_room(mode_state)?,
+            _ => mode_state.lock(),
+        };
         if !ctx.is_render_client() && fb_of_unheld_buffer(&card, nr, &in_bytes, open_id) {
             return Err(FsError::NotFound);
         }
@@ -10338,15 +10360,13 @@ pub fn amdgpu_dumb_metadata(card_index: u32, cmd: u32, arg: usize) -> Option<Res
             }
             let tiling = u64::from_le_bytes(b[16..24].try_into().unwrap());
             // A dumb BO is never created with AMDGPU_GEM_CREATE_GFX12_DCC.
-            card.set_bo_tiling(handle, tiling, false);
+            if !card.set_bo_tiling(handle, tiling, false) {
+                return Some(Err(FsError::OutOfMemory));
+            }
             Some(Ok(0))
         }
         crate::amdgpu_uapi::AMDGPU_GEM_METADATA_OP_GET_METADATA => {
-            let tiling = card
-                .bo_tiling
-                .iter()
-                .find(|t| t.0 == handle)
-                .map_or(0, |t| t.1);
+            let tiling = card.bo_tiling.get(handle).map_or(0, |tiling| tiling.0);
             drop(card);
             b[8..16].fill(0);
             b[16..24].copy_from_slice(&tiling.to_le_bytes());
@@ -10413,10 +10433,15 @@ pub fn amdgpu_addfb2_bo(
     let object = gem.object(fb.handles[0])?;
     let retained = narf_lib::tcb_arena::TcbArc::clone(&object);
     // Drop the card lock before failure diagnostics take the console lock.
-    let result = { mode_state.lock().addfb2_bo(&fb, object, open_id) };
+    let result = match lock_with_fb_room(&mode_state) {
+        Ok(mut card) => card.addfb2_bo(&fb, object, open_id),
+        Err(e) => return Some(Err(e)),
+    };
     let id = result.map_err(|error| {
-        if error == crate::drm::card::CardError::BadGemHandle {
-            return FsError::NotFound;
+        match error {
+            crate::drm::card::CardError::BadGemHandle => return FsError::NotFound,
+            crate::drm::card::CardError::OutOfMemory => return FsError::OutOfMemory,
+            _ => {}
         }
         // Framebuffer creation failures only, bounded across this boot. No
         // per-frame or successful-ioctl logging/counter work is added.
@@ -10488,13 +10513,15 @@ pub fn intel_addfb2_bo(
         crate::drm::fb_cmd::FbCmd::parse(&b)?
     };
     let object = gem.object(fb.handles[0]).ok()?;
-    let id = mode_state
-        .lock()
-        .addfb2_intel(&fb, object, open_id, info.native_xe())
-        .map_err(|e| match e {
-            crate::drm::card::CardError::BadGemHandle => FsError::NotFound,
-            _ => invalid_at(line!()),
-        });
+    let result = match lock_with_fb_room(&mode_state) {
+        Ok(mut card) => card.addfb2_intel(&fb, object, open_id, info.native_xe()),
+        Err(e) => return Some(Err(e)),
+    };
+    let id = result.map_err(|e| match e {
+        crate::drm::card::CardError::BadGemHandle => FsError::NotFound,
+        crate::drm::card::CardError::OutOfMemory => FsError::OutOfMemory,
+        _ => invalid_at(line!()),
+    });
     Some(id.and_then(|id| {
         // SAFETY: as above; fb_id is the struct's first u32.
         unsafe { copy_out(arg, &id.to_le_bytes()) }.map(|()| 0)

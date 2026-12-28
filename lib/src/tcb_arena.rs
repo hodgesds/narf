@@ -770,18 +770,27 @@ impl<T: ?Sized + core::marker::Unsize<U>, U: ?Sized> core::ops::CoerceUnsized<Tc
 }
 impl<T> TcbBox<T> {
     pub fn new(value: T) -> Self {
+        match Self::try_new(value) {
+            Ok(boxed) => boxed,
+            Err(_) => panic!("TcbBox allocation failure"),
+        }
+    }
+    /// [`Self::new`], or `value` back where there is no memory for it.
+    pub fn try_new(value: T) -> Result<Self, T> {
         let layout = Layout::new::<T>();
         let (raw, arena) = alloc(layout);
-        let ptr = NonNull::new(raw.cast::<T>()).expect("TcbBox allocation failure");
+        let Some(ptr) = NonNull::new(raw.cast::<T>()) else {
+            return Err(value);
+        };
         // SAFETY: fresh allocation of T's layout (dangling for ZST).
         unsafe { ptr.as_ptr().write(value) };
-        Self {
+        Ok(Self {
             ptr,
             arena,
             size: layout.size(),
             align: layout.align(),
             _marker: PhantomData,
-        }
+        })
     }
     pub fn into_inner(self) -> T {
         // SAFETY: ptr holds a live T; forget prevents double drop.

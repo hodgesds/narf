@@ -2029,3 +2029,38 @@ fn gem_va_timeline_syncobj_signals() -> TestResult {
     }
 }
 kernel_test_in!("drivers/gpu/drm-sync", gem_va_timeline_syncobj_signals);
+
+/// `drm_syncobj_get_handle` and `drm_syncobj_array_find`: a program may have as
+/// many syncobjs as there is memory for, and name them all in one call.
+fn smoke_syncobj_table_has_no_fixed_size() -> TestResult {
+    const MANY: usize = 5000;
+    const CREATE: u32 = 0xbf;
+    const SIGNAL: u32 = 0xc5;
+    let table = narf_lib::sync::IrqSafeSpinLock::new(SyncObjTable::new());
+    let mut handles = Vec::with_capacity(MANY);
+    for _ in 0..MANY {
+        let mut create = [0u8; 8];
+        if ioctl(CREATE, &mut create, &table, true) != Ok(0) {
+            return TestResult::Fail("a syncobj was refused");
+        }
+        handles.push(u32::from_le_bytes([
+            create[0], create[1], create[2], create[3],
+        ]));
+    }
+    let mut signal = [0u8; 16];
+    signal[..8].copy_from_slice(&(handles.as_ptr() as u64).to_le_bytes());
+    signal[8..12].copy_from_slice(&(MANY as u32).to_le_bytes());
+    if ioctl(SIGNAL, &mut signal, &table, true) != Ok(0) {
+        return TestResult::Fail("a call that names them all was refused");
+    }
+    let table = table.lock();
+    let is_signalled = |handle: &u32| table.get(*handle).is_ok_and(|obj| obj.is_signalled());
+    if table.len() != MANY || !handles.iter().all(is_signalled) {
+        return TestResult::Fail("not every syncobj was signalled");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm_sync",
+    smoke_syncobj_table_has_no_fixed_size
+);

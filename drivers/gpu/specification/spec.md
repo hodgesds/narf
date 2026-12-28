@@ -312,6 +312,11 @@ fixed-mode KMS card when no native display driver registered one.
   - A console adopted onto another scanout (an AMD external DP stream)
     no longer matches the boot framebuffer, so the card's copies are
     dropped.
+- Framebuffers, blobs, GEM handles and syncobjs lie in an
+  `objects::ObjectTable`, which has the role of Linux's `idr`: found by number
+  in logarithmic time, with no fixed limit. One that there is no memory for is
+  ENOMEM. A close removes what it leaves behind in steps, with the card free
+  between them.
 - GETRESOURCES lists the framebuffers of the open that asks
   (`file_priv->fbs`), and the card's CRTCs, encoders and connectors.
 - A dumb buffer exported through PRIME re-imports on the same present card
