@@ -23,7 +23,7 @@ use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iommu_pci::events::{EventQueue, Fault};
-use crate::iommu_pci::requests::{RequestQueue, STATUS_IOERR, STATUS_OK};
+use crate::iommu_pci::requests::{probe_area, RequestQueue, POOL_LEN, STATUS_IOERR, STATUS_OK};
 use crate::queue::{
     settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
 };
@@ -492,7 +492,7 @@ fn smoke_virtio_iommu_requests_do_not_share_memory() -> TestResult {
         return TestResult::Skip("alloc_coherent failed");
     };
     let (pool_dma, pool_cpu) = (pool.dma_addr().raw(), pool.cpu_mut_ptr::<u8>());
-    let mut requests = RequestQueue::new(queue, pool);
+    let mut requests = RequestQueue::new(queue, pool, 0);
     // The device's side: the status goes where the second descriptor points.
     let answer = |slot: u16, head: u16, status: u8| {
         let tail = read_desc(&ring, read_desc(&ring, head).next).addr - pool_dma;
@@ -533,6 +533,85 @@ fn smoke_virtio_iommu_requests_do_not_share_memory() -> TestResult {
 kernel_test_in!(
     "drivers/virtio/iommu_pci",
     smoke_virtio_iommu_requests_do_not_share_memory
+);
+
+/// The answer to a PROBE is the properties of its own endpoint and the status
+/// behind them. One that nobody waits for any more is not taken for the next.
+fn smoke_virtio_iommu_probe_returns_its_properties() -> TestResult {
+    const PROBE_SIZE: usize = 512;
+    let (Some((ring, queue)), Ok(pool)) = (
+        make_queue(),
+        alloc_coherent(POOL_LEN + probe_area(PROBE_SIZE as u32), DomainId::HOST),
+    ) else {
+        return TestResult::Skip("alloc_coherent failed");
+    };
+    let (pool_dma, pool_cpu) = (pool.dma_addr().raw(), pool.cpu_mut_ptr::<u8>());
+    let mut requests = RequestQueue::new(queue, pool, PROBE_SIZE as u32);
+    let Some(slot) = requests.send_probe(0x0403_0201) else {
+        return TestResult::Fail("a probe did not fit");
+    };
+    // The device's side.
+    let request = read_desc(&ring, 0);
+    let answer = read_desc(&ring, request.next);
+    if request.len != 72
+        || request.flags != VIRTQ_DESC_F_NEXT
+        || answer.len as usize != PROBE_SIZE + 4
+        || answer.flags != VIRTQ_DESC_F_WRITE
+        || request.addr + u64::from(request.len) > answer.addr
+    {
+        return TestResult::Fail("the chain is not a PROBE");
+    }
+    let write = |at: usize, byte: u8| {
+        let offset = (answer.addr - pool_dma) as usize + at;
+        // SAFETY: the queue put the answer in the pool, which `requests` owns,
+        // and `at` is inside it.
+        unsafe { pool_cpu.add(offset).write_volatile(byte) };
+    };
+    write(0, 0x11);
+    write(PROBE_SIZE - 1, 0x22);
+    write(PROBE_SIZE, STATUS_OK);
+    // Another request goes on meanwhile, but no second probe.
+    if requests.send_probe(1).is_some() || requests.send(&[1; 20]).is_none() {
+        return TestResult::Fail("the slot of a probe is not its own");
+    }
+    let mut properties = [0xff_u8; PROBE_SIZE];
+    if requests.take_probe(slot, &mut properties).is_some() {
+        return TestResult::Fail("an answer that the device did not give");
+    }
+    if !complete(&ring, 0, 0, PROBE_SIZE as u32 + 4)
+        || requests.take_probe(slot, &mut properties) != Some(STATUS_OK)
+    {
+        return TestResult::Fail("the answer was not given");
+    }
+    if properties[0] != 0x11 || properties[1] != 0 || properties[PROBE_SIZE - 1] != 0x22 {
+        return TestResult::Fail("the properties are not the device's");
+    }
+    // The next endpoint has none, and its submitter gives up.
+    if requests.send_probe(2) != Some(slot) {
+        return TestResult::Fail("the slot was not given back");
+    }
+    // SAFETY: as in `write`.
+    let left = unsafe {
+        pool_cpu
+            .add((answer.addr - pool_dma) as usize)
+            .read_volatile()
+    };
+    if left != 0 {
+        return TestResult::Fail("the last endpoint's properties are still there");
+    }
+    requests.abandon(slot);
+    if requests.send_probe(3).is_some() {
+        return TestResult::Fail("memory of a live request was reused");
+    }
+    // The descriptors that came back last were taken first: 0 and 1 again.
+    if !complete(&ring, 1, 0, 4) || requests.send_probe(3) != Some(slot) {
+        return TestResult::Fail("the returned slot was not given back");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/virtio/iommu_pci",
+    smoke_virtio_iommu_probe_returns_its_properties
 );
 
 /// The IOMMU has buffers to report refused DMA in from the start, gets each of

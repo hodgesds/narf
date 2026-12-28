@@ -9,14 +9,16 @@
 
 #![cfg(target_arch = "x86_64")]
 
+use narf_io::iommu::ReservedRange;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
+use super::requests::reserved_ranges;
 use super::{
     unattached_bypass, usable_iova_bits, IommuDeviceConfig, IommuOp, ReqAttach, ReqDetach, ReqMap,
-    ReqUnmap, VIRTIO_IOMMU_ATTACH_F_BYPASS, VIRTIO_IOMMU_F_BYPASS, VIRTIO_IOMMU_F_BYPASS_CONFIG,
-    VIRTIO_IOMMU_F_DOMAIN_RANGE, VIRTIO_IOMMU_F_INPUT_RANGE, VIRTIO_IOMMU_F_MAP_UNMAP,
-    VIRTIO_IOMMU_MAP_F_READ, VIRTIO_IOMMU_MAP_F_WRITE, VIRTIO_IOMMU_PCI_DEVICE,
-    VIRTIO_IOMMU_PCI_VENDOR,
+    ReqProbe, ReqUnmap, VIRTIO_IOMMU_ATTACH_F_BYPASS, VIRTIO_IOMMU_F_BYPASS,
+    VIRTIO_IOMMU_F_BYPASS_CONFIG, VIRTIO_IOMMU_F_DOMAIN_RANGE, VIRTIO_IOMMU_F_INPUT_RANGE,
+    VIRTIO_IOMMU_F_MAP_UNMAP, VIRTIO_IOMMU_MAP_F_READ, VIRTIO_IOMMU_MAP_F_WRITE,
+    VIRTIO_IOMMU_PCI_DEVICE, VIRTIO_IOMMU_PCI_VENDOR,
 };
 
 // ── Stage 1: PCI match + device-cfg decode ─────────────────────────
@@ -252,11 +254,104 @@ fn smoke_virtio_iommu_pci_requests_have_the_wire_form() -> TestResult {
     if unmap.encode() != want {
         return TestResult::Fail("UNMAP");
     }
+    let mut want = [0u8; 72];
+    want[0] = 5;
+    want[4..8].copy_from_slice(&[5, 6, 7, 8]);
+    let probe = ReqProbe {
+        endpoint: 0x0807_0605,
+    };
+    if probe.encode() != want {
+        return TestResult::Fail("PROBE");
+    }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/virtio/iommu_pci",
     smoke_virtio_iommu_pci_requests_have_the_wire_form
+);
+
+/// One property as the device writes it.
+fn property(kind: u16, len: u16, value: &[u8]) -> alloc::vec::Vec<u8> {
+    let mut bytes = alloc::vec::Vec::new();
+    bytes.extend_from_slice(&kind.to_le_bytes());
+    bytes.extend_from_slice(&len.to_le_bytes());
+    bytes.extend_from_slice(value);
+    bytes
+}
+
+/// The value of a `VIRTIO_IOMMU_PROBE_T_RESV_MEM`.
+fn resv_mem(subtype: u8, start: u64, last: u64) -> [u8; 20] {
+    let mut value = [0u8; 20];
+    value[0] = subtype;
+    value[4..12].copy_from_slice(&start.to_le_bytes());
+    value[12..20].copy_from_slice(&last.to_le_bytes());
+    value
+}
+
+/// What the answer to a PROBE says of an endpoint's addresses, byte for byte
+/// as `struct virtio_iommu_probe_resv_mem` has it. An answer that cannot be
+/// read is not the answer of an endpoint that may use every address.
+fn smoke_virtio_iommu_pci_reads_reserved_ranges() -> TestResult {
+    let msi = property(1, 20, &resv_mem(1, 0xfee0_0000, 0xfeef_ffff));
+    let reserved = property(1, 20, &resv_mem(0, 0x1000, 0x1fff));
+    // A subtype that is not known reserves too, and the four high bits of a
+    // type are not part of it.
+    let unknown = property(0xf001, 20, &resv_mem(9, 0x3000, u64::MAX));
+    let other = property(7, 3, &[0xff; 3]);
+    let mut answer = [&msi[..], &other[..], &reserved[..], &unknown[..]].concat();
+    let range = |start, last, msi| ReservedRange { start, last, msi };
+    let want = [
+        range(0xfee0_0000, 0xfeef_ffff, true),
+        range(0x1000, 0x1fff, false),
+        range(0x3000, u64::MAX, false),
+    ];
+    // Up to the end, and up to a property of type 0 with anything behind it.
+    if reserved_ranges(&answer).as_deref() != Some(&want[..]) {
+        return TestResult::Fail("ranges");
+    }
+    answer.extend_from_slice(&[0, 0, 0xff, 0xff, 1, 0]);
+    if reserved_ranges(&answer).as_deref() != Some(&want[..]) {
+        return TestResult::Fail("the end of the list");
+    }
+    if reserved_ranges(&[0; 512]) != Some(alloc::vec::Vec::new()) {
+        return TestResult::Fail("an endpoint without properties");
+    }
+    let bad = [
+        ("a value that is cut off", msi[..23].to_vec()),
+        (
+            "a value that is too short",
+            property(1, 19, &resv_mem(0, 0x1000, 0x1fff)[..19]),
+        ),
+        (
+            "a range that ends before it starts",
+            property(1, 20, &resv_mem(0, 0x2000, 0x1fff)),
+        ),
+    ];
+    for (what, answer) in bad {
+        if reserved_ranges(&answer).is_some() {
+            return TestResult::Fail(what);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/virtio/iommu_pci",
+    smoke_virtio_iommu_pci_reads_reserved_ranges
+);
+
+fn smoke_virtio_iommu_pci_live_probe() -> TestResult {
+    use crate::iommu_pci;
+    // The endpoint that the next test attaches.
+    match iommu_pci::with_controller(|c| c.probe_endpoint(0)) {
+        None => TestResult::Skip("no virtio-iommu-pci device on this run"),
+        Some(Ok(ranges)) if ranges.iter().all(|r| r.start <= r.last) => TestResult::Pass,
+        Some(Ok(_)) => TestResult::Fail("a range that ends before it starts"),
+        Some(Err(_)) => TestResult::Fail("the device did not answer a PROBE"),
+    }
+}
+kernel_test_in!(
+    "drivers/virtio/iommu_pci",
+    smoke_virtio_iommu_pci_live_probe
 );
 
 fn smoke_virtio_iommu_pci_live_attach_map_unmap_detach() -> TestResult {

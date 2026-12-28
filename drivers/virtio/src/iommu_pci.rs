@@ -15,6 +15,7 @@ pub(crate) mod events;
 pub(crate) mod requests;
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use narf_bus::{BusDevice, BusDeviceCap};
@@ -36,7 +37,10 @@ use crate::{
 use events::EventQueue;
 pub use events::Fault;
 use requests::RequestQueue;
-pub use requests::{IommuOp, ReqAttach, ReqDetach, ReqMap, ReqUnmap, STATUS_IOERR, STATUS_OK};
+pub use requests::{
+    IommuOp, ReqAttach, ReqDetach, ReqMap, ReqProbe, ReqUnmap, STATUS_INVAL, STATUS_IOERR,
+    STATUS_NOENT, STATUS_OK,
+};
 
 /// PCI vendor / device id for virtio-iommu (VirtIO 1.2 §5.16, §4.1.2).
 pub const VIRTIO_IOMMU_PCI_VENDOR: u16 = 0x1AF4;
@@ -166,6 +170,16 @@ pub fn usable_iova_bits(negotiated: u64, config: &IommuDeviceConfig) -> Option<u
     (bits >= 32).then_some(bits.min(widest))
 }
 
+/// How many bytes the properties of an endpoint take, or 0 for a device that
+/// has none to tell (Linux `viommu->probe_size`).
+fn probe_size(negotiated: u64, config: &IommuDeviceConfig) -> u32 {
+    if negotiated & (1u64 << VIRTIO_IOMMU_F_PROBE) != 0 {
+        config.probe_size
+    } else {
+        0
+    }
+}
+
 /// Read the §5.16.4 device-specific config out of the mapped Device cap.
 ///
 /// # Safety
@@ -245,9 +259,9 @@ impl VirtioIommuPci {
         // Shared transport bring-up (#4102): reset+wait, ACK/DRIVER,
         // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered, plus
         // the implemented class features (#4106) — ranges (config
-        // decode), map/unmap, MMIO map flag and bypass config;
-        // FEATURES_OK verified, FAILED on rejection. F_PROBE is not
-        // accepted: nothing here asks for an endpoint's properties.
+        // decode), map/unmap, the properties of an endpoint, MMIO map
+        // flag and bypass config; FEATURES_OK verified, FAILED on
+        // rejection.
         // F_BYPASS is deliberately not accepted: negotiating it
         // means every unattached endpoint bypasses translation,
         // which is the opposite of the blocking default per-domain
@@ -260,6 +274,7 @@ impl VirtioIommuPci {
                 (1u64 << VIRTIO_IOMMU_F_INPUT_RANGE)
                     | (1u64 << VIRTIO_IOMMU_F_DOMAIN_RANGE)
                     | (1u64 << VIRTIO_IOMMU_F_MAP_UNMAP)
+                    | (1u64 << VIRTIO_IOMMU_F_PROBE)
                     | (1u64 << VIRTIO_IOMMU_F_MMIO)
                     | (1u64 << VIRTIO_IOMMU_F_BYPASS_CONFIG),
             )
@@ -274,6 +289,11 @@ impl VirtioIommuPci {
 
         // SAFETY: same.
         let config = unsafe { read_device_config(&device_region) }?;
+        let probe_size = probe_size(negotiated, &config);
+        if probe_size > requests::MAX_PROBE_SIZE {
+            // What its endpoints reserve could not be read.
+            return Err(VirtioPciError::RequestTooLarge);
+        }
 
         // Queue 0 = requestq, queue 1 = eventq.
         let (q_buf, mut requestq, request_notify_off) =
@@ -287,7 +307,8 @@ impl VirtioIommuPci {
         eventq.set_event_idx(event_idx);
         // Nothing may fail once the device is live: it would go on using
         // freed rings.
-        let pool = narf_io::dma_alloc_coherent(&dma, requests::POOL_LEN, DomainId::MEMORY_MGR)
+        let pool_len = requests::POOL_LEN + requests::probe_area(probe_size);
+        let pool = narf_io::dma_alloc_coherent(&dma, pool_len, DomainId::MEMORY_MGR)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let event_pool = narf_io::dma_alloc_coherent(&dma, events::POOL_LEN, DomainId::MEMORY_MGR)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
@@ -308,7 +329,7 @@ impl VirtioIommuPci {
             common,
             notify,
             notify_off_multiplier,
-            requestq: IrqSafeSpinLock::new(RequestQueue::new(requestq, pool)),
+            requestq: IrqSafeSpinLock::new(RequestQueue::new(requestq, pool, probe_size)),
             eventq: IrqSafeSpinLock::new(EventQueue::new(eventq, event_pool)),
             _q_buf: q_buf,
             _eq_buf: eq_buf,
@@ -342,14 +363,46 @@ impl VirtioIommuPci {
     /// Send one request, wait for the device and return the status it wrote
     /// (Linux `viommu_send_req_sync`).
     fn submit_request(&self, request: &[u8]) -> Result<u8, VirtioPciError> {
+        self.exchange(|queue| queue.send(request), RequestQueue::take)
+    }
+
+    /// The addresses that `endpoint` may not use for DMA. The list is empty
+    /// for a device that has no way to tell.
+    pub fn probe_endpoint(
+        &self,
+        endpoint: u32,
+    ) -> Result<Vec<narf_io::iommu::ReservedRange>, VirtioPciError> {
+        let probe_size = probe_size(self.negotiated, &self.config);
+        if probe_size == 0 {
+            return Ok(Vec::new());
+        }
+        let mut properties = alloc::vec![0u8; probe_size as usize];
+        let status = self.exchange(
+            |queue| queue.send_probe(endpoint),
+            |queue, slot| queue.take_probe(slot, &mut properties),
+        )?;
+        let unusable = VirtioPciError::UnexpectedResponse(u32::from(status));
+        if status != STATUS_OK {
+            return Err(unusable);
+        }
+        requests::reserved_ranges(&properties).ok_or(unusable)
+    }
+
+    /// Put a request on the queue with `send`, wait for the device, and get
+    /// its answer with `take`.
+    fn exchange(
+        &self,
+        mut send: impl FnMut(&mut RequestQueue) -> Option<usize>,
+        mut take: impl FnMut(&mut RequestQueue, usize) -> Option<u8>,
+    ) -> Result<u8, VirtioPciError> {
         let deadline = narf_time::Deadline::after_ms(1_000);
-        let slot = poll(|| self.requestq.lock().send(request), deadline)
+        let slot = poll(|| send(&mut self.requestq.lock()), deadline)
             .ok_or(VirtioPciError::CompletionTimeout)?;
         let off = u64::from(self.request_notify_off) * u64::from(self.notify_off_multiplier);
         // SAFETY: the notify window and the queue's offset in it came from the
         // device's capabilities.
         unsafe { self.notify.write16(off, 0) };
-        let status = poll(|| self.requestq.lock().take(slot), deadline);
+        let status = poll(|| take(&mut self.requestq.lock(), slot), deadline);
         if status.is_none() {
             self.requestq.lock().abandon(slot);
         }
@@ -699,6 +752,41 @@ impl narf_io::iommu::IommuHw for VirtioIommuBackend {
             .flatten()
             .unwrap_or(32)
     }
+    /// The device frees a domain with its last endpoint.
+    fn holds_mappings(&self) -> bool {
+        true
+    }
+    fn reserved_ranges(
+        &self,
+        bdf: narf_io::iommu::Bdf,
+    ) -> Result<Vec<narf_io::iommu::ReservedRange>, narf_io::IoError> {
+        with_controller(|c| c.probe_endpoint(u32::from(bdf.raw())))
+            .ok_or(narf_io::IoError::NotMapped)?
+            .map_err(|error| match error {
+                VirtioPciError::CompletionTimeout => narf_io::IoError::Timeout,
+                _ => narf_io::IoError::NotMapped,
+            })
+    }
+    /// The page that takes the interrupt messages of `bdf`, if they are
+    /// translated like its other writes (Linux `viommu_get_resv_regions`, which
+    /// adds a software-mapped window for an endpoint without one of its own).
+    /// It keeps its physical address, which the messages are sent to.
+    fn direct_mappings(&self, bdf: narf_io::iommu::Bdf) -> Vec<narf_io::iommu::DirectMapping> {
+        let Some(page) = msi_doorbell_page().filter(|_| msi_doorbell_works()) else {
+            return Vec::new();
+        };
+        let bypassed = self
+            .reserved_ranges(bdf)
+            .is_ok_and(|ranges| ranges.iter().any(|range| range.msi));
+        if bypassed {
+            return Vec::new();
+        }
+        alloc::vec![narf_io::iommu::DirectMapping {
+            start: page,
+            end: page + 0x1000,
+            perms: narf_io::iommu::IommuPerms::WRITE,
+        }]
+    }
     fn attach(
         &self,
         bdf: narf_io::iommu::Bdf,
@@ -741,6 +829,50 @@ impl narf_io::iommu::IommuHw for VirtioIommuBackend {
         len: u64,
         perms: narf_io::iommu::IommuPerms,
     ) -> Result<(), narf_io::IoError> {
+        status_ok(map_range(domain_id, iova, phys, len, perms))
+    }
+    fn map_range_again(
+        &self,
+        domain_id: u16,
+        iova: u64,
+        phys: u64,
+        len: u64,
+        perms: narf_io::iommu::IommuPerms,
+    ) -> Result<(), narf_io::IoError> {
+        match map_range(domain_id, iova, phys, len, perms) {
+            // There is a mapping in the range, and it can only be this one:
+            // the domain's addresses are given out once.
+            Ok(STATUS_INVAL) => Ok(()),
+            status => status_ok(status),
+        }
+    }
+    fn unmap_range(&self, domain_id: u16, iova: u64, len: u64) -> Result<(), narf_io::IoError> {
+        let status = with_controller(|c| {
+            c.unmap(
+                u32::from(domain_id),
+                iova,
+                iova.saturating_add(len).saturating_sub(1),
+            )
+        });
+        match status {
+            // The device freed the domain with its last endpoint, and the
+            // mapping with it.
+            Some(Ok(STATUS_NOENT)) => Ok(()),
+            Some(status) => status_ok(status),
+            None => Err(narf_io::IoError::NotMapped),
+        }
+    }
+}
+
+/// Send the MAP request of [`narf_io::iommu::IommuHw::map_range`].
+fn map_range(
+    domain_id: u16,
+    iova: u64,
+    phys: u64,
+    len: u64,
+    perms: narf_io::iommu::IommuPerms,
+) -> Result<u8, VirtioPciError> {
+    with_controller(|c| {
         let mut flags = 0;
         if perms.read() {
             flags |= VIRTIO_IOMMU_MAP_F_READ;
@@ -748,27 +880,40 @@ impl narf_io::iommu::IommuHw for VirtioIommuBackend {
         if perms.write() {
             flags |= VIRTIO_IOMMU_MAP_F_WRITE;
         }
-        with_controller(|c| {
-            status_ok(c.map(
-                u32::from(domain_id),
-                iova,
-                iova.saturating_add(len).saturating_sub(1),
-                phys,
-                flags,
-            ))
-        })
-        .unwrap_or(Err(narf_io::IoError::NotMapped))
-    }
-    fn unmap_range(&self, domain_id: u16, iova: u64, len: u64) -> Result<(), narf_io::IoError> {
-        with_controller(|c| {
-            status_ok(c.unmap(
-                u32::from(domain_id),
-                iova,
-                iova.saturating_add(len).saturating_sub(1),
-            ))
-        })
-        .unwrap_or(Err(narf_io::IoError::NotMapped))
-    }
+        if msi_doorbell_page() == Some(phys) && c.negotiated & (1u64 << VIRTIO_IOMMU_F_MMIO) != 0 {
+            flags |= VIRTIO_IOMMU_MAP_F_MMIO;
+        }
+        c.map(
+            u32::from(domain_id),
+            iova,
+            iova.saturating_add(len).saturating_sub(1),
+            phys,
+            flags,
+        )
+    })
+    .unwrap_or(Err(VirtioPciError::NoCommonCfg))
+}
+
+/// The physical page that a device writes its interrupt messages to, where
+/// they are ordinary writes: the doorbell of the GIC's ITS. On x86_64 they go
+/// to a window that no IOMMU translates.
+#[cfg(target_arch = "aarch64")]
+fn msi_doorbell_page() -> Option<u64> {
+    Some(narf_interrupts::aarch64::its::doorbell_pa() & !0xfff)
+}
+#[cfg(not(target_arch = "aarch64"))]
+fn msi_doorbell_page() -> Option<u64> {
+    None
+}
+
+/// Whether anything takes the messages at [`msi_doorbell_page`].
+#[cfg(target_arch = "aarch64")]
+fn msi_doorbell_works() -> bool {
+    narf_interrupts::aarch64::its::status().is_some()
+}
+#[cfg(not(target_arch = "aarch64"))]
+fn msi_doorbell_works() -> bool {
+    false
 }
 
 mod tests;

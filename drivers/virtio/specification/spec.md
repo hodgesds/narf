@@ -55,7 +55,12 @@ says whether a staging buffer that requests share is free to be written.
 `queue::keepable` puts the buffer's count in shared memory, since whoever uses
 the queue next frees it. virtio-gpu waits for a late request before it writes
 its request buffer again; virtio-iommu gives every request a slot of its own, so
-mappings of several devices are made at once and no lock is held for a wait.
+mappings of several devices are made at once and no lock is held for a wait,
+except the domain's while its first requester is attached (`io/` spec §4). The
+PROBE request, whose answer is as long as the device's configuration says, has a
+slot too. The backend asks for the properties of an endpoint before it is
+attached and reports the ranges the endpoint reserves (`F_PROBE`). On aarch64 an
+endpoint without an MSI range of its own gets the ITS doorbell page mapped 1:1.
 `with_controller` of pmem, video, vsock and iommu runs its closure with nothing
 locked. The IOMMU's event queue always has buffers, and a task in MEMORY_MGR
 prints the DMA faults the device reports there, at most ten in five seconds.
