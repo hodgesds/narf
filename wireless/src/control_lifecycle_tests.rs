@@ -326,7 +326,8 @@ fn new_attrs(parent: &Fixture, name: &str) -> Result<Vec<u8>, &'static str> {
             .ok_or("actual parent wiphy index")?
             .to_ne_bytes(),
     );
-    dispatch::attr(&mut attrs, 4, name.as_bytes());
+    // `NL80211_ATTR_IFNAME` is an `NLA_NUL_STRING`.
+    dispatch::attr(&mut attrs, 4, &[name.as_bytes(), &[0]].concat());
     dispatch::attr(&mut attrs, 5, &10u32.to_ne_bytes());
     Ok(attrs)
 }

@@ -151,6 +151,15 @@ fn carrier(name: &str, on: bool) {
     iface::set_link_metadata(name, on, on.then_some(1000), duplex);
 }
 
+/// A new link of 10 Gbit/s. The bond hears of the speed with the carrier: a
+/// link has to go down to change it.
+fn faster(name: &str) -> Result<(), &'static str> {
+    carrier(name, false);
+    poll(1)?;
+    iface::set_link_metadata(name, true, Some(10_000), Some(iface::LinkDuplex::Full));
+    poll(1)
+}
+
 /// `n` rounds of the MII monitor.
 fn poll(n: usize) -> Result<(), &'static str> {
     // Held so that no other owner makes the monitor put its round off.
@@ -1637,7 +1646,7 @@ fn smoke_bond_8023ad_two_aggregators() -> TestResult {
             return Err("a frame on an inactive port was taken");
         }
         // "stable" changes only when the aggregator loses its last port.
-        iface::set_link_metadata(S1, true, Some(10_000), Some(iface::LinkDuplex::Full));
+        faster(S1)?;
         ticks_with_partners(60, [A, B])?;
         if backup(S0) != Some(false) {
             return Err("stable left a good aggregator");
@@ -1668,7 +1677,7 @@ fn smoke_bond_8023ad_two_aggregators() -> TestResult {
         if backup(S0) != Some(false) {
             return Err("bandwidth: equal aggregators are not left as they are");
         }
-        iface::set_link_metadata(S1, true, Some(10_000), Some(iface::LinkDuplex::Full));
+        faster(S1)?;
         ticks_with_partners(60, [A, B])?;
         if (backup(S0), backup(S1)) != (Some(true), Some(false)) {
             return Err("bandwidth did not choose the faster aggregator");

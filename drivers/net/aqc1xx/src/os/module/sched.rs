@@ -142,6 +142,39 @@ pub mod narf_lib {
         }
     }
 
+    /// `narf_lib::tcb_arena`: a module has no arena, and what it boxes stays
+    /// with its own domain, so this box is on the module's heap.
+    pub mod tcb_arena {
+        use alloc::boxed::Box;
+
+        #[derive(Debug)]
+        pub struct TcbBox<T>(Box<T>);
+
+        #[allow(dead_code)]
+        impl<T> TcbBox<T> {
+            pub fn new(value: T) -> Self {
+                Self(Box::new(value))
+            }
+
+            pub fn into_inner(self) -> T {
+                *self.0
+            }
+        }
+
+        impl<T> core::ops::Deref for TcbBox<T> {
+            type Target = T;
+            fn deref(&self) -> &T {
+                &self.0
+            }
+        }
+
+        impl<T> core::ops::DerefMut for TcbBox<T> {
+            fn deref_mut(&mut self) -> &mut T {
+                &mut self.0
+            }
+        }
+    }
+
     pub mod sync {
         use core::cell::UnsafeCell;
         use core::mem::MaybeUninit;
