@@ -24,7 +24,7 @@
 use core::fmt;
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{tcb_arena_installed, TcbVec};
 
 /// Longest holder name a row keeps.
 const NAME_LEN: usize = 48;
@@ -147,30 +147,43 @@ static TABLE: Lock = IrqSafeSpinLock::new(Table::new());
 
 /// Run `edit` on the table with room for one more row. The room is made with
 /// the lock released, because growing allocates.
+///
+/// The first rows are older than the arena, and a buffer from before it lies
+/// in memory that only the frame may touch. The kernel's next own window
+/// moves the rows over, long before a driver asks.
 fn with_room<R>(table: &Lock, edit: impl FnOnce(&mut Table) -> R) -> Result<R, ReserveError> {
+    // One attempt: an arena that is out of pages is no reason to go on.
+    let mut may_move = tcb_arena_installed();
     loop {
         let wanted = {
             let mut held = table.lock();
             let capacity = held.rows.capacity();
-            if held.rows.len() < capacity {
+            let full = held.rows.len() == capacity;
+            if !full && (held.rows.is_arena_backed() || !may_move) {
                 return Ok(edit(&mut held));
             }
-            capacity.saturating_mul(2).max(64)
+            if full {
+                capacity.saturating_mul(2).max(64)
+            } else {
+                capacity
+            }
         };
-        let mut larger = TcbVec::new();
-        larger
+        may_move = false;
+        let mut other = TcbVec::new();
+        other
             .try_reserve_exact(wanted)
             .map_err(|()| ReserveError::NoMemory)?;
         {
             let mut held = table.lock();
+            let moves = other.is_arena_backed() && !held.rows.is_arena_backed();
             // Another CPU may have made the room first.
-            if held.rows.capacity() < wanted {
-                larger.append(&mut held.rows);
-                core::mem::swap(&mut held.rows, &mut larger);
+            if other.capacity() > held.rows.len() && (moves || held.rows.capacity() < wanted) {
+                other.append(&mut held.rows);
+                core::mem::swap(&mut held.rows, &mut other);
             }
         }
         // The old buffer goes back here, after the lock.
-        drop(larger);
+        drop(other);
     }
 }
 
