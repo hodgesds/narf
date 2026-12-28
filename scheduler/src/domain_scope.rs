@@ -510,13 +510,16 @@ impl Drop for StackfulDomainScope {
 #[derive(Debug)]
 #[must_use = "the nested domain crossing ends when the guard is dropped"]
 pub struct NestedDomainScope {
-    inner: NestedInner,
+    // Held only for its Drop: dropping the inner guard restores
+    // the displaced rights and byte. The underscore names state
+    // that; nothing reads the guard back.
+    _inner: NestedInner,
 }
 
 #[derive(Debug)]
 enum NestedInner {
-    Stackful(StackfulDomainScope),
-    Pinned(BuiltinDomainScope),
+    Stackful { _guard: StackfulDomainScope },
+    Pinned { _guard: BuiltinDomainScope },
 }
 
 impl NestedDomainScope {
@@ -526,11 +529,15 @@ impl NestedDomainScope {
     pub fn enter(domain: DomainId) -> Self {
         if crate::stackful::current_stackful_stack_top() != 0 {
             Self {
-                inner: NestedInner::Stackful(StackfulDomainScope::enter_nested(domain)),
+                _inner: NestedInner::Stackful {
+                    _guard: StackfulDomainScope::enter_nested(domain),
+                },
             }
         } else {
             Self {
-                inner: NestedInner::Pinned(BuiltinDomainScope::enter_crossing(domain)),
+                _inner: NestedInner::Pinned {
+                    _guard: BuiltinDomainScope::enter_crossing(domain),
+                },
             }
         }
     }
