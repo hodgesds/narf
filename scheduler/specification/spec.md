@@ -115,6 +115,13 @@ this task-owned state; hardware rights/fences remain architecture-owned.
 The current KernelTask and its slot share that domain state across preemption,
 migration and direct transfer. Executor/trap FRAME entry is separate.
 
+FRAME-closed pilot dispatch (`frame_close::dispatch_pilot`) runs one
+bounded work unit on a domain-keyed stack with a domain slab grant,
+copy-typed boundary values and enumerated ABI crossings; a contained
+enforcement fault quarantines the domain until reset. Backends that
+cannot express closure (PCID, MTE, inactive) refuse explicitly with
+`BackendCannotClose` and run the unit in the ordinary scope.
+
 `CallerAuthority::validate_caps` resolves the fixed cap array under one
 owner-local lock, with an empty-array fast path. `task_authority(TaskId)` and
 the existing lookup/install/transfer functions are cold management APIs over

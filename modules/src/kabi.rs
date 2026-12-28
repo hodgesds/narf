@@ -153,6 +153,8 @@ struct KabiCrossing {
 
 impl KabiCrossing {
     fn enter() -> Self {
+        // Enumerated ABI crossing (narf_lib::boundary::ABI_CROSSINGS).
+        narf_lib::boundary::record_abi_crossing(narf_lib::boundary::AbiCrossing::KabiCall);
         #[cfg(target_arch = "x86_64")]
         {
             use narf_arch::x86_64::pks;

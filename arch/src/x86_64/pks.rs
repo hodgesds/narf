@@ -221,11 +221,13 @@ pub const fn pkrs_for_irq(domain: u8) -> u64 {
 /// entry stub's first instruction can widen PKRS. The trap *stacks*
 /// cannot be read-only — the CPU pushes the frame — so they must be
 /// keyed to `domain` itself (per-domain trap stacks, swapped into
-/// the TSS on scope entry); the guarded IST/rsp0/hardirq stacks are
-/// TCB-keyed for the FRAME-open scopes and do not satisfy this.
-/// That swap, plus PKS-hardware verification, is why the
-/// `FrameCloseGate` still refuses: this encoding existing is a
-/// prerequisite, not a closure.
+/// the TSS on gated scope entry); the guarded IST/rsp0/hardirq
+/// stacks are TCB-keyed for the FRAME-open scopes and do not
+/// satisfy this. Gated entry performs that swap, and the pilot
+/// dispatch (`narf_scheduler::frame_close`) is the live caller
+/// that closes FRAME with this value; the verification fixture
+/// (`frame_close_verify`) exercises IRQ/NMI/deliberate-fault
+/// delivery under it.
 #[inline]
 pub const fn pkrs_for_frame_closed(domain: u8) -> u64 {
     // Deny all, allow `domain`, then set only WD (bit 2*15) for the
@@ -438,23 +440,24 @@ pub const fn pkrs_for_only(domain: u8) -> u64 {
 /// This is the mechanism, not a policy: callers must gate on
 /// `narf_lib::boundary::FrameCloseGate` (per-domain slab + stack,
 /// TCB tagging, trap-entry switch, fault containment, enumerated
-/// ABI crossings, boundary types). Entering this scope with a
-/// FRAME stack faults on the first push, and a trap taken inside
-/// it still needs domain-keyed trap stacks in the TSS (the CPU
-/// pushes the frame before the entry stub widens PKRS, and the
-/// TCB-keyed guarded stacks are read-only under this value), so
-/// until that swap exists and is verified on PKS hardware the
-/// gate refuses and no live caller enters here. The
-/// deliberate-fault fixture in the NVMe pilot shows the
-/// domain-only PKRS value going live and the recovery shape
-/// (restore PKRS from a register, never from the stack).
+/// ABI crossings, boundary types) through
+/// `BuiltinDomainScope::enter_gated`, which verifies the
+/// executing stack's key and the live trap-table tagging and
+/// swaps domain-keyed trap stacks into the TSS first. Entering
+/// this scope directly with a FRAME stack faults on the first
+/// push, and a trap taken inside it without that swap faults on
+/// the CPU's trap-frame push onto the read-only TCB stacks.
+/// The pilot dispatch enters here through that gate, with the
+/// built-in fault guard armed so a deliberate FRAME load inside
+/// is contained and quarantines the domain.
 ///
 /// # Safety
 /// CR4.PKS must be enabled and `domain` in 0..=15. The caller must
 /// not touch FRAME-keyed memory (including its own stack) between
-/// this call and the matching [`exit_domain`], and must keep
-/// interrupts masked for as long. Masking does not hold off an NMI or
-/// a machine check.
+/// this call and the matching [`exit_domain`], must run on a
+/// stack keyed to `domain`, and must have domain-keyed trap
+/// stacks installed in the TSS (or keep interrupts masked, which
+/// still does not hold off an NMI or a machine check).
 #[inline]
 pub unsafe fn enter_domain_only(domain: u8) -> SavedPkrs {
     debug_assert!(domain < 16);

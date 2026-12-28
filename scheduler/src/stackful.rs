@@ -1178,6 +1178,39 @@ where
     task.stack.len() - paint_from - untouched
 }
 
+/// Run `f` to completion on a fresh domain-keyed stack, on this
+/// CPU, before returning — the synchronous pilot-dispatch shape
+/// (`frame_close::dispatch_pilot`). The task reports FRAME (no
+/// scope is open yet); `f` enters its gated scope itself, which
+/// verifies the executing stack is keyed to the domain. The fresh
+/// context is seeded with transition rights (see `on_stack`) so
+/// the trampoline's first push survives the neutralising switch.
+/// Preemption is off for the task, as in [`run_on_kernel_stack`].
+pub fn run_on_domain_stack<F>(stack_bytes: usize, domain: narf_lib::id::DomainId, f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    let mut body = Some(f);
+    let mut task = KernelTask::with_stack_size_in_domain(
+        core::future::poll_fn(move |_| {
+            if let Some(f) = body.take() {
+                f();
+            }
+            Poll::Ready(())
+        }),
+        stack_bytes,
+        domain,
+    );
+    task.set_no_preempt(true);
+    let mut exec_ctx = KernelContext::default();
+    let waker = KernelTask::no_op_waker();
+    // SAFETY: the task and context are owned here and polled by no one else.
+    while unsafe { task.poll_to_yield(&mut exec_ctx, &waker) } != Poll::Ready(()) {
+        core::hint::spin_loop();
+    }
+    task.check_stack_canary();
+}
+
 /// The current stackful task's kernel stack as `(bottom, top)`, or `None`
 /// when this CPU is not running one (the executor's own stack, or before the
 /// first switch-in).

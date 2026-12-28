@@ -1437,6 +1437,8 @@ struct Tracked {
 impl Future for Tracked {
     type Output = ();
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        // Enumerated ABI crossing, per poll (see process_one).
+        narf_lib::boundary::record_abi_crossing(narf_lib::boundary::AbiCrossing::WorkqueueDispatch);
         let pool = self.pool;
         if self.asleep {
             pool.inner.lock().nr_running += 1;
@@ -1565,7 +1567,13 @@ async fn process_one(pool: &'static Pool, w: &'static WorkStruct) {
         WorkFn::Sync(f) => {
             // Built-in domain scoping (#4011 S4): FRAME is a no-op
             // scope, so undeclared work runs exactly as before.
+            // Enumerated ABI crossing: workqueue dispatch enters
+            // the declared domain and re-narrows on return.
+            narf_lib::boundary::record_abi_crossing(
+                narf_lib::boundary::AbiCrossing::WorkqueueDispatch,
+            );
             let _scope = crate::domain_scope::BuiltinDomainScope::enter(domain);
+            debug_assert_eq!(narf_arch::current_domain_byte(), domain.raw());
             f(r);
         }
         WorkFn::Async(f) => {

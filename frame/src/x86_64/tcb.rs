@@ -23,20 +23,31 @@
 //! * the IDT page and the BSP GDT/TSS pages are tagged key 15 on
 //!   every kernel alias ([`tag_bsp_trap_tables`], after the MMU
 //!   handoff), and each AP's GDT/TSS block is tagged at AP
-//!   bring-up ([`tag_ap_block`]).
+//!   bring-up ([`tag_ap_block`]);
+//! * the BSP GS block, the NMI GS table, the entry-prefix
+//!   statics trap/syscall/`kernel_switch` entry read before
+//!   widening rights (CR4 cache, FRAME PML4), the early page
+//!   tables and the PT registry are tagged the same way — an
+//!   untagged one faults in the entry prefix of the first trap
+//!   taken with FRAME closed, recursively;
+//! * only when every one of those ranges tagged successfully
+//!   are the domain trap-stack swap hooks installed and the
+//!   trap-table half of the FRAME-close gate recorded
+//!   live-verified (`narf_lib::boundary`); any failure, BSP or
+//!   AP, leaves/clears the verification so the gate fails
+//!   closed instead of trusting a prerequisite record.
 //!
-//! What it does not do: close FRAME. Every admitted scope still
-//! allows the TCB key read-write (domain scopes, trap scope, IRQ
-//! scope) or runs all-allow (FRAME context), so tagging changes
-//! no access today — it is the prerequisite that lets a future
-//! closed scope leave key 15 read-only for the tables while its
-//! trap stacks are domain-keyed. The per-CPU GS block is not
-//! tagged yet: it is a 64-byte allocation sharing a slab page
-//! with neighbours, and tagging that page would key them too;
-//! it needs a dedicated TCB page first. Co-located neighbours on
-//! the BSP table pages are tagged with the tables for the same
-//! reason in reverse — the pages are the unit PKS can name, and
-//! every scope that touches them allows the key today.
+//! Each AP GS block lives on a dedicated page allocated at
+//! bring-up and is tagged by [`tag_ap_block`] once that AP's
+//! APIC is live; if the dedicated page could not be allocated
+//! the block falls back to the heap and tagging clears the live
+//! verification instead of keying a shared slab page.
+//! Co-located neighbours on the tagged pages are keyed with
+//! them — the pages are the unit PKS can name, and every scope
+//! that touches them allows the key today; the closed scope
+//! leaves it read-only, which is exactly the trap-delivery
+//! shape (CPU reads tables, entry prefix reads statics, writes
+//! happen after widening).
 
 use core::fmt::Write;
 
@@ -77,9 +88,11 @@ pub fn alloc_trap_stack(
 }
 
 /// Tag one VA range's pages `FRAME_TCB` on every kernel alias,
-/// logging the outcome. Failure leaves the range FRAME-keyed and
-/// is reported, never silently claimed as tagged.
-fn tag_range(what: &str, va: u64, len: u64) {
+/// logging the outcome and returning whether it tagged. Failure
+/// leaves the range FRAME-keyed and is reported, never silently
+/// claimed as tagged — callers must not record live verification
+/// or install the trap-stack hooks on a partial tagging.
+fn tag_range(what: &str, va: u64, len: u64) -> bool {
     // SAFETY: the range names leaked trap-table pages that are
     // never freed or reused; every scope touching them allows
     // key 15 or runs all-allow (module header).
@@ -95,15 +108,22 @@ fn tag_range(what: &str, va: u64, len: u64) {
                 narf_console::Writer,
                 "  tcb: {what} tagged FRAME_TCB ({pages} page(s) newly keyed)"
             );
+            true
         }
         Err(e) => {
             let _ = writeln!(
                 narf_console::Writer,
                 "  tcb: {what} stays FRAME-keyed: {e:?}"
             );
+            false
         }
     }
 }
+
+/// Prerequisite-mask bits (see `narf_lib::boundary`) this module
+/// live-verifies: `frame_tcb_tagged` (2) and `trap_entry_switch`
+/// (3), in the narrow trap-table sense documented there.
+const LIVE_VERIFIED_BITS: u32 = (1 << 2) | (1 << 3);
 
 /// Tag the BSP's IDT and GDT/TSS pages `FRAME_TCB`. Called once
 /// after the MMU handoff and the guarded-stack moves, when the
@@ -120,21 +140,40 @@ pub fn tag_bsp_trap_tables() {
     if !frame_confinement_on() {
         return;
     }
+    let mut all_tagged = true;
     let (va, len) = super::idt::idt_range();
-    tag_range("IDT", va, len);
+    all_tagged &= tag_range("IDT", va, len);
     for (what, va, len) in super::gdt::bsp_table_ranges() {
-        tag_range(what, va, len);
+        all_tagged &= tag_range(what, va, len);
     }
     for (what, va, len) in super::percpu::tcb_ranges() {
-        tag_range(what, va, len);
+        all_tagged &= tag_range(what, va, len);
     }
+    // Entry-prefix statics: read before rights widen, so an
+    // untagged page here is a recursive fault in a closed scope.
+    for (what, va, len) in narf_arch::x86_64::cr::tcb_ranges() {
+        all_tagged &= tag_range(what, va, len);
+    }
+    let (what, va, len) = narf_arch::x86_64::pcid::tcb_range();
+    all_tagged &= tag_range(what, va, len);
     for (what, va, len) in narf_memory::tcb_static_ranges() {
-        tag_range(what, va, len);
+        all_tagged &= tag_range(what, va, len);
+    }
+    if !all_tagged {
+        // Fail closed: no swap hooks, no live verification, so
+        // gated entry downgrades instead of closing FRAME over
+        // an untagged trap table.
+        let _ = writeln!(
+            narf_console::Writer,
+            "  tcb: trap-table tagging incomplete; FRAME-close gate stays refused"
+        );
+        return;
     }
     narf_scheduler::domain_scope::set_trap_stack_hooks(
         swap_domain_trap_stacks,
         restore_domain_trap_stacks,
     );
+    narf_lib::boundary::record_frame_close_live_verified(LIVE_VERIFIED_BITS);
 }
 
 /// Protection key of the kernel stack containing `sp`, or -1 for an
@@ -153,7 +192,13 @@ pub fn tag_ap_block(va: u64, len: u64) {
     if !frame_confinement_on() {
         return;
     }
-    tag_range("AP GDT/TSS block", va, len);
+    if va == 0 || len == 0 || !tag_range("AP trap/GS block", va, len) {
+        // This CPU's trap tables stayed FRAME-keyed: a closed
+        // scope here could not take a trap. Clear the live
+        // verification globally rather than let the gate close
+        // FRAME on the strength of the BSP's tagging.
+        narf_lib::boundary::clear_frame_close_live_verified(LIVE_VERIFIED_BITS);
+    }
 }
 
 /// Per-(CPU,domain) domain-keyed trap stacks, leaked: a trap may be
@@ -224,6 +269,15 @@ fn domain_trap_tops(domain: u8) -> Option<[u64; 6]> {
             .ok()?;
             *top = stack.top() & !0xF;
             core::mem::forget(stack);
+            // Same verification the cached path applies: a top
+            // the registry does not key to this domain would
+            // fault on the CPU's trap-frame push in a closed
+            // scope, so refuse the swap instead.
+            if narf_memory::kstack::stack_domain(*top - 1)
+                != Some(narf_lib::id::DomainId::new(domain))
+            {
+                return None;
+            }
         }
         Some(tops)
     }
@@ -251,4 +305,273 @@ fn restore_domain_trap_stacks(saved: [u64; 6], swapped: [u64; 6]) {
         // SAFETY: same CPU pinned with kernel GS.
         unsafe { super::percpu::set_kernel_stack_top(saved[0]) };
     }
+}
+
+/// Opt-in FRAME-close verification (`frame_close_verify` cmdline):
+/// the instrument for the PKS-silicon run and the QEMU TCG fixture
+/// in CI. See `docs/FRAME_CLOSE_VERIFICATION.md`.
+pub fn frame_close_verify_requested() -> bool {
+    narf_boot::cmdline()
+        .split_whitespace()
+        .any(|t| t == "frame_close_verify" || t == "frame_close_verify=1")
+}
+
+#[cfg(feature = "kernel-test")]
+mod verify_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::id::DomainId;
+    use narf_scheduler::frame_close::{
+        dispatch_pilot, dispatch_pilot_hooked, pilot_gate, reset_quarantine, PilotOutcome,
+        PilotWork,
+    };
+
+    // Fixture grant layout (domain-keyed page): flags the IRQ/NMI
+    // handlers set, then the parameters the in-closed-scope hook
+    // reads (it may not touch FRAME statics).
+    const F_IRQ: usize = 0;
+    const F_NMI: usize = 8;
+    const F_VECTOR: usize = 16;
+    const F_CPU: usize = 24;
+    const F_APIC: usize = 32;
+    const F_X2APIC: usize = 40;
+    const F_LAPIC_BASE: usize = 48;
+
+    fn irq_handler(cookie: u64) -> narf_interrupts::IrqStatus {
+        // SAFETY: cookie is the fixture grant, live for the test;
+        // handler scope is FRAME+TCB+DRIVER_1.
+        unsafe {
+            core::ptr::write_volatile((cookie as *mut u8).add(F_IRQ).cast::<u64>(), 1);
+        }
+        narf_interrupts::IrqStatus::Handled
+    }
+
+    fn nmi_handler(cookie: u64) -> narf_interrupts::IrqStatus {
+        // SAFETY: as above; trap rights union includes DRIVER_1.
+        unsafe {
+            core::ptr::write_volatile((cookie as *mut u8).add(F_NMI).cast::<u64>(), 1);
+        }
+        narf_interrupts::IrqStatus::Handled
+    }
+
+    /// Runs inside the FRAME-closed scope: inject a fixed IPI
+    /// (IRQ) and a self-NMI, spin on the fixture-grant flags.
+    /// Touches only grant words and MSR/APIC registers via the
+    /// interrupts helpers' register paths... the IPI send itself
+    /// reads LAPIC statics, so it is issued through raw MSR/MMIO
+    /// by `send_fixed_ipi_cpu`; if that touched FRAME memory the
+    /// fault would be contained and the fixture would fail
+    /// loudly rather than pass silently.
+    fn inject_hook(grant: *mut u8, context: u64) {
+        let _ = grant;
+        // Parameters ride in the fixture grant (domain memory);
+        // its address arrives as the hook context, in a register,
+        // because reading a FRAME static here would fault closed.
+        let base = context;
+        if base == 0 {
+            return;
+        }
+        // SAFETY: base is the fixture grant (domain memory).
+        let read = |off: usize| unsafe {
+            core::ptr::read_volatile((base as *const u8).add(off).cast::<u64>())
+        };
+        let vector = read(F_VECTOR) as u32;
+        let _cpu = read(F_CPU);
+        let apic = read(F_APIC) as u32;
+        let x2apic = read(F_X2APIC) != 0;
+        let lapic_base = read(F_LAPIC_BASE);
+        // Raw ICR writes, registers/MMIO only: the helper paths
+        // read FRAME statics, which the closed scope denies.
+        let send = |icr_lo: u32| {
+            if x2apic {
+                // SAFETY: MSR 0x830 is the x2APIC ICR; x2apic was
+                // confirmed live before the dispatch.
+                unsafe {
+                    narf_arch::x86_64::msr::wrmsr(0x830, ((apic as u64) << 32) | u64::from(icr_lo));
+                }
+            } else {
+                // SAFETY: lapic_base is the mapped LAPIC window;
+                // HI (destination) before LO (trigger), with a
+                // delivery-status spin between sends.
+                unsafe {
+                    let hi = (lapic_base + 0x310) as *mut u32;
+                    let lo = (lapic_base + 0x300) as *mut u32;
+                    for _ in 0..100_000 {
+                        if core::ptr::read_volatile(lo) & (1 << 12) == 0 {
+                            break;
+                        }
+                        core::hint::spin_loop();
+                    }
+                    core::ptr::write_volatile(hi, (apic & 0xFF) << 24);
+                    core::ptr::write_volatile(lo, icr_lo);
+                }
+            }
+        };
+        send(vector); // fixed delivery, edge, physical destination
+        send(0x0000_4400); // NMI delivery, level assert
+                           // Bounded spin on grant flags (domain memory).
+        for _ in 0..200_000_000u64 {
+            if read(F_IRQ) != 0 && read(F_NMI) != 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    fn log_step(step: &str, result: &str) {
+        let _ = writeln!(
+            narf_console::Writer,
+            "frame-close-verify: step={step} result={result}"
+        );
+    }
+
+    /// IRQ + NMI delivery and deliberate-fault containment with
+    /// FRAME closed, plus the #MC IST slot asserted domain-keyed
+    /// under the swap. Skips where PKS is inactive (closure
+    /// refused there by design).
+    fn smoke_frame_close_trap_delivery() -> TestResult {
+        if !narf_arch::x86_64::pks::is_active() {
+            log_step("backend", "SKIP no-pks");
+            return TestResult::Skip("PKS not active; FRAME closure refused");
+        }
+        let domain = DomainId::DRIVER_1;
+        reset_quarantine(domain);
+
+        // #MC/NMI/#DF IST + rsp0 swap: every swapped top must be
+        // keyed to the domain, or the CPU's trap-frame push in a
+        // closed scope faults before the stub can widen.
+        let Some((saved, swapped)) = swap_domain_trap_stacks(domain.raw()) else {
+            return TestResult::Fail("trap-stack swap unavailable");
+        };
+        let mut tops_ok = true;
+        for top in swapped {
+            if narf_memory::kstack::stack_domain(top - 1) != Some(domain) {
+                tops_ok = false;
+            }
+        }
+        restore_domain_trap_stacks(saved, swapped);
+        if !tops_ok {
+            log_step("ist-swap", "FAIL");
+            return TestResult::Fail("swapped trap stack not domain-keyed");
+        }
+        log_step(
+            "ist-swap",
+            "PASS rsp0+ist1-5 domain-keyed (nmi/df/mc/vc/db)",
+        );
+
+        // Fixture grant + handlers.
+        let layout = core::alloc::Layout::from_size_align(4096, 4096).expect("layout");
+        let Some(fixture) = narf_memory::domain_heap::alloc(layout, domain) else {
+            return TestResult::Fail("no fixture grant");
+        };
+        let Ok(vector) = narf_interrupts::vector::alloc() else {
+            return TestResult::Fail("no vector for IRQ injection");
+        };
+        let cpu = narf_arch::x86_64::cpu::current_cpu() as usize;
+        // SAFETY: LAPIC is up before kernel tests run.
+        let apic = unsafe { narf_interrupts::x86_64::apic::apic_id() };
+        {
+            use narf_arch::DomainPrimitive;
+            // SAFETY: widen to FRAME+TCB+domain to write the
+            // domain grant from frame context; restored below.
+            let saved = unsafe { narf_arch::Domain::enter_irq_scope(domain.raw()) };
+            // SAFETY: fixture grant is live and exclusively ours.
+            unsafe {
+                core::ptr::write_bytes(fixture, 0, 4096);
+                let put = |off: usize, v: u64| {
+                    core::ptr::write_volatile(fixture.add(off).cast::<u64>(), v)
+                };
+                put(F_VECTOR, u64::from(vector));
+                put(F_CPU, cpu as u64);
+                put(F_APIC, u64::from(apic));
+                let (x2apic, lapic_base) = narf_interrupts::x86_64::apic::icr_params();
+                put(F_X2APIC, u64::from(x2apic));
+                put(F_LAPIC_BASE, lapic_base);
+            }
+            if let Some(saved) = saved {
+                // SAFETY: matching entry above.
+                unsafe { narf_arch::Domain::exit_domain(saved) };
+            }
+        }
+        narf_interrupts::install_handler_named_domain(
+            vector,
+            "frame-close-verify",
+            fixture as u64,
+            irq_handler,
+            domain.raw(),
+        );
+        let Some(nmi_id) = narf_interrupts::add_nmi_handler(nmi_handler, fixture as u64) else {
+            return TestResult::Fail("NMI handler chain full");
+        };
+
+        let work = PilotWork {
+            slot: 1,
+            status: 0,
+            seed: 7,
+            deliberate_fault: false,
+        };
+        let outcome = dispatch_pilot_hooked(
+            domain,
+            pilot_gate(true),
+            work,
+            Some(inject_hook),
+            fixture as u64,
+        );
+        narf_interrupts::remove_nmi_handler(nmi_id);
+        narf_interrupts::remove_handler(vector, "frame-close-verify", fixture as u64);
+        let (irq_seen, nmi_seen) = {
+            use narf_arch::DomainPrimitive;
+            // SAFETY: as above.
+            let saved = unsafe { narf_arch::Domain::enter_irq_scope(domain.raw()) };
+            // SAFETY: fixture grant live.
+            let seen = unsafe {
+                (
+                    core::ptr::read_volatile(fixture.add(F_IRQ).cast::<u64>()),
+                    core::ptr::read_volatile(fixture.add(F_NMI).cast::<u64>()),
+                )
+            };
+            if let Some(saved) = saved {
+                // SAFETY: matching entry above.
+                unsafe { narf_arch::Domain::exit_domain(saved) };
+            }
+            seen
+        };
+        // SAFETY: matched allocation; handlers removed.
+        unsafe { narf_memory::domain_heap::free(fixture, layout) };
+        let _ = narf_interrupts::vector::free(vector);
+
+        match outcome {
+            PilotOutcome::Completed {
+                decision: narf_lib::boundary::FrameCloseDecision::Close,
+                ..
+            } => {}
+            _ => {
+                log_step("irq-nmi-closed", "FAIL dispatch-not-closed");
+                return TestResult::Fail("hooked dispatch did not close FRAME");
+            }
+        }
+        if irq_seen == 0 || nmi_seen == 0 {
+            log_step("irq-nmi-closed", "FAIL not-delivered");
+            return TestResult::Fail("IRQ/NMI not delivered in closed scope");
+        }
+        log_step("irq-nmi-closed", "PASS");
+
+        // Deliberate fault in the closed scope: contained.
+        let fault_work = PilotWork {
+            deliberate_fault: true,
+            ..work
+        };
+        if !matches!(
+            dispatch_pilot(domain, pilot_gate(true), fault_work),
+            PilotOutcome::ContainedFault { .. }
+        ) {
+            log_step("deliberate-fault", "FAIL");
+            return TestResult::Fail("deliberate fault not contained");
+        }
+        log_step("deliberate-fault", "PASS contained+quarantined");
+        reset_quarantine(domain);
+        log_step("verdict", "PASS");
+        TestResult::Pass
+    }
+    kernel_test_in!("frame/frame-close", smoke_frame_close_trap_delivery);
 }

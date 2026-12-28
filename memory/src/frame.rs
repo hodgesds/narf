@@ -446,6 +446,19 @@ impl Drop for ZoneGuard {
     }
 }
 
+/// Try-lock form of [`lock_zone`]: `None` on contention, never spins.
+#[inline]
+fn try_lock_zone(node: usize, zone: buddy::Zone) -> Option<ZoneGuard> {
+    let zone = ZONES[node][zone.index()].try_lock()?;
+    Some(ZoneGuard {
+        #[cfg(feature = "kernel-test")]
+        entry: zone.op_stats(),
+        #[cfg(feature = "kernel-test")]
+        node,
+        zone,
+    })
+}
+
 /// Take (`node`, `zone`)'s zone lock for an allocation or free.
 #[inline]
 fn lock_zone(node: usize, zone: buddy::Zone) -> ZoneGuard {
@@ -4185,6 +4198,68 @@ fn buddy_alloc_frame_anywhere() -> Result<PhysFrame, FrameAllocError> {
 pub fn alloc_pages_on(node: usize, order: u8) -> Result<PhysFrame, FrameAllocError> {
     // Default higher-order allocations to the kernel/UNMOVABLE class.
     alloc_pages_on_ctx(node, order, AllocContext::Kernel)
+}
+
+/// GFP_ATOMIC page allocation: try-lock the preferred node's zone
+/// (then fallback nodes), draw the atomic reserve headroom, never
+/// reclaim/compact/drain/spin. `None` on contention or exhaustion.
+/// This is the DMA-reachable atomic building block; coherent-pool
+/// refills that must not block should preallocate in sleepable
+/// context and draw this only as a bounded fallback.
+pub fn try_alloc_pages_atomic(order: u8) -> Option<PhysFrame> {
+    try_alloc_pages_atomic_zoned(default_zone(), order)
+}
+
+/// [`try_alloc_pages_atomic`] from an explicit zone (e.g. Dma32 for a
+/// masked DMA request).
+pub fn try_alloc_pages_atomic_zoned(zone: buddy::Zone, order: u8) -> Option<PhysFrame> {
+    if order > MAX_ORDER || !ALLOC.initialised.load(Ordering::Acquire) {
+        return None;
+    }
+    let zone = effective_zone(zone);
+    let preferred = current_cpu_node().min(MAX_NUMA_NODES - 1);
+    let numa_aware = ALLOC.numa_aware.load(Ordering::Acquire);
+    let ceil = buddy::early_ceiling_frame();
+    let mt = buddy::MigrateType::Unmovable;
+    let mut nodes = [0usize; MAX_NUMA_NODES];
+    let n = if numa_aware {
+        fallback_order(preferred, &mut nodes)
+    } else {
+        nodes[0] = 0;
+        1
+    };
+    for &node in &nodes[..n] {
+        let Some(mut buddy_zone) = try_lock_zone(node, zone) else {
+            continue;
+        };
+        let hit = if ceil == u64::MAX {
+            buddy_zone.alloc_mt(order, mt)
+        } else {
+            buddy_zone.alloc_below_mt(order, ceil, mt)
+        };
+        if let Some(no) = hit {
+            drop(buddy_zone);
+            account_allocated_frames(node, 1usize << order);
+            account_numa_allocation(preferred, node, 1u64 << order);
+            return Some(buddy::frame_from_no(no));
+        }
+    }
+    crate::reclaim::request_reclaim(preferred, 1usize << order);
+    None
+}
+
+/// GFP-flag page allocation: atomic flags (or an atomic context)
+/// take [`try_alloc_pages_atomic`]; otherwise the sleepable ladder
+/// under the ambient scope the flags install.
+pub fn alloc_pages_gfp(
+    order: u8,
+    flags: crate::context::Gfp,
+) -> Result<PhysFrame, FrameAllocError> {
+    if flags.is_atomic() || crate::context::is_atomic_context() {
+        return try_alloc_pages_atomic(order).ok_or(FrameAllocError::Exhausted);
+    }
+    let _scope = crate::context::MemallocScope::enter(flags);
+    alloc_pages(order)
 }
 
 /// Allocate a contiguous `1 << order` block from the default (`Normal`

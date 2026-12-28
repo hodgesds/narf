@@ -50,6 +50,33 @@ pub static NARF_X86_PER_CPU_CR4: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new
 #[unsafe(no_mangle)]
 pub static NARF_X86_PER_CPU_CR4_LEN: u64 = MAX_CPUS as u64;
 
+/// Ranges of the CR4-cache statics above, for `FRAME_TCB` tagging
+/// (frame/ `tcb`): trap, syscall and `kernel_switch` entry read
+/// them *before* widening/neutralising rights, so a FRAME-closed
+/// scope (key 0 denied, TCB read-only) must be able to read them
+/// or the first trap in the scope faults in the entry prefix,
+/// recursively. Writes (`write_cr4`) run in FRAME/ordinary scope
+/// rights, which leave the TCB key read-write.
+pub fn tcb_ranges() -> [(&'static str, u64, u64); 3] {
+    [
+        (
+            "cached CR4",
+            core::ptr::addr_of!(NARF_X86_CACHED_CR4) as u64,
+            core::mem::size_of_val(&NARF_X86_CACHED_CR4) as u64,
+        ),
+        (
+            "per-CPU CR4 cache",
+            core::ptr::addr_of!(NARF_X86_PER_CPU_CR4) as u64,
+            core::mem::size_of_val(&NARF_X86_PER_CPU_CR4) as u64,
+        ),
+        (
+            "per-CPU CR4 len",
+            core::ptr::addr_of!(NARF_X86_PER_CPU_CR4_LEN) as u64,
+            core::mem::size_of_val(&NARF_X86_PER_CPU_CR4_LEN) as u64,
+        ),
+    ]
+}
+
 /// Last CR4 value written through [`write_cr4`] on the executing CPU.
 ///
 /// All post-bootstrap CR4 mutations are required to use `write_cr4`, so this

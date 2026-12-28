@@ -27,12 +27,18 @@
 //! This module is types and policy only. It does not switch hardware
 //! rights: that is `DomainPrimitive::enter_domain` (FRAME + domain)
 //! and `enter_domain_only` (domain only, FRAME closed), gated by
-//! [`FrameCloseGate`]. Closing FRAME inside a domain today would
-//! fault on the first stack push: built-in stacks, globals and the
-//! ordinary heap are all key 0 / untagged. The gate therefore
-//! refuses until every prerequisite in [`FrameClosePrerequisites`]
-//! is actually true, and the refusal names what is missing. A flag
-//! alone never closes FRAME.
+//! [`FrameCloseGate`]. The pilot dispatch
+//! (`narf_scheduler::frame_close`) closes FRAME for one bounded
+//! work unit at a time: it runs on a domain-keyed stack, touches a
+//! domain-keyed slab grant and copy-typed values, crosses back only
+//! through the enumerated [`AbiCrossing`] set, and a deliberate
+//! enforcement fault inside it is contained and quarantines the
+//! pilot instead of panicking. A flag alone never closes FRAME,
+//! and neither does a prerequisite record alone: the trap-table
+//! half must also be live-verified
+//! ([`frame_close_live_missing_mask`]), and backends that cannot
+//! express closure refuse explicitly
+//! ([`FrameCloseDecision::BackendCannotClose`]).
 
 use crate::id::DomainId;
 
@@ -408,36 +414,55 @@ pub struct FrameClosePrerequisites {
     /// the executing stack's key); a given domain sets this only
     /// when its dispatch actually runs on such a stack.
     pub domain_stack: bool,
-    /// TCB pages tagged `FRAME_TCB` (key 15) with the direct-map
-    /// alias audit done, so "FRAME closed" denies something real
-    /// instead of only denying key 0 while aliases stay open. The
-    /// IDT, BSP/AP GDT+TSS blocks and guarded trap stacks are
-    /// tagged on every alias when frame confinement is on; the
-    /// per-CPU GS block, page tables, capability tables and
-    /// registries are not, so this stays false until they are.
+    /// Every structure the CPU or the entry prefix touches with
+    /// the interrupted (closed) rights is tagged `FRAME_TCB`
+    /// (key 15) on every alias: IDT, BSP/AP GDT+TSS blocks,
+    /// guarded trap stacks, BSP and AP GS blocks (the AP block is
+    /// a dedicated page, tagged at bring-up), entry-prefix
+    /// statics (CR4 cache, FRAME PML4, NMI GS table), early page
+    /// tables and the PT registry. That set is live-verified
+    /// ([`frame_close_live_missing_mask`]); any tagging failure
+    /// clears the verification and the gate refuses. Structures
+    /// the closed work unit never touches (capability tables,
+    /// subsystem registries) stay FRAME-keyed and are therefore
+    /// *denied* in the closed scope — tagging them `FRAME_TCB`
+    /// would make them read-only-readable to the domain, which is
+    /// the opposite of closure. Crossings that need them widen
+    /// first (see [`AbiCrossing`]).
     pub frame_tcb_tagged: bool,
     /// A trap survives a FRAME-closed scope: trap entry saves domain
     /// rights and switches to FRAME+TCB (plus the interrupted
     /// keys) before Rust runs, IRQ handlers run in their declared
-    /// domain scope, and the closed rights leave the TCB key
+    /// domain scope, the closed rights leave the TCB key
     /// read-only so the CPU can read the IDT/GDT/TSS with the
-    /// interrupted rights. What remains: the CPU pushes the trap
-    /// frame before the stub widens rights, so the TSS IST/rsp0
-    /// stacks must be domain-keyed for the scope (swapped in on
-    /// entry), and the whole path must be verified on PKS
-    /// hardware. Until then an interrupt or fault in a closed
-    /// scope can still triple fault, and this stays false.
+    /// interrupted rights, and gated entry swaps domain-keyed
+    /// IST/rsp0 trap stacks into the TSS before narrowing (the CPU
+    /// pushes the trap frame before the stub widens rights).
+    /// The delivery paths are exercised by the verification
+    /// fixture (`frame_close_verify`, see
+    /// `docs/FRAME_CLOSE_VERIFICATION.md`): a fixed IPI (IRQ), a
+    /// self-NMI and a deliberate enforcement fault taken with
+    /// FRAME closed, plus the #MC IST slot asserted domain-keyed
+    /// while closed (#MC itself is not injectable on demand; its
+    /// entry is the same paranoid/IST path as NMI). The fixture
+    /// runs under QEMU TCG in CI and is the opt-in instrument for
+    /// the PKS-silicon run.
     pub trap_entry_switch: bool,
     /// A domain fault quarantines the domain instead of panicking
-    /// the kernel, for built-in drivers (module containment exists
-    /// on x86_64; built-in has no trampoline or quarantine owner).
+    /// the kernel, for built-in code: the pilot dispatch arms the
+    /// built-in fault guard before narrowing, a `PF_PK` fault
+    /// inside resumes at the trampoline (which widens rights
+    /// before any FRAME memory is touched), and the dispatch
+    /// layer quarantines the domain and refuses later dispatches
+    /// until reset.
     pub builtin_fault_containment: bool,
-    /// Every frame entry from the domain (KABI call, callback
-    /// return, workqueue dispatch) is a deliberate crossing that
-    /// widens and re-narrows; no path runs frame code with domain
-    /// rights still set. `kernel_abi!` exports cross through the
-    /// widening guard in `modules::kabi`; callback returns and
-    /// workqueue dispatch are not enumerated yet.
+    /// Every frame entry from the domain is one of the enumerated
+    /// [`AbiCrossing`] set, each with a stated widening policy
+    /// enforced at its dispatch site (KABI guard, workqueue
+    /// per-poll scope, IRQ handler scope, trap/syscall entry,
+    /// callback return and completion crossings in the pilot
+    /// dispatch). No path runs frame code with closed rights
+    /// still set.
     pub abi_crossings_enumerated: bool,
     /// Data crossings use copy/grant/shared-ro types (slice 3) for
     /// this domain, so nothing needs a raw frame pointer.
@@ -445,8 +470,7 @@ pub struct FrameClosePrerequisites {
 }
 
 impl FrameClosePrerequisites {
-    /// Nothing in place: the honest state for built-in drivers
-    /// today.
+    /// Nothing in place.
     pub const NONE: Self = Self {
         per_domain_slab: false,
         domain_stack: false,
@@ -455,6 +479,20 @@ impl FrameClosePrerequisites {
         builtin_fault_containment: false,
         abi_crossings_enumerated: false,
         boundary_types_applied: false,
+    };
+
+    /// Every prerequisite met: the pilot dispatch record. Only a
+    /// dispatch that actually runs the shape each field names
+    /// (domain stack + slab grant, enumerated crossings, boundary
+    /// types, contained faults) may claim it.
+    pub const ALL: Self = Self {
+        per_domain_slab: true,
+        domain_stack: true,
+        frame_tcb_tagged: true,
+        trap_entry_switch: true,
+        builtin_fault_containment: true,
+        abi_crossings_enumerated: true,
+        boundary_types_applied: true,
     };
 
     /// Bitmask of missing prerequisites, in field order. Stable for
@@ -522,6 +560,46 @@ pub enum FrameCloseDecision {
     /// closure (PCID shared FRAME slots, MTE untagged FRAME, or no
     /// backend active). Ordinary scope; never claim closure.
     BackendCannotClose,
+}
+
+/// Live-verified half of the FRAME-close prerequisites, as a
+/// [`FrameClosePrerequisites::missing_mask`]-shaped bitmask.
+///
+/// The prerequisite record is caller-asserted; for the two bits
+/// the kernel can check itself it must not be trusted alone.
+/// Frame records bit 2 (`frame_tcb_tagged`) and bit 3
+/// (`trap_entry_switch`) here only after every trap-table range
+/// actually tagged `FRAME_TCB` on every alias *and* the
+/// domain trap-stack swap hooks are installed; any tagging
+/// failure (BSP or a later AP, including an AP GS block that
+/// could not be placed on a dedicated tagged page) clears them
+/// again. Verified here means exactly that trap-entry set; the
+/// other five prerequisites are the dispatch's own record, and
+/// PKS hardware behaviour is the verification fixture's verdict,
+/// not this bit's. `BuiltinDomainScope::enter_gated` refuses a
+/// `Close` verdict while [`frame_close_live_missing_mask`] is
+/// non-zero, so a false record cannot close FRAME on an
+/// untagged IDT/GDT/TSS.
+static FRAME_CLOSE_LIVE_VERIFIED: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+/// Record live-verified prerequisite bits (frame boot / AP
+/// bring-up only; see [`FRAME_CLOSE_LIVE_VERIFIED`]).
+pub fn record_frame_close_live_verified(mask: u32) {
+    FRAME_CLOSE_LIVE_VERIFIED.fetch_or(mask, core::sync::atomic::Ordering::AcqRel);
+}
+
+/// Clear live-verified prerequisite bits after a tagging failure:
+/// the gate must fail closed again, not keep a stale verification.
+pub fn clear_frame_close_live_verified(mask: u32) {
+    FRAME_CLOSE_LIVE_VERIFIED.fetch_and(!mask, core::sync::atomic::Ordering::AcqRel);
+}
+
+/// Bits 2 and 3 of the prerequisite mask that are not
+/// live-verified. Zero only once frame has recorded both.
+pub fn frame_close_live_missing_mask() -> u32 {
+    const LIVE_BITS: u32 = (1 << 2) | (1 << 3);
+    LIVE_BITS & !FRAME_CLOSE_LIVE_VERIFIED.load(core::sync::atomic::Ordering::Acquire)
 }
 
 impl FrameCloseGate {
@@ -700,6 +778,281 @@ pub struct NicPoolSlot {
     /// Pool generation the slot was checked out under.
     pub generation: u64,
 }
+
+/// Rights a crossing installs while frame-side code runs, before
+/// re-narrowing to the interrupted/declared scope on return.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CrossingRights {
+    /// FRAME + TCB + the crossing domain (KABI export body, IRQ
+    /// handler declared in the domain, callback return, pilot
+    /// completion): frame code runs, the domain's own stack/slab
+    /// stay reachable, every other domain stays denied.
+    FrameTcbDomain,
+    /// FRAME + TCB only (trap prologue before handler dispatch,
+    /// syscall entry, `kernel_switch`): neutral frame context, no
+    /// domain reachable until a declared scope is entered.
+    NeutralFrame,
+    /// FRAME + TCB + every key the interrupted context could
+    /// already access (trap entry proper): the handler prologue
+    /// is never narrower than the context it interrupted, and
+    /// keys that context was denied stay denied.
+    TrapUnion,
+    /// The declared domain scope itself (workqueue dispatch,
+    /// pilot work unit): domain code, FRAME open for ordinary
+    /// built-in work and closed only through the gated entry.
+    DeclaredDomain,
+}
+
+/// The enumerated ABI crossings between a domain and the frame.
+/// This is the complete set a FRAME-closed dispatch may use; a
+/// frame entry that is not one of these does not run with closed
+/// rights set, because the only ways out of a closed scope are
+/// the dispatch return, a trap, and these guards. Each variant's
+/// enforcement site is named in [`ABI_CROSSINGS`]; every site
+/// records the crossing ([`record_abi_crossing`]) so the set is
+/// auditable at runtime, not just in prose.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AbiCrossing {
+    /// Module/built-in call into a `kernel_abi!` export.
+    KabiCall,
+    /// Frame code invoking a callback the domain registered, and
+    /// the callback's return into frame code.
+    CallbackReturn,
+    /// Workqueue worker dispatching declared-domain work.
+    WorkqueueDispatch,
+    /// IRQ handler dispatch in its declared domain.
+    IrqHandler,
+    /// Trap entry (IRQ/NMI/#MC/#DB/fault) widening before Rust.
+    TrapEntry,
+    /// Syscall entry neutralising to FRAME+TCB.
+    SyscallEntry,
+    /// Context switch neutralising to FRAME+TCB.
+    KernelSwitch,
+    /// Pilot dispatch entering the gated (possibly closed) scope.
+    PilotDispatch,
+    /// Pilot completion returning a copy-typed result to frame.
+    PilotCompletion,
+    /// Contained-fault recovery widening before quarantine.
+    FaultRecovery,
+}
+
+impl AbiCrossing {
+    /// Stable index for the counter table, in declaration order.
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+    /// Rights installed for the frame-side half of this crossing.
+    pub const fn rights(self) -> CrossingRights {
+        match self {
+            AbiCrossing::KabiCall
+            | AbiCrossing::CallbackReturn
+            | AbiCrossing::IrqHandler
+            | AbiCrossing::PilotCompletion
+            | AbiCrossing::FaultRecovery => CrossingRights::FrameTcbDomain,
+            AbiCrossing::SyscallEntry | AbiCrossing::KernelSwitch => CrossingRights::NeutralFrame,
+            AbiCrossing::TrapEntry => CrossingRights::TrapUnion,
+            AbiCrossing::WorkqueueDispatch | AbiCrossing::PilotDispatch => {
+                CrossingRights::DeclaredDomain
+            }
+        }
+    }
+}
+
+/// One enumerated crossing: what it is, where it is enforced, and
+/// the rights policy the enforcement installs.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AbiCrossingPolicy {
+    /// The crossing.
+    pub crossing: AbiCrossing,
+    /// Enforcement site (the guard/dispatch that widens and
+    /// re-narrows; a crossing with no site does not exist).
+    pub enforced_at: &'static str,
+    /// True when the crossing may be taken from a FRAME-closed
+    /// scope. All enumerated crossings may: that is what makes
+    /// the set complete for the pilot.
+    pub from_closed_scope: bool,
+}
+
+/// The complete enumerated crossing set for FRAME-closed dispatch.
+pub const ABI_CROSSINGS: &[AbiCrossingPolicy] = &[
+    AbiCrossingPolicy {
+        crossing: AbiCrossing::KabiCall,
+        enforced_at: "modules::kabi::KabiCrossing (widen on entry, re-narrow on drop)",
+        from_closed_scope: true,
+    },
+    AbiCrossingPolicy {
+        crossing: AbiCrossing::CallbackReturn,
+        enforced_at: "scheduler::frame_close::cross_callback_return",
+        from_closed_scope: true,
+    },
+    AbiCrossingPolicy {
+        crossing: AbiCrossing::WorkqueueDispatch,
+        enforced_at: "scheduler::workqueue process_one/Tracked per-poll BuiltinDomainScope",
+        from_closed_scope: true,
+    },
+    AbiCrossingPolicy {
+        crossing: AbiCrossing::IrqHandler,
+        enforced_at: "interrupts::dispatch with_irq_scope (declared handler domain)",
+        from_closed_scope: true,
+    },
+    AbiCrossingPolicy {
+        crossing: AbiCrossing::TrapEntry,
+        enforced_at: "frame trap_entry.S common_trap/paranoid_trap PKRS union widen",
+        from_closed_scope: true,
+    },
+    AbiCrossingPolicy {
+        crossing: AbiCrossing::SyscallEntry,
+        enforced_at: "frame syscall entry neutral FRAME+TCB",
+        from_closed_scope: true,
+    },
+    AbiCrossingPolicy {
+        crossing: AbiCrossing::KernelSwitch,
+        enforced_at: "arch kernel_switch neutral FRAME+TCB save/restore",
+        from_closed_scope: true,
+    },
+    AbiCrossingPolicy {
+        crossing: AbiCrossing::PilotDispatch,
+        enforced_at: "scheduler::frame_close::dispatch_pilot (enter_gated)",
+        from_closed_scope: true,
+    },
+    AbiCrossingPolicy {
+        crossing: AbiCrossing::PilotCompletion,
+        enforced_at: "scheduler::frame_close::dispatch_pilot completion copy-out",
+        from_closed_scope: true,
+    },
+    AbiCrossingPolicy {
+        crossing: AbiCrossing::FaultRecovery,
+        enforced_at: "arch domain_fault builtin trampoline widen + quarantine",
+        from_closed_scope: true,
+    },
+];
+
+static ABI_CROSSING_COUNTS: [core::sync::atomic::AtomicU64; 10] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 10];
+
+/// Record one taken crossing. Called by every enforcement site;
+/// the counters are the runtime audit that the enumerated set is
+/// the set actually taken.
+pub fn record_abi_crossing(crossing: AbiCrossing) {
+    ABI_CROSSING_COUNTS[crossing.index()].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Crossings of this kind taken since boot.
+pub fn abi_crossing_count(crossing: AbiCrossing) -> u64 {
+    ABI_CROSSING_COUNTS[crossing.index()].load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Which hardware backend would express FRAME closure, and the
+/// enforced refusal when it cannot. PCID clones share the FRAME
+/// slots into every domain clone, so there is no rights value
+/// that denies FRAME while keeping the domain; MTE has no per-key
+/// rights register and FRAME is the untagged domain, so a rights
+/// flip cannot deny it either. Both refuse explicitly — the
+/// dispatch runs in the ordinary FRAME+domain scope and reports
+/// [`FrameCloseDecision::BackendCannotClose`], never a silent
+/// FRAME-open scope claiming closure.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ClosureBackend {
+    /// PKS live: closure is a PKRS value (`pkrs_for_frame_closed`).
+    Pks,
+    /// PCID fallback (no PKS silicon): closure refused.
+    Pcid,
+    /// MTE (aarch64): closure refused.
+    Mte,
+    /// No backend active: closure refused.
+    Inactive,
+}
+
+impl ClosureBackend {
+    /// True only for the backend that can express closure.
+    pub const fn can_close(self) -> bool {
+        matches!(self, ClosureBackend::Pks)
+    }
+    /// Apply the backend to a gate verdict: a `Close` the backend
+    /// cannot express becomes the explicit refusal; every other
+    /// verdict passes through unchanged.
+    pub const fn apply(self, decision: FrameCloseDecision) -> FrameCloseDecision {
+        match decision {
+            FrameCloseDecision::Close if !self.can_close() => {
+                FrameCloseDecision::BackendCannotClose
+            }
+            other => other,
+        }
+    }
+}
+
+// ── Boundary types beyond the NVMe pilot ─────────────────────
+//
+// One classified crossing type per audited family in
+// `CHATTY_CROSSINGS`, so `boundary_types_applied` is not an
+// NVMe-only claim. The shapes mirror the census: descriptors and
+// control structs cross by copy, buffers and rings by grant,
+// published config shared-ro, submission internals forbidden.
+
+macro_rules! copy_boundary_type {
+    ($(#[$meta:meta])* $name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        pub struct $name {
+            $(pub $field: $ty,)*
+        }
+        impl BoundaryType for $name {
+            const DISCIPLINE: TransferDiscipline = TransferDiscipline::Copy;
+        }
+        impl CopyBoundary for $name {}
+    };
+}
+
+copy_boundary_type! {
+    /// NIC TX/RX descriptor as copied into/out of the pool grant.
+    NetDescriptor { slot: u32, len: u32, flags: u32, generation: u64 }
+}
+copy_boundary_type! {
+    /// Wifi firmware command header (payload is a grant).
+    WifiCommand { cmd: u32, len: u32, cookie: u64 }
+}
+copy_boundary_type! {
+    /// Input/HID interrupt report.
+    InputReport { report_id: u8, len: u8, buttons: u16, x: i32, y: i32 }
+}
+copy_boundary_type! {
+    /// Sound period position/completion update.
+    SoundPeriod { period: u32, frames: u32, timestamp_ns: u64 }
+}
+copy_boundary_type! {
+    /// Block request header (data side is a grant).
+    BlockRequest { op: u32, lba: u64, sectors: u32, tag: u32 }
+}
+copy_boundary_type! {
+    /// USB transfer descriptor (buffer is a grant).
+    UsbTransfer { endpoint: u8, len: u32, cookie: u64 }
+}
+
+/// GPU command submission state: forbidden to cross as-is. The
+/// classification records the refusal; a GPU domain closes FRAME
+/// only behind a submission design that replaces this crossing,
+/// not by copying BO pointers across.
+#[derive(Debug)]
+pub struct GpuSubmissionState;
+impl BoundaryType for GpuSubmissionState {
+    const DISCIPLINE: TransferDiscipline = TransferDiscipline::Forbidden;
+}
+
+/// Published per-device configuration shared read-only with the
+/// owning domain (the NVMe `NvmeSharedConfig` shape, generalised).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SharedDeviceConfig {
+    /// Domain that owns the device.
+    pub domain: DomainId,
+    /// Config generation; a republish bumps it.
+    pub generation: u64,
+    /// Queue depth granted to the domain.
+    pub queue_depth: u32,
+}
+impl BoundaryType for SharedDeviceConfig {
+    const DISCIPLINE: TransferDiscipline = TransferDiscipline::SharedRo;
+}
+impl SharedRoBoundary for SharedDeviceConfig {}
 
 /// One row of the chatty-interface crossing census (#4165 slice 0).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -949,6 +1302,25 @@ mod tests {
     }
 
     #[test]
+    fn frame_close_live_verification_fails_closed() {
+        // Whatever boot recorded, clearing both live bits must
+        // report both missing, recording must clear the report,
+        // and a later failure must re-arm the refusal. Restore
+        // the prior state so the test leaves no trace.
+        let prior = frame_close_live_missing_mask();
+        clear_frame_close_live_verified((1 << 2) | (1 << 3));
+        assert_eq!(frame_close_live_missing_mask(), (1 << 2) | (1 << 3));
+        record_frame_close_live_verified(1 << 2);
+        assert_eq!(frame_close_live_missing_mask(), 1 << 3);
+        record_frame_close_live_verified(1 << 3);
+        assert_eq!(frame_close_live_missing_mask(), 0);
+        clear_frame_close_live_verified((1 << 2) | (1 << 3));
+        assert_eq!(frame_close_live_missing_mask(), (1 << 2) | (1 << 3));
+        record_frame_close_live_verified(((1 << 2) | (1 << 3)) & !prior);
+        assert_eq!(frame_close_live_missing_mask(), prior);
+    }
+
+    #[test]
     fn nic_pool_is_dedicated_and_generation_fenced() {
         let pool = NicGrantPool::new(DomainId::DRIVER_0, 3, 512, 512, 2048).expect("pool");
         assert_eq!(pool.total_bytes(), 1024 * 2048);
@@ -1058,6 +1430,96 @@ mod tests {
         let stale =
             GrantWindow::issue(DomainId::DRIVER_0, 1, 4096, GrantRights::ReadWrite).unwrap();
         assert_eq!(a.conflicts_with(0x1_0000, &stale, 0x1_0000), Ok(()));
+    }
+
+    #[test]
+    fn abi_crossings_are_enumerated_complete_and_counted() {
+        // Every variant has exactly one policy row, every row may
+        // be taken from a closed scope, and recording counts.
+        assert_eq!(ABI_CROSSINGS.len(), 10);
+        for (i, row) in ABI_CROSSINGS.iter().enumerate() {
+            assert_eq!(row.crossing.index(), i);
+            assert!(row.from_closed_scope, "{:?}", row.crossing);
+            assert!(!row.enforced_at.is_empty());
+        }
+        let before = abi_crossing_count(AbiCrossing::PilotDispatch);
+        record_abi_crossing(AbiCrossing::PilotDispatch);
+        assert_eq!(abi_crossing_count(AbiCrossing::PilotDispatch), before + 1);
+        assert_eq!(
+            AbiCrossing::KabiCall.rights(),
+            CrossingRights::FrameTcbDomain
+        );
+        assert_eq!(AbiCrossing::TrapEntry.rights(), CrossingRights::TrapUnion);
+    }
+
+    #[test]
+    fn backend_refusal_is_explicit_never_silent_closure() {
+        for backend in [
+            ClosureBackend::Pcid,
+            ClosureBackend::Mte,
+            ClosureBackend::Inactive,
+        ] {
+            assert!(!backend.can_close());
+            assert_eq!(
+                backend.apply(FrameCloseDecision::Close),
+                FrameCloseDecision::BackendCannotClose
+            );
+            // Non-close verdicts pass through unchanged.
+            assert_eq!(
+                backend.apply(FrameCloseDecision::Disabled),
+                FrameCloseDecision::Disabled
+            );
+        }
+        assert!(ClosureBackend::Pks.can_close());
+        assert_eq!(
+            ClosureBackend::Pks.apply(FrameCloseDecision::Close),
+            FrameCloseDecision::Close
+        );
+        assert!(FrameClosePrerequisites::ALL.all_met());
+        assert_eq!(FrameClosePrerequisites::ALL.missing_mask(), 0);
+    }
+
+    #[test]
+    fn boundary_types_cover_audited_families() {
+        // Copy families fit the copy budget by construction of
+        // the wrapper; the GPU shape is a recorded refusal.
+        assert_eq!(
+            CopyIn::new(NetDescriptor {
+                slot: 1,
+                len: 64,
+                flags: 0,
+                generation: 2
+            })
+            .get()
+            .slot,
+            1
+        );
+        assert_eq!(
+            CopyOut::new(InputReport {
+                report_id: 1,
+                len: 4,
+                buttons: 0,
+                x: -1,
+                y: 2
+            })
+            .get()
+            .x,
+            -1
+        );
+        assert_eq!(WifiCommand::DISCIPLINE, TransferDiscipline::Copy);
+        assert_eq!(SoundPeriod::DISCIPLINE, TransferDiscipline::Copy);
+        assert_eq!(BlockRequest::DISCIPLINE, TransferDiscipline::Copy);
+        assert_eq!(UsbTransfer::DISCIPLINE, TransferDiscipline::Copy);
+        assert_eq!(
+            GpuSubmissionState::DISCIPLINE,
+            TransferDiscipline::Forbidden
+        );
+        let cfg = SharedRo::new(SharedDeviceConfig {
+            domain: DomainId::DRIVER_0,
+            generation: 1,
+            queue_depth: 64,
+        });
+        assert_eq!(cfg.queue_depth, 64);
     }
 
     #[test]

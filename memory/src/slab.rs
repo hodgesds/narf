@@ -1346,11 +1346,12 @@ fn kasan_free(ptr: NonNull<u8>, c: usize) {
 }
 
 pub fn alloc(layout: Layout) -> Result<NonNull<u8>, SlabError> {
-    // Sleepable is the implicit context for `slab::alloc`. In
-    // debug builds the assertion panics if we got here from an
-    // IRQ handler or with IRQs masked — a class of bug that
-    // would otherwise show up as a latency spike on hardware.
-    crate::context::AllocContext::Sleepable.debug_assert_consistent();
+    // GFP_ATOMIC backstop: an IRQ/spinlock-held caller that spelled
+    // no flags still never blocks — it draws the reserves under
+    // try-locks and fails fallibly on exhaustion.
+    if crate::context::is_atomic_context() {
+        return try_alloc_atomic(layout).ok_or(SlabError::NoMemory);
+    }
 
     if layout.align() > PAGE_SIZE_USIZE {
         return Err(SlabError::LayoutUnsupported);
@@ -1392,6 +1393,9 @@ pub fn alloc(layout: Layout) -> Result<NonNull<u8>, SlabError> {
 /// callers that may run before slab promotion is
 /// `heap_backend::alloc_shared`.
 pub fn alloc_shared(layout: Layout) -> Result<NonNull<u8>, SlabError> {
+    if crate::context::is_atomic_context() {
+        return try_alloc_shared_atomic(layout).ok_or(SlabError::NoMemory);
+    }
     if layout.align() > PAGE_SIZE_USIZE {
         return Err(SlabError::LayoutUnsupported);
     }
@@ -1531,9 +1535,9 @@ pub unsafe fn dealloc(ptr: NonNull<u8>, layout: Layout) {
 /// cache-line-isolated magazine. Spec acceptance criterion #6 targets this at < 100 ns
 /// (success) / < 200 ns (failure) on the bring-up CPU.
 ///
-/// Allocations beyond the largest size class always return
-/// `None` — large allocs go through the buddy, which the atomic
-/// path won't touch.
+/// Allocations beyond the largest size class draw the preallocated
+/// large reserve (orders 1..=4); beyond that, `None` — the buddy is
+/// never touched atomically.
 pub fn try_alloc_atomic(layout: Layout) -> Option<NonNull<u8>> {
     if layout.align() > PAGE_SIZE_USIZE {
         return None;
@@ -1549,7 +1553,9 @@ pub fn try_alloc_atomic(layout: Layout) -> Option<NonNull<u8>> {
         return domain::try_alloc_atomic(layout, narf_lib::assert::current_domain());
     }
     let need = layout.size().max(layout.align()).max(MIN_BLOCK);
-    let c = class_for(need)?;
+    let Some(c) = class_for(need) else {
+        return try_alloc_large_atomic(layout);
+    };
     let class = &CLASSES[c];
     // Mask IRQs across the whole magazine pop, exactly like
     // `alloc_class` / `dealloc_class`: the per-CPU magazine is a
@@ -1575,7 +1581,24 @@ pub fn try_alloc_atomic(layout: Layout) -> Option<NonNull<u8>> {
             class.magazines[cpu]
                 .miss_count
                 .fetch_add(1, Ordering::Relaxed);
-            return None;
+            // Magazine empty: one bounded central pop under a
+            // try-lock (never a spin against a holder this context
+            // interrupted). The maintenance refill keeps the central
+            // list at its reserve floor, so a cold class still
+            // serves atomically after warm-up.
+            let Some(mut g) = class.head.try_lock() else {
+                return None;
+            };
+            // SAFETY: class lock held; `front`/`pop_front` validate
+            // the tracked central entry and its canary.
+            let blk = unsafe { g.front() }.and_then(|_| unsafe { g.pop_front() })?;
+            // SAFETY: just popped; sole reference.
+            unsafe { canary_on_alloc(blk, c) };
+            class.central_free.fetch_sub(1, Ordering::Relaxed);
+            let out: NonNull<u8> = blk.cast();
+            #[cfg(feature = "kasan")]
+            kasan_alloc(out, c);
+            return Some(out);
         };
         // SAFETY: `blk` was just popped; we hold the only reference.
         unsafe { canary_on_alloc(blk, c) };
@@ -1610,7 +1633,16 @@ pub unsafe fn try_dealloc_atomic(
     let need = layout.size().max(layout.align()).max(MIN_BLOCK);
     let c = match class_for(need) {
         Some(c) => c,
-        None => return Err(AtomicDeallocFull),
+        // Large: park back into the atomic reserve if a slot is free
+        // (try-lock); otherwise defer — returning frames to the buddy
+        // takes zone locks this context may not wait on.
+        None => {
+            return if try_park_large_atomic(ptr, layout) {
+                Ok(())
+            } else {
+                Err(AtomicDeallocFull)
+            };
+        }
     };
     // A domain block's home is its owner's central list, which needs that
     // lock; atomic context defers the free instead of parking the block in
@@ -1680,6 +1712,224 @@ pub unsafe fn try_dealloc_atomic(
             .fetch_add(1, Ordering::Relaxed);
         Ok(())
     })
+}
+
+/// GFP-flag allocation (Linux `kmalloc(size, gfp)` shape): fallible,
+/// never panics. `Gfp::ATOMIC` routes to the non-blocking reserve
+/// path ([`try_alloc_atomic`]); `Gfp::KERNEL`/`NOFS`/`NOIO` install
+/// the ambient memalloc scope for the call and take the sleepable
+/// path. An atomic execution context (IRQ / spinlock held) forces
+/// the atomic form whatever flags were spelled — no silent blocking.
+pub fn alloc_gfp(layout: Layout, flags: crate::context::Gfp) -> Result<NonNull<u8>, SlabError> {
+    if flags.is_atomic() || crate::context::is_atomic_context() {
+        return try_alloc_atomic(layout).ok_or(SlabError::NoMemory);
+    }
+    let _scope = crate::context::MemallocScope::enter(flags);
+    alloc(layout)
+}
+
+/// [`alloc_gfp`] from the shared (FRAME-keyed) heap.
+pub fn alloc_shared_gfp(
+    layout: Layout,
+    flags: crate::context::Gfp,
+) -> Result<NonNull<u8>, SlabError> {
+    if flags.is_atomic() || crate::context::is_atomic_context() {
+        return try_alloc_shared_atomic(layout).ok_or(SlabError::NoMemory);
+    }
+    let _scope = crate::context::MemallocScope::enter(flags);
+    alloc_shared(layout)
+}
+
+/// Shared-heap atomic allocation regardless of current domain:
+/// magazine, central try-pop, or the large reserve.
+pub fn try_alloc_shared_atomic(layout: Layout) -> Option<NonNull<u8>> {
+    // Force the shared leg of `try_alloc_atomic` by construction:
+    // domain routing only applies inside an own-slab domain scope,
+    // and a shared caller must not land in a domain window. The
+    // shared magazine/central/reserve code is the same code the
+    // non-domain leg runs; call it through a FRAME-scope check.
+    if domain::enabled() && domain::has_own_slab(narf_lib::assert::current_domain()) {
+        // Inside a domain scope the shared blocks are still the
+        // FRAME-keyed magazine/central ones; serve them directly.
+        return try_alloc_shared_atomic_inner(layout);
+    }
+    try_alloc_atomic(layout)
+}
+
+fn try_alloc_shared_atomic_inner(layout: Layout) -> Option<NonNull<u8>> {
+    if layout.align() > PAGE_SIZE_USIZE {
+        return None;
+    }
+    let need = layout.size().max(layout.align()).max(MIN_BLOCK);
+    let Some(c) = class_for(need) else {
+        return try_alloc_large_atomic(layout);
+    };
+    let class = &CLASSES[c];
+    narf_lib::sync::without_interrupts(|| {
+        let cpu = current_cpu();
+        // SAFETY: per-CPU magazine, IRQs masked — sole access.
+        let mag = unsafe { &mut *class.magazines[cpu].inner.get() };
+        if let Some(blk) = mag.pop(c) {
+            // SAFETY: just popped; sole reference.
+            unsafe { canary_on_alloc(blk, c) };
+            class.magazines[cpu]
+                .available
+                .store(mag.top, Ordering::Relaxed);
+            let out: NonNull<u8> = blk.cast();
+            #[cfg(feature = "kasan")]
+            kasan_alloc(out, c);
+            return Some(out);
+        }
+        let mut g = class.head.try_lock()?;
+        // SAFETY: class lock held; entry/canary validated by pop.
+        let blk = unsafe { g.front() }.and_then(|_| unsafe { g.pop_front() })?;
+        // SAFETY: just popped; sole reference.
+        unsafe { canary_on_alloc(blk, c) };
+        class.central_free.fetch_sub(1, Ordering::Relaxed);
+        let out: NonNull<u8> = blk.cast();
+        #[cfg(feature = "kasan")]
+        kasan_alloc(out, c);
+        Some(out)
+    })
+}
+
+/// Shared large atomic reserve: preallocated buddy blocks, orders
+/// 1..=4 (8..64 KiB), counts [4, 2, 1, 1] = 96 KiB parked. Sleepable
+/// allocations may not draw it (Linux atomic-reserve headroom); only
+/// the atomic path pops, and the maintenance drain refills.
+const LARGE_RESERVE_TARGET: [usize; 4] = [4, 2, 1, 1];
+static LARGE_RESERVE: IrqSafeSpinLock<[[usize; 4]; 4]> = IrqSafeSpinLock::new([[0; 4]; 4]);
+
+fn try_alloc_large_atomic(layout: Layout) -> Option<NonNull<u8>> {
+    if layout.align() > PAGE_SIZE_USIZE {
+        return None;
+    }
+    let n_pages = layout.size().div_ceil(PAGE_SIZE_USIZE);
+    let order = pages_to_order(n_pages).ok()?;
+    if order == 0 || order as usize > LARGE_RESERVE_TARGET.len() {
+        return None;
+    }
+    let mut slots = LARGE_RESERVE.try_lock()?;
+    let slot = slots[order as usize - 1].iter_mut().find(|s| **s != 0)?;
+    let ptr = *slot;
+    *slot = 0;
+    // SAFETY: parked reserve block, page-aligned, exclusively popped.
+    Some(unsafe { NonNull::new_unchecked(ptr as *mut u8) })
+}
+
+fn try_park_large_atomic(ptr: NonNull<u8>, layout: Layout) -> bool {
+    if crate::vmalloc::is_valloc_ptr(ptr.as_ptr()) || (ptr.as_ptr() as usize) % PAGE_SIZE_USIZE != 0
+    {
+        return false;
+    }
+    let n_pages = layout.size().div_ceil(PAGE_SIZE_USIZE);
+    let Ok(order) = pages_to_order(n_pages) else {
+        return false;
+    };
+    if order == 0 || order as usize > LARGE_RESERVE_TARGET.len() {
+        return false;
+    }
+    let Some(mut slots) = LARGE_RESERVE.try_lock() else {
+        return false;
+    };
+    let row = &mut slots[order as usize - 1];
+    if row.iter().filter(|s| **s != 0).count() >= LARGE_RESERVE_TARGET[order as usize - 1] {
+        return false;
+    }
+    match row.iter_mut().find(|s| **s == 0) {
+        Some(slot) => {
+            *slot = ptr.as_ptr() as usize;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Grow one shared class page straight onto the central list
+/// (maintenance refill only; sleepable, lock-free context).
+fn grow_shared_class_page(c: usize) -> Result<(), SlabError> {
+    let class = &CLASSES[c];
+    let frame = alloc_frame()?;
+    let base = frame.start_address().kernel_mut_ptr::<u8>();
+    let block_size = class_size(c);
+    let n_blocks = PAGE_SIZE_USIZE / block_size;
+    narf_lib::sync::without_interrupts(|| {
+        let mut g = class.head.lock();
+        // SAFETY: fresh frame exclusively owned by this grow.
+        unsafe { g.frames.register(base as usize, c) };
+        for i in 0..n_blocks {
+            // SAFETY: fresh frame exclusively owned by this grow,
+            // reached through the kernel mapping.
+            let blk = unsafe { NonNull::new_unchecked(base.add(i * block_size) as *mut FreeBlock) };
+            // SAFETY: freshly carved block in the owned frame.
+            unsafe { canary_set_fresh(blk) };
+            // SAFETY: freshly carved, registered above.
+            unsafe { g.push_back(blk) };
+        }
+        class.central_free.fetch_add(n_blocks, Ordering::Relaxed);
+        class.grown.fetch_add(n_blocks, Ordering::Relaxed);
+    });
+    ensure_slab_shrinker_registered();
+    Ok(())
+}
+
+/// Refill the shared atomic reserves to their floors: one central
+/// page per size class and the large-reserve counts. Sleepable,
+/// lock-free context only (the maintenance drain); a gated caller
+/// is a no-op. Domain reserves refill via
+/// `domain::drain_over_watermark`.
+pub fn refill_atomic_reserve() {
+    if crate::context::inline_reclaim_unsafe() {
+        return;
+    }
+    for c in 0..N_CLASSES {
+        let floor = MAG_SIZE.min(PAGE_SIZE_USIZE / class_size(c));
+        let mut guard = 0;
+        while CLASSES[c].central_free.load(Ordering::Relaxed) < floor && guard < 4 {
+            if grow_shared_class_page(c).is_err() {
+                break;
+            }
+            guard += 1;
+        }
+    }
+    for (i, &target) in LARGE_RESERVE_TARGET.iter().enumerate() {
+        loop {
+            let have = LARGE_RESERVE.lock()[i].iter().filter(|s| **s != 0).count();
+            if have >= target {
+                break;
+            }
+            let order = (i + 1) as u8;
+            let bytes = (1usize << order) * PAGE_SIZE_USIZE;
+            let Ok(layout) = Layout::from_size_align(bytes, PAGE_SIZE_USIZE) else {
+                break;
+            };
+            let Ok(ptr) = alloc_large(layout) else {
+                break;
+            };
+            if !try_park_large_atomic(ptr, layout) {
+                // Raced refill filled it; return ours to the buddy.
+                // SAFETY: just allocated with `layout`, freed once.
+                unsafe { dealloc_large(ptr, layout) };
+                break;
+            }
+        }
+    }
+}
+
+/// Atomic-reserve snapshot for diagnostics/tests:
+/// `(shared large blocks parked, per-class central-free)`.
+pub fn atomic_reserve_stats() -> (usize, [usize; N_CLASSES]) {
+    let large = LARGE_RESERVE
+        .lock()
+        .iter()
+        .flat_map(|row| row.iter())
+        .filter(|s| **s != 0)
+        .count();
+    let mut central = [0usize; N_CLASSES];
+    for (c, slot) in central.iter_mut().enumerate() {
+        *slot = CLASSES[c].central_free.load(Ordering::Relaxed);
+    }
+    (large, central)
 }
 
 /// Whether freeing `ptr`/`layout` can take a lock beyond the slab
@@ -2461,6 +2711,9 @@ pub fn drain_over_watermark() {
     // completing them can make slab pages empty for the drain below.
     // Near-free (one masked ring-length read) when none are pending.
     crate::heap::drain_deferred_irq_frees();
+    // Atomic reserves refill at this sleepable maintenance point,
+    // before any drain sheds pages above the reserve floors.
+    refill_atomic_reserve();
     // A pending flush request costs one relaxed load and, after the first
     // `shrink`, one per-CPU compare. The executor's maintenance point is
     // pinned to its CPU, so `current_cpu()` is stable here without masking;
@@ -3559,6 +3812,62 @@ fn smoke_slab_atomic_paths_masked_and_canaried() -> narf_kernel_test::TestResult
     TestResult::Pass
 }
 kernel_test_in!("memory", smoke_slab_atomic_paths_masked_and_canaried);
+
+/// GFP_ATOMIC whole-path smoke: refill reserves in sleepable context,
+/// then under a held spinlock allocate small (shared), large (shared
+/// reserve), and via the GFP API; exhaustion of an oversized atomic
+/// request is a fallible `None`, never a panic/hang; freeing under
+/// the lock parks/defers without blocking; refill restores floors.
+fn smoke_gfp_atomic_reserves_under_spinlock() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    refill_atomic_reserve();
+    let (large_before, _) = atomic_reserve_stats();
+    if large_before == 0 {
+        return TestResult::Fail("large atomic reserve did not refill");
+    }
+    let small = Layout::from_size_align(64, 8).expect("layout");
+    let large = Layout::from_size_align(8192, 8).expect("layout");
+    let huge = Layout::from_size_align(1 << 20, 8).expect("layout");
+    let lock = narf_lib::sync::IrqSafeSpinLock::new(());
+    let (a, b, c, d) = {
+        let _guard = lock.lock();
+        (
+            alloc_gfp(small, crate::context::Gfp::ATOMIC),
+            alloc_shared_gfp(large, crate::context::Gfp::ATOMIC),
+            // No flags spelled: the held spinlock alone must route
+            // this onto the atomic path (backstop, no silent blocking).
+            alloc(small),
+            alloc_gfp(huge, crate::context::Gfp::ATOMIC),
+        )
+    };
+    if d.is_ok() {
+        return TestResult::Fail("oversized atomic alloc was not fallible");
+    }
+    let (Ok(a), Ok(b), Ok(c)) = (a, b, c) else {
+        return TestResult::Fail("atomic reserve missed under spinlock");
+    };
+    // Free under the lock: small parks in the magazine, large parks
+    // back into the reserve (or defers, counted by the heap ring).
+    {
+        let _guard = lock.lock();
+        // SAFETY: matching layouts, freed exactly once.
+        unsafe {
+            let _ = try_dealloc_atomic(a, small);
+            let _ = try_dealloc_atomic(c, small);
+            let _ = try_dealloc_atomic(b, large);
+        }
+    }
+    refill_atomic_reserve();
+    let (large_after, central) = atomic_reserve_stats();
+    if large_after < large_before {
+        return TestResult::Fail("large reserve did not refill after atomic use");
+    }
+    if central.iter().any(|&n| n == 0) {
+        return TestResult::Fail("a size class has no central atomic reserve");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory", smoke_gfp_atomic_reserves_under_spinlock);
 
 /// Direct reclaim under a spinlock must defer, not run: domain
 /// reclaim unmaps pages under `pt_lock`, so reclaim entered holding

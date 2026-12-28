@@ -173,10 +173,11 @@ impl BuiltinDomainScope {
     /// Enter `domain` under the FRAME-close gate (#4165 slice 4).
     ///
     /// `Disabled`/`Refused` enter the ordinary FRAME+domain scope
-    /// and return the decision so the caller logs it — refusal is
-    /// the expected verdict today (no prerequisite is met for
-    /// built-in drivers; see `docs/BOUNDARY_DISCIPLINE.md`).
-    /// `Close` attempts `enter_domain_only`; a backend that cannot
+    /// and return the decision so the caller logs it. The pilot
+    /// dispatch (`crate::frame_close`) carries the full record
+    /// and closes; other built-in dispatch stays ordinary until
+    /// it runs the same shape. `Close` attempts
+    /// `enter_domain_only`; a backend that cannot
     /// express closure downgrades to the ordinary scope with
     /// [`FrameCloseDecision::BackendCannotClose`], never a silent
     /// FRAME-open scope claiming closure.
@@ -186,11 +187,10 @@ impl BuiltinDomainScope {
     /// prerequisite record is verified truth for this domain —
     /// in particular that code inside the scope does not touch
     /// FRAME-keyed memory (stack, globals, shared heap) except
-    /// through enumerated crossings. A false record faults inside
-    /// the scope; that is the enforcement working, and without
-    /// built-in fault containment it panics, or triple faults while
-    /// the trap tables and stacks are FRAME memory. Do not construct
-    /// a `Close` gate from a flag alone.
+    /// through enumerated crossings, with the built-in fault
+    /// guard armed so an enforcement fault is contained and
+    /// quarantined rather than panicking. Do not construct a
+    /// `Close` gate from a flag alone.
     pub unsafe fn enter_gated(
         domain: DomainId,
         gate: FrameCloseGate,
@@ -205,11 +205,26 @@ impl BuiltinDomainScope {
         // first push inside the closed scope faults on a FRAME
         // stack whatever the gate record claims. A stack the
         // registry does not know (executor/boot stack) refuses
-        // the same way. This does not verify the trap-stack swap
-        // or the rest of the record — the gate still refuses
-        // everywhere today because those are unmet.
+        // the same way. The trap-table half is live-verified
+        // below; the rest of the record is the caller's shape.
         if !current_stack_keyed_to(domain) {
             return (Self::enter(domain), FrameCloseDecision::BackendCannotClose);
+        }
+        // The record is caller-asserted; the trap-table half is
+        // checked against live state frame recorded at boot/AP
+        // bring-up (every trap-table range tagged FRAME_TCB and
+        // the swap hooks installed). A record claiming those
+        // bits over an untagged IDT/GDT/TSS — or with frame
+        // confinement off — refuses here instead of triple
+        // faulting on the first trap in the closed scope.
+        let live_missing = narf_lib::boundary::frame_close_live_missing_mask();
+        if live_missing != 0 {
+            return (
+                Self::enter(domain),
+                FrameCloseDecision::Refused {
+                    missing_mask: live_missing,
+                },
+            );
         }
         // Close: same pinning/logical-scope dance as `enter`, but
         // hardware rights allow only `domain`.
@@ -916,8 +931,9 @@ mod tests {
     kernel_test_in!("scheduler/domain", smoke_domain_task_enters_per_poll);
     /// Even a gate record claiming every prerequisite cannot close
     /// FRAME on a stack that is not keyed to the domain: the gated
-    /// entry verifies the executing stack itself and downgrades to
-    /// the ordinary scope. This is the refusal that keeps a false
+    /// entry verifies the executing stack itself (and then the
+    /// live trap-table verification) and downgrades to the
+    /// ordinary scope. This is the refusal that keeps a false
     /// record from triple-faulting on the first push.
     fn smoke_gated_close_refuses_on_unkeyed_stack() -> TestResult {
         use narf_lib::boundary::{FrameCloseDecision, FrameCloseGate, FrameClosePrerequisites};

@@ -197,8 +197,38 @@ pub unsafe fn init_bsp() {
 /// installed this AP's TSS *and reloaded `gs`* (which zeroes GS.base —
 /// this call restores it). `kernel_stack_top` must be the top of this
 /// AP's `rsp0` stack as returned by `gdt::init_ap`.
-pub unsafe fn init_ap(cpu_id: u32, kernel_stack_top: u64, irq_stack_top: u64) {
-    let pc: &'static PerCpu = alloc::boxed::Box::leak(alloc::boxed::Box::new(PerCpu::new(cpu_id)));
+///
+/// Returns the `(va, len)` of the dedicated page holding this AP's
+/// GS block, for `FRAME_TCB` tagging by the caller once the APIC
+/// is live (`tcb::tag_ap_block`), or `(0, 0)` when the dedicated
+/// page could not be allocated and the block fell back to a heap
+/// allocation sharing a slab page — the caller must then clear
+/// the FRAME-close live verification, because an untagged GS
+/// block is read/written by trap entry after widening but its
+/// page cannot be keyed without keying its neighbours.
+pub unsafe fn init_ap(cpu_id: u32, kernel_stack_top: u64, irq_stack_top: u64) -> (u64, u64) {
+    // Dedicated page for the GS block: a 64-byte heap allocation
+    // shares its slab page with neighbours, so the page could
+    // never be tagged FRAME_TCB. A page-sized, page-aligned
+    // allocation owns its page outright; it is leaked, never
+    // freed, so the tag can never be reused under another key.
+    let layout = core::alloc::Layout::from_size_align(4096, 4096).expect("page layout");
+    // SAFETY: layout is non-zero; null is handled by the fallback.
+    let page = unsafe { alloc::alloc::alloc_zeroed(layout) };
+    let (pc, tag_range): (&'static PerCpu, (u64, u64)) = if page.is_null() {
+        (
+            alloc::boxed::Box::leak(alloc::boxed::Box::new(PerCpu::new(cpu_id))),
+            (0, 0),
+        )
+    } else {
+        // SAFETY: fresh zeroed page, exclusively owned, leaked;
+        // PerCpu is 64 bytes at its base.
+        let pc = unsafe {
+            core::ptr::write(page.cast::<PerCpu>(), PerCpu::new(cpu_id));
+            &*page.cast::<PerCpu>()
+        };
+        (pc, (page as u64, 4096))
+    };
     pc.kernel_stack_top
         .store(kernel_stack_top, Ordering::Release);
     // This AP's own hardirq stack top (minus 8) — read at `gs:[24]`.
@@ -213,6 +243,7 @@ pub unsafe fn init_ap(cpu_id: u32, kernel_stack_top: u64, irq_stack_top: u64) {
     }
     // AP bring-up wrote TSC_AUX = `cpu_id` before this call (smp.rs).
     publish_nmi_kernel_gs(cpu_id, addr);
+    tag_range
 }
 
 /// Current per-CPU address (reads `IA32_GS_BASE`).
