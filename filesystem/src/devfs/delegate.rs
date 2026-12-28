@@ -22,7 +22,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
     dynamic_enumerate, dynamic_lookup_dir, dynamic_lookup_file, dynamic_mkdir, dynamic_rename,
-    dynamic_rmdir, dynamic_symlink, dynamic_unlink, DynamicMap,
+    dynamic_rmdir, dynamic_symlink, dynamic_unlink, DynamicMap, RuntimeName,
 };
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture};
 
@@ -173,7 +173,7 @@ impl DirOps for DelegateDir {
         let result = if self.driver_owns(name) {
             Err(FsError::Busy)
         } else {
-            dynamic_mkdir(self.overlay, name, 0o755)
+            dynamic_mkdir(self.overlay, name, 0o755, None)
         };
         Box::pin(async move { result })
     }
@@ -211,6 +211,15 @@ impl DirOps for DelegateDir {
         };
         Box::pin(async move { result })
     }
+
+    fn devtmpfs_name(&self, name: &str) -> Option<RuntimeName<'_>> {
+        Some(RuntimeName::beside_fixed(
+            self.overlay,
+            self.driver_owns(name),
+        ))
+    }
+
+    runtime_renames!();
 }
 
 /// Fixture and assertions shared by the `/dev/dri` and `/dev/snd` checks.

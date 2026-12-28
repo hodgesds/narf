@@ -977,6 +977,7 @@ pub fn enumerate_block_devices() -> Vec<(alloc::string::String, FileType)> {
 
 // ── /dev/disk/by-{label,partuuid} directories ────────────────────────
 
+use crate::devfs::{runtime_renames, RuntimeName};
 use crate::{DirEntry, DirOps};
 
 // ── writable symlink overlays for /dev/disk/by-* ──────────────────────
@@ -1155,6 +1156,15 @@ impl DirOps for DevDiskByLabel {
         Box::pin(async move { result })
     }
 
+    fn devtmpfs_name(&self, name: &str) -> Option<RuntimeName<'_>> {
+        Some(RuntimeName::alias(
+            &BY_LABEL_LINKS,
+            self.lookup_generated(name),
+        ))
+    }
+
+    runtime_renames!();
+
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
         // Dynamic names can't satisfy `&'static str`; return empty
         // and rely on `enumerate()` for readdir.
@@ -1248,6 +1258,15 @@ impl DirOps for DevDiskByUuid {
         Box::pin(async move { result })
     }
 
+    fn devtmpfs_name(&self, name: &str) -> Option<RuntimeName<'_>> {
+        Some(RuntimeName::alias(
+            &BY_UUID_LINKS,
+            self.lookup_generated(name),
+        ))
+    }
+
+    runtime_renames!();
+
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
         Box::new(core::iter::empty())
     }
@@ -1336,6 +1355,15 @@ impl DirOps for DevDiskByPartUuid {
         let result = crate::devfs::dynamic_rename(&BY_PARTUUID_LINKS, old_name, new_name);
         Box::pin(async move { result })
     }
+
+    fn devtmpfs_name(&self, name: &str) -> Option<RuntimeName<'_>> {
+        Some(RuntimeName::alias(
+            &BY_PARTUUID_LINKS,
+            self.lookup_generated(name),
+        ))
+    }
+
+    runtime_renames!();
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
         Box::new(core::iter::empty())
@@ -1472,6 +1500,13 @@ impl DirOps for DevDiskByIdentity {
         let result = crate::devfs::dynamic_rename(self.overlay, old_name, new_name);
         Box::pin(async move { result })
     }
+
+    fn devtmpfs_name(&self, name: &str) -> Option<RuntimeName<'_>> {
+        let kernel = self.generated().iter().any(|(link, _)| link == name);
+        Some(RuntimeName::alias(self.overlay, kernel))
+    }
+
+    runtime_renames!();
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
         Box::new(core::iter::empty())
