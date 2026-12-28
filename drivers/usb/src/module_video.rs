@@ -57,9 +57,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_bus::module_usb::{self, Completion};
 use narf_drivers_video::devfs_bridge;
+use narf_drivers_video::uvc::commit::VsProbeCommit;
 use narf_drivers_video::uvc::ControlId;
 use narf_drivers_video::v4l2_ioctl::{
-    ControlHookFuture, ControlOps, PixFormat, StreamHookFuture, StreamOps,
+    ControlHookFuture, ControlOps, PixFormat, ProbeHookFuture, StreamHookFuture, StreamOps,
 };
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -139,7 +140,7 @@ struct Port {
 
 static PORTS: IrqSafeSpinLock<Vec<Port>> = IrqSafeSpinLock::new(Vec::new());
 
-static MODULE_STREAM_OPS: StreamOps = StreamOps { start, stop };
+static MODULE_STREAM_OPS: StreamOps = StreamOps { probe, start, stop };
 
 static MODULE_CONTROL_OPS: ControlOps = ControlOps {
     get: control_get,
@@ -176,7 +177,7 @@ pub(crate) fn register(
     let (ct_unit_id, ct_bitmap) = ct.unwrap_or((0, 0));
     let (pu_unit_id, pu_bitmap) = pu.unwrap_or((0, 0));
     let query = pu_bitmap != 0 || ct_bitmap != 0;
-    let node = devfs_bridge::register_video_with_formats("USB Video Device", formats);
+    let node = devfs_bridge::register_video_with_formats("USB Video Device", formats, None);
     // No synthetic default table: the controls the camera really has are
     // queried through the relay once the module can answer, and control
     // ioctls wait (bounded) for them, because applications enumerate
@@ -569,8 +570,22 @@ fn control_set(node: usize, id: u32, value: i32) -> ControlHookFuture {
     })
 }
 
-fn start(node: usize, format: PixFormat) -> StreamHookFuture {
-    Box::pin(ask(node, VIDEO_OP_START, format))
+/// The module negotiates when the stream starts; until then the camera is
+/// taken to accept what its descriptors offer.
+fn probe(node: usize, wish: VsProbeCommit) -> ProbeHookFuture {
+    Box::pin(async move {
+        let dev = devfs_bridge::get_device(node).ok_or(i64::from(-ENODEV))?;
+        let g = dev.lock();
+        Ok(narf_drivers_video::v4l2_ioctl::agreed(&g.formats, wish))
+    })
+}
+
+fn start(node: usize, control: VsProbeCommit) -> StreamHookFuture {
+    Box::pin(async move {
+        let dev = devfs_bridge::get_device(node).ok_or(i64::from(-ENODEV))?;
+        let format = dev.lock().format;
+        ask(node, VIDEO_OP_START, format, control.frame_interval).await
+    })
 }
 
 fn stop(node: usize) -> StreamHookFuture {
@@ -582,23 +597,15 @@ fn stop(node: usize) -> StreamHookFuture {
             height: 0,
             fourcc: 0,
         },
+        0,
     ))
 }
 
 /// Post one request to the module that owns `node` and wait for its answer.
 /// `Err` carries the positive errno the ioctl fails with.
-async fn ask(node: usize, op: u32, format: PixFormat) -> Result<(), i64> {
+async fn ask(node: usize, op: u32, format: PixFormat, interval: u32) -> Result<(), i64> {
     let Ok(node) = u32::try_from(node) else {
         return Err(i64::from(-ENODEV));
-    };
-    // The interval VIDIOC_S_PARM chose, snapped to the committed frame
-    // size (30 fps when none was set); read before the port lock.
-    let interval = if op == VIDEO_OP_START {
-        devfs_bridge::get_device(node as usize)
-            .map(|dev| dev.lock().frame_interval_100ns())
-            .unwrap_or(0)
-    } else {
-        0
     };
     let (owner, event, seq) = {
         let mut ports = PORTS.lock();
@@ -651,8 +658,8 @@ pub fn __port_count_for_test() -> usize {
 
 #[doc(hidden)]
 /// Test-only: run the node's STREAMON hook (what `VIDIOC_STREAMON` awaits).
-pub fn __start_for_test(node: u32, format: PixFormat) -> StreamHookFuture {
-    start(node as usize, format)
+pub fn __start_for_test(node: u32, control: VsProbeCommit) -> StreamHookFuture {
+    start(node as usize, control)
 }
 
 #[doc(hidden)]

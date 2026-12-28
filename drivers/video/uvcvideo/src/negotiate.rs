@@ -17,7 +17,7 @@
 //!   `uvc_init_video()`'s "best psize" walk), or the bulk alternate when the
 //!   camera streams over bulk.
 //! * [`negotiated_frame_limit`] is how long a frame of the committed stream
-//!   may get.
+//!   may get, and [`fixup_control`] corrects a camera's answer with it.
 
 use alloc::vec::Vec;
 
@@ -90,11 +90,34 @@ pub fn negotiated_frame_limit(formats: &[StreamFormat], accepted: &VsProbeCommit
     let limit = match (format.map(|f| f.pixel_fmt), frame) {
         (Some(PixelFmt::Yuyv), Some(m)) => pixels(m) * 2,
         (Some(PixelFmt::Nv12), Some(m)) => pixels(m) * 3 / 2,
+        (Some(PixelFmt::Raw(format)), Some(m)) => format.frame_bytes(pixels(m)),
         (_, Some(m)) if told == 0 => pixels(m) * 2 + 4096,
         (_, None) if told == 0 => u64::from(MAX_FRAME_BYTES),
         _ => u64::from(told),
     };
     limit.min(u64::from(MAX_FRAME_BYTES)) as u32
+}
+
+/// `uvc_fixup_video_ctrl`: put right what cameras answer wrongly in
+/// `control`, the length of a frame ([`negotiated_frame_limit`]) and a
+/// bandwidth of 16 bits that was extended by its sign.
+pub fn fixup_control(formats: &[StreamFormat], control: &mut VsProbeCommit) {
+    let known = formats
+        .iter()
+        .filter(|f| f.format_index == control.format_index)
+        .any(|f| {
+            f.frames
+                .iter()
+                .any(|m| m.frame_index == control.frame_index)
+        });
+    if !known {
+        control.max_video_frame_size = control.max_video_frame_size.min(MAX_FRAME_BYTES);
+        return;
+    }
+    control.max_video_frame_size = negotiated_frame_limit(formats, control);
+    if control.max_payload_transfer_size >> 16 == 0xffff {
+        control.max_payload_transfer_size &= 0xffff;
+    }
 }
 
 fn pixels(frame: &FrameMode) -> u64 {

@@ -1212,17 +1212,22 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   alternate, no payload gate — bulk transfers reserve no interval
   bandwidth, so the PROBE figure is not a per-transfer cap there), and
   `negotiate_and_activate_video_stream(xhci, device_index, desired)` runs the
-  26-byte SET_CUR(PROBE) / GET_CUR(PROBE) / SET_CUR(COMMIT) sequence, configures
+  SET_CUR(PROBE) / GET_CUR(PROBE) / SET_CUR(COMMIT) sequence (26 bytes for UVC
+  1.0, 34 for 1.1, 48 for 1.5), configures
   the accepted endpoint, issues `SET_INTERFACE`, and starts an IRQ-driven
   packet/frame pump into the camera's registered `/dev/video<N>` queue.
 - The V4L2 surface drives that composition. Bind
   (`try_bind_video_already_addressed`) retains the parsed `StreamFormat`
   table on the device and installs `video_stream_ops()` on the registered
-  `/dev/video<N>` node. `VIDIOC_STREAMON` awaits the start hook — which
-  maps the `VIDIOC_S_FMT`-committed format back through the retained
-  table (frame interval: nearest 30 fps; no frame-rate surface reaches
-  STREAMON) and runs the negotiation above — *before* the device is
-  marked streaming; a negotiation or activation failure fails the ioctl
+  `/dev/video<N>` node, which starts with what the camera streams by default
+  (`uvc_video_init`: alternate setting 0, GET_DEF, SET_CUR and GET_CUR of
+  PROBE). `VIDIOC_TRY_FMT`, `VIDIOC_S_FMT` and `VIDIOC_S_PARM` await the
+  probe hook (`stream_probe_with`, `uvc_probe_video`) and report the camera's
+  answer, corrected by `uvc::negotiate::fixup_control`; `EIO` if it gives
+  none, `ENOSPC` if it wants more than any alternate setting carries.
+  `VIDIOC_STREAMON` awaits the start hook — which commits the camera to its
+  last answer (`commit_and_activate_video_stream_with`) — *before* the device
+  is marked streaming; a negotiation or activation failure fails the ioctl
   (`EIO`, or `ENODEV` when the device/controller is gone) and leaves the
   device non-streaming. If activation fails after COMMIT succeeded, the
   VideoStreaming interface is returned to alternate setting 0 before the
@@ -1320,8 +1325,11 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   removed rather than GUID-qualified. `StreamFormat` retains the
   stream-encoding GUID (`guid_format`, not matched), `ENUM_FMT`
   advertises no 'MPEG' entry (a stream-based-only camera falls back
-  to the default table), and `desired_probe_commit` returns `None`
-  for 'MPEG', so STREAMON fails (EIO) before any PROBE is sent.
+  to the default table), and the probe hook knows none of those formats,
+  so `S_FMT` and `STREAMON` fail (EIO) before any PROBE is sent.
+  Every other format has the V4L2 name that `uvc_fmts[]` gives its GUID
+  (`PixelFmt::from_guid`): YUYV, UYVY, NV12, planar 4:2:0, greyscale, Bayer,
+  RGB565, depth, MJPEG, H.264 and H.265.
   `bmFramingInfo` validation (#2503,
   `VsProbeCommit::accepted_framing_valid`): a stream-based device
   answering D1 (EOF may be present) without D0 (FID required), or
@@ -1329,15 +1337,8 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   of being committed; for known frame-based formats the table says
   the control "is ignored", so the check is scoped to stream-based
   formats.
-- GET_CUR(PROBE) version validation (#1244, 1.5 §4.3.1.1): on a
-  34-byte (1.1+) response the device's preferred version must lie
-  inside its own declared [min, max] range (device resets min/max
-  to 1–255); a malformed triple fails negotiation (`ProbeFailed`)
-  before any COMMIT is sent. The host's first-SET 0x10 declaration
-  is a #1225 design choice, retained unchanged; the spec-correct
-  encoding (payload-format-spec minor version, host inits to zero
-  on first Probe SET) is documented on
-  `VsProbeCommit::preferred_version` for future work.
+- The payload versions of a PROBE are the camera's to say: the host sends 0,
+  and commits what the camera answers without judging it, as Linux does.
 - btusb lives in `narf-drivers-bluetooth-btusb` (dual-build; a `.ko`
   registers its 0xE0/0x01/0x01 match through `narf_register_usb_driver`
   and drives the controller over the `narf_usb_*` and `narf_hci_*`
@@ -2006,8 +2007,7 @@ the USB download itself remains a target-silicon gate.
   FRAME_UNCOMPRESSED with both discrete and continuous frame-
   interval forms, VS FORMAT_MJPEG. Bind retains each VideoStreaming alternate's
   endpoint and bandwidth metadata; the negotiation path performs version-aware
-  PROBE/COMMIT — 26-byte UVC 1.0 for bcdUVC < 0x0110, 34-byte UVC 1.1+
-  (VC HEADER device clock + 1.0 payload-version declaration) otherwise —
+  PROBE/COMMIT (`VsProbeCommit::len_for`),
   configures the smallest fitting isochronous alternate (bulk fallback
   when none qualifies, #1243), and issues
   SET_INTERFACE. Its capture task reassembles UVC payloads and delivers complete

@@ -47,6 +47,8 @@ use narf_filesystem::{
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::uvc::commit::VsProbeCommit;
+
 // ── Major number ─────────────────────────────────────────────────────────
 
 /// V4L2 video device major number.
@@ -78,11 +80,13 @@ pub struct VideoDevice {
     pub format: crate::v4l2_ioctl::PixFormat,
     /// Supported pixel formats for `VIDIOC_ENUM_FMT`.
     pub formats: Vec<crate::v4l2_ioctl::FmtEntry>,
-    /// The frame interval `VIDIOC_S_PARM` asked for, in 100 ns units; 0
-    /// when the application never set one. STREAMON requests the nearest
-    /// one the committed frame size supports
-    /// ([`VideoDevice::frame_interval_100ns`]).
-    pub frame_interval: u32,
+    /// What the camera answered when it was last asked for a format or an
+    /// interval (`uvc_streaming::ctrl`), which `VIDIOC_STREAMON` commits it
+    /// to. While it has not answered, `max_payload_transfer_size` is 0.
+    pub control: VsProbeCommit,
+    /// `bFormatIndex` of the format that stands in for one the camera does
+    /// not have (`uvc_streaming::def_format`).
+    pub(crate) default_format: u8,
     /// User controls (`VIDIOC_QUERYCTRL` / `G_CTRL` / `S_CTRL`).
     ///
     /// Synthetic nodes start with the invented
@@ -142,19 +146,21 @@ impl VideoDevice {
     }
 
     /// Construct a device advertising `formats` (from the UVC descriptor walk).
-    /// The initial capture format is the first format's first frame size.
+    /// The initial capture format is the first format's first frame size,
+    /// until [`Self::set_control`] knows better.
     pub fn with_formats(
         index: usize,
         name: String,
         formats: Vec<crate::v4l2_ioctl::FmtEntry>,
     ) -> Self {
-        let format = crate::v4l2_ioctl::pix_format_from(&formats);
+        let (format, control) = crate::v4l2_ioctl::initial_format(&formats, None);
         VideoDevice {
             index,
             name,
             format,
             formats,
-            frame_interval: 0,
+            control,
+            default_format: control.format_index,
             controls: crate::v4l2_ioctl::default_controls(),
             controls_pending: false,
             control_ops: None,
@@ -171,17 +177,13 @@ impl VideoDevice {
         }
     }
 
-    /// The frame interval (100 ns units) a stream of the committed format
-    /// runs at: the `VIDIOC_S_PARM` request snapped to what the frame size
-    /// supports, or 30 fps when none was made. This is what `VIDIOC_G_PARM`
-    /// reports and what the class driver puts in the UVC PROBE.
-    pub fn frame_interval_100ns(&self) -> u32 {
-        crate::v4l2_ioctl::effective_frame_interval(
-            &self.formats,
-            &self.format,
-            self.frame_interval,
-        )
-        .0
+    /// Start from `control`, what the camera streams unless it is told
+    /// otherwise. If that is none of the node's formats, it starts from the
+    /// first of them, which the camera has not been asked for.
+    fn set_control(&mut self, control: VsProbeCommit) {
+        let initial = crate::v4l2_ioctl::initial_format(&self.formats, Some(control));
+        (self.format, self.control) = initial;
+        self.default_format = self.control.format_index;
     }
 
     /// Deliver a freshly captured frame from the driver's capture pump.
@@ -273,20 +275,24 @@ pub fn register_video(name: &str) -> usize {
 /// Register a camera advertising a real format table parsed from its UVC
 /// streaming descriptors (see [`crate::v4l2_ioctl::uvc_to_v4l2_formats`]).
 /// An empty `formats` falls back to [`crate::v4l2_ioctl::default_formats`], so
-/// a parse failure still yields a usable node.
-pub fn register_video_with_formats(name: &str, formats: Vec<crate::v4l2_ioctl::FmtEntry>) -> usize {
+/// a parse failure still yields a usable node. `control` is what the camera
+/// says it streams by default, if it did.
+pub fn register_video_with_formats(
+    name: &str,
+    formats: Vec<crate::v4l2_ioctl::FmtEntry>,
+    control: Option<VsProbeCommit>,
+) -> usize {
     let idx = alloc_index();
     let formats = if formats.is_empty() {
         crate::v4l2_ioctl::default_formats()
     } else {
         formats
     };
-    let dev = Arc::new(IrqSafeSpinLock::new(VideoDevice::with_formats(
-        idx,
-        name.into(),
-        formats,
-    )));
-    VIDEO_NODES.lock().push(dev);
+    let mut dev = VideoDevice::with_formats(idx, name.into(), formats);
+    if let Some(control) = control {
+        dev.set_control(control);
+    }
+    VIDEO_NODES.lock().push(Arc::new(IrqSafeSpinLock::new(dev)));
     register_sysfs(idx, name);
     idx
 }
@@ -1279,11 +1285,24 @@ pub mod v4l2_tests {
 
     static STOPS: AtomicUsize = AtomicUsize::new(0);
 
-    fn start_hook(
-        _node: usize,
-        _format: crate::v4l2_ioctl::PixFormat,
-    ) -> crate::v4l2_ioctl::StreamHookFuture {
-        Box::pin(async { Ok(()) })
+    /// What the camera answers to a PROBE, and what it was asked for so far.
+    static ANSWER: IrqSafeSpinLock<Result<VsProbeCommit, i64>> = IrqSafeSpinLock::new(Err(5));
+    static ASKED: IrqSafeSpinLock<Vec<VsProbeCommit>> = IrqSafeSpinLock::new(Vec::new());
+    /// What STREAMON committed it to.
+    static STARTED: IrqSafeSpinLock<Option<VsProbeCommit>> = IrqSafeSpinLock::new(None);
+
+    fn probe_hook(_node: usize, wish: VsProbeCommit) -> crate::v4l2_ioctl::ProbeHookFuture {
+        Box::pin(async move {
+            ASKED.lock().push(wish);
+            *ANSWER.lock()
+        })
+    }
+
+    fn start_hook(_node: usize, control: VsProbeCommit) -> crate::v4l2_ioctl::StreamHookFuture {
+        Box::pin(async move {
+            *STARTED.lock() = Some(control);
+            Ok(())
+        })
     }
 
     /// The camera answers [`stop_hook`].
@@ -1298,6 +1317,90 @@ pub mod v4l2_tests {
             Ok(())
         })
     }
+
+    const HOOKS: crate::v4l2_ioctl::StreamOps = crate::v4l2_ioctl::StreamOps {
+        probe: probe_hook,
+        start: start_hook,
+        stop: stop_hook,
+    };
+
+    /// TRY_FMT, S_FMT and S_PARM ask the camera and report its answer; STREAMON
+    /// commits it to the last one that an application set.
+    fn formats_are_what_the_camera_answers() -> TestResult {
+        let dev = fresh("c");
+        dev.lock().stream_ops = Some(HOOKS);
+        ASKED.lock().clear();
+        *STARTED.lock() = None;
+        let m = Mock::new(true);
+        // (error, width, sizeimage) of a request for 700x500 YUYV.
+        let format = |nr: u32| {
+            m.put_u32(0, 1);
+            m.put_u32(8, 700);
+            m.put_u32(12, 500);
+            m.put_u32(16, YUYV);
+            let error = ioctl(&dev, &m, ioc(DIR_WR, nr, 208));
+            (error, m.get_u32(8), m.get_u32(28))
+        };
+        let mut answer = VsProbeCommit {
+            hint: 1,
+            format_index: 1,
+            frame_index: 2,
+            frame_interval: 666_666,
+            max_video_frame_size: 12_345,
+            max_payload_transfer_size: 800,
+            ..Default::default()
+        };
+        *ANSWER.lock() = Ok(answer);
+        let wish = VsProbeCommit {
+            hint: 1,
+            format_index: 1,
+            frame_index: 1,
+            frame_interval: 333_333,
+            ..Default::default()
+        };
+        if format(64) != (0, 1280, 12_345) || *ASKED.lock() != [wish] {
+            return TestResult::Fail("TRY_FMT should report what the camera makes of 640x480");
+        }
+        if format(4) != (0, 640, 640 * 480 * 2) {
+            return TestResult::Fail("TRY_FMT should change nothing");
+        }
+        if format(5) != (0, 1280, 12_345) || format(4) != (0, 1280, 12_345) {
+            return TestResult::Fail("S_FMT should set what the camera answered");
+        }
+        m.put_u32(0, 1);
+        if ioctl(&dev, &m, ioc(DIR_WR, 21, 204)) != 0 || m.get_u32(16) != 15 {
+            return TestResult::Fail("the interval should be the camera's");
+        }
+        // An index that no descriptor has stands for what it was asked for.
+        answer.frame_index = 9;
+        *ANSWER.lock() = Ok(answer);
+        if format(5) != (0, 640, 12_345) {
+            return TestResult::Fail("an unknown frame should leave the chosen one");
+        }
+        *ANSWER.lock() = Err(5);
+        if format(5).0 != eno(5) || format(64).0 != eno(5) || format(4) != (0, 640, 12_345) {
+            return TestResult::Fail("a format the camera refuses should be EIO and not be set");
+        }
+        // With buffers the format stays, and the camera is not asked.
+        m.put_u32(0, 1);
+        m.put_u32(4, 1);
+        m.put_u32(8, 1);
+        ioctl(&dev, &m, ioc(DIR_WR, 8, 20));
+        ASKED.lock().clear();
+        if format(5).0 != eno(16) {
+            return TestResult::Fail("S_FMT with buffers should be EBUSY");
+        }
+        m.put_u32(0, 1);
+        if ioctl(&dev, &m, ioc(DIR_W, 18, 4)) != 0 || *STARTED.lock() != Some(answer) {
+            return TestResult::Fail("STREAMON should commit the camera to its answer");
+        }
+        if !ASKED.lock().is_empty() {
+            return TestResult::Fail("nothing should ask the camera again");
+        }
+        __reset_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", formats_are_what_the_camera_answers);
 
     /// Run the executor until the task that `release` leaves is done.
     fn released(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) -> bool {
@@ -1324,14 +1427,8 @@ pub mod v4l2_tests {
         ];
         let dev = fresh("c");
         STOPS.store(0, Ordering::Relaxed);
-        let index = dev.lock().index;
-        set_stream_ops(
-            index,
-            crate::v4l2_ioctl::StreamOps {
-                start: start_hook,
-                stop: stop_hook,
-            },
-        );
+        *ANSWER.lock() = Ok(dev.lock().control);
+        dev.lock().stream_ops = Some(HOOKS);
         let node = VideoFile::new(dev.clone());
         let open = || node.open_instance_checked(true).ok().flatten();
         let (Some(first), Some(second)) = (open(), open()) else {
@@ -1736,6 +1833,7 @@ pub mod v4l2_tests {
             pixel_fmt: PixelFmt::Mjpeg,
             guid_format: None,
             default_frame_index: 1,
+            color: None,
             frames: alloc::vec![FrameMode {
                 frame_index: 1,
                 width: 1920,
@@ -1749,7 +1847,7 @@ pub mod v4l2_tests {
             }],
         }];
         let table = crate::v4l2_ioctl::uvc_to_v4l2_formats(&uvc);
-        let idx = register_video_with_formats("RealCam", table);
+        let idx = register_video_with_formats("RealCam", table, None);
         let dev = get_device(idx).unwrap();
         let m = Mock::new(true);
         // ENUM_FMT index 0 → MJPG.
@@ -1797,6 +1895,7 @@ pub mod v4l2_tests {
             pixel_fmt,
             guid_format: None,
             default_frame_index: 1,
+            color: None,
             frames: alloc::vec![FrameMode {
                 frame_index: 1,
                 width,
@@ -1823,6 +1922,7 @@ pub mod v4l2_tests {
             let idx = register_video_with_formats(
                 "SizeCam",
                 crate::v4l2_ioctl::uvc_to_v4l2_formats(&formats),
+                None,
             );
             let dev = get_device(idx).unwrap();
             let m = Mock::new(true);
@@ -1981,10 +2081,9 @@ pub mod v4l2_tests {
         menu_and_boolean_controls_follow_their_type
     );
 
-    /// S_PARM stores the requested frame interval snapped to the frame size,
-    /// G_PARM reports it, the device hands it to STREAMON, and S_PARM is
-    /// refused while streaming.
-    fn s_parm_snaps_and_reaches_streamon() -> TestResult {
+    /// S_PARM sets the interval of the frame size that is nearest to the
+    /// request, G_PARM reports it, and S_PARM is refused while streaming.
+    fn s_parm_snaps_to_the_frame_size() -> TestResult {
         let dev = fresh("c");
         let m = Mock::new(true);
         let parm = |nr: u32, num: u32, den: u32| -> u64 {
@@ -2008,26 +2107,30 @@ pub mod v4l2_tests {
         if parm(22, 1, 10) != 0 || m.get_u32(12) != 1 || m.get_u32(16) != 15 {
             return TestResult::Fail("S_PARM must report the nearest offered interval");
         }
-        if dev.lock().frame_interval_100ns() != 666_667 {
+        if dev.lock().control.frame_interval != 666_666 {
             return TestResult::Fail("STREAMON must see the chosen interval");
         }
         if parm(21, 0, 0) != 0 || m.get_u32(16) != 15 {
             return TestResult::Fail("G_PARM must report the chosen interval");
         }
-        // A frame size with only 30 fps streams at 30 fps.
-        dev.lock().format.width = 1280;
-        dev.lock().format.height = 720;
-        if parm(21, 0, 0) != 0
+        // No fraction is the longest interval, a zero one the shortest.
+        if parm(22, 0, 1) != 0 || m.get_u32(16) != 30 {
+            return TestResult::Fail("S_PARM 0/1 must be the fastest rate");
+        }
+        if parm(22, 0, 0) != 0 || m.get_u32(16) != 15 {
+            return TestResult::Fail("S_PARM 0/0 must be the slowest rate");
+        }
+        // A new format starts with its default.
+        m.put_u32(0, 1);
+        m.put_u32(8, 1280);
+        m.put_u32(12, 720);
+        m.put_u32(16, YUYV);
+        if ioctl(&dev, &m, ioc(DIR_WR, 5, 208)) != 0
+            || parm(21, 0, 0) != 0
             || m.get_u32(16) != 30
-            || dev.lock().frame_interval_100ns() != 333_333
+            || dev.lock().control.frame_interval != 333_333
         {
             return TestResult::Fail("the interval must follow the committed frame size");
-        }
-        dev.lock().format.width = 640;
-        dev.lock().format.height = 480;
-        // A zero fraction asks for the default again.
-        if parm(22, 0, 0) != 0 || m.get_u32(16) != 30 {
-            return TestResult::Fail("S_PARM 0/0 must restore the default");
         }
         dev.lock().streaming = true;
         let busy = parm(22, 1, 15);
@@ -2037,9 +2140,9 @@ pub mod v4l2_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/video/v4l2", s_parm_snaps_and_reaches_streamon);
+    kernel_test_in!("drivers/video/v4l2", s_parm_snaps_to_the_frame_size);
 
-    /// A continuous frame-interval range is enumerated as one CONTINUOUS
+    /// A continuous frame-interval range is enumerated as one STEPWISE
     /// entry (Linux `uvc_ioctl_enum_frameintervals()`), and S_PARM snaps a
     /// request to its nearest step.
     fn continuous_intervals_enumerate_and_snap() -> TestResult {
@@ -2050,6 +2153,7 @@ pub mod v4l2_tests {
             pixel_fmt: PixelFmt::Mjpeg,
             guid_format: None,
             default_frame_index: 1,
+            color: None,
             frames: alloc::vec![FrameMode {
                 frame_index: 1,
                 width: 1280,
@@ -2063,8 +2167,8 @@ pub mod v4l2_tests {
                 default_frame_interval: 333_333,
             }],
         }];
-        let idx =
-            register_video_with_formats("RangeCam", crate::v4l2_ioctl::uvc_to_v4l2_formats(&uvc));
+        let table = crate::v4l2_ioctl::uvc_to_v4l2_formats(&uvc);
+        let idx = register_video_with_formats("RangeCam", table, None);
         let dev = get_device(idx).unwrap();
         let m = Mock::new(true);
         let enum_ival = |index: u32| -> u64 {
@@ -2078,7 +2182,7 @@ pub mod v4l2_tests {
             ioctl(&dev, &m, ioc(DIR_WR, 75, 52))
         };
         if enum_ival(0) != 0
-            || m.get_u32(16) != 2
+            || m.get_u32(16) != 3
             || (m.get_u32(20), m.get_u32(24)) != (1, 60)
             || (m.get_u32(28), m.get_u32(32)) != (1, 5)
             || (m.get_u32(36), m.get_u32(40)) != (1, 60)
@@ -2096,7 +2200,7 @@ pub mod v4l2_tests {
         m.put_u32(12, 1);
         m.put_u32(16, 24);
         if ioctl(&dev, &m, ioc(DIR_WR, 22, 204)) != 0
-            || dev.lock().frame_interval_100ns() != 499_998
+            || dev.lock().control.frame_interval != 499_998
         {
             return TestResult::Fail("S_PARM must snap to the nearest step of the range");
         }
@@ -2106,6 +2210,91 @@ pub mod v4l2_tests {
         "drivers/video/v4l2",
         continuous_intervals_enumerate_and_snap
     );
+
+    /// Frames of one size are listed once, with the intervals of all of them,
+    /// and S_PARM finds the frame that has the interval. The colours are those
+    /// of the descriptor.
+    fn frames_of_one_size_count_once() -> TestResult {
+        use crate::uvc::{FrameMode, PixelFmt, StreamFormat};
+        __reset_for_test();
+        let frame = |frame_index, width, interval| FrameMode {
+            frame_index,
+            width,
+            height: 480,
+            max_frame_bytes: 0,
+            frame_intervals: alloc::vec![interval],
+            continuous_min: None,
+            continuous_max: None,
+            continuous_step: None,
+            default_frame_interval: interval,
+        };
+        let uvc = [StreamFormat {
+            format_index: 3,
+            pixel_fmt: PixelFmt::Yuyv,
+            guid_format: None,
+            default_frame_index: 1,
+            color: Some([4, 7, 1]),
+            frames: alloc::vec![
+                frame(1, 640, 333_333),
+                frame(2, 640, 166_666),
+                frame(3, 320, 333_333),
+            ],
+        }];
+        let control = VsProbeCommit {
+            format_index: 3,
+            frame_index: 3,
+            frame_interval: 333_333,
+            max_video_frame_size: 320 * 480 * 2,
+            max_payload_transfer_size: 1024,
+            ..Default::default()
+        };
+        let table = crate::v4l2_ioctl::uvc_to_v4l2_formats(&uvc);
+        let idx = register_video_with_formats("DoubleCam", table, Some(control));
+        let dev = get_device(idx).unwrap();
+        let m = Mock::new(true);
+        m.put_u32(0, 1);
+        if ioctl(&dev, &m, ioc(DIR_WR, 4, 208)) != 0 || m.get_u32(8) != 320 {
+            return TestResult::Fail("the node should start with what the camera streams");
+        }
+        // colorspace, ycbcr_enc, xfer_func: SMPTE 170M, BT.709, sRGB.
+        if (m.get_u32(32), m.get_u32(44), m.get_u32(52)) != (1, 2, 2) {
+            return TestResult::Fail("the colours should be the descriptor's");
+        }
+        let size = |index: u32| {
+            m.put_u32(0, index);
+            m.put_u32(4, YUYV);
+            (ioctl(&dev, &m, ioc(DIR_WR, 74, 44)) == 0).then(|| m.get_u32(12))
+        };
+        if (size(0), size(1), size(2)) != (Some(640), Some(320), None) {
+            return TestResult::Fail("ENUM_FRAMESIZES should list each size once");
+        }
+        let rate = |index: u32| {
+            m.put_u32(0, index);
+            m.put_u32(4, YUYV);
+            m.put_u32(8, 640);
+            m.put_u32(12, 480);
+            (ioctl(&dev, &m, ioc(DIR_WR, 75, 52)) == 0).then(|| m.get_u32(24))
+        };
+        if (rate(0), rate(1), rate(2)) != (Some(30), Some(60), None) {
+            return TestResult::Fail("ENUM_FRAMEINTERVALS should list those of both frames");
+        }
+        m.put_u32(0, 1);
+        m.put_u32(8, 640);
+        m.put_u32(12, 480);
+        m.put_u32(16, YUYV);
+        ioctl(&dev, &m, ioc(DIR_WR, 5, 208));
+        let first = dev.lock().control.frame_index;
+        m.put_u32(0, 1);
+        m.put_u32(12, 1);
+        m.put_u32(16, 60);
+        ioctl(&dev, &m, ioc(DIR_WR, 22, 204));
+        let control = dev.lock().control;
+        if first != 1 || (control.frame_index, control.frame_interval) != (2, 166_666) {
+            return TestResult::Fail("S_PARM should take the frame that has the interval");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", frames_of_one_size_count_once);
 
     /// deliver_frame fills a queued buffer, raises POLL_IN, stamps a capture
     /// timestamp, and the readiness clears once the buffer is dequeued.

@@ -14,9 +14,9 @@
 
 use super::descriptor::{
     DescError, FormatFrameBased, FormatMjpeg, FormatStreamBased, FormatUncompressed,
-    FrameFrameBased, FrameMjpeg, FrameUncompressed, CS_INTERFACE, GUID_FORMAT_NV12,
-    GUID_FORMAT_YUY2, VS_FORMAT_FRAME_BASED, VS_FORMAT_MJPEG, VS_FORMAT_STREAM_BASED,
-    VS_FORMAT_UNCOMPRESSED, VS_FRAME_FRAME_BASED, VS_FRAME_MJPEG, VS_FRAME_UNCOMPRESSED,
+    FrameFrameBased, FrameMjpeg, FrameUncompressed, CS_INTERFACE, VS_COLORFORMAT,
+    VS_FORMAT_FRAME_BASED, VS_FORMAT_MJPEG, VS_FORMAT_STREAM_BASED, VS_FORMAT_UNCOMPRESSED,
+    VS_FRAME_FRAME_BASED, VS_FRAME_MJPEG, VS_FRAME_UNCOMPRESSED,
 };
 use alloc::vec::Vec;
 
@@ -32,8 +32,13 @@ pub enum PixelFmt {
     Yuyv,
     /// Semi-planar NV12 4:2:0. Raw delivery.
     Nv12,
-    /// Frame-based compressed (H.264, H.265). Passthrough.
+    /// Uncompressed, in one of the other layouts that V4L2 has a name for.
+    /// Raw delivery.
+    Raw(&'static RawFormat),
+    /// Frame-based compressed H.264. Passthrough.
     FrameBased,
+    /// Frame-based compressed H.265. Passthrough.
+    Hevc,
     /// Stream-based transport (e.g. MPEG-2 TS, `VS_FORMAT_STREAM_BASED`).
     /// Segment boundaries are in-band, so frame size comes from
     /// Probe/Commit `dwMaxVideoFrameSize`, not frame descriptors —
@@ -47,14 +52,113 @@ pub enum PixelFmt {
     Unknown,
 }
 
+/// An uncompressed format of `uvc_fmts` other than YUYV and NV12.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RawFormat {
+    pub fourcc: u32,
+    /// Bits of a pixel, those of all planes together.
+    pub bits: u8,
+    /// What `VIDIOC_ENUM_FMT` calls it (`v4l_fill_fmtdesc`).
+    pub description: &'static str,
+}
+
+impl RawFormat {
+    const fn new(fourcc: &[u8; 4], bits: u8, description: &'static str) -> Self {
+        RawFormat {
+            fourcc: u32::from_le_bytes(*fourcc),
+            bits,
+            description,
+        }
+    }
+
+    /// The format that V4L2 calls `fourcc`.
+    pub fn named(fourcc: u32) -> Option<&'static Self> {
+        let mut formats = RAW_FORMATS.iter().map(|(_, format)| format);
+        formats.find(|format| format.fourcc == fourcc)
+    }
+
+    /// `uvc_v4l2_get_bytesperline`: in a 4:2:0 format, which has 12 bits for
+    /// each pixel, a line is one of the luma plane.
+    pub fn bytes_per_line(&self, width: u32) -> u32 {
+        match self.bits {
+            12 => width,
+            bits => width * u32::from(bits) / 8,
+        }
+    }
+
+    /// The bytes that a frame of `pixels` pixels has.
+    pub fn frame_bytes(&self, pixels: u64) -> u64 {
+        pixels.saturating_mul(u64::from(self.bits)) / 8
+    }
+}
+
+/// What the GUIDs of a format start with, and the format.
+static RAW_FORMATS: [(&[&[u8; 4]], RawFormat); 14] = [
+    (&[b"UYVY"], RawFormat::new(b"UYVY", 16, "UYVY 4:2:2")),
+    (&[b"YV12"], RawFormat::new(b"YV12", 12, "Planar YVU 4:2:0")),
+    (&[b"I420"], RawFormat::new(b"YU12", 12, "Planar YUV 4:2:0")),
+    (&[b"M420"], RawFormat::new(b"M420", 12, "YUV 4:2:0 (M420)")),
+    (
+        // The last one is `D3DFMT_L8`, which infrared cameras use.
+        &[b"Y800", b"Y8  ", b"2\0\0\0"],
+        RawFormat::new(b"GREY", 8, "8-bit Greyscale"),
+    ),
+    (&[b"Y10 "], RawFormat::new(b"Y10 ", 16, "10-bit Greyscale")),
+    (&[b"Y12 "], RawFormat::new(b"Y12 ", 16, "12-bit Greyscale")),
+    (&[b"Y16 "], RawFormat::new(b"Y16 ", 16, "16-bit Greyscale")),
+    (
+        &[b"BY8 ", b"BA81"],
+        RawFormat::new(b"BA81", 8, "8-bit Bayer BGBG/GRGR"),
+    ),
+    (
+        &[b"GBRG"],
+        RawFormat::new(b"GBRG", 8, "8-bit Bayer GBGB/RGRG"),
+    ),
+    (
+        &[b"GRBG"],
+        RawFormat::new(b"GRBG", 8, "8-bit Bayer GRGR/BGBG"),
+    ),
+    (
+        &[b"RGGB"],
+        RawFormat::new(b"RGGB", 8, "8-bit Bayer RGRG/GBGB"),
+    ),
+    (&[b"RGBP"], RawFormat::new(b"RGBP", 16, "16-bit RGB 5-6-5")),
+    (&[b"Z16 "], RawFormat::new(b"Z16 ", 16, "16-bit Depth")),
+];
+
 impl PixelFmt {
+    /// `uvc_format_by_guid`: the format of an uncompressed or frame-based
+    /// format descriptor.
+    pub fn from_guid(guid: &[u8; 16]) -> Self {
+        /// The rest of a GUID that starts with a name.
+        const NAMED: [u8; 12] = [0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71];
+        /// The same in `KSDATAFORMAT_SUBTYPE_L8_IR`.
+        const INFRARED: [u8; 12] = [2, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71];
+        let [a, b, c, d, rest @ ..] = *guid;
+        let name = [a, b, c, d];
+        if rest != NAMED && (rest != INFRARED || name != *b"2\0\0\0") {
+            return PixelFmt::Unknown;
+        }
+        match &name {
+            b"YUY2" => PixelFmt::Yuyv,
+            b"NV12" => PixelFmt::Nv12,
+            b"MJPG" => PixelFmt::Mjpeg,
+            b"H264" => PixelFmt::FrameBased,
+            b"H265" | b"HEVC" => PixelFmt::Hevc,
+            _ => RAW_FORMATS
+                .iter()
+                .find(|(names, _)| names.iter().any(|known| **known == name))
+                .map_or(PixelFmt::Unknown, |(_, format)| PixelFmt::Raw(format)),
+        }
+    }
+
     /// Whether the length of a frame varies with what is on it
-    /// (`UVC_FMT_FLAG_COMPRESSED`). A frame-based format counts as such
-    /// whatever its `bVariableSize` says: all of them are H.264 here.
+    /// (`UVC_FMT_FLAG_COMPRESSED`). H.264 and H.265 count as such whatever
+    /// the descriptor's `bVariableSize` says.
     pub const fn is_compressed(self) -> bool {
         matches!(
             self,
-            PixelFmt::Mjpeg | PixelFmt::FrameBased | PixelFmt::StreamBased
+            PixelFmt::Mjpeg | PixelFmt::FrameBased | PixelFmt::Hevc | PixelFmt::StreamBased
         )
     }
 
@@ -63,14 +167,15 @@ impl PixelFmt {
     /// The built-in node's format table (`v4l2_ioctl::uvc_to_v4l2_formats`)
     /// and the loadable `uvcvideo.ko`'s format lookup both use this one
     /// mapping, so a format the node advertises is the format the module
-    /// commits. Frame-based formats are named H.264 (Linux `uvc_fmts[]`
-    /// maps the frame-based H.264 GUID the same way).
+    /// commits.
     pub const fn v4l2_fourcc(self) -> Option<u32> {
         match self {
             PixelFmt::Yuyv => Some(u32::from_le_bytes(*b"YUYV")),
             PixelFmt::Nv12 => Some(u32::from_le_bytes(*b"NV12")),
             PixelFmt::Mjpeg => Some(u32::from_le_bytes(*b"MJPG")),
+            PixelFmt::Raw(format) => Some(format.fourcc),
             PixelFmt::FrameBased => Some(u32::from_le_bytes(*b"H264")),
+            PixelFmt::Hevc => Some(u32::from_le_bytes(*b"HEVC")),
             PixelFmt::StreamBased | PixelFmt::Unknown => None,
         }
     }
@@ -96,6 +201,28 @@ pub struct FrameMode {
 }
 
 impl FrameMode {
+    /// As `uvc_parse_frame` leaves a frame: no interval is 0, and the default
+    /// one is not outside the others.
+    fn tidied(mut self) -> Self {
+        let intervals = self.frame_intervals.iter_mut();
+        let intervals = intervals.chain(&mut self.continuous_min);
+        let intervals = intervals.chain(&mut self.continuous_max);
+        for interval in intervals.chain(&mut self.continuous_step) {
+            *interval = (*interval).max(1);
+        }
+        let (first, last) = match self.frame_intervals.as_slice() {
+            [] => (self.continuous_min, self.continuous_max),
+            [first, .., last] => (Some(*first), Some(*last)),
+            [only] => (Some(*only), Some(*only)),
+        };
+        if let (Some(first), Some(last)) = (first, last) {
+            if first <= last {
+                self.default_frame_interval = self.default_frame_interval.clamp(first, last);
+            }
+        }
+        self
+    }
+
     /// True iff the given interval (100 ns) is supported by this frame mode.
     pub fn supports_interval(&self, interval_100ns: u32) -> bool {
         if !self.frame_intervals.is_empty() {
@@ -193,6 +320,10 @@ pub struct StreamFormat {
     /// is already discriminated into `pixel_fmt` at parse time.
     pub guid_format: Option<[u8; 16]>,
     pub default_frame_index: u8,
+    /// `bColorPrimaries`, `bTransferCharacteristics` and
+    /// `bMatrixCoefficients` of the format's colour matching descriptor, if
+    /// it has one.
+    pub color: Option<[u8; 3]>,
     pub frames: Vec<FrameMode>,
 }
 
@@ -295,6 +426,7 @@ pub fn parse_streaming_descriptors(blob: &[u8]) -> Result<Vec<StreamFormat>, Str
                         pixel_fmt: PixelFmt::Mjpeg,
                         guid_format: None,
                         default_frame_index: f.default_frame_index,
+                        color: None,
                         frames: Vec::new(),
                     });
                 }
@@ -313,24 +445,18 @@ pub fn parse_streaming_descriptors(blob: &[u8]) -> Result<Vec<StreamFormat>, Str
                         default_frame_interval: fr.default_frame_interval,
                     };
                     if let Some(fmt) = formats.last_mut() {
-                        fmt.frames.push(mode);
+                        fmt.frames.push(mode.tidied());
                     }
                 }
             }
             VS_FORMAT_UNCOMPRESSED => {
                 if let Ok(f) = FormatUncompressed::parse(slice) {
-                    let pixel_fmt = if f.guid == GUID_FORMAT_YUY2 {
-                        PixelFmt::Yuyv
-                    } else if f.guid == GUID_FORMAT_NV12 {
-                        PixelFmt::Nv12
-                    } else {
-                        PixelFmt::Unknown
-                    };
                     formats.push(StreamFormat {
                         format_index: f.format_index,
-                        pixel_fmt,
+                        pixel_fmt: PixelFmt::from_guid(&f.guid),
                         guid_format: None,
                         default_frame_index: f.default_frame_index,
+                        color: None,
                         frames: Vec::new(),
                     });
                 }
@@ -349,18 +475,18 @@ pub fn parse_streaming_descriptors(blob: &[u8]) -> Result<Vec<StreamFormat>, Str
                         default_frame_interval: fr.default_frame_interval,
                     };
                     if let Some(fmt) = formats.last_mut() {
-                        fmt.frames.push(mode);
+                        fmt.frames.push(mode.tidied());
                     }
                 }
             }
             VS_FORMAT_FRAME_BASED => {
                 if let Ok(f) = FormatFrameBased::parse(slice) {
-                    let _ = f;
                     formats.push(StreamFormat {
-                        format_index: slice[3],
-                        pixel_fmt: PixelFmt::FrameBased,
+                        format_index: f.format_index,
+                        pixel_fmt: PixelFmt::from_guid(&f.guid_format),
                         guid_format: None,
-                        default_frame_index: slice[22],
+                        default_frame_index: f.default_frame_index,
+                        color: None,
                         frames: Vec::new(),
                     });
                 }
@@ -379,7 +505,7 @@ pub fn parse_streaming_descriptors(blob: &[u8]) -> Result<Vec<StreamFormat>, Str
                         default_frame_interval: fr.default_frame_interval,
                     };
                     if let Some(fmt) = formats.last_mut() {
-                        fmt.frames.push(mode);
+                        fmt.frames.push(mode.tidied());
                     }
                 }
             }
@@ -401,11 +527,17 @@ pub fn parse_streaming_descriptors(blob: &[u8]) -> Result<Vec<StreamFormat>, Str
                         pixel_fmt: PixelFmt::StreamBased,
                         guid_format: Some(f.guid_format),
                         default_frame_index: 0,
+                        color: None,
                         frames: Vec::new(),
                     });
                 }
             }
-            _ => { /* VS_INPUT_HEADER, VS_OUTPUT_HEADER, colorimetry — skip */ }
+            VS_COLORFORMAT if slice.len() >= 6 => {
+                if let Some(fmt) = formats.last_mut() {
+                    fmt.color = Some([slice[3], slice[4], slice[5]]);
+                }
+            }
+            _ => { /* VS_INPUT_HEADER, VS_OUTPUT_HEADER, still images — skip */ }
         }
     }
 

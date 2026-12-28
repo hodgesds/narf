@@ -457,14 +457,9 @@ fn smoke_module_datapath_video_node() -> TestResult {
         }
         // OWNER is no loaded module, so the call gate refuses to enter it:
         // STREAMON must fail, not succeed with nothing streaming.
-        let start = narf_scheduler::block_on(crate::module_video::__start_for_test(
-            node,
-            narf_drivers_video::v4l2_ioctl::PixFormat {
-                width: 640,
-                height: 480,
-                fourcc: YUYV,
-            },
-        ));
+        let control = dev.lock().control;
+        let start = crate::module_video::__start_for_test(node, control);
+        let start = narf_scheduler::block_on(start);
         if start != Err(19) {
             return TestResult::Fail("STREAMON succeeded without the module answering");
         }
@@ -638,22 +633,16 @@ fn smoke_module_video_control_relay_and_interval() -> TestResult {
         }
         // The start request carries the S_PARM interval: 15 fps on the
         // default YUYV 640x480 table.
-        dev.lock().frame_interval = 666_667;
-        let mut start = crate::module_video::__start_for_test(
-            node,
-            narf_drivers_video::v4l2_ioctl::PixFormat {
-                width: 640,
-                height: 480,
-                fourcc: u32::from_le_bytes(*b"YUYV"),
-            },
-        );
+        let mut control = dev.lock().control;
+        control.frame_interval = 666_666;
+        let mut start = crate::module_video::__start_for_test(node, control);
         let mut cx = Context::from_waker(Waker::noop());
         let _ = start.as_mut().poll(&mut cx);
         let Ok([seq, op, ..]) = crate::module_video::request(0, 0, node) else {
             return TestResult::Fail("STREAMON posted no start request");
         };
         if op != crate::module_video::VIDEO_OP_START
-            || crate::module_video::interval(0, 0, node) != Ok(666_667)
+            || crate::module_video::interval(0, 0, node) != Ok(666_666)
         {
             return TestResult::Fail("the start request must carry the S_PARM interval");
         }

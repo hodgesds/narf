@@ -648,20 +648,16 @@ impl Device {
     /// The camera's PROBE answer, checked exactly as the built-in binder
     /// checks it (`negotiate_and_activate_video_stream_with`).
     fn validate(&self, state: &State, bytes: &[u8]) -> Option<VsProbeCommit> {
-        if bytes.len() < VsProbeCommit::len_for(state.bcd_uvc) {
+        // A camera may leave out what only UVC 1.5 has.
+        if bytes.len() < VsProbeCommit::len_for(state.bcd_uvc).min(VsProbeCommit::LEN_V11) {
             return None;
         }
         let accepted = VsProbeCommit::decode(bytes).ok()?;
-        if bytes.len() >= VsProbeCommit::LEN_V15 {
-            if !accepted.accepted_versions_valid() {
-                return None;
-            }
-            let stream_based = state.formats.iter().any(|f| {
-                f.format_index == accepted.format_index && f.pixel_fmt == PixelFmt::StreamBased
-            });
-            if stream_based && !accepted.accepted_framing_valid() {
-                return None;
-            }
+        let stream_based = state.formats.iter().any(|f| {
+            f.format_index == accepted.format_index && f.pixel_fmt == PixelFmt::StreamBased
+        });
+        if stream_based && !accepted.accepted_framing_valid() {
+            return None;
         }
         Some(accepted)
     }

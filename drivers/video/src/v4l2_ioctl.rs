@@ -18,15 +18,16 @@
 //! - `VIDIOC_REQBUFS` / `QUERYBUF` / `QBUF` / `DQBUF` (MMAP memory).
 //! - `VIDIOC_STREAMON` / `STREAMOFF`. When the device carries
 //!   [`StreamOps`] (installed by its class driver), STREAMON first
-//!   awaits the driver's hardware start — for UVC, the PROBE/COMMIT
-//!   negotiation, endpoint configuration, `SET_INTERFACE`, and
-//!   capture-pump start — and fails the ioctl if that fails; STREAMOFF
-//!   awaits the reverse teardown before resetting local buffer state.
-//! - `VIDIOC_G_PARM` / `S_PARM` (capture frame interval). `S_PARM` stores
-//!   the requested interval, snapped to the nearest one the current frame
-//!   size supports (Linux `uvc_v4l2_set_streamparm()`), and fails with
-//!   `EBUSY` while streaming; STREAMON hands it to the class driver, which
-//!   requests it in the UVC PROBE (see [`VideoDevice::frame_interval_100ns`]).
+//!   awaits the driver's hardware start — for UVC, the COMMIT, endpoint
+//!   configuration, `SET_INTERFACE`, and capture-pump start — and fails
+//!   the ioctl if that fails; STREAMOFF awaits the reverse teardown
+//!   before resetting local buffer state.
+//! - `VIDIOC_G_PARM` / `S_PARM` (capture frame interval): the nearest one
+//!   to what was asked for that a frame of the current size supports.
+//!
+//! `TRY_FMT`, `S_FMT` and `S_PARM` ask the camera ([`StreamOps::probe`]) and
+//! answer what it says it would stream; `STREAMON` commits it to the answer
+//! of the last `S_FMT` or `S_PARM` ([`VideoDevice::control`]).
 //! - `VIDIOC_G_CTRL` / `S_CTRL` / `QUERYCTRL` / `QUERY_EXT_CTRL` /
 //!   `QUERYMENU`. Controls carry their V4L2 type: integer, boolean or menu
 //!   (power-line frequency, auto exposure), as Linux `uvc_ctrl.c` maps
@@ -78,6 +79,8 @@ use narf_memory::frame::{alloc_frame_above_min, free_frame, PhysFrame};
 use narf_memory::PhysAddr;
 
 use crate::devfs_bridge::VideoDevice;
+use crate::uvc::commit::VsProbeCommit;
+use crate::uvc::RawFormat;
 
 // ── Linux errno values (asm-generic/errno-base.h, errno.h) ─────────────────
 
@@ -184,6 +187,8 @@ const V4L2_CAP_EXT_PIX_FORMAT: u32 = 0x0020_0000;
 const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000;
 
 const V4L2_FMT_FLAG_COMPRESSED: u32 = 0x0001;
+/// `V4L2_PIX_FMT_PRIV_MAGIC`: the fields after `pix.priv` are filled in.
+const V4L2_PIX_FMT_PRIV_MAGIC: u32 = 0xfeed_cafe;
 
 const V4L2_BUF_FLAG_MAPPED: u32 = 0x0000_0001;
 const V4L2_BUF_FLAG_QUEUED: u32 = 0x0000_0002;
@@ -198,10 +203,12 @@ const V4L2_BUF_CAP_SUPPORTS_ORPHANED_BUFS: u32 = 1 << 4;
 
 /// `v4l2_captureparm.capability` — `V4L2_CAP_TIMEPERFRAME`.
 const V4L2_CAP_TIMEPERFRAME: u32 = 0x1000;
+/// `v4l2_captureparm.capturemode`.
+const V4L2_MODE_HIGHQUALITY: u32 = 1;
 
 const V4L2_FRMSIZE_TYPE_DISCRETE: u32 = 1;
 const V4L2_FRMIVAL_TYPE_DISCRETE: u32 = 1;
-const V4L2_FRMIVAL_TYPE_CONTINUOUS: u32 = 2;
+const V4L2_FRMIVAL_TYPE_STEPWISE: u32 = 3;
 
 const V4L2_INPUT_TYPE_CAMERA: u32 = 2;
 
@@ -387,13 +394,14 @@ impl PixFormat {
         match self.fourcc {
             V4L2_PIX_FMT_YUYV => self.width * 2,
             V4L2_PIX_FMT_NV12 => self.width,
-            _ => 0, // MJPEG and other compressed formats
+            // Nothing for MJPEG and other compressed formats.
+            other => RawFormat::named(other).map_or(0, |raw| raw.bytes_per_line(self.width)),
         }
     }
 
     /// Maximum image size in bytes (`v4l2_pix_format.sizeimage`).
     ///
-    /// 2 bytes a pixel for a compressed format; `image_size` also looks at
+    /// 2 bytes a pixel for a compressed format; `frame_bytes` also looks at
     /// what the camera says. No frame is longer than [`MAX_FRAME_BYTES`].
     ///
     /// [`MAX_FRAME_BYTES`]: crate::uvc::MAX_FRAME_BYTES
@@ -401,34 +409,65 @@ impl PixFormat {
         let pixels = u64::from(self.width) * u64::from(self.height);
         let bytes = match self.fourcc {
             V4L2_PIX_FMT_NV12 => pixels.saturating_mul(3) / 2,
-            _ => pixels.saturating_mul(2),
+            V4L2_PIX_FMT_YUYV => pixels.saturating_mul(2),
+            other => RawFormat::named(other)
+                .map_or(pixels.saturating_mul(2), |raw| raw.frame_bytes(pixels)),
         };
         bytes.min(u64::from(crate::uvc::MAX_FRAME_BYTES)) as u32
     }
 }
 
-/// A supported discrete resolution plus its frame intervals (seconds/frame).
+/// One frame descriptor of a format: a resolution and its intervals, which are
+/// in units of 100 ns as the camera has them.
 #[derive(Clone, Debug)]
 pub struct FrameSize {
+    /// UVC `bFrameIndex`.
+    pub index: u8,
     pub width: u32,
     pub height: u32,
     /// The most bytes the camera says a frame has, 0 if it does not (UVC
     /// `dwMaxVideoFrameBufferSize`).
     pub max_frame_bytes: u32,
-    /// `(numerator, denominator)` seconds-per-frame, e.g. `(1, 30)` = 30 fps.
-    /// For a continuous range this holds just the frame's default.
-    pub intervals: Vec<(u32, u32)>,
-    /// A continuous interval range, `(min, max, step)` in 100 ns units (UVC
+    pub default_interval: u32,
+    /// The intervals there are; none for a continuous range.
+    pub intervals: Vec<u32>,
+    /// A continuous interval range, `(min, max, step)` (UVC
     /// `bFrameIntervalType` 0). `None` for a discrete list.
     pub continuous: Option<(u32, u32, u32)>,
+}
+
+/// `colorspace`, `xfer_func` and `ycbcr_enc` of `v4l2_pix_format`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Colors(pub u32, pub u32, pub u32);
+
+impl Colors {
+    /// `uvc_colorspace`, `uvc_xfer_func` and `uvc_ycbcr_enc`: what a colour
+    /// matching descriptor says, and sRGB where there is none.
+    fn told(descriptor: Option<[u8; 3]>) -> Self {
+        const COLORSPACES: [u32; 6] = [0, V4L2_COLORSPACE_SRGB, 5, 6, 1, 2];
+        const XFER_FUNCS: [u32; 8] = [0, 1, 1, 1, 1, 4, 5, 2];
+        const YCBCR_ENCS: [u32; 6] = [0, 2, 1, 1, 1, 8];
+        let Some([primaries, transfer, matrix]) = descriptor else {
+            return Colors(V4L2_COLORSPACE_SRGB, 0, 0);
+        };
+        let of = |table: &[u32], index: u8| table.get(usize::from(index)).copied().unwrap_or(0);
+        Colors(
+            of(&COLORSPACES, primaries),
+            of(&XFER_FUNCS, transfer),
+            of(&YCBCR_ENCS, matrix),
+        )
+    }
 }
 
 /// A supported pixel format for `VIDIOC_ENUM_FMT`.
 #[derive(Clone, Debug)]
 pub struct FmtEntry {
+    /// UVC `bFormatIndex`.
+    pub index: u8,
     pub fourcc: u32,
     pub description: String,
     pub compressed: bool,
+    pub colors: Colors,
     pub sizes: Vec<FrameSize>,
 }
 
@@ -527,6 +566,10 @@ impl ControlState {
 /// or cannot complete the streaming negotiation).
 pub type StreamHookFuture = Pin<Box<dyn Future<Output = Result<(), i64>> + Send>>;
 
+/// Future returned by [`StreamOps::probe`]: what the camera would stream, or
+/// the positive Linux errno the ioctl fails with.
+pub type ProbeHookFuture = Pin<Box<dyn Future<Output = Result<VsProbeCommit, i64>> + Send>>;
+
 /// Hardware streaming hooks for a video device, installed by the class
 /// driver that owns the hardware (e.g. the USB Video Class driver in
 /// `narf-drivers-usb`) via
@@ -534,13 +577,16 @@ pub type StreamHookFuture = Pin<Box<dyn Future<Output = Result<(), i64>> + Send>
 ///
 /// The contract (see `drivers/usb/specification/spec.md` §3):
 ///
-/// - `start` runs the full device streaming negotiation for the format
-///   most recently committed by `VIDIOC_S_FMT` — for UVC: VS
-///   PROBE/COMMIT, endpoint configuration, `SET_INTERFACE` to the
-///   negotiated alternate setting, and capture-pump start. It is
-///   awaited by `VIDIOC_STREAMON` *before* the device is marked
-///   streaming; an `Err` fails the ioctl and the device stays
-///   non-streaming (no silent black stream).
+/// - `probe` asks the camera for a format, frame and interval of the node's
+///   table and answers what it says it would stream (UVC VS PROBE), with
+///   `max_video_frame_size` as `uvc_fixup_video_ctrl` corrects it. Nothing
+///   that streams changes by it. It is awaited by `VIDIOC_TRY_FMT`,
+///   `VIDIOC_S_FMT` and `VIDIOC_S_PARM`.
+/// - `start` has the camera stream what it answered — for UVC: VS COMMIT,
+///   endpoint configuration, `SET_INTERFACE` to the negotiated alternate
+///   setting, and capture-pump start. It is awaited by `VIDIOC_STREAMON`
+///   *before* the device is marked streaming; an `Err` fails the ioctl and
+///   the device stays non-streaming (no silent black stream).
 /// - `stop` reverses `start`: it requests the capture pump to stop and
 ///   releases the streaming alternate setting. It is awaited by
 ///   `VIDIOC_STREAMOFF` before the local buffer state is reset, and by
@@ -551,7 +597,8 @@ pub type StreamHookFuture = Pin<Box<dyn Future<Output = Result<(), i64>> + Send>
 /// behaviour (synthetic/fixture nodes fed through `deliver_frame`).
 #[derive(Copy, Clone, Debug)]
 pub struct StreamOps {
-    pub start: fn(node: usize, format: PixFormat) -> StreamHookFuture,
+    pub probe: fn(node: usize, wish: VsProbeCommit) -> ProbeHookFuture,
+    pub start: fn(node: usize, control: VsProbeCommit) -> StreamHookFuture,
     pub stop: fn(node: usize) -> StreamHookFuture,
 }
 
@@ -829,49 +876,42 @@ impl V4l2Buffer {
 /// Default format table for a camera that has not published real descriptors
 /// yet: YUYV 640×480 / 1280×720 and MJPEG 1280×720 / 1920×1080, all at 30 fps.
 pub fn default_formats() -> Vec<FmtEntry> {
+    let size = |index, width, height, intervals| FrameSize {
+        index,
+        width,
+        height,
+        max_frame_bytes: 0,
+        default_interval: DEFAULT_FRAME_INTERVAL,
+        intervals,
+        continuous: None,
+    };
+    let format = |index, fourcc, description: &str, compressed, sizes| FmtEntry {
+        index,
+        fourcc,
+        description: String::from(description),
+        compressed,
+        colors: Colors::told(None),
+        sizes,
+    };
+    let fps30 = || vec![DEFAULT_FRAME_INTERVAL];
     vec![
-        FmtEntry {
-            fourcc: V4L2_PIX_FMT_YUYV,
-            description: String::from("YUYV 4:2:2"),
-            compressed: false,
-            sizes: vec![
-                FrameSize {
-                    width: 640,
-                    height: 480,
-                    max_frame_bytes: 0,
-                    intervals: vec![(1, 30), (1, 15)],
-                    continuous: None,
-                },
-                FrameSize {
-                    width: 1280,
-                    height: 720,
-                    max_frame_bytes: 0,
-                    intervals: vec![(1, 30)],
-                    continuous: None,
-                },
+        format(
+            1,
+            V4L2_PIX_FMT_YUYV,
+            "YUYV 4:2:2",
+            false,
+            vec![
+                size(1, 640, 480, vec![DEFAULT_FRAME_INTERVAL, 666_666]),
+                size(2, 1280, 720, fps30()),
             ],
-        },
-        FmtEntry {
-            fourcc: V4L2_PIX_FMT_MJPEG,
-            description: String::from("Motion-JPEG"),
-            compressed: true,
-            sizes: vec![
-                FrameSize {
-                    width: 1280,
-                    height: 720,
-                    max_frame_bytes: 0,
-                    intervals: vec![(1, 30)],
-                    continuous: None,
-                },
-                FrameSize {
-                    width: 1920,
-                    height: 1080,
-                    max_frame_bytes: 0,
-                    intervals: vec![(1, 30)],
-                    continuous: None,
-                },
-            ],
-        },
+        ),
+        format(
+            2,
+            V4L2_PIX_FMT_MJPEG,
+            "Motion-JPEG",
+            true,
+            vec![size(1, 1280, 720, fps30()), size(2, 1920, 1080, fps30())],
+        ),
     ]
 }
 
@@ -903,9 +943,11 @@ fn pixelfmt_fourcc(p: crate::uvc::PixelFmt) -> Option<(u32, &'static str, bool)>
     let shared = p.v4l2_fourcc()?;
     let entry = match p {
         PixelFmt::Yuyv => (V4L2_PIX_FMT_YUYV, "YUYV 4:2:2", false),
-        PixelFmt::Nv12 => (V4L2_PIX_FMT_NV12, "NV12 4:2:0", false),
+        PixelFmt::Nv12 => (V4L2_PIX_FMT_NV12, "Y/UV 4:2:0", false),
         PixelFmt::Mjpeg => (V4L2_PIX_FMT_MJPEG, "Motion-JPEG", true),
+        PixelFmt::Raw(raw) => (raw.fourcc, raw.description, false),
         PixelFmt::FrameBased => (fourcc(b'H', b'2', b'6', b'4'), "H.264", true),
+        PixelFmt::Hevc => (fourcc(b'H', b'E', b'V', b'C'), "HEVC", true),
         // Stream-based transports have no V4L2 fourcc (#2524,
         // Linux parity): Linux `uvc_parse_format()`
         // (`drivers/media/usb/uvc/uvc_driver.c`) rejects
@@ -985,80 +1027,93 @@ fn simplify_fraction(
     (y, x)
 }
 
-/// A `(numerator, denominator)` seconds-per-frame fraction in 100 ns units,
-/// rounded to the nearest unit (Linux `v4l2_fraction_to_interval()`
-/// truncates; rounding keeps 1/30 at 333333 either way). 0 for a zero
-/// fraction, which `VIDIOC_S_PARM` takes as a request for the default
-/// rate; saturates at `u32::MAX`.
-pub fn fract_to_interval(numerator: u32, denominator: u32) -> u32 {
-    if numerator == 0 || denominator == 0 {
-        return 0;
+/// `v4l2_fraction_to_interval`: `numerator / denominator` seconds in units of
+/// 100 ns, and the longest interval for a fraction that is none.
+pub fn fraction_to_interval(numerator: u32, denominator: u32) -> u32 {
+    if denominator == 0 {
+        return u32::MAX;
     }
-    let den = u64::from(denominator);
-    let v = (u64::from(numerator) * 10_000_000 + den / 2) / den;
-    v.clamp(1, u64::from(u32::MAX)) as u32
+    let interval = u64::from(numerator) * 10_000_000 / u64::from(denominator);
+    interval.min(u64::from(u32::MAX)) as u32
 }
 
-/// The frame interval used when the application never set one: 30 fps,
-/// the rate the built-in driver has always requested.
+/// 30 frames in a second.
 pub const DEFAULT_FRAME_INTERVAL: u32 = 333_333;
 
-/// The interval a frame size supports nearest `want` (100 ns units), as
-/// `(interval, (numerator, denominator))` — Linux
-/// `uvc_try_frame_interval()`: a discrete list answers its closest entry
-/// (the later one on a tie, as Linux's walk does; reported with that
-/// entry's own fraction), a continuous range clamps
-/// `want` into it and rounds to the nearest step. `want` 0 asks for
-/// [`DEFAULT_FRAME_INTERVAL`].
-pub fn nearest_frame_interval(size: &FrameSize, want: u32) -> (u32, (u32, u32)) {
-    let want = if want == 0 {
-        DEFAULT_FRAME_INTERVAL
-    } else {
-        want
-    };
+/// `uvc_try_frame_interval`: the interval a frame size supports nearest
+/// `want`. A discrete list answers its closest entry (the later one on a tie,
+/// as Linux's walk does), a continuous range clamps `want` into it and rounds
+/// to the nearest step.
+pub fn nearest_frame_interval(size: &FrameSize, want: u32) -> u32 {
     if let Some((min, max, step)) = size.continuous {
         let clamped = want.clamp(min, max);
-        let snapped = if step == 0 {
-            clamped
-        } else {
-            let steps = (u64::from(clamped - min) + u64::from(step) / 2) / u64::from(step);
-            (u64::from(min) + steps * u64::from(step)).min(u64::from(max)) as u32
-        };
-        return (snapped, interval_to_fract(snapped));
+        if step == 0 {
+            return clamped;
+        }
+        let steps = (u64::from(clamped - min) + u64::from(step) / 2) / u64::from(step);
+        return (u64::from(min) + steps * u64::from(step)).min(u64::from(max)) as u32;
     }
-    size.intervals
-        .iter()
-        .rev()
-        .map(|&(n, d)| (fract_to_interval(n, d), (n, d)))
-        .min_by_key(|&(iv, _)| iv.abs_diff(want))
-        .unwrap_or((want, interval_to_fract(want)))
+    let intervals = size.intervals.iter().rev().copied();
+    let nearest = intervals.min_by_key(|interval| interval.abs_diff(want));
+    nearest.unwrap_or(size.default_interval)
 }
 
-/// The interval `format` streams at when `requested` (100 ns units, 0 for
-/// none) was asked for: the nearest one its frame size supports, or the
-/// request itself when the table has no such size.
-pub fn effective_frame_interval(
+/// What to ask a camera for to get frames of `size` in `format`: those three
+/// alone, everything else is for it to say.
+fn wish(format: &FmtEntry, size: &FrameSize, interval: u32) -> VsProbeCommit {
+    VsProbeCommit {
+        hint: 1,
+        format_index: format.index,
+        frame_index: size.index,
+        frame_interval: nearest_frame_interval(size, interval),
+        ..Default::default()
+    }
+}
+
+/// The format and frame that `control` names.
+fn named<'t>(
+    formats: &'t [FmtEntry],
+    control: &VsProbeCommit,
+) -> Option<(&'t FmtEntry, &'t FrameSize)> {
+    let format = formats.iter().find(|f| f.index == control.format_index)?;
+    let mut sizes = format.sizes.iter();
+    let size = sizes.find(|s| s.index == control.frame_index)?;
+    Some((format, size))
+}
+
+/// What a camera would answer that takes `wish` as it is and says no more than
+/// its descriptors do.
+pub fn agreed(formats: &[FmtEntry], mut wish: VsProbeCommit) -> VsProbeCommit {
+    if let Some((format, size)) = named(formats, &wish) {
+        wish.max_video_frame_size = frame_bytes(format, size);
+    }
+    wish
+}
+
+/// The format a node of `formats` starts with, as an application sees it and
+/// as the camera is asked for it. A camera that has said what it streams by
+/// default starts with that (`uvc_video_init`).
+pub(crate) fn initial_format(
     formats: &[FmtEntry],
-    format: &PixFormat,
-    requested: u32,
-) -> (u32, (u32, u32)) {
-    formats
-        .iter()
-        .find(|f| f.fourcc == format.fourcc)
-        .and_then(|f| {
-            f.sizes
-                .iter()
-                .find(|s| s.width == format.width && s.height == format.height)
-        })
-        .map(|size| nearest_frame_interval(size, requested))
-        .unwrap_or_else(|| {
-            let want = if requested == 0 {
-                DEFAULT_FRAME_INTERVAL
-            } else {
-                requested
-            };
-            (want, interval_to_fract(want))
-        })
+    told: Option<VsProbeCommit>,
+) -> (PixFormat, VsProbeCommit) {
+    let told = told.filter(|control| named(formats, control).is_some());
+    let first = || {
+        let format = formats.first()?;
+        let size = format.sizes.first()?;
+        Some(agreed(formats, wish(format, size, size.default_interval)))
+    };
+    let control = told.or_else(first).unwrap_or_default();
+    let format = named(formats, &control).map(|(format, size)| pix_format(format, size));
+    (format.unwrap_or_else(default_pix_format), control)
+}
+
+fn pix_format(format: &FmtEntry, size: &FrameSize) -> PixFormat {
+    PixFormat {
+        width: size.width,
+        height: size.height,
+        fourcc: format.fourcc,
+    }
 }
 
 /// Build a V4L2 `ENUM_FMT` table from parsed UVC streaming descriptors
@@ -1076,27 +1131,19 @@ pub fn uvc_to_v4l2_formats(formats: &[crate::uvc::StreamFormat]) -> Vec<FmtEntry
         };
         let mut sizes = Vec::new();
         for fm in &f.frames {
-            let mut intervals: Vec<(u32, u32)> = fm
-                .frame_intervals
-                .iter()
-                .map(|&i| interval_to_fract(i))
-                .collect();
             let continuous = match (fm.continuous_min, fm.continuous_max) {
                 (Some(min), Some(max)) if fm.frame_intervals.is_empty() && min <= max => {
                     Some((min, max, fm.continuous_step.unwrap_or(0)))
                 }
                 _ => None,
             };
-            if intervals.is_empty() {
-                // Continuous interval range: the list keeps the default rate,
-                // ENUM_FRAMEINTERVALS reports the range itself.
-                intervals.push(interval_to_fract(fm.default_frame_interval));
-            }
             sizes.push(FrameSize {
+                index: fm.frame_index,
                 width: fm.width as u32,
                 height: fm.height as u32,
                 max_frame_bytes: fm.max_frame_bytes,
-                intervals,
+                default_interval: fm.default_frame_interval,
+                intervals: fm.frame_intervals.clone(),
                 continuous,
             });
         }
@@ -1104,29 +1151,15 @@ pub fn uvc_to_v4l2_formats(formats: &[crate::uvc::StreamFormat]) -> Vec<FmtEntry
             continue;
         }
         out.push(FmtEntry {
+            index: f.format_index,
             fourcc: fourcc_val,
             description: String::from(desc),
             compressed,
+            colors: Colors::told(f.color),
             sizes,
         });
     }
     out
-}
-
-/// Initial capture format for a device: the first format's first frame size, or
-/// the library default when the table is empty.
-pub fn pix_format_from(formats: &[FmtEntry]) -> PixFormat {
-    match formats
-        .first()
-        .and_then(|f| f.sizes.first().map(|s| (f.fourcc, s)))
-    {
-        Some((fourcc_val, s)) => PixFormat {
-            width: s.width,
-            height: s.height,
-            fourcc: fourcc_val,
-        },
-        None => default_pix_format(),
-    }
 }
 
 // ── mmap integration ───────────────────────────────────────────────────────
@@ -1238,12 +1271,17 @@ fn is_queue_request(cmd: u32) -> bool {
     )
 }
 
-/// The requests that set the queue up, start or stop it, or change the format
-/// that it is made for. They go one at a time ([`VideoDevice::queue_lock`]).
+/// The requests that set the queue up, start or stop it, or ask the camera for
+/// a format. They go one at a time ([`VideoDevice::queue_lock`]).
 fn changes_queue(cmd: u32) -> bool {
     matches!(
         cmd,
-        VIDIOC_S_FMT | VIDIOC_REQBUFS | VIDIOC_STREAMON | VIDIOC_STREAMOFF
+        VIDIOC_S_FMT
+            | VIDIOC_TRY_FMT
+            | VIDIOC_S_PARM
+            | VIDIOC_REQBUFS
+            | VIDIOC_STREAMON
+            | VIDIOC_STREAMOFF
     )
 }
 
@@ -1473,8 +1511,8 @@ async fn handle(
         VIDIOC_QUERYCAP => query_cap(dev, b),
         VIDIOC_ENUM_FMT => enum_fmt(dev, b),
         VIDIOC_G_FMT => g_fmt(dev, b),
-        VIDIOC_S_FMT => s_fmt(dev, b, true),
-        VIDIOC_TRY_FMT => s_fmt(dev, b, false),
+        VIDIOC_S_FMT => s_fmt(dev, b, true).await,
+        VIDIOC_TRY_FMT => s_fmt(dev, b, false).await,
         VIDIOC_ENUM_FRAMESIZES => enum_framesizes(dev, b),
         VIDIOC_ENUM_FRAMEINTERVALS => enum_frameintervals(dev, b),
         VIDIOC_REQBUFS => reqbufs(dev, b, events),
@@ -1485,7 +1523,7 @@ async fn handle(
         VIDIOC_STREAMON => streamon(dev, b, true, events).await,
         VIDIOC_STREAMOFF => streamon(dev, b, false, events).await,
         VIDIOC_G_PARM => g_parm(dev, b),
-        VIDIOC_S_PARM => s_parm(dev, b),
+        VIDIOC_S_PARM => s_parm(dev, b).await,
         VIDIOC_G_CTRL => g_ctrl(dev, b).await,
         VIDIOC_S_CTRL => s_ctrl(dev, b, events).await,
         VIDIOC_QUERYCTRL => queryctrl(dev, b),
@@ -1530,27 +1568,25 @@ fn enum_fmt(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     let Some(fmt) = g.formats.get(index) else {
         return errno(EINVAL);
     };
-    wr_u32(
-        b,
-        8,
-        if fmt.compressed {
-            V4L2_FMT_FLAG_COMPRESSED
-        } else {
-            0
-        },
-    ); // flags
+    b[8..].fill(0);
+    if fmt.compressed {
+        wr_u32(b, 8, V4L2_FMT_FLAG_COMPRESSED); // flags
+    }
     wr_cstr(b, 12, 32, &fmt.description); // description[32]
     wr_u32(b, 44, fmt.fourcc); // pixelformat
-    wr_u32(b, 48, 0); // mbus_code
     0
 }
 
-/// Write the `v4l2_pix_format` prefix of a `v4l2_format` buffer.
+/// Write the `v4l2_format` for `fmt`, whose frames have up to `sizeimage` bytes.
 ///
 /// `fmt.pix` begins at **offset 8**, not 4: the `v4l2_format` union is
 /// 8-byte aligned because `v4l2_window` (a union member) holds pointers, so
 /// the `__u32 type` is followed by 4 bytes of padding.
-fn write_pix_format(b: &mut [u8], fmt: &PixFormat, sizeimage: u32) {
+fn write_pix_format(b: &mut [u8], formats: &[FmtEntry], fmt: &PixFormat, sizeimage: u32) {
+    let entry = formats.iter().find(|f| f.fourcc == fmt.fourcc);
+    let Colors(colorspace, xfer_func, ycbcr_enc) =
+        entry.map_or(Colors::told(None), |entry| entry.colors);
+    b.fill(0);
     wr_u32(b, 0, V4L2_BUF_TYPE_VIDEO_CAPTURE); // type
     wr_u32(b, 8, fmt.width); // pix.width
     wr_u32(b, 12, fmt.height); // pix.height
@@ -1558,88 +1594,101 @@ fn write_pix_format(b: &mut [u8], fmt: &PixFormat, sizeimage: u32) {
     wr_u32(b, 20, V4L2_FIELD_NONE); // pix.field
     wr_u32(b, 24, fmt.bytesperline()); // pix.bytesperline
     wr_u32(b, 28, sizeimage); // pix.sizeimage
-    wr_u32(b, 32, V4L2_COLORSPACE_SRGB); // pix.colorspace
+    wr_u32(b, 32, colorspace); // pix.colorspace
+    wr_u32(b, 36, V4L2_PIX_FMT_PRIV_MAGIC); // pix.priv
+    wr_u32(b, 44, ycbcr_enc); // pix.ycbcr_enc
+    wr_u32(b, 52, xfer_func); // pix.xfer_func
 }
 
 fn g_fmt(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
-    let (fmt, sizeimage) = {
-        let g = dev.lock();
-        (g.format, image_size(&g.formats, &g.format))
-    };
-    for byte in b.iter_mut() {
-        *byte = 0;
-    }
-    write_pix_format(b, &fmt, sizeimage);
+    let g = dev.lock();
+    write_pix_format(b, &g.formats, &g.format, g.control.max_video_frame_size);
     0
 }
 
-/// `sizeimage` of `fmt`, and the length of a buffer for it: for a compressed
-/// format as much as the camera says a frame has, if that is more than
+/// The most bytes a frame of `size` has, as far as the descriptors tell: for a
+/// compressed format what the camera says there, if that is more than
 /// [`PixFormat::sizeimage`].
-fn image_size(formats: &[FmtEntry], fmt: &PixFormat) -> u32 {
-    let told = formats
-        .iter()
-        .filter(|f| f.compressed && f.fourcc == fmt.fourcc)
-        .flat_map(|f| &f.sizes)
-        .filter(|s| (s.width, s.height) == (fmt.width, fmt.height))
-        .map(|s| s.max_frame_bytes)
-        .max()
-        .unwrap_or(0);
-    fmt.sizeimage().max(told.min(crate::uvc::MAX_FRAME_BYTES))
-}
-
-/// Resolve a requested (fourcc,w,h) to the closest supported format.
-fn resolve_format(formats: &[FmtEntry], fourcc: u32, w: u32, h: u32) -> PixFormat {
-    let entry = formats
-        .iter()
-        .find(|f| f.fourcc == fourcc)
-        .or_else(|| formats.first());
-    let Some(entry) = entry else {
-        return PixFormat {
-            width: w.max(1),
-            height: h.max(1),
-            fourcc,
-        };
+fn frame_bytes(format: &FmtEntry, size: &FrameSize) -> u32 {
+    let told = if format.compressed {
+        size.max_frame_bytes.min(crate::uvc::MAX_FRAME_BYTES)
+    } else {
+        0
     };
-    // Pick the discrete size with the smallest area distance to the request.
-    let best = entry.sizes.iter().min_by_key(|s| {
-        let dw = (s.width as i64 - w as i64).abs();
-        let dh = (s.height as i64 - h as i64).abs();
-        dw + dh
-    });
-    match best {
-        Some(s) => PixFormat {
-            width: s.width,
-            height: s.height,
-            fourcc: entry.fourcc,
-        },
-        None => PixFormat {
-            width: w.max(1),
-            height: h.max(1),
-            fourcc: entry.fourcc,
-        },
-    }
+    pix_format(format, size).sizeimage().max(told)
 }
 
-fn s_fmt(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8], commit: bool) -> u64 {
-    let req_w = rd_u32(b, 8);
-    let req_h = rd_u32(b, 12);
-    let req_fourcc = rd_u32(b, 16);
-    let mut g = dev.lock();
+/// Ask the camera for `wish`. A node without one takes it as it is.
+async fn probe_camera(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    wish: VsProbeCommit,
+) -> Result<VsProbeCommit, i64> {
+    let (ops, node, answer) = {
+        let g = dev.lock();
+        (g.stream_ops, g.index, agreed(&g.formats, wish))
+    };
+    let Some(ops) = ops else {
+        return Ok(answer);
+    };
+    let answer = (ops.probe)(node, wish).await;
+    answer.map_err(|e| if e > 0 { e } else { EIO })
+}
+
+/// `uvc_v4l2_try_format`: what the camera streams when it is asked for the
+/// format closest to `(fourcc, width, height)`.
+async fn try_format(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    (fourcc, width, height): (u32, u32, u32),
+) -> Result<(PixFormat, VsProbeCommit), i64> {
+    let (chosen, wish) = {
+        let g = dev.lock();
+        let entry = g.formats.iter().find(|f| f.fourcc == fourcc);
+        let entry = entry.or_else(|| {
+            let default = g.default_format;
+            let mut formats = g.formats.iter();
+            formats.find(|f| f.index == default)
+        });
+        let entry = entry.or(g.formats.first()).ok_or(EINVAL)?;
+        // The size that shares the most area with the request.
+        let area = |w: u32, h: u32| {
+            let (w, h) = (w.min(0xffff), h.min(0xffff));
+            u64::from(w) * u64::from(h)
+        };
+        let size = entry.sizes.iter().min_by_key(|s| {
+            let common = area(s.width.min(width), s.height.min(height));
+            area(s.width, s.height) + area(width, height) - 2 * common
+        });
+        let size = size.ok_or(EINVAL)?;
+        (
+            pix_format(entry, size),
+            wish(entry, size, size.default_interval),
+        )
+    };
+    let control = probe_camera(dev, wish).await?;
+    // Some cameras answer a format or frame that they do not have. They are
+    // taken to have accepted what they were asked for.
+    let g = dev.lock();
+    let answered = named(&g.formats, &control);
+    let format = answered.map_or(chosen, |(format, size)| pix_format(format, size));
+    Ok((format, control))
+}
+
+async fn s_fmt(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8], commit: bool) -> u64 {
     // S_FMT is not allowed while buffers are allocated (vb2: EBUSY).
-    if commit && !g.buffers.is_empty() {
+    if commit && !dev.lock().buffers.is_empty() {
         return errno(EBUSY);
     }
-    let adjusted = resolve_format(&g.formats, req_fourcc, req_w, req_h);
-    let sizeimage = image_size(&g.formats, &adjusted);
+    let request = (rd_u32(b, 16), rd_u32(b, 8), rd_u32(b, 12));
+    let (format, control) = match try_format(dev, request).await {
+        Ok(answer) => answer,
+        Err(e) => return errno(e),
+    };
+    let mut g = dev.lock();
     if commit {
-        g.format = adjusted;
+        g.format = format;
+        g.control = control;
     }
-    drop(g);
-    for byte in b.iter_mut() {
-        *byte = 0;
-    }
-    write_pix_format(b, &adjusted, sizeimage);
+    write_pix_format(b, &g.formats, &format, control.max_video_frame_size);
     0
 }
 
@@ -1650,52 +1699,55 @@ fn enum_framesizes(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64
     let Some(entry) = g.formats.iter().find(|f| f.fourcc == pixfmt) else {
         return errno(EINVAL);
     };
-    let Some(size) = entry.sizes.get(index) else {
+    // Frames of one size that differ in their intervals count once.
+    let mut last = None;
+    let sizes = entry.sizes.iter().map(|s| (s.width, s.height));
+    let mut sizes = sizes.filter(|&size| last.replace(size) != Some(size));
+    let Some((width, height)) = sizes.nth(index) else {
         return errno(EINVAL);
     };
+    b[8..].fill(0);
     wr_u32(b, 8, V4L2_FRMSIZE_TYPE_DISCRETE); // type
-    wr_u32(b, 12, size.width); // discrete.width
-    wr_u32(b, 16, size.height); // discrete.height
+    wr_u32(b, 12, width); // discrete.width
+    wr_u32(b, 16, height); // discrete.height
     0
 }
 
 fn enum_frameintervals(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
-    let index = rd_u32(b, 0) as usize;
+    let mut index = rd_u32(b, 0) as usize;
     let pixfmt = rd_u32(b, 4);
-    let w = rd_u32(b, 8);
-    let h = rd_u32(b, 12);
+    let wanted = (rd_u32(b, 8), rd_u32(b, 12));
+    b[16..].fill(0);
     let g = dev.lock();
     let Some(entry) = g.formats.iter().find(|f| f.fourcc == pixfmt) else {
         return errno(EINVAL);
     };
-    let Some(size) = entry.sizes.iter().find(|s| s.width == w && s.height == h) else {
-        return errno(EINVAL);
-    };
-    if let Some((min, max, step)) = size.continuous {
-        // A continuous range is one entry carrying min/max/step, reported
-        // as Linux `uvc_ioctl_enum_frameintervals()` does.
-        if index != 0 {
-            return errno(EINVAL);
+    // The intervals of every frame of this size, one after the other; a
+    // continuous range is one entry.
+    let sizes = entry.sizes.iter();
+    for size in sizes.filter(|s| (s.width, s.height) == wanted) {
+        let count = size.continuous.map_or(size.intervals.len(), |_| 1);
+        if index >= count {
+            index -= count;
+            continue;
         }
-        let (min_n, min_d) = interval_to_fract(min);
-        let (max_n, max_d) = interval_to_fract(max);
-        let (step_n, step_d) = interval_to_fract(step.max(1));
-        wr_u32(b, 16, V4L2_FRMIVAL_TYPE_CONTINUOUS); // type
-        wr_u32(b, 20, min_n); // stepwise.min
-        wr_u32(b, 24, min_d);
-        wr_u32(b, 28, max_n); // stepwise.max
-        wr_u32(b, 32, max_d);
-        wr_u32(b, 36, step_n); // stepwise.step
-        wr_u32(b, 40, step_d);
+        let write = |b: &mut [u8], at: usize, interval: u32| {
+            let (numerator, denominator) = interval_to_fract(interval);
+            wr_u32(b, at, numerator);
+            wr_u32(b, at + 4, denominator);
+        };
+        if let Some((min, max, step)) = size.continuous {
+            wr_u32(b, 16, V4L2_FRMIVAL_TYPE_STEPWISE); // type
+            write(b, 20, min); // stepwise.min
+            write(b, 28, max); // stepwise.max
+            write(b, 36, step.max(1)); // stepwise.step
+        } else {
+            wr_u32(b, 16, V4L2_FRMIVAL_TYPE_DISCRETE); // type
+            write(b, 20, size.intervals[index]); // discrete
+        }
         return 0;
     }
-    let Some(&(num, den)) = size.intervals.get(index) else {
-        return errno(EINVAL);
-    };
-    wr_u32(b, 16, V4L2_FRMIVAL_TYPE_DISCRETE); // type
-    wr_u32(b, 20, num); // discrete.numerator
-    wr_u32(b, 24, den); // discrete.denominator
-    0
+    errno(EINVAL)
 }
 
 /// `vb2_ioctl_reqbufs`: replace the pool. Buffers that are still mapped or
@@ -1723,7 +1775,7 @@ fn reqbufs(
         g.owner = None;
         (
             core::mem::take(&mut g.buffers),
-            image_size(&g.formats, &g.format),
+            g.control.max_video_frame_size,
         )
     };
     drop(old);
@@ -2030,10 +2082,10 @@ async fn streamon(
         return errno(EINVAL);
     }
     if on {
-        // Snapshot the streaming hooks and the S_FMT-committed format
-        // under the lock; the device lock is never held across the
-        // hardware call (the capture pump takes it to deliver frames).
-        let (ops, node, format) = {
+        // Snapshot the streaming hooks and what the camera answered under
+        // the lock; the device lock is never held across the hardware
+        // call (the capture pump takes it to deliver frames).
+        let (ops, node, mut control) = {
             let g = dev.lock();
             if g.buffers.is_empty() {
                 return errno(EINVAL);
@@ -2043,14 +2095,23 @@ async fn streamon(
                 // must not re-run the hardware negotiation.
                 return 0;
             }
-            (g.stream_ops, g.index, g.format)
+            (g.stream_ops, g.index, g.control)
         };
         if let Some(ops) = ops {
+            // Nobody has asked the camera yet, so there is no answer of its
+            // that it could be committed to.
+            if control.max_payload_transfer_size == 0 {
+                control = match probe_camera(dev, control).await {
+                    Ok(answer) => answer,
+                    Err(e) => return errno(e),
+                };
+                dev.lock().control = control;
+            }
             // The hardware composition runs first; only a successful
             // negotiation marks the device streaming. A failure fails
             // the ioctl — a stream that never started must not look
             // like one that is merely slow (no black streams).
-            if let Err(e) = (ops.start)(node, format).await {
+            if let Err(e) = (ops.start)(node, control).await {
                 return errno(if e > 0 { e } else { EIO });
             }
         }
@@ -2087,49 +2148,58 @@ async fn streamon(
     0
 }
 
-/// `VIDIOC_G_PARM`: the capture frame interval STREAMON requests.
+/// `uvc_v4l2_get_streamparm`.
 fn g_parm(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
-    let (_, fract) = {
-        let g = dev.lock();
-        effective_frame_interval(&g.formats, &g.format, g.frame_interval)
-    };
-    write_streamparm(b, fract);
+    b[4..].fill(0);
+    write_time_per_frame(b, dev.lock().control.frame_interval);
     0
 }
 
-/// `VIDIOC_S_PARM`: request a capture frame interval. It is snapped to the
-/// nearest one the current frame size supports and reported back, and is
-/// what the next STREAMON asks the camera for (Linux
-/// `uvc_v4l2_set_streamparm()`). A zero fraction asks for the default rate.
-/// `EBUSY` while streaming: the interval is part of the committed stream
-/// parameters, as on Linux.
-fn s_parm(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
+/// `uvc_v4l2_set_streamparm`: ask the camera for the interval closest to the
+/// request that a frame of the current size has, and report its answer.
+async fn s_parm(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     // capture.timeperframe sits at offset 12 (capability, capturemode).
-    let requested = fract_to_interval(rd_u32(b, 12), rd_u32(b, 16));
-    let fract = {
-        let mut g = dev.lock();
+    let wanted = fraction_to_interval(rd_u32(b, 12), rd_u32(b, 16));
+    let wish = {
+        let g = dev.lock();
         if g.streaming {
             return errno(EBUSY);
         }
-        let (interval, fract) = effective_frame_interval(&g.formats, &g.format, requested);
-        g.frame_interval = if requested == 0 { 0 } else { interval };
-        fract
+        let mut wish = g.control;
+        let current = (g.format.width, g.format.height);
+        let sizes = g.formats.iter().filter(|f| f.fourcc == g.format.fourcc);
+        let sizes = sizes.take(1).flat_map(|f| &f.sizes);
+        let frames = sizes.filter(|s| (s.width, s.height) == current);
+        let frames = frames.map(|s| (s.index, nearest_frame_interval(s, wanted)));
+        let best = frames.min_by_key(|&(index, interval)| {
+            (interval.abs_diff(wanted), index != wish.frame_index)
+        });
+        if let Some((index, interval)) = best {
+            wish.frame_index = index;
+            wish.frame_interval = interval;
+        }
+        wish
     };
-    write_streamparm(b, fract);
+    let control = match probe_camera(dev, wish).await {
+        Ok(control) => control,
+        Err(e) => return errno(e),
+    };
+    dev.lock().control = control;
+    // `v4l_s_parm`
+    wr_u32(b, 8, rd_u32(b, 8) & V4L2_MODE_HIGHQUALITY); // capture.capturemode
+    wr_u32(b, 20, 0); // capture.extendedmode
+    b[28..44].fill(0); // capture.reserved
+    write_time_per_frame(b, control.frame_interval);
     0
 }
 
-fn write_streamparm(b: &mut [u8], (num, den): (u32, u32)) {
-    // parm.capture begins at offset 4 (union is 4-byte aligned).
-    for byte in b.iter_mut() {
-        *byte = 0;
-    }
-    wr_u32(b, 0, V4L2_BUF_TYPE_VIDEO_CAPTURE); // type
-    wr_u32(b, 4, V4L2_CAP_TIMEPERFRAME); // capture.capability
-    wr_u32(b, 8, 0); // capture.capturemode
-    wr_u32(b, 12, num); // timeperframe.numerator
-    wr_u32(b, 16, den); // timeperframe.denominator
-    wr_u32(b, 24, 1); // readbuffers
+/// Write `capability` and `timeperframe` of a `v4l2_captureparm`, which begins
+/// at offset 4.
+fn write_time_per_frame(b: &mut [u8], interval: u32) {
+    let (numerator, denominator) = interval_to_fract(interval);
+    wr_u32(b, 4, V4L2_CAP_TIMEPERFRAME); // capability
+    wr_u32(b, 12, numerator); // timeperframe.numerator
+    wr_u32(b, 16, denominator); // timeperframe.denominator
 }
 
 /// `VIDIOC_G_CTRL`: read the control's current value.
