@@ -1,16 +1,28 @@
 # Frame Confinement — Design and Perf Gate (#4011 S5, with S6/S7)
 
-Status: **slice 1 landed gated; perf gate still open.** Slice 1 is
-the key reclaim only: `DomainId::FRAME_TCB` names key 15, and the
-`frame_confinement` boot flag (off by default) makes module
-placement refuse the old `SCRATCH` fallback -- undeclared modules,
-explicit `scratch`, and any key-15 alias fail to load instead of
-sharing the future TCB key. Nothing tags TCB pages with key 15 yet,
-so with the flag on the kernel gains no confinement, only the
-placement discipline the tagging slices need; with it off, behaviour
-is unchanged. The alias audit, TCB tagging, and ABI-window work
-below remain, and the perf gate must still pass on PKS hardware
-before the flag can become a default. Frame confinement is the slice
+Status: **slice 1 (key reclaim) on by default, trap-table TCB
+tagging landed; FRAME still closed nowhere, perf gate still
+open.** `DomainId::FRAME_TCB` names key 15, and
+`frame_confinement` (on by default since #5408;
+`frame_confinement=off` opts out) makes module placement refuse
+the old `SCRATCH` fallback -- undeclared modules, explicit
+`scratch`, and any key-15 alias fail to load instead of sharing
+the TCB key. The trap-entry structures are now tagged with it:
+IDT, BSP/AP GDT+TSS blocks, guarded IST/rsp0/hardirq stacks and
+entry statics, on every kernel alias (`frame/src/x86_64/
+tcb.rs`), and gated entry swaps in domain-keyed trap stacks.
+That still gains no confinement by itself — every admitted
+scope allows the TCB key read-write, so tagging changes no
+access today; it is the prerequisite that lets a future closed
+scope leave key 15 read-only. Opting out restores the SCRATCH
+fallback and keys nothing. The remaining tagging (per-CPU GS
+block, page tables, capability tables, registries), the
+alias audit for those, and closure itself remain, and the perf
+gate must still pass on PKS hardware before closure becomes a
+default — neither the placement discipline nor the tagging ran
+that gate. The opt-in `pks_verify` instrument
+(`docs/PKS_VERIFICATION.md`) exists; its silicon verdict is
+outstanding. Frame confinement is the slice
 that turns cross-domain isolation into the README's stronger claim
 ("prevents them from freely accessing the frame"). Today
 `enter_domain(FRAME, D)` re-allows key 0, and key 0 is what every
@@ -29,14 +41,16 @@ DRIVER_0..4 9..13, BPF 14, SCRATCH 15. There is no free key for a
 "frame TCB" tag distinct from key 0. Options, in order of
 preference:
 
-1. **Reclaim SCRATCH (15) as FRAME_TCB.** SCRATCH is the fallback
-   domain for modules that declare none. Making the fallback
-   explicit (undeclared modules refuse to load, or share a driver
-   domain by operator choice) frees the key. Frame/TCB pages —
-   page tables, capability tables, scheduler runqueues, the module
-   registry, trap stacks — get tagged 15; `enter_domain` then
-   allows only {D} plus a narrow ABI window (below), and FRAME
-   execution allows {0, 15} plus whichever domain it is servicing.
+1. **Reclaim SCRATCH (15) as FRAME_TCB — done (slice 1, default
+   on; trap-table tagging landed).** Undeclared modules refuse
+   to load under `frame_confinement`, which frees the key for
+   tagging. Tagged so far: IDT, GDT/TSS blocks, guarded trap
+   stacks, entry statics. What remains of this option is the
+   rest of the tagging: page tables, capability tables,
+   scheduler runqueues, the module registry, the per-CPU GS
+   block — then `enter_domain` allows only {D} plus a narrow
+   ABI window (below), and FRAME execution allows {0, 15} plus
+   whichever domain it is servicing.
    Cost: every page-table leaf for TCB memory must carry the key,
    including the direct-map aliases of the same frames — an
    untagged alias is a hole, so the alias audit is the bulk of the
@@ -60,19 +74,36 @@ presence — but the shared-slot fan-out means the frame's mappings
 are in every clone by construction. PCID frame confinement means
 moving TCB structures into a confined slot (like the BPF windows)
 and zeroing it in driver clones, which requires the TCB to not
-need those structures while running on a driver clone — true for
-the trap handler only if trap entry first switches CR3 back to
-FRAME, which is the same trap-prologue work S4's IRQ scoping is
-blocked on. PKS and PCID therefore converge on one prerequisite:
-**trap entry must save the domain rights state and switch to FRAME
-before Rust runs**, as the frame spec already describes.
+need those structures while running on a driver clone.
+Trap entry has since landed the save/switch half, scoped
+rather than all-allow: x86_64 `trap_entry.S` saves the domain
+rights, installs FRAME + TCB + every key the interrupted
+context could access (denied keys stay denied) or swaps CR3 to
+the FRAME clone before Rust runs, and restores the exact saved
+rights on exit; dispatch then narrows each hard-IRQ handler to
+its declared domain. The tables the CPU reads before the stub
+runs are TCB-tagged, and gated entry swaps in domain-keyed
+trap stacks, so the closed-scope trap path is constructed —
+but it is unverified on PKS hardware, and FRAME + TCB stay
+reachable in every scope today. That is not confinement yet,
+and the gate in `BOUNDARY_DISCIPLINE.md` still refuses.
 
 ## The ABI crossing problem
 
 A confined module still has to call the kernel. The export surface
 is not the four functions DOMAIN_BACKENDS once listed; it is the
 whole `kernel_abi!` table plus the kabi_* families (hundreds of
-exports). Every crossing then needs one of:
+exports). The `kernel_abi!` table now crosses through an
+in-Rust widen/re-narrow guard at each export entry
+(`modules::kabi::KabiCrossing`): a no-op while scopes are
+FRAME-open, widening a closed caller to FRAME + TCB + caller
+domain for the export and re-narrowing on return. That is not
+the gate-page construction below — the module calls the export
+directly, so it does not stop a module jumping into frame code
+it can already reach; it only makes the rights correct if
+closure ever turns on. Callback returns and workqueue dispatch
+are not enumerated crossings yet. Every remaining crossing
+needs one of:
 
 - **PKRS narrowing per export**: a trampoline per export (or per
   export class) that widens rights for the call and narrows on
@@ -107,14 +138,19 @@ only backend where per-crossing cost is the question):
    workqueue dispatch in a declared domain — each compared
    confined vs today's cross-domain-only scope on the same build.
 3. The decision rule is stated before measuring: confinement
-   ships as default only if the datapath workloads stay within a
-   pre-agreed regression budget; otherwise it ships opt-in per
-   domain (operator-selected at load, like `domain=`) and the
-   README claim stays scoped to cross-domain.
+   (tagging/closure, not the slice-1 placement discipline, which
+   is already default-on) ships as default only if the datapath
+   workloads stay within a pre-agreed regression budget;
+   otherwise it ships opt-in per domain (operator-selected at
+   load, like `domain=`) and the README claim stays scoped to
+   cross-domain.
 
-Until PKS hardware is in the loop, the gate cannot run, and S5
-stays design. That is a hardware-availability statement, not a
-design objection.
+Until PKS hardware is in the loop, the gate cannot run, and
+closure stays gated off (the mechanisms above are landed; the
+verdict is not). The `pks_verify` instrument is the first step
+of that loop — structured SKIP/PASS/FAIL on real PKS silicon —
+and its verdict is outstanding. That is a
+hardware-availability statement, not a design objection.
 
 ## S6: PCID validation
 

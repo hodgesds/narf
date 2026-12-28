@@ -1,15 +1,21 @@
 # io — Specification
 
-> Status: **v1.0** (Stage 3 design lock). v0.1 covered the
-> `DmaBuffer` lifecycle + IOMMU contract; v1.0 locks the
-> `Cap<DmaBuffer, _>` mint flow, the per-driver quota dimensions
-> the framework consumes, ATS policy, NUMA locality, and the
-> ABI versioning policy.
+> Status: **current implementation** (§§1-7), with the design
+> material that never landed marked as such where it remains
+> (§§8-13). Translated DMA is the boot default and passthrough
+> is the opt-in (#4014); a backend that cannot come up leaves
+> DMA identity, stated in the boot log and in
+> `per_domain_opt_in()` — it does not panic and is never
+> silently claimed translated. There is no per-driver quota
+> charging and no `Cap<BusDevice, Dma>` gate on the allocation
+> APIs below; the earlier v1.0 text claimed both.
 
 ## 1. Purpose & scope
 
-**Owns:** `DmaBuffer<T>` type and lifecycle, IOMMU/SMMU configuration,
-per-device protection domain setup, P2P DMA topology discovery and mapping.
+**Owns:** `DmaBuffer` type and lifecycle, IOMMU/SMMU configuration,
+per-requester (per IOMMU-group) default DMA domain setup, P2P DMA
+topology discovery. P2P *mapping* is not implemented: `p2p_map`
+refuses (`NotMapped`); only the topology oracle below exists.
 
 **Does NOT own:** Per-device MMIO access (each driver owns its own),
 ring-buffer message transport (`ipc/`), interrupt delivery (`interrupts/`).
@@ -17,13 +23,31 @@ ring-buffer message transport (`ipc/`), interrupt delivery (`interrupts/`).
 ## 2. Assumptions
 
 - `memory/` provides physically-contiguous allocation for DMA buffers.
-- `capabilities/` gates DMA buffer creation: a driver needs
-  `Cap<BusDevice, Dma>` to allocate and bind.
-- **IOMMU presence is verified at boot by `arch/`.** Boot panics
-  before any driver is loaded if the IOMMU is absent or cannot be
-  programmed. This makes the "IOMMU domain ↔ CPU domain
-  correspondence" invariant meaningful — we never run drivers on
-  a system that cannot enforce it.
+- Allocation authority is the `DmaDevice` a driver retains from
+  `narf_bus::dma::configure` / `configure_masked` /
+  `configure_platform` (which attaches the requester to its default
+  IOMMU domain in per-domain mode), plus the capability registry
+  for buffers handed across domains. No `Cap<BusDevice, Dma>`
+  check runs inside the allocators.
+- **Translated DMA is the default; entry failure is fail-closed,
+  stated.** `iommu::init` (called by `frame/` before the driver
+  initcalls) requests per-domain translation unless the command
+  line opts into passthrough (`iommu=pt`, `iommu=off`,
+  `iommu.passthrough=1`). If there is no IOMMU, no silicon
+  backend, the backend fails to come up, or a physical DMA
+  address was already handed out, the mode enters `Blocked` —
+  bus mastering, DMA configuration, coherent allocation and
+  mapping refuse — and `per_domain_opt_in()` records why
+  (`NoBackend` / `Failed` / `VtdFailed` / `BlockingFailed` /
+  `DmaAlreadyHandedOut`); the boot log names the `iommu=pt`
+  escape. Boot does **not** panic, but drivers do not run DMA
+  on systems that cannot enforce translation unless the operator
+  opted into identity, where a device can DMA anywhere its bus
+  mastering reaches and no document should claim otherwise. The
+  fail-closed side continues inside per-domain mode once entered:
+  unattached requesters are blocked first, and unscoped
+  allocation refuses (`NotMapped`) instead of handing out a
+  physical address.
 
 ## 3. Public interface
 
@@ -35,9 +59,8 @@ completion.
 
 
 ```rust
-pub struct DmaBuffer<T> { pa: PhysAddr, va: VirtAddr, size: usize, _m: PhantomData<T> }
-
-pub fn alloc_dma<T>(n: usize, dev: &BusDevice) -> DmaBuffer<T>;
+pub struct DmaBuffer { /* phys backing, CPU label (DomainId), optional
+                         requester mapping (domain + IOVA), pool */ }
 
 /// Coherent buffer for a device with a limited coherent DMA mask (Linux
 /// `dma_set_coherent_mask` + `dma_alloc_coherent`): every byte lies at a
@@ -235,10 +258,10 @@ impl DmaPool {
     pub fn stats(&self) -> DmaPoolStats;
 }
 
-pub fn map_p2p(src: &BusDevice, dst: &BusDevice, buf: &DmaBuffer<T>)
-    -> Result<P2pBinding, IoError>;
+/// P2P mapping itself is NOT implemented: this always refuses.
+pub fn p2p_map(src: &DmaBuffer, dst_device: DomainId) -> Result<u64, IoError>;
 
-/// Implemented: the topology oracle `map_p2p` consults (Linux
+/// Implemented: the topology oracle a future `map_p2p` would consult (Linux
 /// `drivers/pci/p2pdma.c` `calc_map_type_and_dist`, the host-bridge
 /// whitelist and `cpu_supports_p2pdma`), pure over a `P2pTopology` the
 /// caller supplies (`narf_bus::p2pdma::LiveTopology` for the registry).
@@ -255,30 +278,19 @@ pub mod p2pdma {
         client: Option<T::Node>) -> Option<u32>;
 }
 
-/// Tear down a P2P binding. Quiescence protocol (binding):
-/// 1. Notify both drivers' domains of pending teardown via `tracing/` event.
-/// 2. Invalidate both sides' IOMMU TLB entries for the binding's IOVA range.
-/// 3. Wait for in-flight DMA to complete — either by IOMMU drain
-///    (preferred where supported: VT-d `IOTLB_INVALIDATE` + Drain Wait;
-///    SMMUv3 `CMD_TLBI_NSNH_ALL` + `CMD_SYNC`), or by a
-///    device-activity timeout (default 100 ms).
-/// 4. Release the binding's resources.
-/// Returns only after step 4 completes.
-pub fn unmap_p2p(binding: P2pBinding) -> impl Future<Output = ()>;
-
-/// Per-domain IOMMU fault handler. The driver framework registers
-/// one of these per driver domain; `io/` invokes it on every fault
-/// the IOMMU reports for that domain (drained from the hardware
-/// fault log: VT-d Fault Recording, AMD-Vi Event Log, SMMUv3
-/// PRIQ / EVTQ). In Stage 3 the default is log-and-continue; in
-/// Stage 4 a fault rate exceeding a per-driver threshold escalates
-/// to driver termination.
-pub type IoFaultHandler = fn(&BusDevice, IoFault);
-pub fn register_fault_handler(dev: &BusDevice, h: IoFaultHandler);
 ```
 
-IOMMU: each driver gets its own IOMMU context so a malicious device
-cannot DMA outside the buffers its driver explicitly mapped.
+IOMMU faults are drained and logged/counted by the backends
+(AMD-Vi event log + `poll_events`, VT-d fault-record interrupt,
+SMMUv3 event queue). There is no per-driver fault-handler
+registry and no fault-rate escalation to driver termination;
+§11 is design material, not an interface.
+
+In per-domain mode each requester attaches to a default DMA
+domain keyed by its IOMMU group (§10), so a device cannot DMA
+outside the buffers mapped into that domain. In identity mode
+(the passthrough opt-in) there is no such restriction; in
+`Blocked` mode no device may DMA at all.
 
 **Locking.** Per-domain map/unmap/attach/detach are claim/install:
 the IOVA range (pending/live/tearing-down/quarantined) and the
@@ -374,9 +386,14 @@ pub trait IommuHw: Send + Sync {                      // one per unit type
 pub struct DirectMapping { pub start: u64, pub end: u64, pub perms: IommuPerms } // [start, end)
 pub enum IoError { /* … */ Timeout }              // invalidation did not complete
 pub const PER_DOMAIN_CMDLINE_KEY: &str = "iommu.passthrough";
-pub fn per_domain_requested_in(cmdline: &str) -> bool; // "0" | "n" | "N" | "off"
-pub enum PerDomainOptIn { Unknown, NotRequested, Enabled, NoBackend,
-                          DmaAlreadyHandedOut, AlreadyPerDomain, Failed(amd_vi::EnableError),
+// Default true (translated, #4014). Last recognised token wins:
+// iommu=pt | iommu=off | iommu.passthrough=1|y|Y|yes|on|true -> identity;
+// iommu.passthrough=0|n|N|no|off|false -> translated.
+pub fn per_domain_requested_in(cmdline: &str) -> bool;
+pub enum PerDomainOptIn { Unknown, NotRequested /* passthrough opted in */,
+                          Enabled, NoBackend, DmaAlreadyHandedOut,
+                          AlreadyPerDomain, BlockingFailed(IoError),
+                          Failed(amd_vi::EnableError),
                           VtdFailed(vtd::dma::EnableError) } // VT-d failure on x86_64
 pub fn per_domain_opt_in() -> PerDomainOptIn;
 pub fn enable_per_domain(hw: &'static dyn IommuHw) -> Result<(), IoError>; // → IommuMode::PerDomain
@@ -421,7 +438,12 @@ anywhere, maps them read/write at a size-aligned top-down IOVA `<= dma_mask`
 returns the IOVA; `phys_addr()` stays physical. A device without a domain is
 `NotMapped`, as are device-less `map_phys` / `unmap_iova`.
 `narf_bus::dma::configure` attaches a PCI function (segment 0) to its default
-domain. Domain IDs start at 1 and are never recycled. Each domain reserves
+domain; functions in one registered IOMMU group (ACS-alias group,
+`register_group_member`) share that domain, because separate tables
+would advertise an isolation boundary the topology does not provide
+(#4016). An unregistered requester is a singleton group. Platform
+masters attach by stream ID via `configure_platform`. Domain IDs
+start at 1 and are never recycled. Each domain reserves
 the x86 interrupt window `0xfee0_0000..=0xfeef_ffff` (and, for AMD v1, the
 HyperTransport window `0xfd_0000_0000..=0xff_ffff_ffff`). Intermediate
 tables live until the domain is destroyed; a domain dropped with devices
@@ -693,15 +715,16 @@ pub mod irq_remap {
   Linux's AMD-Vi errata code targets family 15h (746, ATS write check) or
   SNP systems; nothing applies to family 17h (Renoir) / 19h (Phoenix)
   beyond erratum 63 / 732 handling above.
-- **Validation status.** Only kernel-test smokes against a register model
-  (`io/iommu/amdvi`) exist, written and not yet executed. Native
-  validation needs QEMU's emulated AMD IOMMU, e.g.
-  `qemu-system-x86_64 -machine q35 -device amd-iommu,intremap=off
-  -device <endpoint> … -append "… iommu.passthrough=0"` (`amd-iommu` must
-  precede the PCI endpoints; QEMU then publishes the IVRS), plus the
-  `frame/` change that calls `iommu::init` before the initcalls. No AMD-Vi silicon has run this code. VT-d
-  (context tables + queued invalidation) and SMMUv3 (STE + CMDQ
-  `CMD_SYNC`) backends are open work.
+- **Validation status.** The AMD-Vi, VT-d (context tables +
+  queued invalidation) and SMMUv3 (stage-2 STE + CMDQ `CMD_SYNC`;
+  stage-1 STE/CD encodings fixture-verified only) backends all
+  exist and `frame/` calls `iommu::init` before the initcalls.
+  Kernel-test smokes cover the register models and encodings;
+  that is not silicon validation, and no claim of AMD-Vi/VT-d/
+  SMMUv3 hardware execution is made here. QEMU's emulated AMD
+  IOMMU (`-machine q35 -device amd-iommu,…`, device before the
+  PCI endpoints so QEMU publishes the IVRS) is the native
+  validation route.
 
 `DmaPool` is deliberately per queue, rather than a global allocator cache:
 that maintains NUMA/device affinity and prevents unrelated RX/TX completion
@@ -712,11 +735,16 @@ the allocating APIs.
 ## 4. Invariants & safety properties
 
 - A `DmaBuffer<T>` is pinned in physical memory for its lifetime.
-- **CPU-domain ↔ IOMMU-domain correspondence is enforced at
-  `alloc_dma` call time**: `dev`'s IOMMU domain ID is verified to
-  equal the calling task's `DomainId`; mismatch is a panic, not a
-  return value. Without this runtime check the correspondence is
-  aspirational, not load-bearing.
+- **CPU domains and IOMMU domains are different namespaces.**
+  The `DomainId` label on a `DmaBuffer` is CPU memory
+  ownership/access; it does not select a requester or an IOMMU
+  domain, and no check equates the two (they are not the same
+  numbering). What is enforced: in per-domain mode an unscoped
+  allocation refuses, a device without a domain is `NotMapped`,
+  `IommuContext::map` refuses a buffer whose CPU label differs
+  from the context's (`DomainMismatch`, a return value — not a
+  panic), and a mapped view is valid only in its owning
+  requester/group domain.
 - Per-domain unmap is strict: PTEs cleared → `IommuHw::flush_iotlb`
   (invalidate + completion wait) → IOVA freed → frames freed. A failed
   flush quarantines the IOVA and leaks the frames (`DmaBuffer` drop);
@@ -728,13 +756,13 @@ the allocating APIs.
   SMMUv3 uses a `CMD_TLBI_*` + `CMD_SYNC` polling
   `GERROR.SYNC_ERR`. Without explicit completion polling, a stale
   IOTLB entry could let a freed frame still be DMA-targeted.
-- **DMA-buffer and P2P-binding access always goes through `Cap::invoke`**
-  (see `capabilities/` §3). When a driver's `Cap<BusDevice, Dma>` is
-  revoked, the object epoch bumps; outstanding `DmaBuffer` caps fail
-  on next use, the IOMMU mapping is torn down by the reclamation
-  path, and any in-flight DMA is quiesced per `drivers/` §3 quiesce
-  protocol. Prior authorisation (holding the `Cap`) is not current
-  validity.
+- **Cross-domain DMA-buffer access goes through `Cap::invoke`**
+  (see `capabilities/` §3): a revoked/stale cap resolves to
+  nothing. There is no P2P binding and no `Cap<BusDevice, Dma>`
+  revocation path; quiescence before freeing device-reachable
+  memory is the driver's, with `block_device_dma` as the
+  IOMMU-side stop where per-domain mode is active. Prior
+  authorisation (holding the `Cap`) is not current validity.
 - **`DmaBuffer` follows the `abi/` cancellation protocol.** A DMA
   buffer submitted as the target of an in-flight operation is
   conceptually borrowed by the device until the submission's
@@ -760,7 +788,8 @@ the allocating APIs.
 ## 5. Architecture notes
 
 ### x86_64
-- IOMMU: Intel VT-d or AMD-Vi; we configure per-device context entries.
+- IOMMU: Intel VT-d or AMD-Vi; context/device-table entries are
+  per requester, pointing at the requester's group default domain.
 - P2P DMA: requires ACS on the PCIe root port(s) between peers, or
   explicit ATS/PRI.
 
@@ -786,13 +815,17 @@ the allocating APIs.
 
 ## 7. Stage assignment
 
-Stage 3.
+Stage 3 (historical). The subsystem has since grown the
+per-domain backends above; stage numbers in older text are
+provenance, not status.
 
 ## 8. Capability surface
 
 ```rust
 pub struct DmaBuffer;        // CapKind::DmaBuffer
-pub struct IommuContext;     // internal — per-driver IOMMU domain handle
+pub struct IommuContext;     // CPU-label-scoped map/unmap accounting;
+                             // NOT a per-driver IOMMU domain handle and
+                             // not capability-minted at BIND time
 ```
 
 The driver framework mints `Cap<DmaBuffer, _>` at allocation
@@ -809,7 +842,12 @@ buffer fail with `Err(Revoked)`. The IOMMU teardown then
 follows the §4 invariants — IOTLB invalidate before frame
 return.
 
-### 8.1 Allocation API
+### 8.1 Allocation API (design — not the implemented surface)
+
+The signatures below never landed: the implemented allocators
+are §3's (`alloc_coherent(len, domain)`,
+`DmaDevice::alloc_coherent(len, domain)`, …), take no quota cap,
+and charge nothing. Kept only as the record of the quota design.
 
 ```rust
 pub fn alloc_coherent(
@@ -833,17 +871,19 @@ explicit pre/post-DMA cache maintenance on aarch64
 non-coherent paths (handled by `DmaBuffer` lifecycle, drivers
 never call cache ops directly per §5 aarch64).
 
-Both charge the calling driver's `Cap<Quota, Spend>` against
-the `max_dma_bytes` and `max_dma_buffers` dimensions
-(`drivers/spec` §17.2). Exhaustion → `Err(QuotaExceeded)`.
+(Design only: both would charge the calling driver's
+`Cap<Quota, Spend>` against `max_dma_bytes` / `max_dma_buffers`.
+No such charging exists today.)
 
 ## 9. Resolved decisions
 
 ### 9.1 ATS mandate (resolved)
 
 **Decision (was open):** ATS is **not mandated**. Drivers and
-NARF run on platforms with or without ATS. The IOMMU is
-mandated (see §2); ATS is an optional optimization.
+NARF run on platforms with or without ATS. The IOMMU is not
+mandated either (see §2: translated by default, fail-closed
+`Blocked` entry, passthrough opt-in); ATS is an optional optimization
+and is not enabled by any backend today.
 
 A driver that wants to use ATS does so via an opt-in cap
 operation:
@@ -901,28 +941,38 @@ The `bus/` layer is responsible for populating
 `numa-node-id` (aarch64). Devices without NUMA metadata
 default to "any node" allocation.
 
-## 10. Per-driver IOMMU domain
+## 10. Per-requester / per-group IOMMU domain
 
-Each driver instance receives a `Cap<IommuContext, Read>` at
-BIND time alongside the rest of its cap bundle. The IOMMU
-context corresponds to a **dedicated IOMMU domain ID** on the
-hardware:
+There is no per-driver IOMMU domain and no
+`Cap<IommuContext, Read>` minted at BIND time. The implemented
+unit is the **requester**, grouped where the hardware cannot
+distinguish functions:
 
-- VT-d: a context entry distinct from any other driver's.
-- SMMUv3: a distinct StreamID-to-domain mapping (multiple
-  StreamIDs may map into the same domain when one driver owns
-  multiple devices).
+- A PCI function (segment 0) attaches, via
+  `narf_bus::dma::configure`, to the default DMA domain of its
+  IOMMU group (ACS-alias group; an unregistered requester is a
+  singleton). Group members share one page table — separate
+  tables would advertise isolation the topology does not
+  provide (#4016). Two functions of one driver in different
+  groups get different domains; two drivers whose devices share
+  a group share a domain.
+- A platform master attaches by stream ID
+  (`configure_platform`, DT `iommus` / IORT ID mapping); SMMUv3
+  stream IDs map into the same default-domain machinery.
+- CPU `DomainId` labels are a separate namespace (§4) and play
+  no part in selecting the IOMMU domain.
 
-The per-driver IOMMU domain enforces **inter-driver isolation
-even at the DMA level** — a compromised driver cannot DMA into
-another driver's memory regardless of what BAR/DMA addresses
-it forges, because the IOMMU rejects the access.
+In per-domain mode this bounds a device's DMA to the buffers
+mapped into its group domain. In identity mode (the passthrough
+opt-in, §2) it bounds nothing. It is
+therefore a DMA-side layer only where translation actually
+came up, not a third independent layer on every boot.
 
-This is the IOMMU-side of the CPU domain isolation in
-`security-model/` §4.1: caps + domains + IOMMU = three
-independent layers a compromise must defeat.
+## 11. Fault handling (design — not implemented)
 
-## 11. Fault handling
+No `IoFault` type, fault-handler registry, or escalation policy
+exists; backends drain and log/count faults (§3). The design
+record follows.
 
 `IoFault` is the unified type across VT-d / AMD-Vi / SMMUv3:
 
@@ -935,10 +985,9 @@ pub struct IoFault {
 }
 ```
 
-Per-driver fault handlers are installed via §3
-`register_fault_handler`. The framework's default policy
-(installed automatically at BIND if the driver doesn't supply
-one):
+(Design only.) Per-driver fault handlers would be installed via
+a `register_fault_handler` that does not exist. The designed
+default policy:
 
 ```rust
 fn default_io_fault_handler(dev: &BusDevice, fault: IoFault) {
@@ -966,7 +1015,8 @@ contracts:
   versioned per-symbol; an `alloc_coherent@v1` adding a
   `flags: AllocFlags` argument would ship alongside `@v0`.
 
-Currently `IO_ABI_MAJOR = 1`, `IO_ABI_MINOR = 0`.
+No `IO_ABI_MAJOR` / `IO_ABI_MINOR` constants exist in the tree;
+the versioning scheme above is design material.
 
 ## 13. Open questions
 
