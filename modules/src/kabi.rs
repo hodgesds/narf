@@ -463,10 +463,17 @@ kernel_abi! {
     /// Nanoseconds on the monotonic clock. The one every driver needs first,
     /// for timeouts and rate limiting.
     ///
+    /// A module that waits reads it in its loop, so a caller with interrupts
+    /// masked answers other CPUs' TLB flushes here: one of those CPUs may hold
+    /// what the module waits for.
+    ///
     /// # Safety
     /// None in practice — it takes no arguments and reads a clock. `unsafe`
     /// only because the whole ABI surface is; see the module docs.
     fn narf_monotonic_ns() -> u64 {
+        if !narf_arch::interrupts_enabled() {
+            narf_lib::sync::service_masked_spin();
+        }
         narf_time::monotonic_ns()
     }
 

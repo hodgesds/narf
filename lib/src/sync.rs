@@ -100,6 +100,19 @@ pub fn service_masked_work() {
     run_lock_spin_hook();
 }
 
+/// One pause of a waiter for a lock that is taken with interrupts on. Nothing
+/// checks [`IrqsEnabled`], and the holder may grow a registry, which flushes
+/// every CPU's TLB. So this waiter answers as the others do: masked, it would
+/// leave the holder waiting for it, and itself for the holder.
+#[inline]
+fn plain_spin(spins: &mut u32) {
+    spin_loop();
+    *spins = spins.wrapping_add(1);
+    if *spins & 0xFF == 0 {
+        run_lock_spin_hook();
+    }
+}
+
 /// Run the installed spin-wait hook if any. Tiny by design — one acquire load
 /// and an early return when nothing is wired (kernel-test, pre-boot, or the
 /// xAPIC fallback where shootdowns aren't broadcast).
@@ -223,6 +236,7 @@ impl<T: ?Sized> SpinLock<T> {
     #[inline]
     pub fn lock(&self, _: IrqsEnabled) -> SpinLockGuard<'_, T, IrqsEnabled> {
         let mut wait = Contention::NONE;
+        let mut spins: u32 = 0;
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -230,7 +244,7 @@ impl<T: ?Sized> SpinLock<T> {
         {
             while self.locked.load(Ordering::Relaxed) {
                 wait.begin(self as *const Self as *const ());
-                spin_loop();
+                plain_spin(&mut spins);
             }
         }
         wait.end();
@@ -1090,10 +1104,14 @@ pub fn tcb_vec_reserve_outside_lock<T>(
                 // reserved; retry with the new length.
                 continue;
             }
+            // One hold for the move and the swap: a registry that is
+            // empty between two of them loses what a peer looks up or
+            // adds meanwhile. The spare has room, so nothing grows here.
+            spare.append(&mut guard);
             core::mem::replace(&mut *guard, spare)
         };
-        let mut guard = lock.lock();
-        guard.extend(old);
+        // The emptied old storage is freed with no lock held.
+        drop(old);
         return;
     }
 }
@@ -1359,15 +1377,14 @@ impl<T: ?Sized> TicketSpinLock<T> {
         self.next_ticket.fetch_add(1, Ordering::AcqRel)
     }
 
-    /// Spin until `now_serving` reaches `ticket`. IRQs are enabled here
-    /// (this is the [`IrqsEnabled`] variant), so no shootdown drain is
-    /// needed — an IPI can be taken while spinning.
+    /// Spin until `now_serving` reaches `ticket`.
     #[inline]
     fn wait_for_ticket(&self, ticket: usize) {
         let mut wait = Contention::NONE;
+        let mut spins: u32 = 0;
         while self.now_serving.load(Ordering::Acquire) != ticket {
             wait.begin(self as *const Self as *const ());
-            spin_loop();
+            plain_spin(&mut spins);
         }
         wait.end();
     }
@@ -1991,5 +2008,69 @@ mod tests {
         let c: OnceLock<u32> = OnceLock::new();
         assert_eq!(*c.get_or_init(|| 3), 3);
         assert_eq!(*c.get_or_init(|| 4), 3); // init not rerun
+    }
+
+    /// Regression: a CPU that waits masked for a lock without a mask of its own
+    /// never answered a TLB flush, and the holder that sent it waited for good.
+    #[test]
+    fn a_waiter_for_a_plain_lock_answers_other_cpus() {
+        std::thread_local!(static WAITER: core::cell::Cell<bool> =
+            const { core::cell::Cell::new(false) });
+        static ANSWERS: AtomicUsize = AtomicUsize::new(0);
+        fn answer() {
+            if WAITER.get() {
+                ANSWERS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn answered_while_waiting(wait: impl FnOnce() + Send, release: impl FnOnce()) -> bool {
+            let before = ANSWERS.load(Ordering::Relaxed);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    WAITER.set(true);
+                    wait();
+                });
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while ANSWERS.load(Ordering::Relaxed) == before && std::time::Instant::now() < end {
+                    std::thread::yield_now();
+                }
+                let answered = ANSWERS.load(Ordering::Relaxed) != before;
+                release();
+                answered
+            })
+        }
+        let previous = __test_swap_lock_spin_hook(Some(answer));
+        let plain = SpinLock::new(());
+        let guard = plain.lock(IrqsEnabled);
+        let spin = answered_while_waiting(|| drop(plain.lock(IrqsEnabled)), || drop(guard));
+        let queued = TicketSpinLock::new(());
+        let guard = queued.lock(IrqsEnabled);
+        let ticket = answered_while_waiting(|| drop(queued.lock(IrqsEnabled)), || drop(guard));
+        __test_swap_lock_spin_hook(previous);
+        assert!(spin && ticket, "spin {spin}, ticket {ticket}");
+    }
+
+    /// Regression: the elements were moved in a second hold of the lock, so
+    /// another CPU found the registry empty in between.
+    #[test]
+    fn a_tcb_registry_is_never_empty_while_it_grows() {
+        use crate::tcb_arena::TcbVec;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let lock = IrqSafeSpinLock::new(TcbVec::<u32>::new());
+        lock.lock().extend([1, 2, 3]);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..12 {
+                    let more = lock.lock().capacity() + 1;
+                    super::tcb_vec_reserve_outside_lock(&lock, more);
+                }
+                done.store(true, Ordering::Release);
+            });
+            while !done.load(Ordering::Acquire) {
+                assert_eq!(lock.lock().as_slice(), [1, 2, 3]);
+            }
+        });
+        assert_eq!(lock.lock().as_slice(), [1, 2, 3]);
+        assert!(lock.lock().capacity() >= 4096);
     }
 }

@@ -304,7 +304,8 @@ fn tcb_reserve_outside_lock<T>(lock: &IrqSafeSpinLock<TcbVec<T>>, additional: us
             if spare.capacity() < guard.len().saturating_add(additional) {
                 continue;
             }
-            spare.extend(guard.drain(..));
+            // `append` moves in place; `drain` would allocate here.
+            spare.append(&mut guard);
             core::mem::replace(&mut *guard, spare)
         };
         drop(old);

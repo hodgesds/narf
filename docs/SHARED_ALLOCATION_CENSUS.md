@@ -166,9 +166,13 @@ caller-routed heap:
   they are untagged. Both are stated
   degradations (`tcb_arena::stats`), not silent claims. With
   MTE they carry tag 14 (see the follow-up below).
-  Buffers allocated before the provider installs are flagged
-  global-heap fallbacks and migrate into the arena on first
-  growth.
+  Buffers allocated before the provider installs, and those the
+  provider refuses later, are flagged fallbacks on the shared heap,
+  whatever domain asks, and migrate into the arena on first growth.
+  The arena's own lock is a leaf: it is not held while pages are
+  allocated, mapped and keyed, so a registry may grow under any lock
+  that the frame allocator, the page-attribute code and, on aarch64,
+  the kernel's page tables do not take.
 - Migrated: `CapTable` slot buffers (birth and doubling
   growth), the scheduler authority `OWNERS` registry (heap
   `BTreeMap` → arena linear table; cold control path), the
@@ -206,6 +210,31 @@ behaviour remains the verification fixture's verdict, not a
 claim made here. Structures the closed work unit never
 touches stay denied in the closed scope rather than being
 made readable through the TCB key.
+
+## Timers and waits
+
+A task that sleeps, waits or defers a free enters something into a structure
+that every CPU and every domain follows: the timer queues, a wait list, the RCU
+retirement lists. What it enters is shared, whichever domain the task runs in:
+
+| Structure | Entry | Where it comes from |
+|---|---|---|
+| hrtimer queue, timer wheel | the timer of a sleep or timeout (`SleepHandle`, `TimeoutHandle`) | `Box<_, SharedAlloc>` |
+| timer wheel | a driver's own timer | `narf_time::device_timer::DeviceTimer` |
+| timer wheel, workqueues | an object that embeds a timer or a delayed work (network, writeback, devfreq, Wi-Fi watchdog) | made in `with_shared_alloc` |
+| `narf_lib::mutex::Mutex`, `Readiness`/`WaitQueue` | the waiters | the TCB arena, or a shared-allocation window for the map |
+| a list of wakers of a driver | the wakers | `narf_lib::waker_list::WakerList`, or `TcbVec`/`TcbDeque` where the list has more in it |
+| RCU retirement lists | the header, with the object behind it | made in `with_shared_alloc` |
+| block layer stage | the entry of a request, with its wakers | made in `with_shared_alloc` |
+
+A timer callback runs in the round of whatever task is on the CPU, so what it
+allocates is shared as well: both expiry paths open the window around it.
+
+A new driver uses `DeviceTimer` and `WakerList` rather than a `TimerList` or a
+`Vec<Waker>` of its own. Besides the allocation they settle the two ways in
+which such code deadlocked: waiting for a timer callback inside that callback
+(the last reference to the device went away there), and waking or dropping a
+waker with the list locked.
 
 ## No-gaps follow-up (same PR, redispatch)
 
