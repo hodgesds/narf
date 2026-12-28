@@ -15468,8 +15468,8 @@ paths; only the tables differ.
   `amdgpu_vm::relocate`) ends with `Canceled` once a reset needs the gate.
 - `amdgpu_bo_list`: `dispatch(cmd, arg, &BoListTable, &GemState)` is
   `DRM_IOCTL_AMDGPU_BO_LIST` (CREATE / UPDATE / DESTROY, entries read as
-  `amdgpu_bo_create_list_entry_array` reads them, > 128 Ki EINVAL, unknown
-  BO ENOENT, UPDATE of an unknown list ENOENT, DESTROY of one succeeds);
+  `amdgpu_bo_create_list_entry_array` reads them, > 128 Ki or not of 8 bytes
+  EINVAL, unknown BO ENOENT, the lowest free handle from 1, UPDATE of an unknown list ENOENT, DESTROY of one succeeds);
   `read_entries` is shared with the BO_HANDLES chunk.
 - DRM syncobjs (`drm::syncobj`, `drm::syncobj_ioctl`): a handle names a
   shared `SyncObjCore` whose payload is a fence or a `FenceChain`

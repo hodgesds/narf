@@ -23,7 +23,7 @@ use alloc::vec::Vec;
 
 use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_map::TcbMap;
+use narf_lib::tcb_map::{TcbMap, TcbSet};
 
 use crate::amdgpu_gem::{GemObject, GemState};
 use crate::amdgpu_uapi as uapi;
@@ -41,47 +41,27 @@ const ENTRY_SIZE: u32 = 8;
 pub type BoList = Arc<Vec<narf_lib::tcb_arena::TcbArc<GemObject>>>;
 
 /// `amdgpu_bo_create_list_entry_array`: `bo_number` entries of
-/// `bo_info_size` bytes each at `ptr`, each read as its first
-/// `min(bo_info_size, 8)` bytes zero-extended. More than 128 Ki entries is
-/// EINVAL; an unreadable entry EFAULT.
+/// `bo_info_size` bytes each at `ptr`. More than 128 Ki entries, or another
+/// size than 8, is EINVAL; an unreadable array EFAULT.
 pub fn read_entries(
     bo_number: u32,
     bo_info_size: u32,
     ptr: u64,
 ) -> Result<Vec<(u32, u32)>, FsError> {
-    if bo_number > MAX_ENTRIES {
+    if bo_number > MAX_ENTRIES || bo_info_size != ENTRY_SIZE {
         return Err(FsError::InvalidData);
     }
-    let mut out = Vec::new();
     if bo_number == 0 {
-        return Ok(out);
+        return Ok(Vec::new());
     }
-    let parse = |e: &[u8]| {
-        let mut full = [0u8; 8];
-        full[..e.len()].copy_from_slice(e);
-        (
-            u32::from_le_bytes(full[0..4].try_into().unwrap()),
-            u32::from_le_bytes(full[4..8].try_into().unwrap()),
-        )
-    };
-    if bo_info_size == ENTRY_SIZE {
-        // SAFETY: `ptr` is the caller's entry array; copy_in bounds the
-        // length (at most 1 MiB here) and SMAP-brackets the read.
-        let raw = unsafe { copy_in(ptr as usize, bo_number as usize * 8)? };
-        out.extend(raw.chunks_exact(8).map(parse));
-        return Ok(out);
-    }
-    let bytes = bo_info_size.min(ENTRY_SIZE) as usize;
-    for i in 0..bo_number as u64 {
-        let at = ptr.wrapping_add(i * u64::from(bo_info_size));
-        let entry = if bytes == 0 {
-            Vec::new()
-        } else {
-            // SAFETY: as above, one entry's leading bytes.
-            unsafe { copy_in(at as usize, bytes)? }
-        };
-        out.push(parse(&entry));
-    }
+    // SAFETY: `ptr` is the caller's entry array; copy_in bounds the
+    // length (at most 1 MiB here) and SMAP-brackets the read.
+    let raw = unsafe { copy_in(ptr as usize, bo_number as usize * 8)? };
+    let word = |bytes: &[u8]| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let mut out = Vec::new();
+    out.try_reserve_exact(bo_number as usize)
+        .map_err(|_| FsError::OutOfMemory)?;
+    out.extend(raw.chunks_exact(8).map(|e| (word(e), word(&e[4..]))));
     Ok(out)
 }
 
@@ -98,10 +78,20 @@ pub fn create(gem: &GemState, entries: &[(u32, u32)]) -> Result<BoList, FsError>
     Ok(Arc::new(list.into_iter().map(|(_, o)| o).collect()))
 }
 
-/// Per-open BO lists (`fpriv->bo_list_handles`, an IDR from 1).
+/// Per-open BO lists (`fpriv->bo_list_handles`, an xarray that hands out
+/// indices from 1).
 #[derive(Debug)]
 pub struct BoListTable {
-    lists: IrqSafeSpinLock<TcbMap<u32, BoList>>,
+    lists: IrqSafeSpinLock<Lists>,
+}
+
+#[derive(Debug)]
+struct Lists {
+    held: TcbMap<u32, BoList>,
+    /// No handle was given out from here on.
+    next: u32,
+    /// Those before that are free again.
+    free: TcbSet<u32>,
 }
 
 impl Default for BoListTable {
@@ -113,45 +103,63 @@ impl Default for BoListTable {
 impl BoListTable {
     pub const fn new() -> Self {
         BoListTable {
-            lists: IrqSafeSpinLock::new(TcbMap::new()),
+            lists: IrqSafeSpinLock::new(Lists {
+                held: TcbMap::new(),
+                next: 1,
+                free: TcbSet::new(),
+            }),
         }
     }
 
     /// `amdgpu_bo_list_get` (ENOENT for an unknown handle).
     pub fn get(&self, handle: u32) -> Result<BoList, FsError> {
         let lists = self.lists.lock();
-        lists.get(&handle).cloned().ok_or(FsError::NotFound)
+        lists.held.get(&handle).cloned().ok_or(FsError::NotFound)
     }
 
-    /// `idr_alloc(.., 1, 0)`: the lowest free handle from 1.
-    fn insert(&self, list: BoList) -> u32 {
+    /// `xa_alloc`: the lowest free handle.
+    fn insert(&self, list: BoList) -> Result<u32, FsError> {
         let mut lists = self.lists.lock();
-        let taken = lists.keys().zip(1..).take_while(|(h, free)| *h == free);
-        let handle = taken.count() as u32 + 1;
-        lists.insert(handle, list);
-        handle
+        let handle = match lists.free.pop_first() {
+            Some(handle) => handle,
+            None => {
+                let handle = lists.next;
+                lists.next = handle.checked_add(1).ok_or(FsError::Busy)?;
+                handle
+            }
+        };
+        lists.held.insert(handle, list);
+        Ok(handle)
     }
 
-    /// `idr_replace`: ENOENT when `handle` names no list.
+    /// `xa_cmpxchg` over the list that is there: ENOENT when `handle` names
+    /// none.
     fn replace(&self, handle: u32, list: BoList) -> Result<(), FsError> {
         let old = {
             let mut lists = self.lists.lock();
-            let slot = lists.get_mut(&handle).ok_or(FsError::NotFound)?;
+            let slot = lists.held.get_mut(&handle).ok_or(FsError::NotFound)?;
             core::mem::replace(slot, list)
         };
         drop(old);
         Ok(())
     }
 
-    /// `amdgpu_bo_list_destroy`: removing an unknown handle is not an error.
+    /// `xa_erase`: removing an unknown handle is not an error.
     fn remove(&self, handle: u32) {
-        let old = self.lists.lock().remove(&handle);
+        let old = {
+            let mut lists = self.lists.lock();
+            let old = lists.held.remove(&handle);
+            if old.is_some() {
+                lists.free.insert(handle);
+            }
+            old
+        };
         drop(old);
     }
 
     /// Live lists.
     pub fn len(&self) -> usize {
-        self.lists.lock().len()
+        self.lists.lock().held.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -173,16 +181,14 @@ pub fn dispatch(cmd: u32, arg: usize, table: &BoListTable, gem: &GemState) -> Re
     let word = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
     let (operation, mut handle) = (word(0), word(4));
     let ptr = u64::from_le_bytes(b[16..24].try_into().unwrap());
-    // The entry array is read before the operation is examined, even for
-    // DESTROY, as Linux does.
-    let entries = read_entries(word(8), word(12), ptr)?;
+    let list = || create(gem, &read_entries(word(8), word(12), ptr)?);
     match operation {
-        uapi::AMDGPU_BO_LIST_OP_CREATE => handle = table.insert(create(gem, &entries)?),
+        uapi::AMDGPU_BO_LIST_OP_CREATE => handle = table.insert(list()?)?,
         uapi::AMDGPU_BO_LIST_OP_DESTROY => {
             table.remove(handle);
             handle = 0;
         }
-        uapi::AMDGPU_BO_LIST_OP_UPDATE => table.replace(handle, create(gem, &entries)?)?,
+        uapi::AMDGPU_BO_LIST_OP_UPDATE => table.replace(handle, list()?)?,
         _ => return Err(FsError::InvalidData),
     }
     let mut out = [0u8; 24];

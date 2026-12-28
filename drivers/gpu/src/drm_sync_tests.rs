@@ -1753,7 +1753,7 @@ fn sync_bo_list_ioctl() -> TestResult {
             crate::amdgpu_bo_list::MAX_ENTRIES + 1,
             8,
             ptr,
-        )) != Err(FsError::InvalidData)
+        )) != Ok(0)
         || list_ioctl(&mut req(9, 0, 0, 8, 0)) != Err(FsError::InvalidData)
         || list_ioctl(&mut req(u::AMDGPU_BO_LIST_OP_UPDATE, 77, 1, 8, ptr))
             != Err(FsError::NotFound)
@@ -1762,27 +1762,34 @@ fn sync_bo_list_ioctl() -> TestResult {
     {
         return TestResult::Fail("BO_LIST errnos");
     }
-    // A 4-byte entry size: handles only, priorities zero; a 16-byte one
-    // reads the leading 8 bytes of each.
-    let wide = [[a, 0, 0xffff, 0xffff], [b, 2, 0, 0]];
-    if list_ioctl(&mut req(
-        u::AMDGPU_BO_LIST_OP_CREATE,
-        0,
-        2,
-        16,
-        wide.as_ptr() as u64,
-    )) != Ok(2)
-        || list_ioctl(&mut req(
+    // An entry has 8 bytes and no other size.
+    let make = |size: u32| {
+        list_ioctl(&mut req(
             u::AMDGPU_BO_LIST_OP_CREATE,
             0,
-            1,
-            4,
-            [a].as_ptr() as u64,
-        )) != Ok(3)
+            2,
+            size,
+            entries.as_ptr() as u64,
+        ))
+    };
+    if make(4) != Err(FsError::InvalidData)
+        || make(16) != Err(FsError::InvalidData)
+        || make(8) != Ok(2)
+        || make(8) != Ok(3)
         || rig.bo_lists.get(2).map(|l| l.len()) != Ok(2)
         || rig.bo_lists.get(l1).map(|l| l.len()) != Ok(1)
     {
         return TestResult::Fail("BO_LIST entry sizes");
+    }
+    // The lowest free handle is the next.
+    for handle in [3, 2] {
+        let gone = list_ioctl(&mut req(u::AMDGPU_BO_LIST_OP_DESTROY, handle, 0, 8, 0));
+        if gone != Ok(0) {
+            return TestResult::Fail("BO_LIST destroy");
+        }
+    }
+    if [make(8), make(8), make(8)] != [Ok(2), Ok(3), Ok(4)] {
+        return TestResult::Fail("BO_LIST handles are not used again");
     }
     crate::amdgpu_cs::register_submitter(card, engine.clone());
     let result = (|| -> Option<&'static str> {
