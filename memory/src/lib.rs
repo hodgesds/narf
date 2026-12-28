@@ -73,6 +73,7 @@ pub mod mmu_notifier;
 pub mod module_text;
 pub mod numa_tier;
 pub mod oom;
+pub mod page_blocks;
 pub mod pageattr;
 pub mod pager;
 pub mod panic_reserve;

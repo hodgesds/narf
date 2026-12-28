@@ -802,6 +802,15 @@ pub fn set_unmap_files_hook(hook: fn(&ReclaimCtx) -> usize);
 pub fn active::mark_accessed(phys: PhysAddr, pages: usize);
 pub fn active::passes_over(memcg: u32, phys: PhysAddr, pages: usize) -> bool;
 pub fn active::is_active(phys: PhysAddr) -> bool;
+
+/// What each page block of 2 MiB is used for (`/proc/pagetypeinfo`): it goes to another
+/// migratetype when the allocator takes at least half of it from the lists of one for the
+/// other. The allocator goes by its lists alone.
+pub const page_blocks::PAGE_BLOCK_ORDER: u8;
+pub fn frame::page_block_counts(node: usize, zone: Zone) -> [u64; NUM_MIGRATE_TYPES];
+/// KiB of memory in the direct map by 4 KiB, 2 MiB and 1 GiB pages. x86_64 only.
+pub fn paging::direct_map_kib() -> [u64; 3];
+
 /// Pages that come back soon after reclaim took them (`mm/workingset.c`). A page that is
 /// taken leaves the time of its node's clock behind, an anonymous one beside its swap
 /// slot, one of a file in a table with a place for each page of memory. The clock goes on

@@ -358,7 +358,7 @@ struct BuddyZoneLock {
 impl BuddyZoneLock {
     const fn new_in_zone(zone: buddy::Zone) -> Self {
         Self {
-            zone: IrqSafeSpinLock::new(BuddyZone::new_in_zone(zone)),
+            zone: IrqSafeSpinLock::new(BuddyZone::live_in_zone(zone)),
             counters: ZoneCounters {
                 free: AtomicUsize::new(0),
                 total: AtomicUsize::new(0),
@@ -10499,12 +10499,9 @@ pub struct ZoneSpan {
     pub present: u64,
 }
 
-/// Where the memory of `zone` lies that `node` has.
-pub fn zone_span(node: usize, zone: buddy::Zone) -> ZoneSpan {
-    let managed = node_zone_total(node, zone) as u64;
-    if managed == 0 {
-        return ZoneSpan::default();
-    }
+/// Call `run` with the first page and the end of each piece of memory that `node` has in
+/// `zone`, in order.
+fn each_present_run(node: usize, zone: buddy::Zone, mut run: impl FnMut(u64, u64)) {
     let mut known = managed_ram_ranges();
     known.extend(BOOT_KNOWN_RAM.lock().iter().copied());
     known.sort_unstable();
@@ -10512,8 +10509,6 @@ pub fn zone_span(node: usize, zone: buddy::Zone) -> ZoneSpan {
         buddy::Zone::Dma32 => (0, buddy::Zone::DMA32_LIMIT_BYTES),
         buddy::Zone::Normal => (buddy::Zone::DMA32_LIMIT_BYTES, u64::MAX),
     };
-    let mut span: Option<(u64, u64)> = None;
-    let mut present = 0;
     // The ranges overlap: what the allocator has is known RAM too. Page 0 never counts
     // (`trim_bios_range`).
     let mut seen = 1;
@@ -10523,13 +10518,44 @@ pub fn zone_span(node: usize, zone: buddy::Zone) -> ZoneSpan {
         while at < end {
             let next = (next_memory_block(at << PAGE_SHIFT) >> PAGE_SHIFT).min(end);
             if phys_to_node(at << PAGE_SHIFT) == node {
-                present += next - at;
-                span = Some((span.map_or(at, |(first, _)| first), next));
+                run(at, next);
             }
             at = next;
         }
         seen = seen.max(end);
     }
+}
+
+/// How many page blocks of `zone` on `node` there are of each type, by
+/// [`buddy::MigrateType::index`] (`pagetypeinfo_showblockcount_print`).
+pub fn page_block_counts(node: usize, zone: buddy::Zone) -> [u64; buddy::NUM_MIGRATE_TYPES] {
+    use crate::page_blocks::{type_of, PAGE_BLOCK_ORDER};
+
+    let mut counts = [0; buddy::NUM_MIGRATE_TYPES];
+    // Two pieces of memory may be in one block.
+    let mut next = 0;
+    each_present_run(node, zone, |start, end| {
+        let first = (start >> PAGE_BLOCK_ORDER).max(next);
+        next = end.div_ceil(1 << PAGE_BLOCK_ORDER);
+        for block in first..next {
+            counts[type_of(block << PAGE_BLOCK_ORDER).index()] += 1;
+        }
+    });
+    counts
+}
+
+/// Where the memory of `zone` lies that `node` has.
+pub fn zone_span(node: usize, zone: buddy::Zone) -> ZoneSpan {
+    let managed = node_zone_total(node, zone) as u64;
+    if managed == 0 {
+        return ZoneSpan::default();
+    }
+    let mut span: Option<(u64, u64)> = None;
+    let mut present = 0;
+    each_present_run(node, zone, |start, end| {
+        present += end - start;
+        span = Some((span.map_or(start, |(first, _)| first), end));
+    });
     let (first, end) = span.unwrap_or_default();
     let present = present.max(managed);
     ZoneSpan {

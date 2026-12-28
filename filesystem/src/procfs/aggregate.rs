@@ -680,6 +680,17 @@ fn gen_narf_slab() -> Vec<u8> {
 // Format: "Node <n>, zone <name> <order-0> ... <order-N>\n", one count per
 // buddy order (Linux's NR_PAGE_ORDERS; NARF's `BUDDY_ORDER_COUNT`).
 
+/// The zones of `node` that have memory, by name (`walk_zones_in_node` with
+/// `assert_populated`).
+fn populated_zones(node: usize) -> impl Iterator<Item = (narf_memory::Zone, &'static str)> {
+    [
+        (narf_memory::Zone::Dma32, "DMA32"),
+        (narf_memory::Zone::Normal, "Normal"),
+    ]
+    .into_iter()
+    .filter(move |(zone, _)| narf_memory::frame::node_zone_total(node, *zone) != 0)
+}
+
 fn gen_buddyinfo() -> Vec<u8> {
     let mut s = String::new();
     let max_nodes = if narf_memory::is_numa_aware() {
@@ -694,10 +705,7 @@ fn gen_buddyinfo() -> Vec<u8> {
         if narf_memory::node_total(node) == 0 && node > 0 {
             continue;
         }
-        for (zone, name) in [
-            (narf_memory::Zone::Dma32, "DMA32"),
-            (narf_memory::Zone::Normal, "Normal"),
-        ] {
+        for (zone, name) in populated_zones(node) {
             let _ = write!(s, "Node {}, zone {:>8} ", node, name);
             for blocks in narf_memory::node_free_blocks_zoned(node, zone) {
                 let _ = write!(s, "{:>6} ", blocks);
@@ -755,54 +763,45 @@ fn gen_numastat() -> Vec<u8> {
 // blocks only: per-CPU cached frames are excluded, like Linux (which
 // does not count its per-CPU pagesets here).
 
+/// The columns or rows of `migratetype_names`, of which only the first two are used.
+const MIGRATE_TYPE_NAMES: [&str; 5] = [
+    "Unmovable",
+    "Movable",
+    "Reclaimable",
+    "HighAtomic",
+    "Isolate",
+];
+
 fn gen_pagetypeinfo() -> Vec<u8> {
     let mut s = String::new();
-    let _ = writeln!(s, "Page block order: 9");
-    let _ = writeln!(s, "Pages per block:  512");
-    let _ = writeln!(s);
-    // pagetypeinfo_showfree: one column per buddy order.
-    let _ = write!(s, "{:<43} ", "Free pages count per migrate type at order");
-    for order in 0..narf_memory::BUDDY_ORDER_COUNT {
-        let _ = write!(s, "{:>6} ", order);
-    }
-    let _ = writeln!(s);
     let max_nodes = if narf_memory::is_numa_aware() {
         narf_memory::FRAME_MAX_NUMA_NODES
     } else {
         1
     };
     for node in 0..max_nodes {
-        if narf_memory::node_total(node) == 0 && node > 0 {
+        if narf_memory::node_total(node) == 0 {
             continue;
         }
+        let order = narf_memory::page_blocks::PAGE_BLOCK_ORDER;
+        let _ = writeln!(s, "Page block order: {order}");
+        let _ = writeln!(s, "Pages per block:  {}\n", 1 << order);
+        // pagetypeinfo_showfree: one column per buddy order.
+        let _ = write!(s, "{:<43} ", "Free pages count per migrate type at order");
+        for order in 0..narf_memory::BUDDY_ORDER_COUNT {
+            let _ = write!(s, "{:>6} ", order);
+        }
+        let _ = writeln!(s);
         // One row per (zone, migratetype), DMA32 first like Linux's
         // zone order, in pagetypeinfo_showfree_print's field widths.
-        for (zone, zone_name) in [
-            (narf_memory::Zone::Dma32, "DMA32"),
-            (narf_memory::Zone::Normal, "Normal"),
-        ] {
-            let rows: [(&str, [usize; narf_memory::BUDDY_ORDER_COUNT]); 5] = [
-                (
-                    "Unmovable",
-                    narf_memory::node_free_blocks_zoned_mt(
-                        node,
-                        zone,
-                        narf_memory::MigrateType::Unmovable,
-                    ),
-                ),
-                (
-                    "Movable",
-                    narf_memory::node_free_blocks_zoned_mt(
-                        node,
-                        zone,
-                        narf_memory::MigrateType::Movable,
-                    ),
-                ),
-                ("Reclaimable", [0; narf_memory::BUDDY_ORDER_COUNT]),
-                ("HighAtomic", [0; narf_memory::BUDDY_ORDER_COUNT]),
-                ("Isolate", [0; narf_memory::BUDDY_ORDER_COUNT]),
-            ];
-            for (type_name, counts) in rows {
+        for (zone, zone_name) in populated_zones(node) {
+            for (index, type_name) in MIGRATE_TYPE_NAMES.into_iter().enumerate() {
+                let counts = if index < narf_memory::buddy::NUM_MIGRATE_TYPES {
+                    let of_type = narf_memory::MigrateType::from_index(index);
+                    narf_memory::node_free_blocks_zoned_mt(node, zone, of_type)
+                } else {
+                    [0; narf_memory::BUDDY_ORDER_COUNT]
+                };
                 let _ = write!(
                     s,
                     "Node {:4}, zone {:>8}, type {:>12} ",
@@ -813,6 +812,20 @@ fn gen_pagetypeinfo() -> Vec<u8> {
                 }
                 let _ = writeln!(s);
             }
+        }
+        // pagetypeinfo_showblockcount: one column per migratetype.
+        let _ = write!(s, "\n{:<23}", "Number of blocks type ");
+        for type_name in MIGRATE_TYPE_NAMES {
+            let _ = write!(s, "{type_name:>12} ");
+        }
+        let _ = writeln!(s);
+        for (zone, zone_name) in populated_zones(node) {
+            let _ = write!(s, "Node {node}, zone {zone_name:>8} ");
+            let counts = narf_memory::frame::page_block_counts(node, zone);
+            for index in 0..MIGRATE_TYPE_NAMES.len() {
+                let _ = write!(s, "{:>12} ", counts.get(index).copied().unwrap_or(0));
+            }
+            let _ = writeln!(s);
         }
     }
     s.into_bytes()
@@ -1445,16 +1458,15 @@ kernel_test_in!(
     smoke_buddyinfo_has_live_order_counts
 );
 
-/// /proc/buddyinfo prints one line per (node, zone): both the DMA32
-/// and the Normal lines exist, each with one count per buddy order.
+/// /proc/buddyinfo prints one line for each zone of a node that has memory, and none for
+/// one without, each with one count per buddy order.
 fn smoke_buddyinfo_has_both_zones() -> TestResult {
     let body = gen_buddyinfo();
     let text = match String::from_utf8(body) {
         Ok(t) => t,
         Err(_) => return TestResult::Fail("buddyinfo not utf-8"),
     };
-    let mut dma32 = false;
-    let mut normal = false;
+    let mut zones = Vec::new();
     for line in text.lines() {
         let fields: Vec<&str> = line.split_ascii_whitespace().collect();
         // "Node <n>, zone <name> <one count per order>"
@@ -1464,16 +1476,21 @@ fn smoke_buddyinfo_has_both_zones() -> TestResult {
         {
             return TestResult::Fail("buddyinfo line has the wrong shape");
         }
-        match fields[3] {
-            "DMA32" => dma32 = true,
-            "Normal" => normal = true,
-            _ => return TestResult::Fail("buddyinfo line names an unknown zone"),
+        if fields[1] == "0," {
+            zones.push(fields[3]);
         }
     }
-    if dma32 && normal {
+    let there = [
+        (narf_memory::Zone::Dma32, "DMA32"),
+        (narf_memory::Zone::Normal, "Normal"),
+    ];
+    let there = there
+        .iter()
+        .filter(|(zone, _)| narf_memory::frame::node_zone_total(0, *zone) != 0);
+    if there.map(|(_, name)| *name).eq(zones) {
         TestResult::Pass
     } else {
-        TestResult::Fail("buddyinfo is missing a zone line")
+        TestResult::Fail("buddyinfo's lines are not the zones that have memory")
     }
 }
 kernel_test_in!(
@@ -1494,7 +1511,29 @@ fn smoke_pagetypeinfo_has_real_counts() -> TestResult {
     };
     let mut real_live = false;
     let mut rows = 0usize;
-    for line in text.lines() {
+    let Some((free, blocks)) = text.split_once("\nNumber of blocks type ") else {
+        return TestResult::Fail("pagetypeinfo does not count the page blocks");
+    };
+    // The first node's: all its memory is in the blocks, and the kernel has some.
+    let mut lines = blocks.lines();
+    if lines
+        .next()
+        .is_none_or(|names| !(names.split_ascii_whitespace()).eq(MIGRATE_TYPE_NAMES))
+    {
+        return TestResult::Fail("pagetypeinfo's page blocks have the wrong columns");
+    }
+    let mut all = [0u64; MIGRATE_TYPE_NAMES.len()];
+    for line in lines.take_while(|line| line.starts_with("Node 0, zone ")) {
+        let counts = line.split_ascii_whitespace().skip(4);
+        for (sum, count) in all.iter_mut().zip(counts) {
+            *sum += count.parse::<u64>().unwrap_or(0);
+        }
+    }
+    let managed = narf_memory::node_total(0) as u64;
+    if all.iter().sum::<u64>() * 512 < managed || all[0] == 0 || all[2..] != [0; 3] {
+        return TestResult::Fail("pagetypeinfo's page blocks are not the memory of the node");
+    }
+    for line in free.lines() {
         if !line.starts_with("Node") {
             continue;
         }

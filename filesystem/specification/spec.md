@@ -2480,7 +2480,12 @@ bandwidth coordinates exist. Writing `nodeN` selects manual mode.
 `/sys/kernel/notes` is a binary sysfs attribute containing the exact
 linker-retained GNU build-ID note for the running NARF kernel. Linux perf
 uses this note to identify kernel samples in persisted `perf.data`.
-`/proc/buddyinfo` reports live per-order free-block counts, while
+`/proc/buddyinfo` reports live per-order free-block counts, and `/proc/pagetypeinfo` those of
+each migratetype and how many page blocks are of each type; both have a line for each zone
+that has memory, and none for one without. `/proc/meminfo` ends as on x86 with `DirectMap4k`,
+`DirectMap2M` and `DirectMap1G`: the memory that the direct map has in pages of that size, read
+from its tables (aarch64 has no such lines). There is no `HardwareCorrupted`, as without
+`CONFIG_MEMORY_FAILURE`.
 `/proc/zoneinfo` has the zones `DMA32`, `Normal` and `Movable` (which has no memory)
 of each node as `zoneinfo_show_print` of Linux v7.4 writes them: the counters of the node
 with its first zone that has memory, free, spanned, present and managed pages, the node's

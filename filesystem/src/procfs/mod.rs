@@ -4039,6 +4039,15 @@ pub(crate) fn gen_meminfo() -> String {
         let _ = writeln!(s, "{name:<15} {kb:>8} kB");
     }
     hugetlb_report_meminfo(&mut s);
+    // `arch_report_meminfo`, which aarch64 does not have. There is no line for pages lost
+    // to memory errors, as without `CONFIG_MEMORY_FAILURE`.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let names = ["DirectMap4k:", "DirectMap2M:", "DirectMap1G:"];
+        for (name, kb) in names.into_iter().zip(narf_memory::paging::direct_map_kib()) {
+            let _ = writeln!(s, "{name:<15} {kb:>8} kB");
+        }
+    }
     // NARF-specific (tools skip lines they do not know).
     let _ = writeln!(s, "Reserved:     {:>10} kB", m.reserved_kb);
     // The mapped-file cache's own heap, inside `Slab` above, and its
@@ -5297,6 +5306,33 @@ fn smoke_meminfo_has_linux_slab_fields() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/procfs", smoke_meminfo_has_linux_slab_fields);
+
+/// The direct map has all memory that the allocator does, in one of the three sizes.
+#[cfg(target_arch = "x86_64")]
+fn smoke_meminfo_direct_map_has_all_memory() -> TestResult {
+    let text = gen_meminfo();
+    let lines = text.lines().filter_map(|line| {
+        let (size, rest) = line.strip_prefix("DirectMap")?.split_once(':')?;
+        let kb = rest.trim().strip_suffix(" kB")?.trim();
+        Some((size, kb.parse::<u64>().ok()?))
+    });
+    let sizes: Vec<(&str, u64)> = lines.collect();
+    let names = sizes.iter().map(|(size, _)| *size);
+    if !names.eq(["4k", "2M", "1G"]) {
+        return TestResult::Fail("meminfo lacks a DirectMap line");
+    }
+    if sizes[0].1 % 2048 != 0 || sizes[1].1 % 2048 != 0 || sizes[2].1 % (1 << 20) != 0 {
+        return TestResult::Fail("a part of a table counts");
+    }
+    let all: u64 = sizes.iter().map(|(_, kb)| kb).sum();
+    let managed = narf_memory::frame::stats().total as u64 * 4;
+    if all < managed {
+        return TestResult::Fail("memory is missing from the direct map");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("filesystem/procfs", smoke_meminfo_direct_map_has_all_memory);
 
 /// meminfo SwapTotal/SwapFree parse with total >= free (wired to
 /// bounded swap areas, #3697; both zero when none are bounded).
