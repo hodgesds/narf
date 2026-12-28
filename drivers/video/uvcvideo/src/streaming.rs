@@ -14,7 +14,7 @@
 
 use super::descriptor::{
     DescError, FormatFrameBased, FormatMjpeg, FormatStreamBased, FormatUncompressed,
-    FrameFrameBased, FrameMjpeg, FrameUncompressed, CS_INTERFACE, VS_COLORFORMAT,
+    FrameFrameBased, FrameMjpeg, FrameUncompressed, CS_INTERFACE, VS_COLORFORMAT, VS_FORMAT_DV,
     VS_FORMAT_FRAME_BASED, VS_FORMAT_MJPEG, VS_FORMAT_STREAM_BASED, VS_FORMAT_UNCOMPRESSED,
     VS_FRAME_FRAME_BASED, VS_FRAME_MJPEG, VS_FRAME_UNCOMPRESSED,
 };
@@ -48,6 +48,8 @@ pub enum PixelFmt {
     /// `UVC_VS_FORMAT_STREAM_BASED` → "Not supported yet"), so a
     /// stream-based format has no V4L2 fourcc (#2524).
     StreamBased,
+    /// DV (`VS_FORMAT_DV`), which has one frame without a size.
+    Dv,
     /// Unrecognised GUID.
     Unknown,
 }
@@ -92,14 +94,15 @@ impl RawFormat {
     }
 }
 
-/// What the GUIDs of a format start with, and the format.
-static RAW_FORMATS: [(&[&[u8; 4]], RawFormat); 14] = [
+/// The names that a GUID starts with, and the format. What has none has a GUID
+/// of its own ([`VENDOR_GUIDS`]).
+static RAW_FORMATS: [(&[&[u8; 4]], RawFormat); 27] = [
     (&[b"UYVY"], RawFormat::new(b"UYVY", 16, "UYVY 4:2:2")),
     (&[b"YV12"], RawFormat::new(b"YV12", 12, "Planar YVU 4:2:0")),
     (&[b"I420"], RawFormat::new(b"YU12", 12, "Planar YUV 4:2:0")),
     (&[b"M420"], RawFormat::new(b"M420", 12, "YUV 4:2:0 (M420)")),
+    (&[b"P010"], RawFormat::new(b"P010", 24, "10-bit Y/UV 4:2:0")),
     (
-        // The last one is `D3DFMT_L8`, which infrared cameras use.
         &[b"Y800", b"Y8  ", b"2\0\0\0"],
         RawFormat::new(b"GREY", 8, "8-bit Greyscale"),
     ),
@@ -123,8 +126,85 @@ static RAW_FORMATS: [(&[&[u8; 4]], RawFormat); 14] = [
         RawFormat::new(b"RGGB", 8, "8-bit Bayer RGRG/GBGB"),
     ),
     (&[b"RGBP"], RawFormat::new(b"RGBP", 16, "16-bit RGB 5-6-5")),
+    (&[], RawFormat::new(b"BGR3", 24, "24-bit BGR 8-8-8")),
+    (&[], RawFormat::new(b"XR24", 32, "32-bit BGRX 8-8-8-8")),
+    (
+        &[b"Y8I "],
+        RawFormat::new(b"Y8I ", 16, "Interleaved 8-bit Greyscale"),
+    ),
+    (
+        &[b"Y12I"],
+        RawFormat::new(b"Y12I", 24, "Interleaved 12-bit Greyscale"),
+    ),
+    (
+        &[b"Y16I"],
+        RawFormat::new(b"Y16I", 32, "Interleaved 16-bit Greyscale"),
+    ),
     (&[b"Z16 "], RawFormat::new(b"Z16 ", 16, "16-bit Depth")),
+    (
+        &[b"RW10"],
+        RawFormat::new(b"pRAA", 10, "10-bit Bayer RGRG/GBGB Packed"),
+    ),
+    (
+        &[b"BG16"],
+        RawFormat::new(b"BYR2", 16, "16-bit Bayer BGBG/GRGR"),
+    ),
+    (
+        &[b"GB16"],
+        RawFormat::new(b"GB16", 16, "16-bit Bayer GBGB/RGRG"),
+    ),
+    (
+        &[b"RG16"],
+        RawFormat::new(b"RG16", 16, "16-bit Bayer RGRG/GBGB"),
+    ),
+    (
+        &[b"GR16"],
+        RawFormat::new(b"GR16", 16, "16-bit Bayer GRGR/BGBG"),
+    ),
+    (
+        &[],
+        RawFormat::new(b"INZI", 32, "Planar 10:16 Greyscale Depth"),
+    ),
+    (
+        &[b"C   "],
+        RawFormat::new(b"CNF4", 4, "4-bit Depth Confidence (Packed)"),
+    ),
 ];
+
+/// GUIDs that do not follow the rule of [`PixelFmt::from_guid`], and the V4L2
+/// name of their format: those of Direct3D and of Intel's depth cameras.
+static VENDOR_GUIDS: [([u8; 16], &[u8; 4]); 7] = [
+    (direct3d(0x7b), b"RGBP"),
+    (direct3d(0x7d), b"BGR3"),
+    (direct3d(0x7e), b"XR24"),
+    // `UVC_GUID_FORMAT_KSMEDIA_L8_IR`, which infrared cameras use.
+    (
+        [
+            0x32, 0, 0, 0, 2, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71,
+        ],
+        b"GREY",
+    ),
+    (
+        *b"INVZ\x90\x2d\x58\x4a\x92\x0b\x77\x3f\x1f\x2c\x55\x6b",
+        b"Z16 ",
+    ),
+    (
+        *b"INZI\x66\x1a\x42\xa2\x90\x65\xd0\x18\x14\xa8\xef\x8a",
+        b"INZI",
+    ),
+    (
+        *b"INVI\xdb\x57\x49\x5e\x8e\x3f\xf4\x79\x53\x2b\x94\x6f",
+        b"Y10 ",
+    ),
+];
+
+/// `D3DFMT_*` as a GUID.
+const fn direct3d(first: u8) -> [u8; 16] {
+    [
+        first, 0xeb, 0x36, 0xe4, 0x4f, 0x52, 0xce, 0x11, 0x9f, 0x53, 0, 0x20, 0xaf, 0x0b, 0xa7,
+        0x70,
+    ]
+}
 
 impl PixelFmt {
     /// `uvc_format_by_guid`: the format of an uncompressed or frame-based
@@ -132,12 +212,19 @@ impl PixelFmt {
     pub fn from_guid(guid: &[u8; 16]) -> Self {
         /// The rest of a GUID that starts with a name.
         const NAMED: [u8; 12] = [0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71];
-        /// The same in `KSDATAFORMAT_SUBTYPE_L8_IR`.
-        const INFRARED: [u8; 12] = [2, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71];
+        /// The same as the iSight has it.
+        const ISIGHT: [u8; 12] = [0, 0, 0x10, 0, 0x80, 0, 0, 0, 0, 0x38, 0x9B, 0x71];
         let [a, b, c, d, rest @ ..] = *guid;
         let name = [a, b, c, d];
-        if rest != NAMED && (rest != INFRARED || name != *b"2\0\0\0") {
-            return PixelFmt::Unknown;
+        if rest != NAMED {
+            if rest == ISIGHT && name == *b"YUY2" {
+                return PixelFmt::Yuyv;
+            }
+            return VENDOR_GUIDS
+                .iter()
+                .find(|(known, _)| known == guid)
+                .and_then(|(_, fourcc)| RawFormat::named(u32::from_le_bytes(**fourcc)))
+                .map_or(PixelFmt::Unknown, PixelFmt::Raw);
         }
         match &name {
             b"YUY2" => PixelFmt::Yuyv,
@@ -152,14 +239,21 @@ impl PixelFmt {
         }
     }
 
-    /// Whether the length of a frame varies with what is on it
-    /// (`UVC_FMT_FLAG_COMPRESSED`). H.264 and H.265 count as such whatever
-    /// the descriptor's `bVariableSize` says.
+    /// Whether the length of a frame varies with what is on it, as far as the
+    /// format tells; see [`StreamFormat::is_compressed`].
     pub const fn is_compressed(self) -> bool {
-        matches!(
-            self,
-            PixelFmt::Mjpeg | PixelFmt::FrameBased | PixelFmt::Hevc | PixelFmt::StreamBased
-        )
+        self.bits().is_none()
+    }
+
+    /// The bits of a pixel, those of all planes together. `None` for a
+    /// compressed format and an unknown one.
+    pub const fn bits(self) -> Option<u8> {
+        match self {
+            PixelFmt::Yuyv => Some(16),
+            PixelFmt::Nv12 => Some(12),
+            PixelFmt::Raw(format) => Some(format.bits),
+            _ => None,
+        }
     }
 
     /// The V4L2 fourcc this format is advertised and committed under, or
@@ -176,6 +270,7 @@ impl PixelFmt {
             PixelFmt::Raw(format) => Some(format.fourcc),
             PixelFmt::FrameBased => Some(u32::from_le_bytes(*b"H264")),
             PixelFmt::Hevc => Some(u32::from_le_bytes(*b"HEVC")),
+            PixelFmt::Dv => Some(u32::from_le_bytes(*b"dvsd")),
             PixelFmt::StreamBased | PixelFmt::Unknown => None,
         }
     }
@@ -272,6 +367,18 @@ impl FrameMode {
     }
 }
 
+/// What a format's descriptor says of the length of its frames.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum FrameLen {
+    /// Nothing, so it is as the pixel format has it.
+    #[default]
+    AsFormat,
+    /// It varies (`bVariableSize`).
+    Varies,
+    /// `bBitsPerPixel` for each pixel.
+    Bits(u8),
+}
+
 /// One complete format group: pixel format + all its frame modes.
 #[derive(Clone, Debug)]
 pub struct StreamFormat {
@@ -288,6 +395,7 @@ pub struct StreamFormat {
     /// is already discriminated into `pixel_fmt` at parse time.
     pub guid_format: Option<[u8; 16]>,
     pub default_frame_index: u8,
+    pub frame_len: FrameLen,
     /// `bColorPrimaries`, `bTransferCharacteristics` and
     /// `bMatrixCoefficients` of the format's colour matching descriptor, if
     /// it has one.
@@ -296,6 +404,21 @@ pub struct StreamFormat {
 }
 
 impl StreamFormat {
+    /// The bits that each pixel of a frame has. `None` if the length of a frame
+    /// varies with what is on it.
+    pub fn bits(&self) -> Option<u8> {
+        match self.frame_len {
+            FrameLen::AsFormat => self.pixel_fmt.bits(),
+            FrameLen::Varies => None,
+            FrameLen::Bits(bits) => Some(bits),
+        }
+    }
+
+    /// `UVC_FMT_FLAG_COMPRESSED`.
+    pub fn is_compressed(&self) -> bool {
+        self.bits().is_none()
+    }
+
     /// Find the frame mode best matching `(width, height, fps)`.
     ///
     /// Matches exact dimensions first; then picks the best interval.
@@ -339,6 +462,14 @@ impl From<DescError> for StreamingError {
     }
 }
 
+/// `bBitsPerPixel` of a format whose frames all have the same length.
+fn told_bits(bits: u8) -> FrameLen {
+    match bits {
+        0 => FrameLen::AsFormat,
+        bits => FrameLen::Bits(bits),
+    }
+}
+
 /// Walk a raw VS class-specific descriptor blob and extract all format
 /// groups.
 ///
@@ -376,6 +507,7 @@ pub fn parse_streaming_descriptors(blob: &[u8]) -> Result<Vec<StreamFormat>, Str
                     formats.push(StreamFormat {
                         format_index: f.format_index,
                         pixel_fmt: PixelFmt::Mjpeg,
+                        frame_len: FrameLen::AsFormat,
                         guid_format: None,
                         default_frame_index: f.default_frame_index,
                         color: None,
@@ -406,6 +538,7 @@ pub fn parse_streaming_descriptors(blob: &[u8]) -> Result<Vec<StreamFormat>, Str
                     formats.push(StreamFormat {
                         format_index: f.format_index,
                         pixel_fmt: PixelFmt::from_guid(&f.guid),
+                        frame_len: told_bits(f.bits_per_pixel),
                         guid_format: None,
                         default_frame_index: f.default_frame_index,
                         color: None,
@@ -436,6 +569,10 @@ pub fn parse_streaming_descriptors(blob: &[u8]) -> Result<Vec<StreamFormat>, Str
                     formats.push(StreamFormat {
                         format_index: f.format_index,
                         pixel_fmt: PixelFmt::from_guid(&f.guid_format),
+                        frame_len: match f.variable_size {
+                            true => FrameLen::Varies,
+                            false => told_bits(f.bits_per_pixel),
+                        },
                         guid_format: None,
                         default_frame_index: f.default_frame_index,
                         color: None,
@@ -477,12 +614,36 @@ pub fn parse_streaming_descriptors(blob: &[u8]) -> Result<Vec<StreamFormat>, Str
                     formats.push(StreamFormat {
                         format_index: f.format_index,
                         pixel_fmt: PixelFmt::StreamBased,
+                        frame_len: FrameLen::AsFormat,
                         guid_format: Some(f.guid_format),
                         default_frame_index: 0,
                         color: None,
                         frames: Vec::new(),
                     });
                 }
+            }
+            // `uvc_parse_format`: SD, SDL and HD, of 50 or 60 Hz. There is no
+            // descriptor of a frame.
+            VS_FORMAT_DV if slice.len() >= 9 && slice[8] & 0x7f <= 2 => {
+                formats.push(StreamFormat {
+                    format_index: slice[3],
+                    pixel_fmt: PixelFmt::Dv,
+                    frame_len: FrameLen::AsFormat,
+                    guid_format: None,
+                    default_frame_index: 0,
+                    color: None,
+                    frames: alloc::vec![FrameMode {
+                        frame_index: 0,
+                        width: 0,
+                        height: 0,
+                        max_frame_bytes: 0,
+                        frame_intervals: alloc::vec![1],
+                        continuous_min: None,
+                        continuous_max: None,
+                        continuous_step: None,
+                        default_frame_interval: 1,
+                    }],
+                });
             }
             VS_COLORFORMAT if slice.len() >= 6 => {
                 if let Some(fmt) = formats.last_mut() {

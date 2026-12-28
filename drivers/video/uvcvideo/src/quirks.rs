@@ -6,7 +6,7 @@
 //! `drivers/media/usb/uvc/uvc_driver.c` in Linux v7.4, with the values of
 //! `UVC_QUIRK_*`.
 
-use crate::streaming::StreamFormat;
+use crate::streaming::{FrameLen, PixelFmt, RawFormat, StreamFormat};
 
 /// The status endpoint's interval counts frames.
 pub const STATUS_INTERVAL: u32 = 0x1;
@@ -82,8 +82,26 @@ pub fn lookup(vendor: u16, product: u16, revision: u16) -> Known {
     row.map_or(Known::default(), |row| row.known)
 }
 
-/// `uvc_parse_frame`, for a camera of which only the default intervals work.
-pub fn restrict_formats(known: Known, formats: &mut [StreamFormat]) {
+/// Correct the formats that a camera is known to describe wrongly
+/// (`uvc_parse_format`, `uvc_parse_frame`).
+pub fn correct_formats(known: Known, formats: &mut [StreamFormat]) {
+    for format in formats.iter_mut() {
+        if known.quirks & FORCE_BPP != 0 {
+            if let FrameLen::Bits(_) = format.frame_len {
+                format.frame_len = FrameLen::AsFormat;
+            }
+        }
+        let grey = RawFormat::named(u32::from_le_bytes(*b"GREY"));
+        if let (true, PixelFmt::Yuyv, Some(grey)) =
+            (known.quirks & FORCE_Y8 != 0, format.pixel_fmt, grey)
+        {
+            format.pixel_fmt = PixelFmt::Raw(grey);
+            format.frame_len = FrameLen::Bits(8);
+            for frame in &mut format.frames {
+                frame.width = frame.width.wrapping_mul(2);
+            }
+        }
+    }
     if known.quirks & RESTRICT_FRAME_RATE == 0 {
         return;
     }

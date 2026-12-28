@@ -122,6 +122,8 @@ pub enum UvcError {
     /// No isochronous IN alternate setting can carry the negotiated
     /// UVC `dwMaxPayloadTransferSize`.
     NoStreamingEndpoint,
+    /// The camera describes no format that V4L2 has a name for.
+    NoFormat,
     /// xHCI rejected the selected VideoStreaming endpoint context.
     ConfigureEndpointFailed,
     /// SET_INTERFACE failed while switching from the zero-bandwidth
@@ -1346,8 +1348,7 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
     let streaming_endpoints = find_video_streaming_endpoints(cfg);
     let vs_iface = find_video_streaming_interface(cfg).ok_or(UvcError::NoStreamingEndpoint)?;
     // Advertise the camera's real formats/resolutions by parsing its
-    // VideoStreaming class-specific descriptors; fall back to the default table
-    // (inside register_video_with_formats) if the probe or parse yields nothing.
+    // VideoStreaming class-specific descriptors.
     let probe = narf_drivers_video::uvc::probe_uvc(cfg).ok();
     let known = known_camera(transport, slot_id).await;
     let mut stream_formats = probe
@@ -1367,8 +1368,13 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
         0 => uvc_version,
         version => version,
     };
-    narf_drivers_video::uvc::quirks::restrict_formats(known, &mut stream_formats);
+    narf_drivers_video::uvc::quirks::correct_formats(known, &mut stream_formats);
     let formats = narf_drivers_video::v4l2_ioctl::uvc_to_v4l2_formats(&stream_formats);
+    // `uvc_parse_streaming`, `uvc_video_init`: a camera without a format that
+    // V4L2 has a name for is none, and gets no node.
+    if formats.is_empty() {
+        return Err(UvcError::NoFormat);
+    }
     // Build the V4L2 control list from the device's real PU/CT
     // descriptors, with ranges read from the hardware (#809). The
     // query runs against the live transport before the node is

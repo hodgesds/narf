@@ -90,7 +90,7 @@ impl DecoderConfig {
             stream_based: pixels == Some(PixelFmt::StreamBased),
             framing_info: control.framing_info,
         };
-        let raw = format.is_some_and(|f| !f.pixel_fmt.is_compressed());
+        let raw = format.is_some_and(|f| !f.is_compressed());
         DecoderConfig {
             bounds,
             frame_bytes: raw.then_some(bounds.max_frame_size),

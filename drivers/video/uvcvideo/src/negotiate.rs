@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 use crate::commit::VsProbeCommit;
 use crate::payload::MAX_FRAME_BYTES;
 use crate::quirks;
-use crate::streaming::{FrameMode, PixelFmt, StreamFormat};
+use crate::streaming::{FrameMode, StreamFormat};
 
 /// The most a frame of the stream `accepted` may hold (Linux's
 /// `uvc_fixup_video_ctrl`), never more than [`MAX_FRAME_BYTES`].
@@ -35,7 +35,7 @@ pub fn negotiated_frame_limit(formats: &[StreamFormat], accepted: &VsProbeCommit
     let format = formats
         .iter()
         .find(|f| f.format_index == accepted.format_index);
-    let compressed = format.is_some_and(|f| f.pixel_fmt.is_compressed());
+    let compressed = format.is_some_and(StreamFormat::is_compressed);
     let frame = format.and_then(|f| {
         f.frames
             .iter()
@@ -45,10 +45,8 @@ pub fn negotiated_frame_limit(formats: &[StreamFormat], accepted: &VsProbeCommit
         (0, Some(m)) if compressed => m.max_frame_bytes,
         (size, _) => size,
     };
-    let limit = match (format.map(|f| f.pixel_fmt), frame) {
-        (Some(PixelFmt::Yuyv), Some(m)) => pixels(m) * 2,
-        (Some(PixelFmt::Nv12), Some(m)) => pixels(m) * 3 / 2,
-        (Some(PixelFmt::Raw(format)), Some(m)) => format.frame_bytes(pixels(m)),
+    let limit = match (format.and_then(StreamFormat::bits), frame) {
+        (Some(bits), Some(m)) => pixels(m) * u64::from(bits) / 8,
         (_, Some(m)) if told == 0 => pixels(m) * 2 + 4096,
         (_, None) if told == 0 => u64::from(MAX_FRAME_BYTES),
         _ => u64::from(told),
@@ -106,7 +104,7 @@ pub fn fit_bandwidth(formats: &[StreamFormat], limits: Bandwidth, control: &mut 
     let (Some(format), Some(frame)) = (format, frame) else {
         return;
     };
-    if limits.quirks & quirks::FIX_BANDWIDTH != 0 && !format.pixel_fmt.is_compressed() {
+    if limits.quirks & quirks::FIX_BANDWIDTH != 0 && !format.is_compressed() {
         let first = frame.frame_intervals.first().copied();
         let first = first.or(frame.continuous_min).unwrap_or(1).max(1);
         let interval = match control.frame_interval {

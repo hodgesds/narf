@@ -1160,6 +1160,7 @@ pub mod v4l2_tests {
         let format = StreamFormat {
             format_index: 1,
             pixel_fmt: PixelFmt::Yuyv,
+            frame_len: Default::default(),
             guid_format: None,
             default_frame_index: 1,
             color: None,
@@ -2124,6 +2125,7 @@ pub mod v4l2_tests {
         let uvc = alloc::vec![StreamFormat {
             format_index: 1,
             pixel_fmt: PixelFmt::Mjpeg,
+            frame_len: Default::default(),
             guid_format: None,
             default_frame_index: 1,
             color: None,
@@ -2186,6 +2188,7 @@ pub mod v4l2_tests {
         let format = |format_index, pixel_fmt, width, height, max_frame_bytes| StreamFormat {
             format_index,
             pixel_fmt,
+            frame_len: Default::default(),
             guid_format: None,
             default_frame_index: 1,
             color: None,
@@ -2455,6 +2458,7 @@ pub mod v4l2_tests {
         let uvc = alloc::vec![StreamFormat {
             format_index: 1,
             pixel_fmt: PixelFmt::Mjpeg,
+            frame_len: Default::default(),
             guid_format: None,
             default_frame_index: 1,
             color: None,
@@ -2535,6 +2539,7 @@ pub mod v4l2_tests {
         let uvc = [StreamFormat {
             format_index: 3,
             pixel_fmt: PixelFmt::Yuyv,
+            frame_len: Default::default(),
             guid_format: None,
             default_frame_index: 1,
             color: Some([4, 7, 1]),

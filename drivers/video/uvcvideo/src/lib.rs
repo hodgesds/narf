@@ -129,8 +129,8 @@ pub use control::{
 };
 
 pub use streaming::{
-    flatten_formats, parse_streaming_descriptors, FormatDescriptor, FrameMode, PixelFmt, RawFormat,
-    StreamFormat, StreamingError,
+    flatten_formats, parse_streaming_descriptors, FormatDescriptor, FrameLen, FrameMode, PixelFmt,
+    RawFormat, StreamFormat, StreamingError,
 };
 
 pub use probe::{is_video_interface, probe_uvc, EndpointInfo, ProbeError, UvcProbeResult};

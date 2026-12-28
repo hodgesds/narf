@@ -3818,7 +3818,7 @@ fn uvc_stream_based_negotiate(
     let transport = Arc::new(FixtureTransport::new(false, false, alloc::vec![]));
     transport.set_max_video_frame_size(16);
     transport.set_framing_info(framing_info);
-    let blob = uvc_fixture_config_blob_stream_based();
+    let blob = uvc_fixture_config_blob_stream_based(true);
     let idx = match narf_scheduler::block_on(crate::uvc::try_bind_video_with_transport(
         &*transport,
         7,
@@ -3939,6 +3939,7 @@ fn smoke_usb_uvc_reassembly_config_from_negotiated() -> TestResult {
     let stream_format = StreamFormat {
         format_index: 1,
         pixel_fmt: PixelFmt::StreamBased,
+        frame_len: Default::default(),
         guid_format: Some(*b"STREAM-BASED-FIX"),
         default_frame_index: 0,
         color: None,
@@ -4025,6 +4026,7 @@ fn smoke_usb_uvc_negotiated_frame_limit() -> TestResult {
         StreamFormat {
             format_index: 1,
             pixel_fmt: PixelFmt::Yuyv,
+            frame_len: Default::default(),
             guid_format: None,
             default_frame_index: 1,
             color: None,
@@ -4037,6 +4039,7 @@ fn smoke_usb_uvc_negotiated_frame_limit() -> TestResult {
         StreamFormat {
             format_index: 2,
             pixel_fmt: PixelFmt::Mjpeg,
+            frame_len: Default::default(),
             guid_format: None,
             default_frame_index: 1,
             color: None,
@@ -4045,6 +4048,7 @@ fn smoke_usb_uvc_negotiated_frame_limit() -> TestResult {
         StreamFormat {
             format_index: 3,
             pixel_fmt: PixelFmt::Nv12,
+            frame_len: Default::default(),
             guid_format: None,
             default_frame_index: 1,
             color: None,
@@ -10756,7 +10760,7 @@ fn uvc_fixture_config_blob_bulk_only() -> Vec<u8> {
 /// packet-oriented, dwPacketLength 188) and no frame descriptors —
 /// frame size is negotiated in Probe/Commit. bcdUVC 1.5, so GET_CUR
 /// answers the 34-byte form (framing_info + versions).
-fn uvc_fixture_config_blob_stream_based() -> Vec<u8> {
+fn uvc_fixture_config_blob_stream_based(with_mjpeg: bool) -> Vec<u8> {
     let mut cfg = alloc::vec::Vec::new();
     // Configuration header (wTotalLength patched at the end).
     cfg.extend_from_slice(&[9, 2, 0, 0, 2, 1, 0, 0x80, 50]);
@@ -10770,13 +10774,23 @@ fn uvc_fixture_config_blob_stream_based() -> Vec<u8> {
     cfg.extend_from_slice(&vc_header);
     // Interface 1 alt 0: VideoStreaming, zero bandwidth.
     cfg.extend_from_slice(&[9, 4, 1, 0, 0, 0x0E, 0x02, 0x00, 0]);
-    // VS_INPUT_HEADER: 1 format, CS total 38 (14 + 24), endpoint 0x81,
-    // terminal 1.
-    cfg.extend_from_slice(&[14, 0x24, 0x01, 1, 38, 0, 0x81, 0, 1, 0, 0, 0, 1, 0]);
+    // VS_INPUT_HEADER: endpoint 0x81, terminal 1.
+    let formats = 1 + u8::from(with_mjpeg);
+    let len = 38 + if with_mjpeg { 41 } else { 0 };
+    cfg.extend_from_slice(&[14, 0x24, 0x01, formats, len, 0, 0x81, 0, 1, 0, 0, 0, 1, 0]);
     // VS_FORMAT_STREAM_BASED: index 1, fixture GUID, dwPacketLength 188.
     cfg.extend_from_slice(&[24, 0x24, 0x12, 1]);
     cfg.extend_from_slice(b"STREAM-BASED-FIX");
     cfg.extend_from_slice(&188u32.to_le_bytes());
+    if with_mjpeg {
+        // Format 2: MJPEG, with one frame of 640 x 480 at 30 fps.
+        cfg.extend_from_slice(&[11, 0x24, 0x06, 2, 1, 0, 1, 0, 0, 0, 0]);
+        cfg.extend_from_slice(&[30, 0x24, 0x07, 1, 0, 128, 2, 224, 1]);
+        cfg.extend_from_slice(&[0; 12]);
+        cfg.extend_from_slice(&333_333u32.to_le_bytes());
+        cfg.push(1);
+        cfg.extend_from_slice(&333_333u32.to_le_bytes());
+    }
     // Interface 1 alt 1: isochronous IN endpoint (0x81, 1024-byte
     // packets, interval 1).
     cfg.extend_from_slice(&[9, 4, 1, 1, 1, 0x0E, 0x02, 0x00, 0]);
@@ -11521,7 +11535,7 @@ fn smoke_usb_uvc_stream_based_pump_completes_on_length() -> TestResult {
     let transport = Arc::new(FixtureTransport::new(false, false, alloc::vec![]));
     transport.set_max_video_frame_size(16);
     transport.set_framing_info(0);
-    let blob = uvc_fixture_config_blob_stream_based();
+    let blob = uvc_fixture_config_blob_stream_based(true);
     let idx = match narf_scheduler::block_on(crate::uvc::try_bind_video_with_transport(
         &*transport,
         7,
@@ -11540,10 +11554,10 @@ fn smoke_usb_uvc_stream_based_pump_completes_on_length() -> TestResult {
             Some(d) => d,
             None => return TestResult::Fail("bound device missing"),
         };
-        if device.formats.len() != 1
+        if device.formats.len() != 2
             || device.formats[0].pixel_fmt != narf_drivers_video::uvc::PixelFmt::StreamBased
         {
-            return TestResult::Fail("bind must retain one stream-based format");
+            return TestResult::Fail("bind must retain the stream-based format");
         }
     }
     // Stream-based formats are NOT selected at STREAMON through V4L2
@@ -11659,118 +11673,49 @@ kernel_test_in!(
 // EIO — no advertised format maps to a retained UVC format — before
 // any PROBE transfer is sent.
 fn smoke_usb_uvc_stream_based_streamon_unmapped_e2e() -> TestResult {
+    use crate::uvc::VsProbeCommit;
     narf_drivers_video::devfs_bridge::__reset_for_test();
     crate::uvc::__reset_uvc_for_test();
-    let transport = Arc::new(FixtureTransport::new(false, false, alloc::vec![]));
-    // The modelled 1.5 device's VC HEADER clock (48 MHz): GET_CUR answers it
-    // and COMMIT carries it — without this the fixture defaults to 0 and the
-    // byte-exact commit check fails on the clock bytes (26..30).
-    transport.set_clock(48_000_000);
-    transport.set_max_video_frame_size(16);
-    transport.set_framing_info(0);
-    *UVC_FIXTURE_TRANSPORT.lock() = Some(transport.clone());
-    let blob = uvc_fixture_config_blob_stream_based();
-    let idx = match narf_scheduler::block_on(crate::uvc::try_bind_video_with_transport(
-        &*transport,
-        7,
-        &blob,
-        None,
-    )) {
-        Ok(idx) => idx,
-        Err(_) => {
-            return TestResult::Fail("bind against the modelled stream-based camera failed");
-        }
+    let transport = FixtureTransport::new(false, false, alloc::vec![]);
+    // Alone, the format leaves nothing to stream: no node, and none with
+    // formats that the camera does not have.
+    let blob = uvc_fixture_config_blob_stream_based(false);
+    let bind = crate::uvc::try_bind_video_with_transport(&transport, 7, &blob, None);
+    if narf_scheduler::block_on(bind) != Err(crate::uvc::UvcError::NoFormat)
+        || narf_drivers_video::devfs_bridge::device_count() != 0
+    {
+        return TestResult::Fail("a camera without a format of V4L2's should not be bound");
+    }
+    // Beside another one it is kept, and not advertised.
+    let blob = uvc_fixture_config_blob_stream_based(true);
+    let bind = crate::uvc::try_bind_video_with_transport(&transport, 7, &blob, None);
+    let Ok(idx) = narf_scheduler::block_on(bind) else {
+        return TestResult::Fail("bind against the modelled camera failed");
     };
     let node = {
         let devices = crate::uvc::UVC_DEVICES.lock();
-        let device = match devices.get(idx) {
-            Some(d) => d,
-            None => return TestResult::Fail("bound device missing"),
-        };
-        if device.formats.len() != 1
-            || device.formats[0].pixel_fmt != narf_drivers_video::uvc::PixelFmt::StreamBased
-        {
-            return TestResult::Fail("bind must retain one stream-based format");
-        }
+        let device = &devices[idx];
         // #2524: the retained format keeps its stream-encoding GUID.
-        if device.formats[0].guid_format != Some(*b"STREAM-BASED-FIX") {
-            return TestResult::Fail("bind must retain guid_format on the stream-based format");
+        if device.formats.len() != 2 || device.formats[0].guid_format != Some(*b"STREAM-BASED-FIX")
+        {
+            return TestResult::Fail("bind must retain the stream-based format and its GUID");
         }
         device.video_node
     };
-    if !narf_drivers_video::devfs_bridge::set_stream_ops(node, uvc_fixture_stream_ops()) {
-        return TestResult::Fail("installing fixture stream hooks failed");
+    let fourccs: Vec<u32> = narf_drivers_video::devfs_bridge::get_device(node)
+        .map(|dev| dev.lock().formats.iter().map(|f| f.fourcc).collect())
+        .unwrap_or_default();
+    if fourccs != [u32::from_le_bytes(*b"MJPG")] {
+        return TestResult::Fail("the node must advertise the MJPEG format alone");
     }
-    let dev = match narf_drivers_video::devfs_bridge::get_device(node) {
-        Some(d) => d,
-        None => return TestResult::Fail("registered video device missing"),
+    // A probe for it goes to no camera.
+    let wish = VsProbeCommit {
+        format_index: 1,
+        ..Default::default()
     };
-    let events: FixtureEvents = Arc::new(IrqSafeSpinLock::new(
-        narf_drivers_video::v4l2_ioctl::FdEvents::new(),
-    ));
-    let ctx = FixtureCtx::new();
-    // ENUM_FMT must NOT advertise the 'MPEG' fourcc: stream-based
-    // formats map to nothing, so the node falls back to the default
-    // table (YUYV first).
-    {
-        let g = dev.lock();
-        if g.formats
-            .iter()
-            .any(|f| f.fourcc == u32::from_le_bytes(*b"MPEG"))
-        {
-            return TestResult::Fail("node must not advertise the 'MPEG' fourcc");
-        }
-        if g.formats.first().map(|f| f.fourcc) != Some(u32::from_le_bytes(*b"YUYV")) {
-            return TestResult::Fail("node must fall back to the default (YUYV-first) table");
-        }
-    }
-    // S_FMT requesting 'MPEG' resolves to the first advertised format
-    // (YUYV 640x480), which the camera does not have either.
-    let mpeg = u32::from_le_bytes(*b"MPEG");
-    ctx.put_u32(0, 1);
-    ctx.put_u32(8, 640);
-    ctx.put_u32(12, 480);
-    ctx.put_u32(16, mpeg);
-    match fixture_ioctl(&dev, &events, &ctx, fixture_ioc(3, 5, 208)) {
-        Ok(r) if r == fixture_eno(5) => {}
-        Ok(_) => return TestResult::Fail("S_FMT should fail with EIO"),
-        Err(e) => return TestResult::Fail(e),
-    }
-    if dev.lock().format.fourcc != u32::from_le_bytes(*b"YUYV") {
-        return TestResult::Fail("a failed S_FMT must not set 'MPEG'");
-    }
-    // REQBUFS: 2 MMAP buffers, so STREAMON reaches the hardware
-    // composition instead of failing on the empty-buffer guard.
-    ctx.put_u32(0, 2);
-    ctx.put_u32(4, 1);
-    ctx.put_u32(8, 1);
-    match fixture_ioctl(&dev, &events, &ctx, fixture_ioc(3, 8, 20)) {
-        Ok(0) => {}
-        Ok(_) => return TestResult::Fail("REQBUFS should succeed"),
-        Err(e) => return TestResult::Fail(e),
-    }
-    // STREAMON must fail with EIO: no advertised format maps to a
-    // retained UVC format, so negotiation never starts — no PROBE
-    // transfer is sent and no stream becomes active.
-    match fixture_streamon(&dev, &events, &ctx) {
-        Ok(r) if r == fixture_eno(5) => {}
-        Ok(_) => {
-            return TestResult::Fail("STREAMON should fail with EIO on a stream-based-only camera");
-        }
-        Err(e) => return TestResult::Fail(e),
-    }
-    if dev.lock().streaming {
-        return TestResult::Fail("device must not be streaming after a failed STREAMON");
-    }
-    if transport
-        .log()
-        .iter()
-        .any(|x| matches!(x, FixtureXfer::SetCurProbe { .. }))
-    {
-        return TestResult::Fail("no PROBE may be sent when no format maps");
-    }
-    if crate::uvc::UVC_DEVICES.lock()[idx].active_stream.is_some() {
-        return TestResult::Fail("no stream may be active after a failed STREAMON");
+    let probe = crate::uvc::stream_probe_with(&transport, node, wish);
+    if narf_scheduler::block_on(probe) != Err(5) {
+        return TestResult::Fail("a format without a name cannot be asked for");
     }
     TestResult::Pass
 }

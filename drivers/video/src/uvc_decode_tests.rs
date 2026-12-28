@@ -332,3 +332,136 @@ fn smoke_uvc_hwtimestamps_is_a_choice() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/video/uvc", smoke_uvc_hwtimestamps_is_a_choice);
+
+/// The descriptor of a format, uncompressed or frame-based, with one frame of
+/// 64 x 32 pixels.
+fn format_blob(guid: &[u8; 16], bits: u8, varies: Option<bool>) -> Vec<u8> {
+    let (len, format, frame) = match varies {
+        None => (27, 0x04, 0x05),
+        Some(_) => (28, 0x10, 0x11),
+    };
+    let mut blob = alloc::vec![len, 0x24, format, 1, 1];
+    blob.extend_from_slice(guid);
+    blob.extend_from_slice(&[bits, 1, 0, 0, 0, 0]);
+    blob.extend(varies.map(u8::from));
+    blob.extend_from_slice(&[30, 0x24, frame, 1, 0, 64, 0, 32, 0]);
+    blob.extend_from_slice(&[0; 8]);
+    let interval = 333_333u32.to_le_bytes();
+    if varies.is_none() {
+        blob.extend_from_slice(&u32::MAX.to_le_bytes());
+        blob.extend_from_slice(&interval);
+        blob.push(1);
+    } else {
+        blob.extend_from_slice(&interval);
+        blob.push(1);
+        blob.extend_from_slice(&[0; 4]);
+    }
+    blob.extend_from_slice(&interval);
+    blob
+}
+
+/// The formats of single vendors, of Direct3D and of depth cameras have the
+/// names that `uvc_fmts` gives them.
+fn smoke_uvc_vendor_formats_have_names() -> TestResult {
+    use crate::uvc::PixelFmt;
+    let named = |name: &[u8; 4]| {
+        let mut guid = *b"....\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71";
+        guid[..4].copy_from_slice(name);
+        guid
+    };
+    let direct3d = |first| {
+        let mut guid = *b"\0\xeb\x36\xe4\x4f\x52\xce\x11\x9f\x53\0\x20\xaf\x0b\xa7\x70";
+        guid[0] = first;
+        guid
+    };
+    for (guid, name) in [
+        (named(b"P010"), b"P010"),
+        (named(b"Y8I "), b"Y8I "),
+        (named(b"Y12I"), b"Y12I"),
+        (named(b"Y16I"), b"Y16I"),
+        (named(b"RW10"), b"pRAA"),
+        (named(b"BG16"), b"BYR2"),
+        (named(b"GB16"), b"GB16"),
+        (named(b"RG16"), b"RG16"),
+        (named(b"GR16"), b"GR16"),
+        (named(b"C   "), b"CNF4"),
+        (direct3d(0x7b), b"RGBP"),
+        (direct3d(0x7d), b"BGR3"),
+        (direct3d(0x7e), b"XR24"),
+        (*b"YUY2\0\0\x10\0\x80\0\0\0\0\x38\x9b\x71", b"YUYV"),
+        (
+            *b"INVZ\x90\x2d\x58\x4a\x92\x0b\x77\x3f\x1f\x2c\x55\x6b",
+            b"Z16 ",
+        ),
+        (
+            *b"INZI\x66\x1a\x42\xa2\x90\x65\xd0\x18\x14\xa8\xef\x8a",
+            b"INZI",
+        ),
+        (
+            *b"INVI\xdb\x57\x49\x5e\x8e\x3f\xf4\x79\x53\x2b\x94\x6f",
+            b"Y10 ",
+        ),
+    ] {
+        if PixelFmt::from_guid(&guid).v4l2_fourcc() != Some(u32::from_le_bytes(*name)) {
+            return TestResult::Fail("a GUID should have the name that V4L2 gives it");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/video/uvc", smoke_uvc_vendor_formats_have_names);
+
+/// How long a frame is goes by `bBitsPerPixel` and `bVariableSize`, not by the
+/// format's name. DV has one frame, without a size.
+fn smoke_uvc_frame_length_is_the_cameras() -> TestResult {
+    use crate::uvc::commit::VsProbeCommit;
+    use crate::uvc::negotiate::negotiated_frame_limit;
+    use crate::uvc::{parse_streaming_descriptors, PixelFmt};
+    const H264: &[u8; 16] = b"H264\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71";
+    const YUY2: &[u8; 16] = b"YUY2\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71";
+    let control = VsProbeCommit {
+        format_index: 1,
+        frame_index: 1,
+        max_video_frame_size: 5000,
+        ..Default::default()
+    };
+    // (GUID, bits, varies), whether that is compressed, and the longest frame.
+    for ((guid, bits, varies), compressed, len) in [
+        ((YUY2, 16, None), false, 4096),
+        ((YUY2, 12, None), false, 3072),
+        ((YUY2, 0, None), false, 4096),
+        ((H264, 16, Some(true)), true, 5000),
+        ((H264, 16, Some(false)), false, 4096),
+        ((YUY2, 16, Some(true)), true, 5000),
+    ] {
+        let blob = format_blob(guid, bits, varies);
+        let Ok(formats) = parse_streaming_descriptors(&blob) else {
+            return TestResult::Fail("the format should be read");
+        };
+        let [format] = formats.as_slice() else {
+            return TestResult::Fail("there is one format");
+        };
+        let config = DecoderConfig::for_stream(&formats, &control, 0);
+        if format.is_compressed() != compressed
+            || negotiated_frame_limit(&formats, &control) != len
+            || config.frame_bytes != (!compressed).then_some(len)
+        {
+            return TestResult::Fail("wrong length of a frame");
+        }
+    }
+    let dv = [9, 0x24, 0x0c, 3, 0, 0, 0, 0, 0x81];
+    let Ok(formats) = parse_streaming_descriptors(&dv) else {
+        return TestResult::Fail("DV should be read");
+    };
+    let table = crate::v4l2_ioctl::uvc_to_v4l2_formats(&formats);
+    if formats[0].pixel_fmt != PixelFmt::Dv
+        || table.len() != 1
+        || table[0].fourcc != u32::from_le_bytes(*b"dvsd")
+        || !table[0].compressed
+        || table[0].sizes.len() != 1
+        || parse_streaming_descriptors(&[9, 0x24, 0x0c, 3, 0, 0, 0, 0, 3]).is_ok()
+    {
+        return TestResult::Fail("DV has one frame, and three kinds");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/video/uvc", smoke_uvc_frame_length_is_the_cameras);

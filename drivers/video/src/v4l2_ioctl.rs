@@ -1077,6 +1077,7 @@ fn pixelfmt_fourcc(p: crate::uvc::PixelFmt) -> Option<(u32, &'static str, bool)>
         PixelFmt::Raw(raw) => (raw.fourcc, raw.description, false),
         PixelFmt::FrameBased => (fourcc(b'H', b'2', b'6', b'4'), "H.264", true),
         PixelFmt::Hevc => (fourcc(b'H', b'E', b'V', b'C'), "HEVC", true),
+        PixelFmt::Dv => (fourcc(b'd', b'v', b's', b'd'), "1394", true),
         // Stream-based transports have no V4L2 fourcc (#2524,
         // Linux parity): Linux `uvc_parse_format()`
         // (`drivers/media/usb/uvc/uvc_driver.c`) rejects

@@ -882,6 +882,7 @@ fn smoke_uvc_stream_based_v4l2_unmapped() -> TestResult {
         StreamFormat {
             format_index: 1,
             pixel_fmt: PixelFmt::StreamBased,
+            frame_len: Default::default(),
             guid_format: Some(*b"STREAM-BASED-FIX"),
             default_frame_index: 0,
             color: None,
@@ -890,6 +891,7 @@ fn smoke_uvc_stream_based_v4l2_unmapped() -> TestResult {
         StreamFormat {
             format_index: 2,
             pixel_fmt: PixelFmt::StreamBased,
+            frame_len: Default::default(),
             guid_format: Some([0xAA; 16]),
             default_frame_index: 0,
             color: None,
@@ -904,6 +906,7 @@ fn smoke_uvc_stream_based_v4l2_unmapped() -> TestResult {
     let yuyv = alloc::vec![StreamFormat {
         format_index: 1,
         pixel_fmt: PixelFmt::Yuyv,
+        frame_len: Default::default(),
         guid_format: None,
         default_frame_index: 1,
         color: None,
@@ -1017,6 +1020,7 @@ fn smoke_uvc_format_negotiation_720p_30fps() -> TestResult {
     let formats = [StreamFormat {
         format_index: 1,
         pixel_fmt: PixelFmt::Mjpeg,
+        frame_len: Default::default(),
         guid_format: None,
         default_frame_index: 1,
         color: None,

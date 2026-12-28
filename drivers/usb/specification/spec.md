@@ -1226,7 +1226,9 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   answer, corrected by `uvc::negotiate::fixup_control` and held to what an
   alternate setting carries (`fit_bandwidth`); `EIO` if it gives none, for
   GET_MIN and GET_MAX too. A camera that does not answer GET_CUR at bind gets no
-  node. What is known of single cameras (`uvc::quirks`, `uvc_ids` of Linux
+  node, and neither does one that describes no format of `uvc_fmts` (or DV).
+  An uncompressed frame has `bBitsPerPixel` for each pixel, and a frame-based
+  format is compressed if it says `bVariableSize`. What is known of single cameras (`uvc::quirks`, `uvc_ids` of Linux
   v7.4) goes by the ids of the device descriptor.
   `VIDIOC_STREAMON` awaits the start hook — which commits the camera to its
   last answer (`commit_and_activate_video_stream_with`) — *before* the device

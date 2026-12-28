@@ -218,7 +218,7 @@ pub(crate) fn register(
     // The port keeps these.
     let stream_formats = with_shared_alloc(|| {
         let mut formats = narf_drivers_video::uvc::parse_streaming_descriptors(&probe.vs_cs_blob)?;
-        quirks::restrict_formats(device.known, &mut formats);
+        quirks::correct_formats(device.known, &mut formats);
         Ok::<_, narf_drivers_video::uvc::StreamingError>(formats)
     })
     .map_err(|_| EINVAL)?;
