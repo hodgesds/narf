@@ -3038,3 +3038,46 @@ narf_kernel_test::kernel_test_in!(
     "userspace/posix_timer",
     smoke_itimer_real_hrtimer_raises_sigalrm
 );
+
+/// `sigpending->list`: the timers of a signal are taken in the order they
+/// expired in, whichever of them are stopped meanwhile.
+fn smoke_posix_timer_signals_keep_their_order() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    const TIMERS: u32 = 5000;
+    let mut timers = SignalTimers::default();
+    for id in 0..TIMERS {
+        timers.ids.insert((1, id), None);
+    }
+    // 7 and the number of timers have no common divisor.
+    let nth = |n: u32| (1, n * 7 % TIMERS);
+    for n in 0..TIMERS {
+        timers.queue(nth(n), u64::from(n));
+        // It is pending already, and keeps its place.
+        timers.queue(nth(n / 2), u64::MAX);
+    }
+    let taken = |n: &u32| *n != 0 && *n != TIMERS - 1 && n % 3 != 0;
+    for n in (0..TIMERS).filter(|n| !taken(n)) {
+        timers.unqueue(nth(n));
+        timers.unqueue(nth(n));
+    }
+    let left = (0..TIMERS).filter(taken);
+    if !timers.queued().eq(left.map(|n| (u64::from(n), nth(n)))) {
+        return TestResult::Fail("the timers left are not in the order they expired in");
+    }
+    // One that expires again comes last.
+    timers.queue(nth(0), u64::from(TIMERS));
+    if timers.queued().last() != Some((u64::from(TIMERS), nth(0))) {
+        return TestResult::Fail("a timer that expired again is not the last");
+    }
+    while let Some(key) = timers.first {
+        timers.unqueue(key);
+    }
+    if timers.last.is_some() || timers.ids.values().any(Option::is_some) {
+        return TestResult::Fail("a timer is still queued");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "userspace/posix_timer",
+    smoke_posix_timer_signals_keep_their_order
+);

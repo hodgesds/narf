@@ -71,6 +71,12 @@ fn smoke_intel_cpu_mapping_of_many_frames() -> TestResult {
     let frames = map.frames.clone();
     drop((map, again));
     assert!(tracked(&object).is_none());
+    drop((map, again));
+    assert!(tracked(&object).is_none());
+    // The backing left the table when it retired, so that whoever looks through
+    // the table finds none whose last reference would go there.
+    let at = core::ptr::from_ref(&*object) as usize;
+    assert!(BACKINGS.lock().iter().all(|(owner, _)| *owner != at));
     let rows = FRAMES.lock();
     assert!(frames.iter().all(|phys| !rows.contains_key(phys)));
     assert!(beside.frames.iter().all(|phys| rows.contains_key(phys)));

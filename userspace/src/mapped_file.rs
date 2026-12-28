@@ -5639,6 +5639,63 @@ mod tests {
         smoke_advice_record_splits_stay_bounded
     );
 
+    /// `vm.max_map_count` mappings may be files: their rows stay in order and
+    /// whole when they come in any order, are cut, and are inherited.
+    fn smoke_mapped_file_many_rows() -> TestResult {
+        const PARENT: u64 = u64::MAX - 40;
+        const CHILD: u64 = u64::MAX - 39;
+        const ROWS: u64 = 8000;
+        const BASE: u64 = 0x1000_0000;
+        let base = |n: u64| BASE + n * 0x4000;
+        drop_address_space(PARENT);
+        drop_address_space(CHILD);
+        let owner: Arc<dyn FileOps> = Arc::new(FixedRemapOwner);
+        // 7 and the number of rows have no common divisor.
+        for n in 0..ROWS {
+            let at = base(n * 7 % ROWS);
+            register(PARENT, at, 0x3000, at, Arc::clone(&owner), None, false);
+        }
+        // The middle of the first quarter's rows, and the second quarter whole.
+        for n in 0..ROWS / 4 {
+            punch(PARENT, base(n) + 0x1000, 0x1000);
+        }
+        punch(PARENT, base(ROWS / 4), base(ROWS / 2) - base(ROWS / 4));
+        fork_address_space(PARENT, CHILD);
+        let verdict = [PARENT, CHILD].into_iter().find_map(|space| {
+            let Some(bucket) = existing_mapping_owners(space) else {
+                return Some("an address space has no rows");
+            };
+            let rows = bucket.lock();
+            let mut want = (0..ROWS / 4)
+                .flat_map(|n| [(base(n), 0x1000), (base(n) + 0x2000, 0x1000)])
+                .chain((ROWS / 2..ROWS).map(|n| (base(n), 0x3000)));
+            if !rows
+                .iter()
+                .all(|row| want.next() == Some((row.base, row.len)) && row.file_offset == row.base)
+                || want.next().is_some()
+            {
+                return Some("the rows are not those that were mapped");
+            }
+            let found = |addr: u64| find_owner(&rows, addr).map(|row| row.base);
+            let middle = base(ROWS / 4 - 1);
+            if found(middle + 0x1fff).is_some()
+                || found(middle + 0x2000) != Some(middle + 0x2000)
+                || found(base(ROWS / 2) - 1).is_some()
+                || found(base(ROWS - 1) + 0x2fff) != Some(base(ROWS - 1))
+            {
+                return Some("an address has another row's mapping");
+            }
+            None
+        });
+        drop_address_space(PARENT);
+        drop_address_space(CHILD);
+        match verdict {
+            Some(why) => TestResult::Fail(why),
+            None => TestResult::Pass,
+        }
+    }
+    kernel_test_in!("userspace/mapped_file", smoke_mapped_file_many_rows);
+
     fn smoke_mapped_file_owner_lifecycle() -> TestResult {
         const PARENT: u64 = u64::MAX - 20;
         const CHILD: u64 = u64::MAX - 19;

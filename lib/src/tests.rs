@@ -1074,3 +1074,45 @@ fn smoke_lock_with_room_makes_room_unlocked() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("lib", smoke_lock_with_room_makes_room_unlocked);
+
+/// The rows that a table is to take with its lock held must fit in the memory
+/// that it has, and what grows it must lose none.
+fn smoke_lock_with_spare_grows_the_table_unlocked() -> TestResult {
+    use crate::sync::{lock_with_spare, lock_with_spare_in, IrqSafeSpinLock};
+    use crate::tcb_arena::{TcbDeque, TcbVec};
+    use alloc::collections::BTreeMap;
+    use alloc::vec::Vec;
+
+    let table = IrqSafeSpinLock::new(TcbVec::<u32>::new());
+    for round in 0..20u32 {
+        let mut rows = lock_with_spare(|| table.lock(), 100);
+        let room = rows.capacity();
+        rows.extend(100 * round..100 * (round + 1));
+        if rows.capacity() != room {
+            return TestResult::Fail("the table grew with the lock held");
+        }
+    }
+    if !table.lock().iter().copied().eq(0..2000) {
+        return TestResult::Fail("a table that grew lost rows");
+    }
+
+    // A table that does not exist yet, and one that is part of another.
+    let none = IrqSafeSpinLock::new(None::<Vec<u8>>);
+    if lock_with_spare(|| none.lock(), 5)
+        .as_ref()
+        .is_none_or(|table| table.capacity() < 5 || !table.is_empty())
+    {
+        return TestResult::Fail("no table was made");
+    }
+    let queues = IrqSafeSpinLock::new(BTreeMap::<u8, TcbDeque<u8>>::new());
+    for n in 0..200 {
+        let mut queues =
+            lock_with_spare_in(|| queues.lock(), |queues| queues.entry(7).or_default(), 1);
+        queues.entry(7).or_default().push_back(n);
+    }
+    if !queues.lock()[&7].iter().copied().eq(0..200) {
+        return TestResult::Fail("a queue that grew is out of order");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("lib", smoke_lock_with_spare_grows_the_table_unlocked);
