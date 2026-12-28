@@ -589,6 +589,11 @@ fn smoke_abi_landlock_reopen_without_path() -> TestResult {
     with_tree(|| {
         const OPEN_TREE_CLONE: u64 = 1;
         const AT_EMPTY_PATH: u64 = 0x1000;
+        // A handle is looked up on the mount of a descriptor.
+        let on = open_with("/ll", O_RDONLY);
+        if on < 0 {
+            return Err("the fixture's mount");
+        }
         let by_handle = |path: &str| {
             let name = c(path);
             let mut handle = [0u8; 64];
@@ -600,7 +605,7 @@ fn smoke_abi_landlock_reopen_without_path() -> TestResult {
                 Syscall::NameToHandleAt,
                 a4(AT_FDCWD, name, handle, mount, 0),
             ) {
-                0 => sys(Syscall::OpenByHandleAt, a2(AT_FDCWD, handle, 0)),
+                0 => sys(Syscall::OpenByHandleAt, a2(on as u64, handle, 0)),
                 errno => errno,
             }
         };
