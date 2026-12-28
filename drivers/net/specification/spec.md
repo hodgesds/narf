@@ -830,10 +830,10 @@ frame itself and builds its descriptors from the shared builders.
   programs `WOL_CTRL` via `atl1c_power_saving` (magic + link-change, with the
   AR8161 rev 0xc1 pattern quirk), off at first, and its resume powers the PHY
   again. vmxnet3 hands the device a filter for its address, one for an ARP
-  request, and the magic packet (`Vmxnet3_PMConf`), off at first. `tg3.ko`
-  has the magic packet, as the board's configuration says at first. The
-  built-in tg3 has no Wake-on-LAN: it brings the chip no further than its
-  reset. The e1000e parts (82574L, I217, I218, I219) follow
+  request, and the magic packet (`Vmxnet3_PMConf`), off at first. tg3 has
+  the magic packet on a BCM5750, 5752, 5755 or 5787, as the board's
+  configuration says at first. The other Tigon3 chips have no Wake-on-LAN: the
+  driver brings them no further than their reset. The e1000e parts (82574L, I217, I218, I219) follow
   `e1000_sleep.rs`, see 3.3. On a classic 8254x `e1000_wol.rs` reads the
   serial EEPROM, whose wake bit chooses the magic packet at probe. It arms
   WUC/WUFC for unicast, multicast, broadcast and magic frames. ethtool cannot
@@ -1032,7 +1032,9 @@ K1 stays off.
 A loadable driver on the shared platform (`module_platform.rs`) answers
 `Nic::sleeps` and has `Nic::suspend` and `Nic::resume`. The platform registers
 the callback, waits for the passes that run, stops the transmit queue, and keeps
-polling, transmits and ethtool out until the device is back. `mlx4_en.ko`,
+polling, transmits and ethtool out until the device is back. A driver that
+answers `Nic::wake_on_lan` gets the two ethtool operations and the wake flag of
+its function (`module_wake.rs`). `mlx4_en.ko`,
 `mlx5_core.ko`, `rtl8139.ko`, `tg3.ko` and `vmxnet3.ko` do it.
 
 ### 3.4 Receive mode (`ndo_set_rx_mode`)
@@ -1374,16 +1376,19 @@ match rows and probe rejection, and unloads it.
 
 ### Wired module bring-up (tg3)
 
-`narf-drivers-net-tg3` exposes `register() -> i32` and, under
-`--no-default-features --features module`, compiles
-`src/module_probe.rs` over `drivers/net/module_platform.rs`; the built-in
-`tg3.rs` path is unchanged. The facade feature `tg3-module-only`
-suppresses the built-in PCI registration. The module claims the 20
+`narf-drivers-net-tg3` exposes `register() -> i32`. Both builds run the chip
+code of `src/datapath.rs` and `src/power.rs`. What that needs of the system is
+`src/host_module.rs` in `tg3.ko`, over `drivers/net/module_platform.rs`, and
+`src/host_builtin.rs` in the kernel. `src/module_probe.rs` and `src/netdev.rs`
+are the interface, the interrupt and the probe of each. The facade feature
+`tg3-module-only` suppresses the built-in PCI registration. The code runs the 20
 `tg3_pci_tbl` rows of the BCM5750, 5752, 5755 and 5787 families and
 refuses, with `-ENODEV`, any other ASIC revision read from
 `MISC_HOST_CTRL`, the 5750 A0, and boards whose SRAM configuration names
-a SerDes PHY or APE firmware. Vendor config dwords (`MISC_HOST_CTRL`,
-`PCISTATE`) go through `narf_pci_config_read32`/`_write32`; PCI command
+a SerDes PHY or APE firmware. The built-in driver has `Tg3Nic` for those, and
+for the other chips of its table: it resets the chip and starts none of its
+engines, so a sleep finds nothing to stop. In the module, vendor config dwords
+(`MISC_HOST_CTRL`, `PCISTATE`) go through `narf_pci_config_read32`/`_write32`; PCI command
 bits through `narf_pci_command`. The PCI Express device control and
 status writes of `tg3_chip_reset` are not issued, because the kernel owns
 that capability. NIC SRAM (bootcode mailboxes, ring control blocks) is
@@ -1408,7 +1413,7 @@ signatures. Unload halts the chip, releases INTx and clears bus
 mastering; DMA buffers are released only when the DMA engines and bus
 mastering read back off.
 
-A system sleep (`module_power.rs`) follows `tg3_suspend` and
+A system sleep (`power.rs`) follows `tg3_suspend` and
 `tg3_power_down_prepare`: the chip is halted, and the PHY offers no gigabit
 unless the board can feed it from the auxiliary supply. With Wake-on-LAN the MAC
 looks for a magic packet, the PHY stays on and an add-in card changes to the
@@ -1419,6 +1424,8 @@ Wake-on-LAN starts on, and ethtool changes it (`tg3_get_wol`,
 management are not covered. Host KABI-model coverage is
 `src/module_tests.rs`; the `modules/e2e/wired` kernel smoke loads the
 real `.ko`, checks its match rows and probe rejection, and unloads it.
+`src/netdev_tests.rs` is a kernel test of the built-in driver over a register
+model.
 
 ### Wired module bring-up (mlx5)
 

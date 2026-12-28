@@ -544,8 +544,12 @@ mod module {
 }
 
 #[cfg(feature = "module")]
+#[path = "module_wake.rs"]
+pub mod wake;
+
+#[cfg(feature = "module")]
 pub mod network {
-    use super::{ffi, result, BusDevice, Lock};
+    use super::{ffi, result, wake, BusDevice, Lock};
     use alloc::{sync::Arc, vec::Vec};
     use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -583,6 +587,10 @@ pub mod network {
         /// error the device has to have [`Nic::failed`].
         fn resume(&self) -> Result<(), i32> {
             Ok(())
+        }
+        /// The driver has `ethtool_ops.get_wol` and `set_wol`.
+        fn wake_on_lan(&self) -> Option<&dyn wake::WakeOnLan> {
+            None
         }
         fn transmit(&self, frame: &[u8]) -> Result<(), i32>;
         fn poll(&self);
@@ -678,6 +686,7 @@ pub mod network {
         })?;
         let supports_pm = nic.supports_pm();
         let sleeps = nic.sleeps();
+        let offered = nic.clone();
         let irq = nic.irq_vector();
         let ring_len = nic.tx_ring_len();
         if let Some(len) = ring_len {
@@ -719,6 +728,12 @@ pub mod network {
                     device.token,
                 )
             })?;
+        }
+        if let Some(control) = offered.wake_on_lan() {
+            // The interface is of use without them.
+            if let Err(error) = wake::offer(device.token, ifindex, control, ethtool) {
+                narf_module_rt::printkln!("module-net: no ethtool operations ({error})");
+            }
         }
         if control_v1 {
             // SAFETY: control callback is pinned and withdrawn with the device.
@@ -763,6 +778,36 @@ pub mod network {
         device
             .nic
             .control(op, unsafe { core::slice::from_raw_parts_mut(data, len) })
+    }
+    /// The ethtool operations: Wake-on-LAN alone.
+    extern "C" fn ethtool(
+        token: u64,
+        op: u32,
+        request: *const u8,
+        request_len: usize,
+        reply: *mut u8,
+        reply_cap: usize,
+        reply_len: *mut usize,
+    ) -> i32 {
+        let Some(device) = lookup(token) else {
+            return -19;
+        };
+        if device.asleep.load(Ordering::Acquire) {
+            return -16;
+        }
+        let Some(control) = device.nic.wake_on_lan() else {
+            return -95;
+        };
+        let call = wake::Call {
+            op,
+            request,
+            request_len,
+            reply,
+            reply_cap,
+            reply_len,
+        };
+        // SAFETY: the arguments of this very callback.
+        unsafe { wake::answer(token, control, &call) }
     }
     extern "C" fn tx_meta(token: u64, frame: *const u8, len: usize, bits: u64) -> i32 {
         if bits & !0x0000_ffff_ffff_001f != 0 || bits & 3 == 3 {
