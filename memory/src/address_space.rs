@@ -8445,7 +8445,7 @@ impl AddressSpace {
     /// The caller must prove that no task can execute user code in this
     /// address space again and that all exit-time user-memory accesses have
     /// completed. Kernel execution may continue briefly: the architecture
-    /// root and its lifetime PCID/ASID remain owned until final `Drop`.
+    /// root and its PCID or ASID remain its own until final `Drop`.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub unsafe fn reclaim_unshared_on_exit(&self) -> usize {
         if self.root.as_u64() == 0 || self.is_vm_shared() {

@@ -4898,7 +4898,7 @@ impl core::future::Future for UserTaskFuture {
         // stack. TTBR0 still names this task's tagged user root; the scheduler
         // owns restoration of the saved incoming `(root, ASID)` immediately
         // after this poll returns. Restoring here would be redundant and a
-        // full TLBI would defeat lifetime-scoped ASID retention.
+        // full TLBI would defeat what the ASID is for.
         // SAFETY: Valid memory or trusted environment
         unsafe {
             core::arch::asm!(

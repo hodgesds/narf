@@ -61,7 +61,7 @@ struct ActiveId(AtomicU64);
 /// `new_context` and what it works on, for `WORDS * 64` ASIDs and `CPUS` CPUs at
 /// most.
 struct Asids<const WORDS: usize, const CPUS: usize> {
-    /// `asid_bits`, 0 before [`Self::set_bits`].
+    /// `asid_bits`, 0 before [`Self::init`].
     bits: AtomicU8,
     /// `asid_generation`.
     generation: AtomicU64,
@@ -98,10 +98,17 @@ impl<const WORDS: usize, const CPUS: usize> Asids<WORDS, CPUS> {
         }
     }
 
-    /// `asids_init`. Once, with no address space around.
-    fn set_bits(&self, bits: u8) {
+    /// `asids_init`. No address space may have an id yet.
+    fn init(&self, bits: u8) {
         let mut table = self.table.lock();
         Self::reserve_fixed(&mut table);
+        table.reserved.fill(0);
+        table.flush_pending = CpuMask::EMPTY;
+        table.next = PROCESS_CONTEXT_FIRST as usize;
+        for active in &self.active {
+            active.0.store(0, Ordering::Relaxed);
+        }
+        self.generation.store(GENERATION, Ordering::Relaxed);
         self.bits.store(bits, Ordering::Release);
     }
 
@@ -304,7 +311,7 @@ static ASID0_USED: AtomicCpuMask = AtomicCpuMask::new();
 /// Take the ASID width from the boot CPU. The others must have as many
 /// ([`cpu_has_enough_asids`]).
 pub(crate) fn init() {
-    ASIDS.set_bits(narf_arch::aarch64::sysreg::asid_bits());
+    ASIDS.init(narf_arch::aarch64::sysreg::asid_bits());
 }
 
 /// `verify_cpu_asid_bits`: whether this CPU can tell apart all ASIDs that are
@@ -500,7 +507,7 @@ mod tests {
     /// 32 ASIDs, 15 of them for processes, and four CPUs.
     fn smoke_asid_rollover() -> TestResult {
         static SMALL: Asids<1, 4> = Asids::new(|| 4);
-        SMALL.set_bits(5);
+        SMALL.init(5);
         let spaces = [const { AtomicU64::new(0) }; 17];
         // CPU 1 and 2 run the first two and go on running them.
         let a = SMALL.switch(1, &spaces[0]);
@@ -570,7 +577,7 @@ mod tests {
     /// Going back to a root by its id, and more CPUs than ASIDs.
     fn smoke_asid_resume_and_shortage() -> TestResult {
         static SMALL: Asids<1, 16> = Asids::new(|| 16);
-        SMALL.set_bits(5);
+        SMALL.init(5);
         let outer = AtomicU64::new(0);
         let inner = AtomicU64::new(0);
         let id = SMALL.switch(0, &outer).id;
