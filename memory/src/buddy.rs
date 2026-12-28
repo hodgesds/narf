@@ -241,15 +241,22 @@ const FALLBACK_ORDER: [[MigrateType; NUM_MIGRATE_TYPES]; NUM_MIGRATE_TYPES] = [
     [MigrateType::Movable, MigrateType::Unmovable],
 ];
 
-/// Returns the size in bytes of a block at `order`.
+/// Returns the size in bytes of a block at `order`. Orders above
+/// [`MAX_ORDER`] saturate at the largest block rather than shifting
+/// past the word: every entry point that acts on an order validates
+/// it first (see [`valid_block`]), so saturation here only keeps a
+/// stray diagnostic computation defined.
 #[inline]
 pub const fn order_bytes(order: u8) -> u64 {
+    let order = if order > MAX_ORDER { MAX_ORDER } else { order };
     PAGE_SIZE << (order as u32)
 }
 
-/// Returns the size in frames of a block at `order`.
+/// Returns the size in frames of a block at `order`, saturating as
+/// [`order_bytes`] does.
 #[inline]
 pub const fn order_frames(order: u8) -> u64 {
+    let order = if order > MAX_ORDER { MAX_ORDER } else { order };
     1u64 << (order as u32)
 }
 
@@ -257,7 +264,20 @@ pub const fn order_frames(order: u8) -> u64 {
 /// Per invariant 2 in the file header.
 #[inline]
 const fn buddy_of(frame_no: u64, order: u8) -> u64 {
-    frame_no ^ (1u64 << (order as u32))
+    frame_no ^ order_frames(order)
+}
+
+/// Whether `(frame, order)` names a block this allocator could ever
+/// have handed out: a real order, a head aligned to it, and a span
+/// that does not wrap the frame-number space. Mask/compare only —
+/// this runs on the alloc/free entry points. A block that fails is
+/// refused (leaked) rather than filed, because filing it would put
+/// overlapping or wrapped ranges on the free lists.
+#[inline]
+const fn valid_block(frame: u64, order: u8) -> bool {
+    order <= MAX_ORDER
+        && frame & (order_frames(order) - 1) == 0
+        && frame.checked_add(order_frames(order)).is_some()
 }
 
 // ── Per-frame free state ────────────────────────────────────────────────
@@ -345,10 +365,16 @@ const ALLOC_ORDER_UNKNOWN: u64 = 0x3F;
 /// Word of a frame allocated before the index existed (order unknown).
 pub(crate) const STATE_LEGACY: u64 = STATE_ALLOC | (ALLOC_ORDER_UNKNOWN << ALLOC_ORDER_SHIFT);
 
-/// Word of the head of a live order-`order` block.
+/// Word of the head of a live order-`order` block. An order the
+/// buddy cannot hand out encodes as [`STATE_LEGACY`] (order unknown)
+/// instead of spilling into the payload bits.
 #[inline]
 pub(crate) const fn alloc_head_state(order: u8) -> u64 {
-    STATE_ALLOC | ((order as u64) << ALLOC_ORDER_SHIFT)
+    if order > MAX_ORDER {
+        STATE_LEGACY
+    } else {
+        STATE_ALLOC | ((order as u64) << ALLOC_ORDER_SHIFT)
+    }
 }
 
 /// Why a free was refused.
@@ -362,6 +388,12 @@ pub(crate) enum FreeRefusal {
     NotAllocated,
     /// The frame heads a live block of another order.
     OrderMismatch(u8),
+    /// The order is above [`MAX_ORDER`]: no such block exists.
+    InvalidOrder,
+    /// The head is not aligned to its order, or the span wraps.
+    Misaligned,
+    /// The block belongs to the other address zone (see [`Zone`]).
+    WrongZone,
 }
 
 impl FreeRefusal {
@@ -371,13 +403,43 @@ impl FreeRefusal {
             FreeRefusal::TailOfLiveBlock => "tail of a live block",
             FreeRefusal::NotAllocated => "not allocated (inside a free block, or never handed out)",
             FreeRefusal::OrderMismatch(_) => "head of a live block of another order",
+            FreeRefusal::InvalidOrder => "order above the buddy maximum",
+            FreeRefusal::Misaligned => "head not aligned to its order (or span wraps)",
+            FreeRefusal::WrongZone => "block filed into the wrong address zone",
         }
     }
+}
+
+/// Shape-check a free before any state word or audit hook sees it.
+/// `zone` is the filing zone when the free goes through one;
+/// index-only claimants pass `None`.
+#[inline]
+pub(crate) const fn judge_block_shape(
+    frame: u64,
+    order: u8,
+    zone: Option<Zone>,
+) -> Result<(), FreeRefusal> {
+    if order > MAX_ORDER {
+        return Err(FreeRefusal::InvalidOrder);
+    }
+    if !valid_block(frame, order) {
+        return Err(FreeRefusal::Misaligned);
+    }
+    if let Some(zone) = zone {
+        // Index compare: derived `PartialEq` is not const.
+        if Zone::of_frame(frame).index() != zone.index() {
+            return Err(FreeRefusal::WrongZone);
+        }
+    }
+    Ok(())
 }
 
 /// Judge freeing an order-`order` block whose head word is `state`.
 #[inline]
 pub(crate) const fn judge_free(state: u64, order: u8) -> Result<(), FreeRefusal> {
+    if order > MAX_ORDER {
+        return Err(FreeRefusal::InvalidOrder);
+    }
     if state & STATE_KIND_MASK != 0 {
         return Err(FreeRefusal::AlreadyFree);
     }
@@ -401,6 +463,15 @@ pub(crate) const NO_FRAME: u64 = u64::MAX;
 /// `next` (`NO_FRAME` for the last frame).
 #[inline]
 pub(crate) const fn cached_state(next: u64) -> u64 {
+    // A `next` the payload cannot name (past the 52-bit frame space,
+    // and not the `NO_FRAME` marker) truncates the list instead of
+    // wrapping onto an unrelated frame: the tail leaks, nothing
+    // aliases.
+    let next = if next == NO_FRAME || next < (1u64 << (64 - STATE_PAYLOAD_SHIFT)) - 1 {
+        next
+    } else {
+        NO_FRAME
+    };
     STATE_KIND_CACHED | (next.wrapping_add(1) << STATE_PAYLOAD_SHIFT)
 }
 
@@ -459,16 +530,25 @@ impl FrameStateIndex {
             .get((section >> STATE_TABLE_SHIFT) as usize)?
             .get()
             .copied()?;
-        let words: StateSection = table[(section as usize) & (STATE_TABLE_LEN - 1)]
+        // Bounds-checked rather than masked indexing: the table and
+        // section lengths are exact by construction, and a corrupt
+        // shorter slice must read as "no word", never panic.
+        let words: StateSection = table
+            .get((section as usize) & (STATE_TABLE_LEN - 1))?
             .get()
             .copied()?;
-        Some(&words[(frame as usize) & (STATE_SECTION_FRAMES - 1)])
+        words.get((frame as usize) & (STATE_SECTION_FRAMES - 1))
     }
 
     /// Mark `[frame, frame + 2^order)` as a live block: head and tails. The
     /// caller owns the block (it was just taken off a free list or cache).
     #[inline]
     pub(crate) fn mark_allocated(&self, frame: u64, order: u8) {
+        // A shape the buddy cannot hand out marks nothing: writing
+        // tail words for it would stamp unrelated frames.
+        if !valid_block(frame, order) {
+            return;
+        }
         let Some(head) = self.slot(frame) else {
             return;
         };
@@ -505,6 +585,7 @@ impl FrameStateIndex {
     /// block cannot both succeed.
     #[inline]
     pub(crate) fn claim_free(&self, frame: u64, order: u8) -> Result<(), FreeRefusal> {
+        judge_block_shape(frame, order, None)?;
         let Some(head) = self.slot(frame) else {
             return Ok(());
         };
@@ -534,6 +615,9 @@ impl FrameStateIndex {
     /// (Linux `split_page`), so they can be freed one by one. `false` when
     /// `frame` does not head a live block of that order.
     pub(crate) fn split_allocated(&self, frame: u64, order: u8) -> bool {
+        if !valid_block(frame, order) {
+            return false;
+        }
         let Some(head) = self.slot(frame) else {
             return true;
         };
@@ -564,7 +648,14 @@ impl FrameStateIndex {
     /// Whether section number `section` (`frame >> STATE_SECTION_SHIFT`) has
     /// state words.
     pub(crate) fn has_section(&self, section: u64) -> bool {
-        self.slot(section << STATE_SECTION_SHIFT).is_some()
+        // Checked: a section past the root table must not wrap onto
+        // a covered low section.
+        match section.checked_shl(STATE_SECTION_SHIFT) {
+            Some(frame) if section < (STATE_ROOT_LEN as u64) << STATE_TABLE_SHIFT => {
+                self.slot(frame).is_some()
+            }
+            _ => false,
+        }
     }
 
     /// Give section `section` its state words. `words` must hold exactly
@@ -581,7 +672,13 @@ impl FrameStateIndex {
         if words.len() != STATE_SECTION_FRAMES {
             return false;
         }
-        debug_assert!(words.iter().all(|word| word.load(Ordering::Relaxed) == 0));
+        // Runtime check, not a debug_assert: installing words that
+        // already claim frames are free/allocated would corrupt
+        // every later free judgment for the section. Boot/hot-add
+        // only, one pass over the section being installed.
+        if words.iter().any(|word| word.load(Ordering::Relaxed) != 0) {
+            return false;
+        }
         let Some(root) = self.root.get((section >> STATE_TABLE_SHIFT) as usize) else {
             return false;
         };
@@ -601,9 +698,10 @@ impl FrameStateIndex {
         let Some(table) = root.get().copied() else {
             return false;
         };
-        table[(section as usize) & (STATE_TABLE_LEN - 1)]
-            .set(words)
-            .is_ok()
+        match table.get((section as usize) & (STATE_TABLE_LEN - 1)) {
+            Some(entry) => entry.set(words).is_ok(),
+            None => false,
+        }
     }
 }
 
@@ -625,23 +723,58 @@ mod poison {
     pub(super) const WORD: u64 = 0xDEAD_BEEF_DEAD_BEEF;
     const WORDS_PER_FRAME: usize = (crate::PAGE_SIZE / 8) as usize;
 
+    /// Direct-map word pointer for `frame`, or `None` when the frame
+    /// number cannot name a physical address (past the 52-bit space):
+    /// poison must never write through a wrapped address.
     #[inline]
-    fn words(frame: u64) -> *mut u64 {
-        crate::PhysAddr::new(frame << 12).kernel_mut_ptr::<u64>()
+    fn words(frame: u64) -> Option<*mut u64> {
+        let phys = frame.checked_shl(crate::frame::PAGE_SHIFT)?;
+        Some(crate::PhysAddr::new(phys).kernel_mut_ptr::<u64>())
+    }
+
+    /// The one volatile write in this module.
+    ///
+    /// SAFETY invariant for callers: `frame` is a free RAM frame the
+    /// caller owns (its state word was just claimed free, or it sits
+    /// on a free list under the zone lock), reached through the
+    /// kernel direct map, which covers all managed RAM once the
+    /// index is enabled. `i` is bounds-checked here, so the write
+    /// stays inside that frame.
+    #[inline]
+    fn write_word(frame: u64, i: usize, value: u64) {
+        if i >= WORDS_PER_FRAME {
+            return;
+        }
+        if let Some(dst) = words(frame) {
+            // SAFETY: see the invariant above; `i < WORDS_PER_FRAME`
+            // keeps `dst.add(i)` inside the frame.
+            unsafe { core::ptr::write_volatile(dst.add(i), value) }
+        }
+    }
+
+    /// The one volatile read in this module; same invariant as
+    /// [`write_word`]. Out-of-range reads return the poison word so
+    /// a corrupt index reports nothing rather than reading wild.
+    #[inline]
+    fn read_word(frame: u64, i: usize) -> u64 {
+        if i >= WORDS_PER_FRAME {
+            return WORD;
+        }
+        match words(frame) {
+            // SAFETY: see `write_word`.
+            Some(src) => unsafe { core::ptr::read_volatile(src.add(i)) },
+            None => WORD,
+        }
     }
 
     /// Poison `frames` frames from `frame`. The caller owns them as free.
     pub(super) fn fill(frame: u64, frames: u64) {
-        for each in frame..frame + frames {
-            let dst = words(each);
-            // SAFETY: a free RAM frame the caller owns (its state word was
-            // just claimed free, or it sits on a free list under the zone
-            // lock), reached through the kernel direct map, which covers all
-            // managed RAM once the index is enabled. Writes stay in the frame.
-            unsafe {
-                for i in 0..WORDS_PER_FRAME {
-                    core::ptr::write_volatile(dst.add(i), WORD);
-                }
+        let Some(end) = frame.checked_add(frames) else {
+            return;
+        };
+        for each in frame..end {
+            for i in 0..WORDS_PER_FRAME {
+                write_word(each, i, WORD);
             }
         }
     }
@@ -650,15 +783,15 @@ mod poison {
     /// handed out, still holds the poison. Panics naming the first changed
     /// word otherwise. `state` is the head's state word before the hand-out.
     pub(super) fn verify(frame: u64, order: u8, state: u64) {
+        if !super::valid_block(frame, order) {
+            return;
+        }
         for each in frame..frame + order_frames(order) {
-            let src = words(each);
             let mut changed = 0usize;
             let mut first = usize::MAX;
             let mut last = 0usize;
             for i in 0..WORDS_PER_FRAME {
-                // SAFETY: as in `fill`; the block is still free, owned by the
-                // allocator handing it out.
-                let value = unsafe { core::ptr::read_volatile(src.add(i)) };
+                let value = read_word(each, i);
                 if value != WORD {
                     changed += 1;
                     first = first.min(i);
@@ -682,13 +815,11 @@ mod poison {
         first: usize,
         last: usize,
     ) -> ! {
-        let src = words(frame);
         let start = first.saturating_sub(2);
         let mut around = [0u64; 8];
         for (k, slot) in around.iter_mut().enumerate() {
             if start + k < WORDS_PER_FRAME {
-                // SAFETY: as in `verify`.
-                *slot = unsafe { core::ptr::read_volatile(src.add(start + k)) };
+                *slot = read_word(frame, start + k);
             }
         }
         #[cfg(feature = "frame-alloc-audit")]
@@ -756,6 +887,21 @@ mod audit {
         LAST_FREE_LOC.store(loc as *const _ as *mut _, Ordering::Relaxed);
     }
 
+    /// The one `Location` dereference in this module.
+    ///
+    /// SAFETY invariant: every pointer stored in this module's
+    /// `AtomicPtr<Location>` slots comes from `set_free_loc` /
+    /// `set_alloc_loc`, i.e. it is a `&'static Location` cast to a
+    /// raw pointer, or null. Nothing else writes those slots.
+    fn loc_site(p: *mut Location<'static>) -> Option<(&'static str, u32)> {
+        if p.is_null() {
+            None
+        } else {
+            // SAFETY: see the invariant above.
+            Some(unsafe { ((*p).file(), (*p).line()) })
+        }
+    }
+
     // Per-frame alloc-site tracking (covers the first 1 GiB of phys =
     // 256 Ki frames; the doubly-freed frame is always very low). Lets the
     // double-free panic say WHERE the frame was allocated — the missing
@@ -783,10 +929,8 @@ mod audit {
     fn alloc_site(frame: u64) -> (&'static str, u32) {
         let f = frame as usize;
         if f < ALLOC_LOC_FRAMES {
-            let p = ALLOC_LOC[f].load(Ordering::Relaxed);
-            if !p.is_null() {
-                // SAFETY: only `&'static Location` pointers stored.
-                return unsafe { ((*p).file(), (*p).line()) };
+            if let Some(site) = loc_site(ALLOC_LOC[f].load(Ordering::Relaxed)) {
+                return site;
             }
         }
         ("<unknown>", 0)
@@ -820,10 +964,8 @@ mod audit {
         for back in 1..=RING {
             let i = (head + RING - back) % RING;
             if RING_FRAME[i].load(Ordering::Relaxed) == frame {
-                let p = RING_LOC[i].load(Ordering::Relaxed);
-                if !p.is_null() {
-                    // SAFETY: only `&'static Location` pointers stored.
-                    return unsafe { ((*p).file(), (*p).line()) };
+                if let Some(site) = loc_site(RING_LOC[i].load(Ordering::Relaxed)) {
+                    return site;
                 }
             }
         }
@@ -831,23 +973,11 @@ mod audit {
     }
 
     fn free_loc() -> &'static str {
-        let p = LAST_FREE_LOC.load(Ordering::Relaxed);
-        if p.is_null() {
-            "<unknown>"
-        } else {
-            // SAFETY: only ever stored a `&'static Location` pointer.
-            unsafe { (*p).file() }
-        }
+        loc_site(LAST_FREE_LOC.load(Ordering::Relaxed)).map_or("<unknown>", |(file, _)| file)
     }
 
     fn free_line() -> u32 {
-        let p = LAST_FREE_LOC.load(Ordering::Relaxed);
-        if p.is_null() {
-            0
-        } else {
-            // SAFETY: only ever stored a `&'static Location` pointer.
-            unsafe { (*p).line() }
-        }
+        loc_site(LAST_FREE_LOC.load(Ordering::Relaxed)).map_or(0, |(_, line)| line)
     }
 
     /// Frame-number ceiling the bitmap covers (16 Mi frames = 64 GiB of
@@ -862,6 +992,15 @@ mod audit {
     };
 
     pub fn mark_alloc(frame: u64, order: u8) {
+        // The audit panics on the corruption it exists to name; a
+        // shape no allocation could have is that corruption, named
+        // here instead of looping over a wrapped span.
+        assert!(
+            super::valid_block(frame, order),
+            "frame-alloc-audit: alloc of invalid block frame {:#x} order {}",
+            frame,
+            order
+        );
         for f in frame..frame + super::order_frames(order) {
             let idx = (f / 64) as usize;
             if idx >= WORDS {
@@ -905,6 +1044,12 @@ mod audit {
     }
 
     pub fn mark_free(frame: u64, order: u8) {
+        assert!(
+            super::valid_block(frame, order),
+            "frame-alloc-audit: free of invalid block frame {:#x} order {}",
+            frame,
+            order
+        );
         for f in frame..frame + super::order_frames(order) {
             let idx = (f / 64) as usize;
             if idx >= WORDS {
@@ -1132,7 +1277,12 @@ impl BuddyZone {
     /// index covers. Must run under the zone's lock (it takes `&mut self`),
     /// after the sections for the zone's RAM have been installed.
     pub(crate) fn enable_index(&mut self, index: &'static FrameStateIndex, node: usize) {
-        debug_assert!(node < crate::frame::MAX_NUMA_NODES);
+        // Runtime guard: a node tag that does not fit its field
+        // would alias another node's block words, so the zone stays
+        // unindexed (scanning lookups) instead.
+        if node >= crate::frame::MAX_NUMA_NODES || node > u8::MAX as usize {
+            return;
+        }
         self.index = Some(index);
         self.index_node = node as u8;
         self.sync_index();
@@ -1149,6 +1299,13 @@ impl BuddyZone {
         for mt in 0..NUM_MIGRATE_TYPES {
             for order in 0..NUM_ORDERS {
                 for (pos, &frame) in self.free_lists[mt][order].iter().enumerate() {
+                    // A listed entry that cannot be a block of this
+                    // order/zone is corrupt metadata: do not stamp
+                    // state words for it (`validate_index` reports
+                    // the disagreement).
+                    if !valid_block(frame, order as u8) || Zone::of_frame(frame) != self.zone {
+                        continue;
+                    }
                     if let Some(slot) = index.slot(frame) {
                         slot.store(self.block_state(mt, order, pos), Ordering::Relaxed);
                     }
@@ -1175,7 +1332,10 @@ impl BuddyZone {
         for lists in &self.free_lists {
             for (order, list) in lists.iter().enumerate() {
                 for &frame in list {
-                    if index.slot(frame).is_some() {
+                    if valid_block(frame, order as u8)
+                        && Zone::of_frame(frame) == self.zone
+                        && index.slot(frame).is_some()
+                    {
                         poison::fill(frame, order_frames(order as u8));
                     }
                 }
@@ -1218,33 +1378,49 @@ impl BuddyZone {
         let pos = (state >> STATE_PAYLOAD_SHIFT) as usize;
         // The word is only a hint until the list agrees: a stale or foreign
         // value must never be used to index a list.
-        (mt < NUM_MIGRATE_TYPES
-            && order < NUM_ORDERS
-            && self.free_lists[mt][order].get(pos).is_some())
+        (self
+            .list(mt, order)
+            .is_some_and(|list| list.get(pos).is_some()))
         .then_some((mt, order, pos))
     }
 
-    /// True when `frame` has a state word and it is non-zero: the frame is
-    /// already the head of a free block or resident in a per-CPU cache, so
-    /// freeing it now would be a double free.
+    /// Bounds-checked free-list access: the one place `(mt, order)`
+    /// becomes an index. Corrupt indices read as "no list".
     #[inline]
-    fn already_free(&self, frame: u64) -> bool {
-        self.slot(frame)
-            .is_some_and(|slot| slot.load(Ordering::Relaxed) & STATE_KIND_MASK != 0)
+    fn list(&self, mt: usize, order: usize) -> Option<&Vec<u64>> {
+        self.free_lists.get(mt)?.get(order)
     }
 
     #[inline]
-    fn list_push(&mut self, mt: usize, order: usize, frame: u64) {
-        let pos = self.free_lists[mt][order].len();
-        self.free_lists[mt][order].push(frame);
+    fn list_mut(&mut self, mt: usize, order: usize) -> Option<&mut Vec<u64>> {
+        self.free_lists.get_mut(mt)?.get_mut(order)
+    }
+
+    /// File `frame` on `free_lists[mt][order]`. `false` — filing
+    /// nothing — when the indices or the block shape are corrupt:
+    /// a leaked block is recoverable, a misfiled one aliases.
+    #[inline]
+    fn list_push(&mut self, mt: usize, order: usize, frame: u64) -> bool {
+        if order > MAX_ORDER as usize
+            || !valid_block(frame, order as u8)
+            || Zone::of_frame(frame) != self.zone
+        {
+            return false;
+        }
+        let Some(list) = self.list_mut(mt, order) else {
+            return false;
+        };
+        let pos = list.len();
+        list.push(frame);
         if let Some(slot) = self.slot(frame) {
             slot.store(self.block_state(mt, order, pos), Ordering::Relaxed);
         }
+        true
     }
 
     #[inline]
     fn list_pop(&mut self, mt: usize, order: usize) -> Option<u64> {
-        let frame = self.free_lists[mt][order].pop()?;
+        let frame = self.list_mut(mt, order)?.pop()?;
         if let Some(slot) = self.slot(frame) {
             slot.store(0, Ordering::Relaxed);
         }
@@ -1253,18 +1429,23 @@ impl BuddyZone {
 
     /// Remove entry `pos` of a free list in O(1): the last entry takes its
     /// place, and that entry's state word is updated to its new position.
+    /// `None` when the indices do not name a listed entry.
     #[inline]
-    fn list_swap_remove(&mut self, mt: usize, order: usize, pos: usize) -> u64 {
-        let frame = self.free_lists[mt][order].swap_remove(pos);
+    fn list_swap_remove(&mut self, mt: usize, order: usize, pos: usize) -> Option<u64> {
+        let list = self.list_mut(mt, order)?;
+        if pos >= list.len() {
+            return None;
+        }
+        let frame = list.swap_remove(pos);
         if let Some(slot) = self.slot(frame) {
             slot.store(0, Ordering::Relaxed);
         }
-        if let Some(&moved) = self.free_lists[mt][order].get(pos) {
+        if let Some(&moved) = self.list(mt, order).and_then(|list| list.get(pos)) {
             if let Some(slot) = self.slot(moved) {
                 slot.store(self.block_state(mt, order, pos), Ordering::Relaxed);
             }
         }
-        frame
+        Some(frame)
     }
 
     /// Position of `frame` on `free_lists[mt][order]`, if it is listed there.
@@ -1282,15 +1463,17 @@ impl BuddyZone {
             let found = self.own_block(slot.load(Ordering::Relaxed))?;
             return (found.0 == mt
                 && found.1 == order
-                && self.free_lists[mt][order][found.2] == frame)
-                .then_some(found.2);
+                && self
+                    .list(mt, order)
+                    .and_then(|list| list.get(found.2))
+                    .is_some_and(|&listed| listed == frame))
+            .then_some(found.2);
         }
-        let found = self.free_lists[mt][order]
-            .iter()
-            .position(|&listed| listed == frame);
+        let list = self.list(mt, order)?;
+        let found = list.iter().position(|&listed| listed == frame);
         #[cfg(feature = "kernel-test")]
         {
-            let examined = found.map_or(self.free_lists[mt][order].len(), |pos| pos + 1);
+            let examined = found.map_or(list.len(), |pos| pos + 1);
             self.op_stats.find_steps += examined as u64;
         }
         found
@@ -1303,6 +1486,9 @@ impl BuddyZone {
         for mt in 0..NUM_MIGRATE_TYPES {
             for order in 0..NUM_ORDERS {
                 for (pos, &frame) in self.free_lists[mt][order].iter().enumerate() {
+                    if !valid_block(frame, order as u8) || Zone::of_frame(frame) != self.zone {
+                        return Err((frame, order as u8));
+                    }
                     if let Some(slot) = self.slot(frame) {
                         if slot.load(Ordering::Relaxed) != self.block_state(mt, order, pos) {
                             return Err((frame, order as u8));
@@ -1385,12 +1571,15 @@ impl BuddyZone {
         }
         let mut bytes = 0usize;
         for order in 0..NUM_ORDERS {
-            let cap = (self.total_frames >> order).max(64) + 64;
+            let cap = (self.total_frames >> order).max(64).saturating_add(64);
             // Reserved once per migratetype partition: a block may live
             // in either partition, and stealing moves it between them
             // (all under `frame::ALLOC.lock()`), so every partition needs
             // the pessimistic per-order bound to stay Vec-growth-free.
-            bytes = bytes.saturating_add(cap * core::mem::size_of::<u64>() * NUM_MIGRATE_TYPES);
+            bytes = bytes.saturating_add(
+                cap.saturating_mul(core::mem::size_of::<u64>())
+                    .saturating_mul(NUM_MIGRATE_TYPES),
+            );
         }
         bytes
     }
@@ -1417,7 +1606,7 @@ impl BuddyZone {
             // reallocate at runtime. Cost is bounded: Σ(total_frames >> order) ≈
             // 2·total_frames·8 bytes of capacity, reserved once at boot while the
             // allocator is still bump.
-            let cap = (self.total_frames >> order).max(64) + 64;
+            let cap = (self.total_frames >> order).max(64).saturating_add(64);
             // Every migratetype partition gets the full pessimistic bound
             // so that stealing a block between partitions (which pushes to
             // the destination list under the frame lock) can never trigger
@@ -1437,40 +1626,80 @@ impl BuddyZone {
     ///
     /// Caller must guarantee:
     ///   - The range is real, kernel-reachable RAM.
-    ///   - Every frame in the range is in this zone (no boundary
-    ///     crossing into another node's region).
-    ///   - The range doesn't overlap any already-donated frames.
-    pub fn donate(&mut self, first_frame: u64, frame_count: u64) {
-        self.donate_as(first_frame, frame_count, MigrateType::Movable);
+    ///   - The range doesn't overlap any already-donated frames
+    ///     that are currently allocated (overlap with a listed free
+    ///     block is detected and refused here; allocated frames
+    ///     leave no list entry to check against).
+    ///
+    /// Returns `false`, donating nothing, for a range that wraps,
+    /// crosses this zone's boundary, overlaps a listed free block,
+    /// or would overflow the frame accounting. Refusing loses the
+    /// range; accepting it would alias frames.
+    pub fn donate(&mut self, first_frame: u64, frame_count: u64) -> bool {
+        self.donate_as(first_frame, frame_count, MigrateType::Movable)
+    }
+
+    /// The end of `[first_frame, first_frame + frame_count)` when
+    /// the whole range lies in this zone without wrapping.
+    fn range_end_in_zone(&self, first_frame: u64, frame_count: u64) -> Option<u64> {
+        let end = first_frame.checked_add(frame_count)?;
+        if frame_count == 0 {
+            return Some(end);
+        }
+        (Zone::of_frame(first_frame) == self.zone && Zone::of_frame(end - 1) == self.zone)
+            .then_some(end)
+    }
+
+    /// Whether `[first_frame, end)` overlaps any listed free block.
+    fn overlaps_listed(&self, first_frame: u64, end: u64) -> bool {
+        self.free_lists.iter().any(|partition| {
+            partition.iter().enumerate().any(|(order, list)| {
+                let span = order_frames(order as u8);
+                list.iter()
+                    .any(|&block| block < end && first_frame < block.saturating_add(span))
+            })
+        })
     }
 
     /// Donate a range, seeding it into a specific migratetype partition.
     /// Boot/hotplug RAM is seeded `Movable` (Linux marks fresh pageblocks
     /// movable) so the bulk user allocations inherit the large contiguous
     /// runs; unmovable kernel allocations steal from it on demand.
-    pub fn donate_as(&mut self, first_frame: u64, frame_count: u64, mt: MigrateType) {
+    pub fn donate_as(&mut self, first_frame: u64, frame_count: u64, mt: MigrateType) -> bool {
         // The range must lie wholly in this zone: a block never straddles
         // the 4 GiB boundary, so a crossing range is a caller bug, not a
         // split to perform here (callers split at the boundary first).
-        debug_assert!(
-            frame_count == 0
-                || (Zone::of_frame(first_frame) == self.zone
-                    && Zone::of_frame(first_frame + frame_count - 1) == self.zone),
-            "donated range crosses the zone boundary"
-        );
+        // Checked at runtime, not only in debug builds.
+        let Some(end) = self.range_end_in_zone(first_frame, frame_count) else {
+            return false;
+        };
+        let Ok(count) = usize::try_from(frame_count) else {
+            return false;
+        };
+        let (Some(total), Some(free)) = (
+            self.total_frames.checked_add(count),
+            self.free_frames.checked_add(count),
+        ) else {
+            return false;
+        };
+        // A range overlapping a listed free block would hand the
+        // same frames out twice. Donation is boot/hotplug-rate, so
+        // scanning the lists here costs nothing on any hot path.
+        if self.overlaps_listed(first_frame, end) {
+            return false;
+        }
+        self.total_frames = total;
+        self.free_frames = free;
         let mut start = first_frame;
-        let end = first_frame + frame_count;
-        self.total_frames += frame_count as usize;
-        self.free_frames += frame_count as usize;
         while start < end {
             // Largest order N such that:
             //   - start is aligned to (1 << N) frames
-            //   - start + (1 << N) <= end
+            //   - the block fits in the remaining range
             //   - N <= MAX_ORDER
             let mut order = MAX_ORDER;
             while order > 0 {
                 let block_frames = order_frames(order);
-                if (start & (block_frames - 1)) == 0 && start + block_frames <= end {
+                if start & (block_frames - 1) == 0 && block_frames <= end - start {
                     break;
                 }
                 order -= 1;
@@ -1484,28 +1713,40 @@ impl BuddyZone {
             {
                 poison::fill(start, order_frames(order));
             }
-            self.list_push(mt.index(), order as usize, start);
+            // Shape and zone were validated for the whole range, so
+            // every carved block files; a refusal here would leak
+            // the block, never alias it.
+            let _ = self.list_push(mt.index(), order as usize, start);
             start += order_frames(order);
         }
+        true
     }
 
     /// Whether donating this range can use the already-reserved free-list
     /// capacity. Runtime hotplug must not grow a `Vec` while the global frame
     /// lock is held because the slab allocator recurses into that lock.
     pub fn can_donate_without_growth(&self, first_frame: u64, frame_count: u64) -> bool {
+        // Mirror `donate_as`'s refusals: a range it would reject
+        // must not pass this gate, or the caller accounts frames
+        // that were never donated.
+        let Some(end) = self.range_end_in_zone(first_frame, frame_count) else {
+            return false;
+        };
+        if self.overlaps_listed(first_frame, end) {
+            return false;
+        }
         let mut needed = [0usize; NUM_ORDERS];
         let mut start = first_frame;
-        let end = first_frame.saturating_add(frame_count);
         while start < end {
             let mut order = MAX_ORDER;
             while order > 0 {
                 let block_frames = order_frames(order);
-                if (start & (block_frames - 1)) == 0 && start + block_frames <= end {
+                if start & (block_frames - 1) == 0 && block_frames <= end - start {
                     break;
                 }
                 order -= 1;
             }
-            needed[order as usize] += 1;
+            needed[order as usize] = needed[order as usize].saturating_add(1);
             start += order_frames(order);
         }
         // `donate`/`donate_as(Movable)` push into the Movable partition,
@@ -1527,10 +1768,9 @@ impl BuddyZone {
         if frame_count == 0 {
             return false;
         }
-        let end = first_frame.saturating_add(frame_count);
-        if end <= first_frame {
+        let Some(end) = self.range_end_in_zone(first_frame, frame_count) else {
             return false;
-        }
+        };
         if let Some(removed) = self.remove_free_range_indexed(first_frame, end) {
             return removed;
         }
@@ -1550,7 +1790,12 @@ impl BuddyZone {
             // `MAX_ORDER`), so the head has a word whenever the frame does.
             let state = self.slot(head)?.load(Ordering::Relaxed);
             if let Some((mt, found_order, pos)) = self.own_block(state) {
-                if found_order == order as usize && self.free_lists[mt][found_order][pos] == head {
+                if found_order == order as usize
+                    && self
+                        .list(mt, found_order)
+                        .and_then(|list| list.get(pos))
+                        .is_some_and(|&listed| listed == head)
+                {
                     return Some(Some((head, order, mt, pos)));
                 }
             }
@@ -1568,7 +1813,7 @@ impl BuddyZone {
         let mut cursor = first_frame;
         while cursor < end {
             match self.indexed_block_containing(cursor)? {
-                Some((head, order, _, _)) => cursor = head + order_frames(order),
+                Some((head, order, _, _)) => cursor = head.saturating_add(order_frames(order)),
                 None => return Some(false),
             }
         }
@@ -1577,15 +1822,27 @@ impl BuddyZone {
         let mut cursor = first_frame;
         while cursor < end {
             let Some(Some((head, order, mt, pos))) = self.indexed_block_containing(cursor) else {
-                unreachable!("free block vanished under the zone lock");
+                // Corrupt metadata (pass 1 saw a block pass 2 cannot
+                // find): stop instead of panicking, and account only
+                // for the prefix actually removed. The rest stays
+                // listed and managed.
+                let removed = (cursor.min(end) - first_frame) as usize;
+                self.free_frames = self.free_frames.saturating_sub(removed);
+                self.total_frames = self.total_frames.saturating_sub(removed);
+                return Some(false);
             };
-            self.list_swap_remove(mt, order as usize, pos);
+            if self.list_swap_remove(mt, order as usize, pos) != Some(head) {
+                let removed = (cursor.min(end) - first_frame) as usize;
+                self.free_frames = self.free_frames.saturating_sub(removed);
+                self.total_frames = self.total_frames.saturating_sub(removed);
+                return Some(false);
+            }
             self.retain_outside_range(mt, head, order, first_frame, end);
-            cursor = head + order_frames(order);
+            cursor = head.saturating_add(order_frames(order));
         }
         let frame_count = (end - first_frame) as usize;
-        self.free_frames -= frame_count;
-        self.total_frames -= frame_count;
+        self.free_frames = self.free_frames.saturating_sub(frame_count);
+        self.total_frames = self.total_frames.saturating_sub(frame_count);
         Some(true)
     }
 
@@ -1598,6 +1855,9 @@ impl BuddyZone {
             for (order, list) in partition.iter().enumerate() {
                 let span = order_frames(order as u8);
                 for &block in list {
+                    if !valid_block(block, order as u8) || Zone::of_frame(block) != self.zone {
+                        continue;
+                    }
                     let overlap_lo = block.max(first_frame);
                     let overlap_hi = block.saturating_add(span).min(end);
                     if overlap_lo < overlap_hi {
@@ -1619,18 +1879,20 @@ impl BuddyZone {
                 let mut index = 0;
                 while index < self.free_lists[mt][order].len() {
                     let block = self.free_lists[mt][order][index];
-                    let block_end = block + span;
+                    let block_end = block.saturating_add(span);
                     if block >= end || block_end <= first_frame {
                         index += 1;
                         continue;
                     }
-                    self.list_swap_remove(mt, order, index);
+                    if self.list_swap_remove(mt, order, index).is_none() {
+                        break;
+                    }
                     self.retain_outside_range(mt, block, order as u8, first_frame, end);
                 }
             }
         }
-        self.free_frames -= frame_count as usize;
-        self.total_frames -= frame_count as usize;
+        self.free_frames = self.free_frames.saturating_sub(frame_count as usize);
+        self.total_frames = self.total_frames.saturating_sub(frame_count as usize);
         true
     }
 
@@ -1645,15 +1907,24 @@ impl BuddyZone {
         remove_lo: u64,
         remove_hi: u64,
     ) {
+        if !valid_block(block, order) {
+            return;
+        }
         let end = block + order_frames(order);
         if block >= remove_lo && end <= remove_hi {
             return;
         }
         if end <= remove_lo || block >= remove_hi {
-            self.list_push(mt, order as usize, block);
+            let _ = self.list_push(mt, order as usize, block);
             return;
         }
-        debug_assert!(order > 0);
+        if order == 0 {
+            // A single frame is wholly in or out (handled above);
+            // reaching here means an empty remove range. Keep the
+            // frame listed rather than recursing below order 0.
+            let _ = self.list_push(mt, 0, block);
+            return;
+        }
         let child_order = order - 1;
         let half = order_frames(child_order);
         self.retain_outside_range(mt, block, child_order, remove_lo, remove_hi);
@@ -1705,35 +1976,54 @@ impl BuddyZone {
     /// `src_mt == dst_mt` this is the ordinary same-partition split; when
     /// they differ it is a cross-migratetype steal.
     fn alloc_within(&mut self, order: u8, src_mt: MigrateType, dst_mt: MigrateType) -> Option<u64> {
-        // Walk up to find a non-empty list at order >= requested in the
-        // source partition.
-        let mut found_order = order;
-        while found_order <= MAX_ORDER {
-            if !self.free_lists[src_mt.index()][found_order as usize].is_empty() {
-                break;
+        loop {
+            // Walk up to find a non-empty list at order >= requested in the
+            // source partition.
+            let mut found_order = order;
+            while found_order <= MAX_ORDER {
+                if self
+                    .list(src_mt.index(), found_order as usize)
+                    .is_some_and(|list| !list.is_empty())
+                {
+                    break;
+                }
+                found_order += 1;
             }
-            found_order += 1;
+            if found_order > MAX_ORDER {
+                return None;
+            }
+            let frame = self.list_pop(src_mt.index(), found_order as usize)?;
+            if !valid_block(frame, found_order) || Zone::of_frame(frame) != self.zone {
+                // Corrupt listed entry (misaligned, wrapped, or
+                // another zone's frame): drop and leak it rather
+                // than hand it out, keep the accounting honest,
+                // and look for the next candidate. Each pass pops
+                // one entry, so this terminates.
+                self.free_frames = self
+                    .free_frames
+                    .saturating_sub(order_frames(found_order) as usize);
+                continue;
+            }
+            // Split down to the requested order. Each split halves a block:
+            // keep the lower half for the caller, push the upper half onto the
+            // DESTINATION partition's lower-order free list so the entire
+            // stolen block converts to `dst_mt`.
+            let mut split_order = found_order;
+            while split_order > order {
+                split_order -= 1;
+                let buddy = frame + order_frames(split_order);
+                let _ = self.list_push(dst_mt.index(), split_order as usize, buddy);
+            }
+            self.free_frames = self
+                .free_frames
+                .saturating_sub(order_frames(order) as usize);
+            self.note_alloc(frame, order);
+            #[cfg(feature = "kernel-test")]
+            {
+                self.op_stats.allocs += 1;
+            }
+            return Some(frame);
         }
-        if found_order > MAX_ORDER {
-            return None;
-        }
-        let frame = self.list_pop(src_mt.index(), found_order as usize)?;
-        // Split down to the requested order. Each split halves a block:
-        // keep the lower half for the caller, push the upper half onto the
-        // DESTINATION partition's lower-order free list so the entire
-        // stolen block converts to `dst_mt`.
-        while found_order > order {
-            found_order -= 1;
-            let buddy = frame + order_frames(found_order);
-            self.list_push(dst_mt.index(), found_order as usize, buddy);
-        }
-        self.free_frames -= order_frames(order) as usize;
-        self.note_alloc(frame, order);
-        #[cfg(feature = "kernel-test")]
-        {
-            self.op_stats.allocs += 1;
-        }
-        Some(frame)
     }
 
     /// Allocate from this zone subject to a frame-number ceiling.
@@ -1762,13 +2052,10 @@ impl BuddyZone {
         for &src_mt in &FALLBACK_ORDER[mt.index()] {
             // Try the exact-order list first (fast path).
             if let Some(idx) = self.find_below(order, max_frame_no_excl, src_mt) {
-                let frame = self.list_swap_remove(src_mt.index(), order as usize, idx);
-                debug_assert_eq!(
-                    Zone::of_frame(frame),
-                    self.zone,
-                    "allocation returned a frame from another zone"
-                );
-                self.free_frames -= need as usize;
+                let Some(frame) = self.list_swap_remove(src_mt.index(), order as usize, idx) else {
+                    continue;
+                };
+                self.free_frames = self.free_frames.saturating_sub(need as usize);
                 self.note_alloc(frame, order);
                 #[cfg(feature = "kernel-test")]
                 {
@@ -1781,19 +2068,17 @@ impl BuddyZone {
             // block to `mt`.
             for src in (order + 1)..=MAX_ORDER {
                 if let Some(idx) = self.find_below(src, max_frame_no_excl, src_mt) {
-                    let frame = self.list_swap_remove(src_mt.index(), src as usize, idx);
-                    debug_assert_eq!(
-                        Zone::of_frame(frame),
-                        self.zone,
-                        "allocation returned a frame from another zone"
-                    );
+                    let Some(frame) = self.list_swap_remove(src_mt.index(), src as usize, idx)
+                    else {
+                        continue;
+                    };
                     let mut cur = src;
                     while cur > order {
                         cur -= 1;
                         let buddy = frame + order_frames(cur);
-                        self.list_push(mt.index(), cur as usize, buddy);
+                        let _ = self.list_push(mt.index(), cur as usize, buddy);
                     }
-                    self.free_frames -= need as usize;
+                    self.free_frames = self.free_frames.saturating_sub(need as usize);
                     self.note_alloc(frame, order);
                     #[cfg(feature = "kernel-test")]
                     {
@@ -1813,10 +2098,21 @@ impl BuddyZone {
     /// RAM) and for a device's coherent-DMA mask — neither is a path that
     /// runs per page under load.
     fn find_below(&self, order: u8, max_frame_no_excl: u64, mt: MigrateType) -> Option<usize> {
+        if order > MAX_ORDER {
+            return None;
+        }
         let blk = order_frames(order);
-        self.free_lists[mt.index()][order as usize]
+        // Checked end + shape/zone: a wrapped `f + blk` must never
+        // read as "below the ceiling", and a corrupt listed entry
+        // is skipped, never handed out.
+        self.list(mt.index(), order as usize)?
             .iter()
-            .position(|&f| f + blk <= max_frame_no_excl)
+            .position(|&f| {
+                valid_block(f, order)
+                    && Zone::of_frame(f) == self.zone
+                    && f.checked_add(blk)
+                        .is_some_and(|end| end <= max_frame_no_excl)
+            })
     }
 
     /// Free a block at `frame` of `order` into the default (`Unmovable`)
@@ -1836,32 +2132,38 @@ impl BuddyZone {
     }
 
     /// [`Self::free_mt`], reporting whether the block was taken. `false`
-    /// means the frame's state word says it is ALREADY free — the head of a
-    /// free block, or resident in a per-CPU cache — so this is a double free:
-    /// the zone is left untouched and the caller must not count the block as
-    /// freed. Only frames with a state word can be refused; a zone that is not
-    /// indexed accepts every free, as before.
+    /// means the free was refused — already free (a double free), a
+    /// tail or interior frame, the wrong order, or a shape/zone no
+    /// allocation from this zone could have: the zone is left
+    /// untouched, the block leaks, and the caller must not count it
+    /// as freed. Shape and zone are judged with or without an
+    /// index; the state-word judgments need one.
     pub(crate) fn try_free_mt(&mut self, frame: u64, order: u8, mt: MigrateType) -> bool {
         self.try_free_checked(frame, order, mt).is_ok()
     }
 
-    /// [`Self::try_free_mt`], saying why a free was refused: the frame is
-    /// already free, is a tail of a live block, is not allocated at all
-    /// (inside a free block), or heads a block of another order.
+    /// [`Self::try_free_mt`], saying why a free was refused.
     pub(crate) fn try_free_checked(
         &mut self,
         frame: u64,
         order: u8,
         mt: MigrateType,
     ) -> Result<(), FreeRefusal> {
-        debug_assert!(order <= MAX_ORDER);
-        debug_assert_eq!(frame & (order_frames(order) - 1), 0);
+        // Shape first, before the audit hook or any state word: an
+        // invalid order/alignment/zone must not reach code that
+        // walks the span or files the block.
+        judge_block_shape(frame, order, Some(self.zone))?;
         // The audit (when compiled in) names a double free at its source
         // before the refusal below can hide it.
         self.note_free(frame, order);
         if let Some(index) = self.index {
             index.claim_free(frame, order)?;
         }
+        // Without an index a double free is not detectable here
+        // without scanning a free list per free — the O(list) free
+        // the index exists to remove — so unindexed zones accept
+        // the free as before. The live zones are indexed at
+        // `reserve_for_slab_promotion`, before slab-era frees.
         self.free_inner(frame, order, mt);
         Ok(())
     }
@@ -1871,11 +2173,22 @@ impl BuddyZone {
     /// second audit transition. Cached base pages and complete order-1 pairs
     /// have already emitted one transition per page and rejoin `Unmovable`.
     /// The cache has cleared the frame's state word before handing it over.
-    pub(crate) fn free_cached(&mut self, frame: u64, order: u8) {
-        debug_assert!(order <= MAX_ORDER);
-        debug_assert_eq!(frame & (order_frames(order) - 1), 0);
-        debug_assert!(!self.already_free(frame));
+    pub(crate) fn free_cached(&mut self, frame: u64, order: u8) -> bool {
+        if judge_block_shape(frame, order, Some(self.zone)).is_err() {
+            return false;
+        }
+        // The cache cleared the word before handing the block over,
+        // so a non-zero word means the frame is still claimed
+        // elsewhere (free head, cached, or live): filing it again
+        // would alias it. Leak instead.
+        if self
+            .slot(frame)
+            .is_some_and(|slot| slot.load(Ordering::Relaxed) != 0)
+        {
+            return false;
+        }
         self.free_inner(frame, order, MigrateType::Unmovable);
+        true
     }
 
     /// Put a block on its free list, merging with its buddy for as long as
@@ -1883,15 +2196,13 @@ impl BuddyZone {
     /// order costs one [`Self::list_find`] and at most one O(1) list removal,
     /// so the whole free is O(orders) for every frame the index covers.
     fn free_inner(&mut self, frame: u64, order: u8, mt: MigrateType) {
-        // A free filed into the wrong zone would hand a Dma32 frame to a
-        // Normal caller later (or vice versa); the zone is the frame's
-        // address, so a misfile is checkable here.
-        debug_assert_eq!(
-            Zone::of_frame(frame),
-            self.zone,
-            "free filed into the wrong zone"
-        );
-        self.free_frames += order_frames(order) as usize;
+        // Callers (`try_free_checked`, `free_cached`) have already
+        // shape/zone-checked the block at runtime; this stays as a
+        // debug tripwire for any future internal caller.
+        debug_assert!(judge_block_shape(frame, order, Some(self.zone)).is_ok());
+        self.free_frames = self
+            .free_frames
+            .saturating_add(order_frames(order) as usize);
         #[cfg(feature = "kernel-test")]
         {
             self.op_stats.frees += 1;
@@ -1906,12 +2217,20 @@ impl BuddyZone {
             let Some(pos) = self.list_find(mt, cur_order as usize, buddy) else {
                 break;
             };
-            self.list_swap_remove(mt, cur_order as usize, pos);
+            if self.list_swap_remove(mt, cur_order as usize, pos) != Some(buddy) {
+                break;
+            }
             // Coalesced block starts at min(cur_frame, buddy).
             cur_frame = cur_frame.min(buddy);
             cur_order += 1;
         }
-        self.list_push(mt, cur_order as usize, cur_frame);
+        if !self.list_push(mt, cur_order as usize, cur_frame) {
+            // Unreachable after the entry checks; keep the count
+            // from claiming frames no list holds.
+            self.free_frames = self
+                .free_frames
+                .saturating_sub(order_frames(order) as usize);
+        }
     }
 
     /// Number of free frames in this zone (sum across all orders).
@@ -1936,8 +2255,7 @@ impl BuddyZone {
     /// partition. Used by `/proc/pagetypeinfo` and the anti-fragmentation
     /// tests.
     pub fn free_block_count_mt(&self, order: u8, mt: MigrateType) -> usize {
-        self.free_lists[mt.index()]
-            .get(order as usize)
+        self.list(mt.index(), order as usize)
             .map_or(0, alloc::vec::Vec::len)
     }
 
@@ -1984,7 +2302,10 @@ impl BuddyZone {
                         let state = self.slot(head)?.load(Ordering::Relaxed);
                         if let Some((other_mt, other_order, pos)) = self.own_block(state) {
                             if other_order == larger
-                                && self.free_lists[other_mt][other_order][pos] == head
+                                && self
+                                    .list(other_mt, other_order)
+                                    .and_then(|list| list.get(pos))
+                                    .is_some_and(|&listed| listed == head)
                             {
                                 return Some(Err((frame, order as u8, larger as u8)));
                             }
@@ -2006,10 +2327,10 @@ impl BuddyZone {
             for oa in 0..NUM_ORDERS {
                 let span_a = order_frames(oa as u8);
                 for (ia, &sa) in self.free_lists[mta][oa].iter().enumerate() {
-                    let ea = sa + span_a;
+                    let ea = sa.saturating_add(span_a);
                     // Remaining entries in the SAME (mt, order) list.
                     for &sb in self.free_lists[mta][oa][ia + 1..].iter() {
-                        let eb = sb + span_a;
+                        let eb = sb.saturating_add(span_a);
                         if sa < eb && sb < ea {
                             return Err((sa.max(sb), oa as u8, oa as u8));
                         }
@@ -2018,7 +2339,7 @@ impl BuddyZone {
                     for ob in (oa + 1)..NUM_ORDERS {
                         let span_b = order_frames(ob as u8);
                         for &sb in self.free_lists[mta][ob].iter() {
-                            let eb = sb + span_b;
+                            let eb = sb.saturating_add(span_b);
                             if sa < eb && sb < ea {
                                 return Err((sa.max(sb), oa as u8, ob as u8));
                             }
@@ -2029,7 +2350,7 @@ impl BuddyZone {
                         for ob in 0..NUM_ORDERS {
                             let span_b = order_frames(ob as u8);
                             for &sb in self.free_lists[mtb][ob].iter() {
-                                let eb = sb + span_b;
+                                let eb = sb.saturating_add(span_b);
                                 if sa < eb && sb < ea {
                                     return Err((sa.max(sb), oa as u8, ob as u8));
                                 }
@@ -2058,25 +2379,34 @@ impl BuddyZone {
     /// would recurse and deadlock.
     pub fn drain_into(&mut self, dest: &mut BuddyZone, predicate: impl Fn(u64) -> bool) {
         // Rebalance moves blocks between nodes, never between zones: a
-        // block's frames all belong to one zone by address.
-        debug_assert_eq!(
-            dest.zone, self.zone,
-            "rebalance must move blocks within one zone"
-        );
+        // block's frames all belong to one zone by address. Checked
+        // at runtime: a cross-zone drain moves nothing.
+        if dest.zone != self.zone {
+            return;
+        }
         for mt in 0..NUM_MIGRATE_TYPES {
             for order in 0..NUM_ORDERS {
                 let mut i = 0;
                 while i < self.free_lists[mt][order].len() {
                     let frame = self.free_lists[mt][order][i];
-                    if predicate(frame) {
-                        self.list_swap_remove(mt, order, i);
+                    // A corrupt listed entry stays put: moving it
+                    // would export the corruption to another node.
+                    if predicate(frame)
+                        && valid_block(frame, order as u8)
+                        && Zone::of_frame(frame) == self.zone
+                    {
+                        if self.list_swap_remove(mt, order, i) != Some(frame) {
+                            i += 1;
+                            continue;
+                        }
                         let block_frames = order_frames(order as u8) as usize;
-                        self.free_frames -= block_frames;
-                        self.total_frames -= block_frames;
+                        self.free_frames = self.free_frames.saturating_sub(block_frames);
+                        self.total_frames = self.total_frames.saturating_sub(block_frames);
                         // Preserve the migratetype grouping across the move.
-                        dest.list_push(mt, order, frame);
-                        dest.free_frames += block_frames;
-                        dest.total_frames += block_frames;
+                        if dest.list_push(mt, order, frame) {
+                            dest.free_frames = dest.free_frames.saturating_add(block_frames);
+                            dest.total_frames = dest.total_frames.saturating_add(block_frames);
+                        }
                         // Don't increment i — swap_remove pulled a
                         // new element into position i.
                     } else {
@@ -2100,10 +2430,12 @@ pub fn frame_no(f: PhysFrame) -> u64 {
     f.start_address().raw() >> PAGE_SHIFT
 }
 
-/// Convert a frame number back to a `PhysFrame`.
+/// Convert a frame number back to a `PhysFrame`. A frame number
+/// past the physical address space saturates at the last frame
+/// instead of wrapping onto a low one.
 #[inline]
 pub fn frame_from_no(no: u64) -> PhysFrame {
-    PhysFrame::new(PhysAddr::new(no << PAGE_SHIFT))
+    PhysFrame::new(PhysAddr::new(no.min(u64::MAX >> PAGE_SHIFT) << PAGE_SHIFT))
 }
 
 /// Returns the `EARLY_PHYS_CEILING` interpreted as a frame-number
@@ -2296,6 +2628,77 @@ mod tests {
     }
 
     #[test]
+    fn invalid_frees_are_refused_without_mutation() {
+        let mut z = BuddyZone::new();
+        assert!(z.donate(0x1000, 16));
+        let frame = z.alloc(2).expect("order-2 block");
+        let free = z.free_frame_count();
+        let mt = MigrateType::Unmovable;
+        // Misaligned head for the order.
+        assert_eq!(
+            z.try_free_checked(frame + 1, 2, mt),
+            Err(FreeRefusal::Misaligned)
+        );
+        // Order above the maximum.
+        assert_eq!(
+            z.try_free_checked(frame, MAX_ORDER + 1, mt),
+            Err(FreeRefusal::InvalidOrder)
+        );
+        assert_eq!(
+            z.try_free_checked(frame, u8::MAX, mt),
+            Err(FreeRefusal::InvalidOrder)
+        );
+        // A Normal-zone frame filed into this Dma32 zone.
+        assert_eq!(
+            z.try_free_checked(Zone::DMA32_LIMIT_FRAME, 0, mt),
+            Err(FreeRefusal::WrongZone)
+        );
+        // Span wrapping the frame-number space.
+        assert_eq!(
+            z.try_free_checked(u64::MAX - 3, 2, mt),
+            Err(FreeRefusal::Misaligned)
+        );
+        assert_eq!(z.free_frame_count(), free);
+        assert!(z.validate_no_overlap().is_ok());
+        // The valid free still lands and coalesces.
+        assert!(z.try_free_checked(frame, 2, mt).is_ok());
+        assert_eq!(z.free_frame_count(), 16);
+    }
+
+    #[test]
+    fn invalid_donations_are_refused_without_mutation() {
+        let mut z = BuddyZone::new();
+        assert!(z.donate(0x1000, 16));
+        // Overlap with a listed free block.
+        assert!(!z.donate(0x1008, 16));
+        // Crossing the zone boundary.
+        assert!(!z.donate(Zone::DMA32_LIMIT_FRAME - 4, 8));
+        // Wrapping range.
+        assert!(!z.donate(u64::MAX - 3, 8));
+        assert_eq!(z.total_frame_count(), 16);
+        assert_eq!(z.free_frame_count(), 16);
+        assert!(!z.can_donate_without_growth(0x1008, 16));
+        assert!(!z.can_donate_without_growth(Zone::DMA32_LIMIT_FRAME - 4, 8));
+    }
+
+    #[test]
+    fn corrupt_listed_entry_is_never_handed_out() {
+        let mut z = BuddyZone::new();
+        assert!(z.donate(0x1000, 4));
+        // Forge a misaligned order-2 entry and a wrong-zone entry
+        // ahead of the real blocks (pop takes from the back).
+        let mv = MigrateType::Movable.index();
+        z.free_lists[mv][2].push(0x1001);
+        z.free_lists[mv][0].push(Zone::DMA32_LIMIT_FRAME);
+        // The wrong-zone order-0 entry is dropped, not returned.
+        let frame = z.alloc(0).expect("real frame");
+        assert!(frame < Zone::DMA32_LIMIT_FRAME);
+        // The misaligned order-2 entry is dropped, not returned.
+        assert!(z.alloc(2).is_none());
+        assert!(z.validate_no_overlap().is_ok());
+    }
+
+    #[test]
     fn alloc_below_ceiling_picks_low_block() {
         let mut z = BuddyZone::new();
         // Two order-10 blocks: one at frame 0 (low), one at frame
@@ -2350,7 +2753,7 @@ mod index_tests {
     }
 
     fn indexed_zone(node: usize) -> BuddyZone {
-        let mut zone = BuddyZone::new();
+        let mut zone = BuddyZone::new_in_zone(Zone::Normal);
         zone.enable_index(&TEST_INDEX, node);
         zone
     }
@@ -2373,7 +2776,7 @@ mod index_tests {
         if !cover(FIRST, FRAMES) {
             return OUT_OF_MEMORY;
         }
-        let mut plain = BuddyZone::new();
+        let mut plain = BuddyZone::new_in_zone(Zone::Normal);
         let mut indexed = indexed_zone(1);
         plain.donate(FIRST, FRAMES);
         indexed.donate(FIRST, FRAMES);
@@ -2421,7 +2824,10 @@ mod index_tests {
             return OUT_OF_MEMORY;
         }
         let mut steps = [0u64; 2];
-        for (which, mut zone) in [BuddyZone::new(), indexed_zone(2)].into_iter().enumerate() {
+        for (which, mut zone) in [BuddyZone::new_in_zone(Zone::Normal), indexed_zone(2)]
+            .into_iter()
+            .enumerate()
+        {
             let mut frames = Vec::new();
             zone.donate(FIRST, FRAMES);
             while let Some(frame) = zone.alloc(0) {
@@ -2511,7 +2917,7 @@ mod index_tests {
             if !cover(FIRST, FRAMES) {
                 return OUT_OF_MEMORY;
             }
-            let mut plain = BuddyZone::new();
+            let mut plain = BuddyZone::new_in_zone(Zone::Normal);
             let mut indexed = indexed_zone(2);
             plain.donate(FIRST, FRAMES);
             indexed.donate(FIRST, FRAMES);
@@ -2674,6 +3080,46 @@ mod index_tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/buddy", smoke_buddy_index_refuses_bad_frees);
+
+    /// Shape/zone-invalid frees are refused before any state word
+    /// is claimed, so the live block survives them and frees
+    /// normally afterwards; a cached-path return with a non-zero
+    /// word is refused too.
+    fn smoke_buddy_index_refuses_invalid_shape_frees() -> TestResult {
+        const FIRST: u64 = 0x10_9000;
+        if !cover(FIRST, 16) {
+            return OUT_OF_MEMORY;
+        }
+        let mut zone = indexed_zone(6);
+        kt_assert!(zone.donate(FIRST, 16));
+        let mt = MigrateType::Unmovable;
+        let Some(block) = zone.alloc(2) else {
+            return TestResult::Fail("synthetic zone could not supply an order-2 block");
+        };
+        let free = zone.free_frame_count();
+        kt_assert_eq!(
+            zone.try_free_checked(block + 2, 2, mt),
+            Err(FreeRefusal::Misaligned)
+        );
+        kt_assert_eq!(
+            zone.try_free_checked(block, MAX_ORDER + 1, mt),
+            Err(FreeRefusal::InvalidOrder)
+        );
+        kt_assert_eq!(
+            zone.try_free_checked(0x1000, 0, mt),
+            Err(FreeRefusal::WrongZone)
+        );
+        kt_assert!(!zone.free_cached(block, 2));
+        kt_assert_eq!(zone.free_frame_count(), free);
+        kt_assert!(zone.try_free_checked(block, 2, mt).is_ok());
+        kt_assert_eq!(zone.free_frame_count(), 16);
+        kt_assert!(zone.validate_index().is_ok());
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "memory/buddy",
+        smoke_buddy_index_refuses_invalid_shape_frees
+    );
 
     /// A cache link round-trips, and is neither an empty word nor any zone's
     /// block word; a frame carrying one is refused by a zone like any other
