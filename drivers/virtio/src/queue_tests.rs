@@ -15,7 +15,7 @@
 //! `head >= vring.num` and frees through its `desc_state[]` array
 //! for the same reason.
 
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{alloc_coherent, CoherentPool, DmaBuffer, DmaCoherence, DmaDevice};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::id::DomainId;
 
@@ -37,7 +37,7 @@ fn desc() -> VirtqDesc {
 /// alive for the queue's lifetime.
 fn make_queue() -> Option<(DmaBuffer, Virtqueue)> {
     let buf = alloc_coherent(4096, DomainId::HOST).ok()?;
-    let layout = VirtqueueLayout::new(CAPACITY, buf.dma_addr().raw())?;
+    let layout = VirtqueueLayout::new(CAPACITY, &buf)?;
     // SAFETY: layout was just produced by VirtqueueLayout::new over
     // `buf`, a freshly allocated DMA-coherent page the caller keeps
     // alive alongside the queue.
@@ -48,7 +48,7 @@ fn make_queue() -> Option<(DmaBuffer, Virtqueue)> {
 /// Read descriptor `id` straight from the DMA table, as the device
 /// sees it.
 fn read_desc(buf: &DmaBuffer, id: u16) -> VirtqDesc {
-    let table = narf_memory::PhysAddr::new(buf.dma_addr().raw()).kernel_mut_ptr::<VirtqDesc>();
+    let table = buf.cpu_mut_ptr::<VirtqDesc>();
     // SAFETY: id < CAPACITY in every caller; the table is the first
     // CAPACITY entries of the DMA page `buf` owns.
     unsafe { core::ptr::read_volatile(table.add(id as usize)) }
@@ -57,7 +57,7 @@ fn read_desc(buf: &DmaBuffer, id: u16) -> VirtqDesc {
 /// Rewrite descriptor `id` in the DMA table — the hostile device
 /// forging chain links.
 fn write_desc(buf: &DmaBuffer, id: u16, desc: VirtqDesc) {
-    let table = narf_memory::PhysAddr::new(buf.dma_addr().raw()).kernel_mut_ptr::<VirtqDesc>();
+    let table = buf.cpu_mut_ptr::<VirtqDesc>();
     // SAFETY: id < CAPACITY in every caller; see read_desc.
     unsafe { core::ptr::write_volatile(table.add(id as usize), desc) }
 }
@@ -196,10 +196,10 @@ kernel_test_in!(
 /// Publish `avail_event` the way the device does: the trailing u16 of
 /// the used ring, after `flags`, `idx` and `CAPACITY` used elements.
 fn set_avail_event(buf: &DmaBuffer, value: u16) -> bool {
-    let Some(layout) = VirtqueueLayout::new(CAPACITY, buf.dma_addr().raw()) else {
+    let Some(layout) = VirtqueueLayout::new(CAPACITY, buf) else {
         return false;
     };
-    let used = narf_memory::PhysAddr::new(layout.used_ring).kernel_mut_ptr::<u16>();
+    let used = layout.used_ptr();
     // SAFETY: the used ring lies inside the DMA page `buf` owns and is
     // sized for CAPACITY elements plus the trailing avail_event u16.
     unsafe { core::ptr::write_volatile(used.add(2 + CAPACITY as usize * 4), value) }
@@ -291,21 +291,73 @@ kernel_test_in!(
 /// Complete descriptor `id` with `len` written bytes, as the device does:
 /// used element `slot`, then the used index past it.
 fn complete(buf: &DmaBuffer, slot: u16, id: u32, len: u32) -> bool {
-    let Some(layout) = VirtqueueLayout::new(CAPACITY, buf.dma_addr().raw()) else {
+    let Some(layout) = VirtqueueLayout::new(CAPACITY, buf) else {
         return false;
     };
-    let used = narf_memory::PhysAddr::new(layout.used_ring);
+    let ring = layout.used_ptr().cast::<u8>();
     let at = 4 + usize::from(slot % CAPACITY) * 8;
     // SAFETY: the used ring lies inside the DMA page `buf` owns, with
     // CAPACITY 8-byte elements after its 4-byte header.
     unsafe {
-        let ring = used.kernel_mut_ptr::<u8>();
         core::ptr::write_volatile(ring.add(at).cast::<[u32; 2]>(), [id, len]);
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         core::ptr::write_volatile(ring.add(2).cast::<u16>(), slot.wrapping_add(1));
     }
     true
 }
+
+/// The ring is written through the buffer's CPU mapping, and the device is
+/// given its DMA address. Two pages stand for the two views, as they are two
+/// addresses behind an IOMMU: what the queue writes must land in the CPU's,
+/// never at the device address taken for a physical one.
+fn smoke_virtqueue_uses_each_address_on_its_own_side() -> TestResult {
+    let (Ok(mut device_view), Ok(cpu_view)) = (
+        alloc_coherent(4096, DomainId::HOST),
+        alloc_coherent(4096, DomainId::HOST),
+    ) else {
+        return TestResult::Skip("alloc_coherent failed");
+    };
+    device_view.as_mut_slice().fill(0x5a);
+    let device_page = device_view.phys_addr().raw();
+    // SAFETY: both pages are owned here, outlive the pool and its buffer, and
+    // no device is told of either, so nothing depends on their being one.
+    let pool = unsafe {
+        CoherentPool::from_mapping(device_page, cpu_view.cpu_mut_ptr::<u8>() as usize, 4096)
+    };
+    let Ok(pool) = pool else {
+        return TestResult::Fail("pool over an owned page");
+    };
+    let dma = DmaDevice::new(DmaCoherence::NonCoherent, Some(pool), None);
+    let Ok(ring) = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::HOST) else {
+        return TestResult::Skip("pool allocation refused");
+    };
+    let Some(layout) = VirtqueueLayout::new(CAPACITY, &ring) else {
+        return TestResult::Fail("layout");
+    };
+    if layout.desc_table().raw() != device_page {
+        return TestResult::Fail("the device was not given the DMA address");
+    }
+    // SAFETY: `ring` outlives the queue and carries no other one.
+    let mut q = unsafe { Virtqueue::new(layout) };
+    let Some(head) = q.add_buffer(&[desc()]) else {
+        return TestResult::Fail("add_buffer failed");
+    };
+    if read_desc(&cpu_view, head).addr != desc().addr {
+        return TestResult::Fail("the descriptor is not in the CPU's view");
+    }
+    if device_view.as_slice().iter().any(|b| *b != 0x5a) {
+        return TestResult::Fail("the CPU wrote through the device address");
+    }
+    // A ring that does not fit its buffer has no layout.
+    if VirtqueueLayout::new(256, &ring).is_some() {
+        return TestResult::Fail("a ring larger than its page was laid out");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/virtio/queue",
+    smoke_virtqueue_uses_each_address_on_its_own_side
+);
 
 /// The entropy buffer stays with the queue: the device always has a request for
 /// it or its bytes wait there, and a late answer serves whoever reads next.
@@ -317,6 +369,7 @@ fn smoke_virtio_rng_request_outlives_its_reader() -> TestResult {
         return TestResult::Skip("alloc_coherent failed");
     };
     let entropy = buf.dma_addr().raw();
+    let entropy_cpu = buf.cpu_mut_ptr::<[u8; 64]>();
     let mut rng = EntropyQueue::new(queue, buf);
     let kicks = core::cell::Cell::new(0);
     let kick = || kicks.set(kicks.get() + 1);
@@ -335,9 +388,7 @@ fn smoke_virtio_rng_request_outlives_its_reader() -> TestResult {
     // The device answers after the reader gave up, and claims too much.
     // SAFETY: the entropy buffer is a page that `rng` owns.
     unsafe {
-        narf_memory::PhysAddr::new(entropy)
-            .kernel_mut_ptr::<[u8; 64]>()
-            .write_volatile([0xa5; 64]);
+        entropy_cpu.write_volatile([0xa5; 64]);
     }
     if !complete(&ring, 0, 0, 9999) {
         return TestResult::Fail("layout");

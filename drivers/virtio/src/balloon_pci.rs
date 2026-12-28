@@ -15,7 +15,7 @@
 //! `le32` array of PFNs (page-frame numbers, page = 4 KiB). Host
 //! ack'd via the used ring; no per-element status.
 
-use core::sync::atomic::{compiler_fence, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -189,8 +189,7 @@ impl VirtioBalloonPci {
             let qsize = 4u16.min(qmax);
             let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::MEMORY_MGR)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
-            let layout = VirtqueueLayout::new(qsize, buf.dma_addr().raw())
-                .ok_or(VirtioPciError::QueueTooSmall)?;
+            let layout = VirtqueueLayout::new(qsize, &buf).ok_or(VirtioPciError::QueueTooSmall)?;
             // VIRTIO_MSI_NO_VECTOR: polled completion, as before.
             // SAFETY: caller-owned device; layout is coherent DMA.
             let nof = unsafe { setup_queue(&common, idx, &layout, 0xFFFF) }?;
@@ -378,7 +377,6 @@ impl VirtioBalloonPci {
                 None => return out,
             }
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(
@@ -475,7 +473,6 @@ impl VirtioBalloonPci {
             q.add_buffer(&descs)
                 .ok_or(VirtioPciError::AddBufferFailed)?
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(
@@ -592,7 +589,6 @@ impl VirtioBalloonPci {
             q.add_buffer(&descs)
                 .ok_or(VirtioPciError::AddBufferFailed)?
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(

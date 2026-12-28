@@ -8,7 +8,7 @@
 //!   <https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html>
 
 use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, Ordering};
+use narf_io::{DmaAddr, DmaBuffer};
 use narf_memory::PAGE_SIZE;
 
 /// A single descriptor in the descriptor table.
@@ -37,81 +37,145 @@ pub struct VirtqUsedElem {
 }
 
 // Virtqueue memory barriers, split by ordering requirement (the Linux
-// `virt_wmb`/`virt_rmb`/`virt_mb` model). The device is a peer agent
+// `virtio_wmb`/`virtio_rmb`/`virtio_mb` model). The device is a peer agent
 // (QEMU I/O thread under KVM/MTTCG, or real hardware), so the driver's
-// ring accesses must be ordered *as the device observes them*.
+// ring accesses must be ordered *as the device observes them*: on aarch64
+// each of these is an instruction, on x86 (TSO) only the full barrier is.
 //
-// x86 is TSO: it never reorders store→store or load→load, so `wmb`/`rmb`
-// need only a compiler barrier (matching Linux, where they compile to
-// `barrier()`). It *does* reorder store→load, so a full barrier must be a
-// real hardware `mfence` — a compiler barrier is not enough there. The
-// three-way split keeps the cheap barrier on the hot wmb/rmb paths while
-// using a true fence exactly where store→load ordering demands it.
+// Linux relaxes them to the SMP barriers when the device is known to be
+// another CPU's software. The DMA barriers serve both kinds of device.
 
 /// Write barrier: order prior ring-entry stores before a following index
 /// publication the device reads (store→store).
 #[inline]
 pub fn virtio_wmb() {
-    compiler_fence(Ordering::Release);
+    narf_arch::barrier::dma_wmb();
 }
 
 /// Read barrier: order a prior index load before following ring-entry
-/// loads (load→load).
+/// and payload loads (load→load).
 #[inline]
 pub fn virtio_rmb() {
-    compiler_fence(Ordering::Acquire);
+    narf_arch::barrier::dma_rmb();
 }
 
 /// Full barrier: order a prior store to a ring index before a following
 /// load of the device's own ring state (store→load). MUST be a real
-/// hardware fence on x86 — the CPU is permitted to reorder store→load, so
-/// a compiler barrier here lets the driver read a stale device flag (e.g.
+/// hardware fence on x86 too — the CPU is permitted to reorder store→load,
+/// so a compiler barrier here lets the driver read a stale device flag (e.g.
 /// `needs_kick`) and skip a notification the device needed, wedging the
 /// queue.
 #[inline]
 pub fn virtio_mb() {
-    core::sync::atomic::fence(Ordering::SeqCst);
+    narf_arch::barrier::dma_mb();
 }
 
-/// Layout manager for a Split Virtqueue.
-/// Handles base addresses and alignment per VirtIO 1.2 §3.2.1.
-#[derive(Copy, Clone, Debug)]
-pub struct VirtqueueLayout {
-    pub capacity: u16,
-    pub desc_table: u64,
+/// Byte offsets of the parts of a split ring inside its buffer
+/// (VirtIO 1.2 §3.2.1). The descriptor table is at offset 0. Offsets are
+/// not addresses: [`VirtqueueLayout`] pairs them with a buffer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RingOffsets {
     pub avail_ring: u64,
     pub used_ring: u64,
+    /// Bytes the whole ring covers.
+    pub total: u64,
 }
 
-impl VirtqueueLayout {
-    /// Calculate the layout for a queue of `capacity` starting at `base`.
-    /// Returns `None` if the layout exceeds `PAGE_SIZE`.
-    pub fn new(capacity: u16, base: u64) -> Option<Self> {
+impl RingOffsets {
+    /// Offsets for a queue of `capacity` entries. Returns `None` if
+    /// `capacity` is no power of two or the ring exceeds `PAGE_SIZE`.
+    pub fn new(capacity: u16) -> Option<Self> {
         if !capacity.is_power_of_two() {
             return None;
         }
-
-        let desc_table = base;
-        let desc_table_size = 16 * capacity as u64;
-
-        let avail_ring = desc_table + desc_table_size;
-        let avail_ring_size = 6 + 2 * capacity as u64;
+        let avail_ring = 16 * u64::from(capacity);
+        let avail_ring_size = 6 + 2 * u64::from(capacity);
 
         // Used ring must be 4-byte aligned (VirtIO 1.2 §3.2.1).
         let used_ring = (avail_ring + avail_ring_size + 3) & !3;
-        let used_ring_size = 6 + 8 * capacity as u64;
+        let used_ring_size = 6 + 8 * u64::from(capacity);
 
-        let total_size = (used_ring - base) + used_ring_size;
-        if total_size > PAGE_SIZE {
+        let total = used_ring + used_ring_size;
+        if total > PAGE_SIZE {
             return None;
         }
-
         Some(Self {
-            capacity,
-            desc_table,
             avail_ring,
             used_ring,
+            total,
         })
+    }
+}
+
+/// Where a split virtqueue lives: a ring of `capacity` entries at the start
+/// of one [`DmaBuffer`], seen from both sides.
+///
+/// The CPU and the device reach the same ring through different addresses.
+/// The device's is an IOVA when an IOMMU translates, and a reserved-pool
+/// buffer has a CPU mapping of its own, so neither can be computed from the
+/// other. The only constructor takes the buffer, which knows both; the
+/// device side comes out as [`DmaAddr`], which cannot be dereferenced, and
+/// the CPU side only as a pointer.
+#[derive(Copy, Clone, Debug)]
+pub struct VirtqueueLayout {
+    capacity: u16,
+    offsets: RingOffsets,
+    device_base: DmaAddr,
+    /// CPU virtual address of the buffer, from [`DmaBuffer::cpu_mut_ptr`].
+    /// Held as an integer so a layout is `Send`.
+    cpu_base: usize,
+}
+
+impl VirtqueueLayout {
+    /// Lay out a queue of `capacity` entries at the start of `ring`.
+    /// Returns `None` if `capacity` is no power of two or the ring does not
+    /// fit the buffer or one page.
+    pub fn new(capacity: u16, ring: &DmaBuffer) -> Option<Self> {
+        let offsets = RingOffsets::new(capacity)?;
+        if offsets.total > ring.len() as u64 {
+            return None;
+        }
+        Some(Self {
+            capacity,
+            offsets,
+            device_base: ring.dma_addr(),
+            cpu_base: ring.cpu_mut_ptr::<u8>() as usize,
+        })
+    }
+
+    /// Entries in the queue.
+    pub fn capacity(&self) -> u16 {
+        self.capacity
+    }
+
+    /// Descriptor table, as the device addresses it.
+    pub fn desc_table(&self) -> DmaAddr {
+        self.device_base
+    }
+
+    /// Driver area (available ring), as the device addresses it.
+    pub fn avail_ring(&self) -> DmaAddr {
+        self.device_base.offset(self.offsets.avail_ring)
+    }
+
+    /// Device area (used ring), as the device addresses it.
+    pub fn used_ring(&self) -> DmaAddr {
+        self.device_base.offset(self.offsets.used_ring)
+    }
+
+    /// Descriptor table, for the CPU.
+    pub(crate) fn desc_ptr(&self) -> *mut VirtqDesc {
+        self.cpu_base as *mut VirtqDesc
+    }
+
+    /// Available ring (`flags`, `idx`, entries, `used_event`), for the CPU.
+    pub(crate) fn avail_ptr(&self) -> *mut u16 {
+        (self.cpu_base + self.offsets.avail_ring as usize) as *mut u16
+    }
+
+    /// Used ring (`flags`, `idx`, elements, `avail_event`), for the CPU.
+    pub(crate) fn used_ptr(&self) -> *mut u16 {
+        (self.cpu_base + self.offsets.used_ring as usize) as *mut u16
     }
 }
 
@@ -201,27 +265,22 @@ impl Virtqueue {
     /// Create a new Virtqueue from a validated layout.
     ///
     /// # Safety
-    /// Memory at `layout` must be device-accessible. Contents are
-    /// reset by this constructor — recycled frames are safe.
+    /// The [`DmaBuffer`] that `layout` was built from must outlive the queue
+    /// and carry no other queue. Contents are reset by this constructor —
+    /// recycled frames are safe.
     pub unsafe fn new(layout: VirtqueueLayout) -> Self {
         // Wipe desc_table + avail_ring + used_ring. `alloc_frame`
         // returns recycled (un-zeroed) frames, so a stale used_idx
         // or avail entry left by a previous tenant would otherwise
         // poison this fresh queue: the device would skip the first
         // submission, or `poll_used` would walk junk ring slots.
-        let used_ring_size = 6u64 + 8u64 * layout.capacity as u64;
-        let total = (layout.used_ring + used_ring_size) - layout.desc_table;
-        // SAFETY: layout was validated by VirtqueueLayout::new to
-        // fit within PAGE_SIZE; the buffer is owned by the caller.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
+        let desc = layout.desc_ptr();
+        // SAFETY: VirtqueueLayout::new checked that `offsets.total` bytes
+        // fit the buffer behind this CPU mapping, and the caller keeps that
+        // buffer alive and exclusive to this queue.
         unsafe {
-            core::ptr::write_bytes(
-                narf_memory::PhysAddr::new(layout.desc_table).kernel_mut_ptr::<u8>(),
-                0,
-                total as usize,
-            );
+            core::ptr::write_bytes(desc.cast::<u8>(), 0, layout.offsets.total as usize);
         }
-        let desc = narf_memory::PhysAddr::new(layout.desc_table).kernel_mut_ptr::<VirtqDesc>();
         // Initialise free descriptors stack.
         for i in 0..(layout.capacity - 1) {
             // SAFETY: `desc` points at the descriptor table that
@@ -257,21 +316,14 @@ impl Virtqueue {
         self.event_idx = on;
     }
 
-    // `layout.*` are DEVICE addresses — they are what gets programmed into
-    // the queue registers (`write64_split(CC_QUEUE_DESC, layout.desc_table)`),
-    // so they must stay physical there. The CPU cannot dereference them
-    // directly: virtio I/O runs on whatever address space the calling task
-    // has, and user address spaces no longer carry the low identity map.
-    // Casting these to pointers faulted the moment a userspace process drove
-    // the NIC — `netserve: accepted connection` then #PF in `poll_used`.
     fn desc_table(&self) -> *mut VirtqDesc {
-        narf_memory::PhysAddr::new(self.layout.desc_table).kernel_mut_ptr::<VirtqDesc>()
+        self.layout.desc_ptr()
     }
     fn avail_base(&self) -> *mut u16 {
-        narf_memory::PhysAddr::new(self.layout.avail_ring).kernel_mut_ptr::<u16>()
+        self.layout.avail_ptr()
     }
     fn used_base(&self) -> *mut u16 {
-        narf_memory::PhysAddr::new(self.layout.used_ring).kernel_mut_ptr::<u16>()
+        self.layout.used_ptr()
     }
 
     fn alloc_desc(&mut self) -> Option<u16> {
@@ -463,7 +515,7 @@ impl Virtqueue {
     /// Read the current used_idx without consuming any used-ring
     /// entry. Diagnostic; drivers normally use `poll_used`.
     pub fn used_idx_snapshot(&self) -> u16 {
-        // SAFETY: used ring is identity-mapped DMA; offset +2 = idx.
+        // SAFETY: used ring is this queue's coherent DMA memory; offset +2 = idx.
         unsafe { core::ptr::read_volatile(self.used_base().add(1)) }
     }
 
@@ -529,7 +581,7 @@ impl Virtqueue {
             return vring_need_event(avail_event, new_idx, old_idx);
         }
         // VIRTIO 1.0 fallback: the coarse VIRTQ_USED_F_NO_NOTIFY flag.
-        // SAFETY: used ring is identity-mapped DMA; offset +0 = flags.
+        // SAFETY: used ring is this queue's coherent DMA memory; offset +0 = flags.
         let flags = unsafe { core::ptr::read_volatile(self.used_base()) };
         (flags & 1) == 0
     }

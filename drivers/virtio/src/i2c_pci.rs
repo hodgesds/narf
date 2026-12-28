@@ -32,7 +32,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use narf_bus::{BusDevice, BusDeviceCap, MsixTable};
@@ -173,14 +173,13 @@ impl VirtioI2cPci {
         }
         let q_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let layout = VirtqueueLayout::new(qsize, q_buf.dma_addr().raw())
-            .ok_or(VirtioPciError::QueueTooSmall)?;
+        let layout = VirtqueueLayout::new(qsize, &q_buf).ok_or(VirtioPciError::QueueTooSmall)?;
         // SAFETY: same.
         unsafe {
             common.write16(CC_QUEUE_SIZE, qsize);
-            common.write64_split(CC_QUEUE_DESC, layout.desc_table);
-            common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring);
-            common.write64_split(CC_QUEUE_DEVICE, layout.used_ring);
+            common.write64_split(CC_QUEUE_DESC, layout.desc_table().raw());
+            common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring().raw());
+            common.write64_split(CC_QUEUE_DEVICE, layout.used_ring().raw());
             common.write16(CC_QUEUE_MSIX_VECTOR, 0xFFFF);
         }
         // MSI-X best-effort: failure leaves the polled path, which
@@ -346,7 +345,6 @@ impl I2cBus for VirtioI2cPci {
         }
 
         // One notify for the whole combined transfer.
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: notify region mapped at bring-up.
         unsafe {
             self.notify.write16(

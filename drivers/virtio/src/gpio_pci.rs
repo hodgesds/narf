@@ -30,7 +30,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -273,8 +273,8 @@ impl VirtioGpioPci {
         let rq_size = queue_depth(&common, REQUESTQ, 16)?;
         let requestq_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let rq_layout = VirtqueueLayout::new(rq_size, requestq_buf.dma_addr().raw())
-            .ok_or(VirtioPciError::QueueTooSmall)?;
+        let rq_layout =
+            VirtqueueLayout::new(rq_size, &requestq_buf).ok_or(VirtioPciError::QueueTooSmall)?;
         // SAFETY: caller-owned; layout is coherent DMA. NO_VECTOR:
         // completion is polled (disclosed in the module docs).
         let requestq_notify_off = unsafe { setup_queue(&common, REQUESTQ, &rq_layout, 0xFFFF) }?;
@@ -283,8 +283,8 @@ impl VirtioGpioPci {
             let eq_size = queue_depth(&common, EVENTQ, 64)?;
             let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
-            let layout = VirtqueueLayout::new(eq_size, buf.dma_addr().raw())
-                .ok_or(VirtioPciError::QueueTooSmall)?;
+            let layout =
+                VirtqueueLayout::new(eq_size, &buf).ok_or(VirtioPciError::QueueTooSmall)?;
             // SAFETY: caller-owned; layout is coherent DMA.
             let notify_off = unsafe { setup_queue(&common, EVENTQ, &layout, 0xFFFF) }?;
             let scratch = narf_io::dma_alloc_coherent(
@@ -402,7 +402,6 @@ impl VirtioGpioPci {
             let q = g.as_mut().ok_or(GpioError::BadHardware)?;
             q.add_buffer(&descs).ok_or(GpioError::BadHardware)?
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: notify region mapped at bring-up.
         unsafe {
             self.notify.write16(
@@ -506,7 +505,6 @@ impl VirtioGpioPci {
             q.add_buffer(&descs).ok_or(GpioError::BadHardware)?
         };
         self.pins.lock()[pin as usize].event_head = Some(head);
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: notify region mapped at bring-up.
         unsafe {
             self.notify.write16(

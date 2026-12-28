@@ -27,8 +27,6 @@
 //! both modern and legacy VID/DIDs; `with_console` exposes the
 //! singleton for the driver-side console-mux to send through.
 
-use core::sync::atomic::{compiler_fence, Ordering};
-
 extern crate alloc;
 use alloc::vec::Vec;
 
@@ -452,7 +450,6 @@ impl VirtioConsolePci {
         }
         // Kick the device so it sees the available RX descriptors.
         let off = (rx_notify_off as u64) * (notify_off_multiplier as u64);
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             notify.write16(off, QIDX_RX);
@@ -547,7 +544,6 @@ impl VirtioConsolePci {
 
     fn kick(&self, notify_off: u16, idx: u16) {
         let off = (notify_off as u64) * (self.notify_off_multiplier as u64);
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(off, idx);
@@ -836,7 +832,6 @@ impl VirtioConsolePci {
             q.add_buffer(&descs).ok_or(VirtioPciError::QueueTooSmall)?
         };
         let off = (self.tx_notify_off as u64) * (self.notify_off_multiplier as u64);
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(off, QIDX_TX);
@@ -934,7 +929,6 @@ impl VirtioConsolePci {
 
         if written > 0 {
             let off = (self.rx_notify_off as u64) * (self.notify_off_multiplier as u64);
-            compiler_fence(Ordering::SeqCst);
             // SAFETY: identity-mapped notify region.
             unsafe {
                 self.notify.write16(off, QIDX_RX);
@@ -965,8 +959,7 @@ unsafe fn setup_queue(
 
     let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_3)
         .map_err(|_| VirtioPciError::BarMapFailed)?;
-    let layout =
-        VirtqueueLayout::new(qsize, buf.dma_addr().raw()).ok_or(VirtioPciError::QueueTooSmall)?;
+    let layout = VirtqueueLayout::new(qsize, &buf).ok_or(VirtioPciError::QueueTooSmall)?;
 
     // Shared queue-setup helper (#4102): size clamp already done
     // above; programming, NO_VECTOR and enable are the core's.

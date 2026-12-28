@@ -12,7 +12,7 @@
 //! itself with `bus::register_pci_driver` for vendor 0x1AF4, device
 //! 0x1041 (modern virtio-blk).
 
-use core::sync::atomic::{compiler_fence, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -555,16 +555,15 @@ impl VirtioBlkPci {
         // Allocate the queue backing page.
         let q_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_1)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let q_phys = q_buf.dma_addr().raw();
-        let layout = VirtqueueLayout::new(qsize, q_phys).ok_or(VirtioPciError::QueueTooSmall)?;
+        let layout = VirtqueueLayout::new(qsize, &q_buf).ok_or(VirtioPciError::QueueTooSmall)?;
 
         // Program queue addresses. Use the 64-bit split-write helper.
         // SAFETY: identity-mapped MMIO.
         unsafe {
             common.write16(CC_QUEUE_SIZE, qsize);
-            common.write64_split(CC_QUEUE_DESC, layout.desc_table);
-            common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring);
-            common.write64_split(CC_QUEUE_DEVICE, layout.used_ring);
+            common.write64_split(CC_QUEUE_DESC, layout.desc_table().raw());
+            common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring().raw());
+            common.write64_split(CC_QUEUE_DEVICE, layout.used_ring().raw());
         }
         // SAFETY: same.
         let queue_notify_off = unsafe { common.read16(CC_QUEUE_NOTIFY_OFF) };
@@ -599,15 +598,15 @@ impl VirtioBlkPci {
                 Ok(b) => b,
                 Err(_) => break,
             };
-            let Some(lay) = VirtqueueLayout::new(qs, buf.dma_addr().raw()) else {
+            let Some(lay) = VirtqueueLayout::new(qs, &buf) else {
                 break;
             };
             // SAFETY: identity-mapped MMIO, queue idx selected.
             let nof = unsafe {
                 common.write16(CC_QUEUE_SIZE, qs);
-                common.write64_split(CC_QUEUE_DESC, lay.desc_table);
-                common.write64_split(CC_QUEUE_DRIVER, lay.avail_ring);
-                common.write64_split(CC_QUEUE_DEVICE, lay.used_ring);
+                common.write64_split(CC_QUEUE_DESC, lay.desc_table().raw());
+                common.write64_split(CC_QUEUE_DRIVER, lay.avail_ring().raw());
+                common.write64_split(CC_QUEUE_DEVICE, lay.used_ring().raw());
                 let nof = common.read16(CC_QUEUE_NOTIFY_OFF);
                 common.write16(CC_QUEUE_ENABLE, 1);
                 nof
@@ -702,7 +701,6 @@ impl VirtioBlkPci {
                 let before = self.common.read8(CC_CONFIG_GENERATION);
                 let low = self.device_cfg.read32(0);
                 let high = self.device_cfg.read32(4);
-                compiler_fence(Ordering::Acquire);
                 let after = self.common.read8(CC_CONFIG_GENERATION);
                 (before, low, high, after)
             }
@@ -795,7 +793,7 @@ impl VirtioBlkPci {
         unsafe {
             core::ptr::copy_nonoverlapping(data.as_ptr(), payload.cpu_mut_ptr::<u8>(), data.len());
         }
-        compiler_fence(Ordering::Release);
+        crate::queue::virtio_wmb();
         if self.features.read_only {
             return Err(VirtioPciError::DeviceRejectedFeatures);
         }
@@ -888,7 +886,7 @@ impl VirtioBlkPci {
             out.len(),
         )?;
         crate::blk_mq::ok(status)?;
-        compiler_fence(Ordering::Acquire);
+        crate::queue::virtio_rmb();
         // SAFETY: live coherent buffer the device finished writing.
         unsafe {
             core::ptr::copy_nonoverlapping(payload.cpu_ptr::<u8>(), out.as_mut_ptr(), out.len());
@@ -945,7 +943,7 @@ impl VirtioBlkPci {
         crate::blk_mq::ok(status)?;
         // The completion made the device's writes visible; fence so the
         // bulk copy cannot be hoisted above it.
-        compiler_fence(Ordering::Acquire);
+        crate::queue::virtio_rmb();
         // SAFETY: a live coherent buffer of `bytes` bytes, separately
         // allocated so it cannot overlap `out`.
         unsafe {
@@ -987,7 +985,7 @@ pub async fn read_sector_irq_async(sector: u64) -> Result<[u8; 512], VirtioPciEr
     )
     .await?;
     crate::blk_mq::ok(status)?;
-    compiler_fence(Ordering::Acquire);
+    crate::queue::virtio_rmb();
     let mut out = [0u8; 512];
     // SAFETY: a live 512-byte coherent buffer the device finished writing.
     unsafe {
@@ -1009,7 +1007,7 @@ pub async fn write_sector_irq_async(sector: u64, data: [u8; 512]) -> Result<(), 
     unsafe {
         core::ptr::copy_nonoverlapping(data.as_ptr(), payload.cpu_mut_ptr::<u8>(), 512);
     }
-    compiler_fence(Ordering::Release);
+    crate::queue::virtio_wmb();
     let status = crate::blk_mq::submit_async(
         mq,
         crate::blk_mq::BlkOp::Write,

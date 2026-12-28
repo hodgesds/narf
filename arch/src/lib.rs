@@ -15,6 +15,7 @@
 
 extern crate alloc;
 
+pub mod barrier;
 pub mod dr7_codec;
 pub mod irq_entry_plan;
 pub mod irq_stack_model;

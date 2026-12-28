@@ -20,7 +20,7 @@
 
 extern crate alloc;
 
-use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -156,8 +156,8 @@ impl VirtioPmemPci {
         }
         let queue_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_1)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let layout = VirtqueueLayout::new(qsize, queue_buf.dma_addr().raw())
-            .ok_or(VirtioPciError::QueueTooSmall)?;
+        let layout =
+            VirtqueueLayout::new(qsize, &queue_buf).ok_or(VirtioPciError::QueueTooSmall)?;
         // SAFETY: caller-owned; NO_VECTOR polled completion.
         let queue_notify_off = unsafe { setup_queue(&common, 0, &layout, 0xFFFF) }?;
         // SAFETY: caller-owned; queue is set up.
@@ -229,7 +229,6 @@ impl VirtioPmemPci {
             q.add_buffer(&descs)
                 .ok_or(VirtioPciError::AddBufferFailed)?
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: notify region mapped at bring-up.
         unsafe {
             self.notify.write16(

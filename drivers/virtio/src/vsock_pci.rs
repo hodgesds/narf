@@ -11,8 +11,6 @@
 //!
 //! No virtqueue traffic yet — that lands in a follow-up stage.
 
-use core::sync::atomic::{compiler_fence, Ordering};
-
 extern crate alloc;
 use alloc::vec::Vec;
 
@@ -339,7 +337,6 @@ impl VirtioVsockPci {
         }
         // Kick the device: tell it the RX ring has descriptors.
         let off = (rx_notify_off as u64) * (notify_off_multiplier as u64);
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             notify.write16(off, 0);
@@ -424,7 +421,6 @@ impl VirtioVsockPci {
             q.add_buffer(&descs).ok_or(VirtioPciError::QueueTooSmall)?
         };
         let off = (self.tx_notify_off as u64) * (self.notify_off_multiplier as u64);
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(off, 1);
@@ -514,7 +510,6 @@ impl VirtioVsockPci {
         }
         drop(g);
         let off = (self.rx_notify_off as u64) * (self.notify_off_multiplier as u64);
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(off, 0);
@@ -568,14 +563,13 @@ unsafe fn setup_queue(
     let qsize = if qsize == 0 { 4 } else { qsize.min(qsize_max) };
     let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_0)
         .map_err(|_| VirtioPciError::BarMapFailed)?;
-    let layout =
-        VirtqueueLayout::new(qsize, buf.dma_addr().raw()).ok_or(VirtioPciError::QueueTooSmall)?;
+    let layout = VirtqueueLayout::new(qsize, &buf).ok_or(VirtioPciError::QueueTooSmall)?;
     // SAFETY: identity-mapped MMIO.
     unsafe {
         common.write16(CC_QUEUE_SIZE, qsize);
-        common.write64_split(CC_QUEUE_DESC, layout.desc_table);
-        common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring);
-        common.write64_split(CC_QUEUE_DEVICE, layout.used_ring);
+        common.write64_split(CC_QUEUE_DESC, layout.desc_table().raw());
+        common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring().raw());
+        common.write64_split(CC_QUEUE_DEVICE, layout.used_ring().raw());
     }
     // SAFETY: same.
     let notify_off = unsafe { common.read16(CC_QUEUE_NOTIFY_OFF) };

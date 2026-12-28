@@ -11,7 +11,7 @@
 
 extern crate alloc;
 
-use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+use core::sync::atomic::AtomicBool;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -171,8 +171,8 @@ impl VirtioMemPci {
         }
         let queue_dma = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::MEMORY_MGR)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let layout = VirtqueueLayout::new(qsize.max(2), queue_dma.dma_addr().raw())
-            .ok_or(VirtioPciError::QueueTooSmall)?;
+        let layout =
+            VirtqueueLayout::new(qsize.max(2), &queue_dma).ok_or(VirtioPciError::QueueTooSmall)?;
         // VIRTIO_MSI_NO_VECTOR: polled completion, as before.
         // SAFETY: caller-owned device; layout is coherent DMA.
         let queue_notify_off = unsafe { setup_queue(&common, 0, &layout, 0xFFFF) }?;
@@ -242,7 +242,6 @@ impl VirtioMemPci {
                 node_id: unsafe { device.read16(CFG_NODE_ID) },
                 requested_size: Self::read64(device, CFG_REQUESTED_SIZE),
             };
-            compiler_fence(Ordering::Acquire);
             // SAFETY: fixed generation byte.
             if before == unsafe { common.read8(CC_CONFIG_GENERATION) } {
                 return Ok(config);
@@ -305,7 +304,6 @@ impl VirtioMemPci {
                 .add_buffer(&descriptors)
                 .ok_or(VirtioPciError::AddBufferFailed)?
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: notify window and queue offset came from the device caps.
         unsafe {
             self.notify.write16(
@@ -347,7 +345,7 @@ impl VirtioMemPci {
         if !done {
             return Err(VirtioPciError::CompletionTimeout.into());
         }
-        compiler_fence(Ordering::Acquire);
+        crate::queue::virtio_rmb();
         // SAFETY: device completed the writable response descriptor.
         let response = unsafe { core::ptr::read_volatile(ptr.add(64).cast::<u16>()) };
         if u16::from_le(response) != RESP_ACK {

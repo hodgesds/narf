@@ -26,7 +26,7 @@
 //! PCM submissions use owned coherent DMA with exclusive leases and
 //! bounded device waits.
 
-use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -581,14 +581,13 @@ impl VirtioSoundPci {
             .min(qmax);
             let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
-            let layout = VirtqueueLayout::new(qsize, buf.dma_addr().raw())
-                .ok_or(VirtioPciError::QueueTooSmall)?;
+            let layout = VirtqueueLayout::new(qsize, &buf).ok_or(VirtioPciError::QueueTooSmall)?;
             // SAFETY: same.
             unsafe {
                 common.write16(CC_QUEUE_SIZE, qsize);
-                common.write64_split(CC_QUEUE_DESC, layout.desc_table);
-                common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring);
-                common.write64_split(CC_QUEUE_DEVICE, layout.used_ring);
+                common.write64_split(CC_QUEUE_DESC, layout.desc_table().raw());
+                common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring().raw());
+                common.write64_split(CC_QUEUE_DEVICE, layout.used_ring().raw());
                 common.write16(crate::pci::CC_QUEUE_MSIX_VECTOR, 0xFFFF);
                 common.write16(CC_QUEUE_ENABLE, 1);
             }
@@ -662,7 +661,6 @@ impl VirtioSoundPci {
                 *head_slot = Some(head);
             }
         }
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             notify.write16(notify_off_multiplier as u64 * queue_notify_off[1] as u64, 1);
@@ -757,7 +755,6 @@ impl VirtioSoundPci {
             let q = g.as_mut().ok_or(VirtioPciError::NoQueues)?;
             q.add_buffer(&descs).ok_or(VirtioPciError::QueueTooSmall)?
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(
@@ -1047,7 +1044,6 @@ impl VirtioSoundPci {
             let q = g.as_mut().ok_or(VirtioPciError::NoQueues)?;
             q.add_buffer(&descs).ok_or(VirtioPciError::QueueTooSmall)?
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(
@@ -1175,7 +1171,6 @@ impl VirtioSoundPci {
             }
         }
         if reposted {
-            compiler_fence(Ordering::SeqCst);
             self.kick_event();
         }
     }
@@ -1339,7 +1334,6 @@ impl VirtioSoundPci {
             let q = g.as_mut().ok_or(VirtioPciError::NoQueues)?;
             q.add_buffer(&descs).ok_or(VirtioPciError::QueueTooSmall)?
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(

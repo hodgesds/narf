@@ -39,6 +39,14 @@ Sound control/status/event slots, 9P and virtiofs request/reply pools, vsock
 payloads and virtio-IOMMU command tails use their owning buffer's CPU view
 for loads/stores. Descriptor addresses remain IOVAs; a field historically
 named `*_phys` is not evidence that it can be used as a CPU pointer.
+A split ring is described by `queue::VirtqueueLayout`, which only
+`VirtqueueLayout::new(capacity, &DmaBuffer)` builds: `desc_table()`,
+`avail_ring()` and `used_ring()` return a `DmaAddr` for the queue registers,
+and the CPU side is reached only through the buffer's own CPU mapping. No
+constructor accepts an address, so a ring cannot be written through its IOVA.
+Ring entries, indices and payload are ordered with `queue::virtio_{wmb,rmb,mb}`
+(`arch::barrier`), which are instructions on aarch64; the transports' notify
+write orders itself after every earlier store.
 `snd_pci::play_buffer_pages(params, Arc<PageList>, offset, len)` maps retained
 PCM backing into the selected audio requester and holds the mapped view until
 completion or confirmed reset. It accepts one contiguous device segment; a

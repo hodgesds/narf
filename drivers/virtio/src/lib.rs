@@ -215,7 +215,7 @@ fn spawn_input_pump_task() {
 }
 
 use alloc::boxed::Box;
-use core::sync::atomic::{compiler_fence, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_bus::{BusDevice, BusKind};
 use narf_drivers::{Driver, DriverEnv, DriverFuture};
@@ -359,29 +359,24 @@ impl VirtioMmioDevice {
         self.regs
     }
 
+    /// Read a transport register, ordered before every later load (the
+    /// used index after `InterruptStatus`, Linux `readl`).
     #[inline]
     pub fn read_u32(&self, offset: u64) -> u32 {
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: `self.regs` was validated by `probe_raw` to be a live mapped
         // virtio-mmio window; callers pass a 4-byte-aligned register `offset`
-        // within that window, so this volatile read targets valid MMIO.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        let val = unsafe { core::ptr::read_volatile((self.regs + offset) as *const u32) };
-        compiler_fence(Ordering::SeqCst);
-        val
+        // within that window, so this read targets valid MMIO.
+        unsafe { narf_arch::mmio::read32(self.regs + offset) }
     }
 
+    /// Write a transport register, ordered after every earlier store (the
+    /// ring entries before `QueueNotify`, Linux `writel`).
     #[inline]
     pub fn write_u32(&self, offset: u64, val: u32) {
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: `self.regs` was validated by `probe_raw` to be a live mapped
         // virtio-mmio window; callers pass a 4-byte-aligned register `offset`
-        // within that window, so this volatile write targets valid MMIO.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        unsafe {
-            core::ptr::write_volatile((self.regs + offset) as *mut u32, val);
-        }
-        compiler_fence(Ordering::SeqCst);
+        // within that window, so this write targets valid MMIO.
+        unsafe { narf_arch::mmio::write32(self.regs + offset, val) }
     }
 
     /// The full 64-bit device-feature bitmap (VirtIO 1.2 §4.2.2):
@@ -487,19 +482,25 @@ impl VirtioMmioDevice {
     pub fn setup_queue(&self, idx: u32, layout: &crate::queue::VirtqueueLayout) -> bool {
         self.write_u32(Self::REG_QUEUE_SEL, idx);
         let max = self.read_u32(Self::REG_QUEUE_NUM_MAX);
-        if max == 0 || u32::from(layout.capacity) > max {
+        if max == 0 || u32::from(layout.capacity()) > max {
             return false;
         }
-        self.write_u32(Self::REG_QUEUE_NUM, u32::from(layout.capacity));
-        self.write_u32(Self::REG_QUEUE_DESC_LOW, layout.desc_table as u32);
-        self.write_u32(Self::REG_QUEUE_DESC_HIGH, (layout.desc_table >> 32) as u32);
-        self.write_u32(Self::REG_QUEUE_DRIVER_LOW, layout.avail_ring as u32);
+        self.write_u32(Self::REG_QUEUE_NUM, u32::from(layout.capacity()));
+        self.write_u32(Self::REG_QUEUE_DESC_LOW, layout.desc_table().raw() as u32);
+        self.write_u32(
+            Self::REG_QUEUE_DESC_HIGH,
+            (layout.desc_table().raw() >> 32) as u32,
+        );
+        self.write_u32(Self::REG_QUEUE_DRIVER_LOW, layout.avail_ring().raw() as u32);
         self.write_u32(
             Self::REG_QUEUE_DRIVER_HIGH,
-            (layout.avail_ring >> 32) as u32,
+            (layout.avail_ring().raw() >> 32) as u32,
         );
-        self.write_u32(Self::REG_QUEUE_DEVICE_LOW, layout.used_ring as u32);
-        self.write_u32(Self::REG_QUEUE_DEVICE_HIGH, (layout.used_ring >> 32) as u32);
+        self.write_u32(Self::REG_QUEUE_DEVICE_LOW, layout.used_ring().raw() as u32);
+        self.write_u32(
+            Self::REG_QUEUE_DEVICE_HIGH,
+            (layout.used_ring().raw() >> 32) as u32,
+        );
         self.write_u32(Self::REG_QUEUE_READY, 1);
         true
     }
@@ -550,9 +551,10 @@ impl VirtioMmioDevice {
     }
 
     /// Program legacy queue `idx`: QueueSel, QueueNumMax check,
-    /// QueueNum, QueueAlign, QueuePFN from the queue memory address
-    /// (`addr` must satisfy [`crate::mmio_legacy::queue_pfn`]).
-    pub fn setup_queue_legacy(&self, idx: u32, num: u32, addr: u64) -> bool {
+    /// QueueNum, QueueAlign, QueuePFN from the device address of `ring`,
+    /// which must hold the whole legacy layout and satisfy
+    /// [`crate::mmio_legacy::queue_pfn`].
+    pub fn setup_queue_legacy(&self, idx: u32, num: u32, ring: &narf_io::DmaBuffer) -> bool {
         if !self.is_legacy() {
             return false;
         }
@@ -563,7 +565,12 @@ impl VirtioMmioDevice {
         }
         let align = self.read_u32(crate::mmio_legacy::REG_QUEUE_ALIGN as u64);
         let align = if align == 0 { 4096 } else { align };
-        let Some(q) = crate::mmio_legacy::queue_pfn(addr, 4096, align) else {
+        if crate::mmio_legacy::ring_layout(num, align)
+            .is_none_or(|layout| layout.total_bytes > ring.len())
+        {
+            return false;
+        }
+        let Some(q) = crate::mmio_legacy::queue_pfn(ring.dma_addr().raw(), 4096, align) else {
             return false;
         };
         self.write_u32(Self::REG_QUEUE_NUM, num);
@@ -898,24 +905,31 @@ pub fn mmio_class_queues(device_id: u32) -> u32 {
 
 /// Set up the class queues on a bound mmio device (modern layout
 /// or legacy PFN form) and notify each once so the device sees
-/// the rings. `ring_addrs` supplies one DMA address per queue.
+/// the rings. `rings` supplies one zeroed buffer per queue, allocated for
+/// this device; the caller keeps them until the device is reset.
+///
+/// A queue takes as many entries as its buffer holds, up to 256, and
+/// never more than `QueueNumMax`.
 pub fn mmio_setup_class_queues(
     dev: &VirtioMmioDevice,
-    ring_addrs: &[u64],
+    rings: &[narf_io::DmaBuffer],
 ) -> Result<u32, ProbeError> {
     let queues = mmio_class_queues(dev.device_id());
-    if (ring_addrs.len() as u32) < queues {
+    if (rings.len() as u32) < queues {
         return Err(ProbeError::UnsupportedVersion);
     }
-    for idx in 0..queues {
-        let ok = if dev.is_legacy() {
-            dev.setup_queue_legacy(idx, 256, ring_addrs[idx as usize])
-        } else {
-            match crate::queue::VirtqueueLayout::new(256, ring_addrs[idx as usize]) {
-                Some(layout) => dev.setup_queue(idx, &layout),
-                None => false,
+    for (idx, ring) in (0..queues).zip(rings) {
+        dev.write_u32(VirtioMmioDevice::REG_QUEUE_SEL, idx);
+        let max = dev.read_u32(VirtioMmioDevice::REG_QUEUE_NUM_MAX).min(256);
+        let sizes = (0..=8u32).rev().map(|shift| 1u32 << shift);
+        let ok = sizes.filter(|num| *num <= max).any(|num| {
+            if dev.is_legacy() {
+                dev.setup_queue_legacy(idx, num, ring)
+            } else {
+                crate::queue::VirtqueueLayout::new(num as u16, ring)
+                    .is_some_and(|layout| dev.setup_queue(idx, &layout))
             }
-        };
+        });
         if !ok {
             return Err(ProbeError::UnsupportedVersion);
         }

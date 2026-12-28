@@ -30,7 +30,7 @@
 //! parallel callers don't serialise on a single virtqueue lock,
 //! and each RX pair gets its own forwarder.
 
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Latency policy for TX notification. EVENT_IDX suppression (default) lets the
 /// device (QEMU/SLIRP) tell us when to skip a notify VM-exit — great for
@@ -1568,14 +1568,13 @@ impl VirtioNetPci {
             let qsize = if qsize == 0 { 4 } else { qsize.min(qmax) };
             let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
-            let phys = buf.dma_addr().raw();
-            let layout = VirtqueueLayout::new(qsize, phys).ok_or(VirtioPciError::QueueTooSmall)?;
+            let layout = VirtqueueLayout::new(qsize, &buf).ok_or(VirtioPciError::QueueTooSmall)?;
             // SAFETY: same.
             unsafe {
                 common.write16(CC_QUEUE_SIZE, qsize);
-                common.write64_split(CC_QUEUE_DESC, layout.desc_table);
-                common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring);
-                common.write64_split(CC_QUEUE_DEVICE, layout.used_ring);
+                common.write64_split(CC_QUEUE_DESC, layout.desc_table().raw());
+                common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring().raw());
+                common.write64_split(CC_QUEUE_DEVICE, layout.used_ring().raw());
             }
             // SAFETY: same.
             let nof = unsafe { common.read16(CC_QUEUE_NOTIFY_OFF) };
@@ -1720,7 +1719,6 @@ impl VirtioNetPci {
 
             // Kick the device about the freshly-posted RX buffers.
             let rx_off = (rx_notify_off as u64) * (notify_off_multiplier as u64);
-            compiler_fence(Ordering::SeqCst);
             // SAFETY: identity-mapped notify region.
             unsafe {
                 notify.write16(rx_off, rx_qidx);
@@ -2412,7 +2410,6 @@ impl VirtioNetPci {
 
         if needs_kick {
             let off = (pair.tx_notify_off as u64) * (self.notify_off_multiplier as u64);
-            compiler_fence(Ordering::SeqCst);
             // SAFETY: identity-mapped. Fire-and-forget: kick the device
             // and return — completion is reclaimed lazily on the next TX.
             unsafe {
@@ -2891,7 +2888,6 @@ impl VirtioNetPci {
             g.q.add_buffer(&descs)
                 .ok_or(VirtioPciError::QueueTooSmall)?;
         let notify_off = (g.notify_off as u64) * (self.notify_off_multiplier as u64);
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region. Notify the runtime
         // controlq index — it shifts based on `num_pairs` when F_MQ
         // is negotiated (§5.1.2).
@@ -3518,7 +3514,6 @@ impl VirtioNetPci {
             };
             if needs_kick {
                 let off = (pair.rx_notify_off as u64) * (self.notify_off_multiplier as u64);
-                compiler_fence(Ordering::SeqCst);
                 // SAFETY: identity-mapped notify region.
                 unsafe {
                     self.notify.write16(off, pair.rx_qidx);
@@ -5031,7 +5026,6 @@ impl VirtioNetPci {
             .is_some_and(|q| q.needs_kick());
         if needs_kick {
             let off = (pair.tx_notify_off as u64) * (self.notify_off_multiplier as u64);
-            compiler_fence(Ordering::SeqCst);
             // SAFETY: identity-mapped notify region, as the TX path's kick.
             unsafe {
                 self.notify.write16(off, pair.tx_qidx);
@@ -5438,8 +5432,7 @@ mod tx_tests {
                     .map_err(|_| "RX ring page")?;
                 let tx = narf_io::alloc_coherent(4096, DomainId::DRIVER_0)
                     .map_err(|_| "TX ring page")?;
-                let layout =
-                    VirtqueueLayout::new(QSIZE, tx.phys_addr().raw()).ok_or("TX layout")?;
+                let layout = VirtqueueLayout::new(QSIZE, &tx).ok_or("TX layout")?;
                 // SAFETY: tx owns a coherent page containing this entire layout.
                 let mut queue = unsafe { Virtqueue::new(layout) };
                 queue.set_event_idx(true);
@@ -5590,9 +5583,9 @@ mod tx_tests {
 
         fn complete_expected(&self, pair: usize, expected: [u8; 2]) -> Result<(), &'static str> {
             let layout = self.layouts[pair];
-            let avail = narf_memory::PhysAddr::new(layout.avail_ring).kernel_ptr::<u16>();
-            let used = narf_memory::PhysAddr::new(layout.used_ring).kernel_mut_ptr::<u16>();
-            let descs = narf_memory::PhysAddr::new(layout.desc_table).kernel_ptr::<VirtqDesc>();
+            let avail = layout.avail_ptr();
+            let used = layout.used_ptr();
+            let descs = layout.desc_ptr();
             let buffers = self.dev.pairs[pair].tx_buffers.lock();
             // SAFETY: the fixture exclusively owns these aligned ring pages;
             // every index is masked to QSIZE, and no real device accesses them.
@@ -6147,7 +6140,7 @@ mod tx_tests {
             // 0, 1538 bytes) and append used entry 1 (continuation,
             // 50 bytes), then bump idx to 2. Element 1 sits 8 bytes
             // past element 0, i.e. 6 u16s past the ring base.
-            let used = narf_memory::PhysAddr::new(fixture.rx_used).kernel_mut_ptr::<u16>();
+            let used = fixture.rx_layout.used_ptr();
             // SAFETY: the fixture exclusively owns this aligned ring page.
             unsafe {
                 core::ptr::write_volatile(
@@ -6551,7 +6544,7 @@ mod tx_tests {
         _registers: DmaBuffer,
         /// Base of the RX used ring, so a merged-take smoke can fake
         /// a second device completion without rebuilding the fixture.
-        rx_used: u64,
+        rx_layout: VirtqueueLayout,
     }
 
     impl RxFixture {
@@ -6575,8 +6568,7 @@ mod tx_tests {
                 narf_io::alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "RX ring page")?;
             let tx_page =
                 narf_io::alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "TX ring page")?;
-            let layout =
-                VirtqueueLayout::new(QSIZE, rx_page.phys_addr().raw()).ok_or("RX layout")?;
+            let layout = VirtqueueLayout::new(QSIZE, &rx_page).ok_or("RX layout")?;
             // SAFETY: rx_page owns a coherent page containing this entire layout.
             let mut rx_queue = unsafe { Virtqueue::new(layout) };
             let rx_pool = DmaPool::new(4096, DomainId::DRIVER_0, RX_POOL_CAP);
@@ -6616,7 +6608,7 @@ mod tx_tests {
             let mut rx_buffers: Vec<Option<DmaBuffer>> = (0..QSIZE).map(|_| None).collect();
             rx_buffers[head as usize] = Some(frame_buf);
             // Fake device completion: one used entry, then bump idx.
-            let used = narf_memory::PhysAddr::new(layout.used_ring).kernel_mut_ptr::<u16>();
+            let used = layout.used_ptr();
             // SAFETY: the fixture exclusively owns this aligned ring page.
             unsafe {
                 core::ptr::write_volatile(
@@ -6698,7 +6690,7 @@ mod tx_tests {
             Ok(Self {
                 dev,
                 _registers: registers,
-                rx_used: layout.used_ring,
+                rx_layout: layout,
             })
         }
     }
@@ -6923,10 +6915,10 @@ mod tx_tests {
             from: u16,
             seg: &[(u32, Option<u16>)],
         ) -> Result<(), &'static str> {
-            let layout = VirtqueueLayout::new(QSIZE, f.dev.pairs[0]._rx_q_buf.phys_addr().raw())
-                .ok_or("RX layout")?;
-            let avail = narf_memory::PhysAddr::new(layout.avail_ring).kernel_ptr::<u16>();
-            let used = narf_memory::PhysAddr::new(f.rx_used).kernel_mut_ptr::<u16>();
+            let layout =
+                VirtqueueLayout::new(QSIZE, &f.dev.pairs[0]._rx_q_buf).ok_or("RX layout")?;
+            let avail = layout.avail_ptr();
+            let used = layout.used_ptr();
             for (i, &(len, nb)) in seg.iter().enumerate() {
                 let slot = usize::from(from.wrapping_add(i as u16) % QSIZE);
                 // SAFETY: the fixture exclusively owns this aligned ring
@@ -7924,8 +7916,8 @@ mod tx_tests {
             }
             let pair = fx.dev.xdp_sq();
             let layout = fx.layouts[pair];
-            let avail = narf_memory::PhysAddr::new(layout.avail_ring).kernel_ptr::<u16>();
-            let descs = narf_memory::PhysAddr::new(layout.desc_table).kernel_ptr::<VirtqDesc>();
+            let avail = layout.avail_ptr();
+            let descs = layout.desc_ptr();
             // SAFETY: the fixture exclusively owns this aligned ring page.
             let before = unsafe { core::ptr::read_volatile(avail.add(1)) };
             if fx.dev.xdp_xmit(&[frame, frame], XDP_XMIT_FLUSH) != Ok(2) {
@@ -7994,8 +7986,8 @@ mod tx_tests {
             // device-visible layout: [20-byte zero header | frame].
             let check = |pair: usize, before: u16, n: u16| -> Result<(), &'static str> {
                 let layout = fx.layouts[pair];
-                let avail = narf_memory::PhysAddr::new(layout.avail_ring).kernel_ptr::<u16>();
-                let descs = narf_memory::PhysAddr::new(layout.desc_table).kernel_ptr::<VirtqDesc>();
+                let avail = layout.avail_ptr();
+                let descs = layout.desc_ptr();
                 let buffers = fx.dev.pairs[pair].tx_buffers.lock();
                 for i in 0..n {
                     let slot = usize::from(before.wrapping_add(i) % QSIZE);
@@ -8023,7 +8015,7 @@ mod tx_tests {
             };
             let avail_idx = |pair: usize| {
                 let layout = fx.layouts[pair];
-                let avail = narf_memory::PhysAddr::new(layout.avail_ring).kernel_ptr::<u16>();
+                let avail = layout.avail_ptr();
                 // SAFETY: the fixture exclusively owns this aligned ring page.
                 unsafe { core::ptr::read_volatile(avail.add(1)) }
             };

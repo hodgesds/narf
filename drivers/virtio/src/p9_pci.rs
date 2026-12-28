@@ -16,8 +16,6 @@
 
 extern crate alloc;
 
-use core::sync::atomic::{compiler_fence, Ordering};
-
 use alloc::vec::Vec;
 
 use narf_bus::{BusDevice, BusDeviceCap};
@@ -247,7 +245,6 @@ impl VirtioP9Pci {
             q.add_buffer(&descs).ok_or(VirtioPciError::QueueTooSmall)?
         };
         let off = (self.request_notify_off as u64) * (self.notify_off_multiplier as u64);
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(off, 0);
@@ -414,8 +411,7 @@ unsafe fn setup_queue(
     let qsize = if qsize == 0 { 4 } else { qsize.min(qsize_max) };
     let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_1)
         .map_err(|_| VirtioPciError::BarMapFailed)?;
-    let layout =
-        VirtqueueLayout::new(qsize, buf.dma_addr().raw()).ok_or(VirtioPciError::QueueTooSmall)?;
+    let layout = VirtqueueLayout::new(qsize, &buf).ok_or(VirtioPciError::QueueTooSmall)?;
     // Shared queue-setup helper (#4102): size clamp already done
     // above; programming, NO_VECTOR and enable are the core's.
     // SAFETY: identity-mapped MMIO; layout over buf.

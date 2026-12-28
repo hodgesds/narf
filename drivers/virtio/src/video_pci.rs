@@ -24,7 +24,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -175,8 +175,8 @@ impl VirtioVideoPci {
         let cq_size = queue_depth(&common, COMMANDQ, 16)?;
         let commandq_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_2)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let cq_layout = VirtqueueLayout::new(cq_size, commandq_buf.dma_addr().raw())
-            .ok_or(VirtioPciError::QueueTooSmall)?;
+        let cq_layout =
+            VirtqueueLayout::new(cq_size, &commandq_buf).ok_or(VirtioPciError::QueueTooSmall)?;
         // SAFETY: caller-owned; NO_VECTOR polled completion.
         let commandq_notify_off = unsafe { setup_queue(&common, COMMANDQ, &cq_layout, 0xFFFF) }?;
         // Eventq is set up so the device sees both queues; no
@@ -184,8 +184,8 @@ impl VirtioVideoPci {
         let eq_size = queue_depth(&common, EVENTQ, 16)?;
         let eventq_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_2)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let eq_layout = VirtqueueLayout::new(eq_size, eventq_buf.dma_addr().raw())
-            .ok_or(VirtioPciError::QueueTooSmall)?;
+        let eq_layout =
+            VirtqueueLayout::new(eq_size, &eventq_buf).ok_or(VirtioPciError::QueueTooSmall)?;
         // SAFETY: caller-owned; NO_VECTOR.
         let _eventq_notify_off = unsafe { setup_queue(&common, EVENTQ, &eq_layout, 0xFFFF) }?;
         // SAFETY: caller-owned; queues are set up.
@@ -254,7 +254,6 @@ impl VirtioVideoPci {
             q.add_buffer(&descs)
                 .ok_or(VirtioPciError::AddBufferFailed)?
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: notify region mapped at bring-up.
         unsafe {
             self.notify.write16(

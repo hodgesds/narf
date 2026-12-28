@@ -29,7 +29,7 @@
 //! available. The small 2D setup path can retain its straightforward polled
 //! round trips without making a compositor's rendering thread busy-spin.
 
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -1127,7 +1127,6 @@ impl VirtioGpuPci {
             slot.data = data;
             slot.in_flight = true;
         }
-        compiler_fence(Ordering::SeqCst);
         if kick {
             let off = (self.ctrl_q_notify_off as u64) * (self.notify_off_multiplier as u64);
             // SAFETY: identity-mapped notify region.
@@ -1604,7 +1603,6 @@ impl VirtioGpuPci {
                 .ok_or(VirtioPciError::AddBufferFailed)?
         };
         let off = (self.ctrl_q_notify_off as u64) * (self.notify_off_multiplier as u64);
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(off, 0);
@@ -1948,8 +1946,7 @@ unsafe fn setup_queue(
     }
     let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_2)
         .map_err(|_| VirtioPciError::BarMapFailed)?;
-    let layout =
-        VirtqueueLayout::new(qsize, buf.dma_addr().raw()).ok_or(VirtioPciError::QueueTooSmall)?;
+    let layout = VirtqueueLayout::new(qsize, &buf).ok_or(VirtioPciError::QueueTooSmall)?;
     // Shared queue-setup helper (#4102): size clamp already done
     // above; programming, NO_VECTOR and enable are the core's.
     // SAFETY: identity-mapped MMIO; layout over buf.
