@@ -8545,6 +8545,19 @@ fn handle_in_syn_sent(
         // Simultaneous open: bare SYN → SYN-RECEIVED.
         if hdr.flags & FLAG_SYN != 0 {
             let mut t = arc.lock();
+            // The peer's clock was further on in the connection that this one
+            // replaces ([`tw::take_over`]).
+            let known = OptionsState {
+                timestamps_active: true,
+                ..t.opts
+            };
+            let now = narf_scheduler::narf_time::now_cycles();
+            if parsed
+                .timestamps
+                .is_some_and(|(tsval, _)| known.paws_reject(tsval, now, 0))
+            {
+                return;
+            }
             t.irs = hdr.sequence;
             t.rcv_nxt = hdr.sequence.wrapping_add(1);
             // The handshake advertises the first window at this rcv_nxt.

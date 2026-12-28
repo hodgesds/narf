@@ -412,7 +412,8 @@ kernel_test_in!("net/tcp/robust", smoke_last_ack_keeps_what_is_unread);
 /// `tcp_twsk_unique`: a connect gets the ends of a connection in TIME-WAIT if the two can
 /// be told apart by timestamps. For a port that was bound that is enough; a port that the
 /// kernel picks goes by `net.ipv4.tcp_tw_reuse` and `tcp_tw_reuse_delay`. The new
-/// connection numbers from past the old one, and echoes its timestamp.
+/// connection numbers from past the old one, echoes its timestamp, and takes no SYN with
+/// an older one.
 fn smoke_connect_reuses_time_wait() -> TestResult {
     const PORT: u16 = 41_341;
     const IN_USE: Result<u32, i32> = Err(errno::EADDRNOTAVAIL as i32);
@@ -448,6 +449,18 @@ fn smoke_connect_reuses_time_wait() -> TestResult {
         check(
             syn == Some((FLAG_SYN, ISS + 65_537, Some(5_000))),
             "the new connection does not begin where the old one ended",
+        )?;
+        let new = new.map_err(|_| "setup: no connection")?;
+        let cross = |tsval| {
+            inject(Seg {
+                options: ts_option(tsval, 0),
+                ..syn(LOCAL, PORT, peer, 80, 9_000)
+            });
+            __with_tcb(new, |t| t.state)
+        };
+        check(
+            cross(4_999) == Some(TcpState::SynSent) && cross(5_000) == Some(TcpState::SynReceived),
+            "a SYN from before the old connection's end opened the new one",
         )?;
 
         let waited = |port, ms| {
