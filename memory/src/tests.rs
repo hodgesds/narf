@@ -1806,6 +1806,85 @@ fn smoke_aarch64_paging_scatter_and_range_unmap() -> TestResult {
 #[cfg(all(target_arch = "aarch64", feature = "kernel-test"))]
 kernel_test_in!("memory", smoke_aarch64_paging_scatter_and_range_unmap);
 
+/// Whoever installs or changes a leaf: in the low half it is nG, so that it belongs
+/// to the ASID it was walked under, and in the kernel half it is global.
+#[cfg(all(target_arch = "aarch64", feature = "kernel-test"))]
+fn smoke_aarch64_user_leaves_are_not_global() -> TestResult {
+    use crate::aarch64::paging::{
+        free_user_ttbr0_tree, leaf_flags_at, map_1gb, map_2mb, map_4kb, map_4kb_scatter_range,
+        new_user_ttbr0, protect_4kb, read_ttbr1_el1, rewrite_4kb_scatter_range, PtFlags,
+    };
+    use crate::{PhysAddr, VirtAddr};
+
+    static KERNEL_WORD: u64 = 0;
+    // SAFETY: the MMU is on.
+    let Ok(root) = (unsafe { new_user_ttbr0() }) else {
+        return TestResult::Skip("no memory for a page table");
+    };
+    let Ok(code) = crate::alloc_frame() else {
+        // SAFETY: no CPU has ever installed this root.
+        unsafe { free_user_ttbr0_tree(root) };
+        return TestResult::Skip("no memory for a page");
+    };
+    let data = PtFlags::AP_RW_EL0 | PtFlags::UXN | PtFlags::PXN;
+    let read_only = PtFlags::AP_RO_EL0 | PtFlags::UXN | PtFlags::PXN;
+    let not_global = |flags: Option<(PtFlags, u64)>| {
+        flags.map(|(f, _)| f.bits() & PtFlags::NOT_GLOBAL.bits() != 0)
+    };
+    let run = || -> Result<(), &'static str> {
+        const PAGE: u64 = 0x5000_0000;
+        const RANGE: u64 = 0x5010_0000;
+        const BLOCK_2M: u64 = 0x6000_0000;
+        const BLOCK_1G: u64 = 0x1_0000_0000;
+        let backing = [PhysAddr::new(0x1236_0000), PhysAddr::new(0x1236_1000)];
+        // SAFETY: this test owns the root, and no CPU installs it. Nobody reads
+        // through the leaves, and the one executable page is a frame of its own.
+        unsafe {
+            map_4kb(
+                root,
+                VirtAddr::new(PAGE),
+                code.start_address(),
+                PtFlags::AP_RO_EL0 | PtFlags::PXN,
+            )
+            .map_err(|_| "map_4kb failed")?;
+            map_4kb_scatter_range(root, VirtAddr::new(RANGE), &backing, |_, _| data)
+                .map_err(|_| "map_4kb_scatter_range failed")?;
+            map_2mb(root, VirtAddr::new(BLOCK_2M), PhysAddr::new(0), data)
+                .map_err(|_| "map_2mb failed")?;
+            map_1gb(root, VirtAddr::new(BLOCK_1G), PhysAddr::new(0), data)
+                .map_err(|_| "map_1gb failed")?;
+            for va in [PAGE, RANGE, RANGE + 0x1000, BLOCK_2M, BLOCK_1G] {
+                if not_global(leaf_flags_at(root, VirtAddr::new(va))) != Some(true) {
+                    return Err("a new user leaf is global");
+                }
+            }
+            protect_4kb(root, VirtAddr::new(PAGE), read_only).map_err(|_| "protect_4kb failed")?;
+            rewrite_4kb_scatter_range(root, VirtAddr::new(RANGE), &backing, |_, _| read_only)
+                .map_err(|_| "rewrite_4kb_scatter_range failed")?;
+            for va in [PAGE, RANGE, RANGE + 0x1000] {
+                if not_global(leaf_flags_at(root, VirtAddr::new(va))) != Some(true) {
+                    return Err("a changed user leaf is global");
+                }
+            }
+            let kernel = VirtAddr::new(core::ptr::addr_of!(KERNEL_WORD) as u64);
+            if not_global(leaf_flags_at(read_ttbr1_el1(), kernel)) != Some(false) {
+                return Err("a kernel leaf is not global");
+            }
+        }
+        Ok(())
+    };
+    let result = run();
+    // SAFETY: no CPU has ever installed this root.
+    unsafe { free_user_ttbr0_tree(root) };
+    crate::free_frame(code);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+#[cfg(all(target_arch = "aarch64", feature = "kernel-test"))]
+kernel_test_in!("memory", smoke_aarch64_user_leaves_are_not_global);
+
 /// Freeing an empty page table retires what CPUs cached of the walk to it. The
 /// invalidation of the leaves alone is a last-level one and does not.
 #[cfg(all(target_arch = "aarch64", feature = "kernel-test"))]
