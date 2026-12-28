@@ -928,6 +928,43 @@ fn smoke_abi_fsx2_name_to_handle_at_efault_neg() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx2_name_to_handle_at_efault_neg);
 
+// ── name_to_handle_at: EFAULT without a place for the mount id ────────
+//
+// `do_sys_name_to_handle` writes the mount id with put_user and has no case for a
+// null pointer, so that is -EFAULT like every pointer that does not lead to memory,
+// and the handle is not written then. It comes before the -EOVERFLOW of a handle
+// that does not fit.
+
+fn smoke_abi_fsx2_name_to_handle_at_mount_id_efault_neg() -> TestResult {
+    with_memfs("/abi", "abi", &[("f", b"hi")], || {
+        let path = b"/abi/f\0";
+        for mount_id in [0, 0x0001_0000_0000_0000] {
+            for room in [2u32, 128] {
+                let mut handle = [0u8; 8 + 128];
+                handle[0..4].copy_from_slice(&room.to_ne_bytes());
+                let before = handle;
+                let args = a3(
+                    0,
+                    path.as_ptr() as u64,
+                    handle.as_mut_ptr() as u64,
+                    mount_id,
+                );
+                if call(Syscall::NameToHandleAt.raw(), args) != Some(EFAULT) {
+                    return Err("want -EFAULT when the mount id cannot be written");
+                }
+                if handle != before {
+                    return Err("name_to_handle_at wrote a handle after the mount id faulted");
+                }
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fsx2_name_to_handle_at_mount_id_efault_neg
+);
+
 // ── open_by_handle_at: EINVAL on zero handle_bytes (right type) ───────
 //
 // htype is one that name_to_handle_at gives, but handle_bytes == 0 → -EINVAL. The
@@ -940,7 +977,13 @@ fn smoke_abi_fsx2_open_by_handle_at_einval_neg() -> TestResult {
         let path = b"/abi/f\0";
         let mut hbuf = [0u8; 64];
         hbuf[0..4].copy_from_slice(&56u32.to_ne_bytes());
-        let nargs = a3(0, path.as_ptr() as u64, hbuf.as_mut_ptr() as u64, 0);
+        let mut mount_id = 0i32;
+        let nargs = a3(
+            0,
+            path.as_ptr() as u64,
+            hbuf.as_mut_ptr() as u64,
+            &mut mount_id as *mut i32 as u64,
+        );
         if call(Syscall::NameToHandleAt.raw(), nargs) != Some(0) {
             return Err("name_to_handle_at setup failed");
         }

@@ -78,41 +78,15 @@ pub(crate) fn sys_name_to_handle_at(ctx: &mut dyn TrapContext) {
             })
             .flatten();
             if let Some(held) = held {
-                use super::handler_nsfs::{encode_handle, FILEID_NSFS, NSFS_FILE_HANDLE_SIZE};
-                let mut cap = [0u8; 4];
-                // SAFETY: copy_from_user validates the 4-byte read.
-                if unsafe { copy_from_user(&mut cap, a.arg2) }.is_err() {
-                    ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
-                    return;
-                }
-                let need = NSFS_FILE_HANDLE_SIZE as u32;
-                if u32::from_ne_bytes(cap) < need {
-                    // `*max_len = NSFS_FID_SIZE_U32_LATEST; return
-                    // FILEID_INVALID;` — report the size and fail, so the
-                    // caller retries with a big enough buffer.
-                    // SAFETY: copy_to_user validates the 4-byte destination.
-                    let _ = unsafe { copy_to_user(a.arg2, &need.to_ne_bytes()) };
-                    ctx.set_return(SyscallReturn::ok((-EOVERFLOW) as u64));
-                    return;
-                }
-                let mut hdr = [0u8; 8];
-                hdr[0..4].copy_from_slice(&need.to_ne_bytes());
-                hdr[4..8].copy_from_slice(&FILEID_NSFS.to_ne_bytes());
-                // SAFETY: copy_to_user validates the 8-byte header.
-                let h1 = unsafe { copy_to_user(a.arg2, &hdr) };
-                // SAFETY: copy_to_user validates the 16-byte body.
-                let h2 = unsafe { copy_to_user(a.arg2 + 8, &encode_handle(&held)) };
-                if h1.is_err() || h2.is_err() {
-                    ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
-                    return;
-                }
-                if a.arg3 != 0 {
+                use super::handler_nsfs::{encode_handle, FILEID_NSFS};
+                let named = Named {
+                    handle: FileHandle::new(FILEID_NSFS as u8, &encode_handle(&held)),
+                    can_decode: true,
                     // nsfs is its own mount; NARF has no id for it, and
                     // Linux's is not stable across boots either.
-                    // SAFETY: copy_to_user validates the 4-byte destination.
-                    let _ = unsafe { copy_to_user(a.arg3, &0i32.to_ne_bytes()) };
-                }
-                ctx.set_return(SyscallReturn::ok(0));
+                    mount_id: 0,
+                };
+                ctx.set_return(give_handle(Ok(named), flags, a.arg2, a.arg3));
                 return;
             }
         }
@@ -249,7 +223,7 @@ fn give_handle(named: Result<Named, i64>, flags: u64, to: u64, mount_to: u64) ->
             &short_id
         };
         // SAFETY: copy_to_user validates the destination.
-        let told_mount = mount_to == 0 || unsafe { copy_to_user(mount_to, id) }.is_ok();
+        let told_mount = unsafe { copy_to_user(mount_to, id) }.is_ok();
         // SAFETY: copy_to_user validates the destination.
         let told_handle = told_mount && unsafe { copy_to_user(to, &out) }.is_ok();
         if !told_handle {

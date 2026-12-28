@@ -57,7 +57,7 @@ impl FileHandle {
         bytes: [0; LONGEST],
     };
 
-    fn new(kind: u8, words: &[u8]) -> Self {
+    pub(crate) fn new(kind: u8, words: &[u8]) -> Self {
         let mut bytes = [0; LONGEST];
         bytes[..words.len()].copy_from_slice(words);
         Self {
