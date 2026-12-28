@@ -134,7 +134,7 @@
 //! ```text
 //!   mov  w9, w<handle>          ; zero-extend into the handle scratch
 //!   [movz/movk x16, #off16 ; add x9, x9, x16]   ; only when off16 != 0
-//!   ldur x17, [sp, #56]         ; the slot base the prologue parked
+//!   ldur x17, [sp, #64]         ; the slot base the prologue parked
 //!   add  x17, x17, x9           ; the address
 //!   ldur <dst>, [x17]           ; the faulting instruction
 //! ```
@@ -238,7 +238,7 @@ const SAVED: [u8; 6] = [19, 20, 21, 22, hr::FUEL, hr::FP];
 /// multiple of 16 — AAPCS64 requires `sp` 16-aligned at every instruction
 /// boundary, not merely at a call, and the architecture can be configured to
 /// fault on a misaligned `sp` outright.
-const FRAME_BYTES: i32 = 64;
+const FRAME_BYTES: i32 = 80;
 
 /// Continuation-enabled entries add one hidden pointer word and one alignment
 /// word. Atomic and run-to-completion images keep the original frame exactly.
@@ -256,15 +256,15 @@ const LR_SLOT: i32 = 48;
 /// `sp` does not move between the prologue and any access — nothing in the body
 /// adjusts it, and a `BLR`'s callee builds its frame below — so the parked base
 /// survives a kfunc call untouched.
-const ARENA_BASE_SLOT: i32 = 56;
+const ARENA_BASE_SLOT: i32 = 64;
 
 /// Hidden fifth entry argument for a continuation-enabled image.
-const CONT_STATE_SLOT: i32 = 64;
+const CONT_STATE_SLOT: i32 = 80;
 
 // The pad slot must be inside the claimed frame and must not overlap `x30`'s.
 const _: () = assert!(
-    ARENA_BASE_SLOT == LR_SLOT + 8 && ARENA_BASE_SLOT + 8 == FRAME_BYTES,
-    "the arena base slot must be the frame's alignment padding, not a saved register"
+    ARENA_BASE_SLOT == LR_SLOT + 16 && ARENA_BASE_SLOT + 16 == FRAME_BYTES,
+    "the arena base slot sits past the saved x30/x26 pair, in the alignment padding"
 );
 const _: () = assert!(
     CONT_STATE_SLOT == FRAME_BYTES && CONT_STATE_SLOT + 8 <= CONT_FRAME_BYTES,
@@ -927,12 +927,11 @@ fn emit_pass(
     }
     out.push(e.len());
 
-    // The abort span is the emitted body: from the first instruction (the
-    // prologue has anchored `sp` in `x26` by then) to the first epilogue.
-    // A fault in the prologue itself is outside it and stays fatal, as is
-    // a fault in any epilogue.
+    // The abort span covers the body and every epilogue up to the
+    // fault epilogue (see the x86_64 backend); prologue faults
+    // carry exact entries to stage epilogues below, and a fault in
+    // the fault epilogue itself stays fatal rather than looping.
     let body_lo = out.first().copied().unwrap_or_else(|| e.len());
-    let body_hi = e.len();
     emit_epilogue(&mut e, frame_bytes);
     let oof_at = e.len();
     emit_oof_epilogue(&mut e, frame_bytes);
@@ -952,14 +951,47 @@ fn emit_pass(
     if !return_points.is_empty() {
         emit_bad_call_state_epilogue(&mut e, frame_bytes);
     }
+    let stages_at = e.len();
+    // Stage epilogues for prologue faults, one per distinct stack
+    // undo. Callee-saved registers and `x30` are unclobbered at
+    // every pre-anchor fault site, so a stage epilogue only
+    // restores `sp`, reports DOMAIN_FAULT and returns.
+    let mut stages: Vec<(u32, u32)> = Vec::new();
+    for f in &e.faults {
+        if f.prologue && f.fixup_off != u32::MAX && !stages.iter().any(|(u, _)| *u == f.fixup_off) {
+            stages.push((f.fixup_off, 0));
+        }
+    }
+    for stage in &mut stages {
+        stage.1 = e.len();
+        if stage.0 != 0 {
+            e.w(add_imm(hr::SP, hr::SP, stage.0));
+        }
+        e.w(mov_rr(true, 0, hr::ZR));
+        e.w(movz(true, 1, 0, status::DOMAIN_FAULT as u16));
+        e.w(RET);
+    }
     let fault_at = e.len();
     emit_fault_epilogue(&mut e, frame_bytes);
-    if body_lo < body_hi {
+    if body_lo < stages_at {
         e.abort = Some(AbortRange {
             lo_off: body_lo,
-            hi_off: body_hi,
+            hi_off: stages_at,
             resume_off: fault_at,
         });
+    }
+    for f in &mut e.faults {
+        if f.prologue {
+            f.fixup_off = if f.fixup_off == u32::MAX {
+                fault_at
+            } else {
+                stages
+                    .iter()
+                    .find(|(u, _)| *u == f.fixup_off)
+                    .map(|(_, at)| *at)
+                    .expect("stage emitted for every prologue undo")
+            };
+        }
     }
 
     // An arena fault site resumes at the arena epilogue, never at the next
@@ -1037,10 +1069,13 @@ fn patch_local_b26(e: &mut Emit, at: u32, target: u32) -> Result<(), JitError> {
 /// suspending call. The target is compiler metadata, never continuation data.
 fn emit_resume_stub(e: &mut Emit, point: SuspendPoint, relocs: &mut Vec<Reloc>) {
     // x17 still holds the hidden state pointer selected by the dispatcher.
+    record_prologue_fault(e, u32::MAX);
     e.w(stur(hr::ZR, hr::ADDR, CONT_RESUME_ID_OFF));
     for (idx, reg) in REGS.iter().copied().enumerate() {
+        record_prologue_fault(e, u32::MAX);
         e.w(ldur(reg, hr::ADDR, CONT_REGS_OFF + idx as i32 * 8));
     }
+    record_prologue_fault(e, u32::MAX);
     e.w(ldur(hr::FUEL, hr::ADDR, CONT_FUEL_OFF));
     let at = e.len();
     e.w(b(0));
@@ -1167,19 +1202,23 @@ fn emit_prologue(
 ) -> Result<(), JitError> {
     // Three pairs in 48 bytes: the first is pre-indexed to claim the frame,
     // the rest are plain offsets from the new `sp`.
+    record_prologue_fault(e, 0);
     e.w(pair(STP_PRE, SAVED[0], SAVED[1], hr::SP, -frame_bytes));
+    record_prologue_fault(e, frame_bytes as u32);
     e.w(pair(STP_OFF, SAVED[2], SAVED[3], hr::SP, 16));
+    record_prologue_fault(e, frame_bytes as u32);
     e.w(pair(STP_OFF, SAVED[4], SAVED[5], hr::SP, 32));
-    // `x30` is saved alone rather than paired, because [`SAVED`] has an even
-    // count and pairing it with `xzr` would store a word nothing reads back.
-    // A `BLR` overwrites it, so without this the first kfunc call would return
-    // the *program* into the middle of itself.
-    e.w(stur(hr::LR, hr::SP, LR_SLOT));
+    // `x30` pairs with the anchor `x26`: a `BLR` overwrites `x30`, and
+    // the anchor assignment below overwrites callee-saved `x26`, so
+    // both must round-trip or the caller loses them.
+    record_prologue_fault(e, frame_bytes as u32);
+    e.w(pair(STP_OFF, hr::LR, hr::ANCHOR, hr::SP, LR_SLOT));
     // Park the arena slot base (AAPCS64 arg 4, `x3`) in the frame's padding,
     // **before** anything writes `x3`, which R3 maps to. See
     // [`ARENA_BASE_SLOT`]. Emitted unconditionally: one store per invocation
     // beats two prologue shapes to reason about, and a program with no arena
     // simply never reads it back.
+    record_prologue_fault(e, frame_bytes as u32);
     e.w(stur(3, hr::SP, ARENA_BASE_SLOT));
     // Anchor the entry `sp` in `x26` for abort recovery (see [`hr::ANCHOR`]).
     // `add x26, sp, #0` — a register move cannot name `sp` as its source.
@@ -1187,8 +1226,11 @@ fn emit_prologue(
     if !suspend_points.is_empty() {
         // AAPCS64 arg 5 is x4, which also maps BPF R4. Park it before initial
         // execution can overwrite R4.
+        record_prologue_fault(e, u32::MAX);
         e.w(stur(4, hr::SP, CONT_STATE_SLOT));
+        record_prologue_fault(e, u32::MAX);
         e.w(ldur(hr::ADDR, hr::SP, CONT_STATE_SLOT));
+        record_prologue_fault(e, u32::MAX);
         e.w(ldur(hr::IMM, hr::ADDR, CONT_RESUME_ID_OFF));
 
         // resume_id == 0 selects ordinary initial entry. The inverted
@@ -1223,7 +1265,9 @@ fn emit_prologue(
         patch_local_b26(e, initial_at, initial_target)?;
         // Resume stubs jump over this reset and retain their explicit caller
         // frames; only an initial entry starts at depth zero.
+        record_prologue_fault(e, u32::MAX);
         e.w(ldur(hr::ADDR, hr::SP, CONT_STATE_SLOT));
+        record_prologue_fault(e, u32::MAX);
         e.w(stur(hr::ZR, hr::ADDR, CONT_CALL_DEPTH_OFF));
     }
     // Fuel out of `x2` **before** anything writes `x2`, which R2 maps to.
@@ -1326,7 +1370,7 @@ fn emit_fault_epilogue(e: &mut Emit, frame_bytes: i32) {
 fn emit_restore(e: &mut Emit, frame_bytes: i32) {
     e.w(pair(LDP_OFF, SAVED[2], SAVED[3], hr::SP, 16));
     e.w(pair(LDP_OFF, SAVED[4], SAVED[5], hr::SP, 32));
-    e.w(ldur(hr::LR, hr::SP, LR_SLOT));
+    e.w(pair(LDP_OFF, hr::LR, hr::ANCHOR, hr::SP, LR_SLOT));
     // Post-indexed, releasing the frame as it loads the first pair.
     e.w(pair(LDP_POST, SAVED[0], SAVED[1], hr::SP, frame_bytes));
     e.w(RET);
@@ -2098,11 +2142,29 @@ fn emit_insn(
 /// which is the only place that knows where it landed. `dst_host_reg` is `None`:
 /// an arena fault does not resume into the program, so no destination's value is
 /// ever read — zeroing one would be exactly the shape this avoids.
+/// Record a prologue memory instruction at the current offset.
+/// `undo` is how far `sp` sits below its entry value when the
+/// instruction faults (0 for the pre-indexed first pair, whose
+/// writeback a fault suppresses; `frame_bytes` after it);
+/// `u32::MAX` means the anchor is set and the ordinary fault
+/// epilogue can unwind. Patched to a stage epilogue by
+/// [`emit_pass`].
+fn record_prologue_fault(e: &mut Emit, undo: u32) {
+    e.faults.push(FaultEntry {
+        fault_off: e.len(),
+        fixup_off: undo,
+        dst_host_reg: None,
+        arena: false,
+        prologue: true,
+    });
+}
+
 fn record_fault(e: &mut Emit, fault_off: u32) {
     e.faults.push(FaultEntry {
         fault_off,
         fixup_off: 0,
         dst_host_reg: None,
         arena: true,
+        prologue: false,
     });
 }

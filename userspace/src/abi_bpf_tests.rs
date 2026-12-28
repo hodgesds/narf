@@ -3909,8 +3909,7 @@ fn smoke_abi_bpf_obj_get_info_dump_pos() -> TestResult {
         }
         let jited = prog_behind_fd(fd)
             .ok_or("program fd did not hold BpfProg")?
-            .jited_bytes()
-            .to_vec();
+            .jited_bytes();
         if jited.len() < 2 {
             return Err("trivial program did not produce a dumpable JIT image");
         }
@@ -4010,8 +4009,7 @@ fn smoke_abi_bpf_obj_get_info_jited_needs_syslog() -> TestResult {
         }
         let jited = prog_behind_fd(loaded)
             .ok_or("program fd did not hold BpfProg")?
-            .jited_bytes()
-            .to_vec();
+            .jited_bytes();
         if jited.is_empty() {
             return Err("trivial program did not produce a JIT image");
         }

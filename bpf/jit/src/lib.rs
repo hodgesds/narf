@@ -148,6 +148,15 @@ pub struct FaultEntry {
     /// arena entry names the **arena-fault epilogue**, not the next
     /// instruction, and the program stops.
     pub arena: bool,
+    /// Whether this is a prologue memory instruction. A prologue
+    /// fault resumes at a stage epilogue that undoes exactly the
+    /// stack movement made before the faulting instruction and
+    /// returns `DOMAIN_FAULT` — callee-saved registers are not yet
+    /// clobbered, so no pops are needed (or possible: the saves
+    /// themselves may be what faulted). Continuation-dispatch
+    /// faults after the anchor is set resume at the ordinary fault
+    /// epilogue instead. `fixup_off` is patched by `emit_pass`.
+    pub prologue: bool,
 }
 
 /// The out-of-band verdict a compiled program returns in the high half of its
@@ -194,13 +203,17 @@ pub mod status {
 /// with `bpf_extable` beside the exact fault sites. Faults in
 /// `[lo_off, hi_off)` with no exact entry resume at `resume_off`, the
 /// fault epilogue. The span starts just past the prologue (entry stack
-/// anchored) and ends where the epilogues begin, so the epilogue can
-/// reset the stack pointer and unwind the entry frame from any depth.
+/// anchored; prologue faults carry exact entries to stage epilogues)
+/// and ends at the fault epilogue itself, covering the body and every
+/// other epilogue, so a fault while unwinding re-enters the fault
+/// epilogue, which resets the stack pointer to the anchor and unwinds
+/// the entry frame from any depth. A fault inside the fault epilogue
+/// itself stays fatal: resuming there would loop.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct AbortRange {
     /// First covered body offset.
     pub lo_off: u32,
-    /// First epilogue offset; not covered.
+    /// Fault-epilogue offset; the span ends here, not covered.
     pub hi_off: u32,
     /// Fault-epilogue offset to resume at.
     pub resume_off: u32,

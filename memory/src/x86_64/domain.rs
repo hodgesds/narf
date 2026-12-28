@@ -322,6 +322,10 @@ pub const CONFINED_SLOTS: &[ConfinedSlot] = &[
         slot: crate::bpf_text::BPF_ARENA_PML4_SLOT,
         owners: &[0, 14],
     },
+    ConfinedSlot {
+        slot: crate::bpf_map_store::MAP_STORE_L0_SLOT,
+        owners: &[0, 14],
+    },
 ];
 
 /// Does `domain`'s clone keep the entry at `slot`?

@@ -21,7 +21,6 @@
 //! A program finds an element without a lock ([`PerfEventArray::with`]); one that
 //! is taken out is dropped after the last look ([`crate::inflight`]).
 
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicPtr, Ordering};
@@ -42,8 +41,9 @@ pub struct PerfEventArray {
     attr: MapAttr,
     /// `BPF_F_PRESERVE_ELEMS`.
     preserve: bool,
-    /// Each a pointer out of a `Box`, or null.
-    slots: Vec<AtomicPtr<Entry>>,
+    /// Each a pointer out of a `KeyedBox`, or null. BPF-keyed
+    /// storage like every map kind; see [`crate::storage`].
+    slots: crate::storage::KeyedVec<AtomicPtr<Entry>>,
 }
 
 impl core::fmt::Debug for PerfEventArray {
@@ -73,13 +73,8 @@ impl PerfEventArray {
     }
 
     pub(crate) fn new(attr: MapAttr, preserve: bool) -> Result<Self, MapError> {
-        let mut slots = Vec::new();
-        slots
-            .try_reserve_exact(attr.max_entries as usize)
-            .map_err(|_| MapError::NoMemory)?;
-        slots.resize_with(attr.max_entries as usize, || {
-            AtomicPtr::new(core::ptr::null_mut())
-        });
+        let slots =
+            crate::storage::KeyedVec::<AtomicPtr<Entry>>::zeroed(attr.max_entries as usize)?;
         Ok(Self {
             attr,
             preserve,
@@ -96,17 +91,21 @@ impl PerfEventArray {
     /// something was.
     fn replace(&self, index: u32, event: Option<Entry>) -> Result<bool, MapError> {
         let slot = self.slots.get(index as usize).ok_or(MapError::TooBig)?;
-        let new = event.map_or(core::ptr::null_mut(), |event| {
-            Box::into_raw(Box::new(event))
-        });
-        let old = slot.swap(new, Ordering::SeqCst);
+        let new = match event {
+            Some(event) => crate::storage::KeyedBox::new(event)?.into_raw(),
+            None => core::ptr::null_mut(),
+        };
+        let old = {
+            let _storage = crate::storage::enter_storage();
+            slot.swap(new, Ordering::SeqCst)
+        };
         if old.is_null() {
             return Ok(false);
         }
         crate::inflight::quiesce();
-        // SAFETY: it came out of a `Box`, the swap took it out of the only place
-        // that names it, and nobody looks at it any more.
-        drop(unsafe { Box::from_raw(old) });
+        // SAFETY: it came out of a `KeyedBox`, the swap took it out of the only
+        // place that names it, and nobody looks at it any more.
+        drop(unsafe { crate::storage::KeyedBox::from_raw(old) });
         Ok(true)
     }
 
@@ -148,14 +147,17 @@ impl PerfEventArray {
         }
         let mut gone = Vec::new();
         // In parts, for whoever waits for the look to end.
-        for slots in self.slots.chunks(1024) {
+        let n = self.slots.len();
+        for base in (0..n).step_by(1024) {
+            let _storage = crate::storage::enter_storage();
+            let slots = &self.slots[base..(base + 1024).min(n)];
             // Another task may take out and free what this looks at.
             let _here = narf_scheduler::preempt_disable();
             let _look = crate::inflight::enter();
             for slot in slots {
                 let entry = slot.load(Ordering::SeqCst);
-                // SAFETY: not null, so out of a `Box`, and freed no sooner than
-                // the look ends.
+                // SAFETY: not null, so out of a `KeyedBox`, freed no sooner
+                // than the look ends; storage scope is open.
                 if unsafe { entry.as_ref() }.is_none_or(|entry| entry.setter != setter) {
                     continue;
                 }
@@ -174,7 +176,7 @@ impl PerfEventArray {
         crate::inflight::quiesce();
         for entry in gone {
             // SAFETY: as in `replace`.
-            drop(unsafe { Box::from_raw(entry) });
+            drop(unsafe { crate::storage::KeyedBox::from_raw(entry) });
         }
     }
 
@@ -183,22 +185,37 @@ impl PerfEventArray {
     pub(crate) fn with<R>(&self, index: u32, f: impl FnOnce(&dyn FileOps) -> R) -> Option<R> {
         let slot = self.slots.get(index as usize)?;
         let _look = crate::inflight::enter();
-        // SAFETY: as in `release`, and `_look` lasts until `f` is done.
-        let entry = unsafe { slot.load(Ordering::SeqCst).as_ref() }?;
-        Some(f(&*entry.event))
+        // Clone the event out under the storage scope; `f` then runs
+        // on the clone, outside the scope, so perf-event state is
+        // never touched from inside the BPF domain by this accessor.
+        let event = {
+            let _storage = crate::storage::enter_storage();
+            // SAFETY: as in `release`, and `_look` lasts until the
+            // clone is taken.
+            let entry = unsafe { slot.load(Ordering::SeqCst).as_ref() }?;
+            Arc::clone(&entry.event)
+        };
+        Some(f(&*event))
     }
 }
 
 /// `perf_event_fd_array_map_free`.
 impl Drop for PerfEventArray {
     fn drop(&mut self) {
-        for slot in &mut self.slots {
-            let entry = *slot.get_mut();
-            if !entry.is_null() {
-                // SAFETY: out of a `Box`, and a map that goes away is one that no
-                // program refers to.
-                drop(unsafe { Box::from_raw(entry) });
+        let mut gone = Vec::new();
+        {
+            let _storage = crate::storage::enter_storage();
+            for slot in self.slots.iter_mut() {
+                let entry = *slot.get_mut();
+                if !entry.is_null() {
+                    gone.push(entry);
+                }
             }
+        }
+        for entry in gone {
+            // SAFETY: out of a `KeyedBox`, and a map that goes away is one
+            // that no program refers to.
+            drop(unsafe { crate::storage::KeyedBox::from_raw(entry) });
         }
     }
 }

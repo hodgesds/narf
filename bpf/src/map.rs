@@ -56,7 +56,6 @@
 //! program uses them: [`crate::perf_array`] and [`crate::stackmap`].
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
@@ -437,17 +436,12 @@ const fn stride_for(value_size: u32) -> usize {
     ((value_size as usize) + 7) & !7
 }
 
-/// A fallible zeroed allocation.
-///
-/// `vec![0; n]` aborts through `handle_alloc_error` when the heap cannot
-/// satisfy it, which for a userspace-sized request is a kernel panic driven by
-/// a syscall argument. `try_reserve_exact` turns it into an errno.
-fn try_zeroed(n: usize) -> Result<Vec<u8>, MapError> {
-    let mut v: Vec<u8> = Vec::new();
-    v.try_reserve_exact(n).map_err(|_| MapError::NoMemory)?;
-    // Cannot reallocate: capacity is already at least `n`.
-    v.resize(n, 0);
-    Ok(v)
+/// Zeroed BPF-keyed storage (see [`crate::storage`]): map bytes live
+/// in the BPF domain's window, not the general heap, and every
+/// accessor copies through the storage scope. Fallible, so a
+/// userspace-sized request is an errno, not a panic.
+fn try_zeroed(n: usize) -> Result<crate::storage::KeyedVec<u8>, MapError> {
+    crate::storage::KeyedVec::zeroed(n)
 }
 
 /// A map's storage, locked.
@@ -457,11 +451,8 @@ fn locked<T>(
     crate::nmi::lock(storage).ok_or(MapError::Deadlock)
 }
 
-fn try_filled_u32(n: usize, fill: u32) -> Result<Vec<u32>, MapError> {
-    let mut v: Vec<u32> = Vec::new();
-    v.try_reserve_exact(n).map_err(|_| MapError::NoMemory)?;
-    v.resize(n, fill);
-    Ok(v)
+fn try_filled_u32(n: usize, fill: u32) -> Result<crate::storage::KeyedVec<u32>, MapError> {
+    crate::storage::KeyedVec::from_fn(n, |_| fill)
 }
 
 /// How many CPUs a per-CPU map replicates across.
@@ -606,7 +597,7 @@ pub struct ArrayMap {
     stride: usize,
     cpus: usize,
     /// `max_entries * cpus * stride` bytes, all live from creation.
-    slots: IrqSafeSpinLock<Vec<u8>>,
+    slots: IrqSafeSpinLock<crate::storage::KeyedVec<u8>>,
 }
 
 impl ArrayMap {
@@ -684,6 +675,7 @@ impl BpfMapOps for ArrayMap {
         // request: Linux's `array_map_lookup_elem` returns NULL and the
         // syscall turns that into `ENOENT`. Only `update` reports `E2BIG`.
         let index = self.index(key)?.ok_or(MapError::NotFound)?;
+        let _storage = crate::storage::enter_storage();
         let g = locked(&self.slots)?;
         if self.attr.kind.is_per_cpu() {
             for cpu in 0..self.cpus {
@@ -712,6 +704,7 @@ impl BpfMapOps for ArrayMap {
         if flags == BPF_NOEXIST {
             return Err(MapError::Exists);
         }
+        let _storage = crate::storage::enter_storage();
         let mut g = locked(&self.slots)?;
         if self.attr.kind.is_per_cpu() {
             for cpu in 0..self.cpus {
@@ -764,6 +757,7 @@ impl BpfMapOps for ArrayMap {
             return Err(MapError::Invalid);
         }
         let index = self.index(key)?.ok_or(MapError::NotFound)?;
+        let _storage = crate::storage::enter_storage();
         let g = locked(&self.slots)?;
         let cpu = self.local_cpu()?;
         out.copy_from_slice(&g[self.slot_range(index, cpu)]);
@@ -779,6 +773,7 @@ impl BpfMapOps for ArrayMap {
         if flags == BPF_NOEXIST {
             return Err(MapError::Exists);
         }
+        let _storage = crate::storage::enter_storage();
         let mut g = locked(&self.slots)?;
         let cpu = self.local_cpu()?;
         let r = self.slot_range(index, cpu);
@@ -801,17 +796,17 @@ const NIL: u32 = u32::MAX;
 #[derive(Debug)]
 struct HashStore {
     /// Head node index per bucket, or [`NIL`].
-    buckets: Vec<u32>,
+    buckets: crate::storage::KeyedVec<u32>,
     /// Next node in this node's bucket chain, or next free node.
-    link: Vec<u32>,
+    link: crate::storage::KeyedVec<u32>,
     /// `max_entries * key_size`.
-    keys: Vec<u8>,
+    keys: crate::storage::KeyedVec<u8>,
     /// `max_entries * cpus * stride`.
-    values: Vec<u8>,
+    values: crate::storage::KeyedVec<u8>,
     /// Whether node `i` holds a live entry. Needed separately from the free
     /// list because iteration walks the node array in index order and has to
     /// distinguish a live node from a free one in O(1).
-    live: Vec<bool>,
+    live: crate::storage::KeyedVec<bool>,
     /// Head of the free list, or [`NIL`] when the table is full.
     free: u32,
     /// Live entries.
@@ -876,13 +871,9 @@ impl HashMap {
         // The free list is the whole node array, threaded in index order so
         // that a fresh map hands out node 0 first and iteration order matches
         // insertion order until the first delete.
-        let mut link = try_filled_u32(n, NIL)?;
-        for (i, l) in link.iter_mut().enumerate() {
-            *l = if i + 1 < n { i as u32 + 1 } else { NIL };
-        }
-        let mut live: Vec<bool> = Vec::new();
-        live.try_reserve_exact(n).map_err(|_| MapError::NoMemory)?;
-        live.resize(n, false);
+        let link =
+            crate::storage::KeyedVec::from_fn(n, |i| if i + 1 < n { i as u32 + 1 } else { NIL })?;
+        let live = crate::storage::KeyedVec::<bool>::zeroed(n)?;
 
         Ok(Self {
             attr,
@@ -1041,6 +1032,7 @@ impl BpfMapOps for HashMap {
         if out.len() != self.syscall_value_bytes() {
             return Err(MapError::Invalid);
         }
+        let _storage = crate::storage::enter_storage();
         let st = locked(&self.store)?;
         let node = self.find(&st, key).ok_or(MapError::NotFound)?;
         if self.attr.kind.is_per_cpu() {
@@ -1061,6 +1053,7 @@ impl BpfMapOps for HashMap {
         if value.len() != self.syscall_value_bytes() {
             return Err(MapError::Invalid);
         }
+        let _storage = crate::storage::enter_storage();
         let mut st = locked(&self.store)?;
         let node = self.resolve_update(&mut st, key, flags)?;
         if self.attr.kind.is_per_cpu() {
@@ -1078,6 +1071,7 @@ impl BpfMapOps for HashMap {
 
     fn delete(&self, key: &[u8]) -> Result<(), MapError> {
         self.check_key(key)?;
+        let _storage = crate::storage::enter_storage();
         let mut st = locked(&self.store)?;
         let node = self.find(&st, key).ok_or(MapError::NotFound)?;
         self.unlink_node(&mut st, key, node);
@@ -1089,6 +1083,7 @@ impl BpfMapOps for HashMap {
         if out.len() != self.syscall_value_bytes() {
             return Err(MapError::Invalid);
         }
+        let _storage = crate::storage::enter_storage();
         let mut st = locked(&self.store)?;
         let node = self.find(&st, key).ok_or(MapError::NotFound)?;
         if self.attr.kind.is_per_cpu() {
@@ -1111,6 +1106,7 @@ impl BpfMapOps for HashMap {
         if let Some(k) = key {
             self.check_key(k)?;
         }
+        let _storage = crate::storage::enter_storage();
         let st = locked(&self.store)?;
         // Iteration walks the node array in index order.
         //
@@ -1140,6 +1136,7 @@ impl BpfMapOps for HashMap {
         if out.len() != self.attr.value_size as usize {
             return Err(MapError::Invalid);
         }
+        let _storage = crate::storage::enter_storage();
         let st = locked(&self.store)?;
         let cpu = self.local_cpu()?;
         let node = self.find(&st, key).ok_or(MapError::NotFound)?;
@@ -1153,6 +1150,7 @@ impl BpfMapOps for HashMap {
         if value.len() != self.attr.value_size as usize {
             return Err(MapError::Invalid);
         }
+        let _storage = crate::storage::enter_storage();
         let mut st = locked(&self.store)?;
         let cpu = self.local_cpu()?;
         let node = self.resolve_update(&mut st, key, flags)?;

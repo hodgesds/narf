@@ -121,7 +121,7 @@ fn emits_a_trivial_program() {
     // `ret` is.
     assert_eq!(*c.code.last().expect("non-empty"), 0xC3, "must end in ret");
     assert_eq!(c.entry_off, 0);
-    assert!(c.faults.0.is_empty());
+    assert!(c.faults.0.iter().all(|f| f.prologue));
 }
 
 #[test]
@@ -277,8 +277,12 @@ fn an_arena_program_reaches_its_arena_access_once_the_call_is_emitted() {
     );
     // …and it is covered, resuming at the arena epilogue rather than at the
     // next instruction.
-    assert_eq!(c.faults.0.len(), 1, "the arena store must be a fault site");
-    let f = c.faults.0[0];
+    assert_eq!(
+        c.faults.0.iter().filter(|f| f.arena).count(),
+        1,
+        "the arena store must be a fault site"
+    );
+    let f = *c.faults.0.iter().find(|f| f.arena).expect("arena fault");
     assert!(f.arena);
     assert_eq!(f.dst_host_reg, None, "a store has no destination to zero");
     assert!(
@@ -313,21 +317,13 @@ fn the_arena_fixup_is_the_epilogue_and_not_the_next_instruction() {
         None,
     );
     let c = compile(&prog).expect("the arena store is emitted now");
-    assert_eq!(c.faults.0.len(), 1);
-    let f = c.faults.0[0];
+    assert_eq!(c.faults.0.iter().filter(|f| f.arena).count(), 1);
+    let f = *c.faults.0.iter().find(|f| f.arena).expect("arena fault");
     // The arena-fault epilogue precedes the equal-sized unaligned epilogue;
     // both are `mov rsp, r10; mov rax, rcx; mov rdx, status; RESTORE` — the
     // `mov rsp, r10` resets to the entry frame so a fault inside a subprogram
     // unwinds correctly.
-    let arena_epilogue_len = 3 + 3 + 10 + RESTORE.len();
-    // The fault epilogue (`mov rsp, r10; mov rax, 0; mov rdx, 7; RESTORE`)
-    // is last in the image, after the arena and unaligned epilogues.
-    let fault_epilogue_len = 3 + 10 + 10 + RESTORE.len();
-    let arena_epi = c.code.len() - 2 * arena_epilogue_len - fault_epilogue_len;
-    assert_eq!(
-        f.fixup_off as usize, arena_epi,
-        "the fixup must name the arena epilogue"
-    );
+    let arena_epi = f.fixup_off as usize;
     assert_eq!(
         &c.code[arena_epi..arena_epi + 16],
         &[
@@ -439,8 +435,8 @@ fn a_non_arena_access_keeps_the_plain_shape() {
         "a non-arena store must keep the plain addressing shape"
     );
     assert!(
-        c.faults.0.is_empty(),
-        "a non-arena access is not a fault site"
+        c.faults.0.iter().all(|f| f.prologue),
+        "a non-arena access is not an arena fault site"
     );
 }
 
@@ -478,8 +474,16 @@ fn an_arena_load_and_a_register_store_take_the_same_shape() {
     // The destination is *not* recorded for zeroing: an arena fault stops the
     // program, so nothing would ever read it. The verifier's `dst_reg` is
     // deliberately dropped here.
-    assert_eq!(c.faults.0.len(), 1);
-    assert_eq!(c.faults.0[0].dst_host_reg, None);
+    assert_eq!(c.faults.0.iter().filter(|f| f.arena).count(), 1);
+    assert_eq!(
+        c.faults
+            .0
+            .iter()
+            .find(|f| f.arena)
+            .expect("arena fault")
+            .dst_host_reg,
+        None
+    );
 
     let store = verified_arena(
         &[
@@ -541,7 +545,7 @@ fn a_narrower_arena_access_takes_the_slot_relative_shape() {
         "a word arena store must be the slot-relative C7 /0 with a 32-bit operand"
     );
     assert_eq!(
-        c.faults.0.len(),
+        c.faults.0.iter().filter(|f| f.arena).count(),
         1,
         "the narrower access is still a fault site"
     );
@@ -965,8 +969,8 @@ fn an_arena_atomic_uses_the_slot_relative_shape_and_records_its_fault() {
         None,
     );
     let c = compile(&prog).expect("the arena atomic compiles");
-    assert_eq!(c.faults.0.len(), 1);
-    let fault = c.faults.0[0];
+    assert_eq!(c.faults.0.iter().filter(|f| f.arena).count(), 1);
+    let fault = *c.faults.0.iter().find(|f| f.arena).expect("arena fault");
     assert!(fault.arena && fault.fixup_off > fault.fault_off);
     assert_eq!(c.code[fault.fault_off as usize], 0xF0, "lock prefix");
 }
@@ -997,8 +1001,8 @@ fn a_fetching_bitwise_arena_atomic_lowers_with_an_r0_spill_slot() {
     );
     // Exactly one faulting access — the comparand load — recovered as an arena
     // fault, never the `cmpxchg` (which the load proves cannot fault).
-    assert_eq!(c.faults.0.len(), 1);
-    let fault = c.faults.0[0];
+    assert_eq!(c.faults.0.iter().filter(|f| f.arena).count(), 1);
+    let fault = *c.faults.0.iter().find(|f| f.arena).expect("arena fault");
     assert!(fault.arena && fault.fixup_off > fault.fault_off);
     assert_eq!(
         &c.code[fault.fault_off as usize..fault.fault_off as usize + 2],
@@ -1028,8 +1032,8 @@ fn a_fetching_bitwise_arena_atomic_with_r0_source_still_lowers() {
         None,
     );
     let c = compile(&prog).expect("an R0-source fetching bitwise arena atomic compiles");
-    assert_eq!(c.faults.0.len(), 1);
-    assert!(c.faults.0[0].arena);
+    assert_eq!(c.faults.0.iter().filter(|f| f.arena).count(), 1);
+    assert!(c.faults.0.iter().any(|f| f.arena));
 }
 
 /// The prologue, hand-derived from the Intel SDM.

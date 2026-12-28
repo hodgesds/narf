@@ -82,12 +82,11 @@ Two nuances that make PKS the *right* primitive here:
    per-domain PML4 is needed (that is the AMD-PCID story, §7).
 
 The runtime now enters `DomainId::BPF`; on PKS the dedicated per-CPU atomic
-stack, the arena window (slot 275) and the JIT text window (slot 273) are
-tagged with that key. Maps on the global heap and sleepable heap stacks remain
-FRAME-visible, as do the direct-map aliases of arena/text frames. The current
-property is therefore containment from other private subsystem domains, plus
-BPF-private window memory that foreign domain scopes cannot reach, with
-further allocator tagging strengthening the boundary incrementally.
+stack, the arena window (slot 275), the JIT text window (slot 273), map
+storage (slot 281) and sleepable heap stacks are tagged with that key,
+direct-map aliases included. The property is containment from other private
+subsystem domains, plus BPF-private memory that foreign domain scopes — and
+neutral FRAME state — cannot reach except through scoped accessors.
 
 ## 3. Threat model
 
@@ -128,19 +127,24 @@ store — only the memory that other subsystems have tagged into *their own*
 domains. That is the correct framekernel shape (protection is per-domain, not
 per-privilege), and it means:
 
-- BPF maps and sleepable heap stacks stay in FRAME for the core fence.
-  Atomic per-CPU stack pages, arena window leaves (slot 275) and JIT text
-  leaves (slot 273, preserved across the seal) are now tagged
-  `DomainId::BPF` on PKS; arena granules carry a per-arena MTE tag on
-  aarch64. That proves the BPF-owned mappings work without requiring a
-  general domain-aware heap allocator. The direct-map aliases of those
-  frames remain FRAME-keyed — alias-complete tagging is refused for pages
-  under a live user mapping (arena) and costs an all-CPU flush per
-  populate, so it is a named remainder, not claimed.
-- The isolation the fence buys today is BPF-from-every-other-subsystem-domain.
-  Optionally tagging BPF's private memory into `DOMAIN_BPF` is *hardening* (so a
-  confined driver cannot read a map/arena either); it is not needed for the
-  escape-containment property and is deferred.
+- BPF-private memory is tagged `DomainId::BPF` on PKS: atomic per-CPU
+  stack pages, arena window leaves (slot 275), JIT text leaves (slot 273,
+  preserved across the seal), map storage (slot 281, §5) and sleepable
+  heap stacks. Direct-map aliases carry the same key
+  (`pageattr::set_pages_protection_key`, batched per populate range /
+  pack / extent, one all-CPU flush per 256-page chunk; cleared before
+  frame reuse, leaked on clear failure), so no FRAME-keyed alias exists.
+  A live arena user mapping does not block alias tagging: the user leaf
+  is a separate mapping and supervisor keys do not apply to it. Arena
+  granules carry a per-arena MTE tag on aarch64 and map storage the BPF
+  domain tag; text and the per-CPU stack stay untagged there (fetch is
+  not tag-checked, and the JIT addresses the stack untagged). PK bits
+  are written into leaves unconditionally — inert until `CR4.PKS` is
+  set — so pages mapped before PKS goes live need no re-keying.
+- The isolation the fence buys is BPF-from-every-other-subsystem-domain,
+  and BPF-private memory from every other scope: neutral FRAME state
+  denies the BPF key, so FRAME-side consumers copy through scoped
+  accessors (§5).
 
 ### 4.2 Atomic and sleepable enter/exit seams
 
@@ -178,19 +182,21 @@ against a program run; measured, not assumed, before it lands.
 ## 5. The maps tension (the one real wrinkle)
 
 Maps are a shared surface: userspace drives them through the element syscalls,
-and native readers may consume them. If map bytes carry `DOMAIN_BPF`'s pkey:
-
-- **Syscall element path** — runs in FRAME (domain 0), which reads every pkey.
-  Fine.
-- **A native consumer in another *driver* domain** reading a map directly —
-  this is the only genuinely broken case. Options: (a) put such maps in a
-  shared-read pkey, (b) route the read through a Frame-mediated copy, (c) accept
-  that cross-domain map sharing requires an explicit grant. Rare in practice;
-  resolved per-map, documented, not blanket.
-
-The percpu maps we just landed are the easy case: the BPF program writes its own
-CPU's slot from inside `DOMAIN_BPF`, and the syscall aggregation view reads all
-slots from FRAME.
+and native readers may consume them. **Decision: Frame-mediated copy, not a
+shared-read key.** There is no free key to spend (the 16-key budget is full,
+and a key every scope may read is ambient access by another name), and every
+native consumer already reaches a map through a copy-based accessor
+(`BpfMapOps`, `devmap_lookup`, `consume_one`, …) — none borrows a pointer
+into the value bytes, and no driver-domain consumer exists. So map storage
+for every kind (array/hash/percpu, ringbuf, sockmap/sockhash, perf array,
+stack trace, devmap, cpumap, xskmap) lives BPF-keyed in the map-store
+window (slot 281, confined to FRAME+BPF under PCID, guard page per extent,
+alias-complete), and each accessor opens the BPF scope for the copy
+(`bpf/src/storage.rs::enter_storage`, a no-op on the program path). Caller
+buffers must be FRAME/BPF-reachable, which the syscall staging buffers and
+program stack/ctx already are; a future driver-domain consumer stages
+through FRAME memory. The ring buffer's frames are mapped into the window
+the same way; its userspace `mmap` alias is a separate user leaf.
 
 ## 6. Answering the visibility question directly
 
@@ -343,14 +349,12 @@ the fence is load-bearing.
    a program to *its own* memory but exhaust the 16-domain budget fast and
    collide with driver domains. Start with one; revisit if BPF programs need
    isolation from *each other*.
-2. **JIT text writable-alias tagging** interacts with `text_poke`
-   (`bpf_text.rs`) — the poke window runs in FRAME, so it is unaffected, but
-   confirm the sealed RX mapping and the writable alias can carry different
-   pkeys without a second mapping.
+2. **JIT text writable-alias tagging** — resolved: pack aliases are
+   BPF-keyed at creation and writes route through the poke window from
+   then on (§4.1).
 3. **Measure the three-MSR cost** against `run_atomic` on a hot struct_ops path
    (the idle governor fires from the scheduler idle loop) before committing.
-4. **Cross-domain map sharing** (§5) — is a shared-read pkey worth a permanent
-   slot, or is Frame-mediated copy always acceptable?
+4. **Cross-domain map sharing** (§5) — resolved: Frame-mediated copy.
 
 ## 11. As built
 
@@ -370,19 +374,25 @@ The struct_ops consumer and the confinement fence have both landed on PKS.
   the Stage-3 MTE-tag-aware allocator). Validated under KVM: the boot reports
   `domain enforcer: pcid` and the full bpf suite runs green with every
   `run_atomic` behind a real CR3 swap into the BPF PML4.
-- **Arena/text keying.** Arena and text window leaves carry
-  `DomainId::BPF` on PKS (`map_arena_page`, `map_pack_huge`/`map_pack_page`;
-  `seal_mapping` preserves the key), joining the per-CPU stack. Neutral
-  FRAME state allows every key, so syscall, populate, load and introspection
-  paths are unchanged; a foreign domain scope faults on the key. PKS does
-  not gate instruction fetch, so text executability is still W^X/seal.
+- **Arena/text/map/stack keying.** Arena, text, map-store and stack
+  leaves carry `DomainId::BPF` on PKS, written unconditionally (inert
+  until `CR4.PKS`), direct-map aliases keyed the same way, sleepable
+  heap stacks allocated from the map store. Neutral FRAME state denies
+  the BPF key; syscall, populate, load and introspection paths copy
+  through scoped accessors (`jited_bytes` is copy-out). PKS does not
+  gate instruction fetch, so text executability is still W^X/seal.
 - **Fault containment.** Both JIT backends anchor the entry stack for every
   program (`r10` / `x26`, preserved across kfunc calls) and emit a fault
-  epilogue; `jit_glue` registers a whole-body abort range with the extable
-  beside the exact probe/arena sites. A non-probe data fault in the body —
-  the domain fence refusing a wild access is the designed case — stops the
-  program as `Trap::DomainFault` instead of panicking. Prologue/epilogue
-  faults and faults in kernel text (interpreter, kfunc shims) stay fatal.
+  epilogue; `jit_glue` registers exact prologue entries (stage epilogues
+  undo exactly the stack movement before the faulting save/store), exact
+  arena sites, and an abort range covering body and epilogues up to the
+  fault epilogue itself. An enforcement fault in the interpreter or a
+  kfunc shim is contained by the domain-fault trampoline
+  (`domain::run_guarded`, armed around interp drive, native invoke and
+  each sleepable poll; the `Confined` guard stays outside so its drop
+  still runs). All of these stop the program as `Trap::DomainFault`
+  instead of panicking; a fault inside the fault epilogue itself stays
+  fatal rather than looping.
 - **Proof.** `smoke_bpf_domain_confines_cross_domain_writes` (`bpf`, x86_64):
   under `crate::domain::enter()`, a store into a `SCHED`-tagged page takes a
   PK-`#PF` (vector 14, error-code bit 5) while a store into a `BPF`-tagged page
@@ -402,8 +412,9 @@ unnecessary. The AMD PCID and aarch64 MTE backends are now wired (the x86_64 sea
 dispatches PKS/PCID; the aarch64 seam does a structural MTE save). Remaining:
 subsystem memory-tagging (which turns the fence from "isolates BPF from other
 domains" into "protects the cap table", once `capabilities/` tags its table into
-`CAPS`), map-storage keying (needs the §5/§10.4 cross-domain map-sharing call:
-native consumers in another domain would fault on BPF-keyed map bytes),
-alias-complete tagging of arena/text frames, sleepable heap-stack keying, and —
-for MTE — the Stage-3 tag-aware allocator that upgrades the structural save into
-real tag-fault enforcement.
+`CAPS`) and — for MTE — the Stage-3 tag-aware allocator that upgrades the
+structural save into real tag-fault enforcement. PKS verification: the
+BPF-specific fixture (`smoke_bpf_pks_verify_*`, TCG-runnable, skips without
+PKS/MTE) proves leaf+alias keys and contained foreign-scope/interp faults;
+the generic opt-in instrument is separate, and the silicon run is the
+operator's.

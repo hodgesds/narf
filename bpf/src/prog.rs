@@ -1714,7 +1714,8 @@ impl BpfProg {
             vm = vm.with_sk_msg();
         }
         let stats_start = crate::stats::run_start();
-        let outcome = crate::interp::drive(vm.run());
+        let outcome = crate::domain::run_guarded(|| crate::interp::drive(vm.run()))
+            .unwrap_or(Outcome::Trapped(crate::interp::Trap::DomainFault { at: 0 }));
         self.record(outcome, stats_start);
         Some((outcome, vm.hook_context_words()))
     }
@@ -1995,7 +1996,8 @@ impl BpfProg {
         .with_xdp_buff(frags)
         .with_xdp_meta(Some(*meta));
         let stats_start = crate::stats::run_start();
-        let outcome = crate::interp::drive(vm.run());
+        let outcome = crate::domain::run_guarded(|| crate::interp::drive(vm.run()))
+            .unwrap_or(Outcome::Trapped(crate::interp::Trap::DomainFault { at: 0 }));
         self.record(outcome, stats_start);
         Some((outcome, vm.context_words()))
     }
@@ -2034,7 +2036,8 @@ impl BpfProg {
         .with_packet_region(region)
         .with_xdp_meta(meta.copied());
         let stats_start = crate::stats::run_start();
-        let outcome = crate::interp::drive(vm.run());
+        let outcome = crate::domain::run_guarded(|| crate::interp::drive(vm.run()))
+            .unwrap_or(Outcome::Trapped(crate::interp::Trap::DomainFault { at: 0 }));
         self.record(outcome, stats_start);
         Some((outcome, vm.context_words()))
     }
@@ -2189,7 +2192,8 @@ impl BpfProg {
         // An atomic program cannot reach an await point, so the future
         // completes on its first poll and `drive` never spins.
         let stats_start = crate::stats::run_start();
-        let outcome = crate::interp::drive(vm.run());
+        let outcome = crate::domain::run_guarded(|| crate::interp::drive(vm.run()))
+            .unwrap_or(Outcome::Trapped(crate::interp::Trap::DomainFault { at: 0 }));
         self.record(outcome, stats_start);
         Some(outcome)
     }
@@ -2300,14 +2304,23 @@ impl BpfProg {
         // runtime bounds checks sound; for arena accesses specifically it is the
         // slot's guards plus the exception table registered before the text was
         // sealed.
-        let packed = unsafe {
-            entry(
-                top,
-                ctx.as_ptr() as u64,
-                self.initial_fuel,
-                slot_base,
-                continuation as *mut narf_bpf_jit::NativeContinuation as u64,
-            )
+        // Guarded: a kfunc shim enforcement fault (the extable
+        // covers the JIT body itself) is contained and reported
+        // as DOMAIN_FAULT instead of panicking.
+        let packed = match crate::domain::run_guarded(|| {
+            // SAFETY: as above.
+            unsafe {
+                entry(
+                    top,
+                    ctx.as_ptr() as u64,
+                    self.initial_fuel,
+                    slot_base,
+                    continuation as *mut narf_bpf_jit::NativeContinuation as u64,
+                )
+            }
+        }) {
+            Ok(packed) => packed,
+            Err(()) => return Some((0, narf_bpf_jit::status::DOMAIN_FAULT)),
         };
         // SysV's rax:rdx pair: low half is R0 (or, on an arena fault, the
         // offending handle), high half a status code. Reported out of band
@@ -2463,12 +2476,21 @@ impl BpfProg {
     /// This is the privileged introspection view behind
     /// `bpf_prog_info.jited_prog_insns`; execution continues to enter through
     /// the sealed image owned by the program.
-    #[inline]
     #[must_use]
-    pub fn jited_bytes(&self) -> &[u8] {
+    pub fn jited_bytes(&self) -> alloc::vec::Vec<u8> {
         self.jit
             .as_ref()
-            .map_or(&[], crate::jit_glue::JitImage::text)
+            .map_or_else(alloc::vec::Vec::new, crate::jit_glue::JitImage::text_copy)
+    }
+
+    /// Entry VA of the native image, 0 when interpreted. For perf
+    /// notes; reading the bytes goes through [`Self::jited_bytes`].
+    #[inline]
+    #[must_use]
+    pub fn jited_addr(&self) -> u64 {
+        self.jit
+            .as_ref()
+            .map_or(0, crate::jit_glue::JitImage::entry_addr)
     }
 
     /// Run the program on a heap stack owned by the caller's future.
@@ -2557,7 +2579,9 @@ impl BpfProg {
             let (value, status) = crate::domain::run_sleepable(async {
                 self.invoke_native_on_stack(&ctx, slot_base, stack, &mut continuation)
             })
-            .await?;
+            .await
+            .flatten()
+            .unwrap_or((0, narf_bpf_jit::status::DOMAIN_FAULT));
 
             if status != narf_bpf_jit::status::SUSPEND {
                 return Some(Self::native_terminal_outcome(value, status));
@@ -2607,7 +2631,9 @@ impl BpfProg {
             // The typed shim is polled inside BPF confinement just like the
             // interpreter's `.await`. Returning Pending drops the guard before
             // the executor can migrate this invocation.
-            let result = crate::domain::run_sleepable(future).await;
+            let Some(result) = crate::domain::run_sleepable(future).await else {
+                return Some(Outcome::Trapped(crate::interp::Trap::DomainFault { at: 0 }));
+            };
             continuation.regs[0] = result;
             continuation.regs[1..6].fill(0);
         }
@@ -2671,7 +2697,9 @@ impl BpfProg {
         .with_arenas(self.arenas())
         .with_map_indices(&self.map_indices);
         let stats_start = crate::stats::run_start();
-        let outcome = crate::domain::run_sleepable(vm.run()).await;
+        let outcome = crate::domain::run_sleepable(vm.run())
+            .await
+            .unwrap_or(Outcome::Trapped(crate::interp::Trap::DomainFault { at: 0 }));
         self.record(outcome, stats_start);
         Some(outcome)
     }

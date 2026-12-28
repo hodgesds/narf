@@ -31,6 +31,8 @@ pub mod as_origin;
 pub mod boot_stack_inventory;
 pub mod bpf_arena;
 pub mod bpf_extable;
+pub mod bpf_map_store;
+pub mod bpf_scope;
 pub mod bpf_stack;
 pub mod bpf_text;
 pub mod buddy;

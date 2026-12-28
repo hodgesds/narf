@@ -406,6 +406,9 @@ pub fn reserve_kernel_slots() -> Result<(), TextError> {
             // are mapped keyed/tagged there, in every address space a
             // driver scope can run in.
             crate::slab::domain::SLAB_L0_SLOT,
+            // BPF map storage (`bpf_map_store`): BPF-keyed map bytes,
+            // confined to FRAME+BPF clones under PCID like text/arena.
+            crate::bpf_map_store::MAP_STORE_L0_SLOT,
         ] {
             // SAFETY: `root` is the live kernel PML4, identity-reachable
             // (page tables live in low RAM), and we are single-threaded on the
@@ -432,6 +435,7 @@ pub fn reserve_kernel_slots() -> Result<(), TextError> {
             crate::domain_heap::HEAP_L0_SLOT,
             crate::kstack::KSTACK_L0_SLOT,
             crate::slab::domain::SLAB_L0_SLOT,
+            crate::bpf_map_store::MAP_STORE_L0_SLOT,
         ] {
             // SAFETY: same as x86_64 — live kernel root, single-threaded BSP.
             unsafe { reserve_slot_aarch64(root, slot)? };
@@ -539,6 +543,12 @@ struct Pack {
     /// `copy_nonoverlapping` is correct; once it is true the only writable
     /// address is the transient poke window.
     alias_ro: bool,
+    /// `true` once every kernel alias of this pack's frames carries
+    /// the BPF protection key (x86_64). Writes then go through the
+    /// poke window exactly as they do once `alias_ro` is set: the
+    /// linear alias is no longer FRAME-reachable. Cleared (with the
+    /// key) in `release_pack_backing` before frames are reused.
+    alias_keyed: bool,
 }
 
 impl Pack {
@@ -638,6 +648,16 @@ impl Pack {
         huge.into_iter().chain(small.into_iter().flatten())
     }
 
+    /// Every backing frame, for alias keying.
+    fn frames(&self) -> Vec<crate::frame::PhysFrame> {
+        match &self.backing {
+            Backing::Huge(h) => (0..self.len / 4096)
+                .map(|i| crate::frame::PhysFrame::containing(PhysAddr::new(h.phys() + i * 4096)))
+                .collect(),
+            Backing::Small(frames) => frames.clone(),
+        }
+    }
+
     /// Can every extent of this pack have its kernel alias made read-only?
     ///
     /// All-or-nothing on purpose: a pack half of whose frames stayed writable
@@ -657,7 +677,7 @@ impl Pack {
     /// the reason `seal` making the alias read-only does not break the second
     /// and subsequent allocations in a pack.
     fn write_at(&self, off: u64, bytes: &[u8]) -> Result<(), TextError> {
-        if self.alias_ro {
+        if self.alias_ro || self.alias_keyed {
             let mut done = 0usize;
             let mut cur = off;
             while done < bytes.len() {
@@ -864,7 +884,7 @@ pub fn write(a: &TextAlloc, off: usize, bytes: &[u8]) -> Result<(), TextError> {
 /// Idempotent per pack. The permission flip happens once — the first program
 /// sealed in a pack seals the whole pack, exactly as Linux's prog pack is
 /// RO+X from creation with the unallocated remainder full of trap bytes. Later
-/// allocations in the same pack still write through the identity alias, so
+/// allocations in the same pack still write through the poke window, so
 /// nothing needs to un-seal.
 ///
 /// **A consequence worth stating plainly:** because the flip is per *pack*, an
@@ -1141,7 +1161,7 @@ fn fill_traps(a: &TextAlloc) -> Result<(), TextError> {
 }
 
 fn fill_traps_raw(p: &Pack, start: u64, span: u64) {
-    if p.alias_ro {
+    if p.alias_ro || p.alias_keyed {
         // A freed program in a sealed pack still has to be poisoned, and by
         // then the linear alias is read-only — so this goes through the same
         // transient window `write` uses. Best-effort, like the rest of the
@@ -1205,7 +1225,7 @@ unsafe fn new_pack(root: PhysAddr, node: usize, need: u64) -> Result<Pack, TextE
             // VA inside the reserved window, and `h.phys()` is a naturally
             // aligned 2 MiB frame the pool just handed us exclusively.
             unsafe { map_pack_huge(root, base, h.phys())? };
-            let p = Pack {
+            let mut p = Pack {
                 base,
                 len: PACK_HUGE_BYTES,
                 backing: Backing::Huge(h),
@@ -1213,8 +1233,20 @@ unsafe fn new_pack(root: PhysAddr, node: usize, need: u64) -> Result<Pack, TextE
                 used: 0,
                 sealed: false,
                 alias_ro: false,
+                alias_keyed: false,
             };
+            // Trap-fill through the alias first, then key every
+            // alias BPF: from here writes route through the poke
+            // window and no FRAME-keyed alias of the text exists.
             fill_traps_raw(&p, 0, p.len);
+            if !key_pack_aliases(&p) {
+                // SAFETY: just created, no allocations, VA unissued
+                // to any program.
+                unsafe { unmap_pack(&p) };
+                release_pack_backing(&mut p);
+                return Err(TextError::MapFailed);
+            }
+            p.alias_keyed = alias_keying_applies();
             Ok(p)
         }
         Err(_) => {
@@ -1269,7 +1301,7 @@ unsafe fn new_pack(root: PhysAddr, node: usize, need: u64) -> Result<Pack, TextE
                     return Err(e);
                 }
             }
-            let p = Pack {
+            let mut p = Pack {
                 base,
                 len: PACK_SMALL_BYTES,
                 backing: Backing::Small(frames),
@@ -1280,14 +1312,29 @@ unsafe fn new_pack(root: PhysAddr, node: usize, need: u64) -> Result<Pack, TextE
                 used: 0,
                 sealed: false,
                 alias_ro: false,
+                alias_keyed: false,
             };
             fill_traps_raw(&p, 0, p.len);
+            if !key_pack_aliases(&p) {
+                // SAFETY: as the hugepage arm.
+                unsafe { unmap_pack(&p) };
+                release_pack_backing(&mut p);
+                return Err(TextError::MapFailed);
+            }
+            p.alias_keyed = alias_keying_applies();
             Ok(p)
         }
     }
 }
 
 fn release_pack_backing(p: &mut Pack) {
+    // Clear the BPF alias key before any frame is reused; if the
+    // clear fails the backing is leaked rather than returned to
+    // the buddy/hugepage pool still keyed.
+    if p.alias_keyed && !clear_pack_aliases(p) {
+        return;
+    }
+    p.alias_keyed = false;
     match core::mem::replace(&mut p.backing, Backing::Small(Vec::new())) {
         Backing::Huge(h) => crate::hugepage::free_hugepage(h),
         Backing::Small(frames) => {
@@ -1300,26 +1347,61 @@ fn release_pack_backing(p: &mut Pack) {
 
 // ── Arch-specific mapping ──────────────────────────────────────────────
 
-/// The protection-key bits a BPF text leaf carries: `DomainId::BPF` when
-/// PKS is live, none otherwise (PK bits are meaningful only after PKS is
-/// enabled). PKS gates data loads/stores, not instruction fetch, so keying
-/// the leaf does not change who can *execute* the text — W^X and the seal
-/// still govern that. What it closes is the data path: a foreign domain
-/// scope can no longer read program text (or, before the seal, write it)
-/// through the text window VA, and a confined program's wild store into
-/// its own text faults on the key as well as on the read-only seal. The
-/// kernel writes text through the identity alias / poke window, never
-/// through this VA, so keying it costs the load path nothing. That alias
-/// stays FRAME-keyed (read-only after the seal); alias-complete tagging
-/// is the same named remainder as for the arena window.
+/// The protection-key bits a BPF text leaf carries: always
+/// `DomainId::BPF`. PK bits are inert until CR4.PKS is set, so a
+/// pack mapped before PKS goes live is already keyed when it does.
+/// PKS gates data loads/stores, not instruction fetch, so keying
+/// the leaf does not change who can *execute* the text — W^X and
+/// the seal govern that. What it closes is the data path: a
+/// foreign domain scope cannot read program text (or, before the
+/// seal, write it) through the text window VA, and the direct-map
+/// alias is keyed the same way at pack creation
+/// (`key_pack_aliases`), with writes routed through the poke
+/// window from then on. On aarch64 there is no per-alias key and
+/// text granules stay untagged, as module text does: instruction
+/// fetch is not tag-checked and a tagged data path would need
+/// every reader to carry the tag; W^X plus the seal govern there.
 #[cfg(target_arch = "x86_64")]
 fn bpf_text_pk() -> crate::x86_64::paging::PtFlags {
-    use crate::x86_64::paging::PtFlags;
-    if narf_arch::x86_64::pks::is_active() {
-        PtFlags::pk(narf_lib::id::DomainId::BPF.raw())
-    } else {
-        PtFlags::EMPTY
+    crate::x86_64::paging::PtFlags::pk(narf_lib::id::DomainId::BPF.raw())
+}
+
+/// Whether alias keying exists on this arch.
+#[cfg(target_arch = "x86_64")]
+const fn alias_keying_applies() -> bool {
+    true
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+const fn alias_keying_applies() -> bool {
+    false
+}
+
+/// Key every kernel alias of the pack's frames to the BPF domain,
+/// one batched `pageattr` call per pack.
+#[cfg(target_arch = "x86_64")]
+fn key_pack_aliases(p: &Pack) -> bool {
+    // SAFETY: pack frames exclusively owned, cleared before reuse.
+    unsafe {
+        crate::pageattr::set_pages_protection_key(&p.frames(), narf_lib::id::DomainId::BPF.raw())
+            .is_ok()
     }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn key_pack_aliases(_p: &Pack) -> bool {
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+fn clear_pack_aliases(p: &Pack) -> bool {
+    // SAFETY: exactly the frames key_pack_aliases tagged.
+    unsafe { crate::pageattr::clear_pages_protection_key(&p.frames()).is_ok() }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn clear_pack_aliases(_p: &Pack) -> bool {
+    true
 }
 
 #[cfg(target_arch = "x86_64")]

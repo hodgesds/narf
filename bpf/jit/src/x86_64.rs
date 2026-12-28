@@ -1043,12 +1043,15 @@ fn emit_pass(
     }
     out.push(e.len());
 
-    // The abort span is the emitted body: from the first instruction (the
-    // prologue has anchored `rsp` in `r10` by then) to the first epilogue.
-    // A fault in the prologue itself — a stack push against the guard — is
-    // outside it and stays fatal, as is a fault in any epilogue.
+    // The abort span covers the body and every epilogue up to the
+    // fault epilogue: a fault while unwinding (a corrupted `rsp`, a
+    // stack page the fence refuses) resumes at the fault epilogue,
+    // which resets `rsp` to the anchor and unwinds again. Prologue
+    // faults carry exact entries to stage epilogues below. A fault
+    // in the fault epilogue itself stays fatal — resuming there
+    // would loop, and a stack page that faults the pops faults
+    // every retry identically.
     let body_lo = out.first().copied().unwrap_or_else(|| e.len());
-    let body_hi = e.len();
     emit_epilogue(&mut e, reserve);
     let oof_at = e.len();
     emit_oof_epilogue(&mut e, reserve, needs_anchor);
@@ -1073,14 +1076,49 @@ fn emit_pass(
     if !return_points.is_empty() {
         emit_bad_call_state_epilogue(&mut e, reserve, needs_anchor);
     }
+    let stages_at = e.len();
+    // Stage epilogues for prologue faults, one per distinct stack
+    // undo, then patch the exact entries at them. Callee-saved
+    // registers are unclobbered at every pre-anchor fault site, so
+    // a stage epilogue only restores `rsp` to its entry value,
+    // reports DOMAIN_FAULT and returns — no pops, which is the
+    // point: the saves themselves may be what faulted.
+    let mut stages: Vec<(u32, u32)> = Vec::new();
+    for f in &e.faults {
+        if f.prologue && f.fixup_off != u32::MAX && !stages.iter().any(|(u, _)| *u == f.fixup_off) {
+            stages.push((f.fixup_off, 0));
+        }
+    }
+    for stage in &mut stages {
+        stage.1 = e.len();
+        if stage.0 != 0 {
+            emit_rsp_adjust(&mut e, 0, stage.0 as i32);
+        }
+        mov_reg_imm64(&mut e, hr::RAX, 0);
+        mov_reg_imm64(&mut e, hr::RDX, status::DOMAIN_FAULT as i64);
+        e.b(0xC3); // ret
+    }
     let fault_at = e.len();
     emit_fault_epilogue(&mut e, reserve, needs_anchor);
-    if body_lo < body_hi {
+    if body_lo < stages_at {
         e.abort = Some(AbortRange {
             lo_off: body_lo,
-            hi_off: body_hi,
+            hi_off: stages_at,
             resume_off: fault_at,
         });
+    }
+    for f in &mut e.faults {
+        if f.prologue {
+            f.fixup_off = if f.fixup_off == u32::MAX {
+                fault_at
+            } else {
+                stages
+                    .iter()
+                    .find(|(u, _)| *u == f.fixup_off)
+                    .map(|(_, at)| *at)
+                    .expect("stage emitted for every prologue undo")
+            };
+        }
     }
 
     // An arena fault site resumes at the arena epilogue, never at the next
@@ -1231,10 +1269,13 @@ fn emit_resume_stub(e: &mut Emit, point: SuspendPoint, relocs: &mut Vec<Reloc>) 
     // r11 still holds the hidden continuation pointer selected by the entry
     // dispatcher. Clear the id before resuming so stale state cannot be reused.
     mov_reg_imm64(e, hr::RCX, 0);
+    record_prologue_fault(e, u32::MAX);
     store_reg(e, hr::R11, CONT_RESUME_ID_OFF, hr::RCX);
     for (idx, reg) in REGS.iter().copied().enumerate() {
+        record_prologue_fault(e, u32::MAX);
         load_reg(e, reg, hr::R11, CONT_REGS_OFF + idx as i32 * 8);
     }
+    record_prologue_fault(e, u32::MAX);
     load_reg(e, hr::R12, hr::R11, CONT_FUEL_OFF);
     e.b(0xE9);
     let at = e.len();
@@ -1398,7 +1439,11 @@ fn emit_prologue(
     // the *caller's* frame pointer on every invocation, which then misbehaved
     // after the program returned cleanly. Worst failure class there is:
     // executes, corrupts elsewhere, blames someone else.
-    for r in [hr::RBP, hr::RBX, hr::R12, hr::R13, hr::R14, hr::R15] {
+    for (i, r) in [hr::RBP, hr::RBX, hr::R12, hr::R13, hr::R14, hr::R15]
+        .into_iter()
+        .enumerate()
+    {
+        record_prologue_fault(e, i as u32 * 8);
         if r >= 8 {
             e.b(0x41);
         }
@@ -1414,6 +1459,7 @@ fn emit_prologue(
     // reaches the base and a fault epilogue can reset `rsp`. See [`hr::R10`]. A
     // program without an arena leaves both instructions (and `r10`) out.
     if uses_arena {
+        record_prologue_fault(e, 48 + reserve as u32);
         // mov [rsp + ARENA_BASE_SLOT], rcx
         e.rex(true, hr::RCX, hr::RSP);
         e.b(0x89);
@@ -1422,6 +1468,7 @@ fn emit_prologue(
     if let Some(slot) = state_slot {
         // SysV arg 5 is r8, which also maps BPF R4. Park it before the program
         // can overwrite R4; the pointer never becomes a BPF-visible value.
+        record_prologue_fault(e, 48 + reserve as u32);
         store_reg(e, hr::RSP, slot, hr::R8);
     }
     if needs_anchor {
@@ -1431,7 +1478,9 @@ fn emit_prologue(
     }
 
     if let Some(slot) = state_slot {
+        record_prologue_fault(e, u32::MAX);
         load_reg(e, hr::R11, hr::R10, slot);
+        record_prologue_fault(e, u32::MAX);
         load_reg(e, hr::RCX, hr::R11, CONT_RESUME_ID_OFF);
         // test rcx, rcx; je initial-entry setup.
         e.rex(true, hr::RCX, hr::RCX);
@@ -1456,8 +1505,10 @@ fn emit_prologue(
         e.patch_rel32_to_here(initial.0, initial.1);
         // Initial entry owns a fresh logical BPF call stack. Resume stubs jump
         // over this reset and retain the frames captured before suspension.
+        record_prologue_fault(e, u32::MAX);
         load_reg(e, hr::R11, hr::R10, slot);
         mov_reg_imm64(e, hr::RCX, 0);
+        record_prologue_fault(e, u32::MAX);
         store_reg(e, hr::R11, CONT_CALL_DEPTH_OFF, hr::RCX);
     }
 
@@ -2385,11 +2436,28 @@ fn emit_insn(
 /// `dst_host_reg` is `None`: an arena fault does not resume into the program, so
 /// there is no destination whose value would ever be read — zeroing one would be
 /// the "zero and continue" shape this deliberately is not.
+/// Record a prologue memory instruction at the current offset.
+/// `undo` is how far `rsp` sits below its entry value when the
+/// instruction faults (a faulting push leaves `rsp` unchanged, so
+/// for push `i` it is `8*i`); `u32::MAX` means the anchor is set
+/// and the ordinary fault epilogue can unwind. Patched to a stage
+/// epilogue by [`emit_pass`].
+fn record_prologue_fault(e: &mut Emit, undo: u32) {
+    e.faults.push(FaultEntry {
+        fault_off: e.len(),
+        fixup_off: undo,
+        dst_host_reg: None,
+        arena: false,
+        prologue: true,
+    });
+}
+
 fn record_fault(e: &mut Emit, fault_off: u32) {
     e.faults.push(FaultEntry {
         fault_off,
         fixup_off: 0,
         dst_host_reg: None,
         arena: true,
+        prologue: false,
     });
 }
