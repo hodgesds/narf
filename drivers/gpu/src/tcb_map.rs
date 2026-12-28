@@ -35,6 +35,12 @@ impl<K, V> TcbMap<K, V> {
         }
     }
 
+    /// Room for `additional` more keys, or an error where there is no memory
+    /// for them. For a map that a program fills, before [`Self::insert`].
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), ()> {
+        self.entries.try_reserve(additional)
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -189,6 +195,12 @@ impl<K, V> TcbSortedMap<K, V> {
         Self {
             entries: TcbVec::new(),
         }
+    }
+
+    /// Room for `additional` more keys, or an error where there is no memory
+    /// for them. For a map that a program fills, before [`Self::insert`].
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), ()> {
+        self.entries.try_reserve(additional)
     }
 
     pub fn len(&self) -> usize {

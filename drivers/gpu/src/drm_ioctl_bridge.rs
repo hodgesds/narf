@@ -2795,35 +2795,35 @@ fn handle_getresources(
         // SAFETY: Valid MMIO bounds or trusted driver environment
         unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const DrmModeCardResUapi) };
 
-    let mut card_guard = mode_state.lock();
-    // Run the existing dispatch path for the count fields.
-    let result = dispatch(&mut card_guard, 0xA0, &[], ctx).map_err(map_err)?;
-    let res = match result {
-        DrmIoctlResult::GetResources(r) => r,
-        _ => return Err(FsError::Unsupported),
+    let (res, crtcs, connectors, encoders, fbs) = {
+        let mut card = mode_state.lock();
+        // Run the existing dispatch path for the count fields.
+        let res = match dispatch(&mut card, 0xA0, &[], ctx).map_err(map_err)? {
+            DrmIoctlResult::GetResources(r) => r,
+            _ => return Err(FsError::Unsupported),
+        };
+        // The numbers as they are now. They are written once the card is
+        // free: a store to user memory can fault, and wait.
+        let crtcs: Vec<u32> = card.crtc_ids().collect();
+        let connectors: Vec<u32> = card.connector_ids().collect();
+        let encoders: Vec<u32> = card.encoder_ids().collect();
+        let fbs: Vec<u32> = card.framebuffers.iter().map(|f| f.id).collect();
+        (res, crtcs, connectors, encoders, fbs)
     };
-    // Re-borrow the locked Card for the ID write helpers below.
-    let card = &*card_guard;
 
     // Helper to write an id array to user memory iff (a) the user
     // supplied a non-null ptr and (b) the user-supplied count is
-    // greater than zero.
-    fn write_ids(
-        uptr: u64,
-        user_count: u32,
-        ids: impl Iterator<Item = u32>,
-    ) -> Result<(), FsError> {
+    // greater than zero. The count only ever makes it shorter: it is the
+    // caller's, and up to 2^32.
+    fn write_ids(uptr: u64, user_count: u32, ids: &[u32]) -> Result<(), FsError> {
         if uptr == 0 || user_count == 0 {
             return Ok(());
         }
-        let cap = user_count as usize;
-        let mut buf: Vec<u8> = Vec::with_capacity(cap * 4);
-        for (i, id) in ids.enumerate() {
-            if i >= cap {
-                break;
-            }
-            buf.extend_from_slice(&id.to_le_bytes());
-        }
+        let buf: Vec<u8> = ids
+            .iter()
+            .take(user_count as usize)
+            .flat_map(|id| id.to_le_bytes())
+            .collect();
         // SAFETY: `uptr` is the user-supplied id-array out-pointer, non-null
         // (checked above); `buf` holds at most `cap` (= `user_count`) ids of
         // 4 bytes each, so we never write past the `user_count`-element
@@ -2832,18 +2832,10 @@ fn handle_getresources(
         unsafe { copy_out(uptr as usize, &buf) }
     }
 
-    write_ids(req.crtc_id_ptr, req.count_crtcs, card.crtc_ids())?;
-    write_ids(
-        req.connector_id_ptr,
-        req.count_connectors,
-        card.connector_ids(),
-    )?;
-    write_ids(req.encoder_id_ptr, req.count_encoders, card.encoder_ids())?;
-    write_ids(
-        req.fb_id_ptr,
-        req.count_fbs,
-        card.framebuffers.iter().map(|f| f.id),
-    )?;
+    write_ids(req.crtc_id_ptr, req.count_crtcs, &crtcs)?;
+    write_ids(req.connector_id_ptr, req.count_connectors, &connectors)?;
+    write_ids(req.encoder_id_ptr, req.count_encoders, &encoders)?;
+    write_ids(req.fb_id_ptr, req.count_fbs, &fbs)?;
 
     // Write back the canonical counts + dims.
     req.count_fbs = res.count_fbs;
@@ -2854,7 +2846,6 @@ fn handle_getresources(
     req.max_width = res.max_width;
     req.min_height = res.min_height;
     req.max_height = res.max_height;
-    drop(card_guard);
 
     let out_bytes: [u8; core::mem::size_of::<DrmModeCardResUapi>()] =
         // SAFETY: `DrmModeCardResUapi` is a `#[repr(C)]` POD of plain integer /
@@ -10561,7 +10552,7 @@ fn present_intel_frame(card_index: u32, frame: &IntelFrame) -> Result<(), FsErro
     if !object.sync_for_cpu_read() {
         return Err(crate::intel_gpu_user::io_error());
     }
-    let pages: Vec<u64> = object.pages().collect();
+    let pages = object.page_list()?;
     let size = object.size();
     blit_rows_to_scanout(
         card_index,

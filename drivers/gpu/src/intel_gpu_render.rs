@@ -1802,43 +1802,56 @@ impl RenderFile {
                 if u64_at(&request, 0) != 0 || u32_at(&request, 8) != 0 {
                     return Err(FsError::InvalidData);
                 }
-                let mut namespaces = self.namespaces.lock();
                 if cmd == abi::GEM_VM_DESTROY {
-                    namespaces
-                        .vms
-                        .remove(&u32_at(&request, 12))
-                        .ok_or(FsError::NotFound)?;
-                } else {
+                    let vm = self.namespaces.lock().vms.remove(&u32_at(&request, 12));
+                    return vm.map(drop).ok_or(FsError::NotFound);
+                }
+                let id = {
+                    let mut namespaces = self.namespaces.lock();
                     if namespaces.vms.len() >= MAX_VMS {
                         return Err(FsError::OutOfMemory);
                     }
                     let id = namespaces.next_vm;
-                    let next = id.checked_add(1).ok_or(FsError::OutOfMemory)?;
-                    put32(&mut request, 12, id);
-                    user.write(arg, &request)?;
-                    namespaces
-                        .vms
-                        .insert(id, narf_lib::tcb_arena::TcbArc::new(Vm { _identity: id }));
-                    namespaces.next_vm = next;
+                    namespaces.next_vm = id.checked_add(1).ok_or(FsError::OutOfMemory)?;
+                    id
+                };
+                put32(&mut request, 12, id);
+                let vm = narf_lib::tcb_arena::TcbArc::new(Vm { _identity: id });
+                // The copy can fault and wait, so it holds no lock. The VM is
+                // found only once it worked; the number of one that is not
+                // made is the next again, unless another was taken meanwhile.
+                let copied = user.write(arg, &request);
+                let mut namespaces = self.namespaces.lock();
+                let made = copied.and_then(|()| {
+                    if namespaces.vms.len() >= MAX_VMS {
+                        return Err(FsError::OutOfMemory);
+                    }
+                    namespaces.vms.insert(id, vm);
+                    Ok(())
+                });
+                if made.is_err() && namespaces.next_vm == id + 1 {
+                    namespaces.next_vm = id;
                 }
-                Ok(())
+                made
             }
             abi::GET_RESET_STATS => {
                 let mut request = read(user, arg, 24)?;
                 if u32_at(&request, 4) != 0 || u32_at(&request, 20) != 0 {
                     return Err(FsError::InvalidData);
                 }
-                let mut namespaces = self.namespaces.lock();
-                namespaces.initialize();
-                let context = namespaces
-                    .contexts
-                    .get_mut(&u32_at(&request, 0))
-                    .ok_or(FsError::NotFound)?;
-                context.finalized = true;
-                let (active, pending) = context.users().iter().fold((0u32, 0u32), |sum, user| {
-                    let (active, pending) = user.reset_stats();
-                    (sum.0.saturating_add(active), sum.1.saturating_add(pending))
-                });
+                let (active, pending) = {
+                    let mut namespaces = self.namespaces.lock();
+                    namespaces.initialize();
+                    let context = namespaces
+                        .contexts
+                        .get_mut(&u32_at(&request, 0))
+                        .ok_or(FsError::NotFound)?;
+                    context.finalized = true;
+                    context.users().iter().fold((0u32, 0u32), |sum, user| {
+                        let (active, pending) = user.reset_stats();
+                        (sum.0.saturating_add(active), sum.1.saturating_add(pending))
+                    })
+                };
                 // Linux restricts the device-wide count to administrative
                 // callers. No such authority is granted by this render fd.
                 put32(&mut request, 8, 0);

@@ -279,7 +279,7 @@ impl GemObject {
 
     fn allocate(size: u64, offset: u64) -> Result<Self, FsError> {
         charge(size)?;
-        let mut frames = Vec::new();
+        let mut frames = narf_lib::tcb_arena::TcbVec::new();
         if let Err(err) = frames
             .try_reserve_exact((size / PAGE) as usize)
             .map_err(|_| FsError::OutOfMemory)
@@ -291,7 +291,7 @@ impl GemObject {
             let frame = match alloc_frame_above_min() {
                 Ok(frame) => frame,
                 Err(_) => {
-                    for frame in frames.drain(..) {
+                    for frame in core::mem::take(&mut frames) {
                         free_frame(frame);
                     }
                     LIVE_BYTES.fetch_sub(size, Ordering::AcqRel);
@@ -310,7 +310,7 @@ impl GemObject {
         }
         Ok(Self {
             backing: IrqSafeSpinLock::new(GemBacking {
-                frames: frames.into_iter().collect(),
+                frames,
                 vram: None,
                 ccs_backup: None,
                 foreign: narf_lib::tcb_arena::TcbVec::new(),
@@ -626,7 +626,7 @@ impl GemObject {
         let mut object = Self::allocate(0, 0)?;
         charge(size)?;
         object.size = size;
-        object.pins = pins.into_iter().collect();
+        object.pins = pins;
         object.vm_owner = Some(vm);
         Ok(narf_lib::tcb_arena::TcbArc::new(object))
     }
@@ -643,7 +643,7 @@ impl GemObject {
         let mut object = Self::allocate(0, 0)?;
         charge(size)?;
         object.size = size;
-        object.pins = pins.into_iter().collect();
+        object.pins = pins;
         object.read_only = read_only;
         object.vm_owner = None;
         Ok(narf_lib::tcb_arena::TcbArc::new(object))
@@ -767,13 +767,18 @@ impl GemObject {
         if self.import.is_none() || pages.len() as u64 * PAGE != self.size {
             return Err(FsError::InvalidData);
         }
+        let mut foreign = narf_lib::tcb_arena::TcbVec::new();
+        foreign
+            .try_reserve_exact(pages.len())
+            .map_err(|_| FsError::OutOfMemory)?;
+        foreign.extend(pages);
         let stale = {
             let mut backing = self.backing.lock();
             if !self.import_current(generation) {
                 return Err(FsError::WouldBlock);
             }
             backing.foreign_generation = generation;
-            core::mem::replace(&mut backing.foreign, pages.into_iter().collect())
+            core::mem::replace(&mut backing.foreign, foreign)
         };
         drop(stale);
         Ok(())
@@ -1088,6 +1093,26 @@ impl GemObject {
         }
     }
 
+    /// An empty list with room for the object's pages. [`Self::pages`] holds
+    /// the backing's lock, under which a list for an object of the caller's
+    /// size cannot be grown.
+    fn page_list_buffer<T>(&self) -> Result<Vec<T>, FsError> {
+        let pages = usize::try_from(self.size.div_ceil(PAGE)).map_err(|_| FsError::OutOfMemory)?;
+        let mut list = Vec::new();
+        list.try_reserve_exact(pages)
+            .map_err(|_| FsError::OutOfMemory)?;
+        Ok(list)
+    }
+
+    /// [`Self::pages`], as a list.
+    pub(crate) fn page_list(&self) -> Result<Vec<u64>, FsError> {
+        let mut list = self.page_list_buffer()?;
+        // An object has no more pages than its size says.
+        let room = list.capacity();
+        list.extend(self.pages().take(room));
+        Ok(list)
+    }
+
     /// A private requester mapping of system/WC/USERPTR backing. The list
     /// owns this object, so failed invalidation retains the backing and pins.
     /// CPU readers continue using `pages`/the WC or USERPTR CPU view.
@@ -1097,7 +1122,9 @@ impl GemObject {
         this: &narf_lib::tcb_arena::TcbArc<Self>,
         dma: &narf_io::DmaDevice,
     ) -> Result<Arc<narf_io::sg::PageList>, FsError> {
-        let (pages, pin) = {
+        // The size is the caller's, so this comes before any lock.
+        let mut pages = this.page_list_buffer()?;
+        let pin = {
             // Placement commits also take RESERVATIONS and check dma_pins.
             // Snapshot and pin before releasing it; map/invalidate outside it.
             let _reservation = RESERVATIONS.lock();
@@ -1118,8 +1145,9 @@ impl GemObject {
                 object.dma_pins.fetch_add(1, Ordering::AcqRel);
             }
             let pin = DmaPlacementPin(owners);
-            let pages: Vec<_> = this.pages().map(narf_memory::PhysAddr::new).collect();
-            (pages, pin)
+            let room = pages.capacity();
+            pages.extend(this.pages().map(narf_memory::PhysAddr::new).take(room));
+            pin
         };
         if pages.len() as u64 * PAGE != this.size || pages.is_empty() {
             return Err(FsError::WouldBlock);
@@ -1578,7 +1606,7 @@ impl GemObject {
             return Err(FsError::Busy);
         }
         let staging = GemObject::private_system(this.size)?;
-        let new: Vec<u64> = staging.pages().collect();
+        let new = staging.page_list()?;
         // xe_bo_move_notify: dynamic importers drop their mappings first.
         this.dma_buf.invalidate_mappings();
         let mut released = None;
@@ -2072,7 +2100,57 @@ impl GemState {
         })
     }
 
+    /// The next handle, for an object that is still to be reported to the
+    /// caller. No lookup finds it before [`Self::publish`].
+    fn reserve_handle(&self) -> Result<u32, FsError> {
+        let mut handles = self.handles.lock();
+        let handle = handles.next;
+        handles.next = handle.checked_add(1).ok_or(FsError::OutOfMemory)?;
+        Ok(handle)
+    }
+
+    /// Give back a [`Self::reserve_handle`] that came to nothing. It is the
+    /// next one again unless another was made meanwhile.
+    fn return_handle(&self, handle: u32) {
+        let mut handles = self.handles.lock();
+        if handles.next == handle + 1 {
+            handles.next = handle;
+        }
+    }
+
+    fn publish(
+        &self,
+        handle: u32,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
+    ) -> Result<(), FsError> {
+        let size = object.size;
+        let mut handles = self.handles.lock();
+        handles
+            .objects
+            .try_reserve(1)
+            .map_err(|()| FsError::OutOfMemory)?;
+        handles.objects.insert(handle, object);
+        handles.bytes += size;
+        Ok(())
+    }
+
+    /// `drm_gem_handle_create` and the copy of its result to the caller:
+    /// `report` writes to user memory, which can fault and wait, so no lock is
+    /// held around it. The object is found only once that worked.
+    fn report_and_publish(
+        &self,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
+        report: impl FnOnce(u32, u64) -> Result<(), FsError>,
+    ) -> Result<u32, FsError> {
+        let handle = self.reserve_handle()?;
+        report(handle, object.size)
+            .and_then(|()| self.publish(handle, object))
+            .inspect_err(|_| self.return_handle(handle))?;
+        Ok(handle)
+    }
+
     /// Report before publishing. EFAULT consumes neither a handle nor pages.
+    /// `report` runs without a lock.
     pub fn create(
         &self,
         size: u64,
@@ -2121,10 +2199,6 @@ impl GemState {
         if size == 0 {
             return Err(FsError::InvalidData);
         }
-        let mut handles = self.handles.lock();
-        if !self.capacity(&handles, size) {
-            return Err(FsError::OutOfMemory);
-        }
         // Allocation pressure: a system placement whose charge would
         // fail first runs this open's purgeable shrinker once, as Linux
         // reclaim runs the BO shrinker, then the allocation retries
@@ -2137,9 +2211,10 @@ impl GemState {
                 .checked_add(size)
                 .is_none_or(|next| next > charge_limit())
         {
-            Self::shrink_purgeable_locked(&mut handles);
+            Self::shrink_purgeable_locked(&mut self.handles.lock());
         }
-        let next = handles.next.checked_add(1).ok_or(FsError::OutOfMemory)?;
+        // Without the handle table's lock from here on: the size is the
+        // caller's, and so is the time to find and clear that many pages.
         // Global uniqueness lets imported objects keep one stable mmap
         // offset without colliding with this open's pre-existing objects.
         let offset = NEXT_MMAP
@@ -2185,13 +2260,8 @@ impl GemState {
             object.pat_index = Some(p);
         }
         let object = narf_lib::tcb_arena::TcbArc::new(object);
-        let handle = handles.next;
-        report(handle, size)?;
         let tracked = object.clone();
-        handles.objects.insert(handle, object);
-        handles.next = next;
-        handles.bytes += size;
-        drop(handles);
+        let handle = self.report_and_publish(object, report)?;
         if let Some(pool) = track_pool {
             pool.track(&tracked);
         }
@@ -2286,16 +2356,13 @@ impl GemState {
         }
         let pins = settled.ok_or(FsError::Busy)?;
 
-        let object = GemObject::from_userptr_pins(pins.into(), read_only)?;
-        let mut handles = self.handles.lock();
-        if !self.capacity(&handles, user_size) {
-            return Err(FsError::OutOfMemory);
-        }
-        let handle = handles.next;
-        handles.next = handle.checked_add(1).ok_or(FsError::OutOfMemory)?;
-        handles.objects.insert(handle, object);
-        handles.bytes += user_size;
-        Ok(handle)
+        let mut retained = narf_lib::tcb_arena::TcbVec::new();
+        retained
+            .try_reserve_exact(pins.len())
+            .map_err(|_| FsError::OutOfMemory)?;
+        retained.extend(pins);
+        let object = GemObject::from_userptr_pins(retained, read_only)?;
+        self.report_and_publish(object, |_, _| Ok(()))
     }
 
     /// Reserve storage without any BAR access or public handle. Cancellation before or
@@ -2390,6 +2457,10 @@ impl GemState {
             {
                 return Err(FsError::InvalidData);
             }
+            handles
+                .reserved
+                .try_reserve(1)
+                .map_err(|()| FsError::OutOfMemory)?;
             let handle = handles.next;
             handles.next = handle.checked_add(1).ok_or(FsError::OutOfMemory)?;
             assert!(handles.reserved.insert(handle, size).is_none());
@@ -2413,21 +2484,13 @@ impl GemState {
         if fence.result() != Some(Ok(())) || pending.object.ccs.load(Ordering::Acquire) != 2 {
             return Err(crate::intel_gpu_user::io_error());
         }
-        let mut handles = self.handles.lock();
-        let size = pending.object.size();
-        if !self.capacity(&handles, size) {
-            return Err(FsError::OutOfMemory);
-        }
-        let next = handles.next.checked_add(1).ok_or(FsError::OutOfMemory)?;
-        let handle = handles.next;
-        report(handle, size)?;
-        pending.object.ccs.store(4, Ordering::Release);
-        pending.object.set_preferred_vram();
         let tracked = pending.object.clone();
-        handles.objects.insert(handle, pending.object);
-        handles.next = next;
-        handles.bytes += size;
-        drop(handles);
+        let handle = self.report_and_publish(pending.object, |handle, size| {
+            report(handle, size)?;
+            tracked.ccs.store(4, Ordering::Release);
+            tracked.set_preferred_vram();
+            Ok(())
+        })?;
         if let Some(pool) = tracked.vram_pool() {
             pool.track(&tracked);
         }
@@ -2518,7 +2581,9 @@ impl GemState {
         let result = match (existing, next) {
             // A racing reimport won; this attachment detaches below.
             (Some(handle), _) => Ok(handle),
-            (None, Some(next)) if self.capacity(&handles, size) => {
+            (None, Some(next))
+                if self.capacity(&handles, size) && handles.objects.try_reserve(1).is_ok() =>
+            {
                 let handle = handles.next;
                 handles.next = next;
                 handles.objects.insert(handle, object.clone());
@@ -2547,7 +2612,7 @@ impl GemState {
         {
             return Ok(*handle);
         }
-        if !self.capacity(&handles, object.size) {
+        if !self.capacity(&handles, object.size) || handles.objects.try_reserve(1).is_err() {
             return Err(FsError::OutOfMemory);
         }
         let handle = handles.next;
@@ -2723,6 +2788,10 @@ impl VramPublication<'_> {
         {
             return Err(FsError::InvalidData);
         }
+        handles
+            .objects
+            .try_reserve(1)
+            .map_err(|()| FsError::OutOfMemory)?;
         let object = self.object.as_ref().ok_or(FsError::InvalidData)?;
         let mut quota = object.pending_quota.lock();
         let charge = quota.as_ref().ok_or(FsError::InvalidData)?;
