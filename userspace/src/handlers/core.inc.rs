@@ -18728,6 +18728,7 @@ pub fn wait_init() {
     // slot, so its dirty-page accounting does not linger for the next
     // task to claim the slot (see `dirty_throttle::release_task_throttle`).
     crate::user_task::register_thread_exit_observer(throttle_exit_observer);
+    crate::user_task::register_thread_exit_observer(exit_shm);
     // PROCESS-scoped (last thread of the group only): hand the process
     // to its parent (wait4 reap + SIGCHLD + waker) or auto-release if
     // orphaned. Gated on `group_dead` so a multi-threaded exit_group
@@ -25854,6 +25855,9 @@ struct ShmSegment {
     mode: u32,
     /// Creator's OUTER ProcessId (shmid_ds.shm_cpid), set at shmget.
     cpid: u64,
+    /// The task that made it, until that exits (`shm_creator`): it is among
+    /// the task's in [`SHM_CREATED`] while this is set.
+    creator: Option<u64>,
     /// OUTER ProcessId of the last shmat (shmid_ds.shm_lpid); 0 until the
     /// first attach. Rendered — translated into the reader's ns — by shmctl
     /// IPC_STAT. shmdt unmaps by address (no shmid in hand) so it is not
@@ -26028,6 +26032,11 @@ type ShmObjectKey = (u64, u64); // (IPC namespace id, namespace-local shmid)
 static SHM_SEGMENTS: narf_lib::sync::IrqSafeSpinLock<
     Option<alloc::collections::BTreeMap<ShmObjectKey, ShmSegment>>,
 > = narf_lib::sync::IrqSafeSpinLock::new(None);
+/// The segments that each task made (`sysvshm.shm_clist`). Taken after
+/// [`SHM_SEGMENTS`].
+static SHM_CREATED: narf_lib::sync::IrqSafeSpinLock<
+    alloc::collections::BTreeMap<u64, alloc::collections::BTreeSet<ShmObjectKey>>,
+> = narf_lib::sync::IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
 static SHM_ATTACHMENTS: narf_lib::sync::IrqSafeSpinLock<Option<ShmAttachmentRegistry>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
 static SHM_AS_OWNERS: narf_lib::sync::IrqSafeSpinLock<Option<ShmAddressSpaceOwners>> =
@@ -26176,10 +26185,39 @@ fn shm_objects_of(ipc_ns: u64) -> alloc::vec::Vec<ShmObjectKey> {
     )
 }
 
+/// `shm_rmid`: the segment leaves the namespace, and its creator's list.
+fn shm_rmid(
+    segments: &mut alloc::collections::BTreeMap<ShmObjectKey, ShmSegment>,
+    object: &ShmObjectKey,
+) -> Option<ShmSegment> {
+    let segment = segments.remove(object)?;
+    if let Some(creator) = segment.creator {
+        let mut created = SHM_CREATED.lock();
+        if let Some(own) = created.get_mut(&creator) {
+            own.remove(object);
+            if own.is_empty() {
+                created.remove(&creator);
+            }
+        }
+    }
+    Some(segment)
+}
+
+fn shm_free_backings(handles: alloc::vec::Vec<u64>) {
+    if let Some(vtable) = shmem_vtable() {
+        for handle in handles {
+            if handle != 0 {
+                (vtable.destroy)(handle);
+            }
+        }
+    }
+}
+
 /// `ipc/shm.c::shm_destroy_orphaned`, which
 /// `proc_ipc_dointvec_minmax_orphans` runs the moment `shm_rmid_forced` is
-/// written: every segment in the namespace that is ALREADY unattached goes
-/// away immediately rather than waiting for a detach that will never come.
+/// written: every segment in the namespace that is unattached and whose
+/// creator has exited goes away immediately rather than waiting for a detach
+/// that will never come.
 pub fn shm_destroy_orphaned(ipc_ns: u64) {
     let objects = shm_objects_of(ipc_ns);
     let mut destroy = alloc::vec::Vec::with_capacity(objects.len());
@@ -26187,18 +26225,41 @@ pub fn shm_destroy_orphaned(ipc_ns: u64) {
         let mut segments = SHM_SEGMENTS.lock();
         let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
         for object in objects {
-            if map.get(&object).is_some_and(|seg| seg.nattch == 0) {
-                destroy.extend(map.remove(&object).map(|seg| seg.handle));
+            // `shm_try_destroy_orphaned`: one that is still on its creator's
+            // list goes with the creator ([`exit_shm`]).
+            let orphan = |seg: &ShmSegment| seg.nattch == 0 && seg.creator.is_none();
+            if map.get(&object).is_some_and(orphan) {
+                destroy.extend(shm_rmid(map, &object).map(|seg| seg.handle));
             }
         }
     }
-    if let Some(vtable) = shmem_vtable() {
-        for handle in destroy {
-            if handle != 0 {
-                (vtable.destroy)(handle);
+    shm_free_backings(destroy);
+}
+
+/// `exit_shm`: the segments that the task `tid` made have no creator any more,
+/// and those that nobody has attached go with it under `shm_rmid_forced`.
+pub(crate) fn exit_shm(_pid: u64, tid: u64) {
+    let created = SHM_CREATED.lock().remove(&tid).unwrap_or_default();
+    let mut destroy = alloc::vec::Vec::new();
+    for object in created {
+        let gone = {
+            let mut segments = SHM_SEGMENTS.lock();
+            let Some(map) = segments.as_mut() else {
+                break;
+            };
+            let Some(seg) = map.get_mut(&object).filter(|seg| seg.creator == Some(tid)) else {
+                continue;
+            };
+            seg.creator = None;
+            if seg.nattch == 0 && shm_forced_rmid(object.0) {
+                shm_rmid(map, &object)
+            } else {
+                None
             }
-        }
+        };
+        destroy.extend(gone.map(|seg| seg.handle));
     }
+    shm_free_backings(destroy);
 }
 
 /// Mirror Linux `shm_open` across fork. A separate address space gets one
@@ -26355,7 +26416,7 @@ fn shm_close_address_spaces(closing_keys: &[u64], pid: u64) {
             }
             seg.dtime = now;
             if seg.nattch == 0 && (seg.removed || shm_forced_rmid(object.0)) {
-                if let Some(seg) = map.remove(&object) {
+                if let Some(seg) = shm_rmid(map, &object) {
                     destroy.push(seg.handle);
                 }
             }
@@ -26427,7 +26488,7 @@ fn shm_cancel_attach(object: ShmObjectKey) {
         };
         seg.nattch = seg.nattch.saturating_sub(1);
         if seg.nattch == 0 && (seg.removed || shm_forced_rmid(object.0)) {
-            map.remove(&object).map(|seg| seg.handle)
+            shm_rmid(map, &object).map(|seg| seg.handle)
         } else {
             None
         }
@@ -26863,7 +26924,7 @@ impl PreparedShmMremapAlias {
                 segment.lpid = self.lpid;
                 segment.dtime = now;
                 if segment.nattch == 0 && (segment.removed || shm_forced_rmid(object.0)) {
-                    if let Some(segment) = segment_map.remove(&object) {
+                    if let Some(segment) = shm_rmid(segment_map, &object) {
                         // Capacity was reserved for every possibly detached
                         // attachment, an upper bound on destroyed segments.
                         self.destroy_after_punch.push(segment.handle);
@@ -27037,7 +27098,7 @@ fn shm_record_fixed_punch(as_key: u64, lo: u64, hi: u64, lpid: u64) {
             seg.lpid = lpid;
             seg.dtime = now;
             if seg.nattch == 0 && (seg.removed || shm_forced_rmid(object.0)) {
-                if let Some(seg) = map.remove(&object) {
+                if let Some(seg) = shm_rmid(map, &object) {
                     destroy.push(seg.handle);
                 }
             }
@@ -27078,6 +27139,7 @@ mod shm_mremap_registry_tests {
                     cgid: 0,
                     mode: 0o600,
                     cpid: 1,
+                    creator: None,
                     lpid: 0,
                     atime: 0,
                     dtime: 0,
@@ -27535,7 +27597,7 @@ pub(crate) fn shm_ipc_namespace_drop(ipc_ns: u64) {
             seg.removed = true;
             seg.key = 0;
             if seg.nattch == 0 {
-                if let Some(seg) = map.remove(&object) {
+                if let Some(seg) = shm_rmid(map, &object) {
                     destroy.push(seg.handle);
                 }
             }
