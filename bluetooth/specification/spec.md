@@ -395,9 +395,10 @@ identity and complete firmware/protocol enable before generic HCI commands.
   reports the real dev_class / local name / short name (the
   bring-up reads them from the controller; the short name stays
   empty until SET_LOCAL_NAME sets one). START/STOP_DISCOVERY
-  drive the GAP central initiator above (LE public only; BR/EDR
-  and LE random are NOT_SUPPORTED pending #1315 / a random-address
-  backend) and publish DISCOVERING / DEVICE_FOUND per report;
+  drive the GAP central initiator above with the types Linux takes:
+  0x06 (LE) and 0x07 (interleaved) scan for LE devices, 0x01 (BR/EDR
+  alone) is NOT_SUPPORTED pending #1315, every other one INVALID_PARAMS.
+  They publish DISCOVERING / DEVICE_FOUND per report;
   SET_SCAN_PARAMS stores the LE scan parameters (HCI §7.8.10
   bounds). PAIR_DEVICE (LE, existing connection required,
   per-pairing IO capability — any of the five §3.5.1 values, so
@@ -431,8 +432,11 @@ identity and complete firmware/protocol enable before generic HCI commands.
   like PAIR_DEVICE — no immediate reply, Command Complete echoing
   the address when the Disconnection Complete lands (or FAILED
   when the controller refuses the HCI command). UNPAIR_DEVICE
-  forgets the bond (idempotent) and disconnects a live connection
-  first when disconnect=1.
+  forgets a peer's link key (BR/EDR), or its bond and IRK (LE,
+  `pump::unpair`), ends an LE pairing with it that is under way
+  (its PAIR_DEVICE completes AUTH_FAILED), stops auto-connecting
+  to it, and with disconnect=1 then disconnects it; a peer with
+  neither key nor pairing is NOT_PAIRED and stays connected.
   SET_ADVERTISING drives the legacy advertising HCI sequence
   (Set Advertising Parameters / Data / Scan Response Data /
   Advertise Enable; mode 0x02 connectable, 0x01 non-connectable
@@ -458,13 +462,14 @@ identity and complete firmware/protocol enable before generic HCI commands.
   SET_PRIVACY records mode + local IRK (powered is REJECTED);
   power-on programs the random address — an RPA generated from
   HCI LE Rand + LE Encrypt (`ah`) when privacy is on, else the
-  static address — and the controller resolving list from the
+  static address — and, in a controller with address resolution
+  (LE feature LL Privacy), the resolving list from the
   loaded IRKs (Clear + Add per entry + Address Resolution
-  Enable). LOAD_LONG_TERM_KEYS stores accepted LTKs as real
-  bonds (invalid entries skipped, debug key type skipped);
-  LOAD_IRKS replaces the host IRK list (one invalid entry
-  fails the whole command) and mirrors peer IRKs into existing
-  bonds. LOAD_LINK_KEYS is not dispatched (no BR/EDR link-key
+  Enable). LOAD_LONG_TERM_KEYS replaces all bonds with the
+  accepted LTKs (invalid entries and the debug key type
+  skipped); LOAD_IRKS replaces the peers' IRKs (one invalid
+  entry fails the whole command) and
+  mirrors them into existing bonds. LOAD_LINK_KEYS is not dispatched (no BR/EDR link-key
   store or consumer exists).
   Known limits: mgmt issues its HCI synchronously, so while the
   pump task is draining the same transport a completion can be
@@ -472,9 +477,7 @@ identity and complete firmware/protocol enable before generic HCI commands.
   pump/CmdQueue is the follow-up); the discoverable timeout is
   accepted but never enforced (no mgmt timer); the RPA is
   generated once per power epoch and never rotated (no mgmt
-  timer); LOAD_LONG_TERM_KEYS merges into the bond store
-  instead of the kernel's clear-first, so live pairings keep
-  their bonds; power-off does not drop live pump connections.
+  timer); power-off does not drop live pump connections.
   GATT client (issue #1313): `pump::gatt_client_discover_services` /
   `discover_characteristics` / `discover_descriptors` / `read` /
   `write` / `subscribe` issue ATT requests over a central-role
@@ -713,6 +716,23 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `HCI_RFKILLED`); clearing the block powers nothing on. Unregistering the
   controller removes its switch, and a later controller on the same ordinal
   registers a new one.
+- **LE identities** (`identity`, `pump`): a controller keeps its peers'
+  IRKs, from LOAD_IRKS and from pairings, one per identity address and at
+  most as many as one LOAD_IRKS carries. A resolvable private address made
+  with one of them stands for that peer's identity address (the address
+  seen last is remembered, others go through `ah`, Vol 3 Part H §2.2.2),
+  as in Linux `hci_get_irk`: a connection,
+  its bond, BLOCK_DEVICE, auto-connect, DEVICE_FOUND and every mgmt event
+  name the peer by it. A connection also keeps the address used on the air,
+  which its pairing is computed over. An address that the controller has
+  resolved (address types 0x02 and 0x03) is taken as the identity.
+  Connecting to an identity address calls the private address its peer was
+  last seen under. A peer that pairs from a private address goes by the
+  identity address it hands out (public or static random) from then on. An
+  identity whose bond or IRK is held already is refused to a peer that is
+  not known by it (Pairing Failed 0x0F, Key Rejected), also when the keys
+  came from another link while the pairing was under way. A bond or IRK that
+  is replaced or removed is overwritten.
 - **LE auto-connect** (`autoconnect`, `pump`): mgmt ADD_DEVICE with action
   0x02 marks an LE identity address (public or static random) for
   auto-connect, REMOVE_DEVICE clears one peer or (zero address, type 0)
@@ -863,10 +883,13 @@ identity and complete firmware/protocol enable before generic HCI commands.
   link (§3.6.4–§3.6.6) — then the Peripheral distributes first, then the
   Central, in IRK / identity-address / CSRK order. A completed
   bonded pairing persists in the per-controller `BondStore`
-  (peer address + LTK and its size + EDIV/Rand, both zero for SC, +
-  peer IRK / identity address / CSRK); LE LTK Requests are answered from the
-  in-progress AuthComplete session first, then from the store on
-  exact peer + EDIV/Rand match, else negative-replied. The pump
+  (the peer's identity address + LTK, its size and the side of a link it
+  is for (`KeyRole`: both for SC, one for a loaded legacy key) + EDIV/Rand,
+  both zero for SC, + peer IRK / identity address / CSRK). The store holds
+  as many keys as one LOAD_LONG_TERM_KEYS carries; when it is full a new
+  peer's bonding is refused and no other bond goes. LE LTK Requests are
+  answered from the in-progress AuthComplete session first, then from the
+  store on exact peer + EDIV/Rand match, else negative-replied. The pump
   exposes `smp_initiate_pairing` (application trigger, IO
   capability from mgmt's SET_IO_CAPABILITY store),
   `smp_initiate_pairing_with_io` (per-pairing IO capability, as

@@ -121,6 +121,7 @@ pub const SMP_FAILED_REPEATED_ATTEMPTS: u8 = 0x09;
 pub const SMP_FAILED_INVALID_PARAMETERS: u8 = 0x0A;
 pub const SMP_FAILED_DHKEY_CHECK_FAILED: u8 = 0x0B;
 pub const SMP_FAILED_NUMERIC_COMPARISON_FAILED: u8 = 0x0C;
+pub const SMP_FAILED_KEY_REJECTED: u8 = 0x0F;
 
 // ── IO Capability values (§3.5.1, table 3.3) ─────────────────────
 #[repr(u8)]
@@ -634,6 +635,10 @@ pub enum PairingError {
     /// so nothing derived from it leaves this side. The pump maps
     /// this to Pairing Failed 0x08.
     NoEntropy,
+    /// The peer names an identity whose keys are held already, and is
+    /// not known to be that peer. The pump maps this to Pairing Failed
+    /// 0x0F (Key Rejected).
+    KnownIdentity,
 }
 
 /// Every secret one pairing draws before its first PDU: the round

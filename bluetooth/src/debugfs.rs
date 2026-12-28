@@ -23,18 +23,14 @@
 //! - `dev_class` (0444): the Class of Device (`0x%.2x%.2x%.2x`).
 //! - `identity` (0400): `hci_copy_identity_address`, the local IRK and the
 //!   current RPA; `random_address`, `static_address` (0444).
-//! - `identity_resolving_keys` (0400): LOAD_IRKS' keys, newest first as
-//!   `hci_add_irk`'s `list_add_rcu` leaves them; `rpa` is `BDADDR_ANY`, as
-//!   for every mgmt-loaded IRK in Linux until the host resolves an address
-//!   with it (NARF resolves in the controller's resolving list).
+//! - `identity_resolving_keys` (0400): the peers' keys, loaded or from a
+//!   pairing, newest first as `hci_add_irk`'s `list_add_rcu` leaves them,
+//!   each with the private address its peer was last seen under.
 //!
 //! LINUX-GAP: not created — `features` (the bring-up reads no LMP / LE
 //! feature pages), `voice_setting`, `inquiry_cache`, `white_list*` /
 //! `resolv_list*` (sizes never read), `link_keys` (no BR/EDR link-key
-//! store), `long_term_keys` (bond records keep no LTK type, role or
-//! encryption key size), pairing-distributed IRKs in
-//! `identity_resolving_keys` (they live in the bond store without the RPA
-//! they resolved), and the tunables (`conn_info_*_age`, encryption-key
+//! store), `long_term_keys`, and the tunables (`conn_info_*_age`, encryption-key
 //! sizes, `auto_accept_delay`, sniff/idle timeouts, `rpa_timeout`,
 //! `force_static_address`, LE connection and advertising parameters,
 //! `min/max_key_size`, `auth_payload_timeout`, `force_*`, `quirk_*`):
@@ -51,6 +47,7 @@ use narf_filesystem::debugfs::{DebugDir, DebugFile};
 use narf_filesystem::FsError;
 
 use crate::controller::{self, ControllerInfo};
+use crate::identity::Irk;
 
 /// `"%llu\n"`, the `debugfs_create_u8`/`u16` format.
 pub(crate) fn unsigned_text(value: u64) -> String {
@@ -137,17 +134,17 @@ pub(crate) fn identity_text(bd_addr: &[u8; 6], state: &crate::mgmt::DebugState) 
 }
 
 /// `identity_resolving_keys_show`, newest first.
-pub(crate) fn irks_text(irks: &[([u8; 7], [u8; 16])]) -> String {
+pub(crate) fn irks_text(irks: &[Irk]) -> String {
     let mut out = String::new();
-    for (peer, irk) in irks.iter().rev() {
+    for irk in irks.iter().rev() {
         let mut addr = [0u8; 6];
-        addr.copy_from_slice(&peer[1..7]);
+        addr.copy_from_slice(&irk.identity[1..]);
         out.push_str(&format!(
             "{} (type {}) {} {}\n",
             bdaddr_r(&addr),
-            peer[0],
-            hex(irk),
-            bdaddr_r(&[0; 6])
+            irk.identity[0],
+            hex(&irk.key),
+            bdaddr_r(&irk.rpa)
         ));
     }
     out
@@ -394,12 +391,20 @@ mod tests {
             return TestResult::Fail("LE-only static identity");
         }
         let irks = [
-            ([0, 1, 2, 3, 4, 5, 6], [0x01; 16]),
-            ([1, 6, 5, 4, 3, 2, 0xc1], [0x02; 16]),
+            Irk {
+                identity: [0, 1, 2, 3, 4, 5, 6],
+                key: [0x01; 16],
+                rpa: [1, 2, 3, 4, 5, 0x46],
+            },
+            Irk {
+                identity: [1, 6, 5, 4, 3, 2, 0xc1],
+                key: [0x02; 16],
+                rpa: [0; 6],
+            },
         ];
         let want = format!(
             "c1:02:03:04:05:06 (type 1) {} 00:00:00:00:00:00\n\
-             06:05:04:03:02:01 (type 0) {} 00:00:00:00:00:00\n",
+             06:05:04:03:02:01 (type 0) {} 46:05:04:03:02:01\n",
             "02".repeat(16),
             "01".repeat(16)
         );
