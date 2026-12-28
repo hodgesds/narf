@@ -23609,6 +23609,11 @@ mod tests {
             let set_debug_keys = |mode: u8| {
                 let _ = crate::mgmt::handle(&mgmt_frame(0x002e, 0, &[mode]));
             };
+            // The private half belongs to the public one.
+            let (x, y) = (fe_to_wire(&GEN_X), fe_to_wire(&GEN_Y));
+            if NarfSmpCrypto.p256_dh(&smp::DEBUG_PRIVATE, &x, &y) != Some(smp::DEBUG_PUBLIC_X) {
+                return Err("the two halves of the debug key pair are of no pair");
+            }
             let peer = [0x00, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5];
             for keep in [false, true] {
                 set_debug_keys(u8::from(keep));
