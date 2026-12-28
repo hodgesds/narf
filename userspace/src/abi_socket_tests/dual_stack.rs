@@ -28,6 +28,7 @@ mod pkt_options;
 mod raw;
 mod receive_headers;
 mod reset;
+mod reuseport;
 mod send_messages;
 mod timestamps;
 

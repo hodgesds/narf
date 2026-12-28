@@ -63,18 +63,10 @@ pub(super) fn view_of(s: &SocketFile) -> Option<BindView<u32>> {
         } => (*local_addr, *peer),
         _ => return None,
     };
-    let (dev, group) = {
-        let o = s.options.lock();
-        (
-            o.bindtodevice_index,
-            o.reuseport.then_some((s.sk_uid, false)),
-        )
-    };
     Some(BindView {
         addr,
         peer,
-        dev,
-        group,
+        dev: s.options.lock().bindtodevice_index,
         inet: true,
     })
 }
@@ -137,12 +129,15 @@ pub(super) fn deliver_icmp_error(e: &narf_net::udp_sock::UdpIcmpError) {
         return;
     }
     // The addresses of the datagram that it is about, seen from its answer.
-    let sender = lookup4(&Arrival {
-        ns: e.net_ns_id,
-        from: (u32::from_be_bytes(e.peer_ip), e.peer_port),
-        to: (u32::from_be_bytes(e.local_ip), e.local_port),
-        dev: 0,
-    });
+    let sender = lookup4(
+        &Arrival {
+            ns: e.net_ns_id,
+            from: (u32::from_be_bytes(e.peer_ip), e.peer_port),
+            to: (u32::from_be_bytes(e.local_ip), e.local_port),
+            dev: 0,
+        },
+        None,
+    );
     let Some(sock) = sender else {
         return;
     };
@@ -272,9 +267,20 @@ fn copy_passes(
     })
 }
 
-/// Insert `sock` at the head of its port's chain.
-pub(super) fn hash(map: &mut DgramMap, ns: u64, port: u16, sock: &Arc<SocketFile>) {
-    map.entry((ns, port)).or_default().insert(0, sock.clone());
+/// Insert `sock`, whose family has `view`, into its port's chain
+/// (`udp_lib_get_port`).
+pub(super) fn hash<A: PartialEq>(
+    map: &mut DgramMap,
+    ns: u64,
+    port: u16,
+    sock: &Arc<SocketFile>,
+    view: fn(&SocketFile) -> Option<BindView<A>>,
+) {
+    let chain = map.entry((ns, port)).or_default();
+    let on = |socket: &SocketFile| view(socket).map(|view| view.addr);
+    let own = on(sock);
+    sock.enter_chain(chain.iter().filter(|other| on(other) == own));
+    chain.insert(0, sock.clone());
 }
 
 /// Remove `sock` (and only `sock`) from its port's chain. `false` when it was
@@ -286,6 +292,9 @@ pub(super) fn unhash(map: &mut DgramMap, ns: u64, port: u16, sock: &SocketFile) 
     let before = v.len();
     v.retain(|s| !core::ptr::eq(Arc::as_ptr(s), sock));
     let found = v.len() < before;
+    if found {
+        sock.leave_group();
+    }
     if v.is_empty() {
         map.remove(&(ns, port));
     }
@@ -538,7 +547,7 @@ pub(super) fn deliver_wire(
         }
         return !targets.is_empty();
     }
-    let Some(sock) = lookup4(&packet) else {
+    let Some(sock) = lookup4(&packet, Some((meta, payload))) else {
         return false;
     };
     sock.udp_save_rxhash();
@@ -634,7 +643,7 @@ impl SocketFile {
         };
         let explicit_port = sin_of(addr).1 != 0;
         self.install_binding(ip, port, ip != INADDR_ANY, explicit_port);
-        hash(map, ns, port, self);
+        hash(map, ns, port, self, view_of);
         SocketOpResult::Ok(0)
     }
 
@@ -692,7 +701,7 @@ impl SocketFile {
         let port =
             super::inet_port::pick_and_reserve(self, bind_addr).ok_or(SockError::WouldBlock)?;
         self.install_binding(addr, port, addr_locked, false);
-        hash(map, self.net_ns_id(), port, self);
+        hash(map, self.net_ns_id(), port, self, view_of);
         Ok(())
     }
 
@@ -750,6 +759,7 @@ impl SocketFile {
             *peer = Some((ip, port));
         }
         drop(st);
+        self.group_member_connected(true);
         // `__ip4_datagram_connect`: `atomic_set(&inet->inet_id,
         // get_random_u16())`.
         self.inet_id.store(
@@ -836,6 +846,7 @@ impl SocketFile {
             } = &mut *st
             {
                 *peer = None;
+                self.group_member_connected(false);
                 if !*addr_locked {
                     *local_addr = INADDR_ANY;
                     super::inet_port::set_address(self, super::inet_port::BindAddr::V4(INADDR_ANY));
@@ -1245,7 +1256,11 @@ impl SocketFile {
         if !received {
             return SocketOpResult::Ok(buf.len() as u64);
         }
-        match lookup4(&looped) {
+        let meta = narf_net::udp_sock::RxIpMeta {
+            ttl: ip_ttl.min(255) as u8,
+            tos: ip_tos.min(255) as u8,
+        };
+        match lookup4(&looped, Some((meta, buf))) {
             Some(d) => {
                 // Local delivery goes through lo: `ipv4_pktinfo_prepare`
                 // reports the output route's `rt_iif`, which is the local

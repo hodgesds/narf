@@ -75,16 +75,10 @@ pub(super) fn view_of(sock: &SocketFile) -> Option<BindView<[u8; 16]>> {
         } => (*local_addr, peer.map(|(addr, port, _)| (addr, port))),
         _ => return None,
     };
-    let (dev, group) = {
-        let o = sock.options.lock();
-        let group = (sock.sk_uid, o.ipv6_v6only);
-        (o.bindtodevice_index, o.reuseport.then_some(group))
-    };
     Some(BindView {
         addr,
         peer,
-        dev,
-        group,
+        dev: sock.options.lock().bindtodevice_index,
         inet: false,
     })
 }
@@ -107,7 +101,6 @@ pub(super) fn view4_of(sock: &SocketFile) -> Option<BindView<u32>> {
         addr,
         peer,
         dev: view.dev,
-        group: view.group,
         inet: false,
     })
 }
@@ -449,9 +442,7 @@ impl SocketFile {
         let bind_addr = inet_port::BindAddr::V6 { addr, v6only };
         let port = inet_port::pick_and_reserve(self, bind_addr).ok_or(SockError::WouldBlock)?;
         self.install_inet6_binding(addr, port, scope_id, false);
-        map.entry((self.net_ns_id(), port))
-            .or_default()
-            .insert(0, self.clone());
+        inet_dgram::hash(map, self.net_ns_id(), port, self, view_of);
         Ok(())
     }
 
@@ -546,7 +537,7 @@ impl SocketFile {
         };
         self.install_inet6_binding(ip, port, scope, requested_port != 0);
         self.options.lock().ipv6_v6only = v6only;
-        map.entry((ns, port)).or_default().insert(0, self.clone());
+        inet_dgram::hash(map, ns, port, self, view_of);
         SocketOpResult::Ok(0)
     }
 
@@ -670,6 +661,7 @@ impl SocketFile {
             }
             *slot = Some(peer);
         }
+        self.group_member_connected(true);
         SocketOpResult::Ok(0)
     }
 
@@ -703,6 +695,7 @@ impl SocketFile {
             }
             *slot = Some((v4_mapped(dst), peer.1, 0));
         }
+        self.group_member_connected(true);
         // `__ip4_datagram_connect` seeds `inet_id` randomly.
         self.inet_id.store(
             narf_net::ip_output::get_random_u16(),
@@ -825,6 +818,7 @@ impl SocketFile {
             } = &mut *state
             {
                 *peer = None;
+                self.group_member_connected(false);
                 if !*addr_locked {
                     *local_addr = UNSPEC;
                     *local_scope_id = 0;
@@ -1118,12 +1112,17 @@ impl SocketFile {
         if !received {
             return SocketOpResult::Ok(buf.len() as u64);
         }
-        let target = lookup6(&Arrival {
+        let arrival = Arrival {
             ns: self.net_ns_id(),
             from: (source, local_port),
             to: (dest.0, dest.1),
             dev: dest.2,
-        });
+        };
+        let meta = narf_net::udp_sock::RxIpMeta {
+            ttl: hop_limit as u8,
+            tos: options.ext.ipv6_tclass as u8,
+        };
+        let target = lookup6(&arrival, Some((meta, buf)));
         if let Some(target) = target {
             enqueue6_local(
                 &target,
@@ -1414,12 +1413,15 @@ pub(super) fn sends(
     peer_port: u16,
     in_ifindex: u32,
 ) -> bool {
-    let found = lookup6(&Arrival {
-        ns: net_ns_id,
-        from: (peer_ip, peer_port),
-        to: (local_ip, local_port),
-        dev: in_ifindex,
-    });
+    let found = lookup6(
+        &Arrival {
+            ns: net_ns_id,
+            from: (peer_ip, peer_port),
+            to: (local_ip, local_port),
+            dev: in_ifindex,
+        },
+        None,
+    );
     // `ip6_sk_accept_pmtu`.
     found.is_some_and(|socket| {
         let pmtudisc = socket.options.lock().ipv6_mtu_discover;
@@ -1437,12 +1439,15 @@ const IPV6_PMTUDISC_OMIT: u32 = 5;
 pub(super) fn deliver_icmp_error(e: &narf_net::ipv6_stack::Udp6IcmpError) {
     const PACKET_TOO_BIG: u8 = 2;
     const IPV6_PMTUDISC_DONT: u32 = 0;
-    let found = lookup6(&Arrival {
-        ns: e.net_ns_id,
-        from: (e.peer_ip, e.peer_port),
-        to: (e.local_ip, e.local_port),
-        dev: e.ifindex,
-    });
+    let found = lookup6(
+        &Arrival {
+            ns: e.net_ns_id,
+            from: (e.peer_ip, e.peer_port),
+            to: (e.local_ip, e.local_port),
+            dev: e.ifindex,
+        },
+        None,
+    );
     let Some(sock) = found else {
         return;
     };
@@ -1513,7 +1518,7 @@ pub(super) fn deliver_wire(
         }
         copies6(&arrival)
     } else {
-        Vec::from_iter(lookup6(&arrival))
+        Vec::from_iter(lookup6(&arrival, Some((meta, payload))))
     };
     for target in &targets {
         target.udp_save_rxhash();

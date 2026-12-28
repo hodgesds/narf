@@ -2673,13 +2673,23 @@ and the one `connect_start_in` opens with `ConnectOptions::inet6`, are AF_INET6
 sockets over IPv4 (`Tcb::v4_mapped`, `Tcb::is_inet6`): `endpoints6`,
 `snapshot6_in` and `sock_diag` give their addresses v4-mapped, and `endpoints`
 still gives the IPv4 ones. An IPv6 connection from a link-local
-peer to an unbound listener is bound to the device its SYN arrived on. Of the
-listeners that share address, port and binding (`SO_REUSEPORT`) the flow hash
-picks one, which owns the connection from its SYN until it is accepted; one on
-the address goes before one on any address, and for IPv4 an AF_INET listener
-before an AF_INET6 one on the same address (`compute_score`). A `SO_REUSEPORT`
-group has listeners of one family and one `v6only` setting. Connections are told
-apart by
+peer to an unbound listener is bound to the device its SYN arrived on.
+
+Which listener takes a SYN is for `tcp::listeners` and `reuseport::lookup`, which
+UDP sockets go by too (`udp4_lib_lookup2`). Those on the address go before those
+on any. Of these the highest score wins, and of equal ones the first in the hash
+chain: a point each for being bound to the device, for AF_INET over IPv4, and for
+a `SO_INCOMING_CPU` that is this CPU (`compute_score`). `reuseport::next_place`
+gives a new socket the head of the chain, and an AF_INET6 one with `SO_REUSEPORT`
+the tail. A socket with `SO_REUSEPORT` is in a `reuseport::Group` with those of
+its family, `v6only` setting, address, device and uid, and the first group that
+the lookup comes to takes the packet, unless one of its sockets is connected.
+Within a group the program decides (`Group::set_program`), which gets the packet
+from behind the header of TCP or UDP on, and answers with the number of the
+socket. Without one, or for a number that no socket has, a keyed hash of both ends
+does, among the sockets of this CPU first if any has `SO_INCOMING_CPU`
+(`reuseport_select_sock`). The listener owns the connection from its SYN until it
+is accepted. Connections are told apart by
 addresses, ports and bound device, so the same four on two devices are two
 connections. `set_bound_device(id, oif)` changes the binding of a listener or a
 connection; a connection takes a new route and next hop with it.

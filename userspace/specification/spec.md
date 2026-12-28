@@ -5073,8 +5073,13 @@ bound to distinct interfaces, when both have `SO_REUSEPORT` and one uid
 at the time of the test, for both sockets. A port that the kernel picks is shared
 with none of them (`inet_csk_find_open_port`). `listen` asks again: `EADDRINUSE`
 when another socket began to listen on the port since the bind
-(`inet_csk_listen_start`); the socket stays bound. The listeners of an
-`SO_REUSEPORT` group share the connections that arrive over loopback. A listener
+(`inet_csk_listen_start`); the socket stays bound. A connect within the host takes
+its port first and then looks for its listener as a SYN of another host does
+(`narf_net::reuseport`). `socket/reuseport.rs` keeps the `SO_REUSEPORT` group of a
+TCP or UDP socket and its place in the chain. `SO_ATTACH_REUSEPORT_CBPF` and
+`SO_ATTACH_REUSEPORT_EBPF` (a `BPF_PROG_TYPE_SOCKET_FILTER`) give the group a
+program and `SO_DETACH_REUSEPORT_BPF` takes it away, with the errnos of
+`reuseport_attach_prog` and `reuseport_detach_prog`. A listener
 holds one connection more than its backlog (`sk_acceptq_is_full`), those of other
 hosts and those of this one together (`narf_net::tcp::backlog`). A blocking
 `connect` then waits for room as long as Linux would send the SYN again
@@ -5318,8 +5323,11 @@ unless it may bind any. An AF_UNSPEC address counts as none, and `::` is this
 host, 127.0.0.1 for a socket bound to a v4-mapped address, which reaches no IPv6
 one (`EAFNOSUPPORT`). `socket/udp_demux.rs` decides for both families who gets a
 datagram: the socket on its address before one on any, and of those a connected
-one, one bound to the interface and then an AF_INET one first (`compute_score`);
-a `SO_REUSEPORT` group, the sockets of one uid, shares the flows. A datagram to
+one, one bound to the interface, an AF_INET one and one with `SO_INCOMING_CPU` for
+this CPU first (`compute_score`), and the newest of equal ones. A `SO_REUSEPORT`
+group, the sockets of one uid, shares the flows, or goes by its program. A
+connect that gives a socket its address takes it out of its group
+(`udp_lib_rehash`). A datagram to
 an IPv4 group or broadcast address goes to every matching socket of both
 families (`__udp4_lib_mcast_deliver`), and an ICMP error to the one that would
 get the answer.

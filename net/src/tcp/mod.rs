@@ -30,6 +30,7 @@
 //! - [`defer`] — `TCP_DEFER_ACCEPT`.
 //! - [`delack`] — when what arrived is acknowledged.
 //! - [`keepalive`] — `SO_KEEPALIVE`.
+//! - [`listeners`] — which listener takes a segment of no connection.
 //! - [`listing`] — what `/proc/net/tcp` and `sock_diag` say of a connection.
 //! - `window` — the window offered to the peer, and what it lets in.
 //! - `fin_wait` — what follows our FIN, with a socket or without.
@@ -55,6 +56,7 @@ mod fin_wait;
 pub(crate) mod icmp_error;
 pub mod ip_fields;
 pub mod keepalive;
+pub mod listeners;
 pub mod listing;
 pub mod mem;
 pub(crate) mod metrics;

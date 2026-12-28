@@ -225,6 +225,7 @@ pub mod quic;
 pub mod raw_sock;
 pub mod readiness;
 pub mod resolv_conf;
+pub mod reuseport;
 pub mod route;
 #[cfg(any(test, feature = "kernel-test"))]
 mod route_tests;

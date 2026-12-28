@@ -73,6 +73,7 @@ mod raw_err;
 #[cfg(feature = "kernel-test")]
 mod rcvlowat_tests;
 mod recv_ctl;
+mod reuseport;
 mod rtnl_net;
 mod scm;
 mod send_ctl;
@@ -1401,6 +1402,8 @@ pub struct SocketFile {
     /// `Weak` owners); upgrading this bridges read(2)/write(2) onto the same
     /// dispatch path as recv(2)/send(2).
     self_weak: Weak<SocketFile>,
+    /// Its place among the sockets on its port, and its SO_REUSEPORT group.
+    in_chain: reuseport::InChain,
     /// The end of a connection within the host that waits in the accept queue
     /// has no file inode visible until accept.
     pending_accept: AtomicBool,
@@ -3146,6 +3149,7 @@ impl SocketFile {
             own_memory: IrqSafeSpinLock::new(Default::default()),
             landlock: crate::landlock::domain_of(crate::handlers::current_task_id()),
             self_weak: self_weak.clone(),
+            in_chain: reuseport::InChain::new(),
             pending_accept: AtomicBool::new(pending_accept),
             unix_dgram_established: AtomicBool::new(false),
             state: IrqSafeSpinLock::new(state),
@@ -10504,28 +10508,9 @@ impl SocketFile {
     /// and store it in `options`.
     fn store_sockopt(&self, level: u32, name: u32, value: &[u8]) -> SocketOpResult {
         if level == SOL_SOCKET && name == SO_ATTACH_FILTER {
-            // Linux `copy_bpf_fprog_from_user` requires the native 16-byte
-            // sock_fprog exactly: u16 len, six bytes padding, u64 filter.
-            if value.len() != 16 {
-                return SocketOpResult::Err(SockError::InvalidArg);
-            }
-            let count = usize::from(u16::from_ne_bytes([value[0], value[1]]));
-            if count == 0 || count > 4096 {
-                return SocketOpResult::Err(SockError::InvalidArg);
-            }
-            let filter_ptr = u64::from_ne_bytes(value[8..16].try_into().unwrap_or([0; 8]));
-            let Some(bytes_len) = count.checked_mul(8) else {
-                return SocketOpResult::Err(SockError::InvalidArg);
-            };
-            let mut program = alloc::vec![0u8; bytes_len];
-            // SAFETY: `filter_ptr` came from the userspace sock_fprog. The
-            // guarded copy validates the entire instruction image and maps a
-            // bad/null pointer to Linux's EFAULT.
-            if unsafe { crate::handlers::copy_from_user(&mut program, filter_ptr) }.is_err() {
-                return SocketOpResult::Err(SockError::Stack(errno::EFAULT as i32));
-            }
-            let Some(program) = narf_net::cbpf::Program::from_bytes(&program) else {
-                return SocketOpResult::Err(SockError::InvalidArg);
+            let program = match self.classic_program(value) {
+                Ok(program) => program,
+                Err(e) => return SocketOpResult::Err(e),
             };
             // `__sk_attach_prog`: a locked filter cannot be replaced.
             let mut o = self.options.lock();
@@ -12817,6 +12802,7 @@ impl SocketFile {
                                 oif,
                             ) {
                                 self.apply_tcp_options_to_tcb(id);
+                                self.tell_choice(id, &self.options.lock());
                                 *listen_id = Some(id);
                                 pending.share(id);
                                 // The TCP stack publishes accept-ready events
@@ -14226,6 +14212,7 @@ impl SocketFile {
                             v6only,
                         ) {
                             self.apply_tcp_options_to_tcb(id);
+                            self.tell_choice(id, &self.options.lock());
                             *listen_id = Some(id);
                             pending.share(id);
                             // See the IPv4 listen path: wire the TCP

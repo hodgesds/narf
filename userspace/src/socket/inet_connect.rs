@@ -158,8 +158,18 @@ impl SocketFile {
                 0 => sockopt::LOOPBACK_IFINDEX,
                 dev => dev,
             };
-            if let Some(listener) = listener4(ip, Arriving { ns, port, dev }) {
-                return self.tcp_join(&listener, to, dev);
+            // The port comes first (`inet_hash_connect`): the listener may go by
+            // both ends of the connection.
+            let (from, claimed) = match self.tcp_loopback_source(to) {
+                Ok(source) => source,
+                Err(e) => return SocketOpResult::Err(e),
+            };
+            let conn = Arriving { ns, dev, from, to };
+            if let Some(listener) = listener4(ip, &conn) {
+                return self.tcp_join(&listener, conn, claimed);
+            }
+            if claimed {
+                self.tcp_unclaim_port(from.port());
             }
         }
         // No in-process listener: the kernel TCP-over-NIC path, but for the
@@ -223,10 +233,19 @@ impl SocketFile {
             if bound_to_ipv4 {
                 return SocketOpResult::Err(SockError::AfNoSupport);
             }
-            return match listener6(ip, Arriving { ns, port, dev }) {
-                Some(listener) => self.tcp_join(&listener, to, dev),
-                None => self.tcp_refused(to),
+            // As for IPv4.
+            let (from, claimed) = match self.tcp_loopback_source(to) {
+                Ok(source) => source,
+                Err(e) => return SocketOpResult::Err(e),
             };
+            let conn = Arriving { ns, dev, from, to };
+            if let Some(listener) = listener6(ip, &conn) {
+                return self.tcp_join(&listener, conn, claimed);
+            }
+            if claimed {
+                self.tcp_unclaim_port(from.port());
+            }
+            return self.tcp_refused(to);
         }
         // To another host: the SYN goes from the socket's bound address and
         // port, by the routes of the device `oif` it is bound to.
@@ -284,14 +303,15 @@ impl SocketFile {
         SocketOpResult::Err(SockError::ConnectionRefused)
     }
 
-    /// Connect this socket to `listener`, which takes connections of this host
-    /// to `to` that arrive on device `dev`, by two rings. The end that it will
-    /// accept is a socket of its own family (`tcp_v6_mapped_child`).
+    /// Connect this socket to `listener`, which takes the connection `conn` of
+    /// this host, by two rings. The end that it will accept is a socket of its own
+    /// family (`tcp_v6_mapped_child`). `claimed` says that the port of this end
+    /// was taken for the connection, and is given back if there is none.
     fn tcp_join(
         self: &Arc<Self>,
         listener: &Arc<Self>,
-        to: SocketAddr,
-        dev: u32,
+        Arriving { dev, from, to, .. }: Arriving,
+        claimed: bool,
     ) -> SocketOpResult {
         // #1995 staging seam (kernel-test only): an armed hook runs here, after
         // the registry lookup cloned the listener `Arc` and before the
@@ -309,13 +329,7 @@ impl SocketFile {
                 hook(listener);
             }
         }
-        // The route picks the source address and `inet_hash_connect` keeps a
-        // bound port or draws an ephemeral one. The accepted child is the
-        // mirror image of that four-tuple.
-        let (from, claimed) = match self.tcp_loopback_source(to) {
-            Ok(source) => source,
-            Err(e) => return SocketOpResult::Err(e),
-        };
+        // The accepted child is the mirror image of the four-tuple of this end.
         let give_back = || {
             if claimed {
                 self.tcp_unclaim_port(from.port());

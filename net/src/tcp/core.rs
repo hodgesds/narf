@@ -164,6 +164,7 @@ fn rxtx_note_tx() {
 use super::fin_wait;
 use super::ip_fields::{self, Arrived, IpFields};
 use super::keepalive;
+use super::listeners::{self, listener_for};
 use super::mib::{self, Mib};
 use super::peer_fin;
 use super::pkt_options::{self, Packets};
@@ -514,6 +515,8 @@ pub struct Tcb {
     pub accept_queue: VecDeque<u32>,
     /// The connections from within the host that wait at this listener too.
     pub within_host: Option<TcbArc<WithinHost>>,
+    /// By what a listener is chosen among others on its port.
+    pub choice: Option<Box<listeners::Choice>>,
     /// `sk_max_ack_backlog`, the `listen(2)` backlog: both the accept queue
     /// and the SYN queue are full with more than this many entries.
     pub backlog: usize,
@@ -1455,6 +1458,7 @@ impl Tcb {
             fin_received: false,
             accept_queue: VecDeque::new(),
             within_host: None,
+            choice: None,
             backlog: 0,
             syn_queue_len: 0,
             syn_queue_young: 0,
@@ -1851,7 +1855,7 @@ fn listen_index6_remove(
     }
 }
 
-fn listen_index6_group(
+pub(super) fn listen_index6_group(
     net_ns_id: u64,
     dst: [u8; 16],
     port: u16,
@@ -1934,8 +1938,8 @@ fn listen_index_remove(
 /// concrete-addr listener bound to `dst` plus an INADDR_ANY (0.0.0.0)
 /// listener on the same port, AF_INET6 ones that take IPv4 among them. Order
 /// is deterministic (concrete then wildcard, install order within each) so
-/// that [`select_listener`] answers the same for every segment of a flow.
-fn listen_index_group(
+/// that `listener_for` answers the same for every segment of a flow.
+pub(super) fn listen_index_group(
     net_ns_id: u64,
     dst: [u8; 4],
     port: u16,
@@ -1957,118 +1961,14 @@ fn listen_index_group(
     out
 }
 
-/// The family, address and device a listener is bound to. Those of one port
-/// that have all of it in common are a `SO_REUSEPORT` group, so none has
-/// AF_INET and AF_INET6 sockets in it (`inet_reuseport_add_sock`).
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct BoundTo {
-    is_ipv6: bool,
-    v4_mapped: bool,
-    v6only: bool,
-    /// The address of the other family is all zeroes.
-    addr: [u8; 4],
-    addr6: [u8; 16],
-    oif: u32,
-}
-
-fn bound_to(listener: &Arc<IrqSafeSpinLock<Tcb>>) -> BoundTo {
-    let l = listener.lock();
-    BoundTo {
-        is_ipv6: l.is_ipv6,
-        v4_mapped: l.v4_mapped,
-        v6only: l.v6only,
-        addr: l.local_addr,
-        addr6: l.local_addr6,
-        oif: l.oif,
-    }
-}
-
-/// The other listeners of the `SO_REUSEPORT` group of `listener`.
-pub(super) fn others_of_group(
-    listener: &Arc<IrqSafeSpinLock<Tcb>>,
-) -> Vec<Arc<IrqSafeSpinLock<Tcb>>> {
-    let place = bound_to(listener);
-    let (net_ns_id, port) = {
-        let l = listener.lock();
-        (l.net_ns_id, l.local_port)
-    };
-    let mut group = match place.is_ipv6 {
-        true => listen_index6_group(net_ns_id, place.addr6, port),
-        false => listen_index_group(net_ns_id, place.addr, port),
-    };
-    group.retain(|other| !Arc::ptr_eq(other, listener) && bound_to(other) == place);
-    group
-}
-
-/// The listener of a `listen_index*_group` for a flow that arrived on `dif`
-/// (`inet_lhash2_lookup`, `compute_score`): one on the segment's own address
-/// before a wildcard, of those an AF_INET one before an AF_INET6 one, and of
-/// those one bound to `dif` before an unbound one. One bound to another device
-/// takes nothing. `dif` 0 is a caller that does not know the arrival device,
-/// and matches any listener. Of the `SO_REUSEPORT` listeners that share family,
-/// address and device, `hash` picks one, the same for every segment of the flow
-/// (`reuseport_select_sock`).
-fn select_listener(
-    group: Vec<Arc<IrqSafeSpinLock<Tcb>>>,
-    dif: u32,
-    hash: u32,
-) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
-    let mut best: Option<(u8, BoundTo)> = None;
-    for listener in &group {
-        let place = bound_to(listener);
-        if dif != 0 && place.oif != 0 && place.oif != dif {
-            continue;
-        }
-        let wildcard = place.addr == [0; 4] && place.addr6 == [0; 16];
-        let inet = !(place.is_ipv6 || place.v4_mapped);
-        let score = 4 * u8::from(!wildcard) + 2 * u8::from(inet) + u8::from(place.oif != 0);
-        if best.is_none_or(|(top, _)| score > top) {
-            best = Some((score, place));
-        }
-    }
-    let (_, place) = best?;
-    let mut same = group;
-    if same.len() > 1 {
-        same.retain(|listener| bound_to(listener) == place);
-    }
-    same.get(hash as usize % same.len().max(1)).cloned()
-}
-
-/// `__inet_lookup_listener`: the listener that takes a segment of no connection
-/// from `src` to `dst`, which arrived on `dif`. Out of line, so that a segment
-/// of a connection pays nothing for it on the stack.
-#[inline(never)]
-fn listener_for(
-    net_ns_id: u64,
-    src: [u8; 4],
-    dst: [u8; 4],
-    hdr: &TcpHeader,
-    dif: u32,
-) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
-    let group = listen_index_group(net_ns_id, dst, hdr.dst_port);
-    let hash = reuseport_flow_hash(src, hdr.src_port, hdr.dst_port);
-    select_listener(group, dif, hash)
-}
-
-/// IPv6 counterpart of [`listener_for`] (`inet6_lookup_listener`).
-#[inline(never)]
-fn listener_for6(
-    net_ns_id: u64,
-    src: [u8; 16],
-    dst: [u8; 16],
-    hdr: &TcpHeader,
-    dif: u32,
-) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
-    let group = listen_index6_group(net_ns_id, dst, hdr.dst_port);
-    let hash = reuseport_flow_hash6(src, hdr.src_port, hdr.dst_port);
-    select_listener(group, dif, hash)
-}
-
 /// Internal: register a TCB and return its id.
-fn install_tcb(tcb: Tcb) -> (u32, Arc<IrqSafeSpinLock<Tcb>>) {
+fn install_tcb(mut tcb: Tcb) -> (u32, Arc<IrqSafeSpinLock<Tcb>>) {
     let id = tcb.id;
     // Compute the index key from immutable fields BEFORE moving `tcb`.
     let is_listen = tcb.state == TcpState::Listen;
+    if is_listen {
+        tcb.choice.get_or_insert_with(Box::default);
+    }
     let oif = tcb.oif;
     let conn_k = (!is_listen && !tcb.is_ipv6).then(|| {
         conn_key(
@@ -2430,20 +2330,11 @@ fn admit_syn(
 /// cookie another one sent, once a listener has joined or left the group.
 #[inline(never)]
 fn share_synq_overflow(listen_arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let (net_ns_id, ipv6, port) = {
-        let l = listen_arc.lock();
-        (l.net_ns_id, l.is_ipv6, l.local_port)
-    };
-    let key = bound_to(listen_arc);
-    let mut group = if ipv6 {
-        listen_index6_group(net_ns_id, key.addr6, port)
-    } else {
-        listen_index_group(net_ns_id, key.addr, port)
-    };
-    group.retain(|listener| bound_to(listener) == key);
-    if group.len() < 2 {
+    let mut group = listeners::others_of_group(listen_arc);
+    if group.is_empty() {
         return;
     }
+    group.push(listen_arc.clone());
     let last = group.iter().map(|l| l.lock().synq_overflow_ns).max();
     for listener in &group {
         let mut l = listener.lock();
@@ -7457,7 +7348,7 @@ fn handle_unconnected(
     let dif = rx.dif;
     // What is left of a connection answers for it, and says whether a SYN may
     // open the next one.
-    let listener = || listener_for(net_ns_id, src, dst, hdr, dif);
+    let listener = || listener_for(net_ns_id, src.into(), dst.into(), hdr, segment, rx);
     let flow = Flow::new(net_ns_id, (src, hdr.src_port), (dst, hdr.dst_port));
     let isn = match tw::receive(&flow, rx, hdr, segment, || listener().is_some()) {
         tw::Arrival::Taken => return,
@@ -7541,7 +7432,7 @@ fn handle_unconnected6(
     rx: Arrived,
 ) {
     let dif = rx.dif;
-    let listener = || listener_for6(net_ns_id, src, dst, hdr, dif);
+    let listener = || listener_for(net_ns_id, src.into(), dst.into(), hdr, segment, rx);
     let flow = Flow::new(net_ns_id, (src, hdr.src_port), (dst, hdr.dst_port));
     let isn = match tw::receive(&flow, rx, hdr, segment, || listener().is_some()) {
         tw::Arrival::Taken => return,
@@ -8977,38 +8868,6 @@ fn handle_in_syn_received(
     crate::readiness::notify(id);
 }
 
-/// Hash the connection's remote endpoint (+ local port) to a stable
-/// 32-bit value. Used to steer a completed passive-open to one listener
-/// of a `SO_REUSEPORT` group: the same flow always maps to the same
-/// listener, and distinct flows spread across the group. FNV-1a over the
-/// 4-tuple-ish key. Mirrors Linux `reuseport_select_sock`'s flow hash.
-#[inline]
-fn reuseport_flow_hash(remote_addr: [u8; 4], remote_port: u16, local_port: u16) -> u32 {
-    let mut h: u32 = 0x811c_9dc5;
-    for b in remote_addr {
-        h = (h ^ b as u32).wrapping_mul(0x0100_0193);
-    }
-    for b in remote_port.to_be_bytes() {
-        h = (h ^ b as u32).wrapping_mul(0x0100_0193);
-    }
-    for b in local_port.to_be_bytes() {
-        h = (h ^ b as u32).wrapping_mul(0x0100_0193);
-    }
-    h
-}
-
-fn reuseport_flow_hash6(remote_addr: [u8; 16], remote_port: u16, local_port: u16) -> u32 {
-    let mut hash: u32 = 0x811c_9dc5;
-    for byte in remote_addr
-        .into_iter()
-        .chain(remote_port.to_be_bytes())
-        .chain(local_port.to_be_bytes())
-    {
-        hash = (hash ^ byte as u32).wrapping_mul(0x0100_0193);
-    }
-    hash
-}
-
 /// Put a completed passive open on its listener's accept queue and return
 /// that listener's TCB id (for the targeted accept-ready wake).
 fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> Option<u32> {
@@ -10342,14 +10201,44 @@ mod syn_queue_tests {
         let [Ok(a), Ok(b)] = made else {
             return TestResult::Fail("setup: listen failed");
         };
-        let pick = |hash| {
-            select_listener(listen_index_group(0, LOCAL, PORT), 0, hash).map(|l| l.lock().id)
+        let pick = |src_port| {
+            let hdr = TcpHeader {
+                src_port,
+                dst_port: PORT,
+                sequence: 0,
+                acknowledgement: 0,
+                header_len: 20,
+                flags: FLAG_SYN,
+                window: 0,
+                checksum: 0,
+                urgent_ptr: 0,
+                options: Vec::new(),
+            };
+            let (src, dst) = (IpAddr::from([10, 0, 129, 2]), IpAddr::from(LOCAL));
+            listener_for(0, src, dst, &hdr, &hdr.encode(), Arrived::on(0)).map(|l| l.lock().id)
         };
-        kt_assert_eq!([pick(0), pick(1), pick(2)], [Some(a), Some(b), Some(a)]);
+        // Without a group it is the first of the chain, the newest one.
+        kt_assert_eq!([pick(1), pick(2)], [Some(b); 2]);
+        let group = crate::reuseport::Group::of(u64::from(a), -1);
+        group.add(u64::from(b), -1);
+        for id in [a, b] {
+            let choice = listeners::Choice {
+                group: Some(group.clone()),
+                key: u64::from(id),
+                ..Default::default()
+            };
+            listeners::set_choice(id, choice);
+        }
+        let picked: Vec<_> = (1..65).map(pick).collect();
+        kt_assert_eq!(picked, (1..65).map(pick).collect::<Vec<_>>());
+        kt_assert!(
+            [a, b].iter().all(|id| picked.contains(&Some(*id))),
+            "one listener of the group takes every flow"
+        );
         let Ok(exact) = listen(LOCAL, PORT, 4) else {
             return TestResult::Fail("setup: listen failed");
         };
-        kt_assert_eq!([pick(0), pick(1), pick(2)], [Some(exact); 3]);
+        kt_assert_eq!([pick(1), pick(2), pick(3)], [Some(exact); 3]);
         for id in [a, b, exact] {
             remove_tcb(id);
         }

@@ -187,6 +187,7 @@ pub(super) fn set_address(sock: &SocketFile, addr: BindAddr) {
             entry.binding.addr = addr;
         }
     }
+    sock.rehashed();
 }
 
 /// The options of `sock` that binds are compared by have changed.

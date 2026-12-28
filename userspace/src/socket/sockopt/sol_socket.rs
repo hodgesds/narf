@@ -118,6 +118,7 @@ impl SocketFile {
                 }
                 self.options.lock().reuseport = on;
                 self.update_bind();
+                self.update_choice();
                 OK
             }
             SO_DONTROUTE => {
@@ -297,9 +298,18 @@ impl SocketFile {
                 OK
             }
             SO_INCOMING_CPU => {
-                self.options.lock().ext.incoming_cpu = val;
+                self.set_incoming_cpu(val);
                 OK
             }
+            SO_ATTACH_REUSEPORT_CBPF => self
+                .attach_reuseport_cbpf(value)
+                .map_or_else(SocketOpResult::Err, |()| OK),
+            SO_ATTACH_REUSEPORT_EBPF => self
+                .attach_reuseport_ebpf(value)
+                .map_or_else(SocketOpResult::Err, |()| OK),
+            SO_DETACH_REUSEPORT_BPF => self
+                .detach_reuseport()
+                .map_or_else(SocketOpResult::Err, |()| OK),
             SO_BINDTOIFINDEX => {
                 // `sock_bindtoindex_locked`: re-binding a bound socket needs
                 // CAP_NET_RAW; a negative index is EINVAL; the index itself

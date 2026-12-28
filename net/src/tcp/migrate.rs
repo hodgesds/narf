@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/inet_connection_sock.c (inet_csk_listen_stop,
-// inet_reqsk_clone), net/core/sock_reuseport.c (reuseport_migrate_sock) of v6.17.
+// inet_reqsk_clone), net/core/sock_reuseport.c (reuseport_migrate_sock).
 // Linux kernel credits: see LICENSES.md.
 
 //! `net.ipv4.tcp_migrate_req`: what becomes of the connections that nobody accepted yet
@@ -13,7 +13,8 @@ use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::core::{lookup_tcb, others_of_group, Tcb};
+use super::core::{lookup_tcb, Tcb};
+use super::listeners::others_of_group;
 use super::mib::{self, Mib};
 use super::state_machine::TcpState;
 
