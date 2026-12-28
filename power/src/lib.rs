@@ -99,6 +99,8 @@ pub mod watchdog;
 pub mod cppc;
 
 #[cfg(target_arch = "x86_64")]
+pub mod cpu_online;
+#[cfg(target_arch = "x86_64")]
 pub mod cpufreq;
 #[cfg(target_arch = "x86_64")]
 pub mod cpufreq_boost;
@@ -640,6 +642,16 @@ pub fn register_initcalls() {
         Err(cpufreq::CpuFreqError::NoBackend) => InitResult::NotPresent,
         Err(_) => InitResult::Ok,
     });
+    // /sys/devices/system/cpu/cpu<N>/online.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(
+        Stage::Late,
+        "cpu-hotplug-sysfs",
+        || match cpu_online::register() {
+            true => InitResult::Ok,
+            false => InitResult::NotPresent,
+        },
+    );
     // After `cpufreq-init`, which reads the CPPC capabilities of AMD's CPUs.
     #[cfg(target_arch = "x86_64")]
     narf_init::register(

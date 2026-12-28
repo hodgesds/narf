@@ -166,13 +166,19 @@ pub(crate) fn disable_current() {
     ENABLED.clear(narf_lib::percpu::current_cpu(), Ordering::AcqRel);
 }
 
-/// `intel_pstate_disable_hwp_interrupt` for all CPUs, before the machine sleeps.
-/// In a task.
-pub(crate) fn disable_all() {
-    for cpu in ENABLED.load(Ordering::Acquire).iter() {
-        // One that has gone offline meanwhile turned it off itself.
+/// `intel_pstate_disable_hwp_interrupt` for `cpu`. In a task. A change that it
+/// reported before is dropped.
+pub(crate) fn disable(cpu: usize) {
+    if ENABLED.contains(cpu, Ordering::Acquire) {
         let _ = wrmsr_safe_on_cpu(cpu as u32, MSR_IA32_HWP_INTERRUPT, 0);
         ENABLED.clear(cpu, Ordering::AcqRel);
+    }
+}
+
+/// [`disable`] every CPU, before the machine sleeps.
+pub(crate) fn disable_all() {
+    for cpu in ENABLED.load(Ordering::Acquire).iter() {
+        disable(cpu);
     }
 }
 

@@ -399,6 +399,15 @@ policy's limits and the request, capacity and rank follow
 CPU does not interrupt again. The interrupt is off while the machine sleeps and
 while the CPU is offline.
 
+**A CPU goes offline** (`cpufreq_offline`, `cpufreq_online`; a step of
+`narf_scheduler::cpu_hotplug`). Before it stops, a CPU with an HWP policy asks for
+its lowest performance with the EPP that saves most, so that it does not hold up
+the other thread of its core (`intel_pstate_hwp_offline`), and its capacity goes
+back to the default. On amd-pstate the BIOS's minimum goes back into the request.
+The policy keeps its settings, and its files fail with EBUSY until the CPU is
+back. Then the CPU's governor worker, which ran nowhere meanwhile, restores the
+policy as after a system sleep.
+
 **`hwp_dynamic_boost`** (`power/src/hwp_boost.rs`, under
 `/sys/devices/system/cpu/intel_pstate/`, 0 or 1). While it is 1, a CPU on which
 two waits for I/O end within two ticks gets a higher minimum in its HWP request:

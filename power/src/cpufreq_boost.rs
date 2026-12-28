@@ -327,6 +327,15 @@ pub fn cpu_online(cpu: usize) {
     }
 }
 
+/// `cpu`'s policy is inactive (`cpufreq_offline`): boost and `no_turbo` pass it
+/// over until [`policy_online`] or [`cpu_online`].
+pub(crate) fn policy_offline(cpu: usize) {
+    let _guard = LOCK.lock();
+    if let Some(online) = ONLINE.get(cpu) {
+        online.store(false, Ordering::Release);
+    }
+}
+
 /// `cpufreq_boost_trigger_state`: the driver's boost follows `state` and
 /// every policy that supports boost is set to it, stopping at the first
 /// failure, which restores the driver's flag. With no supporting policy
@@ -371,7 +380,7 @@ fn fs_error(e: BoostError) -> FsError {
 }
 
 /// `kstrtobool` (lib/kstrtox.c).
-fn kstrtobool(buf: &[u8]) -> Result<bool, FsError> {
+pub(crate) fn kstrtobool(buf: &[u8]) -> Result<bool, FsError> {
     match (buf.first(), buf.get(1)) {
         (Some(b'e' | b'E' | b'y' | b'Y' | b't' | b'T' | b'1'), _) => Ok(true),
         (Some(b'd' | b'D' | b'n' | b'N' | b'f' | b'F' | b'0'), _) => Ok(false),

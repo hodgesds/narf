@@ -200,6 +200,14 @@ pub(crate) fn set_request(request: u32, guaranteed: u8, policy: Policy) {
     }
 }
 
+/// `cpu` goes offline (`intel_pstate_clear_update_util_hook`): what it writes to
+/// its request from here on, it writes before it takes another interrupt.
+pub(crate) fn disarm(cpu: usize) {
+    if let Some(slot) = SLOTS.get(cpu) {
+        slot.armed.store(false, Ordering::Release);
+    }
+}
+
 /// `intel_pstate_acpi_pm_profile_server`, for the FADT's `preferred_profile`.
 fn server(preferred_profile: u8) -> bool {
     const PM_ENTERPRISE_SERVER: u8 = 4;
