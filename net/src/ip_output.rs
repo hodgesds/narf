@@ -25,11 +25,10 @@
 //! 4. [`ip_finish_output`]: a datagram that fits goes out as is — no copy, no
 //!    allocation; a larger one is split by `ip_do_fragment`'s slow path.
 //!
-//! NARF has no route MTU metrics and no PMTU exception cache, so
-//! `dst4_mtu()` (what `ip_sk_use_pmtu` sockets use) and the device MTU (what
-//! PROBE / INTERFACE / OMIT sockets use) are the same number here: the egress
-//! interface's MTU clamped to `IP_MAX_MTU`. For the same reason no route
-//! has a locked MTU, so `ip_dont_fragment` is true for every WANT socket.
+//! `dst4_mtu()`, what `ip_sk_use_pmtu` sockets go by, is the egress interface's MTU
+//! or the smaller one that an ICMP error said of the way ([`crate::ip_pmtu`]);
+//! PROBE / INTERFACE / OMIT sockets go by the former. NARF's routes have no MTU
+//! metric.
 
 use crate::tcb_map::TcbMap;
 use alloc::vec::Vec;
@@ -69,6 +68,13 @@ pub fn ip_sk_use_pmtu(pmtudisc: i32) -> bool {
     pmtudisc < IP_PMTUDISC_PROBE
 }
 
+/// `ip_sk_accept_pmtu`: INTERFACE and OMIT sockets believe no ICMP error about the
+/// MTU of a way.
+#[inline]
+pub fn ip_sk_accept_pmtu(pmtudisc: i32) -> bool {
+    pmtudisc != IP_PMTUDISC_INTERFACE && pmtudisc != IP_PMTUDISC_OMIT
+}
+
 /// `ip_sk_ignore_df`: DONT, WANT and OMIT may fragment locally (and are
 /// limited to `IP_MAX_MTU` rather than the MTU).
 #[inline]
@@ -76,26 +82,28 @@ pub fn ip_sk_ignore_df(pmtudisc: i32) -> bool {
     pmtudisc < IP_PMTUDISC_DO || pmtudisc == IP_PMTUDISC_OMIT
 }
 
-/// `ip_dont_fragment`: DO, or WANT on a route whose MTU is not locked. NARF
-/// has no locked route MTUs (no `RTAX_MTU` lock, no `rt_mtu_locked`).
+/// `ip_dont_fragment`: DO, or WANT on a route whose MTU is not locked, for which
+/// [`fragsize`] gives another mode.
 #[inline]
 pub fn ip_dont_fragment(pmtudisc: i32) -> bool {
     pmtudisc == IP_PMTUDISC_DO || pmtudisc == IP_PMTUDISC_WANT
 }
 
-/// `cork->fragsize` (`ip_setup_cork`): `dst4_mtu()` for `ip_sk_use_pmtu`
-/// sockets, the device MTU otherwise. Without a PMTU cache or route MTU
-/// metric both are the device MTU, clamped to `IP_MAX_MTU` as `dst4_mtu`
-/// clamps it.
+/// `cork->fragsize` (`ip_setup_cork`) for a datagram to `dst` out of a device with
+/// the MTU `dev_mtu`, and the mode that goes for its header. A socket of
+/// `ip_sk_use_pmtu` goes by the MTU of the way (`dst4_mtu`), another one by that of
+/// the device. Where the former is locked, WANT is as DONT (`ip_dont_fragment`).
 #[inline]
-pub fn fragsize(pmtudisc: i32, dev_mtu: u32) -> u32 {
-    if ip_sk_use_pmtu(pmtudisc) {
-        dev_mtu.min(IP_MAX_MTU)
-    } else {
-        // `READ_ONCE(rt->dst.dev->mtu)`, then `ip_skb_dst_mtu`'s
-        // `min(dev->mtu, IP_MAX_MTU)` at output time.
-        dev_mtu.min(IP_MAX_MTU)
+pub fn fragsize(net_ns_id: u64, dst: [u8; 4], pmtudisc: i32, dev_mtu: u32) -> (u32, i32) {
+    if !ip_sk_use_pmtu(pmtudisc) {
+        return (dev_mtu.min(IP_MAX_MTU), pmtudisc);
     }
+    let (mtu, locked) = crate::ip_pmtu::dst_mtu(net_ns_id, dst, dev_mtu);
+    let mode = match pmtudisc {
+        IP_PMTUDISC_WANT if locked => IP_PMTUDISC_DONT,
+        mode => mode,
+    };
+    (mtu, mode)
 }
 
 /// The device MTU of the route a datagram to `dst` leaves through, for

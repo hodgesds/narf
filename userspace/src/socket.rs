@@ -61,6 +61,7 @@ mod netlink_nsid;
 mod netlink_port;
 mod netlink_queue;
 mod optmem;
+mod pmtu;
 #[cfg(feature = "kernel-test")]
 mod queue_limit_tests;
 mod rtnl_net;
@@ -1781,7 +1782,6 @@ pub struct SockOptions {
     pub ip_tos: u32,
     pub ip_pktinfo: bool,
     pub ip_recvttl: bool,
-    pub ip_mtu: u32,
     pub ip_multicast_ttl: u32,
     /// IP_FREEBIND (and IPV6_FREEBIND, the same inet bit): permit binding
     /// an address no local interface owns (`inet_addr_valid_or_nonlocal`).
@@ -1804,6 +1804,14 @@ impl SockOptions {
             // `inet6_create`.
             ipv6_v6only: domain == AF_INET6
                 && ip_sysctl::get(net_ns_id, ip_sysctl::Key::BindV6Only) != 0,
+            // `inet_create`, `inet6_create`.
+            ext: SockOptExt {
+                ip_pmtudisc: match ip_sysctl::get(net_ns_id, ip_sysctl::Key::NoPmtuDisc) {
+                    0 => narf_net::ip_output::IP_PMTUDISC_WANT,
+                    _ => narf_net::ip_output::IP_PMTUDISC_DONT,
+                },
+                ..Default::default()
+            },
             ..Self::default()
         }
     }
@@ -1886,7 +1894,6 @@ impl Default for SockOptions {
             ip_tos: 0,
             ip_pktinfo: false,
             ip_recvttl: false,
-            ip_mtu: 1500,
             ip_multicast_ttl: 1,
             ip_freebind: false,
             ext: SockOptExt::default(),
@@ -11198,22 +11205,10 @@ impl SocketFile {
             // ENOTCONN.
             (IPPROTO_IP, IP_MTU) => {
                 drop(opts);
-                let state = self.state.lock();
-                let connected = matches!(
-                    &*state,
-                    SocketState::InetConnected { .. }
-                        | SocketState::InetWired { .. }
-                        | SocketState::Inet6Connected { .. }
-                        | SocketState::Inet6Wired { .. }
-                        | SocketState::InetDgram { peer: Some(_), .. }
-                        | SocketState::Inet6Dgram { peer: Some(_), .. }
-                        | SocketState::InetRaw { peer: Some(_), .. }
-                );
-                if !connected {
-                    return SocketOpResult::Err(SockError::NotConnected);
+                match self.dst_mtu() {
+                    Ok(mtu) => write_ip(buf, mtu),
+                    Err(e) => SocketOpResult::Err(e),
                 }
-                let mtu = self.options.lock().ip_mtu;
-                write_ip(buf, mtu)
             }
             (IPPROTO_IP, IP_MULTICAST_TTL) => write_ip(buf, opts.ip_multicast_ttl),
             (IPPROTO_IPV6, IPV6_V6ONLY) if self.family() == AF_INET6 => {
@@ -11221,19 +11216,10 @@ impl SocketFile {
             }
             (IPPROTO_IPV6, IPV6_MTU) if self.family() == AF_INET6 => {
                 drop(opts);
-                let state = self.state.lock();
-                let connected = matches!(
-                    &*state,
-                    SocketState::Inet6Connected { .. }
-                        | SocketState::Inet6Wired { .. }
-                        | SocketState::Inet6Dgram { peer: Some(_), .. }
-                        | SocketState::Inet6Raw { peer: Some(_), .. }
-                );
-                if !connected {
-                    return SocketOpResult::Err(SockError::NotConnected);
+                match self.dst_mtu() {
+                    Ok(mtu) => write_u32(buf, mtu),
+                    Err(e) => SocketOpResult::Err(e),
                 }
-                let mtu = self.options.lock().ipv6_mtu;
-                write_u32(buf, mtu)
             }
             (SOL_NETLINK, NETLINK_PKTINFO) => {
                 write_bool(buf, self.netlink_pktinfo.load(Ordering::Acquire))

@@ -19,7 +19,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use super::core::{conn_index6_on, conn_index_on, conn_key, Tcb};
 use super::mib::{self, Mib};
 use super::state_machine::TcpState;
-use crate::ip_output::{ip_dont_fragment, IP_PMTUDISC_WANT};
+use crate::ip_output::IP_PMTUDISC_WANT;
 use crate::ip_sysctl::{self, Key};
 use crate::ipv6::tx_headers::flowinfo;
 use crate::pkt::{set_ipv4_checksum, ETH_HDR_LEN, IPV4_HDR_LEN};
@@ -236,7 +236,7 @@ pub(super) fn stamp(t: &Tcb, flags: u8, answers: bool, frame: &mut [u8]) {
     // `ip_build_and_send_pkt`: a SYN-ACK of a request is never fragmented and
     // needs no identification.
     let synack = syn && t.state != TcpState::SynSent;
-    let whole = synack || ip_dont_fragment(t.ip.pmtudisc);
+    let whole = synack || super::pmtu::dont_fragment(t);
     // `ip_select_ident_segs`.
     let id = if synack { 0 } else { take_ident(t, packet) };
     write4(packet, own, t.ip.ttl, whole, id);

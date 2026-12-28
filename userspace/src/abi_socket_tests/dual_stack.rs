@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 
 mod headers;
 mod listener;
+mod path_mtu;
 mod send_messages;
 
 const ANY6: [u8; 16] = [0; 16];

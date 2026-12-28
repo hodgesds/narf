@@ -348,9 +348,11 @@ pub struct Tcb {
     pub tx_wait_since_cycles: u64,
     /// Refusals since the connection last got a segment into its device.
     pub tx_refused_in_row: u32,
-    /// The path MTU to an IPv6 peer that a Packet Too Big told us, and when
-    /// it is forgotten (monotonic ns).
-    pub path_mtu6: Option<(u32, u64)>,
+    /// The MTU of the way to the peer that an ICMP error told us, and when it is
+    /// forgotten.
+    pub path_mtu: Option<crate::ip_pmtu::PathMtu>,
+    /// [`crate::ip_pmtu::generation`] when that was looked up.
+    pub path_mtu_seen: u32,
     /// `!ip6_sk_accept_pmtu`: IPV6_PMTUDISC_{INTERFACE,OMIT} is set, and no
     /// Packet Too Big is believed.
     pub ignores_path_mtu: bool,
@@ -1362,7 +1364,8 @@ impl Tcb {
             xmit_again: false,
             tx_wait_since_cycles: 0,
             tx_refused_in_row: 0,
-            path_mtu6: None,
+            path_mtu: None,
+            path_mtu_seen: 0,
             ignores_path_mtu: false,
             tx_wait_start_cycles: 0,
             rtt: recovery::init_rtt(),
@@ -1531,9 +1534,7 @@ impl Tcb {
     pub fn with_net_ns(mut self, net_ns_id: u64) -> Self {
         self.net_ns_id = net_ns_id;
         self.mem.set_net_ns(net_ns_id);
-        if self.is_ipv6 {
-            self.path_mtu6 = crate::ipv6_stack::path_mtu_to(net_ns_id, &self.remote_addr6);
-        }
+        super::pmtu::look(&mut self);
         self
     }
 
@@ -3068,7 +3069,7 @@ pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
         snd_mss: send_mss(&t),
         rcv_mss: t.opts.our_mss as u32,
         unacked: t.retx_queue.len().min(u32::MAX as usize) as u32,
-        pmtu: mtu6(&t).unwrap_or(1500),
+        pmtu: super::pmtu::mtu(&t).unwrap_or(1500),
         rtt_us: (t.rtt.srtt_ns / 1_000).min(u32::MAX as u64) as u32,
         // `tp->mdev_us >> 2`.
         rttvar_us: (t.rtt.mdev_ns / 4_000).min(u32::MAX as u64) as u32,
@@ -5772,6 +5773,9 @@ fn emit_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool, our_ts: u32) -> bool
     };
     if arc.lock().is_ipv6 {
         mss = mss.min(iface.mtu.saturating_sub(60).max(MIN_MSS as u32) as u16);
+    } else {
+        // `ipv4_default_advmss`, `ip_rt_min_advmss`.
+        mss = mss.min(iface.mtu.saturating_sub(40).clamp(256, u32::from(u16::MAX)) as u16);
     }
     // For a SYN-ACK the TSecr must echo the peer's most recent TSval
     // (captured into `ts_recent` from the incoming SYN), NOT the ACK
@@ -6026,8 +6030,7 @@ fn send_data(
 /// options built 1512-byte IPv4 packets on a 1500-byte path: a real switch
 /// or NIC drops them, and the connection stalls into RTO.
 ///
-/// Over IPv6, whose routers do not fragment, the MTU of the way to the peer
-/// bounds it too (`tcp_sync_mss`).
+/// The MTU of the way to the peer bounds it too (`tcp_sync_mss`).
 pub(crate) fn send_mss(t: &Tcb) -> u32 {
     let opts = super::options::data_options_len(&t.opts, t.sack_book.pending()) as u32;
     path_mss(t).saturating_sub(opts).max(1)
@@ -6036,34 +6039,14 @@ pub(crate) fn send_mss(t: &Tcb) -> u32 {
 /// [`send_mss`] with the options counted in: what the peer and the path take.
 pub(crate) fn path_mss(t: &Tcb) -> u32 {
     let mut mss = u32::from(t.opts.peer_mss.max(super::options::MIN_MSS));
-    if let Some(mtu) = mtu6(t) {
-        mss = mss.min(mtu_to_mss6(mtu));
+    if let Some(mtu) = super::pmtu::mtu(t) {
+        mss = mss.min(super::pmtu::mss_of(t, mtu));
     }
     if t.loss.mtup_mss != 0 {
         // `tcp_sync_mss`: at most `icsk_mtup.search_low` while probing.
         mss = mss.min(t.loss.mtup_mss);
     }
     mss
-}
-
-/// `tcp_mtu_to_mss` over IPv6, options included.
-fn mtu_to_mss6(mtu: u32) -> u32 {
-    mtu.saturating_sub(40 + TCP_HDR_MIN as u32)
-        .max(u32::from(MIN_MSS))
-}
-
-/// `dst_mtu` of an IPv6 connection: the MTU of its device, or of the path if a
-/// Packet Too Big said that this is smaller.
-fn mtu6(t: &Tcb) -> Option<u32> {
-    if !t.is_ipv6 {
-        return None;
-    }
-    let link = t.egress.as_ref().map(|egress| egress.dev.mtu);
-    let path = t
-        .path_mtu6
-        .filter(|(_, expires_ns)| narf_scheduler::narf_time::monotonic_ns() < *expires_ns)
-        .map(|(mtu, _)| mtu);
-    link.into_iter().chain(path).min()
 }
 
 fn effective_advertised_window(t: &mut Tcb) -> u16 {
@@ -6789,7 +6772,8 @@ fn usable_window(t: &Tcb, probe: bool, mss: u32) -> u32 {
 /// data only; [`retransmit_lost`] resends.
 pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     let (id, writable_before) = {
-        let t = arc.lock();
+        let mut t = arc.lock();
+        super::pmtu::refresh(&mut t);
         (t.id, t.user_can_write())
     };
     // Cache the selected interface before segment sizing below. Otherwise the
@@ -9387,6 +9371,9 @@ fn handle_ack(
     // advanced SND.UNA killed every idle connection after `keepcnt` probes
     // however promptly the peer answered them.
     if ack_in_range {
+        // "We passed data and got it acked, remove any soft error log. Something
+        // worked..."
+        t.sk_err_soft = 0;
         t.keepalive_probes_sent = 0;
         t.loss.probes_out = 0;
         t.last_progress_cycles = narf_scheduler::narf_time::now_cycles();
@@ -9619,7 +9606,7 @@ pub(crate) fn may_update_send_window(
 
 /// `tcp_xmit_retransmit_queue`: resend what is lost, oldest first, as far as
 /// the congestion window allows. The next ACK goes on where it stops.
-fn retransmit_lost(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+pub(super) fn retransmit_lost(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     for _ in 0..MAX_OUTSTANDING {
         if !resend_segment(arc, None) {
             return;
@@ -10253,8 +10240,7 @@ pub const ICMP_UNREACH_FATAL: [bool; 16] = [
 /// Mirrors Linux `tcp_v4_err` (net/ipv4/tcp_ipv4.c):
 /// - ignored unless `snd_una <= seq <= snd_nxt` (stale / forged ICMP);
 /// - REDIRECT and SOURCE_QUENCH are ignored here; FRAG_NEEDED is PMTU
-///   discovery, not an error (NARF does not implement PMTU reduction, so it
-///   is ignored rather than killing the connection);
+///   discovery, not an error ([`super::pmtu::fragmentation_needed`]);
 /// - PARAMETERPROB → EPROTO; DEST_UNREACH → `icmp_err_convert[code]`;
 ///   TIME_EXCEEDED → EHOSTUNREACH; anything else is ignored;
 /// - SYN-SENT / SYN-RECEIVED: fatal — the connection is aborted with that
@@ -10397,19 +10383,24 @@ pub(crate) fn packet_too_big6(
                 TcpState::Closed | TcpState::Listen | TcpState::TimeWait
             )
             || !(seq_geq(seq, t.snd_una) && seq_leq(seq, t.snd_nxt))
-            || mtu6(&t).is_some_and(|known| known <= mtu)
+            || super::pmtu::mtu(&t).is_some_and(|known| known <= mtu)
         {
             return false;
         }
         let before = send_mss(&t);
-        let known = t.path_mtu6.replace((mtu, expires_ns));
+        let known = t.path_mtu.replace(crate::ip_pmtu::PathMtu {
+            mtu,
+            locked: false,
+            expires_ns,
+        });
         // "Drop requests trying to increase our current mss." In SYN-SENT the
         // peer has not said yet what bounds it.
         if t.state != TcpState::SynSent && send_mss(&t) >= before {
-            t.path_mtu6 = known;
+            t.path_mtu = known;
             return false;
         }
-        t.state != TcpState::SynSent && recovery::simple_retransmit(&mut t, mtu_to_mss6(mtu))
+        let mss = super::pmtu::mss_of(&t, mtu);
+        t.state != TcpState::SynSent && recovery::simple_retransmit(&mut t, mss)
     };
     if resend {
         retransmit_lost(&arc);

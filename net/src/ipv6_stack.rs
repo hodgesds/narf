@@ -1131,6 +1131,12 @@ pub fn send_udp_tstamped(
         .min(iface.mtu)
         .min(socket_mtu.unwrap_or(u32::MAX).max(1280));
     let may_fragment = !dontfrag && (mtu_discover < 2 || mtu_discover == 5);
+    // `ip6_setup_cork`: from IPV6_PMTUDISC_PROBE on, the device alone counts.
+    let path_mtu = if mtu_discover < 3 {
+        path_mtu
+    } else {
+        iface.mtu.min(socket_mtu.unwrap_or(u32::MAX).max(1280))
+    };
     // A GSO send is appended against IP6_MAX_MTU (`__ip6_append_data`), then
     // `udp_v6_send_skb` checks each segment against the cork's fragsize.
     let segment = if tx.gso_size != 0 {
@@ -3495,6 +3501,7 @@ fn update_path_mtu(net_ns_id: u64, iface: &str, ifindex: u32, hop_limit: u8, bod
             expires_ns: narf_scheduler::narf_time::monotonic_ns().saturating_add(PMTU_EXPIRES_NS),
         },
     );
+    crate::ip_pmtu::changed();
 }
 
 /// The next `count` destinations in `net_ns_id` behind `last`, or the first ones,
@@ -3511,6 +3518,12 @@ pub(crate) fn path_mtus_behind(
         .take(count)
         .map(|(dst, known)| (*dst, known.mtu, known.expires_ns))
         .collect()
+}
+
+/// Forget the path MTU of `destination`.
+#[doc(hidden)]
+pub fn __forget_path_mtu_for_test(net_ns_id: u64, destination: [u8; 16]) {
+    PMTU.lock().remove(&(net_ns_id, destination));
 }
 
 /// Destinations with a learned path MTU in `net_ns_id`.

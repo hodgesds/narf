@@ -5176,6 +5176,13 @@ against a mapped peer. V6ONLY rejects a mapped bind with `EINVAL`, mapped
 connect/send with `ENETUNREACH`, and a connect to an AF_INET address with
 `EAFNOSUPPORT`.
 
+`IP_MTU`, `IPV6_MTU` and `IPV6_PATHMTU` show the MTU of the route from a connected
+socket to its peer (`SocketFile::dst_mtu`): of `lo` for an address of this host, for a
+v4-mapped peer that of IPv4, for a TCP connection the one its segments go by. A socket
+without a peer has none (`ENOTCONN`). An ICMP error about the size of a datagram changes it
+(`narf_net::ip_pmtu`); `IP_PMTUDISC_DONT` is not told of the error. A new socket has
+`IP_PMTUDISC_DONT` where `net.ipv4.ip_no_pmtu_disc` is not 0, else `IP_PMTUDISC_WANT`.
+
 Without V6ONLY an AF_INET6 datagram socket carries IPv4 as an AF_INET one does.
 It receives IPv4 datagrams, from this host and from others, on `::` and on a
 v4-mapped address, and reports the peer as `::ffff:a.b.c.d`. `connect`, `sendto`

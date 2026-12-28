@@ -1380,8 +1380,15 @@ pub(super) fn sends(
         to: (local_ip, local_port),
         dev: in_ifindex,
     });
-    found.is_some()
+    // `ip6_sk_accept_pmtu`.
+    found.is_some_and(|socket| {
+        let pmtudisc = socket.options.lock().ipv6_mtu_discover;
+        !matches!(pmtudisc, IPV6_PMTUDISC_INTERFACE | IPV6_PMTUDISC_OMIT)
+    })
 }
+
+const IPV6_PMTUDISC_INTERFACE: u32 = 4;
+const IPV6_PMTUDISC_OMIT: u32 = 5;
 
 /// `__udp6_lib_err`: tell the socket that sent a datagram of an ICMPv6 error
 /// about it. With IPV6_RECVERR it is queued for `recvmsg(MSG_ERRQUEUE)`;
@@ -1390,8 +1397,6 @@ pub(super) fn sends(
 pub(super) fn deliver_icmp_error(e: &narf_net::ipv6_stack::Udp6IcmpError) {
     const PACKET_TOO_BIG: u8 = 2;
     const IPV6_PMTUDISC_DONT: u32 = 0;
-    const IPV6_PMTUDISC_INTERFACE: u32 = 4;
-    const IPV6_PMTUDISC_OMIT: u32 = 5;
     let found = lookup6(&Arrival {
         ns: e.net_ns_id,
         from: (e.peer_ip, e.peer_port),

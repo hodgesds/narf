@@ -1862,8 +1862,8 @@ output device (only its routes count, else on-link there; an unknown index
 is `ENODEV`) and `RTA_SRC` as the source, and answers the cloned route as
 `rt_fill_info` does: rtm_dst_len 32, `RTM_F_CLONED`, `RTPROT_UNSPEC`,
 `RTA_TABLE`, `RTA_DST`, `RTA_OIF`, `RTA_PREFSRC` (unless `RTA_SRC` fixed
-the source), `RTA_GATEWAY`, `RTA_MARK`, `RTA_UID` and `RTA_CACHEINFO`; a local
-destination is an
+the source), `RTA_GATEWAY`, `RTA_METRICS` with the path MTU if an ICMP error said
+one, `RTA_MARK`, `RTA_UID` and `RTA_CACHEINFO`; a local destination is an
 `RTN_LOCAL` route through lo in the local table. With `RTM_F_FIB_MATCH` it
 answers the matched FIB entry instead. No route is `ENETUNREACH`. For packets
 that came in by `RTA_IIF` the user is shown only if the request named one. For IPv6
@@ -2779,7 +2779,8 @@ payloads above `icmp_sock::ICMP_ECHO_MAX_PAYLOAD` fail
 `IcmpError2::MsgTooLong` (Linux `EMSGSIZE`).
 
 Native IPv6 UDP transmission enforces the minimum of the interface MTU,
-socket `IPV6_MTU`, and learned destination PMTU. An ICMPv6 Packet Too Big
+socket `IPV6_MTU`, and learned destination PMTU, which from
+`IPV6_PMTUDISC_PROBE` on does not count. An ICMPv6 Packet Too Big
 message sets the last one when it quotes a packet that a UDP socket of the
 namespace sends (`install_udp6_socket_hook`, `__udp6_lib_err`), a WireGuard
 device's, a TCP segment on its way (`tcp::core::packet_too_big6`,
@@ -3626,6 +3627,28 @@ it as `TCPMinTTLDrop`, as well as an ICMP error: over IPv4 by the TTL that the q
 header has left, over IPv6 by the hop limit of the error. A request and TIME-WAIT ask
 for nothing. A connection within the host has no segments: there the TTL counts at
 the connect, which ends with `ETIMEDOUT`.
+
+#### Path MTUs of IPv4 (`ip_pmtu`)
+
+"Fragmentation needed" about a packet that a socket of the namespace sent sets the MTU
+of the way to its destination for `net.ipv4.route.mtu_expires` seconds
+(`ip_pmtu::update`, `__ip_rt_update_pmtu`), unless it is not less than before. Below
+`net.ipv4.route.min_pmtu` that value or the MTU so far is taken, whichever is less, and
+it is locked: it does not change until it expires, and `IP_PMTUDISC_WANT` sets no DF
+towards that destination. `net.ipv4.ip_no_pmtu_disc` says what the error is worth
+(`ip_pmtu::told`, `icmp_unreach`): with 0 its MTU, with 1 an MTU of 0, with 2 nothing,
+with 3 its MTU for TCP alone. The three files are per network namespace. The table has
+the bounds of the one of IPv6 (`ipv6::exception`).
+
+`ip_output::fragsize` goes by it for `IP_PMTUDISC_{DONT,WANT,DO}`, and by the device for
+the others; sockets with `IP_PMTUDISC_{INTERFACE,OMIT}` teach it nothing. A TCP connection
+takes the MTU of its device and of the way over either version of IP
+(`tcp::pmtu::mtu`, `tcp_sync_mss`): from the table when it begins and before it sends
+after the table changed (`ip_pmtu::generation`), and from an error about a segment on its
+way, after which it sends again what was longer (`tcp::pmtu::fragmentation_needed`,
+`tcp_v4_mtu_reduced`), but not with `IP_PMTUDISC_{DONT,INTERFACE,OMIT}`.
+`RTM_GETROUTE` shows such a destination as a cloned route with `RTAX_MTU`, `RTAX_LOCK`
+and the time that is left, in an answer and in a dump (`fib_dump_info_fnhe`).
 
 ### Transmit backpressure (`txq`)
 

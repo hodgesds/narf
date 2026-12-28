@@ -22,15 +22,18 @@ pub enum Key {
     /// `net.ipv4.tcp_reflect_tos`: a connection has the type of service, or the
     /// traffic class, of the SYN that asked for it.
     TcpReflectTos,
+    /// `net.ipv4.ip_no_pmtu_disc`: what counts of an ICMP error "fragmentation needed"
+    /// ([`crate::ip_pmtu`]), and whether new sockets have IP_PMTUDISC_DONT.
+    NoPmtuDisc,
 }
 
-const KEYS: usize = 2;
+const KEYS: usize = 3;
 
 impl Key {
     /// The largest value that a write may set.
     fn most(self) -> u8 {
         match self {
-            Self::BindV6Only => u8::MAX,
+            Self::BindV6Only | Self::NoPmtuDisc => u8::MAX,
             Self::TcpReflectTos => 1,
         }
     }

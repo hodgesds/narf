@@ -411,16 +411,13 @@ impl SocketFile {
                 if buf.len() < 32 {
                     return Some(EINVAL_R);
                 }
-                let mtu = if o.ipv6_mtu_set { o.ipv6_mtu } else { 1500 };
                 drop(o);
-                if !self.is_established() {
-                    return Some(SocketOpResult::Err(SockError::NotConnected));
-                }
-                // LINUX-GAP: IPV6_PATHMTU — NARF keeps no per-destination
-                // PMTU cache; the address is left zero and the MTU is the
-                // socket's IPV6_MTU or the link default.
+                let mtu = match self.dst_mtu() {
+                    Ok(mtu) => mtu,
+                    Err(e) => return Some(SocketOpResult::Err(e)),
+                };
+                // The address stays zero.
                 let mut info = [0u8; 32];
-                info[0..2].copy_from_slice(&AF_INET6.to_ne_bytes());
                 info[28..32].copy_from_slice(&mtu.to_ne_bytes());
                 return Some(put_bytes(buf, &info));
             }

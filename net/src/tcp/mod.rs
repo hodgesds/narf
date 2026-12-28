@@ -33,6 +33,7 @@ pub mod ip_fields;
 pub mod mem;
 pub mod mib;
 pub mod options;
+pub mod pmtu;
 pub mod port_users;
 pub mod rack;
 pub mod recovery;

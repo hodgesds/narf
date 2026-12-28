@@ -11,8 +11,8 @@ use super::*;
 use alloc::string::String;
 use narf_net::ipv6::{addrs, ndp, route};
 
-const NIC6: [u8; 16] = own(1);
-const PEER6: [u8; 16] = own(2);
+pub(super) const NIC6: [u8; 16] = own(1);
+pub(super) const PEER6: [u8; 16] = own(2);
 /// Another node on the link.
 const NODE6: [u8; 16] = own(3);
 
@@ -47,7 +47,7 @@ fn by_way_of(node: [u8; 16]) -> [u8; 24] {
 
 /// [`with_nic`] where the device has [`NIC6`]/64 too, and knows [`PEER6`] and
 /// [`NODE6`].
-fn with_nic6(test: fn() -> Result<(), &'static str>) -> TestResult {
+pub(super) fn with_nic6(test: fn() -> Result<(), &'static str>) -> TestResult {
     with_setup(|| {
         narf_net::iface::register(NIC, [2, 0, 0, 0, 146, 1], capture);
         narf_net::iface::set_link_state(NIC, true);
@@ -98,7 +98,7 @@ fn with_nic6(test: fn() -> Result<(), &'static str>) -> TestResult {
 }
 
 /// The IPv6 packets from [`NIC6`] that left since the last call.
-fn left6() -> Vec<Vec<u8>> {
+pub(super) fn left6() -> Vec<Vec<u8>> {
     let frames = core::mem::take(&mut *TX.lock());
     frames
         .iter()
@@ -108,7 +108,7 @@ fn left6() -> Vec<Vec<u8>> {
 }
 
 /// The one of [`left6`].
-fn one_left6() -> Result<Vec<u8>, &'static str> {
+pub(super) fn one_left6() -> Result<Vec<u8>, &'static str> {
     let mut packets = left6();
     match packets.len() {
         1 => Ok(packets.remove(0)),

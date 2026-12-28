@@ -107,7 +107,7 @@ pub fn send(
     let (oif, onlink) = (options.route.oif, options.route.onlink);
     let route = route(ns, dst, oif, onlink, &sent).map_err(IcmpError2::Route)?;
     let src = options.route.src.unwrap_or(route.src);
-    let mtu = crate::ip_output::fragsize(options.pmtudisc, route.dev.mtu);
+    let (mtu, pmtudisc) = crate::ip_output::fragsize(ns, dst, options.pmtudisc, route.dev.mtu);
     if options.hdrincl {
         if total > route.dev.mtu as usize {
             return Err(IcmpError2::LocalMsgSize {
@@ -115,7 +115,7 @@ pub fn send(
             });
         }
     } else {
-        match crate::ip_output::append_check(options.pmtudisc, mtu, data.len() + optlen) {
+        match crate::ip_output::append_check(pmtudisc, mtu, data.len() + optlen) {
             Ok(()) => {}
             Err(crate::ip_output::AppendError::NetUnreach) => {
                 return Err(IcmpError2::NetworkUnreachable)
@@ -153,7 +153,7 @@ pub fn send(
         write_ipv4_header(ip, wire_len, protocol as u8, src, dst);
         ip[1] = options.tos;
         ip[8] = options.ttl;
-        crate::ip_output::make_header(ns, ip, options.pmtudisc, mtu - optlen as u32, inet_id);
+        crate::ip_output::make_header(ns, ip, pmtudisc, mtu - optlen as u32, inet_id);
         set_ipv4_checksum(ip);
         ip[IPV4_HDR_LEN..].copy_from_slice(data);
         if let Some((opt, destination)) = &options.route.ip_options {
@@ -225,7 +225,7 @@ pub fn send(
             route.nexthop,
             mac,
             mtu,
-            !options.hdrincl && crate::ip_output::ip_sk_ignore_df(options.pmtudisc),
+            !options.hdrincl && crate::ip_output::ip_sk_ignore_df(pmtudisc),
             info,
         )
     };

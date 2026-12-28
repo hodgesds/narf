@@ -128,6 +128,7 @@ struct EchoRxQueue {
     rmem: usize,
 }
 
+const ICMP_FRAG_NEEDED: u8 = 4;
 /// The Echo header in front of the payload.
 const ICMP_ECHO_HDR_LEN: usize = 8;
 /// `sysctl_rmem_default`: `sk_rcvbuf` of a new socket.
@@ -489,7 +490,7 @@ pub fn icmp_echo_send_tstamped(
     let src_ip = opts.src.filter(|s| *s != [0; 4]).unwrap_or(src);
     // `ip_append_data` (`ip_setup_cork` + `__ip_append_data`), before the
     // neighbour is resolved.
-    let mtu = crate::ip_output::fragsize(pmtudisc, iface.mtu);
+    let (mtu, pmtudisc) = crate::ip_output::fragsize(sock.net_ns_id, target, pmtudisc, iface.mtu);
     let optlen = opts.optlen();
     match crate::ip_output::append_check(pmtudisc, mtu, icmp_len + optlen) {
         Ok(()) => {}
@@ -939,7 +940,12 @@ fn handle_echo_request(
     // `icmp_sk_init` sets to IP_PMTUDISC_DONT: no DF, an ID from
     // `__ip_select_ident`, and fragmented when the echoed payload exceeds
     // the MTU (a reassembled large request).
-    let mtu = crate::ip_output::fragsize(crate::ip_output::IP_PMTUDISC_DONT, iface.mtu);
+    let (mtu, _) = crate::ip_output::fragsize(
+        net_ns_id,
+        src_ip,
+        crate::ip_output::IP_PMTUDISC_DONT,
+        iface.mtu,
+    );
     if crate::ip_output::append_check(crate::ip_output::IP_PMTUDISC_DONT, mtu, icmp_len).is_err() {
         frame.discard(&iface);
         return;
@@ -1131,6 +1137,21 @@ pub fn deliver_error_in(
     let orig_l4 = &orig_ip_body[ihl..];
     let orig_src_port = u16::from_be_bytes([orig_l4[0], orig_l4[1]]);
 
+    // `icmp_unreach`: `info` is the MTU of the link that a packet was too long for,
+    // or the pointer of a parameter problem.
+    let too_long = icmp_type == ICMP_DEST_UNREACHABLE && icmp_code == ICMP_FRAG_NEEDED;
+    let info = if too_long {
+        let reported = u16::from_be_bytes([icmp_body[6], icmp_body[7]]);
+        match crate::ip_pmtu::told(net_ns_id, orig_protocol, reported) {
+            Some(mtu) => mtu,
+            None => return,
+        }
+    } else if icmp_type == ICMP_PARAMETER_PROBLEM {
+        u32::from(icmp_body[4])
+    } else {
+        0
+    };
+
     let err = SockError {
         icmp_type,
         icmp_code,
@@ -1141,17 +1162,12 @@ pub fn deliver_error_in(
         IP_PROTO_UDP => {
             // Deliver to the in-kernel UDP socket that sent the triggering
             // datagram.
-            deliver_icmp_error_in(net_ns_id, orig_src_ip, orig_src_port, err);
+            if deliver_icmp_error_in(net_ns_id, orig_src_ip, orig_src_port, err) && too_long {
+                crate::ip_pmtu::update(net_ns_id, orig_dst_ip, info);
+            }
             // Also hand it to the userspace datagram-socket layer (the
-            // registry Firefox/QUIC use) for IP_RECVERR / MSG_ERRQUEUE. The
-            // next-hop MTU of a fragmentation-needed error is the low 16 bits
-            // of the ICMP "unused" word (`icmp_body[6..8]`).
+            // registry Firefox/QUIC use) for IP_RECVERR / MSG_ERRQUEUE.
             let orig_dst_port = u16::from_be_bytes([orig_l4[2], orig_l4[3]]);
-            let info = if icmp_type == ICMP_DEST_UNREACHABLE && icmp_code == 4 {
-                u32::from(u16::from_be_bytes([icmp_body[6], icmp_body[7]]))
-            } else {
-                0
-            };
             // Only errors `udp_err` would report (skip source-quench/redirect,
             // which map to None).
             if let Some((errno, _hard)) = crate::udp_sock::icmp_err_convert(icmp_type, icmp_code) {
@@ -1184,6 +1200,12 @@ pub fn deliver_error_in(
             ) {
                 return;
             }
+            let seq = u32::from_be_bytes([orig_l4[4], orig_l4[5], orig_l4[6], orig_l4[7]]);
+            if too_long {
+                let (local, peer) = ((orig_src_ip, orig_src_port), (orig_dst_ip, orig_dst_port));
+                crate::tcp::pmtu::fragmentation_needed(net_ns_id, dif, (local, peer), seq, info);
+                return;
+            }
             crate::tcp_stack::signal_icmp_error_in(
                 net_ns_id,
                 dif,
@@ -1193,7 +1215,7 @@ pub fn deliver_error_in(
                 orig_dst_port,
                 icmp_type,
                 icmp_code,
-                u32::from_be_bytes([orig_l4[4], orig_l4[5], orig_l4[6], orig_l4[7]]),
+                seq,
             );
         }
         _ => {}

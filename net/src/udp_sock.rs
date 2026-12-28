@@ -748,7 +748,7 @@ fn udp_send_inner(
     // a datagram above what IP_MTU_DISCOVER lets this socket send unfragmented
     // is EMSGSIZE. Linux's `ip_local_error` record is the socket layer's to
     // queue, with the MTU carried here.
-    let mtu = crate::ip_output::fragsize(ip_pmtudisc, iface.mtu);
+    let (mtu, ip_pmtudisc) = crate::ip_output::fragsize(net_ns_id, dst.ip, ip_pmtudisc, iface.mtu);
     let udp_len = UDP_HDR_LEN + payload.len();
     // A GSO send is appended against `IP_MAX_MTU`, not the path MTU
     // (`__ip_append_data`: `mtu = cork->gso_size ? IP_MAX_MTU : fragsize`).
@@ -1383,7 +1383,7 @@ pub fn deliver_icmp_error_in(
     orig_src_ip: [u8; 4],
     orig_src_port: u16,
     err: SockError,
-) {
+) -> bool {
     let candidates: Vec<Arc<UdpSocket>> = {
         PORTS[port_shard(orig_src_port)]
             .entries
@@ -1401,9 +1401,12 @@ pub fn deliver_icmp_error_in(
             .map(|(_, s)| s.clone())
             .collect()
     };
+    let mut accepts_pmtu = false;
     for sock in candidates {
         sock.err_queue.lock().push_back(err.clone());
+        accepts_pmtu |= crate::ip_output::ip_sk_accept_pmtu(sock.options.lock().ip_pmtudisc);
     }
+    accepts_pmtu
 }
 
 // ── Tests ──────────────────────────────────────────────────────────

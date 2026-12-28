@@ -146,6 +146,9 @@ pub(super) fn deliver_icmp_error(e: &narf_net::udp_sock::UdpIcmpError) {
     let Some(sock) = sender else {
         return;
     };
+    if e.errno == narf_lib::errno::EMSGSIZE as u32 && !sock.hears_of_mtu(e.peer_ip, e.info) {
+        return;
+    }
     // `harderr`: a host or network that is unreachable now may not be later.
     let hard = narf_net::udp_sock::icmp_err_convert(e.icmp_type, e.icmp_code)
         .is_some_and(|(_, hard)| hard);
@@ -1331,7 +1334,8 @@ impl SocketFile {
         else {
             return Err(SockError::NetUnreach);
         };
-        let mtu = narf_net::ip_output::fragsize(pmtudisc, dev_mtu);
+        let to = dest.0.to_be_bytes();
+        let (mtu, pmtudisc) = narf_net::ip_output::fragsize(ns, to, pmtudisc, dev_mtu);
         let optlen = ip_options.as_ref().map_or(0, |(options, _)| options.len());
         let length = narf_net::pkt_udp::UDP_HDR_LEN + len + optlen;
         let checked = if gso {

@@ -133,8 +133,8 @@ fn smoke_sockopts_that_go_by_the_state() -> TestResult {
             return Err("TCP_INFO of a fresh socket is not that of a closed one");
         }
         for (domain, level, name, connected_mtu) in [
-            (AF_INET, IPPROTO_IP, IP_MTU, 1500u32),
-            (AF_INET6, IPPROTO_IPV6, IPV6_MTU, 1280),
+            (AF_INET, IPPROTO_IP, IP_MTU, 65_535u32),
+            (AF_INET6, IPPROTO_IPV6, IPV6_MTU, 65_536),
         ] {
             let udp = SocketFile::with_protocol(domain, SOCK_DGRAM, IPPROTO_UDP);
             let mut mtu = [0u8; 4];
