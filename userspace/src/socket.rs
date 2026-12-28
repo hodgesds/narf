@@ -92,7 +92,7 @@ pub(crate) mod tcp_port;
 mod tstamp;
 mod udp_demux;
 mod udp_diag;
-mod ulp;
+pub(crate) mod ulp;
 pub(crate) mod xfrm;
 use accept_queue::{AcceptQueue, HalfOpen};
 pub use af_alg::{AF_ALG, SOL_ALG};
@@ -1774,6 +1774,8 @@ pub struct SockOptions {
     pub bpf_filter: Option<Arc<narf_bpf::prog::BpfProg>>,
     // TCP
     pub tcp_nodelay: bool,
+    /// `tp->keepalive_time`, `tp->keepalive_intvl` and `tp->keepalive_probes`; 0
+    /// takes the sysctl, here and in the others that say so.
     pub tcp_keepidle: u32,
     pub tcp_keepintvl: u32,
     pub tcp_keepcnt: u32,
@@ -1782,6 +1784,7 @@ pub struct SockOptions {
     /// `TCP_RTO_MAX_MS` / `TCP_RTO_MIN_US`; 0 takes the sysctl.
     pub tcp_rto_max_ms: u32,
     pub tcp_rto_min_us: u32,
+    /// `tp->linger2`; 0 takes `net.ipv4.tcp_fin_timeout`.
     pub tcp_linger2: i32,
     pub tcp_defer_accept: u32,
     pub tcp_window_clamp: u32,
@@ -1792,6 +1795,7 @@ pub struct SockOptions {
     pub tcp_quickack: bool,
     pub tcp_congestion: String,
     pub tcp_fastopen_no_cookie: bool,
+    /// `tp->notsent_lowat`; 0 takes `net.ipv4.tcp_notsent_lowat`.
     pub tcp_notsent_lowat: u32,
     pub tcp_inq: bool,
     pub tcp_tx_delay: u32,
@@ -1820,18 +1824,16 @@ pub struct SockOptions {
 
 impl SockOptions {
     /// Those of a new socket (`sock_init_data`, `inet6_create`,
-    /// `tcp_init_sock`, `mptcp_init_sock`).
+    /// `tcp_init_sock`, `mptcp_init_sock`), in namespace `net_ns_id`.
     fn of_new_socket(domain: u16, kind: u32, protocol: u32, net_ns_id: u64) -> Self {
         use narf_net::ip_sysctl;
-        let tcp =
-            matches!(domain, AF_INET | AF_INET6) && kind == SOCK_STREAM && protocol != IPPROTO_SCTP;
         let ping = kind == SOCK_DGRAM
             && matches!(
                 (domain, protocol),
                 (AF_INET, IPPROTO_ICMP) | (AF_INET6, IPPROTO_ICMPV6)
             );
-        let (sndbuf, rcvbuf) = narf_filesystem::procfs::sys_net::socket_buffer_defaults(tcp);
-        Self {
+        let (sndbuf, rcvbuf) = narf_filesystem::procfs::sys_net::socket_buffer_defaults();
+        let mut options = Self {
             sndbuf,
             rcvbuf,
             // `inet6_create`, `ping_init_sock`.
@@ -1848,7 +1850,19 @@ impl SockOptions {
                 ..Default::default()
             },
             ..Self::default()
+        };
+        if has_tcp_options(domain, kind, protocol) {
+            options.take_tcp_sysctls(&narf_lib::sysctl::tcp::of(net_ns_id));
         }
+        options
+    }
+
+    /// `tcp_init_sock`: the buffers and the congestion control of a socket that is
+    /// made in the namespace of `sysctls`.
+    fn take_tcp_sysctls(&mut self, sysctls: &narf_lib::sysctl::tcp::Tunables) {
+        self.sndbuf = sysctls.wmem[1].unsigned();
+        self.rcvbuf = sysctls.rmem[1].unsigned();
+        self.tcp_congestion = String::from(sysctls.congestion_control_name());
     }
 
     /// `ip_select_ttl`: the TTL of a packet over IPv4 to one host, of a socket of
@@ -1889,6 +1903,11 @@ impl SockOptions {
     }
 }
 
+/// Whether such a socket is TCP or MPTCP, which start with the sysctls of TCP.
+fn has_tcp_options(domain: u16, kind: u32, protocol: u32) -> bool {
+    matches!(domain, AF_INET | AF_INET6) && kind == SOCK_STREAM && protocol != IPPROTO_SCTP
+}
+
 impl Default for SockOptions {
     fn default() -> Self {
         Self {
@@ -1906,13 +1925,13 @@ impl Default for SockOptions {
             classic_filter: None,
             bpf_filter: None,
             tcp_nodelay: false,
-            tcp_keepidle: 7200,
-            tcp_keepintvl: 75,
-            tcp_keepcnt: 9,
+            tcp_keepidle: 0,
+            tcp_keepintvl: 0,
+            tcp_keepcnt: 0,
             tcp_syncnt: 0,
             tcp_rto_max_ms: 0,
             tcp_rto_min_us: 0,
-            tcp_linger2: 60,
+            tcp_linger2: 0,
             tcp_defer_accept: 0,
             tcp_window_clamp: 0,
             tcp_thin_linear_timeouts: false,
@@ -1922,7 +1941,7 @@ impl Default for SockOptions {
             tcp_quickack: true,
             tcp_congestion: String::from("cubic"),
             tcp_fastopen_no_cookie: false,
-            tcp_notsent_lowat: u32::MAX,
+            tcp_notsent_lowat: 0,
             tcp_inq: false,
             tcp_tx_delay: 0,
             ipv6_v6only: false,
@@ -2796,7 +2815,7 @@ impl SocketFile {
         narf_net::tcp::core::set_memcg(id, self.memcg.lock().clone());
         self.tcp_share_port(id);
         narf_net::tcp_stack::set_rx_tstamp(id, self.rx_tstamp_wanted.load(Ordering::Acquire));
-        let opts = self.options.lock();
+        let mut opts = self.options.lock();
         for (name, value) in tcb_int_options(&opts) {
             let _ = narf_net::tcp_stack::setsockopt_int(id, name, value);
         }
@@ -2818,6 +2837,9 @@ impl SocketFile {
             narf_net::tcp_stack::TCP_CONGESTION,
             &opts.tcp_congestion,
         );
+        if let Some(name) = narf_net::tcp::dst::congestion_control_of_route(id) {
+            opts.tcp_congestion = String::from(name);
+        }
         // A user-set SO_SNDBUF / SO_RCVBUF (SOCK_*BUF_LOCK) sizes the queues.
         const SOCK_SNDBUF_LOCK: i32 = 1;
         const SOCK_RCVBUF_LOCK: i32 = 2;
@@ -4345,6 +4367,12 @@ impl SocketFile {
         };
         if let Some(retired) = retired {
             retired.notify();
+            // A socket gets its namespace when it is made, before anyone sets an
+            // option on it.
+            if has_tcp_options(self.domain, self.kind, self.protocol) {
+                let sysctls = self.tcp_sysctls();
+                self.options.lock().take_tcp_sysctls(&sysctls);
+            }
             // The net-layer half of a raw ICMPv6 socket filters by namespace.
             if let SocketState::Inet6Raw {
                 icmp6_sock_id: Some(sock),
@@ -4360,6 +4388,16 @@ impl SocketFile {
     pub fn set_net_namespace(&self, namespace: Arc<crate::namespaces::NetNamespace>) {
         self.set_net_ns_id(namespace.id());
         *self.net_namespace.lock() = Some(namespace);
+    }
+
+    /// `sock_net(sk)->ipv4`: the TCP sysctls of this socket's namespace.
+    fn tcp_sysctls(&self) -> narf_lib::sysctl::tcp::Namespace {
+        narf_lib::sysctl::tcp::of(self.net_ns_id())
+    }
+
+    /// The backlog that listen(2) gives, at most `net.core.somaxconn`.
+    fn clamp_backlog(&self, backlog: u32) -> u32 {
+        self.tcp_sysctls().clamp_backlog(backlog as usize) as u32
     }
 
     /// This socket's network-namespace id (0 = host/default).
@@ -8692,7 +8730,7 @@ impl SocketFile {
             dev,
             psm,
             le,
-            backlog: narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize) as u32,
+            backlog: self.clamp_backlog(backlog),
         };
         match narf_filesystem::bluetooth::bt_register_psm(dev, l.listener(false, *sec_level)) {
             narf_filesystem::bluetooth::BtRegisterStatus::Registered => {
@@ -8758,7 +8796,7 @@ impl SocketFile {
             dev,
             psm: channel as u16,
             le: false,
-            backlog: narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize) as u32,
+            backlog: self.clamp_backlog(backlog),
         };
         let error =
             match narf_filesystem::bluetooth::bt_register_psm(dev, l.listener(true, *sec_level)) {
@@ -10849,16 +10887,28 @@ impl SocketFile {
                     .split('\0')
                     .next()
                     .unwrap_or("");
-                match n {
-                    // Only registered algorithms: accepting a name
-                    // the stack cannot install (vegas/westwood are
-                    // not implemented) would silently run CUBIC.
-                    "reno" | "cubic" | "bbr" => {
-                        opts.tcp_congestion = String::from(n);
-                        SocketOpResult::Ok(0)
-                    }
-                    _ => SocketOpResult::Err(SockError::NoEntry),
+                drop(opts);
+                let locked = self
+                    .kernel_tcb_id()
+                    .is_some_and(narf_net::tcp::dst::congestion_control_locked);
+                if locked {
+                    return SocketOpResult::Err(SockError::PermDenied);
                 }
+                if self.options.lock().tcp_congestion == n {
+                    return SocketOpResult::Ok(0);
+                }
+                // Only registered algorithms: accepting a name the stack cannot
+                // install would silently run another one.
+                let Some(algorithm) = narf_lib::sysctl::tcp::congestion_control_by_name(n) else {
+                    return SocketOpResult::Err(SockError::NoEntry);
+                };
+                if !narf_lib::sysctl::tcp::is_unrestricted(algorithm)
+                    && !self.task_net_admin(crate::handlers::current_task_id())
+                {
+                    return SocketOpResult::Err(SockError::PermDenied);
+                }
+                self.options.lock().tcp_congestion = String::from(n);
+                SocketOpResult::Ok(0)
             }
             // `do_ip_setsockopt` IP_TTL: optlen < 1 → EINVAL; -1 restores
             // the default; otherwise 1..=255. Int options accept a 1-byte
@@ -11158,32 +11208,29 @@ impl SocketFile {
             (SOL_SOCKET, SO_DOMAIN) => write_u32(buf, u32::from(self.family())),
             (SOL_SOCKET, SO_PROTOCOL) => write_u32(buf, self.protocol),
             (IPPROTO_TCP, TCP_NODELAY) => write_bool(buf, opts.tcp_nodelay),
-            (IPPROTO_TCP, TCP_KEEPIDLE) => write_u32(buf, opts.tcp_keepidle),
-            (IPPROTO_TCP, TCP_KEEPINTVL) => write_u32(buf, opts.tcp_keepintvl),
-            (IPPROTO_TCP, TCP_KEEPCNT) => write_u32(buf, opts.tcp_keepcnt),
-            (IPPROTO_TCP, TCP_SYNCNT) => {
-                // `icsk_syn_retries ? : sysctl_tcp_syn_retries`.
-                let retries = match opts.tcp_syncnt {
-                    0 => narf_lib::sysctl::ipv4::TCP_SYN_RETRIES.load(Ordering::Relaxed),
-                    n => n,
+            // `keepalive_time_when`, `icsk_syn_retries ? : sysctl_tcp_syn_retries` and
+            // the like: what the socket did not set is what its namespace says.
+            (
+                IPPROTO_TCP,
+                TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT | TCP_SYNCNT | TCP_RTO_MAX_MS
+                | TCP_RTO_MIN_US | TCP_LINGER2,
+            ) => {
+                let sysctls = self.tcp_sysctls();
+                let (own, default) = match name {
+                    TCP_KEEPIDLE => (opts.tcp_keepidle, &sysctls.keepalive_time),
+                    TCP_KEEPINTVL => (opts.tcp_keepintvl, &sysctls.keepalive_intvl),
+                    TCP_KEEPCNT => (opts.tcp_keepcnt, &sysctls.keepalive_probes),
+                    TCP_SYNCNT => (opts.tcp_syncnt, &sysctls.syn_retries),
+                    TCP_RTO_MAX_MS => (opts.tcp_rto_max_ms, &sysctls.rto_max_ms),
+                    TCP_RTO_MIN_US => (opts.tcp_rto_min_us, &sysctls.rto_min_us),
+                    _ => (opts.tcp_linger2 as u32, &sysctls.fin_timeout),
                 };
-                write_u32(buf, retries)
-            }
-            (IPPROTO_TCP, TCP_RTO_MAX_MS) => {
-                let ms = match opts.tcp_rto_max_ms {
-                    0 => narf_lib::sysctl::ipv4::TCP_RTO_MAX_MS.load(Ordering::Relaxed),
-                    ms => ms,
+                let value = match own {
+                    0 => default.unsigned(),
+                    own => own,
                 };
-                write_u32(buf, ms)
+                write_u32(buf, value)
             }
-            (IPPROTO_TCP, TCP_RTO_MIN_US) => {
-                let us = match opts.tcp_rto_min_us {
-                    0 => narf_lib::sysctl::ipv4::TCP_RTO_MIN_US.load(Ordering::Relaxed),
-                    us => us,
-                };
-                write_u32(buf, us)
-            }
-            (IPPROTO_TCP, TCP_LINGER2) => write_u32(buf, opts.tcp_linger2 as u32),
             (IPPROTO_TCP, TCP_DEFER_ACCEPT) => write_u32(buf, opts.tcp_defer_accept),
             (IPPROTO_TCP, TCP_WINDOW_CLAMP) => {
                 let own = opts.tcp_window_clamp;
@@ -11227,8 +11274,7 @@ impl SocketFile {
                         // ready for accept(), tcpi_sacked -> max backlog".
                         let from_elsewhere = listen_id.map_or(0, narf_net::tcp::listing::accepting);
                         put32(&mut info, 24, pending.len() as u32 + from_elsewhere);
-                        let most = narf_lib::sysctl::ipv4::clamp_backlog(*backlog as usize);
-                        put32(&mut info, 28, most as u32);
+                        put32(&mut info, 28, self.clamp_backlog(*backlog));
                         None
                     }
                     SocketState::InetConnected { rx, tx, .. }
@@ -12189,7 +12235,7 @@ impl SocketFile {
                     // Socket-activated daemons re-listen on inherited fds,
                     // so this must not be -EINVAL.
                     SocketState::UnixListener { backlog: b, .. } => {
-                        *b = narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize) as u32;
+                        *b = self.clamp_backlog(backlog);
                         drop(state);
                         // peer_wait wake (#4094): a grown backlog may
                         // admit a parked blocking connect.
@@ -12201,7 +12247,7 @@ impl SocketFile {
                 *state = SocketState::UnixListener {
                     addr: addr.clone(),
                     pending: VecDeque::new(),
-                    backlog: narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize) as u32,
+                    backlog: self.clamp_backlog(backlog),
                     shutdown: 0,
                 };
                 // A fresh listener is not ready; drop any level a prior

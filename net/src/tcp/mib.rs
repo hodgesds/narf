@@ -179,6 +179,18 @@ pub enum Mib {
     /// `TCPSpuriousRtxHostQueues`: retransmissions left out because the
     /// device still had the segment.
     SpuriousRtxHostQueues,
+    /// `TCPAutoCorking`: short writes held for the next one while earlier segments
+    /// were in the device.
+    AutoCorking,
+    /// `TCPMTUPFail`: larger segments that did not get through (`tcp::mtu_probe`).
+    MtuProbeFail,
+    /// `TCPMTUPSuccess`: those that did.
+    MtuProbeSuccess,
+    /// `TCPMigrateReqSuccess`: connections that another listener took over from one
+    /// that stopped (`tcp::migrate`).
+    MigrateReqSuccess,
+    /// `TCPMigrateReqFailure`: those for which it had stopped as well.
+    MigrateReqFailure,
     /// `TCPRetransFail`: retransmissions the device refused.
     RetransFail,
     /// `TCPSynRetrans`: SYNs and SYN-ACKs resent.
@@ -265,6 +277,11 @@ const NAMES: [&str; COUNT] = [
     "TCPACKSkippedTimeWait",
     "TCPACKSkippedChallenge",
     "TCPSpuriousRtxHostQueues",
+    "TCPAutoCorking",
+    "TCPMTUPFail",
+    "TCPMTUPSuccess",
+    "TCPMigrateReqSuccess",
+    "TCPMigrateReqFailure",
     "TCPRetransFail",
     "TCPSynRetrans",
     "TCPKeepAlive",

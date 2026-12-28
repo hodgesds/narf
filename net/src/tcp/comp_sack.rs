@@ -151,7 +151,7 @@ fn send_from_work(work: WorkRef) {
 
 /// `__tcp_ack_snd_check` with data past a gap: whether the ACK waits for more of it.
 pub(super) fn holds_back(t: &mut Tcb) -> bool {
-    let most = t.net.comp_sack_nr.load(Ordering::Relaxed);
+    let most = t.ctl.comp_sack_nr.unsigned();
     if !t.opts.sack_active || u32::from(t.sacks.held) >= most || t.removed {
         return false;
     }
@@ -164,7 +164,7 @@ pub(super) fn holds_back(t: &mut Tcb) -> bool {
         return false;
     }
     t.sacks.held = t.sacks.held.saturating_add(1);
-    let slack = t.net.comp_sack_slack_ns.load(Ordering::Relaxed);
+    let slack = t.ctl.comp_sack_slack_ns.unsigned_long();
     t.sack_timer().start(delay_ns(t), slack);
     true
 }
@@ -178,7 +178,7 @@ pub(crate) fn delay_ns(t: &Tcb) -> u64 {
         0 => received,
         sent => received.min(sent),
     };
-    (rtt.saturating_mul(125) / 20).min(t.net.comp_sack_delay_ns.load(Ordering::Relaxed))
+    (rtt.saturating_mul(125) / 20).min(t.ctl.comp_sack_delay_ns.unsigned_long())
 }
 
 /// `tcp_event_ack_sent`: a segment that goes out takes the ACKs along. Whether any waited.

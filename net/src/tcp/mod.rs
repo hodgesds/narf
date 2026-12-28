@@ -16,7 +16,13 @@
 //! - [`recovery`] — the transmit timer, giving up, loss probes, undo.
 //! - [`options`] — TCP option parsing/emit (MSS, WS, TS, SACK).
 //! - [`ip_fields`] — what the socket says for the IP headers of its segments.
+//! - [`dst`] — what a connection takes from the metrics of its route.
 //! - [`mem`] — what the buffers of a connection may take.
+//! - `metrics` — what connections found out about the path, for the next ones.
+//! - [`metrics_genl`] — `ip tcp_metrics`.
+//! - [`rate`] — how fast a connection sends, and how much at a time.
+//! - [`migrate`] — who takes over the connections of a listener that stops.
+//! - [`mtu_probe`] — what size of segment the path takes.
 //! - [`port_users`] — the connections that have each local port.
 //! - [`socket_buf`] — send queue + receive reassembly buffer.
 //! - [`mib`] — the `TcpExt` counters of `/proc/net/netstat`.
@@ -29,6 +35,7 @@
 //! - `peer_fin` — the peer's FIN, in its turn or before some of the data.
 //! - [`tw`] — connections in TIME-WAIT, and in FIN-WAIT-2 without a socket.
 //! - `syncookies` — stateless answers of a listener whose SYN queue is full.
+//! - `tunables` — what a connection takes from the sysctls of its namespace.
 //! - [`core`] — TCB struct, the per-segment arrival processor, the
 //!   `tcp_listen` / `tcp_connect` / `tcp_send` / etc. public API.
 //!
@@ -41,19 +48,25 @@ pub mod congestion;
 pub mod core;
 pub mod defer;
 pub mod delack;
+pub mod dst;
 mod fin_wait;
 pub(crate) mod icmp_error;
 pub mod ip_fields;
 pub mod keepalive;
 pub mod listing;
 pub mod mem;
+pub(crate) mod metrics;
+pub mod metrics_genl;
 pub mod mib;
+pub mod migrate;
+pub mod mtu_probe;
 pub mod options;
 mod peer_fin;
 pub mod pkt_options;
 pub mod pmtu;
 pub mod port_users;
 pub mod rack;
+pub mod rate;
 pub mod recovery;
 pub mod retransmit;
 pub mod sack;
@@ -61,5 +74,6 @@ pub mod socket_buf;
 pub mod state_machine;
 mod syncookies;
 pub mod tstamp;
+mod tunables;
 pub mod tw;
 pub(crate) mod window;

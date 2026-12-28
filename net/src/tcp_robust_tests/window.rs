@@ -5,9 +5,7 @@
 //! The receive window: what a connection offers, and what it takes of what the peer
 //! sends into, across and past it.
 
-use core::sync::atomic::Ordering;
-
-use narf_lib::sysctl::tcp_net;
+use narf_lib::sysctl::tcp as sysctls;
 
 use super::*;
 use crate::tcp::core::{ConnectOptions, Tcb, TCP_WINDOW_CLAMP};
@@ -28,7 +26,7 @@ fn on_connection(
     let peer = reset(name, LOCAL);
     let id = established(LOCAL, PORT, peer, 80);
     let result = test(peer, id);
-    tcp_net::__reset_for_test();
+    sysctls::__reset_for_test();
     tcp_core::__reset_for_test();
     iface::unregister(name);
     let _ = drain();
@@ -218,7 +216,7 @@ fn smoke_offered_window_shrinks_by_sysctl_alone() -> TestResult {
         // Data past a gap is acknowledged at once.
         arrive(peer, 100, 0, b"a");
         check(windows() == [512], "an offered window was taken back")?;
-        tcp_net::INITIAL.shrink_window.store(1, Ordering::Relaxed);
+        sysctls::INITIAL.shrink_window.set(1);
         let _ = drain();
         arrive(peer, 200, 0, b"b");
         let window: u16 = 8_192 - (1 << SCALE);
@@ -308,7 +306,7 @@ fn smoke_first_clamp_leaves_room_for_the_application() -> TestResult {
             (4_096, 0, 31, 2_920),
             (2_000, 0, 31, 2_000),
         ] {
-            tcp_net::INITIAL.app_win.store(app_win, Ordering::Relaxed);
+            sysctls::INITIAL.app_win.set(app_win);
             let opens_with = __with_tcb_mut(id, |t| {
                 t.opts.our_mss = 1_460;
                 t.recv_buf.limit = space;
@@ -322,7 +320,7 @@ fn smoke_first_clamp_leaves_room_for_the_application() -> TestResult {
                 "a connection opens with another window than on Linux",
             )?;
         }
-        tcp_net::INITIAL.app_win.store(31, Ordering::Relaxed);
+        sysctls::INITIAL.app_win.set(31);
         // The handshake brings that about.
         let listener =
             tcp_core::listen_on_in(0, [0; 4], 7_962, 4, 0).map_err(|()| "setup: listen failed")?;
@@ -384,9 +382,7 @@ fn smoke_handshake_offers_what_the_buffer_holds() -> TestResult {
             "a handshake offered more than SO_RCVBUF has room for",
         )?;
         __with_tcb_mut(listener, |t| configure(t, 0, Some(2 * 65_536)));
-        tcp_net::INITIAL
-            .workaround_signed_windows
-            .store(1, Ordering::Relaxed);
+        sysctls::INITIAL.workaround_signed_windows.set(1);
         check(
             knock(83) == [32_767] && connect(ConnectOptions::default()) == [32_767],
             "tcp_workaround_signed_windows did not bound the first window",

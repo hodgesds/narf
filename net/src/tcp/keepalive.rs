@@ -25,6 +25,7 @@ use super::core::{self as tcp_core, Tcb};
 use super::mib::{self, Mib};
 use super::recovery::{self, RESOURCE_PROBE_INTERVAL_NS};
 use super::state_machine::{DropCause, TcpState};
+use super::tunables;
 
 /// `tcp_reset_keepalive_timer`.
 fn expire_in(t: &mut Tcb, ns: u64) {
@@ -54,7 +55,7 @@ fn runs(t: &Tcb) -> bool {
 /// `tcp_create_openreq_child`).
 pub(super) fn connected(t: &mut Tcb) {
     t.last_data_cycles = narf_time::now_cycles();
-    let idle = t.keepalive_idle_ns;
+    let idle = tunables::keepalive_idle_ns(t);
     if t.keepalive_enabled {
         expire_in(t, idle);
     }
@@ -62,7 +63,7 @@ pub(super) fn connected(t: &mut Tcb) {
 
 /// `SO_KEEPALIVE` (`tcp_set_keepalive`).
 pub(super) fn switch(t: &mut Tcb, on: bool) {
-    let idle = t.keepalive_idle_ns;
+    let idle = tunables::keepalive_idle_ns(t);
     let was = core::mem::replace(&mut t.keepalive_enabled, on);
     if !on {
         t.keepalive_deadline_cycles = 0;
@@ -74,7 +75,7 @@ pub(super) fn switch(t: &mut Tcb, on: bool) {
 /// `TCP_KEEPIDLE` has a new value (`tcp_sock_set_keepidle_locked`).
 pub(super) fn idle_time_set(t: &mut Tcb) {
     if t.keepalive_enabled && runs(t) {
-        let left = t.keepalive_idle_ns.saturating_sub(elapsed_ns(t));
+        let left = tunables::keepalive_idle_ns(t).saturating_sub(elapsed_ns(t));
         expire_in(t, left);
     }
 }
@@ -97,7 +98,7 @@ fn decide(t: &mut Tcb) -> Due {
     if !t.keepalive_enabled || !runs(t) || t.state == TcpState::SynSent || waits_for_fin {
         return Due::Nothing;
     }
-    let idle = t.keepalive_idle_ns;
+    let idle = tunables::keepalive_idle_ns(t);
     if !t.retx_queue.is_empty() || recovery::send_head(t) != 0 {
         // "It is alive without keepalive 8)"
         expire_in(t, idle);
@@ -111,7 +112,7 @@ fn decide(t: &mut Tcb) -> Due {
     // "If the TCP_USER_TIMEOUT option is enabled, use that to determine when to
     // timeout instead."
     let dead = match t.user_timeout_ns {
-        0 => t.loss.probes_out >= u32::from(t.keepalive_cnt),
+        0 => t.loss.probes_out >= u32::from(tunables::keepalive_probes(t)),
         most => elapsed >= most && t.loss.probes_out > 0,
     };
     match dead {
@@ -140,7 +141,7 @@ pub(super) fn tick(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             {
                 let mut t = arc.lock();
                 t.loss.probes_out = t.loss.probes_out.saturating_add(1);
-                let next = t.keepalive_intvl_ns;
+                let next = tunables::keepalive_intvl_ns(&t);
                 expire_in(&mut t, next);
             }
             if tcp_core::send_probe(arc, Mib::KeepAlive) {

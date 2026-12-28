@@ -26,6 +26,7 @@ use crate::multipath::Keys;
 use crate::netlink_route::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
 use crate::obj_memory::ObjMemory;
 use crate::prefix_trie::{At, Place};
+use crate::route::metrics::Metrics;
 use crate::route::{refusal, RouteBy, TABLE_MAIN};
 
 /// The routes an RTM_DELROUTE names (`struct fib6_config`).
@@ -68,8 +69,18 @@ fn of_metric(held: &[NamespacedRoute], metric: u32) -> Range<usize> {
         ..held.partition_point(|r| r.route.metric <= metric)
 }
 
-/// `fib6_add_rt2node`: add `route` of type `kind` (`RTN_*`), which has `weight`
-/// among its siblings, to `table` as an RTM_NEWROUTE with `nlflags` asks.
+/// What a route to insert has besides its next hop.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Share {
+    /// Its type, `RTN_*`.
+    pub(crate) kind: u8,
+    /// Its share of the packets among its siblings.
+    pub(crate) weight: u16,
+    pub(crate) metrics: Metrics,
+}
+
+/// `fib6_add_rt2node`: add `route`, which has `share` besides its next hop, to
+/// `table` as an RTM_NEWROUTE with `nlflags` asks.
 ///
 /// Another route of the prefix and metric is `EEXIST` under NLM_F_EXCL, and one
 /// to the same next hop always. NLM_F_REPLACE puts the new one in the place of
@@ -78,11 +89,10 @@ fn of_metric(held: &[NamespacedRoute], metric: u32) -> Range<usize> {
 /// NLM_F_CREATE is set too. Without NLM_F_CREATE a route is still added. A
 /// caller that may not change `any_iface` takes no route out of another device
 /// away (`EPERM`). `ENOMEM` when the memory cgroup of the task has no room for it.
-pub(crate) fn insert_in(
+pub(crate) fn insert_share_in(
     net_ns_id: u64,
     table: u32,
-    kind: u8,
-    weight: u16,
+    share: Share,
     route: Route,
     nlflags: u16,
     any_iface: bool,
@@ -94,8 +104,9 @@ pub(crate) fn insert_in(
     let mut tables = routes.lock();
     let g = tables.new_table(table);
     let entry = NamespacedRoute {
-        kind,
-        weight,
+        kind: share.kind,
+        weight: share.weight,
+        metrics: share.metrics.into(),
         linkdown,
         _memory: memory,
         ..NamespacedRoute::new(net_ns_id, route, false)
@@ -129,6 +140,25 @@ pub(crate) fn insert_in(
     drop(tables);
     super::recheck_carrier(net_ns_id, &iface, linkdown);
     Ok(())
+}
+
+/// [`insert_share_in`] for a route without metrics.
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn insert_in(
+    net_ns_id: u64,
+    table: u32,
+    kind: u8,
+    weight: u16,
+    route: Route,
+    nlflags: u16,
+    any_iface: bool,
+) -> Result<(), i32> {
+    let share = Share {
+        kind,
+        weight,
+        metrics: Metrics::default(),
+    };
+    insert_share_in(net_ns_id, table, share, route, nlflags, any_iface)
 }
 
 /// Put `entry` in the place of one of `equals`, and take away the siblings of
@@ -392,6 +422,8 @@ pub(crate) struct Group {
     pub(crate) table: u32,
     /// `fib6_type`.
     pub(crate) kind: u8,
+    /// Those of the first.
+    pub(crate) metrics: Metrics,
     /// The siblings, or the one route.
     pub(crate) routes: Vec<Sibling>,
 }
@@ -428,6 +460,7 @@ impl Group {
         Self {
             table,
             kind: held[at].kind,
+            metrics: held[at].metrics.get(),
             routes: siblings.map(Sibling::of).collect(),
         }
     }
@@ -446,6 +479,7 @@ impl Group {
         Some(Self {
             table,
             kind: first.kind,
+            metrics: first.metrics.get(),
             routes: siblings.map(Sibling::of).collect(),
         })
     }
@@ -460,6 +494,7 @@ impl Group {
         Self {
             table,
             kind,
+            metrics: Metrics::default(),
             routes: alloc::vec![alone],
         }
     }

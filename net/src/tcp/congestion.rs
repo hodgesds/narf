@@ -145,6 +145,8 @@ impl From<CapError> for CcError {
 pub struct CcState {
     /// Sender-side congestion window in bytes.
     pub cwnd: u32,
+    /// `snd_cwnd_clamp`: the most that it may be, in segments.
+    pub cwnd_clamp: u32,
     /// Slow-start threshold in bytes.
     pub ssthresh: u32,
     /// Accumulated bytes ack'd since the last cwnd bump (for the
@@ -260,9 +262,10 @@ impl CcState {
     /// Initial state: cwnd = 10*MSS (RFC 6928 IW10), ssthresh
     /// unbounded, no recovery.
     pub fn new(mss: u32) -> Self {
-        let mss = mss.max(536); // RFC 9293 §3.7.1 floor
+        let mss = mss.max(1);
         Self {
             cwnd: mss.saturating_mul(10),
+            cwnd_clamp: u32::MAX,
             ssthresh: u32::MAX,
             bytes_acked_in_window: 0,
             mss,
@@ -277,6 +280,11 @@ impl CcState {
         }
     }
 
+    /// Keep the window at `snd_cwnd_clamp` at most.
+    pub fn clamp(&mut self) {
+        self.cwnd = self.cwnd.min(self.cwnd_clamp.saturating_mul(self.mss));
+    }
+
     /// Fresh BBR model, on (re)selecting BBR mid-connection: Linux
     /// runs `bbr_init` on `tcp_set_congestion_control`, so stale
     /// estimates from an earlier BBR stint must not leak back in.
@@ -287,7 +295,7 @@ impl CcState {
     /// Update MSS — called when the SYN handshake settles on the
     /// negotiated value. Doesn't disturb cwnd/ssthresh.
     pub fn set_mss(&mut self, mss: u32) {
-        self.mss = mss.max(536);
+        self.mss = mss.max(1);
     }
 
     /// The path takes segments of `mss` bytes only. Linux counts the windows
@@ -460,7 +468,7 @@ pub trait CongestionControl: Send + Sync + 'static {
 
     /// The policy's own pacing rate in bytes/s (`sk_pacing_rate`),
     /// when it has one: BBR's `pacing_gain * bottleneck_bw`. `None`
-    /// keeps the generic `tcp_update_pacing_rate` (200%/120% of
+    /// keeps the generic `tcp_update_pacing_rate` (a percentage of
     /// cwnd/srtt). The caller still caps by `SO_MAX_PACING_RATE`.
     fn pacing_rate(&self, _state: &CcState) -> Option<u64> {
         None

@@ -2438,7 +2438,7 @@ fn smoke_cov_tcp_syn_backlog_bound() -> TestResult {
     use crate::pkt_tcp::FLAG_ACK;
     use crate::tcp::mib::{get, Mib};
     tcp_setup();
-    narf_lib::sysctl::ipv4::TCP_SYNCOOKIES.store(0, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.syncookies.set(0);
     let counted = || (get(0, Mib::ReqQFullDrop), get(0, Mib::ListenDrops));
     // The queue is full with more than `backlog` entries.
     let listen_id = match crate::tcp::core::listen(TCP_LOCAL, 31010, 1) {
@@ -2489,29 +2489,36 @@ fn smoke_cov_tcp_syn_backlog_bound() -> TestResult {
 }
 kernel_test_in!("net/coverage/tcp_state", smoke_cov_tcp_syn_backlog_bound);
 
-// Without SYN cookies the last quarter of `tcp_max_syn_backlog` is not given
-// out; with them only the listen(2) backlog counts.
+// Without SYN cookies the last quarter of `tcp_max_syn_backlog` is only for
+// peers a connection was open to before; with them only the listen(2) backlog
+// counts.
 fn smoke_cov_tcp_max_syn_backlog_reserve() -> TestResult {
     tcp_setup();
-    narf_lib::sysctl::ipv4::TCP_MAX_SYN_BACKLOG.store(4, Ordering::Relaxed);
-    narf_lib::sysctl::ipv4::TCP_SYNCOOKIES.store(0, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.max_syn_backlog.set(8);
+    narf_lib::sysctl::tcp::INITIAL.syncookies.set(0);
     let Ok(listen_id) = crate::tcp::core::listen(TCP_LOCAL, 31015, 64) else {
         narf_lib::sysctl::ipv4::__reset_for_test();
         return TestResult::Fail("listen failed");
     };
-    let answered = (0..6u16)
+    let answered = (0..9u16)
         .filter(|&i| tcp_syn(31015, 51150 + i, 0x2000_0000).is_some())
         .count();
-    narf_lib::sysctl::ipv4::TCP_SYNCOOKIES.store(1, Ordering::Relaxed);
+    crate::tcp::metrics::__remember(0, TCP_LOCAL.into(), TCP_LOCAL.into());
+    let to_known_peer = tcp_syn(31015, 51159, 0x2000_0000).is_some();
+    crate::tcp::metrics::flush(0);
+    narf_lib::sysctl::tcp::INITIAL.syncookies.set(1);
     let with_cookies = tcp_syn(31015, 51160, 0x2100_0000).is_some();
     let half_open = crate::tcp::core::__with_tcb(listen_id, |t| t.syn_queue_len);
     narf_lib::sysctl::ipv4::__reset_for_test();
     crate::tcp::core::remove_tcb(listen_id);
     let _ = tcp_drain();
-    if answered != 4 {
+    if answered != 7 {
         return TestResult::Fail("tcp_max_syn_backlog did not bound the SYN queue");
     }
-    if !with_cookies || half_open != Some(5) {
+    if !to_known_peer {
+        return TestResult::Fail("a peer with an earlier connection got no answer");
+    }
+    if !with_cookies || half_open != Some(9) {
         return TestResult::Fail("tcp_max_syn_backlog bounds a listener with SYN cookies");
     }
     TestResult::Pass
@@ -2549,7 +2556,7 @@ fn tcp_accept_port(listen_id: u32) -> Option<u16> {
 // is full is reset and reaped; the queued ones still accept.
 fn smoke_cov_tcp_accept_overflow_resets_child() -> TestResult {
     tcp_setup();
-    narf_lib::sysctl::ipv4::TCP_ABORT_ON_OVERFLOW.store(1, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.abort_on_overflow.set(1);
     let overflow = tcp_accept_overflow(31011);
     narf_lib::sysctl::ipv4::__reset_for_test();
     let listen_id = match overflow {

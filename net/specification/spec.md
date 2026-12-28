@@ -1345,9 +1345,10 @@ RX. Used by `verification/` to test the contract without hardware.
 
 Every network namespace has its own `lo` (Linux `loopback_net_init`). The
 initial namespace's is the `iface::register_loopback_iface` registration.
-`create_network_namespace(net_ns_id)` is the `setup_net` hook the namespace
-constructor calls, before the namespace is published; it gives the new
-namespace a `lo` at `iface::LOOPBACK_IFINDEX` (1) that is down, has
+`create_network_namespace_from(net_ns_id, creator)` is the `setup_net` hook the
+namespace constructor calls, before the namespace is published, with the namespace
+of the task that asks for it (`create_network_namespace` is the same for the initial
+one). It gives the new namespace its TCP sysctls (§3.7a) and a `lo` at `iface::LOOPBACK_IFINDEX` (1) that is down, has
 `IFF_LOOPBACK` only and no address, with a 64 KiB MTU.
 `release_network_namespace` removes it. `iface::lookup_in(ns, "lo")` and
 `iface::by_index_in(ns, 1)` resolve to it, and so do the device ioctls and
@@ -1557,6 +1558,34 @@ table exists from its first route until its namespace ends; where there are 256,
 512 and so on, those without a route that no rule names go when another is made.
 Table numbers have 32 bits
 (`RTA_TABLE`, `FRA_TABLE`), and table 0 in a route request is main.
+
+**Metrics of a route.** `route::metrics::Metrics` are the values of RTA_METRICS, each
+with a lock (`RTAX_LOCK`). A route of either family keeps those of its RTM_NEWROUTE,
+within the bounds of `ip_metrics_convert`, which refuses an unknown one (`EINVAL`),
+and dumps and RTM_GETROUTE show them. RTM_DELROUTE of an IPv4 route compares the ones
+that it names (`fib_metrics_match`), and two IPv4 routes that differ in them are two
+routes (`fib_find_info`). `tcp::dst` gives them to the connections that take the
+route: `RTAX_ADVMSS` and `RTAX_MTU` bound the segments, `RTAX_INITCWND` is the first
+window, `RTAX_QUICKACK` has every segment acknowledged, a locked `RTAX_RTO_MIN` is the
+shortest timeout, and `RTAX_CC_ALGO` is the congestion control, which a socket may
+change unless it is locked (`EPERM`).
+
+**What is known of a path.** `tcp::metrics` keeps, by namespace, source and
+destination, what the last connections between two addresses found out
+(`tcp_metrics_hash`): the round trip and its variation, the congestion window, its
+threshold and the reordering. A connection says so when `tcp::tw` takes it over or it
+closes from LAST-ACK (`tcp_update_metrics`), and only one that was open has a say. The
+next connection takes the threshold and the reordering, and its first timeout from the
+round trip if that is longer than the one of its handshake (`tcp_init_metrics`). The
+values begin with those of the route; one that the route locks stays, and a locked
+`RTAX_CWND` is the most that the window may be. The table has 16384 chains (8192 on
+a machine with less than 512 MiB) of six entries at most, of which the oldest goes for
+a new one, and an entry holds for an hour. With `net.ipv4.tcp_no_metrics_save` a
+connection neither adds nor changes one, and with `tcp_no_ssthresh_metrics_save`, which
+is on, none keeps or takes a threshold. The generic netlink family `tcp_metrics` (id
+0x1C, resolved by name) shows the entries of the caller's namespace (`GET`, also as a
+dump) to anyone, and deletes those about one address or all of them (`DEL`) for a
+caller with CAP_NET_ADMIN in the initial user namespace.
 
 **Routes with several next hops.** RTA_MULTIPATH gives a route next hops, each
 with a device or a gateway that is checked as that of a route with one, its own
@@ -1941,7 +1970,7 @@ when the generation moved between passes; a dumpit error ends the dump in
 that advertises `GENL_CMD_CAP_DUMP` needs a dumpit (`EOPNOTSUPP` without one); the
 request callback only gets do-requests. `answer(request, options, context,
 endpoint)` is the `Answer` to one request. All families here (MACsec, WireGuard,
-ethtool, netdev, `nlctrl`) and nl80211 list this way.
+ethtool, netdev, `tcp_metrics`, `nlctrl`) and nl80211 list this way.
 Generic control errors honor `NETLINK_CAP_ACK` and `NETLINK_EXT_ACK` with the
 same capped echo and diagnostic-TLV rules as rtnetlink.
 
@@ -2659,7 +2688,8 @@ accept queue are each full with more entries than its `listen(2)` backlog, which
 a later `listen(2)` changes (`set_backlog`). A SYN that finds the SYN queue full
 is answered with a SYN cookie (below), one that finds the accept queue full is
 dropped. Without SYN cookies the last quarter of `net.ipv4.tcp_max_syn_backlog`
-is not given out either (`tcp_conn_request`). A handshake that completes while
+is only for peers a connection was open to in the last hour (`tcp_conn_request`,
+`tcp_peer_is_proven`). A handshake that completes while
 the accept queue is full leaves the child SYN-RECEIVED for the peer's next ACK,
 or resets it with `net.ipv4.tcp_abort_on_overflow`.
 `TCP_DEFER_ACCEPT` (`tcp::defer`) is kept as a number of timeouts of the SYN-ACK
@@ -2676,7 +2706,9 @@ layer (`socket/accept_queue.rs`).
 Dead accept-queue ids are pruned by `accept`/`listen_has_pending`. Removing a
 listener (close, shutdown, disconnect) resets and reaps the connections in its
 accept queue and drops the half-open ones without a segment
-(`inet_csk_listen_stop`), while accepted connections are untouched.
+(`inet_csk_listen_stop`), while accepted connections are untouched. With
+`net.ipv4.tcp_migrate_req` another listener of its `SO_REUSEPORT` group takes the
+children over (`tcp::migrate`), those that wait for `accept` in their order.
 `tcp::core::snapshot_in`, `snapshot6_in` and `connections_from` give the rows of
 `/proc/net/tcp`, `tcp6` and `sock_diag` (`tcp::listing::TcbSnapshot`). Its `kind`
 tells a socket from a half-open connection of a listener (`RowKind::Request`:
@@ -2749,7 +2781,7 @@ older by up to an RTO, is processed (`tcp_disordered_ack_check`). Challenge
 ACKs, those for an in-window RST among them, and answers to segments that carry
 no data go out at most once per `net.ipv4.tcp_invalid_ratelimit` (500 ms) per
 connection, and challenge ACKs about `net.ipv4.tcp_challenge_ack_limit` (no
-limit) a second for the host.
+limit) a second for the network namespace.
 `tcp::tw` has what is left of a connection that is over for its socket
 (`tcp_time_wait`): one in TIME-WAIT, for a minute, and one in FIN-WAIT-2 whose socket is
 closed, for as long as below. It is found by its two ends and its device, answers
@@ -2766,8 +2798,7 @@ network namespace has `net.ipv4.tcp_max_tw_buckets` of them at most, by default 
 (`TCPTimeWaitOverflow`). An active open takes over the ends of one in TIME-WAIT if that had
 timestamps (`tcp_twsk_unique`): from a bound port always, and from one that the kernel picks
 as `net.ipv4.tcp_tw_reuse` says (2: on the loopback device alone), after
-`tcp_tw_reuse_delay` milliseconds. These sysctls are per network namespace
-(`narf_lib::sysctl::tcp_net`). `tcp::mib` counts refusals, challenge
+`tcp_tw_reuse_delay` milliseconds. `tcp::mib` counts refusals, challenge
 ACKs and the answers held back. The receive window is what is left of the last
 window that was sent (`Tcb::rcv_adv` is its edge, `tcp::window`). A segment that
 starts in it is taken whole, also past the edge when there is nothing left to
@@ -3562,6 +3593,29 @@ object goes, whoever removes it, and a refusal is Linux's errno.
 | list of next hops of an IPv4 route (`fib_info`), neighbour, nexthop, conntrack entry, xfrm state and policy, qdisc, class and filter, bridge `fdb`/`mdb`, vxlan `fdb`, WireGuard peer | no, as in Linux | their own limits |
 | what the kernel makes itself: address or route from an advertisement, device of a driver | no | |
 
+### 3.7a TCP sysctls (`narf_lib::sysctl::tcp`)
+
+`net.ipv4.tcp_*` and `net.core.somaxconn` have a value for each network namespace
+(`struct netns_ipv4`). `narf_lib::sysctl::tcp::of(net_ns_id)` gives those of one, and
+a connection keeps them as `Tcb::ctl`, so that a segment takes no lock to read one:
+what a namespace changes holds for its connections at once, save what a connection
+takes when it begins (`tcp::tunables::init_sock`: the bounds of its timeout,
+reordering, buffers, congestion control). A new namespace has Linux's defaults
+(`tcp_sk_init`), but the buffer sizes and the congestion control of the initial one.
+`tcp_mem` and `tcp_max_orphans` are one for the machine
+(`narf_lib::sysctl::ipv4`). `tcp_fack`, `tcp_adv_win_scale` and `tcp_low_latency` are there and change
+nothing, as in Linux; `tcp_early_demux` is as well, since a segment's connection is
+looked up once either way. `tcp_ecn` is kept, and connections do without ECN.
+
+`narf_lib::sysctl::ipv4::init_memory_limits(free, all)` sets what goes by the memory
+of the machine as `tcp_init` does. Linux's table of established connections has a
+bucket for each 128 KiB, rounded up to a power of two, from 512 to 524288;
+`tcp_max_syn_backlog` is a 128th of that and at least 128, `tcp_max_tw_buckets` and
+`tcp_max_orphans` are half of it. `tcp_rmem[2]` (at least 128 KiB, at most 32 MiB) and `tcp_wmem[2]` (64 KiB to
+4 MiB) are a 128th of the free memory. There is no such table here:
+`tcp_ehash_entries` and `tcp_child_ehash_entries` are the size that the limits of a
+namespace go by.
+
 ### 3.7 In-kernel TCP socket calls and errno (`tcp_stack`)
 
 The kernel-TCP socket paths (`SocketState::InetWired` and
@@ -3630,7 +3684,7 @@ bytes (`tcp_select_initial_window`); `net.ipv4.tcp_workaround_signed_windows` bo
 and every window without a scale, to 32767. A connection that has opened never offers more
 than its buffer less a segment and less the part that `net.ipv4.tcp_app_win` keeps for what
 the application has not read (`tcp_init_buffer_space`), until its buffer grows with the
-traffic. The three sysctls are per network namespace (`narf_lib::sysctl::tcp_net`).
+traffic.
 
 Timestamps (`tcp::tstamp`): the segment holding a request's key carries it
 on every transmission (`tcp_fragment_tstamp` / `tcp_gso_tstamp` keep it with
@@ -3672,7 +3726,9 @@ flushes at a driver's RX-poll completion. Any TCP option layout is eligible
 when every segment carries the same option bytes; control, urgent,
 fragmented, out-of-order, or non-IP traffic bypasses GRO.
 
-TCP socket buffers start at 256 KiB and autotune as Linux does. Receive:
+TCP socket buffers start with `tcp_rmem[1]` and `tcp_wmem[1]` (`tcp_init_sock`), the
+send buffer has room for the first window at least once the connection is open
+(`tcp_init_buffer_space`), and both autotune as Linux does. Receive:
 `tcp_rcv_space_adjust`/`tcp_rcvbuf_grow` run on every read; once per receiver
 round trip (estimated by `tcp_rcv_rtt_measure_ts` and `tcp_rcv_rtt_measure`)
 a reader that consumed more than in the previous round has its window limit
@@ -3764,9 +3820,11 @@ On such an egress `tcp::core::pump_send` sends one segment at a time:
   the connection's bytes still in the device (`txq::TxAccount`, charged to
   each owned frame and returned when the frame is destroyed) may not exceed
   `txq::tsq_limit` — the larger of two segments and about 1 ms at the pacing
-  rate (`cwnd / srtt`, 200% in slow start, 120% after), capped by
-  `net.ipv4.tcp_limit_output_bytes` (4 MiB) — unless at most one segment is
-  outstanding.
+  rate, capped by `net.ipv4.tcp_limit_output_bytes` (4 MiB) — unless at most
+  one segment is outstanding.
+- A short write waits for the completion of what the connection has in the device,
+  and goes with the next ones (`tcp::rate::autocorks`, `net.ipv4.tcp_autocorking`,
+  counted as `TCPAutoCorking`).
 - The segment is marked sent and offered with `try_xmit`. `Err(Busy)` undoes
   the mark: `snd_nxt` and the send-buffer offset return to the segment's
   start, nothing enters the retransmit queue, no timer is armed and the
@@ -3829,8 +3887,9 @@ buffers from a `system_wq` work (`txq::tx_pool_grow`, counted in
 may register a pool that starts small.
 
 New TCP data is EDT-stamped from the connection's pacing rate
-(`txq::pacing_rate`, `tcp_update_pacing_rate`: 200% of cwnd/srtt in slow
-start, 120% after, capped by `SO_MAX_PACING_RATE` through
+(`tcp::rate::pacing_rate`, `tcp_update_pacing_rate`:
+`net.ipv4.tcp_pacing_ss_ratio` percent of cwnd/srtt in slow start, 200, and
+`tcp_pacing_ca_ratio` after, 120, capped by `SO_MAX_PACING_RATE` through
 `tcp::core::set_max_pacing_rate`) into `TxSkbInfo::edt_ns`
 (`txq::edt_stamp`, `tcp_wstamp_ns`). With the `fq` qdisc grafted
 (`net/src/fq.rs`, Linux `sch_fq.c`: per-flow DRR, `TC_PRIO_CONTROL`
@@ -3842,6 +3901,28 @@ bounding what pacing holds; other qdiscs ignore the stamp, as in Linux.
 rate from its bottleneck-bandwidth model instead of cwnd/srtt, so its
 EDT stamps are spaced by `pacing_gain * bw` on this qdisc; CUBIC
 remains the default and unimplemented names are refused.
+
+A device that cuts segments gets what the connection sends in about a millisecond,
+at least `net.ipv4.tcp_min_tso_segs` segments, and more on a short way: as much as it
+takes for a round trip below `2 ^ tcp_tso_rtt_log` microseconds, half of that for each
+time that again (`tcp::rate::piece`, `tcp_tso_autosize`). Data for which there is
+little room waits for the next ACK if that comes soon (`tcp::rate::waits_for_ack`,
+`tcp_tso_should_defer`, `tcp_tso_win_divisor`). The shortest round trip is that of the
+last `tcp_min_rtt_wlen` seconds, 300 (`RttEstimator::update_min`).
+
+`net.ipv4.tcp_mtu_probing` 1 looks for the largest segment that gets through once
+segments do not (`tcp::mtu_probe::black_hole`), 2 from the start: the connection sends
+segments of `tcp_base_mss`, tries one larger segment at a time until the bounds are
+`tcp_probe_threshold` bytes apart, and begins again after `tcp_probe_interval` seconds.
+The loss of such a segment is no congestion. TCPMTUPSuccess and TCPMTUPFail count them.
+No segment is smaller than `tcp_min_snd_mss`, whatever the peer asks for.
+
+An ACK makes the congestion window larger only if the connection filled it, or half of
+it in slow start (`tcp::rate::is_limited`, `tcp_is_cwnd_limited`). With
+`net.ipv4.tcp_slow_start_after_idle`, which is on, a connection that sent nothing for
+longer than its timeout goes on with half of the window for each timeout, and one that
+does not fill its window for that time loses half of what it does not use; neither gets
+less than a new connection has. This does not hold for BBR.
 
 Traffic that is not new TCP data goes through the queue's qdisc
 (`txq`, `pfifo_fast`; see `drivers/net/specification/spec.md` §3; the
@@ -3919,8 +4000,7 @@ retransmission is as old as `tcp_retries2` (15) retransmissions would take
 starting from 200 ms, 924.6 s; an orphan gets `tcp_orphan_retries` (0 stands
 for 8, 102.2 s); `TCP_USER_TIMEOUT` replaces the time, and the timer is
 brought forward to it. After `tcp_retries1` (3) the route is looked up again
-and, with `tcp_mtu_probing`, the segment size lowered (nothing searches back
-up). An ACK that advances `SND.UNA` renews the budget. An active open gets
+and, with `tcp_mtu_probing`, the segment size lowered (`tcp::mtu_probe`). An ACK that advances `SND.UNA` renews the budget. An active open gets
 `tcp_syn_linear_timeouts` (4) timeouts of 1 s and then `tcp_syn_retries` (6)
 that back off, and no more time than the latter take from the first SYN on; a
 SYN-ACK gets `tcp_synack_retries` (5). After the handshake `ssthresh` is not set

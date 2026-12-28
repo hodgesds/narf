@@ -29,7 +29,7 @@ use core::ops::Bound;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::sysctl::tcp_net::{self, Tunables};
+use narf_lib::sysctl::tcp::{self as sysctls, Tunables};
 use narf_lib::tcb_arena::TcbBox;
 use narf_scheduler::narf_time;
 use narf_scheduler::narf_time::timer::{self, TimerList, TimerRef};
@@ -41,6 +41,7 @@ use super::core::{
 };
 use super::ip_fields::{Arrived, ECN_MASK};
 use super::listing::{RowKind, Tcb6Snapshot, TcbSnapshot};
+use super::metrics;
 use super::mib::{self, Mib};
 use super::options::{encode_data_options, OptionsState};
 use super::port_users::{self, PortUser};
@@ -271,7 +272,7 @@ fn kill(key: &Key, number: u64) {
 }
 
 /// `(icsk_rto << 2) - (icsk_rto >> 1)`: the least time that one waits.
-pub(super) fn least_wait_ns(t: &Tcb) -> u64 {
+fn least_wait_ns(t: &Tcb) -> u64 {
     t.rtt.current_rto() / 2 * 7
 }
 
@@ -289,11 +290,12 @@ pub(super) fn enter(arc: &Arc<IrqSafeSpinLock<Tcb>>, state: TcpState, wait_ns: u
             TcpState::TimeWait => TIME_WAIT_NS,
             _ => wait_ns.max(least_wait_ns(&t)),
         };
-        if take_place(t.net_ns_id, t.net.max_tw_buckets.load(Ordering::Relaxed)) {
+        if take_place(t.net_ns_id, t.ctl.max_tw_buckets.unsigned()) {
             start(&t, state, wait_ns);
         } else {
             mib::count(&t, Mib::TimeWaitOverflow, 1);
         }
+        metrics::update(&t);
         tcp_core::over_for_socket(&mut t);
         (t.id, t.orphan)
     };
@@ -395,7 +397,7 @@ impl TwSock {
             // "Just repeat all the checks of tcp_rcv_state_process()".
             let edge = self.rcv_nxt.wrapping_add(self.rcv_wnd);
             if paws || !in_window(seq, end, self.rcv_nxt, edge) {
-                let verdict = self.answer(net_ns_id, hdr, len, Mib::AckSkippedFinWait2);
+                let verdict = self.answer(net_ns_id, tunables, hdr, len, Mib::AckSkippedFinWait2);
                 return (verdict, false);
             }
             if rst {
@@ -421,7 +423,7 @@ impl TwSock {
         }
         if !paws && seq == self.rcv_nxt && (len == 0 || rst) {
             // "In window segment, it may be only reset or bare ack."
-            if rst && tunables.rfc1337.load(Ordering::Relaxed) == 0 {
+            if rst && !tunables.rfc1337.is_on() {
                 return (Verdict::End, false);
             }
             if let Some(tsval) = tsval {
@@ -447,15 +449,22 @@ impl TwSock {
         // "If it is ACKless SYN it may be both old duplicate and new good SYN with random
         // sequence number <rcv_nxt. Do not reschedule in the last case."
         let restart = paws || has(hdr, FLAG_ACK);
-        let verdict = self.answer(net_ns_id, hdr, len, Mib::AckSkippedTimeWait);
+        let verdict = self.answer(net_ns_id, tunables, hdr, len, Mib::AckSkippedTimeWait);
         (verdict, restart)
     }
 
     /// `tcp_timewait_check_oow_rate_limit`: an ACK, unless one went out a moment ago.
     /// "Data packets without SYNs are not likely part of an ACK loop."
-    fn answer(&mut self, net_ns_id: u64, hdr: &TcpHeader, len: u32, skipped: Mib) -> Verdict {
+    fn answer(
+        &mut self,
+        net_ns_id: u64,
+        tunables: &Tunables,
+        hdr: &TcpHeader,
+        len: u32,
+        skipped: Mib,
+    ) -> Verdict {
         let may_loop = len == 0 || has(hdr, FLAG_SYN);
-        if may_loop && tcp_core::answered_lately(&mut self.last_oow_ack_cycles) {
+        if may_loop && tcp_core::answered_lately(&mut self.last_oow_ack_cycles, tunables) {
             mib::add(net_ns_id, skipped, 1);
             return Verdict::Drop;
         }
@@ -496,7 +505,7 @@ impl TwSock {
         }
         let (flow, oif) = key;
         let looped = |addr: IpAddr| addr.to_canonical().is_loopback();
-        let reuse = match tunables.tw_reuse.load(Ordering::Relaxed) {
+        let reuse = match tunables.tw_reuse.int() {
             _ if self.state == TcpState::FinWait2 => false,
             0 => false,
             // "Still does not detect *everything* that goes through lo, since we require
@@ -508,7 +517,7 @@ impl TwSock {
             }
             _ => true,
         };
-        let delay = u64::from(tunables.tw_reuse_delay.load(Ordering::Relaxed));
+        let delay = u64::from(tunables.tw_reuse_delay.unsigned());
         reuse && now_ms() > self.entered_ms + delay
     }
 }
@@ -589,7 +598,7 @@ fn judge(flow: &Flow, dif: u32, hdr: &TcpHeader, segment: &[u8]) -> Option<Judge
         return None;
     }
     // The locks of the namespaces and of the shards are not taken together.
-    let tunables = tcp_net::of(flow.net_ns_id);
+    let tunables = sysctls::of(flow.net_ns_id);
     let payload_len = segment.len().saturating_sub(usize::from(hdr.header_len));
     let timestamps = segment_options(hdr, segment).timestamps;
     let mut socks = shard.socks.lock();
@@ -670,7 +679,7 @@ pub(super) fn is_taken(flow: &Flow, oif: u32, picked: bool) -> bool {
     if !shard.waits(flow, oif) {
         return false;
     }
-    let tunables = tcp_net::of(flow.net_ns_id);
+    let tunables = sysctls::of(flow.net_ns_id);
     let socks = shard.socks.lock();
     let key = socks.find(flow, oif);
     let sock = key.and_then(|key| socks.by_flow.get(&key).map(|sock| (key, sock)));

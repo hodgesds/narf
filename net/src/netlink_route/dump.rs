@@ -1741,6 +1741,7 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
                     table: *table,
                     kind: RTN_UNICAST,
                     rtm_flags: RTM_F_CLONED,
+                    metrics: Default::default(),
                     mtu: *mtu,
                     hops: &[Hop6 {
                         route,
@@ -1793,6 +1794,7 @@ fn group_messages(
             table: group.table,
             kind: group.kind,
             rtm_flags: 0,
+            metrics: group.metrics,
             mtu: None,
             hops,
             packets: None,

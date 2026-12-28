@@ -76,7 +76,7 @@ fn smoke_v6_defer_accept_waits_for_data() -> TestResult {
             tcp::remove_tcb(child);
         }
 
-        narf_lib::sysctl::ipv4::TCP_SYNCOOKIES.store(2, Ordering::Relaxed);
+        narf_lib::sysctl::tcp::INITIAL.syncookies.set(2);
         let ack = synack(51_311)?.wrapping_add(1);
         inject(51_311, 101, ack, FLAG_ACK);
         if !matches!(tcp::accept(listener), Ok(Some(_))) {

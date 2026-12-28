@@ -132,7 +132,7 @@ pub mod syscall;
 pub mod sysvipc;
 pub mod task;
 mod task_events;
-mod tcp_net_files;
+mod tcp_sysctl;
 pub mod time_ns;
 pub mod timer_slack;
 mod txq_files;
@@ -232,6 +232,7 @@ mod abi_futex_pi_tests;
 mod abi_futex_requeue_pi_tests;
 mod abi_futex_tests;
 mod abi_getattr_tests;
+mod abi_tcp_sysctl_tests;
 // The FIDO authenticator behind the fake transport is a test fixture.
 #[cfg(feature = "kernel-test")]
 mod abi_hidraw_tests;
@@ -310,7 +311,6 @@ mod abi_sound_tests;
 #[cfg(target_arch = "x86_64")]
 mod abi_swap_tests;
 mod abi_sync_file_tests;
-mod abi_tcp_net_sysctl_tests;
 mod abi_test_support;
 mod abi_tests;
 mod abi_text_busy_tests;

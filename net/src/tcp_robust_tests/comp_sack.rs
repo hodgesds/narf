@@ -4,9 +4,7 @@
 
 //! ACKs for data past a gap: the first three at once, then one for several segments.
 
-use core::sync::atomic::Ordering;
-
-use narf_lib::sysctl::tcp_net;
+use narf_lib::sysctl::tcp as sysctls;
 use narf_scheduler::narf_time::monotonic_ns;
 
 use super::*;
@@ -31,7 +29,7 @@ fn on_connection(
         __in_use(t);
     });
     let result = test(peer, id);
-    tcp_net::__reset_for_test();
+    sysctls::__reset_for_test();
     tcp_core::__reset_for_test();
     iface::unregister(name);
     let _ = drain();
@@ -154,12 +152,12 @@ fn smoke_compressed_sacks_go_with_data_and_have_a_limit() -> TestResult {
             grown == [2] && held(id) == Some(0) && tcp_frames(&drain()).len() == 1,
             "our data did not take the ACKs along",
         )?;
-        tcp_net::INITIAL.comp_sack_nr.store(1, Ordering::Relaxed);
+        sysctls::INITIAL.comp_sack_nr.set(1);
         check(
             arrive(peer, 150).is_empty() && arrive(peer, 160) == [vec![(100, 170)]],
             "more ACKs wait than tcp_comp_sack_nr allows",
         )?;
-        tcp_net::INITIAL.comp_sack_nr.store(0, Ordering::Relaxed);
+        sysctls::INITIAL.comp_sack_nr.set(0);
         check(
             arrive(peer, 170) == [vec![(100, 180)]],
             "with tcp_comp_sack_nr 0 an ACK waits",

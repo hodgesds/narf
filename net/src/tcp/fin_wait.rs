@@ -23,20 +23,14 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time;
 
 use super::congestion::{seq_gt, seq_lt};
-use super::core::{self as tcp_core, fin_wait2_timeout_ns, seg_len, Tcb, TIME_WAIT_NS};
+use super::core::{self as tcp_core, seg_len, Tcb, TIME_WAIT_NS};
 use super::mib::{self, Mib};
 use super::state_machine::{DropCause, TcpState};
+use super::tunables::fin_time_ns;
 use super::tw;
 use crate::pkt_tcp::{TcpHeader, FLAG_FIN};
 
 type SharedTcb = Arc<IrqSafeSpinLock<Tcb>>;
-
-/// `tcp_fin_time`: how long a closed connection waits for the peer's FIN. `None` with a
-/// negative `TCP_LINGER2`: not at all.
-fn fin_time_ns(t: &Tcb) -> Option<u64> {
-    let own = fin_wait2_timeout_ns(t.linger2_secs)?;
-    Some(own.max(tw::least_wait_ns(t)))
-}
 
 /// `tcp_reset_keepalive_timer`: go on waiting with the socket, until [`tick`]. The timer
 /// has no other use from now on.

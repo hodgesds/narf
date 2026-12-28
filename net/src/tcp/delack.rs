@@ -21,13 +21,13 @@
 //! only reads has the ACK sent with the read that empties the buffer.
 
 use alloc::sync::Arc;
-use core::sync::atomic::Ordering;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time;
 
 use super::comp_sack;
 use super::core::{self as tcp_core, Tcb};
+use super::dst;
 use super::mib::{self, Mib};
 use super::options::MIN_MSS;
 use super::state_machine::TcpState;
@@ -87,7 +87,7 @@ pub(super) fn schedule(t: &mut Tcb) {
 
 /// `net.ipv4.tcp_pingpong_thresh`, 1 at least.
 fn pingpong_threshold(t: &Tcb) -> u8 {
-    t.net.pingpong_thresh.load(Ordering::Relaxed).clamp(1, 255) as u8
+    t.ctl.pingpong_thresh.get().clamp(1, 255) as u8
 }
 
 /// `inet_csk_in_pingpong_mode`.
@@ -297,7 +297,8 @@ fn is_due(t: &mut Tcb) -> bool {
     // received enough bytes to satisfy the condition."
     let unread = t.recv_buf.in_order_len() + usize::from(t.fin_received);
     let moves_on = full_segment && (unread < t.rcvlowat as usize || window::wanted(t) >= t.rcv_wnd);
-    if moves_on || (t.quickack_left != 0 && !in_pingpong_mode(t)) || t.ack_now {
+    let quick = dst::wants_quick_acks(t) || (t.quickack_left != 0 && !in_pingpong_mode(t));
+    if moves_on || quick || t.ack_now {
         return true;
     }
     match t.recv_buf.ooo_span() {

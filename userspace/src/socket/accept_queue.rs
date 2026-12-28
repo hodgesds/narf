@@ -21,7 +21,7 @@ use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::POLL_IN;
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
-use narf_lib::sysctl::ipv4::{clamp_backlog, TCP_MAX_SYN_BACKLOG, TCP_SYNCOOKIES};
+use narf_lib::sysctl::tcp::Tunables;
 use narf_net::netlink_diag::DiagRequest;
 use narf_net::tcp::defer::secs_to_retrans;
 use narf_scheduler::narf_time::timer::{
@@ -293,15 +293,16 @@ impl AcceptQueue {
     }
 
     /// `tcp_conn_request` for the SYN of a connection that is to wait for data, with
-    /// `backlog` connections at most: whether there is a place for it. If not, a SYN
-    /// cookie stands for it, and it cannot wait; or the SYN is dropped, which is `None`.
-    pub(super) fn has_place_to_wait(&self, backlog: u32) -> Option<bool> {
+    /// `backlog` connections at most and the sysctls `ctl`: whether there is a place for
+    /// it. If not, a SYN cookie stands for it, and it cannot wait; or the SYN is dropped,
+    /// which is `None`.
+    pub(super) fn has_place_to_wait(&self, backlog: u32, ctl: &Tunables) -> Option<bool> {
         let waiting = self.half_open();
-        let syncookies = TCP_SYNCOOKIES.load(Ordering::Relaxed);
-        if syncookies == 2 || waiting > clamp_backlog(backlog as usize) {
+        let syncookies = ctl.syncookies.unsigned();
+        if syncookies == 2 || waiting > ctl.clamp_backlog(backlog as usize) {
             return (syncookies != 0).then_some(false);
         }
-        let most = i64::from(TCP_MAX_SYN_BACKLOG.load(Ordering::Relaxed));
+        let most = i64::from(ctl.max_syn_backlog.int());
         let last_quarter = most - (waiting as i64) < most >> 2;
         (syncookies != 0 || !last_quarter).then_some(true)
     }

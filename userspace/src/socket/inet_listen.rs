@@ -76,9 +76,9 @@ pub(super) fn listener6(ip: [u8; 16], to: Arriving) -> Option<Arc<SocketFile>> {
 }
 
 /// `sk_acceptq_is_full`: a listener holds one connection more than its backlog,
-/// which `listen` limits to `net.core.somaxconn`.
-pub(super) fn accept_queue_is_full(pending: &AcceptQueue, backlog: u32) -> bool {
-    pending.len() > narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize)
+/// which `listen` limits to `net.core.somaxconn` of the listener's namespace.
+pub(super) fn accept_queue_is_full(pending: &AcceptQueue, backlog: u32, net_ns_id: u64) -> bool {
+    pending.len() > narf_lib::sysctl::tcp::of(net_ns_id).clamp_backlog(backlog as usize)
 }
 
 impl SocketFile {

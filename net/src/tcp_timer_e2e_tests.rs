@@ -73,12 +73,15 @@ use crate::route;
 use crate::tcp::congestion::{CcState, CongestionControl, Cubic, LossEvent, Reno};
 use crate::tcp::core::{
     self, __with_tcb, __with_tcb_mut, accept, close, connect_start_in, handle_segment, listen,
-    lookup_tcb, send, send_errno, shutdown, tick_retransmit, ConnectOptions, KEEPALIVE_IDLE_NS,
+    lookup_tcb, send, send_errno, shutdown, tick_retransmit, ConnectOptions,
 };
 use crate::tcp::retransmit::{RttEstimator, RTO_MAX_NS, RTO_MIN_NS};
 use crate::tcp::sack::{SackBlock, SackBook, SenderScoreboard};
 use crate::tcp::state_machine::{Shutdown, TcpState};
 use crate::tcp::tw;
+
+/// The two hours of `tcp_keepalive_time`.
+const KEEPALIVE_IDLE_NS: u64 = 7_200_000_000_000;
 
 // ── Shared TX-capture cell ─────────────────────────────────────────────────
 //
@@ -1290,13 +1293,7 @@ kernel_test_in!("net/tcp/timer", smoke_tcp_user_timeout_aborts_unacked);
 // the option was stored in userspace only and the TCB always used
 // the fixed 60 s FIN_TIMEOUT. -1 disables, positive clamps to 120.
 fn smoke_tcp_linger2_fin_wait2_timeout() -> TestResult {
-    use crate::tcp_stack::{fin_wait2_timeout_ns, getsockopt_int, setsockopt_int, TCP_LINGER2};
-    if fin_wait2_timeout_ns(60) != Some(60_000_000_000)
-        || fin_wait2_timeout_ns(5) != Some(5_000_000_000)
-        || fin_wait2_timeout_ns(-1).is_some()
-    {
-        return TestResult::Fail("fin_wait2_timeout_ns mapping wrong");
-    }
+    use crate::tcp_stack::{getsockopt_int, setsockopt_int, TCP_LINGER2};
     const IFACE: &str = "tcp-timer-s17e";
     const LOCAL_IP: [u8; 4] = [10, 0, 56, 5];
     timer_full_reset(IFACE, LOCAL_IP, LOCAL_IP);

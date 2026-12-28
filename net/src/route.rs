@@ -60,6 +60,7 @@ use crate::per_net::PerNet;
 use crate::prefix_trie::{At, Place, PrefixTrie};
 
 mod hops;
+pub mod metrics;
 mod nexthop;
 
 pub use crate::fib_rules::FibRule;
@@ -164,6 +165,8 @@ pub struct FibAlias {
     /// `route` are then those of the first (`fib_info_nhc`). Empty where `route`
     /// has the only one.
     pub(crate) hops: Hops,
+    /// `fib_metrics`.
+    pub(crate) metrics: metrics::Held,
     /// `fn_alias_kmem` and `trie_leaf_kmem` are SLAB_ACCOUNT. Empty for a
     /// kernel's own route, whose address has room for it ([`Self::MEMORY`]).
     pub(crate) _memory: ObjMemory,
@@ -209,6 +212,7 @@ impl From<Route> for FibAlias {
             onlink: false,
             default_at: -1,
             hops: Hops::default(),
+            metrics: metrics::Held::default(),
             _memory: ObjMemory::default(),
         }
     }
@@ -230,6 +234,7 @@ impl FibAlias {
         self.onlink == other.onlink
             && self.kind == other.kind
             && self.same_hops(other)
+            && self.metrics == other.metrics
             && a.gateway == b.gateway
             && a.iface == b.iface
             && a.src_hint == b.src_hint
@@ -447,6 +452,8 @@ pub struct RouteMatch<'a> {
     pub hops: &'a [HopMatch],
     /// Only a route with one next hop.
     pub single: bool,
+    /// The RTA_METRICS of the request, whose values the route has to have.
+    pub metrics: Option<&'a [u8]>,
 }
 
 impl RouteMatch<'_> {
@@ -466,6 +473,9 @@ impl RouteMatch<'_> {
             && (self.kind == 0 || alias.kind == self.kind)
             && (self.hops.is_empty() || alias.has_hops(self.hops))
             && (!self.single || alias.hops.is_empty())
+            && self
+                .metrics
+                .is_none_or(|asked| alias.metrics.get().matches(asked))
     }
 }
 

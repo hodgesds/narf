@@ -22,7 +22,7 @@
 //!
 //! Add to this module only when a knob genuinely spans that boundary.
 
-pub mod tcp_net;
+pub mod tcp;
 
 /// `net.core.*` tunables that span the procfs/datapath boundary.
 pub mod core {
@@ -35,6 +35,11 @@ pub mod core {
 
     /// `SK_MEMORY_PCPU_RESERVE`.
     pub const MEM_PCPU_RSV_MIN: u32 = 256;
+
+    /// `net.core.rmem_max`: what an unprivileged `SO_RCVBUF` may ask for, and with
+    /// `tcp_rmem[2]` what the window scale of a connection has to be enough for. 4
+    /// MiB, as Linux since 6.18.
+    pub static RMEM_MAX: AtomicU32 = AtomicU32::new(4 << 20);
 
     /// `net/core/default_qdisc` (`proc_do_default_qdisc`,
     /// `net/core/sysctl_net_core.c`): the qdisc `attach_default_qdiscs`
@@ -460,10 +465,6 @@ pub mod ipv4 {
     /// one for this hop.
     pub static IP_DEFAULT_TTL: AtomicU32 = AtomicU32::new(64);
 
-    /// `net.core.somaxconn`. The ceiling `listen(2)` clamps its backlog to.
-    /// Linux default 4096 (`SOMAXCONN`).
-    pub static SOMAXCONN: AtomicU32 = AtomicU32::new(4096);
-
     /// The TTL to stamp on a locally-originated packet.
     #[inline]
     pub fn ip_default_ttl() -> u8 {
@@ -472,67 +473,14 @@ pub mod ipv4 {
         IP_DEFAULT_TTL.load(Ordering::Relaxed).clamp(1, 255) as u8
     }
 
-    /// Clamp a `listen(2)` backlog to `net.core.somaxconn`, as
-    /// `__sys_listen_socket` does before the protocol's own listen runs.
-    #[inline]
-    pub fn clamp_backlog(backlog: usize) -> usize {
-        backlog.min(SOMAXCONN.load(Ordering::Relaxed) as usize)
-    }
-
-    /// `net.ipv4.tcp_max_syn_backlog`: with [`TCP_SYNCOOKIES`] 0, a listener
-    /// drops further SYNs once its half-open connections leave less than a
-    /// quarter of this free (`tcp_conn_request`). With SYN cookies only the
-    /// `listen(2)` backlog counts. The procfs default already advertised 256;
-    /// that stays the default rather than Linux's memory-derived value.
-    pub static TCP_MAX_SYN_BACKLOG: AtomicU32 = AtomicU32::new(256);
-
-    /// `net.ipv4.tcp_abort_on_overflow`. Linux default 0: a handshake that
-    /// completes while the accept queue is full stays half-open and is tried
-    /// again. Non-zero resets it.
-    pub static TCP_ABORT_ON_OVERFLOW: AtomicU32 = AtomicU32::new(0);
-
-    /// `net.ipv4.tcp_syncookies`. Linux default 1: answer a SYN with a
-    /// cookie once a listener's SYN queue is full. 0 drops it, 2 answers
-    /// every SYN with a cookie.
-    pub static TCP_SYNCOOKIES: AtomicU32 = AtomicU32::new(1);
-
-    /// `net.ipv4.tcp_invalid_ratelimit` in milliseconds. Linux default 500:
-    /// the shortest gap between two answers of one connection to segments
-    /// that might be part of an ACK loop. 0 answers each.
-    pub static TCP_INVALID_RATELIMIT: AtomicU32 = AtomicU32::new(500);
-
-    /// [`TCP_INVALID_RATELIMIT`] in nanoseconds.
-    #[inline]
-    pub fn tcp_invalid_ratelimit_ns() -> u64 {
-        u64::from(TCP_INVALID_RATELIMIT.load(Ordering::Relaxed)) * 1_000_000
-    }
-
-    /// `net.ipv4.tcp_challenge_ack_limit`: how many challenge ACKs (RFC 5961
-    /// §7) the host sends a second. Linux default `INT_MAX`, no limit.
-    pub static TCP_CHALLENGE_ACK_LIMIT: AtomicU32 = AtomicU32::new(i32::MAX as u32);
-
-    /// `net.ipv4.tcp_window_scaling`. Linux default 1.
-    pub static TCP_WINDOW_SCALING: AtomicU32 = AtomicU32::new(1);
-
-    /// `net.ipv4.tcp_timestamps`. Linux default 1. Linux also accepts 2,
-    /// meaning "on, but without the random per-connection offset"; NARF has
-    /// no such offset, so any non-zero value behaves as 1.
-    pub static TCP_TIMESTAMPS: AtomicU32 = AtomicU32::new(1);
-
-    /// `net.ipv4.tcp_sack`. Linux default 1.
-    pub static TCP_SACK: AtomicU32 = AtomicU32::new(1);
-
     /// `net.ipv4.tcp_mem` and `net.ipv4.udp_mem`: the pages that all sockets of
     /// the protocol may hold before it is careful, under pressure, and refuses
     /// more. Without a limit until [`init_memory_limits`].
     pub static TCP_MEM: [AtomicU64; 3] = [const { AtomicU64::new(i64::MAX as u64) }; 3];
     pub static UDP_MEM: [AtomicU64; 3] = [const { AtomicU64::new(i64::MAX as u64) }; 3];
 
-    /// `net.ipv4.tcp_rmem[0]` and `tcp_wmem[0]`, `udp_rmem_min` and
-    /// `udp_wmem_min`: what a socket may hold when its protocol is past the
-    /// first two.
-    pub static TCP_RMEM_MIN: AtomicU32 = AtomicU32::new(4096);
-    pub static TCP_WMEM_MIN: AtomicU32 = AtomicU32::new(4096);
+    /// `net.ipv4.udp_rmem_min` and `udp_wmem_min`: what a UDP socket may hold when
+    /// the protocol is past the first two.
     pub static UDP_RMEM_MIN: AtomicU32 = AtomicU32::new(4096);
     pub static UDP_WMEM_MIN: AtomicU32 = AtomicU32::new(4096);
 
@@ -551,110 +499,9 @@ pub mod ipv4 {
                 value.store(pages, Ordering::Relaxed);
             }
         }
-        // `alloc_large_system_hash("TCP established")`: a bucket for each
-        // 128 KiB, of which there are half as many orphans, and connections in
-        // TIME-WAIT.
-        let buckets = (all / 32).max(1).next_power_of_two().min(512 * 1024);
-        TCP_MAX_ORPHANS.store((buckets / 2) as u32, Ordering::Relaxed);
-        super::tcp_net::set_max_tw_buckets((buckets / 2) as u32);
-    }
-
-    /// `net.ipv4.tcp_rmem[2]`: the most receive-buffer autotuning may give
-    /// one connection (`tcp_rcvbuf_grow`). Linux default 6 MiB.
-    pub static TCP_RMEM_MAX: AtomicU32 = AtomicU32::new(6_291_456);
-
-    /// `net.ipv4.tcp_wmem[2]`: the most send-buffer autotuning may give one
-    /// connection (`tcp_sndbuf_expand`). Linux default 4 MiB.
-    pub static TCP_WMEM_MAX: AtomicU32 = AtomicU32::new(4_194_304);
-
-    /// `net.ipv4.tcp_limit_output_bytes`: the ceiling on what one
-    /// connection may leave in a device queue (TCP Small Queues). Linux
-    /// default 4 MiB.
-    pub static TCP_LIMIT_OUTPUT_BYTES: AtomicU32 = AtomicU32::new(4 << 20);
-
-    /// `net.ipv4.tcp_retries1`: unanswered retransmissions after which the
-    /// route is looked up again and the segment size doubted. Default 3.
-    pub static TCP_RETRIES1: AtomicU32 = AtomicU32::new(3);
-
-    /// `net.ipv4.tcp_retries2`: unanswered retransmissions an established
-    /// connection gets, taken as the time they need when the timeout starts
-    /// at 200 ms and doubles. Default 15, which is 924.6 s.
-    pub static TCP_RETRIES2: AtomicU32 = AtomicU32::new(15);
-
-    /// `net.ipv4.tcp_orphan_retries`: the same for a connection its
-    /// application closed. Default 0, which stands for 8.
-    pub static TCP_ORPHAN_RETRIES: AtomicU32 = AtomicU32::new(0);
-
-    /// `net.ipv4.tcp_syn_retries`: SYN retransmissions of an active open,
-    /// unless `TCP_SYNCNT` sets them. Default 6.
-    pub static TCP_SYN_RETRIES: AtomicU32 = AtomicU32::new(6);
-
-    /// `net.ipv4.tcp_synack_retries`: SYN-ACK retransmissions of a passive
-    /// open, unless the listener's `TCP_SYNCNT` sets them. Default 5.
-    pub static TCP_SYNACK_RETRIES: AtomicU32 = AtomicU32::new(5);
-
-    /// `net.ipv4.tcp_syn_linear_timeouts`: SYN timeouts before the back-off
-    /// starts, on top of `tcp_syn_retries`. Default 4.
-    pub static TCP_SYN_LINEAR_TIMEOUTS: AtomicU32 = AtomicU32::new(4);
-
-    /// `net.ipv4.tcp_early_retrans`: 3 or 4 enables tail loss probes.
-    /// Default 3.
-    pub static TCP_EARLY_RETRANS: AtomicU32 = AtomicU32::new(3);
-
-    /// `net.ipv4.tcp_recovery`: bits of RACK loss detection. 2 keeps its
-    /// reordering window at a quarter of the round trip, 4 leaves the count
-    /// of SACKed segments out of it. Default 1.
-    pub static TCP_RECOVERY: AtomicU32 = AtomicU32::new(1);
-
-    /// `net.ipv4.tcp_dsack`: non-zero reports data that arrived twice to the
-    /// sender (RFC 2883). Default 1.
-    pub static TCP_DSACK: AtomicU32 = AtomicU32::new(1);
-
-    /// `net.ipv4.tcp_reordering`: how many segments may overtake one before
-    /// it counts as lost, until a connection finds more. Default 3.
-    pub static TCP_REORDERING: AtomicU32 = AtomicU32::new(3);
-
-    /// `net.ipv4.tcp_max_reordering`: the most a connection may find.
-    /// Default 300.
-    pub static TCP_MAX_REORDERING: AtomicU32 = AtomicU32::new(300);
-
-    /// `net.ipv4.tcp_frto`: non-zero tests after a timeout whether it was
-    /// spurious (RFC 5682). Default 2.
-    pub static TCP_FRTO: AtomicU32 = AtomicU32::new(2);
-
-    /// `net.ipv4.tcp_thin_linear_timeouts`: no back-off for thin streams,
-    /// as `TCP_THIN_LINEAR_TIMEOUTS` asks for one connection. Default 0.
-    pub static TCP_THIN_LINEAR_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
-
-    /// `net.ipv4.tcp_rto_min_us`: a new connection's `icsk_rto_min`.
-    /// Default 200 ms.
-    pub static TCP_RTO_MIN_US: AtomicU32 = AtomicU32::new(200_000);
-
-    /// `net.ipv4.tcp_rto_max_ms`: a new connection's `icsk_rto_max`.
-    /// Default 120 s, which is also the most.
-    pub static TCP_RTO_MAX_MS: AtomicU32 = AtomicU32::new(120_000);
-
-    /// `net.ipv4.tcp_mtu_probing`: non-zero lets a connection whose
-    /// segments never get through try smaller ones. Default 0.
-    pub static TCP_MTU_PROBING: AtomicU32 = AtomicU32::new(0);
-
-    /// `net.ipv4.tcp_moderate_rcvbuf`. Linux default 1: grow the receive
-    /// buffer to match what the application reads per round trip.
-    pub static TCP_MODERATE_RCVBUF: AtomicU32 = AtomicU32::new(1);
-
-    /// The three TCP option knobs, as `(window_scaling, timestamps, sack)`.
-    ///
-    /// They gate both directions, as in Linux. On a SYN we send, each option
-    /// is offered only if its knob allows (`tcp_syn_options`). On a SYN we
-    /// receive, an option the knob forbids is ignored rather than negotiated
-    /// (`tcp_parse_options` tests them with `!estab`), so a peer cannot turn
-    /// on something this host has switched off.
-    pub fn tcp_option_defaults() -> (bool, bool, bool) {
-        (
-            TCP_WINDOW_SCALING.load(Ordering::Relaxed) != 0,
-            TCP_TIMESTAMPS.load(Ordering::Relaxed) != 0,
-            TCP_SACK.load(Ordering::Relaxed) != 0,
-        )
+        // `tcp_init`: half as many orphans as there are places for connections.
+        let connections = super::tcp::init_by_memory(free, all);
+        TCP_MAX_ORPHANS.store(connections / 2, Ordering::Relaxed);
     }
 
     /// True iff `net.ipv4.ip_forward` (`conf.all.forwarding`) is set.
@@ -969,40 +816,13 @@ pub mod ipv4 {
         ICMP_ECHO_IGNORE_BROADCASTS.load(Ordering::Relaxed) != 0
     }
 
-    /// Restore both knobs to their Linux defaults. Test-only.
+    /// Restore the knobs, those of TCP in the initial namespace too, to their
+    /// Linux defaults. Test-only.
     pub fn __reset_for_test() {
         IP_FORWARD.store(0, Ordering::Relaxed);
         IP_FORWARD_DEFAULT.store(0, Ordering::Relaxed);
         IP_DEFAULT_TTL.store(64, Ordering::Relaxed);
-        SOMAXCONN.store(4096, Ordering::Relaxed);
-        TCP_MAX_SYN_BACKLOG.store(256, Ordering::Relaxed);
-        TCP_SYNCOOKIES.store(1, Ordering::Relaxed);
-        TCP_ABORT_ON_OVERFLOW.store(0, Ordering::Relaxed);
-        TCP_INVALID_RATELIMIT.store(500, Ordering::Relaxed);
-        TCP_CHALLENGE_ACK_LIMIT.store(i32::MAX as u32, Ordering::Relaxed);
-        TCP_WINDOW_SCALING.store(1, Ordering::Relaxed);
-        TCP_TIMESTAMPS.store(1, Ordering::Relaxed);
-        TCP_SACK.store(1, Ordering::Relaxed);
-        TCP_RMEM_MAX.store(6_291_456, Ordering::Relaxed);
-        TCP_WMEM_MAX.store(4_194_304, Ordering::Relaxed);
-        TCP_MODERATE_RCVBUF.store(1, Ordering::Relaxed);
-        TCP_LIMIT_OUTPUT_BYTES.store(4 << 20, Ordering::Relaxed);
-        TCP_RETRIES1.store(3, Ordering::Relaxed);
-        TCP_RETRIES2.store(15, Ordering::Relaxed);
-        TCP_ORPHAN_RETRIES.store(0, Ordering::Relaxed);
-        TCP_SYN_RETRIES.store(6, Ordering::Relaxed);
-        TCP_SYNACK_RETRIES.store(5, Ordering::Relaxed);
-        TCP_SYN_LINEAR_TIMEOUTS.store(4, Ordering::Relaxed);
-        TCP_EARLY_RETRANS.store(3, Ordering::Relaxed);
-        TCP_RECOVERY.store(1, Ordering::Relaxed);
-        TCP_DSACK.store(1, Ordering::Relaxed);
-        TCP_REORDERING.store(3, Ordering::Relaxed);
-        TCP_MAX_REORDERING.store(300, Ordering::Relaxed);
-        TCP_FRTO.store(2, Ordering::Relaxed);
-        TCP_THIN_LINEAR_TIMEOUTS.store(0, Ordering::Relaxed);
-        TCP_RTO_MIN_US.store(200_000, Ordering::Relaxed);
-        TCP_RTO_MAX_MS.store(120_000, Ordering::Relaxed);
-        TCP_MTU_PROBING.store(0, Ordering::Relaxed);
+        super::tcp::__reset_for_test();
         SEND_REDIRECTS_ALL.store(1, Ordering::Relaxed);
         SEND_REDIRECTS_DEFAULT.store(1, Ordering::Relaxed);
         RP_FILTER_ALL.store(0, Ordering::Relaxed);

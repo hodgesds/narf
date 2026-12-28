@@ -4,9 +4,7 @@
 
 //! When what arrived is acknowledged: at once, with data of ours, or by the timer.
 
-use core::sync::atomic::Ordering;
-
-use narf_lib::sysctl::tcp_net;
+use narf_lib::sysctl::tcp as sysctls;
 
 use super::*;
 use crate::pkt_tcp::FLAG_PSH;
@@ -32,7 +30,7 @@ fn on_connection(
         t.nagle_enabled = false;
     });
     let result = test(peer, id);
-    tcp_net::__reset_for_test();
+    sysctls::__reset_for_test();
     tcp_core::__reset_for_test();
     iface::unregister(name);
     let _ = drain();
@@ -111,7 +109,7 @@ fn smoke_answers_take_the_acks_along() -> TestResult {
     on_connection("tcp-rob-pingpong", |peer, id| {
         let quick = || tcp_core::getsockopt_int(id, TCP_QUICKACK);
         let set = |value| tcp_core::setsockopt_int(id, TCP_QUICKACK, value);
-        tcp_net::INITIAL.pingpong_thresh.store(2, Ordering::Relaxed);
+        sysctls::INITIAL.pingpong_thresh.set(2);
         for (at, acks, after) in [(0, 1, 1), (10, 1, 0), (20, 0, 0)] {
             check(
                 arrive(peer, at, 10, FLAG_PSH).len() == acks,

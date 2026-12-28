@@ -27,8 +27,8 @@
 //!
 //! `dst4_mtu()`, what `ip_sk_use_pmtu` sockets go by, is the egress interface's MTU
 //! or the smaller one that an ICMP error said of the way ([`crate::ip_pmtu`]);
-//! PROBE / INTERFACE / OMIT sockets go by the former. NARF's routes have no MTU
-//! metric.
+//! PROBE / INTERFACE / OMIT sockets go by the former. The MTU of a route (`RTAX_MTU`)
+//! counts for TCP (`tcp::dst`) and not here.
 
 use crate::tcb_map::TcbMap;
 use alloc::vec::Vec;

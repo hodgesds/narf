@@ -15,21 +15,19 @@ use super::{
     RTA_TABLE, RTM_NEWROUTE, RTN_UNICAST,
 };
 use crate::ip_pmtu::PathMtu;
+use crate::route::metrics::{Metric, Metrics};
 
-/// RTA_METRICS with the MTU that an ICMP error said of the way, and that it is locked.
-pub(super) fn push_metrics(body: &mut Vec<u8>, known: Option<&PathMtu>) {
-    const RTA_METRICS: u16 = 8;
-    const RTAX_LOCK: u16 = 1;
-    const RTAX_MTU: u16 = 2;
-    let Some(known) = known else {
-        return;
-    };
-    let mut metrics = Vec::new();
-    if known.locked {
-        push_rtattr(&mut metrics, RTAX_LOCK, &(1u32 << RTAX_MTU).to_ne_bytes());
+/// The metrics of a route with the MTU that an ICMP error said of the way in place of its
+/// own, and that it is locked.
+pub(super) fn with_known(mut metrics: Metrics, known: Option<&PathMtu>) -> Metrics {
+    if let Some(known) = known {
+        if known.locked {
+            let lock = metrics.get(Metric::Lock) | 1 << Metric::Mtu as u16;
+            metrics.set(Metric::Lock, lock);
+        }
+        metrics.set(Metric::Mtu, known.mtu);
     }
-    push_rtattr(&mut metrics, RTAX_MTU, &known.mtu.to_ne_bytes());
-    push_rtattr(body, RTA_METRICS, &metrics);
+    metrics
 }
 
 /// `rtnl_put_cacheinfo` of a route of `rt_fill_info`: for how long, in `clock_t`, what is
@@ -47,6 +45,7 @@ pub(super) fn push_cacheinfo(body: &mut Vec<u8>, known: Option<&PathMtu>) {
 pub(super) struct Cached {
     dst: [u8; 4],
     known: PathMtu,
+    metrics: Metrics,
     pub(super) table: u32,
     /// Those of the route that it is an exception of.
     pub(super) protocol: u8,
@@ -59,10 +58,12 @@ impl Cached {
     pub(super) fn of(net_ns_id: u64, dst: [u8; 4], known: PathMtu) -> Option<Self> {
         let sent = crate::route::SocketFlow::default();
         let flow = crate::route::Flow4::sent(net_ns_id, dst, &sent);
-        let route = crate::route::lookup_raw(&flow)?.route;
+        let alias = crate::route::lookup_raw(&flow)?;
+        let (metrics, route) = (alias.metrics.get(), alias.route);
         Some(Self {
             dst,
             known,
+            metrics,
             table: route.table,
             protocol: route.protocol,
             iface: route.iface,
@@ -81,7 +82,7 @@ impl Cached {
         if let Some(gateway) = self.gateway {
             push_rtattr(&mut body, RTA_GATEWAY, &gateway);
         }
-        push_metrics(&mut body, Some(&self.known));
+        with_known(self.metrics, Some(&self.known)).push(&mut body);
         push_cacheinfo(&mut body, Some(&self.known));
         frame_message(RTM_NEWROUTE, NLM_F_MULTI, seq, 0, &body)
     }

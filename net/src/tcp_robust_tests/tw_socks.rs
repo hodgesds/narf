@@ -5,10 +5,8 @@
 //! What a connection does after our FIN: with its socket, without it in FIN-WAIT-2, and
 //! in TIME-WAIT.
 
-use core::sync::atomic::Ordering;
-
 use narf_lib::errno;
-use narf_lib::sysctl::tcp_net;
+use narf_lib::sysctl::tcp as sysctls;
 
 use super::*;
 use crate::tcp::core::{ConnectOptions, RowKind, TcbPlace, TCP_LINGER2};
@@ -25,7 +23,7 @@ const RCV: u32 = 0x20000;
 fn on_fresh_stack(name: &'static str, test: fn([u8; 4]) -> Result<(), &'static str>) -> TestResult {
     let peer = reset(name, LOCAL);
     let result = test(peer);
-    tcp_net::__reset_for_test();
+    sysctls::__reset_for_test();
     tcp_core::__reset_for_test();
     iface::unregister(name);
     let _ = drain();
@@ -180,10 +178,10 @@ fn smoke_reset_ends_time_wait_unless_rfc1337() -> TestResult {
     const PORT: u16 = 40_308;
     on_fresh_stack("tcp-rob-1337", |peer| {
         let id = time_wait(LOCAL, PORT, peer, 80);
-        tcp_net::INITIAL.rfc1337.store(1, Ordering::Relaxed);
+        sysctls::INITIAL.rfc1337.set(1);
         segment(peer, PORT, RCV, FLAG_RST, &[]);
         let kept = state(id) == Some(TcpState::TimeWait);
-        tcp_net::INITIAL.rfc1337.store(0, Ordering::Relaxed);
+        sysctls::INITIAL.rfc1337.set(0);
         segment(peer, PORT, RCV, FLAG_RST, &[]);
         check(kept, "tcp_rfc1337 did not keep TIME-WAIT")?;
         check(
@@ -198,7 +196,7 @@ kernel_test_in!("net/tcp/robust", smoke_reset_ends_time_wait_unless_rfc1337);
 fn smoke_waiting_connections_have_a_limit() -> TestResult {
     const PORT: u16 = 40_309;
     on_fresh_stack("tcp-rob-twmax", |peer| {
-        tcp_net::INITIAL.max_tw_buckets.store(1, Ordering::Relaxed);
+        sysctls::INITIAL.max_tw_buckets.set(1);
         let mut ids = [0; 2];
         let grown = counted([Mib::TimeWait, Mib::TimeWaitOverflow], || {
             ids = [PORT, PORT + 1].map(|port| closed(peer, port));
@@ -477,7 +475,7 @@ fn smoke_connect_reuses_time_wait() -> TestResult {
             connect(0, PORT + 1) == IN_USE,
             "tcp_tw_reuse 2 reused a port that is not on the loopback device",
         )?;
-        tcp_net::INITIAL.tw_reuse.store(1, Ordering::Relaxed);
+        sysctls::INITIAL.tw_reuse.set(1);
         check(
             connect(0, PORT + 1).is_ok() && connect(0, PORT + 2) == IN_USE,
             "tcp_tw_reuse 1 does not go by the time that was waited",

@@ -416,13 +416,13 @@ impl SocketFile {
             return Err(SockError::ConnectionRefused);
         }
         // `tcp_conn_request` drops the SYN.
-        if inet_listen::accept_queue_is_full(pending, *backlog) {
+        if inet_listen::accept_queue_is_full(pending, *backlog, self.net_ns_id()) {
             drop(state);
             return Err(SockError::AcceptQueueFull);
         }
         let mut half_open = half_open;
         if half_open.is_some() {
-            match pending.has_place_to_wait(*backlog) {
+            match pending.has_place_to_wait(*backlog, &self.tcp_sysctls()) {
                 Some(true) => {}
                 // Established by the answer to a SYN cookie.
                 Some(false) => half_open = None,

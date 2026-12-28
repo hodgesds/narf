@@ -23,8 +23,6 @@
 //! sixteenth of the buffer, is not offered at all, so that the peer does not send
 //! crumbs. And it grows no faster than the data comes ([`grow`]).
 
-use core::sync::atomic::Ordering;
-
 use super::congestion::{seq_leq, seq_lt};
 use super::core::Tcb;
 use super::delack::{self, rcv_mss};
@@ -127,9 +125,9 @@ fn initial(t: &Tcb) -> u32 {
         true => space / mss * mss,
         false => space,
     };
-    match t.net.workaround_signed_windows.load(Ordering::Relaxed) {
-        0 => space,
-        _ => space.min(MAX_SIGNED_WINDOW),
+    match t.ctl.workaround_signed_windows.is_on() {
+        true => space.min(MAX_SIGNED_WINDOW),
+        false => space,
     }
 }
 
@@ -160,7 +158,7 @@ pub(crate) fn configure(t: &mut Tcb, window_clamp: u32, rcvbuf: Option<u32>) {
 /// the buffer to what the application has not read yet, by `tcp_app_win`, and "force
 /// reservation of one segment". A buffer that grows later is offered whole.
 pub(crate) fn opened(t: &mut Tcb) {
-    let app_win = t.net.app_win.load(Ordering::Relaxed);
+    let app_win = t.ctl.app_win.unsigned();
     let (space, mss) = (allowed_space(t), advmss(t));
     let mut clamp = match t.window_clamp {
         0 => space,
@@ -210,7 +208,7 @@ pub(super) fn wanted(t: &mut Tcb) -> u32 {
         return 0;
     }
     let down = |window: u32| window >> scale << scale;
-    let shrinks = scale != 0 && t.net.shrink_window.load(Ordering::Relaxed) != 0;
+    let shrinks = scale != 0 && t.ctl.shrink_window.is_on();
     if shrinks {
         free = down(free);
     }
@@ -254,7 +252,7 @@ pub(super) fn select(t: &mut Tcb) -> u16 {
     }
     let (old, current, scale) = (t.rcv_wnd, receive_window(t), scale(t));
     let mut new = wanted(t);
-    let shrinks = scale != 0 && t.net.shrink_window.load(Ordering::Relaxed) != 0;
+    let shrinks = scale != 0 && t.ctl.shrink_window.is_on();
     if new < current && !shrinks {
         // "Never shrink the offered window".
         if new == 0 {
@@ -263,7 +261,7 @@ pub(super) fn select(t: &mut Tcb) -> u16 {
         new = align_up(current, scale);
     }
     offer(t, new);
-    if scale == 0 && t.net.workaround_signed_windows.load(Ordering::Relaxed) != 0 {
+    if scale == 0 && t.ctl.workaround_signed_windows.is_on() {
         new = new.min(MAX_SIGNED_WINDOW);
     }
     let field = t.opts.encode_our_window(new);

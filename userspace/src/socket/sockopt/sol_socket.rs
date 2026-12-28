@@ -202,7 +202,7 @@ impl SocketFile {
                     // SO_RCVBUF or the largest that tcp_rmem allows.
                     let o = self.options.lock();
                     let most = match o.ext.buf_lock & SOCK_RCVBUF_LOCK {
-                        0 => narf_lib::sysctl::ipv4::TCP_RMEM_MAX.load(Ordering::Relaxed),
+                        0 => self.tcp_sysctls().rmem[2].unsigned(),
                         _ => o.rcvbuf,
                     };
                     v = v.min((most / 2) as i32);
