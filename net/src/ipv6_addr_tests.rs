@@ -15,7 +15,7 @@ use narf_scheduler::narf_time::monotonic_ns;
 
 use crate::iface;
 use crate::ipv6::addrs::{self, AddrState, Ifa6Config, Ipv6IfAddr};
-use crate::ipv6::{conf, ndp, route};
+use crate::ipv6::{conf, ndp, route, slaac};
 use crate::netlink_route::{self as rt, addrlabel, netconf, ReplyOptions, AF_INET6};
 
 type Outcome = Result<(), &'static str>;
@@ -689,6 +689,85 @@ fn with_link(
 fn set_conf(net: u64, iface: &str, key: Key, v: i32) {
     sysctl::set_device_in(net, iface, key, v);
 }
+
+/// `addrconf_prefix_rcv_add_addr`: a router that advertises the prefix of an address without
+/// an end gives it one, two hours away at the least unless `ra_honor_pio_life` is on. It stays
+/// `IFA_F_PERMANENT`, and the route to its prefix goes with it.
+fn an_advertisement_gives_a_permanent_address_an_end() -> TestResult {
+    const NET: u64 = 0x7636_00a1;
+    const NAME: &str = "v6perm-a";
+    const PERMANENT: u32 = 0x80;
+    with_link(NET, NAME, |net, name, _dev| {
+        let prefix = address("fd00:7d::");
+        let told = |valid_lifetime_s, preferred_lifetime_s| {
+            let pio = ndp::RaPrefix {
+                prefix,
+                prefix_len: 64,
+                on_link: false,
+                autonomous: true,
+                valid_lifetime_s,
+                preferred_lifetime_s,
+            };
+            let cfg = slaac::SlaacConfig::default();
+            slaac::process_pio(name, MAC, &pio, cfg, monotonic_ns())
+        };
+        let made = told(3600, 1800);
+        let own = made.first().ok_or("a prefix gave no address")?.addr;
+        addrs::remove_in(net, name, &own);
+        let config = Ifa6Config {
+            flags: addrs::IFA_F_NODAD,
+            ..Ifa6Config::default()
+        };
+        if addrs::configure_in(net, name, own, 64, config).is_err() {
+            return Err("the address cannot be configured by hand");
+        }
+        let known = || addrs::find_in(net, &own, Some(name));
+        // The seconds that it has left, preferred and at all.
+        let left = || {
+            let now = monotonic_ns();
+            let left = |end: u64| end.saturating_sub(now).div_ceil(SECOND_NS);
+            known().map(|ifa| {
+                let addr = &ifa.addr;
+                (
+                    left(addr.preferred_deadline_ns),
+                    left(addr.valid_deadline_ns),
+                    ifa.flags & PERMANENT != 0,
+                )
+            })
+        };
+        if known().is_none_or(|ifa| ifa.flags & PERMANENT == 0) {
+            return Err("an address without an end is not permanent");
+        }
+        told(3600, 1800);
+        if left() != Some((1800, 7200, true)) {
+            return Err("an advertisement did not give the address its lifetimes");
+        }
+        set_conf(net, name, Key::RaHonorPioLife, 1);
+        told(3600, 1800);
+        if left() != Some((1800, 3600, true)) {
+            return Err("ra_honor_pio_life did not give the address the advertised lifetime");
+        }
+        let has_route = || !route::list_prefix_in(net, &prefix, 64).is_empty();
+        if !has_route() {
+            return Err("the address has no route to its prefix");
+        }
+        // It is over at once; the timer may be about to see to it too.
+        told(0, 0);
+        let _ = addrs::age_tick(monotonic_ns());
+        let until = monotonic_ns() + SECOND_NS;
+        while (known().is_some() || has_route()) && monotonic_ns() < until {
+            core::hint::spin_loop();
+        }
+        if known().is_some() || has_route() {
+            return Err("the address did not end, or its route stayed");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "net/ipv6_addr",
+    an_advertisement_gives_a_permanent_address_an_end
+);
 
 /// A router advertisement without a default route that has `options`.
 fn advertisement(options: &[Vec<u8>]) -> Vec<u8> {

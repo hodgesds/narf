@@ -229,6 +229,12 @@ impl NamespacedAddr {
         }
     }
 
+    /// Configured by hand, without an end, also if routers have given it one since
+    /// (`IFA_F_PERMANENT`).
+    pub(super) fn permanent(&self) -> bool {
+        self.addr.permanent() || self.flags & IFA_F_PERMANENT != 0
+    }
+
     /// The anycast address that the routers of its subnet share (RFC 4291 §2.6.1), once
     /// the address is in use, or an `optimistic` one begins to be. A link between two
     /// routers has none (RFC 6164).
@@ -767,7 +773,7 @@ fn add_configured(mut new: NamespacedAddr, now_ns: u64) -> Result<(Ifa, Option<K
         let peer = e.peer.unwrap_or_default();
         let another = new.peer.filter(|asked| *asked != peer);
         let before = Known {
-            had_prefix_route: e.addr.permanent() && !e.noprefixroute,
+            had_prefix_route: e.permanent() && !e.noprefixroute,
             managed: e.flags & IFA_F_MANAGETEMPADDR != 0,
             other_peer: another.and(e.peer),
         };
@@ -886,7 +892,7 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
             }
             // `addr_is_local`.
             let local = matches!(e.addr.scope, AddrScope::LinkLocal | AddrScope::Host);
-            if !keeps || local || !e.addr.permanent() {
+            if !keeps || local || !e.permanent() {
                 gone.push(e.shown());
                 addrs.remove(at);
                 continue;
@@ -928,7 +934,7 @@ pub(crate) fn device_up(net_ns_id: u64, iface: &str) {
         .of(net_ns_id)
         .lock()
         .iter_mut()
-        .filter(|e| e.addr.iface == iface && e.addr.permanent())
+        .filter(|e| e.addr.iface == iface && e.permanent())
     {
         if core::mem::take(&mut e.restarts) {
             e.announce = true;
@@ -973,7 +979,7 @@ fn remove_where(net_ns_id: u64, iface: &str, gone: impl Fn(&NamespacedAddr) -> b
     ADDRS.of(net_ns_id).lock().retain(|e| {
         let stays = e.addr.iface != iface || !gone(e);
         if !stays {
-            taken.push((e.shown(), e.addr.permanent() && !e.noprefixroute));
+            taken.push((e.shown(), e.permanent() && !e.noprefixroute));
         }
         stays
     });
@@ -1053,23 +1059,25 @@ pub(super) fn autoconf_in(
             .iter_mut()
             .find(|e| e.addr.iface == addr.iface && e.addr.addr == addr.addr);
         if let Some(e) = known {
-            if e.addr.permanent() {
-                return true;
-            }
-            changed(net_ns_id, Counted::Ipv6);
             let left = e.addr.valid_deadline_ns.saturating_sub(now_ns);
-            let least = match sysctl::device_in(net_ns_id, &addr.iface, Key::RaHonorPioLife) {
-                0 => left.min(MIN_VALID_LIFETIME_NS),
-                _ => 0,
-            };
-            ends.valid_ns = ends.valid_ns.max(now_ns.saturating_add(least));
-            e.addr.valid_deadline_ns = ends.valid_ns;
-            e.addr.preferred_deadline_ns = ends.preferred_ns;
-            e.tstamp_ns = now_ns;
-            if e.addr.state != AddrState::Tentative {
-                e.addr.state = e.addr.usable_state(now_ns);
+            if left != 0 {
+                changed(net_ns_id, Counted::Ipv6);
+                if e.permanent() {
+                    e.flags |= IFA_F_PERMANENT;
+                }
+                let least = match sysctl::device_in(net_ns_id, &addr.iface, Key::RaHonorPioLife) {
+                    0 => left.min(MIN_VALID_LIFETIME_NS),
+                    _ => 0,
+                };
+                ends.valid_ns = ends.valid_ns.max(now_ns.saturating_add(least));
+                e.addr.valid_deadline_ns = ends.valid_ns;
+                e.addr.preferred_deadline_ns = ends.preferred_ns;
+                e.tstamp_ns = now_ns;
+                if matches!(e.addr.state, AddrState::Preferred | AddrState::Deprecated) {
+                    e.addr.state = e.addr.usable_state(now_ns);
+                }
             }
-            Some(e.shown())
+            Some((e.shown(), left != 0))
         } else {
             // As in [`add_configured`].
             if addr.valid_deadline_ns <= now_ns || super::conf::is_disabled(net_ns_id, &addr.iface)
@@ -1087,7 +1095,8 @@ pub(super) fn autoconf_in(
         }
     };
     match &known {
-        Some(ifa) if ifa.addr.state != AddrState::Tentative => {
+        // `IFA_F_TENTATIVE`, which one that another node has too keeps.
+        Some((ifa, true)) if ifa.flags & IFA_F_TENTATIVE == 0 => {
             crate::netlink_route::rtmsg_ifaddr6(net_ns_id, RTM_NEWADDR, ifa);
         }
         Some(_) => {}
@@ -1180,7 +1189,7 @@ fn dad_completed(done: &Completed) {
             e.addr.iface == addr.iface
                 && e.addr.addr != addr.addr
                 && e.addr.scope == AddrScope::LinkLocal
-                && e.addr.permanent()
+                && e.permanent()
                 && matches!(e.addr.state, AddrState::Preferred | AddrState::Deprecated)
         })
     };
@@ -1277,7 +1286,7 @@ fn dad_stop(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
             return;
         };
         changed(net_ns_id, Counted::Ipv6);
-        if g[at].addr.permanent() {
+        if g[at].permanent() {
             g[at].addr.state = AddrState::Duplicate;
             g[at].flags &= !IFA_F_OPTIMISTIC;
             g[at].dad = None;
@@ -1355,7 +1364,7 @@ pub fn remove_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) -> bool {
         return false;
     };
     events::left(net_ns_id, &gone.shown());
-    if gone.addr.permanent() && !gone.noprefixroute {
+    if gone.permanent() && !gone.noprefixroute {
         events::drop_prefix_route(net_ns_id, &gone.addr);
     }
     true
@@ -1506,6 +1515,8 @@ pub fn rt_scope(ifa_scope: u8) -> u8 {
 
 /// Duplicate address detection runs, or found another node with the address.
 const IFA_F_TENTATIVE: u32 = 0x40;
+/// Configured by hand, without an end.
+const IFA_F_PERMANENT: u32 = 0x80;
 
 /// The 32-bit `inet6_ifaddr.flags` (IFA_F_*) of an address: TENTATIVE (0x40)
 /// while DAD runs, with DADFAILED (0x08) once that found another node with the
@@ -1518,7 +1529,6 @@ pub fn ifa_flags(addr: &Ipv6IfAddr) -> u32 {
     const IFA_F_TEMPORARY: u32 = 0x01;
     const IFA_F_DADFAILED: u32 = 0x08;
     const IFA_F_DEPRECATED: u32 = 0x20;
-    const IFA_F_PERMANENT: u32 = 0x80;
     let mut flags = match addr.state {
         AddrState::Tentative => IFA_F_TENTATIVE,
         AddrState::Duplicate => IFA_F_TENTATIVE | IFA_F_DADFAILED,
@@ -1649,14 +1659,15 @@ fn holders_among<'a>(
 /// (`addrconf_verify_rtnl`), and make the next temporary address before one is
 /// deprecated. The listeners are told. Returns when the next lifetime ends.
 pub fn age_tick(now_ns: u64) -> Option<u64> {
-    let mut ended: Vec<(u64, Ifa)> = Vec::new();
+    let mut ended: Vec<(u64, Ifa, bool)> = Vec::new();
     let mut deprecated: Vec<(u64, Ifa)> = Vec::new();
     let mut successors: Vec<(u64, String, [u8; 16])> = Vec::new();
     let mut next = FOREVER_NS;
     ADDRS.for_each(|g| {
         for e in g.iter_mut() {
             if e.addr.valid_deadline_ns <= now_ns || e.addr.state == AddrState::Invalid {
-                ended.push((e.net_ns_id, e.shown()));
+                let has_route = e.permanent() && !e.noprefixroute;
+                ended.push((e.net_ns_id, e.shown(), has_route));
                 e.addr.state = AddrState::Invalid;
                 continue;
             }
@@ -1699,9 +1710,12 @@ pub fn age_tick(now_ns: u64) -> Option<u64> {
     }
     // Expiry drops the address's multicast groups like an
     // explicit remove; the iface lock is never taken under ADDRS.
-    for (net_ns_id, ifa) in &ended {
+    for (net_ns_id, ifa, has_route) in &ended {
         changed(*net_ns_id, Counted::Ipv6);
         events::left(*net_ns_id, ifa);
+        if *has_route {
+            events::drop_prefix_route(*net_ns_id, &ifa.addr);
+        }
     }
     (next < FOREVER_NS).then_some(next)
 }

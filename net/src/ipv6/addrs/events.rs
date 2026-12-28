@@ -188,7 +188,7 @@ pub(super) fn drop_prefix_route(net_ns_id: u64, addr: &Ipv6IfAddr) {
             && e.addr.addr != addr.addr
             && route::match_prefix(&e.addr.addr, &addr.addr, addr.prefix_len)
     }) {
-        if e.addr.permanent() || e.noprefixroute {
+        if e.permanent() || e.noprefixroute {
             return;
         }
         needed_until = needed_until.max(Some(e.addr.valid_deadline_ns));
