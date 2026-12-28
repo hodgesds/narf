@@ -286,7 +286,7 @@ impl DmaResv {
     pub fn snapshot(&self) -> DmaResvSnapshot<'_> {
         // Snapshot storage is reserved with the reservation lock
         // released; the locked section only clones entries.
-        let entries = narf_lib::sync::vec_snapshot_pre_reserved(&self.fences);
+        let entries = narf_lib::sync::vec_snapshot_pre_reserved_shared(&self.fences);
         let generation = self.generation.load(core::sync::atomic::Ordering::Acquire);
         DmaResvSnapshot {
             owner: self,
@@ -320,7 +320,7 @@ impl DmaResv {
         // batch allocates nothing under it.
         let mut retired = Vec::new();
         let _ = retired.try_reserve_exact(snapshot.entries.len() + additions.len());
-        narf_lib::sync::vec_reserve_outside_lock(&self.fences, additions.len());
+        narf_lib::sync::vec_reserve_outside_shared_lock(&self.fences, additions.len());
         let mut fences = self.fences.lock();
         if additions.is_empty() {
             return DmaResvRetired(retired);
@@ -381,7 +381,7 @@ impl DmaResv {
     }
     /// Linux dma_resv_get_fences: no foreign callback under the lock.
     pub fn fences(&self, usage: DmaResvUsage) -> Vec<Arc<dyn DrmFence>> {
-        let candidates: Vec<_> = narf_lib::sync::vec_snapshot_pre_reserved(&self.fences)
+        let candidates: Vec<_> = narf_lib::sync::vec_snapshot_pre_reserved_shared(&self.fences)
             .into_iter()
             .filter(|entry| entry.usage <= usage)
             .map(|entry| entry.fence.fence.clone())
@@ -601,7 +601,7 @@ impl DmaBufObject {
         // released; the locked section only retains and pushes.
         let mut importer = Some(importer);
         for attempt in 0..4 {
-            narf_lib::sync::vec_reserve_outside_lock(&self.importers, 1);
+            narf_lib::sync::vec_reserve_outside_shared_lock(&self.importers, 1);
             let mut importers = self.importers.lock();
             importers.retain(|live| live.strong_count() != 0);
             if importers.len() < importers.capacity() || attempt == 3 {
@@ -634,7 +634,7 @@ impl DmaBufObject {
     /// released. Returns how many importers were notified.
     pub fn invalidate_mappings(&self) -> usize {
         let importers: Vec<Arc<dyn DmaBufAttachOps>> =
-            narf_lib::sync::vec_snapshot_pre_reserved(&self.importers)
+            narf_lib::sync::vec_snapshot_pre_reserved_shared(&self.importers)
                 .iter()
                 .filter_map(Weak::upgrade)
                 .collect();

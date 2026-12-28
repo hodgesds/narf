@@ -1011,6 +1011,72 @@ pub fn vec_snapshot_pre_reserved<T: Clone>(
     }
 }
 
+/// [`vec_reserve_outside_lock`] for a [`SharedRegistryLock`]: the
+/// spare storage is allocated in shared (FRAME-keyed) memory with no
+/// lock held, so the swapped-in buffer stays shared whoever called,
+/// instead of migrating into the caller's domain slab.
+pub fn vec_reserve_outside_shared_lock<T>(
+    lock: &SharedRegistryLock<alloc::vec::Vec<T>>,
+    additional: usize,
+) {
+    for _ in 0..4 {
+        let (len, capacity) = {
+            let guard = lock.lock();
+            (guard.len(), guard.capacity())
+        };
+        let want = len.saturating_add(additional);
+        if capacity >= want {
+            return;
+        }
+        let mut spare = alloc::vec::Vec::new();
+        let reserved = with_shared_alloc(|| {
+            spare
+                .try_reserve_exact(want.max(capacity.saturating_mul(2)).max(4))
+                .is_ok()
+        });
+        if !reserved {
+            return;
+        }
+        let old = {
+            let mut guard = lock.lock();
+            if guard.capacity() >= guard.len().saturating_add(additional) {
+                return;
+            }
+            if spare.capacity() < guard.len().saturating_add(additional) {
+                continue;
+            }
+            spare.extend(guard.drain(..));
+            core::mem::replace(&mut *guard, spare)
+        };
+        drop(old);
+        return;
+    }
+}
+
+/// [`vec_snapshot_pre_reserved`] for a [`SharedRegistryLock`]. The
+/// snapshot buffer is caller-owned, so it is reserved outside the
+/// lock in the caller's heap; only the element clones run under the
+/// guard.
+pub fn vec_snapshot_pre_reserved_shared<T: Clone>(
+    lock: &SharedRegistryLock<alloc::vec::Vec<T>>,
+) -> alloc::vec::Vec<T> {
+    loop {
+        let len = lock.lock().len();
+        let mut out = alloc::vec::Vec::new();
+        if out.try_reserve_exact(len).is_err() {
+            // Caller-owned fallback clone: allocate in the caller's
+            // heap, not shared, matching the reserved path.
+            return lock.lock_without_shared_window().clone();
+        }
+        let guard = lock.lock();
+        if guard.len() > out.capacity() {
+            continue;
+        }
+        out.extend(guard.iter().cloned());
+        return out;
+    }
+}
+
 /// Opaque saved IRQ state — the value stashed by `irq_save_disable`
 /// and consumed by `irq_restore`.
 #[derive(Copy, Clone, Debug)]
