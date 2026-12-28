@@ -241,7 +241,7 @@ fn gfx12_dcc_buffers_take_the_dcc_placement() -> TestResult {
     if state.get(after).unwrap().gpu() != fb_base + 0x2000 {
         return TestResult::Fail("ordinary buffer after a DCC one");
     }
-    match object.pin_scanout() {
+    match crate::amdgpu_gem::GemObject::pin_scanout(&object) {
         Ok(pin) if pin.dcc_aligned() => {}
         _ => return TestResult::Fail("DCC buffer's pin"),
     }

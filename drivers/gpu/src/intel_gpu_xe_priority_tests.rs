@@ -327,7 +327,15 @@ fn smoke_xe_priority_real_rcs_copy_policy_and_retained_creator_grant() -> TestRe
                     exec_wire(&user, queue, true, &[]);
                     let (context, fence) = accept(&file, &info, &user, &mailbox, &mut gt, now);
                     let mut registered = BTreeMap::new();
-                    run_policy(&mut gt, &w, &fence, &mut registered, now + 1, firmware, 1000);
+                    run_policy(
+                        &mut gt,
+                        &w,
+                        &fence,
+                        &mut registered,
+                        now + 1,
+                        firmware,
+                        1000,
+                    );
                     assert_eq!(user.read_u64_acquire(0x4080), Ok(0x4e415246));
                     assert!(!context.busy() && !context.banned());
                     now += 200;
@@ -438,7 +446,8 @@ fn smoke_xe_priority_canceled_parallel_ioctl_close_retains_until_full_reset() ->
     let vm = create_vm(&file, &info, &user);
     let queue = create_priority(&file, &info, &user, vm, &[[4, 0, 0, 0], [4, 1, 0, 0]], 2, 2);
     let handles = buffers(&file, &info, &user, vm);
-    let weak = handles.map(|handle| Arc::downgrade(&file.gem.object(handle).unwrap()));
+    let weak = handles
+        .map(|handle| narf_lib::tcb_arena::TcbArc::downgrade(&file.gem.object(handle).unwrap()));
     NICE.store(false, Ordering::Release);
     exec_parallel(&user, queue, [0x1234_0000_0000; 2], &[]);
     let (context, fence) = {
@@ -537,7 +546,15 @@ fn smoke_xe_timeslice_bounds_follow_kconfig_defaults() -> TestResult {
         exec_wire(&user, queue, true, &[]);
         let (context, fence) = accept(&file, &info, &user, &mailbox, &mut gt, now);
         let mut registered = BTreeMap::new();
-        run_policy(&mut gt, &w, &fence, &mut registered, now + 1, 2, value as u32);
+        run_policy(
+            &mut gt,
+            &w,
+            &fence,
+            &mut registered,
+            now + 1,
+            2,
+            value as u32,
+        );
         assert!(!context.busy() && !context.banned());
         assert_eq!(
             close(&file, &info, &user, xe::EXEC_QUEUE_DESTROY, queue),

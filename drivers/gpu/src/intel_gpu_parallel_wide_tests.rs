@@ -429,7 +429,8 @@ fn smoke_parallel_wide_last_lane_faults_and_cancel_retain_all_dma_until_reset() 
             let vm = create_vm(&file, &info, &user);
             let queue = create_width(&file, &info, &user, vm, 0, width);
             let handles = buffers(&file, &info, &user, vm);
-            let weak = handles.map(|h| Arc::downgrade(&file.gem.object(h).unwrap()));
+            let weak = handles
+                .map(|h| narf_lib::tcb_arena::TcbArc::downgrade(&file.gem.object(h).unwrap()));
             let addresses = alloc::vec![0x1234_0000_0000; usize::from(width)];
             exec_width(&user, queue, &addresses, &[], false);
             let (context, fence) = accept(&file, &info, &user, &mailbox, &mut gt, 500);
