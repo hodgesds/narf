@@ -101,7 +101,7 @@ impl Fixture {
             .lock()
             .iter()
             .filter(|o| !o.system())
-            .filter_map(|o| crate::amdgpu_gem::GemObject::pin_scanout(&o).ok())
+            .filter_map(|o| crate::amdgpu_gem::GemObject::pin_scanout(o).ok())
             .collect();
         gem::dispatch(0xc020_6440, req.as_mut_ptr() as usize, &self.gem)?;
         let handle = u32::from_le_bytes(req[..4].try_into().unwrap());

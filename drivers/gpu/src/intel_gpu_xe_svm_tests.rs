@@ -800,7 +800,7 @@ fn smoke_xe_usm_asids_fault_queue_and_ppgtt_invalidation() -> TestResult {
     let vm = || Vm::new(false, true, true).unwrap();
     let vms = [vm(), vm(), vm()];
     for vm in &vms {
-        crate::intel_gpu_xe_vm::Vm::assign_asid(&vm, &usm).unwrap();
+        crate::intel_gpu_xe_vm::Vm::assign_asid(vm, &usm).unwrap();
     }
     // xa_alloc_cyclic from next_asid 0 over XA_LIMIT(1, XE_MAX_ASID - 1).
     assert_eq!(vms.each_ref().map(|vm| vm.asid()), [1, 2, 3]);
