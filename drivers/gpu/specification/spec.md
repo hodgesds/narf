@@ -2157,8 +2157,8 @@ i915_gem_mmap_offset_ioctl, never checks pad or offset and walks its extensions
 against an empty table before the flags (EFAULT, else EINVAL). Handles are local
 to an open. Each object owns zeroed scattered frames; a mapping atomically
 acquires frames and an Arc retaining their owner. Close removes only the handle.
-Limits are 4096 handles / 256 MiB per open and at most min(512 MiB, half RAM)
-of live objects globally, including retained objects after handle close.
+An open has no limit of its own. At most min(512 MiB, half RAM) of live objects
+is there globally, including retained objects after handle close.
 Creation-copy failure publishes no handle and releases its pages/accounting.
 GEM_CREATE_EXT follows i915_gem_create_ext_ioctl: flags other than
 NEEDS_CPU_ACCESS are EINVAL before the chain; NEEDS_CPU_ACCESS is EINVAL after
