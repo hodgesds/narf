@@ -16,7 +16,7 @@ use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
 use super::addrs;
 use super::forward::{forward, Transit};
 use super::mib::{self, Ip6};
-use super::seg6;
+use super::{rpl, seg6};
 use crate::ipv6_stack::{self, Icmp6ErrorKind, L2Dst};
 use crate::pkt_ipv6::IPV6_HDR_LEN;
 use crate::xfrm::{self, input::SecPath};
@@ -110,7 +110,7 @@ pub(crate) enum Step {
 /// Why a header is refused: with what to tell the sender, if it is told.
 type Refused = Option<Icmp6ErrorKind>;
 
-fn is_group(addr: &[u8; 16]) -> bool {
+pub(super) fn is_group(addr: &[u8; 16]) -> bool {
     addr[0] == 0xff
 }
 
@@ -390,8 +390,10 @@ impl<'a> Chain<'a> {
             return Step::Done;
         }
         let kind = self.packet[self.at + 2];
-        if kind == ROUTING_SEGMENTS {
-            return seg6::receive(self, len);
+        match kind {
+            ROUTING_SEGMENTS => return seg6::receive(self, len),
+            rpl::TYPE => return rpl::receive(self, len),
+            _ => {}
         }
         let mut swapped = false;
         while self.packet[self.at + 3] != 0 {

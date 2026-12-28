@@ -65,7 +65,7 @@ fn route(next: u8, left: u8, segments: &[[u8; 16]], signed: bool) -> Vec<u8> {
 }
 
 /// An echo request to the last segment on its way to `to`, behind `header`.
-fn routed(to: [u8; 16], last: [u8; 16], header: &[u8]) -> Vec<u8> {
+pub(crate) fn routed(to: [u8; 16], last: [u8; 16], header: &[u8]) -> Vec<u8> {
     let from = global(0, 2);
     let mut body = header.to_vec();
     body.extend_from_slice(&echo(from, last)[40..]);

@@ -75,6 +75,8 @@ pub enum Key {
     AddrGenMode = 47,
     DisablePolicy = 48,
     NdiscTclass = 50,
+    /// The device takes the source routes of low-power networks, if all do.
+    RplSegEnabled = 51,
     RaDefrtrMetric = 52,
     NdiscEvictNocarrier = 56,
     AcceptUntrackedNa = 57,
@@ -174,6 +176,7 @@ const TABLE: &[(Key, &str, i32, (i32, i32))] = &[
     (Key::AddrGenMode, "addr_gen_mode", GEN_MODE_EUI64, (0, 3)),
     (Key::DisablePolicy, "disable_policy", 0, ANY),
     (Key::NdiscTclass, "ndisc_tclass", 0, (0, 255)),
+    (Key::RplSegEnabled, "rpl_seg_enabled", 0, ANY),
     (Key::NdiscEvictNocarrier, "ndisc_evict_nocarrier", 1, BOOL),
     (Key::AcceptUntrackedNa, "accept_untracked_na", 0, (0, 2)),
     (Key::ForceForwarding, "force_forwarding", 0, BOOL),

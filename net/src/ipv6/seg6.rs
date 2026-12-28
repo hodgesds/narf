@@ -46,8 +46,9 @@ const HMAC_LEN: usize = 32;
 pub(super) fn receive(chain: &mut Chain<'_>, len: usize) -> Step {
     const IPV6: u8 = 41;
     const IPV4: u8 = 4;
-    let (net_ns_id, iface, at) = (chain.net_ns_id, chain.iface, chain.at);
-    if least(net_ns_id, iface, Key::Seg6Enabled) == 0 || !is_signed_well(chain, len) {
+    let at = chain.at;
+    let taken = least(chain.net_ns_id, chain.iface, Key::Seg6Enabled) != 0;
+    if !taken || !is_signed_well(chain, len) {
         return Step::Done;
     }
     loop {
@@ -72,13 +73,19 @@ pub(super) fn receive(chain: &mut Chain<'_>, len: usize) -> Step {
         chain.pass_route(len);
         return Step::Next;
     }
-    // The last segment takes the packet out, which then comes in on the same device.
-    let inner = chain.packet.get(at + len..).unwrap_or_default().to_vec();
-    if let Some(dev) = iface::lookup_in(net_ns_id, iface).filter(|_| !inner.is_empty()) {
+    take_out(chain, len)
+}
+
+/// The end of a route takes the packet out that is behind its header of `len` bytes, which
+/// then comes in on the same device.
+pub(super) fn take_out(chain: &Chain<'_>, len: usize) -> Step {
+    let inner = chain.packet.get(chain.at + len..).unwrap_or_default();
+    let dev = iface::lookup_in(chain.net_ns_id, chain.iface);
+    if let Some(dev) = dev.filter(|_| !inner.is_empty()) {
         let entry = softnet::Entry::Decapsulated {
             csum_unnecessary: false,
         };
-        softnet::netif_rx(&dev, inner, entry);
+        softnet::netif_rx(&dev, inner.to_vec(), entry);
     }
     Step::Done
 }
