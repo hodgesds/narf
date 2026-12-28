@@ -38,10 +38,12 @@ impl Platform for Fake {
     }
 }
 fn table(revision: u64, fields: &[u64]) -> Value {
-    Value::Package(vec![
+    Value::Package(narf_aml::shared_vec_of([
         Value::Integer(revision),
-        Value::Package(fields.iter().map(|v| Value::Integer(*v)).collect()),
-    ])
+        Value::Package(narf_aml::shared_vec_of(
+            fields.iter().map(|v| Value::Integer(*v)),
+        )),
+    ]))
 }
 fn mld() -> Profile {
     Profile {
@@ -118,8 +120,11 @@ fn dsm_cache_and_lari() -> Result<(), &'static str> {
     let query: u32 = (1 << 1) | (1 << 5) | (1 << 6) | (1 << 12);
     let mut fake = Fake {
         dsm: vec![
-            (0, Value::Buffer(query.to_le_bytes().to_vec())),
-            (1, Value::Buffer(vec![2, 0xee])),
+            (
+                0,
+                Value::Buffer(narf_aml::shared_bytes(&query.to_le_bytes())),
+            ),
+            (1, Value::Buffer(narf_aml::shared_vec_of([2, 0xee]))),
             (5, Value::Integer(99)),
             (6, Value::Integer(0x1f)),
             (12, Value::Integer(3)),
