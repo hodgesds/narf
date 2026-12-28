@@ -28,6 +28,12 @@ pub(crate) fn install() {
             append: None,
         },
         NetSysctl {
+            path: "net/ipv4/ip_default_ttl",
+            read: ip_sysctl::show_default_ttl,
+            write: |ns, s| ip_sysctl::store_default_ttl(ns, s).map_err(sysctl_errno),
+            append: None,
+        },
+        NetSysctl {
             path: "net/ipv4/ip_no_pmtu_disc",
             read: |ns| ip_sysctl::show(ns, Key::NoPmtuDisc),
             write: |ns, s| ip_sysctl::store(ns, Key::NoPmtuDisc, s).map_err(sysctl_errno),

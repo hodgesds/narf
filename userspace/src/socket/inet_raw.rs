@@ -38,7 +38,7 @@ impl SocketFile {
         let ttl = if multicast {
             o.ip_multicast_ttl as u8
         } else {
-            o.ttl()
+            o.ttl(self.net_ns_id())
         };
         EchoSendOpts {
             src: (src != 0).then(|| src.to_be_bytes()),
@@ -81,7 +81,7 @@ impl SocketFile {
         let options = {
             let o = self.options.lock();
             raw::SendOptions {
-                ttl: route.ttl.unwrap_or_else(|| o.ttl()),
+                ttl: route.ttl.unwrap_or_else(|| o.ttl(self.net_ns_id())),
                 tos: route.route_by.tos,
                 route,
                 hdrincl,

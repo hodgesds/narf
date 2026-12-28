@@ -539,7 +539,7 @@ fn link_failure(net_ns_id: u64, packet: &[u8]) {
     icmp.extend_from_slice(quoted);
     let this_host = [quoted[12], quoted[13], quoted[14], quoted[15]];
     // Through `lo`, with the precedence of an error (`IPTOS_PREC_INTERNETCONTROL`).
-    let ttl = narf_lib::sysctl::ipv4::ip_default_ttl();
+    let ttl = crate::ip_sysctl::default_ttl(net_ns_id);
     let rx = crate::icmp_err::ErrorRx::now(this_host, 1, ttl, quoted[1] & 0x1e | 0xc0);
     let error = (DEST_UNREACH, HOST_UNREACH);
     crate::icmp_sock::deliver_error_rx(net_ns_id, this_host, error, &icmp, rx);
@@ -873,9 +873,10 @@ fn udp_send_inner(
     if ip_tos != 0 {
         frame[ETH_HDR_LEN + 1] = ip_tos;
     }
-    if ip_ttl != 0 {
-        frame[ETH_HDR_LEN + 8] = ip_ttl;
-    }
+    frame[ETH_HDR_LEN + 8] = match ip_ttl {
+        0 => crate::ip_sysctl::default_ttl(net_ns_id),
+        ttl => ttl,
+    };
     // `__ip_make_skb`: the DF bit from IP_MTU_DISCOVER and the datagram's
     // size, then `ip_select_ident`.
     crate::ip_output::make_header(

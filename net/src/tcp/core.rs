@@ -4116,7 +4116,7 @@ fn loopback_segment_passes(
         // `loopback_ends` leaves none of these.
         _ => return false,
     };
-    fields.write(&mut frame[ETH_HDR_LEN..]);
+    fields.write(net_ns_id, &mut frame[ETH_HDR_LEN..]);
     crate::netfilter::loopback_passes(net_ns_id, &frame[ETH_HDR_LEN..])
 }
 
@@ -7646,7 +7646,7 @@ fn send_stateless_rst6(
         false,
         0,
     );
-    ip_fields::stamp_answer(way.tos & !3, &mut frame[ETH_HDR_LEN..]);
+    ip_fields::stamp_answer(net_ns_id, way.tos & !3, &mut frame[ETH_HDR_LEN..]);
     if !crate::netfilter::ipv6_passes(
         net_ns_id,
         &crate::netfilter::HOOKS_OUT,
@@ -7729,7 +7729,7 @@ fn send_stateless_rst(way: &Way, src: [u8; 4], dst: [u8; 4], hdr: &TcpHeader, pa
         false,
         0,
     );
-    ip_fields::stamp_answer(tos, &mut frame[ETH_HDR_LEN..]);
+    ip_fields::stamp_answer(way.net_ns_id, tos, &mut frame[ETH_HDR_LEN..]);
     if crate::tcp_stack::nf_tx_filter_in(
         way.net_ns_id,
         &iface.name,

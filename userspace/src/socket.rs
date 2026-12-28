@@ -1843,10 +1843,11 @@ impl SockOptions {
         }
     }
 
-    /// `ip_select_ttl`: the TTL of a packet over IPv4 to one host.
-    fn ttl(&self) -> u8 {
+    /// `ip_select_ttl`: the TTL of a packet over IPv4 to one host, of a socket of
+    /// namespace `net_ns_id`.
+    fn ttl(&self, net_ns_id: u64) -> u8 {
         self.ip_ttl
-            .unwrap_or_else(narf_lib::sysctl::ipv4::ip_default_ttl)
+            .unwrap_or_else(|| narf_net::ip_sysctl::default_ttl(net_ns_id))
     }
 
     /// What a TCP connection or listener with these puts into IP headers.
@@ -11217,7 +11218,7 @@ impl SocketFile {
                 buf[..n].copy_from_slice(&bytes[..n]);
                 SocketOpResult::OptValue { n }
             }
-            (IPPROTO_IP, IP_TTL) => write_ip(buf, u32::from(opts.ttl())),
+            (IPPROTO_IP, IP_TTL) => write_ip(buf, u32::from(opts.ttl(self.net_ns_id()))),
             (IPPROTO_IP, IP_TOS) => write_ip(buf, opts.ip_tos),
             // `do_ip_getsockopt` IP_MTU: no cached route (unconnected) →
             // ENOTCONN.

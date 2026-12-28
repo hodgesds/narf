@@ -3647,6 +3647,10 @@ header has left, over IPv6 by the hop limit of the error. A request and TIME-WAI
 for nothing. A connection within the host has no segments: there the TTL counts at
 the connect, which ends with `ETIMEDOUT`.
 
+Where no socket says a TTL it is `net.ipv4.ip_default_ttl` (1 to 255), for every packet
+over IPv4 that a namespace sends: each has its own, a new one 64
+(`ip_sysctl::default_ttl`). `/proc/net/snmp` shows it as `DefaultTTL`.
+
 #### Path MTUs of IPv4 (`ip_pmtu`)
 
 "Fragmentation needed" about a packet that a socket of the namespace sent sets the MTU

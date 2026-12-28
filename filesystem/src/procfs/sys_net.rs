@@ -49,7 +49,6 @@
 //! | `{ipv4,ipv6}/fib_multipath_hash_{policy,fields}` | `net::multipath`     |
 //! | `fib_multipath_use_neigh`      | `net::route`, routes with several next hops |
 //! | `fib_multipath_hash_seed`      | `net::multipath`, both address families |
-//! | `ip_default_ttl`               | `net::pkt::write_ipv4_header`          |
 //! | `icmp_echo_ignore_all`         | `net::icmp_sock::handle_echo_request`  |
 //! | `icmp_echo_ignore_broadcasts`  | ditto                                  |
 //! | `tcp_window_scaling`           | `net::tcp::options` (SYN + negotiate)  |
@@ -96,7 +95,7 @@
 //! `net.ipv4.{ip_local_port_range, ip_local_reserved_ports,
 //! ip_unprivileged_port_start}` differ between network namespaces, which this
 //! crate cannot tell apart: `narf-userspace`'s `local_port_files` registers them, and
-//! its `ip_sysctl_files` `net.ipv6.bindv6only`.
+//! its `ip_sysctl_files` `net.ipv6.bindv6only` and `net.ipv4.ip_default_ttl`.
 //!
 //! ## Write validation
 //!
@@ -164,8 +163,6 @@ static BPF_JIT_KALLSYMS: AtomicU32 = AtomicU32::new(0);
 /// Consulted by the IPv4 forwarding path in `narf-net`, so it lives in
 /// `narf_lib::sysctl` for the same reason the ICMP knobs below do.
 pub use narf_lib::sysctl::ipv4::IP_FORWARD;
-// Stamped on locally-originated packets by `narf-net`.
-pub use narf_lib::sysctl::ipv4::IP_DEFAULT_TTL;
 static TCP_KEEPALIVE_TIME: AtomicU32 = AtomicU32::new(7200);
 static TCP_KEEPALIVE_INTVL: AtomicU32 = AtomicU32::new(75);
 static TCP_KEEPALIVE_PROBES: AtomicU32 = AtomicU32::new(9);
@@ -851,15 +848,6 @@ pub fn register_all() {
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
-        path: "net/ipv4/ip_default_ttl",
-        read: || read_atomic(&IP_DEFAULT_TTL),
-        // `ip_ttl_min` = 1, `ip_ttl_max` = 255 in sysctl_net_ipv4.c: a TTL of
-        // 0 would put packets on the wire that die at the first hop, so Linux
-        // refuses it rather than accepting and clamping.
-        write: Some(|s| write_u8_minmax(&IP_DEFAULT_TTL, s, 1, 255)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
         path: "net/ipv4/tcp_congestion_control",
         read: || {
             let mut s = read_cstring_16(&TCP_CONG_ALG);
@@ -1441,31 +1429,6 @@ fn smoke_ipv4_ip_forward_0_1() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/procfs/sys_net", smoke_ipv4_ip_forward_0_1);
-
-fn smoke_ipv4_ip_default_ttl_write_32() -> TestResult {
-    register_all();
-    IP_DEFAULT_TTL.store(64, Ordering::Relaxed);
-    let snap = lookup_registry(&["sys", "net", "ipv4", "ip_default_ttl"]);
-    let ok = match snap {
-        Some(ProcNodeSnapshot::File(f)) => {
-            let _ = f.write(b"32\n");
-            let v = f.read();
-            let s = core::str::from_utf8(&v).unwrap_or("").trim();
-            s == "32"
-        }
-        _ => return TestResult::Fail("ip_default_ttl not found"),
-    };
-    IP_DEFAULT_TTL.store(64, Ordering::Relaxed);
-    if ok {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("ip_default_ttl write failed")
-    }
-}
-kernel_test_in!(
-    "filesystem/procfs/sys_net",
-    smoke_ipv4_ip_default_ttl_write_32
-);
 
 fn smoke_tcp_available_congestion_control_has_cubic_reno() -> TestResult {
     register_all();
@@ -2093,13 +2056,6 @@ fn smoke_sysctl_write_ranges_match_linux() -> TestResult {
         }
     };
 
-    // ip_default_ttl: proc_dou8vec_minmax, ip_ttl_min=1, ip_ttl_max=255.
-    let ttl = ["sys", "net", "ipv4", "ip_default_ttl"];
-    let ttl_zero = write(&ttl, b"0\n");
-    let ttl_big = write(&ttl, b"256\n");
-    let ttl_ok = write(&ttl, b"255\n");
-    let _ = write(&ttl, b"64\n");
-
     // tcp_timestamps: proc_dou8vec_minmax with no extras → 0..=255.
     let ts = ["sys", "net", "ipv4", "tcp_timestamps"];
     let ts_two = write(&ts, b"2\n");
@@ -2113,17 +2069,8 @@ fn smoke_sysctl_write_ranges_match_linux() -> TestResult {
     let _ = write(&ig, b"0\n");
 
     // Malformed input is EINVAL everywhere.
-    let junk = write(&ttl, b"banana\n");
+    let junk = write(&ig, b"banana\n");
 
-    if ttl_zero != Some(false) {
-        return TestResult::Fail("ip_default_ttl accepted 0; Linux bounds it at 1");
-    }
-    if ttl_big != Some(false) {
-        return TestResult::Fail("ip_default_ttl accepted 256");
-    }
-    if ttl_ok != Some(true) {
-        return TestResult::Fail("ip_default_ttl rejected 255");
-    }
     if ts_two != Some(true) {
         return TestResult::Fail("tcp_timestamps rejected 2, which Linux accepts");
     }

@@ -604,9 +604,8 @@ pub fn icmp_echo_send_tstamped(
         target,
     );
     frame[ETH_HDR_LEN + 1] = opts.route_by.tos;
-    if let Some(ttl) = opts.ttl {
-        frame[ETH_HDR_LEN + 8] = ttl;
-    }
+    let ttl = opts.ttl;
+    frame[ETH_HDR_LEN + 8] = ttl.unwrap_or_else(|| crate::ip_sysctl::default_ttl(sock.net_ns_id));
     // `__ip_make_skb`: DF from IP_MTU_DISCOVER, then `ip_select_ident`.
     crate::ip_output::make_header(
         sock.net_ns_id,
@@ -989,6 +988,7 @@ fn handle_echo_request(
         src_ip,
     );
     frame[ETH_HDR_LEN + 1] = tos;
+    frame[ETH_HDR_LEN + 8] = crate::ip_sysctl::default_ttl(net_ns_id);
     // `icmp_reply` sends through the per-CPU ICMP control socket, which
     // `icmp_sk_init` sets to IP_PMTUDISC_DONT: no DF, an ID from
     // `__ip_select_ident`, and fragmented when the echoed payload exceeds

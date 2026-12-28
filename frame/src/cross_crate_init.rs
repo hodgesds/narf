@@ -938,7 +938,7 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
         ip_frag_fails: frag.fails,
         ip_frag_creates: frag.creates,
         ip_forwarding: 2, // 1=router, 2=host (NARF: host today)
-        ip_default_ttl: 64,
+        ip_default_ttl: u64::from(narf_net::ip_sysctl::default_ttl(net_ns_id)),
         tcp_rto_algorithm: 1, // 1=other, 2=constant, 3=mil-std-1778, 4=van-jacobson
         tcp_rto_min: 200,
         tcp_rto_max: 120_000,

@@ -319,3 +319,107 @@ fn smoke_abi_tcp_min_ttl() -> TestResult {
     with_nic(min_ttl)
 }
 kernel_test_in!("syscall_abi/tcp-header", smoke_abi_tcp_min_ttl);
+
+const DEFAULT_TTL: &[u8] = b"/proc/sys/net/ipv4/ip_default_ttl\0";
+
+/// What a write to `net.ipv4.ip_default_ttl` returns.
+fn write_default_ttl(value: &str) -> Result<i64, &'static str> {
+    let fd = call_open(DEFAULT_TTL.as_ptr() as u64, 1)
+        .filter(|fd| *fd >= 0)
+        .ok_or("cannot open ip_default_ttl")? as u64;
+    let args = a2(fd, value.as_ptr() as u64, value.len() as u64);
+    let written = call(Syscall::Write.raw(), args);
+    sockopt_close(&[fd]);
+    written.ok_or("the write to ip_default_ttl did not return")
+}
+
+fn default_ttl_shown() -> Result<Vec<u8>, &'static str> {
+    let mut text = [0u8; 8];
+    let len = crate::abi_proc2_tests::read_proc_file(DEFAULT_TTL, &mut text)?;
+    Ok(text[..len].to_vec())
+}
+
+/// `ip4_dst_hoplimit`: `net.ipv4.ip_default_ttl`, 1 to 255, is the TTL of what a socket
+/// without IP_TTL sends and of a reset that no socket sends.
+fn default_ttl() -> Result<(), &'static str> {
+    const PORT: u16 = 46_258;
+    for wrong in ["0", "256", "-1", "x"] {
+        if write_default_ttl(wrong)? != EINVAL {
+            return Err("ip_default_ttl took what is no TTL");
+        }
+    }
+    if write_default_ttl("99")? != 2 || default_ttl_shown()? != b"99\n" {
+        return Err("ip_default_ttl does not show what was written");
+    }
+    let fd = bound(At::Inet(NIC_ADDR), SOCK_DGRAM, PORT)?;
+    if get_ip(fd, so::IP_TTL)? != 99 {
+        return Err("IP_TTL is not ip_default_ttl");
+    }
+    TX.lock().clear();
+    if send_to(fd, b"data", &sockaddr(At::Inet(PEER), 53), &[]) != Some(4) {
+        return Err("sendmsg failed");
+    }
+    let sent: Vec<u8> = TX.lock().iter().map(|frame| frame[22]).collect();
+    if sent != [99] {
+        return Err("a datagram does not have ip_default_ttl");
+    }
+    let _ = left()?;
+    arrive((705, PORT), 100, 7, ACK, &[], (0, 64));
+    let reset = one_left()?;
+    if (reset.flags & RST, reset.ttl) != (RST, 99) {
+        return Err("a reset for nobody does not have ip_default_ttl");
+    }
+    sockopt_close(&[fd]);
+    Ok(())
+}
+fn smoke_abi_tcp_default_ttl() -> TestResult {
+    with_nic(|| {
+        let result = default_ttl();
+        match write_default_ttl("64")? {
+            2 => result,
+            _ => Err("ip_default_ttl refused 64"),
+        }
+    })
+}
+kernel_test_in!("syscall_abi/tcp-header", smoke_abi_tcp_default_ttl);
+
+/// `net->ipv4.sysctl_ip_default_ttl`: each network namespace has its own, and a new one
+/// starts with 64.
+#[cfg(feature = "container")]
+fn smoke_abi_tcp_default_ttl_is_per_namespace() -> TestResult {
+    use narf_net::ip_sysctl::{default_ttl, store_default_ttl};
+    with_setup(|| {
+        const CLONE_NEWNET: u64 = 0x4000_0000;
+        write_default_ttl("77")?;
+        let entered = call(Syscall::Unshare.raw(), a0(CLONE_NEWNET));
+        let result = (|| {
+            if entered != Some(0) {
+                return Err("unshare(CLONE_NEWNET) failed");
+            }
+            let begins = |ttl: i32| -> Result<bool, &'static str> {
+                let fd = sockopt_socket(AF_INET, SOCK_DGRAM)?;
+                let got = get_ip(fd, so::IP_TTL)?;
+                sockopt_close(&[fd]);
+                Ok(got == ttl)
+            };
+            if default_ttl_shown()? != b"64\n" || !begins(64)? {
+                return Err("a new namespace does not start with an ip_default_ttl of 64");
+            }
+            write_default_ttl("33")?;
+            if default_ttl(0) != 77 {
+                return Err("the write reached the initial namespace");
+            }
+            if default_ttl_shown()? != b"33\n" || !begins(33)? {
+                return Err("the namespace's own value does not count");
+            }
+            Ok(())
+        })();
+        let _ = store_default_ttl(0, "64");
+        result
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "syscall_abi/tcp-header",
+    smoke_abi_tcp_default_ttl_is_per_namespace
+);

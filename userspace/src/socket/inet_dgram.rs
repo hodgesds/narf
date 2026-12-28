@@ -1005,7 +1005,7 @@ impl SocketFile {
                     unicast_oif(&o)
                 },
                 o.broadcast,
-                u32::from(ipc.ttl.unwrap_or_else(|| o.ttl())),
+                u32::from(ipc.ttl.unwrap_or_else(|| o.ttl(self.net_ns_id()))),
                 ipc.tos.map_or(o.ip_tos, u32::from),
                 o.ext.ip_pmtudisc,
                 o.ext.no_check,

@@ -89,11 +89,18 @@ impl IpFields {
         }
     }
 
-    /// Write them into the IP header of `packet`, one of a handshake.
-    pub(super) fn write(&self, packet: &mut [u8]) {
+    /// The TTL of a packet of namespace `net_ns_id` with these.
+    fn ttl_in(&self, net_ns_id: u64) -> u8 {
+        self.ttl
+            .unwrap_or_else(|| ip_sysctl::default_ttl(net_ns_id))
+    }
+
+    /// Write them into the IP header of `packet`, one of a handshake in namespace
+    /// `net_ns_id`.
+    pub(super) fn write(&self, net_ns_id: u64, packet: &mut [u8]) {
         match packet.first().map(|byte| byte >> 4) {
             Some(6) => write6(packet, (self.tclass, self.flow_label), self.hop_limit),
-            _ => write4(packet, self.tos, self.ttl, true, 0),
+            _ => write4(packet, self.tos, self.ttl_in(net_ns_id), true, 0),
         }
     }
 
@@ -106,8 +113,7 @@ impl IpFields {
         let takes = if v6 {
             sender.hop_limit.unwrap_or(HOP_LIMIT) >= self.min_hop_limit
         } else {
-            let ttl = sender.ttl;
-            ttl.unwrap_or_else(narf_lib::sysctl::ipv4::ip_default_ttl) >= self.min_ttl
+            sender.ttl_in(net_ns_id) >= self.min_ttl
         };
         if !takes {
             mib::add(net_ns_id, Mib::MinTtlDrop, 1);
@@ -225,7 +231,7 @@ pub(super) fn stamp(t: &Tcb, flags: u8, answers: bool, frame: &mut [u8]) {
             // `tw_flowlabel`; that of a request is 0.
             write6(packet, (tos, t.ip.flow_label), None);
         } else {
-            stamp_answer(tos, packet);
+            stamp_answer(t.net_ns_id, tos, packet);
         }
         return;
     }
@@ -239,7 +245,7 @@ pub(super) fn stamp(t: &Tcb, flags: u8, answers: bool, frame: &mut [u8]) {
     let whole = synack || super::pmtu::dont_fragment(t);
     // `ip_select_ident_segs`.
     let id = if synack { 0 } else { take_ident(t, packet) };
-    write4(packet, own, t.ip.ttl, whole, id);
+    write4(packet, own, t.ip.ttl_in(t.net_ns_id), whole, id);
 }
 
 /// The identification of the segment `packet`, or of the first of those that the
@@ -254,17 +260,18 @@ fn take_ident(t: &Tcb, packet: &[u8]) -> u16 {
     t.ip_id.fetch_add(segments as u16, Ordering::Relaxed)
 }
 
-/// The header of an answer that no socket sends, `packet` being of either
-/// version: it has the type of service `tos`, and the rest as the builders left it.
-pub(super) fn stamp_answer(tos: u8, packet: &mut [u8]) {
+/// The header of an answer that no socket of namespace `net_ns_id` sends, `packet`
+/// being of either version: it has the type of service `tos`, and over IPv6 the rest as
+/// the builders left it.
+pub(super) fn stamp_answer(net_ns_id: u64, tos: u8, packet: &mut [u8]) {
     match packet.first().map(|byte| byte >> 4) {
-        Some(4) => write4(packet, tos, None, true, 0),
+        Some(4) => write4(packet, tos, ip_sysctl::default_ttl(net_ns_id), true, 0),
         Some(6) => write6(packet, (tos, 0), None),
         _ => {}
     }
 }
 
-fn write4(packet: &mut [u8], tos: u8, ttl: Option<u8>, whole: bool, id: u16) {
+fn write4(packet: &mut [u8], tos: u8, ttl: u8, whole: bool, id: u16) {
     const IP_DF: u16 = 0x4000;
     let Some(header) = packet.get_mut(..IPV4_HDR_LEN) else {
         return;
@@ -273,9 +280,7 @@ fn write4(packet: &mut [u8], tos: u8, ttl: Option<u8>, whole: bool, id: u16) {
     header[4..6].copy_from_slice(&id.to_be_bytes());
     let frag_off = if whole { IP_DF } else { 0 };
     header[6..8].copy_from_slice(&frag_off.to_be_bytes());
-    if let Some(ttl) = ttl {
-        header[8] = ttl;
-    }
+    header[8] = ttl;
     set_ipv4_checksum(header);
 }
 
