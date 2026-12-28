@@ -5409,6 +5409,8 @@ References (public-only, all IETF documents):
   and `IPV6_RECVFRAGSIZE`, or as the `IPV6_2292*` messages, to a socket that asked for
   them (`ip6_datagram_recv_specific_ctl`). What stays within the host has those that its
   sender gave.
+  Of an IPv4 packet it is the size of the longest fragment, which `IP_RECVFRAGSIZE`
+  shows (`ip_cmsg_recv_fragsize`).
 - A Fragment header may be behind hop-by-hop options, destination options and a routing
   header. The whole packet has those of the first fragment (`ip6_frag_reasm`), and what
   was cut may begin with destination options.

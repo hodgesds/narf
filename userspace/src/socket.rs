@@ -2305,6 +2305,8 @@ pub(crate) struct Inet4RxInfo {
     pub hwtstamp_ns: Option<u64>,
     /// `skb->len - skb_mac_offset(skb)` for `SCM_TIMESTAMPING_PKTINFO`.
     pub pkt_len: u32,
+    /// `IPCB(skb)->frag_max_size`: the length of the longest fragment, 0 for none.
+    pub frag_max: u32,
 }
 
 /// `ktime_get_real()` for a datagram being queued to a socket: what Linux's
@@ -2323,6 +2325,7 @@ pub(crate) struct Inet4CmsgOptions {
     pub recvttl: bool,
     pub recvtos: bool,
     pub origdstaddr: bool,
+    pub fragsize: bool,
 }
 
 /// Which IPv6 receive control messages a socket asked for (`np->rxopt`).
@@ -4228,6 +4231,7 @@ impl SocketFile {
             recvttl: o.ip_recvttl,
             recvtos: o.ext.ip_recvtos,
             origdstaddr: o.ext.ip_origdstaddr,
+            fragsize: o.ext.ip_recvfragsize,
         }
     }
 

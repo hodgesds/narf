@@ -56,8 +56,8 @@ pub struct RxHeaders {
     flowinfo: u32,
     /// The extension headers, and the protocol of the first one.
     chain: Option<(u8, Arc<[u8]>)>,
-    /// `IP6CB(skb)->frag_max_size`: the longest fragment that it came in, 0 for a packet
-    /// that was whole.
+    /// `IP6CB(skb)->frag_max_size`, and that of `IPCB(skb)`: the length of the longest
+    /// fragment that it came in, 0 for a packet that was whole.
     pub frag_max: u32,
 }
 
@@ -80,6 +80,16 @@ impl RxHeaders {
                 .filter(|chain| !chain.is_empty())
                 .map(|chain| (first, Arc::from(chain))),
             frag_max,
+        }
+    }
+
+    /// Those of an IPv4 packet whose longest fragment had the length `frag_max`, 0 for one
+    /// that was whole.
+    #[must_use]
+    pub fn of_ipv4(frag_max: u32) -> Self {
+        Self {
+            frag_max,
+            ..Self::NONE
         }
     }
 

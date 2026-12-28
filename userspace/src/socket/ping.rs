@@ -631,6 +631,7 @@ impl SocketFile {
                     tstamp_ns: stamp(rx.tstamp_ns),
                     hwtstamp_ns: rx.hwtstamp_ns,
                     pkt_len: (ETH_HDR_LEN + 20 + full_len) as u32,
+                    frag_max: reply.headers.frag_max,
                 }));
                 make_sockaddr_in(u32::from_be_bytes(src), 0)
             }

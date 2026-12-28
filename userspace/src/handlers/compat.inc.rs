@@ -20503,9 +20503,9 @@ fn put_cmsgs(msg_ptr: u64, records: &[(i32, i32, alloc::vec::Vec<u8>)]) -> bool 
 /// (net/ipv4/ip_sockglue.c), in its order: IP_PKTINFO (struct in_pktinfo),
 /// IP_TTL (int), IP_TOS (one byte), IP_ORIGDSTADDR (sockaddr_in). Linux
 /// writes IP_RECVOPTS/IP_RETOPTS only for a packet with IP options, PASSSEC
-/// only with an LSM peer label, IP_CHECKSUM only for CHECKSUM_COMPLETE and
-/// IP_RECVFRAGSIZE only for a reassembled packet; none of those arise here,
-/// so — as on Linux for such a packet — they produce nothing.
+/// only with an LSM peer label and IP_CHECKSUM only for CHECKSUM_COMPLETE;
+/// none of those arise here, so — as on Linux for such a packet — they
+/// produce nothing. IP_RECVFRAGSIZE (int) is last, for a reassembled packet.
 fn install_ipv4_ancillary(
     msg_ptr: u64,
     sock: &crate::socket::SocketFile,
@@ -20529,7 +20529,7 @@ fn install_ipv4_ancillary(
 }
 
 /// `ip_cmsg_recv_offset`'s records for `rx` the socket asked for, in its
-/// order: IP_PKTINFO, IP_TTL, IP_TOS, IP_ORIGDSTADDR.
+/// order: IP_PKTINFO, IP_TTL, IP_TOS, IP_ORIGDSTADDR, IP_RECVFRAGSIZE.
 fn push_ip_cmsgs(
     records: &mut alloc::vec::Vec<(i32, i32, alloc::vec::Vec<u8>)>,
     rx: &crate::socket::Inet4RxInfo,
@@ -20540,6 +20540,7 @@ fn push_ip_cmsgs(
     const IP_TTL: i32 = 2;
     const IP_PKTINFO: i32 = 8;
     const IP_ORIGDSTADDR: i32 = 20;
+    const IP_RECVFRAGSIZE: i32 = 25;
     {
         if opts.pktinfo {
             let mut info = alloc::vec::Vec::with_capacity(12);
@@ -20560,6 +20561,10 @@ fn push_ip_cmsgs(
             sin[2..4].copy_from_slice(&rx.dport.to_be_bytes());
             sin[4..8].copy_from_slice(&rx.dst.to_be_bytes());
             records.push((SOL_IP, IP_ORIGDSTADDR, sin));
+        }
+        if opts.fragsize && rx.frag_max != 0 {
+            let size = (rx.frag_max as i32).to_ne_bytes().to_vec();
+            records.push((SOL_IP, IP_RECVFRAGSIZE, size));
         }
     }
 }

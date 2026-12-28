@@ -21,6 +21,8 @@ const FLOWINFO: i32 = 11;
 const HOPOPTS: i32 = 54;
 const DSTOPTS: i32 = 59;
 const FRAGSIZE: i32 = 77;
+/// `IP_RECVFRAGSIZE`.
+const FRAGSIZE4: i32 = 25;
 const RECVHOPOPTS: u64 = 53;
 const RECVRTHDR: u64 = 56;
 const RECVDSTOPTS: u64 = 58;
@@ -201,6 +203,49 @@ fn smoke_abi_receive_headers_of_fragments() -> TestResult {
 kernel_test_in!(
     "syscall_abi/receive-headers",
     smoke_abi_receive_headers_of_fragments
+);
+
+fn of_ipv4_fragments() -> Result<(), &'static str> {
+    const PORT: u16 = 46_344;
+    let four = bound(At::Inet(NIC_ADDR), SOCK_DGRAM, PORT)?;
+    let six = bound(At::Inet6(mapped(NIC_ADDR)), SOCK_DGRAM, PORT + 1)?;
+    for (fd, port) in [(four, PORT), (six, PORT + 1)] {
+        if sockopt_set_int(fd, so::IPPROTO_IP, so::IP_RECVFRAGSIZE, 1)? != 0 {
+            return Err("IP_RECVFRAGSIZE was refused");
+        }
+        TX.lock().clear();
+        let to = sockaddr(At::Inet(PEER), port);
+        let sent = send_to(four, &[b'l'; 2000], &to, &[]);
+        let fragments = core::mem::take(&mut *TX.lock());
+        if sent != Some(2000) || fragments.len() != 2 {
+            return Err("a long datagram did not leave in two fragments");
+        }
+        let longest = fragments.iter().map(|f| f.len() - 14).max().unwrap_or(0) as i32;
+        for mut frame in fragments {
+            // It comes back from there: the checksums stay right.
+            let (destination, source) = frame[..12].split_at_mut(6);
+            destination.swap_with_slice(source);
+            let (source, destination) = frame[26..34].split_at_mut(4);
+            source.swap_with_slice(destination);
+            narf_net::tcp_stack::rx_handler(NIC, &mut frame);
+        }
+        let got = receive(fd)?.ok_or("the fragments made no datagram")?;
+        let wanted = [(0, FRAGSIZE4, longest.to_ne_bytes().to_vec())];
+        if got.data != [b'l'; 16] || got.control != wanted {
+            return Err("IP_RECVFRAGSIZE is not the size of the longest fragment");
+        }
+    }
+    sockopt_close(&[four, six]);
+    Ok(())
+}
+/// `ip_cmsg_recv_fragsize`: the size of the longest fragment of an IPv4 datagram, also to
+/// an AF_INET6 socket.
+fn smoke_abi_receive_headers_of_ipv4_fragments() -> TestResult {
+    with_nic(of_ipv4_fragments)
+}
+kernel_test_in!(
+    "syscall_abi/receive-headers",
+    smoke_abi_receive_headers_of_ipv4_fragments
 );
 
 /// A datagram within the host has the headers that its sender gave it.

@@ -105,7 +105,7 @@ pub struct EchoReply {
     /// The ICMP message as it came.
     pub message: Vec<u8>,
     pub ip: ReplyIp,
-    /// What else control messages show of an IPv6 packet.
+    /// What else control messages show of the packet.
     pub headers: crate::rx_headers::RxHeaders,
 }
 
@@ -1106,7 +1106,7 @@ fn handle_echo_reply(net_ns_id: u64, src_ip: [u8; 4], icmp_body: &[u8], meta: Ec
         sock.queue(EchoReply {
             message: icmp_body.to_vec(),
             ip: ReplyIp::V4(src_ip, rx),
-            headers: Default::default(),
+            headers: crate::rx_headers::current(),
         });
     }
 }

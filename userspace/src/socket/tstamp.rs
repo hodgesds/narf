@@ -543,6 +543,7 @@ fn inet4_rx_of(skb: &TstampSkb) -> Option<([u8; 4], super::Inet4RxInfo)> {
         tstamp_ns: 0,
         hwtstamp_ns: None,
         pkt_len: 0,
+        frag_max: 0,
     };
     Some(([iph[12], iph[13], iph[14], iph[15]], rx))
 }

@@ -225,6 +225,7 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, byt
                 tstamp_ns: rx_tstamp_now_ns(),
                 hwtstamp_ns: narf_net::sock_tstamp::current_rx_hwtstamp(),
                 pkt_len: (narf_net::pkt::ETH_HDR_LEN + bytes.len()) as u32,
+                frag_max: narf_net::rx_headers::current().frag_max,
             }),
         });
         *rx_bytes += kept.len() + narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD;

@@ -515,6 +515,7 @@ pub(super) fn deliver_wire(
         hwtstamp_ns: narf_net::sock_tstamp::current_rx_hwtstamp(),
         // Ethernet + IPv4 + UDP headers and the payload.
         pkt_len: (14 + 20 + 8 + payload.len()) as u32,
+        frag_max: narf_net::rx_headers::current().frag_max,
     };
     let peer = (saddr, sport);
     let packet = Arrival {
@@ -1129,6 +1130,7 @@ impl SocketFile {
                 tstamp_ns: super::rx_tstamp_now_ns(),
                 hwtstamp_ns: None,
                 pkt_len: 0,
+                frag_max: 0,
             };
             // A broadcast route's output (`ip_mc_output`,
             // `net/ipv4/ip_output.c:413`) loops a clone back to this host,
@@ -1259,6 +1261,7 @@ impl SocketFile {
                     tstamp_ns: super::rx_tstamp_now_ns(),
                     hwtstamp_ns: None,
                     pkt_len: 0,
+                    frag_max: 0,
                 };
                 enqueue_local(&d, looped.from, rx, buf, gso);
             }
@@ -1460,6 +1463,7 @@ impl SocketFile {
             tstamp_ns: super::rx_tstamp_now_ns(),
             hwtstamp_ns: None,
             pkt_len: 0,
+            frag_max: 0,
         };
         let joined = super::sockopt::host_joined_v4(ns, egress, dest.0);
         // What goes out of `lo`, or has a TTL of 0, meets the hooks also when
