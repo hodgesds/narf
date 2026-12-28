@@ -1222,9 +1222,9 @@ kernel_test_in!(
     phoenix_automatic_recovery_is_budgeted_per_boot
 );
 
-/// A mode 2 reset stops the jobs it cancels, so the address spaces that
-/// outlive it can be edited again and give their memory back. Without the
-/// reset such a job still holds both.
+/// A mode 2 reset stops the jobs it cancels, so what was unmapped in an address
+/// space that outlives it leaves the page tables then and gives its memory back.
+/// Without the reset such a job still holds both.
 fn phoenix_reset_retires_the_jobs_of_the_queues_it_replaced() -> TestResult {
     use crate::amdgpu_cs::Submitter;
     const CARD: u32 = 0x9d31_0833;
@@ -1280,16 +1280,18 @@ fn phoenix_reset_retires_the_jobs_of_the_queues_it_replaced() -> TestResult {
         .record(lost);
     drop((closed, submitter));
     assert_eq!(vm.last_jobs(), [lost, lost]);
-    assert_eq!(edit(uapi::AMDGPU_VA_OP_UNMAP), Err(FsError::Busy));
+    assert_eq!(edit(uapi::AMDGPU_VA_OP_UNMAP), Ok(0));
+    let left = || crate::amdgpu_vm::make_edits(&run(crate::amdgpu_gem::lock_placement(CARD)));
+    assert!(left());
     engine.jobs.lock().hang(0);
     Navi31Submitter::withdraw_for_reset(CARD);
-    assert!(!engine.retired(lost));
+    assert!(!engine.retired(lost) && left());
     let next = start(13);
     assert!(next.retired(lost) && next.signalled(lost));
     assert_eq!(next.error(lost), None);
     // A ticket of a later lifetime is not one of the stopped jobs.
     assert!(!next.retired(u64::from(ring_index(14, 0)) << 32 | 1));
-    assert_eq!(edit(uapi::AMDGPU_VA_OP_UNMAP), Ok(0));
+    assert!(!left());
     assert!(next.poll_clients());
     assert_eq!(crate::amdgpu_cs::deferred(CARD), 0);
     // The closed context is forgotten, though its own engine knows nothing.
@@ -1313,9 +1315,9 @@ kernel_test_in!(
 );
 
 /// A mode 2 reset keeps VRAM (`amdgpu_ctx_query2`, `amdgpu_vm_generation`):
-/// a context without an unfinished job goes on with the new queues, and its
-/// submission and its address space's edits wait for them, the submission for
-/// the edit as well. Only the context that lost a job is refused.
+/// a context without an unfinished job goes on with the new queues, for which its
+/// submission waits, and which make its address space's edit. Only the context
+/// that lost a job is refused.
 fn phoenix_reset_keeps_contexts_without_unfinished_jobs() -> TestResult {
     use crate::amdgpu_cs::CsOpen;
     use core::task::{Context, Waker};
@@ -1402,14 +1404,18 @@ fn phoenix_reset_keeps_contexts_without_unfinished_jobs() -> TestResult {
     assert_eq!(run(cs(&mut request(busy))), Ok(0));
     run(Navi31Submitter::drain(first.clone(), 0));
     let mut cx = Context::from_waker(Waker::noop());
-    let mut edit = Box::pin(crate::out_of_line::boxed!(
+    let edit = run(crate::out_of_line::boxed!(
         crate::amdgpu_vm::dispatch_async(gem_va, unmap.as_ptr() as usize, &vm, &gem, None,)
     ));
-    assert!(edit.as_mut().poll(&mut cx).is_pending());
-    // The watcher ends the ledger. Both calls wait for the next queues.
+    assert_eq!(edit, Some(Ok(0)));
+    let translated = || {
+        let va = crate::amdgpu_vm::strip_hole(EDITED);
+        vm.leaf_entry(va)
+            .is_some_and(|pte| pte & crate::amdgpu_vm::PTE_VALID != 0)
+    };
+    // The watcher ends the ledger. The submission waits for the next queues.
     first.jobs.lock().hang(0);
     crate::amdgpu_fence_navi22::notify_all();
-    assert!(edit.as_mut().poll(&mut cx).is_pending());
     let mut late = request(idle);
     let mut submission = Box::pin(cs(&mut late));
     assert!(submission.as_mut().poll(&mut cx).is_pending());
@@ -1419,11 +1425,10 @@ fn phoenix_reset_keeps_contexts_without_unfinished_jobs() -> TestResult {
     assert!(submission.as_mut().poll(&mut cx).is_pending());
     crate::amdgpu_platform::count_phoenix_recovery(false);
     let (second, backend) = start(41);
+    assert!(translated());
     drop(gate);
-    // The edit was first, and keeps new jobs of its address space out.
-    assert!(submission.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(run(edit), Some(Ok(0)));
     assert_eq!(run(submission), Ok(0));
+    assert!(!translated() && vm.last_update().is_none());
     assert_eq!((late[0] >> 32) as u32, ring_index(41, 0));
     finish(&second, &backend, 1);
     assert_eq!(run(cs(&mut request(busy))), Err(FsError::TimedOut));
