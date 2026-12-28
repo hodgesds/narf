@@ -13,12 +13,21 @@
 //! are here too; the `/dev/net/tun` chardev says who asks ([`TunCaller`]).
 
 use alloc::string::String;
-use narf_lib::tcb_arena::TcbVec;
+use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
 /// `IFF_TUN`: IP packet device.
 pub const IFF_TUN: u16 = 0x0001;
 /// `IFF_TAP`: Ethernet frame device.
 pub const IFF_TAP: u16 = 0x0002;
+/// `IFF_BACKPRESSURE`: a full ring stops the device's queue, so that frames
+/// wait in its qdisc, instead of losing them.
+pub const IFF_BACKPRESSURE: u16 = 0x0080;
+/// `IFF_PERSIST`, which `TUNGETIFF` reports.
+pub const IFF_PERSIST: u16 = 0x0800;
+/// `IFF_NOFILTER`, the same bit as `IFF_NO_PI`: a file that attaches with it
+/// gets its packets without `TUNATTACHFILTER`'s program.
+pub const IFF_NOFILTER: u16 = 0x1000;
 /// `IFF_NO_PI`: no packet-information header.
 pub const IFF_NO_PI: u16 = 0x1000;
 /// `IFF_ONE_QUEUE`: single queue (legacy).
@@ -34,8 +43,14 @@ pub const IFF_ATTACH_QUEUE: u16 = 0x0200;
 /// `IFF_DETACH_QUEUE`: detach from a queue.
 pub const IFF_DETACH_QUEUE: u16 = 0x0400;
 
+/// `TUN_FEATURES`, as far as this device has them.
+const TUN_FEATURES: u16 = IFF_NO_PI | IFF_ONE_QUEUE | IFF_MULTI_QUEUE | IFF_BACKPRESSURE;
+/// What `TUNGETFEATURES` answers.
+pub const TUN_GET_FEATURES: u32 = (IFF_TUN | IFF_TAP | TUN_FEATURES) as u32;
+
 const KNOWN_FLAGS: u16 = IFF_TUN
     | IFF_TAP
+    | IFF_BACKPRESSURE
     | IFF_NO_PI
     | IFF_ONE_QUEUE
     | IFF_VNET_HDR
@@ -148,6 +163,12 @@ mod tests {
     fn name_templates() {
         assert_eq!(expand_name("tun%d", 3), "tun3");
         assert_eq!(expand_name("wg0", 3), "wg0");
+    }
+
+    #[test]
+    fn multicast_filter_hash() {
+        assert_eq!(ether_crc(&[0x33, 0x33, 0, 0, 0, 1]), 0xf99b_aaba);
+        assert_eq!(ether_crc(&[0x01, 0, 0x5e, 0, 0, 0xfb]), 0x3f7b_3b21);
     }
 
     #[test]
@@ -324,7 +345,7 @@ mod kernel_smoke {
         use narf_scheduler::domain_scope::NestedDomainScope;
         const TAP: &str = "tunxdom0";
         let run = || -> Result<(), &'static str> {
-            let id = {
+            let file = {
                 let _ioctl = NestedDomainScope::enter(DomainId::DRIVER_0);
                 tun_set_iff(TAP, IFF_TAP | IFF_NO_PI, &admin())
                     .map_err(|_| "no tap device")?
@@ -334,7 +355,7 @@ mod kernel_smoke {
                 let _receive = NestedDomainScope::enter(DomainId::DRIVER_1);
                 for _ in 0..4 {
                     tun_hard_start_xmit(
-                        id,
+                        cookie(TAP),
                         &[0x5a; 60],
                         crate::TxMeta::default(),
                         iface::TxSkbInfo::default(),
@@ -342,9 +363,10 @@ mod kernel_smoke {
                     .map_err(|_| "the frame was not queued")?;
                 }
             }
-            let shared = DEVS.lock().iter().find(|d| d.id == id).map(|d| {
-                d.queue.len() == 4
-                    && d.queue
+            let shared = DEVS.lock().iter().find(|d| d.name == TAP).map(|d| {
+                d.files[0].ring.len() == 4
+                    && d.files[0]
+                        .ring
                         .iter()
                         .all(|packet| narf_memory::is_shared(packet.as_slice()))
             });
@@ -353,7 +375,7 @@ mod kernel_smoke {
             }
             let mut buf = [0u8; 128];
             let _reader = NestedDomainScope::enter(DomainId::DRIVER_0);
-            match tun_read(id, &mut buf) {
+            match tun_read(file, &mut buf) {
                 Ok(60) if buf[..60] == [0x5a; 60] => Ok(()),
                 _ => Err("the reader got another packet"),
             }
@@ -398,11 +420,11 @@ mod kernel_smoke {
                 return Err("a persistent device without a file kept its carrier");
             }
             let (again, _) = tun_set_iff(NAME, flags, &admin()).map_err(|_| "no attach")?;
-            if again != id || carrier() != Some(true) || seen() != [(0, RTM_NEWLINK)] {
+            if carrier() != Some(true) || seen() != [(0, RTM_NEWLINK)] {
                 return Err("attaching did not bring the carrier back");
             }
-            tun_set_persist(id, false).map_err(|_| "TUNSETPERSIST(0)")?;
-            tun_detach(id);
+            tun_set_persist(again, false).map_err(|_| "TUNSETPERSIST(0)")?;
+            tun_detach(again);
             if carrier().is_some() || seen() != [(0, RTM_DELLINK)] {
                 return Err("removal: not one RTM_DELLINK");
             }
@@ -425,31 +447,315 @@ mod kernel_smoke {
         }
     }
     kernel_test_in!("net/tun", smoke_tun_link_messages_and_carrier);
+
+    fn cookie(name: &str) -> u64 {
+        DEVS.lock()
+            .iter()
+            .find(|d| d.name == name)
+            .map_or(0, |d| d.cookie)
+    }
+
+    /// A frame for `dest` whose payload starts with `tag`.
+    fn frame(dest: [u8; 6], tag: u8) -> [u8; 60] {
+        let mut frame = [0u8; 60];
+        frame[..6].copy_from_slice(&dest);
+        frame[6..12].copy_from_slice(&[2, 0, 0, 0, 0x74, 9]);
+        frame[12] = 0x88;
+        frame[13] = 0xb5;
+        frame[14] = tag;
+        frame
+    }
+
+    /// The tags of the frames that wait for the file.
+    fn tags(file: u64) -> Vec<u8> {
+        let mut buf = [0u8; 128];
+        let mut tags = Vec::new();
+        while let Ok(len) = tun_read(file, &mut buf) {
+            tags.push(if len > 14 { buf[14] } else { 0xff });
+        }
+        tags
+    }
+
+    /// Run a case on tap devices that are up, and take them away.
+    fn with_taps(names: &[&str], case: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
+        let result = case();
+        for name in names {
+            let _ = tun_delete(name);
+        }
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+
+    const TO_ALL: [u8; 6] = [0xff; 6];
+
+    /// `tun_setup` and `tun_queue_resize`: `tx_queue_len` packets wait for a
+    /// file, 500 if nobody says otherwise, and the oldest stay when it shrinks.
+    fn smoke_tun_ring_follows_tx_queue_len() -> TestResult {
+        const TAP: &str = "tunqlen0";
+        with_taps(&[TAP], || {
+            let (file, _) =
+                tun_set_iff(TAP, IFF_TAP | IFF_NO_PI, &admin()).map_err(|_| "no tap device")?;
+            if iface::lookup(TAP).map(|d| d.tx_queue_len) != Some(500) {
+                return Err("tx_queue_len is not TUN_READQ_SIZE");
+            }
+            let send = |tag: usize| {
+                let frame = frame(TO_ALL, tag as u8);
+                tun_xmit_ctx(cookie(TAP), &frame, crate::TxMeta::default()).is_ok()
+            };
+            if (0..501).filter(|n| send(*n)).count() != 500 {
+                return Err("another number than 500 of packets fits");
+            }
+            iface::change_tx_queue_len(TAP, 3).map_err(|_| "tx_queue_len 3")?;
+            if tags(file) != [0, 1, 2] {
+                return Err("a shorter queue did not keep its oldest packets");
+            }
+            iface::change_tx_queue_len(TAP, 4).map_err(|_| "tx_queue_len 4")?;
+            if (0..6).filter(|n| send(*n)).count() != 4 || tags(file) != [0, 1, 2, 3] {
+                return Err("the ring did not follow tx_queue_len");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("net/tun", smoke_tun_ring_follows_tx_queue_len);
+
+    /// `IFF_BACKPRESSURE`: with a full ring frames wait in the qdisc and none
+    /// is lost; without the flag the ring drops them.
+    fn smoke_tun_backpressure_holds_frames_in_the_qdisc() -> TestResult {
+        const HOLDS: &str = "tunhold0";
+        const DROPS: &str = "tundrop0";
+        with_taps(&[HOLDS, DROPS], || {
+            let sent: Vec<u8> = (0..12).collect();
+            for (name, flag) in [(HOLDS, IFF_BACKPRESSURE), (DROPS, 0)] {
+                let (file, _) = tun_set_iff(name, IFF_TAP | IFF_NO_PI | flag, &admin())
+                    .map_err(|_| "no tap device")?;
+                iface::change_tx_queue_len(name, 8).map_err(|_| "tx_queue_len")?;
+                if !iface::set_link_state(name, true) {
+                    return Err("the device did not come up");
+                }
+                let dev = iface::lookup(name).ok_or("the device is not registered")?;
+                let accepted = sent
+                    .iter()
+                    .filter(|tag| dev.xmit(&frame(TO_ALL, **tag)).is_ok())
+                    .count();
+                let stopped = DEVS
+                    .lock()
+                    .iter()
+                    .any(|d| d.name == name && d.txqs[0].is_stopped());
+                if stopped != (flag != 0) {
+                    return Err("a full ring stops a queue with IFF_BACKPRESSURE and no other");
+                }
+                // The reader wakes the queue, and a task may run the qdisc.
+                let end = narf_scheduler::narf_time::Deadline::after_ms(2_000);
+                let mut got = tags(file);
+                while flag != 0 && got.len() < sent.len() && !end.expired() {
+                    let _ = narf_scheduler::poll_one_round();
+                    got.extend(tags(file));
+                }
+                let want = if flag != 0 { &sent[..] } else { &sent[..8] };
+                if accepted != want.len() || got != want {
+                    return Err("frames were lost, or came in another order");
+                }
+                tun_detach(file);
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("net/tun", smoke_tun_backpressure_holds_frames_in_the_qdisc);
+
+    /// A program that keeps as many bytes as the frame's tag says.
+    #[derive(Debug)]
+    struct ByTag;
+    impl SkFilterProg for ByTag {
+        fn run(&self, skb: &SkFilterSkb<'_>) -> u32 {
+            u32::from(skb.data[14])
+        }
+    }
+
+    /// `tun_net_xmit`'s filters: the addresses of `TUNSETTXFILTER`, the classic
+    /// program of `TUNATTACHFILTER`, which a file may have attached without,
+    /// and the eBPF program of `TUNSETFILTEREBPF`.
+    fn smoke_tun_transmit_filters() -> TestResult {
+        const TAP: &str = "tunfilt0";
+        const TUN: &str = "tunfilt1";
+        with_taps(&[TAP, TUN], || {
+            let framed = IFF_TAP | IFF_NO_PI;
+            let (file, _) = tun_set_iff(TAP, framed, &admin()).map_err(|_| "no tap device")?;
+            let send = |dest: [u8; 6], tag: u8| {
+                let _ = tun_xmit_ctx(cookie(TAP), &frame(dest, tag), crate::TxMeta::default());
+            };
+            // `count` unicast addresses, and what follows.
+            let list = |count: u8, more: &[[u8; 6]]| {
+                let unicast = (0..count).map(|n| [2, 0, 0, 0, 0, n]);
+                let mut list: Vec<u8> = unicast.flatten().collect();
+                list.extend(more.iter().flatten());
+                list
+            };
+            let group = [1, 0, 0x5e, 0, 0, 0xfb];
+            let all = || {
+                send([2, 0, 0, 0, 0, 1], 1);
+                send([2, 0, 0, 0, 0, 0x40], 2);
+                send(group, 3);
+                send([0x33, 0x33, 0, 0, 0, 1], 4);
+                tags(file)
+            };
+            if tun_set_tx_filter(file, 0, &list(2, &[])) != Ok(2) || all() != [1] {
+                return Err("an address filter");
+            }
+            if tun_set_tx_filter(file, 0, &list(8, &[group])) != Ok(8) || all() != [1, 3] {
+                return Err("a multicast address past the eighth");
+            }
+            if tun_set_tx_filter(file, 0, &list(9, &[])) != Ok(0) || all() != [1, 2, 3, 4] {
+                return Err("a ninth unicast address must turn the filter off");
+            }
+            if tun_set_tx_filter(file, TUN_FLT_ALLMULTI, &list(2, &[])) != Ok(2)
+                || all() != [1, 3, 4]
+                || tun_set_tx_filter(file, 0, &[]) != Ok(0)
+                || all() != [1, 2, 3, 4]
+            {
+                return Err("TUN_FLT_ALLMULTI, or a filter without addresses");
+            }
+
+            // ld [14]:1; jeq #3, keep 20, drop.
+            let insns = |code: u16, jt: u8, jf: u8, k: u32| {
+                let mut insn = [0u8; 8];
+                insn[..2].copy_from_slice(&code.to_ne_bytes());
+                (insn[2], insn[3]) = (jt, jf);
+                insn[4..].copy_from_slice(&k.to_ne_bytes());
+                insn
+            };
+            let only_three = [
+                insns(0x30, 0, 0, 14),
+                insns(0x15, 0, 1, 3),
+                insns(0x06, 0, 0, 20),
+                insns(0x06, 0, 0, 0),
+            ]
+            .concat();
+            let header = [4u8; 16];
+            let nofilter = || tun_flags(file).map(|flags| flags & IFF_NOFILTER != 0);
+            if nofilter() != Some(true)
+                || tun_attach_filter(file, header, &[0xff; 8]) != Err(EINVAL)
+                || tun_attach_filter(file, header, &only_three) != Ok(())
+                || tun_get_filter(file) != Ok(header)
+                || nofilter() != Some(false)
+            {
+                return Err("TUNATTACHFILTER, TUNGETFILTER or TUNGETIFF");
+            }
+            let mut buf = [0u8; 128];
+            send(TO_ALL, 2);
+            send(TO_ALL, 3);
+            if tun_read(file, &mut buf) != Ok(20) || buf[14] != 3 || !tags(file).is_empty() {
+                return Err("the classic program did not drop one frame and cut the other");
+            }
+            // IFF_NOFILTER is IFF_NO_PI: the next file takes everything.
+            tun_set_persist(file, true).map_err(|_| "TUNSETPERSIST")?;
+            tun_detach(file);
+            let (file, _) = tun_set_iff(TAP, framed, &admin()).map_err(|_| "no attach")?;
+            send(TO_ALL, 2);
+            if tags(file) != [2] || tun_detach_filter(file) != Ok(()) {
+                return Err("a file attached with IFF_NOFILTER ran the program");
+            }
+
+            tun_set_ebpf(file, false, Some(shared_arc(ByTag))).map_err(|_| "TUNSETFILTEREBPF")?;
+            send(TO_ALL, 0);
+            send(TO_ALL, 30);
+            send(TO_ALL, 200);
+            if tun_read(file, &mut buf) != Ok(30)
+                || tun_read(file, &mut buf) != Ok(60)
+                || tun_read(file, &mut buf) != Err(EAGAIN)
+            {
+                return Err("the eBPF program's result is not the length kept");
+            }
+
+            let (tun, _) =
+                tun_set_iff(TUN, IFF_TUN | IFF_NO_PI, &admin()).map_err(|_| "no tun device")?;
+            if tun_set_tx_filter(tun, 0, &[]) != Err(EINVAL)
+                || tun_attach_filter(tun, header, &only_three) != Err(EINVAL)
+                || tun_get_filter(tun) != Err(EINVAL)
+            {
+                return Err("a filter for taps was taken for a tun device");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("net/tun", smoke_tun_transmit_filters);
+
+    /// Each file is a queue of its own: a program or the flow chooses it, a
+    /// flow goes to the file that wrote it, and the last file takes over the
+    /// queue of one that leaves.
+    fn smoke_tun_files_are_queues() -> TestResult {
+        const TAP: &str = "tunmq0";
+        with_taps(&[TAP], || {
+            let flags = IFF_TAP | IFF_NO_PI | IFF_MULTI_QUEUE;
+            let attach = || tun_set_iff(TAP, flags, &admin()).map(|(file, _)| file);
+            let first = attach().map_err(|_| "no tap device")?;
+            let second = attach().map_err(|_| "no second file")?;
+            let third = attach().map_err(|_| "no third file")?;
+            let send = |tag: u8| {
+                let _ = tun_xmit_ctx(cookie(TAP), &frame(TO_ALL, tag), crate::TxMeta::default());
+            };
+            tun_set_ebpf(first, true, Some(shared_arc(ByTag))).map_err(|_| "TUNSETSTEERINGEBPF")?;
+            for tag in 0..6 {
+                send(tag);
+            }
+            if tags(first) != [0, 3] || tags(second) != [1, 4] {
+                return Err("the program did not choose the queue");
+            }
+            // The third file has 2 and 5 waiting, and becomes queue 0.
+            tun_detach(first);
+            send(6);
+            send(7);
+            if tags(third) != [2, 5, 6] || tags(second) != [7] {
+                return Err("the last file did not take over the queue");
+            }
+            tun_set_ebpf(second, true, None).map_err(|_| "no program")?;
+            if !iface::set_link_state(TAP, true) {
+                return Err("the device did not come up");
+            }
+            for file in [second, third, second] {
+                // What a file writes and its answer are one flow.
+                let _ = tun_write(file, &frame(TO_ALL, 9));
+                send(9);
+                let other = if file == second { third } else { second };
+                if tags(file) != [9] || !tags(other).is_empty() {
+                    return Err("a flow did not follow the file that wrote it");
+                }
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("net/tun", smoke_tun_files_are_queues);
 }
 
 // ── device + datapath ────────────────────────────────────────────
 //
 // `tun_create_device` / `tun_net_xmit` / `tun_get_user`: a tun/tap
 // device is an ordinary interface in the registry. Frames the stack
-// transmits on it are queued for the chardev reader
-// (`tun_queue_packet`); packets the chardev writes are injected as
-// received frames (`netif_rx` on the device). TAP carries whole
-// Ethernet frames; TUN carries IP packets, wrapped in a synthetic
-// Ethernet header on injection and stripped on queueing, with the
-// `tun_pi` protocol field naming the EtherType unless `IFF_NO_PI`.
+// transmits on it pass the device's filters and are queued for the reader
+// of one of its files (`tun_net_xmit`), at most `tx_queue_len` for each.
+// Packets the chardev writes are injected as received frames (`netif_rx`
+// on the device). TAP carries whole Ethernet frames; TUN carries IP
+// packets, wrapped in a synthetic Ethernet header on injection and stripped
+// on queueing, with the `tun_pi` protocol field naming the EtherType unless
+// `IFF_NO_PI`.
 //
 // `/dev/net/tun` (`devfs_misc::DevTun` in the filesystem crate) binds to
-// this API through hooks. An open file holds a device by its id from
-// `tun_set_iff` until `tun_detach`.
+// this API through hooks. An open file is a queue of its device, by the id
+// from `tun_set_iff`, until `tun_detach`.
 
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::{shared_arc, with_shared_alloc, SharedRegistryLock};
 
-use crate::{iface, netlink_route};
+use crate::netdev_notifier as nn;
+use crate::raw_sock::{SkFilterProg, SkFilterSkb};
+use crate::tcb_map::TcbMap;
+use crate::txq::{TxBackpressure, TxCharge, TxQueue, TxQueueGeometry, TxRefusal};
+use crate::{cbpf, iface, netlink_route};
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
@@ -476,16 +782,20 @@ pub const TUNGETFEATURES: u64 = 0x8004_54cf;
 pub const TUNSETOFFLOAD: u64 = 0x4004_54d0;
 /// `TUNSETTXFILTER`.
 pub const TUNSETTXFILTER: u64 = 0x4004_54d1;
+/// `TUNATTACHFILTER`.
+pub const TUNATTACHFILTER: u64 = 0x4010_54d5;
+/// `TUNDETACHFILTER`.
+pub const TUNDETACHFILTER: u64 = 0x4010_54d6;
 /// `TUNSETVNETHDRSZ`.
 pub const TUNSETVNETHDRSZ: u64 = 0x4004_54d8;
 /// `TUNGETVNETHDRSZ`.
-pub const TUNGETVNETHDRSZ: u64 = 0x8004_54d9;
+pub const TUNGETVNETHDRSZ: u64 = 0x8004_54d7;
 /// `TUNSETQUEUE`.
-pub const TUNSETQUEUE: u64 = 0x4004_54d9 + 1;
+pub const TUNSETQUEUE: u64 = 0x4004_54d9;
 /// `TUNSETIFINDEX`.
 pub const TUNSETIFINDEX: u64 = 0x4004_54da;
 /// `TUNGETFILTER`.
-pub const TUNGETFILTER: u64 = 0x8004_54db;
+pub const TUNGETFILTER: u64 = 0x8010_54db;
 /// `TUNSETVNETLE`.
 pub const TUNSETVNETLE: u64 = 0x4004_54dc;
 /// `TUNGETVNETLE`.
@@ -494,27 +804,199 @@ pub const TUNGETVNETLE: u64 = 0x8004_54dd;
 pub const TUNSETVNETBE: u64 = 0x4004_54de;
 /// `TUNGETVNETBE`.
 pub const TUNGETVNETBE: u64 = 0x8004_54df;
+/// `TUNSETSTEERINGEBPF`.
+pub const TUNSETSTEERINGEBPF: u64 = 0x8004_54e0;
+/// `TUNSETFILTEREBPF`.
+pub const TUNSETFILTEREBPF: u64 = 0x8004_54e1;
 /// `TUNSETCARRIER`.
-pub const TUNSETCARRIER: u64 = 0x4004_54e5;
+pub const TUNSETCARRIER: u64 = 0x4004_54e2;
 
-const QUEUE_MAX: usize = 256;
+/// `TUN_READQ_SIZE`: `dev->tx_queue_len` of a new device, and with it the
+/// packets that wait for one file.
+pub const TUN_READQ_SIZE: u32 = 500;
+/// `FLT_EXACT_COUNT`.
+const FLT_EXACT_COUNT: usize = 8;
+/// `TUN_FLT_ALLMULTI`.
+const TUN_FLT_ALLMULTI: u16 = 0x0001;
+/// `MAX_TAP_FLOWS`.
+const MAX_TAP_FLOWS: usize = 4096;
+/// `TUN_FLOW_EXPIRE`.
+const TUN_FLOW_EXPIRE_NS: u64 = 3_000_000_000;
 /// `MAX_TAP_QUEUES`: files one multi-queue device can have attached.
-const MAX_TAP_QUEUES: u32 = 256;
+const MAX_TAP_QUEUES: usize = 256;
 /// `INVALID_UID` / `INVALID_GID`: the device was given to nobody.
 const INVALID_ID: u32 = u32::MAX;
 
-#[derive(Clone, Debug)]
-struct TunDev {
+/// `ether_crc(ETH_ALEN, addr)`.
+fn ether_crc(addr: &[u8; 6]) -> u32 {
+    let mut crc = !0u32;
+    for byte in addr {
+        for bit in 0..8 {
+            let carry = (crc >> 31) ^ u32::from((byte >> bit) & 1);
+            crc <<= 1;
+            if carry != 0 {
+                crc ^= 0x04c1_1db7;
+            }
+        }
+    }
+    crc
+}
+
+/// `struct tap_filter`: the destinations whose frames a tap's reader wants.
+#[derive(Clone, Copy, Debug, Default)]
+struct TapFilter {
+    /// How many of `addr` count; 0 lets every frame through.
+    count: usize,
+    addr: [[u8; 6]; FLT_EXACT_COUNT],
+    /// The multicast addresses past them, by the top bits of their CRC.
+    mask: u64,
+}
+
+impl TapFilter {
+    /// `update_filter`, without the disabled state of its start: the filter is
+    /// replaced as a whole.
+    fn new(flags: u16, addrs: &[[u8; 6]]) -> Self {
+        let mut filter = Self::default();
+        let exact = addrs.len().min(FLT_EXACT_COUNT);
+        filter.addr[..exact].copy_from_slice(&addrs[..exact]);
+        for addr in &addrs[exact..] {
+            if addr[0] & 1 == 0 {
+                // A unicast address that has no room: no filter.
+                return Self::default();
+            }
+            filter.mask |= 1 << (ether_crc(addr) >> 26);
+        }
+        if flags & TUN_FLT_ALLMULTI != 0 {
+            filter.mask = !0;
+        }
+        filter.count = exact;
+        filter
+    }
+
+    /// `check_filter`.
+    fn accepts(&self, frame: &[u8]) -> bool {
+        if self.count == 0 {
+            return true;
+        }
+        let Some(dest) = frame.first_chunk::<6>() else {
+            return false;
+        };
+        self.addr[..self.count].contains(dest)
+            || (dest[0] & 1 != 0 && (self.mask >> (ether_crc(dest) >> 26)) & 1 != 0)
+    }
+}
+
+/// An attached file (`struct tun_file`), which is one queue of its device.
+struct TunFile {
     id: u64,
+    /// `tfile->tx_ring`, of at most `dev->tx_queue_len` packets.
+    ring: TcbDeque<Vec<u8>>,
+    /// Packets read since the queue was stopped.
+    cons_cnt: usize,
+    nofilter: bool,
+}
+
+struct TunDev {
+    /// What the network stack calls the device by.
+    cookie: u64,
     name: narf_lib::tcb_arena::TcbString,
     kind: TunKind,
     flags: u16,
     persist: bool,
     owner: u32,
     group: u32,
-    /// `tun->numqueues`: the files attached.
-    numqueues: u32,
-    queue: TcbVec<Vec<u8>>,
+    /// `tun->tfiles`: the files attached, by the number of their queue.
+    files: TcbVec<TunFile>,
+    /// `dev->tx_queue_len`.
+    ring_size: usize,
+    /// The device's `struct netdev_queue`s. As many as there were files at a
+    /// time, and one.
+    txqs: TcbVec<Arc<TxQueue>>,
+    /// The transmit-queue contract, from the first file with
+    /// `IFF_BACKPRESSURE` on. Without that flag a queue never stops, and what
+    /// a full ring does not take is lost with or without a qdisc before it.
+    tx: Option<Arc<TunTx>>,
+    txflt: TapFilter,
+    /// `tun->cbpf_prog` and `tun->fprog`.
+    cbpf_prog: Option<Arc<cbpf::Program>>,
+    fprog: [u8; 16],
+    filter_prog: Option<Arc<dyn SkFilterProg>>,
+    steering_prog: Option<Arc<dyn SkFilterProg>>,
+    /// `tun->flows`: the queue of the file that wrote a flow's last packet,
+    /// by the flow's hash, and when that was.
+    flows: TcbMap<u32, (u16, u64)>,
+}
+
+impl TunDev {
+    /// `netdev_get_tx_queue` of a queue that backpressure may stop: the device
+    /// asks for it, runs, and has a qdisc that keeps the frames.
+    fn stoppable(&self, queue: usize) -> Option<&Arc<TxQueue>> {
+        let txq = self.txqs.get(queue)?;
+        let keeps = txq.is_active() && txq.qdisc_kind() != crate::txq::QdiscKind::Noqueue;
+        (self.tx.is_some() && self.flags & IFF_BACKPRESSURE != 0 && keeps).then_some(txq)
+    }
+
+    /// `tun_force_wake_queue`. The caller runs the queue's wake pass
+    /// ([`TxQueue::run_wakeups`]) once `DEVS` is unlocked.
+    fn force_wake(&mut self, queue: usize) -> Option<Arc<TxQueue>> {
+        if let Some(file) = self.files.get_mut(queue) {
+            file.cons_cnt = 0;
+        }
+        self.txqs.get(queue).filter(|txq| txq.wake()).cloned()
+    }
+
+    /// `__tun_wake_queue` after one packet was read: a stopped queue goes on
+    /// when half of its ring, or all of it, has been read.
+    fn consumed(&mut self, queue: usize) -> Option<Arc<TxQueue>> {
+        let txq = self.txqs.get(queue).filter(|txq| txq.is_stopped())?.clone();
+        let half = self.ring_size / 2;
+        let file = self.files.get_mut(queue)?;
+        file.cons_cnt += 1;
+        if file.cons_cnt < half && !file.ring.is_empty() {
+            return None;
+        }
+        file.cons_cnt = 0;
+        txq.wake().then_some(txq)
+    }
+
+    /// `tun_flow_update`.
+    fn flow_update(&mut self, hash: u32, queue: usize) {
+        let now = narf_scheduler::narf_time::monotonic_ns();
+        let flow = (queue as u16, now);
+        if let Some(known) = self.flows.get_mut(&hash) {
+            *known = flow;
+            return;
+        }
+        if self.flows.len() >= MAX_TAP_FLOWS {
+            // `tun_flow_cleanup`.
+            self.flows
+                .retain(|_, (_, at)| now.saturating_sub(*at) < TUN_FLOW_EXPIRE_NS);
+        }
+        if self.flows.len() < MAX_TAP_FLOWS {
+            self.flows.insert(hash, flow);
+        }
+    }
+
+    /// `tun_automq_select_queue`: the queue of the file that wrote the flow's
+    /// last packet, else one by its hash.
+    fn flow_queue(&self, hash: u32) -> u16 {
+        let now = narf_scheduler::narf_time::monotonic_ns();
+        let known = self.flows.get(&hash).filter(|(queue, at)| {
+            usize::from(*queue) < self.files.len() && now.saturating_sub(*at) < TUN_FLOW_EXPIRE_NS
+        });
+        match known {
+            Some((queue, _)) => *queue,
+            None => crate::rps::reciprocal_scale(hash, self.files.len() as u32) as u16,
+        }
+    }
+}
+
+/// The device of an attached file, and the number of the file's queue.
+fn by_file(devs: &mut TcbVec<TunDev>, id: u64) -> Option<(&mut TunDev, usize)> {
+    devs.iter_mut().find_map(|dev| {
+        let queue = dev.files.iter().position(|file| file.id == id)?;
+        Some((dev, queue))
+    })
 }
 
 /// Shared memory: `/dev/net/tun` runs in the net drivers' domain, and the
@@ -583,6 +1065,7 @@ fn tun_not_capable(owner: u32, group: u32, caller: &TunCaller<'_>) -> bool {
 /// `IFF_TUN_EXCL`, -EINVAL when it is not a tun/tap of the same kind and
 /// `IFF_MULTI_QUEUE`, -EPERM for a caller it was not given to, -EBUSY when
 /// its one queue is taken. Creating needs CAP_NET_ADMIN (-EPERM).
+/// The id is that of the file's own queue.
 pub fn tun_set_iff(
     name_template: &str,
     flags: u16,
@@ -610,6 +1093,7 @@ pub fn tun_set_iff(
         name_template
     };
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let file = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let mac = match kind {
         TunKind::Tap => {
             let mut mac = [0u8; 6];
@@ -637,25 +1121,75 @@ pub fn tun_set_iff(
         String::new(),
     );
     iface::set_offloads(&name, crate::OffloadCapabilities::default());
+    // `tun_setup`: "We prefer our own queue length".
+    let _ = iface::change_tx_queue_len(&name, TUN_READQ_SIZE);
     iface::set_link_metadata(&name, true, None, None);
+    let txq = new_txq();
     {
         let mut g = DEVS.lock();
-        g.push(TunDev {
-            id,
+        let mut dev = TunDev {
+            cookie: id,
             name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
             kind,
             flags,
             persist: false,
             owner: INVALID_ID,
             group: INVALID_ID,
-            numqueues: 1,
-            queue: TcbVec::new(),
+            files: TcbVec::new(),
+            ring_size: TUN_READQ_SIZE as usize,
+            txqs: TcbVec::new(),
+            tx: None,
+            txflt: TapFilter::default(),
+            cbpf_prog: None,
+            fprog: [0; 16],
+            filter_prog: None,
+            steering_prog: None,
+            flows: TcbMap::new(),
+        };
+        dev.files.push(TunFile {
+            id: file,
+            ring: TcbDeque::new(),
+            cons_cnt: 0,
+            nofilter: false,
         });
+        dev.txqs.push(txq);
+        g.push(dev);
         NR_DEVS.store(g.len(), Ordering::Release);
     }
+    ensure_notifier();
+    publish_queues(id);
     // `register_netdevice`: the device as it is once set up.
     netlink_route::rtmsg_ifinfo(caller.net_ns_id, &name, netlink_route::RTM_NEWLINK);
-    Ok((id, String::from(&*iface::ifname_of(&name))))
+    Ok((file, String::from(&*iface::ifname_of(&name))))
+}
+
+/// A `struct netdev_queue`. The device tells it when to stop, so the numbers
+/// that a ring of descriptors has mean nothing.
+fn new_txq() -> Arc<TxQueue> {
+    TxQueue::new(TxQueueGeometry {
+        ring_len: TUN_READQ_SIZE,
+        max_frame_descs: 1,
+    })
+}
+
+/// `netif_set_real_num_tx_queues`, and the contract itself for a device whose
+/// files ask for `IFF_BACKPRESSURE`.
+fn publish_queues(cookie: u64) {
+    let contract = {
+        let mut g = DEVS.lock();
+        let Some(dev) = g.iter_mut().find(|d| d.cookie == cookie) else {
+            return;
+        };
+        if dev.tx.is_none() && dev.flags & IFF_BACKPRESSURE != 0 {
+            dev.tx = Some(shared_arc(TunTx { cookie }));
+        }
+        dev.tx
+            .clone()
+            .map(|tx| (String::from(dev.name.as_str()), tx))
+    };
+    if let Some((name, tx)) = contract {
+        iface::set_tx_backpressure(&name, tx);
+    }
 }
 
 /// The half of `tun_set_iff` for a device that exists, with `tun_attach`.
@@ -664,12 +1198,12 @@ fn tun_attach(name: &str, flags: u16, caller: &TunCaller<'_>) -> Result<(u64, St
         return Err(EBUSY);
     }
     let kind = validate_flags(flags).map_err(|_| EINVAL)?;
-    let (id, owner, group) = DEVS
+    let (cookie, owner, group) = DEVS
         .lock()
         .iter()
         .find(|d| d.name == name && d.kind == kind)
         .filter(|d| d.flags & IFF_MULTI_QUEUE == flags & IFF_MULTI_QUEUE)
-        .map(|d| (d.id, d.owner, d.group))
+        .map(|d| (d.cookie, d.owner, d.group))
         .ok_or(EINVAL)?;
     if tun_not_capable(owner, group, caller) {
         return Err(EPERM);
@@ -677,40 +1211,72 @@ fn tun_attach(name: &str, flags: u16, caller: &TunCaller<'_>) -> Result<(u64, St
     if flags & IFF_VNET_HDR != 0 {
         return Err(EOPNOTSUPP);
     }
-    let mut g = DEVS.lock();
-    let dev = g.iter_mut().find(|d| d.id == id).ok_or(EINVAL)?;
-    if flags & IFF_MULTI_QUEUE == 0 && dev.numqueues != 0 {
-        return Err(EBUSY);
+    let file = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let txq = new_txq();
+    let woken = {
+        let mut g = DEVS.lock();
+        let dev = g.iter_mut().find(|d| d.cookie == cookie).ok_or(EINVAL)?;
+        if flags & IFF_MULTI_QUEUE == 0 && !dev.files.is_empty() {
+            return Err(EBUSY);
+        }
+        if dev.files.len() >= MAX_TAP_QUEUES {
+            return Err(E2BIG);
+        }
+        if dev.files.is_empty() {
+            // The first queue says how the device's packets are framed.
+            dev.flags = flags;
+        }
+        let queue = dev.files.len();
+        dev.files.push(TunFile {
+            id: file,
+            ring: TcbDeque::new(),
+            cons_cnt: 0,
+            nofilter: flags & IFF_NOFILTER != 0,
+        });
+        if dev.txqs.len() == queue {
+            dev.txqs.push(txq);
+        }
+        dev.force_wake(queue)
+    };
+    publish_queues(cookie);
+    if let Some(txq) = woken {
+        txq.run_wakeups();
     }
-    if dev.numqueues >= MAX_TAP_QUEUES {
-        return Err(E2BIG);
-    }
-    if dev.numqueues == 0 {
-        // The first queue says how the device's packets are framed.
-        dev.flags = flags;
-    }
-    dev.numqueues += 1;
-    let name = String::from(dev.name.as_str());
-    drop(g);
-    update_carrier(id);
-    Ok((id, String::from(&*iface::ifname_of(&name))))
+    update_carrier(cookie);
+    Ok((file, String::from(&*iface::ifname_of(name))))
 }
 
-/// The name that programs see of the device `id` (`TUNGETIFF`).
+/// The name that programs see of the device that the file `id` is attached to
+/// (`TUNGETIFF`).
 pub fn tun_name(id: u64) -> Option<String> {
-    let name = String::from(DEVS.lock().iter().find(|d| d.id == id)?.name.as_str());
+    let name = String::from(by_file(&mut DEVS.lock(), id)?.0.name.as_str());
     Some(String::from(&*iface::ifname_of(&name)))
+}
+
+/// `tun_flags` and `IFF_NOFILTER`, as `TUNGETIFF` reports them to the file
+/// `id`.
+pub fn tun_flags(id: u64) -> Option<u16> {
+    let mut g = DEVS.lock();
+    let (dev, queue) = by_file(&mut g, id)?;
+    let mut flags = dev.flags & (TUN_FEATURES | IFF_TUN | IFF_TAP);
+    if dev.persist {
+        flags |= IFF_PERSIST;
+    }
+    if dev.files[queue].nofilter || dev.cbpf_prog.is_none() {
+        flags |= IFF_NOFILTER;
+    }
+    Some(flags)
 }
 
 /// `netif_carrier_on` for a device with a file attached, `netif_carrier_off`
 /// for one without. `DEVS` is not held while the change is announced, so it is
 /// made again when files came or went meanwhile: the last change matches.
-fn update_carrier(id: u64) {
+fn update_carrier(cookie: u64) {
     let attached = || {
         DEVS.lock()
             .iter()
-            .find(|d| d.id == id)
-            .map(|d| (String::from(d.name.as_str()), d.numqueues != 0))
+            .find(|d| d.cookie == cookie)
+            .map(|d| (String::from(d.name.as_str()), !d.files.is_empty()))
     };
     while let Some((name, carrier)) = attached() {
         iface::set_link_metadata(&name, carrier, None, None);
@@ -732,29 +1298,44 @@ fn unregister_device(name: &str) {
 /// its queue goes, and with the last one the device, or the carrier of a
 /// persistent one.
 pub fn tun_detach(id: u64) {
-    let gone = {
+    let (cookie, woken, gone) = {
         let mut g = DEVS.lock();
-        let Some(at) = g.iter().position(|d| d.id == id) else {
+        let Some((dev, queue)) = by_file(&mut g, id) else {
             return;
         };
-        let dev = &mut g[at];
-        dev.numqueues = dev.numqueues.saturating_sub(1);
-        if dev.numqueues != 0 {
-            return;
+        let cookie = dev.cookie;
+        // The last file takes over the queue, with what waits for it. The
+        // packets of this one go.
+        drop(dev.files.swap_remove(queue));
+        let last = dev.files.len();
+        dev.flows.retain(|_, (at, _)| usize::from(*at) != last);
+        if let Some(file) = dev.files.get_mut(queue) {
+            file.cons_cnt = 0;
         }
-        if dev.persist {
-            // `tun_queue_purge`: the next file starts with an empty queue.
-            dev.queue.clear();
-            None
-        } else {
-            let dev = g.remove(at);
-            NR_DEVS.store(g.len(), Ordering::Release);
-            Some(dev.name)
-        }
+        // The queue goes on if its new file has nothing to read, and the queue
+        // that is no more gets rid of what its qdisc holds.
+        let goes_on = dev.files.get(queue).is_none_or(|file| file.ring.is_empty());
+        let woken = [
+            goes_on.then(|| dev.force_wake(queue)).flatten(),
+            dev.force_wake(last),
+        ];
+        let ends = last == 0 && !dev.persist;
+        let gone = ends
+            .then(|| g.iter().position(|d| d.cookie == cookie))
+            .flatten()
+            .map(|at| g.remove(at));
+        NR_DEVS.store(g.len(), Ordering::Release);
+        (cookie, woken, gone)
     };
+    for txq in woken.iter().flatten() {
+        txq.run_wakeups();
+    }
     match gone {
-        Some(name) => unregister_device(&name),
-        None => update_carrier(id),
+        Some(dev) => unregister_device(&dev.name),
+        None => {
+            publish_queues(cookie);
+            update_carrier(cookie);
+        }
     }
 }
 
@@ -783,8 +1364,11 @@ pub fn tun_delete(name: &str) -> Result<(), i32> {
     {
         let mut g = DEVS.lock();
         let at = g.iter().position(|d| d.name == name).ok_or(ENODEV)?;
-        g.remove(at);
+        let dev = g.remove(at);
         NR_DEVS.store(g.len(), Ordering::Release);
+        // Its programs and queues go with the list unlocked.
+        drop(g);
+        drop(dev);
     }
     unregister_device(name);
     Ok(())
@@ -794,7 +1378,7 @@ pub fn tun_delete(name: &str) -> Result<(), i32> {
 /// attached as `id`.
 pub fn tun_set_persist(id: u64, persist: bool) -> Result<(), i32> {
     let mut g = DEVS.lock();
-    let dev = g.iter_mut().find(|d| d.id == id).ok_or(ENODEV)?;
+    let (dev, _) = by_file(&mut g, id).ok_or(ENODEV)?;
     dev.persist = persist;
     Ok(())
 }
@@ -802,7 +1386,7 @@ pub fn tun_set_persist(id: u64, persist: bool) -> Result<(), i32> {
 /// `owner` and `group` are ids of the initial user namespace.
 pub fn tun_set_owner_group(id: u64, owner: Option<u32>, group: Option<u32>) -> Result<(), i32> {
     let mut g = DEVS.lock();
-    let dev = g.iter_mut().find(|d| d.id == id).ok_or(ENODEV)?;
+    let (dev, _) = by_file(&mut g, id).ok_or(ENODEV)?;
     if let Some(owner) = owner {
         dev.owner = owner;
     }
@@ -824,43 +1408,346 @@ fn tun_xmit_ctx(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> Result<(), ()
     tun_hard_start_xmit(cookie, frame, meta, iface::TxSkbInfo::default())
 }
 
-/// `tun_net_xmit`: queue the frame for the chardev reader.
+/// `dev_hard_start_xmit` for a frame without a qdisc before the device.
 fn tun_hard_start_xmit(
     cookie: u64,
     frame: &[u8],
     _meta: crate::TxMeta,
     _info: iface::TxSkbInfo,
 ) -> Result<(), ()> {
-    if !active() {
-        return Err(());
-    }
-    let mut g = DEVS.lock();
-    let Some(dev) = g.iter_mut().find(|d| d.id == cookie) else {
-        return Err(());
+    tun_net_xmit(cookie, tun_select_queue(cookie, frame), frame)
+}
+
+/// `__skb_get_hash_symmetric` of a frame with its Ethernet header.
+fn flow_hash(frame: &[u8]) -> u32 {
+    let protocol = crate::raw_sock::tx_protocol(frame);
+    crate::rps::skb_get_hash_symmetric(frame, crate::pkt::ETH_HDR_LEN, protocol)
+}
+
+/// What a program sees of `frame`: a tap's from its Ethernet header, a tun
+/// device's from the IP header.
+fn run_ebpf(prog: &Arc<dyn SkFilterProg>, kind: TunKind, name: &str, frame: &[u8]) -> u32 {
+    let start = match kind {
+        TunKind::Tap => 0,
+        TunKind::Tun => crate::pkt::ETH_HDR_LEN,
     };
-    // `tun_net_xmit`: dropped with no queue attached to take it.
-    if dev.numqueues == 0 || dev.queue.len() >= QUEUE_MAX {
+    prog.run(&SkFilterSkb {
+        data: &frame[start..],
+        protocol: crate::raw_sock::tx_protocol(frame),
+        pkt_type: 0, // PACKET_HOST
+        ifindex: iface::lookup(name).map_or(0, |dev| dev.ifindex),
+    })
+}
+
+/// `tun_select_queue`.
+fn tun_select_queue(cookie: u64, frame: &[u8]) -> u16 {
+    if frame.len() < crate::pkt::ETH_HDR_LEN {
+        return 0;
+    }
+    let (steering, count) = {
+        let g = DEVS.lock();
+        let Some(dev) = g.iter().find(|d| d.cookie == cookie) else {
+            return 0;
+        };
+        let steering = dev.steering_prog.clone();
+        (
+            steering.map(|prog| (prog, dev.kind, dev.name.clone())),
+            dev.files.len(),
+        )
+    };
+    if count < 2 {
+        return 0;
+    }
+    if let Some((prog, kind, name)) = steering {
+        // `tun_ebpf_select_queue`.
+        return (usize::from(run_ebpf(&prog, kind, &name, frame) as u16) % count) as u16;
+    }
+    let hash = flow_hash(frame);
+    let g = DEVS.lock();
+    g.iter()
+        .find(|d| d.cookie == cookie)
+        .map_or(0, |dev| dev.flow_queue(hash))
+}
+
+/// `tun_net_xmit`: run the filters, and queue what they leave of the frame for
+/// the reader of `queue`. `Err` when the frame is dropped.
+fn tun_net_xmit(cookie: u64, queue: u16, frame: &[u8]) -> Result<(), ()> {
+    if !active() || frame.len() < crate::pkt::ETH_HDR_LEN {
         return Err(());
     }
-    let packet = match dev.kind {
-        TunKind::Tap => frame.to_vec(),
-        TunKind::Tun => {
-            if frame.len() < crate::pkt::ETH_HDR_LEN {
-                return Err(());
-            }
-            let proto = u16::from_be_bytes([frame[12], frame[13]]);
-            let ip = &frame[crate::pkt::ETH_HDR_LEN..];
-            if dev.flags & IFF_NO_PI != 0 {
-                ip.to_vec()
-            } else {
-                let mut out = Vec::with_capacity(4 + ip.len());
-                out.extend_from_slice(&PacketInfo { flags: 0, proto }.encode());
-                out.extend_from_slice(ip);
-                out
-            }
+    let queue = usize::from(queue);
+    let (kind, flags, name, txflt, classic, ebpf) = {
+        let g = DEVS.lock();
+        let dev = g.iter().find(|d| d.cookie == cookie).ok_or(())?;
+        // Dropped with no file attached to take it.
+        let file = dev.files.get(queue).ok_or(())?;
+        let classic = dev.cbpf_prog.clone().filter(|_| !file.nofilter);
+        (
+            dev.kind,
+            dev.flags,
+            dev.name.clone(),
+            dev.txflt,
+            classic,
+            dev.filter_prog.clone(),
+        )
+    };
+    if !txflt.accepts(frame) {
+        return Err(());
+    }
+    // `skb->len`, which each program may shorten; 0 drops the frame.
+    let start = match kind {
+        TunKind::Tap => 0,
+        TunKind::Tun => crate::pkt::ETH_HDR_LEN,
+    };
+    let mut data = &frame[start..];
+    let protocol = crate::raw_sock::tx_protocol(frame);
+    if let Some(prog) = classic {
+        let dev = iface::lookup(&name).ok_or(())?;
+        let keep = cbpf::run(
+            &prog,
+            &cbpf::SkbView {
+                frame,
+                data_off: start,
+                len: data.len(),
+                mac_off: 0,
+                net_off: crate::pkt::ETH_HDR_LEN,
+                protocol,
+                pkt_type: 0, // PACKET_HOST
+                ifindex: dev.ifindex,
+                hatype: dev.hatype(),
+                vlan: None,
+                queue_mapping: queue as u16,
+                hash: 0,
+            },
+        );
+        if keep == 0 {
+            return Err(());
         }
+        data = &data[..data.len().min(keep as usize)];
+    }
+    if let Some(prog) = ebpf {
+        let keep = run_ebpf(&prog, kind, &name, &frame[..start + data.len()]);
+        if keep == 0 {
+            return Err(());
+        }
+        data = &data[..data.len().min(keep as usize)];
+    }
+    let packet = with_shared_alloc(|| {
+        if kind == TunKind::Tap || flags & IFF_NO_PI != 0 {
+            data.to_vec()
+        } else {
+            let pi = PacketInfo {
+                flags: 0,
+                proto: protocol,
+            };
+            [&pi.encode()[..], data].concat()
+        }
+    });
+    let mut g = DEVS.lock();
+    let dev = g.iter_mut().find(|d| d.cookie == cookie).ok_or(())?;
+    let size = dev.ring_size;
+    let file = dev.files.get_mut(queue).ok_or(())?;
+    let room = file.ring.len() < size;
+    if room {
+        file.ring.push_back(packet);
+    }
+    if file.ring.len() >= size {
+        // The reader wakes it, with `DEVS` locked too, so that it cannot have
+        // made room meanwhile.
+        if let Some(txq) = dev.stoppable(queue) {
+            txq.stop();
+        }
+    }
+    if room {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+/// The transmit side of a device with `IFF_BACKPRESSURE`, with a qdisc before
+/// each queue.
+#[derive(Debug)]
+struct TunTx {
+    cookie: u64,
+}
+
+impl TxBackpressure for TunTx {
+    /// `dev->real_num_tx_queues`.
+    fn tx_queue_count(&self) -> u16 {
+        let g = DEVS.lock();
+        g.iter()
+            .find(|d| d.cookie == self.cookie)
+            .map_or(0, |d| d.files.len().max(1) as u16)
+    }
+
+    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+        let g = DEVS.lock();
+        let dev = g.iter().find(|d| d.cookie == self.cookie)?;
+        if usize::from(q) >= dev.files.len().max(1) {
+            return None;
+        }
+        dev.txqs.get(usize::from(q)).cloned()
+    }
+
+    fn tx_select_queue(&self, frame: &[u8]) -> u16 {
+        tun_select_queue(self.cookie, frame)
+    }
+
+    fn tx_link_speed_mbps(&self) -> u32 {
+        // `tun_default_link_ksettings`.
+        10_000
+    }
+
+    fn try_xmit(&self, q: u16, frame: crate::Frame, meta: crate::TxMeta) -> Result<(), TxRefusal> {
+        self.try_xmit_requeue(q, frame, meta).map_err(|(e, _)| e)
+    }
+
+    fn try_xmit_requeue(
+        &self,
+        q: u16,
+        frame: crate::Frame,
+        _meta: crate::TxMeta,
+    ) -> Result<(), (TxRefusal, Option<crate::Frame>)> {
+        if self.tx_queue(q).is_some_and(|txq| txq.is_stopped()) {
+            return Err((TxRefusal::Busy, Some(frame)));
+        }
+        // `skb_orphan`: the frame, and the sender's charge with it, goes when
+        // the packet is copied.
+        tun_net_xmit(self.cookie, q, frame.payload()).map_err(|()| (TxRefusal::Dropped, None))
+    }
+
+    fn try_xmit_copy(
+        &self,
+        q: u16,
+        frame: &[u8],
+        _meta: crate::TxMeta,
+        _charge: Option<TxCharge>,
+    ) -> Result<(), TxRefusal> {
+        if self.tx_queue(q).is_some_and(|txq| txq.is_stopped()) {
+            return Err(TxRefusal::Busy);
+        }
+        tun_net_xmit(self.cookie, q, frame).map_err(|()| TxRefusal::Dropped)
+    }
+
+    fn tx_uses_picked_queue(&self) -> bool {
+        true
+    }
+}
+
+/// `tun_device_event`: the rings follow `dev->tx_queue_len`. What no longer
+/// fits is dropped, the oldest packets stay (`ptr_ring_resize_multiple_bh`).
+fn tun_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
+    if event != nn::NETDEV_CHANGE_TX_QUEUE_LEN || !active() {
+        return nn::NOTIFY_DONE;
+    }
+    let mut woken = Vec::new();
+    {
+        let mut g = DEVS.lock();
+        let Some(dev) = g.iter_mut().find(|d| d.name == info.dev.name.as_str()) else {
+            return nn::NOTIFY_DONE;
+        };
+        dev.ring_size = info.dev.tx_queue_len as usize;
+        for queue in 0..dev.files.len() {
+            while dev.files[queue].ring.len() > dev.ring_size {
+                drop(dev.files[queue].ring.pop_back());
+            }
+            woken.extend(dev.force_wake(queue));
+        }
+    }
+    for txq in woken {
+        txq.run_wakeups();
+    }
+    nn::NOTIFY_DONE
+}
+
+static TUN_NOTIFIER: nn::NotifierBlock = nn::NotifierBlock {
+    notifier_call: tun_device_event,
+    priority: 0,
+};
+
+/// `register_netdevice_notifier(&tun_notifier_block)`, with the first device.
+fn ensure_notifier() {
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    if !REGISTERED.swap(true, Ordering::AcqRel) {
+        let _ = nn::register_netdevice_notifier(&TUN_NOTIFIER);
+    }
+}
+
+/// The tap that the file `id` is attached to: the filters by address and by
+/// classic program are for taps only (-EINVAL).
+fn tap_by_file(devs: &mut TcbVec<TunDev>, id: u64) -> Result<&mut TunDev, i32> {
+    let (dev, _) = by_file(devs, id).ok_or(ENODEV)?;
+    if dev.kind != TunKind::Tap {
+        return Err(EINVAL);
+    }
+    Ok(dev)
+}
+
+/// `TUNSETTXFILTER`: let through the frames for `addrs` only, 6 bytes each;
+/// none turns the filter off. Returns how many addresses are compared as they
+/// are. More than eight need multicast addresses past those, and the filter is
+/// off (0) if one is not.
+pub fn tun_set_tx_filter(id: u64, flags: u16, addrs: &[u8]) -> Result<u64, i32> {
+    let addrs: Vec<[u8; 6]> = addrs
+        .chunks_exact(6)
+        .filter_map(|addr| addr.first_chunk().copied())
+        .collect();
+    let filter = TapFilter::new(flags, &addrs);
+    tap_by_file(&mut DEVS.lock(), id)?.txflt = filter;
+    Ok(filter.count as u64)
+}
+
+/// `TUNATTACHFILTER`: `insns` is the image of the classic program that `fprog`,
+/// a `struct sock_fprog`, names. Every file attached now has its packets
+/// filtered.
+pub fn tun_attach_filter(id: u64, fprog: [u8; 16], insns: &[u8]) -> Result<(), i32> {
+    let prog =
+        with_shared_alloc(|| cbpf::Program::from_bytes(insns).map(Arc::new)).ok_or(EINVAL)?;
+    let old = {
+        let mut g = DEVS.lock();
+        let dev = tap_by_file(&mut g, id)?;
+        for file in dev.files.iter_mut() {
+            file.nofilter = false;
+        }
+        dev.fprog = fprog;
+        dev.cbpf_prog.replace(prog)
     };
-    dev.queue.push(packet);
+    drop(old);
+    Ok(())
+}
+
+/// `TUNDETACHFILTER`.
+pub fn tun_detach_filter(id: u64) -> Result<(), i32> {
+    let old = tap_by_file(&mut DEVS.lock(), id)?.cbpf_prog.take();
+    drop(old);
+    Ok(())
+}
+
+/// `TUNGETFILTER`: the `struct sock_fprog` of the last `TUNATTACHFILTER`.
+pub fn tun_get_filter(id: u64) -> Result<[u8; 16], i32> {
+    Ok(tap_by_file(&mut DEVS.lock(), id)?.fprog)
+}
+
+/// `TUNSETSTEERINGEBPF` (`steering`) and `TUNSETFILTEREBPF`: the program that
+/// chooses the queue of a frame, and the one that says how much of it is kept.
+/// `None` takes the program away.
+pub fn tun_set_ebpf(
+    id: u64,
+    steering: bool,
+    prog: Option<Arc<dyn SkFilterProg>>,
+) -> Result<(), i32> {
+    let old = {
+        let mut g = DEVS.lock();
+        let (dev, _) = by_file(&mut g, id).ok_or(ENODEV)?;
+        let slot = if steering {
+            &mut dev.steering_prog
+        } else {
+            &mut dev.filter_prog
+        };
+        core::mem::replace(slot, prog)
+    };
+    drop(old);
     Ok(())
 }
 
@@ -868,35 +1755,38 @@ fn tun_hard_start_xmit(
 /// empty. A packet larger than `buf` is truncated as Linux does
 /// (the rest is dropped).
 pub fn tun_read(id: u64, buf: &mut [u8]) -> Result<usize, i32> {
-    let mut g = DEVS.lock();
-    let dev = g.iter_mut().find(|d| d.id == id).ok_or(ENODEV)?;
-    if dev.queue.is_empty() {
-        return Err(EAGAIN);
-    }
-    let packet = dev.queue.remove(0);
+    let (packet, woken) = {
+        let mut g = DEVS.lock();
+        let (dev, queue) = by_file(&mut g, id).ok_or(ENODEV)?;
+        let packet = dev.files[queue].ring.pop_front().ok_or(EAGAIN)?;
+        (packet, dev.consumed(queue))
+    };
     let n = packet.len().min(buf.len());
     buf[..n].copy_from_slice(&packet[..n]);
+    if let Some(txq) = woken {
+        txq.run_wakeups();
+    }
     Ok(n)
 }
 
-/// Packets queued for the chardev reader (poll readiness).
+/// Whether packets are queued for the file `id` (poll readiness).
 pub fn tun_readable(id: u64) -> bool {
     active()
-        && DEVS
-            .lock()
-            .iter()
-            .any(|d| d.id == id && !d.queue.is_empty())
+        && by_file(&mut DEVS.lock(), id)
+            .is_some_and(|(dev, queue)| !dev.files[queue].ring.is_empty())
 }
 
 /// Chardev write: inject one packet as a received frame
 /// (`tun_get_user` → `netif_rx`).
 pub fn tun_write(id: u64, packet: &[u8]) -> Result<usize, i32> {
-    let (name, kind, flags) = DEVS
-        .lock()
-        .iter()
-        .find(|d| d.id == id)
-        .map(|d| (d.name.clone(), d.kind, d.flags))
-        .ok_or(ENODEV)?;
+    let (name, kind, flags, learn) = {
+        let mut g = DEVS.lock();
+        let (dev, _) = by_file(&mut g, id).ok_or(ENODEV)?;
+        // Which file a flow belongs to matters with more than one, and unless
+        // a program chooses it.
+        let learn = dev.files.len() > 1 && dev.steering_prog.is_none();
+        (dev.name.clone(), dev.kind, dev.flags, learn)
+    };
     let name = name.as_str();
     let frame: Vec<u8> = match kind {
         TunKind::Tap => {
@@ -934,7 +1824,14 @@ pub fn tun_write(id: u64, packet: &[u8]) -> Result<usize, i32> {
     };
     if iface::lookup(name).is_some_and(|d| d.link_up) {
         let mut buf = frame;
+        let hash = if learn { flow_hash(&buf) } else { 0 };
         iface::on_native_rx_frame(name, &mut buf);
+        if hash != 0 {
+            let mut g = DEVS.lock();
+            if let Some((dev, queue)) = by_file(&mut g, id) {
+                dev.flow_update(hash, queue);
+            }
+        }
     }
     Ok(packet.len())
 }

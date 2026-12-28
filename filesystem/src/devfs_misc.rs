@@ -263,6 +263,10 @@ impl FileOps for DevBtrfsControl {
 // `narf-net`; frame installs hooks so filesystem keeps no net
 // dependency (same split as bonding_masters).
 
+/// `tun_set_ebpf(id, steering, program)` hook signature: `program` is the file
+/// that the fd names, which may be no program (-EINVAL).
+pub type TunSetEbpfFn = fn(u64, bool, Option<alloc::sync::Arc<dyn FileOps>>) -> Result<(), i32>;
+
 /// `tun_set_owner_group(id, owner, group)` hook signature.
 pub type SetOwnerGroupFn = fn(u64, Option<u32>, Option<u32>) -> Result<(), i32>;
 
@@ -293,8 +297,8 @@ impl core::fmt::Debug for TunIffCaller<'_> {
 pub type TunSetIffFn =
     fn(&str, u16, &TunIffCaller<'_>) -> Result<(u64, alloc::string::String), i32>;
 
-/// Hooks frame installs for `/dev/net/tun`. All but `set_iff` take the id
-/// `set_iff` returned.
+/// Hooks frame installs for `/dev/net/tun`. The functions but `set_iff` take
+/// the id `set_iff` returned, which is that of the attached file.
 #[derive(Clone, Copy, Debug)]
 pub struct TunHooks {
     /// Create or attach to a device.
@@ -303,6 +307,21 @@ pub struct TunHooks {
     pub detach: fn(u64),
     /// The name that the device has now; `None` when it is gone.
     pub name: fn(u64) -> Option<alloc::string::String>,
+    /// The `ifr_flags` of `TUNGETIFF`.
+    pub flags: fn(u64) -> Option<u16>,
+    /// What `TUNGETFEATURES` answers.
+    pub features: u32,
+    /// `TUNSETTXFILTER` with `struct tun_filter`'s flags and addresses.
+    pub set_tx_filter: fn(u64, u16, &[u8]) -> Result<u64, i32>,
+    /// `TUNATTACHFILTER` with the `struct sock_fprog` and the instructions
+    /// that it names.
+    pub attach_filter: fn(u64, [u8; 16], &[u8]) -> Result<(), i32>,
+    /// `TUNDETACHFILTER`.
+    pub detach_filter: fn(u64) -> Result<(), i32>,
+    /// `TUNGETFILTER`.
+    pub get_filter: fn(u64) -> Result<[u8; 16], i32>,
+    /// `TUNSETSTEERINGEBPF` and `TUNSETFILTEREBPF`.
+    pub set_ebpf: TunSetEbpfFn,
     /// `tun_read(id, buf) -> bytes or errno` (EAGAIN when empty).
     pub read: fn(u64, &mut [u8]) -> Result<usize, i32>,
     /// `tun_write(id, packet) -> bytes or errno`.
@@ -380,10 +399,74 @@ impl DevTun {
         }
     }
 
-    /// The id of the attached device; -EBADFD without one.
+    /// The id of the file on its device; -EBADFD without one.
     fn device(&self) -> Result<u64, FsError> {
         let attached = *self.attached.lock();
         attached.ok_or(FsError::BadFileState)
+    }
+
+    /// The id of the file on a tap; -EINVAL on a tun device, which has no
+    /// filter by address or classic program.
+    fn tap(&self) -> Result<u64, FsError> {
+        const IFF_TAP: u16 = 0x0002;
+        let id = self.device()?;
+        let flags = (tun_hooks()?.flags)(id).ok_or(FsError::BadFileState)?;
+        if flags & IFF_TAP == 0 {
+            return Err(FsError::InvalidData);
+        }
+        Ok(id)
+    }
+
+    /// `update_filter`'s copy of `struct tun_filter`.
+    fn set_tx_filter(&self, arg: u64, context: &dyn crate::IoctlContext) -> Result<u64, FsError> {
+        let id = self.tap()?;
+        let mut head = [0u8; 4];
+        context.read(arg, &mut head)?;
+        let flags = u16::from_ne_bytes([head[0], head[1]]);
+        let count = u16::from_ne_bytes([head[2], head[3]]);
+        let mut addrs = alloc::vec![0u8; usize::from(count) * 6];
+        if count != 0 {
+            context.read(user_offset(arg, 4)?, &mut addrs)?;
+        }
+        (tun_hooks()?.set_tx_filter)(id, flags, &addrs).map_err(errno_to_fs)
+    }
+
+    /// `tun_attach_filter`, with `bpf_check_basics_ok` of
+    /// `bpf_prog_create_from_user`.
+    fn attach_filter(&self, arg: u64, context: &dyn crate::IoctlContext) -> Result<u64, FsError> {
+        const BPF_MAXINSNS: usize = 4096;
+        let id = self.tap()?;
+        let mut fprog = [0u8; 16];
+        context.read(arg, &mut fprog)?;
+        let len = usize::from(u16::from_ne_bytes([fprog[0], fprog[1]]));
+        let filter = u64::from_ne_bytes([
+            fprog[8], fprog[9], fprog[10], fprog[11], fprog[12], fprog[13], fprog[14], fprog[15],
+        ]);
+        if filter == 0 || len == 0 || len > BPF_MAXINSNS {
+            return Err(FsError::InvalidData);
+        }
+        let mut insns = alloc::vec![0u8; len * 8];
+        context.read(filter, &mut insns)?;
+        (tun_hooks()?.attach_filter)(id, fprog, &insns).map_err(errno_to_fs)?;
+        Ok(0)
+    }
+
+    /// `tun_set_ebpf`: the fd at `arg`, or -1 to take the program away.
+    fn set_ebpf(
+        &self,
+        steering: bool,
+        arg: u64,
+        context: &dyn crate::IoctlContext,
+    ) -> Result<u64, FsError> {
+        let id = self.device()?;
+        let mut fd = [0u8; 4];
+        context.read(arg, &mut fd)?;
+        let program = match i32::from_ne_bytes(fd) {
+            -1 => None,
+            fd => Some(context.file(fd)?),
+        };
+        (tun_hooks()?.set_ebpf)(id, steering, program).map_err(errno_to_fs)?;
+        Ok(0)
     }
 
     /// `TUNSETIFF`, with the ifreq it reports back.
@@ -429,6 +512,11 @@ impl DevTun {
     }
 }
 
+/// The user address `offset` bytes after `arg`.
+fn user_offset(arg: u64, offset: u64) -> Result<u64, FsError> {
+    arg.checked_add(offset).ok_or(FsError::BadAddress)
+}
+
 /// `strcpy(ifr->ifr_name, tun->dev->name)`, NUL-padded to `IFNAMSIZ`.
 fn put_ifr_name(ifr: &mut [u8; 40], name: &str) {
     let len = name.len().min(15);
@@ -457,7 +545,14 @@ const TUNSETIFF: u32 = 0x4004_54ca;
 const TUNSETPERSIST: u32 = 0x4004_54cb;
 const TUNSETOWNER: u32 = 0x4004_54cc;
 const TUNSETGROUP: u32 = 0x4004_54ce;
+const TUNGETFEATURES: u32 = 0x8004_54cf;
+const TUNSETTXFILTER: u32 = 0x4004_54d1;
 const TUNGETIFF: u32 = 0x8004_54d2;
+const TUNATTACHFILTER: u32 = 0x4010_54d5;
+const TUNDETACHFILTER: u32 = 0x4010_54d6;
+const TUNGETFILTER: u32 = 0x8010_54db;
+const TUNSETSTEERINGEBPF: u32 = 0x8004_54e0;
+const TUNSETFILTEREBPF: u32 = 0x8004_54e1;
 
 impl FileOps for DevTun {
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
@@ -545,14 +640,36 @@ impl FileOps for DevTun {
                     context.read(arg, &mut ifr)?;
                     if cmd == TUNGETIFF {
                         let id = self.device()?;
-                        let name = (tun_hooks()?.name)(id).ok_or(FsError::BadFileState)?;
+                        let hooks = tun_hooks()?;
+                        let name = (hooks.name)(id).ok_or(FsError::BadFileState)?;
+                        let flags = (hooks.flags)(id).ok_or(FsError::BadFileState)?;
                         put_ifr_name(&mut ifr, &name);
+                        ifr[16..18].copy_from_slice(&flags.to_ne_bytes());
                     } else {
                         self.set_iff(&mut ifr, context)?;
                     }
                     context.write(arg, &ifr)?;
                     Ok(0)
                 }
+                TUNGETFEATURES => {
+                    context.write(arg, &tun_hooks()?.features.to_ne_bytes())?;
+                    Ok(0)
+                }
+                TUNSETTXFILTER => self.set_tx_filter(arg, context),
+                TUNATTACHFILTER => self.attach_filter(arg, context),
+                TUNDETACHFILTER => {
+                    let id = self.tap()?;
+                    (tun_hooks()?.detach_filter)(id).map_err(errno_to_fs)?;
+                    Ok(0)
+                }
+                TUNGETFILTER => {
+                    let id = self.tap()?;
+                    let fprog = (tun_hooks()?.get_filter)(id).map_err(errno_to_fs)?;
+                    context.write(arg, &fprog)?;
+                    Ok(0)
+                }
+                TUNSETSTEERINGEBPF => self.set_ebpf(true, arg, context),
+                TUNSETFILTEREBPF => self.set_ebpf(false, arg, context),
                 TUNSETPERSIST | TUNSETOWNER | TUNSETGROUP => {
                     // An attached file is all Linux asks for here: attaching
                     // is what `tun_not_capable` guards.

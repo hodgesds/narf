@@ -634,6 +634,19 @@ fn install_procfs_net_hooks() {
         },
         detach: narf_net::tun_pi::tun_detach,
         name: narf_net::tun_pi::tun_name,
+        flags: narf_net::tun_pi::tun_flags,
+        features: narf_net::tun_pi::TUN_GET_FEATURES,
+        set_tx_filter: narf_net::tun_pi::tun_set_tx_filter,
+        attach_filter: narf_net::tun_pi::tun_attach_filter,
+        detach_filter: narf_net::tun_pi::tun_detach_filter,
+        get_filter: narf_net::tun_pi::tun_get_filter,
+        set_ebpf: |id, steering, program| {
+            let program = match program {
+                Some(file) => Some(narf_bpf::socket_filter_from_file(&*file).ok_or(22)?),
+                None => None,
+            };
+            narf_net::tun_pi::tun_set_ebpf(id, steering, program)
+        },
         read: narf_net::tun_pi::tun_read,
         write: narf_net::tun_pi::tun_write,
         set_persist: narf_net::tun_pi::tun_set_persist,

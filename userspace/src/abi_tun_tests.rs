@@ -92,6 +92,19 @@ impl Devices {
             },
             detach: narf_net::tun_pi::tun_detach,
             name: narf_net::tun_pi::tun_name,
+            flags: narf_net::tun_pi::tun_flags,
+            features: narf_net::tun_pi::TUN_GET_FEATURES,
+            set_tx_filter: narf_net::tun_pi::tun_set_tx_filter,
+            attach_filter: narf_net::tun_pi::tun_attach_filter,
+            detach_filter: narf_net::tun_pi::tun_detach_filter,
+            get_filter: narf_net::tun_pi::tun_get_filter,
+            set_ebpf: |id, steering, program| {
+                let program = match program {
+                    Some(file) => Some(narf_bpf::socket_filter_from_file(&*file).ok_or(22)?),
+                    None => None,
+                };
+                narf_net::tun_pi::tun_set_ebpf(id, steering, program)
+            },
             read: narf_net::tun_pi::tun_read,
             write: narf_net::tun_pi::tun_write,
             set_persist: narf_net::tun_pi::tun_set_persist,
@@ -215,6 +228,9 @@ fn smoke_abi_tun_attach_state_and_lifetime() -> TestResult {
         frame[12] = 0x08;
         frame[14] = 0x45;
         let device = narf_net::iface::lookup("abitun0").ok_or("abitun0 is not registered")?;
+        if device.tx_queue_len != 500 {
+            return Err("tx_queue_len of a new device is not TUN_READQ_SIZE");
+        }
         if device.xmit(&frame).is_err()
             || read(fd, &mut buf) != 20
             || buf[..20] != frame[14..]
@@ -260,6 +276,89 @@ fn smoke_abi_tun_attach_state_and_lifetime() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/tun", smoke_abi_tun_attach_state_and_lifetime);
+
+/// `TUNGETFEATURES`, the flags of `TUNGETIFF`, and the filters:
+/// `TUNSETTXFILTER` returns how many addresses it compares, it and the classic
+/// filter are for taps, and a program's fd is -1 for none, EBADF for no file
+/// and EINVAL for one that is no socket filter.
+fn smoke_abi_tun_features_and_filters() -> TestResult {
+    const TUNGETFEATURES: u64 = 0x8004_54cf;
+    const TUNSETTXFILTER: u64 = 0x4004_54d1;
+    const TUNATTACHFILTER: u64 = 0x4010_54d5;
+    const TUNDETACHFILTER: u64 = 0x4010_54d6;
+    const TUNGETFILTER: u64 = 0x8010_54db;
+    const TUNSETSTEERINGEBPF: u64 = 0x8004_54e0;
+    const TUNSETFILTEREBPF: u64 = 0x8004_54e1;
+    const IFF_BACKPRESSURE: u16 = 0x0080;
+    const IFF_PERSIST: u16 = 0x0800;
+    const EBADF: i64 = -9;
+    with_setup(|| {
+        let _devices = Devices::none();
+        let tap = open()?;
+        let mut features = 0u32;
+        if ioctl(tap, TUNGETFEATURES, (&raw mut features) as u64) != 0
+            || features & u32::from(IFF_BACKPRESSURE | IFF_TUN | IFF_TAP | IFF_NO_PI)
+                != u32::from(IFF_BACKPRESSURE | IFF_TUN | IFF_TAP | IFF_NO_PI)
+        {
+            return Err("TUNGETFEATURES on a file without a device");
+        }
+        let flags = IFF_TAP | IFF_BACKPRESSURE;
+        if set_iff(tap, "abitap0", flags) != 0 || ioctl(tap, TUNSETPERSIST, 1) != 0 {
+            return Err("root could not make a tap");
+        }
+        let get_flags = |fd: u64| {
+            let mut ifr = [0u8; 40];
+            let result = ioctl(fd, TUNGETIFF, ifr.as_mut_ptr() as u64);
+            (result == 0).then(|| u16::from_ne_bytes([ifr[16], ifr[17]]))
+        };
+        // Without a classic filter IFF_NOFILTER, the bit of IFF_NO_PI, is set.
+        if get_flags(tap) != Some(flags | IFF_PERSIST | IFF_NO_PI) {
+            return Err("the flags of TUNGETIFF");
+        }
+
+        let mut filter = [0u8; 16];
+        filter[2..4].copy_from_slice(&2u16.to_ne_bytes());
+        let at = filter.as_ptr() as u64;
+        if ioctl(tap, TUNSETTXFILTER, at) != 2 {
+            return Err("TUNSETTXFILTER does not return the addresses it compares");
+        }
+        // ret #-1
+        let insns: [u8; 8] = [0x06, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
+        let mut fprog = [0u8; 16];
+        fprog[8..].copy_from_slice(&(insns.as_ptr() as u64).to_ne_bytes());
+        let empty = ioctl(tap, TUNATTACHFILTER, fprog.as_ptr() as u64);
+        fprog[..2].copy_from_slice(&1u16.to_ne_bytes());
+        let taken = ioctl(tap, TUNATTACHFILTER, fprog.as_ptr() as u64);
+        let mut back = [0u8; 16];
+        if (empty, taken) != (EINVAL, 0)
+            || ioctl(tap, TUNGETFILTER, back.as_mut_ptr() as u64) != 0
+            || back != fprog
+            || get_flags(tap) != Some(flags | IFF_PERSIST)
+            || ioctl(tap, TUNDETACHFILTER, 0) != 0
+            || get_flags(tap) != Some(flags | IFF_PERSIST | IFF_NO_PI)
+        {
+            return Err("TUNATTACHFILTER, TUNGETFILTER or TUNDETACHFILTER");
+        }
+        let tun = open()?;
+        if set_iff(tun, "abitun0", TUN) != 0
+            || ioctl(tun, TUNSETTXFILTER, at) != EINVAL
+            || ioctl(tun, TUNATTACHFILTER, fprog.as_ptr() as u64) != EINVAL
+            || ioctl(tun, TUNDETACHFILTER, 0) != EINVAL
+        {
+            return Err("a filter for taps was taken for a tun device");
+        }
+        for cmd in [TUNSETSTEERINGEBPF, TUNSETFILTEREBPF] {
+            let set = |fd: i32| ioctl(tun, cmd, (&raw const fd) as u64);
+            if (set(-1), set(1000), set(tap as i32)) != (0, EBADF, EINVAL) {
+                return Err("a program that is none, no file, or no program");
+            }
+        }
+        close(tun);
+        close(tap);
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/tun", smoke_abi_tun_features_and_filters);
 
 /// `sock_net(&tfile->sk)`: a file works in the network namespace it was opened
 /// in, whoever uses it. The owner of a new namespace makes devices there and

@@ -5042,7 +5042,8 @@ interfaces have no `dev_t` and therefore no per-interface devfs node (Linux
 also controls them through sockets, ioctl, and rtnetlink). `/dev/net/tun`
 (`devfs_misc::DevTun`, mode 0666) makes a file per open, which keeps the
 opener's network namespace (`IoctlContext::net_ns`). The device core is reached
-through `install_tun_hooks(TunHooks { set_iff, detach, name, read, write,
+through `install_tun_hooks(TunHooks { set_iff, detach, name, flags, features,
+set_tx_filter, attach_filter, detach_filter, get_filter, set_ebpf, read, write,
 set_persist, set_owner_group, readable })`: `set_iff(name, flags,
 &TunIffCaller { net_ns_id, net_admin, euid, in_egroup }) -> (id, name)` decides
 who may create or attach (net spec, "TUN/TAP devices"), and the file uses the

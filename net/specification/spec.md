@@ -4507,11 +4507,29 @@ attached to: -EBUSY with `IFF_TUN_EXCL`, -EINVAL for another kind or another
 (`tun_not_capable`; CAP_NET_ADMIN over the namespace passes, and a device given
 to nobody has no limit), -EBUSY when a single-queue device has its file, -E2BIG
 past 256 files. Otherwise the device is created, which needs CAP_NET_ADMIN
-(-EPERM) and a name `dev_valid_name` takes (-EINVAL). `tun_detach(id)` ends an
-attachment: with the last one the queued packets go, and the device too unless
-`tun_set_persist` kept it; a kept device has no carrier until a file attaches
-again. The devices of a network namespace are deleted with it. `RTNLGRP_LINK`
+(-EPERM) and a name `dev_valid_name` takes (-EINVAL). The id is that of the
+attached file. `tun_detach(id)` ends an attachment: the packets queued for the
+file go, and with the last file the device unless `tun_set_persist` kept it; a
+kept device has no carrier until a file attaches again. The devices of a network namespace are deleted with it. `RTNLGRP_LINK`
 gets an `RTM_NEWLINK` for a device created and an `RTM_DELLINK` for one removed.
+
+Each attached file is one queue. A frame goes to the queue that the program of
+`TUNSETSTEERINGEBPF` chooses, else to the file that wrote the flow's last packet
+in the last three seconds, else to one by the flow's hash; the last file takes
+over the queue of one that leaves. A queue's ring holds `tx_queue_len` packets,
+`TUN_READQ_SIZE` (500) for a new device; `tun_device_event` resizes the rings and
+keeps the oldest packets. A full ring drops the frame, unless the device has
+`IFF_BACKPRESSURE`: then it has a transmit-queue contract (`txq::TxBackpressure`),
+the ring that fills stops its queue, frames wait in the qdisc, and the queue goes
+on when half of the ring or all of it was read.
+
+`tun_net_xmit` runs the filters in this order: the addresses of `TUNSETTXFILTER`
+(eight compared, multicast ones past them by hash; taps only), the classic
+program of `TUNATTACHFILTER` (taps only; not for a file attached with
+`IFF_NOFILTER`, which is the bit of `IFF_NO_PI`), and the socket-filter program of
+`TUNSETFILTEREBPF`. A program answers how many bytes are kept, 0 to drop.
+`TUNGETFEATURES` lists the `TUNSETIFF` flags there are. Not there: `IFF_VNET_HDR`
+(-EOPNOTSUPP), `IFF_NAPI`, `IFF_NO_CARRIER`, `TUNSETQUEUE`, `TUNSETOFFLOAD`.
 
 `iface::try_register*` refuse a `%d` template whose name would pass `IFNAMSIZ`
 with -ENFILE.
