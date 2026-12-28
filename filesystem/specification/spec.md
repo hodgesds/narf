@@ -3252,7 +3252,8 @@ description is missing or incomplete. `cpu<N>/cpu_capacity`, on both
 architectures, is the capacity that the scheduler uses
 (`narf_scheduler::cpu_capacity`), 1024 for the best CPU and for equal ones. On
 arm64 it is `capacity-dmips-mhz` from the CPUs `cpu-map` references, scaled to
-1024, or with ACPI the highest performance in the CPUs' `_CPC`, scaled alike. `cpu<N>/regs/identification/{midr_el1,revidr_el1,aidr_el1}` are the
+1024, or with ACPI the highest performance in the CPUs' `_CPC`, scaled alike.
+`cpu<N>/regs/identification/{midr_el1,revidr_el1,aidr_el1}` are the
 registers the CPU recorded, by the first of which perf finds its event tables;
 `smidr_el1` is absent. The global `cpufreq/` exists with no driver.
 
