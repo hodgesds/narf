@@ -125,6 +125,7 @@ use crate::FsError;
 use narf_memory::memcg::FileReclaimed;
 use narf_memory::reclaim::ReclaimCtx;
 use narf_memory::vmstat::ReclaimTally;
+use narf_memory::workingset;
 
 // Allocation under `Inner` (see the module docs) is only deadlock-free while
 // the global allocator never runs a shrinker inline. This is a cross-crate
@@ -335,6 +336,7 @@ pub fn register_for_reclaim(cache: &Arc<PageCache>) {
         }
     }
     if !SHRINKER_REGISTERED.swap(true, Ordering::AcqRel) {
+        workingset::init();
         narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
             name: "page-cache",
             holds: narf_memory::reclaim::Holds::File,
@@ -867,7 +869,13 @@ struct Inner {
     /// The folio of the last hit. The next ones on it are the same use of it, as when a
     /// file is read in small pieces (`filemap_read` marks a folio once then).
     last_hit: Option<PageKey>,
+    /// The number of the cache in the table of pages that reclaim took; 0 before the
+    /// first one.
+    id: u64,
 }
+
+/// The last [`Inner::id`] that was given out.
+static LAST_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Why a resident folio left the index, for [`Inner::untag`].
 struct Untagged {
@@ -876,6 +884,14 @@ struct Untagged {
 }
 
 impl Inner {
+    /// The file of `key`, as [`narf_memory::workingset`] knows it.
+    fn file_of(&mut self, key: PageKey) -> workingset::File {
+        if self.id == 0 {
+            self.id = LAST_ID.fetch_add(1, Ordering::Relaxed) + 1;
+        }
+        workingset::File::new(self.id, key.fs_id, key.inode)
+    }
+
     /// The folio at `base` was found for a user of it (`folio_mark_accessed`).
     fn mark_accessed(&mut self, base: PageKey, folio: &CacheFolio) {
         if self.last_hit != Some(base) {
@@ -1332,6 +1348,7 @@ impl PageCache {
                 towrite: TcbSet::new(),
                 writeback: TcbSet::new(),
                 last_hit: None,
+                id: 0,
             }),
             max_pages,
             next_ticket: AtomicU64::new(1),
@@ -1555,6 +1572,7 @@ impl PageCache {
         let waiters;
         {
             let mut g = self.inner.lock();
+            let file = g.file_of(head);
             let Some(slot) = g.folios.get_mut(&head) else {
                 return false;
             };
@@ -1562,6 +1580,8 @@ impl PageCache {
                 SlotState::Filling { ticket: t, .. } if *t == ticket => {}
                 _ => return false,
             }
+            // Before anybody else can find it (`filemap_add_folio`).
+            file.refault(head.page_off, folio.frame.start_address(), page_count);
             let old = core::mem::replace(
                 &mut slot.state,
                 SlotState::Resident {
@@ -1907,7 +1927,7 @@ impl PageCache {
                     ring.push_back((k, queued)); // not currently evictable — keep
                 }
                 Some(slot) => {
-                    if !Self::stays(slot) {
+                    if !Self::stays(slot, 0) {
                         victim = Some(k); // cold + clean → evict
                         break;
                     }
@@ -1931,11 +1951,12 @@ impl PageCache {
         victim.map_or((0, None), |key| Self::evict(inner, key, tally))
     }
 
-    /// Whether the folio of `slot` has another chance: it was used since the last sweep,
-    /// which clears the bit, or it is active.
-    fn stays(slot: &mut Slot) -> bool {
+    /// Whether the folio of `slot` has another chance in a pass for the cgroup `memcg` or
+    /// for all: it was used since the last sweep, which clears the bit, or it is active.
+    fn stays(slot: &mut Slot, memcg: u32) -> bool {
         let active = slot.folio().is_some_and(|folio| {
-            narf_memory::active::passes_over(folio.frame.start_address(), folio.page_count())
+            let (phys, pages) = (folio.frame.start_address(), folio.page_count());
+            narf_memory::active::passes_over(memcg, phys, pages)
         });
         core::mem::take(&mut slot.referenced) || active
     }
@@ -1954,8 +1975,12 @@ impl PageCache {
             inner.towrite.remove(&key);
         }
         if let Some(folio) = slot.folio() {
+            let phys = folio.frame.start_address();
             writeback::node_stat_mod(folio.node(), NodeStat::FilePages, -(pages as i64));
-            tally.stolen(folio.frame.start_address(), pages);
+            tally.stolen(phys, pages);
+            if tally.makes_room() {
+                inner.file_of(key).evicted(key.page_off, phys, pages);
+            }
         }
         (pages, Some(slot))
     }
@@ -2490,6 +2515,8 @@ impl PageCache {
                 }
                 wake.extend(untagged.waiters);
             }
+            // What reclaim took of the range earlier is not to come back either.
+            g.file_of(lo).forget(first_page, end_page);
             g.drop_stale_entries(removed.len());
         }
         // Frames return to the buddy (when last referenced) outside the lock.
@@ -2581,6 +2608,8 @@ impl PageCache {
                 }
                 wake.extend(untagged.waiters);
             }
+            // What reclaim took of the range earlier is not to come back either.
+            g.file_of(lo).forget(first_page, end_page);
             g.drop_stale_entries(removed.len());
         }
         if cancelled_pages > 0 {
@@ -2797,7 +2826,7 @@ impl PageCache {
                         slot.met_by(tally);
                     }
                     let takes = within && Self::evictable(slot, nr - freed);
-                    if takes && (priority == 0 || !Self::stays(slot)) {
+                    if takes && (priority == 0 || !Self::stays(slot, memcg)) {
                         let (pages, slot) = Self::evict(g, key, tally);
                         evicted = slot;
                         freed += pages;

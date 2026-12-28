@@ -233,7 +233,9 @@ pub(crate) const REFERENCED: u32 = 1 << 27;
 pub(crate) const READAHEAD: u32 = 1 << 26;
 /// `folio_test_ksm`: KSM merged it, and it is in the stable tree.
 pub(crate) const KSM: u32 = 1 << 25;
-const MEMCG_MASK: u32 = KSM - 1;
+/// `PG_workingset`: it was active once ([`crate::workingset`]).
+pub(crate) const WORKINGSET: u32 = 1 << 24;
+const MEMCG_MASK: u32 = WORKINGSET - 1;
 
 /// The word of a frame that holds `kind` and is charged to `memcg`, or 0 for none.
 pub(crate) const fn frame_word(memcg: u32, kind: PageKind) -> u32 {
@@ -309,6 +311,19 @@ pub enum VmEvent {
     /// `NR_VMSCAN_IMMEDIATE`: dirty pages of files that reclaim met, and left to the
     /// flusher.
     VmscanImmediate,
+    /// `WORKINGSET_REFAULT_ANON`: pages that came back from swap ([`crate::workingset`]).
+    WorkingsetRefaultAnon,
+    /// `WORKINGSET_REFAULT_FILE`: pages of files that were read again after reclaim took
+    /// them.
+    WorkingsetRefaultFile,
+    /// `WORKINGSET_ACTIVATE_ANON`: those that came back so soon that they are active.
+    WorkingsetActivateAnon,
+    /// `WORKINGSET_ACTIVATE_FILE`.
+    WorkingsetActivateFile,
+    /// `WORKINGSET_RESTORE_ANON`: those of them that were active before.
+    WorkingsetRestoreAnon,
+    /// `WORKINGSET_RESTORE_FILE`.
+    WorkingsetRestoreFile,
     // Counted for the whole machine.
     /// `PGALLOC_DMA32`: pages that the allocator gave out of that zone.
     PgallocDma32,
@@ -395,7 +410,7 @@ pub enum VmEvent {
 
 impl VmEvent {
     /// The last one that is counted for each node.
-    const LAST_OF_NODES: Self = Self::VmscanImmediate;
+    const LAST_OF_NODES: Self = Self::WorkingsetRestoreFile;
 
     /// The place among [`NODE_EVENT_COUNTS`]; `None` for one of the whole machine.
     fn of_nodes(self) -> Option<usize> {
@@ -512,6 +527,8 @@ impl Reclaimer {
 pub struct ReclaimTally {
     by: Option<Reclaimer>,
     of_memcg: bool,
+    /// The pass takes everything because somebody asked for that.
+    drops: bool,
     file: bool,
     /// The node and the cgroup of the last page. Neighbours mostly have the same.
     node: usize,
@@ -526,12 +543,19 @@ impl ReclaimTally {
         Self {
             by: Reclaimer::of(ctx),
             of_memcg: ctx.memcg != 0,
+            drops: ctx.flags.contains(ReclaimFlags::DROP_CACHES),
             file,
             node: 0,
             memcg: 0,
             scanned: 0,
             stolen: 0,
         }
+    }
+
+    /// Whether the pages that the pass takes go for want of room, so that it says
+    /// something if they come back ([`crate::workingset`]).
+    pub fn makes_room(&self) -> bool {
+        !self.drops
     }
 
     /// The pass looks at `pages` pages at `phys`.

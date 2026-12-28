@@ -101,6 +101,7 @@ pub mod text_poke;
 pub mod tlb_shootdown;
 pub mod vmalloc;
 pub mod vmstat;
+pub mod workingset;
 pub mod wx;
 pub mod zpool;
 pub mod zram;

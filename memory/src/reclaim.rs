@@ -2194,7 +2194,8 @@ impl AnonScan {
     /// page without a leaf. One that is active stays for this time ([`crate::active`]).
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) fn takes(&self, phys: PhysAddr, accessed: Option<bool>) -> bool {
-        accessed.is_some_and(|accessed| self.used || crate::active::may_go(phys, accessed))
+        accessed
+            .is_some_and(|accessed| self.used || crate::active::may_go(self.memcg, phys, accessed))
     }
 }
 

@@ -800,8 +800,21 @@ pub fn set_unmap_files_hook(hook: fn(&ReclaimCtx) -> usize);
 /// that it was used again and so is active. Reclaim passes over an active page, and makes
 /// it inactive if the inactive ones of its kind are few on the node.
 pub fn active::mark_accessed(phys: PhysAddr, pages: usize);
-pub fn active::passes_over(phys: PhysAddr, pages: usize) -> bool;
+pub fn active::passes_over(memcg: u32, phys: PhysAddr, pages: usize) -> bool;
 pub fn active::is_active(phys: PhysAddr) -> bool;
+/// Pages that come back soon after reclaim took them (`mm/workingset.c`). A page that is
+/// taken leaves the time of its node's clock behind, an anonymous one beside its swap
+/// slot, one of a file in a table with a place for each page of memory. The clock goes on
+/// by one for each page taken or activated. If no more went by than there are pages in
+/// use, the page is active from the start. The table is made at the first cache that
+/// registers for reclaim and never grows; a page is found by a hash of cache, filesystem,
+/// inode and index, so a wrong match (1 in 2^29) costs an activation, never data.
+pub fn workingset::init();
+pub struct workingset::File(..);
+pub fn workingset::File::new(cache: u64, fs_id: u32, inode: u64) -> File;
+pub fn workingset::File::evicted(self, first: u64, phys: PhysAddr, pages: usize);
+pub fn workingset::File::refault(self, first: u64, phys: PhysAddr, pages: usize);
+pub fn workingset::File::forget(self, first: u64, end: u64);
 /// `nr_mapped`, `nr_dirty` and `nr_writeback` of pages that only mappings of a file
 /// brought in.
 pub fn vmstat::count_file_page_use(phys: PhysAddr, from: FilePageUse, to: FilePageUse);

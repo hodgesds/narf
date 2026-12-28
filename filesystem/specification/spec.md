@@ -2501,8 +2501,12 @@ memory (every tmpfs is `noswap`), are `nr_unevictable`; the rest of the anonymou
 memory and of the page cache is active or inactive: active is what was used again after
 its first use, by a hit in the page cache (hits in a row on one folio are one) or by the
 accessed bit of an anonymous page in two passes of reclaim one after the other, until
-reclaim meets it while inactive ones are few (`inactive_is_low`). `pgactivate`,
-`pgdeactivate` and `pgrefill` count that (`memory/src/active.rs`).
+reclaim meets it while inactive ones are few (`inactive_is_low`), or in a pass for a
+memory cgroup. `pgactivate`, `pgdeactivate` and `pgrefill` count that
+(`memory/src/active.rs`). A page that comes back soon after reclaim took it is active at
+once: `workingset_refault_*`, `workingset_activate_*` and `workingset_restore_*`
+(`memory/src/workingset.rs`). `workingset_nodes` and `workingset_nodereclaim` are 0: there
+are no tree nodes for such pages.
 `/proc/zoneinfo`, `nodeN/vmstat` and `nodeN/meminfo` have them of the node,
 `/proc/vmstat` and `/proc/meminfo` of all (`filesystem/src/node_stat.rs`).
 Reclaimable slab is what the caches in the kernel heap could give back.

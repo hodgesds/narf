@@ -640,6 +640,9 @@ struct SlotCluster {
     /// The memory cgroup charged for each slot, 0 for none (Linux
     /// `swap_cgroup`). Ids fit: they stop at 65535.
     memcgs: TcbVec<u16>,
+    /// What each page left behind when reclaim took it ([`crate::workingset`]), 0 for
+    /// nothing.
+    shadows: TcbVec<u32>,
     /// Slots of this cluster whose count is 0.
     free: usize,
     /// Slots of this cluster that are [`SLOT_BAD`].
@@ -669,9 +672,13 @@ impl SlotCluster {
         let mut memcgs = TcbVec::new();
         memcgs.reserve(usable);
         memcgs.resize(usable, 0);
+        let mut shadows = TcbVec::new();
+        shadows.reserve(usable);
+        shadows.resize(usable, 0);
         Ok(Self {
             refs,
             memcgs,
+            shadows,
             free: usable,
             bad: 0,
             discard: ClusterDiscard::None,
@@ -926,6 +933,7 @@ impl SlotAllocator {
             debug_assert_eq!(*count, 0, "claimed a swap slot in use");
             *count = 1;
         }
+        cluster.shadows[start..start + len].fill(0);
         cluster.free -= len;
         self.used += len as u64;
         self.high_water = self.high_water.max(base + len as u64);
@@ -936,6 +944,16 @@ impl SlotAllocator {
         self.clusters
             .get_mut(index)?
             .refs
+            .get_mut((slot % SLOTS_PER_CLUSTER as u64) as usize)
+    }
+
+    /// What the page of `slot` left behind ([`SlotCluster::shadows`]).
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    fn shadow_mut(&mut self, slot: u64) -> Option<&mut u32> {
+        let index = usize::try_from(slot / SLOTS_PER_CLUSTER as u64).ok()?;
+        self.clusters
+            .get_mut(index)?
+            .shadows
             .get_mut((slot % SLOTS_PER_CLUSTER as u64) as usize)
     }
 
@@ -1666,6 +1684,22 @@ fn charge_victims(victims: &mut Vec<(SwapVictim, PhysAddr)>) -> Vec<u32> {
     charged
 }
 
+/// The pages in `frames` are about to go, to the slots from `base` on: keep what tells
+/// whether they come back soon (`__remove_mapping`). A slot that is not used after all
+/// is made anew before its next use.
+#[cfg(target_arch = "x86_64")]
+fn remember_pages(ty: u8, base: u64, frames: &[PhysAddr]) {
+    let mut swap = SWAP.lock();
+    let Some(area) = swap.area_mut(ty) else {
+        return;
+    };
+    for (slot, phys) in (base..).zip(frames) {
+        if let Some(shadow) = area.slots.shadow_mut(slot) {
+            *shadow = crate::workingset::evicted(*phys, 1);
+        }
+    }
+}
+
 /// Give back charges that no slot carries.
 #[cfg(target_arch = "x86_64")]
 fn uncharge_each(memcgs: &[u32]) {
@@ -2181,6 +2215,7 @@ pub(crate) unsafe fn swap_out_batch_owned(
     //       Evicting -> Swapped (a fault then reads the slot just written),
     //       or refuses a victim a pin or a kernel write reached after
     //       resolution. ──
+    remember_pages(swap_type, base, &frames);
     publish(&resolved, &mut keep);
 
     let kept = keep.iter().filter(|keep| **keep).count();
@@ -2339,6 +2374,7 @@ pub(crate) unsafe fn swap_out_shared_owned(
         release_slots(swap_type, &slot);
         return Ok(0);
     }
+    remember_pages(swap_type, slot[0].raw(), &[phys]);
     let mut gone = 0;
     for index in 0..owners.len() {
         if publish(index) {
@@ -2509,17 +2545,20 @@ pub(crate) fn swap_in_batch_owned(
 
     // Each page returns to the memory cgroup it was swapped out of, which need
     // not be that of the task reading it back (swapoff, a task that moved).
-    let memcgs: Vec<u32> = {
+    let kept: Vec<(u32, u32)> = {
         let mut swap = SWAP.lock();
-        let memcg_of = |(_, entry): &(u64, SwapPte)| {
-            swap.area_mut(entry.swap_type)
-                .and_then(|area| area.slots.memcg_mut(entry.offset))
-                .map_or(0, |at| u32::from(*at))
+        let kept_of = |(_, entry): &(u64, SwapPte)| {
+            let Some(area) = swap.area_mut(entry.swap_type) else {
+                return (0, 0);
+            };
+            let memcg = area.slots.memcg_mut(entry.offset).map_or(0, |at| *at);
+            let shadow = area.slots.shadow_mut(entry.offset).map_or(0, |at| *at);
+            (u32::from(memcg), shadow)
         };
-        expected.iter().map(memcg_of).collect()
+        expected.iter().map(kept_of).collect()
     };
     let mut frames = Vec::with_capacity(requests.len());
-    for memcg in memcgs {
+    for &(memcg, _) in &kept {
         match crate::frame::alloc_swapped_in(memcg, frames.len()) {
             Ok(frame) => frames.push(frame),
             // The caller needs the first page. The others are read ahead, and
@@ -2544,7 +2583,11 @@ pub(crate) fn swap_in_batch_owned(
         return Err(error);
     }
 
-    // While nobody else has them: the leaves below come without an accessed bit.
+    // While nobody else has them.
+    for (phys, (_, shadow)) in phys.iter().zip(&kept) {
+        crate::workingset::refault(*phys, 1, *shadow, false);
+    }
+    // The leaves below come without an accessed bit.
     phys[1..]
         .iter()
         .copied()
@@ -3006,11 +3049,15 @@ pub unsafe fn move_swap_batch(
     {
         let mut swap = SWAP.lock();
         for (slot, (_, old)) in (base..).zip(&old_entries) {
-            let memcg = swap
-                .area_mut(old.swap_type)
-                .map_or(0, |area| area.slots.set_memcg(old.offset, 0));
+            let (memcg, shadow) = swap.area_mut(old.swap_type).map_or((0, 0), |area| {
+                let shadow = area.slots.shadow_mut(old.offset).map_or(0, |at| *at);
+                (area.slots.set_memcg(old.offset, 0), shadow)
+            });
             if let Some(area) = swap.area_mut(target_type) {
                 area.slots.set_memcg(slot, memcg);
+                if let Some(at) = area.slots.shadow_mut(slot) {
+                    *at = shadow;
+                }
             }
         }
     }

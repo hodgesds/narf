@@ -330,13 +330,32 @@ impl NodeUse {
             ("nr_slab_unreclaimable", self.slab - self.slab_reclaimable),
             ("nr_isolated_anon", 0),
             ("nr_isolated_file", 0),
+            // There is a table in place of the nodes of a tree.
             ("workingset_nodes", 0),
-            ("workingset_refault_anon", 0),
-            ("workingset_refault_file", 0),
-            ("workingset_activate_anon", 0),
-            ("workingset_activate_file", 0),
-            ("workingset_restore_anon", 0),
-            ("workingset_restore_file", 0),
+            (
+                "workingset_refault_anon",
+                event(VmEvent::WorkingsetRefaultAnon)
+            ),
+            (
+                "workingset_refault_file",
+                event(VmEvent::WorkingsetRefaultFile)
+            ),
+            (
+                "workingset_activate_anon",
+                event(VmEvent::WorkingsetActivateAnon)
+            ),
+            (
+                "workingset_activate_file",
+                event(VmEvent::WorkingsetActivateFile)
+            ),
+            (
+                "workingset_restore_anon",
+                event(VmEvent::WorkingsetRestoreAnon)
+            ),
+            (
+                "workingset_restore_file",
+                event(VmEvent::WorkingsetRestoreFile)
+            ),
             ("workingset_nodereclaim", 0),
             ("nr_anon_pages", self.anon),
             ("nr_mapped", self.mapped),
