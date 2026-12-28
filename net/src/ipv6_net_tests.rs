@@ -282,6 +282,59 @@ fn errors_are_limited_for_each_destination() -> TestResult {
 }
 kernel_test_in!("net/ipv6_net", errors_are_limited_for_each_destination);
 
+/// `icmp6_ext_append`: with `errors_extension_mask` an error has 128 bytes of the packet and
+/// then the number, an address, the name and the MTU of the device that this came in on.
+fn errors_name_the_device_if_asked_to() -> TestResult {
+    const NAME: &str = "v6net-iio";
+    with_net(0x7636_0093, &[NAME], |net| {
+        let about = packet(global(0, 2), global(0, 1), 17, &[7; 20]);
+        let error = |kind: Icmp6ErrorKind| {
+            ipv6_stack::icmp6_error_rate_limiter().__reset_for_test();
+            let _ = ipv6_stack::send_icmp6_error_in(net, NAME, global(0, 1), kind, &about);
+            let packet = sent().pop().unwrap_or_default();
+            packet.get(IPV6_HDR_LEN..).unwrap_or(&[]).to_vec()
+        };
+        sysctl::set(net, NetKey::IcmpRatelimit, 0);
+        if error(Icmp6ErrorKind::TimeExceeded(0)).len() != 8 + about.len() {
+            return Err("an error has more than the packet without being asked to");
+        }
+        sysctl::set(net, NetKey::IcmpErrorsExtensionMask, 1);
+        if error(Icmp6ErrorKind::ParameterProblem(0, 4)).len() != 8 + about.len() {
+            return Err("an error of another type is extended");
+        }
+        let body = error(Icmp6ErrorKind::TimeExceeded(0));
+        let Some((quoted, extension)) = body.split_at_checked(8 + 128) else {
+            return Err("the packet is not filled up to 128 bytes");
+        };
+        if quoted[4..8] != [16, 0, 0, 0]
+            || quoted[8..8 + about.len()] != about[..]
+            || quoted[8 + about.len()..].iter().any(|b| *b != 0)
+        {
+            return Err("the error does not quote the packet");
+        }
+        if extension.len() != 4 + 52
+            || extension[0] != 0x20
+            || crate::pkt::ones_complement_sum(extension) != 0xffff
+        {
+            return Err("the extension has not its length, version or checksum");
+        }
+        let dev = iface::ifindex_of(NAME).unwrap_or(0);
+        let object = &extension[4..];
+        if object[..4] != [0, 52, 2, 0b1111]
+            || object[4..8] != dev.to_be_bytes()
+            || object[8..12] != [0, 2, 0, 0]
+            || object[12..28] != global(0, 1)
+            || object[28] != 20
+            || !object[29..].starts_with(NAME.as_bytes())
+            || object[48..] != 1500u32.to_be_bytes()
+        {
+            return Err("the object is not about the device");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_net", errors_name_the_device_if_asked_to);
+
 /// The counter `name` of the namespace, or of its device `dev`.
 fn counter(net: u64, dev: Option<&str>, name: &str) -> u64 {
     let text = mib::render(net, dev);

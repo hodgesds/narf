@@ -5420,7 +5420,9 @@ References (public-only, all IETF documents):
   namespace (`narf_lib::sysctl::ipv6_net`), which starts with Linux's. `ipv6::icmp_limit`
   has `icmp.ratelimit` and `ratemask` for each destination beside the bucket of the node,
   which is asked first and gives a token only for a message that its destination may have,
-  and the requests that `icmp.echo_ignore_*` leave unanswered; `ipv6::dst_gc` goes by
+  and the requests that `icmp.echo_ignore_*` leave unanswered. With
+  `icmp.errors_extension_mask` 1, `ipv6::icmp_ext` has Destination Unreachable and Time
+  Exceeded messages say which device the packet came in on (RFC 5837); `ipv6::dst_gc` goes by
   `route.gc_*`.
 - The settings of a device are `narf_lib::sysctl::ipv6`'s (`Key`, with the
   numbers of DEVCONF_*), for `all`, `default` and each device of each network

@@ -43,7 +43,7 @@ use narf_lib::sysctl::neigh6;
 use crate::arp_cache::{NeighCont, PendingTable};
 use crate::ipv6::exthdrs::{self, Chain, Step};
 use crate::ipv6::mib::{self, Icmp6, Ip6, Udp6};
-use crate::ipv6::{anycast, flowlabel, icmp6_sock, icmp_limit, mcast, mld, ndp, slaac};
+use crate::ipv6::{anycast, flowlabel, icmp6_sock, icmp_ext, icmp_limit, mcast, mld, ndp, slaac};
 use crate::netfilter::HOOKS_IN;
 use crate::pkt::{ip_checksum, write_eth_header, ETHERTYPE_IPV6, ETH_HDR_LEN};
 use crate::pkt_ipv6::{
@@ -2735,6 +2735,7 @@ pub fn send_icmp6_error_in(
         return Err(Icmp6SendError::RateLimited);
     }
     let body = kind.body(invoking);
+    let body = icmp_ext::append(net_ns_id, iface_name, &body, invoking).unwrap_or(body);
     let sent = send_icmp6_in(
         net_ns_id,
         iface_name,

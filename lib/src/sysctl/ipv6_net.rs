@@ -55,6 +55,8 @@ pub enum NetKey {
     IcmpEchoIgnoreMulticast,
     IcmpEchoIgnoreAnycast,
     IcmpErrorAnycastAsUnicast,
+    /// Bits of `ICMP_ERR_EXT_*`.
+    IcmpErrorsExtensionMask,
     /// Bytes, as the next.
     FragHighThresh,
     FragLowThresh,
@@ -120,6 +122,8 @@ const TABLE: [(i64, (i64, i64)); COUNT] = [
     (0, U8),
     (0, U8),
     (0, ON_OFF),
+    // `icmpv6_errors_extension_mask_all`.
+    (0, (0, 1)),
     // `IPV6_FRAG_HIGH_THRESH`, `IPV6_FRAG_LOW_THRESH`, `IPV6_FRAG_TIMEOUT`.
     (4 << 20, BYTES),
     (3 << 20, BYTES),
@@ -402,6 +406,10 @@ pub const FILES: &[File] = &[
     file(
         "icmp/error_anycast_as_unicast",
         NetKey::IcmpErrorAnycastAsUnicast,
+    ),
+    file(
+        "icmp/errors_extension_mask",
+        NetKey::IcmpErrorsExtensionMask,
     ),
     file("ip6frag_high_thresh", NetKey::FragHighThresh),
     file("ip6frag_low_thresh", NetKey::FragLowThresh),

@@ -44,6 +44,7 @@ pub(crate) mod exthdrs;
 pub mod flowlabel;
 pub(crate) mod forward;
 pub mod icmp6_sock;
+pub(crate) mod icmp_ext;
 pub(crate) mod icmp_limit;
 mod ifid;
 pub(crate) mod ioam6;
