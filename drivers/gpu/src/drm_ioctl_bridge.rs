@@ -597,7 +597,8 @@ pub struct VirtGpuRenderState {
     /// the submitting task. The syscall layer consumes its own entry right
     /// after dispatch, so concurrent ioctls sharing one DRM fd cannot attach
     /// one another's sync_file fence.
-    pending_execbuf_fences: narf_lib::sync::IrqSafeSpinLock<Vec<(u64, Arc<VirtGpuFence>)>>,
+    pending_execbuf_fences:
+        narf_lib::sync::IrqSafeSpinLock<narf_lib::tcb_map::TcbChunks<(u64, Arc<VirtGpuFence>)>>,
 }
 
 impl core::fmt::Debug for VirtGpuRenderState {
@@ -618,7 +619,9 @@ impl VirtGpuRenderState {
             context_explicit_debug_name: AtomicBool::new(false),
             context_ready: AtomicBool::new(false),
             syncobjs: narf_lib::sync::IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new()),
-            pending_execbuf_fences: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+            pending_execbuf_fences: narf_lib::sync::IrqSafeSpinLock::new(
+                narf_lib::tcb_map::TcbChunks::new(),
+            ),
         }
     }
 
@@ -626,7 +629,9 @@ impl VirtGpuRenderState {
     pub(crate) fn take_execbuf_fence(&self) -> Option<Arc<dyn narf_filesystem::DrmFence>> {
         let task = narf_scheduler::current_task_id().raw();
         let mut pending = self.pending_execbuf_fences.lock();
-        let index = pending.iter().rposition(|(owner, _)| *owner == task)?;
+        // The last one: that of the submission which has just returned.
+        let own = |(at, (owner, _)): (usize, &(u64, _))| (*owner == task).then_some(at);
+        let index = pending.iter().enumerate().filter_map(own).last()?;
         let (_, fence) = pending.swap_remove(index);
         Some(fence)
     }

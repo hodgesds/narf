@@ -22,7 +22,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_filesystem::FsError;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbMap;
 
 use crate::amdgpu_gem::{GemObject, GemState};
 use crate::amdgpu_uapi as uapi;
@@ -100,7 +101,7 @@ pub fn create(gem: &GemState, entries: &[(u32, u32)]) -> Result<BoList, FsError>
 /// Per-open BO lists (`fpriv->bo_list_handles`, an IDR from 1).
 #[derive(Debug)]
 pub struct BoListTable {
-    lists: SharedRegistryLock<Vec<(u32, BoList)>>,
+    lists: IrqSafeSpinLock<TcbMap<u32, BoList>>,
 }
 
 impl Default for BoListTable {
@@ -112,30 +113,22 @@ impl Default for BoListTable {
 impl BoListTable {
     pub const fn new() -> Self {
         BoListTable {
-            lists: SharedRegistryLock::new(Vec::new()),
+            lists: IrqSafeSpinLock::new(TcbMap::new()),
         }
     }
 
     /// `amdgpu_bo_list_get` (ENOENT for an unknown handle).
     pub fn get(&self, handle: u32) -> Result<BoList, FsError> {
-        self.lists
-            .lock()
-            .iter()
-            .find(|(h, _)| *h == handle)
-            .map(|(_, l)| l.clone())
-            .ok_or(FsError::NotFound)
+        let lists = self.lists.lock();
+        lists.get(&handle).cloned().ok_or(FsError::NotFound)
     }
 
     /// `idr_alloc(.., 1, 0)`: the lowest free handle from 1.
     fn insert(&self, list: BoList) -> u32 {
-        // A program decides how many lists there are: grow with the lock free.
-        narf_lib::sync::vec_reserve_outside_shared_lock(&self.lists, 1);
         let mut lists = self.lists.lock();
-        let mut handle = 1;
-        while lists.iter().any(|(h, _)| *h == handle) {
-            handle += 1;
-        }
-        lists.push((handle, list));
+        let taken = lists.keys().zip(1..).take_while(|(h, free)| *h == free);
+        let handle = taken.count() as u32 + 1;
+        lists.insert(handle, list);
         handle
     }
 
@@ -143,11 +136,8 @@ impl BoListTable {
     fn replace(&self, handle: u32, list: BoList) -> Result<(), FsError> {
         let old = {
             let mut lists = self.lists.lock();
-            let slot = lists
-                .iter_mut()
-                .find(|(h, _)| *h == handle)
-                .ok_or(FsError::NotFound)?;
-            core::mem::replace(&mut slot.1, list)
+            let slot = lists.get_mut(&handle).ok_or(FsError::NotFound)?;
+            core::mem::replace(slot, list)
         };
         drop(old);
         Ok(())
@@ -155,13 +145,7 @@ impl BoListTable {
 
     /// `amdgpu_bo_list_destroy`: removing an unknown handle is not an error.
     fn remove(&self, handle: u32) {
-        let old = {
-            let mut lists = self.lists.lock();
-            lists
-                .iter()
-                .position(|(h, _)| *h == handle)
-                .map(|i| lists.swap_remove(i))
-        };
+        let old = self.lists.lock().remove(&handle);
         drop(old);
     }
 

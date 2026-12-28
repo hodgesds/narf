@@ -1756,8 +1756,8 @@ fn replaced_by_cpu(replaced: &mut narf_lib::tcb_arena::TcbArc<GemPlacement>) {
 }
 
 /// VRAM that an engine still wipes for its release, by card.
-static WIPES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u32, Weak<dyn Send + Sync>)>> =
-    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+static WIPES: IrqSafeSpinLock<narf_lib::tcb_map::TcbChunks<(u32, Weak<dyn Send + Sync>)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_map::TcbChunks::new());
 
 /// `amdgpu_bo_release_notify`, and `amdgpu_move_blit` for the VRAM that a
 /// buffer leaves: the card's engine zeroes the range, which goes back to its
@@ -1828,12 +1828,13 @@ impl Drop for GemPlacement {
 /// One open's GEM handles, and the open's identity for accounting.
 #[derive(Debug)]
 struct GemTable {
-    handles: IrqSafeSpinLock<crate::tcb_map::TcbMap<u32, narf_lib::tcb_arena::TcbArc<GemObject>>>,
+    handles:
+        IrqSafeSpinLock<narf_lib::tcb_map::TcbMap<u32, narf_lib::tcb_arena::TcbArc<GemObject>>>,
     client: accounting::Client,
 }
 impl core::ops::Deref for GemTable {
     type Target =
-        IrqSafeSpinLock<crate::tcb_map::TcbMap<u32, narf_lib::tcb_arena::TcbArc<GemObject>>>;
+        IrqSafeSpinLock<narf_lib::tcb_map::TcbMap<u32, narf_lib::tcb_arena::TcbArc<GemObject>>>;
     fn deref(&self) -> &Self::Target {
         &self.handles
     }
@@ -2685,9 +2686,7 @@ impl GemState {
         let table = self.table();
         // drm_file_update_pid: the process using the open now.
         table.client.touch();
-        crate::tcb_map::lock_with_room(&table.handles, 1)
-            .map_err(|()| FsError::OutOfMemory)?
-            .insert(handle, object);
+        table.handles.lock().insert(handle, object);
         Ok(handle)
     }
 
@@ -2792,7 +2791,7 @@ impl GemState {
             return table.clone();
         }
         let fresh = narf_lib::tcb_arena::TcbArc::new(GemTable {
-            handles: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),
+            handles: IrqSafeSpinLock::new(narf_lib::tcb_map::TcbMap::new()),
             client: accounting::Client::new(),
         });
         let table = self

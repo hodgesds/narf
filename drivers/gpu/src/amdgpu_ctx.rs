@@ -189,7 +189,7 @@ impl Health {
 }
 
 /// Contexts by id, each with its health.
-type Contexts = crate::tcb_map::TcbSortedMap<u32, (Context, narf_lib::tcb_arena::TcbArc<Health>)>;
+type Contexts = narf_lib::tcb_map::TcbMap<u32, (Context, narf_lib::tcb_arena::TcbArc<Health>)>;
 
 /// Per-open context table (`fpriv->ctx_mgr`).
 #[derive(Debug)]
@@ -253,9 +253,7 @@ impl CtxState {
             narf_lib::tcb_arena::TcbArc::new(Health::default()),
         );
         let mut g = self.contexts.lock();
-        let contexts = g.get_or_insert_with(crate::tcb_map::TcbSortedMap::new);
-        contexts.try_reserve(1).map_err(|()| FsError::OutOfMemory)?;
-        contexts.insert(id, context);
+        g.get_or_insert_with(Contexts::new).insert(id, context);
         Ok(id)
     }
 

@@ -2014,8 +2014,8 @@ impl Drop for PendingCharge {
 struct Handles {
     next: u32,
     bytes: u64,
-    objects: crate::tcb_map::TcbMap<u32, narf_lib::tcb_arena::TcbArc<GemObject>>,
-    reserved: crate::tcb_map::TcbMap<u32, u64>,
+    objects: narf_lib::tcb_map::TcbMap<u32, narf_lib::tcb_arena::TcbArc<GemObject>>,
+    reserved: narf_lib::tcb_map::TcbMap<u32, u64>,
 }
 
 #[derive(Debug)]
@@ -2037,8 +2037,8 @@ impl GemState {
             handles: IrqSafeSpinLock::new(Handles {
                 next: HANDLE_BASE,
                 bytes: 0,
-                objects: crate::tcb_map::TcbMap::new(),
-                reserved: crate::tcb_map::TcbMap::new(),
+                objects: narf_lib::tcb_map::TcbMap::new(),
+                reserved: narf_lib::tcb_map::TcbMap::new(),
             }),
         }
     }
@@ -2121,10 +2121,6 @@ impl GemState {
     ) -> Result<(), FsError> {
         let size = object.size;
         let mut handles = self.handles.lock();
-        handles
-            .objects
-            .try_reserve(1)
-            .map_err(|()| FsError::OutOfMemory)?;
         handles.objects.insert(handle, object);
         handles.bytes += size;
         Ok(())
@@ -2453,10 +2449,6 @@ impl GemState {
             {
                 return Err(FsError::InvalidData);
             }
-            handles
-                .reserved
-                .try_reserve(1)
-                .map_err(|()| FsError::OutOfMemory)?;
             let handle = handles.next;
             handles.next = handle.checked_add(1).ok_or(FsError::OutOfMemory)?;
             assert!(handles.reserved.insert(handle, size).is_none());
@@ -2577,9 +2569,7 @@ impl GemState {
         let result = match (existing, next) {
             // A racing reimport won; this attachment detaches below.
             (Some(handle), _) => Ok(handle),
-            (None, Some(next))
-                if self.capacity(&handles, size) && handles.objects.try_reserve(1).is_ok() =>
-            {
+            (None, Some(next)) if self.capacity(&handles, size) => {
                 let handle = handles.next;
                 handles.next = next;
                 handles.objects.insert(handle, object.clone());
@@ -2608,7 +2598,7 @@ impl GemState {
         {
             return Ok(*handle);
         }
-        if !self.capacity(&handles, object.size) || handles.objects.try_reserve(1).is_err() {
+        if !self.capacity(&handles, object.size) {
             return Err(FsError::OutOfMemory);
         }
         let handle = handles.next;
@@ -2784,10 +2774,6 @@ impl VramPublication<'_> {
         {
             return Err(FsError::InvalidData);
         }
-        handles
-            .objects
-            .try_reserve(1)
-            .map_err(|()| FsError::OutOfMemory)?;
         let object = self.object.as_ref().ok_or(FsError::InvalidData)?;
         let mut quota = object.pending_quota.lock();
         let charge = quota.as_ref().ok_or(FsError::InvalidData)?;

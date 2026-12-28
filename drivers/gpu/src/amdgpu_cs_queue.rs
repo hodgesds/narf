@@ -7,6 +7,7 @@
 //! sched_main.c). Hardware emission and recovery stay with the backend.
 use super::*;
 use core::task::Waker;
+use narf_lib::tcb_map::{TcbMap, TcbQueue};
 
 /// A Navi48 gang shares hardware lanes with two single-ring workers. Keep a
 /// dispatch milestone on each affected lane of this context. Dropping the job
@@ -68,9 +69,9 @@ struct Entry<T> {
 }
 
 struct State<T> {
-    entities: crate::tcb_map::TcbMap<usize, narf_lib::tcb_arena::TcbDeque<Entry<T>>>,
-    heads: narf_lib::tcb_arena::TcbDeque<usize>,
-    spare: narf_lib::tcb_arena::TcbDeque<Entry<T>>,
+    entities: TcbMap<usize, TcbQueue<Entry<T>>>,
+    heads: TcbQueue<usize>,
+    spare: TcbQueue<Entry<T>>,
     version: u64,
     worker_started: bool,
     closed: Option<FsError>,
@@ -89,9 +90,9 @@ impl<T> core::fmt::Debug for SubmitQueue<T> {
 impl<T: SchedJob> SubmitQueue<T> {
     pub const fn new() -> Self {
         Self(IrqSafeSpinLock::new(State {
-            entities: crate::tcb_map::TcbMap::new(),
-            heads: narf_lib::tcb_arena::TcbDeque::new(),
-            spare: narf_lib::tcb_arena::TcbDeque::new(),
+            entities: TcbMap::new(),
+            heads: TcbQueue::new(),
+            spare: TcbQueue::new(),
             version: 0,
             worker_started: false,
             closed: None,
