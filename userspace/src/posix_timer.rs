@@ -2322,13 +2322,14 @@ impl RealTimer {
         (left, self.interval_ns)
     }
 
-    /// One expiry check at `now`. Returns whether SIGALRM is due. A deadline
-    /// still ahead is one that `setitimer` stored while the old one's callback
-    /// was on its way.
+    /// Whether the timer expires at `now`.
     fn is_due(&self, now: u64) -> bool {
         self.next_fire_ns != 0 && !self.raised && now >= self.next_fire_ns
     }
 
+    /// One expiry check at `now`. Returns whether SIGALRM is due. A deadline
+    /// still ahead is one that `setitimer` stored while the old one's callback
+    /// was on its way.
     fn expire(&mut self, now: u64) -> bool {
         if !self.is_due(now) {
             return false;
