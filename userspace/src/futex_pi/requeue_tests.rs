@@ -33,7 +33,7 @@ fn smoke_futex_pi_requeue_of_dropped_waiter() -> TestResult {
         let two = wait(&second, &cond, &mutex)?;
         one.waiter.leave_for(Place::Gone);
         check(
-            requeue(&cond, &mutex, ALL) == Some(1) && boost_of(owner.id()) == 0,
+            requeue(&cond, &mutex, ALL) == Some(1) && boost_of(owner.id()).is_none(),
             "a dropped waiter was moved",
         )?;
         forget(&first, one);

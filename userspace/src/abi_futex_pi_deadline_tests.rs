@@ -8,6 +8,7 @@
 //! The threads have no slot in the scheduler. `__test_settle` is what a CPU does
 //! with one that can run ([`runs`]) or goes to sleep.
 use crate::abi_futex_pi_tests::{check, finish, Lock, Thread};
+use crate::abi_futex_requeue_pi_tests::{end, requeue, wait, LOCKED, NOT_MOVED};
 use crate::abi_test_support::*;
 use crate::futex_pi;
 use crate::proc_task::priority_of;
@@ -436,6 +437,35 @@ kernel_test_in!(
     "syscall_abi/futex",
     smoke_abi_futex_pi_deadline_setattr_of_owner
 );
+
+/// FUTEX_CMP_REQUEUE_PI moves a deadline task first, and has it lend the owner its
+/// reservation as FUTEX_LOCK_PI does (`rt_mutex_start_proxy_lock`).
+fn smoke_abi_futex_pi_deadline_requeue() -> TestResult {
+    with_deadline_tasks(|| {
+        const TIMES: [u64; 3] = [10, 1000, 1000];
+        let (owner, fifo) = (Thread::new(0x2_0361), Thread::new(0x2_0362));
+        fifo.set_priority(99);
+        let waiter = reserved(0x2_0363, TIMES, far())?;
+        let (cond, mutex) = (Lock::new(1), Lock::new(owner.tid));
+        let first = wait(&fifo, &cond, &mutex)?;
+        let second = wait(&waiter, &cond, &mutex)?;
+        check(runs_as(&owner) == NORMAL, "a waiter lends too early")?;
+        check(
+            requeue(&cond, &mutex, 0) == Some(1)
+                && runs_as(&owner) == DEADLINE
+                && __test_in_force(id(&owner)) == in_cycles(TIMES),
+            "a deadline task was not moved first, or lends nothing",
+        )?;
+        check(
+            unlock(&owner, &mutex) == Some(0)
+                && runs_as(&owner) == NORMAL
+                && end(&waiter, second) == LOCKED
+                && end(&fifo, first) == NOT_MOVED,
+            "the mutex did not go to the deadline task",
+        )
+    })
+}
+kernel_test_in!("syscall_abi/futex", smoke_abi_futex_pi_deadline_requeue);
 
 /// The dead lend and borrow nothing: an owner that exits, and a waiter that is
 /// dropped.

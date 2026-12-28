@@ -4,7 +4,9 @@
 // Linux reference (v7.1-rc5, ecd997b0189a): kernel/futex/pi.c,
 // kernel/futex/requeue.c, kernel/futex/core.c (`exit_pi_state_list`),
 // kernel/locking/rtmutex.c (`task_blocks_on_rt_mutex`,
-// `rt_mutex_adjust_prio_chain`), kernel/locking/rtmutex_api.c (the proxy locks).
+// `rt_mutex_adjust_prio_chain`), kernel/locking/rtmutex_api.c (the proxy locks),
+// kernel/sched/core.c (`rt_mutex_setprio`), kernel/sched/syscalls.c
+// (`__setscheduler_dl_pi`).
 
 //! PI futexes: FUTEX_LOCK_PI, FUTEX_TRYLOCK_PI and FUTEX_UNLOCK_PI, and the two
 //! with which a condition variable hands its waiters over to a PI mutex,

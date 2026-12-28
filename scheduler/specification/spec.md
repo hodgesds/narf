@@ -2635,7 +2635,7 @@ pub struct UserScheduling {
     pub nice: i8,
     pub rt_priority: u8,       // 1..=99 for FIFO/RR; zero otherwise
     pub slice_cycles: u64,    // RR CPU quantum; zero = default fair slice
-    pub deadline: DeadlineParams, // zero unless policy is Deadline
+    pub deadline: DeadlineParams, // zero unless policy is Deadline, and on a loan
 }
 pub struct DeadlineParams {
     pub runtime_cycles: u64, pub deadline_cycles: u64, pub period_cycles: u64,
@@ -2650,6 +2650,9 @@ pub fn task_last_cpu(id: TaskId) -> Option<u32>;
 pub fn user_scheduling(id: TaskId) -> Option<UserScheduling>;
 pub fn set_user_scheduling(id: TaskId, config: UserScheduling,
     authority: Option<TcbArc<UserSchedulingAuthority>>) -> Result<(), UserSchedulingError>;
+pub fn set_user_scheduling_lent(id: TaskId, config: UserScheduling,
+    authority: Option<TcbArc<UserSchedulingAuthority>>,
+    loan: Option<deadline::DeadlineLoan>) -> Result<(), UserSchedulingError>;
 pub fn inherit_user_scheduling(parent: TaskId, child: TaskId, config: UserScheduling)
     -> Result<(), UserSchedulingError>;
 pub fn yield_user_scheduling(id: TaskId);
@@ -2661,6 +2664,9 @@ pub fn deadline::admit(id: TaskId, old: u64, new: u64) -> bool; // false: -EBUSY
 pub fn deadline::leave(id: TaskId, bandwidth: u64);            // at the 0-lag time
 pub fn deadline::exchange(old: u64, new: u64);
 pub fn deadline::give_back(bandwidth: u64);
+pub fn deadline::last_deadline(task: TaskId) -> u64;           // p->dl.deadline
+pub fn deadline::DeadlineLoan::from_task(lender: TaskId) -> Option<DeadlineLoan>;
+pub fn deadline::DeadlineLoan::follow(self, lender: TaskId) -> DeadlineLoan;
 pub fn deadline::fair_server_params(cpu: usize) -> Option<(u64, u64)>; // ns
 pub fn deadline::set_fair_server_params(cpu: usize, runtime: Option<u64>,
     period: Option<u64>) -> Result<(), ParamError>;
@@ -2698,8 +2704,8 @@ Explicit affinity requests and their descendants inherit the requested mask.
 Native boot-init/getty/shell placement pins stay per-task and do not restrict
 their workload descendants to the BSP.
 The priority that a waiter for a PI futex lends the owner comes in through the
-same setter (`userspace` `rt_mutex_setprio`); RT mutex inheritance is a separate
-contract.
+same setter (`userspace` `rt_mutex_setprio`), and with it the deadline
+parameters (`set_user_scheduling_lent`; "Inheritance" below).
 
 ### `SCHED_DEADLINE` and the deadline server
 
@@ -2752,8 +2758,28 @@ contract.
 - `/sys/kernel/debug/sched/fair_server/cpu<N>/{runtime,period}` are its parameters
   in ns. A runtime of 0 switches it off. There is no other guard against realtime
   starvation.
-- A deadline task lends no waiter of a lock its deadline, and borrows none
-  (`pi_se`).
+- **Inheritance** (`deadline::inherit`, Linux `rt_mutex_setprio`). A deadline task
+  that waits for a PI futex lends the owner its runtime, deadline and period
+  (`DeadlineLoan`, `dl.pi_se`), which are those that it was lent itself if it was
+  (`pi_task->dl.pi_se`). Whoever keeps the waiters in order decides to whom: an
+  owner of any other class, or a deadline task whose absolute deadline is later
+  than the waiter's (`last_deadline`).
+  - An owner of another class is a deadline task as long as it has the loan. It
+    begins with all of the runtime and the relative deadline of the loan, and again
+    each time the runtime is used up (`replenish_dl_entity` with no parameters of
+    its own). Any CPU is big enough for it. Its own policy, and what is left of a
+    `SCHED_RR` quantum, stay.
+  - A deadline task keeps its present runtime and deadline, and goes on with the
+    runtime and the period of the loan when the runtime is used up or the deadline
+    has passed. When the loan is over its own ones count again.
+  - Nobody on a loan is throttled, and a task that is throttled when it gets one
+    can run at once (`enqueue_task_dl`, `update_curr_dl_se`, `dl_task_timer`).
+  - No bandwidth moves. An owner without a reservation has none on its CPU either.
+    A deadline task that gets another policy meanwhile keeps its bandwidth until
+    the loan is over (`switched_from_dl`).
+  - A loan is published with the policy, and the slot takes it over with that. It
+    is a copy: when the parameters of the lender change, whoever lent them
+    publishes them again (`DeadlineLoan::follow`), which begins no new period.
 
 ## 4. Invariants & safety properties
 
