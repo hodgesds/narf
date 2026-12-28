@@ -1393,10 +1393,18 @@ pub fn alloc(layout: Layout) -> Result<NonNull<u8>, SlabError> {
         return Err(SlabError::LayoutUnsupported);
     }
 
-    // Slice 2 of #4165: with `domain_slab` on, an allocation made inside the
-    // scope of a domain that has its own slab is served from that domain's
-    // keyed window pages, with its quota charged and no shared-heap
-    // fallback. One relaxed load when the flag is off.
+    // Slice 2 of #4165: `domain_slab` is on by default
+    // (`domain_slab=off` opts out). An allocation made inside the
+    // scope of a domain that has its own slab is served from that
+    // domain's keyed window pages, quota charged; this dispatcher
+    // itself never falls back — a refusal propagates. Past a
+    // driver domain's quota the global allocator quarantines the
+    // allocation in the domain's module-heap window
+    // (`domain::alloc_past_quota`, charged over the limit and
+    // counted in `quarantine_fallbacks`); there is no shared-heap
+    // fallback. Domains without their own slab (FRAME,
+    // USERSPACE_K) and the flag-off case take the shared heap
+    // below. One relaxed load when the flag is off.
     if domain::enabled() {
         let dom = narf_lib::assert::current_domain();
         if domain::has_own_slab(dom) {
@@ -1556,24 +1564,24 @@ pub unsafe fn dealloc(ptr: NonNull<u8>, layout: Layout) {
     }
 }
 
-/// Atomic-context allocation: magazine-only fast path. Never
-/// touches the central free list, never grows a fresh page,
-/// never invokes reclaim. Returns `None` immediately if the
-/// per-CPU magazine for the requested size class is empty.
+/// Atomic-context allocation: the per-CPU magazine, then the central
+/// list, then one fresh page from the buddy, as Linux serves
+/// `GFP_ATOMIC`. Never reclaims, compacts, maps or waits: every lock
+/// on the way is a bounded try. `None` when a lock stays contended or
+/// the buddy has nothing left.
 ///
 /// Targeted at IRQ handlers and other sections that hold an
-/// `IrqSafeSpinLock` — anywhere going to the central lock could
-/// deadlock or block longer than the caller can tolerate. Pair
-/// with `try_dealloc_atomic` so frees in the same context don't
-/// bounce off the central lock either.
+/// `IrqSafeSpinLock`. Pair with `try_dealloc_atomic` so frees in the
+/// same context don't bounce off the central lock either.
 ///
 /// O(1) hot path; accounting and telemetry touch only the executing CPU's
 /// cache-line-isolated magazine. Spec acceptance criterion #6 targets this at < 100 ns
 /// (success) / < 200 ns (failure) on the bring-up CPU.
 ///
 /// Allocations beyond the largest size class draw the preallocated
-/// large reserve (orders 1..=4); beyond that, `None` — the buddy is
-/// never touched atomically.
+/// large reserve (orders 1..=4), then the buddy. In the scope of a
+/// domain with its own slab only that domain's reserve serves: its
+/// pages have to be mapped, which an atomic caller may not do.
 pub fn try_alloc_atomic(layout: Layout) -> Option<NonNull<u8>> {
     if layout.align() > PAGE_SIZE_USIZE {
         return None;
@@ -1617,19 +1625,7 @@ pub fn try_alloc_atomic(layout: Layout) -> Option<NonNull<u8>> {
             class.magazines[cpu]
                 .miss_count
                 .fetch_add(1, Ordering::Relaxed);
-            // Magazine empty: one bounded central pop under a
-            // try-lock (never a spin against a holder this context
-            // interrupted). The maintenance refill keeps the central
-            // list at its reserve floor, so a cold class still
-            // serves atomically after warm-up.
-            let mut g = class.head.try_lock()?;
-            // SAFETY: class lock held; `front`/`pop_front` validate
-            // the tracked central entry and its canary.
-            let blk = unsafe { g.front() }.and_then(|_| unsafe { g.pop_front() })?;
-            // SAFETY: just popped; sole reference.
-            unsafe { canary_on_alloc(blk, c) };
-            class.central_free.fetch_sub(1, Ordering::Relaxed);
-            let out: NonNull<u8> = blk.cast();
+            let out: NonNull<u8> = central_alloc_atomic(c)?.cast();
             #[cfg(feature = "kasan")]
             kasan_alloc(out, c);
             return Some(out);
@@ -1814,13 +1810,7 @@ fn try_alloc_shared_atomic_inner(layout: Layout) -> Option<NonNull<u8>> {
             kasan_alloc(out, c);
             return Some(out);
         }
-        let mut g = class.head.try_lock()?;
-        // SAFETY: class lock held; entry/canary validated by pop.
-        let blk = unsafe { g.front() }.and_then(|_| unsafe { g.pop_front() })?;
-        // SAFETY: just popped; sole reference.
-        unsafe { canary_on_alloc(blk, c) };
-        class.central_free.fetch_sub(1, Ordering::Relaxed);
-        let out: NonNull<u8> = blk.cast();
+        let out: NonNull<u8> = central_alloc_atomic(c)?.cast();
         #[cfg(feature = "kasan")]
         kasan_alloc(out, c);
         Some(out)
@@ -1840,15 +1830,53 @@ fn try_alloc_large_atomic(layout: Layout) -> Option<NonNull<u8>> {
     }
     let n_pages = layout.size().div_ceil(PAGE_SIZE_USIZE);
     let order = pages_to_order(n_pages).ok()?;
-    if order == 0 || order as usize > LARGE_RESERVE_TARGET.len() {
+    if let Some(block) = pop_large_reserve(order) {
+        return Some(block);
+    }
+    // The reserve is empty until the first maintenance drain, which
+    // needs the scheduler, and holds a handful of blocks after it.
+    let frame = crate::frame::try_alloc_pages_atomic(order)?;
+    note_large_alloc(order);
+    // SAFETY: a fresh block, page-aligned, through the kernel mapping.
+    Some(unsafe { NonNull::new_unchecked(frame.start_address().kernel_mut_ptr::<u8>()) })
+}
+
+/// A parked block of exactly `order` from [`LARGE_RESERVE`].
+fn pop_large_reserve(order: u8) -> Option<NonNull<u8>> {
+    let row = usize::from(order).checked_sub(1)?;
+    if row >= LARGE_RESERVE_TARGET.len() {
         return None;
     }
     let mut slots = LARGE_RESERVE.try_lock()?;
-    let slot = slots[order as usize - 1].iter_mut().find(|s| **s != 0)?;
+    let slot = slots[row].iter_mut().find(|s| **s != 0)?;
     let ptr = *slot;
     *slot = 0;
     // SAFETY: parked reserve block, page-aligned, exclusively popped.
     Some(unsafe { NonNull::new_unchecked(ptr as *mut u8) })
+}
+
+/// One block of class `c` from the central list, for a caller that may not
+/// wait and whose magazine is empty. An empty list takes a page from the
+/// buddy (Linux `new_slab` for `GFP_ATOMIC`), so what a lock holder can
+/// allocate does not depend on when the reserve was last refilled.
+///
+/// The zone lock is only tried, so holding the class lock around it cannot
+/// deadlock whatever its holder does. IRQs are masked by the caller.
+fn central_alloc_atomic(c: usize) -> Option<NonNull<FreeBlock>> {
+    let class = &CLASSES[c];
+    let mut g = crate::context::try_briefly(|| class.head.try_lock())?;
+    // SAFETY: class lock held; `front` validates the entry.
+    if unsafe { g.front() }.is_none() {
+        let frame = crate::frame::try_alloc_pages_atomic(0)?;
+        // SAFETY: a fresh frame, exclusively owned; class lock held.
+        unsafe { carve_central_page(&mut g, c, frame) };
+    }
+    // SAFETY: class lock held; `pop_front` validates the entry.
+    let blk = unsafe { g.pop_front() }?;
+    // SAFETY: just popped; sole reference.
+    unsafe { canary_on_alloc(blk, c) };
+    class.central_free.fetch_sub(1, Ordering::Relaxed);
+    Some(blk)
 }
 
 fn try_park_large_atomic(ptr: NonNull<u8>, layout: Layout) -> bool {
@@ -1882,29 +1910,38 @@ fn try_park_large_atomic(ptr: NonNull<u8>, layout: Layout) -> bool {
 /// Grow one shared class page straight onto the central list
 /// (maintenance refill only; sleepable, lock-free context).
 fn grow_shared_class_page(c: usize) -> Result<(), SlabError> {
-    let class = &CLASSES[c];
     let frame = alloc_frame()?;
-    let base = frame.start_address().kernel_mut_ptr::<u8>();
-    let block_size = class_size(c);
-    let n_blocks = PAGE_SIZE_USIZE / block_size;
     narf_lib::sync::without_interrupts(|| {
-        let mut g = class.head.lock();
+        let mut g = CLASSES[c].head.lock();
         // SAFETY: fresh frame exclusively owned by this grow.
-        unsafe { g.frames.register(base as usize, c) };
-        for i in 0..n_blocks {
-            // SAFETY: fresh frame exclusively owned by this grow,
-            // reached through the kernel mapping.
-            let blk = unsafe { NonNull::new_unchecked(base.add(i * block_size) as *mut FreeBlock) };
-            // SAFETY: freshly carved block in the owned frame.
-            unsafe { canary_set_fresh(blk) };
-            // SAFETY: freshly carved, registered above.
-            unsafe { g.push_back(blk) };
-        }
-        class.central_free.fetch_add(n_blocks, Ordering::Relaxed);
-        class.grown.fetch_add(n_blocks, Ordering::Relaxed);
+        unsafe { carve_central_page(&mut g, c, frame) };
     });
     ensure_slab_shrinker_registered();
     Ok(())
+}
+
+/// Cut `frame` into blocks of class `c` and put them all on the central list.
+///
+/// # Safety
+/// `frame` is a fresh buddy frame the caller owns, and `g` guards class `c`.
+unsafe fn carve_central_page(g: &mut CentralList, c: usize, frame: PhysFrame) {
+    let class = &CLASSES[c];
+    let base = frame.start_address().kernel_mut_ptr::<u8>();
+    let block_size = class_size(c);
+    let n_blocks = PAGE_SIZE_USIZE / block_size;
+    // SAFETY: fresh frame exclusively owned by this grow.
+    unsafe { g.frames.register(base as usize, c) };
+    for i in 0..n_blocks {
+        // SAFETY: fresh frame exclusively owned by this grow,
+        // reached through the kernel mapping.
+        let blk = unsafe { NonNull::new_unchecked(base.add(i * block_size) as *mut FreeBlock) };
+        // SAFETY: freshly carved block in the owned frame.
+        unsafe { canary_set_fresh(blk) };
+        // SAFETY: freshly carved, registered above.
+        unsafe { g.push_back(blk) };
+    }
+    class.central_free.fetch_add(n_blocks, Ordering::Relaxed);
+    class.grown.fetch_add(n_blocks, Ordering::Relaxed);
 }
 
 /// Refill the shared atomic reserves to their floors: one central
@@ -3861,7 +3898,8 @@ fn smoke_gfp_atomic_reserves_under_spinlock() -> narf_kernel_test::TestResult {
     }
     let small = Layout::from_size_align(64, 8).expect("layout");
     let large = Layout::from_size_align(8192, 8).expect("layout");
-    let huge = Layout::from_size_align(1 << 20, 8).expect("layout");
+    // Beyond the largest buddy block: nothing may serve it atomically.
+    let huge = Layout::from_size_align((PAGE_SIZE_USIZE << MAX_ORDER) + 1, 8).expect("layout");
     let lock = narf_lib::sync::IrqSafeSpinLock::new(());
     let (a, b, c, d) = {
         let _guard = lock.lock();
@@ -3902,6 +3940,46 @@ fn smoke_gfp_atomic_reserves_under_spinlock() -> narf_kernel_test::TestResult {
     TestResult::Pass
 }
 kernel_test_in!("memory", smoke_gfp_atomic_reserves_under_spinlock);
+
+/// Before the scheduler runs nothing refills the atomic reserves, so a lock
+/// holder must get fresh pages, as Linux `GFP_ATOMIC` does: many more small
+/// blocks than a magazine and the central list hold, and more large ones than
+/// are parked. Regression: an initcall that filled a table under its lock
+/// panicked the boot with free memory left.
+fn smoke_atomic_alloc_outlasts_the_reserves() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    const SMALL: usize = 300;
+    const LARGE: usize = 8;
+    let small = Layout::from_size_align(32, 8).expect("layout");
+    let large = Layout::from_size_align(10_240, 8).expect("layout");
+    let mut smalls = [None; SMALL];
+    let mut larges = [None; LARGE];
+    let lock = narf_lib::sync::IrqSafeSpinLock::new(());
+    {
+        let _guard = lock.lock();
+        for slot in &mut smalls {
+            *slot = alloc_shared(small).ok();
+        }
+        for slot in &mut larges {
+            *slot = alloc_shared(large).ok();
+        }
+    }
+    let served = smalls.iter().all(Option::is_some) && larges.iter().all(Option::is_some);
+    for &p in smalls.iter().flatten() {
+        // SAFETY: matching layout, freed once.
+        unsafe { dealloc_shared(p, small) };
+    }
+    for &p in larges.iter().flatten() {
+        // SAFETY: matching layout, freed once.
+        unsafe { dealloc_shared(p, large) };
+    }
+    if served {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("an allocation under a lock failed with free memory left")
+    }
+}
+kernel_test_in!("memory", smoke_atomic_alloc_outlasts_the_reserves);
 
 /// Direct reclaim under a spinlock must defer, not run: domain
 /// reclaim unmaps pages under `pt_lock`, so reclaim entered holding

@@ -7869,11 +7869,10 @@ fn smoke_alloc_pages_on_rejects_oversize_order() -> TestResult {
 kernel_test_in!("memory/buddy", smoke_alloc_pages_on_rejects_oversize_order);
 
 #[cfg(target_arch = "x86_64")]
-fn smoke_slab_atomic_alloc_magazine_only() -> TestResult {
-    // try_alloc_atomic must succeed when the magazine is warm
-    // (returns the same blocks the magazine holds, no central
-    // refill, no buddy growth) and return None when the magazine
-    // is drained — never blocking, never sleeping.
+fn smoke_slab_atomic_alloc_past_the_magazine() -> TestResult {
+    // try_alloc_atomic must succeed when the magazine is warm, and go
+    // on past it: first from the central list, then from a fresh page
+    // (Linux GFP_ATOMIC). What it can never serve is None at once.
     use crate::slab;
     use core::alloc::Layout;
 
@@ -7895,20 +7894,16 @@ fn smoke_slab_atomic_alloc_magazine_only() -> TestResult {
         return TestResult::Fail("non-full magazine should accept atomic dealloc");
     }
 
-    // Drain the magazine. Repeatedly atomic-alloc until None —
-    // we must hit None without ever blocking on the central
-    // free list. (May take up to MAG_SIZE iterations.)
-    let mut drained = alloc::vec::Vec::new();
-    for _ in 0..32 {
+    // Past the magazine and the central list, which hold at most a page
+    // or two of a class at rest.
+    let mut drained = alloc::vec::Vec::with_capacity(256);
+    while drained.len() < 256 {
         match slab::try_alloc_atomic(layout) {
             Some(p) => drained.push(p),
             None => break,
         }
     }
-    // Now should return None until something refills.
-    if slab::try_alloc_atomic(layout).is_some() {
-        return TestResult::Fail("drained magazine should return None");
-    }
+    let served = drained.len();
 
     // Cleanup: free everything via the regular path so we don't
     // strand blocks across tests.
@@ -7916,10 +7911,13 @@ fn smoke_slab_atomic_alloc_magazine_only() -> TestResult {
         // SAFETY: blocks came from the same size class.
         unsafe { slab::dealloc(p, layout) };
     }
+    if served != 256 {
+        return TestResult::Fail("a drained magazine must be served from fresh pages");
+    }
     TestResult::Pass
 }
 #[cfg(target_arch = "x86_64")]
-kernel_test_in!("memory", smoke_slab_atomic_alloc_magazine_only);
+kernel_test_in!("memory", smoke_slab_atomic_alloc_past_the_magazine);
 
 #[cfg(target_arch = "x86_64")]
 fn smoke_slab_atomic_perf_bounded() -> TestResult {
@@ -7968,23 +7966,13 @@ fn smoke_slab_atomic_perf_bounded() -> TestResult {
         return TestResult::Fail("hot-path try_alloc_atomic took absurdly long");
     }
 
-    // Failure path: drain the magazine, then measure repeated
-    // try_alloc_atomic that all return None.
-    let mut drained = alloc::vec::Vec::new();
-    while let Some(p) = slab::try_alloc_atomic(layout) {
-        drained.push(p);
-        if drained.len() > 64 {
-            break;
-        }
-    }
+    // Failure path: a request that no buddy block holds.
+    let beyond = Layout::from_size_align((4096usize << crate::buddy::MAX_ORDER) + 1, 16).unwrap();
     // SAFETY: the operation upholds its documented invariant (see surrounding context).
     let t0 = unsafe { _rdtsc() };
     for _ in 0..ITERS {
-        if slab::try_alloc_atomic(layout).is_some() {
-            // Magazine refilled by another CPU? Drain it.
-            // (Kernel tests run on BSP single-CPU; this shouldn't
-            // happen, but bail to avoid skewing the measurement.)
-            return TestResult::Fail("magazine refilled mid-failure-loop");
+        if slab::try_alloc_atomic(beyond).is_some() {
+            return TestResult::Fail("a request beyond the largest block was served");
         }
     }
     // SAFETY: the operation upholds its documented invariant (see surrounding context).
@@ -7994,11 +7982,6 @@ fn smoke_slab_atomic_perf_bounded() -> TestResult {
         return TestResult::Fail("failure-path try_alloc_atomic took absurdly long");
     }
 
-    // Cleanup.
-    for p in drained {
-        // SAFETY: blocks came from the same size class.
-        unsafe { slab::dealloc(p, layout) };
-    }
     TestResult::Pass
 }
 #[cfg(target_arch = "x86_64")]

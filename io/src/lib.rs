@@ -4,10 +4,12 @@
 
 //! narf-io — DMA buffers, IOMMU context, P2P DMA.
 //!
-//! Spec: `io/specification/spec.md`. Stage-3 Wave-3a subset: just enough
-//! of the DMA-buffer lifecycle to hand a driver a `Cap<DmaBuffer, _>` and
-//! let the driver framework thread it into `DriverEnv`. The full IOMMU
-//! programming + P2P routing story is later waves.
+//! Spec: `io/specification/spec.md`. DMA-buffer lifecycle,
+//! capability registry, and per-requester/group IOMMU translation
+//! (AMD-Vi / VT-d / SMMUv3), translated by default with passthrough
+//! as the opt-in and fail-closed (`Blocked`) DMA entry. P2P
+//! mapping is not implemented (`p2p_map` refuses); only the
+//! topology oracle exists.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -21,7 +23,6 @@ mod amd_vi_tests;
 pub mod coherent_pool;
 mod coherent_pool_tests;
 mod creator;
-pub mod dma_device_scope;
 pub mod dma_streaming;
 pub mod iommu;
 pub mod iommu_default_policy;

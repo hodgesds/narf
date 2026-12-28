@@ -4,17 +4,25 @@
 
 //! x86_64 trap frame + Rust-side dispatch.
 //!
-//! Each CPU exception has an asm stub (`trap_entry.S`) that:
-//!
-//!   1. Optionally pushes a zero error code for vectors that don't push one.
-//!   2. Pushes the vector number.
-//!   3. Pushes all general-purpose registers.
-//!   4. Calls `rust_trap_handler(&TrapFrame)`.
-//!   5. Does NOT return (Stage 1 turns every exception into a panic).
-//!
-//! Full trap-prologue PKRS save / restore discipline (frame/ §4) comes
-//! with the Stage-2 domain-switch work. Stage 1 has a single domain so
-//! PKRS is always the open mask.
+//! Each CPU exception/interrupt has an asm stub (`trap_entry.S`)
+//! that pushes a (possibly synthetic) error code, the vector
+//! number and all general-purpose registers, then saves the
+//! interrupted domain rights and installs scoped trap rights
+//! before any Rust runs — PKRS to FRAME + TCB plus every key the
+//! interrupted context could access (denied keys stay denied,
+//! `pks::pkrs_for_trap_entry`), or CR3 to the FRAME PCID clone
+//! when a domain clone was live (a live user root is never
+//! stripped) — calls `rust_trap_handler(&TrapFrame)`, restores
+//! the exact saved rights, and returns via `iretq` (the handler
+//! may rewrite the frame, e.g. the recoverable-probe path, or
+//! not return at all on a fatal fault). Dispatch then narrows
+//! each hard-IRQ handler to its declared domain scope
+//! (FRAME + TCB + domain; undeclared = FRAME). This is not
+//! confinement: FRAME + TCB stay reachable, and taking a trap
+//! under FRAME-closed rights — CPU table reads and trap-frame
+//! push included, on the TCB-tagged tables and domain-swapped
+//! trap stacks — is constructed but unverified on PKS hardware
+//! (`docs/BOUNDARY_DISCIPLINE.md`).
 
 use core::fmt::Write;
 
