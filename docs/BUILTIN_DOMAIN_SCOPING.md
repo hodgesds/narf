@@ -2,8 +2,22 @@
 
 Module callbacks run inside their module's domain (call gate), BPF
 programs inside the BPF domain, and dm-crypt key handling inside
-KEYS. Everything else built-in — driver tasks, IRQ work, subsystem
-dispatch — runs unscoped in FRAME, with every domain reachable.
+KEYS. The net family, wireless watchdog, LED engine, CAN
+protocol timer, block kblockd works, audio/input service tasks
+(including the Berlin/SMBus stackful pumps), the hwrng feeder,
+GPU IRQ bottom halves / fence routers / idle+TDR/power tasks,
+declared hard-IRQ handlers and the driver-ioctl seam below are
+scoped. What still runs unscoped in FRAME, with every domain
+reachable: ACPI AML evaluation (ACPI/platform has no assigned
+domain key, and evaluation allocates namespace/result objects
+that escape to callers in every domain — the position is
+recorded in `aml/src/interpreter.rs`), GPU client/presenter
+tasks, shutdown-reaching thermal tasks and the remaining
+stackful input pumps (Goodix ACPI, i2c-hid). Trap entry
+installs scoped rights (FRAME + TCB + the interrupted keys, not
+all-allow) and a hard-IRQ handler then runs in its declared
+domain scope; undeclared handlers run in FRAME (see
+Remainder).
 This file is the census that decides, per subsystem, whether its
 dispatch path can tolerate entering a driver domain, and records
 the audit behind each assignment. It is the S4 remainder tracker:
@@ -19,7 +33,17 @@ construction — `WorkStruct::new_in_domain` /
 `DelayedWork::new_in_domain` — and the pool enters it around sync
 work and around each poll of async work (never across an await).
 Undeclared work defaults to FRAME, which is a no-op scope, so
-adoption is per-subsystem and opt-in.
+adoption is per-subsystem and opt-in. Spawned service tasks and
+IRQ bottom halves declare through `DomainTask` (per-poll scope
+entry, never across an await) via `spawn_in_domain` /
+`spawn_with_spec_in_domain` / `spawn_irq_thread_in_domain`;
+stackful tasks declare via `spawn_stackful_in_domain`, whose
+scope spans synchronous sleeps on the task's own stack (rights
+are task context `kernel_switch` carries); hard-IRQ handlers
+declare at install (`install_handler_named_domain`) and dispatch
+enters the scope per handler; driver ioctls declare per instance
+(`ioctl_domain`, census row below); devfreq profiles carry a
+domain.
 
 Entering domain D leaves FRAME + D reachable and denies the other
 fourteen (PKS), or runs on D's PCID clone with foreign private
@@ -39,7 +63,9 @@ Before declaring a domain, its dispatch path must be shown to not:
    without nesting the BPF scope (tracepoint/XDP hooks nest it
    themselves; direct arena/text access does not);
 3. sleep inside synchronous work while the scope pins preemption
-   (async work is fine: the scope is per-poll);
+   (async work is fine: the scope is per-poll; a declared
+   stackful scope may span sleeps, but then its escaping
+   allocations and cross-domain callbacks are the audit);
 4. hand a pointer allocated inside the scope to code that will
    dereference it from another domain — ordinary heap allocations
    are FRAME and safe; `narf_kmalloc`-style domain-heap allocations
@@ -53,20 +79,20 @@ Before declaring a domain, its dispatch path must be shown to not:
 | BPF program runs | BPF (14) | scoped (pre-existing) |
 | dm-crypt / LUKS key handling (`block::encrypted`) | KEYS (6) | scoped; migrated to the shared guard |
 | LED trigger engine work (`drivers/leds`) | DRIVER_3 "input" (12) | **scoped in this change** — mailbox drain + trigger tick + `set_brightness` into FRAME device code or a module shim (nests its own scope); no foreign tagged heap, private slot or BPF window on the path |
-| Net TX action / pool-grow / watchdog work (`net::txq`, `net::watchdog`) | DRIVER_0 "net" (9) | **scoped** (held branch on the mechanism PR, lands after it) — TX audit: `net_tx_action` is qdisc dequeue (FRAME-heap frames) → packet taps → driver `try_xmit_requeue`; no XDP/TC hook runs on this path (XDP is ingress, its TX/redirect egress uses `iface::send_on`, not this work), tap eBPF socket filters nest the BPF domain, classic BPF interprets over frame bytes, module netdev `try_xmit*` nests its module domain via `call_in_module_context`; pool-grow only prefills coherent DMA buffers in each pool's own domain; watchdog recovery is built-in NIC drivers resetting their own hardware (may wait, as LED I2C may) |
+| Net TX action / pool-grow / watchdog work (`net::txq`, `net::watchdog`) | DRIVER_0 "net" (9) | **scoped** (landed) — TX audit: `net_tx_action` is qdisc dequeue (FRAME-heap frames) → packet taps → driver `try_xmit_requeue`; no XDP/TC hook runs on this path (XDP is ingress, its TX/redirect egress uses `iface::send_on`, not this work), tap eBPF socket filters nest the BPF domain, classic BPF interprets over frame bytes, module netdev `try_xmit*` nests its module domain via `call_in_module_context`; pool-grow only prefills coherent DMA buffers in each pool's own domain; watchdog recovery is built-in NIC drivers resetting their own hardware (may wait, as LED I2C may) |
 | ARP cache work (`net::arp_cache`) | DRIVER_0 "net" (9) | **scoped** with net TX — GC pass only retains/drops FRAME-heap cache entries and re-arms; no callbacks |
 | Bridge / VXLAN table ageing (`net::l2_fdb`) | DRIVER_0 "net" (9) | **scoped** — the pass only drops FRAME-heap table entries and re-arms; no callbacks |
 | Wireless watchdog work (`drivers/wireless/core`) | DRIVER_0 "net" (9) | **scoped** — step is the owning driver's dynamic-mechanism/radio state under its device mutex, FRAME-heap state + DRIVER_0-tagged coherent DMA; module wifi callbacks nest via call gate; no foreign tagged heap, private slot or BPF window; async per-poll scope |
-| Block / storage driver tasks + IRQ work | DRIVER_1 "block" (10) candidate | unscoped — no single dispatch seam yet; IRQ handlers run in trap context, where entering a domain needs the trap-prologue rights save that does not exist yet |
-| Graphics / GPU work | DRIVER_2 "graphics" (11) | **scoped** for the DRM/GPU client pumps: intel KMS restore-on-master-release, VirtGpuResource host-unref (backing BO travels with the task, dropped only on host ack, leaked on failure) and the Phoenix client service are declared DRIVER_2; card/heap registration is the FRAME bind phase before the service spawns; BOs are created in syscall context on the shared heap and completions/fences cross by value/atomic. GPU module host callbacks nest via call gate |
-| Crypto accelerators (CCP etc.) | DRIVER_4 "crypto" (13) candidate | unscoped — audit owed; DMA coherent labels already name the owning domain (CCP `DRIVER_4`, audio/bluetooth `DRIVER_3`; #5556 and the #5590 follow-up), and the CCP module declares `target_domain: "crypto"` |
-| Audio / bluetooth / input pumps | DRIVER_3 "input" (12) | **scoped** — Bluetooth pump declared DRIVER_3 with socket fan-out through shared queues, mgmt/socket callers nesting DRIVER_3 in `with_core`, BNEP net delivery nesting DRIVER_0 around shared frames; Goodix GT9xx registration in a FRAME bind task pre-spawn, poll pump declared DRIVER_3; I2C-HID bind phase FRAME (bring-up + HID/evdev/sensor registration), report loop nested DRIVER_3, teardown FRAME; USB supervisors are FRAME bind-all tasks whose runtime phases nest DRIVER_3 (input/serial pumps, resume, LED sync, Bluetooth wake), DRIVER_0 (NIC wake) and FRAME (enumeration/bind polls). DMA labels name DRIVER_3 throughout the family: btintel-pcie coherent rings, HDA CORB/RIRB, ACP, native PCM/IRQ, ens137x and the ALSA PCM staging pages; the bluetooth (`btintel_pcie`, `btusb`) and audio (ACP, HDA, snd-dummy) modules declare `target_domain: "input"`, so kabi DMA allocations inherit DRIVER_3 from the caller domain instead of the former `net`/`scratch` labels; btusb allocates no DMA of its own and rides the USB host controller's |
+| CAN protocol timer work (`net::can`, `CAN_TIMER_WORK`) | DRIVER_0 "net" (9) | **scoped** — 1 ms delayed work ticking BCM/ISO-TP/J1939 socket timers over FRAME-heap socket state; no foreign tagged heap, private slot or BPF window declared on the path. Recorded here after the fact: it landed scoped without a census row, so its audit is this row, not a pre-landing one |
+| Block / storage driver tasks + IRQ work | DRIVER_1 "block" (10) | **scoped in part** — kblockd run/rerun/poll works declare DRIVER_1 (audit in `block/src/dispatch.rs`), the NVMe IRQ handler declares DRIVER_1 at install, and block ioctls declare per instance (row below); probe/submit paths still run in caller context |
+| Graphics / GPU work | DRIVER_2 "graphics" (11) | **scoped** for the DRM/GPU client pumps: intel KMS restore-on-master-release, VirtGpuResource host-unref (backing BO travels with the task, dropped only on host ack, leaked on failure) and the Phoenix client service are declared DRIVER_2; card/heap registration is the FRAME bind phase before the service spawns; BOs are created in syscall context on the shared heap and completions/fences cross by value/atomic. GPU module host callbacks nest via call gate; GPU IRQ bottom halves, fence routers, idle/TDR, power/DC, HPD and DP-AUX tasks also declare DRIVER_2; GPU client/presenter tasks and shutdown-reaching thermal tasks remain unscoped |
+| Crypto accelerators (CCP etc.) | DRIVER_4 "crypto" (13) / KEYS (6) | **scoped in part** — hwrng feeder declares DRIVER_4; CSPRNG reseed and keyring GC work run in KEYS; CCP dispatch itself unscoped — audit owed; DMA coherent labels already name the owning domain (CCP `DRIVER_4`, audio/bluetooth `DRIVER_3`; #5556 and the #5590 follow-up), and the CCP module declares `target_domain: "crypto"` |
+| Audio / bluetooth / input pumps | DRIVER_3 "input" (12) | **scoped** — Bluetooth pump declared DRIVER_3 with socket fan-out through shared queues, mgmt/socket callers nesting DRIVER_3 in `with_core`, BNEP net delivery nesting DRIVER_0 around shared frames; Goodix GT9xx registration in a FRAME bind task pre-spawn, poll pump declared DRIVER_3; I2C-HID bind phase FRAME (bring-up + HID/evdev/sensor registration), report loop nested DRIVER_3, teardown FRAME; USB supervisors are FRAME bind-all tasks whose runtime phases nest DRIVER_3 (input/serial pumps, resume, LED sync, Bluetooth wake), DRIVER_0 (NIC wake) and FRAME (enumeration/bind polls). DMA labels name DRIVER_3 throughout the family: btintel-pcie coherent rings, HDA CORB/RIRB, ACP, native PCM/IRQ, ens137x and the ALSA PCM staging pages; the bluetooth (`btintel_pcie`, `btusb`) and audio (ACP, HDA, snd-dummy) modules declare `target_domain: "input"`, so kabi DMA allocations inherit DRIVER_3 from the caller domain instead of the former `net`/`scratch` labels; btusb allocates no DMA of its own and rides the USB host controller's; audio/input service tasks, HID/ISH/SFH/PlayStation pumps, the i8042 IRQ thread and the Berlin/SMBus stackful pumps also declare DRIVER_3 |
 | ACPI / platform / power / AML | ACPI (7) | **scoped** — key 7 (formerly reserved OBSERVE; observability merges into TRACER) assigned to ACPI/platform. AML evaluation nests ACPI whoever called it; namespace/result/registry allocation is on the shared seam; region handlers nest their family (EC/IPMI/PCC ACPI, GPIO/SMBus/GenericSerialBus DRIVER_3); Notify handlers nest their registered domain (platform/power ACPI, input/hotkey DRIVER_3, module shim FRAME re-nesting the module domain); thermal monitor, SCI drain, EC resync, GPIO _AEI drain, AMD PMF, power monitor, SBS AC poll, PWM fan worker and MCE poll are declared ACPI; cooling callbacks nest their device domain (hwmon DRIVER_3, iwlwifi DRIVER_0, ACPI fans/devfreq ACPI) and critical shutdown nests a FRAME crossing |
 | Driver ioctl dispatch (`FileOps::ioctl_user_scoped`, `ioctl_async_scoped`) | per instance | **scoped, census complete: zero undeclared** — handler prologue, each poll and future drop in the declared instance domain (also `ioctl_async_scoped` fixed-image transport), user copies/caller services cross back through `ScopedIoctlContext` (copy/install rights union caller+instance+stack; PCID copy restores the caller root; `install_sync_file` report and `restart_on` hint re-enter the instance, hint poll/drop wrapped); cross-entry enforcement at every non-FRAME file's other entry points — see "Ioctl instance-domain census" below |
 | Host/bus controllers: USB host, Thunderbolt NHI, SDIO host, MEI | HOST (4) | **scoped** — key 4 (formerly reserved IPC; no production use, Narf-Ring control is a shared seam, CAPS/MEMORY_MGR/SCHED stay reserved, TRACER keeps observability) assigned to host/bus controllers, whose transport DMA carries every client family's payload so no client domain can own it. Labels: xHCI rings/contexts/scratchpads/streams and legacy EHCI/OHCI/UHCI arena + transfer buffers, NHI control/data rings, SDHCI ADMA table + bounce buffer, MEI shared buffers — all HOST; client payload staging keeps the client label (ASIX/tbnet net staging DRIVER_0). CPU: NHI connection-manager task declared HOST (programs router/tunnel config through the control ring only; downstream PCIe/USB/DP devices bind in their own families); USB supervisors stay FRAME bind-all with runtime phases nesting the client family (row above); SDIO transfers are synchronous in the caller's context with payload copied at the host seam, MEI accessors copy at the seam; no SDIO/MEI pump exists. IRQ: xHCI, legacy-USB, NHI ring and MEI handlers declare HOST (context-free USB ISRs chain once per vector via `install_handler_named_domain_once`); SDIO installs no handler. Modules: `usb4-nhi` declares `target_domain: "host"` (registered name); USB host/SDIO/MEI are built-in only |
 | Virtio devices (per type) | owning family | **scoped** — virtio is a transport, not a family: net/vsock DRIVER_0, blk/fs/9p/pmem/scsi DRIVER_1, gpu/video DRIVER_2, input/snd/console/gpio/i2c DRIVER_3, crypto/rng DRIVER_4, balloon/mem/iommu MEMORY_MGR (memory hotplug / DMA mapping); generic virtqueue test buffers HOST. Pumps declared: virtio-net RX (pinned) / TX / config DRIVER_0, virtio-input and virtio-gpio DRIVER_3, virtio-mem config MEMORY_MGR. IRQ declared: blk/blk-mq DRIVER_1, gpu DRIVER_2, crypto DRIVER_4; the other types poll (NO_VECTOR) or wait on the dispatch fire count. Module: `virtio_blk` already declares `target_domain: "block"`; the rest are built-in only |
-| IRQ handlers generally | per-device declared | **declared where audited** — handlers install with `install_handler_named_domain` and run scoped to FRAME + TCB + the declared domain on PKS (host families HOST, virtio blk DRIVER_1 / gpu DRIVER_2 / crypto DRIVER_4; rows above); undeclared handlers keep the FRAME scope and are denied every driver domain, which is the safe default until each is audited |
-
+| IRQ handlers generally | per-device declared | **declared where audited** — handlers install with `install_handler_named_domain` and run scoped to FRAME + TCB + the declared domain on PKS (host families HOST, virtio blk DRIVER_1 / gpu DRIVER_2 / crypto DRIVER_4; rows above); undeclared handlers keep the FRAME scope and are denied every driver domain, which is the safe default until each is audited; trap entry saves the interrupted rights and installs FRAME + TCB + every key the interrupted context could access (denied keys stay denied; PCID swaps to the FRAME clone, never stripping a live user root), restoring exact saved rights on exit (`frame/src/x86_64/trap_entry.S`, `pks::pkrs_for_trap_entry`); synchronous `on_irq` dispatch (smokes, self-tests) keeps caller rights by design; FRAME stays open in every handler scope: cross-domain isolation, not closure |
 ## Ioctl instance-domain census
 
 Every `FileOps`/`DirOps` implementation that overrides `ioctl`,
@@ -142,13 +168,20 @@ non-FRAME cell registers its waiter in the instance domain.
 
 ## Remainder, honestly
 
-- One built-in dispatch (LED engine) is scoped by this change, plus
-  the mechanism and the KEYS migration. The net family (TX action,
-  pool-grow, watchdog, ARP GC) is audited and declared on a held
-  branch based on this change, to open as its own main-based PR
-  once the mechanism lands. The rest of the table is audit work,
-  in the order block → graphics → crypto, each landing as its own
-  main-based PR with its row updated.
+- Scoped and landed: the mechanisms (workqueue, `DomainTask`,
+  declared stackful, hard-IRQ declaration and per-instance ioctl
+  seams), the KEYS migration, the LED engine, the net family
+  (TX action, pool-grow, watchdog, ARP GC, bridge/VXLAN ageing,
+  ethtool/IPv6 GC work), the wireless watchdog, the CAN protocol
+  timer, block kblockd works, audio/input service tasks and the
+  Berlin/SMBus stackful pumps, the hwrng feeder, CSPRNG reseed /
+  keyring GC / vmgenid work, GPU IRQ bottom halves / fence
+  routers / idle+TDR/power tasks, ACPI/AML and thermal on key 7,
+  host/bus controllers on HOST (4), and virtio per-type labels
+  (rows above). Still unscoped: GPU client/presenter tasks,
+  shutdown-reaching thermal tasks, block probe/submit paths in
+  caller context, CCP dispatch, and every undeclared hard-IRQ
+  handler.
 - DMA-coherent labels name the owning subsystem for every family
   with an assigned domain (block DRIVER_1, graphics DRIVER_2,
   audio/bluetooth/input DRIVER_3, crypto DRIVER_4; #5556 and the
@@ -159,10 +192,17 @@ non-FRAME cell registers its waiter in the instance domain.
   pumps/IRQ and the `usb4-nhi` module target (row above). The
   remaining `DRIVER_0` labels are net/wireless (including
   virtio-net/vsock and client payload staging such as ASIX/tbnet),
-  where they are correct.
-- IRQ-context scoping is blocked on trap-entry PKRS/CR3
-  save-and-switch-to-FRAME, which the frame spec describes and the
-  trap path does not yet implement. Until then a domain scope
-  entered in task context also covers IRQ handlers that interrupt
-  it — they inherit the narrowed rights, which is safe only
-  because FRAME stays open.
+  where they are correct. The label is still not CPU-side
+  isolation — DMA buffers are not CPU-domain-tagged the way
+  `domain_heap` is — so it must not be read as a grant.
+- Trap entry installs scoped rights, not the old all-allow
+  relax: FRAME + TCB plus every key the interrupted context
+  could access, denied keys staying denied (PCID: FRAME clone,
+  live user root never stripped), restoring the exact saved
+  rights on exit (`frame/src/x86_64/trap_entry.S`,
+  `pks::pkrs_for_trap_entry`). Dispatch then narrows each
+  hard-IRQ handler to its declared domain. The honest limit is
+  unchanged in kind: FRAME + TCB stay reachable in every scope,
+  so none of this is the FRAME-closed scope
+  `BOUNDARY_DISCIPLINE.md` gates on, and an undeclared handler
+  still runs with FRAME rights.
