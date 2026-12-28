@@ -55,6 +55,9 @@ impl PciePowerRegs for BtIntelPcie {
     }
 }
 
+/// The PCI function of the probed controller.
+static FUNCTION: IrqSafeSpinLock<Option<narf_bus::BusAddr>> = IrqSafeSpinLock::new(None);
+
 /// Sticky flag: the controller came back from suspend in its ROM
 /// bootloader, so the operational firmware is gone (power cut).
 /// Set by the resume path; cleared by a successful `load_firmware`.
@@ -480,6 +483,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     });
 
     *CONTROLLER.lock() = Some(alloc::sync::Arc::new(dev));
+    *FUNCTION.lock() = Some(device.addr);
     Ok(())
 }
 
@@ -583,6 +587,12 @@ fn register_transport(controller: &alloc::sync::Arc<BtIntelPcie>) {
         "btintel-pcie",
         alloc::sync::Arc::new(BtIntelPciePm::new(controller.clone(), t)),
     );
+    // This runs outside the probe: say whose registration it is, so that the
+    // bus puts the function into D3 after the firmware sleeps.
+    let function = *FUNCTION.lock();
+    if let Some(addr) = function {
+        narf_power::device_pm::device_pm_add_device("btintel-pcie", addr);
+    }
     spawn_firmware_reload_supervisor();
     let _ = writeln!(
         narf_console::Writer,
