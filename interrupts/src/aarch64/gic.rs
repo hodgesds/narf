@@ -30,6 +30,9 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use narf_arch::aarch64::mmio::{read_u32, write_u32, write_u8};
 use narf_arch::aarch64::sysreg;
+use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::affinity::{self, AffinityError, Retarget};
 
 pub use crate::gic_dt::{GicDescription, GicDetectError, GicVersion, MmioWindow};
 
@@ -551,6 +554,8 @@ const GICD_ICFGR: usize = 0x0C00;
 const GICD_SGIR: usize = 0x0F00;
 /// GICv3 only.
 const GICD_IROUTER: usize = 0x6000;
+/// `GICD_CTLR.RWP`, GICv3 only: a change of an enable is not in effect yet.
+const GICD_CTLR_RWP: u32 = 1 << 31;
 
 // GICv2 CPU interface (IHI0048B §4.4).
 const GICC_CTLR: usize = 0x0000;
@@ -570,6 +575,9 @@ const PRIV_ICACTIVER0: usize = 0x0380;
 const PRIV_IPRIORITYR: usize = 0x0400;
 const PRIV_ICFGR1: usize = 0x0C04;
 // Redistributor (GICv3).
+const GICR_CTLR: usize = 0x0000;
+/// `GICR_CTLR.RWP`: as [`GICD_CTLR_RWP`], for the SGIs and PPIs.
+const GICR_CTLR_RWP: u32 = 1 << 3;
 const GICR_WAKER: usize = 0x0014;
 const GICR_SGI_OFF: usize = 0x1_0000;
 
@@ -609,7 +617,14 @@ pub enum SpiTrigger {
 pub enum SpiError {
     /// Not an SPI INTID, or above `GICD_TYPER.ITLinesNumber`.
     OutOfRange(u32),
+    /// No CPU can take it: its dispatch vector is not reserved, or the GICv2
+    /// does not reach the CPU.
+    NoTarget(u32),
 }
+
+/// `desc->lock` of the SPIs, for what takes more than one register: a line that
+/// is masked while it moves stays masked. No CPU waits for another under it.
+static SPI_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 /// Number of INTIDs the distributor implements: `32 * (ITLinesNumber + 1)`,
 /// capped at 1020. Same `GICD_TYPER` field on GICv2 and GICv3.
@@ -632,22 +647,35 @@ pub const fn spi_vector(intid: u32) -> u8 {
     (intid & 0xff) as u8
 }
 
-/// Configure SPI `intid` for delivery to the calling CPU: disable, clear
-/// pending, set trigger and priority, route, then enable.
+/// Configure SPI `intid` for delivery to the calling CPU, for good: disable,
+/// clear pending, set trigger and priority, route, then enable. For the
+/// interrupts that belong to one CPU, like its PMU's. A device's goes through
+/// [`activate_spi`].
+pub fn configure_spi(intid: u32, trigger: SpiTrigger) -> Result<(), SpiError> {
+    configure_spi_for(intid, trigger, narf_lib::percpu::current_cpu(), true)
+}
+
+/// [`configure_spi`] for delivery to `cpu`, and left disabled unless `enable`.
 ///
 /// Routing: GICv3 puts the SPI in Group 1 NS and writes `GICD_IROUTER` =
-/// this CPU's affinity (ARE_NS is on). GICv2 writes this CPU's interface
+/// the CPU's affinity (ARE_NS is on). GICv2 writes the CPU's interface
 /// bit into `GICD_ITARGETSR` and leaves the group as firmware set it
 /// (Group 1 for a non-secure kernel under TrustZone, the only group on a
 /// GIC without the Security Extensions) — as Linux `irq-gic.c` does.
-pub fn configure_spi(intid: u32, trigger: SpiTrigger) -> Result<(), SpiError> {
+fn configure_spi_for(
+    intid: u32,
+    trigger: SpiTrigger,
+    cpu: usize,
+    enable: bool,
+) -> Result<(), SpiError> {
     spi_check(intid)?;
     let base = gicd_base();
     let word = (intid / 32) as usize * 4;
     let bit = 1u32 << (intid % 32);
+    let _lock = SPI_LOCK.lock();
     // SAFETY: distributor window mapped by `init_bsp` / `remap_mmio`;
     // every offset is inside the 4 KiB (v2) / 64 KiB (v3) frame for an
-    // INTID < 1020 (IROUTER only on v3).
+    // INTID < 1020.
     unsafe {
         write_u32((base + GICD_ICENABLER + word) as *mut u32, bit);
         write_u32((base + GICD_ICPENDR + word) as *mut u32, bit);
@@ -662,28 +690,172 @@ pub fn configure_spi(intid: u32, trigger: SpiTrigger) -> Result<(), SpiError> {
             SpiTrigger::Level => read_u32(cfg) & !(1 << shift),
         };
         write_u32(cfg, v);
-        if is_v2() {
-            let mask = v2_this_cpu_mask();
-            write_u8((base + GICD_ITARGETSR + intid as usize) as *mut u8, mask);
-        } else {
+        if !is_v2() {
             let grp = (base + GICD_IGROUPR + word) as *mut u32;
             write_u32(grp, read_u32(grp) | bit);
-            let aff = narf_arch::aarch64::cpu::mpidr_aff() as u64;
-            // IROUTER: Aff0 [7:0], Aff1 [15:8], Aff2 [23:16], Aff3 [39:32]; IRM = 0.
-            let route = (aff & 0x00ff_ffff) | ((aff >> 24) << 32);
-            let r = (base + GICD_IROUTER + intid as usize * 8) as *mut u32;
-            write_u32(r, route as u32);
-            write_u32(r.add(1), (route >> 32) as u32);
         }
-        write_u32((base + GICD_ISENABLER + word) as *mut u32, bit);
+    }
+    route_spi(intid, cpu)?;
+    if enable {
+        // SAFETY: as above.
+        unsafe { write_u32((base + GICD_ISENABLER + word) as *mut u32, bit) };
     }
     Ok(())
+}
+
+/// `gic_cpu_to_affinity`: `GICD_IROUTER` for the CPU with affinity `aff`. Aff0
+/// [7:0], Aff1 [15:8], Aff2 [23:16], Aff3 [39:32]; IRM = 0.
+pub(crate) const fn irouter(aff: u32) -> u64 {
+    let aff = aff as u64;
+    (aff & 0x00ff_ffff) | ((aff >> 24) << 32)
+}
+
+/// Write where SPI `intid`, a valid one that is disabled on a GICv3, goes. The
+/// caller holds [`SPI_LOCK`].
+fn route_spi(intid: u32, cpu: usize) -> Result<(), SpiError> {
+    let base = gicd_base();
+    let here = cpu == narf_lib::percpu::current_cpu();
+    if is_v2() {
+        let mask = if here {
+            v2_this_cpu_mask()
+        } else {
+            V2_CPU_MASK
+                .get(cpu)
+                .map_or(0, |mask| mask.load(Ordering::Acquire))
+        };
+        if mask == 0 {
+            return Err(SpiError::NoTarget(intid));
+        }
+        // SAFETY: a byte-accessible register of the distributor, for an INTID
+        // that the caller checked.
+        unsafe { write_u8((base + GICD_ITARGETSR + intid as usize) as *mut u8, mask) };
+        return Ok(());
+    }
+    let aff = if here {
+        narf_arch::aarch64::cpu::mpidr_aff()
+    } else {
+        cpu_affinity(cpu as u32)
+    };
+    let route = irouter(aff);
+    let register = (base + GICD_IROUTER + intid as usize * 8) as *mut u32;
+    // SAFETY: as above; both halves of the SPI's 64-bit register.
+    unsafe {
+        write_u32(register, route as u32);
+        write_u32(register.add(1), (route >> 32) as u32);
+    }
+    Ok(())
+}
+
+/// `gic_do_wait_for_rwp`: until the GICv3 whose control register is at `ctlr` has
+/// acted on the enables that were written. `false`: it has not after a second,
+/// of which [`report_rwp`] tells.
+fn wait_for_rwp(ctlr: usize, bit: u32) -> bool {
+    // SAFETY: the control register of the mapped distributor or of this CPU's
+    // redistributor; reads have no side effects.
+    let pending = || unsafe { read_u32(ctlr as *mut u32) } & bit != 0;
+    if !pending() {
+        return true;
+    }
+    let deadline = narf_time::Deadline::after_ms(1_000);
+    while pending() {
+        if deadline.expired() {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    true
+}
+
+/// What Linux says of a register write that is still pending. Not under
+/// [`SPI_LOCK`]: the console may wait for another CPU.
+fn report_rwp(settled: bool) {
+    use core::fmt::Write as _;
+    if !settled {
+        let _ = writeln!(narf_console::Writer, "GICv3: RWP timeout, gone fishing");
+    }
+}
+
+/// `gic_set_affinity`: SPI `intid` goes to `cpu` from now on. One that is pending
+/// and that no CPU has taken goes along.
+fn set_spi_cpu(intid: u32, cpu: usize) -> Result<(), SpiError> {
+    spi_check(intid)?;
+    let lock = SPI_LOCK.lock();
+    if is_v2() {
+        return route_spi(intid, cpu);
+    }
+    let base = gicd_base();
+    let word = (intid / 32) as usize * 4;
+    let bit = 1u32 << (intid % 32);
+    // SAFETY: as in `configure_spi_for`.
+    let enabled = unsafe { read_u32((base + GICD_ISENABLER + word) as *mut u32) } & bit != 0;
+    let mut settled = true;
+    if enabled {
+        // "If interrupt was enabled, disable it first".
+        // SAFETY: as above.
+        unsafe { write_u32((base + GICD_ICENABLER + word) as *mut u32, bit) };
+        settled = wait_for_rwp(base + GICD_CTLR, GICD_CTLR_RWP);
+    }
+    let routed = route_spi(intid, cpu);
+    if enabled {
+        // SAFETY: as above.
+        unsafe { write_u32((base + GICD_ISENABLER + word) as *mut u32, bit) };
+    }
+    drop(lock);
+    report_rwp(settled);
+    routed
+}
+
+/// `irq_chip::irq_set_affinity` of an SPI, whose INTID is `cookie`.
+fn spi_retarget(cookie: u64, _vector: u8, cpu: usize) -> bool {
+    set_spi_cpu(cookie as u32, cpu).is_ok()
+}
+
+/// `request_irq` → `irq_startup` for a device's SPI, whose dispatch vector
+/// ([`spi_vector`]) the caller has reserved: the interrupt core chooses its CPU,
+/// moves it when that one goes offline and where `/proc/irq/<n>/smp_affinity`
+/// says. It is left disabled unless `enable` ([`unmask_spi`] enables it).
+pub fn activate_spi(intid: u32, trigger: SpiTrigger, enable: bool) -> Result<(), SpiError> {
+    spi_check(intid)?;
+    let vector = spi_vector(intid);
+    affinity::irq_domain_alloc_spi(vector).map_err(|_| SpiError::NoTarget(intid))?;
+    affinity::irq_startup(vector, &mut |cpu, _masked| {
+        configure_spi_for(intid, trigger, cpu, enable).map_err(|_| AffinityError::Chip)?;
+        Ok(Some(Retarget {
+            kind: if is_v2() { "GICv2" } else { "GICv3" },
+            retarget: spi_retarget,
+            cookie: u64::from(intid),
+        }))
+    })
+    .map(|_| ())
+    .map_err(|_| SpiError::NoTarget(intid))
+}
+
+/// Where the distributor sends SPI `intid`: the first CPU of its route.
+pub fn spi_cpu(intid: u32) -> Option<usize> {
+    spi_check(intid).ok()?;
+    let base = gicd_base();
+    if is_v2() {
+        // SAFETY: a register of the mapped distributor, without side effects.
+        let word = unsafe { read_u32((base + GICD_ITARGETSR + (intid as usize & !3)) as *mut u32) };
+        let mask = (word >> ((intid & 3) * 8)) as u8;
+        return V2_CPU_MASK
+            .iter()
+            .position(|own| mask != 0 && own.load(Ordering::Acquire) & mask != 0);
+    }
+    let register = (base + GICD_IROUTER + intid as usize * 8) as *mut u32;
+    // SAFETY: as above.
+    let route =
+        unsafe { u64::from(read_u32(register)) | u64::from(read_u32(register.add(1))) << 32 };
+    (0..narf_lib::smp::cpu_count())
+        .find(|&cpu| irouter(cpu_affinity(cpu)) == route)
+        .map(|cpu| cpu as usize)
 }
 
 /// `disable_irq` at the distributor (`GICD_ICENABLER`).
 pub fn mask_spi(intid: u32) -> Result<(), SpiError> {
     spi_check(intid)?;
-    // SAFETY: as in `configure_spi`.
+    let _lock = SPI_LOCK.lock();
+    // SAFETY: as in `configure_spi_for`.
     unsafe {
         write_u32(
             (gicd_base() + GICD_ICENABLER + (intid / 32) as usize * 4) as *mut u32,
@@ -696,7 +868,8 @@ pub fn mask_spi(intid: u32) -> Result<(), SpiError> {
 /// `enable_irq` at the distributor (`GICD_ISENABLER`).
 pub fn unmask_spi(intid: u32) -> Result<(), SpiError> {
     spi_check(intid)?;
-    // SAFETY: as in `configure_spi`.
+    let _lock = SPI_LOCK.lock();
+    // SAFETY: as in `configure_spi_for`.
     unsafe {
         write_u32(
             (gicd_base() + GICD_ISENABLER + (intid / 32) as usize * 4) as *mut u32,
@@ -710,7 +883,7 @@ pub fn unmask_spi(intid: u32) -> Result<(), SpiError> {
 /// diagnostics; the interrupt is then delivered like a device one.
 pub fn pend_spi(intid: u32) -> Result<(), SpiError> {
     spi_check(intid)?;
-    // SAFETY: as in `configure_spi`.
+    // SAFETY: as in `configure_spi_for`.
     unsafe {
         write_u32(
             (gicd_base() + GICD_ISPENDR + (intid / 32) as usize * 4) as *mut u32,
@@ -751,8 +924,9 @@ pub fn pmu_irq(cpu: usize) -> Option<u32> {
 /// interrupt is routed here (`irq_force_affinity`). Level-triggered in any
 /// case: software has to clear the condition for the level to drop.
 ///
-/// Registers only, no lock and no allocation, so it may run as a cross-CPU
-/// call. Interrupts are masked.
+/// Registers only, no allocation, and no lock but [`SPI_LOCK`], whose holder
+/// waits for no other CPU, so it may run as a cross-CPU call. Interrupts are
+/// masked.
 pub fn enable_pmu_irq() {
     let cpu = narf_lib::percpu::current_cpu();
     let Some(intid) = pmu_irq(cpu) else {
@@ -804,6 +978,33 @@ pub unsafe fn init_ap(cpu_index: u32) {
     // SAFETY: caller-asserted per-CPU invariant.
     unsafe {
         init_per_cpu(cpu_index);
+    }
+    super::its::cpu_starting(cpu_index as usize);
+}
+
+/// This CPU is about to go off, with its interrupts masked for good: turn off
+/// what is private to it. Its timer (`arch_timer_dying_cpu`), its PMU, also one
+/// with an SPI (`arm_perf_teardown_cpu`), and its SGIs (`ipi_teardown`).
+/// The redistributor belongs to the firmware from here on.
+///
+/// # Safety
+/// On the CPU itself, whose [`init_ap`] or [`init_bsp`] has run. It takes no
+/// interrupt until [`init_ap`] runs again.
+pub unsafe fn cpu_dying() {
+    // SAFETY: always legal at EL1.
+    unsafe { super::timer::stop_timer() };
+    let cpu = narf_lib::percpu::current_cpu();
+    if let Some(spi) = pmu_irq(cpu).filter(|&intid| intid >= SPI_BASE) {
+        let _ = mask_spi(spi);
+    }
+    let bank = private_bank(cpu as u32);
+    // SAFETY: this CPU's own SGI and PPI bank, live since its init.
+    unsafe { write_u32((bank + PRIV_ICENABLER0) as *mut u32, u32::MAX) };
+    if !is_v2() {
+        report_rwp(wait_for_rwp(
+            gicr_base(cpu as u32) + GICR_CTLR,
+            GICR_CTLR_RWP,
+        ));
     }
 }
 

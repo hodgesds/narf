@@ -72,6 +72,107 @@ fn smoke_gic_spi_configure_and_deliver() -> TestResult {
 #[cfg(target_arch = "aarch64")]
 kernel_test_in!("interrupts", smoke_gic_spi_configure_and_deliver);
 
+/// A device's SPI goes where the interrupt core sends it (`gic_set_affinity`),
+/// and leaves a CPU that goes offline (`migrate_one_irq`). A masked one stays
+/// masked, and what was pending goes along.
+#[cfg(target_arch = "aarch64")]
+fn smoke_gic_spi_follows_its_affinity() -> TestResult {
+    use crate::aarch64::gic;
+    use crate::affinity;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use narf_lib::cpumask::CpuMask;
+    const NOBODY: usize = usize::MAX;
+    static TAKEN_BY: AtomicUsize = AtomicUsize::new(NOBODY);
+    fn handler(_: u64) -> crate::IrqStatus {
+        TAKEN_BY.store(narf_lib::percpu::current_cpu(), Ordering::Release);
+        crate::IrqStatus::Handled
+    }
+    /// The CPU that takes it, on a machine as slow as it likes.
+    fn taken_by() -> usize {
+        let deadline = narf_time::Deadline::after_ms(20_000);
+        while TAKEN_BY.load(Ordering::Acquire) == NOBODY && !deadline.expired() {
+            core::hint::spin_loop();
+        }
+        TAKEN_BY.swap(NOBODY, Ordering::AcqRel)
+    }
+    // Aff3 is not next to the others.
+    if gic::irouter(0x8103_0201) != 0x81_0003_0201 {
+        return TestResult::Fail("GICD_IROUTER of an affinity");
+    }
+    let online = narf_lib::smp::online_bitmap();
+    let (Some(first), Some(last)) = (online.first(), online.last()) else {
+        return TestResult::Skip("no online CPU");
+    };
+    if first == last {
+        return TestResult::Skip("needs two online CPUs");
+    }
+    let Some(intid) = (200u32..240)
+        .filter(|i| *i < gic::spi_limit())
+        .find(|i| crate::vector::reserve(gic::spi_vector(*i)).is_ok())
+    else {
+        return TestResult::Skip("no free SPI dispatch slot");
+    };
+    let v = gic::spi_vector(intid);
+    crate::dispatch::install_handler_named(v, "gic-spi-affinity", 0, handler);
+    TAKEN_BY.store(NOBODY, Ordering::Release);
+    let was = narf_arch::interrupts_enabled();
+    // SAFETY: the GIC is initialised at boot, and the caller's mask comes back.
+    unsafe { narf_arch::enable_interrupts() };
+    let result = (|| {
+        let lpis = affinity::irq_matrix_cpu(last);
+        gic::activate_spi(intid, gic::SpiTrigger::Edge, true).map_err(|_| "not activated")?;
+        let at = |cpu: Option<usize>| {
+            affinity::irq_effective_cpu(v) == cpu && gic::spi_cpu(intid) == cpu
+        };
+        let default = (affinity::irq_default_affinity() & online).first();
+        if !at(default.or(Some(first))) {
+            return Err("an SPI starts on the first CPU of the default affinity");
+        }
+        affinity::irq_set_affinity(v, &CpuMask::single(last)).map_err(|_| "not moved")?;
+        if !at(Some(last)) || affinity::irq_matrix_cpu(last) != lpis {
+            return Err("an SPI goes to the CPU of its mask, and counts as no LPI");
+        }
+        if gic::pend_spi(intid).is_err() || taken_by() != last {
+            return Err("another CPU than the one of its route took the SPI");
+        }
+        // `last` goes offline, and nothing else is in the affinity.
+        let away = online.without(last).first();
+        let moved = affinity::__test_migrate_one_irq(v, last).ok_or("the SPI stayed")?;
+        if moved.cpu != away || !moved.broken || moved.error.is_some() || !at(away) {
+            return Err("an SPI does not leave a CPU that goes offline");
+        }
+        if gic::pend_spi(intid).is_err() || Some(taken_by()) != away {
+            return Err("the SPI is not taken where it moved to");
+        }
+        // Masked and pending, as a oneshot line can be.
+        if gic::mask_spi(intid).is_err() || gic::pend_spi(intid).is_err() {
+            return Err("not masked");
+        }
+        affinity::irq_set_affinity(v, &CpuMask::single(last)).map_err(|_| "not moved")?;
+        if !at(Some(last)) || TAKEN_BY.load(Ordering::Acquire) != NOBODY {
+            return Err("moving a masked SPI unmasked it");
+        }
+        if gic::unmask_spi(intid).is_err() || taken_by() != last {
+            return Err("a pending SPI did not go along");
+        }
+        Ok(())
+    })();
+    if !was {
+        // SAFETY: restore the caller's mask.
+        unsafe { narf_arch::disable_interrupts() };
+    }
+    let _ = gic::mask_spi(intid);
+    crate::dispatch::remove_handler(v, "gic-spi-affinity", 0);
+    crate::dispatch::synchronize_irq(v);
+    let _ = crate::vector::free(v);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("interrupts", smoke_gic_spi_follows_its_affinity);
+
 /// Both SGI send paths reach the AP on whichever backend probe chose
 /// (GICv3 `ICC_SGI1R_EL1`, GICv2 `GICD_SGIR` target list / all-but-self),
 /// and the backend the trap acknowledges through is the probed one.

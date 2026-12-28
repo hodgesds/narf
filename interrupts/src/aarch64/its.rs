@@ -909,6 +909,28 @@ fn collection_for(its: &Its, cpu: usize) -> Result<(u16, u64), ItsError> {
     Ok((icid, target))
 }
 
+/// `its_cpu_init` on a CPU that was off and starts again, before it takes
+/// interrupts. Its redistributor kept its LPI tables and has LPIs on ("They are
+/// already configured and all is well in the world"), so only the collection is
+/// bound again and what the redistributor caches of its LPIs dropped
+/// (`its_cpu_init_collection`: MAPC, INVALL). A CPU that no LPI has gone to yet
+/// has neither ([`collection_for`]).
+pub(super) fn cpu_starting(cpu: usize) {
+    if !INIT_DONE.load(Ordering::Acquire) {
+        return;
+    }
+    let _its = STATE.lock();
+    let target = COLLECTIONS.lock().get(cpu).copied().flatten();
+    let (Some(target), Ok(icid)) = (target, u16::try_from(cpu)) else {
+        return;
+    };
+    let _ = submit(&[
+        itsc::cmd_mapc(icid, target, true),
+        itsc::cmd_invall(icid),
+        itsc::cmd_sync(target),
+    ]);
+}
+
 /// Move `(device_id, event_id)` to logical CPU `cpu` (`its_set_affinity` →
 /// `its_send_movi`: MOVI to the CPU's collection, then SYNC on its
 /// redistributor).

@@ -363,8 +363,7 @@ impl SharedLine {
             } else {
                 SpiTrigger::Edge
             };
-            if gic::configure_spi(intid, t).is_err() || gic::mask_spi(intid).is_err() {
-                let _ = gic::mask_spi(intid);
+            if gic::activate_spi(intid, t, false).is_err() {
                 let _ = crate::vector::free(vector);
                 return Err(Error::Route);
             }
