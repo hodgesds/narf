@@ -24,8 +24,9 @@
 //! they got their 50 ms by then it is not needed. Then it takes part among the
 //! deadline tasks, and the ordinary tasks run until its runtime is used up.
 //!
-//! A CPU that runs no realtime or deadline task never starts it, and pays one
-//! relaxed load for each run and each wake.
+//! A CPU that runs no realtime or deadline task never starts it, and pays a
+//! relaxed load of [`super::flags`] for a pick, a wake, and the start and the end
+//! of a run.
 
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};

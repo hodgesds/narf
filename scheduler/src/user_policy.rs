@@ -1813,6 +1813,13 @@ pub(crate) mod tests {
     // the time the fixture asserts the throttle on a slow or emulated CPU.
     fn smoke_user_deadline_preempts_fifo99_throttles_and_replenishes() -> TestResult {
         crate::__reset_queues_for_test();
+        let result = deadline_after_fifo99();
+        // The timers of the tasks are seconds ahead.
+        crate::__reset_queues_for_test();
+        result
+    }
+
+    fn deadline_after_fifo99() -> TestResult {
         let grant = authority();
         let cpu = narf_lib::percpu::current_cpu();
         let fifo = slot();

@@ -112,7 +112,7 @@ fn is_real(slot: &TaskSlot) -> bool {
 /// elsewhere (`push_dl_tasks`).
 #[inline]
 pub(crate) fn push_waiting(cpu: usize, slot: &TaskSlot) {
-    if (is_real(slot) || flags(cpu) & SERVING != 0) && CPUS[cpu].next.load(Ordering::Relaxed) != 0 {
+    if is_real(slot) && CPUS[cpu].next.load(Ordering::Relaxed) != 0 {
         balance::push_tasks(cpu);
     }
 }

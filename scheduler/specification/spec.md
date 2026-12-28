@@ -2574,8 +2574,8 @@ contract.
   a task counts as a deadline task to placement and to core scheduling. The server
   is active only while there is such a contention: it is stopped when the CPU idles,
   when nobody waits, and when ordinary tasks had a whole runtime with nothing before
-  them. A CPU that runs no realtime or deadline task pays one relaxed load for a run
-  and one for a wake.
+  them. A CPU that runs no realtime or deadline task pays a relaxed load of a word of
+  its own for a pick, for the start and the end of a run, and for a wake.
 - `/sys/kernel/debug/sched/fair_server/cpu<N>/{runtime,period}` are its parameters
   in ns. A runtime of 0 switches it off. There is no other guard against realtime
   starvation.

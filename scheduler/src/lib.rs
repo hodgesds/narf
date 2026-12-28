@@ -7707,8 +7707,8 @@ pub(crate) fn prepare_cpu_queues(cpu: usize) {
 /// Everything per-CPU that must exist before `cpu` runs work, so
 /// that no first use allocates under a lock: the scheduler queues'
 /// ring floors, the workqueue pools, the timer-wheel and
-/// hrtimer bases, and the deadline server. Called at boot for the online CPUs, on AP entry
-/// (`run_forever`, before the CPU is published Active), and from
+/// hrtimer bases, and the deadline server. Called at boot for the
+/// online CPUs, on AP entry (`run_forever`, before the CPU is published Active), and from
 /// `cpu_bring_up` before a hotplugged CPU is published online.
 /// Sleepable context; every step is idempotent. The lazy
 /// first-use paths that remain (`pool_for`, `this_cpu_bases`,
@@ -10511,12 +10511,10 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     {
         return;
     }
-    let h = home as usize;
-    if (topology::current().asym_capacity() && wake_by_capacity(cell, home, task, notified))
-        || (deadline::claims(h) && wake_from_deadline(cell, home, task, notified))
-    {
+    if topology::current().asym_capacity() && wake_by_capacity(cell, home, task, notified) {
         return;
     }
+    let h = home as usize;
     if !STEAL_ENABLED.load(Ordering::Acquire)
         || h >= CPU_HALTED.len()
         || CPU_HALTED[h].load(Ordering::SeqCst)
@@ -10535,6 +10533,18 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     // already relies on.
     let wakee = unsafe { &*cell };
     let rt_blocked = rt_wakee_blocked(wakee, h);
+    // `rt_priority` is 0 for a deadline task only.
+    if wakee.user_rt.load(Ordering::Acquire)
+        && wakee.rt_priority.load(Ordering::Acquire) == 0
+        && deadline::claims(h)
+        && !isolation::is_isolated(h)
+        && narf_arch::current::asm::interrupts_enabled()
+    {
+        // Its CPU runs another one, or expects one.
+        let needed = wakee.dl_capacity.load(Ordering::Acquire);
+        wake_deadline_task(wakee, home, needed, notified);
+        return;
+    }
     let core_cookie = wakee.core_cookie.load(Ordering::Relaxed);
     let me = narf_lib::percpu::current_cpu();
     let remote = h != me;
@@ -10779,27 +10789,6 @@ fn move_wakee(wakee: &WakeCell, home: u32, target: u32) -> bool {
         schedstat::note_ttwu_move(home, target, target == me);
     }
     moved
-}
-
-/// [`wake_place_and_kick`] for a deadline task whose CPU `home` runs another one
-/// or expects one. Returns whether the wake is dealt with.
-#[inline(never)]
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn wake_from_deadline(cell: *const WakeCell, home: u32, task: u64, notified: Option<u32>) -> bool {
-    if task == TaskId::NONE.raw()
-        || !STEAL_ENABLED.load(Ordering::Acquire)
-        || isolation::is_isolated(home as usize)
-        || !narf_arch::current::asm::interrupts_enabled()
-    {
-        return false;
-    }
-    // SAFETY: as in `wake_by_capacity`.
-    let wakee = unsafe { &*cell };
-    let needed = wakee.dl_capacity.load(Ordering::Acquire);
-    // `rt_priority` is 0 for a deadline task only.
-    wakee.user_rt.load(Ordering::Acquire)
-        && wakee.rt_priority.load(Ordering::Acquire) == 0
-        && wake_deadline_task(wakee, home, needed, notified)
 }
 
 /// Linux `select_task_rq_dl` with `dl_task_fits_capacity`: a deadline task whose

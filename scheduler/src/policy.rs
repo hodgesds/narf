@@ -2403,7 +2403,7 @@ fn pick_slot(
     } else {
         None
     };
-    if enforce_rt || crate::deadline::claims(cpu.0 as usize) {
+    if enforce_rt || server.is_some() {
         deadlines.publish(cpu.0 as usize, server);
     }
     if server.is_some() {
