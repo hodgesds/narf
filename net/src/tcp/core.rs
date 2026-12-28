@@ -77,6 +77,7 @@ use super::congestion::{
 };
 use super::dst;
 use super::metrics;
+use super::mtu_probe;
 use super::options::{
     encode_data_options, encode_syn_options, OptionsState, ParsedOptions, SynOptionPolicy, MIN_MSS,
 };
@@ -230,6 +231,8 @@ pub struct Tcb {
     pub(super) dst: crate::route::metrics::Held,
     /// How far it fills its congestion window.
     pub(super) usage: rate::Usage,
+    /// What size of segment the path takes.
+    pub(super) mtup: mtu_probe::Search,
     /// [`remove_tcb`] ran: the connection is in no table any more.
     pub removed: bool,
     /// Address family discriminator. IPv4 addresses remain in the compact
@@ -1302,6 +1305,7 @@ impl Tcb {
             ctl: Namespace::Initial,
             dst: Default::default(),
             usage: Default::default(),
+            mtup: Default::default(),
             removed: false,
             is_ipv6: false,
             v4_mapped: false,
@@ -5964,18 +5968,24 @@ pub(crate) fn send_mss(t: &Tcb) -> u32 {
 
 /// [`send_mss`] with the options counted in: what the peer and the path take.
 pub(crate) fn path_mss(t: &Tcb) -> u32 {
-    let mut mss = u32::from(t.opts.peer_mss.max(super::options::MIN_MSS));
+    let mss = known_mss(t);
+    match t.loss.mtup_mss {
+        0 => mss,
+        // `tcp_sync_mss`: at most `icsk_mtup.search_low` while probing.
+        low => mss.min(low),
+    }
+}
+
+/// [`path_mss`] by what the peer and the route say, whatever got through until now.
+pub(super) fn known_mss(t: &Tcb) -> u32 {
+    let mut mss = u32::from(t.opts.peer_mss);
     if let Some(mtu) = mtu6(t) {
         mss = mss.min(mtu_to_mss6(mtu));
     }
     if let Some(route) = dst::mss_of_route(t) {
         mss = mss.min(route.max(u32::from(MIN_MSS)));
     }
-    if t.loss.mtup_mss != 0 {
-        // `tcp_sync_mss`: at most `icsk_mtup.search_low` while probing.
-        mss = mss.min(t.loss.mtup_mss);
-    }
-    mss
+    mss.max(t.ctl.min_snd_mss.unsigned())
 }
 
 /// `tcp_mtu_to_mss` over IPv6, options included.
@@ -6761,8 +6771,6 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                     .as_ref()
                     .map_or(0u32, |e| e.dev.offloads.max_tso_bytes)
             };
-            let seg_cap = rate::piece(&t, tso_max, mss);
-            let tso_arg = if tso_max > 0 { Some(mss as u16) } else { None };
             if usable == 0 {
                 // Arm persist only when the RECEIVER's window is closed.
                 // Running out of cwnd (or filling a still-open window) is
@@ -6781,9 +6789,10 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             if (t.nagle_enabled || t.cork_enabled) && small && in_flight > 0 && hold {
                 break;
             }
-            if hold && rate::waits_for_ack(&t, usable, seg_cap, mss) {
+            let Some(cut) = rate::next_cut(&mut t, usable, tso_max, mss, probe) else {
                 break;
-            }
+            };
+            let tso_arg = (tso_max > 0 && !cut.probes).then_some(mss as u16);
             if unsent == 0 {
                 // Maybe just FIN to send.
                 if t.fin_sent && t.snd_nxt == t.fin_seq {
@@ -6797,15 +6806,18 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                     break;
                 }
             } else {
-                let mut remaining = unsent.min(usable);
+                let mut remaining = unsent.min(cut.room);
                 // Pre-reserved to the segment count: the pushes
                 // below run under the TCB lock and must not grow
                 // the vec there.
                 let mut chunks: Vec<Vec<u8>> =
-                    Vec::with_capacity((remaining.div_ceil(seg_cap.max(1))) as usize);
+                    Vec::with_capacity((remaining.div_ceil(cut.piece.max(1))) as usize);
                 let starting_seq = t.send_buf.seq_at_sent_offset();
+                if cut.probes {
+                    mtu_probe::sent(&mut t, starting_seq, cut.room);
+                }
                 while remaining > 0 {
-                    let take = remaining.min(seg_cap);
+                    let take = remaining.min(cut.piece);
                     let (a, b) = t.send_buf.unsent_slices(take as usize);
                     let mut chunk = Vec::with_capacity(take as usize);
                     chunk.extend_from_slice(a);
@@ -6978,7 +6990,6 @@ fn pump_send_queued_once(
             } else {
                 egress.dev.offloads.max_tso_bytes
             };
-            let seg_cap = rate::piece(&t, tso_max, mss);
             if usable == 0 {
                 // Same rule as the batch sender: persist only for a closed
                 // receive window.
@@ -6992,14 +7003,14 @@ fn pump_send_queued_once(
             if (t.nagle_enabled || t.cork_enabled) && unsent < mss && in_flight > 0 && hold {
                 return;
             }
-            if hold && rate::waits_for_ack(&t, usable, seg_cap, mss) {
+            let Some(cut) = rate::next_cut(&mut t, usable, tso_max, mss, probe) else {
                 return;
-            }
+            };
             let fin_only = unsent == 0;
             if fin_only && !(t.fin_sent && t.snd_nxt == t.fin_seq) {
                 return;
             }
-            let take = unsent.min(usable).min(seg_cap);
+            let take = unsent.min(cut.room).min(cut.piece);
             if !fin_only {
                 let throttled = t.tx_bind.as_ref().is_some_and(|bind| {
                     let limit = crate::txq::tsq_limit(
@@ -7058,6 +7069,9 @@ fn pump_send_queued_once(
                     return;
                 }
                 t.send_buf.mark_sent(payload.len());
+                if cut.probes {
+                    mtu_probe::sent(&mut t, seq, take);
+                }
                 (seq, payload)
             };
             let len = payload.len() as u32;
@@ -7074,7 +7088,7 @@ fn pump_send_queued_once(
                 seq,
                 payload,
                 fin,
-                tso: (tso_max > 0 && len > mss).then_some(mss as u16),
+                tso: (tso_max > 0 && len > mss && !cut.probes).then_some(mss as u16),
                 probe,
             }
         };
@@ -7223,6 +7237,7 @@ fn unsend(t: &mut Tcb, seq: u32, len: u32, fin: bool) -> bool {
         return true;
     }
     t.snd_nxt = start;
+    mtu_probe::unsent(t, start);
     if seq_lt(start, data_end) {
         t.send_buf
             .unmark_sent(data_end.wrapping_sub(start) as usize);
@@ -9327,6 +9342,7 @@ fn handle_ack(
         t.cong.cycles_per_ms = narf_scheduler::narf_time::ns_to_cycles(1_000_000).max(1);
         let released =
             recovery::clean_rtx_queue(&mut t, now, prior_fack, &mut flags, &mut delivered);
+        mtu_probe::acknowledged(&mut t);
         t.flightsize = t.flightsize.saturating_sub(released);
         t.rto_count = 0;
         t.keepalive_probes_sent = 0;

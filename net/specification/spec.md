@@ -3756,6 +3756,13 @@ little room waits for the next ACK if that comes soon (`tcp::rate::waits_for_ack
 `tcp_tso_should_defer`, `tcp_tso_win_divisor`). The shortest round trip is that of the
 last `tcp_min_rtt_wlen` seconds, 300 (`RttEstimator::update_min`).
 
+`net.ipv4.tcp_mtu_probing` 1 looks for the largest segment that gets through once
+segments do not (`tcp::mtu_probe::black_hole`), 2 from the start: the connection sends
+segments of `tcp_base_mss`, tries one larger segment at a time until the bounds are
+`tcp_probe_threshold` bytes apart, and begins again after `tcp_probe_interval` seconds.
+The loss of such a segment is no congestion. TCPMTUPSuccess and TCPMTUPFail count them.
+No segment is smaller than `tcp_min_snd_mss`, whatever the peer asks for.
+
 An ACK makes the congestion window larger only if the connection filled it, or half of
 it in slow start (`tcp::rate::is_limited`, `tcp_is_cwnd_limited`). With
 `net.ipv4.tcp_slow_start_after_idle`, which is on, a connection that sent nothing for
@@ -3829,8 +3836,7 @@ retransmission is as old as `tcp_retries2` (15) retransmissions would take
 starting from 200 ms, 924.6 s; an orphan gets `tcp_orphan_retries` (0 stands
 for 8, 102.2 s); `TCP_USER_TIMEOUT` replaces the time, and the timer is
 brought forward to it. After `tcp_retries1` (3) the route is looked up again
-and, with `tcp_mtu_probing`, the segment size lowered (nothing searches back
-up). An ACK that advances `SND.UNA` renews the budget. An active open gets
+and, with `tcp_mtu_probing`, the segment size lowered (`tcp::mtu_probe`). An ACK that advances `SND.UNA` renews the budget. An active open gets
 `tcp_syn_linear_timeouts` (4) timeouts of 1 s and then `tcp_syn_retries` (6)
 that back off, and no more time than the latter take from the first SYN on; a
 SYN-ACK gets `tcp_synack_retries` (5). After the handshake `ssthresh` is not set

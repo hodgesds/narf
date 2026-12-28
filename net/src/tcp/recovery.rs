@@ -1447,7 +1447,9 @@ pub(crate) fn fastretrans_alert(t: &mut Tcb, flags: &mut AckFlags, prior_una: u3
         try_to_open(t);
         return rexmit;
     }
-    enter_recovery(t);
+    if !super::mtu_probe::lost(t) {
+        enter_recovery(t);
+    }
     Rexmit::Lost
 }
 
@@ -1540,23 +1542,6 @@ pub(crate) fn orphan_retries(t: &Tcb, alive: bool) -> u32 {
     retries
 }
 
-/// `tcp_mtu_probing`: segments that never get through may be too large for
-/// the path. The first suspicion goes to `tcp_base_mss`, later ones halve.
-/// LINUX-GAP: nothing searches back up, so the size stays down.
-fn mtu_probing(t: &mut Tcb) {
-    /// `tcp_base_mss`.
-    const BASE_MSS: u32 = 1024;
-    /// `tcp_mtu_probe_floor`, `tcp_min_snd_mss`.
-    const PROBE_FLOOR: u32 = 48;
-    if !t.ctl.mtu_probing.is_on() {
-        return;
-    }
-    t.loss.mtup_mss = match t.loss.mtup_mss {
-        0 => BASE_MSS,
-        mss => (mss >> 1).clamp(PROBE_FLOOR, BASE_MSS),
-    };
-}
-
 /// `icsk_syn_retries ? : sysctl`.
 fn syn_retry_limit(t: &Tcb, default: u32) -> u32 {
     match t.syn_retries {
@@ -1588,7 +1573,7 @@ fn write_timeout(t: &mut Tcb, synack_retries: Option<u32>) -> bool {
         retry_until
     } else {
         if retransmits_timed_out(t, t.ctl.retries1.unsigned(), 0) {
-            mtu_probing(t);
+            super::mtu_probe::black_hole(t);
             t.loss.route_stale = true;
         }
         match t.orphan {
@@ -2123,6 +2108,7 @@ pub(crate) fn note_retransmit(t: &mut Tcb, start: u32, end: u32, probe: bool) {
     fragment(t, start);
     fragment(t, end);
     super::rate::sent(t, false);
+    super::mtu_probe::forget(t);
     let now = now_cycles();
     let delivered = t.loss.delivered;
     let fin = t.fin_sent && end == t.fin_seq.wrapping_add(1);
@@ -2245,6 +2231,7 @@ pub(crate) fn syn_acked(t: &mut Tcb, tsecr: Option<u32>) {
     // back to its initial default."
     t.cong.ssthresh = INFINITE_SSTHRESH;
     super::metrics::init(t);
+    super::mtu_probe::begin(t);
     let segs = segs.min(t.cong.cwnd_clamp);
     t.cong.cwnd = t.cong.mss.min(path_mss(t)).saturating_mul(segs);
     t.rto_count = 0;

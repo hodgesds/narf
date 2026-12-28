@@ -262,7 +262,7 @@ impl CcState {
     /// Initial state: cwnd = 10*MSS (RFC 6928 IW10), ssthresh
     /// unbounded, no recovery.
     pub fn new(mss: u32) -> Self {
-        let mss = mss.max(536); // RFC 9293 §3.7.1 floor
+        let mss = mss.max(1);
         Self {
             cwnd: mss.saturating_mul(10),
             cwnd_clamp: u32::MAX,
@@ -295,7 +295,7 @@ impl CcState {
     /// Update MSS — called when the SYN handshake settles on the
     /// negotiated value. Doesn't disturb cwnd/ssthresh.
     pub fn set_mss(&mut self, mss: u32) {
-        self.mss = mss.max(536);
+        self.mss = mss.max(1);
     }
 
     /// The path takes segments of `mss` bytes only. Linux counts the windows

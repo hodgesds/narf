@@ -130,6 +130,8 @@ pub(crate) fn install() {
         "ipv4/tcp_challenge_ack_limit", challenge_ack_limit, INT_MIN, INT_MAX;
         "ipv4/tcp_limit_output_bytes", limit_output_bytes, INT_MIN, INT_MAX;
         "ipv4/tcp_reordering", reordering, INT_MIN, INT_MAX;
+        "ipv4/tcp_base_mss", base_mss, INT_MIN, INT_MAX;
+        "ipv4/tcp_probe_threshold", probe_threshold, INT_MIN, INT_MAX;
         "ipv4/tcp_max_reordering", max_reordering, INT_MIN, INT_MAX;
         // `proc_dointvec_ms_jiffies`.
         "ipv4/tcp_invalid_ratelimit", invalid_ratelimit, 0, INT_MAX;
@@ -167,6 +169,8 @@ pub(crate) fn install() {
         "ipv4/tcp_syn_linear_timeouts", syn_linear_timeouts, 0, 127;
         "ipv4/tcp_ecn", ecn, 0, 2;
         // `proc_dointvec_minmax`.
+        "ipv4/tcp_min_snd_mss", min_snd_mss, 48, 65_535;
+        "ipv4/tcp_mtu_probe_floor", mtu_probe_floor, 48, 65_535;
         "ipv4/tcp_pacing_ss_ratio", pacing_ss_ratio, 0, 1000;
         "ipv4/tcp_pacing_ca_ratio", pacing_ca_ratio, 0, 1000;
         "ipv4/tcp_min_rtt_wlen", min_rtt_wlen, 0, 24 * 60 * 60;
@@ -174,6 +178,7 @@ pub(crate) fn install() {
         "ipv4/tcp_rto_max_ms", rto_max_ms, 1000, 120_000;
         // `proc_douintvec`, `proc_douintvec_minmax`.
         "ipv4/tcp_notsent_lowat", notsent_lowat, 0, i64::from(u32::MAX);
+        "ipv4/tcp_probe_interval", probe_interval, 0, i64::from(u32::MAX) / 1000;
         "ipv4/tcp_child_ehash_entries", child_ehash_entries, 0, 16 << 20;
     }
     NetSysctl {

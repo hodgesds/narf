@@ -249,6 +249,15 @@ tunables! {
     /// `tcp_mtu_probing`: not 0, a connection whose segments never get through tries
     /// smaller ones.
     mtu_probing = 0;
+    /// `tcp_base_mss`: the size of those. `tcp_mtu_probe_floor` and `tcp_min_snd_mss` are
+    /// the least that it may become, and the second one is the least of all segments.
+    base_mss = 1024;
+    mtu_probe_floor = 48;
+    min_snd_mss = 48;
+    /// `tcp_probe_threshold` and `tcp_probe_interval`: how well the largest size that gets
+    /// through is to be known, and after how many seconds it is looked for again.
+    probe_threshold = 8;
+    probe_interval = 600;
     /// `tcp_slow_start_after_idle`: not 0, the congestion window of a connection that
     /// did not send for a while, or does not fill it, gets smaller (RFC 2861).
     slow_start_after_idle = 1;

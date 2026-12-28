@@ -61,7 +61,8 @@ pub const ASSUMED_MTU: u16 = 1500;
 /// Default MSS announced if nothing else is known.
 pub const DEFAULT_MSS: u16 = ASSUMED_MTU - 40;
 
-/// Floor on the MSS we'll accept (RFC 9293 §3.7.1).
+/// `TCP_MSS_DEFAULT`: what a SYN without the option stands for (RFC 9293 §3.7.1), and
+/// the least that this host announces.
 pub const MIN_MSS: u16 = 536;
 
 /// Options parsed out of an incoming segment. `None` means the
@@ -84,8 +85,11 @@ impl ParsedOptions {
         let mut sack_idx = 0;
         for opt in iter_options(raw) {
             match opt {
+                // 0 is as if there was none. How small a segment may be is
+                // `tcp_min_snd_mss`.
+                TcpOption::Mss(0) => {}
                 TcpOption::Mss(m) => {
-                    out.mss = Some(m.max(MIN_MSS));
+                    out.mss = Some(m);
                 }
                 TcpOption::WindowScale(s) => {
                     out.wscale = Some(s.min(14));
@@ -210,7 +214,7 @@ impl OptionsState {
         if let Some(m) = peer.mss {
             // RFC 9293 §3.7.1: use the *lower* of the two MSS so a
             // small-MSS link in the path doesn't fragment.
-            self.peer_mss = m.min(self.our_mss).max(MIN_MSS);
+            self.peer_mss = m.min(self.our_mss);
         }
         if let (Some(ws), true) = (peer.wscale, ws_ok) {
             self.peer_wscale = ws;

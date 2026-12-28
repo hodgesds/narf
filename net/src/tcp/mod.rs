@@ -19,6 +19,7 @@
 //! - `metrics` — what connections found out about the path, for the next ones.
 //! - [`metrics_genl`] — `ip tcp_metrics`.
 //! - [`rate`] — how fast a connection sends, and how much at a time.
+//! - [`mtu_probe`] — what size of segment the path takes.
 //! - [`port_users`] — the connections that have each local port.
 //! - [`socket_buf`] — send queue + receive reassembly buffer.
 //! - [`mib`] — the `TcpExt` counters of `/proc/net/netstat`.
@@ -39,6 +40,7 @@ pub mod mem;
 pub(crate) mod metrics;
 pub mod metrics_genl;
 pub mod mib;
+pub mod mtu_probe;
 pub mod options;
 pub mod port_users;
 pub mod rack;

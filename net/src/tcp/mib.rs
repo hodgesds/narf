@@ -150,6 +150,10 @@ pub enum Mib {
     /// `TCPAutoCorking`: short writes held for the next one while earlier segments
     /// were in the device.
     AutoCorking,
+    /// `TCPMTUPFail`: larger segments that did not get through (`tcp::mtu_probe`).
+    MtuProbeFail,
+    /// `TCPMTUPSuccess`: those that did.
+    MtuProbeSuccess,
     /// `TCPRetransFail`: retransmissions the device refused.
     RetransFail,
     /// `TCPSynRetrans`: SYNs and SYN-ACKs resent.
@@ -224,6 +228,8 @@ const NAMES: [&str; COUNT] = [
     "TCPACKSkippedChallenge",
     "TCPSpuriousRtxHostQueues",
     "TCPAutoCorking",
+    "TCPMTUPFail",
+    "TCPMTUPSuccess",
     "TCPRetransFail",
     "TCPSynRetrans",
     "TCPKeepAlive",

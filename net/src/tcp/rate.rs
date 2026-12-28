@@ -15,6 +15,7 @@ use narf_scheduler::narf_time::{monotonic_ns, now_cycles, ns_to_cycles};
 use super::core::{send_mss, Tcb};
 use super::dst;
 use super::mib::{self, Mib};
+use super::mtu_probe::{self, Cut};
 use super::recovery::{self, CaState};
 
 /// How far a connection fills its congestion window. Sizes are in bytes.
@@ -165,7 +166,7 @@ const HEADROOM: u32 = 128;
 /// cuts none. It is what a millisecond takes at the pacing rate, and more on a short
 /// way: as much as the device takes within `2 ^ tcp_tso_rtt_log` microseconds, and half
 /// of that for each time that again.
-pub(super) fn piece(t: &Tcb, max_tso_bytes: u32, mss: u32) -> u32 {
+fn piece(t: &Tcb, max_tso_bytes: u32, mss: u32) -> u32 {
     if max_tso_bytes == 0 {
         return mss;
     }
@@ -189,7 +190,7 @@ pub(super) fn piece(t: &Tcb, max_tso_bytes: u32, mss: u32) -> u32 {
 /// `tcp_tso_should_defer`: whether data that makes more than one segment waits for the
 /// next ACK, because `room`, what may be sent now, is little and that ACK makes a
 /// larger piece of it ([`piece`]).
-pub(super) fn waits_for_ack(t: &Tcb, room: u32, piece: u32, mss: u32) -> bool {
+fn waits_for_ack(t: &Tcb, room: u32, piece: u32, mss: u32) -> bool {
     const MILLISECOND: u64 = 1_000_000;
     let unsent = t.send_buf.unsent_len().min(piece as usize) as u32;
     let now = monotonic_ns();
@@ -219,6 +220,30 @@ pub(super) fn waits_for_ack(t: &Tcb, room: u32, piece: u32, mss: u32) -> bool {
     }
     // "If this packet won't get more data, do not wait."
     room <= unsent || !t.fin_sent
+}
+
+/// What `tcp_write_xmit` sends next of the data that is queued: `room` bytes at most, in
+/// pieces for a device that cuts frames of up to `max_tso_bytes`, or one larger segment
+/// to see whether it gets through. `None` if it waits for an ACK, which a tail loss
+/// `probe` does not.
+pub(super) fn next_cut(
+    t: &mut Tcb,
+    room: u32,
+    max_tso_bytes: u32,
+    mss: u32,
+    probe: bool,
+) -> Option<Cut> {
+    let plain = Cut {
+        room,
+        piece: piece(t, max_tso_bytes, mss),
+        probes: false,
+    };
+    if probe {
+        return Some(plain);
+    }
+    let cut = mtu_probe::next(t, plain)?;
+    let waits = !t.loss.nagle_off && !cut.probes && waits_for_ack(t, room, plain.piece, mss);
+    (!waits).then_some(cut)
 }
 
 /// `tcp_should_autocork`: the data that was just queued makes less than one piece, and
