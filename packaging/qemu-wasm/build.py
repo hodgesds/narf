@@ -24,7 +24,14 @@ QEMU = {
     "qemu-system-x86_64.wasm": "f53107a35029d676aa551cd00d042f4f65af39a89bf72464494321fafdf54191",
     "qemu-system-x86_64.worker.js": "8efab02a9cb5ee63ced22e9853bce74cbb895d15a5fb3d5139fef855c50f62ea",
     "load-rom.data": "15de099e1363ceb13a31b9d11836337bab974f9460836449330b20c0534d06c9",
-    "load-rom.js": "617e4dc685cb2cedada4844f097eb18a56cf0f8bbd4c4e2e9231b4f07d0d8a88",
+}
+# Offsets in load-rom.data. The image also has a network card's ROM, which
+# this machine does not have.
+ROMS = {
+    "bios-256k.bin": (0, 262144),
+    "kvmvapic.bin": (422912, 432128),
+    "linuxboot_dma.bin": (432128, 433664),
+    "vgabios-stdvga.bin": (433664, 473088),
 }
 TERMINAL = [
     ("xterm", "5.3.0", "1f528168b828af1e05070a2e8639e96f96c50b5b57029215aac4dbed5410ab85",
@@ -48,10 +55,20 @@ def fetch(cache, url, digest):
     return target
 
 
-def runtime(cache, output):
+def runtime(args, output):
+    cache = args.cache
     cache.mkdir(parents=True, exist_ok=True)
-    for name, digest in QEMU.items():
-        shutil.copyfile(fetch(cache, IMAGES + name, digest), output / name)
+    if args.qemu:
+        for name in [*(name for name in QEMU if name != "load-rom.data"), *ROMS]:
+            shutil.copyfile(args.qemu / name, output / name)
+    else:
+        for name, digest in QEMU.items():
+            shutil.copyfile(fetch(cache, IMAGES + name, digest), output / name)
+        packed = (output / "load-rom.data").read_bytes()
+        (output / "load-rom.data").unlink()
+        for name, (start, end) in ROMS.items():
+            (output / name).write_bytes(packed[start:end])
+    strip_wasm(output / "qemu-system-x86_64.wasm")
     for package, version, digest, members in TERMINAL:
         url = f"https://registry.npmjs.org/{package}/-/{package}-{version}.tgz"
         with tarfile.open(fetch(cache, url, digest)) as archive:
@@ -73,6 +90,31 @@ def runtime(cache, output):
     const at = Number(Atomics.load(Module.narfClock, 0));
     return !at || now <= at ? now : at + (now - at) / 512;
 };""")
+
+
+def strip_wasm(path):
+    """Drop the custom sections, which hold two thirds of QEMU as debug data."""
+    data = path.read_bytes()
+    kept = [data[:8]]
+    at = 8
+    while at < len(data):
+        start = at
+        section = data[at]
+        at += 1
+        size = shift = 0
+        while True:
+            byte = data[at]
+            at += 1
+            size |= (byte & 0x7f) << shift
+            shift += 7
+            if byte < 0x80:
+                break
+        at += size
+        if section != 0:
+            kept.append(data[start:at])
+    if data[:4] != b"\0asm" or at != len(data):
+        raise ValueError(f"expected a WebAssembly module in {path}")
+    path.write_bytes(b"".join(kept))
 
 
 def patch(path, before, after):
@@ -112,8 +154,8 @@ def prepare(args):
         work = Path(tmp)
         public = work / "site"
         shutil.copytree(HERE / "site", public)
-        runtime(args.cache, public)
-        shutil.copyfile(args.pvh, public / "pvh.bin")
+        runtime(args, public)
+        shutil.copyfile(args.pvh or args.qemu / "pvh.bin", public / "pvh.bin")
         kernel = work / "narf-frame"
         subprocess.run(["objcopy", "--strip-all", args.kernel, kernel], check=True)
         if b"Xen" not in subprocess.check_output(["readelf", "-n", kernel]):
@@ -131,10 +173,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernel", type=Path, required=True, help="production x86_64 narf-frame ELF")
     parser.add_argument("--busybox", type=Path, required=True, help="static x86_64 BusyBox")
-    parser.add_argument("--pvh", type=Path, default=Path("/usr/share/qemu/pvh.bin"))
+    parser.add_argument("--pvh", type=Path, help="QEMU's PVH option ROM, by default the one with "
+                        "--qemu or /usr/share/qemu/pvh.bin")
+    parser.add_argument("--qemu", type=Path, help="directory with a QEMU Wasm build and its ROMs, "
+                        "in place of the pinned download (see release/)")
     parser.add_argument("--cache", type=Path, default=Path("target/qemu-wasm-cache"))
     parser.add_argument("--output", type=Path, default=Path("target/qemu-wasm"))
     try:
-        prepare(parser.parse_args())
+        arguments = parser.parse_args()
+        if not (arguments.pvh or arguments.qemu):
+            arguments.pvh = Path("/usr/share/qemu/pvh.bin")
+        prepare(arguments)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         raise SystemExit(str(error)) from error

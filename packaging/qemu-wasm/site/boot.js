@@ -4,6 +4,8 @@
 // QEMU Wasm interface: ktock/qemu-wasm-demo docs/alpine-x86_64.html
 // (0208c86ea452), Emscripten FS and xterm-pty.
 
+// The page and the service worker can stand one directory above the rest.
+const asset = name => new URL(name, import.meta.url).href;
 const status = document.querySelector("#status");
 const container = document.querySelector("#terminal");
 document.querySelector("#restart").onclick = () => location.reload();
@@ -39,7 +41,7 @@ function load(src) {
 }
 
 async function guestFile(name) {
-    const response = await fetch("./" + name);
+    const response = await fetch(asset(name));
     if (!response.ok) throw Error(name + " failed to load (HTTP " + response.status + ")");
     let body = response.body;
     if (name === "kernel.gz" && !response.headers.has("Content-Encoding")) {
@@ -51,7 +53,7 @@ async function guestFile(name) {
 async function boot() {
     if (!await isolate()) return;
     status.textContent = "Loading kernel and emulator…";
-    await Promise.all(["./xterm.js", "./pty.js", "./load-rom.js"].map(load));
+    await Promise.all(["xterm.js", "pty.js"].map(name => load(asset(name))));
     const term = new Terminal({
         cursorBlink: true, scrollback: 6000, fontSize: 14, lineHeight: 1.22,
         theme: {background: "#080f13", foreground: "#cedbe0", cursor: "#7ff0bd"}
@@ -69,25 +71,26 @@ async function boot() {
     });
     resize.observe(container);
 
-    const [{default: init}, kernel, initrd, pvh] = await Promise.all([
-        import("./out.js"), guestFile("kernel.gz"), guestFile("initramfs.cpio"), guestFile("pvh.bin")
+    const roms = ["bios-256k.bin", "kvmvapic.bin", "linuxboot_dma.bin", "pvh.bin", "vgabios-stdvga.bin"];
+    const [{default: init}, kernel, initrd, ...firmware] = await Promise.all([
+        import("./out.js"), guestFile("kernel.gz"), guestFile("initramfs.cpio"), ...roms.map(guestFile)
     ]);
-    const mod = window.Module;
+    const mod = {preRun: []};
     mod.pty = slave;
     mod.narfClock = new BigInt64Array(new SharedArrayBuffer(8));
-    mod.mainScriptUrlOrBlob = new URL("./out.js", location.href).href;
-    mod.locateFile = name => new URL(name, location.href).href;
+    mod.mainScriptUrlOrBlob = asset("out.js");
+    mod.locateFile = asset;
     mod.arguments = [
         "-nographic", "-monitor", "none", "-no-reboot", "-M", "pc",
         "-m", "1024M", "-cpu", "max", "-accel", "tcg,tb-size=128",
-        "-L", "/", "-L", "/pack-rom", "-nic", "none",
+        "-L", "/", "-nic", "none",
         "-kernel", "/kernel", "-initrd", "/initramfs.cpio",
         "-append", "console=ttyS0 init=/bin/busybox -- sh /init.sh"
     ];
     mod.preRun.push(({FS}) => {
         FS.writeFile("/kernel", kernel, {canOwn: true});
         FS.writeFile("/initramfs.cpio", initrd, {canOwn: true});
-        FS.writeFile("/pvh.bin", pvh, {canOwn: true});
+        roms.forEach((name, i) => FS.writeFile("/" + name, firmware[i], {canOwn: true}));
     });
     mod.onAbort = reason => fail(Error("QEMU aborted. " + reason));
     mod.onExit = () => { status.textContent = "VM stopped"; };

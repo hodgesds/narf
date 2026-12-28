@@ -1,0 +1,134 @@
+name: browser-demo
+
+# Builds the static site of packaging/qemu-wasm with everything a public copy
+# needs, boots it in three browsers behind Caddy and keeps it as an artifact.
+# It publishes nothing. See packaging/qemu-wasm/release/README.md.
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [claude/project-thread-b1tekw]
+    paths: ["packaging/qemu-wasm/**", ".github/workflows/browser-demo.yml"]
+
+concurrency:
+  group: browser-demo-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: ""
+
+jobs:
+  kernel:
+    name: production kernel (x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Rust + shared compiler cache
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          components: rust-src llvm-tools-preview
+
+      - name: Install host build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cpio
+          # With musl-gcc the kernel would embed further test programs.
+          ! command -v musl-gcc
+
+      - name: Build the kernel
+        run: >
+          cargo narf build bzimage --arch=x86_64
+          --append='console=ttyS0 init=/bin/busybox -- sh /init.sh'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: demo-kernel
+          path: target/x86_64-unknown-none/release/narf-frame
+          if-no-files-found: error
+          retention-days: 3
+
+  qemu:
+    name: QEMU Wasm and BusyBox from source
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Reuse an earlier build of the same sources
+        id: cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            target/demo-sources
+            target/demo-qemu
+            target/demo-busybox
+          key: browser-demo-${{ hashFiles('packaging/qemu-wasm/release/sources.py', 'packaging/qemu-wasm/release/Dockerfile', 'packaging/qemu-wasm/release/busybox.sh') }}
+
+      - name: Collect the sources
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          pipx install meson==1.5.0
+          python3 packaging/qemu-wasm/release/sources.py target/demo-sources
+          ls -l target/demo-sources
+
+      - name: Build BusyBox
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools linux-libc-dev
+          mkdir -p target/demo-busybox
+          packaging/qemu-wasm/release/busybox.sh target/demo-sources target/demo-busybox
+
+      - name: Build QEMU Wasm
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          docker build --progress=plain --output type=local,dest=target/demo-qemu \
+            --file packaging/qemu-wasm/release/Dockerfile target/demo-sources
+
+      - name: Show what was built
+        run: sha256sum target/demo-qemu/* target/demo-busybox/* target/demo-sources/*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: demo-parts
+          path: |
+            target/demo-sources
+            target/demo-qemu
+            target/demo-busybox
+          if-no-files-found: error
+          retention-days: 3
+
+  pinned:
+    name: smoke test with the pinned emulator
+    needs: kernel
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: demo-kernel
+          path: target/demo-kernel
+      - name: Stage the site as the README says
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends busybox-static qemu-system-data cpio brotli
+          python3 packaging/qemu-wasm/build.py --kernel target/demo-kernel/narf-frame --busybox /bin/busybox
+          ls -l target/qemu-wasm
+          du -sh target/qemu-wasm
+          gunzip -c target/qemu-wasm/kernel.gz >target/kernel
+          ls -l target/kernel
+          for how in "gzip -9" "zstd -19 -T0" "zstd --ultra -22 --long=27 -T0" "xz -9e -T0" "brotli -q 11 -w 24"; do
+            ( echo "$how: $(timeout 1200 $how -c target/kernel | wc -c)" ) &
+          done
+          wait
+      - name: Boot it in Chromium
+        run: |
+          pip install playwright
+          python3 -m playwright install --with-deps chromium
+          python3 packaging/qemu-wasm/smoke.py target/qemu-wasm --timeout 1200
