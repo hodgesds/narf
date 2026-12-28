@@ -44,7 +44,11 @@ pub enum Key {
     AcceptRaDefrtr = 17,
     AcceptRaPinfo = 18,
     AcceptRaRtrPref = 19,
+    /// Seconds.
+    RtrProbeInterval = 20,
     OptimisticDad = 23,
+    /// How many programs route multicast packets, which nobody writes.
+    McForwarding = 25,
     DisableIpv6 = 26,
     AcceptDad = 27,
     ForceTllao = 28,
@@ -53,6 +57,7 @@ pub enum Key {
     AcceptRaFromLocal = 33,
     UseOptimistic = 34,
     AcceptRaMtu = 35,
+    UseOifAddrsOnly = 37,
     AcceptRaMinHopLimit = 38,
     IgnoreRoutesWithLinkdown = 39,
     DropUnicastInL2Multicast = 40,
@@ -61,6 +66,8 @@ pub enum Key {
     RtrSolicitMaxInterval = 43,
     EnhancedDad = 46,
     AddrGenMode = 47,
+    DisablePolicy = 48,
+    NdiscTclass = 50,
     RaDefrtrMetric = 52,
     NdiscEvictNocarrier = 56,
     AcceptUntrackedNa = 57,
@@ -125,8 +132,10 @@ const TABLE: &[(Key, &str, i32, (i32, i32))] = &[
     (Key::RaHonorPioLife, "ra_honor_pio_life", 0, BOOL),
     (Key::RaHonorPioPflag, "ra_honor_pio_pflag", 0, BOOL),
     (Key::AcceptRaRtrPref, "accept_ra_rtr_pref", 1, ANY),
+    (Key::RtrProbeInterval, "router_probe_interval", 60, ANY),
     (Key::OptimisticDad, "optimistic_dad", 0, ANY),
     (Key::UseOptimistic, "use_optimistic", 0, ANY),
+    (Key::McForwarding, "mc_forwarding", 0, ANY),
     (Key::DisableIpv6, "disable_ipv6", 0, ANY),
     // 0 for all, and -1 for a device that asks no neighbours.
     (Key::AcceptDad, "accept_dad", 1, ANY),
@@ -135,6 +144,7 @@ const TABLE: &[(Key, &str, i32, (i32, i32))] = &[
     (Key::SuppressFragNdisc, "suppress_frag_ndisc", 1, ANY),
     (Key::AcceptRaFromLocal, "accept_ra_from_local", 0, ANY),
     (Key::AcceptRaMtu, "accept_ra_mtu", 1, ANY),
+    (Key::UseOifAddrsOnly, "use_oif_addrs_only", 0, ANY),
     (
         Key::IgnoreRoutesWithLinkdown,
         "ignore_routes_with_linkdown",
@@ -151,6 +161,8 @@ const TABLE: &[(Key, &str, i32, (i32, i32))] = &[
     (Key::KeepAddrOnDown, "keep_addr_on_down", 0, ANY),
     (Key::EnhancedDad, "enhanced_dad", 1, ANY),
     (Key::AddrGenMode, "addr_gen_mode", GEN_MODE_EUI64, (0, 3)),
+    (Key::DisablePolicy, "disable_policy", 0, ANY),
+    (Key::NdiscTclass, "ndisc_tclass", 0, (0, 255)),
     (Key::NdiscEvictNocarrier, "ndisc_evict_nocarrier", 1, BOOL),
     (Key::AcceptUntrackedNa, "accept_untracked_na", 0, (0, 2)),
     (Key::ForceForwarding, "force_forwarding", 0, BOOL),
@@ -165,6 +177,11 @@ impl Key {
     /// The file name under `conf/<dev>/`.
     pub fn name(self) -> &'static str {
         self.row().1
+    }
+
+    /// Whether its files are there to be read alone.
+    pub fn is_read_only(self) -> bool {
+        self == Self::McForwarding
     }
 
     /// The values a write may set (the key's `proc_handler` bounds).
@@ -390,7 +407,7 @@ pub fn device_in(net_ns_id: u64, iface: &str, key: Key) -> i32 {
 }
 
 /// Every value of the device by its `DEVCONF_*` number (`ipv6_store_devconf`): the
-/// times of router solicitation in milliseconds.
+/// times of router solicitation and of probes for routers in milliseconds.
 pub fn devconf(net_ns_id: u64, iface: &str) -> [i32; DEVCONF_MAX] {
     let state = STATE.lock();
     let conf = match state.devices.get(&*key_of(net_ns_id, iface)) {
@@ -404,6 +421,7 @@ pub fn devconf(net_ns_id: u64, iface: &str) -> [i32; DEVCONF_MAX] {
         Key::RtrSolicitInterval,
         Key::RtrSolicitMaxInterval,
         Key::RtrSolicitDelay,
+        Key::RtrProbeInterval,
     ] {
         out[key as usize] = out[key as usize].saturating_mul(1000);
     }
@@ -634,6 +652,16 @@ pub fn keep_addr_on_down(net_ns_id: u64, iface: &str) -> bool {
 /// has no carrier.
 pub fn ignores_routes_with_linkdown(iface: &str) -> bool {
     device(iface, Key::IgnoreRoutesWithLinkdown) != 0
+}
+
+/// `net.ipv6.conf.{all,<dev>}.disable_policy`: whether an address that `iface` gets now is
+/// one that packets come to without a look at the IPsec policies.
+pub fn disables_policy(net_ns_id: u64, iface: &str) -> bool {
+    // Neither has ever been on.
+    if usual("", Key::DisablePolicy).is_some() {
+        return false;
+    }
+    is_on(net_ns_id, iface, Key::DisablePolicy)
 }
 
 /// `in6_dev->cnf.autoconf`: whether a prefix makes SLAAC addresses.

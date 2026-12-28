@@ -629,14 +629,14 @@ pub(crate) fn is_discarded(iface: &crate::iface::NetIfaceSnapshot) -> bool {
 /// `ip6_finish_output2` for a packet that leaves whole: built straight in a
 /// buffer of the zero-copy pool of the queue the driver picks
 /// (`NetIfaceSnapshot::tx_buf` on the flow, ports read from a UDP body),
-/// with the traffic class, and sent with `skb->priority`.
+/// with the traffic class and the flow label, and sent with `skb->priority`.
 fn xmit_ipv6(
     iface: &crate::iface::NetIfaceSnapshot,
     spec: Ipv6FrameSpec<'_>,
-    traffic_class: u8,
+    flowinfo: u32,
     info: crate::iface::TxSkbInfo,
 ) -> Result<(), ()> {
-    xmit_ipv6_tstamped(iface, spec, traffic_class, info, None)
+    xmit_ipv6_tstamped(iface, spec, flowinfo, info, None)
 }
 
 /// [`xmit_ipv6`] with the packet's `SO_TIMESTAMPING` request, which the
@@ -644,7 +644,7 @@ fn xmit_ipv6(
 fn xmit_ipv6_tstamped(
     iface: &crate::iface::NetIfaceSnapshot,
     spec: Ipv6FrameSpec<'_>,
-    traffic_class: u8,
+    flowinfo: u32,
     info: crate::iface::TxSkbInfo,
     tstamp: Option<&crate::sock_tstamp::TxReq>,
 ) -> Result<(), ()> {
@@ -669,7 +669,7 @@ fn xmit_ipv6_tstamped(
         crate::rss::flow_probe_ipv6(spec.src_ip, spec.dst_ip, spec.next_header, sport, dport);
     let mut frame = iface.tx_buf(len, &probe, info);
     build_frame_into(&mut frame, spec);
-    apply_tclass(&mut frame, traffic_class);
+    apply_flowinfo(&mut frame, flowinfo);
     crate::sock_tstamp::xmit_buf_tstamped(iface, frame, crate::TxMeta::plain(), info, tstamp)
 }
 
@@ -753,7 +753,8 @@ struct PendingUdp6 {
     source: [u8; 16],
     destination: [u8; 16],
     hop_limit: u8,
-    traffic_class: u8,
+    /// The traffic class (8 bits) and the flow label (20 bits).
+    flowinfo: u32,
     udp: Vec<u8>,
     mtu: u32,
     may_fragment: bool,
@@ -927,7 +928,7 @@ pub fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8; 16], m
                     packet.source,
                     packet.destination,
                     packet.hop_limit,
-                    packet.traffic_class,
+                    packet.flowinfo,
                     &packet.udp,
                     packet.mtu,
                     packet.may_fragment,
@@ -943,6 +944,7 @@ pub fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8; 16], m
                     packet.source,
                     packet.destination,
                     packet.hop_limit,
+                    packet.flowinfo,
                     &packet.body,
                     packet.device_mtu,
                     packet.priority,
@@ -975,7 +977,7 @@ pub fn __pending_udp6_test_insert(net_ns_id: u64, iface: &str, neighbor: [u8; 16
         source: [0; 16],
         destination: neighbor,
         hop_limit: 64,
-        traffic_class: 0,
+        flowinfo: 0,
         udp: alloc::vec![0; 8],
         mtu: 1280,
         may_fragment: false,
@@ -1004,6 +1006,7 @@ struct PendingIcmp6 {
     source: [u8; 16],
     destination: [u8; 16],
     hop_limit: u8,
+    flowinfo: u32,
     body: Vec<u8>,
     /// [`Icmp6TxOpts::device_mtu`].
     device_mtu: bool,
@@ -1195,6 +1198,7 @@ pub fn send_udp_tstamped(
         udps.push(udp);
     }
     let hop_limit = if hop_limit == 0 { 64 } else { hop_limit };
+    let flowinfo = u32::from(traffic_class) << 20;
     // Before the neighbour is looked up: nobody is asked for the address of a
     // datagram that does not go out, and what waits for one has passed.
     let passes = udps.iter().all(|udp| {
@@ -1204,7 +1208,7 @@ pub fn send_udp_tstamped(
             destination,
             NEXT_HEADER_UDP,
             hop_limit,
-            traffic_class,
+            flowinfo,
             udp,
         )
     });
@@ -1231,7 +1235,7 @@ pub fn send_udp_tstamped(
                 source,
                 destination,
                 hop_limit,
-                traffic_class,
+                flowinfo,
                 udp,
                 mtu: path_mtu,
                 may_fragment,
@@ -1259,7 +1263,7 @@ pub fn send_udp_tstamped(
             source,
             destination,
             hop_limit,
-            traffic_class,
+            flowinfo,
             udp,
             path_mtu,
             may_fragment,
@@ -1271,16 +1275,12 @@ pub fn send_udp_tstamped(
     Ok(payload.len())
 }
 
-#[allow(clippy::too_many_arguments)]
-/// Patch the IPv6 Traffic Class field (for ECN / DSCP from `IPV6_TCLASS`) into
-/// a frame `build_frame` just wrote with TC 0. The first 4 header bytes are
-/// version(4) | traffic_class(8) | flow_label(20); `build_frame` writes
-/// version 6 + flow_label 0, so only the TC bits (low nibble of byte 0, high
-/// nibble of byte 1) need setting, preserving version and the flow label.
-fn apply_tclass(frame: &mut [u8], tc: u8) {
-    let base = ETH_HDR_LEN;
-    frame[base] = 0x60 | (tc >> 4);
-    frame[base + 1] = (frame[base + 1] & 0x0f) | ((tc & 0x0f) << 4);
+/// The traffic class (8 bits) and the flow label (20 bits) of a frame that
+/// `build_frame` just wrote without either: `flowinfo` as in `fl6->flowlabel`, in host
+/// order.
+fn apply_flowinfo(frame: &mut [u8], flowinfo: u32) {
+    let word = (6 << 28) | (flowinfo & 0x0fff_ffff);
+    frame[ETH_HDR_LEN..ETH_HDR_LEN + 4].copy_from_slice(&word.to_be_bytes());
 }
 
 /// `__ip6_local_out` and `ip6_output`: whether the netfilter hooks let a
@@ -1292,7 +1292,7 @@ fn passes_out(
     dst_ip: [u8; 16],
     next_header: u8,
     hop_limit: u8,
-    traffic_class: u8,
+    flowinfo: u32,
     body: &[u8],
 ) -> bool {
     if !crate::netfilter::filter::meets_ipv6(iface.net_ns_id) {
@@ -1300,8 +1300,8 @@ fn passes_out(
     }
     let header = Ipv6Header {
         version: 6,
-        traffic_class,
-        flow_label: 0,
+        traffic_class: (flowinfo >> 20) as u8,
+        flow_label: flowinfo & 0x000f_ffff,
         payload_length: body.len() as u16,
         next_header,
         hop_limit,
@@ -1422,7 +1422,7 @@ fn emit_udp6(
     source: [u8; 16],
     destination: [u8; 16],
     hop_limit: u8,
-    traffic_class: u8,
+    flowinfo: u32,
     udp: &[u8],
     mtu: u32,
     may_fragment: bool,
@@ -1442,7 +1442,7 @@ fn emit_udp6(
             &destination,
             NEXT_HEADER_UDP,
             hop_limit,
-            traffic_class,
+            (flowinfo >> 20) as u8,
             udp,
             mtu,
         )
@@ -1462,7 +1462,7 @@ fn emit_udp6(
                 hop_limit,
                 body: udp,
             },
-            traffic_class,
+            flowinfo,
             info,
             tstamp,
         )
@@ -1494,7 +1494,7 @@ fn emit_udp6(
                 body: &fragment,
             },
         );
-        apply_tclass(&mut frame, traffic_class);
+        apply_flowinfo(&mut frame, flowinfo);
         crate::sock_tstamp::xmit_tstamped(
             iface,
             &frame,
@@ -1728,6 +1728,19 @@ pub enum Icmp6SendError {
     RateLimited,
 }
 
+/// `ip6_nd_hdr`: neighbour discovery has the traffic class that the device is set to
+/// (`net.ipv6.conf.<dev>.ndisc_tclass`), other messages of the kernel have none.
+fn discovery_flowinfo(net_ns_id: u64, iface: &str, body: &[u8]) -> u32 {
+    let discovery = body
+        .first()
+        .is_some_and(|typ| (ICMPV6_ROUTER_SOLICITATION..=ICMPV6_REDIRECT).contains(typ));
+    if !discovery {
+        return 0;
+    }
+    let tclass = device_in(net_ns_id, iface, Key::NdiscTclass);
+    u32::from(tclass as u8) << 20
+}
+
 /// Emit one ICMPv6 message on an already-resolved interface: make it
 /// ([`icmp6_out`]) and hand its frames to the device ([`xmit_icmp6`]).
 fn emit_icmp6_frame(
@@ -1738,8 +1751,11 @@ fn emit_icmp6_frame(
     hop_limit: u8,
     body: &[u8],
 ) -> Result<(), Icmp6SendError> {
-    let body = icmp6_out(iface, src_ip, dst_ip, hop_limit, body)?;
-    xmit_icmp6(iface, dst_mac, src_ip, dst_ip, hop_limit, &body, false, 0)
+    let flowinfo = discovery_flowinfo(iface.net_ns_id, &iface.name, body);
+    let body = icmp6_out(iface, src_ip, dst_ip, hop_limit, flowinfo, body)?;
+    xmit_icmp6(
+        iface, dst_mac, src_ip, dst_ip, hop_limit, flowinfo, &body, false, 0,
+    )
 }
 
 /// An ICMPv6 message that may leave through `iface`: with its pseudo-header
@@ -1751,6 +1767,7 @@ fn icmp6_out(
     src_ip: [u8; 16],
     dst_ip: [u8; 16],
     hop_limit: u8,
+    flowinfo: u32,
     body: &[u8],
 ) -> Result<Vec<u8>, Icmp6SendError> {
     if body.len() < ICMPV6_HDR_LEN || body.len() > usize::from(u16::MAX) {
@@ -1771,7 +1788,7 @@ fn icmp6_out(
         dst_ip,
         NEXT_HEADER_ICMPV6,
         hop_limit,
-        0,
+        flowinfo,
         &body,
     ) {
         return Err(Icmp6SendError::NotPermitted);
@@ -1788,6 +1805,7 @@ fn xmit_icmp6(
     src_ip: [u8; 16],
     dst_ip: [u8; 16],
     hop_limit: u8,
+    flowinfo: u32,
     body: &[u8],
     device_mtu: bool,
     priority: u32,
@@ -1800,7 +1818,7 @@ fn xmit_icmp6(
             &dst_ip,
             NEXT_HEADER_ICMPV6,
             hop_limit,
-            0,
+            (flowinfo >> 20) as u8,
             body,
             mtu,
         )
@@ -1825,7 +1843,7 @@ fn xmit_icmp6(
             hop_limit,
             body,
         };
-        xmit_ipv6(iface, spec, 0, info).map_err(|_| Icmp6SendError::DeviceFailure)
+        xmit_ipv6(iface, spec, flowinfo, info).map_err(|_| Icmp6SendError::DeviceFailure)
     };
     if IPV6_HDR_LEN + body.len() <= mtu as usize {
         return send(NEXT_HEADER_ICMPV6, body);
@@ -1854,6 +1872,8 @@ pub struct Icmp6TxOpts {
     /// The neighbour that the route leads to, where the sender has looked it up;
     /// else it is looked up for the device.
     pub nexthop: Option<[u8; 16]>,
+    /// The traffic class (8 bits) and the flow label (20 bits) of its packets.
+    pub flowinfo: u32,
 }
 
 /// The MTU for a message out of `iface`: the device's or, unless `device_mtu`,
@@ -1949,7 +1969,10 @@ pub fn send_icmp6_in(
         body,
         hop_limit,
         0,
-        Icmp6TxOpts::default(),
+        Icmp6TxOpts {
+            flowinfo: discovery_flowinfo(net_ns_id, iface_name, body),
+            ..Default::default()
+        },
     )
 }
 
@@ -2012,7 +2035,7 @@ pub fn send_icmp6_prio_in(
     }
     let neighbor = icmp6_neighbor(net_ns_id, iface_name, src_ip, &dst_ip, body, &tx);
     // Before the neighbour is looked up, as in `send_udp_tstamped`.
-    let body = icmp6_out(&iface, src_ip, dst_ip, hop_limit, body)?;
+    let body = icmp6_out(&iface, src_ip, dst_ip, hop_limit, tx.flowinfo, body)?;
     let dst_mac = if dst_ip[0] == 0xff {
         // RFC 2464 §7: multicast IPv6 → 33:33:<low 32 bits>.
         [0x33, 0x33, dst_ip[12], dst_ip[13], dst_ip[14], dst_ip[15]]
@@ -2026,6 +2049,7 @@ pub fn send_icmp6_prio_in(
             source: src_ip,
             destination: dst_ip,
             hop_limit,
+            flowinfo: tx.flowinfo,
             body,
             device_mtu: tx.device_mtu,
             priority,
@@ -2040,6 +2064,7 @@ pub fn send_icmp6_prio_in(
         src_ip,
         dst_ip,
         hop_limit,
+        tx.flowinfo,
         &body,
         tx.device_mtu,
         priority,

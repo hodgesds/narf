@@ -125,9 +125,14 @@ pub const PREF_LOW: u8 = 3;
 /// advertise as many as it likes.
 pub const MAX_LEARNED: usize = 16;
 
-/// `rtr_probe_interval`: a router that did not answer is asked again after a
-/// minute, if a packet would have gone to it.
-const ROUTER_PROBE_NS: u64 = 60_000_000_000;
+/// `net.ipv6.conf.<dev>.router_probe_interval`: how long after it was last asked a router
+/// that did not answer is asked again, if a packet would have gone to it.
+fn router_probe_ns(net_ns_id: u64, iface: &str) -> u64 {
+    let seconds = sysctl::device_in(net_ns_id, iface, sysctl::Key::RtrProbeInterval);
+    u64::try_from(seconds)
+        .unwrap_or(0)
+        .saturating_mul(1_000_000_000)
+}
 
 #[derive(Clone, Debug)]
 struct NamespacedRoute {
@@ -1171,7 +1176,8 @@ fn find_rr_leaf(
                 continue;
             }
             if let (Some(ask), Some(since)) = (ask.as_deref_mut(), r.silent_since) {
-                if now_ns.saturating_sub(since) >= ROUTER_PROBE_NS {
+                // `time_after`.
+                if now_ns.saturating_sub(since) > router_probe_ns(r.net_ns_id, &r.route.iface) {
                     r.silent_since = Some(now_ns);
                     r.ask = true;
                     *ask = true;
@@ -1560,7 +1566,7 @@ mod silent_router_tests {
     use super::*;
 
     /// `rt6_probe`: a router that did not answer is asked again when a packet
-    /// would have gone to it, once a minute.
+    /// would have gone to it, once in `router_probe_interval`.
     fn smoke_v6_silent_router_is_asked_again() -> TestResult {
         const NS: u64 = 1;
         const SINCE: u64 = 5;
@@ -1575,25 +1581,31 @@ mod silent_router_tests {
             pref: PREF_MEDIUM,
         };
         let mut routes = [NamespacedRoute::new(NS, route, true)];
-        routes[0].silent_since = Some(SINCE);
-        for (now, due) in [
-            (SINCE + ROUTER_PROBE_NS - 1, false),
-            (SINCE + ROUTER_PROBE_NS, true),
-            (SINCE + ROUTER_PROBE_NS + 1, false),
-        ] {
-            let mut ask = false;
-            let found = find_rr_leaf(&mut routes, Oif::Any, now, Some(&mut ask));
-            if found.is_some() {
-                return TestResult::Fail("a silent router counted as one that answers");
-            }
-            if ask != due || core::mem::take(&mut routes[0].ask) != due {
-                return TestResult::Fail("a silent router is not asked again once a minute");
+        let mut outcome = TestResult::Pass;
+        for seconds in [60, 5] {
+            sysctl::set_device_in(NS, "v6-ask", sysctl::Key::RtrProbeInterval, seconds);
+            routes[0].silent_since = Some(SINCE);
+            let interval = seconds as u64 * 1_000_000_000;
+            for (now, due) in [
+                (SINCE + interval, false),
+                (SINCE + interval + 1, true),
+                (SINCE + interval + 2, false),
+            ] {
+                let mut ask = false;
+                let found = find_rr_leaf(&mut routes, Oif::Any, now, Some(&mut ask));
+                if found.is_some() {
+                    outcome = TestResult::Fail("a silent router counted as one that answers");
+                }
+                if ask != due || core::mem::take(&mut routes[0].ask) != due {
+                    outcome = TestResult::Fail("a silent router is not asked again when it is due");
+                }
             }
         }
+        sysctl::forget_device_conf("v6-ask");
         if find_rr_leaf(&mut routes, Oif::Any, SINCE, None) != Some(0) {
             return TestResult::Fail("the only router is not used");
         }
-        TestResult::Pass
+        outcome
     }
     kernel_test_in!("net/ipv6_limits", smoke_v6_silent_router_is_asked_again);
 }

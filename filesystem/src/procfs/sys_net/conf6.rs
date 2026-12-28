@@ -164,14 +164,14 @@ impl ProcFile for Conf6 {
     }
 
     fn writable(&self) -> bool {
-        true
+        !self.key.is_some_and(Key::is_read_only)
     }
 
     fn perms(&self) -> u16 {
-        if self.key.is_some() {
-            0o644
-        } else {
-            0o600
+        match self.key {
+            Some(_) if self.writable() => 0o644,
+            Some(_) => 0o444,
+            None => 0o600,
         }
     }
 
@@ -187,6 +187,9 @@ impl ProcFile for Conf6 {
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
+        if !self.writable() {
+            return Err(FsError::ReadOnly);
+        }
         self.device_is_there()?;
         let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
         let text = text.trim_matches(|c: char| c.is_whitespace() || c == '\0');
@@ -226,6 +229,10 @@ fn conf6_files_belong_to_their_namespace() -> narf_kernel_test::TestResult {
         }
         if ipv6::all(0, Key::MaxAddresses) != before {
             return Err("a namespace changed conf.all of the initial one");
+        }
+        let routed = file(NET, Dir::All, Some(Key::McForwarding));
+        if routed.perms() != 0o444 || routed.write(b"1\n") != Err(FsError::ReadOnly) {
+            return Err("mc_forwarding can be written");
         }
         let secret = file(NET, dev(), None);
         let mut buf = [0u8; 64];

@@ -87,8 +87,8 @@ fn fill(
         put(NETCONFA_FORWARDING, value(Key::Forwarding));
     }
     if all {
-        // There is no multicast routing and no proxy for neighbours.
-        put(NETCONFA_MC_FORWARDING, 0);
+        put(NETCONFA_MC_FORWARDING, value(Key::McForwarding));
+        // There is no proxy for neighbours.
         put(NETCONFA_PROXY_NEIGH, 0);
     }
     if all || what == Changed::IgnoreLinkdown {

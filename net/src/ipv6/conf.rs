@@ -656,6 +656,7 @@ pub fn write(net_ns_id: u64, target: Target<'_>, key: Key, v: i32) -> Result<(),
         Key::ForceForwarding => {
             set_told(net_ns_id, target, key, Changed::ForceForwarding, v);
         }
+        Key::DisablePolicy => set_disable_policy(net_ns_id, target, v),
         _ => sysctl::store(net_ns_id, target, key, v),
     }
     Ok(())
@@ -717,6 +718,26 @@ fn set_forwarding(net_ns_id: u64, target: Target<'_>, v: i32) {
     }
     if v != 0 && target != Target::Default {
         super::ndp::purge_default_routers(net_ns_id);
+    }
+}
+
+/// `addrconf_disable_policy`: the addresses that are there follow the value written last,
+/// be it for all devices or for their own.
+fn set_disable_policy(net_ns_id: u64, target: Target<'_>, v: i32) {
+    let (old, iface) = match target {
+        Target::All => (sysctl::all(net_ns_id, Key::DisablePolicy), None),
+        Target::Default => {
+            sysctl::set_default(net_ns_id, Key::DisablePolicy, v);
+            return;
+        }
+        Target::Device(iface) => {
+            let old = sysctl::device_in(net_ns_id, iface, Key::DisablePolicy);
+            (old, Some(iface))
+        }
+    };
+    if old != v {
+        sysctl::store(net_ns_id, target, Key::DisablePolicy, v);
+        super::addrs::set_nopolicy(net_ns_id, iface, v != 0);
     }
 }
 

@@ -907,6 +907,11 @@ pub(crate) fn try_forward6_csum(
         counters.ip(Ip6::InAddrErrors, 1);
         return false;
     }
+    // `xfrm6_policy_check(NULL, XFRM_POLICY_FWD, skb)`.
+    if crate::xfrm::active() && !crate::xfrm::input::forward_check6(net_ns_id, iface_in, packet) {
+        counters.ip(Ip6::InDiscards, 1);
+        return false;
+    }
     // Multicast destinations are never unicast-forwarded and a
     // link-local destination belongs to the ingress link alone;
     // the decision drops the former, this guard the latter.
@@ -995,6 +1000,17 @@ pub(crate) fn try_forward6_csum(
             }
             let outgoing = mib::of(net_ns_id, &egress_name);
             outgoing.ip(Ip6::OutForwDatagrams, 1);
+            // A packet that an outbound policy covers leaves transformed
+            // (`xfrm6_route_forward`).
+            if crate::xfrm::active() {
+                let mut leaving = packet.to_vec();
+                leaving[7] = hop_limit;
+                if crate::xfrm::output::forward(net_ns_id, &leaving)
+                    == crate::xfrm::output::Out::Consumed
+                {
+                    return true;
+                }
+            }
             if crate::ipv6_stack::is_discarded(&egress) {
                 return true;
             }

@@ -11820,6 +11820,7 @@ impl SocketFile {
                             device_mtu: options.ipv6_mtu_discover >= 3,
                             by: flow.by,
                             nexthop,
+                            flowinfo: u32::from(flow.by.tos) << 20,
                         },
                     ) {
                         Ok(()) | Err(narf_net::ipv6_stack::Icmp6SendError::NeighborPending) => {

@@ -211,6 +211,11 @@ pub(crate) fn dispatch6(
         }
         _ => {}
     }
+    let mut dst = [0u8; 16];
+    dst.copy_from_slice(&pkt[24..40]);
+    if crate::ipv6::addrs::has_no_policy(net_ns_id, &dst) {
+        return None;
+    }
     (!policy_check_pkt(&n, XFRM_POLICY_IN, pkt, AF_INET6, iface)).then_some(true)
 }
 
@@ -808,4 +813,14 @@ pub(crate) fn forward_check4(net_ns_id: u64, iface_in: &str, pkt: &[u8]) -> bool
         return true;
     };
     policy_check_pkt(&n, XFRM_POLICY_FWD, pkt, AF_INET, iface_in)
+}
+
+/// The same of `ip6_forward` for an IPv6 packet, unless `disable_policy` is set for all
+/// devices or for `iface_in`.
+pub(crate) fn forward_check6(net_ns_id: u64, iface_in: &str, pkt: &[u8]) -> bool {
+    let Some(n) = super::net_if_exists(net_ns_id) else {
+        return true;
+    };
+    narf_lib::sysctl::ipv6::disables_policy(net_ns_id, iface_in)
+        || policy_check_pkt(&n, XFRM_POLICY_FWD, pkt, AF_INET6, iface_in)
 }

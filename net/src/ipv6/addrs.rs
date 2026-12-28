@@ -107,6 +107,8 @@ pub(super) struct NamespacedAddr {
     pub(super) flags: u32,
     /// It ends with the token of its device.
     tokenized: bool,
+    /// Packets to it are taken in whatever the IPsec policies say (`f6i->dst_nopolicy`).
+    nopolicy: bool,
     /// `ifp->rt_priority`: the metric of its prefix route, 0 for the usual one.
     rt_priority: u32,
     /// Who gave it (`IFAPROT_*`), 0 for nobody in particular.
@@ -146,10 +148,13 @@ impl NamespacedAddr {
             Some(_) => AddrState::Tentative,
             None => addr.usable_state(now_ns),
         };
+        // `addrconf_f6i_alloc`.
+        let nopolicy = sysctl::disables_policy(net_ns_id, &addr.iface);
         Self {
             net_ns_id,
             addr,
             dad,
+            nopolicy,
             announce: dad.is_none(),
             noprefixroute: false,
             nodad: false,
@@ -1618,14 +1623,36 @@ pub fn pick_source_in(net_ns_id: u64, iface: &str, dst: &[u8; 16]) -> Option<[u8
     best_source(net_ns_id, iface, dst, true)
 }
 
+/// `addrconf_disable_policy_idev`: whether packets to the addresses of `iface`, or of
+/// every device, are taken in whatever the IPsec policies say.
+pub(super) fn set_nopolicy(net_ns_id: u64, iface: Option<&str>, on: bool) {
+    let table = ADDRS.of_mut(net_ns_id);
+    let mut table = table.lock();
+    let of_device = |e: &&mut NamespacedAddr| iface.is_none_or(|iface| e.addr.iface == iface);
+    for e in table.iter_mut().filter(of_device) {
+        e.nopolicy = on;
+    }
+}
+
+/// `DST_NOPOLICY`: whether a packet to `addr`, one of this host, is taken in whatever the
+/// IPsec policies say.
+pub(crate) fn has_no_policy(net_ns_id: u64, addr: &[u8; 16]) -> bool {
+    let table = ADDRS.of(net_ns_id);
+    let table = table.lock();
+    table.iter().any(|e| e.nopolicy && e.addr.addr == *addr)
+}
+
 /// `ipv6_dev_get_saddr`: the best source for packets to `dst` that leave through `iface`
-/// (RFC 6724 §5): an address of any device, unless `dst` is of this link alone.
+/// (RFC 6724 §5): an address of any device, unless `dst` is of this link alone or
+/// `iface` uses its own only (`use_oif_addrs_only`).
 pub fn source_for(net_ns_id: u64, iface: &str, dst: &[u8; 16]) -> Option<[u8; 16]> {
     best_source(
         net_ns_id,
         iface,
         dst,
-        dst[0] == 0xff || scope_bits(dst) <= 2,
+        dst[0] == 0xff
+            || scope_bits(dst) <= 2
+            || sysctl::device_in(net_ns_id, iface, Key::UseOifAddrsOnly) != 0,
     )
 }
 
