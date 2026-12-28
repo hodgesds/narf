@@ -205,3 +205,52 @@ behaviour remains the verification fixture's verdict, not a
 claim made here. Structures the closed work unit never
 touches stay denied in the closed scope rather than being
 made readable through the TCB key.
+
+`frame_tcb_tagged` stays false until FRAME closure + PKS
+hardware verification.
+
+## No-gaps follow-up (same PR, redispatch)
+
+- `TcbArc`/`TcbBox`/`TcbWeak` are `?Sized` with unsize
+  coercion, so trait-object registry payloads
+  (`TcbArc<dyn Fan/HotplugListener/Controller/Governor/
+  PowerSource/SuspendStateHook>`) and concrete payloads
+  behind the migrated registries (loop/zram/dm/scsi-generic/
+  writeback BDI, coherent pools, kabi accel/module-pm, bond,
+  raw-sock/fanout, devfreq/driver-pm) are arena-backed
+  recursively — no plain `Arc` payload behind a `TcbVec`
+  registry in acpi/bus/filesystem/io/modules/net/power.
+  Remaining `TcbVec<Arc<..>>` shapes are interior queues/
+  caches whose payload type is shared with non-registry
+  owners (fence/job/dentry/Kobject families); those types
+  migrate with their owning subsystem, not by registry
+  storage alone.
+- aarch64 partitions the tag space instead of giving the
+  TCB up: confinement reclaims tag 14 (SCRATCH's; domains
+  1..=15 map to tags 0..=14, FRAME is untagged 15), arena
+  pages map Tagged Normal in a dedicated window (slot 282)
+  and pointers carry tag 14. Confinement off / no MTE:
+  dedicated untagged pages, stated in `stats`, never
+  caller-tagged. x86_64 confinement off is the same shape
+  with FRAME-keyed dedicated pages.
+- Pre-install fallback buffers are censused
+  (`fallback_stats`: total/live/at-install), flagged in
+  their owner, and migrate on first growth or explicit
+  `TcbVec::migrate_to_arena`; pre-install birth context is
+  FRAME boot code (no domain scope exists before the MMU
+  handoff install), and post-install fallback happens only
+  on provider refusal. `TcbBox`/`TcbArc` fallbacks cannot
+  move and stay FRAME-heap for life.
+- PKS verification gains the `tcb-arena-keyed` step
+  (WD-only key 15: arena read ok, write `PF_PK`), skipping
+  honestly with the census when confinement is off.
+- Census grep-audit (plain-heap `static` registries,
+  `Vec`/`BTreeMap`/`Arc` storage): modules 0, bus 0,
+  scheduler 0. Tree-wide remainder is concentrated in
+  drivers/bluetooth/wireless device-private registries and
+  test capture statics, plus singleton `Arc<dyn FileOps>`
+  roots in filesystem — device-private storage keyed to
+  its owning domain is correct ownership; the cross-domain
+  subset is the sibling shared-registry programme, not
+  silently claimed here. `frame_tcb_tagged` stays false
+  until FRAME closure + PKS hardware verification.
