@@ -57,7 +57,9 @@ the queue next frees it. virtio-gpu waits for a late request before it writes
 its request buffer again; virtio-iommu gives every request a slot of its own, so
 mappings of several devices are made at once and no lock is held for a wait.
 `with_controller` of pmem, video, vsock and iommu runs its closure with nothing
-locked; the network control queue and virtio-i2c take one request at a time
+locked. The IOMMU's event queue always has buffers, and a task in MEMORY_MGR
+prints the DMA faults the device reports there, at most ten in five seconds.
+The network control queue and virtio-i2c take one request at a time
 with interrupts on. `DRIVER_OK` is the last step of a bring-up that can fail:
 after it the device may use queues that an error path would free.
 `snd_pci::play_buffer_pages(params, Arc<PageList>, offset, len)` maps retained

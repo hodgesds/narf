@@ -22,6 +22,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::iommu_pci::events::{EventQueue, Fault};
 use crate::iommu_pci::requests::{RequestQueue, STATUS_IOERR, STATUS_OK};
 use crate::queue::{
     settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
@@ -532,4 +533,69 @@ fn smoke_virtio_iommu_requests_do_not_share_memory() -> TestResult {
 kernel_test_in!(
     "drivers/virtio/iommu_pci",
     smoke_virtio_iommu_requests_do_not_share_memory
+);
+
+/// The IOMMU has buffers to report refused DMA in from the start, gets each of
+/// them back once it is read, and what it writes is told apart from an event
+/// that is no fault.
+fn smoke_virtio_iommu_reports_faults() -> TestResult {
+    let (Some((ring, queue)), Ok(pool)) = (make_queue(), alloc_coherent(4096, DomainId::HOST))
+    else {
+        return TestResult::Skip("alloc_coherent failed");
+    };
+    let (pool_dma, pool_cpu) = (pool.dma_addr().raw(), pool.cpu_mut_ptr::<u8>());
+    let mut events = EventQueue::new(queue, pool);
+    for id in 0..CAPACITY {
+        let posted = read_desc(&ring, id);
+        if posted.len as usize != Fault::WIRE_SIZE || posted.flags != VIRTQ_DESC_F_WRITE {
+            return TestResult::Fail("the device has no buffer for an event");
+        }
+    }
+    if events.take().is_some() {
+        return TestResult::Fail("a fault nobody reported");
+    }
+    // The device's side: write the event where descriptor `id` points.
+    let report = |slot: u16, id: u16, event: &[u8; Fault::WIRE_SIZE], len: u32| {
+        let at = (read_desc(&ring, id).addr - pool_dma) as usize;
+        // SAFETY: the queue put the buffer in the pool page, which `events`
+        // owns.
+        unsafe {
+            pool_cpu
+                .add(at)
+                .cast::<[u8; Fault::WIRE_SIZE]>()
+                .write_volatile(*event)
+        };
+        complete(&ring, slot, u32::from(id), len)
+    };
+    let mut event = [0u8; Fault::WIRE_SIZE];
+    event[0] = 2;
+    event[4..8].copy_from_slice(&0x102u32.to_le_bytes());
+    event[8..12].copy_from_slice(&0x18u32.to_le_bytes());
+    event[16..24].copy_from_slice(&0x1_2345_6000u64.to_le_bytes());
+    let mut other = event;
+    other[1] = 1;
+    // One that is no fault, one that is too long, and the fault.
+    if !report(0, 3, &other, 24) || !report(1, 1, &event, 25) || !report(2, 5, &event, 24) {
+        return TestResult::Fail("layout");
+    }
+    let Some(fault) = events.take() else {
+        return TestResult::Fail("the fault was lost");
+    };
+    if alloc::format!("{fault}") != "page fault from EP 24 at 0x123456000 [W]" {
+        return TestResult::Fail("the fault reads differently");
+    }
+    if events.take().is_some() {
+        return TestResult::Fail("one report gave two faults");
+    }
+    // Every buffer is with the device again, for more events than it has.
+    for round in 3..3 + 2 * CAPACITY {
+        if !report(round, 5, &event, 24) || events.take() != Some(fault) {
+            return TestResult::Fail("a buffer did not go back to the device");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/virtio/iommu_pci",
+    smoke_virtio_iommu_reports_faults
 );

@@ -148,6 +148,13 @@ pub fn register_initcalls() {
         spawn_input_pump_task();
         InitResult::Ok
     });
+    narf_init::register(Stage::Late, "virtio-iommu-event-pump", || {
+        if !iommu_pci::is_probed() {
+            return InitResult::NotPresent;
+        }
+        iommu_pci::spawn_event_pump();
+        InitResult::Ok
+    });
     narf_init::register(Stage::Late, "virtio-mem-config-pump", || {
         if !mem_pci::is_probed() {
             return InitResult::NotPresent;

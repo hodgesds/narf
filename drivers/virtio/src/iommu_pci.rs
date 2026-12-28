@@ -11,9 +11,11 @@
 
 extern crate alloc;
 
+pub(crate) mod events;
 pub(crate) mod requests;
 
 use alloc::sync::Arc;
+use core::fmt::Write as _;
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -31,8 +33,10 @@ use crate::{
     VIRTIO_STATUS_FEATURES_OK,
 };
 
+use events::EventQueue;
+pub use events::Fault;
+use requests::RequestQueue;
 pub use requests::{IommuOp, ReqAttach, ReqDetach, ReqMap, ReqUnmap, STATUS_IOERR, STATUS_OK};
-use requests::{RequestQueue, POOL_LEN};
 
 /// PCI vendor / device id for virtio-iommu (VirtIO 1.2 §5.16, §4.1.2).
 pub const VIRTIO_IOMMU_PCI_VENDOR: u16 = 0x1AF4;
@@ -46,6 +50,8 @@ pub const VIRTIO_IOMMU_F_BYPASS: u64 = 3;
 pub const VIRTIO_IOMMU_F_PROBE: u64 = 4;
 pub const VIRTIO_IOMMU_F_MMIO: u64 = 5;
 pub const VIRTIO_IOMMU_F_BYPASS_CONFIG: u64 = 6;
+/// The queue on which the device reports faults (VirtIO 1.2 §5.13.2).
+const EVENT_QUEUE: u16 = 1;
 /// Attach flag: endpoint bypasses translation.
 pub const VIRTIO_IOMMU_ATTACH_F_BYPASS: u32 = 1 << 0;
 /// Map flags.
@@ -164,10 +170,12 @@ pub struct VirtioIommuPci {
     notify_off_multiplier: u32,
     /// Locked to look at the queue, never to wait for the device.
     requestq: IrqSafeSpinLock<RequestQueue>,
-    eventq: IrqSafeSpinLock<Option<Virtqueue>>,
+    eventq: IrqSafeSpinLock<EventQueue>,
     _q_buf: DmaBuffer,
     _eq_buf: DmaBuffer,
     request_notify_off: u16,
+    event_notify_off: u16,
+    /// Fires when the device has reported a fault.
     pub irq_vector: Option<u8>,
     msix: Option<narf_bus::MsixTable>,
     pub ready: bool,
@@ -241,15 +249,17 @@ impl VirtioIommuPci {
         let (q_buf, mut requestq, request_notify_off) =
             // SAFETY: identity-mapped MMIO.
             unsafe { setup_queue(&dma, &common, 0) }?;
-        let (eq_buf, mut eventq, _) =
+        let (eq_buf, mut eventq, event_notify_off) =
             // SAFETY: same.
-            unsafe { setup_queue(&dma, &common, 1) }?;
+            unsafe { setup_queue(&dma, &common, EVENT_QUEUE) }?;
 
         requestq.set_event_idx(event_idx);
         eventq.set_event_idx(event_idx);
         // Nothing may fail once the device is live: it would go on using
         // freed rings.
-        let pool = narf_io::dma_alloc_coherent(&dma, POOL_LEN, DomainId::MEMORY_MGR)
+        let pool = narf_io::dma_alloc_coherent(&dma, requests::POOL_LEN, DomainId::MEMORY_MGR)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
+        let event_pool = narf_io::dma_alloc_coherent(&dma, events::POOL_LEN, DomainId::MEMORY_MGR)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         // SAFETY: identity-mapped MMIO.
         unsafe {
@@ -262,25 +272,28 @@ impl VirtioIommuPci {
             );
         }
 
-        Ok(Self {
+        let me = Self {
             config,
             negotiated,
             common,
             notify,
             notify_off_multiplier,
             requestq: IrqSafeSpinLock::new(RequestQueue::new(requestq, pool)),
-            eventq: IrqSafeSpinLock::new(Some(eventq)),
+            eventq: IrqSafeSpinLock::new(EventQueue::new(eventq, event_pool)),
             _q_buf: q_buf,
             _eq_buf: eq_buf,
             request_notify_off,
+            event_notify_off,
             irq_vector: None,
             msix: None,
             ready: true,
-        })
+        };
+        me.notify_events();
+        Ok(me)
     }
 
-    /// Bind the request queue (queue 0) to an MSI-X vector so the
-    /// kernel gets woken on completion.
+    /// Bind the event queue to an MSI-X vector, for [`spawn_event_pump`] to
+    /// wait on. The request queue has none: its submitters poll, as in Linux.
     ///
     /// # Safety
     /// Caller owns the device's BAR + cfg-space exclusively.
@@ -290,7 +303,7 @@ impl VirtioIommuPci {
         device: &BusDevice,
     ) -> Result<u8, VirtioPciError> {
         // SAFETY: caller-asserted.
-        let (v, table) = unsafe { enable_msix_queue(&self.common, cap, device, 0)? };
+        let (v, table) = unsafe { enable_msix_queue(&self.common, cap, device, EVENT_QUEUE)? };
         self.irq_vector = Some(v);
         self.msix = Some(table);
         Ok(v)
@@ -375,31 +388,19 @@ impl VirtioIommuPci {
         self.submit_request(&r)
     }
 
-    /// Draw down any async events the device has posted on the
-    /// eventq. Returns the count drained. Stage-N: Fault events
-    /// (§5.16.7.1). For now we just free the descriptors so the
-    /// queue doesn't stall.
-    pub fn drain_events(&self) -> usize {
-        let mut n = 0;
-        loop {
-            let elem = {
-                let mut g = self.eventq.lock();
-                match g.as_mut() {
-                    Some(q) => q.poll_used(),
-                    None => return n,
-                }
-            };
-            if let Some((id, _)) = elem {
-                let mut g = self.eventq.lock();
-                if let Some(q) = g.as_mut() {
-                    q.free_chain(id);
-                }
-                n += 1;
-            } else {
-                break;
-            }
+    /// The next fault the device reported, if there is one.
+    pub fn take_fault(&self) -> Option<Fault> {
+        self.eventq.lock().take()
+    }
+
+    /// Tell the device that event buffers were posted, if it wants to know.
+    fn notify_events(&self) {
+        if self.eventq.lock().needs_kick() {
+            let off = u64::from(self.event_notify_off) * u64::from(self.notify_off_multiplier);
+            // SAFETY: the notify window and the queue's offset in it came from
+            // the device's capabilities.
+            unsafe { self.notify.write16(off, EVENT_QUEUE) };
         }
-        n
     }
 }
 
@@ -548,6 +549,66 @@ fn withdraw(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) {
         unsafe { dev.common.write8(CC_DEVICE_STATUS, 0) };
     }
     let _ = narf_bus::pci::clear_command(cap, device, narf_bus::pci::cmd::BUS_MASTER);
+}
+
+/// Faults that are printed in one [`FAULT_WINDOW_MS`], as with Linux
+/// `dev_err_ratelimited`: a device that goes on with refused DMA reports every
+/// access.
+const FAULTS_PER_WINDOW: u32 = 10;
+const FAULT_WINDOW_MS: u64 = 5_000;
+
+/// Start the task that prints the DMA faults the device reports (Linux
+/// `viommu_event_handler`). Declared MEMORY_MGR, as the device's memory.
+pub fn spawn_event_pump() {
+    let Some(dev) = CONTROLLER.lock().clone() else {
+        return;
+    };
+    narf_scheduler::spawn_stackful_in_domain(
+        async move {
+            let mut window = narf_time::Deadline::after_ms(FAULT_WINDOW_MS);
+            let (mut printed, mut suppressed) = (0, 0u32);
+            loop {
+                // Before the queue is read, so that no interrupt is missed.
+                let interrupt = dev.irq_vector.map(narf_interrupts::wait_for_irq);
+                // A device that reports without end gets no CPU to itself.
+                let mut more = true;
+                for _ in 0..64 {
+                    let Some(fault) = dev.take_fault() else {
+                        more = false;
+                        break;
+                    };
+                    if window.expired() {
+                        if suppressed != 0 {
+                            let _ = writeln!(
+                                narf_console::Writer,
+                                "virtio-iommu: {suppressed} faults suppressed"
+                            );
+                        }
+                        window = narf_time::Deadline::after_ms(FAULT_WINDOW_MS);
+                        (printed, suppressed) = (0, 0);
+                    }
+                    if printed < FAULTS_PER_WINDOW {
+                        printed += 1;
+                        let _ = writeln!(narf_console::Writer, "virtio-iommu: {fault}");
+                    } else {
+                        suppressed += 1;
+                    }
+                }
+                dev.notify_events();
+                if more {
+                    narf_scheduler::yield_now().await;
+                    continue;
+                }
+                match interrupt {
+                    Some(interrupt) => {
+                        interrupt.await;
+                    }
+                    None => narf_time::sleep_ms(1_000).await,
+                }
+            }
+        },
+        DomainId::MEMORY_MGR,
+    );
 }
 
 /// Register the driver with the bus-level match table.
