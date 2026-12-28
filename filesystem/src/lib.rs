@@ -4765,6 +4765,24 @@ pub trait DirOps: Send + Sync {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
+    /// [`Self::rename_to`] with `RENAME_WHITEOUT`: in the same step `old_name`
+    /// becomes a character device 0/0 (`WHITEOUT_DEV`) with mode 0 of the
+    /// user and group `owner`. Nobody finds the name missing in between, and
+    /// where it cannot be made nothing is renamed. With `noreplace` an
+    /// existing `new_name` is refused, as with `RENAME_NOREPLACE`.
+    ///
+    /// The default answers `Unsupported` (`EINVAL`).
+    fn rename_whiteout<'a>(
+        &'a self,
+        _old_name: &'a str,
+        _new_dir: &'a dyn DirOps,
+        _new_name: &'a str,
+        _noreplace: bool,
+        _owner: (u32, u32),
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async move { Err(FsError::Unsupported) })
+    }
+
     /// Hard-link the entry `old_name` under `new_name` within this
     /// directory, aliasing the same backing node. Same-parent only —
     /// the same restriction `rename` carries, for the same reason (a

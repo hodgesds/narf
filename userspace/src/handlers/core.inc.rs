@@ -4661,7 +4661,11 @@ fn mknod_common(raw_path: &str, start: WalkStart, mode: u64, dev: u64) -> Syscal
     if let Err(errno) = mnt_want_write(path_ref) {
         return SyscallReturn::ok(errno as u64);
     }
+    // `WHITEOUT_DEV`: no device, but the mark of a deleted name in an overlay.
+    let is_whiteout = fmt == S_IFCHR && dev == 0;
     let kind = match fmt {
+        // `get_mode_access`: "Whiteout objects are guarded with MAKE_REG."
+        _ if is_whiteout => narf_filesystem::FileType::File,
         S_IFCHR => narf_filesystem::FileType::Special,
         S_IFBLK => narf_filesystem::FileType::Block,
         S_IFIFO => narf_filesystem::FileType::Fifo,
@@ -4687,15 +4691,15 @@ fn mknod_common(raw_path: &str, start: WalkStart, mode: u64, dev: u64) -> Syscal
     // task that could mknod its own `/dev/sda` would read the disk past
     // every file permission on it. FIFOs and sockets are NOT covered —
     // they carry no such authority, which is why the check names only the
-    // two device types.
-    if (fmt == S_IFCHR || fmt == S_IFBLK) && !capable(CAP_MKNOD) {
+    // two device types. Nor does a whiteout.
+    if (fmt == S_IFCHR || fmt == S_IFBLK) && !is_whiteout && !capable(CAP_MKNOD) {
         return errno_ret(EPERM); // -EPERM
     }
     // `devcgroup_inode_mknod`: the device controller (a cgroup's
     // `BPF_CGROUP_DEVICE` programs) must allow `BPF_DEVCG_ACC_MKNOD` on the
     // node's major:minor. A character whiteout (0:0) is not a device.
     #[cfg(feature = "cgroup")]
-    if (fmt == S_IFCHR && dev != 0) || fmt == S_IFBLK {
+    if (fmt == S_IFCHR && !is_whiteout) || fmt == S_IFBLK {
         let (major, minor) = crate::cgroup_bpf::decode_dev(dev);
         let dev_type = if fmt == S_IFBLK {
             crate::cgroup_bpf::DEVCG_DEV_BLOCK

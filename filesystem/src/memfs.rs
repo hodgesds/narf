@@ -3193,6 +3193,14 @@ impl fmt::Debug for MemSpecial {
 }
 
 impl FileOps for MemSpecial {
+    /// `chrdev_open`: no driver has the number of a whiteout, 0/0.
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        if self.rdev == 0 {
+            return Err(FsError::NoDeviceAddress);
+        }
+        Ok(None)
+    }
+
     fn inode_flags(&self) -> u32 {
         self.iflags
     }
@@ -3566,11 +3574,15 @@ impl DirMap {
         self.by_name.iter().map(|(name, slot)| (name, &slot.entry))
     }
 
+    /// Whether `more` new names can be linked.
+    fn has_free_offsets(&self, more: u64) -> bool {
+        self.by_offset.len() as u64 + more <= DIR_OFFSET_MAX - DIR_OFFSET_MIN + 1
+    }
+
     /// Whether `name` can be linked: it already is (and keeps its offset), or
     /// an offset is free for it. `simple_offset_add`'s `-ENOSPC` otherwise.
     fn has_room_for(&self, name: &str) -> bool {
-        self.by_name.contains_key(name)
-            || (self.by_offset.len() as u64) < DIR_OFFSET_MAX - DIR_OFFSET_MIN + 1
+        self.by_name.contains_key(name) || self.has_free_offsets(1)
     }
 
     /// `may_create`'s `IS_DEADDIR`, then [`Self::has_room_for`]: whether `name`
@@ -4010,14 +4022,40 @@ impl MemDir {
         }
     }
 
+    /// A new device node, not in any directory yet, with the `chattr` flags that
+    /// this directory hands down.
+    fn new_special(
+        &self,
+        file_type: FileType,
+        rdev: u64,
+        perms: u16,
+        (uid, gid): (u32, u32),
+    ) -> Result<Arc<MemSpecial>, FsError> {
+        Ok(Arc::new(MemSpecial {
+            ino: alloc_ino(),
+            file_type,
+            rdev,
+            _inode_lease: self.superblock.reserve_inode(uid, gid)?,
+            perms: AtomicU32::new(u32::from(perms & 0o7777)),
+            uid: AtomicU32::new(uid),
+            gid: AtomicU32::new(gid),
+            times: Times::now(),
+            iflags: self.inherited_flags(),
+            xattrs: Xattrs::new(),
+        }))
+    }
+
     /// `shmem_rename2`. Between two directories the caller holds
-    /// [`MemSuper::rename_lock`].
+    /// [`MemSuper::rename_lock`]. `whiteout` (`shmem_whiteout`) takes the old
+    /// name; it is made before any lock is taken, and goes unused if the
+    /// rename is refused.
     fn rename_entry(
         &self,
         old_name: &str,
         destination: &MemDir,
         new_name: &str,
         flags: u32,
+        whiteout: Option<Entry>,
     ) -> Result<(), FsError> {
         const RENAME_NOREPLACE: u32 = 1;
         const RENAME_EXCHANGE: u32 = 2;
@@ -4076,6 +4114,13 @@ impl MemDir {
                 return Err(FsError::Busy);
             }
             let source = entries.get(old_name).ok_or(FsError::NotFound)?;
+            // The whiteout has an offset of its own. Asked before the look at
+            // the target, which ends an empty directory.
+            let new_names =
+                u64::from(!entries.contains_key(new_name)) + u64::from(whiteout.is_some());
+            if !entries.has_free_offsets(new_names) {
+                return Err(FsError::NoSpace);
+            }
             if let Some(target) = entries.get(new_name) {
                 Self::validate_replacement(source, target)?;
             }
@@ -4095,6 +4140,9 @@ impl MemDir {
                 if Self::entry_is_dir(replaced) {
                     self.adjust_subdirs(-1);
                 }
+            }
+            if let Some(whiteout) = whiteout {
+                entries.insert(old_name.to_string(), whiteout)?;
             }
             drop(entries);
             drop(gone);
@@ -4147,6 +4195,9 @@ impl MemDir {
         if Self::is_entry_of(source, above_destination) {
             return Err(FsError::InvalidPath);
         }
+        if whiteout.is_some() && !source_entries.has_free_offsets(1) {
+            return Err(FsError::NoSpace);
+        }
         if let Some(target) = destination_entries.get(new_name) {
             if Self::is_entry_of(target, above_source) {
                 return Err(FsError::Busy);
@@ -4164,6 +4215,9 @@ impl MemDir {
             if Self::entry_is_dir(replaced) {
                 destination.adjust_subdirs(-1);
             }
+        }
+        if let Some(whiteout) = whiteout {
+            source_entries.insert(old_name.to_string(), whiteout)?;
         }
         drop(locked);
         drop(gone);
@@ -4444,18 +4498,7 @@ impl DirOps for MemDir {
                 self.touch_dir_mtime();
                 Ok(fifo as Arc<dyn FileOps>)
             } else {
-                let node = Arc::new(MemSpecial {
-                    ino: alloc_ino(),
-                    file_type,
-                    rdev,
-                    _inode_lease: self.superblock.reserve_inode(uid, gid)?,
-                    perms: AtomicU32::new(u32::from(perms & 0o7777)),
-                    uid: AtomicU32::new(uid),
-                    gid: AtomicU32::new(gid),
-                    times: Times::now(),
-                    iflags: self.inherited_flags(),
-                    xattrs: Xattrs::new(),
-                });
+                let node = self.new_special(file_type, rdev, perms, (uid, gid))?;
                 g.insert(name.to_string(), Entry::Special(Arc::clone(&node)))?;
                 drop(g);
                 self.touch_dir_mtime();
@@ -4663,7 +4706,7 @@ impl DirOps for MemDir {
     }
 
     fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.rename_entry(old_name, self, new_name, 0) })
+        Box::pin(async move { self.rename_entry(old_name, self, new_name, 0, None) })
     }
 
     fn supports_exchange(&self) -> bool {
@@ -4683,10 +4726,33 @@ impl DirOps for MemDir {
                 .and_then(|value| value.downcast_ref::<MemDir>())
                 .ok_or(FsError::InvalidPath)?;
             if core::ptr::eq(self, destination) {
-                return self.rename_entry(old_name, self, new_name, flags);
+                return self.rename_entry(old_name, self, new_name, flags, None);
             }
             let _tree = self.superblock.rename_lock.lock().await;
-            self.rename_entry(old_name, destination, new_name, flags)
+            self.rename_entry(old_name, destination, new_name, flags, None)
+        })
+    }
+
+    fn rename_whiteout<'a>(
+        &'a self,
+        old_name: &'a str,
+        new_dir: &'a dyn DirOps,
+        new_name: &'a str,
+        noreplace: bool,
+        owner: (u32, u32),
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let destination = new_dir
+                .as_any()
+                .and_then(|value| value.downcast_ref::<MemDir>())
+                .ok_or(FsError::InvalidPath)?;
+            let whiteout = Entry::Special(self.new_special(FileType::Special, 0, 0, owner)?);
+            let flags = u32::from(noreplace);
+            if core::ptr::eq(self, destination) {
+                return self.rename_entry(old_name, self, new_name, flags, Some(whiteout));
+            }
+            let _tree = self.superblock.rename_lock.lock().await;
+            self.rename_entry(old_name, destination, new_name, flags, Some(whiteout))
         })
     }
 
