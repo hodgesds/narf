@@ -3881,6 +3881,20 @@ ACK for data that fills a gap, or part of one, is not delayed.
 `/proc/net/netstat` shows all of Linux's `TcpExt` columns, 0 where NARF
 counts nothing.
 
+`tcp::snmp` counts for the `Tcp` line of `/proc/net/snmp`, in `Tunables::mib` of the
+connection's namespace (`narf_lib::sysctl::tcp_mib`), so that a segment takes no lock
+for it. `AttemptFails` has opens that a reset, an error or a timeout ended
+(`tcp_done`) and requests of a listener that a reset or a new SYN did
+(`tcp_check_req`), not those whose SYN-ACK nobody answered nor sockets closed
+before their SYN was answered. `EstabResets` has connections that left ESTABLISHED or
+CLOSE-WAIT for CLOSED (`tcp_set_state`). `InSegs` has every segment, bad ones too,
+`InErrs` those with a wrong checksum or data offset and a SYN in ESTABLISHED,
+`OutSegs` every segment but repeated data and SYNs, a frame that a device cuts as
+the segments it makes, and `RetransSegs` the repeated ones, among them SYN-ACKs, which
+are in both. `CurrEstab` is counted when it is read. A connection within the host counts
+when it is opened or refused, and in `CurrEstab` until its sockets are closed; its data
+moves without segments, and none are counted for it.
+
 When the peer closes its window over data in flight, the retransmissions are
 its window probes: they back off, count as no timeout, and end the connection
 only after `2 * tcp_rto_max_ms` without any ACK. With nothing in flight the

@@ -23,6 +23,7 @@
 //! Add to this module only when a knob genuinely spans that boundary.
 
 pub mod tcp;
+pub mod tcp_mib;
 
 /// `net.core.*` tunables that span the procfs/datapath boundary.
 pub mod core {

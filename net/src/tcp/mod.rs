@@ -18,6 +18,7 @@
 //! - [`port_users`] — the connections that have each local port.
 //! - [`socket_buf`] — send queue + receive reassembly buffer.
 //! - [`mib`] — the `TcpExt` counters of `/proc/net/netstat`.
+//! - `snmp` — where the counters of the `Tcp` line of `/proc/net/snmp` count.
 //! - `ts_offset` — what each pair of ends adds to the timestamp clock.
 //! - `syncookies` — stateless answers of a listener whose SYN queue is full.
 //! - `tunables` — what a connection takes from the sysctls of its namespace.
@@ -38,6 +39,7 @@ pub mod rack;
 pub mod recovery;
 pub mod retransmit;
 pub mod sack;
+pub(crate) mod snmp;
 pub mod socket_buf;
 pub mod state_machine;
 mod syncookies;

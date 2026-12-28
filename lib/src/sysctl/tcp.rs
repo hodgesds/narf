@@ -18,6 +18,7 @@ use alloc::string::String;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
+use super::tcp_mib::TcpCounters;
 use crate::sync::SharedRegistryLock;
 use crate::tcb_arena::TcbArc;
 
@@ -133,6 +134,8 @@ macro_rules! tunables {
             /// sent in it.
             pub challenge_second: AtomicU64,
             pub challenge_count: AtomicU32,
+            /// What `/proc/net/snmp` says of TCP.
+            pub mib: TcpCounters,
         }
 
         impl Tunables {
@@ -144,6 +147,7 @@ macro_rules! tunables {
                     wmem: [Value::new(4096), Value::new(16_384), Value::new(4 << 20)],
                     challenge_second: AtomicU64::new(u64::MAX),
                     challenge_count: AtomicU32::new(0),
+                    mib: TcpCounters::new(),
                 }
             }
 

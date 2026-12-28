@@ -2041,6 +2041,11 @@ fn smoke_rx_tcp_and_ip_bad_checksum_dropped() -> TestResult {
 
     // Bad TCP checksum: dropped before the listener sees it.
     let tcp_errs = TCP_CSUM_ERRORS.load(Relaxed);
+    let snmp = || {
+        use narf_lib::sysctl::{tcp::INITIAL, tcp_mib::TcpMib};
+        [TcpMib::InSegs, TcpMib::InCsumErrors, TcpMib::InErrs].map(|c| INITIAL.mib.get(c))
+    };
+    let [segs, csum_errs, errs] = snmp();
     let mut bad_tcp = csum_syn(PORT);
     bad_tcp[tcp_off + 16] ^= 0x5a;
     crate::tcp_stack::rx_handler(CSUM_IFACE, &mut bad_tcp);
@@ -2049,6 +2054,9 @@ fn smoke_rx_tcp_and_ip_bad_checksum_dropped() -> TestResult {
     }
     if TCP_CSUM_ERRORS.load(Relaxed) != tcp_errs + 1 {
         return TestResult::Fail("a bad TCP checksum was not counted");
+    }
+    if snmp() != [segs + 1, csum_errs + 1, errs + 1] {
+        return TestResult::Fail("a bad TCP checksum is not in /proc/net/snmp");
     }
 
     // Bad IPv4 header checksum: dropped before any L4 processing.

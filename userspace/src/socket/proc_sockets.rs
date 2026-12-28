@@ -153,6 +153,21 @@ pub fn tcp4_loopback_snapshot_in(namespace: u64) -> Vec<narf_filesystem::procfs:
         .collect()
 }
 
+/// How many ends of connections within the host a namespace has, for `CurrEstab` in
+/// `/proc/net/snmp`.
+pub fn tcp_established_within_host(namespace: u64) -> usize {
+    [AF_INET, AF_INET6]
+        .into_iter()
+        .flat_map(|family| sockets_in(family, namespace, Some(SOCK_STREAM), None))
+        .filter(|socket| {
+            matches!(
+                *socket.state.lock(),
+                SocketState::InetConnected { .. } | SocketState::Inet6Connected { .. }
+            )
+        })
+        .count()
+}
+
 /// IPv6 counterpart of [`tcp4_loopback_snapshot_in`].
 pub fn tcp6_loopback_snapshot_in(
     namespace: u64,

@@ -232,6 +232,33 @@ fn smoke_proc_tcp_loopback_namespace() -> TestResult {
             {
                 return Err("loopback TCP snapshot crossed network namespaces");
             }
+            // The `Tcp` line of /proc/net/snmp has both ends, and the opens.
+            use crate::socket::tcp_established_within_host as established;
+            use narf_lib::sysctl::tcp_mib::TcpMib;
+            let ctl = narf_lib::sysctl::tcp::of(namespace.id());
+            let opens = || {
+                [
+                    TcpMib::ActiveOpens,
+                    TcpMib::PassiveOpens,
+                    TcpMib::AttemptFails,
+                    TcpMib::OutRsts,
+                ]
+                .map(|counter| ctl.mib.get(counter))
+            };
+            if established(namespace.id()) != 2 || opens() != [1, 1, 0, 0] {
+                return Err("a connection within the host has other counters");
+            }
+            let late = Socket::new(family);
+            late.0.set_net_namespace(namespace.clone());
+            // No listener has port 1 here.
+            let nobody = address(family, false, 1);
+            match late.0.dispatch_op(SocketOp::Connect { addr: nobody }) {
+                SocketOpResult::Err(crate::socket::SockError::ConnectionRefused) => {}
+                _ => return Err("a connect to a closed port was not refused"),
+            }
+            if established(namespace.id()) != 2 || opens() != [2, 1, 1, 1] {
+                return Err("a refused connection within the host has other counters");
+            }
         }
         Ok(())
     })
