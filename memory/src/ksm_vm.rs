@@ -16,6 +16,8 @@
 
 use alloc::vec::Vec;
 
+use narf_lib::tcb_map::TcbChunks;
+
 use super::{user_leaf_flags, user_page_writable, AddressSpace, AddressSpaceError, RegionPerms};
 use crate::mmu_notifier::MmuNotifierEvent;
 use crate::{PhysAddr, VirtAddr};
@@ -71,9 +73,9 @@ impl AddressSpace {
         let _vma_guard = self.vma_transaction.lock();
         let huge = self.huge_regions.lock();
         let mut g = self.regions.lock();
-        let mut spans = Vec::new();
+        let mut spans = TcbChunks::new();
         spans
-            .try_reserve_exact(g.overlapping(lo, hi).count())
+            .try_reserve(g.overlapping(lo, hi).count())
             .map_err(|_| AddressSpaceError::AllocationFailed)?;
         let mut any = false;
         g.for_each_overlapping(lo, hi, |r| {
@@ -286,7 +288,7 @@ impl AddressSpace {
         hi: u64,
         is_ksm: impl Fn(PhysAddr) -> bool,
     ) -> Result<(), AddressSpaceError> {
-        let mut pages = Vec::new();
+        let mut pages = TcbChunks::new();
         {
             let g = self.regions.lock();
             for r in g.overlapping(lo, hi) {
