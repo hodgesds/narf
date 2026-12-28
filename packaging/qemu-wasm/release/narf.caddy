@@ -1,0 +1,33 @@
+# NARF's browser demo at /narf. Put these lines inside the block of the site
+# in the Caddyfile, or import this file there.
+
+redir /narf /narf/ permanent
+
+handle_path /narf/* {
+	root * /var/www/narf-demo
+
+	# Shared memory needs these two. They apply under /narf/ only.
+	header Cross-Origin-Opener-Policy same-origin
+	header Cross-Origin-Embedder-Policy require-corp
+
+	# Everything but the page itself is in a directory named after its
+	# contents. no-transform keeps a proxy, such as Cloudflare, from adding
+	# scripts to the page, which would not load there.
+	@build {
+		path_regexp ^/[0-9a-f]{12}/
+		file
+	}
+	@page not {
+		path_regexp ^/[0-9a-f]{12}/
+		file
+	}
+	header @build Cache-Control "public, max-age=31536000, immutable, no-transform"
+	header @page Cache-Control "no-cache, no-transform"
+
+	header *.wasm Content-Type application/wasm
+
+	# The archive has the large files compressed already.
+	file_server {
+		precompressed br gzip
+	}
+}

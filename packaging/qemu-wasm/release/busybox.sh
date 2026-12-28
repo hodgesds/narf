@@ -28,3 +28,6 @@ KCONFIG_NOTIMESTAMP=1 make -s -j"$(nproc)" CC=musl-gcc \
     EXTRA_CFLAGS="-idirafter $work/include" busybox
 cp busybox "$output/busybox"
 cp .config "$output/busybox.config"
+mkdir -p "$output/licenses/busybox" "$output/licenses/musl"
+cp LICENSE "$output/licenses/busybox/GPL-2.0.txt"
+cp /usr/share/doc/musl-dev/copyright "$output/licenses/musl/LICENSE.txt"

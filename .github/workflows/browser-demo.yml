@@ -10,7 +10,7 @@ on:
     paths: ["packaging/qemu-wasm/**", ".github/workflows/browser-demo.yml"]
 
 concurrency:
-  group: browser-demo-${{ github.ref }}
+  group: browser-demo-site-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -132,3 +132,88 @@ jobs:
           pip install playwright
           python3 -m playwright install --with-deps chromium
           python3 packaging/qemu-wasm/smoke.py target/qemu-wasm --timeout 1200
+
+  site:
+    name: public copy with notices and source
+    needs: [kernel, qemu]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      # For `cargo vendor`.
+      - name: Set up Rust + shared compiler cache
+        uses: ./.github/actions/setup-rust-cache
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: demo-kernel
+          path: target/demo-kernel
+      - uses: actions/download-artifact@v4
+        with:
+          name: demo-parts
+          path: target
+
+      - name: Stage the site
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cpio brotli
+          python3 packaging/qemu-wasm/build.py --kernel target/demo-kernel/narf-frame \
+            --busybox target/demo-busybox/busybox --qemu target/demo-qemu
+          python3 packaging/qemu-wasm/release/stage.py --site target/qemu-wasm \
+            --sources target/demo-sources --qemu target/demo-qemu --busybox target/demo-busybox \
+            --work target/demo-work --output target/narf-demo
+          find target/narf-demo -type f -size +8k -printf '%s %P\n' | sort -rn | head -50
+          tar --create --file target/narf-demo.tar --owner=0 --group=0 --directory target narf-demo
+          cp packaging/qemu-wasm/release/narf.caddy packaging/qemu-wasm/release/check.py target/
+          (cd target && sha256sum narf-demo.tar narf.caddy check.py | tee SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: narf-browser-demo
+          path: |
+            target/narf-demo.tar
+            target/narf.caddy
+            target/check.py
+            target/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+
+  browsers:
+    name: boot at /narf in ${{ matrix.browser }}
+    needs: site
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: narf-browser-demo
+          path: target
+      - name: Serve it with Caddy beside another site
+        run: |
+          (cd target && sha256sum --check SHA256SUMS)
+          mkdir -p target/www/blog
+          tar --extract --file target/narf-demo.tar --directory target/www
+          echo 'the rest of the site' >target/www/blog/index.html
+          printf '%s\n' '{' 'admin off' '}' 'http://localhost:8080 {' 'import /etc/caddy/narf.caddy' \
+            'root * /var/www/blog' 'encode' 'file_server' '}' >target/Caddyfile
+          docker run --detach --name caddy --network host \
+            --volume "$PWD/target/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            --volume "$PWD/target/narf.caddy:/etc/caddy/narf.caddy:ro" \
+            --volume "$PWD/target/www:/var/www:ro" caddy:2
+          sleep 3
+          docker logs caddy
+          docker exec caddy caddy version
+          python3 target/check.py http://localhost:8080/narf
+      - name: Boot it
+        run: |
+          pip install playwright
+          python3 -m playwright install --with-deps ${{ matrix.browser }}
+          # The bare path, so that the redirect is part of the test.
+          python3 packaging/qemu-wasm/smoke.py http://localhost:8080/narf \
+            --browser ${{ matrix.browser }} --timeout 1200

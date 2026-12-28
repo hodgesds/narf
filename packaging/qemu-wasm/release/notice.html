@@ -1,0 +1,55 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!-- SPDX-FileCopyrightText: NARF contributors -->
+<!-- Linux kernel credits: see LICENSES.md. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NARF · Licenses and source</title>
+<link rel="icon" href="data:,">
+<style>
+:root {color-scheme:dark}
+body {margin:0 auto;padding:4vh 3%;max-width:1100px;background:#11181d;color:#e5ecee;font:15px/1.5 system-ui,sans-serif}
+a {color:#7ff0bd}
+div {overflow-x:auto}
+table {border-collapse:collapse}
+th,td {text-align:left;vertical-align:top;padding:8px 14px 8px 0;border-bottom:1px solid #303b42}
+code {color:#c2d8e4;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<h1>Licenses and source</h1>
+<p>This demo is free software, and comes without any warranty. You may copy, change and share
+each part under the license named here. The source of exactly these binaries is below, on this server.</p>
+<h2>NARF</h2>
+<p>The kernel (<code>kernel.gz</code>) and the page are NARF at commit
+<a href="https://github.com/hodgesds/narf/commit/@COMMIT@"><code>@COMMIT@</code></a>, GPL-2.0-or-later, with
+parts under other licenses. <a href="./licenses/narf/LICENSES.md">LICENSES.md</a> credits the Linux
+kernel's authors, <a href="./licenses/narf/REUSE.toml">REUSE.toml</a> names the other authors file by file
+(also those of the test programs in the kernel, such as redis-server and modetest), and the texts are in
+<a href="./licenses/narf/GPL-2.0-or-later.txt">GPL-2.0-or-later</a>,
+<a href="./licenses/narf/GPL-2.0-only.txt">GPL-2.0-only</a>,
+<a href="./licenses/narf/MIT.txt">MIT</a>,
+<a href="./licenses/narf/BSD-2-Clause.txt">BSD-2-Clause</a>,
+<a href="./licenses/narf/BSD-3-Clause.txt">BSD-3-Clause</a>,
+<a href="./licenses/narf/BSD-3-Clause-Clear.txt">BSD-3-Clause-Clear</a>,
+<a href="./licenses/narf/ISC.txt">ISC</a>,
+<a href="./licenses/narf/NIST-Software.txt">NIST</a>,
+<a href="./licenses/narf/CC0-1.0.txt">CC0</a> and the
+<a href="./licenses/narf/Linux-syscall-note.txt">Linux syscall note</a>.
+The Rust libraries in it are listed in <a href="./licenses/crates/index.txt">crates/index.txt</a>, and
+<a href="./licenses/crates/notices.txt">crates/notices.txt</a> has their notices.</p>
+<h2>Everything else</h2>
+<div><table>
+<tr><th>Part<th>Files here<th>License<th>Texts<th>Source
+@ROWS@
+</table></div>
+<p>The debug data is removed from QEMU's module, and <code>build.py</code> in NARF's source changes the clock
+in <code>out.js</code> and <code>qemu-system-x86_64.worker.js</code>.</p>
+<h2>Source</h2>
+<ul>@ARCHIVES@</ul>
+<p>To rebuild all of it, follow <code>packaging/qemu-wasm/release/README.md</code> in NARF's archive, which also
+holds the scripts and the configuration for every other part.</p>
+</body>
+</html>

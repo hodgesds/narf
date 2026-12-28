@@ -11,7 +11,7 @@ ENV CFLAGS="-O2 -matomics -mbulk-memory -DNDEBUG -sWASM_BIGINT -DWASM_BIGINT -pt
 ENV CXXFLAGS="$CFLAGS" LDFLAGS="-L$TARGET/lib -O2" CPATH="$TARGET/include"
 ENV PKG_CONFIG_PATH="$TARGET/lib/pkgconfig" EM_PKG_CONFIG_PATH="$TARGET/lib/pkgconfig"
 ENV CHOST=wasm32-unknown-linux
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get install -y \
         autoconf automake build-essential libglib2.0-dev libtool pkgconf ninja-build \
         python3-pip python3-venv texinfo && \
     pip3 install meson==1.5.0 && mkdir -p $TARGET/lib /src
@@ -74,6 +74,20 @@ RUN export EXTRA_CFLAGS="-O3 -g -Wno-error=unused-command-line-argument -matomic
 RUN mkdir /out && cp qemu-system-x86_64 /out/out.js && \
     cp qemu-system-x86_64.wasm qemu-system-x86_64.worker.js /out/ && \
     cd /qemu/pc-bios && cp bios-256k.bin vgabios-stdvga.bin kvmvapic.bin linuxboot_dma.bin pvh.bin /out/
+# The texts that stage.py publishes with the binaries.
+RUN keep() { mkdir -p /out/licenses/$1; cp "$2" /out/licenses/$1/$3; } && \
+    keep qemu /qemu/LICENSE LICENSE.txt && keep qemu /qemu/COPYING GPL-2.0.txt && \
+    keep qemu /qemu/COPYING.LIB LGPL-2.1.txt && keep qemu /qemu/subprojects/dtc/README.license libfdt.txt && \
+    keep qemu /qemu/subprojects/dtc/BSD-2-Clause libfdt-BSD-2-Clause.txt && \
+    keep qemu /qemu/subprojects/keycodemapdb/LICENSE.BSD keycodemapdb.txt && \
+    keep seabios /qemu/roms/seabios/COPYING.LESSER LGPL-3.0.txt && \
+    keep seabios /qemu/roms/seabios/COPYING GPL-3.0.txt && \
+    keep glib /src/glib/COPYING LGPL-2.1.txt && \
+    keep pcre2 /src/glib/subprojects/pcre2-10.40/LICENCE LICENSE.txt && \
+    keep pixman /src/pixman-0.42.2/COPYING LICENSE.txt && keep zlib /src/zlib-1.3.1/LICENSE LICENSE.txt && \
+    keep libffi /src/libffi/LICENSE LICENSE.txt && cd /emsdk/upstream/emscripten && \
+    keep emscripten LICENSE LICENSE.txt && keep emscripten system/lib/libc/musl/COPYRIGHT musl.txt && \
+    keep emscripten system/lib/compiler-rt/LICENSE.TXT compiler-rt.txt
 
 FROM scratch
 COPY --from=build /out/ /
