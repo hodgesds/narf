@@ -1274,75 +1274,38 @@ pub fn kobject_add_fallible_writable_attr<F, G>(
 /// writes the `/run/udev/data` entry userspace (libinput, kwin's DRM seat
 /// lookup) depends on. The `Weak` ref avoids a closure↔kobject refcount cycle.
 pub fn kobject_add_uevent_attr(kobj: &Arc<Kobject>, body: String) {
-    let weak = Arc::downgrade(kobj);
-    kobject_add_writable_attr(
-        kobj,
-        "uevent",
-        move || body.clone(),
-        move |data: &[u8]| {
-            if let Some(k) = weak.upgrade() {
-                kobject_emit_uevent_from_write(&k, data);
-            }
-            Ok(())
-        },
-    );
+    kobject_add_writable_attr(kobj, "uevent", move || body.clone(), uevent_store(kobj));
 }
 
-/// Emit a uevent for `kobj` with `action`.
-/// Linux ref: `kobject_uevent` (lib/kobject_uevent.c:639).
-/// Map the string written to a `uevent` file ("add" / "change" / "remove"
-/// / "online" / "offline" …) to a [`UeventAction`]. Unknown verbs fall
-/// back to `Change` (matches Linux's `kobject_action_type` leniency for
-/// the common trigger verbs). Linux ref: `kobject_synth_uevent`.
-pub(crate) fn uevent_action_from_write(data: &[u8]) -> UeventAction {
-    let s = core::str::from_utf8(data).unwrap_or("").trim();
-    let verb = s.split_whitespace().next().unwrap_or("");
-    match verb {
-        "add" => UeventAction::Add,
-        "remove" => UeventAction::Remove,
-        "bind" => UeventAction::Bind,
-        "unbind" => UeventAction::Unbind,
-        "move" => UeventAction::Move,
-        _ => UeventAction::Change,
+/// `kobject_synth_uevent`: send the uevent of `kobj` that a program asks for by
+/// writing `data` to its `uevent` file. EINVAL for what names no action, and for
+/// arguments other than a UUID and variables.
+///
+/// The UUID comes back in the event as `SYNTH_UUID`: udevd hands it on, and a
+/// program that waits for its own event (systemd-logind at a seat) knows it by
+/// that.
+pub(crate) fn kobject_synth_uevent(kobj: &Kobject, data: &[u8]) -> Result<(), crate::FsError> {
+    let (action, vars) = crate::uevent::parse_synth(data).ok_or(crate::FsError::InvalidData)?;
+    let vars: alloc::vec::Vec<(&str, &str)> = vars.iter().map(|(k, v)| (&**k, &**v)).collect();
+    kobject_emit_uevent_env(kobj, action, &vars);
+    Ok(())
+}
+
+/// `uevent_store`: what writing to the `uevent` file of `kobj` does. The file does
+/// not keep the object.
+pub(crate) fn uevent_store(
+    kobj: &Arc<Kobject>,
+) -> impl Fn(&[u8]) -> Result<(), crate::FsError> + Send + Sync + 'static {
+    let weak = Arc::downgrade(kobj);
+    move |data: &[u8]| match weak.upgrade() {
+        Some(kobj) => kobject_synth_uevent(&kobj, data),
+        None => Ok(()),
     }
 }
 
-/// Extract the synthetic-event UUID from a `uevent`-attr write, if present.
-/// `sd_device_trigger_with_uuid()` writes `"<action> <uuid>"` and the kernel
-/// echoes the UUID back as a `SYNTH_UUID=` property on the resulting netlink
-/// event; udevd propagates it to the processed event, and a waiter matches its
-/// triggered event to that completion. Dropping it makes systemd-logind's seat
-/// setup block forever (`"seat0: waiting for N events being processed by
-/// udevd"`) — it never marks the DRM card ready, so it never applies the
-/// `uaccess` ACL and the session user (the greeter) is denied `/dev/dri/card0`.
-/// A bare 8-4-4-4-12 UUID token after the verb is the SYNTH_UUID; `KEY=VALUE`
-/// tails are extra env, not a UUID. Linux ref: `kobject_synth_uevent`.
-pub(crate) fn uevent_synth_uuid_from_write(data: &[u8]) -> Option<String> {
-    let s = core::str::from_utf8(data).ok()?.trim();
-    let mut it = s.split_whitespace();
-    let _verb = it.next()?;
-    let tok = it.next()?;
-    let is_uuid = tok.len() == 36
-        && tok.as_bytes().iter().enumerate().all(|(i, &b)| match i {
-            8 | 13 | 18 | 23 => b == b'-',
-            _ => b.is_ascii_hexdigit(),
-        });
-    is_uuid.then(|| tok.to_string())
-}
-
-/// Emit a uevent parsed from a `uevent`-attr write (`udevadm trigger`,
-/// `echo change > uevent`, or `sd_device_trigger_with_uuid`), carrying
-/// `SYNTH_UUID` when the writer supplied one.
-pub(crate) fn kobject_emit_uevent_from_write(kobj: &Kobject, data: &[u8]) {
-    kobject_emit_uevent_synth(
-        kobj,
-        uevent_action_from_write(data),
-        uevent_synth_uuid_from_write(data).as_deref(),
-    );
-}
-
+/// `kobject_uevent`: emit a uevent for `kobj` with `action`.
 pub fn kobject_emit_uevent(kobj: &Kobject, action: UeventAction) {
-    kobject_emit_uevent_synth(kobj, action, None);
+    kobject_emit_uevent_env(kobj, action, &[]);
 }
 
 /// Linux `kobject_uevent_env(kobj, action, envp_ext)`: [`kobject_emit_uevent`]
@@ -1350,26 +1313,6 @@ pub fn kobject_emit_uevent(kobj: &Kobject, action: UeventAction) {
 /// `envp_ext` precedes `uevent_ops->uevent`), e.g. `hwmon_notify_event`'s
 /// `NAME=<attribute>` on a KOBJ_CHANGE.
 pub fn kobject_emit_uevent_env(kobj: &Kobject, action: UeventAction, env: &[(&str, &str)]) {
-    kobject_emit_uevent_extra(kobj, action, None, env);
-}
-
-/// Like [`kobject_emit_uevent`] but folds a synthetic-event `SYNTH_UUID` into
-/// the broadcast when the triggering write carried one (see
-/// [`uevent_synth_uuid_from_write`]).
-pub(crate) fn kobject_emit_uevent_synth(
-    kobj: &Kobject,
-    action: UeventAction,
-    synth_uuid: Option<&str>,
-) {
-    kobject_emit_uevent_extra(kobj, action, synth_uuid, &[]);
-}
-
-fn kobject_emit_uevent_extra(
-    kobj: &Kobject,
-    action: UeventAction,
-    synth_uuid: Option<&str>,
-    env: &[(&str, &str)],
-) {
     // DEVPATH is relative to the sysfs mount: udev/udevd read `/sys$DEVPATH`,
     // so it must NOT carry the `/sys` prefix (else they look up
     // `/sys/sys/...` and the device is never found). `kobj.path()` returns
@@ -1413,11 +1356,6 @@ fn kobject_emit_uevent_extra(
                 }
             }
         }
-    }
-    // Echo the synthetic-event UUID back so a waiter (systemd-logind) can match
-    // its `sd_device_trigger_with_uuid()` to the udev completion event.
-    if let Some(uuid) = synth_uuid {
-        extras.push((String::from("SYNTH_UUID"), String::from(uuid)));
     }
     crate::uevent::emit_in(kobj.net_ns, action, devpath, subsystem, extras);
 }
@@ -4125,18 +4063,7 @@ fn publish_legacy_input_node(
     let kobj = Kobject::new_child(parent.clone(), name.clone());
     kobject_add_attr(&kobj, "dev", move || format!("13:{minor}\n"));
     let uevent = format!("MAJOR=13\nMINOR={minor}\nDEVNAME=input/{name}\n");
-    let weak = alloc::sync::Arc::downgrade(&kobj);
-    kobject_add_writable_attr(
-        &kobj,
-        "uevent",
-        move || uevent.clone(),
-        move |data: &[u8]| {
-            if let Some(k) = weak.upgrade() {
-                kobject_emit_uevent_from_write(&k, data);
-            }
-            Ok(())
-        },
-    );
+    kobject_add_writable_attr(&kobj, "uevent", move || uevent.clone(), uevent_store(&kobj));
     // From /sys/devices/<devpath>/<name>.
     let up = "../".repeat(devpath.split('/').count() + 2);
     kobj.add_symlink("subsystem", format!("{up}class/input"));
@@ -4213,17 +4140,11 @@ fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
         bus_platform_devices.add_symlink("narf-input", "../../../../devices/platform/narf-input");
         // Linux gives EVERY kobject a uevent attr (drivers/base/core.c
         // `uevent_store`); `udevadm trigger` writes "add" to each one it walks.
-        let weak = alloc::sync::Arc::downgrade(&narf_input);
         kobject_add_writable_attr(
             &narf_input,
             "uevent",
             || String::from("DRIVER=narf-input\n"),
-            move |data: &[u8]| {
-                if let Some(k) = weak.upgrade() {
-                    kobject_emit_uevent_from_write(&k, data);
-                }
-                Ok(())
-            },
+            uevent_store(&narf_input),
         );
     }
 
@@ -4325,18 +4246,7 @@ fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
             event_phys,
             event_uniq
         );
-        let weak = alloc::sync::Arc::downgrade(&inputn);
-        kobject_add_writable_attr(
-            &inputn,
-            "uevent",
-            move || pu.clone(),
-            move |data: &[u8]| {
-                if let Some(k) = weak.upgrade() {
-                    kobject_emit_uevent_from_write(&k, data);
-                }
-                Ok(())
-            },
-        );
+        kobject_add_writable_attr(&inputn, "uevent", move || pu.clone(), uevent_store(&inputn));
     }
     // subsystem → /sys/class/input (basename "input"). From
     // /sys/devices/platform/narf-input/inputN that is four levels up.
@@ -4372,17 +4282,11 @@ fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
     // uevent file) makes the kernel broadcast a netlink uevent. Weak ref
     // so the attr closure doesn't pin the kobject in a cycle. Linux ref:
     // `uevent_store` (drivers/base/core.c:2453).
-    let weak = alloc::sync::Arc::downgrade(&eventn);
     kobject_add_writable_attr(
         &eventn,
         "uevent",
         move || uevent.clone(),
-        move |data: &[u8]| {
-            if let Some(k) = weak.upgrade() {
-                kobject_emit_uevent_from_write(&k, data);
-            }
-            Ok(())
-        },
+        uevent_store(&eventn),
     );
     // subsystem → /sys/class/input (five levels up from the event node).
     eventn.add_symlink("subsystem", "../../../../../class/input");
@@ -6515,18 +6419,7 @@ pub(crate) mod perf_x86 {
 /// whose store-fn re-broadcasts the device's uevent (coldplug trigger). The
 /// weak upgrade breaks the closure↔kobject Arc cycle.
 fn add_writable_uevent(kobj: &Arc<Kobject>, text: String) {
-    let weak = Arc::downgrade(kobj);
-    kobject_add_writable_attr(
-        kobj,
-        "uevent",
-        move || text.clone(),
-        move |data: &[u8]| {
-            if let Some(k) = weak.upgrade() {
-                kobject_emit_uevent_from_write(&k, data);
-            }
-            Ok(())
-        },
-    );
+    kobject_add_writable_attr(kobj, "uevent", move || text.clone(), uevent_store(kobj));
 }
 
 /// Populate `/sys/class/leds/<name>/` with `brightness` (rw),
@@ -6652,18 +6545,7 @@ pub fn populate_rtc_class() {
     // carrying MAJOR/MINOR/DEVNAME so udevd creates /dev/rtc0. Weak ref
     // avoids a closure↔kobject refcount cycle.
     let uevent = format!("MAJOR={}\nMINOR={}\nDEVNAME=rtc0\n", RTC_MAJOR, RTC_MINOR);
-    let weak = alloc::sync::Arc::downgrade(&rtc0);
-    kobject_add_writable_attr(
-        &rtc0,
-        "uevent",
-        move || uevent.clone(),
-        move |data: &[u8]| {
-            if let Some(k) = weak.upgrade() {
-                kobject_emit_uevent_from_write(&k, data);
-            }
-            Ok(())
-        },
-    );
+    kobject_add_writable_attr(&rtc0, "uevent", move || uevent.clone(), uevent_store(&rtc0));
     rtc0.add_symlink("subsystem", "../../class/rtc");
 
     // /sys/dev/char/254:0 → the canonical class dir (udev by-devnum).

@@ -4977,6 +4977,13 @@ told of a loss. `install_net_device_hook(fn(&str) -> Option<NetIfaceInfo>)` tell
 device by its key, and `install_net_iflink_hook(fn(&str) -> Option<u32>)` of the
 number that `iflink` shows. `bonding_masters` is an attribute that every namespace has for
 itself: its functions get the namespace of the sysfs that the file is in.
+What a program writes to a `uevent` file is an action, and after it a UUID, and after
+that `KEY=value` pairs of letters and digits, as `kobject_synth_uevent` has it: the
+event gets `SYNTH_UUID` (0 without one) and `SYNTH_ARG_KEY`, and anything else is
+`EINVAL` and sends nothing. `uevent::send(net_ns, message, others, creds) -> bool` gives
+the listeners of a namespace the uevent of a program, with the next `SEQNUM` behind it;
+`UeventEnv::sent` has its bytes and the ids of the sender. It is refused if it takes
+more than 2048 bytes with the `others` of its datagram.
 Each device carries Linux's net-sysfs attributes —
 `ifindex` (the rtnetlink ifindex udev keys its database on), `iflink` (the lower
 device's number in its own network namespace, else the device's own; read live),

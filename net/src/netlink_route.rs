@@ -4583,7 +4583,7 @@ fn cap_acknowledgement(message: &mut Vec<u8>) {
 /// `netlink_ack` with an extended-ACK message: attach the handler's
 /// `NL_SET_ERR_MSG` text as NLMSGERR_ATTR_MSG and flag NLM_F_ACK_TLVS. Linux
 /// sends a message only where the handler set one.
-fn append_extended_ack(message: &mut Vec<u8>, text: &str) {
+pub fn append_extended_ack(message: &mut Vec<u8>, text: &str) {
     let Some(hdr) = parse_hdr(message) else {
         return;
     };

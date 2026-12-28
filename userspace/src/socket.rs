@@ -58,6 +58,7 @@ mod netlink_groups;
 mod netlink_nsid;
 mod netlink_port;
 mod netlink_queue;
+mod netlink_uevent;
 mod optmem;
 #[cfg(feature = "kernel-test")]
 mod queue_limit_tests;
@@ -3790,6 +3791,9 @@ impl SocketFile {
     ) -> SocketOpResult {
         if let Some(result) = self.send_netlink_user(buf, addr.as_ref(), Some(cred)) {
             result
+        } else if self.protocol == NETLINK_KOBJECT_UEVENT {
+            self.uevent_net_rcv(buf, cred, addr.is_some());
+            SocketOpResult::Ok(buf.len() as u64)
         } else {
             // What is left is for the kernel; a group has it already.
             let addr = Some(Self::netlink_sockaddr(0, 0));
@@ -9815,8 +9819,8 @@ impl SocketFile {
         }
     }
 
-    /// `AF_NETLINK` / `NETLINK_KOBJECT_UEVENT` dispatcher. The monitor only
-    /// ever binds (to a group mask we ignore) and receives; `recv` drains one
+    /// `AF_NETLINK` / `NETLINK_KOBJECT_UEVENT` dispatcher. What a program sends
+    /// goes to the listeners of its namespace; `recv` drains one
     /// uevent message from the ring per call (libudev reads one message per
     /// recv/recvmsg). Empty ring → WouldBlock so the caller blocks or gets
     /// EAGAIN, exactly like a quiet hardware monitor.
@@ -9825,12 +9829,12 @@ impl SocketFile {
             // bind(sockaddr_nl{family=16, pid, groups}).
             SocketOp::Bind { addr } => self.bind_netlink(&addr),
             SocketOp::Connect { addr } => self.connect_netlink(&addr),
-            // udev clients never send on the monitor; accept + discard.
             SocketOp::Send { buf, addr, .. } => {
                 if let Some(result) = self.send_netlink_user(buf, addr.as_ref(), None) {
                     return result;
                 }
-                self.ensure_netlink_portid();
+                let cred = crate::handlers::current_scm_ucred();
+                self.uevent_net_rcv(buf, cred, addr.is_some());
                 SocketOpResult::Ok(buf.len() as u64)
             }
             SocketOp::Recv { buf, flags } => {
@@ -9914,6 +9918,7 @@ impl SocketFile {
                             }
                         }
                         self.record_kernel_netlink_group(1);
+                        self.record_uevent_sender(&env);
                         self.record_netlink_nsid(nsid);
                         // Kernel netlink uevent wire format (NUL-separated,
                         // `action@devpath` header) so libudev/udevd parse it.

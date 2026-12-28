@@ -24,7 +24,7 @@ const ID: u64 = 1000;
 const OVERFLOW_ID: u32 = 65_534;
 
 /// Run `body` as root of a new user namespace, with a network namespace of its own.
-fn as_root_of_a_namespace(
+pub(crate) fn as_root_of_a_namespace(
     body: impl FnOnce(Arc<NetNamespace>) -> Result<(), &'static str>,
 ) -> TestResult {
     with_setup(|| {

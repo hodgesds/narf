@@ -85,6 +85,10 @@ pub enum UeventAction {
     Unbind,
     /// The device got another name. Linux: `KOBJ_MOVE`.
     Move,
+    /// Linux: `KOBJ_ONLINE`.
+    Online,
+    /// Linux: `KOBJ_OFFLINE`.
+    Offline,
 }
 
 impl UeventAction {
@@ -97,8 +101,69 @@ impl UeventAction {
             UeventAction::Bind => "bind",
             UeventAction::Unbind => "unbind",
             UeventAction::Move => "move",
+            UeventAction::Online => "online",
+            UeventAction::Offline => "offline",
         }
     }
+
+    /// The action of that name (`kobject_action_type`).
+    fn from_name(name: &str) -> Option<Self> {
+        const ALL: [UeventAction; 8] = [
+            UeventAction::Add,
+            UeventAction::Remove,
+            UeventAction::Change,
+            UeventAction::Move,
+            UeventAction::Online,
+            UeventAction::Offline,
+            UeventAction::Bind,
+            UeventAction::Unbind,
+        ];
+        ALL.into_iter().find(|action| action.as_str() == name)
+    }
+}
+
+/// `UEVENT_BUFFER_SIZE`: the most bytes that the variables of an event take.
+const UEVENT_BUFFER_SIZE: usize = 2048;
+
+/// What `kobject_synth_uevent` makes of the bytes that a program writes to a
+/// `uevent` file: the action, and the variables that the event gets.
+///
+/// The bytes are an action, and after it a UUID, and after that variables
+/// `KEY=value` of letters and digits, one space before each. The UUID is 0 if they
+/// have none. `None` for anything else.
+pub(crate) fn parse_synth(data: &[u8]) -> Option<(UeventAction, Vec<(String, String)>)> {
+    /// `UEVENT_NUM_ENVP`.
+    const MOST: usize = 64;
+    let text = match data {
+        [text @ .., b'\n' | b'\0'] => text,
+        _ => data,
+    };
+    let mut words = core::str::from_utf8(text).ok()?.split(' ');
+    let action = UeventAction::from_name(words.next()?)?;
+    let var = |key: &str, value: &str| (String::from(key), String::from(value));
+    let Some(uuid) = words.next() else {
+        return Some((action, alloc::vec![var("SYNTH_UUID", "0")]));
+    };
+    // `uuid_is_valid`.
+    let digit = |(at, byte): (usize, u8)| match at {
+        8 | 13 | 18 | 23 => byte == b'-',
+        _ => byte.is_ascii_hexdigit(),
+    };
+    if uuid.len() != 36 || !uuid.bytes().enumerate().all(digit) {
+        return None;
+    }
+    let mut vars = alloc::vec![var("SYNTH_UUID", uuid)];
+    // `action_arg_word_end`.
+    let alnum = |word: &str| !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric());
+    for word in words {
+        let (key, value) = word.split_once('=')?;
+        if !alnum(key) || !alnum(value) || vars.len() == MOST {
+            return None;
+        }
+        vars.push(var(&alloc::format!("SYNTH_ARG_{key}"), value));
+    }
+    let size: usize = vars.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
+    (size <= UEVENT_BUFFER_SIZE).then_some((action, vars))
 }
 
 // ── UeventEnv ────────────────────────────────────────────────────────
@@ -121,6 +186,17 @@ pub struct UeventEnv {
     /// The network namespace whose event this is, `None` for one of all
     /// (`kobj_ns_ops`).
     pub net_ns: Option<u64>,
+    /// The message of a program instead of the above ([`send`]).
+    pub sent: Option<SentUevent>,
+}
+
+/// A uevent that a program made.
+#[derive(Clone, Debug)]
+pub struct SentUevent {
+    /// All of the event but its number.
+    message: TcbVec<u8>,
+    /// The process, user and group id that it was sent with, as the host has them.
+    pub creds: (u32, u32, u32),
 }
 
 /// A string that a device, its firmware or user space supplied, as the value of
@@ -156,7 +232,15 @@ impl UeventEnv {
     /// a `"<action>@<devpath>\0"` header line, then NUL-separated
     /// `KEY=value\0` records. Linux ref: `kobject_uevent_env`
     /// (lib/kobject_uevent.c) building `env->buf`.
+    ///
+    /// The event of a program is what that sent, and the number of the event
+    /// after it (`uevent_net_broadcast`).
     pub fn to_netlink_bytes(&self) -> Vec<u8> {
+        if let Some(sent) = &self.sent {
+            let mut message = sent.message.to_vec();
+            message.extend_from_slice(&seqnum_var(self.seqnum));
+            return message;
+        }
         let action = self.action.as_str();
         let mut buf: Vec<u8> = Vec::new();
         // Header: "action@devpath\0"
@@ -178,13 +262,17 @@ impl UeventEnv {
         kv("ACTION", action, &mut buf);
         kv("DEVPATH", &self.devpath, &mut buf);
         kv("SUBSYSTEM", &self.subsystem, &mut buf);
-        let seq = alloc::format!("{}", self.seqnum);
-        kv("SEQNUM", &seq, &mut buf);
         for (k, v) in &self.extras {
             kv(k, v, &mut buf);
         }
+        buf.extend_from_slice(&seqnum_var(self.seqnum));
         buf
     }
+}
+
+/// The last variable of an event.
+fn seqnum_var(seqnum: u64) -> Vec<u8> {
+    alloc::format!("SEQNUM={seqnum}\0").into_bytes()
 }
 
 // ── Global ring ───────────────────────────────────────────────────────
@@ -434,8 +522,47 @@ pub(crate) fn emit_in(
                 )
             })
             .collect(),
+        sent: None,
     };
     let heard = UEVENT_RING.lock().push(env);
+    deliver(heard);
+}
+
+/// `uevent_net_broadcast`: the listeners of network namespace `net_ns` get the
+/// `message` of a program, with the next number, from a sender with `creds`
+/// ([`SentUevent::creds`]). `false` if it is too long: `others` is the length of
+/// what else is in the buffer that it came in, which counts as well.
+pub fn send(net_ns: u64, message: &[u8], others: usize, creds: (u32, u32, u32)) -> bool {
+    let len = others + message.len();
+    // Nothing is copied of what cannot fit whatever its number is.
+    let env = (len < UEVENT_BUFFER_SIZE).then(|| UeventEnv {
+        action: UeventAction::Change,
+        devpath: ArenaString::copy_from_str(""),
+        subsystem: ArenaString::copy_from_str(""),
+        seqnum: 0,
+        extras: TcbVec::new(),
+        net_ns: Some(net_ns),
+        sent: Some(SentUevent {
+            message: TcbVec::from(message),
+            creds,
+        }),
+    });
+    let mut ring = UEVENT_RING.lock();
+    let fits = len + seqnum_var(ring.next_seqnum).len() <= UEVENT_BUFFER_SIZE;
+    let Some(env) = env.filter(|_| fits) else {
+        // The number is used up all the same.
+        ring.next_seqnum += 1;
+        return false;
+    };
+    let heard = ring.push(env);
+    drop(ring);
+    deliver(heard);
+    true
+}
+
+/// Give those that listen to several namespaces an event ([`Ring::push`]), and
+/// wake whoever waits for one.
+fn deliver(heard: Option<(Arc<UeventEnv>, Vec<Arc<Hearing>>)>) {
     if let Some((event, hearers)) = heard {
         for hearing in hearers {
             hearing.deliver(&event);

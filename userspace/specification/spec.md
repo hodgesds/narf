@@ -5222,6 +5222,13 @@ netfilter and user messages are covered, and the kernel's uevents: one about som
 no network namespace comes once for each namespace that the initial user namespace
 owns.
 
+A message to the kernel on a NETLINK_KOBJECT_UEVENT socket is a uevent for the group-1
+members of its network namespace (`uevent_net_rcv`). The sender needs CAP_SYS_ADMIN
+over that namespace, and so does the socket's opener unless the message has an address
+(`EPERM`); one that is too long is `EINVAL`. It comes from port id 0 with the ids of
+its sender. A uevent of the kernel about a device of a namespace has the ids of root in
+the user namespace that the namespace belongs to, and any other those of the host's.
+
 Internet sockets implement the legacy network-device ioctl ABI for
 `SIOCGIFNAME`, `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFMTU`,
 `SIOCGIFHWADDR`, `SIOCGIFINDEX`, and `SIOCGIFTXQLEN`. The latter reports the

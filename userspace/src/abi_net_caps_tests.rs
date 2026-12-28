@@ -430,6 +430,121 @@ kernel_test_in!(
     smoke_abi_netlink_messages_stay_in_the_namespace
 );
 
+/// `uevent_net_rcv`: root of a user namespace sends the listeners of its network
+/// namespace a uevent, which comes from the kernel's port id and group 1 with the
+/// sender's ids and a number after it. The kernel's own about the devices of the
+/// namespace are from its root (`uevent_net_broadcast_tagged`).
+#[cfg(feature = "container")]
+fn smoke_abi_uevents_from_the_namespaces_root() -> TestResult {
+    use crate::socket::{SocketFile, Ucred};
+    use alloc::vec::Vec;
+    use narf_filesystem::uevent::{emit, UeventAction, UeventReader};
+    const SOL_SOCKET: u64 = 1;
+    const SO_PASSCRED: u64 = 16;
+    const EVENT: &[u8] = b"add@/devices/x\0ACTION=add\0";
+    const DEVICE: &str = "/devices/virtual/ns-root";
+
+    /// A message of type NLMSG_MIN_TYPE with NLM_F_REQUEST and NLM_F_ACK.
+    fn message(event: &[u8]) -> Vec<u8> {
+        let mut message = Vec::new();
+        message.extend_from_slice(&(16 + event.len() as u32).to_ne_bytes());
+        message.extend_from_slice(&16u16.to_ne_bytes());
+        message.extend_from_slice(&5u16.to_ne_bytes());
+        message.extend_from_slice(&[0; 8]);
+        message.extend_from_slice(event);
+        message
+    }
+
+    crate::abi_net_owner_tests::as_root_of_a_namespace(|net| {
+        let monitor = open(AF_NETLINK, NETLINK_KOBJECT_UEVENT)?;
+        let sender = open(AF_NETLINK, NETLINK_KOBJECT_UEVENT)?;
+        if bind(monitor, &sockaddr_nl(1)) != 0
+            || setsockopt(monitor, SOL_SOCKET, SO_PASSCRED, &1u32.to_ne_bytes()) != 0
+        {
+            return Err("no monitor");
+        }
+        // What the kernel says to `event`.
+        let answer = |event: &[u8]| {
+            let mut buf = [0u8; 64];
+            let sent = message(event);
+            let whole = send_to(sender, &sent, &sockaddr_nl(0)) == sent.len() as i64;
+            let answered = recv(sender, &mut buf) >= 20 && buf[4..6] == 2u16.to_ne_bytes();
+            (whole && answered).then(|| i32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]))
+        };
+        if answer(EVENT) != Some(0) {
+            return Err("the namespace's root cannot send a uevent");
+        }
+
+        let (mut name, mut control, mut buf) = ([0u8; 12], [0u8; 64], [0u8; 128]);
+        let mut iov = [0u8; 16];
+        iov[..8].copy_from_slice(&(buf.as_mut_ptr() as u64).to_ne_bytes());
+        iov[8..].copy_from_slice(&(buf.len() as u64).to_ne_bytes());
+        let mut msg = [0u8; 56];
+        msg[..8].copy_from_slice(&(name.as_mut_ptr() as u64).to_ne_bytes());
+        msg[8..12].copy_from_slice(&(name.len() as u32).to_ne_bytes());
+        msg[16..24].copy_from_slice(&(iov.as_ptr() as u64).to_ne_bytes());
+        msg[24..32].copy_from_slice(&1u64.to_ne_bytes());
+        msg[32..40].copy_from_slice(&(control.as_mut_ptr() as u64).to_ne_bytes());
+        msg[40..48].copy_from_slice(&(control.len() as u64).to_ne_bytes());
+        let got = sys(
+            Syscall::SocketRecvMsg,
+            a2(monitor, msg.as_mut_ptr() as u64, 0),
+        );
+        let got = &buf[..usize::try_from(got).map_err(|_| "the monitor got no uevent")?];
+        let number = got.strip_prefix(EVENT).ok_or("not the uevent sent")?;
+        if !number.starts_with(b"SEQNUM=") || !number.ends_with(b"\0") {
+            return Err("a uevent of a program has no number");
+        }
+        if name[4..] != [0, 0, 0, 0, 1, 0, 0, 0] {
+            return Err("a uevent of a program is not from the kernel's address");
+        }
+        // SOL_SOCKET, SCM_CREDENTIALS; then pid, uid and gid.
+        if control[8..16] != [1, 0, 0, 0, 2, 0, 0, 0] || control[20..28] != [0; 8] {
+            return Err("a uevent of a program has not its sender's ids");
+        }
+
+        if answer(&[b'x'; 2048]) != Some(-22) {
+            return Err("a uevent that is too long is not EINVAL");
+        }
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        if answer(EVENT) != Some(-1) {
+            return Err("sending a uevent without CAP_SYS_ADMIN is not EPERM");
+        }
+        if recv(monitor, &mut [0u8; 16]) != EAGAIN {
+            return Err("a uevent that was refused went out");
+        }
+
+        let mut reader = UeventReader::new();
+        emit(UeventAction::Change, DEVICE.into(), "net".into());
+        let mut events = reader.drain(16).into_iter();
+        let mut event = events
+            .find(|event| event.devpath.as_str() == DEVICE)
+            .ok_or("no uevent of the kernel")?;
+        let socket = SocketFile::with_protocol(
+            AF_NETLINK as u16,
+            SOCK_RAW as u32,
+            NETLINK_KOBJECT_UEVENT as u32,
+        );
+        for (net_ns, id) in [(0, 0), (net.id(), 1000)] {
+            event.net_ns = Some(net_ns);
+            socket.record_uevent_sender(&event);
+            let root = Ucred {
+                pid: 0,
+                uid: id,
+                gid: id,
+            };
+            if socket.take_netlink_user_recv_cred() != Some(root) {
+                return Err("a uevent of the kernel is not from the namespace's root");
+            }
+        }
+        close(monitor);
+        close(sender);
+        Ok(())
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!("syscall_abi", smoke_abi_uevents_from_the_namespaces_root);
+
 /// `kobject_uevent_net_broadcast`: a monitor in another network namespace hears of
 /// no network device of the initial one, however it joined the group; a device
 /// that is no network device is everybody's.

@@ -40,7 +40,7 @@ const NLMSG_MIN_TYPE: u16 = 0x10;
 const NFNL_MSG_BATCH_BEGIN: u16 = 0x10;
 
 /// The type and flags of the first message in `bytes`.
-fn type_and_flags(bytes: &[u8]) -> (u16, u16) {
+pub(super) fn type_and_flags(bytes: &[u8]) -> (u16, u16) {
     match bytes {
         [_, _, _, _, t0, t1, f0, f1, ..] => (
             u16::from_ne_bytes([*t0, *t1]),
@@ -52,7 +52,7 @@ fn type_and_flags(bytes: &[u8]) -> (u16, u16) {
 
 /// `netlink_ack`: what `request` led to, for the socket at `portid`. An error
 /// comes with the request, unless `NETLINK_CAP_ACK` is set (`cap`).
-fn acknowledge(request: &[u8], errno: i64, cap: bool, portid: u32) -> Vec<u8> {
+pub(super) fn acknowledge(request: &[u8], errno: i64, cap: bool, portid: u32) -> Vec<u8> {
     let declared = request.first_chunk::<4>().map_or(0, |len| {
         (u32::from_ne_bytes(*len) as usize).min(request.len())
     });
