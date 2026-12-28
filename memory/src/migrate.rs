@@ -195,9 +195,6 @@ fn migrate_frame_multi(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     let dst_frame =
         crate::frame::alloc_user_frame_on_strict(node).map_err(|_| MigrateError::Failed)?;
     let dst = dst_frame.start_address();
-    // `dst` takes over `src`'s memory-cgroup charge (Linux
-    // `mem_cgroup_migrate`); whichever frame is freed last uncharges it once.
-    crate::frame::transfer_frame_memcg(src, dst);
     // SAFETY: both frames are live, distinct 4 KiB direct-map ranges.
     unsafe {
         core::ptr::copy_nonoverlapping(
@@ -207,9 +204,10 @@ fn migrate_frame_multi(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
         );
     }
 
-    // Pre-count `dst` to `n` BEFORE installing any leaf, so a write during the
-    // migration faults into cow_split against a shared `dst`.
-    for _ in 1..n {
+    // Pre-count `dst` BEFORE installing any leaf, so a write during the
+    // migration faults into cow_split against a shared `dst`: a reference for each
+    // owner, and one that keeps the frame until it has the charge of `src`.
+    for _ in 0..n {
         crate::frame::cow::inc_ref(dst);
     }
 
@@ -231,7 +229,7 @@ fn migrate_frame_multi(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     }
 
     if moved == 0 {
-        // Nobody moved; `dst` (now refcount 0) is unused.
+        // Nobody moved; `dst` has only our reference, and `src` keeps its charge.
         crate::frame::free_frame(dst_frame);
         return Err(if crate::frame::cow::is_pinned(src) {
             MigrateError::Pinned
@@ -239,6 +237,12 @@ fn migrate_frame_multi(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
             MigrateError::Raced
         });
     }
+
+    // `dst` takes over `src`'s memory-cgroup charge (Linux `mem_cgroup_migrate`), while
+    // the references of the owners that moved keep `src`. If all of them have let go of
+    // `dst` meanwhile, it goes here and uncharges.
+    crate::frame::transfer_frame_memcg(src, dst);
+    crate::frame::free_frame(dst_frame);
 
     // Release `src`: one `free_frame` per owner we moved off it (repoint did not
     // touch the refcount). `free_frame` dec_refs and returns the physical frame
