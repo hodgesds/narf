@@ -24,6 +24,7 @@
 //! lock while holding a socket's `state`. Which sockets may share a port is for
 //! `inet_port` to say.
 
+use super::udp_demux::{copies4, lookup4, Arrival, BindView, DgramMap};
 use super::*;
 use narf_net::netlink_diag::UserUdpPlace;
 use narf_net::route::SocketFlow;
@@ -50,41 +51,30 @@ pub const SOCKADDR_IN_BODY_LEN: usize = 14;
 /// way.
 const DGRAM_TRUESIZE_OVERHEAD: usize = 576;
 
-/// Every AF_INET datagram socket bound to a port, per `(net_ns_id, port)`,
-/// newest first. Newest-first is the order `udp_lib_get_port` leaves the
-/// hash chain in (`hlist_add_head_rcu`), and it decides score ties.
-type InetDgramMap = BTreeMap<(u64, u16), Vec<Arc<SocketFile>>>;
-
 /// The AF_INET datagram binding table. See the module docs for lock order.
-pub(super) static INET_DGRAM_BOUND: IrqSafeSpinLock<Option<InetDgramMap>> =
-    IrqSafeSpinLock::new(None);
-
-/// What a receive lookup needs to know about a bound socket.
-#[derive(Clone, Copy)]
-struct BindView {
-    addr: u32,
-    peer: Option<(u32, u16)>,
-    dev: u32,
-    reuseport: bool,
-}
+pub(super) static INET_DGRAM_BOUND: IrqSafeSpinLock<Option<DgramMap>> = IrqSafeSpinLock::new(None);
 
 /// Read `s`'s binding. Call with [`INET_DGRAM_BOUND`] held.
-fn view_of(s: &SocketFile) -> Option<BindView> {
+pub(super) fn view_of(s: &SocketFile) -> Option<BindView<u32>> {
     let (addr, peer) = match &*s.state.lock() {
         SocketState::InetDgram {
             local_addr, peer, ..
         } => (*local_addr, *peer),
         _ => return None,
     };
-    let (dev, reuseport) = {
+    let (dev, group) = {
         let o = s.options.lock();
-        (o.bindtodevice_index, o.reuseport)
+        (
+            o.bindtodevice_index,
+            o.reuseport.then_some((s.sk_uid, false)),
+        )
     };
     Some(BindView {
         addr,
         peer,
         dev,
-        reuseport,
+        group,
+        inet: true,
     })
 }
 
@@ -135,7 +125,8 @@ pub(super) fn snapshot_of(socket: &SocketFile) -> Option<super::UdpSocketSnapsho
 }
 
 /// Deliver an ICMP error (from the net-layer `install_udp_icmp_hook` sink) to
-/// the AF_INET datagram socket that sent the offending datagram. With
+/// the datagram socket that sent the offending datagram, an AF_INET one or an
+/// AF_INET6 one that carries IPv4. With
 /// IP_RECVERR it is queued for `recvmsg(MSG_ERRQUEUE)`; without, only a
 /// connected socket hears of it, and only of a hard error. Either way it is
 /// the socket's pending error, seen by SO_ERROR or its next operation. Mirrors
@@ -144,63 +135,92 @@ pub(super) fn deliver_icmp_error(e: &narf_net::udp_sock::UdpIcmpError) {
     if e.errno == 0 {
         return;
     }
-    let socks = {
-        let bound = INET_DGRAM_BOUND.lock();
-        match bound
-            .as_ref()
-            .and_then(|m| m.get(&(e.net_ns_id, e.local_port)))
-        {
-            Some(chain) => chain.clone(),
-            None => return,
-        }
+    // The addresses of the datagram that it is about, seen from its answer.
+    let sender = lookup4(&Arrival {
+        ns: e.net_ns_id,
+        from: (u32::from_be_bytes(e.peer_ip), e.peer_port),
+        to: (u32::from_be_bytes(e.local_ip), e.local_port),
+        dev: 0,
+    });
+    let Some(sock) = sender else {
+        return;
     };
-    let local = u32::from_be_bytes(e.local_ip);
-    let peer = (u32::from_be_bytes(e.peer_ip), e.peer_port);
     // `harderr`: a host or network that is unreachable now may not be later.
     let hard = narf_net::udp_sock::icmp_err_convert(e.icmp_type, e.icmp_code)
         .is_some_and(|(_, hard)| hard);
-    // `ip_icmp_error`: `addr_offset` points at the quoted header's daddr and
-    // `port` is the quoted UDP header's destination port, so `msg_name` is
-    // the errored datagram's destination.
-    let ext = crate::socket::ExtSockError {
-        errno: e.errno,
-        origin: crate::socket::SO_EE_ORIGIN_ICMP,
-        icmp_type: e.icmp_type,
-        icmp_code: e.icmp_code,
-        info: e.info,
-        offender_ip: e.offender_ip,
-        name_ip: e.peer_ip,
-        name_port: e.peer_port,
-        payload: e.payload.clone(),
-    };
-    for s in socks {
-        let Some(view) = view_of(&s) else { continue };
-        // Match the socket's bound local address (exact, or a wildcard bind).
-        if view.addr != 0 && view.addr != local {
-            continue;
-        }
-        let recverr = s.options.lock().ext.ip_recverr;
-        // A connected socket only takes an error whose 4-tuple matches its
-        // peer; without IP_RECVERR, `if (!harderr || sk->sk_state !=
-        // TCP_ESTABLISHED) goto out;`.
-        match view.peer {
-            Some(p) if p != peer => continue,
-            Some(_) if !recverr && !hard => continue,
-            None if !recverr => continue,
-            _ => {}
-        }
-        if recverr {
-            s.push_inet_err(ext.clone());
-        }
-        s.set_pending_error(crate::socket::SockError::Stack(e.errno as i32));
-        s.dgram_readiness.notify(narf_filesystem::POLL_ERR);
-        narf_net::readiness::notify(0);
+    // Without IP_RECVERR, `if (!harderr || sk->sk_state != TCP_ESTABLISHED)
+    // goto out;`.
+    let recverr = sock.options.lock().ext.ip_recverr;
+    if !recverr && !(hard && sock.udp_connected()) {
+        return;
     }
+    if recverr {
+        // `ip_icmp_error`: `addr_offset` points at the quoted header's daddr
+        // and `port` is the quoted UDP header's destination port, so
+        // `msg_name` is the errored datagram's destination.
+        sock.push_inet_err(crate::socket::ExtSockError {
+            errno: e.errno,
+            origin: crate::socket::SO_EE_ORIGIN_ICMP,
+            icmp_type: e.icmp_type,
+            icmp_code: e.icmp_code,
+            info: e.info,
+            offender_ip: e.offender_ip,
+            name_ip: e.peer_ip,
+            name_port: e.peer_port,
+            payload: e.payload.clone(),
+        });
+    }
+    sock.set_pending_error(crate::socket::SockError::Stack(e.errno as i32));
+    sock.dgram_readiness.notify(narf_filesystem::POLL_ERR);
+    narf_net::readiness::notify(0);
+}
+
+/// The addresses of a datagram that a socket sends over IPv4.
+#[derive(Clone, Copy)]
+pub(super) struct Inet4Send {
+    /// The address that the socket is bound to, INADDR_ANY for none, and its
+    /// port.
+    pub(super) local: (u32, u16),
+    pub(super) dest: (u32, u16),
+    /// `inet_daddr` and `inet_dport` of a connected socket.
+    pub(super) connected: Option<(u32, u16)>,
+    /// The output device that the send's IP_PKTINFO names, 0 for none
+    /// (`ipc->oif`).
+    pub(super) oif: u32,
+    /// The source that it names (`ipc->addr`).
+    pub(super) source: Option<u32>,
+    /// What its IP_TTL and IP_TOS say.
+    pub(super) header: Result<super::SendIpHeader, SockError>,
+}
+
+/// `inet->inet_saddr` of a socket that is bound to `addr`: none for a group or a
+/// broadcast address, where it receives but sends from its device's address
+/// (`__inet_bind`).
+fn source_of(ns: u64, addr: u32) -> u32 {
+    // The host part of a broadcast address is two bits at least, and all ones.
+    let broadcast = || addr & 3 == 3 && narf_net::iface::is_broadcast_in(ns, addr.to_be_bytes());
+    if super::sockopt::is_multicast_v4(addr) || broadcast() {
+        INADDR_ANY
+    } else {
+        addr
+    }
+}
+
+/// What `udp_sendmsg` looks at first: `len > 0xFFFF` is EMSGSIZE
+/// (`net/ipv4/udp.c:1081`) and MSG_OOB EOPNOTSUPP (`net/ipv4/udp.c:1088`).
+pub(super) fn sendmsg_check(buf: &[u8], flags: u32) -> Result<(), SockError> {
+    if buf.len() > 0xFFFF {
+        return Err(SockError::MsgSize);
+    }
+    if flags & MSG_OOB != 0 {
+        return Err(SockError::NotSupported);
+    }
+    Ok(())
 }
 
 /// `(ip, port)` out of an AF_INET / AF_UNSPEC sockaddr body whose length the
 /// caller has already checked.
-fn sin_of(addr: &SockAddr) -> (u32, u16) {
+pub(super) fn sin_of(addr: &SockAddr) -> (u32, u16) {
     let b = &addr.body;
     (
         u32::from_be_bytes([b[2], b[3], b[4], b[5]]),
@@ -247,81 +267,13 @@ fn copy_passes(
     })
 }
 
-/// Every socket on `dport` that takes a copy of a broadcast from
-/// `saddr:sport` to `daddr` — `__udp_is_mcast_sock` (`net/ipv4/udp.c:579`):
-/// a connected peer must match the sender, a bound address must be the
-/// destination, and a device binding must match the arrival device.
-fn broadcast_targets(
-    map: &InetDgramMap,
-    ns: u64,
-    saddr: u32,
-    sport: u16,
-    daddr: u32,
-    dport: u16,
-) -> Vec<Arc<SocketFile>> {
-    let Some(socks) = map.get(&(ns, dport)) else {
-        return Vec::new();
-    };
-    socks
-        .iter()
-        .filter(|s| {
-            let Some(v) = view_of(s) else {
-                return false;
-            };
-            if let Some((pa, pp)) = v.peer {
-                if pa != saddr || pp != sport {
-                    return false;
-                }
-            }
-            v.addr == INADDR_ANY || v.addr == daddr
-        })
-        .cloned()
-        .collect()
-}
-
-/// Every socket on `dport` that takes a copy of a multicast from
-/// `saddr:sport` to `daddr` arriving on (or looped back from) device `dif` —
-/// `__udp_is_mcast_sock` (`net/ipv4/udp.c`): a connected peer must be the
-/// sender, a bound address must be the group, a bound device must be `dif`,
-/// and `ip_mc_sf_allow` must admit the group.
-fn mcast_targets(
-    map: &InetDgramMap,
-    ns: u64,
-    saddr: u32,
-    sport: u16,
-    daddr: u32,
-    dport: u16,
-    dif: u32,
-) -> Vec<Arc<SocketFile>> {
-    let Some(socks) = map.get(&(ns, dport)) else {
-        return Vec::new();
-    };
-    socks
-        .iter()
-        .filter(|s| {
-            let Some(v) = view_of(s) else {
-                return false;
-            };
-            if let Some((pa, pp)) = v.peer {
-                if pa != saddr || pp != sport {
-                    return false;
-                }
-            }
-            (v.addr == INADDR_ANY || v.addr == daddr)
-                && (v.dev == 0 || v.dev == dif)
-                && super::sockopt::ip_mc_sf_allow(s, daddr, dif)
-        })
-        .cloned()
-        .collect()
-}
-
 /// Insert `sock` at the head of its port's chain.
-fn hash(map: &mut InetDgramMap, ns: u64, port: u16, sock: &Arc<SocketFile>) {
+fn hash(map: &mut DgramMap, ns: u64, port: u16, sock: &Arc<SocketFile>) {
     map.entry((ns, port)).or_default().insert(0, sock.clone());
 }
 
 /// Remove `sock` (and only `sock`) from its port's chain.
-fn unhash(map: &mut InetDgramMap, ns: u64, port: u16, sock: &SocketFile) {
+fn unhash(map: &mut DgramMap, ns: u64, port: u16, sock: &SocketFile) {
     if let Some(v) = map.get_mut(&(ns, port)) {
         v.retain(|s| !core::ptr::eq(Arc::as_ptr(s), sock));
         if v.is_empty() {
@@ -330,86 +282,16 @@ fn unhash(map: &mut InetDgramMap, ns: u64, port: u16, sock: &SocketFile) {
     }
 }
 
-/// Find the socket a datagram `saddr:sport → daddr:dport` belongs to.
-///
-/// `__udp4_lib_lookup` (`net/ipv4/udp.c:484`) looks among sockets bound to
-/// exactly `daddr` first and falls back to INADDR_ANY ones only when that
-/// finds nothing. Within one pass `compute_score` (`net/ipv4/udp.c:369`)
-/// rejects a connected socket whose peer is not the sender and a socket
-/// pinned to another device, and adds 4 each for a matching peer address,
-/// peer port and device binding; the highest score wins, the chain's first
-/// entry on a tie. A `SO_REUSEPORT` group splits flows across its members by
-/// a hash of the source (`inet_lookup_reuseport`).
-fn lookup(
-    map: &InetDgramMap,
-    ns: u64,
-    saddr: u32,
-    sport: u16,
-    daddr: u32,
-    dport: u16,
-    dif: u32,
-) -> Option<Arc<SocketFile>> {
-    let socks = map.get(&(ns, dport))?;
-    let views: Vec<(Arc<SocketFile>, BindView)> = socks
-        .iter()
-        .filter_map(|s| view_of(s).map(|v| (s.clone(), v)))
-        .collect();
-    let pass = |want: u32| -> Option<Arc<SocketFile>> {
-        let mut best: Option<(i32, usize)> = None;
-        let mut scored = Vec::new();
-        for (i, (_, v)) in views.iter().enumerate() {
-            if v.addr != want {
-                continue;
-            }
-            let mut score = 2;
-            if let Some((pa, pp)) = v.peer {
-                if pa != saddr || pp != sport {
-                    continue;
-                }
-                score += 8;
-            }
-            if v.dev != 0 {
-                if dif != 0 && v.dev != dif {
-                    continue;
-                }
-                score += 4;
-            }
-            scored.push((score, i));
-            if best.is_none_or(|(b, _)| score > b) {
-                best = Some((score, i));
-            }
-        }
-        let (score, i) = best?;
-        let (_, v) = &views[i];
-        if v.reuseport && v.peer.is_none() {
-            let group: Vec<usize> = scored
-                .iter()
-                .filter(|(s, j)| *s == score && views[*j].1.reuseport && views[*j].1.peer.is_none())
-                .map(|(_, j)| *j)
-                .collect();
-            if group.len() > 1 {
-                let h =
-                    saddr.wrapping_mul(0x9E37_79B9) ^ u32::from(sport).wrapping_mul(0x85EB_CA6B);
-                return Some(views[group[(h as usize) % group.len()]].0.clone());
-            }
-        }
-        Some(views[i].0.clone())
-    };
-    pass(daddr).or_else(|| {
-        if daddr != INADDR_ANY {
-            pass(INADDR_ANY)
-        } else {
-            None
-        }
-    })
+/// `ip_route_output_key_hash_rcu`: a destination of 0.0.0.0 is the source
+/// address `local`, or loopback without one.
+fn this_host_if_any(local: u32, ip: u32) -> u32 {
+    match (ip, local) {
+        (INADDR_ANY, INADDR_ANY) => INADDR_LOOPBACK,
+        (INADDR_ANY, local) => local,
+        _ => ip,
+    }
 }
 
-/// The source address Linux's route lookup would give a datagram to `daddr`.
-///
-/// A local destination resolves to an `RTN_LOCAL` route whose `prefsrc` is
-/// the owning interface address — 127.0.0.1 for the whole loopback /8
-/// (`ip_route_output_key_hash_rcu`, `net/ipv4/route.c:2768`). Anything else
-/// takes its egress interface's address; no interface at all is ENETUNREACH.
 /// The output device of a unicast datagram: `sk_bound_dev_if`, else
 /// IP_UNICAST_IF (`ip4_datagram_connect` / `udp_sendmsg`: `if (!oif) oif =
 /// inet->uc_index`). It routes and sources the datagram; it does not bind
@@ -446,6 +328,12 @@ fn local_route_ifindex(ns: u64, daddr: u32) -> u32 {
         .unwrap_or(super::sockopt::LOOPBACK_IFINDEX)
 }
 
+/// The source address Linux's route lookup would give a datagram to `daddr`.
+///
+/// A local destination resolves to an `RTN_LOCAL` route whose `prefsrc` is
+/// the owning interface address — 127.0.0.1 for the whole loopback /8
+/// (`ip_route_output_key_hash_rcu`, `net/ipv4/route.c:2768`). Anything else
+/// takes its egress interface's address; no interface at all is ENETUNREACH.
 pub(super) fn select_source(
     ns: u64,
     daddr: u32,
@@ -498,28 +386,45 @@ pub(super) fn udp_gso_send_check(
     }
 }
 
-/// Queue `pkt` on `sock`, or drop it when the receive buffer is full or there
-/// is no memory for it.
+/// Queue the datagram `payload` from `peer` on `sock`, or drop it when the
+/// receive buffer is full or there is no memory for it. An AF_INET6 socket has
+/// its addresses v4-mapped.
 ///
 /// `__udp_enqueue_schedule_skb` (`net/ipv4/udp.c:1527`) drops the ARRIVING
 /// datagram once `sk_rmem_alloc > sk_rcvbuf` — checked before charging, so
 /// one datagram always fits — and keeps everything already queued.
-fn enqueue(sock: &SocketFile, pkt: DgramPacket) -> bool {
+fn enqueue(sock: &SocketFile, peer: (u32, u16), rx: super::Inet4RxInfo, payload: Vec<u8>) {
     let rcvbuf = sock.options.lock().rcvbuf as usize;
-    let charge = pkt.payload.len() + DGRAM_TRUESIZE_OVERHEAD;
+    let charge = payload.len() + DGRAM_TRUESIZE_OVERHEAD;
     let mut st = sock.state.lock();
-    let SocketState::InetDgram { inbox, rmem, .. } = &mut *st else {
-        return false;
-    };
-    if !rmem.queue(charge, rcvbuf) {
-        return false;
+    match &mut *st {
+        SocketState::InetDgram { inbox, rmem, .. } => {
+            if !rmem.queue(charge, rcvbuf) {
+                return;
+            }
+            inbox.push_back(DgramPacket {
+                peer_unix: None,
+                sender_cred: None,
+                peer_addr: peer.0,
+                peer_port: peer.1,
+                payload,
+                fds: Default::default(),
+                _wmem: None,
+                inet4_rx: Some(rx),
+            });
+        }
+        SocketState::Inet6Dgram { inbox, rmem, .. } => {
+            if !rmem.queue(charge, rcvbuf) {
+                return;
+            }
+            inbox.push_back(inet6_dgram::packet_of_inet(peer, &rx, payload));
+        }
+        _ => return,
     }
-    inbox.push_back(pkt);
     drop(st);
     sock.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
     sock.dgram_readiness.notify(narf_filesystem::POLL_IN);
     narf_net::readiness::notify(0);
-    true
 }
 
 /// Queue a datagram this host sent to itself (lo, or the looped copy of a
@@ -529,33 +434,28 @@ fn enqueue(sock: &SocketFile, pkt: DgramPacket) -> bool {
 /// (`ACCEPT_L4`) queues it whole and reads it with a `UDP_GRO` cmsg, while any
 /// other socket gets the datagrams the sender batched, each charged on its own
 /// (`udp_unexpected_gso` -> `udp_rcv_segment` -> `__udp_gso_segment`).
-fn enqueue_local(sock: &SocketFile, pkt: DgramPacket, gso: Option<u16>) {
-    let Some(gso) = gso else {
-        enqueue(sock, pkt);
-        return;
-    };
-    if sock.options.lock().ext.udp_gro {
-        let mut pkt = pkt;
-        if let Some(rx) = pkt.inet4_rx.as_mut() {
-            rx.gso_size = gso;
+fn enqueue_local(
+    sock: &SocketFile,
+    peer: (u32, u16),
+    rx: super::Inet4RxInfo,
+    payload: &[u8],
+    gso: Option<u16>,
+) {
+    match gso {
+        Some(gso) if !sock.options.lock().ext.udp_gro => {
+            for chunk in narf_net::udp_gso::segment_payload(payload, usize::from(gso)) {
+                enqueue(sock, peer, rx, chunk.to_vec());
+            }
         }
-        enqueue(sock, pkt);
-        return;
-    }
-    for chunk in narf_net::udp_gso::segment_payload(&pkt.payload, usize::from(gso)) {
-        enqueue(
-            sock,
-            DgramPacket {
-                peer_unix: None,
-                sender_cred: None,
-                peer_addr: pkt.peer_addr,
-                peer_port: pkt.peer_port,
-                payload: chunk.to_vec(),
-                fds: Default::default(),
-                _wmem: None,
-                inet4_rx: pkt.inet4_rx,
-            },
-        );
+        _ => {
+            let gso_size = gso.unwrap_or(0);
+            enqueue(
+                sock,
+                peer,
+                super::Inet4RxInfo { gso_size, ..rx },
+                payload.to_vec(),
+            );
+        }
     }
 }
 
@@ -580,18 +480,19 @@ pub(super) fn deliver_wire(
     // device (`flowi4_iif = LOOPBACK_IFINDEX`). Only when no route exists,
     // or the sender is 0.0.0.0, is it the arrival device's address
     // (`inet_select_addr(dev, ..)`).
-    let spec_dst =
-        if super::sockopt::is_multicast_v4(daddr) || narf_net::iface::is_broadcast_in(ns, dst) {
-            (saddr != 0)
-                .then(|| narf_net::route::route_lookup_in(ns, narf_net::ipv4::Ipv4Addr(src)))
-                .flatten()
-                .map(|r| u32::from_be_bytes(r.src.0))
-                .filter(|a| *a != 0)
-                .or_else(|| select_source(ns, saddr, in_ifindex, &SocketFlow::default()).ok())
-                .unwrap_or(0)
-        } else {
-            daddr
-        };
+    let multicast = super::sockopt::is_multicast_v4(daddr);
+    let to_several = multicast || narf_net::iface::is_broadcast_in(ns, dst);
+    let spec_dst = if to_several {
+        (saddr != 0)
+            .then(|| narf_net::route::route_lookup_in(ns, narf_net::ipv4::Ipv4Addr(src)))
+            .flatten()
+            .map(|r| u32::from_be_bytes(r.src.0))
+            .filter(|a| *a != 0)
+            .or_else(|| select_source(ns, saddr, in_ifindex, &SocketFlow::default()).ok())
+            .unwrap_or(0)
+    } else {
+        daddr
+    };
     let rx = super::Inet4RxInfo {
         dst: daddr,
         dport,
@@ -605,69 +506,32 @@ pub(super) fn deliver_wire(
         // Ethernet + IPv4 + UDP headers and the payload.
         pkt_len: (14 + 20 + 8 + payload.len()) as u32,
     };
-    if super::sockopt::is_multicast_v4(daddr) {
+    let peer = (saddr, sport);
+    let packet = Arrival {
+        ns,
+        from: peer,
+        to: (daddr, dport),
+        dev: in_ifindex,
+    };
+    if to_several {
         // `ip_route_input_mc` accepts a group only when the arrival device
         // joined it (`ip_check_mc_rcv`); `__udp4_lib_mcast_deliver` then
-        // hands a copy to every matching socket.
-        if in_ifindex != 0 && !super::sockopt::host_joined_v4(ns, in_ifindex, daddr) {
+        // hands a copy to every matching socket, and of a broadcast as well.
+        if multicast && in_ifindex != 0 && !super::sockopt::host_joined_v4(ns, in_ifindex, daddr) {
             return false;
         }
-        let targets = {
-            let bound = INET_DGRAM_BOUND.lock();
-            bound
-                .as_ref()
-                .map(|m| mcast_targets(m, ns, saddr, sport, daddr, dport, in_ifindex))
-                .unwrap_or_default()
-        };
+        let targets = copies4(&packet);
         for t in &targets {
             t.udp_save_rxhash();
-            enqueue(
-                t,
-                DgramPacket {
-                    peer_unix: None,
-                    sender_cred: None,
-                    peer_addr: saddr,
-                    peer_port: sport,
-                    payload: payload.to_vec(),
-                    fds: Default::default(),
-                    _wmem: None,
-                    inet4_rx: Some(rx),
-                },
-            );
+            enqueue(t, peer, rx, payload.to_vec());
         }
         return !targets.is_empty();
     }
-    let sock = {
-        let bound = INET_DGRAM_BOUND.lock();
-        bound.as_ref().and_then(|m| {
-            lookup(
-                m,
-                ns,
-                saddr,
-                sport,
-                u32::from_be_bytes(dst),
-                dport,
-                in_ifindex,
-            )
-        })
-    };
-    let Some(sock) = sock else {
+    let Some(sock) = lookup4(&packet) else {
         return false;
     };
     sock.udp_save_rxhash();
-    enqueue(
-        &sock,
-        DgramPacket {
-            peer_unix: None,
-            sender_cred: None,
-            peer_addr: saddr,
-            peer_port: sport,
-            payload: payload.to_vec(),
-            fds: Default::default(),
-            _wmem: None,
-            inet4_rx: Some(rx),
-        },
-    );
+    enqueue(&sock, peer, rx, payload.to_vec());
     // Consumed even when the receive buffer dropped it: a socket owns the
     // port, so the net layer must not treat the datagram as unclaimed.
     true
@@ -796,7 +660,7 @@ impl SocketFile {
     /// Autobind an unbound socket to INADDR_ANY and an ephemeral port
     /// (`inet_autobind`, `net/ipv4/af_inet.c:174`). Call with the table
     /// locked. Failure is EAGAIN (`net/ipv4/af_inet.c:182`, `:840`).
-    fn inet_dgram_autobind(self: &Arc<Self>, map: &mut InetDgramMap) -> Result<(), SockError> {
+    fn inet_dgram_autobind(self: &Arc<Self>, map: &mut DgramMap) -> Result<(), SockError> {
         // An autobind keeps an address the socket already has (bound
         // without a port, or kept across a disconnect).
         let (addr, addr_locked) = {
@@ -840,7 +704,6 @@ impl SocketFile {
             return SocketOpResult::Err(SockError::AfNoSupport);
         }
         let (ip, port) = sin_of(addr);
-        let ns = self.net_ns_id();
         {
             let mut bound = INET_DGRAM_BOUND.lock();
             let map = bound.get_or_insert_with(BTreeMap::new);
@@ -848,9 +711,9 @@ impl SocketFile {
                 return SocketOpResult::Err(e);
             }
         }
-        // The route lookup below takes the interface registry's lock, so it
-        // runs with the binding table released.
-        let (local, local_port) = match &*self.state.lock() {
+        // The route lookup takes the interface registry's lock, so it runs with
+        // the binding table released.
+        let local = match &*self.state.lock() {
             SocketState::InetDgram {
                 local_addr,
                 local_port,
@@ -858,20 +721,10 @@ impl SocketFile {
             } => (*local_addr, *local_port),
             _ => (INADDR_ANY, 0),
         };
-        let (dev, broadcast, sent) = {
-            let o = self.options.lock();
-            let sent = self.udp_flow(&o, local, local_port, port);
-            (unicast_oif(&o), o.broadcast, sent)
-        };
-        let src = match select_source(ns, ip, dev, &sent) {
-            Ok(s) => s,
+        let (src, ip) = match self.ip4_datagram_route(local, (ip, port)) {
+            Ok(route) => route,
             Err(e) => return SocketOpResult::Err(e),
         };
-        // A broadcast route without SO_BROADCAST → EACCES
-        // (`net/ipv4/datagram.c:59-62`).
-        if narf_net::iface::is_broadcast_in(ns, ip.to_be_bytes()) && !broadcast {
-            return SocketOpResult::Err(SockError::Access);
-        }
         let mut st = self.state.lock();
         if let SocketState::InetDgram {
             local_addr, peer, ..
@@ -893,6 +746,65 @@ impl SocketFile {
             core::sync::atomic::Ordering::Relaxed,
         );
         SocketOpResult::Ok(0)
+    }
+
+    /// `ip_route_output_key_hash_rcu`: what a host sends is from an address of
+    /// its own, `source`, or leaves that to the route with INADDR_ANY. For a
+    /// socket with IP_TRANSPARENT any host's will do (FLOWI_FLAG_ANYSRC).
+    fn check_source(&self, source: u32) -> Result<(), SockError> {
+        if super::sockopt::is_multicast_v4(source) || source == u32::MAX {
+            return Err(SockError::InvalidArg);
+        }
+        if source == INADDR_ANY
+            || narf_net::iface::is_local_addr_in(self.net_ns_id(), source.to_be_bytes())
+            || self.options.lock().ext.ip_transparent
+        {
+            return Ok(());
+        }
+        Err(SockError::NetUnreach)
+    }
+
+    /// The route of `__ip4_datagram_connect` (`net/ipv4/datagram.c:19`) from
+    /// `local`, which the socket is bound to, to `peer`: the addresses that the
+    /// connection is from and to.
+    pub(super) fn ip4_datagram_route(
+        &self,
+        local: (u32, u16),
+        peer: (u32, u16),
+    ) -> Result<(u32, u32), SockError> {
+        let ns = self.net_ns_id();
+        let local = (source_of(ns, local.0), local.1);
+        self.check_source(local.0)?;
+        let ip = this_host_if_any(local.0, peer.0);
+        let (dev, mc_addr, broadcast, sent) = {
+            let o = self.options.lock();
+            let sent = self.udp_flow(&o, local.0, local.1, peer.1);
+            // To a group: IP_MULTICAST_IF, unless the socket has a device or an
+            // address already.
+            if super::sockopt::is_multicast_v4(ip) {
+                let dev = match o.bindtodevice_index {
+                    0 => o.ext.ip_mc_index,
+                    bound => bound,
+                };
+                (dev, o.ext.ip_mc_addr, o.broadcast, sent)
+            } else {
+                (unicast_oif(&o), INADDR_ANY, o.broadcast, sent)
+            }
+        };
+        // `if (!saddr) saddr = inet->mc_addr;`
+        let mc_addr = if local.0 == INADDR_ANY {
+            mc_addr
+        } else {
+            INADDR_ANY
+        };
+        self.check_source(mc_addr)?;
+        let src = select_source(ns, ip, dev, &sent)?;
+        // A broadcast route without SO_BROADCAST → EACCES
+        // (`net/ipv4/datagram.c:59-62`).
+        if narf_net::iface::is_broadcast_in(ns, ip.to_be_bytes()) && !broadcast {
+            return Err(SockError::Access);
+        }
+        Ok((if mc_addr != INADDR_ANY { mc_addr } else { src }, ip))
     }
 
     /// `__udp_disconnect` (`net/ipv4/udp.c:1938`): forget the peer and the
@@ -957,14 +869,12 @@ impl SocketFile {
         }) {
             return result;
         }
-        let ns = self.net_ns_id();
-        // This send's IP_PKTINFO (`ip_cmsg_send`), taken before any early
-        // return so it never outlives the sendmsg that carried it. A nonzero
+        // This send's control messages (`ip_cmsg_send`), taken before any early
+        // return so they never outlive the sendmsg that carried them. A nonzero
         // `ipi_ifindex` is the output device (`ipc->oif`, which otherwise
         // starts as `sk_bound_dev_if`); `ipi_spec_dst` the source.
-        let pktinfo = self.take_send_pktinfo().filter(|pi| !pi.v6);
-        let cmsg_oif = pktinfo.map_or(0, |pi| pi.ifindex);
-        let src_override = pktinfo.and_then(|pi| pi.src_v4());
+        let cmsg = self.take_send_ip_cmsg();
+        let pktinfo = cmsg.pktinfo.filter(|pi| !pi.v6);
         // `inet_send_prepare` autobinds first; failure → EAGAIN
         // (`net/ipv4/af_inet.c:838-840`).
         {
@@ -974,21 +884,16 @@ impl SocketFile {
                 return SocketOpResult::Err(e);
             }
         }
-        // `len > 0xFFFF` → EMSGSIZE (`net/ipv4/udp.c:1081`).
-        if buf.len() > 0xFFFF {
-            return SocketOpResult::Err(SockError::MsgSize);
+        if let Err(e) = sendmsg_check(buf, flags) {
+            return SocketOpResult::Err(e);
         }
-        // MSG_OOB → EOPNOTSUPP (`net/ipv4/udp.c:1088`).
-        if flags & MSG_OOB != 0 {
-            return SocketOpResult::Err(SockError::NotSupported);
-        }
-        let (local_addr, local_port, connected) = match &*self.state.lock() {
+        let (local, connected) = match &*self.state.lock() {
             SocketState::InetDgram {
                 local_addr,
                 local_port,
                 peer,
                 ..
-            } => (*local_addr, *local_port, *peer),
+            } => ((*local_addr, *local_port), *peer),
             _ => return SocketOpResult::Err(SockError::InvalidArg),
         };
         let dest = match addr {
@@ -1015,6 +920,38 @@ impl SocketFile {
                 None => return SocketOpResult::Err(SockError::DestAddrReq),
             },
         };
+        self.udp_sendmsg4(
+            buf,
+            Inet4Send {
+                local,
+                dest,
+                connected,
+                oif: pktinfo.map_or(0, |pi| pi.ifindex),
+                source: pktinfo.and_then(|pi| pi.src_v4()),
+                header: cmsg.header,
+            },
+        )
+    }
+
+    /// The rest of `udp_sendmsg`, once it has the addresses: for an AF_INET
+    /// socket, and for an AF_INET6 one that sends to an IPv4 address.
+    pub(super) fn udp_sendmsg4(self: &Arc<Self>, buf: &[u8], send: Inet4Send) -> SocketOpResult {
+        let ns = self.net_ns_id();
+        let Inet4Send {
+            local: (bound_addr, local_port),
+            connected,
+            oif: cmsg_oif,
+            source: src_override,
+            header,
+            ..
+        } = send;
+        let header = match header {
+            Ok(header) => header,
+            Err(e) => return SocketOpResult::Err(e),
+        };
+        let local_addr = source_of(ns, bound_addr);
+        let source = src_override.unwrap_or(local_addr);
+        let dest = (this_host_if_any(source, send.dest.0), send.dest.1);
         // `ipc.gso_size = up->gso_size`, overridden by a `UDP_SEGMENT` cmsg;
         // a malformed SOL_UDP cmsg is EINVAL (`udp_cmsg_send`).
         let gso_size = match self.udp_send_gso_size() {
@@ -1027,27 +964,20 @@ impl SocketFile {
             Ok(e) => e,
             Err(e) => return SocketOpResult::Err(e),
         };
+        if let Err(e) = self.check_source(source) {
+            return SocketOpResult::Err(e);
+        }
         if cmsg_oif != 0 && !super::sockopt::ifindex_exists(ns, cmsg_oif) {
             // `ip_route_output_key_hash_rcu`: the flow's oif names no device.
             return SocketOpResult::Err(SockError::NoDevice);
         }
         if super::sockopt::is_multicast_v4(dest.0) {
-            return self.inet_dgram_send_mcast(
-                buf,
-                local_addr,
-                local_port,
-                dest,
-                connected,
-                gso_size,
-                cmsg_oif,
-                src_override,
-                edt_ns,
-            );
+            let local = (local_addr, local_port);
+            return self.inet_dgram_send_mcast(buf, Inet4Send { local, ..send }, gso_size, edt_ns);
         }
-        let sent = {
-            let source = src_override.unwrap_or(local_addr);
-            self.udp_flow(&self.options.lock(), source, local_port, dest.1)
-        };
+        let mut sent = self.udp_flow(&self.options.lock(), source, local_port, dest.1);
+        // `get_rttos(&ipc, inet)`.
+        sent.by.tos = header.tos.unwrap_or(sent.by.tos);
         let (dev, broadcast, ip_ttl, ip_tos, ip_pmtudisc, no_check, priority, dontroute) = {
             let o = self.options.lock();
             (
@@ -1057,17 +987,15 @@ impl SocketFile {
                     unicast_oif(&o)
                 },
                 o.broadcast,
-                o.ip_ttl,
-                o.ip_tos,
+                header.ttl.map_or(o.ip_ttl, u32::from),
+                header.tos.map_or(o.ip_tos, u32::from),
                 o.ext.ip_pmtudisc,
                 o.ext.no_check,
                 o.ext.priority,
                 o.ext.dontroute,
             )
         };
-        // `ipc.sockc.priority`: this send's `SO_PRIORITY` cmsg, else
-        // `sk_priority` (`ipcm_init_sk`, `__sock_cmsg_send`).
-        let priority = self.take_send_priority().unwrap_or(priority);
+        let priority = self.send_priority4(header, priority);
         // Route lookup: no route → ENETUNREACH (`net/ipv4/udp.c:1238-1244`);
         // a broadcast route without SO_BROADCAST → EACCES
         // (`net/ipv4/udp.c:1247-1250`).
@@ -1144,6 +1072,13 @@ impl SocketFile {
         let sockc = self.send_sockc();
         let tstamp = narf_net::sock_tstamp::TxReq::ip_append(&self.tstamp, &sockc);
 
+        // The datagram as this host gets it from itself.
+        let looped = Arrival {
+            ns,
+            from: (from, local_port),
+            to: dest,
+            dev: 0,
+        };
         // A local destination is looped back in-process; everything else
         // leaves on the wire.
         let dest_local = dest.0.to_be_bytes()[0] == 127
@@ -1179,30 +1114,14 @@ impl SocketFile {
                 Ok(received) => received,
                 Err(e) => return SocketOpResult::Err(e),
             };
-            let targets = if received {
-                let bound = INET_DGRAM_BOUND.lock();
-                bound
-                    .as_ref()
-                    .map(|m| broadcast_targets(m, ns, from, local_port, dest.0, dest.1))
-                    .unwrap_or_default()
-            } else {
-                Default::default()
-            };
-            for t in targets {
-                enqueue_local(
-                    &t,
-                    DgramPacket {
-                        peer_unix: None,
-                        sender_cred: None,
-                        peer_addr: from,
-                        peer_port: local_port,
-                        payload: buf.to_vec(),
-                        fds: Default::default(),
-                        _wmem: None,
-                        inet4_rx: Some(rx),
-                    },
-                    gso,
-                );
+            if received {
+                let copy = Arrival {
+                    dev: rx.ifindex,
+                    ..looped
+                };
+                for t in copies4(&copy) {
+                    enqueue_local(&t, copy.from, rx, buf, gso);
+                }
             }
         }
         if !dest_local || dest_is_broadcast {
@@ -1300,13 +1219,7 @@ impl SocketFile {
         if !received {
             return SocketOpResult::Ok(buf.len() as u64);
         }
-        let dest_sock = {
-            let bound = INET_DGRAM_BOUND.lock();
-            bound
-                .as_ref()
-                .and_then(|m| lookup(m, ns, from, local_port, dest.0, dest.1, 0))
-        };
-        match dest_sock {
+        match lookup4(&looped) {
             Some(d) => {
                 // Local delivery goes through lo: `ipv4_pktinfo_prepare`
                 // reports the output route's `rt_iif`, which is the local
@@ -1323,20 +1236,7 @@ impl SocketFile {
                     hwtstamp_ns: None,
                     pkt_len: 0,
                 };
-                enqueue_local(
-                    &d,
-                    DgramPacket {
-                        peer_unix: None,
-                        sender_cred: None,
-                        peer_addr: from,
-                        peer_port: local_port,
-                        payload: buf.to_vec(),
-                        fds: Default::default(),
-                        _wmem: None,
-                        inet4_rx: Some(rx),
-                    },
-                    gso,
-                );
+                enqueue_local(&d, looped.from, rx, buf, gso);
             }
             None => {
                 // Nobody owns the port: the loopback answers with ICMP
@@ -1364,6 +1264,14 @@ impl SocketFile {
             super::tstamp::loopback_xmit_tstamps(&req, &frame);
         }
         SocketOpResult::Ok(buf.len() as u64)
+    }
+
+    /// `ipc.sockc.priority` of a send with the control messages `header`: that of
+    /// its SO_PRIORITY, else that of its IP_TOS, else `sk_priority`, which is
+    /// `own` (`ipcm_init_sk`, `__sock_cmsg_send`, `ip_cmsg_send`).
+    fn send_priority4(&self, header: super::SendIpHeader, own: u32) -> u32 {
+        let by_tos = header.tos.map(narf_net::txq::rt_tos2priority);
+        self.take_send_priority().or(by_tos).unwrap_or(own)
     }
 
     /// The datagrams of this socket, whose options are `options`, from `src` and
@@ -1436,25 +1344,28 @@ impl SocketFile {
     /// out lo comes back in through lo whatever the flag says (the lo route
     /// outputs through plain `ip_output`).
     ///
-    /// `cmsg_oif` and `src_override` are the send's IP_PKTINFO
+    /// `send.oif` and `send.source` are the send's IP_PKTINFO
     /// `ipi_ifindex` and `ipi_spec_dst`: `udp_sendmsg` takes `mc_index` only
     /// when `ipc.oif` is 0, and `mc_addr` only when no source was given.
     /// avahi names every mDNS packet's interface this way and never sets
     /// IP_MULTICAST_IF.
-    #[allow(clippy::too_many_arguments)]
     fn inet_dgram_send_mcast(
         self: &Arc<Self>,
         buf: &[u8],
-        local_addr: u32,
-        local_port: u16,
-        dest: (u32, u16),
-        connected: Option<(u32, u16)>,
+        send: Inet4Send,
         gso_size: u16,
-        cmsg_oif: u32,
-        src_override: Option<u32>,
         edt_ns: u64,
     ) -> SocketOpResult {
         let ns = self.net_ns_id();
+        let Inet4Send {
+            local: (local_addr, local_port),
+            dest,
+            connected,
+            oif: cmsg_oif,
+            source: src_override,
+            header,
+        } = send;
+        let header = header.unwrap_or_default();
         let (egress, mc_loop, mc_ttl, ip_tos, ip_pmtudisc, no_check, priority) = {
             let o = self.options.lock();
             (
@@ -1464,16 +1375,14 @@ impl SocketFile {
                     super::sockopt::mc_egress_v4(ns, &o, dest.0)
                 },
                 o.ext.ip_mc_loop,
-                o.ip_multicast_ttl,
-                o.ip_tos,
+                header.ttl.map_or(o.ip_multicast_ttl, u32::from),
+                header.tos.map_or(o.ip_tos, u32::from),
                 o.ext.ip_pmtudisc,
                 o.ext.no_check,
                 o.ext.priority,
             )
         };
-        // `ipc.sockc.priority`: this send's `SO_PRIORITY` cmsg, else
-        // `sk_priority` (`ipcm_init_sk`, `__sock_cmsg_send`).
-        let priority = self.take_send_priority().unwrap_or(priority);
+        let priority = self.send_priority4(header, priority);
         let Some(egress) = egress else {
             return SocketOpResult::Err(SockError::NetUnreach);
         };
@@ -1531,30 +1440,16 @@ impl SocketFile {
                 Ok(received) => received,
                 Err(e) => return SocketOpResult::Err(e),
             };
-            let targets = if received && joined && (via_lo || mc_loop) {
-                let bound = INET_DGRAM_BOUND.lock();
-                bound
-                    .as_ref()
-                    .map(|m| mcast_targets(m, ns, from, local_port, dest.0, dest.1, egress))
-                    .unwrap_or_default()
-            } else {
-                Default::default()
-            };
-            for t in targets {
-                enqueue_local(
-                    &t,
-                    DgramPacket {
-                        peer_unix: None,
-                        sender_cred: None,
-                        peer_addr: from,
-                        peer_port: local_port,
-                        payload: buf.to_vec(),
-                        fds: Default::default(),
-                        _wmem: None,
-                        inet4_rx: Some(rx),
-                    },
-                    gso,
-                );
+            if received && joined && (via_lo || mc_loop) {
+                let looped = Arrival {
+                    ns,
+                    from: (from, local_port),
+                    to: dest,
+                    dev: egress,
+                };
+                for t in copies4(&looped) {
+                    enqueue_local(&t, looped.from, rx, buf, gso);
+                }
             }
         }
         // "Multicasts with ttl 0 must not go beyond the host" (ip_mc_output).
@@ -1701,11 +1596,7 @@ impl SocketFile {
         narf_net::readiness::notify(0);
         // An unconnected UDP socket is `TCP_CLOSE`: the bits are still set
         // but the call reports ENOTCONN (`net/ipv4/af_inet.c:917-923`).
-        let connected = matches!(
-            &*self.state.lock(),
-            SocketState::InetDgram { peer: Some(_), .. }
-        );
-        if connected {
+        if self.udp_connected() {
             SocketOpResult::Ok(0)
         } else {
             SocketOpResult::Err(SockError::NotConnected)

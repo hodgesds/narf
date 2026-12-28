@@ -5171,10 +5171,31 @@ reads the option, and looks whether the socket is bound, with
 `INET6_DGRAM_BOUND` locked, and stores the port before it unlocks. The option is
 checked and stored with that lock and `state` held, so neither comes in the
 middle of the other. A connect autobinds first, and then checks the option
-against a mapped peer. With V6ONLY disabled, IPv4-mapped destinations use the canonical IPv4
-UDP route/ARP/checksum path and IPv4 receive fallback reports the peer as
-`::ffff:a.b.c.d`; V6ONLY rejects a mapped bind with `EINVAL` and mapped
-connect/send with `ENETUNREACH`.
+against a mapped peer. V6ONLY rejects a mapped bind with `EINVAL`, mapped
+connect/send with `ENETUNREACH`, and a connect to an AF_INET address with
+`EAFNOSUPPORT`.
+
+Without V6ONLY an AF_INET6 datagram socket carries IPv4 as an AF_INET one does.
+It receives IPv4 datagrams, from this host and from others, on `::` and on a
+v4-mapped address, and reports the peer as `::ffff:a.b.c.d`. `connect`, `sendto`
+and `sendmsg` to a v4-mapped address or with an AF_INET `sockaddr` go the way of
+an AF_INET socket (`udp_sendmsg4`, `ip4_datagram_route`): its routes, options
+(`IP_TOS`, `IP_TTL`, `IP_MULTICAST_*`), control messages (`IP_PKTINFO`,
+`IP_TTL`, `IP_TOS`), errors and in-host delivery. `IPV6_PKTINFO` names the
+source then only as a v4-mapped address (`EINVAL`, `ip_cmsg_send`). What a
+socket sends over IPv4 is from an address of this host, whether the socket is
+bound to it or `IP_PKTINFO` names it (`ENETUNREACH`,
+`ip_route_output_key_hash_rcu`), unless it has `IP_TRANSPARENT`; over IPv6
+`IPV6_PKTINFO` names one of this host's (`EINVAL`, `ip6_datagram_send_ctl`),
+unless it may bind any. An AF_UNSPEC address counts as none, and `::` is this
+host, 127.0.0.1 for a socket bound to a v4-mapped address, which reaches no IPv6
+one (`EAFNOSUPPORT`). `socket/udp_demux.rs` decides for both families who gets a
+datagram: the socket on its address before one on any, and of those a connected
+one, one bound to the interface and then an AF_INET one first (`compute_score`);
+a `SO_REUSEPORT` group, the sockets of one uid, shares the flows. A datagram to
+an IPv4 group or broadcast address goes to every matching socket of both
+families (`__udp4_lib_mcast_deliver`), and an ICMP error to the one that would
+get the answer.
 IPv4 and IPv6 UDP bindings share one atomic port reservation space
 (`socket/inet_port.rs`). This mirrors Linux's `udp_v4_get_port` and
 `udp_v6_get_port` convergence on `udp_lib_get_port` and its primary

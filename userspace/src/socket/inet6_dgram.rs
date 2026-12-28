@@ -8,6 +8,8 @@
 //! does not encode IPv4-mapped addresses as IPv4 entries: `IPV6_V6ONLY` and
 //! dual-stack wildcard arbitration are policy layered over this table.
 
+use super::inet_dgram::{sin_of, Inet4Send};
+use super::udp_demux::{copies6, lookup6, Arrival, BindView, DgramMap};
 use super::*;
 use narf_net::ipv6::route::{Flow6, NextHop};
 use narf_net::netlink_diag::UserUdpPlace;
@@ -46,87 +48,87 @@ fn is_elsewhere(ns: u64, ip: &[u8; 16], dev: u32) -> bool {
     }
 }
 
-type Inet6DgramMap = BTreeMap<(u64, u16), Vec<Arc<SocketFile>>>;
-pub(super) static INET6_DGRAM_BOUND: IrqSafeSpinLock<Option<Inet6DgramMap>> =
-    IrqSafeSpinLock::new(None);
+/// `np->saddr` of a socket that is bound to `addr`: `::` for a group, where it
+/// receives but which it cannot send from (`__inet6_bind`).
+fn source_of(addr: &[u8; 16]) -> [u8; 16] {
+    if super::sockopt::is_multicast_v6(addr) {
+        UNSPEC
+    } else {
+        *addr
+    }
+}
+
+pub(super) static INET6_DGRAM_BOUND: IrqSafeSpinLock<Option<DgramMap>> = IrqSafeSpinLock::new(None);
 
 type Inet6Peer = ([u8; 16], u16, u32);
 
-fn state_view(sock: &SocketFile) -> Option<([u8; 16], u32, Option<Inet6Peer>)> {
-    match &*sock.state.lock() {
+/// What `sock` is bound to, for IPv6 datagrams. Call with [`INET6_DGRAM_BOUND`]
+/// held.
+pub(super) fn view_of(sock: &SocketFile) -> Option<BindView<[u8; 16]>> {
+    let (addr, peer) = match &*sock.state.lock() {
         SocketState::Inet6Dgram {
-            local_addr,
-            local_scope_id,
-            peer,
-            ..
-        } => Some((*local_addr, *local_scope_id, *peer)),
-        _ => None,
-    }
-}
-
-fn lookup(
-    map: &Inet6DgramMap,
-    ns: u64,
-    src: [u8; 16],
-    sport: u16,
-    dst: [u8; 16],
-    dport: u16,
-    dif: u32,
-) -> Option<Arc<SocketFile>> {
-    let socks = map.get(&(ns, dport))?;
-    for wanted in [dst, UNSPEC] {
-        if let Some(found) = socks.iter().find(|sock| {
-            let (bound_dev, v6only) = {
-                let options = sock.options.lock();
-                (options.bindtodevice_index, options.ipv6_v6only)
-            };
-            (bound_dev == 0 || dif == 0 || bound_dev == dif)
-                && !(mapped_v4(&dst).is_some() && v6only)
-                && state_view(sock).is_some_and(|(local, scope, peer)| {
-                    local == wanted
-                        && (scope == 0 || dif == 0 || scope == dif)
-                        && peer.is_none_or(|p| {
-                            p.0 == src && p.1 == sport && (p.2 == 0 || dif == 0 || p.2 == dif)
-                        })
-                })
-        }) {
-            return Some(found.clone());
-        }
-        if wanted == UNSPEC {
-            break;
-        }
-    }
-    None
-}
-
-/// Every socket on `port` that takes a copy of a multicast from
-/// `src:sport` to `group` on device `dif` — `__udp_v6_is_mcast_sock` +
-/// `inet6_mc_check`.
-fn mcast_targets(
-    map: &Inet6DgramMap,
-    ns: u64,
-    src: [u8; 16],
-    sport: u16,
-    group: [u8; 16],
-    port: u16,
-    dif: u32,
-) -> Vec<Arc<SocketFile>> {
-    let Some(socks) = map.get(&(ns, port)) else {
-        return Vec::new();
+            local_addr, peer, ..
+        } => (*local_addr, peer.map(|(addr, port, _)| (addr, port))),
+        _ => return None,
     };
-    socks
-        .iter()
-        .filter(|sock| {
-            let bound_dev = sock.options.lock().bindtodevice_index;
-            (bound_dev == 0 || bound_dev == dif)
-                && state_view(sock).is_some_and(|(local, _, peer)| {
-                    (local == UNSPEC || local == group)
-                        && peer.is_none_or(|p| p.0 == src && p.1 == sport)
-                })
-                && super::sockopt::inet6_mc_check(sock, &group)
-        })
-        .cloned()
-        .collect()
+    let (dev, group) = {
+        let o = sock.options.lock();
+        let group = (sock.sk_uid, o.ipv6_v6only);
+        (o.bindtodevice_index, o.reuseport.then_some(group))
+    };
+    Some(BindView {
+        addr,
+        peer,
+        dev,
+        group,
+        inet: false,
+    })
+}
+
+/// [`view_of`] for IPv4 datagrams: what `sock` is bound to if it takes any,
+/// being on `::` without IPV6_V6ONLY or on a v4-mapped address.
+pub(super) fn view4_of(sock: &SocketFile) -> Option<BindView<u32>> {
+    let view = view_of(sock)?;
+    let v4 = |addr: [u8; 16]| mapped_v4(&addr).map(u32::from_be_bytes);
+    let addr = if view.addr == UNSPEC {
+        (!sock.options.lock().ipv6_v6only).then_some(0)?
+    } else {
+        v4(view.addr)?
+    };
+    let peer = match view.peer {
+        Some((peer, port)) => Some((v4(peer)?, port)),
+        None => None,
+    };
+    Some(BindView {
+        addr,
+        peer,
+        dev: view.dev,
+        group: view.group,
+        inet: false,
+    })
+}
+
+/// The IPv4 datagram `payload` from `peer`, which arrived as `rx` says, as an
+/// AF_INET6 socket gets it: with v4-mapped addresses.
+pub(super) fn packet_of_inet(
+    peer: (u32, u16),
+    rx: &super::Inet4RxInfo,
+    payload: Vec<u8>,
+) -> DgramPacket6 {
+    DgramPacket6 {
+        peer_addr: v4_mapped(peer.0),
+        peer_port: peer.1,
+        scope_id: 0,
+        ifindex: rx.ifindex,
+        destination: v4_mapped(rx.dst),
+        hop_limit: i32::from(rx.ttl),
+        traffic_class: rx.tos,
+        payload,
+        gso_size: rx.gso_size,
+        tstamp_ns: rx.tstamp_ns,
+        hwtstamp_ns: rx.hwtstamp_ns,
+        pkt_len: rx.pkt_len,
+    }
 }
 
 /// Queue `pkt` on `target` unless its receive buffer is full or there is no
@@ -421,7 +423,7 @@ impl SocketFile {
 
     /// Autobind a socket without a port to an ephemeral one, at the address
     /// that it has (`inet_autobind`).
-    fn inet6_dgram_autobind(self: &Arc<Self>, map: &mut Inet6DgramMap) -> Result<(), SockError> {
+    fn inet6_dgram_autobind(self: &Arc<Self>, map: &mut DgramMap) -> Result<(), SockError> {
         let (addr, scope_id) = match &*self.state.lock() {
             SocketState::Inet6Dgram { local_port, .. } if *local_port != 0 => return Ok(()),
             SocketState::Inet6Dgram {
@@ -550,6 +552,15 @@ impl SocketFile {
                 return SocketOpResult::Err(e);
             }
         }
+        if addr.family == AF_INET {
+            if self.options.lock().ipv6_v6only {
+                return SocketOpResult::Err(SockError::AfNoSupport);
+            }
+            if addr.body.len() < SOCKADDR_IN_BODY_LEN {
+                return SocketOpResult::Err(SockError::InvalidArg);
+            }
+            return self.inet6_dgram_connect4(sin_of(addr));
+        }
         let mut peer = match inet6_sockaddr_scoped(addr) {
             Ok(v) => v,
             Err(e) => return SocketOpResult::Err(e),
@@ -569,19 +580,14 @@ impl SocketFile {
             let options = self.options.lock();
             (options.ipv6_v6only, options.bindtodevice_index)
         };
-        if mapped_v4(&peer.0).is_some() && v6only {
-            return SocketOpResult::Err(SockError::NetUnreach);
+        if let Some(v4) = mapped_v4(&peer.0) {
+            if v6only {
+                return SocketOpResult::Err(SockError::NetUnreach);
+            }
+            return self.inet6_dgram_connect4((u32::from_be_bytes(v4), peer.1));
         }
         let ns = self.net_ns_id();
-        let (src_addr, src_scope, new_bound_dev) = if let Some(v4) = mapped_v4(&peer.0) {
-            let sent = self.udp_flow(&self.options.lock(), 0, 0, peer.1);
-            let daddr = u32::from_be_bytes(v4);
-            let src_v4 = match inet_dgram::select_source(ns, daddr, bound_dev, &sent) {
-                Ok(s) => s,
-                Err(e) => return SocketOpResult::Err(e),
-            };
-            (v4_mapped(src_v4), 0, None)
-        } else {
+        let (src_addr, src_scope, new_bound_dev) = {
             let needs_scope = narf_net::ipv6::addrs::scope_of(&peer.0)
                 == narf_net::ipv6::addrs::AddrScope::LinkLocal
                 || super::sockopt::is_multicast_v6(&peer.0);
@@ -593,20 +599,30 @@ impl SocketFile {
             } else {
                 None
             };
-            let (src, sport) = match &*self.state.lock() {
+            let (src, sport, ipv4) = match &*self.state.lock() {
                 SocketState::Inet6Dgram {
                     local_addr,
                     local_port,
                     addr_locked,
                     ..
-                } => (if *addr_locked { *local_addr } else { UNSPEC }, *local_port),
-                _ => (UNSPEC, 0),
+                } => {
+                    // Not one that connect took from the route.
+                    let bound = if *addr_locked { local_addr } else { &UNSPEC };
+                    let ipv4 = mapped_v4(local_addr).is_some();
+                    (source_of(bound), *local_port, ipv4)
+                }
+                _ => (UNSPEC, 0, false),
             };
             let sent = self.udp_flow6(&self.options.lock(), src, sport, peer.1);
             let (s, s_scope) = match select_source_v6(ns, peer.0, peer.2, bound_dev, &sent) {
                 Ok(v) => v,
                 Err(e) => return SocketOpResult::Err(e),
             };
+            // `ip6_dst_lookup_tail`: an IPv4 source reaches no IPv6 address,
+            // also when an earlier connect gave it.
+            if ipv4 {
+                return SocketOpResult::Err(SockError::AfNoSupport);
+            }
             (s, s_scope, new_dev)
         };
         if let Some(dev) = new_bound_dev {
@@ -641,15 +657,142 @@ impl SocketFile {
             }
             *slot = Some(peer);
         }
-        // `__ip6_datagram_connect` hands a v4-mapped peer to
-        // `__ip4_datagram_connect`, which seeds `inet_id` randomly.
-        if mapped_v4(&peer.0).is_some() {
-            self.inet_id.store(
-                narf_net::ip_output::get_random_u16(),
-                core::sync::atomic::Ordering::Relaxed,
-            );
-        }
         SocketOpResult::Ok(0)
+    }
+
+    /// Connect to the IPv4 address of `peer` (`__ip6_datagram_connect`,
+    /// `ipv4_connected`): it is v4-mapped in this socket, and so is the source
+    /// that the route gives a socket on any address.
+    fn inet6_dgram_connect4(&self, peer: (u32, u16)) -> SocketOpResult {
+        let local = match self.udp6_name4() {
+            Some((local, _)) => local,
+            None => return SocketOpResult::Err(SockError::InvalidArg),
+        };
+        let (src, dst) = match self.ip4_datagram_route(local, peer) {
+            Ok(route) => route,
+            Err(e) => return SocketOpResult::Err(e),
+        };
+        if let SocketState::Inet6Dgram {
+            local_addr,
+            local_scope_id,
+            peer: slot,
+            ..
+        } = &mut *self.state.lock()
+        {
+            if *local_addr == UNSPEC || *local_addr == v4_mapped(0) {
+                *local_addr = v4_mapped(src);
+                *local_scope_id = 0;
+                let bind_addr = inet_port::BindAddr::V6 {
+                    addr: *local_addr,
+                    v6only: false,
+                };
+                inet_port::set_address(self, bind_addr);
+            }
+            *slot = Some((v4_mapped(dst), peer.1, 0));
+        }
+        // `__ip4_datagram_connect` seeds `inet_id` randomly.
+        self.inet_id.store(
+            narf_net::ip_output::get_random_u16(),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        SocketOpResult::Ok(0)
+    }
+
+    /// What IPv4 has for the names of this socket: the address and port that it
+    /// is bound to (`inet_rcv_saddr`, `inet_sport`), and the peer (`inet_daddr`,
+    /// `inet_dport`).
+    fn udp6_name4(&self) -> Option<((u32, u16), Option<(u32, u16)>)> {
+        /// `LOOPBACK4_IPV6`: `inet_daddr` of a socket with an IPv6 peer.
+        const IPV6_PEER: u32 = 0x7f00_0006;
+        let v4 = |addr: &[u8; 16]| mapped_v4(addr).map(u32::from_be_bytes);
+        match &*self.state.lock() {
+            SocketState::Inet6Dgram {
+                local_addr,
+                local_port,
+                peer,
+                ..
+            } => {
+                let local = v4(local_addr).unwrap_or(0);
+                let peer = peer.map(|(addr, port, _)| (v4(&addr).unwrap_or(IPV6_PEER), port));
+                Some(((local, *local_port), peer))
+            }
+            _ => None,
+        }
+    }
+
+    /// `do_udp_sendmsg` of `udpv6_sendmsg`: send to an IPv4 address, as an
+    /// AF_INET socket does. The source that `cmsg` names may be v4-mapped
+    /// (IPV6_PKTINFO) or an IPv4 one (IP_PKTINFO), see `ip_cmsg_send`.
+    fn udp6_sendmsg4(
+        self: &Arc<Self>,
+        buf: &[u8],
+        flags: u32,
+        dest: (u32, u16),
+        cmsg: super::SendIpCmsg,
+    ) -> SocketOpResult {
+        if self.options.lock().ipv6_v6only {
+            return SocketOpResult::Err(SockError::NetUnreach);
+        }
+        if let Err(e) = inet_dgram::sendmsg_check(buf, flags) {
+            return SocketOpResult::Err(e);
+        }
+        if dest.1 == 0 {
+            return SocketOpResult::Err(SockError::InvalidArg);
+        }
+        let source = match cmsg.pktinfo {
+            Some(pi) if pi.v6 => match mapped_v4(&pi.addr) {
+                Some(ip) => Some(u32::from_be_bytes(ip)).filter(|ip| *ip != 0),
+                None => return SocketOpResult::Err(SockError::InvalidArg),
+            },
+            Some(pi) => pi.src_v4(),
+            None => None,
+        };
+        let Some((local, connected)) = self.udp6_name4() else {
+            return SocketOpResult::Err(SockError::InvalidArg);
+        };
+        self.udp_sendmsg4(
+            buf,
+            Inet4Send {
+                local,
+                dest,
+                connected,
+                oif: cmsg.pktinfo.map_or(0, |pi| pi.ifindex),
+                source,
+                header: cmsg.header,
+            },
+        )
+    }
+
+    /// The checks of `ip6_datagram_send_ctl` for the IPV6_PKTINFO of a datagram
+    /// that would leave by device `oif`, 0 for none so far. Another device is
+    /// EINVAL, one that does not exist ENODEV, and a source has to be an address
+    /// of this host, on that device if it is a link-local one, unless the socket
+    /// may bind any (`ipv6_can_nonlocal_bind`).
+    fn check_pktinfo6(&self, pktinfo: &super::SendPktInfo, oif: u32) -> Result<(), SockError> {
+        let ns = self.net_ns_id();
+        let dev = match pktinfo.ifindex {
+            0 => oif,
+            named if oif != 0 && oif != named => return Err(SockError::InvalidArg),
+            named if !super::sockopt::ifindex_exists(ns, named) => {
+                return Err(SockError::NoDevice);
+            }
+            named => named,
+        };
+        let Some(source) = pktinfo.src_v6() else {
+            return Ok(());
+        };
+        let nowhere = dev == 0 && inet6_is_link_local(&source);
+        let any = {
+            let o = self.options.lock();
+            o.ip_freebind || o.ext.ip_transparent
+        };
+        let on_host = source == LOOPBACK || narf_net::ipv6::addrs::is_local_in(ns, &source);
+        let ours = on_host && !is_elsewhere(ns, &source, dev);
+        if (ours || any) && !nowhere {
+            Ok(())
+        } else {
+            Err(SockError::InvalidArg)
+        }
     }
 
     fn inet6_dgram_disconnect(self: &Arc<Self>) {
@@ -719,25 +862,16 @@ impl SocketFile {
         }) {
             return result;
         }
-        // This send's IPV6_PKTINFO (`ip6_datagram_send_ctl`), taken before
-        // any early return so it never outlives the sendmsg that carried it:
-        // a nonzero `ipi6_ifindex` is the flow's output device and
-        // `ipi6_addr` its source.
-        let pktinfo = self.take_send_pktinfo().filter(|pi| pi.v6);
-        let cmsg_oif = pktinfo.map_or(0, |pi| pi.ifindex);
-        let src_override = pktinfo.and_then(|pi| pi.src_v6());
+        // This send's packet information, taken before any early return so it
+        // never outlives the sendmsg that carried it.
+        let cmsg = self.take_send_ip_cmsg();
+        let pktinfo = cmsg.pktinfo;
         {
             let mut guard = INET6_DGRAM_BOUND.lock();
             let map = guard.get_or_insert_with(BTreeMap::new);
             if let Err(e) = self.inet6_dgram_autobind(map) {
                 return SocketOpResult::Err(e);
             }
-        }
-        if buf.len() > 65_527 {
-            return SocketOpResult::Err(SockError::MsgSize);
-        }
-        if flags & MSG_OOB != 0 {
-            return SocketOpResult::Err(SockError::NotSupported);
         }
         let (local, local_port, connected, bound_addr) = match &*self.state.lock() {
             SocketState::Inet6Dgram {
@@ -746,31 +880,74 @@ impl SocketFile {
                 peer,
                 addr_locked,
                 ..
-            } => (
-                *local_addr,
-                *local_port,
-                *peer,
+            } => {
+                let source = source_of(local_addr);
                 // Not one that connect took from the route.
-                if *addr_locked { *local_addr } else { UNSPEC },
-            ),
+                let bound = if *addr_locked { source } else { UNSPEC };
+                (source, *local_port, *peer, bound)
+            }
             _ => return SocketOpResult::Err(SockError::InvalidArg),
         };
-        let route_src = src_override.unwrap_or(bound_addr);
-        let dest = match addr {
+        // `udpv6_sendmsg`: AF_UNSPEC is as no address.
+        let dest = match addr.filter(|a| a.family != AF_UNSPEC) {
+            Some(a) if a.family == AF_INET => {
+                if a.body.len() < SOCKADDR_IN_BODY_LEN {
+                    return SocketOpResult::Err(SockError::InvalidArg);
+                }
+                return self.udp6_sendmsg4(buf, flags, sin_of(a), cmsg);
+            }
             Some(a) => match inet6_sockaddr_scoped(a) {
-                Ok((_, 0, _)) => return SocketOpResult::Err(SockError::InvalidArg),
+                Ok((UNSPEC, port, _)) if mapped_v4(&local).is_some() => {
+                    (v4_mapped(0x7f00_0001), port, 0)
+                }
                 Ok(v) => v,
-                Err(e) => return SocketOpResult::Err(e),
+                // A short address, or one of another family.
+                Err(_) => return SocketOpResult::Err(SockError::InvalidArg),
             },
             None => match connected {
-                Some((_, 0, _)) => return SocketOpResult::Err(SockError::InvalidArg),
                 Some(p) => p,
                 None => return SocketOpResult::Err(SockError::DestAddrReq),
             },
         };
-        // `udp_cmsg_send` (from `udpv6_sendmsg`, or `udp_sendmsg` for a
-        // v4-mapped destination): a `UDP_SEGMENT` cmsg overrides the socket's
-        // GSO size, a malformed SOL_UDP cmsg is EINVAL.
+        if let Some(v4) = mapped_v4(&dest.0) {
+            let dest = (u32::from_be_bytes(v4), dest.1);
+            return self.udp6_sendmsg4(buf, flags, dest, cmsg);
+        }
+        if buf.len() > 65_527 {
+            return SocketOpResult::Err(SockError::MsgSize);
+        }
+        if flags & MSG_OOB != 0 {
+            return SocketOpResult::Err(SockError::NotSupported);
+        }
+        if dest.1 == 0 {
+            return SocketOpResult::Err(SockError::InvalidArg);
+        }
+        // `::` is this host here too.
+        let dest = match dest {
+            (UNSPEC, port, scope_id) => (LOOPBACK, port, scope_id),
+            dest => dest,
+        };
+        // IPV6_PKTINFO (`ip6_datagram_send_ctl`): a nonzero `ipi6_ifindex` is
+        // the flow's output device and `ipi6_addr` its source.
+        let pktinfo = pktinfo.filter(|pi| pi.v6);
+        let cmsg_oif = pktinfo.map_or(0, |pi| pi.ifindex);
+        let src_override = pktinfo.and_then(|pi| pi.src_v6());
+        let route_src = src_override.unwrap_or(bound_addr);
+        if let Some(pi) = &pktinfo {
+            // `ip6_datagram_send_ctl`: the flow's oif so far is the scope id
+            // or the bound device.
+            let bound = self.options.lock().bindtodevice_index;
+            let prior = if dest.2 != 0 { dest.2 } else { bound };
+            if let Err(e) = self.check_pktinfo6(pi, prior) {
+                return SocketOpResult::Err(e);
+            }
+        }
+        // `ip6_dst_lookup_tail`: an IPv4 source reaches no IPv6 address.
+        if mapped_v4(&src_override.unwrap_or(local)).is_some() {
+            return SocketOpResult::Err(SockError::AfNoSupport);
+        }
+        // `udp_cmsg_send`: a `UDP_SEGMENT` cmsg overrides the socket's GSO
+        // size, a malformed SOL_UDP cmsg is EINVAL.
         let gso_size = match self.udp_send_gso_size() {
             Ok(g) => g,
             Err(e) => return SocketOpResult::Err(e),
@@ -786,76 +963,6 @@ impl SocketFile {
         }
         if self.sk_shutdown() & inet_dgram::SEND_SHUTDOWN != 0 {
             return SocketOpResult::Err(SockError::Pipe);
-        }
-        if let Some(v4) = mapped_v4(&dest.0) {
-            let options = self.options.lock().clone();
-            if options.ipv6_v6only {
-                return SocketOpResult::Err(SockError::NetUnreach);
-            }
-            let udp_options = narf_net::udp_sock::UdpOptions {
-                broadcast: options.broadcast,
-                bind_to_device: options.bindtodevice_index,
-                ip_ttl: options.ip_ttl.min(255) as u8,
-                ip_tos: options.ip_tos.min(255) as u8,
-                ip_pmtudisc: options.ext.ip_pmtudisc,
-                // A v4-mapped bind pins the IPv4 source just as AF_INET
-                // does. Wildcard binds still use the route's primary.
-                ip_src_override: mapped_v4(&local).filter(|source| *source != [0; 4]),
-                sndbuf: narf_net::udp_sock::UDP_MAX_PAYLOAD,
-                // `udp_sendmsg` checks `sk_no_check_tx` (SO_NO_CHECK), not
-                // UDP_NO_CHECK6_TX, for a v4-mapped destination.
-                gso_size,
-                no_check_tx: options.ext.no_check,
-                edt_ns,
-                mark: options.ext.mark,
-                uid: self.sk_uid,
-                ..Default::default()
-            };
-            let destination = narf_net::udp_sock::SocketAddrV4::new(v4, dest.1);
-            // Any connected AF_INET6 socket has a nonzero `inet_daddr` (the
-            // mapped peer, or LOOPBACK4_IPV6 for a native one), so
-            // `ip_select_ident_segs` takes `inet_id`.
-            let inet_id = connected.map(|_| &self.inet_id);
-            return match narf_net::udp_sock::udp_send_from(
-                self.net_ns_id(),
-                local_port,
-                destination,
-                buf,
-                &udp_options,
-                inet_id,
-            ) {
-                Ok(n) => SocketOpResult::Ok(n as u64),
-                Err(narf_net::udp_sock::UdpError::MsgTooLong)
-                | Err(narf_net::udp_sock::UdpError::LocalMsgSize { .. }) => {
-                    SocketOpResult::Err(SockError::MsgSize)
-                }
-                Err(narf_net::udp_sock::UdpError::NoBroadcastPermission) => {
-                    SocketOpResult::Err(SockError::Access)
-                }
-                Err(narf_net::udp_sock::UdpError::NetworkUnreachable) => {
-                    SocketOpResult::Ok(buf.len() as u64)
-                }
-                Err(narf_net::udp_sock::UdpError::GsoInvalid) => {
-                    SocketOpResult::Err(SockError::InvalidArg)
-                }
-                Err(narf_net::udp_sock::UdpError::NotPermitted) => {
-                    SocketOpResult::Err(SockError::PermDenied)
-                }
-                Err(_) => SocketOpResult::Err(SockError::NetUnreach),
-            };
-        }
-        if cmsg_oif != 0 {
-            // `ip6_datagram_send_ctl`: the flow's oif so far is the scope id
-            // or the bound device; an `ipi6_ifindex` naming another device is
-            // EINVAL, one naming no device ENODEV.
-            let bound = self.options.lock().bindtodevice_index;
-            let prior = if dest.2 != 0 { dest.2 } else { bound };
-            if prior != 0 && prior != cmsg_oif {
-                return SocketOpResult::Err(SockError::InvalidArg);
-            }
-            if !super::sockopt::ifindex_exists(self.net_ns_id(), cmsg_oif) {
-                return SocketOpResult::Err(SockError::NoDevice);
-            }
         }
         if super::sockopt::is_multicast_v6(&dest.0) {
             return self.inet6_dgram_send_mcast(
@@ -982,20 +1089,12 @@ impl SocketFile {
         if !received {
             return SocketOpResult::Ok(buf.len() as u64);
         }
-        let target = {
-            let guard = INET6_DGRAM_BOUND.lock();
-            guard.as_ref().and_then(|m| {
-                lookup(
-                    m,
-                    self.net_ns_id(),
-                    source,
-                    local_port,
-                    dest.0,
-                    dest.1,
-                    dest.2,
-                )
-            })
-        };
+        let target = lookup6(&Arrival {
+            ns: self.net_ns_id(),
+            from: (source, local_port),
+            to: (dest.0, dest.1),
+            dev: dest.2,
+        });
         if let Some(target) = target {
             enqueue6_local(
                 &target,
@@ -1106,13 +1205,14 @@ impl SocketFile {
                 Err(_) => return SocketOpResult::Err(SockError::PermDenied),
             };
             let targets = if received {
-                let guard = INET6_DGRAM_BOUND.lock();
-                guard
-                    .as_ref()
-                    .map(|m| mcast_targets(m, ns, source, local_port, dest.0, dest.1, egress))
-                    .unwrap_or_default()
+                copies6(&Arrival {
+                    ns,
+                    from: (source, local_port),
+                    to: (dest.0, dest.1),
+                    dev: egress,
+                })
             } else {
-                Default::default()
+                Vec::new()
             };
             for t in targets {
                 enqueue6_local(
@@ -1270,14 +1370,12 @@ pub(super) fn sends(
     peer_port: u16,
     in_ifindex: u32,
 ) -> bool {
-    let found = {
-        let guard = INET6_DGRAM_BOUND.lock();
-        guard.as_ref().and_then(|map| {
-            lookup(
-                map, net_ns_id, peer_ip, peer_port, local_ip, local_port, in_ifindex,
-            )
-        })
-    };
+    let found = lookup6(&Arrival {
+        ns: net_ns_id,
+        from: (peer_ip, peer_port),
+        to: (local_ip, local_port),
+        dev: in_ifindex,
+    });
     found.is_some()
 }
 
@@ -1290,20 +1388,12 @@ pub(super) fn deliver_icmp_error(e: &narf_net::ipv6_stack::Udp6IcmpError) {
     const IPV6_PMTUDISC_DONT: u32 = 0;
     const IPV6_PMTUDISC_INTERFACE: u32 = 4;
     const IPV6_PMTUDISC_OMIT: u32 = 5;
-    let found = {
-        let guard = INET6_DGRAM_BOUND.lock();
-        guard.as_ref().and_then(|map| {
-            lookup(
-                map,
-                e.net_ns_id,
-                e.peer_ip,
-                e.peer_port,
-                e.local_ip,
-                e.local_port,
-                e.ifindex,
-            )
-        })
-    };
+    let found = lookup6(&Arrival {
+        ns: e.net_ns_id,
+        from: (e.peer_ip, e.peer_port),
+        to: (e.local_ip, e.local_port),
+        dev: e.ifindex,
+    });
     let Some(sock) = found else {
         return;
     };
@@ -1319,8 +1409,7 @@ pub(super) fn deliver_icmp_error(e: &narf_net::ipv6_stack::Udp6IcmpError) {
         }
         hard = pmtudisc != IPV6_PMTUDISC_DONT;
     }
-    let connected = state_view(&sock).is_some_and(|(_, _, peer)| peer.is_some());
-    let told = recverr || (hard && connected);
+    let told = recverr || (hard && sock.udp_connected());
     if !told {
         return;
     }
@@ -1353,106 +1442,49 @@ pub(super) fn deliver_wire(
     in_ifindex: u32,
     meta: narf_net::udp_sock::RxIpMeta,
 ) -> bool {
-    if super::sockopt::is_multicast_v6(&dst_ip) {
+    let arrival = Arrival {
+        ns: net_ns_id,
+        from: (src_ip, src_port),
+        to: (dst_ip, dst_port),
+        dev: in_ifindex,
+    };
+    let targets = if super::sockopt::is_multicast_v6(&dst_ip) {
         // `ip6_mc_input`: only groups the arrival device joined.
         if in_ifindex != 0 && !super::sockopt::host_joined_v6(net_ns_id, in_ifindex, &dst_ip) {
             return false;
         }
-        let targets = {
-            let guard = INET6_DGRAM_BOUND.lock();
-            guard
-                .as_ref()
-                .map(|m| {
-                    mcast_targets(m, net_ns_id, src_ip, src_port, dst_ip, dst_port, in_ifindex)
-                })
-                .unwrap_or_default()
-        };
-        for t in &targets {
-            t.udp_save_rxhash();
-            enqueue6(
-                t,
-                DgramPacket6 {
-                    peer_addr: src_ip,
-                    peer_port: src_port,
-                    scope_id: in_ifindex,
-                    ifindex: in_ifindex,
-                    destination: dst_ip,
-                    hop_limit: i32::from(meta.ttl),
-                    traffic_class: meta.tos,
-                    payload: payload.to_vec(),
-                    gso_size: 0,
-                    tstamp_ns: super::rx_tstamp_now_ns(),
-                    hwtstamp_ns: narf_net::sock_tstamp::current_rx_hwtstamp(),
-                    // Ethernet + IPv6 + UDP headers and the payload.
-                    pkt_len: (14 + 40 + 8 + payload.len()) as u32,
+        copies6(&arrival)
+    } else {
+        Vec::from_iter(lookup6(&arrival))
+    };
+    for target in &targets {
+        target.udp_save_rxhash();
+        enqueue6(
+            target,
+            DgramPacket6 {
+                peer_addr: src_ip,
+                peer_port: src_port,
+                // `ipv6_iface_scope_id`.
+                scope_id: if inet6_is_link_local(&src_ip) {
+                    in_ifindex
+                } else {
+                    0
                 },
-            );
-        }
-        return !targets.is_empty();
+                ifindex: in_ifindex,
+                destination: dst_ip,
+                hop_limit: i32::from(meta.ttl),
+                traffic_class: meta.tos,
+                payload: payload.to_vec(),
+                gso_size: 0,
+                tstamp_ns: super::rx_tstamp_now_ns(),
+                hwtstamp_ns: narf_net::sock_tstamp::current_rx_hwtstamp(),
+                // Ethernet + IPv6 + UDP headers and the payload.
+                pkt_len: (14 + 40 + 8 + payload.len()) as u32,
+            },
+        );
     }
-    let target = {
-        let guard = INET6_DGRAM_BOUND.lock();
-        guard.as_ref().and_then(|map| {
-            lookup(
-                map, net_ns_id, src_ip, src_port, dst_ip, dst_port, in_ifindex,
-            )
-        })
-    };
-    let Some(target) = target else {
-        return false;
-    };
-    target.udp_save_rxhash();
-    let mut state = target.state.lock();
-    let SocketState::Inet6Dgram { inbox, rmem, .. } = &mut *state else {
-        return false;
-    };
-    let charge = payload.len() + DGRAM_TRUESIZE_OVERHEAD;
-    let rcvbuf = target.options.lock().rcvbuf as usize;
-    if !rmem.queue(charge, rcvbuf) {
-        return true;
-    }
-    inbox.push_back(DgramPacket6 {
-        peer_addr: src_ip,
-        peer_port: src_port,
-        scope_id: in_ifindex,
-        ifindex: in_ifindex,
-        destination: dst_ip,
-        hop_limit: i32::from(meta.ttl),
-        traffic_class: meta.tos,
-        payload: payload.to_vec(),
-        gso_size: 0,
-        tstamp_ns: super::rx_tstamp_now_ns(),
-        hwtstamp_ns: narf_net::sock_tstamp::current_rx_hwtstamp(),
-        // Ethernet + IPv6 + UDP headers and the payload.
-        pkt_len: (14 + 40 + 8 + payload.len()) as u32,
-    });
-    target.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
-    target.dgram_readiness.notify(narf_filesystem::POLL_IN);
-    true
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn deliver_wire_v4_mapped(
-    net_ns_id: u64,
-    src_ip: [u8; 4],
-    src_port: u16,
-    dst_ip: [u8; 4],
-    dst_port: u16,
-    payload: &[u8],
-    in_ifindex: u32,
-    meta: narf_net::udp_sock::RxIpMeta,
-) -> bool {
-    let mut src = [0u8; 16];
-    let mut dst = [0u8; 16];
-    src[10..12].copy_from_slice(&[0xff, 0xff]);
-    dst[10..12].copy_from_slice(&[0xff, 0xff]);
-    src[12..].copy_from_slice(&src_ip);
-    dst[12..].copy_from_slice(&dst_ip);
-    // A v4-mapped datagram's IPV6_HOPLIMIT/IPV6_TCLASS are the IPv4
-    // TTL/TOS (`ip6_datagram_recv_{common,specific}_ctl`).
-    deliver_wire(
-        net_ns_id, src, src_port, dst, dst_port, payload, in_ifindex, meta,
-    )
+    // Consumed even where a full receive buffer dropped it.
+    !targets.is_empty()
 }
 
 pub(super) fn snapshot_in(net_ns_id: u64) -> Vec<super::Udp6SocketSnapshot> {

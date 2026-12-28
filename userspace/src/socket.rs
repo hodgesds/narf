@@ -75,6 +75,7 @@ pub(crate) mod proc_sockets;
 mod sockopt;
 pub(crate) mod tcp_port;
 mod tstamp;
+mod udp_demux;
 mod udp_diag;
 mod ulp;
 pub(crate) mod xfrm;
@@ -1302,7 +1303,7 @@ impl ExtSockError6 {
 /// `ifindex` is `ipi_ifindex` / `ipi6_ifindex`, which `ip_cmsg_send` and
 /// `ip6_datagram_send_ctl` make the flow's output device (`ipc->oif`,
 /// `fl6->flowi6_oif`) when it is not 0.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SendPktInfo {
     pub v6: bool,
     pub addr: [u8; 16],
@@ -1320,6 +1321,58 @@ impl SendPktInfo {
     /// The IPv6 source override (`ipi6_addr`), if one was given.
     pub(crate) fn src_v6(&self) -> Option<[u8; 16]> {
         (self.v6 && self.addr != [0; 16]).then_some(self.addr)
+    }
+}
+
+/// The TTL and the TOS that IP_TTL and IP_TOS give one datagram over IPv4
+/// (`ipc->ttl`, `ipc->tos`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SendIpHeader {
+    pub ttl: Option<u8>,
+    pub tos: Option<u8>,
+}
+
+impl SendIpHeader {
+    /// `ip_cmsg_send`: this and what the SOL_IP message `kind` says by `data`,
+    /// or why it is refused.
+    pub(crate) fn with(mut self, kind: i32, data: &[u8]) -> Result<Self, SockError> {
+        const IP_TOS: i32 = 1;
+        const IP_TTL: i32 = 2;
+        const IP_RETOPTS: i32 = 7;
+        const IP_PKTINFO: i32 = 8;
+        const IP_PROTOCOL: i32 = 52;
+        let int = <[u8; 4]>::try_from(data).ok().map(i32::from_ne_bytes);
+        let int8 = |value: i32| u8::try_from(value).ok();
+        match (kind, data) {
+            (IP_TTL, _) => {
+                let ttl = int.and_then(int8).filter(|ttl| *ttl != 0);
+                self.ttl = Some(ttl.ok_or(SockError::InvalidArg)?);
+            }
+            (IP_TOS, [tos]) => self.tos = Some(*tos),
+            (IP_TOS, _) => self.tos = Some(int.and_then(int8).ok_or(SockError::InvalidArg)?),
+            (IP_PKTINFO, _) if data.len() == 12 => {}
+            // IP options, and the protocol of a raw socket.
+            (IP_RETOPTS | IP_PROTOCOL, _) => {}
+            _ => return Err(SockError::InvalidArg),
+        }
+        Ok(self)
+    }
+}
+
+/// The SOL_IP and SOL_IPV6 control messages of one sendmsg(2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SendIpCmsg {
+    pub pktinfo: Option<SendPktInfo>,
+    /// For a datagram over IPv4 alone, also where one of them is refused.
+    pub header: Result<SendIpHeader, SockError>,
+}
+
+impl Default for SendIpCmsg {
+    fn default() -> Self {
+        Self {
+            pktinfo: None,
+            header: Ok(SendIpHeader::default()),
+        }
     }
 }
 
@@ -1408,9 +1461,9 @@ pub struct SocketFile {
     /// socket's packets take (`ip_select_ident_segs`); seeded randomly at
     /// connect (`__ip4_datagram_connect`).
     pub(crate) inet_id: core::sync::atomic::AtomicU16,
-    /// Per-send handoff of an `IP_PKTINFO`/`IPV6_PKTINFO` source override from
+    /// Per-send handoff of the `SOL_IP` and `SOL_IPV6` control messages from
     /// the `sendmsg` cmsg parser to the datagram send path (keyed by task).
-    send_pktinfo: IrqSafeSpinLock<BTreeMap<u64, SendPktInfo>>,
+    send_ip_cmsg: IrqSafeSpinLock<BTreeMap<u64, SendIpCmsg>>,
     /// Per-task `SOL_UDP` sendmsg cmsg outcome (`udp_cmsg_send`): the GSO
     /// size a `UDP_SEGMENT` record sets, or its -EINVAL.
     send_udp_gso: IrqSafeSpinLock<BTreeMap<u64, Result<u16, i64>>>,
@@ -2156,7 +2209,8 @@ pub fn deliver_udp6_icmp_error(e: &narf_net::ipv6_stack::Udp6IcmpError) {
 ///
 /// Socket selection is the loopback path's: Linux's `__udp4_lib_lookup` /
 /// `compute_score`, including connected-peer filtering and SO_BINDTODEVICE
-/// against `in_ifindex` (0 = unknown, which matches any binding).
+/// against `in_ifindex` (0 = unknown, which matches any binding). An IPv4
+/// datagram is also for an AF_INET6 socket that takes IPv4.
 #[allow(clippy::too_many_arguments)]
 pub fn deliver_wire_datagram(
     net_ns_id: u64,
@@ -2169,13 +2223,9 @@ pub fn deliver_wire_datagram(
     meta: narf_net::udp_sock::RxIpMeta,
 ) -> bool {
     match (src_ip.try_into(), dst_ip.try_into()) {
-        (Ok(src), Ok(dst)) => {
-            inet_dgram::deliver_wire(
-                net_ns_id, src, src_port, dst, dst_port, payload, in_ifindex, meta,
-            ) || inet6_dgram::deliver_wire_v4_mapped(
-                net_ns_id, src, src_port, dst, dst_port, payload, in_ifindex, meta,
-            )
-        }
+        (Ok(src), Ok(dst)) => inet_dgram::deliver_wire(
+            net_ns_id, src, src_port, dst, dst_port, payload, in_ifindex, meta,
+        ),
         _ if src_ip.len() == 16 && dst_ip.len() == 16 => {
             let mut src = [0u8; 16];
             let mut dst = [0u8; 16];
@@ -2984,7 +3034,7 @@ impl SocketFile {
             tcp_rx_tstamp: IrqSafeSpinLock::new(BTreeMap::new()),
             rx_tstamp_wanted: AtomicBool::new(false),
             inet_id: core::sync::atomic::AtomicU16::new(0),
-            send_pktinfo: IrqSafeSpinLock::new(BTreeMap::new()),
+            send_ip_cmsg: IrqSafeSpinLock::new(BTreeMap::new()),
             send_udp_gso: IrqSafeSpinLock::new(BTreeMap::new()),
             send_txtime: IrqSafeSpinLock::new(BTreeMap::new()),
             send_priority: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -4384,19 +4434,20 @@ impl SocketFile {
             .remove(&crate::handlers::current_task_id())
     }
 
-    /// Stash a per-send `IP_PKTINFO`/`IPV6_PKTINFO` source override for this
-    /// task's in-flight `sendmsg`, consumed by the datagram send path.
-    pub(crate) fn stash_send_pktinfo(&self, pi: SendPktInfo) {
-        self.send_pktinfo
+    /// Stash the `SOL_IP` and `SOL_IPV6` control messages of this task's
+    /// in-flight `sendmsg`, consumed by the datagram send path.
+    pub(crate) fn stash_send_ip_cmsg(&self, cmsg: SendIpCmsg) {
+        self.send_ip_cmsg
             .lock()
-            .insert(crate::handlers::current_task_id(), pi);
+            .insert(crate::handlers::current_task_id(), cmsg);
     }
 
-    /// Take this task's stashed send source override (the datagram send path).
-    pub(crate) fn take_send_pktinfo(&self) -> Option<SendPktInfo> {
-        self.send_pktinfo
+    /// Take what [`Self::stash_send_ip_cmsg`] left (the datagram send path).
+    pub(crate) fn take_send_ip_cmsg(&self) -> SendIpCmsg {
+        self.send_ip_cmsg
             .lock()
             .remove(&crate::handlers::current_task_id())
+            .unwrap_or_default()
     }
 
     /// Stash this task's in-flight `sendmsg` `SOL_UDP` cmsg outcome for the

@@ -2,14 +2,17 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv6/af_inet6.c (inet6_create, __inet6_bind),
 // net/ipv4/inet_connection_sock.c (inet_rcv_saddr_equal), net/ipv6/tcp_ipv6.c
-// (tcp_v6_connect, tcp_v6_mapped_child).
+// (tcp_v6_connect, tcp_v6_mapped_child), net/ipv6/udp.c (udpv6_sendmsg),
+// net/ipv6/datagram.c (__ip6_datagram_connect).
 // Linux kernel credits: see LICENSES.md.
 
 //! AF_INET6 sockets that serve IPv4 as well: the ports they share with AF_INET
-//! ones, `IPV6_V6ONLY`, and the IPv4 connections they open and accept.
+//! ones, `IPV6_V6ONLY`, the IPv4 connections they open and accept, and the IPv4
+//! datagrams they send and get.
 
 use super::*;
 use crate::abi_proc2_tests::read_proc_file;
+use crate::socket::SocketFile;
 use alloc::vec::Vec;
 
 const ANY6: [u8; 16] = [0; 16];
@@ -676,4 +679,540 @@ fn smoke_abi_dual_stack_tcp_with_a_peer() -> TestResult {
 kernel_test_in!(
     "syscall_abi/dual-stack",
     smoke_abi_dual_stack_tcp_with_a_peer
+);
+
+/// sendmsg(2) to `to`, empty for none, with the control messages `control`.
+fn send_to(fd: u64, payload: &[u8], to: &[u8], control: &[(i32, i32, &[u8])]) -> Option<i64> {
+    let mut ctrl = Vec::new();
+    for (level, kind, data) in control {
+        ctrl.extend_from_slice(&(16 + data.len() as u64).to_ne_bytes());
+        ctrl.extend_from_slice(&level.to_ne_bytes());
+        ctrl.extend_from_slice(&kind.to_ne_bytes());
+        ctrl.extend_from_slice(data);
+        ctrl.resize(ctrl.len().next_multiple_of(8), 0);
+    }
+    let iov = [payload.as_ptr() as u64, payload.len() as u64];
+    let msg = [
+        if to.is_empty() { 0 } else { to.as_ptr() as u64 },
+        to.len() as u64,
+        iov.as_ptr() as u64,
+        1,
+        if ctrl.is_empty() {
+            0
+        } else {
+            ctrl.as_ptr() as u64
+        },
+        ctrl.len() as u64,
+        0,
+    ];
+    call(Syscall::SocketSendMsg.raw(), a2(fd, msg.as_ptr() as u64, 0))
+}
+
+/// What recvmsg(2) gives of one datagram: its length, who sent it and the data.
+struct Message {
+    len: usize,
+    from: Name,
+    data: [u8; 16],
+}
+
+/// The next datagram, `None` where there is none.
+fn receive(fd: u64) -> Result<Option<Message>, &'static str> {
+    let (mut name, mut data) = ([0u8; 28], [0u8; 16]);
+    let iov = [data.as_mut_ptr() as u64, data.len() as u64];
+    let mut msg = [
+        name.as_mut_ptr() as u64,
+        name.len() as u64,
+        iov.as_ptr() as u64,
+        1,
+        0,
+        0,
+        0,
+    ];
+    let args = a2(fd, msg.as_mut_ptr() as u64, MSG_DONTWAIT);
+    match call(Syscall::SocketRecvMsg.raw(), args) {
+        Some(n) if n >= 0 => Ok(Some(Message {
+            len: n as usize,
+            from: name_of(&name),
+            data,
+        })),
+        Some(EAGAIN) => Ok(None),
+        _ => Err("recvmsg failed"),
+    }
+}
+
+/// A datagram with `text` from `from` is the next one of `fd`.
+fn expect_datagram(fd: u64, text: &[u8], from: Name) -> Result<(), &'static str> {
+    match receive(fd)? {
+        Some(got) if got.data[..got.len] != *text => Err("another datagram arrived"),
+        Some(got) if got.from != from => Err("the sender is not named in the receiver's family"),
+        Some(_) => Ok(()),
+        None => Err("the datagram did not arrive"),
+    }
+}
+
+/// The sockaddr of `at`, of the family that it has.
+fn sockaddr(at: At, port: u16) -> Vec<u8> {
+    match at {
+        At::Inet(ip) => sockaddr_in(u32::from_be_bytes(ip), port).to_vec(),
+        At::Inet6(ip) | At::Only6(ip) => sockaddr_in6(ip, port, 0).to_vec(),
+    }
+}
+
+fn family(at: At) -> u64 {
+    match at {
+        At::Inet(_) => AF_INET,
+        At::Inet6(_) | At::Only6(_) => AF_INET6,
+    }
+}
+
+/// `udpv6_sendmsg`, `__udp4_lib_lookup`: IPv4 datagrams within the host go
+/// between sockets of both families, unconnected and connected ones, and each
+/// socket has the other's address in its own family.
+fn smoke_abi_dual_stack_udp_within_the_host() -> TestResult {
+    const PORT: u16 = 46_220;
+    with_setup(|| {
+        let ip = mapped(LOOP4);
+        for (server, client) in [
+            (At::Inet6(ANY6), At::Inet(LOOP4)),
+            (At::Inet6(ANY6), At::Inet6(ip)),
+            (At::Inet6(ip), At::Inet(LOOP4)),
+            (At::Inet([0; 4]), At::Inet6(ip)),
+            // `::ffff:0.0.0.0` is this host.
+            (At::Inet([0; 4]), At::Inet6(mapped([0; 4]))),
+        ] {
+            let rx = bound(server, SOCK_DGRAM, PORT)?;
+            let tx = socket_for(client, SOCK_DGRAM)?;
+            if sockopt_sendto(tx, b"one", &sockaddr(client, PORT)) != Some(3) {
+                return Err("sendto failed");
+            }
+            let port = name(tx, false)?.2;
+            expect_datagram(rx, b"one", (family(server), ip, port))?;
+            let back = match server {
+                At::Inet(_) => At::Inet(LOOP4),
+                _ => At::Inet6(ip),
+            };
+            if sockopt_sendto(rx, b"two", &sockaddr(back, port)) != Some(3) {
+                return Err("the answer could not be sent");
+            }
+            expect_datagram(tx, b"two", (family(client), ip, PORT))?;
+
+            if connect_at(tx, client, PORT) != Some(0)
+                || name(tx, true)? != (family(client), ip, PORT)
+                || name(tx, false)? != (family(client), ip, port)
+            {
+                return Err("connect does not give both names in the socket's family");
+            }
+            if send_to(tx, b"three", &[], &[]) != Some(5) {
+                return Err("send on a connected socket failed");
+            }
+            expect_datagram(rx, b"three", (family(server), ip, port))?;
+            if call(Syscall::SocketShutdown.raw(), a1(tx, 1)) != Some(0) {
+                return Err("shutdown of a connected socket failed");
+            }
+            sockopt_close(&[rx, tx]);
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/dual-stack",
+    smoke_abi_dual_stack_udp_within_the_host
+);
+
+/// `udpv6_sendmsg`, `__ip6_datagram_connect`: which destinations an AF_INET6
+/// socket has. An AF_INET sockaddr is one, AF_UNSPEC is no address, and an
+/// IPv6-only socket and one with an IPv4 source keep to their own family.
+fn smoke_abi_dual_stack_udp_destinations() -> TestResult {
+    const PORT: u16 = 46_221;
+    with_setup(|| {
+        let to4 = sockaddr(At::Inet(LOOP4), PORT);
+        let to_mapped = sockaddr(At::Inet6(mapped(LOOP4)), PORT);
+        let to6 = sockaddr(At::Inet6(LOOP6), PORT);
+        let to_any = sockaddr(At::Inet6(ANY6), PORT);
+        let unspec = [0u8; 28];
+        let mut unix = [0u8; 28];
+        unix[0] = AF_UNIX as u8;
+        let rx = bound(At::Inet([0; 4]), SOCK_DGRAM, PORT)?;
+
+        let dual = socket_for(At::Inet6(ANY6), SOCK_DGRAM)?;
+        if sockopt_sendto(dual, b"none", &unspec) != Some(EDESTADDRREQ)
+            || sockopt_sendto(dual, b"unix", &unix) != Some(EINVAL)
+            || sockopt_sendto(dual, b"inet", &to4) != Some(4)
+        {
+            return Err("a sockaddr of another family is not taken as Linux does");
+        }
+        let own = (AF_INET, mapped(LOOP4), name(dual, false)?.2);
+        expect_datagram(rx, b"inet", own)?;
+        if connect_to(dual, &to4) != Some(0)
+            || name(dual, true)? != (AF_INET6, mapped(LOOP4), PORT)
+            || sockopt_sendto(dual, b"peer", &unspec) != Some(4)
+        {
+            return Err("connect does not take an AF_INET sockaddr");
+        }
+        expect_datagram(rx, b"peer", own)?;
+        if connect_to(dual, &to6) != Some(EAFNOSUPPORT)
+            || name(dual, true)? != (AF_INET6, mapped(LOOP4), PORT)
+        {
+            return Err("a socket with an IPv4 source connects to an IPv6 address");
+        }
+
+        let only = socket_for(At::Only6(ANY6), SOCK_DGRAM)?;
+        let native = bound(At::Inet6(LOOP6), SOCK_DGRAM, PORT + 1)?;
+        for socket in [only, native] {
+            if sockopt_sendto(socket, b"x", &to_mapped) != Some(ENETUNREACH)
+                || sockopt_sendto(socket, b"x", &to4) != Some(ENETUNREACH)
+                || connect_to(socket, &to_mapped) != Some(ENETUNREACH)
+                || connect_to(socket, &to4) != Some(EAFNOSUPPORT)
+            {
+                return Err("an IPv6-only socket reaches an IPv4 address");
+            }
+        }
+
+        let inet = bound(At::Inet6(mapped(OTHER4)), SOCK_DGRAM, PORT + 1)?;
+        if sockopt_sendto(inet, b"x", &to6) != Some(EAFNOSUPPORT)
+            || connect_to(inet, &to6) != Some(EAFNOSUPPORT)
+            || sockopt_sendto(inet, b"any", &to_any) != Some(3)
+        {
+            return Err("a socket bound to an IPv4 address does not keep to IPv4");
+        }
+        expect_datagram(rx, b"any", (AF_INET, mapped(OTHER4), PORT + 1))?;
+        if receive(rx)?.is_some() {
+            return Err("a refused datagram arrived");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/dual-stack",
+    smoke_abi_dual_stack_udp_destinations
+);
+
+/// `ip_cmsg_send`: the source of a datagram to an IPv4 address comes from
+/// IP_PKTINFO or from IPV6_PKTINFO, where it has to be a v4-mapped one. In both
+/// families it is an address of this host (`ip_route_output_key_hash_rcu`,
+/// `ip6_datagram_send_ctl`).
+fn smoke_abi_dual_stack_udp_pktinfo_source() -> TestResult {
+    const PORT: u16 = 46_222;
+    const IPV6_PKTINFO: i32 = 50;
+    let pktinfo6 = |ip: [u8; 16]| {
+        let mut info = [0u8; 20];
+        info[..16].copy_from_slice(&ip);
+        info
+    };
+    with_setup(|| {
+        let rx = bound(At::Inet([0; 4]), SOCK_DGRAM, PORT)?;
+        let tx = bound(At::Inet6(ANY6), SOCK_DGRAM, PORT + 1)?;
+        let to = sockaddr(At::Inet6(mapped(LOOP4)), PORT);
+        let mut pktinfo = [0u8; 12];
+        pktinfo[4..8].copy_from_slice(&OTHER4);
+        let mapped_source = pktinfo6(mapped(OTHER4));
+        let from = (AF_INET, mapped(OTHER4), PORT + 1);
+        if send_to(tx, b"six", &to, &[(41, IPV6_PKTINFO, &mapped_source)]) != Some(3) {
+            return Err("IPV6_PKTINFO with a v4-mapped source failed");
+        }
+        expect_datagram(rx, b"six", from)?;
+        let control: &[(i32, i32, &[u8])] = &[(0, so::IP_PKTINFO as i32, &pktinfo)];
+        if send_to(tx, b"four", &to, control) != Some(4) {
+            return Err("IP_PKTINFO on an AF_INET6 socket failed");
+        }
+        expect_datagram(rx, b"four", from)?;
+        for source in [LOOP6, ANY6] {
+            if send_to(tx, b"x", &to, &[(41, IPV6_PKTINFO, &pktinfo6(source))]) != Some(EINVAL) {
+                return Err("an IPv6 source for an IPv4 datagram is not EINVAL");
+            }
+        }
+
+        let inet = socket_for(At::Inet(LOOP4), SOCK_DGRAM)?;
+        let to4 = sockaddr(At::Inet(LOOP4), PORT);
+        for (source, refused) in [
+            (PEER, ENETUNREACH),
+            ([255; 4], EINVAL),
+            ([224, 0, 0, 1], EINVAL),
+        ] {
+            pktinfo[4..8].copy_from_slice(&source);
+            let control: &[(i32, i32, &[u8])] = &[(0, so::IP_PKTINFO as i32, &pktinfo)];
+            if send_to(inet, b"x", &to4, control) != Some(refused)
+                || send_to(tx, b"x", &to, control) != Some(refused)
+            {
+                return Err("IP_PKTINFO names an IPv4 source that this host does not have");
+            }
+        }
+        let native = bound(At::Inet6(LOOP6), SOCK_DGRAM, PORT + 2)?;
+        let to6 = sockaddr(At::Inet6(LOOP6), PORT + 2);
+        let elsewhere = pktinfo6([0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        if send_to(tx, b"x", &to6, &[(41, IPV6_PKTINFO, &elsewhere)]) != Some(EINVAL)
+            || send_to(tx, b"own", &to6, &[(41, IPV6_PKTINFO, &pktinfo6(LOOP6))]) != Some(3)
+        {
+            return Err("IPV6_PKTINFO does not name the addresses of this host alone");
+        }
+        expect_datagram(native, b"own", (AF_INET6, LOOP6, PORT + 1))?;
+        if receive(rx)?.is_some() {
+            return Err("a refused datagram arrived");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/dual-stack",
+    smoke_abi_dual_stack_udp_pktinfo_source
+);
+
+/// `compute_score`, `__udp4_lib_mcast_deliver`: an AF_INET socket gets an IPv4
+/// datagram before one on `::`, a connected one of either family before both,
+/// and a datagram to a group goes to the members of both families.
+fn smoke_abi_dual_stack_udp_who_gets_it() -> TestResult {
+    const PORT: u16 = 46_223;
+    with_setup(|| {
+        // The datagram to the group asks lo for its MTU.
+        let _devices = broadcast_devices()?;
+        let shared = |at: At| -> Result<u64, &'static str> {
+            let fd = socket_for(at, SOCK_DGRAM)?;
+            if sockopt_set_int(fd, SOL_SOCKET, SO_REUSEADDR, 1)? != 0
+                || bind_at(fd, at, PORT) != Some(0)
+            {
+                return Err("SO_REUSEADDR does not share the port");
+            }
+            Ok(fd)
+        };
+        let inet = shared(At::Inet([0; 4]))?;
+        let dual = shared(At::Inet6(ANY6))?;
+        let connected = shared(At::Inet6(ANY6))?;
+        let peer = bound(At::Inet6(mapped(LOOP4)), SOCK_DGRAM, PORT + 1)?;
+        let other = bound(At::Inet(LOOP4), SOCK_DGRAM, PORT + 2)?;
+        if connect_at(connected, At::Inet6(mapped(LOOP4)), PORT + 1) != Some(0) {
+            return Err("connect failed");
+        }
+        let to = sockaddr(At::Inet(LOOP4), PORT);
+        let _ = sockopt_sendto(other, b"other", &to);
+        let _ = sockopt_sendto(peer, b"peer", &to);
+        let names = [(AF_INET, PORT + 2), (AF_INET6, PORT + 1)];
+        let [stranger, friend] = names.map(|(family, port)| (family, mapped(LOOP4), port));
+        expect_datagram(inet, b"other", stranger)?;
+        expect_datagram(connected, b"peer", friend)?;
+        if receive(dual)?.is_some() {
+            return Err("a socket on :: got the datagram of another");
+        }
+
+        let only = shared(At::Only6(ANY6))?;
+        for fd in [inet, dual, only] {
+            let member = ip_mreqn(so::MDNS_V4, 0, 1);
+            if sockopt_set(fd, so::IPPROTO_IP, so::IP_ADD_MEMBERSHIP, &member)? != 0 {
+                return Err("IP_ADD_MEMBERSHIP failed");
+            }
+        }
+        let by_lo = ip_mreqn(0, 0, 1);
+        if sockopt_set(peer, so::IPPROTO_IP, so::IP_MULTICAST_IF, &by_lo)? != 0 {
+            return Err("IP_MULTICAST_IF failed");
+        }
+        let group = mapped(so::MDNS_V4.to_be_bytes());
+        if sockopt_sendto(peer, b"all", &sockaddr(At::Inet6(group), PORT)) != Some(3) {
+            return Err("sendto a v4-mapped group failed");
+        }
+        expect_datagram(inet, b"all", (AF_INET, mapped(LOOP4), PORT + 1))?;
+        expect_datagram(dual, b"all", friend)?;
+        if receive(only)?.is_some() {
+            return Err("an IPv6-only socket got an IPv4 datagram");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/dual-stack",
+    smoke_abi_dual_stack_udp_who_gets_it
+);
+
+/// `udp_reuseport_add_sock`: the sockets of one user share the datagrams to a
+/// port by SO_REUSEPORT. Those of another user on it are not of their group.
+fn smoke_abi_dual_stack_reuseport_group_has_one_user() -> TestResult {
+    const PORT: u16 = 46_225;
+    const SENDERS: u16 = 16;
+    let sharing = |at: At| -> Result<u64, &'static str> {
+        let fd = socket_for(at, SOCK_DGRAM)?;
+        for option in [SO_REUSEADDR, so::SO_REUSEPORT] {
+            if sockopt_set_int(fd, SOL_SOCKET, option, 1)? != 0 {
+                return Err("setsockopt failed");
+            }
+        }
+        if bind_at(fd, at, PORT) != Some(0) {
+            return Err("SO_REUSEADDR does not share the port");
+        }
+        Ok(fd)
+    };
+    let count = |fd: u64| -> Result<u16, &'static str> {
+        let mut datagrams = 0;
+        while receive(fd)?.is_some() {
+            datagrams += 1;
+        }
+        Ok(datagrams)
+    };
+    with_setup(|| {
+        let ats = [At::Inet([0; 4]), At::Inet6(ANY6)];
+        let mut firsts = [0u64; 2];
+        for (fd, at) in firsts.iter_mut().zip(ats) {
+            *fd = sharing(at)?;
+        }
+        drop_to_unprivileged_uid()?;
+        for (first, (at, to)) in firsts
+            .into_iter()
+            .zip(ats.into_iter().zip([At::Inet(LOOP4), At::Inet6(LOOP6)]))
+        {
+            let mine = [sharing(at)?, sharing(at)?];
+            for sender in 1..=SENDERS {
+                let tx = bound(to, SOCK_DGRAM, PORT + sender)?;
+                if sockopt_sendto(tx, b"x", &sockaddr(to, PORT)) != Some(1) {
+                    return Err("sendto failed");
+                }
+                sockopt_close(&[tx]);
+            }
+            let [one, two] = [count(mine[0])?, count(mine[1])?];
+            if one == 0 || two == 0 || one + two != SENDERS || count(first)? != 0 {
+                return Err("the group is not the sockets of one user");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/dual-stack",
+    smoke_abi_dual_stack_reuseport_group_has_one_user
+);
+
+/// An AF_INET6 socket and a peer on the network: its datagrams leave as IPv4
+/// ones, an ICMP error about them reaches it, and a broadcast goes to the
+/// sockets of both families.
+fn udp_with_a_peer() -> Result<(), &'static str> {
+    const PORT: u16 = 46_224;
+    let icmp = |local_port| narf_net::udp_sock::UdpIcmpError {
+        net_ns_id: 0,
+        local_ip: NIC_ADDR,
+        local_port,
+        peer_ip: PEER,
+        peer_port: 53,
+        icmp_type: 3,
+        icmp_code: 3,
+        errno: (-ECONNREFUSED) as u32,
+        info: 0,
+        offender_ip: PEER,
+        payload: Vec::new(),
+    };
+    let dual = bound(At::Inet6(ANY6), SOCK_DGRAM, PORT)?;
+    if connect_at(dual, At::Inet6(mapped(PEER)), 53) != Some(0)
+        || name(dual, false)? != (AF_INET6, mapped(NIC_ADDR), PORT)
+    {
+        return Err("connect does not take the route's IPv4 source");
+    }
+    if send_to(dual, b"question", &[], &[]) != Some(8) {
+        return Err("send failed");
+    }
+    let [port_high, port_low] = PORT.to_be_bytes();
+    let left = sent(17);
+    if !matches!(left.as_slice(), [udp] if udp[..4] == [port_high, port_low, 0, 53]
+        && udp[8..16] == *b"question")
+    {
+        return Err("the datagram did not leave as one IPv4 datagram");
+    }
+    SocketFile::deliver_udp_icmp_error(&icmp(PORT));
+    let error = sockopt_get_int(dual, SOL_SOCKET, 4)?;
+    if i64::from(error) != -ECONNREFUSED {
+        return Err("a connected AF_INET6 socket did not hear of an ICMP error");
+    }
+    sockopt_close(&[dual]);
+
+    let sockets = [At::Inet([0; 4]), At::Inet6(ANY6), At::Only6(ANY6)];
+    let mut fds = [0u64; 3];
+    for (fd, at) in fds.iter_mut().zip(sockets) {
+        *fd = socket_for(at, SOCK_DGRAM)?;
+        if sockopt_set_int(*fd, SOL_SOCKET, SO_REUSEADDR, 1)? != 0
+            || bind_at(*fd, at, PORT) != Some(0)
+        {
+            return Err("SO_REUSEADDR does not share the port");
+        }
+    }
+    let taken = crate::socket::deliver_wire_datagram(
+        0,
+        &PEER,
+        53,
+        &[255; 4],
+        PORT,
+        b"all",
+        0,
+        narf_net::udp_sock::RxIpMeta::default(),
+    );
+    if !taken {
+        return Err("a broadcast was not taken");
+    }
+    expect_datagram(fds[0], b"all", (AF_INET, mapped(PEER), 53))?;
+    expect_datagram(fds[1], b"all", (AF_INET6, mapped(PEER), 53))?;
+    if receive(fds[2])?.is_some() {
+        return Err("an IPv6-only socket got an IPv4 broadcast");
+    }
+    sockopt_close(&fds);
+    Ok(())
+}
+fn smoke_abi_dual_stack_udp_with_a_peer() -> TestResult {
+    with_nic(udp_with_a_peer)
+}
+kernel_test_in!(
+    "syscall_abi/dual-stack",
+    smoke_abi_dual_stack_udp_with_a_peer
+);
+
+/// `ip_cmsg_send`: the IP_TTL and IP_TOS messages of a sendmsg go for the
+/// datagram that it sends over IPv4. One of another length or out of range is
+/// EINVAL, as is a kind that Linux does not know, and none counts over IPv6.
+fn udp_header_by_control_message() -> Result<(), &'static str> {
+    const PORT: u16 = 46_226;
+    const IP_TOS: i32 = 1;
+    const IP_TTL: i32 = 2;
+    // The TOS and the TTL of what left.
+    let headers = || -> Vec<[u8; 2]> {
+        let frames = core::mem::take(&mut *TX.lock());
+        let ipv4 = frames
+            .iter()
+            .filter(|f| f.len() >= 42 && f[12..14] == [8, 0]);
+        let udp = ipv4.filter(|f| f[23] == 17);
+        udp.map(|f| [f[15], f[22]]).collect()
+    };
+    let inet = bound(At::Inet([0; 4]), SOCK_DGRAM, PORT)?;
+    let dual = bound(At::Inet6(ANY6), SOCK_DGRAM, PORT + 1)?;
+    for (fd, at) in [(inet, At::Inet(PEER)), (dual, At::Inet6(mapped(PEER)))] {
+        let to = sockaddr(at, 53);
+        let (ttl, tos) = (7i32.to_ne_bytes(), 0xb8i32.to_ne_bytes());
+        if send_to(fd, b"x", &to, &[(0, IP_TTL, &ttl), (0, IP_TOS, &tos)]) != Some(1)
+            || send_to(fd, b"x", &to, &[(0, IP_TOS, &[3])]) != Some(1)
+            || send_to(fd, b"x", &to, &[]) != Some(1)
+        {
+            return Err("sendmsg with IP_TTL or IP_TOS failed");
+        }
+        if headers() != [[0xb8, 7], [3, 64], [0, 64]] {
+            return Err("IP_TTL and IP_TOS are not those of one datagram");
+        }
+        for (kind, value) in [
+            (IP_TTL, 0),
+            (IP_TTL, 256),
+            (IP_TOS, 256),
+            (IP_TOS, -1),
+            (99, 1),
+        ] {
+            if send_to(fd, b"x", &to, &[(0, kind, &i32::to_ne_bytes(value))]) != Some(EINVAL) {
+                return Err("a SOL_IP message that Linux refuses is not EINVAL");
+            }
+        }
+        if send_to(fd, b"x", &to, &[(0, IP_TTL, &[7])]) != Some(EINVAL) {
+            return Err("IP_TTL of one byte is not EINVAL");
+        }
+    }
+    let to6 = sockaddr(At::Inet6(LOOP6), PORT + 1);
+    if send_to(dual, b"six", &to6, &[(0, IP_TTL, &[0; 4])]) != Some(3) {
+        return Err("a SOL_IP message counts for an IPv6 datagram");
+    }
+    sockopt_close(&[inet, dual]);
+    Ok(())
+}
+fn smoke_abi_dual_stack_udp_header_by_control_message() -> TestResult {
+    with_nic(udp_header_by_control_message)
+}
+kernel_test_in!(
+    "syscall_abi/dual-stack",
+    smoke_abi_dual_stack_udp_header_by_control_message
 );

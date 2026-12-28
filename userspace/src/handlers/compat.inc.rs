@@ -20164,8 +20164,8 @@ fn accept_common(ctx: &mut dyn TrapContext, flags: u32) {
 struct ScmSendAncillary {
     fds: alloc::vec::Vec<crate::socket::ScmRightsFile>,
     cred: Option<crate::socket::Ucred>,
-    /// Source-address override from an `IP_PKTINFO` / `IPV6_PKTINFO` cmsg.
-    src_override: Option<crate::socket::SendPktInfo>,
+    /// The `SOL_IP` and `SOL_IPV6` records, which a UDP send path applies.
+    ip: crate::socket::SendIpCmsg,
     /// What `udp_cmsg_send` makes of the `SOL_UDP` records: `None` when there
     /// are none, `Ok(gso_size)` from the last `UDP_SEGMENT`, or the -EINVAL
     /// of the first malformed one. A UDP send path applies it after its
@@ -20204,7 +20204,7 @@ fn parse_scm_send_ancillary(ctrl_ptr: u64, ctrl_len: usize) -> Result<ScmSendAnc
     let mut out = ScmSendAncillary {
         fds: alloc::vec::Vec::new(),
         cred: None,
-        src_override: None,
+        ip: crate::socket::SendIpCmsg::default(),
         udp_gso: None,
         txtime: None,
         tsflags: None,
@@ -20349,18 +20349,20 @@ fn parse_scm_send_ancillary(ctrl_ptr: u64, ctrl_len: usize) -> Result<ScmSendAnc
                     },
                 );
             }
-        } else if level == 0 && ctype == 8 {
+        } else if level == 0 {
+            let data = &ctrl[off + 16..end];
+            out.ip.header = out.ip.header.and_then(|header| header.with(ctype, data));
             // SOL_IP / IP_PKTINFO: struct in_pktinfo { int ipi_ifindex;
             // in_addr ipi_spec_dst; in_addr ipi_addr; } = 12 bytes.
             // `ip_cmsg_send`: a nonzero `ipi_ifindex` is the output device
             // (`ipc->oif`) and `ipi_spec_dst` the source; a zero spec_dst
             // means "no override".
-            if cmsg_len >= 16 + 12 {
+            if ctype == 8 && cmsg_len >= 16 + 12 {
                 let ifindex = u32::from_ne_bytes(ctrl[off + 16..off + 20].try_into().unwrap());
                 let mut addr = [0u8; 16];
                 addr[..4].copy_from_slice(&ctrl[off + 20..off + 24]);
                 if addr[..4] != [0, 0, 0, 0] || ifindex != 0 {
-                    out.src_override = Some(crate::socket::SendPktInfo {
+                    out.ip.pktinfo = Some(crate::socket::SendPktInfo {
                         v6: false,
                         addr,
                         ifindex,
@@ -20376,13 +20378,13 @@ fn parse_scm_send_ancillary(ctrl_ptr: u64, ctrl_len: usize) -> Result<ScmSendAnc
                 let mut addr = [0u8; 16];
                 addr.copy_from_slice(&ctrl[off + 16..off + 32]);
                 let ifindex = u32::from_ne_bytes(ctrl[off + 32..off + 36].try_into().unwrap());
-                if addr != [0u8; 16] || ifindex != 0 {
-                    out.src_override = Some(crate::socket::SendPktInfo {
-                        v6: true,
-                        addr,
-                        ifindex,
-                    });
-                }
+                // One without either still counts for a send to an IPv4
+                // address, whose source has to be a v4-mapped one.
+                out.ip.pktinfo = Some(crate::socket::SendPktInfo {
+                    v6: true,
+                    addr,
+                    ifindex,
+                });
             }
         }
         // Advance to the next cmsg (CMSG_ALIGN to 8 bytes).
