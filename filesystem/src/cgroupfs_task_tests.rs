@@ -4,7 +4,7 @@
 
 //! What a cgroup says about its tasks as they sleep, exit and are reaped:
 //! `frozen` of `cgroup.events`, `frozen_usec`, `pids.current` and `pids.events`
-//! (`kernel/cgroup/freezer.c`, `kernel/cgroup/pids.c`).
+//! (`kernel/cgroup/freezer.c`, `kernel/cgroup/pids.c`), and many tasks at once.
 
 use alloc::sync::Arc;
 
@@ -223,6 +223,53 @@ kernel_test_in!(
     "filesystem/cgroupfs",
     smoke_cgroup_counts_frozen_threads_where_they_are
 );
+
+/// `cgroup.freeze` and `cgroup.subtree_control` reach every task of a cgroup that has more
+/// than are gone through in one go.
+#[cfg(feature = "cgroup-pids")]
+fn smoke_cgroup_goes_through_many_tasks() -> TestResult {
+    const FIRST: u64 = 4_100_000_200;
+    const COUNT: u64 = 100;
+    static TOLD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    fn count(tid: u64, _freeze: bool) {
+        if (FIRST..FIRST + COUNT).contains(&tid) {
+            TOLD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let pids = || FIRST..FIRST + COUNT;
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    with_cgroup(
+        "t_many_tasks",
+        |cg| {
+            for pid in pids() {
+                attach_pid(cg, pid).map_err(|()| "attaching a pid failed")?;
+            }
+            let root = root_dir();
+            write_attr(&root, "cgroup.subtree_control", b"+pids")
+                .map_err(|()| "enabling pids failed")?;
+            let counted = says(cg, "pids.current", "100");
+            let _ = write_attr(&root, "cgroup.subtree_control", b"-pids");
+            if !counted {
+                return Err("a controller did not take over all of the tasks");
+            }
+            TOLD.store(0, core::sync::atomic::Ordering::Relaxed);
+            let hook = __test_swap_freeze_hook(Some(count));
+            let written = write_attr(cg, "cgroup.freeze", b"1");
+            let _ = __test_swap_freeze_hook(hook);
+            if written.is_err() || TOLD.load(core::sync::atomic::Ordering::Relaxed) != COUNT {
+                return Err("a freeze did not reach each task once");
+            }
+            pids().for_each(enter_frozen);
+            if !says(cg, "cgroup.events", "frozen 1") {
+                return Err("the cgroup did not freeze with its last task");
+            }
+            Ok(())
+        },
+        || pids().for_each(task_exited),
+    )
+}
+#[cfg(feature = "cgroup-pids")]
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_goes_through_many_tasks);
 
 /// `pids_release`: a process that has exited has its pid until it is reaped, so
 /// `pids.current` counts it until then, though it is in no cgroup any more. The level that

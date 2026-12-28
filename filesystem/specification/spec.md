@@ -2255,7 +2255,8 @@ children have (`ControllerState::on_enable`), and one that is turned off leaves
 them to the levels above, whose limits hold on (`on_disable`). One change of the
 hierarchy goes on at a time, as under Linux's `cgroup_mutex`: `mkdir`, `rmdir`,
 and the writes to the `cgroup.*`, `cpu.*` and `cpuset.*` files. Forks and exits
-do not wait for it, but for the lock described below, which is taken after it.
+do not wait for it, but for the lock described below, which is taken after it. Only
+`clone_into` takes both.
 Cgroup-namespace paths are relative to the namespace root and use `..` components
 for visible sibling cgroups. The writable `cgroup.type`
 transition rejects populated groups and domain-controller conflicts.
@@ -2291,9 +2292,13 @@ write to `cgroup.procs`, `cgroup.threads` or `cgroup.subtree_control` takes effe
 the side that is held alone. A thread that is
 being made is either moved with its process or starts where the process went, and
 each level of a controller hears once of a task that comes and once of one that
-goes, whatever else happens to the hierarchy. The lock
-does not sleep and is not taken in an interrupt, a page fault or a signal's
-delivery. Permissions are asked before it is taken, and again if the task has
+goes, whatever else happens to the hierarchy. The side held alone keeps out the forks,
+execs and exits of every process, or, for a move once the mount option `favordynmods` was
+given, those of the process that is moved. Its holder goes through the tasks a few at a
+time and lets others run in between; a fork or an exec that it keeps out sleeps. An exit
+never waits: the holder takes the task out of its cgroup before it lets go, and until then
+nothing new gets the task's id. The lock is not taken in an interrupt, a page fault or a
+signal's delivery. Permissions are asked before it is taken, and again if the task has
 been moved since. `post_fork` binds a new task to the CPUs, the memory nodes and
 the freezer of its cgroup under the same lock. `install_exiting_hook` tells which
 processes and threads have exited and are not reaped: a write that names one

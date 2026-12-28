@@ -19,13 +19,11 @@
 //!   the delegatable ones (`cgroup_file_write`), and `cgroup.procs` /
 //!   `cgroup.threads` refuse to move a process from or to a cgroup outside
 //!   the writer's namespace with `ENOENT` (`cgroup_procs_write_permission`).
-//! - `favordynmods`: the option of Linux v6.17, where one
-//!   `cgroup_threadgroup_rwsem` serves the system: it trades fork/exit cost for
-//!   moves that do not wait for a grace period (`cgroup_favor_dynmods`). The lock
-//!   here is one too, and a move never waits for a grace period (see
-//!   `threadgroup.rs`), so the option is recorded and shown, and moves are fast
-//!   with it and without. `cgroup_favordynmods=` on the kernel command line sets
-//!   it for every mount.
+//! - `favordynmods`: a move of a process keeps out the forks and execs of that
+//!   process instead of everybody's, for one more lock in each of these
+//!   (`cgroup_favor_dynmods`, see `threadgroup.rs`). Taking the option back clears
+//!   the flag, and the locks stay as they are, which is logged. `cgroup_favordynmods=`
+//!   on the kernel command line sets it for every mount.
 //! - `memory_recursiveprot`: recursive `memory.min` / `memory.low`
 //!   protection. LINUX-GAP: NARF stores those protections but does not act
 //!   on them (no per-cgroup reclaim, see `memory.rs`), so the flag is
@@ -106,7 +104,11 @@ fn favored_at_boot(args: &narf_boot::KernelCmdline<'_>) -> u32 {
 pub fn apply(flags: u32) {
     if caller_in_initial_ns() {
         let flags = flags | favored_at_boot(&narf_boot::args());
-        ROOT_FLAGS.store(flags, Ordering::Release);
+        let before = ROOT_FLAGS.swap(flags, Ordering::AcqRel);
+        let favor = |flags: u32| flags & FAVOR_DYNMODS != 0;
+        if favor(flags) != favor(before) {
+            super::threadgroup::favor_dynmods(favor(flags));
+        }
     }
 }
 
