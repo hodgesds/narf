@@ -675,17 +675,26 @@ impl Tpm {
             // cannot drive; see the module doc's scope note.
             return Err(TpmError::NotPresent);
         }
-        // SAFETY: caller-asserted MMIO window; mapped Device
-        // (uncached) for the device's lifetime.
-        let mapped = unsafe { narf_bus::claim_mmio(base, TPM_LOCALITY_LEN) }
-            .map_err(|_| TpmError::NotPresent)?;
-        let regs = MmioCrbRegs { va: mapped.virt };
+        // A discrete TPM's locality is MMIO, but a firmware TPM keeps its
+        // control area in memory the firmware set aside, often ACPI NVS,
+        // so this is the claim that takes both and refuses kernel memory.
+        // SAFETY: caller-asserted window of this device.
+        let window =
+            unsafe { narf_memory::ioremap_cap::claim_firmware_window(base, TPM_LOCALITY_LEN) }
+                .map_err(|_| TpmError::NotPresent)?;
+        // SAFETY: claimed above; mapped Device (uncached) for the
+        // device's lifetime.
+        let mapped = unsafe {
+            narf_memory::ioremap::ioremap_window(&window, narf_memory::ioremap::MmioAttrs::Device)
+        }
+        .map_err(|_| TpmError::NotPresent)?;
+        let regs = MmioCrbRegs { va: mapped.va() };
         let kind = identify(&regs)?;
         match kind {
             TpmKind::Tis => Ok(Self {
                 base,
                 kind,
-                regs_va: mapped.virt,
+                regs_va: mapped.va(),
                 cmd_buf: None,
                 rsp_buf: None,
                 info: IrqSafeSpinLock::new(UNQUERIED_INFO),
@@ -713,7 +722,7 @@ impl Tpm {
                 Ok(Self {
                     base,
                     kind,
-                    regs_va: mapped.virt,
+                    regs_va: mapped.va(),
                     cmd_buf: Some(cmd_buf),
                     rsp_buf: Some(rsp_buf),
                     info: IrqSafeSpinLock::new(UNQUERIED_INFO),

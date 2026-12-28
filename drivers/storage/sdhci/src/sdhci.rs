@@ -2369,7 +2369,6 @@ impl Sdhci {
         len: usize,
         write_data: Option<&[u8]>,
     ) -> Result<(DmaMode, u64, Option<u64>), SdhciError> {
-        use core::sync::atomic::Ordering;
         let mut guard = self.dma.lock();
         let engine = guard.as_mut().ok_or(SdhciError::BadLength)?;
         let mode = engine.mode();
