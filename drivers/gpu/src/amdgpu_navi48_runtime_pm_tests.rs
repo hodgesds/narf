@@ -8,6 +8,7 @@
 //! each transition. Card and PCI function are models.
 
 use super::*;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicU8;
@@ -125,7 +126,7 @@ impl PciPmIo for Function {
 
 struct Fixture {
     env: Arc<ManualEnv>,
-    device: Arc<RuntimePmDevice>,
+    device: TcbArc<RuntimePmDevice>,
     ops: Arc<Navi48Pm>,
     card: Arc<Card>,
     function: Arc<Function>,

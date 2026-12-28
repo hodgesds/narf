@@ -36,6 +36,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use core::fmt;
 use core::future::Future;
@@ -389,16 +390,16 @@ impl RuntimePmOps for PciRuntimePm {
 /// One function's registration: its runtime-PM device and PCI layer.
 #[derive(Clone, Debug)]
 pub struct PciRuntimeNode {
-    pub device: Arc<RuntimePmDevice>,
+    pub device: TcbArc<RuntimePmDevice>,
     pub pci: Arc<PciRuntimePm>,
 }
 
-static BRIDGES: IrqSafeSpinLock<TcbVec<(PcieAddr, Arc<RuntimePmDevice>)>> =
+static BRIDGES: IrqSafeSpinLock<TcbVec<(PcieAddr, TcbArc<RuntimePmDevice>)>> =
     IrqSafeSpinLock::new(TcbVec::new());
 
 /// The shared runtime-PM node of `bridge` and its ancestors: active and
 /// enabled, with runtime PM forbidden (an unbound Linux bridge).
-pub fn bridge_node(bridge: &BusDevice, env: &Arc<dyn RpmEnv>) -> Option<Arc<RuntimePmDevice>> {
+pub fn bridge_node(bridge: &BusDevice, env: &Arc<dyn RpmEnv>) -> Option<TcbArc<RuntimePmDevice>> {
     let BusKind::Pcie { addr, .. } = bridge.kind else {
         return None;
     };
@@ -448,7 +449,7 @@ pub fn register_with_io(
     io: Arc<dyn PciPmIo>,
     driver: Arc<dyn RuntimePmOps>,
     platform: Option<Arc<dyn PciPlatformPm>>,
-    parent: Option<Arc<RuntimePmDevice>>,
+    parent: Option<TcbArc<RuntimePmDevice>>,
     env: Arc<dyn RpmEnv>,
 ) -> Result<PciRuntimeNode, RpmError> {
     let pci = Arc::new(PciRuntimePm::new(io, Some(driver), platform));

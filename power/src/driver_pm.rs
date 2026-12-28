@@ -38,7 +38,7 @@ pub struct DriverPm {
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
     ops: Arc<dyn DriverPowerOps>,
-    pub runtime: Arc<RuntimePmDevice>,
+    pub runtime: TcbArc<RuntimePmDevice>,
     system: AtomicBool,
     /// The idle poll is asking the driver. It looks at `system` after it set
     /// this, and `prepare` waits for it after it set `system`, so the poll
@@ -278,7 +278,7 @@ impl AsyncSystemPm for DriverPm {
 static DEVICES: IrqSafeSpinLock<TcbVec<TcbArc<DriverPm>>> = IrqSafeSpinLock::new(TcbVec::new());
 pub fn unregister(pm: &TcbArc<DriverPm>) {
     pm.retire();
-    DEVICES.lock().retain(|entry| !Arc::ptr_eq(entry, pm));
+    DEVICES.lock().retain(|entry| !TcbArc::ptr_eq(entry, pm));
 }
 pub fn lookup(name: &str) -> Option<TcbArc<DriverPm>> {
     DEVICES
@@ -297,7 +297,7 @@ pub fn register(
     DEVICES.lock().push(pm.clone());
     crate::runtime_pm_sysfs::register(device.addr, &pm.runtime);
     crate::system_pm::register_async_system_pm(name, pm.clone());
-    let weak = Arc::downgrade(&pm);
+    let weak = TcbArc::downgrade(&pm);
     narf_scheduler::spawn(async move {
         if let Some(pm) = weak.upgrade() {
             pm.runtime.set_autosuspend_delay(10_000).await;
@@ -327,7 +327,7 @@ fn create(
 ) -> TcbArc<DriverPm> {
     let parent = narf_bus::pci::upstream_bridge(&device)
         .and_then(|b| crate::runtime_pm_pci::bridge_node(&b, &env));
-    let pm = Arc::new_cyclic(|weak| DriverPm {
+    let pm = TcbArc::new_cyclic(|weak| DriverPm {
         name: TcbString::copy_from_str(name),
         cap,
         device,

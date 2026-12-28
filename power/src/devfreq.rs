@@ -77,7 +77,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::{Arc};
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
@@ -517,7 +517,7 @@ fn name_eq(a: &str, b: &str) -> bool {
 }
 
 fn same_governor(a: &TcbArc<dyn Governor>, b: &TcbArc<dyn Governor>) -> bool {
-    Arc::as_ptr(a) as *const () == Arc::as_ptr(b) as *const ()
+    TcbArc::as_ptr(a) as *const () == TcbArc::as_ptr(b) as *const ()
 }
 
 /// `devfreq_list`, oldest first (Linux prepends; its walks are mirrored).
@@ -1258,7 +1258,7 @@ impl Devfreq {
 
     /// `devfreq_suspend_device`: nested; the first call suspends the
     /// governor and moves to the suspend OPP.
-    pub async fn suspend_device(self: &Arc<Self>) -> Result<(), FsError> {
+    pub async fn suspend_device(self: &TcbArc<Self>) -> Result<(), FsError> {
         // `atomic_inc_return(..) > 1`.
         if self.suspend_count.fetch_add(1, Ordering::AcqRel) >= 1 {
             return Ok(());
@@ -1276,7 +1276,7 @@ impl Devfreq {
 
     /// `devfreq_resume_device`: the last call restores the frequency and
     /// resumes the governor.
-    pub async fn resume_device(self: &Arc<Self>) -> Result<(), FsError> {
+    pub async fn resume_device(self: &TcbArc<Self>) -> Result<(), FsError> {
         // `atomic_dec_return(..) >= 1`.
         if self.suspend_count.fetch_sub(1, Ordering::AcqRel) > 1 {
             return Ok(());
@@ -1306,7 +1306,7 @@ impl Devfreq {
     /// error is returned as is. A new governor that fails to START is
     /// replaced by the old one again (and that is not an error, as in
     /// Linux); if the old one fails too the device is left without one.
-    pub async fn set_governor(self: &Arc<Self>, name: &str) -> Result<(), FsError> {
+    pub async fn set_governor(self: &TcbArc<Self>, name: &str) -> Result<(), FsError> {
         let _l = LIST_LOCK.lock().await;
         let cur = self.governor().ok_or(FsError::InvalidData)?;
         let new = find_governor(name).ok_or(FsError::InvalidData)?;
@@ -1333,7 +1333,7 @@ impl Devfreq {
     }
 
     /// `polling_interval_store` without the parsing.
-    pub async fn set_polling_interval(self: &Arc<Self>, ms: u32) -> Result<(), FsError> {
+    pub async fn set_polling_interval(self: &TcbArc<Self>, ms: u32) -> Result<(), FsError> {
         let _l = LIST_LOCK.lock().await;
         let Some(gov) = self
             .governor()
@@ -1348,7 +1348,7 @@ impl Devfreq {
 
     /// `timer_store` without the parsing: a new timer restarts the
     /// governor.
-    pub async fn set_timer(self: &Arc<Self>, timer: DevfreqTimer) -> Result<(), FsError> {
+    pub async fn set_timer(self: &TcbArc<Self>, timer: DevfreqTimer) -> Result<(), FsError> {
         let _l = LIST_LOCK.lock().await;
         let Some(gov) = self
             .governor()
@@ -1546,7 +1546,7 @@ pub async fn devfreq_add_device(
     }
     let max_state = freq_table.len();
     let initial = cfg.profile.initial_freq;
-    let df = Arc::new_cyclic(|this| Devfreq {
+    let df = TcbArc::new_cyclic(|this| Devfreq {
         name: TcbString::copy_from_str(&cfg.name),
         this: this.clone(),
         dev,
@@ -1616,7 +1616,7 @@ pub async fn devfreq_add_device(
     };
     let mut ids = Vec::new();
     for ty in [FreqQosType::Min, FreqQosType::Max] {
-        let weak = Arc::downgrade(&df);
+        let weak = TcbArc::downgrade(&df);
         ids.push(df.qos.add_notifier(
             ty,
             Arc::new(move |_| {
@@ -1686,7 +1686,7 @@ async fn release(df: &TcbArc<Devfreq>) {
     if let Some(node) = regs.sysfs {
         sysfs::remove(node);
     }
-    DEVICES.lock().retain(|d| !Arc::ptr_eq(d, df));
+    DEVICES.lock().retain(|d| !TcbArc::ptr_eq(d, df));
     for id in regs.qos_nb {
         df.qos.remove_notifier(id);
     }
@@ -1767,7 +1767,7 @@ fn pm_hook_update() {
     if DEVICES.lock().is_empty() {
         crate::system_pm::unregister_async_system_pm(PM_NAME);
     } else {
-        crate::system_pm::register_async_system_pm(PM_NAME, Arc::new(DevfreqPm));
+        crate::system_pm::register_async_system_pm(PM_NAME, TcbArc::new(DevfreqPm));
     }
 }
 
@@ -1816,7 +1816,7 @@ pub async fn cpufreq_postchange(first_cpu: u32, new_khz: u32) {
     let followers: Vec<TcbArc<Devfreq>> = {
         let mut g = CPUFREQ_FOLLOWERS.lock();
         g.retain(|w| w.strong_count() > 0);
-        g.iter().filter_map(Weak::upgrade).collect()
+        g.iter().filter_map(TcbWeak::upgrade).collect()
     };
     for df in followers {
         let g = df.lock().await;

@@ -23,6 +23,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -232,7 +233,7 @@ pub(crate) struct Navi48Pm {
     runpm: i32,
     mode: Mode,
     backend: Box<dyn Backend>,
-    device: SharedRegistryLock<Option<alloc::sync::Weak<RuntimePmDevice>>>,
+    device: SharedRegistryLock<Option<narf_lib::tcb_arena::TcbWeak<RuntimePmDevice>>>,
 }
 impl core::fmt::Debug for Navi48Pm {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -251,10 +252,10 @@ impl Navi48Pm {
             device: SharedRegistryLock::new(None),
         })
     }
-    pub(crate) fn attach(&self, device: &Arc<RuntimePmDevice>) {
+    pub(crate) fn attach(&self, device: &TcbArc<RuntimePmDevice>) {
         *self.device.lock() = Some(Arc::downgrade(device));
     }
-    fn device(&self) -> Option<Arc<RuntimePmDevice>> {
+    fn device(&self) -> Option<TcbArc<RuntimePmDevice>> {
         self.device
             .lock()
             .as_ref()
@@ -332,7 +333,7 @@ impl RuntimePmOps for Navi48Pm {
 
 #[derive(Debug)]
 struct Registered {
-    device: Arc<RuntimePmDevice>,
+    device: TcbArc<RuntimePmDevice>,
     card: Option<u32>,
     mode: Mode,
 }
@@ -342,7 +343,7 @@ fn registered() -> Option<Arc<Registered>> {
     REGISTERED.lock().clone()
 }
 /// The runtime-PM device, once registered.
-pub fn device() -> Option<Arc<RuntimePmDevice>> {
+pub fn device() -> Option<TcbArc<RuntimePmDevice>> {
     registered().map(|r| r.device.clone())
 }
 /// The selected `AMDGPU_RUNPM_*` mode (None before registration).
@@ -373,7 +374,7 @@ pub fn apply_display_refs(delta: DisplayDelta) {
         apply_refs(&device, delta);
     }
 }
-pub(crate) fn apply_refs(device: &Arc<RuntimePmDevice>, delta: DisplayDelta) {
+pub(crate) fn apply_refs(device: &TcbArc<RuntimePmDevice>, delta: DisplayDelta) {
     for _ in 0..delta.get {
         device.get_noresume();
     }
@@ -392,7 +393,7 @@ pub(crate) fn apply_refs(device: &Arc<RuntimePmDevice>, delta: DisplayDelta) {
 /// VRAM and one per lit CRTC, then `use_autosuspend`, a 5000 ms delay,
 /// `pm_runtime_allow` and `pm_runtime_put_autosuspend` (dropping the probe
 /// reference).
-pub(crate) async fn configure(device: &Arc<RuntimePmDevice>, console_on_gpu: bool) {
+pub(crate) async fn configure(device: &TcbArc<RuntimePmDevice>, console_on_gpu: bool) {
     if console_on_gpu {
         // fbcon keeps its display lit, so Linux's runtime-idle check never
         // passes: hold the device active for the console's lifetime.

@@ -49,7 +49,7 @@ struct State {
 }
 
 pub(crate) struct Control {
-    device: Arc<RuntimePmDevice>,
+    device: TcbArc<RuntimePmDevice>,
     epoch: Arc<AtomicU64>,
     auto_eligible: bool,
     state: IrqSafeSpinLock<State>,
@@ -61,7 +61,7 @@ static CONTROLS: IrqSafeSpinLock<
 impl Control {
     pub(crate) fn register(
         index: u32,
-        device: Arc<RuntimePmDevice>,
+        device: TcbArc<RuntimePmDevice>,
         epoch: Arc<AtomicU64>,
         auto_eligible: bool,
     ) -> narf_lib::tcb_arena::TcbArc<Self> {

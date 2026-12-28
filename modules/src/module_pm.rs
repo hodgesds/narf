@@ -291,7 +291,7 @@ pub fn publish(entry: TcbArc<ModuleDevicePm>) -> i32 {
         entries.push(entry.clone());
     }
     narf_power::system::register_shutdown_hook("module-devices", shutdown_all);
-    let ops: Arc<dyn AsyncSystemPm> = entry.clone();
+    let ops: TcbArc<dyn AsyncSystemPm> = entry.clone();
     narf_power::system_pm::register_async_system_pm(&entry.name(), ops);
     0
 }

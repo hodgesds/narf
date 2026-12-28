@@ -8,6 +8,7 @@
 //! group on the live PCI functions.
 
 use super::*;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::boxed::Box;
 use alloc::string::ToString;
 use core::future::Future;
@@ -43,7 +44,7 @@ fn is_eio(r: Result<String, FsError>) -> bool {
 
 /// A device as `pci_pm_init` + probe leave it: active, enabled, runtime PM
 /// forbidden and the probe's usage reference held.
-fn probed(env: &Arc<ManualEnv>) -> Arc<RuntimePmDevice> {
+fn probed(env: &Arc<ManualEnv>) -> TcbArc<RuntimePmDevice> {
     let dev = RuntimePmDevice::new("rpm-sysfs", Some(Arc::new(Ops)), None, env.clone());
     let _ = dev.set_active();
     dev.enable();
@@ -52,7 +53,7 @@ fn probed(env: &Arc<ManualEnv>) -> Arc<RuntimePmDevice> {
     dev
 }
 
-fn group_over(dev: &Arc<RuntimePmDevice>) -> Arc<Kobject> {
+fn group_over(dev: &TcbArc<RuntimePmDevice>) -> Arc<Kobject> {
     let power = Kobject::new_root("power");
     let dev = dev.clone();
     populate_group(

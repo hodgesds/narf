@@ -22,6 +22,7 @@
 //! as a host port and nothing on the NARF side answers as a USB device.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -148,7 +149,7 @@ const GLOBAL_LOCK_RETRY_US: u64 = 1000;
 /// `struct intel_xhci_usb_data` with its `set` / `get` operations.
 pub struct IntelXhciUsbSw {
     regs: Arc<dyn DualRoleRegs>,
-    rpm: Arc<RuntimePmDevice>,
+    rpm: TcbArc<RuntimePmDevice>,
     /// `!device_property_read_bool(dev, "sw_switch_disable")`.
     enable_sw_switch: bool,
     /// The CFG1 poll budget; Linux's `DUAL_ROLE_CFG1_POLL_TIMEOUT`, which
@@ -169,7 +170,7 @@ impl IntelXhciUsbSw {
     pub fn enable_sw_switch(&self) -> bool {
         self.enable_sw_switch
     }
-    pub fn runtime_pm(&self) -> &Arc<RuntimePmDevice> {
+    pub fn runtime_pm(&self) -> &TcbArc<RuntimePmDevice> {
         &self.rpm
     }
     #[doc(hidden)]

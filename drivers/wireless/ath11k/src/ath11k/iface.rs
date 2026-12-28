@@ -58,6 +58,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::Future;
@@ -4859,7 +4860,7 @@ struct Transport {
 fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
     dev: Arc<Ath11kNetdev<Io, Irq, Q>>,
     tx_cons: Consumer<Frame, TX_RING_N>,
-    system_pm: Option<Arc<dyn narf_power::system_pm::AsyncSystemPm>>,
+    system_pm: Option<TcbArc<dyn narf_power::system_pm::AsyncSystemPm>>,
     transport: Transport,
     requested: bool,
 ) -> Result<(), WirelessError> {
@@ -4950,7 +4951,7 @@ fn register_pci_netdev(
     let cookie = dev.dispatch_cookie();
     ACTIVE.lock().push(dev.clone());
     let system_pm = system_pm_owner.then(|| {
-        let pm: Arc<dyn narf_power::system_pm::AsyncSystemPm> = dev.clone();
+        let pm: TcbArc<dyn narf_power::system_pm::AsyncSystemPm> = dev.clone();
         pm
     });
     register_netdev(

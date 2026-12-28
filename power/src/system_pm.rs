@@ -14,8 +14,8 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
@@ -92,7 +92,7 @@ pub trait AsyncSystemPm: Send + Sync {
 #[derive(Clone)]
 struct Entry {
     name: TcbString,
-    ops: Arc<dyn AsyncSystemPm>,
+    ops: TcbArc<dyn AsyncSystemPm>,
 }
 
 impl fmt::Debug for Entry {
@@ -108,7 +108,7 @@ static REGISTRY: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::n
 /// Register or replace a named asynchronous system-PM hook.  Replacing by
 /// name makes driver re-probe idempotent without perturbing parent/child
 /// ordering.
-pub fn register_async_system_pm(name: &str, ops: Arc<dyn AsyncSystemPm>) {
+pub fn register_async_system_pm(name: &str, ops: TcbArc<dyn AsyncSystemPm>) {
     let mut registry = REGISTRY.lock();
     let entry = Entry {
         name: TcbString::copy_from_str(name),

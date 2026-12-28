@@ -19,6 +19,7 @@
 //!
 #![no_std]
 #![feature(allocator_api)]
+#![feature(arbitrary_self_types)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
 
@@ -648,7 +649,6 @@ pub fn register_initcalls() {
 
 use alloc::boxed::Box;
 use narf_lib::tcb_arena::{TcbArc};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::future::Future;

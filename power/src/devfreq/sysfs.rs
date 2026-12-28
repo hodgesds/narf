@@ -24,7 +24,7 @@ extern crate alloc;
 use alloc::format;
 use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::{Arc};
 use alloc::vec::Vec;
 
 use narf_filesystem::debugfs::{DebugDir, DebugFile};
@@ -153,7 +153,7 @@ where
 
 /// `devfreq_attrs`.
 fn add_attrs(df: &TcbArc<Devfreq>, k: &Kobject) {
-    let w = Arc::downgrade(df);
+    let w = TcbArc::downgrade(df);
     // `name_show`.
     let name = format!("{}\n", df.name());
     kobject_add_attr(k, "name", move || name.clone());
@@ -258,7 +258,7 @@ pub(super) fn update_gov_attrs(df: &TcbArc<Devfreq>) {
     let attrs = df.governor().map_or(0, |g| g.attrs());
     if attrs & DEVFREQ_GOV_ATTR_POLLING_INTERVAL != 0 {
         if !k.has_attr("polling_interval") {
-            let (ws, wt) = (Arc::downgrade(df), Arc::downgrade(df));
+            let (ws, wt) = (TcbArc::downgrade(df), TcbArc::downgrade(df));
             add_rw(
                 &k,
                 "polling_interval",
@@ -287,7 +287,7 @@ pub(super) fn update_gov_attrs(df: &TcbArc<Devfreq>) {
     }
     if attrs & DEVFREQ_GOV_ATTR_TIMER != 0 {
         if !k.has_attr("timer") {
-            let (ws, wt) = (Arc::downgrade(df), Arc::downgrade(df));
+            let (ws, wt) = (TcbArc::downgrade(df), TcbArc::downgrade(df));
             add_rw(
                 &k,
                 "timer",
@@ -327,7 +327,7 @@ pub(super) fn add_userspace(df: &TcbArc<Devfreq>) {
         return;
     };
     let dir = get_or_create_child(&k, super::DEVFREQ_GOV_USERSPACE);
-    let (ws, wt) = (Arc::downgrade(df), Arc::downgrade(df));
+    let (ws, wt) = (TcbArc::downgrade(df), TcbArc::downgrade(df));
     add_rw(
         &dir,
         "set_freq",

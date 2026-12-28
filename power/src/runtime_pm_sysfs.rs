@@ -45,8 +45,9 @@
 extern crate alloc;
 
 use alloc::format;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::{Arc};
 
 use narf_bus::{BusAddr, BusDevice};
 use narf_filesystem::sysfs::{
@@ -110,7 +111,7 @@ pub trait RuntimePmSysfs: Send + Sync {
 /// [`RuntimePmSysfs`] over the runtime-PM core.
 #[derive(Debug)]
 pub struct CoreRpm {
-    pub device: Arc<RuntimePmDevice>,
+    pub device: TcbArc<RuntimePmDevice>,
     /// The driver's own group owns the policy files ([`claim_policy`]).
     pub driver_policy: bool,
 }
@@ -336,7 +337,7 @@ pub fn populate_group(power: &Kobject, resolve: Resolve) {
 
 struct Entry {
     addr: BusAddr,
-    device: Weak<RuntimePmDevice>,
+    device: TcbWeak<RuntimePmDevice>,
     driver_policy: bool,
 }
 
@@ -352,13 +353,13 @@ static UNMANAGED_AUTO: IrqSafeSpinLock<TcbVec<BusAddr>> = IrqSafeSpinLock::new(T
 /// bind: `pm_runtime_allow` drops the forbid reference a probe leaves
 /// held, so the file does not flip back to "on" with no user action. A
 /// driver that forbids after registering still wins.
-pub fn register(addr: BusAddr, rpm: &Arc<RuntimePmDevice>) {
+pub fn register(addr: BusAddr, rpm: &TcbArc<RuntimePmDevice>) {
     {
         let mut devices = DEVICES.lock();
         devices.retain(|e| e.addr != addr && e.device.strong_count() > 0);
         devices.push(Entry {
             addr,
-            device: Arc::downgrade(rpm),
+            device: TcbArc::downgrade(rpm),
             driver_policy: false,
         });
     }
@@ -375,8 +376,8 @@ pub fn register(addr: BusAddr, rpm: &Arc<RuntimePmDevice>) {
 
 /// The driver publishing its own policy files for `rpm` owns `control`
 /// and `autosuspend_delay_ms`: the generic stores refuse with `EBUSY`.
-pub fn claim_policy(rpm: &Arc<RuntimePmDevice>) {
-    let target = Arc::downgrade(rpm);
+pub fn claim_policy(rpm: &TcbArc<RuntimePmDevice>) {
+    let target = TcbArc::downgrade(rpm);
     for entry in DEVICES.lock().iter_mut() {
         if entry.device.ptr_eq(&target) {
             entry.driver_policy = true;

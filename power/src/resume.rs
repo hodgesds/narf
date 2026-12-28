@@ -26,7 +26,7 @@
 //! hook instead of registering a duplicate resume pass.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use core::fmt::Write as _;
 
 use crate::device_pm::DevicePmError;
@@ -81,7 +81,7 @@ impl AsyncSystemPm for RandomResume {
 
 /// `register_pm_notifier(&random_nb)`.
 pub fn install_random_hook() {
-    crate::system_pm::register_async_system_pm("random", Arc::new(RandomResume));
+    crate::system_pm::register_async_system_pm("random", TcbArc::new(RandomResume));
 }
 
 /// Register (or replace, by name) the battery / AC resume hook.
@@ -91,6 +91,6 @@ pub fn install_random_hook() {
 pub fn install_resume_hook() {
     crate::system_pm::register_async_system_pm(
         "power-battery-ac-resume",
-        Arc::new(BatteryAcResume),
+        TcbArc::new(BatteryAcResume),
     );
 }

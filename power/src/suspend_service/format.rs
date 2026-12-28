@@ -37,7 +37,6 @@
 //! chunk tags (leaf = `SHA256(tag)`, pair = `SHA256(l ‖ r)`, odd leaf
 //! duplicated), binding the whole tag set into the sealed header.
 
-use alloc::sync::Arc;
 use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 use core::fmt;

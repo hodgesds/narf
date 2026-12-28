@@ -522,8 +522,8 @@ fn fixture_hook(
     critical: bool,
     behaviour: Behaviour,
     log: Arc<EventLog>,
-) -> Arc<FixtureHook> {
-    Arc::new(FixtureHook {
+) -> TcbArc<FixtureHook> {
+    TcbArc::new(FixtureHook {
         name,
         critical,
         behaviour,
@@ -546,7 +546,7 @@ fn smoke_hook_registry_replaces_by_name() -> TestResult {
         return TestResult::Fail("re-registration by name must replace, not append");
     }
     let snapshot = registered_hooks();
-    if !Arc::ptr_eq(&snapshot[0], &second) {
+    if !TcbArc::ptr_eq(&snapshot[0], &second) {
         return TestResult::Fail("registry kept the first hook, not the replacement");
     }
     __reset_hooks_for_test();
@@ -563,8 +563,8 @@ fn smoke_hook_round_trip_through_image() -> TestResult {
     let (mut svc, anchor) = enrolled_service();
     anchor.grant_presence();
     let log = Arc::new(EventLog::default());
-    let luks = Arc::new(LuksCustodyHook::new(log.clone(), [0x42; 32]));
-    let driver = Arc::new(SessionDriverHook::new(
+    let luks = TcbArc::new(LuksCustodyHook::new(log.clone(), [0x42; 32]));
+    let driver = TcbArc::new(SessionDriverHook::new(
         log.clone(),
         alloc::vec![0x10, 0x20, 0x30, 0x40],
     ));
@@ -647,8 +647,8 @@ fn smoke_hook_tampered_blob_refused_others_proceed() -> TestResult {
     let (mut svc, anchor) = enrolled_service();
     anchor.grant_presence();
     let log = Arc::new(EventLog::default());
-    let luks = Arc::new(LuksCustodyHook::new(log.clone(), [0x42; 32]));
-    let driver = Arc::new(SessionDriverHook::new(log.clone(), alloc::vec![1, 2, 3]));
+    let luks = TcbArc::new(LuksCustodyHook::new(log.clone(), [0x42; 32]));
+    let driver = TcbArc::new(SessionDriverHook::new(log.clone(), alloc::vec![1, 2, 3]));
     let hooks: Vec<TcbArc<dyn SuspendStateHook>> = vec![luks.clone(), driver.clone()];
     let image = pattern_image(1024);
     let mut store = MemImageStore::new(STORE_LEN);
@@ -697,8 +697,8 @@ fn smoke_hook_tampered_critical_blob_aborts_before_delivery() -> TestResult {
     let (mut svc, anchor) = enrolled_service();
     anchor.grant_presence();
     let log = Arc::new(EventLog::default());
-    let luks = Arc::new(LuksCustodyHook::new(log.clone(), [0x42; 32]));
-    let driver = Arc::new(SessionDriverHook::new(log.clone(), alloc::vec![1, 2, 3]));
+    let luks = TcbArc::new(LuksCustodyHook::new(log.clone(), [0x42; 32]));
+    let driver = TcbArc::new(SessionDriverHook::new(log.clone(), alloc::vec![1, 2, 3]));
     let hooks: Vec<TcbArc<dyn SuspendStateHook>> = vec![luks.clone(), driver.clone()];
     let image = pattern_image(1024);
     let mut store = MemImageStore::new(STORE_LEN);
@@ -850,8 +850,8 @@ fn smoke_hook_device_down_skips_unseal() -> TestResult {
     let (mut svc, anchor) = enrolled_service();
     anchor.grant_presence();
     let log = Arc::new(EventLog::default());
-    let luks = Arc::new(LuksCustodyHook::new(log.clone(), [0x42; 32]));
-    let driver = Arc::new(SessionDriverHook::new(log.clone(), alloc::vec![9, 9]));
+    let luks = TcbArc::new(LuksCustodyHook::new(log.clone(), [0x42; 32]));
+    let driver = TcbArc::new(SessionDriverHook::new(log.clone(), alloc::vec![9, 9]));
     let hooks: Vec<TcbArc<dyn SuspendStateHook>> = vec![luks.clone(), driver.clone()];
     let image = pattern_image(1024);
     let mut store = MemImageStore::new(STORE_LEN);
@@ -895,7 +895,7 @@ fn smoke_hook_transplanted_blob_refused() -> TestResult {
     let (mut svc, anchor) = enrolled_service();
     anchor.grant_presence();
     let log = Arc::new(EventLog::default());
-    let driver = Arc::new(SessionDriverHook::new(log.clone(), alloc::vec![4, 5, 6]));
+    let driver = TcbArc::new(SessionDriverHook::new(log.clone(), alloc::vec![4, 5, 6]));
     let hooks: Vec<TcbArc<dyn SuspendStateHook>> = vec![driver.clone()];
     let image = pattern_image(1024);
 
@@ -952,7 +952,7 @@ fn smoke_hook_anchor_blob_binds_epoch_secret() -> TestResult {
     let (mut svc, anchor) = enrolled_service();
     anchor.grant_presence();
     let log = Arc::new(EventLog::default());
-    let luks = Arc::new(LuksCustodyHook::new(log.clone(), [0x77; 32]));
+    let luks = TcbArc::new(LuksCustodyHook::new(log.clone(), [0x77; 32]));
     let hooks: Vec<TcbArc<dyn SuspendStateHook>> = vec![luks.clone()];
     let image = pattern_image(1024);
     let mut store = MemImageStore::new(STORE_LEN);
@@ -1013,7 +1013,7 @@ kernel_test_in!("power", smoke_hook_anchor_blob_binds_epoch_secret);
 fn smoke_hook_off_policy_round_trip() -> TestResult {
     let mut svc = SuspendService::new(ScriptedEntropy::new(true));
     let log = Arc::new(EventLog::default());
-    let driver = Arc::new(SessionDriverHook::new(log.clone(), alloc::vec![8, 8, 8]));
+    let driver = TcbArc::new(SessionDriverHook::new(log.clone(), alloc::vec![8, 8, 8]));
     let hooks: Vec<TcbArc<dyn SuspendStateHook>> = vec![driver.clone()];
     let off = RecordedPolicy {
         level: PolicyLevel::Off,

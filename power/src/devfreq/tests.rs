@@ -208,7 +208,7 @@ fn add_with(
             data,
         },
     ))?;
-    *f.df.lock() = Arc::downgrade(&df);
+    *f.df.lock() = TcbArc::downgrade(&df);
     Ok(Dev { df, fake: f })
 }
 

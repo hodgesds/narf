@@ -59,6 +59,7 @@
 extern crate alloc;
 
 use alloc::sync::{Arc, Weak};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -414,7 +415,7 @@ pub struct PciDevPm {
     runtime_suspended: AtomicBool,
     /// The runtime-PM owner (`dev->power` of a function whose PCI runtime
     /// PM layer is linked, [`crate::runtime_pm_pci::link_pci_dev_pm`]).
-    runtime: IrqSafeSpinLock<Option<Weak<crate::runtime_pm::RuntimePmDevice>>>,
+    runtime: IrqSafeSpinLock<Option<TcbWeak<crate::runtime_pm::RuntimePmDevice>>>,
     /// `pm_request_resume(&dev->dev)` for a PME the poll list found.
     resume_request: IrqSafeSpinLock<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -754,10 +755,10 @@ impl PciDevPm {
     /// Link (or unlink) the function's runtime-PM owner: its status is
     /// `pm_runtime_suspended` from now on, and `pm_request_resume` queues
     /// its resume (`RuntimePmDevice::request_resume`).
-    pub fn set_runtime_pm(&self, rpm: Option<&Arc<crate::runtime_pm::RuntimePmDevice>>) {
-        *self.runtime.lock() = rpm.map(Arc::downgrade);
+    pub fn set_runtime_pm(&self, rpm: Option<&TcbArc<crate::runtime_pm::RuntimePmDevice>>) {
+        *self.runtime.lock() = rpm.map(TcbArc::downgrade);
         let request: Option<Arc<dyn Fn() + Send + Sync>> = rpm.map(|rpm| {
-            let rpm = Arc::downgrade(rpm);
+            let rpm = TcbArc::downgrade(rpm);
             Arc::new(move || {
                 if let Some(rpm) = rpm.upgrade() {
                     let _ = rpm.request_resume();
@@ -770,7 +771,7 @@ impl PciDevPm {
     /// `pm_runtime_suspended(&dev->dev)`: the linked runtime-PM owner's
     /// status is `RPM_SUSPENDED`, else what a fixture set.
     pub fn pm_runtime_suspended(&self) -> bool {
-        let rpm = self.runtime.lock().as_ref().and_then(Weak::upgrade);
+        let rpm = self.runtime.lock().as_ref().and_then(TcbWeak::upgrade);
         match rpm {
             Some(rpm) => rpm.status() == crate::runtime_pm::RpmStatus::Suspended,
             None => self.runtime_suspended.load(Ordering::Acquire),

@@ -24,7 +24,6 @@ extern crate alloc;
 
 use alloc::rc::Rc;
 use narf_lib::tcb_arena::{TcbArc};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1026,7 +1025,7 @@ fn smoke_power_suspend_block_store_round_trip() -> TestResult {
     // (MemImageStore is offset-general and cannot see that class of
     // failure; that is why this fixture goes through the block
     // trait instead.)
-    let dev = Arc::new(RamBlockDevice::new(512, STORE_LEN));
+    let dev = TcbArc::new(RamBlockDevice::new(512, STORE_LEN));
     let mut store = BlockStore::new(dev);
     let image = pattern_image(5000);
     if svc.seal_image(&mut store, token_policy(), &image).is_err() {

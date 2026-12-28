@@ -8,6 +8,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -114,9 +115,9 @@ impl RuntimePmOps for Ops {
 fn device(
     name: &'static str,
     log: &Log,
-    parent: Option<Arc<RuntimePmDevice>>,
+    parent: Option<TcbArc<RuntimePmDevice>>,
     env: &Arc<ManualEnv>,
-) -> (Arc<RuntimePmDevice>, Arc<Ops>) {
+) -> (TcbArc<RuntimePmDevice>, Arc<Ops>) {
     let ops = Ops::new(name, log);
     let env: Arc<dyn RpmEnv> = env.clone();
     let dev = RuntimePmDevice::new(name, Some(ops.clone()), parent, env);
@@ -632,8 +633,8 @@ fn runtime_pm_accounting_stale_sample_cannot_recount_an_interval() -> TestResult
         fn now_ns(&self) -> u64 {
             self.0.load(Ordering::Acquire)
         }
-        fn queue_work(&self, _: Arc<RuntimePmDevice>) {}
-        fn arm_timer(&self, _: Arc<RuntimePmDevice>, _: u64) {}
+        fn queue_work(&self, _: TcbArc<RuntimePmDevice>) {}
+        fn arm_timer(&self, _: TcbArc<RuntimePmDevice>, _: u64) {}
     }
     let clock = Arc::new(Clock(core::sync::atomic::AtomicU64::new(0)));
     let device = RuntimePmDevice::new("accounting-order", None, None, clock.clone());

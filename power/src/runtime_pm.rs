@@ -37,6 +37,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use core::fmt;
 use core::future::Future;
@@ -138,9 +139,9 @@ pub trait RpmEnv: Send + Sync {
     /// Monotonic nanoseconds.
     fn now_ns(&self) -> u64;
     /// Run [`RuntimePmDevice::run_work`] later, in task context.
-    fn queue_work(&self, dev: Arc<RuntimePmDevice>);
+    fn queue_work(&self, dev: TcbArc<RuntimePmDevice>);
     /// Call [`RuntimePmDevice::timer_fn`] once `now_ns() >= expires_ns`.
-    fn arm_timer(&self, dev: Arc<RuntimePmDevice>, expires_ns: u64);
+    fn arm_timer(&self, dev: TcbArc<RuntimePmDevice>, expires_ns: u64);
 }
 
 /// The production environment: executor tasks and the timer wheel.
@@ -150,12 +151,12 @@ impl RpmEnv for SchedulerEnv {
     fn now_ns(&self) -> u64 {
         narf_time::monotonic_ns()
     }
-    fn queue_work(&self, dev: Arc<RuntimePmDevice>) {
+    fn queue_work(&self, dev: TcbArc<RuntimePmDevice>) {
         // On its own stack: the callbacks run firmware methods (`_PS0`, `_ON`)
         // that sleep, and wait for another task's.
         narf_scheduler::spawn_stackful(async move { dev.run_work().await });
     }
-    fn arm_timer(&self, dev: Arc<RuntimePmDevice>, expires_ns: u64) {
+    fn arm_timer(&self, dev: TcbArc<RuntimePmDevice>, expires_ns: u64) {
         narf_scheduler::spawn(async move {
             // Never fire early: the timer function ignores early calls, as
             // pm_suspend_timer_fn does, and an hrtimer never fires early.
@@ -239,7 +240,7 @@ pub struct RpmState {
 pub struct RuntimePmDevice {
     name: TcbString,
     ops: Option<Arc<dyn RuntimePmOps>>,
-    parent: Option<Arc<RuntimePmDevice>>,
+    parent: Option<TcbArc<RuntimePmDevice>>,
     env: Arc<dyn RpmEnv>,
     inner: IrqSafeSpinLock<Inner>,
 }
@@ -267,11 +268,11 @@ impl RuntimePmDevice {
     pub fn new(
         name: &str,
         ops: Option<Arc<dyn RuntimePmOps>>,
-        parent: Option<Arc<RuntimePmDevice>>,
+        parent: Option<TcbArc<RuntimePmDevice>>,
         env: Arc<dyn RpmEnv>,
-    ) -> Arc<Self> {
+    ) -> TcbArc<Self> {
         let no_callbacks = ops.is_none();
-        Arc::new(Self {
+        TcbArc::new(Self {
             name: TcbString::copy_from_str(name),
             ops,
             parent,
@@ -308,7 +309,7 @@ impl RuntimePmDevice {
     pub fn name(&self) -> &str {
         &self.name
     }
-    pub fn parent(&self) -> Option<&Arc<RuntimePmDevice>> {
+    pub fn parent(&self) -> Option<&TcbArc<RuntimePmDevice>> {
         self.parent.as_ref()
     }
 
@@ -429,7 +430,7 @@ impl RuntimePmDevice {
     /// `pm_runtime_disable` (`__pm_runtime_disable(dev, true)`): waits for a
     /// running transition, carries out a pending resume request first, then
     /// increments the disable depth and cancels pending requests.
-    pub async fn disable(self: &Arc<Self>) {
+    pub async fn disable(self: &TcbArc<Self>) {
         loop {
             let resume = {
                 let i = self.inner.lock();
@@ -464,7 +465,7 @@ impl RuntimePmDevice {
         self.inner.lock().ignore_children = enable;
     }
     /// `pm_runtime_forbid`: hold a usage reference and resume.
-    pub async fn forbid(self: &Arc<Self>) -> Result<RpmOk, RpmError> {
+    pub async fn forbid(self: &TcbArc<Self>) -> Result<RpmOk, RpmError> {
         {
             let mut i = self.inner.lock();
             if !i.runtime_auto {
@@ -477,7 +478,7 @@ impl RuntimePmDevice {
     }
     /// `pm_runtime_allow`: drop the `forbid` reference and queue an idle
     /// check (`RPM_AUTO | RPM_ASYNC`).
-    pub fn allow(self: &Arc<Self>) {
+    pub fn allow(self: &TcbArc<Self>) {
         let idle = {
             let mut i = self.inner.lock();
             if i.runtime_auto {
@@ -509,7 +510,7 @@ impl RuntimePmDevice {
     /// the policy flip and its usage reference take effect now, and the
     /// resume Linux runs synchronously is queued (`pm_request_resume`) to
     /// task context.
-    pub fn forbid_nowait(self: &Arc<Self>) -> Result<RpmOk, RpmError> {
+    pub fn forbid_nowait(self: &TcbArc<Self>) -> Result<RpmOk, RpmError> {
         {
             let mut i = self.inner.lock();
             if !i.runtime_auto {
@@ -524,7 +525,7 @@ impl RuntimePmDevice {
     /// device callbacks (sysfs `autosuspend_delay_ms_store`):
     /// `update_autosuspend`'s resume and `rpm_idle(RPM_AUTO)` are queued
     /// (`RPM_ASYNC`) instead of awaited.
-    pub fn set_autosuspend_delay_nowait(self: &Arc<Self>, delay_ms: i32) {
+    pub fn set_autosuspend_delay_nowait(self: &TcbArc<Self>, delay_ms: i32) {
         let resume = {
             let mut i = self.inner.lock();
             let (old_delay, old_use) = (i.autosuspend_delay_ms, i.use_autosuspend);
@@ -562,7 +563,7 @@ impl RuntimePmDevice {
         self.inner.lock().last_busy_ns = now;
     }
     /// `pm_runtime_set_autosuspend_delay` (with `update_autosuspend`).
-    pub async fn set_autosuspend_delay(self: &Arc<Self>, delay_ms: i32) {
+    pub async fn set_autosuspend_delay(self: &TcbArc<Self>, delay_ms: i32) {
         let (old_delay, old_use) = {
             let mut i = self.inner.lock();
             let old = (i.autosuspend_delay_ms, i.use_autosuspend);
@@ -572,7 +573,7 @@ impl RuntimePmDevice {
         self.update_autosuspend(old_delay, old_use).await;
     }
     /// `__pm_runtime_use_autosuspend`.
-    pub async fn use_autosuspend(self: &Arc<Self>, use_it: bool) {
+    pub async fn use_autosuspend(self: &TcbArc<Self>, use_it: bool) {
         let (old_delay, old_use) = {
             let mut i = self.inner.lock();
             let old = (i.autosuspend_delay_ms, i.use_autosuspend);
@@ -581,7 +582,7 @@ impl RuntimePmDevice {
         };
         self.update_autosuspend(old_delay, old_use).await;
     }
-    async fn update_autosuspend(self: &Arc<Self>, old_delay: i32, old_use: bool) {
+    async fn update_autosuspend(self: &TcbArc<Self>, old_delay: i32, old_use: bool) {
         let (use_it, delay) = {
             let i = self.inner.lock();
             (i.use_autosuspend, i.autosuspend_delay_ms)
@@ -614,13 +615,13 @@ impl RuntimePmDevice {
     }
     /// `pm_runtime_get_sync`: take a reference and resume. The reference is
     /// kept even when resume fails, as in Linux; the caller always puts.
-    pub async fn get_sync(self: &Arc<Self>) -> Result<RpmOk, RpmError> {
+    pub async fn get_sync(self: &TcbArc<Self>) -> Result<RpmOk, RpmError> {
         self.inner.lock().usage_count += 1;
         self.rpm_resume(RpmFlags::NONE).await
     }
     /// `pm_runtime_resume_and_get`: as `get_sync`, dropping the reference
     /// on failure.
-    pub async fn resume_and_get(self: &Arc<Self>) -> Result<RpmOk, RpmError> {
+    pub async fn resume_and_get(self: &TcbArc<Self>) -> Result<RpmOk, RpmError> {
         let result = self.get_sync().await;
         if result.is_err() {
             self.put_noidle();
@@ -629,7 +630,7 @@ impl RuntimePmDevice {
     }
     /// `pm_runtime_get` (`RPM_GET_PUT | RPM_ASYNC`): reference plus an
     /// asynchronous resume request.
-    pub fn get(self: &Arc<Self>) -> Result<RpmOk, RpmError> {
+    pub fn get(self: &TcbArc<Self>) -> Result<RpmOk, RpmError> {
         self.inner.lock().usage_count += 1;
         self.request_resume()
     }
@@ -648,7 +649,7 @@ impl RuntimePmDevice {
         Ok(true)
     }
     /// `pm_runtime_put` (`RPM_GET_PUT | RPM_ASYNC` idle).
-    pub fn put(self: &Arc<Self>) -> Result<RpmOk, RpmError> {
+    pub fn put(self: &TcbArc<Self>) -> Result<RpmOk, RpmError> {
         {
             let mut i = self.inner.lock();
             if Self::drop_usage(&mut i)? > 0 {
@@ -658,7 +659,7 @@ impl RuntimePmDevice {
         self.request(Request::Idle, RpmFlags::GET_PUT)
     }
     /// `pm_runtime_put_sync` (`RPM_GET_PUT` idle, synchronous).
-    pub async fn put_sync(self: &Arc<Self>) -> Result<RpmOk, RpmError> {
+    pub async fn put_sync(self: &TcbArc<Self>) -> Result<RpmOk, RpmError> {
         {
             let mut i = self.inner.lock();
             if Self::drop_usage(&mut i)? > 0 {
@@ -669,7 +670,7 @@ impl RuntimePmDevice {
     }
     /// `pm_runtime_put_autosuspend`: mark last busy, drop the reference and
     /// queue an autosuspend (`RPM_GET_PUT | RPM_ASYNC | RPM_AUTO`).
-    pub fn put_autosuspend(self: &Arc<Self>) -> Result<RpmOk, RpmError> {
+    pub fn put_autosuspend(self: &TcbArc<Self>) -> Result<RpmOk, RpmError> {
         self.mark_last_busy();
         {
             let mut i = self.inner.lock();
@@ -691,34 +692,34 @@ impl RuntimePmDevice {
     // ── Request entry points ─────────────────────────────────────────
 
     /// `pm_request_idle`.
-    pub fn request_idle(self: &Arc<Self>) -> Result<RpmOk, RpmError> {
+    pub fn request_idle(self: &TcbArc<Self>) -> Result<RpmOk, RpmError> {
         self.request(Request::Idle, RpmFlags::NONE)
     }
     /// `pm_request_resume`.
-    pub fn request_resume(self: &Arc<Self>) -> Result<RpmOk, RpmError> {
+    pub fn request_resume(self: &TcbArc<Self>) -> Result<RpmOk, RpmError> {
         self.request(Request::Resume, RpmFlags::NONE)
     }
     /// `pm_request_autosuspend`: mark last busy and queue an autosuspend.
-    pub fn request_autosuspend(self: &Arc<Self>) -> Result<RpmOk, RpmError> {
+    pub fn request_autosuspend(self: &TcbArc<Self>) -> Result<RpmOk, RpmError> {
         self.mark_last_busy();
         self.request(Request::Autosuspend, RpmFlags::AUTO)
     }
     /// `pm_runtime_idle`.
-    pub async fn idle(self: &Arc<Self>) -> Result<RpmOk, RpmError> {
+    pub async fn idle(self: &TcbArc<Self>) -> Result<RpmOk, RpmError> {
         self.rpm_idle(RpmFlags::NONE).await
     }
     /// `pm_runtime_suspend`.
-    pub async fn suspend(self: &Arc<Self>) -> Result<RpmOk, RpmError> {
+    pub async fn suspend(self: &TcbArc<Self>) -> Result<RpmOk, RpmError> {
         self.rpm_suspend(RpmFlags::NONE).await
     }
     /// `pm_runtime_autosuspend`: `pm_runtime_mark_last_busy` + suspend with
     /// `RPM_AUTO`.
-    pub async fn autosuspend(self: &Arc<Self>) -> Result<RpmOk, RpmError> {
+    pub async fn autosuspend(self: &TcbArc<Self>) -> Result<RpmOk, RpmError> {
         self.mark_last_busy();
         self.rpm_suspend(RpmFlags::AUTO).await
     }
     /// `pm_runtime_resume`.
-    pub async fn resume(self: &Arc<Self>) -> Result<RpmOk, RpmError> {
+    pub async fn resume(self: &TcbArc<Self>) -> Result<RpmOk, RpmError> {
         self.rpm_resume(RpmFlags::NONE).await
     }
     /// `pm_runtime_autosuspend_expiration`: the future expiry in ns, or 0.
@@ -742,7 +743,7 @@ impl RuntimePmDevice {
 
     /// An `RPM_ASYNC` request: the synchronous checks of `rpm_idle`,
     /// `rpm_suspend` or `rpm_resume`, then a queued `pm_runtime_work`.
-    fn request(self: &Arc<Self>, request: Request, flags: RpmFlags) -> Result<RpmOk, RpmError> {
+    fn request(self: &TcbArc<Self>, request: Request, flags: RpmFlags) -> Result<RpmOk, RpmError> {
         let now = self.env.now_ns();
         let mut d = Deferred::default();
         let result = {
@@ -766,7 +767,7 @@ impl RuntimePmDevice {
         self.apply(d);
         result
     }
-    fn apply(self: &Arc<Self>, d: Deferred) {
+    fn apply(self: &TcbArc<Self>, d: Deferred) {
         d.wake.into_iter().for_each(Waker::wake);
         if d.queue_work {
             self.env.queue_work(self.clone());
@@ -917,7 +918,7 @@ impl RuntimePmDevice {
     // ── Work and timer ───────────────────────────────────────────────
 
     /// `pm_runtime_work`: carry out the pending request.
-    pub async fn run_work(self: &Arc<Self>) {
+    pub async fn run_work(self: &TcbArc<Self>) {
         let request = {
             let mut i = self.inner.lock();
             if !i.request_pending {
@@ -941,7 +942,7 @@ impl RuntimePmDevice {
     }
     /// `pm_suspend_timer_fn`: if the armed expiry has passed, queue the
     /// (auto)suspend. Early or cancelled firings do nothing.
-    pub fn timer_fn(self: &Arc<Self>) {
+    pub fn timer_fn(self: &TcbArc<Self>) {
         let now = self.env.now_ns();
         let mut d = Deferred::default();
         {
@@ -964,7 +965,7 @@ impl RuntimePmDevice {
     // ── Core transitions ─────────────────────────────────────────────
 
     /// `rpm_idle` (synchronous form; `RPM_ASYNC` goes through `request`).
-    async fn rpm_idle(self: &Arc<Self>, flags: RpmFlags) -> Result<RpmOk, RpmError> {
+    async fn rpm_idle(self: &TcbArc<Self>, flags: RpmFlags) -> Result<RpmOk, RpmError> {
         if flags.contains(RpmFlags::ASYNC) {
             return self.request(Request::Idle, flags);
         }
@@ -992,7 +993,7 @@ impl RuntimePmDevice {
 
     /// `rpm_suspend`.
     fn rpm_suspend<'a>(
-        self: &'a Arc<Self>,
+        self: &'a TcbArc<Self>,
         flags: RpmFlags,
     ) -> Pin<Box<dyn Future<Output = Result<RpmOk, RpmError>> + Send + 'a>> {
         Box::pin(async move {
@@ -1091,7 +1092,7 @@ impl RuntimePmDevice {
         })
     }
     /// The `no_callback:` tail of `rpm_suspend`.
-    async fn suspended_ok(self: &Arc<Self>) -> Result<RpmOk, RpmError> {
+    async fn suspended_ok(self: &TcbArc<Self>) -> Result<RpmOk, RpmError> {
         let now = self.env.now_ns();
         let (deferred, parent) = {
             let mut i = self.inner.lock();
@@ -1125,7 +1126,7 @@ impl RuntimePmDevice {
 
     /// `rpm_resume`.
     pub(crate) fn rpm_resume<'a>(
-        self: &'a Arc<Self>,
+        self: &'a TcbArc<Self>,
         flags: RpmFlags,
     ) -> Pin<Box<dyn Future<Output = Result<RpmOk, RpmError>> + Send + 'a>> {
         Box::pin(async move {
@@ -1133,12 +1134,12 @@ impl RuntimePmDevice {
                 return self.request(Request::Resume, flags);
             }
             // The parent reference this call took (released at `out:`).
-            let mut parent_ref: Option<Arc<RuntimePmDevice>> = None;
+            let mut parent_ref: Option<TcbArc<RuntimePmDevice>> = None;
             let result = loop {
                 enum Next {
                     Out(Result<RpmOk, RpmError>),
                     Wait,
-                    ResumeParent(Arc<RuntimePmDevice>),
+                    ResumeParent(TcbArc<RuntimePmDevice>),
                     Callback(Option<Arc<dyn RuntimePmOps>>),
                 }
                 let now = self.env.now_ns();
@@ -1312,10 +1313,10 @@ impl Future for WaitTransition<'_> {
 /// dropping it marks the device busy and drops the reference.
 #[derive(Debug)]
 pub struct RpmActiveRef {
-    dev: Arc<RuntimePmDevice>,
+    dev: TcbArc<RuntimePmDevice>,
 }
 impl RpmActiveRef {
-    pub fn device(&self) -> &Arc<RuntimePmDevice> {
+    pub fn device(&self) -> &TcbArc<RuntimePmDevice> {
         &self.dev
     }
 }
@@ -1327,7 +1328,7 @@ impl Drop for RpmActiveRef {
 /// Take a reference, resume, and return the guard with the resume result;
 /// the guard holds the reference either way (as `amdgpu_drm_ioctl`, which
 /// puts after a failed `pm_runtime_get_sync`).
-pub async fn active_auto(dev: &Arc<RuntimePmDevice>) -> (RpmActiveRef, Result<RpmOk, RpmError>) {
+pub async fn active_auto(dev: &TcbArc<RuntimePmDevice>) -> (RpmActiveRef, Result<RpmOk, RpmError>) {
     let result = dev.get_sync().await;
     (RpmActiveRef { dev: dev.clone() }, result)
 }
@@ -1342,8 +1343,8 @@ pub struct ManualEnv {
 #[derive(Default)]
 struct ManualInner {
     now_ns: u64,
-    work: TcbVec<Arc<RuntimePmDevice>>,
-    timers: TcbVec<(u64, Arc<RuntimePmDevice>)>,
+    work: TcbVec<TcbArc<RuntimePmDevice>>,
+    timers: TcbVec<(u64, TcbArc<RuntimePmDevice>)>,
 }
 impl fmt::Debug for ManualEnv {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1408,10 +1409,10 @@ impl RpmEnv for ManualEnv {
     fn now_ns(&self) -> u64 {
         self.inner.lock().now_ns
     }
-    fn queue_work(&self, dev: Arc<RuntimePmDevice>) {
+    fn queue_work(&self, dev: TcbArc<RuntimePmDevice>) {
         self.inner.lock().work.push(dev);
     }
-    fn arm_timer(&self, dev: Arc<RuntimePmDevice>, expires_ns: u64) {
+    fn arm_timer(&self, dev: TcbArc<RuntimePmDevice>, expires_ns: u64) {
         self.inner.lock().timers.push((expires_ns, dev));
     }
 }

@@ -25,7 +25,7 @@ use alloc::boxed::Box;
 use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::{Arc};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -153,7 +153,7 @@ pub(super) fn build(df: &TcbArc<Devfreq>) -> Result<Arc<DevfreqCooling>, FsError
     let name: &'static str = Box::leak(String::into_boxed_str(format!("devfreq-{}", df.name())));
     Ok(Arc::new(DevfreqCooling {
         name,
-        devfreq: Arc::downgrade(df),
+        devfreq: TcbArc::downgrade(df),
         freq_table: freq_table.into_iter().collect(),
         state: AtomicU32::new(0),
         req_max_freq,

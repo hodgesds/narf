@@ -69,7 +69,6 @@
 
 use alloc::string::String;
 use narf_lib::tcb_arena::{TcbArc};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 

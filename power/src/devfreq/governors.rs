@@ -34,11 +34,11 @@ use super::{
 /// each registered by its own `subsys_initcall`.
 pub(super) fn builtin() -> [TcbArc<dyn Governor>; 5] {
     [
-        Arc::new(SimpleOndemand),
-        Arc::new(Performance),
-        Arc::new(Powersave),
-        Arc::new(Userspace),
-        Arc::new(Passive),
+        TcbArc::new(SimpleOndemand),
+        TcbArc::new(Performance),
+        TcbArc::new(Powersave),
+        TcbArc::new(Userspace),
+        TcbArc::new(Passive),
     ]
 }
 
@@ -338,7 +338,7 @@ async fn cpufreq_register(df: &TcbArc<Devfreq>) -> Result<(), FsError> {
     }
     let g = df.lock().await;
     df.state.lock().cpu_data = data.into_iter().collect();
-    CPUFREQ_FOLLOWERS.lock().push(Arc::downgrade(df));
+    CPUFREQ_FOLLOWERS.lock().push(TcbArc::downgrade(df));
     g.update_target(0).await
 }
 
@@ -346,7 +346,7 @@ async fn cpufreq_register(df: &TcbArc<Devfreq>) -> Result<(), FsError> {
 async fn cpufreq_unregister(df: &TcbArc<Devfreq>) {
     CPUFREQ_FOLLOWERS
         .lock()
-        .retain(|w| w.strong_count() > 0 && !core::ptr::eq(w.as_ptr(), Arc::as_ptr(df)));
+        .retain(|w| w.strong_count() > 0 && !core::ptr::eq(w.as_ptr(), TcbArc::as_ptr(df)));
     let _g = df.lock().await;
     df.state.lock().cpu_data.clear();
 }
@@ -355,7 +355,7 @@ async fn cpufreq_unregister(df: &TcbArc<Devfreq>) {
 /// slows down and after it speeds up (`devfreq_passive_notifier_call`),
 /// under the child's lock taken inside the parent's.
 fn devfreq_register(df: &TcbArc<Devfreq>, parent: &TcbArc<Devfreq>) {
-    let weak = Arc::downgrade(df);
+    let weak = TcbArc::downgrade(df);
     let id = parent.register_transition_notifier(Arc::new(move |t, freqs| {
         let weak = weak.clone();
         Box::pin(async move {
