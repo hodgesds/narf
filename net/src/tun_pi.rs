@@ -316,13 +316,65 @@ mod kernel_smoke {
     }
     kernel_test_in!("net/tun", smoke_tun_detach_leaves_nothing_under_the_name);
 
+    /// A bridge or a route hands a tap frames from a driver's receive path,
+    /// and the reader of `/dev/net/tun` runs in a domain of its own: neither
+    /// the device nor a queued packet may belong to one of them.
+    fn smoke_tun_queue_is_shared_across_domains() -> TestResult {
+        use narf_lib::id::DomainId;
+        use narf_scheduler::domain_scope::NestedDomainScope;
+        const TAP: &str = "tunxdom0";
+        let run = || -> Result<(), &'static str> {
+            let id = {
+                let _ioctl = NestedDomainScope::enter(DomainId::DRIVER_0);
+                tun_set_iff(TAP, IFF_TAP | IFF_NO_PI, &admin())
+                    .map_err(|_| "no tap device")?
+                    .0
+            };
+            {
+                let _receive = NestedDomainScope::enter(DomainId::DRIVER_1);
+                for _ in 0..4 {
+                    tun_hard_start_xmit(
+                        id,
+                        &[0x5a; 60],
+                        crate::TxMeta::default(),
+                        iface::TxSkbInfo::default(),
+                    )
+                    .map_err(|_| "the frame was not queued")?;
+                }
+            }
+            let shared = DEVS.lock().iter().find(|d| d.id == id).map(|d| {
+                d.queue.len() == 4
+                    && d.queue
+                        .iter()
+                        .all(|packet| narf_memory::is_shared(packet.as_slice()))
+            });
+            if shared != Some(true) {
+                return Err("a queued packet belongs to the domain that sent it");
+            }
+            let mut buf = [0u8; 128];
+            let _reader = NestedDomainScope::enter(DomainId::DRIVER_0);
+            match tun_read(id, &mut buf) {
+                Ok(60) if buf[..60] == [0x5a; 60] => Ok(()),
+                _ => Err("the reader got another packet"),
+            }
+        };
+        let result = run();
+        let _ = tun_delete(TAP);
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!("net/tun", smoke_tun_queue_is_shared_across_domains);
+
     /// `register_netdevice` and `unregister_netdevice` tell `RTNLGRP_LINK`.
     /// A persistent device has its carrier only while a file is attached
     /// (`tun_set_iff`, `__tun_detach`).
     fn smoke_tun_link_messages_and_carrier() -> TestResult {
         use crate::netlink_route::{RTM_DELLINK, RTM_NEWLINK};
         const NAME: &str = "tunlink-msg0";
-        static SEEN: IrqSafeSpinLock<Vec<(u64, u16)>> = IrqSafeSpinLock::new(Vec::new());
+        static SEEN: narf_lib::sync::IrqSafeSpinLock<Vec<(u64, u16)>> =
+            narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
         fn sink(net_ns_id: u64, _group_mask: u32, message: &[u8]) {
             // Only this device's messages.
             if message.windows(NAME.len()).any(|w| w == NAME.as_bytes()) {
@@ -396,7 +448,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::{iface, netlink_route};
 
@@ -466,7 +518,9 @@ struct TunDev {
     queue: TcbVec<Vec<u8>>,
 }
 
-static DEVS: IrqSafeSpinLock<TcbVec<TunDev>> = IrqSafeSpinLock::new(TcbVec::new());
+/// Shared memory: `/dev/net/tun` runs in the net drivers' domain, and the
+/// stack queues packets here from whichever domain transmits.
+static DEVS: SharedRegistryLock<TcbVec<TunDev>> = SharedRegistryLock::new(TcbVec::new());
 static NR_DEVS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -838,14 +892,14 @@ pub fn tun_readable(id: u64) -> bool {
 /// Chardev write: inject one packet as a received frame
 /// (`tun_get_user` → `netif_rx`).
 pub fn tun_write(id: u64, packet: &[u8]) -> Result<usize, i32> {
-    let dev = DEVS
+    let (name, kind, flags) = DEVS
         .lock()
         .iter()
         .find(|d| d.id == id)
-        .cloned()
+        .map(|d| (d.name.clone(), d.kind, d.flags))
         .ok_or(ENODEV)?;
-    let name = dev.name.as_str();
-    let frame: Vec<u8> = match dev.kind {
+    let name = name.as_str();
+    let frame: Vec<u8> = match kind {
         TunKind::Tap => {
             if packet.len() < crate::pkt::ETH_HDR_LEN {
                 return Err(EINVAL);
@@ -853,7 +907,7 @@ pub fn tun_write(id: u64, packet: &[u8]) -> Result<usize, i32> {
             packet.to_vec()
         }
         TunKind::Tun => {
-            let (proto, ip) = if dev.flags & IFF_NO_PI != 0 {
+            let (proto, ip) = if flags & IFF_NO_PI != 0 {
                 if packet.is_empty() {
                     return Err(EINVAL);
                 }

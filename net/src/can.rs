@@ -497,6 +497,8 @@ pub fn register_device(
     fd_capable: bool,
     device: Arc<dyn CanDevice>,
 ) -> Result<(String, u32), i32> {
+    narf_memory::debug_assert_shared(&*device);
+    let _stack = crate::crossing::into_stack();
     let name = crate::iface::register_with_driver(
         pattern,
         [0u8; 6],
@@ -643,6 +645,7 @@ pub fn restart_device(ifindex: u32) -> Result<(), i32> {
 /// in their error filter receive the error frame. Drivers
 /// call this from their interrupt/poll path.
 pub fn report_state(dev: DevUid, state: CanState) {
+    let _stack = crate::crossing::into_stack();
     let (name, up, ifindex) = {
         let mut devices = DEVICES.lock();
         let Some(entry) = devices.iter_mut().find(|e| e.dev == dev) else {
@@ -1051,6 +1054,7 @@ static CAN_TIMER_WORK: narf_scheduler::workqueue::DelayedWork =
     );
 
 fn can_timer_fn(_: narf_scheduler::workqueue::WorkRef) {
+    let _stack = crate::crossing::into_stack();
     TIMER_ARMED.store(false, Ordering::Release);
     tick(now_ns());
 }
@@ -3286,6 +3290,7 @@ fn enqueue_locked(inner: &mut SockInner, message: CanMessage) -> bool {
         return false;
     }
     inner.rmem += charge;
+    narf_memory::debug_assert_shared(message.data.as_slice());
     inner.queue.push_back(message);
     true
 }
@@ -4104,6 +4109,18 @@ impl CanSock {
         }
     }
 
+    /// Test-only: whether every domain can read what is queued.
+    #[cfg(feature = "kernel-test")]
+    pub(crate) fn __queue_is_shared(&self) -> bool {
+        let inner = self.inner.lock();
+        !inner.queue.is_empty()
+            && narf_memory::is_shared(inner.queue.as_slices().0)
+            && inner
+                .queue
+                .iter()
+                .all(|message| narf_memory::is_shared(message.data.as_slice()))
+    }
+
     /// Protocol release: leave the fan-out set, cancel
     /// tasks and sessions. A validated J1939 NAME/address
     /// assignment outlives the socket, as in Linux.
@@ -4183,6 +4200,7 @@ impl CanSock {
 /// A frame arrived from the wire of `dev`: count it and fan
 /// out to the sockets.
 pub fn deliver_rx(dev: DevUid, frame: &CanFrame) {
+    let _stack = crate::crossing::into_stack();
     let ifindex = {
         let mut devices = DEVICES.lock();
         let Some(entry) = devices.iter_mut().find(|e| e.dev == dev) else {

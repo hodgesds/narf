@@ -452,6 +452,8 @@ type Entry = (Arc<dyn HardwareClock>, TcbArc<ClockState>);
 static CLOCKS: IrqSafeSpinLock<TcbVec<Option<Entry>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 pub fn register(clock: Arc<dyn HardwareClock>) -> u32 {
+    // `/dev/ptpN` and `clock_gettime` call through it.
+    narf_memory::debug_assert_shared(&*clock);
     let state = TcbArc::new(ClockState {
         pins: IrqSafeSpinLock::new(clock.pin_config().into_iter().collect()),
         queues: IrqSafeSpinLock::new(TcbVec::new()),
@@ -616,7 +618,8 @@ impl ClockHandle {
     /// Linux `ptp_open`: a fresh event queue, every channel selected.
     /// Dropping the queue unsubscribes it.
     pub fn subscribe(&self) -> Arc<EventQueue> {
-        let q = Arc::new(EventQueue::new());
+        // Filled by the clock's driver, read through `/dev/ptpN`.
+        let q = narf_lib::sync::shared_arc(EventQueue::new());
         let mut queues = self.state.queues.lock();
         queues.retain(|w| w.strong_count() > 0);
         queues.push(Arc::downgrade(&q));

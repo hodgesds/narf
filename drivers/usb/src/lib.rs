@@ -567,9 +567,14 @@ async fn wake_suspended_nic_ports(controller: &xhci::Xhci) {
     // nested in DRIVER_0 across their awaits.
     let _scope =
         narf_scheduler::domain_scope::StackfulNestedScope::enter(narf_lib::id::DomainId::DRIVER_0);
-    r8152::wake_suspended_ports(controller).await;
-    cdc_ncm::wake_suspended_ports(controller).await;
-    cdc_ecm::wake_suspended_ports(controller).await;
+    // What a resume rebuilds, a queue or a control buffer, belongs to an
+    // interface that syscalls and the receive tasks use: shared memory.
+    narf_lib::sync::shared_alloc_polls(async {
+        r8152::wake_suspended_ports(controller).await;
+        cdc_ncm::wake_suspended_ports(controller).await;
+        cdc_ecm::wake_suspended_ports(controller).await;
+    })
+    .await;
 }
 
 /// Retry interval for a controller reset that could not run.

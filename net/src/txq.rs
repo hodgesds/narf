@@ -505,7 +505,8 @@ impl TxQueue {
             .clamp(stop_thrs, usable);
         // A queue registered from a module/driver domain is locked
         // from syscall and DRIVER_0 TX alike; its lists/qdisc state
-        // live in TCB-arena containers.
+        // live in TCB-arena containers, and the queue itself is shared.
+        let _stack = crate::crossing::into_stack();
         Arc::new_cyclic(|me| Self {
             geometry,
             stop_thrs,
@@ -747,6 +748,7 @@ impl TxQueue {
     /// runs the qdisc (`net_tx_action` → `qdisc_run`), then resumes
     /// connections, which transmit. Returns the connections resumed.
     pub fn run_wakeups(&self) -> usize {
+        let _stack = crate::crossing::into_stack();
         if !self.wake_pending.swap(false, Ordering::SeqCst) {
             return 0;
         }
@@ -1817,6 +1819,7 @@ fn net_tx_action_work(r: WorkRef) {
 /// (`qdisc_run`); a deactivated one is only unlisted. A qdisc that cannot
 /// finish schedules itself again (`qdisc_run_end`).
 pub fn net_tx_action(cpu: usize) {
+    let _stack = crate::crossing::into_stack();
     let Some(out) = OUTPUT_QUEUES.get(cpu) else {
         return;
     };
@@ -1912,6 +1915,7 @@ pub fn linkwatch_do_dev(dev: &crate::iface::NetIfaceSnapshot) {
 /// A driver installed or replaced its transmit-queue contract: an up
 /// device's new queues take the state the link watch gave the device.
 pub fn linkwatch_attach(dev: &crate::iface::NetIfaceSnapshot) {
+    let _stack = crate::crossing::into_stack();
     linkwatch_do_dev(dev);
 }
 
@@ -1999,6 +2003,7 @@ pub fn root_qdisc_id(driver: &Arc<dyn TxBackpressure>) -> &'static str {
 /// `tx_queue_len`; frames past the new length are freed, the newest first
 /// (`ptr_ring_resize`).
 pub fn dev_qdisc_change_tx_queue_len(dev: &crate::iface::NetIfaceSnapshot) {
+    let _stack = crate::crossing::into_stack();
     for_each_tx_queue(dev, |q| {
         if q.qdisc_kind() != QdiscKind::PfifoFast {
             return;
@@ -2254,6 +2259,7 @@ fn tx_pool_grow_work(_: WorkRef) {
 
 /// Grow every pool waiting; the buffers added.
 pub fn tx_pool_grow_run() -> usize {
+    let _stack = crate::crossing::into_stack();
     let pools = core::mem::replace(&mut *POOL_GROW.lock(), [const { None }; MAX_POOL_GROW]);
     let mut added = 0;
     for pool in pools.into_iter().flatten() {

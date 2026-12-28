@@ -1040,6 +1040,7 @@ fn handle_echo_reply(net_ns_id: u64, src_ip: [u8; 4], icmp_body: &[u8], meta: Ec
             },
         };
         rx.rmem += reply.truesize();
+        narf_memory::debug_assert_shared(reply.payload.as_slice());
         rx.replies.push_back(reply);
         sock.sync_readiness(&rx);
     }

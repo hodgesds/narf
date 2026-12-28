@@ -152,6 +152,9 @@ impl XdpFrameBuf {
         mem_type: XdpMemType,
         mem: Box<dyn Send>,
     ) -> Result<Self, i32> {
+        // The frame may be freed by another device or CPU, in any domain.
+        narf_memory::debug_assert_shared(frags.as_slice());
+        narf_memory::debug_assert_shared(&*mem);
         // Assure headroom is available for storing info.
         if info.headroom.saturating_sub(info.metasize) < XDP_FRAME_SIZE as u32
             || frags.len() > XDP_MAX_FRAGS

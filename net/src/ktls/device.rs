@@ -200,6 +200,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// is not registered. The entry goes with the interface, not with a move to
 /// another namespace.
 pub fn set_tlsdev_ops(name: &str, ops: Arc<dyn TlsDevOps>) -> bool {
+    let _stack = crate::crossing::into_stack();
+    narf_memory::debug_assert_shared(&*ops);
     let Some(dev) = crate::iface::lookup(name) else {
         return false;
     };

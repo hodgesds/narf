@@ -110,6 +110,9 @@ pub mod bypass;
 pub mod can;
 pub mod cbpf;
 mod creator;
+mod crossing;
+#[cfg(feature = "kernel-test")]
+mod crossing_tests;
 pub mod dhcp;
 pub mod dns;
 pub mod dummy;
@@ -889,6 +892,7 @@ impl<I: Interface + 'static> RegisterControl<'_, I> {
         self,
     ) -> Result<Result<Cap<NetIface, Write>, ControlRegisterError>, narf_capabilities::CapError>
     {
+        let _stack = crate::crossing::into_stack();
         let name = String::from(self.iface.name());
         let namespace = self.iface.control_namespace();
         if namespace.is_none()
@@ -987,6 +991,7 @@ impl Registry {
         iface: I,
     ) -> Result<Cap<NetIface, Write>, RegisterError> {
         authority.check_live()?;
+        let _stack = crate::crossing::into_stack();
         let name = String::from(iface.name());
         let control_namespace = iface.control_namespace();
         let mut q = self.inner.lock();

@@ -94,6 +94,7 @@ static BACKLOG: [IrqSafeSpinLock<Backlog>; MAX_CPUS] = [const {
 /// The security path of a packet around `frame` does not carry over
 /// (`skb_scrub_packet`).
 pub(crate) fn netif_rx(dev: &NetIfaceSnapshot, mut frame: Vec<u8>, entry: Entry) -> bool {
+    let _stack = crate::crossing::into_stack();
     // `local_bh_disable`: the task that receives the CPU's backlog keeps the
     // CPU until the round is over.
     let _bh = narf_scheduler::preempt_disable();
@@ -106,6 +107,7 @@ pub(crate) fn netif_rx(dev: &NetIfaceSnapshot, mut frame: Vec<u8>, entry: Entry)
                 iface::note_rx_drop(&dev.name, 1);
                 return false;
             }
+            narf_memory::debug_assert_shared(frame.as_slice());
             backlog.queue.push_back(Waiting {
                 net_ns_id: dev.net_ns_id,
                 dev: dev.uid,
@@ -126,6 +128,7 @@ pub(crate) fn netif_rx(dev: &NetIfaceSnapshot, mut frame: Vec<u8>, entry: Entry)
 /// `process_backlog`: receive up to [`DEV_WEIGHT`] waiting frames. `true`
 /// when none is left and the queue is released.
 fn process_backlog(cpu: usize) -> bool {
+    let _stack = crate::crossing::into_stack();
     let _bh = narf_scheduler::preempt_disable();
     for _ in 0..DEV_WEIGHT {
         let next = {

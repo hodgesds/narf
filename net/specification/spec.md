@@ -4807,6 +4807,12 @@ and judged all that TCP still holds.
 - A frame buffer is owned by exactly one holder at a time — either
   the driver domain (pre-RX / post-TX completion) or the consumer
   (post-RX / pre-TX submit).
+- What the stack keeps is shared memory, whichever domain called it. A
+  driver enters with its own rights, and the entry opens a
+  shared-allocation window until it returns (`src/crossing.rs`): queued
+  frames, neighbour entries, socket and registry state never belong to
+  the driver's domain. Registries of driver objects assert that the object
+  they are given is shared.
 - No L3+ parsing happens in the kernel. Packets are opaque bytes
   across the contract.
 - `IfaceRegistry` is read-mostly; updates (interface add/remove)

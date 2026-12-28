@@ -230,3 +230,36 @@ A new driver uses `DeviceTimer` and `WakerList` rather than a `TimerList` or a
 which such code deadlocked: waiting for a timer callback inside that callback
 (the last reference to the device went away there), and waking or dropping a
 waker with the list locked.
+
+## From a driver into the network stack
+
+A receive pump, a transmit completion, a watchdog, a USB wake or an ioctl of
+`/dev/net/tun` runs in the network drivers' domain and calls into the stack.
+What the stack allocates there is not the driver's: a queued frame is read by a
+system call, a neighbour entry by a timer, a link message by a daemon. So the
+step is made once, at the entrance: `net::crossing::into_stack` opens a
+shared-allocation window for as long as the stack runs. The driver's rights
+stay in force, since the stack reads the frame that the driver owns.
+
+| Entrance or state | How |
+|---|---|
+| receive: `iface::on_rx_frame*`, `on_native_rx*`, `RxBatch`, `rx_handler*`, GRO flush, backlog, monitor capture, `can::deliver_rx` | `into_stack` |
+| transmit and its completions: `iface::send_on*`, `xmit_*`, `net_tx_action`, `complete_tx_timestamp` | `into_stack` |
+| workers of the net domain: watchdog, neighbour and FDB ageing, IPv6 GC, CAN timer, qdisc change | `into_stack` |
+| a driver's report: carrier, MTU, address, queues, registration and removal | `into_stack` and the guard of the interface registry |
+| virtio-net's pumps, USB network wake, the Wi-Fi watchdog step, ethtool's port identification | `narf_lib::sync::shared_alloc_polls` around every poll |
+| messages to netlink and mgmt sockets, wakes of I/O waiters | a window in the sink |
+| rfkill, tun, vhost, wireless and Bluetooth registries | `SharedRegistryLock` |
+| a Bluetooth controller's core | `CoreScope`: the input domain's rights and a window |
+| what a BPF program's run grows (map storage, traces, rings) | a window in `bpf::domain::enter` and `enter_storage` |
+
+A registry of objects that others call through checks its argument with
+`narf_memory::debug_assert_shared`: network device operations (transmit,
+control, open and stop, XDP, XFRM, TLS, MACsec, flow steering, MII time
+stamps), CAN and Bluetooth controllers, wireless interfaces and hardware
+clocks. The queues of packet, UDP, ping and CAN sockets and the backlog check
+the bytes that they take.
+
+A new entrance into the stack that can run in a driver's domain starts with
+`into_stack`. A driver task that shares its state with system calls wraps its
+future in `shared_alloc_polls`.

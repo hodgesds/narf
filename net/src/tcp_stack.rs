@@ -459,6 +459,7 @@ fn rx_handler_with(
     meta: &crate::RxMeta,
     queue: Option<u16>,
 ) {
+    let _stack = crate::crossing::into_stack();
     if frame.len() < ETH_HDR_LEN {
         return;
     }
@@ -752,6 +753,7 @@ fn ipv6_deliver_locally(net_ns_id: u64, body: &[u8]) -> bool {
 /// the RX pump parks, so coalesced data is never stranded waiting for the next
 /// segment that may not arrive.
 pub fn gro_flush() {
+    let _stack = crate::crossing::into_stack();
     crate::gro::gro_flush();
 }
 

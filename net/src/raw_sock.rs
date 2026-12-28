@@ -915,6 +915,7 @@ impl PacketSock {
         if !spkt {
             g.tp_packets = g.tp_packets.wrapping_add(1);
         }
+        narf_memory::debug_assert_shared(record.data.as_slice());
         g.queue.push_back(record);
         drop(g);
         // `sk->sk_data_ready(sk)`: a rising POLL_IN edge, plus an
@@ -1901,6 +1902,7 @@ impl crate::sock_tstamp::ErrQueue for PacketSock {
                 data: skb.data,
             };
             g.rmem += truesize;
+            narf_memory::debug_assert_shared(record.data.as_slice());
             g.timestamp_queue.push_back(record);
             self.sync_readiness(&g);
         }

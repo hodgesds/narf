@@ -1249,6 +1249,7 @@ pub fn deliver_in(
     if q.len() >= opts.rcvbuf {
         return;
     }
+    narf_memory::debug_assert_shared(dg.payload.as_slice());
     q.push_back(dg);
 }
 

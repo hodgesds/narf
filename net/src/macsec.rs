@@ -793,6 +793,8 @@ static OFFLOADS: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(TcbVec::new())
 /// `false` when `iface` is not registered. Unregistering the interface
 /// drops it.
 pub fn set_macsec_offload(iface: &str, ops: Arc<dyn MacsecOffload>) -> bool {
+    let _stack = crate::crossing::into_stack();
+    narf_memory::debug_assert_shared(&*ops);
     if crate::iface::lookup(iface).is_none() {
         return false;
     }
@@ -896,6 +898,7 @@ pub(crate) fn __macsec_pn_wrapped(secy: &SecY, tx_sa: &TxSa) {
 /// being active and, while `secy` protects frames, the SecY stops being
 /// operational. `secy` is any view of the live SecY.
 pub fn macsec_pn_wrapped(secy: &SecY, tx_sa: &TxSa) {
+    let _stack = crate::crossing::into_stack();
     let _lock = tx_sa.pn_lock();
     __macsec_pn_wrapped(secy, tx_sa);
 }

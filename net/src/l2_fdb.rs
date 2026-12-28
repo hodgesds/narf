@@ -248,6 +248,7 @@ static AGE_WORK: workqueue::DelayedWork = workqueue::DelayedWork::new_in_domain(
 );
 
 fn age_fn(_: workqueue::WorkRef) {
+    let _stack = crate::crossing::into_stack();
     let now = now_ms();
     crate::bridge::age_tables(now);
     crate::vxlan::vxlan_tick(now);
