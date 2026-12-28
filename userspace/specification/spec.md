@@ -4949,16 +4949,21 @@ socket is released or its connection ends (a failed connect,
 that (`SOCK_BINDPORT_LOCK`, `SOCK_BINDADDR_LOCK`).
 
 `socket/tcp_port.rs` holds the TCP ports that sockets of either family are bound
-to. `bind` is `EADDRINUSE` when another socket of the family has the port, an
-address that overlaps and a compatible device, unless both set `SO_REUSEPORT`
+to. `bind` is `EADDRINUSE` when another socket has the port, an address that
+overlaps and a compatible device, unless both set `SO_REUSEPORT`
 and have one uid, or both set `SO_REUSEADDR` and the other one does not listen
-(`inet_bind_conflict`). With `IP_BIND_ADDRESS_NO_PORT`, `bind` to port 0 takes
-the address alone, and `connect` or `listen` the port. Connections count like
-sockets that do not listen, for as long as they have the port: the ones a closed
-listener has accepted, the ones `connect` gave a port, and those in TIME-WAIT,
-whose uid no longer matters. `listen` asks for the port once more by the same
-rule (`inet_csk_listen_start`): it is `EADDRINUSE` when another socket that
-shares the port by `SO_REUSEADDR` listens already, or after `shutdown` while a
+(`inet_bind_conflict`). Two addresses overlap when a packet can come to both
+(`inet_rcv_saddr_equal`, `BindAddr::overlaps` in `socket/inet_port.rs`), for
+which an AF_INET6 socket is an IPv4 one on a v4-mapped address, and one of
+either family on `::` without `IPV6_V6ONLY`. A socket that was on `::` and has
+an IPv6 peer keeps AF_INET ones off `0.0.0.0` still (`LOOPBACK4_IPV6`). With
+`IP_BIND_ADDRESS_NO_PORT`, `bind` to port 0 takes the address alone, and
+`connect` or `listen` the port. Connections count like sockets that do not
+listen, for as long as they have the port: the ones a closed listener has
+accepted, the ones `connect` gave a port, and those in TIME-WAIT, whose uid no
+longer matters. `listen` asks for the port once more by the same rule
+(`inet_csk_listen_start`): it is `EADDRINUSE` when another socket that shares
+the port by `SO_REUSEADDR` listens already, or after `shutdown` while a
 connection that the socket accepted is open and does not set `SO_REUSEADDR`.
 
 `/proc/sys/net/ipv4/{ip_local_port_range, ip_local_reserved_ports,
@@ -4991,8 +4996,9 @@ address; a client bound to a different interface has no route there
 (`ENETUNREACH`), and without a listener for it the connection is
 `ECONNREFUSED`.
 
-An AF_INET6 stream socket binds to an address of this host only
-(`EADDRNOTAVAIL`, unless `IPV6_FREEBIND` or `IPV6_TRANSPARENT` is set). `connect`
+An AF_INET6 stream or datagram socket binds to an address of this host only
+(`EADDRNOTAVAIL`, unless `IPV6_FREEBIND` or `IPV6_TRANSPARENT` is set; a
+datagram socket also to a multicast one). `connect`
 keeps the bound address and port and uses the routes of the bound interface. A
 link-local address in `bind` or `connect` needs an interface: a nonzero
 `sin6_scope_id` binds the socket to it, and with none, or in `connect` with
@@ -5002,6 +5008,21 @@ or AF_INET6 stream socket is still bound to what `bind` gave it. `getsockname`,
 `getpeername` and `accept` report that interface as the `sin6_scope_id` of a
 link-local address. `SO_BINDTODEVICE` on a connection to another host moves it
 to that interface.
+
+An AF_INET6 stream socket also carries IPv4 (`socket/inet_connect.rs`). `connect`
+to `::ffff:a.b.c.d` opens an IPv4 connection as an AF_INET socket does
+(`tcp_v6_connect`, `ipv6_mapped`): the packets, the routes, the netfilter hooks
+and the port that it takes are IPv4's, and a bound v4-mapped address is its
+source. With `IPV6_V6ONLY`, which a bind to an IPv6 address sets, it is
+`ENETUNREACH`; from a v4-mapped address to an IPv6 one it is `EAFNOSUPPORT`, and
+to `::` it goes to 127.0.0.1. A listener on `::` without `IPV6_V6ONLY` takes IPv4
+connections too, from this host and from others, and one on a v4-mapped address
+those to that address (`tcp_v6_mapped_child`). Of the listeners on one address an
+AF_INET one takes an IPv4 connection before an AF_INET6 one, and one on the
+address before one on any (`compute_score`). The accepted socket has the family
+of its listener, whatever that of the connecting one; `accept`, `getsockname`,
+`getpeername`, `/proc/net/tcp6` and `sock_diag` give the addresses of an AF_INET6
+socket v4-mapped.
 
 Two stream sockets share a port, for AF_INET and AF_INET6 alike, when they are
 bound to distinct interfaces, when both have `SO_REUSEPORT` and one uid
@@ -5146,29 +5167,77 @@ not arise from truncating an IPv6 address into the IPv4 table. The
 reported on received datagrams, and used as the outbound interface selector.
 `IPV6_V6ONLY` requires a full integer option and may be changed only before
 the socket owns a local port, matching `do_ipv6_setsockopt`'s `inet_num`
-guard; connected stream sockets and raw sockets have one too. A datagram bind
+guard; connected stream sockets and raw sockets have one too. A new AF_INET6
+socket has the value of `/proc/sys/net/ipv6/bindv6only` (`inet6_create`), and a
+`bind` to an address that is neither `::` nor v4-mapped sets the option
+(`__inet6_bind`). A datagram bind
 reads the option, and looks whether the socket is bound, with
 `INET6_DGRAM_BOUND` locked, and stores the port before it unlocks. The option is
 checked and stored with that lock and `state` held, so neither comes in the
 middle of the other. A connect autobinds first, and then checks the option
-against a mapped peer. With V6ONLY disabled, IPv4-mapped destinations use the canonical IPv4
-UDP route/ARP/checksum path and IPv4 receive fallback reports the peer as
-`::ffff:a.b.c.d`; V6ONLY rejects a mapped bind with `EINVAL` and mapped
-connect/send with `ENETUNREACH`.
-IPv4 and dual-stack IPv6 UDP bindings share one atomic cross-family port
-reservation space. This mirrors Linux's `udp_v4_get_port` and
+against a mapped peer. V6ONLY rejects a mapped bind with `EINVAL`, mapped
+connect/send with `ENETUNREACH`, and a connect to an AF_INET address with
+`EAFNOSUPPORT`.
+
+Without V6ONLY an AF_INET6 datagram socket carries IPv4 as an AF_INET one does.
+It receives IPv4 datagrams, from this host and from others, on `::` and on a
+v4-mapped address, and reports the peer as `::ffff:a.b.c.d`. `connect`, `sendto`
+and `sendmsg` to a v4-mapped address or with an AF_INET `sockaddr` go the way of
+an AF_INET socket (`udp_sendmsg4`, `ip4_datagram_route`): its routes, options
+(`IP_TOS`, `IP_TTL`, `IP_MULTICAST_*`), control messages (`IP_PKTINFO`,
+`IP_TTL`, `IP_TOS`), errors and in-host delivery. `IPV6_PKTINFO` names the
+source then only as a v4-mapped address (`EINVAL`, `ip_cmsg_send`). What a
+socket sends over IPv4 is from an address of this host, whether the socket is
+bound to it or `IP_PKTINFO` names it (`ENETUNREACH`,
+`ip_route_output_key_hash_rcu`), unless it has `IP_TRANSPARENT`; over IPv6
+`IPV6_PKTINFO` names one of this host's (`EINVAL`, `ip6_datagram_send_ctl`),
+unless it may bind any. An AF_UNSPEC address counts as none, and `::` is this
+host, 127.0.0.1 for a socket bound to a v4-mapped address, which reaches no IPv6
+one (`EAFNOSUPPORT`). `socket/udp_demux.rs` decides for both families who gets a
+datagram: the socket on its address before one on any, and of those a connected
+one, one bound to the interface and then an AF_INET one first (`compute_score`);
+a `SO_REUSEPORT` group, the sockets of one uid, shares the flows. A datagram to
+an IPv4 group or broadcast address goes to every matching socket of both
+families (`__udp4_lib_mcast_deliver`), and an ICMP error to the one that would
+get the answer.
+
+With an IPv4 datagram `recvmsg` on an AF_INET6 socket gives `IPV6_PKTINFO` with
+the v4-mapped destination, if asked for, and then the IPv4 control messages that
+the socket asked for with its `IPPROTO_IP` options, but not `IPV6_HOPLIMIT`,
+`IPV6_TCLASS` and `IPV6_ORIGDSTADDR`, which come with IPv6 ones
+(`udpv6_recvmsg`). An error about an IPv4 datagram, which the socket asks for
+with `IP_RECVERR`, is an `IPV6_RECVERR` message with v4-mapped addresses
+(`ipv6_recv_error`). A raw IPv6 socket carries no IPv4 (`EADDRNOTAVAIL` from
+`bind`).
+
+`IPV6_ADDRFORM` with AF_INET makes a TCP or UDP socket that is connected to a
+v4-mapped address an AF_INET one for good (`socket/addrform.rs`).
+`SocketFile::family` is the family that a socket has now, `domain` the one it was
+made with. The socket keeps its connection, port, options and the IPv4 datagrams
+that wait, leaves its IPv6 groups, and has AF_INET addresses, options and
+`SO_DOMAIN`. It is `ENOTCONN` for a socket without a peer, `EADDRNOTAVAIL` for one
+with an IPv6 peer, `EBUSY` with a `TCP_ULP` or in a sockmap, and `ENOPROTOOPT` for
+a raw socket. It alone locks both tables of bound UDP sockets at once, the IPv6
+one first.
+
+IPv4 and IPv6 UDP bindings share one atomic port reservation space
+(`socket/inet_port.rs`). This mirrors Linux's `udp_v4_get_port` and
 `udp_v6_get_port` convergence on `udp_lib_get_port` and its primary
 `udp_hslot::lock`: an IPv4 wildcard conflicts with a non-V6ONLY IPv6 wildcard,
-while a V6ONLY reservation remains independent. NARF's family demux lock may
-nest the reservation lock, but the reservation layer never enters either
-family table, providing a fixed lock order without an IPv4/IPv6 ABBA path.
+while a V6ONLY reservation remains independent. Sockets that both set
+`SO_REUSEADDR`, or both `SO_REUSEPORT` with one uid, or that are bound to
+different interfaces share a port (`udp_lib_lport_inuse`), by the options that
+they have at the time of the test. The uid is the one of the socket (`sk_uid`).
+NARF's family demux lock may nest the reservation lock, but the reservation
+layer never enters either family table, providing a fixed lock order without an
+IPv4/IPv6 ABBA path.
 
 **Lock order of a socket.** `lock_sock` of Linux is two spinlocks here. A
 socket's `state` (what it is bound and connected to, its queues) is taken
 before its `options` (what `setsockopt` stored), never with `options` held.
 The bound UDP sockets of a family (`INET_DGRAM_BOUND`, `INET6_DGRAM_BOUND`)
 come before both; TCP's listeners, and then its bind records, come after
-`state` and before `options`. A path that needs one lock after the other lets
+`state` and before `options`, as the UDP port reservations do. A path that needs one lock after the other lets
 go of the first. An option that goes by the connection, such as `TCP_INFO`,
 `IP_MTU`, `IPV6_V6ONLY` or `TCP_WINDOW_CLAMP` with 0, looks at `state` first and
 keeps it until the value is read or stored, so that no `connect` or `listen`

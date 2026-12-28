@@ -116,6 +116,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::leaf_lock::LeafLock;
+
 use super::central;
 use super::{
     canary_arm, canary_matches, canary_on_alloc, canary_set_fresh, canary_word, class_for,
@@ -154,8 +156,8 @@ const SLAB_VA_WORDS: usize = SLAB_PAGES_PER_DOMAIN / 64;
 /// Which window pages of each domain are claimed (mapped or being
 /// mapped). One bit per page; the mapping itself is the record of
 /// which frame backs a claimed page (`window_phys` walks it).
-static SLAB_VA_USED: [IrqSafeSpinLock<[u64; SLAB_VA_WORDS]>; N_DOMAINS] =
-    [const { IrqSafeSpinLock::new([0; SLAB_VA_WORDS]) }; N_DOMAINS];
+static SLAB_VA_USED: [LeafLock<[u64; SLAB_VA_WORDS]>; N_DOMAINS] =
+    [const { LeafLock::new([0; SLAB_VA_WORDS]) }; N_DOMAINS];
 
 const fn slab_window_base(domain: DomainId) -> u64 {
     SLAB_BASE + (domain.raw() as u64) * SLAB_STRIDE
@@ -419,6 +421,18 @@ fn with_owner_rights<R>(domain: DomainId, f: impl FnOnce() -> R) -> R {
     narf_lib::sync::without_interrupts(|| with_owner_rights_pinned(domain, f))
 }
 
+/// [`with_owner_rights`] for the domain that `block`, a live heap block of
+/// any kind, belongs to; `f` runs as it is for a shared one.
+pub(crate) fn with_block_owner_rights<R>(block: *const u8, f: impl FnOnce() -> R) -> R {
+    if !crate::domain_heap::is_protected() {
+        return f();
+    }
+    match crate::heap_backend::allocation_domain(block) {
+        Some(domain) if domain != DomainId::FRAME => with_owner_rights(domain, f),
+        _ => f(),
+    }
+}
+
 /// [`with_owner_rights`] with the IRQ/preempt pin already held.
 fn with_owner_rights_pinned<R>(domain: DomainId, f: impl FnOnce() -> R) -> R {
     if !crate::domain_heap::is_protected() {
@@ -653,8 +667,8 @@ enum DeferredPush {
     Full,
 }
 
-static DEFERRED: [IrqSafeSpinLock<DeferredRing>; N_DOMAINS] =
-    [const { IrqSafeSpinLock::new(DeferredRing::new()) }; N_DOMAINS];
+static DEFERRED: [LeafLock<DeferredRing>; N_DOMAINS] =
+    [const { LeafLock::new(DeferredRing::new()) }; N_DOMAINS];
 
 /// Drain `domain`'s deferred cross-domain frees onto its central
 /// lists. Runs on the owner's next allocation and before reclaim,
@@ -1065,16 +1079,15 @@ struct QuarantineEntry {
 
 const QUARANTINE_REGISTRY: usize = 256;
 
-static QUARANTINE_ENTRIES: IrqSafeSpinLock<[QuarantineEntry; QUARANTINE_REGISTRY]> =
-    IrqSafeSpinLock::new(
-        [QuarantineEntry {
-            ptr: 0,
-            domain: 0,
-            charged: 0,
-            alloc_size: 0,
-            align: 0,
-        }; QUARANTINE_REGISTRY],
-    );
+static QUARANTINE_ENTRIES: LeafLock<[QuarantineEntry; QUARANTINE_REGISTRY]> = LeafLock::new(
+    [QuarantineEntry {
+        ptr: 0,
+        domain: 0,
+        charged: 0,
+        alloc_size: 0,
+        align: 0,
+    }; QUARANTINE_REGISTRY],
+);
 
 /// Charge `bytes` of live usage with no limit check: the quarantine
 /// charge. Usage deliberately goes over `limit_bytes` — the limit
@@ -1734,7 +1747,7 @@ struct LargeEntry {
     pages: usize,
 }
 
-static LARGE_ENTRIES: IrqSafeSpinLock<[LargeEntry; LARGE_REGISTRY]> = IrqSafeSpinLock::new(
+static LARGE_ENTRIES: LeafLock<[LargeEntry; LARGE_REGISTRY]> = LeafLock::new(
     [LargeEntry {
         base: 0,
         phys: 0,

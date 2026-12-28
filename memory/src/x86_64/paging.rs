@@ -1036,6 +1036,7 @@ pub(crate) unsafe fn flush_user_tlb_local() {
 /// CPL=0 only. Callers relying on this for frame-reuse safety must
 /// call it BEFORE freeing the frames the walk unmapped.
 pub unsafe fn flush_user_tlb_all_cpus() {
+    crate::leaf_lock::assert_none_held("every CPU's TLB flushed");
     narf_lib::sync::without_interrupts(|| {
         // SAFETY: forwarded CPL=0 contract.
         unsafe { flush_user_tlb_local() };
@@ -1178,6 +1179,7 @@ pub fn __range_pt_walks_for_test() -> u64 {
 
 #[inline]
 pub(crate) fn pt_lock_for(pml4_phys: PhysAddr) -> &'static narf_lib::sync::IrqSafeSpinLock<()> {
+    crate::leaf_lock::assert_none_held("page tables changed");
     // Roots are page-aligned; index by the page number's low bits.
     &PT_LOCKS[((pml4_phys.raw() >> 12) as usize) & (PT_LOCK_SHARDS - 1)].0
 }

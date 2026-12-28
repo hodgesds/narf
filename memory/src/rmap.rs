@@ -1617,3 +1617,8 @@ mod tests {
     }
     kernel_test_in!("memory/rmap", smoke_rmap_frames_independent);
 }
+
+fn smoke_rmap_can_grow_under_its_lock() -> narf_kernel_test::TestResult {
+    crate::tcb_arena::grows_under(|| RMAP[0].map.lock())
+}
+narf_kernel_test::kernel_test_in!("memory/tcb_arena", smoke_rmap_can_grow_under_its_lock);

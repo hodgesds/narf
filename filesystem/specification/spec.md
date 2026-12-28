@@ -5211,7 +5211,9 @@ administers the namespace the owner's mode bits (`net_ctl_permissions`).
 The raw IPv4 and IPv6 tables enumerate raw IP sockets with their creator UID,
 inode and IP protocol in the local port column. The multicast tables show
 interface indices, group addresses and device membership counts for the
-selected namespace, including implicit all-hosts and all-nodes groups.
+selected namespace, including implicit all-hosts and all-nodes groups, and in `igmp6`
+the solicited-node groups of the addresses and those of all routers. `mcfilter6` has its
+heading alone.
 
 `/proc/net/tcp` rows follow Linux `get_tcp4_sock` column order through the
 congestion-window and slow-start-threshold tail. Timer, probe, RTO, delayed-ACK,
@@ -5235,9 +5237,11 @@ pages of a protocol in all namespaces, and `orphan` its closed connections
 (`narf_net::sk_mem`, `narf_net::tcp::mem`).
 `/proc/net/netstat` emits positionally paired `TcpExt`, `IpExt`, and
 `MPTcpExt` header/value rows; `TcpExt` has every Linux column, 0 where NARF
-does not count. `/proc/net/snmp6` uses Linux's one-counter-per-line
-format. Both consume the namespace-scoped SNMP snapshot and leave unavailable
-extended statistics at zero.
+does not count. It consumes the namespace-scoped SNMP snapshot and leaves unavailable
+extended statistics at zero. `/proc/net/snmp6` and `/proc/net/dev_snmp6/<dev>` use
+Linux's one-counter-per-line format; `procfs::net::install_snmp6(fn(ns,
+Option<device>) -> String)` installs what they show. A program sees in `dev_snmp6` the
+devices of its network namespace, by their names there.
 The supported surface and known partial projections are tracked in
 `filesystem/PROCFS_LINUX_COMPAT_AUDIT.md`.
 
@@ -5531,13 +5535,16 @@ device's, and those that the socket layer registers for itself
 (`net/core/rps_default_mask`, `net/ipv4/ping_group_range`,
 `net/vsock/child_ns_mode`) are its reader's network
 namespace's; the others hold for the machine, where Linux has them once for each
-network namespace. The initial namespace may write everything, another one the keys
-of its own devices (`lo`'s are shared). Any other write is `EPERM`, and one to a
+network namespace. `net/ipv6/conf` is that of the namespace whose task opens a file:
+its `all`, `default` and `lo` too, which a new namespace starts with as
+`net/core/devconf_inherit_init_net` says, and which its root may write
+(`narf_lib::sysctl::ipv6`). Of the rest the initial namespace may write everything,
+another one the keys of its own devices (`lo`'s are shared). Any other write is `EPERM`, and one to a
 device that is gone is `ENOENT`; reads are not restricted. `conf` has the
 directories of the devices of the reader's namespace, `all`, `default` and `lo`
 only: `install_device_names(DeviceNames { net, key, shown })` tells the namespace of a
 device, its key from its name, and its name from its key. A
-device's file in `/proc/net/bonding` and `/proc/net/vlan` is in that of its
+device's file in `/proc/net/bonding`, `/proc/net/vlan` and `/proc/net/dev_snmp6` is in that of its
 namespace only (`ProcFile::net_ns_id`).
 
 ### 3.13 Pid sysctls

@@ -655,6 +655,8 @@ use core::future::Future;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::uvc_probe::StreamingInterface;
+
 /// Transport exposed by a VideoStreaming alternate setting.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum UvcStreamingTransport {
@@ -712,11 +714,8 @@ pub struct UvcDevice {
     /// alternate setting. Bind retains these until PROBE/COMMIT tells
     /// the driver how much payload bandwidth to request.
     pub streaming_endpoints: Vec<UvcStreamingEndpoint>,
-    /// Parsed VideoStreaming format table retained from bind. The
-    /// STREAMON composition maps the S_FMT-committed V4L2 format back
-    /// to UVC (format index, frame index, frame interval) through this
-    /// table; the V4L2 `FmtEntry` table alone has already dropped the
-    /// UVC indices negotiation needs.
+    /// Parsed VideoStreaming format table retained from bind, by which the
+    /// camera's PROBE answers are corrected.
     pub formats: Vec<narf_drivers_video::uvc::StreamFormat>,
     /// Endpoint whose xHCI context has been configured and whose
     /// alternate setting has been selected, if streaming is active.
@@ -750,11 +749,11 @@ pub struct UvcDevice {
     /// targeted the stream being replaced, so activation clears it.
     pub capture_stop_requested: bool,
     /// `bcdUVC` from the VC HEADER descriptor (0x0100 when the header
-    /// could not be parsed). Drives the PROBE/COMMIT wire length:
-    /// 34 bytes for UVC 1.1+, 26 bytes otherwise.
+    /// could not be parsed). Drives the PROBE/COMMIT wire length
+    /// ([`VsProbeCommit::len_for`]).
     pub uvc_version: u16,
     /// Device clock frequency in Hz from the VC HEADER descriptor
-    /// (0 when unknown). Offered as `dwClockFrequency` on 1.1+ PROBE.
+    /// (0 when unknown).
     pub clock_frequency: u32,
     /// Index of the xHCI controller the camera is on
     /// ([`UvcTransport::controller_id`]); `slot_id` is only unique within it.
@@ -1129,15 +1128,16 @@ pub fn parse_vc_control_units(vc_cs_blob: &[u8]) -> VcControlUnits {
 
 pub use crate::uvc_ctrl::BoundUvcControl;
 
-/// The VideoControl interface's EP0 on a live (or fixture) transport, as the
-/// shared control code ([`crate::uvc_ctrl`]) addresses it.
-struct VcPipe<'t, T: UvcTransport> {
+/// The EP0 of a live (or fixture) transport, as the code for the controls of
+/// a VideoControl ([`crate::uvc_ctrl`]) or VideoStreaming interface
+/// ([`crate::uvc_probe`]) addresses it.
+struct UvcPipe<'t, T: UvcTransport> {
     transport: &'t T,
     slot_id: u8,
-    vc_iface: u8,
+    interface: u8,
 }
 
-impl<T: UvcTransport> crate::uvc_ctrl::UvcControlPipe for VcPipe<'_, T> {
+impl<T: UvcTransport> crate::uvc_ctrl::UvcControlPipe for UvcPipe<'_, T> {
     fn get<'a>(
         &'a self,
         request: u8,
@@ -1153,7 +1153,7 @@ impl<T: UvcTransport> crate::uvc_ctrl::UvcControlPipe for VcPipe<'_, T> {
                     bm_request_type(request),
                     request,
                     w_value(selector),
-                    w_index(unit, self.vc_iface),
+                    w_index(unit, self.interface),
                     buf,
                 )
                 .await
@@ -1175,7 +1175,7 @@ impl<T: UvcTransport> crate::uvc_ctrl::UvcControlPipe for VcPipe<'_, T> {
                     bm_request_type(SET_CUR),
                     SET_CUR,
                     w_value(selector),
-                    w_index(unit, self.vc_iface),
+                    w_index(unit, self.interface),
                     data,
                 )
                 .await
@@ -1199,10 +1199,10 @@ pub async fn query_uvc_controls<T: UvcTransport>(
     let (ct, pu) = parse_vc_control_units(vc_cs_blob);
     let (ct_unit_id, ct_bitmap) = ct.unwrap_or((0, 0));
     let (pu_unit_id, pu_bitmap) = pu.unwrap_or((0, 0));
-    let pipe = VcPipe {
+    let pipe = UvcPipe {
         transport,
         slot_id,
-        vc_iface,
+        interface: vc_iface,
     };
     let bound =
         crate::uvc_ctrl::query_controls(&pipe, pu_unit_id, pu_bitmap, ct_unit_id, ct_bitmap).await;
@@ -1249,10 +1249,10 @@ pub async fn control_get_with<T: UvcTransport>(
     id: u32,
 ) -> Result<i32, i64> {
     let (control_id, len, slot_id, vc_iface, pu_unit_id, ct_unit_id) = bound_control_for(node, id)?;
-    let pipe = VcPipe {
+    let pipe = UvcPipe {
         transport,
         slot_id,
-        vc_iface,
+        interface: vc_iface,
     };
     crate::uvc_ctrl::get_value(&pipe, control_id, len, pu_unit_id, ct_unit_id).await
 }
@@ -1269,10 +1269,10 @@ pub async fn control_set_with<T: UvcTransport>(
     value: i32,
 ) -> Result<i32, i64> {
     let (control_id, len, slot_id, vc_iface, pu_unit_id, ct_unit_id) = bound_control_for(node, id)?;
-    let pipe = VcPipe {
+    let pipe = UvcPipe {
         transport,
         slot_id,
-        vc_iface,
+        interface: vc_iface,
     };
     crate::uvc_ctrl::set_value(&pipe, control_id, len, pu_unit_id, ct_unit_id, value).await
 }
@@ -1311,8 +1311,6 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
     // Advertise the camera's real formats/resolutions by parsing its
     // VideoStreaming class-specific descriptors; fall back to the default table
     // (inside register_video_with_formats) if the probe or parse yields nothing.
-    // The parsed table itself is retained on the device: STREAMON maps the
-    // S_FMT-committed format back to UVC indices through it.
     let probe = narf_drivers_video::uvc::probe_uvc(cfg).ok();
     let stream_formats = probe
         .as_ref()
@@ -1321,8 +1319,7 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
         })
         .unwrap_or_default();
     // The VC HEADER is the first class-specific VC descriptor; its bcdUVC
-    // selects the PROBE/COMMIT wire length and its clock feeds
-    // dwClockFrequency on 1.1+ PROBE. Unparseable → 1.0 behaviour.
+    // selects the PROBE/COMMIT wire length. Unparseable → 1.0 behaviour.
     let (uvc_version, clock_frequency) = probe
         .as_ref()
         .and_then(|p| VcHeader::parse(&p.vc_cs_blob).ok())
@@ -1341,8 +1338,25 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
         Some(p) => query_uvc_controls(transport, slot_id, vc_iface, &p.vc_cs_blob).await,
         None => (Vec::new(), 0, 0),
     };
-    let video_node =
-        narf_drivers_video::devfs_bridge::register_video_with_formats("USB Video Device", formats);
+    let vs = StreamingInterface {
+        max_payload: max_isochronous_payload(&streaming_endpoints, vs_iface),
+        formats: stream_formats,
+        uvc_version,
+    };
+    // Some cameras misbehave unless this is the first request to the
+    // interface (`uvc_video_init`).
+    let _ = select_alternate_setting(transport, slot_id, vs_iface, 0).await;
+    let pipe = UvcPipe {
+        transport,
+        slot_id,
+        interface: vs_iface,
+    };
+    let control = vs.defaults(&pipe).await;
+    let video_node = narf_drivers_video::devfs_bridge::register_video_with_formats(
+        "USB Video Device",
+        formats,
+        control,
+    );
     narf_drivers_video::devfs_bridge::set_controls(
         video_node,
         bound_controls.iter().map(|b| b.state).collect(),
@@ -1355,7 +1369,7 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
         vc_iface,
         vs_iface,
         streaming_endpoints,
-        formats: stream_formats,
+        formats: vs.formats,
         active_stream: None,
         negotiated: None,
         video_node,
@@ -1495,6 +1509,43 @@ pub fn find_video_streaming_iso_in_ep(cfg: &[u8]) -> u8 {
         .into_iter()
         .find(|endpoint| endpoint.transport == UvcStreamingTransport::Isochronous)
         .map_or(0, |endpoint| endpoint.dci)
+}
+
+/// The most that an isochronous alternate setting of the interface carries in
+/// an interval, `None` if it has no such setting.
+pub(crate) fn max_isochronous_payload(
+    endpoints: &[UvcStreamingEndpoint],
+    interface_number: u8,
+) -> Option<u32> {
+    endpoints
+        .iter()
+        .filter(|endpoint| endpoint.interface_number == interface_number)
+        .filter(|endpoint| endpoint.transport == UvcStreamingTransport::Isochronous)
+        .map(|endpoint| endpoint.max_payload_size)
+        .max()
+}
+
+/// Standard SET_INTERFACE.
+async fn select_alternate_setting<T: UvcTransport>(
+    transport: &T,
+    slot_id: u8,
+    interface: u8,
+    setting: u8,
+) -> Result<(), UvcError> {
+    transport
+        .control_out(
+            slot_id,
+            crate::control::RT_DIR_OUT
+                | crate::control::RT_TYPE_STANDARD
+                | crate::control::RT_RECIP_INTERFACE,
+            crate::control::REQ_SET_INTERFACE,
+            u16::from(setting),
+            u16::from(interface),
+            &[],
+        )
+        .await
+        .map(|_| ())
+        .map_err(|_| UvcError::SetInterfaceFailed)
 }
 
 /// Choose the least-bandwidth isoch alternate that can carry the
@@ -1647,19 +1698,8 @@ pub async fn activate_video_stream_with<T: UvcTransport>(
         .configure_endpoints(slot_id, &[endpoint_config])
         .await
         .map_err(|_| UvcError::ConfigureEndpointFailed)?;
-    transport
-        .control_out(
-            slot_id,
-            crate::control::RT_DIR_OUT
-                | crate::control::RT_TYPE_STANDARD
-                | crate::control::RT_RECIP_INTERFACE,
-            crate::control::REQ_SET_INTERFACE,
-            u16::from(endpoint.alternate_setting),
-            u16::from(endpoint.interface_number),
-            &[],
-        )
-        .await
-        .map_err(|_| UvcError::SetInterfaceFailed)?;
+    let (interface, setting) = (endpoint.interface_number, endpoint.alternate_setting);
+    select_alternate_setting(transport, slot_id, interface, setting).await?;
 
     let mut devices = UVC_DEVICES.lock();
     let device = devices
@@ -1720,19 +1760,7 @@ pub async fn deactivate_video_stream_with<T: UvcTransport>(
         (device.slot_id, device.active_stream.take())
     };
     if let Some(endpoint) = active {
-        transport
-            .control_out(
-                slot_id,
-                crate::control::RT_DIR_OUT
-                    | crate::control::RT_TYPE_STANDARD
-                    | crate::control::RT_RECIP_INTERFACE,
-                crate::control::REQ_SET_INTERFACE,
-                0,
-                u16::from(endpoint.interface_number),
-                &[],
-            )
-            .await
-            .map_err(|_| UvcError::SetInterfaceFailed)?;
+        select_alternate_setting(transport, slot_id, endpoint.interface_number, 0).await?;
     }
     Ok(())
 }
@@ -1742,6 +1770,20 @@ pub async fn deactivate_video_stream_with<T: UvcTransport>(
 pub struct UvcNegotiatedStream {
     pub control: VsProbeCommit,
     pub endpoint: UvcStreamingEndpoint,
+}
+
+/// Slot, interface number and controls of the streaming interface of the
+/// device at registry index `idx`.
+fn streaming_interface(idx: usize) -> Result<(u8, u8, StreamingInterface), UvcError> {
+    let devices = UVC_DEVICES.lock();
+    let device = devices.get(idx).filter(|device| !device.detached);
+    let device = device.ok_or(UvcError::NotVideo)?;
+    let vs = StreamingInterface {
+        formats: device.formats.clone(),
+        uvc_version: device.uvc_version,
+        max_payload: max_isochronous_payload(&device.streaming_endpoints, device.vs_iface),
+    };
+    Ok((device.slot_id, device.vs_iface, vs))
 }
 
 /// Store the device-accepted Probe/Commit control on the device
@@ -1758,8 +1800,7 @@ fn retain_negotiated_stream(idx: usize, accepted: VsProbeCommit) {
     }
 }
 
-/// Run the version-aware negotiation sequence (26-byte UVC 1.0,
-/// 34-byte UVC 1.1+ per the device's VC HEADER `bcdUVC`), then configure
+/// Ask the camera for `desired` and commit it to its answer, then configure
 /// and select the least-bandwidth isochronous alternate that satisfies the
 /// device-accepted maximum payload size (bulk fallback when none
 /// qualifies), and start the capture pump.
@@ -1778,113 +1819,56 @@ pub async fn negotiate_and_activate_video_stream(
 
 /// Transport-generic core of [`negotiate_and_activate_video_stream`] —
 /// everything except the capture-pump spawn, so fixtures can drive the
-/// pump themselves. If activation fails after COMMIT succeeded, the
-/// VideoStreaming interface is returned to its zero-bandwidth
-/// alternate setting (best effort) before the error propagates: the
-/// device must not be left committed to a stream nobody opened.
+/// pump themselves.
 pub async fn negotiate_and_activate_video_stream_with<T: UvcTransport>(
     transport: &T,
     idx: usize,
     desired: VsProbeCommit,
 ) -> Result<UvcNegotiatedStream, UvcError> {
-    let (slot_id, vs_iface, uvc_version) = {
-        let devices = UVC_DEVICES.lock();
-        let device = devices
-            .get(idx)
-            .filter(|device| !device.detached)
-            .ok_or(UvcError::NotVideo)?;
-        (device.slot_id, device.vs_iface, device.uvc_version)
+    let (slot_id, interface, vs) = streaming_interface(idx)?;
+    let pipe = UvcPipe {
+        transport,
+        slot_id,
+        interface,
     };
-    // The wire length follows the device's VC HEADER bcdUVC, not the
-    // caller's struct: a 1.1+ device must never receive a truncated
-    // 26-byte PROBE, and a 1.0 device must never receive 34 bytes.
-    let probe_len = VsProbeCommit::len_for(uvc_version);
-    let request_type_out = crate::control::RT_DIR_OUT
-        | crate::control::RT_TYPE_CLASS
-        | crate::control::RT_RECIP_INTERFACE;
-    let request_type_in = crate::control::RT_DIR_IN
-        | crate::control::RT_TYPE_CLASS
-        | crate::control::RT_RECIP_INTERFACE;
-    let desired_bytes = desired.encode_for(uvc_version);
-    transport
-        .control_out(
-            slot_id,
-            request_type_out,
-            VS_REQ_SET_CUR,
-            VS_PROBE_CONTROL,
-            u16::from(vs_iface),
-            &desired_bytes,
-        )
-        .await
-        .map_err(|_| UvcError::ProbeFailed)?;
-
-    let mut accepted_bytes = [0u8; VsProbeCommit::LEN_V15];
-    let accepted_len = transport
-        .control_in(
-            slot_id,
-            request_type_in,
-            VS_REQ_GET_CUR,
-            VS_PROBE_CONTROL,
-            u16::from(vs_iface),
-            &mut accepted_bytes,
-        )
-        .await
-        .map_err(|_| UvcError::ProbeFailed)?;
-    if accepted_len < probe_len {
-        return Err(UvcError::ProbeFailed);
-    }
-    let accepted = VsProbeCommit::decode(&accepted_bytes[..accepted_len])
-        .map_err(|_| UvcError::ProbeFailed)?;
-    // GET_CUR version validation (#1244, UVC 1.5 §4.3.1.1): a 34-byte
-    // response carries version fields, and the device's preferred
-    // version must lie inside its own declared [min, max] range. A
-    // malformed triple is a negotiation failure, not a COMMIT:
-    // committing it verbatim would lock in a payload version the
-    // device never offered. 26-byte (1.0) responses carry no version
-    // fields and skip this check.
-    if accepted_len >= VsProbeCommit::LEN_V15 && !accepted.accepted_versions_valid() {
-        return Err(UvcError::ProbeFailed);
-    }
+    let accepted = vs.exchange(&pipe, &desired).await;
+    let accepted = accepted.map_err(|_| UvcError::ProbeFailed)?;
     // GET_CUR framing validation (#2503, UVC 1.5 §4.3.1.1 Table
     // 4-47): a stream-based device answering D1 (EOF) without D0
     // (FID), or any reserved framing bit, is a device error — fail
     // negotiation instead of committing a combination the
     // reassembler would silently honour. Scoped to stream-based
     // formats: for known frame-based formats the table says this
-    // control "is ignored". 26-byte (1.0) responses carry no
-    // framing byte and skip this check.
-    if accepted_len >= VsProbeCommit::LEN_V15 && !accepted.accepted_framing_valid() {
-        let stream_based = {
-            let devices = UVC_DEVICES.lock();
-            devices
-                .get(idx)
-                .filter(|device| !device.detached)
-                .map(|device| {
-                    device.formats.iter().any(|f| {
-                        f.format_index == accepted.format_index
-                            && f.pixel_fmt == narf_drivers_video::uvc::PixelFmt::StreamBased
-                    })
-                })
-                .unwrap_or(false)
-        };
-        if stream_based {
-            return Err(UvcError::ProbeFailed);
-        }
+    // control "is ignored".
+    let stream_based = vs.formats.iter().any(|f| {
+        f.format_index == accepted.format_index
+            && f.pixel_fmt == narf_drivers_video::uvc::PixelFmt::StreamBased
+    });
+    if stream_based && !accepted.accepted_framing_valid() {
+        return Err(UvcError::ProbeFailed);
     }
-    // COMMIT carries the device-accepted values at the same version
-    // length — including the device's 1.1+ clock and version fields.
-    let accepted_encoded = accepted.encode_for(uvc_version);
-    transport
-        .control_out(
-            slot_id,
-            request_type_out,
-            VS_REQ_SET_CUR,
-            VS_COMMIT_CONTROL,
-            u16::from(vs_iface),
-            &accepted_encoded,
-        )
-        .await
-        .map_err(|_| UvcError::CommitFailed)?;
+    commit_and_activate_video_stream_with(transport, idx, accepted).await
+}
+
+/// `uvc_video_start_streaming`: commit the camera to `accepted`, which is an
+/// answer of its to a PROBE, then configure and select the alternate setting
+/// that carries it. If that fails after COMMIT succeeded, the VideoStreaming
+/// interface is returned to its zero-bandwidth alternate setting (best effort)
+/// before the error propagates: the device must not be left committed to a
+/// stream nobody opened.
+pub async fn commit_and_activate_video_stream_with<T: UvcTransport>(
+    transport: &T,
+    idx: usize,
+    accepted: VsProbeCommit,
+) -> Result<UvcNegotiatedStream, UvcError> {
+    let (slot_id, interface, vs) = streaming_interface(idx)?;
+    let pipe = UvcPipe {
+        transport,
+        slot_id,
+        interface,
+    };
+    let committed = vs.commit(&pipe, &accepted).await;
+    committed.map_err(|_| UvcError::CommitFailed)?;
 
     let endpoint = match activate_video_stream_with(
         transport,
@@ -1895,20 +1879,8 @@ pub async fn negotiate_and_activate_video_stream_with<T: UvcTransport>(
     {
         Ok(endpoint) => endpoint,
         Err(e) => {
-            // Unwind the commit: best-effort SET_INTERFACE to the
-            // zero-bandwidth alternate before reporting the failure.
-            let _ = transport
-                .control_out(
-                    slot_id,
-                    crate::control::RT_DIR_OUT
-                        | crate::control::RT_TYPE_STANDARD
-                        | crate::control::RT_RECIP_INTERFACE,
-                    crate::control::REQ_SET_INTERFACE,
-                    0,
-                    u16::from(vs_iface),
-                    &[],
-                )
-                .await;
+            // Unwind the commit.
+            let _ = select_alternate_setting(transport, slot_id, interface, 0).await;
             return Err(e);
         }
     };
@@ -2499,87 +2471,42 @@ pub fn uvc_index_for_video_node(node: usize) -> Option<usize> {
         .position(|device| !device.detached && device.video_node == node)
 }
 
-/// Build the desired VS PROBE payload for the S_FMT-committed format.
-///
-/// The V4L2 format is mapped back through the format table retained at
-/// bind (the advertised `FmtEntry` table has no UVC indices). The
-/// frame interval is `interval` (100 ns units, the node's
-/// `VIDIOC_S_PARM` choice; 30 fps when the application set none) snapped
-/// to the one the frame supports nearest it (Linux
-/// `uvc_try_frame_interval()`). The hint bit is set for
-/// `dwFrameInterval`.
-/// On UVC 1.1+ devices the 1.1+ fields are filled from the device
-/// record (VC-header clock; 1.0 payload-version declaration, retained
-/// as a #1225 design choice — see `VsProbeCommit::preferred_version`
-/// for the spec-correct encoding note); on 1.0 devices they stay zero
-/// and are never sent. The reassembler decodes the shared §2.4.3.3
-/// header for every format class, including frame-based
-/// (temporally-encoded) streams, so the declaration no longer gates
-/// which streams the driver can reassemble.
-///
-/// Stream-based formats have no V4L2 fourcc (Linux parity, #2524):
-/// Linux `uvc_parse_format()` rejects `UVC_VS_FORMAT_MPEG2TS` and
-/// `UVC_VS_FORMAT_STREAM_BASED` as "Not supported yet", so 'MPEG' is
-/// never advertised and this function returns `None` for it — a
-/// stream-based format cannot be selected for STREAMON. The
-/// reassembler / framing-validation paths still key off the
-/// retained format table and negotiated state; they are driven
-/// directly (negotiation fixtures), not through this function.
-/// `pub(crate)` so the negotiation fixture drives the production
-/// desired-construction path instead of hand-building a payload.
-pub(crate) fn desired_probe_commit_at(
-    device: &UvcDevice,
-    format: narf_drivers_video::v4l2_ioctl::PixFormat,
-    interval: u32,
-) -> Option<VsProbeCommit> {
-    use narf_drivers_video::uvc::PixelFmt;
-    let pixel = if format.fourcc == u32::from_le_bytes(*b"YUYV") {
-        PixelFmt::Yuyv
-    } else if format.fourcc == u32::from_le_bytes(*b"NV12") {
-        PixelFmt::Nv12
-    } else if format.fourcc == u32::from_le_bytes(*b"MJPG") {
-        PixelFmt::Mjpeg
-    } else if format.fourcc == u32::from_le_bytes(*b"H264") {
-        PixelFmt::FrameBased
-    } else {
-        // Unmapped fourcc — including 'MPEG': stream-based formats
-        // have no V4L2 fourcc (Linux parity, #2524), so 'MPEG' is
-        // never advertised and cannot name a stream-based format.
-        return None;
+/// PROBE half of the format ioctls over an arbitrary transport: what the
+/// camera would stream when it is asked for `wish`. `EIO` for a format that no
+/// V4L2 name stands for, or that the camera does not have.
+pub async fn stream_probe_with<T: UvcTransport>(
+    transport: &T,
+    node: usize,
+    wish: VsProbeCommit,
+) -> Result<VsProbeCommit, i64> {
+    // As in `stream_start_with`.
+    if pm_quiesced() {
+        return Err(ERRNO_EBUSY);
+    }
+    let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
+    let (slot_id, interface, vs) = streaming_interface(idx).map_err(uvc_errno)?;
+    let mut formats = vs.formats.iter();
+    let format = formats.find(|f| f.format_index == wish.format_index);
+    let fourcc = format.and_then(|f| f.pixel_fmt.v4l2_fourcc());
+    if fourcc.is_none() {
+        return Err(ERRNO_EIO);
+    }
+    let pipe = UvcPipe {
+        transport,
+        slot_id,
+        interface,
     };
-    let stream_format = device
-        .formats
-        .iter()
-        .find(|candidate| candidate.pixel_fmt == pixel)?;
-    let (frame_index, frame_interval) = stream_format.find_frame_for_interval(
-        format.width as u16,
-        format.height as u16,
-        interval,
-    )?;
-    let v15 = device.uvc_version >= 0x0110;
-    Some(VsProbeCommit {
-        hint: 1,
-        format_index: stream_format.format_index,
-        frame_index,
-        frame_interval,
-        clock_frequency: if v15 { device.clock_frequency } else { 0 },
-        framing_info: 0,
-        preferred_version: if v15 { 0x10 } else { 0 },
-        min_version: if v15 { 0x10 } else { 0 },
-        max_version: if v15 { 0x10 } else { 0 },
-        ..Default::default()
-    })
+    vs.probe(&pipe, wish).await
 }
 
-/// Negotiation half of the STREAMON composition over an arbitrary
-/// transport: resolve the device + desired stream parameters, then run
-/// PROBE/COMMIT + activation. The production hook additionally spawns
-/// the capture pump on success; fixtures drive
-/// [`pump_video_frames_with`] themselves instead.
+/// Start half of the STREAMON composition over an arbitrary transport: COMMIT
+/// of `control` + activation. The production hook additionally spawns the
+/// capture pump on success; fixtures drive [`pump_video_frames_with`]
+/// themselves instead.
 pub async fn stream_start_with<T: UvcTransport>(
     transport: &T,
     node: usize,
-    format: narf_drivers_video::v4l2_ioctl::PixFormat,
+    control: VsProbeCommit,
 ) -> Result<(), i64> {
     // Quiesced for system suspend (#807): the PM prepare hook latched
     // this before the controller fan-out, and the resume replay clears
@@ -2590,20 +2517,7 @@ pub async fn stream_start_with<T: UvcTransport>(
         return Err(ERRNO_EBUSY);
     }
     let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
-    // The frame interval the node's VIDIOC_S_PARM chose (30 fps when
-    // the application set none), read without holding the UVC lock.
-    let interval = narf_drivers_video::devfs_bridge::get_device(node)
-        .map(|dev| dev.lock().frame_interval_100ns())
-        .unwrap_or(narf_drivers_video::v4l2_ioctl::DEFAULT_FRAME_INTERVAL);
-    let desired = {
-        let devices = UVC_DEVICES.lock();
-        let device = devices
-            .get(idx)
-            .filter(|device| !device.detached)
-            .ok_or(ERRNO_ENODEV)?;
-        desired_probe_commit_at(device, format, interval).ok_or(ERRNO_EIO)?
-    };
-    negotiate_and_activate_video_stream_with(transport, idx, desired)
+    commit_and_activate_video_stream_with(transport, idx, control)
         .await
         .map_err(uvc_errno)?;
     Ok(())
@@ -2619,9 +2533,21 @@ pub async fn stream_stop_with<T: UvcTransport>(transport: &T, node: usize) -> Re
         .map_err(uvc_errno)
 }
 
+fn video_stream_probe(
+    node: usize,
+    wish: VsProbeCommit,
+) -> narf_drivers_video::v4l2_ioctl::ProbeHookFuture {
+    Box::pin(async move {
+        let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
+        let controller = controller_of(idx).ok_or(ERRNO_ENODEV)?;
+        ensure_uvc_port_awake(&controller, idx).await;
+        stream_probe_with(&*controller, node, wish).await
+    })
+}
+
 fn video_stream_start(
     node: usize,
-    format: narf_drivers_video::v4l2_ioctl::PixFormat,
+    control: VsProbeCommit,
 ) -> narf_drivers_video::v4l2_ioctl::StreamHookFuture {
     Box::pin(async move {
         let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
@@ -2629,7 +2555,7 @@ fn video_stream_start(
         // A port the hub idle-suspend pass gated while the camera was
         // idle must come back before the negotiation transfers (#807).
         ensure_uvc_port_awake(&controller, idx).await;
-        stream_start_with(&*controller, node, format).await?;
+        stream_start_with(&*controller, node, control).await?;
         if let Some(idx) = uvc_index_for_video_node(node) {
             start_video_capture_pump(idx);
         }
@@ -2662,6 +2588,7 @@ fn video_stream_stop(node: usize) -> narf_drivers_video::v4l2_ioctl::StreamHookF
 /// UVC-bound `/dev/video<N>` node.
 pub fn video_stream_ops() -> narf_drivers_video::v4l2_ioctl::StreamOps {
     narf_drivers_video::v4l2_ioctl::StreamOps {
+        probe: video_stream_probe,
         start: video_stream_start,
         stop: video_stream_stop,
     }

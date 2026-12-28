@@ -38,13 +38,13 @@
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::task::{Poll, Waker};
 
 use narf_block::BlockDevice;
 use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use super::sb_state::ErrorSite;
 use super::Ext2Volume;
@@ -105,7 +105,7 @@ struct Waiters {
     turns: u32,
     /// Reads that wait for a change to end, and changes that wait for the
     /// turns to end.
-    wakers: Vec<Waker>,
+    wakers: TcbVec<Waker>,
 }
 
 impl Waiters {

@@ -274,6 +274,8 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_procs_roundtrip);
 /// `cgroup_procs_write_start`: a kernel task bound to a CPU does not move
 /// (-EINVAL), by either file.
 fn smoke_cgroup_refuses_a_bound_kernel_task() -> TestResult {
+    // A kernel-test boot has no resolver, and every number then counts as that
+    // of a process.
     without_other_processes(refuses_a_bound_kernel_task)
 }
 
@@ -289,7 +291,7 @@ fn refuses_a_bound_kernel_task() -> TestResult {
         .map(|_| {
             narf_scheduler::spawn_with_spec(
                 core::future::pending::<()>(),
-                narf_scheduler::TaskSpec::unthrottled(),
+                narf_scheduler::TaskSpec::boot_cpu(),
             )
         })
         .find(|task| !crate::cgroupfs::names_a_process(task.raw()));

@@ -1138,6 +1138,55 @@ fn getaddrlabel_reports_the_default_table() -> narf_kernel_test::TestResult {
 }
 narf_kernel_test::kernel_test_in!("net/netlink_route", getaddrlabel_reports_the_default_table);
 
+/// `ipv6_addr_label`: the longest prefix decides, each namespace has a table of its own
+/// (RTM_NEWADDRLABEL), which is not longer than it may be and ends with it.
+fn an_address_has_the_label_of_its_longest_prefix() -> narf_kernel_test::TestResult {
+    const NET: u64 = 0x6e73_616c;
+    let address = |text: &str| -> [u8; 16] {
+        text.parse::<core::net::Ipv6Addr>()
+            .map_or([0; 16], |addr| addr.octets())
+    };
+    let labels = [
+        ("::1", 0),
+        ("2001:db8::1", 1),
+        ("2002::1", 2),
+        ("::7", 3),
+        ("::ffff:10.0.0.1", 4),
+        ("fd00::1", 5),
+        ("2001::1", 6),
+        ("2001:10::1", 7),
+        ("fec0::1", 11),
+    ];
+    for (text, label) in labels {
+        narf_kernel_test::kt_assert_eq!(addrlabel_of(NET, &address(text)), label);
+    }
+    let own = address("fd00:77::1");
+    let add = |prefix: [u8; 16]| {
+        // `struct ifaddrlblmsg`, IFAL_ADDRESS and IFAL_LABEL.
+        let mut body = vec![AF_INET6, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        push_rtattr(&mut body, 1, &prefix);
+        push_rtattr(&mut body, 2, &99u32.to_ne_bytes());
+        request_in(NET, 72, NLM_F_CREATE, &body)
+    };
+    let answer = add(address("fd00:77::"));
+    let (there, elsewhere) = (addrlabel_of(NET, &own), addrlabel_of(0, &own));
+    let mut prefix = address("fd01::");
+    let full = (0..=u8::MAX).find_map(|n| {
+        prefix[3] = n;
+        Some(add(prefix)).filter(|errno| *errno != 0)
+    });
+    addrlabel_remove_namespace(NET);
+    narf_kernel_test::kt_assert_eq!((answer, there, elsewhere), (0, 99, 5));
+    // ENOBUFS.
+    narf_kernel_test::kt_assert_eq!(full.map(i32::abs), Some(105));
+    narf_kernel_test::kt_assert_eq!(addrlabel_of(NET, &own), 5);
+    narf_kernel_test::TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "net/netlink_route",
+    an_address_has_the_label_of_its_longest_prefix
+);
+
 fn unsupported_request_yields_eopnotsupp_error() -> narf_kernel_test::TestResult {
     // RTM_GETLINK is 18; use a bogus type the responder doesn't handle.
     let bogus: u16 = 999;
@@ -1835,8 +1884,8 @@ fn ipv6_address_used_at_once_is_announced() -> narf_kernel_test::TestResult {
     let name = "rtnl-v6-dad1";
     let mac = [0x02, 0, 0, 0, 6, 3];
     crate::iface::register(name, mac, discard);
-    let accept_all = all(Key::AcceptDad);
-    set_all(Key::AcceptDad, 0);
+    let accept_all = all(0, Key::AcceptDad);
+    set_all(0, Key::AcceptDad, 0);
     set_device(name, Key::AcceptDad, 0);
     let prefix = [0x20, 1, 0x0d, 0xb8, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let pio = crate::ipv6::ndp::RaPrefix {
@@ -1847,10 +1896,7 @@ fn ipv6_address_used_at_once_is_announced() -> narf_kernel_test::TestResult {
         valid_lifetime_s: 86_400,
         preferred_lifetime_s: 3600,
     };
-    let cfg = crate::ipv6::slaac::SlaacConfig {
-        privacy_extensions: false,
-        ..Default::default()
-    };
+    let cfg = crate::ipv6::slaac::SlaacConfig::default();
     CAPTURED.lock().clear();
     let prior = install_event_sink(capture);
     let now = narf_scheduler::narf_time::monotonic_ns();
@@ -1864,7 +1910,7 @@ fn ipv6_address_used_at_once_is_announced() -> narf_kernel_test::TestResult {
         }
         None => clear_event_sink(),
     }
-    set_all(Key::AcceptDad, accept_all);
+    set_all(0, Key::AcceptDad, accept_all);
     let ifindex = crate::iface::ifindex_of(name).unwrap();
     let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
         &crate::creator::creator(),
@@ -1903,7 +1949,8 @@ fn ipv6_address_used_at_once_is_announced() -> narf_kernel_test::TestResult {
         })
         .map(|m| find_rtattr(m, 8, IFA_FLAGS))
         .collect();
-    if announced != [Some(0u32.to_ne_bytes().to_vec())] {
+    // IFA_F_MANAGETEMPADDR: temporary ones may come with it.
+    if announced != [Some(0x100u32.to_ne_bytes().to_vec())] {
         return narf_kernel_test::TestResult::Fail("want one event for an address in use at once");
     }
     if refused != Some(-EINVAL) || taken != Some(0) || !ends {
@@ -2196,10 +2243,12 @@ fn carrier_change_multicasts_newlink() -> narf_kernel_test::TestResult {
     let take = || -> Vec<(u64, u32, Vec<u8>)> {
         core::mem::take(&mut *CAPTURED.lock())
             .into_iter()
-            .filter(|(_, _, m)| {
-                m.get(20..24)
-                    .map(|i| i32::from_ne_bytes(i.try_into().unwrap()) as u32)
-                    == Some(ifindex)
+            .filter(|(_, group, m)| {
+                // RTNLGRP_LINK.
+                *group == 1
+                    && m.get(20..24)
+                        .map(|i| i32::from_ne_bytes(i.try_into().unwrap()) as u32)
+                        == Some(ifindex)
             })
             .collect()
     };

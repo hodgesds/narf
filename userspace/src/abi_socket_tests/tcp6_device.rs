@@ -393,7 +393,7 @@ kernel_test_in!(
 );
 
 /// `ipv6_chk_addr` for `bind`: an address on trial is not this host's yet, and
-/// `::1` is on lo. `tcp_v6_connect`: a v4-mapped peer needs an IPv4 socket.
+/// `::1` is on lo. `tcp_v6_connect`: a v4-mapped peer is an IPv4 one.
 fn addresses(_nic: u32) -> Result<(), &'static str> {
     const PORT: u16 = 34_135;
     let trial = |state| addrs::Ipv6IfAddr {
@@ -431,7 +431,7 @@ fn addresses(_nic: u32) -> Result<(), &'static str> {
     }
     mapped[12..].copy_from_slice(&[203, 0, 113, 7]);
     let fd2 = stream()?;
-    if connect(fd2, mapped, PORT, 0) != Some(ENETUNREACH) || !syns().is_empty() {
+    if connect(fd2, mapped, PORT, 0) == Some(0) || !syns().is_empty() {
         return Err("an IPv6 SYN went to a v4-mapped address");
     }
     sockopt_close(&[fd, on_nic, v6only, fd2]);

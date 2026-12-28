@@ -38,6 +38,7 @@ narf-input        = { path = "../input" }
 narf-boot         = { path = "../boot" }
 narf-power        = { path = "../power" }
 narf-kernel-test  = { path = "../verification/kernel-test" }
+zeroize           = { version = "1", default-features = false, features = ["alloc"] }
 
 [features]
 # The serdev driver smokes use the scoped-namespace fixture.
