@@ -26,8 +26,8 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
-use narf_lib::tcb_arena::TcbWeak;
 
+use narf_lib::tcb_arena::TcbWeak;
 use narf_scheduler::narf_time::timer::{self, TimerList, TimerRef};
 use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
@@ -146,23 +146,27 @@ impl DevWatchdog {
     }
 
     fn start_inner(dev: TcbWeak<dyn NetdevWatchdog>, timeo_ns: u64) -> Arc<Inner> {
-        let inner = Arc::new(Inner {
-            timer: TimerList::new(watchdog_timer_fn, 0),
-            // Built-in domain scoping (#4011 S4, census in
-            // `docs/BUILTIN_DOMAIN_SCOPING.md`): the recovery work
-            // runs in DRIVER_0 ("net"). Audit: every
-            // `NetdevWatchdog` implementor is a built-in NIC driver
-            // (FRAME code resetting its own hardware); no module
-            // callback, BPF program, foreign tagged heap or private
-            // slot is on this path. Recovery may wait on hardware,
-            // as the LED engine's I2C `set_brightness` may.
-            work: WorkStruct::new_in_domain(
-                WorkFn::Sync(watchdog_work_fn),
-                narf_lib::id::DomainId::DRIVER_0,
-            ),
-            dev,
-            timeo_jiffies: timer::ns_to_jiffies(timeo_ns).max(1),
-            fired: AtomicU64::new(0),
+        // Shared: the wheel and the workqueue link it, whichever protection
+        // domain the driver starts it from.
+        let inner = narf_lib::sync::with_shared_alloc(|| {
+            Arc::new(Inner {
+                timer: TimerList::new(watchdog_timer_fn, 0),
+                // Built-in domain scoping (#4011 S4, census in
+                // `docs/BUILTIN_DOMAIN_SCOPING.md`): the recovery work
+                // runs in DRIVER_0 ("net"). Audit: every
+                // `NetdevWatchdog` implementor is a built-in NIC driver
+                // (FRAME code resetting its own hardware); no module
+                // callback, BPF program, foreign tagged heap or private
+                // slot is on this path. Recovery may wait on hardware,
+                // as the LED engine's I2C `set_brightness` may.
+                work: WorkStruct::new_in_domain(
+                    WorkFn::Sync(watchdog_work_fn),
+                    narf_lib::id::DomainId::DRIVER_0,
+                ),
+                dev,
+                timeo_jiffies: timer::ns_to_jiffies(timeo_ns).max(1),
+                fired: AtomicU64::new(0),
+            })
         });
         arm(&inner);
         inner

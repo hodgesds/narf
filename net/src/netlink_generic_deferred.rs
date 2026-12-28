@@ -198,9 +198,9 @@ struct StartOrder {
     /// The place whose work may start.
     turn: u64,
     /// Work that waits for its turn.
-    waiting: Vec<(u64, Waker)>,
+    waiting: TcbVec<(u64, Waker)>,
     /// Places given up before their turn came.
-    gone: Vec<u64>,
+    gone: TcbVec<u64>,
 }
 
 impl StartOrder {
@@ -208,8 +208,8 @@ impl StartOrder {
         Self {
             next: 0,
             turn: 0,
-            waiting: Vec::new(),
-            gone: Vec::new(),
+            waiting: TcbVec::new(),
+            gone: TcbVec::new(),
         }
     }
 }

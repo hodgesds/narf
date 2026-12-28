@@ -39,6 +39,8 @@ pub enum LocalAddr {
 #[derive(Clone, Copy, Debug)]
 pub struct PortUser {
     pub addr: LocalAddr,
+    /// `ipv6_only_sock`.
+    pub v6only: bool,
     /// `sk->sk_bound_dev_if`.
     pub oif: u32,
     pub sharing: PortSharing,
@@ -173,6 +175,7 @@ pub fn any(net_ns_id: u64, port: u16, mut test: impl FnMut(PortUser) -> bool) ->
                     } else {
                         LocalAddr::V4(t.local_addr)
                     },
+                    v6only: t.v6only,
                     oif: t.oif,
                     sharing: t.port_sharing,
                     // Linux moves an orphan in FIN-WAIT-2 to a timewait sock.

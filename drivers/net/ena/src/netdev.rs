@@ -14,7 +14,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use core::task::{Poll, Waker};
+use core::task::Poll;
 use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_bus::{BusDevice, BusDeviceCap, ProbeError};
@@ -23,6 +23,7 @@ use narf_drivers_net_core::dim::{Dim, Sample};
 use narf_drivers_net_core::{self as core_net, publish};
 use narf_ipc::{channel, Consumer, Producer};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::waker_list::WakerList;
 use narf_net::iface::{self, DeviceConfig, DeviceControl};
 use narf_net::napi::{self, SoftirqEnd, SoftirqHandoff};
 use narf_net::nic::NicControl;
@@ -85,7 +86,7 @@ pub struct Port {
     rx_ring: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     tx_ring: IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>,
     /// Tasks to wake when the device goes away.
-    leaving: IrqSafeSpinLock<Vec<Waker>>,
+    leaving: WakerList,
 }
 
 /// Every bound device. Cookies are never used twice.
@@ -287,12 +288,7 @@ impl Port {
             if gone() {
                 return Poll::Ready(None);
             }
-            {
-                let mut wakers = self.leaving.lock();
-                if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
-                    wakers.push(cx.waker().clone());
-                }
-            }
+            self.leaving.add(cx.waker());
             // `remove` sets the flag, then wakes who is listed.
             if gone() {
                 return Poll::Ready(None);
@@ -449,8 +445,7 @@ impl Port {
             return;
         }
         self.dev.kick();
-        let wakers = core::mem::take(&mut *self.leaving.lock());
-        wakers.into_iter().for_each(Waker::wake);
+        self.leaving.wake_all();
         let name = self.name();
         publish::clear_rx_mirror_attached(name);
         narf_net::bypass::classifier::unregister_xdp_device(name);
@@ -841,7 +836,7 @@ pub fn adopt(
         rx_producer: IrqSafeSpinLock::new(rx_producer),
         rx_ring: IrqSafeSpinLock::new(Some(rx_consumer)),
         tx_ring: IrqSafeSpinLock::new(Some(tx_producer)),
-        leaving: IrqSafeSpinLock::new(Vec::new()),
+        leaving: WakerList::new(),
     });
     PORTS.lock().push(port.clone());
     (port, tx_consumer)

@@ -162,7 +162,7 @@ impl Cmd {
 
     fn finish(&self, result: Result<(), Failed>) {
         *self.result.lock() = Some(result);
-        self.finished.wake();
+        self.finished.wake_all();
     }
 
     /// Wait until it is finished.
@@ -274,7 +274,7 @@ impl Said {
 impl Drop for Goodbye {
     fn drop(&mut self) {
         self.0.done.store(true, Ordering::Release);
-        self.0.wake.wake();
+        self.0.wake.wake_all();
     }
 }
 
@@ -381,21 +381,21 @@ impl After {
             socket.shutdown();
         }
         for link in &self.links {
-            link.tx.wake();
-            link.rx.wake();
+            link.tx.wake_all();
+            link.rx.wake_all();
         }
         let freed = !self.done.is_empty();
         for (cmd, result) in self.done {
             cmd.finish(result);
         }
         if freed {
-            config.tags.wake();
+            config.tags.wake_all();
         }
         if self.clock {
-            config.clock.wake();
+            config.clock.wake_all();
         }
         if self.idle {
-            config.idle.wake();
+            config.idle.wake_all();
         }
         for line in self.say {
             config.say(&line);

@@ -1038,6 +1038,16 @@ fn a_cpu_move_is_refused_while_a_failed_job_is_on_its_ring() -> TestResult {
     let jobs = Arc::new(Jobs::default());
     crate::amdgpu_cs::register_submitter(CARD, jobs.clone());
     let _jobs_registered = JobsRegistered(CARD);
+    // The engine of a heap past the BAR would be asked before this one.
+    register_vram_heap(
+        CARD,
+        VramHeap {
+            pool: fx.pool.clone(),
+            fb_base: FB_BASE,
+            fb_offset: FB_BASE,
+            unmapped: None,
+        },
+    );
     register_vram_transfer(CARD, Some(Arc::new(Withdrawn)));
     let vram = u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM);
     let gtt = u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT);

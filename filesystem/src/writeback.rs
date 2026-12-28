@@ -90,7 +90,6 @@ use core::sync::atomic::{
     AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering,
 };
 use core::task::{Context, Poll, Waker};
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_lib::mutex::Mutex;
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
@@ -102,6 +101,7 @@ use narf_time::timer::{jiffies, msecs_to_jiffies, HZ};
 use crate::page_cache::{PageCache, PAGE_SIZE};
 use crate::tcb_map::{ArenaString, TcbMap};
 use crate::{FsError, FsFuture};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 // ── Per-CPU counters (lib/percpu_counter.c) ─────────────────────────────
 
@@ -996,38 +996,42 @@ impl BackingDevInfo {
     /// and call [`Self::unregister`] when the superblock goes.
     pub fn register(name: &str) -> TcbArc<Self> {
         let now = jiffies();
-        let bdi = TcbArc::new_cyclic(|self_weak| Self {
-            name: ArenaString::copy_from_str(name),
-            self_weak: self_weak.clone(),
-            state: AtomicU32::new(WB_REGISTERED),
-            list_lock: IrqSafeSpinLock::new(WbLists {
-                b_dirty: TcbMap::new(),
-                b_io: TcbMap::new(),
-                b_more_io: TcbMap::new(),
-                seq: 0,
-            }),
-            dwork: DelayedWork::new(WorkFn::Async(wb_workfn), false),
-            work_lock: IrqSafeSpinLock::new(()),
-            pass_lock: Mutex::new(()),
-            dwork_used: AtomicBool::new(false),
-            stats: PerCpuCounters::new_boxed(),
-            completions: dirty_throttle::FpropLocal::new(),
-            bw_lock: IrqSafeSpinLock::new(()),
-            bw: WbBandwidth {
-                time_stamp: AtomicU64::new(now),
-                dirtied_stamp: AtomicU64::new(0),
-                written_stamp: AtomicU64::new(0),
-                write_bandwidth: AtomicU64::new(dirty_throttle::INIT_BW),
-                avg_write_bandwidth: AtomicU64::new(dirty_throttle::INIT_BW),
-                dirty_ratelimit: AtomicU64::new(dirty_throttle::INIT_BW),
-                balanced_dirty_ratelimit: AtomicU64::new(dirty_throttle::INIT_BW),
-            },
-            dirty_exceeded: AtomicBool::new(false),
-            last_old_flush: AtomicU64::new(now),
-            start_all_reason: AtomicU8::new(WbReason::Background as u8),
-            last_bdp_sleep: AtomicU64::new(0),
-            cache: OnceLock::new(),
-            wb_err: IrqSafeSpinLock::new(None),
+        // Shared: the wheel and the workqueue link its work, also when a
+        // filesystem module mounts it from its own protection domain.
+        let bdi = narf_lib::sync::with_shared_alloc(|| {
+            TcbArc::new_cyclic(|self_weak| Self {
+                name: ArenaString::copy_from_str(name),
+                self_weak: self_weak.clone(),
+                state: AtomicU32::new(WB_REGISTERED),
+                list_lock: IrqSafeSpinLock::new(WbLists {
+                    b_dirty: TcbMap::new(),
+                    b_io: TcbMap::new(),
+                    b_more_io: TcbMap::new(),
+                    seq: 0,
+                }),
+                dwork: DelayedWork::new(WorkFn::Async(wb_workfn), false),
+                work_lock: IrqSafeSpinLock::new(()),
+                pass_lock: Mutex::new(()),
+                dwork_used: AtomicBool::new(false),
+                stats: PerCpuCounters::new_boxed(),
+                completions: dirty_throttle::FpropLocal::new(),
+                bw_lock: IrqSafeSpinLock::new(()),
+                bw: WbBandwidth {
+                    time_stamp: AtomicU64::new(now),
+                    dirtied_stamp: AtomicU64::new(0),
+                    written_stamp: AtomicU64::new(0),
+                    write_bandwidth: AtomicU64::new(dirty_throttle::INIT_BW),
+                    avg_write_bandwidth: AtomicU64::new(dirty_throttle::INIT_BW),
+                    dirty_ratelimit: AtomicU64::new(dirty_throttle::INIT_BW),
+                    balanced_dirty_ratelimit: AtomicU64::new(dirty_throttle::INIT_BW),
+                },
+                dirty_exceeded: AtomicBool::new(false),
+                last_old_flush: AtomicU64::new(now),
+                start_all_reason: AtomicU8::new(WbReason::Background as u8),
+                last_bdp_sleep: AtomicU64::new(0),
+                cache: OnceLock::new(),
+                wb_err: IrqSafeSpinLock::new(None),
+            })
         });
         // The flusher's workqueue exists before anything can be dirtied:
         // the first dirtying may come from a page fault or from reclaim,
