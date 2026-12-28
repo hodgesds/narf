@@ -24,11 +24,13 @@ handle_path /narf/* {
 	header @build Cache-Control "public, max-age=31536000, immutable, no-transform"
 	header @page Cache-Control "no-cache, no-transform"
 
-	header *.wasm Content-Type application/wasm
+	@wasm path *.wasm
+	header @wasm Content-Type application/wasm
 
 	# The archive has the large files compressed already, and the kernel in
 	# this form alone.
-	header *.br Content-Encoding br
+	@brotli path *.br
+	header @brotli Content-Encoding br
 	file_server {
 		precompressed br gzip
 	}
