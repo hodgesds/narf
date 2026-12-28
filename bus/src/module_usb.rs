@@ -31,9 +31,15 @@ pub const MATCH_INT_CLASS: u16 = 1 << 1;
 pub const MATCH_INT_SUBCLASS: u16 = 1 << 2;
 /// Match an interface's `bInterfaceProtocol`.
 pub const MATCH_INT_PROTOCOL: u16 = 1 << 3;
-/// Every flag a module may set.
+/// Every flag that selects devices.
 pub const MATCH_ALL: u16 =
     MATCH_VENDOR_PRODUCT | MATCH_INT_CLASS | MATCH_INT_SUBCLASS | MATCH_INT_PROTOCOL;
+/// Not a match: the driver has a `reset_resume` (Linux `struct usb_driver`).
+/// After a system sleep in which a device lost its state, the kernel resets it,
+/// sets its configuration and its endpoints again, and keeps it bound. The
+/// device's RESUME callback says so (`narf_register_device_pm`). Without the
+/// flag such a device is unbound and probed again.
+pub const DRIVER_RESET_RESUME: u16 = 1 << 4;
 
 /// One validated module match entry. Fields a flag does not select are
 /// "match any"; without [`MATCH_VENDOR_PRODUCT`] the VID/PID are 0, the USB
@@ -45,11 +51,13 @@ pub struct ModuleUsbMatch {
     pub class: Option<u8>,
     pub subclass: Option<u8>,
     pub protocol: Option<u8>,
+    /// [`DRIVER_RESET_RESUME`] was set.
+    pub reset_resume: bool,
 }
 
 impl ModuleUsbMatch {
     /// Build a match from the export's flag-encoded arguments. `-EINVAL` for
-    /// unknown flags, no flags at all (a module may not claim every device),
+    /// unknown flags, no match flag at all (a module may not claim every device),
     /// or a vendor/product match on the reserved VID 0.
     pub fn from_flags(
         flags: u16,
@@ -59,7 +67,7 @@ impl ModuleUsbMatch {
         subclass: u8,
         protocol: u8,
     ) -> Result<Self, i32> {
-        if flags == 0 || flags & !MATCH_ALL != 0 {
+        if flags & MATCH_ALL == 0 || flags & !(MATCH_ALL | DRIVER_RESET_RESUME) != 0 {
             return Err(-22);
         }
         let by_id = flags & MATCH_VENDOR_PRODUCT != 0;
@@ -72,6 +80,7 @@ impl ModuleUsbMatch {
             class: (flags & MATCH_INT_CLASS != 0).then_some(class),
             subclass: (flags & MATCH_INT_SUBCLASS != 0).then_some(subclass),
             protocol: (flags & MATCH_INT_PROTOCOL != 0).then_some(protocol),
+            reset_resume: flags & DRIVER_RESET_RESUME != 0,
         })
     }
 }
@@ -241,6 +250,10 @@ pub struct Datapath {
     /// Answer control request `seq` on the node with `status` and the bytes read.
     pub video_ctrl_done:
         fn(owner: u64, token: u64, node: u32, seq: u32, status: i32, data: &[u8]) -> i32,
+    /// See [`take_reset`].
+    pub take_reset: fn(owner: u64, token: u64) -> bool,
+    /// See [`rebind`].
+    pub rebind: fn(owner: u64, token: u64),
 }
 
 static DATAPATH: AtomicUsize = AtomicUsize::new(0);
@@ -468,6 +481,20 @@ pub fn video_frame(owner: u64, token: u64, node: u32, data: &[u8]) -> i32 {
 /// outside the USB stack (module block disks) gate registration on it.
 pub fn context_live(owner: u64, token: u64) -> bool {
     datapath().is_ok_and(|d| (d.context_live)(owner, token))
+}
+
+/// Whether the device was reset and set up again since the last call: its
+/// driver has to take it up again ([`DRIVER_RESET_RESUME`]).
+pub fn take_reset(owner: u64, token: u64) -> bool {
+    datapath().is_ok_and(|d| (d.take_reset)(owner, token))
+}
+
+/// Have the USB stack unbind the device from its driver and probe it again,
+/// because the driver could not go on after a reset.
+pub fn rebind(owner: u64, token: u64) {
+    if let Ok(d) = datapath() {
+        (d.rebind)(owner, token);
+    }
 }
 
 /// Run a module completion/kick callback through the module callback gate

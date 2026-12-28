@@ -230,7 +230,7 @@ So the surface is small and grows deliberately. Today:
 | `narf_kfree` | `(*mut u8, usize, usize) -> ()` | must repeat the exact size and align |
 | `narf_monotonic_ns` | `() -> u64` | monotonic clock |
 | `narf_register_pci_driver` | `(*const u8, usize, u16, u16, usize) -> i32` | register a PCI ID and C-ABI probe callback |
-| `narf_register_usb_driver` | `(*const u8, usize, u16, u16, u16, u8, u8, u8, usize) -> i32` | name, `match_flags`, vendor, product, interface class/subclass/protocol, probe; flags as Linux `usb_device_id` (1 VID/PID, 2 class, 4 subclass, 8 protocol). Offered only devices no built-in driver claimed; `-ENODEV` without a USB stack |
+| `narf_register_usb_driver` | `(*const u8, usize, u16, u16, u16, u8, u8, u8, usize) -> i32` | name, `match_flags`, vendor, product, interface class/subclass/protocol, probe; flags as Linux `usb_device_id` (1 VID/PID, 2 class, 4 subclass, 8 protocol), plus 16 for a driver that goes on after a reset of the device (see [System sleep and shutdown](#system-sleep-and-shutdown)). Offered only devices no built-in driver claimed; `-ENODEV` without a USB stack |
 | `narf_register_sdio_driver` | `(*const u8, usize, u16, u16, u8, usize) -> i32` | register an SDIO function-driver match: vendor/device ids, function F1..=F7, C-ABI probe callback |
 | `narf_register_dt_driver` | `(*const u8, usize, *const u8, usize, usize) -> i32` | register a Devicetree driver match on one `compatible` string; C-ABI probe callback |
 | `narf_pci_prepare_probe` | `(u64) -> i32` | park inherited PCI decoding/mastering and enter D0 before BAR/DMA setup; refused once live resources exist |
@@ -1118,7 +1118,7 @@ kernel enters it through the module call gate, in task context, as
 | `event` | When | `arg` | Return |
 |---|---|---|---|
 | 1 suspend | async system-PM prepare, before device interrupts are gated | 0 suspend-to-idle, 3 S3, 4 S4 | 0 done, 1 still running, or `-errno` |
-| 2 resume | after the synchronous device resume restored the transport | 0 | as suspend |
+| 2 resume | after the synchronous device resume restored the transport | 0, or 1 for a USB device that was reset | as suspend |
 | 3 shutdown | reboot / power-off | 0 | ignored |
 
 Suspend and resume are polled. Start the work on the module's executor on
@@ -1132,6 +1132,19 @@ system otherwise idle: drive your executor yourself (as `narf_module_exit`
 does) until the device is in reset, within a fixed budget. The registration
 goes inert when the device context is retired. `ath11k.ko` is the first
 user (`drivers/wireless/ath11k/src/ath11k/iface_module.rs`).
+
+If the device has disks (`narf_blk_register`), register the callback before
+them. The kernel then holds new requests back from before suspend until after
+resume, except for S4, and no request runs when suspend is called.
+
+A USB device may lose its state in the sleep. By default it is unbound then and
+probed again. A driver that can go on (Linux `reset_resume`) sets flag 16 in
+`narf_register_usb_driver`. If the same device is still there, the kernel
+resets it, sets its configuration and the endpoints of the last
+`narf_usb_configure` again, and resume gets `arg` 1. Everything else that the
+driver told the device is lost. An error from that resume has the device probed
+again. A driver with a request still pending or with an alternate setting
+selected is always probed again. `drivers/usb/storage` is the worked example.
 
 ## Live DMA rings and unload
 

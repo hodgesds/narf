@@ -56,6 +56,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::device::{BulkToken, USBDevice, UsbError};
 use crate::serial::devfs_bridge;
 use crate::serial::ChipFamily;
+use crate::usbdev::Owner;
 use crate::xhci::{EndpointConfig, EndpointKind};
 
 /// Most simultaneously live module USB contexts (all modules together).
@@ -154,6 +155,8 @@ struct Context {
     alt_settings: Vec<(u8, u8, Vec<u8>)>,
     /// The module-backed `/dev/video<N>` node, if one was registered.
     video: Option<u32>,
+    /// The device was reset, and the module does not know it yet.
+    reset: bool,
 }
 
 struct ModulePort {
@@ -234,6 +237,7 @@ pub(crate) fn open(owner: u64, token: u64, device: Arc<USBDevice>, config: &[u8]
         serial_acm: false,
         alt_settings: Vec::new(),
         video: None,
+        reset: false,
     });
     true
 }
@@ -304,6 +308,65 @@ async fn stop_td(device: &USBDevice, receipt: &BulkToken, isoch: bool) -> Result
         device.stop_isoch(receipt).await
     } else {
         device.stop_bulk(receipt).await
+    }
+}
+
+// ── Reset over a system sleep (`crate::reset_resume`) ───────────────
+
+/// Whether the module that drives the device behind `token` can go on after a
+/// reset. A request that still runs would be lost, and an alternate setting is
+/// the module's own to select again, so with either it cannot.
+pub(crate) fn reset_resumes(token: u64) -> bool {
+    let owner = {
+        let contexts = CONTEXTS.lock();
+        let ctx = contexts.iter().find(|c| c.token == token);
+        ctx.filter(|c| c.alt_settings.is_empty())
+            .filter(|c| !c.urbs.iter().any(|u| matches!(u.state, State::Pending(_))))
+            .map(|c| c.owner)
+    };
+    owner.is_some_and(crate::class_registry::module_reset_resumes)
+}
+
+/// The device behind `token` was reset, addressed and configured again: set its
+/// endpoints up as they were, and remember to tell the module.
+pub(crate) async fn reset_resume(token: u64) -> Result<(), i32> {
+    let (owner, device, endpoints) = {
+        let contexts = CONTEXTS.lock();
+        let ctx = contexts.iter().find(|c| c.token == token).ok_or(ENODEV)?;
+        (ctx.owner, Arc::clone(&ctx.device), ctx.configured.clone())
+    };
+    if !endpoints.is_empty() {
+        device
+            .configure_endpoints(&endpoints)
+            .await
+            .map_err(errno)?;
+    }
+    let mut contexts = CONTEXTS.lock();
+    let ctx = find(&mut contexts, owner, token)?;
+    ctx.armed.clear();
+    ctx.reset = true;
+    Ok(())
+}
+
+fn take_reset(owner: u64, token: u64) -> bool {
+    find(&mut CONTEXTS.lock(), owner, token).is_ok_and(|ctx| core::mem::take(&mut ctx.reset))
+}
+
+/// The device's driver is one binder for all of its interfaces, so one that it
+/// holds stands for them all.
+fn rebind(owner: u64, token: u64) {
+    if !context_live(owner, token) {
+        return;
+    }
+    let [_, _, _, _, _, _, controller, slot] = token.to_be_bytes();
+    if let Some(dev) = crate::usbdev::find(controller, slot) {
+        let held = |(iface, owner): (u8, Owner)| match owner {
+            Owner::Driver("usbhid") | Owner::File(_) => None,
+            Owner::Driver(_) => Some(iface),
+        };
+        if let Some(iface) = dev.claims().into_iter().find_map(held) {
+            crate::usb_authorization::rebind_driver(&dev, iface);
+        }
     }
 }
 
@@ -1284,6 +1347,8 @@ static DATAPATH: Datapath = Datapath {
     video_interval,
     video_ctrl_request,
     video_ctrl_done,
+    take_reset,
+    rebind,
 };
 
 /// Install the datapath hooks behind the `narf_usb_*` exports. Idempotent;

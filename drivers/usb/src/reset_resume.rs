@@ -17,8 +17,9 @@
 //! come to the port, so the old one is disconnected.
 //!
 //! The drivers that can go on with a device after a reset (Linux: those with
-//! `reset_resume`) are those of hubs and disks. A device with another driver is
-//! disconnected and found again by the supervisor, which binds the driver anew.
+//! `reset_resume`) are those of hubs and disks, and modules that say so. A device
+//! with another driver is disconnected and found again by the supervisor, which
+//! binds the driver anew.
 //!
 //! All of this runs in the resume of the bus, before the class drivers resume
 //! and while the supervisor is still held. So it must not wait for either.
@@ -35,7 +36,10 @@ use crate::hub::{self, UsbHub};
 use crate::usb_quirks::flags;
 use crate::usbdev::{self, Owner, UsbDev};
 use crate::xhci::{PortSpeed, Route, Topology, Xhci, MAX_CONTROLLERS};
-use crate::{class_registry, control, hid, msc, usb_authorization, usb_port, usb_power, usbfs};
+use crate::{
+    class_registry, control, hid, module_datapath, msc, usb_authorization, usb_port, usb_power,
+    usbfs,
+};
 
 /// `wait_for_connected`: how long a device may take to show up on its port.
 const CONNECT_MS: u64 = 2_000;
@@ -151,12 +155,23 @@ fn decide(port: Port, above: Step, policy: Policy) -> Step {
 /// driver can as well: it keeps its `authorized`. usbfs is no driver here, its
 /// claims end with the reset, as in Linux.
 fn goes_on(dev: &UsbDev) -> bool {
-    if is_hub(dev) || msc::is_bound(dev.controller, dev.slot) {
+    if driver_goes_on(dev) {
         return true;
     }
     // Some HID drivers of narf bind without a claim.
     let driven = |(_, owner): &(u8, Owner)| matches!(owner, Owner::Driver(_));
     !dev.claims().iter().any(driven) && !dev.interfaces().iter().any(|i| i.class == CLASS_HID)
+}
+
+/// Whether the driver of `dev` has a `reset_resume`.
+fn driver_goes_on(dev: &UsbDev) -> bool {
+    is_hub(dev)
+        || msc::is_bound(dev.controller, dev.slot)
+        || module_datapath::reset_resumes(module_token(dev))
+}
+
+fn module_token(dev: &UsbDev) -> u64 {
+    class_registry::module_usb_token(dev.controller, dev.slot)
 }
 
 fn is_hub(dev: &UsbDev) -> bool {
@@ -319,7 +334,7 @@ async fn let_go(dev: &UsbDev) -> Vec<u8> {
         }
     }
     ifaces.extend(hid::raw::drop_bindings(dev));
-    if !is_hub(dev) && !msc::is_bound(dev.controller, dev.slot) {
+    if !driver_goes_on(dev) {
         // One that holds none of its interfaces.
         attach::unbind_classes(dev.controller, dev.slot);
     }
@@ -408,6 +423,10 @@ async fn configure(xhci: &Xhci, dev: &UsbDev) -> bool {
         restart_hub(xhci, dev, config).await
     } else if msc::is_bound(dev.controller, dev.slot) {
         msc::reset_resume(xhci, dev.slot, config).await.is_ok()
+    } else if module_datapath::reset_resumes(module_token(dev)) {
+        module_datapath::reset_resume(module_token(dev))
+            .await
+            .is_ok()
     } else {
         true
     }

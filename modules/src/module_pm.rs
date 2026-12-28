@@ -19,7 +19,7 @@
 //! | event | when | `arg` | return |
 //! |---|---|---|---|
 //! | [`event::SUSPEND`] | async system-PM prepare, before the synchronous device fan-out gates interrupts | [`target`] code | 0 done, [`IN_PROGRESS`] call again, or a negative errno |
-//! | [`event::RESUME`] | async system-PM resume, after the synchronous fan-out restored the transport | 0 | as SUSPEND |
+//! | [`event::RESUME`] | async system-PM resume, after the synchronous fan-out restored the transport | 0, or [`WAS_RESET`] | as SUSPEND |
 //! | [`event::SHUTDOWN`] | reboot / power-off, after the persistent-log flush | 0 | ignored |
 //!
 //! A module's suspend work is asynchronous (firmware exchanges, MHI state
@@ -35,6 +35,16 @@
 //! Linux's `CONFIG_DPM_WATCHDOG_TIMEOUT` default (kernel/power/Kconfig).
 //! Linux panics when its watchdog fires. NARF fails the phase instead, so
 //! a stuck module aborts the suspend rather than hanging the machine.
+//!
+//! The disks that the device registered (`narf_blk_register`) take no request
+//! from before SUSPEND until after RESUME, and none runs when SUSPEND comes.
+//! Hibernation is the exception, because it writes its image in between.
+//!
+//! RESUME's `arg` is [`WAS_RESET`] when the device of a USB driver with
+//! [`narf_bus::module_usb::DRIVER_RESET_RESUME`] was reset over the sleep. Its
+//! address, configuration and endpoints are set up again by then, and the rest
+//! of its state is gone. If the callback cannot go on with it and fails, the
+//! device is unbound and probed again.
 //!
 //! A registration lives as long as the device context. When the context is
 //! retired (unplug, declined reprobe, unload), the entry goes inert: a
@@ -77,6 +87,9 @@ pub mod target {
     /// Hibernation.
     pub const S4: u32 = 4;
 }
+
+/// RESUME's `arg` for a USB device that was reset over the sleep.
+pub const WAS_RESET: u32 = 1;
 
 /// SUSPEND / RESUME return: started or still running; call again.
 pub const IN_PROGRESS: i32 = 1;
@@ -245,16 +258,30 @@ impl AsyncSystemPm for ModuleDevicePm {
             let Some(code) = target_code(state) else {
                 return Err(DevicePmError::NotImplemented);
             };
+            let holds = matches!(state, SystemSleepState::S0Idle | SystemSleepState::S3);
+            if holds && !crate::module_block::hold_token(self.owner, self.token).await {
+                return Err(DevicePmError::Busy);
+            }
             let end = self.run_phase(event::SUSPEND, code, PHASE_BUDGET_MS).await;
             warn(self, "suspend", end);
-            suspend_result(end)
+            let result = suspend_result(end);
+            if result.is_err() {
+                crate::module_block::release_token(self.owner, self.token);
+            }
+            result
         })
     }
 
     fn resume_from_suspend<'a>(&'a self) -> SystemPmFuture<'a> {
         Box::pin(async move {
-            let end = self.run_phase(event::RESUME, 0, PHASE_BUDGET_MS).await;
+            let reset = narf_bus::module_usb::take_reset(self.owner, self.token);
+            let arg = if reset { WAS_RESET } else { 0 };
+            let end = self.run_phase(event::RESUME, arg, PHASE_BUDGET_MS).await;
             warn(self, "resume", end);
+            if reset && end != PhaseEnd::Done {
+                narf_bus::module_usb::rebind(self.owner, self.token);
+            }
+            crate::module_block::release_token(self.owner, self.token);
             resume_result(end)
         })
     }
@@ -486,6 +513,75 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("modules/kabi", smoke_kabi_device_pm_retire_and_publish);
+
+    /// Whether the disks of the device were held in the last SUSPEND.
+    static HELD: AtomicBool = AtomicBool::new(false);
+    const DISK_TOKEN: u64 = 0x7e57_0005;
+
+    fn disks_held() -> bool {
+        crate::module_block::__held_for_test(crate::symbols::KERNEL_MODULE_ID.0, DISK_TOKEN)
+    }
+
+    extern "C" fn disk_callback(cookie: u64, ev: u32, arg: u32) -> i32 {
+        HELD.store(disks_held(), Ordering::Release);
+        callback(cookie, ev, arg)
+    }
+
+    extern "C" fn no_request(_: u64, _: u64, _: u32, _: u64, _: u32) -> i32 {
+        0
+    }
+
+    /// The disks of a device take no request from before SUSPEND until after
+    /// RESUME, except for hibernation. A SUSPEND that fails gives them back.
+    fn smoke_kabi_device_pm_holds_its_disks() -> TestResult {
+        let owner = crate::symbols::KERNEL_MODULE_ID.0;
+        let spec = crate::module_block::DiskSpec {
+            lba_size: 512,
+            capacity: 8,
+            max_blocks: 8,
+            flags: 0,
+            request: no_request,
+            cookie: 0,
+        };
+        if crate::module_block::register_unchecked(owner, DISK_TOKEN, b"mblkp0", spec) != 0 {
+            return TestResult::Fail("could not register the test disk");
+        }
+        let e = ModuleDevicePm::new(owner, DISK_TOKEN, disk_callback, 0x5a);
+        let prepare =
+            |state| narf_scheduler::block_on_spin(e.prepare_suspend_target(state)).is_ok();
+        let resume = || narf_scheduler::block_on_spin(e.resume_from_suspend()).is_ok();
+        // The callback's answer to SUSPEND, whether the disk is held in it and
+        // whether it is held after it.
+        let cases = [
+            (SystemSleepState::S0Idle, 0, true, true),
+            (SystemSleepState::S3, 0, true, true),
+            (SystemSleepState::S3, -5, true, false),
+            (SystemSleepState::S4, 0, false, false),
+        ];
+        let mut failed = None;
+        for (state, answer, during, after) in cases {
+            reset(1, answer);
+            let prepared = prepare(state);
+            if prepared != (answer == 0)
+                || HELD.load(Ordering::Acquire) != during
+                || disks_held() != after
+            {
+                failed = Some("a suspend did not hold the disks as it should");
+            }
+            if prepared {
+                reset(1, 0);
+                if !resume() || HELD.load(Ordering::Acquire) != during || disks_held() {
+                    failed = Some("a disk was released too early or not at all");
+                }
+            }
+        }
+        crate::module_block::retire_token(owner, DISK_TOKEN);
+        match failed {
+            Some(why) => TestResult::Fail(why),
+            None => TestResult::Pass,
+        }
+    }
+    kernel_test_in!("modules/kabi", smoke_kabi_device_pm_holds_its_disks);
 
     fn smoke_kabi_device_pm_export_refusals() -> TestResult {
         // SAFETY: invalid inputs; nothing is called or dereferenced.

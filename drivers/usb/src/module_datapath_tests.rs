@@ -211,6 +211,71 @@ kernel_test_in!(
     smoke_module_datapath_context_isolation_and_serial_node
 );
 
+extern "C" fn no_probe(_token: u64, _reserved: u64) -> i32 {
+    ENODEV
+}
+
+/// Only a driver that said so goes on after a reset, and it hears of the reset
+/// once. An alternate setting is lost with the reset, so its driver starts over.
+fn smoke_module_datapath_reset_resume() -> TestResult {
+    crate::class_registry::install_module_host();
+    let Some(device) = first_device() else {
+        return TestResult::Skip("no addressed USB device in this VM");
+    };
+    let token = module_usb_token(0xEF, 0xEE);
+    if !super::__open_for_test(OWNER, token, Arc::new(device), &CONFIG) {
+        return TestResult::Fail("could not mint a test context");
+    }
+    let result = reset_resume(token);
+    super::__retire_for_test(token);
+    module_usb::unregister_module_usb_drivers(OWNER);
+    match result {
+        Ok(()) if super::reset_resumes(token) => TestResult::Fail("a gone device goes on"),
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "drivers/usb/module-datapath",
+    smoke_module_datapath_reset_resume
+);
+
+fn reset_resume(token: u64) -> Result<(), &'static str> {
+    let register = |flags| {
+        let m = module_usb::ModuleUsbMatch::from_flags(flags, 0xFFFD, 0xFFFC, 0, 0, 0);
+        // SAFETY: `no_probe` is a valid `ModuleProbeFn` for the program's
+        // lifetime.
+        m.is_ok_and(|m| unsafe {
+            module_usb::register_module_usb_driver(OWNER, "smoke-usb-reset", m, no_probe as usize)
+                == 0
+        })
+    };
+    if !register(module_usb::MATCH_VENDOR_PRODUCT) || super::reset_resumes(token) {
+        return Err("a driver without reset_resume goes on");
+    }
+    if !register(module_usb::MATCH_VENDOR_PRODUCT | module_usb::DRIVER_RESET_RESUME)
+        || !super::reset_resumes(token)
+    {
+        return Err("a driver with reset_resume does not go on");
+    }
+    // Nothing is configured, so this sends nothing to the device.
+    if module_usb::take_reset(OWNER, token)
+        || narf_scheduler::block_on(super::reset_resume(token)).is_err()
+        || module_usb::take_reset(OTHER, token)
+        || !module_usb::take_reset(OWNER, token)
+        || module_usb::take_reset(OWNER, token)
+    {
+        return Err("the driver did not hear of the reset once");
+    }
+    if let Ok(ctx) = super::find(&mut super::CONTEXTS.lock(), OWNER, token) {
+        ctx.alt_settings.push((0, 1, Vec::new()));
+    }
+    if super::reset_resumes(token) {
+        return Err("a driver goes on without its alternate setting");
+    }
+    Ok(())
+}
+
 /// A control-IN request through the datapath: GET_DESCRIPTOR(DEVICE) runs
 /// in a kernel task, reaches a terminal status, is pollable exactly once,
 /// and a retired context drops a pending request instead of delivering it.

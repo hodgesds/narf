@@ -500,6 +500,12 @@ pub(crate) fn rebind_interface(dev: &UsbDev, iface: u8) {
     queue(dev.controller, Job::Probe(key(dev), iface));
 }
 
+/// Have the supervisor unbind `dev` from the class driver that holds interface
+/// `iface`, and bind it again.
+pub(crate) fn rebind_driver(dev: &UsbDev, iface: u8) {
+    queue(dev.controller, Job::Unbind(key(dev), iface));
+}
+
 fn queue(controller: u8, job: Job) {
     {
         let mut g = JOBS.lock();

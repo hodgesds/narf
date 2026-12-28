@@ -369,7 +369,18 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     the controllers only halt and run around the snapshot. The resumed image
     resets every controller. A power-off that failed runs them again
     instead, because the image that is then dropped may be on a USB disk.
-  - LINUX-GAP: only hubs and disks have a `reset_resume`. After hibernation,
+  - A module's driver goes on after a reset if it registered with
+    `DRIVER_RESET_RESUME`, no request of it runs and it selected no alternate
+    setting (`module_datapath::reset_resumes`). Its endpoints are configured
+    again, and its next RESUME callback says that the device was reset
+    (`narf_bus::module_usb::take_reset`). `usb-storage.ko` is such a driver.
+    The kernel holds the requests to its disk back over a sleep
+    (`modules/src/module_pm.rs`), and it writes the cache of the stick to the
+    medium before. It sends the flush without asking for the mode pages, since
+    it cannot clear a stall that the question may cause. If the medium was
+    changed, the driver is bound anew (`module_usb::rebind`).
+  - LINUX-GAP: of the built-in drivers only those of hubs and disks have a
+    `reset_resume`. After hibernation,
     and on a controller other than xHCI, there is no USB persist, and every
     device is enumerated again. If the medium of one logical unit was changed,
     all units of the device are bound anew. A SuperSpeed device that comes back
@@ -379,10 +390,10 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     Point port switch, ASMedia's flow control, and the compliance mode timer.
     SuperSpeed devices behind a hub get no U3 of their own, so one that may
     wake the system relies on its hub's link. The root hubs have no
-    `power/wakeup`, so a connect cannot be made to wake the system. The
-    drivers of a loadable module (`usb-storage.ko`) count only their single
-    transfers as work. The Wake-on-LAN setting of a USB NIC does not change
-    its `power/wakeup`.
+    `power/wakeup`, so a connect cannot be made to wake the system. Of a
+    module's driver only the single transfers and the requests to its disks
+    count as work, unless its PM callback waits for more. The Wake-on-LAN
+    setting of a USB NIC does not change its `power/wakeup`.
 - Which CPU: supervisors, class pumps without completions of their own and
   module requests run on any CPU. The slot table lock is waited for when
   another CPU holds it; `NotReady` from it means a controller reset only.

@@ -773,11 +773,7 @@ fn cache_is_out(r: &ScsiResult) -> bool {
             host_status::DID_BAD_TARGET | host_status::DID_NO_CONNECT
         )
         || r.sense_header().is_some_and(|sense| {
-            // Not a command for it; no medium; an unknown command; access not
-            // authorized; a format in progress.
-            sense.key == 5
-                || matches!(sense.asc, 0x3a | 0x20)
-                || matches!((sense.asc, sense.ascq), (0x74, 0x71) | (0x04, 0x04))
+            narf_drivers_usb_storage::codec::cache_is_out(sense.key, sense.asc, sense.ascq)
         })
 }
 
@@ -3967,6 +3963,13 @@ mod codec_parity_tests {
         let (last, block) = codec::decode_read_capacity10(&capacity);
         let cap_ok = super::decode_read_capacity10(&capacity) == Some((block, last))
             && (last, block) == (0x1000, 512);
+        let mut sense = [0u8; 18];
+        (sense[2], sense[12], sense[13]) = (0xF2, 0x04, 0x01);
+        if codec::decode_sense(&sense) != (2, 4, 1)
+            || codec::decode_sense(&sense[..13]) != (0, 0, 0)
+        {
+            return TestResult::Fail("shared sense decoding is wrong");
+        }
         let mut bad = csw;
         bad[0] ^= 0xFF;
         if !csw_ok || codec::decode_csw(&bad).is_some() || !cap_ok {

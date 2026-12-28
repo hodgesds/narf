@@ -159,7 +159,8 @@ narf_spawn_poller(dev, cb: usize, cookie: u64) -> i32
   // cb is the address of extern "C" fn(u64) -> i32; non-zero retires the pump
 narf_register_device_pm(dev, cb: usize, cookie: u64) -> i32
   // cb is extern "C" fn(cookie: u64, event: u32, arg: u32) -> i32: system
-  // suspend (1, arg = 0/3/4 target) and resume (2), polled while cb returns 1,
+  // suspend (1, arg = 0/3/4 target) and resume (2, arg = 1 if a USB device was
+  // reset), polled while cb returns 1,
   // and shutdown (3, synchronous). See modules/src/module_pm.rs.
 ```
 
@@ -768,6 +769,9 @@ reach both the bus DMA table and the block registry.
   (`narf_bus::module_context_retired`: unplug, reprobe, declined probe), and
   the disks registered for that one device are retired the same way, so an
   unplugged stick's disk disappears instead of failing in place.
+- **System sleep.** The disks of a device with a PM callback take no request
+  from before its suspend until after its resume, and the suspend waits for a
+  running one (`hold_token`, `release_token`, called by `module_pm.rs`).
 
 The NVMe module uses one admin and one I/O queue, polled with `narf_dma_wait8`,
 and publishes namespace 1. It uses a 64 KiB data buffer and a fixed PRP list.
@@ -790,7 +794,8 @@ bring-up (TEST UNIT READY, INQUIRY, READ CAPACITY(10)) and every block
 request then run synchronously as CBW → data → CSW over callback-less bulk
 requests waited with `narf_usb_wait`, at most 4 KiB per command (one
 transfer). `narf-drivers-usb/msc-module-only` steps the built-in binder
-aside. `usb-storage-module-block-smoke` proves it with the same
+aside. Its PM callback flushes the stick before a sleep, and it keeps the disk
+if the stick was reset meanwhile. `usb-storage-module-block-smoke` proves it with the same
 write/read-back/image check as the NVMe smoke, over QEMU's `usb-storage`.
 
 `virtio_blk.ko` (`drivers/virtio/blk`, `narf-drivers-virtio-blk`) is a

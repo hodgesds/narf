@@ -2835,8 +2835,9 @@ extern "C" fn module_usb_smoke_probe(_dev_token: u64, _reserved: u64) -> i32 {
 fn smoke_usb_class_registry_module_matches() -> TestResult {
     use crate::class_registry::{module_candidates, module_match_count, module_usb_token};
     use narf_bus::module_usb::{
-        register_module_usb_driver, unregister_module_usb_drivers, ModuleUsbMatch, MATCH_INT_CLASS,
-        MATCH_INT_PROTOCOL, MATCH_INT_SUBCLASS, MATCH_VENDOR_PRODUCT,
+        register_module_usb_driver, unregister_module_usb_drivers, ModuleUsbMatch,
+        DRIVER_RESET_RESUME, MATCH_INT_CLASS, MATCH_INT_PROTOCOL, MATCH_INT_SUBCLASS,
+        MATCH_VENDOR_PRODUCT,
     };
     const OWNER_A: u64 = 0x5A5A_0001;
     const OWNER_B: u64 = 0x5A5A_0002;
@@ -2868,6 +2869,18 @@ fn smoke_usb_class_registry_module_matches() -> TestResult {
     };
     if by_class.vendor_id != 0 || by_class.product_id != 0 {
         return TestResult::Fail("class-only module match kept a VID/PID");
+    }
+    // The reset-resume flag selects no device by itself.
+    let kept = ModuleUsbMatch::from_flags(flags | DRIVER_RESET_RESUME, 0, 0, 0x02, 0x0E, 0x00);
+    if by_class.reset_resume
+        || kept
+            != Ok(ModuleUsbMatch {
+                reset_resume: true,
+                ..by_class
+            })
+        || ModuleUsbMatch::from_flags(DRIVER_RESET_RESUME, 1, 1, 0, 0, 0) != Err(-22)
+    {
+        return TestResult::Fail("the reset-resume flag changed what a match selects");
     }
 
     // SAFETY: `probe` is a valid `ModuleProbeFn` for the program's lifetime.
