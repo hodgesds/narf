@@ -146,6 +146,59 @@ fn bar_change(
     at.store(io, address, (old & !mask) | (value & mask))?;
     at.verify(at.load(io, address)?, mask, value)
 }
+/// A field of a BAR register, without a readback: for settings whose loss only
+/// costs power. Nothing is written if it already holds.
+pub(crate) fn set_bits(
+    io: &mut impl Io,
+    phase: &'static str,
+    address: u32,
+    mask: u32,
+    value: u32,
+) -> Result<(), Error> {
+    let at = Access {
+        phase,
+        space: Space::Bar,
+        address,
+    };
+    let old = at.load(io, address)?;
+    let new = (old & !mask) | (value & mask);
+    if new != old {
+        at.store(io, address, new)?;
+    }
+    Ok(())
+}
+/// `nbio_v7_7_update_medium_grain_clock_gating` if `clocks`, then
+/// `nbio_v7_7_update_medium_grain_light_sleep` if `memories`.
+pub(crate) fn set_clock_gating(
+    io: &mut impl Io,
+    l: Layout,
+    clocks: bool,
+    memories: bool,
+    gate: bool,
+) -> Result<(), Error> {
+    crate::amdgpu_smn::with_latch(|| {
+        for (wanted, phase, register, mask) in [
+            // regBIF0_CPM_CONTROL: LCLK_DYN, TXCLK_DYN, TXCLK_LCNT, TXCLK_REGS,
+            // TXCLK_PRBS and REFCLK_REGS_GATE_ENABLE.
+            (clocks, "clock-gating", 0x420118, 0x1e3),
+            // regBIF0_PCIE_CNTL2: SLV_MEM_LS_EN.
+            (memories, "slave-light-sleep", 0x42001c, 1 << 16),
+            // regBIF0_PCIE_TX_POWER_CTRL_1: MST and REPLAY_MEM_LS_EN.
+            (memories, "master-light-sleep", 0x420187, 9),
+        ] {
+            if !wanted {
+                continue;
+            }
+            let at = target(l, phase, register)?;
+            let old = reg_read(io, l, at)?;
+            let new = if gate { old | mask } else { old & !mask };
+            if new != old {
+                reg_write(io, l, at, new)?;
+            }
+        }
+        Ok(())
+    })
+}
 pub(crate) fn initialize_common(io: &mut impl Io, l: Layout) -> Result<(), Error> {
     // The shared PCIe latch protects the complete read/modify/write sequence.
     // No await or recursively locking SMN helper is called from this closure.

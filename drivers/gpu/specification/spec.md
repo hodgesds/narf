@@ -17100,7 +17100,9 @@ an older APU. Linux sends none: ids 0x14 and 0x15 are other messages there.
 
 The s0ix path follows if `amdgpu_acpi_is_s0ix_active` holds (`s0ix_now`: GFXOFF
 allowed, the FADT's low-power S0, a bound AMD PMC). Without it the engines stay
-as they are. `PhoenixColdBoot::suspend_s0ix` stops, in the order of
+as they are. `PhoenixColdBoot::suspend_s0ix` first forces the clocks of IH,
+ATHUB, MMHUB, HDP and NBIO on (`amdgpu_phoenix_gating`,
+`amdgpu_device_set_cg_state(UNGATE)`), and then stops, in the order of
 `amdgpu_device_ip_suspend_phase2`:
 - IH (`ih_v6_0_hw_fini`): the self-interrupt timer and the ring off, both
   pointers 0, 1 ms;
@@ -17115,7 +17117,9 @@ power gated all the time, since nothing here drives them.
 the doorbell aperture (`soc21_common_hw_init`), MMHUB on the same tables with the
 client contexts and their faults, an HDP and TLB flush, IH on the same ring from
 offset 0, the PMFW versions and driver table (`smu_resume`), the self-ring
-aperture. Each client VMID is then flushed and its PASID mapped again before its
+aperture, and the clock gating of the five blocks. The late init of a bring-up
+gates them too, and a mode 2 reset ungates them. `amdgpu.cg_mask` applies, except
+to MMHUB, where Linux asks no flag either. Each client VMID is then flushed and its PASID mapped again before its
 next job (`amdgpu_vmid_reset_all`). A stop that fails is undone the same way and
 the suspend is refused. If the engines do not come back in place, the GPU goes
 through the recovery a hang takes (`Held::recover`): mode 2 reset and rebuild,
@@ -17172,8 +17176,7 @@ there now.
 The PCI function is not touched. amdgpu uses neither D3 nor BACO in s0ix.
 
 LINUX-GAP: Linux also does this around s0ix on this chip, and NARF does not:
-the PSP is asked to unlock ASSR; IH, HDP,
-MMHUB and ATHUB have clock gating. None of the display part ran on hardware.
+the PSP is asked to unlock ASSR. None of the display part ran on hardware.
 
 S3 and S4 are refused before the hardware is touched. The entry
 without the async phase (`s2idle::suspend_to_idle`) is refused too.

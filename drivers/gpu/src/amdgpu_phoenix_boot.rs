@@ -2428,6 +2428,7 @@ impl PhoenixColdBoot {
         if !self.queues_verified() {
             return Err(Error::Busy);
         }
+        self.gate_system_clocks(true);
         // GFX is powered: the count is still 1 until the GATE below.
         let clocks = self.set_clock_gating(true).await;
         let mut hw = Self::gc_power(
@@ -2440,6 +2441,22 @@ impl PhoenixColdBoot {
         let allow = self.gfxoff.gate(&mut hw).await.map_err(Error::GfxOff)?;
         schedule(allow);
         clocks
+    }
+    /// `amdgpu_device_set_cg_state` for NBIO, HDP, MMHUB, ATHUB and IH. A
+    /// failure only costs power, so it is logged and nothing else, as in Linux.
+    fn gate_system_clocks(&self, gate: bool) {
+        use crate::amdgpu_phoenix_gating::{set, Banks};
+        use core::fmt::Write as _;
+        let Some(banks) = Banks::resolve(&self.gpu) else {
+            return;
+        };
+        let flags = self.cg_flags;
+        if let Err(error) = self.nbio(|io, layout| set(io, layout, banks, flags, gate)) {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: phoenix clock gating {gate}: {error:?}"
+            );
+        }
     }
     /// `gfx_v11_0_set_clockgating_state`. GFX must be powered. Repeating
     /// the current state does nothing.
@@ -2474,7 +2491,9 @@ impl PhoenixColdBoot {
             self.cg_flags,
         );
         self.gfxoff.ungate(&mut hw).await.map_err(Error::GfxOff)?;
-        self.set_clock_gating(false).await
+        let clocks = self.set_clock_gating(false).await;
+        self.gate_system_clocks(false);
+        clocks
     }
     /// `amdgpu_device_delay_enable_gfx_off` for an allow this coordinator
     /// scheduled; `Ok(false)` when it was cancelled or is from a lifetime
@@ -2542,6 +2561,7 @@ impl PhoenixColdBoot {
     }
     /// The engine half of Linux's s0ix suspend, after the display, in its
     /// reverse IP order:
+    /// - `amdgpu_device_set_cg_state(UNGATE)`, which spares GFX and SDMA;
     /// - `ih_v6_0_hw_fini`;
     /// - `gmc_v11_0_hw_fini`: MMHUB's fault interrupts and GART off;
     /// - `soc21_common_hw_fini`: the doorbell apertures closed.
@@ -2559,6 +2579,7 @@ impl PhoenixColdBoot {
         if !self.queues_verified() {
             return Err(Error::Busy);
         }
+        self.gate_system_clocks(false);
         // SAFETY: forwarded; the held rings wait for no vector.
         let ih = unsafe { self.ih.suspend() }
             .await
@@ -2574,7 +2595,8 @@ impl PhoenixColdBoot {
     /// - `gmc_v11_0_hw_init`: MMHUB's GART on the same tables;
     /// - `ih_v6_0_hw_init` on the same ring;
     /// - `smu_resume`: PMFW answers and has the driver table again;
-    /// - `soc21_common_late_init`: the self-ring aperture.
+    /// - `soc21_common_late_init`: the self-ring aperture;
+    /// - `amdgpu_device_set_cg_state(GATE)`, again without GFX and SDMA.
     ///
     /// It also undoes a suspend that failed half way: a block that was not
     /// stopped refuses with `Busy`, which is no error here.
@@ -2593,7 +2615,9 @@ impl PhoenixColdBoot {
         // SAFETY: MMHUB and the NBIO's IH control are up again.
         unsafe { self.ih.resume(&self.gmc) }.map_err(Error::Interrupts)?;
         self.smu.resume().await.map_err(Error::Smu)?;
-        self.nbio(|io, layout| nbio::enable_selfring(io, layout, bus))
+        self.nbio(|io, layout| nbio::enable_selfring(io, layout, bus))?;
+        self.gate_system_clocks(true);
+        Ok(())
     }
     /// Quiesce for a mode 2 reset: disable the IH rings. No client queues
     /// exist yet (no submitter), so there is nothing else to park. The
