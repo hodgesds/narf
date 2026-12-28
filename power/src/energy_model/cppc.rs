@@ -199,12 +199,14 @@ impl CppcCpu {
             }
         };
         // Rounding must not give the frequency that was asked for, or one that
-        // belongs to another step. Linux goes on until it finds one; the next
-        // step is as far as it can make sense.
-        let tries = perf_step.saturating_mul(2);
-        for _ in 0..=tries {
+        // belongs to another step. Linux looks further until that is so, without
+        // an end where the highest performance rounds to more than the highest
+        // step. That one is taken as it is here, and the next step is as far as
+        // it goes.
+        let belongs = |at: u64| at == step || (step == highest_step && at > step);
+        for _ in 0..=perf_step.saturating_mul(2) {
             let frequency = self.perf_to_khz(perf);
-            if frequency != khz && self.khz_to_perf(frequency) / perf_step == step {
+            if frequency != khz && belongs(self.khz_to_perf(frequency) / perf_step) {
                 return Some(ActivePower {
                     power: self.cost_of_step(step),
                     frequency,
