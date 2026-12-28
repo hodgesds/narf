@@ -25,6 +25,7 @@
 //! EEXIST→`Busy`).
 
 use alloc::boxed::Box;
+use alloc::collections::btree_map;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -1496,7 +1497,7 @@ impl Xattrs {
             let Some(attrs) = guard.as_ref() else {
                 return list;
             };
-            let length: usize = attrs.keys().map(|name| name.as_bytes().len() + 1).sum();
+            let length: usize = attrs.keys().map(|name| name.len() + 1).sum();
             if length > list.capacity() {
                 drop(guard);
                 list.reserve(length);
@@ -2241,14 +2242,14 @@ impl MemFile {
             let index = absolute / PAGE_SIZE;
             let within = (absolute % PAGE_SIZE) as usize;
             let chunk = core::cmp::min(buf.len() - written, PAGE_SIZE as usize - within);
-            if !data.pages.contains_key(&index) {
+            if let btree_map::Entry::Vacant(place) = data.pages.entry(index) {
                 if let Err(error) = superblock.reserve_blocks(uid, gid, 1) {
                     refusal = Some(error);
                     break;
                 }
                 match self.alloc_zero_page(index) {
                     Ok(page) => {
-                        data.pages.insert(index, page);
+                        place.insert(page);
                     }
                     Err(error) => {
                         superblock.release_blocks(uid, gid, 1);
@@ -2413,11 +2414,11 @@ impl MemFile {
         let mut missing = (stop - first) - data.pages.range(first..stop).count() as u64;
         superblock.reserve_blocks(uid, gid, missing)?;
         for index in first..stop {
-            if !data.pages.contains_key(&index) {
+            if let btree_map::Entry::Vacant(place) = data.pages.entry(index) {
                 match self.alloc_zero_page(index) {
                     Ok(mut page) => {
                         page.fallocated = call;
-                        data.pages.insert(index, page);
+                        place.insert(page);
                         missing -= 1;
                     }
                     Err(error) => {
@@ -2524,7 +2525,7 @@ impl FileOps for MemFile {
             .min(PAGE_SIZE as usize - within)
             .min((data.len - offset).min(PAGE_SIZE) as usize);
         data.revive(index, index + 1);
-        if !data.pages.contains_key(&index) {
+        if let btree_map::Entry::Vacant(place) = data.pages.entry(index) {
             let uid = self.uid.load(Ordering::Relaxed);
             let gid = self.gid.load(Ordering::Relaxed);
             let superblock = &self._inode_lease.superblock;
@@ -2536,7 +2537,7 @@ impl FileOps for MemFile {
                     return Err(error);
                 }
             };
-            data.pages.insert(index, page);
+            place.insert(page);
         }
         let phys = narf_memory::PhysAddr::new(data.pages[&index].phys());
         // SAFETY: the data lock retains this allocator page through the

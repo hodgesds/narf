@@ -195,7 +195,7 @@ mod tests {
     use super::*;
     use core::future::Future;
     use core::pin::pin;
-    use core::task::Context;
+    use core::task::{Context, Waker};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     /// Writes that meet in a block take turns; others do not wait.
@@ -219,7 +219,7 @@ mod tests {
         if second.as_mut().poll(&mut cx).is_pending() {
             return TestResult::Fail("a block was not given back");
         }
-        let left = claims.0.lock().ranges.len();
+        let left = claims.ranges.lock().len();
         if left != 0 {
             return TestResult::Fail("a claim outlived its guard");
         }
