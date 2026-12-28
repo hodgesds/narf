@@ -90,7 +90,7 @@ use core::pin::Pin;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use narf_filesystem::dma_buf::{DmaResvFence, DmaResvSnapshot, DmaResvUsage};
-use narf_filesystem::killable::{interruptible, killable};
+use narf_filesystem::killable::killable;
 use narf_filesystem::FsError;
 
 use crate::amdgpu_uapi as uapi;
@@ -757,14 +757,16 @@ pub(crate) async fn lock_serving(card: u32) -> Result<crate::amdgpu_gem::Placeme
 
 /// One job waiting for its ring: the validated submission, the address
 /// space it runs in (retained so the space cannot die under a queued job),
-/// its context's health, its scheduler-side dependencies, and the ticket
-/// `AMDGPU_CS` already handed back for it.
+/// its context's health, its scheduler-side dependencies, the last edit of the
+/// address space when it was queued, and the ticket `AMDGPU_CS` already handed
+/// back for it.
 pub(crate) struct QueuedJob {
     pub order: Option<LaneOrder>,
     pub vm: VmState,
     pub submission: Submission,
     pub health: narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
     pub deps: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+    pub update: Option<Arc<crate::amdgpu_vm::Update>>,
     pub ticket: u64,
 }
 impl core::fmt::Debug for QueuedJob {
@@ -789,15 +791,19 @@ impl SchedJob for QueuedJob {
     fn deps(&self) -> &[Arc<dyn narf_filesystem::DrmFence>] {
         &self.deps
     }
+    fn update(&self) -> Option<&crate::amdgpu_vm::Update> {
+        self.update.as_deref()
+    }
     fn order(&self) -> Option<&LaneOrder> {
         self.order.as_ref()
     }
 }
 
-/// Bound on waiting for a queued job's scheduler-side dependencies before
-/// failing it with `TimedOut`. The ioctl's other waits cap at 5 s, and an
-/// unbounded head would stall its context; Linux's scheduler job timeout
-/// bounds the same wait.
+/// Bound on waiting for the fences of others that a queued job depends on
+/// before failing it with `TimedOut`. The ioctl's other waits cap at 5 s, and
+/// an unbounded head would stall its context. A fence of this driver has no
+/// such bound, as in Linux: its job ends or its hang is found, and it may
+/// itself wait for long work.
 const DEP_WAIT_NS: u64 = 5_000_000_000;
 
 /// The deadline a ring's drainer waits for one queued job's dependencies.
@@ -1062,6 +1068,9 @@ impl narf_filesystem::DrmFence for Scheduled {
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.0.engine.scheduled(self.0.seq)
     }
+    fn driver_name(&self) -> &str {
+        "amdgpu"
+    }
     fn wait(&self, timeout_ms: u64) -> bool {
         if self.is_signalled() {
             return true;
@@ -1136,10 +1145,15 @@ pub(crate) fn hold_for_jobs(card: u32, mut jobs: Vec<u64>, held: Held) {
     }
 }
 
-/// Wait until `jobs` are gone from card `card`'s hardware, until monotonic
-/// `deadline_ns`, and free what was held for them. One that is still there
-/// then keeps its holds.
-pub(crate) async fn settle_jobs(card: u32, jobs: Vec<u64>, deadline_ns: u64) {
+/// Wait until `jobs` are gone from the hardware of `gate`'s card, until
+/// monotonic `deadline_ns`, and free what was held for them. One that is still
+/// there then keeps its holds. A job can be behind an edit that needs the gate.
+pub(crate) async fn settle_jobs(
+    gate: &crate::amdgpu_gem::PlacementGuard,
+    jobs: Vec<u64>,
+    deadline_ns: u64,
+) {
+    let card = gate.card();
     let Some(engine) = submitter(card) else {
         return;
     };
@@ -1147,7 +1161,11 @@ pub(crate) async fn settle_jobs(card: u32, jobs: Vec<u64>, deadline_ns: u64) {
         while !engine.gone(ticket) {
             // How the wait ended does not decide: a failed job can report its
             // error before its ring has stopped.
-            let _ = engine.wait(ticket, deadline_ns).await;
+            if crate::amdgpu_vm::make_edits(gate) {
+                nap().await;
+            } else {
+                let _ = engine.wait(ticket, deadline_ns).await;
+            }
             if engine.gone(ticket) {
                 break;
             }
@@ -1174,18 +1192,8 @@ const RESET_START_MS: u64 = 10_000;
 /// reset that ends a hung job may need.
 ///
 /// `NoDevice` once the card is lost, or its engine is and no reset brings a
-/// new one; `Restart` if the calling task has a signal to take or must freeze.
+/// new one; `Restart` if the calling task is killed.
 pub(crate) async fn wait_gone(card: u32, jobs: &[u64]) -> Result<(), FsError> {
-    wait_gone_or(card, jobs, true).await
-}
-
-/// [`wait_gone`] for what has to be finished: only a kill ends it early, with
-/// `Restart`.
-pub(crate) async fn wait_gone_unless_killed(card: u32, jobs: &[u64]) -> Result<(), FsError> {
-    wait_gone_or(card, jobs, false).await
-}
-
-async fn wait_gone_or(card: u32, jobs: &[u64], signals: bool) -> Result<(), FsError> {
     let mut lost = None;
     loop {
         crate::amdgpu_gem::ensure_placement_live(card)?;
@@ -1216,12 +1224,7 @@ async fn wait_gone_or(card: u32, jobs: &[u64], signals: bool) -> Result<(), FsEr
             if error.is_none() {
                 let deadline = narf_time::monotonic_ns().saturating_add(100_000_000);
                 let wait = engine.wait(ticket, deadline);
-                let ended = if signals {
-                    interruptible(wait).await
-                } else {
-                    killable(wait).await
-                };
-                let _ = ended.ok_or(FsError::Restart)?;
+                let _ = killable(wait).await.ok_or(FsError::Restart)?;
                 if engine.gone(ticket) {
                     continue;
                 }
@@ -1229,12 +1232,7 @@ async fn wait_gone_or(card: u32, jobs: &[u64], signals: bool) -> Result<(), FsEr
         } else if !reset {
             return Err(FsError::NoDevice);
         }
-        if signals {
-            interruptible(nap()).await
-        } else {
-            killable(nap()).await
-        }
-        .ok_or(FsError::Restart)?;
+        killable(nap()).await.ok_or(FsError::Restart)?;
     }
 }
 
@@ -1671,18 +1669,11 @@ async fn dispatch_on(
     retired
         .try_reserve_exact(locked.len())
         .map_err(|_| FsError::OutOfMemory)?;
-    // An edit of this address space that waits for its jobs keeps new ones
-    // out, as the reservation of the VM's root does in Linux.
-    let mut started = started;
-    let mut admission = loop {
-        if vm.edits_done().await? {
-            started = narf_time::monotonic_ns();
-        }
-        let admission = admit_submission(card, vm, &locked, started).await?;
-        if !vm.editing() {
-            break admission;
-        }
-    };
+    let mut admission = admit_submission(card, vm, &locked, started).await?;
+    // An edit of this address space that is still queued then goes before the
+    // job, which waits for it in its ring's queue.
+    vm.make_edits();
+    vm.serve_edits();
     deps.append(&mut admission.implicit);
     // One time for all buffers: the card's other clients wait for this gate.
     let moves_until = narf_time::monotonic_ns().saturating_add(crate::amdgpu_vm::RELOCATE_WAIT_NS);
