@@ -4465,7 +4465,7 @@ padding, broadcast modes, `SOL_CAN_ISOTP` options) and
 filter/promisc, TP BAM/RTS-CTS and ETP transport, `SOL_CAN_J1939`
 options), all with Linux delivery semantics and one shared
 protocol timer (`can::tick`). An ISO-TP message has at most 8300 bytes, the
-default `max_pdu_size`; a longer one is `EMSGSIZE`, and an announced one is
+default `max_pdu_size`; an empty or a longer one is `EINVAL`, and an announced longer one is
 refused with an overflow flow-control frame. At most 64 of its frames are built
 at once, and the timer goes on with the rest. A J1939 receiver without memory
 for the data that comes aborts with reason 2 (`J1939_XTP_ABORT_RESOURCE`). A

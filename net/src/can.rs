@@ -1839,9 +1839,6 @@ fn isotp_tx_pump(state: &mut IsotpState, now: u64) -> Vec<CanFrame> {
 
 impl CanSock {
     fn isotp_send(&self, buf: &[u8]) -> Result<usize, i32> {
-        if buf.is_empty() || buf.len() > ISOTP_MAX_PAYLOAD {
-            return Err(errno::EMSGSIZE);
-        }
         let now = now_ns();
         let (ifindex, mut direct) = {
             let mut inner = self.inner.lock();
@@ -1852,16 +1849,16 @@ impl CanSock {
                 return Err(errno::EINVAL);
             };
             let Some(bound) = state.bound else {
-                return Err(errno::ENOTCONN);
+                return Err(errno::EADDRNOTAVAIL);
             };
             if bound.tx_id == NO_CAN_ID {
                 return Err(errno::ENOTCONN);
             }
-            if !state.is_fd() && buf.len() > 4095 {
-                return Err(errno::EMSGSIZE);
-            }
             if state.tx.is_some() {
                 return Err(errno::EAGAIN);
+            }
+            if buf.is_empty() || buf.len() > ISOTP_MAX_PAYLOAD {
+                return Err(errno::EINVAL);
             }
             if state.opts.flags & isotp::HALF_DUPLEX != 0 && state.rx.is_some() {
                 return Err(errno::EBUSY);
@@ -1889,7 +1886,7 @@ impl CanSock {
                 (bound.ifindex, alloc::vec![state.frame(bound.tx_id, &pci)])
             } else {
                 if state.opts.flags & isotp::SF_BROADCAST != 0 {
-                    return Err(errno::EMSGSIZE);
+                    return Err(errno::EINVAL);
                 }
                 if buf.len() > 4095 {
                     pci.extend_from_slice(&[0x10, 0x00]);
@@ -2031,7 +2028,10 @@ fn isotp_offer(
                     &payload[1..],
                 )
             };
-            if total == 0 || total > ISOTP_MAX_PAYLOAD || data.len() > total {
+            if total <= data.len() {
+                return (actions, messages, pending_error);
+            }
+            if total > ISOTP_MAX_PAYLOAD {
                 if let Some(fc) = state.fc_frame(2) {
                     actions.push((ifindex, fc, None));
                 }
@@ -5338,4 +5338,40 @@ mod kernel_smoke {
         TestResult::Pass
     }
     kernel_test_in!("net/can", smoke_isotp_sends_a_long_message_in_bursts);
+
+    /// `isotp_rcv_ff`: a message of `max_pdu_size` bytes is asked for, with
+    /// the 32-bit length on a classic link too, and a longer one is refused
+    /// with the overflow status.
+    fn smoke_isotp_takes_messages_up_to_its_limit() -> TestResult {
+        for (total, status) in [(ISOTP_MAX_PAYLOAD, 0x30), (ISOTP_MAX_PAYLOAD + 1, 0x32)] {
+            let mut state = IsotpState {
+                bound: Some(CanAddr {
+                    ifindex: IFINDEX,
+                    tx_id: 0x100,
+                    rx_id: 0x200,
+                    ..CanAddr::default()
+                }),
+                ..IsotpState::default()
+            };
+            let mut data = [0u8; CANFD_MAX_DLEN];
+            data[0] = 0x10;
+            data[2..6].copy_from_slice(&(total as u32).to_be_bytes());
+            let first = CanFrame {
+                can_id: 0x200,
+                len: 8,
+                flags: 0,
+                data,
+            };
+            let (actions, _, error) = isotp_offer(&mut state, IFINDEX, &first, 5);
+            let answer = actions.first().map(|(_, frame, _)| frame.data[0]);
+            if answer != Some(status) || error.is_some() {
+                return TestResult::Fail("a wrong flow control for the size");
+            }
+            if state.rx.is_some() != (status == 0x30) {
+                return TestResult::Fail("the size does not decide what is received");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/can", smoke_isotp_takes_messages_up_to_its_limit);
 }

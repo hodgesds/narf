@@ -652,14 +652,12 @@ struct EventRecord {
 pub struct FdEvents {
     /// Active subscriptions as `(type, id)`.
     subs: Vec<(u32, u32)>,
-    /// Pending events, oldest first; bounded to drop the oldest on overflow.
+    /// Pending events, oldest first: at most one of each subscription
+    /// (`v4l2_event_subscribe` with no `elems`).
     queue: VecDeque<EventRecord>,
     /// Monotonic per-fd event sequence.
     seq: u32,
 }
-
-/// Subscriptions of one open file: many more than a camera has controls.
-const MAX_EVENT_SUBS: usize = 1024;
 
 impl FdEvents {
     pub fn new() -> Self {
@@ -678,12 +676,20 @@ impl FdEvents {
             .any(|&(t, i)| t == ev_type && (t != V4L2_EVENT_CTRL || i == id))
     }
 
-    fn enqueue(&mut self, ev_type: u32, id: u32, payload: [u8; 64]) {
+    /// `__v4l2_event_queue_fh`: a new event takes the place of the one of its
+    /// subscription that nobody has read, which for a control hands on what
+    /// had changed (`v4l2_ctrl_replace`).
+    fn enqueue(&mut self, ev_type: u32, id: u32, mut payload: [u8; 64]) {
         if !self.subscribed(ev_type, id) {
             return;
         }
-        if self.queue.len() >= 64 {
-            self.queue.pop_front();
+        let mut pending = self.queue.iter();
+        if let Some(at) = pending.position(|ev| ev.ev_type == ev_type && ev.id == id) {
+            let unread = self.queue.remove(at);
+            if let Some(unread) = unread.filter(|_| ev_type == V4L2_EVENT_CTRL) {
+                let changes = rd_u32(&payload, 0) | rd_u32(&unread.payload, 0);
+                wr_u32(&mut payload, 0, changes);
+            }
         }
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
@@ -2700,6 +2706,10 @@ async fn ext_ctrls(
 /// `VIDIOC_SUBSCRIBE_EVENT`: record interest in `(type, id)`. If the caller
 /// set `V4L2_EVENT_SUB_FL_SEND_INITIAL` for a control, queue its current value
 /// immediately (Linux delivers the initial control state on subscribe).
+///
+/// As in `v4l2_ctrl_subscribe_event`, a control has to be one that the camera
+/// has, so an open file has no more subscriptions than there are controls and
+/// the end of the stream, which has no id.
 fn subscribe_event(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     b: &mut [u8],
@@ -2708,20 +2718,27 @@ fn subscribe_event(
     let ev_type = rd_u32(b, 0);
     let id = rd_u32(b, 4);
     let flags = rd_u32(b, 8);
+    let (id, control) = match ev_type {
+        V4L2_EVENT_CTRL => {
+            let control = dev.lock().controls.iter().find(|c| c.id == id).copied();
+            if control.is_none() {
+                return errno(EINVAL);
+            }
+            (id, control)
+        }
+        V4L2_EVENT_EOS => (0, None),
+        _ => return errno(EINVAL),
+    };
     {
         let mut ev = events.lock();
-        if !ev.subs.iter().any(|&(t, i)| t == ev_type && i == id) {
-            // The caller names as many as it likes.
-            if ev.subs.len() >= MAX_EVENT_SUBS || ev.subs.try_reserve(1).is_err() {
-                return errno(ENOMEM);
-            }
-            ev.subs.push((ev_type, id));
+        if ev.subs.contains(&(ev_type, id)) {
+            // Already listening, and told of the value then.
+            return 0;
         }
+        ev.subs.push((ev_type, id));
     }
-    if ev_type == V4L2_EVENT_CTRL && flags & V4L2_EVENT_SUB_FL_SEND_INITIAL != 0 {
-        if let Some(c) = dev.lock().controls.iter().find(|c| c.id == id).copied() {
-            emit_ctrl_event(events, &c);
-        }
+    if let Some(c) = control.filter(|_| flags & V4L2_EVENT_SUB_FL_SEND_INITIAL != 0) {
+        emit_ctrl_event(events, &c);
     }
     0
 }
@@ -2730,13 +2747,18 @@ fn subscribe_event(
 /// `type == V4L2_EVENT_ALL`.
 fn unsubscribe_event(b: &mut [u8], events: &IrqSafeSpinLock<FdEvents>) -> u64 {
     let ev_type = rd_u32(b, 0);
-    let id = rd_u32(b, 4);
+    let id = match ev_type {
+        V4L2_EVENT_CTRL => rd_u32(b, 4),
+        _ => 0,
+    };
     let mut ev = events.lock();
     if ev_type == V4L2_EVENT_ALL {
         ev.subs.clear();
         ev.queue.clear();
     } else {
         ev.subs.retain(|&(t, i)| !(t == ev_type && i == id));
+        ev.queue
+            .retain(|event| event.ev_type != ev_type || event.id != id);
     }
     0
 }

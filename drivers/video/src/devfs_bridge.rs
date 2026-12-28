@@ -2355,6 +2355,45 @@ pub mod v4l2_tests {
     }
     kernel_test_in!("drivers/video/v4l2", events_subscribe_ctrl_dqevent);
 
+    /// `v4l2_event_subscribe`: a file listens to the controls that there are
+    /// and to nothing else, however many it asks for, and an event that nobody
+    /// has read makes room for the next one of its control.
+    fn events_are_bounded_by_the_controls() -> TestResult {
+        const BRIGHTNESS: u32 = 0x0098_0900;
+        let dev = fresh("c");
+        let m = Mock::new(true);
+        let events = Arc::new(IrqSafeSpinLock::new(crate::v4l2_ioctl::FdEvents::new()));
+        let subscribe = |ev_type: u32, id: u32| {
+            m.put_u32(0, ev_type);
+            m.put_u32(4, id);
+            m.put_u32(8, 0);
+            ioctl_ev(&dev, &m, ioc(DIR_W, 90, 32), &events)
+        };
+        for id in 1..5_000 {
+            if subscribe(3, id) != eno(22) || subscribe(0x0800_0000, id) != eno(22) {
+                return TestResult::Fail("subscribed to what the camera does not have");
+            }
+        }
+        if subscribe(3, BRIGHTNESS) != 0 || subscribe(3, BRIGHTNESS) != 0 {
+            return TestResult::Fail("SUBSCRIBE_EVENT should succeed");
+        }
+        for value in 1..200 {
+            m.put_u32(0, BRIGHTNESS);
+            m.put_u32(4, value % 50);
+            if ioctl_ev(&dev, &m, ioc(DIR_WR, 28, 8), &events) != 0 {
+                return TestResult::Fail("S_CTRL should succeed");
+            }
+        }
+        if ioctl_ev(&dev, &m, ioc(DIR_R, 89, 136), &events) != 0 || m.get_i32(16) != 199 % 50 {
+            return TestResult::Fail("DQEVENT should return the newest value");
+        }
+        if ioctl_ev(&dev, &m, ioc(DIR_R, 89, 136), &events) != eno(2) {
+            return TestResult::Fail("one control should have one event waiting");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", events_are_bounded_by_the_controls);
+
     /// CROPCAP/G_SELECTION/G_CROP all report the full (uncropped) frame.
     fn selection_reports_full_frame() -> TestResult {
         let dev = fresh("c"); // default YUYV 640x480
