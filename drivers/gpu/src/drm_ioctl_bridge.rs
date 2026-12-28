@@ -2076,6 +2076,7 @@ pub(crate) mod kernel_test_buffers {
 
     use narf_filesystem::FsError;
     use narf_lib::percpu::{current_cpu, MAX_CPUS};
+    use narf_lib::sync::SharedRegistryLock;
 
     /// What each CPU runs before a store to user memory, if a test asks.
     type Hook = fn() -> Result<(), FsError>;
