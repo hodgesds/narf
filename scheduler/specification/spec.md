@@ -880,6 +880,7 @@ impl CallbackGate {
     pub fn close(&self);
     pub fn close_and_wait(&self) -> bool;            // whether no other run is left
 }
+pub fn callback_gate::may_wait() -> bool;            // whether that waits here
 
 pub struct notifier::NotifierId(u64);
 pub struct notifier::NotifierChain<E: 'static>(…);
@@ -904,6 +905,8 @@ impl<E: 'static> NotifierChain<E> {
   preemption off, an RCU read section, a spin lock) or has a `DeviceLock`, a
   `SleepingLock` or the rtnl lock, which a run may want. The owner of the callback
   then keeps what it uses alive until the last run is over.
+- The caller must not have an async `Mutex` that a run waits for: nothing notices
+  that. The wait then ends after 30 seconds, with a line on the console.
 - The runs of a stack are listed in its task, or its CPU for the executor's stack.
   A task that is killed while it sleeps in a callback takes its runs off the count.
 - The callbacks of a `NotifierChain` run in the order they were registered, and

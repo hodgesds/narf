@@ -83,6 +83,7 @@ impl<E: 'static> NotifierChain<E> {
     /// and so may be the caller, whom this does not wait for:
     /// [`CallbackGate::close_and_wait`]. What the closure owns lives until all are
     /// through.
+    #[track_caller]
     pub fn unregister(&self, id: NotifierId) -> bool {
         let gone = {
             let mut entries = self.entries.lock();
@@ -131,6 +132,7 @@ impl<E: 'static> NotifierChain<E> {
     }
 
     /// Take every callback off, as [`Self::unregister`] does one.
+    #[track_caller]
     pub fn clear(&self) {
         let gone = core::mem::take(&mut self.entries.lock().list);
         for entry in gone.iter() {
