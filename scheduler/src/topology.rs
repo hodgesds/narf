@@ -165,10 +165,15 @@ const CAPACITY_SCALE: u64 = 1024;
 /// Linux `sd->imbalance_pct` of an LLC domain (`sd_init`, `SD_SHARE_LLC`).
 const LLC_IMBALANCE_PCT: u64 = 117;
 
+/// In `update_idle_cpu_scan`, `max(llc_weight, 32)`: a scan of a few CPUs costs
+/// little, so it is only cut short when hardly one of them can be idle.
+const SCAN_WEIGHT_MIN: u32 = 32;
+
 /// Linux `update_idle_cpu_scan`: how many of an LLC's `weight` CPUs a scan may
 /// look at when they were busy for `busy` of `total` accounted time. It falls
 /// with the square of the utilisation, to zero at 100/117 (85%), where an LLC
-/// counts as overloaded. The equation numbers are Linux's.
+/// counts as overloaded. A small LLC is taken for one of [`SCAN_WEIGHT_MIN`]
+/// CPUs. The equation numbers are Linux's.
 fn sis_util_nr_scan(weight: u32, busy: u64, total: u64) -> u32 {
     if weight == 0 || total == 0 {
         return NOT_MEASURED;
@@ -180,7 +185,8 @@ fn sis_util_nr_scan(weight: u32, busy: u64, total: u64) -> u32 {
     let tmp = (x * x * pct * pct / (10_000 * CAPACITY_SCALE)).min(CAPACITY_SCALE);
     let y = CAPACITY_SCALE - tmp;
     // [2]
-    (y * u64::from(weight) / CAPACITY_SCALE) as u32
+    let nr = y * u64::from(weight.max(SCAN_WEIGHT_MIN)) / CAPACITY_SCALE;
+    nr.min(u64::from(weight)) as u32
 }
 
 /// What a placement decision needs to know about the other CPUs, as the
@@ -1403,8 +1409,19 @@ mod tests {
     /// `SIS_UTIL`), and at none in an LLC busy beyond 85%.
     fn smoke_sched_wake_scan_bounded_by_llc_utilisation() -> TestResult {
         use super::{sis_util_nr_scan, NOT_MEASURED};
-        for (pct, nr) in [(0, 12), (25, 10), (50, 7), (85, 0), (100, 0)] {
-            if sis_util_nr_scan(12, pct, 100) != nr {
+        for (weight, pct, nr) in [
+            (12, 0, 12),
+            (12, 50, 12),
+            (12, 70, 10),
+            (12, 75, 7),
+            (12, 85, 0),
+            (12, 100, 0),
+            (64, 0, 64),
+            (64, 50, 42),
+            (64, 75, 14),
+            (64, 85, 0),
+        ] {
+            if sis_util_nr_scan(weight, pct, 100) != nr {
                 return TestResult::Fail("the scan bound is not Linux's");
             }
         }
@@ -1422,10 +1439,10 @@ mod tests {
         if topology.idle_scan_due(3, 1_499) || !topology.idle_scan_due(3, 1_500) {
             return TestResult::Fail("the next refresh is not due one interval later");
         }
-        // Busy for 50 of the 100 ns since.
-        topology.update_idle_scan(3, 1_500, 500, &|_| Some((60, 200)));
+        // Busy for 75 of the 100 ns since.
+        topology.update_idle_scan(3, 1_500, 500, &|_| Some((85, 200)));
         if topology.nr_idle_scan(0) != 7 {
-            return TestResult::Fail("a half-busy LLC of twelve CPUs is not bounded to seven");
+            return TestResult::Fail("an LLC of twelve CPUs busy for 75% is not bounded to seven");
         }
         if wake(&topology, 0, busy, ONLINE).is_some() {
             return TestResult::Fail("the scan went past its bound");

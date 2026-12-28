@@ -2420,7 +2420,7 @@ fn wakee_need(wakee: &WakeCell) -> cpu_capacity::Need {
     cputime.map_or(cpu_capacity::Need::unclamped(0), TaskCputime::need)
 }
 
-/// Linux `asym_fits_cpu`: on CPUs of unequal capacity, whether `cpu` is big
+/// Linux `task_fits_cpu`: on CPUs of unequal capacity, whether `cpu` is big
 /// enough for what `wakee` used of late and for its clamps. A deadline task goes
 /// by its reservation, and a realtime task by the least that it asks for.
 #[inline]
@@ -2434,6 +2434,17 @@ fn wakee_fits_cpu(cpu: usize, wakee: &WakeCell) -> bool {
     }
     let capacity = cpu_capacity::capacity_of(cpu, narf_time::now_cycles());
     topology.fits(cpu, &wakee_need(wakee), capacity) == uclamp::Fit::Yes
+}
+
+/// Linux `asym_fits_cpu`: [`wakee_fits_cpu`] for a `cpu` that is idle. On CPUs of
+/// unequal capacity its core has to be idle too, for a busy thread beside it
+/// takes some of what it has.
+#[inline]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn wakee_fits_idle_cpu(cpu: usize, wakee: &WakeCell) -> bool {
+    let topology = topology::current();
+    (!topology.asym_capacity() || topology.is_core_idle(cpu, &cpu_sibling_idle))
+        && wakee_fits_cpu(cpu, wakee)
 }
 
 /// Whether `cpu` is big enough for `wakee`, a realtime or deadline task (Linux
@@ -2482,7 +2493,8 @@ fn select_idle_by_capacity(
 /// wakee's own CPU `source` if it is idle and shares a cache with the waker's
 /// CPU `current`, else an idle CPU that does. `None` if there is none, and the
 /// wakee then queues behind its waker. On CPUs of unequal capacity its own CPU
-/// has to be big enough, and the other one is `select_idle_capacity`'s.
+/// has to be big enough, on an idle core, and the other one is
+/// `select_idle_capacity`'s.
 // Out of line: several CPU masks, which no other wake should reserve.
 #[inline(never)]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -2493,7 +2505,7 @@ fn sync_wake_idle_cpu(source: usize, current: usize, wakee: &WakeCell) -> Option
     let fits = |cpu: usize| core_sched::accepts(cpu).admits(cookie);
     if (cpu_available_idle(source) || waker_cpu_idle(source))
         && topology.llc_peers(current).contains(source)
-        && wakee_fits_cpu(source, wakee)
+        && wakee_fits_idle_cpu(source, wakee)
         && fits(source)
     {
         return Some(source as u32);
@@ -11184,19 +11196,26 @@ fn refresh_idle_scan(cpu: usize, now: u64) {
     }
 }
 
-/// Linux takes the LLC's utilisation from PELT. NARF has no PELT and uses the
-/// share of time the CPUs were busy since the last refresh, as the cpufreq
-/// governor does, without the time that a hypervisor took. The interval is the
-/// LLC domain's `sd->min_interval`, one millisecond per CPU.
+/// Linux takes the LLC's utilisation from PELT. This uses the share of time the
+/// CPUs were busy since the last refresh, as the cpufreq governor does, without
+/// the time that a hypervisor took. The time of a CPU counts for as much as its
+/// capacity, as in PELT (`cpu_util_cfs`). The interval is the LLC domain's
+/// `sd->min_interval`, one millisecond per CPU.
 #[cold]
 fn update_idle_scan(topology: &topology::SchedTopology, cpu: usize, now: u64) {
     let weight = topology.llc_span(cpu).count() as u64;
+    let asym = topology.asym_capacity();
     let sample = |cpu: usize| {
         cpu_schedulable(cpu).then(|| {
             let times = cputime::cpu_times(cpu);
             let accounted = times.total().saturating_sub(times.steal);
             let idle = times.idle.saturating_add(times.iowait);
-            (accounted.saturating_sub(idle), accounted)
+            let mut busy = accounted.saturating_sub(idle);
+            if asym {
+                busy = busy / u64::from(cpu_capacity::SCHED_CAPACITY_SCALE)
+                    * u64::from(topology.cpu_capacity(cpu));
+            }
+            (busy, accounted)
         })
     };
     topology.update_idle_scan(
