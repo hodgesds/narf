@@ -104,7 +104,7 @@ impl RuntimePmOps for Owner {
 struct Fixture {
     env: Arc<ManualEnv>,
     pci: Arc<Pci>,
-    owner: narf_lib::tcb_arena::TcbArc<Owner>,
+    owner: Arc<Owner>,
     node: PciRuntimeNode,
     registry: Arc<Registry>,
 }
@@ -122,7 +122,7 @@ impl Fixture {
             accesses: AtomicU32::new(0),
             env: env.clone(),
         });
-        let owner = narf_lib::tcb_arena::TcbArc::new(Owner {
+        let owner = Arc::new(Owner {
             registry: registry.clone(),
             parks: AtomicU32::new(0),
             refused: AtomicU32::new(0),

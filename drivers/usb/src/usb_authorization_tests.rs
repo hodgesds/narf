@@ -253,7 +253,7 @@ fn smoke_usb_authorization_deauthorize_keeps_devnum() -> TestResult {
             .drain(32)
             .into_iter()
             .filter(|e| e.devpath.contains("/usb7/"))
-            .map(|e| (e.action, e.devpath))
+            .map(|e| (e.action, String::from(e.devpath)))
             .collect()
     };
     let r = (|| {

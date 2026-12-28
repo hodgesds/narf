@@ -103,7 +103,7 @@ fn smoke_xe2lpd_kms_linear_flip_maps_pat3_and_restores_console() -> TestResult {
         let platform = MockPlatform::new();
         let device = Device::new(platform.clone(), generation, 0x100_0000, console());
         let object = object(true).unwrap();
-        let weak = Arc::downgrade(&object);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
         let mut guard = complete(device.session()).unwrap();
         complete(guard.present(object.clone(), geometry())).unwrap();
         let surface = platform.read32(LIVE);

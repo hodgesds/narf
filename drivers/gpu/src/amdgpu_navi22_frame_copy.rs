@@ -461,7 +461,9 @@ mod tests {
                     .copy_from_slice(&(0x1234_0000 + y as u32 * 256 + x as u32).to_le_bytes());
             }
         }
-        let pin = Arc::new(object.pin_scanout().unwrap());
+        let pin = narf_lib::tcb_arena::TcbArc::new(
+            crate::amdgpu_gem::GemObject::pin_scanout(&object).unwrap(),
+        );
         let mut plane = PlaneFrame::linear(0, 64, 8, 2, 0x3432_5258);
         plane.bo = Some(pin.clone());
         plane.offsets[0] = 16;
@@ -524,7 +526,9 @@ mod tests {
         let fixture = Fixture::new();
         let object = fixture.object();
         let mut plane = PlaneFrame::linear(0, 64, 8, 2, 0x3432_5258);
-        plane.bo = Some(Arc::new(object.pin_scanout().unwrap()));
+        plane.bo = Some(narf_lib::tcb_arena::TcbArc::new(
+            crate::amdgpu_gem::GemObject::pin_scanout(&object).unwrap(),
+        ));
         let frame = Frame::from_plane(plane, None).unwrap();
         let fence = Arc::new(Fence(AtomicBool::new(false)));
         object
@@ -567,7 +571,7 @@ mod tests {
         }
         let fixture = Fixture::new();
         let object = fixture.object();
-        let pin = object.pin_scanout().unwrap();
+        let pin = crate::amdgpu_gem::GemObject::pin_scanout(&object).unwrap();
         let fence = Arc::new(Fence(AtomicBool::new(false)));
         object
             .dma_buf()
@@ -667,7 +671,9 @@ mod tests {
         use crate::drm::card::Placement;
         let fixture = Fixture::new();
         let object = fixture.object();
-        let pin = Arc::new(object.pin_scanout().unwrap());
+        let pin = narf_lib::tcb_arena::TcbArc::new(
+            crate::amdgpu_gem::GemObject::pin_scanout(&object).unwrap(),
+        );
         let mut plane = PlaneFrame::linear(0, 256, 32, 16, 0x3432_5258);
         plane.bo = Some(pin.clone());
         plane.placement = Some(Placement {
@@ -794,7 +800,9 @@ mod tests {
     fn navi22_direct_scanout_eligibility() -> TestResult {
         let fixture = Fixture::new();
         let object = fixture.object();
-        let pin = Arc::new(object.pin_scanout().unwrap());
+        let pin = narf_lib::tcb_arena::TcbArc::new(
+            crate::amdgpu_gem::GemObject::pin_scanout(&object).unwrap(),
+        );
         let gem = |pitch: u32, width: u32, height: u32, offset: u32| {
             let mut plane = PlaneFrame::linear(0, pitch, width, height, 0x3432_5258);
             plane.bo = Some(pin.clone());
@@ -843,13 +851,17 @@ mod tests {
         let second = fixture.object();
         let mut shown = ShownPin::new();
         if shown
-            .latched_external(Arc::new(first.pin_scanout().unwrap()))
+            .latched_external(narf_lib::tcb_arena::TcbArc::new(
+                crate::amdgpu_gem::GemObject::pin_scanout(&first).unwrap(),
+            ))
             .is_some()
             || !first.pinned()
         {
             return TestResult::Fail("first scanned-out framebuffer not kept pinned");
         }
-        let replaced = shown.latched_external(Arc::new(second.pin_scanout().unwrap()));
+        let replaced = shown.latched_external(narf_lib::tcb_arena::TcbArc::new(
+            crate::amdgpu_gem::GemObject::pin_scanout(&second).unwrap(),
+        ));
         if !first.pinned() || replaced.is_none() {
             return TestResult::Fail("replaced pin not handed back for release");
         }
