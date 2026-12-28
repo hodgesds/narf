@@ -4,8 +4,8 @@
 
 //! Literal monitor nl80211 admission through the real generic-netlink router.
 use super::*;
-use narf_lib::tcb_arena::TcbArc;
 use crate::{monitor::Channel, WirelessError, WirelessNetIface};
+use narf_lib::tcb_arena::TcbArc;
 struct MonitorIface {
     base: InterfaceStub,
     mode: AtomicU32,
