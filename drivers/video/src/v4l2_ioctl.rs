@@ -1407,7 +1407,7 @@ pub fn dispatch<'a>(
     ctx: &'a dyn IoctlContext,
     events: Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> FsFuture<'a, u64> {
-    Box::pin(async move {
+    let request = async move {
         if ioc_type(cmd) != V4L2_IOC_MAGIC {
             return Ok(errno(ENOTTY));
         }
@@ -1454,8 +1454,12 @@ pub fn dispatch<'a>(
         if ret == 0 && dir & IOC_READ != 0 && csize > 0 {
             ctx.write(arg, &buf[..csize])?;
         }
-        Ok(ret)
-    })
+        Ok::<u64, FsError>(ret)
+    };
+    // The capture pump fills the buffers that a request sets up, and the
+    // class driver takes the device away: what a request leaves in the
+    // device is shared memory.
+    Box::pin(narf_lib::shared_alloc::SharedAllocFuture::new(request))
 }
 
 /// The requests that read or change the control list.
