@@ -5807,7 +5807,9 @@ compat_msghdr` / `compat_mmsghdr`, their `compat_iovec`s and their
   MSG_CTRUNC, and the fds that did not fit are closed again.
 
 setsockopt (366) and getsockopt (365) move the old SO_RCVTIMEO/SO_SNDTIMEO
-as an `old_timeval32`. `socketcall` (102) reads its 32-bit argument words
+as an `old_timeval32`, and the group options from `MCAST_JOIN_GROUP` to
+`MCAST_MSFILTER` with the first address right behind the interface
+(`struct compat_group_req` and its like). `socketcall` (102) reads its 32-bit argument words
 (`nas[]`) and serves each call as its direct entry.
 
 The native handlers read and write a `struct msghdr` through user pointers.
