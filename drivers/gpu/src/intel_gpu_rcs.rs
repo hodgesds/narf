@@ -2106,7 +2106,7 @@ impl GgttArena {
         let direct;
         let dma = match &self.dma {
             Some(dma) => dma,
-            None if narf_io::iommu::mode() != narf_io::iommu::IommuMode::PerDomain => {
+            None if narf_io::iommu::mode().identity_dma_allowed() => {
                 direct = narf_io::DmaDevice::coherent();
                 &direct
             }
@@ -2268,7 +2268,8 @@ impl GgttArena {
     pub(crate) fn cleared_pte(&self) -> u64 {
         crate::intel_gpu::dma::scratch(self.bar.phys.raw())
             .or_else(|| {
-                (narf_io::iommu::mode() != narf_io::iommu::IommuMode::PerDomain)
+                narf_io::iommu::mode()
+                    .identity_dma_allowed()
                     .then(ggtt_scratch)
                     .flatten()
             })

@@ -32,6 +32,11 @@
 //!   `iommus` / IORT stream ID use [`configure_platform`] instead.
 //!   There is deliberately no trusted-device exemption list: under
 //!   translation a device either attaches to a domain or does not DMA.
+//! * In `IommuMode::Blocked` (translated DMA requested, no backend
+//!   up) every configure entry refuses `NotMapped`: probe fails
+//!   cleanly instead of the driver DMAing identity. The single
+//!   exception is the backend bring-up claim (virtio-iommu probing
+//!   itself), which `narf_io::iommu::dma_blocked` already excludes.
 
 use narf_io::{CoherentPool, DmaCoherence, DmaDevice, IoError};
 
@@ -57,7 +62,29 @@ pub fn configure_masked(device: &BusDevice, mask: u64) -> Result<DmaDevice, IoEr
 /// PCI segment other than 0 (the 16-bit requester ID has no segment) is
 /// `NotMapped` there.
 pub fn configure(device: &BusDevice) -> Result<DmaDevice, IoError> {
+    let claimant = match device.kind {
+        crate::BusKind::Pcie { addr, .. } if addr.segment == 0 => {
+            let bdf = narf_io::iommu::Bdf::new(addr.bus, addr.device, addr.function);
+            if narf_io::iommu::dma_blocked_for(bdf) {
+                narf_io::iommu::log_dma_refusal_once("DMA configure");
+                return Err(IoError::NotMapped);
+            }
+            narf_io::iommu::backend_bringup_claimant()
+                .filter(|c| *c == bdf)
+                .map(|c| c.raw())
+        }
+        _ => {
+            if narf_io::iommu::dma_blocked() {
+                narf_io::iommu::log_dma_refusal_once("DMA configure");
+                return Err(IoError::NotMapped);
+            }
+            None
+        }
+    };
     let mut dma = configure_coherence(device)?;
+    if let Some(bdf) = claimant {
+        dma = dma.with_backend_bringup(bdf);
+    }
     if matches!(device.kind, crate::BusKind::Pcie { .. }) {
         // pci_setup_device: a PCI function starts at DMA_BIT_MASK(32)
         // until its driver calls dma_set_mask_and_coherent.
@@ -87,6 +114,9 @@ pub fn configure(device: &BusDevice) -> Result<DmaDevice, IoError> {
 /// for PCI. Stream IDs above the 16-bit requester space refuse
 /// (`NotMapped`) rather than truncating into another device's domain.
 pub fn configure_platform(device: &BusDevice, stream_id: u32) -> Result<DmaDevice, IoError> {
+    if narf_io::iommu::dma_blocked() {
+        return Err(IoError::NotMapped);
+    }
     let dma = DmaDevice::coherent();
     let _ = device;
     if narf_io::iommu::mode() != narf_io::iommu::IommuMode::PerDomain {
@@ -109,6 +139,9 @@ pub fn configure_platform(device: &BusDevice, stream_id: u32) -> Result<DmaDevic
 /// Every enabled `no-map` shared DMA pool in `blob` was reserved at boot.
 pub unsafe fn platform_from_dt(blob: &[u8], path: &str, mask: u64) -> Result<DmaDevice, IoError> {
     use narf_firmware_fdt as fdt;
+    if narf_io::iommu::dma_blocked() {
+        return Err(IoError::NotMapped);
+    }
     let parts: alloc::vec::Vec<_> = path.split('/').filter(|s| !s.is_empty()).collect();
     let coherence = match fdt::node_dma_coherence(blob, &parts) {
         Some(fdt::DmaCoherenceProp::Coherent) => DmaCoherence::Coherent,

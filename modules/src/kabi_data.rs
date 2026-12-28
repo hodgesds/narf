@@ -371,7 +371,7 @@ pub fn pool_create(owner: u64, buf_len: usize, cap: usize, domain: DomainId) -> 
     if buf_len == 0 || buf_len > POOL_MAX_BUF || cap == 0 || cap > POOL_MAX_CAP {
         return 0;
     }
-    if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain {
+    if !narf_io::iommu::mode().identity_dma_allowed() {
         return 0;
     }
     let pool = Arc::new(narf_io::pool::DmaPool::new(buf_len, domain, cap));

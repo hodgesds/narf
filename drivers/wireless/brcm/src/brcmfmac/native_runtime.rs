@@ -633,7 +633,7 @@ impl runtime::Bus for PcieBackplane {
             {
                 return Err(runtime::Error::Access);
             }
-            if narf_io::iommu::mode() != narf_io::iommu::IommuMode::PerDomain {
+            if narf_io::iommu::mode().identity_dma_allowed() {
                 return narf_io::alloc_coherent(length, narf_lib::id::DomainId::DRIVER_0)
                     .map_err(|_| runtime::Error::Access);
             }

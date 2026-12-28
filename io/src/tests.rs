@@ -201,19 +201,93 @@ kernel_test_in!("io", smoke_io_iommu_stub_map_unmap);
 // ── IOMMU detection + identity-map ───────────────────────────────
 
 fn smoke_iommu_initial_state_is_disabled_or_identity() -> TestResult {
-    // Either the test boot ran narf_io::iommu::init (Identity) or
-    // it didn't get that far (Disabled). Anything else means
-    // someone snuck in PerDomain mode without test coverage.
+    // Whatever the boot policy landed in must be self-consistent:
+    // PerDomain implies a backend, Blocked implies the entry
+    // gates refuse, identity implies the passthrough opt-in.
     use crate::iommu;
     match iommu::mode() {
         iommu::IommuMode::Disabled | iommu::IommuMode::Identity => TestResult::Pass,
-        iommu::IommuMode::PerDomain => TestResult::Fail("PerDomain mode active without backend"),
+        iommu::IommuMode::PerDomain => {
+            if iommu::backend().is_some() {
+                TestResult::Pass
+            } else {
+                TestResult::Fail("PerDomain mode active without backend")
+            }
+        }
+        iommu::IommuMode::Blocked => {
+            if iommu::dma_blocked() && iommu::bus_mastering_refused() {
+                TestResult::Pass
+            } else {
+                TestResult::Fail("Blocked mode without entry gates")
+            }
+        }
     }
 }
 kernel_test_in!(
     "io/iommu",
     smoke_iommu_initial_state_is_disabled_or_identity
 );
+
+fn smoke_iommu_blocked_refuses_dma_entry() -> TestResult {
+    // Fail-closed entry: in Blocked, mapping, unscoped coherent
+    // allocation, domain attach/map and bus mastering all refuse;
+    // teardown unmap still works. The single backend bring-up
+    // claim lifts the gates once, and only once.
+    use crate::iommu;
+    use narf_lib::id::DomainId;
+    iommu::__force_blocked_for_test();
+    let domain = iommu::IommuDomain::new(7);
+    let refused = iommu::dma_blocked()
+        && iommu::bus_mastering_refused()
+        && !iommu::mode().identity_dma_allowed()
+        && iommu::map_phys(0x1000).is_err()
+        && iommu::iommu_map(
+            iommu::Bdf::new(0, 1, 0),
+            0,
+            0x1000,
+            4096,
+            iommu::IommuPerms::READ_WRITE,
+        )
+        .is_err()
+        && domain.attach(iommu::Bdf::new(0, 1, 0)).is_err()
+        && domain
+            .map(0, 0x1000, 4096, iommu::IommuPerms::READ_WRITE)
+            .is_err()
+        && crate::alloc_coherent(256, DomainId::DRIVER_0).is_err()
+        && crate::dma_alloc_coherent(&crate::DmaDevice::coherent(), 256, DomainId::DRIVER_0)
+            .is_err()
+        && iommu::device_dma_blocked(iommu::Bdf::new(0, 1, 0))
+        && iommu::unmap_iova(0x1000).is_ok()
+        && iommu::iommu_unmap(iommu::Bdf::new(0, 1, 0), 0x1000, 4096).is_ok();
+    if !refused {
+        iommu::__reset_for_test();
+        return TestResult::Fail("Blocked mode let DMA entry through");
+    }
+    // Backend bring-up claim: exempts only the claimant requester
+    // while held, single-use; every other requester stays refused.
+    let claimant = iommu::Bdf::new(0, 5, 0);
+    let other = iommu::Bdf::new(0, 6, 0);
+    if !iommu::claim_backend_bringup(claimant)
+        || iommu::dma_blocked_for(claimant)
+        || !iommu::dma_blocked_for(other)
+        || !iommu::dma_blocked()
+        || iommu::bus_mastering_refused_for(Some(claimant))
+        || !iommu::bus_mastering_refused_for(Some(other))
+        || !iommu::bus_mastering_refused()
+        || iommu::claim_backend_bringup(other)
+    {
+        iommu::__reset_for_test();
+        return TestResult::Fail("backend bring-up claim did not scope to the claimant");
+    }
+    iommu::release_backend_bringup();
+    if !iommu::dma_blocked() || iommu::claim_backend_bringup(claimant) {
+        iommu::__reset_for_test();
+        return TestResult::Fail("backend bring-up claim was reusable after release");
+    }
+    iommu::__reset_for_test();
+    TestResult::Pass
+}
+kernel_test_in!("io/iommu", smoke_iommu_blocked_refuses_dma_entry);
 
 fn smoke_iommu_force_identity_makes_map_passthrough() -> TestResult {
     // Force identity mode in the test fixture (so this passes
@@ -323,12 +397,25 @@ fn smoke_iommu_init_no_tables_returns_no_tables_parsed() -> TestResult {
     if narf_acpi::is_ivrs_known() || narf_acpi::is_dmar_known() {
         return TestResult::Skip("ACPI tables already parsed in this boot");
     }
+    // Default policy: no backend is fail-closed, not an error
+    // the caller can shrug off into identity DMA. Only the
+    // `iommu=pt` opt-in keeps the NoTablesParsed error path.
     match iommu::init() {
-        Err(iommu::IommuInitError::NoTablesParsed) => TestResult::Pass,
+        Ok(iommu::IommuMode::Blocked) if iommu::per_domain_requested_in(narf_boot::cmdline()) => {
+            iommu::__reset_for_test();
+            TestResult::Pass
+        }
+        Err(iommu::IommuInitError::NoTablesParsed)
+            if !iommu::per_domain_requested_in(narf_boot::cmdline()) =>
+        {
+            TestResult::Pass
+        }
         other => {
             iommu::__reset_for_test();
             let _ = other;
-            TestResult::Fail("init without parsed tables should be NoTablesParsed")
+            TestResult::Fail(
+                "init without tables must fail closed (or NoTablesParsed under iommu=pt)",
+            )
         }
     }
 }
@@ -588,6 +675,7 @@ fn smoke_iommu_mode_variants_distinct() -> TestResult {
         IommuMode::Disabled,
         IommuMode::Identity,
         IommuMode::PerDomain,
+        IommuMode::Blocked,
     ];
     for (i, a) in all.iter().enumerate() {
         for (j, b) in all.iter().enumerate() {

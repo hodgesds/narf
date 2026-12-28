@@ -326,7 +326,8 @@ pub fn run(args: &Args) -> Result<()> {
     } else {
         " narf.hibernate_policy=off"
     };
-    let base = format!("narf.hibernate_file=/mnt/hibernate.img{policy}");
+    // No emulated IOMMU on either arch here: named passthrough opt-in.
+    let base = format!("iommu=pt narf.hibernate_file=/mnt/hibernate.img{policy}");
 
     println!(
         "hibernate-e2e: boot 1 (hibernate), logs in {}",

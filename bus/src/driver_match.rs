@@ -717,6 +717,14 @@ pub fn probe_all(
     let drivers = registered();
     let mut devs = devices();
     order_module_network_devices(&mut devs, &MODULE_THUNKS.lock());
+    if narf_io::iommu::dma_blocked() {
+        // Fail-closed DMA entry: a virtio-iommu endpoint
+        // (1af4:1057) is the one device that can lift `Blocked`
+        // by flipping to per-domain mode, so it probes before
+        // every DMA consumer that would otherwise fail its probe
+        // in this walk and never be retried.
+        devs.sort_by_key(|d| u8::from(!(d.id.vendor == 0x1AF4 && d.id.device == 0x1057)));
+    }
     let mut bound = 0u32;
 
     // Index-based walk over a refreshable snapshot (bus spec

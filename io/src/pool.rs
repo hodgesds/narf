@@ -119,7 +119,7 @@ impl DmaPool {
             && buffer.domain() == self.domain
             && match &self.dev {
                 Some(device) => device.can_access_buffer(buffer),
-                None => crate::iommu::mode() != crate::iommu::IommuMode::PerDomain,
+                None => crate::iommu::mode().identity_dma_allowed(),
             }
     }
 

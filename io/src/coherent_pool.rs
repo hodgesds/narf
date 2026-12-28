@@ -257,6 +257,7 @@ impl CoherentPool {
             cpu_base: core::num::NonZeroUsize::new(cpu),
             pool: Some((self.clone(), first)),
             iommu: None,
+            bringup_bdf: None,
         })
     }
 }
@@ -275,6 +276,10 @@ pub struct DmaDevice {
     /// window first (Linux unless `iommu.forcedac`), and its requester
     /// ID is the BDF. Platform devices behind an SMMU are not PCI.
     pci: bool,
+    /// Backend bring-up claimant requester (see
+    /// `iommu::claim_backend_bringup`): allocation for this device
+    /// is exempt from fail-closed entry while the claim is held.
+    bringup_bdf: Option<u16>,
     /// `*dev->dma_mask` (streaming) and `dev->coherent_dma_mask`.
     dma_mask: u64,
     coherent_dma_mask: u64,
@@ -325,7 +330,10 @@ impl DmaDevice {
         }
         let address = match (&self.iommu, buffer.iommu.as_deref()) {
             (Some(device), Some((mapped, iova))) if Arc::ptr_eq(device, mapped) => *iova,
-            (None, None) if crate::iommu::mode() != crate::iommu::IommuMode::PerDomain => {
+            (None, None)
+                if crate::iommu::mode().identity_dma_allowed()
+                    || (self.bringup_bdf.is_some() && buffer.bringup_bdf == self.bringup_bdf) =>
+            {
                 buffer.phys_addr().raw()
             }
             _ => return false,
@@ -398,9 +406,12 @@ impl DmaDevice {
         list: Arc<crate::sg::PageList>,
         dir: crate::DmaDirection,
     ) -> Result<Arc<crate::sg::PageList>, IoError> {
-        if crate::iommu::mode() != crate::iommu::IommuMode::PerDomain {
+        if crate::iommu::mode().identity_dma_allowed() || self.bringup_exempt() {
             self.check_direct_pages(&list)?;
             return Ok(list);
+        }
+        if crate::iommu::dma_blocked() {
+            return Err(IoError::NotMapped);
         }
         let frames = (0..list.page_count())
             .map(|index| list.page(index).ok_or(IoError::InvalidPageList))
@@ -429,6 +440,7 @@ impl DmaDevice {
             pool: None,
             iommu: None,
             pci: false,
+            bringup_bdf: None,
             dma_mask: u64::MAX,
             coherent_dma_mask: u64::MAX,
         }
@@ -504,6 +516,7 @@ impl DmaDevice {
             pool,
             iommu: None,
             pci: false,
+            bringup_bdf: None,
             dma_mask: u64::MAX,
             coherent_dma_mask: u64::MAX,
         }
@@ -520,6 +533,20 @@ impl DmaDevice {
     /// The device's IOMMU DMA domain, if it translates.
     pub fn iommu_domain(&self) -> Option<&Arc<crate::iommu::IommuDomain>> {
         self.iommu.as_ref()
+    }
+
+    /// Tag this device as the backend bring-up claimant (bus code
+    /// only, after matching the claim to the device's BDF).
+    pub fn with_backend_bringup(mut self, bdf: u16) -> Self {
+        self.bringup_bdf = Some(bdf);
+        self
+    }
+
+    /// Whether this device currently holds the backend bring-up
+    /// exemption for its own allocations.
+    fn bringup_exempt(&self) -> bool {
+        self.bringup_bdf.is_some()
+            && crate::iommu::backend_bringup_claimant().map(|b| b.raw()) == self.bringup_bdf
     }
 
     /// Mark the device a PCI function (bus code, from the device kind).
@@ -549,7 +576,9 @@ impl DmaDevice {
     ) -> Result<(), IoError> {
         match &self.iommu {
             Some(domain) => list.map_into_masked_dir(domain, self.dma_mask, self.pci, dir),
-            None if crate::iommu::mode() == crate::iommu::IommuMode::PerDomain => {
+            None if crate::iommu::mode() == crate::iommu::IommuMode::PerDomain
+                || (crate::iommu::dma_blocked() && !self.bringup_exempt()) =>
+            {
                 Err(IoError::NotMapped)
             }
             None => self.check_direct_pages(list),
@@ -632,7 +661,9 @@ fn alloc_coherent_for_zeroed(
     let dma_mask = dma_mask.min(dev.coherent_dma_mask);
     let phys_mask = match &dev.iommu {
         Some(_) => u64::MAX,
-        None if crate::iommu::mode() == crate::iommu::IommuMode::PerDomain => {
+        None if crate::iommu::mode() == crate::iommu::IommuMode::PerDomain
+            || (crate::iommu::dma_blocked() && !dev.bringup_exempt()) =>
+        {
             return Err(IoError::NotMapped)
         }
         None => {
@@ -651,6 +682,8 @@ fn alloc_coherent_for_zeroed(
     if let Some(iommu) = &dev.iommu {
         // On failure `buf` drops and returns its frames: nothing was mapped.
         buf.map_into(iommu, dma_mask, dev.pci)?;
+    } else if dev.bringup_exempt() {
+        buf.bringup_bdf = dev.bringup_bdf;
     }
     Ok(buf)
 }

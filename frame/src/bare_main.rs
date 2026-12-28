@@ -6310,14 +6310,14 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 }
             }
             // IOMMU probe before any initcall probes a driver, so no device
-            // holds a physical DMA address yet and the `iommu.passthrough=0`
-            // opt-in can enter PerDomain (narf_io::iommu::init docs). Without
-            // the switch this only reads capabilities and selects Identity,
-            // exactly as the former post-stage call did. ACPI IVRS/DMAR were
-            // parsed above; an uncalibrated TSC only shortens the AMD-Vi
-            // completion timeout (cycles_to_ns is identity until calibration).
-            // Failure is non-fatal — alloc_coherent + the IommuContext::map
-            // fallback still hand out identity-equivalent addresses.
+            // holds a physical DMA address yet and translated-by-default
+            // can enter PerDomain (narf_io::iommu::init docs). ACPI
+            // IVRS/DMAR were parsed above; an uncalibrated TSC only
+            // shortens the AMD-Vi completion timeout (cycles_to_ns is
+            // identity until calibration). DMA entry is fail-closed:
+            // bring-up failure / no backend enters Blocked (no device
+            // may DMA) unless the operator opted into identity with
+            // `iommu=pt`; init logs that loudly and names the escape.
             // aarch64 SMMUv3 discovery (DT) must register before init.
             let _ = narf_bus::smmu_dt::discover();
             match narf_io::iommu::init() {
@@ -6335,9 +6335,11 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     );
                 }
                 Err(e) => {
+                    // Only reachable under the `iommu=pt` opt-in:
+                    // the default policy fails closed instead.
                     let _ = writeln!(
                         console::Writer,
-                        "  iommu: init skipped ({:?}) — drivers use identity-equivalence",
+                        "  iommu: init skipped ({:?}) — iommu=pt opt-in, drivers use identity-equivalence",
                         e
                     );
                 }
