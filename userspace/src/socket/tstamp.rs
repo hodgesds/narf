@@ -286,7 +286,7 @@ impl SocketFile {
         // timestamp report `serr->port` is 0 and the origin is TIMESTAMPING:
         // no `msg_name` (`msg_namelen` stays 0).
         let (data, peer) = match &entry {
-            ErrQueueEntry::Ext(ext) => (&ext.payload[..], Some(ext.name(self.family()))),
+            ErrQueueEntry::Ext(ext) => (&ext.payload[..], Some(ext.name(self.domain))),
             ErrQueueEntry::Ext6(ext) => {
                 let scope = ext.scope_of(&ext.name_ip);
                 let peer = make_sockaddr_in6_scoped(ext.name_ip, ext.name_port, scope);

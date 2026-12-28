@@ -113,7 +113,7 @@ impl SocketFile {
     /// timestamps come first, then for an ICMP error what the socket asked for of the
     /// packet that it came in, and `IP_RECVERR` or `IPV6_RECVERR` last.
     pub(crate) fn recv_error_cmsgs(&self, entry: &ErrQueueEntry, ip_cmsgs: IpCmsgs) -> Vec<Cmsg> {
-        let family = self.family();
+        let family = self.domain;
         let asked4 = self.inet4_cmsg_options();
         match entry {
             ErrQueueEntry::Tstamp(skb) if family == AF_INET6 => {

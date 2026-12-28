@@ -5354,15 +5354,8 @@ its segments have none, and it has no such extension headers. With
 connect, for TCP too. A packet that is not bound to a device leaves by that of
 `IPV6_PKTINFO`, then by `IPV6_MULTICAST_IF` or `IPV6_UNICAST_IF`.
 
-`IPV6_ADDRFORM` with AF_INET makes a TCP or UDP socket that is connected to a
-v4-mapped address an AF_INET one for good (`socket/addrform.rs`).
-`SocketFile::family` is the family that a socket has now, `domain` the one it was
-made with. The socket keeps its connection, port, options and the IPv4 datagrams
-that wait, leaves its IPv6 groups, and has AF_INET addresses, options and
-`SO_DOMAIN`. It is `ENOTCONN` for a socket without a peer, `EADDRNOTAVAIL` for one
-with an IPv6 peer, `EBUSY` with a `TCP_ULP` or in a sockmap, and `ENOPROTOOPT` for
-a raw socket. It alone locks both tables of bound UDP sockets at once, the IPv6
-one first.
+An AF_INET6 socket stays one for good: `IPV6_ADDRFORM` is `ENOPROTOOPT`, to set and
+to get, as in Linux 7.4 (`do_ipv6_setsockopt`).
 
 IPv4 and IPv6 UDP bindings share one atomic port reservation space
 (`socket/inet_port.rs`). This mirrors Linux's `udp_v4_get_port` and

@@ -32,7 +32,7 @@ pub(super) fn tracked(domain: u16, kind: u32, protocol: u32) -> bool {
 pub(super) fn track(socket: &Arc<SocketFile>) {
     SOCKETS.lock().insert(
         (
-            socket.family(),
+            socket.domain,
             socket.kind,
             socket.protocol,
             socket.inode.ino,
@@ -43,20 +43,11 @@ pub(super) fn track(socket: &Arc<SocketFile>) {
 
 pub(super) fn forget(socket: &SocketFile) {
     SOCKETS.lock().remove(&(
-        socket.family(),
+        socket.domain,
         socket.kind,
         socket.protocol,
         socket.inode.ino,
     ));
-}
-
-/// `IPV6_ADDRFORM` made `socket`, an AF_INET6 one so far, an AF_INET one.
-pub(super) fn now_inet(socket: &SocketFile) {
-    let key = |family| (family, socket.kind, socket.protocol, socket.inode.ino);
-    let mut sockets = SOCKETS.lock();
-    if let Some(weak) = sockets.remove(&key(AF_INET6)) {
-        sockets.insert(key(AF_INET), weak);
-    }
 }
 
 pub(crate) fn current_net_ns_id() -> u64 {

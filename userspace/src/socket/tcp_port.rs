@@ -379,21 +379,6 @@ impl SocketFile {
         });
     }
 
-    /// `IPV6_ADDRFORM` made this socket an AF_INET one, whose bind is to an IPv4
-    /// address from now on.
-    pub(super) fn tcp_bind_in_inet(&self) {
-        let in_inet = |addr: TcpAddr| match addr {
-            TcpAddr::V6(v6) => {
-                TcpAddr::V4(inet6_dgram::mapped_v4(&v6).map_or(0, u32::from_be_bytes))
-            }
-            v4 => v4,
-        };
-        for held in BINDS.lock().iter_mut().filter(|held| held.is_of(self)) {
-            held.binding.addr = in_inet(held.binding.addr);
-            held.peer = held.peer.map(|(addr, port)| (in_inet(addr), port));
-        }
-    }
-
     /// Tell the TCP stack who may share the port of the connection or listener
     /// `id` of this socket.
     pub(super) fn tcp_share_port(&self, id: u32) {

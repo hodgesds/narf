@@ -42,7 +42,6 @@ use narf_net::sk_mem::{SkMem, UdpRmem, Want, TCP_MEM};
 use narf_net::tcp::socket_buf::{ring_capacity_for, ring_trim};
 
 mod accept_queue;
-mod addrform;
 pub(crate) mod af_alg;
 mod alt;
 mod alt_addr;
@@ -841,7 +840,7 @@ impl SocketFile {
             o.ext.udp_cork_flushing = true;
             (combined, saved)
         };
-        if self.family() == AF_INET6 {
+        if self.domain == AF_INET6 {
             let _ = self.inet6_dgram_send(&combined, 0, saved_addr.as_ref());
         } else {
             let _ = self.inet_dgram_send(&combined, 0, saved_addr.as_ref());
@@ -1373,10 +1372,7 @@ impl ExtSockError6 {
 // ── SocketFile (FileOps impl, lives in fd table) ────────────────
 
 pub struct SocketFile {
-    /// The family that socket(2) was asked for, see [`Self::family`].
     pub domain: u16,
-    /// `IPV6_ADDRFORM` made it an AF_INET one.
-    addrform: AtomicBool,
     pub kind: u32,
     /// IPPROTO_* recorded at socket() time; surfaced via SO_PROTOCOL.
     pub protocol: u32,
@@ -3137,7 +3133,6 @@ impl SocketFile {
         let sndbuf = options.sndbuf as usize;
         let socket = Arc::new_cyclic(|self_weak| Self {
             domain,
-            addrform: AtomicBool::new(false),
             kind,
             protocol,
             inode: narf_filesystem::inode_id::PseudoFs::Sock.new_inode(),
@@ -4735,10 +4730,8 @@ impl SocketFile {
             // An unbound AF_INET socket of any type reports 0.0.0.0:0
             // (`inet_getname`, `net/ipv4/af_inet.c:819-823`), and an unbound
             // AF_INET6 one [::]:0 (`inet6_getname`) — never ENOTCONN.
-            SocketState::Fresh if self.family() == AF_INET => Some(make_sockaddr_in(0, 0)),
-            SocketState::Fresh if self.family() == AF_INET6 => {
-                Some(make_sockaddr_in6([0u8; 16], 0))
-            }
+            SocketState::Fresh if self.domain == AF_INET => Some(make_sockaddr_in(0, 0)),
+            SocketState::Fresh if self.domain == AF_INET6 => Some(make_sockaddr_in6([0u8; 16], 0)),
             SocketState::InetListener { addr, port, .. } => Some(make_sockaddr_in(*addr, *port)),
             SocketState::InetConnected {
                 local_addr,
@@ -5731,7 +5724,7 @@ impl FileOps for SocketFile {
         ) {
             // AF_INET6 SIOCSIFADDR takes a different, shorter in6_ifreq.
             let set_ipv4 = matches!(cmd, SIOCSIFADDR | SIOCSIFNETMASK);
-            if set_ipv4 && self.family() == AF_INET6 {
+            if set_ipv4 && self.domain == AF_INET6 {
                 return Err(FsError::Unsupported);
             }
             let mut ifreq = [0u8; 40];
@@ -6779,7 +6772,7 @@ impl SocketFile {
         } else {
             0
         };
-        let mut bits = match (self.family(), self.kind) {
+        let mut bits = match (self.domain, self.kind) {
             (AF_INET | AF_INET6, SOCK_STREAM) | (AF_UNIX, SOCK_STREAM | SOCK_SEQPACKET) => {
                 // `tcp_poll`/`unix_poll` in TCP_CLOSE: OUT|WRNORM|HUP
                 // (WRNORM is the normal-data spelling of OUT, #4193).
@@ -7025,7 +7018,7 @@ impl SocketFile {
                 bits
             }
             SocketState::InetDgram { inbox, .. } | SocketState::UnixDgram { inbox, .. } => {
-                let mut bits = if self.family() == AF_INET {
+                let mut bits = if self.domain == AF_INET {
                     self.inet_dgram_poll_bits(!inbox.is_empty())
                 } else if self.send_room.as_ref().is_some_and(|room| !room.writable())
                     || self.unix_dgram_peer_recvq_full(state)
@@ -7652,7 +7645,7 @@ impl SocketFile {
         {
             return self.dispatch_unix_stream(op);
         }
-        match (self.family(), self.kind) {
+        match (self.domain, self.kind) {
             (AF_UNIX, SOCK_STREAM) | (AF_UNIX, SOCK_SEQPACKET) => self.dispatch_unix_stream(op),
             (AF_INET, SOCK_STREAM) => self.dispatch_inet_stream(op),
             (AF_INET, SOCK_DGRAM) if self.protocol == IPPROTO_ICMP => {
@@ -10572,7 +10565,7 @@ impl SocketFile {
             o.classic_filter = None;
             return SocketOpResult::Ok(0);
         }
-        if level == IPPROTO_IPV6 && name == IPV6_V6ONLY && self.family() == AF_INET6 {
+        if level == IPPROTO_IPV6 && name == IPV6_V6ONLY && self.domain == AF_INET6 {
             return match read_u32(value) {
                 Ok(v) => self.set_ipv6_v6only(v != 0),
                 Err(e) => SocketOpResult::Err(e),
@@ -11070,7 +11063,7 @@ impl SocketFile {
         // INET: a level that is neither the transport's own (`tcp_getsockopt`
         // / `udp_getsockopt` pass it on) nor SOL_IP reaches
         // `do_ip_getsockopt`: `if (level != SOL_IP) return -EOPNOTSUPP;`.
-        if self.family() == AF_INET
+        if self.domain == AF_INET
             && level != SOL_SOCKET
             && level != IPPROTO_IP
             && !(level == IPPROTO_TCP && self.kind == SOCK_STREAM)
@@ -11081,7 +11074,7 @@ impl SocketFile {
         // AF_INET6: `ipv6_getsockopt` hands SOL_IP to the IPv4 handler
         // (except on SOCK_RAW) and answers every other foreign level with
         // `if (level != SOL_IPV6) return -ENOPROTOOPT;`.
-        if self.family() == AF_INET6
+        if self.domain == AF_INET6
             && level != SOL_SOCKET
             && level != IPPROTO_IPV6
             && !(level == IPPROTO_IP && self.kind != SOCK_RAW)
@@ -11228,7 +11221,7 @@ impl SocketFile {
                 }
                 SocketOpResult::OptValue { n: needed }
             }
-            (SOL_SOCKET, SO_DOMAIN) => write_u32(buf, u32::from(self.family())),
+            (SOL_SOCKET, SO_DOMAIN) => write_u32(buf, u32::from(self.domain)),
             (SOL_SOCKET, SO_PROTOCOL) => write_u32(buf, self.protocol),
             (IPPROTO_TCP, TCP_NODELAY) => write_bool(buf, opts.tcp_nodelay),
             // `keepalive_time_when`, `icsk_syn_retries ? : sysctl_tcp_syn_retries` and
@@ -11375,10 +11368,10 @@ impl SocketFile {
                 }
             }
             (IPPROTO_IP, IP_MULTICAST_TTL) => write_ip(buf, opts.ip_multicast_ttl),
-            (IPPROTO_IPV6, IPV6_V6ONLY) if self.family() == AF_INET6 => {
+            (IPPROTO_IPV6, IPV6_V6ONLY) if self.domain == AF_INET6 => {
                 write_bool(buf, opts.ipv6_v6only)
             }
-            (IPPROTO_IPV6, IPV6_MTU) if self.family() == AF_INET6 => {
+            (IPPROTO_IPV6, IPV6_MTU) if self.domain == AF_INET6 => {
                 drop(opts);
                 match self.dst_mtu() {
                     Ok(mtu) => write_u32(buf, mtu),
@@ -13196,7 +13189,7 @@ impl SocketFile {
                 priority: o.ext.priority,
                 ip: o.ip_fields(),
                 v6only: o.ipv6_v6only,
-                inet6: self.family() == AF_INET6,
+                inet6: self.domain == AF_INET6,
                 ..Default::default()
             }
         };

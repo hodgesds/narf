@@ -199,7 +199,7 @@ impl SocketFile {
         };
         for Record { level, kind, data } in &cmsg.records {
             if *level == SOL_IPV6 {
-                if *kind == IPV6_PKTINFO as i32 && self.family() == AF_INET6 {
+                if *kind == IPV6_PKTINFO as i32 && self.domain == AF_INET6 {
                     let (address, ifindex) = pktinfo6(data)?;
                     let source = inet6_dgram::mapped_v4(&address).ok_or(SockError::InvalidArg)?;
                     ipc.name(u32::from_be_bytes(source), ifindex);

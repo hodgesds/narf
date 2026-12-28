@@ -443,7 +443,6 @@ impl SocketFile {
                 ..
             } => (*local_addr, *local_scope_id),
             SocketState::Fresh => (UNSPEC, 0),
-            // An AF_INET one since IPV6_ADDRFORM.
             _ => return Err(SockError::InvalidArg),
         };
         let v6only = self.options.lock().ipv6_v6only;
@@ -1401,13 +1400,7 @@ impl SocketFile {
         if let Some(map) = INET6_DGRAM_BOUND.lock().as_mut() {
             inet_dgram::unhash(map, ns, port, self);
         }
-        // An IPV6_ADDRFORM that came before has put it into the other table.
-        // One that comes now finds it in neither.
-        if self.family() == AF_INET {
-            self.inet_dgram_unregister(port);
-        } else {
-            inet_port::release(self, port);
-        }
+        inet_port::release(self, port);
     }
 }
 

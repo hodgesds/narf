@@ -124,7 +124,6 @@ const IP_PMTUDISC_OMIT: i32 = 5;
 const IPPROTO_IGMP: u32 = 2;
 
 // ── SOL_IPV6 (include/uapi/linux/in6.h) ─────────────────────────────────
-pub const IPV6_ADDRFORM: u32 = 1;
 pub const IPV6_2292PKTINFO: u32 = 2;
 pub const IPV6_2292HOPOPTS: u32 = 3;
 pub const IPV6_2292DSTOPTS: u32 = 4;
@@ -880,15 +879,7 @@ impl SocketFile {
         for m in core::mem::take(&mut guard.ext.ip_mc_list) {
             mc_dec_v4(ns, m.ifindex, m.group);
         }
-        drop(guard);
-        self.leave_groups_v6();
-    }
-
-    /// `__ipv6_sock_mc_close`.
-    pub(super) fn leave_groups_v6(&self) {
-        let ns = self.net_ns_id();
-        let left = core::mem::take(&mut self.options.lock().ext.ipv6_mc_list);
-        for m in left {
+        for m in core::mem::take(&mut guard.ext.ipv6_mc_list) {
             mc_dec_v6(ns, m.ifindex, m.group);
         }
     }
@@ -908,8 +899,8 @@ impl SocketFile {
                 Some(self.icmp_filter_set(name, value))
             }
             IPPROTO_IP if self.ip_level_applies() => self.ip_set(name, value),
-            IPPROTO_IP if self.family() == AF_INET6 => Some(ENOPROTOOPT_R),
-            IPPROTO_IPV6 if self.family() == AF_INET6 => self.ipv6_set(name, value),
+            IPPROTO_IP if self.domain == AF_INET6 => Some(ENOPROTOOPT_R),
+            IPPROTO_IPV6 if self.domain == AF_INET6 => self.ipv6_set(name, value),
             IPPROTO_ICMPV6 if self.domain == AF_INET6 && self.kind == SOCK_RAW => {
                 self.icmp6_set(name, value)
             }
@@ -936,7 +927,7 @@ impl SocketFile {
                 Some(self.icmp_filter_get(name, buf))
             }
             IPPROTO_IP if self.ip_level_applies() => self.ip_get(name, buf),
-            IPPROTO_IPV6 if self.family() == AF_INET6 => self.ipv6_get(name, buf),
+            IPPROTO_IPV6 if self.domain == AF_INET6 => self.ipv6_get(name, buf),
             IPPROTO_ICMPV6 if self.domain == AF_INET6 && self.kind == SOCK_RAW => {
                 self.icmp6_get(name, buf)
             }
@@ -1034,18 +1025,6 @@ impl SocketFile {
         self.local_addr()
             .filter(|a| a.body.len() >= 2)
             .map_or(0, |a| u32::from(u16::from_be_bytes([a.body[0], a.body[1]])))
-    }
-
-    fn is_established(&self) -> bool {
-        matches!(
-            &*self.state.lock(),
-            SocketState::InetConnected { .. }
-                | SocketState::Inet6Connected { .. }
-                | SocketState::InetWired { .. }
-                | SocketState::Inet6Wired { .. }
-                | SocketState::InetDgram { peer: Some(_), .. }
-                | SocketState::Inet6Dgram { peer: Some(_), .. }
-        )
     }
 }
 

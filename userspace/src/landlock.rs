@@ -839,7 +839,7 @@ pub(crate) fn tcp_socket(
     const SIN_BODY: usize = 14;
     const SIN6_BODY: usize = 22;
     // `sk_is_tcp`.
-    let family = socket.family();
+    let family = socket.domain;
     if !matches!(family, AF_INET | AF_INET6)
         || socket.kind != SOCK_STREAM
         || !matches!(socket.protocol, 0 | IPPROTO_TCP)

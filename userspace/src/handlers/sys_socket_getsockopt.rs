@@ -36,7 +36,7 @@ pub(crate) fn sys_socket_getsockopt(ctx: &mut dyn TrapContext) {
     // `do_ipv6_getsockopt` never rejects a negative optlen: its int options
     // copy `min_t(unsigned int, sizeof(int), len)`, i.e. 4 bytes.
     if in_len_signed < 0
-        && sock.family() == crate::socket::AF_INET6
+        && sock.domain == crate::socket::AF_INET6
         && level == crate::socket::IPPROTO_IPV6
     {
         in_len_signed = 4;

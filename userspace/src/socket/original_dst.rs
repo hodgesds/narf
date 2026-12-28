@@ -46,7 +46,7 @@ impl SocketFile {
         level: u32,
         len: usize,
     ) -> Option<Result<Vec<u8>, SockError>> {
-        let family = self.family();
+        let family = self.domain;
         let ipv6 = match level {
             IPPROTO_IP if family == AF_INET => false,
             IPPROTO_IP if family == AF_INET6 && self.kind != SOCK_RAW => false,

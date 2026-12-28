@@ -311,7 +311,7 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
                 };
                 const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
                 let mut errqueue = false;
-                let family = sock.family();
+                let family = sock.domain;
                 // kTLS: `TLS_GET_RECORD_TYPE` and `MSG_EOR`.
                 let mut tls_flags = 0;
                 let ancillary_truncated = if let Some((records, extra)) = sock.ktls_recv_cmsgs() {

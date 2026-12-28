@@ -19,15 +19,6 @@ impl SocketFile {
                 narf_net::tcp::core::set_pmtudisc6(id, val as u32);
             }
         }
-        if name == IPV6_ADDRFORM {
-            if short || val != i32::from(AF_INET) {
-                return Some(EINVAL_R);
-            }
-            return Some(
-                self.ipv6_addrform()
-                    .map_or_else(SocketOpResult::Err, |()| OK),
-            );
-        }
         // LINUX-GAP: np->opt of a stream socket — its segments have no extension
         // headers, and the options that set them are refused.
         let sticky = self.kind != SOCK_STREAM;
@@ -392,18 +383,6 @@ impl SocketFile {
     pub(super) fn ipv6_get(&self, name: u32, buf: &mut [u8]) -> Option<SocketOpResult> {
         let o = self.options.lock();
         let v = match name {
-            IPV6_ADDRFORM => {
-                if !matches!(self.protocol, IPPROTO_UDP | IPPROTO_TCP | 0)
-                    || !matches!(self.kind, SOCK_STREAM | SOCK_DGRAM)
-                {
-                    return Some(ENOPROTOOPT_R);
-                }
-                drop(o);
-                if !self.is_established() {
-                    return Some(SocketOpResult::Err(SockError::NotConnected));
-                }
-                i32::from(AF_INET6)
-            }
             IPV6_PATHMTU => {
                 // `struct ip6_mtuinfo { sockaddr_in6; u32 mtu }`.
                 if buf.len() < 32 {
