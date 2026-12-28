@@ -738,7 +738,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   bit (bit 2 of the high half, i.e. bit 18) of the hub port
   status word — because an unconditional resume would defeat
   autosuspend and WoL. r8152 link state restores via its
-  link task once unparked; ECM link
+  status task once unparked; ECM link
   state re-reports via its notification pump. Root-port NICs
   never park (no hub to gate them). SuperSpeed/U3 is out of
   scope: the hub layer is USB-2.0-centric, so this covers the
@@ -746,11 +746,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   SET_FEATURE(DEVICE_REMOTE_WAKEUP) stalls parks unarmed.
   Merge-order notes: the r8152 RX-checksum verdict (#1374) is
   driver-local pure logic, unaffected by suspend; the pending
-  PLA_RMS MTU write (#1375) is applied by the RX pump on its
-  next turn — whoever lands second must verify the park check
-  sits before transfers but does not bypass a pending
-  application, so the first post-resume pump turn still
-  applies it.
+  PLA_RMS MTU write (#1375) waits while the port sleeps.
 - Fingerprint matching has a single authority (issue #918):
   `narf_drivers_fingerprint::FINGERPRINT_DEVICES` (31 entries: the
   scaffold table union the pre-#918 USB table). The USB binder owns
@@ -1000,7 +996,10 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   shared or default-device TX path. The published station address is read
   from the device at bind (never synthesised); a device that reports no
   valid address fails the bind. Link state is republished through
-  `iface::set_link_metadata` as the driver samples it.
+  `iface::set_link_metadata` as the driver samples it. `r8152` does so when
+  a report of its interrupt endpoint disagrees with the state that it knows
+  (`intr_callback`), and after a sleep. A device without that endpoint does
+  not bind.
 - `r8152` binds with a version-switched PHY init: the chip version
   decoded from the `PLA_TCR1` field selects a table of OCP/SRAM/MDIO
   register writes (EEE/ALDPS configuration, flow-control
@@ -1075,9 +1074,9 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   never reprogram, matching Linux, which leaves `PLA_RMS`
   untouched for VER_01/02/07. Because `configure` is synchronous
   and USB control transfers are async, the hook records a
-  pending bound that the link task applies; registry
-  metadata commits after validation, with hardware following
-  within a second. Version-specific FIFO tuning from
+  pending bound that a task applies (`apply_mtu`), after a sleep
+  if there is one; registry metadata commits after validation,
+  with hardware following. Version-specific FIFO tuning from
   Linux's `change_mtu` variants (`PLA_MTPS`, `PLA_TXFIFO_*`) is
   programmed at the resume from a system sleep, not by this path.
 - `lan95xx` is the core driver for the SMSC/Microchip LAN95xx
