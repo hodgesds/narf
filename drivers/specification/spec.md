@@ -511,6 +511,9 @@ registration, and the register cache across suspend.
   `I2cAdapter` with the lowest free bus number (`idr_alloc`), `retries`
   (default 0) and `timeout_ms` (default 1000). `del_adapter` frees the
   number and drops the adapter's clients and nodes.
+  Drivers of every protection domain find and keep a bus, so it is shared
+  memory (checked here); one whose controller is a driver's own state enters
+  that driver's domain in its methods, as the buses of the GPUs do.
 - `I2cBus` gained `master_xfer(&mut [I2cMsg])` (Linux `i2c_msg`, flags
   `msg_flags::I2C_M_*`; the default runs one `transfer` to one 7-bit
   target and refuses zero-length messages, `I2C_M_TEN`, `NOSTART` and
@@ -699,7 +702,8 @@ The probe takes the mutex uncontended.
 
 A HID transport registers every device it binds with the transport-neutral
 registry `narf_input::hid_device` (`register(HidInfo, Arc<dyn
-HidTransport>)`, Linux `hid_add_device`), hands every input report to
+HidTransport>)`, Linux `hid_add_device`; the transport is shared memory, as
+hidraw calls it from system calls), hands every input report to
 `HidDevice::report_in` before parsing it, and calls `unregister` on unbind.
 The filesystem publishes each registered device as `/dev/hidrawN` plus its
 `/sys/bus/hid` device (filesystem spec §3.3.4).
