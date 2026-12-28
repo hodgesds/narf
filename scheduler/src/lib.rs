@@ -6731,10 +6731,12 @@ fn select_balanced_cpu(
     let now = narf_time::now_cycles();
     let topology = topology::current();
     let capacity_of = |cpu: usize| cpu_capacity::capacity_of(cpu, now);
-    let capacities = topology.asym_capacity().then(|| fork_balance::Capacities {
-        need,
-        capacity_of: &capacity_of,
-    });
+    let capacities = topology
+        .asym_capacity()
+        .then_some(fork_balance::Capacities {
+            need,
+            capacity_of: &capacity_of,
+        });
     let cookie = placement_cookie(parent);
     let cpu = fork_balance::find_dst_cpu(&fork_balance::Request {
         topology,
