@@ -3594,7 +3594,10 @@ fn free_pair_to_cache(node: usize, zone: buddy::Zone, frame: u64) -> CacheFree {
     if !FRAME_CACHE_ENABLED.load(Ordering::Acquire) || frame_cache_bypassed(node) {
         return CacheFree::Declined;
     }
-    let (Some(word), Some(_)) = (FRAME_INDEX.slot(frame), FRAME_INDEX.slot(frame + 1)) else {
+    let Some(frame_next) = frame.checked_add(1) else {
+        return CacheFree::Declined;
+    };
+    let (Some(word), Some(_)) = (FRAME_INDEX.slot(frame), FRAME_INDEX.slot(frame_next)) else {
         return CacheFree::Declined;
     };
     let cpu = current_cpu().min(narf_lib::percpu::MAX_CPUS - 1);
@@ -4893,7 +4896,11 @@ fn free_block(frame: PhysFrame, order: u8, mt: buddy::MigrateType) {
     let phys = frame.start_address().raw();
     if phys >= LOW_RESERVED_BYTES {
         // Return whatever memory-cgroup charge the block's allocation
-        // recorded (none for kernel memory) to the cgroup it was charged to.
+        // recorded (none for kernel memory) to the cgroup it was charged
+        // to. Before publication: after the block reaches a cache/free
+        // list another CPU may reallocate and recharge it, and a later
+        // take would steal the new owner's record. The take is a swap,
+        // so a refused double free reads back 0.
         uncharge_freed_block(frame.start_address(), PAGE_SIZE << order);
     }
     if phys < LOW_RESERVED_BYTES {
@@ -4974,18 +4981,21 @@ pub fn free_frame(f: PhysFrame) {
 /// never lands a page back in the block being freed. Balance with
 /// [`free_movable_range`].
 pub fn reserve_frame_range(base: PhysAddr, count: u64) -> bool {
-    if count == 0 {
+    // Misaligned, low-reserved, wrapping, or zone-crossing ranges are
+    // refused whole — never silently truncated to a frame boundary.
+    if count == 0 || base.raw() & (PAGE_SIZE - 1) != 0 || base.raw() < LOW_RESERVED_BYTES {
         return false;
     }
     let node = node_for_phys(base.raw());
     let first_frame = base.raw() >> 12;
+    let Some(last_frame) = first_frame.checked_add(count - 1) else {
+        return false;
+    };
     // A compaction range is one buddy block, which never straddles the
     // 4 GiB boundary, so the whole range is in one zone.
-    debug_assert_eq!(
-        buddy::Zone::of_frame(first_frame),
-        buddy::Zone::of_frame(first_frame + count - 1),
-        "reserved range crosses the zone boundary"
-    );
+    if buddy::Zone::of_frame(first_frame) != buddy::Zone::of_frame(last_frame) {
+        return false;
+    }
     let zone = buddy::Zone::of_frame(first_frame);
     let removed = lock_zone(node, zone).remove_free_range(first_frame, count);
     if removed {
@@ -5012,26 +5022,31 @@ pub fn reserve_frame_range(base: PhysAddr, count: u64) -> bool {
 /// with free buddies. Compaction releases a fully-evacuated block this way so it
 /// coalesces up to a higher order. The whole run must lie in one node's zone.
 pub fn free_movable_range(base: PhysAddr, count: u64) {
-    if count == 0 {
+    // Misaligned, low-reserved, wrapping, or zone-crossing ranges are
+    // refused whole (leaked) — never truncated to a frame boundary.
+    if count == 0 || base.raw() & (PAGE_SIZE - 1) != 0 || base.raw() < LOW_RESERVED_BYTES {
         return;
     }
     let node = node_for_phys(base.raw());
     let first_frame = base.raw() >> 12;
-    // A frame leaving here must not keep a memory-cgroup record: the next
-    // owner would otherwise uncharge a cgroup it was never charged to.
-    for i in 0..count {
-        uncharge_freed_block(PhysAddr::new(base.raw() + i * PAGE_SIZE), PAGE_SIZE);
-    }
-    let end = first_frame + count;
-    let mut freed = 0usize;
-    let mut next = first_frame;
+    let Some(end) = first_frame.checked_add(count) else {
+        return;
+    };
     // A compaction run is one buddy block, which never straddles the
     // 4 GiB boundary, so the whole run is in one zone.
-    debug_assert_eq!(
-        buddy::Zone::of_frame(first_frame),
-        buddy::Zone::of_frame(end - 1),
-        "movable range crosses the zone boundary"
-    );
+    if buddy::Zone::of_frame(first_frame) != buddy::Zone::of_frame(end - 1) {
+        return;
+    }
+    // A frame leaving here must not keep a memory-cgroup record: the
+    // next owner would otherwise uncharge a cgroup it was never
+    // charged to. Taken before publication (swap semantics: a refused
+    // frame's record reads back 0 for its real owner's free only if
+    // nobody recharged it meanwhile — the pre-existing contract).
+    for frame in first_frame..end {
+        uncharge_freed_block(PhysAddr::new(frame << PAGE_SHIFT), PAGE_SIZE);
+    }
+    let mut freed = 0usize;
+    let mut next = first_frame;
     let zone = buddy::Zone::of_frame(first_frame);
     // `FRAME_RETURN_CHUNK` frames per zone-lock hold, like every other free.
     // Compaction's own runs are a few frames and stay one hold, as before.
@@ -5049,6 +5064,40 @@ pub fn free_movable_range(base: PhysAddr, count: u64) {
     }
     account_freed_frames(node, freed);
 }
+
+/// Invalid compaction ranges are refused whole: misaligned,
+/// low-reserved, wrapping, and zone-crossing inputs reserve nothing
+/// and free nothing (previously misaligned bases were silently
+/// truncated and zone crossing was a debug-only assert).
+fn smoke_frame_invalid_ranges_are_refused() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    if !allocator_initialised() {
+        return TestResult::Skip("allocator not initialised");
+    }
+    // Misaligned base.
+    if reserve_frame_range(PhysAddr::new(0x10_0800), 4) {
+        return TestResult::Fail("misaligned reserve accepted");
+    }
+    // Low-reserved base.
+    if reserve_frame_range(PhysAddr::new(0x8000), 4) {
+        return TestResult::Fail("low-reserved reserve accepted");
+    }
+    // Wrapping count.
+    if reserve_frame_range(PhysAddr::new(0x10_0000), u64::MAX) {
+        return TestResult::Fail("wrapping reserve accepted");
+    }
+    // Zone-crossing: last Dma32 frame plus one Normal frame.
+    let crossing = PhysAddr::new((1u64 << 32) - PAGE_SIZE);
+    if reserve_frame_range(crossing, 2) {
+        return TestResult::Fail("zone-crossing reserve accepted");
+    }
+    // The free side refuses the same shapes without freeing anything.
+    free_movable_range(PhysAddr::new(0x10_0800), 4);
+    free_movable_range(crossing, 2);
+    free_movable_range(PhysAddr::new(0x10_0000), u64::MAX);
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("memory/frame", smoke_frame_invalid_ranges_are_refused);
 
 /// Whether `init_from_map` has published the buddy. Boot-time carvers (the
 /// hugepage pool) use it to tell their one pre-buddy call from later ones.
@@ -6087,7 +6136,7 @@ pub mod cow {
                     unreachable!();
                 };
                 let previous = *count;
-                *count = (*count).wrapping_add(1);
+                *count = (*count).saturating_add(1); // saturate: a wrapped count would free a live frame
                 return previous;
             }
             self.prepare_insert();
@@ -6139,7 +6188,7 @@ pub mod cow {
                 if *count <= 1 {
                     *transition_epoch = epoch;
                 }
-                *count = (*count).wrapping_add(1);
+                *count = (*count).saturating_add(1); // saturate: a wrapped count would free a live frame
                 return *transition_epoch == epoch;
             }
             self.prepare_insert();
@@ -6474,9 +6523,14 @@ pub mod cow {
     pub(crate) fn pin_ref(phys: PhysAddr) {
         inc_ref(phys);
         if let Some(pins) = flat_pins(phys.raw()) {
-            pins.fetch_add(1, Ordering::Release);
+            // Saturate, never wrap to "unpinned" under a live pin.
+            let _ = pins.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_add(1))
+            });
         } else {
-            spill_update(phys.raw(), |holds| holds.pins += 1);
+            spill_update(phys.raw(), |holds| {
+                holds.pins = holds.pins.saturating_add(1)
+            });
         }
     }
 
@@ -6592,7 +6646,9 @@ pub mod cow {
             } else {
                 let stored_epoch = (cur >> 32) as u32;
                 (
-                    (cur & !FLAT_COUNT_MASK) | u64::from(count.wrapping_add(1)),
+                    // Saturate, never wrap: a wrapped count would
+                    // report sole ownership of a shared frame.
+                    (cur & !FLAT_COUNT_MASK) | u64::from(count.saturating_add(1)),
                     count,
                     epoch != 0 && stored_epoch == epoch,
                 )
