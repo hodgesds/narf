@@ -649,6 +649,7 @@ impl Pack {
     }
 
     /// Every backing frame, for alias keying.
+    #[cfg(target_arch = "x86_64")]
     fn frames(&self) -> Vec<crate::frame::PhysFrame> {
         match &self.backing {
             Backing::Huge(h) => (0..self.len / 4096)

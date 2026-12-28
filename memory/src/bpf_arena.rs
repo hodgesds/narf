@@ -1057,9 +1057,9 @@ fn smoke_bpf_arena_populate_and_roundtrip() -> TestResult {
     }
     // Freshly populated pages must be zeroed — arena memory is
     // program-visible and must never leak the previous owner's bytes.
+    let _scope = crate::bpf_scope::enter();
     // SAFETY: `va` names a page this call just mapped RW; the BPF
     // scope is open for the touch (neutral FRAME denies the key).
-    let _scope = crate::bpf_scope::enter();
     unsafe {
         let p = va as *mut u64;
         if p.read_volatile() != 0 {
@@ -1200,9 +1200,9 @@ fn smoke_bpf_arena_slot_packs_several_arenas() -> TestResult {
     if a.populate(0).is_err() || b.populate(0).is_err() {
         return TestResult::Fail("populate failed");
     }
+    let _scope = crate::bpf_scope::enter();
     // SAFETY: both pages were just mapped RW by `populate`; BPF
     // scope open for the touches.
-    let _scope = crate::bpf_scope::enter();
     unsafe {
         (a.kva() as *mut u64).write_volatile(0xAAAA_AAAA_AAAA_AAAA);
         (b.kva() as *mut u64).write_volatile(0xBBBB_BBBB_BBBB_BBBB);
