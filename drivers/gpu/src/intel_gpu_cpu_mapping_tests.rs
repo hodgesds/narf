@@ -15,14 +15,7 @@ fn create(gem: &GemState, pages: u64) -> (u32, narf_lib::tcb_arena::TcbArc<GemOb
 fn tracked(
     object: &narf_lib::tcb_arena::TcbArc<GemObject>,
 ) -> Option<narf_lib::tcb_arena::TcbArc<CpuBacking>> {
-    BACKINGS
-        .lock()
-        .iter()
-        .filter_map(narf_lib::tcb_arena::TcbWeak::upgrade)
-        .find(|b| {
-            narf_lib::tcb_arena::TcbArc::ptr_eq(&b.object, object)
-                && !b.retired.load(Ordering::Acquire)
-        })
+    live(object)
 }
 fn counts(object: &narf_lib::tcb_arena::TcbArc<GemObject>) -> Option<(usize, usize)> {
     tracked(object).map(|b| {

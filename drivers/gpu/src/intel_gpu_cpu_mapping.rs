@@ -10,9 +10,9 @@
 //! through the synchronous CPU revocation transaction, which cannot await a
 //! GPU copy: its commit copies with the CPU.
 //!
-//! Lock order: BACKINGS -> backing frames -> FRAMES. Frame alias callbacks
-//! use only FRAMES (and a retire, backing frames -> FRAMES). No registry lock
-//! spans a VM call, user callback, GPU operation or await.
+//! Lock order: backing frames -> FRAMES; BACKINGS is a leaf lock. Frame alias
+//! callbacks use only FRAMES (and a retire). No registry lock spans a VM call,
+//! user callback, GPU operation or await.
 use super::*;
 use crate::tcb_map::make_room;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
@@ -39,9 +39,58 @@ type FrameOwners =
     crate::tcb_map::TcbSortedMap<u64, (narf_lib::tcb_arena::TcbArc<CpuBacking>, usize)>;
 static FRAMES: IrqSafeSpinLock<FrameOwners> =
     IrqSafeSpinLock::new(crate::tcb_map::TcbSortedMap::new());
-static BACKINGS: IrqSafeSpinLock<
-    narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbWeak<CpuBacking>>,
-> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+/// A backing under the address of its object, which it keeps alive.
+type BackingRow = (usize, narf_lib::tcb_arena::TcbWeak<CpuBacking>);
+/// The backings that did not retire. A retired one is still in here until the
+/// one that retires it, and holds it, has taken it out: a reference that a look
+/// under this lock drops is never the last, which would free its object there.
+static BACKINGS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<BackingRow>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+
+/// The backing of `object` that mappings share now.
+fn live(object: &GemObject) -> Option<narf_lib::tcb_arena::TcbArc<CpuBacking>> {
+    live_in(&BACKINGS.lock(), object)
+}
+
+/// [`live`] with the lock held. The caller drops it without the lock.
+fn live_in(
+    index: &[BackingRow],
+    object: &GemObject,
+) -> Option<narf_lib::tcb_arena::TcbArc<CpuBacking>> {
+    let object = core::ptr::from_ref(object) as usize;
+    index
+        .iter()
+        .filter(|(owner, _)| *owner == object)
+        .filter_map(|(_, weak)| weak.upgrade())
+        .find(|backing| !backing.retired.load(Ordering::Acquire))
+}
+
+/// [`live`], or else `fresh`, which is it from now on. `None` when another
+/// mapping took the room that was made for this one.
+fn live_or(
+    object: &GemObject,
+    fresh: &narf_lib::tcb_arena::TcbArc<CpuBacking>,
+) -> Option<narf_lib::tcb_arena::TcbArc<CpuBacking>> {
+    let mut index = BACKINGS.lock();
+    index.retain(|(_, weak)| weak.strong_count() != 0);
+    if let Some(backing) = live_in(&index, object) {
+        return Some(backing);
+    }
+    index.try_reserve(1).ok()?;
+    index.push((
+        core::ptr::from_ref(object) as usize,
+        narf_lib::tcb_arena::TcbArc::downgrade(fresh),
+    ));
+    Some(fresh.clone())
+}
+
+/// Take out a backing that retired.
+fn forget(backing: &narf_lib::tcb_arena::TcbArc<CpuBacking>) {
+    let retired = narf_lib::tcb_arena::TcbArc::as_ptr(backing);
+    BACKINGS
+        .lock()
+        .retain(|(_, weak)| !core::ptr::eq(weak.as_ptr(), retired));
+}
 
 /// Drop the rows of `backing` whose frame `stale` names, none of which any
 /// alias uses.
@@ -63,6 +112,14 @@ fn retire(backing: &narf_lib::tcb_arena::TcbArc<CpuBacking>) {
     if backing.owners.load(Ordering::Acquire) != 0 || backing.moving.load(Ordering::Acquire) {
         return;
     }
+    if retire_rows(backing) {
+        forget(backing);
+    }
+}
+
+/// Retire `backing` if nothing uses it. False when something does, or it has
+/// retired before.
+fn retire_rows(backing: &narf_lib::tcb_arena::TcbArc<CpuBacking>) -> bool {
     let keys = backing.frames.lock();
     let mut frames = FRAMES.lock();
     if backing.retired.load(Ordering::Acquire)
@@ -74,12 +131,13 @@ fn retire(backing: &narf_lib::tcb_arena::TcbArc<CpuBacking>) {
             })
         })
     {
-        return;
+        return false;
     }
     backing.retired.store(true, Ordering::Release);
     // The argument's Arc retains this backing/object while row Arcs are
     // removed. Final BO/backing destruction occurs outside FRAMES.
     remove_rows(&mut frames, backing, |_| true);
+    true
 }
 impl Drop for CpuMap {
     fn drop(&mut self) {
@@ -144,12 +202,7 @@ pub(crate) fn revoke_window(
 /// True if `object` currently has any live CPU mmap or unretired shared-frame
 /// fork alias, precluding storage relocation.
 pub(crate) fn has_active_aliases(object: &GemObject) -> bool {
-    let index = BACKINGS.lock();
-    let Some(backing) = index
-        .iter()
-        .filter_map(|weak| weak.upgrade())
-        .find(|b| core::ptr::eq(&*b.object, object) && !b.retired.load(Ordering::Acquire))
-    else {
+    let Some(backing) = live(object) else {
         return false;
     };
     if backing.owners.load(Ordering::Acquire) != 0 {
@@ -170,31 +223,15 @@ pub(crate) fn has_active_aliases(object: &GemObject) -> bool {
 pub(crate) fn retire_object(
     object: &narf_lib::tcb_arena::TcbArc<GemObject>,
 ) -> Result<(), FsError> {
-    let mut index = BACKINGS.lock();
-    index.retain(|weak| weak.strong_count() != 0);
-    let Some(backing) = index.iter().filter_map(|weak| weak.upgrade()).find(|b| {
-        narf_lib::tcb_arena::TcbArc::ptr_eq(&b.object, object) && !b.retired.load(Ordering::Acquire)
-    }) else {
+    let Some(backing) = live(object) else {
         return Ok(());
     };
-    let keys = backing.frames.lock();
-    let mut frames = FRAMES.lock();
+    retire(&backing);
     if backing.retired.load(Ordering::Acquire) {
-        return Ok(());
+        Ok(())
+    } else {
+        Err(FsError::Busy)
     }
-    if backing.owners.load(Ordering::Acquire) != 0
-        || backing.moving.load(Ordering::Acquire)
-        || keys.iter().any(|phys| {
-            frames.get(phys).is_some_and(|(owner, count)| {
-                narf_lib::tcb_arena::TcbArc::ptr_eq(owner, &backing) && *count != 0
-            })
-        })
-    {
-        return Err(FsError::Busy);
-    }
-    backing.retired.store(true, Ordering::Release);
-    remove_rows(&mut frames, &backing, |_| true);
-    Ok(())
 }
 
 /// A backing's key list for the frames `whole`.
@@ -214,20 +251,8 @@ fn register(
     whole: &[u64],
     fresh: &narf_lib::tcb_arena::TcbArc<CpuBacking>,
 ) -> Result<Option<narf_lib::tcb_arena::TcbArc<CpuBacking>>, FsError> {
-    let mut index = BACKINGS.lock();
-    index.retain(|weak| weak.strong_count() != 0);
-    let existing = index.iter().filter_map(|weak| weak.upgrade()).find(|b| {
-        narf_lib::tcb_arena::TcbArc::ptr_eq(&b.object, object) && !b.retired.load(Ordering::Acquire)
-    });
-    let backing = match existing {
-        Some(backing) => backing,
-        None => {
-            if index.try_reserve(1).is_err() {
-                return Ok(None);
-            }
-            index.push(narf_lib::tcb_arena::TcbArc::downgrade(fresh));
-            fresh.clone()
-        }
+    let Some(backing) = live_or(object, fresh) else {
+        return Ok(None);
     };
     let keys = backing.frames.lock();
     let mut registry = FRAMES.lock();
@@ -332,16 +357,7 @@ pub(crate) fn relocate(
     new: &[u64],
     commit: &mut dyn FnMut() -> Result<(), FsError>,
 ) -> Result<bool, FsError> {
-    let backing = {
-        let mut index = BACKINGS.lock();
-        index.retain(|weak| weak.strong_count() != 0);
-        let found = index.iter().filter_map(|weak| weak.upgrade()).find(|b| {
-            narf_lib::tcb_arena::TcbArc::ptr_eq(&b.object, object)
-                && !b.retired.load(Ordering::Acquire)
-        });
-        found
-    };
-    let Some(backing) = backing else {
+    let Some(backing) = live(object) else {
         return Ok(false);
     };
     if backing.moving.swap(true, Ordering::AcqRel) {
