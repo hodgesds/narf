@@ -38,6 +38,7 @@ pub mod cpu;
 pub mod cpuset;
 #[cfg(feature = "cgroup-dmem")]
 pub mod dmem;
+mod freezer;
 #[cfg(feature = "cgroup-hugetlb")]
 pub mod hugetlb;
 #[cfg(feature = "cgroup-io")]
@@ -67,7 +68,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
-use threadgroup::{Attach, Change};
+use threadgroup::{rest, Attach, Change};
 
 use crate::{
     simple_xattr, DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat, POLL_IN,
@@ -75,6 +76,7 @@ use crate::{
 };
 
 pub use controller::{register_controller, Controller, ControllerState, ForkCharge};
+pub use freezer::{enter_frozen, leave_frozen};
 #[doc(hidden)]
 pub use permission::__test_swap_current_cred_hook;
 pub use permission::{install_current_cred_hook, Credential, CurrentCredHook};
@@ -224,8 +226,8 @@ pub struct Cgroup {
     /// "domain threaded", "domain invalid") are derived from the tree on
     /// every read, as `cgroup_type_show` does.
     threaded: AtomicBool,
-    /// `cgroup.freeze` requested on this cgroup itself.
-    frozen: AtomicBool,
+    /// Whether it is to be frozen, and is.
+    freezer: freezer::Freezer,
     /// How often `cgroup.kill` was written here or above (`cgrp->kill_seq`): a
     /// fork that began before looks at it, see [`Fork::is_killed`].
     kill_seq: AtomicU64,
@@ -364,7 +366,7 @@ impl Cgroup {
             members: IrqSafeSpinLock::new(TcbSet::new()),
             threads: IrqSafeSpinLock::new(TcbSet::new()),
             threaded: AtomicBool::new(false),
-            frozen: AtomicBool::new(false),
+            freezer: freezer::Freezer::new(false),
             kill_seq: AtomicU64::new(0),
             dead: AtomicBool::new(false),
             enabled: IrqSafeSpinLock::new(TcbSet::new()),
@@ -403,6 +405,7 @@ impl Cgroup {
                 state.insert(cname, ctrl.new_state(parent_cs));
             }
         }
+        let freezer = freezer::Freezer::new(parent.freezer.is_freezing());
         Arc::new(Cgroup {
             ino: alloc_cgroup_ino(),
             name: ArenaString::copy_from_str(&name),
@@ -414,7 +417,7 @@ impl Cgroup {
             members: IrqSafeSpinLock::new(TcbSet::new()),
             threads: IrqSafeSpinLock::new(TcbSet::new()),
             threaded: AtomicBool::new(false),
-            frozen: AtomicBool::new(false),
+            freezer,
             kill_seq: AtomicU64::new(0),
             dead: AtomicBool::new(false),
             enabled: IrqSafeSpinLock::new(TcbSet::new()),
@@ -552,21 +555,6 @@ impl Cgroup {
         drop(old);
     }
 
-    /// Effective frozen state: a cgroup is frozen if it *or any
-    /// ancestor* has `cgroup.freeze` set (v2: freezing propagates down
-    /// the subtree). `cgroup.events` reports this; `cgroup.freeze`
-    /// reads back only the self-requested bit.
-    fn effective_frozen(&self) -> bool {
-        let mut cur = Some(self);
-        while let Some(cg) = cur {
-            if cg.frozen.load(Ordering::Acquire) {
-                return true;
-            }
-            cur = cg.parent.as_deref();
-        }
-        false
-    }
-
     /// Every cgroup below this one, parents before children and siblings in
     /// name order, as `css_for_each_descendant_pre` goes. The tree is as deep
     /// as userspace made it, so the walk keeps its own stack, and no lock is
@@ -631,10 +619,14 @@ impl Cgroup {
 
     /// Take `id` out of `ids`, which is this cgroup's `members` or `threads`.
     fn forget(&self, ids: &IrqSafeSpinLock<TcbSet<u64>>, id: u64) {
-        let mut ids = ids.lock();
-        if ids.remove(&id) && ids.is_empty() {
-            self.update_populated(false);
+        let css_sets = freezer::css_sets();
+        {
+            let mut ids = ids.lock();
+            if ids.remove(&id) && ids.is_empty() {
+                self.update_populated(false);
+            }
         }
+        freezer::exited(&css_sets, id, self);
     }
 
     /// Linux `cgroup_is_threaded`.
@@ -735,15 +727,20 @@ impl Cgroup {
         self.nr_descendants.load(Ordering::Acquire)
     }
 
-    /// A child of this cgroup is made (`more`) or removed: count it here and at
-    /// every level above.
-    fn count_descendant(&self, more: bool) {
+    /// `child` of this cgroup is made (`more`) or removed: count it here and at
+    /// every level above, and where frozen ones are counted if it is one.
+    fn count_descendant(&self, child: &Cgroup, more: bool) {
+        let css_sets = freezer::css_sets();
+        let frozen = child.freezer.is_frozen();
         let mut cur = Some(self);
         while let Some(cg) = cur {
             if more {
                 cg.nr_descendants.fetch_add(1, Ordering::AcqRel);
             } else {
                 cg.nr_descendants.fetch_sub(1, Ordering::AcqRel);
+            }
+            if frozen {
+                cg.freezer.count_descendant(&css_sets, more);
             }
             cur = cg.parent.as_deref();
         }
@@ -779,8 +776,7 @@ impl Cgroup {
 
     /// Bump this cgroup's `cgroup.events` change generation, signalling
     /// any fd polling its `cgroup.events` file (`POLLPRI`) that a
-    /// reported field changed. Called on `frozen` transitions and from
-    /// [`Self::notify_events`] on `populated` transitions.
+    /// reported field changed.
     fn bump_events(&self) {
         self.events_gen.fetch_add(1, Ordering::AcqRel);
         // `kernfs_notify`: wake the pollers after the generation they
@@ -806,9 +802,9 @@ impl Cgroup {
         path
     }
 
-    /// Re-publish `populated` and signal `cgroup.events` watchers if it
-    /// transitioned, then walk up so an ancestor watching `events` also
-    /// signals when a descendant empties.
+    /// Re-publish `populated` and `frozen`, and signal `cgroup.events` watchers
+    /// if one of them transitioned, then walk up so an ancestor watching
+    /// `events` also signals when a descendant empties or freezes.
     fn notify_events(&self) {
         let mut cur = Some(self);
         while let Some(cg) = cur {
@@ -835,12 +831,18 @@ impl Cgroup {
         self.file_changed(name);
     }
 
+    /// `cgroup_file_notify` for `cgroup.events`.
+    fn events_changed(&self) {
+        self.bump_events();
+        // Told by inode, which is one in every mount of the hierarchy.
+        self.file_changed("cgroup.events");
+    }
+
     /// [`Self::notify_events`] for this cgroup alone.
     fn publish_events(&self) {
         let now = self.populated();
         let was = self.last_populated.swap(now, Ordering::AcqRel);
-        if now != was {
-            self.bump_events();
+        if self.freezer.take_change() || now != was {
             // POLLPRI (bump_events) is NOT enough: systemd never polls this
             // file. It registers
             //   inotify_add_watch(fd, "<cgroup>/cgroup.events", IN_MODIFY)
@@ -862,10 +864,8 @@ impl Cgroup {
             //
             // Fired for ancestors too (this walks up), because systemd
             // watches each cgroup directory it manages, not just the leaf.
-            //
-            // Told by inode, which is one in every mount of the hierarchy.
-            self.file_changed("cgroup.events");
-            if CGEVT_TRACE.load(Ordering::Relaxed) {
+            self.events_changed();
+            if now != was && CGEVT_TRACE.load(Ordering::Relaxed) {
                 use core::fmt::Write as _;
                 let _ = writeln!(
                     narf_console::Writer,
@@ -895,7 +895,92 @@ static THREAD_CGROUP: IrqSafeSpinLock<TcbMap<u64, Arc<Cgroup>>> =
 /// Kept outside `THREAD_CGROUP` (and never locked together with it) so
 /// whole-process exit (`task_exited`) and domain migration (`place`) can
 /// sweep or migrate all sibling threads belonging to a tgid.
-static THREAD_TGID: IrqSafeSpinLock<TcbMap<u64, u64>> = IrqSafeSpinLock::new(TcbMap::new());
+static THREADS: IrqSafeSpinLock<Threads> = IrqSafeSpinLock::new(Threads {
+    process: TcbMap::new(),
+    by_process: TcbSet::new(),
+});
+
+struct Threads {
+    /// The process of each thread.
+    process: TcbMap<u64, u64>,
+    /// The same as (process, thread), so that those of one process are found
+    /// without a look at the others.
+    by_process: TcbSet<(u64, u64)>,
+}
+
+/// The process of the thread `tid`, if it is recorded as one that is not a leader.
+fn process_of_thread(tid: u64) -> Option<u64> {
+    THREADS.lock().process.get(&tid).copied()
+}
+
+/// The thread `tid` belongs to the process `tgid`.
+fn record_thread(tid: u64, tgid: u64) {
+    let mut threads = THREADS.lock();
+    if let Some(before) = threads.process.insert(tid, tgid) {
+        threads.by_process.remove(&(before, tid));
+    }
+    threads.by_process.insert((tgid, tid));
+}
+
+fn forget_process_of(tid: u64) {
+    let mut threads = THREADS.lock();
+    if let Some(tgid) = threads.process.remove(&tid) {
+        threads.by_process.remove(&(tgid, tid));
+    }
+}
+
+/// The recorded thread of `tgid` with the lowest tid above `after`.
+fn next_thread(tgid: u64, after: u64) -> Option<u64> {
+    let threads = THREADS.lock();
+    match threads.by_process.range_after(&(tgid, after)).first() {
+        Some(&(process, tid)) if process == tgid => Some(tid),
+        _ => None,
+    }
+}
+
+/// How many tasks are gone through before others may have the CPU.
+const STEP: usize = 32;
+
+/// `css_task_iter`: `f` for every thread that is in `cg` itself, its member processes'
+/// leaders and the non-leader threads placed in it. Threads of a member process that
+/// sit elsewhere (a threaded subtree) are not here; threads of a process whose leader
+/// sits elsewhere but who were placed here are. One that enters or leaves meanwhile may
+/// be missed. Lets others run after every [`STEP`] of them.
+fn for_each_task(cg: &Cgroup, mut f: impl FnMut(u64)) {
+    for_each_id(&cg.members, &mut f);
+    for_each_id(&cg.threads, &mut f);
+}
+
+fn for_each_id(ids: &IrqSafeSpinLock<TcbSet<u64>>, mut f: impl FnMut(u64)) {
+    // No task has the id 0.
+    let mut last = 0;
+    loop {
+        let mut step = [0; STEP];
+        let count = {
+            let ids = ids.lock();
+            let rest = ids.range_after(&last);
+            let count = rest.len().min(STEP);
+            step[..count].copy_from_slice(&rest[..count]);
+            count
+        };
+        for &id in &step[..count] {
+            f(id);
+        }
+        if count < STEP {
+            return;
+        }
+        last = step[STEP - 1];
+        rest();
+    }
+}
+
+/// [`for_each_task`] for `top` and all that is below it.
+fn for_each_task_below(top: &Arc<Cgroup>, mut f: impl FnMut(u64)) {
+    for_each_task(top, &mut f);
+    for below in top.descendants() {
+        for_each_task(&below, &mut f);
+    }
+}
 
 /// Mutate the reverse index without recursively charging allocations made by
 /// the map itself. The charge hook resolves a pid through `TASK_CGROUP`, so a
@@ -958,14 +1043,20 @@ impl Placed {
         prev: Option<&Arc<Cgroup>>,
         dst: &Arc<Cgroup>,
     ) -> Result<(), NotMoved> {
-        let entered = self.enter(id, prev, dst);
+        let entered = {
+            let css_sets = freezer::css_sets();
+            let entered = self.enter(id, prev, dst);
+            if entered.is_ok() {
+                if let Some(prev) = prev {
+                    self.leave(id, prev);
+                }
+                freezer::migrated(&css_sets, id, prev.map(|prev| &**prev), dst);
+            }
+            entered
+        };
         if entered.is_err() {
             detach_chain(dst, id);
-        }
-        if let Some(prev) = prev {
-            if entered.is_ok() {
-                self.leave(id, prev);
-            } else {
+            if let Some(prev) = prev {
                 charge_unasked(prev, id);
             }
         }
@@ -1340,7 +1431,9 @@ fn place(
         if is_exiting(pid) {
             return Ok(());
         }
-        move_process(pid, src.as_ref(), dst, true)
+        move_process(pid, src.as_ref(), dst)?;
+        migrate_process_threads(pid, dst);
+        Ok(())
     })
 }
 
@@ -1362,17 +1455,11 @@ pub fn install_exiting_hook(hook: fn(u64) -> bool) {
 }
 
 /// Move process `pid`'s membership (its leader) from `src` into `dst`; `src` is
-/// `None` for one that has no placement yet. With
-/// `all_threads` every thread follows, as Linux's
-/// `cgroup_attach_task(.., threadgroup=true)` moves the whole thread group;
-/// without it only the leader moves (a `cgroup.threads` write of the
-/// leader's tid).
-fn move_process(
-    pid: u64,
-    src: Option<&Arc<Cgroup>>,
-    dst: &Arc<Cgroup>,
-    all_threads: bool,
-) -> Result<(), NotMoved> {
+/// `None` for one that has no placement yet. Its other threads stay (a
+/// `cgroup.threads` write of the leader's tid) until [`migrate_process_threads`]
+/// takes them along, as Linux's `cgroup_attach_task(.., threadgroup=true)` moves
+/// the whole thread group.
+fn move_process(pid: u64, src: Option<&Arc<Cgroup>>, dst: &Arc<Cgroup>) -> Result<(), NotMoved> {
     let prev = task_cgroup(pid);
     match (&prev, src) {
         (None, None) => {}
@@ -1383,9 +1470,6 @@ fn move_process(
     }
     if let Some(prev) = &prev {
         if Arc::ptr_eq(prev, dst) {
-            if all_threads {
-                migrate_process_threads(pid, dst);
-            }
             return Ok(());
         }
         detach_chain(prev, pid);
@@ -1398,14 +1482,7 @@ fn move_process(
     perf_cgroup_attach(pid);
     #[cfg(feature = "cgroup-psi")]
     psi::publish(pid, Some(dst));
-    freeze_on_move(
-        pid,
-        prev.as_ref().is_some_and(|p| p.effective_frozen()),
-        dst,
-    );
-    if all_threads {
-        migrate_process_threads(pid, dst);
-    }
+    freeze_on_move(pid, prev.as_ref(), dst);
     if let Some(prev) = &prev {
         prev.notify_events();
     }
@@ -1447,13 +1524,10 @@ fn try_place_forced(pid: u64, dst: &Arc<Cgroup>, fork: Option<&mut Fork>) -> boo
     perf_cgroup_attach(pid);
     #[cfg(feature = "cgroup-psi")]
     psi::publish(pid, Some(dst));
-    freeze_on_move(
-        pid,
-        prev.as_ref().is_some_and(|p| p.effective_frozen()),
-        dst,
-    );
-    migrate_process_threads(pid, dst);
+    freeze_on_move(pid, prev.as_ref(), dst);
     if let Some(prev) = &prev {
+        // Threads are there only if the process was.
+        migrate_process_threads(pid, dst);
         prev.notify_events();
     }
     dst.notify_events();
@@ -1640,18 +1714,18 @@ pub fn fork_inherit(parent_pid: u64, child_pid: u64) {
 /// published and it has not run yet. Its placement came before that, when neither
 /// the scheduler nor the freezer could reach the task, so what they do to the
 /// tasks of the cgroup reaches it now. Nothing that holds [`Attach`] comes in
-/// between, and what came after the placement has found the task there.
+/// between, and what came after the placement has found the task there. A write to
+/// `cgroup.freeze` can come in between: either it finds the thread, whose ids are
+/// published, or its answer is found here.
 pub fn post_fork(tid: u64) {
     let _change = Change::begin();
     let Some(cgroup) = placement(tid) else {
         return;
     };
     settle(tid, &cgroup);
-    if cgroup.effective_frozen() {
-        let hook = *FREEZE_HOOK.lock();
-        if let Some(freeze) = hook {
-            freeze(tid, true);
-        }
+    if cgroup.freezer.is_freezing() {
+        // It counts as frozen once it has gone to sleep (`cgroup_post_fork`).
+        freezer::tell(tid);
     }
 }
 
@@ -1693,20 +1767,17 @@ fn thread_cgroup_of(tid: u64, tgid: u64) -> Arc<Cgroup> {
         .unwrap_or_else(|| cgroup_of(tgid))
 }
 
-/// A whole-process move (`cgroup.procs`, fork, boot placement) takes every
-/// non-leader thread recorded in `THREAD_TGID` along, so none stays behind
-/// in the previous cgroup's `cgroup.threads`. It ends when the process is moved
-/// on from `dst`: that move takes the threads, and they are not taken back.
+/// A whole-process move (`cgroup.procs`, boot placement) takes every non-leader
+/// thread recorded in [`THREADS`] along, so none stays behind in the previous
+/// cgroup's `cgroup.threads`. It ends when the process is moved on from `dst`: that
+/// move takes the threads, and they are not taken back. One that exits stays where it
+/// is (`cgroup_migrate_add_task`).
 fn migrate_process_threads(pid: u64, dst: &Arc<Cgroup>) {
-    let candidate_tids: Vec<u64> = {
-        THREAD_TGID
-            .lock()
-            .iter()
-            .filter_map(|(&tid, &tgid)| (tgid == pid).then_some(tid))
-            .collect()
-    };
-    for tid in candidate_tids {
-        let Some(from) = THREAD_CGROUP.lock().get(&tid).cloned() else {
+    let mut last = 0;
+    while let Some(tid) = next_thread(pid, last) {
+        last = tid;
+        let from = { THREAD_CGROUP.lock().get(&tid).cloned() };
+        let Some(from) = from.filter(|_| !is_exiting(tid)) else {
             continue;
         };
         if !Arc::ptr_eq(&cgroup_of(pid), dst) {
@@ -1738,8 +1809,8 @@ fn place_thread(
         }
     }
     if previous.as_ref().is_some_and(|old| Arc::ptr_eq(old, dst)) {
-        if tgid != 0 {
-            THREAD_TGID.lock().get_or_insert(tid, tgid);
+        if tgid != 0 && process_of_thread(tid).is_none() {
+            record_thread(tid, tgid);
         }
         return Ok(());
     }
@@ -1758,15 +1829,11 @@ fn place_thread(
         old.notify_events();
     }
     if tgid != 0 {
-        THREAD_TGID.lock().insert(tid, tgid);
+        record_thread(tid, tgid);
     }
     // A thread with no placement of its own was where its process is.
-    let was_frozen = match &previous {
-        Some(old) => old.effective_frozen(),
-        None if tgid != 0 => cgroup_of(tgid).effective_frozen(),
-        None => false,
-    };
-    freeze_on_move(tid, was_frozen, dst);
+    let src = previous.or_else(|| (tgid != 0).then(|| cgroup_of(tgid)));
+    freeze_on_move(tid, src.as_ref(), dst);
     dst.notify_events();
     Ok(())
 }
@@ -1891,19 +1958,36 @@ pub fn attach_by_path(path: &str, pid: u64) -> Result<(), FsError> {
 /// leader before. Here the leader's id goes there, and `tid` counts no more.
 pub fn thread_becomes_leader(tid: u64, pid: u64) {
     let _change = Change::begin();
-    let Some(cgroup) = THREAD_CGROUP.lock().remove(&tid) else {
+    let own = { THREAD_CGROUP.lock().remove(&tid) };
+    let Some(cgroup) = own else {
+        freezer::leader_gone(pid, false);
         return;
     };
     // As in an exit, it has no place any more when the levels hear of it. One of
     // the two is counted at any time, and the cgroup is not empty.
     detach_chain(&cgroup, tid);
     let src = task_cgroup(pid);
-    let moved = move_process(pid, src.as_ref(), &cgroup, false);
+    let moved = move_process(pid, src.as_ref(), &cgroup);
     debug_assert!(moved.is_ok(), "nothing else moves the process now");
     settle(pid, &cgroup);
-    THREAD_TGID.lock().remove(&tid);
+    forget_process_of(tid);
     cgroup.forget(&cgroup.threads, tid);
+    freezer::leader_gone(pid, false);
     cgroup.notify_events();
+}
+
+/// The main thread of the process `pid` exited while others go on. The process stays
+/// where it is, but nothing waits for that thread to freeze.
+pub fn leader_exited(pid: u64) {
+    freezer::leader_gone(pid, true);
+}
+
+/// The process whose main thread exited lives on in the thread that has its id now:
+/// that one hears whether the cgroup is to be frozen.
+pub fn leader_replaced(pid: u64) {
+    if placement(pid).is_some_and(|cg| cg.freezer.is_freezing()) {
+        freezer::tell(pid);
+    }
 }
 
 /// A non-leader thread exited: drop its threaded-subtree override and
@@ -1915,7 +1999,7 @@ pub fn thread_exited(tid: u64) {
 
 /// [`thread_exited`], with the lock held.
 fn forget_thread(tid: u64) {
-    THREAD_TGID.lock().remove(&tid);
+    forget_process_of(tid);
     let previous = THREAD_CGROUP.lock().remove(&tid);
     if let Some(cgroup) = previous {
         detach_chain(&cgroup, tid);
@@ -1940,18 +2024,7 @@ pub fn task_exited(pid: u64) {
     // belonging to `pid` that outlived leader teardown or raced thread cleanup,
     // so `cgroup.threads` cannot stay non-empty and wedge `populated 1`.
     forget_thread(pid);
-    let sibling_tids: Vec<u64> = {
-        let mut tgid_map = THREAD_TGID.lock();
-        let tids: Vec<u64> = tgid_map
-            .iter()
-            .filter_map(|(&tid, &tgid)| (tgid == pid).then_some(tid))
-            .collect();
-        for tid in &tids {
-            tgid_map.remove(tid);
-        }
-        tids
-    };
-    for tid in sibling_tids {
+    while let Some(tid) = next_thread(pid, 0) {
         forget_thread(tid);
     }
     TASK_NS_ROOT.lock().remove(&pid);
@@ -2543,7 +2616,7 @@ fn parse_switch(text: &str) -> Result<bool, FsError> {
 pub(crate) fn names_a_process(id: u64) -> bool {
     // One lock at a time.
     let placed = { TASK_CGROUP.lock().contains_key(&id) };
-    let thread = { THREAD_TGID.lock().contains_key(&id) };
+    let thread = process_of_thread(id).is_some();
     placed || thread || narf_scheduler::cgroup::task_id_for_process(id).is_some()
 }
 
@@ -2559,7 +2632,7 @@ fn write_thread(dst: &Arc<Cgroup>, tid: u64, mover: &Mover) -> Result<(), FsErro
         tid
     } else {
         // A process that is in no cgroup yet: `tid` is its leader's.
-        THREAD_TGID.lock().get(&tid).copied().unwrap_or(tid)
+        process_of_thread(tid).unwrap_or(tid)
     };
     move_from_where_it_is(|| {
         let process = task_cgroup(tgid);
@@ -2577,7 +2650,7 @@ fn write_thread(dst: &Arc<Cgroup>, tid: u64, mover: &Mover) -> Result<(), FsErro
         if is_exiting(tid) {
             Ok(())
         } else if tgid == tid {
-            move_process(tid, process.as_ref(), dst, false)
+            move_process(tid, process.as_ref(), dst)
         } else {
             place_thread(tid, tgid, Some(&src), dst, None)
         }
@@ -2631,10 +2704,10 @@ fn render_core(cg: &Arc<Cgroup>, f: CoreFile) -> String {
             render_visible_ids(&ids)
         }
         CoreFile::Events => {
-            // `frozen` is the EFFECTIVE state (self or any ancestor
-            // frozen) — what systemd's freezer watches for.
+            // `frozen` says that all in it have stopped (`CGRP_FROZEN`), whichever
+            // level asked for it — what systemd's freezer waits for.
             let populated = u8::from(cg.populated());
-            let frozen = u8::from(cg.effective_frozen());
+            let frozen = u8::from(cg.freezer.is_frozen());
             format!("populated {populated}\nfrozen {frozen}\n")
         }
         CoreFile::Type => cg.cgroup_type().as_str().to_string(),
@@ -2642,12 +2715,8 @@ fn render_core(cg: &Arc<Cgroup>, f: CoreFile) -> String {
             "nr_descendants {}\nnr_dying_descendants 0\n",
             cg.nr_descendants()
         ),
-        // NARF does not yet retain freezer-duration accounting, so the
-        // Linux 6.17 local-stat shape is present with an honest zero.
-        CoreFile::StatLocal => "frozen_usec 0\n".to_string(),
-        CoreFile::Freeze => {
-            format!("{}\n", u8::from(cg.frozen.load(Ordering::Acquire)))
-        }
+        CoreFile::StatLocal => format!("frozen_usec {}\n", cg.freezer.frozen_usec()),
+        CoreFile::Freeze => format!("{}\n", u8::from(cg.freezer.is_asked())),
         CoreFile::Kill => "0\n".to_string(),
         CoreFile::MaxDepth => max_str(&cg.max_depth.lock()),
         CoreFile::MaxDescendants => max_str(&cg.max_descendants.lock()),
@@ -2684,7 +2753,7 @@ fn store_core(cg: &Arc<Cgroup>, f: CoreFile, buf: &[u8], mover: &Mover) -> Resul
             let id = named_task(text, caller_pid)?;
             // A non-leader tid names its whole thread group, as Linux's
             // `cgroup_procs_write_start` takes `group_leader`.
-            let pid = THREAD_TGID.lock().get(&id).copied().unwrap_or(id);
+            let pid = process_of_thread(id).unwrap_or(id);
             place(pid, cg, |src| mover.may_migrate(src, cg))?;
             Ok(buf.len())
         }
@@ -2704,7 +2773,7 @@ fn store_core(cg: &Arc<Cgroup>, f: CoreFile, buf: &[u8], mover: &Mover) -> Resul
             Ok(buf.len())
         }
         CoreFile::Freeze => {
-            set_frozen(cg, parse_switch(text)?);
+            freezer::freeze(cg, parse_switch(text)?);
             Ok(buf.len())
         }
         CoreFile::Kill => {
@@ -2831,16 +2900,6 @@ fn vet_subtree_control_enable(cg: &Arc<Cgroup>, enable: &[&'static str]) -> Resu
     Ok(())
 }
 
-/// Every thread in `top` and below it.
-fn subtree_tids(top: &Arc<Cgroup>) -> Vec<u64> {
-    let mut tids = Vec::new();
-    cgroup_tids(top, &mut tids);
-    for below in top.descendants() {
-        cgroup_tids(&below, &mut tids);
-    }
-    tids
-}
-
 /// Where the thread `tid` is; `None` once it has exited.
 fn placement(tid: u64) -> Option<Arc<Cgroup>> {
     // One lock at a time.
@@ -2950,9 +3009,7 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
             mutate_ctrl_state(child, |states| {
                 states.get_or_insert_with(name, || state.clone());
             });
-            for tid in subtree_tids(child) {
-                state.on_enable(tid);
-            }
+            for_each_task_below(child, |tid| state.on_enable(tid));
         }
     }
     for name in off {
@@ -2967,9 +3024,7 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
                 memory::offline_memcg(&state);
             }
             // The levels above have the tasks alone from now on.
-            for tid in subtree_tids(child) {
-                state.on_disable(tid);
-            }
+            for_each_task_below(child, |tid| state.on_disable(tid));
         }
     }
     Ok(())
@@ -3014,91 +3069,19 @@ fn subtree_pids(cg: &Arc<Cgroup>, out: &mut Vec<u64>) {
     }
 }
 
-/// Bump `cgroup.events` generations across a whole subtree. Used when
-/// a freeze/thaw changes the *effective* frozen state of every
-/// descendant, each of which may have its own `cgroup.events` watcher.
-fn bump_events_subtree(cg: &Arc<Cgroup>) {
-    cg.bump_events();
-    for below in cg.descendants() {
-        below.bump_events();
-    }
-}
-
-/// Every thread sitting in `cg` itself: its member processes' leaders and
-/// the non-leader threads placed in it. Threads of a member process that
-/// sit elsewhere (a threaded subtree) are not here; threads of a process
-/// whose leader sits elsewhere but who were placed here are.
-fn cgroup_tids(cg: &Arc<Cgroup>, out: &mut Vec<u64>) {
-    out.extend(cg.members.lock().iter().copied());
-    out.extend(cg.threads.lock().iter().copied());
-}
-
-/// Tell the freeze hook about every thread in `cg`'s subtree, whose
-/// effective frozen state just became `freeze`. Like `cgroup_do_freeze`,
-/// the walk skips a descendant with its own `cgroup.freeze`: it was frozen
-/// already, and it stays frozen when an ancestor thaws.
-fn freeze_subtree(cg: &Arc<Cgroup>, freeze: bool, hook: FreezeHook) {
-    let freeze_one = |cg: &Arc<Cgroup>| {
-        let mut tids = Vec::new();
-        cgroup_tids(cg, &mut tids);
-        for tid in tids {
-            hook(tid, freeze);
-        }
-    };
-    freeze_one(cg);
-    for below in cg.descendants_through(|below| !below.frozen.load(Ordering::Acquire)) {
-        freeze_one(&below);
-    }
-}
-
-/// A thread moved from a cgroup whose effective frozen state was
-/// `was_frozen` into `dst`: `cgroup_freezer_migrate_task` freezes or thaws
-/// it when the two differ.
-fn freeze_on_move(tid: u64, was_frozen: bool, dst: &Arc<Cgroup>) {
-    let frozen = dst.effective_frozen();
-    if frozen == was_frozen {
-        return;
-    }
-    let hook = *FREEZE_HOOK.lock();
-    if let Some(h) = hook {
-        h(tid, frozen);
+/// A thread moved from `src`, if it was anywhere, into `dst`:
+/// `cgroup_freezer_migrate_task` freezes or thaws it when one of the two is to be
+/// frozen.
+fn freeze_on_move(tid: u64, src: Option<&Arc<Cgroup>>, dst: &Arc<Cgroup>) {
+    if dst.freezer.is_freezing() || src.is_some_and(|src| src.freezer.is_freezing()) {
+        freezer::tell(tid);
     }
 }
 
 /// Is the thread `tid` of process `tgid` (`tid == tgid` for a leader) in
-/// a frozen cgroup?
+/// a cgroup that is to be frozen?
 pub fn thread_frozen(tid: u64, tgid: u64) -> bool {
-    thread_cgroup_of(tid, tgid).effective_frozen()
-}
-
-/// `cgroup.freeze` — freeze or thaw every thread in the subtree whose
-/// effective state this changes.
-fn set_frozen(cg: &Arc<Cgroup>, freeze: bool) {
-    // "Nothing changed? Just exit."
-    if cg.frozen.load(Ordering::Acquire) == freeze {
-        return;
-    }
-    // No thread comes, goes or is being made meanwhile.
-    let _attach = Attach::lock();
-    let was = cg.effective_frozen();
-    let changed = cg.frozen.swap(freeze, Ordering::AcqRel) != freeze;
-    let hook = *FREEZE_HOOK.lock();
-    if let Some(h) = hook {
-        // Only a change of this cgroup's effective state reaches its
-        // threads: freezing under a frozen ancestor, or thawing one whose
-        // ancestor is still frozen, moves nobody.
-        if changed && was != cg.effective_frozen() {
-            freeze_subtree(cg, freeze, h);
-        }
-    }
-    // The `frozen` field of `cgroup.events` flipped — for this cgroup
-    // AND every descendant (their effective state follows the
-    // ancestor): signal all their pollers. `notify_events` covers
-    // `populated`, which a freeze does not move.
-    if changed {
-        bump_events_subtree(cg);
-    }
-    cg.notify_events();
+    thread_cgroup_of(tid, tgid).freezer.is_freezing()
 }
 
 /// `cgroup.kill` — SIGKILL every process in the subtree, and every one that a
@@ -3110,11 +3093,10 @@ fn kill_subtree(cg: &Arc<Cgroup>) {
         below.kill_seq.fetch_add(1, Ordering::AcqRel);
     }
     let hook = *KILL_HOOK.lock();
-    if let Some(h) = hook {
-        let mut pids = Vec::new();
-        subtree_pids(cg, &mut pids);
-        for pid in pids {
-            h(pid);
+    if let Some(kill) = hook {
+        for_each_id(&cg.members, kill);
+        for below in cg.descendants() {
+            for_each_id(&below.members, kill);
         }
     }
 }
@@ -3728,7 +3710,7 @@ impl DirOps for CgroupDir {
             // ancestor chain.
             check_limits_for_new_child(&self.cg)?;
             let child = self.make_child(name)?;
-            self.cg.count_descendant(true);
+            self.cg.count_descendant(&child, true);
             if let Some(hooks) = PERF_HOOKS.get() {
                 (hooks.css_online)(&child);
             }
@@ -3755,7 +3737,7 @@ impl DirOps for CgroupDir {
                 }
             }
             self.cg.children.lock().remove(name);
-            self.cg.count_descendant(false);
+            self.cg.count_descendant(&child, false);
             // The removed cgroup's memory state goes offline; pages charged
             // to it keep uncharging it until the last one is freed.
             #[cfg(feature = "cgroup-memory")]

@@ -2,16 +2,23 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! What a cgroup says about its tasks as they exit and are reaped: `pids.current` and
-//! `pids.events` (`kernel/cgroup/pids.c`).
+//! What a cgroup says about its tasks as they sleep, exit and are reaped:
+//! `frozen` of `cgroup.events`, `frozen_usec`, `pids.current` and `pids.events`
+//! (`kernel/cgroup/freezer.c`, `kernel/cgroup/pids.c`).
 
 use alloc::sync::Arc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::{attach_pid, poll_once, read_attr, root_dir, write_attr};
-use crate::cgroupfs::task_exited;
+use crate::cgroupfs::{
+    __test_swap_freeze_hook, enter_frozen, fork_thread_inherit, leader_exited, leave_frozen,
+    task_exited, thread_exited,
+};
 use crate::{DirOps, POLL_PRI};
+
+/// These ids are of no task that could be told.
+fn tell_nobody(_tid: u64, _freeze: bool) {}
 
 fn done(result: Result<(), &'static str>) -> TestResult {
     match result {
@@ -27,12 +34,195 @@ fn mkdir(dir: &Arc<dyn DirOps>, name: &str) -> Result<Arc<dyn DirOps>, &'static 
     }
 }
 
+/// `body` with the new cgroup `name`, where nobody hears of a freeze. The cgroup is
+/// thawed and removed afterwards, with `child` in it.
+fn with_cgroup(
+    name: &str,
+    body: impl FnOnce(&Arc<dyn DirOps>) -> Result<(), &'static str>,
+    clean: impl FnOnce(),
+) -> TestResult {
+    let hook = __test_swap_freeze_hook(Some(tell_nobody));
+    let root = root_dir();
+    let result = mkdir(&root, name).and_then(|cg| {
+        let result = body(&cg);
+        clean();
+        let _ = write_attr(&cg, "cgroup.freeze", b"0");
+        let _ = poll_once(cg.rmdir("child"));
+        result
+    });
+    let _ = poll_once(root.rmdir(name));
+    let _ = __test_swap_freeze_hook(hook);
+    done(result)
+}
+
 fn says(dir: &Arc<dyn DirOps>, file: &str, line: &str) -> bool {
     read_attr(dir, file)
         .unwrap_or_default()
         .lines()
         .any(|l| l == line)
 }
+
+/// A cgroup is frozen once the last of its threads sleeps, and whoever watches
+/// `cgroup.events` hears of it then. One that is killed leaves the freezer; the cgroup
+/// is frozen again when it is gone.
+fn smoke_cgroup_is_frozen_once_all_tasks_sleep() -> TestResult {
+    const PID: u64 = 4_100_000_101;
+    const THREAD: u64 = 4_100_000_102;
+    with_cgroup(
+        "t_frozen_all",
+        |cg| {
+            let frozen = |want: bool| {
+                let line = if want { "frozen 1" } else { "frozen 0" };
+                says(cg, "cgroup.events", line)
+            };
+            attach_pid(cg, PID).map_err(|()| "attaching the pid failed")?;
+            fork_thread_inherit(PID, PID, THREAD);
+            let events = cg.lookup("cgroup.events").ok_or("no cgroup.events")?;
+            let mut buf = [0; 64];
+            // Reading takes note of what there is.
+            let mut changed = || {
+                let changed = events.poll_readiness() & POLL_PRI != 0;
+                let _ = poll_once(events.read(0, &mut buf));
+                changed
+            };
+            let _ = changed();
+            write_attr(cg, "cgroup.freeze", b"1").map_err(|()| "cgroup.freeze failed")?;
+            if !frozen(false) || changed() {
+                return Err("a cgroup is frozen before its threads sleep");
+            }
+            enter_frozen(PID);
+            if !frozen(false) || changed() {
+                return Err("a cgroup is frozen while one of its threads runs");
+            }
+            enter_frozen(THREAD);
+            if !frozen(true) || !changed() {
+                return Err("the last thread that fell asleep did not freeze the cgroup");
+            }
+            // A signal that it does not take in the freezer sends it back to sleep.
+            if leave_frozen(PID, false) || !frozen(true) || changed() {
+                return Err("a cgroup looked thawed for a moment");
+            }
+            if !leave_frozen(THREAD, true) || !frozen(false) || !changed() {
+                return Err("a cgroup is frozen while a killed thread of it runs");
+            }
+            thread_exited(THREAD);
+            if !frozen(true) || !changed() {
+                return Err("a cgroup did not freeze without the thread that exited");
+            }
+            write_attr(cg, "cgroup.freeze", b"0").map_err(|()| "the thaw failed")?;
+            if !frozen(false) || !changed() {
+                return Err("a cgroup that is thawed is frozen still");
+            }
+            if !leave_frozen(PID, false) {
+                return Err("a thread did not leave the freezer of a thawed cgroup");
+            }
+            // One that is stopped or traced sleeps already.
+            enter_frozen(PID);
+            write_attr(cg, "cgroup.freeze", b"1").map_err(|()| "cgroup.freeze failed")?;
+            if !frozen(true) || !changed() {
+                return Err("a cgroup with nothing but stopped threads did not freeze at once");
+            }
+            Ok(())
+        },
+        || {
+            thread_exited(THREAD);
+            task_exited(PID);
+        },
+    )
+}
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_is_frozen_once_all_tasks_sleep
+);
+
+/// A cgroup is not frozen before the ones below it are, wherever the freeze was asked
+/// for, and one that is made below or removed changes nothing.
+fn smoke_cgroup_is_frozen_after_the_ones_below() -> TestResult {
+    const PID: u64 = 4_100_000_111;
+    with_cgroup(
+        "t_frozen_below",
+        |cg| {
+            let child = mkdir(cg, "child")?;
+            let frozen = |want: [&str; 2]| {
+                says(cg, "cgroup.events", want[0]) && says(&child, "cgroup.events", want[1])
+            };
+            attach_pid(&child, PID).map_err(|()| "attaching the pid failed")?;
+            write_attr(cg, "cgroup.freeze", b"1").map_err(|()| "cgroup.freeze failed")?;
+            if !frozen(["frozen 0"; 2]) {
+                return Err("a cgroup is frozen while a task below it runs");
+            }
+            enter_frozen(PID);
+            if !frozen(["frozen 1"; 2]) {
+                return Err("the cgroups are not frozen with the last task");
+            }
+            let late = mkdir(cg, "late")?;
+            let late_is = says(&late, "cgroup.events", "frozen 1");
+            let above_is = frozen(["frozen 1"; 2]);
+            let _ = poll_once(cg.rmdir("late"));
+            if !late_is || !above_is || !frozen(["frozen 1"; 2]) {
+                return Err("an empty cgroup below a frozen one is not frozen");
+            }
+            // The one below stays frozen by its own word, the one above does not.
+            write_attr(&child, "cgroup.freeze", b"1").map_err(|()| "cgroup.freeze failed")?;
+            write_attr(cg, "cgroup.freeze", b"0").map_err(|()| "the thaw failed")?;
+            if !frozen(["frozen 0", "frozen 1"]) {
+                return Err("a thaw above went past a cgroup.freeze of 1");
+            }
+            write_attr(&child, "cgroup.freeze", b"0").map_err(|()| "the thaw failed")?;
+            if !frozen(["frozen 0"; 2]) {
+                return Err("a thawed cgroup is frozen still");
+            }
+            if says(cg, "cgroup.stat.local", "frozen_usec 0") {
+                return Err("the time that the cgroup was to be frozen is not counted");
+            }
+            Ok(())
+        },
+        || task_exited(PID),
+    )
+}
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_is_frozen_after_the_ones_below
+);
+
+/// A frozen thread takes its place among the frozen ones along when it is moved, and a
+/// process whose main thread has exited freezes with the others.
+fn smoke_cgroup_counts_frozen_threads_where_they_are() -> TestResult {
+    const PID: u64 = 4_100_000_121;
+    const THREAD: u64 = 4_100_000_122;
+    with_cgroup(
+        "t_frozen_move",
+        |cg| {
+            let child = mkdir(cg, "child")?;
+            attach_pid(cg, PID).map_err(|()| "attaching the pid failed")?;
+            fork_thread_inherit(PID, PID, THREAD);
+            enter_frozen(PID);
+            enter_frozen(THREAD);
+            write_attr(&child, "cgroup.freeze", b"1").map_err(|()| "cgroup.freeze failed")?;
+            attach_pid(&child, PID).map_err(|()| "moving the pid failed")?;
+            if !says(&child, "cgroup.events", "frozen 1") {
+                return Err("sleeping threads that were moved in are not counted as frozen");
+            }
+            let _ = leave_frozen(PID, true);
+            if !says(&child, "cgroup.events", "frozen 0") {
+                return Err("a thread that runs is counted as frozen");
+            }
+            leader_exited(PID);
+            if !says(&child, "cgroup.events", "frozen 1") {
+                return Err("a cgroup waits for a main thread that has exited");
+            }
+            Ok(())
+        },
+        || {
+            thread_exited(THREAD);
+            task_exited(PID);
+        },
+    )
+}
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_counts_frozen_threads_where_they_are
+);
 
 /// `pids_release`: a process that has exited has its pid until it is reaped, so
 /// `pids.current` counts it until then, though it is in no cgroup any more. The level that

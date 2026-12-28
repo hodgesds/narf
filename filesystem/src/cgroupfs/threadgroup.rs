@@ -13,8 +13,7 @@
 //!   them hold it at once.
 //! - [`Attach`] is held by whoever moves tasks or changes what being in a cgroup
 //!   means for the ones that are there: a write to `cgroup.procs`,
-//!   `cgroup.threads`, `cgroup.subtree_control` or `cgroup.freeze`. It is held
-//!   alone.
+//!   `cgroup.threads` or `cgroup.subtree_control`. It is held alone.
 //!
 //! So a move finds either no trace of a thread that is being made, which then
 //! starts where the move has put the one that makes it, or the whole thread,
@@ -62,6 +61,18 @@ fn relax() {
     // from this CPU.
     narf_lib::sync::service_masked_spin();
     core::hint::spin_loop();
+}
+
+/// `cond_resched` for whoever goes through many tasks: others run now, if the caller
+/// is a task that can let them.
+#[track_caller]
+pub(super) fn rest() {
+    if narf_scheduler::stackful::preempt_count() == 0
+        && narf_lib::context::may_sleep()
+        && narf_scheduler::stackful::current_stackful_waker().is_some()
+    {
+        crate::wait_sync(narf_scheduler::yield_now());
+    }
 }
 
 /// `cgroup_threadgroup_change_begin` until it is dropped.

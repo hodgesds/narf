@@ -4100,6 +4100,59 @@ fn smoke_abi_proc_pids_max_refuses_fork() -> TestResult {
 #[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
 kernel_test_in!("syscall_abi/pids_max", smoke_abi_proc_pids_max_refuses_fork);
 
+/// `cgroup_enter_frozen` and `cgroup_leave_frozen` from the side of the thread: its cgroup
+/// is frozen from when it sleeps, whatever for, until it goes on, and a thread that wakes
+/// up in a cgroup that is to be frozen counts on.
+#[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
+fn smoke_abi_proc_cgroup_counts_a_sleeping_thread_as_frozen() -> TestResult {
+    use crate::jobctl::{enter_frozen, flags, leave_frozen, COUNTS_AS_FROZEN};
+
+    const DIR: &[u8] = b"/sys/fs/cgroup/t_frozen_abi\0";
+    const FREEZE: &[u8] = b"/sys/fs/cgroup/t_frozen_abi/cgroup.freeze\0";
+    const EVENTS: &[u8] = b"/sys/fs/cgroup/t_frozen_abi/cgroup.events\0";
+    with_setup(|| {
+        let me = crate::handlers::task_to_pid_raw(FAKE_TASK).unwrap_or(FAKE_TASK);
+        let _ = call_rmdir(DIR.as_ptr() as u64);
+        let is = |frozen: &str| cgroup_file_read(EVENTS).contains(frozen);
+        let counts = || flags(FAKE_TASK) & COUNTS_AS_FROZEN != 0;
+        let outcome = (|| {
+            if call_mkdir(DIR.as_ptr() as u64, 0o755) != Some(0) {
+                return Err("mkdir of the test cgroup failed");
+            }
+            narf_filesystem::cgroupfs::attach_by_path("/t_frozen_abi", me)
+                .map_err(|_| "attaching the harness task failed")?;
+            if cgroup_file_write(FREEZE, b"1") != 1 || !is("frozen 0") {
+                return Err("a cgroup is frozen while its task runs");
+            }
+            enter_frozen(FAKE_TASK);
+            if !counts() || !is("frozen 1") {
+                return Err("a cgroup did not freeze with its last task");
+            }
+            leave_frozen(FAKE_TASK, false);
+            if !counts() || !is("frozen 1") {
+                return Err("a task that has to go back to sleep is counted out");
+            }
+            leave_frozen(FAKE_TASK, true);
+            if counts() || !is("frozen 0") {
+                return Err("a task that goes on in any case is counted as frozen");
+            }
+            Ok(())
+        })();
+        let _ = cgroup_file_write(FREEZE, b"0");
+        leave_frozen(FAKE_TASK, true);
+        crate::jobctl::__test_reset(FAKE_TASK);
+        narf_filesystem::cgroupfs::task_exited(me);
+        narf_filesystem::cgroupfs::task_released(me);
+        let _ = call_rmdir(DIR.as_ptr() as u64);
+        outcome
+    })
+}
+#[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_proc_cgroup_counts_a_sleeping_thread_as_frozen
+);
+
 #[cfg(target_arch = "x86_64")]
 fn smoke_abi_proc_rlimit_nproc_refuses_fork() -> TestResult {
     with_setup(|| {

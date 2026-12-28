@@ -2234,8 +2234,8 @@ and non-root-only controller files follow the Linux cftype placement rules.
 The root owns state for every registered controller even before delegation, so
 hierarchical accounting reaches the root while limit files remain absent there.
 `cgroup.events` advances its `POLLPRI` generation and emits inotify
-`IN_MODIFY` whenever its `populated` value changes, including changes caused
-by descendants. Kernel-side content changes cross the filesystem/userspace
+`IN_MODIFY` whenever its `populated` or `frozen` value changes, including changes
+caused by descendants. Kernel-side content changes cross the filesystem/userspace
 dependency boundary through `set_modify_notifier(ModifyNotifier)`; the
 boot-installed notifier gets a `ModifiedFile` (the hierarchy's `inode_identity`,
 the inode numbers of the directory and the file, and the file's name) once for all
@@ -2273,11 +2273,22 @@ process, but the levels that had it in `pids.current` count it until
 its new program (`de_thread`). Automatic threaded-subtree type propagation is not
 yet provided.
 
+`cgroup.freeze` tells each thread of the cgroups that it changes to sleep at its next
+return to user mode, or to go on (`install_freeze_hook`). `frozen` of `cgroup.events` is
+1 once all threads of a cgroup sleep and every cgroup below it is frozen
+(`cgroupfs/freezer.rs`, `kernel/cgroup/freezer.c`): `enter_frozen(tid)` counts a thread
+that is about to sleep in the freezer, in a stop, in a trap or for its vfork child, and
+`leave_frozen(tid, always)` one that goes on. A thread whose cgroup is to be frozen counts
+on until it is back asleep, unless it goes on `always`, to die or because its tracer let it
+go. A main thread that exits before the others is not waited for (`leader_exited`,
+`leader_replaced`). `cgroup.stat.local` has how long the cgroup was to be frozen. Forks do
+not wait for a write to `cgroup.freeze`: a new thread looks at its cgroup in `post_fork`.
+
 A process is moved with all its threads (`cgroup_threadgroup_rwsem`,
 `cgroupfs/threadgroup.rs`). A thread or process enters its first cgroup, leaves
 its last one or takes the leader's place under the shared side of one lock; a
-write to `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control` or
-`cgroup.freeze` takes effect under the side that is held alone. A thread that is
+write to `cgroup.procs`, `cgroup.threads` or `cgroup.subtree_control` takes effect under
+the side that is held alone. A thread that is
 being made is either moved with its process or starts where the process went, and
 each level of a controller hears once of a task that comes and once of one that
 goes, whatever else happens to the hierarchy. The lock

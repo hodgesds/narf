@@ -6662,8 +6662,12 @@ fn smoke_cgroup_deep_tree() -> TestResult {
             return Err("cpu.stat cannot be read");
         }
         if write_attr(&top, "cgroup.freeze", b"1").is_err()
-            || !says(leaf, "cgroup.events", "frozen 1")
+            || !says(&top, "cgroup.events", "frozen 0")
         {
+            return Err("a tree is frozen before the process in its last level");
+        }
+        crate::cgroupfs::enter_frozen(pid);
+        if !says(leaf, "cgroup.events", "frozen 1") || !says(&top, "cgroup.events", "frozen 1") {
             return Err("freezing the first level does not freeze the last");
         }
         if write_attr(&top, "cgroup.freeze", b"0").is_err()
