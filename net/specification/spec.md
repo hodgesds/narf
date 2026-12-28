@@ -3795,6 +3795,14 @@ neighbour table's periodic GC (`neigh_periodic_work`: every 15 s once the
 table holds `gc_thresh1` entries, drop FAILED entries and unused ones past
 `GC_STALETIME`). No sleep pump scans connections, queues or neighbours.
 
+`SO_KEEPALIVE` (`tcp::keepalive`) is `tcp_keepalive_timer`: it runs from the
+moment a connection is open, or the option is set, in every state but
+SYN-SENT, for a child from before `accept`. The peer is quiet since its last
+data or acceptable ACK. With something unacknowledged or unsent there are no
+probes, and the timer starts over. `TCP_USER_TIMEOUT`, if set, decides in
+place of `TCP_KEEPCNT`, after one unanswered probe at least. Giving up sends
+a reset.
+
 ### TCP retransmission timeout (`tcp::retransmit`, `tcp::recovery`)
 
 The estimator is `tcp_rtt_estimator`: `RTO = SRTT + rttvar`, where `rttvar`

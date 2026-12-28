@@ -398,6 +398,7 @@ fn age_clocks(t: &mut tcp_core::Tcb) {
         older(stamp);
     }
     older(&mut t.last_progress_cycles);
+    older(&mut t.last_data_cycles);
     older(&mut t.rack.sent_at_cycles);
     for r in t.retx_queue.iter_mut() {
         older(&mut r.sent_at_cycles);

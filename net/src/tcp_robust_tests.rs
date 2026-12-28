@@ -46,6 +46,7 @@ use crate::tcp::tw;
 use crate::tcp::window::receive_window;
 
 mod dual_stack;
+mod keepalive;
 mod tw_socks;
 mod window;
 
@@ -1414,7 +1415,7 @@ fn smoke_paws_failures_are_told_apart() -> TestResult {
             .store_ts_recent(RECENT, narf_scheduler::narf_time::now_cycles());
         t.rcv_wup = t.rcv_nxt;
         t.snd_wl1 = RCV;
-        t.keepalive_probes_sent = 1;
+        t.loss.probes_out = 1;
     });
     let stats = [
         Mib::PawsOldAck,
@@ -1500,7 +1501,7 @@ fn smoke_paws_failures_are_told_apart() -> TestResult {
         });
         let sent = tcp_frames(&drain()).len();
         let left = __with_tcb(id, |t| {
-            (t.keepalive_probes_sent == 0, t.rcv_nxt, t.opts.ts_recent)
+            (t.loss.probes_out == 0, t.rcv_nxt, t.opts.ts_recent)
         });
         if got != want || sent != answers || left != Some((processed, RCV, RECENT)) {
             wrong = Some(what);
@@ -2485,10 +2486,7 @@ fn keepalive_idle(id: u32) {
         t.keepalive_idle_ns = 1_000_000_000;
         t.keepalive_intvl_ns = 1_000_000_000;
         t.keepalive_cnt = 3;
-        let window = narf_scheduler::narf_time::ns_to_cycles(10_000_000_000);
-        // Timer elapsed time uses wrapping subtraction. Match it even when
-        // this split-suite boot has not yet been up for the idle window.
-        t.last_progress_cycles = narf_scheduler::narf_time::now_cycles().wrapping_sub(window);
+        crate::tcp::keepalive::__quiet_for(t, 10_000_000_000);
     });
 }
 
@@ -2527,7 +2525,7 @@ fn smoke_keepalive_answered_probe_keeps_connection() -> TestResult {
             options: Vec::new(),
             payload: &[],
         });
-        if __with_tcb(id, |t| t.keepalive_probes_sent) != Some(0) {
+        if __with_tcb(id, |t| t.loss.probes_out) != Some(0) {
             return TestResult::Fail(
                 "the answer to a keepalive probe did not reset the probe count",
             );
@@ -2535,10 +2533,7 @@ fn smoke_keepalive_answered_probe_keeps_connection() -> TestResult {
     }
     // Unanswered: three probes, then the connection is dropped.
     for _ in 0..4 {
-        let _ = __with_tcb_mut(id, |t| {
-            let window = narf_scheduler::narf_time::ns_to_cycles(10_000_000_000);
-            t.last_progress_cycles = narf_scheduler::narf_time::now_cycles().wrapping_sub(window);
-        });
+        keepalive_idle(id);
         tick(id);
     }
     if lookup_tcb(id).is_some() {

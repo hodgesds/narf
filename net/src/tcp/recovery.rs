@@ -447,7 +447,7 @@ pub(crate) fn process_tlp_ack(t: &mut Tcb, ack: u32, flags: &AckFlags) {
 
 /// The length of the next segment of new data (`tcp_send_head`); 0 if
 /// nothing waits to be sent.
-fn send_head(t: &Tcb) -> u32 {
+pub(super) fn send_head(t: &Tcb) -> u32 {
     match t.send_buf.unsent_len().min(send_mss(t) as usize) as u32 {
         0 => u32::from(t.fin_sent && t.snd_nxt == t.fin_seq),
         n => n,

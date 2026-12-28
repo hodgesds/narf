@@ -38,8 +38,10 @@ fn fin_time_ns(t: &Tcb) -> Option<u64> {
     Some(own.max(tw::least_wait_ns(t)))
 }
 
-/// `tcp_reset_keepalive_timer`: go on waiting with the socket, until [`tick`].
+/// `tcp_reset_keepalive_timer`: go on waiting with the socket, until [`tick`]. The timer
+/// has no other use from now on.
 fn wait(t: &mut Tcb, ns: u64) {
+    t.keepalive_deadline_cycles = 0;
     t.fin_wait2_deadline_cycles = narf_time::now_cycles()
         .wrapping_add(narf_time::ns_to_cycles(ns))
         .max(1);

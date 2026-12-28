@@ -19,6 +19,7 @@
 //! - [`socket_buf`] — send queue + receive reassembly buffer.
 //! - [`mib`] — the `TcpExt` counters of `/proc/net/netstat`.
 //! - [`defer`] — `TCP_DEFER_ACCEPT`.
+//! - [`keepalive`] — `SO_KEEPALIVE`.
 //! - [`listing`] — what `/proc/net/tcp` and `sock_diag` say of a connection.
 //! - `window` — the window offered to the peer, and what it lets in.
 //! - `fin_wait` — what follows our FIN, with a socket or without.
@@ -35,6 +36,7 @@ pub mod congestion;
 pub mod core;
 pub mod defer;
 mod fin_wait;
+pub mod keepalive;
 pub mod listing;
 pub mod mem;
 pub mod mib;

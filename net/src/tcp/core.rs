@@ -155,6 +155,7 @@ fn rxtx_note_tx() {
     }
 }
 use super::fin_wait;
+use super::keepalive;
 use super::mib::{self, Mib};
 use super::sack::{SackBlock, SackBook, SenderScoreboard};
 use super::socket_buf::{RecvBuf, SendBuf, DEFAULT_RCV_BUF, DEFAULT_SND_BUF};
@@ -435,10 +436,12 @@ pub struct Tcb {
     pub keepalive_idle_ns: u64,
     pub keepalive_intvl_ns: u64,
     pub keepalive_cnt: u8,
-    pub keepalive_probes_sent: u8,
-    /// Cycles of the most recent data ACK; the keepalive timer
-    /// fires after `keepalive_idle_ns` of idle.
+    /// `rcv_tstamp`: the last acceptable ACK.
     pub last_progress_cycles: u64,
+    /// `icsk_ack.lrcvtime`: the last data.
+    pub last_data_cycles: u64,
+    /// When its timer expires ([`super::keepalive`]); 0 while it does not run.
+    pub keepalive_deadline_cycles: u64,
 
     // ── Per-connection knobs ──
     pub nagle_enabled: bool,
@@ -1224,27 +1227,8 @@ impl Tcb {
                 .tx_wait_since_cycles
                 .saturating_add(narf_scheduler::narf_time::ns_to_cycles(TX_WAIT_PROBE_NS)));
         }
-        at(self.keepalive_deadline_cycles().unwrap_or(0));
+        at(self.keepalive_deadline_cycles);
         (next != u64::MAX).then_some(next)
-    }
-
-    /// When the keepalive timer is due, `None` while it does not run. Linux
-    /// `tcp_keepalive_timer` probes ESTABLISHED and CLOSE-WAIT alike: a
-    /// half-closed connection whose peer then dies is still detected.
-    pub(super) fn keepalive_deadline_cycles(&self) -> Option<u64> {
-        if !self.keepalive_enabled
-            || !matches!(self.state, TcpState::Established | TcpState::CloseWait)
-        {
-            return None;
-        }
-        let idle = narf_scheduler::narf_time::ns_to_cycles(self.keepalive_idle_ns);
-        let intvl = narf_scheduler::narf_time::ns_to_cycles(self.keepalive_intvl_ns);
-        Some(
-            self.last_progress_cycles
-                .saturating_add(idle)
-                .saturating_add(intvl.saturating_mul(self.keepalive_probes_sent as u64))
-                .max(1),
-        )
     }
 
     /// Pull the connection timer in to the earliest deadline. Called after
@@ -1400,8 +1384,9 @@ impl Tcb {
             keepalive_idle_ns: KEEPALIVE_IDLE_NS,
             keepalive_intvl_ns: KEEPALIVE_INTVL_NS,
             keepalive_cnt: KEEPALIVE_CNT,
-            keepalive_probes_sent: 0,
             last_progress_cycles: 0,
+            last_data_cycles: 0,
+            keepalive_deadline_cycles: 0,
             nagle_enabled: true,
             cork_enabled: false,
             quickack_left: 0,
@@ -2631,7 +2616,7 @@ fn install_child(mut child: Tcb) -> Arc<IrqSafeSpinLock<Tcb>> {
 /// still own it; `None` accepts any owning listener (the overflow
 /// path, where `SO_REUSEPORT` steering may have moved ownership).
 fn reset_and_remove_child(arc: &Arc<IrqSafeSpinLock<Tcb>>, expected_parent: Option<u32>) {
-    let (id, seq, ack, state, owner, syn_charge) = {
+    let (id, state, owner, syn_charge) = {
         let mut t = arc.lock();
         match (expected_parent, t.parent_listener) {
             (Some(want), Some(owner)) if want == owner => {}
@@ -2640,7 +2625,7 @@ fn reset_and_remove_child(arc: &Arc<IrqSafeSpinLock<Tcb>>, expected_parent: Opti
         }
         let owner = t.parent_listener.take();
         let syn_charge = t.take_syn_charge();
-        (t.id, t.snd_nxt, t.rcv_nxt, t.state, owner, syn_charge)
+        (t.id, t.state, owner, syn_charge)
     };
     // `parent_listener` is already taken, so `remove_tcb` cannot find
     // the listener to release a SYN-queue charge; do it here.
@@ -2651,7 +2636,7 @@ fn reset_and_remove_child(arc: &Arc<IrqSafeSpinLock<Tcb>>, expected_parent: Opti
     }
     let silent = state == TcpState::SynReceived && expected_parent.is_some();
     if !silent && !matches!(state, TcpState::Closed | TcpState::TimeWait) {
-        send_rst(arc, seq, ack, true);
+        send_active_reset(arc);
     }
     {
         let mut t = arc.lock();
@@ -3036,8 +3021,7 @@ pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
         },
         ca_state: t.loss.ca_state as u8,
         retransmits: t.rto_count.min(u8::MAX as u32) as u8,
-        // Linux has one `icsk_probes_out` for both kinds.
-        probes: (t.loss.probes_out.min(u32::from(u8::MAX)) as u8).max(t.keepalive_probes_sent),
+        probes: t.loss.probes_out.min(u32::from(u8::MAX)) as u8,
         backoff: t.rtt.backoff_count.min(u8::MAX as u32) as u8,
         options,
         snd_wscale: if t.opts.wscale_active {
@@ -4712,7 +4696,7 @@ pub fn close_linger(id: u32, zero_linger: bool) -> Result<(), ()> {
     crate::tcp_bpf::unhash(id);
     release(id);
     let arc = lookup_tcb(id).ok_or(())?;
-    let (gone, reset, seq, ack) = {
+    let (gone, reset) = {
         let mut t = arc.lock();
         let quiet = matches!(t.state, TcpState::Listen | TcpState::SynSent) || t.is_over();
         let unread = !quiet && t.recv_buf.has_data();
@@ -4737,11 +4721,11 @@ pub fn close_linger(id: u32, zero_linger: bool) -> Result<(), ()> {
             do_shutdown(&mut t, Shutdown::Both);
             t.orphan_mark = Some(super::mem::Orphan::new());
         }
-        (gone, unread || need_reset, t.snd_nxt, t.rcv_nxt)
+        (gone, unread || need_reset)
     };
     if gone {
         if reset {
-            send_rst(&arc, seq, ack, true);
+            send_active_reset(&arc);
         }
         {
             // `remove_tcb` ends a listener by its state.
@@ -4786,17 +4770,23 @@ fn orphan_past_limits(t: &mut Tcb) -> bool {
 }
 
 pub(super) fn reset_orphan(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let (id, seq, ack) = {
-        let t = arc.lock();
-        (t.id, t.snd_nxt, t.rcv_nxt)
-    };
-    send_rst(arc, seq, ack, true);
-    {
+    send_active_reset(arc);
+    let id = {
         let mut t = arc.lock();
         t.state = TcpState::Closed;
         t.drop_cause = Some(DropCause::RetransmitGiveUp);
-    }
+        t.id
+    };
     remove_tcb(id);
+}
+
+/// `tcp_send_active_reset`: tell the peer that the connection is over.
+pub(super) fn send_active_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    let (seq, ack) = {
+        let t = arc.lock();
+        (acceptable_seq(&t), t.rcv_nxt)
+    };
+    send_rst(arc, seq, ack, true);
 }
 
 /// `tcp_fin_timeout`: how long an orphaned connection may sit in
@@ -4824,16 +4814,14 @@ pub fn setsockopt_int(id: u32, opt: i32, val: i32) -> Result<(), ()> {
             t.nagle_enabled = val == 0;
         }
         TCP_KEEPALIVE => {
-            t.keepalive_enabled = val != 0;
-            t.tcp_timer_reduce();
+            keepalive::switch(&mut t, val != 0);
         }
         TCP_KEEPIDLE => {
             t.keepalive_idle_ns = (val as u64).saturating_mul(1_000_000_000);
-            t.tcp_timer_reduce();
+            keepalive::idle_time_set(&mut t);
         }
         TCP_KEEPINTVL => {
             t.keepalive_intvl_ns = (val as u64).saturating_mul(1_000_000_000);
-            t.tcp_timer_reduce();
         }
         TCP_KEEPCNT => {
             t.keepalive_cnt = val.clamp(1, 255) as u8;
@@ -6181,7 +6169,7 @@ fn send_loss_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>, mut t: IrqSafeSpinLockGuard<
 
 /// Linux `tcp_write_err` (net/ipv4/tcp_timer.c): a timed-out connection
 /// reports `sk_err_soft ?: ETIMEDOUT`.
-fn write_err(t: &Tcb) -> i32 {
+pub(super) fn write_err(t: &Tcb) -> i32 {
     if t.sk_err_soft != 0 {
         t.sk_err_soft
     } else {
@@ -6232,8 +6220,7 @@ pub fn tick_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     // Persist timer for zero-window probing.
     tick_persist(arc);
     tick_memory_wait(arc);
-    // Keepalive timer.
-    tick_keepalive(arc);
+    keepalive::tick(arc);
     // An orphan that waits for the peer's FIN.
     fin_wait::tick(arc);
 }
@@ -6467,36 +6454,40 @@ fn tick_persist(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         ProbeAction::Probe if abort_orphan_past_limits(arc) => return,
         ProbeAction::Probe => {}
     }
-    let iface = iface_for_tcb(&arc.lock());
     if open {
         // Data fits: it is the probe. Still unsent, the device dropped it. As
         // for a retransmission, only a device with a transmit queue is known
         // to do that for want of room; any other may be unable to send for a
         // while, and the interval backs off.
+        let iface = iface_for_tcb(&arc.lock());
         let congested = iface.is_some_and(|iface| iface.tx_backpressure().is_some());
         pump_send(arc);
         recovery::probe_sent(&mut arc.lock(), congested);
         return;
     }
+    // Counted before it is sent: the answer may be processed before the connection is
+    // locked again.
+    recovery::probe_sent(&mut arc.lock(), false);
+    if send_probe(arc, Mib::WinProbe) {
+        recovery::probe_refused(&mut arc.lock());
+    }
+}
+
+/// `tcp_xmit_probe_skb`: a segment without data and with an old sequence number, one
+/// before SND.UNA (RFC 9293 §3.8.4), which the peer has to answer with an ACK and its
+/// window. Whether the device had no room for it. Without a route it counts as sent.
+pub(super) fn send_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>, counter: Mib) -> bool {
     let (seq, window, opt_bytes, ack) = {
         let mut t = arc.lock();
-        // Counted before it is sent: the answer may be processed before the
-        // connection is locked again.
-        recovery::probe_sent(&mut t, false);
-        super::mib::count(&t, super::mib::Mib::WinProbe, 1);
+        mib::count(&t, counter, 1);
         let window = window::select(&mut t);
         let blocks = t.sack_book.take_blocks();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
-        // Zero-length probe at snd_una - 1 (Linux `tcp_xmit_probe_skb`): an
-        // old sequence number the receiver must ACK with its current window,
-        // without the probe carrying data. The previous 1-byte probe at
-        // snd_una did not advance snd_nxt, so a receiver that accepted the
-        // byte ACKed past snd_nxt — an ACK the sender then had to discard.
         (t.snd_una.wrapping_sub(1), window, opts, t.rcv_nxt)
     };
-    // Without a route the timer backs off as if it had been sent.
+    let iface = iface_for_tcb(&arc.lock());
     let Some(iface) = iface else {
-        return;
+        return false;
     };
     let frame = build_tcb_frame(
         &iface,
@@ -6520,9 +6511,7 @@ fn tick_persist(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         false,
     )
     .is_err();
-    if refused && iface.tx_backpressure().is_some() {
-        recovery::probe_refused(&mut arc.lock());
-    }
+    refused && iface.tx_backpressure().is_some()
 }
 
 /// A writer that found no memory may try again.
@@ -6539,77 +6528,6 @@ fn tick_memory_wait(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         t.id
     };
     crate::readiness::notify(id as u64);
-}
-
-fn tick_keepalive(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let (enabled, idle, intvl, cnt, probes, last_prog, state) = {
-        let t = arc.lock();
-        (
-            t.keepalive_enabled,
-            t.keepalive_idle_ns,
-            t.keepalive_intvl_ns,
-            t.keepalive_cnt,
-            t.keepalive_probes_sent,
-            t.last_progress_cycles,
-            t.state,
-        )
-    };
-    // Linux `tcp_keepalive_timer` also probes CLOSE-WAIT.
-    if !enabled || !matches!(state, TcpState::Established | TcpState::CloseWait) {
-        return;
-    }
-    let now = narf_scheduler::narf_time::now_cycles();
-    let idle_cycles = narf_scheduler::narf_time::ns_to_cycles(idle);
-    let intvl_cycles = narf_scheduler::narf_time::ns_to_cycles(intvl);
-    let elapsed_since_progress = now.wrapping_sub(last_prog);
-    let due = if probes == 0 {
-        elapsed_since_progress >= idle_cycles
-    } else {
-        elapsed_since_progress >= idle_cycles.saturating_add((probes as u64) * intvl_cycles)
-    };
-    if !due {
-        return;
-    }
-    if probes >= cnt {
-        // Exhausted — drop the connection with `tcp_write_err`'s errno
-        // (Linux `tcp_keepalive_timer`).
-        let err = {
-            let t = arc.lock();
-            super::mib::count(&t, super::mib::Mib::AbortOnTimeout, 1);
-            write_err(&t)
-        };
-        abort_tcb(arc, err, DropCause::KeepaliveDead);
-        return;
-    }
-    // Send empty segment with seq = snd_una - 1 (RFC 9293 §3.8.4).
-    let iface = match iface_for_tcb(&arc.lock()) {
-        Some(i) => i,
-        None => return,
-    };
-    let (seq, window, opt_bytes, ack) = {
-        let mut t = arc.lock();
-        t.keepalive_probes_sent = t.keepalive_probes_sent.saturating_add(1);
-        super::mib::count(&t, super::mib::Mib::KeepAlive, 1);
-        t.tcp_timer_reduce();
-        let blocks = t.sack_book.take_blocks();
-        let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
-        let window = window::select(&mut t);
-        (t.snd_una.wrapping_sub(1), window, opts, t.rcv_nxt)
-    };
-    let frame = build_tcb_frame(
-        &iface,
-        &arc.lock(),
-        iface.mac,
-        seq,
-        ack,
-        FLAG_ACK,
-        window,
-        opt_bytes,
-        &[],
-        iface.offloads.tx_checksum,
-        0,
-    );
-    emit_tcb_frame(arc, &iface, frame, offload_meta(&iface, None, false));
 }
 
 // ── Sender pipeline ─────────────────────────────────────────────────
@@ -7621,6 +7539,10 @@ struct InheritedTimers {
     rto_min_ns: u64,
     rto_max_ns: u64,
     user_timeout_ns: u64,
+    keepalive_enabled: bool,
+    keepalive_idle_ns: u64,
+    keepalive_intvl_ns: u64,
+    keepalive_cnt: u8,
 }
 
 impl InheritedTimers {
@@ -7630,6 +7552,10 @@ impl InheritedTimers {
             rto_min_ns: listener.rtt.rto_min_ns,
             rto_max_ns: listener.rtt.rto_max_ns,
             user_timeout_ns: listener.user_timeout_ns,
+            keepalive_enabled: listener.keepalive_enabled,
+            keepalive_idle_ns: listener.keepalive_idle_ns,
+            keepalive_intvl_ns: listener.keepalive_intvl_ns,
+            keepalive_cnt: listener.keepalive_cnt,
         }
     }
 
@@ -7638,6 +7564,10 @@ impl InheritedTimers {
         child.rtt.rto_min_ns = self.rto_min_ns;
         child.rtt.rto_max_ns = self.rto_max_ns;
         child.user_timeout_ns = self.user_timeout_ns;
+        child.keepalive_enabled = self.keepalive_enabled;
+        child.keepalive_idle_ns = self.keepalive_idle_ns;
+        child.keepalive_intvl_ns = self.keepalive_intvl_ns;
+        child.keepalive_cnt = self.keepalive_cnt;
     }
 }
 
@@ -8654,6 +8584,7 @@ fn handle_in_syn_sent(
         // An RTT sample from the SYN's queue entry.
         recovery::syn_acked(&mut t, parsed.timestamps.map(|(_, tsecr)| tsecr));
         t.last_progress_cycles = narf_scheduler::narf_time::now_cycles();
+        keepalive::connected(&mut t);
         t.tcp_timer_reduce();
     }
     // Final ACK of the handshake.
@@ -8736,6 +8667,7 @@ fn handle_in_syn_received(
         t.tcp_timer_reduce();
         recovery::syn_acked(&mut t, parsed.timestamps.map(|(_, tsecr)| tsecr));
         t.last_progress_cycles = narf_scheduler::narf_time::now_cycles();
+        keepalive::connected(&mut t);
         t.tcp_timer_reduce();
     }
     note_urgent(arc, hdr, payload);
@@ -8911,6 +8843,7 @@ pub(super) fn over_for_socket(t: &mut Tcb) {
     super::mem::settle(t);
     t.mem_wait_deadline_cycles = 0;
     t.delayed_ack_deadline_cycles = 0;
+    t.keepalive_deadline_cycles = 0;
     t.orphan_mark = None;
     t.egress = None;
     t.tx_bind = None;
@@ -9088,7 +9021,6 @@ fn handle_ack(
     // advanced SND.UNA killed every idle connection after `keepcnt` probes
     // however promptly the peer answered them.
     if ack_in_range {
-        t.keepalive_probes_sent = 0;
         t.loss.probes_out = 0;
         t.last_progress_cycles = narf_scheduler::narf_time::now_cycles();
         t.tcp_timer_reduce();
@@ -9173,7 +9105,6 @@ fn handle_ack(
             recovery::clean_rtx_queue(&mut t, now, prior_fack, &mut flags, &mut delivered);
         t.flightsize = t.flightsize.saturating_sub(released);
         t.rto_count = 0;
-        t.keepalive_probes_sent = 0;
         t.last_progress_cycles = now;
         t.tcp_timer_reduce();
     }
@@ -9497,6 +9428,7 @@ fn enqueue_recv(
         // window of in-sequence data takes at least a round trip to arrive.
         let wnd = t.rcv_wnd;
         t.rcv_space.measure_window(new_rcv, wnd, mstamp_us());
+        t.last_data_cycles = narf_scheduler::narf_time::now_cycles();
         if len >= 128 {
             window::grow(&mut t, len);
         }

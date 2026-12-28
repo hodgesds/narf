@@ -1152,25 +1152,16 @@ fn smoke_keepalive_after_two_hour_idle() -> TestResult {
             Err(e) => return TestResult::Fail(e),
         };
 
-    // Enable keepalive and set idle timeout to a manageable value.
-    // tick_keepalive computes `elapsed = now_cycles().wrapping_sub(last_prog)`
-    // and fires when elapsed >= ns_to_cycles(keepalive_idle_ns). now_cycles()
-    // is small this soon after boot, so back-dating last_progress via
-    // wrapping subtraction is the only way to guarantee elapsed crosses the
-    // 2-hour threshold without changing the production threshold itself.
-    let now_cyc = narf_scheduler::narf_time::now_cycles();
-    let two_hour_cycles = narf_scheduler::narf_time::ns_to_cycles(KEEPALIVE_IDLE_NS);
+    // Two hours and a second without a word from the peer.
     __with_tcb_mut(child_id, |t| {
         t.keepalive_enabled = true;
         t.keepalive_idle_ns = KEEPALIVE_IDLE_NS; // 2 hours
         t.keepalive_intvl_ns = 75_000_000_000; // 75s
         t.keepalive_cnt = 9;
-        t.keepalive_probes_sent = 0;
-        // Pin last_progress two hours + 1 cycle behind now (wrapping).
-        t.last_progress_cycles = now_cyc.wrapping_sub(two_hour_cycles.saturating_add(1));
+        crate::tcp::keepalive::__quiet_for(t, KEEPALIVE_IDLE_NS + 1_000_000_000);
     });
 
-    // tick_keepalive inside tick_retransmit should fire a probe.
+    // tick_retransmit should send a probe.
     let _ = timer_drain_captured();
     {
         let arc = lookup_tcb(child_id).unwrap();
@@ -1190,10 +1181,8 @@ fn smoke_keepalive_after_two_hour_idle() -> TestResult {
         return TestResult::Fail("keepalive probe seq != snd_una - 1");
     }
 
-    // keepalive_probes_sent must have incremented.
-    let probes_sent = __with_tcb(child_id, |t| t.keepalive_probes_sent).unwrap_or(0);
-    if probes_sent == 0 {
-        return TestResult::Fail("keepalive_probes_sent not incremented");
+    if __with_tcb(child_id, |t| t.loss.probes_out) != Some(1) {
+        return TestResult::Fail("the keepalive probe was not counted");
     }
 
     let _ = close(child_id);
@@ -1214,16 +1203,13 @@ fn smoke_keepalive_close_wait() -> TestResult {
             Ok(t) => t,
             Err(e) => return TestResult::Fail(e),
         };
-    let now_cyc = narf_scheduler::narf_time::now_cycles();
-    let idle_cycles = narf_scheduler::narf_time::ns_to_cycles(KEEPALIVE_IDLE_NS);
     __with_tcb_mut(child_id, |t| {
         t.state = TcpState::CloseWait;
         t.keepalive_enabled = true;
         t.keepalive_idle_ns = KEEPALIVE_IDLE_NS;
         t.keepalive_intvl_ns = 75_000_000_000;
         t.keepalive_cnt = 9;
-        t.keepalive_probes_sent = 0;
-        t.last_progress_cycles = now_cyc.wrapping_sub(idle_cycles.saturating_add(1));
+        crate::tcp::keepalive::__quiet_for(t, KEEPALIVE_IDLE_NS + 1_000_000_000);
     });
     let _ = timer_drain_captured();
     if let Some(arc) = lookup_tcb(child_id) {
@@ -1232,8 +1218,8 @@ fn smoke_keepalive_close_wait() -> TestResult {
     if timer_drain_captured().is_empty() {
         return TestResult::Fail("no keepalive probe in CLOSE-WAIT");
     }
-    if __with_tcb(child_id, |t| t.keepalive_probes_sent).unwrap_or(0) == 0 {
-        return TestResult::Fail("keepalive_probes_sent not incremented in CLOSE-WAIT");
+    if __with_tcb(child_id, |t| t.loss.probes_out) != Some(1) {
+        return TestResult::Fail("the keepalive probe in CLOSE-WAIT was not counted");
     }
     let _ = close(child_id);
     let _ = close(listen_id);

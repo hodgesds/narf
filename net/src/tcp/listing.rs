@@ -99,8 +99,8 @@ impl<A> TcbSnapshot<A> {
             (1, t.retx_deadline_cycles)
         } else if t.persist_deadline_cycles != 0 {
             (4, t.persist_deadline_cycles)
-        } else if let Some(deadline) = t.keepalive_deadline_cycles() {
-            (2, deadline)
+        } else if t.keepalive_deadline_cycles != 0 {
+            (2, t.keepalive_deadline_cycles)
         } else if t.fin_wait2_deadline_cycles != 0 {
             (2, t.fin_wait2_deadline_cycles)
         } else {
@@ -129,11 +129,7 @@ impl<A> TcbSnapshot<A> {
             retrnsmt: t.rto_count,
             timer_active,
             timer_expires_ns: until(deadline),
-            probes_out: match timer_active {
-                4 => t.loss.probes_out,
-                2 => u32::from(t.keepalive_probes_sent),
-                _ => 0,
-            },
+            probes_out: t.loss.probes_out,
             rto: user_hz(t.rtt.current_rto()),
             ack_timeout: match t.delayed_ack_deadline_cycles {
                 0 => 0,
