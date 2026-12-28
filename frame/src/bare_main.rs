@@ -4731,12 +4731,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             });
 
             // PCIe port services (#3828): register the `pcieport`
-            // class match (AER + native hot-plug MSI wiring for
+            // class match (AER + native hot-plug wiring for
             // root/downstream ports) and install the hot-plug
             // default dispatcher its ISR feeds, ahead of
             // pci-probe-all below. Exact-match bridge drivers
             // still win by specificity.
             narf_init::register(narf_init::Stage::Device, "pcieport", || {
+                narf_power::pci_intx::serve_ports();
                 narf_bus::pcie_port::register_pci_driver();
                 let _ = narf_bus::hotplug::install_default_dispatcher();
                 narf_init::InitResult::Ok

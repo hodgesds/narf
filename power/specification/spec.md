@@ -2757,6 +2757,7 @@ impl Intx {
         name: &'static str, cookie: u64, handler: SyncHandler) -> Option<Intx>;
     pub fn vector(&self) -> u8;
 }   // Drop is free_irq
+pub fn serve_ports();  // INTx for PCIe ports that cannot send messages
 ```
 
 `Intx::request` resolves the function's pin (x86_64: `_PRT` through
