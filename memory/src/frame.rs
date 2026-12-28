@@ -4122,6 +4122,7 @@ const SLAB_DIRECT_RECLAIM_PAGES: usize = 512;
 /// are refused (and the reclaimer woken) once they would breach the `min`
 /// watermark reserve; `Kernel` allocations may consume it.
 fn alloc_frame_on_inner_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame, FrameAllocError> {
+    crate::leaf_lock::assert_none_held("frame allocation");
     let flags = crate::context::alloc_flags();
     if crate::reclaim::zone_reclaim_mode() != 0 && !ctx.may_use_reserve() {
         crate::reclaim::node_reclaim(node, default_zone());
@@ -4234,8 +4235,9 @@ pub fn alloc_pages_on(node: usize, order: u8) -> Result<PhysFrame, FrameAllocErr
 }
 
 /// GFP_ATOMIC page allocation: try-lock the preferred node's zone
-/// (then fallback nodes), draw the atomic reserve headroom, never
-/// reclaim/compact/drain/spin. `None` on contention or exhaustion.
+/// (then fallback nodes) for a moment, draw the atomic reserve
+/// headroom, never reclaim/compact/drain or wait without a bound.
+/// `None` on lasting contention or exhaustion.
 /// This is the DMA-reachable atomic building block; coherent-pool
 /// refills that must not block should preallocate in sleepable
 /// context and draw this only as a bounded fallback.
@@ -4246,6 +4248,7 @@ pub fn try_alloc_pages_atomic(order: u8) -> Option<PhysFrame> {
 /// [`try_alloc_pages_atomic`] from an explicit zone (e.g. Dma32 for a
 /// masked DMA request).
 pub fn try_alloc_pages_atomic_zoned(zone: buddy::Zone, order: u8) -> Option<PhysFrame> {
+    crate::leaf_lock::assert_none_held("frame allocation");
     if order > MAX_ORDER || !ALLOC.initialised.load(Ordering::Acquire) {
         return None;
     }
@@ -4262,7 +4265,7 @@ pub fn try_alloc_pages_atomic_zoned(zone: buddy::Zone, order: u8) -> Option<Phys
         1
     };
     for &node in &nodes[..n] {
-        let Some(mut buddy_zone) = try_lock_zone(node, zone) else {
+        let Some(mut buddy_zone) = crate::context::try_briefly(|| try_lock_zone(node, zone)) else {
             continue;
         };
         let hit = if ceil == u64::MAX {
@@ -4353,6 +4356,7 @@ pub fn alloc_pages_on_ctx_zoned(
     order: u8,
     ctx: AllocContext,
 ) -> Result<PhysFrame, FrameAllocError> {
+    crate::leaf_lock::assert_none_held("frame allocation");
     if order > MAX_ORDER {
         return Err(FrameAllocError::Exhausted);
     }
@@ -4907,6 +4911,7 @@ pub fn free_pages_ctx(frame: PhysFrame, order: u8, ctx: AllocContext) {
 /// charged to a memory cgroup (their record is empty, so nothing is
 /// uncharged).
 fn free_block(frame: PhysFrame, order: u8, mt: buddy::MigrateType) {
+    crate::leaf_lock::assert_none_held("frame free");
     let phys = frame.start_address().raw();
     if phys >= LOW_RESERVED_BYTES {
         // Return whatever memory-cgroup charge the block's allocation
@@ -5262,6 +5267,7 @@ pub(crate) unsafe fn free_unique_phys_batch(phys_list: &[PhysAddr]) -> usize {
 /// (default for everything outside the COW path) are returned
 /// immediately as before.
 fn buddy_free_frame(f: PhysFrame) {
+    crate::leaf_lock::assert_none_held("frame free");
     // Refuse low-mem phys before any state mutation. Frames below
     // `LOW_RESERVED_BYTES` are never legitimately donated to the
     // buddy (see `donate_range`), so any caller handing one to
@@ -7311,6 +7317,21 @@ pub mod cow {
             *s.map.lock() = None;
         }
     }
+
+    /// Both grow under their own shard's lock, and freeing a block may ask
+    /// `SPILL_MEMCG` for its charge.
+    fn smoke_cow_shards_can_grow_under_their_lock() -> narf_kernel_test::TestResult {
+        #[cfg(feature = "cgroup")]
+        match crate::tcb_arena::grows_under(|| SPILL_MEMCG[0].lock()) {
+            narf_kernel_test::TestResult::Pass => {}
+            other => return other,
+        }
+        crate::tcb_arena::grows_under(|| REFCOUNTS[0].map.lock())
+    }
+    narf_kernel_test::kernel_test_in!(
+        "memory/tcb_arena",
+        smoke_cow_shards_can_grow_under_their_lock
+    );
 
     // Always compiled so this exercises the same table implementation used by
     // the in-kernel test image rather than a hosted-only substitute.
@@ -10788,3 +10809,19 @@ where
         None => Err(FrameAllocError::Uninitialised),
     }
 }
+
+fn smoke_hotplug_ranges_can_grow_under_their_lock() -> narf_kernel_test::TestResult {
+    crate::tcb_arena::grows_under(|| HOTPLUG_RANGES.lock())
+}
+narf_kernel_test::kernel_test_in!(
+    "memory/tcb_arena",
+    smoke_hotplug_ranges_can_grow_under_their_lock
+);
+
+fn smoke_boot_ranges_can_grow_under_their_lock() -> narf_kernel_test::TestResult {
+    crate::tcb_arena::grows_under(|| (BOOT_MEMORY_RANGES.lock(), BOOT_KNOWN_RAM.lock()))
+}
+narf_kernel_test::kernel_test_in!(
+    "memory/tcb_arena",
+    smoke_boot_ranges_can_grow_under_their_lock
+);

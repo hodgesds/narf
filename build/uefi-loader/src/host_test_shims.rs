@@ -69,3 +69,12 @@ extern "Rust" fn narf_arch_cpu_id() -> usize {
 extern "Rust" fn narf_arch_current_domain() -> u8 {
     0
 }
+
+/// Shared-allocation windows. Host tests have one heap, so there is nothing to
+/// open or close.
+#[no_mangle]
+extern "Rust" fn narf_arch_shared_alloc_enter() {}
+
+/// See [`narf_arch_shared_alloc_enter`].
+#[no_mangle]
+extern "Rust" fn narf_arch_shared_alloc_exit() {}

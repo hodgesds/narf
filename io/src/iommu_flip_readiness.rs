@@ -5,10 +5,12 @@
 //! IOMMU default-flip readiness ledger (#4014/#4015/#4016).
 //!
 //! Linux defaults to translated DMA domains; passthrough is
-//! the opt-in. NARF still defaults to Identity unless
-//! `iommu.passthrough=0`, and flipping that default is
-//! Daniel's #1286 scope/perf call — this module does not flip
-//! it. What it does is make the flip decision auditable: every
+//! the opt-in. NARF adopted that polarity in #5403
+//! (translated by default, outcome stated in
+//! `per_domain_opt_in()`; DMA entry has since become fail-closed,
+//! `Blocked`); this ledger predates the flip, is
+//! not wired into the boot path, and records the prerequisites
+//! as they stood. It made the flip decision auditable: every
 //! prerequisite the three remainder issues name is one input,
 //! and the verdict is the exact set of unmet prerequisites,
 //! so "are we ready?" is a value the boot log and the PR

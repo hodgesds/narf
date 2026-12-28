@@ -2569,3 +2569,11 @@ mod tests {
         }
     }
 }
+
+fn smoke_bpf_packs_can_grow_under_their_lock() -> TestResult {
+    crate::tcb_arena::grows_under(|| PACKS.lock())
+}
+kernel_test_in!(
+    "memory/tcb_arena",
+    smoke_bpf_packs_can_grow_under_their_lock
+);

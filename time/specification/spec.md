@@ -320,6 +320,7 @@ executor.
 | `mod_timer` / `timer_reduce` / `add_timer_on` / `timer_delete` / `try_to_del_timer_sync` / `timer_delete_sync` / `timer_shutdown(_sync)` / `timer_pending` | `mod_timer` / `timer_reduce` / `add_timer_on` / `del_timer` / `try_to_del_timer_sync` / `del_timer_sync` / `timer_shutdown(_sync)` / `is_pending`; `mod_timer_checked` also tells "armed now" from "refused, shut down" for owners that hold a reference per pending timer (`sk_reset_timer`); an unpinned re-arm moves to the calling CPU unless the callback runs; `forward_timer_base` before indexing |
 | `__run_timers`, `collect_expired_timers`, `__next_timer_interrupt` | same, from `run_timer_softirq` in the executor round (`TIMER_SOFTIRQ`, raised by `timer_tick` from the timer interrupt when a base is due or, as `run_local_timers` does for `BASE_DEF`, when `tmigr_requires_handle_remote`). Collected timers stay linked (on the base's expiry list) and pending until their callback is about to run, so a delete racing the expiry unlinks them like any queued timer |
 | `base->running_timer`, callback may free its timer | the base records the running timer by address; `del_timer_sync` waits on it; the wheel never touches a timer after calling its callback, which gets a `TimerRef` (pointer), so it may free the timer |
+| `timer_setup` in a driver's object, `container_of`, `timer_shutdown_sync` at its removal | `device_timer::DeviceTimer<T>`: calls a method of the object it belongs to with a reference to it, or not at all once the object is being dropped. It goes with the object, also when the callback drops the last reference: that drop does not wait for the callback. The timer is a shared allocation |
 | `get_next_timer_interrupt` / `tick_nohz_next_event` | `next_timer_event_ns_local()`, folded into the CPU's next clockevent event (`hrtimer::next_event_cycles_local`, `hrtimer_interrupt`, `retrigger_next_event`); DEF timers count only while the CPU is active; one tick out while `TIMER_SOFTIRQ` is raised (`local_timer_softirq_pending`) |
 | `local_softirq_pending()` (timer softirqs) | `narf_time::softirq_pending_local()` / `softirq_pending_on(cpu)`: `TIMER_SOFTIRQ` or `HRTIMER_SOFTIRQ` raised and not yet run, or a due remote expiry (`tmigr_requires_handle_remote`). Linux runs these at `irq_exit`; here the executor round does, so the scheduler asks this before letting a running task keep the CPU at a tick and before its idle commit halts (`tick_nohz_stop_tick` never stops the tick with one pending). A raised event is not the next event, so this is the only place it shows |
 | `trigger_dyntick_cpu` | a new first non-deferrable timer on another CPU's base kicks it (`hrtimer::kick_cpu_next_event`) |
@@ -567,6 +568,11 @@ on this path (that is §3.5's smear), and PPS.
   must not allocate, free, block or cancel their own timer. Sleeper expiry
   wakes by reference only, so no `Arc` is released in IRQ context: the
   `Waker` is dropped by the sleeper's owner, in task context.
+- A queued timer is a link that every domain follows (arm, cancel and expiry
+  walk the CPU's queue under its base lock), so the timer inside a sleep or a
+  timeout is a shared (FRAME-keyed) allocation, never one from the keyed slab
+  window of the domain whose task sleeps. An owner that embeds a timer in an
+  object of its own allocates that object the same way.
 - Each CPU's timer interrupt expires only its own base and its clockevent
   carries only its own next event: a CPU that is stuck (interrupts masked,
   or never returning to its executor) delays only timers queued on it. No

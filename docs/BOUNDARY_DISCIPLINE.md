@@ -6,6 +6,18 @@ slab grant, copy types, enumerated crossings, contained
 faults); PCID/MTE refuse explicitly. Full-driver dispatch does
 not run closed — controller/queue state is `Forbidden` and
 crosses only through the enumerated set. Refs #4011, #4165.
+Slice 5 (rollout) is partial beyond the pilot: net, wireless
+watchdog, LED and CAN timer work are domain-scoped, as are block
+kblockd works, audio/input service tasks (including the
+Berlin/SMBus stackful pumps), the hwrng feeder, GPU IRQ bottom
+halves / fence routers / idle+TDR/power tasks, declared hard-IRQ
+handlers and the per-instance driver-ioctl seam
+(`BUILTIN_DOMAIN_SCOPING.md`); ACPI AML evaluation and the
+thermal monitor (unscoped by design — no assigned key, escaping
+allocations), GPU client/presenter tasks, shutdown-reaching
+thermal tasks and the remaining stackful input pumps are not.
+Slice 6 (spec rewrite) has not happened; the README claim is
+unchanged at Daniel's direction.
 
 ## Slice 0: crossing census
 
@@ -19,9 +31,12 @@ target model the per-item cost is therefore ring access inside a
 grant window, **not** a key switch per descriptor — provided (a)
 ring pages are granted to the owning domain, and (b) the frame
 side copies descriptors in/out instead of dereferencing domain
-heap pointers. Ring pages are granted to the owning domain on the pilot
-path; labelling of the remaining DMA allocations is tracked
-in `BUILTIN_DOMAIN_SCOPING.md`.
+heap pointers. DMA labels name the owning subsystem (NVMe
+DRIVER_1, GPU DRIVER_2, audio/bluetooth/input DRIVER_3, CCP
+DRIVER_4); ring pages are granted to the owning domain on the
+pilot path, labelling of the remaining DMA allocations is
+tracked in `BUILTIN_DOMAIN_SCOPING.md`, and some built-in
+dispatch is still unscoped (same census).
 
 | Interface | Crossing | Per unit of work | Discipline | Switch/item? |
 |---|---|---|---|---|
@@ -46,12 +61,18 @@ in `BUILTIN_DOMAIN_SCOPING.md`.
 The census is also code: `narf_lib::boundary::CHATTY_CROSSINGS`,
 with a host test that only the KABI/GPU rows may switch per
 item. Allocation-site census note: frame-side allocation of
-driver-owned objects is the dangerous case; today built-in drivers
-allocate from the shared FRAME heap in FRAME context, which is
-exactly what slice 2 (per-domain slab) must replace before any
-domain can close FRAME. Cross-domain free has no routing today
-because there is one heap; it becomes a slice-2 requirement, not
-a slice-3 one.
+driver-owned objects is the dangerous case. Slice 2 has since
+landed (per-domain slab, on by default): an allocation inside a
+scoped domain with its own slab is served from that domain's
+pages, cross-domain frees route by owner through a deferred
+ring, and past a driver domain's quota the global allocator
+quarantines the allocation in the domain's module-heap window
+(charged over the limit, counted in `quarantine_fallbacks`) —
+there is no shared-heap fallback. The pages are keyed/tagged in
+the slab window where a backend is live, but unscoped built-in
+dispatch still allocates in FRAME context and the gate's
+per-domain-slab prerequisite bit is still not flipped — so this
+still does not let any domain close FRAME.
 
 ## Slice 3: boundary discipline types
 
@@ -150,3 +171,25 @@ frame-context, one bounded unit at a time.
 Gate: `FrameCloseGate { enabled, prerequisites }`; the pilot
 record is `FrameClosePrerequisites::ALL`. A flag alone, a
 record alone, or an unverified trap table never closes FRAME.
+
+## Calls owed
+
+Uniform per-domain pages vs MTE object tagging (lean uniform,
+and slice 2 shipped uniform pages); memory-footprint budget
+after slice-0 numbers; spec narrowing interim vs slice 6 (the
+README claim stays as-is at Daniel's direction until then).
+The no-MTE aarch64 call (lean refuse) is settled the other way,
+with x86_64 without PKS: modules load and get unprotected
+memory of their own there, because refusing it isolated nothing
+(`modules/DESIGN.md` §2). KABI crossing design (gate-page
+trampolines vs shared ABI window vs message passing) is on the
+critical path for slice 4 for modules (the in-Rust widening
+guard is landed; gate-page vs ABI-window is still the call for
+anything it cannot cover); for built-ins the blockers are the
+remaining TCB tagging (GS block, page/capability tables,
+registries), PKS-hardware verification of the closed trap path,
+per-domain dispatch actually running on domain stacks, and
+built-in fault containment. Slice-5 rollout has proceeded
+without waiting for closure (`BUILTIN_DOMAIN_SCOPING.md` is the
+census; AML/thermal, GPU client/presenter and the remaining
+stackful input pumps are the named unscoped remainder).

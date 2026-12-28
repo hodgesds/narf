@@ -998,7 +998,8 @@ pub fn per_domain_requested_in(cmdline: &str) -> bool {
     requested
 }
 
-/// Outcome of the `iommu.passthrough=0` opt-in, for boot diagnostics.
+/// Outcome of the translated-by-default request (passthrough is
+/// the opt-in), for boot diagnostics. Name kept from the opt-in era.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PerDomainOptIn {
     /// [`init`] has not run.
@@ -1032,7 +1033,7 @@ static OPT_IN: IrqSafeSpinLock<PerDomainOptIn> = IrqSafeSpinLock::new(PerDomainO
 /// Set once any DMA address is handed out before per-domain mode.
 static IDENTITY_DMA_ISSUED: AtomicBool = AtomicBool::new(false);
 
-/// What the per-domain opt-in did.
+/// What the per-domain request did.
 pub fn per_domain_opt_in() -> PerDomainOptIn {
     *OPT_IN.lock()
 }

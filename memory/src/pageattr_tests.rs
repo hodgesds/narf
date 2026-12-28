@@ -442,3 +442,40 @@ fn smoke_pageattr_protection_key_tagging() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory/pageattr", smoke_pageattr_protection_key_tagging);
+
+/// The TCB arena takes and keys a new chunk, which must not allocate from the
+/// arena, and each block's page then carries the recorded key.
+/// Regression: the first arena allocation of a boot with frame confinement
+/// waited for the lock its own CPU held.
+#[cfg(target_arch = "x86_64")]
+fn smoke_arena_carve_keys_without_the_arena() -> TestResult {
+    use narf_lib::tcb_arena::{tcb_arena_installed, TcbVec};
+
+    if !tcb_arena_installed() {
+        return TestResult::Skip("no TCB arena");
+    }
+    const BLOCKS: usize = 40;
+    if !crate::tcb_arena::take_new_pages() {
+        return TestResult::Fail("no new chunk was carved");
+    }
+    let mut blocks: [TcbVec<u8>; BLOCKS] = [const { TcbVec::new() }; BLOCKS];
+    for block in &mut blocks {
+        block.reserve(4096);
+    }
+    let after = crate::tcb_arena::stats();
+    for block in &blocks {
+        if !block.is_arena_backed() {
+            return TestResult::Fail("a block fell back to the global heap");
+        }
+        let page = crate::PhysAddr::from_kernel_ptr(block.as_ptr());
+        if after.keying
+            && crate::pageattr::protection_key_of_page(page)
+                != Some(narf_lib::id::DomainId::FRAME_TCB.raw())
+        {
+            return TestResult::Fail("an arena page has no recorded key");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("memory/pageattr", smoke_arena_carve_keys_without_the_arena);

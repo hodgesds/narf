@@ -203,6 +203,8 @@ impl ResizeGuard {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
+            // The holder allocates and may flush this CPU's TLB.
+            narf_lib::sync::service_masked_spin();
             core::hint::spin_loop();
         }
         Self
