@@ -2760,6 +2760,7 @@ impl FileOps for PtyMaster {
     /// - `TIOCGPGRP`    — read fg_pgrp into *(i32*)arg
     /// - `TIOCGPTPEER`  — NOT handled here; the syscall layer special-cases
     ///   it to allocate a fresh fd in the caller's table.
+    ///
     /// Explicit FRAME declaration: pty/tty state is shared FRAME core (line discipline, sessions, IRQ). Retained
     /// allocations are shared-heap and FRAME-reachable from
     /// every scope; see `ioctl_domain` module docs.
@@ -3351,6 +3352,7 @@ impl FileOps for PtySlave {
     /// - `TIOCGPGRP`  — read the per-tty fg_pgrp
     /// - `TIOCSCTTY`  — install this PTY as the caller's controlling tty
     ///   via the userspace registry (see `set_controlling_tty_hook`).
+    ///
     /// Explicit FRAME declaration: pty/tty state is shared FRAME core (line discipline, sessions, IRQ). Retained
     /// allocations are shared-heap and FRAME-reachable from
     /// every scope; see `ioctl_domain` module docs.
