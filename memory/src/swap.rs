@@ -2544,6 +2544,11 @@ pub(crate) fn swap_in_batch_owned(
         return Err(error);
     }
 
+    // While nobody else has them: the leaves below come without an accessed bit.
+    phys[1..]
+        .iter()
+        .copied()
+        .for_each(crate::active::mark_read_ahead);
     let commits: Vec<SwapInCommit> = requests
         .iter()
         .zip(expected.iter())

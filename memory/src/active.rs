@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::frame::{cow, MAX_NUMA_NODES};
 use crate::vmstat::{
     count_event, count_node_event, mod_node_of, node_pages, split_frame_word, NodeItem, PageKind,
-    VmEvent, ACTIVE, REFERENCED,
+    VmEvent, ACTIVE, READAHEAD, REFERENCED,
 };
 use crate::PhysAddr;
 
@@ -131,6 +131,14 @@ pub fn passes_over(phys: PhysAddr, pages: usize) -> bool {
 /// given: whether reclaim may take it.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn may_go(phys: PhysAddr, accessed: bool) -> bool {
+    if accessed && cow::frame_memcg_word(phys) & READAHEAD != 0 {
+        // A page that was read ahead is mapped at once, so its accessed bit tells of the
+        // first use and not a fault (`swap_update_readahead`).
+        let hit = |word: u32| (word & READAHEAD != 0).then_some(word & !READAHEAD);
+        if cow::change_frame_word(phys, hit).is_some() {
+            count_event(VmEvent::SwapRaHit, 1);
+        }
+    }
     if passes_over(phys, 1) {
         return false;
     }
@@ -140,6 +148,13 @@ pub(crate) fn may_go(phys: PhysAddr, accessed: bool) -> bool {
         cow::change_frame_word(phys, |word| Some(word & !REFERENCED));
     }
     !accessed
+}
+
+/// The page at `phys` came back from swap because the one before it was needed
+/// (`folio_set_readahead`).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn mark_read_ahead(phys: PhysAddr) {
+    cow::change_frame_word(phys, |word| (word != 0).then_some(word | READAHEAD));
 }
 
 #[cfg(feature = "kernel-test")]
@@ -211,4 +226,34 @@ mod tests {
         result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
     }
     kernel_test_in!("memory/active", smoke_page_used_twice_is_active);
+
+    /// A page that was read ahead counts as a hit when it is first seen used, and once.
+    fn smoke_swap_read_ahead_hit_counts_once() -> TestResult {
+        let Ok(frame) = alloc_user_frame() else {
+            return TestResult::Skip("no memory");
+        };
+        let phys = frame.start_address();
+        let kind = crate::vmstat::kind_of(phys);
+        let hits = || events(VmEvent::SwapRaHit);
+        let before = hits();
+        may_go(phys, true);
+        let own = hits() - before;
+        mark_read_ahead(phys);
+        may_go(phys, false);
+        let unused = hits() - before;
+        may_go(phys, true);
+        let used = hits() - before;
+        may_go(phys, true);
+        let again = hits() - before;
+        let same = crate::vmstat::kind_of(phys) == kind;
+        free_frame(frame);
+        if (own, unused) != (0, 0) {
+            return TestResult::Fail("a page that nobody read ahead or used is a hit");
+        }
+        if (used, again) != (1, 1) || !same {
+            return TestResult::Fail("a page that was read ahead and used is not one hit");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/active", smoke_swap_read_ahead_hit_counts_once);
 }

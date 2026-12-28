@@ -14501,6 +14501,7 @@ impl AddressSpace {
             tally.scanned(frame.start_address(), 1);
             tally.stolen(frame.start_address(), 1);
         }
+        crate::vmstat::count_event(crate::vmstat::VmEvent::Pglazyfreed, freed.len() as u64);
         crate::frame::free_frame_batch(&freed);
         freed.len()
     }
@@ -16036,6 +16037,8 @@ impl AddressSpace {
             // A pinned page is this mapping's alone. A copy would part the
             // process from what the device writes.
             if crate::frame::cow::sharers(old_phys) <= 1 {
+                // `wp_page_reuse`.
+                crate::vmstat::count_event(crate::vmstat::VmEvent::Pgreuse, 1);
                 return Ok(());
             }
             // Reclaim swaps the page out for all its owners (`swap_shared`). The
@@ -16149,6 +16152,9 @@ impl AddressSpace {
         };
 
         if published {
+            if crate::frame::cow::frame_memcg_word(old_phys) & crate::vmstat::KSM != 0 {
+                crate::vmstat::count_event(crate::vmstat::VmEvent::CowKsm, 1);
+            }
             // Release both the region's old ownership and the temporary pin.
             // Only the final decrement can actually return the source frame.
             crate::frame::free_frame(crate::frame::PhysFrame::new(old_phys));

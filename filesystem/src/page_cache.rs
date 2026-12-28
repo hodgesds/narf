@@ -758,6 +758,17 @@ impl Slot {
         }
     }
 
+    /// A pass of reclaim, which `tally` counts for, looks at the folio.
+    fn met_by(&self, tally: &mut ReclaimTally) {
+        if let SlotState::Resident { folio, dirty, .. } = &self.state {
+            let (phys, pages) = (folio.frame.start_address(), folio.page_count());
+            tally.scanned(phys, pages);
+            if *dirty {
+                tally.dirty(phys, pages);
+            }
+        }
+    }
+
     /// The folio, unless it is still being filled.
     fn folio(&self) -> Option<&CacheFolio> {
         match &self.state {
@@ -1885,8 +1896,8 @@ impl PageCache {
             };
             let slot = inner.folios.get_mut(&k);
             let slot = slot.filter(|slot| slot.queued == queued);
-            if let Some(folio) = slot.as_deref().and_then(Slot::folio) {
-                tally.scanned(folio.frame.start_address(), folio.page_count());
+            if let Some(slot) = slot.as_deref() {
+                slot.met_by(tally);
             }
             match slot {
                 // Stale queue entry (removed, or replaced by a later folio or
@@ -2783,7 +2794,7 @@ impl PageCache {
                     let within = within(folio);
                     dirty |= within && (*to_write || *writeback);
                     if within {
-                        tally.scanned(folio.frame.start_address(), folio.page_count());
+                        slot.met_by(tally);
                     }
                     let takes = within && Self::evictable(slot, nr - freed);
                     if takes && (priority == 0 || !Self::stays(slot)) {

@@ -2498,6 +2498,7 @@ pub unsafe fn lazyfree_mark_4kb_local_range(
 
     let _pt_guard = pt_lock_for(pml4_phys).lock();
     let mut marked = 0;
+    let mut given_up = 0;
     let per_page_invalidate = pages <= TLB_SINGLE_PAGE_FLUSH_CEILING;
     // SAFETY: root is identity-reachable per the caller's contract and the
     // per-root mutation lock remains held for the complete walk.
@@ -2543,6 +2544,7 @@ pub unsafe fn lazyfree_mark_4kb_local_range(
         );
         pt.entries[idx.pt] = PageTableEntry::new(leaf.addr(), flags);
         marked += 1;
+        given_up += u64::from(!leaf.flags().contains(PtFlags::LAZYFREE));
         if per_page_invalidate {
             // SAFETY: the just-rewritten leaf owns this page-aligned VA.
             unsafe { invlpg(virt) };
@@ -2553,6 +2555,8 @@ pub unsafe fn lazyfree_mark_4kb_local_range(
         // non-global flush retires stale-D local translations.
         unsafe { flush_user_tlb_local() };
     }
+    // `folio_mark_lazyfree`: one that was given up before counts no more.
+    crate::vmstat::count_event(crate::vmstat::VmEvent::Pglazyfree, given_up);
     Ok(marked)
 }
 

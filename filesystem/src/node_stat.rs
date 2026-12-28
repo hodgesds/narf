@@ -350,7 +350,10 @@ impl NodeUse {
             ("nr_file_pmdmapped", 0),
             ("nr_anon_transparent_hugepages", 0),
             ("nr_vmscan_write", event(VmEvent::VmscanWrite)),
-            ("nr_vmscan_immediate_reclaim", 0),
+            (
+                "nr_vmscan_immediate_reclaim",
+                event(VmEvent::VmscanImmediate),
+            ),
             ("nr_dirtied", files(NodeStat::Dirtied)),
             ("nr_written", files(NodeStat::Written)),
             ("nr_throttled_written", 0),

@@ -2516,7 +2516,11 @@ names: `allocstall_*`, `pgscan_*`, `pgsteal_*`, `zone_reclaim_*`, `slabs_scanned
 `pageoutrun`, `drop_pagecache`, `drop_slab` and `oom_kill`, and what pages went through:
 `pgpgin`, `pgpgout`, `pswpin`, `pswpout`, `nrswpin`, `nrswpout`, `swap_ra`, `pgmigrate_*`,
 `compact_stall`, `compact_fail`, `compact_success` and `balloon_*`. `vm.drop_caches` tells the
-pages of files (1) from the kernel's caches (2).
+pages of files (1) from the kernel's caches (2). Further: `nr_vmscan_immediate_reclaim`,
+dirty pages of files that reclaim met; `swap_ra_hit`, pages read ahead from swap that
+reclaim then finds used (they are mapped at once, so no fault tells); `cow_ksm` and
+`pgreuse`; `pglazyfree` and `pglazyfreed`; `compact_migrate_scanned`,
+`compact_free_scanned` and `compact_isolated`.
 
 ### 3.3.3 Probed-UART ttys (`/dev/ttyS<N>`, N >= 1)
 

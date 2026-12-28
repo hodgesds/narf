@@ -44,11 +44,11 @@ fn event_items() -> Vec<(&'static str, u64)> {
         ("pgfree", events(VmEvent::Pgfree)),
         ("pgactivate", events(VmEvent::Pgactivate)),
         ("pgdeactivate", events(VmEvent::Pgdeactivate)),
-        ("pglazyfree", 0),
+        ("pglazyfree", events(VmEvent::Pglazyfree)),
         ("pgfault", faults),
         ("pgmajfault", major_faults),
-        ("pglazyfreed", 0),
-        ("pgreuse", 0),
+        ("pglazyfreed", events(VmEvent::Pglazyfreed)),
+        ("pgreuse", events(VmEvent::Pgreuse)),
         (
             "pgscan_direct_throttle",
             events(VmEvent::PgscanDirectThrottle),
@@ -75,9 +75,12 @@ fn event_items() -> Vec<(&'static str, u64)> {
         ("thp_migration_success", 0),
         ("thp_migration_fail", 0),
         ("thp_migration_split", 0),
-        ("compact_migrate_scanned", 0),
-        ("compact_free_scanned", 0),
-        ("compact_isolated", 0),
+        (
+            "compact_migrate_scanned",
+            events(VmEvent::CompactMigrateScanned)
+        ),
+        ("compact_free_scanned", events(VmEvent::CompactFreeScanned)),
+        ("compact_isolated", events(VmEvent::CompactIsolated)),
         ("compact_stall", events(VmEvent::Compactstall)),
         ("compact_fail", events(VmEvent::Compactfail)),
         ("compact_success", events(VmEvent::Compactsuccess)),
@@ -123,11 +126,12 @@ fn event_items() -> Vec<(&'static str, u64)> {
         ("balloon_deflate", events(VmEvent::BalloonDeflate)),
         ("balloon_migrate", 0),
         ("swap_ra", events(VmEvent::SwapRa)),
-        ("swap_ra_hit", 0),
+        ("swap_ra_hit", events(VmEvent::SwapRaHit)),
         ("swpin_zero", 0),
         ("swpout_zero", 0),
+        // No page that KSM merged goes to swap.
         ("ksm_swpin_copy", 0),
-        ("cow_ksm", 0),
+        ("cow_ksm", events(VmEvent::CowKsm)),
     ]);
     #[cfg(target_arch = "x86_64")]
     items.extend([
