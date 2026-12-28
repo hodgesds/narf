@@ -145,10 +145,14 @@ pub fn invariant() -> bool {
         || COUNTERS.intersects(&narf_lib::smp::online_bitmap(), Ordering::Acquire)
 }
 
-/// Tell the scheduler what [`invariant`] says now, and have its tick call
-/// [`tick`].
+/// Tell the scheduler what [`invariant`] says now if that is something new, and have
+/// its tick call [`tick`].
 fn publish() {
+    static TOLD: AtomicBool = AtomicBool::new(false);
     let invariant = invariant();
+    if TOLD.swap(invariant, Ordering::AcqRel) == invariant {
+        return;
+    }
     if invariant {
         narf_scheduler::pelt::set_frequency_hook(tick);
     }
