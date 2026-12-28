@@ -8,6 +8,7 @@ use super::*;
 /// `include/uapi/linux/shm.h`: shmget-only flag bit, distinct from the
 /// shmat-side SHM_* values already shared by the handler module.
 const SHM_HUGETLB: u64 = 0o4000;
+const SHM_NORESERVE: u64 = 0o10000;
 
 /// `shmget(key, size, shmflg)` — create or look up a shared segment with
 /// real frame backing.
@@ -155,6 +156,23 @@ pub(crate) fn sys_shmget_compat(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    // `newseg`: the pages count in `vm_committed_as` from now on. With SHM_NORESERVE
+    // they do when the segment gets them, which is now too, so it is not asked for
+    // all of them at once: "Do not allow no accounting for OVERCOMMIT_NEVER".
+    let pages = size.div_ceil(4096);
+    let mut commit = narf_memory::commit::Committed::new();
+    if flg & SHM_NORESERVE != 0
+        && narf_memory::reclaim::overcommit_mode()
+            != narf_memory::reclaim::OvercommitMode::Never
+    {
+        commit.settle(pages);
+    } else {
+        let total_vm = crate::active_user_as().map(|space| space.total_vm());
+        if commit.charge(pages, total_vm).is_err() {
+            ctx.set_return(errno_ret(ENOMEM));
+            return;
+        }
+    }
     // SysV segments belong to the IPC namespace, not to the creating
     // process. Owner id 0 exempts this backing from the generic per-process
     // shmem exit reaper; IPC_RMID/final detach owns destruction instead.
@@ -198,6 +216,7 @@ pub(crate) fn sys_shmget_compat(ctx: &mut dyn TrapContext) {
             nattch: 0,
             locked: false,
             removed: false,
+            _commit: commit,
         },
     );
     ctx.set_return(SyscallReturn::ok(shmid));

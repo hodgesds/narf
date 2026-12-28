@@ -345,7 +345,7 @@ impl LegacyController {
         self.sleep.users.fetch_and(!WORKING, Ordering::SeqCst);
     }
 
-    fn hold(&self) {
+    fn hold_supervisor(&self) {
         self.sleep.users.fetch_or(HELD, Ordering::SeqCst);
     }
 
@@ -997,7 +997,7 @@ impl LegacyController {
     /// the controller. The bus does not suspend, except on UHCI, which has
     /// nothing less.
     fn pause(&self) -> Result<(), DevicePmError> {
-        self.hold();
+        self.hold_supervisor();
         self.sleep.paused.store(true, Ordering::SeqCst);
         if self.halted() {
             return Ok(());
@@ -1047,7 +1047,7 @@ impl LegacyController {
     /// The restored image finds a controller that the boot kernel used. The
     /// "usb-bus" hook starts it anew.
     fn restore(&self) {
-        self.hold();
+        self.hold_supervisor();
         self.regs.asleep.store(false, Ordering::SeqCst);
         if self.kind == Kind::Uhci {
             self.uhci_reset();
@@ -1289,7 +1289,7 @@ async fn disarm(controller: &Arc<LegacyController>, armed: &Armed) {
 pub(crate) async fn hold_for_image(
     controller: &Arc<LegacyController>,
 ) -> Result<(), DevicePmError> {
-    controller.hold();
+    controller.hold_supervisor();
     if controller.sleep.drained().await {
         return Ok(());
     }

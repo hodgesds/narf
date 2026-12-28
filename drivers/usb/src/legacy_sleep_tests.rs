@@ -165,7 +165,7 @@ fn smoke_legacy_sleep_holds_the_supervisor() -> TestResult {
     if !c.sleep.try_work() {
         return TestResult::Fail("no round on a controller that is awake");
     }
-    c.hold();
+    c.hold_supervisor();
     if c.sleep.users.load(Ordering::SeqCst) == HELD {
         return TestResult::Fail("quiet in the middle of a round");
     }
@@ -190,7 +190,7 @@ fn smoke_legacy_sleep_asks_for_persist() -> TestResult {
     let Some((c, _window)) = rig(Kind::Ehci) else {
         return TestResult::Skip("no DMA memory");
     };
-    c.hold();
+    c.hold_supervisor();
     if c.sleep.try_round().is_some() {
         return TestResult::Fail("a round on a held controller");
     }

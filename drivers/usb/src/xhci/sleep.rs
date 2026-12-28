@@ -1073,14 +1073,14 @@ impl Xhci {
         let result =
             narf_scheduler::block_on_spin(bus).and_then(|()| self.suspend_controller(wakes));
         if result.is_err() {
-            let _ = self.bring_up();
+            let _ = self.bring_back();
         }
         result
     }
 
     /// The other way round (`hcd_pci_resume`, `xhci_bus_resume`, `usb_resume`).
     /// The controller stays held, and its disks run.
-    fn bring_up(&self) -> Result<(), DevicePmError> {
+    fn bring_back(&self) -> Result<(), DevicePmError> {
         if self.sleep.asleep() {
             // One that does not answer is reset with its bus.
             let _ = self.resume_controller();
@@ -1154,7 +1154,7 @@ impl DevicePmOps for ControllerPm {
     }
     fn thaw(&self) -> Result<(), DevicePmError> {
         if self.xhci.held_for_sleep() {
-            self.xhci.bring_up()
+            self.xhci.bring_back()
         } else {
             self.xhci.unpause()
         }

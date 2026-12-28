@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Platform-wide native USB4 ownership, following Linux drivers/acpi/bus.c.
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 use narf_aml::Value;
 use narf_bus::device_link::{device_link_add, DL_FLAG_STATELESS};
