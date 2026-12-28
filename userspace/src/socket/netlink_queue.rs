@@ -17,13 +17,13 @@ use super::{
 };
 use crate::errno;
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::sync::atomic::Ordering;
 use narf_lib::mutex::{Mutex, MutexGuard};
+use narf_lib::tcb_map::TcbQueue;
 use narf_net::netlink_dump::{Answer, Dump, Reader, LARGE};
 use narf_net::netlink_netfilter::Sender;
 use narf_net::netlink_route::link_ops::LinkNets;
@@ -246,7 +246,7 @@ impl Sender for CurrentTask<'_> {
 
 impl SocketState {
     /// Where a netlink socket keeps what the kernel sent it.
-    fn netlink_queue(&mut self) -> Option<&mut VecDeque<Vec<u8>>> {
+    fn netlink_queue(&mut self) -> Option<&mut TcbQueue<Vec<u8>>> {
         match self {
             Self::NetlinkRoute { replies }
             | Self::NetlinkGeneric { replies }

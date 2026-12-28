@@ -423,7 +423,7 @@ impl SocketFile {
             local_addr: addr,
             local_port: port,
             local_scope_id: scope_id,
-            inbox: VecDeque::new(),
+            inbox: TcbQueue::new(),
             peer: None,
             addr_locked: addr != UNSPEC,
             port_locked,

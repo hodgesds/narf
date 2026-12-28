@@ -844,7 +844,7 @@ impl SocketFile {
         *st = SocketState::InetDgram {
             local_addr: addr,
             local_port: port,
-            inbox: VecDeque::new(),
+            inbox: TcbQueue::new(),
             peer: None,
             addr_locked,
             port_locked,

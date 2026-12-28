@@ -8,10 +8,11 @@
 //! them may share it is for `tcp_port` to say.
 
 use super::{SockError, SocketFile};
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbQueue;
 
 /// The listening sockets by (network namespace, address, port): several with
 /// SO_REUSEPORT, or bound to different devices.
@@ -49,7 +50,7 @@ pub(super) fn listener_for<A: Ord + Copy>(
 
 /// `sk_acceptq_is_full`: a listener holds one connection more than its backlog,
 /// which `listen` limits to `net.core.somaxconn`.
-pub(super) fn accept_queue_is_full(pending: &VecDeque<Arc<SocketFile>>, backlog: u32) -> bool {
+pub(super) fn accept_queue_is_full(pending: &TcbQueue<Arc<SocketFile>>, backlog: u32) -> bool {
     pending.len() > narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize)
 }
 
