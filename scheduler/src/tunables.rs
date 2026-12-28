@@ -271,6 +271,7 @@ fn set_rt_limits(period: u64, runtime: i64) -> Result<(), ParamError> {
 pub fn __reset_rt_limits() {
     RT_PERIOD_US.store(DEFAULT_RT_PERIOD_US, Ordering::Relaxed);
     RT_RUNTIME_US.store(DEFAULT_RT_RUNTIME_US, Ordering::Relaxed);
+    crate::deadline::refresh_bandwidth();
 }
 
 /// `sysctl_sched_cfs_bandwidth_slice` default (Linux `kernel/sched/fair.c`).

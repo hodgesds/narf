@@ -361,7 +361,7 @@ const FATAL_EXIT_CODE: u32 = 42;
 /// - `EC = 0b010101` (SVC from AArch64): marshal x0..x5 + x8 into a
 ///   `SyscallArgs`, call `kernel_syscall_entry`, store the return
 ///   value + status in `frame.x0` / `frame.x1` so RESTORE_ALL_GPRS
-///   + `eret` delivers them back to user space. Returns normally. The call
+///   and `eret` deliver them back to user space. Returns normally. The call
 ///   runs with IRQs on (`open_syscall_irqs`).
 /// - `EC = 0b100100` (Data Abort from lower EL): if the ISS reports
 ///   a permission fault on a write access from EL0, route into the
@@ -545,6 +545,8 @@ fn emulate_ctr_read(frame: &mut TrapFrame, esr: u64) -> bool {
     const CTR_READ: u64 = (3 << 20) | (1 << 17) | (3 << 14) | 1;
     /// `DBG_SPSR_SS`.
     const SPSR_SS: u64 = 1 << 21;
+    /// `PSR_BTYPE_MASK`.
+    const SPSR_BTYPE: u64 = 0b11 << 10;
     if esr & SYS_OP_MASK != CTR_READ {
         return false;
     }
@@ -554,7 +556,7 @@ fn emulate_ctr_read(frame: &mut TrapFrame, esr: u64) -> bool {
     // `arm64_skip_faulting_instruction`: a tracer that steps the program stops
     // after this instruction, not after the next.
     frame.elr += 4;
-    frame.spsr &= !SPSR_SS;
+    frame.spsr &= !(SPSR_SS | SPSR_BTYPE);
     true
 }
 

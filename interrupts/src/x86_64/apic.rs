@@ -563,9 +563,8 @@ unsafe fn init_lapic_xapic() {
         );
         // Mask every LVT entry that could deliver a stale-vector
         // IRQ on the first `sti`. LVT_TIMER stays masked until
-        // `start_timer` arms it; the others stay masked for the
-        // lifetime of the boot (NARF doesn't route LINT / PMC /
-        // thermal yet).
+        // `start_timer` arms it; the others stay masked until
+        // their owner programs them (the PMC and thermal entries).
         // An inherited nonzero TPR would block low-priority vectors.
         core::ptr::write_volatile(tpr, 0);
         core::ptr::write_volatile(lvt_cmci, LVT_MASKED as u32);

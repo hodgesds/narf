@@ -111,8 +111,9 @@ allocation can reissue a tag while
 stale translations remain. Pool exhaustion returns tag 0. A tag-0 root switch
 does not use NOFLUSH and therefore retires the previous tag-0 context.
 
-`allocator_init` is one-shot in production and allocation lazily invokes it, so
-a later explicit call cannot reset live tag ownership. The kernel-test reset
+`allocator_init` is one-shot in production: allocation invokes it lazily, and
+aarch64 boot calls it before it starts the other CPUs. So a later explicit call
+cannot reset live tag ownership. The kernel-test reset
 hook clears only the domain-generation cache; it deliberately preserves process
 ownership so test ordering cannot reissue a still-live process tag.
 

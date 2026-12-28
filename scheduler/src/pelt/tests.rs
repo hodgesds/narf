@@ -374,8 +374,8 @@ fn smoke_pelt_queue_counts_what_is_runnable() -> TestResult {
 }
 kernel_test_in!("scheduler/pelt", smoke_pelt_queue_counts_what_is_runnable);
 
-/// `util_est_enqueue` and `inc_rt_tasks`: a task counts on one
-/// CPU, where it is runnable, and nowhere once it sleeps.
+/// `util_est_enqueue` and `inc_rt_tasks`: a task counts on one CPU, where it is
+/// runnable, and nowhere once it sleeps.
 fn smoke_pelt_counts_runnable_tasks_once() -> TestResult {
     let queues = [Queue::new(), Queue::new()];
     let tasks = [Tracker::new(), Tracker::new()];

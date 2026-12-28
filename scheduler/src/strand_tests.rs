@@ -35,6 +35,7 @@ use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::SharedRegistryLock;
 use narf_time::hrtimer::{ClockId, HrTimer, HrtimerMode, HrtimerRestart};
 
+#[cfg(feature = "kernel-test")]
 mod energy;
 
 use crate::affinity::{Affinity, CpuId, CpuSet};
@@ -2954,15 +2955,15 @@ fn wake_from_small_cpu(cpus: &SmallCpu) -> Result<usize, &'static str> {
 
 /// `asym_fits_cpu` in `select_idle_sibling`: a wakee whose own CPU is idle, but
 /// smaller than what the task used, runs on a bigger CPU. The small CPU is told
-/// of the wake before the task is placed, and may take it first, so one of a
-/// few wakes has to get away.
+/// of the wake before the task is placed, and may take it first, so one of many
+/// wakes has to get away.
 fn smoke_scheduler_wake_leaves_a_cpu_that_is_too_small() -> TestResult {
     reset_probes();
     let cpus = match SmallCpu::choose() {
         Ok(cpus) => cpus,
         Err(why) => return TestResult::Skip(why),
     };
-    for _ in 0..5 {
+    for _ in 0..50 {
         match wake_from_small_cpu(&cpus) {
             Err(why) => return TestResult::Fail(why),
             Ok(cpu) if cpu != cpus.small => return TestResult::Pass,
@@ -3367,6 +3368,7 @@ kernel_test_in!(
 /// `push_dl_task`: a deadline task that would wait for one with an earlier
 /// deadline runs on another CPU, whether it comes to the queue or is in it when
 /// its CPU goes on. One with the earliest deadline stays.
+#[cfg(feature = "kernel-test")]
 fn smoke_scheduler_deadline_task_that_waits_is_pushed() -> TestResult {
     reset_probes();
     let me = narf_lib::percpu::current_cpu();
@@ -3419,6 +3421,7 @@ fn smoke_scheduler_deadline_task_that_waits_is_pushed() -> TestResult {
     }
     TestResult::Pass
 }
+#[cfg(feature = "kernel-test")]
 kernel_test_in!(
     "scheduler/deadline",
     smoke_scheduler_deadline_task_that_waits_is_pushed

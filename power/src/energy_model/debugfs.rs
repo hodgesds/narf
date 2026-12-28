@@ -46,8 +46,11 @@ fn state_file(cpu: u32, state: usize, value: fn(&PerfState) -> u64) -> DebugFile
     })
 }
 
+/// What a file shows of a performance state.
+type StateValue = fn(&PerfState) -> u64;
+
 /// The files of a performance state, in the order of `em_debug_create_ps`.
-const STATE_FILES: [(&str, fn(&PerfState) -> u64); 5] = [
+const STATE_FILES: [(&str, StateValue); 5] = [
     ("frequency", |state| state.frequency),
     ("power", |state| state.power),
     ("cost", |state| state.cost),

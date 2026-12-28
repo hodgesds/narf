@@ -279,9 +279,9 @@ fn deactivate(cpu: CpuId) -> bool {
 
 /// Take `cpu` down: Linux `cpu_down`. The caller may run on it, and is where a
 /// task may sleep, with no lock held. On success the CPU is offline and stopped.
-/// `Busy`: a realtime reservation is bound to it, every other CPU is isolated, or
-/// its executor did not come to an end of its poll in time; then all is as
-/// before.
+/// `Busy`: a realtime reservation is bound to it, every other CPU is isolated,
+/// the other CPUs have too little bandwidth for the deadline tasks, or its executor
+/// did not come to an end of its poll in time; then all is as before.
 pub fn cpu_down(cpu: CpuId, cap: &Cap<CpuLifecycle, Invoke>) -> Result<(), HotPlugError> {
     cap.invoke(narf_capabilities::NoopOp)?;
     if cpu.0 as usize >= MAX_CPUS || cpu == CpuId::BOOT {

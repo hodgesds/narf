@@ -1006,7 +1006,11 @@ pub fn bind(
                     continue;
                 }
                 let handle = match &perf.channel {
-                    Some(desc) => make_handle(desc, &make_channel)?,
+                    Some(desc) => match make_handle(desc, &make_channel) {
+                        Ok(handle) => handle,
+                        // The other protocols work without it.
+                        Err(_) => continue,
+                    },
                     None => base_handle.clone(),
                 };
                 performance = perf::discover(&handle, perf).ok();

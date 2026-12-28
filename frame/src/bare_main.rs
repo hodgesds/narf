@@ -4373,6 +4373,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 // Each secondary starts the way its `/cpus` node says: PSCI
                 // CPU_ON, or (the Raspberry Pi 4, which has no PSCI) a
                 // release from the firmware's spin table.
+                //
+                // First the number of ASIDs, which each CPU is checked against.
+                narf_memory::asid_alloc::allocator_init();
                 // SAFETY: memory, GIC and the boot identity map are up; the
                 // DTB was validated by boot/aarch64.
                 let started = unsafe {

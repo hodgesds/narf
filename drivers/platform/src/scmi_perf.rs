@@ -108,9 +108,9 @@ pub(super) fn parse_cpus(
     performance: Option<u32>,
 ) -> Vec<PerfCpu> {
     // `scmi_dev_used_by_cpus`.
-    let any_clock = nodes
-        .iter()
-        .any(|node| node.path == "/" && node.compatible("brcm,brcmstb"));
+    let any_clock = fdt::root_props(blob)
+        .and_then(|props| of_cpu::prop(props, "compatible"))
+        .is_some_and(|value| fdt::compatible_matches(value, "brcm,brcmstb"));
     let mut cpus = Vec::new();
     of_cpu::for_each_cpu(blob, |cpu| {
         let (Some(affinity), Some(domain_id)) = (
@@ -254,7 +254,8 @@ impl PerfDomain {
                 };
                 ScmiLevel {
                     level: level.level,
-                    freq_khz: u32::try_from(u64::from(value) * factor / 1000).unwrap_or(0),
+                    freq_khz: u32::try_from(u64::from(value).saturating_mul(factor) / 1000)
+                        .unwrap_or(0),
                     latency_us: level.latency_us,
                     power: level.power,
                 }

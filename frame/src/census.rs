@@ -591,6 +591,8 @@ pub fn capture() {
 // `goodix-berlin-dt`, their order in `drivers/input/src/lib.rs`).
 // DELTA (2026-12-28, energy model): Subsys gains `energy-model` (after
 // `devfreq`).
+// DELTA (2026-12-28, CPU hotplug): Late gains `cpu-hotplug-sysfs` (after
+// `cpufreq-init`).
 //
 // The recording is reality, not an ideal: `itco_wdt`,
 // `usb-r8152`, `usb-ax88179`, `usb-lan95xx` and `usb-asix` each register twice at
@@ -1007,6 +1009,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "powercap-intel-rapl",
         "cpu-frequency-telemetry",
         "cpufreq-init",
+        "cpu-hotplug-sysfs",
         "freq-invariance",
         "initramfs-mount-at-boot",
         "perf-pmus",
@@ -1038,7 +1041,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "virtio-gpu-splash",
         "mt76-firmware",
         "amdgpu-discrete-firmware",
-    ], // late: 109
+    ], // late: 110
 ];
 
 /// The recorded baseline for the running arch, if one has been

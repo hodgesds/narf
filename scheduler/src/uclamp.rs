@@ -323,8 +323,8 @@ impl ClampQueue {
 
     /// Linux `sugov_effective_cpu_perf` with the limits of `effective_cpu_util`:
     /// what a CPU of `capacity` asks for that by itself would ask for `wanted`,
-    /// of which interrupts and
-    /// deadline tasks take `reserved`. All in 1/1024 of the best CPU.
+    /// of which interrupts and deadline tasks take `reserved`. All in 1/1024 of
+    /// the best CPU.
     ///
     /// The maximum holds back the tasks that are counted here, and not what
     /// interrupts and reservations need.
@@ -353,9 +353,11 @@ const NOT_COUNTED: u16 = u16::MAX;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
     Clamped,
-    /// A deadline task, which gets what it has reserved, the governor's own
-    /// worker, or a task that is gone.
+    /// A deadline task, which gets what it has reserved, or the governor's own
+    /// worker.
     Exempt,
+    /// The task is over, and stays so.
+    Gone,
 }
 
 /// The clamps of a task: `p->uclamp_req`, `p->uclamp`, and those of its group.
@@ -498,7 +500,7 @@ impl TaskClamps {
                 self.set_counted(values);
                 queue.enter(values);
             }
-            Class::Exempt => {}
+            Class::Exempt | Class::Gone => {}
         }
     }
 
@@ -552,14 +554,14 @@ impl TaskClamps {
     /// The task is gone. Whoever still has a waker of it may wake it, and that
     /// counts for nothing.
     pub(crate) fn retire(&self, queues: &[ClampQueue]) {
-        self.set_class(Class::Exempt, queues);
+        self.set_class(Class::Gone, queues);
     }
 
     /// `sched_change`: the task leaves the count of its CPU as one of its old
     /// class, and comes back as one of the new.
     fn set_class(&self, to: Class, queues: &[ClampQueue]) {
         let mut class = self.class.lock_without_shared_window();
-        if *class == to {
+        if *class == to || *class == Class::Gone {
             return;
         }
         let on = self.on.load(Ordering::Relaxed);

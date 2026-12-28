@@ -90,7 +90,7 @@ static TASKS: SharedRegistryLock<u64> = SharedRegistryLock::new(0);
 /// `extra_bw`, which is the same for all CPUs of a root domain.
 static EXTRA: AtomicU64 = AtomicU64::new(BW_UNIT);
 
-/// `this_bw` and `running_bw`, of the tasks.
+/// `this_bw` without that of the server, and `running_bw` with it.
 #[repr(align(64))]
 struct OnCpu {
     this: AtomicU64,

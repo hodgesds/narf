@@ -279,7 +279,8 @@ pub(super) fn run_begins(
     };
     let mut state = server.state.lock();
     state.nested += 1;
-    if state.nested == 1 {
+    let outermost = state.nested == 1;
+    if outermost {
         state.run = if real { Run::Real } else { Run::Fair };
         state.contended |= real;
         state.count_from(now);
@@ -292,11 +293,13 @@ pub(super) fn run_begins(
     // ([`fair_queued`]).
     server.unlock(state);
     core::sync::atomic::fence(Ordering::SeqCst);
-    if real {
+    // The server may have stopped after it was picked, with the task that it was
+    // picked for held back.
+    if real || (outermost && !served) {
         super::change_flags(cpu, SERVING, 0);
-        if !active && fair_waits(cpu) {
-            start(cpu);
-        }
+    }
+    if real && !active && fair_waits(cpu) {
+        start(cpu);
     }
     if !served {
         return view;
@@ -329,12 +332,20 @@ pub(super) fn run_ends(cpu: usize, now: u64) {
     server.unlock(state);
 }
 
+/// Linux `dl_server_start`.
 #[cold]
 fn start(cpu: usize) {
-    if let Some(server) = server_of(cpu) {
-        let mut state = server.state.lock();
-        state.start(narf_time::now_cycles());
-        server.unlock(state);
+    let Some(server) = server_of(cpu) else {
+        return;
+    };
+    let mut state = server.state.lock();
+    state.start(narf_time::now_cycles());
+    // One that need not wait for its zero-laxity time takes the CPU now
+    // (`resched_curr`).
+    let due = state.held.se.queued;
+    server.unlock(state);
+    if due {
+        crate::user_policy::request_resched(cpu);
     }
 }
 

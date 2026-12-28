@@ -569,13 +569,12 @@ CPU has reported (Linux `amd_pstate_register_driver`). A ranking that
 changes at run time is re-set the same way by `update_limits` (Linux
 `amd_pstate_update_limits`, run from the ACPI highest-perf-changed
 notification); there is no separate update call, the scheduler reading
-priorities on demand at the next balance pass (`scheduler/` §3.3). This
-is the only call from `power/` into task placement.
+priorities on demand at the next balance pass (`scheduler/` §3.3).
 
 `cpufreq_boost` covers core performance boost. The files exist as the
 backend's Linux driver defines them. amd-pstate-epp and acpi-cpufreq (the
 latter with CPB or IDA) have `cpufreq/boost` and `policyN/boost`. intel_pstate
-has `intel_pstate/{status,no_turbo}` and no `boost`. `boost` follows
+has `intel_pstate/{status,no_turbo,hwp_dynamic_boost}` and no `boost`. `boost` follows
 `cpufreq.c`: `show_boost` is the driver's flag, and `store_boost` is
 `kstrtobool` plus `cpufreq_boost_trigger_state` (every supporting policy,
 stopping at the first failure; with none it is `-EOPNOTSUPP`, then `EINVAL`).

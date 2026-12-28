@@ -10,7 +10,7 @@
 //
 // Each accepted policy update is published to the scheduler's user-thread
 // control before this ABI record is committed. Credential checks stay here;
-// execution, queue position and bounded RT CPU time belong to the scheduler.
+// execution, queue position and the deadline server belong to the scheduler.
 //
 // Nice is deliberately NOT here. It stays in NICE_TABLE (per task, like
 // Linux's `static_prio`), which getpriority/setpriority own; `sched_setattr`

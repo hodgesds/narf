@@ -4341,7 +4341,6 @@ pub(crate) fn scheduler_on_tick(current_id: u64, elapsed: u64) {
     if cpu >= CURRENT_SCHED.len() {
         return;
     }
-    deadline::tick(cpu);
     let snap = &CURRENT_SCHED[cpu];
     if snap.id.load(Ordering::Relaxed) != current_id {
         return;
@@ -5307,9 +5306,10 @@ pub(crate) fn kick_idle_balance_from_tick() {
     if cpu >= narf_lib::percpu::MAX_CPUS {
         return;
     }
+    deadline::tick(cpu);
+    energy::tick(cpu, || current_is_fair(cpu));
     // A task running alone is moved by its own CPU ([`active_balance_from_tick`]);
     // the rest of this function offers queued work to an idle CPU.
-    energy::tick(cpu, || current_is_fair(cpu));
     active_balance_from_tick(cpu);
     cpu_capacity::misfit::from_tick(cpu);
     refresh_idle_scan(cpu, narf_time::now_cycles());
@@ -10350,7 +10350,13 @@ fn note_fresh_wake(cell: &WakeCell, home: u32) {
 #[inline]
 fn note_energy_wake(cell: &WakeCell) {
     if energy::enabled() {
-        energy::note_runnable(cell, cell.cpu.load(Ordering::Acquire) as usize);
+        let home = cell.cpu.load(Ordering::Acquire) as usize;
+        energy::note_runnable(cell, home);
+        // A wake that cannot look for a CPU now has the enqueue do it.
+        let unplaced = energy::in_charge()
+            && !narf_arch::current::asm::interrupts_enabled()
+            && !isolation::is_isolated(home);
+        cell.unplaced.store(unplaced, Ordering::Relaxed);
     }
 }
 
@@ -10917,9 +10923,6 @@ fn wake_by_capacity(cell: *const WakeCell, home: u32, task: u64, notified: Optio
     // `wake_place_and_kick` pins for that call.
     let wakee = unsafe { &*cell };
     if !narf_arch::current::asm::interrupts_enabled() {
-        if energy::in_charge() {
-            wakee.unplaced.store(true, Ordering::Relaxed);
-        }
         return false;
     }
     let topology = topology::current();
@@ -12127,7 +12130,7 @@ unsafe fn restore_active_address_space_root(root: u64, cpu: usize) {
     });
 }
 
-#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+#[cfg(target_arch = "aarch64")]
 #[inline]
 unsafe fn read_active_address_space_root() -> u64 {
     // SAFETY: forwarded EL1 contract.

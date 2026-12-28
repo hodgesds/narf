@@ -2686,7 +2686,7 @@ fn smoke_abi_sched_deadline_bandwidth_admission_is_ebusy() -> TestResult {
         let runtime = 99_000_000u64.saturating_mul(cpus);
         // A 99%-of-one-CPU reservation: at one CPU it exceeds the 95%
         // admission bandwidth (-EBUSY); on SMP the root domain has
-        // 95% x cpus and admits it.
+        // 90% x cpus left beside the deadline servers and admits it.
         let big = sched_attr(SCHED_DEADLINE as u32, 0, 0, 0, runtime, runtime, runtime);
         let expected = if cpus == 1 { EBUSY } else { 0 };
         if setattr(0, &big) != Some(expected) {
@@ -2717,6 +2717,10 @@ fn smoke_abi_sched_deadline_bandwidth_is_accounted() -> TestResult {
     use narf_scheduler::tunables::{__reset_rt_limits, set_rt_runtime_us};
     let result = with_setup(|| {
         let cpus = u64::from(online_cpus());
+        if cpus > 50 {
+            // 2% of each CPU is more than one reservation can ask for.
+            return Ok(());
+        }
         let deadline = |permille: u64, flags: u64| {
             let runtime = DL_PERIOD / 1000 * permille;
             sched_attr(
