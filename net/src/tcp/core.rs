@@ -5426,6 +5426,11 @@ pub fn bound_device(id: u32) -> u32 {
     lookup_tcb(id).map_or(0, |arc| arc.lock().oif)
 }
 
+/// `sk_mark` of connection or listener `id`.
+pub(crate) fn mark_of(id: u32) -> u32 {
+    lookup_tcb(id).map_or(0, |arc| arc.lock().route_by.mark)
+}
+
 /// `SO_BINDTODEVICE` on a socket the stack holds (`sock_bindtoindex_locked`):
 /// from now on it takes only what arrives on the device `oif`, or on any for
 /// 0. A connection leaves by the route it has with that (`sk_dst_reset`), to

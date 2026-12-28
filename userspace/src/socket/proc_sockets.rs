@@ -123,14 +123,25 @@ pub(super) fn tcp_sockets_behind(
     sockets.into_iter().map(of).collect()
 }
 
-/// The TCP socket of the address family `family` with the inode `inode`.
-pub(super) fn tcp_socket(family: u16, inode: u64) -> Option<Arc<SocketFile>> {
+/// The socket of the address family `family` and the kind `kind` with the inode `inode`,
+/// for which `protocol` is the default.
+pub(super) fn inet_socket(
+    family: u16,
+    kind: u32,
+    protocol: u32,
+    inode: u64,
+) -> Option<Arc<SocketFile>> {
     // As socket(2) had the protocol.
-    let weak = [0, IPPROTO_TCP].into_iter().find_map(|protocol| {
-        let key = (family, SOCK_STREAM, protocol, inode);
+    let weak = [0, protocol].into_iter().find_map(|protocol| {
+        let key = (family, kind, protocol, inode);
         SOCKETS.lock().get(&key).cloned()
     });
     weak?.upgrade()
+}
+
+/// The TCP socket of the address family `family` with the inode `inode`.
+pub(super) fn tcp_socket(family: u16, inode: u64) -> Option<Arc<SocketFile>> {
+    inet_socket(family, SOCK_STREAM, IPPROTO_TCP, inode)
 }
 
 /// The TCP sockets of `namespace` that the network stack does not know: both ends of the

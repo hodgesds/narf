@@ -2181,6 +2181,15 @@ addresses or else the unconnected socket that takes what is sent to the local on
 or `ENOENT`. Aligned requests may be batched, their sequences remain
 independent, and `NLM_F_ACK` adds a zero-error acknowledgement after a
 successful query that is no dump. Messages without `NLM_F_REQUEST` return `EINVAL`.
+An answer has the socket's cookie, and as attributes what shutdown(2) and the FINs
+closed, its options (`INET_DIAG_SOCKOPT`), its mark for `CAP_NET_ADMIN`, and of the type
+of service, the traffic class and `sk_priority`, the memory, `TCP_INFO` and the name of
+the congestion control those that `idiag_ext` asks for: the socket layer says them
+(`UserSockets::describe`, `inet_diag_msg_attrs_fill`, `inet_sk_diag_fill`). A connection
+without a socket has its mark alone. A dump lists the states in `idiag_states` and no
+others; with the bit of `TCP_BOUND_INACTIVE` it lists TCP sockets that are only bound. A
+request for one socket with the cookie of another is `ENOENT`, for UDP `ESTALE`.
+
 Errnos follow `sock_diag_rcv_msg` / `inet_diag`: unknown message types and
 families `>= AF_MAX` return `EINVAL`; `TCPDIAG_GETSOCK` and `SOCK_DESTROY`
 return `EOPNOTSUPP`; address families and transport protocols without a

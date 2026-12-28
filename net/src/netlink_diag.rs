@@ -44,14 +44,18 @@ pub const IPPROTO_UDP: u8 = 17;
 const EINVAL: i32 = 22;
 const ENOENT: i32 = 2;
 const EOPNOTSUPP: i32 = 95;
-const INET_DIAG_NOCOOKIE: u32 = u32::MAX;
+const ESTALE: i32 = 116;
 /// `include/net/tcp_states.h`.
 const TCP_CLOSE: u8 = 7;
 const TCP_LISTEN: u8 = 10;
+/// The state under which a request asks for TCP sockets that are bound and neither listen
+/// nor have a connection. They answer with TCP_CLOSE.
+pub const TCP_BOUND_INACTIVE: u8 = 13;
 /// `INET_DIAG_INFO`.
 const INET_DIAG_INFO: u8 = 2;
 /// `INET_DIAG_SKV6ONLY`.
 const INET_DIAG_SKV6ONLY: u16 = 11;
+const INET_DIAG_MARK: u16 = 15;
 /// The attribute of a request that holds a [`filter`].
 const INET_DIAG_REQ_BYTECODE: u16 = 1;
 
@@ -86,7 +90,7 @@ impl DiagRecord {
     fn fit(&self, id: &[u8]) -> u8 {
         let (ports, addrs) = id.split_at(4);
         let (local, remote) = (&addrs[..16], &addrs[16..32]);
-        if self.local_port.to_be_bytes() != ports[..2] {
+        if self.local_port.to_be_bytes() != ports[..2] || self.state == TCP_BOUND_INACTIVE {
             return 0;
         }
         if self.remote_port.to_be_bytes() == ports[2..]
@@ -108,6 +112,48 @@ impl DiagRecord {
         self.tcb
             .map_or(self.ifindex, crate::tcp::core::bound_device)
     }
+}
+
+/// What the socket layer is asked about a socket that an answer is about.
+#[derive(Copy, Clone, Debug)]
+pub struct DiagQuestion {
+    pub family: u8,
+    pub protocol: u8,
+    pub inode: u64,
+    pub state: u8,
+    pub rx_queue: u32,
+    pub tx_queue: u32,
+    /// `idiag_ext`: a bit for each attribute that is asked for.
+    pub ext: u8,
+    /// Whether the requester holds `CAP_NET_ADMIN`.
+    pub net_admin: bool,
+}
+
+/// What the socket layer says of it.
+#[derive(Clone, Debug, Default)]
+pub struct Description {
+    /// `sock_gen_cookie`.
+    pub cookie: u64,
+    /// The attributes of `inet_diag_msg_attrs_fill` and `inet_sk_diag_fill`.
+    pub attributes: Vec<u8>,
+}
+
+/// `nla_put`.
+pub fn put_attribute(out: &mut Vec<u8>, kind: u16, data: &[u8]) {
+    out.extend_from_slice(&(4 + data.len() as u16).to_ne_bytes());
+    out.extend_from_slice(&kind.to_ne_bytes());
+    out.extend_from_slice(data);
+    out.resize(align(out.len()), 0);
+}
+
+/// `idiag_cookie`: all ones for a socket without.
+fn cookie_words(cookie: Option<u64>) -> [u8; 8] {
+    let mut words = [0xff; 8];
+    if let Some(cookie) = cookie {
+        words[..4].copy_from_slice(&(cookie as u32).to_ne_bytes());
+        words[4..].copy_from_slice(&((cookie >> 32) as u32).to_ne_bytes());
+    }
+    words
 }
 
 /// What only the socket layer knows of a socket and only some answers need.
@@ -210,6 +256,8 @@ pub struct UserSockets {
     /// asked only when the request wants `INET_DIAG_INFO` and the
     /// requester holds `CAP_NET_ADMIN` (the caller picks the function).
     pub tcp_ulp_info: fn(u32) -> Option<Vec<u8>>,
+    /// The cookie and the attributes of a socket, `None` for one that is gone.
+    pub describe: fn(&DiagQuestion) -> Option<Description>,
     /// Whether the requester holds `CAP_NET_ADMIN`.
     pub net_admin: bool,
 }
@@ -226,6 +274,7 @@ impl UserSockets {
         },
         tcp_identity: |_| None,
         tcp_ulp_info: |_| None,
+        describe: |_| None,
         net_admin: false,
     };
 }
@@ -255,23 +304,27 @@ fn error(errno: i32, seq: u32, request: &[u8]) -> Vec<u8> {
     frame(NLMSG_ERROR, 0, seq, &payload)
 }
 
-fn encode_record(record: DiagRecord, attrs: &[u8], seq: u32, multipart: bool) -> Vec<u8> {
+fn encode_record(
+    record: DiagRecord,
+    cookie: Option<u64>,
+    attrs: &[u8],
+    seq: u32,
+    multipart: bool,
+) -> Vec<u8> {
     // struct inet_diag_msg: family/state/timer/retrans + inet_diag_sockid,
     // then expires/rqueue/wqueue/uid/inode.
     let mut body = Vec::with_capacity(72);
-    body.extend_from_slice(&[
-        record.family,
-        record.state,
-        0,
-        record.retransmits.min(255) as u8,
-    ]);
+    let state = match record.state {
+        TCP_BOUND_INACTIVE => TCP_CLOSE,
+        state => state,
+    };
+    body.extend_from_slice(&[record.family, state, 0, record.retransmits.min(255) as u8]);
     body.extend_from_slice(&record.local_port.to_be_bytes());
     body.extend_from_slice(&record.remote_port.to_be_bytes());
     body.extend_from_slice(&record.local_addr);
     body.extend_from_slice(&record.remote_addr);
     body.extend_from_slice(&record.device().to_ne_bytes()); // idiag_if
-    body.extend_from_slice(&INET_DIAG_NOCOOKIE.to_ne_bytes());
-    body.extend_from_slice(&INET_DIAG_NOCOOKIE.to_ne_bytes());
+    body.extend_from_slice(&cookie_words(cookie));
     body.extend_from_slice(&0u32.to_ne_bytes()); // idiag_expires
     body.extend_from_slice(&record.rx_queue.to_ne_bytes());
     body.extend_from_slice(&record.tx_queue.to_ne_bytes());
@@ -452,10 +505,10 @@ impl Sockets {
 /// What a request for [`Sockets`] asks.
 struct Asked {
     sockets: Sockets,
-    /// `idiag_states`; zero asks for all.
+    /// `idiag_states`.
     states: u32,
-    /// `idiag_ext` has `INET_DIAG_INFO`.
-    info: bool,
+    /// `idiag_ext`.
+    ext: u8,
     /// `idiag_sport` and `idiag_dport` of a dump, 0 for any.
     ports: (u16, u16),
     /// `INET_DIAG_REQ_BYTECODE` of a dump.
@@ -466,7 +519,7 @@ struct Asked {
 impl Asked {
     fn has_state(&self, record: &DiagRecord) -> bool {
         let state = 1u32.checked_shl(u32::from(record.state)).unwrap_or(0);
-        self.states == 0 || self.states & state != 0
+        self.states & state != 0
     }
 
     /// Whether a dump lists the socket (`inet_diag_dump_icsk`, `udp_dump`,
@@ -488,20 +541,52 @@ impl Asked {
         })
     }
 
-    /// `inet_sk_diag_fill`.
-    fn message(&self, record: DiagRecord, multipart: bool) -> Vec<u8> {
-        let mut attrs = Vec::new();
-        // `inet_diag_msg_attrs_fill`, for a listener or a closed socket.
-        if record.family == AF_INET6 && matches!(record.state, TCP_CLOSE | TCP_LISTEN) {
-            attrs.extend_from_slice(&5u16.to_ne_bytes());
-            attrs.extend_from_slice(&INET_DIAG_SKV6ONLY.to_ne_bytes());
-            attrs.extend_from_slice(&[u8::from(record.v6only), 0, 0, 0]);
-        }
+    /// What the socket layer says of the socket, `None` for one that is not of it:
+    /// a socket of the kernel, and a connection that has none, not yet or no more.
+    fn describe(&self, record: &DiagRecord) -> Option<Description> {
+        let question = DiagQuestion {
+            family: record.family,
+            protocol: self.sockets.protocol,
+            inode: record.inode,
+            state: match record.state {
+                TCP_BOUND_INACTIVE => TCP_CLOSE,
+                state => state,
+            },
+            rx_queue: record.rx_queue,
+            tx_queue: record.tx_queue,
+            ext: self.ext,
+            net_admin: self.sockets.user.net_admin,
+        };
+        (record.inode != 0)
+            .then(|| (self.sockets.user.describe)(&question))
+            .flatten()
+    }
+
+    /// `inet_sk_diag_fill`, with what [`Self::describe`] says.
+    fn message(&self, record: DiagRecord, said: Option<Description>, multipart: bool) -> Vec<u8> {
+        let cookie = said.as_ref().map(|said| said.cookie);
+        let mut attrs = said.map_or_else(
+            || {
+                let mut attrs = Vec::new();
+                // `inet_diag_msg_attrs_fill`, for a listener or a closed socket.
+                if record.family == AF_INET6 && matches!(record.state, TCP_CLOSE | TCP_LISTEN) {
+                    put_attribute(&mut attrs, INET_DIAG_SKV6ONLY, &[u8::from(record.v6only)]);
+                }
+                // `inet_twsk_diag_fill`, `inet_req_diag_fill`.
+                if let Some(id) = record.tcb.filter(|_| self.sockets.user.net_admin) {
+                    let mark = crate::tcp::core::mark_of(id);
+                    put_attribute(&mut attrs, INET_DIAG_MARK, &mark.to_ne_bytes());
+                }
+                attrs
+            },
+            |said| said.attributes,
+        );
         // `tcp_diag_get_aux` with `ext & (1 << (INET_DIAG_INFO - 1))`.
-        if let Some(id) = record.tcb.filter(|_| self.info) {
+        let info = self.ext & (1 << (INET_DIAG_INFO - 1)) != 0;
+        if let Some(id) = record.tcb.filter(|_| info) {
             attrs.extend((self.sockets.user.tcp_ulp_info)(id).unwrap_or_default());
         }
-        encode_record(record, &attrs, self.seq, multipart)
+        encode_record(record, cookie, &attrs, self.seq, multipart)
     }
 }
 
@@ -525,7 +610,8 @@ impl Walk for Listing {
             };
             for (at, record) in entries {
                 if let Some(record) = record.filter(|record| self.asked.lists(record)) {
-                    skb.put(&self.asked.message(record, true), 0)?;
+                    let said = self.asked.describe(&record);
+                    skb.put(&self.asked.message(record, said, true), 0)?;
                 }
                 self.place = Some(at);
             }
@@ -640,8 +726,7 @@ pub fn answer(net_ns_id: u64, request: &[u8], user: UserSockets) -> Result<Answe
         filter,
         sockets,
         states: requested_states,
-        // `idiag_ext`: INET_DIAG_INFO (2) is bit 1.
-        info: request[NLMSG_HDRLEN + 2] & (1 << (INET_DIAG_INFO - 1)) != 0,
+        ext: request[NLMSG_HDRLEN + 2],
         seq,
     };
     if dump {
@@ -666,7 +751,19 @@ pub fn answer(net_ns_id: u64, request: &[u8], user: UserSockets) -> Result<Answe
     let Some((_, record)) = found else {
         return refused(ENOENT);
     };
-    let mut out = alloc::vec![asked.message(record, false)];
+    let said = asked.describe(&record);
+    // `sock_diag_check_cookie`: another socket has the addresses now.
+    let wanted = &request[NLMSG_HDRLEN + 48..NLMSG_HDRLEN + 56];
+    if *wanted != cookie_words(None)
+        && *wanted != cookie_words(said.as_ref().map(|said| said.cookie))
+    {
+        return refused(match protocol {
+            // `inet_diag_find_one_icsk`, `udp_dump_one`.
+            IPPROTO_TCP => ENOENT,
+            _ => ESTALE,
+        });
+    }
+    let mut out = alloc::vec![asked.message(record, said, false)];
     if flags & NLM_F_ACK != 0 {
         out.push(error(0, seq, request));
     }
@@ -760,6 +857,7 @@ mod tests {
                 ifindex: 0,
                 traits: DiagTraits::default(),
             },
+            None,
             &[],
             7,
             true,

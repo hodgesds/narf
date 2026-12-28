@@ -48,6 +48,7 @@ mod alt_addr;
 pub(crate) mod can;
 #[cfg(all(feature = "kernel-test", feature = "cgroup"))]
 mod cgroup_tests;
+mod diag_attributes;
 mod inet6_dgram;
 mod inet6_raw;
 mod inet_connect;
@@ -9818,6 +9819,7 @@ impl SocketFile {
                     } else {
                         |_| None
                     },
+                    describe: diag_attributes::describe,
                     net_admin,
                 };
                 let task = netlink_queue::CurrentTask::new(self);

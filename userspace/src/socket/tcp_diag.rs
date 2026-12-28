@@ -10,7 +10,9 @@
 
 use super::proc_sockets::{tcp_socket, tcp_sockets_behind};
 use super::*;
-use narf_net::netlink_diag::{DiagSocket, DiagTraits, UserTcpPlace, UserTcpSockets};
+use narf_net::netlink_diag::{
+    DiagSocket, DiagTraits, UserTcpPlace, UserTcpSockets, TCP_BOUND_INACTIVE,
+};
 
 const ESTABLISHED: u8 = 1;
 const FIN_WAIT2: u8 = 5;
@@ -103,16 +105,46 @@ pub(super) fn listed(socket: &SocketFile) -> Option<DiagSocket> {
     if state == CLOSE {
         return None;
     }
+    let mut row = row_of(socket, state, local);
+    (row.remote_addr, row.remote_port) = remote;
+    (row.rx_queue, row.tx_queue) = (rx_queue, tx_queue);
+    Some(row)
+}
+
+/// A socket that is bound and neither listens nor has a connection, which a request asks for
+/// by a state of its own.
+fn bound_only(socket: &SocketFile) -> Option<DiagSocket> {
+    let local = match &*socket.state.lock() {
+        SocketState::InetListener {
+            addr,
+            port,
+            listening: false,
+            ..
+        } => (widen(*addr), *port),
+        SocketState::Inet6Listener {
+            addr,
+            port,
+            listening: false,
+            ..
+        } => (*addr, *port),
+        _ => return None,
+    };
+    (local.1 != 0).then(|| row_of(socket, TCP_BOUND_INACTIVE, local))
+}
+
+/// The socket in `state` with the address and the port `local`, without a peer and with
+/// empty queues.
+fn row_of(socket: &SocketFile, state: u8, local: ([u8; 16], u16)) -> DiagSocket {
     let port_named = socket.tcp_named_port();
     let options = socket.options.lock();
-    Some(DiagSocket {
+    DiagSocket {
         state,
         local_addr: local.0,
         local_port: local.1,
-        remote_addr: remote.0,
-        remote_port: remote.1,
-        tx_queue,
-        rx_queue,
+        remote_addr: [0; 16],
+        remote_port: 0,
+        tx_queue: 0,
+        rx_queue: 0,
         uid: socket.sk_uid(),
         // `sock_i_ino`: nobody has a descriptor for it before accept(2).
         inode: match socket.pending_accept.load(Ordering::Acquire) {
@@ -126,7 +158,7 @@ pub(super) fn listed(socket: &SocketFile) -> Option<DiagSocket> {
             mark: options.ext.mark,
             accept_queue: 0,
         },
-    })
+    }
 }
 
 /// [`narf_net::netlink_diag::UserSockets::tcp`].
@@ -135,7 +167,8 @@ pub(super) fn sockets_from(net_ns_id: u64, family: u8, from: UserTcpPlace) -> Us
         .into_iter()
         .map(|(place, socket)| {
             let ours = socket.filter(|socket| socket.net_ns_id() == net_ns_id);
-            (place, ours.and_then(|socket| listed(&socket)))
+            let row = ours.and_then(|socket| listed(&socket).or_else(|| bound_only(&socket)));
+            (place, row)
         })
         .collect()
 }

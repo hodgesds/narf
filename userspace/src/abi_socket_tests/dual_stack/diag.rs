@@ -3,7 +3,7 @@
 // Related Linux source: net/ipv4/inet_diag.c, net/ipv4/tcp_ipv4.c (get_tcp4_sock).
 // Linux kernel credits: see LICENSES.md.
 
-//! What `sock_diag` says of connections within this host.
+//! What `sock_diag` says of connections within this host, and of a socket's options.
 
 use super::*;
 
@@ -27,20 +27,47 @@ struct Listed {
     inode: u32,
 }
 
+/// `idiag_cookie` of a request that takes any socket.
+const NO_COOKIE: [u8; 8] = [0xff; 8];
+
+/// What a request asks beside the family and the protocol.
+struct Asked<'a> {
+    /// `idiag_ext`.
+    ext: u8,
+    states: u32,
+    /// Ports and addresses.
+    id: &'a [u8],
+    cookie: [u8; 8],
+    /// The attribute INET_DIAG_REQ_BYTECODE.
+    filter: &'a [u8],
+}
+
 /// What a request with `flags` for the TCP sockets of `family` with the ports and
 /// addresses `id`, and with the attribute INET_DIAG_REQ_BYTECODE `filter`, gives.
 fn sockets(family: u64, flags: u16, id: &[u8], filter: &[u8]) -> Result<Vec<Listed>, i32> {
+    let asked = Asked {
+        ext: 0,
+        states: u32::MAX,
+        id,
+        cookie: NO_COOKIE,
+        filter,
+    };
+    let messages = answers(family, flags, &asked)?;
+    Ok(messages.iter().map(|message| read(message)).collect())
+}
+
+/// Each `struct inet_diag_msg` with its attributes that a request gives.
+fn answers(family: u64, flags: u16, asked: &Asked<'_>) -> Result<Vec<Vec<u8>>, i32> {
     const FAILED: i32 = 1;
-    let mut body = alloc::vec![family as u8, IPPROTO_TCP as u8, 0, 0];
-    body.extend_from_slice(&u32::MAX.to_ne_bytes());
-    body.extend_from_slice(id);
+    let mut body = alloc::vec![family as u8, IPPROTO_TCP as u8, asked.ext, 0];
+    body.extend_from_slice(&asked.states.to_ne_bytes());
+    body.extend_from_slice(asked.id);
     body.resize(48, 0);
-    // idiag_cookie: none.
-    body.extend_from_slice(&[0xff; 8]);
-    if !filter.is_empty() {
-        body.extend_from_slice(&(4 + filter.len() as u16).to_ne_bytes());
+    body.extend_from_slice(&asked.cookie);
+    if !asked.filter.is_empty() {
+        body.extend_from_slice(&(4 + asked.filter.len() as u16).to_ne_bytes());
         body.extend_from_slice(&1u16.to_ne_bytes());
-        body.extend_from_slice(filter);
+        body.extend_from_slice(asked.filter);
     }
     let mut request = Vec::new();
     request.extend_from_slice(&(16 + body.len() as u32).to_ne_bytes());
@@ -51,7 +78,7 @@ fn sockets(family: u64, flags: u16, id: &[u8], filter: &[u8]) -> Result<Vec<List
 
     let fd = open_netlink(NETLINK_SOCK_DIAG).map_err(|_| FAILED)?;
     let asked = netlink_send(fd, &request) == Some(request.len() as i64);
-    let mut listed = Vec::new();
+    let mut answers = Vec::new();
     let result = loop {
         let messages = netlink_messages(fd).unwrap_or_default();
         if !asked || messages.is_empty() {
@@ -60,7 +87,7 @@ fn sockets(family: u64, flags: u16, id: &[u8], filter: &[u8]) -> Result<Vec<List
         let mut end = None;
         for message in &messages {
             match nlmsg_type_of(message) {
-                20 if message.len() >= 88 => listed.push(read(&message[16..])),
+                20 if message.len() >= 88 => answers.push(message[16..].to_vec()),
                 // NLMSG_ERROR and NLMSG_DONE.
                 2 | 3 => {
                     let word = [message[16], message[17], message[18], message[19]];
@@ -77,7 +104,7 @@ fn sockets(family: u64, flags: u16, id: &[u8], filter: &[u8]) -> Result<Vec<List
         }
     };
     sockopt_close(&[fd]);
-    result.map(|()| listed)
+    result.map(|()| answers)
 }
 
 fn read(message: &[u8]) -> Listed {
@@ -283,4 +310,134 @@ fn smoke_abi_sock_diag_finds_what_is_asked() -> TestResult {
 kernel_test_in!(
     "syscall_abi/dual-stack",
     smoke_abi_sock_diag_finds_what_is_asked
+);
+
+/// The attributes of a `struct inet_diag_msg`, by their types.
+fn attributes(message: &[u8]) -> Vec<(u16, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut rest = message.get(72..).unwrap_or_default();
+    while let [low, high, kind_low, kind_high, ..] = rest {
+        let len = usize::from(u16::from_ne_bytes([*low, *high]));
+        let Some(data) = rest.get(4..len) else {
+            break;
+        };
+        let kind = u16::from_ne_bytes([*kind_low, *kind_high]);
+        found.push((kind, data.to_vec()));
+        rest = rest.get(len.next_multiple_of(4)..).unwrap_or_default();
+    }
+    found
+}
+
+/// `inet_diag_msg_attrs_fill`, `inet_sk_diag_fill`: an answer has the attributes that were
+/// asked for, in their order, and the cookie of the socket. A request with the cookie of
+/// another socket finds none, and one for no state lists none.
+fn smoke_abi_sock_diag_tells_what_is_asked() -> TestResult {
+    const PORT: u16 = 46_274;
+    const ENOENT: i32 = -2;
+    const SO_COOKIE: u64 = 57;
+    const TCP_INFO: u64 = 11;
+    with_setup(|| {
+        let listener = listening(At::Inet6(ANY6), PORT)?;
+        let client = socket_for(At::Inet6(LOOP6), SOCK_STREAM)?;
+        for (level, name, value) in [
+            // IP_TOS, IP_RECVERR, IP_FREEBIND, IPV6_TCLASS and SO_PRIORITY.
+            (so::IPPROTO_IP, 1, 0x28),
+            (so::IPPROTO_IP, 11, 1),
+            (so::IPPROTO_IP, 15, 1),
+            (so::IPPROTO_IPV6, 67, 0x48),
+            (SOL_SOCKET, 12, 5),
+        ] {
+            if sockopt_set_int(client, level, name, value)? != 0 {
+                return Err("an option was refused");
+            }
+        }
+        if connect_at(client, At::Inet6(LOOP6), PORT) != Some(0) || end(client) != Some(0) {
+            return Err("connect or shutdown failed");
+        }
+        let (server, _) = accept(listener)?;
+        let mut cookie = [0u8; 8];
+        let mut info = [0u8; 512];
+        let (_, len) = sockopt_get(client, IPPROTO_TCP, TCP_INFO, &mut info)?;
+        if sockopt_get(client, SOL_SOCKET, SO_COOKIE, &mut cookie)?.0 != 0 {
+            return Err("SO_COOKIE was refused");
+        }
+
+        let mut id = ports(name(client, false)?.2, PORT).to_vec();
+        id.extend_from_slice(&LOOP6);
+        id.extend_from_slice(&LOOP6);
+        let one = |ext: u8, cookie: [u8; 8]| {
+            let asked = Asked {
+                ext,
+                states: 0,
+                id: &id,
+                cookie,
+                filter: &[],
+            };
+            answers(AF_INET6, 0, &asked)
+        };
+        // CONG, TOS, TCLASS and INFO.
+        let Ok(answer) = one(1 << 3 | 1 << 4 | 1 << 5 | 1 << 1, cookie) else {
+            return Err("the socket is not found with its cookie");
+        };
+        if answer[0][44..52] != cookie {
+            return Err("the answer does not have the cookie of the socket");
+        }
+        let mut told = attributes(&answer[0]);
+        // INET_DIAG_MARK, for who may know it.
+        told.retain(|(kind, _)| *kind != 15);
+        let expected = [
+            // SEND_SHUTDOWN.
+            (8, Vec::from([2])),
+            (5, Vec::from([0x28])),
+            (6, Vec::from([0x48])),
+            // INET_DIAG_CLASS_ID.
+            (17, Vec::from(5u32.to_ne_bytes())),
+            // recverr, is_icsk, freebind, mc_loop and mc_all.
+            (22, Vec::from([0b0101_0111, 0])),
+            (2, info[..len as usize].to_vec()),
+            (4, Vec::from(*b"cubic\0")),
+        ];
+        if told != expected {
+            return Err("the attributes are not those that were asked for");
+        }
+        let few = one(0, NO_COOKIE).map(|answer| attributes(&answer[0]).len());
+        if !matches!(few, Ok(2 | 3)) {
+            return Err("an answer has attributes that were not asked for");
+        }
+        let mut other = cookie;
+        other[0] ^= 1;
+        if one(0, other) != Err(ENOENT) {
+            return Err("another socket's cookie finds the socket");
+        }
+
+        // By states: none, and TCP_BOUND_INACTIVE.
+        let holder = bound(At::Inet6(LOOP6), SOCK_STREAM, PORT + 1)?;
+        let of_port = ports(PORT + 1, 0);
+        let states = |states: u32| {
+            let asked = Asked {
+                ext: 0,
+                states,
+                id: &of_port,
+                cookie: NO_COOKIE,
+                filter: &[],
+            };
+            answers(AF_INET6, NLM_F_DUMP, &asked).map(|answers| {
+                let states = answers.iter().map(|answer| read(answer).state);
+                states.collect::<Vec<u8>>()
+            })
+        };
+        if states(0) != Ok(Vec::new()) || states(!(1 << 13)) != Ok(Vec::new()) {
+            return Err("a socket is listed that has none of the states");
+        }
+        // TCP_CLOSE.
+        if states(1 << 13) != Ok(Vec::from([7])) {
+            return Err("a socket that is only bound is not listed");
+        }
+        sockopt_close(&[holder, client, server, listener]);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/dual-stack",
+    smoke_abi_sock_diag_tells_what_is_asked
 );
