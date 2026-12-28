@@ -589,7 +589,7 @@ impl Cgroup {
             || self.children.lock(),
             |children| children.len(),
             |children, listed| {
-                listed.extend(children.entries().iter().rev().map(|(_, c)| c.clone()));
+                listed.extend(children.values().rev().cloned());
             },
         )
     }

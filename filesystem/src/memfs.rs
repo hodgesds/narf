@@ -33,7 +33,6 @@ use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use crate::tcb_map::{list_locked, ArenaString, TcbMap};
-use crate::tcb_tree::TcbTree;
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard, OnceLock};
 use narf_lib::tcb_arena::{TcbBox, TcbVec};
@@ -1068,7 +1067,7 @@ impl MemSuper {
         if !table.on {
             return Err(FsError::Unsupported);
         }
-        match table.ids.range_from(&id).first() {
+        match table.ids.range(id..).next() {
             Some((nid, dq)) => Ok((*nid, dq_to_fsdqblk(dq))),
             None => Err(FsError::NotFound),
         }
@@ -1831,7 +1830,7 @@ const STEPS_PER_YIELD: usize = 32;
 
 struct FileData {
     len: u64,
-    pages: TcbTree<u64, FilePage>,
+    pages: TcbMap<u64, FilePage>,
     /// Pages removed from the file's contents while a mapping could still
     /// reach them, by file page and frame. They are no longer part of the
     /// file — reads see a hole — but their frames stay owned until the inode
@@ -1839,7 +1838,7 @@ struct FileData {
     /// `mmap`-then-punch cannot become an unaccounted allocation. When the
     /// file gets a page there again it is this one ([`FileData::revive`]), so
     /// they do not add up either.
-    retired: TcbTree<(u64, u64), FilePage>,
+    retired: TcbMap<(u64, u64), FilePage>,
     /// How many pages a truncate took out of the file and has not let go yet.
     /// They are charged until it has.
     leaving: u64,
@@ -1850,8 +1849,8 @@ impl FileData {
     fn empty() -> Self {
         Self {
             len: 0,
-            pages: TcbTree::new(),
-            retired: TcbTree::new(),
+            pages: TcbMap::new(),
+            retired: TcbMap::new(),
             leaving: 0,
         }
     }
@@ -1920,7 +1919,7 @@ impl FileData {
     /// what it had when it left the file, so it stays out.
     fn revive(&mut self, first: u64, stop: u64) {
         let mut from = (first, 0);
-        while let Some((&key, page)) = self.retired.range(&from, &(stop, 0)).next() {
+        while let Some((&key, page)) = self.retired.range(from..(stop, 0)).next() {
             from = (key.0, key.1 + 1);
             if self.pages.contains_key(&key.0) || narf_memory::frame::frame_is_held(page.frame) {
                 continue;
@@ -2134,7 +2133,7 @@ impl MemFile {
         waits: &mut narf_memory::reclaim::PageWaits,
     ) -> bool {
         let mut index = first;
-        for (page, _) in self.data.lock().pages.range(&first, &stop) {
+        for (page, _) in self.data.lock().pages.range(first..stop) {
             if *page != index {
                 break;
             }
@@ -2326,7 +2325,7 @@ impl MemFile {
             let mut seen = 0;
             let mut released = 0;
             let mut data = self.data.lock();
-            for (index, page) in data.pages.range(&next, &stop).take(STEP_PAGES) {
+            for (index, page) in data.pages.range(next..stop).take(STEP_PAGES) {
                 seen += 1;
                 next = *index + 1;
                 if which(page) {
@@ -2352,7 +2351,7 @@ impl MemFile {
     /// Take the pages past `len` out of the file. In one go, so that a write
     /// which grows the file again keeps what it writes; [`Self::let_go`] frees
     /// them one by one after the lock.
-    fn take_tail(&self, len: u64) -> TcbTree<u64, FilePage> {
+    fn take_tail(&self, len: u64) -> TcbMap<u64, FilePage> {
         let mut data = self.data.lock();
         let removed = data.pages.split_off(&len.div_ceil(PAGE_SIZE));
         data.leaving += removed.len() as u64;
@@ -2368,7 +2367,7 @@ impl MemFile {
     /// Free what [`Self::take_tail`] took, and then release its charge. A page
     /// that a mapping can still reach stays charged
     /// ([`FileData::release_page`]).
-    fn let_go(&self, removed: TcbTree<u64, FilePage>) {
+    fn let_go(&self, removed: TcbMap<u64, FilePage>) {
         let mut released = 0;
         for (index, page) in removed {
             if page.mapped {
@@ -2404,7 +2403,7 @@ impl MemFile {
         let mut data = self.data.lock();
         let (uid, gid) = self.owners();
         data.revive(first, stop);
-        let mut missing = (stop - first) - data.pages.range(&first, &stop).count() as u64;
+        let mut missing = (stop - first) - data.pages.range(first..stop).count() as u64;
         superblock.reserve_blocks(uid, gid, missing)?;
         for index in first..stop {
             if !data.pages.contains_key(&index) {
@@ -2932,7 +2931,7 @@ impl FileOps for MemFile {
     /// ones.
     fn cachestat_range(&self, first: u64, last: u64) -> Option<CacheStat> {
         let data = self.data.lock();
-        let nr_cache = data.pages.range_inclusive(&first, &last).count() as u64;
+        let nr_cache = data.pages.range(first..=last).count() as u64;
         Some(CacheStat {
             nr_cache,
             nr_dirty: nr_cache,
@@ -3007,7 +3006,7 @@ impl FileOps for MemFile {
                         Ok(offset)
                     } else {
                         data.pages
-                            .range_from(&(page_index + 1))
+                            .range(page_index + 1..)
                             .next()
                             .map(|(index, _)| *index * PAGE_SIZE)
                             .filter(|&position| position < data.len)
@@ -3525,8 +3524,8 @@ struct DirSlot {
 /// offset and `simple_offset_rename_exchange` swaps the dentries between the
 /// two offsets.
 struct DirMap {
-    by_name: TcbTree<ArenaString, DirSlot>,
-    by_offset: TcbTree<u64, ArenaString>,
+    by_name: TcbMap<ArenaString, DirSlot>,
+    by_offset: TcbMap<u64, ArenaString>,
     /// Where the next offset search starts (`offset_ctx::next_offset`).
     next_offset: u64,
     /// `IS_DEADDIR`: the directory was removed, and takes no more names.
@@ -3536,8 +3535,8 @@ struct DirMap {
 impl DirMap {
     const fn new() -> Self {
         Self {
-            by_name: TcbTree::new(),
-            by_offset: TcbTree::new(),
+            by_name: TcbMap::new(),
+            by_offset: TcbMap::new(),
             next_offset: DIR_OFFSET_MIN,
             dead: false,
         }
@@ -3667,7 +3666,7 @@ impl DirMap {
         } else {
             pos
         };
-        let mut walk = self.by_offset.back_from(&start).peekable();
+        let mut walk = self.by_offset.range(..=start).rev().peekable();
         while out.len() < max {
             let Some((_, name)) = walk.next() else {
                 break;
@@ -3781,7 +3780,7 @@ impl Drop for MemDir {
 /// Out of line like the drop of a directory, which comes back here once, with no
 /// names: the stack-frame gate takes no function that calls itself.
 #[inline(never)]
-fn drop_names(mut names: TcbTree<ArenaString, DirSlot>) {
+fn drop_names(mut names: TcbMap<ArenaString, DirSlot>) {
     let mut levels = alloc::collections::LinkedList::new();
     loop {
         let Some((_, slot)) = names.pop_last() else {
@@ -3816,7 +3815,7 @@ impl fmt::Debug for MemDir {
 impl MemDir {
     /// Everything in the directory, for its drop. The offsets go once the lock,
     /// which keeps interrupts off, is free: there are as many as names.
-    fn take_names(&self) -> TcbTree<ArenaString, DirSlot> {
+    fn take_names(&self) -> TcbMap<ArenaString, DirSlot> {
         let entries = core::mem::replace(&mut *self.entries.lock(), DirMap::new());
         entries.by_name
     }

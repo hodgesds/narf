@@ -107,14 +107,15 @@
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::Future;
+use core::ops::Bound;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::{TcbMap, TcbQueue, TcbSet};
 
-use crate::tcb_tree::{TcbQueue, TcbTree, TcbTreeSet};
 use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 use crate::writeback::{
@@ -267,8 +268,8 @@ struct MappedOwner {
 /// folio payloads are the escaping-Arc remainder (public
 /// `Arc<CacheFolio>` surface); their frames are buddy pages,
 /// not slab.
-static MAPPED_FILE_FOLIOS: IrqSafeSpinLock<TcbTree<u64, MappedFileFolio>> =
-    IrqSafeSpinLock::new(TcbTree::new());
+static MAPPED_FILE_FOLIOS: IrqSafeSpinLock<TcbMap<u64, MappedFileFolio>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// Retain a page-cache folio for one shared PTE alias. Returns false when
 /// `phys` does not identify a page offered by [`FileFolio::mmap_frame`].
@@ -740,7 +741,7 @@ type MappedFolios = Vec<(u64, Arc<CacheFolio>)>;
 /// `Arc<CacheFolio>` (escaping-Arc remainder).
 #[derive(Debug)]
 struct Inner {
-    folios: TcbTree<PageKey, Slot>,
+    folios: TcbMap<PageKey, Slot>,
     /// Resident base pages (fill tickets own no frame and are not counted).
     resident_pages: usize,
     /// CLOCK ring of resident keys. Eviction sweeps from the front,
@@ -753,12 +754,12 @@ struct Inner {
     /// to once per [`WATERMARK_CHECK_INTERVAL`] inserts.
     since_watermark_check: usize,
     /// `PAGECACHE_TAG_DIRTY`: the heads of the dirty folios.
-    dirty: TcbTreeSet<PageKey>,
+    dirty: TcbSet<PageKey>,
     /// `PAGECACHE_TAG_TOWRITE`: the folios a tagged writeback pass set out
     /// to write.
-    towrite: TcbTreeSet<PageKey>,
+    towrite: TcbSet<PageKey>,
     /// `PAGECACHE_TAG_WRITEBACK`: the folios under writeback.
-    writeback: TcbTreeSet<PageKey>,
+    writeback: TcbSet<PageKey>,
 }
 
 /// Folios that a walk of a range looks at under one hold of the cache's lock.
@@ -811,13 +812,13 @@ struct Untagged {
 impl Inner {
     const fn new() -> Self {
         Self {
-            folios: TcbTree::new(),
+            folios: TcbMap::new(),
             resident_pages: 0,
             clock: TcbQueue::new(),
             since_watermark_check: 0,
-            dirty: TcbTreeSet::new(),
-            towrite: TcbTreeSet::new(),
-            writeback: TcbTreeSet::new(),
+            dirty: TcbSet::new(),
+            towrite: TcbSet::new(),
+            writeback: TcbSet::new(),
         }
     }
 
@@ -1087,7 +1088,7 @@ pub fn mapped_clean_pages(from: u64, pages: &mut [MappedPage]) -> (usize, u64) {
         // owner is not dropped under it.
         let (phys, owner) = {
             let mapped = MAPPED_FILE_FOLIOS.lock();
-            let mut entry = mapped.range_from(&next).next();
+            let mut entry = mapped.range(next..).next();
             if entry.is_none() && !wrapped {
                 wrapped = true;
                 entry = mapped.iter().next();
@@ -1276,7 +1277,7 @@ impl PageCache {
 
     /// The head of the slot (resident folio or fill ticket) covering `key`.
     fn containing_key(inner: &Inner, key: PageKey) -> Option<PageKey> {
-        let (base, slot) = inner.folios.last_to(&key)?;
+        let (base, slot) = inner.folios.range(..=key).next_back()?;
         let base = *base;
         if base.fs_id != key.fs_id || base.inode != key.inode {
             return None;
@@ -1322,7 +1323,7 @@ impl PageCache {
         if Self::containing_key(inner, head).is_some() {
             return Probe::Conflict;
         }
-        if inner.folios.range_from(&head).next().is_some_and(|(k, _)| {
+        if inner.folios.range(head..).next().is_some_and(|(k, _)| {
             k.fs_id == head.fs_id && k.inode == head.inode && k.page_off < end
         }) {
             return Probe::Conflict;
@@ -1587,9 +1588,8 @@ impl PageCache {
         if page_count > 1 {
             if let Some((next, _)) = g
                 .folios
-                .range_from(&key)
-                .iter()
-                .find(|(candidate, _)| *candidate != key)
+                .range((Bound::Excluded(key), Bound::Unbounded))
+                .next()
             {
                 let next = *next;
                 if next.fs_id == key.fs_id && next.inode == key.inode && next.page_off < end {
@@ -1939,7 +1939,7 @@ impl PageCache {
             out.reserve(WALK_STEP);
             let mut g = self.inner.lock();
             let inner = &mut *g;
-            walk.take(inner.dirty.range(&walk.next, &walk.hi));
+            walk.take(inner.dirty.range(walk.next..walk.hi));
             for key in walk.keys.drain(..) {
                 inner.dirty.remove(&key);
                 inner.towrite.remove(&key);
@@ -1972,23 +1972,13 @@ impl PageCache {
     /// `mapping_tagged(mapping, PAGECACHE_TAG_DIRTY)`.
     pub(crate) fn mapping_tagged_dirty(&self, fs_id: u32, inode: u64) -> bool {
         let (lo, hi) = inode_bounds(fs_id, inode);
-        self.inner
-            .lock()
-            .dirty
-            .range_inclusive(&lo, &hi)
-            .next()
-            .is_some()
+        self.inner.lock().dirty.range(lo..=hi).next().is_some()
     }
 
     /// `mapping_tagged(mapping, PAGECACHE_TAG_WRITEBACK)`.
     pub(crate) fn mapping_tagged_writeback(&self, fs_id: u32, inode: u64) -> bool {
         let (lo, hi) = inode_bounds(fs_id, inode);
-        self.inner
-            .lock()
-            .writeback
-            .range_inclusive(&lo, &hi)
-            .next()
-            .is_some()
+        self.inner.lock().writeback.range(lo..=hi).next().is_some()
     }
 
     /// Whether any folio of pages `[first_page, end_page)` is under
@@ -2018,7 +2008,7 @@ impl PageCache {
         };
         let g = self.inner.lock();
         let lo = Self::containing_key(&g, lo).unwrap_or(lo);
-        g.writeback.range_inclusive(&lo, &hi).next().is_some()
+        g.writeback.range(lo..=hi).next().is_some()
     }
 
     /// `tag_pages_for_writeback`: tag the folios of pages `first_page..=
@@ -2041,7 +2031,7 @@ impl PageCache {
         let mut g = self.inner.lock();
         let lo = Self::containing_key(&g, lo).unwrap_or(lo);
         let inner = &mut *g;
-        for key in inner.dirty.range_inclusive(&lo, &hi) {
+        for key in inner.dirty.range(lo..=hi) {
             inner.towrite.insert(*key);
         }
     }
@@ -2084,7 +2074,7 @@ impl PageCache {
                     break WritebackGet::Done;
                 }
                 let tag = if tagged { &inner.towrite } else { &inner.dirty };
-                let Some(key) = tag.range_inclusive(&next, &hi).next().copied() else {
+                let Some(key) = tag.range(next..=hi).next().copied() else {
                     break WritebackGet::Done;
                 };
                 let Some(after) = key.page_off.checked_add(1) else {
@@ -2224,7 +2214,7 @@ impl PageCache {
                 if next >= hi {
                     None
                 } else {
-                    g.writeback.range(&next, &hi).next().copied()
+                    g.writeback.range(next..hi).next().copied()
                 }
             };
             let Some(key) = key else {
@@ -2248,7 +2238,11 @@ impl PageCache {
                 let g = self.inner.lock();
                 match after {
                     None => g.writeback.first().copied(),
-                    Some(key) => g.writeback.first_after(&key).copied(),
+                    Some(key) => g
+                        .writeback
+                        .range((Bound::Excluded(key), Bound::Unbounded))
+                        .next()
+                        .copied(),
                 }
             };
             let Some(key) = key else {
@@ -2332,7 +2326,7 @@ impl PageCache {
             mapped.reserve(WALK_STEP);
             let mut pages_dropped = 0;
             let mut g = self.inner.lock();
-            walk.take(g.folios.range(&walk.next, &walk.hi).map(|(key, _)| key));
+            walk.take(g.folios.range(walk.next..walk.hi).map(|(key, _)| key));
             for key in walk.keys.drain(..) {
                 let keep = matches!(
                     g.folios.get(&key).map(|slot| &slot.state),
@@ -2430,7 +2424,7 @@ impl PageCache {
             mapped.reserve(WALK_STEP);
             let mut pages_dropped = 0;
             let mut g = self.inner.lock();
-            walk.take(g.folios.range(&walk.next, &walk.hi).map(|(key, _)| key));
+            walk.take(g.folios.range(walk.next..walk.hi).map(|(key, _)| key));
             for key in walk.keys.drain(..) {
                 let Some(slot) = g.folios.remove(&key) else {
                     continue;
@@ -2504,7 +2498,7 @@ impl PageCache {
             let mut removed: Vec<Arc<CacheFolio>> = Vec::with_capacity(WALK_STEP);
             let mut pages_dropped = 0;
             let mut g = self.inner.lock();
-            walk.take(g.folios.range(&walk.next, &walk.hi).map(|(key, _)| key));
+            walk.take(g.folios.range(walk.next..walk.hi).map(|(key, _)| key));
             for key in walk.keys.drain(..) {
                 let slot = g.folios.get(&key);
                 if !slot.is_some_and(|slot| Self::evictable(slot, usize::MAX)) {

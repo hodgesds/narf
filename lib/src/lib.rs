@@ -56,6 +56,7 @@ pub mod smp_call;
 pub mod sync;
 pub mod sysctl;
 pub mod tcb_arena;
+pub mod tcb_map;
 pub mod tracepoint;
 pub mod waker_list;
 pub mod zeroed;
