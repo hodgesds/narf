@@ -87,8 +87,9 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use narf_arch::barrier::{dma_rmb, dma_wmb};
 use narf_bus::{BusAddr, BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
 use narf_io::DmaBuffer;
@@ -309,22 +310,21 @@ impl Arena {
         let Some((chunk, off)) = self.place(phys, 4) else {
             return;
         };
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: descriptor memory inside the arena; volatile
         // because the controller reads it asynchronously.
         unsafe {
             core::ptr::write_volatile(chunk.cpu_mut_ptr_at::<u32>(off), v);
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
     }
     fn read32(&self, phys: u32) -> u32 {
         let Some((chunk, off)) = self.place(phys, 4) else {
             return 0;
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: as write32.
         let v = unsafe { core::ptr::read_volatile(chunk.cpu_ptr_at::<u32>(off)) };
-        compiler_fence(Ordering::SeqCst);
+        dma_rmb();
         v
     }
     fn write_bytes(&self, phys: u32, bytes: &[u8]) {
@@ -339,7 +339,7 @@ impl Arena {
                 bytes.len(),
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
     }
 }
 
@@ -2396,7 +2396,7 @@ impl LegacyController {
                 );
             }
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         let mut inner = self.inner.lock();
         // Re-validate under the lock; another submit may have

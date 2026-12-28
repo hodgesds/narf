@@ -115,6 +115,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use narf_bus::{map_bar, BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_io::{DmaBuffer, DmaDirection};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -2368,14 +2369,14 @@ impl Sdhci {
         len: usize,
         write_data: Option<&[u8]>,
     ) -> Result<(DmaMode, u64, Option<u64>), SdhciError> {
-        use core::sync::atomic::{compiler_fence, Ordering};
+        use core::sync::atomic::Ordering;
         let mut guard = self.dma.lock();
         let engine = guard.as_mut().ok_or(SdhciError::BadLength)?;
         let mode = engine.mode();
         if let Some(data) = write_data {
             engine.bounce.as_mut_slice()[..len].copy_from_slice(&data[..len]);
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         engine.bounce.sync_for_device(
             0,
             len,
@@ -2385,7 +2386,7 @@ impl Sdhci {
                 DmaDirection::FromDevice
             },
         );
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         let bounce_addr = engine.bounce_addr();
         let table_addr = if mode.is_adma() {
             engine.build_table(len)?;
@@ -2402,12 +2403,11 @@ impl Sdhci {
     /// Complete one DMA chunk: sync the bounce buffer for the CPU
     /// and copy read data out. Short engine-lock phase.
     fn dma_complete_chunk(&self, len: usize, read_out: Option<&mut [u8]>) {
-        use core::sync::atomic::{compiler_fence, Ordering};
         let mut guard = self.dma.lock();
         let Some(engine) = guard.as_mut() else {
             return;
         };
-        compiler_fence(Ordering::SeqCst);
+        dma_rmb();
         engine.bounce.sync_for_cpu(
             0,
             len,
@@ -2417,7 +2417,7 @@ impl Sdhci {
                 DmaDirection::ToDevice
             },
         );
-        compiler_fence(Ordering::SeqCst);
+        dma_rmb();
         if let Some(out) = read_out {
             out[..len].copy_from_slice(&engine.bounce.as_slice()[..len]);
         }

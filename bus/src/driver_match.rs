@@ -2318,6 +2318,9 @@ pub fn module_dma_write(owner: u64, token: u64, handle: u64, off: u64, src: &[u8
         if end > buffer.len() {
             return -22;
         }
+        // Each call is ordered after the ones before it, so a module that
+        // writes a payload and then its descriptor needs no barrier.
+        narf_arch::barrier::dma_wmb();
         // SAFETY: `[start, end)` was checked against the live buffer length;
         // `src` is a disjoint module slice for the duration of this call.
         unsafe {
@@ -2346,6 +2349,9 @@ pub fn module_dma_read(owner: u64, token: u64, handle: u64, off: u64, dst: &mut 
         unsafe {
             core::ptr::copy_nonoverlapping(buffer.as_ptr().add(start), dst.as_mut_ptr(), dst.len())
         };
+        // A module reads the status that completes a slot, then in a later
+        // call what came with it: keep the calls in that order.
+        narf_arch::barrier::dma_rmb();
         0
     })
     .unwrap_or(-22)
@@ -2378,6 +2384,7 @@ pub fn module_dma_wait8(
             narf_time::Deadline::after_ns(timeout_ns),
         );
         if ready {
+            narf_arch::barrier::dma_rmb();
             0
         } else {
             -110

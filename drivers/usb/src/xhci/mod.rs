@@ -68,10 +68,11 @@
 //! after Disable Slot (`reclaim_slot`), and full controller
 //! recovery with live devices (`recover_controller`).
 
-use core::sync::atomic::{compiler_fence, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_arch::barrier::dma_wmb;
 use narf_bus::{
     enable_msix, map_bar, BarKind, BusAddr, BusDevice, BusDeviceCap, BusKind, DeviceId, MmioRegion,
     MsixTable,
@@ -1430,7 +1431,7 @@ impl Xhci {
         self.transfer_events.lock().clear();
 
         // Restart.
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: same.
         unsafe {
             mmio.write32(op_off + OP_USBCMD, USBCMD_RS | USBCMD_INTE);
@@ -2069,7 +2070,7 @@ impl Xhci {
         // Run! Leave INTE=0 for now — arm_interrupts sets USBCMD.INTE and
         // IR_IMAN.IE only after the ISR is registered and CONTROLLERS has
         // this instance, preventing an early MSI from wedging IMAN.IP=1.
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: same.
         unsafe {
             mmio.write32(op_off + OP_USBCMD, USBCMD_RS);
@@ -2367,7 +2368,6 @@ impl Xhci {
             self.mmio
                 .write32(self.op_off + OP_USBCMD, cmd | USBCMD_INTE);
         }
-        compiler_fence(Ordering::SeqCst);
         // Drain and acknowledge whatever latched during bring-up, EINT
         // or not, so edge-triggered MSI/MSI-X never wedges with IP=1.
         let _ = irq::service(&InterruptRegs(self), true);
@@ -3270,7 +3270,6 @@ impl Xhci {
                 dword3,
             );
         }
-        compiler_fence(Ordering::SeqCst);
         self.cmd_ring.sync(trb_off as usize, 16);
         device_dma_barrier();
         *enq_g += 1;
@@ -4949,7 +4948,7 @@ impl Xhci {
                 );
             }
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         self.submit_input_context(input, &mut claim, TRB_TYPE_CONFIGURE_ENDPOINT_CMD)
             .await
@@ -5029,7 +5028,7 @@ impl Xhci {
                 ep0_d1,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         self.evaluate_input(input, &mut claim).await?;
         // Update cache.
@@ -7995,15 +7994,7 @@ fn next_device_generation() -> Result<u64, XhciError> {
 /// Order device-visible DMA, including devices outside ARM's inner-shareable
 /// CPU domain. Cache maintenance remains owned by the host-controller API.
 fn device_dma_barrier() {
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: orders normal-memory DMA against device accesses, no pointers.
-    unsafe {
-        core::arch::asm!("dmb osh", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    core::sync::atomic::fence(Ordering::SeqCst);
-    compiler_fence(Ordering::SeqCst);
+    narf_arch::barrier::dma_mb();
 }
 
 fn bulk_error(error: bulk_owner::Error) -> XhciError {
@@ -8370,7 +8361,6 @@ fn enqueue_normal_on(tr: &DmaBuffer, pcs: &mut u32, enq: &mut usize, phys: u64, 
     unsafe {
         core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off + 12), d3);
     }
-    compiler_fence(Ordering::SeqCst);
     tr.sync(trb_off as usize, 16);
     device_dma_barrier();
     *enq += 1;
@@ -8420,7 +8410,6 @@ fn enqueue_isoch_on(tr: &DmaBuffer, pcs: &mut u32, enq: &mut usize, phys: u64, l
     unsafe {
         core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off + 12), words[3]);
     }
-    compiler_fence(Ordering::SeqCst);
     tr.sync(trb_off as usize, 16);
     device_dma_barrier();
     *enq += 1;

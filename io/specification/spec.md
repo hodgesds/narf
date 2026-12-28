@@ -172,6 +172,10 @@ impl DmaBuffer {
     pub fn sync_for_device(&self, offset: usize, len: usize, dir: DmaDirection);
     pub fn sync_for_cpu(&self, offset: usize, len: usize, dir: DmaDirection);
 }
+/// `arch::barrier`: `dma_wmb`, `dma_rmb`, `dma_mb`. Coherent memory needs no
+/// maintenance, but its accesses still need ordering against the device: the
+/// descriptor before its ownership bit, the completion before its payload.
+pub use narf_arch::barrier;
 /// CPU-only staging for block requests (Linux bio pages), without exposing a
 /// physical DMA address or preventing IOMMU initialization. Hardware consumers
 /// map the pages into their requester's domain; software devices use CPU views.

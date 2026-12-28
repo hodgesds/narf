@@ -20593,6 +20593,54 @@ mod dma_addr_source_guard {
         );
     }
 
+    /// Files whose compiler fences order no memory a device reads: a key wiped
+    /// from the stack, and the fences around one full-system barrier.
+    const COMPILER_FENCE_FILES: &[&str] = &[
+        "drivers/storage/sdhci/src/sdhci/rpmb.rs",
+        "drivers/gpu/src/scanout_access.rs",
+    ];
+
+    /// A driver that means "the device must see this first" needs
+    /// `barrier::dma_wmb` and its siblings. `compiler_fence` in that place
+    /// works on x86_64 and is no barrier at all on aarch64, where the CPU
+    /// reorders what the compiler kept in order. The Intel GPU files use it
+    /// between register accesses, which their accessors order anyway.
+    #[test]
+    fn drivers_do_not_order_a_device_with_a_compiler_fence() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("cargo narf manifest dir has a workspace grandparent")
+            .to_path_buf();
+        let mut files = Vec::new();
+        rust_sources(&root.join("drivers"), &mut files);
+        assert!(files.len() > 100, "the source walk found nothing");
+        let mut offenders = Vec::new();
+        for f in &files {
+            let name = f.strip_prefix(&root).unwrap_or(f).display().to_string();
+            if name.starts_with("drivers/gpu/src/intel_")
+                || COMPILER_FENCE_FILES.contains(&name.as_str())
+            {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            for (n, line) in raw.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or(line);
+                if code.contains(concat!("compiler_", "fence(")) {
+                    offenders.push(format!("{name}:{}", n + 1));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "use narf_arch::barrier or narf_driver_macros::barrier \
+             (dma_wmb/dma_rmb/dma_mb) to order memory against a device:\n{}",
+            offenders.join("\n")
+        );
+    }
+
     #[test]
     fn device_address_is_never_dereferenced() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -49,10 +49,9 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, Ordering};
-
 use crate::amdgpu_kernel_memory::{Allocator, Memory};
+use alloc::vec::Vec;
+use narf_arch::barrier::dma_wmb;
 
 use crate::amdgpu_mqd::MqdProp;
 use crate::amdgpu_pm4::{Pm4Builder, Pm4Error};
@@ -839,7 +838,7 @@ impl GfxContext {
             core::ptr::write_volatile(self.wb.cpu_mut_ptr_at::<u64>(WB_WPTR_OFFSET), payload);
         }
         // The shadow has to be visible before the doorbell announces it.
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: caller-asserted doorbell ownership.
         unsafe { self.ring.ring_doorbell(bar2) };
     }
@@ -1063,7 +1062,7 @@ impl GfxContext {
         unsafe {
             self.ring.submit(&staging, self.ring_rptr())?;
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         Ok(Fence { seq })
     }
@@ -2011,7 +2010,7 @@ impl ComputeContext {
             core::ptr::write_volatile(self.wb.cpu_mut_ptr_at::<u64>(WB_WPTR_OFFSET), payload);
         }
         // The shadow has to be visible before the doorbell announces it.
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: caller-asserted doorbell ownership.
         unsafe { self.ring.ring_doorbell(bar2) };
     }
@@ -2046,7 +2045,7 @@ impl ComputeContext {
         unsafe {
             self.ring.submit(&staging, self.ring_rptr())?;
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         Ok(Fence { seq })
     }

@@ -56,12 +56,12 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
 use core::sync::atomic::{
-    compiler_fence, AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
-    Ordering,
+    AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
 use core::task::{Context, Poll, Waker};
 
 use narf_bus::MmioRegion;
+use narf_driver_macros::barrier::dma_wmb;
 use narf_io::pool::DmaPool;
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
@@ -647,7 +647,7 @@ impl IoQueue {
         // Publish the PRP list / payload before the state that lets a
         // completion (or teardown) act on the slot, and before the SQE +
         // doorbell that let the device fetch them.
-        compiler_fence(Ordering::Release);
+        dma_wmb();
         slot.state.store(INFLIGHT, Ordering::Release);
         let now_in_flight = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
         self.peak_in_flight
