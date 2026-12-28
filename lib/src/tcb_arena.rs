@@ -1305,6 +1305,17 @@ impl<T> TcbDeque<T> {
         self.len -= 1;
         Some(value)
     }
+    /// Put `value` at logical `index`, shifting the tail up
+    /// (`VecDeque::insert` parity). Panics past the end.
+    pub fn insert(&mut self, index: usize, value: T) {
+        assert!(index <= self.len, "TcbDeque insert out of bounds");
+        self.push_back(value);
+        let cap = self.buf.capacity();
+        for i in (index + 1..self.len).rev() {
+            let (a, b) = ((self.head + i - 1) % cap, (self.head + i) % cap);
+            self.buf.as_mut_slice().swap(a, b);
+        }
+    }
     pub fn contains(&self, value: &T) -> bool
     where
         T: PartialEq,

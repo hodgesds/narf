@@ -114,7 +114,7 @@ use core::task::{Context, Poll, Waker};
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use narf_lib::tcb_arena::TcbVec;
-use narf_lib::tcb_map::{TcbMap, TcbQueue, TcbSet};
+use narf_lib::tcb_map::{TcbMap, TcbSet};
 
 use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
@@ -734,6 +734,33 @@ impl Slot {
 /// page of each.
 type MappedFolios = Vec<(u64, Arc<CacheFolio>)>;
 
+/// The CLOCK ring: a queue in a tree, as it has a row for each folio there is.
+#[derive(Debug, Default)]
+struct Clock {
+    /// By the order they went in.
+    rows: TcbMap<u64, (PageKey, u64)>,
+    next: u64,
+}
+
+impl Clock {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn push_back(&mut self, row: (PageKey, u64)) {
+        self.rows.insert(self.next, row);
+        self.next += 1;
+    }
+
+    fn pop_front(&mut self) -> Option<(PageKey, u64)> {
+        self.rows.pop_first().map(|(_, row)| row)
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&(PageKey, u64)) -> bool) {
+        self.rows.retain(|_, row| keep(row));
+    }
+}
+
 /// Arena-backed throughout (#5565): fills, faults, writeback
 /// and reclaim all grow/shrink this index from different
 /// domains; no buffer here may key to any of them. Folio
@@ -748,7 +775,7 @@ struct Inner {
     /// giving referenced pages a second chance (bit cleared + requeued)
     /// and evicting the first cold, clean page it meets. An entry whose number
     /// is not that of the key's slot is stale: that folio is gone.
-    clock: TcbQueue<(PageKey, u64)>,
+    clock: Clock,
     /// Inserts since the last free-memory watermark probe. The probe
     /// reads the frame allocator (a lock + sum), so it is rate-limited
     /// to once per [`WATERMARK_CHECK_INTERVAL`] inserts.
@@ -814,7 +841,7 @@ impl Inner {
         Self {
             folios: TcbMap::new(),
             resident_pages: 0,
-            clock: TcbQueue::new(),
+            clock: Clock::default(),
             since_watermark_check: 0,
             dirty: TcbSet::new(),
             towrite: TcbSet::new(),

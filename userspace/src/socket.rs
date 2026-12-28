@@ -19752,12 +19752,7 @@ fn smoke_wired_tcp_vector_syscalls_preserve_errors_and_prefixes() -> TestResult 
             if call(Syscall::Writev.raw(), vector) != Some(4) {
                 return Err("TCP writev did not return the accepted cross-iovec prefix");
             }
-            if !__with_tcb(id, |t| {
-                let (a, b) = t.send_buf.unsent_slices(4);
-                a.iter().chain(b).copied().eq(b"abcd".iter().copied())
-            })
-            .unwrap()
-            {
+            if !__with_tcb(id, |t| t.send_buf.unsent(4).flatten().eq(b"abcd")).unwrap() {
                 return Err("TCP writev changed bytes across an iovec boundary");
             }
             if call(Syscall::Writev.raw(), vector) != Some(-11) {

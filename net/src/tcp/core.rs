@@ -42,7 +42,6 @@ extern crate alloc;
 
 use crate::tcb_map::TcbMap;
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -50,6 +49,7 @@ use core::net::{IpAddr, SocketAddr};
 use core::ops::Bound;
 use core::sync::atomic::{AtomicU32, Ordering};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbQueue;
 
 use narf_capabilities::{Cap, Grant};
 use narf_lib::errno;
@@ -347,7 +347,7 @@ pub struct Tcb {
 
     // ── Retransmit ──
     pub rtt: RttEstimator,
-    pub retx_queue: VecDeque<OutSeg>,
+    pub retx_queue: TcbQueue<OutSeg>,
     /// Cycles at which the transmit timer should fire (`icsk_timeout`);
     /// [`LossState::timer`] says what it stands for. 0 = not armed.
     pub retx_deadline_cycles: u64,
@@ -457,7 +457,7 @@ pub struct Tcb {
     // ── Listen-queue + accept-queue (passive open) ──
     /// When this TCB is in LISTEN state: queue of fully-established
     /// child TCB ids waiting for `tcp_accept`.
-    pub accept_queue: VecDeque<u32>,
+    pub accept_queue: TcbQueue<u32>,
     /// Max accept-queue depth.
     pub backlog: usize,
     /// When this TCB is in LISTEN state: SYN-RECEIVED children charged
@@ -1330,7 +1330,7 @@ impl Tcb {
             ignores_path_mtu: false,
             tx_wait_start_cycles: 0,
             rtt: recovery::init_rtt(),
-            retx_queue: VecDeque::new(),
+            retx_queue: TcbQueue::new(),
             retx_deadline_cycles: 0,
             rto_count: 0,
             loss: LossState::new(iss),
@@ -1375,7 +1375,7 @@ impl Tcb {
             fin_sent: false,
             fin_seq: 0,
             fin_received: false,
-            accept_queue: VecDeque::new(),
+            accept_queue: TcbQueue::new(),
             backlog: 0,
             syn_queue_len: 0,
             listen_stopped: false,
@@ -4967,10 +4967,46 @@ fn iface_for_tcb(t: &Tcb) -> Option<crate::iface::NetIfaceSnapshot> {
     route.ok().map(|(dev, _)| dev)
 }
 
+/// What the headers of a connection's segments say, taken from it before a frame
+/// is built: a super-frame is long, and encrypted here for kTLS, so that is done
+/// with the connection unlocked.
+struct FrameEnds {
+    tls_tx: Option<Arc<crate::ktls::device::TlsDevCtx>>,
+    /// The transmit queue it is bound to.
+    tx_queue: Option<u16>,
+    info: crate::iface::TxSkbInfo,
+    is_ipv6: bool,
+    local_addr: [u8; 4],
+    local_addr6: [u8; 16],
+    local_port: u16,
+    remote_addr: [u8; 4],
+    remote_addr6: [u8; 16],
+    remote_port: u16,
+    remote_mac: [u8; 6],
+}
+
+impl FrameEnds {
+    fn of(t: &Tcb) -> Self {
+        Self {
+            tls_tx: t.tls_tx.clone(),
+            tx_queue: t.tx_bind.as_ref().map(|bind| bind.queue),
+            info: tcb_skb_info(t),
+            is_ipv6: t.is_ipv6,
+            local_addr: t.local_addr,
+            local_addr6: t.local_addr6,
+            local_port: t.local_port,
+            remote_addr: t.remote_addr,
+            remote_addr6: t.remote_addr6,
+            remote_port: t.remote_port,
+            remote_mac: t.remote_mac,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_tcb_frame(
     dev: &iface::NetIfaceSnapshot,
-    t: &Tcb,
+    t: &FrameEnds,
     src_mac: [u8; 6],
     seq: u32,
     ack: u32,
@@ -5017,9 +5053,7 @@ fn build_tcb_frame(
         // the queue the binding then takes — as Linux picks a socket's
         // queue once (`netdev_pick_tx`) for every skb it sends.
         let bound = t
-            .tx_bind
-            .as_ref()
-            .map(|bind| bind.queue)
+            .tx_queue
             .filter(|&queue| usize::from(queue) < dev.tx_pool_queues());
         let frame = if let Some(queue) = bound {
             dev.tx_acquire_on_queue(total, queue)
@@ -5030,7 +5064,7 @@ fn build_tcb_frame(
                 t.remote_addr6,
                 t.local_port,
                 t.remote_port,
-                tcb_skb_info(t),
+                t.info,
             )
         } else {
             dev.tx_acquire_ipv4_flow(
@@ -5039,7 +5073,7 @@ fn build_tcb_frame(
                 t.remote_addr,
                 t.local_port,
                 t.remote_port,
-                tcb_skb_info(t),
+                t.info,
             )
         };
         if let Some(mut f) = frame {
@@ -5169,9 +5203,10 @@ fn send_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool) {
     // Recorded before it is sent: over a loopback the answer is processed
     // before the transmission returns.
     record_syn(&mut arc.lock(), flags);
+    let ends = FrameEnds::of(&arc.lock());
     let frame = build_tcb_frame(
         &iface,
-        &arc.lock(),
+        &ends,
         iface.mac,
         our_iss,
         if ack_too { ack } else { 0 },
@@ -5217,9 +5252,10 @@ fn send_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>, extra_flags: u8) {
         t.delayed_ack_deadline_cycles = 0;
         (acceptable_seq(&t), t.rcv_nxt, window, opts, dsack)
     };
+    let ends = FrameEnds::of(&arc.lock());
     let frame = build_tcb_frame(
         &iface,
-        &arc.lock(),
+        &ends,
         iface.mac,
         seq,
         ack,
@@ -5277,9 +5313,10 @@ fn send_rst(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32, ack: u32, ack_flag: bool)
     } else {
         FLAG_RST
     };
+    let ends = FrameEnds::of(&arc.lock());
     let frame = build_tcb_frame(
         &iface,
-        &arc.lock(),
+        &ends,
         iface.mac,
         seq,
         ack,
@@ -5344,9 +5381,10 @@ fn send_data(
     let csum_off = tso.is_some() || egress.dev.offloads.tx_checksum;
     let urgent_ptr = segment_urgent_ptr(&arc.lock(), seq, payload.len());
     let urg_flag = if urgent_ptr != 0 { FLAG_URG } else { 0 };
+    let ends = FrameEnds::of(&arc.lock());
     let frame = build_tcb_frame(
         &egress.dev,
-        &arc.lock(),
+        &ends,
         egress.mac,
         seq,
         ack,
@@ -5602,6 +5640,29 @@ fn retransmit_head(t: &Tcb) -> (u32, Vec<u8>, u8) {
     retransmit_at(t, t.snd_una)
 }
 
+/// A copy of the next `take` bytes to send ([`copy_stream`]).
+fn copy_unsent(t: &Tcb, take: usize, mss: usize) -> Vec<u8> {
+    let take = take.min(t.send_buf.unsent_len());
+    copy_stream(t, t.send_buf.sent_offset, take, mss)
+}
+
+/// A copy of the `take` bytes of the send queue from `offset` on. It is made
+/// under the connection lock, where there may be no memory for all of a
+/// super-frame: then it is fewer segments of `mss`, or a part of one.
+fn copy_stream(t: &Tcb, offset: usize, mut take: usize, mss: usize) -> Vec<u8> {
+    let mut copy = Vec::new();
+    while copy.try_reserve_exact(take).is_err() {
+        take = match take > mss {
+            true => (take / 2).next_multiple_of(mss.max(1)),
+            false => take / 2,
+        };
+    }
+    for piece in t.send_buf.bytes_at(offset, take) {
+        copy.extend_from_slice(piece);
+    }
+    copy
+}
+
 /// [`retransmit_head`] at an arbitrary unacknowledged sequence number.
 ///
 /// Only what was sent before: bytes past `snd_nxt` that Nagle or the window
@@ -5615,7 +5676,6 @@ fn retransmit_head(t: &Tcb) -> (u32, Vec<u8>, u8) {
 /// record that starts elsewhere: that put wrong data under a sequence number.
 fn retransmit_at(t: &Tcb, seq: u32) -> (u32, Vec<u8>, u8) {
     let off = seq.wrapping_sub(t.send_buf.unacked_head_seq) as usize;
-    let (a, b) = t.send_buf.full_slices();
     let sent = match seq_lt(seq, t.snd_nxt) {
         true => t.snd_nxt.wrapping_sub(seq) as usize,
         false => 0,
@@ -5624,17 +5684,17 @@ fn retransmit_at(t: &Tcb, seq: u32) -> (u32, Vec<u8>, u8) {
         0 if seq == t.snd_una => usize::MAX,
         room => room,
     };
-    let n = (a.len() + b.len())
+    let n = t
+        .send_buf
+        .len()
         .saturating_sub(off)
         .min(recovery::resend_len(t, seq, send_mss(t)) as usize)
         .min(sent)
         .min(room)
         // Up to the next range the peer already has.
         .min(t.scoreboard.run_from(seq).unwrap_or(u32::MAX) as usize);
-    let mut payload = Vec::with_capacity(n);
-    for i in off..off + n {
-        payload.push(if i < a.len() { a[i] } else { b[i - a.len()] });
-    }
+    let payload = copy_stream(t, off, n, n);
+    let n = payload.len();
     let end = seq.wrapping_add(n as u32);
     let fin_on_wire = t
         .retx_queue
@@ -5870,9 +5930,10 @@ fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>, mut t: IrqSafeSpinLockGuard<
     let (sent, refused) = match iface {
         None => (false, false),
         Some(iface) => {
+            let ends = FrameEnds::of(&arc.lock());
             let frame = build_tcb_frame(
                 &iface,
-                &arc.lock(),
+                &ends,
                 iface.mac,
                 seq,
                 ack,
@@ -5968,9 +6029,10 @@ fn tick_persist(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     let Some(iface) = iface else {
         return;
     };
+    let ends = FrameEnds::of(&arc.lock());
     let frame = build_tcb_frame(
         &iface,
-        &arc.lock(),
+        &ends,
         iface.mac,
         seq,
         ack,
@@ -6066,9 +6128,10 @@ fn tick_keepalive(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         let window = effective_advertised_window(&mut t);
         (t.snd_una.wrapping_sub(1), window, opts, t.rcv_nxt)
     };
+    let ends = FrameEnds::of(&arc.lock());
     let frame = build_tcb_frame(
         &iface,
-        &arc.lock(),
+        &ends,
         iface.mac,
         seq,
         ack,
@@ -6207,19 +6270,16 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                 }
                 let starting_seq = t.send_buf.seq_at_sent_offset();
                 while remaining > 0 {
-                    let take = remaining.min(seg_cap);
-                    let (a, b) = t.send_buf.unsent_slices(take as usize);
-                    let mut chunk = Vec::new();
-                    if chunk.try_reserve_exact(take as usize).is_err() {
-                        break;
-                    }
-                    chunk.extend_from_slice(a);
-                    chunk.extend_from_slice(b);
+                    let take = remaining.min(seg_cap) as usize;
+                    let chunk = copy_unsent(&t, take, mss as usize);
                     if chunk.is_empty() {
                         break;
                     }
                     t.send_buf.mark_sent(chunk.len());
-                    remaining = remaining.saturating_sub(chunk.len() as u32);
+                    remaining = match chunk.len() == take {
+                        true => remaining.saturating_sub(take as u32),
+                        false => 0,
+                    };
                     chunks.push(chunk);
                 }
                 if chunks.is_empty() {
@@ -6453,15 +6513,9 @@ fn pump_send_queued_once(
                 (t.fin_seq, Vec::new())
             } else {
                 let seq = t.send_buf.seq_at_sent_offset();
-                let (a, b) = t.send_buf.unsent_slices(take as usize);
-                let mut payload = Vec::new();
-                if payload.try_reserve_exact(take as usize).is_err() {
-                    recovery::check_probe_timer(&mut t);
-                    return;
-                }
-                payload.extend_from_slice(a);
-                payload.extend_from_slice(b);
+                let payload = copy_unsent(&t, take as usize, mss as usize);
                 if payload.is_empty() {
+                    recovery::check_probe_timer(&mut t);
                     return;
                 }
                 t.send_buf.mark_sent(payload.len());
@@ -6702,9 +6756,10 @@ fn send_data_queued(
     let csum_off = tso.is_some() || egress.dev.offloads.tx_checksum;
     let urgent_ptr = segment_urgent_ptr(&arc.lock(), seq, payload.len());
     let urg_flag = if urgent_ptr != 0 { FLAG_URG } else { 0 };
+    let ends = FrameEnds::of(&arc.lock());
     let frame = build_tcb_frame(
         &egress.dev,
-        &arc.lock(),
+        &ends,
         egress.mac,
         seq,
         ack,
@@ -8091,7 +8146,7 @@ fn enter_time_wait(t: &mut Tcb) {
     t.tcp_timer_reduce();
     let limit = t.send_buf.limit;
     t.send_buf = SendBuf::new(limit, t.snd_nxt);
-    t.retx_queue = VecDeque::new();
+    t.retx_queue = TcbQueue::new();
     t.flightsize = 0;
     t.retx_deadline_cycles = 0;
     t.persist_deadline_cycles = 0;
@@ -8350,7 +8405,7 @@ fn handle_ack(
         recovery::sacktag(&mut t, &fresh, now, &mut flags, &mut delivered);
     }
     // Cumulative ACK math.
-    let mut acked_tstamps = Vec::new();
+    let mut acked_tstamps = TcbQueue::new();
     if flags.advanced {
         t.snd_una = ack;
         t.bytes_acked = t
@@ -8569,9 +8624,10 @@ fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, tail: Option<u32>) -> bool {
     };
     let iface = iface_for_tcb(&arc.lock());
     let sent = iface.is_some_and(|iface| {
+        let ends = FrameEnds::of(&arc.lock());
         let frame = build_tcb_frame(
             &iface,
-            &arc.lock(),
+            &ends,
             iface.mac,
             seq,
             ack,
@@ -8647,11 +8703,7 @@ fn arrived_before(t: &Tcb, seq: u32, end: u32) -> Option<SackBlock> {
         // Out of the window: it is dropped unseen.
         return None;
     }
-    t.recv_buf
-        .sack_blocks()
-        .iter()
-        .filter_map(|held| held.overlap(seq, end))
-        .min_by_key(|part| part.left.wrapping_sub(next))
+    t.recv_buf.held_in(seq, end)
 }
 
 /// Queue an arrived payload. Returns `true` if it advanced `rcv_nxt`
@@ -8693,10 +8745,11 @@ fn enqueue_recv(
         let wnd = t.rcv_wnd;
         t.rcv_space.measure_window(new_rcv, wnd, mstamp_us());
     } else {
-        // Out-of-order segment: report the range it is held in. One dropped
-        // for want of a window is held nowhere, and is not SACKed.
-        let blocks = t.recv_buf.sack_blocks();
-        if let Some(held) = blocks.iter().find(|held| held.contains(seq)) {
+        // `tcp_sack_new_ofo_skb`: report an out-of-order segment, which joins
+        // the ranges next to it. One dropped for want of a window is held
+        // nowhere, and is not SACKed.
+        let held = t.recv_buf.held_in(seq, end);
+        if let Some(held) = held.filter(|held| held.left == seq) {
             t.sack_book.add_range(held.left, held.right);
         }
     }
@@ -9018,7 +9071,7 @@ pub fn __tcb_frame_pool_queue_for_test(
 ) -> Option<(u16, Vec<u8>)> {
     let frame = build_tcb_frame(
         dev,
-        t,
+        &FrameEnds::of(t),
         dev.mac,
         t.snd_nxt,
         t.rcv_nxt,

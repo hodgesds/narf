@@ -39,12 +39,12 @@
 //! and the `write_space` work).
 
 use crate::tcb_map::TcbMap;
-use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbQueue;
 
 use super::state::{XfrmState, EAGAIN, EINVAL, EMSGSIZE, ENOBUFS, ENOENT, EOPNOTSUPP};
 use super::uapi::*;
@@ -70,7 +70,7 @@ pub const MSG_DONTWAIT: u32 = 0x40;
 struct Rx {
     /// Bytes of an incomplete message.
     buf: Vec<u8>,
-    ike: VecDeque<Vec<u8>>,
+    ike: TcbQueue<Vec<u8>>,
     ike_bytes: usize,
     /// `sk_err` set by the parser (`strp_abort_strp`) or the connection.
     err: i32,
@@ -90,7 +90,7 @@ struct Ctx {
     /// with `try_lock` from the output path (`tx_running`).
     tx: IrqSafeSpinLock<Vec<u8>>,
     /// `ctx->out_queue`.
-    out_queue: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
+    out_queue: IrqSafeSpinLock<TcbQueue<Vec<u8>>>,
 }
 
 static CTXS: IrqSafeSpinLock<TcbMap<u32, Arc<Ctx>>> = IrqSafeSpinLock::new(TcbMap::new());
@@ -130,7 +130,7 @@ pub fn attach(net_ns_id: u64, tcb: u32) -> Result<(), i32> {
         family,
         rx: IrqSafeSpinLock::new(Rx::default()),
         tx: IrqSafeSpinLock::new(Vec::new()),
-        out_queue: IrqSafeSpinLock::new(VecDeque::new()),
+        out_queue: IrqSafeSpinLock::new(TcbQueue::new()),
     });
     {
         let mut m = CTXS.lock();

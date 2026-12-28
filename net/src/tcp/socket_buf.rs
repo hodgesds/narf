@@ -6,7 +6,7 @@
 //!
 //! ## Send buffer
 //!
-//! `SendBuf` is a contiguous-ish byte queue (`VecDeque<u8>`) that
+//! `SendBuf` is a byte queue in pages ([`ByteQueue`]) that
 //! the user writes into via `tcp_send` and the stack drains into
 //! the wire. We track `unacked_head_seq` — the sequence number of
 //! the first unacked byte — so segments can be rebuilt for
@@ -21,16 +21,17 @@
 //!
 //! - `in_order`: byte queue contiguous with the user-visible
 //!   `rcv_nxt`. The user drains this via `tcp_recv`.
-//! - `out_of_order`: a list of `Segment`s keyed by sequence
-//!   number for the gap-fill flow.
+//! - `out_of_order`: pieces that do not overlap, in the order of
+//!   the stream, for the gap-fill flow.
 //!
 //! When a segment arrives:
 //!
 //! 1. If `seq == rcv_nxt`, push into `in_order`, advance
 //!    `rcv_nxt`, then try to drain consecutive out-of-order
 //!    segments into `in_order`.
-//! 2. Else queue into `out_of_order`. Merge with existing
-//!    segments where ranges overlap or abut.
+//! 2. Else queue into `out_of_order` what of it is not there yet.
+//!    Data that came is never moved to a longer piece, but for
+//!    tiny ones that are joined.
 //!
 //! ## Window math
 //!
@@ -45,8 +46,13 @@
 
 extern crate alloc;
 
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::ops::Bound;
+
+use narf_lib::byte_queue::ByteQueue;
+use narf_lib::tcb_map::TcbMap;
+
+use super::sack::SackBlock;
 
 /// Default receive buffer size — 256 KiB matches the spec
 /// requirement and slots into the wscale=7 ceiling cleanly.
@@ -54,48 +60,12 @@ pub const DEFAULT_RCV_BUF: usize = 256 * 1024;
 /// Default send buffer size — same convention.
 pub const DEFAULT_SND_BUF: usize = 256 * 1024;
 
-/// Storage that a byte queue keeps when little or nothing is in it.
-const RING_KEPT: usize = 4096;
-
-/// The storage that `ring` should have for `n` more bytes: when they do not fit
-/// twice what it has, but not more than `limit` if they fit in that.
-pub fn ring_capacity_for(ring: &VecDeque<u8>, n: usize, limit: usize) -> usize {
-    let (need, now) = (ring.len() + n, ring.capacity());
-    if need <= now {
-        now
-    } else {
-        need.max(now.saturating_mul(2).min(limit))
-    }
-}
-
-/// Give `ring` storage for `capacity` bytes, if it has less.
-fn ring_reserve(ring: &mut VecDeque<u8>, capacity: usize) {
-    if capacity > ring.capacity() {
-        ring.reserve_exact(capacity - ring.len());
-    }
-}
-
-/// Bytes have left `ring`: free storage of which no more than a quarter is used.
-/// What a queue holds is charged to its socket, and a connection that once had
-/// a large one would hold it for good.
-pub fn ring_trim(ring: &mut VecDeque<u8>) {
-    let (len, capacity) = (ring.len(), ring.capacity());
-    if capacity <= RING_KEPT || len > capacity / 4 {
-        return;
-    }
-    if len == 0 {
-        *ring = VecDeque::new();
-    } else {
-        ring.shrink_to((capacity / 2).max(RING_KEPT));
-    }
-}
-
 /// Send-side byte buffer. `unacked_head_seq` is the sequence
 /// number of `bytes[0]`; bytes ahead of `next_send_offset` are
 /// queued-but-unsent.
 #[derive(Debug)]
 pub struct SendBuf {
-    bytes: VecDeque<u8>,
+    bytes: ByteQueue,
     /// Sequence number of the first byte in `bytes` (the oldest
     /// unacked byte).
     pub unacked_head_seq: u32,
@@ -116,7 +86,7 @@ impl SendBuf {
     pub fn new(limit: usize, isn: u32) -> Self {
         Self {
             // Grown on demand: an idle or TIME-WAIT connection holds no buffer.
-            bytes: VecDeque::new(),
+            bytes: ByteQueue::new(),
             unacked_head_seq: isn,
             sent_offset: 0,
             limit,
@@ -129,24 +99,35 @@ impl SendBuf {
         let cap = self.limit.saturating_sub(self.bytes.len());
         let n = data.len().min(cap);
         self.reserve(self.capacity_for(n));
-        self.push(&data[..n]);
-        n
+        self.push(&data[..n])
     }
 
-    /// Queue all of `data`, whatever the limit.
-    pub fn push(&mut self, data: &[u8]) {
-        // One block copy (`skb_copy_to_page_nocache`), not a push per byte:
+    /// Queue `data`, whatever the limit. Returns how much of it there was memory
+    /// for.
+    pub fn push(&mut self, data: &[u8]) -> usize {
+        // Block copies (`skb_copy_to_page_nocache`), not a push per byte:
         // this runs under the connection lock on every `send(2)`.
-        self.bytes.extend(data);
+        self.bytes.push(data)
     }
 
-    /// See [`ring_capacity_for`].
+    /// The storage it should have for `n` more bytes ([`ByteQueue::capacity_for`]).
     pub fn capacity_for(&self, n: usize) -> usize {
-        ring_capacity_for(&self.bytes, n, self.limit)
+        self.bytes.capacity_for(n, self.limit)
     }
 
+    /// The storage that `n` more bytes need at least.
+    pub fn least_capacity(&self, n: usize) -> usize {
+        self.bytes.least_capacity(n)
+    }
+
+    /// How many bytes fit in the storage it has.
+    pub fn room(&self) -> usize {
+        self.bytes.room()
+    }
+
+    /// Get storage for `capacity` bytes, or what of that there is memory for.
     pub fn reserve(&mut self, capacity: usize) {
-        ring_reserve(&mut self.bytes, capacity);
+        self.bytes.try_reserve(capacity);
     }
 
     /// Bytes of storage currently allocated.
@@ -175,36 +156,16 @@ impl SendBuf {
         self.sent_offset
     }
 
-    /// Borrow the up-to-`n`-byte slice of unsent data starting at
-    /// `sent_offset`. Returns two slices since the underlying
-    /// VecDeque can wrap.
-    pub fn unsent_slices(&self, n: usize) -> (&[u8], &[u8]) {
-        let (a, b) = self.bytes.as_slices();
-        let off = self.sent_offset;
-        let take = self.unsent_len().min(n);
-        if off >= a.len() {
-            let bo = off - a.len();
-            let avail = b.len().saturating_sub(bo);
-            let t = take.min(avail);
-            (&b[bo..bo + t], &[])
-        } else {
-            let avail_a = a.len() - off;
-            if take <= avail_a {
-                (&a[off..off + take], &[])
-            } else {
-                let from_b = take - avail_a;
-                (&a[off..], &b[..from_b])
-            }
-        }
+    /// The unsent bytes, at most `n` of them, piece by piece.
+    pub fn unsent(&self, n: usize) -> impl Iterator<Item = &[u8]> + '_ {
+        self.bytes.slices(self.sent_offset, n)
     }
 
-    /// Borrow the entire buffer (sent + unsent, unacked) as two
-    /// contiguous slices from the underlying VecDeque ring. Used
-    /// when retransmitting data at an arbitrary offset into the
-    /// buffer (e.g. selective retransmit). The slices together
-    /// cover bytes `[unacked_head_seq, unacked_head_seq + len)`.
-    pub fn full_slices(&self) -> (&[u8], &[u8]) {
-        self.bytes.as_slices()
+    /// The `n` bytes from `offset` on (sent or unsent), piece by piece: byte 0 is
+    /// that at `unacked_head_seq`. Used when retransmitting data at an arbitrary
+    /// offset into the buffer (e.g. selective retransmit).
+    pub fn bytes_at(&self, offset: usize, n: usize) -> impl Iterator<Item = &[u8]> + '_ {
+        self.bytes.slices(offset, n)
     }
 
     /// Mark `n` bytes from `sent_offset` as in-flight. Caller
@@ -226,9 +187,9 @@ impl SendBuf {
         // Bytes ack'd = ack_seq - unacked_head_seq (wrap-aware).
         let n = ack_seq.wrapping_sub(self.unacked_head_seq) as usize;
         let n = n.min(self.bytes.len());
-        // Dropping an acknowledged prefix only moves the ring head.
-        self.bytes.drain(..n);
-        ring_trim(&mut self.bytes);
+        // Dropping an acknowledged prefix only moves the head.
+        self.bytes.consume(n);
+        self.bytes.trim();
         self.unacked_head_seq = self.unacked_head_seq.wrapping_add(n as u32);
         self.sent_offset = self.sent_offset.saturating_sub(n);
         n
@@ -241,26 +202,28 @@ impl SendBuf {
     }
 }
 
-/// One contiguous segment of out-of-order received data.
-#[derive(Clone, Debug)]
-struct OoSegment {
-    seq: u32,
-    data: Vec<u8>,
-}
-
-impl OoSegment {
-    fn end_seq(&self) -> u32 {
-        self.seq.wrapping_add(self.data.len() as u32)
-    }
-}
+/// What an out-of-order segment takes beside its data.
+const SEGMENT: usize = size_of::<(i64, Vec<u8>)>();
+/// The most that one piece of out-of-order data holds: a merged segment may have
+/// 64 KiB, and it is copied under the connection lock.
+const PIECE: usize = 16 * 1024;
+/// Small segments are joined up to this length (`tcp_try_coalesce`): there may be
+/// one for every byte.
+const JOINED: usize = 2048;
 
 /// Receive buffer + reassembly book.
 #[derive(Debug, Default)]
 pub struct RecvBuf {
     /// Contiguous in-order data the user can read.
-    in_order: VecDeque<u8>,
-    /// Out-of-order segments waiting to be stitched in.
-    out_of_order: Vec<OoSegment>,
+    in_order: ByteQueue,
+    /// `tp->out_of_order_queue`: data that waits to be stitched in, by where in
+    /// the stream it starts ([`Self::place`]). No two pieces overlap.
+    out_of_order: TcbMap<i64, Vec<u8>>,
+    /// Bytes in `out_of_order`, and what they take.
+    ooo_len: usize,
+    ooo_held: usize,
+    /// RCV.NXT as a place in the stream, whose low 32 bits are the sequence number.
+    next: i64,
     /// Receive-buffer capacity in bytes.
     pub limit: usize,
 }
@@ -268,9 +231,28 @@ pub struct RecvBuf {
 impl RecvBuf {
     pub fn new(limit: usize) -> Self {
         Self {
-            in_order: VecDeque::new(),
-            out_of_order: Vec::new(),
             limit,
+            ..Self::default()
+        }
+    }
+
+    /// The place in the stream that has the sequence number `seq`: the one next to
+    /// RCV.NXT, as sequence numbers come round again.
+    fn place(&self, seq: u32) -> i64 {
+        self.next + i64::from(seq.wrapping_sub(self.next as u32) as i32)
+    }
+
+    /// Put a piece in at a place where there is none.
+    fn put_piece(&mut self, at: i64, data: Vec<u8>) {
+        self.ooo_len += data.len();
+        self.ooo_held += data.capacity() + SEGMENT;
+        self.out_of_order.insert(at, data);
+    }
+
+    fn take_piece(&mut self, at: i64) {
+        if let Some(data) = self.out_of_order.remove(&at) {
+            self.ooo_len -= data.len();
+            self.ooo_held -= data.capacity() + SEGMENT;
         }
     }
 
@@ -301,18 +283,26 @@ impl RecvBuf {
         // pop per byte held the connection lock, with interrupts off, for the
         // whole of a 64 KiB read while the RX path waited to queue segments.
         let n = self.peek(dst);
-        self.in_order.drain(..n);
-        ring_trim(&mut self.in_order);
+        self.in_order.consume(n);
+        self.in_order.trim();
         n
     }
 
-    /// See [`ring_capacity_for`]: of the in-order queue.
+    /// The storage that the in-order queue should have for `n` more bytes
+    /// ([`ByteQueue::capacity_for`]).
     pub fn capacity_for(&self, n: usize) -> usize {
-        ring_capacity_for(&self.in_order, n, self.limit)
+        self.in_order.capacity_for(n, self.limit)
     }
 
+    /// The storage that `n` more bytes in order need at least.
+    pub fn least_capacity(&self, n: usize) -> usize {
+        self.in_order.least_capacity(n)
+    }
+
+    /// Get storage for `capacity` bytes in order, or what of that there is memory
+    /// for.
     pub fn reserve(&mut self, capacity: usize) {
-        ring_reserve(&mut self.in_order, capacity);
+        self.in_order.try_reserve(capacity);
     }
 
     /// Storage of the in-order queue alone.
@@ -322,12 +312,7 @@ impl RecvBuf {
 
     /// Bytes that wait: for the reader, or for those missing before them.
     pub fn queued(&self) -> usize {
-        self.in_order.len()
-            + self
-                .out_of_order
-                .iter()
-                .map(|s| s.data.len())
-                .sum::<usize>()
+        self.in_order.len() + self.ooo_len
     }
 
     /// `tcp_prune_ofo_queue`: forget the last out-of-order segments that lie past
@@ -336,13 +321,17 @@ impl RecvBuf {
     /// peer sends them again.
     pub fn prune_out_of_order(&mut self, seq: u32) -> bool {
         let goal = self.limit / 8;
+        let seq = self.place(seq);
         let mut pruned = 0;
         while pruned <= goal {
-            match self.out_of_order.last() {
-                Some(last) if seq_gt(last.seq, seq) => pruned += last.data.len(),
+            let last = match self.out_of_order.last_key_value() {
+                Some((at, data)) if *at > seq => {
+                    pruned += data.len();
+                    *at
+                }
                 _ => break,
-            }
-            self.out_of_order.pop();
+            };
+            self.take_piece(last);
         }
         pruned != 0
     }
@@ -350,33 +339,22 @@ impl RecvBuf {
     /// `MSG_PEEK`: copy up to `dst.len()` in-order bytes without consuming
     /// them. Returns the byte count.
     pub fn peek(&self, dst: &mut [u8]) -> usize {
-        let n = dst.len().min(self.in_order.len());
-        let (a, b) = self.in_order.as_slices();
-        let from_a = n.min(a.len());
-        dst[..from_a].copy_from_slice(&a[..from_a]);
-        dst[from_a..n].copy_from_slice(&b[..n - from_a]);
-        n
+        self.in_order.copy_to(0, dst)
     }
 
     /// Bytes of storage currently allocated (in-order + out-of-order), with
     /// what each out-of-order segment takes beside its data: that may be a byte.
     pub fn capacity(&self) -> usize {
-        self.in_order.capacity()
-            + self
-                .out_of_order
-                .iter()
-                .map(|s| s.data.capacity() + size_of::<OoSegment>())
-                .sum::<usize>()
+        self.in_order.capacity() + self.ooo_held
     }
 
     /// How far past `rcv_nxt` the out-of-order queue reaches (Linux
     /// `ooo_last_skb->end_seq - rcv_nxt`), 0 with no hole outstanding.
     pub fn ooo_span(&self, rcv_nxt: u32) -> u32 {
         self.out_of_order
-            .iter()
-            .map(|s| s.end_seq().wrapping_sub(rcv_nxt))
+            .last_key_value()
+            .map(|(at, data)| ((at + data.len() as i64) as u32).wrapping_sub(rcv_nxt))
             .filter(|&span| (span as i32) > 0)
-            .max()
             .unwrap_or(0)
     }
 
@@ -393,163 +371,143 @@ impl RecvBuf {
     /// Accept a segment of length `data.len()` starting at `seq`.
     /// If it's contiguous with `rcv_nxt` it lands directly in
     /// `in_order`; otherwise it goes into the out-of-order pool.
+    /// What there is no memory for is left out, for the peer to send again.
     ///
     /// Returns the new `rcv_nxt` after stitching.
-    pub fn accept(&mut self, mut seq: u32, mut data: &[u8], mut rcv_nxt: u32) -> u32 {
+    pub fn accept(&mut self, seq: u32, data: &[u8], rcv_nxt: u32) -> u32 {
+        self.next = self.place(rcv_nxt);
+        // Trim bytes that are already in-order (pure overlap with
+        // existing in_order delivery).
+        let start = self.place(seq);
+        let skip = (self.next - start).max(0) as usize;
+        let Some(data) = data.get(skip..) else {
+            return rcv_nxt;
+        };
+        let start = start + skip as i64;
+        // Clamp to the window's right edge, `rcv_nxt + window()`, so
+        // in-order + out-of-order bytes never exceed the buffer.
+        let room = (self.window() as usize).saturating_sub((start - self.next) as usize);
+        let data = &data[..data.len().min(room)];
         if data.is_empty() {
             return rcv_nxt;
         }
-        // Trim bytes that are already in-order (pure overlap with
-        // existing in_order delivery).
-        let skip = rcv_nxt.wrapping_sub(seq);
-        if (skip as i32) > 0 && (skip as usize) < data.len() {
-            data = &data[skip as usize..];
-            seq = seq.wrapping_add(skip);
-        } else if (skip as i32) >= data.len() as i32 {
-            // Whole segment was already consumed.
+        if start != self.next {
+            self.hold(start, data);
             return rcv_nxt;
         }
-        // Clamp to the window's right edge, `rcv_nxt + window()`, so
-        // in-order + out-of-order bytes never exceed the buffer.
-        let offset = seq.wrapping_sub(rcv_nxt) as usize;
-        let window = self.window() as usize;
-        if offset >= window {
-            return rcv_nxt;
+        let taken = self.in_order.push(data);
+        self.next += taken as i64;
+        if taken == data.len() {
+            self.stitch();
         }
-        let take = data.len().min(window - offset);
-        let data = &data[..take];
-
-        if seq == rcv_nxt {
-            self.in_order.extend(data);
-            rcv_nxt = rcv_nxt.wrapping_add(data.len() as u32);
-            rcv_nxt = self.drain_ooo_into_in_order(rcv_nxt);
-        } else {
-            self.insert_ooo(OoSegment {
-                seq,
-                data: data.to_vec(),
-            });
-        }
-        rcv_nxt
+        self.next as u32
     }
 
-    /// Merge overlapping / adjacent out-of-order segments and
-    /// keep the list sorted by sequence number.
-    fn insert_ooo(&mut self, seg: OoSegment) {
-        if seg.data.is_empty() {
-            return;
+    /// `tcp_data_queue_ofo`: keep what of `data`, from `start` on, is not here yet.
+    fn hold(&mut self, mut start: i64, mut data: &[u8]) {
+        let end = start + data.len() as i64;
+        if let Some((at, held)) = self.out_of_order.range(..=start).next_back() {
+            let held_to = at + held.len() as i64;
+            if held_to >= end {
+                return;
+            }
+            if held_to > start {
+                data = &data[(held_to - start) as usize..];
+                start = held_to;
+            }
         }
-        // Try to merge with each existing OO seg.
-        let mut merged_seq = seg.seq;
-        let mut merged_end = seg.end_seq();
-        let mut merged: Vec<u8> = seg.data;
-        let mut survivors = Vec::with_capacity(self.out_of_order.len() + 1);
-        for existing in self.out_of_order.drain(..) {
-            if segment_overlap_or_adjacent(merged_seq, merged_end, existing.seq, existing.end_seq())
+        // What it covers goes, but for a piece that reaches further.
+        while let Some((at, held)) = self.out_of_order.range(start..end).next() {
+            let at = *at;
+            if at + held.len() as i64 > end {
+                data = &data[..(at - start) as usize];
+                break;
+            }
+            self.take_piece(at);
+        }
+        if let Some((at, held)) = self.out_of_order.range_mut(..start).next_back() {
+            let was = held.capacity();
+            if at + held.len() as i64 == start
+                && held.len() + data.len() <= JOINED
+                && held.try_reserve(data.len()).is_ok()
             {
-                // Merge.
-                if seq_lt(existing.seq, merged_seq) {
-                    let prepend_len = merged_seq.wrapping_sub(existing.seq) as usize;
-                    let prepend_len = prepend_len.min(existing.data.len());
-                    let mut new_data = Vec::with_capacity(prepend_len + merged.len());
-                    new_data.extend_from_slice(&existing.data[..prepend_len]);
-                    new_data.extend_from_slice(&merged);
-                    merged = new_data;
-                    merged_seq = existing.seq;
-                }
-                if seq_gt(existing.end_seq(), merged_end) {
-                    let tail_start = merged_end.wrapping_sub(existing.seq) as usize;
-                    if tail_start < existing.data.len() {
-                        merged.extend_from_slice(&existing.data[tail_start..]);
-                    }
-                    merged_end = existing.end_seq();
-                }
-            } else {
-                survivors.push(existing);
+                held.extend_from_slice(data);
+                self.ooo_len += data.len();
+                self.ooo_held += held.capacity() - was;
+                return;
             }
         }
-        survivors.push(OoSegment {
-            seq: merged_seq,
-            data: merged,
-        });
-        // Sort by seq (wrap-aware would be ideal; in practice
-        // the segments cluster around rcv_nxt and a plain sort
-        // keeps the right order modulo a single wrap window).
-        survivors.sort_by_key(|s| s.seq);
-        self.out_of_order = survivors;
-    }
-
-    /// After advancing rcv_nxt by an in-order segment, walk the
-    /// OO list and slurp up consecutive segments into in_order.
-    fn drain_ooo_into_in_order(&mut self, mut rcv_nxt: u32) -> u32 {
-        loop {
-            let mut consumed = None;
-            for (i, seg) in self.out_of_order.iter().enumerate() {
-                if seg.seq == rcv_nxt {
-                    consumed = Some(i);
-                    break;
-                }
-                if seq_lt(seg.end_seq(), rcv_nxt) {
-                    // Already covered — drop.
-                    consumed = Some(i);
-                    break;
-                }
-                if seq_lt(seg.seq, rcv_nxt) && seq_gt(seg.end_seq(), rcv_nxt) {
-                    // Partial overlap on the left edge — splice the
-                    // post-rcv_nxt tail into in_order.
-                    let skip = rcv_nxt.wrapping_sub(seg.seq) as usize;
-                    let tail = &seg.data[skip..];
-                    self.in_order.extend(tail);
-                    rcv_nxt = rcv_nxt.wrapping_add(tail.len() as u32);
-                    consumed = Some(i);
-                    break;
-                }
+        for piece in data.chunks(PIECE) {
+            let mut copy = Vec::new();
+            if copy.try_reserve_exact(piece.len()).is_err() {
+                return;
             }
-            match consumed {
-                Some(i) => {
-                    let seg = self.out_of_order.remove(i);
-                    if seg.seq == rcv_nxt {
-                        self.in_order.extend(&seg.data);
-                        rcv_nxt = rcv_nxt.wrapping_add(seg.data.len() as u32);
-                    }
-                }
-                None => break,
-            }
+            copy.extend_from_slice(piece);
+            self.put_piece(start, copy);
+            start += piece.len() as i64;
         }
-        rcv_nxt
     }
 
-    /// SACK blocks describing currently-held out-of-order ranges.
-    /// MRU first per RFC 2018 §4.
-    pub fn sack_blocks(&self) -> alloc::vec::Vec<super::sack::SackBlock> {
-        let mut blocks: alloc::vec::Vec<super::sack::SackBlock> = self
-            .out_of_order
-            .iter()
-            .map(|s| super::sack::SackBlock {
-                left: s.seq,
-                right: s.end_seq(),
+    /// `tcp_ofo_queue`: move what has become contiguous to the in-order data.
+    fn stitch(&mut self) {
+        while let Some((at, held)) = self.out_of_order.first_key_value() {
+            let at = *at;
+            if at > self.next {
+                return;
+            }
+            let rest = held.get((self.next - at) as usize..).unwrap_or(&[]);
+            let taken = self.in_order.push(rest);
+            self.next += taken as i64;
+            if taken != rest.len() {
+                return;
+            }
+            self.take_piece(at);
+        }
+    }
+
+    /// The contiguous ranges that are held out of order, in the order of the
+    /// stream.
+    pub fn held_ranges(&self) -> impl Iterator<Item = SackBlock> + '_ {
+        let mut pieces = self.out_of_order.iter().peekable();
+        core::iter::from_fn(move || {
+            let (left, held) = pieces.next()?;
+            let mut right = left + held.len() as i64;
+            while let Some((_, held)) = pieces.next_if(|(at, _)| **at == right) {
+                right += held.len() as i64;
+            }
+            Some(SackBlock {
+                left: *left as u32,
+                right: right as u32,
             })
-            .collect();
-        // Reverse so the most-recently-pushed (last in vec post
-        // sort) becomes the first in the SACK option.
-        blocks.reverse();
-        blocks
+        })
     }
-}
 
-#[inline]
-fn seq_lt(a: u32, b: u32) -> bool {
-    (a.wrapping_sub(b) as i32) < 0
-}
-
-#[inline]
-fn seq_gt(a: u32, b: u32) -> bool {
-    (a.wrapping_sub(b) as i32) > 0
-}
-
-fn segment_overlap_or_adjacent(la: u32, ra: u32, lb: u32, rb: u32) -> bool {
-    let overlap = seq_lt(la, rb) && seq_lt(lb, ra);
-    let adjacent = la == rb || lb == ra;
-    overlap || adjacent
+    /// The first part of `[seq, end)` that is held out of order.
+    pub fn held_in(&self, seq: u32, end: u32) -> Option<SackBlock> {
+        let (from, to) = (self.place(seq), self.place(end));
+        if from >= to {
+            return None;
+        }
+        let first = self.out_of_order.range(..=from).next_back();
+        let behind = (Bound::Excluded(from), Bound::Excluded(to));
+        let mut found: Option<(i64, i64)> = None;
+        for (at, held) in first.into_iter().chain(self.out_of_order.range(behind)) {
+            let left = from.max(*at);
+            let right = to.min(at + held.len() as i64);
+            if left >= right {
+                continue;
+            }
+            match &mut found {
+                None => found = Some((left, right)),
+                Some((_, until)) if *until == left => *until = right,
+                Some(_) => break,
+            }
+        }
+        found.map(|(left, right)| SackBlock {
+            left: left as u32,
+            right: right as u32,
+        })
+    }
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
@@ -609,11 +567,10 @@ mod tests {
         let mut rcv_nxt = 100;
         rcv_nxt = r.accept(200, b"E", rcv_nxt);
         rcv_nxt = r.accept(300, b"F", rcv_nxt);
-        let blocks = r.sack_blocks();
+        let blocks: Vec<_> = r.held_ranges().collect();
         narf_kernel_test::kt_assert_eq!(blocks.len(), 2);
-        // MRU first.
-        narf_kernel_test::kt_assert_eq!(blocks[0].left, 300);
-        narf_kernel_test::kt_assert_eq!(blocks[1].left, 200);
+        narf_kernel_test::kt_assert_eq!(blocks[0].left, 200);
+        narf_kernel_test::kt_assert_eq!(blocks[1].left, 300);
         let _ = rcv_nxt;
         narf_kernel_test::TestResult::Pass
     }
@@ -630,7 +587,72 @@ mod tests {
     }
     narf_kernel_test::kernel_test_in!("net/tcp/socket_buf", recv_buf_free_window_decreases);
 
-    /// Block copies must preserve byte order across the ring's wrap point
+    /// Segments that come in any order, twice, in part and past a hole make the
+    /// stream that was sent, also where the sequence numbers come round.
+    fn recv_buf_stitches_whatever_order() -> narf_kernel_test::TestResult {
+        const LEN: usize = 300_000;
+        let byte = |at: usize| (at % 251) as u8;
+        let mut r = RecvBuf::new(LEN);
+        let isn = 0u32.wrapping_sub(LEN as u32 / 2);
+        let (mut next, mut seed) = (isn, 0x1234_5678_9abc_def1u64);
+        let mut model = alloc::vec![false; LEN];
+        let mut got = 0;
+        while got < LEN {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            // Now and then the first byte that is missing.
+            let hole = model.iter().position(|here| !here).unwrap_or(0);
+            let at = match seed % 5 {
+                0 => hole,
+                _ => (hole + (seed >> 20) as usize % 100_000).min(LEN - 1),
+            };
+            let len = (1 + (seed >> 40) as usize % 40_000).min(LEN - at);
+            let data: Vec<u8> = (at..at + len).map(byte).collect();
+            next = r.accept(isn.wrapping_add(at as u32), &data, next);
+            model[at..at + len].fill(true);
+            let whole = model.iter().position(|here| !here).unwrap_or(LEN);
+            narf_kernel_test::kt_assert_eq!(next, isn.wrapping_add(whole as u32));
+            let held = model[whole..].iter().filter(|here| **here).count();
+            narf_kernel_test::kt_assert_eq!(r.queued(), whole + held);
+            narf_kernel_test::kt_assert!(r.capacity() >= r.queued());
+            let ranges: usize = r.held_ranges().map(|range| range.len() as usize).sum();
+            narf_kernel_test::kt_assert_eq!(ranges, held);
+            got = whole;
+        }
+        let mut out = alloc::vec![0u8; LEN + 1];
+        narf_kernel_test::kt_assert_eq!(r.read(&mut out), LEN);
+        narf_kernel_test::kt_assert!(out[..LEN].iter().copied().eq((0..LEN).map(byte)));
+        narf_kernel_test::kt_assert!(r.is_idle());
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/socket_buf", recv_buf_stitches_whatever_order);
+
+    /// A hole at the front of a long window full of tiny segments: each arrives
+    /// under the connection lock, which has no long piece of memory to give.
+    fn recv_buf_holds_many_tiny_segments() -> narf_kernel_test::TestResult {
+        const N: u32 = 20_000;
+        let r = narf_lib::sync::IrqSafeSpinLock::new(RecvBuf::new(1 << 20));
+        for n in 0..N {
+            // Every other byte, so that no two of them join.
+            r.lock().accept(2 * n + 2, b"x", 1);
+        }
+        let mut r = r.into_inner();
+        narf_kernel_test::kt_assert_eq!(r.queued(), N as usize);
+        narf_kernel_test::kt_assert_eq!(r.held_ranges().count(), N as usize);
+        narf_kernel_test::kt_assert_eq!(r.held_in(7, 12), Some(SackBlock { left: 8, right: 9 }));
+        // Those between them make one range of it.
+        for n in 0..N - 1 {
+            r.accept(2 * n + 3, b"y", 1);
+        }
+        narf_kernel_test::kt_assert_eq!(r.held_ranges().count(), 1);
+        narf_kernel_test::kt_assert_eq!(r.accept(1, b"z", 1), 2 * N + 1);
+        narf_kernel_test::kt_assert_eq!(r.queued(), 2 * N as usize);
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/socket_buf", recv_buf_holds_many_tiny_segments);
+
+    /// Block copies must preserve byte order across the end of a page
     /// for both buffers, including a partial read and a partial ACK.
     fn socket_bufs_copy_blocks_across_ring_wrap() -> narf_kernel_test::TestResult {
         let pattern = |start: usize, len: usize| -> alloc::vec::Vec<u8> {
@@ -663,9 +685,7 @@ mod tests {
         for round in 0..40 {
             written += s.write(&pattern(written, 900 + round * 7));
             let take = s.unsent_len().min(600 + round * 11);
-            let (a, b) = s.unsent_slices(take);
-            let mut seen = a.to_vec();
-            seen.extend_from_slice(b);
+            let seen: Vec<u8> = s.unsent(take).flatten().copied().collect();
             let sent_at = acked + s.inflight_bytes();
             narf_kernel_test::kt_assert_eq!(&seen[..], &pattern(sent_at, take)[..]);
             s.mark_sent(take);
@@ -674,9 +694,7 @@ mod tests {
             acked += n;
             narf_kernel_test::kt_assert_eq!(s.unacked_head_seq, 1000 + acked as u32);
         }
-        let (a, b) = s.full_slices();
-        let mut held = a.to_vec();
-        held.extend_from_slice(b);
+        let held: Vec<u8> = s.bytes_at(0, s.len()).flatten().copied().collect();
         narf_kernel_test::kt_assert_eq!(&held[..], &pattern(acked, written - acked)[..]);
         narf_kernel_test::TestResult::Pass
     }

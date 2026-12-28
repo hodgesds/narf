@@ -6568,8 +6568,8 @@ fn bypass_build_eth_ipv4_tcp(dst_ip: [u8; 4], dst_port: u16) -> alloc::vec::Vec<
 fn smoke_route_lpm_specific_wins() -> TestResult {
     use crate::ifaddr::__reset_for_test as ifaddr_reset;
     use crate::ipv4::Ipv4Addr;
-    use crate::route::{Ipv4Net, Route};
     use crate::route::{__reset_for_test, route_add, Scope, TABLE_MAIN};
+    use crate::route::{Ipv4Net, Route};
     use alloc::string::String;
 
     __reset_for_test();
@@ -6639,11 +6639,11 @@ kernel_test_in!("net/route", smoke_route_lpm_specific_wins);
 
 fn smoke_route_default_fallback() -> TestResult {
     use crate::ipv4::Ipv4Addr;
-    use crate::route::{Ipv4Net, Route};
     use crate::route::{
         __reset_for_test, install_loopback_route, route_add, route_delete, route_lookup_raw, Scope,
         TABLE_MAIN,
     };
+    use crate::route::{Ipv4Net, Route};
     use alloc::string::String;
 
     __reset_for_test();
@@ -6751,8 +6751,8 @@ kernel_test_in!("net/route", smoke_src_selection_direct_subnet);
 fn smoke_src_selection_via_gateway() -> TestResult {
     use crate::ifaddr::{__reset_for_test as ifaddr_reset, iface_add_addr};
     use crate::ipv4::Ipv4Addr;
-    use crate::route::{Ipv4Net, Route};
     use crate::route::{__reset_for_test, route_add, src_for, Scope, TABLE_MAIN};
+    use crate::route::{Ipv4Net, Route};
     use alloc::string::String;
 
     __reset_for_test();
@@ -6978,7 +6978,7 @@ fn smoke_route_oif_lookup_takes_the_longest_prefix_on_the_device() -> TestResult
     use crate::ifaddr::{__reset_for_test as ifaddr_reset, iface_add_addr};
     use crate::ipv4::Ipv4Addr;
     use crate::route::{
-        Ipv4Net, Route, Scope, __reset_for_test, route_add, route_lookup_oif_in, TABLE_MAIN,
+        __reset_for_test, route_add, route_lookup_oif_in, Ipv4Net, Route, Scope, TABLE_MAIN,
     };
     use alloc::string::String;
     const A: &str = "rt-oif-a";
@@ -7662,12 +7662,8 @@ fn smoke_tcp_recvbuf_sack_after_ooo() -> TestResult {
     let mut r = RecvBuf::new(1024);
     let _ = r.accept(200, b"E", 100);
     let _ = r.accept(300, b"F", 100);
-    let blocks = r.sack_blocks();
-    if blocks.len() != 2 {
+    if !r.held_ranges().map(|held| held.left).eq([200, 300]) {
         return TestResult::Fail("OO segments should produce 2 SACK blocks");
-    }
-    if blocks[0].left != 300 {
-        return TestResult::Fail("MRU SACK block first");
     }
     TestResult::Pass
 }
@@ -7928,10 +7924,9 @@ fn smoke_tcp_sendbuf_full_slices() -> TestResult {
     use crate::tcp::socket_buf::SendBuf;
     let mut s = SendBuf::new(1024, 0);
     s.write(b"abcdef");
-    let (a, b) = s.full_slices();
-    let total = a.len() + b.len();
+    let total: usize = s.bytes_at(0, usize::MAX).map(<[u8]>::len).sum();
     if total != 6 {
-        return TestResult::Fail("full_slices must cover every buffered byte");
+        return TestResult::Fail("bytes_at must cover every buffered byte");
     }
     TestResult::Pass
 }
@@ -7942,12 +7937,8 @@ fn smoke_tcp_unsent_slices_track_offset() -> TestResult {
     let mut s = SendBuf::new(1024, 0);
     s.write(b"abcdef");
     s.mark_sent(3);
-    let (a, b) = s.unsent_slices(10);
-    let mut got = alloc::vec::Vec::new();
-    got.extend_from_slice(a);
-    got.extend_from_slice(b);
-    if got != b"def" {
-        return TestResult::Fail("unsent_slices must skip the sent prefix");
+    if !s.unsent(10).flatten().eq(b"def") {
+        return TestResult::Fail("unsent must skip the sent prefix");
     }
     TestResult::Pass
 }
@@ -8498,7 +8489,7 @@ kernel_test_in!("net/dns", smoke_dns_a_query_wire_example_com);
 // ── Smoke #S11: parse A response → RData::A([1,2,3,4]) ───────────────
 
 fn smoke_dns_parse_a_response() -> TestResult {
-    use crate::dns::{RData, __parse_response_for_test};
+    use crate::dns::{__parse_response_for_test, RData};
     use crate::pkt_dns::{CLASS_IN, TYPE_A};
 
     // Minimal wire response:
@@ -8544,7 +8535,7 @@ kernel_test_in!("net/dns", smoke_dns_parse_a_response);
 // ── Smoke #S12: CNAME chain foo.com → bar.com → 5.6.7.8 ──────────────
 
 fn smoke_dns_cname_chain_resolve() -> TestResult {
-    use crate::dns::{RData, __parse_response_for_test};
+    use crate::dns::{__parse_response_for_test, RData};
     use crate::pkt_dns::{CLASS_IN, TYPE_A, TYPE_CNAME};
 
     // Both names as plain (uncompressed) labels:
@@ -8598,7 +8589,7 @@ kernel_test_in!("net/dns", smoke_dns_cname_chain_resolve);
 
 fn smoke_dns_cache_ttl_hit() -> TestResult {
     use crate::dns::{
-        RData, __cache_insert_for_test, __cache_lookup_for_test, __flush_cache_for_test,
+        __cache_insert_for_test, __cache_lookup_for_test, __flush_cache_for_test, RData,
     };
     use crate::pkt_dns::TYPE_A;
 

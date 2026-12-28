@@ -20,7 +20,9 @@ use alloc::collections::{btree_map, btree_set, BTreeMap, BTreeSet};
 use core::fmt;
 use core::ops::{Bound, Deref, DerefMut, Index, IndexMut, RangeBounds};
 
-use crate::tcb_arena::{TcbAlloc, TcbDeque, TcbIntoIter, TcbVec};
+use crate::tcb_arena::{
+    TcbAlloc, TcbDeque, TcbDequeIntoIter, TcbDequeIter, TcbDequeIterMut, TcbIntoIter, TcbVec,
+};
 
 /// The most one allocation takes: what one made in atomic context can count on.
 const BLOCK_BYTES: usize = 32 * 1024;
@@ -546,30 +548,34 @@ impl<'a, T> IntoIterator for &'a mut TcbChunks<T> {
     }
 }
 
-/// A `VecDeque` in the TCB arena, in short pieces: for a queue that holds as much
-/// as programs let it.
+/// A `VecDeque` in the TCB arena, in blocks: for a queue that holds as much as
+/// programs let it.
 pub struct TcbQueue<T> {
-    /// None is empty but the only one, and each has a number that goes up to the
-    /// back.
-    blocks: TcbMap<u64, TcbDeque<T>>,
+    /// All are full but the first and the last. Only the last may be empty.
+    blocks: TcbDeque<TcbDeque<T>>,
     len: usize,
 }
 
 /// The rows of a [`TcbQueue`].
-pub type QueueIter<'a, T> = core::iter::Flatten<btree_map::Values<'a, u64, TcbDeque<T>>>;
+pub type QueueIter<'a, T> = core::iter::Flatten<TcbDequeIter<'a, TcbDeque<T>>>;
 
 /// [`QueueIter`] with the rows to change.
-pub type QueueIterMut<'a, T> = core::iter::Flatten<btree_map::ValuesMut<'a, u64, TcbDeque<T>>>;
+pub type QueueIterMut<'a, T> = core::iter::Flatten<TcbDequeIterMut<'a, TcbDeque<T>>>;
 
 impl<T> TcbQueue<T> {
-    /// Rows of a block: a page of them.
-    const BLOCK: usize = rows_of::<T>(4096);
-    /// The number of the first block: as far from either end.
-    const MIDDLE: u64 = 1 << 63;
+    /// Rows of a full block. A [`TcbDeque`] has no less than eight.
+    const BLOCK: usize = {
+        let rows = rows_of::<T>(BLOCK_BYTES);
+        if rows < 8 {
+            8
+        } else {
+            rows
+        }
+    };
 
     pub const fn new() -> Self {
         Self {
-            blocks: TcbMap::new(),
+            blocks: TcbDeque::new(),
             len: 0,
         }
     }
@@ -582,113 +588,224 @@ impl<T> TcbQueue<T> {
         self.len == 0
     }
 
+    /// How many rows there is memory for.
+    pub fn capacity(&self) -> usize {
+        self.blocks.iter().map(|block| block.capacity()).sum()
+    }
+
     pub fn clear(&mut self) {
-        self.blocks.clear();
+        self.blocks = TcbDeque::new();
         self.len = 0;
     }
 
-    pub fn push_back(&mut self, value: T) {
-        let mut at = Self::MIDDLE;
-        if let Some(mut last) = self.blocks.last_entry() {
-            if last.get().len() < Self::BLOCK {
-                last.get_mut().push_back(value);
-                self.len += 1;
-                return;
-            }
-            at = last.key() + 1;
+    /// The block of the row at `at`, and where in it the row is.
+    fn place(&self, at: usize) -> (usize, usize) {
+        let first = self.blocks.front().map_or(0, |block| block.len());
+        match at.checked_sub(first) {
+            None => (0, at),
+            Some(behind) => (1 + behind / Self::BLOCK, behind % Self::BLOCK),
         }
-        let mut block = TcbDeque::new();
-        block.push_back(value);
-        self.blocks.insert(at, block);
-        self.len += 1;
     }
 
-    pub fn push_front(&mut self, value: T) {
-        let mut at = Self::MIDDLE;
-        if let Some(mut first) = self.blocks.first_entry() {
-            if first.get().len() < Self::BLOCK {
-                first.get_mut().push_front(value);
-                self.len += 1;
-                return;
-            }
-            at = first.key() - 1;
+    pub fn get(&self, at: usize) -> Option<&T> {
+        let (block, at) = self.place(at);
+        self.blocks.get(block)?.get(at)
+    }
+
+    pub fn get_mut(&mut self, at: usize) -> Option<&mut T> {
+        let (block, at) = self.place(at);
+        self.blocks.get_mut(block)?.get_mut(at)
+    }
+
+    pub fn front(&self) -> Option<&T> {
+        self.get(0)
+    }
+
+    pub fn front_mut(&mut self) -> Option<&mut T> {
+        self.get_mut(0)
+    }
+
+    pub fn back(&self) -> Option<&T> {
+        self.get(self.len.checked_sub(1)?)
+    }
+
+    pub fn back_mut(&mut self) -> Option<&mut T> {
+        self.get_mut(self.len.checked_sub(1)?)
+    }
+
+    /// Room for one more row at the back, or an error where there is no memory
+    /// for it.
+    pub fn try_reserve_one(&mut self) -> Result<(), ()> {
+        if self
+            .blocks
+            .back()
+            .is_none_or(|block| block.len() >= Self::BLOCK)
+        {
+            self.blocks.try_reserve(1)?;
+            self.blocks.push_back(TcbDeque::new());
         }
-        let mut block = TcbDeque::new();
-        block.push_back(value);
-        self.blocks.insert(at, block);
+        self.blocks.back_mut().ok_or(())?.try_reserve(1)
+    }
+
+    pub fn push_back(&mut self, row: T) {
+        self.try_reserve_one().expect("TcbQueue allocation failure");
+        if let Some(block) = self.blocks.back_mut() {
+            block.push_back(row);
+            self.len += 1;
+        }
+    }
+
+    pub fn push_front(&mut self, row: T) {
+        match self.blocks.front_mut() {
+            Some(first) if first.len() < Self::BLOCK => first.push_front(row),
+            _ => {
+                let mut first = TcbDeque::new();
+                first.push_back(row);
+                self.blocks.push_front(first);
+            }
+        }
         self.len += 1;
     }
 
     pub fn pop_front(&mut self) -> Option<T> {
-        let is_only = self.blocks.len() == 1;
-        let mut first = self.blocks.first_entry()?;
-        let value = first.get_mut().pop_front()?;
-        if first.get().is_empty() && !is_only {
-            first.remove();
-        }
+        let first = self.blocks.front_mut()?;
+        let row = first.pop_front()?;
         self.len -= 1;
-        Some(value)
+        if first.is_empty() && self.blocks.len() > 1 {
+            drop(self.blocks.pop_front());
+        }
+        Some(row)
     }
 
     pub fn pop_back(&mut self) -> Option<T> {
-        let is_only = self.blocks.len() == 1;
-        let mut last = self.blocks.last_entry()?;
-        let value = last.get_mut().pop_back()?;
-        if last.get().is_empty() && !is_only {
-            last.remove();
-        }
+        self.drop_empty();
+        let row = self.blocks.back_mut()?.pop_back()?;
         self.len -= 1;
-        Some(value)
+        self.drop_empty();
+        Some(row)
+    }
+
+    /// Free the blocks at the back that have no row, but for the only one.
+    fn drop_empty(&mut self) {
+        while self.blocks.len() > 1 && self.blocks.back().is_some_and(|block| block.is_empty()) {
+            drop(self.blocks.pop_back());
+        }
+    }
+
+    /// Put `row` at `at`, with the rest in its order (`VecDeque::insert`).
+    pub fn insert(&mut self, at: usize, row: T) {
+        assert!(at <= self.len, "a place in the queue or at its end");
+        if at == self.len {
+            return self.push_back(row);
+        }
+        let (mut block, at) = self.place(at);
+        let mut row = Some(row);
+        // A full block passes its last row on to the next one.
+        if let Some(rows) = self.blocks.get_mut(block) {
+            let last = match rows.len() < Self::BLOCK {
+                true => None,
+                false => rows.pop_back(),
+            };
+            if let Some(row) = row.take() {
+                rows.insert(at, row);
+            }
+            row = last;
+        }
+        self.len += 1;
+        while let Some(passed) = row.take() {
+            block += 1;
+            match self.blocks.get_mut(block) {
+                Some(rows) => {
+                    if rows.len() >= Self::BLOCK {
+                        row = rows.pop_back();
+                    }
+                    rows.push_front(passed);
+                }
+                None => {
+                    let mut rows = TcbDeque::new();
+                    rows.push_back(passed);
+                    self.blocks.push_back(rows);
+                }
+            }
+        }
     }
 
     /// The row at `at`, with the rest in its order (`VecDeque::remove`).
-    pub fn remove(&mut self, mut at: usize) -> Option<T> {
-        let (key, block) = self.blocks.iter_mut().find(|(_, block)| {
-            let is_in = at < block.len();
-            if !is_in {
-                at -= block.len();
-            }
-            is_in
-        })?;
-        let key = *key;
-        let value = block.remove(at);
-        if block.is_empty() && self.blocks.len() > 1 {
-            self.blocks.remove(&key);
+    pub fn remove(&mut self, at: usize) -> Option<T> {
+        if at >= self.len {
+            return None;
         }
-        self.len -= usize::from(value.is_some());
-        value
+        let (block, at) = self.place(at);
+        let row = self.blocks.get_mut(block)?.remove(at)?;
+        self.len -= 1;
+        if block == 0 {
+            if self.blocks.len() > 1 && self.blocks.front().is_some_and(|rows| rows.is_empty()) {
+                drop(self.blocks.pop_front());
+            }
+        } else {
+            self.fill_from(block);
+        }
+        Some(row)
     }
 
-    pub fn front(&self) -> Option<&T> {
-        self.blocks.first_key_value()?.1.front()
-    }
-
-    pub fn back(&self) -> Option<&T> {
-        self.blocks.last_key_value()?.1.back()
-    }
-
-    pub fn front_mut(&mut self) -> Option<&mut T> {
-        self.blocks.values_mut().next()?.front_mut()
-    }
-
-    pub fn back_mut(&mut self) -> Option<&mut T> {
-        self.blocks.values_mut().next_back()?.back_mut()
-    }
-
-    pub fn iter(&self) -> QueueIter<'_, T> {
-        self.blocks.values().flatten()
-    }
-
-    pub fn iter_mut(&mut self) -> QueueIterMut<'_, T> {
-        self.blocks.values_mut().flatten()
+    /// Move rows to the front until all blocks from `to` on are full but the last.
+    fn fill_from(&mut self, mut to: usize) {
+        let mut from = to + 1;
+        while from < self.blocks.len() {
+            let room = self
+                .blocks
+                .get(to)
+                .map_or(0, |block| Self::BLOCK - block.len());
+            for _ in 0..room {
+                let Some(row) = self.blocks.get_mut(from).and_then(|rows| rows.pop_front()) else {
+                    break;
+                };
+                if let Some(rows) = self.blocks.get_mut(to) {
+                    rows.push_back(row);
+                }
+            }
+            if self
+                .blocks
+                .get(to)
+                .is_some_and(|rows| rows.len() >= Self::BLOCK)
+            {
+                to += 1;
+            }
+            if from <= to || self.blocks.get(from).is_some_and(|rows| rows.is_empty()) {
+                from += 1;
+            }
+        }
+        self.drop_empty();
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        for block in self.blocks.values_mut() {
+        for block in self.blocks.iter_mut() {
             block.retain(&mut keep);
         }
-        self.blocks.retain(|_, block| !block.is_empty());
-        self.len = self.blocks.values().map(|block| block.len()).sum();
+        self.len = self.blocks.iter().map(|block| block.len()).sum();
+        self.fill_from(0);
+    }
+
+    pub fn iter(&self) -> QueueIter<'_, T> {
+        self.blocks.iter().flatten()
+    }
+
+    pub fn iter_mut(&mut self) -> QueueIterMut<'_, T> {
+        self.blocks.iter_mut().flatten()
+    }
+}
+
+impl<T> Index<usize> for TcbQueue<T> {
+    type Output = T;
+
+    fn index(&self, at: usize) -> &T {
+        self.get(at).expect("a place that has a row")
+    }
+}
+
+impl<T> IndexMut<usize> for TcbQueue<T> {
+    fn index_mut(&mut self, at: usize) -> &mut T {
+        self.get_mut(at).expect("a place that has a row")
     }
 }
 
@@ -733,10 +850,10 @@ impl<T> fmt::Debug for TcbQueue<T> {
 
 impl<T> IntoIterator for TcbQueue<T> {
     type Item = T;
-    type IntoIter = core::iter::Flatten<btree_map::IntoValues<u64, TcbDeque<T>, TcbAlloc>>;
+    type IntoIter = core::iter::Flatten<TcbDequeIntoIter<TcbDeque<T>>>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.blocks.into_values().flatten()
+        self.blocks.into_iter().flatten()
     }
 }
 
@@ -746,7 +863,6 @@ impl<T> Default for TcbQueue<T> {
     }
 }
 
-#[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
     use crate::sync::IrqSafeSpinLock;
@@ -918,6 +1034,16 @@ mod tests {
         for at in [0, 700, 5000, usize::MAX] {
             if queue.remove(at) != model.remove(at) {
                 return TestResult::Fail("remove took another value");
+            }
+        }
+        // Rows in the middle go to and come from the blocks behind.
+        for n in 0..3000u64 {
+            let at = (n * 7919) as usize % model.len();
+            if n % 3 == 0 {
+                queue.insert(at, (n, at as u64));
+                model.insert(at, (n, at as u64));
+            } else if queue.remove(at) != model.remove(at) || queue[at / 2] != model[at / 2] {
+                return TestResult::Fail("a place holds another value");
             }
         }
         if !queue.iter().eq(&model) || queue.pop_back() != model.pop_back() {

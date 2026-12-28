@@ -64,7 +64,6 @@ use super::{stats, Opened, RecordCipher, Zeroizing, TLS_1_2_VERSION, TLS_HEADER_
 use crate::iface::{DevUid, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
 use alloc::{
-    collections::VecDeque,
     string::String,
     sync::{Arc, Weak},
     vec::Vec,
@@ -72,6 +71,7 @@ use alloc::{
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_crypto::api::{alloc_aead_sync, AeadTfm};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbQueue;
 use narf_lib::{errno, sync::IrqSafeSpinLock};
 
 /// `NETIF_F_HW_TLS_TX_BIT` (ethtool `tls-hw-tx-offload`).
@@ -361,7 +361,7 @@ impl TxRecord {
 
 /// `struct tls_offload_context_tx`.
 struct TxOffload {
-    records: VecDeque<TxRecord>,
+    records: TcbQueue<TxRecord>,
     /// `unacked_record_sn`: sequence number of the list's first record
     /// (the start marker's is the first record's minus one).
     unacked_record_sn: u64,
@@ -666,7 +666,7 @@ impl TlsDevCtx {
         self.may_attach(dev)?;
         // The start marker: a zero-length record ending where offload
         // starts, so earlier bytes bypass the fallback.
-        let mut records = VecDeque::new();
+        let mut records = TcbQueue::new();
         records.push_back(TxRecord {
             end_seq: write_seq,
             data: Zeroizing::new(Vec::new()),
