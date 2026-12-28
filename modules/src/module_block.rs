@@ -29,6 +29,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_block::registry::{BlockCaps, BlockDeviceSync, BlockIoError};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceGate;
 
 /// Module request callback. Runs in the module's domain, performs the whole
 /// request, and returns 0 or a negative errno.
@@ -74,7 +75,9 @@ struct Disk {
     request: RequestFn,
     cookie: u64,
     alive: AtomicBool,
-    busy: AtomicBool,
+    /// Held for each request: a module serves one at a time. Whoever waits for
+    /// it is on another CPU, since the holder keeps its own.
+    running: DeviceGate,
 }
 
 /// One request while its callback runs. `buf`/`len` is the caller's buffer
@@ -192,7 +195,7 @@ pub(crate) fn register_unchecked(owner: u64, token: u64, name: &[u8], spec: Disk
             request: spec.request,
             cookie: spec.cookie,
             alive: AtomicBool::new(true),
-            busy: AtomicBool::new(false),
+            running: DeviceGate::new(()),
         });
         disks.push(disk.clone());
         disk
@@ -313,7 +316,7 @@ fn retire_where(matches: impl Fn(&Disk) -> bool, why: &str) {
     }
     for disk in &retired {
         let idle = narf_scheduler::responsive_spin_until(
-            || !disk.busy.load(Ordering::Acquire),
+            || !disk.running.is_locked(),
             narf_time::Deadline::after_ns(RETIRE_WAIT_NS),
         );
         if !idle {
@@ -367,15 +370,8 @@ impl ModuleDisk {
         // per-disk slot: no export a request callback can reach reads a disk,
         // so the slot is never held by the same call chain.
         let nested = crate::symbols::current_execution_id().0 == disk.owner;
-        while disk
-            .busy
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
+        let _running = disk.running.lock();
         if !disk.alive.load(Ordering::Acquire) {
-            disk.busy.store(false, Ordering::Release);
             return Err(BlockIoError::DeviceRemoved);
         }
         let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
@@ -395,7 +391,6 @@ impl ModuleDisk {
             crate::call_in_module_context(disk.owner, || request(cookie, id, op, lba, count))
         };
         ACTIVE.lock().retain(|a| a.id != id);
-        disk.busy.store(false, Ordering::Release);
         if rc == 0 {
             Ok(())
         } else {

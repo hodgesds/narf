@@ -374,10 +374,11 @@ fn smoke_memory_guard_over_a_large_reservation() -> TestResult {
     const BASE: u64 = 0x0000_0100_0000_0000;
     const LEN: u64 = 1 << 40;
     let a = AddressSpace::empty();
+    // More than there is memory, so not without NORESERVE.
     let lazy = |base: u64, len: u64| Region {
         base: VirtAddr::new(base),
         len,
-        perms: RegionPerms::READ | RegionPerms::WRITE,
+        perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::NORESERVE,
         phys: alloc::vec::Vec::new().into(),
     };
     if a.map_region(lazy(BASE, LEN)).is_err() {

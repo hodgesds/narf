@@ -50,6 +50,7 @@ pub const VS_FORMAT_UNCOMPRESSED: u8 = 0x04;
 pub const VS_FRAME_UNCOMPRESSED: u8 = 0x05;
 pub const VS_FORMAT_MJPEG: u8 = 0x06;
 pub const VS_FRAME_MJPEG: u8 = 0x07;
+pub const VS_COLORFORMAT: u8 = 0x0D;
 pub const VS_FORMAT_FRAME_BASED: u8 = 0x10;
 pub const VS_FRAME_FRAME_BASED: u8 = 0x11;
 pub const VS_FORMAT_STREAM_BASED: u8 = 0x12;

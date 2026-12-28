@@ -120,7 +120,8 @@ impl Mt76Iface {
         if matches!(result, Err(Error::Busy)) {
             return Err(WirelessError::Busy);
         }
-        if let Some(event) = self.sched_scan.lock().take() {
+        let event = self.sched_scan.lock().take();
+        if let Some(event) = event {
             let _ = event.scheduled_scan_stopped();
         }
         match result {
@@ -170,7 +171,8 @@ impl Mt76Iface {
             }
             // A verified reset retired the firmware request.
             Err(Error::Cancelled) => {
-                if let Some(event) = self.sched_scan.lock().take() {
+                let taken_event = self.sched_scan.lock().take();
+                if let Some(event) = taken_event {
                     let _ = event.scheduled_scan_stopped();
                 }
             }

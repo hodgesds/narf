@@ -54,12 +54,12 @@
 //!   that needs to hold two pointers simultaneously must use two
 //!   domains, or wait for the multi-slot extension.
 
-use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use narf_lib::percpu::MAX_CPUS;
+use narf_lib::sync::IrqSafeSpinLock;
 
 // `narf_arch::current_cpu_id` is the in-kernel CPU-ID source. Stage-3
 // single-CPU returns 0; the indexing scheme works once SMP brings APs
@@ -128,10 +128,10 @@ impl Default for HazardSlot {
 // ── Retire list ─────────────────────────────────────────────────────
 //
 // One retire list per `HazardDomain`. Each entry holds a type-erased
-// pointer plus a monomorphic dropper. We hold the entries in a fixed
-// array — Stage-3 single-CPU means no real contention; the lock is a
-// spin-loop on an `AtomicUsize` flag whose only purpose is to keep the
-// destructive scan from racing with a concurrent retire.
+// pointer plus a monomorphic dropper. The entries are in a fixed array
+// behind an IRQ-safe spin lock, which keeps a scan from racing with a
+// concurrent retire on another CPU or from a handler of this one. No
+// dropper runs with it held: one may retire something itself.
 //
 // Stage-4 should replace this with per-CPU sharded lists (see module
 // doc deferral list).
@@ -152,89 +152,34 @@ struct RetireEntry {
 // was `Send + 'static` at retire time, so moving the entry across CPUs
 // is sound.
 unsafe impl Send for RetireEntry {}
-// SAFETY: `RetireEntry` only ever holds a type-erased raw pointer plus an
-// `unsafe fn` dropper; it exposes no interior mutability of its own. All
-// access to the shared entry array is serialized by `RetireList::busy`
-// (the spinlock flag), so two CPUs never touch the same entry concurrently.
-// Sharing `&RetireEntry` across threads therefore cannot create a data race.
-unsafe impl Sync for RetireEntry {}
 
 struct RetireList {
-    /// Spinlock flag — 0 = idle, 1 = held. Single-CPU Stage-3 makes
-    /// contention impossible; the flag keeps the SMP discipline correct.
-    busy: AtomicUsize,
-    /// Type-erased entry array. `UnsafeCell` because the lock guards
-    /// access — we don't pay for an extra atomic on every slot read.
-    entries: UnsafeCell<[RetireEntry; RETIRE_CAP]>,
-    /// Number of valid entries in `entries`.
-    len: UnsafeCell<usize>,
+    entries: IrqSafeSpinLock<Retired>,
     /// Retires silently dropped because the list was full. Surfaced via
     /// `HazardDomain::overflow_count`. Non-zero indicates a missing
     /// scheduled-pass tick (Stage-4 deferral) or a bug.
     overflow: AtomicUsize,
 }
 
+struct Retired {
+    entries: [RetireEntry; RETIRE_CAP],
+    /// Number of valid entries in `entries`.
+    len: usize,
+}
+
+const NO_ENTRY: RetireEntry = RetireEntry {
+    ptr: core::ptr::null_mut(),
+    dropper: None,
+};
+
 impl RetireList {
     const fn new() -> Self {
         Self {
-            busy: AtomicUsize::new(0),
-            entries: UnsafeCell::new(
-                [RetireEntry {
-                    ptr: core::ptr::null_mut(),
-                    dropper: None,
-                }; RETIRE_CAP],
-            ),
-            len: UnsafeCell::new(0),
+            entries: IrqSafeSpinLock::new(Retired {
+                entries: [NO_ENTRY; RETIRE_CAP],
+                len: 0,
+            }),
             overflow: AtomicUsize::new(0),
-        }
-    }
-
-    #[inline]
-    fn lock(&self) -> RetireGuard<'_> {
-        // Spin-acquire. Stage-3 single-CPU never spins; the loop exists
-        // for SMP correctness.
-        while self
-            .busy
-            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        RetireGuard { list: self }
-    }
-}
-
-// SAFETY: every access to the `UnsafeCell` interiors goes through
-// `lock()`, which serialises producers and the scan. The pointers /
-// droppers held in the entries are `Send + Sync` via the impls above.
-unsafe impl Sync for RetireList {}
-
-struct RetireGuard<'a> {
-    list: &'a RetireList,
-}
-
-impl<'a> Drop for RetireGuard<'a> {
-    fn drop(&mut self) {
-        self.list.busy.store(0, Ordering::Release);
-    }
-}
-
-impl<'a> RetireGuard<'a> {
-    #[inline]
-    fn entries_mut(&mut self) -> &mut [RetireEntry; RETIRE_CAP] {
-        // SAFETY: the lock guards exclusive access.
-        unsafe { &mut *self.list.entries.get() }
-    }
-    #[inline]
-    fn len(&self) -> usize {
-        // SAFETY: the lock guards exclusive access.
-        unsafe { *self.list.len.get() }
-    }
-    #[inline]
-    fn set_len(&mut self, n: usize) {
-        // SAFETY: the lock guards exclusive access.
-        unsafe {
-            *self.list.len.get() = n;
         }
     }
 }
@@ -365,15 +310,15 @@ impl HazardDomain {
         let raw_ptr = ptr as *mut ();
         let mut should_scan = false;
         {
-            let mut g = self.retire.lock();
-            let len = g.len();
+            let mut g = self.retire.entries.lock();
+            let len = g.len;
             if len < RETIRE_CAP {
-                g.entries_mut()[len] = RetireEntry {
+                g.entries[len] = RetireEntry {
                     ptr: raw_ptr,
                     dropper: Some(dropper),
                 };
-                g.set_len(len + 1);
-                if g.len() >= RETIRE_THRESHOLD {
+                g.len = len + 1;
+                if g.len >= RETIRE_THRESHOLD {
                     should_scan = true;
                 }
             } else {
@@ -389,14 +334,42 @@ impl HazardDomain {
     /// hazard slot currently names. Idempotent; safe to call from any
     /// CPU at any time.
     pub fn scan(&self) {
+        // Freed in batches, each with the list unlocked.
+        const BATCH: usize = 16;
+        loop {
+            let mut free = [NO_ENTRY; BATCH];
+            let count = self.take_unheld(&mut free);
+            for entry in &free[..count] {
+                if let Some(f) = entry.dropper {
+                    // SAFETY: hazard discipline — no live reader holds
+                    // a hazard for `entry.ptr`, so it is sound to drop.
+                    // The dropper was supplied by the caller of
+                    // `retire`, who asserts soundness for that pointer.
+                    unsafe {
+                        f(entry.ptr);
+                    }
+                }
+            }
+            if count < BATCH {
+                return;
+            }
+        }
+    }
+
+    /// Move entries whose pointer no hazard slot names out of the list, as many
+    /// as `free` has room for. How many those are.
+    fn take_unheld(&self, free: &mut [RetireEntry]) -> usize {
+        let mut g = self.retire.entries.lock();
         // Snapshot the published hazards first: few CPUs hold one at a
         // time, so the snapshot is small and cache-friendly. Past
         // `SNAPSHOT` of them, each entry is checked against the live slots
-        // instead. Reading a slot later is as safe as reading it earlier:
-        // the entries were unlinked before they were retired, so a reader
-        // that publishes a hazard after this pass fails the re-validation
-        // in `reader_acquire` and retries. (A `MAX_CPUS` snapshot would be
-        // 8 KiB of stack at 1024 CPUs, and `scan` may run on an IRQ stack.)
+        // instead. All of it with the list locked: every entry in it was
+        // unlinked before it was retired, so a reader that publishes a hazard
+        // from here on fails the re-validation in `reader_acquire` and
+        // retries. An entry retired after a snapshot could be one that a
+        // reader the snapshot does not have still holds. (A `MAX_CPUS`
+        // snapshot would be 8 KiB of stack at 1024 CPUs, and `scan` may run on
+        // an IRQ stack.)
         const SNAPSHOT: usize = 64;
         let mut hazards = [core::ptr::null_mut::<()>(); SNAPSHOT];
         let mut h_count = 0;
@@ -414,14 +387,11 @@ impl HazardDomain {
             h_count += 1;
         }
 
-        // Walk the retire list. Anything not in `hazards[..h_count]`
-        // can be freed. Compact survivors in place.
-        let mut g = self.retire.lock();
-        let len = g.len();
-        let entries = g.entries_mut();
-        let mut write = 0;
-        for read in 0..len {
-            let entry = entries[read];
+        // Compact what stays in place.
+        let mut count = 0;
+        let mut kept = 0;
+        for read in 0..g.len {
+            let entry = g.entries[read];
             let held = if overflow {
                 self.slots
                     .iter()
@@ -429,31 +399,21 @@ impl HazardDomain {
             } else {
                 hazards[..h_count].contains(&entry.ptr)
             };
-            if !held {
-                if let Some(f) = entry.dropper {
-                    // SAFETY: hazard discipline — no live reader holds
-                    // a hazard for `entry.ptr`, so it is sound to drop.
-                    // The dropper was supplied by the caller of
-                    // `retire`, who asserts soundness for that pointer.
-                    // SAFETY: Valid memory or trusted environment
-                    unsafe {
-                        f(entry.ptr);
-                    }
-                }
+            if !held && count < free.len() {
+                free[count] = entry;
+                count += 1;
             } else {
-                if write != read {
-                    entries[write] = entry;
-                }
-                write += 1;
+                g.entries[kept] = entry;
+                kept += 1;
             }
         }
-        g.set_len(write);
+        g.len = kept;
+        count
     }
 
     /// Pending retires (test/diagnostic).
     pub fn pending_retires(&self) -> usize {
-        let g = self.retire.lock();
-        g.len()
+        self.retire.entries.lock().len
     }
 
     /// Retires silently dropped due to retire-list overflow. Non-zero

@@ -1205,7 +1205,8 @@ fn run<T>(future: impl Future<Output = T>) -> Result<T, &'static str> {
     let mut future = Box::pin(future);
     for _ in 0..1024 {
         let result = once(future.as_mut());
-        if let Some((_, actor)) = CURRENT.lock().clone() {
+        let current = CURRENT.lock().clone();
+        if let Some((_, actor)) = current {
             actor.lock().serve()?;
         }
         if let Poll::Ready(value) = result {
@@ -1775,7 +1776,8 @@ impl Drop for Harness {
         let mut actor = self.actor.lock();
         actor.stopped = true;
         self.device.control.try_lock().unwrap().take();
-        if let Some(owner) = self.device.state.try_lock().unwrap().owner.take() {
+        let owner = self.device.state.try_lock().unwrap().owner.take();
+        if let Some(owner) = owner {
             // SAFETY: private RAM device only; CURRENT is removed and Actor's
             // lock is held with stopped=true, so no producer can touch DMA.
             // The retained Work was dropped before destroying its owner.

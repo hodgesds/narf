@@ -64,7 +64,8 @@ use alloc::vec::Vec;
 
 use narf_capabilities::{CapKind, CapType};
 use narf_firmware_fdt as fdt;
-use narf_lib::sync::{shared_arc, with_shared_alloc, IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::sync::{shared_arc, with_shared_alloc, SharedRegistryLock};
+use narf_scheduler::device_lock::DeviceLock;
 
 /// Why a clock operation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,10 +110,12 @@ impl CapType for ClockCapType {
 ///
 /// The framework refcounts prepare/enable per resolved clock, so
 /// `prepare`/`enable` here run only on the 0→1 transition and
-/// `unprepare`/`disable` only on 1→0. Implementations must not
-/// re-enter the same [`Clock`] handle (the counts lock is held
-/// across the call); reaching a *parent* clock, as
-/// [`FixedFactorClock`] does, is fine.
+/// `unprepare`/`disable` only on 1→0. The call may wait for a
+/// firmware answer: the counts are under a [`DeviceLock`], which
+/// leaves interrupts on. It must not yield or park, and must not
+/// re-enter the same [`Clock`] handle; reaching a *parent* clock,
+/// as [`FixedFactorClock`] does, is fine. Unlike Linux's
+/// `clk_enable`, none of it is for an interrupt handler.
 pub trait ClockProvider: Send + Sync {
     /// Current rate in Hz, or [`ClockError::RateUnknown`] when
     /// the provider cannot state one.
@@ -132,8 +135,8 @@ pub trait ClockProvider: Send + Sync {
     }
 
     /// Prepare (Linux `clk_prepare`): may sleep in Linux; here it
-    /// runs under the counts lock and must be bounded register or
-    /// firmware work. Default: nothing to prepare.
+    /// is bounded register or firmware work. Default: nothing to
+    /// prepare.
     fn prepare(&self, _specifier: &[u32]) -> Result<(), ClockError> {
         Ok(())
     }
@@ -163,7 +166,7 @@ struct Inner {
     phandle: Option<u32>,
     specifier: Vec<u32>,
     provider: Arc<dyn ClockProvider>,
-    counts: IrqSafeSpinLock<Counts>,
+    counts: DeviceLock<Counts>,
 }
 
 /// A consumer's handle to one resolved clock. Clones share the
@@ -194,7 +197,7 @@ impl Clock {
                 phandle: None,
                 specifier,
                 provider,
-                counts: IrqSafeSpinLock::new(Counts::default()),
+                counts: DeviceLock::new(Counts::default()),
             }),
         }
     }
@@ -231,7 +234,7 @@ impl Clock {
 
     /// Prepare this clock (Linux `clk_prepare`), refcounted.
     pub fn prepare(&self) -> Result<(), ClockError> {
-        let mut counts = self.inner.counts.lock();
+        let mut counts = self.inner.counts.lock_chained();
         if counts.prepare == 0 {
             self.inner.provider.prepare(&self.inner.specifier)?;
         }
@@ -243,7 +246,7 @@ impl Clock {
     /// unmatched unprepare is a no-op rather than an underflow:
     /// teardown paths stay total.
     pub fn unprepare(&self) {
-        let mut counts = self.inner.counts.lock();
+        let mut counts = self.inner.counts.lock_chained();
         if counts.prepare == 0 {
             return;
         }
@@ -256,7 +259,7 @@ impl Clock {
     /// Enable this clock's gate (Linux `clk_enable`),
     /// refcounted. Requires a held prepare, as in Linux.
     pub fn enable(&self) -> Result<(), ClockError> {
-        let mut counts = self.inner.counts.lock();
+        let mut counts = self.inner.counts.lock_chained();
         if counts.prepare == 0 {
             return Err(ClockError::NotPrepared);
         }
@@ -269,7 +272,7 @@ impl Clock {
 
     /// Drop one enable reference (Linux `clk_disable`).
     pub fn disable(&self) {
-        let mut counts = self.inner.counts.lock();
+        let mut counts = self.inner.counts.lock_chained();
         if counts.enable == 0 {
             return;
         }
@@ -379,7 +382,7 @@ pub fn lookup(phandle: u32, specifier: &[u32]) -> Result<Clock, ClockError> {
             phandle: Some(phandle),
             specifier: Vec::from(specifier),
             provider,
-            counts: IrqSafeSpinLock::new(Counts::default()),
+            counts: DeviceLock::new(Counts::default()),
         }),
     });
     let mut handles = HANDLES.lock();

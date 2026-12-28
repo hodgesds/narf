@@ -18,7 +18,7 @@ use crate::abi::{advance_ns, take_transcript};
 use crate::console::{print_fmt, LINE};
 use crate::exec::{block_on, Executor, Run, Stopped, MAX_PASSES};
 use crate::heap::KernelHeap;
-use crate::sync::{Mutex, SpinLock};
+use crate::sync::{Mutex, SleepingLock, SpinLock};
 use crate::time::{now_ns, sleep_ms, yield_now, Deadline};
 
 fn leak_executor() -> &'static Executor {
@@ -95,6 +95,28 @@ fn spinlock_try_lock_fails_while_held() {
     drop(guard);
     *lock.try_lock().unwrap() += 1;
     assert_eq!(lock.into_inner(), 2);
+}
+
+#[test]
+fn sleeping_lock_serialises_threads() {
+    let lock = Arc::new(SleepingLock::new(0u64));
+    let guard = lock.lock();
+    assert!(lock.try_lock().is_none());
+    drop(guard);
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let lock = lock.clone();
+            std::thread::spawn(move || {
+                for _ in 0..1_000 {
+                    *lock.lock() += 1;
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert_eq!(*lock.lock(), 4_000);
 }
 
 #[test]

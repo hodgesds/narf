@@ -7,62 +7,19 @@
 //! Pure functions over the configuration descriptor and the parsed format
 //! table, so they are host-tested and shared by both builds:
 //!
-//! * [`select_format`] maps the `VIDIOC_S_FMT`-committed V4L2 format back to
-//!   UVC `bFormatIndex`/`bFrameIndex` (Linux `uvc_v4l2_try_format()`), and
-//!   the `VIDIOC_S_PARM` frame interval to one the frame supports (Linux
-//!   `uvc_try_frame_interval()`).
 //! * [`streaming_alts`] / [`select_alt`] pick the least-bandwidth
 //!   isochronous alternate setting that carries the committed
 //!   `dwMaxPayloadTransferSize` (Linux `uvc_video_init()` /
 //!   `uvc_init_video()`'s "best psize" walk), or the bulk alternate when the
 //!   camera streams over bulk.
 //! * [`negotiated_frame_limit`] is how long a frame of the committed stream
-//!   may get.
+//!   may get, and [`fixup_control`] corrects a camera's answer with it.
 
 use alloc::vec::Vec;
 
 use crate::commit::VsProbeCommit;
 use crate::payload::MAX_FRAME_BYTES;
 use crate::streaming::{FrameMode, PixelFmt, StreamFormat};
-
-/// A committed format resolved to UVC indices.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct Selection {
-    pub format_index: u8,
-    pub frame_index: u8,
-    /// The frame interval to request (100 ns units): the supported one
-    /// nearest what the application asked for, or the frame's default.
-    pub frame_interval: u32,
-}
-
-/// Resolve `(fourcc, width, height)` against the camera's formats, and
-/// `interval` (100 ns units, 0 for the frame's default) to the supported
-/// interval nearest it. `None` when no advertised format matches exactly.
-pub fn select_format(
-    formats: &[StreamFormat],
-    fourcc: u32,
-    width: u32,
-    height: u32,
-    interval: u32,
-) -> Option<Selection> {
-    formats
-        .iter()
-        .filter(|f| f.pixel_fmt.v4l2_fourcc() == Some(fourcc))
-        .find_map(|f| {
-            f.frames
-                .iter()
-                .find(|m| u32::from(m.width) == width && u32::from(m.height) == height)
-                .map(|m| Selection {
-                    format_index: f.format_index,
-                    frame_index: m.frame_index,
-                    frame_interval: if interval == 0 {
-                        m.default_frame_interval
-                    } else {
-                        m.nearest_interval(interval)
-                    },
-                })
-        })
-}
 
 /// The most a frame of the stream `accepted` may hold (Linux's
 /// `uvc_fixup_video_ctrl`), never more than [`MAX_FRAME_BYTES`].
@@ -90,11 +47,34 @@ pub fn negotiated_frame_limit(formats: &[StreamFormat], accepted: &VsProbeCommit
     let limit = match (format.map(|f| f.pixel_fmt), frame) {
         (Some(PixelFmt::Yuyv), Some(m)) => pixels(m) * 2,
         (Some(PixelFmt::Nv12), Some(m)) => pixels(m) * 3 / 2,
+        (Some(PixelFmt::Raw(format)), Some(m)) => format.frame_bytes(pixels(m)),
         (_, Some(m)) if told == 0 => pixels(m) * 2 + 4096,
         (_, None) if told == 0 => u64::from(MAX_FRAME_BYTES),
         _ => u64::from(told),
     };
     limit.min(u64::from(MAX_FRAME_BYTES)) as u32
+}
+
+/// `uvc_fixup_video_ctrl`: put right what cameras answer wrongly in
+/// `control`, the length of a frame ([`negotiated_frame_limit`]) and a
+/// bandwidth of 16 bits that was extended by its sign.
+pub fn fixup_control(formats: &[StreamFormat], control: &mut VsProbeCommit) {
+    let known = formats
+        .iter()
+        .filter(|f| f.format_index == control.format_index)
+        .any(|f| {
+            f.frames
+                .iter()
+                .any(|m| m.frame_index == control.frame_index)
+        });
+    if !known {
+        control.max_video_frame_size = control.max_video_frame_size.min(MAX_FRAME_BYTES);
+        return;
+    }
+    control.max_video_frame_size = negotiated_frame_limit(formats, control);
+    if control.max_payload_transfer_size >> 16 == 0xffff {
+        control.max_payload_transfer_size &= 0xffff;
+    }
 }
 
 fn pixels(frame: &FrameMode) -> u64 {
@@ -245,59 +225,27 @@ mod tests {
     }
 
     #[test]
-    fn committed_format_maps_back_to_uvc_indices() {
+    fn answers_are_corrected() {
         let f = formats();
-        let yuyv = u32::from_le_bytes(*b"YUYV");
-        let mjpg = u32::from_le_bytes(*b"MJPG");
-        assert_eq!(
-            select_format(&f, yuyv, 320, 240, 0),
-            Some(Selection {
-                format_index: 1,
-                frame_index: 2,
-                frame_interval: 333_333,
-            })
-        );
-        assert_eq!(
-            select_format(&f, mjpg, 1280, 720, 0).map(|s| (s.format_index, s.frame_index)),
-            Some((2, 1))
-        );
-        // A size only the other format offers, or an unknown fourcc.
-        assert_eq!(select_format(&f, yuyv, 1280, 720, 0), None);
-        assert_eq!(
-            select_format(&f, u32::from_le_bytes(*b"NV12"), 640, 480, 0),
-            None
-        );
-    }
-
-    #[test]
-    fn requested_interval_snaps_to_what_the_frame_supports() {
-        let f = formats();
-        let yuyv = u32::from_le_bytes(*b"YUYV");
-        // The fixture frames list only 30 fps, so any request lands there.
-        assert_eq!(
-            select_format(&f, yuyv, 640, 480, 666_666).map(|s| s.frame_interval),
-            Some(333_333)
-        );
-        let mode = |list: Vec<u32>, cont: Option<(u32, u32, u32)>| crate::streaming::FrameMode {
-            frame_index: 1,
-            width: 640,
-            height: 480,
-            max_frame_bytes: 0,
-            frame_intervals: list,
-            continuous_min: cont.map(|c| c.0),
-            continuous_max: cont.map(|c| c.1),
-            continuous_step: cont.map(|c| c.2),
-            default_frame_interval: 333_333,
+        let mut control = VsProbeCommit {
+            format_index: 1,
+            frame_index: 2,
+            max_video_frame_size: 1000,
+            max_payload_transfer_size: 0xffff_f000,
+            ..Default::default()
         };
-        // Discrete 30/15/5 fps: 12 fps is nearest 15.
-        let discrete = mode(alloc::vec![333_333, 666_666, 2_000_000], None);
-        assert_eq!(discrete.nearest_interval(833_333), 666_666);
-        assert_eq!(discrete.nearest_interval(1), 333_333);
-        // Continuous 60..5 fps in 1/60 s steps: a request snaps to the
-        // nearest step inside the range.
-        let cont = mode(Vec::new(), Some((166_666, 2_000_000, 166_666)));
-        assert_eq!(cont.nearest_interval(333_333), 333_332);
-        assert_eq!(cont.nearest_interval(10), 166_666);
-        assert_eq!(cont.nearest_interval(9_000_000), 1_999_992);
+        fixup_control(&f, &mut control);
+        assert_eq!(control.max_video_frame_size, 320 * 240 * 2);
+        assert_eq!(control.max_payload_transfer_size, 0xf000);
+        // The size of a compressed frame is the camera's to say.
+        control.format_index = 2;
+        control.frame_index = 1;
+        fixup_control(&f, &mut control);
+        assert_eq!(control.max_video_frame_size, 320 * 240 * 2);
+        // A frame that the camera does not describe.
+        control.frame_index = 9;
+        control.max_video_frame_size = u32::MAX;
+        fixup_control(&f, &mut control);
+        assert_eq!(control.max_video_frame_size, MAX_FRAME_BYTES);
     }
 }

@@ -1119,7 +1119,8 @@ fn schedule_backlog(cpu: u32) {
         narf_scheduler::spawn_with_spec(backlog_task(cpu), spec);
         return;
     }
-    if let Some(w) = b.waker.lock().take() {
+    let w = b.waker.lock().take();
+    if let Some(w) = w {
         w.wake();
     }
 }

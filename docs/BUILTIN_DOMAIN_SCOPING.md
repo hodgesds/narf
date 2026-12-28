@@ -42,8 +42,10 @@ scope spans synchronous sleeps on the task's own stack (rights
 are task context `kernel_switch` carries); hard-IRQ handlers
 declare at install (`install_handler_named_domain`) and dispatch
 enters the scope per handler; driver ioctls declare per instance
-(`ioctl_domain`, census row below); devfreq profiles carry a
-domain.
+(`ioctl_domain`, census row below), through
+`filesystem::ioctl_domain::enter_instance`, which on a stackful
+task may span a sleep as `NestedDomainScope` may; devfreq profiles
+carry a domain.
 
 A scope also decides whose memory is allocated. It sets the open
 shared-allocation windows (`with_shared_alloc`, registry and

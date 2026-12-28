@@ -1301,10 +1301,12 @@ impl NetXfrm {
                             let better = match &best {
                                 None => true,
                                 Some(b) => {
+                                    // One at a time: another CPU may compare
+                                    // the same two the other way round.
+                                    let added = b.dynm.lock().curlft.add_time;
                                     (b.dying() && !x.dying())
                                         || (b.dying() == x.dying()
-                                            && b.dynm.lock().curlft.add_time
-                                                < x.dynm.lock().curlft.add_time)
+                                            && added < x.dynm.lock().curlft.add_time)
                                 }
                             };
                             if better {

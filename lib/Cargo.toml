@@ -11,6 +11,11 @@ repository.workspace   = true
 name = "narf_lib"
 path = "src/lib.rs"
 
+[features]
+# Check the order in which spin locks are taken, as every debug build does
+# (src/lockdep.rs). The kernel-test image turns it on.
+lockdep = []
+
 [dependencies]
 narf-kernel-test = { path = "../verification/kernel-test" }
 

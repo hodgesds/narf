@@ -69,14 +69,12 @@
 //! acpi_battery_get_property} for package fields, unknown sentinels and units.
 //! Existing Linux adaptation attribution above is retained.
 
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_aml::eval::{evaluate_method, evaluate_method_value};
 use narf_aml::{find_all_devices_by_hid, AmlError, Value};
-use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::notifier::NotifierChain;
 
 // ── Notify fan-out ─────────────────────────────────────────────────
 
@@ -98,10 +96,7 @@ pub enum BatteryTripEvent {
     CapacityLow,
 }
 
-type BatterySubscriber = Box<dyn Fn(&BatteryTripEvent) + Send + Sync + 'static>;
-
-static BATTERY_SUBS: IrqSafeSpinLock<TcbVec<BatterySubscriber>> =
-    IrqSafeSpinLock::new(TcbVec::new());
+static BATTERY_SUBS: NotifierChain<BatteryTripEvent> = NotifierChain::new();
 
 /// Register a callback for battery trip events. Called from the
 /// ACPI notify dispatcher (0x80/0x81) and from `_BTP` expiry.
@@ -112,12 +107,12 @@ pub fn subscribe<F>(cb: F)
 where
     F: Fn(&BatteryTripEvent) + Send + Sync + 'static,
 {
-    BATTERY_SUBS.lock().push(Box::new(cb));
+    BATTERY_SUBS.register(cb);
 }
 
 /// Number of registered battery subscribers (debug helper).
 pub fn subscriber_count() -> usize {
-    BATTERY_SUBS.lock().len()
+    BATTERY_SUBS.len()
 }
 
 /// Fan out a raw ACPI Notify code to all registered subscribers.
@@ -128,10 +123,7 @@ pub fn notify(code: u8) {
         0x81 => BatteryTripEvent::InfoChanged,
         _ => BatteryTripEvent::CapacityLow,
     };
-    let subs = BATTERY_SUBS.lock();
-    for cb in subs.iter() {
-        cb(&ev);
-    }
+    BATTERY_SUBS.call(&ev);
 }
 
 /// AML `Notify(<battery>, value)` — typically raised from an EC `_Qxx`
@@ -169,16 +161,13 @@ pub fn install_notify_handlers() -> usize {
 /// polling logic or firmware event).
 pub fn notify_capacity_low() {
     let ev = BatteryTripEvent::CapacityLow;
-    let subs = BATTERY_SUBS.lock();
-    for cb in subs.iter() {
-        cb(&ev);
-    }
+    BATTERY_SUBS.call(&ev);
 }
 
 /// Reset subscribers — test helper only.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    BATTERY_SUBS.lock().clear();
+    BATTERY_SUBS.clear();
 }
 
 /// One PNP0C0A battery device. Cheap to clone (just a path string).

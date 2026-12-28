@@ -41,6 +41,15 @@ impl Device<'_> {
         }
     }
 
+    /// The kernel's own name for it.
+    pub(super) fn name(&self) -> &str {
+        match self {
+            Self::Loopback(_) => "lo",
+            Self::Registered(_, nic) => &nic.name,
+            Self::Ring(link) => &link.name,
+        }
+    }
+
     pub(super) fn link(&self) -> LinkInfo {
         match self {
             Self::Loopback(net_ns_id) => loopback_link(*net_ns_id),

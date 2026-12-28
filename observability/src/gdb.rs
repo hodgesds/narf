@@ -505,7 +505,8 @@ pub fn __test_clear_memory() {
 }
 
 fn peek_memory(addr: u64, len: u32) -> Option<Vec<u8>> {
-    if let Some(f) = *MEM_PEEK.lock() {
+    let f = *MEM_PEEK.lock();
+    if let Some(f) = f {
         return f(addr, len);
     }
     if len == 0 || len > 4096 {
@@ -529,7 +530,8 @@ fn peek_memory(addr: u64, len: u32) -> Option<Vec<u8>> {
 }
 
 fn poke_memory(addr: u64, bytes: &[u8]) -> bool {
-    if let Some(f) = *MEM_POKE.lock() {
+    let f = *MEM_POKE.lock();
+    if let Some(f) = f {
         return f(addr, bytes);
     }
     if bytes.len() > 4096 {
@@ -601,7 +603,8 @@ pub fn __test_clear_bp_hooks() {
 /// Read one byte from `va`. Uses the test shim if installed, otherwise
 /// falls back to a volatile pointer read.
 fn bp_read_byte(va: u64) -> u8 {
-    if let Some(f) = *BP_READ.lock() {
+    let f = *BP_READ.lock();
+    if let Some(f) = f {
         return f(va).unwrap_or(0);
     }
     // SAFETY: production path — GDB stub is cap-gated; fault = bad addr.
@@ -610,7 +613,8 @@ fn bp_read_byte(va: u64) -> u8 {
 
 /// Write `byte` to `va`. Uses the test shim if installed.
 fn bp_write_byte(va: u64, byte: u8) {
-    if let Some(f) = *BP_WRITE.lock() {
+    let f = *BP_WRITE.lock();
+    if let Some(f) = f {
         let _ = f(va, byte);
         return;
     }

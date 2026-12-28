@@ -707,7 +707,8 @@ fn smoke_scheduler_respects_waker() -> TestResult {
         // been re-polled many times by now; with per-task wakers it
         // must have been polled exactly once so far.
         crate::yield_now().await;
-        if let Some(w) = PARKED_WAKER.lock().take() {
+        let w = PARKED_WAKER.lock().take();
+        if let Some(w) = w {
             w.wake();
         }
     });
@@ -4802,7 +4803,8 @@ fn smoke_scheduler_maintained_task_counts() -> TestResult {
     }
 
     READY.store(true, Ordering::Relaxed);
-    if let Some(w) = PARKED_WAKER.lock().take() {
+    let w = PARKED_WAKER.lock().take();
+    if let Some(w) = w {
         w.wake();
     }
     // The wake lands on this CPU's wake list; a round or two folds it in,

@@ -114,8 +114,9 @@ use narf_acpi::battery::{
 };
 use narf_aml::eval::evaluate_method;
 use narf_aml::find_all_devices_by_hid;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_power::battery::BatteryTripEvent;
 use narf_power::{register_source, BatteryCapacityLevel, PowerSource, PowerSourceType};
+use narf_scheduler::device_lock::DeviceLock;
 
 use crate::smbus::SmbusError;
 
@@ -775,6 +776,28 @@ pub enum ManagerKind {
     SystemManager,
 }
 
+/// Send one event to the `narf_power::battery` subscribers.
+fn announce(event: BatteryTripEvent) {
+    match event {
+        BatteryTripEvent::CapacityLow => narf_power::battery::notify_capacity_low(),
+        BatteryTripEvent::StatusChanged => narf_power::battery::notify(0x80),
+        BatteryTripEvent::InfoChanged => narf_power::battery::notify(0x81),
+    }
+}
+
+impl PollOutcome {
+    /// What the subscribers are to hear of this poll. Without
+    /// `changes` only the CapacityLow edge: the alert path emits
+    /// one unconditional 0x80 for the whole subsystem (Linux
+    /// `power_supply_changed`), so per-pack change notifies would
+    /// double-report.
+    fn events(&self, changes: bool) -> impl Iterator<Item = BatteryTripEvent> {
+        let changed = (self.status_changed && changes).then_some(BatteryTripEvent::StatusChanged);
+        let low = self.capacity_low.then_some(BatteryTripEvent::CapacityLow);
+        changed.into_iter().chain(low)
+    }
+}
+
 // ── Battery ─────────────────────────────────────────────────────
 
 /// Outcome of one [`SbsBattery::poll`].
@@ -941,15 +964,15 @@ impl<T: SbsTransport> SbsBattery<T> {
     /// `REMAINING_CAPACITY_ALARM`. This is the SBS counterpart
     /// of the control-method battery's ACPI Notify handling.
     pub fn poll(&mut self) -> Result<PollOutcome, SbsError> {
-        self.poll_inner(true)
+        let outcome = self.poll_quietly()?;
+        outcome.events(true).for_each(announce);
+        Ok(outcome)
     }
 
-    /// [`SbsBattery::poll`] with the StatusChanged fan-out
-    /// optionally suppressed: the alert path emits one
-    /// unconditional 0x80 for the whole subsystem (Linux
-    /// `power_supply_changed`), so per-pack change notifies
-    /// would double-report. The CapacityLow edge always fires.
-    fn poll_inner(&mut self, notify_on_change: bool) -> Result<PollOutcome, SbsError> {
+    /// [`SbsBattery::poll`] without the fan-out, for a caller that
+    /// has the subsystem locked: a subscriber may read a battery.
+    /// It announces [`PollOutcome::events`] once that is over.
+    fn poll_quietly(&mut self) -> Result<PollOutcome, SbsError> {
         let status = self.read_status()?;
         let key = (status.status_word, status.charge_state());
         let status_changed = self.last_status != Some(key);
@@ -957,12 +980,6 @@ impl<T: SbsTransport> SbsBattery<T> {
             .last_status
             .is_some_and(|(w, _)| w & battery_status::REMAINING_CAPACITY_ALARM != 0);
         let capacity_low = status.capacity_alarm() && !was_alarm;
-        if status_changed && notify_on_change {
-            narf_power::battery::notify(0x80);
-        }
-        if capacity_low {
-            narf_power::battery::notify_capacity_low();
-        }
         self.last_status = Some(key);
         Ok(PollOutcome {
             status_changed,
@@ -1096,14 +1113,32 @@ impl<T: SbsTransport> SbsSubsystem<T> {
     /// are suppressed so subscribers see one event per alert,
     /// however many packs changed (or none).
     pub fn refresh_after_alert(&mut self) -> usize {
-        let mut n = 0;
-        for bat in &mut self.batteries {
-            if bat.poll_inner(false).is_ok() {
-                n += 1;
-            }
-        }
-        narf_power::battery::notify(0x80);
+        let mut events = Vec::new();
+        let n = self.poll_quietly(false, &mut events).len();
+        events.push(BatteryTripEvent::StatusChanged);
+        events.into_iter().for_each(announce);
         n
+    }
+
+    /// Poll every pack in slot order. `events` gets what the
+    /// subscribers are to hear once the subsystem is unlocked, with
+    /// `changes` as in [`PollOutcome::events`].
+    fn poll_quietly(
+        &mut self,
+        changes: bool,
+        events: &mut Vec<BatteryTripEvent>,
+    ) -> Vec<(BatteryInfo, BatteryState)> {
+        self.batteries
+            .iter_mut()
+            .filter_map(|bat| {
+                let outcome = bat.poll_quietly().ok()?;
+                events.extend(outcome.events(changes));
+                Some((
+                    bat.info().to_battery_info(),
+                    outcome.status.to_battery_state(bat.info()),
+                ))
+            })
+            .collect()
     }
 }
 
@@ -1219,8 +1254,9 @@ mod pack_supply;
 #[path = "sbs_pm.rs"]
 mod pm;
 
-static SUBSYSTEM: IrqSafeSpinLock<Option<SbsSubsystem<IchSmbusTransport>>> =
-    IrqSafeSpinLock::new(None);
+/// Held across a whole conversation with a pack, dozens of SMBus transactions.
+/// No event is announced with it held.
+static SUBSYSTEM: DeviceLock<Option<SbsSubsystem<IchSmbusTransport>>> = DeviceLock::new(None);
 
 /// `PowerSource` facade over one discovered SBS battery. Reads
 /// are live (each call runs the SMBus conversation, like the
@@ -1301,23 +1337,20 @@ fn drain_sbs_alerts() -> bool {
 /// for that pass.
 pub fn snapshots() -> Vec<(BatteryInfo, BatteryState)> {
     let alerted = drain_sbs_alerts();
-    let mut guard = SUBSYSTEM.lock();
-    let Some(sub) = guard.as_mut() else {
-        return Vec::new();
+    let mut events = Vec::new();
+    let packs = {
+        let mut guard = SUBSYSTEM.lock();
+        let Some(sub) = guard.as_mut() else {
+            return Vec::new();
+        };
+        if alerted {
+            events.push(BatteryTripEvent::StatusChanged);
+        }
+        sub.poll_quietly(!alerted, &mut events)
     };
-    if alerted {
-        narf_power::battery::notify(0x80);
-    }
-    sub.batteries
-        .iter_mut()
-        .filter_map(|bat| {
-            let outcome = bat.poll_inner(!alerted).ok()?;
-            Some((
-                bat.info().to_battery_info(),
-                outcome.status.to_battery_state(bat.info()),
-            ))
-        })
-        .collect()
+    // The subsystem is unlocked: a subscriber may read a battery.
+    events.into_iter().for_each(announce);
+    packs
 }
 
 #[path = "sbs_ac_poll.rs"]
@@ -1330,23 +1363,9 @@ mod manager_supply;
 /// fan-out. Returns how many batteries polled successfully.
 /// A latched subsystem alert turns the pass into an alert
 /// refresh: every pack re-read, one unconditional
-/// StatusChanged (see [`SbsSubsystem::refresh_after_alert`]).
+/// StatusChanged (see [`snapshots`]).
 pub fn poll_all() -> usize {
-    let alerted = drain_sbs_alerts();
-    let mut guard = SUBSYSTEM.lock();
-    let Some(sub) = guard.as_mut() else {
-        return 0;
-    };
-    if alerted {
-        return sub.refresh_after_alert();
-    }
-    let mut n = 0;
-    for bat in &mut sub.batteries {
-        if bat.poll().is_ok() {
-            n += 1;
-        }
-    }
-    n
+    snapshots().len()
 }
 
 /// Explicit opt-in; arguments after Linux's `--` belong to init.

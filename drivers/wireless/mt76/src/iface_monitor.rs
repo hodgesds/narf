@@ -11,7 +11,8 @@ use crate::mt7921::firmware_transport::{
 
 impl Mt76Iface {
     pub(super) fn close_monitor(&self) {
-        if let Some(token) = self.monitor_token.lock().take() {
+        let token = self.monitor_token.lock().take();
+        if let Some(token) = token {
             narf_net::iface::end_monitor_rx(token);
         }
     }
@@ -167,7 +168,8 @@ impl Mt76Iface {
                 return Err(map_error(error));
             }
         };
-        if let Some(token) = *self.monitor_token.lock() {
+        let current_token = *self.monitor_token.lock();
+        if let Some(token) = current_token {
             for frame in report.frames {
                 if !narf_net::iface::on_monitor_frame_from(token, &frame) {
                     break;

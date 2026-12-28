@@ -475,7 +475,14 @@ impl StoredNameValue {
             Self::String(s) => NameValue::String(SharedString::from(s.as_str())),
             Self::Buffer(b) => NameValue::Buffer(shared_bytes(b)),
             Self::Package(items) => {
-                NameValue::Package(shared_vec_of(items.iter().map(Self::snapshot)))
+                // A loop of its own, so that the recursion has this name in
+                // the stack-frame census and not that of an iterator.
+                let mut values = shared_vec();
+                values.reserve_exact(items.len());
+                for item in items {
+                    values.push(item.snapshot());
+                }
+                NameValue::Package(values)
             }
             Self::Unparsed { offset, length } => NameValue::Unparsed {
                 offset: *offset,

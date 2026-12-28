@@ -82,7 +82,6 @@
 //! events they feed). Wiring the vendor decoders into those entry
 //! points is a follow-up in that lane, deliberately not done here.
 
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -92,7 +91,8 @@ use narf_aml::find_all_devices_by_hid;
 use narf_aml::sync::register_notify_handler_in_domain;
 use narf_aml::Value;
 use narf_input::{push_global, push_key, sw, InputEvent, KeyCode, SwitchEvent};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::notifier::NotifierChain;
+use narf_scheduler::device_lock::SleepingLock;
 
 // ── ACPI device IDs ───────────────────────────────────────────────
 
@@ -394,10 +394,8 @@ pub(crate) fn button_array_dmi_matches(dmi: &DmiInfo) -> bool {
 static TABLET_STATE: AtomicU8 = AtomicU8::new(0);
 static DOCK_STATE: AtomicU8 = AtomicU8::new(0);
 
-type SwitchSubscriber = Box<dyn Fn(bool) + Send + Sync>;
-static TABLET_SUBSCRIBERS: IrqSafeSpinLock<Vec<SwitchSubscriber>> =
-    IrqSafeSpinLock::new(Vec::new());
-static DOCK_SUBSCRIBERS: IrqSafeSpinLock<Vec<SwitchSubscriber>> = IrqSafeSpinLock::new(Vec::new());
+static TABLET_SUBSCRIBERS: NotifierChain<bool> = NotifierChain::new();
+static DOCK_SUBSCRIBERS: NotifierChain<bool> = NotifierChain::new();
 
 fn state_of(cell: &AtomicU8) -> Option<bool> {
     match cell.load(Ordering::SeqCst) {
@@ -418,17 +416,16 @@ pub fn docked() -> Option<bool> {
 }
 
 /// Subscribe to tablet-mode changes. Callbacks run in the
-/// publisher's context (ACPI Notify / driver bind) with the
-/// subscriber registry lock held: they must be short,
-/// non-blocking, and must not subscribe or publish switches.
+/// publisher's context (ACPI Notify / driver bind): they must be
+/// short.
 pub fn subscribe_tablet_mode<F: Fn(bool) + Send + Sync + 'static>(cb: F) {
-    TABLET_SUBSCRIBERS.lock().push(Box::new(cb));
+    TABLET_SUBSCRIBERS.register(move |on| cb(*on));
 }
 
 /// Subscribe to dock-state changes. Same contract as
 /// [`subscribe_tablet_mode`].
 pub fn subscribe_dock<F: Fn(bool) + Send + Sync + 'static>(cb: F) {
-    DOCK_SUBSCRIBERS.lock().push(Box::new(cb));
+    DOCK_SUBSCRIBERS.register(move |on| cb(*on));
 }
 
 /// Publish a tablet-mode state: pushes the `SW_TABLET_MODE` input
@@ -445,18 +442,10 @@ pub fn publish_dock(on: bool) {
     publish_switch(&DOCK_STATE, &DOCK_SUBSCRIBERS, sw::SW_DOCK, on);
 }
 
-fn publish_switch(
-    cell: &AtomicU8,
-    subscribers: &IrqSafeSpinLock<Vec<SwitchSubscriber>>,
-    code: u16,
-    on: bool,
-) {
+fn publish_switch(cell: &AtomicU8, subscribers: &NotifierChain<bool>, code: u16, on: bool) {
     cell.store(if on { 2 } else { 1 }, Ordering::SeqCst);
     let _ = push_global(InputEvent::Switch(SwitchEvent { code, on }));
-    let g = subscribers.lock();
-    for cb in g.iter() {
-        cb(on);
-    }
+    subscribers.call(&on);
 }
 
 /// Test-only reset of the cached switch state + subscribers.
@@ -464,8 +453,8 @@ fn publish_switch(
 pub fn __reset_switch_state_for_test() {
     TABLET_STATE.store(0, Ordering::SeqCst);
     DOCK_STATE.store(0, Ordering::SeqCst);
-    TABLET_SUBSCRIBERS.lock().clear();
-    DOCK_SUBSCRIBERS.lock().clear();
+    TABLET_SUBSCRIBERS.clear();
+    DOCK_SUBSCRIBERS.clear();
 }
 
 // ── Key publication ───────────────────────────────────────────────
@@ -776,7 +765,9 @@ pub(crate) fn bind_vbtn(bus: &mut dyn MethodBus, path: &str) -> Device {
 
 // ── Production wiring ─────────────────────────────────────────────
 
-static DEVICES: IrqSafeSpinLock<Vec<Device>> = IrqSafeSpinLock::new(Vec::new());
+/// A notification is handled by evaluating methods of the device, which may
+/// sleep. A method that notifies meanwhile has its event delivered after.
+static DEVICES: SleepingLock<Vec<Device>> = SleepingLock::new(Vec::new());
 
 /// ACPI Notify trampoline: route to the bound device by path.
 fn on_notify(path: &str, value: u64) {

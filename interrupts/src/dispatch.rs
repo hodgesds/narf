@@ -1128,7 +1128,10 @@ pub fn on_nmi_with_state(interrupted_ip: u64, state: Option<&InterruptedUserStat
             nmi.kind.store(state_kind(state), Ordering::Release);
         }
     }
+    // Its handlers only attempt locks, on top of any code that holds or takes one.
+    narf_lib::lockdep::pause();
     on_nmi();
+    narf_lib::lockdep::resume();
     nmi.depth.fetch_sub(1, Ordering::AcqRel);
 }
 

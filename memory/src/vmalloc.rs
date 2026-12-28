@@ -33,7 +33,7 @@
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use crate::leaf_lock::LeafLock;
 
 use crate::{PhysAddr, PhysFrame, VirtAddr};
 
@@ -424,7 +424,7 @@ impl VaMap {
     }
 }
 
-static VALLOC_MAP: IrqSafeSpinLock<VaMap> = IrqSafeSpinLock::new(VaMap::new());
+static VALLOC_MAP: LeafLock<VaMap> = LeafLock::new(VaMap::new());
 
 /// Kernel leaf-mapping flags for a frame-backed vmalloc page: writable,
 /// non-executable, and **NON-global**.
@@ -578,7 +578,10 @@ fn valloc_with(size: usize, keep_reserve: bool) -> Option<NonNull<u8>> {
         }
         map.alloc_run(n)
     };
-    let base_page = match claim(&mut VALLOC_MAP.lock()) {
+    // Bound first: a guard in the `match` head would live to the end of the
+    // `match`, and the drain takes this lock.
+    let claimed = claim(&mut VALLOC_MAP.lock());
+    let base_page = match claimed {
         Some(page) => page,
         None => {
             // The window may be full of deferred frees rather than
@@ -801,3 +804,23 @@ fn smoke_vmalloc_invalid_frees_are_refused() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("memory", smoke_vmalloc_invalid_frees_are_refused);
+
+/// A request that no run of the window can serve is refused. Regression: the
+/// second look, after a drain, waited for the map lock that the first still
+/// held.
+fn smoke_valloc_refuses_what_the_window_cannot_hold() -> TestResult {
+    let Some(p) = valloc(8192) else {
+        return TestResult::Skip("valloc unavailable (kernel slot not reserved)");
+    };
+    // The page above is in use, so no run is as long as the window.
+    let whole = valloc(VALLOC_PAGES * 4096);
+    // SAFETY: matching pointer and size.
+    unsafe { vfree(p, 8192) };
+    if let Some(whole) = whole {
+        // SAFETY: as above.
+        unsafe { vfree(whole, VALLOC_PAGES * 4096) };
+        return TestResult::Fail("a run as long as the window was served from a used one");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory", smoke_valloc_refuses_what_the_window_cannot_hold);
