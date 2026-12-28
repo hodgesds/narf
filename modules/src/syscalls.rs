@@ -43,6 +43,13 @@ pub fn sys_init_module_with_params(
     bytes: &[u8],
     params: &str,
 ) -> Result<Arc<Module>, ModuleSyscallError> {
+    // One load or unload at a time, whole (Linux `module_mutex`):
+    // relocation, the registry claim, init and the failure unwind
+    // must not interleave with another load resolving against a
+    // provider this one is retiring, or an unload sweeping exports
+    // mid-resolution. Reentrant for the owning task, so an init
+    // that loads a dependency synchronously nests.
+    let _lifecycle = loader::claim_lifecycle();
     // The normal boot initcall installs this before userspace can load a
     // module; repeat it here so isolated loader tests exercise the same
     // fail-closed callback path.
@@ -255,6 +262,13 @@ pub fn sys_finit_module_with_params(
 ///      `resolve` call (DESIGN.md §6)
 ///   3. remove from registry (drops the Arc, freeing placements)
 pub fn sys_delete_module(name: &str) -> Result<(), ModuleSyscallError> {
+    // Serialised with loads whole; see `sys_init_module_with_params`.
+    // The image unmap itself is deferred past this claim
+    // (`module_text::free`), which is safe because the gate is
+    // closed and exports are swept before the claim drops — a
+    // reload under the next claim allocates fresh VA while the old
+    // image drains.
+    let _lifecycle = loader::claim_lifecycle();
     let module = registry::lookup(name).ok_or(ModuleSyscallError::NotFound)?;
 
     // SAFETY: registry::lookup gave us an Arc<Module> that owns its

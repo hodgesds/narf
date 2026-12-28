@@ -70,7 +70,7 @@ pub const KSTACK_L0_SLOT: usize;          // 279
 pub const KSTACK_SHIFT: u32;              // 17
 pub const KSTACK_MAX_BYTES: usize;        // 128 KiB = 1 << KSTACK_SHIFT
 pub const KSTACK_SLOT_BYTES: u64;         // 256 KiB per stack
-pub struct KernelStack;                   // Send + Sync; Deref<[u8]>; Drop unmaps
+pub struct KernelStack;                   // Send + Sync; Deref<[u8]>; Drop defers unmap
 impl KernelStack {
     pub const fn empty() -> Self;         // len 0, drop is a no-op
     pub fn alloc(len: usize) -> Result<Self, KstackError>; // 0 < len ≤ 128 KiB
@@ -99,6 +99,23 @@ pub fn cpu_stacks() -> [(u64, u64); CPU_STACKS];      // the running CPU's, lock
 pub fn area_contains(addr: u64) -> bool;
 pub fn randomize_window();
 ```
+
+**Deferred VA-range frees (`deferred_free`, Linux lazy `vfree`).**
+`vmalloc::vfree`, a `KernelStack` drop and `module_text::free` only
+enqueue the retired range on a fixed, allocation-free ring; the
+unmap, broadcast invalidation and frame release run in
+`deferred_free::drain()`, called by the executor sleep pump with no
+lock held and by the matching allocators when the queue backs up or
+their VA/slot space runs out. Until drained, the VA stays mapped and
+unreused and the frames stay out of the buddy, so a stale
+translation never names reused memory; the free paths themselves
+never wait for a shootdown acknowledgement under whatever lock the
+caller holds (`GlobalAlloc::dealloc`, RCU reclaim, unload paths).
+`deferred_free::stats()` reports pending/deferred/drained counts and
+the counted inline fallbacks when the ring stays full through a
+drain. The allocator failure report follows the same rule: it prints
+through a try-lock console path inline when free, and otherwise
+defers the formatted text to the same drain.
 
 Each stack occupies the bottom of its 256 KiB-aligned slot; slot 0 is never
 allocated. Leaves use `valloc`'s flags (RW, NX, non-global, protection key 0 for an

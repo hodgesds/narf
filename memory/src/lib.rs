@@ -39,6 +39,7 @@ pub mod cgroup_charge;
 pub mod compress;
 pub mod compressed_ramdisk;
 pub mod context;
+pub mod deferred_free;
 pub mod diag;
 pub mod domain_heap;
 pub mod domain_state;

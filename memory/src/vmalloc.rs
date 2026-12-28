@@ -433,12 +433,23 @@ fn valloc_with(size: usize, keep_reserve: bool) -> Option<NonNull<u8>> {
     if n == 0 {
         return None;
     }
-    let base_page = {
-        let mut map = VALLOC_MAP.lock();
+    // Deferred frees sequester VA and frames until drained; under
+    // churn, drain before the window fills with retired ranges.
+    crate::deferred_free::drain_if_pending_at_least(crate::deferred_free::DRAIN_THRESHOLD);
+    let claim = |map: &mut VaMap| {
         if keep_reserve && VALLOC_PAGES - map.used_pages < n + VALLOC_KEEP_PAGES {
             return None;
         }
-        map.alloc_run(n)?
+        map.alloc_run(n)
+    };
+    let base_page = match claim(&mut VALLOC_MAP.lock()) {
+        Some(page) => page,
+        None => {
+            // The window may be full of deferred frees rather than
+            // live allocations: drain and retry once before failing.
+            crate::deferred_free::drain();
+            claim(&mut VALLOC_MAP.lock())?
+        }
     };
     let base = valloc_base() + (base_page as u64) * 4096;
 
@@ -469,18 +480,40 @@ fn valloc_with(size: usize, keep_reserve: bool) -> Option<NonNull<u8>> {
     NonNull::new(base as *mut u8)
 }
 
-/// Free a `valloc` allocation: unmap + free every backing DATA frame, free any
-/// page tables the range leaves empty (`unmap_and_free` → `free_empty_pt`
-/// cascade, keeping only the shared reserved top-level slot), then reclaim the
-/// VA. Fully reclaiming — no residual page-table retention. Each leaf is
-/// unmapped with a global (broadcast) invalidation, so peers cannot hold a
-/// stale entry for a freed table.
+/// Free a `valloc` allocation. The unmap is deferred
+/// (`crate::deferred_free`): this is reached from
+/// `GlobalAlloc::dealloc`, which may run with any lock held or
+/// interrupts masked, and the broadcast invalidation waits for
+/// every CPU — a peer spinning on a lock this CPU holds, in a wait
+/// that does not service shootdowns, deadlocks against it. The VA
+/// and frames stay sequestered (mapped, unreused) until the drain,
+/// so no stale translation can name reused memory. Callers that
+/// need the range gone synchronously call
+/// `crate::deferred_free::drain` after this.
 ///
 /// # Safety
 /// `ptr` must have come from `valloc` and `size` be the same size passed there.
 pub unsafe fn vfree(ptr: NonNull<u8>, size: usize) {
+    crate::deferred_free::defer_or_free(crate::deferred_free::DeferredFree::Valloc {
+        base: ptr.as_ptr() as u64,
+        size,
+    });
+}
+
+/// The deferred half of [`vfree`]: unmap + free every backing DATA
+/// frame, free any page tables the range leaves empty
+/// (`unmap_and_free` → `free_empty_pt` cascade, keeping only the
+/// shared reserved top-level slot), then reclaim the VA. Fully
+/// reclaiming — no residual page-table retention. Each leaf is
+/// unmapped with a global (broadcast) invalidation, so peers cannot
+/// hold a stale entry for a freed table.
+///
+/// # Safety
+/// `base`/`size` must be a live `valloc` allocation not yet freed,
+/// and the caller must be in a context that may wait for the
+/// broadcast invalidation (the deferred-free drain).
+pub(crate) unsafe fn vfree_now(base: u64, size: usize) {
     let n = size.div_ceil(4096);
-    let base = ptr.as_ptr() as u64;
     // SAFETY: forwarded from the caller's contract; these are our pages.
     unsafe { unmap_and_free(base, n) };
     let base_page = ((base - valloc_base()) / 4096) as usize;

@@ -34,6 +34,99 @@ use crate::sign;
 use crate::symbols::{kernel_abi, ModuleId};
 use crate::versions::{parse_versions, VersionsError};
 
+// ── Lifecycle claim ───────────────────────────────────────────────────
+//
+// Linux serialises `init_module`/`delete_module` under
+// `module_mutex`: one load or unload at a time, whole. NARF had no
+// equivalent — the registry name claim and the cross-module
+// confinement check were each atomic, but everything between and
+// around them raced: two loads could interleave relocation against
+// a provider the other was unloading, an unload could sweep exports
+// while a load was resolving against them, and init attribution
+// (per-CPU now, see `symbols`) could still be clobbered by a nested
+// load's restore. The claim below is the `module_mutex` analogue
+// for the synchronous syscall paths (`sys_init_module_with_params`,
+// `sys_delete_module`): held across load+init and exit+release,
+// reentrant for the owning task so a module whose init loads
+// another module synchronously nests instead of deadlocking.
+//
+// It is not a spinlock: the state lock below is a leaf held only to
+// claim/release, and a waiter spins outside it, servicing masked
+// work and ticking the sleep pumps so a holder that sleeps inside
+// init (polled device bring-up) still makes progress on this CPU.
+// A holder that waits, directly or through userspace, for a load
+// queued behind itself deadlocks — the same shape Linux accepts
+// with `module_mutex`.
+
+/// Claim state: owning task key (0 = unclaimed) and nesting depth.
+#[derive(Debug)]
+struct LifecycleClaimState {
+    owner: u64,
+    depth: u32,
+}
+
+static LIFECYCLE_CLAIM: IrqSafeSpinLock<LifecycleClaimState> =
+    IrqSafeSpinLock::new(LifecycleClaimState { owner: 0, depth: 0 });
+
+/// Identity a claim is held under: the current task when there is
+/// one (so nesting and migration both recognise the owner), else
+/// this CPU (boot/autoload contexts, where the CPU is the only
+/// identity there is). The low bit separates the namespaces.
+fn lifecycle_owner_key() -> u64 {
+    let task = narf_scheduler::current_task_id().0;
+    if task != 0 && task < (1u64 << 62) {
+        (task << 1) | 1
+    } else {
+        ((narf_lib::percpu::current_cpu() as u64) + 1) << 1
+    }
+}
+
+/// RAII hold on the module lifecycle claim; releases one nesting
+/// level on drop, on whichever CPU the holder resumes.
+#[derive(Debug)]
+pub struct LifecycleClaim {
+    owner: u64,
+}
+
+/// Claim the module lifecycle, waiting for any in-flight load or
+/// unload to finish whole. See the claim notes above.
+pub fn claim_lifecycle() -> LifecycleClaim {
+    let owner = lifecycle_owner_key();
+    let mut spins: u32 = 0;
+    loop {
+        {
+            let mut state = LIFECYCLE_CLAIM.lock();
+            if state.owner == 0 || state.owner == owner {
+                state.owner = owner;
+                state.depth += 1;
+                return LifecycleClaim { owner };
+            }
+        }
+        spins = spins.wrapping_add(1);
+        core::hint::spin_loop();
+        if spins & 0x3FF == 0 {
+            // Answer shootdowns/membarriers while masked, and let
+            // the executor advance a holder sleeping inside init.
+            narf_lib::sync::service_masked_work();
+            narf_scheduler::sleep_pumps::run();
+        }
+    }
+}
+
+impl Drop for LifecycleClaim {
+    fn drop(&mut self) {
+        let mut state = LIFECYCLE_CLAIM.lock();
+        debug_assert_eq!(
+            state.owner, self.owner,
+            "lifecycle claim released by non-owner"
+        );
+        state.depth = state.depth.saturating_sub(1);
+        if state.depth == 0 {
+            state.owner = 0;
+        }
+    }
+}
+
 /// Errors raised at any step of the load pipeline. Each variant
 /// carries enough context to surface a meaningful diagnostic to
 /// userspace.
@@ -1075,12 +1168,13 @@ fn section_relative_addr(target: u64, size: usize, offset: u64) -> Option<usize>
 
 /// Call the module's init function, transitioning to Live on success.
 ///
-/// Sets `symbols::CURRENT_INIT_MODULE_ID` to `module.id` for the
+/// Sets this CPU's init-attribution context to `module.id` for the
 /// duration of the call so that any `register_export` / `export` /
 /// `export_with_cap` calls from inside the module's init are
 /// automatically attributed to the right owner (DESIGN.md §6).
-/// The context is always restored to `KERNEL_MODULE_ID` on return,
-/// even on error.
+/// The previous context is always restored on return, even on
+/// error, so a nested init hands attribution back to its enclosing
+/// init rather than to the kernel sentinel.
 ///
 /// # Safety
 /// The caller must have just relocated the module via `load_image`
@@ -1089,7 +1183,7 @@ fn section_relative_addr(target: u64, size: usize, offset: u64) -> Option<usize>
 pub unsafe fn invoke_init(module: &Module) -> Result<(), crate::lifecycle::LifecycleError> {
     // Arm the init-attribution context so exports registered during
     // init are tagged with this module's id.
-    crate::symbols::set_init_context(module.id);
+    let previous_init = crate::symbols::swap_init_context(module.id);
 
     // Run the module's code inside its own isolation domain. `enter_domain`
     // denies every PKS domain except two: the kernel's, so the module can
@@ -1128,7 +1222,7 @@ pub unsafe fn invoke_init(module: &Module) -> Result<(), crate::lifecycle::Lifec
     // must start clean. Same for the domain scope: leaving PKRS narrowed
     // would deny the rest of the kernel access to every other domain.
     crate::domain::exit(domain_scope);
-    crate::symbols::set_init_context(crate::symbols::KERNEL_MODULE_ID);
+    crate::symbols::swap_init_context(previous_init);
     let rc = match outcome {
         Ok(rc) => rc,
         Err(fault) => {

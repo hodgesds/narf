@@ -1415,11 +1415,23 @@ pub unsafe fn unmap_4kb(root: PhysAddr, virt: VirtAddr) -> Result<PhysAddr, MapE
     unsafe { unmap_4kb_locked(root, virt, true) }
 }
 
-/// Unmap `pages` kernel leaves from `base` and release each backing frame
-/// after its invalidation completed. The x86_64 twin batches one cross-CPU
-/// IPI per run; here every leaf's `TLBI ...IS` is already broadcast by the
-/// inner-shareable domain and completes (`DSB ISH`) before `unmap_4kb`
-/// returns, so the per-page loop is the batch. Returns leaves removed.
+/// Leaves cleared per `pt_lock` hold in [`unmap_kernel_pages`],
+/// mirroring the x86_64 twin's `KERNEL_UNMAP_BATCH`.
+const KERNEL_UNMAP_BATCH: u64 = 32;
+
+/// Unmap `pages` kernel leaves from `base` and release each backing
+/// frame only after the invalidation covering it completed: Linux
+/// `vunmap_range` + one `flush_tlb_kernel_range`, as the x86_64 twin
+/// does. Each batch clears its leaves under `pt_lock`, drops the
+/// lock, issues one `TLBI` run bracketed by a single barrier pair,
+/// and only then releases the frames.
+///
+/// The old per-page loop took `pt_lock` and waited out a `DSB ISH`
+/// broadcast completion for every leaf, holding the page-table lock
+/// across each wait: a peer spinning on `pt_lock` (masked, servicing
+/// nothing) and a `DSB` waiting on that peer's domain is the shape
+/// that stalls, and a module image paid it once per page. Returns
+/// leaves removed. Absent leaves are skipped.
 ///
 /// # Safety
 /// As the x86_64 `unmap_kernel_pages`.
@@ -1429,16 +1441,44 @@ pub unsafe fn unmap_kernel_pages(
     pages: u64,
     release: &mut dyn FnMut(PhysAddr),
 ) -> u64 {
-    let mut removed = 0;
-    for k in 0..pages {
-        let va = VirtAddr::new(base.raw() + k * 4096);
-        // SAFETY: forwarded caller contract.
-        if let Ok(phys) = unsafe { unmap_4kb(root, va) } {
-            if phys.raw() != 0 {
-                removed += 1;
-                release(phys);
+    let mut removed = 0u64;
+    let mut done = 0u64;
+    while done < pages {
+        let end = pages.min(done + KERNEL_UNMAP_BATCH);
+        let mut frames = [None; KERNEL_UNMAP_BATCH as usize];
+        {
+            let _guard = pt_lock_for(root).lock();
+            for (k, frame) in (done..end).zip(frames.iter_mut()) {
+                let va = VirtAddr::new(base.raw() + k * 4096);
+                // SAFETY: forwarded caller contract; the root lock
+                // is held and no invalidation is issued here, so
+                // the lock is never held across a `DSB` wait. The
+                // caller still owns the VA range, so nothing maps
+                // there before the invalidation below.
+                if let Ok(phys) = unsafe { unmap_4kb_locked(root, va, false) } {
+                    if phys.raw() != 0 {
+                        *frame = Some(phys);
+                    }
+                }
             }
         }
+        if frames.iter().any(Option::is_some) {
+            // SAFETY: every present leaf of this batch is already
+            // clear; one barrier pair retires the whole batch on
+            // every PE in the inner-shareable domain before any
+            // frame is released.
+            unsafe {
+                tlb_invalidate_4kb_range_all_asids_inner_shareable(
+                    VirtAddr::new(base.raw() + done * 4096),
+                    end - done,
+                )
+            };
+        }
+        for frame in frames.into_iter().flatten() {
+            removed += 1;
+            release(frame);
+        }
+        done = end;
     }
     removed
 }
