@@ -136,20 +136,15 @@ Explorer and TrackPoint mice keep the psmouse-base middle
 button. The v1 Elantech axis minimum stays 0 by design
 (decoders do not subtract the 32-unit edge fuzz).
 
-Wakeup sources (issue #2823, Linux v7.4-rc5 `i2c_device_probe` /
-`i2c_hid_core_suspend` / `i2c_hid_get_input`): at bind time the `_CRS`
-GpioInt wake bit (SharedAndWake/ExclusiveAndWake) with a registered IRQ
-configures the device's wakeup source — `may_wakeup` plus the GPIO
-controller and pin — recorded in the PM snapshot. Suspend arms the pin
-(`GpioController::set_irq_wake`, which also arms the controller's vector)
-after a successful SET_POWER(SLEEP) when the device may wake, and never arms
-it otherwise; resume disarms it before the RESET. An input report on a started non-RMI device — or an RMI
-ATTN report — records a wakeup event on the device's source; without a
-configured source the event is a no-op. There is no regulator/GPIO
-power-down step for i2c-hid yet (Linux powers down when
-`!device_may_wakeup`), and the bus crate's wakeup-source table is not
-used: ACPI I2C devices have no `BusDevice`, so the source record lives
-in the i2c-hid PM snapshot.
+Wakeup sources (issue #2823, Linux v7.4 `i2c_device_probe` /
+`i2c_hid_core_suspend` / `i2c_hid_get_input`): the `_CRS` GpioInt wake bit
+(SharedAndWake/ExclusiveAndWake) with a registered IRQ makes the I2C client a
+wakeup device, `enabled` in its `power/wakeup` file, with the pin as its wake IRQ
+(`bus/` §3.16). Suspend sends SET_POWER(SLEEP) and leaves the pin alone. The PM
+core arms it in the noirq phase, if the device may wake the system then, and
+disarms it before the resume. An input report on a started non-RMI device, or an
+RMI ATTN report, is a wakeup event of the client. There is no regulator/GPIO
+power-down step for i2c-hid yet (Linux powers down when `!device_may_wakeup`).
 
 Device matching (issue #2813) keys on the HID descriptor VID:PID and the
 report descriptor, never on an ACPI `_HID` prefix. `i2c_hid_quirks::quirks_for`

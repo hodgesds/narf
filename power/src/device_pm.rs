@@ -1152,6 +1152,7 @@ fn suspend_transition(t: Transition, end: bool) -> FanoutReport {
     // dpm_resume_noirq, disarms them after the noirq resumes.
     narf_bus::wakeup::device_wakeup_arm_wake_irqs();
     platform_prepare_noirq();
+    narf_bus::wakeup::device_wakeup_enable_wake_irqs();
     if !suspend_phase(&snap, t.suspend[2], NOIRQ, LATE, &mut report) {
         unwind(
             &|report| {

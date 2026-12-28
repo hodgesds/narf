@@ -96,6 +96,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::{Context, Poll};
 
 use narf_aml::resource::ResourceItem;
+use narf_bus::wakeup::{self, WakeupDevice};
 use narf_drivers_gpio::{GpioIrqConfig, GpioPull};
 use narf_drivers_i2c::I2cBus;
 use narf_input::evdev::{DeviceId, DeviceNode};
@@ -704,20 +705,16 @@ fn bind_one(path: &str) -> bool {
         );
     }
 
-    // Wakeup-source configuration (issue #2823, Linux
-    // `i2c_device_probe`): the device may wake the system when its
-    // `_CRS` GpioInt resource carries the wake bit AND an IRQ was
-    // registered — Linux sets `I2C_CLIENT_WAKE` only `if (irq > 0
-    // && wake_capable)`. The wake IRQ is the GPIO pin's. A polled
-    // device (no IRQ) never wakes, even with the wake bit set.
-    let wakeup = match &gpio_line {
-        Some(line) => crate::i2c_hid_pm::I2cHidWakeup {
-            may_wakeup: gpio_wake,
-            line: Some((line.controller.clone(), line.pin)),
-        },
-        None => crate::i2c_hid_pm::I2cHidWakeup::default(),
-    };
-    if wakeup.may_wakeup {
+    // `i2c_device_probe`: the client is a wakeup device if its `_CRS`
+    // GpioInt has the wake bit and it has the interrupt (`I2C_CLIENT_WAKE`,
+    // only `if (irq > 0 && wake_capable)`). Its wake IRQ is that pin.
+    let wakeup = gpio_line.as_ref().filter(|_| gpio_wake).map(|line| {
+        let device = client.init_wakeup(true);
+        let pin = narf_drivers_gpio::WakePin::new(line.controller.clone(), line.pin);
+        let _ = wakeup::dev_pm_set_wake_line(device, Arc::new(pin));
+        device
+    });
+    if wakeup.is_some() {
         let _ = writeln!(
             narf_console::Writer,
             "  i2c-hid-bind: {path}: GpioInt wake-capable"
@@ -1018,7 +1015,7 @@ async fn pump_task(
     wake: &'static GpioWake,
     gpio_line: Option<GpioIrqLine>,
     gpio_pin: Option<u16>,
-    wakeup: crate::i2c_hid_pm::I2cHidWakeup,
+    wakeup: Option<WakeupDevice>,
 ) {
     // LED-change wakes (issue #2824, G42): the pump's wake is
     // signalled by the LED sink while the pump lives, and
@@ -1047,7 +1044,11 @@ async fn pump_task(
     if let Some(pin) = gpio_pin {
         remove_pin_wake(pin, wake);
     }
-    // device_release_driver: the client stays, unbound.
+    // device_release_driver → i2c_device_remove: the client stays, unbound.
+    if let Some(device) = wakeup {
+        wakeup::dev_pm_clear_wake_line(device);
+        client.init_wakeup(false);
+    }
     client.mark_unbound();
     BOUND_PATHS.lock().retain(|p| *p != path);
 }
@@ -1058,7 +1059,7 @@ async fn pump_task_inner(
     mut driver: I2cHidDriver,
     wake: &'static GpioWake,
     gpio_line: Option<&GpioIrqLine>,
-    wakeup: crate::i2c_hid_pm::I2cHidWakeup,
+    wakeup: Option<WakeupDevice>,
     bound: &mut BoundNodes,
 ) {
     // Bounded bring-up (issue #771): descriptor + RESET with
@@ -2060,7 +2061,9 @@ async fn pump_task_inner(
         let is_rmi_attn =
             rmi_probe.is_some() && payload.first() == Some(&crate::hid_rmi::RMI_ATTN_REPORT_ID);
         if rmi_probe.is_none() || is_rmi_attn {
-            crate::i2c_hid_pm::note_input_wakeup_event(&driver);
+            if let Some(device) = wakeup {
+                wakeup::pm_wakeup_event(device, 0);
+            }
         }
         // Every report, unparsed, to raw HID users first
         // (`hid_input_report` → `hidraw_report_event`).
@@ -3277,12 +3280,7 @@ pub mod tests {
         };
         let driver =
             I2cHidDriver::from_descriptor(bus.clone(), 0x2c, DEFAULT_HID_DESC_REGISTER, descriptor);
-        crate::i2c_hid_pm::record_device(
-            &driver,
-            None,
-            crate::i2c_hid_pm::VendorMode::None,
-            crate::i2c_hid_pm::I2cHidWakeup::default(),
-        );
+        crate::i2c_hid_pm::record_device(&driver, None, crate::i2c_hid_pm::VendorMode::None, None);
         if crate::i2c_hid_pm::__device_count_for_test() != 1 {
             return TestResult::Fail("PM snapshot was not recorded");
         }

@@ -405,6 +405,53 @@ fn smoke_amd_gpio_rearm_in_the_sleep_is_kept() -> TestResult {
 }
 kernel_test_in!("drivers-gpio", smoke_amd_gpio_rearm_in_the_sleep_is_kept);
 
+/// The wake IRQ of a device is armed after the late suspend has masked its pin.
+/// It comes on when the core says so, wakes the system also if the dispatch had
+/// masked it before the sleep, and is off again until the resume.
+fn smoke_amd_gpio_wake_pin_is_armed_in_the_sleep() -> TestResult {
+    use narf_bus::wakeup::WakeLine;
+    use narf_power::device_pm::DevicePmOps;
+    const DELIVERY: u32 = 1 << 12;
+    const WAKE: u32 = (1 << 13) | (1 << 14);
+    __reset_dispatch_for_test();
+    let (p, l) = make_synthetic_mmio();
+    let drv = Arc::new(AmdFchGpio::new("wake-pin".to_string(), p, l, Some(48)));
+    let pin = p.kernel_mut_ptr::<u32>().wrapping_add(9);
+    fn dummy(_pin: u16) {}
+    let level = GpioIrqConfig {
+        level_triggered: true,
+        polarity: 1,
+    };
+    if drv.register_irq(9, GpioPull::None, level, dummy).is_err() {
+        return TestResult::Fail("register_irq returned error");
+    }
+    // SAFETY: an in-bounds dword of the leaked 256-dword buffer.
+    let read = || unsafe { core::ptr::read_volatile(pin) } & (DELIVERY | WAKE);
+    // A touch before the late suspend: the dispatch masks the pin.
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile(pin, core::ptr::read_volatile(pin) & !DELIVERY) };
+    let line = crate::WakePin::new(drv.clone(), 9);
+    let _ = drv.suspend_late();
+    let masked = read() == 0;
+    let armed = line.set_wake(true) && read() == WAKE;
+    line.enable();
+    let on = read() == DELIVERY | WAKE;
+    line.set_wake(false);
+    let off = read() == 0;
+    let _ = drv.resume_early();
+    if !masked || !armed || !on {
+        return TestResult::Fail("the pin does not wake the system");
+    }
+    if !off || read() != DELIVERY {
+        return TestResult::Fail("the pin is not an ordinary one after the sleep");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers-gpio",
+    smoke_amd_gpio_wake_pin_is_armed_in_the_sleep
+);
+
 /// `amd_gpio_check_wake`: on a machine where the controller shares the line of
 /// the SCI, a pin with its wake status set woke the system. An interrupt alone
 /// did not, and the look changes nothing.

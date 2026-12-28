@@ -787,8 +787,11 @@ register of each pin in use and masks each interrupt without a wake bit
 (`amd_gpio_suspend`; for a hibernation the S4 bit counts). It also turns the
 debounce filter of the pin off, which can keep it from waking the system. The
 early resume writes the registers back. What an ACPI method or `rearm_irq` sets
-in between is kept. So a driver arms its pin in its own suspend, before the late
-one. With `pm_debug_messages` the LPS0 check before each wait names the pins that
+in between is kept. `WakePin` makes a pin the wake IRQ of the device behind it
+(`bus/` §3.16): the PM core arms it after the late suspend and turns it on, so
+that a level which came meanwhile wakes the system at once. An I2C client is a
+wakeup device (`I2cClient::init_wakeup`), with a `power/wakeup` file, while its
+driver has such a pin. With `pm_debug_messages` the LPS0 check before each wait names the pins that
 have an interrupt pending.
 
 ### 3.11 hwmon registration (`narf_drivers_hwmon::registry`)

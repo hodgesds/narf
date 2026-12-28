@@ -404,11 +404,19 @@ impl GpioController for AmdFchGpio {
             }
         };
         let mut tab = self.pins.lock();
-        // SAFETY: pin_offset bounds the register. A pending status stays.
-        unsafe { self.write_reg(off, set(self.read_reg(off) & !STATUS_MASK)) };
+        // SAFETY: pin_offset bounds the register.
+        let mut value = set(unsafe { self.read_reg(off) } & !STATUS_MASK);
         if let Some(saved) = &mut tab[pin as usize].saved {
             saved.value = set(saved.value);
+            // The late suspend masked it, or left it on, by its setting then.
+            // `rearm_irq` turns it on for the sleep.
+            saved.masked = !on;
+            if !on {
+                value &= !BIT_INTR_DELIVERY;
+            }
         }
+        // SAFETY: as above. A pending status stays.
+        unsafe { self.write_reg(off, value) };
         vector
     }
 }
