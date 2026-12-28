@@ -75,6 +75,7 @@ use narf_firmware::scmi::{
 use narf_firmware::scmi_provider::{protocol_id, Discovery, ProviderRegistry};
 use narf_firmware_fdt as fdt;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceLock;
 
 pub const COMPATIBLE: &str = "arm,scmi";
 
@@ -302,10 +303,10 @@ impl ScmiTransport for SmtMailboxTransport {
 
 /// A bound SCMI instance handle: the protocol client
 /// serialised on a lock, as Linux serialises on its
-/// transaction lock. Exchanges are bounded polls, so the
-/// lock is never held across an unbounded wait.
+/// transaction lock. An exchange waits for the firmware, with
+/// interrupts on.
 pub struct ScmiHandle {
-    client: IrqSafeSpinLock<ScmiClient<SmtMailboxTransport>>,
+    client: DeviceLock<ScmiClient<SmtMailboxTransport>>,
 }
 
 impl core::fmt::Debug for ScmiHandle {
@@ -317,7 +318,7 @@ impl core::fmt::Debug for ScmiHandle {
 impl ScmiHandle {
     pub fn new(transport: SmtMailboxTransport) -> Arc<Self> {
         Arc::new(Self {
-            client: IrqSafeSpinLock::new(ScmiClient::new(transport)),
+            client: DeviceLock::new(ScmiClient::new(transport)),
         })
     }
 
@@ -727,14 +728,16 @@ impl narf_clk::ClockProvider for ScmiClockProvider {
             .ok_or(narf_clk::ClockError::Hardware)
     }
 
-    fn enable(&self, specifier: &[u32]) -> Result<(), narf_clk::ClockError> {
+    // An exchange waits, which `enable` may not (Linux
+    // `scmi_clk_ops_select` for a transport that is not atomic).
+    fn prepare(&self, specifier: &[u32]) -> Result<(), narf_clk::ClockError> {
         let id = self.clock_id(specifier)?;
         self.handle
             .with_client(|c| c.clock_set_enabled(id, true))
             .map_err(clock_error)
     }
 
-    fn disable(&self, specifier: &[u32]) {
+    fn unprepare(&self, specifier: &[u32]) {
         if let Ok(id) = self.clock_id(specifier) {
             let _ = self.handle.with_client(|c| c.clock_set_enabled(id, false));
         }
