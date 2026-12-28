@@ -28,7 +28,7 @@
 
 use crate::registry;
 use crate::serdev::{self, ControllerNode};
-use crate::uart_8250::{Uart8250, UartBase, UART_CLOCK_HZ};
+use crate::uart_8250::{claim_port, Uart8250, UartBase, UART_CLOCK_HZ};
 
 /// ACPI PNP ID for standard COM ports.
 pub const PNP_COM_ID: &str = "PNP0501";
@@ -60,10 +60,14 @@ pub fn enumerate_acpi_uarts() {
         {
             continue;
         }
+        let Some(ports) = claim_port(base) else {
+            continue;
+        };
         let mut uart = Uart8250::new(base, dev.irq);
         if !uart.init(115_200) {
             continue;
         }
+        ports.keep();
         let _ = writeln!(
             narf_console::Writer,
             "  serial-acpi: {} at 0x{:03X} irq={:?} {:?}",
@@ -218,11 +222,15 @@ pub fn register_spcr_uart() {
             {
                 return;
             }
+            let Some(ports) = claim_port(base) else {
+                return;
+            };
             let irq = u8::try_from(info.gsi).ok().filter(|_| info.gsi != 0);
             let mut port = Uart8250::new(base, irq);
             if !port.init(if baud == 0 { 115_200 } else { baud }) {
                 return;
             }
+            ports.keep();
             registry::register(registry::UartInfo {
                 base: UartBase::Io(base),
                 reg_shift: 0,

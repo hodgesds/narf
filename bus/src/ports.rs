@@ -81,8 +81,12 @@ impl PortRegion {
     /// # Safety
     /// The caller may use the ports at the same time as whoever holds them.
     pub const unsafe fn shared(base: u16, len: u32) -> Self {
-        assert!(base as u32 + len <= ioport::PORTS);
-        Self { base, len }
+        // The region ends with the last port.
+        let room = ioport::PORTS - base as u32;
+        Self {
+            base,
+            len: if len < room { len } else { room },
+        }
     }
 
     /// The first port.

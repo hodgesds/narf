@@ -82,7 +82,8 @@ pub struct RealPortIo;
 impl PortIo for RealPortIo {
     fn read_u8(&self, port: u16) -> u8 {
         // SAFETY: kernel context runs at CPL=0, and `port` is
-        // always inside the WDDT-provided TCO block, whose
+        // always inside the WDDT-provided TCO block, which
+        // `probe_from_wddt` claimed and whose
         // registers tolerate byte reads; the device is exclusively
         // owned by its single ItcoWatchdog, so no conflicting
         // access races this read.
@@ -116,6 +117,9 @@ const TCO1_CNT: u16 = 0x08;
 #[allow(dead_code)]
 const TCO2_CNT: u16 = 0x0a;
 const TCO_TMR: u16 = 0x12;
+/// Ports of the block (`ICH_RES_IO_TCO`, `drivers/mfd/lpc_ich.c`).
+#[cfg(target_arch = "x86_64")]
+const TCO_LEN: u32 = 0x20;
 
 /// TCO1_STS bit 3: first-timeout latch (RW/1C).
 const STS1_TIMEOUT: u16 = 0x0008;
@@ -177,6 +181,8 @@ pub enum NoReboot {
 #[derive(Debug)]
 pub struct ItcoWatchdog<P: PortIo> {
     base: u16,
+    /// Held as long as the watchdog. `None` for a test's.
+    _ports: Option<narf_bus::PortClaim>,
     io: P,
     tick_lo: u16,
     tick_hi: u16,
@@ -194,12 +200,22 @@ impl<P: PortIo> ItcoWatchdog<P> {
         io: P,
         no_reboot: NoReboot,
     ) -> Option<Arc<Self>> {
+        Self::probe_with(info, io, no_reboot, None)
+    }
+
+    fn probe_with(
+        info: narf_acpi::WddtInfo,
+        io: P,
+        no_reboot: NoReboot,
+        ports: Option<narf_bus::PortClaim>,
+    ) -> Option<Arc<Self>> {
         if info.base == 0 || info.base > u16::MAX as u64 {
             return None;
         }
         let (tick_lo, tick_hi) = tick_range(&info);
         Some(Arc::new(Self {
             base: info.base as u16,
+            _ports: ports,
             io,
             tick_lo,
             tick_hi,
@@ -377,7 +393,10 @@ pub fn probe_from_wddt() -> Option<Arc<ItcoWatchdog<RealPortIo>>> {
         narf_console::write_str("  iTCO_wdt: no access to this chipset's NO_REBOOT flag\n");
         return None;
     };
-    let dev = ItcoWatchdog::probe_from_info(info, RealPortIo, no_reboot)?;
+    // The bus prints who has the ports.
+    let base = u16::try_from(info.base).ok()?;
+    let ports = narf_bus::claim_ports(base, TCO_LEN, "iTCO_wdt").ok()?;
+    let dev = ItcoWatchdog::probe_with(info, RealPortIo, no_reboot, Some(ports))?;
     if !dev.allow_reset(true) {
         narf_console::write_str(
             "  iTCO_wdt: unable to reset NO_REBOOT flag, device disabled by hardware/BIOS\n",

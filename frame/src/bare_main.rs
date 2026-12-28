@@ -6295,6 +6295,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 )
             ))]
             {
+                // Before the first driver asks for a port.
+                narf_memory::ioport::note_standard();
+                narf_memory::ioport::note_fixed(0xCF8, 8, "PCI conf1");
                 init_hpet_and_calibrate_tsc();
 
                 // Anchor CLOCK_REALTIME to CMOS RTC now that the TSC timebase is

@@ -1309,9 +1309,9 @@ pub fn serial_numbers_for(entries: &[narf_drivers_serial::registry::UartInfo]) -
 /// legacy/PCI I/O producers use; MMIO handles use the entry's clock.
 ///
 /// Limitations inherited from the probe, documented here rather than
-/// papered over: (1) the legacy `detect()` never reports absence on
-/// x86_64, so a phantom COM port registers and gets a tty whose
-/// reads return a perpetual `0xFF` stream (an absent UART reads LSR
+/// papered over: (1) the legacy probe registers a COM port that is not
+/// there too, so that the numbers of the others stay, and it gets a tty
+/// whose reads return a perpetual `0xFF` stream (an absent UART reads LSR
 /// as `0xFF`, so DR looks set). No `0xFF` filter is added: `0xFF` is
 /// a valid data byte, and filtering would invent tty semantics.
 /// (2) On aarch64 the 8250 accessors are stubs (writes dropped, reads

@@ -170,6 +170,18 @@ Three host checks in `cargo-narf` hold this: no register access or `virt` takes 
 `ioremap`, and the drivers that map registers without reserving them are the ones
 in a list.
 
+I/O ports have the same rules (`ports`, x86_64 only: elsewhere every claim
+fails). `claim_ports(base, len, holder) -> Result<PortClaim, BarError>` is Linux
+`request_region`, and `claim.region()` is a `PortRegion`, whose accessors check
+the offset. `claim_ports_muxed` is `request_muxed_region`: ports that several
+drivers use in turn, such as the index and data port of a Super I/O chip. It
+waits while another muxed claim has them, and is refused when somebody holds them
+with `claim_ports`. A driver takes it for one access and drops it. `unsafe
+map_io_bar(device, idx)` and `hold_io_bar(device, &bar)` record an I/O BAR under
+the name of its function. `unsafe PortRegion::shared` reserves nothing, for ports
+that somebody else holds. A fourth host check in `cargo-narf` refuses a driver
+that uses a port and reserves none, unless it is in a list.
+
 `unsafe pci_rom::read_image(device, max) -> Result<Vec<u8>, PciOpError>` gives
 the driver that owns a function its expansion ROM: the decoder is turned on,
 the ROM claimed and mapped, the image chain copied, and both undone.

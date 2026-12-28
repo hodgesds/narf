@@ -1296,7 +1296,6 @@ version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-aml",
- "narf-arch",
  "narf-bus",
  "narf-capabilities",
  "narf-drivers-sound",
@@ -2932,7 +2931,6 @@ name = "narf-drivers-storage-ata-piix"
 version = "7.0.0"
 dependencies = [
  "narf-acpi",
- "narf-arch",
  "narf-block",
  "narf-bus",
  "narf-capabilities",
@@ -3015,7 +3013,6 @@ dependencies = [
 name = "narf-drivers-storage-mptfusion"
 version = "7.0.0"
 dependencies = [
- "narf-arch",
  "narf-block",
  "narf-bus",
  "narf-capabilities",
@@ -4011,6 +4008,7 @@ dependencies = [
  "narf-init",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
 ]
 
 [[package]]

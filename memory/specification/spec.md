@@ -56,6 +56,14 @@ when the `Reservation` drops. `note_bar` and `forget_bars` are for the bus, and
 neither can be reserved by a driver. The rows are in the TCB arena, and the table
 grows with its lock released. `snapshot` is what `/proc/iomem` prints.
 
+`ioport` is the same for I/O ports (Linux `ioport_resource`), in a table of its
+own that `/proc/ioports` prints. `reserve_muxed(port, len, holder)` is async: it
+waits for other muxed reservations of the range, and for no others. The kernel
+holds the ports that every PC has (`note_standard`, the list of
+`standard_io_resources`), PCI configuration mechanism 1, and the blocks that the
+FADT describes, so no driver gets the interrupt controllers, the timer or the
+ACPI registers.
+
 The x86_64 ioremap window reserves 32 GiB so large resizable PCI BARs fit;
 the following 2 GiB remains the frame-backed valloc heap. Aligned 2 MiB
 non-RAM spans use large leaves, while unaligned spans and any span intersecting

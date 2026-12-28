@@ -32,6 +32,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_acpi::{PccGas, PccReg, PccSubspace};
 use narf_aml::oregion::{FieldAccessError, OpRegionInfo};
+use narf_bus::PortRegion;
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// Bytes of the shared-memory signature the OpRegion skips
@@ -345,45 +346,44 @@ impl PccIo for MappedIo {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-fn port_read(address: u64, len: usize) -> Option<u64> {
-    use narf_arch::x86_64::io_port::{inb, inl, inw};
+/// A PCCT register in I/O space. Two channels may name the same doorbell, and
+/// Linux reserves none of these either (`acpi_os_read_port`).
+fn port_register(address: u64, len: usize) -> Option<PortRegion> {
+    if !cfg!(target_arch = "x86_64") {
+        return None;
+    }
     let port = u16::try_from(address).ok()?;
+    // SAFETY: the platform reads a doorbell whoever rings it, and a channel
+    // touches only the bits that the PCCT gives it.
+    let ports = unsafe { PortRegion::shared(port, len as u32) };
+    ports.contains(0, len as u32).then_some(ports)
+}
+
+fn port_read(address: u64, len: usize) -> Option<u64> {
+    let port = port_register(address, len)?;
     // SAFETY: a PCCT register in I/O space.
     Some(unsafe {
         match len {
-            1 => u64::from(inb(port)),
-            2 => u64::from(inw(port)),
-            4 => u64::from(inl(port)),
+            1 => u64::from(port.read8(0)),
+            2 => u64::from(port.read16(0)),
+            4 => u64::from(port.read32(0)),
             _ => return None,
         }
     })
 }
 
-#[cfg(target_arch = "x86_64")]
 fn port_write(address: u64, len: usize, value: u64) -> Option<()> {
-    use narf_arch::x86_64::io_port::{outb, outl, outw};
-    let port = u16::try_from(address).ok()?;
+    let port = port_register(address, len)?;
     // SAFETY: a PCCT register in I/O space.
     unsafe {
         match len {
-            1 => outb(port, value as u8),
-            2 => outw(port, value as u16),
-            4 => outl(port, value as u32),
+            1 => port.write8(0, value as u8),
+            2 => port.write16(0, value as u16),
+            4 => port.write32(0, value as u32),
             _ => return None,
         }
     }
     Some(())
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn port_read(_address: u64, _len: usize) -> Option<u64> {
-    None
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn port_write(_address: u64, _len: usize, _value: u64) -> Option<()> {
-    None
 }
 
 // ── Channel table and the OpRegion handler ───────────────────────────

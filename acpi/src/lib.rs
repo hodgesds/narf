@@ -34,6 +34,7 @@ pub mod battery;
 pub mod buttons;
 pub mod events;
 pub mod fan;
+mod fixed_blocks;
 pub mod global_lock;
 pub mod gpe_wake;
 pub mod ioapic;
@@ -2394,6 +2395,7 @@ pub unsafe fn parse_fadt_pm(rsdp_phys: PhysAddr) -> Result<FadtPm, AcpiError> {
             RESET_REG_VIRT.store(map.va(), Ordering::Release);
         }
     }
+    fixed_blocks::note(body);
     *FADT_PM.lock() = Some(pm);
     Ok(pm)
 }

@@ -225,12 +225,9 @@ fn bring_up(device: &BusDevice) -> Result<PciUart, PciSerialError> {
 
     let (base, regs) = match bar.kind {
         BarKind::Io => {
-            // An I/O BAR's base must fit the 16-bit port space.
-            let port = bar.phys.raw();
-            if port > u16::MAX as u64 {
-                return Err(PciSerialError::BadBar);
-            }
-            (UartBase::Io(port as u16), None)
+            // The function holds the ports of its BAR.
+            let ports = narf_bus::hold_io_bar(device, &bar).map_err(|_| PciSerialError::BadBar)?;
+            (UartBase::Io(ports.base()), None)
         }
         BarKind::Mmio32 { .. } | BarKind::Mmio64 { .. } => {
             // SAFETY: the probe owns the function and its BARs.

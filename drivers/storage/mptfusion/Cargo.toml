@@ -14,7 +14,6 @@ path = "src/lib.rs"
 [features]
 kernel-test = []
 [dependencies]
-narf-arch         = { path = "../../../arch" }
 narf-drivers-storage-core = { path = "../core" }
 narf-block        = { path = "../../../block" }
 narf-bus          = { path = "../../../bus" }

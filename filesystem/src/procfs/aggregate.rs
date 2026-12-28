@@ -14,7 +14,7 @@
 //!   /proc/swaps         — swap area list (capacity-bounded areas)
 //!   /proc/modules       — loadable kernel modules (deferred: LKM agent)
 //!   /proc/iomem         — RAM and held register windows (`super::iomem`)
-//!   /proc/ioports       — I/O port allocations (deferred: IO crate)
+//!   /proc/ioports       — held I/O ports (`super::iomem`)
 //!   /proc/slabinfo      — slab allocator class breakdown
 //!   /proc/vmstat        — VM counter dump (mostly zeroed — deferred)
 //!   /proc/zoneinfo      — per-NUMA-node zone breakdown
@@ -48,8 +48,6 @@
 //!
 //! /proc/modules is an empty body until Wave-21 (LKM agent) registers its
 //! module list through `register_modules_snapshot_hook`.
-//!
-//! /proc/ioports has fixed lines, because port allocations are not tracked.
 
 extern crate alloc;
 
@@ -61,6 +59,7 @@ use core::fmt::Write as _;
 use narf_interrupts::{snapshot_counters, PERCPU_FIRES_MAX};
 use narf_lib::smp::cpu_count;
 
+use super::iomem::{ResourceNode, Space};
 use super::{register_proc, ProcFile};
 use crate::writeback::NodeStat;
 use crate::FsError;
@@ -111,8 +110,8 @@ pub fn register_all() {
     register_proc("softirqs", agg(gen_softirqs));
     register_proc("swaps", Arc::new(super::swaps::SwapsNode));
     register_proc("modules", agg(gen_modules));
-    register_proc("iomem", Arc::new(super::iomem::IomemNode));
-    register_proc("ioports", agg(gen_ioports));
+    register_proc("iomem", Arc::new(ResourceNode(Space::Memory)));
+    register_proc("ioports", Arc::new(ResourceNode(Space::Ports)));
     register_proc("slabinfo", agg(gen_slabinfo));
     register_proc("narf/slab", agg(gen_narf_slab));
     register_proc("narf/slab_sites", Arc::new(SlabSitesFile));
@@ -326,28 +325,6 @@ fn gen_modules() -> Vec<u8> {
     // Empty body — no loadable modules yet.
     // See deferred note in module header.
     Vec::new()
-}
-
-// ── /proc/ioports ────────────────────────────────────────────────────
-//
-// Linux: arch/x86/kernel/ioport.c / kernel/resource.c
-// Format: "start-end : Region name\n" (4-digit hex ports)
-//
-// DEFERRED: x86 I/O port allocations aren't tracked yet.
-
-fn gen_ioports() -> Vec<u8> {
-    let mut s = String::new();
-    let _ = writeln!(s, "0000-ffff : PCI Bus 0000:00");
-    let _ = writeln!(s, "  0000-001f : dma1");
-    let _ = writeln!(s, "  0020-0021 : pic1");
-    let _ = writeln!(s, "  0040-0043 : timer0");
-    let _ = writeln!(s, "  0060-0060 : keyboard");
-    let _ = writeln!(s, "  0070-0077 : rtc0");
-    let _ = writeln!(s, "  0080-008f : dma page reg");
-    let _ = writeln!(s, "  00a0-00a1 : pic2");
-    let _ = writeln!(s, "  00c0-00df : dma2");
-    let _ = writeln!(s, "  00f0-00ff : fpu");
-    s.into_bytes()
 }
 
 // ── /proc/slabinfo ───────────────────────────────────────────────────

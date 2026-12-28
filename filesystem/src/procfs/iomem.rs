@@ -5,13 +5,16 @@
 
 //! `/proc/iomem`: the RAM of the machine and the register windows that a
 //! driver, a PCI function or the kernel itself holds
-//! ([`narf_memory::iomem`]).
+//! ([`narf_memory::iomem`]). `/proc/ioports`: the same for I/O ports
+//! ([`narf_memory::ioport`]).
 
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 use core::fmt::Write as _;
+
+use narf_memory::iomem::Region;
 
 use super::{ProcDynFile, ProcFile};
 use crate::{FileOps, FsError};
@@ -29,8 +32,42 @@ struct Line {
     name: String,
 }
 
+/// Which of the two address spaces a file is about.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum Space {
+    Memory,
+    Ports,
+}
+
+impl Space {
+    fn lines(self) -> Vec<Line> {
+        match self {
+            Self::Memory => memory_lines(),
+            Self::Ports => held_lines(narf_memory::ioport::snapshot()),
+        }
+    }
+
+    /// The digits of an address at least (`r_show`).
+    fn digits(self) -> usize {
+        match self {
+            Self::Memory => 8,
+            Self::Ports => 4,
+        }
+    }
+}
+
+fn held_lines(held: Vec<Region>) -> Vec<Line> {
+    held.into_iter()
+        .map(|region| Line {
+            start: region.start,
+            last: region.last,
+            name: String::from(region.name.as_str()),
+        })
+        .collect()
+}
+
 /// Every range, by address, and an enclosing one before what lies in it.
-fn lines() -> Vec<Line> {
+fn memory_lines() -> Vec<Line> {
     let mut lines: Vec<Line> = narf_memory::frame::saveable_ram_ranges()
         .into_iter()
         .map(|(start, end)| Line {
@@ -39,22 +76,15 @@ fn lines() -> Vec<Line> {
             name: String::from("System RAM"),
         })
         .collect();
-    lines.extend(
-        narf_memory::iomem::snapshot()
-            .into_iter()
-            .map(|region| Line {
-                start: region.start,
-                last: region.last,
-                name: String::from(region.name.as_str()),
-            }),
-    );
+    lines.extend(held_lines(narf_memory::iomem::snapshot()));
     lines.sort_by_key(|line| (line.start, Reverse(line.last)));
     lines
 }
 
 /// `r_show`: two spaces for each range around this one, and zeroes instead of
 /// the addresses for whoever may not see them.
-fn render(lines: &[Line], show_addresses: bool) -> Vec<u8> {
+fn render(space: Space, lines: &[Line], show_addresses: bool) -> Vec<u8> {
+    let digits = space.digits();
     let mut out = String::new();
     // The last byte of every range around the current line.
     let mut around: Vec<u64> = Vec::new();
@@ -71,7 +101,7 @@ fn render(lines: &[Line], show_addresses: bool) -> Vec<u8> {
         };
         let _ = writeln!(
             out,
-            "{:indent$}{start:08x}-{last:08x} : {}",
+            "{:indent$}{start:0digits$x}-{last:0digits$x} : {}",
             "",
             line.name,
             indent = depth * 2,
@@ -80,20 +110,21 @@ fn render(lines: &[Line], show_addresses: bool) -> Vec<u8> {
     out.into_bytes()
 }
 
-/// The registry entry.
+/// The registry entry of either file.
 #[derive(Debug)]
-pub(super) struct IomemNode;
+pub(super) struct ResourceNode(pub(super) Space);
 
-impl ProcFile for IomemNode {
+impl ProcFile for ResourceNode {
     /// For a reader inside the kernel, which has no credential to ask about.
     fn read(&self) -> Vec<u8> {
-        render(&lines(), false)
+        render(self.0, &self.0.lines(), false)
     }
 
     /// `file_ns_capable(m->file, &init_user_ns, CAP_SYS_ADMIN)`: who opened
     /// the file decides, whoever reads it.
     fn open(&self, ino: u64, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
-        let file = Arc::new(OpenIomem {
+        let file = Arc::new(OpenResources {
+            space: self.0,
             show_addresses: crate::caller_capable(CAP_SYS_ADMIN),
         });
         Ok(Some(Arc::new(ProcDynFile { file, ino })))
@@ -101,13 +132,14 @@ impl ProcFile for IomemNode {
 }
 
 #[derive(Debug)]
-struct OpenIomem {
+struct OpenResources {
+    space: Space,
     show_addresses: bool,
 }
 
-impl ProcFile for OpenIomem {
+impl ProcFile for OpenResources {
     fn read(&self) -> Vec<u8> {
-        render(&lines(), self.show_addresses)
+        render(self.space, &self.space.lines(), self.show_addresses)
     }
 }
 
@@ -142,10 +174,10 @@ mod tests {
             "fed00000-fed003ff : HPET 0\n",
             "100000000-27fffffff : System RAM\n",
         );
-        if render(&lines, true) != shown.as_bytes() {
+        if render(Space::Memory, &lines, true) != shown.as_bytes() {
             return TestResult::Fail("/proc/iomem differs from r_show");
         }
-        let hidden = render(&lines[1..3], false);
+        let hidden = render(Space::Memory, &lines[1..3], false);
         if hidden
             != concat!(
                 "00000000-00000000 : 0000:00:04.0\n",
@@ -168,13 +200,13 @@ mod tests {
         let Ok(held) = narf_memory::iomem::reserve(0xF_FFE0_0000, 0x1000, NAME) else {
             return TestResult::Fail("a free range was refused");
         };
-        let text = render(&lines(), true);
+        let text = render(Space::Memory, &memory_lines(), true);
         let expected = b"fffe00000-fffe00fff : iomem-test-window\n";
         let listed = text
             .windows(expected.len())
             .any(|window| window == expected.as_slice());
         drop(held);
-        let after = lines().iter().any(|line| line.name == NAME);
+        let after = memory_lines().iter().any(|line| line.name == NAME);
         if !listed {
             return TestResult::Fail("a held window is not in /proc/iomem");
         }
@@ -184,4 +216,60 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("filesystem/procfs/iomem", smoke_iomem_lists_a_held_window);
+
+    /// `/proc/ioports`: four digits, and what lies in a range below it.
+    fn smoke_ioports_format() -> TestResult {
+        let lines = [
+            line(0x0, 0x1F, "dma1"),
+            line(0xCF8, 0xCFF, "PCI conf1"),
+            line(0xC040, 0xC05F, "0000:00:01.2"),
+            line(0xC040, 0xC043, "port"),
+        ];
+        let shown = concat!(
+            "0000-001f : dma1\n",
+            "0cf8-0cff : PCI conf1\n",
+            "c040-c05f : 0000:00:01.2\n",
+            "  c040-c043 : port\n",
+        );
+        if render(Space::Ports, &lines, true) != shown.as_bytes() {
+            return TestResult::Fail("/proc/ioports differs from r_show");
+        }
+        if render(Space::Ports, &lines[1..2], false) != b"0000-0000 : PCI conf1\n" {
+            return TestResult::Fail("a port leaked to an unprivileged reader");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("filesystem/procfs/iomem", smoke_ioports_format);
+
+    /// The ports of every PC are in the file, and so are those of a driver for
+    /// as long as it holds them. A machine without ports has an empty file.
+    fn smoke_ioports_lists_held_ports() -> TestResult {
+        const NAME: &str = "ioports-test";
+        let shows = |line: &[u8]| {
+            render(Space::Ports, &Space::Ports.lines(), true)
+                .split(|byte| *byte == b'\n')
+                .any(|shown| shown == line)
+        };
+        if cfg!(target_arch = "x86_64") {
+            for line in [
+                "0020-0021 : pic1",
+                "0060-0060 : keyboard",
+                "00f0-00ff : fpu",
+            ] {
+                if !shows(line.as_bytes()) {
+                    return TestResult::Fail("a standard port range is not in /proc/ioports");
+                }
+            }
+        }
+        let Ok(held) = narf_memory::ioport::reserve(0x9390, 8, NAME) else {
+            return TestResult::Fail("free ports were refused");
+        };
+        let listed = shows(b"9390-9397 : ioports-test");
+        drop(held);
+        if !listed || shows(b"9390-9397 : ioports-test") {
+            return TestResult::Fail("/proc/ioports does not follow a driver's claim");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("filesystem/procfs/iomem", smoke_ioports_lists_held_ports);
 }

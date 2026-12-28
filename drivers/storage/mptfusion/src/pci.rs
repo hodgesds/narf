@@ -19,7 +19,9 @@ use alloc::sync::Arc;
 use core::fmt::Write as _;
 
 use narf_bus::pci::cmd;
-use narf_bus::{BarKind, BusAddr, BusDevice, BusDeviceCap, MmioRegion, PcieAddr, ProbeError};
+use narf_bus::{
+    BarKind, BusAddr, BusDevice, BusDeviceCap, MmioRegion, PcieAddr, PortRegion, ProbeError,
+};
 use narf_capabilities::{Cap, Write};
 use narf_drivers_storage_core::scsi_disk::Attachment;
 use narf_interrupts::install_handler_named_domain;
@@ -37,7 +39,7 @@ pub const VENDOR_ATTO: u16 = 0x117C;
 struct Function {
     bar: MmioRegion,
     /// First port and number of ports.
-    ports: Option<(u16, u64)>,
+    ports: Option<PortRegion>,
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
     /// Configuration header, MSI and MSI-X across a suspend.
@@ -56,10 +58,12 @@ impl Function {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
-    fn port(&self, off: u64) -> Option<u16> {
-        let (base, len) = self.ports?;
-        (off + 4 <= len).then(|| base + off as u16)
+    /// The ports, and `off` as an offset in them, when a register is there.
+    fn port(&self, off: u64) -> Option<(PortRegion, u16)> {
+        let off = u16::try_from(off).ok()?;
+        self.ports
+            .filter(|ports| ports.contains(off, 4))
+            .map(|ports| (ports, off))
     }
 }
 
@@ -79,26 +83,18 @@ impl Regs for Function {
         // SAFETY: as above; the driver owns the function.
         unsafe { self.bar.write32(off, val) }
     }
-    #[cfg(target_arch = "x86_64")]
+    // aarch64 has no ports, and there is no board of these without flash.
     fn port_read32(&self, off: u64) -> u32 {
         // SAFETY: a port of the function's own.
         self.port(off)
-            .map_or(u32::MAX, |p| unsafe { narf_arch::x86_64::io_port::inl(p) })
+            .map_or(u32::MAX, |(ports, off)| unsafe { ports.read32(off) })
     }
-    #[cfg(target_arch = "x86_64")]
     fn port_write32(&self, off: u64, val: u32) {
-        if let Some(p) = self.port(off) {
+        if let Some((ports, off)) = self.port(off) {
             // SAFETY: as above.
-            unsafe { narf_arch::x86_64::io_port::outl(p, val) }
+            unsafe { ports.write32(off, val) }
         }
     }
-    // Elsewhere there are no ports, and no board of these without flash.
-    #[cfg(not(target_arch = "x86_64"))]
-    fn port_read32(&self, _: u64) -> u32 {
-        u32::MAX
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    fn port_write32(&self, _: u64, _: u32) {}
     fn decode_ports(&self, on: bool) {
         self.command(cmd::IO_SPACE, on && self.ports.is_some());
     }
@@ -114,7 +110,7 @@ impl Regs for Function {
 }
 
 /// The first memory BAR with the registers in it, and the first port BAR.
-fn find_bars(device: &BusDevice) -> Option<(MmioRegion, Option<(u16, u64)>)> {
+fn find_bars(device: &BusDevice) -> Option<(MmioRegion, Option<PortRegion>)> {
     let bar = (0..6).find_map(|i| {
         // SAFETY: probe owns the device; the registers tolerate mapping.
         let r = unsafe { narf_bus::map_bar(device, i) }.ok()?;
@@ -122,9 +118,7 @@ fn find_bars(device: &BusDevice) -> Option<(MmioRegion, Option<(u16, u64)>)> {
     })?;
     let ports = (0..6).find_map(|i| {
         // SAFETY: probe owns the device.
-        let b = unsafe { narf_bus::read_bar(device, i) }.ok()?;
-        let base = u16::try_from(b.phys.raw()).ok().filter(|b| *b != 0)?;
-        (b.kind == BarKind::Io).then(|| (base, b.size.min(0x1_0000 - u64::from(base))))
+        unsafe { narf_bus::map_io_bar(device, i) }.ok()
     });
     Some((bar, ports))
 }

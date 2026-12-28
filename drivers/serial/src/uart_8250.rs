@@ -44,7 +44,7 @@
 extern crate alloc;
 
 use crate::registry;
-use narf_bus::MmioRegion;
+use narf_bus::{MmioRegion, PortClaim, PortRegion};
 use narf_memory::PhysAddr;
 
 // ── UartBase ──────────────────────────────────────────────────────────
@@ -162,6 +162,16 @@ pub fn baud_divisor(baud: u32, clock_hz: u32) -> Option<u16> {
 
 // ── Register accessors ────────────────────────────────────────────────
 
+/// How many ports an 8250 has.
+const REGISTERS: u32 = 8;
+
+/// Claim the ports of the UART at `base` (`serial8250_request_std_resource`).
+/// Drop the claim when no UART turns up, and keep it when the port goes to
+/// the registry.
+pub(crate) fn claim_port(base: u16) -> Option<PortClaim> {
+    narf_bus::claim_ports(base, REGISTERS, "serial").ok()
+}
+
 /// Bytes the eight 8250 registers span at stride `1 << shift`.
 pub const fn register_bytes(shift: u8) -> u64 {
     ((REG_SCR as u64) << shift) + 1
@@ -172,7 +182,7 @@ pub const fn register_bytes(shift: u8) -> u64 {
 /// no MMIO at its physical address.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Access {
-    Port(u16),
+    Port(PortRegion),
     Mmio(MmioRegion),
 }
 
@@ -182,7 +192,7 @@ enum Access {
 unsafe fn uart_write(access: &Access, shift: u8, reg: u16, val: u8) {
     match access {
         // SAFETY: the port's own registers, per the caller.
-        Access::Port(p) => unsafe { narf_arch::x86_64::io_port::outb(p + (reg << shift), val) },
+        Access::Port(ports) => unsafe { ports.write8(reg << shift, val) },
         // SAFETY: a register of the claimed window, which bounds it.
         Access::Mmio(regs) => unsafe { regs.write8((reg as u64) << shift, val) },
     }
@@ -194,7 +204,7 @@ unsafe fn uart_write(access: &Access, shift: u8, reg: u16, val: u8) {
 unsafe fn uart_read(access: &Access, shift: u8, reg: u16) -> u8 {
     match access {
         // SAFETY: the port's own registers, per the caller.
-        Access::Port(p) => unsafe { narf_arch::x86_64::io_port::inb(p + (reg << shift)) },
+        Access::Port(ports) => unsafe { ports.read8(reg << shift) },
         // SAFETY: a register of the claimed window, which bounds it.
         Access::Mmio(regs) => unsafe { regs.read8((reg as u64) << shift) },
     }
@@ -251,11 +261,16 @@ pub struct Uart8250 {
 }
 
 impl Uart8250 {
-    /// Construct a new UART handle for an I/O port.
+    /// Construct a new UART handle for an I/O port. The registry keeps no
+    /// claim, so whoever published the port there holds its ports
+    /// ([`claim_port`], or the PCI function whose BAR they are), and handles
+    /// come and go.
     pub fn new(base: u16, irq: Option<u8>) -> Self {
+        // SAFETY: the registers are this driver's, by the claim above.
+        let ports = unsafe { PortRegion::shared(base, REGISTERS) };
         Self {
             base: UartBase::Io(base),
-            access: Access::Port(base),
+            access: Access::Port(ports),
             reg_shift: 0,
             clock_hz: UART_CLOCK_HZ,
             irq,
@@ -301,6 +316,29 @@ impl Uart8250 {
                 ))
             }
         }
+    }
+
+    /// Whether there is a UART at all: interrupt enable bits that stay as
+    /// they are written, where a bus without a device reads all ones
+    /// (Linux `autoconfig`, "there's nothing here").
+    #[cfg(target_arch = "x86_64")]
+    pub fn present(&self) -> bool {
+        const ALL_INTR: u8 = 0x0F;
+        // SAFETY: the port's own registers, or nobody's.
+        unsafe {
+            let saved = uart_read(&self.access, self.reg_shift, REG_IER);
+            uart_write(&self.access, self.reg_shift, REG_IER, 0);
+            let off = uart_read(&self.access, self.reg_shift, REG_IER) & ALL_INTR;
+            uart_write(&self.access, self.reg_shift, REG_IER, ALL_INTR);
+            let on = uart_read(&self.access, self.reg_shift, REG_IER) & ALL_INTR;
+            uart_write(&self.access, self.reg_shift, REG_IER, saved);
+            off == 0 && on == ALL_INTR
+        }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    pub fn present(&self) -> bool {
+        false
     }
 
     /// Detect the UART type using the SCR scratch-register loopback
@@ -481,20 +519,26 @@ static COM_PORTS: &[(&str, u16, u8)] = &[
 pub fn register_legacy_uarts() {
     use core::fmt::Write as _;
     for &(name, base, irq) in COM_PORTS {
-        let mut uart = Uart8250::new(base, Some(irq));
-        let utype = uart.detect();
-        if utype == UartType::NotDetected {
+        // The bus prints who has the ports. Without any there is no UART.
+        let Some(ports) = claim_port(base) else {
             continue;
+        };
+        let mut uart = Uart8250::new(base, Some(irq));
+        if uart.present() {
+            uart.init(115_200);
+            ports.keep();
+            let _ = writeln!(
+                narf_console::Writer,
+                "  serial: {} at 0x{:03X} irq={} {:?}",
+                name,
+                base,
+                irq,
+                uart.uart_type
+            );
+        } else {
+            drop(ports);
         }
-        uart.init(115_200);
-        let _ = writeln!(
-            narf_console::Writer,
-            "  serial: {} at 0x{:03X} irq={} {:?}",
-            name,
-            base,
-            irq,
-            utype
-        );
+        // An empty slot keeps its number, as Linux's ttyS1 does.
         registry::register(registry::UartInfo {
             base: UartBase::Io(base),
             reg_shift: 0,

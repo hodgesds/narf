@@ -171,6 +171,15 @@ pub fn init() {
         real = false;
         (EC_COMMAND_PORT, EC_DATA_PORT, None)
     };
+    if real {
+        // `acpi_ec_probe`: as in Linux an EC works without them, and the bus
+        // prints who has a port. AML and the driver share the EC.
+        for (port, name) in [(data, "EC data"), (ctrl, "EC cmd")] {
+            if let Ok(claim) = narf_bus::claim_ports(port, 1, name) {
+                claim.keep();
+            }
+        }
+    }
     *GLOBAL_EC.lock() = Some(AcpiEc::new(ctrl, data));
     // "Use the global lock for all EC transactions?" — the driver's and
     // the AML EmbeddedControl handler's alike (one shared gate).

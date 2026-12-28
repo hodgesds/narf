@@ -20876,6 +20876,89 @@ mod dma_addr_source_guard {
         );
     }
 
+    /// The drivers that use I/O ports which somebody else reserved. The two of
+    /// the PC keyboard controller: the kernel reserves its ports as
+    /// `keyboard`, as Linux does. PCC: two channels may ring one doorbell. The
+    /// 8250: its probes claim the ports, and handles are made over them later.
+    const USES_PORTS_UNRESERVED: [&str; 4] = [
+        "drivers/input/src/i8042.rs",
+        "drivers/input/src/i8042_mouse.rs",
+        "drivers/platform/src/pcc.rs",
+        "drivers/serial/src/uart_8250.rs",
+    ];
+
+    /// Whether a source uses I/O ports without reserving them.
+    fn uses_ports_unreserved(src: &str) -> bool {
+        let text = decomment(src);
+        let raw = [
+            concat!("io_", "port::"),
+            concat!("\"in ", "al, dx\""),
+            concat!("\"in ", "ax, dx\""),
+            concat!("\"in ", "eax, dx\""),
+            concat!("\"out ", "dx, al\""),
+            concat!("\"out ", "dx, ax\""),
+            concat!("\"out ", "dx, eax\""),
+        ]
+        .iter()
+        .any(|access| text.contains(access));
+        let claims = text.contains(concat!("claim_", "ports("));
+        (raw && !claims) || text.contains(concat!("PortRegion::", "shared("))
+    }
+
+    #[test]
+    fn an_unreserved_port_is_recognised() {
+        for bad in [
+            concat!("unsafe { narf_arch::x86_64::io_", "port::inb(0x2E) }"),
+            concat!("asm!(\"out ", "dx, al\", in(\"dx\") port)"),
+            concat!("unsafe { PortRegion::", "shared(0x2E, 2) }"),
+        ] {
+            assert!(uses_ports_unreserved(bad), "{bad}");
+        }
+        for good in [
+            "narf_bus::claim_ports(0x2E, 2, name)?.region().read8(0)",
+            concat!(
+                "let ports = narf_bus::claim_ports(base, 2, name)?;\n",
+                "unsafe { io_",
+                "port::inb(base) }"
+            ),
+            concat!("// io_", "port::inb(0x2E)"),
+        ] {
+            assert!(!uses_ports_unreserved(good), "{good}");
+        }
+    }
+
+    /// A port has no page and no capability, so its reservation is all that
+    /// keeps two drivers off one device. The rule is that of
+    /// [`drivers_reserve_the_register_windows_they_map`].
+    #[test]
+    fn drivers_reserve_the_ports_they_use() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("cargo narf manifest dir has a workspace grandparent")
+            .to_path_buf();
+        let mut files = Vec::new();
+        rust_sources(&root.join("drivers"), &mut files);
+        assert!(files.len() > 100, "the source walk found nothing");
+        let mut found = Vec::new();
+        for f in &files {
+            let Ok(raw) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            if uses_ports_unreserved(&raw) {
+                found.push(f.strip_prefix(&root).unwrap_or(f).display().to_string());
+            }
+        }
+        found.sort();
+        assert_eq!(
+            found, USES_PORTS_UNRESERVED,
+            "I/O ports are reserved with narf_bus::claim_ports, \
+             narf_bus::claim_ports_muxed or narf_bus::map_io_bar. Only ports that \
+             somebody else reserved are used without, and their driver is in \
+             USES_PORTS_UNRESERVED"
+        );
+    }
+
     /// Interrupt handlers installed without saying whose memory they touch.
     fn undeclared_handlers(src: &str) -> usize {
         let text = decomment(src);
