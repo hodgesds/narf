@@ -3107,7 +3107,7 @@ fn smoke_power_state_freeze_end_to_end_body() -> TestResult {
     let resumed = alloc::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
     narf_power::system_pm::register_async_system_pm(
         "platform-composition-test",
-        alloc::sync::Arc::new(CompositionAsyncPm {
+        narf_lib::tcb_arena::TcbArc::new(CompositionAsyncPm {
             entered: entered.clone(),
             resumed: resumed.clone(),
             allow: alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(true)),
@@ -3218,7 +3218,7 @@ fn smoke_spawned_sleep_rechecks_captured_invoke_after_pending_prepare() -> TestR
     let allow = alloc::sync::Arc::new(AtomicBool::new(false));
     narf_power::system_pm::register_async_system_pm(
         "held-composition-test",
-        alloc::sync::Arc::new(CompositionAsyncPm {
+        narf_lib::tcb_arena::TcbArc::new(CompositionAsyncPm {
             entered: entered.clone(),
             resumed: resumed.clone(),
             allow: allow.clone(),

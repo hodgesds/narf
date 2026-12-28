@@ -218,10 +218,10 @@ struct ClassFixture {
 }
 
 impl ClassFixture {
-    fn install(dev: Arc<Pl031>) -> Self {
+    fn install(dev: TcbArc<Pl031>) -> Self {
         WALL.store(T0, Ordering::Release);
         rtc_class::__set_clock_for_test(Some(wall));
-        let old = rtc_class::__swap_hardware_for_test(Some(dev as TcbArc<dyn RtcHardware>));
+        let old = rtc_class::__swap_hardware_for_test(Some(dev));
         Self { old }
     }
 }
@@ -235,7 +235,7 @@ impl Drop for ClassFixture {
 
 fn smoke_pl031_class_alarm() -> TestResult {
     let m = Model::new(1000);
-    let dev = Arc::new(Pl031::new(Box::new(Shared(m.clone())), "9010000.pl031"));
+    let dev = TcbArc::new(Pl031::new(Box::new(Shared(m.clone())), "9010000.pl031"));
     let fx = ClassFixture::install(dev.clone());
     if rtc_class::name_show() != "rtc-pl031 9010000.pl031\n" {
         return TestResult::Fail("rtc0 name");
@@ -352,7 +352,7 @@ kernel_test_in!(
 /// old one.
 fn smoke_pl031_set_time() -> TestResult {
     let m = Model::new(1000);
-    let dev = Arc::new(Pl031::new(Box::new(Shared(m.clone())), "9010000.pl031"));
+    let dev = TcbArc::new(Pl031::new(Box::new(Shared(m.clone())), "9010000.pl031"));
     if RtcHardware::set_time(&*dev, T0 + 7200).is_err()
         || m.get(RTCLR) != (T0 + 7200) as u32
         || dev.read_time() != (T0 + 7200) as u32
