@@ -99,6 +99,12 @@ impl PtFlags {
     /// Access Flag: must be 1 to avoid Access Flag faults.
     pub const AF: Self = Self(1 << 10);
 
+    /// nG, not Global (Linux `PTE_NG`): the cached translation belongs to the
+    /// ASID it was walked under. The map functions set it on every low-half
+    /// leaf. Without it a user page would hit under any ASID, and the ASID
+    /// would separate nothing.
+    pub const NOT_GLOBAL: Self = Self(1 << 11);
+
     /// GP — Guarded Page (ARM DDI0487 D8.4, FEAT_BTI). An indirect branch whose
     /// target lies in a guarded page must land on a `BTI`, `PACIASP` or
     /// `PACIBSP` instruction; otherwise the CPU takes a Branch Target Exception.
@@ -299,86 +305,6 @@ pub unsafe fn read_ttbr1_el1() -> PhysAddr {
     PhysAddr::new(v & 0x0000_FFFF_FFFF_F000)
 }
 
-/// Install a fresh TTBR0_EL1. A `DSB ISH; ISB` pair ensures the
-/// translation change is observable to later instructions.
-///
-/// # Safety
-/// `root` must point at a valid root table for the low half
-/// (user space). Installing garbage kills the low-half mappings
-/// immediately, which takes down anything the kernel accesses
-/// through identity/user virt — today the NARF kernel runs in the
-/// high half (TTBR1) so swapping TTBR0 is safe from the kernel's
-/// perspective.
-pub unsafe fn write_ttbr0_el1(root: PhysAddr) {
-    // SAFETY: forwarded contract; ASID 0 selects the flushing fallback.
-    unsafe { write_ttbr0_el1_asid(root, 0) };
-}
-
-/// Install `root` in TTBR0_EL1 under a lifetime-scoped process ASID.
-///
-/// A nonzero ASID preserves cached translations belonging to other address
-/// spaces. ASID 0 is the exhaustion/bootstrap fallback and performs a local
-/// full EL1 invalidation whenever the root changes. Reinstalling the exact
-/// `(root, ASID)` pair is a no-op, which avoids duplicate work when both the
-/// scheduler and the user-task wrapper activate the same address space.
-///
-/// # Safety
-/// `root` must remain a valid low-half root for every CPU that can execute
-/// with `asid`. A nonzero `asid` must be owned exclusively by this root until
-/// a system-wide tag invalidation completes.
-pub(crate) unsafe fn write_ttbr0_el1_asid(root: PhysAddr, asid: u16) {
-    use core::arch::asm;
-    use core::sync::atomic::{compiler_fence, Ordering};
-
-    let next = (root.raw() & 0x0000_FFFF_FFFF_F000) | ((asid as u64) << 48);
-    let current: u64;
-    compiler_fence(Ordering::SeqCst);
-    // SAFETY: TTBR0_EL1 is readable at EL1 and has no memory side effects.
-    unsafe {
-        asm!(
-            "mrs {current}, ttbr0_el1",
-            current = out(reg) current,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    compiler_fence(Ordering::SeqCst);
-    if current == next {
-        return;
-    }
-
-    compiler_fence(Ordering::SeqCst);
-    if asid == 0 {
-        // SAFETY: ASID 0 may have described a different root on this CPU, so
-        // switching it requires invalidating every local EL1 translation.
-        unsafe {
-            asm!(
-                "dsb nsh",
-                "msr ttbr0_el1, {next}",
-                "isb",
-                "tlbi vmalle1",
-                "dsb nsh",
-                "isb",
-                next = in(reg) next,
-                options(nostack, preserves_flags),
-            );
-        }
-    } else {
-        // SAFETY: the caller guarantees that this ASID is exclusive to `root`.
-        // The pre-write DSB completes prior translation-table writes and the
-        // ISB makes the new translation context effective before later access.
-        unsafe {
-            asm!(
-                "dsb ish",
-                "msr ttbr0_el1, {next}",
-                "isb",
-                next = in(reg) next,
-                options(nostack, preserves_flags),
-            );
-        }
-    }
-    compiler_fence(Ordering::SeqCst);
-}
-
 /// Make a freshly-written translation-table descriptor visible to the table
 /// walker before the caller touches the VA it describes.
 ///
@@ -486,6 +412,44 @@ pub unsafe fn tlb_invalidate_va_all_asids_inner_shareable(virt: VirtAddr) {
 /// granule, and an entry of another granule need not be invalidated.
 fn tlbi_va_operand(virt: VirtAddr) -> u64 {
     (virt.as_u64() >> 12) & ((1 << 44) - 1)
+}
+
+/// The bits the paging layer adds to a leaf for `virt` whatever the caller asked
+/// for: [`PtFlags::NOT_GLOBAL`] in the low half, which TTBR0 and its ASID
+/// translate, and nothing in the kernel half.
+#[inline]
+const fn leaf_scope(virt: VirtAddr) -> PtFlags {
+    if virt.as_u64() >> 48 == 0 {
+        PtFlags::NOT_GLOBAL
+    } else {
+        PtFlags::EMPTY
+    }
+}
+
+/// Make `len` bytes of code at `phys` fetchable through a low-half leaf with
+/// `flags`, before that leaf is written (Linux `__set_pte_at` calling
+/// `__sync_icache_dcache` for `pte_user_exec`). The kernel filled the page
+/// through its own alias, so the bytes may sit in this CPU's data cache, and
+/// any CPU's instruction cache may still hold what the frame had before.
+///
+/// Linux remembers a synced folio in `PG_dcache_clean`. There is no such flag
+/// here, so a frame is synced each time it is mapped executable. That costs
+/// nothing where the caches are coherent (`CTR_EL0.{IDC,DIC}`).
+///
+/// # Safety
+/// `[phys, phys + len)` must be live for the call if it is RAM.
+pub(crate) unsafe fn sync_user_exec(virt: VirtAddr, phys: PhysAddr, len: u64, flags: PtFlags) {
+    let exec = flags.bits() & (PtFlags::UXN.bits() | PtFlags::ATTR_MASK.bits()) == 0;
+    if virt.as_u64() >> 48 != 0 || !exec || narf_arch::aarch64::asm::icache_is_coherent() {
+        return;
+    }
+    // Only RAM has the kernel alias the maintenance goes through.
+    if crate::frame::is_system_ram(phys) {
+        // SAFETY: RAM is mapped in the kernel window and the caller keeps it live.
+        unsafe {
+            narf_arch::aarch64::asm::sync_icache_aliases(phys.kernel_ptr::<u8>() as u64, len);
+        }
+    }
 }
 
 /// Largest run of 4 KiB pages invalidated one `TLBI` at a time. A longer one is
@@ -807,6 +771,10 @@ unsafe fn ensure_next_table(entry: &mut PageTableEntry) -> Result<PhysAddr, MapE
             core::mem::size_of::<PageTable>(),
         );
     }
+    // A thread of the same address space may walk through this table on another
+    // CPU as soon as its descriptor is there: it must find the zeros, not what
+    // the frame held before (Linux `pmd_install`).
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
     // Table descriptor: low bits 0b11 = valid + table.
     *entry = PageTableEntry(next.raw() | 0b11);
     Ok(next)
@@ -823,6 +791,7 @@ pub unsafe fn map_2mb(
     phys: PhysAddr,
     flags: PtFlags,
 ) -> Result<(), MapError> {
+    unsafe { sync_user_exec(virt, phys, 2 * 1024 * 1024, flags) };
     let _guard = pt_lock_for(root).lock();
     unsafe { map_2mb_locked(root, virt, phys, flags) }
 }
@@ -830,7 +799,8 @@ pub unsafe fn map_2mb(
 /// [`map_2mb`] with this root's mutation lock already held.
 ///
 /// # Safety
-/// The caller must uphold [`map_2mb`]'s contract and hold [`pt_lock_for`].
+/// The caller must uphold [`map_2mb`]'s contract, hold [`pt_lock_for`], and have
+/// called [`sync_user_exec`] first: that is too long for the lock.
 #[allow(clippy::undocumented_unsafe_blocks)]
 pub(crate) unsafe fn map_2mb_locked(
     root: PhysAddr,
@@ -857,7 +827,8 @@ pub(crate) unsafe fn map_2mb_locked(
     if l2.entries[idx.l2].is_valid() {
         return Err(MapError::AlreadyMapped);
     }
-    let base = PtFlags::VALID | PtFlags::AF | PtFlags::SH_INNER | PtFlags::ATTR_NORMAL;
+    let base =
+        PtFlags::VALID | PtFlags::AF | PtFlags::SH_INNER | PtFlags::ATTR_NORMAL | leaf_scope(virt);
     l2.entries[idx.l2] = PageTableEntry::new(phys, base | flags);
     // SAFETY: publish the descriptor before returning — see `publish_table_write`.
     unsafe { publish_table_write() };
@@ -876,6 +847,7 @@ pub unsafe fn map_1gb(
     phys: PhysAddr,
     flags: PtFlags,
 ) -> Result<(), MapError> {
+    unsafe { sync_user_exec(virt, phys, 1024 * 1024 * 1024, flags) };
     let _guard = pt_lock_for(root).lock();
     unsafe { map_1gb_locked(root, virt, phys, flags) }
 }
@@ -883,7 +855,8 @@ pub unsafe fn map_1gb(
 /// [`map_1gb`] with this root's mutation lock already held.
 ///
 /// # Safety
-/// The caller must uphold [`map_1gb`]'s contract and hold [`pt_lock_for`].
+/// The caller must uphold [`map_1gb`]'s contract, hold [`pt_lock_for`], and have
+/// called [`sync_user_exec`] first: that is too long for the lock.
 #[allow(clippy::undocumented_unsafe_blocks)]
 pub(crate) unsafe fn map_1gb_locked(
     root: PhysAddr,
@@ -908,7 +881,8 @@ pub(crate) unsafe fn map_1gb_locked(
     if l1.entries[idx.l1].is_valid() {
         return Err(MapError::AlreadyMapped);
     }
-    let base = PtFlags::VALID | PtFlags::AF | PtFlags::SH_INNER | PtFlags::ATTR_NORMAL;
+    let base =
+        PtFlags::VALID | PtFlags::AF | PtFlags::SH_INNER | PtFlags::ATTR_NORMAL | leaf_scope(virt);
     l1.entries[idx.l1] = PageTableEntry::new(phys, base | flags);
     // SAFETY: publish the descriptor before returning — see `publish_table_write`.
     unsafe { publish_table_write() };
@@ -1083,7 +1057,10 @@ unsafe fn map_4kb_locked(
         | PtFlags::TYPE_PAGE
         | PtFlags::AF
         | PtFlags::SH_INNER
-        | PtFlags::ATTR_NORMAL;
+        | PtFlags::ATTR_NORMAL
+        | leaf_scope(virt);
+    // SAFETY: the frame is about to be mapped, so the caller keeps it live.
+    unsafe { sync_user_exec(virt, phys, 4096, flags) };
     l3.entries[idx.l3] = PageTableEntry::new(phys, base | flags);
     if publish {
         // SAFETY: publish the descriptor before returning — see
@@ -1156,7 +1133,10 @@ unsafe fn map_4kb_scatter_range_locked(
             | PtFlags::TYPE_PAGE
             | PtFlags::AF
             | PtFlags::SH_INNER
-            | PtFlags::ATTR_NORMAL;
+            | PtFlags::ATTR_NORMAL
+            | leaf_scope(virt);
+        // SAFETY: the frame is about to be mapped, so the caller keeps it live.
+        unsafe { sync_user_exec(virt, phys, 4096, flags) };
         l3.entries[idx.l3] = PageTableEntry::new(phys, base_flags | flags);
     }
     (attempted, Ok(()))
@@ -1587,7 +1567,10 @@ pub unsafe fn protect_4kb(root: PhysAddr, virt: VirtAddr, flags: PtFlags) -> Res
         | PtFlags::TYPE_PAGE
         | PtFlags::AF
         | PtFlags::SH_INNER
-        | PtFlags::ATTR_NORMAL;
+        | PtFlags::ATTR_NORMAL
+        | leaf_scope(virt);
+    // SAFETY: the frame is mapped, so its owner keeps it live.
+    unsafe { sync_user_exec(virt, leaf.addr(), 4096, flags) };
     l3.entries[idx.l3] = PageTableEntry::new(leaf.addr(), base | flags);
 
     // SAFETY: publish the descriptor, then retire the stale translation on
