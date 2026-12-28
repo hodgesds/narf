@@ -37,7 +37,9 @@
 //! * `inet_frag_queue_insert`, including its fragment-run structure: a
 //!   fragment entirely inside one existing run is `IPFRAG_DUP` (dropped,
 //!   queue kept), any other overlap is `IPFRAG_OVERLAP` and discards the
-//!   whole queue (RFC 5722, the CVE-2018-5391 hardening).
+//!   whole queue (RFC 5722, the CVE-2018-5391 hardening). So does a fragment
+//!   that came through other IPsec SAs than the ones before it
+//!   (`IPFRAG_MIXED_SECPATH`): the datagram has one security path.
 //! * `ip_frag_reasm`: invalid ECN mixes and a reassembled length above
 //!   65535 fail; the result carries the first fragment's header with total
 //!   length fixed, MF/offset cleared (DF kept only when the largest fragment
@@ -57,6 +59,7 @@ use narf_lib::tcb_map::TcbChunks;
 
 use crate::pkt::ip_checksum;
 use crate::pkt_icmp_extra::ICMP_ERROR_QUOTE_MAX;
+use crate::xfrm::input::{current_sas, SecPathSas};
 
 /// `IP_FRAG_TIME` — fragment lifetime (`include/net/ip.h`: `30 * HZ`).
 pub const IPFRAG_TIME_NS: u64 = 30_000_000_000;
@@ -240,6 +243,8 @@ struct Queue {
     /// The offset-0 fragment's MAC header, for an `IP_DEFRAG_AF_PACKET`
     /// queue: the reassembled skb keeps the head's (`skb_morph`).
     head_mac: Vec<u8>,
+    /// The IPsec SAs that every fragment here came through.
+    sec_path: SecPathSas,
     /// A queued fragment arrived without `CHECKSUM_UNNECESSARY`: the
     /// reassembled datagram is `CHECKSUM_NONE` (`inet_frag_reasm_finish`:
     /// `head->ip_summed != fp->ip_summed` sets `CHECKSUM_NONE`).
@@ -403,18 +408,34 @@ pub(crate) enum Insert {
     Ok,
     Dup,
     Overlap,
+    /// The fragments before it came through other SAs.
+    MixedSecPath,
     /// There is no memory for the fragment. As when `alloc_skb` fails, it is
     /// lost, and the others wait for it to come again.
     NoMemory,
 }
 
 /// `inet_frag_queue_insert` over the flattened runs. IPv6 reassembly
-/// (`ipv6_stack`) uses it too.
-pub(crate) fn queue_insert(runs: &mut Runs, offset: usize, end: usize, data: &[u8]) -> Insert {
+/// (`ipv6_stack`) uses it too. `sec_path` is what this fragment came through,
+/// `queue_path` what those in `runs` did.
+pub(crate) fn queue_insert(
+    runs: &mut Runs,
+    queue_path: &mut SecPathSas,
+    sec_path: SecPathSas,
+    offset: usize,
+    end: usize,
+    data: &[u8],
+) -> Insert {
     let Some(tail_end) = runs.last_key_value().map(|(&at, run)| at + run.len) else {
         // First fragment.
+        *queue_path = sec_path;
         return new_run(runs, offset, data);
     };
+    // The reassembled datagram has the path of one of them. A fragment in clear
+    // text must not pass for one that IPsec has checked.
+    if *queue_path != sec_path {
+        return Insert::MixedSecPath;
+    }
     if tail_end < end {
         // The common case: the fragment goes to the end.
         if offset < tail_end {
@@ -637,6 +658,7 @@ fn defrag(
             mem: qsize,
             timer: FragTimerHandle::armed(net_ns_id, key),
             head_mac: Vec::new(),
+            sec_path: SecPathSas::default(),
             csum_none: false,
         });
         dir.mem += qsize;
@@ -712,12 +734,17 @@ fn frag_queue(
     }
     let data = &payload[..end - offset];
 
-    match queue_insert(&mut q.runs, offset, end, data) {
+    // What this machine sends came through no SA.
+    let sec_path = match key.user {
+        DefragUser::ConntrackOut => SecPathSas::default(),
+        _ => current_sas(),
+    };
+    match queue_insert(&mut q.runs, &mut q.sec_path, sec_path, offset, end, data) {
         Insert::Ok => {}
         // `IPFRAG_DUP`: drop the skb, keep the queue.
         Insert::Dup | Insert::NoMemory => return None,
         // `IPFRAG_OVERLAP`: ReasmOverlaps (netstat) and the whole queue goes.
-        Insert::Overlap => {
+        Insert::Overlap | Insert::MixedSecPath => {
             dir.kill(&key);
             dir.stats.fails += 1;
             return None;

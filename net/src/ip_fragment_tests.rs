@@ -721,30 +721,28 @@ kernel_test_in!(
 /// a spinlock, and a fragment that lies across two of them has been here before.
 fn smoke_ipfrag_long_run_in_pieces() -> TestResult {
     use crate::ip_fragment::{assemble, queue_insert, Insert, Runs};
+    use crate::xfrm::input::SecPathSas;
     const LEN: usize = 65_000;
     let data = pattern(LEN);
-    let queue = IrqSafeSpinLock::new(Runs::new());
+    let queue = IrqSafeSpinLock::new((Runs::new(), SecPathSas::default()));
+    let insert = |at: usize, end: usize| {
+        let (runs, path) = &mut *queue.lock();
+        queue_insert(runs, path, SecPathSas::default(), at, end, &data[at..end])
+    };
     let mut at = 0;
     while at < LEN {
         let end = (at + 1480).min(LEN);
-        if !matches!(
-            queue_insert(&mut queue.lock(), at, end, &data[at..end]),
-            Insert::Ok
-        ) {
+        if !matches!(insert(at, end), Insert::Ok) {
             return TestResult::Fail("a fragment was refused");
         }
         at = end;
     }
     for at in (0..LEN - 3000).step_by(800) {
-        let again = &data[at..at + 3000];
-        if !matches!(
-            queue_insert(&mut queue.lock(), at, at + 3000, again),
-            Insert::Dup
-        ) {
+        if !matches!(insert(at, at + 3000), Insert::Dup) {
             return TestResult::Fail("bytes that are there were not a duplicate");
         }
     }
-    let runs = queue.into_inner();
+    let (runs, _) = queue.into_inner();
     if runs.len() != 1 || runs.values().any(|run| run.longest_piece() > 32 * 1024) {
         return TestResult::Fail("one run in pieces was expected");
     }
@@ -756,6 +754,50 @@ fn smoke_ipfrag_long_run_in_pieces() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/ip_fragment", smoke_ipfrag_long_run_in_pieces);
+
+/// Fragments that came through different SAs, or some of them through none, are
+/// not joined (`IPFRAG_MIXED_SECPATH`), and what was queued goes.
+fn smoke_ipfrag_mixed_security_paths_dropped() -> TestResult {
+    use crate::ipv6_stack::process_fragment_csum_at;
+    use crate::xfrm::input::with_sas;
+    reset();
+    let dg = udp(5000, 39116, &pattern(1000));
+    let paths: [(&[u64], &[u64], bool); 6] = [
+        (&[], &[], true),
+        (&[7], &[7], true),
+        (&[7], &[], false),
+        (&[], &[7], false),
+        (&[7], &[8], false),
+        (&[7], &[7, 8], false),
+    ];
+    for (id, (first, second, joined)) in (0x1016u16..).zip(paths) {
+        let a = piece(IP_PROTO_UDP, id, &dg, 0, 504);
+        let b = piece(IP_PROTO_UDP, id, &dg, 504, 504);
+        if with_sas(first, || ip_fragment::ip_defrag(0, IFACE, &a)).is_some() {
+            return TestResult::Fail("half a datagram was complete");
+        }
+        if with_sas(second, || ip_fragment::ip_defrag(0, IFACE, &b)).is_some() != joined {
+            return TestResult::Fail("IPv4 fragments: only those of one path belong together");
+        }
+        if usage_in(0) != (0, 0) {
+            return TestResult::Fail("the queue is still there");
+        }
+
+        let (src, dst) = ([0xfd; 16], [0xfe; 16]);
+        let header = |offset: u8, more: u8| [17, 0, 0, offset | more, 0, 0, 0x39, id as u8];
+        let _ = with_sas(first, || {
+            process_fragment_csum_at(1, src, dst, &header(0, 1), &[1; 16], &[], false)
+        });
+        let (done, _) = with_sas(second, || {
+            process_fragment_csum_at(2, src, dst, &header(16, 0), &[2; 8], &[], false)
+        });
+        if done.is_some() != joined {
+            return TestResult::Fail("IPv6 fragments: only those of one path belong together");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/ip_fragment", smoke_ipfrag_mixed_security_paths_dropped);
 
 // ── Not reassembled ─────────────────────────────────────────────────────────
 

@@ -2814,7 +2814,8 @@ had it; with DF that one has to fit the egress MTU. Queues are keyed by
 `inet_frag_queue_insert`: an overlapping fragment discards the whole queue,
 one wholly inside an existing run is a dropped duplicate, a non-final
 fragment's length is truncated to a multiple of 8, and a datagram longer
-than 65535 bytes fails. Over `IPFRAG_HIGH_THRESH` (4 MiB per namespace) every
+than 65535 bytes fails. A fragment that came through other IPsec SAs than those
+before it, or through none, discards the queue too (`IPFRAG_MIXED_SECPATH`). Over `IPFRAG_HIGH_THRESH` (4 MiB per namespace) every
 fragment is refused. The runs of a queue are an ordered map, so a fragment
 costs one lookup whatever is queued. A run is held in pieces of at most 16 KiB, since
 fragments come under a spinlock; one that there is no memory for is lost, and the

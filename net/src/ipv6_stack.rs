@@ -51,6 +51,7 @@ use crate::pkt_ipv6::{
     NEXT_HEADER_DESTINATION_OPTIONS, NEXT_HEADER_FRAGMENT, NEXT_HEADER_HBH, NEXT_HEADER_ICMPV6,
     NEXT_HEADER_ROUTING, NEXT_HEADER_TCP, NEXT_HEADER_UDP,
 };
+use crate::xfrm::input::{current_sas, SecPathSas};
 
 /// Result of walking the next-header chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,6 +127,8 @@ struct FragKey {
 struct FragBuf {
     /// The fragments, joined where they touch, by offset.
     runs: crate::ip_fragment::Runs,
+    /// The IPsec SAs that every fragment here came through.
+    sec_path: SecPathSas,
     /// The datagram's length as far as it is known (`q.len`).
     len: usize,
     /// Bytes queued (`q.meat`).
@@ -424,6 +427,7 @@ pub(crate) fn process_fragment_in(
                 frags.by_age.insert(age, key);
                 slot.insert(FragBuf {
                     runs: crate::ip_fragment::Runs::new(),
+                    sec_path: SecPathSas::default(),
                     len: 0,
                     meat: 0,
                     nh: 0,
@@ -478,12 +482,21 @@ fn queue_fragment(
         frags.remove(key);
         return None;
     }
-    match crate::ip_fragment::queue_insert(&mut buf.runs, offset, end, fragment.payload) {
+    let inserted = crate::ip_fragment::queue_insert(
+        &mut buf.runs,
+        &mut buf.sec_path,
+        current_sas(),
+        offset,
+        end,
+        fragment.payload,
+    );
+    match inserted {
         crate::ip_fragment::Insert::Ok => {}
         crate::ip_fragment::Insert::Dup | crate::ip_fragment::Insert::NoMemory => return None,
         // RFC 5722 / RFC 8200 §4.5: overlapping fragments abandon the whole
-        // reassembly.
-        crate::ip_fragment::Insert::Overlap => {
+        // reassembly, and so do those of one datagram that came through
+        // different SAs.
+        crate::ip_fragment::Insert::Overlap | crate::ip_fragment::Insert::MixedSecPath => {
             frags.remove(key);
             return None;
         }
