@@ -68,7 +68,7 @@ use crate::xhci::PortSpeed;
 pub static AUTOSUSPEND_DELAY_S: AtomicI32 =
     AtomicI32::new((crate::attach::IDLE_SUSPEND_NS / 1_000_000_000) as i32);
 
-const DEV_CLASS_HUB: u8 = 0x09;
+pub(crate) const DEV_CLASS_HUB: u8 = 0x09;
 
 /// Per-device policy and accounting, keyed by `(controller, slot,
 /// generation)`.

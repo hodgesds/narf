@@ -103,6 +103,8 @@ use crate::usb_port::{may_attempt, note_attempt, HubId};
 use crate::usbdev::{Owner, UsbDev};
 use crate::xhci::{EndpointConfig, EndpointKind, PortSpeed, Route, Topology};
 
+#[path = "legacy_persist.rs"]
+mod persist;
 #[path = "legacy_sleep.rs"]
 pub(crate) mod sleep;
 
@@ -3857,6 +3859,11 @@ impl LegacyController {
         route_in(&self.inner.lock().devices, slot)
     }
 
+    /// The hub and port whose transaction translator the device in `slot` needs.
+    fn translator(&self, slot: u8) -> Option<(u8, u8)> {
+        self.inner.lock().devices.get(&slot)?.tt
+    }
+
     /// `udev->level` of the device in `slot`.
     fn topo_level(&self, slot: u8) -> u32 {
         level_in(&self.inner.lock().devices, slot)
@@ -4016,52 +4023,16 @@ async fn enumerate(
 ) -> Option<(u8, [u8; 18], Vec<Vec<u8>>)> {
     let hub = parent.and_then(|(slot, _)| bound.get(&slot)?.rec.as_deref());
     let hub_quirks = hub.map_or(0, crate::usb_quirks::of_dev);
-    controller.alloc_device(0, root_port, parent, speed, tt)?;
-    let dev0 = crate::device::USBDevice::new_legacy(controller.clone(), 0, root_port, speed);
-    let mut head = [0u8; 8];
-    let read = dev0
-        .control_in(0x80, 6, 0x0100, 0, &mut head)
-        .await
-        .unwrap_or(0);
-    if read < 8 {
-        controller.remove_device(0).await;
-        return None;
-    }
-    let mps = head[7];
-    // Second reset (USB 2.0 §9.2.6 / Linux hub_port_init):
-    // some devices only accept SET_ADDRESS after it.
-    let speed2 = match reset_again {
-        ResetAgain::Root(port) => match controller.port_reset(port).await {
-            PortOutcome::Speed(s) => s,
-            _ => {
-                controller.remove_device(0).await;
-                return None;
-            }
-        },
-        ResetAgain::Hub { hub, port } => match hub_port_reset(hub, port).await {
-            Some(s) => s,
-            None => {
-                controller.remove_device(0).await;
-                return None;
-            }
-        },
+    let at = At {
+        root_port,
+        parent,
+        speed,
+        tt,
     };
-    if speed2 != speed {
-        controller.remove_device(0).await;
+    let addr = controller.free_address()?;
+    if !give_address(controller, at, hub_quirks, addr, reset_again).await {
         return None;
     }
-    if mps != 0 {
-        controller.set_ep0_mps(0, u16::from(mps));
-    }
-    let Some(addr) = controller.free_address() else {
-        controller.remove_device(0).await;
-        return None;
-    };
-    if !set_address(controller, &dev0, addr, set_address_ms(hub_quirks)).await {
-        controller.remove_device(0).await;
-        return None;
-    }
-    narf_time::sleep_ms(10).await;
     if !controller.rename_device(0, addr) {
         controller.remove_device(0).await;
         return None;
@@ -4091,6 +4062,73 @@ async fn enumerate(
         return None;
     }
     Some((addr, descriptor, configs))
+}
+
+/// Where a device is, and how it is reached.
+#[derive(Copy, Clone)]
+struct At {
+    root_port: u8,
+    parent: Option<(u8, u8)>,
+    speed: PortSpeed,
+    tt: Option<(u8, u8)>,
+}
+
+/// `hub_port_init` up to SET_ADDRESS, for the device `at` a port that was just
+/// reset. Whether the device took the address `addr`. It is device 0 in the
+/// table then.
+async fn give_address(
+    controller: &Arc<LegacyController>,
+    at: At,
+    hub_quirks: u32,
+    addr: u8,
+    reset_again: ResetAgain<'_>,
+) -> bool {
+    let entry = controller.alloc_device(0, at.root_port, at.parent, at.speed, at.tt);
+    if entry.is_none() {
+        return false;
+    }
+    let taken = address_device(controller, at, hub_quirks, addr, reset_again).await;
+    if !taken {
+        controller.remove_device(0).await;
+    }
+    taken
+}
+
+async fn address_device(
+    controller: &Arc<LegacyController>,
+    at: At,
+    hub_quirks: u32,
+    addr: u8,
+    reset_again: ResetAgain<'_>,
+) -> bool {
+    let dev0 = crate::device::USBDevice::new_legacy(controller.clone(), 0, at.root_port, at.speed);
+    let mut head = [0u8; 8];
+    let read = dev0
+        .control_in(0x80, 6, 0x0100, 0, &mut head)
+        .await
+        .unwrap_or(0);
+    if read < 8 {
+        return false;
+    }
+    let mps = head[7];
+    // Second reset (USB 2.0 §9.2.6 / Linux hub_port_init):
+    // some devices only accept SET_ADDRESS after it.
+    let speed = match reset_again {
+        ResetAgain::Root(port) => match controller.port_reset(port).await {
+            PortOutcome::Speed(speed) => Some(speed),
+            PortOutcome::Companion | PortOutcome::Gone => None,
+        },
+        ResetAgain::Hub { hub, port } => hub_port_reset(hub, port).await,
+    };
+    if speed != Some(at.speed) {
+        return false;
+    }
+    if mps != 0 {
+        controller.set_ep0_mps(0, u16::from(mps));
+    }
+    let taken = set_address(controller, &dev0, addr, set_address_ms(hub_quirks)).await;
+    narf_time::sleep_ms(10).await;
+    taken
 }
 
 /// How long a device has to take its address behind a hub with `quirks`
@@ -4314,6 +4352,16 @@ async fn hub_descriptor(usb: &crate::device::USBDevice) -> Option<HubDescriptor>
     HubDescriptor::decode(buf.get(..n)?)
 }
 
+/// `hub_power_on`, with the time until the power is good.
+async fn power_hub_ports(usb: &crate::device::USBDevice, hub: &HubDescriptor) {
+    for port in 1..=hub.num_ports {
+        // SET_FEATURE(PORT_POWER=8).
+        let _ = usb.control_out(0x23, 3, 8, u16::from(port), &[]).await;
+    }
+    // hub_power_on_good_delay.
+    narf_time::sleep_ms((u64::from(hub.poweron_time_2ms) * 2).max(100)).await;
+}
+
 /// Bind the drivers of a configured device: hub walk, or the class-driver
 /// registry and, for the HID interfaces, usbhid. An interface that is not
 /// authorized binds nothing (`usb_probe_interface`).
@@ -4339,22 +4387,13 @@ async fn bind_drivers(controller: &Arc<LegacyController>, bound: &mut Bound, cfg
         let Some(desc) = hub_descriptor(&bound.usb).await else {
             return;
         };
-        let ports = desc.num_ports;
-        bound.hub_ports = Some(ports);
+        bound.hub_ports = Some(desc.num_ports);
         controller.set_hub(slot, Some(desc));
-        for port in 1..=ports {
-            // SET_FEATURE(PORT_POWER=8).
-            let _ = bound
-                .usb
-                .control_out(0x23, 3, 8, u16::from(port), &[])
-                .await;
-        }
         if let Some(rec) = &bound.rec {
             let _ = rec.claim(iface, Owner::Driver("hub"));
             crate::usb_port::publish_hub_ports(rec, &desc);
         }
-        // hub_power_on_good_delay.
-        narf_time::sleep_ms((u64::from(desc.poweron_time_2ms) * 2).max(100)).await;
+        power_hub_ports(&bound.usb, &desc).await;
         return;
     }
     // Class-driver registry (rtl8xxxu, module drivers, ...). A driver there
@@ -4589,7 +4628,11 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
     let mut root_companion: Vec<u8> = Vec::new();
     let mut root_retry: BTreeMap<u8, u64> = BTreeMap::new();
     loop {
-        controller.begin_round().await;
+        if controller.begin_round().await == sleep::Round::Persist {
+            Box::pin(persist::run(&controller, &bound)).await;
+            controller.end_persist();
+            continue;
+        }
         // A controller may show the end of a cycle only after it took the
         // doorbell back.
         controller.ack_advance();
@@ -5095,7 +5138,7 @@ mod legacy_tests {
         Some((controller, window))
     }
 
-    fn rig_frames(c: &LegacyController, frames: u32) {
+    pub(super) fn rig_frames(c: &LegacyController, frames: u32) {
         let inner = c.inner.lock();
         let next = c.frame_number(&inner) + frames;
         match c.kind {
@@ -5111,7 +5154,7 @@ mod legacy_tests {
     }
 
     /// End the async-advance cycle that is running. `false` if none is.
-    fn rig_advance(c: &LegacyController) -> bool {
+    pub(super) fn rig_advance(c: &LegacyController) -> bool {
         let bit = crate::ehci::UsbCmd::INTERRUPT_ON_ASYNC_ADVANCE_DOORBELL;
         let command = c.regs.read32(c.op(crate::ehci::op_regs::USBCMD));
         c.regs

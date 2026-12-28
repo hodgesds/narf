@@ -482,14 +482,22 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     OHCI is in UsbSuspend or UsbResume without a list, and UHCI is stopped in
     Global Suspend (`uhci_kept`; as in Linux, one that slept without it never
     counts). The hook then signals the resume. Any other controller starts
-    anew with all ports off (`restart`), and the supervisor detaches its
-    devices and enumerates them again. EHCI comes after its companions, since
-    it takes all ports when it starts.
+    anew with all ports off (`restart`). EHCI comes after its companions, since
+    it takes all ports when it starts. It gives a companion's ports back by a
+    reset (`ehci_hand_over`).
+  - USB persist (`legacy_persist.rs`): once all buses are up, the hook has the
+    supervisor of each controller look at its devices, between two rounds and
+    while the controller is still held (`Round::Persist`, at most 30 s). What
+    happens to a device is decided as on xHCI (`reset_resume::decide`). One
+    that is reset gets its old address again, so that it keeps its entry in the
+    device table. All of its descriptors and its serial number have to be the
+    same. Then its configuration and endpoints are set, a hub powers its ports,
+    and the drivers go on: hubs, HID, the network adapters and modules that say
+    so. The port of any other device that lost its state goes off, and the
+    supervisor detaches the device and enumerates what is there.
   - For the snapshot of a hibernation EHCI and OHCI stop their lists and keep
     the bus awake, and UHCI goes into Global Suspend. The restored image
     starts all of them anew.
-  - LINUX-GAP: a controller other than xHCI has no USB persist: after a lost
-    state every device behind it is enumerated again.
 - Which CPU: supervisors, class pumps without completions of their own and
   module requests run on any CPU. The slot table lock is waited for when
   another CPU holds it; `NotReady` from it means a controller reset only.

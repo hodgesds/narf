@@ -24,6 +24,9 @@
 //!
 //! All of this runs in the resume of the bus, before the class drivers resume
 //! and while the supervisor is still held. So it must not wait for either.
+//!
+//! This file does it for an xHCI. `legacy::persist` does for EHCI, OHCI and
+//! UHCI, with the same decisions and the same drivers.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -47,10 +50,10 @@ use crate::{
 };
 
 /// `wait_for_connected`: how long a device may take to show up on its port.
-const CONNECT_MS: u64 = 2_000;
-const CONNECT_POLL_MS: u64 = 20;
+pub(crate) const CONNECT_MS: u64 = 2_000;
+pub(crate) const CONNECT_POLL_MS: u64 = 20;
 /// `PORT_INIT_TRIES`.
-const PORT_INIT_TRIES: usize = 4;
+pub(crate) const PORT_INIT_TRIES: usize = 4;
 /// The driver of the interfaces that [`hid`] binds.
 const USBHID: &str = "usbhid";
 
@@ -105,7 +108,7 @@ pub(crate) fn claimed_after_reset(xhci: &Xhci, epoch: u64) -> Option<u128> {
 
 /// What a port says about its device after the sleep.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum Port {
+pub(crate) enum Port {
     /// It is on, and the device kept its state.
     On,
     /// It lost its power, or the device is not there or does not answer.
@@ -116,7 +119,7 @@ enum Port {
 
 /// What happens to a device.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum Step {
+pub(crate) enum Step {
     /// It kept its state and goes on.
     Stay,
     /// It is reset and goes on (`udev->reset_resume`).
@@ -127,18 +130,18 @@ enum Step {
 
 /// What decides about a device, apart from its port.
 #[derive(Copy, Clone, Debug)]
-struct Policy {
+pub(crate) struct Policy {
     /// Its drivers can go on after a reset.
-    in_place: bool,
+    pub(crate) in_place: bool,
     /// `udev->persist_enabled`.
-    persist: bool,
+    pub(crate) persist: bool,
     /// Its `USB_QUIRK_*` flags.
-    quirks: u32,
+    pub(crate) quirks: u32,
 }
 
 /// `check_port_resume_type` and the start of `finish_port_resume`. `above` is
 /// the step of the hub that the device is on.
-fn decide(port: Port, above: Step, policy: Policy) -> Step {
+pub(crate) fn decide(port: Port, above: Step, policy: Policy) -> Step {
     if above == Step::Detach {
         return Step::Detach;
     }
@@ -165,15 +168,22 @@ fn may_change_speed(before: PortSpeed, now: PortSpeed) -> bool {
 /// What a driver does after a reset of its device. False if it cannot go on.
 type Resumed<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
 
+/// A driver's part of the reset, with the device's configuration set again.
+/// What the driver's own resume from a system sleep does comes after it.
+enum Resume {
+    /// A driver for xHCI only.
+    Xhci(for<'a> fn(&'a Xhci, &'a UsbDev, &'a [u8]) -> Resumed<'a>),
+    /// One that works on every host controller.
+    Any(for<'a> fn(&'a UsbDev, &'a [u8]) -> Resumed<'a>),
+}
+
 /// A driver with a `reset_resume`.
 struct Driver {
     /// Its names on the interfaces that it holds.
     names: &'static [&'static str],
     /// Whether it drives `(controller, slot)`.
     drives: fn(u8, u8) -> bool,
-    /// Its part of the reset, with the device's configuration set again. What
-    /// the driver's own resume from a system sleep does comes after it.
-    resume: for<'a> fn(&'a Xhci, &'a UsbDev, &'a [u8]) -> Resumed<'a>,
+    resume: Resume,
 }
 
 /// The drivers of whole devices. One device may have several of them, such as a
@@ -182,74 +192,82 @@ static DRIVERS: &[Driver] = &[
     Driver {
         names: &["usb-storage"],
         drives: msc::is_bound,
-        resume: |xhci, dev, config| {
+        resume: Resume::Xhci(|xhci, dev, config| {
             Box::pin(async move { msc::reset_resume(xhci, dev.slot, config).await.is_ok() })
-        },
+        }),
     },
     Driver {
         names: &["cdc_acm"],
         drives: cdc_acm::is_bound,
-        resume: |xhci, dev, config| {
+        resume: Resume::Xhci(|xhci, dev, config| {
             Box::pin(async move { cdc_acm::reset_resume(xhci, dev.slot, config).await.is_ok() })
-        },
+        }),
     },
     Driver {
         names: &["usbserial_generic"],
         drives: serial::port::reset_resumes,
-        resume: |xhci, dev, config| {
+        resume: Resume::Xhci(|xhci, dev, config| {
             Box::pin(async move {
                 serial::port::reset_resume(xhci, dev.slot, config)
                     .await
                     .is_ok()
             })
-        },
+        }),
     },
     Driver {
         names: &["uvcvideo"],
         drives: uvc::is_bound,
-        resume: |xhci, dev, _| {
+        resume: Resume::Xhci(|xhci, dev, _| {
             Box::pin(async move {
                 uvc::reset_resume_with(xhci, dev.slot).await;
                 true
             })
-        },
+        }),
     },
     Driver {
         names: &["snd-usb-audio"],
         drives: uac::is_bound,
-        resume: |xhci, dev, config| {
+        resume: Resume::Xhci(|xhci, dev, config| {
             Box::pin(async move {
                 let ids = (dev.vendor(), dev.product_id());
                 uac::reset_resume(xhci, dev.slot, ids, config).await.is_ok()
             })
-        },
+        }),
     },
     Driver {
         names: &[USBHID],
         drives: hid::touchpad::is_bound,
-        resume: |xhci, dev, config| Box::pin(hid::touchpad::reset_resume(xhci, dev, config)),
+        resume: Resume::Xhci(|xhci, dev, config| {
+            Box::pin(hid::touchpad::reset_resume(xhci, dev, config))
+        }),
     },
     Driver {
         names: &[USBHID],
         drives: hid::rmi_elan::is_bound,
-        resume: |xhci, dev, config| Box::pin(hid::rmi_elan::reset_resume(xhci, dev, config)),
+        resume: Resume::Xhci(|xhci, dev, config| {
+            Box::pin(hid::rmi_elan::reset_resume(xhci, dev, config))
+        }),
     },
     Driver {
         names: &[USBHID],
         drives: hid::wacom::is_bound,
-        resume: |xhci, dev, config| Box::pin(hid::wacom::reset_resume(xhci, dev, config)),
+        resume: Resume::Xhci(|xhci, dev, config| {
+            Box::pin(hid::wacom::reset_resume(xhci, dev, config))
+        }),
     },
     // The network adapters. A class of the USB forum has another name here than
     // the vendors' chips, r8152, ax88179 and lan95xx.
     Driver {
         names: &["cdc_ether", CLASS_DRIVER],
         drives: usbnet::is_bound,
-        resume: |_, dev, config| Box::pin(usbnet::reset_resume(dev.controller, dev.slot, config)),
+        resume: Resume::Any(|dev, config| {
+            Box::pin(usbnet::reset_resume(dev.controller, dev.slot, config))
+        }),
     },
     Driver {
         names: &[CLASS_DRIVER],
         drives: asix::is_bound,
-        resume: |_, dev, _| Box::pin(asix::reset_resume(dev.controller, dev.slot)),
+        resume: Resume::Any(|dev, _| Box::pin(asix::reset_resume(dev.controller, dev.slot))),
     },
 ];
 
@@ -268,7 +286,12 @@ fn drivers_of(dev: &UsbDev) -> impl Iterator<Item = &'static Driver> {
 /// driver can as well: it keeps its `authorized`. usbfs is no driver here, its
 /// claims end with the reset, as in Linux.
 fn goes_on(dev: &UsbDev) -> bool {
-    if is_hub(dev) || module_datapath::reset_resumes(module_token(dev)) {
+    is_hub(dev) || drivers_go_on(dev) && !hid::has_boot_driver(dev.controller, dev.slot)
+}
+
+/// [`goes_on`] for a device that is no hub.
+pub(crate) fn drivers_go_on(dev: &UsbDev) -> bool {
+    if module_datapath::reset_resumes(module_token(dev)) {
         return true;
     }
     let goes_on = |(iface, owner): (u8, Owner)| match owner {
@@ -278,7 +301,7 @@ fn goes_on(dev: &UsbDev) -> bool {
                 || drivers_of(dev).any(|driver| driver.names.contains(&name))
         }
     };
-    dev.claims().into_iter().all(goes_on) && !hid::has_boot_driver(dev.controller, dev.slot)
+    dev.claims().into_iter().all(goes_on)
 }
 
 fn module_token(dev: &UsbDev) -> u64 {
@@ -455,7 +478,7 @@ async fn plan(xhci: &Xhci, devs: Vec<Arc<UsbDev>>, kept: bool) -> Vec<(Arc<UsbDe
 /// `unbind_marked_interfaces`: the programs that use `dev` through usbfs lose
 /// its interfaces. Gives their numbers. The drivers of a device that is reset
 /// can go on.
-async fn let_go(dev: &UsbDev) -> Vec<u8> {
+pub(crate) async fn let_go(dev: &UsbDev) -> Vec<u8> {
     let mut ifaces = Vec::new();
     for (iface, owner) in dev.claims() {
         if matches!(owner, Owner::File(_)) {
@@ -545,13 +568,24 @@ async fn configure(xhci: &Xhci, dev: &UsbDev) -> bool {
     if is_hub(dev) {
         return restart_hub(xhci, dev, config).await;
     }
+    resume_drivers(Some(xhci), dev, config).await
+}
+
+/// The drivers' part of the reset of `dev`, which is on `xhci` or on another
+/// kind of controller. False if one cannot go on.
+pub(crate) async fn resume_drivers(xhci: Option<&Xhci>, dev: &UsbDev, config: &[u8]) -> bool {
     let token = module_token(dev);
     if module_datapath::reset_resumes(token) && module_datapath::reset_resume(token).await.is_err()
     {
         return false;
     }
     for driver in drivers_of(dev) {
-        if !(driver.resume)(xhci, dev, config).await {
+        let resumed = match (&driver.resume, xhci) {
+            (Resume::Any(resume), _) => resume(dev, config).await,
+            (Resume::Xhci(resume), Some(xhci)) => resume(xhci, dev, config).await,
+            (Resume::Xhci(_), None) => false,
+        };
+        if !resumed {
             return false;
         }
     }
