@@ -59,45 +59,35 @@ pub mod narf_scheduler {
 
     /// `device_lock`: the lock for control paths that wait for the hardware.
     pub mod device_lock {
-        use super::super::narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
         use super::super::narf_time::Deadline;
-
-        /// `SleepingLock`. Whoever waits does it in `narf_udelay`, where the
-        /// kernel pumps its sleep hooks.
-        pub struct SleepingLock<T>(IrqSafeSpinLock<T>);
+        use narf_module_rt::sync as rt;
 
         /// [`SleepingLock`]'s guard.
-        pub type SleepingGuard<'a, T> = IrqSafeSpinLockGuard<'a, T>;
+        pub type SleepingGuard<'a, T> = rt::SleepingGuard<'a, T>;
+
+        /// `SleepingLock`, with the deadline the module runtime has no clock
+        /// type for.
+        #[derive(Debug)]
+        pub struct SleepingLock<T>(rt::SleepingLock<T>);
 
         impl<T> SleepingLock<T> {
             pub const fn new(data: T) -> Self {
-                Self(IrqSafeSpinLock::new(data))
+                Self(rt::SleepingLock::new(data))
             }
 
             pub fn lock(&self) -> SleepingGuard<'_, T> {
-                loop {
-                    if let Some(guard) = self.lock_until(Deadline::after_ms(1_000)) {
-                        return guard;
-                    }
-                }
+                self.0.lock()
             }
 
             pub fn lock_until(&self, deadline: Deadline) -> Option<SleepingGuard<'_, T>> {
-                let mut taken = None;
-                super::responsive_spin_until(
-                    || {
-                        taken = self.0.try_lock();
-                        taken.is_some()
-                    },
-                    deadline,
-                );
-                taken
-            }
-        }
-
-        impl<T> core::fmt::Debug for SleepingLock<T> {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.debug_struct("SleepingLock").finish_non_exhaustive()
+                loop {
+                    let late = deadline.expired();
+                    let guard = self.0.try_lock();
+                    if guard.is_some() || late {
+                        return guard;
+                    }
+                    rt::wait_for_holder();
+                }
             }
         }
     }

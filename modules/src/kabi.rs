@@ -81,6 +81,11 @@ pub const AMBIENT_EXPORTS: &[&str] = &[
     "narf_kfree",
     "narf_monotonic_ns",
     "narf_udelay",
+    "narf_preempt_disable",
+    "narf_preempt_enable",
+    "narf_sleep_lock_begin",
+    "narf_sleep_lock_end",
+    "narf_sleep_lock_wait",
     "narf_module_param",
     "narf_cpu_count",
     "narf_current_cpu",
@@ -1951,6 +1956,56 @@ kernel_abi! {
         let deadline = narf_time::Deadline::after_ns(ns);
         narf_scheduler::responsive_spin_until(|| deadline.expired(), narf_time::Deadline::after_ns(ns + 1_000));
         0
+    }
+
+    /// Keep the CPU for the calling upcall: no other task runs on it until
+    /// [`narf_preempt_enable`] (Linux `preempt_disable`). For the holder of a
+    /// lock that others spin for, from before it takes the lock until after it
+    /// has released it. Calls nest. The upcall must not wait for another task
+    /// meanwhile. What is left when the upcall returns is undone.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract.
+    fn narf_preempt_disable() {
+        narf_scheduler::callback_state::pin();
+    }
+
+    /// Undo one [`narf_preempt_disable`] of the calling upcall; nothing without
+    /// one.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract.
+    fn narf_preempt_enable() {
+        let _ = narf_scheduler::callback_state::unpin();
+    }
+
+    /// The calling upcall takes a lock that it may sleep with, and that others
+    /// wait for with [`narf_sleep_lock_wait`] (Linux `mutex_lock`): no task is
+    /// polled on top of its waits, and a waiter of the same CPU lets it go on.
+    /// From before the attempt until [`narf_sleep_lock_end`]. Calls nest. What
+    /// is left when the upcall returns is undone.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract.
+    fn narf_sleep_lock_begin() {
+        narf_scheduler::callback_state::hold();
+    }
+
+    /// The lock of one [`narf_sleep_lock_begin`] is released, or was not free.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract.
+    fn narf_sleep_lock_end() {
+        let _ = narf_scheduler::callback_state::unhold();
+    }
+
+    /// One step of a wait for a lock whose holder may sleep: other tasks of
+    /// this CPU run, the holder perhaps among them.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract.
+    fn narf_sleep_lock_wait() {
+        narf_scheduler::device_lock::wait_for_holder();
     }
 
     /// Fill `len` bytes (at most 4096 per call) with output of the kernel's

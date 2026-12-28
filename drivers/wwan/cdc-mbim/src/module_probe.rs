@@ -82,6 +82,9 @@ const ST_FAILED: u32 = 0xff;
 const CONNECT_POLLS: u32 = 16;
 
 unsafe extern "C" {
+    fn narf_monotonic_ns() -> u64;
+    fn narf_preempt_disable();
+    fn narf_preempt_enable();
     fn narf_printk(ptr: *const u8, len: usize) -> i32;
     fn narf_kmalloc(size: usize, align: usize) -> *mut u8;
     fn narf_kfree(ptr: *mut u8, size: usize, align: usize);
@@ -174,6 +177,28 @@ struct Device {
     drops: AtomicU64,
 }
 
+/// Take a lock word. Its holder is not preempted: a task that the timer put in
+/// its place on the same CPU would wait for a holder that cannot go on.
+fn lock_word(word: &AtomicBool) {
+    // SAFETY: undone by `unlock_word`.
+    unsafe { narf_preempt_disable() };
+    while word
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        // SAFETY: reads a clock. The kernel answers the holder's TLB flush there
+        // for a waiter with interrupts masked.
+        unsafe { narf_monotonic_ns() };
+        core::hint::spin_loop();
+    }
+}
+
+fn unlock_word(word: &AtomicBool) {
+    word.store(false, Ordering::Release);
+    // SAFETY: pairs with `lock_word`.
+    unsafe { narf_preempt_enable() };
+}
+
 impl Device {
     const fn new() -> Self {
         Self {
@@ -208,16 +233,10 @@ impl Device {
         }
     }
     fn lock(&self) {
-        while self
-            .busy
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
+        lock_word(&self.busy);
     }
     fn unlock(&self) {
-        self.busy.store(false, Ordering::Release);
+        unlock_word(&self.busy);
     }
 }
 
@@ -694,18 +713,17 @@ fn publish(dev: &Device, slot: usize, cfg: Option<codec::Ipv4Config>) {
     let mut mac = MAC;
     mac[5] = slot as u8;
     let mut ifindex = 0u32;
+    // Registration waits for other tasks that configure interfaces, which no
+    // holder of a spin lock may do. The device is not running yet, so nothing
+    // but its removal, which changes the generation, happens meanwhile.
+    let generation = dev.generation.load(Ordering::Acquire);
+    dev.unlock();
     // SAFETY: mac readable; ifindex writable; tx_c stays mapped
     // until unload withdraws the netif.
     let rc = unsafe {
         narf_usb_netif_register_with_context(token, mac.as_ptr(), tx_c as usize, &mut ifindex)
     };
-    if rc != 0 {
-        fail(dev, ST_RUNNING);
-        log(b"cdc_mbim: netif registration failed\n");
-        return;
-    }
-    dev.ifindex.store(ifindex, Ordering::Release);
-    if let Some(cfg) = cfg {
+    if let (0, Some(cfg)) = (rc, cfg) {
         let gateway = cfg.gateway.unwrap_or([0, 0, 0, 0]);
         // SAFETY: address/gateway readable 4-byte arrays.
         unsafe {
@@ -718,6 +736,16 @@ fn publish(dev: &Device, slot: usize, cfg: Option<codec::Ipv4Config>) {
             );
         }
     }
+    dev.lock();
+    if dev.generation.load(Ordering::Acquire) != generation {
+        return;
+    }
+    if rc != 0 {
+        fail(dev, ST_RUNNING);
+        log(b"cdc_mbim: netif registration failed\n");
+        return;
+    }
+    dev.ifindex.store(ifindex, Ordering::Release);
     dev.stage.store(ST_RUNNING, Ordering::Release);
     log_num(
         b"cdc_mbim: module driver bound ifindex ",

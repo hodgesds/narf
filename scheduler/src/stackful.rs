@@ -716,32 +716,55 @@ fn preempt_enabled() -> bool {
     preempt_count() == 0
 }
 
-/// The [`NestedBlock`](crate::sleep_pumps::NestedBlock) count of the task that
-/// has the stack this runs on, or `None` on the executor's own. The count goes
-/// where the task goes: every switch, a direct transfer included, changes the
-/// current task of the CPU, and with it which count its waits look at.
+/// A part of the task that has the stack this runs on, or `None` on the
+/// executor's own. It goes where the task goes: every switch, a direct transfer
+/// included, changes the current task of the CPU.
 ///
 /// Call it with interrupts masked, or the caller may leave the CPU whose
-/// current task is read. The count stays valid for as long as the task's stack
+/// current task is read. The part stays valid for as long as the task's stack
 /// has a frame on it.
-pub(crate) fn current_nested_blocks() -> Option<core::ptr::NonNull<AtomicU32>> {
+fn current_part<T>(part: impl FnOnce(&KernelTask) -> &T) -> Option<core::ptr::NonNull<T>> {
     let task = CURRENT_STACKFUL_TASK.inner[this_cpu()].load(Ordering::Acquire);
     if task.is_null() {
         return None;
     }
     // SAFETY: CURRENT names the running task, and its in-flight poll keeps it
     // alive.
-    Some(core::ptr::NonNull::from(unsafe { &(*task).nested_blocks }))
+    Some(core::ptr::NonNull::from(part(unsafe { &*task })))
 }
 
-/// Whether the task of `cell` has a stack of its own, is not running, and holds
-/// a lock with a [`NestedBlock`](crate::sleep_pumps::NestedBlock): what it took
-/// on that stack others may wait for. The caller owns the task's slot.
+/// [`current_part`]: how many live
+/// [`NestedBlock`](crate::sleep_pumps::NestedBlock)s it has.
+pub(crate) fn current_nested_blocks() -> Option<core::ptr::NonNull<AtomicU32>> {
+    current_part(|task| &task.nested_blocks)
+}
+
+/// [`current_part`]: how many live
+/// [`HolderMark`](crate::device_lock::HolderMark)s it has.
+pub(crate) fn current_lock_holds() -> Option<core::ptr::NonNull<AtomicU32>> {
+    current_part(|task| &task.lock_holds)
+}
+
+/// [`current_part`]: what is kept for a module's callback.
+pub(crate) fn current_callback_state(
+) -> Option<core::ptr::NonNull<crate::callback_state::CallbackState>> {
+    current_part(|task| &task.callback)
+}
+
+/// Whether the task of `cell` has a stack of its own, is not running, and has a
+/// lock there that others may wait for: one that it took with a
+/// [`NestedBlock`](crate::sleep_pumps::NestedBlock) or a
+/// [`HolderMark`](crate::device_lock::HolderMark). The caller owns the task's
+/// slot.
 pub(crate) fn off_cpu_lock_holder(cell: &crate::WakeCell) -> bool {
     let task = cell.stackful.load(Ordering::Acquire);
+    if task.is_null() {
+        return false;
+    }
     // SAFETY: the caller's slot owns the task, and the cell's pointer to it is
     // cleared before that lets it go.
-    !task.is_null() && unsafe { &*task }.nested_blocks.load(Ordering::Acquire) != 0
+    let task = unsafe { &*task };
+    task.nested_blocks.load(Ordering::Acquire) != 0 || task.lock_holds.load(Ordering::Acquire) != 0
 }
 
 /// Whether the timer may switch the caller out in the kernel: a task with a
@@ -3346,6 +3369,10 @@ pub struct KernelTask {
     /// stack. Here and not on the CPU: a holder that sleeps can go on elsewhere,
     /// and its waits there are the ones that must poll no task.
     nested_blocks: AtomicU32,
+    /// Live [`HolderMark`](crate::device_lock::HolderMark)s of this stack.
+    lock_holds: AtomicU32,
+    /// What is kept for a module's callback that runs on this stack.
+    callback: crate::callback_state::CallbackState,
     /// The future being driven. Pinned in a Box so its address is
     /// stable across poll calls.
     future: crate::tcb::ArenaFuture,
@@ -3685,6 +3712,8 @@ impl KernelTask {
             slice_irq_start: AtomicU64::new(0),
             last_cpu: AtomicU32::new(u32::MAX),
             nested_blocks: AtomicU32::new(0),
+            lock_holds: AtomicU32::new(0),
+            callback: crate::callback_state::CallbackState::new(),
             future: crate::tcb::ArenaFuture::new(future),
             stack,
             // Default: free the stack to the buddy on drop. Set true only on

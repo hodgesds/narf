@@ -95,6 +95,7 @@ pub mod bootstrap_slot_plan;
 pub mod budget;
 #[cfg(target_arch = "x86_64")]
 pub mod cache_allocation;
+pub mod callback_state;
 #[cfg(feature = "cgroup")]
 pub mod cgroup;
 mod core_sched;
@@ -10926,6 +10927,7 @@ fn poll_round(round: Round) -> (usize, usize) {
         0
     };
     let _executor = ExecutorScope::enter(cpu);
+    let _kernel = callback_state::KernelMeanwhile::new();
 
     // An executor round is this CPU's softirq context: expire its due
     // hrtimers (soft ones, and hard ones whose interrupt has not been taken —
@@ -14407,6 +14409,20 @@ pub mod sleep_pumps {
         /// `KernelTask::nested_blocks` of the task that took it, or its CPU's
         /// entry of [`NESTED_BLOCKS`].
         count: NonNull<AtomicU32>,
+    }
+
+    impl NestedBlock {
+        /// A block of the caller's stack that was forgotten, to end it now.
+        ///
+        /// # Safety
+        /// One block that the caller's stack took was forgotten, and is not
+        /// ended in any other way.
+        pub(crate) unsafe fn taken_here() -> Self {
+            narf_lib::sync::without_interrupts(|| Self {
+                count: crate::stackful::current_nested_blocks()
+                    .unwrap_or_else(|| NonNull::from(&NESTED_BLOCKS[this_cpu()])),
+            })
+        }
     }
 
     impl Drop for NestedBlock {

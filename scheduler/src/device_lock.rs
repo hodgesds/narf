@@ -82,6 +82,56 @@ pub fn give_way() -> bool {
     may_run_others() && crate::cooperative_yield()
 }
 
+/// One step of a wait for a lock whose holder may sleep. The holder may be on
+/// another CPU, or a task of this one that cannot go on before the caller lets
+/// it. For a lock that is not a [`SleepingLock`]; its holder needs a
+/// [`HolderMark`] or a [`NestedBlock`] to be found.
+pub fn wait_for_holder() {
+    if !give_way() && !crate::poll_lock_holders() {
+        // A handler that waits runs nothing else.
+        if !narf_lib::context::in_irq() {
+            crate::bridge_pump();
+        }
+        narf_lib::sync::service_masked_spin();
+        core::hint::spin_loop();
+    }
+}
+
+/// The caller has a lock that others wait for with [`wait_for_holder`], and may
+/// sleep with it. Unlike a [`NestedBlock`] it lets tasks be polled on top of the
+/// holder's waits, for a holder that waits for work of theirs.
+#[must_use = "a waiter cannot let the holder go on once this is dropped"]
+#[derive(Debug)]
+pub struct HolderMark {
+    /// `KernelTask::lock_holds`, or `None` for the executor's stack, which is
+    /// never switched out.
+    count: Option<core::ptr::NonNull<AtomicU32>>,
+}
+
+impl HolderMark {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        narf_lib::sync::without_interrupts(|| {
+            let count = crate::stackful::current_lock_holds();
+            if let Some(count) = count {
+                // SAFETY: the count of the task that runs here.
+                unsafe { count.as_ref() }.fetch_add(1, Ordering::AcqRel);
+            }
+            Self { count }
+        })
+    }
+}
+
+impl Drop for HolderMark {
+    fn drop(&mut self) {
+        if let Some(count) = self.count {
+            // SAFETY: freed with its task, and the mark, which is not `Send`, is
+            // dropped by that task.
+            unsafe { count.as_ref() }.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// One step of a wait for a lock whose holder is on another CPU, or is a task
 /// that this one may give way to.
 pub(crate) fn wait_step(spins: &mut u32) {
@@ -287,7 +337,7 @@ impl<T: ?Sized> SleepingLock<T> {
             if let Poll::Ready(data) = turn.as_mut().poll(&mut ctx) {
                 return Self::guard(data);
             }
-            Self::wait_step();
+            wait_for_holder();
         }
     }
 
@@ -305,17 +355,7 @@ impl<T: ?Sized> SleepingLock<T> {
             if guard.is_some() || late {
                 return guard;
             }
-            Self::wait_step();
-        }
-    }
-
-    /// The holder may be on another CPU, or a task of this one that cannot go on
-    /// before this caller lets it.
-    fn wait_step() {
-        if !give_way() && !crate::poll_lock_holders() {
-            crate::bridge_pump();
-            narf_lib::sync::service_masked_spin();
-            core::hint::spin_loop();
+            wait_for_holder();
         }
     }
 }

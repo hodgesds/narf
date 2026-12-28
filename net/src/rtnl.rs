@@ -17,9 +17,10 @@
 //!   `IrqSafeSpinLock` held, nor from an interrupt handler (Linux forbids
 //!   both: `might_sleep()` in `mutex_lock`).
 //! * A waiter spins briefly, then yields its stackful task to the executor
-//!   (`cooperative_yield`), so a holder descheduled on the same CPU runs and
-//!   releases it — the waiter "sleeps" as a mutex waiter does. Where there
-//!   is no task to yield (boot, the test harness), it runs the sleep pumps
+//!   (`device_lock::wait_for_holder`), so a holder descheduled on the same CPU
+//!   runs and releases it — the waiter "sleeps" as a mutex waiter does. A plain
+//!   task has no stack to leave and polls such a holder itself. Where there
+//!   is neither (boot, the test harness), it runs the sleep pumps
 //!   and services masked-spin work instead.
 //! * The holder takes `sleep_pumps::block_nested()` for as long as it holds
 //!   the lock (AGENTS.md "Sync → async bridge"): a sync wait inside a driver
@@ -126,17 +127,11 @@ pub fn rtnl_lock() -> RtnlGuard {
     }
 }
 
-/// One step of a wait for another task. Yield, so that one homed on this CPU
-/// runs (`mutex_lock`'s sleep); with nothing to yield, keep the pumps and
-/// masked-spin work going.
+/// One step of a wait for another task: one homed on this CPU runs
+/// (`mutex_lock`'s sleep), or, with nothing to yield, the pumps and masked-spin
+/// work go on.
 fn relax() {
-    if !narf_scheduler::cooperative_yield() {
-        if !narf_lib::context::in_irq() {
-            narf_scheduler::sleep_pumps::run();
-        }
-        narf_lib::sync::service_masked_spin();
-        core::hint::spin_loop();
-    }
+    narf_scheduler::device_lock::wait_for_holder();
 }
 
 /// Repeat `step` until it has a result, for at most about `ms` milliseconds.

@@ -72,6 +72,9 @@ static LIFECYCLE_CLAIM: IrqSafeSpinLock<LifecycleClaimState> =
 /// this CPU (boot/autoload contexts, where the CPU is the only
 /// identity there is). The low bit separates the namespaces.
 fn lifecycle_owner_key() -> u64 {
+    // The timer could move the caller during the lookup, and it would claim as
+    // the task that runs on the CPU it left.
+    let _stay = narf_scheduler::preempt_disable();
     let task = narf_scheduler::current_task_id().0;
     if task != 0 && task < (1u64 << 62) {
         (task << 1) | 1
@@ -85,30 +88,28 @@ fn lifecycle_owner_key() -> u64 {
 #[derive(Debug)]
 pub struct LifecycleClaim {
     owner: u64,
+    /// A load reads files and runs the module's init, which sleep.
+    _mark: narf_scheduler::device_lock::HolderMark,
 }
 
 /// Claim the module lifecycle, waiting for any in-flight load or
 /// unload to finish whole. See the claim notes above.
 pub fn claim_lifecycle() -> LifecycleClaim {
     let owner = lifecycle_owner_key();
-    let mut spins: u32 = 0;
     loop {
         {
             let mut state = LIFECYCLE_CLAIM.lock();
             if state.owner == 0 || state.owner == owner {
                 state.owner = owner;
                 state.depth += 1;
-                return LifecycleClaim { owner };
+                return LifecycleClaim {
+                    owner,
+                    _mark: narf_scheduler::device_lock::HolderMark::new(),
+                };
             }
         }
-        spins = spins.wrapping_add(1);
-        core::hint::spin_loop();
-        if spins & 0x3FF == 0 {
-            // Answer shootdowns/membarriers while masked, and let
-            // the executor advance a holder sleeping inside init.
-            narf_lib::sync::service_masked_work();
-            narf_scheduler::sleep_pumps::run();
-        }
+        // A holder that sleeps inside init may be a task of this CPU.
+        narf_scheduler::device_lock::wait_for_holder();
     }
 }
 
