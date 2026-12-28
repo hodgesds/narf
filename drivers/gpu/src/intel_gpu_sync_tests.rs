@@ -10,6 +10,7 @@ use core::{
     pin::Pin,
     task::{Context as TaskContext, Poll, Waker},
 };
+use narf_lib::sync::SharedRegistryLock;
 
 fn poll_sync<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
     future.poll(&mut TaskContext::from_waker(Waker::noop()))

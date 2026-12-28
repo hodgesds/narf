@@ -60,7 +60,11 @@ fn frame(mode: &ModeState, modifier: u64) -> Option<Result<u32, ()>> {
         width: 256,
         height: 96,
         pixel_format: DRM_FORMAT_XRGB8888,
-        handles: if compressed { [h, h, h, 0] } else { [h, 0, 0, 0] },
+        handles: if compressed {
+            [h, h, h, 0]
+        } else {
+            [h, 0, 0, 0]
+        },
         pitches: if compressed {
             [1024, 128, 0, 0]
         } else {
@@ -103,7 +107,7 @@ fn smoke_intel_ccs_primary_commits_through_the_presenter() -> TestResult {
     }
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(SharedRegistryLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     request(&cpu, ccs, 0, 0, NONBLOCK, None);
     let first = submit(&queue, &cpu, &events);
     let p = MockPlatform::new();
@@ -172,7 +176,7 @@ fn smoke_intel_ccs_panned_primary_takes_linux_offsets() -> TestResult {
     };
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(SharedRegistryLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     request(&cpu, ccs, 160, 0, NONBLOCK, None);
     let first = submit(&queue, &cpu, &events);
     let p = MockPlatform::new();

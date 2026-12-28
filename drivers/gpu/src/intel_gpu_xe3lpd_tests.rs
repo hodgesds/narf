@@ -1850,7 +1850,7 @@ fn smoke_xe3lpd_gt_scanout_create_flag_follows_display_profile() -> TestResult {
         let handle = xe_gem_create(&info, &gem, 2, 2).unwrap();
         let object = gem.object(handle).unwrap();
         assert!(object.scanout() && object.is_wc());
-        let weak = Arc::downgrade(&object);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
         let pages: Vec<_> = object.pages().collect();
         assert_eq!(pages.len(), 2);
 

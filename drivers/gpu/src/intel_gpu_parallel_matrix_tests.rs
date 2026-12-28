@@ -384,7 +384,9 @@ fn smoke_parallel_matrix_untrusted_receipts_final_proof_and_close_require_reset(
         let vm = create_vm(&file, &info, &user);
         let queue = create_matrix(&file, &info, &user, vm, 2, &[0, 1]);
         let handles = buffers(&file, &info, &user, vm);
-        let weak = handles.map(|handle| Arc::downgrade(&file.gem.object(handle).unwrap()));
+        let weak = handles.map(|handle| {
+            narf_lib::tcb_arena::TcbArc::downgrade(&file.gem.object(handle).unwrap())
+        });
         exec_width(&user, queue, &[0x1234_0000_0000; 2], &[], false);
         let (context, fence) = accept(&file, &info, &user, &mailbox, &mut gt, 500);
         let mut registered = BTreeMap::new();

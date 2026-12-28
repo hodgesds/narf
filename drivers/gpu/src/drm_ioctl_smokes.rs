@@ -97,7 +97,7 @@ fn make_test_card() -> Card {
         connector_type_id: 1,
         status: ConnectorStatus::Connected,
         encoder_id: Some(21),
-        modes: narf_lib::tcb_arena::TcbVec::new(),
+        modes: alloc::vec::Vec::new(),
     });
     card
 }
@@ -4184,7 +4184,7 @@ fn smoke_drm_ioctl_vblank_waits_and_sequences() -> TestResult {
         return TestResult::Fail("no mode state");
     };
     let caps = crate::drm_ioctl_bridge::DrmClientCaps::new();
-    let events = narf_lib::sync::SharedRegistryLock::new(crate::drm::card::DrmEventQueue::new());
+    let events = narf_lib::sync::IrqSafeSpinLock::new(crate::drm::card::DrmEventQueue::new());
     let call = |nr: u32, buf: &mut [u8; 24], render: bool| {
         crate::drm_ioctl_bridge::dispatch_card_for_file(
             idx,
@@ -5176,7 +5176,7 @@ fn smoke_drm_navi48_dumb_buffers_scan_out_of_vram() -> TestResult {
         || handle == a.handle
         || !gem
             .object(handle)
-            .is_some_and(|o| alloc::sync::Arc::ptr_eq(&o, &object_a))
+            .is_some_and(|o| narf_lib::tcb_arena::TcbArc::ptr_eq(&o, &object_a))
         || u32::from_le_bytes(arg[4..8].try_into().unwrap()) != 200
         || u32::from_le_bytes(arg[36..40].try_into().unwrap()) != 1024
     {

@@ -271,7 +271,7 @@ fn smoke_intel_xhci_sw_sysfs() -> TestResult {
             .filter(|e| {
                 e.action == UeventAction::Add && e.devpath.starts_with("/devices/pci0000:fe/")
             })
-            .map(|e| e.devpath)
+            .map(|e| String::from(e.devpath))
             .collect();
         if added
             != [
