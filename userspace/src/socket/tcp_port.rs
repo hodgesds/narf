@@ -287,6 +287,14 @@ impl SocketFile {
         held.is_some_and(|held| !held.accepted)
     }
 
+    /// SOCK_BINDPORT_LOCK: whether this socket named its port. What was accepted has
+    /// not (`sk_clone_lock`).
+    pub(super) fn tcp_named_port(&self) -> bool {
+        let binds = BINDS.lock();
+        let held = binds.iter().find(|held| held.is_of(self));
+        held.is_some_and(|held| held.named && !held.accepted)
+    }
+
     /// Give this end of a connection within the host the port of `listener`,
     /// at whose address `addr` it was made.
     pub(super) fn tcp_inherit_port(
@@ -401,7 +409,7 @@ impl SocketFile {
         PortSharing {
             reuseaddr: options.reuseaddr,
             reuseport: options.reuseport,
-            uid: self.sk_uid,
+            uid: self.sk_uid(),
         }
     }
 

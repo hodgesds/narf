@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Linux `NETLINK_SOCK_DIAG` responder for IPv4 and IPv6 TCP/UDP sockets.
+//! Linux `NETLINK_SOCK_DIAG` responder for IPv4 and IPv6 TCP/UDP sockets
+//! (`net/ipv4/inet_diag.c`).
 //!
 //! `ss` sends `SOCK_DIAG_BY_FAMILY` / `inet_diag_req_v2` dump requests.
 //! Replies are standard `inet_diag_msg` records sourced from the same TCP
@@ -16,6 +17,8 @@ use alloc::vec::Vec;
 use crate::netlink_dump::{Answer, Callback, Dump, NoSocket, Reader, Skb, Walk};
 use crate::tcp::core::TcbPlace;
 use crate::udp_sock::SocketPlace;
+
+mod filter;
 
 const NLMSG_HDRLEN: usize = 16;
 const NLMSG_ERROR: u16 = 2;
@@ -41,14 +44,20 @@ pub const IPPROTO_UDP: u8 = 17;
 const EINVAL: i32 = 22;
 const ENOENT: i32 = 2;
 const EOPNOTSUPP: i32 = 95;
-const INET_DIAG_NOCOOKIE: u32 = u32::MAX;
+const ESTALE: i32 = 116;
 /// `include/net/tcp_states.h`.
 const TCP_CLOSE: u8 = 7;
 const TCP_LISTEN: u8 = 10;
+/// The state under which a request asks for TCP sockets that are bound and neither listen
+/// nor have a connection. They answer with TCP_CLOSE.
+pub const TCP_BOUND_INACTIVE: u8 = 13;
 /// `INET_DIAG_INFO`.
 const INET_DIAG_INFO: u8 = 2;
 /// `INET_DIAG_SKV6ONLY`.
 const INET_DIAG_SKV6ONLY: u16 = 11;
+const INET_DIAG_MARK: u16 = 15;
+/// The attribute of a request that holds a [`filter`].
+const INET_DIAG_REQ_BYTECODE: u16 = 1;
 
 #[derive(Copy, Clone)]
 struct DiagRecord {
@@ -67,7 +76,131 @@ struct DiagRecord {
     tcb: Option<u32>,
     /// `ipv6_only_sock`.
     v6only: bool,
+    /// `sk_bound_dev_if` of a socket that is not the stack's.
+    ifindex: u32,
+    /// What a filter may ask, of a socket that is not the stack's.
+    traits: DiagTraits,
 }
+
+impl DiagRecord {
+    /// `inet_diag_find_one_icsk`, `udp_dump_one`: how well the socket fits the
+    /// `inet_diag_sockid` `id`, 0 for not at all. One that is not connected is the
+    /// answer for every peer where there is no connection, on its own address before
+    /// one on any.
+    fn fit(&self, id: &[u8]) -> u8 {
+        let (ports, addrs) = id.split_at(4);
+        let (local, remote) = (&addrs[..16], &addrs[16..32]);
+        if self.local_port.to_be_bytes() != ports[..2] || self.state == TCP_BOUND_INACTIVE {
+            return 0;
+        }
+        if self.remote_port.to_be_bytes() == ports[2..]
+            && self.local_addr == *local
+            && self.remote_addr == *remote
+        {
+            return 3;
+        }
+        let mapped = local[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+        match self.remote_port {
+            0 if self.local_addr == *local => 2,
+            0 if self.local_addr == [0; 16] && !(self.v6only && mapped) => 1,
+            _ => 0,
+        }
+    }
+
+    /// `idiag_if`: the device that the socket is bound to.
+    fn device(&self) -> u32 {
+        self.tcb
+            .map_or(self.ifindex, crate::tcp::core::bound_device)
+    }
+}
+
+/// What the socket layer is asked about a socket that an answer is about.
+#[derive(Copy, Clone, Debug)]
+pub struct DiagQuestion {
+    pub family: u8,
+    pub protocol: u8,
+    pub inode: u64,
+    pub state: u8,
+    pub rx_queue: u32,
+    pub tx_queue: u32,
+    /// `idiag_ext`: a bit for each attribute that is asked for.
+    pub ext: u8,
+    /// Whether the requester holds `CAP_NET_ADMIN`.
+    pub net_admin: bool,
+}
+
+/// What the socket layer says of it.
+#[derive(Clone, Debug, Default)]
+pub struct Description {
+    /// `sock_gen_cookie`.
+    pub cookie: u64,
+    /// The attributes of `inet_diag_msg_attrs_fill` and `inet_sk_diag_fill`.
+    pub attributes: Vec<u8>,
+}
+
+/// `nla_put`.
+pub fn put_attribute(out: &mut Vec<u8>, kind: u16, data: &[u8]) {
+    out.extend_from_slice(&(4 + data.len() as u16).to_ne_bytes());
+    out.extend_from_slice(&kind.to_ne_bytes());
+    out.extend_from_slice(data);
+    out.resize(align(out.len()), 0);
+}
+
+/// `idiag_cookie`: all ones for a socket without.
+fn cookie_words(cookie: Option<u64>) -> [u8; 8] {
+    let mut words = [0xff; 8];
+    if let Some(cookie) = cookie {
+        words[..4].copy_from_slice(&(cookie as u32).to_ne_bytes());
+        words[4..].copy_from_slice(&((cookie >> 32) as u32).to_ne_bytes());
+    }
+    words
+}
+
+/// What only the socket layer knows of a socket and only some answers need.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiagTraits {
+    /// SOCK_BINDPORT_LOCK: bind(2) named the port.
+    pub port_named: bool,
+    /// `sk_mark`.
+    pub mark: u32,
+    /// Of a listener that the stack knows: how many connections from within this host
+    /// wait for accept(2) beside those of the stack.
+    pub accept_queue: u32,
+}
+
+/// One TCP socket that the network stack does not know: an end of a connection within
+/// this host, or a listener that only this host reaches.
+#[derive(Copy, Clone, Debug)]
+pub struct DiagSocket {
+    pub state: u8,
+    /// As in [`UdpDiagRecord`].
+    pub local_addr: [u8; 16],
+    pub local_port: u16,
+    pub remote_addr: [u8; 16],
+    pub remote_port: u16,
+    /// Of a listener `sk_max_ack_backlog`.
+    pub tx_queue: u32,
+    /// Of a listener `sk_ack_backlog`.
+    pub rx_queue: u32,
+    pub uid: u32,
+    /// 0 before accept(2).
+    pub inode: u64,
+    pub v6only: bool,
+    pub ifindex: u32,
+    pub traits: DiagTraits,
+}
+
+/// A place among the [`DiagSocket`]s of an address family: behind the socket with this
+/// protocol, as socket(2) had it, and this inode.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserTcpPlace {
+    pub protocol: u32,
+    pub inode: u64,
+}
+
+/// A few of them, each with the place behind it: one that is not listed is there
+/// without what it is.
+pub type UserTcpSockets = Vec<(UserTcpPlace, Option<DiagSocket>)>;
 
 /// One user datagram socket. User UDP sockets are owned by the Linux socket
 /// compatibility layer, which gives them to a listing
@@ -87,6 +220,9 @@ pub struct UdpDiagRecord {
     pub inode: u64,
     /// `ipv6_only_sock`: an AF_INET6 socket on `::` that takes no IPv4.
     pub v6only: bool,
+    /// `sk_bound_dev_if`.
+    pub ifindex: u32,
+    pub traits: DiagTraits,
 }
 
 /// A place among the user UDP sockets of a namespace: behind the socket with the
@@ -110,20 +246,36 @@ pub struct UserSockets {
     /// The next few UDP sockets of a namespace and an address family behind a
     /// place, in the order of their ports, and none when there are no more.
     pub udp: fn(net_ns_id: u64, family: u8, from: UserUdpPlace) -> UserUdpSockets,
+    /// Likewise the TCP sockets that the stack does not know.
+    pub tcp: fn(net_ns_id: u64, family: u8, from: UserTcpPlace) -> UserTcpSockets,
+    /// [`DiagTraits`] of the TCP socket of a family with an inode that the stack knows.
+    pub tcp_traits: fn(family: u8, inode: u64) -> DiagTraits,
     pub tcp_identity: fn(u32) -> Option<(u32, u64)>,
     /// `tcp_diag_put_ulp`: the `INET_DIAG_ULP_INFO` attribute of a TCP
     /// connection's upper-layer protocol (kTLS: [`crate::ktls::info`]),
     /// asked only when the request wants `INET_DIAG_INFO` and the
     /// requester holds `CAP_NET_ADMIN` (the caller picks the function).
     pub tcp_ulp_info: fn(u32) -> Option<Vec<u8>>,
+    /// The cookie and the attributes of a socket, `None` for one that is gone.
+    pub describe: fn(&DiagQuestion) -> Option<Description>,
+    /// Whether the requester holds `CAP_NET_ADMIN`.
+    pub net_admin: bool,
 }
 
 impl UserSockets {
     /// No user sockets: kernel endpoints only, every identity 0.
     pub const NONE: UserSockets = UserSockets {
         udp: |_, _, _| Vec::new(),
+        tcp: |_, _, _| Vec::new(),
+        tcp_traits: |_, _| DiagTraits {
+            port_named: false,
+            mark: 0,
+            accept_queue: 0,
+        },
         tcp_identity: |_| None,
         tcp_ulp_info: |_| None,
+        describe: |_| None,
+        net_admin: false,
     };
 }
 
@@ -152,25 +304,27 @@ fn error(errno: i32, seq: u32, request: &[u8]) -> Vec<u8> {
     frame(NLMSG_ERROR, 0, seq, &payload)
 }
 
-fn encode_record(record: DiagRecord, attrs: &[u8], seq: u32, multipart: bool) -> Vec<u8> {
+fn encode_record(
+    record: DiagRecord,
+    cookie: Option<u64>,
+    attrs: &[u8],
+    seq: u32,
+    multipart: bool,
+) -> Vec<u8> {
     // struct inet_diag_msg: family/state/timer/retrans + inet_diag_sockid,
     // then expires/rqueue/wqueue/uid/inode.
     let mut body = Vec::with_capacity(72);
-    body.extend_from_slice(&[
-        record.family,
-        record.state,
-        0,
-        record.retransmits.min(255) as u8,
-    ]);
+    let state = match record.state {
+        TCP_BOUND_INACTIVE => TCP_CLOSE,
+        state => state,
+    };
+    body.extend_from_slice(&[record.family, state, 0, record.retransmits.min(255) as u8]);
     body.extend_from_slice(&record.local_port.to_be_bytes());
     body.extend_from_slice(&record.remote_port.to_be_bytes());
     body.extend_from_slice(&record.local_addr);
     body.extend_from_slice(&record.remote_addr);
-    // `idiag_if`: the device a TCP socket is bound to.
-    let idiag_if = record.tcb.map_or(0, crate::tcp::core::bound_device);
-    body.extend_from_slice(&idiag_if.to_ne_bytes());
-    body.extend_from_slice(&INET_DIAG_NOCOOKIE.to_ne_bytes());
-    body.extend_from_slice(&INET_DIAG_NOCOOKIE.to_ne_bytes());
+    body.extend_from_slice(&record.device().to_ne_bytes()); // idiag_if
+    body.extend_from_slice(&cookie_words(cookie));
     body.extend_from_slice(&0u32.to_ne_bytes()); // idiag_expires
     body.extend_from_slice(&record.rx_queue.to_ne_bytes());
     body.extend_from_slice(&record.tx_queue.to_ne_bytes());
@@ -198,7 +352,9 @@ struct Sockets {
 /// Where a listing of [`Sockets`] is.
 #[derive(Clone, Copy)]
 enum Place {
+    /// The TCP sockets of the stack, and behind them those that it does not know.
     Tcp(TcbPlace),
+    UserTcp(UserTcpPlace),
     /// The UDP sockets of the kernel, and behind them those of programs.
     KernelUdp(SocketPlace),
     UserUdp(UserUdpPlace),
@@ -220,11 +376,22 @@ impl Sockets {
         let place = match place {
             Place::Tcp(place) => {
                 let ipv6 = self.family == AF_INET6;
-                let next = crate::tcp::core::connections_from(self.net_ns_id, ipv6, place)?;
+                let next = crate::tcp::core::connections_from(self.net_ns_id, ipv6, place);
+                let Some(next) = next else {
+                    return self.behind(Place::UserTcp(UserTcpPlace::default()));
+                };
                 let of = |(at, socket): (_, Option<_>)| {
                     (Place::Tcp(at), socket.map(|socket| self.tcp(socket)))
                 };
                 return Some(next.into_iter().map(of).collect());
+            }
+            Place::UserTcp(place) => {
+                let next = (self.user.tcp)(self.net_ns_id, self.family, place);
+                let of = |(at, socket): (_, Option<_>)| {
+                    let socket = socket.map(|socket| self.user_tcp(socket));
+                    (Place::UserTcp(at), socket)
+                };
+                return (!next.is_empty()).then(|| next.into_iter().map(of).collect());
             }
             Place::KernelUdp(place) => {
                 if let Some(next) = crate::udp_sock::sockets_from(self.net_ns_id, place) {
@@ -247,6 +414,14 @@ impl Sockets {
 
     fn tcp(&self, socket: crate::tcp::core::Tcb6Snapshot) -> DiagRecord {
         let (uid, inode) = (self.user.tcp_identity)(socket.id).unwrap_or((0, 0));
+        // `tcp_diag_get_info`.
+        let (tx_queue, within_host) = match socket.state_code {
+            TCP_LISTEN => {
+                let traits = (self.user.tcp_traits)(self.family, inode);
+                (socket.backlog, traits.accept_queue)
+            }
+            _ => (socket.tx_queue, 0),
+        };
         DiagRecord {
             family: self.family,
             state: socket.state_code,
@@ -254,13 +429,35 @@ impl Sockets {
             local_port: socket.local_port,
             remote_addr: socket.remote_addr,
             remote_port: socket.remote_port,
-            tx_queue: socket.tx_queue,
-            rx_queue: socket.rx_queue,
+            tx_queue,
+            rx_queue: socket.rx_queue + within_host,
             retransmits: socket.retrnsmt,
             uid,
             inode,
             tcb: Some(socket.id),
             v6only: socket.v6only,
+            ifindex: 0,
+            traits: DiagTraits::default(),
+        }
+    }
+
+    fn user_tcp(&self, socket: DiagSocket) -> DiagRecord {
+        DiagRecord {
+            family: self.family,
+            state: socket.state,
+            local_addr: socket.local_addr,
+            local_port: socket.local_port,
+            remote_addr: socket.remote_addr,
+            remote_port: socket.remote_port,
+            tx_queue: socket.tx_queue,
+            rx_queue: socket.rx_queue,
+            retransmits: 0,
+            uid: socket.uid,
+            inode: socket.inode,
+            tcb: None,
+            v6only: socket.v6only,
+            ifindex: socket.ifindex,
+            traits: socket.traits,
         }
     }
 
@@ -279,6 +476,8 @@ impl Sockets {
             inode: 0,
             tcb: None,
             v6only: false,
+            ifindex: 0,
+            traits: DiagTraits::default(),
         }
     }
 
@@ -297,6 +496,8 @@ impl Sockets {
             inode: socket.inode,
             tcb: None,
             v6only: socket.v6only,
+            ifindex: socket.ifindex,
+            traits: socket.traits,
         }
     }
 }
@@ -304,33 +505,88 @@ impl Sockets {
 /// What a request for [`Sockets`] asks.
 struct Asked {
     sockets: Sockets,
-    /// `idiag_states`; zero asks for all.
+    /// `idiag_states`.
     states: u32,
-    /// `idiag_ext` has `INET_DIAG_INFO`.
-    info: bool,
+    /// `idiag_ext`.
+    ext: u8,
+    /// `idiag_sport` and `idiag_dport` of a dump, 0 for any.
+    ports: (u16, u16),
+    /// `INET_DIAG_REQ_BYTECODE` of a dump.
+    filter: Option<filter::Filter>,
     seq: u32,
 }
 
 impl Asked {
     fn has_state(&self, record: &DiagRecord) -> bool {
         let state = 1u32.checked_shl(u32::from(record.state)).unwrap_or(0);
-        self.states == 0 || self.states & state != 0
+        self.states & state != 0
     }
 
-    /// `inet_sk_diag_fill`.
-    fn message(&self, record: DiagRecord, multipart: bool) -> Vec<u8> {
-        let mut attrs = Vec::new();
-        // `inet_diag_msg_attrs_fill`, for a listener or a closed socket.
-        if record.family == AF_INET6 && matches!(record.state, TCP_CLOSE | TCP_LISTEN) {
-            attrs.extend_from_slice(&5u16.to_ne_bytes());
-            attrs.extend_from_slice(&INET_DIAG_SKV6ONLY.to_ne_bytes());
-            attrs.extend_from_slice(&[u8::from(record.v6only), 0, 0, 0]);
+    /// Whether a dump lists the socket (`inet_diag_dump_icsk`, `udp_dump`,
+    /// `inet_diag_bc_sk`).
+    fn lists(&self, record: &DiagRecord) -> bool {
+        let is = |asked: u16, port: u16| asked == 0 || asked == port;
+        if !self.has_state(record)
+            || !is(self.ports.0, record.local_port)
+            || !is(self.ports.1, record.remote_port)
+        {
+            return false;
         }
+        self.filter.as_ref().is_none_or(|filter| {
+            let traits = match record.tcb {
+                Some(_) => (self.sockets.user.tcp_traits)(record.family, record.inode),
+                None => record.traits,
+            };
+            filter.takes(record, traits)
+        })
+    }
+
+    /// What the socket layer says of the socket, `None` for one that is not of it:
+    /// a socket of the kernel, and a connection that has none, not yet or no more.
+    fn describe(&self, record: &DiagRecord) -> Option<Description> {
+        let question = DiagQuestion {
+            family: record.family,
+            protocol: self.sockets.protocol,
+            inode: record.inode,
+            state: match record.state {
+                TCP_BOUND_INACTIVE => TCP_CLOSE,
+                state => state,
+            },
+            rx_queue: record.rx_queue,
+            tx_queue: record.tx_queue,
+            ext: self.ext,
+            net_admin: self.sockets.user.net_admin,
+        };
+        (record.inode != 0)
+            .then(|| (self.sockets.user.describe)(&question))
+            .flatten()
+    }
+
+    /// `inet_sk_diag_fill`, with what [`Self::describe`] says.
+    fn message(&self, record: DiagRecord, said: Option<Description>, multipart: bool) -> Vec<u8> {
+        let cookie = said.as_ref().map(|said| said.cookie);
+        let mut attrs = said.map_or_else(
+            || {
+                let mut attrs = Vec::new();
+                // `inet_diag_msg_attrs_fill`, for a listener or a closed socket.
+                if record.family == AF_INET6 && matches!(record.state, TCP_CLOSE | TCP_LISTEN) {
+                    put_attribute(&mut attrs, INET_DIAG_SKV6ONLY, &[u8::from(record.v6only)]);
+                }
+                // `inet_twsk_diag_fill`, `inet_req_diag_fill`.
+                if let Some(id) = record.tcb.filter(|_| self.sockets.user.net_admin) {
+                    let mark = crate::tcp::core::mark_of(id);
+                    put_attribute(&mut attrs, INET_DIAG_MARK, &mark.to_ne_bytes());
+                }
+                attrs
+            },
+            |said| said.attributes,
+        );
         // `tcp_diag_get_aux` with `ext & (1 << (INET_DIAG_INFO - 1))`.
-        if let Some(id) = record.tcb.filter(|_| self.info) {
+        let info = self.ext & (1 << (INET_DIAG_INFO - 1)) != 0;
+        if let Some(id) = record.tcb.filter(|_| info) {
             attrs.extend((self.sockets.user.tcp_ulp_info)(id).unwrap_or_default());
         }
-        encode_record(record, &attrs, self.seq, multipart)
+        encode_record(record, cookie, &attrs, self.seq, multipart)
     }
 }
 
@@ -353,8 +609,9 @@ impl Walk for Listing {
                 break;
             };
             for (at, record) in entries {
-                if let Some(record) = record.filter(|record| self.asked.has_state(record)) {
-                    skb.put(&self.asked.message(record, true), 0)?;
+                if let Some(record) = record.filter(|record| self.asked.lists(record)) {
+                    let said = self.asked.describe(&record);
+                    skb.put(&self.asked.message(record, said, true), 0)?;
                 }
                 self.place = Some(at);
             }
@@ -362,6 +619,23 @@ impl Walk for Listing {
         }
         Ok(())
     }
+}
+
+/// The last attribute `kind` of `attrs`.
+fn attribute(mut attrs: &[u8], kind: u16) -> Option<&[u8]> {
+    const NLA_TYPE_MASK: u16 = 0x3fff;
+    let mut found = None;
+    while let [low, high, kind_low, kind_high, ..] = attrs {
+        let len = usize::from(u16::from_ne_bytes([*low, *high]));
+        let Some(value) = attrs.get(4..len) else {
+            break;
+        };
+        if u16::from_ne_bytes([*kind_low, *kind_high]) & NLA_TYPE_MASK == kind {
+            found = Some(value);
+        }
+        attrs = attrs.get(align(len)..).unwrap_or_default();
+    }
+    found
 }
 
 fn v4_addr(addr: [u8; 4]) -> [u8; 16] {
@@ -433,14 +707,29 @@ pub fn answer(net_ns_id: u64, request: &[u8], user: UserSockets) -> Result<Answe
         user,
     };
     let place = sockets.first();
+    let dump = flags & NLM_F_DUMP == NLM_F_DUMP;
+    // `__inet_diag_dump_start`.
+    let program = attribute(&request[NLMSG_HDRLEN + 56..], INET_DIAG_REQ_BYTECODE);
+    let filter = match program.filter(|_| dump) {
+        Some(program) => match filter::Filter::new(program, user.net_admin) {
+            Ok(filter) => Some(filter),
+            Err(errno) => return refused(errno),
+        },
+        None => None,
+    };
+    let port = |at: usize| {
+        let at = NLMSG_HDRLEN + 8 + at;
+        u16::from_be_bytes([request[at], request[at + 1]])
+    };
     let asked = Asked {
+        ports: (port(0), port(2)),
+        filter,
         sockets,
         states: requested_states,
-        // `idiag_ext`: INET_DIAG_INFO (2) is bit 1.
-        info: request[NLMSG_HDRLEN + 2] & (1 << (INET_DIAG_INFO - 1)) != 0,
+        ext: request[NLMSG_HDRLEN + 2],
         seq,
     };
-    if flags & NLM_F_DUMP == NLM_F_DUMP {
+    if dump {
         let place = Some(place);
         return Ok(Answer::Dump(Dump::new(
             seq,
@@ -448,25 +737,33 @@ pub fn answer(net_ns_id: u64, request: &[u8], user: UserSockets) -> Result<Answe
         )));
     }
     let id = &request[NLMSG_HDRLEN + 8..NLMSG_HDRLEN + 44];
-    let is_asked_for = |record: &DiagRecord| {
-        record.local_port.to_be_bytes() == id[..2]
-            && record.remote_port.to_be_bytes() == id[2..4]
-            && record.local_addr == id[4..20]
-            && record.remote_addr == id[20..36]
-    };
-    let mut out = Vec::new();
+    let mut found = None;
     let mut next = Some(place);
     while let Some(entries) = next.and_then(|place| asked.sockets.behind(place)) {
         next = entries.last().map(|(at, _)| *at);
         for record in entries.into_iter().filter_map(|(_, record)| record) {
-            if asked.has_state(&record) && is_asked_for(&record) {
-                out.push(asked.message(record, false));
+            let fit = record.fit(id);
+            if fit > found.as_ref().map_or(0, |(best, _)| *best) {
+                found = Some((fit, record));
             }
         }
     }
-    if out.is_empty() {
+    let Some((_, record)) = found else {
         return refused(ENOENT);
+    };
+    let said = asked.describe(&record);
+    // `sock_diag_check_cookie`: another socket has the addresses now.
+    let wanted = &request[NLMSG_HDRLEN + 48..NLMSG_HDRLEN + 56];
+    if *wanted != cookie_words(None)
+        && *wanted != cookie_words(said.as_ref().map(|said| said.cookie))
+    {
+        return refused(match protocol {
+            // `inet_diag_find_one_icsk`, `udp_dump_one`.
+            IPPROTO_TCP => ENOENT,
+            _ => ESTALE,
+        });
     }
+    let mut out = alloc::vec![asked.message(record, said, false)];
     if flags & NLM_F_ACK != 0 {
         out.push(error(0, seq, request));
     }
@@ -557,7 +854,10 @@ mod tests {
                 inode: 0,
                 tcb: None,
                 v6only: false,
+                ifindex: 0,
+                traits: DiagTraits::default(),
             },
+            None,
             &[],
             7,
             true,
@@ -602,6 +902,8 @@ mod tests {
                 uid: 1000,
                 inode: 4242,
                 v6only: true,
+                ifindex: 0,
+                traits: DiagTraits::default(),
             };
             alloc::vec![(at, Some(socket))]
         }

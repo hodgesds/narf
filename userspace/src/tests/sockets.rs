@@ -710,6 +710,12 @@ fn smoke_socket_inet_dgram_icmp_reaches_wire_and_receives_echo() -> TestResult {
         crate::socket::SOCK_DGRAM,
         crate::socket::IPPROTO_ICMP,
     );
+    let bound = sock.dispatch_op(crate::socket::SocketOp::Bind {
+        addr: build_sockaddr_in(0, 0),
+    });
+    if !matches!(bound, crate::socket::SocketOpResult::Ok(_)) {
+        return TestResult::Fail("ICMP echo socket was not bound");
+    }
     let local = match sock.local_addr() {
         Some(local) => local,
         None => return TestResult::Fail("ICMP echo socket has no local address"),

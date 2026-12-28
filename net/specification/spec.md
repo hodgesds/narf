@@ -1862,8 +1862,8 @@ output device (only its routes count, else on-link there; an unknown index
 is `ENODEV`) and `RTA_SRC` as the source, and answers the cloned route as
 `rt_fill_info` does: rtm_dst_len 32, `RTM_F_CLONED`, `RTPROT_UNSPEC`,
 `RTA_TABLE`, `RTA_DST`, `RTA_OIF`, `RTA_PREFSRC` (unless `RTA_SRC` fixed
-the source), `RTA_GATEWAY`, `RTA_MARK`, `RTA_UID` and `RTA_CACHEINFO`; a local
-destination is an
+the source), `RTA_GATEWAY`, `RTA_METRICS` with the path MTU if an ICMP error said
+one, `RTA_MARK`, `RTA_UID` and `RTA_CACHEINFO`; a local destination is an
 `RTN_LOCAL` route through lo in the local table. With `RTM_F_FIB_MATCH` it
 answers the matched FIB entry instead. No route is `ENETUNREACH`. For packets
 that came in by `RTA_IIF` the user is shown only if the request named one. For IPv6
@@ -2169,9 +2169,27 @@ Linux socket-state mask and emits `inet_diag_msg` records from the
 transport tables of the namespace, a few at a time as they are read, followed by
 `NLMSG_DONE`. `netlink_diag::answer(net_ns_id, request, user)` answers one
 request; `UserSockets::udp` gives it the sockets of programs behind a
-`UserUdpPlace`. Aligned requests may be batched, their sequences remain
+`UserUdpPlace`, and `UserSockets::tcp` those TCP sockets that the stack does not
+know, the ends of connections within the host and listeners that only it reaches,
+behind a `UserTcpPlace`. A listener has the number of connections that wait for
+accept(2) as its receive queue and its backlog as its send queue. A dump lists the
+sockets with `idiag_sport` and `idiag_dport`, where these are not 0, that the
+attribute `INET_DIAG_REQ_BYTECODE` picks (`netlink_diag/filter.rs`): the program is
+checked first (`inet_diag_bc_audit`, `EINVAL`; a mark needs CAP_NET_ADMIN, else
+`EPERM`). A request that is no dump gives one socket, the connection between the
+addresses or else the unconnected socket that takes what is sent to the local one,
+or `ENOENT`. Aligned requests may be batched, their sequences remain
 independent, and `NLM_F_ACK` adds a zero-error acknowledgement after a
 successful query that is no dump. Messages without `NLM_F_REQUEST` return `EINVAL`.
+An answer has the socket's cookie, and as attributes what shutdown(2) and the FINs
+closed, its options (`INET_DIAG_SOCKOPT`), its mark for `CAP_NET_ADMIN`, and of the type
+of service, the traffic class and `sk_priority`, the memory, `TCP_INFO` and the name of
+the congestion control those that `idiag_ext` asks for: the socket layer says them
+(`UserSockets::describe`, `inet_diag_msg_attrs_fill`, `inet_sk_diag_fill`). A connection
+without a socket has its mark alone. A dump lists the states in `idiag_states` and no
+others; with the bit of `TCP_BOUND_INACTIVE` it lists TCP sockets that are only bound. A
+request for one socket with the cookie of another is `ENOENT`, for UDP `ESTALE`.
+
 Errnos follow `sock_diag_rcv_msg` / `inet_diag`: unknown message types and
 families `>= AF_MAX` return `EINVAL`; `TCPDIAG_GETSOCK` and `SOCK_DESTROY`
 return `EOPNOTSUPP`; address families and transport protocols without a
@@ -2463,6 +2481,9 @@ filters begins it and the others are dropped. One that was translated in another
 way than the first has an entry of its own by its reply alone, for a second or
 until the answer (`nf_ct_resolve_clash`).
 `/proc/net/nf_conntrack` lists the flows as `ct_seq_show` does.
+`original_dst::original_dst` and `original_dst6` find the flow that a socket is an
+end of by its two names, and give the destination of its first packet, for
+`SO_ORIGINAL_DST`.
 
 Every packet context and `NETLINK_NETFILTER` query carries an immutable
 network-namespace id (zero is the initial namespace). Rulesets, conntrack
@@ -2505,11 +2526,18 @@ holds a registry lock while waking a waiter. This permits unrelated echo flows
 to complete concurrently on distinct RX CPUs while retaining namespace-safe
 lookup when a flow moves between NIC queues.
 `icmp_sock::ping_group_range(ns)` is the namespace's `net.ipv4.ping_group_range`,
-nobody (`1 0`) by default. `socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)` is
+nobody (`1 0`) by default. `socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)` and
+`socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6)` are
 `EACCES` unless the caller's effective or a supplementary group is in it,
 whatever its capabilities (`ping_init_sock`). The 0644 file shows and takes ids
 of the caller's user namespace: one that has no group there is `EINVAL`, and an
 upper bound below the lower one means nobody (`ipv4_ping_group_range`).
+`ping_table` has the identifiers, which the sockets of both families have from one
+space in each namespace. `get_port` gives a socket the one that it asks for, which
+others may have if all of them set `SO_REUSEADDR`, or one that nobody has;
+`lookup` finds the socket for a reply by its family, the address and the device that
+it came to, the last one first (`ping_lookup`), and `unhash` takes the identifier back.
+`IcmpEchoSocket::set_filter` is the socket filter: it sees the ICMP message.
 `icmp_sock::icmp_echo_open()` / `icmp_echo_open_in(ns)` return `None` when
 every identifier of the namespace is held (`ping_get_port`); identifier 0 is
 never given out. The socket ABI reports that as `EADDRINUSE` from bind(2) and
@@ -2525,7 +2553,8 @@ payload.
 `ping_v4_sendmsg`'s routing: with an `oif` (SO_BINDTODEVICE, else
 IP_UNICAST_IF) only that device's routes count and its neighbour table
 resolves the next hop (`tcp_stack::neigh_output_on`), and a bound address
-is the source. `on_icmp_rx_meta` records each Echo Reply's TTL, TOS,
+is the source; `ttl`, `route_by.tos` and `ip_options` are what the header has,
+`onlink` leaves out routes with a gateway (`SO_DONTROUTE`). `on_icmp_rx_meta` records each Echo Reply's TTL, TOS,
 arrival device and destination (`EchoRxMeta`), which
 `icmp_echo_recv_reply_meta` returns for `ip_cmsg_recv` (IP_TTL, IP_TOS,
 IP_PKTINFO).
@@ -2778,7 +2807,8 @@ payloads above `icmp_sock::ICMP_ECHO_MAX_PAYLOAD` fail
 `IcmpError2::MsgTooLong` (Linux `EMSGSIZE`).
 
 Native IPv6 UDP transmission enforces the minimum of the interface MTU,
-socket `IPV6_MTU`, and learned destination PMTU. An ICMPv6 Packet Too Big
+socket `IPV6_MTU`, and learned destination PMTU, which from
+`IPV6_PMTUDISC_PROBE` on does not count. An ICMPv6 Packet Too Big
 message sets the last one when it quotes a packet that a UDP socket of the
 namespace sends (`install_udp6_socket_hook`, `__udp6_lib_err`), a WireGuard
 device's, a TCP segment on its way (`tcp::core::packet_too_big6`,
@@ -2821,7 +2851,7 @@ Option<Reassembled { packet, csum_unnecessary }>` carries each fragment's
 checksum state: as in `inet_frag_reasm_finish`, the datagram keeps
 `CHECKSUM_UNNECESSARY` only when every queued fragment had it, else its
 transport checksum is verified in software over the whole payload. IPv6
-reassembly (`ipv6_stack::process_fragment_in`) follows the same rule. Its
+reassembly (`ipv6_stack::reassemble_in`) follows the same rule. Its
 queues are keyed by (namespace, saddr, daddr, id), and by the arrival
 interface for a link-local or multicast destination. Overlapping fragments
 discard the datagram (RFC 5722); a packet that is whole despite its Fragment
@@ -3597,6 +3627,68 @@ buffer, and `net.ipv4.tcp_moderate_rcvbuf=0` disables receive growth. A receive
 limit never shrinks, a send limit only for want of memory
 (`sk_stream_moderate_sndbuf`). `tcp_info.rcv_space` reports the current receive limit.
 
+#### IP headers of TCP segments (`tcp::ip_fields`)
+
+`IpFields` is what a socket says for the IP headers of its segments: `IP_TTL`,
+`IP_TOS`, `IP_MTU_DISCOVER`, and over IPv6 `IPV6_UNICAST_HOPS`, `IPV6_TCLASS` and
+the flow label of the address that it was connected to (`IPV6_FLOWINFO_SEND`).
+`ConnectOptions::ip` has it for the SYN, `tcp::core::set_ip_fields` for every
+segment after a `setsockopt`, and a child takes that of its listener, SYN-ACK
+included. An IPv4 connection of an AF_INET6 socket goes by the options of IPv4.
+IPv4 segments are numbered one after another from a random start (`inet_id`), one
+number for each segment that the device makes of a large one, and only
+`IP_PMTUDISC_DO` and `IP_PMTUDISC_WANT` set DF. The SYN-ACK of a
+listener has DF and no number.
+
+What no socket sends has DF, no number and the default TTL or hop limit: a reset
+that answers a segment, with the segment's type of service or traffic class; an ACK
+for a request in the SYN queue, with the same; and an ACK in TIME-WAIT, with that of
+the connection. The ECN bits are left out of all three (`tcp_v4_send_reset`,
+`tcp_v4_reqsk_send_ack`, `tcp_v4_timewait_ack`, `tcp_v6_send_response`).
+With `net.ipv4.tcp_reflect_tos`, which each network namespace has for itself
+(`ip_sysctl`), the SYN-ACK and the child have the type of service or traffic class
+of the SYN, and so has the socket that accept(2) makes.
+
+`handle_segment_from` and `handle_segment6_from` take with a segment how it arrived
+(`Arrived`: device, TTL or hop limit, type of service or traffic class). A listener
+or connection with `IP_MINTTL` or `IPV6_MINHOPCOUNT` drops one with less and counts
+it as `TCPMinTTLDrop`, as well as an ICMP error: over IPv4 by the TTL that the quoted
+header has left, over IPv6 by the hop limit of the error. A request and TIME-WAIT ask
+for nothing. A connection within the host has no segments: there the TTL counts at
+the connect, which ends with `ETIMEDOUT`.
+
+An ICMP error about a segment that is on its way (`tcp::icmp_error::worth`) ends a
+handshake; that of a connection that a listener has not opened yet only if it is a hard
+one (`tcp_req_err`). An open connection goes on: with `IP_RECVERR`, over IPv6
+`IPV6_RECVERR`, its socket has the error as `sk_err` at once, else `SO_ERROR` and a
+timeout say it. TIME-WAIT hears of none.
+
+Where no socket says a TTL it is `net.ipv4.ip_default_ttl` (1 to 255), for every packet
+over IPv4 that a namespace sends: each has its own, a new one 64
+(`ip_sysctl::default_ttl`). `/proc/net/snmp` shows it as `DefaultTTL`.
+
+#### Path MTUs of IPv4 (`ip_pmtu`)
+
+"Fragmentation needed" about a packet that a socket of the namespace sent sets the MTU
+of the way to its destination for `net.ipv4.route.mtu_expires` seconds
+(`ip_pmtu::update`, `__ip_rt_update_pmtu`), unless it is not less than before. Below
+`net.ipv4.route.min_pmtu` that value or the MTU so far is taken, whichever is less, and
+it is locked: it does not change until it expires, and `IP_PMTUDISC_WANT` sets no DF
+towards that destination. `net.ipv4.ip_no_pmtu_disc` says what the error is worth
+(`ip_pmtu::told`, `icmp_unreach`): with 0 its MTU, with 1 an MTU of 0, with 2 nothing,
+with 3 its MTU for TCP alone. The three files are per network namespace. The table has
+the bounds of the one of IPv6 (`ipv6::exception`).
+
+`ip_output::fragsize` goes by it for `IP_PMTUDISC_{DONT,WANT,DO}`, and by the device for
+the others; sockets with `IP_PMTUDISC_{INTERFACE,OMIT}` teach it nothing. A TCP connection
+takes the MTU of its device and of the way over either version of IP
+(`tcp::pmtu::mtu`, `tcp_sync_mss`): from the table when it begins and before it sends
+after the table changed (`ip_pmtu::generation`), and from an error about a segment on its
+way, after which it sends again what was longer (`tcp::pmtu::fragmentation_needed`,
+`tcp_v4_mtu_reduced`), but not with `IP_PMTUDISC_{DONT,INTERFACE,OMIT}`.
+`RTM_GETROUTE` shows such a destination as a cloned route with `RTAX_MTU`, `RTAX_LOCK`
+and the time that is left, in an answer and in a dump (`fib_dump_info_fnhe`).
+
 ### Transmit backpressure (`txq`)
 
 `txq::TxBackpressure` is the driver contract (documented in
@@ -3666,7 +3758,7 @@ of the queue the driver picks for the flow) and sent owned
 memory sent lent), ARP requests and replies (`tcp_stack::arp_xmit`), ping
 requests and echo replies that leave whole to a resolved neighbour,
 IPv6 UDP datagrams and ICMPv6 messages that fit the MTU
-(`ipv6_stack`'s `xmit_ipv6`) and forwarded IPv4 packets that fit
+(`ipv6_stack`'s `xmit_ipv6_tstamped`) and forwarded IPv4 packets that fit
 (`ip_forward::send_ipv4`); anything else — fragments, frames waiting on a
 neighbour, ICMP errors — is built in memory.
 A zero-copy pool that runs dry is grown by `txq::TX_POOL_GROW_STEP` (8)
@@ -5257,17 +5349,33 @@ References (public-only, all IETF documents):
   `icmpv6_err_convert`: queued for `MSG_ERRQUEUE` under `IPV6_RECVERR`, with
   what it quotes of the datagram's payload, else reported to a connected socket
   if the error is a hard one.
+- `icmp_err::install` takes the hooks for raw and ping sockets, one for each version of
+  IP. They get every ICMP and ICMPv6 error of the namespace that quotes eight bytes
+  behind the IP headers (`icmp_err::Quoted`, `icmp_socket_deliver`, `icmpv6_notify`), but
+  no "fragment reassembly time exceeded" and no unreachable code above 15 over IPv4.
+  `icmp_err::ErrorRx` is how the error arrived; the errors for UDP sockets have it too.
 - `ipv6::icmp6_sock::open_in(ns, echo_id)` opens a raw ICMPv6 socket in a
-  namespace and `set_net_ns(id, ns)` moves it; `on_rx` / `on_rx_on` take the
+  namespace and `set_net_ns(id, ns)` moves it; `deliver`, `on_rx` and `on_rx_on` take the
   namespace a message arrived in and deliver to that namespace's sockets
-  only (`raw_v6_match`).
+  only, by what `set_place` says that they are bound and connected to
+  (`raw_v6_match`). They see Echo Requests too, which the kernel answers with the
+  traffic class of the request.
+  Such a socket sees every ICMPv6 message for its host whose checksum is right,
+  those of neighbour discovery and those that the host does not take included
+  (`raw6_local_deliver`).
+- `ipv6::echo` gives Echo Replies to ping sockets (`ping_rcv`), and `Within` takes an
+  ICMPv6 message to an address of this host, or the copy of one to a group, through the
+  netfilter hooks to the raw and ping sockets, and answers an Echo Request.
+  `Within::packet` is that packet for the transmit timestamps of its sender. A message
+  that leaves has its `SO_TIMESTAMPING` request with it (`send_icmp6_headers_in`), also
+  while it waits for the neighbour, and the first of its fragments is stamped.
 - `ipv6_stack::send_icmp6_in` is the ICMPv6 transmit entry point
   (`#1536`): it resolves the link-layer destination (RFC 2464 §7
   multicast mapping for ff00::/8, neighbor-cache lookup of the first hop
   otherwise), sends a message above the path MTU in fragments (with
   `IPV6_DONTFRAG` or a DF-preserving `IPV6_MTU_DISCOVER` a raw socket gets
   `EMSGSIZE`; `Icmp6TxOpts::device_mtu`: from `IPV6_PMTUDISC_PROBE` on the device's
-  MTU counts and not the path's),
+  MTU counts and not the path's, `frag_size`: `IPV6_MTU`),
   stamps the RFC 4443 §2.3 pseudo-header checksum, and emits the
   Ethernet + IPv6 frame through the interface's device path. A unicast
   cache miss queues the complete message on the neighbour's queue (the one
@@ -5310,6 +5418,32 @@ References (public-only, all IETF documents):
   enabled. Control records use Linux `put_cmsg` truncation: a record prefix is
   copied when its header fits, `msg_controllen` reports consumed bytes, and
   `MSG_CTRUNC` reports omitted data.
+- `ipv6::tx_headers::TxHeaders` is what a send adds to the IPv6 header: the flow
+  label and the extension headers (`struct ipv6_txoptions`), each whole.
+  `send_udp_tstamped` and `send_icmp6_headers_in` write them in the order of
+  RFC 8200 §4.1. Hop-by-hop options, the destination options for the nodes of a
+  routing header and that header are in every fragment, those for the destination
+  in the payload that is cut (`ipv6_push_nfrag_opts`, `ipv6_push_frag_opts`); all
+  count for the MTU. With a routing header the packet is routed to the node that it
+  names (`fl6_update_dst`), and the checksum is for the final destination.
+  Netfilter sees the packet with its headers, before it is cut.
+- `rx_headers::RxHeaders` is what a received packet has beside its addresses, traffic
+  class and hop limit: the flow label, the extension headers and the size of the longest
+  fragment. While the protocol handlers run for a packet, `rx_headers::current` gives
+  them (`RxHeadersScope`); UDP, raw and ping sockets keep them with a message, and
+  `recvmsg` shows them as `IPV6_FLOWINFO`, `IPV6_HOPOPTS`, `IPV6_DSTOPTS`, `IPV6_RTHDR`
+  and `IPV6_RECVFRAGSIZE`, or as the `IPV6_2292*` messages, to a socket that asked for
+  them (`ip6_datagram_recv_specific_ctl`). What stays within the host has those that its
+  sender gave.
+  Of an IPv4 packet it is the size of the longest fragment, which `IP_RECVFRAGSIZE`
+  shows (`ip_cmsg_recv_fragsize`).
+- A Fragment header may be behind hop-by-hop options, destination options and a routing
+  header. The whole packet has those of the first fragment (`ip6_frag_reasm`), and what
+  was cut may begin with destination options.
+- `ip_options::IpOptions` is `struct ip_options` for IPv4: `compile` checks what a
+  socket gave, and the frame builders of UDP, ping and raw sockets put it behind the
+  header with the address of this host, the time and the last destination in their
+  places (`ip_options_build`). With a source route `dst` is the first node.
 - Neighbour discovery is taken only with hop limit 255 and unfragmented
   (RFC 4861 §7.1, RFC 6980). A Neighbor Advertisement updates an entry of the
   neighbour table and creates none; it replaces a known address only with the

@@ -700,11 +700,22 @@ fn install_procfs_net_hooks() {
     }
 }
 
+/// `sk_ack_backlog` of a listener counts the connections within the host too, which the
+/// stack does not know.
+fn waiting_within_host(family: u16, state: u8, inode: u64) -> u32 {
+    const LISTEN: u8 = 10;
+    if state != LISTEN {
+        return 0;
+    }
+    narf_userspace::socket::waiting_within_host(family, inode)
+}
+
 fn tcp_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net::TcbSnapshot> {
     narf_net::tcp::core::snapshot_in(net_ns_id)
         .into_iter()
         .map(|t| {
             let (uid, inode) = narf_userspace::handlers::tcb_socket(t.id).unwrap_or((0, 0));
+            let family = narf_userspace::socket::AF_INET;
             narf_filesystem::procfs::net::TcbSnapshot {
                 local_addr: t.local_addr,
                 local_port: t.local_port,
@@ -712,7 +723,7 @@ fn tcp_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net::
                 remote_port: t.remote_port,
                 state_code: t.state_code,
                 tx_queue: t.tx_queue,
-                rx_queue: t.rx_queue,
+                rx_queue: t.rx_queue + waiting_within_host(family, t.state_code, inode),
                 retrnsmt: t.retrnsmt,
                 timer_active: t.timer_active,
                 timer_expires: t.timer_expires,
@@ -930,7 +941,7 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
         ip_frag_fails: frag.fails,
         ip_frag_creates: frag.creates,
         ip_forwarding: 2, // 1=router, 2=host (NARF: host today)
-        ip_default_ttl: 64,
+        ip_default_ttl: u64::from(narf_net::ip_sysctl::default_ttl(net_ns_id)),
         tcp_rto_algorithm: 1, // 1=other, 2=constant, 3=mil-std-1778, 4=van-jacobson
         tcp_rto_min: 200,
         tcp_rto_max: 120_000,
@@ -961,6 +972,7 @@ fn tcp6_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net:
         .into_iter()
         .map(|t| {
             let (uid, inode) = narf_userspace::handlers::tcb_socket(t.id).unwrap_or((0, 0));
+            let family = narf_userspace::socket::AF_INET6;
             narf_filesystem::procfs::net::Tcb6Snapshot {
                 local_addr: t.local_addr,
                 local_port: t.local_port,
@@ -968,7 +980,7 @@ fn tcp6_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net:
                 remote_port: t.remote_port,
                 state_code: t.state_code,
                 tx_queue: t.tx_queue,
-                rx_queue: t.rx_queue,
+                rx_queue: t.rx_queue + waiting_within_host(family, t.state_code, inode),
                 retrnsmt: t.retrnsmt,
                 uid,
                 timeout: 0,

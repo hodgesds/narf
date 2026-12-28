@@ -196,7 +196,9 @@ impl SocketFile {
     pub(super) fn update_bind(&self) {
         match self.kind {
             SOCK_STREAM => self.tcp_update_bind(),
+            SOCK_DGRAM if self.is_ping() => self.ping_changed(),
             SOCK_DGRAM => update(self),
+            SOCK_RAW => self.raw6_moved(),
             _ => {}
         }
     }

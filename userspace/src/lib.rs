@@ -78,6 +78,7 @@ pub mod init;
 pub mod interp;
 mod io_accounting;
 pub mod io_mux;
+mod ip_sysctl_files;
 pub mod jobctl;
 pub mod keyring;
 mod killable_wait;

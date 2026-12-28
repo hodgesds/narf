@@ -120,6 +120,21 @@ fn identity_case(family: u16, wildcard: bool) -> Result<(), &'static str> {
     ok(client
         .0
         .dispatch_op(SocketOp::Connect { addr: destination }))?;
+    // `get_tcp4_sock`: `sk_ack_backlog` of the listener, and no inode for what nobody
+    // has accepted.
+    let text = table(name)?;
+    if row(&text, listener.0.ino())?[4] != "00000000:00000001" {
+        return Err("TCP table does not count the listener's queue");
+    }
+    let destined = row(&text, client.0.ino())?;
+    let mut mirrors = text.lines().filter_map(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        (fields.get(1) == Some(&destined[2]) && fields.get(2) == Some(&destined[1]))
+            .then_some(fields)
+    });
+    if mirrors.next().is_none_or(|child| child[9] != "0") || mirrors.next().is_some() {
+        return Err("a connection that waits for accept is not listed once without an inode");
+    }
     let server = accept(&listener)?;
     ok(client.0.dispatch_op(SocketOp::Send {
         buf: b"steam",
@@ -140,6 +155,11 @@ fn identity_case(family: u16, wildcard: bool) -> Result<(), &'static str> {
     }
     if outgoing[3] != "01" || incoming[3] != "01" || incoming[4] != "00000000:00000005" {
         return Err("TCP table lost established state or receive queue");
+    }
+    ok(client.0.dispatch_op(SocketOp::Shutdown { how: 1 }))?;
+    let text = table(name)?;
+    if row(&text, client.0.ino())?[3] != "05" || row(&text, server.0.ino())?[3] != "08" {
+        return Err("TCP table has a half-closed connection as an established one");
     }
     let client_inode = client.0.ino();
     let server_inode = server.0.ino();

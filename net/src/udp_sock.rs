@@ -121,6 +121,9 @@ pub struct UdpOptions {
     pub uid: u32,
     /// SO_DONTROUTE (`SOCK_LOCALROUTE`): only a route without a gateway.
     pub dontroute: bool,
+    /// `cork->opt`: the options of the IP header, and the destination in the end:
+    /// with a source route the datagram is sent to its first node.
+    pub ip_options: Option<(Arc<crate::ip_options::IpOptions>, [u8; 4])>,
 }
 
 impl Default for UdpOptions {
@@ -145,6 +148,7 @@ impl Default for UdpOptions {
             mark: 0,
             dontroute: false,
             uid: 0,
+            ip_options: None,
         }
     }
 }
@@ -258,6 +262,8 @@ pub struct UdpIcmpError {
     /// As much of the datagram's payload as the error quotes, which
     /// `recvmsg(MSG_ERRQUEUE)` returns.
     pub payload: Vec<u8>,
+    /// How the error arrived.
+    pub rx: crate::icmp_err::ErrorRx<[u8; 4]>,
 }
 
 type UdpIcmpHook = fn(&UdpIcmpError);
@@ -532,7 +538,11 @@ fn link_failure(net_ns_id: u64, packet: &[u8]) {
     let mut icmp = alloc::vec![DEST_UNREACH, HOST_UNREACH, 0, 0, 0, 0, 0, 0];
     icmp.extend_from_slice(quoted);
     let this_host = [quoted[12], quoted[13], quoted[14], quoted[15]];
-    crate::icmp_sock::deliver_error_in(net_ns_id, 0, this_host, DEST_UNREACH, HOST_UNREACH, &icmp);
+    // Through `lo`, with the precedence of an error (`IPTOS_PREC_INTERNETCONTROL`).
+    let ttl = crate::ip_sysctl::default_ttl(net_ns_id);
+    let rx = crate::icmp_err::ErrorRx::now(this_host, 1, ttl, quoted[1] & 0x1e | 0xc0);
+    let error = (DEST_UNREACH, HOST_UNREACH);
+    crate::icmp_sock::deliver_error_rx(net_ns_id, this_host, error, &icmp, rx);
 }
 
 /// Bind a new UDP socket to `local`. If `local.port == 0`, a
@@ -677,6 +687,7 @@ fn udp_send_inner(
     options: &UdpOptions,
     inet_id: Option<&AtomicU16>,
 ) -> Result<usize, UdpError> {
+    let optlen = options.ip_options.as_ref().map_or(0, |(opt, _)| opt.len());
     // The largest datagram IPv4 can carry: `__ip_append_data`
     // (`net/ipv4/ip_output.c:992`) refuses `length > IP_MAX_MTU(0xFFFF) -
     // sizeof(iphdr)` with EMSGSIZE, and `length` includes the 8-byte UDP
@@ -743,27 +754,29 @@ fn udp_send_inner(
     // a datagram above what IP_MTU_DISCOVER lets this socket send unfragmented
     // is EMSGSIZE. Linux's `ip_local_error` record is the socket layer's to
     // queue, with the MTU carried here.
-    let mtu = crate::ip_output::fragsize(ip_pmtudisc, iface.mtu);
+    let (mtu, ip_pmtudisc) = crate::ip_output::fragsize(net_ns_id, dst.ip, ip_pmtudisc, iface.mtu);
     let udp_len = UDP_HDR_LEN + payload.len();
     // A GSO send is appended against `IP_MAX_MTU`, not the path MTU
     // (`__ip_append_data`: `mtu = cork->gso_size ? IP_MAX_MTU : fragsize`).
     let appended = if options.gso_size != 0 {
-        crate::ip_output::append_check_gso(mtu, udp_len)
+        crate::ip_output::append_check_gso(mtu, udp_len + optlen)
     } else {
-        crate::ip_output::append_check(ip_pmtudisc, mtu, udp_len)
+        crate::ip_output::append_check(ip_pmtudisc, mtu, udp_len + optlen)
     };
     match appended {
         Ok(()) => {}
         Err(crate::ip_output::AppendError::NetUnreach) => return Err(UdpError::NoInterface),
         Err(crate::ip_output::AppendError::MsgSize { info }) => {
-            return Err(UdpError::LocalMsgSize { info })
+            return Err(UdpError::LocalMsgSize {
+                info: info - optlen as u32,
+            })
         }
     }
     // `udp_send_skb`: the GSO checks run on the built skb, before
     // `ip_send_skb` reaches the neighbour layer.
     let segment = if options.gso_size != 0 {
         match crate::udp_gso::gso_check(
-            IPV4_HDR_LEN,
+            IPV4_HDR_LEN + optlen,
             payload.len(),
             options.gso_size,
             mtu,
@@ -817,6 +830,7 @@ fn udp_send_inner(
     let mut pooled = if !segment
         && !matches!(pending_neighbor, Some(Err(_)))
         && ip_total <= mtu as usize
+        && options.ip_options.is_none()
         && iface.zero_copy_tx()
     {
         let flow = crate::iface::Ipv4Flow {
@@ -859,16 +873,17 @@ fn udp_send_inner(
     if ip_tos != 0 {
         frame[ETH_HDR_LEN + 1] = ip_tos;
     }
-    if ip_ttl != 0 {
-        frame[ETH_HDR_LEN + 8] = ip_ttl;
-    }
+    frame[ETH_HDR_LEN + 8] = match ip_ttl {
+        0 => crate::ip_sysctl::default_ttl(net_ns_id),
+        ttl => ttl,
+    };
     // `__ip_make_skb`: the DF bit from IP_MTU_DISCOVER and the datagram's
     // size, then `ip_select_ident`.
     crate::ip_output::make_header(
         net_ns_id,
         &mut frame[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN],
         ip_pmtudisc,
-        mtu,
+        mtu - optlen as u32,
         inet_id,
     );
     set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN]);
@@ -900,6 +915,13 @@ fn udp_send_inner(
         frame[udp_off + 6..udp_off + 8].copy_from_slice(&cs.to_be_bytes());
     }
 
+    if let Some((opt, destination)) = &options.ip_options {
+        built = opt.insert(frame, ETH_HDR_LEN, *destination);
+    }
+    let frame = match pooled.as_mut() {
+        Some(f) => f.payload_mut(),
+        None => &mut built[..],
+    };
     // LOCAL_OUT / POST_ROUTING see the whole datagram; `ip_finish_output`
     // fragments after them.
     let verdict =
@@ -1368,7 +1390,7 @@ pub fn deliver_icmp_error_in(
     orig_src_ip: [u8; 4],
     orig_src_port: u16,
     err: SockError,
-) {
+) -> bool {
     let candidates: Vec<Arc<UdpSocket>> = {
         PORTS[port_shard(orig_src_port)]
             .entries
@@ -1386,9 +1408,12 @@ pub fn deliver_icmp_error_in(
             .map(|(_, s)| s.clone())
             .collect()
     };
+    let mut accepts_pmtu = false;
     for sock in candidates {
         sock.err_queue.lock().push_back(err.clone());
+        accepts_pmtu |= crate::ip_output::ip_sk_accept_pmtu(sock.options.lock().ip_pmtudisc);
     }
+    accepts_pmtu
 }
 
 // ── Tests ──────────────────────────────────────────────────────────

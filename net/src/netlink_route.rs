@@ -1592,6 +1592,8 @@ struct ClonedRoute {
     mark: u32,
     /// As the reader numbers it.
     uid: Option<u32>,
+    /// What an ICMP error said of the way.
+    known: Option<crate::ip_pmtu::PathMtu>,
 }
 
 /// What an RTM_GETROUTE asks for.
@@ -1703,6 +1705,7 @@ fn getroute(
         tos,
         mark: by.mark,
         uid,
+        known: None,
     };
     // `ip_route_output_key_hash_rcu`: no destination is the loopback address
     // (`fl4->daddr = fl4->saddr = htonl(INADDR_LOOPBACK)`), a local route.
@@ -1754,6 +1757,7 @@ fn getroute(
         oif,
         table,
         rtn_type: RTN_UNICAST,
+        known: crate::ip_pmtu::known(net_ns_id, dst.0),
         ..shown
     })
 }
@@ -1761,10 +1765,9 @@ fn getroute(
 /// `rt_fill_info` for an output route: rtm_dst_len 32, RTPROT_UNSPEC,
 /// RT_SCOPE_UNIVERSE, RTM_F_CLONED; RTA_TABLE, RTA_DST, [RTA_SRC], RTA_OIF,
 /// RTA_PREFSRC (unless the query fixed the source, or for an input route),
-/// [RTA_GATEWAY], [RTA_MARK], [RTA_UID], [RTA_IIF] and RTA_CACHEINFO, in that
-/// order.
+/// [RTA_GATEWAY], [RTA_METRICS], [RTA_MARK], [RTA_UID], [RTA_IIF] and
+/// RTA_CACHEINFO, in that order.
 fn build_cloned_route(route: &ClonedRoute, seq: u32, pid: u32) -> Vec<u8> {
-    const RTA_CACHEINFO: u16 = 12;
     const RTM_F_CLONED: u32 = 0x200;
     let mut body = Vec::new();
     body.push(AF_INET);
@@ -1788,6 +1791,7 @@ fn build_cloned_route(route: &ClonedRoute, seq: u32, pid: u32) -> Vec<u8> {
     if let Some(gateway) = route.gateway {
         push_rtattr(&mut body, RTA_GATEWAY, &gateway);
     }
+    cached4::push_metrics(&mut body, route.known.as_ref());
     const RTA_MARK: u16 = 16;
     const RTA_UID: u16 = 25;
     if route.mark != 0 {
@@ -1799,8 +1803,7 @@ fn build_cloned_route(route: &ClonedRoute, seq: u32, pid: u32) -> Vec<u8> {
     if let Some(iif) = route.iif {
         push_rtattr(&mut body, RTA_IIF, &iif.to_ne_bytes());
     }
-    // `rtnl_put_cacheinfo`: struct rta_cacheinfo, nothing expiring.
-    push_rtattr(&mut body, RTA_CACHEINFO, &[0u8; 32]);
+    cached4::push_cacheinfo(&mut body, route.known.as_ref());
     frame_message(RTM_NEWROUTE, 0, seq, pid, &body)
 }
 
@@ -4773,6 +4776,7 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
 
 #[path = "netlink_route/bridge.rs"]
 pub(crate) mod bridge;
+mod cached4;
 #[path = "netlink_route/devices.rs"]
 mod devices;
 #[path = "netlink_route/dump.rs"]
@@ -4799,6 +4803,8 @@ mod tc;
 #[path = "netlink_route/tests.rs"]
 mod tests;
 
+#[cfg(any(test, feature = "kernel-test"))]
+mod cached4_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod dump_tests;
 #[cfg(any(test, feature = "kernel-test"))]

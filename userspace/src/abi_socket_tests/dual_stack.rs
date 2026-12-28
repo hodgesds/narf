@@ -17,6 +17,20 @@ use crate::abi_proc2_tests::read_proc_file;
 use crate::socket::SocketFile;
 use alloc::vec::Vec;
 
+mod alt_proto;
+mod diag;
+mod error_queue;
+mod headers;
+mod listener;
+mod original_dst;
+mod path_mtu;
+mod ping6;
+mod pkt_options;
+mod raw;
+mod receive_headers;
+mod send_messages;
+mod timestamps;
+
 const ANY6: [u8; 16] = [0; 16];
 const LOOP6: [u8; 16] = IN6ADDR_LOOPBACK;
 const LOOP4: [u8; 4] = [127, 0, 0, 1];
@@ -1126,6 +1140,7 @@ fn port_unreachable(local_port: u16) {
         info: 0,
         offender_ip: PEER,
         payload: Vec::new(),
+        rx: Default::default(),
     });
 }
 

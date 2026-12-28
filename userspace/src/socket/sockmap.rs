@@ -111,6 +111,11 @@ impl RingPsock {
         }
     }
 
+    /// Whether the writing end has sent its FIN, or either end an RST.
+    pub(super) fn fin(&self) -> bool {
+        self.fin.load(Ordering::SeqCst)
+    }
+
     /// The psock that takes the bytes written into this ring, if any.
     fn rx_psock(&self) -> Option<Arc<Psock>> {
         if !self.hooked.load(Ordering::Acquire) {

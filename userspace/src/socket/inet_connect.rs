@@ -254,6 +254,7 @@ impl SocketFile {
             oif: o.bindtodevice_index,
             priority: o.ext.priority,
             route_by: self.route_by(&o),
+            ip: o.ip_fields(),
             port_sharing,
             inet6: self.family() == AF_INET6,
             v6only: o.ipv6_v6only,
@@ -269,7 +270,7 @@ impl SocketFile {
                 Ok(source) => source,
                 Err(e) => return SocketOpResult::Err(e),
             };
-            let unheard = self.inet_connect_hooks(from, to, false);
+            let unheard = self.inet_connect_hooks(from, to, None);
             if claimed {
                 self.tcp_unclaim_port(from.port());
             }
@@ -317,12 +318,12 @@ impl SocketFile {
                 self.tcp_unclaim_port(from.port());
             }
         };
-        if let Some(result) = self.inet_connect_hooks(from, to, true) {
+        if let Some(result) = self.inet_connect_hooks(from, to, Some(listener)) {
             give_back();
             return result;
         }
         let (a_to_b, b_to_a) = self.tcp_loopback_rings();
-        let child = listener.tcp_child_within_host(to, dev);
+        let child = listener.tcp_child_within_host(self, to, dev);
         *child.state.lock() = child.joined_to(b_to_a.clone(), a_to_b.clone(), to, from);
         child.tcp_inherit_port(listener, to.ip().into(), to.port());
         if let Err(e) = listener.tcp_enqueue_child(child) {
@@ -343,17 +344,30 @@ impl SocketFile {
     }
 
     /// The socket that this listener will accept for a connection within the
-    /// host to `to` that arrives on device `dev` (`sk_clone_lock`): it starts
-    /// with the listener's timestamping state, device and IPV6_V6ONLY.
-    fn tcp_child_within_host(&self, to: SocketAddr, dev: u32) -> Arc<Self> {
+    /// host from `client` to `to` that arrives on device `dev` (`sk_clone_lock`):
+    /// it starts with the listener's options, timestamping state and device.
+    fn tcp_child_within_host(&self, client: &Self, to: SocketAddr, dev: u32) -> Arc<Self> {
         let child =
-            Self::with_protocol_in(self.family(), SOCK_STREAM, 0, self.net_ns_id(), false, None);
+            Self::with_protocol_in(self.family(), SOCK_STREAM, 0, self.net_ns_id(), true, None);
+        child.child_uid.store(self.sk_uid(), Ordering::Release);
         child.inherit_tstamp(self);
-        let (bound, v6only) = {
-            let o = self.options.lock();
-            (o.bindtodevice_index != 0, o.ipv6_v6only)
-        };
-        child.options.lock().ipv6_v6only = v6only;
+        let syn = client.options.lock().ip_fields();
+        let mut options = self.options.lock().clone();
+        let bound = core::mem::take(&mut options.bindtodevice_index) != 0;
+        // `net.ipv4.tcp_reflect_tos`.
+        let v6 = to.is_ipv6();
+        let fields = options.ip_fields();
+        let fields = fields.of_child(self.net_ns_id(), v6, if v6 { syn.tclass } else { syn.tos });
+        *child.packets_within_host.lock() = Some(pkt_options::of_accepted(
+            self.net_ns_id(),
+            &syn,
+            &fields,
+            to,
+            dev,
+        ));
+        options.ip_tos = u32::from(fields.tos);
+        options.ext.ipv6_tclass = i32::from(fields.tclass);
+        *child.options.lock() = options;
         // The device of `ir_iif`, as for a connection from elsewhere.
         if bound || matches!(to.ip(), IpAddr::V6(ip) if inet6_is_link_local(&ip.octets())) {
             child.set_device_option(dev);

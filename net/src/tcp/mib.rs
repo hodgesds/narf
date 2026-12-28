@@ -47,6 +47,9 @@ pub enum Mib {
     /// `ListenDrops`: connection requests a listener dropped, for that or
     /// another reason.
     ListenDrops,
+    /// `TCPMinTTLDrop`: segments with a lower TTL or hop limit than the socket
+    /// asks for.
+    MinTtlDrop,
     /// `TCPReqQFullDoCookies`: SYNs answered with a cookie because of the SYN
     /// queue or `net.ipv4.tcp_syncookies` = 2.
     ReqQFullDoCookies,
@@ -167,6 +170,7 @@ const NAMES: [&str; COUNT] = [
     "PAWSTimewait",
     "ListenOverflows",
     "ListenDrops",
+    "TCPMinTTLDrop",
     "TCPReqQFullDoCookies",
     "TCPReqQFullDrop",
     "TCPOFOQueue",
@@ -231,7 +235,7 @@ pub(crate) fn count(t: &Tcb, counter: Mib, n: u32) {
     }
 }
 
-fn add(net_ns_id: u64, counter: Mib, n: u32) {
+pub(super) fn add(net_ns_id: u64, counter: Mib, n: u32) {
     let n = u64::from(n);
     if net_ns_id == 0 {
         INIT_NET[counter as usize].fetch_add(n, Ordering::Relaxed);

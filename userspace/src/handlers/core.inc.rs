@@ -1732,6 +1732,7 @@ pub fn init_per_task_state() {
     crate::perf_event::install_bpf_ops();
     // `net.ipv4.ip_local_port_range` and its like; same reasoning.
     crate::local_port_files::install();
+    crate::ip_sysctl_files::install();
     // `no_file_caps` and `/sys/kernel/fscaps`; same reasoning.
     crate::file_caps::install();
     // `/proc/net/vlan` (8021q's `vlan_proc_init`); same reasoning.
@@ -1744,6 +1745,9 @@ pub fn init_per_task_state() {
         "net/unix",
         crate::socket::proc_sockets::render_unix,
     );
+    // `/proc/net/icmp` (`ping_proc_init`), `/proc/net/icmp6` (`pingv6_init`).
+    narf_filesystem::procfs::net::register_table("net/icmp", crate::socket::ping::render_icmp);
+    narf_filesystem::procfs::net::register_table("net/icmp6", crate::socket::ping::render_icmp6);
     // `/proc/net/tls_stat` (`tls_proc_init`).
     narf_filesystem::procfs::net::register_table("net/tls_stat", crate::socket::render_tls_stat);
     // `/proc/net/xfrm_stat` (`xfrm_proc_init`).

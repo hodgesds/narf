@@ -996,6 +996,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
         let Some(crate::ip_fragment::Reassembled {
             packet: mut whole,
             csum_unnecessary,
+            frag_max_size,
             ..
         }) = crate::ip_fragment::ip_defrag_csum(net_ns_id, iface_in, ctx.packet(), csum.l4)
         else {
@@ -1018,7 +1019,8 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
         if l3s.is_some() {
             crate::ipvlan::nf_input(to_dev, ctx.packet().len());
         }
-        local_deliver_finish(to_ns, to_dev, eth, ctx.packet(), csum_unnecessary);
+        let packet = (ctx.packet(), frag_max_size);
+        local_deliver_finish(to_ns, to_dev, eth, packet, csum_unnecessary);
         return;
     }
 
@@ -1029,7 +1031,8 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     if l3s.is_some() {
         crate::ipvlan::nf_input(to_dev, ctx.packet().len());
     }
-    local_deliver_finish(to_ns, to_dev, eth, ctx.packet(), ctx.csum_unnecessary);
+    let packet = (ctx.packet(), ctx.frag_max_size);
+    local_deliver_finish(to_ns, to_dev, eth, packet, ctx.csum_unnecessary);
 }
 
 /// Packets dropped by reverse-path filtering (Linux `LINUX_MIB_IPRPFILTER`,
@@ -1095,13 +1098,17 @@ fn local_deliver_finish(
     net_ns_id: u64,
     iface_in: &str,
     eth: &pkt::EthHeader,
-    body: &[u8],
+    (body, frag_max_size): (&[u8], usize),
     csum_verified: bool,
 ) {
     let (ip, payload) = match parse_ipv4(body) {
         Some(t) => t,
         None => return,
     };
+    let _headers = (ip.protocol != IP_PROTO_TCP).then(|| {
+        let headers = crate::rx_headers::RxHeaders::of_ipv4(frag_max_size as u32);
+        crate::rx_headers::RxHeadersScope::enter(headers)
+    });
     if let Some(protocol) = crate::icmp_sock::raw::Protocol::from_number(u32::from(ip.protocol)) {
         // Linux raw_local_deliver runs before the transport validates its
         // header. UDP datagram sockets still receive through handle_udp.
@@ -1132,12 +1139,17 @@ fn local_deliver_finish(
                 return;
             }
             // The arrival device (`inet_iif`) for SO_BINDTODEVICE matching.
-            crate::tcp::core::handle_segment_on(
+            crate::tcp::core::handle_segment_from(
                 net_ns_id,
                 ip.src_ip,
                 ip.dst_ip,
                 payload,
-                iface::ifindex_of(iface_in).unwrap_or(0),
+                crate::tcp::ip_fields::Arrived {
+                    dif: iface::ifindex_of(iface_in).unwrap_or(0),
+                    ttl,
+                    tos,
+                    flow_label: 0,
+                },
             )
         }
         IP_PROTO_UDP => handle_udp(

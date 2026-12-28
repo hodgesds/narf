@@ -44,6 +44,7 @@ use crate::tcp::sack::SackBlock;
 use crate::tcp::state_machine::TcpState;
 
 mod dual_stack;
+mod ip_fields;
 
 static CAPTURE: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
 

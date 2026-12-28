@@ -3,9 +3,59 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Linux IPv4 raw ICMP and UDP send and local input (net/ipv4/raw.c).
+use super::send_ctl::{HeaderOptions, Ipc4};
 use super::*;
+use narf_net::icmp_sock::EchoSendOpts;
+use narf_net::sock_tstamp::TxReq;
 
 impl SocketFile {
+    /// What this raw or ping socket, which is bound to `src`, 0 for no address, sends a
+    /// message for `dst` with (`raw_sendmsg`, `ping_v4_sendmsg`).
+    pub(super) fn raw_send_opts(
+        &self,
+        ipc: &Ipc4,
+        src: u32,
+        dst: u32,
+        ip_options: Option<HeaderOptions>,
+    ) -> EchoSendOpts {
+        let own = self.options.lock().ext.priority;
+        let priority = self.send_priority4(ipc.tos, own);
+        let o = self.options.lock();
+        let multicast = sockopt::is_multicast_v4(dst);
+        let (group_oif, group_src) = (o.ext.ip_mc_index, o.ext.ip_mc_addr);
+        let src = match ipc.source.unwrap_or(src) {
+            0 if multicast => group_src,
+            src => src,
+        };
+        let last_oif = if multicast {
+            group_oif
+        } else {
+            o.ext.ip_uc_index
+        };
+        let oif = [ipc.oif, o.bindtodevice_index, last_oif]
+            .into_iter()
+            .find(|dev| *dev != 0);
+        let socket = self.route_by(&o);
+        let ttl = if multicast {
+            o.ip_multicast_ttl as u8
+        } else {
+            o.ttl(self.net_ns_id())
+        };
+        EchoSendOpts {
+            src: (src != 0).then(|| src.to_be_bytes()),
+            oif: oif.unwrap_or(0),
+            priority,
+            route_by: narf_net::route::RouteBy {
+                tos: ipc.tos.unwrap_or(socket.tos),
+                mark: ipc.mark.unwrap_or(socket.mark),
+                ..socket
+            },
+            ttl: Some(ipc.ttl.unwrap_or(ttl)),
+            onlink: o.ext.dontroute || ipc.is_strict(),
+            ip_options,
+        }
+    }
+
     pub(super) fn send_raw_ipv4(
         &self,
         protocol: narf_net::icmp_sock::raw::Protocol,
@@ -14,36 +64,65 @@ impl SocketFile {
         src: u32,
         connected: bool,
     ) -> SocketOpResult {
-        use narf_net::icmp_sock::{raw, EchoSendOpts, IcmpError2};
-        let priority = self.send_priority();
+        use narf_net::icmp_sock::{raw, IcmpError2};
+        let ipc = match self.ip_cmsg_send(&self.take_send_ip_cmsg()) {
+            Ok(ipc) => ipc,
+            Err(e) => return SocketOpResult::Err(e),
+        };
+        let hdrincl = self.options.lock().ext.ip_hdrincl;
+        // Whoever gives the header gives its options.
+        if hdrincl && ipc.options.is_some() {
+            return SocketOpResult::Err(SockError::InvalidArg);
+        }
+        let (dst, ip_options) = match ipc.route_to(dst) {
+            Ok(route) => route,
+            Err(e) => return SocketOpResult::Err(e),
+        };
+        let route = self.raw_send_opts(&ipc, src, dst, ip_options);
         let options = {
             let o = self.options.lock();
             raw::SendOptions {
-                route: EchoSendOpts {
-                    priority,
-                    src: (src != 0).then(|| src.to_be_bytes()),
-                    oif: if o.bindtodevice_index != 0 {
-                        o.bindtodevice_index
-                    } else {
-                        o.ext.ip_uc_index
-                    },
-                    route_by: self.route_by(&o),
-                },
-                ttl: o.ip_ttl as u8,
-                tos: o.ip_tos as u8,
-                hdrincl: o.ext.ip_hdrincl,
+                ttl: route.ttl.unwrap_or_else(|| o.ttl(self.net_ns_id())),
+                tos: route.route_by.tos,
+                route,
+                hdrincl,
+                flow_protocol: ipc.protocol,
                 pmtudisc: o.ext.ip_pmtudisc,
                 nodefrag: o.ext.ip_nodefrag,
             }
         };
-        match raw::send(
+        // `sock_alloc_send_pskb`.
+        if let Some(error) = self.take_pending_error() {
+            return SocketOpResult::Err(error);
+        }
+        // `skb_setup_tx_timestamp`, `ip_append_data`.
+        let sockc = self.send_sockc();
+        let tstamp = if hdrincl {
+            TxReq::sock_tx_timestamp(&self.tstamp, &sockc)
+        } else {
+            TxReq::ip_append(&self.tstamp, &sockc)
+        };
+        let sent = raw::send(
             protocol,
             self.net_ns_id(),
             dst.to_be_bytes(),
             data,
             options,
             connected.then_some(&self.inet_id),
-        ) {
+            tstamp.clone(),
+        );
+        // What has no route or is too long takes no key.
+        let refused = matches!(
+            sent,
+            Err(IcmpError2::Route(_)
+                | IcmpError2::NetworkUnreachable
+                | IcmpError2::LocalMsgSize { .. }
+                | IcmpError2::MsgTooLong)
+        );
+        if let Some(req) = tstamp.filter(|_| refused) {
+            req.abort(&sockc);
+        }
+        match sent {
             Ok(()) => SocketOpResult::Ok(data.len() as u64),
             Err(IcmpError2::LocalMsgSize { info }) => {
                 self.ip_local_error(errno::EMSGSIZE as u32, dst, 0, info);
@@ -167,6 +246,7 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, byt
                 tstamp_ns: rx_tstamp_now_ns(),
                 hwtstamp_ns: narf_net::sock_tstamp::current_rx_hwtstamp(),
                 pkt_len: (narf_net::pkt::ETH_HDR_LEN + bytes.len()) as u32,
+                frag_max: narf_net::rx_headers::current().frag_max,
             }),
         });
         *rx_bytes += kept.len() + narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD;

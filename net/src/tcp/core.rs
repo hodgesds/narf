@@ -48,7 +48,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::net::{IpAddr, SocketAddr};
 use core::ops::Bound;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_capabilities::{Cap, Grant};
@@ -153,7 +153,9 @@ fn rxtx_note_tx() {
         );
     }
 }
+use super::ip_fields::{self, Arrived, IpFields};
 use super::mib::{self, Mib};
+use super::pkt_options::{self, Packets};
 use super::sack::{SackBlock, SackBook, SenderScoreboard};
 use super::socket_buf::{RecvBuf, SendBuf, DEFAULT_RCV_BUF, DEFAULT_SND_BUF};
 use super::state_machine::{DropCause, Shutdown, TcpState};
@@ -268,6 +270,15 @@ pub struct Tcb {
     /// `sk_mark`, `sk_uid` and `sk_tos`, by which the rules route the segments.
     /// A passive child has those of its listener (`inet_csk_route_req`).
     pub route_by: crate::route::RouteBy,
+    /// What the socket says for IP headers. A passive child has that of its
+    /// listener ([`IpFields::of_child`]).
+    pub ip: IpFields,
+    /// What `IP_PKTOPTIONS` and `IPV6_2292PKTOPTIONS` say.
+    pub(super) packets: Packets,
+    /// `inet->inet_id`: the identification of the next IPv4 segment.
+    pub(super) ip_id: AtomicU16,
+    /// The type of service or traffic class of the segment that came last.
+    pub(super) rcv_tos: u8,
     /// Who may be bound to the local port beside this connection.
     pub port_sharing: PortSharing,
     /// The local port came from a bind(), this connection's or its
@@ -340,9 +351,11 @@ pub struct Tcb {
     pub tx_wait_since_cycles: u64,
     /// Refusals since the connection last got a segment into its device.
     pub tx_refused_in_row: u32,
-    /// The path MTU to an IPv6 peer that a Packet Too Big told us, and when
-    /// it is forgotten (monotonic ns).
-    pub path_mtu6: Option<(u32, u64)>,
+    /// The MTU of the way to the peer that an ICMP error told us, and when it is
+    /// forgotten.
+    pub path_mtu: Option<crate::ip_pmtu::PathMtu>,
+    /// [`crate::ip_pmtu::generation`] when that was looked up.
+    pub path_mtu_seen: u32,
     /// `!ip6_sk_accept_pmtu`: IPV6_PMTUDISC_{INTERFACE,OMIT} is set, and no
     /// Packet Too Big is believed.
     pub ignores_path_mtu: bool,
@@ -576,6 +589,8 @@ struct Way {
     /// which is answered, or of the route so far. 0 for none.
     dif: u32,
     by: crate::route::RouteBy,
+    /// The type of service or traffic class of the segment that is answered.
+    tos: u8,
 }
 
 impl Way {
@@ -1068,7 +1083,11 @@ fn neigh_failed(arc: &Arc<IrqSafeSpinLock<Tcb>>, frame: &[u8]) {
     let Some((seq, ..)) = segment_span(frame, v6) else {
         return;
     };
-    apply_icmp_error(arc, errno::EHOSTUNREACH as i32, seq);
+    if let Some(id) = super::icmp_error::opening(arc, seq) {
+        let net_ns_id = arc.lock().net_ns_id;
+        super::icmp_error::next_hop_failed(net_ns_id, id, &frame[ETH_HDR_LEN..]);
+    }
+    apply_icmp_error(arc, errno::EHOSTUNREACH as i32, seq, true);
 }
 
 // ── per-connection timer (timer_list) ─────────────────────────────
@@ -1327,6 +1346,10 @@ impl Tcb {
             oif: 0,
             priority: 0,
             route_by: crate::route::RouteBy::default(),
+            ip: IpFields::default(),
+            packets: Packets::default(),
+            ip_id: AtomicU16::new(crate::ip_output::get_random_u16()),
+            rcv_tos: 0,
             port_sharing: PortSharing::default(),
             port_bound: false,
             max_pacing_rate: u64::MAX,
@@ -1355,7 +1378,8 @@ impl Tcb {
             xmit_again: false,
             tx_wait_since_cycles: 0,
             tx_refused_in_row: 0,
-            path_mtu6: None,
+            path_mtu: None,
+            path_mtu_seen: 0,
             ignores_path_mtu: false,
             tx_wait_start_cycles: 0,
             rtt: recovery::init_rtt(),
@@ -1524,9 +1548,7 @@ impl Tcb {
     pub fn with_net_ns(mut self, net_ns_id: u64) -> Self {
         self.net_ns_id = net_ns_id;
         self.mem.set_net_ns(net_ns_id);
-        if self.is_ipv6 {
-            self.path_mtu6 = crate::ipv6_stack::path_mtu_to(net_ns_id, &self.remote_addr6);
-        }
+        super::pmtu::look(&mut self);
         self
     }
 
@@ -1687,7 +1709,7 @@ fn conn_map_rebind<K: Ord + Copy>(
 }
 
 #[inline]
-fn conn_key(
+pub(super) fn conn_key(
     net_ns_id: u64,
     remote: [u8; 4],
     remote_port: u16,
@@ -1758,7 +1780,7 @@ fn conn_index6_lookup(key: ConnKey6) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
 }
 
 /// See [`conn_map_get`].
-fn conn_index6_on(key: ConnKey6, dif: u32) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
+pub(super) fn conn_index6_on(key: ConnKey6, dif: u32) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
     CONN_INDEX6
         .lock()
         .as_ref()
@@ -1837,7 +1859,7 @@ fn conn_index_lookup(key: ConnKey) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
 }
 
 /// See [`conn_map_get`].
-fn conn_index_on(key: ConnKey, dif: u32) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
+pub(super) fn conn_index_on(key: ConnKey, dif: u32) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
     let g = CONN_INDEX[conn_shard(&key)].lock();
     g.as_ref().and_then(|m| conn_map_get(m, key, dif))
 }
@@ -2987,6 +3009,8 @@ pub struct Tcb6Snapshot {
     pub retrnsmt: u32,
     /// `ipv6_only_sock` of a listener.
     pub v6only: bool,
+    /// `sk_max_ack_backlog` of a listener.
+    pub backlog: u32,
 }
 
 /// Authoritative subset of Linux `struct tcp_info`. Fields absent here are
@@ -3061,7 +3085,7 @@ pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
         snd_mss: send_mss(&t),
         rcv_mss: t.opts.our_mss as u32,
         unacked: t.retx_queue.len().min(u32::MAX as usize) as u32,
-        pmtu: mtu6(&t).unwrap_or(1500),
+        pmtu: super::pmtu::mtu(&t).unwrap_or(1500),
         rtt_us: (t.rtt.srtt_ns / 1_000).min(u32::MAX as u64) as u32,
         // `tp->mdev_us >> 2`.
         rttvar_us: (t.rtt.mdev_ns / 4_000).min(u32::MAX as u64) as u32,
@@ -3190,9 +3214,7 @@ pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<TcbSnapshot> {
                 remote_port: t.remote_port,
                 state_code: tcp_state_code(t.state),
                 tx_queue: t.send_buf.len() as u32,
-                // RecvBuf exposes free_window; rx_queue is the in-order
-                // bytes waiting for the user, i.e. limit - free_window.
-                rx_queue: (t.recv_buf.limit as u32).saturating_sub(t.recv_buf.free_window()),
+                rx_queue: waiting(&t),
                 retrnsmt: t.rto_count,
                 timer_active,
                 timer_expires: if deadline == 0 {
@@ -3223,6 +3245,15 @@ pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<TcbSnapshot> {
         }
     }
     out
+}
+
+/// What waits for the user at a socket (`get_tcp4_sock`): the bytes received in order,
+/// which are what the window is short of its limit, or a listener's connections.
+fn waiting(tcb: &Tcb) -> u32 {
+    if tcb.state == TcpState::Listen {
+        return tcb.accept_queue.len() as u32;
+    }
+    (tcb.recv_buf.limit as u32).saturating_sub(tcb.recv_buf.free_window())
 }
 
 pub fn snapshot6_in(net_ns_id: u64) -> alloc::vec::Vec<Tcb6Snapshot> {
@@ -3296,9 +3327,10 @@ pub fn connections_from(
             remote_port: tcb.remote_port,
             state_code: tcp_state_code(tcb.state),
             tx_queue: tcb.send_buf.len().min(u32::MAX as usize) as u32,
-            rx_queue: (tcb.recv_buf.limit as u32).saturating_sub(tcb.recv_buf.free_window()),
+            rx_queue: waiting(&tcb),
             retrnsmt: tcb.rto_count,
             v6only: tcb.v6only,
+            backlog: tcb.backlog.min(u32::MAX as usize) as u32,
         });
         let at = TcbPlace {
             shard: from.shard,
@@ -3505,6 +3537,8 @@ pub struct ConnectOptions {
     pub priority: u32,
     /// `sk_mark`, `sk_uid` and `sk_tos` of the connecting socket.
     pub route_by: crate::route::RouteBy,
+    /// What that socket says for IP headers.
+    pub ip: IpFields,
     /// Who may be bound to the local port beside the connection.
     pub port_sharing: PortSharing,
     /// The connecting socket is an AF_INET6 one. An IPv4 peer is one at a
@@ -3580,8 +3614,8 @@ pub fn connect_start_in(
     let way = Way {
         net_ns_id,
         oif: options.oif,
-        dif: 0,
         by: options.route_by,
+        ..Way::default()
     };
     let peer = (remote_addr, remote_port);
     let bound_addr = options.local_addr.unwrap_or([0; 4]);
@@ -3639,6 +3673,7 @@ pub fn connect_start_in(
         tcb.oif = options.oif;
         tcb.priority = options.priority;
         tcb.route_by = options.route_by;
+        ip_fields::set(&mut tcb, options.ip);
         tcb.port_bound = options.local_port != 0;
         tcb.port_sharing = options.port_sharing;
         tcb.v4_mapped = options.inet6;
@@ -3833,8 +3868,8 @@ pub(crate) fn queued_bytes(id: u32) -> usize {
     }
 }
 
-/// `sk->sk_err = err` for connection `id`, which reports it once.
-pub(crate) fn set_sk_err(id: u32, err: i32) {
+/// `sk->sk_err = err` for connection `id`, which reports it once; 0 takes it back.
+pub fn set_sk_err(id: u32, err: i32) {
     if let Some(t) = lookup_tcb(id) {
         t.lock().sk_err = err;
     } else if let Some(ts) = TOMBSTONES.lock().as_mut().and_then(|m| m.get_mut(&id)) {
@@ -3970,6 +4005,7 @@ pub fn connect6_start_in(
         tcb.v6only = options.v6only;
         tcb.oif = options.oif;
         tcb.route_by = options.route_by;
+        ip_fields::set(&mut tcb, options.ip);
         tcb.priority = options.priority;
         tcb.port_bound = options.local_port != 0;
         tcb.port_sharing = options.port_sharing;
@@ -4005,8 +4041,9 @@ pub fn loopback_is_hooked(net_ns_id: u64, to: IpAddr) -> bool {
 
 /// Whether the netfilter hooks let the handshake of a connection of this host
 /// to itself through, which the socket layer makes without segments on `lo`:
-/// the SYN and its answer, a reset where nothing is `listening`, each out of
-/// `lo` and back in.
+/// the SYN and its answer, a reset where there is no `listener`, each out of
+/// `lo` and back in. `ours` and `listener` say what the two sockets put into IP
+/// headers.
 ///
 /// The last ACK is not shown to them: connection tracking would then keep the
 /// connection for days, since no FIN follows it.
@@ -4014,21 +4051,26 @@ pub fn loopback_handshake_passes(
     net_ns_id: u64,
     from: SocketAddr,
     to: SocketAddr,
-    listening: bool,
+    ours: IpFields,
+    listener: Option<IpFields>,
 ) -> bool {
     if !loopback_is_hooked(net_ns_id, to.ip()) {
         return true;
     }
     let (from, to) = loopback_ends(from, to);
     let iss = tsval_now();
-    let (answer, seq) = if listening {
-        (FLAG_SYN | FLAG_ACK, iss)
-    } else {
-        (FLAG_RST | FLAG_ACK, 0)
+    let v6 = to.is_ipv6();
+    let (answer, seq, theirs) = match listener {
+        Some(fields) => {
+            let syn_tos = if v6 { ours.tclass } else { ours.tos };
+            let fields = fields.of_child(net_ns_id, v6, syn_tos);
+            (FLAG_SYN | FLAG_ACK, iss, fields)
+        }
+        None => (FLAG_RST | FLAG_ACK, 0, ours.of_reset()),
     };
     let ack = iss.wrapping_add(1);
-    loopback_segment_passes(net_ns_id, from, to, iss, 0, FLAG_SYN)
-        && loopback_segment_passes(net_ns_id, to, from, seq, ack, answer)
+    loopback_segment_passes(net_ns_id, from, to, iss, 0, FLAG_SYN, ours)
+        && loopback_segment_passes(net_ns_id, to, from, seq, ack, answer, theirs)
 }
 
 /// Whether the netfilter hooks let a segment without data out of `lo` and back
@@ -4040,6 +4082,7 @@ fn loopback_segment_passes(
     seq: u32,
     ack: u32,
     flags: u8,
+    fields: IpFields,
 ) -> bool {
     let (options, window) = if flags & FLAG_SYN != 0 {
         let policy = SynOptionPolicy::from_sysctls();
@@ -4051,7 +4094,7 @@ fn loopback_segment_passes(
     };
     let (sport, dport) = (from.port(), to.port());
     let mac = [0; 6];
-    let frame = match (from.ip(), to.ip()) {
+    let mut frame = match (from.ip(), to.ip()) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => build_frame(
             mac,
             mac,
@@ -4088,6 +4131,7 @@ fn loopback_segment_passes(
         // `loopback_ends` leaves none of these.
         _ => return false,
     };
+    fields.write(net_ns_id, &mut frame[ETH_HDR_LEN..]);
     crate::netfilter::loopback_passes(net_ns_id, &frame[ETH_HDR_LEN..])
 }
 
@@ -4135,6 +4179,7 @@ pub fn connect_unheard_in(
         tcb.v4_mapped = options.inet6 && !tcb.is_ipv6;
         tcb.v6only = options.v6only;
         tcb.priority = options.priority;
+        ip_fields::set(&mut tcb, options.ip);
         tcb.port_bound = options.local_port != 0;
         tcb.port_sharing = options.port_sharing;
         tcb.state = TcpState::SynSent;
@@ -5290,6 +5335,19 @@ pub fn set_priority(id: u32, priority: u32) -> Result<(), ()> {
     Ok(())
 }
 
+/// `IP_TTL`, `IP_TOS`, `IP_MINTTL`, `IP_MTU_DISCOVER` and what IPv6 has for them,
+/// on a connection or a listener: for every segment from now on.
+pub fn set_ip_fields(id: u32, fields: IpFields) {
+    if let Some(arc) = lookup_tcb(id) {
+        ip_fields::set(&mut arc.lock(), fields);
+    }
+}
+
+/// What connection or listener `id` has for them.
+pub fn ip_fields_of(id: u32) -> Option<IpFields> {
+    lookup_tcb(id).map(|arc| arc.lock().ip)
+}
+
 /// Charge connection `id` to the memory cgroup of its socket: the one that
 /// connected or listened, or that `accept` made (`sk->sk_memcg`).
 pub fn set_memcg(id: u32, memcg: SockMemcg) {
@@ -5367,8 +5425,8 @@ fn way_of(t: &Tcb) -> Way {
     Way {
         net_ns_id: t.net_ns_id,
         oif: t.oif,
-        dif: 0,
         by: t.route_by,
+        ..Way::default()
     }
 }
 
@@ -5376,6 +5434,11 @@ fn way_of(t: &Tcb) -> Way {
 /// for none.
 pub fn bound_device(id: u32) -> u32 {
     lookup_tcb(id).map_or(0, |arc| arc.lock().oif)
+}
+
+/// `sk_mark` of connection or listener `id`.
+pub(crate) fn mark_of(id: u32) -> u32 {
+    lookup_tcb(id).map_or(0, |arc| arc.lock().route_by.mark)
 }
 
 /// `SO_BINDTODEVICE` on a socket the stack holds (`sock_bindtoindex_locked`):
@@ -5492,8 +5555,41 @@ fn iface_for_tcb(t: &Tcb) -> Option<crate::iface::NetIfaceSnapshot> {
     route.ok().map(|(dev, _)| dev)
 }
 
+/// A segment of `t`, with what its socket says for the IP header.
 #[allow(clippy::too_many_arguments)]
 fn build_tcb_frame(
+    dev: &iface::NetIfaceSnapshot,
+    t: &Tcb,
+    src_mac: [u8; 6],
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    options: Vec<u8>,
+    payload: &[u8],
+    offload_csum: bool,
+    urgent_ptr: u16,
+) -> TxFrame {
+    let mut frame = build_unstamped_frame(
+        dev,
+        t,
+        src_mac,
+        seq,
+        ack,
+        flags,
+        window,
+        options,
+        payload,
+        offload_csum,
+        urgent_ptr,
+    );
+    ip_fields::stamp(t, flags, false, frame.bytes_mut());
+    frame
+}
+
+/// [`build_tcb_frame`] with the IP header of a socket that says nothing for it.
+#[allow(clippy::too_many_arguments)]
+fn build_unstamped_frame(
     dev: &iface::NetIfaceSnapshot,
     t: &Tcb,
     src_mac: [u8; 6],
@@ -5723,6 +5819,9 @@ fn emit_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool, our_ts: u32) -> bool
     };
     if arc.lock().is_ipv6 {
         mss = mss.min(iface.mtu.saturating_sub(60).max(MIN_MSS as u32) as u16);
+    } else {
+        // `ipv4_default_advmss`, `ip_rt_min_advmss`.
+        mss = mss.min(iface.mtu.saturating_sub(40).clamp(256, u32::from(u16::MAX)) as u16);
     }
     // For a SYN-ACK the TSecr must echo the peer's most recent TSval
     // (captured into `ts_recent` from the incoming SYN), NOT the ACK
@@ -5843,7 +5942,18 @@ fn acceptable_seq(t: &Tcb) -> u32 {
     }
 }
 
+/// `tcp_send_active_reset`.
 fn send_rst(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32, ack: u32, ack_flag: bool) {
+    send_rst_as(arc, seq, ack, ack_flag, false);
+}
+
+/// `tcp_v4_send_reset`, `tcp_v6_send_reset`: a reset as the answer to the segment
+/// that came last.
+fn answer_rst(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32, ack: u32, ack_flag: bool) {
+    send_rst_as(arc, seq, ack, ack_flag, true);
+}
+
+fn send_rst_as(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32, ack: u32, ack_flag: bool, answers: bool) {
     let iface = match iface_for_tcb(&arc.lock()) {
         Some(i) => i,
         None => return,
@@ -5853,19 +5963,24 @@ fn send_rst(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32, ack: u32, ack_flag: bool)
     } else {
         FLAG_RST
     };
-    let frame = build_tcb_frame(
-        &iface,
-        &arc.lock(),
-        iface.mac,
-        seq,
-        ack,
-        flags,
-        0,
-        Vec::new(),
-        &[],
-        iface.offloads.tx_checksum,
-        0,
-    );
+    let frame = {
+        let t = arc.lock();
+        let mut frame = build_unstamped_frame(
+            &iface,
+            &t,
+            iface.mac,
+            seq,
+            ack,
+            flags,
+            0,
+            Vec::new(),
+            &[],
+            iface.offloads.tx_checksum,
+            0,
+        );
+        ip_fields::stamp(&t, flags, answers, frame.bytes_mut());
+        frame
+    };
     emit_tcb_frame(arc, &iface, frame, offload_meta(&iface, None, false));
 }
 
@@ -5961,8 +6076,7 @@ fn send_data(
 /// options built 1512-byte IPv4 packets on a 1500-byte path: a real switch
 /// or NIC drops them, and the connection stalls into RTO.
 ///
-/// Over IPv6, whose routers do not fragment, the MTU of the way to the peer
-/// bounds it too (`tcp_sync_mss`).
+/// The MTU of the way to the peer bounds it too (`tcp_sync_mss`).
 pub(crate) fn send_mss(t: &Tcb) -> u32 {
     let opts = super::options::data_options_len(&t.opts, t.sack_book.pending()) as u32;
     path_mss(t).saturating_sub(opts).max(1)
@@ -5971,34 +6085,14 @@ pub(crate) fn send_mss(t: &Tcb) -> u32 {
 /// [`send_mss`] with the options counted in: what the peer and the path take.
 pub(crate) fn path_mss(t: &Tcb) -> u32 {
     let mut mss = u32::from(t.opts.peer_mss.max(super::options::MIN_MSS));
-    if let Some(mtu) = mtu6(t) {
-        mss = mss.min(mtu_to_mss6(mtu));
+    if let Some(mtu) = super::pmtu::mtu(t) {
+        mss = mss.min(super::pmtu::mss_of(t, mtu));
     }
     if t.loss.mtup_mss != 0 {
         // `tcp_sync_mss`: at most `icsk_mtup.search_low` while probing.
         mss = mss.min(t.loss.mtup_mss);
     }
     mss
-}
-
-/// `tcp_mtu_to_mss` over IPv6, options included.
-fn mtu_to_mss6(mtu: u32) -> u32 {
-    mtu.saturating_sub(40 + TCP_HDR_MIN as u32)
-        .max(u32::from(MIN_MSS))
-}
-
-/// `dst_mtu` of an IPv6 connection: the MTU of its device, or of the path if a
-/// Packet Too Big said that this is smaller.
-fn mtu6(t: &Tcb) -> Option<u32> {
-    if !t.is_ipv6 {
-        return None;
-    }
-    let link = t.egress.as_ref().map(|egress| egress.dev.mtu);
-    let path = t
-        .path_mtu6
-        .filter(|(_, expires_ns)| narf_scheduler::narf_time::monotonic_ns() < *expires_ns)
-        .map(|(mtu, _)| mtu);
-    link.into_iter().chain(path).min()
 }
 
 fn effective_advertised_window(t: &mut Tcb) -> u16 {
@@ -6724,7 +6818,8 @@ fn usable_window(t: &Tcb, probe: bool, mss: u32) -> u32 {
 /// data only; [`retransmit_lost`] resends.
 pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     let (id, writable_before) = {
-        let t = arc.lock();
+        let mut t = arc.lock();
+        super::pmtu::refresh(&mut t);
         (t.id, t.user_can_write())
     };
     // Cache the selected interface before segment sizing below. Otherwise the
@@ -7404,6 +7499,18 @@ pub fn handle_segment_in(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
 
 /// [`handle_segment_in`] for a segment that arrived on device `dif`.
 pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[u8], dif: u32) {
+    handle_segment_from(net_ns_id, src, dst, segment, Arrived::on(dif));
+}
+
+/// [`handle_segment_in`] for a segment that arrived as `rx` says (`tcp_v4_rcv`).
+pub fn handle_segment_from(
+    net_ns_id: u64,
+    src: [u8; 4],
+    dst: [u8; 4],
+    segment: &[u8],
+    rx: Arrived,
+) {
+    let dif = rx.dif;
     let (hdr, _hdr_len) = match TcpHeader::decode(segment) {
         Ok(t) => t,
         Err(_) => return,
@@ -7416,15 +7523,18 @@ pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
         if let Some(isn) = time_wait_accepts_syn(&arc, &hdr, segment) {
             if let Some(listen_arc) = listener() {
                 abort_tcb(&arc, 0, DropCause::Graceful);
-                accept_into_listen(&listen_arc, src, dst, &hdr, segment, dif, Some(isn));
+                accept_into_listen(&listen_arc, src, dst, &hdr, segment, rx, Some(isn));
                 return;
             }
+        }
+        if ip_fields::refuses(&arc, false, rx.ttl) {
+            return;
         }
         // `tcp_v4_do_rcv` → `sock_rps_save_rxhash(sk, skb)`.
         if crate::rps::rfs_needed() {
             crate::rps::sock_rps_save_rxhash(arc.lock().id);
         }
-        process_in_state(&arc, src, dst, &hdr, segment);
+        process_in_state(&arc, src, dst, &hdr, segment, rx);
         // An ESP-in-TCP stream (`TCP_ULP` "espintcp") parses what came in.
         if crate::xfrm::espintcp::any() {
             let id = arc.lock().id;
@@ -7440,7 +7550,7 @@ pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
     // LISTEN bucket: a listener on (dst | 0.0.0.0, dst_port) drives the
     // passive open and owns the connection until it is accepted.
     if let Some(listen_arc) = listener() {
-        accept_into_listen(&listen_arc, src, dst, &hdr, segment, dif, None);
+        accept_into_listen(&listen_arc, src, dst, &hdr, segment, rx, None);
         return;
     }
     // No connection and no listener: the port is CLOSED.
@@ -7448,6 +7558,7 @@ pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
     let way = Way {
         net_ns_id,
         dif,
+        tos: rx.tos,
         ..Way::default()
     };
     send_stateless_rst(&way, src, dst, &hdr, payload_len);
@@ -7457,6 +7568,18 @@ pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
 /// `inet6_lookup_listener` and `inet6_match` compare the device a socket is
 /// bound to.
 pub fn handle_segment6_on(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment: &[u8], dif: u32) {
+    handle_segment6_from(net_ns_id, src, dst, segment, Arrived::on(dif));
+}
+
+/// [`handle_segment6_on`] for a segment that arrived as `rx` says (`tcp_v6_rcv`).
+pub fn handle_segment6_from(
+    net_ns_id: u64,
+    src: [u8; 16],
+    dst: [u8; 16],
+    segment: &[u8],
+    rx: Arrived,
+) {
+    let dif = rx.dif;
     let (hdr, _) = match TcpHeader::decode(segment) {
         Ok(header) => header,
         Err(_) => return,
@@ -7467,14 +7590,24 @@ pub fn handle_segment6_on(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
         if let Some(isn) = time_wait_accepts_syn(&arc, &hdr, segment) {
             if let Some(listen_arc) = listener() {
                 abort_tcb(&arc, 0, DropCause::Graceful);
-                accept_into_listen6(&listen_arc, src, dst, &hdr, segment, dif, Some(isn));
+                accept_into_listen6(&listen_arc, src, dst, &hdr, segment, rx, Some(isn));
                 return;
             }
+        }
+        if ip_fields::refuses(&arc, true, rx.ttl) {
+            return;
         }
         if crate::rps::rfs_needed() {
             crate::rps::sock_rps_save_rxhash(arc.lock().id);
         }
-        process_in_state(&arc, [0; 4], [0; 4], &hdr, segment);
+        // The segment that opens a connection for a listener is not looked at.
+        let looked_at = pkt_options::wanted() && !is_opened_by_listener(&arc.lock());
+        process_in_state(&arc, [0; 4], [0; 4], &hdr, segment, rx);
+        if looked_at {
+            let payload_len = segment.len().saturating_sub(hdr.header_len as usize);
+            let end = hdr.sequence.wrapping_add(seg_len(&hdr, payload_len));
+            pkt_options::after_segment(&arc, end, rx);
+        }
         if crate::xfrm::espintcp::any() {
             let id = arc.lock().id;
             crate::xfrm::espintcp::after_segment(id, dif);
@@ -7486,12 +7619,13 @@ pub fn handle_segment6_on(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
         return;
     }
     if let Some(listener) = listener() {
-        accept_into_listen6(&listener, src, dst, &hdr, segment, dif, None);
+        accept_into_listen6(&listener, src, dst, &hdr, segment, rx, None);
         return;
     }
     let way = Way {
         net_ns_id,
         dif,
+        tos: rx.tos,
         ..Way::default()
     };
     let payload_len = segment.len().saturating_sub(hdr.header_len as usize);
@@ -7556,6 +7690,7 @@ fn send_stateless_rst6(
         false,
         0,
     );
+    ip_fields::stamp_answer(net_ns_id, way.tos & !3, &mut frame[ETH_HDR_LEN..]);
     if !crate::netfilter::ipv6_passes(
         net_ns_id,
         &crate::netfilter::HOOKS_OUT,
@@ -7604,6 +7739,13 @@ fn send_stateless_rst(way: &Way, src: [u8; 4], dst: [u8; 4], hdr: &TcpHeader, pa
             + (hdr.flags & FLAG_FIN != 0) as u32;
         (0, hdr.sequence.wrapping_add(seg_len), FLAG_RST | FLAG_ACK)
     };
+    // `ip_send_unicast_reply`: the answer has the type of service of the segment,
+    // without the ECN bits, and is routed by it.
+    let tos = way.tos & !3;
+    let way = &Way {
+        by: crate::route::RouteBy { tos, ..way.by },
+        ..*way
+    };
     let Ok(iface::Ipv4Egress {
         dev: iface,
         nexthop,
@@ -7631,6 +7773,7 @@ fn send_stateless_rst(way: &Way, src: [u8; 4], dst: [u8; 4], hdr: &TcpHeader, pa
         false,
         0,
     );
+    ip_fields::stamp_answer(way.net_ns_id, tos, &mut frame[ETH_HDR_LEN..]);
     if crate::tcp_stack::nf_tx_filter_in(
         way.net_ns_id,
         &iface.name,
@@ -7713,20 +7856,35 @@ struct ListenerParams {
     max_pacing_rate: u64,
     port_sharing: PortSharing,
     timers: InheritedTimers,
+    /// Those of the child.
+    ip: IpFields,
+    /// How the SYN arrived.
+    arrived: Arrived,
     /// `TCP_SKB_CB(skb)->tcp_tw_isn`: our initial sequence number when the SYN
     /// reopens a TIME-WAIT connection.
     tw_isn: Option<u32>,
 }
 
 impl ListenerParams {
-    /// For a segment that arrived on the device `dif`.
-    fn of(listen_arc: &Arc<IrqSafeSpinLock<Tcb>>, dif: u32, tw_isn: Option<u32>) -> Self {
+    /// For a segment, of IPv6 with `v6`, that arrived as `rx` says.
+    fn of(
+        listen_arc: &Arc<IrqSafeSpinLock<Tcb>>,
+        v6: bool,
+        rx: Arrived,
+        tw_isn: Option<u32>,
+    ) -> Self {
         let l = listen_arc.lock();
         Self {
             id: l.id,
             inet6: l.is_inet6(),
             v6only: l.v6only,
-            way: Way { dif, ..way_of(&l) },
+            way: Way {
+                dif: rx.dif,
+                tos: rx.tos,
+                ..way_of(&l)
+            },
+            ip: l.ip.of_child(l.net_ns_id, v6, rx.tos),
+            arrived: rx,
             priority: l.priority,
             max_pacing_rate: l.max_pacing_rate,
             port_sharing: l.port_sharing,
@@ -7740,6 +7898,9 @@ impl ListenerParams {
         child.v6only = self.v6only;
         child.oif = self.way.oif;
         child.route_by = self.way.by;
+        child.ip = self.ip;
+        let headers = crate::rx_headers::current();
+        child.packets = Packets::of_syn(self.ip.wanted, child.is_ipv6, self.arrived, &headers);
         child.priority = self.priority;
         child.max_pacing_rate = self.max_pacing_rate;
         // `__inet_inherit_port`.
@@ -7764,10 +7925,13 @@ fn accept_into_listen(
     dst: [u8; 4],
     hdr: &TcpHeader,
     segment: &[u8],
-    dif: u32,
+    rx: Arrived,
     tw_isn: Option<u32>,
 ) {
-    let listener = ListenerParams::of(listen_arc, dif, tw_isn);
+    if ip_fields::refuses(listen_arc, false, rx.ttl) {
+        return;
+    }
+    let listener = ListenerParams::of(listen_arc, false, rx, tw_isn);
     let step = listen_step(hdr.flags);
     match step {
         ListenStep::Ignore => {}
@@ -7785,7 +7949,7 @@ fn accept_into_listen(
                         return;
                     }
                     if let Some(child) = open_cookie_child4(&listener, src, dst, hdr, opts) {
-                        process_in_state(&child, src, dst, hdr, segment);
+                        process_in_state(&child, src, dst, hdr, segment, rx);
                     }
                     return;
                 }
@@ -7923,10 +8087,13 @@ fn accept_into_listen6(
     dst: [u8; 16],
     hdr: &TcpHeader,
     segment: &[u8],
-    dif: u32,
+    rx: Arrived,
     tw_isn: Option<u32>,
 ) {
-    let mut listener = ListenerParams::of(listen_arc, dif, tw_isn);
+    if ip_fields::refuses(listen_arc, true, rx.ttl) {
+        return;
+    }
+    let mut listener = ListenerParams::of(listen_arc, true, rx, tw_isn);
     // `tcp_v6_init_req`: a link-local peer is one only on the device its SYN
     // arrived on, so the connection is bound to that.
     listener.way.oif = listener.way.oif6(&src);
@@ -7947,7 +8114,7 @@ fn accept_into_listen6(
                         return;
                     }
                     if let Some(child) = open_cookie_child6(&listener, src, dst, hdr, opts) {
-                        process_in_state(&child, [0; 4], [0; 4], hdr, segment);
+                        process_in_state(&child, [0; 4], [0; 4], hdr, segment, rx);
                     }
                     return;
                 }
@@ -8084,6 +8251,11 @@ fn time_wait_accepts_syn(
     new.then(|| t.snd_nxt.wrapping_add(65535 + 2))
 }
 
+/// Whether `t` is a connection that a listener has not opened yet.
+fn is_opened_by_listener(t: &Tcb) -> bool {
+    t.state == TcpState::SynReceived && t.parent_listener.is_some()
+}
+
 /// State-aware processing of an arrived segment.
 fn process_in_state(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
@@ -8091,6 +8263,7 @@ fn process_in_state(
     dst: [u8; 4],
     hdr: &TcpHeader,
     segment: &[u8],
+    rx: Arrived,
 ) {
     let _ = (src, dst);
     let payload_off = hdr.header_len as usize;
@@ -8117,6 +8290,11 @@ fn process_in_state(
     // A segment refused here changes nothing, `ts_recent` included.
     let verdict = {
         let mut t = arc.lock();
+        t.rcv_tos = rx.tos;
+        if is_opened_by_listener(&t) {
+            let v6 = t.is_ipv6;
+            t.packets.open(v6, rx);
+        }
         match check_req(&t, hdr, payload.len(), parsed.timestamps) {
             ReqCheck::Pass => {
                 let tsval = parsed.timestamps.map(|(tsval, _)| tsval);
@@ -8125,7 +8303,7 @@ fn process_in_state(
             ReqCheck::Reset => {
                 drop(t);
                 if !returns_cookie(arc, hdr, &parsed) {
-                    send_rst(arc, hdr.acknowledgement, 0, false);
+                    answer_rst(arc, hdr.acknowledgement, 0, false);
                 }
                 return;
             }
@@ -8573,10 +8751,10 @@ fn embryonic_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload_len
         mib::count(&t, Mib::EmbryonicRsts, 1);
     }
     if hdr.flags & FLAG_ACK != 0 {
-        send_rst(arc, hdr.acknowledgement, 0, false);
+        answer_rst(arc, hdr.acknowledgement, 0, false);
     } else {
         let end_seq = hdr.sequence.wrapping_add(seg_len(hdr, payload_len));
-        send_rst(arc, 0, end_seq, true);
+        answer_rst(arc, 0, end_seq, true);
     }
     abort_tcb(arc, 0, DropCause::PeerReset);
 }
@@ -8697,7 +8875,7 @@ fn handle_in_syn_sent(
         let tsecr = parsed.timestamps.map(|(_, tsecr)| tsecr);
         let answered = answers_our_syn(&mut arc.lock(), hdr, tsecr);
         if !answered {
-            send_rst(arc, hdr.acknowledgement, 0, false);
+            answer_rst(arc, hdr.acknowledgement, 0, false);
             return;
         }
     }
@@ -8801,7 +8979,7 @@ fn handle_in_syn_received(
         // (`tcp_rcv_state_process`, TCP_SYN_RECV).
         if hdr.acknowledgement != t.iss.wrapping_add(1) {
             drop(t);
-            send_rst(arc, hdr.acknowledgement, 0, false);
+            answer_rst(arc, hdr.acknowledgement, 0, false);
             return;
         }
         t.snd_una = hdr.acknowledgement;
@@ -9261,6 +9439,9 @@ fn handle_ack(
     // advanced SND.UNA killed every idle connection after `keepcnt` probes
     // however promptly the peer answered them.
     if ack_in_range {
+        // "We passed data and got it acked, remove any soft error log. Something
+        // worked..."
+        t.sk_err_soft = 0;
         t.keepalive_probes_sent = 0;
         t.loss.probes_out = 0;
         t.last_progress_cycles = narf_scheduler::narf_time::now_cycles();
@@ -9493,7 +9674,7 @@ pub(crate) fn may_update_send_window(
 
 /// `tcp_xmit_retransmit_queue`: resend what is lost, oldest first, as far as
 /// the congestion window allows. The next ACK goes on where it stops.
-fn retransmit_lost(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+pub(super) fn retransmit_lost(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     for _ in 0..MAX_OUTSTANDING {
         if !resend_segment(arc, None) {
             return;
@@ -10127,15 +10308,15 @@ pub const ICMP_UNREACH_FATAL: [bool; 16] = [
 /// Mirrors Linux `tcp_v4_err` (net/ipv4/tcp_ipv4.c):
 /// - ignored unless `snd_una <= seq <= snd_nxt` (stale / forged ICMP);
 /// - REDIRECT and SOURCE_QUENCH are ignored here; FRAG_NEEDED is PMTU
-///   discovery, not an error (NARF does not implement PMTU reduction, so it
-///   is ignored rather than killing the connection);
+///   discovery, not an error ([`super::pmtu::fragmentation_needed`]);
 /// - PARAMETERPROB → EPROTO; DEST_UNREACH → `icmp_err_convert[code]`;
 ///   TIME_EXCEEDED → EHOSTUNREACH; anything else is ignored;
 /// - SYN-SENT / SYN-RECEIVED: fatal — the connection is aborted with that
 ///   errno (`tcp_done_with_error`), which is what `connect` reports;
 /// - otherwise it is only a soft error (`sk_err_soft`, RFC 1122 §4.2.3.9):
 ///   the connection keeps retrying, and the error surfaces via SO_ERROR or
-///   as the errno if it later times out. (NARF has no IP_RECVERR.)
+///   as the errno if it later times out. A socket with IP_RECVERR has it as
+///   `sk_err` at once ([`super::icmp_error`]).
 pub fn signal_icmp_error(
     remote_ip: [u8; 4],
     remote_port: u16,
@@ -10188,7 +10369,9 @@ pub fn signal_icmp_error_in(
         ICMP_TIME_EXCEEDED => errno::EHOSTUNREACH,
         _ => return,
     } as i32;
-    apply_icmp_error(&arc, err, seq);
+    // `ICMP_NET_UNREACH`, `ICMP_HOST_UNREACH`.
+    let hard = icmp_type != ICMP_DEST_UNREACH || icmp_code <= 1;
+    apply_icmp_error(&arc, err, seq, hard);
 }
 
 /// Apply an ICMPv6 error about one of our IPv6 TCP segments to its
@@ -10229,7 +10412,8 @@ pub(crate) fn signal_icmp6_error_in(
         crate::pkt_ipv6::ICMPV6_PARAMETER_PROBLEM => errno::EPROTO,
         _ => return,
     } as i32;
-    apply_icmp_error(&arc, err, seq);
+    let (_, hard) = crate::ipv6_stack::icmpv6_err_convert(icmp_type, icmp_code);
+    apply_icmp_error(&arc, err, seq, hard);
 }
 
 /// `IPV6_MTU_DISCOVER` on a connection (`ip6_sk_accept_pmtu`).
@@ -10271,19 +10455,24 @@ pub(crate) fn packet_too_big6(
                 TcpState::Closed | TcpState::Listen | TcpState::TimeWait
             )
             || !(seq_geq(seq, t.snd_una) && seq_leq(seq, t.snd_nxt))
-            || mtu6(&t).is_some_and(|known| known <= mtu)
+            || super::pmtu::mtu(&t).is_some_and(|known| known <= mtu)
         {
             return false;
         }
         let before = send_mss(&t);
-        let known = t.path_mtu6.replace((mtu, expires_ns));
+        let known = t.path_mtu.replace(crate::ip_pmtu::PathMtu {
+            mtu,
+            locked: false,
+            expires_ns,
+        });
         // "Drop requests trying to increase our current mss." In SYN-SENT the
         // peer has not said yet what bounds it.
         if t.state != TcpState::SynSent && send_mss(&t) >= before {
-            t.path_mtu6 = known;
+            t.path_mtu = known;
             return false;
         }
-        t.state != TcpState::SynSent && recovery::simple_retransmit(&mut t, mtu_to_mss6(mtu))
+        let mss = super::pmtu::mss_of(&t, mtu);
+        t.state != TcpState::SynSent && recovery::simple_retransmit(&mut t, mss)
     };
     if resend {
         retransmit_lost(&arc);
@@ -10291,26 +10480,22 @@ pub(crate) fn packet_too_big6(
     true
 }
 
-fn apply_icmp_error(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, seq: u32) {
-    let fatal = {
-        let mut t = arc.lock();
-        if t.state == TcpState::Closed {
-            return;
+fn apply_icmp_error(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, seq: u32, hard: bool) {
+    use super::icmp_error::{worth, Worth};
+    let mut t = arc.lock();
+    match worth(&t, seq, hard) {
+        Worth::Nothing => {}
+        Worth::End => {
+            drop(t);
+            abort_tcb(arc, err, DropCause::IcmpError);
         }
-        // `between(seq, snd_una, snd_nxt)`, inclusive at both ends.
-        if !(seq_geq(seq, t.snd_una) && seq_leq(seq, t.snd_nxt)) {
-            return;
+        Worth::Told { at_once: false } => t.sk_err_soft = err,
+        Worth::Told { at_once: true } => {
+            t.sk_err = err;
+            let id = t.id;
+            drop(t);
+            crate::readiness::notify(id as u64);
         }
-        match t.state {
-            TcpState::SynSent | TcpState::SynReceived => true,
-            _ => {
-                t.sk_err_soft = err;
-                false
-            }
-        }
-    };
-    if fatal {
-        abort_tcb(arc, err, DropCause::IcmpError);
     }
 }
 

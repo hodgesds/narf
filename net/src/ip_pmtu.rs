@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Related Linux source: net/ipv4/route.c (__ip_rt_update_pmtu, ipv4_mtu,
+// update_or_create_fnhe), net/ipv4/icmp.c (icmp_unreach).
+// Linux kernel credits: see LICENSES.md.
+
+//! The path MTUs of IPv4 destinations (`struct fib_nh_exception`): what an ICMP error
+//! "fragmentation needed" says of the way to one, and for how long that counts.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use narf_lib::errno;
+use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::ip_output::{IPV4_MIN_MTU, IP_MAX_MTU};
+use crate::ip_sysctl::{self, Key};
+use crate::ipv6::exception::ExceptionTable;
+use crate::pkt::IP_PROTO_TCP;
+use crate::tcb_map::TcbMap;
+
+const NS_PER_S: u64 = 1_000_000_000;
+
+/// What is known of the way to a destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PathMtu {
+    pub mtu: u32,
+    /// `rt_mtu_locked`: a router said less than `min_pmtu`. Then `mtu` stays, and packets
+    /// may be fragmented on their way.
+    pub locked: bool,
+    pub expires_ns: u64,
+}
+
+/// `net.ipv4.route.min_pmtu` and `net.ipv4.route.mtu_expires` of one namespace.
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    /// `ip_rt_min_pmtu`.
+    least: u32,
+    /// `ip_rt_mtu_expires`, in seconds.
+    expires_s: u32,
+}
+
+/// `DEFAULT_MIN_PMTU`, `DEFAULT_MTU_EXPIRES`.
+const DEFAULT: Limits = Limits {
+    least: 512 + 20 + 20,
+    expires_s: 10 * 60,
+};
+
+/// The limits of the namespaces where one was set.
+static LIMITS: IrqSafeSpinLock<TcbMap<u64, Limits>> = IrqSafeSpinLock::new(TcbMap::new());
+
+/// By namespace and destination, which the table has as a v4-mapped address.
+static TABLE: IrqSafeSpinLock<ExceptionTable<PathMtu>> =
+    IrqSafeSpinLock::new(ExceptionTable::new());
+
+/// How often an error has said something new of the way to any destination, of either
+/// version of IP. It never is 0 again after the first, so until then no packet looks.
+static GENERATION: AtomicU32 = AtomicU32::new(0);
+
+/// Changes whenever a socket may have to look again for the MTU of its way
+/// (`DST_OBSOLETE_KILL` of the routes that sockets hold).
+pub(crate) fn generation() -> u32 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+/// An error has said something new of the way to a destination.
+pub(crate) fn changed() {
+    let next = |generation: u32| Some(generation.wrapping_add(1).max(1));
+    // It always has a next one.
+    let _ = GENERATION.fetch_update(Ordering::AcqRel, Ordering::Acquire, next);
+}
+
+fn key(net_ns_id: u64, [a, b, c, d]: [u8; 4]) -> (u64, [u8; 16]) {
+    let mapped = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a, b, c, d];
+    (net_ns_id, mapped)
+}
+
+fn limits(net_ns_id: u64) -> Limits {
+    LIMITS.lock().get(&net_ns_id).copied().unwrap_or(DEFAULT)
+}
+
+/// What an ICMP error said of the way to `destination`, while it lasts.
+pub fn known(net_ns_id: u64, destination: [u8; 4]) -> Option<PathMtu> {
+    if generation() == 0 {
+        return None;
+    }
+    let key = key(net_ns_id, destination);
+    let mut table = TABLE.lock();
+    let known = *table.get_mut(&key)?;
+    if narf_scheduler::narf_time::monotonic_ns() < known.expires_ns {
+        return Some(known);
+    }
+    table.remove(&key);
+    None
+}
+
+/// `dst_mtu` of a route to `destination` whose device has the MTU `device`, and whether
+/// it is locked.
+pub fn dst_mtu(net_ns_id: u64, destination: [u8; 4], device: u32) -> (u32, bool) {
+    let known = known(net_ns_id, destination);
+    let mtu = known.map_or(device, |known| known.mtu);
+    (mtu.min(IP_MAX_MTU), known.is_some_and(|known| known.locked))
+}
+
+/// The next `count` destinations in `net_ns_id` whose path MTU is known, behind the place
+/// `last` or from the first one on, each with its place.
+pub(crate) fn behind(
+    net_ns_id: u64,
+    last: Option<[u8; 16]>,
+    count: usize,
+) -> Vec<([u8; 16], [u8; 4], PathMtu)> {
+    let now = narf_scheduler::narf_time::monotonic_ns();
+    let table = TABLE.lock();
+    let known = table.iter_behind(net_ns_id, last);
+    known
+        .filter(|(_, known)| now < known.expires_ns)
+        .take(count)
+        .map(|(place, known)| {
+            let [.., a, b, c, d] = *place;
+            (*place, [a, b, c, d], *known)
+        })
+        .collect()
+}
+
+/// The MTU that "fragmentation needed" about a packet of `protocol` tells its sender,
+/// where the ICMP header says `reported`. `None` for an error that nobody is told of
+/// (`icmp_unreach`, `net.ipv4.ip_no_pmtu_disc`).
+pub(crate) fn told(net_ns_id: u64, protocol: u8, reported: u16) -> Option<u32> {
+    match ip_sysctl::get(net_ns_id, Key::NoPmtuDisc) {
+        0 => Some(u32::from(reported)),
+        2 => None,
+        // `icmp_tag_validation`: only TCP sees that the packet was its own.
+        3 => (protocol == IP_PROTO_TCP).then_some(u32::from(reported)),
+        _ => Some(0),
+    }
+}
+
+/// `__ip_rt_update_pmtu`: a packet to `destination`, which one of this host's sockets
+/// sent, was too long for a link of `mtu`.
+pub fn update(net_ns_id: u64, destination: [u8; 4], mtu: u32) {
+    if crate::iface::is_local_addr_in(net_ns_id, destination) {
+        return;
+    }
+    let flow = crate::route::SocketFlow::default();
+    let Ok(route) = crate::iface::output_route_in(net_ns_id, destination, 0, &flow) else {
+        return;
+    };
+    let before = known(net_ns_id, destination);
+    let old = before.map_or(route.mtu, |known| known.mtu).min(IP_MAX_MTU);
+    if old < mtu || before.is_some_and(|known| known.locked) {
+        return;
+    }
+    let limits = limits(net_ns_id);
+    let locked = mtu < limits.least;
+    let mtu = if locked { old.min(limits.least) } else { mtu };
+    let now = narf_scheduler::narf_time::monotonic_ns();
+    let lasts = u64::from(limits.expires_s) * NS_PER_S;
+    let fresh = before.is_some_and(|known| known.expires_ns > now.saturating_add(lasts / 2));
+    if fresh && !locked && mtu == old {
+        return;
+    }
+    let learned = PathMtu {
+        mtu,
+        locked,
+        expires_ns: now.saturating_add(lasts),
+    };
+    TABLE.lock().insert(key(net_ns_id, destination), learned);
+    changed();
+}
+
+/// Forget what is known of the way to `destination`.
+#[doc(hidden)]
+pub fn __forget_for_test(net_ns_id: u64, destination: [u8; 4]) {
+    TABLE.lock().remove(&key(net_ns_id, destination));
+}
+
+/// What `/proc/sys/net/ipv4/route/min_pmtu` shows.
+pub fn show_min_pmtu(net_ns_id: u64) -> String {
+    format!("{}\n", limits(net_ns_id).least)
+}
+
+/// What `/proc/sys/net/ipv4/route/mtu_expires` shows, in seconds.
+pub fn show_mtu_expires(net_ns_id: u64) -> String {
+    format!("{}\n", limits(net_ns_id).expires_s)
+}
+
+fn number(text: &str) -> Result<u32, i32> {
+    let value = text.trim().parse::<i32>().ok();
+    let value = value.and_then(|value| u32::try_from(value).ok());
+    value.ok_or(errno::EINVAL as i32)
+}
+
+/// A write to `min_pmtu`: `EINVAL` below the least MTU of IPv4 (`ip_min_valid_pmtu`).
+pub fn store_min_pmtu(net_ns_id: u64, text: &str) -> Result<(), i32> {
+    let least = number(text)?;
+    if least < IPV4_MIN_MTU {
+        return Err(errno::EINVAL as i32);
+    }
+    LIMITS.lock().entry(net_ns_id).or_insert(DEFAULT).least = least;
+    Ok(())
+}
+
+/// A write to `mtu_expires`.
+pub fn store_mtu_expires(net_ns_id: u64, text: &str) -> Result<(), i32> {
+    let expires_s = number(text)?;
+    LIMITS.lock().entry(net_ns_id).or_insert(DEFAULT).expires_s = expires_s;
+    Ok(())
+}
+
+pub(crate) fn remove_namespace(net_ns_id: u64) {
+    LIMITS.lock().remove(&net_ns_id);
+    TABLE.lock().retain(|(ns, _), _| *ns != net_ns_id);
+}
+
+/// The device MTU of the route that packets of `flow` to `destination` take, out of the
+/// device `oif` unless that is 0, and `ip6_mtu` of it: the MTU of the way. `None` where
+/// there is no way.
+pub fn mtus6(
+    net_ns_id: u64,
+    destination: &[u8; 16],
+    oif: u32,
+    flow: &crate::ipv6::route::Flow6<'_>,
+) -> Option<(u32, u32)> {
+    /// `IP6_MAX_MTU`: a header and the most that its length field says.
+    const MOST: u32 = 0xFFFF + crate::pkt_ipv6::IPV6_HDR_LEN as u32;
+    use crate::ipv6::route::NextHop;
+    let local = destination[..15] == [0; 15] && destination[15] == 1
+        || crate::ipv6::addrs::is_local_in(net_ns_id, destination);
+    let name = if local {
+        String::from("lo")
+    } else {
+        let mut devices = crate::iface::snapshot_all_in(net_ns_id).into_iter();
+        let device = devices
+            .find(|entry| oif != 0 && crate::iface::ifindex_of(&entry.name) == Some(oif))
+            .map(|entry| entry.name);
+        if oif != 0 && device.is_none() {
+            return None;
+        }
+        match crate::ipv6::route::find_in(net_ns_id, destination, device.as_deref(), flow) {
+            Ok(NextHop::Direct(iface) | NextHop::Gateway { iface, .. }) => iface,
+            Ok(NextHop::Unreachable) | Err(_) => return None,
+        }
+    };
+    let device = match crate::iface::lookup_in(net_ns_id, &name) {
+        Some(entry) => crate::ipv6::conf::mtu(&entry),
+        // A namespace whose `lo` is not registered has one all the same.
+        None if local => 64 * 1024,
+        None => return None,
+    };
+    let known = crate::ipv6_stack::path_mtu_to(net_ns_id, destination);
+    let way = known.map_or(device, |(mtu, _)| mtu.min(device));
+    Some((device, way.min(MOST)))
+}

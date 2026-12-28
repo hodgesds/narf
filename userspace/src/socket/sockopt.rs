@@ -26,6 +26,7 @@
 
 use super::*;
 use narf_filesystem::procfs::sys_net::{RMEM_MAX, SOCK_MIN_RCVBUF, SOCK_MIN_SNDBUF, WMEM_MAX};
+use narf_net::ipv6::tx_headers::TxHeaders;
 
 const SOL_RAW: u32 = 255;
 const ICMP_FILTER: u32 = 1;
@@ -144,8 +145,12 @@ pub const IPV6_FLOWINFO_SEND: u32 = 33;
 pub const IPV6_IPSEC_POLICY: u32 = 34;
 pub const IPV6_XFRM_POLICY: u32 = 35;
 pub const IPV6_RECVHOPOPTS: u32 = 53;
+pub const IPV6_HOPOPTS: u32 = 54;
+pub const IPV6_RTHDRDSTOPTS: u32 = 55;
 pub const IPV6_RECVRTHDR: u32 = 56;
+pub const IPV6_RTHDR: u32 = 57;
 pub const IPV6_RECVDSTOPTS: u32 = 58;
+pub const IPV6_DSTOPTS: u32 = 59;
 pub const IPV6_RECVPATHMTU: u32 = 60;
 pub const IPV6_PATHMTU: u32 = 61;
 pub const IPV6_RECVTCLASS: u32 = 66;
@@ -282,7 +287,8 @@ pub struct SockOptExt {
     pub ip_mc_index: u32,
     pub ip_mc_addr: u32,
     pub ip_uc_index: u32,
-    pub ip_options: Vec<u8>,
+    /// `inet->inet_opt`.
+    pub ip_options: Option<Arc<narf_net::ip_options::IpOptions>>,
     pub ip_mc_list: Vec<IpMcMembership>,
     // SOL_IPV6
     pub ipv6_mc_loop: bool,
@@ -302,6 +308,8 @@ pub struct SockOptExt {
     pub ipv6_recvtclass: bool,
     pub ipv6_flowinfo: bool,
     pub ipv6_recvpathmtu: bool,
+    /// `np->rxpmtu`.
+    pub ipv6_rxpmtu: Option<super::pmtu::Ip6MtuInfo>,
     pub ipv6_recvorigdstaddr: bool,
     pub ipv6_recvfragsize: bool,
     pub ipv6_flowinfo_send: bool,
@@ -313,6 +321,10 @@ pub struct SockOptExt {
     pub ipv6_recverr_rfc4884: bool,
     pub ipv6_srcprefs: u32,
     pub ipv6_sticky_pktinfo: ([u8; 16], u32),
+    /// `np->opt`: the extension headers of every packet (`IPV6_HOPOPTS` and so on).
+    pub ipv6_headers: Option<Arc<TxHeaders>>,
+    /// `np->flow_label`: that of the address which the socket is connected to.
+    pub ipv6_flow_label: u32,
     pub ipv6_mc_list: Vec<Ip6McMembership>,
     // SOL_UDP
     /// `up->gso_size` (`UDP_SEGMENT`): the default GSO size of every send.
@@ -390,7 +402,7 @@ impl Default for SockOptExt {
             ip_mc_index: 0,
             ip_mc_addr: 0,
             ip_uc_index: 0,
-            ip_options: Vec::new(),
+            ip_options: None,
             ip_mc_list: Vec::new(),
             ipv6_mc_loop: true,
             ipv6_mc_all: true,
@@ -409,6 +421,7 @@ impl Default for SockOptExt {
             ipv6_recvtclass: false,
             ipv6_flowinfo: false,
             ipv6_recvpathmtu: false,
+            ipv6_rxpmtu: None,
             ipv6_recvorigdstaddr: false,
             ipv6_recvfragsize: false,
             ipv6_flowinfo_send: false,
@@ -419,6 +432,8 @@ impl Default for SockOptExt {
             ipv6_recverr_rfc4884: false,
             ipv6_srcprefs: 0,
             ipv6_sticky_pktinfo: ([0; 16], 0),
+            ipv6_headers: None,
+            ipv6_flow_label: 0,
             ipv6_mc_list: Vec::new(),
             udp_gso_size: 0,
             udp_gro: false,

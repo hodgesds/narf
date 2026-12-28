@@ -504,6 +504,7 @@ fn send_icmp_error_with(
         dst.0,
     );
     frame[ETH_HDR_LEN + 1] = tos;
+    frame[ETH_HDR_LEN + 8] = crate::ip_sysctl::default_ttl(net_ns_id);
     crate::pkt::set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + MIN_HDR]);
     frame[ETH_HDR_LEN + MIN_HDR..].copy_from_slice(&icmp_body);
     // `icmp_push_reply`: the error passes LOCAL_OUT and POST_ROUTING as one of the
