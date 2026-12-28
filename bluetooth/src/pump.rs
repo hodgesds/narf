@@ -2927,6 +2927,7 @@ impl PumpCore {
                 address: self.local_addr(),
             }),
             peer_identity: identity::resolving(index),
+            key_sizes: identity::key_sizes(index),
         }
     }
 

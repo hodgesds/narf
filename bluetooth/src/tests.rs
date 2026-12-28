@@ -1377,8 +1377,8 @@ kernel_test_in!("bluetooth/smp", smoke_smp_answer_follows_the_peer);
 /// refused as such.
 fn smoke_smp_key_size_is_agreed() -> TestResult {
     use crate::smp::{
-        IoCapability, PairingError, PairingFeatureExchange, Pdu, Responder, ResponderState,
-        AUTH_BONDING, AUTH_SC, SMP_PAIRING_RANDOM, SMP_PAIRING_REQUEST,
+        IoCapability, KeyOffer, PairingError, PairingFeatureExchange, Pdu, Responder,
+        ResponderState, AUTH_BONDING, AUTH_SC, SMP_PAIRING_RANDOM, SMP_PAIRING_REQUEST,
     };
     use narf_filesystem::bluetooth::{BT_SECURITY_FIPS, BT_SECURITY_MEDIUM};
 
@@ -1410,6 +1410,18 @@ fn smoke_smp_key_size_is_agreed() -> TestResult {
     };
     if r.feed(&cut) != Err(PairingError::InvalidParameters) {
         return TestResult::Fail("a request that is cut short was read");
+    }
+    // Bounds that userspace has set.
+    for (size, want) in [(16u8, Some(12u8)), (9, None)] {
+        let mut r = Responder::new(GateCrypto::new(0xB0), [1; 7], [2; 7]);
+        r.offer(KeyOffer {
+            key_sizes: (10, 12),
+            ..KeyOffer::default()
+        });
+        let fed = r.feed(&peer(size).encode(SMP_PAIRING_REQUEST));
+        if fed.is_ok().then_some(r.key_size) != want {
+            return TestResult::Fail("the bounds of the key's size were not kept");
+        }
     }
 
     for size in [7u8, 16] {

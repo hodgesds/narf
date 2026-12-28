@@ -163,8 +163,8 @@ const AUTH_FOLLOWED: u8 = AUTH_MITM | AUTH_KEYPRESS;
 /// Shortest encryption key, in octets, that a pairing agrees to (Linux
 /// `SMP_MIN_ENC_KEY_SIZE`, §2.3.4).
 pub const MIN_ENC_KEY_SIZE: u8 = 7;
-/// Longest one, which is what this side offers (Linux
-/// `SMP_MAX_ENC_KEY_SIZE`).
+/// Longest one, which is what this side offers unless it is told to offer
+/// less (Linux `SMP_MAX_ENC_KEY_SIZE`).
 pub const MAX_ENC_KEY_SIZE: u8 = 16;
 
 /// Pairing method picked from IO Capabilities + AuthReq (§2.3.5.1, table 2.8).
@@ -324,13 +324,14 @@ fn level_of(method: PairingMethod) -> u8 {
 }
 
 /// How long a key both sides can use for a link that is to have `level`
-/// (Linux `check_enc_key_size`): FIPS takes a full one only.
-fn agreed_key_size(level: u8, own: u8, peers: u8) -> Result<u8, PairingError> {
+/// (Linux `check_enc_key_size`): at least `least` octets, and FIPS takes a
+/// full one only.
+fn agreed_key_size(level: u8, least: u8, own: u8, peers: u8) -> Result<u8, PairingError> {
     let size = own.min(peers);
     let least = if level >= BT_SECURITY_FIPS {
         MAX_ENC_KEY_SIZE
     } else {
-        MIN_ENC_KEY_SIZE
+        least
     };
     if (least..=MAX_ENC_KEY_SIZE).contains(&size) {
         Ok(size)
@@ -782,6 +783,9 @@ pub struct KeyOffer {
     pub own_identity: Option<OwnIdentity>,
     /// Ask who the peer is.
     pub peer_identity: bool,
+    /// The shortest and the longest key, in octets, that this side agrees
+    /// to (Linux `le_min_key_size`, `le_max_key_size`).
+    pub key_sizes: (u8, u8),
 }
 
 impl Default for KeyOffer {
@@ -790,6 +794,7 @@ impl Default for KeyOffer {
             bonding: true,
             own_identity: None,
             peer_identity: false,
+            key_sizes: (MIN_ENC_KEY_SIZE, MAX_ENC_KEY_SIZE),
         }
     }
 }
@@ -1016,6 +1021,8 @@ pub struct Initiator<C: SmpCrypto> {
     pub required_level: u8,
     /// How many octets of the key the two sides use.
     pub key_size: u8,
+    /// The fewest that this side agrees to.
+    min_key_size: u8,
     /// One of the two sides used the debug key pair.
     pub debug_key: bool,
     /// Passkey for Passkey Entry (typed in, or generated for
@@ -1144,6 +1151,7 @@ impl<C: SmpCrypto> Initiator<C> {
             numeric_comparison: None,
             required_level: BT_SECURITY_LOW,
             key_size: MAX_ENC_KEY_SIZE,
+            min_key_size: MIN_ENC_KEY_SIZE,
             debug_key: false,
             passkey: None,
             peer_oob: None,
@@ -1170,6 +1178,7 @@ impl<C: SmpCrypto> Initiator<C> {
         self.features.auth_req = offer.auth_req(self.features.auth_req);
         self.features.initiator_key_distribution = own;
         self.features.responder_key_distribution = peers;
+        (self.min_key_size, self.features.max_encryption_key_size) = offer.key_sizes;
         self.own_identity = offer.own_identity;
     }
 
@@ -1419,6 +1428,7 @@ impl<C: SmpCrypto> Initiator<C> {
         // that gives the level this pairing is for.
         self.key_size = agreed_key_size(
             self.required_level,
+            self.min_key_size,
             self.features.max_encryption_key_size,
             peer.max_encryption_key_size,
         )?;
@@ -1850,6 +1860,8 @@ pub struct Responder<C: SmpCrypto> {
     pub required_level: u8,
     /// How many octets of the key the two sides use.
     pub key_size: u8,
+    /// The fewest that this side agrees to.
+    min_key_size: u8,
     /// One of the two sides used the debug key pair.
     pub debug_key: bool,
     /// What the initiator sent while our user was still being asked: its
@@ -1979,6 +1991,7 @@ impl<C: SmpCrypto> Responder<C> {
             numeric_comparison: None,
             required_level: BT_SECURITY_LOW,
             key_size: MAX_ENC_KEY_SIZE,
+            min_key_size: MIN_ENC_KEY_SIZE,
             debug_key: false,
             held: None,
             passkey: None,
@@ -2006,6 +2019,10 @@ impl<C: SmpCrypto> Responder<C> {
         self.features_local.auth_req = offer.auth_req(self.features_local.auth_req);
         self.features_local.responder_key_distribution = own;
         self.features_local.initiator_key_distribution = peers;
+        (
+            self.min_key_size,
+            self.features_local.max_encryption_key_size,
+        ) = offer.key_sizes;
         self.own_identity = offer.own_identity;
     }
 
@@ -2215,6 +2232,7 @@ impl<C: SmpCrypto> Responder<C> {
             | mitm;
         self.key_size = agreed_key_size(
             self.required_level,
+            self.min_key_size,
             self.features_local.max_encryption_key_size,
             peer.max_encryption_key_size,
         )?;

@@ -26,7 +26,7 @@ use narf_memory::{shared_vec, SharedAlloc, SharedVec};
 use narf_time::Deadline;
 use zeroize::Zeroize;
 
-use crate::smp::SmpCrypto;
+use crate::smp::{SmpCrypto, MAX_ENC_KEY_SIZE, MIN_ENC_KEY_SIZE};
 
 /// How many IRKs a controller keeps: as many as one LOAD_IRKS can carry
 /// (Linux `load_irks`, `max_irk_count`).
@@ -90,6 +90,8 @@ struct Controller {
     /// This side's resolvable private address, and when it has run out.
     own_rpa: Option<([u8; 6], Deadline)>,
     rpa_timeout: u32,
+    /// The shortest and the longest LE key a pairing agrees to.
+    key_sizes: (u8, u8),
     /// The random address the controller was told of last.
     programmed: Option<[u8; 6]>,
     /// The address, with its type, that the advertisement on the air goes
@@ -120,6 +122,7 @@ fn with<R>(index: u16, f: impl FnOnce(&mut Controller) -> R) -> R {
                 resolving: false,
                 own_rpa: None,
                 rpa_timeout: DEFAULT_RPA_TIMEOUT,
+                key_sizes: (MIN_ENC_KEY_SIZE, MAX_ENC_KEY_SIZE),
                 programmed: None,
                 advertised: None,
             });
@@ -245,6 +248,27 @@ pub(crate) fn advertises_privately(index: u16) -> Option<bool> {
         let address = c.advertised?;
         let own = c.own_rpa.is_some_and(|(rpa, _)| address[1..] == rpa);
         Some(address[0] == 1 && own)
+    })
+}
+
+/// The shortest and the longest LE key, in octets, that a pairing agrees
+/// to (Linux `le_min_key_size`, `le_max_key_size`).
+pub(crate) fn key_sizes(index: u16) -> (u8, u8) {
+    with(index, |c| c.key_sizes)
+}
+
+/// Set one of [`key_sizes`], the longest or the shortest. False when it is
+/// beyond what the specification or the other one allows (Linux
+/// `min_key_size_set`, `max_key_size_set`).
+pub(crate) fn set_key_size(index: u16, longest: bool, size: u8) -> bool {
+    with(index, |c| {
+        let (min, max) = c.key_sizes;
+        let new = if longest { (min, size) } else { (size, max) };
+        let valid = new.0 >= MIN_ENC_KEY_SIZE && new.1 <= MAX_ENC_KEY_SIZE && new.0 <= new.1;
+        if valid {
+            c.key_sizes = new;
+        }
+        valid
     })
 }
 

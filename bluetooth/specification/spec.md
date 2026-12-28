@@ -310,7 +310,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `dev_class`, `identity`, `random_address`, `static_address` and
   `identity_resolving_keys` in `hci_debugfs.c`'s formats, from
   `ControllerInfo` and `mgmt::debug_state(index)`, and the tunable
-  `rpa_timeout` (0644, 30 to 86400 seconds). `features`, key stores
+  `rpa_timeout` (0644, 30 to 86400 seconds), `min_key_size` and
+  `max_key_size` (0644, the bounds of the LE key size that the next pairing
+  agrees to, 7 to 16 octets). `features`, key stores
   without the fields Linux prints, and every other tunable are not
   created: the bring-up reads no feature pages and the pump's other
   parameters are fixed.
@@ -913,7 +915,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   while the link needs HIGH (`required_level`) or the peer asks for
   protection against a middleman in its Pairing Request or Security
   Request, unless this side has neither input nor output; Encryption Key
-  Size (0x06) when the shorter of the two sizes is below 7 octets, or
+  Size (0x06) when the shorter of the two sizes is below 7 octets
+  (`min_key_size` in debugfs), or
   below 16 for FIPS. The LTK has the size agreed on, with zeroes above it.
   What was asked of a link stays asked (`LinkCipher::pending_level`, Linux
   `pending_sec_level`): a peer that was refused does not get the link for
