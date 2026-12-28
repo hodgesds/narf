@@ -33,7 +33,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use narf_filesystem::{FileOps, FsError, FsFuture, InodeHold, InodeKey, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -1193,6 +1193,11 @@ impl SockError {
         } else {
             Self::Stack(e)
         }
+    }
+
+    /// ECONNRESET.
+    fn is_reset(self) -> bool {
+        self == Self::Stack(errno::ECONNRESET as i32)
     }
 
     /// Map onto the libc-style errno value the user sees on -1.
@@ -4487,14 +4492,27 @@ impl SocketFile {
         self.pending_error.lock().take()
     }
 
-    /// Consume the ECONNRESET a connected AF_UNIX stream/seqpacket peer left
-    /// by closing with unread data (`unix_release_sock`: `if (skb ||
-    /// embrion) WRITE_ONCE(skpair->sk_err, ECONNRESET)`). Like `sk_err` it
-    /// is reported once: `sock_error` exchanges it for 0.
-    pub(crate) fn take_unix_reset(&self) -> bool {
+    /// Consume the error that the peer of a connection within the host left:
+    /// ECONNRESET by an AF_UNIX stream/seqpacket socket that closed with
+    /// unread data (`unix_release_sock`: `if (skb || embrion)
+    /// WRITE_ONCE(skpair->sk_err, ECONNRESET)`), and what `tcp_reset` says by
+    /// a TCP one that reset the connection. Like `sk_err` it is reported once:
+    /// `sock_error` exchanges it for 0.
+    pub(crate) fn take_peer_reset(&self) -> Option<SockError> {
         match &*self.state.lock() {
-            SocketState::UnixConnected { tx, .. } => tx.take_reset(),
-            _ => false,
+            SocketState::UnixConnected { tx, .. }
+            | SocketState::InetConnected { tx, .. }
+            | SocketState::Inet6Connected { tx, .. } => tx.take_reset(),
+            _ => None,
+        }
+    }
+
+    /// The reset that a call came upon after it had moved data already is for
+    /// the next one.
+    pub(crate) fn keep_reset(&self) {
+        if let Some((_, tx)) = self.loopback_rings() {
+            tx.reset.store(errno::ECONNRESET as i32, Ordering::Release);
+            tx.sync_readiness(narf_filesystem::POLL_ERR);
         }
     }
 
@@ -5435,6 +5453,7 @@ impl FileOps for SocketFile {
                 // The dispatchers distinguish empty-but-open from EOF; pass
                 // the explicit would-block result through unchanged.
                 SocketOpResult::Err(SockError::WouldBlock) => Err(FsError::WouldBlock),
+                SocketOpResult::Err(e) if e.is_reset() => Err(FsError::ConnectionReset),
                 SocketOpResult::Err(_) => Err(FsError::Unsupported),
                 _ => Err(FsError::Unsupported),
             }
@@ -5461,6 +5480,7 @@ impl FileOps for SocketFile {
                 SocketOpResult::Ok(n) => Ok(n as usize),
                 SocketOpResult::Err(SockError::WouldBlock) => Err(FsError::WouldBlock),
                 SocketOpResult::Err(SockError::Pipe) => Err(FsError::BrokenPipe),
+                SocketOpResult::Err(e) if e.is_reset() => Err(FsError::ConnectionReset),
                 SocketOpResult::Err(SockError::PermDenied) => Err(FsError::OperationNotPermitted),
                 SocketOpResult::Err(_) => Err(FsError::Unsupported),
                 _ => Err(FsError::Unsupported),
@@ -6992,10 +7012,11 @@ impl SocketFile {
                 if rx_closed && tx.is_closed() {
                     bits |= narf_filesystem::POLL_HUP;
                 }
-                // `unix_poll`: a pending `sk_err` (peer closed with
-                // unread data) is EPOLLERR. `tcp_poll`: a non-empty
-                // error queue (timestamps) is EPOLLERR.
-                if (self.domain == AF_UNIX && tx.reset_pending())
+                // `unix_poll`, `tcp_poll`: a pending `sk_err` (the peer
+                // closed with unread data, or reset the connection) is
+                // EPOLLERR. `tcp_poll`: so is a non-empty error queue
+                // (timestamps).
+                if tx.reset_pending()
                     || (self.domain != AF_UNIX
                         && (self.has_inet_err() || self.pending_error.lock().is_some()))
                 {
@@ -11079,8 +11100,8 @@ impl SocketFile {
             // each cleared once read. A kernel-TCP socket's errors live on its
             // TCB (`take_sock_error` applies the same order there).
             let mut val = self.take_pending_error().map_or(0, |e| e.errno());
-            if val == 0 && self.take_unix_reset() {
-                val = errno::ECONNRESET as i32;
+            if val == 0 {
+                val = self.take_peer_reset().map_or(0, |e| e.errno());
             }
             if val == 0 {
                 let tcb = match &*self.state.lock() {
@@ -13287,6 +13308,7 @@ impl SocketFile {
         match &*state {
             SocketState::InetConnected { tx, rx, .. }
             | SocketState::Inet6Connected { tx, rx, .. } => {
+                RingBuf::reset_peer(rx, tx);
                 tx.close();
                 rx.close();
                 let (rx, tx) = (rx.clone(), tx.clone());
@@ -14585,7 +14607,7 @@ impl SocketFile {
         if tx.is_closed() {
             // `sk_stream_error`: a pending `sk_err` instead, if there is one.
             let error = (self.domain != AF_UNIX)
-                .then(|| self.take_pending_error())
+                .then(|| tx.take_reset().or_else(|| self.take_pending_error()))
                 .flatten();
             return Err(error.unwrap_or(SockError::Pipe));
         }
@@ -14780,30 +14802,30 @@ impl SocketFile {
             // The read made room: let what waits for it move.
             self.psock_pump_rx(&rx);
         }
-        // `unix_stream_read_generic`: with the queue empty, a pending
-        // `sk_err` (peer closed with our data unread) is reported by
-        // `sock_error` — ECONNRESET once — instead of EOF/EAGAIN.
-        // Buffered peer data drains first (n > 0 above), and MSG_PEEK
-        // does not consume the error.
-        if n == 0
-            && !buf.is_empty()
-            && flags & MSG_PEEK == 0
-            && self.domain == AF_UNIX
-            && tx.take_reset()
-        {
-            Err(SockError::Stack(errno::ECONNRESET as i32))
-        } else if n == 0
-            && !buf.is_empty()
-            // The end of the stream comes after what the socket's psock still
-            // has for this reader, and after what it put in the ring since.
-            && (!rx.is_closed() || (inet && (rx.psock.eof_held() || rx.has_data())))
-        {
-            // `tcp_recvmsg_locked`: a pending `sk_err` (a redirect out of this
-            // socket that broke) instead of waiting.
-            let error = inet.then(|| self.take_pending_error()).flatten();
-            Err(error.unwrap_or(SockError::WouldBlock))
+        if n > 0 || buf.is_empty() {
+            return Ok((n, None));
+        }
+        // The end of the stream comes after what the socket's psock still
+        // has for this reader, and after what it put in the ring since.
+        let ended = rx.is_closed() && !(inet && (rx.psock.eof_held() || rx.has_data()));
+        // What was queued has been read, so a pending `sk_err` is reported by
+        // `sock_error`, once, instead of EOF/EAGAIN.
+        let error = if !inet {
+            // `unix_stream_read_generic`: the peer closed with our data
+            // unread. MSG_PEEK does not consume the error.
+            (flags & MSG_PEEK == 0).then(|| tx.take_reset()).flatten()
+        } else if ended {
+            // `tcp_recvmsg_locked`: a reset, unless the stream had ended
+            // before it (SOCK_DONE).
+            (!tx.reset_after_fin()).then(|| tx.take_reset()).flatten()
         } else {
-            Ok((n, None))
+            // A redirect out of this socket that broke, instead of waiting.
+            self.take_pending_error()
+        };
+        match error {
+            Some(error) => Err(error),
+            None if ended => Ok((0, None)),
+            None => Err(SockError::WouldBlock),
         }
     }
 
@@ -15215,8 +15237,18 @@ impl Drop for SocketFile {
         //   ring no one would ever read — a lost write reported as success.
         let mut unread = Vec::new();
         if let Some((rx, tx)) = self.loopback_rings() {
-            // `tcp_close`: a FIN, or an RST when received data was unread.
-            Self::psock_loopback_fin(&rx, &tx, rx.has_data());
+            // `tcp_close`: a FIN, or an RST when received data was unread or
+            // SO_LINGER is 0 seconds. One that `accept` has not returned is
+            // reset with its listener (`inet_csk_listen_stop`).
+            let aborts = {
+                let opts = self.options.lock();
+                opts.linger_on && opts.linger_sec == 0
+            };
+            let reset = rx.has_data() || aborts || self.pending_accept.load(Ordering::Acquire);
+            if reset {
+                RingBuf::reset_peer(&rx, &tx);
+            }
+            Self::psock_loopback_fin(&rx, &tx, reset);
         }
         let closed = match &*self.state.lock() {
             // `unix_release_sock`: a stream/seqpacket endpoint closing with
@@ -15226,7 +15258,7 @@ impl Drop for SocketFile {
                 if self.kind == SOCK_STREAM || self.kind == SOCK_SEQPACKET =>
             {
                 if rx.has_data() {
-                    rx.reset.store(true, Ordering::Release);
+                    rx.reset.store(errno::ECONNRESET as i32, Ordering::Release);
                 }
                 RingBuf::shutdown_unix(rx, tx, SHUT_RDWR);
                 unread = rx.inner.lock().purge();
@@ -15263,15 +15295,16 @@ impl Drop for SocketFile {
 pub struct RingBuf {
     inner: IrqSafeSpinLock<RingInner>,
     shutdown: AtomicU8,
-    /// The reading endpoint closed with data still queued: its writer's
-    /// `sk_err` is ECONNRESET until consumed (see
-    /// [`SocketFile::take_unix_reset`]). Consumed by `SO_ERROR` and by a
-    /// blocking stream send woken from its wait.
+    /// The reading endpoint closed with data still queued, or reset a TCP
+    /// connection ([`RingBuf::reset_peer`]): its writer's `sk_err` until
+    /// consumed (see [`SocketFile::take_peer_reset`]), otherwise 0. Consumed by
+    /// `SO_ERROR`, by a blocking stream send woken from its wait, and by any
+    /// send on TCP.
     ///
     /// Reported as POLLERR, from a recv that finds its queue empty
     /// (`unix_stream_read_generic` → `sock_error`), from SO_ERROR, and
     /// from a blocking send woken from its wait — once, like `sk_err`.
-    reset: AtomicBool,
+    reset: AtomicI32,
     /// Whether the endpoint receiving from this ring currently requests
     /// automatic Unix credentials. The sender samples it at send time, just
     /// like Linux's `unix_maybe_add_creds(sk, other)`.
@@ -15543,7 +15576,7 @@ impl RingBuf {
                 urgent_byte: None,
             }),
             shutdown: AtomicU8::new(0),
-            reset: AtomicBool::new(false),
+            reset: AtomicI32::new(0),
             capture_credentials: AtomicBool::new(false),
             owner_task: AtomicU64::new(0),
             psock: sockmap::RingPsock::new(),
@@ -15726,7 +15759,7 @@ impl RingBuf {
             space: self.psock.has_space().unwrap_or_else(|| g.has_space()),
             eof_held: shutdown & Self::DIRECTION_CLOSED != 0 && self.psock.eof_held(),
             shutdown,
-            reset: self.reset.load(Ordering::Acquire),
+            reset: self.reset_pending(),
             urgent: g.urgent_byte.is_some(),
         }
     }
@@ -16237,17 +16270,42 @@ impl RingBuf {
         }
     }
 
-    fn reset_pending(&self) -> bool {
-        self.reset.load(Ordering::Acquire)
+    /// `tcp_reset` at the other end of a loopback TCP connection that this end,
+    /// which reads `rx` and writes `tx`, resets. It is done before the rings
+    /// are closed, so that whoever finds them closed finds the error too, and
+    /// before [`SocketFile::psock_loopback_fin`]: once both ends have sent
+    /// their FIN there is nothing to reset (`tcp_need_reset`).
+    fn reset_peer(rx: &Self, tx: &Self) {
+        let error = match (tx.psock.fin(), rx.psock.fin()) {
+            (true, true) => return,
+            // It is in TCP_CLOSE_WAIT.
+            (true, false) => errno::EPIPE,
+            _ => errno::ECONNRESET,
+        };
+        if let Some(half_open) = tx.half_open.as_ref() {
+            half_open.client_reset();
+        }
+        rx.reset.store(error as i32, Ordering::Release);
     }
 
-    fn take_reset(&self) -> bool {
-        let was = self.reset.swap(false, Ordering::AcqRel);
-        if was {
-            // Clear the latched POLLERR from the readiness cell.
-            self.sync_readiness(narf_filesystem::POLL_ERR);
-        }
-        was
+    fn reset_pending(&self) -> bool {
+        self.reset.load(Ordering::Acquire) != 0
+    }
+
+    /// Whether the peer had sent its FIN before the reset.
+    fn reset_after_fin(&self) -> bool {
+        self.reset.load(Ordering::Acquire) == errno::EPIPE as i32
+    }
+
+    fn take_reset(&self) -> Option<SockError> {
+        let error = match self.reset.swap(0, Ordering::AcqRel) {
+            0 => return None,
+            error if error == errno::EPIPE as i32 => SockError::Pipe,
+            error => SockError::Stack(error),
+        };
+        // Clear the latched POLLERR from the readiness cell.
+        self.sync_readiness(narf_filesystem::POLL_ERR);
+        Some(error)
     }
 
     fn close(&self) {

@@ -40,6 +40,8 @@ use super::{RingBuf, SocketFile, SocketState};
 const NONE_YET: u64 = 0;
 /// That of one which does not wait: it has no place in the queue, or no need to.
 const NOT_WAITING: u64 = 1;
+/// That of one which its client has reset.
+const RESET: u64 = u64::MAX - 1;
 /// That of one whose listener is gone.
 const LISTENER_GONE: u64 = u64::MAX;
 
@@ -71,14 +73,29 @@ pub(super) struct HalfOpen {
     orphan: IrqSafeSpinLock<Option<Arc<SocketFile>>>,
 }
 
-/// Those of [`HalfOpen::orphan`] whose client has sent something: it is reset, which is
-/// closing the socket.
+/// Those of [`HalfOpen::orphan`] whose client has sent something: it is reset, as with every
+/// connection that is closed before `accept` returned it.
 static TO_RESET: IrqSafeSpinLock<Vec<Arc<SocketFile>>> = IrqSafeSpinLock::new(Vec::new());
+/// Those which their client has reset: they leave the queue of their listener.
+static TO_FORGET: IrqSafeSpinLock<Vec<Arc<HalfOpen>>> = IrqSafeSpinLock::new(Vec::new());
 static RESET_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(reset_work));
 
 fn reset_work(_: WorkRef) {
     let sockets = core::mem::take(&mut *TO_RESET.lock());
     drop(sockets);
+    let forgotten = core::mem::take(&mut *TO_FORGET.lock());
+    for half_open in forgotten {
+        let Some(listener) = half_open.listener.upgrade() else {
+            continue;
+        };
+        let socket = match &mut *listener.state.lock() {
+            SocketState::InetListener { pending, .. }
+            | SocketState::Inet6Listener { pending, .. } => pending.forget(&half_open),
+            _ => None,
+        };
+        // Closed without the lock.
+        drop(socket);
+    }
 }
 
 /// `reqsk_timeout`: the wait after `timeouts` timeouts, in nanoseconds.
@@ -113,7 +130,7 @@ impl HalfOpen {
     /// Its place in the order of [`TURNS`], if it is established.
     fn turn(&self) -> Option<u64> {
         match self.turn.load(Ordering::Acquire) {
-            NONE_YET | LISTENER_GONE => None,
+            NONE_YET | RESET | LISTENER_GONE => None,
             turn => Some(turn),
         }
     }
@@ -187,6 +204,22 @@ impl HalfOpen {
         let _ = unsafe { schedule_work(&RESET_WORK) };
     }
 
+    /// `tcp_check_req`: a reset by the client ends a half-open connection, which nobody has
+    /// seen (`inet_csk_reqsk_queue_drop`). The caller may hold locks of the client.
+    pub(super) fn client_reset(self: &Arc<Self>) {
+        let was = self
+            .turn
+            .compare_exchange(NONE_YET, RESET, Ordering::AcqRel, Ordering::Acquire);
+        if was.is_err() {
+            return;
+        }
+        self.request_over();
+        TO_FORGET.lock().push(self.clone());
+        // SAFETY: a static work, which is never freed. One that is pending finds this
+        // connection too.
+        let _ = unsafe { schedule_work(&RESET_WORK) };
+    }
+
     /// `reqsk_timer_handler`: the last timeout of `TCP_DEFER_ACCEPT` sends the SYN-ACK once
     /// more, and the client's answer establishes the connection without data.
     fn timeout(self: &Arc<Self>) {
@@ -218,12 +251,15 @@ impl HalfOpen {
             Ordering::AcqRel,
             Ordering::Acquire,
         );
-        if gone.is_ok() {
-            self.request_over();
-            return;
+        match gone {
+            Ok(_) => {
+                self.request_over();
+                return;
+            }
+            Err(RESET) => {}
+            // It has been established meanwhile, so it ends with the listener.
+            Err(_) => self.within.removed(),
         }
-        // It has been established meanwhile, so it ends with the listener.
-        self.within.removed();
         let socket = self.orphan.lock().take();
         drop(socket);
     }
@@ -347,7 +383,19 @@ impl AcceptQueue {
         Some(child.socket)
     }
 
-    /// `inet_csk_listen_stop`.
+    /// The socket of `half_open`, which leaves the queue without having been established.
+    fn forget(&mut self, half_open: &Arc<HalfOpen>) -> Option<Arc<SocketFile>> {
+        let is_it = |child: &Child| match &child.half_open {
+            Some(of_child) => Arc::ptr_eq(of_child, half_open),
+            None => false,
+        };
+        let at = self.children.iter().position(is_it)?;
+        let child = self.children.remove(at)?;
+        self.deferring &= !self.children.is_empty();
+        Some(child.socket)
+    }
+
+    /// `inet_csk_listen_stop`: what was not accepted is reset.
     pub(super) fn clear(&mut self) {
         for child in self.children.drain(..) {
             match child.half_open {
@@ -411,7 +459,7 @@ impl RingBuf {
                     expires_ms: (jiffies_to_ns(left) / 1_000_000) as u32,
                 })
             }
-            LISTENER_GONE => Entry::None,
+            RESET | LISTENER_GONE => Entry::None,
             _ => Entry::Socket,
         }
     }

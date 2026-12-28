@@ -5087,7 +5087,14 @@ come, in that order, or when the timeouts that the option stands for are over. U
 then it counts against the SYN queue, with the half-open ones of other hosts. An
 overflow drops the SYN of any connection within the host or, with SYN cookies, has
 it accepted at once. A connection that waits counts as young until its first timeout, and `/proc/net/tcp` shows it as
-`SYN_RECV`. If the listener closes first, the client learns of that when it sends.
+`SYN_RECV`. If the listener closes first, the client learns of that when it sends. One
+that its client resets is gone, and `accept` does not return it.
+An end of a connection within the host that closes with unread data or an `SO_LINGER`
+of 0 seconds, or disconnects (`connect` to AF_UNSPEC), resets it, and so does a listener
+that stops, for the connections it has not accepted. The other end then has the error of
+`tcp_reset` (`RingBuf::reset_peer`): `ECONNRESET`, or `EPIPE` after a FIN. The first call
+that comes upon it returns it, once: a receive after the data that came before the reset,
+a send or `SO_ERROR` at once. Until then `poll` has `POLLERR`.
 
 The TCP socket-option compatibility surface validates and round-trips Linux
 `TCP_SYNCNT`, `TCP_LINGER2`, `TCP_DEFER_ACCEPT`, `TCP_WINDOW_CLAMP`,

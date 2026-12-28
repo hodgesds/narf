@@ -22,6 +22,7 @@ const STREAM: u64 = 1 | 0o4000;
 const IPPROTO_TCP: u64 = 6;
 const TCP_DEFER_ACCEPT: u64 = 9;
 const TCP_INFO: u64 = 11;
+const ECONNRESET_ERR: i64 = -104;
 const ETIMEDOUT_ERR: i64 = -110;
 const SECOND: u64 = 1_000_000_000;
 
@@ -289,8 +290,13 @@ fn smoke_abi_defer_accept_outlives_its_listener() -> TestResult {
         if !send(client, b"data") {
             return Err("the client of a half-open connection could not send");
         }
-        if !wait_until(2, || Ok(recv(client, &mut buf) != Some(EAGAIN)))? {
-            return Err("data for a listener that is gone did not end the connection");
+        let mut ended = Some(EAGAIN);
+        let _ = wait_until(2, || {
+            ended = recv(client, &mut buf);
+            Ok(ended != Some(EAGAIN))
+        })?;
+        if ended != Some(ECONNRESET_ERR) {
+            return Err("data for a listener that is gone did not reset the connection");
         }
         close(next);
         close(client);
@@ -300,4 +306,47 @@ fn smoke_abi_defer_accept_outlives_its_listener() -> TestResult {
 kernel_test_in!(
     "syscall_abi/defer_accept",
     smoke_abi_defer_accept_outlives_its_listener
+);
+
+/// `tcp_check_req`: a client that resets its half-open connection leaves nothing of it, and
+/// accept(2) does not return it.
+fn smoke_abi_defer_accept_client_resets() -> TestResult {
+    with_setup(|| {
+        const SOL_SOCKET: u64 = 1;
+        const SO_LINGER: u64 = 13;
+        const PORT: u16 = 31_064;
+        let [(family, addr), _] = addresses(PORT);
+        let service = listener(family, &addr, 8, 60)?;
+        let gone = client(family, &addr)?;
+        // On, with 0 seconds: close(2) resets the connection.
+        let mut linger = [0u8; 8];
+        linger[..4].copy_from_slice(&1i32.to_ne_bytes());
+        let args = a4(gone, SOL_SOCKET, SO_LINGER, linger.as_ptr() as u64, 8);
+        if sys(Syscall::SocketSetSockOpt, args) != Some(0) {
+            return Err("SO_LINGER was refused");
+        }
+        let half_open = || {
+            let rows = crate::socket::tcp4_loopback_snapshot_in(0);
+            let ours = rows.iter().filter(|row| row.local_port == PORT);
+            ours.filter(|row| row.row == TcpRow::Request).count()
+        };
+        if half_open() != 1 {
+            return Err("a connection that waits for data is not listed as half-open");
+        }
+        close(gone);
+        if half_open() != 0 || accept(service)?.is_some() || waiting(service)? != (0, 8) {
+            return Err("a half-open connection outlived its reset");
+        }
+        let next = client(family, &addr)?;
+        if !send(next, b"data") || !accepts(service, b"data")? {
+            return Err("the listener does not go on after a reset");
+        }
+        close(next);
+        close(service);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/defer_accept",
+    smoke_abi_defer_accept_client_resets
 );

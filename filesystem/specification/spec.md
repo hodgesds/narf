@@ -1044,6 +1044,8 @@ impl FsError {
 // without SA_RESTART. Maps to EINTR where a call cannot be run again.
 // FsError::NoKey: an fscrypt key is absent (an encrypted file opened or a
 // directory changed while locked, a key the keyring does not hold). ENOKEY.
+// FsError::ConnectionReset: the peer reset the connection of a socket that is
+// read or written. ECONNRESET.
 
 pub fn begin_path_mutation(
     parent: &dyn DirOps,

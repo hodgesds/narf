@@ -28,6 +28,7 @@ mod ping6;
 mod pkt_options;
 mod raw;
 mod receive_headers;
+mod reset;
 mod send_messages;
 mod timestamps;
 
