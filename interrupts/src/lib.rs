@@ -184,20 +184,22 @@ fn membarrier_poke(targets: &narf_lib::cpumask::CpuMask) {
     x86_64::apic::send_fixed_ipi(targets, VECTOR_MEMBARRIER);
 }
 
-/// GICv3's `ICC_SGI1R_EL1` broadcast form takes no target list, so this
-/// pokes every other CPU regardless of `targets`. That is sound but not
-/// minimal: the rendezvous tracks acknowledgements per target, so a CPU
-/// interrupted without a pending request finds an empty bitmap and returns.
-/// Over-poking costs a spurious IRQ; under-poking would hang the sender.
+/// Raise the barrier SGI on every CPU in `targets`, which does not hold the
+/// sender. One whose affinity is not recorded cannot be named, so then all others
+/// get it: a CPU without a pending request finds nothing to do, while one left
+/// out would hang the sender.
 #[cfg(target_arch = "aarch64")]
 fn membarrier_poke(targets: &narf_lib::cpumask::CpuMask) {
-    if targets.is_empty() {
-        return;
-    }
-    // SAFETY: GICv3 sysreg interface is online once the boot path has run
-    // `gic::init_per_cpu`, which precedes the hook installation.
-    unsafe {
-        aarch64::sgi::broadcast_others(aarch64::sgi::SGI_MEMBARRIER);
+    use aarch64::sgi::{broadcast_others, send_to_cpu_aff, SGI_MEMBARRIER};
+    for cpu in targets.iter() {
+        // SAFETY: the GIC's CPU interface is online once the boot path has run
+        // `gic::init_per_cpu`, which precedes the hook installation.
+        unsafe {
+            match narf_arch::aarch64::cpu::mpidr_aff_of(cpu as u32) {
+                Some(aff) => send_to_cpu_aff(SGI_MEMBARRIER, aff),
+                None => return broadcast_others(SGI_MEMBARRIER),
+            }
+        }
     }
 }
 

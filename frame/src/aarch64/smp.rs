@@ -23,6 +23,8 @@
 //!   3. Calls `cpu_on(target_aff, _ap_start_phys, logical_id)`.
 //!   4. Spins until the AP marks itself online via
 //!      `narf_lib::smp::mark_online(logical_id)`.
+//!   5. After the last one, settles what all CPUs have in common
+//!      (`finalize_cpu_features`). Only then do the APs run tasks.
 
 use core::sync::atomic::{compiler_fence, Ordering};
 
@@ -243,6 +245,7 @@ fn wait_online(logical: u32) -> bool {
 pub unsafe fn start_aps(psci_present: bool, dtb_phys: Option<u64>) -> u32 {
     let total = narf_lib::smp::cpu_count();
     if total <= 1 {
+        finalize_cpu_features();
         return 0;
     }
     // SAFETY: the caller's contract; `discover` caps the read.
@@ -346,7 +349,32 @@ pub unsafe fn start_aps(psci_present: bool, dtb_phys: Option<u64>) -> u32 {
             started += 1;
         }
     }
+    finalize_cpu_features();
     started
+}
+
+/// All CPUs that boot with the machine have said what they can do: let them set
+/// themselves up for the result, this one included (Linux `smp_cpus_done`).
+fn finalize_cpu_features() {
+    narf_arch::aarch64::cpufeature::finalize();
+    // SAFETY: EL1 on the boot CPU, before the executor runs.
+    unsafe { narf_arch::aarch64::cpufeature::apply_final() };
+}
+
+/// `check_local_cpu_capabilities`: whether this CPU, not online yet, can run what
+/// the others run. One that cannot stays out for good, as in Linux
+/// `cpu_die_early`.
+fn can_join() -> bool {
+    let cpu = narf_lib::percpu::current_cpu();
+    if !narf_memory::aarch64::context::cpu_has_enough_asids() {
+        let _ = writeln!(Writer, "CPU{cpu}: smaller ASID size than boot CPU");
+        return false;
+    }
+    if !narf_arch::aarch64::cpufeature::add_current_cpu() {
+        let _ = writeln!(Writer, "CPU{cpu}: lacks a feature that programs rely on");
+        return false;
+    }
+    true
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
@@ -432,6 +460,11 @@ pub extern "C" fn _ap_start_rust(logical_id: u64) -> ! {
     //     run a task on a guarded stack or unmask IRQs.
     crate::aarch64::trap::init_percpu_stacks();
 
+    // 2c. Whether user tasks can run here as on the others.
+    if !can_join() {
+        narf_arch::halt_forever();
+    }
+
     // 3. Per-CPU GIC init (v2 or v3): cpu interface + SGI/PPI bank +
     //    timer-PPI enable.
     // SAFETY: distributor was already brought up by the BSP; this
@@ -459,6 +492,12 @@ pub extern "C" fn _ap_start_rust(logical_id: u64) -> ! {
         narf_interrupts::aarch64::timer::start_timer(crate::aarch64::trap::TIMER_TVAL_DEFAULT);
         narf_arch::enable_interrupts();
     }
+
+    // 5b. Wait for the CPUs that come up after this one, because what they lack
+    //     decides how EL0 is set up here too. No task has run yet, so none
+    //     carries an older SCTLR_EL1 around.
+    // SAFETY: EL1, before the executor.
+    unsafe { narf_arch::aarch64::cpufeature::apply_final() };
 
     // 6. Enter the per-CPU scheduler run loop. `run_forever` drains
     //    this CPU's ready queue, attempts to steal from siblings,

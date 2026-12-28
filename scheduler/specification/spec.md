@@ -2788,9 +2788,12 @@ contract.
   address space has a user; a kernel task, an address space with no user left,
   or return to the caller restores the incoming root before proceeding. A CPU
   never has a user root loaded that `tlb_shootdown` does not record for it, and
-  never runs a kernel task on a user root. Lifetime-scoped x86 PCIDs and aarch64 ASIDs
-  make nonzero-tag user switches non-flushing; a tag is not reused until the
-  memory subsystem completes a system-wide invalidation. A poll-time address-space
+  never runs a kernel task on a user root. x86 PCIDs and aarch64 ASIDs
+  make nonzero-tag user switches non-flushing. A PCID is not reused until the
+  memory subsystem completes a system-wide invalidation. ASIDs roll over
+  (`memory/specification/asid-pcid-isolation.md`), so on aarch64 a captured root
+  is restored through the ASID allocator, which knows whether its ASID is still
+  its own. A poll-time address-space
   replacement is reconciled before either root owner is dropped and forces a
   restore rather than carrying stale same-MM identity into the next dispatch.
 - **A task resumes on the address space it last ran on, whatever path switches
@@ -3014,6 +3017,18 @@ contract.
   IPIs disabled for park.
 
 ### aarch64
+- User tasks run on every CPU (`enable_user_task_smp`), as on x86_64. What a task
+  has in registers moves with it: general and FP/SIMD registers in its trap frame,
+  `TPIDR_EL0` and the debug registers at the switch. EL1's control registers
+  (`SCTLR_EL1`, `TCR_EL1`, `CPACR_EL1`) hold the same on every CPU, because a
+  kernel context can carry `SCTLR_EL1` along. `kernel_switch` waits with a
+  `DSB ISH` for the TLB and cache maintenance that the outgoing task issued.
+- A system call runs with interrupts on. An abort is handled with them masked
+  until it waits.
+- Programs are told what all CPUs have in common (`AT_HWCAP`, and `CTR_EL0`, which
+  traps and is emulated where the CPUs differ). It is settled when the last CPU
+  of the boot is up, and no CPU runs a task before. A CPU that comes later and
+  lacks any of it, or has fewer ASID bits, does not come online.
 - Preemption via the generic timer.
 - `WFI` in idle, `SEV` to wake remote CPUs.
 - Topology discovery: `MPIDR_EL1` + ACPI PPTT / devicetree

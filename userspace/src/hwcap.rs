@@ -27,7 +27,8 @@ mod bits {
     pub const HWCAP2_MTE3: u64 = 1 << 22;
 }
 
-/// `(AT_HWCAP, AT_HWCAP2)` for this machine.
+/// `(AT_HWCAP, AT_HWCAP2)` for this machine: what every CPU has, since the
+/// program may run on any of them.
 ///
 /// Reports only what the kernel has actually probed and can support. An
 /// over-reported bit is worse than a missing one: libc will execute the
@@ -36,33 +37,30 @@ mod bits {
 #[cfg(target_arch = "aarch64")]
 pub fn hwcaps() -> (u64, u64) {
     use bits::*;
-    // SAFETY: `MRS` on the ID_AA64*_EL1 registers is legal at EL1 and has no
-    // side effects; this runs on the boot/exec path at EL1.
-    let features = unsafe { narf_arch::aarch64::cpuid::Features::probe() };
+    let features = narf_arch::aarch64::cpufeature::common();
 
     // FP and AdvSIMD are mandatory in ARMv8-A and their ID fields use 0b1111
     // for "not implemented", so anything else means present.
     let mut hwcap = HWCAP_FP | HWCAP_ASIMD;
     // Large System Extensions (LSE) atomics: libc's lock fast paths select on
     // this, and using `casal` without it faults.
-    // SAFETY: as above — an ID-register read at EL1.
-    if unsafe { narf_arch::aarch64::cpuid::lse_atomics() } {
+    if features.lse_atomics() {
         hwcap |= HWCAP_ATOMICS;
     }
-    if features.pauth {
+    if features.pauth() {
         hwcap |= HWCAP_PACA;
     }
 
     let mut hwcap2 = 0;
-    if features.bti {
+    if features.bti() {
         hwcap2 |= HWCAP2_BTI;
     }
     // Only advertise MTE once the kernel's own tagging support is live —
     // advertising it while tag checking is off would invite userspace to tag
     // pointers the kernel then fails to check.
-    if features.mte >= 2 && narf_arch::aarch64::mte::supported() {
+    if features.mte() >= 2 && narf_arch::aarch64::mte::supported() {
         hwcap2 |= HWCAP2_MTE;
-        if features.mte >= 3 {
+        if features.mte() >= 3 {
             hwcap2 |= HWCAP2_MTE3;
         }
     }

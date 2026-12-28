@@ -11,9 +11,10 @@ This spec covers four primitives:
   * **Per-domain page-table root** — each NARF driver domain owns
     a private user-half PML4 (x86_64) or TTBR0 root (aarch64) so
     address-space changes don't leak across domains.
-  * **ASID / PCID allocator** — stable domain mappings plus lifetime-scoped
-    process PCIDs/ASIDs. Process tags are invalidated before reuse; exhaustion
-    or an incomplete x86 CPU feature set safely falls back to tag-0 flushing.
+  * **ASID / PCID allocator** — stable domain mappings, plus lifetime-scoped
+    process PCIDs on x86_64 and process ASIDs that roll over on aarch64. PCIDs
+    are invalidated before reuse; exhaustion or an incomplete x86 CPU feature
+    set safely falls back to tag-0 flushing.
   * **Selective TLB invalidation** — `INVPCID` on x86_64 + `TLBI
     ASIDE1IS` on aarch64 to invalidate the entries for one tag
     without flushing the whole TLB.
@@ -92,9 +93,10 @@ destination tag stay live.
 Both architectures assign the 16 domain roots stable tags 1..=16, matching the
 x86 domain-enforcer encoding and keeping domain tags disjoint from processes.
 
-Each `AddressSpace::new_for_user` reserves one lifetime tag from 17 through the
-architectural maximum (4095 on x86_64; the maximum encoded by
-`ID_AA64MMFR0_EL1.ASIDBits` on aarch64). On x86_64, boot enables CR4.PCIDE on
+#### x86_64 processes
+
+Each `AddressSpace::new_for_user` reserves one lifetime tag from 17 through
+4095. Boot enables CR4.PCIDE on
 the BSP and every AP independently of the domain backend, then enables process
 PCIDs only if every online CPU also advertises INVPCID. This all-CPU gate makes
 a nonzero process PCID uniformly installable and retireable; otherwise every
@@ -104,8 +106,8 @@ publishes itself online; a CPU lacking either feature fails before publication.
 
 The tag remains bound to its root for the complete `AddressSpace` lifetime.
 Last-owner teardown issues a synchronous tag-wide invalidation before clearing
-the allocator bit (`INVPCID` plus targeted IPI rendezvous on x86_64, `TLBI
-ASIDE1IS` on aarch64), so no concurrent allocation can reissue a tag while
+the allocator bit (`INVPCID` plus targeted IPI rendezvous), so no concurrent
+allocation can reissue a tag while
 stale translations remain. Pool exhaustion returns tag 0. A tag-0 root switch
 does not use NOFLUSH and therefore retires the previous tag-0 context.
 
@@ -114,12 +116,41 @@ a later explicit call cannot reset live tag ownership. The kernel-test reset
 hook clears only the domain-generation cache; it deliberately preserves process
 ownership so test ordering cannot reissue a still-live process tag.
 
+#### aarch64 processes
+
+`memory/src/aarch64/context.rs` is Linux `arch/arm64/mm/context.c`. An address
+space has a context id, an ASID and the generation it was given out in, and gets
+one when it is first activated. Activating it again costs one compare-exchange of
+the CPU's active id while the generation lasts. When a generation has no free
+ASID left, the next begins:
+
+  * the ids that CPUs run on are taken from their active slots and reserved. The
+    address space of a reserved id keeps its ASID. A CPU that has not loaded
+    another root since the rollover before keeps its reservation;
+  * all other ASIDs are free. An address space with an old id gets its old ASID
+    back if nobody has taken it, else another one;
+  * every CPU owes a local `VMALLE1` and pays it before it next loads a process
+    root, which it cannot do without taking the allocator's lock.
+
+A dead address space gives nothing back. Its ASID is invalidated (`ASIDE1IS`)
+before its frames are freed, because table walks may be cached as well.
+
+ASID 0 is the boot root's. If more CPUs run processes than there are ASIDs, a
+process root runs under ASID 0 too, and so does the root an executor goes back
+to when a rollover has given its ASID away. A CPU drops its TLB when it loads
+such a root and when it leaves it for the boot root.
+
+The leaves of a process carry `nG`, which the paging layer sets on every leaf in
+the low half: without it a translation is global and hits under every ASID.
+`TCR_EL1.AS` is set, so that all 16 bits count. All CPUs must have as many ASID
+bits as the boot CPU. One with fewer stays offline (`verify_cpu_asid_bits`).
+
 ### 2.3 API
 
 ```rust
 pub fn allocator_init();
 pub fn pcid_for(domain: DomainId) -> u16;     // x86_64 (1..=16)
-pub fn asid_for(domain: DomainId) -> u16;     // aarch64 (1..N)
+pub fn asid_for(domain: DomainId) -> u16;     // aarch64 (1..=16)
 pub fn current_generation() -> u64;
 pub fn invalidate_tag(domain: DomainId);      // arch-dispatched
 pub fn rollover_now();                         // generation += 1, full flush
@@ -171,9 +202,12 @@ pub unsafe fn tlbi_va_asid_inner_shareable(asid: u16, va: u64);
 Each wraps `DSB ISH; ISB` for ordering.
 
 Address-space page-table mutation uses `VAAE1IS` (or last-level
-`VAALE1IS`) because the modified root may not be active on the issuing CPU.
-Tag retirement uses `ASIDE1IS`; context switches do not invalidate a nonzero
-lifetime tag.
+`VAALE1IS`) because the modified root may not be active on the issuing CPU, and
+because an address space can have entries under more than one ASID.
+Teardown uses `ASIDE1IS`; a context switch invalidates only after a rollover.
+
+A task may issue a `TLBI` on one CPU and its `DSB` on another. `kernel_switch`
+therefore runs a `DSB ISH`, as Linux `__switch_to`.
 
 ## 4. Cross-CPU TLB shootdown
 
@@ -282,9 +316,13 @@ on the writer CPU; frame ownership is never released before completion.
 On aarch64, every request uses an Inner Shareable TLBI operation
 (`VMALLE1IS` for an untagged one, as Linux `flush_tlb_all`). The architecture
 propagates it across the shareability domain, so the software SGI half is
-omitted, and it does not matter which CPU issues it. The one local flush is the
-`VMALLE1` that follows a TTBR0 write under ASID 0. `AddressSpace::activate`
-runs both with interrupts masked, so they stay on one CPU.
+omitted, and it does not matter which CPU issues it. The local flushes are the
+`VMALLE1` that a CPU owes after a rollover and the one around ASID 0 (§2.2).
+They run with interrupts masked together with the TTBR0 write, so all stay on
+one CPU.
+
+New page tables are zeroed before their descriptor is visible (`pmd_install`),
+since another thread's CPU may walk through them at once.
 
 ## 5. Test surface
 
@@ -292,7 +330,12 @@ runs both with interrupts masked, so they stay on one CPU.
 |------------------------------------|--------------------------------|
 | `pcid_alloc_per_domain_unique`     | distinct domains get distinct PCIDs |
 | `asid_alloc_per_domain_unique`     | aarch64 mirror                 |
-| `process_contexts_are_unique_and_retired_before_reuse` | live process tags are disjoint; retirement clears ownership only after tag-wide invalidation; x86 fallback issues no tag before the all-CPU gate |
+| `process_contexts_are_unique_and_retired_before_reuse` | x86_64: live process tags are disjoint; retirement clears ownership only after tag-wide invalidation; x86 fallback issues no tag before the all-CPU gate |
+| `asid_rollover` | running address spaces keep their ASID, others get free ones, each CPU flushes once |
+| `asid_resume_and_shortage` | an id is resumed only in its generation; the CPU without an ASID gets none |
+| `ttbr0_carries_the_asid` | `TCR_EL1.AS`, root and ASID in TTBR0_EL1, save and restore |
+| `aarch64_user_leaves_are_not_global` | `nG` on low-half leaves of every size, none on kernel ones |
+| `aarch64_unmap_reaches_a_thread_on_another_cpu` | the other CPU loses the translation, and its ASID stays |
 | `pcid_rollover_bumps_generation`   | rollover_now() bumps generation + invalidates |
 | `invpcid_single_compiles`          | INVPCID type-1 wrapper assembles cleanly |
 | `tlbi_aside1is_compiles`           | aarch64 ASIDE1IS wrapper assembles cleanly |

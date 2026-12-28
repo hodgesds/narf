@@ -297,7 +297,8 @@ cgroup-all = [
 
 # Default feature set. `user-task-smp` is on by default. It gates ONLY the
 # user-task-specific per-AP behaviour: runtime cross-CPU migration
-# (`enable_user_task_smp`) and the syscall-body IRQ window (`sti`/`cli`).
+# (`enable_user_task_smp`) and the syscall-body IRQ window (`sti`/`cli`,
+# and unmasking in the SVC dispatch on aarch64).
 # The per-CPU AP HARDWARE setup — per-CPU GDT/TSS/rsp0/IST, GS.base,
 # EFER.NXE, CR4/SSE/XSAVE parity, and 64 KiB AP stacks — is UNCONDITIONAL:
 # required for any AP to take traps/IRQs/IPIs correctly regardless of whether
@@ -372,8 +373,8 @@ drivers-nvme = ["dep:narf-drivers-nvme"]
 # User-task SMP: let USER tasks migrate onto application processors.
 # ON by default. Provides the per-AP user-mode machinery (per-CPU
 # GDT/TSS/SYSCALL, EFER.NXE + CR4 SMEP/SMAP/OSFXSR parity, larger AP
-# stacks) and enables `enable_user_task_smp` at boot when x2APIC is
-# active (otherwise it self-disables and user tasks stay BOOT-pinned).
+# stacks) and enables `enable_user_task_smp` at boot once an AP is online,
+# on x86_64 and aarch64.
 # The cross-CPU TLB-shootdown ack-wait services peers while spinning and
 # work-stealing uses try_lock, so a migrated task's mprotect-heavy
 # dynamic-linker shootdowns no longer deadlock against IRQ-masked peers.

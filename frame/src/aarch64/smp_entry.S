@@ -33,17 +33,9 @@ _ap_start:
     bl   narf_el2_to_el1
 
     /* Enable FP/SIMD at EL1 (CPACR_EL1.FPEN). Without this Rust's
-     * SIMD-emitting code traps. Mirrors boot.S. */
-    mrs  x0, cpacr_el1
-    orr  x0, x0, #(3 << 20)
+     * SIMD-emitting code traps. The whole register, as boot.S writes it. */
+    mov  x0, #(3 << 20)
     msr  cpacr_el1, x0
-    isb
-
-    /* Enable Allocation Tag Access (SCTLR_EL1.ATA) so MTE
-     * sysregs are reachable on capable cores. */
-    mrs  x0, sctlr_el1
-    orr  x0, x0, #(1 << 43)
-    msr  sctlr_el1, x0
     isb
 
     /* Compute per-CPU stack base from AP_STACKS[logical_id].
@@ -75,7 +67,7 @@ _ap_start:
     orr  x0, x0, #(1 << 8)
     orr  x0, x0, #(1 << 24)
     orr  x0, x0, #(2 << 30)
-    mov  x1, #0x62              /* IPS=40-bit, TBI0=1, TBI1=1 */
+    mov  x1, #0x72              /* IPS=40-bit, AS=1, TBI0=1, TBI1=1 */
     orr  x0, x0, x1, lsl #32
     msr  tcr_el1, x0
     isb
@@ -91,12 +83,20 @@ _ap_start:
     dsb  sy
     isb
 
-    /* Enable MMU. */
-    mrs  x0, sctlr_el1
-    orr  x0, x0, #0x1
-    orr  x0, x0, #0x1000
+    /* This CPU's TLB starts out UNKNOWN (Linux `__cpu_setup`). */
+    tlbi vmalle1
+    dsb  nsh
+    isb
+
+    /* Enable the MMU and caches with the value boot.S wrote (0x80030d5183d,
+     * see there): kernel contexts carry SCTLR_EL1 between CPUs. */
+    movz x0, #0x183d
+    movk x0, #0x30d5, lsl #16
+    movk x0, #0x0800, lsl #32
     msr  sctlr_el1, x0
-    dsb  sy
+    isb
+    ic   iallu
+    dsb  nsh
     isb
 
     /* Jump to virtual entry. The stack pointer set above is a

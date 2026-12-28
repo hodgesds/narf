@@ -8,6 +8,8 @@
 use core::arch::asm;
 use core::sync::atomic::{compiler_fence, Ordering};
 
+use super::cpufeature::{ctr_el0, icache_is_aliasing, CTR_DIC, CTR_IDC};
+
 /// Mask IRQs via `MSR DAIFSET, #0x2`.
 ///
 /// # Safety
@@ -247,30 +249,50 @@ pub unsafe fn patch_word(addr: *mut u32, new: u32) {
     compiler_fence(Ordering::SeqCst);
 }
 
-/// Cache-line size (bytes) for `DC CVAU` / `IC IVAU`, read from `CTR_EL0`.
+/// Cache-line size (bytes) for `DC CVAU` / `IC IVAU`, from the `CTR_EL0` that all
+/// CPUs have in common.
 ///
 /// `CTR_EL0.DminLine` (bits 19:16) and `IminLine` (bits 3:0) are
 /// log2(words), i.e. the line size is `4 << field`. We take the smaller of
 /// the two so a single stride is safe for both maintenance ops.
 #[inline]
 fn cache_line_bytes() -> u64 {
-    let ctr: u64;
-    // SAFETY: `MRS .., CTR_EL0` is readable at EL1 (and at EL0 when
-    // SCTLR_EL1.UCT permits); it has no side effects.
-    unsafe {
-        asm!("mrs {c}, ctr_el0", c = out(reg) ctr, options(nomem, nostack, preserves_flags));
-    }
+    let ctr = ctr_el0();
     let dmin = 4u64 << ((ctr >> 16) & 0xF);
     let imin = 4u64 << (ctr & 0xF);
     dmin.min(imin).max(4)
 }
 
-/// `CTR_EL0.IDC` (bit 28): instruction cache is coherent with the data
-/// cache, so `DC CVAU` is not required before `IC IVAU`.
-const CTR_IDC: u64 = 1 << 28;
-/// `CTR_EL0.DIC` (bit 29): instruction cache invalidation is not required
-/// for instruction-to-data coherence, so `IC IVAU` may be skipped.
-const CTR_DIC: u64 = 1 << 29;
+/// Whether new instructions need no cache maintenance on any CPU, only barriers.
+#[inline]
+pub fn icache_is_coherent() -> bool {
+    ctr_el0() & (CTR_IDC | CTR_DIC) == CTR_IDC | CTR_DIC
+}
+
+/// Make code in `[base, base + len)` visible to instruction fetch through any
+/// address of the same memory (Linux `sync_icache_aliases`). `IC IVAU` through
+/// this address misses an alias in a VIPT instruction cache, which is then
+/// invalidated whole.
+///
+/// # Safety
+/// As [`flush_icache_range`].
+pub unsafe fn sync_icache_aliases(base: u64, len: u64) {
+    // SAFETY: forwarded caller contract.
+    unsafe { flush_icache_range(base, len) };
+    if icache_is_aliasing() {
+        compiler_fence(Ordering::SeqCst);
+        // SAFETY: always legal at EL1; drops only clean instruction lines.
+        unsafe {
+            asm!(
+                "ic ialluis",
+                "dsb ish",
+                "isb",
+                options(nostack, preserves_flags)
+            )
+        };
+        compiler_fence(Ordering::SeqCst);
+    }
+}
 
 /// Make newly written bytes in `[base, base + len)` visible to instruction
 /// fetch on this PE.
@@ -303,11 +325,7 @@ pub unsafe fn flush_icache_range(base: u64, len: u64) {
     }
     compiler_fence(Ordering::SeqCst);
 
-    let ctr: u64;
-    // SAFETY: see `cache_line_bytes`.
-    unsafe {
-        asm!("mrs {c}, ctr_el0", c = out(reg) ctr, options(nomem, nostack, preserves_flags));
-    }
+    let ctr = ctr_el0();
     let line = cache_line_bytes();
     let start = base & !(line - 1);
     let end = base + len;
