@@ -326,6 +326,55 @@ kernel_test_in!(
     smoke_abi_local_port_range_of_one_socket
 );
 
+/// `udp_lib_lport_inuse`: SO_REUSEADDR and SO_REUSEPORT share a UDP port that
+/// both sockets name. One that names none gets a port that no socket on its
+/// address has.
+fn smoke_abi_automatic_udp_port_is_nobody_elses() -> TestResult {
+    const PORT: u16 = 43_034;
+    with_setup(|| {
+        with_sysctl(RANGE, "43030 43039\n", || {
+            for family in [AF_INET, AF_INET6] {
+                for option in [SO_REUSEADDR, SO_REUSEPORT] {
+                    let mut sockets = Sockets::default();
+                    let mut open = |last: u16| -> Result<u64, &'static str> {
+                        let fd = sockets.open(family, SOCK_DGRAM)?;
+                        let range = (u32::from(PORT) | (u32::from(last) << 16)).to_ne_bytes();
+                        let on = 1i32.to_ne_bytes();
+                        for (level, name, value) in [
+                            (SOL_SOCKET, option, &on),
+                            (IPPROTO_IP, IP_LOCAL_PORT_RANGE, &range),
+                        ] {
+                            let args = a4(fd, level, name, value.as_ptr() as u64, 4);
+                            if call(Syscall::SocketSetSockOpt.raw(), args) != Some(0) {
+                                return Err("setsockopt failed");
+                            }
+                        }
+                        Ok(fd)
+                    };
+                    let (holder, sharer) = (open(PORT)?, open(PORT)?);
+                    let (refused, next) = (open(PORT)?, open(PORT + 1)?);
+                    if bind(holder, family, PORT) != Some(0)
+                        || bind(sharer, family, PORT) != Some(0)
+                    {
+                        return Err("the option does not share a port that both name");
+                    }
+                    if bind(refused, family, 0) != Some(EADDRINUSE) {
+                        return Err("bind() gave a port that another socket has");
+                    }
+                    if bind(next, family, 0) != Some(0) || port_of(next)? != PORT + 1 {
+                        return Err("bind() did not give the one port that is free");
+                    }
+                }
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi/local_ports",
+    smoke_abi_automatic_udp_port_is_nobody_elses
+);
+
 /// `inet_port_requires_bind_service`: ports from `ip_unprivileged_port_start`
 /// on need no capability.
 fn smoke_abi_unprivileged_port_start_governs_bind() -> TestResult {

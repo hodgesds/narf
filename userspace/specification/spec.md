@@ -5198,7 +5198,8 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
   `AF_UNSPEC`+`INADDR_ANY` (`EAFNOSUPPORT`), and a local, broadcast,
   multicast or wildcard address (`EADDRNOTAVAIL`); a second bind is `EINVAL`.
   Port 0 allocates a port of `ip_local_port_range`, searched from a random one
-  (`udp_lib_get_port`), that conflicts with no binding of either family.
+  (`udp_lib_get_port`), that no socket has whose address and device overlap,
+  whatever options would let two share a port that both name.
   Bindings conflict (`EADDRINUSE`) when
   their addresses overlap (`INADDR_ANY` overlaps everything) and their
   devices are compatible, unless both set `SO_REUSEADDR`, or both set
