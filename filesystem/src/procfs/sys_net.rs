@@ -34,6 +34,7 @@
 //! | `conf/{all,<dev>}/log_martians` | `net::ip_local::handle_martian`        |
 //! | `conf/<dev>/ignore_routes_with_linkdown` | `net::route` lookups         |
 //! | `ipv6/conf/{all,default,<dev>}/*` | `net::ipv6`, a value for each network namespace |
+//! | `ipv6/mld_{max_msf,qrv}`       | `net::ipv6::mcast`, socket filters     |
 //! | `net/core/devconf_inherit_init_net` | what `ipv6/conf` of a new namespace starts with |
 //! | `{ipv4,ipv6}/fib_multipath_hash_{policy,fields}` | `net::multipath`     |
 //! | `fib_multipath_use_neigh`      | `net::route`, routes with several next hops |
@@ -102,7 +103,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::net::{callers_net_ns_id, resolve_namespace};
@@ -411,6 +412,8 @@ enum HostKey {
     Pages(&'static [AtomicU64; 3]),
     /// A number from the given one up.
     AtLeast(&'static AtomicU32, u32),
+    /// The same for one that has a sign (`proc_dointvec`, `proc_dointvec_minmax`).
+    IntFrom(&'static AtomicI32, i32),
 }
 
 impl ProcFile for HostKey {
@@ -425,6 +428,7 @@ impl ProcFile for HostKey {
                 format!("{low}\t{pressure}\t{hard}\n").into_bytes()
             }
             Self::AtLeast(value, _) => read_atomic(value).into_bytes(),
+            Self::IntFrom(value, _) => format!("{}\n", value.load(Ordering::Relaxed)).into_bytes(),
         }
     }
 
@@ -447,6 +451,11 @@ impl ProcFile for HostKey {
                 }
             }
             Self::AtLeast(value, least) => write_at_least(value, text.trim(), least)?,
+            Self::IntFrom(value, least) => {
+                let v = text.trim().parse::<i32>().ok();
+                let v = v.filter(|v| *v >= least).ok_or(FsError::InvalidData)?;
+                value.store(v, Ordering::Relaxed);
+            }
         }
         Ok(buf.len())
     }
@@ -1215,6 +1224,7 @@ pub fn register_all() {
     ConntrackSize::register("max", &ct::MAX, write_conntrack_max);
     ConntrackSize::register("buckets", &ct::BUCKETS, write_conntrack_buckets);
     register_proc("sys/net/nf_conntrack_max", Arc::new(HostConntrackMax));
+    use narf_lib::sysctl::mld;
     let host_keys = [
         (
             "core/mem_pcpu_rsv",
@@ -1226,6 +1236,12 @@ pub fn register_all() {
             "ipv4/tcp_max_orphans",
             HostKey::AtLeast(&TCP_MAX_ORPHANS, 0),
         ),
+        // `ipv6_rotable`.
+        (
+            "ipv6/mld_max_msf",
+            HostKey::IntFrom(&mld::MAX_MSF, i32::MIN),
+        ),
+        ("ipv6/mld_qrv", HostKey::IntFrom(&mld::QRV, 1)),
     ];
     for (path, key) in host_keys {
         register_proc(&format!("sys/net/{path}"), Arc::new(key));
@@ -1606,6 +1622,31 @@ kernel_test_in!(
     "filesystem/procfs/sys_net",
     smoke_core_socket_buffer_keys_have_a_minimum
 );
+
+/// `ipv6_rotable`: `mld_max_msf` takes any number, `mld_qrv` (RFC 3810 §9.1) one from 1 up.
+fn smoke_mld_keys_rw() -> TestResult {
+    use narf_lib::sysctl::mld;
+    register_all();
+    for (name, value, usual, refused) in [
+        ("mld_max_msf", &mld::MAX_MSF, 64, "x\n"),
+        ("mld_qrv", &mld::QRV, 2, "0\n"),
+    ] {
+        let Some(ProcNodeSnapshot::File(f)) = lookup_registry(&["sys", "net", "ipv6", name]) else {
+            return TestResult::Fail("a key of Multicast Listener Discovery is missing");
+        };
+        let saved = value.load(Ordering::Relaxed);
+        let bad = f.write(refused.as_bytes());
+        let kept = value.load(Ordering::Relaxed) == saved;
+        let good = f.write(b"7\n");
+        let read = f.read();
+        value.store(saved, Ordering::Relaxed);
+        if saved != usual || bad.is_ok() || !kept || good.is_err() || read != b"7\n" {
+            return TestResult::Fail("a key does not take and show what it should");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/procfs/sys_net", smoke_mld_keys_rw);
 
 // ── Per-interface net.ipv4.conf.<dev>.* ─────────────────────────────────
 //
