@@ -30,8 +30,9 @@
 
 use narf_lib::cpumask::CpuMask;
 
-use crate::cpu_capacity::{fits_capacity, SCHED_CAPACITY_SCALE};
+use crate::cpu_capacity::{Need, SCHED_CAPACITY_SCALE};
 use crate::topology::SchedTopology;
+use crate::uclamp::Fit;
 
 /// Linux `SCHED_CAPACITY_SCALE`, the capacity of every CPU of a machine whose
 /// CPUs are equal.
@@ -86,8 +87,7 @@ pub(crate) struct Request<'a> {
 
 /// CPUs of unequal capacity, and what the task needs of one.
 pub(crate) struct Capacities<'a> {
-    /// Linux `task_util_est(p)`.
-    pub util: u64,
+    pub need: Need,
     /// Linux `capacity_of(cpu)`.
     pub capacity_of: &'a dyn Fn(usize) -> u64,
 }
@@ -341,8 +341,12 @@ impl Request<'_> {
             let mut most = CAPACITY;
             if let Some(capacities) = &self.capacities {
                 most = u64::from(self.topology.cpu_capacity(cpu));
-                sums.misfit =
-                    sums.misfit && !fits_capacity(capacities.util, (capacities.capacity_of)(cpu));
+                // `task_fits_cpu`.
+                sums.misfit = sums.misfit
+                    && self
+                        .topology
+                        .fits(cpu, &capacities.need, (capacities.capacity_of)(cpu))
+                        != Fit::Yes;
             }
             sums.nr_running = sums.nr_running.saturating_add(queue.nr_running);
             sums.runnable += u64::from(queue.nr_running) * most;

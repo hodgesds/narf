@@ -29,6 +29,7 @@ use narf_capabilities::{Cap, Spend};
 use narf_lib::sync::{IrqsEnabled, SharedRegistryLock, SpinLock};
 
 use crate::core_sched::CoreCookie;
+use crate::uclamp::TaskClamps;
 use crate::{BudgetEligibility, BudgetView, CpuBudget, Priority, SchedClass, TaskId};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -264,6 +265,11 @@ impl UserControl {
         }
     }
 
+    /// Linux `rt_task(p)`, of the policy that was last published.
+    fn is_realtime(&self) -> bool {
+        self.desired.lock().config.policy.is_realtime()
+    }
+
     /// Linux `sched_core_clone_cookie`.
     fn core_cookie(&self) -> Option<TcbArc<CoreCookie>> {
         self.core_cookie.lock().cookie.clone()
@@ -371,6 +377,48 @@ pub(crate) fn with_task_cputime<R>(
     let controls = CONTROLS.lock();
     let control = controls.get(&id)?;
     Some(read(&control.cputime))
+}
+
+/// Run `read` on the clamps of `id` and on whether it is realtime now, with the
+/// priority that a PI futex lends it (`rt_task`). Nothing without such a task.
+pub(crate) fn with_clamps(id: TaskId, read: impl FnOnce(&TaskClamps, bool)) {
+    let control = CONTROLS.lock().get(&id).cloned();
+    if let Some(control) = control {
+        read(&control.cputime.clamps, control.is_realtime());
+    }
+}
+
+/// [`with_clamps`] for two tasks, of which `realtime` is about the second.
+pub(crate) fn with_two_clamps(
+    first: TaskId,
+    second: TaskId,
+    read: impl FnOnce(&TaskClamps, &TaskClamps, bool),
+) {
+    let (first, second) = {
+        let controls = CONTROLS.lock();
+        (
+            controls.get(&first).cloned(),
+            controls.get(&second).cloned(),
+        )
+    };
+    if let (Some(first), Some(second)) = (first, second) {
+        let realtime = second.is_realtime();
+        read(&first.cputime.clamps, &second.cputime.clamps, realtime);
+    }
+}
+
+/// [`with_clamps`] for every user task there is (`for_each_process_thread`). One
+/// that is made meanwhile copies the clamps of a task that is here, or starts
+/// with what whoever calls this has published before.
+pub(crate) fn for_each_task(mut visit: impl FnMut(TaskId, &TaskClamps, bool)) {
+    let tasks: TcbVec<(TaskId, TcbArc<UserControl>)> = {
+        let controls = CONTROLS.lock();
+        let all = controls.iter();
+        all.map(|(id, control)| (*id, control.clone())).collect()
+    };
+    for (id, control) in &tasks {
+        visit(*id, &control.cputime.clamps, control.is_realtime());
+    }
 }
 
 pub fn user_scheduling(id: TaskId) -> Option<UserScheduling> {
@@ -526,6 +574,7 @@ fn publish_with_control(
             order,
         };
         control.cputime.set_fair(!config.policy.needs_authority());
+        crate::uclamp::note_deadline(&control.cputime.clamps, config.deadline.bandwidth());
         control.cputime.set_weight(match config.policy {
             UserPolicy::Idle => crate::pelt::IDLE_POLICY_WEIGHT,
             _ => crate::pelt::nice_weight(config.nice),
@@ -918,7 +967,7 @@ pub(crate) fn refresh(slot: &mut crate::TaskSlot, cpu: usize) {
         user.generation = generation;
         let ordinary = slot.spec.class == SchedClass::Default
             && slot.spec.priority == Priority::NORMAL
-            && slot.spec.cgroup.is_default()
+            && slot.spec.cgroup.runs_as_default()
             && slot.spec.budget == crate::ResourceBudget::unthrottled()
             && slot.spec.budget_cap.is_none();
         slot.awake

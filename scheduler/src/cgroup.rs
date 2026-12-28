@@ -61,6 +61,9 @@
 //!   deadline of the period that brings time again), so the existing
 //!   budget machinery parks its members until then and preempts a
 //!   running one at the end of its slice.
+//! - **`cpu.uclamp.min` / `cpu.uclamp.max`**: REAL, in the same config.
+//!   A write reaches every thread of the members at once, also one that
+//!   runs, and the slots fold it like the rest ([`crate::uclamp`]).
 //!
 //! Affinity updates use the scheduler's task-identity registry. A task
 //! that is *mid-poll* (popped onto the executor stack) observes the new
@@ -76,6 +79,7 @@ use narf_lib::sync::SharedRegistryLock;
 
 use crate::budget::{BudgetEligibility, BudgetView};
 use crate::priority::CgroupCpuConfig;
+use crate::uclamp::Limits;
 
 use crate::affinity::CpuSet;
 use crate::{clear_task_cpuset_mask, current_task_id, set_task_cpuset_mask, TaskId, PARKED, READY};
@@ -767,6 +771,7 @@ pub fn apply_cgroup_cpu(key: u64, config: CgroupCpuConfig) -> bool {
 /// descendant member's recomputed config with one queue scan.
 pub fn apply_cgroup_cpu_batch(updates: &[(u64, CgroupCpuConfig)]) -> bool {
     let mut changed: alloc::vec::Vec<(u64, CgroupCpuConfig)> = alloc::vec::Vec::new();
+    let mut clamped: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     {
         let mut by_key = CONFIG_BY_KEY.lock();
         for &(key, mut config) in updates {
@@ -776,6 +781,9 @@ pub fn apply_cgroup_cpu_batch(updates: &[(u64, CgroupCpuConfig)]) -> bool {
             config.key = key;
             config.weight = config.weight.clamp(1, 10_000);
             let previous = by_key.get(&key).copied();
+            if previous.unwrap_or_default().clamps != config.clamps {
+                clamped.push(key);
+            }
             if config.is_default() {
                 if by_key.remove(&key).is_some() {
                     changed.push((
@@ -797,6 +805,10 @@ pub fn apply_cgroup_cpu_batch(updates: &[(u64, CgroupCpuConfig)]) -> bool {
     }
     for &(key, _) in &changed {
         bump_generation(key);
+    }
+    if !clamped.is_empty() {
+        clamped.sort_unstable();
+        follow_clamps(&clamped);
     }
     // Main-thread slots that have not folded yet carry key 0; name them
     // through the pid->task resolver so the write reaches them now
@@ -902,7 +914,8 @@ fn fold_published(slot: &mut crate::TaskSlot, cpu: usize, key: u64) {
     reweight_for_cgroup_change(slot, cpu, config.weight);
     slot.spec.cgroup = config;
     slot.quota_group = quota_group(config.quota);
-    if !config.is_default() {
+    fold_clamps(slot);
+    if !config.runs_as_default() {
         slot.awake.direct_eligible.store(false, Ordering::Release);
     }
 }
@@ -995,10 +1008,43 @@ pub(crate) fn refresh_slot_cgroup(slot: &mut crate::TaskSlot) {
         let cpu = slot.awake.cpu.load(Ordering::Relaxed) as usize;
         reweight_for_cgroup_change(slot, cpu, config.weight);
         slot.spec.cgroup = config;
-        if !config.is_default() {
+        if !config.runs_as_default() {
             slot.awake.direct_eligible.store(false, Ordering::Release);
         }
     }
+    fold_clamps(slot);
+}
+
+/// The clamps published for the thread `tid`, or else for the process `pid`
+/// (0 for none).
+fn published_clamps(tid: u64, pid: u64) -> Limits {
+    let by_key = CONFIG_BY_KEY.lock();
+    let config = by_key.get(&tid).or_else(|| by_key.get(&pid));
+    config.map_or(Limits::NONE, |config| config.clamps)
+}
+
+/// The task of `slot` is in the group that the slot's keys say
+/// (`sched_move_task`).
+fn fold_clamps(slot: &crate::TaskSlot) {
+    if !crate::uclamp::used() {
+        return;
+    }
+    let (key, tid_key) = (slot.spec.cgroup.key, slot.spec.cgroup.tid_key);
+    if let Some(cputime) = slot.awake.cputime.as_deref() {
+        crate::uclamp::set_group(&cputime.clamps, || published_clamps(tid_key, key));
+    }
+}
+
+/// Linux `uclamp_update_active_tasks`: every user task with a membership key in
+/// `keys`, which are sorted, takes up the clamps that are published for it.
+fn follow_clamps(keys: &[u64]) {
+    crate::user_policy::for_each_task(|task, clamps, _| {
+        let tid = resolve_task_tid(task.raw()).unwrap_or(0);
+        let pid = resolve_task_pid(task.raw()).unwrap_or(0);
+        if keys.binary_search(&tid).is_ok() || keys.binary_search(&pid).is_ok() {
+            crate::uclamp::set_group(clamps, || published_clamps(tid, pid));
+        }
+    });
 }
 
 /// The nearest quota group that limits `slot`. `cpu.max` is of the fair class:

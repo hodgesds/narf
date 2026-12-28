@@ -1151,7 +1151,7 @@ fn smoke_abi_sched_setattr_short_size_neg() -> TestResult {
         if call(Syscall::SchedSetattr.raw(), args) != Some(E2BIG) {
             return Err("sched_setattr with an undersized struct must be -E2BIG");
         }
-        if u32::from_ne_bytes(attr[..4].try_into().unwrap()) != 48 {
+        if u32::from_ne_bytes(attr[..4].try_into().unwrap()) != 56 {
             return Err("sched_setattr must write the required size back on -E2BIG");
         }
         // Above PAGE_SIZE takes the same label, so the same two answers.
@@ -1159,7 +1159,7 @@ fn smoke_abi_sched_setattr_short_size_neg() -> TestResult {
         if call(Syscall::SchedSetattr.raw(), args) != Some(E2BIG) {
             return Err("sched_setattr past PAGE_SIZE must be -E2BIG");
         }
-        if u32::from_ne_bytes(attr[..4].try_into().unwrap()) != 48 {
+        if u32::from_ne_bytes(attr[..4].try_into().unwrap()) != 56 {
             return Err("the oversize path must write the required size back too");
         }
         Ok(())
@@ -1186,27 +1186,27 @@ fn smoke_abi_sched_setattr_zero_size_means_ver0() -> TestResult {
 kernel_test_in!("syscall_abi", smoke_abi_sched_setattr_zero_size_means_ver0);
 
 /// A struct larger than this kernel knows is accepted only if its tail is
-/// ZERO; a field set beyond VER0 is `-E2BIG`.
+/// ZERO; a field set beyond VER1 is `-E2BIG`.
 ///
 /// This is the whole point of the extensible-struct rule, and the failure it
 /// prevents is silent: truncating instead would discard a field the caller
-/// set and believes is in effect. A VER1 caller asking for util clamping
-/// would think it got it.
-fn smoke_abi_sched_setattr_rejects_set_fields_past_ver0() -> TestResult {
+/// set and believes is in effect.
+fn smoke_abi_sched_setattr_rejects_set_fields_past_ver1() -> TestResult {
     with_setup(|| {
-        // VER1-sized, tail all zero: accepted, because nothing was asked for.
-        let mut attr = [0u8; 56];
-        attr[..4].copy_from_slice(&56u32.to_le_bytes());
+        // Larger than VER1, tail all zero: accepted, because nothing was asked
+        // for.
+        let mut attr = [0u8; 64];
+        attr[..4].copy_from_slice(&64u32.to_le_bytes());
         let args = a3(0, attr.as_ptr() as u64, 0, 0);
         if call(Syscall::SchedSetattr.raw(), args) != Some(0) {
             return Err("a larger struct with a zero tail must be accepted");
         }
-        // Same size, but a byte set past VER0: refused rather than dropped.
-        attr[48] = 1;
+        // Same size, but a byte set past VER1: refused rather than dropped.
+        attr[56] = 1;
         if call(Syscall::SchedSetattr.raw(), args) != Some(E2BIG) {
             return Err("a field set past the known struct must be -E2BIG, not truncated");
         }
-        if u32::from_ne_bytes(attr[..4].try_into().unwrap()) != 48 {
+        if u32::from_ne_bytes(attr[..4].try_into().unwrap()) != 56 {
             return Err("the tail-check path must write the required size back");
         }
         Ok(())
@@ -1214,7 +1214,7 @@ fn smoke_abi_sched_setattr_rejects_set_fields_past_ver0() -> TestResult {
 }
 kernel_test_in!(
     "syscall_abi",
-    smoke_abi_sched_setattr_rejects_set_fields_past_ver0
+    smoke_abi_sched_setattr_rejects_set_fields_past_ver1
 );
 
 /// Target and flag validation: a negative pid, a pid that names nothing,
@@ -1249,9 +1249,8 @@ fn smoke_abi_sched_setattr_target_and_flags_neg() -> TestResult {
         if call(Syscall::SchedSetattr.raw(), a3(0, p, 0, 0)) != Some(EINVAL) {
             return Err("a flag no kernel defines must be -EINVAL");
         }
-        // SCHED_FLAG_UTIL_CLAMP needs VER1, which this kernel does not
-        // publish — -EINVAL, not the -E2BIG the size checks give, because
-        // the size was fine and the combination was not.
+        // SCHED_FLAG_UTIL_CLAMP needs VER1 — -EINVAL, not the -E2BIG the size
+        // checks give, because the size was fine and the combination was not.
         attr[8..16].copy_from_slice(&0x20u64.to_le_bytes());
         if call(Syscall::SchedSetattr.raw(), a3(0, p, 0, 0)) != Some(EINVAL) {
             return Err("SCHED_FLAG_UTIL_CLAMP below VER1 must be -EINVAL");
@@ -1312,8 +1311,8 @@ kernel_test_in!("syscall_abi", smoke_abi_sched_getattr_short_size_neg);
 ///
 /// `copy_struct_to_user`: `if (usize > ksize) clear_user(dst + size, rest);`
 /// Leaving it alone hands the caller back whatever was already in its own
-/// buffer as though the kernel had written it — a VER1 caller reads its own
-/// stack garbage as `sched_util_min`/`sched_util_max` and cannot tell.
+/// buffer as though the kernel had written it — a caller with a later struct
+/// reads its own stack garbage as fields that this kernel does not have.
 /// `size` reports what was actually filled in, which is how it knows where
 /// the real data stops.
 fn smoke_abi_sched_getattr_zeroes_the_tail() -> TestResult {
@@ -1325,10 +1324,10 @@ fn smoke_abi_sched_getattr_zeroes_the_tail() -> TestResult {
         if call(Syscall::SchedGetattr.raw(), a3(0, p, 64, 0)) != Some(0) {
             return Err("sched_getattr with a larger buffer should succeed");
         }
-        if u32::from_ne_bytes(attr[..4].try_into().unwrap()) != 48 {
+        if u32::from_ne_bytes(attr[..4].try_into().unwrap()) != 56 {
             return Err("sched_getattr must report how much of the buffer it filled");
         }
-        if attr[48..64].iter().any(|&b| b != 0) {
+        if attr[56..64].iter().any(|&b| b != 0) {
             return Err("sched_getattr left the caller's tail holding its own stale bytes");
         }
         Ok(())
@@ -1944,7 +1943,6 @@ kernel_test_in!("syscall_abi", smoke_abi_sched_setparam_arg_errors);
 const SCHED_RESET_ON_FORK_W: u64 = 0x4000_0000;
 const SCHED_FLAG_KEEP_POLICY_W: u64 = 0x08;
 const SCHED_FLAG_KEEP_PARAMS_W: u64 = 0x10;
-const SCHED_FLAG_UTIL_CLAMP_MIN_W: u64 = 0x20;
 const SCHED_FLAG_SUGOV_W: u64 = 0x1000_0000;
 const RLIMIT_RTPRIO_W: u64 = 14;
 
@@ -2394,14 +2392,6 @@ fn smoke_abi_sched_setattr_error_order() -> TestResult {
         if setattr(0, &sugov) != Some(EINVAL) {
             return Err("SCHED_FLAG_SUGOV from userspace must be -EINVAL");
         }
-        // Util clamping with a VER1-sized struct: the size is fine, but
-        // without CONFIG_UCLAMP_TASK `uclamp_validate` is -EOPNOTSUPP.
-        let mut v1 = [0u8; 56];
-        v1[..48].copy_from_slice(&sched_attr(0, SCHED_FLAG_UTIL_CLAMP_MIN_W, 0, 0, 0, 0, 0));
-        v1[..4].copy_from_slice(&56u32.to_ne_bytes());
-        if setattr(0, &v1) != Some(EOPNOTSUPP) {
-            return Err("util clamping without uclamp support must be -EOPNOTSUPP");
-        }
         // `unsigned int flags` — upper register bits are not the argument.
         let ok = sched_attr(0, 0, 0, 0, 0, 0, 0);
         if call(
@@ -2486,13 +2476,14 @@ fn smoke_abi_sched_setattr_keep_policy_and_params() -> TestResult {
             return Err("KEEP_POLICY did not keep the policy / apply the priority");
         }
         // KEEP_PARAMS: the struct's priority (0) is replaced by the task's
-        // own, so switching to FIFO keeps 40 instead of failing prio 0.
+        // own, so asking for FIFO passes instead of failing prio 0. Nothing
+        // that `__setscheduler_params` sets changes, the policy included.
         let keep_params = sched_attr(SCHED_FIFO as u32, SCHED_FLAG_KEEP_PARAMS_W, 0, 0, 0, 0, 0);
         if setattr(0, &keep_params) != Some(0) {
             return Err("SCHED_FLAG_KEEP_PARAMS should carry the priority over");
         }
-        if getscheduler(0) != Some(SCHED_FIFO as i64) || getparam(0) != Some(40) {
-            return Err("KEEP_PARAMS did not keep the priority");
+        if getscheduler(0) != Some(SCHED_RR as i64) || getparam(0) != Some(40) {
+            return Err("KEEP_PARAMS did not keep the policy and the priority");
         }
         Ok(())
     })

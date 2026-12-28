@@ -16,6 +16,8 @@
 // (asym_cpu_capacity_classify) are adapted from those files. The levels are
 // the topology's CPU masks instead of a tree of domains, and the busy CPU
 // decides about its misfit task on its own tick.
+// Modified for NARF, 2026-12-28: utilisation clamps, and rt_task_fits_capacity
+// of kernel/sched/rt.c.
 
 //! CPUs of unequal capacity: big and LITTLE cores, P and E cores.
 //!
@@ -39,12 +41,12 @@
 //! What a CPU has left for ordinary tasks ([`capacity_of`]) is less than its
 //! capacity by what realtime and deadline tasks, interrupts, the host and a
 //! frequency limit take of it. How big a task is comes from its load average
-//! ([`crate::pelt`]), whose time runs slower on a CPU that gets less done. No
-//! performance counter of the PMU is used.
+//! ([`crate::pelt`]), whose time runs slower on a CPU that gets less done, and
+//! from its utilisation clamps ([`crate::uclamp`]). No performance counter of the
+//! PMU is used.
 //!
-//! Not here, as in a Linux without them: utilisation clamps
-//! (`CONFIG_UCLAMP_TASK`), and the energy model (`find_energy_efficient_cpu`),
-//! which no driver registers.
+//! Not here, as in a Linux without it: the energy model
+//! (`find_energy_efficient_cpu`), which no driver registers.
 
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
 
@@ -53,6 +55,7 @@ use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::topology::{ActivePush, CpuView, SchedTopology};
+use crate::uclamp::{Clamp, Fit};
 use crate::user_policy::DeadlineParams;
 
 #[cfg(feature = "kernel-test")]
@@ -73,6 +76,27 @@ pub(crate) const fn fits_capacity(util: u64, capacity: u64) -> bool {
 #[inline]
 pub(crate) const fn capacity_greater(a: u64, b: u64) -> bool {
     a * 1024 > b * 1078
+}
+
+/// What a fair task needs of a CPU.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Need {
+    /// Linux `task_util_est(p)`.
+    pub util: u64,
+    /// Linux `uclamp_eff_value(p, UCLAMP_MIN)` and `UCLAMP_MAX`.
+    pub min: u32,
+    pub max: u32,
+}
+
+impl Need {
+    /// That of a task without clamps.
+    pub(crate) const fn unclamped(util: u64) -> Self {
+        Self {
+            util,
+            min: Clamp::Min.none(),
+            max: Clamp::Max.none(),
+        }
+    }
 }
 
 /// Linux `scale_rt_capacity`: what is left of `max` for ordinary tasks when
@@ -130,6 +154,18 @@ impl DeadlineParams {
         runtime
             .div_ceil(u128::from(self.deadline_cycles.max(1)))
             .min(scale) as u32
+    }
+
+    /// Linux `dl_bw` in 1/1024 of the best CPU: what the reservation takes of a
+    /// CPU. `None` for a task that is no deadline task.
+    pub(crate) fn bandwidth(&self) -> Option<u32> {
+        if self.runtime_cycles == 0 {
+            return None;
+        }
+        let scale = u128::from(SCHED_CAPACITY_SCALE);
+        let runtime = u128::from(self.runtime_cycles) * scale;
+        let share = runtime.div_ceil(u128::from(self.period_cycles.max(1)));
+        Some(share.min(scale) as u32)
     }
 }
 
@@ -205,23 +241,26 @@ impl CapacitySet {
 }
 
 /// How an idle CPU suits a task that is waking, the best first. Linux's `enum
-/// asym_fits_state` without the ranks that utilisation clamps add, and without
-/// the perfect fit, which ends the search.
+/// asym_fits_state` without the perfect fit, which ends the search.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Fit {
+enum Rank {
+    /// `ASYM_IDLE_UCLAMP_MISFIT`: the whole core is idle, and big enough for
+    /// what the task uses, but not for the minimum that it asks for.
+    IdleCoreMinMissed,
     /// `ASYM_IDLE_COMPLETE_MISFIT`: too small, but the whole core is idle. A
     /// busy sibling takes more of a CPU than it lacks.
     IdleCore,
     /// `ASYM_IDLE_THREAD_FITS`: big enough, beside a busy thread.
     ThreadFits,
+    /// `ASYM_IDLE_THREAD_UCLAMP_MISFIT`.
+    ThreadMinMissed,
     /// `ASYM_IDLE_THREAD_MISFIT`.
     Thread,
 }
 
 /// One search for an idle CPU for a task that is waking.
 pub(crate) struct CapacityScan<'a> {
-    /// Linux `task_util_est(p)`.
-    pub util: u64,
+    pub need: Need,
     /// Online and inside the task's affinity.
     pub usable: &'a dyn Fn(usize) -> bool,
     pub idle: &'a dyn Fn(usize) -> bool,
@@ -327,6 +366,36 @@ impl SchedTopology {
             return frequency;
         }
         frequency * self.cpu_capacity(cpu) / SCHED_CAPACITY_SCALE
+    }
+
+    /// Linux `util_fits_cpu`, for a CPU that has `capacity` left for fair tasks
+    /// ([`capacity_of`]).
+    ///
+    /// A maximum that the CPU reaches makes any task fit, for it will not ask for
+    /// more. That is said of no maximum of 1024 on a CPU of 1024, which would
+    /// hide that the machine has no bigger one. A minimum above what the task uses
+    /// has to be reached under the frequency limits that are in force. Realtime
+    /// tasks and interrupts are not taken off for either: a task that asks for a
+    /// whole CPU would fit none.
+    pub(crate) fn fits(&self, cpu: usize, need: &Need, capacity: u64) -> Fit {
+        let whole = self.cpu_capacity(cpu);
+        let most = whole == SCHED_CAPACITY_SCALE && need.max == SCHED_CAPACITY_SCALE;
+        let capped = !most && need.max <= whole;
+        if !fits_capacity(need.util, capacity) && !capped {
+            return Fit::No;
+        }
+        let min = u64::from(need.min.min(need.max));
+        if need.util < min && min > self.actual_capacity(cpu) {
+            return Fit::MinMissed;
+        }
+        Fit::Yes
+    }
+
+    /// Linux `rt_task_fits_capacity`: `cpu` is big enough for a realtime task
+    /// that needs `needed` ([`crate::uclamp::realtime_capacity`]).
+    #[inline]
+    pub(crate) fn fits_realtime_task(&self, cpu: usize, needed: u32) -> bool {
+        !self.asym_capacity() || self.cpu_capacity(cpu) >= needed
     }
 
     /// Linux `dl_task_fits_capacity`: `cpu` is big enough for a deadline task
@@ -438,10 +507,9 @@ impl SchedTopology {
     }
 
     /// Linux `select_idle_capacity`: the first idle CPU from `target` on that
-    /// is big enough for the task. If there is none, one on an idle core, then
-    /// one that is big enough beside a busy thread, then any, and of equals the
-    /// one with the most capacity. `None` when no CPU that the task may use is
-    /// idle, or the cache is too busy to look (`SIS_UTIL`).
+    /// is big enough for the task. If there is none, the best by [`Rank`], and of
+    /// equals the one with the most capacity. `None` when no CPU that the task
+    /// may use is idle, or the cache is too busy to look (`SIS_UTIL`).
     pub(crate) fn select_idle_capacity(
         &self,
         target: usize,
@@ -459,7 +527,7 @@ impl SchedTopology {
         if limit == 0 {
             return None;
         }
-        let mut best: Option<(Fit, u64, usize)> = None;
+        let mut best: Option<(Rank, u64, usize)> = None;
         for cpu in self.capacity_span(target).iter_wrap(target) {
             if !(scan.usable)(cpu) {
                 continue;
@@ -473,21 +541,28 @@ impl SchedTopology {
             if !(scan.idle)(cpu) {
                 continue;
             }
-            let capacity = (scan.capacity_of)(cpu);
-            let fits = fits_capacity(scan.util, capacity);
+            let mut capacity = (scan.capacity_of)(cpu);
+            let fits = self.fits(cpu, &scan.need, capacity);
             let preferred_core = !has_idle_core || self.is_core_idle(cpu, scan.sibling_idle);
-            let fit = match (fits, preferred_core) {
-                (true, true) => return Some(cpu),
-                (false, true) => Fit::IdleCore,
-                (true, false) => Fit::ThreadFits,
-                (false, false) => Fit::Thread,
+            let rank = match (fits, preferred_core) {
+                (Fit::Yes, true) => return Some(cpu),
+                (Fit::MinMissed, true) => Rank::IdleCoreMinMissed,
+                (Fit::No, true) => Rank::IdleCore,
+                (Fit::Yes, false) => Rank::ThreadFits,
+                (Fit::MinMissed, false) => Rank::ThreadMinMissed,
+                (Fit::No, false) => Rank::Thread,
             };
-            if best.is_none_or(|(least, most, _)| fit < least || (fit == least && capacity > most))
+            if fits == Fit::MinMissed {
+                // The one that comes closest to the minimum.
+                capacity = self.actual_capacity(cpu);
+            }
+            if best
+                .is_none_or(|(least, most, _)| rank < least || (rank == least && capacity > most))
             {
-                best = Some((fit, capacity, cpu));
+                best = Some((rank, capacity, cpu));
             }
         }
-        if has_idle_core && one_cache && best.is_none_or(|(fit, ..)| fit != Fit::IdleCore) {
+        if has_idle_core && one_cache && best.is_none_or(|(rank, ..)| rank > Rank::IdleCore) {
             self.set_idle_cores(target, false);
         }
         best.map(|(_, _, cpu)| cpu)
@@ -499,21 +574,20 @@ impl SchedTopology {
     /// `update_sd_pick_busiest` takes it, and `need_active_balance` for
     /// `migrate_misfit`, which moves the task at once.
     ///
-    /// `util` is its `task_util_est`, and `candidates` the online CPUs that it
-    /// may use. A task on the biggest CPU that it may use is no misfit
+    /// `candidates` are the online CPUs that it may use. A task on the biggest CPU that it may use is no misfit
     /// (`max_allowed_capacity`). Linux takes the bigger CPU that balances
     /// first, and may move the task again. Here it is the biggest.
     pub(crate) fn misfit_target(
         &self,
         src: usize,
-        util: u64,
+        need: &Need,
         candidates: CpuMask,
         capacity_of: &dyn Fn(usize) -> u64,
         view: &CpuView<'_>,
     ) -> Option<ActivePush> {
         let own = self.cpu_capacity(src);
         let bigger = |cpu: usize| self.cpu_capacity(cpu) > own;
-        if !candidates.iter().any(bigger) || fits_capacity(util, capacity_of(src)) {
+        if !candidates.iter().any(bigger) || self.fits(src, need, capacity_of(src)) == Fit::Yes {
             return None;
         }
         // `sg->sgc->max_capacity`.

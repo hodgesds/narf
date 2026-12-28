@@ -2204,7 +2204,7 @@ The legacy cgroup-v1 `cpuset.memory_migrate` file is not exposed on the
 cgroup-v2 mount. Effective-memory-mask changes affect subsequent placement;
 they do not implicitly migrate already-resident pages.
 
-### 3.3.1.1 cgroup-v2 cpu weight/bandwidth/idle
+### 3.3.1.1 cgroup-v2 cpu weight/bandwidth/idle/uclamp
 
 `cpu.weight` is hierarchical: a member's effective weight is the
 normalised product `100 * Π (w_level / 100)` down its ancestor chain
@@ -2222,7 +2222,13 @@ write are those of `tg_set_cfs_bandwidth`. Every `cpu.stat` has Linux's
 `core_sched.force_idle_usec`: the time that core scheduling kept SMT siblings
 idle while the members ran, with the same best effort as `usage_usec`.
 `cpu.idle` on any ancestor demotes
-fair-class picks below non-idle fair peers. Detach restores the default
+fair-class picks below non-idle fair peers.
+`cpu.uclamp.min` and `cpu.uclamp.max` take a percentage of a CPU with two
+decimals, or `max`, and start as `0.00` and `max`; a value above 100 or below 0
+is `ERANGE`, and text `EINVAL` (`cpu_uclamp_write`). Each level is held below the
+effective values of the one above it, and its minimum below its maximum
+(`cpu_util_update_eff`), and members follow a write at once. Tasks in the root
+have the limits of the system alone. Detach restores the default
 config; a member's nice/RT priority is never rewritten by cpu policy.
 
 ### 3.3.2 cgroup-v2 compatibility surface
@@ -5523,6 +5529,10 @@ The files of the lockup detectors (`kernel.watchdog`, `nmi_watchdog`,
 `soft_watchdog`, `watchdog_thresh`, `softlockup_panic`, `hardlockup_panic`)
 exist only in a kernel built with the detectors (`observability/` §3.5), as in
 Linux without `CONFIG_LOCKUP_DETECTOR`.
+
+`kernel.sched_util_clamp_min`, `_max` and `_min_rt_default` (0644) are the
+scheduler's utilisation clamps of the system (`scheduler/` §3.2): 0 to 1024,
+1024 at boot, `EINVAL` for anything else and for a minimum above the maximum.
 
 ### 3.14 Kernel symbols: `/proc/kallsyms` and `kernel.kptr_restrict`
 

@@ -748,7 +748,14 @@ directly through the frequency-hint hook
 anchor and clamps into the window, `FreqHint::Clear` withdraws it.
 Hints are sticky until replaced or cleared, and the hook itself only
 stores atomics and wakes the worker (rate-limited like the edge hook),
-so it is safe from any policy hook. On amd-pstate, which has no
+so it is safe from any policy hook. On `_PSS` the sampled utilisation, or a
+`FreqHint::Util` in its place, is held between the utilisation clamps of the
+CPU's tasks (`narf_scheduler::uclamp::perf_request`, Linux
+`sugov_effective_cpu_perf`). The worker leaves itself out of them, a clamp that
+changes wakes it at the CPU's next tick, and a maximum that the tasks have
+reached is written even inside the hysteresis band (`sugov_hold_freq`). HWP and
+amd-pstate choose by themselves and do not see the clamps, as in Linux's active
+modes. On amd-pstate, which has no
 governor worker, a per-CPU hint applier (spawned pinned by
 `start_workers`) applies the stored hint as the policy's
 minimum-frequency request — util interpolates the cpuinfo range, an

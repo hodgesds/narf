@@ -32,6 +32,8 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_observability::watchdog::{LockupKnob, LOCKUP_CONFIG};
+use narf_scheduler::cpu_capacity::SCHED_CAPACITY_SCALE;
+use narf_scheduler::uclamp::ClampSysctl;
 
 use super::sys::{register_sysctl, SysctlEntry};
 use crate::FsError;
@@ -641,6 +643,39 @@ fn write_sched_cfs_bandwidth_slice_us(v: &str) -> Result<(), FsError> {
     } else {
         Err(FsError::InvalidData)
     }
+}
+
+/// `kernel.sched_util_clamp_min`, `_max` and `_min_rt_default`
+/// (`sysctl_sched_uclamp_handler`): all three take a number up to 1024, and the
+/// scheduler refuses a minimum above the maximum.
+fn write_util_clamp(which: ClampSysctl, v: &str) -> Result<(), FsError> {
+    let n = parse_dointvec_minmax(v, 0, i64::from(SCHED_CAPACITY_SCALE))?;
+    if narf_scheduler::uclamp::set_sysctl(which, n as u32) {
+        Ok(())
+    } else {
+        Err(FsError::InvalidData)
+    }
+}
+fn read_util_clamp(which: ClampSysctl) -> String {
+    format!("{}\n", narf_scheduler::uclamp::sysctl(which))
+}
+fn read_sched_util_clamp_min() -> String {
+    read_util_clamp(ClampSysctl::Min)
+}
+fn write_sched_util_clamp_min(v: &str) -> Result<(), FsError> {
+    write_util_clamp(ClampSysctl::Min, v)
+}
+fn read_sched_util_clamp_max() -> String {
+    read_util_clamp(ClampSysctl::Max)
+}
+fn write_sched_util_clamp_max(v: &str) -> Result<(), FsError> {
+    write_util_clamp(ClampSysctl::Max, v)
+}
+fn read_sched_util_clamp_min_rt_default() -> String {
+    read_util_clamp(ClampSysctl::MinRtDefault)
+}
+fn write_sched_util_clamp_min_rt_default(v: &str) -> Result<(), FsError> {
+    write_util_clamp(ClampSysctl::MinRtDefault, v)
 }
 
 // kernel/printk: "<console> <default> <minimum> <default_console>\n"
@@ -1278,6 +1313,24 @@ pub fn register_all() {
         path: "kernel/sched_cfs_bandwidth_slice_us",
         read: read_sched_cfs_bandwidth_slice_us,
         write: Some(write_sched_cfs_bandwidth_slice_us),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/sched_util_clamp_min",
+        read: read_sched_util_clamp_min,
+        write: Some(write_sched_util_clamp_min),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/sched_util_clamp_max",
+        read: read_sched_util_clamp_max,
+        write: Some(write_sched_util_clamp_max),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/sched_util_clamp_min_rt_default",
+        read: read_sched_util_clamp_min_rt_default,
+        write: Some(write_sched_util_clamp_min_rt_default),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -2300,6 +2353,53 @@ fn smoke_kernel_sched_cfs_bandwidth_slice_us() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_kernel",
     smoke_kernel_sched_cfs_bandwidth_slice_us
+);
+
+/// `sysctl_sched_uclamp_handler`: 1024 at boot, nothing above it, and no minimum
+/// above the maximum. A write that is refused changes nothing.
+fn smoke_kernel_sched_util_clamp() -> TestResult {
+    register_all();
+    narf_scheduler::uclamp::__test_reset();
+    let all = || {
+        ["min", "max", "min_rt_default"]
+            .map(|name| read_sys(&format!("kernel/sched_util_clamp_{name}")).unwrap_or_default())
+    };
+    let boot = all();
+    let refused = [
+        write_sched_util_clamp_min("1025"),
+        write_sched_util_clamp_max("1025"),
+        write_sched_util_clamp_min_rt_default("1025"),
+        write_sched_util_clamp_min("-1"),
+        write_sched_util_clamp_min("much"),
+        // The minimum is 1024.
+        write_sched_util_clamp_max("512"),
+    ];
+    let unchanged = all() == boot;
+    let unused = !narf_scheduler::uclamp::used();
+    let taken = write_sched_util_clamp_min("100\n").is_ok()
+        && write_sched_util_clamp_max("512\n").is_ok()
+        && write_sched_util_clamp_min_rt_default("0x100").is_ok();
+    let above = write_sched_util_clamp_min("513").is_err();
+    let after = all();
+    let used = narf_scheduler::uclamp::used();
+    narf_scheduler::uclamp::__test_reset();
+    if boot != ["1024\n", "1024\n", "1024\n"] {
+        return TestResult::Fail("a utilisation clamp does not start at 1024");
+    }
+    if refused.iter().any(Result::is_ok) || !unchanged || !unused {
+        return TestResult::Fail("a clamp out of range was taken, or a refused one did something");
+    }
+    if !taken || !above || after != ["100\n", "512\n", "256\n"] {
+        return TestResult::Fail("the utilisation clamps do not read back as written");
+    }
+    if !used {
+        return TestResult::Fail("a new clamp of the system does not count");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_sched_util_clamp
 );
 
 /// `kernel/printk` — four TAB-separated integers, the first of them live.

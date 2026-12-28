@@ -72,7 +72,9 @@ pub(super) fn fork_cpu(
     } else {
         None
     };
-    narf_scheduler::select_fork_cpu_near(allowed, preferred, node).or(rotated)
+    // `uclamp_fork`: such a child does not start with the clamps of its parent.
+    let reset = read_sched_state(current_task_id()).reset_on_fork;
+    narf_scheduler::select_fork_cpu_near(allowed, preferred, node, reset).or(rotated)
 }
 
 /// Boot trace (level 7, debug): the first few forks record the child's allowed CPUs and

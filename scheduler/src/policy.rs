@@ -565,6 +565,12 @@ impl<'a> RunQueue<'a> {
         })
     }
 
+    /// How big a CPU the queued realtime task `handle` needs, 0 for any.
+    pub(crate) fn realtime_capacity(&self, handle: TaskHandle) -> u32 {
+        let task = self.inner.iter().find(|slot| slot.id.raw() == handle.0);
+        task.map_or(0, |slot| crate::uclamp::realtime_capacity(&slot.awake))
+    }
+
     /// Lean projection for eligibility policies (see [`SchedRow`]). Like
     /// [`iter_meta`](Self::iter_meta) but yields only the decision fields, with
     /// NO per-slot `TaskMeta` (budget/account/view) copy — an EevdfScheduler
@@ -1207,12 +1213,10 @@ fn periodic_balance_pass(ctx: &CpuSchedContext, queue: &RunQueue<'_>) {
             }
         }
         if let Some((handle, priority, _, allowed)) = blocked {
-            if let Some(target) = crate::lowest_priority_allowed(
-                cpu.0 as usize,
-                allowed,
-                SchedClass::Realtime,
-                priority,
-            ) {
+            let needed = queue.realtime_capacity(handle);
+            if let Some(target) =
+                crate::lowest_priority_allowed(cpu.0 as usize, allowed, priority, needed)
+            {
                 crate::migrate_task(handle, CpuId(target as u32));
                 return;
             }

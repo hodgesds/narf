@@ -38,7 +38,7 @@ use narf_time::hrtimer::{ClockId, HrTimer, HrtimerMode, HrtimerRestart};
 use crate::affinity::{Affinity, CpuId, CpuSet};
 use crate::policy::{CpuState, TaskEnqueueReason};
 use crate::CpuMask;
-use crate::{TaskId, TaskSpec};
+use crate::{Priority, TaskId, TaskSpec};
 
 const PROBES: usize = 4;
 const NO_CPU: usize = usize::MAX;
@@ -3128,10 +3128,10 @@ kernel_test_in!(
     smoke_scheduler_deadline_wake_leaves_a_small_cpu
 );
 
-/// A timer wakes with interrupts masked, where a wake places nothing. A deadline
-/// task that it wakes on a CPU that is too small still runs on a bigger one: its
-/// activation sends it there.
-fn smoke_scheduler_timer_wake_of_a_deadline_task_leaves_a_small_cpu() -> TestResult {
+/// A timer wakes with interrupts masked, where a wake places nothing. A task of
+/// `class`, deadline or realtime, that needs all of a CPU and is woken so on one
+/// that is too small still runs on a bigger one: its activation sends it there.
+fn timer_wake_on_a_small_cpu(class: crate::SchedClass) -> TestResult {
     reset_probes();
     let aps = live_aps();
     if aps.is_empty() || crate::topology::current().asym_capacity() {
@@ -3151,10 +3151,23 @@ fn smoke_scheduler_timer_wake_of_a_deadline_task_leaves_a_small_cpu() -> TestRes
         .lock()
         .as_mut()
         .and_then(|parked| parked.get_mut(&id))
-        .map(|entry| entry.slot.spec.class = crate::SchedClass::Deadline)
+        .map(|entry| {
+            entry.slot.spec.class = class;
+            if class == crate::SchedClass::Realtime {
+                entry.slot.spec.priority = Priority(-50);
+            }
+        })
         .is_some();
     cell.user_rt.store(true, Ordering::Release);
-    cell.dl_capacity.store(1024, Ordering::Release);
+    if class == crate::SchedClass::Deadline {
+        cell.dl_capacity.store(1024, Ordering::Release);
+    } else {
+        cell.rt_priority.store(50, Ordering::Release);
+        // The default for realtime tasks, which is all of a CPU.
+        if let Some(cputime) = cell.cputime.as_deref() {
+            crate::uclamp::note_realtime(&cputime.clamps);
+        }
+    }
     resize(&[(me, 512)]);
     crate::enable_work_stealing();
     narf_lib::sync::without_interrupts(|| waker.wake());
@@ -3168,16 +3181,80 @@ fn smoke_scheduler_timer_wake_of_a_deadline_task_leaves_a_small_cpu() -> TestRes
         return TestResult::Fail("the probe is not where it was parked");
     }
     if !ran {
-        return TestResult::Fail("a deadline task that a timer woke did not run");
+        return TestResult::Fail("a task that a timer woke did not run");
     }
     if !aps.contains(ran_on) {
-        return TestResult::Fail("a deadline task that a timer woke ran on a CPU too small for it");
+        return TestResult::Fail("a task that a timer woke ran on a CPU too small for it");
+    }
+    TestResult::Pass
+}
+
+fn smoke_scheduler_timer_wake_of_a_deadline_task_leaves_a_small_cpu() -> TestResult {
+    timer_wake_on_a_small_cpu(crate::SchedClass::Deadline)
+}
+kernel_test_in!(
+    "scheduler/capacity",
+    smoke_scheduler_timer_wake_of_a_deadline_task_leaves_a_small_cpu
+);
+
+fn smoke_scheduler_timer_wake_of_a_realtime_task_leaves_a_small_cpu() -> TestResult {
+    timer_wake_on_a_small_cpu(crate::SchedClass::Realtime)
+}
+kernel_test_in!(
+    "scheduler/capacity",
+    smoke_scheduler_timer_wake_of_a_realtime_task_leaves_a_small_cpu
+);
+
+/// `select_task_rq_rt` and `cpupri_find_fitness`: a realtime task leaves a CPU
+/// that is too small for its minimum, though it could run there, but only for
+/// one that is not. Among the others a CPU that is big enough comes first.
+fn smoke_scheduler_realtime_task_looks_for_a_big_cpu() -> TestResult {
+    reset_probes();
+    let aps = live_aps();
+    let mut others = aps.iter();
+    let (Some(first), second) = (others.next(), others.next()) else {
+        return TestResult::Skip("needs a second CPU");
+    };
+    if crate::topology::current().asym_capacity() {
+        return TestResult::Skip("the CPUs are of unequal capacity as they are");
+    }
+    let me = narf_lib::percpu::current_cpu();
+    let pair = CpuMask::single(first).with(me);
+    let wanted =
+        |allowed: CpuMask, needed: u32| crate::rt_wake_target(me, allowed, Priority(-50), needed);
+    let equal = wanted(pair, 1024);
+    resize(&[(me, 512)]);
+    let (boosted, modest) = (wanted(pair, 1024), wanted(pair, 512));
+    // The only other CPU is no better.
+    resize(&[(first, 768)]);
+    let no_better = wanted(pair, 1024);
+    let bigger = second.map(|second| {
+        let either = CpuMask::single(first).with(second);
+        let choice =
+            |needed: u32| crate::lowest_priority_allowed(me, either, Priority(-50), needed);
+        (choice(1024) == Some(second), choice(2048).is_some())
+    });
+    resize(&[(me, 1024), (first, 1024)]);
+    if equal.is_some() {
+        return TestResult::Fail("a realtime task left a CPU where it can run");
+    }
+    if boosted != Some(first) || modest.is_some() {
+        return TestResult::Fail("a realtime task does not go by the size of its CPU");
+    }
+    if no_better.is_some() {
+        return TestResult::Fail("a realtime task moved to another CPU that is too small");
+    }
+    if bigger.is_some_and(|(chosen, _)| !chosen) {
+        return TestResult::Fail("the CPU that is big enough was not taken first");
+    }
+    if bigger.is_some_and(|(_, found)| !found) {
+        return TestResult::Fail("without a CPU that is big enough there was none at all");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "scheduler/capacity",
-    smoke_scheduler_timer_wake_of_a_deadline_task_leaves_a_small_cpu
+    smoke_scheduler_realtime_task_looks_for_a_big_cpu
 );
 
 /// An idle CPU does not take a deadline task from a CPU that is bigger for it,

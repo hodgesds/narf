@@ -10,6 +10,8 @@
 //! `Priority` within a class. Alternative policies receive these values as
 //! read-only metadata through the public policy interface.
 
+use crate::uclamp::Limits;
+
 /// Linux-like scheduling-class order. Inter-class dispatch is strict:
 /// `Deadline` (SCHED_DEADLINE, EDF) outranks `Realtime`, then
 /// `Interactive`, `Default`, `Batch`, and `Idle`.
@@ -156,6 +158,9 @@ pub const CGROUP_CPU_WEIGHT_DEFAULT: u32 = 100;
 ///   (quota/period/burst, the shared pool, and the next group above) live in
 ///   `scheduler::cgroup`; every member task takes its time from the same
 ///   groups, so each cap is per-cgroup, not per-thread.
+/// - `clamps`: the effective `cpu.uclamp.min` and `cpu.uclamp.max` of the
+///   task's own cgroup. They act through [`crate::uclamp`] and say nothing about
+///   the order in which tasks run.
 /// - `key` / `tid_key`: the membership keys this config was resolved
 ///   for — outer pid, plus the Linux tid when the task is a non-leader
 ///   thread (a threaded-cgroup config keyed by `tid_key` wins over the
@@ -167,19 +172,14 @@ pub struct CgroupCpuConfig {
     pub weight: u32,
     pub idle: bool,
     pub quota: u64,
+    pub clamps: Limits,
     pub key: u64,
     pub tid_key: u64,
 }
 
 impl Default for CgroupCpuConfig {
     fn default() -> Self {
-        Self {
-            weight: CGROUP_CPU_WEIGHT_DEFAULT,
-            idle: false,
-            quota: 0,
-            key: 0,
-            tid_key: 0,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -189,14 +189,24 @@ impl CgroupCpuConfig {
         weight: CGROUP_CPU_WEIGHT_DEFAULT,
         idle: false,
         quota: 0,
+        clamps: Limits::NONE,
         key: 0,
         tid_key: 0,
     };
 
     /// True when this config imposes nothing (default weight, not idle,
-    /// no quota). `key` is identity, not policy, and is ignored.
+    /// no quota, no clamps). `key` is identity, not policy, and is ignored.
     #[inline]
     pub const fn is_default(&self) -> bool {
+        self.runs_as_default()
+            && self.clamps.min == Limits::NONE.min
+            && self.clamps.max == Limits::NONE.max
+    }
+
+    /// True when this config leaves the order and the time of the task's runs
+    /// alone, as a direct handoff wants it. Clamps do.
+    #[inline]
+    pub const fn runs_as_default(&self) -> bool {
         self.weight == CGROUP_CPU_WEIGHT_DEFAULT && !self.idle && self.quota == 0
     }
 
