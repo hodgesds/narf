@@ -351,7 +351,7 @@ pub fn register_iort_from_acpi() -> bool {
     };
     let mut mappings = [narf_acpi::IortIdMapping::default(); narf_acpi::MAX_IORT_ID_MAPPINGS];
     let n_mappings = narf_acpi::copy_iort_id_mappings(&mut mappings);
-    let ranges = iort_mappings_for(unit.identifier, &mappings[..n_mappings]);
+    let ranges = iort_mappings_for(unit.node, &mappings[..n_mappings]);
     register_iort_unit(unit.base, &ranges);
     dt_unit().is_some()
 }

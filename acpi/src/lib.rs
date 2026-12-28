@@ -3367,19 +3367,22 @@ pub fn __test_parse_pptt_body(body: &[u8]) -> u32 {
 pub const MAX_IORT_SMMUS: usize = 8;
 pub const MAX_IORT_ITS: usize = 8;
 pub const MAX_IORT_ID_MAPPINGS: usize = 64;
+pub const MAX_IORT_RMRS: usize = 32;
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct IortSmmuv3 {
     pub base: u64,
     pub flags: u32,
-    /// Node identifier ID mappings reference as `output_ref`.
-    pub identifier: u32,
+    /// Offset of the node in the table, which is what an ID mapping has as
+    /// `output_ref` (not the node's identifier).
+    pub node: u32,
 }
 
 /// One IORT ID mapping (ACPI IORT §2.1.5): input IDs
 /// `[input_base, input_base + id_count)` of the owning node map to
-/// output IDs starting at `output_base` on the node named by
-/// `output_ref` (an SMMUv3 node for DMA masters: RID -> StreamID).
+/// output IDs starting at `output_base` on the node at offset
+/// `output_ref` (an SMMUv3 node for DMA masters: RID -> StreamID). The
+/// table has the number of IDs minus one, and `id_count` is the number.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct IortIdMapping {
     pub input_base: u32,
@@ -3394,13 +3397,31 @@ pub struct IortIts {
     pub its_id: u32,
 }
 
+/// Memory that firmware has some streams of an SMMU use, and that has to stay
+/// where it is for them (a Reserved Memory Range node). One entry for each
+/// pair of a range and a mapping of the node.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IortRmr {
+    pub base: u64,
+    pub len: u64,
+    /// `ACPI_IORT_RMR_*`: bits 9:2 are the memory type.
+    pub flags: u32,
+    /// Streams `[sid_base, sid_base + sid_count)`.
+    pub sid_base: u32,
+    pub sid_count: u32,
+    /// Offset of the SMMU's node.
+    pub smmu: u32,
+}
+
 struct IortTables {
     smmus: [IortSmmuv3; MAX_IORT_SMMUS],
     its: [IortIts; MAX_IORT_ITS],
     mappings: [IortIdMapping; MAX_IORT_ID_MAPPINGS],
+    rmrs: [IortRmr; MAX_IORT_RMRS],
     n_smmus: usize,
     n_its: usize,
     n_mappings: usize,
+    n_rmrs: usize,
 }
 
 impl IortTables {
@@ -3408,7 +3429,7 @@ impl IortTables {
         smmus: [IortSmmuv3 {
             base: 0,
             flags: 0,
-            identifier: 0,
+            node: 0,
         }; MAX_IORT_SMMUS],
         its: [IortIts { its_id: 0 }; MAX_IORT_ITS],
         mappings: [IortIdMapping {
@@ -3418,14 +3439,80 @@ impl IortTables {
             output_ref: 0,
             flags: 0,
         }; MAX_IORT_ID_MAPPINGS],
+        rmrs: [IortRmr {
+            base: 0,
+            len: 0,
+            flags: 0,
+            sid_base: 0,
+            sid_count: 0,
+            smmu: 0,
+        }; MAX_IORT_RMRS],
         n_smmus: 0,
         n_its: 0,
         n_mappings: 0,
+        n_rmrs: 0,
     };
+}
+
+/// ID mapping `index` of an IORT node.
+fn iort_id_mapping(node: &[u8], index: usize) -> Option<IortIdMapping> {
+    let rd32 = |at: usize| Some(u32::from_le_bytes(node.get(at..at + 4)?.try_into().ok()?));
+    if index >= rd32(8)? as usize {
+        return None;
+    }
+    let at = (rd32(12)? as usize).checked_add(index.checked_mul(20)?)?;
+    Some(IortIdMapping {
+        input_base: rd32(at)?,
+        id_count: rd32(at + 4)?.saturating_add(1),
+        output_base: rd32(at + 8)?,
+        output_ref: rd32(at + 12)?,
+        flags: rd32(at + 16)?,
+    })
+}
+
+/// Range `index` of a Reserved Memory Range node: base and length.
+fn iort_rmr_range(node: &[u8], index: usize) -> Option<(u64, u64)> {
+    let rd32 = |at: usize| Some(u32::from_le_bytes(node.get(at..at + 4)?.try_into().ok()?));
+    let rd64 = |at: usize| Some(u64::from_le_bytes(node.get(at..at + 8)?.try_into().ok()?));
+    if index >= rd32(20)? as usize {
+        return None;
+    }
+    let at = (rd32(24)? as usize).checked_add(index.checked_mul(20)?)?;
+    Some((rd64(at)?, rd64(at + 8)?))
+}
+
+impl IortTables {
+    /// `iort_node_get_rmr_info`: every range of the node, for every stream
+    /// that it maps.
+    fn push_rmrs(&mut self, node: &[u8]) {
+        let Some(flags) = node.get(16..20) else {
+            return;
+        };
+        let flags = u32::from_le_bytes([flags[0], flags[1], flags[2], flags[3]]);
+        for (base, len) in (0..).map_while(|i| iort_rmr_range(node, i)) {
+            for streams in (0..).map_while(|i| iort_id_mapping(node, i)) {
+                if len == 0 || self.n_rmrs >= MAX_IORT_RMRS {
+                    continue;
+                }
+                self.rmrs[self.n_rmrs] = IortRmr {
+                    base,
+                    len,
+                    flags,
+                    sid_base: streams.output_base,
+                    sid_count: streams.id_count,
+                    smmu: streams.output_ref,
+                };
+                self.n_rmrs += 1;
+            }
+        }
+    }
 }
 
 static IORT_DATA: IrqSafeSpinLock<IortTables> = IrqSafeSpinLock::new(IortTables::EMPTY);
 static IORT_PARSED: AtomicBool = AtomicBool::new(false);
+
+/// `ACPI_IORT_NODE_RMR`.
+const IORT_NODE_RMR: u8 = 6;
 
 fn parse_iort_body(body: &[u8]) -> u32 {
     let mut tables = IORT_DATA.lock();
@@ -3463,23 +3550,14 @@ fn parse_iort_body(body: &[u8]) -> u32 {
         // ID mappings hang off every node header (num @8, offset
         // @12, 20-byte entries); collect them regardless of node
         // type so RootComplex/NamedComponent RID->SID maps survive.
-        if entry.len() >= 16 {
-            let rd32 =
-                |o: usize| u32::from_le_bytes([entry[o], entry[o + 1], entry[o + 2], entry[o + 3]]);
-            let (num, off) = (rd32(8) as usize, rd32(12) as usize);
-            for i in 0..num {
-                let m = off + i * 20;
-                if m + 20 > entry.len() || tables.n_mappings >= MAX_IORT_ID_MAPPINGS {
+        // Those of a reserved range name its streams and no requester.
+        if kind != IORT_NODE_RMR {
+            for mapping in (0..).map_while(|i| iort_id_mapping(entry, i)) {
+                if tables.n_mappings >= MAX_IORT_ID_MAPPINGS {
                     break;
                 }
                 let j = tables.n_mappings;
-                tables.mappings[j] = IortIdMapping {
-                    input_base: rd32(m),
-                    id_count: rd32(m + 4),
-                    output_base: rd32(m + 8),
-                    output_ref: rd32(m + 12),
-                    flags: rd32(m + 16),
-                };
+                tables.mappings[j] = mapping;
                 tables.n_mappings = j + 1;
             }
         }
@@ -3517,16 +3595,17 @@ fn parse_iort_body(body: &[u8]) -> u32 {
                 let flags = u32::from_le_bytes([entry[24], entry[25], entry[26], entry[27]]);
                 if tables.n_smmus < MAX_IORT_SMMUS {
                     let i = tables.n_smmus;
-                    let identifier = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
                     tables.smmus[i] = IortSmmuv3 {
                         base,
                         flags,
-                        identifier,
+                        node: cur as u32,
                     };
                     tables.n_smmus = i + 1;
                     count += 1;
                 }
             }
+            // "Only supports ARM DEN 0049E.d onwards" (`iort_find_rmrs`).
+            IORT_NODE_RMR if body[8] >= 5 => tables.push_rmrs(entry),
             _ => {}
         }
         cur += len;
@@ -3586,6 +3665,13 @@ pub fn copy_iort_id_mappings(out: &mut [IortIdMapping]) -> usize {
     let t = IORT_DATA.lock();
     let n = t.n_mappings.min(out.len());
     out[..n].copy_from_slice(&t.mappings[..n]);
+    n
+}
+
+pub fn copy_iort_rmrs(out: &mut [IortRmr]) -> usize {
+    let t = IORT_DATA.lock();
+    let n = t.n_rmrs.min(out.len());
+    out[..n].copy_from_slice(&t.rmrs[..n]);
     n
 }
 
