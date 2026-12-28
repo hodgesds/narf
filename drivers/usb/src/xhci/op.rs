@@ -77,6 +77,9 @@ pub const PORTSC_OCC: u32 = 1 << 20; // Over-current Change (RW1C)
 pub const PORTSC_PRC: u32 = 1 << 21; // Port Reset Change (RW1C)
 pub const PORTSC_PLC: u32 = 1 << 22; // Port Link State Change (RW1C)
 pub const PORTSC_CEC: u32 = 1 << 23; // Port Config Error Change (RW1C)
+/// Cold Attach Status (Linux `PORT_CAS`, RO): a USB 3 device is there, but
+/// the port needs a warm reset to connect to it.
+pub const PORTSC_CAS: u32 = 1 << 24;
 /// Wake on Connect Enable (Linux `PORT_WCE`): a connect on this
 /// port wakes a suspended controller. Arming is the root-port
 /// suspend slice (#3747); the bit is named here so neutral

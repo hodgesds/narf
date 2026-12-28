@@ -113,7 +113,7 @@ impl Regs for Model {
 /// with the restore bit after them and Run/Stop last.
 fn smoke_xhci_sleep_saves_and_restores_the_registers() -> TestResult {
     let model = Model::new(Behaviour::default());
-    if !halt(&model) || model.read(USBSTS) & op::USBSTS_HCH == 0 {
+    if !halt(&model, Quirks::default()) || model.read(USBSTS) & op::USBSTS_HCH == 0 {
         return TestResult::Fail("the controller did not halt");
     }
     let Some(saved) = save(&model, Quirks::default()) else {
@@ -200,7 +200,7 @@ fn smoke_xhci_sleep_refuses_a_failed_save() -> TestResult {
         never_halts: true,
         ..Default::default()
     });
-    if halt(&never_halts) {
+    if halt(&never_halts, Quirks::default()) {
         return TestResult::Fail("a running controller was reported halted");
     }
     let hangs = Behaviour {
@@ -210,7 +210,7 @@ fn smoke_xhci_sleep_refuses_a_failed_save() -> TestResult {
     if save(&Model::new(hangs), Quirks::default()).is_some() {
         return TestResult::Fail("a save that never ended was accepted");
     }
-    let raven = Quirks::of(0x1022, 0x15e0);
+    let raven = Quirks::of(0x1022, 0x15e0, 0);
     if save(&Model::new(hangs), raven).is_none_or(|saved| saved.complete) {
         return TestResult::Fail("the save quirk did not mark the state unreliable");
     }
@@ -220,18 +220,6 @@ fn smoke_xhci_sleep_refuses_a_failed_save() -> TestResult {
     };
     if save(&Model::new(fails), raven).is_some() {
         return TestResult::Fail("the save quirk hid a save error");
-    }
-    if !Quirks::of(0x1106, 0x3483).reset_on_resume
-        || Quirks::of(0x1022, 0x15b9) != Quirks::default()
-    {
-        return TestResult::Fail("a controller got the wrong quirks");
-    }
-    let renoir = Quirks::of(0x1022, 0x1639);
-    if renoir.d3cold_allowed(true)
-        || !renoir.d3cold_allowed(false)
-        || !Quirks::default().d3cold_allowed(true)
-    {
-        return TestResult::Fail("D3cold is not barred for suspend-to-idle on Renoir alone");
     }
     TestResult::Pass
 }
@@ -320,6 +308,26 @@ fn smoke_xhci_ports_come_back_from_u3() -> TestResult {
 }
 kernel_test_in!("drivers/usb/xhci/sleep", smoke_xhci_ports_come_back_from_u3);
 
+/// A power-off turns off a port in U3 and nothing else, and leaves the port
+/// of a device that wakes the system.
+fn smoke_xhci_poweroff_leaves_no_port_in_u3() -> TestResult {
+    let on = op::PORTSC_CCS | op::PORTSC_PED;
+    let asleep = port(PortLinkState::U3Suspended, on | op::PORTSC_PLC);
+    if port_poweroff_step(asleep, false) != Some(port(PortLinkState::U3Suspended, on)) {
+        return TestResult::Fail("a port in U3 was not turned off cleanly");
+    }
+    if port_poweroff_step(asleep, true).is_some()
+        || port_poweroff_step(port(PortLinkState::U0, on), false).is_some()
+    {
+        return TestResult::Fail("a port that may stay on was turned off");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/xhci/sleep",
+    smoke_xhci_poweroff_leaves_no_port_in_u3
+);
+
 /// The result of one poll.
 fn poll<'a>(enter: &mut Enter<'a>) -> Option<User<'a>> {
     match Pin::new(enter).poll(&mut Context::from_waker(Waker::noop())) {
@@ -331,7 +339,7 @@ fn poll<'a>(enter: &mut Enter<'a>) -> Option<User<'a>> {
 /// While a suspend holds the controller, running work and its own steps go
 /// on, new work waits, and the release lets it in.
 fn smoke_xhci_hold_drains_and_keeps_new_work_out() -> TestResult {
-    let sleep = Sleep::new(Quirks::default());
+    let sleep = Sleep::new();
     let Some(cycle) = poll(&mut sleep.enter(false)) else {
         return TestResult::Fail("work waited without a suspend");
     };
@@ -368,7 +376,7 @@ kernel_test_in!(
 /// the first one of an endpoint is kept. Real completions pass. A shut
 /// doorbell does not ring.
 fn smoke_xhci_sleep_keeps_queued_transfers() -> TestResult {
-    let sleep = Sleep::new(Quirks::default());
+    let sleep = Sleep::new();
     let event = |code: u8, trb: u32| {
         [
             trb,

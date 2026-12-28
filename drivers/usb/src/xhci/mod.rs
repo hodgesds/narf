@@ -124,11 +124,13 @@ pub mod ext_caps;
 pub mod lpm;
 pub mod op;
 pub mod probe;
+mod quirks;
 pub mod scratchpad;
 mod sleep;
 pub(crate) use sleep::User;
 pub mod slot;
 pub mod streams;
+mod stuck_ports;
 pub mod transfer_ring;
 
 /// QEMU `qemu-xhci`.
@@ -233,7 +235,6 @@ const PORTSC_PRC: u32 = 1 << 21; // Port Reset Change (RW1C)
 // Interrupter Register Set (§5.5.2). One IR per interrupter,
 // 32 bytes apart, starting at RTSOFF + 0x20 (IR0).
 const IR_BASE_OFF: u64 = 0x20;
-#[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 const IR_STRIDE: u64 = 0x20;
 const IR_IMAN: u64 = 0x00; // u32
 const IR_IMOD: u64 = 0x04; // u32
@@ -707,6 +708,11 @@ pub struct Xhci {
     /// command-ring abort failed, or USBSTS reported HSE/HCE): the
     /// supervisor runs `recover_controller` (Linux `xhci_hc_died`).
     fatal_error: core::sync::atomic::AtomicBool,
+    /// What this controller model needs (`xhci->quirks`).
+    quirks: quirks::Quirks,
+    /// Its PCI function, for the quirks in the configuration space.
+    function: quirks::Function,
+    stuck_ports: stuck_ports::StuckPorts,
     /// System sleep of this controller.
     sleep: sleep::Sleep,
 }
@@ -1236,6 +1242,10 @@ impl Xhci {
             narf_time::Deadline::after_ms(500),
         );
 
+        if self.quirks.zero_64bit_registers {
+            quirks::zero_64bit_registers(&self.regs(), self.caps.max_intrs);
+        }
+
         // HCRST — only way to clear HCE (xHCI §5.4.1.1).
         // SAFETY: same.
         unsafe {
@@ -1254,6 +1264,9 @@ impl Xhci {
         );
         if !reset_ok {
             return Err(XhciError::ResetTimeout);
+        }
+        if self.quirks.asmedia_flow_control {
+            quirks::set_asmedia_flow_control(&self.function);
         }
         let cnr_clear = narf_scheduler::responsive_spin_until(
             // SAFETY: same.
@@ -1503,6 +1516,7 @@ impl Xhci {
         // fn-level contract states.
         self.reprogram_and_restart()?;
 
+        self.stuck_ports.forget();
         self.fatal_error.store(false, Ordering::Release);
         let epoch = self.recovery_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         Ok(epoch)
@@ -1775,6 +1789,14 @@ impl Xhci {
         };
         let op_off = caplength as u64;
 
+        // quirk_usb_handoff_xhci: the ports that an EHCI controller shares
+        // go to this one.
+        let function = quirks::Function::new(*cap, *device);
+        let quirks = quirks::Quirks::probe(&function, dma.iommu_domain().is_some());
+        if quirks.shared_ports {
+            quirks::take_shared_ports(&function);
+        }
+
         // Halt the controller (R/S = 0) before reset.
         // SAFETY: identity-mapped MMIO.
         let cmd = unsafe { mmio.read32(op_off + OP_USBCMD) };
@@ -1791,6 +1813,15 @@ impl Xhci {
             || unsafe { mmio.read32(op_off + OP_USBSTS) } & USBSTS_HCH != 0,
             narf_time::Deadline::after_ms(500),
         );
+
+        if quirks.zero_64bit_registers {
+            let regs = sleep::MmioRegs {
+                mmio,
+                op_off,
+                rts_off: u64::from(rtsoff),
+            };
+            quirks::zero_64bit_registers(&regs, max_intrs);
+        }
 
         // Reset.
         // SAFETY: same.
@@ -1813,6 +1844,9 @@ impl Xhci {
         );
         if !reset_ok {
             return Err(XhciError::ResetTimeout);
+        }
+        if quirks.asmedia_flow_control {
+            quirks::set_asmedia_flow_control(&function);
         }
         // Wait for CNR = 0. xHCI §4.2: post-reset the controller may
         // hold CNR for up to ~1 s while it loads device-context
@@ -2281,7 +2315,10 @@ impl Xhci {
             cmd_abort_active: core::sync::atomic::AtomicBool::new(false),
             cmd_last_completion: AtomicU64::new(0),
             fatal_error: core::sync::atomic::AtomicBool::new(false),
-            sleep: sleep::Sleep::new(sleep::Quirks::of(device.id.vendor, device.id.device)),
+            quirks,
+            function,
+            stuck_ports: stuck_ports::StuckPorts::new(),
+            sleep: sleep::Sleep::new(),
         })
     }
 

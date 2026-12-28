@@ -5,7 +5,8 @@
 //   xhci_save_registers, xhci_restore_registers, xhci_disable_hub_port_wake.
 // - drivers/usb/host/xhci-hub.c (GPL-2.0): xhci_bus_suspend,
 //   xhci_bus_resume, xhci_stop_device, xhci_ring_device.
-// - drivers/usb/host/xhci-pci.c (GPL-2.0): the suspend quirks.
+// - drivers/usb/host/xhci-pci.c (GPL-2.0): xhci_pci_suspend,
+//   xhci_pci_resume, xhci_pci_poweroff_late.
 //   Original authors: Sarah Sharp; Mathias Nyman
 // Linux kernel credits: see LICENSES.md.
 
@@ -29,7 +30,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll};
 
-use narf_bus::BusDevice;
+use narf_bus::{BusDevice, MmioRegion};
 use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_power::device_pm::{DevicePmError, DevicePmOps};
@@ -37,6 +38,7 @@ use narf_power::pci_pm::PciDevPm;
 use narf_time::Deadline;
 
 use super::op::{self, PortLinkState, PortStatus};
+use super::quirks::{self, Quirks};
 use super::{
     bulk_owner, Xhci, XhciError, CTRL_TR_TRBS, DCI_CONTROL_EP, IR_BASE_OFF, IR_ERDP_HI, IR_ERDP_LO,
     IR_ERSTBA_HI, IR_ERSTBA_LO, IR_ERSTSZ, IR_IMAN, IR_IMOD, TRB_CYCLE_BIT,
@@ -46,6 +48,8 @@ use super::{
 
 /// `XHCI_MAX_HALT_USEC * 2`: how long the controller may take to halt.
 const HALT_MS: u64 = 64;
+/// The same with `XHCI_SLOW_SUSPEND`.
+const SLOW_HALT_MS: u64 = 640;
 /// `xhci_suspend`: how long a state save may take.
 const SAVE_MS: u64 = 20;
 /// `xhci_resume`: a controller that lost power may be not ready for long.
@@ -78,49 +82,7 @@ const STOPPED_SHORT_PACKET: u8 = 28;
 const EP_DISABLED: u8 = 0;
 const EP_RUNNING: u8 = 1;
 
-const WAKE_BITS: u32 = op::PORTSC_WCE | op::PORTSC_WDE | op::PORTSC_WOE;
-
-/// What the suspend of a controller model needs (`xhci_pci_quirks`).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Quirks {
-    /// `XHCI_SUSPEND_DELAY`.
-    delay: bool,
-    /// `XHCI_SNPS_BROKEN_SUSPEND`: the save may never report its end.
-    save_may_hang: bool,
-    /// `XHCI_RESET_ON_RESUME`.
-    reset_on_resume: bool,
-    /// `XHCI_BROKEN_D3COLD_S2I`: suspend-to-idle may only use D3hot.
-    no_idle_d3cold: bool,
-}
-
-impl Quirks {
-    pub(super) fn of(vendor: u16, device: u16) -> Self {
-        Self {
-            delay: matches!(
-                (vendor, device),
-                (0x1022, 0x145c | 0x15e0 | 0x15e1 | 0x43bb)
-            ),
-            save_may_hang: matches!((vendor, device), (0x1022, 0x15e0 | 0x15e1)),
-            reset_on_resume: matches!(
-                (vendor, device),
-                (0x1022, 0x15e5) // AMD Raven 2
-                    | (0x1b6f, 0x7023 | 0x7052) // Etron EJ168, EJ188
-                    | (0x1912, 0x0015) // Renesas
-                    | (0x1106, _) // VIA
-                    | (0x1db7, 0xdc27) // Phytium
-                    | (0x1b21, 0x3042) // ASMedia
-                    | (0x1d17, 0x9202) // Zhaoxin
-            ),
-            no_idle_d3cold: (vendor, device) == (0x1022, 0x1639), // AMD Renoir
-        }
-    }
-
-    /// Whether the controller may lose its power in this sleep; `idle` for
-    /// suspend-to-idle.
-    fn d3cold_allowed(&self, idle: bool) -> bool {
-        !(idle && self.no_idle_d3cold)
-    }
-}
+pub(super) const WAKE_BITS: u32 = op::PORTSC_WCE | op::PORTSC_WDE | op::PORTSC_WOE;
 
 /// Set in [`Sleep::users`] while a suspend holds the controller.
 const HELD: u32 = 1 << 31; // linux: n/a (narf's own count)
@@ -139,7 +101,6 @@ struct StoppedTransfer {
 
 /// The sleep state of one controller.
 pub(super) struct Sleep {
-    quirks: Quirks,
     /// Work in progress on the controller, and [`HELD`]. One word, so that
     /// a suspend and new work cannot miss each other.
     users: AtomicU32,
@@ -206,9 +167,8 @@ impl Drop for Enter<'_> {
 }
 
 impl Sleep {
-    pub(super) fn new(quirks: Quirks) -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            quirks,
             users: AtomicU32::new(0),
             released: WaitQueue::new(),
             doorbells_shut: IrqSafeSpinLock::new(false),
@@ -310,15 +270,17 @@ impl Sleep {
     }
 }
 
-/// A 32-bit register: operational, or of interrupter 0.
+/// A 32-bit register: operational, of interrupter 0, or at an offset from
+/// the start of the register window.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Reg {
     Op(u64),
     Ir0(u64),
+    Window(u64),
 }
 
-const USBCMD: Reg = Reg::Op(op::OP_USBCMD);
-const USBSTS: Reg = Reg::Op(op::OP_USBSTS);
+pub(super) const USBCMD: Reg = Reg::Op(op::OP_USBCMD);
+pub(super) const USBSTS: Reg = Reg::Op(op::OP_USBSTS);
 
 /// `struct s3_save`, in the order of `xhci_restore_registers`.
 const SAVED: [Reg; 12] = [
@@ -364,9 +326,14 @@ pub(super) trait Regs {
 }
 
 /// `xhci_suspend` step 2: clear Run/Stop and wait for the halt.
-pub(super) fn halt<R: Regs>(regs: &R) -> bool {
+pub(super) fn halt<R: Regs>(regs: &R, quirks: Quirks) -> bool {
+    let ms = if quirks.slow_halt {
+        SLOW_HALT_MS
+    } else {
+        HALT_MS
+    };
     regs.write(USBCMD, regs.read(USBCMD) & !op::USBCMD_RS);
-    regs.wait(USBSTS, op::USBSTS_HCH, op::USBSTS_HCH, HALT_MS)
+    regs.wait(USBSTS, op::USBSTS_HCH, op::USBSTS_HCH, ms)
 }
 
 /// `xhci_suspend` steps 3 and 4: keep the registers and have the controller
@@ -418,7 +385,7 @@ pub(super) struct PortStep {
 }
 
 /// `xhci_port_state_to_neutral`.
-fn neutral(portsc: u32) -> u32 {
+pub(super) fn neutral(portsc: u32) -> u32 {
     PortStatus::clear_changes_value(portsc, 0) & !(op::PORTSC_LWS | op::PORTSC_WPR)
 }
 
@@ -477,25 +444,40 @@ pub(super) fn empty_port_ack(portsc: u32) -> Option<u32> {
     (portsc & (op::PORTSC_CSC | op::PORTSC_CCS) == 0).then_some(neutral(portsc) | op::PORTSC_CSC)
 }
 
-struct MmioRegs<'a>(&'a Xhci);
+/// `xhci_pci_poweroff_late` for one port with a device: a port in U3 goes
+/// off, unless its device `wakes` the system.
+pub(super) fn port_poweroff_step(portsc: u32, wakes: bool) -> Option<u32> {
+    (link(portsc) == Some(PortLinkState::U3Suspended) && !wakes)
+        .then_some(neutral(portsc) | op::PORTSC_PED)
+}
 
-impl MmioRegs<'_> {
+/// The registers of a mapped controller.
+pub(super) struct MmioRegs {
+    pub(super) mmio: MmioRegion,
+    pub(super) op_off: u64,
+    pub(super) rts_off: u64,
+}
+
+impl MmioRegs {
     fn offset(&self, reg: Reg) -> u64 {
         match reg {
-            Reg::Op(offset) => self.0.op_off + offset,
-            Reg::Ir0(offset) => self.0.rts_off + IR_BASE_OFF + offset,
+            Reg::Op(offset) => self.op_off + offset,
+            Reg::Ir0(offset) => self.rts_off + IR_BASE_OFF + offset,
+            Reg::Window(offset) => offset,
         }
     }
 }
 
-impl Regs for MmioRegs<'_> {
+impl Regs for MmioRegs {
     fn read(&self, reg: Reg) -> u32 {
-        // SAFETY: a register of this controller's mapped window.
-        unsafe { self.0.mmio.read32(self.offset(reg)) }
+        // SAFETY: a register of this controller. One outside its window
+        // reads as all ones, like one of a controller that is gone.
+        unsafe { self.mmio.try_read32(self.offset(reg)) }.unwrap_or(u32::MAX)
     }
     fn write(&self, reg: Reg, value: u32) {
-        // SAFETY: as above; the suspend and the resume own the controller.
-        unsafe { self.0.mmio.write32(self.offset(reg), value) }
+        // SAFETY: as above; bring-up, reset, suspend and resume own the
+        // controller.
+        unsafe { self.mmio.try_write32(self.offset(reg), value) };
     }
     fn wait(&self, reg: Reg, mask: u32, want: u32, ms: u64) -> bool {
         narf_scheduler::responsive_spin_until(
@@ -547,6 +529,7 @@ impl Xhci {
     /// End [`Self::hold_for_sleep`]. The supervisor looks at every port, as
     /// Linux `hub_activate(HUB_RESUME)` has `hub_wq` do.
     pub(crate) fn release_after_sleep(&self) {
+        self.stuck_ports.forget();
         self.sleep.check_ports.store(true, Ordering::SeqCst);
         self.sleep.release();
         self.wake_supervisor();
@@ -568,7 +551,15 @@ impl Xhci {
         self.portsc(port).is_some_and(|v| v & op::PORTSC_PED != 0)
     }
 
-    fn write_portsc(&self, port: u8, value: u32) {
+    pub(super) fn regs(&self) -> MmioRegs {
+        MmioRegs {
+            mmio: self.mmio,
+            op_off: self.op_off,
+            rts_off: self.rts_off,
+        }
+    }
+
+    pub(super) fn write_portsc(&self, port: u8, value: u32) {
         let port = u64::from(port) - 1;
         let offset = self.op_off + op::OP_PORTSC_BASE + port * op::PORT_REGS_STRIDE;
         // SAFETY: every caller has read this port's PORTSC, which checks
@@ -758,6 +749,9 @@ impl Xhci {
                 self.set_port_power(port, true);
             }
         }
+        for port in 1..=self.caps.max_ports {
+            self.reset_missing_cas(port, self.portsc(port).unwrap_or(0));
+        }
     }
 
     /// `xhci_bus_resume`.
@@ -769,6 +763,9 @@ impl Xhci {
             let Some(portsc) = self.portsc(port) else {
                 continue;
             };
+            if self.reset_missing_cas(port, portsc) {
+                continue;
+            }
             let usb3 = self.port_protocol(port) == 3;
             let step = port_resume_step(portsc, ours.contains(&port), usb3);
             if step.moves && link(portsc) == Some(PortLinkState::Resume) {
@@ -835,44 +832,74 @@ impl Xhci {
             .map_or_else(|| alloc::vec![0], |streams| streams.owners.active_streams())
     }
 
-    /// `xhci_suspend`. `wakes` when the controller may wake the system.
+    /// `xhci_pci_suspend`. `wakes` when the controller may wake the system.
     fn suspend_controller(&self, wakes: bool) -> Result<(), DevicePmError> {
         // check_root_hub_suspended.
         if !self.sleep.bus_suspended.load(Ordering::SeqCst) {
             return Err(DevicePmError::Busy);
         }
-        let regs = MmioRegs(self);
-        if self.sleep.lost.load(Ordering::SeqCst) {
-            // A dead controller has nothing to save (HCD_DEAD).
-            let _ = halt(&regs);
-            self.put_to_sleep();
-            return Ok(());
+        self.prepare_d3();
+        if let Err(error) = self.stop_controller(wakes) {
+            self.quirks.d3_refused(&self.regs());
+            return Err(error);
         }
-        let ports: Vec<(u8, u32)> = (1..=self.caps.max_ports)
-            .filter_map(|port| Some((port, self.portsc(port)?)))
-            .collect();
-        // HCD_WAKEUP_PENDING: a device wakes the system right now.
-        if wakes
-            && ports
-                .iter()
-                .any(|&(_, v)| link(v) == Some(PortLinkState::Resume))
-        {
+        // HCD_WAKEUP_PENDING again (`suspend_common`): a device may have
+        // asked for the wake while the controller stopped.
+        if wakes && !self.sleep.lost.load(Ordering::SeqCst) && self.device_wakes() {
+            self.resume_controller()?;
             return Err(DevicePmError::Busy);
         }
-        for (port, portsc) in ports {
-            if let Some(value) = empty_port_ack(portsc) {
+        self.put_to_sleep();
+        Ok(())
+    }
+
+    /// `HCD_WAKEUP_PENDING`: a device wakes the system right now.
+    fn device_wakes(&self) -> bool {
+        (1..=self.caps.max_ports)
+            .filter_map(|port| self.portsc(port))
+            .any(|v| link(v) == Some(PortLinkState::Resume))
+    }
+
+    /// What `xhci_pci_suspend` does before `xhci_suspend`.
+    fn prepare_d3(&self) {
+        self.function.enable_rtd3(&self.quirks);
+        self.quirks.before_d3(&self.regs());
+    }
+
+    /// What `xhci_pci_resume` does before `xhci_resume`. The firmware may
+    /// have given shared ports back to the EHCI controller.
+    fn leave_d3(&self) {
+        if self.quirks.shared_ports {
+            quirks::take_shared_ports(&self.function);
+        }
+        self.quirks.after_d3(&self.regs());
+    }
+
+    /// `xhci_suspend`.
+    fn stop_controller(&self, wakes: bool) -> Result<(), DevicePmError> {
+        let regs = self.regs();
+        if self.sleep.lost.load(Ordering::SeqCst) {
+            // A dead controller has nothing to save (HCD_DEAD).
+            let _ = halt(&regs, self.quirks);
+            return Ok(());
+        }
+        if wakes && self.device_wakes() {
+            return Err(DevicePmError::Busy);
+        }
+        for port in 1..=self.caps.max_ports {
+            if let Some(value) = self.portsc(port).and_then(empty_port_ack) {
                 self.write_portsc(port, value);
             }
         }
-        if self.sleep.quirks.delay {
+        if self.quirks.suspend_delay {
             let _ = narf_scheduler::responsive_spin_until(|| false, Deadline::after_ms(1));
         }
-        let saved = halt(&regs)
+        let saved = halt(&regs, self.quirks)
             .then(|| {
                 self.command_completions.lock().clear();
                 self.cmd_last_completion.store(0, Ordering::Release);
                 self.reset_command_ring();
-                save(&regs, self.sleep.quirks)
+                save(&regs, self.quirks)
             })
             .flatten();
         if saved.is_none() {
@@ -881,17 +908,6 @@ impl Xhci {
             return Err(DevicePmError::DriverError);
         }
         *self.sleep.registers.lock() = saved;
-        // HCD_WAKEUP_PENDING again (`suspend_common`): a device may have
-        // asked for the wake while the controller stopped.
-        if wakes
-            && (1..=self.caps.max_ports)
-                .filter_map(|port| self.portsc(port))
-                .any(|v| link(v) == Some(PortLinkState::Resume))
-        {
-            self.resume_controller()?;
-            return Err(DevicePmError::Busy);
-        }
-        self.put_to_sleep();
         Ok(())
     }
 
@@ -906,19 +922,23 @@ impl Xhci {
     /// `xhci_resume`, up to the running controller. A reset is left to
     /// [`Self::resume_bus`], which may sleep.
     fn resume_controller(&self) -> Result<(), DevicePmError> {
+        self.leave_d3();
         // Before Run/Stop: an interrupt that nobody handles would be lost.
         self.sleep.asleep.store(false, Ordering::SeqCst);
         let Some(saved) = self.sleep.registers.lock().take() else {
             return Ok(());
         };
         let ring = self.cmd_ring.dma_addr().raw() | u64::from(TRB_CYCLE_BIT);
-        let restored = if self.sleep.quirks.reset_on_resume || !saved.complete {
+        let restored = if self.quirks.reset_on_resume || !saved.complete {
             Restored::Lost
         } else {
-            restore(&MmioRegs(self), &saved, ring)
+            restore(&self.regs(), &saved, ring)
         };
         if restored != Restored::Kept {
+            // The reset sets the flow control.
             self.sleep.lost.store(true, Ordering::SeqCst);
+        } else if self.quirks.asmedia_flow_control {
+            quirks::set_asmedia_flow_control(&self.function);
         }
         if restored == Restored::Stuck {
             return Err(DevicePmError::DriverError);
@@ -929,7 +949,7 @@ impl Xhci {
     /// Whether the controller still has the registers of this kernel. One
     /// that lost power, or is out of reach, does not.
     fn keeps_registers(&self) -> bool {
-        let regs = MmioRegs(self);
+        let regs = self.regs();
         let dcbaa = u64::from(regs.read(Reg::Op(op::OP_DCBAAP)))
             | u64::from(regs.read(Reg::Op(op::OP_DCBAAP + 4))) << 32;
         dcbaa == self.dcbaa.dma_addr().raw()
@@ -952,12 +972,19 @@ pub(super) struct ControllerPm {
     pub(super) pci: Option<Arc<PciDevPm>>,
 }
 
-impl DevicePmOps for ControllerPm {
-    fn suspend(&self) -> Result<(), DevicePmError> {
+impl ControllerPm {
+    /// Whether the PCI layer may use D3cold for this sleep.
+    fn choose_d3(&self) {
         if let Some(pci) = &self.pci {
             let idle = narf_power::suspend::pm_suspend_no_platform();
-            pci.set_d3cold_allowed(self.xhci.sleep.quirks.d3cold_allowed(idle));
+            pci.set_d3cold_allowed(self.xhci.quirks.d3cold_allowed(idle));
         }
+    }
+}
+
+impl DevicePmOps for ControllerPm {
+    fn suspend(&self) -> Result<(), DevicePmError> {
+        self.choose_d3();
         self.xhci
             .suspend_controller(narf_bus::wakeup::device_may_wakeup(&self.device))
     }
@@ -967,14 +994,14 @@ impl DevicePmOps for ControllerPm {
     /// The controller only pauses for the snapshot. The image may go to a
     /// USB disk, so nothing else is taken down.
     fn freeze(&self) -> Result<(), DevicePmError> {
-        if halt(&MmioRegs(&self.xhci)) {
+        if halt(&self.xhci.regs(), self.xhci.quirks) {
             Ok(())
         } else {
             Err(DevicePmError::DriverError)
         }
     }
     fn thaw(&self) -> Result<(), DevicePmError> {
-        let regs = MmioRegs(&self.xhci);
+        let regs = self.xhci.regs();
         regs.write(USBCMD, regs.read(USBCMD) | op::USBCMD_RS);
         let running = regs.wait(USBSTS, op::USBSTS_HCH, 0, RUN_MS);
         self.xhci.wake_supervisor();
@@ -985,8 +1012,43 @@ impl DevicePmOps for ControllerPm {
         }
     }
     fn poweroff(&self) -> Result<(), DevicePmError> {
-        self.freeze()?;
+        self.choose_d3();
+        self.xhci.prepare_d3();
+        if let Err(error) = self.freeze() {
+            self.xhci.quirks.d3_refused(&self.xhci.regs());
+            return Err(error);
+        }
         self.xhci.sleep.powered_off.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    /// The next boot is slow on some machines with a port in U3. Runtime PM
+    /// may have put a port there.
+    fn poweroff_late(&self) -> Result<(), DevicePmError> {
+        let xhci = &self.xhci;
+        if !xhci.quirks.no_u3_at_boot {
+            return Ok(());
+        }
+        let armed: Vec<u8> = if narf_bus::wakeup::device_may_wakeup(&self.device) {
+            crate::usb_power::suspended_devices(xhci.id())
+                .iter()
+                .filter(|device| device.hub_port.is_none() && device.remote_wakeup)
+                .map(|device| device.root_port)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for port in 1..=xhci.caps.max_ports {
+            if xhci.slot_for_route(port, 0).is_none() {
+                continue;
+            }
+            let portsc = xhci.portsc(port).unwrap_or(0);
+            if let Some(value) = port_poweroff_step(portsc, armed.contains(&port)) {
+                xhci.write_portsc(port, value);
+                // If the power stays on, the supervisor finds the device
+                // again.
+                xhci.sleep.check_ports.store(true, Ordering::SeqCst);
+            }
+        }
         Ok(())
     }
     /// In the restored image, or after a power-off that failed. The second
@@ -994,6 +1056,7 @@ impl DevicePmOps for ControllerPm {
     /// the image that is now obsolete may be on a USB disk.
     fn restore(&self) -> Result<(), DevicePmError> {
         let xhci = &self.xhci;
+        xhci.leave_d3();
         if xhci.sleep.powered_off.swap(false, Ordering::SeqCst) && xhci.keeps_registers() {
             return self.thaw();
         }

@@ -749,6 +749,8 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                     reconnected_root |= bit;
                 }
             }
+            // port_event: a USB 3 port that hangs gets a warm reset.
+            enumeration_wait::run(c.reset_stuck_ports(), || pump_bound_devices(c)).await;
             let mut connected_root: alloc::vec::Vec<u8> =
                 c.connected_ports().iter().map(|(p, _)| *p).collect();
             // Ports of a deauthorized or hub-less root hub, and disabled
@@ -1246,7 +1248,10 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                 } else {
                     None
                 },
-                retry_at_ns: recovery_retry_at,
+                retry_at_ns: [recovery_retry_at, c.compliance_check_at()]
+                    .into_iter()
+                    .flatten()
+                    .min(),
             };
             let mut seen_kicks = cycle_kicks;
             drop(working);

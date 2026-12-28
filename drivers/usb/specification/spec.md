@@ -263,8 +263,9 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   (`attach::next_idle_suspend_ns`; a vetoed or refused suspend restamps
   the port, so it waits a new window), a re-sample every 8 ms on a
   controller without MSI-X/MSI/INTx or every 250 ms while a hub has no
-  status-change endpoint, and a 100 ms retry of a controller reset that
-  could not run. With none of these it parks with no timer. A kick that
+  status-change endpoint, a 100 ms retry of a controller reset that
+  could not run, and a look at the ports every 2 s where they can hang
+  without an event (`Xhci::compliance_check_at`, see system sleep). With none of these it parks with no timer. A kick that
   is only pump work (input, serial TX) runs the pumps and parks again; a
   Port Status Change Event of its controller, a hub status-change report,
   a deadline or a controller error runs a full cycle. A cycle does not
@@ -317,8 +318,6 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     suspended, so a sleep without the asynchronous phase is refused too. It
     halts, empties the command ring, keeps its registers and saves its state
     (CSS). A port that a device wakes at that moment refuses the suspend.
-    AMD Renoir may not go to D3cold in suspend-to-idle
-    (`XHCI_BROKEN_D3COLD_S2I`), and may in S3.
     The interrupt handler leaves a sleeping controller alone.
   - The resume restores the registers and the state (CRS) and runs the
     controller; the hook then brings the ports to U0. After a save or
@@ -327,6 +326,37 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     and the supervisor enumerates all devices again. The reset empties the
     event ring: the controller starts over with cycle 1, and an entry of an
     earlier lap would pass for a new event.
+  - What single controller models need is in `xhci/quirks.rs`
+    (`xhci_pci_quirks`, `Quirks::of` for the PCI IDs and `Quirks::probe` for
+    the machine):
+    - Intel's stuck PME (`XHCI_PME_STUCK_QUIRK`): the internal PME flag is
+      cleared before and after D3. The firmware is told once, before the first
+      D3, that the controller uses it (`_DSM`, `xhci_pme_acpi_rtd3_enable`).
+    - Cherry View's SSIC ports count as unused in D3
+      (`XHCI_SSIC_PORT_UNUSED`), and AMD Raven 2 clears its sparse control bit
+      (`XHCI_DISABLE_SPARSE`).
+    - No D3cold for AMD Renoir in suspend-to-idle (`XHCI_BROKEN_D3COLD_S2I`,
+      S3 may use it), nor for a controller with the compliance checks below.
+    - Beside an Intel EHCI controller, bring-up and every resume give the
+      shared ports to the xHCI controller, as on Panther Point
+      (`usb_enable_intel_xhci_ports`).
+    - ASMedia's flow control is set after each reset and each resume
+      (`XHCI_ASMEDIA_MODIFY_FLOWCONTROL`).
+    - Renesas controllers behind an IOMMU get addresses above 4 GiB cleared
+      before a reset (`XHCI_ZERO_64B_REGS`).
+    - A power-off for hibernation turns ports in U3 off on Tiger Lake and
+      Alder Lake PCHs, whose firmware boots slowly otherwise
+      (`XHCI_RESET_TO_DEFAULT`). The port of a device that may wake the system
+      stays in U3.
+  - A USB 3 root port can hang before it shows its device, and only a warm
+    reset frees it (`xhci/stuck_ports.rs`). A supervisor cycle resets a port
+    with Cold Attach Status, once until its state changes. The bus resume
+    resets one in polling or compliance mode on the Intel controllers that do
+    not set that status (`XHCI_MISSING_CAS`). HP's Z420, Z620, Z820 and Z1
+    have a redriver behind which a port can enter compliance mode without an
+    event (`XHCI_COMP_MODE_QUIRK`): their supervisor looks at the ports every
+    2 s and resets such a port, until each port was in U0 once. A sleep or a
+    controller reset starts that again.
   - A device whose port is off after the sleep, on a root port or on a hub,
     was replaced or lost its power. The supervisor detaches it and finds it
     again (`Xhci::root_port_enabled`, `PortWalk::dropped`). A USB 3 port
@@ -346,11 +376,9 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     resets every controller. A power-off that failed runs them again
     instead, because the image that is then dropped may be on a USB disk.
   - LINUX-GAP: there is no reset-resume (`power/persist`), so a disk that
-    has to be enumerated again is a new disk. These controller quirks are
-    missing: Intel's stuck PME, unused SSIC ports, missing CAS and Panther
-    Point port switch, ASMedia's flow control, and the compliance mode timer.
-    SuperSpeed devices behind a hub get no U3 of their own, so one that may
-    wake the system relies on its hub's link. The root hubs have no
+    has to be enumerated again is a new disk. SuperSpeed devices behind a hub
+    get no U3 of their own, so one that may wake the system relies on its
+    hub's link. The root hubs have no
     `power/wakeup`, so a connect cannot be made to wake the system. The
     drivers of a loadable module (`usb-storage.ko`) count only their single
     transfers as work. The Wake-on-LAN setting of a USB NIC does not change
