@@ -149,6 +149,7 @@ fn enqueue6(target: &SocketFile, pkt: DgramPacket6) {
     if let SocketState::Inet6Dgram { inbox, rmem, .. } = &mut *state {
         let charge = pkt.payload.len() + DGRAM_TRUESIZE_OVERHEAD;
         if rmem.queue(charge, rcvbuf) {
+            narf_memory::debug_assert_shared(pkt.payload.as_slice());
             inbox.push_back(pkt);
             drop(state);
             target.dgram_readiness.set(narf_filesystem::POLL_IN, 0);

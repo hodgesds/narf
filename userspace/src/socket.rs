@@ -46,6 +46,8 @@ mod alt;
 pub(crate) mod can;
 #[cfg(all(feature = "kernel-test", feature = "cgroup"))]
 mod cgroup_tests;
+#[cfg(feature = "kernel-test")]
+mod crossing_tests;
 mod inet6_dgram;
 mod inet_dgram;
 mod inet_listen;
@@ -3474,6 +3476,8 @@ impl SocketFile {
     /// `net_ns_id`, the device's namespace, and is a member of the group
     /// `group_mask` names.
     fn broadcast_netlink_route_kernel(net_ns_id: u64, group_mask: u32, message: &[u8]) {
+        // The readers are system calls, the publisher may be in any domain.
+        let _shared = narf_lib::sync::SharedAllocScope::enter();
         for socket in netlink_port::netlink_sockets() {
             if socket.protocol != NETLINK_ROUTE
                 || socket.netlink_groups.load(Ordering::Acquire) & group_mask == 0
@@ -9579,6 +9583,8 @@ impl SocketFile {
     }
 
     fn broadcast_netlink_generic(net_ns_id: u64, group: u32, message: &[u8]) {
+        // The readers are system calls, the publisher may be in any domain.
+        let _shared = narf_lib::sync::SharedAllocScope::enter();
         let targets: Vec<Arc<Self>> = {
             let mut sockets = NETLINK_SOCKETS.lock();
             sockets.retain(|weak| weak.strong_count() != 0);
@@ -9602,6 +9608,8 @@ impl SocketFile {
     /// group). `false` when no such socket exists or its queue is full
     /// (`netlink_unicast` → -ECONNREFUSED / the dropped skb).
     fn unicast_netlink_generic(net_ns_id: u64, portid: u32, message: &[u8]) -> bool {
+        // The readers are system calls, the publisher may be in any domain.
+        let _shared = narf_lib::sync::SharedAllocScope::enter();
         let target = netlink_port::netlink_sockets().into_iter().find(|socket| {
             socket.protocol == NETLINK_GENERIC
                 && socket.net_ns_id() == net_ns_id

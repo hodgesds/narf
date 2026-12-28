@@ -241,8 +241,8 @@ struct WakerShard {
     pending: alloc::collections::BTreeSet<u64>,
 }
 
-static IO_WAKERS: [narf_lib::sync::IrqSafeSpinLock<Option<WakerShard>>; WAKE_SHARDS] =
-    [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; WAKE_SHARDS];
+static IO_WAKERS: [narf_lib::sync::SharedRegistryLock<Option<WakerShard>>; WAKE_SHARDS] =
+    [const { narf_lib::sync::SharedRegistryLock::new(None) }; WAKE_SHARDS];
 
 pub fn io_waker_init() {
     for shard in IO_WAKERS.iter() {
@@ -287,9 +287,9 @@ pub(crate) fn io_waiters_registered() -> bool {
 // (`epoll_park_gen`) covers the check→park race, so targeting can't
 // strand a parked task.
 #[allow(clippy::type_complexity)]
-static TCB_OWNER: [narf_lib::sync::IrqSafeSpinLock<
+static TCB_OWNER: [narf_lib::sync::SharedRegistryLock<
     Option<alloc::collections::BTreeMap<u32, u64>>,
->; WAKE_SHARDS] = [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; WAKE_SHARDS];
+>; WAKE_SHARDS] = [const { narf_lib::sync::SharedRegistryLock::new(None) }; WAKE_SHARDS];
 
 /// Record that `task_id` owns the socket backed by kernel `tcb_id`.
 pub fn set_tcb_owner(tcb_id: u32, task_id: u64) {
@@ -304,9 +304,9 @@ pub fn set_tcb_owner(tcb_id: u32, task_id: u64) {
 /// accept, connect) and dropped with [`clear_tcb_owner`] on close, so a TCB
 /// that outlives its socket (FIN_WAIT, TIME_WAIT) reports 0/0 as on Linux.
 #[allow(clippy::type_complexity)]
-static TCB_SOCKET: [narf_lib::sync::IrqSafeSpinLock<
+static TCB_SOCKET: [narf_lib::sync::SharedRegistryLock<
     Option<alloc::collections::BTreeMap<u32, (u32, u64)>>,
->; WAKE_SHARDS] = [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; WAKE_SHARDS];
+>; WAKE_SHARDS] = [const { narf_lib::sync::SharedRegistryLock::new(None) }; WAKE_SHARDS];
 
 /// Record the socket identity `(uid, inode)` backed by kernel `tcb_id`.
 pub fn set_tcb_socket(tcb_id: u32, uid: u32, inode: u64) {
@@ -361,9 +361,9 @@ fn tcb_owner(tcb_id: u32) -> Option<u64> {
 /// Populated lazily by [`tcb_cell`] the first time a socket arms/polls; dropped
 /// by [`clear_tcb_owner`].
 #[allow(clippy::type_complexity)]
-static TCB_CELL: [narf_lib::sync::IrqSafeSpinLock<
+static TCB_CELL: [narf_lib::sync::SharedRegistryLock<
     Option<alloc::collections::BTreeMap<u32, alloc::sync::Arc<narf_lib::readiness::Readiness>>>,
->; WAKE_SHARDS] = [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; WAKE_SHARDS];
+>; WAKE_SHARDS] = [const { narf_lib::sync::SharedRegistryLock::new(None) }; WAKE_SHARDS];
 
 /// Get-or-create the durable readiness cell for `tcb_id`. Its initial
 /// `POLL_OUT` level follows the live TCP send-buffer capacity; a full buffer
@@ -427,6 +427,17 @@ pub fn register_io_waiter(task_id: u64, waker: core::task::Waker) -> bool {
         }
     }
     false
+}
+
+/// Test-only: whether every domain can read the wake that is latched for
+/// `task_id`; `None` without one.
+#[doc(hidden)]
+pub fn __io_wake_latch_is_shared(task_id: u64) -> Option<bool> {
+    let g = IO_WAKERS[io_waker_shard(task_id)].lock();
+    g.as_ref()?
+        .pending
+        .get(&task_id)
+        .map(narf_memory::is_shared::<u64>)
 }
 
 /// Remove `task_id`'s I/O waker without firing it (the task woke for

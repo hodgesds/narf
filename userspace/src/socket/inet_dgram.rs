@@ -562,6 +562,7 @@ fn enqueue(sock: &SocketFile, pkt: DgramPacket) -> bool {
     if !rmem.queue(charge, rcvbuf) {
         return false;
     }
+    narf_memory::debug_assert_shared(pkt.payload.as_slice());
     inbox.push_back(pkt);
     drop(st);
     sock.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
