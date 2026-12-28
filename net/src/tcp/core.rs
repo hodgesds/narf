@@ -70,6 +70,7 @@ use crate::pkt_tcp::{
 use crate::sk_mem::SkMem;
 use crate::txq::TxRefusal;
 
+use super::comp_sack;
 use super::congestion::{
     default_cc, install as install_cc, seq_geq, seq_gt, seq_leq, seq_lt, AckSample, Bbr, Cc,
     CcError, CcState, CongestionControl, Cubic, Reno,
@@ -453,6 +454,8 @@ pub struct Tcb {
     pub ack_now: bool,
     /// The rest of `icsk_ack`.
     pub ack: delack::AckState,
+    /// The ACKs for data past a gap that wait for more of it.
+    pub sacks: comp_sack::State,
     /// `sk_rcvlowat` (`SO_RCVLOWAT`), 1 at least.
     pub rcvlowat: u32,
     pub user_timeout_ns: u64,
@@ -1113,6 +1116,8 @@ struct TcpTimer {
     timer: narf_scheduler::narf_time::timer::TimerList,
     /// `Arc::as_ptr` of the owning TCB; null until it is published.
     owner: core::sync::atomic::AtomicPtr<IrqSafeSpinLock<Tcb>>,
+    /// `compressed_ack_timer`, which has a reference of its own.
+    sacks: comp_sack::Timer,
 }
 
 /// Owning handle to a [`TcpTimer`]. Not a `Box`: the wheel updates the
@@ -1121,7 +1126,7 @@ struct TcpTimer {
 #[derive(Copy, Clone)]
 struct TcpTimerHandle(core::ptr::NonNull<TcpTimer>);
 
-// SAFETY: `TcpTimer` is atomics plus a `TimerList`, which is Send + Sync.
+// SAFETY: `TcpTimer` is atomics plus timers and a work, which are Send + Sync.
 unsafe impl Send for TcpTimerHandle {}
 // SAFETY: as above.
 unsafe impl Sync for TcpTimerHandle {}
@@ -1131,6 +1136,7 @@ impl TcpTimerHandle {
         let b = Box::new(TcpTimer {
             timer: narf_scheduler::narf_time::timer::TimerList::new(tcp_timer_fn, 0),
             owner: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+            sacks: comp_sack::Timer::new(),
         });
         Self(core::ptr::NonNull::from(Box::leak(b)))
     }
@@ -1143,6 +1149,7 @@ impl TcpTimerHandle {
 
     fn set_owner(&self, owner: *const IrqSafeSpinLock<Tcb>) {
         self.get().owner.store(owner as *mut _, Ordering::Release);
+        self.get().sacks.set_owner(owner);
     }
 
     /// `sk_reset_timer` with reduce semantics: pending no later than jiffy
@@ -1192,6 +1199,7 @@ impl TcpTimerHandle {
             // own, so this is never the last one.
             unsafe { Arc::decrement_strong_count(owner) };
         }
+        tt.sacks.stop();
     }
 }
 
@@ -1243,6 +1251,11 @@ impl Tcb {
         if let Some(c) = self.next_timer_cycles() {
             self.timer.reduce(deadline_jiffy(c));
         }
+    }
+
+    /// The timer of the ACKs that [`comp_sack`] holds back.
+    pub(super) fn sack_timer(&self) -> &comp_sack::Timer {
+        &self.timer.get().sacks
     }
 
     /// Whether the connection timer is queued (tests).
@@ -1398,6 +1411,7 @@ impl Tcb {
             quickack_left: 0,
             ack_now: false,
             ack: delack::AckState::default(),
+            sacks: comp_sack::State::default(),
             rcvlowat: 1,
             user_timeout_ns: 0,
             linger2_secs: 60,
@@ -8806,6 +8820,7 @@ fn handle_in_established(
 ) {
     handle_ack(arc, hdr, parsed, payload.len());
     note_urgent(arc, hdr, payload);
+    comp_sack::before_queueing(arc, hdr, payload.len());
     let mut advanced = false;
     if !payload.is_empty() {
         rxtx_note_rx();
@@ -8891,6 +8906,7 @@ fn receive_after_our_fin(
         return;
     }
     note_urgent(arc, hdr, payload);
+    comp_sack::before_queueing(arc, hdr, payload.len());
     let mut advanced = false;
     if !payload.is_empty() {
         advanced = enqueue_recv(arc, hdr, payload, parsed.timestamps.map(|(_, tsecr)| tsecr));

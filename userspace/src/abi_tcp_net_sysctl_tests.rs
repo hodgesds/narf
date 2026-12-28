@@ -49,6 +49,7 @@ fn smoke_abi_tcp_net_keys() -> TestResult {
             ("tw_reuse", 2, 0, 3),
             ("tw_reuse_delay", 1_000, 60_000, 60_001),
             ("pingpong_thresh", 1, 255, 0),
+            ("comp_sack_nr", 44, 0, 256),
         ] {
             if value(name)? != default {
                 return Err("a TCP key has another default");
@@ -68,6 +69,20 @@ fn smoke_abi_tcp_net_keys() -> TestResult {
         let _ = set("max_tw_buckets", &format!("{limit}\n"));
         if limit < 1 || set_to != 5 || after != Ok(5000) {
             return Err("tcp_max_tw_buckets does not take a number");
+        }
+        // Each an `unsigned long`.
+        for (name, default) in [
+            ("comp_sack_delay_ns", 1_000_000),
+            ("comp_sack_slack_ns", 100_000),
+        ] {
+            let before = value(name)?;
+            let set_to = set(name, "7\n");
+            let after = value(name);
+            let negative = set(name, "-1\n");
+            let _ = set(name, &format!("{default}\n"));
+            if before != default || (set_to, after, negative) != (2, Ok(7), EINVAL) {
+                return Err("a time of SACK compression does not take a number");
+            }
         }
         Ok(())
     })

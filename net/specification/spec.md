@@ -3904,8 +3904,8 @@ retransmission restores the window and `ssthresh` (`tcp_try_undo_*`).
 
 What arrived is acknowledged as in Linux (`tcp::delack`). The ACK goes out at
 once for the first 16 segments of a connection and for as many after data that
-came again or past the window (`tcp_enter_quickack_mode`), for data past a gap,
-and for more than one full segment if the window can move on with it
+came again or past the window (`tcp_enter_quickack_mode`), for the first three
+segments past a gap, and for more than one full segment if the window can move on with it
 (`__tcp_ack_snd_check`). Else data of ours takes it along, or the read that
 makes room or empties the buffer sends it (`__tcp_cleanup_rbuf`), or a timer
 does after 40 ms at first and at most `TCP_DELACK_MAX`
@@ -3914,6 +3914,13 @@ application answers what it reads is in ping-pong mode, after
 `net.ipv4.tcp_pingpong_thresh` answers in a row, and has no quick mode; the
 peer's FIN brings that too, so that ours takes its ACK along. `TCP_QUICKACK`
 reads and sets that mode. In FIN-WAIT a FIN is acknowledged at once.
+After those three, one ACK stands for up to `net.ipv4.tcp_comp_sack_nr`
+segments past the gap (`tcp::comp_sack`, counted under `TCPAckCompressed`). A
+high-resolution timer sends it after a twentieth of the round trip and at most
+`tcp_comp_sack_delay_ns`, give or take `tcp_comp_sack_slack_ns`; a segment of
+ours takes it along; and it goes out before a range that no ACK has named among
+the first two blocks would move further back. A peer without SACK gets an ACK
+for each segment.
 The receiver reports what arrived twice in a D-SACK (`tcp_dsack_set`), unless
 `tcp_dsack` is 0: what of a segment lies below `RCV.NXT` or is held out of order
 already, as far as that is one range (`tcp_dsack_extend`). It is the first SACK

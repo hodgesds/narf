@@ -11,7 +11,7 @@
 
 use alloc::collections::BTreeMap;
 use core::ops::Deref;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::sync::SharedRegistryLock;
 use crate::tcb_arena::TcbArc;
@@ -38,6 +38,12 @@ pub struct Tunables {
     /// How often in a row data of ours follows the peer's at once until a connection is
     /// taken for an interactive one, whose ACKs wait for the next answer.
     pub pingpong_thresh: AtomicU32,
+    /// The longest that an ACK for data past a gap waits for more of it, in nanoseconds.
+    pub comp_sack_delay_ns: AtomicU64,
+    /// How much later its timer may fire, to go with another.
+    pub comp_sack_slack_ns: AtomicU64,
+    /// How many segments past a gap one ACK stands for at most; 0 has each acknowledged.
+    pub comp_sack_nr: AtomicU32,
 }
 
 /// `max_tw_buckets` of a new namespace.
@@ -61,6 +67,9 @@ impl Tunables {
             tw_reuse: AtomicU32::new(2),
             tw_reuse_delay: AtomicU32::new(1000),
             pingpong_thresh: AtomicU32::new(1),
+            comp_sack_delay_ns: AtomicU64::new(1_000_000),
+            comp_sack_slack_ns: AtomicU64::new(100_000),
+            comp_sack_nr: AtomicU32::new(44),
         }
     }
 
@@ -129,6 +138,13 @@ pub fn __reset_for_test() {
         (&INITIAL.tw_reuse, &new.tw_reuse),
         (&INITIAL.tw_reuse_delay, &new.tw_reuse_delay),
         (&INITIAL.pingpong_thresh, &new.pingpong_thresh),
+        (&INITIAL.comp_sack_nr, &new.comp_sack_nr),
+    ] {
+        value.store(default.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+    for (value, default) in [
+        (&INITIAL.comp_sack_delay_ns, &new.comp_sack_delay_ns),
+        (&INITIAL.comp_sack_slack_ns, &new.comp_sack_slack_ns),
     ] {
         value.store(default.load(Ordering::Relaxed), Ordering::Relaxed);
     }

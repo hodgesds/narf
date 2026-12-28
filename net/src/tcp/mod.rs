@@ -9,6 +9,7 @@
 //! - [`state_machine`] — the 11-state RFC 9293 FSM enum plus
 //!   `Shutdown` / `DropCause` value spaces.
 //! - [`retransmit`] — RFC 6298 RTO computation + Karn's algorithm.
+//! - [`comp_sack`] — one ACK for several segments past a gap.
 //! - [`congestion`] — CUBIC (RFC 9438) + NewReno (RFC 5681) + BBR v1 (Linux tcp_bbr).
 //! - [`sack`] — RFC 2018 selective ACK book-keeping.
 //! - [`rack`] — RFC 8985 RACK loss detection + Tail Loss Probe, wired into `core`.
@@ -34,6 +35,7 @@
 //! sites use `narf_net::tcp_stack::send` etc. unchanged.
 
 pub mod autotune;
+pub mod comp_sack;
 pub mod congestion;
 pub mod core;
 pub mod defer;

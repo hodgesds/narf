@@ -424,7 +424,7 @@ fn advance_clock() -> bool {
     let mut fired = false;
     for &id in &ids {
         let due = __with_tcb_mut(id, |t| {
-            if t.delayed_ack_deadline_cycles != 0 {
+            if t.delayed_ack_deadline_cycles != 0 || t.sacks.__held() != 0 {
                 t.delayed_ack_deadline_cycles = 1;
                 true
             } else {

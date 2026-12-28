@@ -139,6 +139,8 @@ pub enum Mib {
     SlowStartRetrans,
     /// `DelayedACKs`: ACKs that the delayed-ACK timer sent.
     DelayedAcks,
+    /// `TCPAckCompressed`: ACKs for data past a gap that one for later data replaced.
+    AckCompressed,
     /// `DelayedACKLost`: segments that arrived although they had been
     /// acknowledged.
     DelayedAckLost,
@@ -242,6 +244,7 @@ const NAMES: [&str; COUNT] = [
     "TCPFastRetrans",
     "TCPSlowStartRetrans",
     "DelayedACKs",
+    "TCPAckCompressed",
     "DelayedACKLost",
     "TCPDSACKOldSent",
     "TCPDSACKOfoSent",

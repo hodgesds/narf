@@ -45,6 +45,7 @@ use crate::tcp::state_machine::TcpState;
 use crate::tcp::tw;
 use crate::tcp::window::receive_window;
 
+mod comp_sack;
 mod delack;
 mod dual_stack;
 mod keepalive;

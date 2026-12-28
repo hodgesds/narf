@@ -7,7 +7,7 @@
 //! each network namespace has its own.
 
 use alloc::format;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use narf_filesystem::FsError;
 use narf_lib::sysctl::tcp_net::{of, Tunables};
@@ -32,6 +32,13 @@ fn store(value: &AtomicU32, text: &str, least: u32, most: u32) -> Result<(), FsE
     }
 }
 
+/// `proc_doulongvec_minmax`: any `unsigned long`.
+fn store_long(value: &AtomicU64, text: &str) -> Result<(), FsError> {
+    let new = text.parse::<u64>().map_err(|_| FsError::InvalidData)?;
+    value.store(new, Ordering::Relaxed);
+    Ok(())
+}
+
 /// Install the files (from `init_per_task_state`, which runs at boot and in the
 /// kernel-test harness).
 pub(crate) fn install() {
@@ -54,11 +61,26 @@ pub(crate) fn install() {
         // At most `TCP_PAWS_MSL`.
         "tw_reuse_delay", tw_reuse_delay, 1, 60_000;
         "pingpong_thresh", pingpong_thresh, 1, u32::from(u8::MAX);
+        "comp_sack_nr", comp_sack_nr, 0, u32::from(u8::MAX);
     }
     NetSysctl {
         path: "net/ipv4/tcp_max_tw_buckets",
         read: |ns| format!("{}\n", of(ns).max_tw_buckets.load(Ordering::Relaxed) as i32),
         write: |ns, text| store_int(&of(ns).max_tw_buckets, text),
+        append: None,
+    }
+    .register();
+    NetSysctl {
+        path: "net/ipv4/tcp_comp_sack_delay_ns",
+        read: |ns| format!("{}\n", of(ns).comp_sack_delay_ns.load(Ordering::Relaxed)),
+        write: |ns, text| store_long(&of(ns).comp_sack_delay_ns, text),
+        append: None,
+    }
+    .register();
+    NetSysctl {
+        path: "net/ipv4/tcp_comp_sack_slack_ns",
+        read: |ns| format!("{}\n", of(ns).comp_sack_slack_ns.load(Ordering::Relaxed)),
+        write: |ns, text| store_long(&of(ns).comp_sack_slack_ns, text),
         append: None,
     }
     .register();

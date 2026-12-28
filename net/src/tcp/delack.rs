@@ -11,7 +11,8 @@
 //!
 //! An ACK goes out at once for the first segments of a connection and after a loss, when
 //! it is in quick mode; for every second full segment, if the window moves on with it; for
-//! data past a gap; and for whatever says that it cannot wait. Any other waits for a
+//! data past a gap, unless one is to stand for several there ([`comp_sack`]); and for
+//! whatever says that it cannot wait. Any other waits for a
 //! segment of ours that takes it along, or for a timer: [`ATO_MIN_NS`] at first, then
 //! about as long as the peer's segments are apart.
 //!
@@ -25,6 +26,7 @@ use core::sync::atomic::Ordering;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time;
 
+use super::comp_sack;
 use super::core::{self as tcp_core, Tcb};
 use super::mib::{self, Mib};
 use super::options::MIN_MSS;
@@ -196,6 +198,8 @@ pub(super) struct Owed {
     quick: u8,
     now: bool,
     deadline_cycles: u64,
+    /// ACKs for data past a gap waited for the timer of [`comp_sack`].
+    held_back: bool,
 }
 
 /// `tcp_event_ack_sent`: a segment goes out, and acknowledges all that has arrived.
@@ -205,6 +209,7 @@ pub(super) fn sent(t: &mut Tcb) -> Owed {
         quick: t.quickack_left,
         now: t.ack_now,
         deadline_cycles: t.delayed_ack_deadline_cycles,
+        held_back: comp_sack::sent(t),
     };
     if t.quickack_left != 0 && t.ack.scheduled {
         t.quickack_left -= 1;
@@ -230,6 +235,10 @@ pub(super) fn not_sent(t: &mut Tcb, owed: Owed) {
     t.quickack_left = owed.quick;
     t.ack_now = owed.now;
     t.delayed_ack_deadline_cycles = owed.deadline_cycles;
+    if owed.held_back {
+        // Its timer does not run any more.
+        send_in(t, 0);
+    }
     t.tcp_timer_reduce();
 }
 
@@ -288,11 +297,13 @@ fn is_due(t: &mut Tcb) -> bool {
     // received enough bytes to satisfy the condition."
     let unread = t.recv_buf.in_order_len() + usize::from(t.fin_received);
     let moves_on = full_segment && (unread < t.rcvlowat as usize || window::wanted(t) >= t.rcv_wnd);
-    moves_on
-        || (t.quickack_left != 0 && !in_pingpong_mode(t))
-        || t.ack_now
-        || t.recv_buf.ooo_span() != 0
-        || delay(t)
+    if moves_on || (t.quickack_left != 0 && !in_pingpong_mode(t)) || t.ack_now {
+        return true;
+    }
+    match t.recv_buf.ooo_span() {
+        0 => delay(t),
+        _ => !comp_sack::holds_back(t),
+    }
 }
 
 /// `tcp_ack_snd_check`, after a segment was processed and what it let go was sent.
@@ -315,6 +326,12 @@ pub(super) fn tick(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             return;
         }
         t.delayed_ack_deadline_cycles = 0;
+    }
+    if comp_sack::send(arc) {
+        return;
+    }
+    {
+        let mut t = arc.lock();
         if !t.ack.scheduled || matches!(t.state, TcpState::Closed | TcpState::Listen) {
             return;
         }
