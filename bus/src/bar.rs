@@ -380,8 +380,7 @@ unsafe fn map_decoded_bar(
     attrs: MmioAttrs,
 ) -> Result<MmioRegion, BarError> {
     if matches!(bar.kind, BarKind::Io) {
-        // I/O-port BARs aren't MMIO; callers wanting them go through
-        // `read_bar` and use `outb/inb` directly.
+        // I/O-port BARs aren't MMIO: they are `ports::map_io_bar`'s.
         return Err(BarError::NotPcie);
     }
 
@@ -418,7 +417,7 @@ unsafe fn map_decoded_bar(
 }
 
 /// The key of a function's BARs in the table of held ranges.
-fn bar_owner(addr: crate::PcieAddr) -> u64 {
+pub(crate) fn bar_owner(addr: crate::PcieAddr) -> u64 {
     (u64::from(addr.segment) << 16)
         | (u64::from(addr.bus) << 8)
         | (u64::from(addr.device) << 3)
@@ -429,6 +428,7 @@ fn bar_owner(addr: crate::PcieAddr) -> u64 {
 pub(crate) fn forget_bars(addr: crate::BusAddr) {
     if let crate::BusAddr::Pcie(addr) = addr {
         iomem::forget_bars(bar_owner(addr));
+        narf_memory::ioport::forget_bars(bar_owner(addr));
     }
 }
 
@@ -439,7 +439,12 @@ fn reserve_error(phys: u64, len: u64, name: &str, error: ReserveError) -> BarErr
     match error {
         ReserveError::BadRange => BarError::Unimplemented,
         ReserveError::Busy(holder) => {
-            crate::driver_match::claim_refused(name, phys, len, holder);
+            let last = phys.saturating_add(len - 1);
+            crate::driver_match::claim_refused(
+                name,
+                format_args!("[mem {phys:#010x}-{last:#010x}]"),
+                holder,
+            );
             BarError::Busy(holder)
         }
         ReserveError::NoMemory => BarError::MappingFailed,

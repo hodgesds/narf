@@ -118,6 +118,7 @@ pub mod pcie_dpc;
 pub mod pcie_port;
 pub mod pcie_recovery;
 pub mod pm_qos;
+pub mod ports;
 /// Matching devices with drivers that turn up in any order.
 pub mod probe_slot;
 pub mod registry;
@@ -178,6 +179,7 @@ pub use hotplug::{dispatch_event, register_listener, HotplugError, HotplugEvent,
 pub use msix::{enable_msix, MsixError, MsixTable, MsixVector};
 pub use pci_cfg::{find_by_name as find_pci_device, pci_name};
 pub use pci_driver_core::PciOpError;
+pub use ports::{claim_ports, claim_ports_muxed, hold_io_bar, map_io_bar, PortClaim, PortRegion};
 pub use registry::{
     append_devices, append_devices_parked, boot_dtb, bootstrap_registry_authority, claim_device,
     claim_device_cap, devices, init, snapshot, BusDeviceCap, BusDeviceHandle, BusRegistryCap,

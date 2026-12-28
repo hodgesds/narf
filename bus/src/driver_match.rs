@@ -926,12 +926,12 @@ fn probe_refused(name: &str, device: &BusDevice) {
     f(w.as_str());
 }
 
-/// Print that `name` did not get `phys..phys + len`, and who holds it
+/// Print that `name` did not get `window`, and who holds it
 /// (`__devm_ioremap_resource`'s "can't request region for resource").
+/// `window` is what `%pR` prints: `[mem 0x...-0x...]` or `[io 0x...-0x...]`.
 pub(crate) fn claim_refused(
     name: &str,
-    phys: u64,
-    len: u64,
+    window: core::fmt::Arguments<'_>,
     holder: narf_memory::iomem::HolderName,
 ) {
     let h = PROBE_LOG_HOOK.load(core::sync::atomic::Ordering::Acquire);
@@ -944,11 +944,7 @@ pub(crate) fn claim_refused(
     let mut buf = [0u8; 256];
     let mut w = TruncatingWriter::new(&mut buf);
     use core::fmt::Write;
-    let _ = write!(
-        &mut w,
-        "{name}: can't claim [mem {phys:#010x}-{:#010x}]: held by {holder}",
-        phys.saturating_add(len - 1),
-    );
+    let _ = write!(&mut w, "{name}: can't claim {window}: held by {holder}");
     f(w.as_str());
 }
 

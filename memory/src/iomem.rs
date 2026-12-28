@@ -17,14 +17,18 @@
 //! - [`note_fixed`] is for the windows the kernel itself runs on (interrupt
 //!   controllers, configuration space), which are never given back.
 //!
+//! [`crate::ioport`] is the same for I/O ports, in a table of its own.
+//!
 //! The table is storage of the TCB: rows are plain data, in the arena of
 //! [`narf_lib::tcb_arena`], so any protection domain can ask and no driver
 //! owns a row. It grows with the lock released.
 
 use core::fmt;
+use core::task::Poll;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::{tcb_arena_installed, TcbVec};
+use narf_lib::waker_list::WakerList;
 
 /// Longest holder name a row keeps.
 const NAME_LEN: usize = 48;
@@ -85,10 +89,20 @@ pub enum ReserveError {
 enum Kind {
     /// One [`Reservation`].
     Claim,
+    /// A [`Reservation`] that is given back soon, which another of its kind
+    /// waits for (`IORESOURCE_MUXED`).
+    Muxed,
     /// BAR `index` of the PCI function `owner`.
     Bar { owner: u64, index: u8 },
     /// A window of the kernel's own.
     Fixed,
+}
+
+impl Kind {
+    /// Whether a driver has the range for itself alone.
+    fn excludes(self) -> bool {
+        matches!(self, Self::Claim | Self::Muxed)
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -102,13 +116,13 @@ struct Row {
 }
 
 #[derive(Debug)]
-struct Table {
+pub(crate) struct Table {
     rows: TcbVec<Row>,
     next: u64,
 }
 
 impl Table {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             rows: TcbVec::new(),
             next: 0,
@@ -119,13 +133,23 @@ impl Table {
     /// claim excludes, and is excluded by, everything else. Two BARs do not:
     /// bus code hands out their addresses, and a function may have left an old
     /// one behind. Nor do a BAR and a window of the kernel: the configuration
-    /// space below a VMD bridge lies in the BAR of the bridge.
+    /// space below a VMD bridge lies in the BAR of the bridge. Two muxed
+    /// claims exclude each other too, but only for as long as one of them is
+    /// held, so that is no refusal ([`Self::muxed`]).
     fn conflict(&self, start: u64, end: u64, kind: Kind) -> Option<HolderName> {
         self.rows
             .iter()
-            .filter(|row| kind == Kind::Claim || row.kind == Kind::Claim)
+            .filter(|row| kind.excludes() || row.kind.excludes())
+            .filter(|row| (kind, row.kind) != (Kind::Muxed, Kind::Muxed))
             .find(|row| start < row.end && row.start < end)
             .map(|row| row.name)
+    }
+
+    /// Whether a muxed claim holds part of `start..end` now.
+    fn muxed(&self, start: u64, end: u64) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.kind == Kind::Muxed && start < row.end && row.start < end)
     }
 
     fn insert(&mut self, start: u64, end: u64, kind: Kind, name: HolderName) -> u64 {
@@ -141,7 +165,7 @@ impl Table {
     }
 }
 
-type Lock = IrqSafeSpinLock<Table>;
+pub(crate) type Lock = IrqSafeSpinLock<Table>;
 
 static TABLE: Lock = IrqSafeSpinLock::new(Table::new());
 
@@ -200,6 +224,8 @@ fn range(phys: u64, len: u64) -> Result<(u64, u64), ReserveError> {
 pub struct Reservation {
     table: &'static Lock,
     id: u64,
+    /// Of a muxed claim: who waits for it.
+    waiting: Option<&'static WakerList>,
 }
 
 impl Reservation {
@@ -213,6 +239,9 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.table.lock().rows.retain(|row| row.id != self.id);
+        if let Some(waiting) = self.waiting {
+            waiting.wake_all();
+        }
     }
 }
 
@@ -221,7 +250,7 @@ pub fn reserve(phys: u64, len: u64, holder: &str) -> Result<Reservation, Reserve
     reserve_in(&TABLE, phys, len, holder)
 }
 
-fn reserve_in(
+pub(crate) fn reserve_in(
     table: &'static Lock,
     phys: u64,
     len: u64,
@@ -233,7 +262,51 @@ fn reserve_in(
         Some(other) => Err(ReserveError::Busy(other)),
         None => Ok(t.insert(start, end, Kind::Claim, name)),
     })??;
-    Ok(Reservation { table, id })
+    Ok(Reservation {
+        table,
+        id,
+        waiting: None,
+    })
+}
+
+/// Reserve the range for a moment, and wait while another muxed claim has
+/// part of it. Any other holder is a refusal. `waiting` belongs to `table`.
+pub(crate) async fn reserve_muxed_in(
+    table: &'static Lock,
+    waiting: &'static WakerList,
+    start: u64,
+    len: u64,
+    holder: &str,
+) -> Result<Reservation, ReserveError> {
+    let (start, end) = range(start, len)?;
+    let name = HolderName::new(holder);
+    // `None`: a muxed claim is in the way.
+    let attempt = || -> Result<Option<u64>, ReserveError> {
+        with_room(table, |t| match t.conflict(start, end, Kind::Muxed) {
+            Some(other) => Err(ReserveError::Busy(other)),
+            None if t.muxed(start, end) => Ok(None),
+            None => Ok(Some(t.insert(start, end, Kind::Muxed, name))),
+        })?
+    };
+    let id = core::future::poll_fn(|cx| {
+        let mut taken = attempt();
+        if matches!(taken, Ok(None)) {
+            waiting.add(cx.waker());
+            // The holder may have left before this task was on the list.
+            taken = attempt();
+        }
+        match taken {
+            Ok(None) => Poll::Pending,
+            Ok(Some(id)) => Poll::Ready(Ok(id)),
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    })
+    .await?;
+    Ok(Reservation {
+        table,
+        id,
+        waiting: Some(waiting),
+    })
 }
 
 /// Record that the PCI function `owner` maps its BAR `index` at
@@ -250,7 +323,7 @@ pub fn note_bar(
     note_bar_in(&TABLE, owner, index, phys, len, function)
 }
 
-fn note_bar_in(
+pub(crate) fn note_bar_in(
     table: &'static Lock,
     owner: u64,
     index: u8,
@@ -280,7 +353,7 @@ pub fn forget_bars(owner: u64) {
     forget_bars_in(&TABLE, owner);
 }
 
-fn forget_bars_in(table: &'static Lock, owner: u64) {
+pub(crate) fn forget_bars_in(table: &'static Lock, owner: u64) {
     table
         .lock()
         .rows
@@ -294,7 +367,7 @@ pub fn note_fixed(phys: u64, len: u64, name: &str) {
     note_fixed_in(&TABLE, phys, len, name);
 }
 
-fn note_fixed_in(table: &'static Lock, phys: u64, len: u64, name: &str) {
+pub(crate) fn note_fixed_in(table: &'static Lock, phys: u64, len: u64, name: &str) {
     let Ok((start, end)) = range(phys, len) else {
         return;
     };
@@ -314,7 +387,7 @@ fn note_fixed_in(table: &'static Lock, phys: u64, len: u64, name: &str) {
     });
 }
 
-/// One line of `/proc/iomem`.
+/// One line of `/proc/iomem` or `/proc/ioports`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Region {
     pub start: u64,
@@ -328,7 +401,7 @@ pub fn snapshot() -> alloc::vec::Vec<Region> {
     snapshot_of(&TABLE)
 }
 
-fn snapshot_of(table: &Lock) -> alloc::vec::Vec<Region> {
+pub(crate) fn snapshot_of(table: &Lock) -> alloc::vec::Vec<Region> {
     let mut regions = alloc::vec::Vec::new();
     loop {
         let rows = table.lock().rows.len();
