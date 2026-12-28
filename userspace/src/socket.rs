@@ -62,6 +62,7 @@ mod netlink_nsid;
 mod netlink_port;
 mod netlink_queue;
 mod optmem;
+mod original_dst;
 mod pmtu;
 #[cfg(feature = "kernel-test")]
 mod queue_limit_tests;
@@ -93,6 +94,7 @@ pub use can::{
     SOL_CAN_J1939, SOL_CAN_RAW,
 };
 pub use inet_dgram::{MSG_ERRQUEUE, SOCKADDR_IN_BODY_LEN};
+pub use original_dst::SO_ORIGINAL_DST;
 pub use packet::{AF_PACKET, SOCK_PACKET, SOL_PACKET};
 pub use pfkey::{AF_KEY, PF_KEY_V2};
 pub use proc_sockets::{

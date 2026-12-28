@@ -103,6 +103,20 @@ pub(crate) fn sys_socket_getsockopt(ctx: &mut dyn TrapContext) {
         ));
         return;
     }
+    // `getorigdst` copies the whole address and does not touch the length.
+    if name == crate::socket::SO_ORIGINAL_DST {
+        if let Some(found) = sock.original_dst(level, in_len) {
+            ctx.set_return(match found {
+                // SAFETY: copy_to_user range-validates the user address and brackets SMAP.
+                Ok(addr) => match unsafe { copy_to_user(val_ptr, &addr) } {
+                    Ok(_) => SyscallReturn::ok(0),
+                    Err(_) => errno_ret(EFAULT),
+                },
+                Err(e) => SyscallReturn::ok((-i64::from(e.errno())) as u64),
+            });
+            return;
+        }
+    }
     // Every option handler copies at most `min(len, sizeof(value))` bytes, so
     // the kernel staging buffer never needs to exceed the largest value NARF
     // produces (SO_PEERGROUPS: NGROUPS_MAX gids). SO_PEERCRED is staged at

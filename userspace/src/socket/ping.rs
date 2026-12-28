@@ -43,7 +43,7 @@ pub(super) struct PingState {
 }
 
 /// `__ipv6_addr_needs_scope_id`.
-fn needs_scope(ip: &[u8; 16]) -> bool {
+pub(super) fn needs_scope(ip: &[u8; 16]) -> bool {
     inet6_is_link_local(ip) || (ip[0] == 0xff && matches!(ip[1] & 0xf, 1 | 2))
 }
 

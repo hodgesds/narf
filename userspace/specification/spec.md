@@ -4922,6 +4922,16 @@ netfilter hooks let the handshake through as it would pass `lo`
 (`loopback_handshake_passes`). Otherwise the socket is connecting, as if nobody
 answered: `EINPROGRESS` where it does not block, and `ETIMEDOUT` in the end.
 
+`SO_ORIGINAL_DST` (80) of `SOL_IP` says where the first segment of a connection went,
+as connection tracking has it, whatever its destination became
+(`socket/original_dst.rs`, `getorigdst`), and of `SOL_IPV6` for an IPv6 connection
+(`ipv6_getorigdst`). An AF_INET6 socket with an IPv4 connection asks `SOL_IP` and gets
+a `sockaddr_in`. Neither UDP nor any other protocol but TCP and SCTP has the option
+(`ENOPROTOOPT`); `EINVAL` when `optlen` does not hold the whole address, which is left
+as it was; `ENOENT` when the connection is not tracked. Both ends of a connection
+within the host have the address of the end that accepted, while its namespace tracks
+connections of that family.
+
 AF_INET and AF_NETLINK sockets retain the creator's network-namespace object,
 not only its numeric id. Accepted sockets inherit that same object.
 Task exit removes the task-table reference, while namespace fds and sockets

@@ -2472,6 +2472,9 @@ filters begins it and the others are dropped. One that was translated in another
 way than the first has an entry of its own by its reply alone, for a second or
 until the answer (`nf_ct_resolve_clash`).
 `/proc/net/nf_conntrack` lists the flows as `ct_seq_show` does.
+`original_dst::original_dst` and `original_dst6` find the flow that a socket is an
+end of by its two names, and give the destination of its first packet, for
+`SO_ORIGINAL_DST`.
 
 Every packet context and `NETLINK_NETFILTER` query carries an immutable
 network-namespace id (zero is the initial namespace). Rulesets, conntrack
