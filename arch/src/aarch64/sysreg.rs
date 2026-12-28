@@ -543,12 +543,10 @@ pub unsafe fn tlbi_all_inner_shareable() {
         asm!(
             "dsb ishst",
             "tlbi vmalle1is",
-            "dsb ish",
-            "isb",
             options(nostack, preserves_flags),
         );
+        super::cpu_errata::tlbi_sync_inner_shareable();
     }
-    compiler_fence(Ordering::SeqCst);
 }
 
 /// Invalidate every TLB entry tagged with `asid` across all CPUs in
@@ -565,13 +563,11 @@ pub unsafe fn tlbi_asid_inner_shareable(asid: u16) {
         asm!(
             "dsb ishst",
             "tlbi aside1is, {v}",
-            "dsb ish",
-            "isb",
             v = in(reg) operand,
             options(nostack, preserves_flags),
         );
+        super::cpu_errata::tlbi_sync_inner_shareable();
     }
-    compiler_fence(Ordering::SeqCst);
 }
 
 /// Invalidate the TLB entry for `va` tagged with `asid` across the
@@ -589,13 +585,11 @@ pub unsafe fn tlbi_va_asid_inner_shareable(asid: u16, va: u64) {
         asm!(
             "dsb ishst",
             "tlbi vae1is, {v}",
-            "dsb ish",
-            "isb",
             v = in(reg) operand,
             options(nostack, preserves_flags),
         );
+        super::cpu_errata::tlbi_sync_inner_shareable();
     }
-    compiler_fence(Ordering::SeqCst);
 }
 
 /// Number of ASID bits the CPU implements (8 or 16). Read from

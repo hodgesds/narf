@@ -53,15 +53,7 @@ pub unsafe fn drop_boot_identity_map() {
     // Full inner-shareable flush: the block descriptors this drops could be
     // cached on any CPU, and there is no single VA to invalidate.
     // SAFETY: TLB maintenance is always legal at EL1.
-    unsafe {
-        core::arch::asm!(
-            "dsb ishst",
-            "tlbi vmalle1is",
-            "dsb ish",
-            "isb",
-            options(nostack, preserves_flags)
-        );
-    }
+    unsafe { narf_arch::aarch64::sysreg::tlbi_all_inner_shareable() };
 }
 
 /// # Safety

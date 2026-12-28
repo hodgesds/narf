@@ -200,7 +200,11 @@ pub unsafe fn tlbi_asid_inner_shareable(asid: u16);
 pub unsafe fn tlbi_va_asid_inner_shareable(asid: u16, va: u64);
 ```
 
-Each wraps `DSB ISH; ISB` for ordering.
+Each ends with `arch::aarch64::cpu_errata::tlbi_sync_inner_shareable`, as every
+broadcast `TLBI` does: `DSB ISH; ISB`, and between them `TLBI VALE1IS, XZR; DSB ISH`
+once a CPU is up on which a `DSB` alone does not wait for the accesses that still
+use the old translation (`ARM64_WORKAROUND_REPEAT_TLBI_SYNC` of Linux v7.4, by
+`MIDR_EL1`: `needs_repeated_tlbi`).
 
 Address-space page-table mutation uses `VAAE1IS` (or last-level
 `VAALE1IS`) because the modified root may not be active on the issuing CPU, and

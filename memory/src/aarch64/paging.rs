@@ -397,13 +397,11 @@ pub unsafe fn tlb_invalidate_va_all_asids_inner_shareable(virt: VirtAddr) {
         asm!(
             "dsb ishst",
             "tlbi vaae1is, {a}",
-            "dsb ish",
-            "isb",
             a = in(reg) tlbi_va_operand(virt),
             options(nostack, preserves_flags),
         );
+        narf_arch::aarch64::cpu_errata::tlbi_sync_inner_shareable();
     }
-    compiler_fence(Ordering::SeqCst);
 }
 
 /// The operand of an all-ASID `TLBI VA*` for `virt`: VA[55:12] in bits [43:0].
@@ -497,9 +495,8 @@ unsafe fn tlb_invalidate_4kb_range_all_asids_inner_shareable(base: VirtAddr, pag
             );
         }
     }
-    // SAFETY: as above — unconditional EL1 barrier pair.
-    unsafe { asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
-    compiler_fence(Ordering::SeqCst);
+    // SAFETY: as above, at EL1.
+    unsafe { narf_arch::aarch64::cpu_errata::tlbi_sync_inner_shareable() };
 }
 
 // ── Errors ──────────────────────────────────────────────────────────
