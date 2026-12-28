@@ -197,6 +197,17 @@ Existing PF-only paths (VFTA, RETA, WoL) are unaffected with 0 VFs:
 `vt_allocate` is opt-in, and `vlan_filter_add` / `vlan_filter_remove`
 take the PF-only path until it runs.
 
+### 4.7a Sleep and reset
+
+`suspend` and `recover` first take the VFs down (Linux `igb_reset`): no VF is
+clear to send, each VF's driver gets `PF_CONTROL_MSG`, VFRE and VFTE go to 0.
+After the reset `resume` and `recover` program VT_CTL, the switch registers,
+MRQC and VLVF again, bring each VF's port VLAN, VMVIR and VMOLR back
+(`VtState::vf_reset`), set CTRL_EXT.PFRSTD and tell the drivers again. A VF's
+driver answers with RESET, which programs its address and switches it on. Rate
+limits come back when the link is up. The PCI layer restores the SR-IOV
+capability (`pci_state`).
+
 ### 4.8 EEE control/status (issue #794)
 
 EEE advertisement + ethtool get/set for the copper parts, in

@@ -217,6 +217,8 @@ pub(crate) const REG_LINKS: u64 = 0x042A4;
 
 // CTRL_EXT bits.
 pub(crate) const CTRL_EXT_DRV_LOAD: u32 = 1 << 28;
+/// The PF's reset is done, for its VFs (`IXGBE_CTRL_EXT_PFRSTD`).
+const CTRL_EXT_PFRSTD: u32 = 0x0000_4000;
 pub(crate) const CTRL_EXT_NS_DIS: u32 = 1 << 16;
 
 // FCTRL bits.
@@ -3212,10 +3214,12 @@ impl Ixgbe {
             ) {
                 return Err(IxgbeError::UnsupportedDevice);
             }
+            self.vfs_down();
             let mut bank = queues::MmioBank::new(&self.mmio);
             pm::suspend_plan(&mut bank, Some(cfg));
             *self.wol_armed.lock() = Some(cfg);
         } else {
+            self.vfs_down();
             let mut bank = queues::MmioBank::new(&self.mmio);
             pm::suspend_plan(&mut bank, None);
         }
@@ -3390,6 +3394,7 @@ impl Ixgbe {
         let vlan = self.vlan_filter.lock().clone();
         let dcb = self.dcb_cfg.lock().clone();
         let eee_enabled = self.eee_state.lock().as_ref().map(|s| s.enabled());
+        self.vfs_down();
         // 1. Mask interrupts, stop the receiver at the master
         // enable, and disable every TX/RX queue.
         {
@@ -3630,6 +3635,8 @@ impl Ixgbe {
         // SAFETY: identity-mapped MMIO.
         let links = unsafe { self.mmio.read32(REG_LINKS) };
         self.note_links(links);
+        // 11. The VFs, whose drivers reset themselves now.
+        self.vfs_up();
         crate::publish::publish_link(self.ifname(), ixgbe_link_sample(links));
         Ok(())
     }
@@ -3687,6 +3694,36 @@ impl Ixgbe {
         state.need_link_update = false;
         let msix = self.link_vector.load(Ordering::Acquire) != 0;
         link::arm_other_causes(&mut queues::MmioBank::new(&self.mmio), &info, &state, msix);
+    }
+
+    /// The VFs stop before a reset or a sleep. Nothing without SR-IOV.
+    fn vfs_down(&self) {
+        let num_vfs = usize::from(self.sriov_num_vfs());
+        if num_vfs != 0 {
+            let mut bank = queues::MmioBank::new(&self.mmio);
+            vmdq::vfs_down(&mut bank, &mut self.vf_table.lock(), num_vfs);
+        }
+    }
+
+    /// The VFs come back after a reset (Linux `ixgbe_up_complete`). Nothing
+    /// without SR-IOV.
+    fn vfs_up(&self) {
+        let num_vfs = usize::from(self.sriov_num_vfs());
+        if num_vfs != 0 {
+            let mut bank = queues::MmioBank::new(&self.mmio);
+            bank.set_bits(REG_CTRL_EXT, CTRL_EXT_PFRSTD);
+            vmdq::vfs_up(&mut bank, &self.vf_table.lock(), num_vfs);
+        }
+    }
+
+    /// The VFs' drivers look at the link after it changed (Linux
+    /// `ixgbe_watchdog_link_is_up` and `ixgbe_watchdog_link_is_down`).
+    fn vfs_link_changed(&self) {
+        let num_vfs = usize::from(self.sriov_num_vfs());
+        if num_vfs != 0 {
+            let mut bank = queues::MmioBank::new(&self.mmio);
+            vmdq::ping_vfs(&mut bank, &self.vf_table.lock(), num_vfs);
+        }
     }
 
     /// Record a reset path's LINKS read as the current link, for
@@ -4865,6 +4902,7 @@ async fn ixgbe_link_task(device: Arc<Ixgbe>) {
                 device.ifname(),
                 link_sample(state.link_up, state.link_speed),
             );
+            device.vfs_link_changed();
         }
         if irq.reset_requested {
             narf_console::klog!("ixgbe {}: {}", device.ifname(), link::ECC_RESET_MSG);
@@ -4972,6 +5010,7 @@ async fn ixgbe_rx_pump(device: Arc<Ixgbe>, q: usize, observe_link: bool) {
             if sample != last_sample {
                 last_sample = sample;
                 crate::publish::publish_link(device.ifname(), sample);
+                device.vfs_link_changed();
             }
         }
         match device.rx_recv_frame_xfrm_on_queue(q) {

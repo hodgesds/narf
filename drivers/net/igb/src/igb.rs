@@ -112,6 +112,9 @@ pub const IGB_I350_COPPER: u16 = 0x1521;
 
 const REG_CTRL: u64 = 0x0000;
 const REG_STATUS: u64 = 0x0008;
+const REG_CTRL_EXT: u64 = 0x0018;
+/// CTRL_EXT: the PF's reset is done (`E1000_CTRL_EXT_PFRSTD`).
+const CTRL_EXT_PFRSTD: u32 = 0x0000_4000;
 /// MDIC — MDI Control register (PHY register access via MDIO).
 const REG_MDIC: u64 = 0x0020;
 /// ICR — Interrupt Cause Read. Reading clears all pending cause bits.
@@ -2887,13 +2890,47 @@ impl Igb {
             // allocation is about to replace.
             state.pre_mrqc = self.mmio.read32(REG_MRQC);
             state.pre_rxcsum = self.mmio.read32(REG_RXCSUM);
+            state.pre_vt_ctl = self.mmio.read32(vmdq::REG_VT_CTL);
+            match vmdq::switch_family_for_device(self.device_id) {
+                Some(vmdq::SwitchFamily::Dtxswc82576) => {
+                    state.pre_dtxctl = self.mmio.read32(vmdq::REG_DTXCTL);
+                    state.pre_rplolr = self.mmio.read32(vmdq::REG_RPLOLR);
+                    state.pre_dtxswc = self.mmio.read32(vmdq::REG_DTXSWC);
+                }
+                Some(vmdq::SwitchFamily::TxswcI350) => {
+                    state.pre_txswc = self.mmio.read32(vmdq::REG_TXSWC);
+                }
+                _ => {}
+            }
+        }
+        self.program_vt_switch(num_vfs);
+        // SAFETY: mapped MMIO, as above.
+        unsafe {
+            // Mailbox interrupts (Linux `igb_irq_enable`, MSI-X
+            // branch, `vfs_allocated_count != 0`): unmask every VF
+            // in MBVFIMR and add VMMB to the legacy cause mask so
+            // the ISR sees VF mail and flags it for the pump.
+            self.mmio.write32(vmdq::REG_MBVFIMR, vmdq::MBVFIMR_ALL_VFS);
+            let ims = self.mmio.read32(REG_IMS);
+            self.mmio.write32(REG_IMS, ims | IMS_VMMB);
+        }
+        *vt_guard = Some(state);
+        Ok(())
+    }
+
+    /// The pool and switch registers for `num_vfs` VFs (Linux
+    /// `igb_setup_mrqc` and `igb_vmm_control`).
+    fn program_vt_switch(&self, num_vfs: usize) {
+        let family = vmdq::switch_family_for_device(self.device_id);
+        // SAFETY: mapped MMIO throughout; every address is a
+        // documented igb register for this device family.
+        unsafe {
             // VT_CTL: PF default pool + replication (replication only
             // for families whose switch programming exists — see
             // `igb_vmm_control`'s early return for I210/I211).
             let vt_ctl = self.mmio.read32(vmdq::REG_VT_CTL);
-            state.pre_vt_ctl = vt_ctl;
             let vt_ctl = vmdq::vt_ctl_default_pool_word(vt_ctl, vmdq::pf_pool(num_vfs));
-            let vt_ctl = match vmdq::switch_family_for_device(self.device_id) {
+            let vt_ctl = match family {
                 Some(vmdq::SwitchFamily::Dtxswc82576) | Some(vmdq::SwitchFamily::TxswcI350) => {
                     vmdq::vt_ctl_replication_word(vt_ctl, true)
                 }
@@ -2901,25 +2938,21 @@ impl Igb {
             };
             self.mmio.write32(vmdq::REG_VT_CTL, vt_ctl);
             // Per-family switch programming.
-            match vmdq::switch_family_for_device(self.device_id) {
+            match family {
                 Some(vmdq::SwitchFamily::Dtxswc82576) => {
                     let dtxctl = self.mmio.read32(vmdq::REG_DTXCTL);
-                    state.pre_dtxctl = dtxctl;
                     self.mmio
                         .write32(vmdq::REG_DTXCTL, dtxctl | vmdq::DTXCTL_VLAN_ADDED);
                     let rplolr = self.mmio.read32(vmdq::REG_RPLOLR);
-                    state.pre_rplolr = rplolr;
                     self.mmio
                         .write32(vmdq::REG_RPLOLR, rplolr | vmdq::RPLOLR_STRVLAN);
                     let dtxswc = self.mmio.read32(vmdq::REG_DTXSWC);
-                    state.pre_dtxswc = dtxswc;
                     let dtxswc = vmdq::switch_loopback_word(dtxswc, true);
                     let dtxswc = vmdq::switch_antispoof_word(dtxswc, vmdq::pf_pool(num_vfs));
                     self.mmio.write32(vmdq::REG_DTXSWC, dtxswc);
                 }
                 Some(vmdq::SwitchFamily::TxswcI350) => {
                     let txswc = self.mmio.read32(vmdq::REG_TXSWC);
-                    state.pre_txswc = txswc;
                     let txswc = vmdq::switch_loopback_word(txswc, true);
                     let txswc = vmdq::switch_antispoof_word(txswc, vmdq::pf_pool(num_vfs));
                     self.mmio.write32(vmdq::REG_TXSWC, txswc);
@@ -2931,18 +2964,99 @@ impl Igb {
             // register; RXCSUM keeps its current bits.
             self.mmio
                 .write32(REG_MRQC, mrqc_word(false, false, true, 1));
-            let rxcsum = state.pre_rxcsum;
+            let rxcsum = self.mmio.read32(REG_RXCSUM);
             self.mmio.write32(REG_RXCSUM, rxcsum_rss_word(rxcsum));
-            // Mailbox interrupts (Linux `igb_irq_enable`, MSI-X
-            // branch, `vfs_allocated_count != 0`): unmask every VF
-            // in MBVFIMR and add VMMB to the legacy cause mask so
-            // the ISR sees VF mail and flags it for the pump.
-            self.mmio.write32(vmdq::REG_MBVFIMR, vmdq::MBVFIMR_ALL_VFS);
-            let ims = self.mmio.read32(REG_IMS);
-            self.mmio.write32(REG_IMS, ims | IMS_VMMB);
         }
-        *vt_guard = Some(state);
-        Ok(())
+    }
+
+    /// Before a reset or a sleep (Linux `igb_reset`): no VF is clear to send
+    /// any more, each VF's driver hears so, and the VFs' receive and transmit
+    /// go off. Nothing without VFs.
+    fn vt_down(&self) {
+        let num_vfs = {
+            let mut guard = self.vt.lock();
+            let Some(vt) = guard.as_mut() else {
+                return;
+            };
+            for vf in 0..vt.num_vfs {
+                vt.revoke_cts(vf);
+            }
+            vt.vfre = 0;
+            vt.vfte = 0;
+            vt.num_vfs
+        };
+        self.vt_ping(num_vfs);
+        // SAFETY: mapped MMIO.
+        unsafe {
+            self.mmio.write32(vmdq::REG_VFRE, 0);
+            self.mmio.write32(vmdq::REG_VFTE, 0);
+        }
+    }
+
+    /// The VFs after a reset, which took the pools, the switch and the VLAN
+    /// pool filters (Linux `igb_configure` and `igb_up`). Each VF keeps what
+    /// the administrator set for it. Its driver hears that it is not clear to
+    /// send and sends RESET, which programs its address and switches it on
+    /// ([`vmdq::VtState::vf_reset_msg`]). Nothing without VFs.
+    fn vt_up(&self) {
+        let num_vfs = {
+            let mut guard = self.vt.lock();
+            let Some(vt) = guard.as_mut() else {
+                return;
+            };
+            self.program_vt_switch(vt.num_vfs);
+            vt.dvmolr = [0; 8];
+            // SAFETY: mapped MMIO; every address is a documented igb
+            // register for this device family.
+            unsafe {
+                self.mmio.write32(vmdq::REG_VFRE, 0);
+                self.mmio.write32(vmdq::REG_VFTE, 0);
+                for (pool, word) in vt.vmolr.iter_mut().enumerate() {
+                    *word = self.mmio.read32(vmdq::vmolr_addr(pool));
+                }
+                for (index, entry) in vt.vlvf.entries.iter().enumerate() {
+                    self.mmio.write32(vmdq::vlvf_addr(index), *entry);
+                }
+            }
+            let mut filter = self.vlan_filter.lock();
+            for vf in 0..vt.num_vfs {
+                // Fails only for a VF that is not there or a full VLAN table;
+                // the VF's own RESET then answers with the same error.
+                if let Ok(program) = vt.vf_reset(vf, vmdq::pf_filter_contains(&filter)) {
+                    self.apply_vt_program(&program, &mut filter);
+                }
+            }
+            let _ = self.vt_flush_mta_and_restore_vf_multicasts(vt, &mut filter);
+            vt.num_vfs
+        };
+        self.vt_link_changed();
+        // SAFETY: mapped MMIO. Tells the VFs that the PF's reset is over.
+        unsafe {
+            let ctrl_ext = self.mmio.read32(REG_CTRL_EXT);
+            self.mmio.write32(REG_CTRL_EXT, ctrl_ext | CTRL_EXT_PFRSTD);
+        }
+        self.vt_ping(num_vfs);
+    }
+
+    /// Tell each VF's driver to look at the PF (Linux `igb_ping_all_vfs`).
+    fn vt_ping(&self, num_vfs: usize) {
+        for vf in 0..num_vfs {
+            let cts = self.vt.lock().as_ref().is_some_and(|vt| vt.vfs[vf].cts);
+            let ping = if cts {
+                vmdq::PF_CONTROL_MSG | vmdq::VT_MSGTYPE_CTS
+            } else {
+                vmdq::PF_CONTROL_MSG
+            };
+            // A VF that holds its mailbox misses the ping, as in Linux.
+            let _ = self.mailbox_write_reply(vf, &[ping]);
+        }
+    }
+
+    /// The VFs' rate limits once the link is up (Linux `igb_watchdog_task`).
+    fn vt_link_changed(&self) {
+        if self.link_up() && self.vt.lock().is_some() {
+            let _ = self.vt_check_vf_rate_limit();
+        }
     }
 
     /// Free the VT allocation (device-side half of SR-IOV disable,
@@ -3249,9 +3363,7 @@ impl Igb {
 
     /// Re-apply every VF's stored TX rate limit after a link-speed
     /// change (Linux `igb_check_vf_rate_limit`, the watchdog half
-    /// of rate limiting). No-op when no rate was ever set. NARF
-    /// has no link watchdog yet; call this from the link-change
-    /// path when one lands.
+    /// of rate limiting). No-op when no rate was ever set.
     pub fn vt_check_vf_rate_limit(&self) -> Result<(), IgbError> {
         let status = self.read_status();
         let link_speed_mbps = match status & STATUS_SPEED_MASK {
@@ -3573,6 +3685,7 @@ impl Igb {
         // bank (issue #793); the live path runs it via `MmioBank`.
         // Suspend keeps the programmed BSIZE (issue #802) so resume
         // restores the jumbo program, not the 1500 default.
+        self.vt_down();
         let program = wol_suspend_program(*self.wol_filters.lock(), self.link_up(), runtime);
         pm::suspend_plan(
             &pm::MmioBank::new(&self.mmio),
@@ -3643,6 +3756,7 @@ impl Igb {
             },
         )
         .map_err(|_| IgbError::QueueEnableTimeout)?;
+        self.vt_up();
         self.suspended.store(false, Ordering::Release);
         crate::publish::publish_link(self.ifname(), igb_link_sample(self));
         Ok(())
@@ -3771,9 +3885,8 @@ impl Igb {
     /// will never complete. A reset that never self-clears reports
     /// `ResetTimeout`; a queue whose ENABLE never reflects reports
     /// `QueueEnableTimeout`; a concurrent recovery reports `Other`
-    /// without touching the device. VT state is left untouched,
-    /// matching `resume()`: a VF reset event arriving mid-recovery
-    /// is handled by the mailbox pump once the queues are back.
+    /// without touching the device. The VFs go down before the reset
+    /// and come back through their own RESET, as on `resume()`.
     pub fn recover(&self) -> Result<(), IgbError> {
         if self.detached.load(Ordering::Acquire) || self.suspended.load(Ordering::Acquire) {
             return Err(IgbError::Other("igb device detached or suspended"));
@@ -3839,6 +3952,7 @@ impl Igb {
 
     fn recover_inner(&self) -> Result<(), IgbError> {
         let q0 = queue_regs(0);
+        self.vt_down();
         // 1. Stop the queue-0 DMA engines and the TX/RX units, and
         // mask interrupts (suspend order).
         // SAFETY: mapped MMIO.
@@ -4008,6 +4122,7 @@ impl Igb {
             *head = 0;
             self.rx_discarding.store(false, Ordering::Relaxed);
         }
+        self.vt_up();
         crate::publish::publish_link(self.ifname(), igb_link_sample(self));
         Ok(())
     }
@@ -5553,6 +5668,7 @@ async fn igb_rx_pump(
         // or on the 10 ms fallback, so this adds no polling loop.
         if device.lsc_pending.swap(false, Ordering::AcqRel) {
             crate::publish::publish_link(device.ifname(), igb_link_sample(&device));
+            device.vt_link_changed();
         }
         // Mailbox drain (issue #1253): the ISR flagged a VF
         // mailbox event; run the pump step in task context. The
@@ -6218,6 +6334,100 @@ mod tests {
             vf_bars: [None; 6],
         }
     }
+
+    /// A sleep takes the VT registers. The resume programs them again, keeps
+    /// a VF's port VLAN and address, and has each VF start with RESET.
+    fn smoke_igb_vfs_come_back_after_a_sleep() -> TestResult {
+        let Some((igb, _backing)) = fixture_igb_vt() else {
+            return TestResult::Fail("VT fixture allocation failed");
+        };
+        if igb.vt_allocate(2).is_err() {
+            return TestResult::Fail("vt_allocate failed on the fixture");
+        }
+        let mac = [0x02, 0, 0, 0, 0, 0x22];
+        {
+            let mut vt = igb.vt.lock();
+            let mut filter = igb.vlan_filter.lock();
+            let Some(vt) = vt.as_mut() else {
+                return TestResult::Fail("no VT state");
+            };
+            let set_mac = vt.set_vf_mac_admin(0, mac);
+            let set_vlan = vt.set_vf_vlan_admin(0, 100, 0, |_| false);
+            let (Ok(set_mac), Ok(set_vlan)) = (set_mac, set_vlan) else {
+                return TestResult::Fail("administrator's settings refused");
+            };
+            igb.apply_vt_program(&set_mac, &mut filter);
+            igb.apply_vt_program(&set_vlan, &mut filter);
+        }
+        let reset = |vf: usize| {
+            // SAFETY: fixture-owned MMIO backing.
+            unsafe {
+                igb.mmio.write32(vmdq::vmbmem_addr(vf, 0), vmdq::VF_RESET);
+                igb.mmio.write32(vmdq::REG_MBVFICR, 1 << vf);
+            }
+            igb.vt_mailbox_pump_step().msgs == 1 << vf
+        };
+        // SAFETY: fixture-owned MMIO backing.
+        let read = |at: u64| unsafe { igb.mmio.read32(at) };
+        if !reset(0) || read(vmdq::REG_VFRE) != 1 {
+            return TestResult::Fail("VF 0 did not start");
+        }
+        let kept = [
+            vmdq::REG_VT_CTL,
+            vmdq::REG_TXSWC,
+            REG_MRQC,
+            REG_RXCSUM,
+            vmdq::vmvir_addr(0),
+        ];
+        let before = kept.map(read);
+        if igb.suspend(false).is_err() {
+            return TestResult::Fail("suspend with VFs");
+        }
+        if read(vmdq::REG_VFRE) != 0
+            || read(vmdq::REG_VFTE) != 0
+            || read(vmdq::vmbmem_addr(0, 0)) != vmdq::PF_CONTROL_MSG
+        {
+            return TestResult::Fail("the VFs must hear of the sleep and stop");
+        }
+        // SAFETY: fixture-owned MMIO backing; D3 takes every register.
+        unsafe {
+            for at in (0..0x10000u64).step_by(4) {
+                igb.mmio.write32(at, 0);
+            }
+        }
+        if igb.resume().is_err() {
+            return TestResult::Fail("resume with VFs");
+        }
+        if kept.map(read) != before {
+            return TestResult::Fail("pools, switch or port VLAN not programmed again");
+        }
+        let vlan = (0..32).any(|i| {
+            let entry = read(vmdq::vlvf_addr(i));
+            entry & vmdq::VLVF_VLANID_MASK == 100
+                && entry & vmdq::VLVF_VLANID_ENABLE != 0
+                && entry & vmdq::VlvfTable::pool_bit(0) != 0
+        });
+        if !vlan {
+            return TestResult::Fail("the port VLAN lost its pool filter");
+        }
+        if read(super::REG_CTRL_EXT) & super::CTRL_EXT_PFRSTD == 0
+            || read(vmdq::vmbmem_addr(0, 0)) != vmdq::PF_CONTROL_MSG
+            || read(vmdq::REG_VFRE) != 0
+        {
+            return TestResult::Fail("the VFs must hear that the reset is over");
+        }
+        // The VF's driver answers with RESET and gets its address back.
+        if !reset(0)
+            || read(vmdq::REG_VFRE) != 1
+            || read(vmdq::REG_VFTE) != 1
+            || read(vmdq::vmbmem_addr(0, 0)) != vmdq::VF_RESET | vmdq::VT_MSGTYPE_ACK
+            || read(vmdq::vmbmem_addr(0, 2)) != 0x2200
+        {
+            return TestResult::Fail("VF 0 did not start again");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/igb", smoke_igb_vfs_come_back_after_a_sleep);
 
     fn smoke_igb_sriov_admin_enable_disable() -> TestResult {
         let Some((igb, _backing)) = fixture_igb_vt() else {

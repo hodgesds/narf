@@ -1032,6 +1032,13 @@ state, and the link task redoes the SFP+ / AUTOC / PHY setup.
 The link task and the RX pump's link sampling keep off the
 registers while the device sleeps.
 
+VFs stop before the sleep and before every reset (`vmdq::vfs_down`:
+no VF is clear to send, VFRE / VFTE go off, each driver gets
+`PF_CONTROL_MSG`). Afterwards CTRL_EXT.PFRSTD is set and each driver
+is told again (`vmdq::vfs_up`); it answers with RESET, which programs
+its pool and address from the VF table. A link change tells them too.
+The PCI layer restores the SR-IOV capability (`pci_state`).
+
 Deliberate differences from Linux, each documented so the
 maintainer can overrule:
 - NO re-probe path. Re-probe would need a platform PM

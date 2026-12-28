@@ -444,6 +444,9 @@ pub const MAX_VF_MC_HASHES: usize = 30;
 pub const REG_MTA_BASE: u64 = 0x05200;
 /// Reply mark: message acknowledged.
 pub const VT_MSGTYPE_ACK: u32 = 0x8000_0000;
+/// PF control message: the VF's driver looks at the PF's state
+/// (`IXGBE_PF_CONTROL_MSG`).
+pub const PF_CONTROL_MSG: u32 = 0x0100;
 /// Reply mark: message not acknowledged.
 pub const VT_MSGTYPE_NACK: u32 = 0x4000_0000;
 /// Reply mark: clear to send (Linux sets it on every non-RESET reply).
@@ -1207,6 +1210,40 @@ impl core::fmt::Debug for VfTable {
             .field("vfs_len", &self.vfs.len())
             .finish_non_exhaustive()
     }
+}
+
+/// Tell the drivers of the first `num_vfs` VFs to look at the PF (Linux
+/// `ixgbe_ping_all_vfs`). A VF that holds its mailbox misses it, as in Linux.
+pub fn ping_vfs(bank: &mut impl RegBank, table: &VfTable, num_vfs: usize) {
+    for (vf, state) in table.vfs.iter().enumerate().take(num_vfs) {
+        let ping = if state.clear_to_send {
+            PF_CONTROL_MSG | VT_MSGTYPE_CTS
+        } else {
+            PF_CONTROL_MSG
+        };
+        let _ = mailbox_write(bank, vf, &[ping]);
+    }
+}
+
+/// Before a reset or a sleep (Linux `ixgbe_down`): no VF is clear to send,
+/// its receive and transmit go off, and its driver hears of it.
+pub fn vfs_down(bank: &mut impl RegBank, table: &mut VfTable, num_vfs: usize) {
+    for (vf, state) in table.vfs.iter_mut().enumerate().take(num_vfs) {
+        state.clear_to_send = false;
+        let _ = set_vf_rx_tx(bank, vf, false);
+    }
+    ping_vfs(bank, table, num_vfs);
+}
+
+/// After a reset, with VT mode programmed again (Linux
+/// `ixgbe_configure_virtualization`): each VF's pool takes untagged frames
+/// unless the PF set a VLAN, and its driver hears that it is not clear to
+/// send. It answers with RESET, which programs the rest from the table.
+pub fn vfs_up(bank: &mut impl RegBank, table: &VfTable, num_vfs: usize) {
+    for (vf, state) in table.vfs.iter().enumerate().take(num_vfs) {
+        let _ = set_vmolr(bank, vf, state.pf_vlan == 0);
+    }
+    ping_vfs(bank, table, num_vfs);
 }
 
 // ── PF/VF message dispatcher ──────────────────────────────────────

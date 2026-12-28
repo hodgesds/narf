@@ -7246,6 +7246,83 @@ fn smoke_ixgbe_resume_from_d3() -> TestResult {
 }
 kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_resume_from_d3);
 
+/// The VFs stop for a sleep. The resume programs VT mode again and has each
+/// VF start with RESET, which gives it the address the PF set.
+fn smoke_ixgbe_vfs_come_back_after_a_sleep() -> TestResult {
+    use super::vmdq;
+    let fixture = TxTimeoutFixture::new();
+    let device = &fixture.device;
+    // SAFETY: fixture-owned fake MMIO.
+    let read = |at: u64| unsafe { device.mmio.read32(at) };
+    // SAFETY: fixture-owned fake MMIO.
+    let write = |at: u64, value: u32| unsafe { device.mmio.write32(at, value) };
+    let start_vf0 = || {
+        write(vmdq::pfmbmem(0), vmdq::VF_RESET);
+        write(vmdq::mbvficr(0), vmdq::MBVFICR_VFREQ_VF1);
+        device.vt_mailbox_pump_step().msgs == 1
+    };
+    if device
+        .sriov_enable_with(2, vmdq::VmdqConfig::standard(), || {
+            Ok(fake_sriov_enabled(2))
+        })
+        .is_err()
+    {
+        return TestResult::Fail("SR-IOV refused on the fixture");
+    }
+    {
+        let mut table = device.vf_table.lock();
+        table.vfs[0].mac = [0x02, 0, 0, 0, 0, 0x22];
+        table.vfs[0].mac_set = true;
+        table.vfs[0].pf_set_mac = true;
+    }
+    if !start_vf0() || read(vmdq::vfre(0)) & 1 == 0 {
+        return TestResult::Fail("VF 0 did not start");
+    }
+    if device.suspend(None).is_err() {
+        return TestResult::Fail("suspend with VFs");
+    }
+    if read(vmdq::vfre(0)) & 1 != 0
+        || read(vmdq::vfte(0)) & 1 != 0
+        || read(vmdq::pfmbmem(0)) != vmdq::PF_CONTROL_MSG
+    {
+        return TestResult::Fail("the VFs must hear of the sleep and stop");
+    }
+    for at in [
+        vmdq::REG_VT_CTL,
+        vmdq::REG_MTQC,
+        vmdq::vmolr(0),
+        vmdq::vmolr(1),
+        vmdq::pfmbmem(0),
+        super::REG_CTRL_EXT,
+    ] {
+        write(at, 0);
+    }
+    if device.resume().is_err() {
+        return TestResult::Fail("resume with VFs");
+    }
+    if read(vmdq::REG_VT_CTL) & vmdq::VT_CTL_VT_ENABLE == 0
+        || read(vmdq::vmolr(0)) & vmdq::VMOLR_AUPE == 0
+        || read(vmdq::vmolr(1)) & vmdq::VMOLR_AUPE == 0
+    {
+        return TestResult::Fail("VT mode or the VFs' pools not programmed again");
+    }
+    if read(super::REG_CTRL_EXT) & super::CTRL_EXT_PFRSTD == 0
+        || read(vmdq::pfmbmem(0)) != vmdq::PF_CONTROL_MSG
+        || device.vf_table.lock().vfs[0].clear_to_send
+    {
+        return TestResult::Fail("the VFs must hear that the reset is over");
+    }
+    if !start_vf0()
+        || read(vmdq::vfre(0)) & 1 == 0
+        || read(vmdq::pfmbmem(0)) != vmdq::VF_RESET | vmdq::VT_MSGTYPE_ACK
+        || read(vmdq::pfmbmem(0) + 8) != 0x2200
+    {
+        return TestResult::Fail("VF 0 did not start again with its address");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_vfs_come_back_after_a_sleep);
+
 /// What ethtool sets is what a system sleep arms, on a board that can wake.
 fn smoke_ixgbe_sleep_arms_what_ethtool_set() -> TestResult {
     use super::wol::{REG_WUC, REG_WUFC, SUBDEV_82599_SFP};
