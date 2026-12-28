@@ -819,6 +819,24 @@ has to be done after an emission is raised as a `deferred_wake::Work`.
 `SpinLock`, `IrqSafeSpinLock`, the ticket locks and `Mutex` report the waits of
 their slow paths as `lock:contention_begin` and `lock:contention_end`.
 
+### 3.20 Shared allocation over a scope (`shared_alloc`)
+
+`sync::with_shared_alloc` makes what a closure allocates shared memory. This
+module has the forms that a closure cannot take:
+
+- `SharedAllocScope::enter()` is a guard: allocations are shared until it is
+  dropped. It is not `Send`, so a future cannot hold it over an `.await`.
+- `SharedAllocFuture::new(future)` opens the window around every poll and
+  around the drop. `shared_future(future)` boxes one in shared memory: for a
+  request that one domain submits and another polls or drops.
+- `shared_clone(&value)` copies strings and lists that a registry takes over
+  from a caller. `shared_static_str(text)` is a name for the life of the kernel.
+
+They change where memory comes from, never which domains the CPU may access. A
+layer uses them where its objects belong to every domain, as the block layer
+and the device classes do. Key material below such a layer closes the window
+again with `narf_memory::OwnAllocScope`.
+
 ## 4. Invariants & safety properties
 
 - All `no_std`-clean. No hidden `alloc` dependency without a

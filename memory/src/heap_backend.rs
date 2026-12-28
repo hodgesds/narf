@@ -415,12 +415,25 @@ pub fn allocation_domain(ptr: *const u8) -> Option<narf_lib::id::DomainId> {
     crate::slab::domain::owner(ptr).map(|(domain, _class)| domain)
 }
 
+/// An address inside the allocation that holds `object`. A driver's operations
+/// are often a type of no size: behind an `Arc` its address is the end of the
+/// allocation, which may be the next page and somebody else's, so step back
+/// into the header.
+fn address_within<T: ?Sized>(object: &T) -> *const u8 {
+    let start = core::ptr::from_ref(object).cast::<u8>();
+    if core::mem::size_of_val(object) == 0 {
+        start.wrapping_sub(1)
+    } else {
+        start
+    }
+}
+
 /// Whether every admitted scope can reach the live allocation that
 /// `object` starts: it is shared memory, or not heap memory at all.
 #[must_use]
 pub fn is_shared<T: ?Sized>(object: &T) -> bool {
     use narf_lib::id::DomainId;
-    match allocation_domain(core::ptr::from_ref(object).cast::<u8>()) {
+    match allocation_domain(address_within(object)) {
         None => true,
         Some(domain) => domain == DomainId::FRAME || domain == DomainId::USERSPACE_K,
     }
@@ -435,12 +448,42 @@ pub fn is_shared<T: ?Sized>(object: &T) -> bool {
 #[track_caller]
 pub fn debug_assert_shared<T: ?Sized>(object: &T) {
     if cfg!(debug_assertions) && !is_shared(object) {
-        let owner = allocation_domain(core::ptr::from_ref(object).cast::<u8>());
+        let owner = allocation_domain(address_within(object));
         panic!(
             "{} published from domain {:?}'s own memory; build it with narf_lib::sync::shared_arc",
             core::any::type_name::<T>(),
             owner,
         );
+    }
+}
+
+/// While it lives, what this task allocates comes from its own domain's memory
+/// again, though a caller has a window of `narf_lib::sync::with_shared_alloc`
+/// open: for memory that must stay behind its domain's key, such as key
+/// material, on a path that a layer with shared objects calls into. Without an
+/// open window it changes nothing.
+#[derive(Debug)]
+#[must_use = "allocations are the domain's own only while the guard lives"]
+pub struct OwnAllocScope {
+    depth: u8,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl OwnAllocScope {
+    /// Close the open windows until the guard is dropped.
+    pub fn enter() -> Self {
+        let depth = narf_arch::shared_alloc_depth();
+        narf_arch::set_shared_alloc_depth(0);
+        Self {
+            depth,
+            _not_send: core::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for OwnAllocScope {
+    fn drop(&mut self) {
+        narf_arch::set_shared_alloc_depth(self.depth);
     }
 }
 
