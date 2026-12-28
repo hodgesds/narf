@@ -393,6 +393,21 @@ suspend handler keeps refusing until a retry restores it). While a
 domain is quiescing or quiesced, its CM does not scan or reconcile —
 rediscovery never reprograms paths suspend drained.
 
+The host controller itself sleeps in D3, put there by the PCI bus (the
+registration names each native NHI, and the NHI may wake the system, as
+Linux `nhi_probe` allows). Its registers do not answer then, so each CM task
+parks first (`sleep`), as an asynchronous hook ahead of the device phases.
+It puts the routers to sleep, the farthest ones first, with wakes for the
+links in use and for the USB 3 and PCIe devices behind them (Linux
+`tb_switch_suspend`), then stops ring zero, the interrupts and bus
+mastering, and touches nothing until the resume hook. After that it brings
+the controller up in the probe order, scans, confirms the devices and turns
+the wakes off. A task has 10 seconds to park. One with live tunnels or a
+logged-in XDomain link does not park, nor does one whose controller does not
+stop; the handler then refuses the sleep (`Busy`), so no controller
+loses its power under a running task. Linux sleeps with tunnels up and
+restores them on resume; NARF does not yet.
+
 Host-to-host XDomain runs inside the CM task under the XDomain `_OSC`
 grant: the engine probes each depth-1 router (a peer host) by UUID
 exchange, fetches and validates its property block (fail-closed: strict

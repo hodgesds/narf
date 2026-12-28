@@ -107,7 +107,18 @@ pub(crate) fn start() -> narf_init::InitResult {
     // or a fault left path writes unrolled-back — an idle or stopped
     // CM never vetoes suspend (#1028).
     super::pm::register();
+    narf_power::system_pm::register_async_system_pm(
+        super::pm::PM_NAME,
+        alloc::sync::Arc::new(super::sleep::CmSleep),
+    );
     for (domain, pending) in native {
+        // The registration acts for this function, so the PCI bus puts it
+        // into D3 in a system sleep.
+        narf_power::device_pm::device_pm_add_device(super::pm::PM_NAME, pending.device.addr);
+        // `nhi_probe` ends with `device_wakeup_enable`. The function may
+        // have no wakeup, which is no fault there either.
+        let _ = narf_bus::wakeup::device_wakeup_enable(&pending.cap, &pending.device);
+        let attached = super::sleep::Attached::new(domain as u32);
         // Declared HOST (#4011 S4): the per-NHI connection-manager
         // task owns the control ring (HOST-labelled DMA) and only
         // programs router/tunnel config through it; downstream
@@ -115,6 +126,8 @@ pub(crate) fn start() -> narf_init::InitResult {
         // tbnet payload staging labels DRIVER_0 at its own seam.
         narf_scheduler::spawn_in_domain(
             async move {
+                // Dropped last, when the controller has been shut down.
+                let _attached = attached;
                 let Pending { device, cap, nhi } = pending;
                 let Ok(dma) = narf_bus::dma::configure_masked(&device, u64::MAX) else {
                     return;
@@ -374,6 +387,13 @@ impl super::topology::ResumeRecovery<Ring> for ResumeHardware<'_> {
             StartError::OldRingsRunning | StartError::Quarantined => Error::Failed,
         })
         .map(|_| ())
+    }
+    fn quiet(&mut self, ctl: &mut Control<Ring>) -> bool {
+        let msix = ctl.ring.has_irq();
+        shut_down(
+            &mut Controller::new(&mut ctl.ring, self.device, self.cap, self.bar),
+            msix,
+        )
     }
 }
 

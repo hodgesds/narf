@@ -67,6 +67,8 @@ mod runtime;
 #[cfg(feature = "builtin")]
 pub mod security;
 #[cfg(feature = "builtin")]
+mod sleep;
+#[cfg(feature = "builtin")]
 pub mod switch;
 #[cfg(feature = "builtin")]
 pub mod sysfs;
