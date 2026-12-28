@@ -997,7 +997,8 @@ forcedeth through their transmit recovery, igc through `reset_and_start`,
 igb, the RTL8126 and RTL8127, r8169 and atl1c through their bring-up
 program, i40e through its recovery pump when the Admin Queue base is gone,
 the RTL8139 through `rtl8139_hw_start`, vmxnet3 by a reset and `ACTIVATE_DEV`,
-mlx4 by a reset of the function and its whole bring-up.
+mlx4 by a reset of the function and its whole bring-up, mlx5 by its whole
+bring-up after a suspend that tore the HCA down.
 Between the two callbacks the receive pumps, the link sampling and the
 transmit watchdogs touch no register.
 

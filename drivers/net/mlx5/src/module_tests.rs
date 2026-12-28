@@ -330,6 +330,57 @@ fn queue_pages(input: &[u8], at: usize) -> Vec<u64> {
 fn handle(m: &mut hw::Model, d: &mut Dev, opcode: u16, op_mod: u16, input: &[u8], out: &mut [u8]) {
     match opcode {
         ifc::OP_ENABLE_HCA | ifc::OP_INIT_HCA | ifc::OP_MODIFY_NIC_VPORT_CONTEXT => {}
+        // The teardown: every object is named as it was created, and its
+        // users are gone before it.
+        ifc::OP_DELETE_FLOW_TABLE_ENTRY => {
+            assert_eq!(bits(input, 0xa8, 24), u64::from(TABLE));
+            assert!(d.root.is_some());
+            assert_eq!(hw::be32(&input[0x20..]) as usize, d.ftes.len() - 1);
+            d.ftes.pop();
+        }
+        ifc::OP_DESTROY_FLOW_GROUP => {
+            assert_eq!(bits(input, 0xa8, 24), u64::from(TABLE));
+            let id = hw::be32(&input[0x18..]);
+            assert!(!d.ftes.iter().any(|fte| fte.0 == id));
+            assert!(d.groups.remove(&id).is_some());
+        }
+        ifc::OP_DESTROY_FLOW_TABLE => {
+            assert_eq!(bits(input, 0xa8, 24), u64::from(TABLE));
+            assert!(d.root.is_none() && d.groups.is_empty());
+        }
+        ifc::OP_DESTROY_TIR => {
+            assert_eq!(bits(input, 0x48, 24), u64::from(TIRN));
+            d.tir_rqn = 0;
+        }
+        ifc::OP_DESTROY_RQ => {
+            assert_eq!(bits(input, 0x48, 24), u64::from(RQN));
+            assert_eq!(d.tir_rqn, 0, "the TIR no longer points at the RQ");
+            (d.rq, d.rq_ci, d.rq_state) = (None, 0, 0);
+        }
+        ifc::OP_DESTROY_SQ => {
+            assert_eq!(bits(input, 0x48, 24), u64::from(SQN));
+            (d.sq, d.sq_ci, d.sq_state) = (None, 0, 0);
+        }
+        ifc::OP_DESTROY_CQ => {
+            assert!(d.rq.is_none() && d.sq.is_none());
+            d.cqs.pop();
+            assert_eq!(bits(input, 0x48, 24), 0x80 + d.cqs.len() as u64);
+        }
+        ifc::OP_DESTROY_TIS => assert_eq!(bits(input, 0x48, 24), u64::from(TISN)),
+        ifc::OP_DESTROY_MKEY => assert_eq!(bits(input, 0x48, 24), u64::from(MKEY_INDEX)),
+        ifc::OP_DEALLOC_TRANSPORT_DOMAIN => assert_eq!(bits(input, 0x48, 24), u64::from(TD)),
+        ifc::OP_DEALLOC_PD => assert_eq!(bits(input, 0x48, 24), u64::from(PD)),
+        ifc::OP_DESTROY_EQ => {
+            assert!(d.cqs.is_empty());
+            assert_eq!(bits(input, 0x58, 8), u64::from(EQN));
+            d.eq = None;
+        }
+        ifc::OP_DEALLOC_UAR => assert_eq!(bits(input, 0x48, 24), u64::from(UAR)),
+        ifc::OP_TEARDOWN_HCA => {
+            assert!(d.eq.is_none(), "torn down after the last object");
+            assert_eq!(bits(input, 0x50, 16), 0, "graceful close");
+        }
+        ifc::OP_DISABLE_HCA => assert!(d.fw_pages.is_empty(), "every page came back"),
         ifc::OP_QUERY_ISSI => out[0x6c..0x70].copy_from_slice(&d.issi_mask.to_be_bytes()),
         ifc::OP_SET_ISSI => assert_eq!(bits(input, 0x50, 16), 1),
         ifc::OP_SET_DRIVER_VERSION => {
@@ -556,7 +607,7 @@ fn handle(m: &mut hw::Model, d: &mut Dev, opcode: u16, op_mod: u16, input: &[u8]
         }
         ifc::OP_SET_FLOW_TABLE_ROOT => {
             assert_eq!(input[0x10], 0);
-            d.root = Some(bits(input, 0xa8, 24) as u32);
+            d.root = (op_mod == 0).then(|| bits(input, 0xa8, 24) as u32);
         }
         ifc::OP_QUERY_NIC_VPORT_CONTEXT => {
             out[0x10 + 0xf6..0x10 + 0xfc].copy_from_slice(&MAC);
@@ -1206,6 +1257,74 @@ fn module_linux_pf_bringup_datapath_pages_and_failures() {
     }
     assert_eq!(hw::poll(6), 0);
     assert!(hw::MODEL.lock().unwrap().carrier);
+    sleep_unloads_and_loads_the_function(&own);
+}
+
+/// `mlx5_suspend` and `mlx5_resume` around a sleep.
+fn sleep_unloads_and_loads_the_function(own: &[u8]) {
+    use ifc::*;
+    fresh(healthy(600, 40));
+    assert_eq!(hw::probe(7), 0);
+    assert_eq!(hw::poll(7), 0);
+    assert!(hw::MODEL.lock().unwrap().carrier);
+    let loaded = commands();
+    DEV.lock().unwrap().commands.clear();
+    assert_eq!(hw::suspend(), 0);
+    let want = [
+        (OP_ACCESS_REG, 0),
+        (OP_DELETE_FLOW_TABLE_ENTRY, 0),
+        (OP_DELETE_FLOW_TABLE_ENTRY, 0),
+        (OP_DELETE_FLOW_TABLE_ENTRY, 0),
+        (OP_DESTROY_FLOW_GROUP, 0),
+        (OP_DESTROY_FLOW_GROUP, 0),
+        (OP_SET_FLOW_TABLE_ROOT, 1),
+        (OP_DESTROY_FLOW_TABLE, 0),
+        (OP_DESTROY_TIR, 0),
+        (OP_DESTROY_RQ, 0),
+        (OP_DESTROY_SQ, 0),
+        (OP_DESTROY_CQ, 0),
+        (OP_DESTROY_CQ, 0),
+        (OP_DESTROY_TIS, 0),
+        (OP_DESTROY_MKEY, 0),
+        (OP_DEALLOC_TRANSPORT_DOMAIN, 0),
+        (OP_DEALLOC_PD, 0),
+        (OP_DESTROY_EQ, 0),
+        (OP_DEALLOC_UAR, 0),
+        (OP_TEARDOWN_HCA, 0),
+        (OP_MANAGE_PAGES, 2),
+        (OP_MANAGE_PAGES, 2),
+        (OP_DISABLE_HCA, 0),
+    ];
+    assert_eq!(commands(), want);
+    assert_eq!(DEV.lock().unwrap().takes, vec![512, 128]);
+    assert!(!hw::MODEL.lock().unwrap().carrier);
+    // Asleep: nothing reaches the device.
+    hw::poll(7);
+    assert_ne!(hw::transmit(7, own), 0);
+    assert_eq!(commands(), want);
+
+    // The link poll of the first pass waits a second, as after the probe.
+    DEV.lock().unwrap().commands.clear();
+    assert_eq!(hw::resume(), 0);
+    assert_eq!(commands(), loaded, "the bring-up again");
+    assert_eq!(hw::poll(7), 0);
+    assert!(hw::MODEL.lock().unwrap().carrier);
+    assert_eq!(hw::transmit(7, own), 0);
+    assert_eq!(DEV.lock().unwrap().sent.last().unwrap(), own);
+    assert!(inject_rx(own));
+    assert_ne!(hw::poll(7), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().rx.last().unwrap(), own);
+
+    // A teardown that the firmware refuses leaves the port down, and nothing
+    // more is asked of it.
+    DEV.lock().unwrap().fail_opcode = Some(OP_TEARDOWN_HCA);
+    assert_eq!(hw::suspend(), 0);
+    let issued = commands();
+    assert_eq!(issued.last().unwrap().0, OP_TEARDOWN_HCA);
+    assert_eq!(hw::resume(), 0);
+    assert_eq!(commands(), issued);
+    assert_eq!(hw::poll(7), -5);
+    assert!(!hw::MODEL.lock().unwrap().carrier);
 }
 
 #[test]

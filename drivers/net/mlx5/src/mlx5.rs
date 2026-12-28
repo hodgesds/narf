@@ -411,6 +411,8 @@ pub struct Mlx5Hca {
     /// Stage 17: published `eth%d` name, set once by probe
     /// (`crate::publish::IfName`); empty before publication.
     ifname: crate::publish::IfName,
+    /// Keeps the drain out while a system sleep takes the queues away.
+    drain_gate: narf_net::napi::PollGate,
 }
 
 // SAFETY: the only non-`Send` members are the `MmioRegion`/`DmaBuffer` raw
@@ -598,15 +600,17 @@ impl Default for TxSlotPool {
     }
 }
 
-/// Live datapath state, built once by `setup_datapath` in
-/// `bring_up` and never replaced: the RX/TX pools are DMA regions
+/// Live datapath state, built by `setup_datapath` in `bring_up`, and
+/// replaced only by a system sleep after its queues are destroyed: the RX/TX pools are DMA regions
 /// the HCA may be writing into at any moment, so their addresses
-/// must stay stable for the controller's lifetime. Private: only
+/// must stay stable until then. Private: only
 /// `Mlx5Hca` methods touch it (and `DmaBuffer` has no `Debug`,
 /// so a derived impl is impossible).
 struct DatapathState {
     pub qp_number: u32,
     pub cq_number: u32,
+    pub tisn: u32,
+    pub tirn: u32,
     /// L_KEY covering the RX pool (one mkey over the whole pool).
     pub rx_lkey: u32,
     /// L_KEY covering the TX staging pool.
@@ -685,23 +689,7 @@ impl Mlx5Hca {
         // SAFETY: caller-authority over the device.
         let mmio = unsafe { map_bar(device, 0) }.map_err(|_| Mlx5Error::BarMapFailed)?;
 
-        // Poll the initializing register at 0x0FFC until bit 31
-        // clears. Two-second worst case per PRM §1.6.
-        // responsive_spin_until ticks sleep_pumps so cursor / serial
-        // / audio drain stay alive across the multi-second wait.
-        let ready = narf_scheduler::responsive_spin_until(
-            || {
-                // SAFETY: identity-mapped MMIO.
-                let v = unsafe { mmio.read32(ISEG_INITIALIZING as u64) };
-                // Register is BE on the wire; read32 returns
-                // LE-host bytes, so swap.
-                (v.swap_bytes() & INITIALIZING_BIT) == 0
-            },
-            narf_time::Deadline::after_ms(INIT_DEADLINE_MS),
-        );
-        if !ready {
-            return Err(Mlx5Error::InitTimeout);
-        }
+        wait_initialized(&mmio)?;
 
         // Snapshot the init segment region. We do byte-by-byte reads
         // so the BE byte order is preserved exactly as the PRM lays
@@ -722,30 +710,8 @@ impl Mlx5Hca {
         let cmdq_phys = cmdq.dma_addr().raw();
         program_cmdq_registers(&mmio, cmdq_phys, STAGE3_CMDQ_LOG_SIZE);
 
-        let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
-        let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
-
-        let hca = Arc::new(Self {
-            dma_device,
-            mmio,
-            segment,
-            cmdq,
-            next_token: IrqSafeSpinLock::new(1),
-            nop_selftest: IrqSafeSpinLock::new(None),
-            eqs: IrqSafeSpinLock::new(Vec::new()),
-            cqs: IrqSafeSpinLock::new(Vec::new()),
-            uars: IrqSafeSpinLock::new(Vec::new()),
-            pds: IrqSafeSpinLock::new(Vec::new()),
-            qps: IrqSafeSpinLock::new(Vec::new()),
-            uar_base: UAR_BASE_DEFAULT,
-            addr: device.addr,
-            nic_state: IrqSafeSpinLock::new(NicCachedState::default()),
-            rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
-            tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
-            datapath: IrqSafeSpinLock::new(None),
-            rx_ipc_prod: IrqSafeSpinLock::new(Some(rx_prod)),
-            ifname: crate::publish::IfName::new(),
-        });
+        let (hca, tx_cons) = Self::assemble(dma_device, mmio, segment, cmdq, device.addr);
+        let hca = Arc::new(hca);
 
         // Stage 17: build the datapath (EQ/CQ/QP + steering + buffer
         // pools + posted recvs) BEFORE spawning the pumps, so a
@@ -764,6 +730,92 @@ impl Mlx5Hca {
         // bring_up documents the same trap (e1000.rs, bring_up
         // step 9 comment).
         Ok(hca)
+    }
+
+    /// A controller without a datapath, and the ring its TX pump reads.
+    fn assemble(
+        dma_device: narf_io::DmaDevice,
+        mmio: MmioRegion,
+        segment: InitSegment,
+        cmdq: DmaBuffer,
+        addr: narf_bus::BusAddr,
+    ) -> (Self, Consumer<Frame, TX_RING_N>) {
+        let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
+        let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
+        let hca = Self {
+            dma_device,
+            mmio,
+            segment,
+            cmdq,
+            next_token: IrqSafeSpinLock::new(1),
+            nop_selftest: IrqSafeSpinLock::new(None),
+            eqs: IrqSafeSpinLock::new(Vec::new()),
+            cqs: IrqSafeSpinLock::new(Vec::new()),
+            uars: IrqSafeSpinLock::new(Vec::new()),
+            pds: IrqSafeSpinLock::new(Vec::new()),
+            qps: IrqSafeSpinLock::new(Vec::new()),
+            uar_base: UAR_BASE_DEFAULT,
+            addr,
+            nic_state: IrqSafeSpinLock::new(NicCachedState::default()),
+            rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
+            tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
+            datapath: IrqSafeSpinLock::new(None),
+            rx_ipc_prod: IrqSafeSpinLock::new(Some(rx_prod)),
+            ifname: crate::publish::IfName::new(),
+            drain_gate: narf_net::napi::PollGate::new(),
+        };
+        (hca, tx_cons)
+    }
+
+    /// `mlx5_suspend`: give every firmware object back, so that the HCA
+    /// reads and writes no memory while the system sleeps. When a command
+    /// fails the buffers stay allocated and [`Self::resume`] does not start
+    /// the device again.
+    pub fn suspend(&self) -> Result<(), Mlx5Error> {
+        let _stopped = self.drain_gate.stop();
+        crate::publish::publish_link(
+            self.ifname(),
+            crate::publish::LinkSample::carrier_only(false),
+        );
+        let Some(dp) = self.datapath.lock().take() else {
+            return Ok(());
+        };
+        // The endpoints go before the queue pair that they name.
+        let steering = self
+            .issue_command_inline(CmdOp::DestroyTir, dp.tirn, &[])
+            .and_then(|_| self.issue_command_inline(CmdOp::DestroyTis, dp.tisn, &[]))
+            .map(|_| ());
+        let queues = self.teardown_all_queues();
+        let regions = self
+            .destroy_mkey(dp.rx_lkey)
+            .and_then(|()| self.destroy_mkey(dp.tx_lkey));
+        let owners = self.teardown_all();
+        let result = steering.and(queues).and(regions).and(owners);
+        if result.is_err() {
+            // The device may still write to the pools.
+            core::mem::forget(dp);
+        }
+        result
+    }
+
+    /// `mlx5_resume`: hand the command queue over again and build a new
+    /// datapath.
+    pub fn resume(&self) -> Result<(), Mlx5Error> {
+        let _stopped = self.drain_gate.stop();
+        if self.datapath_ready() {
+            return Ok(());
+        }
+        if self.qp_count() + self.cq_count() + self.eq_count() != 0 {
+            return Err(Mlx5Error::Other("mlx5 queues outlived the suspend"));
+        }
+        wait_initialized(&self.mmio)?;
+        program_cmdq_registers(&self.mmio, self.cmdq.dma_addr().raw(), STAGE3_CMDQ_LOG_SIZE);
+        self.setup_datapath()?;
+        crate::publish::publish_link(
+            self.ifname(),
+            crate::publish::LinkSample::carrier_only(self.nic_state().link_up),
+        );
+        Ok(())
     }
 
     /// Stage 12: refresh the cached MAC + MTU off the live HCA.
@@ -1607,6 +1659,24 @@ impl Mlx5Hca {
     /// re-bring-up scenarios. Errors are surfaced via the return,
     /// but the driver still tries to free everything.
     pub fn teardown_all(&self) -> Result<(), Mlx5Error> {
+        let mut last_err = self.teardown_all_queues();
+        let pds: Vec<u32> = self.pds.lock().clone();
+        for pd in pds {
+            if let Err(e) = self.dealloc_pd(pd) {
+                last_err = Err(e);
+            }
+        }
+        let uars: Vec<u32> = self.uars.lock().clone();
+        for u in uars {
+            if let Err(e) = self.dealloc_uar(u) {
+                last_err = Err(e);
+            }
+        }
+        last_err
+    }
+
+    /// The queue pairs, then the queues that they complete to.
+    fn teardown_all_queues(&self) -> Result<(), Mlx5Error> {
         let mut last_err: Result<(), Mlx5Error> = Ok(());
         let qpns: Vec<u32> = self.qps.lock().iter().map(|q| q.qp_number).collect();
         for qpn in qpns {
@@ -1623,18 +1693,6 @@ impl Mlx5Hca {
         let eqns: Vec<u32> = self.eqs.lock().iter().map(|e| e.eq_number).collect();
         for eqn in eqns {
             if let Err(e) = self.destroy_eq(eqn) {
-                last_err = Err(e);
-            }
-        }
-        let pds: Vec<u32> = self.pds.lock().clone();
-        for pd in pds {
-            if let Err(e) = self.dealloc_pd(pd) {
-                last_err = Err(e);
-            }
-        }
-        let uars: Vec<u32> = self.uars.lock().clone();
-        for u in uars {
-            if let Err(e) = self.dealloc_uar(u) {
                 last_err = Err(e);
             }
         }
@@ -1878,11 +1936,11 @@ impl Mlx5Hca {
         self.modify_qp(qp_number, qp::QpTransition::RstToInit)?;
         self.modify_qp(qp_number, qp::QpTransition::InitToRtr)?;
         self.modify_qp(qp_number, qp::QpTransition::RtrToRts)?;
-        let _tisn = self.create_tis(steering::TisParams {
+        let tisn = self.create_tis(steering::TisParams {
             priority: 0,
             transport_domain: 0,
         })?;
-        let _tirn = self.create_tir(steering::TirParams {
+        let tirn = self.create_tir(steering::TirParams {
             disp_type: steering::TIR_DISP_DIRECT,
             inline_rqn: qp_number,
             transport_domain: 0,
@@ -1900,6 +1958,8 @@ impl Mlx5Hca {
         *self.datapath.lock() = Some(DatapathState {
             qp_number,
             cq_number,
+            tisn,
+            tirn,
             rx_lkey,
             tx_lkey,
             rx_pool,
@@ -2008,6 +2068,9 @@ impl Mlx5Hca {
     /// their WQE (free / repost) so a bad frame cannot leak its
     /// slot. Returns the number of CQEs handled.
     pub fn drain_datapath(&self, budget: usize) -> usize {
+        let Some(_pass) = self.drain_gate.enter() else {
+            return 0;
+        };
         let snap = {
             let dp = self.datapath.lock();
             dp.as_ref().map(|d| {
@@ -2095,6 +2158,41 @@ impl Mlx5Hca {
                 len: MLX5_RX_SLOT_LEN as u32,
             }],
         );
+    }
+}
+
+impl narf_power::device_pm::DevicePmOps for Mlx5Hca {
+    /// A device that did not follow is unusable, which is no reason to keep
+    /// the system awake.
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        let _ = self.suspend();
+        Ok(())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        self.resume()
+            .map_err(|_| narf_power::device_pm::DevicePmError::DriverError)
+    }
+}
+
+/// Poll the initializing register at 0x0FFC until bit 31 clears.
+/// Two-second worst case per PRM §1.6. responsive_spin_until ticks
+/// sleep_pumps so cursor / serial / audio drain stay alive across the
+/// multi-second wait.
+fn wait_initialized(mmio: &MmioRegion) -> Result<(), Mlx5Error> {
+    let ready = narf_scheduler::responsive_spin_until(
+        || {
+            // SAFETY: identity-mapped MMIO.
+            let v = unsafe { mmio.read32(ISEG_INITIALIZING as u64) };
+            // Register is BE on the wire; read32 returns LE-host bytes, so
+            // swap.
+            (v.swap_bytes() & INITIALIZING_BIT) == 0
+        },
+        narf_time::Deadline::after_ms(INIT_DEADLINE_MS),
+    );
+    if ready {
+        Ok(())
+    } else {
+        Err(Mlx5Error::InitTimeout)
     }
 }
 
@@ -2202,6 +2300,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     };
     narf_net::iface::set_driver_info(&name, "mlx5", None, bus_info);
     dev.ifname.set(name.clone());
+    narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
     narf_net::iface::install_rx_drain(mlx5_rx_pump_step);
     // One RX queue, MTU-sized descriptors: software GRO is what
     // amortizes the shared stack work under burst, e1000's rationale.

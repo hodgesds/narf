@@ -24,6 +24,23 @@ const IDS: [(u16, &[u8]); 6] = [
 
 struct Nic(Arc<Mlx5>);
 impl network::Nic for Nic {
+    fn sleeps(&self) -> bool {
+        true
+    }
+    fn suspend(&self) {
+        // An error leaves the controller failed, which the resume reports.
+        let _ = self.0.suspend();
+    }
+    fn resume(&self) -> Result<(), i32> {
+        self.0.resume().map_err(|error| {
+            use core::fmt::Write;
+            let _ = writeln!(
+                crate::platform::console::Writer,
+                "mlx5: resume failed: {error:?}"
+            );
+            -5
+        })
+    }
     fn transmit(&self, frame: &[u8]) -> Result<(), i32> {
         self.0.transmit(frame).map_err(|error| match error {
             Mlx5Error::TxBusy => -11,
