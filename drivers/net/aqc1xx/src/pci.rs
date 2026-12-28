@@ -666,13 +666,18 @@ pub struct AqPciDev {
     /// The INTx line (aarch64 GIC SPI, x86_64 IOAPIC GSI): built in, the
     /// shared descriptor (`pdev->irq`); in the module build a oneshot line
     /// masked by its hard half until the handler task has run.
-    pub intx_line: IrqSafeSpinLock<Option<IntxLine>>,
+    pub intx_line: IrqSafeSpinLock<Option<Arc<IntxLine>>>,
     /// The `aq_vec_isr_legacy` action requested on the shared INTx line.
     #[cfg(feature = "builtin")]
     intx_isr: IrqSafeSpinLock<Option<Arc<LegacyIsr>>>,
 }
 
 impl AqPciDev {
+    /// The INTx line, to use with nothing locked.
+    fn intx_line(&self) -> Option<Arc<IntxLine>> {
+        self.intx_line.lock().clone()
+    }
+
     /// A PCI function with no interrupt allocated yet. Runs the PCI
     /// core's `pci_pm_init` wake setup (`PciDevPm::new`).
     pub fn new(device: BusDevice, cap: Cap<BusDeviceCap, Write>, dma: narf_io::DmaDevice) -> Self {
@@ -911,7 +916,7 @@ fn pci_intx_vector(p: &AqPciDev) -> Option<u8> {
         .ok()?
     };
     let v = line.vector();
-    *p.intx_line.lock() = Some(line);
+    *p.intx_line.lock() = Some(Arc::new(line));
     Some(v)
 }
 
@@ -983,7 +988,7 @@ fn pci_intx_vector(p: &AqPciDev) -> Option<u8> {
     }
     .ok()?;
     let v = line.vector();
-    *p.intx_line.lock() = Some(line);
+    *p.intx_line.lock() = Some(Arc::new(line));
     Some(v)
 }
 
@@ -997,7 +1002,7 @@ fn pci_intx_vector(_p: &AqPciDev) -> Option<u8> {
 /// build). A shared line is never masked by its handlers.
 #[cfg(not(feature = "builtin"))]
 fn intx_unmask(p: &AqPciDev, vector: u8) {
-    if let Some(line) = p.intx_line.lock().as_ref() {
+    if let Some(line) = p.intx_line() {
         if line.vector() == vector {
             line.unmask();
         }
@@ -1029,8 +1034,7 @@ fn request_irq_legacy(nic: &AqNic, p: &AqPciDev, idx: u32) -> AqResult {
             pending: core::sync::atomic::AtomicBool::new(false),
         })
     };
-    let line = p.intx_line.lock();
-    let Some(line) = line.as_ref() else {
+    let Some(line) = p.intx_line() else {
         return Err(NicError::Invalid);
     };
     line.request_irq("aqc1xx", Arc::as_ptr(&isr) as u64, aq_vec_isr_legacy_hard)
@@ -1045,7 +1049,8 @@ fn free_irq_legacy(p: &AqPciDev) {
     let Some(isr) = p.intx_isr.lock().take() else {
         return;
     };
-    if let Some(line) = p.intx_line.lock().as_ref() {
+    // This waits for a handler that runs on another CPU.
+    if let Some(line) = p.intx_line() {
         let _ = line.free_irq("aqc1xx", Arc::as_ptr(&isr) as u64);
     }
     drop(isr);
