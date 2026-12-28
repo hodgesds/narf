@@ -2318,6 +2318,7 @@ impl RuntimePmDevice {
     pub fn set_suspended(&self) -> Result<(), RpmError>;
     pub fn enable(&self);
     pub async fn disable(self: &Arc<Self>);
+    pub async fn barrier(self: &Arc<Self>);               // pm_runtime_barrier
     pub fn ignore_children(&self, enable: bool);
     pub async fn forbid(self: &Arc<Self>) -> Result<RpmOk, RpmError>;
     pub fn set_forbidden_active(&self) -> Result<(), RpmError>;
@@ -2612,8 +2613,8 @@ driver's callback of the same phase:
 - freeze: `state_saved` cleared, the driver; freeze_noirq: the driver, then
   save unless the driver did; no D-state change.
 - thaw_noirq: power up, restore, the driver; thaw: the driver.
-- `pci_dev_pm_ops` has no freeze_late, thaw_early or restore_early: those
-  phases call nothing.
+- `pci_dev_pm_ops` has no freeze_late, thaw_early or restore_early: in those
+  phases the core calls the driver, and the PCI layer does nothing.
 
 `platform_pci_set_wakeup` is the optional `PciPlatformWake`; without one it
 succeeds, as Linux's `acpi_pci_wakeup` does with no wake-capable ACPI

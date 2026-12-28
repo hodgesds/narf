@@ -1818,8 +1818,8 @@ type PmResult = Result<(), DevicePmError>;
 /// Linux `pci_dev_pm_ops`. The PM core runs every device's normal callback,
 /// then every device's late one, then every device's noirq one
 /// ([`crate::device_pm`]); resume runs noirq, early, normal. `pci_dev_pm_ops`
-/// has no `freeze_late`, `thaw_early` or `restore_early`, so those phases
-/// call nothing, the driver's included.
+/// has no `freeze_late`, `thaw_early` or `restore_early`, so in those phases the
+/// core calls the driver itself (`device_suspend_late`, `device_resume_early`).
 impl DevicePmOps for PciSystemPm {
     fn handles_pci_power(&self) -> bool {
         true
@@ -1891,7 +1891,7 @@ impl DevicePmOps for PciSystemPm {
     }
     /// No `pci_pm_freeze_late`.
     fn freeze_late(&self) -> PmResult {
-        Ok(())
+        self.driver.freeze_late()
     }
     /// `pci_pm_freeze_noirq`: the state saved unless the driver did; no
     /// D-state change.
@@ -1907,7 +1907,7 @@ impl DevicePmOps for PciSystemPm {
     }
     /// No `pci_pm_thaw_early`.
     fn thaw_early(&self) -> PmResult {
-        Ok(())
+        self.driver.thaw_early()
     }
     /// `pci_pm_thaw`.
     fn thaw(&self) -> PmResult {
@@ -1939,7 +1939,7 @@ impl DevicePmOps for PciSystemPm {
     }
     /// No `pci_pm_restore_early`.
     fn restore_early(&self) -> PmResult {
-        Ok(())
+        self.driver.restore_early()
     }
     /// `pci_pm_restore`.
     fn restore(&self) -> PmResult {

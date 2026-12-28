@@ -165,6 +165,31 @@ fn runtime_pm_autosuspend_follows_last_busy() -> TestResult {
 }
 kernel_test_in!("power/runtime", runtime_pm_autosuspend_follows_last_busy);
 
+/// `pm_runtime_barrier`: a pending resume is carried out, everything else is
+/// dropped, and runtime PM goes on.
+fn runtime_pm_barrier_settles_what_is_pending() -> TestResult {
+    let env = ManualEnv::new();
+    let l = new_log();
+    let (dev, _ops) = device("i2c", &l, None, &env);
+    let _ = dev.request_idle();
+    dev.get_noresume();
+    run(dev.barrier());
+    dev.put_noidle();
+    run(env.run_pending());
+    if dev.status() != RpmStatus::Active || !taken(&l).is_empty() {
+        return TestResult::Fail("a pending idle check outlived the barrier");
+    }
+    if run(dev.suspend()) != Ok(RpmOk::Done) || dev.request_resume() != Ok(RpmOk::Queued) {
+        return TestResult::Fail("the barrier left runtime PM disabled");
+    }
+    run(dev.barrier());
+    if dev.status() != RpmStatus::Active || dev.state().disable_depth != 0 {
+        return TestResult::Fail("the barrier did not carry out a pending resume");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/runtime", runtime_pm_barrier_settles_what_is_pending);
+
 fn runtime_pm_resume_on_access_and_usage_counts() -> TestResult {
     let env = ManualEnv::new();
     let l = new_log();
