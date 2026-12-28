@@ -238,9 +238,11 @@ fn hwmon_error(e: I2cError) -> HwmonError {
         I2cError::Busy => HwmonError::Busy,
         I2cError::ArbLost => HwmonError::Again,
         I2cError::InvalidArgs => HwmonError::InvalidValue,
-        I2cError::Abort(_) | I2cError::BadHardware | I2cError::Unsupported | I2cError::Protocol => {
-            HwmonError::Io
-        }
+        I2cError::Abort(_)
+        | I2cError::BadHardware
+        | I2cError::Unsupported
+        | I2cError::Protocol
+        | I2cError::Suspended => HwmonError::Io,
     }
 }
 

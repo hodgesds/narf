@@ -523,6 +523,17 @@ registration, and the register cache across suspend.
   native `smbus_xfer` first, then `i2c_smbus_xfer_emulated` (PEC, process
   call, I2C block) when the adapter has `I2C_FUNC_I2C`. Both return
   positive Linux errnos.
+- The DesignWare controllers (`amd_fch`, `lpss`) stop in the late suspend and
+  run again in the early resume (`dw_pm`, `i2c_dw_dev_pm_ops`), so the devices on
+  the bus can use it in their own suspend and resume. The late suspend waits up
+  to 100 ms for a transfer in progress, or fails with `Busy`; turns the controller
+  off; and puts its ACPI device into the deepest state that the sleep allows
+  (`acpi_subsys_suspend_late`). A PCI function goes through
+  `pci_pm::register_pci_driver_pm`. An Intel LPSS controller also keeps its
+  private registers and is in reset meanwhile. A transfer in the sleep fails with
+  `I2cError::Suspended` (`-ESHUTDOWN`), once with a line in the log. LINUX-GAP:
+  they have no runtime power management, and the bus of an `AMDI0019` is not
+  shared with the PSP by its semaphore (`i2c-designware-amdpsp.c`).
 - Each adapter is published as `/sys/devices/<parent>/i2c-<N>` (`name`,
   0200 `new_device` / `delete_device`, `uevent`, `subsystem`), the link
   `/sys/bus/i2c/devices/i2c-<N>`, the class device

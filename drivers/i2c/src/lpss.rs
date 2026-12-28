@@ -63,9 +63,11 @@ use narf_aml::resource::ResourceItem;
 use narf_bus::{BusDevice, BusDeviceCap, MatchKind, PciMatch};
 use narf_capabilities::{Cap, Write};
 use narf_lib::mutex::Mutex as AsyncMutex;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::PhysAddr;
 
 use crate::dw::{DwRegs, MmioDwRegs};
+use crate::dw_pm::{AdapterSleep, DwPm, DwSleep};
 use crate::{I2cBus, I2cError, I2cOp};
 
 // ── ACPI HIDs we recognise ─────────────────────────────────────────
@@ -133,6 +135,8 @@ const IC_COMP_TYPE: u64 = 0xfc;
 
 // ── LPSS Private Registers ─────────────────────────────────────────
 const LPSS_PRIV_OFFSET: u64 = 0x200;
+/// The private registers that a sleep may lose, from the first on.
+const LPSS_PRIV_REG_COUNT: usize = 9;
 const LPSS_PRIV_RESETS: u64 = LPSS_PRIV_OFFSET + 0x04;
 const LPSS_PRIV_REMAP_ADDR: u64 = LPSS_PRIV_OFFSET + 0x40;
 
@@ -182,6 +186,10 @@ pub struct LpssI2c<R = MmioDwRegs> {
     irq_vector: Option<u8>,
     bus: AsyncMutex<()>,
     enabled: AtomicBool,
+    /// Whether the system sleeps, which ends every transfer.
+    sleep: AdapterSleep,
+    /// `priv_ctx`: the private registers during a sleep.
+    private: IrqSafeSpinLock<[u32; LPSS_PRIV_REG_COUNT]>,
     last_target: AtomicU8,
     /// DW core input clock in kHz for this controller's HID, when
     /// grounded ([`ic_clk_khz_for_hid`]). `None` = not grounded;
@@ -270,6 +278,8 @@ impl<R: DwRegs> LpssI2c<R> {
             irq_vector,
             bus: AsyncMutex::new(()),
             enabled: AtomicBool::new(false),
+            sleep: AdapterSleep::new(),
+            private: IrqSafeSpinLock::new([0; LPSS_PRIV_REG_COUNT]),
             last_target: AtomicU8::new(0xff),
             ic_clk_khz: None,
             bus_speed_hz: None,
@@ -481,6 +491,53 @@ impl<R: DwRegs> LpssI2c<R> {
     }
 }
 
+/// How long a controller may take to answer after it was powered on. Linux waits
+/// for all of it (`acpi_lpss_d3_to_d0_delay`).
+const D3_TO_D0_MS: u64 = 10;
+
+impl<R: DwRegs> DwSleep for LpssI2c<R> {
+    fn bus(&self) -> &AsyncMutex<()> {
+        &self.bus
+    }
+    fn sleep(&self) -> &AdapterSleep {
+        &self.sleep
+    }
+    /// With `intel_lpss_suspend`: save the private registers, and put the
+    /// controller into reset.
+    fn stop(&self) {
+        crate::dw_pm::disable(&self.regs);
+        let mut private = self.private.lock();
+        for (off, value) in private_registers().zip(private.iter_mut()) {
+            // SAFETY: a private register of the controller's window; the caller
+            // holds the bus.
+            *value = unsafe { self.read32(off) };
+        }
+        // SAFETY: as above, and the controller is off.
+        unsafe { self.write32(LPSS_PRIV_RESETS, 0) };
+    }
+    /// With `intel_lpss_resume`.
+    fn start(&self) -> Result<(), I2cError> {
+        let answers = narf_scheduler::responsive_spin_until(
+            || self.probe_component_type().is_ok(),
+            narf_time::Deadline::after_ms(D3_TO_D0_MS),
+        );
+        if !answers {
+            return Err(I2cError::BadHardware);
+        }
+        for (off, value) in private_registers().zip(self.private.lock().iter()) {
+            // SAFETY: a private register of the controller's window, which
+            // nobody uses before the controller is enabled below.
+            unsafe { self.write32(off, *value) };
+        }
+        self.last_target.store(0xff, Ordering::Release);
+        self.enable()
+    }
+}
+
+fn private_registers() -> impl Iterator<Item = u64> {
+    (LPSS_PRIV_OFFSET..).step_by(4).take(LPSS_PRIV_REG_COUNT)
+}
+
 #[async_trait]
 impl<R: DwRegs> I2cBus for LpssI2c<R> {
     async fn transfer(&self, addr: u8, ops: &mut [I2cOp<'_>]) -> Result<(), I2cError> {
@@ -488,6 +545,7 @@ impl<R: DwRegs> I2cBus for LpssI2c<R> {
             return Err(I2cError::BadHardware);
         }
         let _bus_guard = self.bus.lock().await;
+        self.sleep.check(&self.name)?;
 
         if self.last_target.load(Ordering::Acquire) != addr {
             self.program_target(addr);
@@ -807,6 +865,11 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     driver.set_sysfs_parent(crate::adapter_parent::designware_parent(hid, path));
     let driver = Arc::new(driver);
     let registered = crate::registry::register_unique(driver.clone());
+    let pm = DwPm {
+        controller: driver,
+        acpi: Some(path.to_string()),
+    };
+    narf_power::device_pm::register_device_pm_ops(path, Arc::new(pm));
     let _ = writeln!(
         narf_console::Writer,
         "  lpss-i2c: detected at MMIO={:#x}+{:#x} {} irq=GSI{}->v{} bus-speed={}",
@@ -935,7 +998,17 @@ pub fn probe_pci(
         device.id.device,
         name
     );
-    crate::registry::register_unique(Arc::new(driver));
+    let driver = Arc::new(driver);
+    crate::registry::register_unique(driver.clone());
+    // The PCI layer saves the function and puts it into D3.
+    narf_power::pci_pm::register_pci_driver_pm(
+        &name,
+        narf_power::pci_pm::PciDevPm::new(cap, device),
+        Arc::new(DwPm {
+            controller: driver,
+            acpi: None,
+        }),
+    );
     Ok(())
 }
 

@@ -33,6 +33,7 @@ pub mod amd_fch;
 pub mod bcm2835;
 pub mod client;
 pub mod dw;
+pub(crate) mod dw_pm;
 pub mod dw_speed;
 pub mod gsb;
 pub mod i2c_dev;
@@ -98,6 +99,9 @@ pub enum I2cError {
     /// The device broke the protocol — for example an SMBus block read
     /// whose count is 0 or over 32. Linux returns `-EPROTO`.
     Protocol,
+    /// The system sleeps, and the adapter with it. Linux returns
+    /// `-ESHUTDOWN`.
+    Suspended,
 }
 
 /// `I2C_M_*` message flags (include/uapi/linux/i2c.h).

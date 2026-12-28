@@ -62,6 +62,7 @@ use narf_lib::mutex::Mutex as AsyncMutex;
 use narf_memory::PhysAddr;
 
 use crate::dw::{DwRegs, MmioDwRegs};
+use crate::dw_pm::{AdapterSleep, DwPm, DwSleep};
 use crate::{I2cBus, I2cError, I2cOp};
 
 // ── ACPI HIDs we recognise ─────────────────────────────────────────
@@ -187,6 +188,8 @@ pub struct AmdFchI2c<R = MmioDwRegs> {
     /// Set true after `start()` programs the controller. Defends
     /// against transfers that race a not-yet-started bus.
     enabled: AtomicBool,
+    /// Whether the system sleeps, which ends every transfer.
+    sleep: AdapterSleep,
     /// Cached last target address so we skip the IC_TAR write when
     /// back-to-back transfers go to the same device — the DW core
     /// requires the controller to be disabled to update IC_TAR, so
@@ -252,6 +255,7 @@ impl<R: DwRegs> AmdFchI2c<R> {
             irq_vector,
             bus: AsyncMutex::new(()),
             enabled: AtomicBool::new(false),
+            sleep: AdapterSleep::new(),
             last_target: AtomicU8::new(0xff), // 0xff = sentinel "no cached target"
             bus_speed_hz: None,
             parent: None,
@@ -423,6 +427,23 @@ impl<R: DwRegs> AmdFchI2c<R> {
     }
 }
 
+impl<R: DwRegs> DwSleep for AmdFchI2c<R> {
+    fn bus(&self) -> &AsyncMutex<()> {
+        &self.bus
+    }
+    fn sleep(&self) -> &AdapterSleep {
+        &self.sleep
+    }
+    fn stop(&self) {
+        crate::dw_pm::disable(&self.regs);
+    }
+    fn start(&self) -> Result<(), I2cError> {
+        self.probe_component_type()?;
+        self.last_target.store(0xff, Ordering::Release);
+        self.enable()
+    }
+}
+
 #[async_trait]
 impl<R: DwRegs> I2cBus for AmdFchI2c<R> {
     async fn transfer(&self, addr: u8, ops: &mut [I2cOp<'_>]) -> Result<(), I2cError> {
@@ -436,6 +457,7 @@ impl<R: DwRegs> I2cBus for AmdFchI2c<R> {
         // wakes while we're parked. An IrqSafeSpinLock here would
         // deadlock the executor's timer/IRQ delivery during await.
         let _bus_guard = self.bus.lock().await;
+        self.sleep.check(&self.name)?;
 
         // Reprogram IC_TAR only if the target changed since last
         // transfer — IC_TAR writes require disable/enable, which is
@@ -811,6 +833,11 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     driver.set_sysfs_parent(crate::adapter_parent::designware_parent(hid, path));
     let driver = Arc::new(driver);
     let registered = crate::registry::register_unique(driver.clone());
+    let pm = DwPm {
+        controller: driver,
+        acpi: Some(path.to_string()),
+    };
+    narf_power::device_pm::register_device_pm_ops(path, Arc::new(pm));
     let _ = writeln!(
         narf_console::Writer,
         "  amd-fch-i2c: {} mmio={:#x}+{:#x} irq=GSI{}->v{} bus-speed={}",

@@ -25,6 +25,7 @@ narf-kernel-test  = { path = "../../verification/kernel-test" }
 narf-bus          = { path = "../../bus" }
 narf-capabilities = { path = "../../capabilities" }
 narf-time         = { path = "../../time" }
+narf-power        = { path = "../../power" }
 narf-firmware-smbios = { path = "../../firmware/smbios" }
 narf-firmware-fdt = { path = "../../firmware/fdt" }
 narf-clk          = { path = "../../clk" }
