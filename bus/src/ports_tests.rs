@@ -5,9 +5,7 @@
 //! Who gets which ports. Nothing here reads or writes one.
 
 use super::*;
-use crate::{BusAddr, DeviceId, PcieAddr};
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_memory::PhysAddr;
 
 /// Ports that no device of a test machine decodes.
 const NOBODYS: u16 = 0x9300;
@@ -46,6 +44,9 @@ kernel_test_in!("bus/ports", ports_have_one_driver);
 /// nobody else gets a port of it until the function has left.
 #[cfg(target_arch = "x86_64")]
 fn an_io_bar_is_held_by_its_function() -> TestResult {
+    use crate::{BusAddr, DeviceId, PcieAddr};
+    use narf_memory::PhysAddr;
+
     let addr = PcieAddr {
         segment: 0xFFFE,
         bus: 0,

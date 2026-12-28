@@ -41,12 +41,12 @@ fn a_muxed_claim_waits_for_another() -> TestResult {
     let Poll::Ready(Ok(first)) = ask(0x2E, "it87").as_mut().poll(&mut cx) else {
         return TestResult::Fail("free ports were refused");
     };
+    if ask(0x4E, "nct6775").as_mut().poll(&mut cx).is_pending() {
+        return TestResult::Fail("a neighbouring pair of ports was waited for");
+    }
     let mut second = ask(0x2F, "nct6775");
     if second.as_mut().poll(&mut cx).is_ready() {
         return TestResult::Fail("two drivers had the index port at once");
-    }
-    if ask(0x4E, "nct6775").as_mut().poll(&mut cx).is_pending() {
-        return TestResult::Fail("a neighbouring pair of ports was waited for");
     }
     if !busy_with(iomem::reserve_in(&ROWS, 0x2E, 1, "greedy"), "it87") {
         return TestResult::Fail("a lasting claim got ports that are in use");

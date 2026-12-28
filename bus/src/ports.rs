@@ -106,7 +106,9 @@ impl PortRegion {
     /// Whether an access of `width` bytes at `offset` lies in the region.
     #[inline]
     pub fn contains(&self, offset: u16, width: u32) -> bool {
-        u32::from(offset) + width <= self.len
+        self.len
+            .checked_sub(u32::from(offset))
+            .is_some_and(|left| width <= left)
     }
 
     /// `len` of the ports, from `offset` on.
