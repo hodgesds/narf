@@ -606,6 +606,31 @@ fn pressure_node(of: PolicyOf) -> (usize, Constraint) {
     }
 }
 
+/// The nodes that a page of `of` may come from, and the one that is tried first.
+pub(crate) fn zonelist_of(of: PolicyOf) -> (usize, u64) {
+    let policy = policy_of(of);
+    let named = policy.nodemask & policy.allowed;
+    let anchor = match policy.home_node {
+        u32::MAX => frame::local_node(),
+        home => home as usize,
+    };
+    let every = (1u64 << MAX_NUMA_NODES) - 1;
+    let cycle = every & if named == 0 { policy.allowed } else { named };
+    match policy.mode {
+        MPOL_BIND => (anchor, named),
+        MPOL_INTERLEAVE => (
+            interleave_node_at(cycle, false, policy.interleave_index),
+            policy.allowed,
+        ),
+        MPOL_WEIGHTED_INTERLEAVE => (
+            interleave_node_at(cycle, true, policy.interleave_index),
+            policy.allowed,
+        ),
+        MPOL_PREFERRED => (first_node(named).unwrap_or(anchor), policy.allowed),
+        _ => (anchor, policy.allowed),
+    }
+}
+
 /// `nodes` in the order Linux's zonelist of `anchor` has them: `anchor` itself,
 /// then by distance.
 fn nodes_by_distance(nodes: u64, anchor: usize, order: &mut [usize; MAX_NUMA_NODES]) -> &[usize] {
@@ -621,14 +646,36 @@ fn nodes_by_distance(nodes: u64, anchor: usize, order: &mut [usize; MAX_NUMA_NOD
     order
 }
 
-/// Take a page from the first of `nodes` that has one. Each is given with the
+/// The first of `nodes` above its low mark, or that is so once the task has made room
+/// there (`get_page_from_freelist` at that mark, with `vm.zone_reclaim_mode`).
+fn above_low(mut nodes: impl Iterator<Item = usize>, charge: Charge) -> Option<usize> {
+    use crate::reclaim::{has_room, Reach};
+    // What may use the reserve does not reclaim.
+    let reach = (!matches!(charge, Charge::KernelReserve)).then_some(Reach::Inside);
+    let mut first = None;
+    nodes.find(|&node| {
+        let first = *first.get_or_insert(node);
+        has_room(first, node, frame::strict_zone(node), 1, reach) || frame::dma32_is_above_low(node)
+    })
+}
+
+/// Take a page from the first of `nodes` that has one: one above its low mark if there
+/// is any, else one above `min`. Each is given with the
 /// node a hit or a miss is counted against. `bound`: see [`nodes_full`].
 fn alloc_first(
-    nodes: impl Iterator<Item = (usize, usize)>,
+    nodes: impl Iterator<Item = (usize, usize)> + Clone,
     anchor: usize,
     charge: Charge,
     bound: bool,
 ) -> Result<PhysFrame, FrameAllocError> {
+    if let Some(node) = above_low(nodes.clone().map(|(node, _)| node), charge) {
+        let mut same = nodes.clone().filter(|&(other, _)| other == node);
+        let preferred = same.next().map_or(node, |(_, preferred)| preferred);
+        let result = u_alloc_strict(node, preferred, charge);
+        if matches!(result, Ok(_) | Err(FrameAllocError::ReservePressure(_))) {
+            return result;
+        }
+    }
     let mut full = 0u64;
     for (node, preferred) in nodes {
         match u_alloc_strict(node, preferred, charge) {
@@ -644,22 +691,35 @@ fn alloc_first(
     Err(nodes_full(full, anchor, bound))
 }
 
-/// The nodes of `preferred`, then the rest of `allowed`, each nearest first
-/// (`alloc_pages_preferred_many`).
+/// The nodes of `preferred` as long as one is above `min`, without reclaim, then all of
+/// `allowed`, each nearest first (`alloc_pages_preferred_many`).
 fn alloc_preferred_many(
     preferred: u64,
     allowed: u64,
     anchor: usize,
     charge: Charge,
 ) -> Result<PhysFrame, FrameAllocError> {
-    let (mut first, mut rest) = ([0usize; MAX_NUMA_NODES], [0usize; MAX_NUMA_NODES]);
-    let first = nodes_by_distance(preferred, anchor, &mut first);
-    let rest = nodes_by_distance(allowed & !preferred, anchor, &mut rest);
-    let nodes = first
-        .iter()
-        .map(|&node| (node, node))
-        .chain(rest.iter().map(|&node| (node, anchor)));
-    alloc_first(nodes, anchor, charge, false)
+    let mut order = [0usize; MAX_NUMA_NODES];
+    let first = nodes_by_distance(preferred, anchor, &mut order);
+    let is_above_low = |node: usize| {
+        crate::reclaim::is_above_low(node, frame::strict_zone(node), 1)
+            || frame::dma32_is_above_low(node)
+    };
+    let above = first.iter().copied().find(|&node| is_above_low(node));
+    for node in above.into_iter().chain(first.iter().copied()) {
+        let result = u_alloc_strict(node, node, charge);
+        // As in `alloc_first`.
+        if matches!(result, Ok(_) | Err(FrameAllocError::ReservePressure(_))) {
+            return result;
+        }
+    }
+    let all = nodes_by_distance(allowed, anchor, &mut order);
+    alloc_first(
+        all.iter().map(|&node| (node, anchor)),
+        anchor,
+        charge,
+        false,
+    )
 }
 
 /// Allocate on `node`, or else on the nearest node with room, where no cpuset

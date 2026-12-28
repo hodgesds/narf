@@ -2870,6 +2870,7 @@ pub fn alloc_frame_on_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame, F
 /// Reserve-respecting variant of [`alloc_frame_anywhere`].
 pub fn alloc_frame_anywhere_ctx(ctx: AllocContext) -> Result<PhysFrame, FrameAllocError> {
     let node = current_cpu_node();
+    make_room_first(node, default_zone(), 1, ctx);
     let _claim = reserve_permits(ctx, node, 1)?;
     let charge = charge_user_alloc(ctx, node, PAGE_SIZE)?;
     let r = with_installed(|a| a.alloc_frame_anywhere());
@@ -4107,6 +4108,13 @@ fn node_dma32_can_stand_in(node: usize, first: buddy::Zone) -> bool {
         && node_has_room(node, buddy::Zone::Dma32)
 }
 
+/// Whether Dma32 of `node` may serve a request for `node`, and stays above its low mark
+/// then: the zone that comes after the node's own Normal in a zonelist.
+pub(crate) fn dma32_is_above_low(node: usize) -> bool {
+    node_dma32_can_stand_in(node, strict_zone(node))
+        && crate::reclaim::is_above_low(node, buddy::Zone::Dma32, 1)
+}
+
 /// Whether none of `nodes` has a page for user memory that must lie on them
 /// ([`alloc_frame_on_strict_for_ctx`]).
 pub(crate) fn nodes_are_short(nodes: u64) -> bool {
@@ -4178,16 +4186,19 @@ fn alloc_order0_by_zone(
 }
 
 /// A page of `zone` from `preferred`, or else from the other nodes, nearest first
-/// by NUMA distance (Linux's local-then-nearest policy). A node that is down to its
-/// share of `min` comes last, or nothing would be left there for those who may use
-/// no other (`get_page_from_freelist` goes on to the next node at that mark).
+/// by NUMA distance (Linux's local-then-nearest policy). First comes one above its share
+/// of the `low` mark, then one above that of `min` (`get_page_from_freelist` goes
+/// through the nodes once for each). A node that is down to `min` comes last, or nothing
+/// would be left there for those who may use no other.
 fn alloc_order0_near(preferred: usize, zone: buddy::Zone) -> Option<PhysFrame> {
     let take = |node: usize| {
         let frame = alloc_order0_on(node, zone)?;
         account_allocation(preferred, node, buddy::frame_no(frame), 0);
         Some(frame)
     };
-    if node_has_room(preferred, zone) {
+    let above_low = |node: usize| crate::reclaim::is_above_low(node, zone, 1);
+    let alone = || online_node_mask() & !(1 << preferred) == 0;
+    if above_low(preferred) || (node_has_room(preferred, zone) && alone()) {
         if let Some(frame) = take(preferred) {
             return Some(frame);
         }
@@ -4195,12 +4206,11 @@ fn alloc_order0_near(preferred: usize, zone: buddy::Zone) -> Option<PhysFrame> {
     let mut order = [0usize; MAX_NUMA_NODES];
     let count = fallback_order(preferred, &mut order);
     let others = &order[..count];
-    others
-        .iter()
-        .copied()
-        .filter(|&node| node_has_room(node, zone))
-        .chain(core::iter::once(preferred))
-        .chain(others.iter().copied())
+    let nodes = || core::iter::once(preferred).chain(others.iter().copied());
+    nodes()
+        .filter(|&node| above_low(node))
+        .chain(nodes().filter(|&node| node_has_room(node, zone)))
+        .chain(nodes())
         .find_map(take)
 }
 
@@ -4220,15 +4230,24 @@ fn alloc_frame_on_inner(node: usize) -> Result<PhysFrame, FrameAllocError> {
 /// coalesce for higher-order retries.
 const SLAB_DIRECT_RECLAIM_PAGES: usize = 512;
 
+/// With `vm.zone_reclaim_mode` set, have the task make room near `node` for `pages` pages
+/// of `zone` that it allocates for `ctx`. What may use the reserve does not: the heap
+/// grows wherever its user happens to be.
+#[inline]
+fn make_room_first(node: usize, zone: buddy::Zone, pages: usize, ctx: AllocContext) {
+    use crate::reclaim::{make_room_near, node_reclaim_enabled, Reach};
+    if node_reclaim_enabled() && !ctx.may_use_reserve() {
+        make_room_near(node, u64::MAX, Some(zone), pages, Reach::Inside);
+    }
+}
+
 /// Reserve-aware core of `alloc_frame` / `alloc_frame_on`. `User` allocations
 /// are refused (and the reclaimer woken) once they would breach the `min`
 /// watermark reserve; `Kernel` allocations may consume it.
 fn alloc_frame_on_inner_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame, FrameAllocError> {
     crate::leaf_lock::assert_none_held("frame allocation");
     let flags = crate::context::alloc_flags();
-    if crate::reclaim::zone_reclaim_mode() != 0 && !ctx.may_use_reserve() {
-        crate::reclaim::node_reclaim(node, default_zone());
-    }
+    make_room_first(node, default_zone(), 1, ctx);
     let _claim = reserve_permits(ctx, node, 1)?;
     // Memory-cgroup accounting: a user page is charged to the current task's
     // cgroup before the allocation commits, and the charge is recorded on
@@ -4463,6 +4482,7 @@ pub fn alloc_pages_on_ctx_zoned(
         return Err(FrameAllocError::Exhausted);
     }
     let flags = crate::context::alloc_flags();
+    make_room_first(node, zone, 1 << order, ctx);
     // One atomic claim for the whole block against the caller's floor. A
     // non-kernel block that only fails the claim because slab frames are
     // parked gets the slab-reclaim retry `block_leaves_min` used to give
@@ -10350,7 +10370,7 @@ pub(crate) fn node_distance(from: usize, to: usize) -> u32 {
 /// *other* node, sorted nearest-first by NUMA distance, ties broken by
 /// ascending node index for determinism. Returns the count written into
 /// `out` (always `MAX_NUMA_NODES - 1`).
-fn fallback_order(preferred: usize, out: &mut [usize]) -> usize {
+pub(crate) fn fallback_order(preferred: usize, out: &mut [usize]) -> usize {
     let mut n = 0;
     for i in 0..MAX_NUMA_NODES {
         if i != preferred {

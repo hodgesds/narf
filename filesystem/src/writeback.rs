@@ -1043,6 +1043,10 @@ impl BackingDevInfo {
         let _ = bdi_wq();
         BDI_LIST.lock().push(bdi.clone());
         narf_memory::reclaim::set_flusher_wake_hook(reclaim_wake_flushers);
+        narf_memory::reclaim::set_node_files_hook(|node| narf_memory::reclaim::NodeFiles {
+            mapped: node_page_state_on(Some(node), NodeStat::FileMapped),
+            dirty: node_page_state_on(Some(node), NodeStat::FileDirty),
+        });
         dirty_throttle::writeback_set_ratelimit();
         bdi
     }

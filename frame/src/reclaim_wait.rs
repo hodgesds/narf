@@ -432,6 +432,20 @@ fn reclaim_here(ticket: ReclaimTicket, may_swap: bool) -> bool {
     freed != 0
 }
 
+/// With the value 4 of `vm.zone_reclaim_mode`, before a page fault from user mode at
+/// `vaddr` allocates: have the task unmap and swap out on its own node, if that is low on
+/// memory. The allocation cannot do it itself, since it holds locks.
+#[cold]
+#[inline(never)]
+fn make_room_on_own_node(aspace: &AddressSpace, vaddr: VirtAddr) {
+    if !may_sleep() || stack_left() < RECLAIM_STACK {
+        return;
+    }
+    with_interrupts(|| {
+        narf_memory::reclaim::make_room_for_fault(aspace.identity(), vaddr.as_u64());
+    });
+}
+
 /// Between two tries of an allocation: `reclaim` every other time, beginning with the
 /// first, which says whether to try again at once, and `wait` otherwise.
 fn reclaim_or_wait(
@@ -508,6 +522,9 @@ pub(crate) fn demand_page(
 ) -> Result<(), AddressSpaceError> {
     let mut asked = 0u32;
     let mut reclaimed = false;
+    if user && narf_memory::reclaim::node_reclaim_unmaps() {
+        make_room_on_own_node(aspace, vaddr);
+    }
     let result = retry_after_pressure(
         || try_demand_page(aspace, vaddr),
         |ticket| {
@@ -548,6 +565,9 @@ pub(crate) fn split_shared_page(
 ) -> Result<(), AddressSpaceError> {
     let mut asked = 0u32;
     let mut reclaimed = false;
+    if user && narf_memory::reclaim::node_reclaim_unmaps() {
+        make_room_on_own_node(aspace, vaddr);
+    }
     let split = retry_after_pressure(
         || {
             // SAFETY: callers are the architecture's write-fault paths: the direct

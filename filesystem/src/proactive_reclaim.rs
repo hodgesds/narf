@@ -118,9 +118,9 @@ mod tests {
                 return TestResult::Fail("nodeN/reclaim took nonsense");
             }
         }
-        // Without this the node may have too little cache to be reclaimed from.
+        // The ratio is for vm.zone_reclaim_mode alone, and all of the heap is within it.
         let ratio = reclaim::min_slab_ratio();
-        reclaim::set_min_slab_ratio(0);
+        reclaim::set_min_slab_ratio(100);
         let registered = reclaim::__register_shrinker_first_for_test(Shrinker {
             name: NAME,
             holds: Holds::Heap,

@@ -119,7 +119,7 @@ pub fn reclaim_proactively(node: usize, pages: usize, swappiness: Option<u64>) -
         flags,
         ..ReclaimCtx::for_node(node, pages.max(BATCH))
     };
-    reclaim_alone(&ctx, node, || shrink_node(&ctx, swappiness))
+    reclaim_alone(node, || shrink_node(&ctx, swappiness))
 }
 
 /// One pass over the node of `ctx`: caches and anonymous memory by `swappiness`, and

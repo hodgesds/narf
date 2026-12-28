@@ -768,11 +768,30 @@ pub fn wake_flushers();
 pub fn set_kswapd_wake_hook(hook: fn(node: usize));
 pub fn wake_kswapd(node: usize);
 pub fn drain_pending_kswapd_wakes();
-/// `vm.zone_reclaim_mode`: before an allocation leaves a node that is below its
-/// low mark, take clean cache there, if the node has more file cache than
-/// `vm.min_unmapped_ratio` or more cache in the heap than `vm.min_slab_ratio` (5)
-/// leaves it, and is that of the CPU or has none. For callers that hold no lock.
-pub fn node_reclaim(node: usize, zone: Zone) -> usize;
+/// `vm.zone_reclaim_mode` (`get_page_from_freelist`, `node_reclaim`). An allocation of
+/// frames or blocks goes through the nodes that it may use, by its policy and cpuset,
+/// the nearest first, and takes the first above its low mark. With the mode set it makes
+/// room on each one that is not before it goes on, 32 pages or the block, if the node is
+/// that of the CPU or has none, is at most `node_reclaim_distance` (30, 32 on Zen) from
+/// the first one, and has more pages of files than `vm.min_unmapped_ratio` (1), clean
+/// and, without the value 4, neither mapped nor shared memory, or more reclaimable slab
+/// than `vm.min_slab_ratio` (5) leaves it. The value 1 takes clean pages that nobody has
+/// mapped and the kernel's caches; 4 unmaps mapped ones too, and 4 with 2 swaps out.
+/// Dirty pages of files are left to the flusher, which is woken. Not for callers that
+/// hold a spinlock or may not reclaim, nor for the heap.
+pub fn zone_reclaim_mode() -> u32;
+pub fn set_node_reclaim_distance(distance: u32);
+/// The unmapping and swapping part of it, by the task itself, before a page fault from
+/// user mode allocates: the allocation holds locks. No lock held, interrupts on.
+pub fn node_reclaim_unmaps() -> bool;
+pub fn make_room_for_fault(space: u64, va: u64);
+/// What it asks of the caches: the mapped and the dirty pages of a node in those of the
+/// filesystems, and to unmap clean pages of files for a pass.
+pub fn set_node_files_hook(hook: fn(usize) -> NodeFiles);
+pub fn set_unmap_files_hook(hook: fn(&ReclaimCtx) -> usize);
+/// `nr_mapped`, `nr_dirty` and `nr_writeback` of pages that only mappings of a file
+/// brought in.
+pub fn vmstat::count_file_page_use(phys: PhysAddr, from: FilePageUse, to: FilePageUse);
 /// Reclaim by a task whose allocation of user memory was refused with `ticket`
 /// (`try_to_free_pages`, `try_charge_memcg`): 32 pages from the nodes that the
 /// allocation can use, or from the memory cgroup that is full. Returns the pages

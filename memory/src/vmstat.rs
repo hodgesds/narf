@@ -45,6 +45,13 @@ pub enum NodeItem {
     /// Those of the page cache count there. A driver maps the pages of a graphics
     /// buffer without that (`vmf_insert_pfn`).
     ShmemMapped,
+    /// `NR_FILE_MAPPED` for the pages of [`Self::File`] that a mapping brought in and no
+    /// cache of a filesystem has. Those caches count their own.
+    FileMapped,
+    /// `NR_FILE_DIRTY` for the same pages.
+    FileDirty,
+    /// `NR_WRITEBACK` for the same pages.
+    FileWriteback,
     /// `NR_ZONE_WRITE_PENDING`: pages of files that are dirty or being written.
     WritePending,
     /// `NR_BALLOON_PAGES`: pages that a balloon driver gave back to the host.
@@ -102,6 +109,29 @@ pub(crate) fn mod_node_of(phys: PhysAddr, item: NodeItem, pages: i64) {
 /// negative number they do no more (`NR_ZONE_WRITE_PENDING`).
 pub fn count_write_pending(phys: PhysAddr, pages: i64) {
     mod_node_of(phys, NodeItem::WritePending, pages);
+}
+
+/// What a page of a file is that a mapping brought in ([`NodeItem::FileMapped`] and those
+/// after it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FilePageUse {
+    pub mapped: bool,
+    pub dirty: bool,
+    pub writeback: bool,
+}
+
+/// The page at `phys`, which was counted as `from`, is `to` now.
+pub fn count_file_page_use(phys: PhysAddr, from: FilePageUse, to: FilePageUse) {
+    let count = |item, from: bool, to: bool| {
+        if from != to {
+            mod_node_of(phys, item, i64::from(to) - i64::from(from));
+        }
+    };
+    count(NodeItem::FileMapped, from.mapped, to.mapped);
+    count(NodeItem::FileDirty, from.dirty, to.dirty);
+    count(NodeItem::FileWriteback, from.writeback, to.writeback);
+    count(NodeItem::WritePending, from.dirty, to.dirty);
+    count(NodeItem::WritePending, from.writeback, to.writeback);
 }
 
 /// A balloon driver gave `pages` pages at `phys` to the host, or with a negative number
@@ -276,7 +306,7 @@ pub enum VmEvent {
     AllocstallMovable,
     /// `PGSCAN_DIRECT_THROTTLE`: a task waited for kswapd instead of reclaiming too.
     PgscanDirectThrottle,
-    /// `PGSCAN_ZONE_RECLAIM_SUCCESS`: [`crate::reclaim::node_reclaim`] made room.
+    /// `PGSCAN_ZONE_RECLAIM_SUCCESS`: `reclaim::node` made room.
     ZoneReclaimSuccess,
     /// `PGSCAN_ZONE_RECLAIM_FAILED`: it did not make enough.
     ZoneReclaimFailed,

@@ -275,9 +275,12 @@ impl NodeUse {
             page_tables: node_pages(node, NodeItem::PageTables),
             sec_page_tables: node_pages(node, NodeItem::SecPageTables),
             mapped: node_page_state_on(node, NodeStat::FileMapped)
+                + node_pages(node, NodeItem::FileMapped)
                 + node_pages(node, NodeItem::ShmemMapped),
-            dirty: node_page_state_on(node, NodeStat::FileDirty),
-            writeback: node_page_state_on(node, NodeStat::Writeback),
+            dirty: node_page_state_on(node, NodeStat::FileDirty)
+                + node_pages(node, NodeItem::FileDirty),
+            writeback: node_page_state_on(node, NodeStat::Writeback)
+                + node_pages(node, NodeItem::FileWriteback),
             vmalloc: node_pages(node, NodeItem::Vmalloc),
             balloon: node_pages(node, NodeItem::Balloon),
             lists: Lists::of(node, None, locked),
