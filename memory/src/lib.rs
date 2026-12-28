@@ -59,9 +59,9 @@ pub mod kasan;
 pub mod kaslr;
 pub mod ksm;
 pub mod kstack;
-mod leaf_lock;
 #[cfg(target_arch = "x86_64")]
 pub mod kvm_pv;
+mod leaf_lock;
 pub mod memcg;
 pub mod mempolicy;
 pub mod memtype;
