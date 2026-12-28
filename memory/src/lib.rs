@@ -105,6 +105,8 @@ pub mod zpool;
 pub mod zram;
 pub mod zswap;
 
+#[cfg(feature = "kernel-test")]
+mod commit_vma_tests;
 mod device_revoke_tests;
 mod dma_pin_tests;
 mod guard_tests;
