@@ -12,7 +12,7 @@
 // - kernel/sched/cpufreq_schedutil.c (GPL-2.0), sugov_effective_cpu_perf
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/kernel/sched/cpufreq_schedutil.c
 // - include/linux/energy_model.h (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/include/linux/energy_model.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/include/linux/energy_model.h
 //   Original authors: Quentin Perret, Lukasz Luba
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28. find_energy_efficient_cpu, compute_energy, the

@@ -499,11 +499,18 @@ fn smoke_sched_misfit_task_moves_up() -> TestResult {
     if misfit(0, 0, 0b1110_0001, &nothing) != Some(5) || misfit(0, 0, ALL, &taken) != Some(5) {
         return TestResult::Fail("a CPU did not balance although it is a group of its own");
     }
-    // Neither the other thread of a busy core nor a later idle core is passed
-    // over: Linux compares capacities, and the first CPU that balances wins.
+    // A thread beside a busy one is passed over (`env->dst_core_idle`), however
+    // much capacity its CPU has.
     hybrid();
-    if misfit(8, 0b0001_0101, 0xffff, &nothing) != Some(3) {
-        return TestResult::Fail("a misfit did not go to the first P thread that balances");
+    if misfit(8, 0b0001_0101, 0xffff, &nothing) != Some(6) {
+        return TestResult::Fail("a misfit did not go to the P core that is all idle");
+    }
+    if misfit(8, 0b0101_0101, 0xffff, &nothing).is_some() {
+        return TestResult::Fail("a misfit went to the other thread of a busy core");
+    }
+    // CPU 2 balances for all, not CPU 1, whose core is busy (`find_new_ilb`).
+    if misfit(8, 0b0000_0001, 0xffff, &nothing) != Some(4) {
+        return TestResult::Fail("the first CPU on an idle core did not balance for the others");
     }
     if misfit(8, 0b1111_1111, 0xffff, &nothing).is_some() {
         return TestResult::Fail("a misfit went to a P core without an idle thread");

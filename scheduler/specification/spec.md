@@ -566,7 +566,7 @@ IPI. The conditions are those of Linux `select_task_rq_fair` and
   CPU is online and `Active` or `Idle`, and it is inside the wakee's live
   hard-affinity mask;
 - where CPUs are of unequal capacity, the waker's CPU is big enough for the
-  wakee (`asym_fits_cpu`).
+  wakee (`task_fits_cpu`).
 
 As in Linux, that only chooses the side; `select_idle_sibling` then chooses the
 CPU. The wakee stays on its own CPU if that is idle and shares the waker's
@@ -1783,7 +1783,8 @@ pub struct TaskSpec {
   most capacity. When no other CPU is better, the rules here go on. The
   built-in policies are not asked, because `select_task_rq` does not say how big
   the task is. Any other policy is asked as on equal CPUs, and finds the sizes in
-  `SchedTopology::cpu_capacity`. A synchronous wake brings the wakee to the
+  `SchedTopology::cpu_capacity`. With SMT a CPU keeps or gets the wakee at once
+  only on an idle core. A synchronous wake brings the wakee to the
   waker's CPU, or keeps it there, only if that CPU is big enough for it.
   `home` is told of a parked wakee before this (`parked_wake_push`), so a halted
   `home` may run it once although it is too small; if the task stays busy there,
@@ -1806,12 +1807,14 @@ pub struct TaskSpec {
   Linux's `select_idle_sibling` does not either, and the ranking acts through
   asym packing below. The scan for an idle CPU is bounded as Linux's
   `SIS_UTIL` bounds it (`nr_idle_scan`, `update_idle_cpu_scan`): it looks at
-  no more than `llc_weight × (1 − (1.17 u)²)` CPUs of the LLC, `u` being the
-  mean utilisation of its CPUs, and from 85% the LLC is searched neither for
+  no more than `max(llc_weight, 32) × (1 − (1.17 u)²)` CPUs of the LLC, `u`
+  being the mean utilisation of its CPUs, so an LLC of a few CPUs is scanned
+  whole until it is nearly full, and from 85% the LLC is searched neither for
   an idle CPU nor for an idle core. One CPU of the LLC refreshes the bound
   once per balance interval (one millisecond per CPU of the LLC), from its
   tick or on its way to idle. `u` is not from `pelt`: it is the busy share of the
-  CPUs' `cputime` since the last refresh, without steal time. An LLC not yet
+  CPUs' `cputime` since the last refresh, without steal time, and a smaller CPU
+  counts for its capacity. An LLC not yet
   measured has no bound, and neither do the searches outside the LLC.
   A cross-CPU enqueue onto a CPU that is not rescheduling stages the slot in
   that CPU's wake inbox as before and IPIs one halted, schedulable, allowed CPU
@@ -1970,7 +1973,9 @@ pub struct TaskSpec {
   and without a ranking the choice is unchanged (the nearest halted CPU
   above the victim). On CPUs of unequal capacity one that is not smaller than
   the victim comes first, and a smaller one is asked when no such CPU is idle:
-  queued work never waits for a big CPU while another one idles. A thief leaves
+  queued work never waits for a big CPU while another one idles. Linux v7.4 lets
+  it wait until the big CPU is overloaded by the averages
+  (`update_sd_pick_busiest`, `sgc->min_capacity`). A thief leaves
   a deadline task that gets more done on the victim, but only if the victim gets
   to it soon (`deadline::kept_by`): not when the victim runs one with an earlier
   deadline (`find_later_rq` takes a smaller CPU that is free then) or does not
@@ -1998,18 +2003,21 @@ pub struct TaskSpec {
   (`scheduler/src/cpu_capacity/misfit.rs`; Linux `update_misfit_status`,
   `group_misfit_task`), whether or not other tasks are queued beside it: a task
   that no longer fits its CPU and may use a bigger one. The idle CPUs balance for
-  it in the order of `_nohz_idle_balance`: the first idle CPU of the machine
+  it in the order of `_nohz_idle_balance`: the first CPU on an idle core of the
+  machine, or without one the first idle CPU (`find_new_ilb`),
   looks after all of them, from the one after itself on, and itself last. Each
   goes up its domains (threads, cache, node, nodes) until in one of them another
   CPU of its group is the one to balance (`should_we_balance`). In a domain
   whose CPUs differ it takes the misfit with the most load from the group with
-  the biggest one, if its own group has spare capacity, it has more than about
+  the biggest one, if its own core is idle (`dst_core_idle`) and its own group has
+  spare capacity, it has more than about
   5% more left than any CPU of that group, and no group is overloaded. In a
   domain of equal CPUs it takes a task that is alone on a CPU which has lost more
   than a seventh of its capacity (`sched_reduced_capacity`), if it has as much
   more left. The first CPU whose pass ends at this task is the destination, at
-  once (`migrate_misfit`). It is not always the biggest one, and it may be the
-  other thread of a busy core. A CPU that runs out of work and finds none queued
+  once (`migrate_misfit`). It is not always the biggest one, and in a domain of
+  equal CPUs it may be the other thread of a busy core. A CPU that runs out of
+  work and finds none queued
   makes the same pass for itself (`sched_balance_newidle`), without
   `should_we_balance`, and leaves its number with the CPU that has the task,
   whose next tick answers.
