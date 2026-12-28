@@ -750,9 +750,9 @@ fn __test_set_entered(on: bool) {
 
 /// Whether this sleep is one in which the hardware can reach its deepest state:
 /// every CPU has a deep idle state, and graphics has given up the display engine
-/// ([`crate::lps0::set_display_off`]).
+/// ([`suspend::set_display_engine_off`]).
 pub fn can_reach_deepest_state() -> bool {
-    cpus::all_have_a_deep_state() && crate::lps0::display_off()
+    cpus::all_have_a_deep_state() && suspend::display_engine_off()
 }
 
 #[path = "s2idle_cpus.rs"]

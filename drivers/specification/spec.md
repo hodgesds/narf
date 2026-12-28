@@ -1031,7 +1031,7 @@ device.
 `amd_pmc` hands the RTC's alarm to Cezanne's PMFW (`amd_pmc_verify_czn_rtc`) when
 the sleep can reach S0i3 (`narf_power::s2idle::can_reach_deepest_state`): every
 CPU has a deep idle state and graphics has turned the display engine off
-(`narf_power::lps0::set_display_off`). The PMFW's timer wakes from S0i3 only. In a
+(`narf_power::suspend::set_display_engine_off`). The PMFW's timer wakes from S0i3 only. In a
 lighter sleep the RTC's own interrupt stays on and wakes the machine. Linux hands
 the alarm over in every suspend-to-idle.
 

@@ -396,22 +396,6 @@ fn register_params() {
     param("check_lps0_constraints", &CHECK_CONSTRAINTS);
 }
 
-/// Whether graphics has turned the display engine off for this sleep.
-static DISPLAY_OFF: AtomicBool = AtomicBool::new(false);
-
-/// The graphics driver says in its suspend whether it has turned the display
-/// engine off, without which the hardware does not reach its deepest state.
-/// Nobody has said so when a suspend-to-idle begins, and a driver that leaves
-/// the panel on need not call this. What Linux takes for granted depends on it:
-/// see [`crate::s2idle::can_reach_deepest_state`].
-pub fn set_display_off(off: bool) {
-    DISPLAY_OFF.store(off, Ordering::Release);
-}
-
-pub(crate) fn display_off() -> bool {
-    DISPLAY_OFF.load(Ordering::Acquire)
-}
-
 /// `validate_dsm`: function 0 must return a buffer of one to four bytes,
 /// read as the function mask.
 fn validate(dsm: &mut impl Dsm, uuid: [u8; 16], revision: u64) -> Option<u32> {
@@ -543,7 +527,6 @@ fn device() -> Option<(String, Lps0)> {
 /// they are to be checked. Only once, "because failures to do so usually are
 /// sticky".
 pub fn begin() {
-    set_display_off(false);
     if !CHECK_CONSTRAINTS.load(Ordering::Acquire)
         || !matches!(&*CONSTRAINTS.lock(), Constraints::Unread)
     {

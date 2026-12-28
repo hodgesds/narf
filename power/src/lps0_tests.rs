@@ -219,19 +219,3 @@ fn lps0_names_the_device_that_is_up() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("power/lps0", lps0_names_the_device_that_is_up);
-
-/// A sleep begins with the display engine on, until the graphics driver turns it
-/// off.
-fn lps0_display_is_on_when_a_sleep_begins() -> TestResult {
-    set_display_off(true);
-    begin();
-    let on = !display_off();
-    set_display_off(true);
-    let off = display_off();
-    set_display_off(false);
-    if !on || !off {
-        return TestResult::Fail("the state of the last sleep was kept");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("power/lps0", lps0_display_is_on_when_a_sleep_begins);

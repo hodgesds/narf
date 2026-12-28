@@ -1048,7 +1048,6 @@ pub fn register(handler: &'static dyn Handler);   // acpi_register_lps0_dev
 pub fn has_handler(name: &str) -> bool;
 pub fn begin();                      // acpi_s2idle_begin_lps0
 pub fn prepare_late(); pub fn check(); pub fn restore_early();
-pub fn set_display_off(off: bool);   // by the graphics driver
 ```
 
 `setup` attaches the first device whose `_HID` or `_CID` is `PNP0D80`. The
@@ -1281,7 +1280,7 @@ serve its tasks up to then.
 
 `can_reach_deepest_state()` says whether the hardware can reach its deepest state
 in this sleep: every CPU has such an idle state, and the graphics driver has said
-in its suspend that the display engine is off (`lps0::set_display_off`). Each
+in its suspend that the display engine is off (`suspend::set_display_engine_off`). Each
 sleep begins with the display engine on.
 
 From the devices' noirq suspend to their noirq resume no device interrupt runs a
