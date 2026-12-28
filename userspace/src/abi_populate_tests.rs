@@ -20,6 +20,7 @@
 //! address space, real syscall dispatch — the same harness shape as
 //! `abi_readahead_tests`, whose fixture this file's is copied from.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use core::future::Future;
 
@@ -203,7 +204,7 @@ fn with_fat_file(
     })
 }
 
-fn install_rdwr(ops: &Arc<dyn FileOps>) -> Result<u64, &'static str> {
+fn install_rdwr(ops: &TcbArc<dyn FileOps>) -> Result<u64, &'static str> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {

@@ -171,7 +171,7 @@ fn run_io<T>(
     host::block_on(f).map_err(|e| format!("{what}: {e:?}"))
 }
 
-fn write_all(file: &Arc<dyn FileOps>, offset: u64, data: &[u8]) -> Result<(), String> {
+fn write_all(file: &TcbArc<dyn FileOps>, offset: u64, data: &[u8]) -> Result<(), String> {
     let mut done = 0usize;
     while done < data.len() {
         let n = run_io("write", file.write(offset + done as u64, &data[done..]))?;
@@ -186,7 +186,7 @@ fn write_all(file: &Arc<dyn FileOps>, offset: u64, data: &[u8]) -> Result<(), St
 struct Mounted {
     dev: TcbArc<GateDev>,
     fs: TcbArc<dyn FsInstance>,
-    dir: Arc<dyn DirOps>,
+    dir: TcbArc<dyn DirOps>,
 }
 
 impl Mounted {
@@ -199,7 +199,7 @@ impl Mounted {
         Ok(Self { dev, fs, dir })
     }
 
-    fn create(&self, name: &str) -> Result<Arc<dyn FileOps>, String> {
+    fn create(&self, name: &str) -> Result<TcbArc<dyn FileOps>, String> {
         run_io(&format!("create {name}"), self.dir.create(name))
     }
 

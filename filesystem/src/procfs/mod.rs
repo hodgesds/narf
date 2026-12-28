@@ -24,6 +24,7 @@
 //! (`install_proc_hooks`); without the hooks installed, /proc/[pid]
 //! lookups return NotFound and /proc/self resolves to pid 0.
 
+use narf_lib::tcb_arena::TcbArc;
 use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::boxed::Box;
 use alloc::format;
@@ -411,7 +412,7 @@ pub struct ProcFdSnapshot {
 /// The open file a [`ProcFdSnapshot`] describes. Two are equal when they
 /// are the same open file.
 #[derive(Clone, Default)]
-pub struct ProcFdFile(pub Option<Arc<dyn FileOps>>);
+pub struct ProcFdFile(pub Option<TcbArc<dyn FileOps>>);
 impl fmt::Debug for ProcFdFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(if self.0.is_some() {
@@ -424,7 +425,7 @@ impl fmt::Debug for ProcFdFile {
 impl PartialEq for ProcFdFile {
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
-            (Some(a), Some(b)) => core::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)),
+            (Some(a), Some(b)) => core::ptr::addr_eq(TcbArc::as_ptr(a), TcbArc::as_ptr(b)),
             (None, None) => true,
             _ => false,
         }
@@ -1210,7 +1211,7 @@ pub(crate) fn hook_fd_pidfd_pid(pid: u64, fd: u32) -> Option<u64> {
 }
 
 /// The open file behind fd `fd` of `pid`, for its `show_fdinfo`.
-pub(crate) fn hook_fd_file(pid: u64, fd: u32) -> Option<Arc<dyn FileOps>> {
+pub(crate) fn hook_fd_file(pid: u64, fd: u32) -> Option<TcbArc<dyn FileOps>> {
     let v = FD_PATH_HOOK.load(Ordering::Acquire);
     if v == 0 {
         return None;
@@ -1295,7 +1296,7 @@ impl NsIdMapFile {
 
 /// Capture the target namespace and opener credentials for this open file:
 /// `(task, file, write, inode)`.
-type IdMapOpenFn = fn(u64, NsIdMapFile, bool, u64) -> Result<Arc<dyn FileOps>, FsError>;
+type IdMapOpenFn = fn(u64, NsIdMapFile, bool, u64) -> Result<TcbArc<dyn FileOps>, FsError>;
 /// `pid -> host-absolute owner uid/gid` for user-namespace proc files.
 type IdMapOwnersFn = fn(u64) -> Option<(u32, u32)>;
 
@@ -1321,7 +1322,7 @@ pub mod ns_tag {
 }
 
 /// Open `/proc/<pid>/timens_offsets`: `(process, inode, owners)`.
-pub type TimensOffsetsOpenFn = fn(u64, u64, (u32, u32)) -> Arc<dyn FileOps>;
+pub type TimensOffsetsOpenFn = fn(u64, u64, (u32, u32)) -> TcbArc<dyn FileOps>;
 /// How far the reader's time namespace moves the time since boot, in ns.
 pub type BoottimeOffsetFn = fn() -> i64;
 
@@ -1484,7 +1485,7 @@ fn hook_ns_idmap_open(
     file: NsIdMapFile,
     write: bool,
     ino: u64,
-) -> Result<Arc<dyn FileOps>, FsError> {
+) -> Result<TcbArc<dyn FileOps>, FsError> {
     let v = NS_IDMAP_OPEN_HOOK.load(Ordering::Acquire);
     if v == 0 {
         return Err(FsError::Unsupported);
@@ -1795,7 +1796,7 @@ pub trait ProcFile: Send + Sync + core::fmt::Debug {
     /// instance then serves every read and write on the descriptor. The
     /// default `None` keeps the shared adapter, which calls [`Self::read`]
     /// afresh for every read.
-    fn open(&self, _ino: u64, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open(&self, _ino: u64, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         Ok(None)
     }
 }
@@ -2092,7 +2093,7 @@ impl FileOps for ProcDynFile {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         proc_attrs()
     }
-    fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         self.file.open(self.ino, write)
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
@@ -2466,7 +2467,7 @@ fn shared_file(
     thread: Option<u64>,
     name: &str,
     ino: u64,
-) -> Result<Arc<dyn FileOps>, FsError> {
+) -> Result<TcbArc<dyn FileOps>, FsError> {
     if let Some(file) = NsIdMapFile::named(name) {
         return try_proc_file_node(ProcIdMapFile {
             pid,
@@ -2492,20 +2493,20 @@ fn shared_file(
 }
 
 /// A subdirectory that both have.
-fn shared_dir(pid: u64, task: u64, name: &str, ino: u64) -> Result<Arc<dyn DirOps>, FsError> {
+fn shared_dir(pid: u64, task: u64, name: &str, ino: u64) -> Result<TcbArc<dyn DirOps>, FsError> {
     Ok(match name {
-        "fd" => Arc::new(pid_ext::ProcFdDir { pid, task, ino }),
+        "fd" => TcbArc::new(pid_ext::ProcFdDir { pid, task, ino }),
         "fdinfo" => {
             // `proc_fdinfo_permission`.
             task_ops::may_access(task)?;
-            Arc::new(pid_ext::ProcFdInfoDir { pid, task, ino })
+            TcbArc::new(pid_ext::ProcFdInfoDir { pid, task, ino })
         }
-        "net" => Arc::new(ProcPidNetDir {
+        "net" => TcbArc::new(ProcPidNetDir {
             outer_id: task,
             ino,
         }),
-        "ns" => Arc::new(ProcNsDir { pid, task, ino }),
-        "attr" => Arc::new(ProcAttrDir { pid, ino }),
+        "ns" => TcbArc::new(ProcNsDir { pid, task, ino }),
+        "attr" => TcbArc::new(ProcAttrDir { pid, ino }),
         _ => return Err(FsError::NotFound),
     })
 }
@@ -2529,7 +2530,7 @@ impl FileOps for ProcPidFile {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         proc_attrs()
     }
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         if !self.shows_memory() {
             return Ok(None);
         }
@@ -2539,7 +2540,7 @@ impl FileOps for ProcPidFile {
         } else {
             file.mm.open_maps(self.task)?;
         }
-        Ok(Some(Arc::new(file)))
+        Ok(Some(TcbArc::new(file)))
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         let pid = self.pid;
@@ -2791,12 +2792,12 @@ struct ProcPidDir {
     thread: Option<u64>,
 }
 
-fn try_proc_file_node<T>(node: T) -> Result<Arc<dyn FileOps>, FsError>
+fn try_proc_file_node<T>(node: T) -> Result<TcbArc<dyn FileOps>, FsError>
 where
     T: FileOps + 'static,
 {
-    Arc::try_new(node)
-        .map(|node| node as Arc<dyn FileOps>)
+    TcbArc::try_new(node)
+        .map(|node| node as TcbArc<dyn FileOps>)
         .map_err(|_| FsError::OutOfMemory)
 }
 
@@ -2826,7 +2827,7 @@ impl DirOps for ProcPidDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         proc_attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         self.try_lookup(name).ok()
     }
     /// Allocate the synthetic node for a single per-pid entry.
@@ -2836,7 +2837,7 @@ impl DirOps for ProcPidDir {
     /// tasks.  `Arc::new` invokes the infallible allocation path and turns a
     /// recoverable lookup failure into a kernel abort.  Keep the allocation
     /// fallible and preserve ENOMEM through the async VFS lookup surface.
-    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         let ino = pid_entry_ino(self.task, name);
         // Subdirectory markers — resolve_async calls lookup_dir next.
         if name == "task" {
@@ -2866,12 +2867,12 @@ impl DirOps for ProcPidDir {
             None => shared_file(self.pid, self.task, self.thread, name, ino),
         }
     }
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         self.try_lookup_dir(name).ok()
     }
-    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         if name == "task" {
-            return Ok(Arc::new(pid_ext::ProcTaskDir { pid: self.pid }));
+            return Ok(TcbArc::new(pid_ext::ProcTaskDir { pid: self.pid }));
         }
         shared_dir(self.pid, self.task, name, pid_entry_ino(self.task, name))
     }
@@ -2935,15 +2936,15 @@ impl DirOps for ProcNsDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         proc_attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let tag = NS_NAMES.iter().find(|(n, _)| *n == name)?.1;
-        Some(Arc::new(ProcNsLink {
+        Some(TcbArc::new(ProcNsLink {
             task: self.task,
             tag,
             ino: proc_pid_ino(self.ino, name),
         }))
     }
-    fn lookup_dir(&self, _name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn DirOps>> {
         None
     }
     fn iter(&self) -> Box<dyn Iterator<Item = DirEntry> + '_> {
@@ -3028,9 +3029,9 @@ impl DirOps for ProcAttrDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         proc_attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         if ATTR_NAMES.contains(&name) {
-            Some(Arc::new(ProcAttrFile {
+            Some(TcbArc::new(ProcAttrFile {
                 task: self.pid,
                 ino: proc_pid_ino(self.ino, name),
             }))
@@ -3038,7 +3039,7 @@ impl DirOps for ProcAttrDir {
             None
         }
     }
-    fn lookup_dir(&self, _name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn DirOps>> {
         None
     }
     fn iter(&self) -> Box<dyn Iterator<Item = DirEntry> + '_> {
@@ -3107,7 +3108,7 @@ impl FileOps for ProcIdMapFile {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         proc_attrs()
     }
-    fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         hook_ns_idmap_open(self.task, self.file, write, self.ino).map(Some)
     }
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
@@ -3154,7 +3155,7 @@ impl FileOps for ProcTimensOffsets {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         proc_attrs()
     }
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         Ok(Some((self.open)(self.pid, self.ino, self.owners())))
     }
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
@@ -3192,49 +3193,49 @@ impl DirOps for ProcRoot {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         proc_attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         match name {
-            "cpuinfo" => Some(Arc::new(ProcStaticFile {
+            "cpuinfo" => Some(TcbArc::new(ProcStaticFile {
                 name: "cpuinfo",
                 gen: gen_cpuinfo,
             })),
-            "meminfo" => Some(Arc::new(ProcStaticFile {
+            "meminfo" => Some(TcbArc::new(ProcStaticFile {
                 name: "meminfo",
                 gen: gen_meminfo,
             })),
-            "mounts" => Some(Arc::new(ProcStaticFile {
+            "mounts" => Some(TcbArc::new(ProcStaticFile {
                 name: "mounts",
                 gen: gen_mounts,
             })),
-            "uptime" => Some(Arc::new(ProcStaticFile {
+            "uptime" => Some(TcbArc::new(ProcStaticFile {
                 name: "uptime",
                 gen: gen_uptime,
             })),
-            "version" => Some(Arc::new(ProcStaticFile {
+            "version" => Some(TcbArc::new(ProcStaticFile {
                 name: "version",
                 gen: gen_version,
             })),
-            "cmdline" => Some(Arc::new(ProcStaticFile {
+            "cmdline" => Some(TcbArc::new(ProcStaticFile {
                 name: "cmdline",
                 gen: gen_cmdline,
             })),
-            "loadavg" => Some(Arc::new(ProcStaticFile {
+            "loadavg" => Some(TcbArc::new(ProcStaticFile {
                 name: "loadavg",
                 gen: gen_loadavg,
             })),
-            "filesystems" => Some(Arc::new(ProcStaticFile {
+            "filesystems" => Some(TcbArc::new(ProcStaticFile {
                 name: "filesystems",
                 gen: gen_filesystems,
             })),
-            "partitions" => Some(Arc::new(ProcStaticFile {
+            "partitions" => Some(TcbArc::new(ProcStaticFile {
                 name: "partitions",
                 gen: gen_partitions,
             })),
-            "sched" => Some(Arc::new(ProcStaticFile {
+            "sched" => Some(TcbArc::new(ProcStaticFile {
                 name: "sched",
                 gen: gen_sched,
             })),
-            "stat" => Some(Arc::new(ProcStaticFile {
+            "stat" => Some(TcbArc::new(ProcStaticFile {
                 name: "stat",
                 gen: gen_stat,
             })),
@@ -3243,30 +3244,30 @@ impl DirOps for ProcRoot {
             // via lookup_dir("pressure"). Static (no feature gate) so
             // it is always present, like meminfo — systemd's
             // memory-pressure event source needs it to exist.
-            "pressure" => Some(Arc::new(ProcDirMarker::new(proc_static_ino(
+            "pressure" => Some(TcbArc::new(ProcDirMarker::new(proc_static_ino(
                 PROC_ROOT_INO,
                 "pressure",
             )))),
-            "self" => Some(Arc::new(ProcSelfSymlink)),
+            "self" => Some(TcbArc::new(ProcSelfSymlink)),
             // /proc/thread-self is a magic symlink (like /proc/self) that
             // resolves to `<tgid>/task/<tid>` of the CALLING thread.
             // The symlink stat is Symlink; readlink returns the formatted
             // string; descending into it resolves via ProcTaskDir.
             // Linux ref: `fs/proc/self.c` `proc_thread_self_get_link` (6.9).
             // [[proc-magic-links]]
-            "thread-self" => Some(Arc::new(ProcThreadSelf)),
+            "thread-self" => Some(TcbArc::new(ProcThreadSelf)),
             _ => {
                 // Dynamic registry — file or directory marker. The
                 // dir marker keeps resolve_async happy so it'll
                 // then descend via lookup_dir afterwards.
                 if let Some(snap) = lookup_registry(&[name]) {
                     return Some(match snap {
-                        ProcNodeSnapshot::File(f) => Arc::new(ProcDynFile {
+                        ProcNodeSnapshot::File(f) => TcbArc::new(ProcDynFile {
                             file: f,
                             ino: registry_ino(&[name]),
-                        }) as Arc<dyn FileOps>,
+                        }) as TcbArc<dyn FileOps>,
                         ProcNodeSnapshot::Dir(_) => {
-                            Arc::new(ProcDirMarker::new(registry_ino(&[name]))) as Arc<dyn FileOps>
+                            TcbArc::new(ProcDirMarker::new(registry_ino(&[name]))) as TcbArc<dyn FileOps>
                         }
                     });
                 }
@@ -3282,11 +3283,11 @@ impl DirOps for ProcRoot {
                     // otherwise answer for it as a one-thread process.
                     if let Some(tgid) = thread_group_of_visible_tid(n) {
                         let ino = pid_dir_ino(pid_resolve(n)?);
-                        return Some(Arc::new(ProcDirMarker::for_task(ino, tgid)));
+                        return Some(TcbArc::new(ProcDirMarker::for_task(ino, tgid)));
                     }
                     if let Some(pid) = pid_resolve(n) {
                         if task_info(pid, TaskInfoQuery::Identity).is_some() {
-                            return Some(Arc::new(ProcDirMarker::for_task(pid_dir_ino(pid), pid)));
+                            return Some(TcbArc::new(ProcDirMarker::for_task(pid_dir_ino(pid), pid)));
                         }
                     }
                 }
@@ -3294,14 +3295,14 @@ impl DirOps for ProcRoot {
             }
         }
     }
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         if name == "pressure" {
             // /proc/pressure — the PSI directory (cpu/memory/io).
-            return Some(Arc::new(pressure::ProcPressureDir));
+            return Some(TcbArc::new(pressure::ProcPressureDir));
         }
         if name == "self" {
             // /proc/self resolves to the calling task's in-namespace pid translated to outer pid.
-            return Some(Arc::new(ProcPidDir::of_process(self_outer_pid())));
+            return Some(TcbArc::new(ProcPidDir::of_process(self_outer_pid())));
         }
         if name == "thread-self" {
             // /proc/thread-self → <tgid>/task/<tid> of the CALLING thread
@@ -3316,7 +3317,7 @@ impl DirOps for ProcRoot {
         // Registry-backed subdirectory (e.g. "net").
         let snap = lookup_registry(&[name]);
         if matches!(snap, Some(ProcNodeSnapshot::Dir(_))) {
-            return Some(Arc::new(ProcDynamicDir {
+            return Some(TcbArc::new(ProcDynamicDir {
                 path_components: alloc::vec![String::from(name)],
             }));
         }
@@ -3325,7 +3326,7 @@ impl DirOps for ProcRoot {
         // validate liveness before materialising the dir keyed on the outer id.
         if let Ok(n) = name.parse::<u64>() {
             if let Some(tgid) = thread_group_of_visible_tid(n) {
-                return Some(Arc::new(ProcPidDir {
+                return Some(TcbArc::new(ProcPidDir {
                     pid: tgid,
                     task: pid_resolve(n)?,
                     thread: Some(n),
@@ -3333,7 +3334,7 @@ impl DirOps for ProcRoot {
             }
             if let Some(pid) = pid_resolve(n) {
                 if task_info(pid, TaskInfoQuery::Identity).is_some() {
-                    return Some(Arc::new(ProcPidDir::of_process(pid)));
+                    return Some(TcbArc::new(ProcPidDir::of_process(pid)));
                 }
             }
         }
@@ -3556,7 +3557,7 @@ impl DirOps for ProcDynamicDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         proc_attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let mut path: Vec<&str> = self.path_components.iter().map(String::as_str).collect();
         let name = sys_net::component_of(&path, name)?;
         path.push(&name);
@@ -3568,14 +3569,14 @@ impl DirOps for ProcDynamicDir {
             Some(ProcNodeSnapshot::File(file)) if !in_callers_net(file.as_ref()) => None,
             Some(ProcNodeSnapshot::File(file)) => {
                 let file = file.net_view(None).unwrap_or(file);
-                Some(Arc::new(ProcDynFile { file, ino }))
+                Some(TcbArc::new(ProcDynFile { file, ino }))
             }
-            Some(ProcNodeSnapshot::Dir(_)) => Some(Arc::new(ProcDirMarker::new(ino))),
+            Some(ProcNodeSnapshot::Dir(_)) => Some(TcbArc::new(ProcDirMarker::new(ino))),
             None => None,
         }
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let mut path: Vec<&str> = self.path_components.iter().map(String::as_str).collect();
         let name = sys_net::component_of(&path, name)?;
         path.push(&name);
@@ -3585,7 +3586,7 @@ impl DirOps for ProcDynamicDir {
         if matches!(lookup_registry(&path), Some(ProcNodeSnapshot::Dir(_))) {
             let mut child_components = self.path_components.clone();
             child_components.push(name);
-            return Some(Arc::new(ProcDynamicDir {
+            return Some(TcbArc::new(ProcDynamicDir {
                 path_components: child_components,
             }));
         }
@@ -3656,18 +3657,18 @@ impl DirOps for ProcPidNetDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         proc_attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let path = ["net", name];
         let ProcNodeSnapshot::File(provider) = lookup_registry(&path)? else {
             return None;
         };
         let file = provider.net_view(Some(self.outer_id))?;
-        Some(Arc::new(ProcDynFile {
+        Some(TcbArc::new(ProcDynFile {
             file,
             ino: registry_ino(&path),
         }))
     }
-    fn lookup_dir(&self, _name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn DirOps>> {
         None
     }
     fn iter(&self) -> Box<dyn Iterator<Item = DirEntry> + '_> {
@@ -3720,8 +3721,8 @@ pub fn poll_once<F: core::future::Future>(fut: F) -> Option<F::Output> {
 pub struct ProcFs;
 
 impl FsInstance for ProcFs {
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(ProcRoot)
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::new(ProcRoot)
     }
     fn name(&self) -> &str {
         // Linux exposes "proc" as the filesystem type in mountinfo,
@@ -5324,7 +5325,7 @@ kernel_test_in!(
 /// root and returns non-empty content. This verifies the refactor
 /// didn't break the existing surface that tools depend on.
 fn smoke_static_cpuinfo_still_works() -> TestResult {
-    let root: Arc<dyn DirOps> = Arc::new(ProcRoot);
+    let root: TcbArc<dyn DirOps> = TcbArc::new(ProcRoot);
     let f = match root.lookup("cpuinfo") {
         Some(f) => f,
         None => return TestResult::Fail("cpuinfo lookup returned None"),

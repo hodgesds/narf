@@ -3,13 +3,14 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Builtin device nodes, including mountpoints and optional driver delegates.
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 pub(super) struct Entry {
     pub name: &'static str,
     pub file_type: FileType,
-    pub file: fn() -> Option<Arc<dyn FileOps>>,
-    pub directory: fn() -> Option<Arc<dyn DirOps>>,
+    pub file: fn() -> Option<TcbArc<dyn FileOps>>,
+    pub directory: fn() -> Option<TcbArc<dyn DirOps>>,
     pub visible: fn() -> bool,
 }
 
@@ -18,21 +19,21 @@ pub(super) const ENTRIES: &[Entry] = &[
         name: "net",
         file_type: FileType::Dir,
         file: || None,
-        directory: || Some(Arc::new(crate::devfs_misc::DevNetDir)),
+        directory: || Some(TcbArc::new(crate::devfs_misc::DevNetDir)),
         visible: || true,
     },
     Entry {
         name: "mapper",
         file_type: FileType::Dir,
         file: || None,
-        directory: || Some(Arc::new(crate::device_mapper::MapperDir)),
+        directory: || Some(TcbArc::new(crate::device_mapper::MapperDir)),
         visible: || true,
     },
     Entry {
         name: "fd",
         file_type: FileType::Symlink,
         file: || {
-            Some(Arc::new(DevSymlink {
+            Some(TcbArc::new(DevSymlink {
                 target: "/proc/self/fd".into(),
                 inode: named_inode("fd", 2),
             }))
@@ -44,7 +45,7 @@ pub(super) const ENTRIES: &[Entry] = &[
         name: "stdin",
         file_type: FileType::Symlink,
         file: || {
-            Some(Arc::new(DevSymlink {
+            Some(TcbArc::new(DevSymlink {
                 target: "/proc/self/fd/0".into(),
                 inode: named_inode("stdin", 2),
             }))
@@ -56,7 +57,7 @@ pub(super) const ENTRIES: &[Entry] = &[
         name: "stdout",
         file_type: FileType::Symlink,
         file: || {
-            Some(Arc::new(DevSymlink {
+            Some(TcbArc::new(DevSymlink {
                 target: "/proc/self/fd/1".into(),
                 inode: named_inode("stdout", 2),
             }))
@@ -68,7 +69,7 @@ pub(super) const ENTRIES: &[Entry] = &[
         name: "stderr",
         file_type: FileType::Symlink,
         file: || {
-            Some(Arc::new(DevSymlink {
+            Some(TcbArc::new(DevSymlink {
                 target: "/proc/self/fd/2".into(),
                 inode: named_inode("stderr", 2),
             }))
@@ -80,7 +81,7 @@ pub(super) const ENTRIES: &[Entry] = &[
         name: "rtc",
         file_type: FileType::Symlink,
         file: || {
-            Some(Arc::new(DevSymlink {
+            Some(TcbArc::new(DevSymlink {
                 target: "/dev/rtc0".into(),
                 inode: named_inode("rtc", 2),
             }))
@@ -91,56 +92,56 @@ pub(super) const ENTRIES: &[Entry] = &[
     Entry {
         name: "null",
         file_type: FileType::Special,
-        file: || Some(Arc::new(DevNull)),
+        file: || Some(TcbArc::new(DevNull)),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "zero",
         file_type: FileType::Special,
-        file: || Some(Arc::new(DevZero)),
+        file: || Some(TcbArc::new(DevZero)),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "full",
         file_type: FileType::Special,
-        file: || Some(Arc::new(crate::devfs_misc::DevFull)),
+        file: || Some(TcbArc::new(crate::devfs_misc::DevFull)),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "vhost-net",
         file_type: FileType::Special,
-        file: || Some(Arc::new(crate::devfs_misc::DevVhost::new(0))),
+        file: || Some(TcbArc::new(crate::devfs_misc::DevVhost::new(0))),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "vhost-vsock",
         file_type: FileType::Special,
-        file: || Some(Arc::new(crate::devfs_misc::DevVhost::new(1))),
+        file: || Some(TcbArc::new(crate::devfs_misc::DevVhost::new(1))),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "vhost-scsi",
         file_type: FileType::Special,
-        file: || Some(Arc::new(crate::devfs_misc::DevVhost::new(2))),
+        file: || Some(TcbArc::new(crate::devfs_misc::DevVhost::new(2))),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "loop-control",
         file_type: FileType::Special,
-        file: || Some(Arc::new(crate::devfs_loop::DevLoopControl)),
+        file: || Some(TcbArc::new(crate::devfs_loop::DevLoopControl)),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "btrfs-control",
         file_type: FileType::Special,
-        file: || Some(Arc::new(crate::devfs_misc::DevBtrfsControl)),
+        file: || Some(TcbArc::new(crate::devfs_misc::DevBtrfsControl)),
         directory: || None,
         visible: || true,
     },
@@ -149,7 +150,7 @@ pub(super) const ENTRIES: &[Entry] = &[
         file_type: FileType::Special,
         file: || {
             if crate::devfs_kvm::backend_present() {
-                Some(Arc::new(crate::devfs_kvm::KvmFile::system()))
+                Some(TcbArc::new(crate::devfs_kvm::KvmFile::system()))
             } else {
                 None
             }
@@ -160,98 +161,98 @@ pub(super) const ENTRIES: &[Entry] = &[
     Entry {
         name: "random",
         file_type: FileType::Special,
-        file: || Some(Arc::new(DevBlockingRandom)),
+        file: || Some(TcbArc::new(DevBlockingRandom)),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "urandom",
         file_type: FileType::Special,
-        file: || Some(Arc::new(DevRandom)),
+        file: || Some(TcbArc::new(DevRandom)),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "hwrng",
         file_type: FileType::Special,
-        file: || Some(Arc::new(crate::devfs_hwrng::DevHwRng)),
+        file: || Some(TcbArc::new(crate::devfs_hwrng::DevHwRng)),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "kmsg",
         file_type: FileType::Special,
-        file: || Some(Arc::new(DevKmsg::new())),
+        file: || Some(TcbArc::new(DevKmsg::new())),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "console",
         file_type: FileType::Special,
-        file: || Some(Arc::new(DevConsole::node(ConsoleNodeKind::Console))),
+        file: || Some(TcbArc::new(DevConsole::node(ConsoleNodeKind::Console))),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "tty",
         file_type: FileType::Special,
-        file: || Some(Arc::new(DevConsole::node(ConsoleNodeKind::CurrentTty))),
+        file: || Some(TcbArc::new(DevConsole::node(ConsoleNodeKind::CurrentTty))),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "tty0",
         file_type: FileType::Special,
-        file: || Some(Arc::new(DevConsole::node(ConsoleNodeKind::Virtual(0)))),
+        file: || Some(TcbArc::new(DevConsole::node(ConsoleNodeKind::Virtual(0)))),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "tty1",
         file_type: FileType::Special,
-        file: || Some(Arc::new(DevConsole::node(ConsoleNodeKind::Virtual(1)))),
+        file: || Some(TcbArc::new(DevConsole::node(ConsoleNodeKind::Virtual(1)))),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "ttyS0",
         file_type: FileType::Special,
-        file: || Some(Arc::new(DevConsole::node(ConsoleNodeKind::Serial(0)))),
+        file: || Some(TcbArc::new(DevConsole::node(ConsoleNodeKind::Serial(0)))),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "ptmx",
         file_type: FileType::Special,
-        file: || Some(Arc::new(crate::devfs_pty::DevTmpfsPtmx)),
+        file: || Some(TcbArc::new(crate::devfs_pty::DevTmpfsPtmx)),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "uinput",
         file_type: FileType::Special,
-        file: || Some(Arc::new(crate::devfs_input::UinputControlFile::new())),
+        file: || Some(TcbArc::new(crate::devfs_input::UinputControlFile::new())),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "uhid",
         file_type: FileType::Special,
-        file: || Some(Arc::new(crate::devfs_uhid::UhidFile::new())),
+        file: || Some(TcbArc::new(crate::devfs_uhid::UhidFile::new())),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "fuse",
         file_type: FileType::Special,
-        file: || Some(Arc::new(DevFuseNode)),
+        file: || Some(TcbArc::new(DevFuseNode)),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "rtc0",
         file_type: FileType::Special,
-        file: || Some(Arc::new(crate::devfs_rtc::DevRtc)),
+        file: || Some(TcbArc::new(crate::devfs_rtc::DevRtc)),
         directory: || None,
         visible: || true,
     },
@@ -260,7 +261,7 @@ pub(super) const ENTRIES: &[Entry] = &[
         file_type: FileType::Special,
         file: || {
             if FB0_NODE.lock().is_some() {
-                Some(Arc::new(DevFb0Proxy))
+                Some(TcbArc::new(DevFb0Proxy))
             } else {
                 None
             }
@@ -273,7 +274,7 @@ pub(super) const ENTRIES: &[Entry] = &[
         file_type: FileType::Special,
         file: || {
             if TPM0_NODE.lock().is_some() {
-                Some(Arc::new(DevTpm0Proxy))
+                Some(TcbArc::new(DevTpm0Proxy))
             } else {
                 None
             }
@@ -286,7 +287,7 @@ pub(super) const ENTRIES: &[Entry] = &[
         file_type: FileType::Special,
         file: || {
             if TPMRM0_NODE.lock().is_some() {
-                Some(Arc::new(DevTpmRm0Proxy))
+                Some(TcbArc::new(DevTpmRm0Proxy))
             } else {
                 None
             }
@@ -298,42 +299,42 @@ pub(super) const ENTRIES: &[Entry] = &[
         name: "pts",
         file_type: FileType::Dir,
         file: || None,
-        directory: || Some(Arc::new(DevEmptyDir { inode: 3 })),
+        directory: || Some(TcbArc::new(DevEmptyDir { inode: 3 })),
         visible: || true,
     },
     Entry {
         name: "shm",
         file_type: FileType::Dir,
         file: || None,
-        directory: || Some(Arc::new(DevEmptyDir { inode: 4 })),
+        directory: || Some(TcbArc::new(DevEmptyDir { inode: 4 })),
         visible: || true,
     },
     Entry {
         name: "mqueue",
         file_type: FileType::Dir,
         file: || None,
-        directory: || Some(Arc::new(DevEmptyDir { inode: 5 })),
+        directory: || Some(TcbArc::new(DevEmptyDir { inode: 5 })),
         visible: || true,
     },
     Entry {
         name: "hugepages",
         file_type: FileType::Dir,
         file: || None,
-        directory: || Some(Arc::new(DevEmptyDir { inode: 6 })),
+        directory: || Some(TcbArc::new(DevEmptyDir { inode: 6 })),
         visible: || true,
     },
     Entry {
         name: "disk",
         file_type: FileType::Dir,
         file: || None,
-        directory: || Some(Arc::new(crate::devfs_block::DevDiskDir)),
+        directory: || Some(TcbArc::new(crate::devfs_block::DevDiskDir)),
         visible: || true,
     },
     Entry {
         name: "input",
         file_type: FileType::Dir,
         file: || None,
-        directory: || Some(Arc::new(crate::devfs_input::DevInputDir)),
+        directory: || Some(TcbArc::new(crate::devfs_input::DevInputDir)),
         visible: || true,
     },
     Entry {

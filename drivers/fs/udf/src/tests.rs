@@ -35,6 +35,7 @@
 //!   56, L_EA at 168, L_AD at 172, AD area starts at offset 176).
 //! - ECMA-167 §4/14.14.2 (long_ad — 16 bytes).
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -1129,7 +1130,7 @@ fn mount_udf_with_root(
     stream: &[u8],
     information_length: u64,
     extents: &[(u32, u32)],
-) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
+) -> Option<TcbArc<dyn narf_filesystem::DirOps>> {
     use narf_filesystem::FsInstance;
 
     const ROOT_FE: usize = 258 * SECTOR_SIZE;

@@ -20,6 +20,7 @@
 //! - They can hold each other after every descriptor is closed. [`collect`]
 //!   finds such sockets and empties their queues.
 
+use narf_lib::tcb_arena::TcbArc;
 use super::{RingInner, SockError, SocketFile, SocketState, AF_UNIX};
 use crate::ucounts::{Counted, Ucounts};
 use alloc::collections::BTreeMap;
@@ -36,7 +37,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 /// description and therefore must survive installation in the receiver.
 #[derive(Clone)]
 pub(crate) struct ScmRightsFile {
-    pub(crate) ops: Arc<dyn FileOps>,
+    pub(crate) ops: TcbArc<dyn FileOps>,
     pub(crate) status_flags: u32,
     pub(crate) description: Option<crate::fd::Description>,
 }
@@ -46,7 +47,7 @@ fn unix_socket(file: &ScmRightsFile) -> Option<&SocketFile> {
     socket_of(&file.ops)
 }
 
-fn socket_of(ops: &Arc<dyn FileOps>) -> Option<&SocketFile> {
+fn socket_of(ops: &TcbArc<dyn FileOps>) -> Option<&SocketFile> {
     ops.as_any()?
         .downcast_ref::<SocketFile>()
         .filter(|socket| socket.domain == AF_UNIX)
@@ -239,7 +240,7 @@ fn drop_files(files: Vec<ScmRightsFile>) {
 /// `ops`, taken from a descriptor, is about to be dropped. If it is a socket in
 /// flight, that may have been the last way to it but for the queues. While
 /// something else holds it too, such as another descriptor, it was not.
-pub(crate) fn note_close(ops: &Arc<dyn FileOps>) {
+pub(crate) fn note_close(ops: &TcbArc<dyn FileOps>) {
     if SOCKETS_IN_FLIGHT.load(Ordering::Acquire) == 0 {
         return;
     }

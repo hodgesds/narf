@@ -121,7 +121,7 @@ struct Area {
     /// `None` until `narf_memory` has the area.
     swap_type: Option<u8>,
     /// Keeps the inode in memory, and with it what `pin_blocks` left there.
-    file: Arc<dyn FileOps>,
+    file: TcbArc<dyn FileOps>,
     /// The device the I/O goes to.
     device: TcbArc<dyn BlockDeviceSync>,
     /// Keeps the superblock of a swap file alive on a mount that is detached
@@ -266,7 +266,7 @@ struct Reservation {
 impl Reservation {
     fn new(
         path: String,
-        file: Arc<dyn FileOps>,
+        file: TcbArc<dyn FileOps>,
         mount: Option<TcbArc<SuperActive>>,
     ) -> Result<Self, SwapOnError> {
         let device = file.swap_device().ok_or(SwapOnError::Invalid)?;
@@ -562,7 +562,7 @@ async fn sync_and_map(
 /// one that is under way then still goes through. Sleeps.
 pub fn activate(
     path: String,
-    file: Arc<dyn FileOps>,
+    file: TcbArc<dyn FileOps>,
     mount: Option<TcbArc<SuperActive>>,
     options: SwapOnOptions,
     in_use: impl FnOnce() -> bool,

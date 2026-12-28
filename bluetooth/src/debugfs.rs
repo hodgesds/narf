@@ -41,6 +41,7 @@
 //! NARF's pump uses fixed values for them, and a store nothing follows
 //! would be a lie.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -315,7 +316,7 @@ mod tests {
     use narf_filesystem::{FileOps, FsInstance};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
-    fn read_now(file: &Arc<dyn FileOps>) -> Option<String> {
+    fn read_now(file: &TcbArc<dyn FileOps>) -> Option<String> {
         use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
         fn raw_waker() -> RawWaker {
             unsafe fn clone(_: *const ()) -> RawWaker {

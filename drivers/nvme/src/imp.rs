@@ -55,6 +55,7 @@ mod tests_mq;
 mod tests_multi;
 mod tests_retry;
 
+use narf_lib::tcb_arena::TcbArc;
 use core::cell::UnsafeCell;
 use core::future::Future;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -6483,13 +6484,13 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
         if let Some(name) = names.get(index) {
             narf_filesystem::devfs::register_nvme_namespace(
                 name,
-                alloc::sync::Arc::new(chardev::NvmeNsCharDev::new(instance, ns.nsid)),
+                TcbArc::new(chardev::NvmeNsCharDev::new(instance, ns.nsid)),
             );
         }
     }
     narf_filesystem::devfs::register_nvme_controller(
         instance,
-        alloc::sync::Arc::new(chardev::NvmeCharDev::new(instance)),
+        TcbArc::new(chardev::NvmeCharDev::new(instance)),
         names,
     );
 }

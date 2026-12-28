@@ -154,7 +154,7 @@ fn dir_blocks(image: &Path, dir: &str) -> Result<DirBlocks, String> {
 }
 
 /// One operation on an open `/usr/lib`.
-type DirOp<'a> = dyn Fn(&Arc<dyn DirOps>) -> Result<(), String> + 'a;
+type DirOp<'a> = dyn Fn(&TcbArc<dyn DirOps>) -> Result<(), String> + 'a;
 
 /// A fresh mount of `image` with `/usr/lib` open, reads recorded from
 /// here on; `op` runs on it, then the volume is synced and let go. The
@@ -163,7 +163,7 @@ fn cold(
     image: &Path,
     blocks: &DirBlocks,
     bs: u64,
-    op: impl FnOnce(&Arc<dyn DirOps>) -> Result<(), String>,
+    op: impl FnOnce(&TcbArc<dyn DirOps>) -> Result<(), String>,
 ) -> Result<usize, String> {
     let dev = TcbArc::new(ReadLog::new(image));
     let fs = crate::narf::mount(dev.clone() as TcbArc<dyn BlockDeviceSync>)?;

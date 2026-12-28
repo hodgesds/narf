@@ -159,7 +159,7 @@ pub fn register_fs_factory(fs_type: FsType, factory: FsFactory);  // filesystem/
 
 ```rust
 pub trait FsInstance: Send + Sync + 'static {   // filesystem/src/lib.rs:782
-    fn root(&self) -> Arc<dyn DirOps>;           // :785
+    fn root(&self) -> TcbArc<dyn DirOps>;           // :785
     fn name(&self) -> &str;
 }
 ```
@@ -169,9 +169,9 @@ pub trait FsInstance: Send + Sync + 'static {   // filesystem/src/lib.rs:782
 
 ```rust
 pub trait DirOps: Send + Sync {                  // filesystem/src/lib.rs:678
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>>;              // :680 (required)
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>>;              // :680 (required)
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a>;      // :694 (required)
-    fn lookup_dir(&self, _name: &str) -> Option<Arc<dyn DirOps>> { None }  // default
+    fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn DirOps>> { None }  // default
     // async fallbacks (default to the sync method), and Stage-4 mutations
     // (create/mkdir/unlink/rmdir/symlink/rename) that default to Unsupported.
 }

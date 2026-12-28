@@ -210,7 +210,7 @@ impl FileOps for Plain {
     }
 }
 
-fn install_ops(ops: Arc<dyn FileOps>) -> Result<u32, &'static str> {
+fn install_ops(ops: TcbArc<dyn FileOps>) -> Result<u32, &'static str> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {

@@ -4,6 +4,7 @@
 
 //! Persist boot messages from the first successful writable root mount.
 
+use narf_lib::tcb_arena::TcbArc;
 use crate::{FileOps, FsError, FsInstance};
 use alloc::{format, sync::Arc};
 use core::fmt::Write;
@@ -14,7 +15,7 @@ const FILE_LIMIT: usize = 4 * 1024 * 1024;
 const CHUNK: usize = 32 * 1024;
 
 struct Log {
-    file: Arc<dyn FileOps>,
+    file: TcbArc<dyn FileOps>,
     offset: usize,
     seq: u64,
 }

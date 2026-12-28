@@ -541,7 +541,7 @@ kernel_test_in!(
 
 struct Wire {
     bytes: SharedRegistryLock<Vec<u8>>,
-    installed: SharedRegistryLock<Option<Arc<dyn FileOps>>>,
+    installed: SharedRegistryLock<Option<TcbArc<dyn FileOps>>>,
     fail_install: AtomicBool,
 }
 impl Wire {
@@ -591,7 +591,7 @@ impl IoctlContext for Wire {
     fn nonblocking(&self) -> bool {
         false
     }
-    fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
+    fn install_file(&self, file: TcbArc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
         assert!(!cloexec);
         if self.fail_install.load(Ordering::Acquire) {
             return Err(FsError::NoSpace);

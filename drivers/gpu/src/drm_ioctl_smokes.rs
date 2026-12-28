@@ -2274,7 +2274,7 @@ fn smoke_fileops_ioctl_default_returns_unsupported() -> TestResult {
             }
         }
     }
-    let f: alloc::sync::Arc<dyn FileOps> = alloc::sync::Arc::new(PlainFile);
+    let f: TcbArc<dyn FileOps> = alloc::sync::Arc::new(PlainFile);
     match f.ioctl(DRM_IOCTL_VERSION, 0) {
         Err(FsError::Unsupported) => TestResult::Pass,
         _ => TestResult::Fail("default FileOps::ioctl should return Unsupported"),
@@ -3948,7 +3948,7 @@ const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: u32 = 0xc008_6202;
 const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: u32 = 0x4008_6203;
 
 fn dma_buf_ioctl(
-    file: &Arc<dyn FileOps>,
+    file: &TcbArc<dyn FileOps>,
     ctx: &DmaBufCtx,
     cmd: u32,
     flags: u32,
@@ -3968,8 +3968,8 @@ fn dma_buf_ioctl(
 /// IMPORT through one export and EXPORT through another must meet on the
 /// shared reservation; an unknown dma-buf ioctl is ENOTTY.
 fn check_shared_reservation(
-    first: &Arc<dyn FileOps>,
-    second: &Arc<dyn FileOps>,
+    first: &TcbArc<dyn FileOps>,
+    second: &TcbArc<dyn FileOps>,
 ) -> Result<(), &'static str> {
     let fence: TcbArc<dyn narf_filesystem::DrmFence> = Arc::new(PendingTestFence(0x77));
     let ctx = DmaBufCtx::new(fence.clone());

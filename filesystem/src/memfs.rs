@@ -35,7 +35,7 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use crate::tcb_map::{ArenaString, TcbMap};
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
-use narf_lib::tcb_arena::{TcbBox, TcbVec};
+use narf_lib::tcb_arena::{TcbBox, TcbVec, TcbArc, TcbWeak};
 
 use crate::posix_acl::{
     AclType, PosixAcl, XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT,
@@ -2443,19 +2443,19 @@ impl Drop for MemFile {
 /// returned `FileOps` handle owns the storage; dropping the last
 /// reference frees the bytes. It has a mount of its own; for
 /// `memfd_create` see [`new_shmem_file`].
-pub fn new_anon_file() -> Arc<dyn FileOps> {
+pub fn new_anon_file() -> TcbArc<dyn FileOps> {
     let superblock = MemSuper::new_anonymous();
-    Arc::new(MemFile::new(&superblock, &[]).expect("unlimited anonymous memfile"))
+    TcbArc::new(MemFile::new(&superblock, &[]).expect("unlimited anonymous memfile"))
 }
 
 /// Mint a sparse file on the kernel's own tmpfs mount, `shm_mnt`, for
 /// `memfd_create` (`mm/shmem.c::shmem_file_setup`). That mount has no size
 /// limit: a page is charged to the memory cgroup of the task that first writes,
 /// maps or preallocates it, and a hole takes none.
-pub fn new_shmem_file() -> Arc<dyn FileOps> {
+pub fn new_shmem_file() -> TcbArc<dyn FileOps> {
     static SHM_MNT: OnceLock<Arc<MemSuper>> = OnceLock::new();
     let superblock = SHM_MNT.get_or_init(|| MemSuper::new(MemFsKind::Tmpfs, None, None));
-    Arc::new(MemFile::new(superblock, &[]).expect("shm_mnt has no inode limit"))
+    TcbArc::new(MemFile::new(superblock, &[]).expect("shm_mnt has no inode limit"))
 }
 
 /// Mint a standalone in-memory file with explicit DAC metadata (initial
@@ -2468,8 +2468,8 @@ pub fn new_file_with_perms_owner(
     perms: u16,
     uid: u32,
     gid: u32,
-) -> Arc<dyn FileOps> {
-    Arc::new(MemFile::with_perms_owner(bytes, perms, uid, gid))
+) -> TcbArc<dyn FileOps> {
+    TcbArc::new(MemFile::with_perms_owner(bytes, perms, uid, gid))
 }
 
 impl fmt::Debug for MemFile {
@@ -3428,26 +3428,26 @@ impl FileOps for MemFifo {
 /// all kinds drop their underlying storage when the last reference
 /// disappears.
 enum Entry {
-    File(Arc<MemFile>),
-    Dir(Arc<MemDir>),
-    Symlink(Arc<MemSymlink>),
-    Special(Arc<MemSpecial>),
+    File(TcbArc<MemFile>),
+    Dir(TcbArc<MemDir>),
+    Symlink(TcbArc<MemSymlink>),
+    Special(TcbArc<MemSpecial>),
     /// A file node minted outside this directory and later filed into it
     /// by `DirOps::link_node` — the materialisation target of an
     /// `O_TMPFILE` fd's `linkat(AT_EMPTY_PATH)`. Held as a trait object
     /// so the fd and the name alias the exact same inode (a write through
     /// either is visible via the other). Its file type comes from
     /// `stat()` rather than a discriminant.
-    Node(Arc<dyn FileOps>),
+    Node(TcbArc<dyn FileOps>),
     /// A named pipe. The `FifoNode` owns the shared pipe buffer; every
     /// `open()` of this entry resolves to the same node (and thus the same
     /// buffer), so all openers rendezvous — see `crate::fifo`.
-    Fifo(Arc<MemFifo>),
+    Fifo(TcbArc<MemFifo>),
 }
 
 impl fmt::Debug for Entry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // `Arc<dyn FileOps>` isn't `Debug`, so a derive can't cover the
+        // `TcbArc<dyn FileOps>` isn't `Debug`, so a derive can't cover the
         // `Node` arm; render each variant by name.
         match self {
             Entry::File(file) => f.debug_tuple("File").field(file).finish(),
@@ -3682,11 +3682,11 @@ struct MemDir {
     _inode_lease: InodeLease,
     entries: IrqSafeSpinLock<DirMap>,
     /// This directory, for the [`Self::parent`] of its children.
-    this: Weak<MemDir>,
+    this: TcbWeak<MemDir>,
     /// The directory it was made in or moved to last (`d_parent`); none for
     /// the root. Changed under both parents' `entries` and
     /// [`MemSuper::rename_lock`].
-    parent: IrqSafeSpinLock<Weak<MemDir>>,
+    parent: IrqSafeSpinLock<TcbWeak<MemDir>>,
     /// Directory permission bits (low 12). Defaults to 0o777; `chmod(2)`
     /// on the directory updates it so `stat` reflects the real mode —
     /// dbus/systemd require `XDG_RUNTIME_DIR` to not be group/other-
@@ -3754,7 +3754,7 @@ fn drop_names(mut names: TcbMap<ArenaString, DirSlot>) {
             continue;
         };
         // Whoever else has it open keeps it, and what is in it.
-        let Some(dir) = Arc::into_inner(dir) else {
+        let Some(dir) = TcbArc::into_inner(dir) else {
             continue;
         };
         let below = core::mem::replace(&mut names, dir.take_names());
@@ -3867,20 +3867,20 @@ impl MemDir {
         loop {
             let up = at.parent.lock().upgrade()?;
             if core::ptr::eq(&*up, self) {
-                return Some(Arc::as_ptr(&at));
+                return Some(TcbArc::as_ptr(&at));
             }
             at = up;
         }
     }
 
     fn is_entry_of(entry: &Entry, dir: Option<*const MemDir>) -> bool {
-        matches!(entry, Entry::Dir(d) if dir == Some(Arc::as_ptr(d)))
+        matches!(entry, Entry::Dir(d) if dir == Some(TcbArc::as_ptr(d)))
     }
 
     /// `entry` now has its name in this directory.
     fn adopt(&self, entry: &Entry) {
         if let Entry::Dir(dir) = entry {
-            *dir.parent.lock() = Weak::clone(&self.this);
+            *dir.parent.lock() = TcbWeak::clone(&self.this);
         }
     }
 
@@ -4069,11 +4069,11 @@ impl MemDir {
     fn clone_linkable(entry: &Entry) -> Result<Entry, FsError> {
         match entry {
             Entry::Dir(_) => Err(FsError::InvalidPath),
-            Entry::File(file) => Ok(Entry::File(Arc::clone(file))),
-            Entry::Symlink(link) => Ok(Entry::Symlink(Arc::clone(link))),
-            Entry::Special(node) => Ok(Entry::Special(Arc::clone(node))),
-            Entry::Node(node) => Ok(Entry::Node(Arc::clone(node))),
-            Entry::Fifo(node) => Ok(Entry::Fifo(Arc::clone(node))),
+            Entry::File(file) => Ok(Entry::File(TcbArc::clone(file))),
+            Entry::Symlink(link) => Ok(Entry::Symlink(TcbArc::clone(link))),
+            Entry::Special(node) => Ok(Entry::Special(TcbArc::clone(node))),
+            Entry::Node(node) => Ok(Entry::Node(TcbArc::clone(node))),
+            Entry::Fifo(node) => Ok(Entry::Fifo(TcbArc::clone(node))),
         }
     }
 }
@@ -4095,36 +4095,36 @@ impl DirOps for MemDir {
         true
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let g = self.entries.lock();
         match g.get(name)? {
-            Entry::File(f) => Some(Arc::clone(f) as Arc<dyn FileOps>),
-            Entry::Symlink(s) => Some(Arc::clone(s) as Arc<dyn FileOps>),
-            Entry::Special(node) => Some(Arc::clone(node) as Arc<dyn FileOps>),
-            Entry::Node(n) => Some(Arc::clone(n)),
-            Entry::Fifo(p) => Some(Arc::clone(p) as Arc<dyn FileOps>),
+            Entry::File(f) => Some(TcbArc::clone(f) as TcbArc<dyn FileOps>),
+            Entry::Symlink(s) => Some(TcbArc::clone(s) as TcbArc<dyn FileOps>),
+            Entry::Special(node) => Some(TcbArc::clone(node) as TcbArc<dyn FileOps>),
+            Entry::Node(n) => Some(TcbArc::clone(n)),
+            Entry::Fifo(p) => Some(TcbArc::clone(p) as TcbArc<dyn FileOps>),
             Entry::Dir(_) => None,
         }
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { self.lookup(name).ok_or(FsError::NotFound) })
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let g = self.entries.lock();
         let dir = match g.get(name)? {
-            Entry::Dir(d) => Arc::clone(d),
+            Entry::Dir(d) => TcbArc::clone(d),
             Entry::File(_) | Entry::Special(_) | Entry::Node(_) => return None,
             // Symlinks are never auto-traversed: `readlink`-style callers want
             // target bytes via `lookup`; the VFS resolver follows explicitly.
             Entry::Symlink(_) => return None,
             Entry::Fifo(_) => return None,
         };
-        Some(dir as Arc<dyn DirOps>)
+        Some(dir as TcbArc<dyn DirOps>)
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move { self.lookup_dir(name).ok_or(FsError::NotFound) })
     }
 
@@ -4181,19 +4181,19 @@ impl DirOps for MemDir {
         })
     }
 
-    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = crate::begin_path_mutation(self, &[name]);
             let mut g = self.entries.lock();
             if g.contains_key(name) {
                 return Err(FsError::Busy);
             }
-            let f = Arc::new(MemFile::new(&self.superblock, &[])?);
+            let f = TcbArc::new(MemFile::new(&self.superblock, &[])?);
             f.iflags.store(self.inherited_flags(), Ordering::Relaxed);
-            g.insert(name.to_string(), Entry::File(Arc::clone(&f)))?;
+            g.insert(name.to_string(), Entry::File(TcbArc::clone(&f)))?;
             drop(g);
             self.touch_dir_mtime();
-            Ok(f as Arc<dyn FileOps>)
+            Ok(f as TcbArc<dyn FileOps>)
         })
     }
 
@@ -4203,14 +4203,14 @@ impl DirOps for MemDir {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = crate::begin_path_mutation(self, &[name]);
             let mut g = self.entries.lock();
             if g.contains_key(name) {
                 return Err(FsError::Busy);
             }
-            let f = Arc::new(MemFile::new_with_attrs(
+            let f = TcbArc::new(MemFile::new_with_attrs(
                 &self.superblock,
                 &[],
                 perms,
@@ -4218,10 +4218,10 @@ impl DirOps for MemDir {
                 gid,
             )?);
             f.iflags.store(self.inherited_flags(), Ordering::Relaxed);
-            g.insert(name.to_string(), Entry::File(Arc::clone(&f)))?;
+            g.insert(name.to_string(), Entry::File(TcbArc::clone(&f)))?;
             drop(g);
             self.touch_dir_mtime();
-            Ok(f as Arc<dyn FileOps>)
+            Ok(f as TcbArc<dyn FileOps>)
         })
     }
 
@@ -4231,7 +4231,7 @@ impl DirOps for MemDir {
     /// probe the socket path this way). Connection routing still goes
     /// through the socket layer's LISTENERS registry; this node is the
     /// filesystem-visible marker.
-    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.create_socket_with_attrs(name, perms, 0, 0)
     }
 
@@ -4241,19 +4241,19 @@ impl DirOps for MemDir {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = crate::begin_path_mutation(self, &[name]);
             let mut g = self.entries.lock();
             if g.contains_key(name) {
                 return Err(FsError::Busy);
             }
-            let f = Arc::new(MemFile::new_socket(&self.superblock, perms, uid, gid)?);
+            let f = TcbArc::new(MemFile::new_socket(&self.superblock, perms, uid, gid)?);
             f.iflags.store(self.inherited_flags(), Ordering::Relaxed);
-            g.insert(name.to_string(), Entry::File(Arc::clone(&f)))?;
+            g.insert(name.to_string(), Entry::File(TcbArc::clone(&f)))?;
             drop(g);
             self.touch_dir_mtime();
-            Ok(f as Arc<dyn FileOps>)
+            Ok(f as TcbArc<dyn FileOps>)
         })
     }
 
@@ -4266,7 +4266,7 @@ impl DirOps for MemDir {
         name: &'a str,
         file_type: FileType,
         rdev: u64,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.mknod_with_attrs(name, file_type, rdev, 0o600, 0, 0)
     }
 
@@ -4278,7 +4278,7 @@ impl DirOps for MemDir {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             if !matches!(
                 file_type,
@@ -4292,7 +4292,7 @@ impl DirOps for MemDir {
                 return Err(FsError::Busy);
             }
             if file_type == FileType::Fifo {
-                let fifo = Arc::new(MemFifo {
+                let fifo = TcbArc::new(MemFifo {
                     node: Arc::new(crate::fifo::FifoNode::new_owned(
                         alloc_ino(),
                         perms,
@@ -4304,12 +4304,12 @@ impl DirOps for MemDir {
                     iflags: self.inherited_flags(),
                     xattrs: Xattrs::new(),
                 });
-                g.insert(name.to_string(), Entry::Fifo(Arc::clone(&fifo)))?;
+                g.insert(name.to_string(), Entry::Fifo(TcbArc::clone(&fifo)))?;
                 drop(g);
                 self.touch_dir_mtime();
-                Ok(fifo as Arc<dyn FileOps>)
+                Ok(fifo as TcbArc<dyn FileOps>)
             } else {
-                let node = Arc::new(MemSpecial {
+                let node = TcbArc::new(MemSpecial {
                     ino: alloc_ino(),
                     file_type,
                     rdev,
@@ -4321,15 +4321,15 @@ impl DirOps for MemDir {
                     iflags: self.inherited_flags(),
                     xattrs: Xattrs::new(),
                 });
-                g.insert(name.to_string(), Entry::Special(Arc::clone(&node)))?;
+                g.insert(name.to_string(), Entry::Special(TcbArc::clone(&node)))?;
                 drop(g);
                 self.touch_dir_mtime();
-                Ok(node as Arc<dyn FileOps>)
+                Ok(node as TcbArc<dyn FileOps>)
             }
         })
     }
 
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         let attrs = NewDirAttrs {
             perms: 0o755,
             uid: self.uid.load(Ordering::Relaxed),
@@ -4342,7 +4342,7 @@ impl DirOps for MemDir {
         &'a self,
         name: &'a str,
         NewDirAttrs { perms, uid, gid }: NewDirAttrs,
-    ) -> FsFuture<'a, Arc<dyn DirOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             let _path_mutation = crate::begin_path_mutation(self, &[name]);
             let mut g = self.entries.lock();
@@ -4350,13 +4350,13 @@ impl DirOps for MemDir {
                 return Err(FsError::Busy);
             }
             let lease = self.superblock.reserve_inode(uid, gid)?;
-            let d = Arc::new_cyclic(|this| MemDir {
+            let d = TcbArc::new_cyclic(|this| MemDir {
                 ino: alloc_ino(),
                 superblock: Arc::clone(&self.superblock),
                 _inode_lease: lease,
                 entries: IrqSafeSpinLock::new(DirMap::new()),
-                this: Weak::clone(this),
-                parent: IrqSafeSpinLock::new(Weak::clone(&self.this)),
+                this: TcbWeak::clone(this),
+                parent: IrqSafeSpinLock::new(TcbWeak::clone(&self.this)),
                 perms: AtomicU32::new(u32::from(perms & 0o7777)),
                 uid: AtomicU32::new(uid),
                 gid: AtomicU32::new(gid),
@@ -4367,13 +4367,13 @@ impl DirOps for MemDir {
                 subdirs: AtomicU32::new(0),
                 xattrs: Xattrs::new(),
             });
-            g.insert(name.to_string(), Entry::Dir(Arc::clone(&d)))?;
+            g.insert(name.to_string(), Entry::Dir(TcbArc::clone(&d)))?;
             // A new subdirectory's `..` is a link to this one, so the
             // parent's `st_nlink` goes up (`shmem_mkdir` -> `inc_nlink(dir)`).
             self.adjust_subdirs(1);
             drop(g);
             self.touch_dir_mtime();
-            Ok(d as Arc<dyn DirOps>)
+            Ok(d as TcbArc<dyn DirOps>)
         })
     }
 
@@ -4489,7 +4489,7 @@ impl DirOps for MemDir {
         })
     }
 
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         let (uid, gid) = self.dir_owners();
         self.symlink_with_owner(name, target, uid, gid)
     }
@@ -4501,14 +4501,14 @@ impl DirOps for MemDir {
         target: &'a str,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = crate::begin_path_mutation(self, &[name]);
             let mut g = self.entries.lock();
             if g.contains_key(name) {
                 return Err(FsError::Busy);
             }
-            let s = Arc::new(MemSymlink {
+            let s = TcbArc::new(MemSymlink {
                 ino: alloc_ino(),
                 target: ArenaString::copy_from_str(target),
                 _inode_lease: self.superblock.reserve_inode(uid, gid)?,
@@ -4518,10 +4518,10 @@ impl DirOps for MemDir {
                 iflags: self.inherited_flags(),
                 xattrs: Xattrs::new(),
             });
-            g.insert(name.to_string(), Entry::Symlink(Arc::clone(&s)))?;
+            g.insert(name.to_string(), Entry::Symlink(TcbArc::clone(&s)))?;
             drop(g);
             self.touch_dir_mtime();
-            Ok(s as Arc<dyn FileOps>)
+            Ok(s as TcbArc<dyn FileOps>)
         })
     }
 
@@ -4641,7 +4641,7 @@ impl DirOps for MemDir {
         Some(self)
     }
 
-    fn link_node<'a>(&'a self, name: &'a str, node: Arc<dyn FileOps>) -> FsFuture<'a, ()> {
+    fn link_node<'a>(&'a self, name: &'a str, node: TcbArc<dyn FileOps>) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let _path_mutation = crate::begin_path_mutation(self, &[name]);
             // The inode itself, not a mount's view of its owners.
@@ -4649,7 +4649,7 @@ impl DirOps for MemDir {
             // `fs/namei.c::vfs_link`: `if (dir->i_sb != inode->i_sb) return
             // -EXDEV;`. A hard link cannot span filesystems, and this is the
             // only place that can tell — by the time the node arrives it is a
-            // bare `Arc<dyn FileOps>` with nothing on it naming an owner.
+            // bare `TcbArc<dyn FileOps>` with nothing on it naming an owner.
             //
             // Without this the node was stored verbatim, so `linkat` by fd
             // from another mount SUCCEEDED, leaving a name in this directory
@@ -4694,7 +4694,7 @@ impl DirOps for MemDir {
             // O_TMPFILE fd and this new name now alias the one inode, so
             // the bytes already written through the fd are visible under
             // the name the instant it appears.
-            let entry = Entry::Node(Arc::clone(&node));
+            let entry = Entry::Node(TcbArc::clone(&node));
             g.check_room(name)?;
             // `linkat(AT_EMPTY_PATH)` on an O_TMPFILE fd is what gives the
             // inode its first name: Linux's `shmem_tmpfile` leaves
@@ -4708,14 +4708,14 @@ impl DirOps for MemDir {
         })
     }
 
-    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             // `shmem_tmpfile` -> `shmem_get_inode`: the owner's quota is charged
             // before there is an inode.
             let perms = (mode & 0o7777) as u16;
             let file = MemFile::new_with_attrs(&self.superblock, &[], perms, uid, gid)?;
             file.iflags.store(self.inherited_flags(), Ordering::Relaxed);
-            let file = Arc::new(file);
+            let file = TcbArc::new(file);
             // An O_TMPFILE inode has NO name: `shmem_tmpfile` reaches
             // `d_tmpfile`, which does `inode_dec_link_count(inode)` from 1
             // to 0. `fstat` on the fd reporting `st_nlink == 0` is how
@@ -4725,7 +4725,7 @@ impl DirOps for MemDir {
             // `vfs_tmpfile` sets I_LINKABLE unless the open said O_EXCL; the
             // syscall layer takes it back for one that did.
             file.linkable.store(true, Ordering::Relaxed);
-            Ok(file as Arc<dyn FileOps>)
+            Ok(file as TcbArc<dyn FileOps>)
         })
     }
 
@@ -4795,7 +4795,7 @@ impl DirOps for MemDir {
 /// `/tmp` already populated with a few files for unlink/read probes.
 pub struct MemFs {
     name: &'static str,
-    root: Arc<MemDir>,
+    root: TcbArc<MemDir>,
     superblock: Arc<MemSuper>,
 }
 
@@ -4855,13 +4855,13 @@ impl MemFs {
             quota_limits,
         );
         let lease = superblock.reserve_inode(0, 0)?;
-        let root = Arc::new_cyclic(|this| MemDir {
+        let root = TcbArc::new_cyclic(|this| MemDir {
             ino: alloc_ino(),
             superblock: Arc::clone(&superblock),
             _inode_lease: lease,
             entries: IrqSafeSpinLock::new(DirMap::new()),
-            this: Weak::clone(this),
-            parent: IrqSafeSpinLock::new(Weak::new()),
+            this: TcbWeak::clone(this),
+            parent: IrqSafeSpinLock::new(TcbWeak::new()),
             perms: AtomicU32::new(root_mode as u32),
             uid: AtomicU32::new(root_uid),
             gid: AtomicU32::new(root_gid),
@@ -4903,7 +4903,7 @@ impl MemFs {
         {
             let mut g = fs.root.entries.lock();
             for (n, c) in seeds {
-                let f = Arc::new(
+                let f = TcbArc::new(
                     MemFile::new_with_attrs(&fs.superblock, c, perms, 0, 0)
                         .expect("unlimited MemFs seed inode"),
                 );
@@ -4941,8 +4941,8 @@ impl MemFs {
 }
 
 impl FsInstance for MemFs {
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::clone(&self.root) as Arc<dyn DirOps>
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::clone(&self.root) as TcbArc<dyn DirOps>
     }
     fn name(&self) -> &str {
         self.name
@@ -5118,7 +5118,7 @@ impl TmpFs {
 }
 
 impl FsInstance for TmpFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         self.inner.root()
     }
 
@@ -5197,7 +5197,7 @@ impl RamFs {
 }
 
 impl FsInstance for RamFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         self.inner.root()
     }
 

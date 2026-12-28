@@ -612,14 +612,14 @@ fn mount_object(file: Option<&dyn FileOps>) -> Option<&MountObjectFile> {
 
 /// Linux fdget: the operation owns a file reference even if another thread
 /// closes the last descriptor while filesystem construction runs unlocked.
-fn context_of(task: u64, fd_no: u32) -> Option<(u64, Arc<dyn FileOps>)> {
+fn context_of(task: u64, fd_no: u32) -> Option<(u64, TcbArc<dyn FileOps>)> {
     fd::with_table(task, |t| {
         let file = &t.get(fd_no)?.ops;
         Some((file.fs_context_id()?, file.clone()))
     })
     .flatten()
 }
-fn mount_of(task: u64, fd_no: u32) -> Option<(u64, Arc<dyn FileOps>)> {
+fn mount_of(task: u64, fd_no: u32) -> Option<(u64, TcbArc<dyn FileOps>)> {
     fd::with_table(task, |t| {
         let file = &t.get(fd_no)?.ops;
         Some((file.mount_object_id()?, file.clone()))
@@ -912,8 +912,8 @@ impl MountObjectFile {
 
 #[derive(Clone)]
 enum MountRoot {
-    Directory(Arc<dyn narf_filesystem::DirOps>),
-    File(Arc<dyn FileOps>),
+    Directory(TcbArc<dyn narf_filesystem::DirOps>),
+    File(TcbArc<dyn FileOps>),
 }
 
 impl MountRoot {
@@ -1092,7 +1092,7 @@ impl FileOps for MountObjectFile {
         }
     }
 
-    fn as_dir(&self) -> Option<Arc<dyn narf_filesystem::DirOps>> {
+    fn as_dir(&self) -> Option<TcbArc<dyn narf_filesystem::DirOps>> {
         match self.root() {
             MountRoot::Directory(dir) => Some(dir),
             MountRoot::File(_) => None,
@@ -1127,7 +1127,7 @@ impl FileOps for MountObjectFile {
     }
 }
 
-fn install_fd(file: Arc<dyn FileOps>, cloexec: bool) -> Option<u32> {
+fn install_fd(file: TcbArc<dyn FileOps>, cloexec: bool) -> Option<u32> {
     // `dentry_open(path, O_PATH, ..)` for a mount: whoever wants to list its
     // root opens that first.
     let status_flags = match file.mount_object_id() {

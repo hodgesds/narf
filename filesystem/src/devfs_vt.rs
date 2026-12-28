@@ -27,6 +27,7 @@
 //! LINUX-GAP: `/dev/vcs*` show the text the framebuffer console keeps for each VT,
 //! and are empty without one. They send no `SIGIO`.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -734,8 +735,8 @@ impl DevVcs {
 }
 
 impl FileOps for DevVcs {
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
-        Some(Arc::new(Self::new(self.kind, self.vt)))
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
+        Some(TcbArc::new(Self::new(self.kind, self.vt)))
     }
 
     /// `vcs_poll`: `POLLPRI` when the text changed since it was read, or was never

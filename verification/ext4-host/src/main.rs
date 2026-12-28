@@ -225,7 +225,7 @@ fn check_statfs(image: &Path, fs: &TcbArc<dyn narf_filesystem::FsInstance>) -> R
 /// against the on-disk `i_links_count` (`ext4_iget` → `set_nlink`).
 fn check_links(
     image: &Path,
-    root: &Arc<dyn narf_filesystem::DirOps>,
+    root: &TcbArc<dyn narf_filesystem::DirOps>,
     model: &Model,
 ) -> Result<(), String> {
     let mut dirs = vec!["/".to_string()];
@@ -1192,10 +1192,10 @@ fn debugfs_cat(image: &Path, path: &str) -> Option<Vec<u8>> {
 
 /// Write `data` to a new file `name` under `root`.
 async fn create_with(
-    root: &Arc<dyn narf_filesystem::DirOps>,
+    root: &TcbArc<dyn narf_filesystem::DirOps>,
     name: &str,
     data: &[u8],
-) -> Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
+) -> Result<TcbArc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
     let f = root.create(name).await?;
     let mut off = 0usize;
     while off < data.len() {

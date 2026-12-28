@@ -30,6 +30,7 @@
 //!      second shrink/grow cycle repeats the zap, and a `MAP_FIXED`
 //!      mapping over the zapped window replaces the retained tail.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -76,7 +77,7 @@ type KeepAlive = Option<alloc::boxed::Box<dyn core::any::Any>>;
 /// Give the harness task an address space, install `ops` as an fd opened
 /// read-write, and run `body` against them.
 fn with_file(
-    make_ops: impl FnOnce() -> Result<(Arc<dyn FileOps>, KeepAlive), &'static str>,
+    make_ops: impl FnOnce() -> Result<(TcbArc<dyn FileOps>, KeepAlive), &'static str>,
     hole_fault_zero: bool,
     body: impl FnOnce(&Fixture) -> Result<(), &'static str>,
 ) -> TestResult {

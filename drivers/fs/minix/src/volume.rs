@@ -1877,7 +1877,7 @@ impl<B: BlockDevice + 'static> FsInstance for MinixVolume<B> {
         Some(self.late_inodes.bdi())
     }
 
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         // Root inode in MINIX is #1 — NOT 2 (that's ext2). Tanenbaum
         // §5: inode 0 is reserved (always-free in the bitmap), inode
         // 1 is the root directory.
@@ -1886,12 +1886,12 @@ impl<B: BlockDevice + 'static> FsInstance for MinixVolume<B> {
             .upgrade()
             .expect("MinixVolume root called after drop");
         match *self.root_inode.lock() {
-            Some(inode) => Arc::new(super::node::MinixNode::new_with_inode(
+            Some(inode) => TcbArc::new(super::node::MinixNode::new_with_inode(
                 volume,
                 super::MINIX_ROOT_INO,
                 inode,
             )),
-            None => Arc::new(super::node::MinixNode::new(volume, super::MINIX_ROOT_INO)),
+            None => TcbArc::new(super::node::MinixNode::new(volume, super::MINIX_ROOT_INO)),
         }
     }
 

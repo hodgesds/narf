@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Linux syscall ABI conformance — fdio group.
+use narf_lib::tcb_arena::TcbArc;
 use crate::abi_test_support::*;
 
 // ── Local helpers ──────────────────────────────────────────────────
@@ -5487,7 +5488,7 @@ fn smoke_abi_fdio_flock_close_during_acquire_keeps_description() -> TestResult {
     use narf_filesystem::{FileOps, FsFuture, InodeAttrs, Stat};
 
     struct CloseOnAttrs {
-        inner: Arc<dyn FileOps>,
+        inner: TcbArc<dyn FileOps>,
         fd: AtomicU32,
     }
     impl FileOps for CloseOnAttrs {

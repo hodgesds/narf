@@ -271,7 +271,7 @@ kernel_test_in!("syscall_abi", smoke_abi_record_locks_split_and_join);
 /// A file that closes its descriptor the first time somebody asks for its
 /// attributes: another thread's close between F_SETLK's lookup and its lock.
 struct CloseOnAttrs {
-    inner: Arc<dyn FileOps>,
+    inner: TcbArc<dyn FileOps>,
     fd: AtomicU32,
 }
 
@@ -338,7 +338,7 @@ kernel_test_in!("syscall_abi", smoke_abi_record_lock_race_with_close);
 
 /// A file whose server grants locks, and ends every wait for one because of a
 /// signal.
-struct InterruptedServer(Arc<dyn FileOps>);
+struct InterruptedServer(TcbArc<dyn FileOps>);
 
 impl FileOps for InterruptedServer {
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {

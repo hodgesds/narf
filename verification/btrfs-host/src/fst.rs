@@ -83,12 +83,12 @@ fn fst_shape(img: &Path) -> Result<Shape, String> {
     Ok(shape)
 }
 
-fn sync(dir: &Arc<dyn DirOps>) -> Result<(), String> {
+fn sync(dir: &TcbArc<dyn DirOps>) -> Result<(), String> {
     block_on(dir.fsync(false)).map_err(|e| format!("sync: {e:?}"))
 }
 
 /// Create `count` files of one 4 KiB data extent each under `dir`.
-fn fill(dir: &Arc<dyn DirOps>, prefix: &str, count: usize) -> Result<(), String> {
+fn fill(dir: &TcbArc<dyn DirOps>, prefix: &str, count: usize) -> Result<(), String> {
     block_on(async {
         for i in 0..count {
             let name = format!("{prefix}{i}");
@@ -115,7 +115,7 @@ fn fill(dir: &Arc<dyn DirOps>, prefix: &str, count: usize) -> Result<(), String>
 
 /// Remove every `step`-th file `{prefix}{i}` below `count`, from `first`.
 fn punch(
-    dir: &Arc<dyn DirOps>,
+    dir: &TcbArc<dyn DirOps>,
     prefix: &str,
     count: usize,
     first: usize,
@@ -132,7 +132,7 @@ fn punch(
     })
 }
 
-fn entries(dir: &Arc<dyn DirOps>) -> Result<usize, String> {
+fn entries(dir: &TcbArc<dyn DirOps>) -> Result<usize, String> {
     block_on(dir.enumerate_async(0, usize::MAX))
         .map(|e| e.len())
         .map_err(|e| format!("readdir: {e:?}"))

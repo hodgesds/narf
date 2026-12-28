@@ -6,6 +6,7 @@
 //! controller pipe and a modelled user address space. Errnos and their
 //! check order follow `drivers/usb/core/devio.c`.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -265,7 +266,7 @@ fn device() -> Arc<UsbDev> {
 struct Fx {
     dev: Arc<UsbDev>,
     pipe: Arc<FakePipe>,
-    file: Arc<UsbfsFile>,
+    file: TcbArc<UsbfsFile>,
     mem: Mem,
 }
 
@@ -306,7 +307,7 @@ impl Fx {
         run(self.file.ioctl_user(cmd, arg, &self.mem))
     }
 
-    fn ioctl_on(&self, file: &Arc<UsbfsFile>, cmd: u32, arg: u64) -> Result<u64, FsError> {
+    fn ioctl_on(&self, file: &TcbArc<UsbfsFile>, cmd: u32, arg: u64) -> Result<u64, FsError> {
         run(file.ioctl_user(cmd, arg, &self.mem))
     }
 
@@ -316,7 +317,7 @@ impl Fx {
         self.ioctl(cmd, BASE)
     }
 
-    fn open_another(&self) -> Arc<UsbfsFile> {
+    fn open_another(&self) -> TcbArc<UsbfsFile> {
         __open_for_test(
             Target::Device(self.dev.clone()),
             Some(self.pipe.clone() as Arc<dyn Pipe>),
@@ -376,7 +377,7 @@ fn control(fx: &Fx, rt: u8, req: u8, value: u16, index: u16, len: u16) -> Result
 }
 
 /// A `struct usbdevfs_ioctl` at [`ARG`].
-fn sub_ioctl(fx: &Fx, file: &Arc<UsbfsFile>, ifno: i32, code: u32) -> Result<u64, FsError> {
+fn sub_ioctl(fx: &Fx, file: &TcbArc<UsbfsFile>, ifno: i32, code: u32) -> Result<u64, FsError> {
     let mut b = [0u8; 16];
     b[0..4].copy_from_slice(&ifno.to_le_bytes());
     b[4..8].copy_from_slice(&code.to_le_bytes());
@@ -1223,7 +1224,7 @@ fn smoke_usbfs_root_hub() -> TestResult {
     let file = __open_for_test(Target::RootHub(hub), None, true);
     let other = __open_for_test(Target::RootHub(hub), None, true);
     let mem = Mem::new();
-    let io = |f: &Arc<UsbfsFile>, cmd: u32, arg: u64| run(f.ioctl_user(cmd, arg, &mem));
+    let io = |f: &TcbArc<UsbfsFile>, cmd: u32, arg: u64| run(f.ioctl_user(cmd, arg, &mem));
     let r = (|| {
         let mut buf = [0u8; 18];
         run(file.read(0, &mut buf)).map_err(|_| "read")?;

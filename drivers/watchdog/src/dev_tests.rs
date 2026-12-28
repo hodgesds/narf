@@ -119,12 +119,12 @@ impl IoctlContext for User {
     }
 }
 
-fn ioctl(f: &Arc<dyn FileOps>, cmd: u32, arg: u32) -> Result<u32, FsError> {
+fn ioctl(f: &TcbArc<dyn FileOps>, cmd: u32, arg: u32) -> Result<u32, FsError> {
     let u = User::new(arg);
     narf_scheduler::block_on_spin(f.ioctl_user(cmd, 0, &u))?;
     Ok(u.word())
 }
-fn write(f: &Arc<dyn FileOps>, data: &[u8]) -> Result<usize, FsError> {
+fn write(f: &TcbArc<dyn FileOps>, data: &[u8]) -> Result<usize, FsError> {
     narf_scheduler::block_on_spin(f.write(0, data))
 }
 
@@ -139,7 +139,7 @@ impl Bench {
         let node = nodes().into_iter().find(|n| n.device().name() == "model")?;
         Some(Self { dev, node })
     }
-    fn open(&self) -> Result<Arc<dyn FileOps>, FsError> {
+    fn open(&self) -> Result<TcbArc<dyn FileOps>, FsError> {
         lookup(&self.node.name())
             .ok_or(FsError::NotFound)?
             .open_instance_checked(true)?

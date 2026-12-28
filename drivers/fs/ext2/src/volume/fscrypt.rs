@@ -28,6 +28,7 @@
 //! The policy, key and crypto logic is `narf_filesystem::fscrypt`; this
 //! is ext4's `struct fscrypt_operations`.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -263,7 +264,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .collect();
         let targets: Vec<usize> = nodes
             .iter()
-            .map(|node| Arc::as_ptr(node) as *const () as usize)
+            .map(|node| TcbArc::as_ptr(node) as *const () as usize)
             .collect();
         narf_filesystem::evict_inode_dentries(&targets).await;
         let mut result = synced;
@@ -271,7 +272,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             // The icache holds nodes weakly: this walk's reference is the
             // only one left on an inode nothing uses (Linux: `i_count`
             // dropped to zero, `fscrypt_drop_inode` evicts it).
-            if Arc::strong_count(&node) > 1 {
+            if TcbArc::strong_count(&node) > 1 {
                 continue;
             }
             if let Err(error) = node.fscrypt_lock(mk).await {

@@ -5,6 +5,7 @@
 //! Tests that drive both ends of a connection by hand, with a server that
 //! answers when the test says so.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -526,7 +527,7 @@ fn smoke_fs_fuse_open_passes_the_flags_on() -> TestResult {
             "a new size did not come through the open file and its caller",
         )?;
         // A watch keeps the inode, and not the open file.
-        let watched = crate::HeldInode::of_file(Arc::clone(&file));
+        let watched = crate::HeldInode::of_file(TcbArc::clone(&file));
         drop(file);
         serve_queued(&conn, &server);
         check(released.get() == O_WRONLY, "FUSE_RELEASE got other flags")?;
@@ -597,7 +598,7 @@ fn smoke_fs_fuse_open_modes_exclude_each_other() -> TestResult {
             let open = node.open_file(2, false).ok_or("nothing to open")?;
             serve(&conn, open, &server)
         };
-        let eio = |opened: Result<Arc<dyn FileOps>, FsError>| matches!(opened, Err(FsError::Io(_)));
+        let eio = |opened: Result<TcbArc<dyn FileOps>, FsError>| matches!(opened, Err(FsError::Io(_)));
 
         let cached = open(FOPEN_NONSEEKABLE)?.map_err(|_| "a plain open failed")?;
         check(
@@ -645,7 +646,7 @@ fn open_node(
     size: u64,
     flags: u32,
     open_flags: u32,
-) -> Result<Arc<dyn FileOps>, &'static str> {
+) -> Result<TcbArc<dyn FileOps>, &'static str> {
     let fs = FuseFs::new("fuse-node", Arc::clone(conn));
     let server = |header: &FuseInHeader, _: &[u8]| -> Answer {
         let is = |opcode: FuseOpcode| header.opcode == opcode as u32;
@@ -935,7 +936,7 @@ fn smoke_fs_fuse_writes_through_the_page_cache() -> TestResult {
 kernel_test_in!("filesystem", smoke_fs_fuse_writes_through_the_page_cache);
 
 /// The inode of node 2.
-fn fuse_node(conn: &FuseConnection) -> Option<Arc<FuseInode>> {
+fn fuse_node(conn: &FuseConnection) -> Option<TcbArc<FuseInode>> {
     conn.ilookup(2).ok()
 }
 
@@ -1159,7 +1160,7 @@ fn smoke_fs_fuse_what_may_be_mapped() -> TestResult {
     result((|| {
         let conn = Arc::new(FuseConnection::new());
         let direct = open_node(&conn, PAGE, 2, FOPEN_DIRECT_IO)?;
-        let map = |file: &Arc<dyn FileOps>, flags| file.validate_mmap(0, PAGE_SIZE, 3, flags);
+        let map = |file: &TcbArc<dyn FileOps>, flags| file.validate_mmap(0, PAGE_SIZE, 3, flags);
         check(
             map(&direct, SHARED) == Err(FsError::NoDevice) && map(&direct, PRIVATE) == Ok(3),
             "a direct file was mapped as shared, or not as private",
@@ -1181,7 +1182,7 @@ fn smoke_fs_fuse_what_may_be_mapped() -> TestResult {
         conn.__test_negotiate_passthrough(1);
         let store = crate::MemFs::with_seeds("fuse-map", &[("f", b"back")]);
         let backing = store.root().lookup("f").ok_or("no backing file")?;
-        let id = conn.register_backing(opened(Arc::clone(&backing), false), true);
+        let id = conn.register_backing(opened(TcbArc::clone(&backing), false), true);
         let id = id.map_err(|_| "no backing")? as u32;
         let node = fuse_node(&conn).map_or_else(|| open_again(&conn), Ok)?;
         let answer = FuseOpenOut {
@@ -1193,8 +1194,8 @@ fn smoke_fs_fuse_what_may_be_mapped() -> TestResult {
         let Poll::Ready(Ok(handle)) = opened else {
             return Err("an open on a backing failed");
         };
-        let through: Arc<dyn FileOps> = Arc::new(FuseFile::new(node, Some(handle)));
-        let pinned = through.mmap_pinned_file(Arc::clone(&through));
+        let through: TcbArc<dyn FileOps> = TcbArc::new(FuseFile::new(node, Some(handle)));
+        let pinned = through.mmap_pinned_file(TcbArc::clone(&through));
         check(
             pinned.mmap_backing_identity() == backing.mmap_backing_identity(),
             "a mapping is not of the backing",
@@ -1209,7 +1210,7 @@ fn smoke_fs_fuse_what_may_be_mapped() -> TestResult {
 kernel_test_in!("filesystem", smoke_fs_fuse_what_may_be_mapped);
 
 /// The inode of node 2, which nothing refers to.
-fn open_again(conn: &Arc<FuseConnection>) -> Result<Arc<FuseInode>, &'static str> {
+fn open_again(conn: &Arc<FuseConnection>) -> Result<TcbArc<FuseInode>, &'static str> {
     Ok(conn.iget(&entry_of(2, S_IFREG | 0o644), 0))
 }
 
@@ -1603,7 +1604,7 @@ fn smoke_fs_fuse_last_use_counts_pages_on_their_way() -> TestResult {
         node.store_page(0, 0, &[1; PAGE_SIZE], true)
             .map_err(|_| "no page")?;
         store_mapped(&node, 0, b"new")?;
-        let host = Arc::clone(node.host().ok_or("no writeback state")?);
+        let host = TcbArc::clone(node.host().ok_or("no writeback state")?);
         let mut flusher = Box::pin(crate::writeback::write_inode_now(&host, false));
         check(
             poll_once(flusher.as_mut()) == Poll::Ready(Ok(())),
@@ -1641,7 +1642,7 @@ fn smoke_fs_fuse_last_use_keeps_the_error() -> TestResult {
             node.store_page(0, 0, &[1; PAGE_SIZE], true)
                 .map_err(|_| "no page")?;
             store_mapped(&node, 0, b"new")?;
-            let host = Arc::clone(node.host().ok_or("no writeback state")?);
+            let host = TcbArc::clone(node.host().ok_or("no writeback state")?);
             let mut last = Box::pin(writeback::write_last(&host));
             check(
                 poll_once(last.as_mut()).is_pending(),
@@ -1671,7 +1672,7 @@ fn smoke_fs_fuse_shutdown_does_not_wait_for_the_last_data() -> TestResult {
         node.store_page(0, 0, &[1; PAGE_SIZE], true)
             .map_err(|_| "no page")?;
         store_mapped(&node, 0, b"new")?;
-        let host = Arc::clone(node.host().ok_or("no writeback state")?);
+        let host = TcbArc::clone(node.host().ok_or("no writeback state")?);
         let counted = writeback::LastWrite::new(&conn);
         let mut last = Box::pin(writeback::write_last(&host));
         check(

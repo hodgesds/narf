@@ -174,7 +174,7 @@ impl From<FsError> for Error {
 
 /// One boot's append-only log file.
 pub struct Session {
-    file: Arc<dyn FileOps>,
+    file: TcbArc<dyn FileOps>,
     /// `<n>` of the file.
     pub index: u32,
     offset: u64,

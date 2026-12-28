@@ -7,6 +7,7 @@
 //! Files in flight: who they are counted for and up to where, and that
 //! sockets which are queued in each other all go when nobody has them.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use core::sync::atomic::Ordering;
@@ -272,7 +273,7 @@ fn smoke_unix_collection_keeps_what_can_be_received() -> TestResult {
         )?;
         let inner = socket.upgrade().ok_or("the received socket is closed")?;
         let back = receive(&inner, 0)?;
-        let same: Arc<dyn narf_filesystem::FileOps> = open.clone();
+        let same: TcbArc<dyn narf_filesystem::FileOps> = open.clone();
         check(
             matches!(&back[..], [file] if Arc::ptr_eq(&file.ops, &same)),
             "the inner socket lost what was queued in it",

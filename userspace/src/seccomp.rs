@@ -29,6 +29,7 @@
 //! `seccomp_check_filter`, so a program Linux accepts is accepted here and one
 //! Linux rejects with EINVAL is rejected with EINVAL.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -1930,7 +1931,7 @@ fn set_mode_filter(flags: u32, uargs: u64) -> SyscallReturn {
     // leave a task permanently subject to RET_USER_NOTIF with no monitor able
     // to receive the request.  `fd::install` honours RLIMIT_NOFILE.
     let listener_fd = if let Some(listener) = listener.as_ref() {
-        let ops: Arc<dyn FileOps> = Arc::new(UserNotifFile(listener.clone()));
+        let ops: TcbArc<dyn FileOps> = Arc::new(UserNotifFile(listener.clone()));
         match crate::fd::install(
             task,
             crate::fd::FdEntry {
@@ -2705,7 +2706,7 @@ mod tests {
         let listener = UserNotifListener::new();
         // The file the supervisor emulates openat(2) with: any FileOps;
         // a second listener is the nearest inert one.
-        let ops: Arc<dyn FileOps> = Arc::new(UserNotifFile(Arc::new(UserNotifListener::new())));
+        let ops: TcbArc<dyn FileOps> = Arc::new(UserNotifFile(Arc::new(UserNotifListener::new())));
         let Some(srcfd) = crate::fd::install(
             SUPERVISOR,
             crate::fd::FdEntry {

@@ -22,6 +22,7 @@
 //! that directory, and bring the owner's entries up to date with the
 //! idempotent builder calls below.
 
+use narf_lib::tcb_arena::TcbArc;
 use crate::tcb_map::ArenaString;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -195,7 +196,7 @@ enum Node {
     File(Arc<FileNode>),
     Symlink(Arc<SymlinkNode>),
     /// A hand-written subtree ([`DebugDir::mount`], [`super::register_dir`]).
-    Mounted(Arc<dyn DirOps>),
+    Mounted(TcbArc<dyn DirOps>),
 }
 
 impl Node {
@@ -396,7 +397,7 @@ impl DebugDir {
 
     /// Place a hand-written directory at `name` (its entries take numbers
     /// from [`super::alloc_ino`] and carry [`super::attrs`]).
-    pub fn mount(&self, name: &str, dir: Arc<dyn DirOps>) -> Result<(), FsError> {
+    pub fn mount(&self, name: &str, dir: TcbArc<dyn DirOps>) -> Result<(), FsError> {
         if self.reserved(name) {
             return Err(FsError::AlreadyExists);
         }
@@ -434,8 +435,8 @@ impl DebugDir {
     }
 
     /// This directory as the VFS sees it.
-    pub fn dir_ops(&self) -> Arc<dyn DirOps> {
-        Arc::new(TreeDir(self.0.clone()))
+    pub fn dir_ops(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::new(TreeDir(self.0.clone()))
     }
 }
 
@@ -482,21 +483,21 @@ impl DirOps for TreeDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         super::attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         self.0.run_refresh();
         match self.0.get(name)? {
-            Node::File(file) => Some(Arc::new(OpenFile {
+            Node::File(file) => Some(TcbArc::new(OpenFile {
                 node: file,
                 text: IrqSafeSpinLock::new(None),
             })),
-            Node::Symlink(link) => Some(Arc::new(LinkFile(link))),
+            Node::Symlink(link) => Some(TcbArc::new(LinkFile(link))),
             Node::Dir(_) | Node::Mounted(_) => None,
         }
     }
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         self.0.run_refresh();
         match self.0.get(name)? {
-            Node::Dir(dir) => Some(Arc::new(TreeDir(dir))),
+            Node::Dir(dir) => Some(TcbArc::new(TreeDir(dir))),
             Node::Mounted(dir) => Some(dir),
             Node::File(_) | Node::Symlink(_) => None,
         }

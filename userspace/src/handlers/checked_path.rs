@@ -66,7 +66,7 @@ enum End {
     /// A `/proc/<pid>` link to an open file that no name leads to: its own is
     /// gone or covered, or it never had one. The path is that of the link.
     OpenFile {
-        file: Arc<dyn FileOps>,
+        file: TcbArc<dyn FileOps>,
         opened: Description,
     },
 }
@@ -136,7 +136,7 @@ impl Place {
     }
 
     /// The open file that the walk landed on, where no name leads to it.
-    pub(super) fn open_file(&self) -> Option<(&Arc<dyn FileOps>, &Description)> {
+    pub(super) fn open_file(&self) -> Option<(&TcbArc<dyn FileOps>, &Description)> {
         match &self.end {
             End::OpenFile { file, opened } => Some((file, opened)),
             _ => None,
@@ -149,7 +149,7 @@ impl Place {
     /// The walk of `.` has not searched it. So whoever looks the name up there
     /// asks [`DirOps::admits_caller`] first, as the resolvers of
     /// `narf_filesystem` do.
-    pub(super) fn parent(&self) -> Option<(Arc<dyn DirOps>, &str)> {
+    pub(super) fn parent(&self) -> Option<(TcbArc<dyn DirOps>, &str)> {
         match &self.end {
             End::Name { dir, name }
             | End::Directory {
@@ -344,7 +344,7 @@ pub(super) fn place_of(path: &str) -> Option<Arc<Place>> {
 
 /// The open file that the walk of `path` landed on, if the calling task has it
 /// checked and no name leads there: what the lookup of the path is to find.
-pub(crate) fn open_file_at(path: &str) -> Option<(Arc<dyn FileOps>, Description)> {
+pub(crate) fn open_file_at(path: &str) -> Option<(TcbArc<dyn FileOps>, Description)> {
     let place = place_of(path)?;
     let (file, opened) = place.open_file()?;
     Some((Arc::clone(file), Arc::clone(opened)))
@@ -373,7 +373,7 @@ pub(crate) fn is_walked(path: &str) -> bool {
 
 /// Whether `found`, which has the name `path`, is not the directory that the
 /// walk of `path` ended at.
-pub(super) fn is_replaced(path: &str, found: &Arc<dyn FileOps>) -> bool {
+pub(super) fn is_replaced(path: &str, found: &TcbArc<dyn FileOps>) -> bool {
     let Some(place) = place_of(path) else {
         return false;
     };

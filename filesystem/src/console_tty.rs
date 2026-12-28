@@ -55,6 +55,7 @@
 //! `kernel/printk/printk.c` (`console=`, `console_setup`),
 //! `drivers/tty/tty_io.c` (`show_cons_active`, `tty_lookup_driver`).
 
+use narf_lib::tcb_arena::TcbArc;
 use crate::devfs_pty::{Termios, WinSize};
 use crate::ntty::{self, LineState, OutputState};
 use alloc::boxed::Box;
@@ -2437,18 +2438,18 @@ narf_kernel_test::kernel_test_in!(
 /// the console land in plymouth's log and splash; without it plymouthd
 /// refuses to start (`EX_UNAVAILABLE`). Only writes through `/dev/console`
 /// follow it: the kernel log and the VTs are untouched, as on Linux.
-static REDIRECT: IrqSafeSpinLock<Option<alloc::sync::Arc<dyn crate::FileOps>>> =
+static REDIRECT: IrqSafeSpinLock<Option<TcbArc<dyn crate::FileOps>>> =
     IrqSafeSpinLock::new(None);
 
 /// The current redirect target, if one is set.
-pub fn redirect() -> Option<alloc::sync::Arc<dyn crate::FileOps>> {
+pub fn redirect() -> Option<TcbArc<dyn crate::FileOps>> {
     REDIRECT.lock().clone()
 }
 
 /// `TIOCCONS` on a tty other than `/dev/console`: redirect console output to
 /// `target`. `Err(())` (Linux `-EBUSY`) when a redirect is already set.
 #[allow(clippy::result_unit_err)]
-pub fn set_redirect(target: alloc::sync::Arc<dyn crate::FileOps>) -> Result<(), ()> {
+pub fn set_redirect(target: TcbArc<dyn crate::FileOps>) -> Result<(), ()> {
     let mut redirect = REDIRECT.lock();
     if redirect.is_some() {
         return Err(());
@@ -2459,14 +2460,14 @@ pub fn set_redirect(target: alloc::sync::Arc<dyn crate::FileOps>) -> Result<(), 
 
 /// `TIOCCONS` on `/dev/console` itself: stop redirecting. The target's
 /// reference is returned so the caller drops it outside the lock.
-pub fn take_redirect() -> Option<alloc::sync::Arc<dyn crate::FileOps>> {
+pub fn take_redirect() -> Option<TcbArc<dyn crate::FileOps>> {
     REDIRECT.lock().take()
 }
 
 /// A tty hangup: Linux `__tty_hangup` drops the redirect when it points at
 /// the tty being hung up, so console output does not keep going to a pty
 /// whose master is gone.
-pub fn clear_redirect_to_tty(tty_id: u32) -> Option<alloc::sync::Arc<dyn crate::FileOps>> {
+pub fn clear_redirect_to_tty(tty_id: u32) -> Option<TcbArc<dyn crate::FileOps>> {
     let mut redirect = REDIRECT.lock();
     if redirect.as_ref().and_then(|f| f.tty_id()) == Some(tty_id) {
         redirect.take()

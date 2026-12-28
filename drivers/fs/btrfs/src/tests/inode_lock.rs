@@ -36,7 +36,7 @@ fn poll_step<T>(future: &mut narf_filesystem::FsFuture<'_, T>) -> Option<Result<
 fn long_file(
     name: &str,
     pages: usize,
-) -> Result<(LockVol, Arc<dyn narf_filesystem::FileOps>), &'static str> {
+) -> Result<(LockVol, TcbArc<dyn narf_filesystem::FileOps>), &'static str> {
     let vol = mount_writable(writable_sparse(FIXTURE_TALL_SPARSE))
         .map_err(|_| "lock: fixture did not mount")?;
     if poll_once(vol.switch_to_subvol(&crate::volume::Subvol::Name("@".into())))
@@ -235,7 +235,7 @@ fn rename_up_against_rmdir() -> Result<(), &'static str> {
     use narf_filesystem::{DirOps, FsInstance};
     let vol = mount_sparse(FIXTURE_FST_SPARSE).map_err(|_| "fixture did not mount")?;
     let root = vol.root();
-    let done = |r: Option<Result<Arc<dyn DirOps>, FsError>>| {
+    let done = |r: Option<Result<TcbArc<dyn DirOps>, FsError>>| {
         r.and_then(|r| r.ok())
             .ok_or("setting the directories up failed")
     };
@@ -301,7 +301,7 @@ fn sibling_renames(first_up: bool) -> Result<(), &'static str> {
     use narf_filesystem::{DirOps, FsInstance};
     let vol = mount_sparse(FIXTURE_FST_SPARSE).map_err(|_| "fixture did not mount")?;
     let root = vol.root();
-    let done = |r: Option<Result<Arc<dyn DirOps>, FsError>>| {
+    let done = |r: Option<Result<TcbArc<dyn DirOps>, FsError>>| {
         r.and_then(|r| r.ok())
             .ok_or("setting the directories up failed")
     };

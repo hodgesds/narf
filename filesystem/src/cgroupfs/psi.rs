@@ -18,6 +18,7 @@
 //! Linux ref: `kernel/sched/psi.c`,
 //! `Documentation/accounting/psi.rst`.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -120,7 +121,7 @@ pub fn file_names() -> &'static [&'static str] {
 /// chownable like any other cgroup attribute file, and its owner has to
 /// live somewhere that outlives this handle. It shares the cgroup's
 /// `file_owners` map, keyed by this file's own inode.
-pub fn pressure_file(name: &str, cg: &Arc<super::Cgroup>) -> Option<Arc<dyn FileOps>> {
+pub fn pressure_file(name: &str, cg: &Arc<super::Cgroup>) -> Option<TcbArc<dyn FileOps>> {
     if !files_visible(cg) {
         return None;
     }
@@ -130,7 +131,7 @@ pub fn pressure_file(name: &str, cg: &Arc<super::Cgroup>) -> Option<Arc<dyn File
         "io.pressure" => (Resource::Io, "io.pressure"),
         _ => return None,
     };
-    Some(Arc::new(PsiFile {
+    Some(TcbArc::new(PsiFile {
         resource,
         ino: cg.attr_ino(stable_name),
         cg: Arc::clone(cg),

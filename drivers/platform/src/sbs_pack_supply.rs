@@ -12,6 +12,7 @@
 //! `present` and `health` follow sbs_get_battery_presence_and_health and, for
 //! TI bq20z65/bq20z75 gauges, sbs_get_ti_battery_presence_and_health.
 
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use alloc::format;
 use core::fmt::Write;

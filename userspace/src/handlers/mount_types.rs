@@ -79,7 +79,7 @@ fn parse_overlay_lowerdirs(value: &str) -> Option<alloc::vec::Vec<alloc::string:
 /// The directory a layer option names.
 struct OverlayLayer {
     path: alloc::string::String,
-    dir: Arc<dyn narf_filesystem::DirOps>,
+    dir: TcbArc<dyn narf_filesystem::DirOps>,
     /// Keeps the mount's superblock active (`ofs->fs`, `ovl_upper_mnt`).
     mount: TcbArc<narf_filesystem::SuperActive>,
     /// `__mnt_is_readonly` of the mount that `dir` was found on.
@@ -91,7 +91,7 @@ impl OverlayLayer {
     /// at or below `path`, as the layer does not show what is mounted there.
     fn new(
         path: alloc::string::String,
-        dir: Arc<dyn narf_filesystem::DirOps>,
+        dir: TcbArc<dyn narf_filesystem::DirOps>,
         mount: &narf_filesystem::MountLink,
     ) -> Result<Self, FsError> {
         if current_has_locked_children(mount.id, &path) {
@@ -283,7 +283,7 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<TcbArc<dyn FsInstance>, FsError
     }
     let overlay_opts = request.resolve(upperdir.is_some(), capable(CAP_SYS_ADMIN))?;
 
-    let mut lowers: alloc::vec::Vec<alloc::sync::Arc<dyn narf_filesystem::DirOps>> =
+    let mut lowers: alloc::vec::Vec<TcbArc<dyn narf_filesystem::DirOps>> =
         alloc::vec::Vec::new();
     let mut resolved_lower_paths = alloc::vec::Vec::new();
     let mut mounts = alloc::vec::Vec::new();

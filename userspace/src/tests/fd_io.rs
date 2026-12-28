@@ -5,6 +5,7 @@
 //! `fd_io` test group (mechanically split from the original flat `tests` module).
 
 #![allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 fn smoke_userspace_open_routes_through_vfs() -> TestResult {
@@ -58,7 +59,7 @@ fn smoke_userspace_open_routes_through_vfs() -> TestResult {
     }
     struct StubDir;
     impl DirOps for StubDir {
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name == "hello" {
                 Some(Arc::new(StubFile))
             } else {
@@ -71,7 +72,7 @@ fn smoke_userspace_open_routes_through_vfs() -> TestResult {
     }
     struct StubFs;
     impl FsInstance for StubFs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             Arc::new(StubDir)
         }
         fn name(&self) -> &str {
@@ -2930,7 +2931,7 @@ fn smoke_userspace_statx_known_file_reports_mode_size() -> TestResult {
     }
     struct StatxKnownDir;
     impl DirOps for StatxKnownDir {
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name == "probe" {
                 Some(Arc::new(StatxKnownFile))
             } else {
@@ -2943,7 +2944,7 @@ fn smoke_userspace_statx_known_file_reports_mode_size() -> TestResult {
     }
     struct StatxKnownFs;
     impl FsInstance for StatxKnownFs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             Arc::new(StatxKnownDir)
         }
         fn name(&self) -> &str {
@@ -3072,7 +3073,7 @@ fn smoke_userspace_statx_mask_zero_still_fills_basic_fields() -> TestResult {
     }
     struct StatxM0Dir;
     impl DirOps for StatxM0Dir {
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name == "m0" {
                 Some(Arc::new(StatxM0File))
             } else {
@@ -3085,7 +3086,7 @@ fn smoke_userspace_statx_mask_zero_still_fills_basic_fields() -> TestResult {
     }
     struct StatxM0Fs;
     impl FsInstance for StatxM0Fs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             Arc::new(StatxM0Dir)
         }
         fn name(&self) -> &str {
@@ -3212,7 +3213,7 @@ fn smoke_userspace_statx_at_empty_path_uses_dirfd() -> TestResult {
     }
     struct StatxEpDir;
     impl DirOps for StatxEpDir {
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name == "ep" {
                 Some(Arc::new(StatxEpFile))
             } else {
@@ -3225,7 +3226,7 @@ fn smoke_userspace_statx_at_empty_path_uses_dirfd() -> TestResult {
     }
     struct StatxEpFs;
     impl FsInstance for StatxEpFs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             Arc::new(StatxEpDir)
         }
         fn name(&self) -> &str {
@@ -3386,7 +3387,7 @@ fn smoke_userspace_statx_device_node_reports_rdev() -> TestResult {
     }
     struct RdevDir;
     impl DirOps for RdevDir {
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name == "evdev" {
                 Some(Arc::new(RdevFile))
             } else {
@@ -3399,7 +3400,7 @@ fn smoke_userspace_statx_device_node_reports_rdev() -> TestResult {
     }
     struct RdevFs;
     impl FsInstance for RdevFs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             Arc::new(RdevDir)
         }
         fn name(&self) -> &str {
@@ -3630,7 +3631,7 @@ fn smoke_userspace_pty_slave_as_stdout_reaches_master() -> TestResult {
         __test_clear_global();
         return TestResult::Fail("TIOCSPTLCK(0) (unlockpt) failed on a fresh master");
     }
-    let master: Arc<dyn narf_filesystem::FileOps> = Arc::new(master_obj);
+    let master: TcbArc<dyn narf_filesystem::FileOps> = Arc::new(master_obj);
     let slave = match narf_filesystem::devfs_pty::pts_open_peer(idx) {
         Some(Ok(s)) => s,
         _ => {
@@ -3639,7 +3640,7 @@ fn smoke_userspace_pty_slave_as_stdout_reaches_master() -> TestResult {
         }
     };
 
-    let install = |ops: Arc<dyn narf_filesystem::FileOps>, status_flags| {
+    let install = |ops: TcbArc<dyn narf_filesystem::FileOps>, status_flags| {
         fd::install(
             task,
             FdEntry {
@@ -3650,7 +3651,7 @@ fn smoke_userspace_pty_slave_as_stdout_reaches_master() -> TestResult {
             },
         )
     };
-    let slave: Arc<dyn narf_filesystem::FileOps> = slave;
+    let slave: TcbArc<dyn narf_filesystem::FileOps> = slave;
     // posix_openpt/open(/dev/pts/N) are O_RDWR in the terminal-emulator path;
     // the integration smoke exercises both directions and must not construct
     // read-only descriptions then expect slave writes to succeed.
@@ -3920,10 +3921,10 @@ fn smoke_userspace_pty_job_control_ioctl_errno_matrix() -> TestResult {
     let Some(Ok(slave_obj)) = narf_filesystem::devfs_pty::pts_open_peer(idx) else {
         return TestResult::Fail("could not open PTY slave fixture");
     };
-    let master: Arc<dyn FileOps> = Arc::new(master_obj);
-    let slave: Arc<dyn FileOps> = slave_obj;
+    let master: TcbArc<dyn FileOps> = Arc::new(master_obj);
+    let slave: TcbArc<dyn FileOps> = slave_obj;
 
-    let install = |task, ops: Arc<dyn FileOps>, status_flags| {
+    let install = |task, ops: TcbArc<dyn FileOps>, status_flags| {
         fd::install(
             task,
             FdEntry {
@@ -4090,7 +4091,7 @@ fn smoke_userspace_eventfd_nonblock_read_is_eagain_not_eof() -> TestResult {
 
     let task = crate::handlers::current_task_id();
     let efd = crate::io_mux::EventFd::new(0, 0);
-    let ops: Arc<dyn narf_filesystem::FileOps> = efd.clone();
+    let ops: TcbArc<dyn narf_filesystem::FileOps> = efd.clone();
     let Some(fd_n) = fd::install(
         task,
         FdEntry {

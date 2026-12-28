@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::format;
 #[cfg(target_arch = "x86_64")]
 use alloc::sync::Arc;
@@ -287,13 +288,13 @@ mod live {
         Some(out)
     }
 
-    fn open(index: u32) -> Option<Arc<dyn FileOps>> {
+    fn open(index: u32) -> Option<TcbArc<dyn FileOps>> {
         crate::drm_devfs_bridge::DriDir
             .lookup(&format!("card{index}"))
             .and_then(crate::drm_devfs_bridge::open_node)
     }
 
-    fn ioctl<T>(file: &Arc<dyn FileOps>, cmd: u32, arg: &mut T) -> Result<u64, FsError> {
+    fn ioctl<T>(file: &TcbArc<dyn FileOps>, cmd: u32, arg: &mut T) -> Result<u64, FsError> {
         file.ioctl(cmd, arg as *mut T as usize)
     }
 
@@ -301,7 +302,7 @@ mod live {
     /// `pixel`, framed as an XRGB8888 framebuffer. Returns (handle, fb id,
     /// buffer phys, pitch).
     fn dumb_fb(
-        file: &Arc<dyn FileOps>,
+        file: &TcbArc<dyn FileOps>,
         surface: GenericFb,
         pixel: u32,
     ) -> Option<(u32, u32, u64, u32)> {

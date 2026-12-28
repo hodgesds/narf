@@ -14,6 +14,7 @@
 //! The walk also decides which directory the call works on: one that is put in
 //! its place afterwards is not it.
 
+use narf_lib::tcb_arena::TcbArc;
 use core::ffi::CStr;
 
 use crate::abi_test_support::*;
@@ -760,14 +761,14 @@ fn smoke_abi_path_search_bind_needs_the_node() -> TestResult {
         fn ino(&self) -> u64 {
             1
         }
-        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
         fn create_socket<'a>(
             &'a self,
             _name: &'a str,
             _perms: u16,
-        ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
             Box::pin(async move { Err(self.0) })
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -777,7 +778,7 @@ fn smoke_abi_path_search_bind_needs_the_node() -> TestResult {
 
     struct Fs(Arc<Root>);
     impl FsInstance for Fs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             self.0.clone()
         }
         fn name(&self) -> &str {
@@ -946,7 +947,7 @@ fn smoke_abi_path_search_sockets_with_one_inode_number() -> TestResult {
         fn ino(&self) -> u64 {
             256
         }
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             let socket = self.socket.lock().clone().filter(|_| name == "s")?;
             Some(socket)
         }
@@ -954,10 +955,10 @@ fn smoke_abi_path_search_sockets_with_one_inode_number() -> TestResult {
             &'a self,
             _name: &'a str,
             _perms: u16,
-        ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
             let node = Arc::new(Node { space: self.space });
             *self.socket.lock() = Some(Arc::clone(&node));
-            Box::pin(async move { Ok(node as Arc<dyn FileOps>) })
+            Box::pin(async move { Ok(node as TcbArc<dyn FileOps>) })
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
             Box::new(core::iter::empty())
@@ -972,10 +973,10 @@ fn smoke_abi_path_search_sockets_with_one_inode_number() -> TestResult {
         fn ino(&self) -> u64 {
             1
         }
-        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
-        fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+        fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
             match name {
                 "a" => Some(self.a.clone()),
                 "b" => Some(self.b.clone()),
@@ -989,7 +990,7 @@ fn smoke_abi_path_search_sockets_with_one_inode_number() -> TestResult {
 
     struct Fs(Arc<Root>);
     impl FsInstance for Fs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             self.0.clone()
         }
         fn name(&self) -> &str {
@@ -1301,7 +1302,7 @@ fn smoke_abi_path_search_socket_with_a_mount_on_its_name() -> TestResult {
         fn ino(&self) -> u64 {
             1
         }
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name != "s" || !self.0.exists.load(Ordering::Acquire) {
                 return None;
             }
@@ -1316,11 +1317,11 @@ fn smoke_abi_path_search_socket_with_a_mount_on_its_name() -> TestResult {
             &'a self,
             _name: &'a str,
             _perms: u16,
-        ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
             self.0.exists.store(true, Ordering::Release);
             self.0.at(Moment::Creation);
             let node = Arc::new(Node(Arc::clone(&self.0)));
-            Box::pin(async move { Ok(node as Arc<dyn FileOps>) })
+            Box::pin(async move { Ok(node as TcbArc<dyn FileOps>) })
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
             Box::new(core::iter::empty())
@@ -1329,7 +1330,7 @@ fn smoke_abi_path_search_socket_with_a_mount_on_its_name() -> TestResult {
 
     struct Fs(Arc<Root>);
     impl FsInstance for Fs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             self.0.clone()
         }
         fn name(&self) -> &str {

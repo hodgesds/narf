@@ -26,6 +26,7 @@
 //! [`crate::handlers::wait_init`], the core dumper, and `request_key(2)`, which
 //! waits for its program to end (`UMH_WAIT_PROC`, [`run_helper`]).
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -204,8 +205,8 @@ impl Drop for PreparedHelper {
 pub(crate) fn prepare_helper(
     argv: &[&str],
     envp: &[&str],
-    stdin: Option<Arc<dyn narf_filesystem::FileOps>>,
-    pidfd: Option<Arc<dyn narf_filesystem::FileOps>>,
+    stdin: Option<TcbArc<dyn narf_filesystem::FileOps>>,
+    pidfd: Option<TcbArc<dyn narf_filesystem::FileOps>>,
     limit_core: bool,
 ) -> Result<PreparedHelper, i32> {
     use core::fmt::Write as _;
@@ -223,8 +224,8 @@ pub(crate) fn prepare_helper(
 fn prepare_quietly(
     argv: &[&str],
     envp: &[&str],
-    stdin: Option<Arc<dyn narf_filesystem::FileOps>>,
-    pidfd: Option<Arc<dyn narf_filesystem::FileOps>>,
+    stdin: Option<TcbArc<dyn narf_filesystem::FileOps>>,
+    pidfd: Option<TcbArc<dyn narf_filesystem::FileOps>>,
     limit_core: bool,
 ) -> Result<PreparedHelper, i32> {
     let _kernel = WalkAsKernel::new();
@@ -304,8 +305,8 @@ fn prepare_quietly(
 pub(crate) fn spawn_helper_with_stdio(
     argv: &[&str],
     envp: &[&str],
-    stdin: Option<Arc<dyn narf_filesystem::FileOps>>,
-    pidfd: Option<Arc<dyn narf_filesystem::FileOps>>,
+    stdin: Option<TcbArc<dyn narf_filesystem::FileOps>>,
+    pidfd: Option<TcbArc<dyn narf_filesystem::FileOps>>,
 ) -> Result<(), i32> {
     if argv.is_empty() {
         return Err(EINVAL);
@@ -543,8 +544,8 @@ mod tests {
                 let pidfd = Arc::new(crate::pidfd::PidFdFile::new(crate::pidfd::mint_for(
                     4242, 0, true,
                 )));
-                let rd_dyn: Arc<dyn narf_filesystem::FileOps> = rd.clone();
-                let pidfd_dyn: Arc<dyn narf_filesystem::FileOps> = pidfd.clone();
+                let rd_dyn: TcbArc<dyn narf_filesystem::FileOps> = rd.clone();
+                let pidfd_dyn: TcbArc<dyn narf_filesystem::FileOps> = pidfd.clone();
                 let helper = match super::prepare_helper(
                     &["/umh-root/coredump-helper"],
                     &[],

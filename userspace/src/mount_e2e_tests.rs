@@ -417,7 +417,7 @@ fn overlay_redirect_steps() -> Result<(), &'static str> {
             .map_err(|_| "could not mount the overlay layers")?;
     }
 
-    let mount_with = |mode: &str| -> Option<Arc<dyn DirOps>> {
+    let mount_with = |mode: &str| -> Option<TcbArc<dyn DirOps>> {
         let data = alloc::format!(
             "lowerdir=/overlay-redir-lower,upperdir=/overlay-redir-upper,\
              workdir=/overlay-redir-work,redirect_dir={mode}\0"
@@ -439,7 +439,7 @@ fn overlay_redirect_steps() -> Result<(), &'static str> {
         let mounted = narf_filesystem::registry().fs_arc_at(TARGET)?;
         Some(mounted.root())
     };
-    let kept = |root: &Arc<dyn DirOps>| {
+    let kept = |root: &TcbArc<dyn DirOps>| {
         root.lookup_dir("old").is_none()
             && root
                 .lookup_dir("new")
@@ -3039,8 +3039,8 @@ fn smoke_execve_image_read_survives_slow_backing_store() -> TestResult {
         file: Arc<SlowFile>,
     }
     impl DirOps for SlowDir {
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
-            (name == "prog").then(|| self.file.clone() as Arc<dyn FileOps>)
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
+            (name == "prog").then(|| self.file.clone() as TcbArc<dyn FileOps>)
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
             Box::new(core::iter::empty())
@@ -3051,7 +3051,7 @@ fn smoke_execve_image_read_survives_slow_backing_store() -> TestResult {
         root: Arc<SlowDir>,
     }
     impl FsInstance for SlowFs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             self.root.clone()
         }
         fn name(&self) -> &str {

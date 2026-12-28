@@ -590,7 +590,7 @@ mod tests {
     }
 
     impl DirOps for CountDir {
-        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -604,11 +604,11 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct CountFs {
-        root: Arc<CountDir>,
+        root: TcbArc<CountDir>,
     }
 
     impl FsInstance for CountFs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             self.root.clone()
         }
         fn name(&self) -> &str {
@@ -650,7 +650,7 @@ mod tests {
     }
 
     impl DirOps for GatedDir {
-        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -682,11 +682,11 @@ mod tests {
 
     #[derive(Debug)]
     struct GatedFs {
-        root: Arc<GatedDir>,
+        root: TcbArc<GatedDir>,
     }
 
     impl FsInstance for GatedFs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             self.root.clone()
         }
         fn name(&self) -> &str {
@@ -704,7 +704,7 @@ mod tests {
             return TestResult::Fail("earlier deferred shutdowns did not settle");
         }
         let fs = TcbArc::new(GatedFs {
-            root: Arc::new(GatedDir::new()),
+            root: TcbArc::new(GatedDir::new()),
         });
         let root = fs.root.clone();
         let weak = TcbArc::downgrade(&fs);
@@ -761,21 +761,21 @@ mod tests {
         let fs = TcbArc::new(CountFs::default());
         let dynfs: TcbArc<dyn FsInstance> = fs.clone();
         let active = super::activate(&dynfs, None);
-        let hold = |dir: &Arc<CountDir>| active.hold_inode(HeldInode::Dir(dir.clone()));
-        let (short, long) = (Arc::new(CountDir::default()), Arc::new(CountDir::default()));
+        let hold = |dir: &TcbArc<CountDir>| active.hold_inode(HeldInode::Dir(dir.clone()));
+        let (short, long) = (TcbArc::new(CountDir::default()), TcbArc::new(CountDir::default()));
         let (short_hold, long_hold) = (hold(&short), hold(&long));
-        if Arc::strong_count(&short) != 2 || Arc::strong_count(&long) != 2 {
+        if TcbArc::strong_count(&short) != 2 || TcbArc::strong_count(&long) != 2 {
             return TestResult::Fail("hold_inode did not keep the inode");
         }
         drop(short_hold);
-        if Arc::strong_count(&short) != 1 || Arc::strong_count(&long) != 2 {
+        if TcbArc::strong_count(&short) != 1 || TcbArc::strong_count(&long) != 2 {
             return TestResult::Fail("dropping a hold did not let its inode go");
         }
         super::deactivate(active);
         if fs.root.syncs.load(Ordering::Acquire) != 1 {
             return TestResult::Fail("a held inode kept the superblock from its shutdown");
         }
-        if Arc::strong_count(&long) != 1 {
+        if TcbArc::strong_count(&long) != 1 {
             return TestResult::Fail("a held inode outlived its superblock");
         }
         drop(long_hold);
@@ -795,7 +795,7 @@ mod tests {
         let made = crate::wait_sync(async {
             let dir = fs.root().mkdir("dir").await?;
             dir.create("file").await?;
-            Ok::<_, crate::FsError>(Arc::downgrade(&dir))
+            Ok::<_, crate::FsError>(TcbArc::downgrade(&dir))
         });
         let Ok(dir) = made else {
             return TestResult::Fail("could not make a file");

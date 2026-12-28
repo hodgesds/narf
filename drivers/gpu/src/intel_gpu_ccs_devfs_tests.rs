@@ -20,11 +20,11 @@ fn register(device: u16) -> u32 {
     )))
 }
 
-fn primary(index: u32) -> Option<Arc<dyn FileOps>> {
+fn primary(index: u32) -> Option<TcbArc<dyn FileOps>> {
     DriDir.lookup(&format!("card{index}")).and_then(open_node)
 }
 
-fn render(index: u32) -> Option<Arc<dyn FileOps>> {
+fn render(index: u32) -> Option<TcbArc<dyn FileOps>> {
     DriDir
         .lookup(&format!("renderD{}", index + 128))
         .and_then(open_node)

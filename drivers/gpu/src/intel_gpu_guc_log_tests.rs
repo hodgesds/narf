@@ -406,7 +406,7 @@ impl UserBackend for Backend {
         })
     }
 }
-fn open(node: &Node) -> Arc<dyn FileOps> {
+fn open(node: &Node) -> TcbArc<dyn FileOps> {
     node.open_instance_checked(false).unwrap().unwrap()
 }
 

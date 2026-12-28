@@ -5,6 +5,7 @@
 //! USB sysfs smokes: root hubs, devices nested under hubs, interfaces,
 //! the uevents and the /sys/bus/usb and /sys/dev/char links.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use narf_kernel_test::{kernel_test_in, TestResult};

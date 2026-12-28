@@ -33,6 +33,7 @@ mod engine;
 #[cfg(feature = "kernel-test")]
 mod tests;
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -433,23 +434,23 @@ fn bus_exists(busnum: u8) -> bool {
 }
 
 /// The node `/dev/bus/usb/<busnum>/<devnum>` names, if any.
-pub fn lookup_node(busnum: u8, devnum: u8) -> Option<Arc<dyn FileOps>> {
+pub fn lookup_node(busnum: u8, devnum: u8) -> Option<TcbArc<dyn FileOps>> {
     let target = if devnum == 1 {
         Target::RootHub(*usbdev::root_hubs().iter().find(|h| h.busnum == busnum)?)
     } else {
         Target::Device(usbdev::find_by_number(busnum, devnum)?)
     };
     let meta = meta_for(&target);
-    Some(Arc::new(UsbfsNode { target, meta }))
+    Some(TcbArc::new(UsbfsNode { target, meta }))
 }
 
 macro_rules! sync_dir_async {
     () => {
-        fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
             Box::pin(async move { self.lookup(name).ok_or(FsError::NotFound) })
         }
 
-        fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+        fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
             Box::pin(async move { self.lookup_dir(name).ok_or(FsError::NotFound) })
         }
 
@@ -475,12 +476,12 @@ impl DirOps for BusDir {
         INO_BUS
     }
 
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         None
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
-        (name == "usb").then(|| Arc::new(UsbDir) as Arc<dyn DirOps>)
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
+        (name == "usb").then(|| TcbArc::new(UsbDir) as TcbArc<dyn DirOps>)
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
@@ -502,13 +503,13 @@ impl DirOps for UsbDir {
         INO_USB
     }
 
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         None
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let busnum = three_digits(name)?;
-        bus_exists(busnum).then(|| Arc::new(BusNumDir(busnum)) as Arc<dyn DirOps>)
+        bus_exists(busnum).then(|| TcbArc::new(BusNumDir(busnum)) as TcbArc<dyn DirOps>)
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
@@ -533,7 +534,7 @@ impl DirOps for BusNumDir {
         INO_BUS_N | u64::from(self.0)
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         lookup_node(self.0, three_digits(name)?)
     }
 
@@ -557,12 +558,12 @@ impl DirOps for BusNumDir {
     sync_dir_async!();
 }
 
-fn provider_lookup(_name: &str) -> Option<Arc<dyn FileOps>> {
+fn provider_lookup(_name: &str) -> Option<TcbArc<dyn FileOps>> {
     None
 }
 
-fn provider_lookup_dir(name: &str) -> Option<Arc<dyn DirOps>> {
-    (name == "bus" && !usbdev::root_hubs().is_empty()).then(|| Arc::new(BusDir) as Arc<dyn DirOps>)
+fn provider_lookup_dir(name: &str) -> Option<TcbArc<dyn DirOps>> {
+    (name == "bus" && !usbdev::root_hubs().is_empty()).then(|| TcbArc::new(BusDir) as TcbArc<dyn DirOps>)
 }
 
 fn provider_enumerate() -> Vec<(String, FileType)> {
@@ -713,9 +714,9 @@ impl FileOps for UsbfsNode {
     }
 
     /// `usbdev_open`: `-ENODEV` once the device is gone.
-    fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         UsbfsFile::open(self.target.clone(), self.meta.clone(), write, true)
-            .map(|f| Some(f as Arc<dyn FileOps>))
+            .map(|f| Some(f as TcbArc<dyn FileOps>))
     }
 
     node_metadata!();
@@ -813,7 +814,7 @@ impl UsbfsFile {
         meta: SharedMeta,
         write: bool,
         autopump: bool,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         if !target.attached() {
             return Err(FsError::NoDevice);
         }
@@ -837,7 +838,7 @@ impl UsbfsFile {
         pipe: Option<Arc<dyn Pipe>>,
         write: bool,
         autopump: bool,
-    ) -> Arc<Self> {
+    ) -> TcbArc<Self> {
         let shared = Arc::new(Shared {
             target,
             meta,
@@ -864,7 +865,7 @@ impl UsbfsFile {
             refresh: IrqSafeSpinLock::new(()),
         });
         OPEN.lock().push(Arc::downgrade(&shared));
-        Arc::new(UsbfsFile(shared))
+        TcbArc::new(UsbfsFile(shared))
     }
 
     /// The per-open state (smokes inspect it).
@@ -2438,7 +2439,7 @@ pub fn __reset_for_test() {
 
 /// Open `target` over a model pipe, no pump task (smokes).
 #[doc(hidden)]
-pub fn __open_for_test(target: Target, pipe: Option<Arc<dyn Pipe>>, write: bool) -> Arc<UsbfsFile> {
+pub fn __open_for_test(target: Target, pipe: Option<Arc<dyn Pipe>>, write: bool) -> TcbArc<UsbfsFile> {
     let meta = meta_for(&target);
     UsbfsFile::with_pipe(target, meta, pipe, write, false)
 }

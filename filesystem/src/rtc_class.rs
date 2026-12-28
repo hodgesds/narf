@@ -1153,7 +1153,7 @@ fn set_alarm_tm(tm: &RtcTime, enabled: bool) -> Result<(), i32> {
 /// One open of `/dev/rtc0`. The device is exclusive: a second open is
 /// EBUSY until this one is released.
 pub struct RtcFile {
-    node: Arc<dyn FileOps>,
+    node: TcbArc<dyn FileOps>,
 }
 
 impl core::fmt::Debug for RtcFile {
@@ -1165,7 +1165,7 @@ impl core::fmt::Debug for RtcFile {
 }
 
 /// `rtc_dev_open`: EBUSY while another open holds the device.
-pub fn open(node: Arc<dyn FileOps>) -> Result<Arc<RtcFile>, FsError> {
+pub fn open(node: TcbArc<dyn FileOps>) -> Result<TcbArc<RtcFile>, FsError> {
     {
         let mut core = CORE.lock();
         if core.busy {
@@ -1173,7 +1173,7 @@ pub fn open(node: Arc<dyn FileOps>) -> Result<Arc<RtcFile>, FsError> {
         }
         core.busy = true;
     }
-    Ok(Arc::new(RtcFile { node }))
+    Ok(TcbArc::new(RtcFile { node }))
 }
 
 impl Drop for RtcFile {

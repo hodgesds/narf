@@ -37,6 +37,7 @@
 //! continuation is the jump.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 use alloc::vec::Vec;
@@ -532,7 +533,7 @@ pub(crate) fn sys_kexec_load(ctx: &mut dyn TrapContext) {
 /// image is hundreds of MiB, too much for a second copy in this
 /// kernel's heap.
 struct ImageFile {
-    ops: Arc<dyn narf_filesystem::FileOps>,
+    ops: TcbArc<dyn narf_filesystem::FileOps>,
     len: u64,
     /// Nobody writes the file while it is read.
     _deny_write: Option<Arc<narf_filesystem::write_count::WriteCount>>,

@@ -194,7 +194,7 @@ impl UserBackend for Mailbox {
 }
 struct Cpu {
     wire: User,
-    file: SharedRegistryLock<Option<Arc<dyn FileOps>>>,
+    file: SharedRegistryLock<Option<TcbArc<dyn FileOps>>>,
     install: AtomicBool,
 }
 impl Cpu {
@@ -225,7 +225,7 @@ impl IoctlContext for Cpu {
     fn write(&self, address: u64, bytes: &[u8]) -> Result<(), FsError> {
         self.wire.write(address, bytes)
     }
-    fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
+    fn install_file(&self, file: TcbArc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
         assert!(!cloexec);
         if !self.install.load(Ordering::Acquire) {
             return Err(FsError::OutOfMemory);

@@ -67,7 +67,7 @@ fn mount(img: &Path) -> Result<TcbArc<dyn FsInstance>, String> {
     Ok(narf::mount_root_rw_notreelog(&fsid, "@", &[])?.remove(0))
 }
 
-fn sync(dir: &Arc<dyn DirOps>) -> Result<(), String> {
+fn sync(dir: &TcbArc<dyn DirOps>) -> Result<(), String> {
     block_on(dir.fsync(false)).map_err(|e| format!("sync: {e:?}"))
 }
 
@@ -85,7 +85,7 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
 }
 
 /// Create `name` holding `body`.
-fn put(dir: &Arc<dyn DirOps>, name: &str, body: &[u8]) -> Result<(), FsError> {
+fn put(dir: &TcbArc<dyn DirOps>, name: &str, body: &[u8]) -> Result<(), FsError> {
     block_on(async {
         let file = dir.create(name).await?;
         let mut done = 0;
@@ -102,7 +102,7 @@ fn put(dir: &Arc<dyn DirOps>, name: &str, body: &[u8]) -> Result<(), FsError> {
 
 /// KDE's `QSaveFile` pattern, `rounds` times over the same name: create a
 /// temporary file, write 1.4 KiB, fsync it, rename it over the old name.
-fn save_file_burst(dir: &Arc<dyn DirOps>, rounds: usize) -> Result<(), String> {
+fn save_file_burst(dir: &TcbArc<dyn DirOps>, rounds: usize) -> Result<(), String> {
     put(dir, "settings.conf", &noise(0, 1400)).map_err(|e| format!("first save: {e:?}"))?;
     block_on(async {
         for i in 0..rounds {

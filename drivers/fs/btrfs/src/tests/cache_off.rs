@@ -6,12 +6,13 @@
 //! cost time — the read decompresses or re-reads what the cache would have
 //! held — and never leave a read waiting.
 
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use narf_filesystem::FsInstance;
 
 /// Read `file` a page at a time, as demand paging does; `None` if a read
 /// did not complete or came back short.
-fn read_by_pages(file: &Arc<dyn narf_filesystem::FileOps>, len: usize) -> Option<Vec<u8>> {
+fn read_by_pages(file: &TcbArc<dyn narf_filesystem::FileOps>, len: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(len);
     let mut page = [0u8; 4096];
     while out.len() < len {

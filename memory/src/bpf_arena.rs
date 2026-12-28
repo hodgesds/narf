@@ -785,7 +785,7 @@ impl Drop for Arena {
         // `MAP_SHARED` mapping aliased — and the reason that is safe is **not
         // local to this module**, so it is spelled out rather than assumed.
         //
-        // A userspace mapping of an arena owns an `Arc<dyn FileOps>` for as
+        // A userspace mapping of an arena owns an `TcbArc<dyn FileOps>` for as
         // long as the mapping exists: `sys_mmap` hands it to
         // `mapped_file::register_current`, `sys_munmap` and process exit are
         // what release it. That `Arc` is an `ArenaFile`, which owns an
@@ -1435,7 +1435,7 @@ mod tests {
 /// which asserted the opposite because a userspace mapping used to keep nothing
 /// alive: freeing here would have handed userspace a writable window onto
 /// whatever the buddy allocated next, so the frames were leaked instead. The
-/// mapping now owns an `Arc<dyn FileOps>` (see [`Arena::drop`]), so reaching
+/// mapping now owns an `TcbArc<dyn FileOps>` (see [`Arena::drop`]), so reaching
 /// this drop *means* no mapping remains and the leak has been deleted rather
 /// than kept as belt-and-braces.
 ///

@@ -3,6 +3,7 @@
 // Linux resctrl files: fs/resctrl/rdtgroup.c (ecd997b0189a). Uses the NARF
 // synthetic filesystem contracts in filesystem/src/lib.rs (a6ab6bf18).
 
+use narf_lib::tcb_arena::TcbArc;
 use super::Policy;
 use alloc::{
     boxed::Box,
@@ -17,7 +18,7 @@ use narf_filesystem::{
 
 pub(super) struct Mount(pub(super) Arc<Policy>);
 impl FsInstance for Mount {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         Arc::new(Node {
             policy: Arc::downgrade(&self.0),
             kind: Kind::Group(0),
@@ -110,10 +111,10 @@ impl DirOps for Node {
     fn ino(&self) -> u64 {
         self.inode()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         Some(self.child(name)?)
     }
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let node = self.child(name)?;
         if node.is_dir() {
             Some(node)
@@ -165,7 +166,7 @@ impl DirOps for Node {
             narf_filesystem::readdir_by_name_hash(self.enumerate(0, usize::MAX), pos, max);
         Box::pin(async move { Ok(entries) })
     }
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             if !matches!(self.kind, Kind::Group(0)) {
                 return Err(FsError::PermissionDenied);
@@ -174,7 +175,7 @@ impl DirOps for Node {
             Ok(Arc::new(Self {
                 policy: self.policy.clone(),
                 kind: Kind::Group(token),
-            }) as Arc<dyn DirOps>)
+            }) as TcbArc<dyn DirOps>)
         })
     }
     fn rmdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
@@ -191,9 +192,9 @@ impl FileOps for Node {
     fn ino(&self) -> u64 {
         self.inode()
     }
-    fn as_dir(&self) -> Option<Arc<dyn DirOps>> {
+    fn as_dir(&self) -> Option<TcbArc<dyn DirOps>> {
         self.is_dir()
-            .then(|| Arc::new(self.clone()) as Arc<dyn DirOps>)
+            .then(|| Arc::new(self.clone()) as TcbArc<dyn DirOps>)
     }
     fn stat(&self) -> Stat {
         let (file_type, perms) = match self.kind {

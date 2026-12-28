@@ -21,6 +21,7 @@
 //! lets the device answer, and count the polls made by the calling CPU during
 //! the call. They say nothing about who writes the pages instead, or when --
 //! only that the pages are not discarded.
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use core::future::Future;
 use core::pin::Pin;
@@ -134,7 +135,7 @@ impl FileOps for SlowFile {
 }
 
 /// One cached page of `ops` at `offset`, mapped once by `space`.
-fn map_page(space: u64, ops: &Arc<dyn FileOps>, offset: u64) -> Option<PhysAddr> {
+fn map_page(space: u64, ops: &TcbArc<dyn FileOps>, offset: u64) -> Option<PhysAddr> {
     let frame = narf_memory::alloc_frame().ok()?.start_address();
     // SAFETY: a fresh frame, exclusively owned until it is published.
     unsafe { core::ptr::write_bytes(frame.kernel_mut_ptr::<u8>(), 0, 4096) };
@@ -196,7 +197,7 @@ fn smoke_teardown_of_dirty_shared_mapping_writes_nothing_inline() -> TestResult 
     static ANCHOR: AtomicUsize = AtomicUsize::new(0);
     drop_address_space(SPACE);
     let file = SlowFile::new(&ANCHOR as *const AtomicUsize as usize, 3 * 4096);
-    let ops: Arc<dyn FileOps> = file.clone();
+    let ops: TcbArc<dyn FileOps> = file.clone();
     let mut frames = Vec::new();
     for index in 0..3u64 {
         match map_page(SPACE, &ops, index * 4096) {
@@ -249,7 +250,7 @@ fn smoke_fork_child_teardown_writes_nothing_inline() -> TestResult {
     drop_address_space(PARENT);
     drop_address_space(CHILD);
     let file = SlowFile::new(&ANCHOR as *const AtomicUsize as usize, 4096);
-    let ops: Arc<dyn FileOps> = file.clone();
+    let ops: TcbArc<dyn FileOps> = file.clone();
     let Some(phys) = map_page(PARENT, &ops, 0) else {
         return TestResult::Skip("frame allocator drained");
     };

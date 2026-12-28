@@ -9,6 +9,7 @@
 //! created stats file description remains live; duplicating one fd does not
 //! add another enable because both descriptors share the same file object.
 
+use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// Linux rejects new enables well before its static-key reference count can
@@ -27,7 +28,7 @@ pub enum StatsError {
 /// The anonymous file returned by `BPF_ENABLE_STATS`.
 ///
 /// The global reference is acquired at construction and released only when
-/// the final `Arc<dyn FileOps>` for this file description dies. That makes
+/// the final `TcbArc<dyn FileOps>` for this file description dies. That makes
 /// ordinary fd duplication match Linux: dup shares one enable lease, whereas
 /// another `BPF_ENABLE_STATS` call creates a second one.
 #[derive(Debug)]

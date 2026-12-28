@@ -5,6 +5,7 @@
 //! What a small overwrite costs against the number of extent items the
 //! file already has.
 
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use narf_filesystem::FsInstance;
 
@@ -34,7 +35,7 @@ struct Cost {
 
 /// Write `pages[..]` of `file`, one `write` per page, and report the cost.
 fn write_pages(
-    file: &Arc<dyn narf_filesystem::FileOps>,
+    file: &TcbArc<dyn narf_filesystem::FileOps>,
     pages: impl Iterator<Item = usize>,
     salt: u64,
 ) -> Option<Cost> {

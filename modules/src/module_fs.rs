@@ -1266,7 +1266,7 @@ impl FileOps for ModuleFsNode {
         self.info.map_or((0, 0), |i| (i.uid, i.gid))
     }
 
-    fn as_dir(&self) -> Option<Arc<dyn DirOps>> {
+    fn as_dir(&self) -> Option<TcbArc<dyn DirOps>> {
         if self.info.is_some_and(|i| i.kind != FileType::Dir) {
             return None;
         }
@@ -1274,7 +1274,7 @@ impl FileOps for ModuleFsNode {
             .lock()
             .as_ref()
             .and_then(|w| w.upgrade())
-            .map(|node| node as Arc<dyn DirOps>)
+            .map(|node| node as TcbArc<dyn DirOps>)
     }
 }
 
@@ -1314,22 +1314,22 @@ impl DirOps for ModuleFsNode {
         self.info.is_none()
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
-        self.child(name).ok().map(|node| node as Arc<dyn FileOps>)
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
+        self.child(name).ok().map(|node| node as TcbArc<dyn FileOps>)
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         self.try_lookup_dir(name).ok()
     }
 
-    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
-        self.child(name).map(|node| node as Arc<dyn FileOps>)
+    fn try_lookup(&self, name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
+        self.child(name).map(|node| node as TcbArc<dyn FileOps>)
     }
 
-    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         let child = self.child(name)?;
         if child.info.is_some_and(|i| i.kind == FileType::Dir) {
-            Ok(child as Arc<dyn DirOps>)
+            Ok(child as TcbArc<dyn DirOps>)
         } else {
             Err(FsError::NotFound)
         }
@@ -1356,7 +1356,7 @@ impl DirOps for ModuleFsNode {
         Box::pin(async move { result })
     }
 
-    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         let result = (|| {
             let Some(create) = self.entry.ops.mut_ops.and_then(|m| m.create) else {
                 return Err(self.mut_refusal());
@@ -1364,12 +1364,12 @@ impl DirOps for ModuleFsNode {
             self.call_name_op(name, |instance, parent, ptr, len| {
                 create(instance, parent, ptr, len, NODE_REG, 0o644)
             })?;
-            self.child(name).map(|node| node as Arc<dyn FileOps>)
+            self.child(name).map(|node| node as TcbArc<dyn FileOps>)
         })();
         Box::pin(async move { result })
     }
 
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         let result = (|| {
             let Some(create) = self.entry.ops.mut_ops.and_then(|m| m.create) else {
                 return Err(self.mut_refusal());
@@ -1379,7 +1379,7 @@ impl DirOps for ModuleFsNode {
             })?;
             let child = self.child(name)?;
             if child.info.is_some_and(|i| i.kind == FileType::Dir) {
-                Ok(child as Arc<dyn DirOps>)
+                Ok(child as TcbArc<dyn DirOps>)
             } else {
                 Err(FsError::Io(narf_block::BlockError::IOError))
             }
@@ -1444,7 +1444,7 @@ impl DirOps for ModuleFsNode {
         Box::pin(async move { result })
     }
 
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         let result = (|| {
             let Some(symlink) = self.entry.ops.mut_ops.and_then(|m| m.symlink) else {
                 return Err(self.mut_refusal());
@@ -1452,7 +1452,7 @@ impl DirOps for ModuleFsNode {
             self.call_name_op(name, |instance, parent, ptr, len| {
                 symlink(instance, parent, ptr, len, target.as_ptr(), target.len())
             })?;
-            self.child(name).map(|node| node as Arc<dyn FileOps>)
+            self.child(name).map(|node| node as TcbArc<dyn FileOps>)
         })();
         Box::pin(async move { result })
     }
@@ -1493,8 +1493,8 @@ impl DirOps for ModuleFsNode {
 }
 
 impl FsInstance for ModuleFsInstance {
-    fn root(&self) -> Arc<dyn DirOps> {
-        ModuleFsNode::wrap(self.entry.clone(), self.instance, self.root, false) as Arc<dyn DirOps>
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        ModuleFsNode::wrap(self.entry.clone(), self.instance, self.root, false) as TcbArc<dyn DirOps>
     }
 
     fn name(&self) -> &str {

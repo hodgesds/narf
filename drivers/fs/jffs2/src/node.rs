@@ -86,8 +86,8 @@ fn split_dev(dev: u64) -> (u32, u32) {
 impl Jffs2Node {
     /// A node for `ino`, which is there: the caller has the filesystem locked,
     /// or means the root.
-    pub(crate) fn new(vol: TcbArc<Jffs2Volume>, ino: u32, st: JStat) -> Arc<Self> {
-        Arc::new(Self {
+    pub(crate) fn new(vol: TcbArc<Jffs2Volume>, ino: u32, st: JStat) -> TcbArc<Self> {
+        TcbArc::new(Self {
             _open: vol.open.open(ino),
             vol,
             ino,
@@ -139,7 +139,7 @@ impl Jffs2Node {
     }
 
     /// A node for `ino`, read under the held lock.
-    fn child(&self, fs: &mut crate::fs::Jffs2, ino: u32) -> Result<Arc<Self>, FsError> {
+    fn child(&self, fs: &mut crate::fs::Jffs2, ino: u32) -> Result<TcbArc<Self>, FsError> {
         let st = fs.stat(ino).ok_or(FsError::NotFound)?;
         Ok(Self::new(self.vol.clone(), ino, st))
     }
@@ -164,7 +164,7 @@ impl Jffs2Node {
         perms: u32,
         uid: u32,
         gid: u32,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
         let mut fs = self.vol.lock_fs().await;
         let ino = fs.create(self.ino, Self::name_bytes(name), kind, perms, uid, gid)?;
@@ -371,21 +371,21 @@ impl DirOps for Jffs2Node {
         self.attrs_of(&st)
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         self.try_lookup(name).ok()
     }
 
     /// Answered only when the filesystem is free; a busy one says
     /// `Unsupported`, so the VFS waits on [`Self::lookup_async`].
-    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         let mut fs = self.vol.fs.try_lock().ok_or(FsError::Unsupported)?;
         let (ino, _) = fs
             .lookup(self.ino, name.as_bytes())
             .ok_or(FsError::NotFound)?;
-        Ok(self.child(&mut fs, ino)? as Arc<dyn FileOps>)
+        Ok(self.child(&mut fs, ino)? as TcbArc<dyn FileOps>)
     }
 
-    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         let mut fs = self.vol.fs.try_lock().ok_or(FsError::Unsupported)?;
         let (ino, _) = fs
             .lookup(self.ino, name.as_bytes())
@@ -394,24 +394,24 @@ impl DirOps for Jffs2Node {
         if child.snap.lock().mode & S_IFMT != S_IFDIR {
             return Err(FsError::InvalidPath);
         }
-        Ok(child as Arc<dyn DirOps>)
+        Ok(child as TcbArc<dyn DirOps>)
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         self.try_lookup_dir(name).ok()
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let mut fs = self.vol.lock_fs().await;
             let (ino, _) = fs
                 .lookup(self.ino, name.as_bytes())
                 .ok_or(FsError::NotFound)?;
-            Ok(self.child(&mut fs, ino)? as Arc<dyn FileOps>)
+            Ok(self.child(&mut fs, ino)? as TcbArc<dyn FileOps>)
         })
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             let mut fs = self.vol.lock_fs().await;
             let (ino, _) = fs
@@ -421,7 +421,7 @@ impl DirOps for Jffs2Node {
             if child.snap.lock().mode & S_IFMT != S_IFDIR {
                 return Err(FsError::InvalidPath);
             }
-            Ok(child as Arc<dyn DirOps>)
+            Ok(child as TcbArc<dyn DirOps>)
         })
     }
 
@@ -467,9 +467,9 @@ impl DirOps for Jffs2Node {
         })
     }
 
-    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
-            Ok(self.create_node(name, NewKind::File, 0o644, 0, 0).await? as Arc<dyn FileOps>)
+            Ok(self.create_node(name, NewKind::File, 0o644, 0, 0).await? as TcbArc<dyn FileOps>)
         })
     }
 
@@ -479,15 +479,15 @@ impl DirOps for Jffs2Node {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             Ok(self
                 .create_node(name, NewKind::File, u32::from(perms), uid, gid)
-                .await? as Arc<dyn FileOps>)
+                .await? as TcbArc<dyn FileOps>)
         })
     }
 
-    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             Ok(self
                 .create_node(
@@ -497,7 +497,7 @@ impl DirOps for Jffs2Node {
                     0,
                     0,
                 )
-                .await? as Arc<dyn FileOps>)
+                .await? as TcbArc<dyn FileOps>)
         })
     }
 
@@ -507,7 +507,7 @@ impl DirOps for Jffs2Node {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             Ok(self
                 .create_node(
@@ -517,7 +517,7 @@ impl DirOps for Jffs2Node {
                     uid,
                     gid,
                 )
-                .await? as Arc<dyn FileOps>)
+                .await? as TcbArc<dyn FileOps>)
         })
     }
 
@@ -527,7 +527,7 @@ impl DirOps for Jffs2Node {
         name: &'a str,
         ft: FileType,
         rdev: u64,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.mknod_with_attrs(name, ft, rdev, 0o600, 0, 0)
     }
 
@@ -539,7 +539,7 @@ impl DirOps for Jffs2Node {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let mode = match ft {
                 FileType::Special => S_IFCHR,
@@ -550,11 +550,11 @@ impl DirOps for Jffs2Node {
             };
             let kind = NewKind::Special(mode, split_dev(rdev));
             let made = self.create_node(name, kind, u32::from(perms), uid, gid);
-            Ok(made.await? as Arc<dyn FileOps>)
+            Ok(made.await? as TcbArc<dyn FileOps>)
         })
     }
 
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         let attrs = NewDirAttrs {
             perms: 0o755,
             uid: 0,
@@ -567,15 +567,15 @@ impl DirOps for Jffs2Node {
         &'a self,
         name: &'a str,
         attrs: NewDirAttrs,
-    ) -> FsFuture<'a, Arc<dyn DirOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             let perms = u32::from(attrs.perms);
             let made = self.create_node(name, NewKind::Dir, perms, attrs.uid, attrs.gid);
-            Ok(made.await? as Arc<dyn DirOps>)
+            Ok(made.await? as TcbArc<dyn DirOps>)
         })
     }
 
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.symlink_with_owner(name, target, 0, 0)
     }
 
@@ -585,11 +585,11 @@ impl DirOps for Jffs2Node {
         target: &'a str,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             Ok(self
                 .create_node(name, NewKind::Symlink(target.as_bytes()), 0o777, uid, gid)
-                .await? as Arc<dyn FileOps>)
+                .await? as TcbArc<dyn FileOps>)
         })
     }
 

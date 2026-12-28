@@ -5,6 +5,7 @@
 //! `misc` test group (mechanically split from the original flat `tests` module).
 
 #![allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 fn smoke_userspace_syscall_table_roundtrip() -> TestResult {
@@ -3684,7 +3685,7 @@ fn smoke_abi_dispatcher_serves_file_ops() -> TestResult {
     }
     struct StubDir;
     impl DirOps for StubDir {
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name == "f" {
                 Some(Arc::new(StubFile))
             } else {
@@ -3697,7 +3698,7 @@ fn smoke_abi_dispatcher_serves_file_ops() -> TestResult {
     }
     struct StubFs;
     impl FsInstance for StubFs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             Arc::new(StubDir)
         }
         fn name(&self) -> &str {

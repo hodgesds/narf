@@ -50,6 +50,7 @@ pub use port_mux::{apply_deferred_typec_muxes, retry_deferred_typec_muxes};
 
 extern crate alloc;
 
+use narf_lib::tcb_arena::TcbWeak;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;

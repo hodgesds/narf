@@ -6,6 +6,7 @@
 //! `drm_open`, `drm_master_open` and `drm_master_check_perm`
 //! (`drivers/gpu/drm/drm_file.c`, `drm_auth.c`).
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 
 use narf_filesystem::{DirOps, FileOps, FsError, IoctlContext};
@@ -42,7 +43,7 @@ const ADMIN: Caller = Caller { sys_admin: true };
 
 /// An ioctl on a file by a caller, the answer it gets and what it shows.
 type Step<'a> = (
-    &'a Arc<dyn FileOps>,
+    &'a TcbArc<dyn FileOps>,
     u32,
     &'a Caller,
     Result<u64, FsError>,
@@ -64,7 +65,7 @@ fn master(index: u32) -> Option<u64> {
     crate::drm_registry::mode_state(index).and_then(|state| state.lock().current_master())
 }
 
-fn call(file: &Arc<dyn FileOps>, cmd: u32, caller: &Caller) -> Result<u64, FsError> {
+fn call(file: &TcbArc<dyn FileOps>, cmd: u32, caller: &Caller) -> Result<u64, FsError> {
     narf_scheduler::block_on_spin(file.ioctl_user(cmd, 0, caller))
 }
 

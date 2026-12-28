@@ -172,7 +172,7 @@ impl IoctlContext for Mem {
     }
 }
 
-fn ioctl(f: &Arc<dyn FileOps>, cmd: u32, arg: u64) -> i64 {
+fn ioctl(f: &TcbArc<dyn FileOps>, cmd: u32, arg: u64) -> i64 {
     match run(f.ioctl_user(cmd, arg, &Mem)) {
         Ok(v) => v as i64,
         Err(_) => i64::MIN,
@@ -219,7 +219,7 @@ struct RawSmbus {
     data: u64,
 }
 
-fn smbus(f: &Arc<dyn FileOps>, rw: u8, cmd: u8, size: u32, data: &mut [u8; 34]) -> i64 {
+fn smbus(f: &TcbArc<dyn FileOps>, rw: u8, cmd: u8, size: u32, data: &mut [u8; 34]) -> i64 {
     let mut a = RawSmbus {
         read_write: rw,
         command: cmd,

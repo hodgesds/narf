@@ -5,6 +5,7 @@
 //! `elf_loader` test group (mechanically split from the original flat `tests` module).
 
 #![allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 // execve's /proc/self/fd/N magic-symlink parse: glibc fexecve and systemd
@@ -4194,7 +4195,7 @@ fn smoke_userspace_exec_demand_pages_text_from_file() -> TestResult {
     // FILE_DEMAND branch was wired but nothing in the tree drove it: a probe
     // placed inside it printed nothing across a full boot-smoke, because
     // boot-init does not load its binary through the path-based `execve` that
-    // supplies the `Arc<dyn FileOps>`. Code on the exec path that no test
+    // supplies the `TcbArc<dyn FileOps>`. Code on the exec path that no test
     // enters is code that works by assumption.
     //
     // Three things are asserted, each of which fails for a different way the
@@ -4320,7 +4321,7 @@ fn smoke_userspace_exec_demand_pages_text_from_file() -> TestResult {
         return TestResult::Fail("eager control did not make the text resident");
     }
 
-    let ops: Arc<dyn FileOps> = Arc::new(FileImage(b.clone()));
+    let ops: TcbArc<dyn FileOps> = Arc::new(FileImage(b.clone()));
     // SAFETY: as above; `ops` outlives the load.
     let proc = match unsafe {
         load_user_process_with_root_file(
@@ -4526,7 +4527,7 @@ fn smoke_userspace_exec_demand_zero_fills_split_bss_page() -> TestResult {
         }
     }
 
-    let ops: Arc<dyn FileOps> = Arc::new(FileImage(b.clone()));
+    let ops: TcbArc<dyn FileOps> = Arc::new(FileImage(b.clone()));
     // SAFETY: the harness keeps the kernel direct map live and the frame
     // allocator initialised — the loader's `# Safety` contract.
     let proc = match unsafe {
@@ -4719,7 +4720,7 @@ fn smoke_userspace_exec_reads_headers_not_whole_file() -> TestResult {
     }
     let file_size = b.len() as u64;
 
-    let ops: Arc<dyn FileOps> = Arc::new(CountingFile(b));
+    let ops: TcbArc<dyn FileOps> = Arc::new(CountingFile(b));
     // The real type `execve` hands the loader, not a test stand-in.
     let source = crate::handlers::ExecSource::File {
         ops: Arc::clone(&ops),
@@ -4900,7 +4901,7 @@ fn smoke_userspace_exec_loads_multi_gigabyte_binary() -> TestResult {
     header[ph + 0x28..ph + 0x30].copy_from_slice(&TEXT_BYTES.to_le_bytes()); // p_memsz
     header[ph + 0x30..ph + 0x38].copy_from_slice(&0x1000u64.to_le_bytes());
 
-    let ops: Arc<dyn FileOps> = Arc::new(SparseHugeFile { header });
+    let ops: TcbArc<dyn FileOps> = Arc::new(SparseHugeFile { header });
     let source = crate::handlers::ExecSource::File {
         ops: Arc::clone(&ops),
         size: FILE_SIZE,

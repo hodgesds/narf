@@ -300,7 +300,7 @@ struct OwnerFs {
 }
 
 impl FsInstance for OwnerFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         self.inner.root()
     }
 
@@ -2136,15 +2136,15 @@ kernel_test_in!(
 // can strand its owner and leave every CPU spinning in path resolution. These
 // wrappers deliberately re-enter the registry from both callback sites.
 struct ReentrantLookupDir {
-    inner: Arc<dyn DirOps>,
+    inner: TcbArc<dyn DirOps>,
 }
 
 impl DirOps for ReentrantLookupDir {
-    fn lookup(&self, name: &str) -> Option<Arc<dyn crate::FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn crate::FileOps>> {
         self.inner.lookup(name)
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let _ = registry().len();
         self.inner.lookup_dir(name)
     }
@@ -2155,11 +2155,11 @@ impl DirOps for ReentrantLookupDir {
 }
 
 struct ReentrantRootFs {
-    root: Arc<dyn DirOps>,
+    root: TcbArc<dyn DirOps>,
 }
 
 impl FsInstance for ReentrantRootFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         let _ = registry().len();
         self.root.clone()
     }
@@ -2177,7 +2177,7 @@ fn smoke_vfs_mount_and_parent_callbacks_run_unlocked() -> TestResult {
         return TestResult::Fail("mkdir failed");
     }
     let fs = ReentrantRootFs {
-        root: Arc::new(ReentrantLookupDir {
+        root: TcbArc::new(ReentrantLookupDir {
             inner: backing_root,
         }),
     };
@@ -2207,11 +2207,11 @@ kernel_test_in!(
 static REENTRANT_DROP_RAN: AtomicUsize = AtomicUsize::new(0);
 
 struct ReentrantDropFs {
-    root: Arc<dyn DirOps>,
+    root: TcbArc<dyn DirOps>,
 }
 
 impl FsInstance for ReentrantDropFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         self.root.clone()
     }
 
@@ -2228,7 +2228,7 @@ impl Drop for ReentrantDropFs {
 }
 
 struct CountingDir {
-    inner: Arc<dyn DirOps>,
+    inner: TcbArc<dyn DirOps>,
     callbacks: Arc<AtomicUsize>,
 }
 
@@ -2241,18 +2241,18 @@ impl DirOps for CountingDir {
         true
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn crate::FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn crate::FileOps>> {
         self.callbacks.fetch_add(1, Ordering::Relaxed);
         self.inner.lookup(name)
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         self.callbacks.fetch_add(1, Ordering::Relaxed);
         self.inner.lookup_dir(name).map(|inner| {
-            Arc::new(Self {
+            TcbArc::new(Self {
                 inner,
                 callbacks: self.callbacks.clone(),
-            }) as Arc<dyn DirOps>
+            }) as TcbArc<dyn DirOps>
         })
     }
 
@@ -2260,7 +2260,7 @@ impl DirOps for CountingDir {
         self.inner.iter()
     }
 
-    fn create<'a>(&'a self, name: &'a str) -> crate::FsFuture<'a, Arc<dyn crate::FileOps>> {
+    fn create<'a>(&'a self, name: &'a str) -> crate::FsFuture<'a, TcbArc<dyn crate::FileOps>> {
         Box::pin(async move {
             let _path_mutation = crate::begin_path_mutation(self, &[name]);
             self.inner.create(name).await
@@ -2276,11 +2276,11 @@ impl DirOps for CountingDir {
 }
 
 struct CountingFs {
-    root: Arc<dyn DirOps>,
+    root: TcbArc<dyn DirOps>,
 }
 
 impl FsInstance for CountingFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         self.root.clone()
     }
 
@@ -2328,7 +2328,7 @@ fn smoke_vfs_rcu_walk_hits_and_invalidates_on_rename() -> TestResult {
     }
     let callbacks = Arc::new(AtomicUsize::new(0));
     let fs = CountingFs {
-        root: Arc::new(CountingDir {
+        root: TcbArc::new(CountingDir {
             inner: root,
             callbacks: callbacks.clone(),
         }),

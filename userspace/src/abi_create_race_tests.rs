@@ -104,14 +104,14 @@ impl DirOps for RaceDir {
     fn ino(&self) -> u64 {
         0x7261_6365_0000
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         match name {
             "f" => self
                 .winner
                 .lock()
                 .clone()
-                .map(|file| file as Arc<dyn FileOps>),
-            "src" => Some(self.source.clone() as Arc<dyn FileOps>),
+                .map(|file| file as TcbArc<dyn FileOps>),
+            "src" => Some(self.source.clone() as TcbArc<dyn FileOps>),
             _ => None,
         }
     }
@@ -129,7 +129,7 @@ impl DirOps for RaceDir {
         _perms: u16,
         _uid: u32,
         _gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.creates.fetch_add(1, Ordering::AcqRel);
         {
             let _mutation = narf_filesystem::begin_path_mutation(self, &[name]);
@@ -160,7 +160,7 @@ struct RaceFs {
 }
 
 impl FsInstance for RaceFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         self.root.clone()
     }
     fn name(&self) -> &str {

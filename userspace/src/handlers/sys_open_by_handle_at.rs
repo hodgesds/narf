@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use crate::file_handle::{self, Found};
 use narf_filesystem::inode_id::PseudoFs;
@@ -254,7 +255,7 @@ fn find_file(
 fn open_nameless(
     ctx: &mut dyn TrapContext,
     task: u64,
-    (file, opened): (Arc<dyn narf_filesystem::FileOps>, fd::Description),
+    (file, opened): (TcbArc<dyn narf_filesystem::FileOps>, fd::Description),
     flags: u64,
 ) {
     let allowed = open_build_flags(flags & !O_CREAT).and_then(|flags| {
@@ -277,7 +278,7 @@ fn open_nameless(
 /// `FD_ADD` of `ops` with those of the flags `flags` that are in `kept`.
 fn install(
     task: u64,
-    ops: Arc<dyn narf_filesystem::FileOps>,
+    ops: TcbArc<dyn narf_filesystem::FileOps>,
     flags: u64,
     kept: u32,
 ) -> Result<u32, i64> {

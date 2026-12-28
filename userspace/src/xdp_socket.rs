@@ -24,6 +24,7 @@
 //! - `linux/net/xdp/xsk.c::xsk_setsockopt` — option dispatch.
 //! - `linux/Documentation/networking/af_xdp.rst` — userspace model.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -208,7 +209,7 @@ pub fn handle_umem_reg(state: &XdpSocketState, reg: &XdpUmemReg) -> Result<(), X
 pub fn handle_umem_reg_with_owner(
     state: &XdpSocketState,
     reg: &XdpUmemReg,
-    owner: Option<Arc<dyn narf_filesystem::FileOps>>,
+    owner: Option<TcbArc<dyn narf_filesystem::FileOps>>,
 ) -> Result<(), XdpOpError> {
     if state.umem.lock().is_some() {
         return Err(XdpOpError::AlreadyRegistered);
@@ -283,7 +284,7 @@ fn try_remap_user_umem(
     addr: u64,
     size: u32,
     umem: &Arc<Umem>,
-    owner: Option<Arc<dyn narf_filesystem::FileOps>>,
+    owner: Option<TcbArc<dyn narf_filesystem::FileOps>>,
 ) -> bool {
     let map_len = (u64::from(size) + 4095) & !4095;
     let pages = (map_len >> 12) as usize;

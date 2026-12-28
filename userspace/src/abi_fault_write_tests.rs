@@ -49,7 +49,7 @@ struct TwoOpens {
     fd2: u64,
 }
 
-fn install_fd(ops: &Arc<dyn FileOps>) -> Result<u64, &'static str> {
+fn install_fd(ops: &TcbArc<dyn FileOps>) -> Result<u64, &'static str> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {
@@ -67,7 +67,7 @@ fn install_fd(ops: &Arc<dyn FileOps>) -> Result<u64, &'static str> {
 /// (two independent node objects), and run `body` against both fds.
 fn with_two_opens<S>(
     setup: impl FnOnce() -> Result<S, &'static str>,
-    open: impl Fn(&S) -> Result<Arc<dyn FileOps>, &'static str>,
+    open: impl Fn(&S) -> Result<TcbArc<dyn FileOps>, &'static str>,
     body: impl FnOnce(&TwoOpens) -> Result<(), &'static str>,
 ) -> TestResult {
     with_setup(move || {
@@ -240,7 +240,7 @@ fn fat_volume(
 
 fn fat_open(
     volume: &TcbArc<narf_drivers_fs_fat::volume::FatVolume<RamBlockDevice>>,
-) -> Result<Arc<dyn FileOps>, &'static str> {
+) -> Result<TcbArc<dyn FileOps>, &'static str> {
     crate::handlers::poll_io_to_completion(volume.root().lookup_async("NARF.TXT"))
         .and_then(|r| r.ok())
         .ok_or("lookup of NARF.TXT failed")
@@ -389,7 +389,7 @@ fn minix_volume(
 
 fn minix_open(
     volume: &TcbArc<narf_drivers_fs_minix::volume::MinixVolume<RamBlockDevice>>,
-) -> Result<Arc<dyn FileOps>, &'static str> {
+) -> Result<TcbArc<dyn FileOps>, &'static str> {
     crate::handlers::poll_io_to_completion(volume.root().lookup_async("hi.txt"))
         .and_then(|r| r.ok())
         .ok_or("lookup of hi.txt failed")
@@ -438,7 +438,7 @@ fn ninep_volume() -> Result<TcbArc<narf_drivers_fs_9p::volume::NinepVolume>, &'s
 
 fn ninep_open(
     volume: &TcbArc<narf_drivers_fs_9p::volume::NinepVolume>,
-) -> Result<Arc<dyn FileOps>, &'static str> {
+) -> Result<TcbArc<dyn FileOps>, &'static str> {
     crate::handlers::poll_io_to_completion(volume.root().lookup_async("narf.txt"))
         .and_then(|r| r.ok())
         .ok_or("lookup of narf.txt failed")
@@ -512,7 +512,7 @@ pub(crate) fn btrfs_volume_with_file_on(
 
 fn btrfs_open(
     volume: &TcbArc<narf_drivers_fs_btrfs::volume::BtrfsVolume<RamBlockDevice>>,
-) -> Result<Arc<dyn FileOps>, &'static str> {
+) -> Result<TcbArc<dyn FileOps>, &'static str> {
     crate::handlers::poll_io_to_completion(volume.root().lookup_async("narf.txt"))
         .and_then(|r| r.ok())
         .ok_or("lookup of narf.txt failed")

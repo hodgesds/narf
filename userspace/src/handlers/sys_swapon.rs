@@ -9,6 +9,7 @@
 //! `ENOSYS`, as on a Linux kernel without `CONFIG_SWAP`.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 use narf_filesystem::swapfile::{self, SwapOnError, SwapOnOptions};
@@ -33,7 +34,7 @@ const MEMORY_RETRIES: u32 = 1000;
 /// `file_open_name(name, O_RDWR | O_LARGEFILE, 0)` without a descriptor: the
 /// path where its walk ended and the file. Errors are positive errnos, in the order
 /// `open(2)` finds them.
-fn open_area(name: u64) -> Result<(CheckedPath, Arc<dyn FileOps>), i64> {
+fn open_area(name: u64) -> Result<(CheckedPath, TcbArc<dyn FileOps>), i64> {
     let raw = copy_user_cstr_checked(name, 4096)?;
     let task = current_task_id();
     let found = user_path_lookup(task, -100, &raw, true, false)?;

@@ -55,6 +55,7 @@
 //! gives a loader one working path instead of none.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 use alloc::string::String;
@@ -200,7 +201,7 @@ fn read_attr(attr_uptr: u64, size: usize) -> Result<[u8; ATTR_BUF], i64> {
 
 /// Recover a loaded program from a file descriptor.
 ///
-/// The same resolution `BPF_PROG_TEST_RUN` uses: fd table → `Arc<dyn FileOps>`
+/// The same resolution `BPF_PROG_TEST_RUN` uses: fd table → `TcbArc<dyn FileOps>`
 /// → `as_any().downcast_ref::<ProgFile>()`. `EBADF` for an fd that names
 /// nothing, `EINVAL` for one that names something that is not a program —
 /// which is the confusion the downcast exists to catch.
@@ -639,7 +640,7 @@ pub(crate) fn bpf_link_create(attr_uptr: u64, size: usize) -> i64 {
         Err(e) => return errno(e),
     };
 
-    let ops: Arc<dyn narf_filesystem::FileOps> = Arc::new(LinkFile::new(bpf_link));
+    let ops: TcbArc<dyn narf_filesystem::FileOps> = Arc::new(LinkFile::new(bpf_link));
     match fd::install(
         current_task_id(),
         crate::fd::FdEntry {
@@ -721,7 +722,7 @@ fn is_perf_link(fd: u32) -> bool {
 /// Open a fresh close-on-exec fd over `ops`, returning the fd number or the
 /// errno. Shared by the link and iterator create paths; `O_CLOEXEC` because a
 /// leaked bpf object fd is a leaked capability (Linux does the same).
-fn open_cloexec_fd(ops: Arc<dyn narf_filesystem::FileOps>) -> i64 {
+fn open_cloexec_fd(ops: TcbArc<dyn narf_filesystem::FileOps>) -> i64 {
     match fd::install(
         current_task_id(),
         crate::fd::FdEntry {

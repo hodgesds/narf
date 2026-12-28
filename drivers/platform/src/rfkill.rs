@@ -38,6 +38,7 @@
 
 extern crate alloc;
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -312,7 +313,7 @@ pub fn toggle_all() {
 
 /// A new `/dev/rfkill` reader, its queue holding one `ADD` per live radio
 /// (`rfkill_fop_open`), subscribed under the registry lock.
-pub(crate) fn open_reader() -> alloc::sync::Arc<crate::rfkill_dev::RfkillFile> {
+pub(crate) fn open_reader() -> TcbArc<crate::rfkill_dev::RfkillFile> {
     let radios = RADIOS.lock();
     let initial = radios
         .iter()

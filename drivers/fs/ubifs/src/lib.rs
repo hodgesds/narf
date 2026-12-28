@@ -164,7 +164,7 @@ pub struct UbifsVolume {
     /// The fscrypt master keys added on this filesystem (`s_master_keys`).
     pub(crate) fscrypt: Keyring,
     /// Inodes unlocked with an fscrypt key, for key removal to lock.
-    unlocked: IrqSafeSpinLock<Vec<Weak<node::UbifsNode>>>,
+    unlocked: IrqSafeSpinLock<Vec<TcbWeak<node::UbifsNode>>>,
 }
 
 impl core::fmt::Debug for UbifsVolume {
@@ -212,7 +212,7 @@ impl UbifsVolume {
     }
 
     /// Remember a node that unlocked its key.
-    pub(crate) fn track_unlocked(&self, node: Weak<node::UbifsNode>) {
+    pub(crate) fn track_unlocked(&self, node: TcbWeak<node::UbifsNode>) {
         let mut list = self.unlocked.lock();
         list.retain(|w| w.strong_count() > 0);
         list.push(node);
@@ -222,20 +222,20 @@ impl UbifsVolume {
     /// inodes `mk` unlocked, then lock each one nothing else holds. One
     /// still in use keeps its key (`FILES_BUSY`) until it goes.
     pub(crate) async fn fscrypt_lock_files(&self, mk: &Arc<MasterKey>) -> Result<(), FsError> {
-        let nodes: Vec<Arc<node::UbifsNode>> = {
+        let nodes: Vec<TcbArc<node::UbifsNode>> = {
             let list = self.unlocked.lock();
-            list.iter().filter_map(Weak::upgrade).collect()
+            list.iter().filter_map(TcbWeak::upgrade).collect()
         };
         let nodes: Vec<_> = nodes.into_iter().filter(|n| n.fscrypt_uses(mk)).collect();
         let targets: Vec<usize> = nodes
             .iter()
-            .map(|n| Arc::as_ptr(n) as *const () as usize)
+            .map(|n| TcbArc::as_ptr(n) as *const () as usize)
             .collect();
         narf_filesystem::evict_inode_dentries(&targets).await;
         for n in nodes {
             // This walk's reference is the only one left on an inode
             // nothing uses.
-            if Arc::strong_count(&n) == 1 {
+            if TcbArc::strong_count(&n) == 1 {
                 n.fscrypt_lock(mk);
             }
         }
@@ -265,7 +265,7 @@ impl Drop for UbifsVolume {
 }
 
 impl FsInstance for UbifsVolume {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         let inode = self.fs.iget(UBIFS_ROOT_INO).unwrap_or_else(|_| fs::Inode {
             inum: UBIFS_ROOT_INO,
             mode: fs::S_IFDIR | 0o755,

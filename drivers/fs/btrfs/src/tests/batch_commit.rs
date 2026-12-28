@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use narf_filesystem::{FileOps, FsInstance};
 
@@ -42,7 +43,7 @@ kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_small_batch_commits_once);
 fn many_operations() -> Result<(), &'static str> {
     use core::sync::atomic::Ordering::Relaxed;
     let vol = mount_sparse(FIXTURE_FST_SPARSE).map_err(|_| "fixture did not mount")?;
-    let file: Arc<dyn FileOps> = poll_once(vol.root().create("ops.dat"))
+    let file: TcbArc<dyn FileOps> = poll_once(vol.root().create("ops.dat"))
         .and_then(|r| r.ok())
         .ok_or("create failed")?;
     if !matches!(poll_once(file.write(0, b"seed")), Some(Ok(4)))

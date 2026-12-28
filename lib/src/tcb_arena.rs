@@ -1063,6 +1063,35 @@ impl<T> TcbArc<T> {
             _marker: PhantomData,
         }
     }
+
+    /// Fallible `Arc::try_new` shape for callers that report
+    /// allocation failure instead of panicking (procfs node
+    /// creation under memory pressure): the value comes back
+    /// untouched when the arena refuses the block. Never spills
+    /// to a caller-keyed heap.
+    pub fn try_new(value: T) -> Result<Self, T> {
+        let layout = Layout::new::<TcbArcInner<T>>();
+        let (raw, arena) = alloc(layout);
+        let Some(ptr) = NonNull::new(raw.cast::<TcbArcInner<T>>()) else {
+            return Err(value);
+        };
+        // SAFETY: fresh allocation; weak=1 is the implicit weak
+        // held by all strong refs (std Arc shape).
+        unsafe {
+            ptr.as_ptr().write(TcbArcInner {
+                strong: AtomicUsize::new(1),
+                weak: AtomicUsize::new(1),
+                arena,
+                size: layout.size(),
+                align: layout.align(),
+                data: value,
+            })
+        };
+        Ok(Self {
+            ptr,
+            _marker: PhantomData,
+        })
+    }
 }
 impl<T> TcbArc<T> {
     /// `Arc::new_cyclic`: build a payload that holds a weak

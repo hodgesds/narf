@@ -4543,7 +4543,7 @@ scheduler execution across CPUs; per-CPU events count on their named CPU.
 ### 3.2 Shared file-mapping lifetime
 
 A successful file/device-backed `MAP_SHARED` mapping retains an
-`Arc<dyn FileOps>` independently of the descriptor table. Closing the fd does
+`TcbArc<dyn FileOps>` independently of the descriptor table. Closing the fd does
 not invalidate mapped frames. The owner reference is keyed by a stable
 address-space incarnation rather than PID: a real fork copies the bucket,
 `CLONE_VM` processes share it without duplication, and task migration is

@@ -1753,7 +1753,7 @@ fn linked_file(
     owner: u64,
     link: OpenLink,
 ) -> Option<(
-    alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    TcbArc<dyn narf_filesystem::FileOps>,
     crate::fd::Description,
 )> {
     match link {
@@ -2299,14 +2299,14 @@ fn resolve_vfs_symlink_path_fast(
 
 enum FastCreateResolution {
     Existing {
-        node: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+        node: TcbArc<dyn narf_filesystem::FileOps>,
         /// The directory `node` was found in, for the open's
         /// `DirOps::check_open_child`.
-        parent: alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+        parent: TcbArc<dyn narf_filesystem::DirOps>,
         mount_id: u64,
     },
     Missing {
-        parent: alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+        parent: TcbArc<dyn narf_filesystem::DirOps>,
         leaf: alloc::string::String,
         mount_id: u64,
     },
@@ -3004,7 +3004,7 @@ pub(crate) fn init_dir_acls(
 
 pub(crate) fn resolve_dir_absolute(
     path: &str,
-) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
+) -> Option<TcbArc<dyn narf_filesystem::DirOps>> {
     if let Some(place) = checked_path::place_of(path) {
         if let Some((file, _)) = place.open_file() {
             return file.as_dir();
@@ -3064,7 +3064,7 @@ fn resolve_dir_dentry_absolute(
 pub(crate) fn resolve_file_absolute_ext(
     path: &str,
     follow_final: bool,
-) -> Option<alloc::sync::Arc<dyn narf_filesystem::FileOps>> {
+) -> Option<TcbArc<dyn narf_filesystem::FileOps>> {
     if let Some((file, _)) = checked_path::open_file_at(path) {
         return Some(file);
     }
@@ -3313,7 +3313,7 @@ fn path_lookup_errno(path: &str, first: Option<narf_filesystem::FsError>) -> i64
 #[inline(never)]
 fn leads_to(
     name: &crate::fd::names::FileName,
-    ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    ops: &TcbArc<dyn narf_filesystem::FileOps>,
     goes_on: bool,
 ) -> bool {
     use narf_filesystem::HeldInode;
@@ -3432,7 +3432,7 @@ pub(crate) enum ProcFdLanding {
     /// The open file has no name a walk could take — a pipe, socket,
     /// anonymous inode or memfd, or a file whose name was removed: the
     /// object itself.
-    Object(alloc::sync::Arc<dyn narf_filesystem::FileOps>),
+    Object(TcbArc<dyn narf_filesystem::FileOps>),
     /// Another process's descriptor, which the caller may not reach
     /// ([`may_follow_proc_fd`]): EACCES.
     Refused,
@@ -3633,7 +3633,7 @@ pub(crate) fn namespace_at(
     task: u64,
     dirfd: i64,
     raw: &str,
-) -> Result<Option<alloc::sync::Arc<dyn narf_filesystem::FileOps>>, i64> {
+) -> Result<Option<TcbArc<dyn narf_filesystem::FileOps>>, i64> {
     let Ok(path) = walk_path_at(task, dirfd, raw) else {
         return Ok(None);
     };
@@ -3692,14 +3692,14 @@ pub(crate) fn looked_up_object(
     found: &LookedUpPath,
     follow: bool,
 ) -> Option<(
-    alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    TcbArc<dyn narf_filesystem::FileOps>,
     narf_lib::tcb_arena::TcbArc<narf_filesystem::SuperActive>,
 )> {
     if let Some((file, opened)) = checked_path::open_file_at(&found.path) {
         return Some((file, opened.mount_reference()?));
     }
     let path = resolve_vfs_symlink_path(&found.path, found.path.follows(follow))?;
-    let file: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
+    let file: TcbArc<dyn narf_filesystem::FileOps> =
         if found.stat.mode.file_type == narf_filesystem::FileType::Dir {
             alloc::sync::Arc::new(DirFdFile {
                 dir: resolve_dir_absolute(&path)?,
@@ -4237,13 +4237,13 @@ fn stat_ino_path_dir_aware_depth(
 /// `S_IFDIR`; `as_dir` hands the `DirOps` to `getdents64(2)`. The read
 /// cursor lives in the fd's `offset` field.
 struct DirFdFile {
-    dir: alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    dir: TcbArc<dyn narf_filesystem::DirOps>,
 }
 
 /// The directory `dir` as an open file of it.
 pub(crate) fn directory_file(
-    dir: alloc::sync::Arc<dyn narf_filesystem::DirOps>,
-) -> alloc::sync::Arc<dyn narf_filesystem::FileOps> {
+    dir: TcbArc<dyn narf_filesystem::DirOps>,
+) -> TcbArc<dyn narf_filesystem::FileOps> {
     alloc::sync::Arc::new(DirFdFile { dir })
 }
 
@@ -4348,7 +4348,7 @@ impl narf_filesystem::FileOps for DirFdFile {
     fn allow_utime(&self) -> u16 {
         self.dir.dir_allow_utime()
     }
-    fn as_dir(&self) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
+    fn as_dir(&self) -> Option<TcbArc<dyn narf_filesystem::DirOps>> {
         Some(self.dir.clone())
     }
     fn fsync<'a>(&'a self, data_only: bool) -> narf_filesystem::FsFuture<'a, ()> {
@@ -4391,7 +4391,7 @@ impl narf_filesystem::FileOps for DirFdFile {
 /// terminal. The wrapper preserves that path metadata and forwards tty I/O,
 /// readiness, and job-control state to the selected console or PTY slave.
 struct CurrentTtyFile {
-    inner: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    inner: TcbArc<dyn narf_filesystem::FileOps>,
     inode: u64,
 }
 
@@ -4594,7 +4594,7 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
         self.inner.tty_write_lock()
     }
 
-    fn tty_redirect(&self) -> Option<Arc<dyn narf_filesystem::FileOps>> {
+    fn tty_redirect(&self) -> Option<TcbArc<dyn narf_filesystem::FileOps>> {
         self.inner.tty_redirect()
     }
 
@@ -4745,7 +4745,7 @@ pub(crate) const EXEC_PREFIX_BYTES: usize = 256;
 /// from being written to.
 type ExecOpen = (
     alloc::vec::Vec<u8>,
-    alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    TcbArc<dyn narf_filesystem::FileOps>,
     u64,
     alloc::string::String,
     crate::proc_identity::ExecutableFile,
@@ -4772,7 +4772,7 @@ pub enum ExecSource {
     Mem(alloc::vec::Vec<u8>),
     /// A filesystem binary, read on demand through its `FileOps`.
     File {
-        ops: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+        ops: TcbArc<dyn narf_filesystem::FileOps>,
         /// Size at open time. The loader bounds every read against it, so a
         /// file truncated under us short-reads into `ImageReadFailed` rather
         /// than silently parsing zeros.
@@ -6289,7 +6289,7 @@ pub(crate) fn read_linked_image(
 }
 
 fn read_file_image(
-    ops: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    ops: TcbArc<dyn narf_filesystem::FileOps>,
     description: &crate::fd::OpenFileDescription,
     run: Option<Arc<narf_filesystem::write_count::WriteCount>>,
     check: bool,
@@ -7479,7 +7479,7 @@ pub(crate) fn current_resolve_parent_absolute<R, F>(path: &str, f: F) -> Option<
 where
     F: FnOnce(
         &dyn narf_filesystem::FsInstance,
-        alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+        TcbArc<dyn narf_filesystem::DirOps>,
         &str,
     ) -> R,
 {
@@ -8243,7 +8243,7 @@ pub fn caller_capable(cap: u32) -> bool {
 }
 
 /// Answer [`narf_filesystem::caller_file`] for the task currently running.
-pub fn caller_file(fd: i32) -> Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
+pub fn caller_file(fd: i32) -> Result<TcbArc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
     handler_sys_ioctl::fget(fd).map(|opened| opened.file)
 }
 
@@ -8389,7 +8389,7 @@ pub fn proc_ns_idmap_open(
     file: narf_filesystem::procfs::NsIdMapFile,
     write: bool,
     ino: u64,
-) -> Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
+) -> Result<TcbArc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
     let task = pid_to_task_raw(pid)
         .or_else(|| linux_tid_to_task_raw(pid))
         .ok_or(narf_filesystem::FsError::NotFound)?;
@@ -11862,7 +11862,7 @@ pub fn set_proc_exe(pid: u64, path: &str) {
 pub(crate) fn set_proc_exe_with_file(
     pid: u64,
     path: &str,
-    file: Option<Arc<dyn narf_filesystem::FileOps>>,
+    file: Option<TcbArc<dyn narf_filesystem::FileOps>>,
 ) {
     let file = file.map(|ops| executable_at(ops, &apply_chroot(path)));
     set_proc_exe_image(pid, path, file);
@@ -11882,7 +11882,7 @@ pub fn set_proc_exe_at(task: u64, path: &str) {
 /// that runs already. Who starts it (`umh`) asked before, and nobody writes to the
 /// program that the system boots with.
 fn executable_at(
-    ops: Arc<dyn narf_filesystem::FileOps>,
+    ops: TcbArc<dyn narf_filesystem::FileOps>,
     path: &str,
 ) -> crate::proc_identity::ExecutableFile {
     let active = mount_active_at(current_task_id(), path);
@@ -11892,7 +11892,7 @@ fn executable_at(
 
 /// [`opened_executable`] on the mount that the host path `path` is on.
 pub(crate) fn executable_running(
-    ops: Arc<dyn narf_filesystem::FileOps>,
+    ops: TcbArc<dyn narf_filesystem::FileOps>,
     path: &str,
     run: Option<Arc<narf_filesystem::write_count::WriteCount>>,
 ) -> crate::proc_identity::ExecutableFile {
@@ -11912,7 +11912,7 @@ pub(crate) fn executable_running(
 /// task's namespace, whose superblock is `active`. `run` keeps it from being
 /// written to, for as long as the program runs.
 fn opened_executable(
-    ops: Arc<dyn narf_filesystem::FileOps>,
+    ops: TcbArc<dyn narf_filesystem::FileOps>,
     path: &str,
     mount: Option<(u64, bool)>,
     active: Option<TcbArc<narf_filesystem::SuperActive>>,
@@ -19768,7 +19768,7 @@ narf_kernel_test::kernel_test_in!(
 // state.
 
 fn socket_from_file_ops(
-    ops: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    ops: TcbArc<dyn narf_filesystem::FileOps>,
 ) -> Option<alloc::sync::Arc<crate::socket::SocketFile>> {
     if !ops
         .as_any()
@@ -23038,7 +23038,7 @@ mod aio {
     /// `eventfd_ctx_fdget(aio_resfd)`: only an eventfd can be told of a
     /// completion. -EBADF for a descriptor that is not open, -EINVAL for one
     /// that is anything else.
-    fn completion_eventfd(tid: u64, fd_no: u32) -> Result<Arc<dyn FileOps>, i64> {
+    fn completion_eventfd(tid: u64, fd_no: u32) -> Result<TcbArc<dyn FileOps>, i64> {
         let file = super::copy_fd_endpoint(tid, fd_no).ok_or(EBADF)?;
         let is_eventfd = file
             .ops

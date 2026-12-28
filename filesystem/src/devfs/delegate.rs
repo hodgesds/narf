@@ -16,6 +16,7 @@
 //! [`DynamicMap`] of runtime-created entries beside them. A runtime entry
 //! may never take, shadow or replace a name the driver publishes.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -36,7 +37,7 @@ pub(super) static SND_DYNAMIC: IrqSafeSpinLock<DynamicMap> =
 
 /// A driver's directory delegate plus the runtime entries beside it.
 pub(super) struct DelegateDir {
-    pub(super) inner: Arc<dyn DirOps>,
+    pub(super) inner: TcbArc<dyn DirOps>,
     /// The directory's own number: it stays the same directory when a driver
     /// installs its delegate again.
     pub(super) inode: u64,
@@ -76,19 +77,19 @@ impl DirOps for DelegateDir {
         self.inner.as_any()
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         self.inner
             .lookup(name)
             .or_else(|| dynamic_lookup_file(self.overlay, name))
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         self.inner
             .lookup_dir(name)
             .or_else(|| dynamic_lookup_dir(self.overlay, name))
     }
 
-    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         match self.inner.try_lookup(name) {
             Err(FsError::NotFound) => {
                 dynamic_lookup_file(self.overlay, name).ok_or(FsError::NotFound)
@@ -97,7 +98,7 @@ impl DirOps for DelegateDir {
         }
     }
 
-    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         match self.inner.try_lookup_dir(name) {
             Err(FsError::NotFound) => {
                 dynamic_lookup_dir(self.overlay, name).ok_or(FsError::NotFound)
@@ -106,7 +107,7 @@ impl DirOps for DelegateDir {
         }
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             match self.inner.lookup_async(name).await {
                 Err(FsError::NotFound) => {
@@ -117,7 +118,7 @@ impl DirOps for DelegateDir {
         })
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             match self.inner.lookup_dir_async(name).await {
                 Err(FsError::NotFound) => {
@@ -169,7 +170,7 @@ impl DirOps for DelegateDir {
         })
     }
 
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         let result = if self.driver_owns(name) {
             Err(FsError::Busy)
         } else {
@@ -183,7 +184,7 @@ impl DirOps for DelegateDir {
         Box::pin(async move { result })
     }
 
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         let result = if self.driver_owns(name) {
             Err(FsError::Busy)
         } else {
@@ -215,8 +216,8 @@ impl DirOps for DelegateDir {
 
 /// Fixture and assertions shared by the `/dev/dri` and `/dev/snd` checks.
 fn alias_publication_through(
-    slot: &IrqSafeSpinLock<Option<Arc<dyn DirOps>>>,
-    register: fn(Arc<dyn DirOps>),
+    slot: &IrqSafeSpinLock<Option<TcbArc<dyn DirOps>>>,
+    register: fn(TcbArc<dyn DirOps>),
     directory: &str,
     node: &'static str,
 ) -> narf_kernel_test::TestResult {
@@ -225,13 +226,13 @@ fn alias_publication_through(
     /// A driver delegate in its real shape: lookup and listing only.
     struct Driver(&'static str);
     impl DirOps for Driver {
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             // Any node will do; only its presence under this name matters.
             (name == self.0).then(|| {
-                Arc::new(super::DevSymlink {
+                TcbArc::new(super::DevSymlink {
                     target: crate::tcb_map::ArenaString::copy_from_str("driver-node"),
                     inode: 1,
-                }) as Arc<dyn FileOps>
+                }) as TcbArc<dyn FileOps>
             })
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -244,7 +245,7 @@ fn alias_publication_through(
 
     // Stand in for the real driver only for this test.
     let previous = slot.lock().clone();
-    register(Arc::new(Driver(node)));
+    register(TcbArc::new(Driver(node)));
     let Some(dir) = super::DevDir.lookup_dir(directory) else {
         *slot.lock() = previous;
         return TestResult::Fail("delegate directory missing from /dev");

@@ -119,9 +119,9 @@ pub fn device_number(name: &str) -> Option<(u32, u32)> {
 }
 
 /// The `/dev` node of the device called `name`.
-pub fn lookup_zram_file(name: &str) -> Option<Arc<dyn FileOps>> {
+pub fn lookup_zram_file(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let device = by_name(name)?;
-    Some(Arc::new(ZramFile {
+    Some(TcbArc::new(ZramFile {
         node: crate::block_node::BlockNode::of(device.name),
         device,
         counted_open: false,
@@ -512,7 +512,7 @@ impl FileOps for ZramFile {
     }
 
     /// `zram_open`.
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         {
             let mut state = self.device.state.lock();
             if state.claimed {
@@ -520,7 +520,7 @@ impl FileOps for ZramFile {
             }
             state.opens += 1;
         }
-        Ok(Some(Arc::new(ZramFile {
+        Ok(Some(TcbArc::new(ZramFile {
             device: self.device.clone(),
             counted_open: true,
             node: self.node.clone(),

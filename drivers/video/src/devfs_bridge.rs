@@ -32,6 +32,7 @@
 //! (GPL-2.0-or-later).  Major 81 = `VIDEO_MAJOR` as defined in
 //! `include/uapi/linux/major.h`.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -719,9 +720,9 @@ impl FileOps for VideoFile {
     /// readiness cell.
     ///
     /// Linux ref: `v4l2_open` → `v4l2_fh_init` per `struct file`.
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         Ok(Some(
-            Arc::new(VideoFile::with(self.dev.clone(), true)) as Arc<dyn FileOps>
+            TcbArc::new(VideoFile::with(self.dev.clone(), true)) as TcbArc<dyn FileOps>
         ))
     }
 
@@ -781,11 +782,11 @@ impl FileOps for VideoFile {
 // ── devfs lookup integration ──────────────────────────────────────────────
 
 /// Look up a camera by its `video<N>` minor number.
-pub fn lookup_video(name: &str) -> Option<Arc<dyn FileOps>> {
+pub fn lookup_video(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let rest = name.strip_prefix("video")?;
     let idx: usize = rest.parse().ok()?;
     let dev = get_device(idx)?;
-    Some(Arc::new(VideoFile::new(dev)) as Arc<dyn FileOps>)
+    Some(TcbArc::new(VideoFile::new(dev)) as TcbArc<dyn FileOps>)
 }
 
 /// All registered video nodes as `(name, FileType::Special)` pairs.
@@ -954,7 +955,7 @@ pub mod v4l2_tests {
         mem: IrqSafeSpinLock<Vec<u8>>,
         nonblock: bool,
         /// Files "installed" via `install_file`, indexed by returned fd.
-        installed: IrqSafeSpinLock<Vec<Arc<dyn FileOps>>>,
+        installed: IrqSafeSpinLock<Vec<TcbArc<dyn FileOps>>>,
         /// The pages that are mapped at [`PAGES`].
         pages: Vec<PhysFrame>,
     }
@@ -997,7 +998,7 @@ pub mod v4l2_tests {
             // SAFETY: the page is this mock's, and `at % 4096` is within it.
             unsafe { *page.kernel_ptr::<u8>().add(at % 4096) }
         }
-        fn installed_file(&self, fd: i32) -> Arc<dyn FileOps> {
+        fn installed_file(&self, fd: i32) -> TcbArc<dyn FileOps> {
             self.installed.lock()[fd as usize].clone()
         }
         fn put_u32(&self, off: usize, v: u32) {
@@ -1037,13 +1038,13 @@ pub mod v4l2_tests {
         fn nonblocking(&self) -> bool {
             self.nonblock
         }
-        fn install_file(&self, file: Arc<dyn FileOps>, _cloexec: bool) -> Result<i32, FsError> {
+        fn install_file(&self, file: TcbArc<dyn FileOps>, _cloexec: bool) -> Result<i32, FsError> {
             let mut t = self.installed.lock();
             let fd = t.len() as i32;
             t.push(file);
             Ok(fd)
         }
-        fn file(&self, fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
+        fn file(&self, fd: i32) -> Result<TcbArc<dyn FileOps>, FsError> {
             self.installed
                 .lock()
                 .get(fd as usize)

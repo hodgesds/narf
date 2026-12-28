@@ -23,6 +23,7 @@
 //! `FsError::BrokenPipe`, which the Linux syscall layer translates to
 //! SIGPIPE plus `EPIPE`.
 
+use narf_lib::tcb_arena::TcbArc;
 use crate::errno::*;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -940,7 +941,7 @@ impl PipeRead {
 
 impl Drop for PipeRead {
     fn drop(&mut self) {
-        // The fd-table holds an `Arc<dyn FileOps>` per slot, so this
+        // The fd-table holds an `TcbArc<dyn FileOps>` per slot, so this
         // Drop only fires when the *last* `Arc<PipeRead>` (across
         // every dup'd fd in every task) goes away — at that point
         // there are no readers left and the writer should observe

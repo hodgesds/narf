@@ -158,7 +158,7 @@ mod tests {
     }
 
     impl DirOps for CountDir {
-        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -172,11 +172,11 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct CountFs {
-        root: Arc<CountDir>,
+        root: TcbArc<CountDir>,
     }
 
     impl FsInstance for CountFs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             self.root.clone()
         }
         fn name(&self) -> &str {

@@ -5,6 +5,7 @@
 //! Regression oracles: /usr/src/linux/sound/core/{pcm_native,pcm_lib,control}.c
 //! and include/uapi/asm-generic/{errno-base,errno}.h. Exercise actual FileOps
 //! dispatch and dedicated mmap pages, not just structure serialization.
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use crate::{format::*, hardware::*, mixer::*, SoundError};
 use alloc::{boxed::Box, sync::Arc};
@@ -15,7 +16,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 struct Memory {
     bytes: IrqSafeSpinLock<Vec<u8>>,
-    files: IrqSafeSpinLock<Vec<Arc<dyn FileOps>>>,
+    files: IrqSafeSpinLock<Vec<TcbArc<dyn FileOps>>>,
     read_only: AtomicU64,
     /// The file was opened without O_NONBLOCK.
     blocking: AtomicBool,
@@ -37,7 +38,7 @@ impl Memory {
     }
 }
 impl IoctlContext for Memory {
-    fn file(&self, fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
+    fn file(&self, fd: i32) -> Result<TcbArc<dyn FileOps>, FsError> {
         self.files
             .lock()
             .get(fd as usize)
@@ -278,15 +279,15 @@ impl Fixture {
         );
         Self { card, backend }
     }
-    fn pcm(&self, capture: bool) -> Arc<dyn FileOps> {
-        let node: Arc<dyn FileOps> = if capture {
+    fn pcm(&self, capture: bool) -> TcbArc<dyn FileOps> {
+        let node: TcbArc<dyn FileOps> = if capture {
             Arc::new(crate::devfs_bridge::SoundPcmCaptureFile::new(self.card, 0))
         } else {
             Arc::new(crate::devfs_bridge::SoundPcmPlaybackFile::new(self.card, 0))
         };
         node.open_instance_checked(!capture).unwrap().unwrap()
     }
-    fn control(&self) -> Arc<dyn FileOps> {
+    fn control(&self) -> TcbArc<dyn FileOps> {
         crate::devfs_bridge::SoundControlFile::new(self.card)
             .open_instance_checked(true)
             .unwrap()

@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Linux syscall ABI conformance — mem group.
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -1965,7 +1966,7 @@ kernel_test_in!(
 /// Install a pidfd for `pid` in the harness task's table.
 fn install_pidfd(pid: u64, alive: bool) -> Result<u32, &'static str> {
     let st = crate::pidfd::mint_for(pid, pid, alive);
-    let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
+    let ops: TcbArc<dyn narf_filesystem::FileOps> =
         alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(st));
     crate::fd::install(
         FAKE_TASK,
@@ -2002,7 +2003,7 @@ fn smoke_abi_mem_process_mrelease_validation() -> TestResult {
             crate::fd::FdEntry {
                 ops: alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(crate::pidfd::mint_for(
                     4242, 4242, true,
-                ))) as alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+                ))) as TcbArc<dyn narf_filesystem::FileOps>,
                 offset: 0,
                 flags: 0,
                 status_flags: 0,

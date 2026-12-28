@@ -1917,9 +1917,9 @@ impl<B: BlockDevice + 'static> FsInstance for ExfatVolume<B> {
         Some(self.removed.late_inodes.bdi())
     }
 
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         let first_cluster = self.boot.first_cluster_of_root_directory;
-        Arc::new(super::node::ExfatNode::new_root(
+        TcbArc::new(super::node::ExfatNode::new_root(
             self.self_weak
                 .upgrade()
                 .expect("ExfatVolume::root called after drop"),

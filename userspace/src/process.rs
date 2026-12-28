@@ -19,6 +19,7 @@
 //!    `handlers::install_core_syscalls`) so `int 0x80` from the
 //!    running user program routes into the kernel.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 
 use crate::handlers::CheckedPath;
@@ -307,7 +308,7 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
     aux: &[AuxEntry],
     root: Option<&str>,
     pid: crate::ProcessId,
-    file: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
+    file: Option<&TcbArc<dyn narf_filesystem::FileOps>>,
     execfn: Option<&str>,
 ) -> Result<UserProcess, ProcessLoadError> {
     // SAFETY: caller upholds this fn's `# Safety` contract (live low-4-GiB
@@ -469,7 +470,7 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
     let mut interp_open: Option<crate::proc_identity::ExecutableFile> = None;
     // Nobody writes to it until it is loaded.
     let mut _interp_run = None;
-    let interp_fs_owned: Option<(alloc::sync::Arc<dyn narf_filesystem::FileOps>, u64)> = image
+    let interp_fs_owned: Option<(TcbArc<dyn narf_filesystem::FileOps>, u64)> = image
         .interp
         .as_deref()
         .filter(|name| interp::lookup_interpreter(name).is_none())
@@ -1744,7 +1745,7 @@ fn aux_pair(e: &AuxEntry) -> (u32, u64) {
 /// presents its own rootfs.
 pub fn resolve_exec_file(
     abs_path: &str,
-) -> Option<(alloc::sync::Arc<dyn narf_filesystem::FileOps>, u64)> {
+) -> Option<(TcbArc<dyn narf_filesystem::FileOps>, u64)> {
     use crate::handlers::poll_io_to_completion;
 
     let walked = crate::handlers::is_walked(abs_path);
@@ -1826,7 +1827,7 @@ fn read_path_and_file_from_vfs(
     abs_path: &str,
 ) -> Option<(
     alloc::vec::Vec<u8>,
-    alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    TcbArc<dyn narf_filesystem::FileOps>,
 )> {
     use crate::handlers::poll_io_to_completion;
 

@@ -2767,7 +2767,7 @@ fn smoke_ext4_freed_space_is_usable_at_once() -> TestResult {
     use narf_filesystem::page_cache;
     const BIG: usize = 60 * FS_BS;
     // Each on a full volume from which "big" was just deleted.
-    type Op = fn(&TcbArc<Ext2Volume<RamBlockDevice>>, &Arc<dyn FileOps>) -> bool;
+    type Op = fn(&TcbArc<Ext2Volume<RamBlockDevice>>, &TcbArc<dyn FileOps>) -> bool;
     let cases: [(&str, Op); 6] = [
         ("one large write", |_, file| {
             run(file.write(0, &[7; BIG])) == Ok(BIG)
@@ -3053,7 +3053,7 @@ kernel_test_in!(
 /// A full volume with file "f" on it: its four extents fill the root, and
 /// the last maps blocks 8..48. A transaction takes one chunk of a block.
 #[allow(clippy::type_complexity)]
-fn full_volume_with_full_root() -> Option<(TcbArc<Ext2Volume<RamBlockDevice>>, Arc<dyn FileOps>)> {
+fn full_volume_with_full_root() -> Option<(TcbArc<Ext2Volume<RamBlockDevice>>, TcbArc<dyn FileOps>)> {
     const BS: u64 = FS_BS as u64;
     let (_, volume) = journaled_volume(crate::superblock::incompat::EXTENTS)?;
     let file = run(volume.root().create("f")).ok()?;
@@ -3143,7 +3143,7 @@ fn chattr(file: &dyn narf_filesystem::FileOps, flags: u32) -> Result<(), FsError
 fn block_mapped_file(
     volume: &TcbArc<Ext2Volume<RamBlockDevice>>,
     blocks: u64,
-) -> Option<Arc<dyn narf_filesystem::FileOps>> {
+) -> Option<TcbArc<dyn narf_filesystem::FileOps>> {
     let file = run(volume.root().create("mapped")).ok()?;
     chattr(&*file, 0).ok()?;
     for at in (0..blocks).step_by(2) {
@@ -3366,7 +3366,7 @@ kernel_test_in!(
 // ── `O_TMPFILE` (`ext4_tmpfile`) ────────────────────────────────────
 
 /// The links `file` has.
-fn links(file: &Arc<dyn FileOps>) -> u32 {
+fn links(file: &TcbArc<dyn FileOps>) -> u32 {
     file.inode_attrs().nlink
 }
 
@@ -3382,7 +3382,7 @@ fn free_inodes<B: narf_block::BlockDevice + 'static>(
 fn unnamed_file<B: narf_block::BlockDevice + 'static>(
     volume: &TcbArc<Ext2Volume<B>>,
     body: &[u8],
-) -> Result<Arc<dyn FileOps>, &'static str> {
+) -> Result<TcbArc<dyn FileOps>, &'static str> {
     let file = run(volume.root().tmpfile(0o640, 7, 8)).map_err(|_| "O_TMPFILE failed")?;
     if run(file.write(0, body)) != Ok(body.len()) {
         return Err("write failed");

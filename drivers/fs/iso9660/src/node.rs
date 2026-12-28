@@ -394,7 +394,7 @@ impl<B: BlockDevice + 'static> DirOps for Iso9660Node<B> {
         true
     }
 
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         // Disk-backed FS — synchronous lookup is unsupported. The
         // VFS prefers `lookup_async` automatically.
         None
@@ -402,35 +402,35 @@ impl<B: BlockDevice + 'static> DirOps for Iso9660Node<B> {
 
     // No synchronous answer: `lookup`'s `None` is not proof of absence, so
     // the fallible forms say so and the VFS caches nothing from them.
-    fn try_lookup(&self, _name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, _name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         Err(FsError::Unsupported)
     }
 
-    fn try_lookup_dir(&self, _name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, _name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         Err(FsError::Unsupported)
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let (record, pos) = self
                 .find_record(|found, _| names_match(found, name))
                 .await?;
             let node = Iso9660Node::from_scanned(&self.volume, &record, pos).await?;
-            Ok(Arc::new(node) as Arc<dyn FileOps>)
+            Ok(TcbArc::new(node) as TcbArc<dyn FileOps>)
         })
     }
 
-    fn lookup_dir(&self, _name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn DirOps>> {
         None
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             let (record, pos) = self
                 .find_record(|found, record| names_match(found, name) && record.is_directory())
                 .await?;
             let node = Iso9660Node::from_scanned(&self.volume, &record, pos).await?;
-            Ok(Arc::new(node) as Arc<dyn DirOps>)
+            Ok(TcbArc::new(node) as TcbArc<dyn DirOps>)
         })
     }
 
@@ -479,11 +479,11 @@ impl<B: BlockDevice + 'static> DirOps for Iso9660Node<B> {
         Box::pin(async move { Err(FsError::ReadOnly) })
     }
 
-    fn create<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, _name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::ReadOnly) })
     }
 
-    fn mkdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move { Err(FsError::ReadOnly) })
     }
 
@@ -491,7 +491,7 @@ impl<B: BlockDevice + 'static> DirOps for Iso9660Node<B> {
         Box::pin(async move { Err(FsError::ReadOnly) })
     }
 
-    fn symlink<'a>(&'a self, _name: &'a str, _target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(&'a self, _name: &'a str, _target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::ReadOnly) })
     }
 

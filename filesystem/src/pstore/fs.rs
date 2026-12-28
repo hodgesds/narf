@@ -162,8 +162,8 @@ impl Entry {
 }
 
 impl FsInstance for PstoreFs {
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(PstoreRoot {
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::new(PstoreRoot {
             inner: self.inner.clone(),
         })
     }
@@ -225,10 +225,10 @@ impl DirOps for PstoreRoot {
         }
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let entries = self.inner.entries.lock();
         let entry = entries.iter().find(|entry| entry.name == name)?.clone();
-        Some(Arc::new(PstoreFile {
+        Some(TcbArc::new(PstoreFile {
             entry,
             dev: self.inner.dev,
         }))
@@ -267,7 +267,7 @@ impl DirOps for PstoreRoot {
     }
 
     /// A directory without `->create`.
-    fn create<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, _name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async { Err(FsError::PermissionDenied) })
     }
 

@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 /// Build sparse VMA backing without routing allocation failure through
@@ -128,7 +129,7 @@ fn prepare_anonymous_population(
 /// page. A failure after that releases every page already prepared by this
 /// attempt.
 pub(crate) fn load_file_mapping_pages(
-    ops: &Arc<dyn narf_filesystem::FileOps>,
+    ops: &TcbArc<dyn narf_filesystem::FileOps>,
     offset: u64,
     len_bytes: usize,
     pages: usize,
@@ -194,7 +195,7 @@ pub(crate) fn load_file_mapping_pages(
 /// for (the fault waits for it and retries), and SIGBUS for anything else, past
 /// EOF or a failed read.
 pub(crate) fn load_file_demand_page(
-    ops: &Arc<dyn narf_filesystem::FileOps>,
+    ops: &TcbArc<dyn narf_filesystem::FileOps>,
     offset: u64,
     new_frame: impl FnOnce() -> Result<narf_memory::PhysFrame, narf_memory::FrameAllocError>,
 ) -> Result<narf_memory::PhysAddr, narf_memory::FileFaultError> {
@@ -1217,7 +1218,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         }
     }
 
-    let mut fallback_file_ops: Option<Arc<dyn narf_filesystem::FileOps>> = None;
+    let mut fallback_file_ops: Option<TcbArc<dyn narf_filesystem::FileOps>> = None;
     // Device-backed shared mapping — the keystone for graphics. A
     // `/dev/fb0` framebuffer (or a DRM dumb buffer) returns the
     // physical frames of its scanout buffer from `FileOps::mmap_frames`;
@@ -2213,7 +2214,7 @@ mod tests {
     }
 
     fn smoke_file_demand_io_error_fails_closed() -> TestResult {
-        let file: Arc<dyn FileOps> = Arc::new(ReadErrorFile);
+        let file: TcbArc<dyn FileOps> = Arc::new(ReadErrorFile);
         if load_file_demand_page(&file, 0, narf_memory::alloc_cache_frame).is_ok() {
             return TestResult::Fail("file demand I/O error became readable backing");
         }
@@ -2366,7 +2367,7 @@ mod tests {
             crate::fd::install(
                 TASK,
                 crate::fd::FdEntry {
-                    ops: Arc::clone(&file) as Arc<dyn FileOps>,
+                    ops: Arc::clone(&file) as TcbArc<dyn FileOps>,
                     offset: 0,
                     flags: 0,
                     status_flags,
@@ -2488,7 +2489,7 @@ mod tests {
             bytes: IrqSafeSpinLock::new(vec![0; 4096]),
             writes: AtomicUsize::new(0),
         });
-        let install = |ops: Arc<dyn FileOps>, status_flags| {
+        let install = |ops: TcbArc<dyn FileOps>, status_flags| {
             crate::fd::install(
                 TASK,
                 crate::fd::FdEntry {
@@ -2500,7 +2501,7 @@ mod tests {
             )
         };
         let (Some(plain_rw), Some(noexec_rw), Some(noexec_wo)) = (
-            install(Arc::clone(&plain) as Arc<dyn FileOps>, crate::fd::O_RDWR),
+            install(Arc::clone(&plain) as TcbArc<dyn FileOps>, crate::fd::O_RDWR),
             install(Arc::new(NoexecFile), crate::fd::O_RDWR),
             install(Arc::new(NoexecFile), crate::fd::O_WRONLY),
         ) else {
@@ -2721,7 +2722,7 @@ mod tests {
         let Some(fd) = crate::fd::install(
             TASK,
             crate::fd::FdEntry {
-                ops: Arc::clone(&probe) as Arc<dyn FileOps>,
+                ops: Arc::clone(&probe) as TcbArc<dyn FileOps>,
                 offset: 0,
                 flags: 0,
                 status_flags: crate::fd::O_RDWR,
@@ -2862,7 +2863,7 @@ mod tests {
             let fd = crate::fd::install(
                 TASK,
                 crate::fd::FdEntry {
-                    ops: Arc::clone(&probe) as Arc<dyn FileOps>,
+                    ops: Arc::clone(&probe) as TcbArc<dyn FileOps>,
                     offset: 0,
                     flags: 0,
                     status_flags: crate::fd::O_RDWR,
@@ -3546,7 +3547,7 @@ mod tests {
         let fd = match crate::fd::install(
             TASK,
             crate::fd::FdEntry {
-                ops: Arc::clone(&file) as Arc<dyn FileOps>,
+                ops: Arc::clone(&file) as TcbArc<dyn FileOps>,
                 offset: 0,
                 flags: 0,
                 status_flags: crate::fd::O_RDONLY,
@@ -3671,7 +3672,7 @@ mod tests {
         let fd = crate::fd::install(
             TASK,
             crate::fd::FdEntry {
-                ops: Arc::clone(&file) as Arc<dyn FileOps>,
+                ops: Arc::clone(&file) as TcbArc<dyn FileOps>,
                 offset: 0,
                 flags: 0,
                 status_flags: crate::fd::O_RDWR,
@@ -3854,7 +3855,7 @@ mod tests {
         let overlay = narf_filesystem::OverlayFs::new(
             "ov677",
             upper.root(),
-            vec![lower.root() as Arc<dyn narf_filesystem::DirOps>],
+            vec![lower.root() as TcbArc<dyn narf_filesystem::DirOps>],
         );
         let root = overlay.root();
         let Some(ops) = root.lookup("pagefile") else {
@@ -4075,7 +4076,7 @@ mod tests {
         let fd = crate::fd::install(
             TASK,
             crate::fd::FdEntry {
-                ops: Arc::clone(&file) as Arc<dyn FileOps>,
+                ops: Arc::clone(&file) as TcbArc<dyn FileOps>,
                 offset: 0,
                 flags: 0,
                 status_flags: crate::fd::O_RDWR,
@@ -4367,7 +4368,7 @@ mod tests {
             fallback_test_teardown();
             return result;
         }
-        let unmapped: Arc<dyn FileOps> = Arc::new(TestFile {
+        let unmapped: TcbArc<dyn FileOps> = Arc::new(TestFile {
             bytes: IrqSafeSpinLock::new(vec![1; 8192]),
             writes: AtomicUsize::new(0),
         });
@@ -4490,7 +4491,7 @@ mod tests {
         let ro_fd = crate::fd::install(
             TASK,
             crate::fd::FdEntry {
-                ops: Arc::clone(&file) as Arc<dyn FileOps>,
+                ops: Arc::clone(&file) as TcbArc<dyn FileOps>,
                 offset: 0,
                 flags: 0,
                 status_flags: crate::fd::O_RDONLY,
@@ -5124,7 +5125,7 @@ mod tests {
         *USER_AS.lock() = None;
     }
 
-    fn install_fd(ops: Arc<dyn FileOps>) -> Option<u32> {
+    fn install_fd(ops: TcbArc<dyn FileOps>) -> Option<u32> {
         crate::fd::install(
             ARENA_TASK,
             crate::fd::FdEntry {
@@ -5186,7 +5187,7 @@ mod tests {
             Ok(a) => a,
             Err(_) => return TestResult::Fail("add_reserved failed"),
         };
-        let file: Arc<dyn FileOps> = Arc::new(ArenaFile::new(Arc::clone(&arena)));
+        let file: TcbArc<dyn FileOps> = Arc::new(ArenaFile::new(Arc::clone(&arena)));
         let Some(fd) = install_fd(Arc::clone(&file)) else {
             return TestResult::Fail("could not install the arena fd");
         };
@@ -5307,7 +5308,7 @@ mod tests {
     /// which pinned a deliberate leak — at the time a mapping kept nothing
     /// alive, so freeing on drop handed userspace a writable window onto
     /// whatever the buddy allocated next, and losing the memory was the
-    /// least-bad answer. The mapping now owns the `Arc<dyn FileOps>`, so the
+    /// least-bad answer. The mapping now owns the `TcbArc<dyn FileOps>`, so the
     /// leak is deleted and this is what has to hold instead.
     ///
     /// Asserted through the frame allocator, not through a flag: a test reading
@@ -5360,7 +5361,7 @@ mod tests {
             Ok(a) => a,
             Err(_) => return TestResult::Fail("adding the arena failed"),
         };
-        let file: Arc<dyn FileOps> = Arc::new(ArenaFile::new(Arc::clone(&arena)));
+        let file: TcbArc<dyn FileOps> = Arc::new(ArenaFile::new(Arc::clone(&arena)));
         let Some(fd) = install_fd(Arc::clone(&file)) else {
             return TestResult::Fail("could not install the arena fd");
         };
@@ -5384,7 +5385,7 @@ mod tests {
             );
         }
 
-        // Now release the mapping. Its `Arc<dyn FileOps>` was the last
+        // Now release the mapping. Its `TcbArc<dyn FileOps>` was the last
         // reference, so this is the drop that must free them.
         let before = free_frames_net();
         let mut call = TestCtx {

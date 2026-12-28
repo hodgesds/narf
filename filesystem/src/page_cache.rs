@@ -2763,7 +2763,7 @@ pub struct FileMapping {
     fs_id: u32,
     inode: u64,
     /// `mapping->host`, for a mapping whose dirty pages the flusher writes.
-    host: Option<Arc<WbInode>>,
+    host: Option<TcbArc<WbInode>>,
 }
 
 impl FileMapping {
@@ -2784,7 +2784,7 @@ impl FileMapping {
     /// id and inode number `host` was created with. Dirtying one of its
     /// pages marks `host` dirty ([`WbInode::mark_dirty`] with
     /// [`I_DIRTY_PAGES`]), so background writeback finds it.
-    pub fn with_host(host: Arc<WbInode>) -> Self {
+    pub fn with_host(host: TcbArc<WbInode>) -> Self {
         assert!(host.ino() != 0, "inode 0 is the block-device mapping");
         Self {
             cache: host.cache().clone(),
@@ -2799,7 +2799,7 @@ impl FileMapping {
     }
 
     /// `mapping->host`.
-    pub fn host(&self) -> Option<&Arc<WbInode>> {
+    pub fn host(&self) -> Option<&TcbArc<WbInode>> {
         self.host.as_ref()
     }
 
@@ -3291,7 +3291,7 @@ impl FileFolio {
 #[derive(Debug)]
 pub struct WritebackIter<'a> {
     mapping: &'a FileMapping,
-    host: Option<&'a Arc<WbInode>>,
+    host: Option<&'a TcbArc<WbInode>>,
     /// The next page to look at.
     index: u64,
     /// The last page of the walk, inclusive.

@@ -455,9 +455,9 @@ impl DirOps for MapperDir {
     fn ino(&self) -> u64 {
         crate::devfs::named_inode("mapper", 3)
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         if name == "control" {
-            return Some(Arc::new(Control));
+            return Some(TcbArc::new(Control));
         }
         if let Some(file) = crate::devfs::dynamic_lookup_file(&MAPPER_LINKS, name) {
             return Some(file);
@@ -465,7 +465,7 @@ impl DirOps for MapperDir {
         let registry = registry_name(name)?;
         Some(crate::devfs::symlink_file(name, format!("/dev/{registry}")))
     }
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         let result = if Self::generated(name) {
             Err(FsError::AlreadyExists)
         } else {

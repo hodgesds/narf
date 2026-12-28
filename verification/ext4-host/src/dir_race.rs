@@ -168,9 +168,9 @@ fn run_io<T>(
 /// paused create `names` in `dir`; then let the read go and return what it
 /// returned.
 fn race<T: Send + 'static>(
-    dir: &Arc<dyn DirOps>,
+    dir: &TcbArc<dyn DirOps>,
     names: &[String],
-    read: impl FnOnce(Arc<dyn DirOps>) -> T + Send + 'static,
+    read: impl FnOnce(TcbArc<dyn DirOps>) -> T + Send + 'static,
 ) -> Result<T, String> {
     test_hooks::pause_next_dir_read(dir.ino() as u32);
     let reader = {

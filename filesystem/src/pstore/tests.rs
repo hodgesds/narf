@@ -4,6 +4,7 @@
 
 //! pstore suite. Every record goes to a store in memory, never to firmware.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -55,7 +56,7 @@ impl Fake {
         store.vars.iter().map(|(_, name, _)| name.clone()).collect()
     }
 
-    fn mount(&self, read_only: bool) -> Arc<dyn DirOps> {
+    fn mount(&self, read_only: bool) -> TcbArc<dyn DirOps> {
         PstoreFs::new(Some(Box::new(self.clone())), read_only).root()
     }
 }
@@ -332,7 +333,7 @@ fn smoke_pstore_variable_names() -> TestResult {
 }
 kernel_test_in!("filesystem/pstore", smoke_pstore_variable_names);
 
-fn read(file: &Arc<dyn FileOps>) -> Vec<u8> {
+fn read(file: &TcbArc<dyn FileOps>) -> Vec<u8> {
     let mut data = vec![0u8; 8192];
     let len = match poll_once(file.read(0, &mut data)) {
         Some(Ok(len)) => len,
@@ -342,7 +343,7 @@ fn read(file: &Arc<dyn FileOps>) -> Vec<u8> {
     data
 }
 
-fn list(root: &Arc<dyn DirOps>, pos: u64, max: usize) -> Vec<(String, u64)> {
+fn list(root: &TcbArc<dyn DirOps>, pos: u64, max: usize) -> Vec<(String, u64)> {
     match poll_once(root.readdir_async(pos, max)) {
         Some(Ok(entries)) => entries.into_iter().map(|e| (e.name, e.next)).collect(),
         _ => Vec::new(),

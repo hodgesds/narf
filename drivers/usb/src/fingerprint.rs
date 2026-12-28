@@ -47,6 +47,7 @@
 
 extern crate alloc;
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -700,7 +701,7 @@ pub fn __test_push(dev: Arc<FingerprintDevice>) {
 pub fn __test_fp_node(
     dev: Arc<FingerprintDevice>,
     transport: Arc<dyn FpTransport>,
-) -> Arc<dyn narf_filesystem::FileOps> {
+) -> TcbArc<dyn narf_filesystem::FileOps> {
     Arc::new(FpFileNode { dev, transport })
 }
 
@@ -1060,7 +1061,7 @@ impl narf_filesystem::FileOps for FpFileNode {
     fn open_instance_checked(
         &self,
         _write: bool,
-    ) -> Result<Option<Arc<dyn narf_filesystem::FileOps>>, narf_filesystem::FsError> {
+    ) -> Result<Option<TcbArc<dyn narf_filesystem::FileOps>>, narf_filesystem::FsError> {
         if narf_filesystem::caller_capable(CAP_SYS_RAWIO) {
             Ok(None)
         } else {
@@ -1228,7 +1229,7 @@ fn transport_for(dev: &FingerprintDevice) -> Arc<dyn FpTransport> {
     if let Some(t) = FP_TEST_TRANSPORT.lock().as_ref() {
         return t.clone();
     }
-    Arc::new(XhciFpTransport(dev.controller))
+    TcbArc::new(XhciFpTransport(dev.controller))
 }
 
 /// Devfs provider lookup: `/dev/fp<N>` resolves to the bound
@@ -1236,11 +1237,11 @@ fn transport_for(dev: &FingerprintDevice) -> Arc<dyn FpTransport> {
 /// is bound. Nodes are built on demand from the registry, so
 /// every bound reader publishes — the first-only `/dev/fp0`
 /// special case is gone (#920).
-pub fn lookup_fp(name: &str) -> Option<Arc<dyn narf_filesystem::FileOps>> {
+pub fn lookup_fp(name: &str) -> Option<TcbArc<dyn narf_filesystem::FileOps>> {
     let idx = parse_fp_name(name)?;
     let dev = FP_DEVICES.lock().get(idx)?.clone();
     let transport = transport_for(&dev);
-    Some(Arc::new(FpFileNode { dev, transport }) as Arc<dyn narf_filesystem::FileOps>)
+    Some(TcbArc::new(FpFileNode { dev, transport }) as TcbArc<dyn narf_filesystem::FileOps>)
 }
 
 /// Devfs provider enumeration: one `fp<N>` per bound reader, in

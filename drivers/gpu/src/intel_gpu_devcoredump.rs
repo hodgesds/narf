@@ -14,6 +14,7 @@
 //! device header, the guilty queue's policy, its batch addresses and one
 //! HW-engine register snapshot (GuC error capture or the manual fallback).
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{fence, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
@@ -716,7 +717,7 @@ fn stat(size: u64) -> Stat {
     }
 }
 impl FileOps for Node {
-    fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         self.gate.check()?;
         if write {
             self.gate.check_admin()?;
@@ -782,7 +783,7 @@ pub(crate) fn visible(index: u32) -> bool {
         && crate::drm_registry::card(index)
             .is_some_and(|card| card.vendor_id() == 0x8086 && card.intel_user_backend().is_some())
 }
-pub(crate) fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+pub(crate) fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let index = name.strip_prefix("devcoredump")?.parse::<u32>().ok()?;
     if name != alloc::format!("devcoredump{index}") || !visible(index) {
         return None;
@@ -806,7 +807,7 @@ pub(crate) fn open_for_test(
     capable: fn() -> bool,
     admin: fn() -> bool,
     write: bool,
-) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
     Node {
         index,
         gate: Gate {

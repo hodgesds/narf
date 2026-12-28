@@ -8,6 +8,7 @@
 //! Modified 2026-12-25: a file that is closed queues its FUSE_RELEASE, and
 //! waits for the writes in progress end with a fatal signal.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -68,7 +69,7 @@ enum IoMode {
 /// `struct fuse_file`: what FUSE_OPEN or FUSE_CREATE gave. Going, it is
 /// released.
 pub(super) struct FuseHandle {
-    pub(super) inode: Arc<FuseInode>,
+    pub(super) inode: TcbArc<FuseInode>,
     pub(super) fh: u64,
     /// `FOPEN_*`.
     pub(super) open_flags: u32,
@@ -148,7 +149,7 @@ impl FuseConnection {
 
 impl FuseInode {
     /// `fuse_open`: open the node with these flags of open(2).
-    pub(super) async fn open(self: &Arc<Self>, flags: u32) -> Result<Arc<FuseHandle>, FsError> {
+    pub(super) async fn open(self: &TcbArc<Self>, flags: u32) -> Result<Arc<FuseHandle>, FsError> {
         const ENOSYS: i32 = 38;
         self.check_good()?;
         let conn = &self.conn;
@@ -189,7 +190,7 @@ impl FuseInode {
     /// `fuse_finish_open`, and what `fuse_open` and `fuse_create_open` do after
     /// it: the server opened the node, or it has no open files (`None`).
     pub(super) async fn opened(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         flags: u32,
         answer: Option<FuseOpenOut>,
     ) -> Result<Arc<FuseHandle>, FsError> {
@@ -199,7 +200,7 @@ impl FuseInode {
             ..Default::default()
         });
         let mut handle = FuseHandle {
-            inode: Arc::clone(self),
+            inode: TcbArc::clone(self),
             fh: open.fh,
             open_flags: open.open_flags,
             // `do_dentry_open` takes these off again.

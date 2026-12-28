@@ -7,6 +7,7 @@
 //! Linux's (`include/uapi/linux/input.h`, `drivers/input/evdev.c`), written
 //! out here rather than taken from the implementation.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -794,7 +795,7 @@ fn smoke_evdev_open_and_read_semantics() -> TestResult {
         // Looking at the node is not opening the device.
         check(device.node.reader_count() == 0, "a lookup is no reader")?;
         check(node.poll_readiness() == 0, "the node itself never polls")?;
-        let open = |node: &Arc<dyn FileOps>| match node.open_instance_checked(false) {
+        let open = |node: &TcbArc<dyn FileOps>| match node.open_instance_checked(false) {
             Ok(Some(file)) => Ok(file),
             _ => Err("open must give a client"),
         };

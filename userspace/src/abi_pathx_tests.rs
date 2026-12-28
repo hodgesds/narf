@@ -16,6 +16,7 @@
 //! MemFs scratch mount. The `*at` cases cover both `AT_FDCWD` and real
 //! directory-fd anchoring.
 
+use narf_lib::tcb_arena::TcbArc;
 use crate::abi_test_support::*;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
@@ -3109,11 +3110,11 @@ kernel_test_in!("syscall_abi", smoke_abi_pathx_statfs_ftype);
 /// A filesystem that reports `name` as its type and fixed capacity numbers.
 struct StatfsNamedFs {
     name: &'static str,
-    root: alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    root: TcbArc<dyn narf_filesystem::DirOps>,
 }
 
 impl narf_filesystem::FsInstance for StatfsNamedFs {
-    fn root(&self) -> alloc::sync::Arc<dyn narf_filesystem::DirOps> {
+    fn root(&self) -> TcbArc<dyn narf_filesystem::DirOps> {
         self.root.clone()
     }
     fn name(&self) -> &str {
@@ -4236,7 +4237,7 @@ impl narf_filesystem::DirOps for OnDiskDotsDir {
     fn ino(&self) -> u64 {
         77
     }
-    fn lookup(&self, _name: &str) -> Option<alloc::sync::Arc<dyn narf_filesystem::FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn narf_filesystem::FileOps>> {
         None
     }
     fn iter<'a>(
@@ -4260,7 +4261,7 @@ impl narf_filesystem::DirOps for OnDiskDotsDir {
 struct OnDiskDotsFs;
 
 impl narf_filesystem::FsInstance for OnDiskDotsFs {
-    fn root(&self) -> alloc::sync::Arc<dyn narf_filesystem::DirOps> {
+    fn root(&self) -> TcbArc<dyn narf_filesystem::DirOps> {
         alloc::sync::Arc::new(OnDiskDotsDir)
     }
     fn name(&self) -> &str {
@@ -5099,15 +5100,15 @@ fn smoke_abi_pathx_statx_slow_lookup_preserves_metadata() -> TestResult {
         file: Arc<SlowStatFile>,
     }
     impl DirOps for SlowStatDir {
-        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
             // This is intentionally async-only, like the on-disk ext2
             // directory implementation.  A sync fallback would hide the
             // regression in the stat path.
             None
         }
 
-        fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
-            let result = (name == "probe").then(|| self.file.clone() as Arc<dyn FileOps>);
+        fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
+            let result = (name == "probe").then(|| self.file.clone() as TcbArc<dyn FileOps>);
             Box::pin(async move {
                 PendN(SLOW_LOOKUP_PENDS).await;
                 result.ok_or(FsError::NotFound)
@@ -5123,7 +5124,7 @@ fn smoke_abi_pathx_statx_slow_lookup_preserves_metadata() -> TestResult {
         root: Arc<SlowStatDir>,
     }
     impl FsInstance for SlowStatFs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             self.root.clone()
         }
 
@@ -5194,7 +5195,7 @@ fn smoke_abi_pathx_rmdir_checks_a_directory_it_waits_for() -> TestResult {
         owner: u32,
     }
     impl DirOps for Sub {
-        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -5212,10 +5213,10 @@ fn smoke_abi_pathx_rmdir_checks_a_directory_it_waits_for() -> TestResult {
         served: bool,
     }
     impl DirOps for Top {
-        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
-        fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
             Box::pin(async move {
                 Err(if name == "slow" {
                     FsError::Interrupted
@@ -5224,14 +5225,14 @@ fn smoke_abi_pathx_rmdir_checks_a_directory_it_waits_for() -> TestResult {
                 })
             })
         }
-        fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+        fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
             Box::pin(async move {
                 let owner = match name {
                     "theirs" => 3000,
                     "mine" => 2000,
                     _ => return Err(FsError::NotFound),
                 };
-                Ok(Arc::new(Sub { owner }) as Arc<dyn DirOps>)
+                Ok(Arc::new(Sub { owner }) as TcbArc<dyn DirOps>)
             })
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -5264,7 +5265,7 @@ fn smoke_abi_pathx_rmdir_checks_a_directory_it_waits_for() -> TestResult {
         root: Arc<Top>,
     }
     impl FsInstance for Fs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             self.root.clone()
         }
         fn name(&self) -> &str {
@@ -5386,14 +5387,14 @@ fn smoke_abi_pathx_symlink_belongs_to_its_creator() -> TestResult {
         link: IrqSafeSpinLock<Option<Arc<Link>>>,
     }
     impl DirOps for Dir {
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name != "link" {
                 return None;
             }
             self.link
                 .lock()
                 .clone()
-                .map(|link| link as Arc<dyn FileOps>)
+                .map(|link| link as TcbArc<dyn FileOps>)
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
             Box::new(core::iter::empty())
@@ -5408,13 +5409,13 @@ fn smoke_abi_pathx_symlink_belongs_to_its_creator() -> TestResult {
             &'a self,
             name: &'a str,
             _target: &'a str,
-        ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
             let link = Arc::new(Link {
                 owners: IrqSafeSpinLock::new((0, 0)),
             });
             let created = (name == "link").then(|| {
                 *self.link.lock() = Some(Arc::clone(&link));
-                link as Arc<dyn FileOps>
+                link as TcbArc<dyn FileOps>
             });
             Box::pin(async move { created.ok_or(FsError::Unsupported) })
         }
@@ -5424,7 +5425,7 @@ fn smoke_abi_pathx_symlink_belongs_to_its_creator() -> TestResult {
         root: Arc<Dir>,
     }
     impl FsInstance for Fs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             self.root.clone()
         }
         fn name(&self) -> &str {

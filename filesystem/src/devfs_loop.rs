@@ -154,7 +154,7 @@ const LEAST_STACK: usize = STACK_BELOW / 2;
 
 /// A bound backing file and the identity reported for it.
 struct Backing {
-    file: Arc<dyn FileOps>,
+    file: TcbArc<dyn FileOps>,
     /// `lo_backing_file`: the open file, which keeps the filesystem it is on
     /// mounted. After `file`, to let go of it last.
     _description: Option<Arc<dyn core::any::Any + Send + Sync>>,
@@ -408,10 +408,10 @@ pub fn device_number(name: &str) -> Option<(u32, u32)> {
 }
 
 /// Resolve `name` as an existing loop device node for `DevDir`.
-pub fn lookup_loop_file(name: &str) -> Option<Arc<dyn FileOps>> {
+pub fn lookup_loop_file(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let number = parse_loop_name(name)?;
     let device = find_device(number)?;
-    Some(Arc::new(LoopFile {
+    Some(TcbArc::new(LoopFile {
         _node: crate::block_node::BlockNode::of(device.name),
         device,
         counted_open: false,
@@ -1444,8 +1444,8 @@ impl FileOps for LoopFile {
         true
     }
 
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
-        Ok(Some(Arc::new(Self::open(self.device.clone()))))
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
+        Ok(Some(TcbArc::new(Self::open(self.device.clone()))))
     }
 
     fn ioctl_domain(&self) -> narf_lib::id::DomainId {

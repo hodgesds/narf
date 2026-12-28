@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use core::pin::Pin;
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
@@ -2422,7 +2423,7 @@ kernel_test_in!("filesystem/pty", smoke_pty_slave_write_wakes_master_poller);
 // the slave up and drops the redirect (`__tty_hangup`), after which the
 // console prints normally again.
 
-fn open_dev_node_for_test(name: &str) -> Option<Arc<dyn FileOps>> {
+fn open_dev_node_for_test(name: &str) -> Option<TcbArc<dyn FileOps>> {
     use crate::{bootstrap_mount_authority, registry, DevFs};
     let auth = bootstrap_mount_authority();
     // Idempotent: a prior smoke may already own this mountpoint.
@@ -2447,14 +2448,14 @@ fn smoke_pty_console_redirect_follows_tioccons() -> TestResult {
     let Some(pty) = pts_lookup(master.index()) else {
         return TestResult::Fail("pts_lookup failed");
     };
-    let slave: Arc<dyn FileOps> = Arc::new(PtySlave::new(pty));
+    let slave: TcbArc<dyn FileOps> = TcbArc::new(PtySlave::new(pty));
     let Some(slave_tty) = slave.tty_id() else {
         return TestResult::Fail("a pty slave has no tty id");
     };
-    if set_redirect(Arc::clone(&slave)).is_err() {
+    if set_redirect(TcbArc::clone(&slave)).is_err() {
         return TestResult::Fail("TIOCCONS redirect refused with none set");
     }
-    if set_redirect(Arc::clone(&slave)).is_ok() {
+    if set_redirect(TcbArc::clone(&slave)).is_ok() {
         drop(take_redirect());
         return TestResult::Fail("a second TIOCCONS redirect was not refused (EBUSY)");
     }

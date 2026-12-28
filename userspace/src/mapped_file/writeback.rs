@@ -86,6 +86,7 @@
 //! nothing and the clean copy goes away. `userspace/specification/spec.md`
 //! records it.
 
+use narf_lib::tcb_arena::TcbArc;
 use super::{
     shared_file_identity, FileSlot, SharedFileIdentity, SharedFileKey, SharedFilePage,
     SharedFilePages, SHARED_FILE_PAGES,
@@ -896,7 +897,7 @@ fn examine(
     runs
 }
 
-async fn write_all(ops: &Arc<dyn FileOps>, offset: u64, bytes: &[u8]) -> Result<(), FsError> {
+async fn write_all(ops: &TcbArc<dyn FileOps>, offset: u64, bytes: &[u8]) -> Result<(), FsError> {
     let mut done = 0usize;
     while done < bytes.len() {
         match ops.write(offset + done as u64, &bytes[done..]).await? {
@@ -1098,7 +1099,7 @@ pub(super) fn unwritten_page_removed(page: &SharedFilePage) {
 /// since, must read back from the filesystem as its own bytes (up to
 /// `size`). The pages are still pinned, so their frames are live; the file
 /// lock is held, so no other batch or size change runs.
-async fn check_written_pages_match_file(ops: &Arc<dyn FileOps>, batch: &[Pinned], size: u64) {
+async fn check_written_pages_match_file(ops: &TcbArc<dyn FileOps>, batch: &[Pinned], size: u64) {
     let mut file = alloc::vec![0u8; 4096];
     for page in batch {
         if !matches!(page.action, Action::Written) || page.offset >= size {
@@ -1253,7 +1254,7 @@ struct Progress {
 /// write ([`Batch`]).
 async fn write_range(
     file: &Arc<CachedFile>,
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     (mut from, end): (u64, u64),
     plan: Plan,
     budget: &mut usize,
@@ -1397,12 +1398,12 @@ async fn scheduling_point(caller: Caller) {
 }
 
 /// The file's entry and the open to write it through.
-fn lookup(identity: SharedFileIdentity) -> Option<(Arc<CachedFile>, Arc<dyn FileOps>)> {
+fn lookup(identity: SharedFileIdentity) -> Option<(Arc<CachedFile>, TcbArc<dyn FileOps>)> {
     let pages = SHARED_FILE_PAGES.lock();
     pages.files.get(&identity).map(writer_of)
 }
 
-fn writer_of(slot: &FileSlot) -> (Arc<CachedFile>, Arc<dyn FileOps>) {
+fn writer_of(slot: &FileSlot) -> (Arc<CachedFile>, TcbArc<dyn FileOps>) {
     (
         Arc::clone(&slot.file),
         Arc::clone(slot.writer.as_ref().unwrap_or(&slot.ops)),
@@ -1414,7 +1415,7 @@ fn writer_of(slot: &FileSlot) -> (Arc<CachedFile>, Arc<dyn FileOps>) {
 /// first brought a file into the cache may be read-only, and on a
 /// filesystem whose opens carry their access mode a read-only open cannot
 /// commit a page.
-pub(super) fn note_writer(ops: &Arc<dyn FileOps>) {
+pub(super) fn note_writer(ops: &TcbArc<dyn FileOps>) {
     let identity = shared_file_identity(ops.as_ref());
     let previous = {
         let mut pages = SHARED_FILE_PAGES.lock();
@@ -1451,7 +1452,7 @@ pub(super) fn note_writer(ops: &Arc<dyn FileOps>) {
 /// takes it before the cache lock and the filesystem's locks too. Callers
 /// hold none of those.
 pub(crate) async fn write_and_note_with_options(
-    ops: Arc<dyn FileOps>,
+    ops: TcbArc<dyn FileOps>,
     offset: u64,
     bytes: Vec<u8>,
     options: narf_filesystem::WriteOptions,
@@ -1500,7 +1501,7 @@ pub(crate) async fn write_and_note_with_options(
 /// for any page the mapping already took, start the task that will write
 /// its pages back, and — `balance_dirty_pages` — hold the caller back if
 /// dirtiers are already ahead of that task.
-pub(crate) fn writable_mapping(ops: &Arc<dyn FileOps>) {
+pub(crate) fn writable_mapping(ops: &TcbArc<dyn FileOps>) {
     register_shrinker();
     note_writer(ops);
     ensure_flusher();
@@ -1518,7 +1519,7 @@ fn drive<F: Future>(future: F) -> Option<F::Output> {
 ///
 /// Reports this call's own failure, else a background failure nobody has
 /// been told about yet — once.
-pub(super) fn sync_file(ops: &Arc<dyn FileOps>, from: u64, end: u64) -> Result<(), FsError> {
+pub(super) fn sync_file(ops: &TcbArc<dyn FileOps>, from: u64, end: u64) -> Result<(), FsError> {
     if FILE_ENTRIES.load(Ordering::Acquire) == 0 {
         return Ok(());
     }
@@ -1570,7 +1571,7 @@ pub(super) fn sync_file(ops: &Arc<dyn FileOps>, from: u64, end: u64) -> Result<(
 ///
 /// A failure is recorded on the file, for its next `fsync`, like any other
 /// writeback failure; the read proceeds.
-pub(crate) fn flush_file_for_read(ops: &Arc<dyn FileOps>) {
+pub(crate) fn flush_file_for_read(ops: &TcbArc<dyn FileOps>) {
     if FILE_ENTRIES.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -1641,7 +1642,7 @@ pub(super) static OVERLAY_LOCKS: AtomicU64 = AtomicU64::new(0);
 /// `epoch` is [`read_epoch`] sampled before the filesystem read: a page a
 /// batch wrote since then is taken whatever its generation, since the
 /// filesystem may have answered from before that write.
-pub(crate) fn overlay_dirty(ops: &Arc<dyn FileOps>, offset: u64, buf: &mut [u8], epoch: ReadEpoch) {
+pub(crate) fn overlay_dirty(ops: &TcbArc<dyn FileOps>, offset: u64, buf: &mut [u8], epoch: ReadEpoch) {
     if buf.is_empty() {
         return;
     }
@@ -1902,7 +1903,7 @@ fn zero_cached_range(identity: SharedFileIdentity, offset: u64, len: u64) {
 
 /// The file's entry, created if it has none, for a caller that needs its
 /// lock. `release` undoes it.
-fn acquire(ops: &Arc<dyn FileOps>) -> (Arc<CachedFile>, Arc<dyn FileOps>) {
+fn acquire(ops: &TcbArc<dyn FileOps>) -> (Arc<CachedFile>, TcbArc<dyn FileOps>) {
     let identity = shared_file_identity(ops.as_ref());
     let mut pages = SHARED_FILE_PAGES.lock();
     let slot = pages
@@ -1948,7 +1949,7 @@ pub(super) fn slot_is_unused(slot: &FileSlot) -> bool {
 /// `None`: the calling task was killed while it waited for the lock, and
 /// nothing was done (Linux's killable `inode_lock` wait in `do_truncate`).
 pub(crate) fn size_change_serialized<R>(
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     change: impl FnOnce() -> R,
 ) -> Option<R> {
     // A file with no cache entry and no cached page has nothing for
@@ -1999,7 +2000,7 @@ const FALLOC_FL_INSERT_RANGE: u64 = 0x20;
 ///
 /// `succeeded` tells whether `change`'s result means the operation ran.
 pub(crate) fn fallocate_serialized<R>(
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     mode: u64,
     offset: u64,
     len: u64,
@@ -2066,7 +2067,7 @@ pub(crate) fn fallocate_serialized<R>(
 }
 
 /// Every file with an entry on `device` (`None`: on any device).
-fn files_on(device: Option<u64>) -> Vec<(Arc<CachedFile>, Arc<dyn FileOps>)> {
+fn files_on(device: Option<u64>) -> Vec<(Arc<CachedFile>, TcbArc<dyn FileOps>)> {
     let pages = SHARED_FILE_PAGES.lock();
     pages
         .files
@@ -2290,7 +2291,7 @@ fn drop_idle_dirty(identity: SharedFileIdentity) -> usize {
 /// recorded for the next `fsync`.
 fn pass_outcome(
     file: &Arc<CachedFile>,
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     outcome: &Result<Progress, FsError>,
 ) {
     let error = match outcome {
@@ -2343,7 +2344,7 @@ static SWEEP_CURSOR: IrqSafeSpinLock<Option<SharedFileKey>> = IrqSafeSpinLock::n
 /// entry, and the offset to start at.
 fn next_swept(
     mut cursor: Option<SharedFileKey>,
-) -> Option<(Arc<CachedFile>, Arc<dyn FileOps>, u64)> {
+) -> Option<(Arc<CachedFile>, TcbArc<dyn FileOps>, u64)> {
     let pages = SHARED_FILE_PAGES.lock();
     loop {
         let found = match cursor {
@@ -2412,7 +2413,7 @@ async fn background_pass() {
 
     // Pages nobody maps: all of them. They cannot change any more, and they
     // are memory the cache cannot release until they are on the file.
-    let idle: Vec<(Arc<CachedFile>, Arc<dyn FileOps>)> = {
+    let idle: Vec<(Arc<CachedFile>, TcbArc<dyn FileOps>)> = {
         let pages = SHARED_FILE_PAGES.lock();
         pages
             .files

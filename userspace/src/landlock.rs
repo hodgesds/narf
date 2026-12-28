@@ -23,6 +23,7 @@
 //! NARF's audit protocol has no record for them, so the `LOG_*` flags are
 //! accepted and change nothing.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -754,7 +755,7 @@ pub(crate) fn change_mounts(task: u64) -> Result<(), i64> {
 pub(crate) fn unix_find(
     task: u64,
     server: Option<&Arc<Domain>>,
-    find: impl FnOnce() -> Option<(String, Arc<dyn FileOps>)>,
+    find: impl FnOnce() -> Option<(String, TcbArc<dyn FileOps>)>,
 ) -> Result<(), i64> {
     const REQUEST: u32 = access_fs::RESOLVE_UNIX;
     let Some(domain) = domain_that(task, |handled| handled.fs & REQUEST != 0) else {

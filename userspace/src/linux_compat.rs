@@ -24,6 +24,7 @@
 //! collide with the Linux ioctl space (the fcntl handler dispatches
 //! by fd type explicitly, not by cmd-word decode).
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
@@ -313,7 +314,7 @@ impl Drop for WritableMapping {
 /// one page (a Wayland client and the compositor sharing a wl_shm pool), and
 /// an access past the end is SIGBUS.
 pub struct MemFdFile {
-    file: Arc<dyn FileOps>,
+    file: TcbArc<dyn FileOps>,
     /// Held by whatever looks at the seals and then changes the file, and by
     /// whoever adds a seal (Linux: `inode_lock`): once a seal is set, no change
     /// that it forbids is still under way.

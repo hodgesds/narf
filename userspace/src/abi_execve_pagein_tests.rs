@@ -136,7 +136,7 @@ pub(crate) fn build_exec_elf(
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn try_load(image: alloc::vec::Vec<u8>) -> Result<crate::UserProcess, crate::ProcessLoadError> {
     let file_size = image.len() as u64;
-    let ops: Arc<dyn FileOps> = Arc::new(CountingFile(image));
+    let ops: TcbArc<dyn FileOps> = Arc::new(CountingFile(image));
     // The real type `execve` hands the loader, not a test stand-in.
     let source = crate::handlers::ExecSource::File {
         ops: Arc::clone(&ops),
@@ -718,7 +718,7 @@ kernel_test_in!(
     feature = "container"
 ))]
 struct SyncCountDir {
-    files: Arc<dyn narf_filesystem::DirOps>,
+    files: TcbArc<dyn narf_filesystem::DirOps>,
     syncs: core::sync::atomic::AtomicUsize,
 }
 
@@ -737,7 +737,7 @@ impl core::fmt::Debug for SyncCountDir {
     feature = "container"
 ))]
 impl narf_filesystem::DirOps for SyncCountDir {
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         self.files.lookup(name)
     }
     fn iter<'a>(
@@ -764,7 +764,7 @@ struct SyncCountFs {
     feature = "container"
 ))]
 impl narf_filesystem::FsInstance for SyncCountFs {
-    fn root(&self) -> Arc<dyn narf_filesystem::DirOps> {
+    fn root(&self) -> TcbArc<dyn narf_filesystem::DirOps> {
         self.root.clone()
     }
     fn name(&self) -> &str {

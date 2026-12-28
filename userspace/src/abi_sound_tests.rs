@@ -5,6 +5,7 @@
 //! ALSA requests through the syscall boundary. Errno precedence comes from
 //! /usr/src/linux/sound/core/{pcm_native,pcm_lib,control}.c; numeric values
 //! come from /usr/src/linux/include/uapi/asm-generic/{errno-base,errno}.h.
+use narf_lib::tcb_arena::TcbArc;
 use crate::abi_test_support::*;
 use alloc::sync::Arc;
 use narf_filesystem::{FileOps, FsInstance};
@@ -29,7 +30,7 @@ fn sound_endpoint_available(playback: bool) -> bool {
         })
 }
 
-fn install_sound(playback: bool) -> Result<(u32, Arc<dyn FileOps>), &'static str> {
+fn install_sound(playback: bool) -> Result<(u32, TcbArc<dyn FileOps>), &'static str> {
     let dir = narf_filesystem::devfs::DevFs::new()
         .root()
         .lookup_dir("snd")

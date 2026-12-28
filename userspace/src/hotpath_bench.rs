@@ -37,6 +37,7 @@
 //! with `--subsystem userspace/hotpath_bench`.
 #![cfg(all(feature = "kernel-test", feature = "hotpath-bench"))]
 
+use narf_lib::tcb_arena::TcbArc;
 use crate::abi_test_support::*;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -525,7 +526,7 @@ fn fsnotify_parent_watched_bench() {
 
 /// Read a procfs file the way a monitor does: a fresh offset-0 read into a
 /// page-sized buffer.
-fn proc_read(file: &Arc<dyn narf_filesystem::FileOps>, buf: &mut [u8]) -> usize {
+fn proc_read(file: &TcbArc<dyn narf_filesystem::FileOps>, buf: &mut [u8]) -> usize {
     crate::handlers::poll_blocking(file.read(0, buf))
         .and_then(Result::ok)
         .unwrap_or(0)

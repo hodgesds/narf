@@ -10,6 +10,8 @@
 //! queue descriptions retain the queue after unlink, and [`MqueueFs`] exposes
 //! the same live names and queue-status files through the VFS.
 
+use narf_lib::tcb_arena::TcbWeak;
+use narf_lib::tcb_arena::TcbArc;
 use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::boxed::Box;
 use alloc::format;
@@ -355,7 +357,7 @@ impl FileOps for MqueueFile {
 #[derive(Debug)]
 struct Registry {
     names: TcbMap<(u64, ArenaString), Arc<Queue>>,
-    handles: TcbMap<u64, Weak<MqueueFile>>,
+    handles: TcbMap<u64, TcbWeak<MqueueFile>>,
     next_id: u64,
 }
 
@@ -376,12 +378,12 @@ impl Registry {
         self.next_id
     }
 
-    fn register_handle(&mut self, queue: Arc<Queue>, flags: u32) -> Arc<MqueueFile> {
+    fn register_handle(&mut self, queue: Arc<Queue>, flags: u32) -> TcbArc<MqueueFile> {
         // Bound stale weak entries without needing close hooks in the fd layer.
         self.handles.retain(|_, weak| weak.strong_count() != 0);
         let id = self.alloc_id();
-        let file = Arc::new(MqueueFile::new(id, queue, flags));
-        self.handles.insert(id, Arc::downgrade(&file));
+        let file = TcbArc::new(MqueueFile::new(id, queue, flags));
+        self.handles.insert(id, TcbArc::downgrade(&file));
         file
     }
 }
@@ -482,7 +484,7 @@ pub fn open(
     namespace: u64,
     name: &str,
     options: MqueueOpenOptions,
-) -> Result<Arc<dyn FileOps>, MqueueError> {
+) -> Result<TcbArc<dyn FileOps>, MqueueError> {
     let MqueueOpenOptions {
         flags,
         mode,
@@ -552,7 +554,7 @@ pub fn open(
             registry.names.insert(key, queue.clone());
             queue
         };
-        Ok(registry.register_handle(queue, flags) as Arc<dyn FileOps>)
+        Ok(registry.register_handle(queue, flags) as TcbArc<dyn FileOps>)
     })
 }
 
@@ -613,12 +615,12 @@ pub fn unlink(
     })
 }
 
-fn handle(handle_id: u64) -> Result<Arc<MqueueFile>, MqueueError> {
+fn handle(handle_id: u64) -> Result<TcbArc<MqueueFile>, MqueueError> {
     with_registry(|registry| {
         registry
             .handles
             .get(&handle_id)
-            .and_then(Weak::upgrade)
+            .and_then(TcbWeak::upgrade)
             .ok_or(MqueueError::BadDescriptor)
     })
 }
@@ -766,7 +768,7 @@ impl DirOps for MqueueDir {
         1
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         with_registry(|registry| {
             let queue = registry
                 .names
@@ -774,7 +776,7 @@ impl DirOps for MqueueDir {
                 .clone();
             // The open file says which of the two it was opened for, and the
             // system calls ask it.
-            Some(registry.register_handle(queue, O_RDWR) as Arc<dyn FileOps>)
+            Some(registry.register_handle(queue, O_RDWR) as TcbArc<dyn FileOps>)
         })
     }
 
@@ -811,7 +813,7 @@ impl DirOps for MqueueDir {
         })
     }
 
-    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.create_with_attrs(name, 0o644, 0, 0)
     }
 
@@ -823,7 +825,7 @@ impl DirOps for MqueueDir {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             open(
                 self.namespace,
@@ -853,8 +855,8 @@ impl DirOps for MqueueDir {
 }
 
 impl FsInstance for MqueueFs {
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(MqueueDir {
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::new(MqueueDir {
             namespace: self.namespace,
         })
     }

@@ -10,7 +10,7 @@ use narf_lib::tcb_arena::TcbArc;
 
 struct EmptyDir;
 impl narf_filesystem::DirOps for EmptyDir {
-    fn lookup(&self, _: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _: &str) -> Option<TcbArc<dyn FileOps>> {
         None
     }
     fn iter<'a>(
@@ -22,7 +22,7 @@ impl narf_filesystem::DirOps for EmptyDir {
 
 struct ReleaseProbe(Arc<AtomicUsize>);
 impl FsInstance for ReleaseProbe {
-    fn root(&self) -> Arc<dyn narf_filesystem::DirOps> {
+    fn root(&self) -> TcbArc<dyn narf_filesystem::DirOps> {
         Arc::new(EmptyDir)
     }
     fn name(&self) -> &str {
@@ -39,7 +39,7 @@ impl Drop for ReleaseProbe {
     }
 }
 
-fn context_file(released: &Arc<AtomicUsize>) -> Arc<dyn FileOps> {
+fn context_file(released: &Arc<AtomicUsize>) -> TcbArc<dyn FileOps> {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     with_contexts(|contexts| {
         contexts.insert(
@@ -60,7 +60,7 @@ fn context_file(released: &Arc<AtomicUsize>) -> Arc<dyn FileOps> {
     Arc::new(FsContextFile { id })
 }
 
-fn entry(ops: Arc<dyn FileOps>) -> fd::FdEntry {
+fn entry(ops: TcbArc<dyn FileOps>) -> fd::FdEntry {
     fd::FdEntry {
         ops,
         offset: 0,

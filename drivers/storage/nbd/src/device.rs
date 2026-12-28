@@ -210,7 +210,7 @@ pub struct Setup {
     pub server_flags: Option<u32>,
     /// Go when disconnected; disconnect when closed.
     pub client_flags: Option<(bool, bool)>,
-    pub sockets: Vec<Arc<dyn FileOps>>,
+    pub sockets: Vec<TcbArc<dyn FileOps>>,
     pub backend: Option<alloc::string::String>,
     pub pid: u32,
 }
@@ -227,7 +227,7 @@ impl core::fmt::Debug for Setup {
 
 /// `nbd_get_socket`: only a stream socket will do. It is ours from here on,
 /// even if the program that gave it ends.
-fn get_socket(config: &Config, file: &Arc<dyn FileOps>) -> Result<Arc<KeptSocket>, FsError> {
+fn get_socket(config: &Config, file: &TcbArc<dyn FileOps>) -> Result<Arc<KeptSocket>, FsError> {
     let socket = KeptSocket::new(file.clone());
     if socket.is_none() {
         config.say("Unsupported socket: should be TCP or UNIX.");

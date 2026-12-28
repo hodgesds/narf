@@ -224,7 +224,7 @@ fn rename_across() -> Result<(), &'static str> {
             }
         }
     }
-    let mover = |from: Arc<dyn DirOps>, to: Arc<dyn DirOps>, tag: &'static str| -> Job {
+    let mover = |from: TcbArc<dyn DirOps>, to: TcbArc<dyn DirOps>, tag: &'static str| -> Job {
         Box::pin(async move {
             for _ in 0..ROUNDS {
                 for i in 0..FILES {
@@ -485,7 +485,7 @@ fn quota_two_handles() -> Result<(), &'static str> {
     ) {
         return Err("qgroup limit failed");
     }
-    let files: Vec<Arc<dyn FileOps>> = ["q1", "q2"]
+    let files: Vec<TcbArc<dyn FileOps>> = ["q1", "q2"]
         .iter()
         .map(|n| {
             poll_once(root.create(n))
@@ -556,7 +556,7 @@ fn rm_rf_beside_writers() -> Result<(), &'static str> {
     let tree = poll_once(root.mkdir("tree"))
         .and_then(|r| r.ok())
         .ok_or("mkdir failed")?;
-    let mut held: Vec<Arc<dyn FileOps>> = Vec::new();
+    let mut held: Vec<TcbArc<dyn FileOps>> = Vec::new();
     for d in 0..DIRS {
         let dir = poll_once(tree.mkdir(&format!("d{d}")))
             .and_then(|r| r.ok())
@@ -805,7 +805,7 @@ fn lookups_beside_evictions() -> Result<(), &'static str> {
             Ok(())
         })
     };
-    let looker = |dir: Arc<dyn DirOps>, stop: Arc<AtomicU32>| -> Job {
+    let looker = |dir: TcbArc<dyn DirOps>, stop: Arc<AtomicU32>| -> Job {
         Box::pin(async move {
             let mut rounds = 0u32;
             while stop.load(Ordering::Acquire) == 0 || rounds == 0 {

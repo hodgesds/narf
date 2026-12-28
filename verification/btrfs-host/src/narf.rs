@@ -188,7 +188,7 @@ fn mount_root_with(
 }
 
 /// Resolve the directory at `path` (relative to `root`).
-pub async fn dir_at(root: &Arc<dyn DirOps>, path: &str) -> Result<Arc<dyn DirOps>, FsError> {
+pub async fn dir_at(root: &TcbArc<dyn DirOps>, path: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
     let mut d = root.clone();
     for c in path.split('/').filter(|c| !c.is_empty()) {
         d = d.lookup_dir_async(c).await?;
@@ -204,12 +204,12 @@ pub fn split(path: &str) -> (&str, &str) {
     }
 }
 
-pub async fn file_at(root: &Arc<dyn DirOps>, path: &str) -> Result<Arc<dyn FileOps>, FsError> {
+pub async fn file_at(root: &TcbArc<dyn DirOps>, path: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
     let (p, n) = split(path);
     dir_at(root, p).await?.lookup_async(n).await
 }
 
-pub async fn read_all(f: &Arc<dyn FileOps>) -> Result<Vec<u8>, FsError> {
+pub async fn read_all(f: &TcbArc<dyn FileOps>) -> Result<Vec<u8>, FsError> {
     let size = f.stat_async().await?.size as usize;
     let mut buf = vec![0u8; size + 4096];
     let mut done = 0;
@@ -224,7 +224,7 @@ pub async fn read_all(f: &Arc<dyn FileOps>) -> Result<Vec<u8>, FsError> {
     Ok(buf)
 }
 
-pub async fn xattrs_of(f: &Arc<dyn FileOps>) -> Result<BTreeMap<String, Vec<u8>>, FsError> {
+pub async fn xattrs_of(f: &TcbArc<dyn FileOps>) -> Result<BTreeMap<String, Vec<u8>>, FsError> {
     let mut out = BTreeMap::new();
     let names = f.list_xattr().await?;
     for name in names.split(|&b| b == 0).filter(|n| !n.is_empty()) {
@@ -247,11 +247,11 @@ const SUBVOL_ROOT_INO: u64 = 256;
 
 /// Read the whole tree under `root` (nested subvolumes excluded: their names
 /// are returned separately).
-pub fn walk(root: &Arc<dyn DirOps>) -> Result<(FlatTree, Vec<String>), String> {
+pub fn walk(root: &TcbArc<dyn DirOps>) -> Result<(FlatTree, Vec<String>), String> {
     block_on(async {
         let mut tree = FlatTree::new();
         let mut nested = Vec::new();
-        let mut stack: Vec<(String, Arc<dyn DirOps>)> = vec![(String::new(), root.clone())];
+        let mut stack: Vec<(String, TcbArc<dyn DirOps>)> = vec![(String::new(), root.clone())];
         while let Some((path, dir)) = stack.pop() {
             let entries = dir
                 .enumerate_async(0, usize::MAX)

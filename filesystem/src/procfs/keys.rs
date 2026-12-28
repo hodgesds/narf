@@ -13,6 +13,7 @@
 
 extern crate alloc;
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -112,13 +113,13 @@ impl ProcFile for Table {
     }
 
     /// The rows depend on the opener's credential and not on who reads.
-    fn open(&self, ino: u64, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open(&self, ino: u64, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         Ok(self.for_caller().map(|table| {
             let file = Arc::new(OpenTable {
                 table,
                 contents: IrqSafeSpinLock::new(None),
             });
-            Arc::new(ProcDynFile { file, ino }) as Arc<dyn FileOps>
+            TcbArc::new(ProcDynFile { file, ino }) as TcbArc<dyn FileOps>
         }))
     }
 }

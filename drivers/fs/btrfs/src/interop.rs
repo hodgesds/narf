@@ -75,7 +75,7 @@ pub const JOURNAL_PREALLOC: u64 = 8 << 20;
 /// Size of the journal files the image ships.
 pub const JOURNAL_SIZE: u64 = 256 * 1024;
 
-pub(crate) async fn dir_at(root: &Arc<dyn DirOps>, path: &str) -> Result<Arc<dyn DirOps>, FsError> {
+pub(crate) async fn dir_at(root: &TcbArc<dyn DirOps>, path: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
     let mut dir = root.clone();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         dir = dir.lookup_dir_async(part).await?;
@@ -84,7 +84,7 @@ pub(crate) async fn dir_at(root: &Arc<dyn DirOps>, path: &str) -> Result<Arc<dyn
 }
 
 pub(crate) async fn write_all(
-    file: &Arc<dyn FileOps>,
+    file: &TcbArc<dyn FileOps>,
     offset: u64,
     data: &[u8],
 ) -> Result<(), FsError> {
@@ -100,7 +100,7 @@ pub(crate) async fn write_all(
 }
 
 pub(crate) async fn read_exact(
-    file: &Arc<dyn FileOps>,
+    file: &TcbArc<dyn FileOps>,
     offset: u64,
     len: usize,
 ) -> Result<Vec<u8>, FsError> {
@@ -120,7 +120,7 @@ pub(crate) async fn read_exact(
 /// Write `data` to `dir/tmp`, fsync, rename over `dir/name` (the
 /// write-temp-then-rename every package manager and systemd use).
 async fn replace_file(
-    dir: &Arc<dyn DirOps>,
+    dir: &TcbArc<dyn DirOps>,
     tmp: &str,
     name: &str,
     data: &[u8],
@@ -131,7 +131,7 @@ async fn replace_file(
     dir.rename(tmp, name).await
 }
 
-async fn expect(dir: &Arc<dyn DirOps>, name: &str, want: &[u8]) -> Result<(), &'static str> {
+async fn expect(dir: &TcbArc<dyn DirOps>, name: &str, want: &[u8]) -> Result<(), &'static str> {
     let file = dir
         .lookup_async(name)
         .await
@@ -152,7 +152,7 @@ async fn expect(dir: &Arc<dyn DirOps>, name: &str, want: &[u8]) -> Result<(), &'
     Ok(())
 }
 
-async fn run_root(root: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+async fn run_root(root: &TcbArc<dyn DirOps>) -> Result<(), &'static str> {
     // pacman -S: a new local-db entry.
     let local = dir_at(root, "var/lib/pacman/local")
         .await
@@ -258,7 +258,7 @@ async fn run_root(root: &Arc<dyn DirOps>) -> Result<(), &'static str> {
     Ok(())
 }
 
-async fn run_home(root: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+async fn run_home(root: &TcbArc<dyn DirOps>) -> Result<(), &'static str> {
     let user = dir_at(root, "narf").await.map_err(|_| "no /narf home")?;
     let config = user.mkdir(".config").await.map_err(|_| "mkdir .config")?;
     replace_file(&config, "narf.conf.XXXXXX", "narf.conf", HOME_CONF)
@@ -308,7 +308,7 @@ async fn run_home(root: &Arc<dyn DirOps>) -> Result<(), &'static str> {
     Ok(())
 }
 
-async fn run_log(root: &Arc<dyn DirOps>, machine_id: &str) -> Result<(), &'static str> {
+async fn run_log(root: &TcbArc<dyn DirOps>, machine_id: &str) -> Result<(), &'static str> {
     let dir = dir_at(root, &format!("journal/{machine_id}"))
         .await
         .map_err(|_| "no journal/<machine-id>")?;
@@ -431,7 +431,7 @@ pub const ATTRS: (u32, u32, u32, u64, u64) = (
 /// to `rw` (systemd-shutdown and systemd-remount-fs).
 async fn run_files(
     fs: &TcbArc<dyn narf_filesystem::FsInstance>,
-    root: &Arc<dyn DirOps>,
+    root: &TcbArc<dyn DirOps>,
 ) -> Result<(), &'static str> {
     use crate::write::{FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE, FALLOC_FL_ZERO_RANGE};
     let dir = root
@@ -578,7 +578,7 @@ pub fn fstab_marker(subvol: &str) -> Vec<u8> {
 /// read-write the way systemd's fstab units do (`mount -t btrfs -o
 /// subvol=/@x,defaults,noatime,compress=zstd:1`) — each a view of the one
 /// shared core — and write a file into each, plus one into `@`.
-async fn run_fstab(root: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+async fn run_fstab(root: &TcbArc<dyn DirOps>) -> Result<(), &'static str> {
     let device = narf_block::disk_policy::designated_root().ok_or("no designated root")?;
     let source = format!("/dev/{device}");
     let fstype = narf_filesystem::lookup_fstype("btrfs").ok_or("btrfs fstype missing")?;
@@ -644,7 +644,7 @@ const CHURN_SLOW_NS: u64 = 2_000_000_000;
 /// Every operation is timed; one slower than [`CHURN_SLOW_NS`] gets a
 /// detail line as it completes, and a detail line every 100 rounds says how
 /// far it got, so a wedge shows as the last line on the console.
-async fn run_churn(root: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+async fn run_churn(root: &TcbArc<dyn DirOps>) -> Result<(), &'static str> {
     let detail = |text: &str| {
         let _ = writeln!(narf_console::Writer, "{MARKER} detail churn {text}");
     };

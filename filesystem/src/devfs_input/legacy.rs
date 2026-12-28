@@ -13,6 +13,7 @@
 //!
 //! Follows Linux `drivers/input/joydev.c` and `drivers/input/mousedev.c`.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -301,12 +302,12 @@ impl FileOps for LegacyInputFile {
         true
     }
 
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
         self.open_instance_checked(false).ok().flatten()
     }
 
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
-        Ok(Some(Arc::new(Self::open(self.node)?)))
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
+        Ok(Some(TcbArc::new(Self::open(self.node)?)))
     }
 
     fn ioctl_domain(&self) -> narf_lib::id::DomainId {

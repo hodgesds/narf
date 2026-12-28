@@ -6,6 +6,7 @@
 //! The roots are in-memory (`MemFs`), built by
 //! `__test_support::usr_merged_root`. All payloads are synthetic.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -32,7 +33,7 @@ fn path(suffix: &str) -> alloc::string::String {
     alloc::format!("{FW_DIR}/{NAME}{suffix}")
 }
 
-fn root_with(files: &[(&str, &[u8])], links: &[(&str, &str)]) -> Option<(MemFs, Arc<dyn DirOps>)> {
+fn root_with(files: &[(&str, &[u8])], links: &[(&str, &str)]) -> Option<(MemFs, TcbArc<dyn DirOps>)> {
     let fs = usr_merged_root(files, links).ok()?;
     let root = fs.root();
     Some((fs, root))
@@ -40,7 +41,7 @@ fn root_with(files: &[(&str, &[u8])], links: &[(&str, &str)]) -> Option<(MemFs, 
 
 /// The bytes `request` hands out for `NAME`, and their signer.
 fn requested(
-    root: &Arc<dyn DirOps>,
+    root: &TcbArc<dyn DirOps>,
     policy: Policy,
 ) -> Result<(Vec<u8>, Option<[u8; 32]>), FirmwareError> {
     let (_write, read) = bootstrap_authority();

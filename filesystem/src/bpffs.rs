@@ -11,11 +11,11 @@
 //! how a loader hands an object to a later process (libbpf, `bpftool`, systemd
 //! units) without keeping a daemon alive to hold the fd.
 //!
-//! ## Shape: a directory tree whose leaves are `Arc<dyn FileOps>`, not bytes
+//! ## Shape: a directory tree whose leaves are `TcbArc<dyn FileOps>`, not bytes
 //!
 //! Structurally this is [`crate::memfs::MemFs`] with one entry kind swapped:
-//! where `MemFs` holds `Arc<MemFile>` (a byte buffer), a `BpfDir` holds a
-//! [`BpfPin`], and a `BpfPin` holds an `Arc<dyn FileOps>` — the *same* fd
+//! where `MemFs` holds `TcbArc<MemFile>` (a byte buffer), a `BpfDir` holds a
+//! [`BpfPin`], and a `BpfPin` holds an `TcbArc<dyn FileOps>` — the *same* fd
 //! wrapper (`ProgFile` / `MapFile` / `LinkFile`) the creating `bpf(2)` command
 //! installed in the fd table. So:
 //!
@@ -60,6 +60,7 @@
 
 extern crate alloc;
 
+use narf_lib::tcb_arena::TcbWeak;
 use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -98,7 +99,7 @@ pub struct BpfPin {
     perms: AtomicU32,
     uid: AtomicU32,
     gid: AtomicU32,
-    obj: Arc<dyn FileOps>,
+    obj: TcbArc<dyn FileOps>,
 }
 
 impl BpfPin {
@@ -108,14 +109,14 @@ impl BpfPin {
     /// allocation the creating fd holds, so an fd installed from it shares the
     /// program/map/link rather than copying it.
     #[must_use]
-    pub fn object(&self) -> Arc<dyn FileOps> {
-        Arc::clone(&self.obj)
+    pub fn object(&self) -> TcbArc<dyn FileOps> {
+        TcbArc::clone(&self.obj)
     }
 }
 
 impl fmt::Debug for BpfPin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // `Arc<dyn FileOps>` is not `Debug`; the inode identifies the pin.
+        // `TcbArc<dyn FileOps>` is not `Debug`; the inode identifies the pin.
         f.debug_struct("BpfPin")
             .field("ino", &self.ino)
             .finish_non_exhaustive()
@@ -190,8 +191,8 @@ impl FileOps for BpfPin {
 
 /// One bpffs directory entry.
 enum BpfEntry {
-    Pin(Arc<BpfPin>),
-    Dir(Arc<BpfDir>),
+    Pin(TcbArc<BpfPin>),
+    Dir(TcbArc<BpfDir>),
 }
 
 impl fmt::Debug for BpfEntry {
@@ -249,9 +250,9 @@ impl BpfDir {
     pub fn pin_object(
         &self,
         name: &str,
-        obj: Arc<dyn FileOps>,
+        obj: TcbArc<dyn FileOps>,
         owner: (u32, u32),
-    ) -> Result<Arc<BpfPin>, FsError> {
+    ) -> Result<TcbArc<BpfPin>, FsError> {
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             return Err(FsError::InvalidPath);
         }
@@ -259,7 +260,7 @@ impl BpfDir {
         if g.contains_key(name) {
             return Err(FsError::Busy);
         }
-        let pin = Arc::new(BpfPin {
+        let pin = TcbArc::new(BpfPin {
             ino: crate::inode_id::get_next_ino(),
             dev: self.dev,
             perms: AtomicU32::new(u32::from(PIN_PERMS)),
@@ -269,7 +270,7 @@ impl BpfDir {
         });
         g.insert(
             ArenaString::copy_from_str(name),
-            BpfEntry::Pin(Arc::clone(&pin)),
+            BpfEntry::Pin(TcbArc::clone(&pin)),
         );
         Ok(pin)
     }
@@ -281,10 +282,10 @@ impl BpfDir {
     /// directory is not a BPF object, and the caller distinguishes the two
     /// cases (`ENOENT` vs `EACCES`) by also asking [`Self::has_entry`].
     #[must_use]
-    pub fn pin(&self, name: &str) -> Option<Arc<BpfPin>> {
+    pub fn pin(&self, name: &str) -> Option<TcbArc<BpfPin>> {
         let g = self.entries.lock();
         match g.get(name)? {
-            BpfEntry::Pin(p) => Some(Arc::clone(p)),
+            BpfEntry::Pin(p) => Some(TcbArc::clone(p)),
             BpfEntry::Dir(_) => None,
         }
     }
@@ -328,7 +329,7 @@ pub fn as_bpf_dir(dir: &dyn DirOps) -> Option<&BpfDir> {
 /// The `FileOps`-side counterpart of [`as_bpf_dir`], for a caller that resolved
 /// a whole path rather than a `(parent, leaf)` pair.
 #[must_use]
-pub fn pinned_object_of(ops: &dyn FileOps) -> Option<Arc<dyn FileOps>> {
+pub fn pinned_object_of(ops: &dyn FileOps) -> Option<TcbArc<dyn FileOps>> {
     Some(ops.as_any()?.downcast_ref::<BpfPin>()?.object())
 }
 
@@ -344,27 +345,27 @@ impl DirOps for BpfDir {
         }
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let g = self.entries.lock();
         match g.get(name)? {
-            BpfEntry::Pin(p) => Some(Arc::clone(p) as Arc<dyn FileOps>),
+            BpfEntry::Pin(p) => Some(TcbArc::clone(p) as TcbArc<dyn FileOps>),
             BpfEntry::Dir(_) => None,
         }
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { self.lookup(name).ok_or(FsError::NotFound) })
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let g = self.entries.lock();
         match g.get(name)? {
-            BpfEntry::Dir(d) => Some(Arc::clone(d) as Arc<dyn DirOps>),
+            BpfEntry::Dir(d) => Some(TcbArc::clone(d) as TcbArc<dyn DirOps>),
             BpfEntry::Pin(_) => None,
         }
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move { self.lookup_dir(name).ok_or(FsError::NotFound) })
     }
 
@@ -423,26 +424,26 @@ impl DirOps for BpfDir {
     /// can only be born from `BPF_OBJ_PIN`, and a `create` that quietly made an
     /// empty regular file would give `BPF_OBJ_GET` a name that resolves to
     /// something it must then reject.
-    fn create<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, _name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async { Err(FsError::PermissionDenied) })
     }
 
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             let mut g = self.entries.lock();
             if g.contains_key(name) {
                 return Err(FsError::Busy);
             }
-            let d = Arc::new(BpfDir::new(
+            let d = TcbArc::new(BpfDir::new(
                 0o755,
                 self.dev,
                 crate::inode_id::get_next_ino(),
             ));
             g.insert(
                 ArenaString::copy_from_str(name),
-                BpfEntry::Dir(Arc::clone(&d)),
+                BpfEntry::Dir(TcbArc::clone(&d)),
             );
-            Ok(d as Arc<dyn DirOps>)
+            Ok(d as TcbArc<dyn DirOps>)
         })
     }
 
@@ -493,7 +494,7 @@ impl DirOps for BpfDir {
 
 /// A bpffs mount.
 pub struct BpfFs {
-    root: Arc<BpfDir>,
+    root: TcbArc<BpfDir>,
 }
 
 impl BpfFs {
@@ -505,7 +506,7 @@ impl BpfFs {
         // who may open it. NARF starts with root alone and has no `mode=`;
         // `chmod(2)` on the root opens it up.
         Self {
-            root: Arc::new(BpfDir::new(
+            root: TcbArc::new(BpfDir::new(
                 0o700,
                 crate::inode_id::alloc_anon_dev(),
                 BPFFS_ROOT_INO,
@@ -517,8 +518,8 @@ impl BpfFs {
     /// `BpfFs` (a test, or a boot-time pre-populator) can pin without going
     /// through the registry.
     #[must_use]
-    pub fn root_dir(&self) -> Arc<BpfDir> {
-        Arc::clone(&self.root)
+    pub fn root_dir(&self) -> TcbArc<BpfDir> {
+        TcbArc::clone(&self.root)
     }
 }
 
@@ -537,8 +538,8 @@ impl fmt::Debug for BpfFs {
 }
 
 impl FsInstance for BpfFs {
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::clone(&self.root) as Arc<dyn DirOps>
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::clone(&self.root) as TcbArc<dyn DirOps>
     }
     /// `bpf`, the name Linux reports in `/proc/mounts` for this filesystem.
     fn name(&self) -> &str {
@@ -589,10 +590,10 @@ mod smoke {
         }
     }
 
-    fn probe() -> (Arc<dyn FileOps>, Weak<Probe>) {
-        let p = Arc::new(Probe);
-        let w = Arc::downgrade(&p);
-        (p as Arc<dyn FileOps>, w)
+    fn probe() -> (TcbArc<dyn FileOps>, TcbWeak<Probe>) {
+        let p = TcbArc::new(Probe);
+        let w = TcbArc::downgrade(&p);
+        (p as TcbArc<dyn FileOps>, w)
     }
 
     /// Drive an immediately-ready `FsFuture` to completion. Every bpffs op is
@@ -667,13 +668,13 @@ mod smoke {
         let fs = BpfFs::new();
         let root = fs.root_dir();
         let (obj, _weak) = probe();
-        if root.pin_object("m", Arc::clone(&obj), ROOT).is_err() {
+        if root.pin_object("m", TcbArc::clone(&obj), ROOT).is_err() {
             return TestResult::Fail("pin_object refused a fresh name");
         }
         let Some(back) = root.pin("m").map(|pin| pin.object()) else {
             return TestResult::Fail("the pin was not found");
         };
-        if !Arc::ptr_eq(&obj, &back) {
+        if !TcbArc::ptr_eq(&obj, &back) {
             return TestResult::Fail("the pin returned a different allocation");
         }
         // A miss is a miss, not a fabrication.
@@ -720,7 +721,7 @@ mod smoke {
         let (obj, _w) = probe();
 
         for bad in ["", ".", "..", "a/b"] {
-            if root.pin_object(bad, Arc::clone(&obj), ROOT).is_ok() {
+            if root.pin_object(bad, TcbArc::clone(&obj), ROOT).is_ok() {
                 return TestResult::Fail("pin_object accepted a name that is not a leaf");
             }
         }
@@ -841,7 +842,7 @@ mod smoke {
 
         // Pin through the registry the way the syscall handler will.
         let pinned = registry().resolve_parent_absolute("/bpffs-smoke/x", |_fs, dir, leaf| {
-            as_bpf_dir(&*dir).map(|d| d.pin_object(leaf, Arc::clone(&obj), ROOT).is_ok())
+            as_bpf_dir(&*dir).map(|d| d.pin_object(leaf, TcbArc::clone(&obj), ROOT).is_ok())
         });
         if pinned != Some(Some(true)) {
             verdict = TestResult::Fail("pin through resolve_parent_absolute failed");

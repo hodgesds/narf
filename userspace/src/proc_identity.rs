@@ -9,6 +9,7 @@
 //! copies a fixed-size snapshot of references, never the argv/environment or
 //! mapping paths. No identity lock nests another identity lock.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -19,7 +20,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 // by is display data.
 #[derive(Clone)]
 pub(crate) struct ExecutableFile {
-    pub ops: Arc<dyn narf_filesystem::FileOps>,
+    pub ops: TcbArc<dyn narf_filesystem::FileOps>,
     pub mount_id: Option<u64>,
     pub mount_root: bool,
     /// `mm->exe_file` is an open file of its own. Its name follows a rename

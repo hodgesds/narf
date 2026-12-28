@@ -146,8 +146,8 @@ impl FileOps for NbdFile {
         true
     }
 
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
-        Ok(Some(Arc::new(Self {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
+        Ok(Some(TcbArc::new(Self {
             device: self.device.clone(),
             opened: Some(self.device.open()?),
         })))
@@ -173,8 +173,8 @@ impl FileOps for NbdFile {
     }
 }
 
-pub(crate) fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
-    Some(Arc::new(NbdFile {
+pub(crate) fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
+    Some(TcbArc::new(NbdFile {
         device: device::by_name(name)?,
         opened: None,
     }))

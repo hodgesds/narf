@@ -116,7 +116,7 @@ fn mount(lbs: u32, img: Vec<u8>) -> Option<Result<Volume, FsError>> {
     poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0))
 }
 
-fn data_file(volume: &Volume) -> Result<Arc<dyn FileOps>, &'static str> {
+fn data_file(volume: &Volume) -> Result<TcbArc<dyn FileOps>, &'static str> {
     match poll_once(volume.root().lookup_async("data")) {
         Some(Ok(file)) => Ok(file),
         _ => Err("lookup failed"),

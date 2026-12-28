@@ -330,7 +330,7 @@ impl HidrawNode {
     }
 
     /// `hidraw_open`: `-ENODEV` once the device is gone.
-    fn open_list(self: &Arc<Self>) -> Result<Arc<dyn FileOps>, FsError> {
+    fn open_list(self: &Arc<Self>) -> Result<TcbArc<dyn FileOps>, FsError> {
         let list = TcbArc::new(HidrawList::new());
         {
             let mut st = self.state.lock();
@@ -341,7 +341,7 @@ impl HidrawNode {
             st.lists.push(list.clone());
         }
         self.hid.hw_open();
-        Ok(Arc::new(HidrawFile {
+        Ok(TcbArc::new(HidrawFile {
             node: self.clone(),
             list: Some(list),
         }))
@@ -832,11 +832,11 @@ impl FileOps for HidrawFile {
         crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
         self.node.open_list().ok()
     }
 
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         self.node.open_list().map(Some)
     }
 
@@ -872,7 +872,7 @@ impl FileOps for HidrawFile {
 
 // ── devfs ──────────────────────────────────────────────────────────────
 
-fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let minor: usize = name.strip_prefix("hidraw")?.parse().ok()?;
     // Exactly `hidraw%d`: no `hidraw01` alias of `hidraw1`.
     if format!("hidraw{minor}") != name {
@@ -883,7 +883,7 @@ fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
     if !node.exist() {
         return None;
     }
-    Some(Arc::new(HidrawFile { node, list: None }))
+    Some(TcbArc::new(HidrawFile { node, list: None }))
 }
 
 fn enumerate() -> Vec<(String, FileType)> {

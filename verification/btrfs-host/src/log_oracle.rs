@@ -42,7 +42,7 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
-fn put(file: &Arc<dyn FileOps>, data: &[u8]) -> Result<(), String> {
+fn put(file: &TcbArc<dyn FileOps>, data: &[u8]) -> Result<(), String> {
     block_on(async {
         let n = file
             .write(0, data)
@@ -55,11 +55,11 @@ fn put(file: &Arc<dyn FileOps>, data: &[u8]) -> Result<(), String> {
     })
 }
 
-fn fsync_file(file: &Arc<dyn FileOps>) -> Result<(), String> {
+fn fsync_file(file: &TcbArc<dyn FileOps>) -> Result<(), String> {
     block_on(file.fsync(false)).map_err(|e| format!("fsync: {e:?}"))
 }
 
-fn sync_dir(dir: &Arc<dyn DirOps>) -> Result<(), String> {
+fn sync_dir(dir: &TcbArc<dyn DirOps>) -> Result<(), String> {
     block_on(dir.fsync(false)).map_err(|e| format!("sync: {e:?}"))
 }
 

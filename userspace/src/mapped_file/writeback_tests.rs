@@ -9,6 +9,7 @@
 //! and unmaps them through the same release hook memory calls. The engine
 //! is polled by hand where a test needs to stop it half way.
 
+use narf_lib::tcb_arena::TcbArc;
 use super::super::{
     drop_address_space, note_file_written, publish_shared_file_pages, release_shared_file_page,
     retain_shared_file_page, retain_shared_file_page_writable,
@@ -147,7 +148,7 @@ impl FileOps for MemFile {
 /// file whose writes can no longer complete.
 struct Fixture {
     store: Arc<Store>,
-    ops: Option<Arc<dyn FileOps>>,
+    ops: Option<TcbArc<dyn FileOps>>,
     identity: SharedFileIdentity,
     /// Pages this fixture still holds a mapping of.
     held: Vec<PhysAddr>,
@@ -168,7 +169,7 @@ impl Fixture {
             on_write: AtomicUsize::new(0),
             dropped: AtomicUsize::new(0),
         });
-        let ops: Arc<dyn FileOps> = Arc::new(MemFile {
+        let ops: TcbArc<dyn FileOps> = Arc::new(MemFile {
             store: Arc::clone(&store),
             generation: AtomicU64::new(1),
             device: NEXT_DEVICE.fetch_add(1, Ordering::Relaxed),
@@ -183,7 +184,7 @@ impl Fixture {
         }
     }
 
-    fn ops(&self) -> &Arc<dyn FileOps> {
+    fn ops(&self) -> &TcbArc<dyn FileOps> {
         self.ops.as_ref().expect("the test still holds its file")
     }
 
@@ -235,7 +236,7 @@ impl Fixture {
         }
     }
 
-    fn entry(&self) -> Option<(Arc<CachedFile>, Arc<dyn FileOps>)> {
+    fn entry(&self) -> Option<(Arc<CachedFile>, TcbArc<dyn FileOps>)> {
         lookup(self.identity)
     }
 
@@ -1967,7 +1968,7 @@ fn smoke_read_of_an_unmapped_file_costs_the_cache_nothing() -> TestResult {
     if mapped.map(0, 1).is_none() {
         return TestResult::Fail("could not map the other test file");
     }
-    let file: Arc<dyn FileOps> = Arc::new(PatternFile);
+    let file: TcbArc<dyn FileOps> = Arc::new(PatternFile);
     if anchor_bucket(file.mmap_backing_identity()).load(Ordering::Acquire) != 0 {
         // The lock-free filter is shared by hash; this file landed in a
         // bucket another entry uses, which a later run will not repeat.
@@ -2604,9 +2605,9 @@ fn smoke_fill_racing_an_invalidation_is_read_again() -> TestResult {
     for (what, change) in [
         (
             "an invalidation",
-            (|ops: &Arc<dyn FileOps>| invalidate_beyond_eof(ops.as_ref())) as fn(&Arc<dyn FileOps>),
+            (|ops: &TcbArc<dyn FileOps>| invalidate_beyond_eof(ops.as_ref())) as fn(&TcbArc<dyn FileOps>),
         ),
-        ("a write(2) fold", |ops: &Arc<dyn FileOps>| {
+        ("a write(2) fold", |ops: &TcbArc<dyn FileOps>| {
             super::super::note_file_written(ops, 0, &[0x77], write_stamp())
         }),
     ] {
@@ -2649,7 +2650,7 @@ kernel_test_in!(
 /// keeps both.
 fn smoke_write_to_object_without_file_pages_skips_cache_bookkeeping() -> TestResult {
     let in_flight = || IN_FLIGHT.lock().values().sum::<usize>();
-    let eventfd = crate::io_mux::EventFd::new(0, 0) as Arc<dyn FileOps>;
+    let eventfd = crate::io_mux::EventFd::new(0, 0) as TcbArc<dyn FileOps>;
     if crate::mapped_file::holds_file_pages(eventfd.as_ref()) {
         return TestResult::Fail("an eventfd was classed as holding file pages");
     }

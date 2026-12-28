@@ -228,7 +228,7 @@ fn import_fb(
     kms: &DriCardFile,
     owner: &dyn FileOps,
     handle: u32,
-) -> Result<(u32, Arc<dyn FileOps>), FsError> {
+) -> Result<(u32, TcbArc<dyn FileOps>), FsError> {
     let dmabuf = owner.drm_prime_export_file(handle)?;
     let imported = kms.drm_prime_import_file(&dmabuf)?;
     let fb = addfb2(kms, imported);

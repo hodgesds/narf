@@ -12,6 +12,7 @@
 //! NARF's filesystems cannot be asked for an inode by its number, so [`find`]
 //! looks where the inode was seen last and then through the mount.
 
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -234,11 +235,11 @@ pub(crate) fn note_place(inode: Inode, path: &str) {
 
 /// The files on `shm_mnt` that programs got a handle for, by inode number, the
 /// newest last. No path leads to them.
-static SEEN_MEMFDS: IrqSafeSpinLock<VecDeque<(u64, Weak<dyn FileOps>)>> =
+static SEEN_MEMFDS: IrqSafeSpinLock<VecDeque<(u64, TcbWeak<dyn FileOps>)>> =
     IrqSafeSpinLock::new(VecDeque::new());
 
 /// A program gets the handle of `file`, which is on `shm_mnt`.
-pub(crate) fn note_memfd(file: &Arc<dyn FileOps>) {
+pub(crate) fn note_memfd(file: &TcbArc<dyn FileOps>) {
     let ino = file.ino();
     let new = (ino, Arc::downgrade(file));
     let mut seen = SEEN_MEMFDS.lock();
@@ -254,7 +255,7 @@ pub(crate) fn note_memfd(file: &Arc<dyn FileOps>) {
 
 /// `shmem_fh_to_dentry` on `shm_mnt`: the file that the handle names, while
 /// somebody has it.
-pub(crate) fn find_memfd(kind: i32, bytes: &[u8]) -> Option<Arc<dyn FileOps>> {
+pub(crate) fn find_memfd(kind: i32, bytes: &[u8]) -> Option<TcbArc<dyn FileOps>> {
     if kind != i32::from(FILEID_INO64_GEN) {
         return None;
     }
@@ -270,7 +271,7 @@ pub(crate) enum Found {
     At(String),
     /// It has no name any more, or never had one, and is open as this. Last it was
     /// at that path.
-    Open(Arc<dyn FileOps>, Description, Arc<str>),
+    Open(TcbArc<dyn FileOps>, Description, Arc<str>),
 }
 
 /// Whether the host path `path` is `root` or below it.
@@ -344,12 +345,12 @@ pub(crate) fn find(on: &str, kind: i32, bytes: &[u8], below: bool) -> Result<Fou
 
 /// Look for the inode `key` in the directory `root` and everything below it: its
 /// path from there.
-fn walk(root: Arc<dyn DirOps>, key: &InodeKey) -> Result<Option<String>, i64> {
+fn walk(root: TcbArc<dyn DirOps>, key: &InodeKey) -> Result<Option<String>, i64> {
     const BATCH: usize = 64;
     if object::directory_key(&*root) == *key {
         return Ok(Some(String::new()));
     }
-    let mut left: VecDeque<(String, Arc<dyn DirOps>)> = VecDeque::new();
+    let mut left: VecDeque<(String, TcbArc<dyn DirOps>)> = VecDeque::new();
     left.push_back((String::new(), root));
     while let Some((path, dir)) = left.pop_front() {
         let mut position = narf_filesystem::DIR_POS_FIRST;

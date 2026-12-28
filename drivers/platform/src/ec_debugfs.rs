@@ -19,6 +19,7 @@
 //!   registration; NARF has no `/sys/module/ec_sys/parameters` to flip it
 //!   at run time.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use core::fmt::Write as _;
 
@@ -158,7 +159,7 @@ mod tests {
         }
     }
 
-    fn read_text(file: &Arc<dyn FileOps>) -> Option<String> {
+    fn read_text(file: &TcbArc<dyn FileOps>) -> Option<String> {
         let mut buf = [0u8; 32];
         let n = poll_once(file.read(0, &mut buf))?.ok()?;
         Some(String::from_utf8_lossy(&buf[..n]).into_owned())

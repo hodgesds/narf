@@ -18,13 +18,13 @@ fn mount(device: &TcbArc<WritableSparseDevice>) -> Result<Vol, &'static str> {
     mount_writable(device.clone()).map_err(|_| "the image did not mount")
 }
 
-fn create(dir: &Arc<dyn DirOps>, name: &str) -> Result<Arc<dyn FileOps>, &'static str> {
+fn create(dir: &TcbArc<dyn DirOps>, name: &str) -> Result<TcbArc<dyn FileOps>, &'static str> {
     poll_once(dir.create(name))
         .and_then(|r| r.ok())
         .ok_or("create failed")
 }
 
-fn put(file: &Arc<dyn FileOps>, data: &[u8]) -> Result<(), &'static str> {
+fn put(file: &TcbArc<dyn FileOps>, data: &[u8]) -> Result<(), &'static str> {
     match poll_once(file.write(0, data)) {
         Some(Ok(n)) if n == data.len() => Ok(()),
         _ => Err("write failed"),

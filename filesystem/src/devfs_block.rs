@@ -34,7 +34,7 @@
 //!
 //! The caller (`sys_open` in `userspace/src/handlers.rs`) is
 //! responsible for running `posix_access_ok` before handing the
-//! `Arc<dyn FileOps>` to user space.  `BlockFile` itself does NOT
+//! `TcbArc<dyn FileOps>` to user space.  `BlockFile` itself does NOT
 //! re-check — it trusts the kernel open path.
 
 use crate::tcb_map::{ArenaString, TcbMap};
@@ -682,9 +682,9 @@ impl BlockFile {
 }
 
 impl FileOps for BlockFile {
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
         let opener = self.dev.open()?;
-        Some(Arc::new(BlockFile {
+        Some(TcbArc::new(BlockFile {
             dev: self.dev.clone(),
             start_lba: self.start_lba,
             lba_count: self.lba_count,
@@ -958,11 +958,11 @@ pub fn read_partitions(name: &str) {
 /// a `BlockFile` if found.
 ///
 /// Called from `DevDir::lookup` after the static table misses.
-pub fn lookup_block_file(name: &str) -> Option<Arc<dyn FileOps>> {
+pub fn lookup_block_file(name: &str) -> Option<TcbArc<dyn FileOps>> {
     narf_block::find_block_device_indexed(name).map(|(minor, dev)| {
         let (major, minor) = device_number(name, minor);
         let rdev = crate::devfs::linux_makedev(major, minor);
-        Arc::new(BlockFile::named(dev, name, rdev)) as Arc<dyn FileOps>
+        TcbArc::new(BlockFile::named(dev, name, rdev)) as TcbArc<dyn FileOps>
     })
 }
 
@@ -1022,7 +1022,7 @@ fn disk_symlink<'a>(
     generated_exists: bool,
     name: &'a str,
     target: &'a str,
-) -> FsFuture<'a, Arc<dyn FileOps>> {
+) -> FsFuture<'a, TcbArc<dyn FileOps>> {
     let result = if generated_exists {
         Err(FsError::Busy)
     } else {
@@ -1062,23 +1062,23 @@ impl DirOps for DevDiskDir {
     fn ino(&self) -> u64 {
         10
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let _ = name;
         None // all children are directories
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         match name {
-            "by-label" => Some(Arc::new(DevDiskByLabel) as Arc<dyn DirOps>),
-            "by-uuid" => Some(Arc::new(DevDiskByUuid) as Arc<dyn DirOps>),
-            "by-partuuid" => Some(Arc::new(DevDiskByPartUuid) as Arc<dyn DirOps>),
-            "by-id" => Some(Arc::new(DevDiskByIdentity::BY_ID) as Arc<dyn DirOps>),
-            "by-path" => Some(Arc::new(DevDiskByIdentity::BY_PATH) as Arc<dyn DirOps>),
+            "by-label" => Some(TcbArc::new(DevDiskByLabel) as TcbArc<dyn DirOps>),
+            "by-uuid" => Some(TcbArc::new(DevDiskByUuid) as TcbArc<dyn DirOps>),
+            "by-partuuid" => Some(TcbArc::new(DevDiskByPartUuid) as TcbArc<dyn DirOps>),
+            "by-id" => Some(TcbArc::new(DevDiskByIdentity::BY_ID) as TcbArc<dyn DirOps>),
+            "by-path" => Some(TcbArc::new(DevDiskByIdentity::BY_PATH) as TcbArc<dyn DirOps>),
             _ => None,
         }
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> crate::FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> crate::FsFuture<'a, TcbArc<dyn DirOps>> {
         let r = self.lookup_dir(name).ok_or(FsError::NotFound);
         Box::pin(async move { r })
     }
@@ -1126,7 +1126,7 @@ impl DirOps for DevDiskByLabel {
         11
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         if let Some(file) = crate::devfs::dynamic_lookup_file(&BY_LABEL_LINKS, name) {
             return Some(file);
         }
@@ -1141,7 +1141,7 @@ impl DirOps for DevDiskByLabel {
             .map(|r| crate::devfs::symlink_file(name, alloc::format!("../../{}", r.name)))
     }
 
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         let generated_exists = self.lookup_generated(name);
         disk_symlink(&BY_LABEL_LINKS, generated_exists, name, target)
     }
@@ -1219,7 +1219,7 @@ impl DirOps for DevDiskByUuid {
     fn ino(&self) -> u64 {
         12
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         if let Some(file) = crate::devfs::dynamic_lookup_file(&BY_UUID_LINKS, name) {
             return Some(file);
         }
@@ -1234,7 +1234,7 @@ impl DirOps for DevDiskByUuid {
             .map(|r| crate::devfs::symlink_file(name, alloc::format!("../../{}", r.name)))
     }
 
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         let generated_exists = self.lookup_generated(name);
         disk_symlink(&BY_UUID_LINKS, generated_exists, name, target)
     }
@@ -1308,7 +1308,7 @@ impl DirOps for DevDiskByPartUuid {
         13
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         if let Some(file) = crate::devfs::dynamic_lookup_file(&BY_PARTUUID_LINKS, name) {
             return Some(file);
         }
@@ -1323,7 +1323,7 @@ impl DirOps for DevDiskByPartUuid {
             .map(|r| crate::devfs::symlink_file(name, alloc::format!("../../{}", r.name)))
     }
 
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         let generated_exists = self.lookup_generated(name);
         disk_symlink(&BY_PARTUUID_LINKS, generated_exists, name, target)
     }
@@ -1449,7 +1449,7 @@ impl DirOps for DevDiskByIdentity {
         self.ino
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         if let Some(file) = crate::devfs::dynamic_lookup_file(self.overlay, name) {
             return Some(file);
         }
@@ -1459,7 +1459,7 @@ impl DirOps for DevDiskByIdentity {
             .map(|(_, dev)| crate::devfs::symlink_file(name, alloc::format!("../../{dev}")))
     }
 
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         let generated_exists = self.generated().iter().any(|(link, _)| link == name);
         disk_symlink(self.overlay, generated_exists, name, target)
     }

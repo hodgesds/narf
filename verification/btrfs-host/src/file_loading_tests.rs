@@ -27,7 +27,7 @@ fn fixture(name: &str) -> (PathBuf, Vec<TcbArc<dyn FsInstance>>) {
     (image, narf::mount_root_rw(&fsid, "@", &[]).unwrap())
 }
 
-async fn read_exact(file: &Arc<dyn FileOps>, expected: &[u8]) {
+async fn read_exact(file: &TcbArc<dyn FileOps>, expected: &[u8]) {
     let mut actual = vec![0; expected.len()];
     assert_eq!(file.read(0, &mut actual).await.unwrap(), actual.len());
     assert_eq!(actual, expected);

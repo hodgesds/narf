@@ -1754,7 +1754,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
         true
     }
 
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         // FAT lookups are inherently async (sector reads). The
         // sync API is unsupported here — the VFS prefers
         // `lookup_async` automatically.
@@ -1763,15 +1763,15 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
 
     // No synchronous answer: `lookup`'s `None` is not proof of absence, so
     // the fallible forms say so and the VFS caches nothing from them.
-    fn try_lookup(&self, _name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, _name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         Err(FsError::Unsupported)
     }
 
-    fn try_lookup_dir(&self, _name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, _name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         Err(FsError::Unsupported)
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let _names = self.volume.names.lock().await;
             self.live_dir()?;
@@ -1782,24 +1782,24 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
             while let Some((found, entry, lba, offset)) = scanner.next().await? {
                 if found.eq_ignore_ascii_case(name) {
                     let stat = self.stat_from_entry(&entry);
-                    return Ok(Arc::new(FatNode::new(
+                    return Ok(TcbArc::new(FatNode::new(
                         self.volume.clone(),
                         entry.first_cluster(self.volume.version),
                         stat,
                         self.times_from_entry(&entry),
                         Some((lba, offset)),
-                    )) as Arc<dyn FileOps>);
+                    )) as TcbArc<dyn FileOps>);
                 }
             }
             Err(FsError::NotFound)
         })
     }
 
-    fn lookup_dir(&self, _name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn DirOps>> {
         None
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             let _names = self.volume.names.lock().await;
             self.live_dir()?;
@@ -1810,13 +1810,13 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
             while let Some((found, entry, lba, offset)) = scanner.next().await? {
                 if found.eq_ignore_ascii_case(name) && entry.is_directory() {
                     let stat = self.stat_from_entry(&entry);
-                    return Ok(Arc::new(FatNode::new(
+                    return Ok(TcbArc::new(FatNode::new(
                         self.volume.clone(),
                         entry.first_cluster(self.volume.version),
                         stat,
                         self.times_from_entry(&entry),
                         Some((lba, offset)),
-                    )) as Arc<dyn DirOps>);
+                    )) as TcbArc<dyn DirOps>);
                 }
             }
             Err(FsError::NotFound)
@@ -1915,7 +1915,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
         })
     }
 
-    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let _names = self.volume.names.lock().await;
@@ -1946,17 +1946,17 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
             self.volume
                 .bump_cache_generation(sfn_lba, sfn_off_in_sector);
 
-            Ok(Arc::new(FatNode::new(
+            Ok(TcbArc::new(FatNode::new(
                 self.volume.clone(),
                 0,
                 self.stat_from_entry(&made),
                 self.times_from_entry(&template),
                 Some((sfn_lba, sfn_off_in_sector)),
-            )) as Arc<dyn FileOps>)
+            )) as TcbArc<dyn FileOps>)
         })
     }
 
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let _names = self.volume.names.lock().await;
@@ -2005,13 +2005,13 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
             let sfn_lba = lba + (sfn_byte_offset / lbs) as u64;
             let sfn_off_in_sector = sfn_byte_offset % lbs;
 
-            Ok(Arc::new(FatNode::new(
+            Ok(TcbArc::new(FatNode::new(
                 self.volume.clone(),
                 new_clus,
                 self.stat_from_entry(&template),
                 self.times_from_entry(&template),
                 Some((sfn_lba, sfn_off_in_sector)),
-            )) as Arc<dyn DirOps>)
+            )) as TcbArc<dyn DirOps>)
         })
     }
 

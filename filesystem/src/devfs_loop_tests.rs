@@ -99,14 +99,14 @@ impl FileOps for RamFile {
 /// `read_only`.
 struct TestContext {
     mem: IrqSafeSpinLock<Vec<u8>>,
-    files: BTreeMap<i32, Arc<dyn FileOps>>,
+    files: BTreeMap<i32, TcbArc<dyn FileOps>>,
     writable: bool,
     read_only: Option<i32>,
     description: Option<Arc<dyn core::any::Any + Send + Sync>>,
 }
 
 impl TestContext {
-    fn new(files: BTreeMap<i32, Arc<dyn FileOps>>) -> Self {
+    fn new(files: BTreeMap<i32, TcbArc<dyn FileOps>>) -> Self {
         Self {
             mem: IrqSafeSpinLock::new(alloc::vec![0u8; 8192]),
             files,
@@ -152,7 +152,7 @@ impl IoctlContext for TestContext {
         self.writable
     }
 
-    fn file(&self, fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
+    fn file(&self, fd: i32) -> Result<TcbArc<dyn FileOps>, FsError> {
         self.files.get(&fd).cloned().ok_or(FsError::BadFd)
     }
 
@@ -191,7 +191,7 @@ fn lifecycle() -> Result<(), &'static str> {
 
     let backing = RamFile::new(1024 * 1024, 0x5a);
     let mut files = BTreeMap::new();
-    files.insert(3, backing.clone() as Arc<dyn FileOps>);
+    files.insert(3, backing.clone() as TcbArc<dyn FileOps>);
     let ctx = TestContext::new(files);
 
     // Unbound status is ENXIO, as on Linux.
@@ -309,7 +309,7 @@ fn configure_partscan_autoclear() -> Result<(), &'static str> {
         data[511] = 0xaa;
     }
     let mut files = BTreeMap::new();
-    files.insert(5, backing as Arc<dyn FileOps>);
+    files.insert(5, backing as TcbArc<dyn FileOps>);
     let ctx = TestContext::new(files);
     {
         let mut mem = ctx.mem.lock();
@@ -373,7 +373,7 @@ fn holds_the_open_file() -> Result<(), &'static str> {
     let node = lookup_loop_file("loop218").ok_or("node missing")?;
     let description: Arc<dyn core::any::Any + Send + Sync> = Arc::new(());
     let mut files = BTreeMap::new();
-    files.insert(5, RamFile::new(64 * 1024, 0) as Arc<dyn FileOps>);
+    files.insert(5, RamFile::new(64 * 1024, 0) as TcbArc<dyn FileOps>);
     let mut ctx = TestContext::new(files);
     ctx.description = Some(description.clone());
     crate::wait_sync(node.ioctl_user(LOOP_SET_FD, 5, &ctx)).map_err(|_| "set-fd")?;
@@ -435,7 +435,7 @@ fn a_request_holds_the_open_file() -> Result<(), &'static str> {
         description: narf_lib::sync::IrqSafeSpinLock::new(Arc::downgrade(&description)),
     });
     let mut files = BTreeMap::new();
-    files.insert(5, file.clone() as Arc<dyn FileOps>);
+    files.insert(5, file.clone() as TcbArc<dyn FileOps>);
     let mut ctx = TestContext::new(files);
     ctx.description = Some(description);
     crate::wait_sync(node.ioctl_user(LOOP_SET_FD, 5, &ctx)).map_err(|_| "set-fd")?;
@@ -482,7 +482,7 @@ fn a_mount_holds_the_device() -> Result<(), &'static str> {
         };
         let fd = open(&*node)?;
         let mut files = BTreeMap::new();
-        files.insert(5, RamFile::new(64 * 1024, 0) as Arc<dyn FileOps>);
+        files.insert(5, RamFile::new(64 * 1024, 0) as TcbArc<dyn FileOps>);
         let ctx = TestContext::new(files);
         crate::wait_sync(fd.ioctl_user(LOOP_SET_FD, 5, &ctx)).map_err(|_| "set-fd")?;
         let device = find_device(220).ok_or("device missing")?;
@@ -536,7 +536,7 @@ impl Drop for OnDevice {
 }
 
 impl crate::FsInstance for OnDevice {
-    fn root(&self) -> Arc<dyn crate::DirOps> {
+    fn root(&self) -> TcbArc<dyn crate::DirOps> {
         self.files.root()
     }
     fn name(&self) -> &str {
@@ -584,7 +584,7 @@ fn partition_ioctls() -> Result<(), &'static str> {
         data[510..512].copy_from_slice(&[0x55, 0xaa]);
     }
     let mut files = BTreeMap::new();
-    files.insert(5, backing as Arc<dyn FileOps>);
+    files.insert(5, backing as TcbArc<dyn FileOps>);
     let ctx = TestContext::new(files);
     crate::wait_sync(node.ioctl_user(LOOP_SET_FD, 5, &ctx)).map_err(|_| "set-fd")?;
 
@@ -757,11 +757,11 @@ fn control_and_refusals() -> Result<(), &'static str> {
     let backing = RamFile::new(512 * 1024, 0);
     let small = RamFile::new(512, 0);
     let mut files = BTreeMap::new();
-    files.insert(3, backing as Arc<dyn FileOps>);
-    files.insert(4, small as Arc<dyn FileOps>);
+    files.insert(3, backing as TcbArc<dyn FileOps>);
+    files.insert(4, small as TcbArc<dyn FileOps>);
     // More by some sectors, and by less than one.
-    files.insert(6, RamFile::new(513 * 1024, 0) as Arc<dyn FileOps>);
-    files.insert(7, RamFile::new(512 * 1024 + 511, 0) as Arc<dyn FileOps>);
+    files.insert(6, RamFile::new(513 * 1024, 0) as TcbArc<dyn FileOps>);
+    files.insert(7, RamFile::new(512 * 1024 + 511, 0) as TcbArc<dyn FileOps>);
     let ctx = TestContext::new(files);
 
     // Encryption and unknown flags are refused, not ignored.
@@ -865,7 +865,7 @@ fn large_blocks() -> Result<(), &'static str> {
     let node = lookup_loop_file("loop216").ok_or("node missing")?;
     let backing = RamFile::new(256 * 1024 + 4096, 0x11);
     let mut files = BTreeMap::new();
-    files.insert(3, backing.clone() as Arc<dyn FileOps>);
+    files.insert(3, backing.clone() as TcbArc<dyn FileOps>);
     let ctx = TestContext::new(files);
     let set = |size: u64| crate::wait_sync(node.ioctl_user(LOOP_SET_BLOCK_SIZE, size, &ctx));
 
@@ -986,7 +986,7 @@ fn read_only_binding() -> Result<(), &'static str> {
     let node = lookup_loop_file("loop214").ok_or("node missing")?;
     let backing = RamFile::new(64 * 1024, 0x5a);
     let mut files = BTreeMap::new();
-    files.insert(3, backing.clone() as Arc<dyn FileOps>);
+    files.insert(3, backing.clone() as TcbArc<dyn FileOps>);
     let mut ctx = TestContext::new(files);
 
     for (writable, read_only) in [(true, Some(3)), (false, None)] {
@@ -1059,7 +1059,7 @@ fn stacking() -> Result<(), &'static str> {
     const FIRST: u32 = 220;
     const DEVICES: usize = 4;
     let mut files = BTreeMap::new();
-    files.insert(0, RamFile::new(64 * 1024, 0x5a) as Arc<dyn FileOps>);
+    files.insert(0, RamFile::new(64 * 1024, 0x5a) as TcbArc<dyn FileOps>);
     let mut nodes = Vec::new();
     for number in (FIRST..).take(DEVICES) {
         cleanup(number);
@@ -1126,7 +1126,7 @@ const HIGH_STACK: core::ops::Range<u32> = 100..200;
 /// Runs in a task that has a stack of its own.
 fn high_stack() -> Result<(), &'static str> {
     let bottom = RamFile::new(64 * 1024, 0x5a);
-    let mut lower: Arc<dyn FileOps> = bottom.clone();
+    let mut lower: TcbArc<dyn FileOps> = bottom.clone();
     for number in HIGH_STACK {
         cleanup(number);
         control_ioctl(LOOP_CTL_ADD, u64::from(number)).map_err(|_| "add")?;
@@ -1204,7 +1204,7 @@ kernel_test_in!("filesystem/devfs_loop", smoke_loop_high_stack);
 
 /// A file whose contents are those of another, as one of a filesystem on a
 /// loop device has them from that device.
-struct FileOn(IrqSafeSpinLock<Option<Arc<dyn FileOps>>>);
+struct FileOn(IrqSafeSpinLock<Option<TcbArc<dyn FileOps>>>);
 
 impl FileOps for FileOn {
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
@@ -1238,7 +1238,7 @@ impl FileOps for FileOn {
 fn ring_through_a_file(file: &Arc<FileOn>) -> Result<(), &'static str> {
     control_ioctl(LOOP_CTL_ADD, 216).map_err(|_| "add")?;
     let node = lookup_loop_file("loop216").ok_or("node missing")?;
-    let backing: Arc<dyn FileOps> = file.clone();
+    let backing: TcbArc<dyn FileOps> = file.clone();
     let ctx = TestContext::new(BTreeMap::from([(3, backing)]));
     {
         let mut mem = ctx.mem.lock();
@@ -1298,7 +1298,7 @@ kernel_test_in!(
 );
 
 /// An image of 4 MiB with one MBR partition of `sectors` sectors.
-fn partitioned(sectors: u32) -> Arc<dyn FileOps> {
+fn partitioned(sectors: u32) -> TcbArc<dyn FileOps> {
     let image = RamFile::new(4 * 1024 * 1024, 0);
     {
         let mut data = image.0.lock();

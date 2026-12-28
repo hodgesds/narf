@@ -17,6 +17,7 @@
 //! - `lib/buildid.c`: `parse_build_id`, `get_build_id_64`
 //! - `mm/mprotect.c`: `mprotect_fixup`
 
+use narf_lib::tcb_arena::TcbArc;
 use super::{
     current_task_id, deferred, perf_hook_idle, perf_task_identity, queue_sample_drain,
     PerfEventFile, RecordIdentity, SampleIdTrailer, ACTIVE_PERF_EVENTS, PERF_EVENT_REGISTRY,
@@ -420,7 +421,7 @@ fn anonymous_name(label: &str) -> &str {
 /// `mmap`, after it is in place. `file` is what it mapped, and the open file of that.
 pub(crate) fn on_mmap(
     task: u64,
-    file: Option<(&Arc<dyn FileOps>, &crate::fd::OpenFileDescription)>,
+    file: Option<(&TcbArc<dyn FileOps>, &crate::fd::OpenFileDescription)>,
     addr: u64,
     len: u64,
     pgoff: u64,
@@ -596,7 +597,7 @@ fn report_vma(task: u64, pid: u32, tid: u32, vma: &ProcVma, perms: narf_memory::
 }
 
 /// The file at `path` as `task` sees it.
-pub(super) fn file_at(task: u64, path: &str) -> Option<Arc<dyn FileOps>> {
+pub(super) fn file_at(task: u64, path: &str) -> Option<TcbArc<dyn FileOps>> {
     let path = crate::handlers::resolve_from_pin(task, path);
     narf_filesystem::registry()
         .resolve_absolute(&path, |fs, rel| {

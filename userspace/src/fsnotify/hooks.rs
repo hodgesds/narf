@@ -10,6 +10,7 @@
 //! Each function returns at once unless somebody in the system wants such an event
 //! ([`mark::interested`]).
 
+use narf_lib::tcb_arena::TcbWeak;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -34,7 +35,7 @@ pub(crate) struct Target {
     /// `st_dev` and `st_ino`.
     pub(crate) dev: u64,
     pub(crate) ino: u64,
-    pub(crate) file: Arc<dyn FileOps>,
+    pub(crate) file: TcbArc<dyn FileOps>,
     /// `None` for what is on no mount.
     pub(crate) superblock: Option<TcbArc<SuperActive>>,
     /// The mount and its id.
@@ -50,7 +51,7 @@ impl Target {
     }
 
     pub(crate) fn new(
-        file: Arc<dyn FileOps>,
+        file: TcbArc<dyn FileOps>,
         superblock: Option<TcbArc<SuperActive>>,
         mount: Option<(u64, MountView)>,
     ) -> Self {
@@ -181,7 +182,7 @@ pub(crate) fn changed_file(description: &OpenFileDescription, ops: &dyn FileOps,
 #[inline]
 pub(crate) fn may_open(
     task: u64,
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     path: &str,
     runs: bool,
 ) -> Result<(), i64> {
@@ -192,12 +193,12 @@ pub(crate) fn may_open(
 }
 
 #[inline(never)]
-fn ask_open(task: u64, ops: &Arc<dyn FileOps>, path: &str, runs: bool) -> Result<(), i64> {
+fn ask_open(task: u64, ops: &TcbArc<dyn FileOps>, path: &str, runs: bool) -> Result<(), i64> {
     may_open_again(&place_at(task, ops, path), runs)
 }
 
 /// The `struct path` of the file `ops`, which `task` found at the host path `path`.
-fn place_at(task: u64, ops: &Arc<dyn FileOps>, path: &str) -> Description {
+fn place_at(task: u64, ops: &TcbArc<dyn FileOps>, path: &str) -> Description {
     let id = handlers::current_mount_id_at(path);
     let (is_root, active) = match crate::mqueue::mount_reference(task, path, id) {
         Some((is_root, active)) => (is_root, Some(active)),
@@ -215,9 +216,9 @@ fn place_at(task: u64, ops: &Arc<dyn FileOps>, path: &str) -> Description {
 #[inline]
 pub(crate) fn may_open_tmpfile(
     task: u64,
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     path: &str,
-    dir: &Arc<dyn DirOps>,
+    dir: &TcbArc<dyn DirOps>,
 ) -> Result<(), i64> {
     if !mark::interested(bits::OPEN_PERM) {
         return Ok(());
@@ -325,7 +326,7 @@ pub(crate) fn may_resize(description: &OpenFileDescription, len: u64) -> Result<
 #[inline]
 pub(crate) fn may_resize_at(
     task: u64,
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     path: &str,
     len: u64,
 ) -> Result<(), i64> {
@@ -452,7 +453,7 @@ pub(crate) fn closed(name: &FileName, writable: bool, unnotified: bool) {
 
 /// [`closed`] for a file without a name: a pipe or a socket.
 #[inline]
-pub(crate) fn closed_unnamed(file: &Weak<dyn FileOps>, writable: bool) {
+pub(crate) fn closed_unnamed(file: &TcbWeak<dyn FileOps>, writable: bool) {
     let mask = close_event(writable);
     if mark::interested(mask) {
         if let Some(file) = file.upgrade() {

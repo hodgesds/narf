@@ -9,6 +9,7 @@
 //! cannot delay final-close effects. Readers upgrade under a pin, revalidate
 //! both directory and slot identity, and leave the pin before using the file.
 
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use super::{locks, Description, FdEntry, FdTable, OpenFileDescription};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -168,7 +169,7 @@ impl Drop for TableGuard<'_> {
 
 /// Owned fdget result. No RCU borrow escapes into I/O or a park boundary.
 pub(crate) struct ResolvedFd {
-    pub ops: Arc<dyn FileOps>,
+    pub ops: TcbArc<dyn FileOps>,
     pub description: Description,
     pub flags: u32,
 }
@@ -194,7 +195,7 @@ impl ResolvedFd {
 
 #[derive(Debug)]
 struct Slot {
-    ops: Weak<dyn FileOps>,
+    ops: TcbWeak<dyn FileOps>,
     description: Weak<OpenFileDescription>,
     flags: u32,
 }
@@ -429,11 +430,11 @@ mod tests {
     use super::*;
     use crate::abi_test_support::*;
 
-    fn file() -> Arc<dyn FileOps> {
+    fn file() -> TcbArc<dyn FileOps> {
         Arc::new(crate::fd::ConsoleFile::new())
     }
 
-    fn entry(ops: Arc<dyn FileOps>) -> FdEntry {
+    fn entry(ops: TcbArc<dyn FileOps>) -> FdEntry {
         FdEntry {
             ops,
             offset: 0,
@@ -442,7 +443,7 @@ mod tests {
         }
     }
 
-    fn table(ops: Arc<dyn FileOps>) -> Arc<SharedTable> {
+    fn table(ops: TcbArc<dyn FileOps>) -> Arc<SharedTable> {
         let mut table = FdTable::new();
         table.set(4, entry(ops));
         Arc::new(SharedTable::new(table, 0))

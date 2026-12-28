@@ -56,14 +56,14 @@ struct Fixture {
     fd_link: u64,
 }
 
-fn open_name(volume: &TcbArc<Ext2Volume<RamBlockDevice>>, name: &str) -> Option<Arc<dyn FileOps>> {
+fn open_name(volume: &TcbArc<Ext2Volume<RamBlockDevice>>, name: &str) -> Option<TcbArc<dyn FileOps>> {
     match crate::handlers::poll_io_to_completion(volume.root().lookup_async(name)) {
         Some(Ok(ops)) => Some(ops),
         _ => None,
     }
 }
 
-fn install_rdwr(ops: Arc<dyn FileOps>) -> Option<u64> {
+fn install_rdwr(ops: TcbArc<dyn FileOps>) -> Option<u64> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {

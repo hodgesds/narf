@@ -75,6 +75,7 @@
 //! streams, or on a streamless controller bind BOT exactly as
 //! before.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 
 use core::future::Future;

@@ -15,6 +15,7 @@
 //! children in `inherited_tasks` and keeps each task's part of the count in
 //! [`sched::TaskCounts`].
 
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use narf_linux_perf_uapi::PERF_RECORD_READ;
 
@@ -227,7 +228,7 @@ impl PerfEventFile {
         payload: &mut Vec<u8>,
         task: Option<u64>,
         leader: &PerfEventFile,
-        members: &[Arc<dyn FileOps>],
+        members: &[TcbArc<dyn FileOps>],
     ) {
         let _ = self.put_read_group(
             members.len(),

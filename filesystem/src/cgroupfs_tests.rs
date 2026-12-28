@@ -69,12 +69,12 @@ fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
     }
 }
 
-fn root_dir() -> Arc<dyn DirOps> {
+fn root_dir() -> TcbArc<dyn DirOps> {
     CgroupFs::new().root()
 }
 
 /// Read an attribute file's full contents as a String.
-fn read_attr(dir: &Arc<dyn DirOps>, name: &str) -> Option<String> {
+fn read_attr(dir: &TcbArc<dyn DirOps>, name: &str) -> Option<String> {
     let f = dir.lookup(name)?;
     let mut out = String::new();
     let mut off = 0u64;
@@ -91,7 +91,7 @@ fn read_attr(dir: &Arc<dyn DirOps>, name: &str) -> Option<String> {
 }
 
 /// Write bytes to an attribute file. Returns Ok(()) on success.
-fn write_attr(dir: &Arc<dyn DirOps>, name: &str, data: &[u8]) -> Result<(), ()> {
+fn write_attr(dir: &TcbArc<dyn DirOps>, name: &str, data: &[u8]) -> Result<(), ()> {
     let f = dir.lookup(name).ok_or(())?;
     match poll_once(f.write(0, data)) {
         Some(Ok(_)) => Ok(()),
@@ -100,7 +100,7 @@ fn write_attr(dir: &Arc<dyn DirOps>, name: &str, data: &[u8]) -> Result<(), ()> 
 }
 
 /// Move a pid into `dir`'s cgroup via a cgroup.procs write.
-fn attach_pid(dir: &Arc<dyn DirOps>, pid: u64) -> Result<(), ()> {
+fn attach_pid(dir: &TcbArc<dyn DirOps>, pid: u64) -> Result<(), ()> {
     write_attr(dir, "cgroup.procs", pid.to_string().as_bytes())
 }
 
@@ -130,7 +130,7 @@ fn as_user<R>(body: impl FnOnce() -> R) -> R {
 }
 const USER_ID: u32 = 1000;
 
-fn enumerate_has(dir: &Arc<dyn DirOps>, name: &str, ft: FileType) -> bool {
+fn enumerate_has(dir: &TcbArc<dyn DirOps>, name: &str, ft: FileType) -> bool {
     dir.enumerate(0, 256)
         .into_iter()
         .any(|(n, t)| n == name && t == ft)
@@ -357,7 +357,7 @@ fn smoke_cgroup_events_pollpri_edge() -> TestResult {
     // A single, persistent open of cgroup.events — the fd whose edge
     // state we track across transitions (re-looking-up would mint a
     // fresh fd already level with the live generation).
-    let ev: Arc<dyn FileOps> = match child.lookup("cgroup.events") {
+    let ev: TcbArc<dyn FileOps> = match child.lookup("cgroup.events") {
         Some(f) => f,
         None => {
             let _ = poll_once(root.rmdir(name));
@@ -706,7 +706,7 @@ fn smoke_cgroup_freeze_effective() -> TestResult {
             return TestResult::Fail("inner mkdir failed");
         }
     };
-    let cleanup = |outer: &Arc<dyn DirOps>| {
+    let cleanup = |outer: &TcbArc<dyn DirOps>| {
         let _ = write_attr(outer, "cgroup.freeze", b"0");
         let _ = poll_once(outer.rmdir("inner"));
         let _ = poll_once(root_dir().rmdir(name));
@@ -859,7 +859,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_systemd_sequence);
 fn with_root_controller(
     ctrl: &str,
     child: &str,
-    f: impl FnOnce(&Arc<dyn DirOps>) -> TestResult,
+    f: impl FnOnce(&TcbArc<dyn DirOps>) -> TestResult,
 ) -> TestResult {
     let root = root_dir();
     let mut plus = String::from("+");
@@ -867,7 +867,7 @@ fn with_root_controller(
     if write_attr(&root, "cgroup.subtree_control", plus.as_bytes()).is_err() {
         return TestResult::Fail("could not enable controller on root");
     }
-    let disable = |root: &Arc<dyn DirOps>| {
+    let disable = |root: &TcbArc<dyn DirOps>| {
         let mut minus = String::from("-");
         minus.push_str(ctrl);
         let _ = write_attr(root, "cgroup.subtree_control", minus.as_bytes());
@@ -939,7 +939,7 @@ fn smoke_cgroup_pids_fork_is_counted_before_it_joins() -> TestResult {
             };
             attach_pid(&a, PID).map_err(|()| "attaching the pid failed")?;
             write_attr(&a, "pids.max", b"3").map_err(|()| "setting pids.max failed")?;
-            let shows = |dir: &Arc<dyn DirOps>, file: &str, want: &str| {
+            let shows = |dir: &TcbArc<dyn DirOps>, file: &str, want: &str| {
                 read_attr(dir, file).unwrap_or_default().trim() == want
             };
             let count =
@@ -1033,7 +1033,7 @@ fn smoke_cgroup_controllers_take_over_the_tasks() -> TestResult {
             for _ in 0..2 {
                 write_attr(top, "cgroup.subtree_control", b"+pids +cpu")
                     .map_err(err("enabling the controllers failed"))?;
-                let count = |dir: &Arc<dyn DirOps>| read_attr(dir, "pids.current");
+                let count = |dir: &TcbArc<dyn DirOps>| read_attr(dir, "pids.current");
                 if count(&child).unwrap_or_default().trim() != "2"
                     || count(top).unwrap_or_default().trim() != "2"
                 {
@@ -1220,7 +1220,7 @@ fn smoke_cgroup_kill_is_seen_by_a_fork() -> TestResult {
         };
         attach_pid(&leaf, PID).map_err(|()| "attaching the pid failed")?;
         let begin = || crate::cgroupfs::can_fork(PID, PID).ok_or("a fork was refused");
-        let kill = |dir: &Arc<dyn DirOps>| {
+        let kill = |dir: &TcbArc<dyn DirOps>| {
             write_attr(dir, "cgroup.kill", b"1").map_err(|()| "writing cgroup.kill failed")
         };
         kill(&top)?;
@@ -1547,7 +1547,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_cpuset);
 
 // Read `memory.current` for a cgroup as a u64 (0 on any parse trouble).
 #[cfg(feature = "cgroup-memory")]
-fn read_current(cg: &Arc<dyn DirOps>) -> u64 {
+fn read_current(cg: &TcbArc<dyn DirOps>) -> u64 {
     read_attr(cg, "memory.current")
         .unwrap_or_default()
         .trim()
@@ -2670,7 +2670,7 @@ fn smoke_cgroup_cpu_hierarchy_effective_config() -> TestResult {
     crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::cpu::CpuController));
     let root = root_dir();
     let pid: u64 = 4_100_371_101;
-    let run = |root: &Arc<dyn DirOps>| -> Option<&'static str> {
+    let run = |root: &TcbArc<dyn DirOps>| -> Option<&'static str> {
         if write_attr(root, "cgroup.subtree_control", b"+cpu").is_err() {
             return Some("enable cpu on root failed");
         }
@@ -3070,7 +3070,7 @@ fn smoke_cgroup_psi_member_stall_counts() -> TestResult {
     }
     task.__test_memstall(false);
 
-    let mem = |d: &Arc<dyn DirOps>| read_attr(d, "memory.pressure").unwrap_or_default();
+    let mem = |d: &TcbArc<dyn DirOps>| read_attr(d, "memory.pressure").unwrap_or_default();
     let (c, p, s) = (mem(&child), mem(&parent), mem(&sibling));
     task.__test_exit();
     task_exited(pid);
@@ -3134,7 +3134,7 @@ fn smoke_cgroup_pressure_off_stops_accounting() -> TestResult {
     task.__test_memstall(false);
 
     let on = write_attr(&child, "cgroup.pressure", b"1").is_ok();
-    let mem = |d: &Arc<dyn DirOps>| read_attr(d, "memory.pressure").unwrap_or_default();
+    let mem = |d: &TcbArc<dyn DirOps>| read_attr(d, "memory.pressure").unwrap_or_default();
     let (c, p) = (mem(&child), mem(&parent));
     task.__test_exit();
     task_exited(pid);
@@ -4174,7 +4174,7 @@ fn smoke_cgroup_move_of_a_task_that_exits() -> TestResult {
         Arc::new(AskedAtExit(|| task_exited(PID)))
     }
     fn write_as(
-        dir: &Arc<dyn DirOps>,
+        dir: &TcbArc<dyn DirOps>,
         name: &str,
         id: u64,
         hook: CurrentCredHook,
@@ -4655,7 +4655,7 @@ fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
             cleanup();
             return TestResult::Fail("attach stat pid failed");
         }
-        let snapshot = |cg: &Arc<dyn DirOps>| -> Option<[u64; 4]> {
+        let snapshot = |cg: &TcbArc<dyn DirOps>| -> Option<[u64; 4]> {
             let stat = read_attr(cg, "memory.stat")?;
             Some([
                 stat_value(&stat, "anon")?,
@@ -4779,7 +4779,7 @@ fn smoke_memcg_events_are_hierarchical() -> TestResult {
         let _ = narf_memory::reclaim::take_reclaim_request(node);
         let admitted = memory::charge_hook_for_test(pid, 8192);
         let _ = narf_memory::reclaim::take_reclaim_request(node);
-        let max_of = |cg: &Arc<dyn DirOps>, file: &str| {
+        let max_of = |cg: &TcbArc<dyn DirOps>, file: &str| {
             read_attr(cg, file).and_then(|block| stat_value(&block, "max"))
         };
         let counts = (
@@ -4930,7 +4930,7 @@ fn smoke_memcg_swap_out_and_in() -> TestResult {
     const BASE: u64 = 0x0000_0080_3600_0000;
     const PAGES: usize = 4;
 
-    fn run(cg: &Arc<dyn DirOps>, pid: u64, swap_type: u8) -> Result<(), &'static str> {
+    fn run(cg: &TcbArc<dyn DirOps>, pid: u64, swap_type: u8) -> Result<(), &'static str> {
         let shows = |memory: u64, swap: u64| {
             read_current(cg) == memory * 4096
                 && read_attr(cg, "memory.swap.current") == Some((swap * 4096).to_string() + "\n")
@@ -5110,7 +5110,7 @@ fn smoke_memcg_reclaim_at_the_limit() -> TestResult {
         Ok(())
     }
 
-    fn run(cg: &Arc<dyn DirOps>, pid: u64) -> Result<(), &'static str> {
+    fn run(cg: &TcbArc<dyn DirOps>, pid: u64) -> Result<(), &'static str> {
         set_test_pid(pid);
         write_attr(cg, "memory.max", b"64K").map_err(|()| "set memory.max failed")?;
         fill(16)?;
@@ -5300,7 +5300,7 @@ fn smoke_memcg_page_cache_at_the_limit() -> TestResult {
         })
     }
 
-    fn run(cg: &Arc<dyn DirOps>, pid: u64, cache: &PageCache) -> Result<(), &'static str> {
+    fn run(cg: &TcbArc<dyn DirOps>, pid: u64, cache: &PageCache) -> Result<(), &'static str> {
         // Not charged to the cgroup.
         set_test_pid(0);
         if !insert(cache, 1, 32) {
@@ -5645,7 +5645,7 @@ fn smoke_cgroup_threaded_type_is_derived() -> TestResult {
         (Some(Ok(t)), Some(Ok(s))) => (t, s),
         _ => return cleanup("mkdir children failed"),
     };
-    let ty = |d: &Arc<dyn DirOps>| read_attr(d, "cgroup.type").unwrap_or_default();
+    let ty = |d: &TcbArc<dyn DirOps>| read_attr(d, "cgroup.type").unwrap_or_default();
     if write_attr(&thr, "cgroup.type", b"threaded").is_err() {
         return cleanup("domain child could not become threaded");
     }
@@ -5759,7 +5759,7 @@ fn smoke_cgroup_threads_write_moves_one_thread() -> TestResult {
     }
     fork_thread_inherit(pid, pid, tid1);
     fork_thread_inherit(pid, pid, tid2);
-    let ids = |d: &Arc<dyn DirOps>, f: &str| -> alloc::vec::Vec<u64> {
+    let ids = |d: &TcbArc<dyn DirOps>, f: &str| -> alloc::vec::Vec<u64> {
         read_attr(d, f)
             .unwrap_or_default()
             .lines()
@@ -6146,13 +6146,13 @@ fn smoke_memcg_socket_memory() -> TestResult {
     use narf_memory::{KernelCharge, SockMemcg, PAGE_SIZE};
     const NAME: &str = "t_memcg_sock";
     crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
-    let sock_stat = |cg: &Arc<dyn DirOps>| {
+    let sock_stat = |cg: &TcbArc<dyn DirOps>| {
         read_attr(cg, "memory.stat")
             .unwrap_or_default()
             .lines()
             .find_map(|line| line.strip_prefix("sock ")?.parse::<u64>().ok())
     };
-    let run = |cg: &Arc<dyn DirOps>| -> Result<(), &'static str> {
+    let run = |cg: &TcbArc<dyn DirOps>| -> Result<(), &'static str> {
         let memcg = SockMemcg::current();
         if !memcg.is_some() {
             return Err("a socket made in a cgroup is not charged to it");
@@ -6233,9 +6233,9 @@ const DEEP: usize = 1500;
 /// the first inside `top`. `control` is written to `cgroup.subtree_control` of
 /// every one that gets a child. They are removed again afterwards.
 fn with_deep_tree(
-    top: &Arc<dyn DirOps>,
+    top: &TcbArc<dyn DirOps>,
     control: Option<&[u8]>,
-    f: impl FnOnce(&Arc<dyn DirOps>) -> Result<(), &'static str>,
+    f: impl FnOnce(&TcbArc<dyn DirOps>) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     let mut dirs = alloc::vec![top.clone()];
     let mut result = Ok(());
@@ -6278,7 +6278,7 @@ fn smoke_cgroup_deep_tree() -> TestResult {
     let Some(Ok(top)) = poll_once(root.mkdir("t_deep")) else {
         return TestResult::Fail("mkdir failed");
     };
-    let says = |dir: &Arc<dyn DirOps>, file: &str, line: &str| {
+    let says = |dir: &TcbArc<dyn DirOps>, file: &str, line: &str| {
         read_attr(dir, file).is_some_and(|text| text.lines().any(|l| l == line))
     };
     let mut kept = None;
@@ -6339,7 +6339,7 @@ fn smoke_cgroup_mkdir_keeps_the_limits() -> TestResult {
     let Some(Ok(top)) = poll_once(root.mkdir("t_treemax")) else {
         return TestResult::Fail("mkdir failed");
     };
-    let refused = |dir: &Arc<dyn DirOps>| {
+    let refused = |dir: &TcbArc<dyn DirOps>| {
         matches!(poll_once(dir.mkdir("over")), Some(Err(FsError::TryAgain)))
     };
     let result = (|| {

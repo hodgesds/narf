@@ -55,6 +55,7 @@
 //! Two kinds are not of this module's making and take no lock at all when a
 //! program uses them: [`crate::perf_array`] and [`crate::stackmap`].
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -1715,7 +1716,7 @@ fn footprint_bytes(attr: MapAttr) -> u64 {
 /// A map behind an fd.
 ///
 /// The anon-fd pattern `sys_eventfd` / `sys_memfd_create` use: an
-/// `Arc<dyn FileOps>` with no backing file. `read`/`write` are `Unsupported` —
+/// `TcbArc<dyn FileOps>` with no backing file. `read`/`write` are `Unsupported` —
 /// a map fd is a handle, not a stream, and Linux answers `read(2)` on one with
 /// `EINVAL` as well.
 ///

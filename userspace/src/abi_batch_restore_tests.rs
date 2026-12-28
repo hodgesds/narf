@@ -22,6 +22,7 @@
 //! `abi_faultaround_tests`, whose fixture this file deliberately
 //! mirrors.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use core::future::Future;
 
@@ -199,7 +200,7 @@ fn with_fat_file(
     })
 }
 
-fn install_rdwr(ops: &Arc<dyn FileOps>) -> Result<u64, &'static str> {
+fn install_rdwr(ops: &TcbArc<dyn FileOps>) -> Result<u64, &'static str> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {

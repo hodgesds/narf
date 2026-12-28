@@ -138,8 +138,8 @@ impl FsInstance for NinepVolume {
         "9p"
     }
 
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(NinepNode::new_root(
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::new(NinepNode::new_root(
             self.transport.clone(),
             self.session.clone(),
             self.root_fid,

@@ -37,7 +37,7 @@ fn counters<B: narf_block::BlockDevice>(vol: &BtrfsVolume<B>) -> (u64, u64) {
 fn create(
     vol: &TcbArc<BtrfsVolume<narf_block::ram::RamBlockDevice>>,
     name: &str,
-) -> Result<Arc<dyn FileOps>, &'static str> {
+) -> Result<TcbArc<dyn FileOps>, &'static str> {
     let file = poll_once(vol.root().create(name))
         .and_then(|r| r.ok())
         .ok_or("create failed")?;

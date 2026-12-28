@@ -150,7 +150,7 @@ impl StreamSocket for End {
         self.keepers.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn let_go(&self, file: &Arc<dyn FileOps>) {
+    fn let_go(&self, file: &TcbArc<dyn FileOps>) {
         assert!(core::ptr::addr_eq(Arc::as_ptr(file), self));
         self.keepers.fetch_sub(1, Ordering::AcqRel);
     }
@@ -341,7 +341,7 @@ async fn transmit(end: &Arc<End>, data: &[u8]) -> Result<(), FsError> {
 
 /// Who calls the ioctls.
 struct Caller {
-    file: Option<Arc<dyn FileOps>>,
+    file: Option<TcbArc<dyn FileOps>>,
     admin: bool,
 }
 
@@ -358,7 +358,7 @@ impl IoctlContext for Caller {
     fn capable(&self, _: u32) -> bool {
         self.admin
     }
-    fn file(&self, _: i32) -> Result<Arc<dyn FileOps>, FsError> {
+    fn file(&self, _: i32) -> Result<TcbArc<dyn FileOps>, FsError> {
         self.file.clone().ok_or(FsError::BadFd)
     }
     fn process_id(&self) -> u32 {
@@ -366,11 +366,11 @@ impl IoctlContext for Caller {
     }
 }
 
-fn admin(file: Option<Arc<dyn FileOps>>) -> Caller {
+fn admin(file: Option<TcbArc<dyn FileOps>>) -> Caller {
     Caller { file, admin: true }
 }
 
-fn open(name: &str) -> Result<Arc<dyn FileOps>, &'static str> {
+fn open(name: &str) -> Result<TcbArc<dyn FileOps>, &'static str> {
     crate::node::lookup(name)
         .ok_or("no such device")?
         .open_instance_checked(true)
@@ -379,7 +379,7 @@ fn open(name: &str) -> Result<Arc<dyn FileOps>, &'static str> {
         .ok_or("the device does not open")
 }
 
-async fn ioctl(file: &Arc<dyn FileOps>, cmd: u32, arg: u64, who: &Caller) -> Result<u64, FsError> {
+async fn ioctl(file: &TcbArc<dyn FileOps>, cmd: u32, arg: u64, who: &Caller) -> Result<u64, FsError> {
     file.ioctl_user(cmd, arg, who).await
 }
 
@@ -453,9 +453,9 @@ const ALL_FLAGS: u32 = proto::FLAG_HAS_FLAGS
 // ── generic netlink ─────────────────────────────────────────────────────
 
 /// The sockets that a request may name, by descriptor.
-static SOCKETS: IrqSafeSpinLock<Vec<Arc<dyn FileOps>>> = IrqSafeSpinLock::new(Vec::new());
+static SOCKETS: IrqSafeSpinLock<Vec<TcbArc<dyn FileOps>>> = IrqSafeSpinLock::new(Vec::new());
 
-fn socket_by_number(fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
+fn socket_by_number(fd: i32) -> Result<TcbArc<dyn FileOps>, FsError> {
     let sockets = SOCKETS.lock();
     sockets.get(fd as usize).cloned().ok_or(FsError::BadFd)
 }

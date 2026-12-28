@@ -649,7 +649,7 @@ kernel_test_in!("drivers/gpu/drm-sync", sync_timeline_ioctls);
 /// A descriptor table double: opaque files from fd 100, sync_files from
 /// fd 200 (their leaves recorded), an eventfd double at fd 300.
 struct Files {
-    files: SharedRegistryLock<Vec<Arc<dyn FileOps>>>,
+    files: SharedRegistryLock<Vec<TcbArc<dyn FileOps>>>,
     syncs: SharedRegistryLock<Vec<Vec<TcbArc<dyn DrmFence>>>>,
     full: AtomicBool,
     hint: SharedRegistryLock<Option<FsFuture<'static, bool>>>,
@@ -683,7 +683,7 @@ impl IoctlContext for Files {
     fn nonblocking(&self) -> bool {
         false
     }
-    fn file(&self, fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
+    fn file(&self, fd: i32) -> Result<TcbArc<dyn FileOps>, FsError> {
         if (200..300).contains(&fd) {
             return Ok(Arc::new(Plain(None)));
         }
@@ -693,7 +693,7 @@ impl IoctlContext for Files {
             .cloned()
             .ok_or(FsError::BadFd)
     }
-    fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
+    fn install_file(&self, file: TcbArc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
         if self.full.load(Ordering::SeqCst) || !cloexec {
             return Err(FsError::OutOfMemory);
         }

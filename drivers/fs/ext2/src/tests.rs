@@ -11,6 +11,7 @@
 //!    The image is built byte-by-byte in `build_ext2_image` — the
 //!    load-bearing proof that this driver is real, not paperware.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -3467,7 +3468,7 @@ fn mount_ext4_data(
 ) -> Result<
     (
         narf_lib::tcb_arena::TcbArc<crate::volume::Ext2Volume<narf_block::ram::RamBlockDevice>>,
-        alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+        TcbArc<dyn narf_filesystem::FileOps>,
     ),
     &'static str,
 > {
@@ -7234,7 +7235,7 @@ fn build_ext2_image_nested(deep_data: &[u8]) -> Vec<u8> {
     img
 }
 
-fn mount_root(img: Vec<u8>) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
+fn mount_root(img: Vec<u8>) -> Option<TcbArc<dyn narf_filesystem::DirOps>> {
     use crate::volume::Ext2Volume;
     use narf_block::ram::RamBlockDevice;
     use narf_filesystem::FsInstance;
@@ -7451,20 +7452,20 @@ fn smoke_ext2_icache_one_node_per_inode() -> TestResult {
         (Some(Ok(data)), Some(Ok(link))) => (data, link),
         _ => return TestResult::Fail("lookup of the two names failed"),
     };
-    if !Arc::ptr_eq(&data, &link) {
+    if !TcbArc::ptr_eq(&data, &link) {
         return TestResult::Fail("two names of one inode resolved to two in-memory inodes");
     }
     let again = match poll_once(root.lookup_async("data")) {
         Some(Ok(node)) => node,
         _ => return TestResult::Fail("second lookup failed"),
     };
-    if !Arc::ptr_eq(&data, &again) {
+    if !TcbArc::ptr_eq(&data, &again) {
         return TestResult::Fail("a repeated lookup built a second in-memory inode");
     }
     let root_again = volume.root();
     if !core::ptr::eq(
-        Arc::as_ptr(&root) as *const (),
-        Arc::as_ptr(&root_again) as *const (),
+        TcbArc::as_ptr(&root) as *const (),
+        TcbArc::as_ptr(&root_again) as *const (),
     ) {
         return TestResult::Fail("root() built a second in-memory root inode");
     }
@@ -8729,7 +8730,7 @@ fn smoke_ext4_collapse_and_insert_range_shift_the_file() -> TestResult {
     {
         return TestResult::Fail("seeding the file failed");
     }
-    let blocks_of = |file: &alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    let blocks_of = |file: &TcbArc<dyn narf_filesystem::FileOps>,
                      n: u64|
      -> Option<alloc::vec::Vec<u8>> {
         let mut buf = alloc::vec![0u8; (n * BS) as usize];

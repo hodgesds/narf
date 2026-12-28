@@ -389,8 +389,8 @@ fn two_controller_policy_guard() -> TestResult {
     let (sabrent, wd) = model_controllers();
     let a = register_model(&sabrent, 70);
     let b = register_model(&wd, 71);
-    narf_filesystem::devfs::register_nvme_controller(70, Arc::new(NullNode), a.clone());
-    narf_filesystem::devfs::register_nvme_controller(71, Arc::new(NullNode), b.clone());
+    narf_filesystem::devfs::register_nvme_controller(70, TcbArc::new(NullNode), a.clone());
+    narf_filesystem::devfs::register_nvme_controller(71, TcbArc::new(NullNode), b.clone());
     let block = vec![0x5Au8; 512];
     let ours = |name: &str| name.starts_with("nvme70") || name.starts_with("nvme71");
     let entries: Vec<_> = narf_block::block_devices()
@@ -445,7 +445,7 @@ fn two_controller_policy_guard() -> TestResult {
     if narf_filesystem::devfs::__nvme_passthrough_allowed_for_test(71, ADMIN_CMD) != Some(false) {
         return TestResult::Fail("passthrough opened with an untrusted namespace on it");
     }
-    narf_filesystem::devfs::register_nvme_controller(71, Arc::new(NullNode), vec!["nvme71n1"]);
+    narf_filesystem::devfs::register_nvme_controller(71, TcbArc::new(NullNode), vec!["nvme71n1"]);
     if narf_filesystem::devfs::__nvme_passthrough_allowed_for_test(71, ADMIN_CMD) != Some(true)
         || narf_filesystem::devfs::__nvme_passthrough_allowed_for_test(70, ADMIN_CMD) != Some(false)
     {

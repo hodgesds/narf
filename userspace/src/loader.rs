@@ -25,6 +25,7 @@
 //! doesn't call the frame allocator directly so tests can hand it a
 //! deterministic sequence.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 
 use narf_memory::{AddressSpace, AddressSpaceError, PhysAddr, Region, RegionPerms, VirtAddr};
@@ -304,7 +305,7 @@ pub(crate) unsafe fn load_elf_into_at_file<S: crate::elf::ExecBytes + ?Sized>(
     src: &S,
     addr_space: &AddressSpace,
     vaddr_bias: u64,
-    file: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
+    file: Option<&TcbArc<dyn narf_filesystem::FileOps>>,
     demand_writable_segments: bool,
     provenance: Option<&alloc::sync::Arc<crate::mapped_file::MappingProvenance>>,
 ) -> Result<u64, LoadBytesError> {
@@ -352,7 +353,7 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
     src: &S,
     addr_space: &AddressSpace,
     vaddr_bias: u64,
-    file: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
+    file: Option<&TcbArc<dyn narf_filesystem::FileOps>>,
     demand_writable_segments: bool,
     provenance: Option<&alloc::sync::Arc<crate::mapped_file::MappingProvenance>>,
 ) -> Result<u64, LoadBytesError> {
@@ -727,7 +728,7 @@ pub unsafe fn load_elf_bytes(
 /// Same contract as [`load_elf_bytes`].
 pub unsafe fn load_elf_bytes_file<S: crate::elf::ExecBytes + ?Sized>(
     src: &S,
-    file: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
+    file: Option<&TcbArc<dyn narf_filesystem::FileOps>>,
 ) -> Result<LoadedElf, LoadBytesError> {
     // Parse first: the image's class decides which address-space layout it
     // gets (`SET_PERSONALITY` runs before `setup_new_exec` lays the mm out).

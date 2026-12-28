@@ -4,6 +4,7 @@
 
 //! Userspace ELF coredump generator.
 
+use narf_lib::tcb_arena::TcbArc;
 use crate::handlers::{poll_blocking, resolve_from_pin, resolve_parent_dir_async};
 #[cfg(target_arch = "x86_64")]
 use crate::user_task::with_user_task_ctx;
@@ -299,7 +300,7 @@ fn write_metadata(
 /// sequential stream. Linux `cprm->file` is the same `struct file *` either
 /// way; the pipe write end is just a file that ignores the offset.
 pub(crate) enum DumpSink {
-    File(Arc<dyn FileOps>),
+    File(TcbArc<dyn FileOps>),
     Pipe(Arc<crate::pipe::PipeWrite>),
 }
 
@@ -1119,7 +1120,7 @@ pub(crate) fn core_target(pattern: &str, uses_pid: bool, args: &CoreNameArgs<'_>
 /// whatever state that moment had. Its outcome is not reported: "If it
 /// doesn't exist, that's fine. If there's some other problem, we'll catch it
 /// at the filp_open()."
-fn dump_unlink(parent: &Arc<dyn narf_filesystem::DirOps>, leaf: &str) {
+fn dump_unlink(parent: &TcbArc<dyn narf_filesystem::DirOps>, leaf: &str) {
     let parent = parent.clone();
     let leaf = String::from(leaf);
     let _ = crate::killable_wait::wait(Box::pin(async move { parent.unlink(&leaf).await }));
@@ -1129,11 +1130,11 @@ fn dump_unlink(parent: &Arc<dyn narf_filesystem::DirOps>, leaf: &str) {
 /// O_EXCL, 0600)` under the crashing task's fsuid/fsgid. Ended by SIGKILL
 /// and owned like [`dump_unlink`].
 fn dump_create(
-    parent: &Arc<dyn narf_filesystem::DirOps>,
+    parent: &TcbArc<dyn narf_filesystem::DirOps>,
     leaf: &str,
     uid: u32,
     gid: u32,
-) -> Option<Arc<dyn FileOps>> {
+) -> Option<TcbArc<dyn FileOps>> {
     let parent = parent.clone();
     let leaf = String::from(leaf);
     // Retry once (#2402): on real hardware the first
@@ -1503,10 +1504,10 @@ fn dump_to_pipe(
     let pidfd = needs_pidfd.then(|| {
         let leader = crate::handlers::pid_to_task_raw(pid).unwrap_or(0);
         let state = crate::pidfd::mint_for(pid, leader, true);
-        Arc::new(crate::pidfd::PidFdFile::new(state)) as Arc<dyn FileOps>
+        Arc::new(crate::pidfd::PidFdFile::new(state)) as TcbArc<dyn FileOps>
     });
     let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    match crate::umh::spawn_helper_with_stdio(&argv_refs, &[], Some(rd as Arc<dyn FileOps>), pidfd)
+    match crate::umh::spawn_helper_with_stdio(&argv_refs, &[], Some(rd as TcbArc<dyn FileOps>), pidfd)
     {
         Ok(()) => {}
         Err(errno) => {

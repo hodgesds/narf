@@ -30,6 +30,7 @@
 
 extern crate alloc;
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -261,7 +262,7 @@ pub(crate) fn abort_prepared_registration(owner: &Arc<Task>) {
 /// no open file. The events mask lets the park's authoritative re-check
 /// (`poll::installed_poll_files_ready`) query each fd's readiness for THIS
 /// poll's interest without the caller's userspace `pollfd` array.
-pub type PollFileSlot = Option<(Arc<dyn narf_filesystem::FileOps>, u64, u32)>;
+pub type PollFileSlot = Option<(TcbArc<dyn narf_filesystem::FileOps>, u64, u32)>;
 
 impl Task {
     /// Create and register a task under `tid`. The caller must have

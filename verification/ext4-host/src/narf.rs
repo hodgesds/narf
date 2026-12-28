@@ -71,7 +71,7 @@ pub fn mount_with(
 }
 
 /// The directory at absolute `path`.
-pub async fn dir_at(root: &Arc<dyn DirOps>, path: &str) -> Result<Arc<dyn DirOps>, FsError> {
+pub async fn dir_at(root: &TcbArc<dyn DirOps>, path: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
     let mut dir = root.clone();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         dir = dir.lookup_dir_async(part).await?;
@@ -79,7 +79,7 @@ pub async fn dir_at(root: &Arc<dyn DirOps>, path: &str) -> Result<Arc<dyn DirOps
     Ok(dir)
 }
 
-pub async fn read_all(f: &Arc<dyn FileOps>) -> Result<Vec<u8>, FsError> {
+pub async fn read_all(f: &TcbArc<dyn FileOps>) -> Result<Vec<u8>, FsError> {
     let mut out = Vec::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -92,10 +92,10 @@ pub async fn read_all(f: &Arc<dyn FileOps>) -> Result<Vec<u8>, FsError> {
 }
 
 /// Everything NARF sees under the root, `lost+found` aside.
-pub fn walk(root: &Arc<dyn DirOps>) -> Result<Model, String> {
+pub fn walk(root: &TcbArc<dyn DirOps>) -> Result<Model, String> {
     block_on(async {
         let mut m = Model::default();
-        let mut stack: Vec<(String, Arc<dyn DirOps>)> = vec![("/".into(), root.clone())];
+        let mut stack: Vec<(String, TcbArc<dyn DirOps>)> = vec![("/".into(), root.clone())];
         while let Some((path, dir)) = stack.pop() {
             let entries = dir
                 .enumerate_async(0, usize::MAX)

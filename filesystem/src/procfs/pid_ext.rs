@@ -20,6 +20,7 @@
 
 extern crate alloc;
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -534,7 +535,7 @@ impl FileOps for PidExtFile {
         super::proc_attrs()
     }
 
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         let mut file = Self::of_task(self.pid, self.task, self.field, self.ino);
         match self.field {
             // `environ_open` and `auxv_open`: `__mem_open(.., PTRACE_MODE_READ)`.
@@ -547,7 +548,7 @@ impl FileOps for PidExtFile {
             }
             _ => return Ok(None),
         }
-        Ok(Some(Arc::new(file)))
+        Ok(Some(TcbArc::new(file)))
     }
 
     fn poll_readiness(&self) -> u32 {
@@ -1370,11 +1371,11 @@ impl DirOps for ProcFdDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         super::proc_attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let fd: u32 = name.parse().ok()?;
         // Validate the fd exists before returning a file node.
         hook_fd_path(self.task, fd)?;
-        Some(Arc::new(ProcFdFile {
+        Some(TcbArc::new(ProcFdFile {
             task: self.task,
             fd,
             ino: proc_pid_ino(self.ino, name),
@@ -1494,10 +1495,10 @@ impl DirOps for ProcFdInfoDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         super::proc_attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let fd: u32 = name.parse().ok()?;
         hook_fd_path(self.task, fd)?; // validate fd exists
-        Some(Arc::new(ProcFdInfoFile {
+        Some(TcbArc::new(ProcFdInfoFile {
             task: self.task,
             fd,
             ino: proc_pid_ino(self.ino, name),
@@ -1505,7 +1506,7 @@ impl DirOps for ProcFdInfoDir {
     }
     /// `proc_fdinfo_permission`: nothing here without read access to the task,
     /// whatever the mode says.
-    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         may_access(self.task)?;
         self.lookup(name).ok_or(FsError::NotFound)
     }
@@ -1765,8 +1766,8 @@ impl FileOps for ProcTaskTidStack {
     fn inode_key(&self) -> crate::InodeKey {
         super::process_inode_key(self.task, self.ino)
     }
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
-        Ok(Some(Arc::new(Self {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
+        Ok(Some(TcbArc::new(Self {
             opened_by_admin: Some(ops()?.sys_admin()),
             ..*self
         })))
@@ -1836,23 +1837,23 @@ impl DirOps for ProcTaskTidDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         super::proc_attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         self.try_lookup(name).ok()
     }
-    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         let Self { pid, tid, task, .. } = *self;
         let ino = proc_pid_ino(self.ino, name);
         Ok(match name {
-            "comm" => Arc::new(ProcTaskTidComm { pid, tid, ino }),
-            "stat" => Arc::new(ProcTaskTidStat { pid, tid, ino }),
-            "stack" => Arc::new(ProcTaskTidStack {
+            "comm" => TcbArc::new(ProcTaskTidComm { pid, tid, ino }),
+            "stat" => TcbArc::new(ProcTaskTidStat { pid, tid, ino }),
+            "stack" => TcbArc::new(ProcTaskTidStack {
                 pid,
                 tid,
                 task,
                 ino,
                 opened_by_admin: None,
             }),
-            "syscall" | "wchan" => Arc::new(ProcTaskTidSyscall {
+            "syscall" | "wchan" => TcbArc::new(ProcTaskTidSyscall {
                 pid,
                 tid,
                 task,
@@ -1860,18 +1861,18 @@ impl DirOps for ProcTaskTidDir {
                 wchan: name == "wchan",
             }),
             _ if DIRS.contains(&name) => {
-                Arc::new(ProcDirMarker::for_task(ino, pid).mode(dir_perms(name)))
+                TcbArc::new(ProcDirMarker::for_task(ino, pid).mode(dir_perms(name)))
             }
             _ => match PidExtFile::lookup(pid, task, name, ino, true) {
-                Some(file) => Arc::new(file),
+                Some(file) => TcbArc::new(file),
                 None => return super::shared_file(pid, task, Some(tid), name, ino),
             },
         })
     }
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         self.try_lookup_dir(name).ok()
     }
-    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         super::shared_dir(self.pid, self.task, name, proc_pid_ino(self.ino, name))
     }
     fn iter(&self) -> Box<dyn Iterator<Item = DirEntry> + '_> {
@@ -1958,10 +1959,10 @@ impl DirOps for ProcTaskDir {
             ..super::proc_attrs()
         }
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let tid: u64 = name.parse().ok()?;
         if self.tids().contains(&tid) {
-            Some(Arc::new(ProcDirMarker::for_task(
+            Some(TcbArc::new(ProcDirMarker::for_task(
                 self.tid_dir_ino(tid),
                 self.pid,
             )))
@@ -1969,10 +1970,10 @@ impl DirOps for ProcTaskDir {
             None
         }
     }
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let tid: u64 = name.parse().ok()?;
         if self.tids().contains(&tid) {
-            Some(Arc::new(ProcTaskTidDir {
+            Some(TcbArc::new(ProcTaskTidDir {
                 pid: self.pid,
                 tid,
                 task: super::pid_resolve(tid)?,

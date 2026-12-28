@@ -99,6 +99,7 @@
 
 extern crate alloc;
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -4075,7 +4076,7 @@ fn smoke_tpm_userspace_publication_conversation() -> TestResult {
 
         // Open both nodes the way `sys_open` does: the looked-up
         // node is the prototype; the fd is its per-open clone.
-        let open = |node: &Arc<dyn FileOps>| -> Result<Arc<dyn FileOps>, &'static str> {
+        let open = |node: &TcbArc<dyn FileOps>| -> Result<TcbArc<dyn FileOps>, &'static str> {
             match node.open_instance_checked(false) {
                 Ok(Some(instance)) => Ok(instance),
                 Ok(None) => Ok(node.clone()),
@@ -4084,7 +4085,7 @@ fn smoke_tpm_userspace_publication_conversation() -> TestResult {
         };
         let fd_a = open(&node)?;
         let fd_b = open(&node)?;
-        if Arc::ptr_eq(&fd_a, &fd_b) {
+        if TcbArc::ptr_eq(&fd_a, &fd_b) {
             return Err("two opens of /dev/tpm0 share one instance (per-fd state broken)");
         }
 

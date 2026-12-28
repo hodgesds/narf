@@ -16,6 +16,7 @@
 //! process opens the node again in time. A timer the firmware left running
 //! is kept alive by the kernel until userspace first opens it.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -470,15 +471,15 @@ impl FileOps for WatchdogInode {
     fn write<'a>(&'a self, _: u64, _: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async { Err(FsError::InvalidData) })
     }
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
-        Ok(Some(Arc::new(WatchdogFile {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
+        Ok(Some(TcbArc::new(WatchdogFile {
             open: self.node.open()?,
             rdev: self.rdev,
         })))
     }
 }
 
-pub(crate) fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+pub(crate) fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let (id, (major, minor)) = match name.strip_prefix("watchdog")? {
         "" => (0, MISC),
         n => {
@@ -489,7 +490,7 @@ pub(crate) fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
             (id, (MAJOR, id))
         }
     };
-    Some(Arc::new(WatchdogInode {
+    Some(TcbArc::new(WatchdogInode {
         node: node(id)?,
         rdev: linux_makedev(major, minor),
     }))

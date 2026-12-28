@@ -1175,7 +1175,7 @@ impl FileOps for DriCardFile {
         Some(self.index)
     }
 
-    fn drm_prime_export_file(&self, gem_handle: u32) -> Result<Arc<dyn FileOps>, FsError> {
+    fn drm_prime_export_file(&self, gem_handle: u32) -> Result<TcbArc<dyn FileOps>, FsError> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
@@ -1203,7 +1203,7 @@ impl FileOps for DriCardFile {
         prime_export_dumb(self.index, self.open_id, gem_handle).ok_or(FsError::NotFound)
     }
 
-    fn drm_prime_import_file(&self, dmabuf: &Arc<dyn FileOps>) -> Result<u32, FsError> {
+    fn drm_prime_import_file(&self, dmabuf: &TcbArc<dyn FileOps>) -> Result<u32, FsError> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
@@ -1379,7 +1379,7 @@ struct IntelPrimeDmaBufFile {
 pub(crate) fn intel_dma_buf_file(
     card: u32,
     object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
-) -> Arc<dyn FileOps> {
+) -> TcbArc<dyn FileOps> {
     let (card, object) = object.prime_origin().unwrap_or((card, object));
     // Shared header: the syscall layer installs this into the
     // caller's fd table after the instance scope closes.
@@ -1394,7 +1394,7 @@ pub(crate) fn intel_dma_buf_file(
 pub(crate) fn intel_prime_import(
     card: u32,
     gem: &crate::intel_gpu_gem::GemState,
-    dmabuf: &Arc<dyn FileOps>,
+    dmabuf: &TcbArc<dyn FileOps>,
 ) -> Result<u32, FsError> {
     let prime = dmabuf
         .as_any()
@@ -1876,7 +1876,7 @@ pub(crate) struct AmdgpuDmaBufFile {
 #[cfg(feature = "amdgpu")]
 pub(crate) fn amdgpu_prime_import(
     gem: &crate::amdgpu_gem::GemState,
-    dmabuf: &Arc<dyn FileOps>,
+    dmabuf: &TcbArc<dyn FileOps>,
 ) -> Result<u32, FsError> {
     use crate::amdgpu_gem::ForeignLease;
     let any = dmabuf.as_any().ok_or(FsError::InvalidData)?;
@@ -1914,7 +1914,7 @@ pub(crate) fn amdgpu_prime_import(
 #[cfg(feature = "amdgpu")]
 pub(crate) fn amdgpu_dma_buf_file(
     object: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
-) -> Result<Arc<dyn FileOps>, FsError> {
+) -> Result<TcbArc<dyn FileOps>, FsError> {
     // ...and a userptr (amdgpu_ttm_tt_get_usermm).
     if object.is_userptr()
         || object.flags & u64::from(crate::amdgpu_uapi::AMDGPU_GEM_CREATE_VM_ALWAYS_VALID) != 0
@@ -2069,7 +2069,7 @@ impl FileOps for AmdgpuDmaBufFile {
 #[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
 pub(crate) fn test_virtgpu_dma_buf_file(
     resource: Arc<crate::drm_ioctl_bridge::VirtGpuResource>,
-) -> Arc<dyn FileOps> {
+) -> TcbArc<dyn FileOps> {
     Arc::new(VirtGpuPrimeDmaBufFile {
         resource,
         inode: dma_buf_inode(),
@@ -2085,7 +2085,7 @@ pub(crate) fn prime_export_dumb(
     card_index: u32,
     open_id: u64,
     gem_handle: u32,
-) -> Option<Arc<dyn FileOps>> {
+) -> Option<TcbArc<dyn FileOps>> {
     let ms = crate::drm_registry::mode_state(card_index)?;
     let (phys, byte_len, dma_buf) = {
         let mut card = ms.lock();
@@ -2679,7 +2679,7 @@ impl FileOps for DriRenderFile {
         Some(self.virtgpu.execbuf_context(ring_idx))
     }
 
-    fn drm_prime_export_file(&self, gem_handle: u32) -> Result<Arc<dyn FileOps>, FsError> {
+    fn drm_prime_export_file(&self, gem_handle: u32) -> Result<TcbArc<dyn FileOps>, FsError> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
@@ -2704,7 +2704,7 @@ impl FileOps for DriRenderFile {
         ))
     }
 
-    fn drm_prime_import_file(&self, dmabuf: &Arc<dyn FileOps>) -> Result<u32, FsError> {
+    fn drm_prime_import_file(&self, dmabuf: &TcbArc<dyn FileOps>) -> Result<u32, FsError> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
@@ -2779,7 +2779,7 @@ struct DriNode {
 }
 
 impl DriNode {
-    fn find(index: u32, render: bool) -> Option<Arc<dyn FileOps>> {
+    fn find(index: u32, render: bool) -> Option<TcbArc<dyn FileOps>> {
         let metadata = crate::drm_registry::node_metadata(index, render)?;
         Some(Arc::new(Self {
             index,
@@ -2789,11 +2789,11 @@ impl DriNode {
     }
 
     /// A new `drm_file` of the node; `None` while the driver refuses clients.
-    fn new_file(&self) -> Option<Arc<dyn FileOps>> {
+    fn new_file(&self) -> Option<TcbArc<dyn FileOps>> {
         if self.render {
-            DriRenderFile::new(self.index).map(|file| Arc::new(file) as Arc<dyn FileOps>)
+            DriRenderFile::new(self.index).map(|file| Arc::new(file) as TcbArc<dyn FileOps>)
         } else {
-            DriCardFile::new(self.index).map(|file| Arc::new(file) as Arc<dyn FileOps>)
+            DriCardFile::new(self.index).map(|file| Arc::new(file) as TcbArc<dyn FileOps>)
         }
     }
 }
@@ -2804,7 +2804,7 @@ impl FileOps for DriNode {
     /// compute slices with the recovery after one, keeps the caller waiting
     /// (`WouldBlock`), as `drm_open_helper` waits for `filelist_mutex`; EBUSY
     /// where a failure left the card without clients.
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         if !crate::drm_registry::is_present(self.index) {
             return Err(FsError::NoDevice);
         }
@@ -2827,7 +2827,7 @@ impl FileOps for DriNode {
         &self,
         flags: u32,
         _context: &dyn narf_filesystem::IoctlContext,
-    ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    ) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         const O_EXCL: u32 = 0o200;
         if flags & O_EXCL != 0 && crate::drm_registry::is_present(self.index) {
             return Err(FsError::Busy);
@@ -2911,7 +2911,7 @@ impl FileOps for DriNode {
 /// device refuses it.
 #[cfg(any(test, feature = "kernel-test"))]
 #[doc(hidden)]
-pub fn open_node(node: Arc<dyn FileOps>) -> Option<Arc<dyn FileOps>> {
+pub fn open_node(node: TcbArc<dyn FileOps>) -> Option<TcbArc<dyn FileOps>> {
     node.open_instance_checked(true).ok().flatten()
 }
 
@@ -2928,7 +2928,7 @@ pub fn open_node(node: Arc<dyn FileOps>) -> Option<Arc<dyn FileOps>> {
 pub struct DriDir;
 
 impl DirOps for DriDir {
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         #[cfg(feature = "intel")]
         if let Some(file) = crate::intel_gpu_guc_log::stream::lookup(name) {
             return Some(file);

@@ -43,6 +43,7 @@
 //! matching the `dev` attr this module publishes under
 //! `/sys/class/rtc/rtc0/`.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -288,8 +289,8 @@ impl FileOps for DevRtc {
     /// `rtc_dev_open`: the exclusive per-open file (EBUSY while another
     /// open holds `/dev/rtc0`), which carries the event `read`, `poll` and
     /// the release that stops the update and periodic interrupts.
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
-        let file: Arc<dyn FileOps> = crate::rtc_class::open(Arc::new(DevRtc))?;
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
+        let file: TcbArc<dyn FileOps> = crate::rtc_class::open(TcbArc::new(DevRtc))?;
         Ok(Some(file))
     }
 

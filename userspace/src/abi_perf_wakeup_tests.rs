@@ -18,6 +18,7 @@
 //! taken by `poll`, the SIGIO reason an overflow leaves, side-band records
 //! by CPU, and the last unmap of a ring under `event->mmap_mutex`.
 
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use alloc::sync::Arc;
 use narf_filesystem::{FileOps, MmapBacking, POLL_HUP, POLL_IN, POLL_RDNORM};
@@ -76,7 +77,7 @@ fn open_fd(attr: &PerfEventAttr, cpu: i32, group_fd: i32, flags: u64) -> Result<
     }
 }
 
-fn ops_of(fd: u32) -> Result<Arc<dyn FileOps>, &'static str> {
+fn ops_of(fd: u32) -> Result<TcbArc<dyn FileOps>, &'static str> {
     crate::fd::with_table(FAKE_TASK, |t| t.get(fd).map(|entry| entry.ops.clone()))
         .flatten()
         .ok_or("perf fd was absent from the fd table")

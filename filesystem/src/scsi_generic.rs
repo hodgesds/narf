@@ -1093,9 +1093,9 @@ impl FileOps for OpenSg {
         &self,
         flags: u32,
         _context: &dyn IoctlContext,
-    ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    ) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         let open = self.node.open(flags)?;
-        Ok(Some(Arc::new(open)))
+        Ok(Some(TcbArc::new(open)))
     }
 
     fn stat(&self) -> Stat {
@@ -1235,14 +1235,14 @@ pub(crate) fn errno_answer(answer: Answer) -> u64 {
 
 // ── devfs ──────────────────────────────────────────────────────────────
 
-fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let minor: u32 = name.strip_prefix("sg")?.parse().ok()?;
     let node = NODES.lock().iter().find(|n| n.minor == minor).cloned()?;
     // No `sg01`, and no device that is gone.
     if node.name() != name || node.device.is_gone() {
         return None;
     }
-    Some(Arc::new(OpenSg { node, file: None }))
+    Some(TcbArc::new(OpenSg { node, file: None }))
 }
 
 /// The devices there are, in the order they came: `sg0`, ...

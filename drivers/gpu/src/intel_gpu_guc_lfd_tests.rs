@@ -5,6 +5,7 @@
 //! Actual log descriptors, immutable firmware copies and literal LFD1.0 wire
 //! vectors from Linux b90c984d xe_guc_log.c + guc_{lic,lfd,log}_abi.h.
 
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 fn configure(memory: &Memory) {
@@ -34,7 +35,7 @@ fn lfd_node(backend: &Arc<Backend>, index: u32) -> Node {
     node.format = Format::Lfd;
     node
 }
-fn contents(file: &Arc<dyn FileOps>) -> Vec<u8> {
+fn contents(file: &TcbArc<dyn FileOps>) -> Vec<u8> {
     let mut bytes = alloc::vec![0xcd; lfd::MAX_BYTES];
     let count = ready(file.read(0, &mut bytes)).unwrap();
     assert!(count <= bytes.len());

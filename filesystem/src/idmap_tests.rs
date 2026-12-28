@@ -64,7 +64,7 @@ type Mounts = (TcbArc<dyn FsInstance>, TcbArc<dyn FsInstance>);
 fn fixture() -> Result<Mounts, &'static str> {
     let fs: TcbArc<dyn FsInstance> = Arc::new(MemFs::new("idmap-src"));
     let root = fs.root();
-    let make = |dir: &Arc<dyn DirOps>, name: &str, uid, gid| {
+    let make = |dir: &TcbArc<dyn DirOps>, name: &str, uid, gid| {
         now(dir.create_with_attrs(name, 0o640, uid, gid)).map_err(|_| "creating a file failed")
     };
     make(&root, "f", 5, 6)?;
@@ -75,7 +75,7 @@ fn fixture() -> Result<Mounts, &'static str> {
     Ok((fs, mapped))
 }
 
-fn file(fs: &TcbArc<dyn FsInstance>, name: &str) -> Result<Arc<dyn FileOps>, &'static str> {
+fn file(fs: &TcbArc<dyn FsInstance>, name: &str) -> Result<TcbArc<dyn FileOps>, &'static str> {
     now(fs.root().lookup_async(name)).map_err(|_| "a file is missing")
 }
 
@@ -179,7 +179,7 @@ fn acl(user: u32, group: u32) -> Vec<u8> {
 fn acls_and_capabilities_are_mapped() -> Outcome {
     let (fs, mapped) = fixture()?;
     let (stored, shown) = (file(&fs, "f")?, file(&mapped, "f")?);
-    let get = |file: &Arc<dyn FileOps>, name: &str| now(file.get_xattr(name)).unwrap_or_default();
+    let get = |file: &TcbArc<dyn FileOps>, name: &str| now(file.get_xattr(name)).unwrap_or_default();
 
     let name = XATTR_NAME_POSIX_ACL_ACCESS;
     if now(shown.set_xattr(name, &acl(100_050, 100_060), 0)).is_err() {

@@ -439,7 +439,7 @@ fn mount(dev: &Arc<CountingDevice>) -> Option<TcbArc<FatVolume<CountingDevice>>>
     drive(FatVolume::mount(dev.clone(), DomainId::DRIVER_0))?.ok()
 }
 
-fn lookup(volume: &TcbArc<FatVolume<CountingDevice>>, name: &str) -> Option<Arc<dyn FileOps>> {
+fn lookup(volume: &TcbArc<FatVolume<CountingDevice>>, name: &str) -> Option<TcbArc<dyn FileOps>> {
     drive(volume.root().lookup_async(name))?.ok()
 }
 

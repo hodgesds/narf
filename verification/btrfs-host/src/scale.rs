@@ -89,7 +89,7 @@ fn err<E: std::fmt::Debug>(what: &str) -> impl Fn(E) -> String + '_ {
     move |e| format!("{what}: {e:?}")
 }
 
-async fn write_all(file: &Arc<dyn FileOps>, mut off: u64, mut body: &[u8]) -> Result<(), String> {
+async fn write_all(file: &TcbArc<dyn FileOps>, mut off: u64, mut body: &[u8]) -> Result<(), String> {
     while !body.is_empty() {
         let n = file.write(off, body).await.map_err(err("write"))?;
         if n == 0 {
@@ -256,7 +256,7 @@ struct Recorded {
 /// The desktop-like workload, in `dir`. `tag` keeps the names of two passes
 /// apart; `rounds` scales it.
 fn desktop(
-    dir: &Arc<dyn DirOps>,
+    dir: &TcbArc<dyn DirOps>,
     tag: &str,
     rounds: usize,
     model: &mut Model,
@@ -333,7 +333,7 @@ fn desktop(
 }
 
 /// Read every file of `model` back from `dir`.
-fn verify(dir: &Arc<dyn DirOps>, model: &Model, what: &str) -> Result<(), String> {
+fn verify(dir: &TcbArc<dyn DirOps>, model: &Model, what: &str) -> Result<(), String> {
     block_on(async {
         for (name, want) in model {
             let file = dir
@@ -357,7 +357,7 @@ fn verify(dir: &Arc<dyn DirOps>, model: &Model, what: &str) -> Result<(), String
 
 /// Fill `shape.groups` DATA block groups under `top`, leaving the files to
 /// unlink in `drop`. Returns the number of 4 KiB extents laid down.
-fn build(top: &Arc<dyn DirOps>, shape: Shape) -> Result<(usize, Vec<String>), String> {
+fn build(top: &TcbArc<dyn DirOps>, shape: Shape) -> Result<(usize, Vec<String>), String> {
     let pairs = shape.holes_per_group.div_ceil(EXTENTS_PER_FILE);
     let written_pairs = shape.written_per_group.div_ceil(EXTENTS_PER_FILE);
     let burst_bytes = (pairs * EXTENTS_PER_FILE) as u64 * 2 * SECTOR;

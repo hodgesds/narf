@@ -5,6 +5,7 @@
 //! `epoll_poll` test group (mechanically split from the original flat `tests` module).
 
 #![allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 // A canonical-hole address on x86_64 and outside NARF's user range on every
@@ -5435,7 +5436,7 @@ fn smoke_epoll_et_event_during_scan_is_not_lost() -> TestResult {
         armed: AtomicBool::new(false),
         polls: AtomicU32::new(0),
     });
-    let install = |ops: Arc<dyn FileOps>| {
+    let install = |ops: TcbArc<dyn FileOps>| {
         crate::fd::install(
             task,
             crate::fd::FdEntry {

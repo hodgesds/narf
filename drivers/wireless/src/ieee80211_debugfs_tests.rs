@@ -6,6 +6,7 @@
 //! `net/mac80211/debugfs.c` and `debugfs_netdev.c`, with two fake radios:
 //! a mac80211 one with a station netdev and a FullMAC one.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -129,18 +130,18 @@ fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
     }
 }
 
-fn read(dir: &Arc<dyn DirOps>, name: &str) -> Result<String, FsError> {
-    let file: Arc<dyn FileOps> = dir.lookup(name).ok_or(FsError::NotFound)?;
+fn read(dir: &TcbArc<dyn DirOps>, name: &str) -> Result<String, FsError> {
+    let file: TcbArc<dyn FileOps> = dir.lookup(name).ok_or(FsError::NotFound)?;
     let mut buf = alloc::vec![0u8; 256];
     let n = poll_once(file.read(0, &mut buf)).ok_or(FsError::WouldBlock)??;
     Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
 }
 
-fn mode(dir: &Arc<dyn DirOps>, name: &str) -> u16 {
+fn mode(dir: &TcbArc<dyn DirOps>, name: &str) -> u16 {
     dir.lookup(name).map_or(0, |f| f.stat().mode.perms)
 }
 
-fn phy_dir(wiphy: u64) -> Option<Arc<dyn DirOps>> {
+fn phy_dir(wiphy: u64) -> Option<TcbArc<dyn DirOps>> {
     let index = narf_wireless::registry::wiphy_index(wiphy)?;
     narf_filesystem::debugfs::DebugFs::new()
         .root()

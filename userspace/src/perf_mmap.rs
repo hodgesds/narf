@@ -81,6 +81,7 @@
 //! split (`FileOps::mmap_vm_flags`): fork does not copy it, because what it
 //! pinned is charged to one address space, and a core dump leaves it out.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
@@ -466,7 +467,7 @@ impl Drop for VmaRef {
 
 /// The ring another event's records were sent to, and the event it belongs
 /// to: `event->rb` after `PERF_EVENT_IOC_SET_OUTPUT`.
-type Redirect = (Arc<dyn FileOps>, Arc<PerfRing>);
+type Redirect = (TcbArc<dyn FileOps>, Arc<PerfRing>);
 
 impl PerfEventFile {
     /// `event->cpu == -1 && event->attr.inherit`: a per-task event its
@@ -728,7 +729,7 @@ impl PerfEventFile {
     /// Linux `perf_event_set_output`: send this event's records to the ring
     /// of `output`, a perf event, or with `None` stop sending them elsewhere.
     /// Every refusal is `EINVAL`.
-    pub(super) fn set_output(&self, output_file: Option<Arc<dyn FileOps>>) -> Result<u64, FsError> {
+    pub(super) fn set_output(&self, output_file: Option<TcbArc<dyn FileOps>>) -> Result<u64, FsError> {
         let output = output_file.as_ref().and_then(as_perf_event);
         if let Some(output) = output {
             // "don't allow circular references"

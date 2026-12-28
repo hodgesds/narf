@@ -7,6 +7,7 @@
 //! the dentry cache, which has no say from a filesystem here
 //! ([`crate::DirOps::rcu_walkable`]).
 
+use narf_lib::tcb_arena::TcbArc;
 use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -27,9 +28,9 @@ type Name = (u64, ArenaString);
 
 struct Entry {
     /// Keeps the node of the directory known while it has names here.
-    parent: Arc<FuseInode>,
+    parent: TcbArc<FuseInode>,
     /// `None`: the server said that there is no such name.
-    node: Option<Arc<FuseInode>>,
+    node: Option<TcbArc<FuseInode>>,
     /// Until when that holds, as [`FuseConnection::valid_until`].
     valid: u64,
     /// [`FuseConnection::notify_epoch`] when the server said so.
@@ -129,14 +130,14 @@ impl FuseInode {
     /// keeps a node that does not until the server has said more: most likely it
     /// is still the one, and so are its pages.
     pub(super) fn known_entry(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         name: &str,
-    ) -> Option<(Option<Arc<FuseInode>>, bool)> {
+    ) -> Option<(Option<TcbArc<FuseInode>>, bool)> {
         let key = self.name(name);
         let epoch = self.conn.notify_epoch.load(Ordering::Acquire);
         let mut cache = self.conn.entries.lock();
         let entry = cache.entries.get(&key)?;
-        if Arc::ptr_eq(&entry.parent, self) {
+        if TcbArc::ptr_eq(&entry.parent, self) {
             let holds = entry.epoch >= epoch
                 && FuseConnection::holds(entry.valid)
                 && entry.node.as_ref().is_none_or(|node| !node.is_bad());
@@ -156,15 +157,15 @@ impl FuseInode {
     /// With `None` the caller has made the name itself, and what was asked for
     /// before is out of date.
     pub(super) fn remember(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         name: &str,
-        node: Option<&Arc<FuseInode>>,
+        node: Option<&TcbArc<FuseInode>>,
         valid: u64,
         changes: Option<u64>,
     ) {
         let key = self.name(name);
         let entry = Entry {
-            parent: Arc::clone(self),
+            parent: TcbArc::clone(self),
             node: node.cloned(),
             valid,
             epoch: self.conn.notify_epoch.load(Ordering::Acquire),
@@ -189,7 +190,7 @@ impl FuseInode {
 
     /// `fuse_invalidate_entry`: `name` in this directory is to be asked for
     /// again. Returns the node it had, `None` if the name was not known.
-    pub(super) fn forget_entry(&self, name: &str) -> Option<Option<Arc<FuseInode>>> {
+    pub(super) fn forget_entry(&self, name: &str) -> Option<Option<TcbArc<FuseInode>>> {
         let key = self.name(name);
         let gone = {
             let mut cache = self.conn.entries.lock();
@@ -211,14 +212,14 @@ impl FuseInode {
 
     /// `d_move` after a rename: `name` here is `new_name` in `target` now, for
     /// as long as it held before.
-    pub(super) fn move_entry(&self, name: &str, target: &Arc<FuseInode>, new_name: &str) {
+    pub(super) fn move_entry(&self, name: &str, target: &TcbArc<FuseInode>, new_name: &str) {
         let (key, new_key) = (self.name(name), target.name(new_name));
         let mut cache = self.conn.entries.lock();
         cache.changes += 1;
         let moved = cache.remove(&key);
         let gone = match moved {
             Some(mut entry) => {
-                let old = core::mem::replace(&mut entry.parent, Arc::clone(target));
+                let old = core::mem::replace(&mut entry.parent, TcbArc::clone(target));
                 let gone = cache.insert(new_key, entry);
                 drop(cache);
                 drop(old);

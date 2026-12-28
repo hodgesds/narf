@@ -7080,8 +7080,8 @@ impl SysFs {
 }
 
 impl FsInstance for SysFs {
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(SysRoot {
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::new(SysRoot {
             net_ns: self.net_ns,
         })
     }
@@ -7108,12 +7108,12 @@ impl DirOps for SysRoot {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         sysfs_attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let kobj = get_root();
         // Text attrs: use find_attr_key so any dynamically-registered attr
         // is visible without a separate static allowlist.
         if let Some(attr_s) = kobj.find_attr_key(name) {
-            return Some(Arc::new(SysAttrFile::new(
+            return Some(TcbArc::new(SysAttrFile::new(
                 kobj.clone(),
                 attr_s,
                 self.net_ns,
@@ -7122,15 +7122,15 @@ impl DirOps for SysRoot {
         // Sub-kobjects look like directories
         if let Some(kobj) = kobj.get_child(name) {
             let net_ns = self.net_ns;
-            return Some(Arc::new(SysDirMarker { kobj, net_ns }));
+            return Some(TcbArc::new(SysDirMarker { kobj, net_ns }));
         }
         None
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let kobj = get_root().get_child(name)?;
         let net_ns = self.net_ns;
-        Some(Arc::new(SysNetDir { kobj, net_ns }))
+        Some(TcbArc::new(SysNetDir { kobj, net_ns }))
     }
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -7185,8 +7185,8 @@ struct SysNetDir {
 
 /// The directory of `kobj` as the sysfs of network namespace `net_ns` has it.
 #[doc(hidden)]
-pub(crate) fn __net_dir_for_test(kobj: &TcbArc<Kobject>, net_ns: u64) -> Arc<dyn DirOps> {
-    Arc::new(SysNetDir {
+pub(crate) fn __net_dir_for_test(kobj: &TcbArc<Kobject>, net_ns: u64) -> TcbArc<dyn DirOps> {
+    TcbArc::new(SysNetDir {
         kobj: kobj.clone(),
         net_ns,
     })
@@ -7199,11 +7199,11 @@ impl DirOps for SysNetDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         sysfs_attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         // Text attrs: use find_attr_key so any dynamically-registered attr
         // (backlight, leds, hwmon, etc.) is visible without a static list.
         if let Some(attr_s) = self.kobj.find_attr_key(name) {
-            return Some(Arc::new(SysAttrFile::new(
+            return Some(TcbArc::new(SysAttrFile::new(
                 self.kobj.clone(),
                 attr_s,
                 self.net_ns,
@@ -7216,14 +7216,14 @@ impl DirOps for SysNetDir {
         // card's PCI `config` blob (libdrm reads it to identify the device)
         // and `/sys/kernel/notes`.
         if let Some(bin) = self.kobj.find_bin_attr_key(name) {
-            return Some(Arc::new(SysBinAttrFile {
+            return Some(TcbArc::new(SysBinAttrFile {
                 kobj: self.kobj.clone(),
                 attr_name: bin,
             }));
         }
         // Symlinks (subsystem/device/driver, …) — readlink reads the target.
         if let Some(link) = self.kobj.symlink_in(name, self.net_ns) {
-            return Some(Arc::new(SysSymlinkFile {
+            return Some(TcbArc::new(SysSymlinkFile {
                 target: link.target.into(),
                 ino: link.ino,
             }));
@@ -7231,15 +7231,15 @@ impl DirOps for SysNetDir {
         // Child dirs look like files so resolve() can stat them
         let net_ns = self.net_ns;
         if let Some(kobj) = self.kobj.get_child_in(name, net_ns) {
-            return Some(Arc::new(SysDirMarker { kobj, net_ns }));
+            return Some(TcbArc::new(SysDirMarker { kobj, net_ns }));
         }
         None
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let net_ns = self.net_ns;
         let kobj = self.kobj.get_child_in(name, net_ns)?;
-        Some(Arc::new(Self { kobj, net_ns }))
+        Some(TcbArc::new(Self { kobj, net_ns }))
     }
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -7336,10 +7336,10 @@ impl DirOps for SysKobjDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         sysfs_attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         self.dir().lookup(name)
     }
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         self.dir().lookup_dir(name)
     }
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -7397,8 +7397,8 @@ impl FileOps for SysDirMarker {
             mtime_cycles: 0,
         }
     }
-    fn as_dir(&self) -> Option<Arc<dyn DirOps>> {
-        Some(Arc::new(SysNetDir {
+    fn as_dir(&self) -> Option<TcbArc<dyn DirOps>> {
+        Some(TcbArc::new(SysNetDir {
             kobj: self.kobj.clone(),
             net_ns: self.net_ns,
         }))
@@ -7591,10 +7591,10 @@ impl fmt::Debug for SysAttrFile {
 }
 
 impl FileOps for SysAttrFile {
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
         // Path lookup may be cached; only dup/fork share an open's cursor.
         let file = Self::new(self.kobj.clone(), self.attr_name, self.net_ns);
-        Some(Arc::new(file))
+        Some(TcbArc::new(file))
     }
 
     fn poll_readiness(&self) -> u32 {

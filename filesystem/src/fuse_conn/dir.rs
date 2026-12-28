@@ -9,6 +9,7 @@
 //! Modified 2026-12-25: one read goes on until it has as many entries as the
 //! caller asked for, and a name is kept by the connection in place of a dentry.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -89,7 +90,7 @@ struct CacheRead {
 /// An open directory as the server knows it. Going, it is released
 /// (`fuse_dir_release`).
 pub(super) struct FuseDirHandle {
-    inode: Arc<FuseInode>,
+    inode: TcbArc<FuseInode>,
     /// `None`: the server has no open directories (`fc->no_opendir`), and reads
     /// pass 0.
     fh: Option<u64>,
@@ -316,7 +317,7 @@ impl FuseDir {
             sent &= !O_TRUNC;
         }
         let mut handle = FuseDirHandle {
-            inode: Arc::clone(inode),
+            inode: TcbArc::clone(inode),
             fh: None,
             open_flags: FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR,
             flags: sent,

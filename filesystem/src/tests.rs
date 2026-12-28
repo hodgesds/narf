@@ -325,24 +325,24 @@ fn smoke_filesystem_resolve_absolute_picks_longest_prefix() -> TestResult {
         }
     }
     impl DirOps for DummyDir {
-        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
-            Some(Arc::new(DummyFile))
+        fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
+            Some(TcbArc::new(DummyFile))
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
             Box::new(core::iter::empty())
         }
     }
     impl FsInstance for OuterFs {
-        fn root(&self) -> Arc<dyn DirOps> {
-            Arc::new(DummyDir)
+        fn root(&self) -> TcbArc<dyn DirOps> {
+            TcbArc::new(DummyDir)
         }
         fn name(&self) -> &str {
             "outer"
         }
     }
     impl FsInstance for InnerFs {
-        fn root(&self) -> Arc<dyn DirOps> {
-            Arc::new(DummyDir)
+        fn root(&self) -> TcbArc<dyn DirOps> {
+            TcbArc::new(DummyDir)
         }
         fn name(&self) -> &str {
             "inner"
@@ -1137,7 +1137,7 @@ fn smoke_filesystem_memfs_dir_inodes_distinct() -> TestResult {
     };
 
     // Grab the mount root, then mkdir a nested chain /a -> /a/b.
-    let root: Option<Arc<dyn DirOps>> = registry()
+    let root: Option<TcbArc<dyn DirOps>> = registry()
         .resolve_absolute("/test_dirino", |fs, _rel| Some(fs.root()))
         .flatten();
     let result = (|| {
@@ -1679,14 +1679,14 @@ fn smoke_fs_resolve_rejects_empty_path() -> TestResult {
     use alloc::sync::Arc;
     struct EmptyDir;
     impl DirOps for EmptyDir {
-        fn lookup(&self, _: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
             Box::new(core::iter::empty())
         }
     }
-    match resolve(Arc::new(EmptyDir), "") {
+    match resolve(TcbArc::new(EmptyDir), "") {
         Err(FsError::InvalidPath) => TestResult::Pass,
         _ => TestResult::Fail("empty path didn't surface InvalidPath"),
     }
@@ -1700,14 +1700,14 @@ fn smoke_fs_resolve_rejects_absolute_path() -> TestResult {
     use alloc::sync::Arc;
     struct EmptyDir;
     impl DirOps for EmptyDir {
-        fn lookup(&self, _: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
             Box::new(core::iter::empty())
         }
     }
-    match resolve(Arc::new(EmptyDir), "/foo") {
+    match resolve(TcbArc::new(EmptyDir), "/foo") {
         Err(FsError::InvalidPath) => TestResult::Pass,
         _ => TestResult::Fail("absolute path didn't surface InvalidPath"),
     }
@@ -1722,14 +1722,14 @@ fn smoke_fs_resolve_rejects_dot_dot() -> TestResult {
     use alloc::sync::Arc;
     struct EmptyDir;
     impl DirOps for EmptyDir {
-        fn lookup(&self, _: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
             Box::new(core::iter::empty())
         }
     }
-    match resolve(Arc::new(EmptyDir), "foo/../bar") {
+    match resolve(TcbArc::new(EmptyDir), "foo/../bar") {
         Err(FsError::InvalidPath) => TestResult::Pass,
         _ => TestResult::Fail(".. didn't surface InvalidPath"),
     }
@@ -1766,10 +1766,10 @@ fn smoke_fs_resolve_tolerates_redundant_separators_and_dot() -> TestResult {
     }
     struct StubDir;
     impl DirOps for StubDir {
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name == "foo" {
                 LOOKUPS.fetch_add(1, Ordering::Relaxed);
-                Some(Arc::new(StubFile))
+                Some(TcbArc::new(StubFile))
             } else {
                 None
             }
@@ -1778,13 +1778,13 @@ fn smoke_fs_resolve_tolerates_redundant_separators_and_dot() -> TestResult {
             Box::new(core::iter::empty())
         }
     }
-    if resolve(Arc::new(StubDir), "foo").is_err() {
+    if resolve(TcbArc::new(StubDir), "foo").is_err() {
         return TestResult::Fail("plain foo didn't resolve");
     }
-    if resolve(Arc::new(StubDir), "./foo").is_err() {
+    if resolve(TcbArc::new(StubDir), "./foo").is_err() {
         return TestResult::Fail("./foo didn't resolve");
     }
-    if resolve(Arc::new(StubDir), ".//foo").is_err() {
+    if resolve(TcbArc::new(StubDir), ".//foo").is_err() {
         return TestResult::Fail(".//foo didn't resolve");
     }
     if LOOKUPS.load(Ordering::Relaxed) != 3 {
@@ -3488,7 +3488,7 @@ fn smoke_filesystem_o_tmpfile_link_node() -> TestResult {
         Err(_) => return TestResult::Fail("memfs mount failed"),
     };
     let r = registry().resolve_absolute("/tmpfile_mat", |fs, _rel| {
-        poll_once(fs.root().link_node("published", Arc::clone(&node)))
+        poll_once(fs.root().link_node("published", TcbArc::clone(&node)))
     });
     if !matches!(r, Some(Some(Ok(())))) {
         let _ = registry().unmount(&mount_handle, "/tmpfile_mat");
@@ -3541,7 +3541,7 @@ fn smoke_filesystem_o_tmpfile_link_node() -> TestResult {
     // externally-minted node reports it unsupported and rejects link_node.
     struct RoDir;
     impl DirOps for RoDir {
-        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
         fn iter<'a>(&'a self) -> alloc::boxed::Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -3621,7 +3621,7 @@ fn build_symlink_fs() -> alloc::sync::Arc<crate::MemFs> {
     fs
 }
 
-fn ftype_of(f: &alloc::sync::Arc<dyn crate::FileOps>) -> crate::FileType {
+fn ftype_of(f: &TcbArc<dyn crate::FileOps>) -> crate::FileType {
     poll_once_resolve(f.stat_async())
         .and_then(|r| r.ok())
         .map(|s| s.mode.file_type)
@@ -6722,12 +6722,12 @@ fn smoke_fs_fuse_short_read_preserves_request() -> TestResult {
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
     OUTCOME.store(0, Ordering::Relaxed);
 
-    let dev: Arc<dyn FileOps> = DevFuse::open_new();
+    let dev: TcbArc<dyn FileOps> = DevFuse::open_new();
     let conn = DevFuse::connection_of(&dev).unwrap();
     let fs = TcbArc::new(FuseFs::new("fuse-short", Arc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
 
-    let daemon_dev = Arc::clone(&dev);
+    let daemon_dev = TcbArc::clone(&dev);
     let daemon_conn = Arc::clone(&conn);
     narf_scheduler::spawn(async move {
         while !daemon_conn.has_request() {
@@ -7206,7 +7206,7 @@ fn smoke_fs_fuse_dev_node() -> TestResult {
     // The devfs root must expose "fuse".
     let devfs = crate::devfs::DevFs::new();
     let root = devfs.root();
-    let node: Arc<dyn FileOps> = match root.lookup("fuse") {
+    let node: TcbArc<dyn FileOps> = match root.lookup("fuse") {
         Some(n) => n,
         None => return TestResult::Fail("/dev/fuse not found in devfs"),
     };
@@ -7240,8 +7240,8 @@ fn smoke_fs_fuse_dev_clone_endpoint() -> TestResult {
     use crate::FileOps;
     use alloc::sync::Arc;
 
-    let source: Arc<dyn FileOps> = DevFuse::open_new();
-    let target: Arc<dyn FileOps> = DevFuse::open_new();
+    let source: TcbArc<dyn FileOps> = DevFuse::open_new();
+    let target: TcbArc<dyn FileOps> = DevFuse::open_new();
     let source_conn = DevFuse::connection_of(&source).unwrap();
     let target_conn = DevFuse::connection_of(&target).unwrap();
     let cloned = match DevFuse::clone_endpoint(&target, &source) {
@@ -7276,7 +7276,7 @@ kernel_test_in!("filesystem", smoke_fs_fuse_dev_clone_endpoint);
 
 /// `file` as the server's descriptor for it, open for writing or not.
 pub(crate) fn opened(
-    file: alloc::sync::Arc<dyn crate::FileOps>,
+    file: TcbArc<dyn crate::FileOps>,
     writable: bool,
 ) -> crate::OpenedFile {
     crate::OpenedFile {
@@ -7331,8 +7331,8 @@ fn smoke_fs_fuse_passthrough_backing_registry() -> TestResult {
             DONE.store(2, Ordering::Relaxed);
             return;
         }
-        let backing: Arc<dyn FileOps> = Arc::new(Backing);
-        let id = match client_conn.register_backing(opened(Arc::clone(&backing), true), true) {
+        let backing: TcbArc<dyn FileOps> = TcbArc::new(Backing);
+        let id = match client_conn.register_backing(opened(TcbArc::clone(&backing), true), true) {
             Ok(id) => id,
             Err(_) => {
                 DONE.store(3, Ordering::Relaxed);
@@ -7345,7 +7345,7 @@ fn smoke_fs_fuse_passthrough_backing_registry() -> TestResult {
             padding: id as u32,
         };
         match client_conn.backing_for_open(&open) {
-            Ok(Some(found)) if Arc::ptr_eq(&found.file, &backing) => {}
+            Ok(Some(found)) if TcbArc::ptr_eq(&found.file, &backing) => {}
             _ => {
                 DONE.store(4, Ordering::Relaxed);
                 return;
@@ -7389,7 +7389,7 @@ fn smoke_fs_fuse_passthrough_access_and_depth() -> TestResult {
 
     async fn check(conn: &FuseConnection, fs: &FuseFs) -> Result<(), u8> {
         let store = MemFs::with_seeds("fuse-backing", &[("f", b"back")]);
-        let backing: Arc<dyn FileOps> = store.root().lookup("f").ok_or(2)?;
+        let backing: TcbArc<dyn FileOps> = store.root().lookup("f").ok_or(2)?;
         // No connection may be a backing's before its depth is known.
         let early = FuseFs::new("fuse-early", Arc::new(FuseConnection::new()));
         if early.root().fs_stack_depth() != 2 {
@@ -7398,7 +7398,7 @@ fn smoke_fs_fuse_passthrough_access_and_depth() -> TestResult {
         fs.init().await.map_err(|_| 4)?;
         // The server of these tests opens `backed-<id>` onto backing `id`.
         for (id, writable) in [(1, false), (2, true)] {
-            if conn.register_backing(opened(Arc::clone(&backing), writable), true) != Ok(id) {
+            if conn.register_backing(opened(TcbArc::clone(&backing), writable), true) != Ok(id) {
                 return Err(5);
             }
         }
@@ -7940,7 +7940,7 @@ fn smoke_fs_fuse_default_permissions() -> TestResult {
     OUTCOME.store(0, Ordering::Relaxed);
     narf_scheduler::__reset_queues_for_test();
     spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
-    let dir = Arc::clone(&root);
+    let dir = TcbArc::clone(&root);
     narf_scheduler::spawn(async move {
         let allowed = dir.dir_access(2, true).await == Ok(());
         OUTCOME.store(if allowed { 1 } else { 2 }, Ordering::Relaxed);
@@ -7980,7 +7980,7 @@ fn smoke_fs_fuse_default_permissions() -> TestResult {
     OUTCOME.store(0, Ordering::Relaxed);
     narf_scheduler::__reset_queues_for_test();
     spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
-    let dir = Arc::clone(&root);
+    let dir = TcbArc::clone(&root);
     narf_scheduler::spawn(async move {
         let fetched = dir.refresh_mode().await == Ok(())
             && dir.mode_check() == ModeCheck::Cached
@@ -8091,7 +8091,7 @@ fn smoke_fs_fuse_walks_through_directories() -> TestResult {
             .lookup_dir_async("sub")
             .await
             .map(|dir| dir.dir_owners());
-        let start = crate::Dentry::root(Arc::clone(&root));
+        let start = crate::Dentry::root(TcbArc::clone(&root));
         let below = crate::resolve_async_dentry_ext(start, "sub/f", true).await;
         let outcome = match (as_file, owners, below.map(|file| file.ino())) {
             (true, Ok((1000, 100)), Ok(3)) => 1,
@@ -8225,7 +8225,7 @@ fn smoke_overlay_union_shadow() -> TestResult {
         &[("b", b"upper-b"), ("shared", b"UPPER-shared")],
     ));
 
-    let ov = OverlayFs::new("ov", upper.root(), vec![lower.root() as Arc<dyn DirOps>]);
+    let ov = OverlayFs::new("ov", upper.root(), vec![lower.root() as TcbArc<dyn DirOps>]);
     let root = ov.root();
 
     // lookup `a` → present only in lower.
@@ -8314,8 +8314,8 @@ fn smoke_overlay_linux_whiteout_hides_lower() -> TestResult {
         "ovw",
         upper.root(),
         vec![
-            middle.root() as Arc<dyn DirOps>,
-            bottom.root() as Arc<dyn DirOps>,
+            middle.root() as TcbArc<dyn DirOps>,
+            bottom.root() as TcbArc<dyn DirOps>,
         ],
     );
     let root = ov.root();
@@ -8394,7 +8394,7 @@ fn smoke_overlay_linux_opaque_xattr_hides_lower() -> TestResult {
         return TestResult::Fail("could not plant lower secret2");
     }
 
-    let ov = OverlayFs::new("ovo", upper.root(), vec![lower.root() as Arc<dyn DirOps>]);
+    let ov = OverlayFs::new("ovo", upper.root(), vec![lower.root() as TcbArc<dyn DirOps>]);
     let root = ov.root();
     for (dir_name, kept, secret) in [("dir", Some("kept"), "secret"), ("dir2", None, "secret2")] {
         let Some(Some(dir)) = poll_once_overlay(root.lookup_dir_async(dir_name)).map(|r| r.ok())
@@ -8433,7 +8433,7 @@ fn smoke_overlay_create_lands_in_upper() -> TestResult {
     let lower_root = lower.root();
     let upper_root = upper.root();
 
-    let ov = OverlayFs::new("ov2", upper.root(), vec![lower.root() as Arc<dyn DirOps>]);
+    let ov = OverlayFs::new("ov2", upper.root(), vec![lower.root() as TcbArc<dyn DirOps>]);
     let root = ov.root();
 
     // Create `fresh` via the overlay.
@@ -8472,15 +8472,15 @@ kernel_test_in!("filesystem", smoke_overlay_create_lands_in_upper);
 /// `enumerate_async`; the previous impl wrapped the sync probes, so an ext4
 /// lower's files were invisible through the overlay (an ext4 home's ~/.config
 /// vanished, black-screening the Plasma user session).
-struct AsyncOnlyDir(alloc::sync::Arc<dyn crate::DirOps>);
+struct AsyncOnlyDir(TcbArc<dyn crate::DirOps>);
 impl crate::DirOps for AsyncOnlyDir {
     fn ino(&self) -> u64 {
         self.0.ino()
     }
-    fn lookup(&self, _name: &str) -> Option<alloc::sync::Arc<dyn crate::FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn crate::FileOps>> {
         None
     }
-    fn lookup_dir(&self, _name: &str) -> Option<alloc::sync::Arc<dyn crate::DirOps>> {
+    fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn crate::DirOps>> {
         None
     }
     fn iter<'a>(&'a self) -> alloc::boxed::Box<dyn Iterator<Item = crate::DirEntry> + 'a> {
@@ -8496,16 +8496,16 @@ impl crate::DirOps for AsyncOnlyDir {
     fn lookup_async<'a>(
         &'a self,
         name: &'a str,
-    ) -> crate::FsFuture<'a, alloc::sync::Arc<dyn crate::FileOps>> {
+    ) -> crate::FsFuture<'a, TcbArc<dyn crate::FileOps>> {
         self.0.lookup_async(name)
     }
     fn lookup_dir_async<'a>(
         &'a self,
         name: &'a str,
-    ) -> crate::FsFuture<'a, alloc::sync::Arc<dyn crate::DirOps>> {
+    ) -> crate::FsFuture<'a, TcbArc<dyn crate::DirOps>> {
         alloc::boxed::Box::pin(async move {
             let d = self.0.lookup_dir_async(name).await?;
-            Ok(alloc::sync::Arc::new(AsyncOnlyDir(d)) as alloc::sync::Arc<dyn crate::DirOps>)
+            Ok(TcbArc::new(AsyncOnlyDir(d)) as TcbArc<dyn crate::DirOps>)
         })
     }
     fn enumerate_async<'a>(
@@ -8536,7 +8536,7 @@ fn smoke_overlay_async_only_lower_visible() -> TestResult {
         "ao-lower",
         &[("kdeglobals", b"REAL-CFG")],
     ));
-    let lower = Arc::new(AsyncOnlyDir(backing.root())) as Arc<dyn DirOps>;
+    let lower = TcbArc::new(AsyncOnlyDir(backing.root())) as TcbArc<dyn DirOps>;
     let upper = TcbArc::new(MemFs::new("ao-upper"));
     let ov = OverlayFs::new("ao-ov", upper.root(), vec![lower]);
     let root = ov.root();
@@ -8583,7 +8583,7 @@ fn smoke_overlay_whiteout_unlink() -> TestResult {
     let lower_root = lower.root();
     let upper_root = upper.root();
 
-    let ov = OverlayFs::new("ov3", upper.root(), vec![lower.root() as Arc<dyn DirOps>]);
+    let ov = OverlayFs::new("ov3", upper.root(), vec![lower.root() as TcbArc<dyn DirOps>]);
     let root = ov.root();
 
     // Precondition: both visible in the union.
@@ -8643,7 +8643,7 @@ fn smoke_overlay_refused_link_keeps_whiteout() -> TestResult {
     let ov = OverlayFs::new(
         "ov-link",
         upper.root(),
-        vec![lower.root() as Arc<dyn DirOps>],
+        vec![lower.root() as TcbArc<dyn DirOps>],
     );
     let root = ov.root();
     if !matches!(poll_once_overlay(root.unlink("gone")), Some(Ok(()))) {
@@ -8688,7 +8688,7 @@ fn smoke_overlay_copy_up_on_write() -> TestResult {
     let lower_root = lower.root();
     let upper_root = upper.root();
 
-    let ov = OverlayFs::new("ov4", upper.root(), vec![lower.root() as Arc<dyn DirOps>]);
+    let ov = OverlayFs::new("ov4", upper.root(), vec![lower.root() as TcbArc<dyn DirOps>]);
     let root = ov.root();
 
     // Open the lower-only file through the overlay and overwrite byte 0.
@@ -8841,7 +8841,7 @@ fn smoke_overlay_lower_layer_whiteout() -> TestResult {
     let ov = OverlayFs::new(
         "ov-wh-lower",
         upper.root(),
-        vec![top.root() as Arc<dyn DirOps>, bottom.root()],
+        vec![top.root() as TcbArc<dyn DirOps>, bottom.root()],
     );
     let root = ov.root();
     if root.lookup("hidden").is_some() {
@@ -8889,7 +8889,7 @@ fn smoke_overlay_opaque_directory() -> TestResult {
     let ov = OverlayFs::new(
         "ov-opq",
         upper.root(),
-        vec![lower.root() as Arc<dyn DirOps>],
+        vec![lower.root() as TcbArc<dyn DirOps>],
     );
     let merged = match ov.root().lookup_dir("merged") {
         Some(dir) => dir,
@@ -8916,7 +8916,7 @@ fn smoke_overlay_opaque_directory() -> TestResult {
     ));
     let root_opaque = OverlayFs::new_read_only(
         "ov-opq-root",
-        vec![opaque_root.root() as Arc<dyn DirOps>, deep_root.root()],
+        vec![opaque_root.root() as TcbArc<dyn DirOps>, deep_root.root()],
     );
     if root_opaque.root().lookup("hidden").is_some()
         || root_opaque
@@ -8946,7 +8946,7 @@ fn smoke_overlay_cross_layer_type_masking() -> TestResult {
     let ov = OverlayFs::new(
         "ov-type",
         TcbArc::new(MemFs::new("ov-type-upper")).root(),
-        vec![high.root() as Arc<dyn DirOps>, low.root()],
+        vec![high.root() as TcbArc<dyn DirOps>, low.root()],
     );
     if ov.root().lookup_dir("node").is_none() || ov.root().lookup("node").is_some() {
         return TestResult::Fail("high directory did not mask low file");
@@ -8960,7 +8960,7 @@ fn smoke_overlay_cross_layer_type_masking() -> TestResult {
     let ov = OverlayFs::new(
         "ov-type-2",
         TcbArc::new(MemFs::new("ov-type-upper-2")).root(),
-        vec![high_file.root() as Arc<dyn DirOps>, low_dir.root()],
+        vec![high_file.root() as TcbArc<dyn DirOps>, low_dir.root()],
     );
     if ov.root().lookup("node").is_none() || ov.root().lookup_dir("node").is_some() {
         return TestResult::Fail("high file did not mask low directory");
@@ -8978,7 +8978,7 @@ fn smoke_overlay_unlink_upper_with_lower_origin() -> TestResult {
 
     let lower = TcbArc::new(MemFs::with_seeds("ov-rm-lower", &[("same", b"low")]));
     let upper = TcbArc::new(MemFs::with_seeds("ov-rm-upper", &[("same", b"up")]));
-    let ov = OverlayFs::new("ov-rm", upper.root(), vec![lower.root() as Arc<dyn DirOps>]);
+    let ov = OverlayFs::new("ov-rm", upper.root(), vec![lower.root() as TcbArc<dyn DirOps>]);
     let root = ov.root();
     if !matches!(poll_once_overlay(root.unlink("same")), Some(Ok(()))) {
         return TestResult::Fail("unlink of upper-over-lower failed");
@@ -9011,7 +9011,7 @@ fn smoke_overlay_rmdir_checks_merged_contents() -> TestResult {
     let ov = OverlayFs::new(
         "ov-rmdir",
         upper.root(),
-        vec![lower.root() as Arc<dyn DirOps>],
+        vec![lower.root() as TcbArc<dyn DirOps>],
     );
     if !matches!(
         poll_once_overlay(ov.root().rmdir("dir")),
@@ -9034,7 +9034,7 @@ fn smoke_overlay_read_only_layers() -> TestResult {
     if !matches!(poll_once_overlay(lower.root().mkdir("dir")), Some(Ok(_))) {
         return TestResult::Fail("could not seed read-only lower directory");
     }
-    let ov = OverlayFs::new_read_only("ov-ro", vec![lower.root() as Arc<dyn DirOps>]);
+    let ov = OverlayFs::new_read_only("ov-ro", vec![lower.root() as TcbArc<dyn DirOps>]);
     let root = ov.root();
     if root.lookup("base").is_none() {
         return TestResult::Fail("read-only overlay hid lower content");
@@ -9077,7 +9077,7 @@ fn smoke_overlay_rename_lower_file() -> TestResult {
     let ov = OverlayFs::new(
         "ov-ren",
         upper.root(),
-        vec![lower.root() as Arc<dyn DirOps>],
+        vec![lower.root() as TcbArc<dyn DirOps>],
     );
     let root = ov.root();
     if !matches!(poll_once_overlay(root.rename("old", "new")), Some(Ok(()))) {
@@ -9126,7 +9126,7 @@ fn smoke_overlay_cross_parent_rename() -> TestResult {
     let ov = OverlayFs::new(
         "ov-cross-ren",
         upper.root(),
-        vec![lower.root() as Arc<dyn DirOps>],
+        vec![lower.root() as TcbArc<dyn DirOps>],
     );
     let root = ov.root();
     let from = root.lookup_dir("from").expect("overlay source dir missing");
@@ -9181,7 +9181,7 @@ fn smoke_overlay_link_lower_file() -> TestResult {
     let ov = OverlayFs::new(
         "ov-link",
         upper.root(),
-        vec![lower.root() as Arc<dyn DirOps>],
+        vec![lower.root() as TcbArc<dyn DirOps>],
     );
     let root = ov.root();
     if !matches!(poll_once_overlay(root.link("old", "alias")), Some(Ok(()))) {
@@ -9243,7 +9243,7 @@ fn smoke_overlay_copy_up_metadata() -> TestResult {
     let ov = OverlayFs::new(
         "ov-meta",
         upper.root(),
-        vec![lower.root() as Arc<dyn DirOps>],
+        vec![lower.root() as TcbArc<dyn DirOps>],
     );
     if !matches!(
         poll_once_overlay(ov.root().link("file", "linked")),
@@ -9295,7 +9295,7 @@ fn smoke_overlay_set_times() -> TestResult {
     let ov = OverlayFs::new(
         "ov-times",
         upper.root(),
-        vec![lower.root() as Arc<dyn DirOps>],
+        vec![lower.root() as TcbArc<dyn DirOps>],
     );
     let (Some(Ok(dir)), true) = (
         poll_once_overlay(ov.root().lookup_dir_async("dir")),
@@ -9342,11 +9342,11 @@ kernel_test_in!("filesystem", smoke_overlay_set_times);
 // supervisor memory, so the SMAP bracket permits access here).
 
 /// Resolve a fresh `/dev/tty1` FileOps (a `DevConsole`) for ioctl tests.
-fn open_dev_tty1_for_test() -> Option<alloc::sync::Arc<dyn crate::FileOps>> {
+fn open_dev_tty1_for_test() -> Option<TcbArc<dyn crate::FileOps>> {
     open_dev_node_for_test("tty1")
 }
 
-fn open_dev_node_for_test(name: &str) -> Option<alloc::sync::Arc<dyn crate::FileOps>> {
+fn open_dev_node_for_test(name: &str) -> Option<TcbArc<dyn crate::FileOps>> {
     use crate::{bootstrap_mount_authority, registry, DevFs};
     let auth = bootstrap_mount_authority();
     // Idempotent: a prior smoke may already own this mountpoint.
@@ -9874,7 +9874,7 @@ kernel_test_in!(
 fn smoke_devfs_provider_live_lookup_and_both_listings() -> TestResult {
     use crate::{devfs, DevFs, FsInstance};
     use alloc::sync::Arc;
-    fn lookup(name: &str) -> Option<Arc<dyn crate::FileOps>> {
+    fn lookup(name: &str) -> Option<TcbArc<dyn crate::FileOps>> {
         if name == "provider-device" {
             DevFs::new().root().lookup("null")
         } else {
@@ -11136,7 +11136,7 @@ kernel_test_in!(
 /// A directory of a disk or network filesystem: it answers no synchronous
 /// lookup, and says so.
 struct DiskDir {
-    inner: alloc::sync::Arc<dyn crate::DirOps>,
+    inner: TcbArc<dyn crate::DirOps>,
     /// Whether the dcache holds its entries, as those of a disk filesystem; a
     /// network filesystem makes a new handle for each lookup.
     cached: bool,
@@ -11155,22 +11155,22 @@ impl crate::DirOps for DiskDir {
             (core::ptr::from_ref(self).addr(), 0, 0)
         }
     }
-    fn lookup(&self, _name: &str) -> Option<alloc::sync::Arc<dyn crate::FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn crate::FileOps>> {
         None
     }
-    fn lookup_dir(&self, _name: &str) -> Option<alloc::sync::Arc<dyn crate::DirOps>> {
+    fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn crate::DirOps>> {
         None
     }
     fn try_lookup(
         &self,
         _name: &str,
-    ) -> Result<alloc::sync::Arc<dyn crate::FileOps>, crate::FsError> {
+    ) -> Result<TcbArc<dyn crate::FileOps>, crate::FsError> {
         Err(crate::FsError::Unsupported)
     }
     fn try_lookup_dir(
         &self,
         _name: &str,
-    ) -> Result<alloc::sync::Arc<dyn crate::DirOps>, crate::FsError> {
+    ) -> Result<TcbArc<dyn crate::DirOps>, crate::FsError> {
         Err(crate::FsError::Unsupported)
     }
     fn iter<'a>(&'a self) -> alloc::boxed::Box<dyn Iterator<Item = crate::DirEntry> + 'a> {
@@ -11179,13 +11179,13 @@ impl crate::DirOps for DiskDir {
     fn lookup_async<'a>(
         &'a self,
         name: &'a str,
-    ) -> crate::FsFuture<'a, alloc::sync::Arc<dyn crate::FileOps>> {
+    ) -> crate::FsFuture<'a, TcbArc<dyn crate::FileOps>> {
         self.inner.lookup_async(name)
     }
     fn lookup_dir_async<'a>(
         &'a self,
         name: &'a str,
-    ) -> crate::FsFuture<'a, alloc::sync::Arc<dyn crate::DirOps>> {
+    ) -> crate::FsFuture<'a, TcbArc<dyn crate::DirOps>> {
         alloc::boxed::Box::pin(async move {
             let inner = match self.inner.lookup_dir_async(name).await {
                 // What several filesystems say of a name that is no directory.
@@ -11195,8 +11195,8 @@ impl crate::DirOps for DiskDir {
                 found => found?,
             };
             let cached = self.cached;
-            Ok(alloc::sync::Arc::new(DiskDir { inner, cached })
-                as alloc::sync::Arc<dyn crate::DirOps>)
+            Ok(TcbArc::new(DiskDir { inner, cached })
+                as TcbArc<dyn crate::DirOps>)
         })
     }
 }
@@ -11206,8 +11206,8 @@ struct DiskFs {
     cached: bool,
 }
 impl crate::FsInstance for DiskFs {
-    fn root(&self) -> alloc::sync::Arc<dyn crate::DirOps> {
-        alloc::sync::Arc::new(DiskDir {
+    fn root(&self) -> TcbArc<dyn crate::DirOps> {
+        TcbArc::new(DiskDir {
             inner: crate::FsInstance::root(&self.inner),
             cached: self.cached,
         })
@@ -11761,7 +11761,7 @@ fn smoke_ioctl_reserve_fd_create_vm_shape() -> TestResult {
         }
         fn install(
             mut self: Box<Self>,
-            _file: Arc<dyn FileOps>,
+            _file: TcbArc<dyn FileOps>,
             status_flags: u32,
         ) -> Result<i32, FsError> {
             crate::validate_install_status_flags(status_flags)?;
@@ -11831,7 +11831,7 @@ fn smoke_ioctl_reserve_fd_create_vm_shape() -> TestResult {
     let create_vm = |ctx: &Model| -> Result<i32, FsError> {
         let reservation = ctx.reserve_fd(true)?;
         ctx.table.lock().created += 1;
-        reservation.install(Arc::new(VmFile), INSTALL_O_RDWR)
+        reservation.install(TcbArc::new(VmFile), INSTALL_O_RDWR)
     };
     if create_vm(&ctx) != Ok(3) {
         return TestResult::Fail("CREATE_VM shape did not install at lowest free fd 3");
@@ -11853,13 +11853,13 @@ fn smoke_ioctl_reserve_fd_create_vm_shape() -> TestResult {
     // One-step form agrees, and invalid status flags are EINVAL
     // before any number is consumed: O_PATH and access mode 3.
     table.lock().limit = 6;
-    if ctx.install_file_flags(Arc::new(VmFile), true, 0o10000000) != Err(FsError::InvalidData)
-        || ctx.install_file_flags(Arc::new(VmFile), true, INSTALL_O_ACCMODE)
+    if ctx.install_file_flags(TcbArc::new(VmFile), true, 0o10000000) != Err(FsError::InvalidData)
+        || ctx.install_file_flags(TcbArc::new(VmFile), true, INSTALL_O_ACCMODE)
             != Err(FsError::InvalidData)
     {
         return TestResult::Fail("invalid install status flags were not EINVAL");
     }
-    if ctx.install_file_flags(Arc::new(VmFile), false, INSTALL_O_RDWR) != Ok(4) {
+    if ctx.install_file_flags(TcbArc::new(VmFile), false, INSTALL_O_RDWR) != Ok(4) {
         return TestResult::Fail("install_file_flags did not reuse lowest free fd 4");
     }
     // Rollback: a dropped reservation (put_unused_fd) releases its

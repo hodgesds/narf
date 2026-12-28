@@ -12,6 +12,7 @@
 
 extern crate alloc;
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -46,7 +47,7 @@ fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
     }
 }
 
-fn read_str(file: &Arc<dyn FileOps>) -> String {
+fn read_str(file: &TcbArc<dyn FileOps>) -> String {
     let mut buf = vec![0u8; 64];
     match poll_once(file.read(0, &mut buf)) {
         Some(Ok(n)) => String::from_utf8_lossy(&buf[..n]).into_owned(),
@@ -54,7 +55,7 @@ fn read_str(file: &Arc<dyn FileOps>) -> String {
     }
 }
 
-fn sched_knob(name: &str) -> Option<Arc<dyn FileOps>> {
+fn sched_knob(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let fs = DebugFs::new();
     fs.root().lookup_dir("sched")?.lookup(name)
 }
@@ -438,7 +439,7 @@ kernel_test_in!("filesystem/debugfs", smoke_debugfs_classes_matches_policy);
 
 // ── Entry tree (`debugfs::DebugDir` / `DebugFile`) ─────────────────────────
 
-fn read_at(file: &Arc<dyn FileOps>, offset: u64, len: usize) -> Option<Vec<u8>> {
+fn read_at(file: &TcbArc<dyn FileOps>, offset: u64, len: usize) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; len];
     match poll_once(file.read(offset, &mut buf)) {
         Some(Ok(n)) => {

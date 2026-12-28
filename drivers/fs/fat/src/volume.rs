@@ -1539,13 +1539,13 @@ impl<B: BlockDevice + 'static> FsInstance for FatVolume<B> {
         })
     }
 
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         let first_cluster = if self.version == super::FatVersion::Fat32 {
             self.fat32_ext.as_ref().unwrap().root_clus
         } else {
             0 // FAT12/16: root sits in the fixed root directory region.
         };
-        Arc::new(super::node::FatNode::new(
+        TcbArc::new(super::node::FatNode::new(
             self.self_weak
                 .upgrade()
                 .expect("FatVolume root called after drop"),

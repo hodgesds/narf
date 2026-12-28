@@ -10,6 +10,7 @@
 //! the `u32` files beside this directory, but nothing is truncated or clamped:
 //! a value outside the file's range is `EINVAL`, and changes nothing.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 
@@ -32,9 +33,9 @@ impl DirOps for BoostDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         super::debugfs_attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let index = BOOST_TUNABLES.iter().position(|t| t.name() == name)?;
-        Some(Arc::new(BoostFile {
+        Some(TcbArc::new(BoostFile {
             tunable: BOOST_TUNABLES[index],
             ino: INO + 1 + index as u64,
         }))

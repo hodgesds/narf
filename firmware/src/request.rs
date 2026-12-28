@@ -30,6 +30,7 @@
 //! inside an executor poll or an IRQ handler it skips the filesystem and
 //! behaves as `open()`.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -89,7 +90,7 @@ pub fn request(
 /// support: kernel tests point it at an in-memory root.
 #[doc(hidden)]
 pub fn __request_from(
-    root: Arc<dyn DirOps>,
+    root: TcbArc<dyn DirOps>,
     name: &str,
     auth: &Cap<FirmwareRegistry, Read>,
     policy: Policy,
@@ -117,7 +118,7 @@ fn may_sleep() -> bool {
 /// Rootfs already holds it. The error says why nothing loaded;
 /// `is_not_found()` when no candidate exists. Every other miss is logged.
 pub(crate) fn load(
-    root: Arc<dyn DirOps>,
+    root: TcbArc<dyn DirOps>,
     name: &str,
     policy: Policy,
 ) -> Result<(), Miss<FirmwareError>> {
@@ -176,7 +177,7 @@ pub(crate) fn load(
 
 /// The mounted root, read through the VFS.
 struct RootSource {
-    root: Arc<dyn DirOps>,
+    root: TcbArc<dyn DirOps>,
 }
 
 fn file_error(error: FsError) -> FileError {

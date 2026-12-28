@@ -5,6 +5,7 @@
 //! Actual syscall dispatch of per-invocation read status. Linux read(2),
 //! readv(2), pread64/preadv and dup/F_SETFL share an open file description;
 //! stream threshold policy must never be copied into a numeric fd or FileOps.
+use narf_lib::tcb_arena::TcbArc;
 use super::CurrentTtyFile;
 use crate::abi_test_support::*;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
@@ -61,7 +62,7 @@ impl FileOps for OptionsFile {
             mtime_cycles: 0,
         }
     }
-    fn as_dir(&self) -> Option<Arc<dyn DirOps>> {
+    fn as_dir(&self) -> Option<TcbArc<dyn DirOps>> {
         let change = self.change.lock().take();
         if let Some((fd, flags)) = change {
             assert_eq!(set_flags(fd, flags), Some(0));
@@ -75,7 +76,7 @@ impl FileOps for OptionsFile {
         true
     }
 }
-fn install(file: Arc<dyn FileOps>) -> u32 {
+fn install(file: TcbArc<dyn FileOps>) -> u32 {
     fd::install(
         FAKE_TASK,
         fd::FdEntry {
@@ -121,7 +122,7 @@ fn smoke_abi_read_options_scalar_vector_dup_and_current_tty_forwarding() -> Test
     with_setup(|| {
         for wrapped in [false, true] {
             let source = OptionsFile::new();
-            let file: Arc<dyn FileOps> = if wrapped {
+            let file: TcbArc<dyn FileOps> = if wrapped {
                 Arc::new(CurrentTtyFile {
                     inner: source.clone(),
                     inode: 0x9123,

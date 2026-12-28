@@ -1887,7 +1887,7 @@ kernel_test_in!("syscall_abi", smoke_abi_nstree_adjoined_walks_one_flavour);
 /// Install `held` as an fd in the harness task's table.
 #[cfg(feature = "container")]
 fn install_ns_fd(held: crate::namespaces::HeldNs) -> Result<u32, &'static str> {
-    let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> = crate::namespaces::NsFd::new(held);
+    let ops: TcbArc<dyn narf_filesystem::FileOps> = crate::namespaces::NsFd::new(held);
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {

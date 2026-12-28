@@ -45,11 +45,11 @@ fn lookup_9p_as() -> Option<Arc<AddressSpace>> {
 
 struct Fixture {
     aspace: Arc<AddressSpace>,
-    ops: Arc<dyn FileOps>,
+    ops: TcbArc<dyn FileOps>,
     fd: u64,
 }
 
-fn install_fd(ops: &Arc<dyn FileOps>) -> Result<u64, &'static str> {
+fn install_fd(ops: &TcbArc<dyn FileOps>) -> Result<u64, &'static str> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {
@@ -65,7 +65,7 @@ fn install_fd(ops: &Arc<dyn FileOps>) -> Result<u64, &'static str> {
 
 fn open_narf(
     volume: &TcbArc<narf_drivers_fs_9p::volume::NinepVolume>,
-) -> Result<Arc<dyn FileOps>, &'static str> {
+) -> Result<TcbArc<dyn FileOps>, &'static str> {
     crate::handlers::poll_io_to_completion(volume.root().lookup_async("narf.txt"))
         .and_then(|r| r.ok())
         .ok_or("lookup of narf.txt failed")

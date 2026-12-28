@@ -20,6 +20,7 @@
 //! calls `attach_to(current_task, ops)` after VFS resolves a path.
 //! `detach(task_id)` removes the whole table on task exit.
 
+use narf_lib::tcb_arena::TcbWeak;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
@@ -42,7 +43,7 @@ use read_index::{ReadIndex, SharedTable};
 /// Per-task fd table entry.
 #[derive(Clone)]
 pub struct FdEntry {
-    pub ops: Arc<dyn FileOps>,
+    pub ops: TcbArc<dyn FileOps>,
     /// Initial/debug mirror of the shared description position. Runtime users
     /// must call `FdTable::offset`; dup/fork aliases intentionally do not keep
     /// every slot mirror synchronized.
@@ -137,7 +138,7 @@ pub(crate) struct OpenFileDescription {
     /// callback, and to tell of the close of a pipe or a socket. Weak avoids a
     /// description -> file -> waker -> description cycle; the callback itself also
     /// retains only a Weak description.
-    fasync_ops: Weak<dyn FileOps>,
+    fasync_ops: TcbWeak<dyn FileOps>,
     /// What the file names — Linux `file::f_path`, kept as [`names`]
     /// describes. Set when the file is opened by path and read by everything
     /// that asks what a descriptor refers to: the `/proc/<pid>/fd` link, a
@@ -280,7 +281,7 @@ pub(crate) type Description = Arc<OpenFileDescription>;
 /// `O_PATH`. It has no name until it is bound to one. `run` is what
 /// [`deny_write_access`] said of it.
 pub(crate) fn open_without_descriptor(
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     run: Option<Arc<WriteCount>>,
     status_flags: u32,
 ) -> Description {
@@ -298,7 +299,7 @@ pub(crate) fn open_without_descriptor(
 /// this returns is dropped.
 #[inline(never)]
 pub(crate) fn get_write_access(
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     active: Option<&SuperActive>,
 ) -> Result<Option<Arc<WriteCount>>, i64> {
     let count = WriteCount::writer(ops, active).map_err(|_| crate::errno::ETXTBSY)?;
@@ -309,7 +310,7 @@ pub(crate) fn get_write_access(
 /// `ETXTBSY` while it is open for writing, as an active swap file is.
 #[inline(never)]
 pub(crate) fn deny_write_access(
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     active: Option<&SuperActive>,
 ) -> Result<Option<Arc<WriteCount>>, i64> {
     crate::handlers::swapfile_check(&**ops)?;
@@ -321,7 +322,7 @@ const APPEND_LOCK_SHARDS: usize = 64;
 static APPEND_LOCKS: [narf_lib::mutex::Mutex<()>; APPEND_LOCK_SHARDS] =
     [const { narf_lib::mutex::Mutex::new(()) }; APPEND_LOCK_SHARDS];
 
-fn append_lock_index(ops: &Arc<dyn FileOps>) -> usize {
+fn append_lock_index(ops: &TcbArc<dyn FileOps>) -> usize {
     // Stable inode numbers also cover filesystems that return a fresh FileOps
     // wrapper per lookup. Synthetic zero-inode objects fall back to Arc
     // identity. Collisions only serialize unrelated appenders; they cannot
@@ -369,7 +370,7 @@ fn file_caps_given(file: &dyn FileOps) -> Option<u64> {
 
 impl OpenFileDescription {
     /// What a lock on `ops`, the file that this description has open, is on.
-    pub(crate) fn lock_key(&self, ops: &Arc<dyn FileOps>) -> locks::FileKey {
+    pub(crate) fn lock_key(&self, ops: &TcbArc<dyn FileOps>) -> locks::FileKey {
         locks::FileKey::of(ops, self.mount_reference().as_ref())
     }
 
@@ -676,7 +677,7 @@ impl OpenFileDescription {
         }
     }
 
-    pub(crate) fn fasync_ops(&self) -> Option<Arc<dyn FileOps>> {
+    pub(crate) fn fasync_ops(&self) -> Option<TcbArc<dyn FileOps>> {
         self.fasync_ops.upgrade()
     }
 
@@ -786,7 +787,7 @@ pub struct FdTable {
 #[allow(missing_debug_implementations)] // `FileOps` has none.
 pub struct ClosedFile {
     description: Option<Description>,
-    pub ops: Arc<dyn FileOps>,
+    pub ops: TcbArc<dyn FileOps>,
     /// [`FdTable::owner_id`] of the table it was in.
     owner: u64,
     /// The table may hold POSIX record locks on the file.
@@ -1214,7 +1215,7 @@ impl FdTable {
     pub(crate) fn export_description(
         &self,
         fd: u32,
-    ) -> Option<(Arc<dyn FileOps>, Description, u32)> {
+    ) -> Option<(TcbArc<dyn FileOps>, Description, u32)> {
         let i = fd as usize;
         let entry = self.slots.get(i)?.as_ref()?;
         let description = self.descriptions.get(i)?.as_ref()?.clone();
@@ -1231,7 +1232,7 @@ impl FdTable {
     /// limit it set.
     pub(crate) fn open_transferred(
         &mut self,
-        ops: Arc<dyn FileOps>,
+        ops: TcbArc<dyn FileOps>,
         description: Option<Description>,
         status_flags: u32,
         flags: u32,
@@ -1269,7 +1270,7 @@ impl FdTable {
     pub(crate) fn open_transferred_at(
         &mut self,
         newfd: u32,
-        ops: Arc<dyn FileOps>,
+        ops: TcbArc<dyn FileOps>,
         description: Description,
         status_flags: u32,
         flags: u32,
@@ -1319,7 +1320,7 @@ impl FdTable {
     /// Whether a descriptor in this table refers to `ops`.
     pub(crate) fn contains_ops(
         &self,
-        ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+        ops: &TcbArc<dyn narf_filesystem::FileOps>,
     ) -> bool {
         self.slots.iter().any(|slot| {
             slot.as_ref()
@@ -1486,7 +1487,7 @@ type Tables = BTreeMap<u64, Arc<TableBinding>>;
 /// kernel console (stdin reads EOF until a real backing lands).
 fn fresh_table() -> FdTable {
     let mut t = FdTable::new();
-    let console: Arc<dyn FileOps> = Arc::new(ConsoleFile::new());
+    let console: TcbArc<dyn FileOps> = Arc::new(ConsoleFile::new());
     for fd in 0..3u32 {
         t.set(
             fd,
@@ -1653,7 +1654,7 @@ impl FdReservation {
     /// for writing ([`get_write_access`]).
     pub(crate) fn get_write_access(
         &mut self,
-        ops: &Arc<dyn FileOps>,
+        ops: &TcbArc<dyn FileOps>,
         active: Option<TcbArc<SuperActive>>,
     ) -> Result<(), i64> {
         self.writer = get_write_access(ops, active.as_deref())?;
@@ -2204,7 +2205,7 @@ impl FileOps for ConsoleFile {
     fn tty_write_lock(&self) -> Option<narf_filesystem::devfs_pty::PtyWriter<'_>> {
         console_port().write_lock()
     }
-    fn tty_redirect(&self) -> Option<Arc<dyn FileOps>> {
+    fn tty_redirect(&self) -> Option<TcbArc<dyn FileOps>> {
         narf_filesystem::console_tty::redirect()
     }
     /// Job control: TOSTOP from the shared console termios.
@@ -2767,7 +2768,7 @@ fn release_closed(task: u64, file: ClosedFile) {
 ///
 /// A file still open in this task's table or any other task's (a fork or
 /// SCM_RIGHTS sharer) stays bound, and so does one that a kernel service keeps.
-fn release_registration(task: u64, ops: &Arc<dyn FileOps>) {
+fn release_registration(task: u64, ops: &TcbArc<dyn FileOps>) {
     let Some(sock) = ops
         .as_any()
         .and_then(|ops| ops.downcast_ref::<crate::socket::SocketFile>())
@@ -2794,7 +2795,7 @@ fn release_registration(task: u64, ops: &Arc<dyn FileOps>) {
 
 /// The last kernel service that kept the socket `ops` let go of it: do what the
 /// close of its last descriptor would have done, if that is past already.
-pub(crate) fn release_unopened(ops: &Arc<dyn FileOps>) {
+pub(crate) fn release_unopened(ops: &TcbArc<dyn FileOps>) {
     /// No task has this id, so every table is looked at.
     const NOBODY: u64 = u64::MAX;
     release_registration(NOBODY, ops);
@@ -2816,7 +2817,7 @@ pub(crate) fn release_unopened(ops: &Arc<dyn FileOps>) {
 /// descriptor that actually owns a registration — not on every close.
 pub fn ops_held_by_other_task(
     closing_task: u64,
-    ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    ops: &TcbArc<dyn narf_filesystem::FileOps>,
 ) -> bool {
     let own = TABLES[table_shard(closing_task)]
         .tables

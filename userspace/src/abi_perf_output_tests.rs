@@ -15,6 +15,7 @@
 //! the byte `CIRC_SPACE` always leaves free, read-only (overwrite) rings and
 //! `write_backward` events.
 
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use alloc::sync::Arc;
 use narf_filesystem::{FileOps, FsError, MmapBacking};
@@ -50,7 +51,7 @@ fn open_event(flags: u64, cpu: i32) -> Result<u32, &'static str> {
     }
 }
 
-fn ops_of(fd: u32) -> Result<Arc<dyn FileOps>, &'static str> {
+fn ops_of(fd: u32) -> Result<TcbArc<dyn FileOps>, &'static str> {
     crate::fd::with_table(FAKE_TASK, |t| t.get(fd).map(|entry| entry.ops.clone()))
         .flatten()
         .ok_or("perf fd was absent from the fd table")

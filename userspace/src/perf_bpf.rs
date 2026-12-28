@@ -21,6 +21,7 @@
 //! list in place and frees the old one, with the program, after the last look
 //! ([`inflight`]). An event takes its own out before it goes away.
 
+use narf_lib::tcb_arena::TcbArc;
 use super::callchain::program::{program_context, Place};
 use super::*;
 use alloc::string::String;
@@ -162,7 +163,7 @@ impl PerfOps for Ops {
     /// `perf_event_fd_array_get_ptr`: "ee = ERR_PTR(-EOPNOTSUPP); perf_file =
     /// perf_event_get(fd); ... if (perf_event_read_local(event, &value, NULL,
     /// NULL) == -EOPNOTSUPP) goto err_out;".
-    fn admit(&self, file: &Arc<dyn FileOps>) -> Result<(), i64> {
+    fn admit(&self, file: &TcbArc<dyn FileOps>) -> Result<(), i64> {
         let event = as_perf_event(file).ok_or(EBADF)?;
         if event.attr.flags & PERF_ATTR_FLAG_INHERIT != 0 {
             return Err(EOPNOTSUPP);

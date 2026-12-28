@@ -411,7 +411,7 @@ fn smoke_devfs_block_disk_by_label_lookup() -> TestResult {
 
     // Walk manually: DevDir → "disk" → "by-label" → "NARF_ROOT_TEST".
     use crate::FsInstance;
-    let root: Arc<dyn crate::DirOps> = crate::DevFs::new().root();
+    let root: TcbArc<dyn crate::DirOps> = crate::DevFs::new().root();
 
     let disk_dir = root.lookup_dir("disk");
     __restore_for_test(snap);

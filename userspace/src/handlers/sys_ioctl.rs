@@ -121,7 +121,7 @@ impl narf_filesystem::ReservedFd for ReservedDeviceFd {
 
     fn install(
         self: Box<Self>,
-        file: Arc<dyn narf_filesystem::FileOps>,
+        file: TcbArc<dyn narf_filesystem::FileOps>,
         status_flags: u32,
     ) -> Result<i32, narf_filesystem::FsError> {
         narf_filesystem::validate_install_status_flags(status_flags)?;
@@ -365,7 +365,7 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
     fn file(
         &self,
         number: i32,
-    ) -> Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
+    ) -> Result<TcbArc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
         self.file_opened(number).map(|opened| opened.file)
     }
     fn file_opened(
@@ -379,7 +379,7 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
     }
     fn install_file(
         &self,
-        file: Arc<dyn narf_filesystem::FileOps>,
+        file: TcbArc<dyn narf_filesystem::FileOps>,
         cloexec: bool,
     ) -> Result<i32, narf_filesystem::FsError> {
         self.install_file_flags(file, cloexec, narf_filesystem::INSTALL_O_RDONLY)
@@ -402,7 +402,7 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
 
     fn install_file_flags(
         &self,
-        file: Arc<dyn narf_filesystem::FileOps>,
+        file: TcbArc<dyn narf_filesystem::FileOps>,
         cloexec: bool,
         status_flags: u32,
     ) -> Result<i32, narf_filesystem::FsError> {
@@ -2245,7 +2245,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 return;
             }
         };
-        let ops_dyn: Arc<dyn narf_filesystem::FileOps> = slave;
+        let ops_dyn: TcbArc<dyn narf_filesystem::FileOps> = slave;
         let peer = Arc::clone(&ops_dyn);
         // `FD_ADD(flags, dentry_open(slave, flags))`: O_CLOEXEC becomes the
         // new descriptor's FD_CLOEXEC, and the open file description keeps
@@ -2483,7 +2483,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 return;
             }
             if let Some(nsfd) = flavour.and_then(|f| namespace_fd_for_task(target_task, f)) {
-                let ops_dyn: Arc<dyn narf_filesystem::FileOps> = nsfd;
+                let ops_dyn: TcbArc<dyn narf_filesystem::FileOps> = nsfd;
                 // Linux mints these O_CLOEXEC (pidfs open_namespace).
                 let new_fd = fd::install(
                     task,

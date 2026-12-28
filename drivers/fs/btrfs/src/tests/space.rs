@@ -16,7 +16,7 @@ use crate::space_info::{self, SpaceReport};
 use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
-type Dir = Arc<dyn narf_filesystem::DirOps>;
+type Dir = TcbArc<dyn narf_filesystem::DirOps>;
 
 const KIB: usize = 1024;
 
@@ -514,7 +514,7 @@ kernel_test_in!("drivers/fs/btrfs/space", smoke_btrfs_space_sysfs_layout);
 /// when no free run holds an extent whole.
 fn write_as_is(
     vol: &Vol,
-    file: &Arc<dyn narf_filesystem::FileOps>,
+    file: &TcbArc<dyn narf_filesystem::FileOps>,
     at: u64,
     data: &[u8],
     split: bool,
@@ -526,7 +526,7 @@ fn write_as_is(
     })
 }
 
-fn create(vol: &Vol, name: &str) -> Result<Arc<dyn narf_filesystem::FileOps>, &'static str> {
+fn create(vol: &Vol, name: &str) -> Result<TcbArc<dyn narf_filesystem::FileOps>, &'static str> {
     poll_once(vol.root().create(name))
         .and_then(|r| r.ok())
         .ok_or("create failed")
@@ -556,7 +556,7 @@ fn fragment(vol: &Vol) -> Result<(), &'static str> {
 /// How many extents hold `file`, whose bytes must be `body`.
 fn extents_of(
     vol: &Vol,
-    file: &Arc<dyn narf_filesystem::FileOps>,
+    file: &TcbArc<dyn narf_filesystem::FileOps>,
     body: &[u8],
 ) -> Result<usize, &'static str> {
     sync(vol)?;

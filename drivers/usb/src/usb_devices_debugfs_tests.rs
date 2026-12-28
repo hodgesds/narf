@@ -5,6 +5,7 @@
 //! `usb/devices` against Linux 7.4-rc6 `drivers/usb/core/devices.c`, with
 //! fake device records (never registered) and synthetic root hubs.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -281,11 +282,11 @@ fn check_root_hubs() -> Result<(), &'static str> {
     {
         return Err("USB 3 root hub");
     }
-    let usb: Arc<dyn DirOps> = narf_filesystem::debugfs::DebugFs::new()
+    let usb: TcbArc<dyn DirOps> = narf_filesystem::debugfs::DebugFs::new()
         .root()
         .lookup_dir("usb")
         .ok_or("usb/ missing")?;
-    let file: Arc<dyn FileOps> = usb.lookup("devices").ok_or("usb/devices missing")?;
+    let file: TcbArc<dyn FileOps> = usb.lookup("devices").ok_or("usb/devices missing")?;
     if file.stat().mode.perms != 0o444 {
         return Err("usb/devices mode");
     }

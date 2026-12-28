@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 pub(crate) fn sys_rename(ctx: &mut dyn TrapContext) {
@@ -103,13 +104,13 @@ const RENAME_EXCHANGE: u32 = 2;
 /// `do_renameat2`'s check ORDER (documented above `rename_impl`) while
 /// sourcing kind/owner/flags and the backend call from one resolution.
 pub(super) struct RenameSide {
-    pub(super) parent: alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    pub(super) parent: TcbArc<dyn narf_filesystem::DirOps>,
     pub(super) leaf: alloc::string::String,
     /// File-shaped child (regular file, symlink, device node, or a
     /// synthetic FS's directory-typed marker), when the leaf has one.
-    node: Option<alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
+    node: Option<TcbArc<dyn narf_filesystem::FileOps>>,
     /// Directory-shaped child.
-    subdir: Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>>,
+    subdir: Option<TcbArc<dyn narf_filesystem::DirOps>>,
     /// Why the lookup of the leaf failed, when that does not say it is free.
     failed: Option<narf_filesystem::FsError>,
 }

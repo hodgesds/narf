@@ -857,7 +857,7 @@ impl SyncObjCore {
         &self,
         point: u64,
         available: bool,
-        file: Arc<dyn narf_filesystem::FileOps>,
+        file: TcbArc<dyn narf_filesystem::FileOps>,
     ) -> Result<(), narf_filesystem::FsError> {
         let event = super::syncobj_ioctl::EventFd {
             point,

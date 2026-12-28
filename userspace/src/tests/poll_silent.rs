@@ -7,6 +7,7 @@
 //! exception is a provider that declares `FileOps::poll_requires_rescan`
 //! (polled hardware without an interrupt), whose bounded rescan is kept for
 //! that file only.
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use crate::poll::{
     arm_readiness_cells, arm_then_scan, poll_wake_deadline, ArmedScan, PollFd, UNNOTIFIED_RESCAN_NS,
@@ -27,7 +28,7 @@ impl Fixture {
             _task: crate::task::Task::new_registered(TASK, TASK),
         }
     }
-    fn install(&self, ops: Arc<dyn narf_filesystem::FileOps>) -> PollFd {
+    fn install(&self, ops: TcbArc<dyn narf_filesystem::FileOps>) -> PollFd {
         let fd = crate::fd::install(
             TASK,
             crate::fd::FdEntry {

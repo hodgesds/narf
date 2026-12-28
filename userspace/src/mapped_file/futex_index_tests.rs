@@ -4,6 +4,7 @@
 
 //! Exercise the real publication/invalidation paths, including weak-reference
 //! retirement. These tests manipulate owner metadata, not page tables.
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -76,7 +77,7 @@ impl Drop for Spaces {
     }
 }
 
-fn file(inode: u64, observed: &Arc<Observed>) -> Arc<dyn FileOps> {
+fn file(inode: u64, observed: &Arc<Observed>) -> TcbArc<dyn FileOps> {
     Arc::new(File {
         inode,
         observed: Arc::clone(observed),

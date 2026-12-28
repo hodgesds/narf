@@ -32,6 +32,7 @@
 
 extern crate alloc;
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -265,11 +266,11 @@ pub fn rfcomm_minors() -> Vec<u32> {
 /// `FileOps` lookup helper: parse "rfcomm<N>" and return the port if
 /// registered.  Returns `None` if the name doesn't match or N isn't
 /// bound.
-pub fn lookup_rfcomm_file(name: &str) -> Option<Arc<dyn FileOps>> {
+pub fn lookup_rfcomm_file(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let n_str = name.strip_prefix("rfcomm")?;
     let minor: u32 = n_str.parse().ok()?;
     let port = lookup_rfcomm_port(minor)?;
-    Some(port as Arc<dyn FileOps>)
+    Some(port as TcbArc<dyn FileOps>)
 }
 
 /// Enumerate all rfcomm nodes as `(name, FileType::Special)` pairs.

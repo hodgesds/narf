@@ -44,6 +44,7 @@
 //! ioctls work as on a read-only Linux mount: setting a policy is
 //! `EROFS`, `FS_IOC_GET_ENCRYPTION_PWSALT` is `ENOTTY`.
 
+use narf_lib::tcb_arena::TcbWeak;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -68,7 +69,7 @@ use narf_lib::tcb_arena::TcbArc;
 pub struct UbifsNode {
     vol: TcbArc<UbifsVolume>,
     inode: Inode,
-    self_weak: Weak<UbifsNode>,
+    self_weak: TcbWeak<UbifsNode>,
     /// The fscrypt key, once the inode is unlocked (`i_crypt_info`).
     crypt: IrqSafeSpinLock<Option<Arc<InodeKey>>>,
 }
@@ -122,8 +123,8 @@ fn ts_ns((sec, nsec): (i64, u32)) -> narf_filesystem::WallNs {
 }
 
 impl UbifsNode {
-    pub(crate) fn new(vol: TcbArc<UbifsVolume>, inode: Inode) -> Arc<Self> {
-        Arc::new_cyclic(|weak| Self {
+    pub(crate) fn new(vol: TcbArc<UbifsVolume>, inode: Inode) -> TcbArc<Self> {
+        TcbArc::new_cyclic(|weak| Self {
             vol,
             inode,
             self_weak: weak.clone(),
@@ -297,7 +298,7 @@ impl UbifsNode {
     }
 
     /// `ubifs_lookup`, then `ubifs_iget` of what it found.
-    fn child(&self, name: &str) -> Result<Arc<Self>, FsError> {
+    fn child(&self, name: &str) -> Result<TcbArc<Self>, FsError> {
         if !self.is_dir() {
             return Err(FsError::InvalidPath);
         }
@@ -329,12 +330,12 @@ impl UbifsNode {
         }
     }
 
-    fn child_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn child_dir(&self, name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         let c = self.child(name)?;
         if !c.is_dir() {
             return Err(FsError::InvalidPath);
         }
-        Ok(c as Arc<dyn DirOps>)
+        Ok(c as TcbArc<dyn DirOps>)
     }
 
     fn attrs(&self) -> InodeAttrs {
@@ -465,7 +466,7 @@ impl FileOps for UbifsNode {
     }
 
     /// `fscrypt_file_open`: a locked regular file cannot be opened.
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         if self.inode.mode & S_IFMT == S_IFREG && self.is_encrypted() {
             if let Crypt::Locked = self.crypt_state()? {
                 return Err(FsError::NoKey);
@@ -578,27 +579,27 @@ impl DirOps for UbifsNode {
         self.attrs()
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         self.try_lookup(name).ok()
     }
 
-    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
-        Ok(self.child(name)? as Arc<dyn FileOps>)
+    fn try_lookup(&self, name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
+        Ok(self.child(name)? as TcbArc<dyn FileOps>)
     }
 
-    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         self.child_dir(name)
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         self.child_dir(name).ok()
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
-        Box::pin(async move { Ok(self.child(name)? as Arc<dyn FileOps>) })
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
+        Box::pin(async move { Ok(self.child(name)? as TcbArc<dyn FileOps>) })
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move { self.child_dir(name) })
     }
 

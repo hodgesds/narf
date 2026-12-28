@@ -18,6 +18,7 @@
 //!   driver-level counterpart is
 //!   `smoke_exfat_cache_generation_bumps_on_write`.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 
 use narf_block::ram::RamBlockDevice;
@@ -42,11 +43,11 @@ struct Fixture {
     aspace: Arc<AddressSpace>,
     fd1: u64,
     fd2: u64,
-    ops1: Arc<dyn FileOps>,
-    ops2: Arc<dyn FileOps>,
+    ops1: TcbArc<dyn FileOps>,
+    ops2: TcbArc<dyn FileOps>,
 }
 
-fn install_fd(ops: &Arc<dyn FileOps>) -> Result<u64, &'static str> {
+fn install_fd(ops: &TcbArc<dyn FileOps>) -> Result<u64, &'static str> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {

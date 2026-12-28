@@ -285,12 +285,12 @@ pub fn get_by_minor(index: u32) -> Option<Arc<AuxDev>> {
         .map(|p| p.dev.clone())
 }
 
-fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let index: u32 = name.strip_prefix("drm_dp_aux")?.parse().ok()?;
     if format!("drm_dp_aux{index}") != name {
         return None;
     }
-    let dev: Arc<dyn FileOps> = get_by_minor(index)?;
+    let dev: TcbArc<dyn FileOps> = get_by_minor(index)?;
     Some(dev)
 }
 
@@ -457,7 +457,7 @@ impl FileOps for AuxDev {
 
     /// `auxdev_open`, behind NARF's `CAP_SYS_RAWIO` gate (module docs):
     /// `ENODEV` once the channel is gone.
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         if !narf_filesystem::caller_capable(CAP_SYS_RAWIO) {
             return Err(FsError::OperationNotPermitted);
         }

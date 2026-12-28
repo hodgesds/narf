@@ -302,7 +302,7 @@ pub fn sys_mq_open(ctx: &mut dyn TrapContext) {
 /// Helper bundling the closure for `fd::with_table` open — keeps the
 /// borrow of `task` short and the call sites readable.
 fn task_open(
-    file: Arc<dyn FileOps>,
+    file: TcbArc<dyn FileOps>,
     flags: u32,
     status_flags: u32,
 ) -> impl FnOnce(&mut fd::FdTable) -> Option<u32> {
@@ -720,7 +720,7 @@ pub(crate) fn register_fd_tmpfile(
     fd: u32,
     dir: &str,
     mount_id: Option<u64>,
-    parent: &Arc<dyn narf_filesystem::DirOps>,
+    parent: &TcbArc<dyn narf_filesystem::DirOps>,
 ) {
     let opened = crate::fd::with_table(task, |t| {
         t.get(fd).map(|e| e.ops.clone()).zip(t.description(fd))

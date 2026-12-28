@@ -6,6 +6,7 @@
 //! 7.4-rc6 `kernel/sched/debug.c` (`sched_feat_show`, `sched_feat_write`,
 //! `sched_scaling_show`, the `debugfs_create_u32` knobs).
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -37,11 +38,11 @@ pub(in crate::debugfs) fn poll_once<F: core::future::Future>(mut fut: F) -> Opti
     }
 }
 
-fn knob(name: &str) -> Option<Arc<dyn FileOps>> {
+fn knob(name: &str) -> Option<TcbArc<dyn FileOps>> {
     DebugFs::new().root().lookup_dir("sched")?.lookup(name)
 }
 
-fn read(file: &Arc<dyn FileOps>) -> String {
+fn read(file: &TcbArc<dyn FileOps>) -> String {
     let mut buf = vec![0u8; 128];
     match poll_once(file.read(0, &mut buf)) {
         Some(Ok(n)) => String::from_utf8_lossy(&buf[..n]).into_owned(),
@@ -49,7 +50,7 @@ fn read(file: &Arc<dyn FileOps>) -> String {
     }
 }
 
-fn write(file: &Arc<dyn FileOps>, text: &str) -> Option<Result<usize, FsError>> {
+fn write(file: &TcbArc<dyn FileOps>, text: &str) -> Option<Result<usize, FsError>> {
     poll_once(file.write(0, text.as_bytes()))
 }
 
@@ -118,7 +119,7 @@ fn smoke_debugfs_sched_base_slice() -> TestResult {
     result
 }
 
-fn base_slice_checks(slice: &Arc<dyn FileOps>, scaling: &Arc<dyn FileOps>) -> TestResult {
+fn base_slice_checks(slice: &TcbArc<dyn FileOps>, scaling: &TcbArc<dyn FileOps>) -> TestResult {
     use narf_scheduler::tunables;
     if slice.stat().mode.perms != 0o644 || scaling.stat().mode.perms != 0o644 {
         return TestResult::Fail("modes");
@@ -214,7 +215,7 @@ fn smoke_debugfs_sched_migration_knobs() -> TestResult {
     result
 }
 
-fn migration_knob_checks(cost: &Arc<dyn FileOps>, nr: &Arc<dyn FileOps>) -> TestResult {
+fn migration_knob_checks(cost: &TcbArc<dyn FileOps>, nr: &TcbArc<dyn FileOps>) -> TestResult {
     use narf_scheduler::tunables;
     if cost.stat().mode.perms != 0o644 || nr.stat().mode.perms != 0o644 {
         return TestResult::Fail("modes");

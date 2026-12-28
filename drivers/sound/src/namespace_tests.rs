@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Exercise the registered filesystem nodes and backend leases together.
+use narf_lib::tcb_arena::TcbArc;
 use crate::tests_support::poll_once;
 use crate::{
     format::HwParams,
@@ -115,7 +116,7 @@ impl Drop for Fixture {
     }
 }
 
-fn sys(path: &str) -> Result<Arc<dyn FileOps>, &'static str> {
+fn sys(path: &str) -> Result<TcbArc<dyn FileOps>, &'static str> {
     poll_once(narf_filesystem::resolve_async(
         narf_filesystem::sysfs::SysFs::new().root(),
         path,
@@ -128,7 +129,7 @@ fn text(path: &str) -> Result<String, &'static str> {
     let n = poll_once(file.read(0, &mut buf)).map_err(|_| "sysfs read failed")?;
     String::from_utf8(buf[..n].into()).map_err(|_| "sysfs text is invalid")
 }
-fn dev(name: &str) -> Result<Arc<dyn FileOps>, &'static str> {
+fn dev(name: &str) -> Result<TcbArc<dyn FileOps>, &'static str> {
     narf_filesystem::devfs::DevFs::new()
         .root()
         .lookup_dir("snd")

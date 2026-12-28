@@ -12,6 +12,7 @@
 //! the success path that spawns a real child task is unreachable here and
 //! is exercised only with its error/stub return.
 
+use narf_lib::tcb_arena::TcbArc;
 use crate::abi_test_support::*;
 
 // A block request bypasses the VFS character counters. Exercise the
@@ -1640,7 +1641,7 @@ fn smoke_abi_proc_pidfd_send_signal_missing_target() -> TestResult {
     with_setup(|| {
         const MISSING_PID: u64 = 0xDEAD_1000;
         let state = crate::pidfd::mint_for(MISSING_PID, 0, false);
-        let file: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
+        let file: TcbArc<dyn narf_filesystem::FileOps> =
             alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(state));
         let pidfd = crate::fd::install(
             FAKE_TASK,
@@ -1751,7 +1752,7 @@ fn smoke_abi_proc_pidfd_getfd_eperm() -> TestResult {
 
             // Mint a pidfd pointing to TARGET_PID.
             let state = crate::pidfd::mint_for(TARGET_PID, TARGET_TASK, true);
-            let file: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
+            let file: TcbArc<dyn narf_filesystem::FileOps> =
                 alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(state));
             let pidfd = match fd::install(
                 CALLER_TASK,

@@ -27,7 +27,7 @@ const PAGE: u64 = 2 * 1024 * 1024;
 
 /// Enable `hugetlb` on the root, run `f` on a fresh root child, then remove
 /// the child and disable the controller again.
-fn with_hugetlb_child(child: &str, f: impl FnOnce(&Arc<dyn DirOps>) -> TestResult) -> TestResult {
+fn with_hugetlb_child(child: &str, f: impl FnOnce(&TcbArc<dyn DirOps>) -> TestResult) -> TestResult {
     register_controller(TcbArc::new(HugetlbController));
     let root = root_dir();
     if write_attr(&root, "cgroup.subtree_control", b"+hugetlb").is_err() {
@@ -211,7 +211,7 @@ fn smoke_cgroup_hugetlb_rsvd_and_parent_limit() -> TestResult {
             Some(Ok(c)) => c,
             _ => return TestResult::Fail("mkdir leaf failed"),
         };
-        let cleanup = |parent: &Arc<dyn DirOps>| {
+        let cleanup = |parent: &TcbArc<dyn DirOps>| {
             task_exited(pid);
             let _ = poll_once(parent.rmdir("leaf"));
             let _ = write_attr(parent, "cgroup.subtree_control", b"-hugetlb");

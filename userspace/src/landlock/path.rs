@@ -287,7 +287,7 @@ pub(super) fn nodes_of_deleted(
 /// The object that the resolved path `path` leads to, if that is `file`: what
 /// the filesystem has there, where opening a device, pipe or socket makes
 /// something else.
-pub(super) fn in_filesystem(path: &str, file: &dyn FileOps) -> Option<Arc<dyn FileOps>> {
+pub(super) fn in_filesystem(path: &str, file: &dyn FileOps) -> Option<TcbArc<dyn FileOps>> {
     let walked = walk(parent_of(path))?;
     let dir = walked.above.first()?.0.directory()?;
     let there = entry(&*dir, last_of(path))?;
@@ -296,7 +296,7 @@ pub(super) fn in_filesystem(path: &str, file: &dyn FileOps) -> Option<Arc<dyn Fi
     (there.ino() == file.ino() && !is_other_tty).then_some(there)
 }
 
-fn entry(dir: &dyn DirOps, name: &str) -> Option<Arc<dyn FileOps>> {
+fn entry(dir: &dyn DirOps, name: &str) -> Option<TcbArc<dyn FileOps>> {
     match dir.lookup(name) {
         Some(there) => Some(there),
         None => poll_io_to_completion(dir.lookup_async(name))?.ok(),

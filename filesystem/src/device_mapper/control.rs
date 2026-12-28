@@ -1120,8 +1120,8 @@ impl FileOps for Control {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         crate::devfs::char_device_inode(self.rdev())
     }
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
-        Some(Arc::new(ControlFile {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
+        Some(TcbArc::new(ControlFile {
             seen: AtomicU32::new(live::GLOBAL_EVENT_NR.load(Ordering::Acquire)),
         }))
     }

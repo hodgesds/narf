@@ -38,14 +38,14 @@ pub(crate) fn now<F: Future>(future: F) -> F::Output {
     }
 }
 
-pub(crate) fn layer(name: &'static str) -> Arc<dyn DirOps> {
+pub(crate) fn layer(name: &'static str) -> TcbArc<dyn DirOps> {
     let fs: TcbArc<dyn FsInstance> = Arc::new(MemFs::new(name));
     fs.root()
 }
 
 /// Create `paths` below `root`: a trailing `/` makes a directory, anything
 /// else a file holding its own path.
-pub(crate) fn seed(root: &Arc<dyn DirOps>, paths: &[&str]) {
+pub(crate) fn seed(root: &TcbArc<dyn DirOps>, paths: &[&str]) {
     for path in paths {
         let (parents, leaf) = match path.trim_end_matches('/').rsplit_once('/') {
             Some((parents, leaf)) => (parents, leaf),
@@ -61,7 +61,7 @@ pub(crate) fn seed(root: &Arc<dyn DirOps>, paths: &[&str]) {
     }
 }
 
-pub(crate) fn dir_at(root: &Arc<dyn DirOps>, path: &str) -> Result<Arc<dyn DirOps>, FsError> {
+pub(crate) fn dir_at(root: &TcbArc<dyn DirOps>, path: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
     let mut dir = Arc::clone(root);
     for name in path.split('/').filter(|name| !name.is_empty()) {
         dir = now(dir.lookup_dir_async(name))?;
@@ -70,13 +70,13 @@ pub(crate) fn dir_at(root: &Arc<dyn DirOps>, path: &str) -> Result<Arc<dyn DirOp
 }
 
 /// The names in the directory at `path`, joined with commas.
-pub(crate) fn listing(root: &Arc<dyn DirOps>, path: &str) -> Result<String, FsError> {
+pub(crate) fn listing(root: &TcbArc<dyn DirOps>, path: &str) -> Result<String, FsError> {
     let entries = now(dir_at(root, path)?.enumerate_async(0, usize::MAX))?;
     let names: Vec<String> = entries.into_iter().map(|(name, _)| name).collect();
     Ok(names.join(","))
 }
 
-pub(crate) fn contents(root: &Arc<dyn DirOps>, path: &str) -> Result<String, FsError> {
+pub(crate) fn contents(root: &TcbArc<dyn DirOps>, path: &str) -> Result<String, FsError> {
     let (parents, leaf) = path.rsplit_once('/').unwrap_or(("", path));
     let file = now(dir_at(root, parents)?.lookup_async(leaf))?;
     let mut bytes = [0u8; 64];
@@ -84,7 +84,7 @@ pub(crate) fn contents(root: &Arc<dyn DirOps>, path: &str) -> Result<String, FsE
     String::from_utf8(bytes[..read].to_vec()).map_err(|_| FsError::InvalidData)
 }
 
-fn redirect_on(dir: &Arc<dyn DirOps>, path: &str) -> Option<String> {
+fn redirect_on(dir: &TcbArc<dyn DirOps>, path: &str) -> Option<String> {
     let value = now(dir_at(dir, path).ok()?.get_xattr(REDIRECT)).ok()?;
     String::from_utf8(value).ok()
 }
@@ -97,7 +97,7 @@ fn options(text: &str) -> OverlayOpts {
     request.resolve(true, true).expect("overlay options")
 }
 
-fn overlay(upper: &Arc<dyn DirOps>, lowers: &[Arc<dyn DirOps>], text: &str) -> Arc<dyn DirOps> {
+fn overlay(upper: &TcbArc<dyn DirOps>, lowers: &[TcbArc<dyn DirOps>], text: &str) -> TcbArc<dyn DirOps> {
     OverlayFs::new("ov-rename", Arc::clone(upper), lowers.to_vec())
         .with_options(options(text))
         .root()
@@ -529,7 +529,7 @@ kernel_test_in!(
 
 /// An upper file with metadata alone, as Linux makes with `metacopy=on`: it has
 /// the size of the lower one, which holds its own name, and no data.
-fn seed_metacopy(upper: &Arc<dyn DirOps>, name: &str, perms: u16) -> Arc<dyn FileOps> {
+fn seed_metacopy(upper: &TcbArc<dyn DirOps>, name: &str, perms: u16) -> TcbArc<dyn FileOps> {
     let file = now(upper.create(name)).expect("seed metacopy");
     now(file.truncate(name.len() as u64)).expect("seed metacopy size");
     now(file.set_perms(perms)).expect("seed metacopy mode");
@@ -562,7 +562,7 @@ fn smoke_overlay_metacopy_changes_stay_in_the_upper_layer() -> TestResult {
         "a metadata-only file does not read as the lower data"
     );
     // What a lock on the file goes by.
-    let inode = |file: &Arc<dyn FileOps>| (file.inode_attrs().dev, file.ino());
+    let inode = |file: &TcbArc<dyn FileOps>| (file.inode_attrs().dev, file.ino());
     let before = inode(&data);
 
     check!(
@@ -762,7 +762,7 @@ kernel_test_in!(
 
 /// An in-memory layer whose directory can be told to fail.
 struct Faulty {
-    inner: Arc<dyn DirOps>,
+    inner: TcbArc<dyn DirOps>,
     /// Creating a visible name is `NoSpace`.
     full: AtomicBool,
     /// Every lookup fails as one of a FUSE mount whose daemon has died.
@@ -775,7 +775,7 @@ struct Faulty {
 }
 
 impl Faulty {
-    fn new(inner: Arc<dyn DirOps>) -> Arc<Self> {
+    fn new(inner: TcbArc<dyn DirOps>) -> Arc<Self> {
         Arc::new(Self {
             inner,
             full: AtomicBool::new(false),
@@ -814,21 +814,21 @@ impl Faulty {
 }
 
 impl DirOps for Faulty {
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         self.try_lookup(name).ok()
     }
 
-    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         self.check_sync()?;
         self.inner.try_lookup(name)
     }
 
-    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         self.check_sync()?;
         self.inner.try_lookup_dir(name)
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             self.wait().await;
             self.check()?;
@@ -836,7 +836,7 @@ impl DirOps for Faulty {
         })
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             self.wait().await;
             self.check()?;
@@ -856,7 +856,7 @@ impl DirOps for Faulty {
         self.inner.enumerate_async(cursor, max)
     }
 
-    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             if self.full.load(Ordering::Relaxed) && !name.starts_with(WHITEOUT_PREFIX) {
                 return Err(FsError::NoSpace);
@@ -877,7 +877,7 @@ fn smoke_overlay_deleted_names_stay_deleted_on_error() -> TestResult {
     let (lower_dir, upper_dir) = (layer("ovw-lower"), layer("ovw-upper"));
     seed(&lower_dir, &["f", "g"]);
     let (lower, upper) = (Faulty::new(lower_dir), Faulty::new(upper_dir));
-    let (lower_layer, upper_layer): (Arc<dyn DirOps>, Arc<dyn DirOps>) =
+    let (lower_layer, upper_layer): (TcbArc<dyn DirOps>, TcbArc<dyn DirOps>) =
         (lower.clone(), upper.clone());
     let root = overlay(&upper_layer, core::slice::from_ref(&lower_layer), "");
     check!(
@@ -953,7 +953,7 @@ fn smoke_overlay_lookup_overtaken_by_copy_up() -> TestResult {
     let (lower_dir, upper) = (layer("ovl-lower"), layer("ovl-upper"));
     seed(&lower_dir, &["f"]);
     let lower = Faulty::new(lower_dir);
-    let lower_layer: Arc<dyn DirOps> = lower.clone();
+    let lower_layer: TcbArc<dyn DirOps> = lower.clone();
     let root = overlay(&upper, core::slice::from_ref(&lower_layer), "");
 
     lower.slow.store(true, Ordering::Relaxed);
@@ -1109,8 +1109,8 @@ fn smoke_overlay_dir_xattrs_are_in_its_layers() -> TestResult {
     seed(&lower, &["low/", "both/"]);
     seed(&upper, &["both/"]);
     let get =
-        |root: &Arc<dyn DirOps>, path: &str, name: &str| now(dir_at(root, path)?.get_xattr(name));
-    let set = |root: &Arc<dyn DirOps>, path: &str, name: &str, value: &[u8]| {
+        |root: &TcbArc<dyn DirOps>, path: &str, name: &str| now(dir_at(root, path)?.get_xattr(name));
+    let set = |root: &TcbArc<dyn DirOps>, path: &str, name: &str, value: &[u8]| {
         now(dir_at(root, path)?.set_xattr(name, value, 0))
     };
     let root = overlay(&upper, core::slice::from_ref(&lower), "");

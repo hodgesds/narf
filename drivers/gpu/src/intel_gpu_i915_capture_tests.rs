@@ -882,7 +882,7 @@ fn raw_reader() -> bool {
 fn raw_admin() -> bool {
     RAW_ADMIN.load(core::sync::atomic::Ordering::Acquire)
 }
-fn open_dump(write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+fn open_dump(write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
     coredump::open_for_test(59, raw_enabled, raw_reader, raw_admin, write)
 }
 fn dump_read(file: &dyn FileOps, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {

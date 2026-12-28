@@ -16,6 +16,7 @@
 //! the program running. The syscalls are in `handlers/sys_bpf_attach.rs` and
 //! `handlers/sys_bpf_info.rs`.
 
+use narf_lib::tcb_arena::TcbArc;
 use super::bpf::{free_program, set_program, tracepoint_name};
 use super::*;
 use alloc::string::String;
@@ -39,7 +40,7 @@ pub(crate) fn links() -> &'static IdRegistry<PerfEventLink> {
 pub(crate) struct PerfEventLink {
     id: u32,
     prog: Arc<BpfProg>,
-    event: Arc<dyn FileOps>,
+    event: TcbArc<dyn FileOps>,
     cookie: u64,
 }
 
@@ -60,9 +61,9 @@ pub(crate) enum Target {
 /// `set_program`.
 pub(crate) fn create(
     prog: Arc<BpfProg>,
-    event: Arc<dyn FileOps>,
+    event: TcbArc<dyn FileOps>,
     cookie: u64,
-) -> Result<Arc<dyn FileOps>, i64> {
+) -> Result<TcbArc<dyn FileOps>, i64> {
     set_program(
         as_perf_event(&event).ok_or(EBADF)?,
         Arc::clone(&prog),

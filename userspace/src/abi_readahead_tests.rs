@@ -222,7 +222,7 @@ fn with_fat_file(
     })
 }
 
-fn install_rdwr(ops: &Arc<dyn FileOps>) -> Result<u64, &'static str> {
+fn install_rdwr(ops: &TcbArc<dyn FileOps>) -> Result<u64, &'static str> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {

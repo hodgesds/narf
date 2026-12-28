@@ -160,7 +160,7 @@ impl BootAllocator for Allocator {
 
 struct Wire {
     bytes: SharedRegistryLock<Vec<u8>>,
-    installed: SharedRegistryLock<Option<Arc<dyn FileOps>>>,
+    installed: SharedRegistryLock<Option<TcbArc<dyn FileOps>>>,
 }
 impl Wire {
     fn new() -> Self {
@@ -189,7 +189,7 @@ impl Wire {
         }
         at
     }
-    fn file(&self) -> Arc<dyn FileOps> {
+    fn file(&self) -> TcbArc<dyn FileOps> {
         self.installed.lock().take().expect("installed OA stream")
     }
 }
@@ -221,7 +221,7 @@ impl IoctlContext for Wire {
     fn nonblocking(&self) -> bool {
         false
     }
-    fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
+    fn install_file(&self, file: TcbArc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
         assert!(!cloexec);
         assert!(self.installed.lock().replace(file).is_none());
         Ok(41)
@@ -730,7 +730,7 @@ fn smoke_oa_buffer_size_min_max_default_out_of_range() -> TestResult {
         }
         props
     };
-    let info = |file: &Arc<dyn FileOps>| {
+    let info = |file: &TcbArc<dyn FileOps>| {
         assert_eq!(ready(file.ioctl_user(INFO, 0x5000, &wire)), Ok(0));
         let mut bytes = [0u8; 40];
         wire.read(0x5000, &mut bytes).unwrap();
@@ -972,7 +972,7 @@ kernel_test_in!(
     smoke_oa_lri_groups_and_ordered_ring_jobs
 );
 
-fn open_stream(backend: &Arc<Backend>, wire: &Wire, props: &[(u32, u64)]) -> Arc<dyn FileOps> {
+fn open_stream(backend: &Arc<Backend>, wire: &Wire, props: &[(u32, u64)]) -> TcbArc<dyn FileOps> {
     let at = wire.chain(0x1000, props);
     assert_eq!(
         ready(open(Some(backend.clone()), at, wire, &none, ALLOW, None)),
@@ -988,7 +988,7 @@ fn open_stream_on_queue(
     wire: &Wire,
     props: &[(u32, u64)],
     queues: QueueLookup<'_>,
-) -> Arc<dyn FileOps> {
+) -> TcbArc<dyn FileOps> {
     let at = wire.chain(0x1000, props);
     assert_eq!(
         ready(open(Some(backend.clone()), at, wire, queues, ALLOW, None)),
@@ -1046,7 +1046,7 @@ fn smoke_oa_source_register_sequences_per_profile() -> TestResult {
         *backend.jobs.lock(),
         vec![vec![0x1100_0003, 0x9888, 0x1234, 0xd04, GT_NOA_ENABLE]]
     );
-    let info = |file: &Arc<dyn FileOps>| {
+    let info = |file: &TcbArc<dyn FileOps>| {
         assert_eq!(ready(file.ioctl_user(INFO, 0x5000, &wire)), Ok(0));
         let mut bytes = [0u8; 40];
         wire.read(0x5000, &mut bytes).unwrap();
@@ -1302,7 +1302,7 @@ fn smoke_oa_descriptor_authority_blocking_config_and_reopen() -> TestResult {
         &wire,
         &[(2, 1), (4, A24U40), (3, first), (6, 1), (12, 128 << 10)],
     );
-    let read = |file: &Arc<dyn FileOps>, nonblocking| {
+    let read = |file: &TcbArc<dyn FileOps>, nonblocking| {
         let mut out = [0u8; 512];
         ready(file.read_with_options(0, &mut out, ReadOptions { nonblocking }))
     };

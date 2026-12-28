@@ -95,7 +95,7 @@ Drivers build debugfs entries with the entry tree: `debugfs::DebugDir`
 taken; `dir(name)` — the shared get-or-create form several owners use for
 one directory; `child`, `names`, `remove(name)` —
 `debugfs_lookup_and_remove`, recursive; `create_symlink(name, target)`;
-`mount(name, Arc<dyn DirOps>)` for a hand-written subtree) and
+`mount(name, TcbArc<dyn DirOps>)` for a hand-written subtree) and
 `create_file(name, debugfs::DebugFile)` / `ensure_file(name, make)`, where
 `DebugFile::show(mode, fn(&mut String))` and `show_async` are
 `single_open` text files (rendered on a read at offset 0, later offsets
@@ -106,7 +106,7 @@ binary files. An owner whose entries follow state that changes after boot
 registers `DebugDir::set_refresh(owner, fn())`: the hooks run, with no
 tree lock held, before the VFS looks up or lists that directory, and only
 make idempotent builder calls. `debugfs::register_dir(name: &'static str,
-dir: Arc<dyn DirOps>)` (Linux `debugfs_create_dir(name, NULL)`; a taken name
+dir: TcbArc<dyn DirOps>)` (Linux `debugfs_create_dir(name, NULL)`; a taken name
 or `sched` or `tracing` is `AlreadyExists`) and `debugfs::unregister_dir(name)` keep
 working for hand-written top-level directories. Every entry carries
 `debugfs::attrs()` (the superblock identity) and an inode number from
@@ -947,21 +947,21 @@ pub struct Dentry { /* opaque VFS parent/name + positive/negative inode state */
 pub fn resolve_dentry(
     root: Arc<Dentry>,
     path: &str,
-) -> Result<Arc<dyn FileOps>, FsError>;
+) -> Result<TcbArc<dyn FileOps>, FsError>;
 
 pub fn resolve_cached_dentry(
     root: Arc<Dentry>,
     path: &str,
-) -> Option<Result<Arc<dyn FileOps>, FsError>>; // None => reference walk
+) -> Option<Result<TcbArc<dyn FileOps>, FsError>>; // None => reference walk
 
 pub fn resolve_async_dentry(
     root: Arc<Dentry>,
     path: &str,
-) -> FsFuture<'_, Arc<dyn FileOps>>;
+) -> FsFuture<'_, TcbArc<dyn FileOps>>;
 // Symlink expansion is bounded to one page and returns
 // FsError::OutOfMemory when that scratch page cannot be reserved.
 
-pub type OpenTarget = (Arc<dyn FileOps>, Option<Arc<dyn DirOps>>);
+pub type OpenTarget = (TcbArc<dyn FileOps>, Option<TcbArc<dyn DirOps>>);
 
 pub fn resolve_async_dentry_parent(
     root: Arc<Dentry>,
@@ -970,7 +970,7 @@ pub fn resolve_async_dentry_parent(
 // resolve_async_dentry plus the directory the walk found the file in
 // (Linux dget_parent of the opened dentry: through a symlink, the
 // directory its target names; for a hard link, the one opened through).
-pub fn resolve_async_parent(root: Arc<dyn DirOps>, path: &str) -> FsFuture<'_, OpenTarget>;
+pub fn resolve_async_parent(root: TcbArc<dyn DirOps>, path: &str) -> FsFuture<'_, OpenTarget>;
 
 pub fn resolve_directory_dentry_async(
     root: Arc<Dentry>,
@@ -1015,12 +1015,12 @@ pub trait DirOps {
 
     // Name lookup. Ok(node) = positive; Err(NotFound) = the name is absent;
     // any other Err = the lookup failed (Linux `->lookup` returning ERR_PTR).
-    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError>;    // default: lookup().ok_or(NotFound)
-    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError>; // default: lookup_dir().ok_or(NotFound)
-    fn lookup_async(&self, name: &str) -> FsFuture<'_, Arc<dyn FileOps>>;     // default: try_lookup
-    fn lookup_dir_async(&self, name: &str) -> FsFuture<'_, Arc<dyn DirOps>>;  // default: try_lookup_dir
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>>;                 // infallible convenience
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>>;              // infallible convenience
+    fn try_lookup(&self, name: &str) -> Result<TcbArc<dyn FileOps>, FsError>;    // default: lookup().ok_or(NotFound)
+    fn try_lookup_dir(&self, name: &str) -> Result<TcbArc<dyn DirOps>, FsError>; // default: lookup_dir().ok_or(NotFound)
+    fn lookup_async(&self, name: &str) -> FsFuture<'_, TcbArc<dyn FileOps>>;     // default: try_lookup
+    fn lookup_dir_async(&self, name: &str) -> FsFuture<'_, TcbArc<dyn DirOps>>;  // default: try_lookup_dir
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>>;                 // infallible convenience
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>>;              // infallible convenience
 
     // Linux `fscrypt_file_open`: the check opening `child`, a file the walk
     // found here, makes against this directory. The open path (openat
@@ -1286,14 +1286,14 @@ pub trait DirOps {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'_, Arc<dyn FileOps>>;
+    ) -> FsFuture<'_, TcbArc<dyn FileOps>>;
     fn create_socket_with_attrs(
         &self,
         name: &str,
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'_, Arc<dyn FileOps>>;
+    ) -> FsFuture<'_, TcbArc<dyn FileOps>>;
     fn mknod_with_attrs(
         &self,
         name: &str,
@@ -1302,15 +1302,15 @@ pub trait DirOps {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'_, Arc<dyn FileOps>>;
-    fn mkdir_with_attrs(&self, name: &str, attrs: NewDirAttrs) -> FsFuture<'_, Arc<dyn DirOps>>;
+    ) -> FsFuture<'_, TcbArc<dyn FileOps>>;
+    fn mkdir_with_attrs(&self, name: &str, attrs: NewDirAttrs) -> FsFuture<'_, TcbArc<dyn DirOps>>;
     fn symlink_with_owner(
         &self,
         name: &str,
         target: &str,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'_, Arc<dyn FileOps>>;
+    ) -> FsFuture<'_, TcbArc<dyn FileOps>>;
 }
 pub struct ReadOptions { pub nonblocking: bool } // Default: false
 pub trait FileOps {
@@ -1345,13 +1345,13 @@ pub trait FileOps {
     /// while what this returns is held, or refused.
     fn mmap_map_writable(&self) -> Result<Option<Arc<dyn MmapLifetime>>, FsError>; // default Ok(None)
     fn prepare_shared_mmap(&self, offset: u64, len: usize) -> Option<FsFuture<'_, ()>>; // default None
-    fn mmap_pinned_file(&self, own: Arc<dyn FileOps>) -> Arc<dyn FileOps>;
+    fn mmap_pinned_file(&self, own: TcbArc<dyn FileOps>) -> TcbArc<dyn FileOps>;
     fn mmap_backing_identity(&self) -> usize;
     fn mmap_fault_async(&self, offset: u64) -> FsFuture<'_, u64>;
     fn mmap_fault(&self, offset: u64) -> Result<u64, FsError>; // legacy immediate adapter
     fn mmap_cache_generation(&self) -> Option<u64>;
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>>;
-    fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError>;
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>>;
+    fn open_instance_checked(&self, write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError>;
     fn llseek_pos(&self, offset: i64, whence: u32, pos: u64) -> Option<Result<u64, i64>>;
     fn unsigned_offsets(&self) -> bool;
     fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness))
@@ -1407,18 +1407,18 @@ pub trait NetNs: Send + Sync + Debug {
     fn capable(&self, cap: u32) -> bool; // ns_capable(net->user_ns, cap), now
 }
 fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool;
-fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool)
+fn install_file(&self, file: TcbArc<dyn FileOps>, cloexec: bool)
     -> Result<i32, FsError>; // O_RDONLY; full table is TooManyOpenFiles (EMFILE);
                              // from a declared ioctl the file's Arc header must
                              // be shared-allocated (ioctl_domain::shared_file),
                              // a domain-owned header is refused InvalidData
 fn reserve_fd(&self, cloexec: bool)
     -> Result<Box<dyn ReservedFd>, FsError>; // get_unused_fd_flags; EMFILE first
-fn install_file_flags(&self, file: Arc<dyn FileOps>, cloexec: bool,
+fn install_file_flags(&self, file: TcbArc<dyn FileOps>, cloexec: bool,
     status_flags: u32) -> Result<i32, FsError>; // default: reserve + install
 pub trait ReservedFd: Send + Debug {
     fn fd(&self) -> i32;
-    fn install(self: Box<Self>, file: Arc<dyn FileOps>, status_flags: u32)
+    fn install(self: Box<Self>, file: TcbArc<dyn FileOps>, status_flags: u32)
         -> Result<i32, FsError>; // fd_install; drop without = put_unused_fd
 }
 fn sync_file_fences(&self, fd: i32) -> Option<Vec<TcbArc<dyn DrmFence>>>;
@@ -1762,7 +1762,7 @@ the backing object's lock; overlay forwards the operation to its active file.
 `write(address, bytes)`, `nonblocking()`, `file(fd)` and `process_id()` to
 device-specific ioctl handlers. Descriptor lookup returns a retained open file
 from the caller's table; process_id supplies its Linux thread-group ID.
-`file_opened(fd) -> Result<(Arc<dyn FileOps>, bool), FsError>` is that lookup
+`file_opened(fd) -> Result<(TcbArc<dyn FileOps>, bool), FsError>` is that lookup
 with whether the description is open for writing (default `false`). A loop
 device is read-only unless its node and its backing file both are, and
 `BLKDISCARD`, `BLKSECDISCARD` and `BLKZEROOUT` need `writable()` (`BadFd`).
@@ -1798,7 +1798,7 @@ instance domain at the implementation entry (`enter_instance` /
 FRAME-reachable from every scope. The census in
 `docs/BUILTIN_DOMAIN_SCOPING.md` ends at zero undeclared. See
 `filesystem/src/ioctl_domain.rs`.
-`caller_file(fd: i32) -> Result<Arc<dyn FileOps>, FsError>` is the lookup for a
+`caller_file(fd: i32) -> Result<TcbArc<dyn FileOps>, FsError>` is the lookup for a
 request that names a descriptor and arrives without an `IoctlContext`, such as
 a netlink message: the calling process's table, `BadFd` for a descriptor that is
 not open or is `O_PATH`. The syscall layer installs it
@@ -2622,13 +2622,13 @@ pub trait DirOps {
     async fn set_dir_mode_async(&self, perms: u16) -> Result<(), FsError>;
     async fn snapshot_async(
         &self,
-        source: Arc<dyn DirOps>,
+        source: TcbArc<dyn DirOps>,
         name: &str,
         readonly: bool,
     ) -> Result<(), FsError>;
     async fn snapshot_with_quota_async(
         &self,
-        source: Arc<dyn DirOps>,
+        source: TcbArc<dyn DirOps>,
         name: &str,
         readonly: bool,
         quota: FsQuotaInherit,
@@ -2768,7 +2768,7 @@ pub trait FsInstance {
     fn magic(&self) -> u64; // default: super_magic::for_fs_type(self.fs_type())
     fn statfs_fsid(&self) -> Option<u64>; // default None: the encoded st_dev
     fn root_parent_ino(&self) -> FsFuture<'_, u64>; // default NotFound: own parent
-    fn root_parent(&self) -> FsFuture<'_, Arc<dyn DirOps>>; // the directory above it
+    fn root_parent(&self) -> FsFuture<'_, TcbArc<dyn DirOps>>; // the directory above it
     fn statfs(&self) -> impl Future<Output = Result<FsStat, FsError>>;
     fn reconfigure(&self, options: &str) -> Result<(), FsError>;
 }
@@ -3507,13 +3507,13 @@ pub trait DirOps: Send + Sync {
         -> Result<FsIoctlReply, FsError>;
     async fn snapshot_async(
         &self,
-        source: Arc<dyn DirOps>,
+        source: TcbArc<dyn DirOps>,
         name: &str,
         readonly: bool,
     ) -> Result<(), FsError>;
     async fn snapshot_with_quota_async(
         &self,
-        source: Arc<dyn DirOps>,
+        source: TcbArc<dyn DirOps>,
         name: &str,
         readonly: bool,
         quota: FsQuotaInherit,
@@ -3522,7 +3522,7 @@ pub trait DirOps: Send + Sync {
 }
 
 pub trait FsInstance: Send + Sync {
-    fn root(&self) -> Arc<dyn DirOps>;
+    fn root(&self) -> TcbArc<dyn DirOps>;
     fn name(&self) -> &str;
     fn backing_identity(&self) -> usize;
     fn inode_identity(&self) -> usize;         // default: backing_identity()
@@ -5633,7 +5633,7 @@ lets every user profile the kernel for its own tasks and, at
 `ProcFile` gains a per-open hook, the analogue of `proc_ops::proc_open`:
 
 ```rust
-fn open(&self, ino: u64, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+fn open(&self, ino: u64, write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
     Ok(None)   // default: the shared read()-per-call adapter
 }
 ```
@@ -5870,7 +5870,7 @@ context attribute, the same lookup and open checks, and the fscrypt ioctls
 ### 3.19 Swap files and `/proc/swaps` (`filesystem/src/swapfile.rs`)
 
 ```rust
-pub fn activate(path: String, file: Arc<dyn FileOps>, mount: Option<Arc<SuperActive>>,
+pub fn activate(path: String, file: TcbArc<dyn FileOps>, mount: Option<Arc<SuperActive>>,
     options: SwapOnOptions, in_use: impl FnOnce() -> bool) -> Result<(), SwapOnError>;
 pub fn start_deactivation(file: &dyn FileOps) -> Option<u8>;    // swapoff: the swap type
 pub fn finish_deactivation(swap_type: u8) -> Result<(), RemoveSwapError>;

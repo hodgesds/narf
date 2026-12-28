@@ -42,13 +42,13 @@ fn lookup_coh_as() -> Option<Arc<AddressSpace>> {
 struct Fixture {
     /// The first open, read directly: the filesystem's own answer, with no
     /// file-cache overlay.
-    ops1: Arc<dyn FileOps>,
+    ops1: TcbArc<dyn FileOps>,
     aspace: Arc<AddressSpace>,
     fd1: u64,
     fd2: u64,
 }
 
-fn install_fd(ops: &Arc<dyn FileOps>) -> Result<u64, &'static str> {
+fn install_fd(ops: &TcbArc<dyn FileOps>) -> Result<u64, &'static str> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {

@@ -7644,7 +7644,7 @@ fn boot_userspace_init() {
         let abs = alloc::format!("/{}", name);
         // Pull `(root_dir, rel_path)` out under the registry lock so
         // we don't hold it across awaits.
-        let pair: Option<(Arc<dyn DirOps>, alloc::string::String)> = registry()
+        let pair: Option<(TcbArc<dyn DirOps>, alloc::string::String)> = registry()
             .resolve_absolute(&abs, |fs, rel| {
                 (fs.root(), alloc::string::String::from(rel))
             });

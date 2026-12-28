@@ -64,6 +64,7 @@
 //! [`attrs`], as Linux's `debugfs_get_inode` numbers every entry from
 //! `get_next_ino()` on the one superblock.
 
+use narf_lib::tcb_arena::TcbArc;
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -382,8 +383,8 @@ impl DebugFs {
 }
 
 impl crate::FsInstance for DebugFs {
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(DebugRoot)
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::new(DebugRoot)
     }
     fn name(&self) -> &str {
         "debugfs"
@@ -436,7 +437,7 @@ pub fn alloc_ino_range(count: u64) -> u64 {
 /// `debugfs_create_dir(name, NULL)` for a hand-written directory: `dir`
 /// appears as `/sys/kernel/debug/<name>` in every debugfs mount. A name
 /// already present (or `sched` or `tracing`) is `AlreadyExists`.
-pub fn register_dir(name: &'static str, dir: Arc<dyn DirOps>) -> Result<(), FsError> {
+pub fn register_dir(name: &'static str, dir: TcbArc<dyn DirOps>) -> Result<(), FsError> {
     DebugDir::root().mount(name, dir)
 }
 
@@ -466,15 +467,15 @@ impl DirOps for DebugRoot {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         debugfs_attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         if name == "sched" || name == TRACING {
             return None;
         }
         Self::tree().lookup(name)
     }
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         if name == "sched" {
-            return Some(Arc::new(SchedDir) as Arc<dyn DirOps>);
+            return Some(TcbArc::new(SchedDir) as TcbArc<dyn DirOps>);
         }
         // trace_automount: tracefs, where it was before it had its own place.
         if name == TRACING {
@@ -520,14 +521,14 @@ impl DirOps for SchedDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         debugfs_attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         SCHED_KNOBS
             .iter()
             .find(|k| k.name == name)
-            .map(|k| Arc::new(KnobFile { knob: k }) as Arc<dyn FileOps>)
+            .map(|k| TcbArc::new(KnobFile { knob: k }) as TcbArc<dyn FileOps>)
     }
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
-        (name == "boost").then(|| Arc::new(sched_boost::BoostDir) as Arc<dyn DirOps>)
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
+        (name == "boost").then(|| TcbArc::new(sched_boost::BoostDir) as TcbArc<dyn DirOps>)
     }
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
         let knobs = SCHED_KNOBS.iter().map(|k| DirEntry {

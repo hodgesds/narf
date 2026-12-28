@@ -159,7 +159,7 @@ impl Jffs2Volume {
 }
 
 impl FsInstance for Jffs2Volume {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         let st = self
             .fs
             .try_lock()

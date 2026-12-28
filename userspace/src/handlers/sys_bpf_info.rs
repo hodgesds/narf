@@ -49,6 +49,7 @@
 //! fabricated value, which is the point.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 use crate::perf_event::bpf_link::{self, PerfEventLink, PerfEventLinkFile};
@@ -869,7 +870,7 @@ pub(crate) fn bpf_btf_get_next_id(attr_uptr: u64, size: usize) -> i64 {
 /// the registry — that is what makes an fd obtained by id independent of the fd
 /// that created the object. Closing the original leaves this one working, which
 /// is the entire reason `GET_FD_BY_ID` exists.
-fn install_fd(ops: alloc::sync::Arc<dyn narf_filesystem::FileOps>) -> i64 {
+fn install_fd(ops: TcbArc<dyn narf_filesystem::FileOps>) -> i64 {
     let task = current_task_id();
     match fd::install(
         task,

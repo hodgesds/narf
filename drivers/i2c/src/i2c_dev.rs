@@ -140,10 +140,10 @@ impl I2cDevNode {
 struct Published {
     adapter: Arc<I2cAdapter>,
     dir: TcbArc<Kobject>,
-    node: Arc<I2cDevNode>,
+    node: TcbArc<I2cDevNode>,
 }
 
-static PUBLISHED: IrqSafeSpinLock<Vec<Arc<Published>>> = IrqSafeSpinLock::new(Vec::new());
+static PUBLISHED: IrqSafeSpinLock<Vec<TcbArc<Published>>> = IrqSafeSpinLock::new(Vec::new());
 static CLIENT_DIRS: IrqSafeSpinLock<Vec<(Arc<I2cClient>, TcbArc<Kobject>)>> =
     IrqSafeSpinLock::new(Vec::new());
 
@@ -257,7 +257,7 @@ pub fn attach_adapter(adapter: &Arc<I2cAdapter>) {
         rel_link("/sys/dev/char", &cpath),
     );
 
-    let node = Arc::new(I2cDevNode {
+    let node = TcbArc::new(I2cDevNode {
         adapter: adapter.clone(),
         meta: IrqSafeSpinLock::new(NodeMeta {
             uid: 0,
@@ -265,7 +265,7 @@ pub fn attach_adapter(adapter: &Arc<I2cAdapter>) {
             perms: 0o600,
         }),
     });
-    PUBLISHED.lock().push(Arc::new(Published {
+    PUBLISHED.lock().push(TcbArc::new(Published {
         adapter: adapter.clone(),
         dir: dir.clone(),
         node,
@@ -330,7 +330,7 @@ fn parent_of(dir: &TcbArc<Kobject>) -> Option<TcbArc<Kobject>> {
     Some(k)
 }
 
-fn published(adapter: &I2cAdapter) -> Option<Arc<Published>> {
+fn published(adapter: &I2cAdapter) -> Option<TcbArc<Published>> {
     PUBLISHED
         .lock()
         .iter()
@@ -519,7 +519,7 @@ fn delete_device_store(adapter: &Arc<I2cAdapter>, buf: &[u8]) -> Result<(), FsEr
 
 // ── devfs ──────────────────────────────────────────────────────────────
 
-fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let nr: u32 = name.strip_prefix("i2c-")?.parse().ok()?;
     if format!("i2c-{nr}") != name {
         return None;
@@ -582,7 +582,7 @@ impl FileOps for I2cDevNode {
 
     /// `i2cdev_open`, behind NARF's `CAP_SYS_RAWIO` gate (module docs):
     /// a fresh anonymous client per open, ENODEV once the adapter is gone.
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         if !narf_filesystem::caller_capable(CAP_SYS_RAWIO) {
             return Err(FsError::OperationNotPermitted);
         }
@@ -592,11 +592,11 @@ impl FileOps for I2cDevNode {
 
 /// `i2cdev_open` without the capability gate: the per-open file of
 /// `adapter`. Kernel-internal and test entry point.
-pub fn open_client(adapter: &Arc<I2cAdapter>) -> Result<Arc<dyn FileOps>, FsError> {
+pub fn open_client(adapter: &Arc<I2cAdapter>) -> Result<TcbArc<dyn FileOps>, FsError> {
     let entry = published(adapter)
         .filter(|_| adapter.is_live())
         .ok_or(FsError::NoDevice)?;
-    Ok(Arc::new(I2cDevFile {
+    Ok(TcbArc::new(I2cDevFile {
         node: entry.node.clone(),
         client: IrqSafeSpinLock::new(Client::default()),
     }))
@@ -614,7 +614,7 @@ struct Client {
 
 #[derive(Debug)]
 struct I2cDevFile {
-    node: Arc<I2cDevNode>,
+    node: TcbArc<I2cDevNode>,
     client: IrqSafeSpinLock<Client>,
 }
 

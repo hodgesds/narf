@@ -64,6 +64,7 @@
 //! `ctx.read`/`ctx.write` propagate as [`FsError::BadAddress`] (→ `EFAULT`).
 //! All errno numbers below are the `asm-generic` values Linux uses.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -876,7 +877,7 @@ impl Drop for PoolFrames {
 /// the owner of a mapping that is never published. Not to be dropped under the
 /// device lock, as the exporter may have more to do then.
 struct Import {
-    _file: Arc<dyn FileOps>,
+    _file: TcbArc<dyn FileOps>,
     _lifetime: Option<Arc<dyn MmapLifetime>>,
     /// How to write it, where that is the exporter's to do.
     map: Option<Arc<dyn DmaBufVmap>>,
@@ -893,7 +894,7 @@ impl core::fmt::Debug for Import {
 /// exporter where it has a way of its own, otherwise as the frames returned.
 /// `None` for one that is shorter, and one whose memory the kernel cannot
 /// write.
-async fn import_dmabuf(file: Arc<dyn FileOps>, len: usize) -> Option<(Vec<PhysFrame>, Import)> {
+async fn import_dmabuf(file: TcbArc<dyn FileOps>, len: usize) -> Option<(Vec<PhysFrame>, Import)> {
     if file.stat().size < len as u64 {
         return None;
     }

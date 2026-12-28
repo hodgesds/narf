@@ -44,6 +44,7 @@
 
 extern crate alloc;
 
+use narf_lib::tcb_arena::TcbArc;
 use crate::tcb_map::TcbMap;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -2512,7 +2513,7 @@ pub(crate) unsafe fn read_user_termios2(uptr: usize) -> Result<[u8; TERMIOS_WIRE
 pub struct PtyMaster {
     pty: Arc<Pty>,
     /// The ptmx node this master was opened through; see `stat`.
-    node: Arc<dyn FileOps>,
+    node: TcbArc<dyn FileOps>,
     /// `TIOCVHANGUP` on the master hangs up the master's own file and leaves
     /// the slave as it is.
     hung_up: AtomicBool,
@@ -2527,7 +2528,7 @@ impl core::fmt::Debug for PtyMaster {
 }
 
 impl PtyMaster {
-    pub fn new(pty: Arc<Pty>, node: Arc<dyn FileOps>) -> Self {
+    pub fn new(pty: Arc<Pty>, node: TcbArc<dyn FileOps>) -> Self {
         Self {
             pty,
             node,
@@ -2717,7 +2718,7 @@ impl FileOps for PtyMaster {
 
     /// PtyMaster identifies itself via the FileOps hook so
     /// `sys_ioctl(TIOCGPTPEER)` can open its slave without an `Any`-based
-    /// downcast on `Arc<dyn FileOps>`. The value is the pty's system-wide id
+    /// downcast on `TcbArc<dyn FileOps>`. The value is the pty's system-wide id
     /// (see [`pty_by_id`]).
     fn as_pty_master_id(&self) -> Option<u32> {
         (!self.hung_up()).then_some(self.pty.id)
@@ -3708,12 +3709,12 @@ impl FileOps for DevPtmx {
         true
     }
 
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         let pty = ptmx_open(&self.fsi)?;
-        let node = Arc::new(DevPtmx {
+        let node = TcbArc::new(DevPtmx {
             fsi: Arc::clone(&self.fsi),
-        }) as Arc<dyn FileOps>;
-        Ok(Some(Arc::new(PtyMaster::new(pty, node)) as Arc<dyn FileOps>))
+        }) as TcbArc<dyn FileOps>;
+        Ok(Some(TcbArc::new(PtyMaster::new(pty, node)) as TcbArc<dyn FileOps>))
     }
 
     fn rdev(&self) -> u64 {
@@ -3806,9 +3807,9 @@ impl FileOps for DevTmpfsPtmx {
 /// the mount table; anything but the root of a devpts is ENODEV. The master
 /// reports `node` — the inode it was opened through.
 pub fn ptmx_open_beside(
-    node: Arc<dyn FileOps>,
-    pts_dir: Option<Arc<dyn DirOps>>,
-) -> Result<Arc<dyn FileOps>, FsError> {
+    node: TcbArc<dyn FileOps>,
+    pts_dir: Option<TcbArc<dyn DirOps>>,
+) -> Result<TcbArc<dyn FileOps>, FsError> {
     let fsi = pts_dir
         .as_deref()
         .and_then(|dir| dir.as_any())
@@ -3816,7 +3817,7 @@ pub fn ptmx_open_beside(
         .map(|devpts| Arc::clone(&devpts.fsi))
         .ok_or(FsError::NoDevice)?;
     let pty = ptmx_open(&fsi)?;
-    Ok(Arc::new(PtyMaster::new(pty, node)) as Arc<dyn FileOps>)
+    Ok(TcbArc::new(PtyMaster::new(pty, node)) as TcbArc<dyn FileOps>)
 }
 
 /// The devpts that NARF's boot init mounts at `/dev/pts`
@@ -3850,7 +3851,7 @@ pub fn pts_lookup(index: u32) -> Option<Arc<Pty>> {
 pub fn open_ptmx_master() -> PtyMaster {
     let fsi = boot_devpts();
     let pty = ptmx_open(&fsi).expect("boot devpts has a free pty index");
-    let node = Arc::new(DevPtmx { fsi }) as Arc<dyn FileOps>;
+    let node = TcbArc::new(DevPtmx { fsi }) as TcbArc<dyn FileOps>;
     PtyMaster::new(pty, node)
 }
 
@@ -3859,7 +3860,7 @@ pub fn open_ptmx_master() -> PtyMaster {
 pub fn open_ptmx() -> Arc<PtyMaster> {
     let fsi = boot_devpts();
     let pty = ptmx_open(&fsi).expect("boot devpts has a free pty index");
-    let node = Arc::new(DevPtmx { fsi }) as Arc<dyn FileOps>;
+    let node = TcbArc::new(DevPtmx { fsi }) as TcbArc<dyn FileOps>;
     Arc::new(PtyMaster::new(pty, node))
 }
 
@@ -3896,11 +3897,11 @@ impl DirOps for DevPts {
         1
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         if name == "ptmx" {
-            return Some(Arc::new(DevPtmx {
+            return Some(TcbArc::new(DevPtmx {
                 fsi: Arc::clone(&self.fsi),
-            }) as Arc<dyn FileOps>);
+            }) as TcbArc<dyn FileOps>);
         }
         let idx: u32 = name.parse().ok()?;
         let pty = self.fsi.lookup(idx)?;
@@ -3911,15 +3912,15 @@ impl DirOps for DevPts {
         if pty.locked.load(Ordering::Acquire) {
             return None;
         }
-        Some(Arc::new(PtySlave::new(pty)) as Arc<dyn FileOps>)
+        Some(TcbArc::new(PtySlave::new(pty)) as TcbArc<dyn FileOps>)
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             if name == "ptmx" {
-                return Ok(Arc::new(DevPtmx {
+                return Ok(TcbArc::new(DevPtmx {
                     fsi: Arc::clone(&self.fsi),
-                }) as Arc<dyn FileOps>);
+                }) as TcbArc<dyn FileOps>);
             }
             let idx: u32 = name.parse().map_err(|_| FsError::NotFound)?;
             let pty = self.fsi.lookup(idx).ok_or(FsError::NotFound)?;
@@ -3933,7 +3934,7 @@ impl DirOps for DevPts {
             if pty.locked.load(Ordering::Acquire) {
                 return Err(FsError::Busy);
             }
-            Ok(Arc::new(PtySlave::new(pty)) as Arc<dyn FileOps>)
+            Ok(TcbArc::new(PtySlave::new(pty)) as TcbArc<dyn FileOps>)
         })
     }
 
@@ -4047,8 +4048,8 @@ impl DevPtsFs {
 }
 
 impl FsInstance for DevPtsFs {
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(DevPts {
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::new(DevPts {
             fsi: Arc::clone(&self.fsi),
         })
     }

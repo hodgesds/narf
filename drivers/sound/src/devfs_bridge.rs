@@ -26,6 +26,7 @@
 //! [period_size:u32][periods:u32]`. Any write at a normal offset
 //! (< 0xFFFF_0000) is treated as sample data.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -270,9 +271,9 @@ impl SoundControlFile {
 }
 
 impl FileOps for SoundControlFile {
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         crate::mixer(self.card_index).map_err(fs_error)?;
-        Ok(Some(Arc::new(Self::new(self.card_index))))
+        Ok(Some(TcbArc::new(Self::new(self.card_index))))
     }
     fn ioctl_domain(&self) -> narf_lib::id::DomainId {
         narf_lib::id::DomainId::DRIVER_3
@@ -493,8 +494,8 @@ macro_rules! pcm_file {
             fn open_instance_checked(
                 &self,
                 _write: bool,
-            ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
-                Ok(Some(Arc::new(Self {
+            ) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
+                Ok(Some(TcbArc::new(Self {
                     card_index: self.card_index,
                     device: self.device,
                     pcm: crate::alsa::Pcm::opened(self.card_index, self.device, $capture)?,
@@ -714,14 +715,14 @@ pub(crate) fn pcm_from_file(file: &dyn FileOps) -> Option<Arc<crate::alsa::Pcm>>
 pub struct DevSndDir;
 
 impl DirOps for DevSndDir {
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         // controlC<N>
         if let Some(rest) = name.strip_prefix("controlC") {
             let n: u32 = rest.parse().ok()?;
             // Validate card exists.
             let cards = list_cards();
             cards.iter().find(|c| c.index == n)?;
-            return Some(Arc::new(SoundControlFile::new(n)) as Arc<dyn FileOps>);
+            return Some(TcbArc::new(SoundControlFile::new(n)) as TcbArc<dyn FileOps>);
         }
 
         // pcmC<N>D<M>p  or  pcmC<N>D<M>c
@@ -744,13 +745,13 @@ impl DirOps for DevSndDir {
                     if !crate::pcm_devices(card, false).contains(&m) {
                         return None;
                     }
-                    return Some(Arc::new(SoundPcmPlaybackFile::new(n, m)) as Arc<dyn FileOps>);
+                    return Some(TcbArc::new(SoundPcmPlaybackFile::new(n, m)) as TcbArc<dyn FileOps>);
                 }
                 true => {
                     if !crate::pcm_devices(card, true).contains(&m) {
                         return None;
                     }
-                    return Some(Arc::new(SoundPcmCaptureFile::new(n, m)) as Arc<dyn FileOps>);
+                    return Some(TcbArc::new(SoundPcmCaptureFile::new(n, m)) as TcbArc<dyn FileOps>);
                 }
             }
         }
@@ -758,11 +759,11 @@ impl DirOps for DevSndDir {
         None
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { self.lookup(name).ok_or(FsError::NotFound) })
     }
 
-    fn lookup_dir_async<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, _name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move { Err(FsError::NotFound) })
     }
 
@@ -820,7 +821,7 @@ impl DirOps for DevSndDir {
 /// Linux ref: `sound/core/sound.c::snd_register_device` — registers
 /// each ALSA device node in the devtmpfs/udev namespace.
 pub fn register_devfs_snd() {
-    let dir = alloc::sync::Arc::new(DevSndDir) as alloc::sync::Arc<dyn narf_filesystem::DirOps>;
+    let dir = TcbArc::new(DevSndDir) as TcbArc<dyn narf_filesystem::DirOps>;
     narf_filesystem::register_snd_dir(dir);
 }
 

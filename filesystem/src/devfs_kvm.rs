@@ -134,6 +134,7 @@
 //!   tasks (Linux `vcpu_run`). Other ioctls on the same vCPU fd
 //!   wait until it ends.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -1605,7 +1606,7 @@ impl KvmFile {
                 // Linux installs both anon fds O_RDWR|O_CLOEXEC
                 // (`anon_inode_getfd`); cloexec was captured at
                 // reserve time.
-                match reservation.install(Arc::new(file), INSTALL_O_RDWR) {
+                match reservation.install(TcbArc::new(file), INSTALL_O_RDWR) {
                     Ok(fd) => u64::try_from(fd).map_err(|_| FsError::InvalidData),
                     Err(error) => {
                         // Rollback contract (#3552): a failed
@@ -1725,14 +1726,14 @@ impl FileOps for KvmFile {
         self.kind.anon_name()
     }
 
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         // Only the system node is opened by path; VM/vCPU fds
         // come from ioctls and are never re-opened.
         if self.kind != FdKind::System {
             return Ok(None);
         }
         open_gate(backend_present(), caller_capable(CAP_SYS_ADMIN)).map_err(map_errno)?;
-        Ok(Some(Arc::new(KvmFile::system())))
+        Ok(Some(TcbArc::new(KvmFile::system())))
     }
 
     /// Explicit FRAME declaration: VM/vCPU state is shared FRAME core (scheduler, memory manager, trap path). Retained
@@ -1874,7 +1875,7 @@ mod tests {
 
         fn install(
             self: Box<Self>,
-            file: Arc<dyn FileOps>,
+            file: TcbArc<dyn FileOps>,
             status_flags: u32,
         ) -> Result<i32, FsError> {
             if self.install_fails {

@@ -147,8 +147,8 @@ fn poll_once<F: core::future::Future>(fut: F) -> Option<F::Output> {
     }
 }
 
-fn read(dir: &Arc<dyn DirOps>, name: &str) -> Option<String> {
-    let file: Arc<dyn FileOps> = dir.lookup(name)?;
+fn read(dir: &TcbArc<dyn DirOps>, name: &str) -> Option<String> {
+    let file: TcbArc<dyn FileOps> = dir.lookup(name)?;
     let mut buf = vec![0u8; 512];
     match poll_once(file.read(0, &mut buf))? {
         Ok(n) => Some(String::from_utf8_lossy(&buf[..n]).into_owned()),
@@ -156,8 +156,8 @@ fn read(dir: &Arc<dyn DirOps>, name: &str) -> Option<String> {
     }
 }
 
-fn write(dir: &Arc<dyn DirOps>, name: &str, text: &str) -> Option<Result<usize, FsError>> {
-    let file: Arc<dyn FileOps> = dir.lookup(name)?;
+fn write(dir: &TcbArc<dyn DirOps>, name: &str, text: &str) -> Option<Result<usize, FsError>> {
+    let file: TcbArc<dyn FileOps> = dir.lookup(name)?;
     poll_once(file.write(0, text.as_bytes()))
 }
 

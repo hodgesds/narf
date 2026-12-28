@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 /// `getsockopt(fd, level, optname, opt_val_out, opt_len_inout)`.
@@ -241,7 +242,7 @@ fn peer_pidfd(sock: &crate::socket::SocketFile, val_ptr: u64, len_ptr: u64, in_l
         return -ESRCH;
     }
     let state = crate::pidfd::mint_for(peer, task.unwrap_or(peer), task.is_some());
-    let file: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
+    let file: TcbArc<dyn narf_filesystem::FileOps> =
         alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(state));
     let caller = current_task_id();
     let Some(pidfd) = fd::install(

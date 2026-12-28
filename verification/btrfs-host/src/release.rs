@@ -81,7 +81,7 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
 }
 
 /// Write `body` at `at`, whole.
-async fn write_all(file: &Arc<dyn FileOps>, at: u64, body: &[u8]) -> Result<(), String> {
+async fn write_all(file: &TcbArc<dyn FileOps>, at: u64, body: &[u8]) -> Result<(), String> {
     let mut done = 0;
     while done < body.len() {
         let n = file
@@ -100,11 +100,11 @@ async fn write_all(file: &Arc<dyn FileOps>, at: u64, body: &[u8]) -> Result<(), 
 /// other: page-sized writes make an extent each, larger ones an extent per
 /// 128 KiB.
 fn build(
-    dir: &Arc<dyn DirOps>,
+    dir: &TcbArc<dyn DirOps>,
     name: &str,
     count: usize,
     len: usize,
-) -> Result<Arc<dyn FileOps>, String> {
+) -> Result<TcbArc<dyn FileOps>, String> {
     block_on(async {
         let file = dir.create(name).await.map_err(err("create"))?;
         for i in 0..count {
@@ -193,10 +193,10 @@ fn measure(
 /// Create `name` from `count` page-sized writes a page apart: `count`
 /// extents with a hole after each.
 fn build_strided(
-    dir: &Arc<dyn DirOps>,
+    dir: &TcbArc<dyn DirOps>,
     name: &str,
     count: usize,
-) -> Result<Arc<dyn FileOps>, String> {
+) -> Result<TcbArc<dyn FileOps>, String> {
     block_on(async {
         let file = dir.create(name).await.map_err(err("create"))?;
         for i in 0..count {
@@ -210,7 +210,7 @@ fn build_strided(
 
 /// Whether `[at, at + len)` of `file` reads as zeros, checked a page at a
 /// time with a stride (the whole of a large file would take long).
-fn reads_zero(file: &Arc<dyn FileOps>, at: u64, len: u64) -> Result<bool, String> {
+fn reads_zero(file: &TcbArc<dyn FileOps>, at: u64, len: u64) -> Result<bool, String> {
     block_on(async {
         let mut page = vec![0u8; PAGE];
         let stride = (len / 2048).max(PAGE as u64) / PAGE as u64 * PAGE as u64;
@@ -247,7 +247,7 @@ fn orphan_items(img: &Path, id: u64) -> Result<usize, String> {
 
 /// What a file must hold after an `fallocate` row: (row, file, offset and
 /// length of a range that must read as zeros, the size it must have).
-type RangeCheck = (usize, Arc<dyn FileOps>, u64, u64, u64);
+type RangeCheck = (usize, TcbArc<dyn FileOps>, u64, u64, u64);
 
 /// The reservation half; returns its report lines.
 fn reservation(args: &Args) -> Result<String, String> {
@@ -1398,7 +1398,7 @@ fn group_commit(args: &Args) -> Result<String, String> {
     let root = fs.root();
     let before = narf::walk(&root)?.0;
     let top = block_on(root.lookup_dir_async("g")).map_err(err("lookup"))?;
-    let files: Vec<Arc<dyn FileOps>> = (0..FILES)
+    let files: Vec<TcbArc<dyn FileOps>> = (0..FILES)
         .map(|i| block_on(top.lookup_async(&name(i))).map_err(err("lookup")))
         .collect::<Result<_, _>>()?;
     let victim = block_on(top.lookup_async("victim")).map_err(err("lookup"))?;

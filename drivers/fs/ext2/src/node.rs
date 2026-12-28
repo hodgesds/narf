@@ -32,6 +32,7 @@
 //! write (leaf split + rebalance on insert) is deferred — new
 //! dirents land at the tail via the linear walker.
 
+use narf_lib::tcb_arena::TcbWeak;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -80,9 +81,9 @@ pub struct Ext2NodeState {
 pub struct Ext2Node<B: BlockDevice + 'static> {
     pub volume: TcbArc<Ext2Volume<B>>,
     pub(crate) inode_no: u32,
-    /// This node's own `Arc`, for handing out `Arc<dyn …>` views of it
+    /// This node's own `TcbArc`, for handing out `TcbArc<dyn …>` views of it
     /// (`as_dir`) without minting a second node.
-    self_weak: Weak<Ext2Node<B>>,
+    self_weak: TcbWeak<Ext2Node<B>>,
     pub state: IrqSafeSpinLock<Ext2NodeState>,
     /// This inode's page cache (Linux `inode->i_mapping`). Regular-file
     /// `read`, `write` and `truncate` all go through it, so every holder of
@@ -93,7 +94,7 @@ pub struct Ext2Node<B: BlockDevice + 'static> {
     /// The inode's writeback state (Linux `i_state`, `dirtied_when` and its
     /// place on the superblock's dirty-inode lists). `mapping` is built over
     /// it, so dirtying a page dirties the inode.
-    wb: Arc<WbInode>,
+    wb: TcbArc<WbInode>,
     /// The bytes of this inode the running transaction's ordered-data list
     /// holds (`jbd2_inode`'s `i_dirty_start..=i_dirty_end`), or `None`
     /// while it is not on the list (`Ext2Volume::ordered_add`).
@@ -155,9 +156,9 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         volume: TcbArc<Ext2Volume<B>>,
         inode_no: u32,
         inode: Inode,
-    ) -> Arc<Self> {
-        Arc::new_cyclic(|self_weak: &Weak<Self>| {
-            let ops: Weak<dyn InodeWritebackOps> = self_weak.clone();
+    ) -> TcbArc<Self> {
+        TcbArc::new_cyclic(|self_weak: &TcbWeak<Self>| {
+            let ops: TcbWeak<dyn InodeWritebackOps> = self_weak.clone();
             let wb = volume.new_wb_inode(inode_no, ops);
             // `ext4_iget`: an inode read in may have changed in the running
             // transaction under a node since dropped, so it starts out
@@ -261,7 +262,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         inode: Inode,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let parent = self.state.lock().inode_no;
@@ -270,7 +271,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                 .volume
                 .dir_create_leaf(parent, &disk, inode, uid, gid, ctx.as_deref())
                 .await?;
-            Ok(node as Arc<dyn FileOps>)
+            Ok(node as TcbArc<dyn FileOps>)
         })
     }
 
@@ -2335,7 +2336,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
     /// same node: one in-memory inode per on-disk inode.
     /// `fscrypt_file_open`: an encrypted regular file opens only with its
     /// key (`ENOKEY`); a directory or symlink opens either way.
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         let inode = self.state.lock().inode;
         // `init_special_inode` hands these to their driver. None is bound
         // through a node on disk here, so the open is ENXIO, as Linux has
@@ -2361,11 +2362,11 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
         Some(self)
     }
 
-    fn as_dir(&self) -> Option<Arc<dyn DirOps>> {
+    fn as_dir(&self) -> Option<TcbArc<dyn DirOps>> {
         if self.state.lock().stat.mode.file_type != FileType::Dir {
             return None;
         }
-        self.self_weak.upgrade().map(|node| node as Arc<dyn DirOps>)
+        self.self_weak.upgrade().map(|node| node as TcbArc<dyn DirOps>)
     }
 }
 
@@ -2482,7 +2483,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         })
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         // Ext2 lookups are fundamentally async (inode + directory-block reads),
         // but the sync VFS API must still work for callers that can't await —
         // notably bind-mount source resolution (`build_bind_fs` walking a DEEP
@@ -2498,29 +2499,29 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     /// `ext2_lookup`: the node, `NotFound` for an absent name, or the error
     /// that stopped the lookup (a failed directory-block read is `Io`, never
     /// a miss the VFS could cache).
-    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         narf_filesystem::wait_sync(self.lookup_async(name))
     }
 
-    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         narf_filesystem::wait_sync(self.lookup_dir_async(name))
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let (node, _) = self.find_child(name).await?;
             self.check_lookup_child(&node).await?;
-            Ok(node as Arc<dyn FileOps>)
+            Ok(node as TcbArc<dyn FileOps>)
         })
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         // See `lookup`: drive the async directory lookup to completion so the
         // synchronous VFS API resolves real entries on this block-backed FS.
         self.try_lookup_dir(name).ok()
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             let (node, found_type) = self.find_child(name).await?;
             // Honour the on-disk inode mode rather than the rev-0
@@ -2530,7 +2531,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
                 return Err(FsError::NotFound);
             }
             self.check_lookup_child(&node).await?;
-            Ok(node as Arc<dyn DirOps>)
+            Ok(node as TcbArc<dyn DirOps>)
         })
     }
 
@@ -2671,7 +2672,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     //   * resolves this node's parent-inode number,
     //   * dispatches to the volume operation,
     //   * returns a fresh handle for create/mkdir/symlink.
-    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.create_with_attrs(name, 0o644, 0, 0)
     }
 
@@ -2681,11 +2682,11 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.create_leaf(name, Inode::new_regular(perms), uid, gid)
     }
 
-    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.create_socket_with_attrs(name, perms, 0, 0)
     }
 
@@ -2695,7 +2696,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.create_leaf(name, Inode::new_socket(perms), uid, gid)
     }
 
@@ -2704,7 +2705,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         name: &'a str,
         file_type: FileType,
         rdev: u64,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.mknod_with_attrs(name, file_type, rdev, 0o600, 0, 0)
     }
 
@@ -2718,7 +2719,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         let inode = match file_type {
             FileType::Fifo => Inode::new_fifo(perms),
             FileType::Socket => Inode::new_socket(perms),
@@ -2727,7 +2728,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         self.create_leaf(name, inode, uid, gid)
     }
 
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         let attrs = NewDirAttrs {
             perms: 0o755,
             uid: 0,
@@ -2740,7 +2741,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         &'a self,
         name: &'a str,
         attrs: NewDirAttrs,
-    ) -> FsFuture<'a, Arc<dyn DirOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let parent_ino = self.state.lock().inode_no;
@@ -2749,7 +2750,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
                 .volume
                 .dir_create_directory_crypt(parent_ino, &disk, attrs, ctx.as_deref())
                 .await?;
-            Ok(node as Arc<dyn DirOps>)
+            Ok(node as TcbArc<dyn DirOps>)
         })
     }
     fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
@@ -2795,7 +2796,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     }
 
     /// `linkat(2)` of an open file: `vfs_link`, then `ext4_link`.
-    fn link_node<'a>(&'a self, name: &'a str, node: Arc<dyn FileOps>) -> FsFuture<'a, ()> {
+    fn link_node<'a>(&'a self, name: &'a str, node: TcbArc<dyn FileOps>) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let source = node
                 .as_any()
@@ -2816,7 +2817,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
 
     /// `ext4_tmpfile`: a file without a link on the orphan record, which the
     /// last close releases unless [`Self::link_node`] gave it a name.
-    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let ctx = self.unnamed_context().await?;
             let inode = Inode::new_regular((mode & 0o7777) as u16);
@@ -2824,7 +2825,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
                 .volume
                 .create_tmpfile(self.inode_no, inode, (uid, gid), ctx.as_deref())
                 .await?;
-            Ok(node as Arc<dyn FileOps>)
+            Ok(node as TcbArc<dyn FileOps>)
         })
     }
 
@@ -2889,7 +2890,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
                 .await
         })
     }
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.symlink_with_owner(name, target, 0, 0)
     }
 
@@ -2899,7 +2900,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         target: &'a str,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let parent_ino = self.state.lock().inode_no;
@@ -2909,7 +2910,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
                 .volume
                 .dir_create_symlink_crypt(parent_ino, &disk, target, (uid, gid), ctx.as_deref())
                 .await?;
-            Ok(node as Arc<dyn FileOps>)
+            Ok(node as TcbArc<dyn FileOps>)
         })
     }
 

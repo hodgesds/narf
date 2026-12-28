@@ -202,9 +202,9 @@ fn mount(device: Arc<RamBlockDevice>) -> Result<Volume, &'static str> {
 
 fn dir<B: BlockDevice + 'static>(
     volume: &TcbArc<Ext2Volume<B>>,
-    parent: &Arc<dyn DirOps>,
+    parent: &TcbArc<dyn DirOps>,
     name: &str,
-) -> Option<Arc<dyn DirOps>> {
+) -> Option<TcbArc<dyn DirOps>> {
     let _ = volume;
     poll_once(parent.lookup_dir_async(name))?.ok()
 }
@@ -237,7 +237,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-fn names(dir: &Arc<dyn DirOps>) -> Vec<alloc::string::String> {
+fn names(dir: &TcbArc<dyn DirOps>) -> Vec<alloc::string::String> {
     poll_once(dir.readdir_async(0, 64))
         .and_then(Result::ok)
         .map(|v| v.into_iter().map(|e| e.name).collect())
@@ -791,7 +791,7 @@ fn smoke_ext4_fscrypt_hw_wrapped_key() -> TestResult {
         if id == KEY_IDENTIFIER {
             return Err("the wrapped key's identifier is the raw key's");
         }
-        let mkdir = |name: &str, ctx: &[u8]| -> Result<Arc<dyn DirOps>, &'static str> {
+        let mkdir = |name: &str, ctx: &[u8]| -> Result<TcbArc<dyn DirOps>, &'static str> {
             poll_once(root.mkdir(name))
                 .and_then(Result::ok)
                 .ok_or("mkdir failed")?;

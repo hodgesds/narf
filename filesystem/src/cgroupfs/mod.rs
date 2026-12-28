@@ -3067,7 +3067,7 @@ impl CgroupAttrFile {
     /// Open a fresh view, capturing the cgroup's current `cgroup.events`
     /// generation so this fd starts level with the live state (no
     /// spurious POLLPRI on the first poll after open).
-    fn open(cg: Arc<Cgroup>, kind: FileKind) -> Arc<dyn FileOps> {
+    fn open(cg: Arc<Cgroup>, kind: FileKind) -> TcbArc<dyn FileOps> {
         let seen_gen = AtomicU64::new(cg.events_gen.load(Ordering::Acquire));
         let name = match &kind {
             FileKind::Core(file) => file.file_name(),
@@ -3075,7 +3075,7 @@ impl CgroupAttrFile {
             FileKind::CpuStatBase => "cpu.stat",
         };
         let ino = cg.attr_ino(name);
-        Arc::new(CgroupAttrFile {
+        TcbArc::new(CgroupAttrFile {
             cg,
             kind,
             ino,
@@ -3129,11 +3129,11 @@ impl FileOps for CgroupAttrFile {
 
     /// `cgroup_file_open`: what a write may do is decided by who opened the
     /// file, not by who holds it at the time.
-    fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         if !write {
             return Ok(None);
         }
-        Ok(Some(Arc::new(CgroupAttrFile {
+        Ok(Some(TcbArc::new(CgroupAttrFile {
             cg: self.cg.clone(),
             kind: self.kind.clone(),
             ino: self.ino,
@@ -3488,7 +3488,7 @@ impl DirOps for CgroupDir {
         }
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         if let Some(f) = CoreFile::from_name(name) {
             if core_files_for(&self.cg).contains(&f) && core_file_shown(f) {
                 return Some(CgroupAttrFile::open(self.cg.clone(), FileKind::Core(f)));
@@ -3517,9 +3517,9 @@ impl DirOps for CgroupDir {
         None
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let child = self.child(name)?;
-        Some(Arc::new(CgroupDir { cg: child }))
+        Some(TcbArc::new(CgroupDir { cg: child }))
     }
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -3576,7 +3576,7 @@ impl DirOps for CgroupDir {
         Box::pin(async move { Ok(entries) })
     }
 
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             if !valid_cgroup_name(name) {
                 return Err(FsError::InvalidPath);
@@ -3595,7 +3595,7 @@ impl DirOps for CgroupDir {
             if let Some(hooks) = PERF_HOOKS.get() {
                 (hooks.css_online)(&child);
             }
-            Ok(Arc::new(CgroupDir { cg: child }) as Arc<dyn DirOps>)
+            Ok(TcbArc::new(CgroupDir { cg: child }) as TcbArc<dyn DirOps>)
         })
     }
 
@@ -3701,9 +3701,9 @@ pub fn cgroup_dev() -> u64 {
 }
 
 impl crate::FsInstance for CgroupFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         let cg = self.top.clone().unwrap_or_else(root);
-        Arc::new(CgroupDir { cg })
+        TcbArc::new(CgroupDir { cg })
     }
 
     fn name(&self) -> &str {

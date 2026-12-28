@@ -26,6 +26,7 @@
 //! is all the Linux consumers here need. Every mount shows the same tree,
 //! as every Linux securityfs mount is the one superblock.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -211,15 +212,15 @@ fn present_dirs() -> TcbVec<(&'static str, u64)> {
         .collect()
 }
 
-fn lookup_file(dir: Option<&str>, name: &str) -> Option<Arc<dyn FileOps>> {
+fn lookup_file(dir: Option<&str>, name: &str) -> Option<TcbArc<dyn FileOps>> {
     present_files(dir)
         .into_iter()
         .find(|e| e.name == name)
         .map(|e| {
-            Arc::new(SecurityFsNode {
+            TcbArc::new(SecurityFsNode {
                 ino: e.ino,
                 file: e.file,
-            }) as Arc<dyn FileOps>
+            }) as TcbArc<dyn FileOps>
         })
 }
 
@@ -236,8 +237,8 @@ impl SecurityFs {
 }
 
 impl crate::FsInstance for SecurityFs {
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(SecurityRoot)
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::new(SecurityRoot)
     }
     fn name(&self) -> &str {
         "securityfs"
@@ -262,14 +263,14 @@ impl DirOps for SecurityRoot {
     fn dcache_identity(&self) -> (usize, u64, u64) {
         (superblock_id(), 0, SECURITYFS_ROOT_INO)
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         lookup_file(None, name)
     }
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         present_dirs()
             .into_iter()
             .find(|(d, _)| *d == name)
-            .map(|(name, ino)| Arc::new(SecurityDir { name, ino }) as Arc<dyn DirOps>)
+            .map(|(name, ino)| TcbArc::new(SecurityDir { name, ino }) as TcbArc<dyn DirOps>)
     }
     fn entry_ino(&self, name: &str) -> Option<u64> {
         present_files(None)
@@ -316,7 +317,7 @@ impl DirOps for SecurityDir {
     fn dcache_identity(&self) -> (usize, u64, u64) {
         (superblock_id(), 0, self.ino)
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         lookup_file(Some(self.name), name)
     }
     fn entry_ino(&self, name: &str) -> Option<u64> {

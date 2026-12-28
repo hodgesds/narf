@@ -18,6 +18,7 @@
 //!   through the mapping followed by `msync(MS_SYNC)` must be what
 //!   `read(2)` serves afterwards.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 
 use narf_block::ram::RamBlockDevice;
@@ -46,7 +47,7 @@ struct Fixture {
     fd2: u64,
 }
 
-fn install_fd(ops: &Arc<dyn FileOps>) -> Result<u64, &'static str> {
+fn install_fd(ops: &TcbArc<dyn FileOps>) -> Result<u64, &'static str> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {

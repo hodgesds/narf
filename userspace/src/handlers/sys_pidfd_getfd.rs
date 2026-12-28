@@ -3,11 +3,12 @@
 // Linux kernel credits: see LICENSES.md.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 /// `pidfd_getfd(pidfd, targetfd, flags)` — clone an fd out of the
 /// process referenced by `pidfd` into the caller's fd table. Since an
-/// `FdEntry` holds an `Arc<dyn FileOps>`, the clone shares the same open
+/// `FdEntry` holds an `TcbArc<dyn FileOps>`, the clone shares the same open
 /// file description, exactly like Linux.
 pub(crate) fn sys_pidfd_getfd(ctx: &mut dyn TrapContext) {
     let a = *ctx.args();

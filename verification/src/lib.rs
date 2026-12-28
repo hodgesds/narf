@@ -157,6 +157,7 @@ static __FORCE_LINK_LEDS_GPIO: fn() -> usize = narf_drivers_leds_gpio::smoke_anc
 #[used]
 static __FORCE_LINK_LEDS_PWM: fn() -> usize = narf_drivers_leds_pwm::smoke_anchor;
 
+use narf_lib::tcb_arena::TcbArc;
 use core::fmt::Write;
 
 use narf_console::Writer;
@@ -6085,7 +6086,7 @@ fn smoke_frame_x86_64_run_narf_testbin() -> TestResult {
         }
         struct StubDir;
         impl DirOps for StubDir {
-            fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+            fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
                 if name == "f" {
                     Some(Arc::new(StubFile))
                 } else {
@@ -6098,7 +6099,7 @@ fn smoke_frame_x86_64_run_narf_testbin() -> TestResult {
         }
         struct StubFs;
         impl FsInstance for StubFs {
-            fn root(&self) -> Arc<dyn DirOps> {
+            fn root(&self) -> TcbArc<dyn DirOps> {
                 Arc::new(StubDir)
             }
             fn name(&self) -> &str {
@@ -6942,7 +6943,7 @@ fn smoke_fdtable_concurrent_open_close_per_task() -> TestResult {
                 return Poll::Ready(());
             }
             let entry = FdEntry {
-                ops: Arc::new(NoopOps) as Arc<dyn FileOps>,
+                ops: Arc::new(NoopOps) as TcbArc<dyn FileOps>,
                 offset: 0,
                 flags: 0,
                 status_flags: 0,

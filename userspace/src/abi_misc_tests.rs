@@ -10,6 +10,7 @@
 //! socket syscalls, the bootstrap/ring-kick ring machinery, and
 //! firmware-install. Shares the harness in [`crate::abi_test_support`].
 
+use narf_lib::tcb_arena::TcbArc;
 use crate::abi_test_support::*;
 
 const BAD_PTR: u64 = 0x0001_0000_0000_0000;
@@ -245,7 +246,7 @@ kernel_test_in!("syscall_abi", smoke_abi_misc_fb_connect_needs_the_device);
 /// The file of an open that the kernel makes for itself never has a descriptor.
 fn smoke_abi_misc_a_kept_file_has_no_descriptor() -> TestResult {
     with_setup(|| {
-        let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> = alloc::sync::Arc::new(Fb0 {
+        let ops: TcbArc<dyn narf_filesystem::FileOps> = alloc::sync::Arc::new(Fb0 {
             perms: 0o600,
             rdev: 0,
         });

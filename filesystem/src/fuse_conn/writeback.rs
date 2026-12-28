@@ -10,6 +10,7 @@
 //! Modified 2026-12-25: the last use of a mapping starts its writeback and does
 //! not wait for it, and a wait for the server ends with a fatal signal.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -69,7 +70,7 @@ impl Drop for NoPageWrites<'_> {
 /// It is not `write_inode_now`, which has `I_SYNC` until the server has answered:
 /// the flusher and the sync of the superblock's shutdown wait for who has that, and
 /// neither may wait for a server.
-pub(super) async fn write_last(host: &Arc<WbInode>) {
+pub(super) async fn write_last(host: &TcbArc<WbInode>) {
     let mut failed = Ok(());
     loop {
         let sent = writeback::filemap_fdatawrite_range(host, 0, u64::MAX).await;
@@ -155,7 +156,7 @@ impl FuseConnection {
 
 impl FuseInode {
     /// The writeback state of the inode, if it has a page cache.
-    pub(super) fn host(&self) -> Option<&Arc<WbInode>> {
+    pub(super) fn host(&self) -> Option<&TcbArc<WbInode>> {
         self.pages.get()?.host()
     }
 
@@ -509,7 +510,7 @@ impl FuseHandle {
     /// back.
     pub(super) fn last_use(self: Arc<Self>) {
         let owes =
-            |host: &&Arc<WbInode>| host.state() & I_DIRTY != 0 || host.mapping_tagged_writeback();
+            |host: &&TcbArc<WbInode>| host.state() & I_DIRTY != 0 || host.mapping_tagged_writeback();
         let Some(host) = self.inode.host().filter(owes).cloned() else {
             return;
         };

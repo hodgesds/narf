@@ -355,14 +355,14 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// data in the running transaction (jbd2's `t_inode_list`). Their dirty
     /// pages are written before that transaction commits
     /// ([`Self::write_ordered_data`]).
-    ordered: IrqSafeSpinLock<Vec<Weak<super::node::Ext2Node<B>>>>,
+    ordered: IrqSafeSpinLock<Vec<TcbWeak<super::node::Ext2Node<B>>>>,
     /// The inode cache (Linux `fs/inode.c` icache): at most one live
     /// `Ext2Node` per on-disk inode, so every lookup, open, hard link and
     /// `FsInstance::root` of one inode shares one in-memory inode — and,
     /// through it, one page-cache mapping. Weak, so an unreferenced node is
     /// evicted when its last `Arc` drops (`Ext2Node::drop` removes its own
     /// entry). Never held while a node is dropped or across an `.await`.
-    icache: IrqSafeSpinLock<BTreeMap<u32, Weak<super::node::Ext2Node<B>>>>,
+    icache: IrqSafeSpinLock<BTreeMap<u32, TcbWeak<super::node::Ext2Node<B>>>>,
     /// Writes of inodes, counted per bucket of inode numbers
     /// ([`Self::note_inode_write`]).
     inode_writes: [core::sync::atomic::AtomicU64; 64],
@@ -1933,8 +1933,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     }
 
     /// The live node of `inode_no`, if any (no I/O).
-    pub(crate) fn icache_get(&self, inode_no: u32) -> Option<Arc<super::node::Ext2Node<B>>> {
-        self.icache.lock().get(&inode_no).and_then(Weak::upgrade)
+    pub(crate) fn icache_get(&self, inode_no: u32) -> Option<TcbArc<super::node::Ext2Node<B>>> {
+        self.icache.lock().get(&inode_no).and_then(TcbWeak::upgrade)
     }
 
     /// The authoritative inode for `inode_no`: the live node's cached
@@ -1962,7 +1962,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// Linux `iget_locked`: the one in-memory inode for `inode_no`, reading
     /// it from disk only when no node is live. A damaged one is recorded as
     /// a filesystem error.
-    pub async fn iget(&self, inode_no: u32) -> Result<Arc<super::node::Ext2Node<B>>, FsError> {
+    pub async fn iget(&self, inode_no: u32) -> Result<TcbArc<super::node::Ext2Node<B>>, FsError> {
         let found = self.iget_unrecorded(inode_no).await;
         self.record_bad_inode(inode_no, found).await
     }
@@ -1991,7 +1991,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     pub(crate) async fn iget_unrecorded(
         &self,
         inode_no: u32,
-    ) -> Result<Arc<super::node::Ext2Node<B>>, FsError> {
+    ) -> Result<TcbArc<super::node::Ext2Node<B>>, FsError> {
         loop {
             if let Some(node) = self.icache_get(inode_no) {
                 return Ok(node);
@@ -2055,7 +2055,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// [`Self::iget`] when the caller has just read or written `inode`. A
     /// node that became live meanwhile wins (its cached inode was refreshed
     /// by the write funnel), so two racing lookups still share one node.
-    pub(crate) fn iget_with(&self, inode_no: u32, inode: Inode) -> Arc<super::node::Ext2Node<B>> {
+    pub(crate) fn iget_with(&self, inode_no: u32, inode: Inode) -> TcbArc<super::node::Ext2Node<B>> {
         self.iget_if(inode_no, inode, None)
             .expect("no stamp to fail")
     }
@@ -2067,21 +2067,21 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         inode_no: u32,
         mut inode: Inode,
         stamp: Option<u64>,
-    ) -> Option<Arc<super::node::Ext2Node<B>>> {
+    ) -> Option<TcbArc<super::node::Ext2Node<B>>> {
         inode.ino = inode_no;
         let volume = self
             .self_weak
             .upgrade()
             .expect("ext2 iget on a volume being dropped");
         let mut icache = self.icache.lock();
-        if let Some(node) = icache.get(&inode_no).and_then(Weak::upgrade) {
+        if let Some(node) = icache.get(&inode_no).and_then(TcbWeak::upgrade) {
             return Some(node);
         }
         if stamp.is_some_and(|stamp| stamp != self.inode_write_stamp(inode_no)) {
             return None;
         }
         let node = super::node::Ext2Node::new_cached(volume, inode_no, inode);
-        icache.insert(inode_no, Arc::downgrade(&node));
+        icache.insert(inode_no, TcbArc::downgrade(&node));
         Some(node)
     }
 
@@ -2095,7 +2095,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         &self,
         inode_no: u32,
         ops: impl Into<narf_filesystem::writeback::WritebackOpsRef>,
-    ) -> Arc<WbInode> {
+    ) -> TcbArc<WbInode> {
         let incarnation = self
             .incarnations
             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -2112,7 +2112,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// device before the running transaction commits. The caller has just
     /// started the node's ordered range
     /// ([`super::node::Ext2Node::queue_ordered_range`]).
-    pub(crate) fn ordered_add(&self, node: Weak<super::node::Ext2Node<B>>) {
+    pub(crate) fn ordered_add(&self, node: TcbWeak<super::node::Ext2Node<B>>) {
         self.ordered.lock().push(node);
     }
 
@@ -2127,7 +2127,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     pub(crate) async fn write_ordered_data(&self) -> Result<(), FsError> {
         let nodes = core::mem::take(&mut *self.ordered.lock());
         let mut result = Ok(());
-        for node in nodes.iter().filter_map(Weak::upgrade) {
+        for node in nodes.iter().filter_map(TcbWeak::upgrade) {
             if let Err(error) = node.write_ordered_data().await {
                 if result.is_ok() {
                     result = Err(error);
@@ -2168,7 +2168,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .ordered
             .lock()
             .iter()
-            .filter_map(Weak::upgrade)
+            .filter_map(TcbWeak::upgrade)
             .collect();
         for node in nodes {
             node.prewrite_ordered().await;
@@ -4519,7 +4519,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 }
 
 impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         let inode =
             (*self.root_inode.lock()).expect("mounted ext2 volume lost root inode metadata");
         self.iget_with(super::EXT2_ROOT_INO, inode)

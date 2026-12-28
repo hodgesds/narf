@@ -115,7 +115,7 @@ pub struct Params {
 pub struct Workload {
     rng: Rng,
     pub model: Model,
-    root: Arc<dyn DirOps>,
+    root: TcbArc<dyn DirOps>,
     /// The filesystem's block size (`f_bsize`).
     block_size: usize,
     pub trace: Vec<String>,
@@ -127,7 +127,7 @@ fn fs(what: &str, path: &str, e: FsError) -> String {
     format!("{what} {path}: {e:?}")
 }
 
-async fn write_all(f: &Arc<dyn FileOps>, mut off: u64, mut data: &[u8]) -> Result<(), FsError> {
+async fn write_all(f: &TcbArc<dyn FileOps>, mut off: u64, mut data: &[u8]) -> Result<(), FsError> {
     while !data.is_empty() {
         let n = f.write(off, data).await?;
         if n == 0 {

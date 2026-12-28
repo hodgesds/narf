@@ -16,6 +16,7 @@
 //! quirk/init-table coverage moved with the tables to
 //! `narf_audio::hda::quirks` (smoke `audio/hda-quirks`).
 
+use narf_lib::tcb_arena::TcbArc;
 use crate::format::{pack_sdfmt, ChannelCount, HwParams, SampleFormat, SampleRate};
 use crate::hda::streams::{
     BdlEntry, StreamDescriptor, SDCTL_DEIE, SDCTL_FEIE, SDCTL_IOCE, SDCTL_RUN,
@@ -717,7 +718,7 @@ kernel_test_in!("drivers/sound", smoke_procfs_asound_vfs_lookup);
 
 // ── #37: /proc/asound/cardN/id and pcm*/sub0/* ───────────────────────
 
-fn read_proc(file: &alloc::sync::Arc<dyn narf_filesystem::FileOps>) -> alloc::string::String {
+fn read_proc(file: &TcbArc<dyn narf_filesystem::FileOps>) -> alloc::string::String {
     let mut buf = [0u8; 512];
     match crate::tests_support::poll_once(file.read(0, &mut buf)) {
         Ok(n) => alloc::string::String::from_utf8_lossy(&buf[..n]).into_owned(),

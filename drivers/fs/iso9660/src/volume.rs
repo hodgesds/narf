@@ -399,7 +399,7 @@ impl<B: BlockDevice + 'static> FsInstance for Iso9660Volume<B> {
         true
     }
 
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         let record = self.root_record();
         let volume = self
             .self_weak
@@ -407,7 +407,7 @@ impl<B: BlockDevice + 'static> FsInstance for Iso9660Volume<B> {
             .expect("Iso9660Volume::root called after drop");
         // The root is a directory, whose inode number comes from its own
         // extent, so it needs no record position.
-        Arc::new(
+        TcbArc::new(
             super::node::Iso9660Node::from_record(volume, &record, (0, 0))
                 .with_date(&self.root_date),
         )

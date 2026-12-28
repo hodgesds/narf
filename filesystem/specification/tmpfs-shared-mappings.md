@@ -47,7 +47,7 @@ it. `FileOps` offers three mmap strategies:
 mapped **borrowed** (`RegionPerms::SHARED`, so `munmap` and teardown clear
 PTEs and free nothing), "the file owns it, and must keep owning it for as
 long as any mapping of the file can exist", and the mapping-held
-`Arc<dyn FileOps>` in `mapped_file` is what guarantees that.
+`TcbArc<dyn FileOps>` in `mapped_file` is what guarantees that.
 
 `sys_mmap` reaches that path only for `MAP_SHARED` (`if fd >= 0 && flags &
 MAP_SHARED != 0`), so `MAP_PRIVATE` file mappings keep the copy semantics

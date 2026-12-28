@@ -1803,7 +1803,7 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
         self.volume.mutation_result(result)
     }
 
-    async fn create_node(&self, name: &str, is_dir: bool) -> Result<Arc<Self>, FsError> {
+    async fn create_node(&self, name: &str, is_dir: bool) -> Result<TcbArc<Self>, FsError> {
         let _path_mutation = self.names_change(&[name]);
         let result = self.create_once(name, is_dir).await;
         if self.volume.try_again(&result).await {
@@ -1812,11 +1812,11 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
         result
     }
 
-    async fn create_once(&self, name: &str, is_dir: bool) -> Result<Arc<Self>, FsError> {
+    async fn create_once(&self, name: &str, is_dir: bool) -> Result<TcbArc<Self>, FsError> {
         let _guard = self.volume.write_lock.lock().await;
         let result = self.create_locked(name, is_dir).await;
         let dirent = self.volume.mutation_result(result)?;
-        Ok(Arc::new(Self::from_dirent(self, &dirent)))
+        Ok(TcbArc::new(Self::from_dirent(self, &dirent)))
     }
 
     /// The caller has announced that the names change.
@@ -2141,7 +2141,7 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
         true
     }
 
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         // Disk-backed; sync API is unsupported. The VFS prefers
         // `lookup_async` automatically.
         None
@@ -2149,15 +2149,15 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
 
     // No synchronous answer: `lookup`'s `None` is not proof of absence, so
     // the fallible forms say so and the VFS caches nothing from them.
-    fn try_lookup(&self, _name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, _name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         Err(FsError::Unsupported)
     }
 
-    fn try_lookup_dir(&self, _name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, _name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         Err(FsError::Unsupported)
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let _guard = self.volume.write_lock.lock().await;
             self.refresh_locked().await?;
@@ -2170,15 +2170,15 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
             let parent_first = self.state.lock().first_cluster;
             let dirent = self.dirent_of(&clusters, parent_first, group);
             let node = ExfatNode::from_dirent(self, &dirent);
-            Ok(Arc::new(node) as Arc<dyn FileOps>)
+            Ok(TcbArc::new(node) as TcbArc<dyn FileOps>)
         })
     }
 
-    fn lookup_dir(&self, _name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn DirOps>> {
         None
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             let _guard = self.volume.write_lock.lock().await;
             self.refresh_locked().await?;
@@ -2192,7 +2192,7 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
             let parent_first = self.state.lock().first_cluster;
             let dirent = self.dirent_of(&clusters, parent_first, group);
             let node = ExfatNode::from_dirent(self, &dirent);
-            Ok(Arc::new(node) as Arc<dyn DirOps>)
+            Ok(TcbArc::new(node) as TcbArc<dyn DirOps>)
         })
     }
 
@@ -2241,7 +2241,7 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
         _perms: u16,
         _uid: u32,
         _gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.create(name)
     }
 
@@ -2250,16 +2250,16 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
         &'a self,
         name: &'a str,
         _attrs: narf_filesystem::NewDirAttrs,
-    ) -> FsFuture<'a, Arc<dyn DirOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         self.mkdir(name)
     }
 
-    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
-        Box::pin(async move { Ok(self.create_node(name, false).await? as Arc<dyn FileOps>) })
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
+        Box::pin(async move { Ok(self.create_node(name, false).await? as TcbArc<dyn FileOps>) })
     }
 
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
-        Box::pin(async move { Ok(self.create_node(name, true).await? as Arc<dyn DirOps>) })
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
+        Box::pin(async move { Ok(self.create_node(name, true).await? as TcbArc<dyn DirOps>) })
     }
 
     fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {

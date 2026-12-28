@@ -61,7 +61,7 @@ pub(crate) struct Parent {
 
 impl Parent {
     /// `dir`, which `file` is on the same superblock as.
-    fn of(dir: &Arc<dyn DirOps>, file: &OpenFileDescription) -> Self {
+    fn of(dir: &TcbArc<dyn DirOps>, file: &OpenFileDescription) -> Self {
         let hold = file
             .mount_reference()
             .map(|active| Arc::new(active.hold_inode(HeldInode::Dir(Arc::clone(dir)))));
@@ -369,7 +369,7 @@ impl FileName {
     /// The name of `file`, an open of `ops`, at `path`.
     fn new(
         file: &OpenFileDescription,
-        ops: &Arc<dyn FileOps>,
+        ops: &TcbArc<dyn FileOps>,
         path: Arc<str>,
         on: OpenedOn,
     ) -> Self {
@@ -437,7 +437,7 @@ impl OpenFileDescription {
 /// replaces the name.
 pub(crate) fn bind(
     file: &Arc<OpenFileDescription>,
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     path: String,
     on: OpenedOn,
     mount_root: bool,
@@ -469,10 +469,10 @@ pub(crate) fn set_object(file: &OpenFileDescription, object: Inode) {
 /// hashes it, so the link reads `<dir>/#<ino> (deleted)`.
 pub(crate) fn bind_unlinked(
     file: &Arc<OpenFileDescription>,
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     path: String,
     on: OpenedOn,
-    parent: &Arc<dyn DirOps>,
+    parent: &TcbArc<dyn DirOps>,
 ) {
     let key = deleted_key(&path);
     let mut name = FileName::new(file, ops, Arc::from(path), on);
@@ -546,21 +546,21 @@ struct CallerView {
     /// The mount that covers the directory, and the mounts below the tree.
     mounts: Vec<MountView>,
     /// The directory itself, once it is needed.
-    dir: OnceCell<Option<Arc<dyn DirOps>>>,
+    dir: OnceCell<Option<TcbArc<dyn DirOps>>>,
     /// It is the initial namespace, where the files that were opened on no
     /// mount are named.
     initial: bool,
 }
 
 /// The directory `dir` on the mount `view`.
-pub(crate) fn directory_on(view: &MountView, dir: &str) -> Option<Arc<dyn DirOps>> {
+pub(crate) fn directory_on(view: &MountView, dir: &str) -> Option<TcbArc<dyn DirOps>> {
     let (root, way) = view.way_to(dir)?;
     let found = narf_filesystem::resolve_directory_dentry_async(root, way);
     crate::handlers::poll_blocking(found)?.ok()?.directory()
 }
 
 /// Whether `one` and `two`, of one superblock, are one directory.
-fn is_same_directory(one: &Arc<dyn DirOps>, two: &Arc<dyn DirOps>) -> bool {
+fn is_same_directory(one: &TcbArc<dyn DirOps>, two: &TcbArc<dyn DirOps>) -> bool {
     let (key, other) = (one.inode_key(), two.inode_key());
     if key.ino != 0 && other.ino != 0 {
         return key == other;
@@ -704,7 +704,7 @@ fn move_tree(
     files: &[(Arc<str>, Arc<OpenFileDescription>)],
     from: &str,
     to: &str,
-    parent: &Arc<dyn DirOps>,
+    parent: &TcbArc<dyn DirOps>,
 ) {
     let parent = object::directory_key(&**parent);
     for (path, file) in files {
@@ -744,7 +744,7 @@ fn move_deleted(files: &[(Arc<str>, Arc<OpenFileDescription>)], from: &str, to: 
     }
 }
 
-fn mark_deleted(files: &[(Arc<str>, Arc<OpenFileDescription>)], parent: Option<&Arc<dyn DirOps>>) {
+fn mark_deleted(files: &[(Arc<str>, Arc<OpenFileDescription>)], parent: Option<&TcbArc<dyn DirOps>>) {
     let directory = parent.map(|dir| object::directory_key(&**dir));
     for (_, file) in files {
         let parent = parent.map(|dir| Parent::of(dir, file));
@@ -769,7 +769,7 @@ fn mark_deleted(files: &[(Arc<str>, Arc<OpenFileDescription>)], parent: Option<&
 /// `tree` says `old` may be a directory; a plain file has nothing below it
 /// and skips the subtree scan.
 /// `new_parent` is the directory that `new` is in.
-pub(crate) fn renamed(old: &str, new: &str, tree: bool, new_parent: &Arc<dyn DirOps>) {
+pub(crate) fn renamed(old: &str, new: &str, tree: bool, new_parent: &TcbArc<dyn DirOps>) {
     if old == new {
         return;
     }
@@ -793,8 +793,8 @@ pub(crate) fn renamed(old: &str, new: &str, tree: bool, new_parent: &Arc<dyn Dir
 /// `d_exchange` after `renameat2(RENAME_EXCHANGE)`: the two names swap,
 /// along with everything open below either. Each comes with its directory.
 pub(crate) fn exchanged(
-    (a, a_parent): (&str, &Arc<dyn DirOps>),
-    (b, b_parent): (&str, &Arc<dyn DirOps>),
+    (a, a_parent): (&str, &TcbArc<dyn DirOps>),
+    (b, b_parent): (&str, &TcbArc<dyn DirOps>),
 ) {
     if a == b {
         return;
@@ -813,7 +813,7 @@ pub(crate) fn exchanged(
 /// `d_delete` after a successful `unlink` or `rmdir` of `path`: the files
 /// open there stay open and read `<path> (deleted)`. `parent` is the directory
 /// it was in.
-pub(crate) fn unlinked(path: &str, parent: Option<&Arc<dyn DirOps>>) {
+pub(crate) fn unlinked(path: &str, parent: Option<&TcbArc<dyn DirOps>>) {
     let mut gone = Vec::new();
     Place::at(path, false).take_exact(path, &mut gone);
     mark_deleted(&gone, parent);

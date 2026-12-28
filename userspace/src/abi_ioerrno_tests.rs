@@ -3000,7 +3000,7 @@ kernel_test_in!(
 /// `fs/namei.c::vfs_link` opens with `if (dir->i_sb != inode->i_sb) return
 /// -EXDEV;`. NARF's `linkat`-by-fd forms — `AT_EMPTY_PATH` on an O_TMPFILE
 /// fd, and `/proc/self/fd/N` — hand the destination directory a bare
-/// `Arc<dyn FileOps>`, and MemFs stored it verbatim. So the link SUCCEEDED,
+/// `TcbArc<dyn FileOps>`, and MemFs stored it verbatim. So the link SUCCEEDED,
 /// leaving a name in one filesystem backed by an inode another one owns:
 /// its quota, its link count and its lifetime all accounted somewhere else.
 /// The errno was the smaller half of that bug.

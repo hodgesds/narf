@@ -186,7 +186,7 @@ fn wait<F: core::future::Future>(fut: F) -> F::Output {
 }
 
 /// Write the staged image through the mounted ESP's root and fsync it.
-fn stage(root: &Arc<dyn DirOps>, payload: &[u8]) -> Result<(), &'static str> {
+fn stage(root: &TcbArc<dyn DirOps>, payload: &[u8]) -> Result<(), &'static str> {
     let file = wait(root.create(IMAGE_NAME)).map_err(|_| "create on the mounted ESP failed")?;
     let mut done = 0;
     for chunk in payload.chunks(64 * 1024) {

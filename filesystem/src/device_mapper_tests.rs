@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Device-mapper ABI lifecycle and secret-buffer regression tests.
+use narf_lib::tcb_arena::TcbArc;
 use super::control::*;
 use super::*;
 use crate::IoctlContext;
@@ -363,7 +364,7 @@ impl Drop for BootRootFixture {
 fn dm_count() -> usize {
     DEVICES.lock().len()
 }
-fn link_target(file: &Arc<dyn FileOps>) -> String {
+fn link_target(file: &TcbArc<dyn FileOps>) -> String {
     let mut buf = [0u8; 256];
     let n = narf_scheduler::block_on_spin(file.read(0, &mut buf)).unwrap_or(0);
     String::from_utf8_lossy(&buf[..n]).into_owned()

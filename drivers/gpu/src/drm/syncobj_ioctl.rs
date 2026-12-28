@@ -567,7 +567,7 @@ impl core::fmt::Debug for EventFds {
 pub(super) struct EventFd {
     pub point: u64,
     pub available: bool,
-    pub file: Arc<dyn FileOps>,
+    pub file: TcbArc<dyn FileOps>,
 }
 
 impl EventFds {
@@ -644,7 +644,7 @@ impl EventFd {
     }
 }
 
-fn signal_file(file: Arc<dyn FileOps>) {
+fn signal_file(file: TcbArc<dyn FileOps>) {
     if !file.signal_eventfd() {
         // What write(2) does, on whichever CPU the writer runs.
         narf_scheduler::spawn_with_spec(
@@ -656,7 +656,7 @@ fn signal_file(file: Arc<dyn FileOps>) {
     }
 }
 
-pub(crate) async fn signal_eventfd(fence: TcbArc<dyn so::DmaFence>, file: Arc<dyn FileOps>) {
+pub(crate) async fn signal_eventfd(fence: TcbArc<dyn so::DmaFence>, file: TcbArc<dyn FileOps>) {
     while !fence.is_signalled() {
         if Arc::strong_count(&file) == 1 {
             return;
@@ -756,7 +756,7 @@ impl SyncobjFile {
 
 /// A syncobj fd for `core`, for callers that mint one themselves
 /// (`AMDGPU_FENCE_TO_HANDLE_GET_SYNCOBJ_FD`).
-pub fn syncobj_file(core: narf_lib::tcb_arena::TcbArc<SyncObjCore>) -> Arc<dyn FileOps> {
+pub fn syncobj_file(core: narf_lib::tcb_arena::TcbArc<SyncObjCore>) -> TcbArc<dyn FileOps> {
     // Shared header: installed into the caller's fd table.
     narf_filesystem::ioctl_domain::shared_file(SyncobjFile { core })
 }

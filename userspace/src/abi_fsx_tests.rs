@@ -17,6 +17,7 @@
 //! placeholder derived from the fd's `FileOps` type, so an open MemFs fd is
 //! enough to reach the success path.
 
+use narf_lib::tcb_arena::TcbArc;
 use crate::abi_test_support::*;
 
 // ENODATA is the wire value the xattr handlers use for "no such attribute";
@@ -4116,7 +4117,7 @@ fn mount_fuse(target: &[u8], options: &str) -> Option<i64> {
 
 /// [`mount_fuse`] on the connection of `dev`.
 fn mount_fuse_on(
-    dev: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    dev: TcbArc<dyn narf_filesystem::FileOps>,
     target: &[u8],
     options: &str,
 ) -> Option<i64> {
@@ -4363,7 +4364,7 @@ fn fuse_lookup(
     dir: &dyn narf_filesystem::DirOps,
     name: &str,
     perms: u32,
-) -> Option<alloc::sync::Arc<dyn narf_filesystem::FileOps>> {
+) -> Option<TcbArc<dyn narf_filesystem::FileOps>> {
     use core::task::{Context, Poll, Waker};
     use narf_filesystem::fuse::{
         pod_as_bytes, pod_from_bytes, FuseAttr, FuseEntryOut, FuseInHeader, FuseOutHeader, S_IFREG,
@@ -8117,7 +8118,7 @@ kernel_test_in!("syscall_abi", smoke_abi_fsx_link_without_link_op_is_eperm);
 struct AlwaysReadOnlyFs(narf_filesystem::MemFs);
 
 impl narf_filesystem::FsInstance for AlwaysReadOnlyFs {
-    fn root(&self) -> alloc::sync::Arc<dyn narf_filesystem::DirOps> {
+    fn root(&self) -> TcbArc<dyn narf_filesystem::DirOps> {
         self.0.root()
     }
     fn name(&self) -> &str {

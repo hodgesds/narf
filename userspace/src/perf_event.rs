@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use crate::errno::to_ret as errno_ret;
 use crate::errno::*;
 use crate::fd::{self, FdEntry};
@@ -1908,7 +1909,7 @@ struct PerfEventFile {
     group_members: IrqSafeSpinLock<Vec<Sibling>>,
     // A member keeps its leader's open-file description alive. The leader
     // holds only weak member links, so this cannot form a reference cycle.
-    _group_leader: Option<Arc<dyn FileOps>>,
+    _group_leader: Option<TcbArc<dyn FileOps>>,
     /// `perf_group_detach`: this sibling has left its leader and is a group of
     /// its own.
     group_detached: AtomicBool,
@@ -1921,7 +1922,7 @@ struct PerfEventFile {
 
 /// An entry of [`PerfEventFile::group_members`].
 struct Sibling {
-    file: Weak<dyn FileOps>,
+    file: TcbWeak<dyn FileOps>,
     event: core::ptr::NonNull<PerfEventFile>,
 }
 
@@ -1988,7 +1989,7 @@ struct PerfRing {
 /// target's ring is not that one. A mapping of the ring holds that event, so
 /// this need not.
 struct OutputTarget {
-    file: Weak<dyn FileOps>,
+    file: TcbWeak<dyn FileOps>,
     ring: Weak<PerfRing>,
 }
 
@@ -4393,7 +4394,7 @@ impl PerfEventFile {
             && self.push_record(&record, RecordIdentity { pid, tid, now })
     }
 
-    fn member_files(&self) -> Vec<Arc<dyn FileOps>> {
+    fn member_files(&self) -> Vec<TcbArc<dyn FileOps>> {
         self.group_members
             .lock()
             .iter()
@@ -4402,7 +4403,7 @@ impl PerfEventFile {
     }
 
     /// `event`, which the open file `file` is, joins this leader's group.
-    fn add_group_member(&self, file: &Arc<dyn FileOps>, event: &Arc<PerfEventFile>) {
+    fn add_group_member(&self, file: &TcbArc<dyn FileOps>, event: &Arc<PerfEventFile>) {
         self.group_members.lock().push(Sibling {
             file: Arc::downgrade(file),
             event: core::ptr::NonNull::from(&**event),
@@ -4515,7 +4516,7 @@ pub(crate) type TaskFdAnswer = (u32, u32, Option<alloc::string::String>);
 /// the descriptor and the tracepoint's name (`bpf_get_perf_event_info`).
 /// `narf-tracing`'s own events have none. `ENOENT` for an event without a
 /// program. `None` for another file.
-pub(crate) fn bpf_task_fd_query(ops: &Arc<dyn FileOps>) -> Option<Result<TaskFdAnswer, i64>> {
+pub(crate) fn bpf_task_fd_query(ops: &TcbArc<dyn FileOps>) -> Option<Result<TaskFdAnswer, i64>> {
     let event = as_perf_event(ops)?;
     let Some(prog) = bpf::program_of(event) else {
         return Some(Err(ENOENT));
@@ -6075,7 +6076,7 @@ fn flush_samples_of(cpus: [usize; 2]) {
 /// event took go to its ring first, as Linux's overflow handler has put them
 /// there: the ring can outlast the event, in a mapping or as another event's.
 /// Not with a lock held.
-pub(crate) fn note_close(ops: &Arc<dyn FileOps>) {
+pub(crate) fn note_close(ops: &TcbArc<dyn FileOps>) {
     if ACTIVE_PERF_EVENTS.load(Ordering::Relaxed) != 0 && as_perf_event(ops).is_some() {
         drain_irq_samples();
     }
@@ -6390,7 +6391,7 @@ pub(crate) fn software_clock_left_for_test(fd_num: u32) -> Option<u64> {
 /// its counter, while `PERF_EVENT_IOC_PERIOD` was under way or not.
 #[cfg(feature = "kernel-test")]
 pub(crate) fn period_left_kept_for_test(
-    file: &Arc<dyn FileOps>,
+    file: &TcbArc<dyn FileOps>,
     period_reset: bool,
 ) -> Option<u64> {
     let event = as_perf_event(file)?;
@@ -6480,7 +6481,7 @@ fn event_group_id(event: &PerfEventFile) -> u64 {
     event.leader_event().map_or(event.id, |leader| leader.id)
 }
 
-fn as_perf_event(file: &Arc<dyn FileOps>) -> Option<&PerfEventFile> {
+fn as_perf_event(file: &TcbArc<dyn FileOps>) -> Option<&PerfEventFile> {
     file.as_any()
         .and_then(|any| any.downcast_ref::<PerfEventFile>())
 }
@@ -7866,7 +7867,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             return;
         }
     }
-    let ops: Arc<dyn FileOps> = file.clone();
+    let ops: TcbArc<dyn FileOps> = file.clone();
     {
         let mut registry = PERF_EVENT_REGISTRY.lock();
         // "Check if the @cpu we're creating an event for is online", where its

@@ -58,7 +58,7 @@ impl FileOps for FakeRenderNode {
     fn drm_prime_export_file(
         &self,
         handle: u32,
-    ) -> Result<Arc<dyn FileOps>, narf_filesystem::FsError> {
+    ) -> Result<TcbArc<dyn FileOps>, narf_filesystem::FsError> {
         if handle != FAKE_GEM_HANDLE {
             return Err(narf_filesystem::FsError::NotFound);
         }
@@ -194,7 +194,7 @@ impl FileOps for FakePlain {
     }
 }
 
-fn install_ops(ops: Arc<dyn FileOps>) -> Option<u32> {
+fn install_ops(ops: TcbArc<dyn FileOps>) -> Option<u32> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {

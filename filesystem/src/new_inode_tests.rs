@@ -7,6 +7,7 @@
 
 #![cfg(any(test, feature = "kernel-test"))]
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 
@@ -66,7 +67,7 @@ struct PlainDir {
 }
 
 impl DirOps for PlainDir {
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         let file = self.file.lock().clone()?;
         Some(file)
     }
@@ -75,12 +76,12 @@ impl DirOps for PlainDir {
         Box::new(core::iter::empty())
     }
 
-    fn create<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, _name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         let file = Arc::new(PlainFile {
             answer: self.answer,
         });
         *self.file.lock() = Some(Arc::clone(&file));
-        Box::pin(async move { Ok(file as Arc<dyn FileOps>) })
+        Box::pin(async move { Ok(file as TcbArc<dyn FileOps>) })
     }
 
     fn unlink<'a>(&'a self, _name: &'a str) -> FsFuture<'a, ()> {

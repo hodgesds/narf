@@ -36,7 +36,7 @@ struct CountDir {
 }
 
 impl DirOps for CountDir {
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         None
     }
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -54,7 +54,7 @@ struct CountFs {
 }
 
 impl FsInstance for CountFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         self.root.clone()
     }
     fn name(&self) -> &str {
@@ -199,7 +199,7 @@ kernel_test_in!(
 /// A filesystem that counts its `syncfs` calls and serves the names of a
 /// tmpfs directory, for files a test maps or runs.
 struct CountFilesDir {
-    files: Arc<dyn DirOps>,
+    files: TcbArc<dyn DirOps>,
     syncs: AtomicUsize,
 }
 
@@ -210,7 +210,7 @@ impl core::fmt::Debug for CountFilesDir {
 }
 
 impl DirOps for CountFilesDir {
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         self.files.lookup(name)
     }
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -233,7 +233,7 @@ impl core::fmt::Debug for CountFilesFs {
 }
 
 impl FsInstance for CountFilesFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         self.root.clone()
     }
     fn name(&self) -> &str {

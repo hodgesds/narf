@@ -489,13 +489,13 @@ impl<B: BlockDevice + 'static> UdfVolume<B> {
 }
 
 impl<B: BlockDevice + 'static> FsInstance for UdfVolume<B> {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         let volume = self
             .self_weak
             .upgrade()
             .expect("UdfVolume::root called after drop");
         let icb = self.root_icb;
-        Arc::new(super::node::UdfNode::root_from_icb(
+        TcbArc::new(super::node::UdfNode::root_from_icb(
             volume,
             icb,
             self.root_entry,

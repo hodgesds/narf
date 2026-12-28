@@ -1032,7 +1032,7 @@ async fn balance_dirty_pages(wb: &TcbArc<BackingDevInfo>, task: &TaskThrottle, p
 /// few atomic reads; every `nr_dirtied_pause` pages it checks the dirty
 /// limits, starts background writeback past the background threshold and
 /// makes the caller wait once dirty memory nears the dirty threshold.
-pub async fn balance_dirty_pages_ratelimited(inode: &Arc<WbInode>) {
+pub async fn balance_dirty_pages_ratelimited(inode: &TcbArc<WbInode>) {
     let wb = inode.bdi();
     let task = current_throttle();
     let mut ratelimit = task.nr_dirtied_pause.load(Ordering::Relaxed);

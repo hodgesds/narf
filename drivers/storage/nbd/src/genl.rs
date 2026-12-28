@@ -13,6 +13,7 @@
 //! The generic netlink family `nbd`, through which `nbd-client` and others
 //! connect devices without a process that stays.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -146,7 +147,7 @@ impl<'a> Attributes<'a> {
     }
 
     /// The sockets of the caller that the request names.
-    fn sockets(&self) -> Result<Vec<Arc<dyn FileOps>>, i32> {
+    fn sockets(&self) -> Result<Vec<TcbArc<dyn FileOps>>, i32> {
         let mut found = Vec::new();
         for (kind, item) in attributes(self.get(ATTR_SOCKETS).unwrap_or(&[])) {
             if kind != SOCK_ITEM {

@@ -12,7 +12,7 @@ use narf_filesystem::{FileOps, FsInstance};
 use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
-type File = Arc<dyn FileOps>;
+type File = TcbArc<dyn FileOps>;
 type Outcome = Result<(), &'static str>;
 
 fn result(r: Outcome) -> TestResult {

@@ -462,7 +462,7 @@ fn expected_big() -> alloc::vec::Vec<u8> {
 
 /// Read all of `file` from offset 0 as `task`, driving the read by hand.
 fn read_whole(
-    file: &Arc<dyn narf_filesystem::FileOps>,
+    file: &TcbArc<dyn narf_filesystem::FileOps>,
     task: u64,
 ) -> Result<alloc::vec::Vec<u8>, FsError> {
     set_task(task);

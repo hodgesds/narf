@@ -11,6 +11,7 @@
 pub(crate) mod read;
 pub(crate) mod syscalls;
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -89,7 +90,7 @@ struct Opened {
     /// It is where the file is, also after a rename, and keeps the file and the
     /// superblock, as `path_get` does.
     place: Description,
-    ops: Arc<dyn FileOps>,
+    ops: TcbArc<dyn FileOps>,
     object: Inode,
     mount_id: Option<u64>,
     /// The path that the event happened at.

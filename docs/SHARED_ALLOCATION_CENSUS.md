@@ -275,8 +275,7 @@ waker with the list locked.
   `Vec`/`BTreeMap`/`Arc` storage): modules 0, bus 0,
   scheduler 0. Tree-wide remainder is concentrated in
   drivers/bluetooth/wireless device-private registries and
-  test capture statics, plus singleton `Arc<dyn FileOps>`
-  roots in filesystem — device-private storage keyed to
+  test capture statics — device-private storage keyed to
   its owning domain is correct ownership; the cross-domain
   subset is the sibling shared-registry programme, not
   silently claimed here. `frame_tcb_tagged` stays false
@@ -343,12 +342,29 @@ waker with the list locked.
   payloads and `NetdevWatchdog` weaks, and the wireless
   `WirelessNetIface` registry payload, moved to
   `TcbArc`/`TcbWeak` with their device objects (ath11k
-  netdevs, iwlwifi devices/children). Writeback hosts are
-  `WritebackOpsRef`: arena volumes by `TcbWeak`, plain-`Arc`
-  inode nodes (ext2/FUSE) by `Weak` — inode nodes stay on
-  the tree-wide `Arc<dyn FileOps>`/`Arc<dyn DirOps>` seam,
-  which is the named remainder of this closure, not a
-  silently-claimed migration.
+  netdevs, iwlwifi devices/children).
+- **Inode seam closed.** Inode nodes are
+  `TcbArc<dyn FileOps>`/`TcbArc<dyn DirOps>` tree-wide —
+  creation, dentry/inode caches (ext2 icache and ordered
+  list, FUSE inode table, memfs/overlay/bpffs trees, btrfs/
+  fat/exfat/minix/iso9660/9p/jffs2/ubifs/squashfs/udf nodes),
+  singleton devfs/procfs/sysfs/debugfs/cgroupfs roots, and
+  every fd-table/epoll/fasync/mapped-file weak
+  (`TcbWeak<dyn FileOps>`). Plain/qualified
+  `Arc<dyn FileOps|DirOps>` and `Weak<dyn FileOps|DirOps>`
+  greps over `*.rs` are 0, test and host code included — no
+  exceptions. Clone/drop touches only the arena refcount
+  block, so it is safe from any domain; that is also the
+  installed-file header contract (`ioctl_domain::shared_file`
+  is now just the explicit spelling, no FRAME crossing, and
+  install refuses only a non-arena header). Writeback hosts
+  are `WritebackOpsRef(TcbWeak<dyn InodeWritebackOps>)` —
+  arena volumes and arena inode nodes (ext2/FUSE) alike, the
+  plain-`Weak` variant deleted — and `WbInode` itself is
+  `TcbArc` on the superblock dirty lists. Interior shared
+  objects a node retains (superblock/volume, page cache,
+  mmap anchors) keep their own censused ownership; the node
+  payload and header are arena.
 ## Timers and waits
 
 A task that sleeps, waits or defers a free enters something into a structure

@@ -6,6 +6,7 @@
 //! which events each call raises, in which order (inotify(7),
 //! `include/linux/fsnotify.h`).
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -288,7 +289,7 @@ struct Unnumbered {
 }
 
 impl DirOps for Unnumbered {
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         None
     }
 
@@ -328,7 +329,7 @@ kernel_test_in!(
 fn smoke_abi_fanotify_evictable_mark_without_an_inode_number() -> TestResult {
     use crate::fsnotify::hooks::Target;
     use crate::fsnotify::object::directory_key;
-    let dir: Arc<dyn DirOps> = Arc::new(Unnumbered { _kept: 1 });
+    let dir: TcbArc<dyn DirOps> = Arc::new(Unnumbered { _kept: 1 });
     let mut target = Target::new(
         crate::handlers::directory_file(Arc::clone(&dir)),
         None,

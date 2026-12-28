@@ -106,7 +106,7 @@ impl narf_filesystem::procfs::ProcFile for ProcModulesFile {
         render_all(&(self.snapshot)(), false).into_bytes()
     }
 
-    fn open(&self, ino: u64, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open(&self, ino: u64, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         // `modules_open`: `m->private = kallsyms_show_value(file->f_cred)
         // ? NULL : (void *)8ul`. This runs in the opener's context, so
         // `caller_capable` is the opener's credential.

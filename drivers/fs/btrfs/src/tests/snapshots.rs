@@ -52,7 +52,7 @@ fn mount_id(dev: &TcbArc<WritableSparseDevice>, id: u64) -> Result<Vol, FsError>
 
 /// Every regular file under `dir` (not crossing into nested subvolumes,
 /// which `lookup_dir` reaches as a different tree), path → content.
-fn collect(dir: &Arc<dyn DirOps>, prefix: &str, out: &mut BTreeMap<String, Vec<u8>>) -> bool {
+fn collect(dir: &TcbArc<dyn DirOps>, prefix: &str, out: &mut BTreeMap<String, Vec<u8>>) -> bool {
     let mut cursor = 0usize;
     loop {
         let Some(Ok(batch)) = poll_once(dir.enumerate_async(cursor, 256)) else {
@@ -261,7 +261,7 @@ pub(super) fn check_ref_counts(vol: &Vol) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn workload(root: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+fn workload(root: &TcbArc<dyn DirOps>) -> Result<(), &'static str> {
     let pkg = poll_once(root.lookup_dir_async("usr"))
         .and_then(Result::ok)
         .and_then(|usr| poll_once(usr.lookup_dir_async("lib")).and_then(Result::ok))

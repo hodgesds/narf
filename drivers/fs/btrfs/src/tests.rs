@@ -2147,7 +2147,7 @@ fn drop_deleted_subvolumes<B: narf_block::BlockDevice + 'static>(vol: &BtrfsVolu
     poll_once(vol.clean_dead_roots()).is_some()
 }
 
-fn read_all(file: &alloc::sync::Arc<dyn narf_filesystem::FileOps>, size: usize) -> Option<Vec<u8>> {
+fn read_all(file: &TcbArc<dyn narf_filesystem::FileOps>, size: usize) -> Option<Vec<u8>> {
     let mut buf = alloc::vec![0u8; size];
     match poll_once(file.read(0, &mut buf))? {
         Ok(n) => {
@@ -5199,7 +5199,7 @@ kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_write_fst_maintenance);
 // ── Namespace mutations (create / unlink) ──────────────────────────
 
 /// Sorted entry names of a directory (via `enumerate_async`).
-fn dir_names(dir: &Arc<dyn narf_filesystem::DirOps>) -> Vec<alloc::string::String> {
+fn dir_names(dir: &TcbArc<dyn narf_filesystem::DirOps>) -> Vec<alloc::string::String> {
     match poll_once(dir.enumerate_async(0, 1024)) {
         Some(Ok(e)) => e.into_iter().map(|(n, _)| n).collect(),
         _ => Vec::new(),
@@ -11761,7 +11761,7 @@ fn smoke_btrfs_link_new_name() -> TestResult {
         Err(_) => return TestResult::Fail("fst fixture failed to mount"),
     };
     let root = vol.root();
-    let nlink = |f: &Arc<dyn narf_filesystem::FileOps>| {
+    let nlink = |f: &TcbArc<dyn narf_filesystem::FileOps>| {
         poll_once(f.statx_async(0, 0x7ff))
             .and_then(|r| r.ok())
             .map(|sx| sx.nlink)
@@ -13052,7 +13052,7 @@ async fn join2<A: core::future::Future, C: core::future::Future>(
 
 /// Write `count` files named `{prefix}-{i}` of 16 KiB each through `dir`.
 async fn write_files(
-    dir: Arc<dyn narf_filesystem::DirOps>,
+    dir: TcbArc<dyn narf_filesystem::DirOps>,
     prefix: &str,
     count: u8,
 ) -> Result<(), FsError> {
@@ -13065,7 +13065,7 @@ async fn write_files(
 }
 
 /// Check every `{prefix}-{i}` file `write_files` produced.
-fn files_intact(dir: &Arc<dyn narf_filesystem::DirOps>, prefix: &str, count: u8) -> bool {
+fn files_intact(dir: &TcbArc<dyn narf_filesystem::DirOps>, prefix: &str, count: u8) -> bool {
     (0..count).all(|i| {
         let Some(Ok(f)) = poll_once(dir.lookup_async(&alloc::format!("{prefix}-{i}"))) else {
             return false;
@@ -13142,7 +13142,7 @@ fn smoke_btrfs_shared_instance_views() -> TestResult {
         let file = poll_once(dir.lookup_async(name))?.ok()?;
         Some(file.inode_key())
     };
-    let in_view = |view: &Arc<dyn narf_filesystem::DirOps>, name: &str| {
+    let in_view = |view: &TcbArc<dyn narf_filesystem::DirOps>, name: &str| {
         let file = poll_once(view.lookup_async(name))?.ok()?;
         Some(file.inode_key())
     };
@@ -13274,7 +13274,7 @@ fn smoke_btrfs_shared_instance_nvme() -> TestResult {
 }
 
 /// [`files_intact`] for a device whose I/O completes asynchronously.
-fn files_intact_blocking(dir: &Arc<dyn narf_filesystem::DirOps>, prefix: &str, count: u8) -> bool {
+fn files_intact_blocking(dir: &TcbArc<dyn narf_filesystem::DirOps>, prefix: &str, count: u8) -> bool {
     (0..count).all(|i| {
         narf_scheduler::block_on(async {
             let f = dir.lookup_async(&alloc::format!("{prefix}-{i}")).await?;
@@ -13725,7 +13725,7 @@ fn size_invariants(vol: &SyncVol, ino: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn read_back(file: &Arc<dyn narf_filesystem::FileOps>, len: usize) -> Option<Vec<u8>> {
+fn read_back(file: &TcbArc<dyn narf_filesystem::FileOps>, len: usize) -> Option<Vec<u8>> {
     read_all(file, len + 4096)
 }
 
@@ -13745,7 +13745,7 @@ impl SizeCase {
         &self,
         name: &str,
         data: &[u8],
-    ) -> Result<Arc<dyn narf_filesystem::FileOps>, &'static str> {
+    ) -> Result<TcbArc<dyn narf_filesystem::FileOps>, &'static str> {
         use narf_filesystem::FsInstance;
         let f = match poll_once(self.vol.root().create(name)) {
             Some(Ok(f)) => f,
@@ -15536,7 +15536,7 @@ kernel_test_in!(
 /// over `file`.
 fn fuzz_op<'a>(
     kind: u8,
-    file: &'a Arc<dyn narf_filesystem::FileOps>,
+    file: &'a TcbArc<dyn narf_filesystem::FileOps>,
     data: &'a [u8],
 ) -> core::pin::Pin<
     alloc::boxed::Box<dyn core::future::Future<Output = Result<(), FsError>> + Send + 'a>,

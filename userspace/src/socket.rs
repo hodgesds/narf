@@ -25,6 +25,7 @@
 //! when the IP stack lands — `dispatch_op` switches on family,
 //! everything below shares the SocketFile/FdEntry plumbing.
 
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use crate::errno;
 use crate::perf_event::KernelCharge;
 use alloc::boxed::Box;
@@ -5263,7 +5264,7 @@ impl narf_filesystem::stream_socket::StreamSocket for SocketFile {
         self.keepers.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn let_go(&self, file: &Arc<dyn FileOps>) {
+    fn let_go(&self, file: &TcbArc<dyn FileOps>) {
         if self.keepers.fetch_sub(1, Ordering::AcqRel) == 1 {
             crate::fd::release_unopened(file);
         }
@@ -10197,7 +10198,7 @@ impl SocketFile {
             let owner = self
                 .self_weak
                 .upgrade()
-                .map(|s| s as Arc<dyn narf_filesystem::FileOps>);
+                .map(|s| s as TcbArc<dyn narf_filesystem::FileOps>);
             let result = match name {
                 crate::xdp_socket::XDP_UMEM_REG => crate::xdp_socket::parse_xdp_umem_reg(value)
                     .ok_or(crate::xdp_socket::XdpOpError::InvalidArg)
@@ -16814,7 +16815,7 @@ fn smoke_unix_path_walk_holds_no_socket_lock() -> TestResult {
         fn ino(&self) -> u64 {
             2
         }
-        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -16829,12 +16830,12 @@ fn smoke_unix_path_walk_holds_no_socket_lock() -> TestResult {
         fn ino(&self) -> u64 {
             1
         }
-        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
         // Async only, like an on-disk filesystem's directories.
-        fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
-            let found = (name == "sub").then(|| self.sub.clone() as Arc<dyn DirOps>);
+        fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
+            let found = (name == "sub").then(|| self.sub.clone() as TcbArc<dyn DirOps>);
             Box::pin(async move {
                 let sockets = WALK_SOCKETS.lock().clone();
                 WALKS.fetch_add(1, Ordering::Relaxed);
@@ -16854,7 +16855,7 @@ fn smoke_unix_path_walk_holds_no_socket_lock() -> TestResult {
 
     struct Fs(Arc<Root>);
     impl FsInstance for Fs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             self.0.clone()
         }
         fn name(&self) -> &str {
@@ -17158,7 +17159,7 @@ fn smoke_unix_dgram_scm_rights_delivers_per_datagram() -> TestResult {
     ) {
         return TestResult::Fail("failed to bind AF_UNIX datagram receiver");
     }
-    let passed: Arc<dyn FileOps> = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    let passed: TcbArc<dyn FileOps> = SocketFile::new(AF_UNIX, SOCK_STREAM);
     let passed_right = ScmRightsFile {
         ops: passed.clone(),
         status_flags: 0,
@@ -17203,7 +17204,7 @@ fn smoke_unix_dgram_peek_duplicates_scm_rights() -> TestResult {
     ) {
         return TestResult::Fail("failed to bind peek-fds datagram receiver");
     }
-    let passed: Arc<dyn FileOps> = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    let passed: TcbArc<dyn FileOps> = SocketFile::new(AF_UNIX, SOCK_STREAM);
     let right = ScmRightsFile {
         ops: passed.clone(),
         status_flags: 0,
@@ -19065,7 +19066,7 @@ fn smoke_unix_sendmsg_targets_reader_and_preserves_fallback() -> TestResult {
         rx: Arc::new(RingBuf::new()),
         local_addr: None,
     };
-    let passed: Arc<dyn FileOps> = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    let passed: TcbArc<dyn FileOps> = SocketFile::new(AF_UNIX, SOCK_STREAM);
     let result = (|| {
         tx.set_owner(READER);
         crate::handlers::register_io_waiter(READER, counting_waker(&reader));
@@ -19968,7 +19969,7 @@ fn queued(file: ScmRightsFile) -> scm::QueuedRights {
 
 fn smoke_unix_stream_rights_follow_byte_boundaries() -> TestResult {
     let ring = RingBuf::new();
-    let passed: Arc<dyn FileOps> = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    let passed: TcbArc<dyn FileOps> = SocketFile::new(AF_UNIX, SOCK_STREAM);
     let passed_right = ScmRightsFile {
         ops: passed.clone(),
         status_flags: 0,
@@ -20008,8 +20009,8 @@ kernel_test_in!(
 
 fn smoke_unix_stream_multiple_rights_batches_preserve_order() -> TestResult {
     let ring = RingBuf::new();
-    let first: Arc<dyn FileOps> = SocketFile::new(AF_UNIX, SOCK_STREAM);
-    let second: Arc<dyn FileOps> = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    let first: TcbArc<dyn FileOps> = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    let second: TcbArc<dyn FileOps> = SocketFile::new(AF_UNIX, SOCK_STREAM);
     let first_right = ScmRightsFile {
         ops: first.clone(),
         status_flags: 0,

@@ -17,7 +17,7 @@ use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 type Device = TcbArc<WritableSparseDevice>;
-type Dir = Arc<dyn DirOps>;
+type Dir = TcbArc<dyn DirOps>;
 type Items = Vec<(BtrfsKey, Vec<u8>)>;
 type Outcome = Result<(), &'static str>;
 
@@ -40,7 +40,7 @@ fn mount(device: &Device) -> Result<Vol, &'static str> {
     mount_writable(device.clone()).map_err(|_| "the image did not mount")
 }
 
-fn create(dir: &Dir, name: &str) -> Result<Arc<dyn FileOps>, &'static str> {
+fn create(dir: &Dir, name: &str) -> Result<TcbArc<dyn FileOps>, &'static str> {
     done(poll_once(dir.create(name)), "create failed")
 }
 

@@ -141,7 +141,7 @@ struct FatMount<B: BlockDevice + 'static>(narf_lib::tcb_arena::TcbArc<volume::Fa
 
 #[cfg(feature = "builtin")]
 impl<B: BlockDevice + 'static> FsInstance for FatMount<B> {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         self.0.root()
     }
     fn name(&self) -> &str {

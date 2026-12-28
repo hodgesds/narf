@@ -217,7 +217,7 @@ macro_rules! with_clean_registry {
 // ── Smoke 1: full path — register → DevDir lookup → read ─────────────
 //
 // 1. Register FakeBlockDevice as "fake0".
-// 2. Obtain the DevFs root and call lookup("fake0") → Arc<dyn FileOps>.
+// 2. Obtain the DevFs root and call lookup("fake0") → TcbArc<dyn FileOps>.
 // 3. Read 512 bytes at offset 0 via FileOps::read.
 // 4. Verify 512 bytes returned matching the fake's LBA-0 backing.
 // 5. Verify read_count == 1 (one driver dispatch).

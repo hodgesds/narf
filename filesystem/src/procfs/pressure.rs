@@ -42,6 +42,7 @@
 //! Linux ref: `kernel/sched/psi.c` (`psi_show`, `psi_trigger_create`)
 //! and `Documentation/accounting/psi.rst`.
 
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -177,14 +178,14 @@ impl ProcPressureDir {
 
     /// `FileOps` for a named child, or `None` if the name is not one of
     /// the three PSI resources.
-    fn child(name: &str) -> Option<Arc<dyn FileOps>> {
+    fn child(name: &str) -> Option<TcbArc<dyn FileOps>> {
         let ino = super::proc_static_ino(Self::dir_ino(), name);
         Resource::from_name(name).map(|res| {
-            Arc::new(ProcPressureFile {
+            TcbArc::new(ProcPressureFile {
                 res,
                 ino,
                 readiness: narf_lib::readiness::Readiness::new(POLL_OUT),
-            }) as Arc<dyn FileOps>
+            }) as TcbArc<dyn FileOps>
         })
     }
 }
@@ -196,7 +197,7 @@ impl DirOps for ProcPressureDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         super::proc_attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         Self::child(name)
     }
 
@@ -301,7 +302,7 @@ kernel_test_in!("filesystem/procfs", smoke_pressure_psi_param);
 /// `/proc/pressure` resolves through the root as a directory and its
 /// three children resolve to files.
 fn smoke_pressure_dir_resolves_via_root() -> TestResult {
-    let root: Arc<dyn DirOps> = Arc::new(ProcRoot);
+    let root: TcbArc<dyn DirOps> = TcbArc::new(ProcRoot);
     let dir = match root.lookup_dir("pressure") {
         Some(d) => d,
         None => return TestResult::Fail("pressure dir lookup_dir returned None"),

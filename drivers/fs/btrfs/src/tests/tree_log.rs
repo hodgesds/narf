@@ -56,26 +56,26 @@ fn mount(device: &TcbArc<WritableSparseDevice>) -> Result<Vol, &'static str> {
     mount_writable(device.clone()).map_err(|_| "the image did not mount")
 }
 
-fn create(dir: &Arc<dyn DirOps>, name: &str) -> Result<Arc<dyn FileOps>, &'static str> {
+fn create(dir: &TcbArc<dyn DirOps>, name: &str) -> Result<TcbArc<dyn FileOps>, &'static str> {
     poll_once(dir.create(name))
         .and_then(|r| r.ok())
         .ok_or("create failed")
 }
 
-fn lookup(vol: &Vol, name: &str) -> Result<Arc<dyn FileOps>, &'static str> {
+fn lookup(vol: &Vol, name: &str) -> Result<TcbArc<dyn FileOps>, &'static str> {
     poll_once(vol.root().lookup_async(name))
         .and_then(|r| r.ok())
         .ok_or("lookup failed")
 }
 
-fn put(file: &Arc<dyn FileOps>, offset: u64, data: &[u8]) -> Result<(), &'static str> {
+fn put(file: &TcbArc<dyn FileOps>, offset: u64, data: &[u8]) -> Result<(), &'static str> {
     match poll_once(file.write(offset, data)) {
         Some(Ok(n)) if n == data.len() => Ok(()),
         _ => Err("write failed"),
     }
 }
 
-fn fsync(file: &Arc<dyn FileOps>) -> Result<(), &'static str> {
+fn fsync(file: &TcbArc<dyn FileOps>) -> Result<(), &'static str> {
     match poll_once(file.fsync(false)) {
         Some(Ok(())) => Ok(()),
         Some(Err(_)) => Err("fsync failed"),
@@ -92,7 +92,7 @@ fn sync(vol: &Vol) -> Result<(), &'static str> {
 
 /// The file holds exactly `want`, and every sector of it matches its
 /// checksum in the committed checksum tree.
-fn holds(vol: &Vol, file: &Arc<dyn FileOps>, want: &[u8]) -> Result<(), &'static str> {
+fn holds(vol: &Vol, file: &TcbArc<dyn FileOps>, want: &[u8]) -> Result<(), &'static str> {
     if file.stat().size != want.len() as u64 {
         return Err("the file has the wrong size");
     }
@@ -930,8 +930,8 @@ kernel_test_in!(
 /// logs a directory.
 fn log_a_directory_index(
     vol: &Vol,
-    root: &Arc<dyn DirOps>,
-    file: &Arc<dyn FileOps>,
+    root: &TcbArc<dyn DirOps>,
+    file: &TcbArc<dyn FileOps>,
 ) -> Result<(), &'static str> {
     let (fs_root, _) = vol.fs_tree_root();
     let index = poll_once(btree::collect_for(
