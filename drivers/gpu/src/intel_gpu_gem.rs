@@ -13,11 +13,11 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use narf_filesystem::dma_buf::{dma_resv_usage_rw, DmaBufObject, DmaResvFence, DmaResvUsage};
 use narf_filesystem::{FsError, IoctlContext, MmapBacking};
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
-use narf_memory::frame::{alloc_frame_above_min, free_frame, PhysFrame};
+use narf_memory::frame::PhysFrame;
 
 const PAGE: u64 = 4096;
 const HANDLE_BASE: u32 = 0x4000_0000;
@@ -25,7 +25,6 @@ const MMAP_BASE: u64 = 0x1000_0000_0000;
 const STORAGE_SYSTEM: u8 = 0;
 const STORAGE_VRAM_VISIBLE: u8 = 1;
 const STORAGE_VRAM_GPU_ONLY: u8 = 2;
-static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 static NEXT_MMAP: AtomicU64 = AtomicU64::new(MMAP_BASE);
 // All reservation writers, including PRIME imports, and kernel CPU copies
 // take this gate. Poll foreign fences/identity before it; retire references
@@ -34,10 +33,13 @@ static RESERVATIONS: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 #[path = "intel_gpu_cpu_mapping.rs"]
 pub(crate) mod cpu_mapping;
+#[path = "intel_gpu_gem_pages.rs"]
+pub(crate) mod pages;
+use pages::{PageKind, SystemPages};
 
 #[derive(Debug)]
 struct GemBacking {
-    frames: narf_lib::tcb_arena::TcbVec<PhysFrame>,
+    frames: narf_lib::tcb_map::TcbChunks<PhysFrame>,
     /// Local memory; reached by the CPU only through the LMEM BAR, after
     /// private initialization completes.
     vram: Option<crate::intel_gpu_vram::VramAllocation>,
@@ -55,8 +57,6 @@ struct GemBacking {
     /// suspend ([`GemObject::backup_pinned`]): its data saved to system
     /// memory while `vram` stays reserved, until the resume copies it back.
     suspend_backup: Option<SuspendBackup>,
-    /// `size` is charged to the system-memory LIVE_BYTES bound.
-    charged: bool,
 }
 
 /// A pinned VRAM object's saved contents (`xe_bo_evict_pinned`): the data
@@ -70,9 +70,11 @@ struct SuspendBackup {
 pub struct GemPages<'a> {
     backing: narf_lib::sync::IrqSafeSpinLockGuard<'a, GemBacking>,
     pins: &'a [narf_memory::address_space::UserPagePin],
-    wc: Option<&'a narf_memory::pageattr::WcPages>,
+    wc: &'a [narf_memory::pageattr::WcPages],
+    wc_count: usize,
     index: usize,
-    /// An import whose exporter moved since its pages were mapped: it has
+    /// A purged object, or an import whose exporter moved since its pages were
+    /// mapped: it has
     /// no pages until it maps again.
     stale: bool,
 }
@@ -103,13 +105,10 @@ impl Iterator for GemPages<'_> {
             self.index += 1;
             return Some(phys);
         }
-        let wc_count = self.wc.map_or(0, |wc| wc.frames().len());
-        if let Some(wc) = self.wc {
-            let wc_idx = self.index - frame_count;
-            if wc_idx < wc_count {
-                self.index += 1;
-                return Some(wc.frames()[wc_idx].start_address().raw());
-            }
+        let wc_count = self.wc_count;
+        if let Some(page) = pages::wc_page(self.wc, self.index - frame_count) {
+            self.index += 1;
+            return Some(page.start_address().raw());
         }
         let pin_idx = self.index - frame_count - wc_count;
         if pin_idx < self.pins.len() {
@@ -125,6 +124,13 @@ impl Iterator for GemPages<'_> {
             }
         }
         None
+    }
+
+    /// Every page is found by its place, so none before it is looked at: the
+    /// backing's lock is held, and an object is as long as a program likes.
+    fn nth(&mut self, n: usize) -> Option<u64> {
+        self.index = self.index.saturating_add(n);
+        self.next()
     }
 }
 
@@ -149,7 +155,7 @@ pub struct GemObject {
     /// mmap or user VM reaches states 1..3.
     ccs: AtomicU8,
     /// Zeroed write-combining system pages, in place of `frames`.
-    wc: Option<narf_memory::pageattr::WcPages>,
+    wc: narf_lib::tcb_arena::TcbVec<narf_memory::pageattr::WcPages>,
     /// XE_BO_FLAG_SCANOUT: created for scanout, or made a framebuffer.
     scanout: AtomicBool,
     /// DRM_XE_GEM_CPU_CACHING_WC on a discrete part, whose system pages stay
@@ -167,6 +173,9 @@ pub struct GemObject {
     /// Purgeable state (Linux `bo->madv_purgeable` / i915 `obj->mm.madv`):
     /// 0 WILLNEED, 1 DONTNEED, 2 PURGED. See [`GemObject::madvise_purgeable`].
     purgeable: AtomicU8,
+    /// The pages that reclaim counts of this object ([`pages::count`]); changed
+    /// under `backing`.
+    unneeded: AtomicUsize,
     /// Made by DRM_XE_GEM_CREATE: `mmap` and a dma-buf export ask the
     /// purgeable state first, which i915's do not.
     xe: AtomicBool,
@@ -205,19 +214,15 @@ struct PrimeState {
     pins: u32,
 }
 
-/// Where [`GemState::create_placed`] puts an object's storage.
+/// Where [`GemState::create_placed`] puts an object's storage. Local memory goes
+/// through [`GemState::prepare_vram_class`]: only the asynchronous private-clear
+/// transaction may publish it.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Placement<'a> {
+pub(crate) enum Placement {
     /// Write-back system pages.
     System,
     /// System pages every kernel alias maps write-combining.
     SystemWc,
-    /// Zeroed VRAM, tried first; `true` permits write-back system memory when
-    /// VRAM is exhausted.
-    Vram(
-        &'a narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>,
-        bool,
-    ),
 }
 
 /// Linux `__access_ok` for `i915_gem_userptr_ioctl`: the range end must
@@ -236,24 +241,6 @@ fn userptr_range_ok(user_ptr: u64, user_size: u64) -> bool {
     user_ptr
         .checked_add(user_size)
         .is_some_and(|end| end <= USER_VA_LIMIT)
-}
-
-/// The system-memory bound [`charge`] enforces.
-fn charge_limit() -> u64 {
-    ((narf_memory::frame::stats().total as u64 * PAGE) / 2).min(512 * 1024 * 1024)
-}
-
-/// Charge `size` bytes to the system-memory bound for an object's lifetime,
-/// including after GEM_CLOSE while a VMA/VM/job still owns it. Closing
-/// handles cannot bypass this bound.
-fn charge(size: u64) -> Result<(), FsError> {
-    let limit = charge_limit();
-    LIVE_BYTES
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
-            live.checked_add(size).filter(|next| *next <= limit)
-        })
-        .map(|_| ())
-        .map_err(|_| FsError::OutOfMemory)
 }
 
 /// A requester mapping pins both an import and its exporter. Keeping an Arc
@@ -277,46 +264,16 @@ impl GemObject {
         }
     }
 
-    fn allocate(size: u64, offset: u64) -> Result<Self, FsError> {
-        charge(size)?;
-        let mut frames = narf_lib::tcb_arena::TcbVec::new();
-        if let Err(err) = frames
-            .try_reserve_exact((size / PAGE) as usize)
-            .map_err(|_| FsError::OutOfMemory)
-        {
-            LIVE_BYTES.fetch_sub(size, Ordering::AcqRel);
-            return Err(err);
-        }
-        for _ in 0..size / PAGE {
-            let frame = match alloc_frame_above_min() {
-                Ok(frame) => frame,
-                Err(_) => {
-                    for frame in core::mem::take(&mut frames) {
-                        free_frame(frame);
-                    }
-                    LIVE_BYTES.fetch_sub(size, Ordering::AcqRel);
-                    return Err(FsError::OutOfMemory);
-                }
-            };
-            // SAFETY: newly allocated private frame, not published until zeroed.
-            unsafe {
-                core::ptr::write_bytes(
-                    frame.start_address().kernel_mut_ptr::<u8>(),
-                    0,
-                    PAGE as usize,
-                )
-            };
-            frames.push(frame);
-        }
-        Ok(Self {
+    /// An object of no pages and no size, to be completed by the caller.
+    fn empty(offset: u64) -> Self {
+        Self {
             backing: IrqSafeSpinLock::new(GemBacking {
-                frames,
+                frames: narf_lib::tcb_map::TcbChunks::new(),
                 vram: None,
                 ccs_backup: None,
                 foreign: narf_lib::tcb_arena::TcbVec::new(),
                 foreign_generation: 0,
                 suspend_backup: None,
-                charged: true,
             }),
             storage: AtomicU8::new(STORAGE_SYSTEM),
             vram_page_sz: AtomicU64::new(PAGE),
@@ -327,16 +284,17 @@ impl GemObject {
             pending_quota: IrqSafeSpinLock::new(None),
             pins: narf_lib::tcb_arena::TcbVec::new(),
             ccs: AtomicU8::new(0),
-            wc: None,
+            wc: narf_lib::tcb_arena::TcbVec::new(),
             scanout: AtomicBool::new(false),
             wc_caching: AtomicBool::new(false),
             no_compression: AtomicBool::new(false),
             system_ccs: Mutex::new(false),
             vm_binds: core::sync::atomic::AtomicU32::new(0),
             purgeable: AtomicU8::new(0),
+            unneeded: AtomicUsize::new(0),
             xe: AtomicBool::new(false),
             pxp_key: core::sync::atomic::AtomicU32::new(0),
-            size,
+            size: 0,
             offset,
             vm_owner: None,
             read_only: false,
@@ -346,16 +304,41 @@ impl GemObject {
             prime: IrqSafeSpinLock::new(PrimeState::default()),
             vram_only: AtomicBool::new(false),
             import: None,
-        })
+        }
+    }
+
+    /// An object of cleared system `pages`.
+    fn from_pages(pages: SystemPages, offset: u64) -> Self {
+        let mut object = Self::empty(offset);
+        object.size = pages.size();
+        let (frames, wc) = pages.into_parts();
+        object.backing.lock().frames = frames;
+        object.wc = wc;
+        object
     }
 
     pub(crate) fn private_system(size: u64) -> Result<narf_lib::tcb_arena::TcbArc<Self>, FsError> {
         if size == 0 || size & 4095 != 0 {
             return Err(FsError::InvalidData);
         }
-        let mut object = Self::allocate(size, 0)?;
+        Ok(Self::staging(SystemPages::take(size, PageKind::WriteBack)?))
+    }
+
+    /// [`Self::private_system`] that waits for reclaim. Call it with no lock held.
+    async fn private_system_waiting(
+        size: u64,
+    ) -> Result<narf_lib::tcb_arena::TcbArc<Self>, FsError> {
+        if size == 0 || size & 4095 != 0 {
+            return Err(FsError::InvalidData);
+        }
+        let pages = SystemPages::gather(size, PageKind::WriteBack).await?;
+        Ok(Self::staging(pages))
+    }
+
+    fn staging(pages: SystemPages) -> narf_lib::tcb_arena::TcbArc<Self> {
+        let mut object = Self::from_pages(pages, 0);
         object.private_staging = true;
-        Ok(narf_lib::tcb_arena::TcbArc::new(object))
+        narf_lib::tcb_arena::TcbArc::new(object)
     }
     pub(crate) fn private_staging(&self) -> bool {
         self.private_staging
@@ -393,26 +376,8 @@ impl GemObject {
             .map_err(|_| FsError::InvalidData)
     }
 
-    /// As `allocate`, in zeroed write-combining pages. A kernel that cannot
-    /// retype RAM (aarch64) refuses with NotImplemented.
-    fn allocate_wc(size: u64, offset: u64) -> Result<Self, FsError> {
-        let mut object = Self::allocate(0, offset)?;
-        charge(size)?;
-        // From here the drop releases the charge, including on failure below.
-        object.size = size;
-        let pages =
-            narf_memory::pageattr::WcPages::allocate((size / PAGE) as usize).map_err(|error| {
-                match error {
-                    narf_memory::pageattr::PageAttrError::NoFrame => FsError::OutOfMemory,
-                    _ => FsError::NotImplemented,
-                }
-            })?;
-        object.wc = Some(pages);
-        Ok(object)
-    }
-
     pub(crate) fn is_wc(&self) -> bool {
-        self.wc.is_some()
+        !self.wc.is_empty()
     }
 
     /// Created with DRM_XE_GEM_CPU_CACHING_WC on a discrete part.
@@ -511,10 +476,22 @@ impl GemObject {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return true,
+                Ok(_) => break,
                 Err(actual) => state = actual,
             }
         }
+        self.recount(&self.backing.lock());
+        true
+    }
+
+    /// Tell reclaim how many pages it may get of this object: those of one that
+    /// is not needed or purged. Called after each change of that or of the pages.
+    fn recount(&self, backing: &GemBacking) {
+        let needed = self.purgeable.load(Ordering::Acquire) == 0;
+        pages::count(
+            &self.unneeded,
+            if needed { 0 } else { backing.frames.len() },
+        );
     }
 
     pub(crate) fn is_purged(&self) -> bool {
@@ -545,21 +522,18 @@ impl GemObject {
         Ok(())
     }
 
-    /// Shrinker purge of one DONTNEED object: free its system frames
-    /// and release its system-memory charge, returning the bytes
-    /// reclaimed (0 when ineligible). Eligible is deliberately narrow
-    /// — the scoped slice of Linux's shrinker, which also evicts VRAM
-    /// and swaps: system write-back frames only, not VM-bound, not
-    /// scanout, no CPU mmap alias, no PRIME attachment or pin, no
-    /// import, no USERPTR pins, no WC pages, and no reservation
-    /// fences. The caller additionally requires the handle table to
-    /// be the sole owner, so no job, VMA or mapping can hold the
-    /// frames being freed; a later bind or submit of the purged
-    /// object sees no pages, never freed frames. CPU access of it is
-    /// refused by [`Self::range`]; a CPU mapping of it has no pages.
-    fn shrink_purgeable(&self) -> u64 {
-        if self.purgeable.load(Ordering::Acquire) != 1
-            || self.vm_bound()
+    /// Whether nothing but the reference of its handle keeps a DONTNEED object
+    /// from being purged. Eligible is deliberately narrow, the scoped slice of
+    /// Linux's shrinker, which also evicts VRAM and swaps: system write-back
+    /// frames only, not VM-bound, not scanout, no CPU mmap alias, no PRIME
+    /// attachment or pin, no import, no USERPTR pins, no WC pages, and no
+    /// reservation fences. The caller additionally requires the handle table to
+    /// be the sole owner, so no job, VMA or mapping can hold the frames being
+    /// freed; a later bind or submit of the purged object sees no pages, never
+    /// freed frames. CPU access of it is refused by [`Self::range`]; a CPU
+    /// mapping of it has no pages. Allocates nothing.
+    fn may_purge(&self) -> bool {
+        if self.vm_bound()
             || self.scanout()
             || self.is_imported()
             || self.is_userptr()
@@ -567,45 +541,15 @@ impl GemObject {
             || self.private_staging
             || cpu_mapping::has_active_aliases(self)
         {
-            return 0;
+            return false;
         }
         {
             let prime = self.prime.lock();
             if prime.peer != 0 || prime.host != 0 || prime.pins != 0 {
-                return 0;
+                return false;
             }
         }
-        if self
-            .dma_buf
-            .resv
-            .snapshot()
-            .has_fences(dma_resv_usage_rw(true))
-        {
-            return 0;
-        }
-        let (frames, charged) = {
-            let mut backing = self.backing.lock();
-            if backing.vram.is_some()
-                || !backing.foreign.is_empty()
-                || backing.frames.is_empty()
-                || self.dma_pins.load(Ordering::Acquire) != 0
-                || self.purgeable.load(Ordering::Acquire) != 1
-            {
-                return 0;
-            }
-            // Publish PURGED before the frames go: a concurrent
-            // WILLNEED must not report retained over freed storage.
-            self.purgeable.store(2, Ordering::Release);
-            let charged = core::mem::replace(&mut backing.charged, false);
-            (core::mem::take(&mut backing.frames), charged)
-        };
-        for frame in frames {
-            free_frame(frame);
-        }
-        if charged {
-            LIVE_BYTES.fetch_sub(self.size, Ordering::AcqRel);
-        }
-        self.size
+        !self.dma_buf.resv.is_busy(dma_resv_usage_rw(true))
     }
 
     /// Make device writes visible to CPU reads: CLFLUSH evicts any stale
@@ -614,7 +558,7 @@ impl GemObject {
         self.publish_for_device()
     }
 
-    /// A VM-private USERPTR object over `pins`, charged like owned storage.
+    /// A VM-private USERPTR object over `pins`, which stay the caller's memory.
     pub(crate) fn from_user_pins(
         pins: narf_lib::tcb_arena::TcbVec<narf_memory::address_space::UserPagePin>,
         vm: u64,
@@ -623,15 +567,14 @@ impl GemObject {
             .checked_mul(PAGE)
             .filter(|size| *size != 0)
             .ok_or(FsError::InvalidData)?;
-        let mut object = Self::allocate(0, 0)?;
-        charge(size)?;
+        let mut object = Self::empty(0);
         object.size = size;
         object.pins = pins;
         object.vm_owner = Some(vm);
         Ok(narf_lib::tcb_arena::TcbArc::new(object))
     }
 
-    /// An i915 USERPTR object over `pins`, charged like owned storage.
+    /// An i915 USERPTR object over `pins`, which stay the caller's memory.
     pub(crate) fn from_userptr_pins(
         pins: narf_lib::tcb_arena::TcbVec<narf_memory::address_space::UserPagePin>,
         read_only: bool,
@@ -640,8 +583,7 @@ impl GemObject {
             .checked_mul(PAGE)
             .filter(|size| *size != 0)
             .ok_or(FsError::InvalidData)?;
-        let mut object = Self::allocate(0, 0)?;
-        charge(size)?;
+        let mut object = Self::empty(0);
         object.size = size;
         object.pins = pins;
         object.read_only = read_only;
@@ -1083,11 +1025,13 @@ impl GemObject {
 
     pub fn pages(&self) -> GemPages<'_> {
         let backing = self.backing.lock();
-        let stale = self.import.is_some() && !self.import_current(backing.foreign_generation);
+        let stale = self.is_purged()
+            || self.import.is_some() && !self.import_current(backing.foreign_generation);
         GemPages {
             backing,
             pins: &self.pins,
-            wc: self.wc.as_ref(),
+            wc: &self.wc,
+            wc_count: pages::wc_len(&self.wc),
             index: 0,
             stale,
         }
@@ -1350,10 +1294,13 @@ impl GemObject {
         if backing.vram.is_some() && vram_virt.is_none() {
             return Err(FsError::Unsupported);
         }
-        let frames = self
-            .wc
-            .as_ref()
-            .map_or(backing.frames.as_slice(), |wc| wc.frames());
+        let frame = |page: usize| {
+            if self.is_wc() {
+                pages::wc_page(&self.wc, page)
+            } else {
+                backing.frames.get(page).copied()
+            }
+        };
         for (i, byte) in bytes.iter_mut().enumerate() {
             let at = offset + i as u64;
             if let Some(base) = vram_virt {
@@ -1368,8 +1315,7 @@ impl GemObject {
                 *byte = unsafe { core::ptr::read_volatile(base.add((at % PAGE) as usize)) };
                 continue;
             }
-            let base = frames
-                .get((at / PAGE) as usize)
+            let base = frame((at / PAGE) as usize)
                 .ok_or(FsError::BadAddress)?
                 .start_address()
                 .kernel_ptr::<u8>();
@@ -1477,10 +1423,13 @@ impl GemObject {
         if backing.vram.is_some() && vram_virt.is_none() {
             return Err(FsError::Unsupported);
         }
-        let frames = self
-            .wc
-            .as_ref()
-            .map_or(backing.frames.as_slice(), |wc| wc.frames());
+        let frame = |page: usize| {
+            if self.is_wc() {
+                pages::wc_page(&self.wc, page)
+            } else {
+                backing.frames.get(page).copied()
+            }
+        };
         let mut done = 0;
         while done < bytes.len() {
             let at = offset + done as u64;
@@ -1493,7 +1442,7 @@ impl GemObject {
                 let phys = if self.is_userptr() {
                     self.pins[page].phys()
                 } else {
-                    frames.get(page).ok_or(FsError::BadAddress)?.start_address()
+                    frame(page).ok_or(FsError::BadAddress)?.start_address()
                 };
                 let within = (at % PAGE) as usize;
                 // SAFETY: `within` is less than the page's size.
@@ -1544,7 +1493,7 @@ impl GemObject {
     }
 
     /// The placement swap of an eviction, under the caller's reservation,
-    /// CPU and backing locks: `staging`'s system frames (and its charge)
+    /// CPU and backing locks: `staging`'s system frames
     /// become this object's, and the VRAM allocation, frames and Flat-CCS
     /// backup it gave up are returned, to be released after the locks. It
     /// neither allocates nor frees.
@@ -1556,15 +1505,12 @@ impl GemObject {
     ) -> Released {
         let mut staging_backing = staging.backing.lock();
         let new_frames = core::mem::take(&mut staging_backing.frames);
-        if !backing.charged && staging_backing.charged {
-            backing.charged = true;
-            staging_backing.charged = false;
-        }
         drop(staging_backing);
         let vram = backing.vram.take();
         let frames = core::mem::replace(&mut backing.frames, new_frames);
         let ccs = backing.ccs_backup.take();
         backing.ccs_backup = ccs_backup;
+        self.recount(backing);
         self.storage.store(STORAGE_SYSTEM, Ordering::Release);
         self.vram_page_sz.store(PAGE, Ordering::Release);
         Released { ccs, vram, frames }
@@ -1711,10 +1657,10 @@ impl GemObject {
             };
             vram.requires_ccs_clear()
         };
-        let staging = GemObject::private_system(this.size)?;
+        let staging = GemObject::private_system_waiting(this.size).await?;
         let ccs_backup = if requires_ccs {
             let ccs_bytes = ((this.size / 256).div_ceil(PAGE) * PAGE).max(PAGE);
-            Some(GemObject::private_system(ccs_bytes)?)
+            Some(GemObject::private_system_waiting(ccs_bytes).await?)
         } else {
             None
         };
@@ -1736,7 +1682,7 @@ impl GemObject {
         target: &narf_lib::tcb_arena::TcbArc<Self>,
         pool: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>,
     ) -> Result<(), FsError> {
-        let (old_frames, old_ccs, uncharge) = {
+        let (old_frames, old_ccs) = {
             let _reservation = RESERVATIONS.lock();
             let _cpu = this.cpu.lock();
             let mut backing = this.backing.lock();
@@ -1762,16 +1708,11 @@ impl GemObject {
             this.ccs.store(4, Ordering::Release);
             let old_frames = core::mem::take(&mut backing.frames);
             let old_ccs = backing.ccs_backup.take();
-            let uncharge = core::mem::replace(&mut backing.charged, false);
-            (old_frames, old_ccs, uncharge)
+            this.recount(&backing);
+            (old_frames, old_ccs)
         };
         drop(old_ccs);
-        for frame in old_frames {
-            free_frame(frame);
-        }
-        if uncharge {
-            LIVE_BYTES.fetch_sub(this.size, Ordering::AcqRel);
-        }
+        pages::free_all(old_frames);
         pool.track(this);
         Ok(())
     }
@@ -1813,14 +1754,10 @@ impl GemObject {
         let ccs_backup = this.backing.lock().ccs_backup.clone();
         let allocation = crate::intel_gpu_vram::Vram::allocate_class(pool, this.size, visible)?;
         let target_storage = Self::storage_of(&allocation);
-        let mut target_obj = Self::allocate(0, 0)?;
+        let mut target_obj = Self::empty(0);
         target_obj.private_staging = true;
         target_obj.size = this.size;
-        {
-            let mut tb = target_obj.backing.lock();
-            tb.charged = false;
-            tb.vram = Some(allocation);
-        }
+        target_obj.backing.lock().vram = Some(allocation);
         target_obj.storage.store(target_storage, Ordering::Release);
         target_obj
             .vram_page_sz
@@ -1940,38 +1877,28 @@ pub(crate) fn reserve_gpu_explicit(
 struct Released {
     ccs: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
     vram: Option<crate::intel_gpu_vram::VramAllocation>,
-    frames: narf_lib::tcb_arena::TcbVec<PhysFrame>,
+    frames: narf_lib::tcb_map::TcbChunks<PhysFrame>,
 }
 
 impl Drop for Released {
     fn drop(&mut self) {
         drop(self.ccs.take());
         drop(self.vram.take());
-        for frame in core::mem::take(&mut self.frames) {
-            free_frame(frame);
-        }
+        pages::free_all(core::mem::take(&mut self.frames));
     }
 }
 
 impl Drop for GemObject {
     fn drop(&mut self) {
-        let (frames, vram, ccs_backup, charged) = {
+        let (frames, vram, ccs_backup) = {
             let mut backing = self.backing.lock();
-            (
-                core::mem::take(&mut backing.frames),
-                backing.vram.take(),
-                backing.ccs_backup.take(),
-                backing.charged,
-            )
+            let frames = core::mem::take(&mut backing.frames);
+            self.recount(&backing);
+            (frames, backing.vram.take(), backing.ccs_backup.take())
         };
         drop(ccs_backup);
         drop(vram);
-        for frame in frames {
-            free_frame(frame);
-        }
-        if charged {
-            LIVE_BYTES.fetch_sub(self.size, Ordering::AcqRel);
-        }
+        pages::free_all(frames);
     }
 }
 
@@ -2020,7 +1947,9 @@ struct Handles {
 
 #[derive(Debug)]
 pub struct GemState {
-    handles: IrqSafeSpinLock<Handles>,
+    handles: narf_lib::tcb_arena::TcbArc<pages::HandleTable>,
+    /// Reclaim knows the table ([`pages::register`]).
+    registered: AtomicBool,
     pending_budget: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbArc<PendingBudget>>>,
 }
 
@@ -2030,16 +1959,29 @@ impl Default for GemState {
     }
 }
 
+impl Drop for GemState {
+    fn drop(&mut self) {
+        // Before reclaim forgets the table: a reference that it holds just now
+        // must not be the one that frees the objects.
+        let objects = core::mem::take(&mut self.handles.lock().objects);
+        drop(objects);
+        if *self.registered.get_mut() {
+            pages::unregister(&self.handles);
+        }
+    }
+}
+
 impl GemState {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             pending_budget: IrqSafeSpinLock::new(None),
-            handles: IrqSafeSpinLock::new(Handles {
+            handles: narf_lib::tcb_arena::TcbArc::new(IrqSafeSpinLock::new(Handles {
                 next: HANDLE_BASE,
                 bytes: 0,
                 objects: narf_lib::tcb_map::TcbMap::new(),
                 reserved: narf_lib::tcb_map::TcbMap::new(),
-            }),
+            })),
+            registered: AtomicBool::new(false),
         }
     }
 
@@ -2049,12 +1991,10 @@ impl GemState {
     /// Linux i915/xe impose no per-open object-count or byte cap: GEM
     /// create rounds the size, refuses zero, and otherwise fails only on
     /// allocation or region exhaustion (`i915_gem_create`,
-    /// `xe_bo_create`). The bounds that remain here are the global
-    /// system-memory charge in [`charge`] (NARF allocates eagerly and
-    /// has no shrinker to reclaim it), the VRAM pool, and handle
-    /// exhaustion. Pending small-BAR publications keep their accounting
-    /// so publication transfers exactly once, but it no longer gates
-    /// admission.
+    /// `xe_bo_create`). The bounds that remain here are memory
+    /// ([`pages`]), the VRAM pool, and handle exhaustion. Pending small-BAR
+    /// publications keep their accounting so publication transfers exactly
+    /// once, but it no longer gates admission.
     fn capacity(&self, _handles: &Handles, _size: u64) -> bool {
         true
     }
@@ -2082,8 +2022,7 @@ impl GemState {
     /// only under same-open allocation pressure.
     #[cfg(feature = "kernel-test")]
     pub(crate) fn fixture_shrink_purgeable(&self) -> u64 {
-        let mut handles = self.handles.lock();
-        Self::shrink_purgeable_locked(&mut handles)
+        pages::shrink_open(&self.handles, usize::MAX) as u64 * PAGE
     }
 
     #[cfg(feature = "kernel-test")]
@@ -2094,6 +2033,15 @@ impl GemState {
             let totals = budget.totals.lock();
             (totals.count, totals.bytes)
         })
+    }
+
+    /// Have reclaim look at the objects of this open, from its first one on.
+    fn register(&self) -> Result<(), FsError> {
+        if self.registered.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        pages::register(&self.handles)
+            .inspect_err(|_| self.registered.store(false, Ordering::Release))
     }
 
     /// The next handle, for an object that is still to be reported to the
@@ -2160,55 +2108,44 @@ impl GemState {
         self.create_placed(size, owner, Placement::System, report)
     }
 
-    /// As `create_for_vm`, in `placement`. A VRAM object is not charged to the
-    /// system-memory object limit.
+    /// As `create_for_vm`, in `placement`.
     pub(crate) fn create_placed(
         &self,
         size: u64,
         owner: Option<u64>,
-        placement: Placement<'_>,
+        placement: Placement,
         report: impl FnOnce(u32, u64) -> Result<(), FsError>,
     ) -> Result<u32, FsError> {
-        self.create_with_pat(size, owner, placement, None, report)
+        let kind = match placement {
+            Placement::System => PageKind::WriteBack,
+            Placement::SystemWc => PageKind::WriteCombined,
+        };
+        let pages = SystemPages::take(Self::page_aligned(size)?, kind)?;
+        self.create_from(pages, owner, None, report)
     }
 
-    /// As `create_placed`, optionally programming a PAT index on the created object.
-    pub(crate) fn create_with_pat(
+    /// The size of an object that a program asks for with `size`: whole pages,
+    /// and at least one.
+    pub(crate) fn page_aligned(size: u64) -> Result<u64, FsError> {
+        size.checked_next_multiple_of(PAGE)
+            .filter(|size| *size != 0)
+            .ok_or(FsError::InvalidData)
+    }
+
+    /// An object of `pages`, which were taken with no lock held: the size is the
+    /// caller's, and so is the time to find and clear that many. `pat`: the PAT
+    /// index of the object.
+    pub(crate) fn create_from(
         &self,
-        size: u64,
+        pages: SystemPages,
         owner: Option<u64>,
-        placement: Placement<'_>,
         pat: Option<u8>,
         report: impl FnOnce(u32, u64) -> Result<(), FsError>,
     ) -> Result<u32, FsError> {
-        if matches!(placement, Placement::Vram(..)) {
-            // Only the asynchronous private-clear transaction may publish
-            // local memory. A sync compatibility call cannot bypass its
-            // retained power/GT owner, even for CPU-initialized Xe2 storage.
-            return Err(FsError::Unsupported);
-        }
-        let size = size.checked_add(PAGE - 1).ok_or(FsError::InvalidData)? & !(PAGE - 1);
-        if size == 0 {
-            return Err(FsError::InvalidData);
-        }
-        // Allocation pressure: a system placement whose charge would
-        // fail first runs this open's purgeable shrinker once, as Linux
-        // reclaim runs the BO shrinker, then the allocation retries
-        // against the reclaimed charge. (The per-open capacity bound
-        // above no longer gates admission, so the charge bound is the
-        // pressure signal that remains.)
-        if matches!(placement, Placement::System | Placement::SystemWc)
-            && LIVE_BYTES
-                .load(Ordering::Acquire)
-                .checked_add(size)
-                .is_none_or(|next| next > charge_limit())
-        {
-            Self::shrink_purgeable_locked(&mut self.handles.lock());
-        }
-        // Without the handle table's lock from here on: the size is the
-        // caller's, and so is the time to find and clear that many pages.
+        self.register()?;
         // Global uniqueness lets imported objects keep one stable mmap
         // offset without colliding with this open's pre-existing objects.
+        let size = pages.size();
         let offset = NEXT_MMAP
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |offset| {
                 offset
@@ -2216,48 +2153,10 @@ impl GemState {
                     .filter(|next| *next < 1 << 63)
             })
             .map_err(|_| FsError::OutOfMemory)?;
-        let local = match placement {
-            Placement::Vram(vram, fallback) => {
-                match crate::intel_gpu_vram::Vram::allocate(vram, size) {
-                    Ok(allocation) => Some(allocation),
-                    Err(FsError::OutOfMemory) if fallback => None,
-                    Err(error) => return Err(error),
-                }
-            }
-            Placement::System | Placement::SystemWc => None,
-        };
-        let mut track_pool = None;
-        let mut object = match (local, placement) {
-            (Some(allocation), _) => {
-                let storage = GemObject::storage_of(&allocation);
-                let page_size = allocation.page_size();
-                track_pool = Some(allocation.pool().clone());
-                let mut object = GemObject::allocate(0, offset)?;
-                {
-                    let mut backing = object.backing.lock();
-                    backing.charged = false;
-                    backing.vram = Some(allocation);
-                }
-                object.storage.store(storage, Ordering::Release);
-                object.vram_page_sz.store(page_size, Ordering::Release);
-                object.preferred_vram.store(true, Ordering::Release);
-                object.size = size;
-                object
-            }
-            (None, Placement::SystemWc) => GemObject::allocate_wc(size, offset)?,
-            (None, _) => GemObject::allocate(size, offset)?,
-        };
+        let mut object = GemObject::from_pages(pages, offset);
         object.vm_owner = owner;
-        if let Some(p) = pat {
-            object.pat_index = Some(p);
-        }
-        let object = narf_lib::tcb_arena::TcbArc::new(object);
-        let tracked = object.clone();
-        let handle = self.report_and_publish(object, report)?;
-        if let Some(pool) = track_pool {
-            pool.track(&tracked);
-        }
-        Ok(handle)
+        object.pat_index = pat;
+        self.report_and_publish(narf_lib::tcb_arena::TcbArc::new(object), report)
     }
 
     /// `i915_gem_userptr_ioctl`: allocate a GEM buffer object over user-provided
@@ -2396,6 +2295,7 @@ impl GemState {
                     .filter(|next| *next < 1 << 63)
             })
             .map_err(|_| FsError::OutOfMemory)?;
+        self.register()?;
         let quota = if pool.smallbar_enabled() {
             Some(self.charge_pending(size)?)
         } else {
@@ -2403,13 +2303,9 @@ impl GemState {
         };
         let allocation = crate::intel_gpu_vram::Vram::allocate_class(pool, size, visible)?;
         let storage = GemObject::storage_of(&allocation);
-        let mut object = GemObject::allocate(0, offset)?;
+        let mut object = GemObject::empty(offset);
         *object.pending_quota.lock() = quota;
-        {
-            let mut backing = object.backing.lock();
-            backing.charged = false;
-            backing.vram = Some(allocation);
-        }
+        object.backing.lock().vram = Some(allocation);
         object.storage.store(storage, Ordering::Release);
         object
             .vram_page_sz
@@ -2533,8 +2429,7 @@ impl GemState {
     /// dma-buf: a system-placed object over the attachment, sharing the
     /// exporter's reservation. Its pages appear when the attachment is mapped
     /// (first VM bind). It is never migrated or compressed, its mmap maps the
-    /// exporter's object, and it is not charged to the system-memory bound:
-    /// the exporter owns the memory.
+    /// exporter's object, and the exporter owns the memory.
     pub(crate) fn import_attachment(
         &self,
         import: crate::intel_gpu_prime::Import,
@@ -2548,8 +2443,7 @@ impl GemState {
                     .filter(|next| *next < 1 << 63)
             })
             .map_err(|_| FsError::OutOfMemory)?;
-        let mut object = GemObject::allocate(0, offset)?;
-        object.backing.lock().charged = false;
+        let mut object = GemObject::empty(offset);
         object.size = size;
         object.dma_buf = exporter.dma_buf.clone();
         object.no_compression.store(true, Ordering::Release);
@@ -2590,6 +2484,7 @@ impl GemState {
         if object.private_staging {
             return Err(FsError::Unsupported);
         }
+        self.register()?;
         let mut handles = self.handles.lock();
         if let Some((handle, _)) = handles
             .objects
@@ -2606,27 +2501,6 @@ impl GemState {
         handles.objects.insert(handle, object.clone());
         handles.bytes += object.size;
         Ok(handle)
-    }
-
-    /// The purgeable shrinker over this open's objects: purge every
-    /// eligible DONTNEED object the handle table solely owns and
-    /// stop counting its storage against the file bound. Returns
-    /// bytes reclaimed. Scoped to one open and invoked under
-    /// same-open allocation pressure; a global reclaim hook and
-    /// VRAM/WC purge are the remainder (issue #3510).
-    fn shrink_purgeable_locked(handles: &mut Handles) -> u64 {
-        let mut reclaimed = 0;
-        for object in handles.objects.values() {
-            if narf_lib::tcb_arena::TcbArc::strong_count(object) != 1 {
-                continue;
-            }
-            let freed = object.shrink_purgeable();
-            if freed != 0 {
-                handles.bytes -= freed;
-                reclaimed += freed;
-            }
-        }
-        reclaimed
     }
 
     pub fn close(&self, handle: u32) -> Result<(), FsError> {
@@ -2875,8 +2749,8 @@ mod tests {
         assert_eq!(alias.busy(), 0);
         assert_eq!(alias.write(0, &[7]), Ok(()));
         // Linux parity: no 4096-object or 256 MiB-per-open cap. A fresh
-        // open admits past both counts; an object past the global
-        // system-memory charge fails ENOMEM, not EINVAL.
+        // open admits past both counts; an object that no memory would
+        // do for fails ENOMEM, not EINVAL.
         let many = GemState::new();
         let mut handles = Vec::new();
         for _ in 0..4097 {
@@ -2928,17 +2802,11 @@ mod tests {
         assert!(object.madvise_purgeable(false));
         assert!(object.madvise_purgeable(true));
         // A second owner (this clone) keeps the shrinker off it.
-        {
-            let mut handles = gem.handles.lock();
-            assert_eq!(GemState::shrink_purgeable_locked(&mut handles), 0);
-        }
+        assert_eq!(gem.fixture_shrink_purgeable(), 0);
         assert!(!object.is_purged());
         drop(object);
-        {
-            let mut handles = gem.handles.lock();
-            assert_eq!(GemState::shrink_purgeable_locked(&mut handles), PAGE);
-            assert_eq!(handles.bytes, 0);
-        }
+        assert_eq!(gem.fixture_shrink_purgeable(), PAGE);
+        assert_eq!(gem.handles.lock().bytes, 0);
         let object = gem.object(handle).unwrap();
         assert!(object.is_purged());
         assert!(!object.madvise_purgeable(false));
@@ -2968,10 +2836,7 @@ mod tests {
             assert_eq!(object.read(PAGE, &mut bytes), Ok(()));
             assert_eq!(bytes, [7; 4]);
         }
-        {
-            let mut handles = gem.handles.lock();
-            assert_eq!(GemState::shrink_purgeable_locked(&mut handles), 2 * PAGE);
-        }
+        assert_eq!(gem.fixture_shrink_purgeable(), 2 * PAGE);
         let object = gem.object(handle).unwrap();
         assert_eq!(object.size(), 2 * PAGE);
         let fault = Err(FsError::BadAddress);

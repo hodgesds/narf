@@ -2157,8 +2157,16 @@ i915_gem_mmap_offset_ioctl, never checks pad or offset and walks its extensions
 against an empty table before the flags (EFAULT, else EINVAL). Handles are local
 to an open. Each object owns zeroed scattered frames; a mapping atomically
 acquires frames and an Arc retaining their owner. Close removes only the handle.
-An open has no limit of its own. At most min(512 MiB, half RAM) of live objects
-is there globally, including retained objects after handle close.
+Neither an open nor all of them together have a limit but memory, as in Linux
+v7.4. The pages are taken and cleared with no lock held, 16 MiB at a time. Where
+there are none, DONTNEED objects of any open that nothing uses are purged
+(`i915_gem_shrink`), then the call waits for reclaim, 16 times in a row without
+progress at most, and is ENOMEM after that; no process is killed for it. The
+kernel's reclaim purges such objects as well (shrinker `intel-gem`). i915's pages
+are charged to the caller's memory cgroup as shmem; Xe's, which come from TTM in
+Linux, are not. A LINUX-GAP: idle objects that are still needed are not unbound
+and swapped out, so reclaim does what Linux does without swap. One job still maps
+at most 512 MiB (ENOMEM).
 Creation-copy failure publishes no handle and releases its pages/accounting.
 GEM_CREATE_EXT follows i915_gem_create_ext_ioctl: flags other than
 NEEDS_CPU_ACCESS are EINVAL before the chain; NEEDS_CPU_ACCESS is EINVAL after
