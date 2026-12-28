@@ -377,7 +377,7 @@ performance, from `_CPC` or, without one or when it says 255, from
 differ, asym packing is turned on (`sched_set_itmt_support`). On a hybrid part
 whose cores have one thread each, the same HWP values become the CPUs'
 capacities instead (`hybrid_init_cpu_capacity_scaling`), with `no_turbo` the
-base performance (`max_pstate_physical`), and each CPU's frequency is measured
+guaranteed performance, and each CPU's frequency is measured
 against its own highest one (`arch_set_cpu_capacity`). `intel_pstate=no_cas` on
 the command line keeps the ranking. When a CPU comes online or the machine wakes
 up from sleep, the CPU's governor worker turns HWP on again, reads what the CPU
@@ -494,7 +494,8 @@ driver there is no policy, no task and no hook, and `cpufreq/` stays empty.
 `drivers/base/arch_topology.c`, `arch/arm64/kernel/topology.c`). The load averages
 count time by the frequency that the CPU had. Its activity monitors tell it (the
 fixed counters of `FEAT_AMU` for core and constant cycles, read in the CPU's tick
-and as it goes idle), or the feedback counters of the CPPC, or else the frequency
+and as it goes idle, but not on CPUs where an erratum has one of them count
+wrongly), or the feedback counters of the CPPC, or else the frequency
 that the driver has set. Feedback counters in a PCC subspace take a command in a
 task for each tick and are used only with `cppc_cpufreq.fie_disabled=0`. No event
 counter of the PMU is used. `cpuinfo_avg_freq` shows what the activity monitors
@@ -2391,6 +2392,12 @@ the core and then for the package.
   other.
 - **Thresholds.** Whoever sets the temperature thresholds of a CPU hears of them
   through its hooks, in the interrupt.
+- **One CPU for the package.** With `X86_FEATURE_DPTI` the interrupts of a package go
+  to the first of its CPUs that comes online, instead of to every one
+  (`enable_directed_thermal_pkg_intr`). The hardware has 15 ms to acknowledge it. If it
+  does not, every CPU gets them, for good. When that CPU goes offline, another one of
+  the package takes them over, or if that fails every one gets them. They are not
+  directed while the machine sleeps, but for suspend-to-idle, and after it shuts down.
 - **CPU hotplug and sleep.** This is a step of `narf_scheduler::cpu_hotplug`,
   registered before that of cpufreq. A CPU that goes offline masks the entry, and its
   works and its directory go (`thermal_throttle_offline`). The counts stay. A sleep

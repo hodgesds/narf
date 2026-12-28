@@ -59,6 +59,36 @@ fn smoke_freq_scale_from_monitors() -> TestResult {
 }
 kernel_test_in!("power/freq_scale", smoke_freq_scale_from_monitors);
 
+/// `workaround_amu_constcnt_list` and `workaround_amu_corecnt_list`.
+#[cfg(target_arch = "aarch64")]
+fn smoke_freq_scale_monitors_with_errata() -> TestResult {
+    use narf_arch::aarch64::amu::{constant_cycles_wrong, core_cycles_wrong};
+    use narf_arch::aarch64::cpu_facts::midr_model;
+    // (part, variant and revision, whether the constant counter and that of the CPU
+    // are wrong)
+    let cases = [
+        (0xd46, 0x11, (true, false)),
+        (0xd46, 0x12, (false, false)),
+        (0xd81, 0x01, (true, true)),
+        (0xd81, 0x02, (true, false)),
+        (0xd81, 0x10, (false, false)),
+        (0xd4d, 0x13, (false, true)),
+        (0xd8b, 0x13, (true, false)),
+        (0xd8b, 0x20, (false, false)),
+        // Neoverse N1.
+        (0xd0c, 0x01, (false, false)),
+    ];
+    for (part, revision, expected) in cases {
+        let midr = midr_model(0x41, part) | ((revision & 0xf0) << 16) | (revision & 0xf);
+        if (constant_cycles_wrong(midr), core_cycles_wrong(midr)) != expected {
+            return TestResult::Fail("the wrong CPUs have a counter that is not to be used");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("power/freq_scale", smoke_freq_scale_monitors_with_errata);
+
 /// `topology_set_freq_scale`, and who is in charge
 /// (`topology_set_scale_freq_source`).
 fn smoke_freq_scale_sources() -> TestResult {

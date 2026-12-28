@@ -5,10 +5,10 @@
 // Copyright (C) 2020 ARM Ltd.
 // Linux sources for portions of this file:
 // - drivers/mailbox/arm_mhu.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/mailbox/arm_mhu.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/mailbox/arm_mhu.c
 //   Original author: Jassi Brar
 // - drivers/mailbox/arm_mhu_db.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/mailbox/arm_mhu_db.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/mailbox/arm_mhu_db.c
 //   Original author: Sudeep Holla
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28.

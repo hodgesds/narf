@@ -3,9 +3,9 @@
 // (C) Copyright 2012 Intel Corporation
 // Linux sources for portions of this file:
 // - drivers/cpufreq/intel_pstate.c (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/master/drivers/cpufreq/intel_pstate.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/cpufreq/intel_pstate.c
 //   Original authors: Dirk Brandewie
-// Related Linux source: arch/x86/kernel/cpu/mce/therm_throt.c.
+// Related Linux source: drivers/thermal/intel/therm_throt.c.
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28. notify_hwp_interrupt, intel_pstate_notify_work,
 // intel_pstate_enable_hwp_interrupt and intel_pstate_disable_hwp_interrupt are

@@ -37,6 +37,10 @@ channels (`scmi_perf_ops.rs`). A second mailbox and shared memory
 carry what the firmware says by itself, of which the limits of a
 performance domain are used (`scmi_notify.rs`).
 
+As in Linux v7.4, a tree with two nodes for one protocol is refused
+(`scmi_chan_setup`), and so is an MHUv2 whose receiver is not awake
+within a second (`mhuv2_tx_init`).
+
 ## 2. Assumptions
 - A transport mechanism (SMC, Mailbox, or Shared Memory) is available.
 - The platform firmware implements the SCMI specification (ARM DEN0056).

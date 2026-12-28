@@ -6,11 +6,11 @@
 // Copyright (C) 2019, Nicolas Saenz Julienne <nsaenzjulienne@suse.de>
 // Linux sources for portions of this file:
 // - drivers/cpufreq/cpufreq-dt.c, cpufreq-dt-platdev.c (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/cpufreq/cpufreq-dt.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/cpufreq/cpufreq-dt.c
 // - drivers/cpufreq/raspberrypi-cpufreq.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/cpufreq/raspberrypi-cpufreq.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/cpufreq/raspberrypi-cpufreq.c
 // - drivers/opp/core.c (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/opp/core.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/opp/core.c
 //   Original authors: Nishanth Menon, Romit Dasgupta, Kevin Hilman
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28.
@@ -102,6 +102,7 @@ const ALLOWED: &[&str] = &[
     "rockchip,rk3366",
     "rockchip,rk3368",
     "rockchip,rk3399",
+    "spacemit,k1",
     "st-ericsson,u8500",
     "st-ericsson,u8540",
     "st-ericsson,u9500",
@@ -158,12 +159,14 @@ const BLOCKED: &[&str] = &[
     "nvidia,tegra210",
     "nvidia,tegra234",
     "qcom,apq8096",
+    "qcom,milos",
     "qcom,msm8909",
     "qcom,msm8996",
     "qcom,msm8998",
     "qcom,qcm2290",
     "qcom,qcm6490",
     "qcom,qcs404",
+    "qcom,qcs8300",
     "qcom,qdu1000",
     "qcom,sa8155p",
     "qcom,sa8540p",
@@ -201,12 +204,14 @@ const BLOCKED: &[&str] = &[
     "ti,am62d2",
     "ti,am62l3",
     "ti,am62p5",
+    "qcom,ipq5210",
     "qcom,ipq5332",
     "qcom,ipq5424",
     "qcom,ipq6018",
     "qcom,ipq8064",
     "qcom,ipq8074",
     "qcom,ipq9574",
+    "qcom,ipq9650",
     "qcom,apq8064",
     "qcom,msm8974",
     "qcom,msm8960",

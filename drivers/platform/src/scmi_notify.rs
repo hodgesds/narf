@@ -3,7 +3,7 @@
 // Copyright (C) 2018-2024 ARM Ltd.
 // Linux sources for portions of this file:
 // - drivers/firmware/arm_scmi/driver.c, shmem.c, transports/mailbox.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/firmware/arm_scmi/driver.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/firmware/arm_scmi/driver.c
 //   Original authors: Sudeep Holla, Cristian Marussi
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28. scmi_rx_callback, scmi_handle_notification,

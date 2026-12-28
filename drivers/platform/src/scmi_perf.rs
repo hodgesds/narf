@@ -3,10 +3,10 @@
 // Copyright (C) 2018-2023 ARM Ltd.
 // Linux sources for portions of this file:
 // - drivers/cpufreq/scmi-cpufreq.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/cpufreq/scmi-cpufreq.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/cpufreq/scmi-cpufreq.c
 //   Original authors: Sudeep Holla
 // - drivers/firmware/arm_scmi/perf.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/firmware/arm_scmi/perf.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/firmware/arm_scmi/perf.c
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28. scmi_cpu_domain_id,
 // scmi_perf_domain_attributes_get, scmi_perf_describe_levels_get and

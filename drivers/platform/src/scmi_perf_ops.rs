@@ -3,9 +3,9 @@
 // Copyright (C) 2018-2023 ARM Ltd.
 // Linux sources for portions of this file:
 // - drivers/firmware/arm_scmi/perf.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/firmware/arm_scmi/perf.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/firmware/arm_scmi/perf.c
 // - drivers/firmware/arm_scmi/driver.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/firmware/arm_scmi/driver.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/firmware/arm_scmi/driver.c
 //   Original authors: Sudeep Holla, Cristian Marussi
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28. scmi_common_fastchannel_init and _db_ring,
