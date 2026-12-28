@@ -1978,7 +1978,7 @@ fn claim_default_member(group: Option<u32>, bdf: Bdf) -> bool {
                     if spare.capacity() > entry.members.len()
                         && entry.members.len() >= entry.members.capacity() =>
                 {
-                    spare.extend(entry.members.drain(..));
+                    spare.append(&mut entry.members);
                     Some(core::mem::replace(&mut entry.members, spare))
                 }
                 _ => None,
@@ -2278,7 +2278,7 @@ impl IoPageTable {
             return (None, Some(spare));
         }
         let mut spare = spare;
-        spare.extend(self.frames.drain(..));
+        spare.append(&mut self.frames);
         (Some(core::mem::replace(&mut self.frames, spare)), None)
     }
 
@@ -2825,7 +2825,7 @@ impl IommuDomain {
                                     && p.attached.len() >= p.attached.capacity() =>
                             {
                                 let mut spare = spare;
-                                spare.extend(p.attached.drain(..));
+                                spare.append(&mut p.attached);
                                 Some(core::mem::replace(&mut p.attached, spare))
                             }
                             _ => None,
