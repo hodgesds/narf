@@ -40,25 +40,30 @@ pub enum NodeItem {
     SecPageTables,
     /// `NR_IOMMU_PAGES`: page tables and other tables of the IOMMU.
     IommuPages,
+    /// `NR_FILE_MAPPED` for the pages of [`Self::Shmem`] that programs have mapped.
+    /// Those of the page cache count there. A driver maps the pages of a graphics
+    /// buffer without that (`vmf_insert_pfn`).
+    ShmemMapped,
 }
 
-const ITEMS: usize = 8;
+const ITEMS: usize = NodeItem::ShmemMapped as usize + 1;
 
-/// CPUs that share a line of counters.
+/// The counters are kept this many times. CPUs with a different remainder share none.
 const SHARDS: usize = 64;
 
+/// What some CPUs count, by node.
 #[repr(align(64))]
-struct Line([AtomicI64; ITEMS]);
+struct Shard([[AtomicI64; ITEMS]; MAX_NUMA_NODES]);
 
-static COUNTS: [[Line; MAX_NUMA_NODES]; SHARDS] =
-    [const { [const { Line([const { AtomicI64::new(0) }; ITEMS]) }; MAX_NUMA_NODES] }; SHARDS];
+static COUNTS: [Shard; SHARDS] =
+    [const { Shard([const { [const { AtomicI64::new(0) }; ITEMS] }; MAX_NUMA_NODES]) }; SHARDS];
 
 /// `mod_node_page_state`: `pages` more on `node`, or fewer if negative. A single atomic
 /// operation, so for any context.
 #[inline]
 pub(crate) fn mod_node(node: usize, item: NodeItem, pages: i64) {
     let shard = &COUNTS[narf_lib::percpu::current_cpu() % SHARDS];
-    shard[node.min(MAX_NUMA_NODES - 1)].0[item as usize].fetch_add(pages, Ordering::Relaxed);
+    shard.0[node.min(MAX_NUMA_NODES - 1)][item as usize].fetch_add(pages, Ordering::Relaxed);
 }
 
 /// [`mod_node`] for the node of `phys`.
@@ -85,8 +90,8 @@ pub fn node_pages(node: Option<usize>, item: NodeItem) -> u64 {
         None => 0..MAX_NUMA_NODES,
     };
     let sum: i64 = (COUNTS.iter())
-        .flat_map(|shard| &shard[nodes.clone()])
-        .map(|line| line.0[item as usize].load(Ordering::Relaxed))
+        .flat_map(|shard| &shard.0[nodes.clone()])
+        .map(|items| items[item as usize].load(Ordering::Relaxed))
         .sum();
     sum.max(0) as u64
 }
@@ -131,11 +136,31 @@ impl PageKind {
 /// The word of a frame keeps the kind above the number of the memory cgroup (those stop
 /// at 65535, Linux `MEM_CGROUP_ID_MAX`).
 const KIND_SHIFT: u32 = 30;
-const MEMCG_MASK: u32 = (1 << KIND_SHIFT) - 1;
+/// The page belongs to a graphics buffer.
+const GRAPHICS: u32 = 1 << (KIND_SHIFT - 1);
+const MEMCG_MASK: u32 = GRAPHICS - 1;
 
 /// The word of a frame that holds `kind` and is charged to `memcg`, or 0 for none.
 pub(crate) const fn frame_word(memcg: u32, kind: PageKind) -> u32 {
     (memcg & MEMCG_MASK) | ((kind as u32) << KIND_SHIFT)
+}
+
+/// The word of a frame of a graphics buffer, which is shared memory and charged to
+/// nobody.
+pub(crate) const fn graphics_word() -> u32 {
+    frame_word(0, PageKind::Shmem) | GRAPHICS
+}
+
+/// What the frame of a program at `phys` holds. `None` for one of the kernel.
+pub fn kind_of(phys: PhysAddr) -> Option<PageKind> {
+    split_frame_word(crate::frame::cow::frame_memcg_word(phys)).map(|(_, kind)| kind)
+}
+
+/// Whether the page at `phys` counts as [`NodeItem::ShmemMapped`] while it is mapped.
+#[inline]
+pub(crate) fn counts_when_mapped(phys: PhysAddr) -> bool {
+    let word = crate::frame::cow::frame_memcg_word(phys);
+    word & GRAPHICS == 0 && word >> KIND_SHIFT == PageKind::Shmem as u32
 }
 
 /// Take the word of a frame apart. `None` for a frame of the kernel, whose word is 0.
@@ -394,6 +419,72 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/vmstat", smoke_node_counters_follow_the_frames);
+
+    /// A page of shared memory counts as mapped once, on its node, while anybody has it
+    /// mapped, also when it has moved to another frame. Other pages do not count here.
+    fn smoke_shared_pages_count_as_mapped() -> TestResult {
+        use crate::frame::{
+            alloc_shmem_frame, alloc_user_frame, count_as_shmem, free_frame, node_for_phys,
+            transfer_frame_memcg,
+        };
+        use crate::{rmap, VirtAddr};
+
+        let mapped = |node| node_pages(node, NodeItem::ShmemMapped);
+        let (one, other) = (PhysAddr::new(0x1000), PhysAddr::new(0x2000));
+        let va = VirtAddr::new(0x7100_0000);
+        let before = mapped(None);
+        let (Ok(shared), Ok(target), Ok(own), Ok(buffer)) = (
+            alloc_shmem_frame(None, 0),
+            crate::alloc_frame(),
+            alloc_user_frame(),
+            crate::alloc_frame(),
+        ) else {
+            return TestResult::Skip("no memory");
+        };
+        count_as_shmem(buffer, 0);
+        let result = (|| {
+            for frame in [own, buffer] {
+                rmap::add(frame.start_address(), one, va);
+                let counts = mapped(None) != before;
+                rmap::remove(frame.start_address(), one, va);
+                if counts {
+                    return Err("a page that is no shared memory counts as mapped");
+                }
+            }
+            let (from, to) = (shared.start_address(), target.start_address());
+            rmap::add(from, one, va);
+            rmap::add_multi(&[(from, other, va)]);
+            let node = node_for_phys(from.raw());
+            if mapped(None) != before + 1 || mapped(Some(node)) == 0 {
+                return Err("a page of shared memory that two have mapped counts once");
+            }
+            rmap::remove(from, one, va);
+            if mapped(None) != before + 1 {
+                return Err("a page that one still has mapped counts");
+            }
+            // As migrate_shared_frame_locked and its caller do.
+            rmap::remove(from, other, va);
+            rmap::add(to, other, va);
+            transfer_frame_memcg(from, to);
+            let moved = mapped(None);
+            rmap::remove_batch(&[(to, other, va)]);
+            if moved != before + 1 {
+                return Err("a page that moved while it was mapped does not count");
+            }
+            if mapped(None) != before {
+                return Err("a page that nobody has mapped counts");
+            }
+            Ok(())
+        })();
+        for frame in [shared, target, own, buffer] {
+            free_frame(frame);
+        }
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(why) => TestResult::Fail(why),
+        }
+    }
+    kernel_test_in!("memory/vmstat", smoke_shared_pages_count_as_mapped);
 
     /// Page tables and the kernel heap count while they are there.
     fn smoke_node_counters_have_tables_and_heap() -> TestResult {

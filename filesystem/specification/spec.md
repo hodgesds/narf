@@ -2419,7 +2419,8 @@ optional `swappiness=` (0 to 200, or `max` for anonymous memory alone), and is
 (`FsError::TryAgain`, which never waits). The pages that reclaim looked at and took
 count in `memory.stat` of the cgroup they were charged to and of its ancestors, by
 who reclaimed: `pgscan_*` and `pgsteal_*` with `kswapd`, `direct` for a task that
-needed memory or lowered a limit, and `proactive` for `memory.reclaim`.
+needed memory or lowered a limit, and `proactive` for `memory.reclaim`. Shared memory
+is `unevictable` there, as it has no swap.
 
 Reclaim swaps out private anonymous pages and drops clean, unmapped page cache,
 by the cgroup recorded on each page. Pages shared after a fork, tmpfs pages, and
@@ -2463,6 +2464,10 @@ The counters of `enum node_stat_item` are kept for each node: file pages (shared
 memory among them), dirty, written and mapped ones, anonymous memory, shared
 memory, reclaimable and unreclaimable slab, kernel stacks (`nr_kernel_stack` in
 KiB), page tables, those of guests and of the IOMMU, and hugetlb pages.
+`nr_mlock` is counted when a file asks for it, at most once a second: each page that
+some mapping has locked, once. Those of them that are no shared memory, and all shared
+memory (every tmpfs is `noswap`), are `nr_unevictable`; the rest of the anonymous
+memory and of the page cache is on the inactive lists.
 `/proc/zoneinfo`, `nodeN/vmstat` and `nodeN/meminfo` have them of the node,
 `/proc/vmstat` and `/proc/meminfo` of all (`filesystem/src/node_stat.rs`).
 Reclaimable slab is what the caches in the kernel heap could give back.

@@ -64,7 +64,7 @@ use guard_ranges::GuardRanges;
 pub(crate) use ksm_vm::{ksm_compatible, KsmCursor};
 pub use map_count::{max_map_count, set_max_map_count, DEFAULT_MAX_MAP_COUNT};
 pub use nofault::{kernel_page_size, kernel_phys_addr, NofaultReader};
-pub use page_monitor::{pagemap, ClearRefs, MemSizeStats, PageView};
+pub use page_monitor::{pagemap, ClearRefs, LockedPage, MemSizeStats, PageView};
 use region_index::RegionIndex;
 pub use remote_access::{RemoteAccess, RemoteBuf};
 #[cfg(feature = "kernel-test")]

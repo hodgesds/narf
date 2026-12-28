@@ -2849,6 +2849,7 @@ pub fn transfer_frame_memcg(old: PhysAddr, new: PhysAddr) {
     }
     #[cfg(not(feature = "cgroup"))]
     let _ = id;
+    crate::rmap::count_mapped(new);
 }
 
 /// A memory-cgroup charge taken for an allocation that has not happened yet: the
@@ -3067,6 +3068,7 @@ pub(crate) fn count_uncharged(frame: PhysFrame, order: u8, kind: PageKind) {
 /// tmpfs on Linux (`drm_gem_get_pages`).
 pub fn count_as_shmem(frame: PhysFrame, order: u8) {
     count_uncharged(frame, order, PageKind::Shmem);
+    cow::set_frame_memcg(frame.start_address(), crate::vmstat::graphics_word());
 }
 
 /// Record on `head` that its `bytes` block holds `kind` and is charged to memory
@@ -6424,8 +6426,8 @@ pub mod cow {
         crate::vmstat::split_frame_word(frame_memcg_word(phys)).map_or(0, |(id, _)| id)
     }
 
-    #[cfg(feature = "cgroup")]
-    fn frame_memcg_word(phys: PhysAddr) -> u32 {
+    /// The word of `phys`, without changing it; 0 if it has none.
+    pub(crate) fn frame_memcg_word(phys: PhysAddr) -> u32 {
         if let Some(word) = memcg_word(phys.raw()) {
             return word.load(Ordering::Acquire);
         }

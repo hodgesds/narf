@@ -29,6 +29,7 @@ use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
 
+use crate::vmstat::{counts_when_mapped, mod_node_of, NodeItem};
 use crate::{PhysAddr, VirtAddr};
 
 /// One mapping of a physical frame: the address space (page-table root) and the
@@ -68,7 +69,9 @@ enum Owners {
 /// map paths must leave `reserved` vector slots unused after promotion.
 struct OwnerList {
     owners: Owners,
-    reserved: usize,
+    reserved: u32,
+    /// The frame counts as [`NodeItem::ShmemMapped`].
+    counted: bool,
 }
 
 impl OwnerList {
@@ -76,6 +79,17 @@ impl OwnerList {
         Self {
             owners: Owners::One(owner),
             reserved: 0,
+            counted: false,
+        }
+    }
+
+    /// Who maps the frame `key` has changed: bring the count of mapped pages up to date.
+    fn count_mapped(&mut self, key: u64) {
+        let phys = PhysAddr::new(key);
+        let counts = self.len() != 0 && (self.counted || counts_when_mapped(phys));
+        if counts != self.counted {
+            self.counted = counts;
+            mod_node_of(phys, NodeItem::ShmemMapped, if counts { 1 } else { -1 });
         }
     }
 
@@ -99,21 +113,22 @@ impl OwnerList {
         if self.contains(owner) {
             return;
         }
+        let promised = self.reserved as usize;
         match &mut self.owners {
-            Owners::Empty if self.reserved == 0 => self.owners = Owners::One(owner),
+            Owners::Empty if promised == 0 => self.owners = Owners::One(owner),
             Owners::Empty => {
                 // A normal publisher raced a promised first owner. Preserve
                 // the reservation by promoting with capacity for both; normal
                 // `add` is explicitly allowed to allocate.
                 let mut owners = TcbVec::new();
-                owners.reserve(self.reserved.saturating_add(1));
+                owners.reserve(promised + 1);
                 owners.push(owner);
                 self.owners = Owners::Many(owners);
             }
             Owners::One(existing) => {
                 let first = *existing;
                 let mut owners = TcbVec::new();
-                owners.reserve(self.reserved.saturating_add(2));
+                owners.reserve(promised + 2);
                 // Capacity promised to a failure-atomic alias is not available
                 // to this ordinary add.
                 owners.push(first);
@@ -121,29 +136,35 @@ impl OwnerList {
                 self.owners = Owners::Many(owners);
             }
             Owners::Many(owners) => {
-                owners.reserve(self.reserved.saturating_add(1));
+                owners.reserve(promised + 1);
                 owners.push(owner);
             }
         }
     }
 
     fn try_reserve(&mut self, additional: usize) -> Result<(), ()> {
-        let promised = self.reserved.checked_add(additional).ok_or(())?;
+        let promised = self.promise(additional)?;
         match &mut self.owners {
             Owners::Empty => return Err(()),
             Owners::One(owner) => {
                 let first = *owner;
                 let mut owners = TcbVec::new();
-                owners.reserve(promised.saturating_add(1));
+                owners.reserve(promised as usize + 1);
                 owners.push(first);
                 self.owners = Owners::Many(owners);
             }
             Owners::Many(owners) => {
-                owners.reserve(promised);
+                owners.reserve(promised as usize);
             }
         }
         self.reserved = promised;
         Ok(())
+    }
+
+    /// How many slots are promised with `additional` more.
+    fn promise(&self, additional: usize) -> Result<u32, ()> {
+        let additional = u32::try_from(additional).map_err(|_| ())?;
+        self.reserved.checked_add(additional).ok_or(())
     }
 
     fn add_reserved(&mut self, owner: Owner) {
@@ -487,12 +508,15 @@ fn add_owner_in_map(map: &mut RmapTable, key: u64, owner: Owner) {
         // empty row belongs to its in-flight publisher instead.
         let was_shell = list.len() == 0 && list.reserved == 0;
         list.add(owner);
+        list.count_mapped(key);
         if was_shell {
             debug_assert!(map.retained_empty != 0);
             map.retained_empty -= 1;
         }
     } else {
-        map.insert(key, OwnerList::new(owner));
+        let mut list = OwnerList::new(owner);
+        list.count_mapped(key);
+        map.insert(key, list);
     }
 }
 
@@ -570,6 +594,7 @@ fn prepare_owner_slots_in_map(map: &mut RmapTable, key: u64, additional: usize) 
             return list.try_reserve(additional);
         }
         let was_shell = list.reserved == 0;
+        let promised = list.promise(additional)?;
         if additional == 1 && was_shell {
             // The first owner is stored inline. Mark the existing hash row as
             // promised without allocating a one-element Vec merely to reserve
@@ -583,8 +608,7 @@ fn prepare_owner_slots_in_map(map: &mut RmapTable, key: u64, additional: usize) 
             Owners::Many(owners) => owners,
             _ => TcbVec::new(),
         };
-        let promised = list.reserved.checked_add(additional).ok_or(())?;
-        if owners.try_reserve_exact(promised).is_err() {
+        if owners.try_reserve_exact(promised as usize).is_err() {
             list.owners = Owners::Many(owners);
             return Err(());
         }
@@ -606,10 +630,12 @@ fn prepare_owner_slots_in_map(map: &mut RmapTable, key: u64, additional: usize) 
             OwnerList {
                 owners: Owners::Empty,
                 reserved: 1,
+                counted: false,
             },
         );
         return Ok(());
     }
+    let reserved = u32::try_from(additional).map_err(|_| ())?;
     let mut owners = TcbVec::new();
     owners.try_reserve_exact(additional).map_err(|_| ())?;
     map.try_prepare_insert()?;
@@ -617,7 +643,8 @@ fn prepare_owner_slots_in_map(map: &mut RmapTable, key: u64, additional: usize) 
         key,
         OwnerList {
             owners: Owners::Many(owners),
-            reserved: additional,
+            reserved,
+            counted: false,
         },
     );
     Ok(())
@@ -707,6 +734,7 @@ pub(crate) fn add_reserved(phys: PhysAddr, root: PhysAddr, va: VirtAddr) {
         .and_then(|map| map.get_mut(key))
         .expect("reserved rmap frame disappeared before commit");
     list.add_reserved(owner);
+    list.count_mapped(key);
 }
 
 /// Batched counterpart to [`add_reserved`]: commit many previously reserved
@@ -741,6 +769,7 @@ pub(crate) fn add_reserved_multi(entries: &[(PhysAddr, PhysAddr, VirtAddr)]) {
                 .get_mut(key)
                 .expect("reserved rmap frame disappeared before batch commit");
             list.add_reserved(Owner { root, va });
+            list.count_mapped(key);
         }
     }
 }
@@ -758,10 +787,10 @@ pub(crate) fn release_reserved_owner_slots(phys: PhysAddr, count: usize) {
         .and_then(|map| map.get_mut(key))
         .expect("reserved rmap frame disappeared before rollback");
     assert!(
-        list.reserved >= count,
+        list.reserved as usize >= count,
         "rmap rollback released more slots than it reserved"
     );
-    list.reserved -= count;
+    list.reserved -= count as u32;
     if list.len() == 0 && list.reserved == 0 {
         // The prepared row became an ordinary empty key: count it as a
         // bounded reuse shell, or retire it like a last-owner removal.
@@ -859,6 +888,7 @@ pub(crate) fn remove_batch(entries: &[(PhysAddr, PhysAddr, VirtAddr)]) {
                 if let Some(list) = map.get_mut(key) {
                     let was_nonempty = list.len() != 0;
                     list.remove(Owner { root, va });
+                    list.count_mapped(key);
                     if was_nonempty && list.len() == 0 && list.reserved == 0 {
                         became_empty = true;
                         if map.retained_empty < RETAINED_EMPTY_KEYS_PER_SHARD {
@@ -914,6 +944,7 @@ fn remove_owner(key: u64, owner: Owner) -> Option<usize> {
         let became_empty = if let Some(list) = map.get_mut(key) {
             let was_nonempty = list.len() != 0;
             list.remove(owner);
+            list.count_mapped(key);
             was_nonempty && list.len() == 0 && list.reserved == 0
         } else {
             false
@@ -964,6 +995,16 @@ pub fn move_owner(phys: PhysAddr, root: PhysAddr, old_va: VirtAddr, new_va: Virt
         return false;
     };
     list.move_owner(old, new)
+}
+
+/// What `phys` holds is known only now, as after a move of the page to another frame:
+/// count it as mapped if it is and if that kind of page does.
+pub(crate) fn count_mapped(phys: PhysAddr) {
+    let key = phys.raw();
+    let mut g = RMAP[shard(key)].map.lock();
+    if let Some(list) = g.as_mut().and_then(|map| map.get_mut(key)) {
+        list.count_mapped(key);
+    }
 }
 
 /// Number of distinct mappings recorded for `phys` (`0` if untracked). Should
@@ -1090,7 +1131,7 @@ pub(crate) fn __reserved_for_test(phys: PhysAddr) -> usize {
         .lock()
         .as_ref()
         .and_then(|map| map.get(phys.raw()))
-        .map_or(0, |list| list.reserved)
+        .map_or(0, |list| list.reserved as usize)
 }
 
 /// Test-only: clear all rmap shards so a test's entries never leak into another

@@ -3979,6 +3979,19 @@ pub(crate) fn gen_meminfo() -> String {
     let _ = writeln!(s, "Buffers:      {:>10} kB", 0);
     let _ = writeln!(s, "Cached:       {:>10} kB", m.cached_kb);
     let _ = writeln!(s, "SwapCached:   {:>10} kB", 0);
+    let (anon, file) = (used.inactive_anon() * 4, used.inactive_file() * 4);
+    for (name, kb) in [
+        ("Active:", 0),
+        ("Inactive:", anon + file),
+        ("Active(anon):", 0),
+        ("Inactive(anon):", anon),
+        ("Active(file):", 0),
+        ("Inactive(file):", file),
+        ("Unevictable:", used.unevictable() * 4),
+        ("Mlocked:", used.mlocked() * 4),
+    ] {
+        let _ = writeln!(s, "{name:<15} {kb:>8} kB");
+    }
     // Linux prints both lines even without swap, and systemd-oomd requires
     // them.
     let (swap_total, swap_free) = crate::swapfile::totals();
@@ -3992,6 +4005,7 @@ pub(crate) fn gen_meminfo() -> String {
     let _ = writeln!(s, "Dirty:        {:>10} kB", dirty * 4);
     let _ = writeln!(s, "Writeback:    {:>10} kB", under_writeback * 4);
     let _ = writeln!(s, "AnonPages:    {:>10} kB", m.anon_kb);
+    let _ = writeln!(s, "Mapped:       {:>10} kB", used.mapped() * 4);
     let _ = writeln!(s, "Shmem:        {:>10} kB", used.shmem * 4);
     let reclaimable_kb = (used.slab_reclaimable * 4).min(m.slab_kb);
     let _ = writeln!(s, "KReclaimable: {reclaimable_kb:>10} kB");

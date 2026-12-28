@@ -678,8 +678,13 @@ pub fn slab::share_of_node(ctx: &ReclaimCtx, pages: usize) -> usize;
 /// the heap without its scattered blocks.
 pub enum vmstat::NodeItem {
     AnonPages, File, Shmem, Slab, KernelStack, PageTables, SecPageTables, IommuPages,
+    /// Pages of `Shmem` that programs have mapped: from the first owner that `rmap`
+    /// knows of the frame to the last, without those of graphics buffers.
+    ShmemMapped,
 }
 pub fn vmstat::node_pages(node: Option<usize>, item: NodeItem) -> u64;
+/// What the frame of a program holds; `None` for one of the kernel.
+pub fn vmstat::kind_of(phys: PhysAddr) -> Option<PageKind>;
 /// The part of `Slab` that the caches in the heap could give back.
 pub fn vmstat::slab_reclaimable_pages(node: Option<usize>) -> u64;
 /// Tables that a guest or a device goes by, and pages of a graphics buffer that is
@@ -1763,6 +1768,10 @@ impl AddressSpace {
     pub fn page_views(&self, start: VirtAddr, out: &mut [PageView]);
     /// `struct mem_size_stats` of one mapping.
     pub fn mem_size_stats(&self, region: &RegionMetadata) -> MemSizeStats;
+    /// The pages that mlock(2) keeps in memory, from `at` on, into the room of `out`.
+    /// Where to go on, or `None` at the end. Holds the region lock for a bounded number
+    /// of slots.
+    pub fn locked_pages(&self, at: u64, out: &mut Vec<LockedPage>) -> Option<u64>;
     /// `/proc/<pid>/clear_refs`: forget which pages were touched (all,
     /// anonymous, file), which were written (soft-dirty), or the peak RSS.
     pub fn clear_refs(&self, what: ClearRefs);

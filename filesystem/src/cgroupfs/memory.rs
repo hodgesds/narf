@@ -145,7 +145,6 @@ const STAT_ZERO_MID: &[&str] = &[
 
 /// `memory.stat` keys after the LRU lists: untracked state.
 const STAT_ZERO_TAIL: &[&str] = &[
-    "unevictable",
     "slab_reclaimable",
     "slab_unreclaimable",
     "slab",
@@ -196,7 +195,6 @@ const NUMA_ZERO_MID: &[&str] = &[
 
 /// `memory.numa_stat` keys after the LRU lists.
 const NUMA_ZERO_TAIL: &[&str] = &[
-    "unevictable",
     "slab_reclaimable",
     "slab_unreclaimable",
     "hugetlb",
@@ -1803,12 +1801,13 @@ impl MemoryState {
             line(key, 0);
         }
         // No per-cgroup LRU aging: every charged page reads as active, so the
-        // working set (usage minus inactive_file) stays the usage. Shmem is
-        // swap-backed and sits on the anon lists, as in Linux.
+        // working set (usage minus inactive_file) stays the usage. Every tmpfs is
+        // mounted with `noswap`, so shmem is unevictable, as it is on Linux then.
         line("inactive_anon", 0);
-        line("active_anon", anon + shmem);
+        line("active_anon", anon);
         line("inactive_file", 0);
         line("active_file", file_only);
+        line("unevictable", shmem);
         for key in STAT_ZERO_TAIL {
             line(key, 0);
         }
@@ -1862,9 +1861,10 @@ impl MemoryState {
             line(key, &|_| 0);
         }
         line("inactive_anon", &|_| 0);
-        line("active_anon", &|nid| anon(nid) + shmem(nid));
+        line("active_anon", &anon);
         line("inactive_file", &|_| 0);
         line("active_file", &file_only);
+        line("unevictable", &shmem);
         for key in NUMA_ZERO_TAIL {
             line(key, &|_| 0);
         }

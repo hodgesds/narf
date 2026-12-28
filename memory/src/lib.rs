@@ -131,8 +131,8 @@ pub use address_space::{
     kernel_phys_addr, max_map_count, pagemap, set_max_map_count, set_stack_guard_gap,
     stack_guard_gap, with_address_space_shared_mapping_transaction,
     with_shared_mapping_transaction, AddressSpace, AddressSpaceError, BrkUpdateResult, ClearRefs,
-    Conform, FileFaultError, FixedRelocationError, FutureLockPolicy, HugeRegion, MappingReceipt,
-    MemSizeStats, MmUser, MmapPlacement, MoveShared, MremapLimits, NofaultReader,
+    Conform, FileFaultError, FixedRelocationError, FutureLockPolicy, HugeRegion, LockedPage,
+    MappingReceipt, MemSizeStats, MmUser, MmapPlacement, MoveShared, MremapLimits, NofaultReader,
     NumaRegionSnapshot, PageView, PlacePage, Region, RegionMetadata, RegionPerms, RemoteAccess,
     RemoteBuf, SharedMremapMode, StackGrowthLimits, VmaAdvice, ZapOutcome, DEFAULT_MAX_MAP_COUNT,
 };

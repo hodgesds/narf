@@ -2,24 +2,125 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 // Linux references: include/linux/mmzone.h (`enum node_stat_item`), mm/vmstat.c
-// (`vmstat_text`), drivers/base/node.c (`node_read_meminfo`, `node_read_vmstat`).
+// (`vmstat_text`), drivers/base/node.c (`node_read_meminfo`, `node_read_vmstat`),
+// mm/mlock.c (`NR_MLOCK`).
 
 //! What the pages of a node are used for, as files show it: `/proc/vmstat`,
 //! `/proc/zoneinfo` and `/sys/devices/system/node/nodeN/{meminfo,vmstat}` all have
 //! their numbers from here, so they agree.
 //!
-//! What is dirty, being written and mapped is known to [`crate::writeback`], the rest
-//! to [`narf_memory::vmstat`]. Shared memory is in the page cache too, as on Linux.
+//! What is dirty, being written and mapped of files is known to [`crate::writeback`],
+//! what mlock(2) keeps in memory is counted when a file asks for it, and the rest is
+//! known to [`narf_memory::vmstat`]. Shared memory is in the page cache too, as on Linux.
 
 use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use narf_memory::hugetlb;
-use narf_memory::vmstat::{node_pages, slab_reclaimable_pages, NodeItem};
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_memory::vmstat::{kind_of, node_pages, slab_reclaimable_pages, NodeItem, PageKind};
+use narf_memory::{hugetlb, AddressSpace, PhysAddr, FRAME_MAX_NUMA_NODES};
 
 use crate::writeback::{node_page_state_on, NodeStat};
 
 const PAGE_KB: u64 = narf_memory::PAGE_SIZE / 1024;
+
+/// How long [`locked_pages`] is good for: Linux brings the counters of its CPUs together
+/// that often (`vm.stat_interval`).
+const STAT_INTERVAL_NS: u64 = 1_000_000_000;
+
+/// The pages of a node that mlock(2) keeps in memory, by what they hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Locked {
+    anon: u64,
+    file: u64,
+    shmem: u64,
+}
+
+impl Locked {
+    /// `NR_MLOCK`.
+    fn pages(&self) -> u64 {
+        self.anon + self.file + self.shmem
+    }
+
+    fn add(&mut self, other: &Self) {
+        self.anon += other.anon;
+        self.file += other.file;
+        self.shmem += other.shmem;
+    }
+}
+
+/// What [`count_locked`] found last, and when.
+static LOCKED: IrqSafeSpinLock<(Option<u64>, [Locked; FRAME_MAX_NUMA_NODES])> =
+    IrqSafeSpinLock::new((
+        None,
+        [Locked {
+            anon: 0,
+            file: 0,
+            shmem: 0,
+        }; FRAME_MAX_NUMA_NODES],
+    ));
+
+/// The pages that mlock(2) keeps in memory on `node`, or on all together, as of the last
+/// second.
+fn locked_pages(node: Option<usize>) -> Locked {
+    let now = narf_time::monotonic_ns();
+    let known = LOCKED.lock().0;
+    if known.is_none_or(|at| now.saturating_sub(at) >= STAT_INTERVAL_NS) {
+        let nodes = count_locked(&narf_scheduler::all_address_spaces());
+        let mut locked = LOCKED.lock();
+        locked.0 = Some(now);
+        locked.1.copy_from_slice(&nodes);
+    }
+    let locked = LOCKED.lock();
+    let mut sum = Locked::default();
+    for (_, there) in (locked.1.iter().enumerate()).filter(|(at, _)| node.is_none_or(|n| n == *at))
+    {
+        sum.add(there);
+    }
+    sum
+}
+
+/// Count the pages that `spaces` have locked, by node: each once, however many of them
+/// have it. As many entries as there can be nodes.
+fn count_locked(spaces: &[Arc<AddressSpace>]) -> Vec<Locked> {
+    fn count(nodes: &mut [Locked], frame: PhysAddr) {
+        let node = narf_memory::frame::node_for_phys(frame.raw());
+        let (Some(kind), Some(there)) = (kind_of(frame), nodes.get_mut(node)) else {
+            return;
+        };
+        *match kind {
+            PageKind::Anon => &mut there.anon,
+            PageKind::File => &mut there.file,
+            PageKind::Shmem => &mut there.shmem,
+        } += 1;
+    }
+
+    let mut nodes = alloc::vec![Locked::default(); FRAME_MAX_NUMA_NODES];
+    let mut pages = Vec::with_capacity(256);
+    // Of these others may tell too.
+    let mut shared: Vec<u64> = Vec::new();
+    for space in spaces {
+        let mut at = Some(0);
+        while let Some(from) = at {
+            at = space.locked_pages(from, &mut pages);
+            for page in pages.drain(..) {
+                if page.shared && shared.try_reserve(1).is_ok() {
+                    shared.push(page.frame.raw());
+                } else {
+                    count(&mut nodes, page.frame);
+                }
+            }
+        }
+    }
+    shared.sort_unstable();
+    shared.dedup();
+    for frame in shared {
+        count(&mut nodes, PhysAddr::new(frame));
+    }
+    nodes
+}
 
 /// The uses of the pages of one node, or of all, in pages.
 #[derive(Clone, Copy, Debug)]
@@ -40,11 +141,17 @@ pub(crate) struct NodeUse {
     dirtied: u64,
     written: u64,
     hugetlb: u64,
+    /// Parts of `anon`, `cache` and `shmem`.
+    locked: Locked,
 }
 
 impl NodeUse {
     /// Of `node`, or of all of them together.
     pub(crate) fn of(node: Option<usize>) -> Self {
+        Self::with_locked(node, locked_pages(node))
+    }
+
+    fn with_locked(node: Option<usize>, locked: Locked) -> Self {
         let slab = node_pages(node, NodeItem::Slab);
         let hugetlb = match node {
             Some(node) => (hugetlb::hstates().into_iter())
@@ -52,22 +159,32 @@ impl NodeUse {
                 .sum(),
             None => hugetlb::hugetlb_total_bytes(),
         };
+        let cache = node_pages(node, NodeItem::File);
+        let shmem = node_pages(node, NodeItem::Shmem);
+        let anon = node_pages(node, NodeItem::AnonPages);
         Self {
-            cache: node_pages(node, NodeItem::File),
-            shmem: node_pages(node, NodeItem::Shmem),
-            anon: node_pages(node, NodeItem::AnonPages),
+            cache,
+            shmem,
+            anon,
             slab_reclaimable: slab_reclaimable_pages(node).min(slab),
             slab,
             kernel_stack: node_pages(node, NodeItem::KernelStack),
             page_tables: node_pages(node, NodeItem::PageTables),
             sec_page_tables: node_pages(node, NodeItem::SecPageTables),
             iommu: node_pages(node, NodeItem::IommuPages),
-            mapped: node_page_state_on(node, NodeStat::FileMapped),
+            mapped: node_page_state_on(node, NodeStat::FileMapped)
+                + node_pages(node, NodeItem::ShmemMapped),
             dirty: node_page_state_on(node, NodeStat::FileDirty),
             writeback: node_page_state_on(node, NodeStat::Writeback),
             dirtied: node_page_state_on(node, NodeStat::Dirtied),
             written: node_page_state_on(node, NodeStat::Written),
             hugetlb: hugetlb / narf_memory::PAGE_SIZE,
+            // They may have been freed since they were counted.
+            locked: Locked {
+                anon: locked.anon.min(anon),
+                file: locked.file.min(cache),
+                shmem: locked.shmem.min(shmem),
+            },
         }
     }
 
@@ -76,21 +193,44 @@ impl NodeUse {
         self.cache + self.shmem
     }
 
-    /// `NR_INACTIVE_ANON`: what swap would take.
-    fn swap_backed(&self) -> u64 {
-        self.anon + self.shmem
+    /// `NR_FILE_MAPPED`.
+    pub(crate) fn mapped(&self) -> u64 {
+        self.mapped
+    }
+
+    /// `NR_MLOCK`.
+    pub(crate) fn mlocked(&self) -> u64 {
+        self.locked.pages()
+    }
+
+    /// `NR_INACTIVE_ANON`: what swap would take. That is no shared memory: every tmpfs
+    /// is mounted with `noswap`.
+    pub(crate) fn inactive_anon(&self) -> u64 {
+        self.anon - self.locked.anon
+    }
+
+    /// `NR_INACTIVE_FILE`: the pages of files that reclaim may drop.
+    pub(crate) fn inactive_file(&self) -> u64 {
+        self.cache - self.locked.file
+    }
+
+    /// `NR_UNEVICTABLE`: what reclaim leaves alone. That is what is locked, and the
+    /// files that have no swap (`mapping_set_unevictable`), the segments of `SHM_LOCK`
+    /// and the pages of ramfs and of graphics buffers among them.
+    pub(crate) fn unevictable(&self) -> u64 {
+        self.shmem + self.locked.anon + self.locked.file
     }
 
     /// The counters of `enum node_stat_item` by name. What programs and caches hold
-    /// is on no list by age but found by its accessed bit, so all of it counts as
-    /// inactive. The 0s are of things that there are none of.
+    /// is on no list by age but found by its accessed bit, so what reclaim may take
+    /// counts as inactive. The 0s are of things that there are none of.
     pub(crate) fn items(&self) -> [(&'static str, u64); 49] {
         [
-            ("nr_inactive_anon", self.swap_backed()),
+            ("nr_inactive_anon", self.inactive_anon()),
             ("nr_active_anon", 0),
-            ("nr_inactive_file", self.cache),
+            ("nr_inactive_file", self.inactive_file()),
             ("nr_active_file", 0),
-            ("nr_unevictable", 0),
+            ("nr_unevictable", self.unevictable()),
             ("nr_slab_reclaimable", self.slab_reclaimable),
             ("nr_slab_unreclaimable", self.slab - self.slab_reclaimable),
             ("nr_isolated_anon", 0),
@@ -143,13 +283,13 @@ impl NodeUse {
     /// here those of the node.
     pub(crate) fn zone_items(&self) -> [(&'static str, u64); 8] {
         [
-            ("nr_zone_inactive_anon", self.swap_backed()),
+            ("nr_zone_inactive_anon", self.inactive_anon()),
             ("nr_zone_active_anon", 0),
-            ("nr_zone_inactive_file", self.cache),
+            ("nr_zone_inactive_file", self.inactive_file()),
             ("nr_zone_active_file", 0),
-            ("nr_zone_unevictable", 0),
+            ("nr_zone_unevictable", self.unevictable()),
             ("nr_zone_write_pending", self.dirty + self.writeback),
-            ("nr_mlock", 0),
+            ("nr_mlock", self.mlocked()),
             ("nr_bounce", 0),
         ]
     }
@@ -167,11 +307,13 @@ pub(crate) fn node_meminfo(node: usize) -> String {
         ("MemUsed:", total - free),
         ("SwapCached:", 0),
         ("Active:", 0),
-        ("Inactive:", used.swap_backed() + used.cache),
+        ("Inactive:", used.inactive_anon() + used.inactive_file()),
         ("Active(anon):", 0),
-        ("Inactive(anon):", used.swap_backed()),
+        ("Inactive(anon):", used.inactive_anon()),
         ("Active(file):", 0),
-        ("Inactive(file):", used.cache),
+        ("Inactive(file):", used.inactive_file()),
+        ("Unevictable:", used.unevictable()),
+        ("Mlocked:", used.mlocked()),
         ("Dirty:", used.dirty),
         ("Writeback:", used.writeback),
         ("FilePages:", used.file()),
@@ -238,7 +380,7 @@ pub(crate) fn available_pages() -> u64 {
     let used = NodeUse::of(None);
     let low = watermark_low();
     let spare = |pages: u64| pages - (pages / 2).min(low);
-    (free + spare(used.cache) + spare(used.slab_reclaimable))
+    (free + spare(used.inactive_file()) + spare(used.slab_reclaimable))
         .saturating_sub(watermark_high() + lowmem_reserve_pages())
 }
 
@@ -337,4 +479,89 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("filesystem/node_stat", smoke_node_files_split_the_slab);
+
+    /// The pages that programs have locked count once, on their node, and not among those
+    /// that reclaim may take. The files have lines for them.
+    fn smoke_locked_pages_are_unevictable() -> TestResult {
+        use narf_memory::{Region, RegionPerms, VirtAddr, PAGE_SIZE};
+
+        const BASE: u64 = 0x0000_0080_01a0_0000;
+        const PAGES: u64 = 4;
+
+        fn all(spaces: &[Arc<AddressSpace>]) -> Locked {
+            let mut sum = Locked::default();
+            for there in count_locked(spaces) {
+                sum.add(&there);
+            }
+            sum
+        }
+
+        /// A program with [`PAGES`] pages, and its child that shares them.
+        fn family() -> Result<[Arc<AddressSpace>; 2], &'static str> {
+            // SAFETY: paging and the frame allocator are live in the kernel suite.
+            let parent = unsafe { AddressSpace::new_for_user() }.map_err(|_| "new_for_user")?;
+            let region = Region {
+                base: VirtAddr::new(BASE),
+                len: PAGES * PAGE_SIZE,
+                perms: RegionPerms::READ | RegionPerms::WRITE,
+                phys: alloc::vec![PhysAddr::new(0); PAGES as usize].into(),
+            };
+            parent.map_region(region).map_err(|_| "map")?;
+            for page in 0..PAGES {
+                let at = VirtAddr::new(BASE + page * PAGE_SIZE);
+                // SAFETY: the page lies in a region of a live user root.
+                unsafe { parent.demand_alloc_page(at) }.map_err(|_| "fault")?;
+            }
+            // SAFETY: nobody runs in `parent`.
+            let child = unsafe { parent.clone_for_fork() }.map_err(|_| "fork")?;
+            // SAFETY: `child` owns its fresh root.
+            unsafe { child.materialize() }.map_err(|_| "materialize")?;
+            Ok([Arc::new(parent), Arc::new(child)])
+        }
+
+        let spaces = match family() {
+            Ok(spaces) => spaces,
+            Err(why) => return TestResult::Fail(why),
+        };
+        if all(&spaces) != Locked::default() {
+            return TestResult::Fail("pages count that nobody locked");
+        }
+        let expected = Locked {
+            anon: PAGES,
+            ..Locked::default()
+        };
+        // First one of them, then both.
+        for space in &spaces {
+            if space
+                .mlock_range_onfault(VirtAddr::new(BASE), PAGES * PAGE_SIZE)
+                .is_err()
+            {
+                return TestResult::Fail("mlock");
+            }
+            if all(&spaces) != expected {
+                return TestResult::Fail("each locked page counts, and once");
+            }
+        }
+        let free = NodeUse::with_locked(None, Locked::default());
+        let used = NodeUse::with_locked(None, expected);
+        if used.mlocked() != PAGES
+            || used.unevictable() != used.shmem + PAGES
+            || used.inactive_anon() + PAGES != used.anon
+            || used.inactive_file() != used.cache
+            || free.unevictable() != free.shmem
+        {
+            return TestResult::Fail("locked pages are not told from the others");
+        }
+        let node = node_meminfo(0);
+        let meminfo = crate::procfs::gen_meminfo();
+        for line in ["Unevictable:", "Mlocked:", "Mapped:", "Inactive(anon):"] {
+            if value(&node, &alloc::format!("Node 0 {line}")).is_none()
+                || value(&meminfo, line).is_none()
+            {
+                return TestResult::Fail("a meminfo file lacks a line");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("filesystem/node_stat", smoke_locked_pages_are_unevictable);
 }
