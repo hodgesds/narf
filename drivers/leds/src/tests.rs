@@ -1089,7 +1089,4 @@ fn smoke_led_engine_waits_without_a_spin_lock() -> TestResult {
     }
     TestResult::Pass
 }
-kernel_test_in!(
-    "drivers/leds",
-    smoke_led_engine_waits_without_a_spin_lock
-);
+kernel_test_in!("drivers/leds", smoke_led_engine_waits_without_a_spin_lock);

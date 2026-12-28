@@ -149,8 +149,7 @@ pub const TICK_MS: u32 = 100;
 
 /// Held while an LED is set, which on an I2C or EC LED waits for the device: so
 /// not a spin lock, which would mask interrupts meanwhile.
-static ENGINE: DeviceLock<alloc::vec::Vec<EngineState>> =
-    DeviceLock::new(alloc::vec::Vec::new());
+static ENGINE: DeviceLock<alloc::vec::Vec<EngineState>> = DeviceLock::new(alloc::vec::Vec::new());
 
 /// Current audio-mute state, as reported by the sound subsystem.
 ///
