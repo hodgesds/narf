@@ -76,11 +76,15 @@ fn drm_node_get_xattr(meta: &DrmMeta, name: &str) -> Result<Vec<u8>, FsError> {
         // Missing ACL is ENODATA (FsError::NotFound), NOT "no xattr support":
         // libacl's acl_get_file synthesises a base ACL from the mode on ENODATA,
         // but treats EOPNOTSUPP as "this fs has no ACLs" and gives up.
-        meta.lock()
-            .access_acl
-            .as_ref()
-            .map(|acl| acl.as_slice().to_vec())
-            .ok_or(FsError::NotFound)
+        let mut value = Vec::new();
+        let meta = narf_lib::sync::lock_with_room(
+            || meta.lock(),
+            &mut value,
+            |meta| meta.access_acl.as_ref().map_or(0, |acl| acl.len()),
+        );
+        value.extend_from_slice(meta.access_acl.as_ref().ok_or(FsError::NotFound)?);
+        drop(meta);
+        Ok(value)
     } else {
         Err(FsError::NotFound)
     }
@@ -88,7 +92,8 @@ fn drm_node_get_xattr(meta: &DrmMeta, name: &str) -> Result<Vec<u8>, FsError> {
 
 fn drm_node_set_xattr(meta: &DrmMeta, name: &str, value: &[u8]) -> Result<(), FsError> {
     if name == DRM_ACL_XATTR {
-        meta.lock().access_acl = Some(value.iter().copied().collect());
+        let acl = value.iter().copied().collect();
+        meta.lock().access_acl = Some(acl);
         Ok(())
     } else {
         // A non-ACL name on a device node has no store — devtmpfs answers

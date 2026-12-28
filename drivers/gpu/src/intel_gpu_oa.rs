@@ -877,9 +877,11 @@ pub(crate) fn query_config_ids(card: u32) -> Vec<u64> {
         return Vec::new();
     };
     let registry = reg.lock();
-    let mut ids: Vec<u64> = registry.configs.keys().map(|&k| u64::from(k)).collect();
-    ids.sort_unstable();
-    ids
+    // In order, as they are in the tree.
+    let ids = registry.configs.keys().map(|&k| u64::from(k));
+    let ids: narf_lib::tcb_map::TcbChunks<u64> = ids.collect();
+    drop(registry);
+    ids.into_iter().collect()
 }
 
 pub(crate) fn query_config_by_id(card: u32, id: u64) -> Option<Arc<Config>> {

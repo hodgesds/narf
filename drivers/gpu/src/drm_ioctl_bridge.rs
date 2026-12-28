@@ -883,7 +883,8 @@ impl VirtGpuRenderState {
     }
 
     pub(crate) fn drain_resources(&self) -> Vec<(u32, Arc<VirtGpuResource>, bool)> {
-        core::mem::take(&mut *self.resources.lock())
+        let resources = core::mem::take(&mut *self.resources.lock());
+        resources
             .into_iter()
             .map(|binding| (binding.handle, binding.resource, binding.attached))
             .collect()
@@ -2465,7 +2466,7 @@ fn dispatch_card_for_file_inner(
         }
         // GETRESOURCES is special because the response has pointer
         // arrays the user supplied; we must write IDs into those.
-        IoctlCmd::ModeGetResources => handle_getresources(&mode_state, arg, &ctx),
+        IoctlCmd::ModeGetResources => handle_getresources(&mode_state, arg, &ctx, open_id),
         // GETCONNECTOR fills user mode/encoder arrays + the two-pass
         // count protocol; the generic path would discard the result.
         IoctlCmd::ModeGetConnector => handle_getconnector(&mode_state, arg, &ctx),
@@ -2786,14 +2787,16 @@ fn handle_version(
     Ok(0)
 }
 
-/// DRM_IOCTL_MODE_GETRESOURCES — fill counts + (if user pointers
-/// supplied) write per-object id arrays.
+/// DRM_IOCTL_MODE_GETRESOURCES (`drm_mode_getresources`) — fill counts + (if
+/// user pointers supplied) write per-object id arrays. The framebuffers are
+/// those of this open alone (`file_priv->fbs`).
 fn handle_getresources(
     mode_state: &narf_lib::tcb_arena::TcbArc<
         narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
     >,
     arg: usize,
     ctx: &DrmFileCtx,
+    open_id: u64,
 ) -> Result<u64, FsError> {
     // SAFETY: `arg` is the ioctl argument pointer validated by the syscall
     // trap layer (or kernel-owned on the test path); we request exactly
@@ -2820,7 +2823,8 @@ fn handle_getresources(
         let crtcs: Vec<u32> = card.crtc_ids().collect();
         let connectors: Vec<u32> = card.connector_ids().collect();
         let encoders: Vec<u32> = card.encoder_ids().collect();
-        let fbs: Vec<u32> = card.framebuffers.iter().map(|f| f.id).collect();
+        let own = |fb: &&crate::drm::card::Framebuffer| fb.owner() == Some(open_id);
+        let fbs: Vec<u32> = card.framebuffers.iter().filter(own).map(|f| f.id).collect();
         (res, crtcs, connectors, encoders, fbs)
     };
 
@@ -2851,7 +2855,7 @@ fn handle_getresources(
     write_ids(req.fb_id_ptr, req.count_fbs, &fbs)?;
 
     // Write back the canonical counts + dims.
-    req.count_fbs = res.count_fbs;
+    req.count_fbs = fbs.len() as u32;
     req.count_crtcs = res.count_crtcs;
     req.count_connectors = res.count_connectors;
     req.count_encoders = res.count_encoders;
@@ -5744,10 +5748,12 @@ fn create_property_blob_owned(
     if data.len() != len {
         return Err(invalid_at(line!()));
     }
-    let result = {
-        let mut card = mode.lock();
-        card.create_property_blob(data)
-    };
+    // In memory that the card keeps, allocated before it is locked.
+    let mut kept = narf_lib::tcb_arena::TcbVec::new();
+    kept.try_reserve_exact(len)
+        .map_err(|()| FsError::OutOfMemory)?;
+    kept.extend_from_slice(&data);
+    let result = mode.lock().add_property_blob(kept);
     let id = result.map_err(|_| FsError::OutOfMemory)?;
     bytes[12..16].copy_from_slice(&id.to_le_bytes());
     Ok(())

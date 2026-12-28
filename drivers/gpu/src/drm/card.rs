@@ -1387,7 +1387,7 @@ pub struct Card {
     /// CRTCs.
     pub crtcs: narf_lib::tcb_arena::TcbVec<Crtc>,
     /// Registered framebuffers (created by ADDFB2, removed by RMFB).
-    pub framebuffers: narf_lib::tcb_arena::TcbVec<Framebuffer>,
+    pub framebuffers: narf_lib::tcb_map::TcbChunks<Framebuffer>,
     /// Next framebuffer id to assign.
     pub(crate) next_fb_id: u32,
     /// Excludes synchronous KMS writes while an Intel async transaction has
@@ -1450,7 +1450,7 @@ pub struct Card {
     pub gem: GemTable,
     /// Dumb-buffer physical backings. Kept alive here so the memory
     /// is freed when the GEM handle is destroyed (DESTROY_DUMB / GEM_CLOSE).
-    pub dumb_backings: narf_lib::tcb_arena::TcbVec<DumbBacking>,
+    pub dumb_backings: narf_lib::tcb_map::TcbChunks<DumbBacking>,
     /// The dumb buffers' part of each open's handle table
     /// (`drm_file::object_idr`): `(open, gem_handle)` while that open holds
     /// the handle. A buffer has one number on the card, which names it only
@@ -1474,7 +1474,7 @@ pub struct Card {
     /// x/y (drm_atomic_helper_set_config). Read through
     /// [`Card::primary_placement`].
     pub(crate) primary_placements: narf_lib::tcb_arena::TcbVec<(u32, Placement)>,
-    pub(crate) property_blobs: narf_lib::tcb_arena::TcbVec<PropertyBlob>,
+    pub(crate) property_blobs: narf_lib::tcb_map::TcbChunks<PropertyBlob>,
     /// Next non-zero property-blob id.
     pub(crate) next_property_blob_id: u32,
     /// Monotonic vblank sequence reported in flip-complete events.
@@ -1780,7 +1780,7 @@ impl Card {
             connectors: narf_lib::tcb_arena::TcbVec::new(),
             encoders: narf_lib::tcb_arena::TcbVec::new(),
             crtcs: narf_lib::tcb_arena::TcbVec::new(),
-            framebuffers: narf_lib::tcb_arena::TcbVec::new(),
+            framebuffers: narf_lib::tcb_map::TcbChunks::new(),
             next_fb_id: 1,
             #[cfg(feature = "intel")]
             intel_transaction: false,
@@ -1819,10 +1819,10 @@ impl Card {
             #[cfg(feature = "intel")]
             intel_restore_pending: false,
             gem: GemTable::new(),
-            dumb_backings: narf_lib::tcb_arena::TcbVec::new(),
+            dumb_backings: narf_lib::tcb_map::TcbChunks::new(),
             dumb_handles: narf_lib::tcb_arena::TcbVec::new(),
             virtgpu_imports: narf_lib::tcb_arena::TcbVec::new(),
-            property_blobs: narf_lib::tcb_arena::TcbVec::new(),
+            property_blobs: narf_lib::tcb_map::TcbChunks::new(),
             committed_modes: narf_lib::tcb_arena::TcbVec::new(),
             console_fb: None,
             primary_placements: narf_lib::tcb_arena::TcbVec::new(),
@@ -2463,8 +2463,17 @@ impl Card {
     pub(crate) fn intel_release_blob_copy(&mut self, bytes: usize) {
         self.intel_blob_copy_bytes -= bytes;
     }
-    /// Register a userspace KMS property blob and return its object id.
+    /// Register a small KMS property blob and return its object id.
     pub(crate) fn create_property_blob(&mut self, data: Vec<u8>) -> Result<u32, CardError> {
+        self.add_property_blob(data.into_iter().collect())
+    }
+
+    /// Register a userspace KMS property blob and return its object id. The
+    /// bytes, up to 1 MiB, are allocated before the card is locked.
+    pub(crate) fn add_property_blob(
+        &mut self,
+        data: narf_lib::tcb_arena::TcbVec<u8>,
+    ) -> Result<u32, CardError> {
         if data.is_empty() {
             return Err(CardError::InvalidDimensions);
         }
@@ -2495,7 +2504,7 @@ impl Card {
         self.next_property_blob_id = id.wrapping_add(1).max(1);
         self.property_blobs.push(PropertyBlob {
             id,
-            data: data.into_iter().collect(),
+            data,
             owner: None,
             user: true,
         });

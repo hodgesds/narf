@@ -493,7 +493,18 @@ impl Svm {
 
     /// The published mirror VMAs, with the VM state held.
     pub(crate) fn vmas(&self, _held: &State) -> narf_lib::tcb_arena::TcbVec<MirrorVma> {
-        self.vmas.lock().clone()
+        self.all_vmas()
+    }
+
+    /// A copy of the mirror VMAs, as many as the program made, in memory
+    /// allocated with the list free.
+    fn all_vmas(&self) -> narf_lib::tcb_arena::TcbVec<MirrorVma> {
+        let vmas = narf_lib::sync::snapshot_pre_reserved(
+            || self.vmas.lock(),
+            |vmas| vmas.len(),
+            |vmas, copy| copy.extend_from_slice(vmas),
+        );
+        vmas.into_iter().collect()
     }
 
     /// Publish a prepared mirror-VMA set, with the VM state held.
@@ -537,7 +548,7 @@ impl Svm {
     /// becomes a default-attribute mirror VMA merged with its default
     /// neighbours (`xe_vm_alloc_cpu_addr_mirror_vma`).
     fn reset_default_attrs(&self, start: u64, end: u64) {
-        let mut vmas = self.vmas.lock().clone();
+        let mut vmas = self.all_vmas();
         let Some(index) = vmas.iter().position(|vma| vma.contains(start)) else {
             return;
         };
