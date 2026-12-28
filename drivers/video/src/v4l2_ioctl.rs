@@ -658,6 +658,9 @@ pub struct FdEvents {
     seq: u32,
 }
 
+/// Subscriptions of one open file: many more than a camera has controls.
+const MAX_EVENT_SUBS: usize = 1024;
+
 impl FdEvents {
     pub fn new() -> Self {
         Self::default()
@@ -731,6 +734,8 @@ pub struct V4l2Buffer {
     pub userptr: u64,
     /// USERPTR capture staging: the pump copies here (it runs outside the
     /// caller's address space); `DQBUF` copies this to `userptr` via `ctx`.
+    /// `QBUF` makes room for `length` bytes, as the pump fills it with the
+    /// device locked and cannot, and `DQBUF` takes it away.
     pub staged: Vec<u8>,
     /// The dma-buf that a DMABUF buffer captures into.
     import: Option<Import>,
@@ -841,6 +846,9 @@ impl V4l2Buffer {
         if self.frames.is_empty() {
             // USERPTR: stage for a later `ctx.write` at DQBUF time.
             self.staged.clear();
+            if self.staged.capacity() < total {
+                return None;
+            }
             self.staged.extend_from_slice(&data[..total]);
             return Some(total as u32);
         }
@@ -2014,6 +2022,13 @@ async fn qbuf(
     } else {
         0
     };
+    let mut staging = Vec::new();
+    if memory == V4L2_MEMORY_USERPTR {
+        let length = dev.lock().buffers.get(index).map(|buf| buf.length as usize);
+        if staging.try_reserve_exact(length.unwrap_or(0)).is_err() {
+            return Ok(errno(ENOMEM));
+        }
+    }
 
     // The import that this one replaces, which goes after the lock.
     let mut replaced = None;
@@ -2030,7 +2045,11 @@ async fn qbuf(
         return Ok(errno(EINVAL));
     }
     match memory {
-        V4L2_MEMORY_USERPTR => buf.userptr = userptr,
+        V4L2_MEMORY_USERPTR => {
+            buf.userptr = userptr;
+            // What it had goes after the lock.
+            core::mem::swap(&mut buf.staged, &mut staging);
+        }
         V4L2_MEMORY_DMABUF => {
             if let Some((frames, import)) = imported.take() {
                 buf.frames = frames;
@@ -2046,6 +2065,7 @@ async fn qbuf(
     write_buffer_desc(b, index as u32, buf, btype);
     drop(g);
     drop(replaced);
+    drop(staging);
     if is_mplane(btype) {
         wr_u64(b, 64, planes_ptr);
         write_plane(ctx, planes_ptr, 0, length, offset)?;
@@ -2138,13 +2158,13 @@ async fn dqbuf(
                 let ns = g.buffers[idx].timestamp_ns;
                 // USERPTR: the capture pump staged the bytes in kernel memory;
                 // copy them into the caller's address space now (we are in the
-                // DQBUF syscall, so `ctx` targets the right process).
+                // DQBUF syscall, so `ctx` targets the right process). Taken,
+                // not copied: a frame is too long to allocate for here.
                 let userptr_copy = if g.buffers[idx].memory == V4L2_MEMORY_USERPTR {
-                    let used = g.buffers[idx].bytesused as usize;
-                    Some((
-                        g.buffers[idx].userptr,
-                        g.buffers[idx].staged[..used].to_vec(),
-                    ))
+                    let buf = &mut g.buffers[idx];
+                    let mut bytes = core::mem::take(&mut buf.staged);
+                    bytes.truncate(buf.bytesused as usize);
+                    Some((buf.userptr, bytes))
                 } else {
                     None
                 };
@@ -2517,6 +2537,20 @@ enum ExtCtrlOp {
     Try,
 }
 
+/// Make `value` the value of control `id`, and return the control, `None` if
+/// it is not there any more. By value: the caller goes on to write to user
+/// memory, which can fault and wait, and must not have the device locked then.
+fn store_control(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    id: u32,
+    value: i32,
+) -> Option<ControlState> {
+    let mut g = dev.lock();
+    let c = g.controls.iter_mut().find(|c| c.id == id)?;
+    c.value = value;
+    Some(*c)
+}
+
 /// Handle `VIDIOC_G/S/TRY_EXT_CTRLS`. The top `v4l2_ext_controls` struct is
 /// already staged in `b`; the per-control array lives at the user pointer
 /// `b[24]`, read/written one `v4l2_ext_control` at a time through `ctx`.
@@ -2631,24 +2665,20 @@ async fn ext_ctrls(
                     if let Some(ops) = ops {
                         match (ops.set)(index, id, value).await {
                             Ok(confirmed) => {
-                                let mut g = dev.lock();
-                                let Some(c) = g.controls.iter_mut().find(|c| c.id == id) else {
+                                let Some(c) = store_control(dev, id, confirmed) else {
                                     return fail_at(i);
                                 };
-                                c.value = confirmed;
                                 wr_i32(&mut e, 12, confirmed);
-                                Some(*c)
+                                Some(c)
                             }
                             Err(e) => return fail_at_errno(i, e),
                         }
                     } else {
-                        let mut g = dev.lock();
-                        let Some(c) = g.controls.iter_mut().find(|c| c.id == id) else {
+                        let Some(c) = store_control(dev, id, value) else {
                             return fail_at(i);
                         };
-                        c.value = value;
                         wr_i32(&mut e, 12, value);
-                        Some(*c)
+                        Some(c)
                     }
                 } else {
                     // TRY_CTRLS: clamp only, no hardware, no cache change.
@@ -2681,6 +2711,10 @@ fn subscribe_event(
     {
         let mut ev = events.lock();
         if !ev.subs.iter().any(|&(t, i)| t == ev_type && i == id) {
+            // The caller names as many as it likes.
+            if ev.subs.len() >= MAX_EVENT_SUBS || ev.subs.try_reserve(1).is_err() {
+                return errno(ENOMEM);
+            }
             ev.subs.push((ev_type, id));
         }
     }
