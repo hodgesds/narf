@@ -101,6 +101,7 @@ mod usbdev_tests;
 pub mod usbfs;
 pub mod uvc;
 pub mod uvc_ctrl;
+mod uvc_params;
 mod uvc_probe;
 pub mod wbdi;
 pub mod xhci;
@@ -211,6 +212,7 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "usb-uvc", || {
         uvc::register_initcalls();
+        uvc_params::register();
         InitResult::Ok
     });
     // UVC suspend/resume (#807): the class suspend hook for the

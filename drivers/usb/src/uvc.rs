@@ -2035,6 +2035,12 @@ struct PumpHost<'t, T>(&'t T);
 
 impl<T: UvcTransport> narf_drivers_video::uvc::Host for PumpHost<'_, T> {
     fn now(&self) -> u64 {
+        if narf_drivers_video::uvc::decode::REAL_TIME.load(Ordering::Relaxed) {
+            let wall = narf_time::now_wall();
+            return (wall.secs as u64)
+                .wrapping_mul(1_000_000_000)
+                .wrapping_add(u64::from(wall.nanos));
+        }
         narf_time::monotonic_ns()
     }
 

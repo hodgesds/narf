@@ -1300,13 +1300,16 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   ends at its EOF, when it has more than its buffer, or where the FID says that
   the next begins. A payload on a bulk endpoint has one header and takes several
   transfers; a short one ends it, or `dwMaxPayloadTransferSize` bytes. A frame's
-  time is the host's at its first packet (`CLOCK_MONOTONIC`), or with
-  `hwtimestamps` what the camera's clock says (`uvc::Clock`,
+  time is the host's at its first packet, by the clock of the parameter
+  `clock` (`CLOCK_MONOTONIC`), or with `hwtimestamps` what the camera's clock says (`uvc::Clock`,
   `uvc_video_clock_update`), for which the transport tells the number of the
   current USB frame (`UvcTransport::frame_number`, `narf_usb_frame_number`).
   Packets that an isochronous endpoint loses do not end the stream; eight
   failed bulk transfers in a row do, and fail the queue. The loadable driver
   says the same of each frame that it delivers with `narf_usb_video_frame`.
+  Both have the parameters `clock`, `hwtimestamps` and `nodrop`
+  (`/sys/module/uvcvideo/parameters`, `uvcvideo.<name>=` on the command line);
+  with `nodrop=0` damaged frames are left out.
 - UVC payload headers (1.5 §2.4.3.3) are decoded by
   `uvc::UvcPayloadHeader::parse` (mirrored by `narf-drivers-video`'s
   `PayloadHeader::decode`) for every format class: frame-based

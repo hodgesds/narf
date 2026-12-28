@@ -50,12 +50,13 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use narf_module_rt::printkln;
 use narf_module_rt::sync::SpinLock;
 
 use crate::clock::Host;
-use crate::decode::{Decoder, DecoderConfig, Frame};
+use crate::decode::{self, Decoder, DecoderConfig, Frame};
 use crate::negotiate::{self, StreamingAlt};
 use crate::payload::ReassemblyConfig;
 use crate::probe::probe_uvc;
@@ -166,6 +167,7 @@ unsafe extern "C" {
         len: usize,
     ) -> i32;
     fn narf_usb_frame_number(dev: u64) -> i32;
+    fn narf_wall_time(out_secs: *mut i64, out_nanos: *mut u32) -> i32;
     fn narf_usb_video_ctrl_request(dev: u64, node: u32, out: *mut u32) -> i32;
     fn narf_usb_video_ctrl_data(dev: u64, node: u32, seq: u32, out: *mut u8, len: usize) -> i32;
     fn narf_usb_video_ctrl_done(
@@ -277,12 +279,31 @@ fn collect(token: u64, urb: u64, buf: &mut [u8]) -> Option<Result<usize, i32>> {
     }
 }
 
+/// Take over the parameters, which may change while no camera streams.
+fn read_params() {
+    let value = |name: &str| narf_module_rt::param::get(name).unwrap_or_default();
+    let set = |text: &str| !matches!(text.trim_end(), "" | "0" | "n" | "N");
+    if let Some(real) = decode::parse_clock(value("clock").trim_end()) {
+        decode::REAL_TIME.store(real, Ordering::Relaxed);
+    }
+    decode::HW_TIMESTAMPS.store(set(&value("hwtimestamps")), Ordering::Relaxed);
+    decode::NO_DROP.store(set(&value("nodrop")), Ordering::Relaxed);
+}
+
 /// The host that the packets of the camera with this token arrive at.
 struct Arrival(u64);
 
 impl Host for Arrival {
     fn now(&self) -> u64 {
-        narf_module_rt::time::now_ns()
+        if !decode::REAL_TIME.load(Ordering::Relaxed) {
+            return narf_module_rt::time::now_ns();
+        }
+        let (mut secs, mut nanos) = (0i64, 0u32);
+        // SAFETY: both are live locals.
+        let _ = unsafe { narf_wall_time(&mut secs, &mut nanos) };
+        (secs as u64)
+            .wrapping_mul(1_000_000_000)
+            .wrapping_add(u64::from(nanos))
     }
 
     fn frame_number(&self) -> Option<u16> {
@@ -632,6 +653,7 @@ impl Device {
                 } else {
                     negotiate::bulk_transfer_len(state.max_payload, alt.payload, MAX_TRANSFER)
                 };
+                read_params();
                 state.decoder = Decoder::new(DecoderConfig {
                     bounds: ReassemblyConfig::bounded(state.max_frame),
                     frame_bytes: state.fixed.then_some(state.max_frame),

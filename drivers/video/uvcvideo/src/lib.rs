@@ -88,6 +88,12 @@ narf_driver! {
     exit: module_probe::exit,
 }
 
+/// The parameters of [`decode`], as the built-in driver has them.
+#[cfg(feature = "module")]
+#[used]
+#[link_section = ".narf_kparams"]
+static KPARAMS: [u8; 46] = *b"clock=CLOCK_MONOTONIC\nhwtimestamps=0\nnodrop=1\n";
+
 /// Built-in: the USB attach cascade binds cameras (`narf-drivers-usb`).
 #[cfg(feature = "builtin")]
 fn do_register() -> i32 {

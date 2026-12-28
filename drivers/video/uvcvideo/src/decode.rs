@@ -29,8 +29,25 @@ use crate::streaming::{PixelFmt, StreamFormat};
 /// The parameter `hwtimestamps`: a frame has the time that the camera's clock
 /// says, not that of the first packet.
 pub static HW_TIMESTAMPS: AtomicBool = AtomicBool::new(false);
+/// The parameter `clock`: the host stamps frames by `CLOCK_REALTIME`, not by
+/// `CLOCK_MONOTONIC`.
+pub static REAL_TIME: AtomicBool = AtomicBool::new(false);
 /// The parameter `nodrop`: a damaged frame is delivered, not left out.
 pub static NO_DROP: AtomicBool = AtomicBool::new(true);
+
+/// What the parameter `clock` makes of `name` (`uvc_clock_param_set`): whether
+/// that is `CLOCK_REALTIME`. `None` if there is no such clock here.
+pub fn parse_clock(name: &str) -> Option<bool> {
+    let bare = match name.get(..6) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("clock_") => name.get(6..)?,
+        _ => name,
+    };
+    if bare.eq_ignore_ascii_case("monotonic") {
+        Some(false)
+    } else {
+        bare.eq_ignore_ascii_case("realtime").then_some(true)
+    }
+}
 
 /// A frame as the camera sent it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -38,7 +55,8 @@ pub struct Frame {
     pub data: Vec<u8>,
     /// How many frames the camera began before this one.
     pub sequence: u32,
-    /// When it was captured, by `CLOCK_MONOTONIC` in nanoseconds.
+    /// When it was captured, by the clock of the parameter `clock` in
+    /// nanoseconds.
     pub timestamp: u64,
     /// `V4L2_BUF_FLAG_ERROR`.
     pub damaged: bool,

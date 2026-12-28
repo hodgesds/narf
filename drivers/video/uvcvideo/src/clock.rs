@@ -19,7 +19,8 @@ use crate::payload::{BFH_PTS, BFH_SCR};
 
 /// What a decoder asks of the host that a packet arrives at.
 pub trait Host {
-    /// `CLOCK_MONOTONIC`, in nanoseconds.
+    /// What the clock that stamps frames says, in nanoseconds
+    /// (`uvc_video_get_time`).
     fn now(&self) -> u64;
     /// The number of the current USB frame, as far as the controller counts
     /// (`usb_get_current_frame_number`). `None` if it does not tell.
