@@ -2464,6 +2464,17 @@ pub fn slab::domain::owner(ptr: NonNull<u8>) -> Option<(DomainId, usize)>;
 pub fn alloc_shared(layout: Layout) -> *mut u8;
 pub unsafe fn dealloc_shared(ptr: *mut u8, layout: Layout);
 pub struct SharedAlloc; // impl Allocator
+/// Whether every admitted scope reaches the allocation `object` starts,
+/// and the check of a publish seam: a registry whose rows code of any
+/// domain reads calls the second for what it takes in, so a publisher
+/// that built the object in its own domain's memory stops at its own call.
+/// For a value of no size they look at the header of its `Arc`.
+pub fn is_shared<T: ?Sized>(object: &T) -> bool;
+pub fn debug_assert_shared<T: ?Sized>(object: &T);
+/// Closes the open `with_shared_alloc` windows of the task while it lives:
+/// key material allocated on a path that a layer with shared objects calls
+/// into stays behind its domain's key.
+pub struct OwnAllocScope;
 /// Hard per-domain cap on live usage and footprint (0 = unlimited) and
 /// soft reclaim watermark (0 = disabled; must not exceed a nonzero
 /// limit). Root-writable via `/sys/kernel/mm/domain_slab/domain<N>/`
