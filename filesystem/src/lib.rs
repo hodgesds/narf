@@ -3019,6 +3019,21 @@ pub trait FileOps: Send + Sync {
         Box::pin(async { Err(FsError::Unsupported) })
     }
 
+    /// [`Self::ioctl_async`] dispatched in [`Self::ioctl_domain`].
+    /// Dispatch sites call this, never `ioctl_async` directly, so
+    /// the fixed-image transport cannot bypass a declared domain.
+    fn ioctl_async_scoped<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        input: &'a [u8],
+        out_size: usize,
+    ) -> FsFuture<'a, FsIoctlReply> {
+        ioctl_domain::scope_ioctl_async(self.ioctl_domain(), || {
+            self.ioctl_async(cmd, arg, input, out_size)
+        })
+    }
+
     /// `mmap(2)` device backing. For a `MAP_SHARED` mapping of this
     /// file, return the list of **physical page-frame addresses** that
     /// back the byte range `[offset, offset + len)` — one entry per
@@ -4403,6 +4418,33 @@ pub trait DirOps: Send + Sync {
     ) -> FsFuture<'a, u64> {
         ioctl_domain::scope_ioctl(self.ioctl_domain(), context, |context| {
             self.ioctl_user(cmd, arg, context)
+        })
+    }
+
+    /// [`FileOps::ioctl_async_scoped`] for a directory descriptor.
+    fn ioctl_async_scoped<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        input: &'a [u8],
+        out_size: usize,
+    ) -> FsFuture<'a, FsIoctlReply> {
+        ioctl_domain::scope_ioctl_async(self.ioctl_domain(), || {
+            self.ioctl_async(cmd, arg, input, out_size)
+        })
+    }
+
+    /// [`Self::ioctl_new_dir_async`] dispatched in
+    /// [`Self::ioctl_domain`].
+    fn ioctl_new_dir_async_scoped<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        input: &'a [u8],
+        attrs: NewDirAttrs,
+    ) -> FsFuture<'a, FsIoctlReply> {
+        ioctl_domain::scope_ioctl_async(self.ioctl_domain(), || {
+            self.ioctl_new_dir_async(cmd, arg, input, attrs)
         })
     }
 

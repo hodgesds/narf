@@ -1572,7 +1572,7 @@ fn relay_fs_ioctl(
                 uid,
                 gid,
             };
-            return poll_blocking(dir.ioctl_new_dir_async(cmd, arg, input, attrs));
+            return poll_blocking(dir.ioctl_new_dir_async_scoped(cmd, arg, input, attrs));
         }
     }
     if let Some(id) = subvolume {
@@ -1585,9 +1585,9 @@ fn relay_fs_ioctl(
         }
         by_id[16..24].copy_from_slice(&flags.to_ne_bytes());
         by_id[56..64].copy_from_slice(&id.to_ne_bytes());
-        return poll_blocking(ops.ioctl_async(BTRFS_IOC_SNAP_DESTROY_V2, arg, &by_id, 0));
+        return poll_blocking(ops.ioctl_async_scoped(BTRFS_IOC_SNAP_DESTROY_V2, arg, &by_id, 0));
     }
-    poll_blocking(ops.ioctl_async(cmd, arg, input, out_size))
+    poll_blocking(ops.ioctl_async_scoped(cmd, arg, input, out_size))
 }
 
 /// [`btrfs_ioctl_permission`] for a snapshot of `source` in `destination`,

@@ -514,7 +514,7 @@ impl DirOps for IdmappedDir {
         input: &'a [u8],
         out_size: usize,
     ) -> FsFuture<'a, FsIoctlReply> {
-        self.inner.ioctl_async(cmd, arg, input, out_size)
+        self.inner.ioctl_async_scoped(cmd, arg, input, out_size)
     }
 
     fn ioctl_new_dir_async<'a>(
@@ -527,7 +527,9 @@ impl DirOps for IdmappedDir {
         Box::pin(async move {
             let (uid, gid) = self.map.owners_from(attrs.uid, attrs.gid)?;
             let attrs = NewDirAttrs { uid, gid, ..attrs };
-            self.inner.ioctl_new_dir_async(cmd, arg, input, attrs).await
+            self.inner
+                .ioctl_new_dir_async_scoped(cmd, arg, input, attrs)
+                .await
         })
     }
 
@@ -1290,7 +1292,7 @@ impl FileOps for IdmappedFile {
         input: &'a [u8],
         out_size: usize,
     ) -> FsFuture<'a, FsIoctlReply> {
-        self.inner.ioctl_async(cmd, arg, input, out_size)
+        self.inner.ioctl_async_scoped(cmd, arg, input, out_size)
     }
 
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<alloc::vec::Vec<u64>, FsError> {
