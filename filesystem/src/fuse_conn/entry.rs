@@ -12,7 +12,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 use narf_lib::tcb_arena::TcbVec;
 
 use super::{FuseConnection, FuseInode};
@@ -249,7 +249,7 @@ static REGISTERED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn register(cache: &SharedCache) {
     {
-        let mut registry = REGISTRY.lock();
+        let mut registry = lock_with_spare(|| REGISTRY.lock(), 1);
         registry.retain(|weak| weak.strong_count() > 0);
         registry.push(Arc::downgrade(cache));
     }
@@ -275,7 +275,11 @@ fn shrinker_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
     let mut freed_bytes = 0usize;
     let want = nr.saturating_mul(4096);
     while freed_bytes < want {
-        let caches: Vec<SharedCache> = REGISTRY.lock().iter().filter_map(Weak::upgrade).collect();
+        let caches: Vec<SharedCache> = narf_lib::sync::snapshot_pre_reserved(
+            || REGISTRY.lock(),
+            |caches| caches.len(),
+            |caches, live| live.extend(caches.iter().filter_map(Weak::upgrade)),
+        );
         let mut progressed = false;
         for cache in caches {
             if freed_bytes >= want {

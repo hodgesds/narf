@@ -39,7 +39,8 @@ use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
 use core::task::{Context, Poll, Waker};
-use narf_lib::tcb_arena::{TcbDeque, TcbVec};
+use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbQueue;
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
@@ -1062,18 +1063,18 @@ pub struct FuseConnection {
     /// has none admits everybody.
     access: OnceLock<FuseAccess>,
     sysfs_registered: AtomicBool,
-    pending: IrqSafeSpinLock<TcbDeque<TcbVec<u8>>>,
+    pending: IrqSafeSpinLock<TcbQueue<TcbVec<u8>>>,
     /// Requests that the daemon has and whose callers got a signal, to tell it
     /// of before anything in `pending` (`fuse_iqueue::interrupts`), by the
     /// number that the daemon knows them by. Nests inside `replies`.
-    interrupts: IrqSafeSpinLock<TcbDeque<u64>>,
+    interrupts: IrqSafeSpinLock<TcbQueue<u64>>,
     /// The daemon does not implement FUSE_INTERRUPT (`fuse_conn::no_interrupt`).
     no_interrupt: AtomicBool,
     /// `fuse_iqueue::waitq`: the daemon's `/dev/fuse` pollers and blocking
     /// readers sleep here; every enqueue onto `pending` and the disconnect
     /// wake it after the queue change is visible.
     request_wait: narf_lib::readiness::WaitQueue,
-    background_deferred: IrqSafeSpinLock<TcbDeque<(TcbVec<u8>, Background)>>,
+    background_deferred: IrqSafeSpinLock<TcbQueue<(TcbVec<u8>, Background)>>,
     background_active: IrqSafeSpinLock<TcbMap<u64, Background>>,
     replies: IrqSafeSpinLock<TcbMap<u64, FuseReplySlot>>,
     /// What the daemon has read and not answered, for a daemon that asks for it
@@ -1187,11 +1188,11 @@ impl FuseConnection {
             connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             access: OnceLock::new(),
             sysfs_registered: AtomicBool::new(false),
-            pending: IrqSafeSpinLock::new(TcbDeque::new()),
-            interrupts: IrqSafeSpinLock::new(TcbDeque::new()),
+            pending: IrqSafeSpinLock::new(TcbQueue::new()),
+            interrupts: IrqSafeSpinLock::new(TcbQueue::new()),
             no_interrupt: AtomicBool::new(false),
             request_wait: narf_lib::readiness::WaitQueue::new(),
-            background_deferred: IrqSafeSpinLock::new(TcbDeque::new()),
+            background_deferred: IrqSafeSpinLock::new(TcbQueue::new()),
             background_active: IrqSafeSpinLock::new(TcbMap::new()),
             replies: IrqSafeSpinLock::new(TcbMap::new()),
             delivered: IrqSafeSpinLock::new(TcbMap::new()),

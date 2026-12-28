@@ -93,8 +93,10 @@ use core::task::{Context, Poll, Waker};
 
 use narf_lib::mutex::Mutex;
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
-use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::sync::{snapshot_pre_reserved, IrqSafeSpinLock, OnceLock};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbChunks;
+use narf_lib::waker_list::WakerList;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkFuture, WorkRef, Workqueue};
 use narf_time::timer::{jiffies, msecs_to_jiffies, HZ};
 
@@ -411,8 +413,6 @@ struct InodeLocked {
     pin: Option<HostPin>,
     /// `i_nlink == 0`: never pinned.
     unlinked: bool,
-    /// Tasks waiting for `I_SYNC` to clear.
-    sync_waiters: TcbVec<Waker>,
     /// `AS_ENOSPC`.
     enospc: bool,
     /// `AS_EIO`, with the error that set it.
@@ -439,6 +439,8 @@ pub struct WbInode {
     dirtied_when: AtomicU64,
     /// `mapping->writeback_index`: where a `range_cyclic` pass resumes.
     writeback_index: AtomicU64,
+    /// Tasks waiting for `I_SYNC` to clear.
+    sync_waiters: WakerList,
 }
 
 impl core::fmt::Debug for WbInode {
@@ -477,7 +479,6 @@ impl WbInode {
             i_lock: IrqSafeSpinLock::new(InodeLocked {
                 pin: None,
                 unlinked: false,
-                sync_waiters: TcbVec::new(),
                 enospc: false,
                 eio: None,
             }),
@@ -485,6 +486,7 @@ impl WbInode {
             io_seq: AtomicU64::new(0),
             dirtied_when: AtomicU64::new(0),
             writeback_index: AtomicU64::new(0),
+            sync_waiters: WakerList::new(),
         })
     }
 
@@ -691,9 +693,9 @@ impl WbInode {
     }
 
     /// `inode_sync_complete`: writeback of the inode ended.
-    fn sync_complete(&self, st: &mut InodeLocked) -> Vec<Waker> {
+    fn sync_complete(&self, _st: &mut InodeLocked) -> TcbVec<Waker> {
         self.i_state.fetch_and(!I_SYNC, Ordering::SeqCst);
-        core::mem::take(&mut st.sync_waiters).into()
+        self.sync_waiters.take()
     }
 
     /// `inode->dirtied_when` (tests).
@@ -727,14 +729,19 @@ impl Future for WaitForSync<'_> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let mut st = self.0.i_lock.lock();
-        if self.0.i_state.load(Ordering::SeqCst) & I_SYNC == 0 {
+        let syncing = || {
+            let _st = self.0.i_lock.lock();
+            self.0.i_state.load(Ordering::SeqCst) & I_SYNC != 0
+        };
+        if !syncing() {
             return Poll::Ready(());
         }
-        if !st.sync_waiters.iter().any(|w| w.will_wake(cx.waker())) {
-            st.sync_waiters.push(cx.waker().clone());
+        self.0.sync_waiters.add(cx.waker());
+        if syncing() {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
         }
-        Poll::Pending
     }
 }
 
@@ -780,6 +787,14 @@ impl WbLists {
 
     fn len(&self) -> usize {
         self.b_dirty.len() + self.b_io.len() + self.b_more_io.len()
+    }
+
+    /// The next inode to be written of the first list that holds one.
+    fn any(&self) -> Option<Arc<WbInode>> {
+        [&self.b_dirty, &self.b_io, &self.b_more_io]
+            .into_iter()
+            .find_map(|list| list.values().next())
+            .cloned()
     }
 
     /// `list_del_init(&inode->i_io_list)`.
@@ -884,7 +899,8 @@ impl core::fmt::Debug for BackingDevInfo {
 /// fs-module domain; sync/reclaim walk it from FRAME/foreign
 /// domains. `Arc<BackingDevInfo>` payloads are the public
 /// escaping-Arc remainder; their lists/name are arena below.
-static BDI_LIST: IrqSafeSpinLock<TcbVec<Arc<BackingDevInfo>>> = IrqSafeSpinLock::new(TcbVec::new());
+static BDI_LIST: IrqSafeSpinLock<TcbChunks<Arc<BackingDevInfo>>> =
+    IrqSafeSpinLock::new(TcbChunks::new());
 
 static BDI_WQ: AtomicPtr<Workqueue> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -981,25 +997,27 @@ impl BackingDevInfo {
         BDI_LIST
             .lock()
             .retain(|bdi| !core::ptr::eq(Arc::as_ptr(bdi), self));
-        let mut pins: Vec<Option<HostPin>> = Vec::new();
-        let orphans: Vec<Arc<WbInode>> = {
-            let mut lists = self.list_lock.lock();
-            let mut all: Vec<Arc<WbInode>> = Vec::with_capacity(lists.len());
-            all.extend(core::mem::take(&mut lists.b_dirty).into_values());
-            all.extend(core::mem::take(&mut lists.b_io).into_values());
-            all.extend(core::mem::take(&mut lists.b_more_io).into_values());
-            for inode in &all {
-                let mut st = inode.i_lock.lock();
-                inode.io_list.store(IoList::None as u8, Ordering::Relaxed);
-                inode.i_state.fetch_and(!I_SYNC_QUEUED, Ordering::SeqCst);
-                pins.push(st.pin.take());
-            }
-            self.state.fetch_and(!WB_HAS_DIRTY_IO, Ordering::AcqRel);
-            all
-        };
-        drop(pins);
-        drop(orphans);
+        // One at a time: there can be as many as programs have open or in the
+        // caches, and the last reference to a node takes these locks when it goes.
+        // Nothing is listed any more once the device is not registered.
+        while let Some(let_go) = self.unlist_any() {
+            drop(let_go);
+        }
         true
+    }
+
+    /// Take some inode off the lists, with the node pin it had.
+    fn unlist_any(&self) -> Option<(Arc<WbInode>, Option<HostPin>)> {
+        let mut lists = self.list_lock.lock();
+        let Some(inode) = lists.any() else {
+            self.io_lists_depopulated(&lists);
+            return None;
+        };
+        let pin = {
+            let mut st = inode.i_lock.lock();
+            self.io_list_del_locked(&mut lists, &inode, &mut st)
+        };
+        Some((inode, pin))
     }
 
     /// `bdi_unregister` → `wb_shutdown` for a caller that cannot wait (a
@@ -1280,10 +1298,7 @@ impl BackingDevInfo {
                 inode.io_list.store(IoList::Io as u8, Ordering::Relaxed);
             }
         } else {
-            let more: Vec<Arc<WbInode>> = core::mem::take(&mut lists.b_more_io)
-                .into_values()
-                .collect();
-            for inode in more {
+            while let Some((_, inode)) = lists.b_more_io.pop_first() {
                 lists.seq += 1;
                 let seq = lists.seq;
                 inode.io_seq.store(seq, Ordering::Relaxed);
@@ -1435,7 +1450,7 @@ impl<'a> SyncGuard<'a> {
     /// `inode_sync_complete`, by a pass that requeued the inode under the
     /// locks `st` was taken with. Returns the waiters to wake once they are
     /// released.
-    fn complete(mut self, st: &mut InodeLocked) -> Vec<Waker> {
+    fn complete(mut self, st: &mut InodeLocked) -> TcbVec<Waker> {
         self.armed = false;
         self.inode.sync_complete(st)
     }
@@ -1949,7 +1964,11 @@ fn wb_workfn(work: WorkRef) -> WorkFuture {
 /// `sync(2)` before it waits, reclaim when it finds only dirty pages, a
 /// changed `dirty_writeback_centisecs`.
 pub fn wakeup_flusher_threads(reason: WbReason) {
-    let devices: Vec<Arc<BackingDevInfo>> = BDI_LIST.lock().iter().cloned().collect();
+    let devices = snapshot_pre_reserved(
+        || BDI_LIST.lock(),
+        |list| list.len(),
+        |list, devices| devices.extend(list.iter().cloned()),
+    );
     for wb in devices {
         wb.start_writeback(reason);
     }

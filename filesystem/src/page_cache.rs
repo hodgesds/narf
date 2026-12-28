@@ -113,8 +113,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
-use narf_lib::tcb_arena::TcbVec;
-use narf_lib::tcb_map::{TcbMap, TcbSet};
+use narf_lib::tcb_map::{TcbChunks, TcbMap, TcbSet};
 
 use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
@@ -685,7 +684,7 @@ enum SlotState {
         /// folio no longer mapped costs one registry lookup per writeback.
         mapped: bool,
         /// Tasks waiting for `writeback` to clear.
-        wb_waiters: TcbVec<Waker>,
+        wb_waiters: TcbChunks<Waker>,
     },
     /// A fill is reading this folio's `pages` pages. Linux's locked,
     /// !uptodate folio: concurrent misses on any covered page park in
@@ -693,7 +692,7 @@ enum SlotState {
     Filling {
         ticket: u64,
         pages: usize,
-        waiters: TcbVec<Waker>,
+        waiters: TcbChunks<Waker>,
     },
 }
 
@@ -833,7 +832,7 @@ impl Walk {
 /// Why a resident folio left the index, for [`Inner::untag`].
 struct Untagged {
     was_dirty: bool,
-    waiters: TcbVec<Waker>,
+    waiters: TcbChunks<Waker>,
 }
 
 impl Inner {
@@ -1002,7 +1001,7 @@ pub fn __swap_unmap_hook(hook: Option<UnmapHook>) -> Option<UnmapHook> {
 /// the frame.
 /// Arena-backed (#5565): pushed from fault context in a
 /// foreign domain, drained by work/FRAME.
-static ORPHANS: IrqSafeSpinLock<TcbVec<(usize, u64, u64)>> = IrqSafeSpinLock::new(TcbVec::new());
+static ORPHANS: IrqSafeSpinLock<TcbSet<(usize, u64, u64)>> = IrqSafeSpinLock::new(TcbSet::new());
 /// Whether there are any. Changes under the lock of [`ORPHANS`].
 static ORPHANED: AtomicBool = AtomicBool::new(false);
 static ORPHAN_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(unmap_orphans));
@@ -1018,9 +1017,7 @@ fn unmap_orphan(anchor: usize, page: u64, phys: u64) {
     let orphan = (anchor, page * PAGE_SIZE as u64, phys);
     {
         let mut orphans = ORPHANS.lock();
-        if !orphans.contains(&orphan) {
-            orphans.push(orphan);
-        }
+        orphans.insert(orphan);
         ORPHANED.store(true, Ordering::Release);
     }
     // SAFETY: the work is a static.
@@ -1434,7 +1431,7 @@ impl PageCache {
                                 state: SlotState::Filling {
                                     ticket,
                                     pages: pages as usize,
-                                    waiters: TcbVec::new(),
+                                    waiters: TcbChunks::new(),
                                 },
                                 referenced: false,
                                 queued: ticket,
@@ -1508,7 +1505,7 @@ impl PageCache {
                     dirty: false,
                     writeback: false,
                     mapped: false,
-                    wb_waiters: TcbVec::new(),
+                    wb_waiters: TcbChunks::new(),
                 },
             );
             waiters = match old {
@@ -1554,7 +1551,7 @@ impl PageCache {
                 state: SlotState::Filling {
                     ticket,
                     pages: 1,
-                    waiters: TcbVec::new(),
+                    waiters: TcbChunks::new(),
                 },
                 referenced: false,
                 queued: ticket,
@@ -1631,7 +1628,7 @@ impl PageCache {
             dirty: false,
             writeback: false,
             mapped: false,
-            wb_waiters: TcbVec::new(),
+            wb_waiters: TcbChunks::new(),
         };
         let mut replaced = None;
         match g.folios.get_mut(&key) {
@@ -2190,7 +2187,7 @@ impl PageCache {
                     }
                     waiters
                 }
-                _ => narf_lib::tcb_arena::TcbVec::new(),
+                _ => TcbChunks::new(),
             }
         };
         if let Some(bdi) = self.bdi.get() {
@@ -2348,7 +2345,7 @@ impl PageCache {
         let mut dropped = 0;
         let mut walk = self.walk_folios(lo, hi);
         while !walk.done {
-            let mut wake: Vec<TcbVec<Waker>> = Vec::with_capacity(WALK_STEP);
+            let mut wake: Vec<TcbChunks<Waker>> = Vec::with_capacity(WALK_STEP);
             let mut removed: Vec<Arc<CacheFolio>> = Vec::with_capacity(WALK_STEP);
             mapped.reserve(WALK_STEP);
             let mut pages_dropped = 0;
@@ -2446,7 +2443,7 @@ impl PageCache {
         let mut cancelled_pages = 0;
         let mut walk = self.walk_folios(lo, hi);
         while !walk.done {
-            let mut wake: Vec<TcbVec<Waker>> = Vec::with_capacity(WALK_STEP);
+            let mut wake: Vec<TcbChunks<Waker>> = Vec::with_capacity(WALK_STEP);
             let mut removed: Vec<Arc<CacheFolio>> = Vec::with_capacity(WALK_STEP);
             mapped.reserve(WALK_STEP);
             let mut pages_dropped = 0;

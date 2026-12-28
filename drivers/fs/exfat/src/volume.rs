@@ -34,7 +34,7 @@
 //!   §7.1 Allocation Bitmap, §7.2 Up-case Table.
 //!   <https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification>
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -48,6 +48,7 @@ use narf_filesystem::{DirOps, FsError, FsFuture, FsInstance};
 use narf_io::{alloc_staging, register_with_cap, resolve_cap, unregister, DmaBuffer};
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 use super::boot::{ExfatBootSector, BOOT_SIGNATURE, FIRST_CLUSTER};
 use super::dir::{
@@ -198,7 +199,7 @@ pub struct ExfatVolume<B: BlockDevice> {
     next_removed_ino: AtomicU32,
     /// Files whose times are not written yet, each kept until they are
     /// (`mark_inode_dirty`).
-    dirty_times: IrqSafeSpinLock<VecDeque<Arc<FileId>>>,
+    dirty_times: IrqSafeSpinLock<TcbQueue<Arc<FileId>>>,
     /// The directories that went to another directory since the mount, by first
     /// cluster, each with the `ancestors` of the directory that it is in now.
     /// The list in a node is that of its lookup. Changed under `write_lock`.
@@ -273,11 +274,11 @@ pub(crate) struct Stream {
 #[derive(Debug)]
 struct RemovedFiles {
     /// Those that something still has a node of.
-    open: IrqSafeSpinLock<Vec<Weak<FileId>>>,
+    open: IrqSafeSpinLock<TcbChunks<Weak<FileId>>>,
     /// How many of them have not given up their clusters.
     open_count: AtomicUsize,
     /// The clusters of each of the others that has any, to be freed.
-    streams: IrqSafeSpinLock<Vec<Stream>>,
+    streams: IrqSafeSpinLock<TcbChunks<Stream>>,
     /// The flusher's side of the volume. It frees what waits here, and writes
     /// the times that wait.
     late_inodes: LateInodes,
@@ -286,9 +287,9 @@ struct RemovedFiles {
 impl RemovedFiles {
     fn new(late_inodes: LateInodes) -> Self {
         Self {
-            open: IrqSafeSpinLock::new(Vec::new()),
+            open: IrqSafeSpinLock::new(TcbChunks::new()),
             open_count: AtomicUsize::new(0),
-            streams: IrqSafeSpinLock::new(Vec::new()),
+            streams: IrqSafeSpinLock::new(TcbChunks::new()),
             late_inodes,
         }
     }
@@ -596,7 +597,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
                 file_ids: IrqSafeSpinLock::new(BTreeMap::new()),
                 removed,
                 next_removed_ino: AtomicU32::new(u32::MAX),
-                dirty_times: IrqSafeSpinLock::new(VecDeque::new()),
+                dirty_times: IrqSafeSpinLock::new(TcbQueue::new()),
                 moved_dirs: IrqSafeSpinLock::new(BTreeMap::new()),
                 writable_epoch: AtomicU64::new(0),
             }

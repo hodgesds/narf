@@ -17,7 +17,7 @@ use core::task::{Context, Poll};
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::readiness::WaitQueue;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
 use super::{
@@ -375,7 +375,7 @@ impl FuseConnection {
 
     /// `set_request_timeout`: from here on `conn` is looked at regularly.
     pub(super) fn watch_background(self: &Arc<Self>) {
-        TIMED.lock().push(Arc::downgrade(self));
+        lock_with_spare(|| TIMED.lock(), 1).push(Arc::downgrade(self));
         queue_timeout_check();
     }
 

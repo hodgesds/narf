@@ -15,7 +15,7 @@
 use alloc::sync::{Arc, Weak};
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use super::Kobject;
 use crate::FsError;
@@ -64,7 +64,7 @@ static OPS: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::new())
 
 /// Attach `ops` to attribute `name` of `kobj` (replacing earlier ones).
 pub fn set(kobj: &Arc<Kobject>, name: &'static str, ops: BinOps) {
-    let mut g = OPS.lock();
+    let mut g = lock_with_spare(|| OPS.lock(), 1);
     g.retain(|(k, n, _)| {
         k.strong_count() > 0 && !(core::ptr::eq(k.as_ptr(), Arc::as_ptr(kobj)) && *n == name)
     });

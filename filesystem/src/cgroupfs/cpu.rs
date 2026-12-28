@@ -60,7 +60,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use super::controller::{Controller, ControllerState};
 use crate::FsError;
@@ -272,7 +272,7 @@ struct Level {
 
 impl CpuState {
     fn register_child(&self, child: Weak<CpuState>) {
-        let mut children = self.children.lock();
+        let mut children = lock_with_spare(|| self.children.lock(), 1);
         children.retain(|c| c.strong_count() > 0);
         children.push(child);
     }

@@ -104,6 +104,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use narf_lib::tcb_arena::{TcbDeque, TcbVec};
+use narf_lib::tcb_map::TcbChunks;
 
 use narf_capabilities::{Cap, Read, Write};
 use narf_io::sg::PageList;
@@ -1160,7 +1161,7 @@ struct StageState {
     hctx: TcbVec<Hctx>,
     plugs: TcbVec<PlugList>,
     /// Flushes waiting for the stage to drain ahead of them.
-    flush_waiters: TcbVec<Waker>,
+    flush_waiters: TcbChunks<Waker>,
     /// `q->elevator`: mq-deadline, or none.
     sched: Option<Box<Deadline<SchedReq>>>,
     /// Counts the changes of `sched`. A tag of an earlier one is void.
@@ -1425,7 +1426,7 @@ impl Stage {
             st: IrqSafeSpinLock::new(StageState {
                 hctx: TcbVec::new(),
                 plugs: TcbVec::new(),
-                flush_waiters: TcbVec::new(),
+                flush_waiters: TcbChunks::new(),
                 sched: None,
                 epoch: 0,
             }),

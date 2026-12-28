@@ -44,10 +44,11 @@ use core::fmt;
 use core::future::{poll_fn, Future};
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
-use core::task::{Context, Poll, Waker};
+use core::task::{Context, Poll};
 use narf_block::disk_policy::DevId;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbChunks;
+use narf_lib::waker_list::WakerList;
 
 use crate::tcb_map::TcbMap;
 
@@ -411,28 +412,28 @@ fn start(shutdown: Shutdown) -> Started {
 
 /// Shutdowns queued by a destructor, and the ones being run.
 struct Deferred {
-    queue: TcbVec<Shutdown>,
+    queue: TcbChunks<Shutdown>,
     /// Started shutdowns whose runner was dropped before they finished
     /// (a [`flush_deactivations`] its caller gave up on). The worker, or the
     /// next flush, carries each on from where it stopped.
-    handed_on: TcbVec<Started>,
+    handed_on: TcbChunks<Started>,
     /// Shutdowns taken off the queue and not finished yet, the handed-on
     /// ones included.
     running: usize,
     /// A worker task is scheduled or running, and looks at the queue again
     /// before it ends.
     worker: bool,
-    /// [`flush_deactivations`] callers waiting for `running` to drain.
-    waiters: TcbVec<Waker>,
 }
 
 static DEFERRED: IrqSafeSpinLock<Deferred> = IrqSafeSpinLock::new(Deferred {
-    queue: TcbVec::new(),
-    handed_on: TcbVec::new(),
+    queue: TcbChunks::new(),
+    handed_on: TcbChunks::new(),
     running: 0,
     worker: false,
-    waiters: TcbVec::new(),
 });
+
+/// [`flush_deactivations`] callers waiting for [`Deferred::running`] to drain.
+static DRAINED: WakerList = WakerList::new();
 
 /// `delayed_mntput`: queue `shutdown` for the worker, starting one if none
 /// is scheduled (`schedule_delayed_work(&delayed_mntput_work, 1)`).
@@ -459,22 +460,28 @@ fn spawn_worker() {
 /// none. The worker (`worker`) gives up its claim under the same lock that
 /// saw nothing left, so a shutdown queued after that starts a new one.
 async fn run_next(worker: bool) -> bool {
+    enum Next {
+        HandedOn(Started),
+        Queued(Shutdown),
+    }
     let next = {
         let mut deferred = DEFERRED.lock();
         if let Some(started) = deferred.handed_on.pop() {
-            Some(started)
+            Next::HandedOn(started)
         } else if let Some(shutdown) = deferred.queue.pop() {
             deferred.running += 1;
-            Some(start(shutdown))
+            Next::Queued(shutdown)
         } else {
             if worker {
                 deferred.worker = false;
             }
-            None
+            return false;
         }
     };
-    let Some(started) = next else {
-        return false;
+    // Started with the lock dropped: a future takes a long allocation.
+    let started = match next {
+        Next::HandedOn(started) => started,
+        Next::Queued(shutdown) => start(shutdown),
     };
     let mut runner = Runner(Some(started));
     poll_fn(|cx| runner.poll(cx)).await;
@@ -498,17 +505,13 @@ impl Runner {
             return Poll::Pending;
         }
         self.0 = None;
-        let waiters = {
+        let drained = {
             let mut deferred = DEFERRED.lock();
             deferred.running -= 1;
-            if deferred.running == 0 && deferred.queue.is_empty() {
-                core::mem::take(&mut deferred.waiters)
-            } else {
-                TcbVec::new()
-            }
+            deferred.running == 0 && deferred.queue.is_empty()
         };
-        for waiter in waiters {
-            waiter.wake();
+        if drained {
+            DRAINED.wake_all();
         }
         Poll::Ready(())
     }
@@ -536,22 +539,23 @@ pub async fn flush_deactivations() {
     loop {
         while run_next(false).await {}
         let settled = poll_fn(|cx| {
-            let mut deferred = DEFERRED.lock();
-            if !deferred.queue.is_empty() || !deferred.handed_on.is_empty() {
-                // Queued or handed on after the loop above looked: take it
-                // here too.
-                Poll::Ready(false)
-            } else if deferred.running == 0 {
-                Poll::Ready(true)
-            } else {
-                // One entry per waiter, as `add_wait_queue` links one: a
-                // caller re-polling between wakes (the kernel tests drive
-                // their own rounds) otherwise grew the list without bound.
-                if !deferred.waiters.iter().any(|w| w.will_wake(cx.waker())) {
-                    deferred.waiters.push(cx.waker().clone());
+            let look = || {
+                let deferred = DEFERRED.lock();
+                if !deferred.queue.is_empty() || !deferred.handed_on.is_empty() {
+                    // Queued or handed on after the loop above looked: take it
+                    // here too.
+                    Poll::Ready(false)
+                } else if deferred.running == 0 {
+                    Poll::Ready(true)
+                } else {
+                    Poll::Pending
                 }
-                Poll::Pending
+            };
+            if let Poll::Ready(settled) = look() {
+                return Poll::Ready(settled);
             }
+            DRAINED.add(cx.waker());
+            look()
         })
         .await;
         if settled {

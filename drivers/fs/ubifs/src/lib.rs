@@ -67,6 +67,7 @@ use narf_filesystem::fs_registry::MountRequest;
 use narf_filesystem::fscrypt::{FsParams, Keyring, MasterKey};
 use narf_filesystem::{DirOps, FsError, FsFuture, FsInstance, FsStat};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::format::{
     UBIFS_BLOCK_SHIFT, UBIFS_BLOCK_SIZE, UBIFS_COMPR_LZO, UBIFS_COMPR_NONE, UBIFS_COMPR_ZLIB,
@@ -162,7 +163,7 @@ pub struct UbifsVolume {
     /// The fscrypt master keys added on this filesystem (`s_master_keys`).
     pub(crate) fscrypt: Keyring,
     /// Inodes unlocked with an fscrypt key, for key removal to lock.
-    unlocked: IrqSafeSpinLock<Vec<Weak<node::UbifsNode>>>,
+    unlocked: IrqSafeSpinLock<TcbChunks<Weak<node::UbifsNode>>>,
 }
 
 impl core::fmt::Debug for UbifsVolume {
@@ -190,7 +191,7 @@ impl UbifsVolume {
             opts: IrqSafeSpinLock::new(opts),
             self_weak: weak.clone(),
             fscrypt: Keyring::new(),
-            unlocked: IrqSafeSpinLock::new(Vec::new()),
+            unlocked: IrqSafeSpinLock::new(TcbChunks::new()),
         }))
     }
 

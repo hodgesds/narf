@@ -119,7 +119,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::cpumask::CpuMask;
@@ -691,7 +691,7 @@ impl Kobject {
             net_symlinks: IrqSafeSpinLock::new(TcbMap::new()),
             net_attrs: IrqSafeSpinLock::new(TcbMap::new()),
         });
-        parent.children.lock().push(child.clone());
+        lock_with_spare(|| parent.children.lock(), 1).push(child.clone());
         child
     }
 
@@ -757,6 +757,15 @@ impl Kobject {
     /// List child names, as the initial network namespace has them.
     pub fn child_names(&self) -> Vec<String> {
         self.child_names_in(0)
+    }
+
+    /// The children there are now.
+    fn children_now(&self) -> Vec<Arc<Kobject>> {
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.children.lock(),
+            |children| children.len(),
+            |children, listed| listed.extend(children.iter().cloned()),
+        )
     }
 
     fn child_names_in(&self, net_ns: u64) -> Vec<String> {
@@ -2955,12 +2964,12 @@ fn net_dirs(devices: &Arc<Kobject>) -> Vec<Arc<Kobject>> {
         .get_child("virtual")
         .and_then(|virtual_devices| virtual_devices.get_child("net"));
     let mut dirs: Vec<Arc<Kobject>> = virtual_net.into_iter().collect();
-    let hosts = devices.children.lock().clone();
+    let hosts = devices.children_now();
     for host in hosts
         .iter()
         .filter(|host| host.name.as_str().starts_with("pci"))
     {
-        let functions = host.children.lock().clone();
+        let functions = host.children_now();
         dirs.extend(functions.iter().filter_map(|dev| dev.get_child("net")));
     }
     dirs
@@ -3242,7 +3251,7 @@ fn publish_bridge_port(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
 /// its former bridge is not known.
 fn unlink_bridge_port(devices: &Arc<Kobject>, net_ns: u64, name: &str) {
     for dir in net_dirs(devices) {
-        let devices = dir.children.lock().clone();
+        let devices = dir.children_now();
         let there = devices.iter().filter(|dev| dev.is_in(net_ns));
         for brif in there.filter_map(|dev| dev.get_child("brif")) {
             brif.remove_symlink(name);
@@ -3308,7 +3317,7 @@ fn publish_net_links(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
     }
     let from = kobj.path();
     for dir in net_dirs(devices) {
-        let targets = dir.children.lock().clone();
+        let targets = dir.children_now();
         for target in targets.iter().filter(|dev| dev.net_ns == kobj.net_ns) {
             let Some(links) = wanted.get(target.name.as_str()) else {
                 continue;

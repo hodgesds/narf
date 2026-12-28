@@ -234,7 +234,11 @@ fn publish(
     live: Arc<LiveDevice>,
     register: impl FnOnce(&'static str, Arc<dyn BlockDeviceSync>) -> Result<(), FsError>,
 ) -> Result<Arc<Mapping>, FsError> {
-    let maps = DEVICES.lock().clone();
+    let maps = narf_lib::sync::snapshot_pre_reserved(
+        || DEVICES.lock(),
+        |maps| maps.len(),
+        |maps, listed| listed.extend(maps.iter().cloned()),
+    );
     if maps.iter().any(|m| {
         let md = m.metadata.lock();
         md.name == name || (!uuid.is_empty() && md.uuid == uuid)
@@ -282,7 +286,7 @@ fn publish(
         suspending: Mutex::new(()),
         activation_cookie: AtomicU32::new(0),
     });
-    DEVICES.lock().push(map.clone());
+    narf_lib::sync::lock_with_spare(|| DEVICES.lock(), 1).push(map.clone());
     Ok(map)
 }
 

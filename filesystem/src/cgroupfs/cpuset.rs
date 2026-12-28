@@ -71,7 +71,7 @@ use core::any::Any;
 
 use narf_lib::cpumask::CpuMask;
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use super::controller::{Controller, ControllerState};
 use crate::FsError;
@@ -266,7 +266,7 @@ impl Controller for CpuSetController {
             live: core::sync::atomic::AtomicBool::new(false),
         });
         if let Some(parent_state) = state.parent_state() {
-            let mut children = parent_state.children.lock();
+            let mut children = lock_with_spare(|| parent_state.children.lock(), 1);
             children.retain(|child| child.strong_count() > 0);
             children.push(Arc::downgrade(&state));
         }

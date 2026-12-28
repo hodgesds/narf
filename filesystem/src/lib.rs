@@ -8725,7 +8725,7 @@ pub mod sb_flags {
     pub fn update(fs: &Arc<dyn crate::FsInstance>, flags: u64, mask: u64) {
         let fs = &superblock(fs);
         let k = key(fs);
-        let mut table = TABLE.lock();
+        let mut table = narf_lib::sync::lock_with_spare(|| TABLE.lock(), 1);
         table.retain(|(w, _)| w.strong_count() > 0);
         let next = match table.iter_mut().find(|(w, _)| w.as_ptr() as *const () == k) {
             Some((_, current)) => {
