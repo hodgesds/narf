@@ -2073,6 +2073,9 @@ impl BpfProg {
         frags: &mut narf_net::bypass::xdp_buff::XdpFrags<'_>,
         meta: &narf_net::bypass::xdp_buff::XdpRxMeta,
     ) -> Option<(Outcome, [u64; MAX_CTX_WORDS])> {
+        // Read here: the driver may keep its descriptors where only its own
+        // domain reaches.
+        let meta = *meta;
         let _confined = crate::domain::enter();
         let frame = self.acquire_atomic_frame()?;
         let registry = crate::kfunc::registry()?;
@@ -2093,7 +2096,7 @@ impl BpfProg {
         .with_map_indices(&self.map_indices)
         .with_packet_region(region)
         .with_xdp_buff(frags)
-        .with_xdp_meta(Some(*meta));
+        .with_xdp_meta(Some(meta));
         let stats_start = crate::stats::run_start();
         let outcome = crate::domain::run_guarded(|| crate::interp::drive(vm.run()))
             .unwrap_or(Outcome::Trapped(crate::interp::Trap::DomainFault { at: 0 }));
@@ -2114,6 +2117,9 @@ impl BpfProg {
         region: &mut [u8],
         meta: Option<&narf_net::bypass::xdp_buff::XdpRxMeta>,
     ) -> Option<(Outcome, [u64; MAX_CTX_WORDS])> {
+        // Read here: the driver may keep its descriptors where only its own
+        // domain reaches.
+        let meta = meta.copied();
         let _confined = crate::domain::enter();
         let frame = self.acquire_atomic_frame()?;
         let registry = crate::kfunc::registry()?;
@@ -2133,7 +2139,7 @@ impl BpfProg {
         .with_arenas(self.arenas())
         .with_map_indices(&self.map_indices)
         .with_packet_region(region)
-        .with_xdp_meta(meta.copied());
+        .with_xdp_meta(meta);
         let stats_start = crate::stats::run_start();
         let outcome = crate::domain::run_guarded(|| crate::interp::drive(vm.run()))
             .unwrap_or(Outcome::Trapped(crate::interp::Trap::DomainFault { at: 0 }));
