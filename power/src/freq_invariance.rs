@@ -176,7 +176,7 @@ fn tick_counts(cpu: usize) -> Option<(u64, u64)> {
         let read = (rdmsr_or_gp_nested(MSR_APERF), rdmsr_or_gp_nested(MSR_MPERF));
         let (Ok(aperf), Ok(mperf)) = read else {
             READABLE.store(false, Ordering::Relaxed);
-            TURBO_RATIO.store(0, Ordering::Relaxed);
+            give_up();
             return None;
         };
         (aperf, mperf)
@@ -196,6 +196,13 @@ fn tick_counts(cpu: usize) -> Option<(u64, u64)> {
         at: narf_time::now_cycles(),
     });
     Some(counts)
+}
+
+/// The highest frequency is not known, or not any more. Without it no tasks are
+/// placed by energy.
+fn give_up() {
+    TURBO_RATIO.store(0, Ordering::Relaxed);
+    narf_scheduler::energy::set_frequency_invariant(false);
 }
 
 /// [`narf_scheduler::pelt::set_frequency_hook`]: in the tick of `cpu`.
@@ -220,7 +227,7 @@ fn measure(cpu: usize) -> Option<u32> {
     let scale = scale(aperf, mperf, max_ratio);
     if scale.is_none() {
         // "Scheduler frequency invariance went wobbly, disabling!"
-        TURBO_RATIO.store(0, Ordering::Relaxed);
+        give_up();
     }
     Some(scale.unwrap_or(FULL as u32))
 }
@@ -315,6 +322,7 @@ pub fn install() -> bool {
     // Every tick reads the counters, for `/proc/cpuinfo`, even when the
     // highest frequency is not known and nothing is scaled.
     narf_scheduler::pelt::set_frequency_hook(measure);
+    narf_scheduler::energy::set_frequency_invariant(ratio.is_some());
     ratio.is_some()
 }
 

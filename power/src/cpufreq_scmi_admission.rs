@@ -20,6 +20,14 @@
 //! through the domain's level->frequency description), and
 //! whether level changes may use the fast channel. The SCMI
 //! transport wiring slice feeds it protocol responses.
+//!
+//! An admitted domain also gives its CPUs an energy model
+//! ([`ScmiPolicy::register_energy_model`]): the firmware knows the power of
+//! each level.
+
+use narf_lib::cpumask::CpuMask;
+
+use crate::energy_model::{register_perf_domain, ActivePower, EmError, Source};
 
 /// Maximum performance levels retained per domain.
 pub const MAX_SCMI_LEVELS: usize = 32;
@@ -33,6 +41,18 @@ pub struct ScmiLevel {
     pub freq_khz: u32,
     /// Transition latency in microseconds.
     pub latency_us: u32,
+    /// What the domain uses at this level, in the unit that the firmware
+    /// names ([`ScmiPowerScale`]).
+    pub power: u32,
+}
+
+/// The unit of [`ScmiLevel::power`] (`enum scmi_power_scale`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScmiPowerScale {
+    /// No unit, only comparable among the domains.
+    BogoWatts,
+    MilliWatts,
+    MicroWatts,
 }
 
 /// Discovered facts about one SCMI performance domain.
@@ -122,6 +142,45 @@ impl ScmiPolicy {
             }
         }
         self.levels[ceiling].unwrap()
+    }
+}
+
+impl ScmiPolicy {
+    /// `scmi_get_cpu_power` and `scmi_dvfs_est_power_get`: the lowest level of
+    /// at least `khz`.
+    fn cpu_power(&self, scale: ScmiPowerScale, khz: u64) -> Option<ActivePower> {
+        let mut levels = self.levels();
+        let level = levels.find(|level| u64::from(level.freq_khz) >= khz)?;
+        // `MICROWATT_PER_MILLIWATT`. Bogo watts stay as they are.
+        let unit = if scale == ScmiPowerScale::MilliWatts {
+            1000
+        } else {
+            1
+        };
+        Some(ActivePower {
+            power: u64::from(level.power) * unit,
+            frequency: u64::from(level.freq_khz),
+        })
+    }
+
+    /// `scmi_cpufreq_register_em`: an energy model for `cpus`, `cpu` among
+    /// them, which share the operating points of the domain. Firmware whose
+    /// power has no unit gives no model.
+    pub fn register_energy_model(
+        &self,
+        cpu: u32,
+        cpus: &CpuMask,
+        scale: ScmiPowerScale,
+    ) -> Result<(), EmError> {
+        let active_power = |khz: u64| self.cpu_power(scale, khz);
+        let source = Source {
+            nr_states: self.len(),
+            active_power: &active_power,
+            get_cost: None,
+            microwatts: scale != ScmiPowerScale::BogoWatts,
+            set_inefficient: None,
+        };
+        register_perf_domain(cpu, cpus, &source)
     }
 }
 
@@ -224,16 +283,19 @@ mod tests {
                 level: 100,
                 freq_khz: 600_000,
                 latency_us: 50,
+                power: 0,
             },
             ScmiLevel {
                 level: 200,
                 freq_khz: 1_200_000,
                 latency_us: 50,
+                power: 0,
             },
             ScmiLevel {
                 level: 300,
                 freq_khz: 1_800_000,
                 latency_us: 50,
+                power: 0,
             },
         ]
     }
@@ -304,11 +366,13 @@ mod tests {
             level: 999,
             freq_khz: 9_000_000,
             latency_us: 1,
+            power: 0,
         });
         lv.push(ScmiLevel {
             level: 150,
             freq_khz: 0,
             latency_us: 1,
+            power: 0,
         });
         let policy = admit_scmi_domain(&facts(), &lv).unwrap();
         assert_eq!(policy.len(), 3);

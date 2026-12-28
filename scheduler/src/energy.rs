@@ -312,6 +312,34 @@ pub fn set_energy_aware(aware: bool) -> Result<(), EnergyAwareImpossible> {
     Ok(())
 }
 
+/// The switches of this module, for tests that turn them and put them back.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct Switches {
+    pub aware: bool,
+    pub frequency_invariant: bool,
+    pub frequency_follows_load: CpuMask,
+}
+
+impl Switches {
+    #[doc(hidden)]
+    pub fn __now() -> Self {
+        Self {
+            aware: AWARE.load(Ordering::Acquire),
+            frequency_invariant: FREQUENCY_INVARIANT.load(Ordering::Acquire),
+            frequency_follows_load: FOLLOWS_LOAD.load(Ordering::Acquire),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn __turn(&self) {
+        AWARE.store(self.aware, Ordering::Release);
+        FREQUENCY_INVARIANT.store(self.frequency_invariant, Ordering::Release);
+        FOLLOWS_LOAD.store(&self.frequency_follows_load, Ordering::Release);
+        rebuild();
+    }
+}
+
 // ── What a CPU is used for ─────────────────────────────────────────
 
 /// What a search knows of one CPU.

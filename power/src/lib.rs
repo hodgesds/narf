@@ -25,6 +25,7 @@
 extern crate alloc;
 
 pub mod ac;
+pub mod acpi_cpc;
 pub mod acpi_device_pm;
 mod acpi_supply_glue;
 pub mod acpi_thermal;
@@ -49,6 +50,7 @@ mod creator;
 pub mod devfreq;
 pub mod device_pm;
 pub mod driver_pm;
+pub mod energy_model;
 pub mod freezer;
 #[cfg(target_arch = "x86_64")]
 pub mod freq_invariance;
@@ -271,6 +273,17 @@ pub fn register_initcalls() {
     // `/sys/class/devfreq` and `devfreq/devfreq_summary`.
     narf_init::register(Stage::Subsys, "devfreq", || {
         devfreq::init();
+        InitResult::Ok
+    });
+    // `em_debug_init` and `em_netlink_init`.
+    narf_init::register(Stage::Subsys, "energy-model", || {
+        energy_model::init();
+        InitResult::Ok
+    });
+    // After sysfs, which gives the CPUs the capacities of the devicetree.
+    #[cfg(target_arch = "aarch64")]
+    narf_init::register(Stage::Late, "energy-model-cpus", || {
+        energy_model::register_firmware();
         InitResult::Ok
     });
     // `pm_debugfs_init`: /sys/kernel/debug/suspend_stats.
