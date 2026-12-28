@@ -2744,7 +2744,7 @@ Fork/clone inherit actual policy, authority and explicit affinity requests
 before making the child runnable; native bootstrap placement pins remain local.
 `SCHED_RESET_ON_FORK` resets policy, negative nice and custom slice as required.
 Exec retains scheduling state; exit releases its control. `RLIMIT_RTTIME` counts
-RT CPU service in microseconds since actual blocking, sends `SIGXCPU` at its
+the CPU service of a task as a FIFO or RR one in microseconds since actual blocking, sends `SIGXCPU` at its
 soft limit (re-armed every second), and `SIGKILL` at its hard limit. Preemption
 and `sched_yield` do not reset the watchdog. Limits remain process-shared and
 service accounting thread-local.
@@ -2752,7 +2752,10 @@ A privileged `SCHED_DEADLINE` request is admitted (`EBUSY` when the CPUs have no
 bandwidth left for it) and runs as the scheduler's specification says
 (`scheduler/specification/spec.md` §3, "`SCHED_DEADLINE` and the deadline
 server"). `SCHED_FLAG_DL_OVERRUN` sends `SIGXCPU` to the process, and
-`SCHED_FLAG_RECLAIM` lets the task use what others leave. `SCHED_EXT` is
+`SCHED_FLAG_RECLAIM` lets the task use what others leave. For a deadline task
+`sched_getattr` takes `SCHED_GETATTR_FLAG_DL_DYNAMIC` (1): then `sched_runtime` is
+what is left of the runtime, below zero after an overrun, and `sched_deadline` the
+absolute deadline in ns of `CLOCK_MONOTONIC`. `SCHED_EXT` is
 recognised by priority-range queries and rejected as a settable policy.
 `ioprio_set(2)` rejects undefined classes and `IOPRIO_CLASS_NONE` with a
 level (`EINVAL`), and applies `set_task_ioprio`'s owner check (`EPERM`).
@@ -6545,7 +6548,8 @@ The owner's policy, as system calls report it, stays its own, and one that is se
 meanwhile counts when the loan is over; `/proc/<pid>/stat` has the priority that
 the owner runs at. A child inherits nothing that was lent. All futex waits are
 queued by the waiter's own policy, with deadline tasks in front. A lock request
-that would close a circle of owners and waiters is `EDEADLK`. The word names the
+that would close a circle of owners and waiters is `EDEADLK`, and one for a private
+futex whose word names a task of another address space `EPERM`. The word names the
 owner whenever the state does: both change under a mutex of this one futex,
 because a user access may sleep here, where Linux holds spinlocks with page
 faults disabled. `FUTEX_WAKE`, `FUTEX_WAKE_OP` and the plain requeue operations,

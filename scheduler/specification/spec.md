@@ -2710,6 +2710,7 @@ pub fn deadline::leave(id: TaskId, bandwidth: u64);            // at the 0-lag t
 pub fn deadline::exchange(old: u64, new: u64);
 pub fn deadline::give_back(bandwidth: u64);
 pub fn deadline::last_deadline(task: TaskId) -> u64;           // p->dl.deadline
+pub fn deadline::instance(id: TaskId) -> Option<(i64, u64)>;   // runtime left and deadline, ns
 pub fn deadline::DeadlineLoan::from_task(lender: TaskId) -> Option<DeadlineLoan>;
 pub fn deadline::DeadlineLoan::follow(self, lender: TaskId) -> DeadlineLoan;
 pub fn deadline::fair_server_params(cpu: usize) -> Option<(u64, u64)>; // ns
@@ -2766,12 +2767,14 @@ parameters (`set_user_scheduling_lent`; "Inheritance" below).
   periods; one that wakes up keeps its runtime and deadline only if that is no
   more than its share (`dl_entity_overflow`, and `update_dl_revised_wakeup` for a
   deadline before the end of the period). `sched_yield` gives up the rest of the
-  runtime. The window of a dispatch ends with the runtime.
+  runtime. The window of a dispatch ends with the runtime. `deadline::instance`
+  tells what is left of it and the deadline, with the run in progress counted
+  (`__getparam_dl`).
 - **`SCHED_FLAG_DL_OVERRUN`** sends `SIGXCPU` at the next tick of the task
   (`check_dl_overrun`).
 - **Bandwidth** (`deadline::bandwidth`). What is promised to tasks and servers is
   at most `sched_rt_runtime_us` / `sched_rt_period_us` of the CPUs' capacity
-  (`-1`: no limit). Bandwidth is given back when a task leaves the class or ends,
+  (all of it by default, `-1`: no limit). Bandwidth is given back when a task leaves the class or ends,
   at its 0-lag time (`inactive_task_timer`). A CPU goes offline only if the others
   have enough for the deadline tasks (`dl_bw_deactivate`). Each CPU also counts
   what its tasks and its server have reserved (`this_bw`) and what of it is in use
@@ -2801,7 +2804,8 @@ parameters (`set_user_scheduling_lent`; "Inheritance" below).
   them. A CPU that runs no realtime or deadline task pays a relaxed load of a word of
   its own for a pick, for the start and the end of a run, and for a wake.
 - `/sys/kernel/debug/sched/fair_server/cpu<N>/{runtime,period}` are its parameters
-  in ns. A runtime of 0 switches it off. There is no other guard against realtime
+  in ns. A runtime of 0 switches it off, and those of a CPU that is offline cannot
+  be set (`-EBUSY`). There is no other guard against realtime
   starvation.
 - **Inheritance** (`deadline::inherit`, Linux `rt_mutex_setprio`). A deadline task
   that waits for a PI futex lends the owner its runtime, deadline and period

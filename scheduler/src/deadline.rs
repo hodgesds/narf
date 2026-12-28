@@ -62,7 +62,7 @@ pub use inherit::{
 pub use inherit::{last_deadline, DeadlineLoan};
 pub(crate) use server::{fair_queued, prepare_cpu, tick};
 pub use server::{fair_server_params, set_fair_server_params, ParamError};
-pub use task::{admit, leave};
+pub use task::{admit, instance, leave};
 pub(crate) use task::{retire, DlTask};
 
 /// The server of the CPU is active (`dl_server_active`).

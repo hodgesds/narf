@@ -2684,9 +2684,9 @@ fn smoke_abi_sched_deadline_bandwidth_admission_is_ebusy() -> TestResult {
     with_setup(|| {
         let cpus = u64::from(online_cpus());
         let runtime = 99_000_000u64.saturating_mul(cpus);
-        // A 99%-of-one-CPU reservation: at one CPU it exceeds the 95%
-        // admission bandwidth (-EBUSY); on SMP the root domain has
-        // 90% x cpus left beside the deadline servers and admits it.
+        // A 99%-of-one-CPU reservation: at one CPU the deadline server has
+        // left 95% (-EBUSY); on SMP the root domain has that of every CPU
+        // and admits it.
         let big = sched_attr(SCHED_DEADLINE as u32, 0, 0, 0, runtime, runtime, runtime);
         let expected = if cpus == 1 { EBUSY } else { 0 };
         if setattr(0, &big) != Some(expected) {

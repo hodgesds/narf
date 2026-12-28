@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
-// Linux reference (v7.1-rc5, ecd997b0189a): kernel/futex/pi.c,
+// Linux reference (v7.4): kernel/futex/pi.c,
 // kernel/futex/requeue.c, kernel/futex/core.c (`exit_pi_state_list`),
 // kernel/locking/rtmutex.c (`task_blocks_on_rt_mutex`,
 // `rt_mutex_adjust_prio_chain`), kernel/locking/rtmutex_api.c (the proxy locks),
@@ -45,10 +45,10 @@
 
 use crate::handlers::{
     cmpxchg_user_u32, current_task_id, futex_arrivals, futex_bucket_index, futex_bump_counter_key,
-    futex_gen_key, futex_next_requeue_pi, futex_queue_pi, futex_queue_requeue_pi,
-    futex_read_user_word, futex_requeue_pi, futex_top_waiter, futex_unqueue_pi,
-    futex_wait_seqlock_read_key, poll_blocking, rank_of, rt_mutex_setprio, task_of_visible_tid,
-    tid_seen_by, FutexKey, FutexTopWaiter,
+    futex_gen_key, futex_key_is_foreign_to, futex_next_requeue_pi, futex_queue_pi,
+    futex_queue_requeue_pi, futex_read_user_word, futex_requeue_pi, futex_top_waiter,
+    futex_unqueue_pi, futex_wait_seqlock_read_key, poll_blocking, rank_of, rt_mutex_setprio,
+    task_of_visible_tid, tid_seen_by, FutexKey, FutexTopWaiter,
 };
 use crate::task::with_task_ref;
 use alloc::collections::BTreeMap;
@@ -508,8 +508,14 @@ impl PiFutex {
     /// Linux turns a locker away while the owner is on its way out, and has it
     /// wait for the end of that. Here it may attach as long as the owner has
     /// not given its locks away ([`exit`]), and then gets this one, too.
+    ///
+    /// A private futex belongs to one address space, so a word that names a task
+    /// of another one is refused (EPERM).
     fn attach_to_owner(self: &Arc<Self>, uaddr: impl Word, uval: u32) -> Result<Atomic, i64> {
         let owner = task_of_visible_tid(u64::from(uval & FUTEX_TID_MASK));
+        if owner.is_some_and(|owner| futex_key_is_foreign_to(self.key, owner)) {
+            return Err(EPERM);
+        }
         if owner.is_some_and(|owner| self.attach_first(owner)) {
             return Ok(Atomic::Attached);
         }

@@ -12,13 +12,18 @@ use super::*;
 ///
 /// ```text
 /// if (unlikely(!uattr || pid < 0 || usize > PAGE_SIZE ||
-///              usize < SCHED_ATTR_SIZE_VER0 || flags))
+///              usize < SCHED_ATTR_SIZE_VER0))
 ///         return -EINVAL;
 /// p = find_process_by_pid(pid); if (!p) return -ESRCH;
+/// if (flags) {
+///         if (!task_has_dl_policy(p) ||
+///             flags != SCHED_GETATTR_FLAG_DL_DYNAMIC)
+///                 return -EINVAL;
+/// }
 /// kattr.sched_policy = p->policy;
 /// if (p->sched_reset_on_fork)
 ///         kattr.sched_flags |= SCHED_FLAG_RESET_ON_FORK;
-/// get_params(p, &kattr);
+/// get_params(p, &kattr, flags);
 /// kattr.sched_flags &= SCHED_FLAG_ALL;
 /// kattr.sched_util_min = p->uclamp_req[UCLAMP_MIN].value;
 /// kattr.sched_util_max = p->uclamp_req[UCLAMP_MAX].value;
@@ -36,17 +41,17 @@ use super::*;
 /// bytes the last `sched_setattr` stored: a nice set through setpriority, a
 /// policy set through sched_setscheduler, and the fair-class slice all show
 /// up here as they do on Linux.
+///
+/// With `SCHED_GETATTR_FLAG_DL_DYNAMIC` the runtime is what a deadline task has
+/// left of the present period, below zero after an overrun, and the deadline is
+/// the absolute one on `CLOCK_MONOTONIC` (`__getparam_dl`).
 pub(crate) fn sys_sched_getattr(ctx: &mut dyn TrapContext) {
     let a = *ctx.args();
     let uattr = a.arg1;
     let pid = a.arg0 as i32;
     let usize_bytes = a.arg2 as u32 as usize;
     // `usize > PAGE_SIZE || usize < SCHED_ATTR_SIZE_VER0` — one range.
-    if uattr == 0
-        || pid < 0
-        || !(SCHED_ATTR_SIZE_VER0..=4096).contains(&usize_bytes)
-        || a.arg3 as u32 != 0
-    {
+    if uattr == 0 || pid < 0 || !(SCHED_ATTR_SIZE_VER0..=4096).contains(&usize_bytes) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
@@ -56,6 +61,11 @@ pub(crate) fn sys_sched_getattr(ctx: &mut dyn TrapContext) {
     };
 
     let st = read_sched_state(task);
+    let flags = a.arg3 as u32;
+    if flags != 0 && (!dl_policy(st.policy) || flags != SCHED_GETATTR_FLAG_DL_DYNAMIC) {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
     let mut kattr = SchedAttr {
         policy: st.policy,
         flags: if st.reset_on_fork {
@@ -66,6 +76,12 @@ pub(crate) fn sys_sched_getattr(ctx: &mut dyn TrapContext) {
         ..SchedAttr::default()
     };
     sched_get_params(task, &st, &mut kattr);
+    if flags != 0 {
+        let instance = narf_scheduler::deadline::instance(narf_scheduler::TaskId(task));
+        let (runtime, deadline) = instance.unwrap_or_default();
+        kattr.runtime = runtime as u64;
+        kattr.deadline = deadline;
+    }
     kattr.flags &= SCHED_FLAG_ALL;
     (kattr.util_min, kattr.util_max) =
         narf_scheduler::uclamp::requested(narf_scheduler::TaskId(task));

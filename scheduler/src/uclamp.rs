@@ -410,8 +410,7 @@ impl ClampRequest {
 
     /// The checks of Linux `uclamp_validate`, for a task that asked for `had`
     /// so far. Each value is one of 0 to 1024 or -1, and the minimum is not
-    /// above the maximum. Linux compares as signed numbers and lets -2 and
-    /// less pass, to store some of their bits.
+    /// above the maximum.
     fn is_valid(&self, had: [u32; 2]) -> bool {
         let scale = SCHED_CAPACITY_SCALE as i32;
         let asked = BOTH.map(|clamp| self.of(clamp));

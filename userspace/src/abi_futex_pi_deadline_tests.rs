@@ -6,7 +6,8 @@
 //! `rt_waiter_node_less`), by `sched_setattr` and the futex calls.
 //!
 //! The threads have no slot in the scheduler. `__test_settle` is what a CPU does
-//! with one that can run ([`runs`]) or goes to sleep.
+//! with one that can run ([`runs`]) or goes to sleep. With those also what
+//! `sched_getattr` tells of a reservation that is in use.
 use crate::abi_futex_pi_tests::{check, finish, Lock, Thread};
 use crate::abi_futex_requeue_pi_tests::{end, requeue, wait, LOCKED, NOT_MOVED};
 use crate::abi_test_support::*;
@@ -497,3 +498,68 @@ fn smoke_abi_futex_pi_deadline_exit() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/futex", smoke_abi_futex_pi_deadline_exit);
+
+/// The runtime and the deadline that `sched_getattr` has for `thread`.
+fn getattr(thread: &Thread, flags: u64) -> Result<(i64, u64), Option<i64>> {
+    let mut attr = [0u8; 48];
+    let args = SyscallArgs {
+        arg0: u64::from(thread.tid),
+        arg1: attr.as_mut_ptr() as u64,
+        arg2: attr.len() as u64,
+        arg3: flags,
+        ..Default::default()
+    };
+    match call(Syscall::SchedGetattr.raw(), args) {
+        Some(0) => {}
+        other => return Err(other),
+    }
+    // The first one is below zero after an overrun.
+    let [runtime, deadline] = [24, 32].map(|at| {
+        let mut time = [0u8; 8];
+        time.copy_from_slice(&attr[at..at + 8]);
+        u64::from_ne_bytes(time)
+    });
+    Ok((runtime as i64, deadline))
+}
+
+/// `SCHED_GETATTR_FLAG_DL_DYNAMIC`: what is left of the runtime, and the absolute
+/// deadline on `CLOCK_MONOTONIC`. Only of a deadline task, and there is no other
+/// flag.
+fn smoke_abi_sched_getattr_dl_dynamic() -> TestResult {
+    const DYNAMIC: u64 = 1;
+    with_deadline_tasks(|| {
+        const TIMES: [u64; 3] = [10, 500, 1000];
+        let plain = Thread::new(0x2_0371);
+        check(
+            getattr(&plain, DYNAMIC) == Err(Some(EINVAL)),
+            "an ordinary task has a deadline",
+        )?;
+        let thread = Reserved(Thread::new(0x2_0372));
+        let before = narf_time::monotonic_ns();
+        check(
+            setattr(&thread, SCHED_DEADLINE, 0, TIMES),
+            "sched_setattr did not make a deadline task",
+        )?;
+        runs(&thread);
+        let after = narf_time::monotonic_ns();
+        let (left, deadline) =
+            getattr(&thread, DYNAMIC).map_err(|_| "sched_getattr refused a deadline task")?;
+        // The scheduler counts in cycles, which are not steered as the clock is.
+        let near = (before + 499 * MS)..=(after + 501 * MS);
+        check(
+            (9 * MS as i64..11 * MS as i64).contains(&left) && near.contains(&deadline),
+            "sched_getattr does not tell of the present period",
+        )?;
+        __test_use_up(id(&thread));
+        let (left, _) =
+            getattr(&thread, DYNAMIC).map_err(|_| "sched_getattr refused a deadline task")?;
+        check(left <= 0, "a task that used its runtime up has some left")?;
+        check(
+            getattr(&thread, 0) == Ok((10 * MS as i64, 500 * MS))
+                && getattr(&thread, 2) == Err(Some(EINVAL))
+                && getattr(&thread, 3) == Err(Some(EINVAL)),
+            "sched_getattr without the flag, or with another one",
+        )
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_sched_getattr_dl_dynamic);

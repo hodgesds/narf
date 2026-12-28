@@ -26,7 +26,7 @@
 //                              `sched_rr_get_interval` rounding sees it.
 //   * One root domain spanning every online CPU; DL admission
 //     bandwidth follows the live `sched_rt_runtime_us` /
-//     `sched_rt_period_us` sysctls (950000 / 1000000 by default, `-1`
+//     `sched_rt_period_us` sysctls (both 1000000 by default, `-1`
 //     for no limit), and the deadline servers of the CPUs have their
 //     part of it. The sum is the scheduler's (`narf_scheduler::deadline`),
 //     which knows when a task that leaves has used up its last period.
@@ -195,6 +195,9 @@ const SCHED_FLAG_ALL: u64 = SCHED_FLAG_RESET_ON_FORK
     | SCHED_FLAG_KEEP_POLICY
     | SCHED_FLAG_KEEP_PARAMS
     | SCHED_FLAG_UTIL_CLAMP;
+/// Not one of `sched_attr`, but of the last argument of `sched_getattr`: what a
+/// SCHED_DEADLINE task has left, and by when.
+const SCHED_GETATTR_FLAG_DL_DYNAMIC: u32 = 0x01;
 /// `kernel/sched/sched.h` — kernel-internal (schedutil worker threads).
 /// `__sched_setscheduler` lets it past the flag mask and then refuses it
 /// from userspace AFTER the permission check, which fixes the errno order.
@@ -580,7 +583,7 @@ impl SchedAttr {
     }
 }
 
-/// `kernel/sched/syscalls.c::get_params(p, attr)` — the task's current
+/// `kernel/sched/syscalls.c::get_params(p, attr, 0)` — the task's current
 /// parameters, as `sched_getattr` and `SCHED_FLAG_KEEP_PARAMS` see them.
 fn sched_get_params(task: u64, state: &SchedState, attr: &mut SchedAttr) {
     if dl_policy(state.policy) {

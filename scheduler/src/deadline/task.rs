@@ -22,6 +22,7 @@ use super::alarm::Alarm;
 use super::bandwidth::{self, Reservation};
 use super::entity::{Enqueue, Entity, Params};
 use super::inherit::DeadlineLoan;
+use crate::accounting::interrupt_cycles;
 use crate::user_policy::DeadlineParams;
 use crate::{BudgetEligibility, BudgetView, TaskId};
 
@@ -59,6 +60,17 @@ struct State {
     owed: u64,
     /// The task is gone (`TASK_DEAD`).
     dead: bool,
+    /// The run that is not charged yet.
+    run: Option<Run>,
+}
+
+/// Where and since when a task runs, and the time that the CPU had spent in
+/// interrupts by then.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    cpu: usize,
+    since: u64,
+    irq: u64,
 }
 
 /// Tasks that are gone and whose 0-lag time was still to come. Nothing can free
@@ -163,6 +175,7 @@ impl DlTask {
                 renewed: false,
                 owed: 0,
                 dead: false,
+                run: None,
             }),
             replenish: Alarm::new(refill_timer),
             inactive: Alarm::new(zero_lag_timer),
@@ -319,10 +332,20 @@ impl DlTask {
         }
     }
 
+    /// It runs on `cpu` from `now` until [`Self::charge`].
+    pub(crate) fn begin(&self, cpu: usize, now: u64) {
+        self.state.lock().run = Some(Run {
+            cpu,
+            since: now,
+            irq: interrupt_cycles(cpu),
+        });
+    }
+
     /// `update_curr_dl`: it ran on `cpu` for `ran` cycles. One that has yielded
     /// gives up the rest (`yield_task_dl`).
     pub(crate) fn charge(&self, cpu: usize, ran: u64, yielded: bool) {
         let mut state = self.state.lock();
+        state.run = None;
         if !state.member {
             return;
         }
@@ -331,6 +354,21 @@ impl DlTask {
         se.yielded |= yielded;
         se.charge(ran, narf_time::now_cycles());
         self.unlock(state);
+    }
+
+    /// What `__getparam_dl` tells of the present instance of the task, which is
+    /// `id`: the runtime that is left and the absolute deadline, as if a run in
+    /// progress had ended at `now`.
+    pub(crate) fn instance(&self, id: TaskId, now: u64) -> (i64, u64) {
+        let state = self.state.lock();
+        let mut se = state.projected(now);
+        let runs = |run: &Run| state.member && crate::current_task_id_on(run.cpu) == id;
+        if let Some(run) = state.run.filter(runs) {
+            let irq = interrupt_cycles(run.cpu).saturating_sub(run.irq);
+            let ran = now.saturating_sub(run.since).saturating_sub(irq);
+            se.charge(bandwidth::scaled(run.cpu, &se, ran), now);
+        }
+        (se.runtime, se.deadline)
     }
 
     /// An overrun that `SCHED_FLAG_DL_OVERRUN` asks to be told of, once.
@@ -499,6 +537,23 @@ pub fn leave(id: TaskId, bandwidth: u64) {
         Some(task) => task.owe(bandwidth),
         None => bandwidth::give_back(bandwidth),
     }
+}
+
+/// `__getparam_dl` with `SCHED_GETATTR_FLAG_DL_DYNAMIC`: the runtime in ns that
+/// the deadline task `id` has left, which is below zero after an overrun, and its
+/// absolute deadline on `CLOCK_MONOTONIC`. `None` if it never was one.
+pub fn instance(id: TaskId) -> Option<(i64, u64)> {
+    let (runtime, deadline, now) = crate::user_policy::deadline_instance(id)?;
+    let ns = |cycles: i64| {
+        let ns = narf_time::cycles_to_ns(cycles.unsigned_abs()) as i64;
+        match cycles < 0 {
+            true => -ns,
+            false => ns,
+        }
+    };
+    let ahead = ns(deadline.wrapping_sub(now) as i64);
+    let deadline = narf_time::monotonic_ns().wrapping_add_signed(ahead);
+    Some((ns(runtime), deadline))
 }
 
 pub(super) fn reset_for_test() {

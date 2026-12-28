@@ -89,8 +89,8 @@ in `scheduler/specification/scheduling-policies.md` §5.1.
 parameters of the CPU's deadline server in ns
 (`narf_scheduler::deadline::set_fair_server_params`). A write is a decimal number;
 `EINVAL` for more runtime than period or a period outside of 100 us to 4.194304 s,
-`EBUSY` when the CPUs have promised too much, and a runtime of 0 switches the
-server off.
+`EBUSY` when the CPUs have promised too much or the CPU is offline, and a runtime
+of 0 switches the server off.
 Instruction-mode admission and limits are defined in
 `scheduler/specification/spec.md` §3.1.1.
 

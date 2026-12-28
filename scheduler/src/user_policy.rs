@@ -216,7 +216,8 @@ pub(crate) struct UserControl {
     pub(crate) blocked: AtomicBool,
     yielded: AtomicBool,
     waking: AtomicBool,
-    /// Charged CPU time of an RT or DL task since the last genuine blocking operation.
+    /// Charged CPU time as an RT task since the last genuine blocking operation
+    /// (`rt.timeout`). A deadline task has its runtime instead.
     pub(crate) continuous_cycles: AtomicU64,
     /// The reservation, from the first time that the task is a deadline task.
     dl: SharedRegistryLock<Option<TcbArc<DlTask>>>,
@@ -718,6 +719,22 @@ pub(crate) fn last_deadline(id: TaskId) -> u64 {
     dl.as_ref().map_or(0, |dl| dl.last_deadline())
 }
 
+/// See [`crate::deadline::instance`]: the runtime that is left, the absolute
+/// deadline, and the time of the answer.
+pub(crate) fn deadline_instance(id: TaskId) -> Option<(i64, u64, u64)> {
+    let control = CONTROLS.lock().get(&id).cloned()?;
+    let now = narf_time::now_cycles();
+    if !control.is_deadline() && id == crate::current_task_id() {
+        // As in `last_deadline`.
+        let params = control.deadline_params()?;
+        let runtime = i64::try_from(params.runtime).unwrap_or(i64::MAX);
+        return Some((runtime, now.saturating_add(params.deadline), now));
+    }
+    let dl = control.dl.lock().clone()?;
+    let (runtime, deadline) = dl.instance(id, now);
+    Some((runtime, deadline, now))
+}
+
 pub fn yield_user_scheduling(id: TaskId) {
     if let Some(control) = CONTROLS.lock().get(&id) {
         control.mark_yield();
@@ -1137,9 +1154,6 @@ pub(crate) fn after_dispatch(slot: &crate::TaskSlot, cycles: u64) {
     let blocked = control.blocked.swap(false, Ordering::AcqRel);
     if user.config.policy.is_deadline() {
         // `charge` has dealt with a yield.
-        control
-            .continuous_cycles
-            .fetch_add(cycles, Ordering::Relaxed);
         if blocked {
             control.waking.store(true, Ordering::Release);
             control.continuous_cycles.store(0, Ordering::Release);
@@ -1193,6 +1207,7 @@ fn reservation(slot: &crate::TaskSlot) -> Option<&DlTask> {
 pub(crate) fn begin(slot: &crate::TaskSlot, cpu: usize, now: u64) -> Option<BudgetView> {
     let dl = reservation(slot)?;
     dl.settle(cpu, true);
+    dl.begin(cpu, now);
     // The executor window ends at runtime exhaustion, so a DL
     // task is preempted into its throttle instead of overrunning
     // into lower classes' time.
@@ -2145,14 +2160,19 @@ pub(crate) mod tests {
         {
             return Err("a task on a loan is no deadline task to a wake");
         }
+        after_dispatch(&owner, 300);
         configure(&owner, UserPolicy::RoundRobin, 50, &grant);
         refresh(&mut owner, cpu);
         let control = owner
             .user_scheduling
             .as_ref()
             .map(|user| user.control.clone());
-        let left = control.map(|control| control.rr_remaining.load(Ordering::Acquire));
-        if left != Some(600) || owner.awake.dl_capacity.load(Ordering::Acquire) != 0 {
+        let control = control.ok_or("no user slot")?;
+        if control.continuous_cycles.load(Ordering::Relaxed) != 400 {
+            return Err("RLIMIT_RTTIME counts what a task ran on a loan");
+        }
+        let left = control.rr_remaining.load(Ordering::Acquire);
+        if left != 600 || owner.awake.dl_capacity.load(Ordering::Acquire) != 0 {
             return Err("a loan changed the quantum of a round robin task");
         }
         if order(&owner) >= order(&other) {
