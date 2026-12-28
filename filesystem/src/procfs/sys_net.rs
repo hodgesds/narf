@@ -73,6 +73,8 @@
 //! | `tcp_thin_linear_timeouts`, `tcp_mtu_probing` | ditto                   |
 //! | `tcp_rto_min_us`, `tcp_rto_max_ms` | a new connection's RTO bounds      |
 //! | `tcp_syncookies`, `tcp_abort_on_overflow` | `net::tcp::core` passive open |
+//! | `tcp_invalid_ratelimit`        | `net::tcp::core` segment checks        |
+//! | `tcp_challenge_ack_limit`      | ditto                                  |
 //! | `net/core/default_qdisc`       | `net::txq` attach-default graft        |
 //! | `net/core/optmem_max`          | option memory of a userspace socket    |
 //! | `net/netfilter/nf_conntrack_*` | `net::netfilter::conntrack`, a value   |
@@ -170,6 +172,8 @@ static TCP_FIN_TIMEOUT: AtomicU32 = AtomicU32::new(60);
 // Consulted by the passive open in `narf-net` (per-listener SYN-RECEIVED
 // bound), so it lives in `narf_lib::sysctl` like the knobs above.
 pub use narf_lib::sysctl::ipv4::TCP_ABORT_ON_OVERFLOW;
+pub use narf_lib::sysctl::ipv4::TCP_CHALLENGE_ACK_LIMIT;
+pub use narf_lib::sysctl::ipv4::TCP_INVALID_RATELIMIT;
 pub use narf_lib::sysctl::ipv4::TCP_MAX_SYN_BACKLOG;
 pub use narf_lib::sysctl::ipv4::TCP_SYNCOOKIES;
 // Consulted by the TCP timers in `narf-net` (`net::tcp::recovery`).
@@ -1040,6 +1044,19 @@ pub fn register_all() {
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_invalid_ratelimit",
+        read: || read_atomic(&TCP_INVALID_RATELIMIT),
+        // `proc_dointvec_ms_jiffies`: milliseconds, none of them negative.
+        write: Some(|s| write_uint_atomic(&TCP_INVALID_RATELIMIT, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_challenge_ack_limit",
+        read: || read_atomic(&TCP_CHALLENGE_ACK_LIMIT),
+        write: Some(|s| write_uint_atomic(&TCP_CHALLENGE_ACK_LIMIT, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
         path: "net/ipv4/tcp_window_scaling",
         read: || read_atomic(&TCP_WSCALE),
         // `proc_dou8vec_minmax` with no extras — the full u8 range.
@@ -1670,6 +1687,49 @@ fn smoke_tcp_syn_retries_default_6() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/procfs/sys_net", smoke_tcp_syn_retries_default_6);
+
+/// The limits on answers to unacceptable segments have Linux's defaults,
+/// take what Linux takes and reach the net stack.
+fn smoke_tcp_invalid_segment_limits() -> TestResult {
+    use narf_lib::sysctl::ipv4;
+    register_all();
+    ipv4::__reset_for_test();
+    let result = (|| -> Result<(), &'static str> {
+        for (name, default) in [
+            ("tcp_invalid_ratelimit", "500"),
+            ("tcp_challenge_ack_limit", "2147483647"),
+        ] {
+            let Some(ProcNodeSnapshot::File(f)) = lookup_registry(&["sys", "net", "ipv4", name])
+            else {
+                return Err("a limit on answers to segments has no sysctl");
+            };
+            let shows =
+                |want: &str| core::str::from_utf8(&f.read()).is_ok_and(|text| text.trim() == want);
+            if !shows(default) {
+                return Err("a limit on answers to segments has the wrong default");
+            }
+            if f.write(b"-1\n").is_ok() || f.write(b"2147483648\n").is_ok() || !shows(default) {
+                return Err("a limit outside an int was taken");
+            }
+            if f.write(b"0\n").is_err() || !shows("0") || f.write(b"20\n").is_err() {
+                return Err("a limit within an int was refused");
+            }
+        }
+        if ipv4::tcp_invalid_ratelimit_ns() != 20_000_000 {
+            return Err("tcp_invalid_ratelimit is not in milliseconds");
+        }
+        Ok(())
+    })();
+    ipv4::__reset_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_net",
+    smoke_tcp_invalid_segment_limits
+);
 
 fn smoke_unix_max_dgram_qlen_rw() -> TestResult {
     register_all();

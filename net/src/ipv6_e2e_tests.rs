@@ -3072,6 +3072,9 @@ fn smoke_v6_half_open_child_takes_only_the_exact_ack() -> TestResult {
         if ends != Some((local, TCP6_PORT, peer, 51_302)) {
             return TestResult::Fail("the connection a cookie opened has the wrong ends");
         }
+        if crate::tcp::core::__with_tcb(child, |t| t.opts.peer_mss) != Some(1_220) {
+            return TestResult::Fail("a SYN without an MSS did not stand for 1220 bytes");
+        }
         let mut users = 0;
         let others = crate::tcp::port_users::any(0, TCP6_PORT, |user| {
             users += 1;

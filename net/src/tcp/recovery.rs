@@ -36,7 +36,7 @@ use core::sync::atomic::Ordering;
 use crate::pkt_tcp::FLAG_FIN;
 
 use super::congestion::{rescale_window, seq_gt, seq_lt};
-use super::core::{send_mss, tsval_now, Tcb, MAX_RECORDS};
+use super::core::{path_mss, send_mss, tsval_now, Tcb, MAX_RECORDS};
 use super::mib::{self, Mib};
 use super::rack::{Rack, NO_DUPTHRESH, STATIC_REO_WND};
 use super::retransmit::{OutSeg, RttEstimator, RTO_INITIAL_NS, RTO_MAX_NS, RTO_MIN_NS};
@@ -331,6 +331,15 @@ pub(crate) fn head_resent(t: &mut Tcb) {
     }
     let after = t.rtt.current_rto().saturating_add(pacing_delay_ns(t));
     reset_xmit_timer(t, XmitTimer::Rto, after);
+}
+
+/// An answer to our SYN acknowledged something else
+/// (`tcp_rcv_synsent_state_process`): "Previous FIN/ACK or RST/ACK might be
+/// ignored", so the first repetition goes out now instead of at the timeout.
+pub(crate) fn hasten_syn(t: &mut Tcb) {
+    if t.rto_count == 0 && !t.retx_queue.is_empty() {
+        reset_xmit_timer(t, XmitTimer::Rto, TIMEOUT_MIN_NS);
+    }
 }
 
 /// `tcp_rack_mark_lost`: the reordering window of the last segment that may
@@ -836,8 +845,9 @@ fn mark_lost(t: &mut Tcb, i: usize) -> bool {
     let segs = segs_of(r.len, mss);
     t.loss.marked = true;
     t.loss.lost = t.loss.lost.wrapping_add(segs);
-    if again {
-        // "Account for retransmits that are lost again".
+    if again && !t.in_syn_queue {
+        // "Account for retransmits that are lost again". A request of a
+        // listener has no such count.
         mib::count(t, Mib::LostRetransmit, segs);
     }
     again
@@ -2195,10 +2205,9 @@ pub(crate) fn syn_sent(t: &mut Tcb) {
 }
 
 /// Our SYN or SYN-ACK was acknowledged: `tcp_clean_rtx_queue` for its
-/// record, `tcp_ack_update_rtt`, and what `tcp_init_transfer` resets after a
-/// handshake that lost segments. `tsecr` is the timestamp the peer echoed.
+/// record, `tcp_ack_update_rtt`, and the windows that `tcp_init_transfer` starts
+/// from. `tsecr` is the timestamp the peer echoed.
 pub(crate) fn syn_acked(t: &mut Tcb, tsecr: Option<u32>) {
-    let resent = t.total_retrans;
     let syn = t.retx_queue.pop_front();
     if let Some(syn) = syn {
         t.flightsize = t.flightsize.saturating_sub(syn.len);
@@ -2216,16 +2225,21 @@ pub(crate) fn syn_acked(t: &mut Tcb, tsecr: Option<u32>) {
     t.loss.marked = false;
     clear_xmit_timer(t);
     t.rtt.syn_fallback();
-    if resent != 0 {
-        // "ssthresh may have been reduced unnecessarily during. 3WHS.
-        // Restore it back to its initial default." The window starts from
-        // one segment only if more than one SYN was resent.
-        t.cong.ssthresh = INFINITE_SSTHRESH;
-        t.cong.cwnd = match resent {
-            1 => t.cong.mss.saturating_mul(10),
-            _ => t.cong.mss,
-        };
-    }
+    // `tcp_try_undo_spurious_syn`: the timeout was for nothing if the peer
+    // echoes our first SYN or SYN-ACK.
+    let first = t.syn_tsval.map(|(first, _)| first);
+    let spurious = t.opts.timestamps_active && first.is_some() && tsecr == first;
+    // `tcp_init_cwnd`, or one segment if more than one SYN was resent and a
+    // timeout, not only the peer's repeated SYN, called for it.
+    let timed_out = t.loss.undo_marker.is_some() && !spurious;
+    let segs = match t.total_retrans > 1 && timed_out {
+        true => 1,
+        false => 10,
+    };
+    // "ssthresh may have been reduced unnecessarily during. 3WHS. Restore it
+    // back to its initial default."
+    t.cong.ssthresh = INFINITE_SSTHRESH;
+    t.cong.cwnd = t.cong.mss.min(path_mss(t)).saturating_mul(segs);
     t.rto_count = 0;
     t.loss.total_rto = 0;
     set_open(t);

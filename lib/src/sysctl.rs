@@ -488,6 +488,21 @@ pub mod ipv4 {
     /// every SYN with a cookie.
     pub static TCP_SYNCOOKIES: AtomicU32 = AtomicU32::new(1);
 
+    /// `net.ipv4.tcp_invalid_ratelimit` in milliseconds. Linux default 500:
+    /// the shortest gap between two answers of one connection to segments
+    /// that might be part of an ACK loop. 0 answers each.
+    pub static TCP_INVALID_RATELIMIT: AtomicU32 = AtomicU32::new(500);
+
+    /// [`TCP_INVALID_RATELIMIT`] in nanoseconds.
+    #[inline]
+    pub fn tcp_invalid_ratelimit_ns() -> u64 {
+        u64::from(TCP_INVALID_RATELIMIT.load(Ordering::Relaxed)) * 1_000_000
+    }
+
+    /// `net.ipv4.tcp_challenge_ack_limit`: how many challenge ACKs (RFC 5961
+    /// §7) the host sends a second. Linux default `INT_MAX`, no limit.
+    pub static TCP_CHALLENGE_ACK_LIMIT: AtomicU32 = AtomicU32::new(i32::MAX as u32);
+
     /// `net.ipv4.tcp_window_scaling`. Linux default 1.
     pub static TCP_WINDOW_SCALING: AtomicU32 = AtomicU32::new(1);
 
@@ -953,6 +968,8 @@ pub mod ipv4 {
         TCP_MAX_SYN_BACKLOG.store(256, Ordering::Relaxed);
         TCP_SYNCOOKIES.store(1, Ordering::Relaxed);
         TCP_ABORT_ON_OVERFLOW.store(0, Ordering::Relaxed);
+        TCP_INVALID_RATELIMIT.store(500, Ordering::Relaxed);
+        TCP_CHALLENGE_ACK_LIMIT.store(i32::MAX as u32, Ordering::Relaxed);
         TCP_WINDOW_SCALING.store(1, Ordering::Relaxed);
         TCP_TIMESTAMPS.store(1, Ordering::Relaxed);
         TCP_SACK.store(1, Ordering::Relaxed);

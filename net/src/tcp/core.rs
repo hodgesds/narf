@@ -178,9 +178,6 @@ pub const KEEPALIVE_IDLE_NS: u64 = 2 * 60 * 60 * 1_000_000_000u64;
 pub const KEEPALIVE_INTVL_NS: u64 = 75 * 1_000_000_000;
 /// Default keepalive probe count before drop.
 pub const KEEPALIVE_CNT: u8 = 9;
-/// `net.ipv4.tcp_invalid_ratelimit` default (500 ms): the shortest gap
-/// between two replies to unacceptable segments on one connection.
-pub const TCP_INVALID_RATELIMIT_NS: u64 = 500_000_000;
 /// Records the retransmit queue holds with one segment each. Past that,
 /// segments sent close together share a record, as they share an skb in
 /// Linux: the memory and the walk over the queue stay small however large the
@@ -403,6 +400,9 @@ pub struct Tcb {
     /// unacceptable segment went out (cycles), 0 for never. See
     /// `oow_rate_limited`.
     pub last_oow_ack_cycles: u64,
+    /// `snt_tsval_first` and `snt_tsval_last`: the timestamps of the first and
+    /// the latest SYN or SYN-ACK sent, between which an answer's echo lies.
+    pub syn_tsval: Option<(u32, u32)>,
 
     // ── Persist (zero-window probe) ──
     /// `icsk_timeout` while `icsk_pending` is `ICSK_TIME_PROBE0`; 0 when it
@@ -1364,6 +1364,7 @@ impl Tcb {
             max_window: 0,
             bytes_acked: 0,
             last_oow_ack_cycles: 0,
+            syn_tsval: None,
             persist_deadline_cycles: 0,
             keepalive_enabled: false,
             keepalive_idle_ns: KEEPALIVE_IDLE_NS,
@@ -5534,6 +5535,29 @@ fn build_tcb_frame(
     }
 }
 
+/// `tcp_parse_options` for the peer's SYN or SYN-ACK. Without an MSS option it
+/// takes segments of 536 bytes, over IPv6 of the 1220 that its least MTU leaves
+/// (`mss_clamp`).
+fn take_syn_options(t: &mut Tcb, parsed: &ParsedOptions) {
+    let least = if t.is_ipv6 { 1280 - 60 } else { MIN_MSS };
+    t.opts.peer_mss = least.min(t.opts.our_mss);
+    t.opts.negotiate(parsed, DEFAULT_WSCALE);
+    if let Some((tsval, _)) = parsed.timestamps {
+        t.opts
+            .store_ts_recent(tsval, narf_scheduler::narf_time::now_cycles());
+    }
+    let mss = u32::from(t.opts.peer_mss);
+    t.cong.set_mss(mss);
+}
+
+/// The timestamp for a SYN or SYN-ACK about to be sent, noted for the check of
+/// its echo.
+fn syn_tsval(t: &mut Tcb) -> u32 {
+    let tsval = tsval_now();
+    t.syn_tsval = Some((t.syn_tsval.map_or(tsval, |(first, _)| first), tsval));
+    tsval
+}
+
 /// Send our SYN, or with `ack_too` the SYN-ACK, for the first time or again.
 /// `false` when the connection has no device to send on.
 fn send_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool) -> bool {
@@ -5541,8 +5565,12 @@ fn send_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool) -> bool {
     // before the transmission returns. The timer runs whatever becomes of the
     // frame (`tcp_connect`, `tcp_conn_request`): a connection that has lost its
     // route must end too.
-    record_syn(&mut arc.lock(), syn_flags(ack_too));
-    emit_syn(arc, ack_too, tsval_now())
+    let tsval = {
+        let mut t = arc.lock();
+        record_syn(&mut t, syn_flags(ack_too));
+        syn_tsval(&mut t)
+    };
+    emit_syn(arc, ack_too, tsval)
 }
 
 fn syn_flags(ack_too: bool) -> u8 {
@@ -5813,6 +5841,12 @@ fn send_data(
 /// Over IPv6, whose routers do not fragment, the MTU of the way to the peer
 /// bounds it too (`tcp_sync_mss`).
 pub(crate) fn send_mss(t: &Tcb) -> u32 {
+    let opts = super::options::data_options_len(&t.opts, t.sack_book.pending()) as u32;
+    path_mss(t).saturating_sub(opts).max(1)
+}
+
+/// [`send_mss`] with the options counted in: what the peer and the path take.
+pub(crate) fn path_mss(t: &Tcb) -> u32 {
     let mut mss = u32::from(t.opts.peer_mss.max(super::options::MIN_MSS));
     if let Some(mtu) = mtu6(t) {
         mss = mss.min(mtu_to_mss6(mtu));
@@ -5821,8 +5855,7 @@ pub(crate) fn send_mss(t: &Tcb) -> u32 {
         // `tcp_sync_mss`: at most `icsk_mtup.search_low` while probing.
         mss = mss.min(t.loss.mtup_mss);
     }
-    let opts = super::options::data_options_len(&t.opts, t.sack_book.pending()) as u32;
-    mss.saturating_sub(opts).max(1)
+    mss
 }
 
 /// `tcp_mtu_to_mss` over IPv6, options included.
@@ -7731,13 +7764,7 @@ fn take_syn(
     child.first_window_advertised();
     // The window of a SYN is never scaled (RFC 7323 §2.2).
     child.snd_wnd = u32::from(hdr.window);
-    child.opts.negotiate(parsed, DEFAULT_WSCALE);
-    if let Some((tsval, _)) = parsed.timestamps {
-        child
-            .opts
-            .store_ts_recent(tsval, narf_scheduler::narf_time::now_cycles());
-    }
-    child.cong.set_mss(child.opts.peer_mss as u32);
+    take_syn_options(&mut child, parsed);
     if let SynAdmission::Queue(parent_listener) = admission {
         child.parent_listener = Some(parent_listener);
         child.in_syn_queue = true;
@@ -7949,7 +7976,7 @@ fn process_in_state(
 
     // ── RST handling (RFC 9293 §3.10.7.3) ──
     if hdr.flags & FLAG_RST != 0 {
-        handle_rst(arc, hdr, payload.len());
+        handle_rst(arc, hdr, payload.len(), parsed.timestamps);
         return;
     }
 
@@ -7958,7 +7985,7 @@ fn process_in_state(
     // A segment refused here changes nothing, `ts_recent` included.
     let verdict = {
         let mut t = arc.lock();
-        match check_req(&t, hdr, payload.len()) {
+        match check_req(&t, hdr, payload.len(), parsed.timestamps) {
             ReqCheck::Pass => {
                 let tsval = parsed.timestamps.map(|(tsval, _)| tsval);
                 validate_incoming(&mut t, hdr, payload.len(), tsval)
@@ -7970,22 +7997,27 @@ fn process_in_state(
                 }
                 return;
             }
-            ReqCheck::Ack => Incoming::Ack,
+            ReqCheck::Ack => Incoming::Ack(Mib::AckSkippedSynRecv),
+            ReqCheck::RepeatedSyn => {
+                drop(t);
+                answer_repeated_syn(arc);
+                return;
+            }
+            ReqCheck::Embryonic => {
+                drop(t);
+                embryonic_reset(arc, hdr, payload.len());
+                return;
+            }
         }
     };
     match verdict {
         Incoming::Accept => {}
         Incoming::Drop => return,
-        // `tcp_oow_rate_limited`: "Data packets without SYNs are not likely
-        // part of an ACK loop."
-        Incoming::Ack if hdr.flags & FLAG_SYN == 0 && seg_len(hdr, payload.len()) != 0 => {
-            // `tcp_send_dupack`.
-            let end = hdr.sequence.wrapping_add(seg_len(hdr, payload.len()));
-            old_data_seen(&mut arc.lock(), hdr.sequence, end);
-            send_ack(arc, 0);
+        Incoming::Ack(skipped) => {
+            answer_unacceptable(arc, hdr, payload.len(), skipped);
             return;
         }
-        Incoming::Ack | Incoming::Challenge => {
+        Incoming::Challenge => {
             send_challenge_ack(arc);
             return;
         }
@@ -8001,7 +8033,7 @@ fn process_in_state(
         TcpState::CloseWait => handle_in_close_wait(arc, hdr, &parsed),
         TcpState::Closing => handle_in_closing(arc, hdr, &parsed),
         TcpState::LastAck => handle_in_last_ack(arc, hdr, &parsed),
-        TcpState::TimeWait => handle_in_time_wait(arc, hdr),
+        TcpState::TimeWait => handle_in_time_wait(arc, hdr, payload.len()),
         TcpState::Listen | TcpState::Closed => {}
     }
 }
@@ -8020,8 +8052,9 @@ enum Incoming {
     Accept,
     /// Discard it without an answer.
     Drop,
-    /// Discard it and answer with our current ACK (`tcp_send_dupack`).
-    Ack,
+    /// Discard it and answer with our current ACK (`tcp_send_dupack`), or
+    /// count it here if that comes too soon after the last one.
+    Ack(Mib),
     /// Discard it and answer with a challenge ACK (RFC 5961).
     Challenge,
 }
@@ -8048,7 +8081,7 @@ fn validate_incoming(
     let syn = hdr.flags & FLAG_SYN != 0;
     let has_ack = hdr.flags & FLAG_ACK != 0;
     // The kinds of state with a handler of their own in Linux: a half-open
-    // child (`tcp_check_req`, already passed) and TIME-WAIT
+    // child (`tcp_check_req`, already passed, PAWS included) and TIME-WAIT
     // (`tcp_timewait_state_process`).
     let half_open_child = t.state == TcpState::SynReceived && t.in_syn_queue;
     let time_wait = t.state == TcpState::TimeWait;
@@ -8059,15 +8092,15 @@ fn validate_incoming(
     // `tcp_validate_incoming` reaches PAWS through `tcp_paws_discard`, which
     // passes TCP_PAWS_WINDOW — a one-tick replay tolerance, so a segment the
     // peer emitted a hair behind its own clock is not treated as a stale
-    // duplicate.
-    if tsval.is_some_and(|tsv| {
-        t.opts
-            .paws_reject(tsv, now, super::options::TCP_PAWS_WINDOW)
-    }) {
-        return match syn && !half_open_child && !time_wait {
-            true => Incoming::Challenge,
-            false => Incoming::Ack,
-        };
+    // duplicate. TIME-WAIT has none.
+    let paws_win = match time_wait {
+        true => 0,
+        false => super::options::TCP_PAWS_WINDOW,
+    };
+    if let Some(tsv) = tsval.filter(|&tsv| t.opts.paws_reject(tsv, now, paws_win)) {
+        if let Some(refused) = paws_failed(t, hdr, payload_len, tsv) {
+            return refused;
+        }
     }
     let seq = hdr.sequence;
     let end_seq = seq.wrapping_add(seg_len(hdr, payload_len));
@@ -8077,12 +8110,20 @@ fn validate_incoming(
     } else if half_open_child {
         has_ack
     } else {
-        // `tcp_sequence`.
-        if seq_lt(end_seq, t.rcv_wup) || seq_gt(seq, receive_window_end(t)) {
-            return match syn {
-                true => Incoming::Challenge,
-                false => Incoming::Ack,
-            };
+        // `tcp_sequence`. A FIN may lie just past the window, and with nothing
+        // left to read so may data, of which what fits is taken.
+        let window_end = receive_window_end(t);
+        let data_end = end_seq.wrapping_sub(u32::from(hdr.flags & FLAG_FIN != 0));
+        let beyond =
+            seq_gt(seq, window_end) || (seq_gt(data_end, window_end) && t.recv_buf.has_data());
+        if seq_lt(end_seq, t.rcv_wup) || beyond {
+            if syn {
+                return syn_challenge(t);
+            }
+            if beyond {
+                mib::count(t, Mib::BeyondWindow, 1);
+            }
+            return Incoming::Ack(Mib::AckSkippedSeq);
         }
         // Only the SYN-ACK of a simultaneous open still carries one.
         let crossed_synack = t.state == TcpState::SynReceived
@@ -8091,12 +8132,15 @@ fn validate_incoming(
             && end_seq == seq.wrapping_add(1)
             && hdr.acknowledgement == t.iss.wrapping_add(1);
         if syn && !crossed_synack {
-            return Incoming::Challenge;
+            return syn_challenge(t);
         }
         match ack_check(t, hdr.acknowledgement) {
             AckCheck::Current => true,
             AckCheck::Old => false,
-            AckCheck::Refuse => return Incoming::Challenge,
+            // `tcp_rcv_established` drops it, `tcp_rcv_state_process`
+            // challenges it.
+            AckCheck::Unsent if t.state == TcpState::Established => return Incoming::Drop,
+            AckCheck::Unsent | AckCheck::TooOld => return Incoming::Challenge,
         }
     };
     // `tcp_replace_ts_recent`: only from a segment that starts at or before
@@ -8109,6 +8153,48 @@ fn validate_incoming(
         t.opts.update_ts_recent(tsv, now);
     }
     Incoming::Accept
+}
+
+/// `syn_challenge` in `tcp_validate_incoming`.
+fn syn_challenge(t: &Tcb) -> Incoming {
+    mib::count(t, Mib::SynChallenge, 1);
+    Incoming::Challenge
+}
+
+/// What becomes of a segment whose `tsval` fails PAWS: `None` when it is
+/// processed after all (`tcp_disordered_ack_check`), as a repetition of the
+/// latest ACK overtaken by a newer segment.
+#[cold]
+#[inline(never)]
+fn paws_failed(t: &mut Tcb, hdr: &TcpHeader, payload_len: usize, tsval: u32) -> Option<Incoming> {
+    if t.state == TcpState::TimeWait {
+        restart_time_wait(t);
+        mib::count(t, Mib::PawsTimewait, 1);
+        return Some(Incoming::Ack(Mib::AckSkippedTimeWait));
+    }
+    let (seq, ack) = (hdr.sequence, hdr.acknowledgement);
+    let bare_ack = hdr.flags & FLAG_ACK != 0 && seg_len(hdr, payload_len) == 0;
+    if bare_ack && seq == t.rcv_nxt && ack == t.snd_una {
+        let wnd = t.opts.decode_peer_window(hdr.window);
+        // `tcp_tsval_replay`: one RTO of a timestamp clock of up to 1200 Hz.
+        let replay = (t.rtt.current_rto() / 1_000_000 * 1_200 / 1_000) as i32;
+        if !may_update_send_window(t.snd_una, t.snd_wl1, ack, seq, t.snd_wnd, wnd)
+            && t.opts.ts_recent.wrapping_sub(tsval) as i32 <= replay
+        {
+            return None;
+        }
+    }
+    if hdr.flags & FLAG_SYN != 0 {
+        return Some(syn_challenge(t));
+    }
+    if bare_ack && seq_lt(seq, t.rcv_nxt) {
+        // "Old ACK are common, increment PAWS_OLD_ACK and do not send a
+        // dupack."
+        mib::count(t, Mib::PawsOldAck, 1);
+        return Some(Incoming::Drop);
+    }
+    mib::count(t, Mib::PawsEstab, 1);
+    Some(Incoming::Ack(Mib::AckSkippedPaws))
 }
 
 /// The right edge of the window the peer may send into: the furthest one
@@ -8130,8 +8216,10 @@ enum AckCheck {
     Current,
     /// An old duplicate, late but plausible: its segment is still processed.
     Old,
-    /// The peer cannot have sent it.
-    Refuse,
+    /// It covers data that was never sent.
+    Unsent,
+    /// It is older than any ACK the peer can still have on its way.
+    TooOld,
 }
 
 /// The range check at the head of `tcp_ack`. RFC 5961 §5.2 accepts
@@ -8152,37 +8240,86 @@ fn ack_check(t: &mut Tcb, ack: u32) -> AckCheck {
     if seq_lt(ack, t.snd_una) {
         let reach = u64::from(t.max_window).min(t.bytes_acked) as u32;
         return match seq_lt(ack, t.snd_una.wrapping_sub(reach)) {
-            true => AckCheck::Refuse,
+            true => AckCheck::TooOld,
             false => AckCheck::Old,
         };
     }
     match ack != t.snd_una && seq_gt(ack, t.snd_nxt) {
-        true => AckCheck::Refuse,
+        true => AckCheck::Unsent,
         false => AckCheck::Current,
     }
 }
 
 /// `__tcp_oow_rate_limited`: whether this connection answered an
-/// unacceptable segment less than [`TCP_INVALID_RATELIMIT_NS`] ago. If not,
-/// the caller answers this one. Two ends that each find the other's ACKs
-/// unacceptable would otherwise trade them without pause.
-fn oow_rate_limited(t: &mut Tcb) -> bool {
+/// unacceptable segment less than `net.ipv4.tcp_invalid_ratelimit` ago,
+/// counted as `skipped` if so. If not, the caller answers this one. Two ends
+/// that each find the other's ACKs unacceptable would otherwise trade them
+/// without pause.
+fn oow_rate_limited(t: &mut Tcb, skipped: Mib) -> bool {
     let now = narf_scheduler::narf_time::now_cycles().max(1);
-    let gap = narf_scheduler::narf_time::ns_to_cycles(TCP_INVALID_RATELIMIT_NS);
+    let gap =
+        narf_scheduler::narf_time::ns_to_cycles(narf_lib::sysctl::ipv4::tcp_invalid_ratelimit_ns());
     if t.last_oow_ack_cycles != 0 && now.wrapping_sub(t.last_oow_ack_cycles) < gap {
+        mib::count(t, skipped, 1);
         return true;
     }
     t.last_oow_ack_cycles = now;
     false
 }
 
-/// `tcp_send_challenge_ack`: our current ACK, at most one per
-/// [`TCP_INVALID_RATELIMIT_NS`].
-fn send_challenge_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let limited = oow_rate_limited(&mut arc.lock());
+/// `tcp_oow_rate_limited`, then `tcp_send_dupack`: our current ACK for a
+/// segment that was refused. "Data packets without SYNs are not likely part of
+/// an ACK loop" and always get one.
+fn answer_unacceptable(
+    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    hdr: &TcpHeader,
+    payload_len: usize,
+    skipped: Mib,
+) {
+    let len = seg_len(hdr, payload_len);
+    let limited = {
+        let mut t = arc.lock();
+        let limited = (hdr.flags & FLAG_SYN != 0 || len == 0) && oow_rate_limited(&mut t, skipped);
+        if !limited {
+            old_data_seen(&mut t, hdr.sequence, hdr.sequence.wrapping_add(len));
+        }
+        limited
+    };
     if !limited {
         send_ack(arc, 0);
     }
+}
+
+/// `tcp_send_challenge_ack`: our current ACK, within the limits of the
+/// connection (`net.ipv4.tcp_invalid_ratelimit`) and of the host
+/// (`net.ipv4.tcp_challenge_ack_limit`).
+fn send_challenge_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    let limited = oow_rate_limited(&mut arc.lock(), Mib::AckSkippedChallenge);
+    if !limited && challenge_ack_allowed() {
+        mib::count(&arc.lock(), Mib::ChallengeAck, 1);
+        send_ack(arc, 0);
+    }
+}
+
+/// Take one of the challenge ACKs the host may send this second. How many
+/// that is varies around the limit from second to second, so that nobody can
+/// tell from it how many were sent.
+fn challenge_ack_allowed() -> bool {
+    /// The second, and what is left of its challenge ACKs.
+    static BUDGET: IrqSafeSpinLock<(u64, u32)> = IrqSafeSpinLock::new((u64::MAX, 0));
+    let limit = narf_lib::sysctl::ipv4::TCP_CHALLENGE_ACK_LIMIT.load(Ordering::Relaxed);
+    if limit >= i32::MAX as u32 {
+        return true;
+    }
+    let second = narf_scheduler::narf_time::monotonic_ns() / 1_000_000_000;
+    let mut budget = BUDGET.lock();
+    if budget.0 != second {
+        let spread = crate::ip_output::get_random_u32_below(limit);
+        *budget = (second, limit.div_ceil(2) + spread);
+    }
+    let allowed = budget.1 > 0;
+    budget.1 = budget.1.saturating_sub(1);
+    allowed
 }
 
 /// [`check_req`]'s verdict on a segment.
@@ -8196,6 +8333,11 @@ enum ReqCheck {
     /// It lies outside the window the SYN-ACK advertised: answer with an ACK
     /// and drop it.
     Ack,
+    /// The peer sent its SYN again: repeat the SYN-ACK.
+    RepeatedSyn,
+    /// Another SYN in the window: the peer has begun anew. Answer with a reset
+    /// and drop the child (`embryonic_reset`).
+    Embryonic,
 }
 
 /// Linux `tcp_check_req` (`net/ipv4/tcp_minisocks.c`), the checks a segment
@@ -8203,14 +8345,24 @@ enum ReqCheck {
 /// or otherwise change it. Shared by IPv4 and IPv6. Only the exact
 /// acknowledgement of our SYN-ACK (`snt_isn + 1`) passes; a segment with no
 /// ACK flag is left to [`handle_in_syn_received`], which ignores it. The
-/// caller never answers a RST, whatever the verdict.
-fn check_req(t: &Tcb, hdr: &TcpHeader, payload_len: usize) -> ReqCheck {
+/// caller never answers a RST, whatever the verdict. `timestamps` are the
+/// segment's `(TSval, TSecr)`.
+fn check_req(
+    t: &Tcb,
+    hdr: &TcpHeader,
+    payload_len: usize,
+    timestamps: Option<(u32, u32)>,
+) -> ReqCheck {
     if t.state != TcpState::SynReceived || !t.in_syn_queue {
         return ReqCheck::Pass;
     }
-    // "Check for pure retransmitted SYN": the SYN-ACK timer answers it.
-    if hdr.flags & (FLAG_SYN | FLAG_ACK | FLAG_RST) == FLAG_SYN && hdr.sequence == t.irs {
-        return ReqCheck::Pass;
+    let now = narf_scheduler::narf_time::now_cycles();
+    let rst = hdr.flags & FLAG_RST != 0;
+    let paws = timestamps.is_some_and(|(tsval, _)| t.opts.paws_reject_strict(tsval, now, rst));
+    // "Check for pure retransmitted SYN."
+    let flags = hdr.flags & (FLAG_SYN | FLAG_ACK | FLAG_RST);
+    if flags == FLAG_SYN && hdr.sequence == t.irs && !paws {
+        return ReqCheck::RepeatedSyn;
     }
     if hdr.flags & FLAG_ACK != 0 && hdr.acknowledgement != t.iss.wrapping_add(1) {
         return ReqCheck::Reset;
@@ -8220,29 +8372,129 @@ fn check_req(t: &Tcb, hdr: &TcpHeader, payload_len: usize) -> ReqCheck {
     let seq = hdr.sequence;
     let end_seq = seq.wrapping_add(seg_len(hdr, payload_len));
     let win_end = t.rcv_nxt.wrapping_add(u32::from(u16::MAX));
-    if seq == t.rcv_nxt
+    if paws {
+        mib::count(t, Mib::PawsEstab, 1);
+        return ReqCheck::Ack;
+    }
+    // Nor can the peer echo a timestamp that no SYN-ACK of ours carried.
+    let echo = timestamps.map(|(_, tsecr)| tsecr);
+    if let (true, Some(echo), Some((first, last))) = (t.opts.timestamps_active, echo, t.syn_tsval) {
+        if echo != 0 && !between(echo, first, last) {
+            mib::count(t, Mib::TsecrRejected, 1);
+            return ReqCheck::Ack;
+        }
+    }
+    let in_window = seq == t.rcv_nxt
         || (seq_gt(end_seq, t.rcv_nxt) && seq_lt(seq, win_end))
-        || (seq == win_end && seq == end_seq)
-    {
-        ReqCheck::Pass
-    } else {
-        ReqCheck::Ack
+        || (seq == win_end && seq == end_seq);
+    if !in_window {
+        return ReqCheck::Ack;
+    }
+    // "Fourth, check the SYN bit". One at the peer's first number is the SYN
+    // we have; what follows it is new.
+    if flags & (FLAG_SYN | FLAG_RST) == FLAG_SYN && seq != t.irs {
+        return ReqCheck::Embryonic;
+    }
+    ReqCheck::Pass
+}
+
+/// `between`: whether sequence number or timestamp `x` lies in `from..=to`.
+fn between(x: u32, from: u32, to: u32) -> bool {
+    to.wrapping_sub(from) >= x.wrapping_sub(from)
+}
+
+/// `tcp_rtx_synack` for a peer that sent its SYN again: it has not seen our
+/// SYN-ACK, so it gets another one now, and the timer starts over.
+#[inline(never)]
+fn answer_repeated_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    let tsval = {
+        let mut t = arc.lock();
+        if oow_rate_limited(&mut t, Mib::AckSkippedSynRecv) {
+            return;
+        }
+        let iss = t.iss;
+        recovery::note_retransmit(&mut t, iss, iss.wrapping_add(1), false);
+        syn_tsval(&mut t)
+    };
+    if emit_syn(arc, true, tsval) {
+        let mut t = arc.lock();
+        mib::count(&t, Mib::SynRetrans, 1);
+        // Over a loopback its answer may have been processed already.
+        if t.state == TcpState::SynReceived {
+            recovery::head_resent(&mut t);
+        }
     }
 }
 
-fn handle_rst(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload_len: usize) {
-    let t = arc.lock();
+/// `embryonic_reset` in `tcp_check_req`: answer the segment with a reset
+/// (`tcp_v4_send_reset`) and drop the half-open child it was for.
+#[cold]
+#[inline(never)]
+fn embryonic_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload_len: usize) {
+    {
+        let mut t = arc.lock();
+        if t.state != TcpState::SynReceived || !t.in_syn_queue {
+            return;
+        }
+        // From here on no other segment can complete the handshake.
+        t.state = TcpState::Closed;
+        mib::count(&t, Mib::EmbryonicRsts, 1);
+    }
+    if hdr.flags & FLAG_ACK != 0 {
+        send_rst(arc, hdr.acknowledgement, 0, false);
+    } else {
+        let end_seq = hdr.sequence.wrapping_add(seg_len(hdr, payload_len));
+        send_rst(arc, 0, end_seq, true);
+    }
+    abort_tcb(arc, 0, DropCause::PeerReset);
+}
+
+/// The head of `tcp_rcv_synsent_state_process`: whether a segment with an ACK
+/// answers our SYN. It acknowledges exactly that, since nothing else is
+/// outstanding, and echoes (`tsecr`) a timestamp one of our SYNs carried.
+fn answers_our_syn(t: &mut Tcb, hdr: &TcpHeader, tsecr: Option<u32>) -> bool {
+    if hdr.acknowledgement != t.iss.wrapping_add(1) {
+        // The peer still holds an earlier connection, which our reset ends.
+        recovery::hasten_syn(t);
+        return false;
+    }
+    let (_, ts_ok, _) = narf_lib::sysctl::ipv4::tcp_option_defaults();
+    if let (true, Some(echo), Some((first, _))) = (ts_ok, tsecr, t.syn_tsval) {
+        if echo != 0 && !between(echo, first, tsval_now()) {
+            mib::count(t, Mib::PawsActive, 1);
+            return false;
+        }
+    }
+    true
+}
+
+fn handle_rst(
+    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    hdr: &TcpHeader,
+    payload_len: usize,
+    timestamps: Option<(u32, u32)>,
+) {
+    let mut t = arc.lock();
     // A half-open child of a listener takes a reset only from a segment
     // `tcp_check_req` accepts.
-    if check_req(&t, hdr, payload_len) != ReqCheck::Pass {
+    if check_req(&t, hdr, payload_len, timestamps) != ReqCheck::Pass {
         return;
     }
     // SYN-SENT (RFC 9293 §3.10.7.3, `tcp_rcv_synsent_state_process`): a
     // reset counts only when it acknowledges our SYN.
+    let tsecr = timestamps.map(|(_, tsecr)| tsecr);
     if t.state == TcpState::SynSent
-        && (hdr.flags & FLAG_ACK == 0 || hdr.acknowledgement != t.iss.wrapping_add(1))
+        && (hdr.flags & FLAG_ACK == 0 || !answers_our_syn(&mut t, hdr, tsecr))
     {
         return;
+    }
+    // `tcp_timewait_state_process`: PAWS holds for a reset too.
+    if t.state == TcpState::TimeWait {
+        let now = narf_scheduler::narf_time::now_cycles();
+        if timestamps.is_some_and(|(tsval, _)| t.opts.paws_reject_strict(tsval, now, true)) {
+            mib::count(&t, Mib::PawsTimewait, 1);
+            return;
+        }
     }
     // Synchronised states and a simultaneous open's SYN-RECEIVED (a listener's
     // child was judged above), RFC 5961 §3.2 as Linux `tcp_validate_incoming`
@@ -8269,7 +8521,10 @@ fn handle_rst(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload_len: usi
                 ))
             || (t.opts.sack_active && max_sack == Some(seg));
         if !exact {
-            let in_window = seq_geq(seg, t.rcv_nxt) && seq_lt(seg, receive_window_end(&t));
+            // TIME-WAIT answers no reset (`tcp_timewait_state_process`).
+            let in_window = t.state != TcpState::TimeWait
+                && seq_geq(seg, t.rcv_nxt)
+                && seq_lt(seg, receive_window_end(&t));
             drop(t);
             if in_window {
                 send_challenge_ack(arc);
@@ -8304,11 +8559,12 @@ fn handle_in_syn_sent(
     payload: &[u8],
 ) {
     // RFC 9293 §3.10.7.3, `tcp_rcv_synsent_state_process`: "first check the
-    // ACK bit". Nothing but our SYN is outstanding, so an acknowledgement of
-    // anything else is reset and leaves the open waiting for its answer.
+    // ACK bit". An acknowledgement of anything but our SYN is reset and leaves
+    // the open waiting for its answer.
     if hdr.flags & FLAG_ACK != 0 {
-        let expected = arc.lock().iss.wrapping_add(1);
-        if hdr.acknowledgement != expected {
+        let tsecr = parsed.timestamps.map(|(_, tsecr)| tsecr);
+        let answered = answers_our_syn(&mut arc.lock(), hdr, tsecr);
+        if !answered {
             send_rst(arc, hdr.acknowledgement, 0, false);
             return;
         }
@@ -8323,17 +8579,9 @@ fn handle_in_syn_sent(
             t.rcv_nxt = hdr.sequence.wrapping_add(1);
             // The handshake advertises the first window at this rcv_nxt.
             t.first_window_advertised();
-            t.snd_wnd = parsed
-                .wscale
-                .map(|s| (hdr.window as u32) << s as u32)
-                .unwrap_or(hdr.window as u32);
-            t.opts.negotiate(parsed, DEFAULT_WSCALE);
-            if let Some((tsval, _)) = parsed.timestamps {
-                t.opts
-                    .store_ts_recent(tsval, narf_scheduler::narf_time::now_cycles());
-            }
-            let mss = t.opts.peer_mss as u32;
-            t.cong.set_mss(mss);
+            // "The window in SYN & SYN/ACK segments is never scaled."
+            t.snd_wnd = u32::from(hdr.window);
+            take_syn_options(&mut t, parsed);
             t.state = TcpState::SynReceived;
             drop(t);
             // SYN-ACK.
@@ -8349,19 +8597,11 @@ fn handle_in_syn_sent(
         t.rcv_nxt = hdr.sequence.wrapping_add(1);
         // The handshake advertises the first window at this rcv_nxt.
         t.first_window_advertised();
-        t.snd_wnd = parsed
-            .wscale
-            .map(|s| (hdr.window as u32) << s as u32)
-            .unwrap_or(hdr.window as u32);
+        // "The window in SYN & SYN/ACK segments is never scaled."
+        t.snd_wnd = u32::from(hdr.window);
         t.snd_wl1 = hdr.sequence;
         t.snd_wl2 = hdr.acknowledgement;
-        t.opts.negotiate(parsed, DEFAULT_WSCALE);
-        if let Some((tsval, _)) = parsed.timestamps {
-            t.opts
-                .store_ts_recent(tsval, narf_scheduler::narf_time::now_cycles());
-        }
-        let mss = t.opts.peer_mss as u32;
-        t.cong.set_mss(mss);
+        take_syn_options(&mut t, parsed);
         let una = t.snd_una;
         t.send_buf.unacked_head_seq = una;
         t.state = TcpState::Established;
@@ -8825,16 +9065,30 @@ fn handle_in_last_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, parsed: 
     }
 }
 
-fn handle_in_time_wait(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader) {
-    // Restart the 2*MSL timer on any new segment; ACK if it was
-    // a retransmitted FIN.
-    let mut t = arc.lock();
+/// `inet_twsk_reschedule`: the 2*MSL of TIME-WAIT start over.
+fn restart_time_wait(t: &mut Tcb) {
     t.time_wait_deadline_cycles = narf_scheduler::narf_time::now_cycles()
         .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(TIME_WAIT_NS));
     t.tcp_timer_reduce();
-    drop(t);
-    if hdr.flags & FLAG_FIN != 0 {
-        send_ack(arc, 0);
+}
+
+/// The TIME-WAIT part of `tcp_timewait_state_process`: a segment with an ACK
+/// restarts the timer, and all but a bare ACK at RCV.NXT, a retransmitted FIN
+/// among them, are answered.
+fn handle_in_time_wait(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload_len: usize) {
+    let expected = {
+        let mut t = arc.lock();
+        let expected = hdr.sequence == t.rcv_nxt && seg_len(hdr, payload_len) == 0;
+        // "If it is ACKless SYN it may be both old duplicate and new good SYN
+        // with random sequence number <rcv_nxt. Do not reschedule in the last
+        // case."
+        if expected || hdr.flags & FLAG_ACK != 0 {
+            restart_time_wait(&mut t);
+        }
+        expected
+    };
+    if !expected {
+        answer_unacceptable(arc, hdr, payload_len, Mib::AckSkippedTimeWait);
     }
 }
 
@@ -9202,16 +9456,28 @@ fn dsack_set(t: &mut Tcb, block: SackBlock) {
     t.sack_book.set_dsack(Some(block));
 }
 
+/// `tcp_enter_quickack_mode` with `TCP_MAX_QUICKACKS`: the ACKs for the next
+/// segments are not delayed, up to 16 of them and no more than the window has
+/// pairs of segments.
+fn enter_quickack_mode(t: &mut Tcb) {
+    let acks = match t.rcv_wnd / (2 * rcv_mss(t)) {
+        0 => 2,
+        acks => acks.min(16) as u8,
+    };
+    t.quickack_left = t.quickack_left.max(acks);
+}
+
 /// A segment `[seq, end)` starts below RCV.NXT and is not queued: our ACK for
-/// it was lost, or the peer resent it for nothing. The ACKs of TIME-WAIT and
-/// of a half-open child carry no D-SACK (`tcp_v4_send_ack`).
+/// it was lost, or the peer resent it for nothing (`tcp_send_dupack`). The ACKs
+/// of TIME-WAIT and of a half-open child carry no D-SACK (`tcp_v4_send_ack`).
 fn old_data_seen(t: &mut Tcb, seq: u32, end: u32) {
     let half_open_child = t.state == TcpState::SynReceived && t.in_syn_queue;
     if t.state == TcpState::TimeWait || half_open_child {
         return;
     }
     if seq_lt(seq, end) && seq_lt(seq, t.rcv_nxt) {
-        super::mib::count(t, super::mib::Mib::DelayedAckLost, 1);
+        mib::count(t, Mib::DelayedAckLost, 1);
+        enter_quickack_mode(t);
         let right = if seq_lt(t.rcv_nxt, end) {
             t.rcv_nxt
         } else {

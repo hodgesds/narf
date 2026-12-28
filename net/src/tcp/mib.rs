@@ -27,6 +27,21 @@ pub enum Mib {
     SyncookiesFailed,
     /// `EmbryonicRsts`: half-open connections ended by a reset.
     EmbryonicRsts,
+    /// `PAWSActive`: answers to our SYN that echo a timestamp it did not
+    /// carry.
+    PawsActive,
+    /// `PAWSEstab`: segments that failed PAWS and were answered.
+    PawsEstab,
+    /// `BeyondWindow`: segments with a sequence number past the advertised
+    /// window.
+    BeyondWindow,
+    /// `TSEcrRejected`: answers to our SYN-ACK that echo a timestamp it did
+    /// not carry.
+    TsecrRejected,
+    /// `PAWSOldAck`: ACKs without data, repeated or late, that failed PAWS.
+    PawsOldAck,
+    /// `PAWSTimewait`: segments for a TIME-WAIT connection that failed PAWS.
+    PawsTimewait,
     /// `ListenOverflows`: times the accept queue had no room.
     ListenOverflows,
     /// `ListenDrops`: connection requests a listener dropped, for that or
@@ -107,6 +122,21 @@ pub enum Mib {
     DsackIgnoredDubious,
     /// `TCPDSACKRecvSegs`: segments D-SACKs reported.
     DsackRecvSegs,
+    /// `TCPChallengeACK`: challenge ACKs sent (RFC 5961).
+    ChallengeAck,
+    /// `TCPSYNChallenge`: SYNs on an open connection that called for one.
+    SynChallenge,
+    /// `TCPACKSkippedSynRecv`: answers to a segment for a half-open child
+    /// that `net.ipv4.tcp_invalid_ratelimit` held back.
+    AckSkippedSynRecv,
+    /// `TCPACKSkippedPAWS`: those to one that failed PAWS.
+    AckSkippedPaws,
+    /// `TCPACKSkippedSeq`: those to a sequence number out of the window.
+    AckSkippedSeq,
+    /// `TCPACKSkippedTimeWait`: those in TIME-WAIT.
+    AckSkippedTimeWait,
+    /// `TCPACKSkippedChallenge`: challenge ACKs held back.
+    AckSkippedChallenge,
     /// `TCPSpuriousRtxHostQueues`: retransmissions left out because the
     /// device still had the segment.
     SpuriousRtxHostQueues,
@@ -129,6 +159,12 @@ const NAMES: [&str; COUNT] = [
     "SyncookiesRecv",
     "SyncookiesFailed",
     "EmbryonicRsts",
+    "PAWSActive",
+    "PAWSEstab",
+    "BeyondWindow",
+    "TSEcrRejected",
+    "PAWSOldAck",
+    "PAWSTimewait",
     "ListenOverflows",
     "ListenDrops",
     "TCPReqQFullDoCookies",
@@ -166,6 +202,13 @@ const NAMES: [&str; COUNT] = [
     "TCPDSACKOfoRecv",
     "TCPDSACKIgnoredDubious",
     "TCPDSACKRecvSegs",
+    "TCPChallengeACK",
+    "TCPSYNChallenge",
+    "TCPACKSkippedSynRecv",
+    "TCPACKSkippedPAWS",
+    "TCPACKSkippedSeq",
+    "TCPACKSkippedTimeWait",
+    "TCPACKSkippedChallenge",
     "TCPSpuriousRtxHostQueues",
     "TCPRetransFail",
     "TCPSynRetrans",

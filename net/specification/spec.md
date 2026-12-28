@@ -2641,8 +2641,11 @@ was dropped. The peer's FIN drops all of them.
 A segment for a SYN-RECEIVED child passes `tcp_check_req`'s checks first, for
 IPv4 and IPv6 alike: one whose acknowledgement number is not exactly our
 initial sequence number plus one is answered with a reset, one outside the
-64 KiB window the SYN-ACK advertised with an ACK, a RST that fails either
-check is ignored, and none of these changes the child.
+64 KiB window the SYN-ACK advertised, with a timestamp that fails PAWS or with
+an echo no SYN-ACK of ours carried with an ACK, a RST that fails any check is
+ignored, and none of these changes the child. A peer that sends its SYN again
+gets the SYN-ACK again at once; another SYN in the window, with or without an
+ACK, is answered with a reset and ends the child (`embryonic_reset`).
 Random bytes come through `ip_output::install_random_hook(fill, ready, stir)`;
 through `stir` a device's MAC address goes into the pool when it is opened and
 when the address changes (`add_device_randomness`).
@@ -2675,17 +2678,29 @@ their `TcpExt` names in `/proc/net/netstat`. A listener ignores a segment with
 RST, resets one with ACK that opens nothing, and ignores a SYN that also carries
 FIN and one sent to a broadcast or multicast address.
 A connecting socket (SYN-SENT) resets an acknowledgement of anything but its
-SYN and goes on waiting (`tcp_rcv_synsent_state_process`). Every other
-segment without RST passes `tcp_validate_incoming`'s checks before it is
-processed, for IPv4 and IPv6 alike: PAWS, a sequence number within the
-advertised window, no SYN, and an acknowledgement number between
-`SND.UNA - min(largest window seen, bytes acknowledged)` and the highest
-sequence number sent (RFC 5961 §5.2). A segment that fails changes nothing,
-`ts_recent` included, and is answered with the current ACK; challenge ACKs,
-those for an in-window RST among them, and answers to segments that carry no
-data go out at most once per `TCP_INVALID_RATELIMIT_NS` (500 ms) per
-connection. The advertised window ends at the furthest edge any ACK of ours
-carried (`Tcb::rcv_adv`): a smaller `SO_RCVBUF` since does not move it back.
+SYN, or an echo of a timestamp none of its SYNs carried, and goes on waiting
+(`tcp_rcv_synsent_state_process`); the first wrong acknowledgement brings the
+next SYN forward to two jiffies from then. Every other segment without RST
+passes `tcp_validate_incoming`'s checks before it is processed, for IPv4 and
+IPv6 alike: PAWS, a sequence number within the advertised window (and no data
+past it while there is data left to read), no SYN, and an acknowledgement
+number between `SND.UNA - min(largest window seen, bytes acknowledged)` and the
+highest sequence number sent (RFC 5961 §5.2). A segment that fails changes
+nothing, `ts_recent` included, and is answered with the current ACK. Dropped in
+silence are a late ACK without data that fails PAWS and, in ESTABLISHED, an
+acknowledgement of data never sent; an ACK that only repeats the latest ACK,
+older by up to an RTO, is processed (`tcp_disordered_ack_check`). Challenge
+ACKs, those for an in-window RST among them, and answers to segments that carry
+no data go out at most once per `net.ipv4.tcp_invalid_ratelimit` (500 ms) per
+connection, and challenge ACKs about `net.ipv4.tcp_challenge_ack_limit` (no
+limit) a second for the host. TIME-WAIT answers every segment but a reset and a
+bare ACK at `RCV.NXT` under the same limit, and a reset that fails PAWS does not
+end it (`tcp_timewait_state_process`). `tcp::mib` counts refusals, challenge
+ACKs and the answers held back. The advertised window ends at the furthest edge
+any ACK of ours carried (`Tcb::rcv_adv`): a smaller `SO_RCVBUF` since does not
+move it back. The peer's window in a SYN or SYN-ACK is taken as it stands, never
+scaled (RFC 7323 §2.2), and one without an MSS option stands for 536 bytes, over
+IPv6 for 1220.
 A pure ACK is numbered with the highest sequence number sent, or with the end
 of the peer's window once it has shrunk that to end before it
 (`tcp_acceptable_seq`).
@@ -3731,10 +3746,12 @@ and, with `tcp_mtu_probing`, the segment size lowered (nothing searches back
 up). An ACK that advances `SND.UNA` renews the budget. An active open gets
 `tcp_syn_linear_timeouts` (4) timeouts of 1 s and then `tcp_syn_retries` (6)
 that back off, and no more time than the latter take from the first SYN on; a
-SYN-ACK gets `tcp_synack_retries` (5). A handshake that
-resent its SYN starts with an unreduced `ssthresh`. One without a round trip,
-since the SYN was resent or a SYN cookie kept no record of it, takes it from the
-timestamp the peer echoes, and without that starts with a timeout of 3 s.
+SYN-ACK gets `tcp_synack_retries` (5). After the handshake `ssthresh` is not set
+and the window is 10 segments, or one (`tcp_init_transfer`) if more than one SYN
+or SYN-ACK was resent, at least one of them by the timer, and the peer's echoed
+timestamp does not show that the first one arrived. A handshake without a round
+trip, since the SYN was resent or a SYN cookie kept no record of it, takes it
+from the timestamp the peer echoes, and without that its first timeout is 3 s.
 
 A connection has one transmit timer (`icsk_pending`, `recovery::XmitTimer`):
 the timeout, the tail loss probe and the RACK reordering window replace each
@@ -3803,6 +3820,8 @@ new data, and an ACK of data that was never resent ends the recovery. That,
 an echoed timestamp from before the retransmission, or a D-SACK for every
 retransmission restores the window and `ssthresh` (`tcp_try_undo_*`).
 
+Data that arrives again turns delayed ACKs off for up to 16 segments
+(`tcp_enter_quickack_mode`).
 The receiver reports what arrived twice in a D-SACK (`tcp_dsack_set`), unless
 `tcp_dsack` is 0: what of a segment lies below `RCV.NXT` or is held out of order
 already, as far as that is one range (`tcp_dsack_extend`). It is the first SACK
