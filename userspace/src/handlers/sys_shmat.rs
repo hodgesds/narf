@@ -330,8 +330,8 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
         return;
     }
 
-    let mut fragments = alloc::vec::Vec::new();
-    if fragments.try_reserve_exact(1).is_err() {
+    let mut fragments = ShmFragments::new();
+    if fragments.try_reserve(1).is_err() {
         let _ = as_ref.unmap_region(VirtAddr::new(base));
         shm_cancel_attach(object);
         ctx.set_return(errno_ret(ENOMEM));

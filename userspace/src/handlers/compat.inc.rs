@@ -14374,17 +14374,18 @@ pub(crate) fn pgrp_task_snapshot(pgrp: u64) -> alloc::vec::Vec<u64> {
     if pgrp == 0 {
         return alloc::vec::Vec::new();
     }
-    let mut targets: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-    {
-        let g = PGID_TABLE.lock();
-        if let Some(m) = g.as_ref() {
-            for (&task, &pg) in m.iter() {
-                if pg == pgrp {
-                    targets.push(task);
-                }
-            }
-        }
-    }
+    // As many as a program makes.
+    let mut targets: alloc::vec::Vec<u64> = narf_lib::sync::snapshot_pre_reserved(
+        || PGID_TABLE.lock(),
+        |table| {
+            let groups = table.iter().flat_map(|rows| rows.values());
+            groups.filter(|of| **of == pgrp).count()
+        },
+        |table, targets| {
+            let rows = table.iter().flatten();
+            targets.extend(rows.filter(|(_, of)| **of == pgrp).map(|(task, _)| *task));
+        },
+    );
     // The leader (pid == pgrp) defaults to pgid == pid when unmapped;
     // include it unless it was explicitly moved to another group.
     if !targets.contains(&pgrp) && read_pgid(pgrp) == pgrp {

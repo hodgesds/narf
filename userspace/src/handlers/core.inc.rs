@@ -597,7 +597,8 @@ pub(crate) fn wake_io_owner(owner: u64) {
 fn wake_all_io_waiters() {
     // Snapshot + clear EVERY shard under its own lock, then wake outside the
     // locks (wake() may re-enter scheduling / drop an Arc).
-    let mut wakers: alloc::vec::Vec<(u64, core::task::Waker)> = alloc::vec::Vec::new();
+    let mut wakers: narf_lib::tcb_map::TcbChunks<(u64, core::task::Waker)> =
+        narf_lib::tcb_map::TcbChunks::new();
     for shard in IO_WAKERS.iter() {
         let mut g = shard.lock();
         if let Some(s) = g.as_mut() {
@@ -17867,7 +17868,8 @@ struct PendingExit {
     ptraced: bool,
 }
 
-type PendingExitMap = BTreeMap<u64, alloc::vec::Vec<PendingExit>>;
+/// A program may leave as many children unwaited for as it can make.
+type PendingExitMap = BTreeMap<u64, narf_lib::tcb_map::TcbChunks<PendingExit>>;
 const PENDING_EXIT_SHARDS: usize = 64;
 
 #[repr(align(64))]
@@ -19802,14 +19804,12 @@ pub fn __test_stage_pending_exit_with_signal(
         *g = Some(BTreeMap::new());
     }
     if let Some(m) = g.as_mut() {
-        m.entry(parent)
-            .or_insert_with(alloc::vec::Vec::new)
-            .push(PendingExit {
-                child_pid: child,
-                status,
-                exit_signal,
-                ptraced: false,
-            });
+        m.entry(parent).or_default().push(PendingExit {
+            child_pid: child,
+            status,
+            exit_signal,
+            ptraced: false,
+        });
     }
 }
 
@@ -20560,7 +20560,7 @@ fn move_children(
     // Already-exited, never-reaped children move to the selected reaper. A
     // same-thread-group transfer preserves the clone exit signal; an external
     // reparent resets it to SIGCHLD, exactly like Linux reparent_leader.
-    let stale: alloc::vec::Vec<PendingExit> = {
+    let stale: narf_lib::tcb_map::TcbChunks<PendingExit> = {
         let mut g = PENDING_EXITS[pending_exit_shard(parent_tid)].map.lock();
         g.as_mut()
             .and_then(|m| m.remove(&parent_tid))
@@ -25908,13 +25908,16 @@ struct ShmAttachment {
     /// The byte of the segment that is mapped at `base` (`vm_pgoff`): not 0 for
     /// an attachment that `mremap` made of the middle of another.
     offset: u64,
-    fragments: alloc::vec::Vec<(u64, u64)>,
+    fragments: ShmFragments,
     /// A destination record prepared before a shared `MREMAP_DONTUNMAP`
     /// transaction mutates page tables. The per-address-space SysV mapping
     /// transaction keeps this record private until commit; fixed-target punch
     /// accounting must preserve it while retiring the previous destination.
     pending_mremap: Option<u64>,
 }
+
+/// `(base, length)`. Holes make as many as a process may have mappings.
+type ShmFragments = narf_lib::tcb_map::TcbChunks<(u64, u64)>;
 
 type ShmAttachmentKey = (u64, u64); // (address-space incarnation, detach base)
 
@@ -26644,7 +26647,7 @@ fn shm_prepare_punch_capacity(
                 .fold(0usize, usize::saturating_add);
             attachment
                 .fragments
-                .try_reserve_exact(splits)
+                .try_reserve(splits)
                 .map_err(|_| ShmMremapPrepareError::AllocationFailed)?;
         }
     }
@@ -26850,9 +26853,9 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
             next.checked_add(1)
         })
         .map_err(|_| ShmMremapPrepareError::TokenExhausted)?;
-    let mut fragments = alloc::vec::Vec::new();
+    let mut fragments = ShmFragments::new();
     fragments
-        .try_reserve_exact(1)
+        .try_reserve(1)
         .map_err(|_| ShmMremapPrepareError::AllocationFailed)?;
     fragments.push((new_base, new_len));
 
@@ -27058,8 +27061,8 @@ impl Drop for PreparedShmMremapAlias {
 }
 
 /// Take `[lo, hi)` out of an attachment's `(base, length)` fragments.
-fn shm_punch_fragments(fragments: &mut alloc::vec::Vec<(u64, u64)>, lo: u64, hi: u64) {
-    let mut kept = alloc::vec::Vec::new();
+fn shm_punch_fragments(fragments: &mut ShmFragments, lo: u64, hi: u64) {
+    let mut kept = ShmFragments::new();
     for &(base, len) in fragments.iter() {
         let end = base.saturating_add(len);
         if end <= lo || base >= hi {
@@ -27181,7 +27184,7 @@ mod shm_mremap_registry_tests {
             shmid: object.1,
             base,
             offset: 0,
-            fragments,
+            fragments: fragments.into_iter().collect(),
             pending_mremap: None,
         };
         if SHM_ATTACHMENTS
@@ -27245,7 +27248,7 @@ mod shm_mremap_registry_tests {
                 .is_some_and(|entries| {
                     entries.len() == 1
                         && entries[0].base == TARGET
-                        && entries[0].fragments == alloc::vec![(TARGET, 0x2000)]
+                        && entries[0].fragments.iter().eq(&[(TARGET, 0x2000)])
                         && entries[0].pending_mremap.is_none()
                 });
             let accounted = SHM_SEGMENTS
@@ -27359,7 +27362,7 @@ mod shm_mremap_registry_tests {
             let map = attachments.as_ref().ok_or("attachment table disappeared")?;
             if map.contains_key(&(AS_KEY, TARGET))
                 || map.get(&(AS_KEY, SOURCE)).is_none_or(|entries| {
-                    entries.len() != 1 || entries[0].fragments != alloc::vec![(SOURCE, 0x1000)]
+                    entries.len() != 1 || !entries[0].fragments.iter().eq(&[(SOURCE, 0x1000)])
                 })
             {
                 return Err("failed fixed move did not mirror target+source shrink");
