@@ -422,8 +422,12 @@ pub fn pool_op(owner: u64, h: u64, op: u32, arg: u64) -> i64 {
 
 /// What a device slab slot holds.
 pub(crate) enum Held {
-    /// An owned frame the module holds (`buff->skb`).
-    Frame(narf_net::Frame),
+    /// An owned frame the module holds (`buff->skb`). Boxed in the
+    /// TCB arena like the slab storage itself: `Frame` is 224+ bytes
+    /// against the other variants' 16, and arena storage keeps the
+    /// parked frame reachable from every domain scope that can take
+    /// it back out.
+    Frame(narf_lib::tcb_arena::TcbBox<narf_net::Frame>),
     /// A sender's timestamp request the module holds.
     Tstamp(Arc<narf_net::raw_sock::TxTstamp>),
     /// A sender's byte charge riding a frame the module built
@@ -579,7 +583,7 @@ pub fn retire_token(owner: u64, token: u64) {
     }
     for held in dev.slab.drain() {
         if let Held::Frame(frame) = held {
-            core::mem::forget(frame.into_parts().0);
+            core::mem::forget(frame.into_inner().into_parts().0);
         }
     }
 }
@@ -631,10 +635,13 @@ impl ModuleTx {
             return Err((TxRefusal::Dropped, Some(frame)));
         }
         let tstamp = frame.tx_tstamp().cloned();
+        // Box before taking the DEVS lock: the arena allocation must
+        // not run under the spinlock that guards every device slab.
+        let boxed = narf_lib::tcb_arena::TcbBox::new(frame);
         let parked = with_dev_opt(self.owner, self.token, |d| {
             let ts = tstamp.map_or(0, |t| d.slab.insert(Held::Tstamp(t)));
-            let rec = frame_record(&frame, ts);
-            (d.slab.insert(Held::Frame(frame)), ts, rec)
+            let rec = frame_record(&boxed, ts);
+            (d.slab.insert(Held::Frame(boxed)), ts, rec)
         });
         let Some((h, ts, rec)) = parked else {
             // No device state: the frame was moved into the closure and
@@ -661,7 +668,7 @@ impl ModuleTx {
                 let _ = slab_take(self.owner, self.token, ts);
             }
             match slab_take(self.owner, self.token, h) {
-                Some(Held::Frame(f)) => Some(f),
+                Some(Held::Frame(f)) => Some(f.into_inner()),
                 _ => None,
             }
         };
@@ -1056,7 +1063,7 @@ pub fn frame_recycle(owner: u64, dev: u64, h: u64, pool: u64) -> i32 {
     };
     match slab_take_if(owner, dev, h, |v| matches!(v, Held::Frame(_))) {
         Some(Held::Frame(f)) => {
-            p.release(f.into_parts().0);
+            p.release(f.into_inner().into_parts().0);
             0
         }
         _ => EINVAL,
