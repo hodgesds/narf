@@ -23,7 +23,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::sync::atomic::Ordering;
-use narf_lib::mutex::{SharedMutex, SharedMutexGuard};
+use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_net::netlink_dump::{Answer, Dump, Reader, LARGE};
 use narf_net::netlink_netfilter::Sender;
 use narf_net::netlink_route::link_ops::LinkNets;
@@ -203,7 +203,7 @@ impl Sender for CurrentTask<'_> {
         self.killed.get()
     }
 
-    fn lock<'a>(&self, mutex: &'a SharedMutex<()>) -> SharedMutexGuard<'a, ()> {
+    fn lock<'a>(&self, mutex: &'a Mutex<()>) -> MutexGuard<'a, ()> {
         loop {
             if let Some(guard) = crate::handlers::poll_blocking(mutex.lock()) {
                 return guard;
