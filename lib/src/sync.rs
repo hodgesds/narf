@@ -1174,12 +1174,24 @@ pub fn snapshot_pre_reserved<G: core::ops::Deref, U>(
     fill: impl Fn(&G::Target, &mut alloc::vec::Vec<U>),
 ) -> alloc::vec::Vec<U> {
     let mut out = alloc::vec::Vec::new();
+    let guard = lock_with_room(lock, &mut out, most);
+    fill(&guard, &mut out);
+    out
+}
+
+/// The guard that `lock` takes, once `out` has room for `most` more of what it
+/// protects. The room is allocated with the lock free, so what fills `out` with
+/// the guard held allocates nothing.
+pub fn lock_with_room<G: core::ops::Deref, U>(
+    lock: impl Fn() -> G,
+    out: &mut alloc::vec::Vec<U>,
+    most: impl Fn(&G::Target) -> usize,
+) -> G {
     loop {
         let guard = lock();
         let most = most(&guard);
-        if most <= out.capacity() {
-            fill(&guard, &mut out);
-            return out;
+        if most <= out.capacity() - out.len() {
+            return guard;
         }
         drop(guard);
         out.reserve(most);

@@ -1034,3 +1034,43 @@ fn smoke_tcb_dyn_payload_and_fallback_census() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("lib", smoke_tcb_dyn_payload_and_fallback_census);
+
+/// A table that gets longer whenever its lock is free must not make the list of
+/// its rows grow with the lock held.
+fn smoke_lock_with_room_makes_room_unlocked() -> TestResult {
+    use crate::sync::{lock_with_room, snapshot_pre_reserved, IrqSafeSpinLock};
+    use alloc::vec::Vec;
+    use core::cell::Cell;
+
+    let table = IrqSafeSpinLock::new((0..3u32).collect::<Vec<_>>());
+    let taken = Cell::new(0);
+    let lock = || {
+        taken.set(taken.get() + 1);
+        // Others add rows before the first two times.
+        if taken.get() <= 2 {
+            table.lock().extend(0..100);
+        }
+        table.lock()
+    };
+    let mut rows = Vec::from([7u32]);
+    let guard = lock_with_room(lock, &mut rows, |table| table.len());
+    let room = rows.capacity();
+    if room - rows.len() < guard.len() || guard.len() != 203 {
+        return TestResult::Fail("the lock was given out without room for the rows");
+    }
+    rows.extend(guard.iter().copied());
+    if rows.capacity() != room || rows.len() != 204 || rows[0] != 7 {
+        return TestResult::Fail("the list grew with the lock held");
+    }
+    drop(guard);
+    let even = snapshot_pre_reserved(
+        || table.lock(),
+        |table| table.len(),
+        |table, even| even.extend(table.iter().copied().filter(|n| n % 2 == 0)),
+    );
+    if even.len() != 102 {
+        return TestResult::Fail("the snapshot lacks rows");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("lib", smoke_lock_with_room_makes_room_unlocked);

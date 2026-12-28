@@ -111,6 +111,19 @@ pub fn contended_irq_lock(cpu: usize) -> usize;
 /// aarch64, where a system call has IRQs off without a lock; `None` elsewhere.
 pub fn irq_safe_locks_held() -> Option<u32>;
 
+/// The guard that `lock` takes, once `out` has room for `most` more rows. The
+/// room is allocated with the lock free, and again if the table grew meanwhile.
+pub fn lock_with_room<G: Deref, U>(lock: impl Fn() -> G, out: &mut Vec<U>,
+    most: impl Fn(&G::Target) -> usize) -> G;
+/// The list that `fill` makes of what the lock guards, in room made that way.
+pub fn snapshot_pre_reserved<G: Deref, U>(lock: impl Fn() -> G,
+    most: impl Fn(&G::Target) -> usize,
+    fill: impl Fn(&G::Target, &mut Vec<U>)) -> Vec<U>;
+
+/// `context::might_fault`: every copy to or from user memory asks this. With
+/// debug assertions on it panics if this CPU holds a spinlock.
+pub fn might_fault();
+
 pub struct Mutex<T>(…);                    // async; await-safe, uses scheduler waker
 pub struct RwLock<T>(…);                   // async; prefer RCU where applicable
 pub struct SeqLock<T: Copy>(…);            // T: Copy is load-bearing — see §4
@@ -122,6 +135,13 @@ its waiter queue is empty, checked together under the existing internal lock.
 Failure does not enroll or select a waiter. Providers with an optional bounded
 optimistic wait can use it without bypassing queued sleepers; ordinary mutex
 acquisition, FIFO wake selection, and cancellation remain unchanged.
+
+**Under a spinlock.** An allocation has only the pages that are free at that
+moment, in one piece, and none beyond a small reserve in a driver's domain. So
+nothing whose length a program chooses is allocated there: a list is made with
+`snapshot_pre_reserved` or `lock_with_room`, and where that is not possible the
+allocation is a fallible one with the errno or the drop that Linux has. User
+memory is not touched there either: snapshot, unlock, copy.
 
 **Typestate IRQ safety.** `SpinLockGuard<'_, T, I: IrqState>` makes
 mixed-IRQ-context use a compile error. Acquiring a `SpinLock` from a

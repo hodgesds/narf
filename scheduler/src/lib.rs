@@ -265,7 +265,7 @@ use narf_capabilities::{Cap, CapKind, CapType, Spend};
 #[cfg(feature = "native-ring")]
 use narf_capabilities::{CapError, CapSlot, Rights};
 use narf_lib::id::DomainId;
-use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard, SharedRegistryLock};
 use narf_lib::tracepoint::{self, Tp};
 use narf_memory::AddressSpace;
 use narf_time::Instant;
@@ -9232,15 +9232,13 @@ pub fn address_space_of_live(id: TaskId) -> Option<Arc<AddressSpace>> {
 pub fn all_task_ids() -> alloc::vec::Vec<TaskId> {
     let mut out = alloc::vec::Vec::new();
     for q in READY.iter() {
-        let g = q.lock();
+        let g = lock_ready_with_room(q, &mut out);
         if let Some(ref dq) = *g {
-            for slot in dq.iter() {
-                out.push(slot.id);
-            }
+            out.extend(dq.iter().map(|slot| slot.id));
         }
     }
     for q in PARKED.iter() {
-        let g = q.lock();
+        let g = lock_parked_with_room(q, &mut out);
         if let Some(ref parked) = *g {
             out.extend(parked.keys().copied());
         }
@@ -9254,6 +9252,25 @@ pub fn all_task_ids() -> alloc::vec::Vec<TaskId> {
     out
 }
 
+/// The lock over the ready queue `q`, once `out` has room for one row for each
+/// of its tasks. There are as many as programs make.
+fn lock_ready_with_room<'a, T>(
+    q: &'a ReadyQueueCell,
+    out: &mut alloc::vec::Vec<T>,
+) -> IrqSafeSpinLockGuard<'a, Option<ArenaDeque<TaskSlot>>> {
+    let most = |ready: &Option<ArenaDeque<TaskSlot>>| ready.as_ref().map_or(0, |q| q.len());
+    narf_lib::sync::lock_with_room(|| q.lock(), out, most)
+}
+
+/// [`lock_ready_with_room`] of the parked tasks `q`.
+fn lock_parked_with_room<'a, T>(
+    q: &'a ParkedQueueCell,
+    out: &mut alloc::vec::Vec<T>,
+) -> IrqSafeSpinLockGuard<'a, Option<ParkedTasks>> {
+    let most = |parked: &Option<ParkedTasks>| parked.as_ref().map_or(0, ParkedTasks::len);
+    narf_lib::sync::lock_with_room(|| q.lock(), out, most)
+}
+
 /// Every queued or parked task with the type name of the future it runs,
 /// for diagnostics (`/proc/narf/tasks`). Same snapshot semantics as
 /// [`all_task_ids`].
@@ -9264,7 +9281,7 @@ pub fn task_origins() -> alloc::vec::Vec<(
 )> {
     let mut out = alloc::vec::Vec::new();
     for q in READY.iter() {
-        let g = q.lock();
+        let g = lock_ready_with_room(q, &mut out);
         if let Some(ref dq) = *g {
             for slot in dq.iter() {
                 out.push((slot.id, slot.origin, slot.site));
@@ -9272,7 +9289,7 @@ pub fn task_origins() -> alloc::vec::Vec<(
         }
     }
     for q in PARKED.iter() {
-        let g = q.lock();
+        let g = lock_parked_with_room(q, &mut out);
         if let Some(ref parked) = *g {
             for (id, entry) in parked.iter() {
                 out.push((*id, entry.slot.origin, entry.slot.site));
@@ -9308,8 +9325,8 @@ pub struct TaskDiagnostic {
 /// only after every queue lock has been dropped.
 pub fn task_diagnostics() -> alloc::vec::Vec<TaskDiagnostic> {
     let mut pending = alloc::vec::Vec::new();
-    let mut capture = |slot: &TaskSlot| {
-        pending.push((
+    let capture = |slot: &TaskSlot| {
+        (
             TaskDiagnostic {
                 id: slot.id,
                 origin: slot.origin,
@@ -9321,21 +9338,21 @@ pub fn task_diagnostics() -> alloc::vec::Vec<TaskDiagnostic> {
                 dispatches: 0,
             },
             slot.awake.cputime.clone(),
-        ));
+        )
     };
     for q in READY.iter() {
-        let g = q.lock();
+        let g = lock_ready_with_room(q, &mut pending);
         if let Some(ref slots) = *g {
             for slot in slots {
-                capture(slot);
+                pending.push(capture(slot));
             }
         }
     }
     for q in PARKED.iter() {
-        let g = q.lock();
+        let g = lock_parked_with_room(q, &mut pending);
         if let Some(ref slots) = *g {
             for entry in slots.values() {
-                capture(&entry.slot);
+                pending.push(capture(&entry.slot));
             }
         }
     }
@@ -9357,40 +9374,31 @@ pub fn task_diagnostics() -> alloc::vec::Vec<TaskDiagnostic> {
 /// being polled or staged for a remote CPU and therefore temporarily absent
 /// from the runnable queues and parked maps.
 pub fn all_address_spaces() -> alloc::vec::Vec<Arc<AddressSpace>> {
-    let mut out: alloc::vec::Vec<Arc<AddressSpace>> = alloc::vec::Vec::new();
-    let mut push_unique = |candidate: Arc<AddressSpace>| {
-        if !out.iter().any(|existing| Arc::ptr_eq(existing, &candidate)) {
-            out.push(candidate);
-        }
-    };
-    for (_, address_space) in LIVE_USER_ADDRESS_SPACES.lock().iter() {
-        push_unique(address_space.clone());
-    }
+    let mut out: alloc::vec::Vec<Arc<AddressSpace>> = narf_lib::sync::snapshot_pre_reserved(
+        || LIVE_USER_ADDRESS_SPACES.lock(),
+        |live| live.len(),
+        |live, out| out.extend(live.iter().map(|(_, address_space)| address_space.clone())),
+    );
     for q in READY.iter() {
-        let g = q.lock();
+        let g = lock_ready_with_room(q, &mut out);
         if let Some(ref dq) = *g {
-            for slot in dq.iter() {
-                if let Some(addr_space) = queued_address_space(slot) {
-                    push_unique(addr_space);
-                }
-            }
+            out.extend(dq.iter().filter_map(queued_address_space));
         }
     }
     for q in PARKED.iter() {
-        let g = q.lock();
+        let g = lock_parked_with_room(q, &mut out);
         if let Some(ref parked) = *g {
-            for entry in parked.values() {
-                if let Some(addr_space) = queued_address_space(&entry.slot) {
-                    push_unique(addr_space);
-                }
-            }
+            let slots = parked.values().map(|entry| &entry.slot);
+            out.extend(slots.filter_map(queued_address_space));
         }
     }
     for slot in ACTIVE_USER_AS.iter() {
-        if let Some(addr_space) = slot.lock().clone() {
-            push_unique(addr_space);
-        }
+        let active = slot.lock().clone();
+        out.extend(active);
     }
+    // Each once, where it was first. What goes is let go of with no lock held.
+    let mut seen = alloc::collections::BTreeSet::new();
+    out.retain(|address_space| seen.insert(Arc::as_ptr(address_space)));
     out
 }
 
