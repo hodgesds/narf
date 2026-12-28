@@ -810,6 +810,7 @@ fn fake_hub_binding(slot_id: u8, num_ports: u8) -> crate::attach::HubBinding {
                 poweron_time_2ms: 0,
                 device_removable: 0,
                 controller_current: 0,
+                wakeup_delay_ns: 0,
             },
             speed: crate::xhci::PortSpeed::High,
             device_protocol: 1,
@@ -2893,6 +2894,18 @@ fn smoke_usb_class_registry_module_matches() -> TestResult {
         || ModuleUsbMatch::from_flags(flag, 1, 1, 0, 0, 0) != Err(-22)
     {
         return TestResult::Fail("the autosuspend flag changed what a match selects");
+    }
+    let flag = narf_bus::module_usb::DRIVER_DISABLE_HUB_INITIATED_LPM;
+    let awake = ModuleUsbMatch::from_flags(flags | flag, 0, 0, 0x02, 0x0E, 0x00);
+    if by_class.disable_hub_initiated_lpm
+        || awake
+            != Ok(ModuleUsbMatch {
+                disable_hub_initiated_lpm: true,
+                ..by_class
+            })
+        || ModuleUsbMatch::from_flags(flag, 1, 1, 0, 0, 0) != Err(-22)
+    {
+        return TestResult::Fail("the link power flag changed what a match selects");
     }
 
     // SAFETY: `probe` is a valid `ModuleProbeFn` for the program's lifetime.
@@ -8678,6 +8691,7 @@ fn smoke_usb_hub_multi_tt_child_topology() -> TestResult {
             poweron_time_2ms: 50,
             device_removable: 0,
             controller_current: 100,
+            wakeup_delay_ns: 0,
         },
         speed: PortSpeed::High,
         device_protocol: HUB_PROTOCOL_MULTI_TT,

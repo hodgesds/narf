@@ -15,12 +15,14 @@
 //! ([`Quirks`]), and the register writes for it. Ports that hang are in
 //! `stuck_ports`.
 
+use alloc::string::String;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_bus::{BusDevice, BusDeviceCap, DeviceId};
 use narf_capabilities::{Cap, Write};
 use narf_time::Deadline;
 
+use super::lpm::LpmHost;
 use super::op;
 use super::sleep::{Reg, Regs, USBCMD, USBSTS};
 use super::{INTEL_VENDOR, IR_ERDP_HI, IR_ERDP_LO, IR_ERSTBA_HI, IR_ERSTBA_LO, IR_STRIDE};
@@ -97,6 +99,8 @@ pub(super) struct Quirks {
     pub(super) compliance_timer: bool,
     /// `usb_enable_intel_xhci_ports`: an EHCI controller shares the ports.
     pub(super) shared_ports: bool,
+    /// `XHCI_LPM_SUPPORT`: USB 3 links may go into U1 and U2.
+    pub(super) usb3_lpm: Option<LpmHost>,
 }
 
 impl Quirks {
@@ -138,6 +142,7 @@ impl Quirks {
             zero_64bit_registers: matches!(id, (0x1912, 0x0014 | 0x0015)),
             compliance_timer: false,
             shared_ports: false,
+            usb3_lpm: LpmHost::of(vendor, device),
         }
     }
 
@@ -320,6 +325,11 @@ impl Function {
         }
     }
 
+    /// The ACPI object of the function.
+    pub(super) fn acpi_companion(&self) -> Option<String> {
+        narf_power::pci_sysfs_acpi::companion(&self.device)
+    }
+
     /// `xhci_pme_acpi_rtd3_enable`. Linux calls it at the probe. Here the
     /// ACPI tables may not be open to drivers yet then, so it comes before
     /// the first D3.
@@ -327,7 +337,7 @@ impl Function {
         if !quirks.stuck_pme || self.rtd3_enabled.load(Ordering::Acquire) {
             return;
         }
-        let Some(path) = narf_power::pci_sysfs_acpi::companion(&self.device) else {
+        let Some(path) = self.acpi_companion() else {
             return;
         };
         // Firmware without the method needs nothing.

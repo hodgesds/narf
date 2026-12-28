@@ -25,7 +25,9 @@
 //!   port, `SET` / `CLEAR_FEATURE(PORT_POWER)` on a hub).
 //! - `early_stop` (rw): after two failed enumeration attempts the port is
 //!   ignored until `early_stop` is cleared (`hub_port_stop_enumerate`).
-//! - `quirks` (rw), `usb3_lpm_permit` (rw, SuperSpeed hubs only).
+//! - `quirks` (rw).
+//! - `usb3_lpm_permit` (rw, SuperSpeed hubs only): whether the link of the
+//!   child may go into U1 and U2 ([`crate::usb3_lpm`]).
 //! - `peer`: the USB 2 / USB 3 port of the same connector. Without
 //!   location data Linux peers by default (`find_and_link_peer`): root
 //!   port N of a controller's USB 2 root hub with root port N of its USB 3
@@ -34,11 +36,10 @@
 //! - `device`: the child device, which links back with `port`.
 //!
 //! Gaps against Linux (each `// LINUX-GAP` below): `disable` and the power
-//! change it asks for take effect when the supervisor next runs, after the
-//! store returned; `quirks` and `usb3_lpm_permit` are stored but NARF has
-//! one enumeration scheme and enables no USB 3 link power management;
-//! ports have no `power/` group (no port runtime PM), and no hub is
-//! re-powered after an over-current event.
+//! change it asks for, and `usb3_lpm_permit`, take effect when the supervisor
+//! next runs, after the store returned; `quirks` is stored but NARF has
+//! one enumeration scheme; ports have no `power/` group (no port runtime PM),
+//! and no hub is re-powered after an over-current event.
 
 use alloc::format;
 use alloc::string::String;
@@ -113,6 +114,9 @@ struct Port {
     over_current_count: u32,
     u1_permit: bool,
     u2_permit: bool,
+    /// `usb3_lpm_permit` was written, and the supervisor has yet to carry it
+    /// out for the child.
+    lpm_changed: bool,
     /// An external hub's last reported `PORT_POWER` (a root port reads
     /// PORTSC instead).
     powered: bool,
@@ -281,6 +285,7 @@ fn create_port(
             // usb_hub_create_port_device: a SuperSpeed port permits both.
             u1_permit: superspeed,
             u2_permit: superspeed,
+            lpm_changed: false,
             // hub_power_on: every port starts powered.
             powered: true,
             disabled: false,
@@ -350,7 +355,7 @@ fn add_attrs(k: &Arc<Kobject>, hub: HubId, port1: u8, superspeed: bool) {
         disabled_now(hub, port1).map(|d| format!("{}\n", u32::from(d)))
     });
     if superspeed {
-        // LINUX-GAP: stored; NARF enables no U1/U2 link power management.
+        // LINUX-GAP: the supervisor acts after the store returns.
         kobject_add_writable_attr(
             k,
             "usb3_lpm_permit",
@@ -375,8 +380,11 @@ fn add_attrs(k: &Arc<Kobject>, hub: HubId, port1: u8, superspeed: bool) {
                 with_port(hub, port1, |p| {
                     p.u1_permit = u1;
                     p.u2_permit = u2;
+                    p.lpm_changed = true;
                 })
-                .ok_or(FsError::NoDevice)
+                .ok_or(FsError::NoDevice)?;
+                kick(hub.controller());
+                Ok(())
             },
         );
     }
@@ -592,12 +600,35 @@ pub(crate) fn child_removed(dev: &UsbDev) {
 
 // ── Supervisor ──────────────────────────────────────────────────────
 
-/// Whether a `disable` power change is waiting on `controller`.
+/// Whether a `disable` power change or a written `usb3_lpm_permit` is waiting on
+/// `controller`.
 pub(crate) fn has_pending(controller: u8) -> bool {
     PORTS
         .lock()
         .iter()
-        .any(|p| p.hub.controller() == controller && p.power_request.is_some())
+        .any(|p| p.hub.controller() == controller && (p.power_request.is_some() || p.lpm_changed))
+}
+
+/// Whether the port of `dev` permits U1 and U2. A port that is not published yet
+/// permits both, as each does at the start.
+pub(crate) fn lpm_permit(dev: &UsbDev) -> (bool, bool) {
+    let (hub, port1) = port_of(dev);
+    with_port(hub, port1, |p| (p.u1_permit, p.u2_permit)).unwrap_or((true, true))
+}
+
+/// The devices of `controller` on the ports whose `usb3_lpm_permit` was written
+/// since the last call.
+pub(crate) fn take_lpm_changes(controller: u8) -> Vec<Arc<UsbDev>> {
+    let mut written = Vec::new();
+    for p in PORTS.lock().iter_mut() {
+        if p.hub.controller() == controller && core::mem::take(&mut p.lpm_changed) {
+            written.push((p.hub, p.port1));
+        }
+    }
+    written
+        .into_iter()
+        .filter_map(|(hub, port1)| child_device(hub, port1))
+        .collect()
 }
 
 /// Whether root-hub port `port1` of bus `busnum` is `disable`d.

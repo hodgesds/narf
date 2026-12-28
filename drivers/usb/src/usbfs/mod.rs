@@ -1857,6 +1857,9 @@ impl Shared {
             Ok(_) => {
                 dev.set_config_value(if exists { configuration as u8 } else { 0 });
                 crate::usb_sysfs::publish_interfaces(dev);
+                if let Some(xhci) = crate::xhci::controller_by_id(dev.controller) {
+                    crate::usb3_lpm::configured(&xhci, dev).await;
+                }
                 // LINUX-GAP: kernel drivers are not probed against the new
                 // configuration's interfaces.
                 Ok(0)

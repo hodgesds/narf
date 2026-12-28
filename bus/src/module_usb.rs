@@ -45,7 +45,12 @@ pub const DRIVER_RESET_RESUME: u16 = 1 << 4;
 /// ([`autopm_get`]), no request of it is pending and its disks are idle.
 /// Without the flag the device stays awake while the driver has it.
 pub const DRIVER_SUPPORTS_AUTOSUSPEND: u16 = 1 << 5;
-const DRIVER_FLAGS: u16 = DRIVER_RESET_RESUME | DRIVER_SUPPORTS_AUTOSUSPEND;
+/// Not a match: the driver has `disable_hub_initiated_lpm` (Linux
+/// `struct usb_driver`). Only its device itself may move the link into U1 or
+/// U2, and not the port that it is on.
+pub const DRIVER_DISABLE_HUB_INITIATED_LPM: u16 = 1 << 6;
+const DRIVER_FLAGS: u16 =
+    DRIVER_RESET_RESUME | DRIVER_SUPPORTS_AUTOSUSPEND | DRIVER_DISABLE_HUB_INITIATED_LPM;
 
 /// One validated module match entry. Fields a flag does not select are
 /// "match any"; without [`MATCH_VENDOR_PRODUCT`] the VID/PID are 0, the USB
@@ -61,6 +66,8 @@ pub struct ModuleUsbMatch {
     pub reset_resume: bool,
     /// [`DRIVER_SUPPORTS_AUTOSUSPEND`] was set.
     pub supports_autosuspend: bool,
+    /// [`DRIVER_DISABLE_HUB_INITIATED_LPM`] was set.
+    pub disable_hub_initiated_lpm: bool,
 }
 
 impl ModuleUsbMatch {
@@ -90,6 +97,7 @@ impl ModuleUsbMatch {
             protocol: (flags & MATCH_INT_PROTOCOL != 0).then_some(protocol),
             reset_resume: flags & DRIVER_RESET_RESUME != 0,
             supports_autosuspend: flags & DRIVER_SUPPORTS_AUTOSUSPEND != 0,
+            disable_hub_initiated_lpm: flags & DRIVER_DISABLE_HUB_INITIATED_LPM != 0,
         })
     }
 }

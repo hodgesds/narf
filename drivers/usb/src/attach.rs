@@ -1402,6 +1402,16 @@ impl Addressed {
 /// when a hub cannot be bound (enumeration); in place (authorization) the
 /// device stays addressed.
 async fn bind_addressed(xhci_dev: &Xhci, a: Addressed, release: bool) -> AttachOutcome {
+    let slot_id = a.slot_id;
+    let outcome = bind_driver(xhci_dev, a, release).await;
+    if let Some(dev) = crate::usbdev::find(xhci_dev.id(), slot_id) {
+        crate::usb3_lpm::configured(xhci_dev, &dev).await;
+    }
+    outcome
+}
+
+/// [`bind_addressed`] without the link power management that follows.
+async fn bind_driver(xhci_dev: &Xhci, a: Addressed, release: bool) -> AttachOutcome {
     if a.class == DEV_CLASS_HUB {
         return match bind_hub(xhci_dev, &a).await {
             Ok(outcome) => outcome,
@@ -1685,6 +1695,7 @@ pub(crate) async fn unconfigure_in_place(
     let dcis = xhci_dev.configured_dcis(dev.slot, dev.generation);
     drop_endpoints(xhci_dev, dev, &dcis).await?;
     crate::usb2_lpm::disable(xhci_dev, dev).await;
+    crate::usb3_lpm::stop(xhci_dev, dev).await;
     // The device is unconfigured whatever it answers (usb_set_configuration
     // "All the old state is gone").
     let _ = xhci_dev
@@ -1771,6 +1782,8 @@ pub(crate) async fn unbind_interface_forced(
             let dcis = interface_dcis(xhci_dev, dev, &released);
             if drop_endpoints(xhci_dev, dev, &dcis).await.is_ok() && dev.claims().is_empty() {
                 rebind_in_place(xhci_dev, dev).await;
+            } else {
+                crate::usb3_lpm::refresh(xhci_dev, dev).await;
             }
         }
     }

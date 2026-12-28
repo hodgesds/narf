@@ -415,6 +415,10 @@ pub struct HubDescriptor {
     /// removable (USB 2.0 §11.23.2.1, USB 3.2 §10.15.2.1). Bit 0 is
     /// reserved.
     pub device_removable: u32,
+    /// What a SuperSpeed hub adds to the time that a wakeup from U1 or U2 takes
+    /// to the device and back (`usb_set_lpm_mel`), in nanoseconds:
+    /// bHubHdrDecLat, and twice wHubDelay.
+    pub wakeup_delay_ns: u32,
 }
 
 impl HubDescriptor {
@@ -443,12 +447,18 @@ impl HubDescriptor {
                 .enumerate()
                 .fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (8 * i)))
         };
+        let wakeup_delay_ns = if descriptor_type == SS_HUB_DESC_TYPE {
+            u32::from(buf[7]) * 100 + u32::from(u16::from_le_bytes([buf[8], buf[9]])) * 2
+        } else {
+            0
+        };
         Some(Self {
             num_ports: buf[2],
             characteristics: u16::from_le_bytes([buf[3], buf[4]]),
             poweron_time_2ms: buf[5],
             controller_current: buf[6],
             device_removable,
+            wakeup_delay_ns,
         })
     }
 

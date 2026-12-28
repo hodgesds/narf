@@ -264,6 +264,7 @@ struct ModuleDriverEntry {
     /// The driver can go on with a device that was reset.
     reset_resume: bool,
     supports_autosuspend: bool,
+    disable_hub_initiated_lpm: bool,
 }
 
 /// Each module registers from its own protection domain, and reads the entries
@@ -386,6 +387,7 @@ fn register_module_driver(
         entry.probe = probe;
         entry.reset_resume = m.reset_resume;
         entry.supports_autosuspend = m.supports_autosuspend;
+        entry.disable_hub_initiated_lpm = m.disable_hub_initiated_lpm;
         return 0;
     }
     if g.len() >= MAX_MODULE_MATCHES {
@@ -398,6 +400,7 @@ fn register_module_driver(
         probe,
         reset_resume: m.reset_resume,
         supports_autosuspend: m.supports_autosuspend,
+        disable_hub_initiated_lpm: m.disable_hub_initiated_lpm,
     });
     0
 }
@@ -418,6 +421,41 @@ pub(crate) fn module_autosuspends(owner: u64) -> bool {
         .lock()
         .iter()
         .any(|e| e.owner == owner && e.supports_autosuspend)
+}
+
+/// Whether module `owner` keeps the ports of its devices from moving a link into
+/// U1 or U2 (`narf_bus::module_usb::DRIVER_DISABLE_HUB_INITIATED_LPM`).
+pub(crate) fn module_disables_hub_lpm(owner: u64) -> bool {
+    MODULE_DRIVERS
+        .lock()
+        .iter()
+        .any(|e| e.owner == owner && e.disable_hub_initiated_lpm)
+}
+
+/// The built-in driver of each device that one of [`REGISTRY`] claimed:
+/// controller, slot, name.
+static CLAIMED: IrqSafeSpinLock<TcbVec<(u8, u8, &'static str)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
+
+/// The built-in drivers with `disable_hub_initiated_lpm` in Linux. `lan95xx`
+/// is both smsc95xx and lan78xx.
+const DISABLE_HUB_LPM: [&str; 9] = [
+    "r8152", "ax88179", "asix", "lan95xx", "cdc-ncm", "cdc-ecm", "rndis", "cdc-mbim", "rtl8xxxu",
+];
+
+/// `disable_hub_initiated_lpm` of the driver from this registry, built in or a
+/// module, that has the device in `slot_id`.
+pub(crate) fn disables_hub_lpm(controller: u8, slot_id: u8) -> bool {
+    let built_in = {
+        let claimed = CLAIMED.lock();
+        let of_slot = |c: &&(u8, u8, &'static str)| (c.0, c.1) == (controller, slot_id);
+        claimed.iter().find(of_slot).map(|c| c.2)
+    };
+    match built_in {
+        Some(name) => DISABLE_HUB_LPM.contains(&name),
+        None => crate::module_datapath::owner(module_usb_token(controller, slot_id))
+            .is_some_and(module_disables_hub_lpm),
+    }
 }
 
 /// Remove every match entry `owner` registered, and retire every device
@@ -505,6 +543,9 @@ pub fn dispatch_unbind(controller: u8, slot_id: u8) -> UnbindReport {
     // A module-driven device loses its datapath context first: its pending
     // requests are dropped and no later completion reaches module text.
     crate::module_datapath::retire_token(module_usb_token(controller, slot_id));
+    CLAIMED
+        .lock()
+        .retain(|c| (c.0, c.1) != (controller, slot_id));
     let hooks: alloc::vec::Vec<UsbUnbindFn> = {
         let g = REGISTRY.lock();
         g.iter().filter_map(|entry| entry.unbind).collect()
@@ -681,6 +722,12 @@ pub fn dispatch_probe(device: Arc<USBDevice>, config: &[u8], hub_port: Option<(u
         // next driver (unusual; typically first match wins).
         match probe(Arc::clone(&device), hub_port) {
             Ok(()) => {
+                {
+                    let at = (device.controller_id(), device.slot_id());
+                    let mut claimed = CLAIMED.lock();
+                    claimed.retain(|c| (c.0, c.1) != at);
+                    claimed.push((at.0, at.1, name));
+                }
                 // Driver claimed the device. Log the match.
                 use core::fmt::Write as _;
                 let _ = writeln!(

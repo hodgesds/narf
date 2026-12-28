@@ -723,6 +723,7 @@ pub(crate) fn publish_device(k: &Arc<Kobject>, dev: &Arc<UsbDev>) {
         );
     }
     crate::usb2_lpm::publish_device(&power, dev);
+    crate::usb3_lpm::publish_device(&power, dev);
     let key = key_of(dev);
     // wakeup_sysfs_add: only a device that can wake has the files.
     if let Some(e) = entry(key).filter(|e| e.remote_wakeup) {

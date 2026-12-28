@@ -34,6 +34,9 @@ use crate::codec;
 
 const NAME: &[u8] = b"ax88179-module";
 const MATCH_VENDOR_PRODUCT: u16 = 1 << 0;
+/// The flag of `narf_register_usb_driver` for a driver whose device alone may
+/// move its link into U1 or U2 (`disable_hub_initiated_lpm`).
+const DRIVER_DISABLE_HUB_INITIATED_LPM: u16 = 1 << 6;
 const MAX_DEVICES: usize = 4;
 const CONFIG_BUF: usize = 1024;
 const CTRL_BUF: usize = 64;
@@ -918,7 +921,7 @@ pub fn register() {
         narf_register_usb_driver(
             NAME.as_ptr(),
             NAME.len(),
-            MATCH_VENDOR_PRODUCT,
+            MATCH_VENDOR_PRODUCT | DRIVER_DISABLE_HUB_INITIATED_LPM,
             codec::AX_VENDOR_ID,
             codec::AX_PRODUCT_ID,
             0,

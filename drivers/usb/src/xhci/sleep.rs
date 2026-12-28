@@ -437,13 +437,14 @@ fn link(portsc: u32) -> Option<PortLinkState> {
     PortLinkState::from_portsc(portsc)
 }
 
-/// `xhci_bus_suspend` for one port: an enabled port in U0 goes to U3. If the
+/// `xhci_bus_suspend` for one port, and `usb_port_suspend` for the device on
+/// it: an enabled port in U0, U1 or U2 goes to U3. If the
 /// root hub may wake the system (`hub_wakes`), the port does so for an
 /// over-current and for a connect, or for a disconnect if it has a device. A
 /// device's own remote wakeup does not need these bits.
 pub(super) fn port_suspend_step(portsc: u32, hub_wakes: bool) -> PortStep {
     let before = neutral(portsc);
-    let moves = portsc & op::PORTSC_PED != 0 && link(portsc) == Some(PortLinkState::U0);
+    let moves = portsc & op::PORTSC_PED != 0 && op::port_is_active(portsc);
     let mut after = before & !WAKE_BITS;
     if hub_wakes {
         after |= op::PORTSC_WOE;

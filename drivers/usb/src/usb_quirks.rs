@@ -59,7 +59,7 @@
 //!     less than that already (`xhci::event_wait::Wait`).
 //!   - `NO_LPM`: the device counts as one without link power management
 //!     (`usb_device_supports_lpm`), so its link never goes into L1
-//!     ([`crate::usb2_lpm`]). No link goes into U1 or U2, with or without it.
+//!     ([`crate::usb2_lpm`]), U1 or U2 ([`crate::usb3_lpm`]).
 
 use alloc::format;
 use alloc::string::String;

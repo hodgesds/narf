@@ -108,6 +108,9 @@ pub struct UsbDev {
     pub bos: Option<crate::bos::Bos>,
     /// Link power management in L1, if the device and its port can do it.
     pub(crate) usb2_lpm: Option<crate::usb2_lpm::Usb2Lpm>,
+    /// Link power management in U1 and U2, if the device and its controller can
+    /// do it.
+    pub(crate) usb3_lpm: Option<crate::usb3_lpm::Usb3Lpm>,
     pub manufacturer: Option<String>,
     pub product: Option<String>,
     pub serial: Option<String>,
@@ -610,6 +613,7 @@ pub fn root_hub_record(hub: &RootHub) -> UsbDev {
         parsed: None,
         bos: None,
         usb2_lpm: None,
+        usb3_lpm: None,
         manufacturer: None,
         product: None,
         serial: None,
@@ -758,7 +762,7 @@ pub async fn register(
         bos = crate::bos::fetch(xhci, slot, q).await;
         if let Some(b) = bos.as_mut() {
             let parent_lpm = match at.parent_slot {
-                None => xhci.root_hub_lpm_capable(),
+                None => xhci.root_hub_exit_latency_us() != (0, 0),
                 Some(p) => find(xhci.id(), p)
                     .and_then(|h| h.bos.as_ref().map(|b| b.lpm_capable))
                     .unwrap_or(false),
@@ -774,6 +778,8 @@ pub async fn register(
         descriptor[4],
         bos.as_ref(),
     );
+    let usb3_lpm = crate::usb3_lpm::of_new_device(xhci, &at, bos.as_ref());
+    crate::usb3_lpm::introduce(xhci, (slot, generation), usb3_lpm.as_ref()).await;
     // hub_port_connect: a DELAY_INIT device gets 2 s before usb_new_device.
     if q & quirks::DELAY_INIT != 0 {
         narf_time::sleep_ms(2000).await;
@@ -826,6 +832,7 @@ pub async fn register(
         configs,
         bos,
         usb2_lpm,
+        usb3_lpm,
         manufacturer,
         product,
         serial,
@@ -901,6 +908,7 @@ pub(crate) async fn register_legacy(
         configs,
         bos,
         usb2_lpm: None,
+        usb3_lpm: None,
         manufacturer,
         product,
         serial,
@@ -1120,6 +1128,7 @@ pub fn __spec_for_test(spec: UsbDevSpec) -> UsbDev {
         configs: spec.configs,
         bos: None,
         usb2_lpm: None,
+        usb3_lpm: None,
         manufacturer: None,
         product: None,
         serial: None,

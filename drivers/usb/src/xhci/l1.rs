@@ -19,7 +19,7 @@ use super::{
     TRB_TYPE_EVAL_CONTEXT_CMD,
 };
 
-const PORTPMSC: u64 = 0x4;
+pub(super) const PORTPMSC: u64 = 0x4;
 const PORTHLPMC: u64 = 0xC;
 
 const PORT_RWE: u32 = 1 << 3;
@@ -68,7 +68,7 @@ pub(super) fn stopped(portpmsc: u32) -> u32 {
 }
 
 impl Xhci {
-    fn port_reg(&self, port: u8, register: u64) -> Option<u64> {
+    pub(super) fn port_reg(&self, port: u8, register: u64) -> Option<u64> {
         (1..=self.caps.max_ports).contains(&port).then(|| {
             self.op_off + OP_PORTSC_BASE + (u64::from(port) - 1) * PORT_REGS_STRIDE + register
         })
@@ -93,7 +93,7 @@ impl Xhci {
     }
 
     /// Write `value` and read it back, which flushes the write.
-    fn write_port_reg(&self, offset: u64, value: u32) -> u32 {
+    pub(super) fn write_port_reg(&self, offset: u64, value: u32) -> u32 {
         // SAFETY: mapped MMIO; `port_reg` checked the port.
         unsafe {
             self.mmio.write32(offset, value);
