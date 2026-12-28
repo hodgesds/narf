@@ -2198,8 +2198,8 @@ allowed-node table on attach and on a write at the task's level or above it.
 Both masks reach the leader and the other threads of a process alike, by their
 Linux ids (`install_process_task_resolver`). A new thread or process is placed
 before its ids are published, so `cgroupfs::post_fork(tid)` gives it the
-masks of its cgroup before it first runs (`cpuset_fork`), and the `cpu` settings
-if `cgroup.subtree_control` was written or the task was moved during the fork.
+masks of its cgroup before it first runs (`cpuset_fork`). The `cpu` settings are
+kept by id, and it has them from its placement on.
 The legacy cgroup-v1 `cpuset.memory_migrate` file is not exposed on the
 cgroup-v2 mount. Effective-memory-mask changes affect subsequent placement;
 they do not implicitly migrate already-resident pages.
@@ -2253,7 +2253,7 @@ children have (`ControllerState::on_enable`), and one that is turned off leaves
 them to the levels above, whose limits hold on (`on_disable`). One change of the
 hierarchy goes on at a time, as under Linux's `cgroup_mutex`: `mkdir`, `rmdir`,
 and the writes to the `cgroup.*`, `cpu.*` and `cpuset.*` files. Forks and exits
-do not wait for it.
+do not wait for it, but for the lock described below, which is taken after it.
 Cgroup-namespace paths are relative to the namespace root and use `..` components
 for visible sibling cgroups. The writable `cgroup.type`
 transition rejects populated groups and domain-controller conflicts.
@@ -2264,9 +2264,25 @@ thread)` implements `CLONE_INTO_CGROUP` for the calling thread; with
 call fails with `EOPNOTSUPP`. It returns the child's `Fork` (below), or
 `EAGAIN` when a controller of `dst` takes no more tasks. `attach_by_path` and `attach_thread_by_path` are
 the kernel's own moves and ask no permission. `thread_exited(tid)`
-removes per-thread membership and controller charges. General migration of an
-existing process's complete thread group and automatic threaded-subtree type
-propagation are not yet provided.
+removes per-thread membership and controller charges, and
+`thread_becomes_leader(tid, pid)` puts a process where the thread is that runs
+its new program (`de_thread`). Automatic threaded-subtree type propagation is not
+yet provided.
+
+A process is moved with all its threads (`cgroup_threadgroup_rwsem`,
+`cgroupfs/threadgroup.rs`). A thread or process enters its first cgroup, leaves
+its last one or takes the leader's place under the shared side of one lock; a
+write to `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control` or
+`cgroup.freeze` takes effect under the side that is held alone. A thread that is
+being made is either moved with its process or starts where the process went, and
+each level of a controller hears once of a task that comes and once of one that
+goes, whatever else happens to the hierarchy. The lock
+does not sleep and is not taken in an interrupt, a page fault or a signal's
+delivery. Permissions are asked before it is taken, and again if the task has
+been moved since. `post_fork` binds a new task to the CPUs, the memory nodes and
+the freezer of its cgroup under the same lock. `install_exiting_hook` tells which
+processes and threads have exited and are not reaped: a write that names one
+succeeds and moves nothing.
 
 Moving a task needs write permission on the `cgroup.procs` of the common
 ancestor of the two cgroups, else `EACCES` (`cgroup_procs_write_permission`).
@@ -2302,8 +2318,8 @@ opened inside a cgroup namespace gets `EPERM` for a write to any of its namespac
 root's files but `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control`,
 `memory.oom.group` and `memory.reclaim`, and `ENOENT` moving a process whose
 source or destination cgroup is outside its namespace. `favordynmods` and
-`memory_recursiveprot` are recorded and shown only (no `cgroup_threadgroup_rwsem`;
-`memory.min`/`memory.low` are not enforced). `/sys/kernel/cgroup/delegate` and
+`memory_recursiveprot` are recorded and shown only (no move waits for a grace
+period; `memory.min`/`memory.low` are not enforced). `/sys/kernel/cgroup/delegate` and
 `features` list the delegatable files and the accepted options.
 
 A new cgroup's directory and interface files belong to who made it
@@ -2431,7 +2447,12 @@ bandwidth coordinates exist. Writing `nodeN` selects manual mode.
 linker-retained GNU build-ID note for the running NARF kernel. Linux perf
 uses this note to identify kernel samples in persisted `perf.data`.
 `/proc/buddyinfo` reports live per-order free-block counts, while
-`/proc/zoneinfo` uses stable per-node managed totals and live NUMA events.
+`/proc/zoneinfo` has the zones `DMA32` and `Normal` of each node with their
+managed totals, free pages and shares of the watermarks, and live NUMA events.
+The page-cache counters (`nr_file_pages`, `nr_dirty`, `nr_writeback`,
+`nr_mapped`) are kept for each node there, in `nodeN/vmstat` and in
+`nodeN/meminfo`. The page cache has one CLOCK ring for each node, and reclaim
+for a node takes the pages that lie on it alone.
 
 ### 3.3.3 Probed-UART ttys (`/dev/ttyS<N>`, N >= 1)
 
