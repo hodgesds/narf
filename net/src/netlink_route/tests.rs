@@ -1097,7 +1097,7 @@ narf_kernel_test::kernel_test_in!("net/netlink_route", getqdisc_dump_ignores_ifi
 fn absent_optional_collections_return_empty_completed_dumps() -> narf_kernel_test::TestResult {
     // Each request carries its full family header. RTM_GETADDRLABEL is only
     // registered for PF_INET6 and RTM_GETMDB only for PF_BRIDGE.
-    // Filters, actions and nexthop objects do not exist yet.
+    // Filters and actions do not exist yet, and nexthop objects are not listed.
     for (msg_type, family, hdrlen) in [
         (RTM_GETTFILTER, 0, 20),
         (RTM_GETACTION, 0, 4),
@@ -2874,8 +2874,9 @@ fn the_gateway_of_a_new_route_is_looked_up() -> narf_kernel_test::TestResult {
         // RTA_MULTIPATH with one `struct rtnexthop`.
         let mut several = body(AF_INET, 0, None, None);
         push_rtattr(&mut several, 9, &[8, 0, 0, 0, 1, 0, 0, 0]);
-        if [add(&several), del(&several)] != [-EOPNOTSUPP; 2] || held() != (vec![true], vec![true])
-        {
+        // `lo` of the namespace, which is down and not the device of the route.
+        let refused = [add(&several), del(&several)];
+        if refused != [-ENETDOWN, -ESRCH] || held() != (vec![true], vec![true]) {
             return Err("a request with several next hops was taken for one with none");
         }
         let gone = [

@@ -3071,6 +3071,7 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Resu
             crate::ipv6::addrs::device_down(net_ns_id, "lo");
             if changed {
                 crate::route::device_down(net_ns_id, "lo");
+                crate::nexthop::device_down(net_ns_id, "lo");
             }
         }
         LoopbackChange::Link(true) if changed => {

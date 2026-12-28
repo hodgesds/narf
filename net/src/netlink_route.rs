@@ -86,6 +86,8 @@ pub const RTM_GETMDB: u16 = 86;
 pub const RTM_NEWNSID: u16 = 88;
 pub const RTM_DELNSID: u16 = 89;
 pub const RTM_GETNSID: u16 = 90;
+pub const RTM_NEWNEXTHOP: u16 = 104;
+pub const RTM_DELNEXTHOP: u16 = 105;
 pub const RTM_GETNEXTHOP: u16 = 106;
 /// `RTM_MAX` (include/uapi/linux/rtnetlink.h): `rtnetlink_rcv_msg` rejects
 /// larger types with -EOPNOTSUPP.
@@ -96,6 +98,7 @@ pub const RTM_MAX: u16 = 123;
 pub const NLM_F_REQUEST: u16 = 0x01;
 pub const NLM_F_MULTI: u16 = 0x02;
 pub const NLM_F_ACK: u16 = 0x04;
+pub const NLM_F_ECHO: u16 = 0x08;
 pub const NLM_F_CAPPED: u16 = 0x100;
 pub const NLM_F_ACK_TLVS: u16 = 0x200;
 pub const NLM_F_REPLACE: u16 = 0x100;
@@ -1536,7 +1539,7 @@ fn build_get_in(
             out.push(reply.unwrap_or_else(|errno| build_error(errno, seq, pid, req)));
         }
         // LINUX-GAP: the other RTM_GET* doits (inet6_rtm_getaddr, neigh_get,
-        // tc_get_qdisc, rtm_get_nexthop, ...) are not implemented; a request
+        // tc_get_qdisc, ...) are not implemented; a request
         // without NLM_F_DUMP is answered with the (non-strict) dump.
         msg_type if dump::is_dump_type(msg_type) => {
             return dump::run(net_ns_id, req, false, ext_ack, nets, net_admin);
@@ -3159,31 +3162,38 @@ impl MutationAuthority<'_> {
     }
 }
 
-/// The most addresses, routes and rules together that a network namespace other
-/// than the initial one has. Linux has no number, only the memory cgroup of the
-/// task that adds one, to which each is charged here too
+/// The most addresses, routes, rules and next hop objects together that a network
+/// namespace other than the initial one has. Linux has no number, only the memory
+/// cgroup of the task that adds one, to which each is charged here too
 /// ([`crate::obj_memory`]). The number is for how long the lists of addresses and
 /// rules, which are looked through with interrupts off, can get.
 const MAX_CONFIGURED: usize = 65_536;
 
 /// Whether namespace `net_ns_id` may have one address, route or rule more
 /// (`ENOBUFS`, what `fib_create_info` and `inet_alloc_ifa` say without memory).
-#[inline(never)]
 fn check_room(net_ns_id: u64) -> Result<(), i32> {
     const ENOBUFS: i32 = 105;
+    match room_in(net_ns_id) {
+        0 => Err(ENOBUFS),
+        _ => Ok(()),
+    }
+}
+
+/// How many more addresses, routes, rules and next hop objects namespace
+/// `net_ns_id` may have.
+#[inline(never)]
+fn room_in(net_ns_id: u64) -> usize {
     if net_ns_id == 0 {
-        return Ok(());
+        return usize::MAX;
     }
     let devs = crate::iface::names_in(net_ns_id);
     let held = crate::route::held_in(net_ns_id)
         + crate::ipv6::route::held_in(net_ns_id)
         + crate::ipv6::addrs::held_in(net_ns_id)
+        + crate::nexthop::held_in(net_ns_id)
         + crate::iface::loopback_addrs_in(net_ns_id)
         + crate::ifaddr::held_by(devs.iter().map(|name| name.as_str()));
-    if held >= MAX_CONFIGURED {
-        return Err(ENOBUFS);
-    }
-    Ok(())
+    MAX_CONFIGURED.saturating_sub(held)
 }
 
 /// Apply one rtnetlink change. On failure `msg` may hold the extended-ACK
@@ -4102,6 +4112,8 @@ fn is_mutation(msg_type: u16) -> bool {
             | RTM_DELRULE
             | RTM_NEWNSID
             | RTM_DELNSID
+            | RTM_NEWNEXTHOP
+            | RTM_DELNEXTHOP
     )
 }
 
@@ -4245,7 +4257,17 @@ pub fn build_replies_and_notifications_in(
             };
             let mut msg = None;
             let mut events = Vec::new();
-            match apply_mutation(request, &authority, &mut msg, &mut events) {
+            let result = if matches!(hdr.msg_type, RTM_NEWNEXTHOP | RTM_DELNEXTHOP) {
+                // The listeners are told by it. LINUX-GAP: NLM_F_ECHO of the others.
+                nexthop::change(request, &hdr, &authority, &mut msg).map(|told| {
+                    if hdr.flags & NLM_F_ECHO != 0 {
+                        replies.push(told);
+                    }
+                })
+            } else {
+                apply_mutation(request, &authority, &mut msg, &mut events)
+            };
+            match result {
                 Ok(()) => {
                     if wants_ack {
                         replies.push(build_ack(hdr.seq, request));
@@ -4285,10 +4307,15 @@ pub fn build_replies_and_notifications_in(
             ));
             continue;
         }
-        if hdr.msg_type == RTM_GETNSID {
+        if matches!(hdr.msg_type, RTM_GETNSID | RTM_GETNEXTHOP) {
             let mut msg = None;
             let strict = options.strict_check;
-            match nsid::getid(request, net_ns_id, strict, options.nets, &mut msg) {
+            let answer = if hdr.msg_type == RTM_GETNSID {
+                nsid::getid(request, net_ns_id, strict, options.nets, &mut msg)
+            } else {
+                nexthop::get(net_ns_id, request, &hdr, &mut msg)
+            };
+            match answer {
                 Ok(reply) => {
                     replies.push(reply);
                     if wants_ack {
@@ -4713,6 +4740,7 @@ mod getroute6;
 pub mod link_ops;
 mod multipath;
 mod next_hop;
+mod nexthop;
 #[path = "netlink_route/nsid.rs"]
 pub mod nsid;
 mod rule;
@@ -4729,5 +4757,7 @@ mod tests;
 mod dump_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod multipath_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod nexthop_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod rule_tests;

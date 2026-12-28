@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md (`net/ipv4/nexthop.c`).
+
+//! Next hop objects, as `ip nexthop` asks for them.
+
+use alloc::vec::Vec;
+
+use narf_kernel_test::{kernel_test_in, TestResult};
+
+use super::multipath_tests::{with_devices, DEVS};
+use super::tests::{find_rtattr, request_in};
+use super::*;
+use crate::iface::{change_namespace_loopback, set_link_metadata, set_link_state, LoopbackChange};
+
+const CREATE: u16 = NLM_F_CREATE | NLM_F_EXCL;
+const REPLACE: u16 = NLM_F_REPLACE;
+const HDR: usize = nexthop::HDR_LEN;
+
+const NHA_ID: u16 = 1;
+const NHA_BLACKHOLE: u16 = 4;
+const NHA_OIF: u16 = 5;
+const NHA_GATEWAY: u16 = 6;
+
+const ROUTER: [u8; 4] = [192, 0, 2, 1];
+const ROUTER6: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+/// The body of a request about the object `id`, 0 for none.
+fn body(family: u8, onlink: bool, id: u32, attrs: &[(u16, &[u8])]) -> Vec<u8> {
+    // RTPROT_STATIC, RTNH_F_ONLINK.
+    let mut body = alloc::vec![family, 0, 4, 0, if onlink { 4 } else { 0 }, 0, 0, 0];
+    if id != 0 {
+        push_rtattr(&mut body, NHA_ID, &id.to_ne_bytes());
+    }
+    for (kind, value) in attrs {
+        push_rtattr(&mut body, *kind, value);
+    }
+    body
+}
+
+/// An object through [`ROUTER`] out of the device `oif`.
+fn via4(id: u32, oif: u32) -> Vec<u8> {
+    let oif = oif.to_ne_bytes();
+    let attrs = [(NHA_OIF, &oif[..]), (NHA_GATEWAY, &ROUTER[..])];
+    body(AF_INET, true, id, &attrs)
+}
+
+/// An object through [`ROUTER6`] out of the device `oif`.
+fn via6(id: u32, oif: u32) -> Vec<u8> {
+    let oif = oif.to_ne_bytes();
+    let attrs = [(NHA_OIF, &oif[..]), (NHA_GATEWAY, &ROUTER6[..])];
+    body(AF_INET6, false, id, &attrs)
+}
+
+fn add(net_ns_id: u64, flags: u16, body: &[u8]) -> i32 {
+    request_in(net_ns_id, RTM_NEWNEXTHOP, flags, body)
+}
+
+fn del(net_ns_id: u64, id: u32) -> i32 {
+    let mut body = body(0, false, id, &[]);
+    // A delete names no protocol.
+    body[2] = 0;
+    request_in(net_ns_id, RTM_DELNEXTHOP, 0, &body)
+}
+
+/// The answers to a request.
+fn answers(net_ns_id: u64, msg_type: u16, flags: u16, body: &[u8]) -> Vec<Vec<u8>> {
+    let request = frame_message(msg_type, NLM_F_REQUEST | flags, 9, 0, body);
+    let options = ReplyOptions {
+        net_admin: true,
+        ..ReplyOptions::default()
+    };
+    build_replies_with_options_in(net_ns_id, &request, None, options).unwrap_or_default()
+}
+
+/// The object `id` as RTM_GETNEXTHOP shows it.
+fn get(net_ns_id: u64, id: u32) -> Option<Vec<u8>> {
+    let mut body = body(0, false, id, &[]);
+    body[2] = 0;
+    let shown = answers(net_ns_id, RTM_GETNEXTHOP, 0, &body).pop()?;
+    (shown[4..6] == RTM_NEWNEXTHOP.to_ne_bytes()).then_some(shown)
+}
+
+fn id_of(message: &[u8]) -> u32 {
+    let raw = find_rtattr(message, HDR, NHA_ID).and_then(|raw| raw.try_into().ok());
+    raw.map_or(0, u32::from_ne_bytes)
+}
+
+/// An object is shown as it was asked for, has the number of the request or a free
+/// one, and says something else only with NLM_F_REPLACE (`insert_nexthop`).
+fn an_object_is_kept_by_its_number() -> TestResult {
+    const NET: u64 = 0x6e73_7290;
+    with_devices(NET, |oifs| {
+        if [
+            add(NET, CREATE, &via4(5, oifs[0])),
+            add(NET, CREATE, &via6(6, oifs[1])),
+        ] != [0, 0]
+        {
+            return Err("an object was refused");
+        }
+        let Some(shown) = get(NET, 5) else {
+            return Err("an object is not shown");
+        };
+        let attr = |kind: u16| find_rtattr(&shown, HDR, kind);
+        // RT_SCOPE_LINK, RTPROT_STATIC, RTNH_F_ONLINK.
+        if shown[NLMSG_HDRLEN..NLMSG_HDRLEN + HDR] != [AF_INET, 253, 4, 0, 4, 0, 0, 0]
+            || attr(NHA_OIF).as_deref() != Some(&oifs[0].to_ne_bytes()[..])
+            || attr(NHA_GATEWAY).as_deref() != Some(&ROUTER[..])
+        {
+            return Err("an object is not shown as it was given");
+        }
+        // The numbers behind the last one that was given, which are free.
+        let free = |net| {
+            let told = answers(net, RTM_NEWNEXTHOP, CREATE | NLM_F_ECHO, &via4(0, oifs[0]));
+            told.first().map(|message| id_of(message))
+        };
+        let given = [free(NET), free(NET), free(NET), free(NET), free(NET)];
+        if given != [1, 2, 3, 4, 7].map(Some) {
+            return Err("an object without a number did not get the next free one");
+        }
+        if add(NET, CREATE, &via4(5, oifs[1])) != -EEXIST
+            || add(NET, REPLACE, &via4(99, oifs[1])) != -ENOENT
+            || add(NET, REPLACE, &via4(0, oifs[1])) != -EINVAL
+            || add(NET, REPLACE, &via4(5, oifs[1])) != 0
+            || add(NET, REPLACE | NLM_F_CREATE, &via4(99, oifs[1])) != 0
+        {
+            return Err("NLM_F_REPLACE does not do as in Linux");
+        }
+        let of_second = get(NET, 5).and_then(|shown| find_rtattr(&shown, HDR, NHA_OIF));
+        if of_second.as_deref() != Some(&oifs[1].to_ne_bytes()[..]) {
+            return Err("a replaced object says what it said before");
+        }
+        if [del(NET, 99), del(NET, 99)] != [0, -ENOENT] || get(NET, 99).is_some() {
+            return Err("a deleted object is still there");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/nexthop", an_object_is_kept_by_its_number);
+
+/// What `rtm_to_nh_config` refuses, and with which errno.
+fn an_object_that_leads_nowhere_is_refused() -> TestResult {
+    const NET: u64 = 0x6e73_7291;
+    with_devices(NET, |oifs| {
+        let oif = oifs[0].to_ne_bytes();
+        let blackhole = |id| body(AF_INET, false, id, &[(NHA_BLACKHOLE, &[])]);
+        let refused = [
+            // No device, one that is not there, a router that no route leads to.
+            (body(AF_INET, false, 1, &[]), -EINVAL),
+            (via4(1, 9999), -EINVAL),
+            (
+                body(
+                    AF_INET,
+                    false,
+                    1,
+                    &[(NHA_OIF, &oif), (NHA_GATEWAY, &ROUTER)],
+                ),
+                -ENETUNREACH,
+            ),
+            // Onlink without a router, half a router, a family without one.
+            (body(AF_INET, true, 1, &[(NHA_OIF, &oif)]), -EINVAL),
+            (
+                body(
+                    AF_INET,
+                    true,
+                    1,
+                    &[(NHA_OIF, &oif), (NHA_GATEWAY, &ROUTER[..2])],
+                ),
+                -EINVAL,
+            ),
+            (body(0, false, 1, &[(NHA_OIF, &oif)]), -EINVAL),
+            // What leads nowhere on purpose has no device; its own, lo, is down.
+            (
+                body(AF_INET, false, 1, &[(NHA_BLACKHOLE, &[]), (NHA_OIF, &oif)]),
+                -EINVAL,
+            ),
+            (blackhole(1), -(narf_lib::errno::ENETDOWN as i32)),
+            // An attribute that no request for one has (NHA_GROUPS).
+            (body(AF_INET, false, 1, &[(9, &[])]), -EINVAL),
+        ];
+        for (request, errno) in &refused {
+            if add(NET, CREATE, request) != *errno {
+                return Err("an object that leads nowhere is not refused as in Linux");
+            }
+        }
+        if change_namespace_loopback(NET, LoopbackChange::Link(true)) != Ok(true) {
+            return Err("lo did not come up");
+        }
+        if add(NET, CREATE, &blackhole(1)) != 0 {
+            return Err("a blackhole was refused");
+        }
+        // One that is not of the namespace's own administrator.
+        let request = frame_message(
+            RTM_NEWNEXTHOP,
+            NLM_F_REQUEST | CREATE,
+            1,
+            0,
+            &via4(2, oifs[0]),
+        );
+        let reply = build_replies_with_options_in(NET, &request, None, ReplyOptions::default());
+        let reply = reply.unwrap_or_default();
+        let errno = reply
+            .first()
+            .and_then(|reply| reply.get(NLMSG_HDRLEN..NLMSG_HDRLEN + 4));
+        if errno != Some(&(-EPERM).to_ne_bytes()[..]) {
+            return Err("somebody without CAP_NET_ADMIN made an object");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/nexthop", an_object_that_leads_nowhere_is_refused);
+
+/// `nh_netdev_event`: an object goes when its device is set down, loses its carrier or
+/// is gone, and the last ones with their namespace.
+fn an_object_goes_with_its_device() -> TestResult {
+    const NET: u64 = 0x6e73_7293;
+    let result = with_devices(NET, |oifs| {
+        let make = || {
+            let made = [
+                add(NET, CREATE, &via4(1, oifs[0])),
+                add(NET, CREATE, &via6(2, oifs[1])),
+            ];
+            made == [0; 2]
+        };
+        let there = || [1, 2].map(|id| get(NET, id).is_some());
+        if !make() || there() != [true; 2] {
+            return Err("objects were refused");
+        }
+        set_link_state(DEVS[0], false);
+        if there() != [false, true] {
+            return Err("an object outlived the state of its device");
+        }
+        if add(NET, CREATE, &via4(1, oifs[0])) != -(narf_lib::errno::ENETDOWN as i32) {
+            return Err("an object out of a device that is down was taken");
+        }
+        set_link_state(DEVS[0], true);
+        if del(NET, 2) != 0 || !make() {
+            return Err("the objects were not made again");
+        }
+        set_link_metadata(DEVS[1], false, None, None);
+        if there() != [true, false] {
+            return Err("an object outlived the carrier of its device");
+        }
+        set_link_metadata(DEVS[1], true, None, None);
+        let dellink = link_ops::rtnl_link_ops_get("dummy").and_then(|ops| ops.dellink);
+        dellink.ok_or("dummy dellink")?(DEVS[0]).map_err(|_| "a device was not deleted")?;
+        if there() != [false; 2] || crate::nexthop::held_in(NET) != 0 {
+            return Err("an object outlived its device");
+        }
+        if add(NET, CREATE, &via4(1, oifs[1])) != 0 {
+            return Err("an object was refused");
+        }
+        Ok(())
+    });
+    if crate::nexthop::held_in(NET) != 0 {
+        return TestResult::Fail("an object outlived its namespace");
+    }
+    result
+}
+kernel_test_in!("net/nexthop", an_object_goes_with_its_device);

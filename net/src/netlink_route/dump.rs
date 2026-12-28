@@ -72,7 +72,7 @@ const NL_VALIDATE_UNSPEC: u32 = 1 << 2;
 const NL_VALIDATE_STRICT_ATTRS: u32 = 1 << 3;
 const NL_VALIDATE_NESTED: u32 = 1 << 4;
 pub const NL_VALIDATE_DEPRECATED_STRICT: u32 = NL_VALIDATE_TRAILING | NL_VALIDATE_MAXTYPE;
-const NL_VALIDATE_STRICT: u32 = NL_VALIDATE_TRAILING
+pub(super) const NL_VALIDATE_STRICT: u32 = NL_VALIDATE_TRAILING
     | NL_VALIDATE_MAXTYPE
     | NL_VALIDATE_UNSPEC
     | NL_VALIDATE_STRICT_ATTRS
@@ -99,6 +99,8 @@ pub enum Pol {
     MinU32(u32),
     /// `NLA_POLICY_MIN(NLA_S32, min)`.
     MinS32(i32),
+    /// `NLA_POLICY_MAX(NLA_U32, max)`.
+    MaxU32(u32),
     /// `NLA_POLICY_MASK(NLA_U32, mask)`.
     MaskU32(u32),
     Flag,
@@ -121,7 +123,8 @@ impl Pol {
         match self {
             Pol::U8 => 1,
             Pol::U16 => 2,
-            Pol::U32 | Pol::S32 | Pol::MinU32(_) | Pol::MinS32(_) | Pol::MaskU32(_) => 4,
+            Pol::U32 | Pol::S32 | Pol::MinU32(_) | Pol::MinS32(_) => 4,
+            Pol::MaxU32(_) | Pol::MaskU32(_) => 4,
             _ => 0,
         }
     }
@@ -279,7 +282,7 @@ fn validate_nla(
                 return fail(ERANGE);
             }
         }
-        Pol::MaskU32(_) => {
+        Pol::MaxU32(_) | Pol::MaskU32(_) => {
             if attrlen < exact {
                 return fail(ERANGE);
             }
@@ -293,6 +296,10 @@ fn validate_nla(
             Err(ERANGE)
         }
         Pol::MinS32(min) if (read_u32(data, 0) as i32) < min => {
+            extack.set_attr("integer out of range", attr_off);
+            Err(ERANGE)
+        }
+        Pol::MaxU32(max) if read_u32(data, 0) > max => {
             extack.set_attr("integer out of range", attr_off);
             Err(ERANGE)
         }
@@ -2368,7 +2375,7 @@ fn dump_mdb(d: &mut Dump<'_>) -> Result<(), i32> {
 
 /// `rtm_dump_nexthop` / `nh_valid_dump_req` (net/ipv4/nexthop.c). The
 /// nexthop dump validates with `nlmsg_parse` (NL_VALIDATE_STRICT) whether or
-/// not the socket asked for strict checking. NARF has no nexthop objects.
+/// not the socket asked for strict checking. LINUX-GAP: it lists no object.
 fn dump_nexthop(d: &mut Dump<'_>) -> Result<(), i32> {
     let tb = nlmsg_parse(
         d.req,

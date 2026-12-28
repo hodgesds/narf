@@ -1577,8 +1577,21 @@ compared with the first. To IPv6 the request adds one sibling for each next hop,
 each of which needs a gateway (`ip6_route_multipath_add`); if one is refused,
 those before it go again. All this needs CAP_NET_ADMIN over the namespace: a
 handle delegated for one interface neither adds, replaces nor deletes such a
-route. LINUX-GAP: next hop objects (RTM_NEWNEXTHOP, RTA_NH_ID) are `EOPNOTSUPP`,
+route. LINUX-GAP: a next hop object for a route (RTA_NH_ID) is `EOPNOTSUPP`,
 as are tunnels (RTA_ENCAP) and gateways of the other family (RTA_VIA).
+
+**Next hop objects** (`nexthop`, `ip nexthop`). RTM_NEWNEXTHOP makes one with a
+number of the namespace, or the next free one if it asks for none: a device with or
+without a gateway, a blackhole, or the other end of a tunnel (NHA_FDB). The device has
+to be up and to have carrier, and the gateway is checked as that of a route.
+NLM_F_REPLACE has an object say something else, and RTM_DELNEXTHOP deletes it. The
+objects of a device go when that is set down, loses its carrier or is unregistered
+(`nh_netdev_event`), without a message, and all go with their namespace.
+RTM_GETNEXTHOP answers for one number. RTNLGRP_NEXTHOP hears of what is made, changed
+and deleted, and so does a sender with NLM_F_ECHO. All but the reading needs
+CAP_NET_ADMIN over the namespace. An object counts towards the 65536 addresses, routes
+and rules that a namespace other than the initial one has at most. LINUX-GAP: groups
+(NHA_GROUP) and tunnels (NHA_ENCAP) are `EOPNOTSUPP`, and a dump lists none.
 
 **Routes that refuse packets.** A route of type blackhole, unreachable or
 prohibit in either family answers a lookup with `EINVAL`, `EHOSTUNREACH` or
@@ -1905,8 +1918,8 @@ bridge-family neighbor dumps report bridge and vxlan forwarding
 tables; multicast-database dumps report a bridge's snooped and
 permanent groups by group address; address-label dumps report the
 namespace's label table, seeded with Linux's defaults. The matching
-add/delete requests work. Filters, actions, and nexthop objects do
-not exist yet, so their dumps are empty, terminated by `NLMSG_DONE`.
+add/delete requests work. Filters and actions do not exist yet, and nexthop
+objects are not listed, so their dumps are empty, terminated by `NLMSG_DONE`.
 A dump's first datagram is sized by the table's largest message
 (`min_dump_alloc`), a namespace's devices are kept together so its
 listing looks at no other namespace's, a WireGuard listing ends when
@@ -3419,10 +3432,11 @@ object goes, whoever removes it, and a refusal is Linux's errno.
 | --- | --- | --- |
 | IPv4 and IPv6 address, with its prefix route | yes | `ENOBUFS` |
 | IPv4 route, IPv6 route, rule | yes | `ENOBUFS`, `ENOMEM`, `ENOMEM` |
+| next hop object | yes (Linux does not) | `ENOMEM` |
 | device made by a program, with its counters | yes | `ENOMEM` |
 | network namespace with its `lo` (`NETWORK_NAMESPACE_MEMORY`, by the caller of `create_network_namespace`) | yes | `ENOMEM` |
 | nftables table, chain, rule, set, element | yes | `ENOMEM` |
-| list of next hops of an IPv4 route (`fib_info`), neighbour, nexthop, conntrack entry, xfrm state and policy, qdisc, class and filter, bridge `fdb`/`mdb`, vxlan `fdb`, WireGuard peer | no, as in Linux | their own limits |
+| list of next hops of an IPv4 route (`fib_info`), neighbour, conntrack entry, xfrm state and policy, qdisc, class and filter, bridge `fdb`/`mdb`, vxlan `fdb`, WireGuard peer | no, as in Linux | their own limits |
 | what the kernel makes itself: address or route from an advertisement, device of a driver | no | |
 
 ### 3.7 In-kernel TCP socket calls and errno (`tcp_stack`)
