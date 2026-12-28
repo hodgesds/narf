@@ -4424,6 +4424,15 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 if started > 0 {
                     narf_scheduler::enable_work_stealing();
                     let _ = writeln!(console::Writer, "  smp: work-stealing enabled");
+                    // As on x86_64. `TLBI` reaches every CPU by itself.
+                    #[cfg(feature = "user-task-smp")]
+                    {
+                        narf_scheduler::enable_user_task_smp();
+                        let _ = writeln!(
+                            console::Writer,
+                            "  smp: user-task SMP enabled (TLBI broadcast)"
+                        );
+                    }
                 }
 
                 // Promote bump arena to slab allocator so allocations/deallocations

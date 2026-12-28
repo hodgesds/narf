@@ -4486,10 +4486,10 @@ impl core::fmt::Debug for UserTaskFuture {
 }
 
 #[cfg(target_arch = "aarch64")]
-// SAFETY: identical reasoning to the x86_64 impl — single-CPU
-// cooperative executor, the future never escapes the executor's
-// Pin<Box<...>>, the UnsafeCell-wrapped JmpBuf is only written by
-// poll between install_current and setjmp.
+// SAFETY: one CPU at a time polls the future, and it goes to another only
+// between polls, under the run queue's locks. The future never escapes the
+// executor's Pin<Box<...>>, and the UnsafeCell-wrapped JmpBuf is only written
+// by poll between install_current and setjmp, on the CPU that then uses it.
 unsafe impl Send for UserTaskFuture {}
 
 #[cfg(target_arch = "aarch64")]

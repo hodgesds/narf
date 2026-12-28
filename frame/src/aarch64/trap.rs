@@ -361,7 +361,8 @@ const FATAL_EXIT_CODE: u32 = 42;
 /// - `EC = 0b010101` (SVC from AArch64): marshal x0..x5 + x8 into a
 ///   `SyscallArgs`, call `kernel_syscall_entry`, store the return
 ///   value + status in `frame.x0` / `frame.x1` so RESTORE_ALL_GPRS
-///   + `eret` delivers them back to user space. Returns normally.
+///   + `eret` delivers them back to user space. Returns normally. The call
+///   runs with IRQs on (`open_syscall_irqs`).
 /// - `EC = 0b100100` (Data Abort from lower EL): if the ISS reports
 ///   a permission fault on a write access from EL0, route into the
 ///   COW recovery path (cow_split_on_write + remap_page). Mirrors
@@ -392,6 +393,8 @@ const EC_INSTRUCTION_ABORT_LOWER_EL: u64 = 0b10_0000;
 
 /// `ESR_ELx_EC_UNKNOWN`: an undefined/unallocated instruction.
 const EC_UNKNOWN: u64 = 0b00_0000;
+/// `ESR_ELx_EC_SYS64`: a trapped `MRS`, `MSR` or system instruction.
+const EC_SYS64: u64 = 0b01_1000;
 /// `ESR_ELx_EC_BTI`: branch-target-identification failure.
 const EC_BTI: u64 = 0b00_1101;
 /// `ESR_ELx_EC_ILL`: illegal execution state.
@@ -510,6 +513,51 @@ pub extern "C" fn rust_aarch64_sync_dispatch(frame: &mut TrapFrame) {
     }
 }
 
+/// Run a system call with IRQs on, as x86_64 does and as Linux `el0_svc` does
+/// (`local_daif_restore(DAIF_PROCCTX)`): it may take long, and other CPUs wait for
+/// this one to answer their interrupts. Returns whether it did.
+///
+/// Only for a task on its own kernel stack. In the older model, where a user task
+/// leaves by a long jump out of the exception, the system call stays masked.
+#[cfg(feature = "user-task-smp")]
+fn open_syscall_irqs(frame: &TrapFrame) -> bool {
+    let open = frame.spsr & 0xF == 0 && narf_scheduler::stackful::user_own_stack_enabled();
+    if open {
+        // SAFETY: the exception state is saved in the frame, on the task's own
+        // kernel stack, and EL0 ran with IRQs on.
+        unsafe { narf_arch::enable_interrupts() };
+    }
+    open
+}
+
+#[cfg(not(feature = "user-task-smp"))]
+fn open_syscall_irqs(_frame: &TrapFrame) -> bool {
+    false
+}
+
+/// `ctr_read_handler`: `MRS Xt, CTR_EL0` from EL0, which traps where the CPUs have
+/// different caches (`narf_arch::aarch64::cpufeature`). The program gets what
+/// holds on all of them. Returns whether `esr` is such a read.
+fn emulate_ctr_read(frame: &mut TrapFrame, esr: u64) -> bool {
+    /// `ESR_ELx_SYS64_ISS_SYS_OP_MASK`: everything but Rt.
+    const SYS_OP_MASK: u64 = 0x3f_ffff & !(0x1f << 5);
+    /// `ESR_ELx_SYS64_ISS_SYS_CTR_READ`: op0 3, op1 3, CRn 0, CRm 0, op2 1, read.
+    const CTR_READ: u64 = (3 << 20) | (1 << 17) | (3 << 14) | 1;
+    /// `DBG_SPSR_SS`.
+    const SPSR_SS: u64 = 1 << 21;
+    if esr & SYS_OP_MASK != CTR_READ {
+        return false;
+    }
+    let value = narf_arch::aarch64::cpufeature::ctr_el0();
+    // Rt 31 is the zero register.
+    set_trap_frame_gpr(frame, ((esr >> 5) & 0x1f) as u8, value);
+    // `arm64_skip_faulting_instruction`: a tracer that steps the program stops
+    // after this instruction, not after the next.
+    frame.elr += 4;
+    frame.spsr &= !SPSR_SS;
+    true
+}
+
 fn dispatch_sync(frame: &mut TrapFrame) {
     // SAFETY: ESR_EL1 read at EL1 is always defined.
     let esr = unsafe { sysreg::read_esr_el1() };
@@ -549,6 +597,7 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // read both without a follow-up instruction.
         let num = frame.x8 as u32;
         let entry_pc = frame.elr;
+        let irqs_on = open_syscall_irqs(frame);
         let mut ctx = Aarch64TrapContext::from_svc(frame);
         narf_userspace::kernel_syscall_entry(num, &mut ctx);
         // Signal-delivery hook: mirrors the x86_64 int-0x80 path.
@@ -583,11 +632,20 @@ fn dispatch_sync(frame: &mut TrapFrame) {
             // has completed; own-stack park uses the same kernel_switch boundary.
             unsafe { narf_scheduler::stackful::maybe_resched_syscall_exit() };
         }
+        if irqs_on {
+            // SAFETY: masking IRQs has no memory effect. The way back to EL0,
+            // or to where a handler redirected the frame, runs masked, and the
+            // `eret` restores the mask of the frame.
+            unsafe { narf_arch::disable_interrupts() };
+        }
         return;
     }
 
     // SPSR_EL1.M[3:0] == 0b0000 (EL0t): the exception was taken from user mode.
     let from_el0 = frame.spsr & 0xF == 0;
+    if from_el0 && ec == EC_SYS64 && emulate_ctr_read(frame, esr) {
+        return;
+    }
     let mut el0_far = 0u64;
     let mut el0_bus = false;
     if el0_abort_is_healable(ec) {
@@ -738,7 +796,7 @@ fn dispatch_sync(frame: &mut TrapFrame) {
             if rec.resume_pc & 0b11 == 0 {
                 // One label per program, no per-fault-site stub.
                 if !rec.zero_reg.is_none() {
-                    zero_trap_frame_gpr(frame, rec.zero_reg.0);
+                    set_trap_frame_gpr(frame, rec.zero_reg.0, 0);
                 }
                 frame.elr = rec.resume_pc;
                 return;
@@ -949,47 +1007,47 @@ fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) ->
     }
 }
 
-/// Zero one saved general-purpose register in a live trap frame.
+/// Set one saved general-purpose register in a live trap frame.
 ///
 /// `reg` is the aarch64 architectural register number, `0..=30` for
 /// `x0..x30` — the encoding the JIT already emitted for the faulting
 /// instruction's destination, so the BPF extable stores it verbatim.
 ///
-/// `x31` is not a register here (it reads as XZR or SP depending on the
+/// `x31` is not a register here (it is XZR or SP depending on the
 /// instruction), so it is silently ignored rather than mapped anywhere.
-fn zero_trap_frame_gpr(frame: &mut TrapFrame, reg: u8) {
+fn set_trap_frame_gpr(frame: &mut TrapFrame, reg: u8, value: u64) {
     match reg {
-        0 => frame.x0 = 0,
-        1 => frame.x1 = 0,
-        2 => frame.x2 = 0,
-        3 => frame.x3 = 0,
-        4 => frame.x4 = 0,
-        5 => frame.x5 = 0,
-        6 => frame.x6 = 0,
-        7 => frame.x7 = 0,
-        8 => frame.x8 = 0,
-        9 => frame.x9 = 0,
-        10 => frame.x10 = 0,
-        11 => frame.x11 = 0,
-        12 => frame.x12 = 0,
-        13 => frame.x13 = 0,
-        14 => frame.x14 = 0,
-        15 => frame.x15 = 0,
-        16 => frame.x16 = 0,
-        17 => frame.x17 = 0,
-        18 => frame.x18 = 0,
-        19 => frame.x19 = 0,
-        20 => frame.x20 = 0,
-        21 => frame.x21 = 0,
-        22 => frame.x22 = 0,
-        23 => frame.x23 = 0,
-        24 => frame.x24 = 0,
-        25 => frame.x25 = 0,
-        26 => frame.x26 = 0,
-        27 => frame.x27 = 0,
-        28 => frame.x28 = 0,
-        29 => frame.x29 = 0,
-        30 => frame.x30 = 0,
+        0 => frame.x0 = value,
+        1 => frame.x1 = value,
+        2 => frame.x2 = value,
+        3 => frame.x3 = value,
+        4 => frame.x4 = value,
+        5 => frame.x5 = value,
+        6 => frame.x6 = value,
+        7 => frame.x7 = value,
+        8 => frame.x8 = value,
+        9 => frame.x9 = value,
+        10 => frame.x10 = value,
+        11 => frame.x11 = value,
+        12 => frame.x12 = value,
+        13 => frame.x13 = value,
+        14 => frame.x14 = value,
+        15 => frame.x15 = value,
+        16 => frame.x16 = value,
+        17 => frame.x17 = value,
+        18 => frame.x18 = value,
+        19 => frame.x19 = value,
+        20 => frame.x20 = value,
+        21 => frame.x21 = value,
+        22 => frame.x22 = value,
+        23 => frame.x23 = value,
+        24 => frame.x24 = value,
+        25 => frame.x25 = value,
+        26 => frame.x26 = value,
+        27 => frame.x27 = value,
+        28 => frame.x28 = value,
+        29 => frame.x29 = value,
+        30 => frame.x30 = value,
         _ => {}
     }
 }
@@ -2377,6 +2435,31 @@ kernel_test_in!(
     "aarch64",
     smoke_aarch64_el0_exceptions_route_to_linux_signals
 );
+
+/// The trapped read of `CTR_EL0` of a machine with unlike CPUs.
+fn smoke_aarch64_ctr_read_is_emulated() -> TestResult {
+    const CTR_INTO_X7: u64 = (EC_SYS64 << 26) | (1 << 25) | 0x32_c001 | (7 << 5);
+    let mut frame = smoke_aarch64_trap_frame(0x1000);
+    frame.spsr = 1 << 21;
+    frame.x7 = 0;
+    if !emulate_ctr_read(&mut frame, CTR_INTO_X7) {
+        return TestResult::Fail("a read of CTR_EL0 was not recognised");
+    }
+    if frame.x7 != narf_arch::aarch64::cpufeature::ctr_el0() || frame.elr != 0x1004 {
+        return TestResult::Fail("the register must hold the common CTR_EL0");
+    }
+    if frame.spsr != 0 {
+        return TestResult::Fail("a step must end behind the emulated instruction");
+    }
+    // DCZID_EL0 (op2 7) and a write are somebody else's.
+    for other in [CTR_INTO_X7 | (7 << 17), CTR_INTO_X7 & !1] {
+        if emulate_ctr_read(&mut frame, other) {
+            return TestResult::Fail("only reads of CTR_EL0 are emulated");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("aarch64", smoke_aarch64_ctr_read_is_emulated);
 
 /// The CPU gives EL0 what Linux gives it: the instructions that `CTR_EL0`,
 /// cache maintenance and the vDSO's clock need, and not the interrupt masks,
