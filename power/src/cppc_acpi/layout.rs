@@ -145,7 +145,7 @@ impl Checked {
             && end <= bits
             && reg.address != 0
             && reg.address.checked_add(size - 1).is_some()
-            && reg.address.is_multiple_of(size);
+            && reg.address % size == 0;
         // The platform sets bits there at any time, so a part cannot be written.
         if fits && at == PERF_LIMITED && is_partial(reg) {
             self.unwritable |= 1 << at;
@@ -263,7 +263,7 @@ fn fits_in_pcc(at: usize, reg: &CpcReg) -> bool {
     // Those that hold a performance have 32 bits at most.
     let wide = matches!(at, PERF_LIMITED | ENABLE | AUTO_SEL_ENABLE);
     let written = matches!(bits, 8 | 16 | 32) || (wide && bits == 64);
-    let whole = (1..=64).contains(&bits) && bits.is_multiple_of(8) && reg.bit_offset == 0;
+    let whole = (1..=64).contains(&bits) && bits % 8 == 0 && reg.bit_offset == 0;
     whole && (written || !is_control(at))
 }
 
