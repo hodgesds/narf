@@ -593,6 +593,7 @@ pub(super) fn suspend_transition(t: Transition, end: bool) -> Option<FanoutRepor
     }
     narf_bus::wakeup::device_wakeup_arm_wake_irqs();
     platform_prepare_noirq();
+    narf_bus::wakeup::device_wakeup_enable_wake_irqs();
     if !phase(&graph, t.suspend[2], NOIRQ, true, LATE, false, &mut report) {
         unwind(&mut report, true);
         return Some(report);

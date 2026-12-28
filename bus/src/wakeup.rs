@@ -9,14 +9,15 @@
 //! `device_init_wakeup`).
 //!
 //! Per device ([`WakeupDevice`]: one of the bus registry, by [`BusAddr`], a
-//! platform device on no bus, by name, an ACPI device object, by name, or a USB
-//! device, by its place on the bus) this
+//! platform device on no bus, by name, an ACPI device object, by name, a USB
+//! device, by its place on the bus, or an I2C client, by name) this
 //! keeps Linux's `dev->power.can_wakeup` and the attached wakeup source
 //! (`dev->power.wakeup`) with its statistics ([`WakeupStats`],
 //! [`pm_wakeup_event`]), and serves the device's `power/wakeup*` sysfs
 //! attributes ([`wakeup_show`], [`wakeup_store`], `dpm_sysfs_wakeup_change`
 //! through [`set_sysfs_hook`]) and its wake IRQ (`dev->power.wakeirq`,
-//! [`dev_pm_set_wake_irq`], armed by [`device_wakeup_arm_wake_irqs`]).
+//! [`dev_pm_set_wake_irq`], or [`dev_pm_set_wake_line`] for the pin of a GPIO
+//! controller, armed by [`device_wakeup_arm_wake_irqs`]).
 //! Each attached source has a `ws->id` (the lowest free one, `wakeup_ida`)
 //! and appears as `/sys/class/wakeup/wakeup<id>` through [`set_class_hook`]
 //! (`wakeup_source_sysfs_add` / `_remove`).
@@ -32,10 +33,12 @@
 //! and so no such capability: whoever creates it makes it a wakeup device
 //! ([`platform_device_init_wakeup`]), and only its `power/wakeup` file can
 //! change that. The same goes for a USB device and the USB core
-//! ([`usb_device_init_wakeup`]).
+//! ([`usb_device_init_wakeup`]) and for an I2C client
+//! ([`i2c_device_init_wakeup`]).
 
 extern crate alloc;
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_capabilities::{Cap, Write};
@@ -115,6 +118,8 @@ pub enum WakeupDevice {
     Acpi(&'static str),
     /// A USB device; see [`usb_device_init_wakeup`].
     Usb(UsbName),
+    /// An I2C client, by its `dev_name`; see [`i2c_device_init_wakeup`].
+    I2c(&'static str),
 }
 
 impl From<&BusDevice> for WakeupDevice {
@@ -302,6 +307,24 @@ pub fn usb_device_remove_wakeup(name: UsbName) {
     update_flags(device, |f| f.can_wakeup = false);
 }
 
+/// The I2C client with the `dev_name` `name` as a wakeup device. It keeps a copy
+/// of the name for good, so a client asks once.
+pub fn i2c_wakeup_device(name: &str) -> WakeupDevice {
+    WakeupDevice::I2c(crate::leak_tcb_str(name))
+}
+
+/// `device_init_wakeup(&client->dev, enable)`, which `i2c_device_probe` does for
+/// a client whose interrupt can wake the system and `i2c_device_remove` undoes.
+pub fn i2c_device_init_wakeup(device: WakeupDevice, enable: bool) {
+    if enable {
+        update_flags(device, |f| f.can_wakeup = true);
+    }
+    unregistered_device_set_wakeup_enable(device, enable);
+    if !enable {
+        update_flags(device, |f| f.can_wakeup = false);
+    }
+}
+
 /// The wakeup-capable ACPI device object named `name`, if one was made so.
 pub fn acpi_wakeup_device(name: &str) -> Option<WakeupDevice> {
     TABLE.lock().iter().find_map(|(d, _)| match d {
@@ -428,7 +451,9 @@ fn ws_name(device: WakeupDevice) -> alloc::string::String {
             a.function
         ),
         WakeupDevice::Bus(other) => alloc::format!("{other:?}"),
-        WakeupDevice::Platform(name) | WakeupDevice::Acpi(name) => name.into(),
+        WakeupDevice::Platform(name) | WakeupDevice::Acpi(name) | WakeupDevice::I2c(name) => {
+            name.into()
+        }
         WakeupDevice::Usb(name) => alloc::format!("{name}"),
     }
 }
@@ -566,7 +591,7 @@ pub fn device_init_wakeup(
 }
 
 /// `device_can_wakeup(dev)`: `dev->power.can_wakeup`.
-pub fn device_can_wakeup(device: &BusDevice) -> bool {
+pub fn device_can_wakeup(device: impl Into<WakeupDevice>) -> bool {
     flags(device.into()).can_wakeup
 }
 
@@ -856,15 +881,78 @@ fn armable_wake_irqs() -> Vec<u8> {
 static ARMED_WAKE_IRQS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<u8>> =
     IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
+/// An interrupt that is no vector of its own, as the pin of a GPIO controller,
+/// and that is the wake IRQ of a device ([`dev_pm_set_wake_line`]).
+pub trait WakeLine: Send + Sync {
+    /// `enable_irq_wake` or `disable_irq_wake`. False if it cannot wake the
+    /// system.
+    fn set_wake(&self, on: bool) -> bool;
+    /// `__enable_irq` by `suspend_device_irqs`: its driver has it off in the
+    /// sleep, and from now on it wakes the system
+    /// (`IRQCHIP_ENABLE_WAKEUP_ON_SUSPEND`). A level that is there already does
+    /// so at once.
+    fn enable(&self);
+}
+
+/// The wake lines of the devices.
+static WAKE_LINES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(WakeupDevice, Arc<dyn WakeLine>)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+
+/// Those that the last [`device_wakeup_arm_wake_irqs`] armed.
+static ARMED_WAKE_LINES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Arc<dyn WakeLine>>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+
+/// `dev_pm_set_wake_irq(dev, irq)` for an interrupt that is a [`WakeLine`].
+pub fn dev_pm_set_wake_line(
+    device: WakeupDevice,
+    line: Arc<dyn WakeLine>,
+) -> Result<(), WakeupError> {
+    let mut lines = WAKE_LINES.lock();
+    if lines.iter().any(|(d, _)| *d == device) {
+        return Err(WakeupError::Exists);
+    }
+    lines.push((device, line));
+    Ok(())
+}
+
+/// `dev_pm_clear_wake_irq(dev)` for a [`WakeLine`]. One that is armed is disarmed
+/// with the others.
+pub fn dev_pm_clear_wake_line(device: WakeupDevice) {
+    WAKE_LINES.lock().retain(|(d, _)| *d != device);
+}
+
 /// `device_wakeup_arm_wake_irqs` (`dpm_suspend_noirq`, before the devices'
 /// noirq callbacks): `enable_irq_wake` for every wake IRQ of a device that
 /// may wake (`dev_pm_arm_wake_irq`).
 pub fn device_wakeup_arm_wake_irqs() {
-    let mut armed = ARMED_WAKE_IRQS.lock();
-    for vector in armable_wake_irqs() {
-        if narf_interrupts::wake::enable_irq_wake(vector).is_ok() {
-            armed.push(vector);
+    {
+        let mut armed = ARMED_WAKE_IRQS.lock();
+        for vector in armable_wake_irqs() {
+            if narf_interrupts::wake::enable_irq_wake(vector).is_ok() {
+                armed.push(vector);
+            }
         }
+    }
+    // One that is armed already, after a suspend with no resume, stays as it is.
+    let is_armed = |line: &Arc<dyn WakeLine>| {
+        let armed = ARMED_WAKE_LINES.lock();
+        armed.iter().any(|a| Arc::ptr_eq(a, line))
+    };
+    let lines: Vec<_> = WAKE_LINES.lock().iter().cloned().collect();
+    for (device, line) in lines {
+        if device_may_wakeup(device) && !is_armed(&line) && line.set_wake(true) {
+            ARMED_WAKE_LINES.lock().push(line);
+        }
+    }
+}
+
+/// The part of `suspend_device_irqs` for the armed [`WakeLine`]s
+/// (`suspend_device_irq`). It comes after the vectors of the devices wake the
+/// system.
+pub fn device_wakeup_enable_wake_irqs() {
+    let armed: Vec<_> = ARMED_WAKE_LINES.lock().iter().cloned().collect();
+    for line in armed {
+        line.enable();
     }
 }
 
@@ -877,6 +965,10 @@ pub fn device_wakeup_disarm_wake_irqs() {
     let armed = core::mem::take(&mut *ARMED_WAKE_IRQS.lock());
     for vector in armed {
         let _ = narf_interrupts::wake::disable_irq_wake(vector);
+    }
+    let lines = core::mem::take(&mut *ARMED_WAKE_LINES.lock());
+    for line in lines {
+        line.set_wake(false);
     }
 }
 

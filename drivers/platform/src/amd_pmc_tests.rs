@@ -36,6 +36,12 @@ struct Fake {
     fch_clears: u32,
     /// Seconds to the RTC's alarm, taken by `rtc_alarm_off`.
     alarm_in: Option<i64>,
+    /// The words that went into the smart trace buffer.
+    marks: Vec<u32>,
+    /// The buffer in DRAM: its address and length.
+    stb: Option<(u64, u64)>,
+    /// The mailbox of the buffer, and its replies by argument.
+    s2d: Option<(amd_smu::MailboxRegs, Vec<(u32, u32)>)>,
 }
 impl Fake {
     fn new(info: CpuInfo, answer: u32) -> Self {
@@ -57,6 +63,9 @@ impl Fake {
             table_words: [0; (METRICS_SIZE / 4) as usize],
             fch_clears: 0,
             alarm_in: None,
+            marks: Vec::new(),
+            stb: None,
+            s2d: None,
         }
     }
     /// (argument, message) pairs, in order.
@@ -90,6 +99,15 @@ impl SmuMailbox for Fake {
             if let Some(&(_, reply)) = self.replies.iter().find(|(m, _)| *m == value) {
                 self.regs[self.info.argument as usize / 4] = reply;
             }
+        }
+        let Some((port, replies)) = &self.s2d else {
+            return;
+        };
+        if offset == port.message {
+            let arg = self.regs[port.argument as usize / 4];
+            let reply = replies.iter().find(|(a, _)| *a == arg);
+            self.regs[port.response as usize / 4] = reply.map_or(0xfe, |_| RESULT_OK);
+            self.regs[port.argument as usize / 4] = reply.map_or(0, |(_, reply)| *reply);
         }
     }
     fn now_ns(&mut self) -> u64 {
@@ -126,6 +144,25 @@ impl Mailbox for Fake {
     fn rtc_alarm_off(&mut self) -> Result<(), i32> {
         self.alarm_in = None;
         Ok(())
+    }
+    fn smn_write(&mut self, address: u32, value: u32) -> bool {
+        self.marks.push(value);
+        address == stb::STB_PMI_0
+    }
+    /// The FIFO counts its words.
+    fn smn_read(&mut self, _address: u32) -> Option<u32> {
+        self.fch_clears += 1;
+        Some(self.fch_clears)
+    }
+    fn map_stb(&mut self, phys: u64, len: u64) -> bool {
+        self.stb = Some((phys, len));
+        true
+    }
+    /// Each byte is the number of its 64 KiB.
+    fn copy_stb(&mut self, offset: u64, out: &mut [u8]) {
+        for (slot, at) in out.iter_mut().zip(offset..) {
+            *slot = (at >> 16) as u8;
+        }
     }
 }
 fn state(cpu: u16) -> State {
@@ -803,3 +840,174 @@ kernel_test_in!(
     "drivers/platform/amd_pmc",
     amd_pmc_spinning_lock_waiter_services_masked_work
 );
+
+/// `mp1_stb.c`: the marks of a suspend cycle, in order, and none after a hint
+/// that failed.
+fn amd_pmc_marks_a_sleep_in_the_trace_buffer() -> TestResult {
+    let (mut mb, mut st) = pmc(cpu_id::YC, 0x004c_4a00);
+    let _ = prepare(&mut mb, &mut st);
+    let _ = check(&mut mb, &mut st);
+    let _ = restore(&mut mb, &mut st);
+    if mb.marks != [0xc600_0001, 0xc600_0003, 0xc600_0002] {
+        return TestResult::Fail("the marks of prepare, check and restore");
+    }
+    let mut mb = Fake::new(st.info, 0xff);
+    if prepare(&mut mb, &mut st).is_ok() || !mb.marks.is_empty() {
+        return TestResult::Fail("a failed hint left a mark");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/amd_pmc",
+    amd_pmc_marks_a_sleep_in_the_trace_buffer
+);
+
+/// `amd_stb_s2d_init`: which SoC spills the buffer to DRAM, on which mailbox and
+/// with which message, and what the firmware may answer.
+fn amd_pmc_finds_the_trace_buffer() -> TestResult {
+    use amd_smu::MailboxRegs;
+    use cpu_id::*;
+    use stb::{Cpu, Source};
+    let port = |message, argument, response| MailboxRegs {
+        message,
+        argument,
+        response,
+    };
+    let s2d = port(0xa20, 0xa88, 0xa80);
+    let gnr = port(0x524, 0xa40, 0x570);
+    let good = [(1, 0x10_0000), (2, 0x5000_0000), (3, 0x4), (5, 0x200_0000)];
+    // The source, and the message and the registers that it was asked by.
+    let find = |root, family, model, regs: MailboxRegs, replies: &[(u32, u32)]| {
+        let mut st = state(root);
+        let mut mb = Fake::new(st.info, RESULT_OK);
+        mb.regs[regs.response as usize / 4] = RESULT_OK;
+        mb.s2d = Some((regs, replies.to_vec()));
+        let source = stb::init(&mut mb, &mut st, Cpu { family, model });
+        let message = mb.writes.iter().find(|(reg, _)| *reg == regs.message);
+        (source, message.map(|(_, id)| *id), mb.stb)
+    };
+    for (root, family, model, regs, message) in [
+        (YC, 0x19, 0x44, s2d, 0x9b),
+        (CB, 0x19, 0x61, s2d, 0xbe),
+        (CB, 0x1a, 0x44, gnr, 0x9b),
+        (PS, 0x19, 0x74, s2d, 0x85),
+        (M20H_ROOT, 0x1a, 0x24, s2d, 0xde),
+        (M60H_ROOT, 0x1a, 0x70, s2d, 0xf1),
+    ] {
+        let found = find(root, family, model, regs, &good);
+        let mapped = Some((0x4_5000_0000, 0x200_0000));
+        if found != (Ok(Source::Dram), Some(message), mapped) {
+            return TestResult::Fail("the mailbox of the spill to DRAM");
+        }
+    }
+    if find(CZN, 0x19, 0x50, s2d, &good) != (Ok(Source::Fifo), None, None) {
+        return TestResult::Fail("an SoC without the spill reads the FIFO");
+    }
+    // No size of the DRAM: the default. A wrong size or address: no buffer.
+    let (_, _, mapped) = find(PS, 0x19, 0x74, s2d, &good[..3]);
+    if mapped != Some((0x4_5000_0000, 0x100_0000)) {
+        return TestResult::Fail("the default size of the DRAM");
+    }
+    let small = [(1, 0x1000)];
+    let nowhere = [(1, 0x10_0000), (2, 0), (3, 0)];
+    for replies in [&small[..], &nowhere[..]] {
+        let (source, _, mapped) = find(PS, 0x19, 0x74, s2d, replies);
+        if source.is_ok() || mapped.is_some() {
+            return TestResult::Fail("a buffer that the firmware does not have");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/amd_pmc", amd_pmc_finds_the_trace_buffer);
+
+/// `stb_read`: the FIFO in order; from DRAM the samples so far, a ring that has
+/// wrapped from its oldest byte on, or, with `dump_custom_stb`, everything before
+/// the reserved part.
+fn amd_pmc_reads_the_trace_buffer() -> TestResult {
+    static LOG_PMC: Pmc<Fake> = Pmc::new();
+    let port = amd_smu::MailboxRegs {
+        message: 0xa20,
+        argument: 0xa88,
+        response: 0xa80,
+    };
+    let bind = |samples: u32| {
+        let (mut mb, mut st) = pmc(cpu_id::PS, 0x004c_4a00);
+        mb.regs[0xa80 / 4] = RESULT_OK;
+        let replies = [
+            (1, 0x10_0000),
+            (2, 0x5000_0000),
+            (3, 0),
+            (4, samples),
+            (5, 0x14_0000),
+        ];
+        mb.s2d = Some((port, replies.to_vec()));
+        let cpu = stb::Cpu {
+            family: 0x19,
+            model: 0x74,
+        };
+        let found = stb::init(&mut mb, &mut st, cpu).is_ok();
+        *amd_smu::lock(&LOG_PMC.lock, WaitMode::Spin) = Some(Bound {
+            mmio: mb,
+            state: st,
+        });
+        found
+    };
+    let dram = |whole| narf_scheduler::block_on_spin(stb::read_dram(&LOG_PMC, whole));
+    let result = (|| {
+        if !bind(0x1_8000) {
+            return Err("the buffer was not found");
+        }
+        let log = dram(false).map_err(|_| "reading some samples failed")?;
+        if log.len() != 0x1_8000 || log[0] != 0 || log[0x1_7fff] != 1 {
+            return Err("the samples so far");
+        }
+        // The last push was 128 KiB into the second round.
+        let _ = bind(0x12_0000);
+        let log = dram(false).map_err(|_| "reading a full ring failed")?;
+        let ends = [log[0], log[0xd_ffff], log[0xe_0000], log[0xf_ffff]];
+        if log.len() != 0x10_0000 || ends != [2, 15, 0, 1] {
+            return Err("a ring that has wrapped");
+        }
+        let log = dram(true).map_err(|_| "reading everything failed")?;
+        if log.len() != 0x4_0000 || log[0x3_ffff] != 3 {
+            return Err("the whole buffer without its reserved part");
+        }
+        let marked = LOG_PMC.with_lock(WaitMode::Spin, |bound| bound.mmio.marks.clone());
+        if marked != Some(alloc::vec![stb::DUMMY_PC; 2]) {
+            return Err("a read leaves its mark");
+        }
+        let fifo = narf_scheduler::block_on_spin(stb::read_fifo(&LOG_PMC))
+            .map_err(|_| "reading the FIFO failed")?;
+        if fifo.len() != 0x4000 || fifo[..8] != [1, 0, 0, 0, 2, 0, 0, 0] {
+            return Err("the words of the FIFO");
+        }
+        Ok(())
+    })();
+    *amd_smu::lock(&LOG_PMC.lock, WaitMode::Spin) = None;
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("drivers/platform/amd_pmc", amd_pmc_reads_the_trace_buffer);
+
+/// `/sys/module/amd_pmc/parameters`: `dump_custom_stb` takes effect at once, and
+/// both parameters are 0644.
+fn amd_pmc_trace_buffer_parameters() -> TestResult {
+    stb::install_params();
+    let Some(params) = narf_filesystem::sysfs::find_module_kobject("amd_pmc")
+        .and_then(|module| module.get_child("parameters"))
+    else {
+        return TestResult::Fail("no parameters");
+    };
+    let modes = ["enable_stb", "dump_custom_stb"].map(|name| params.attr_mode(name));
+    let before = stb::dump_whole();
+    let stored = params.attr_store("dump_custom_stb", b"1") == Some(Ok(()));
+    let on = stb::dump_whole() && params.attr_show("dump_custom_stb").as_deref() == Some("Y\n");
+    let _ = params.attr_store("dump_custom_stb", if before { b"1" } else { b"0" });
+    if modes != [Some(0o644); 2] || !stored || !on || stb::dump_whole() != before {
+        return TestResult::Fail("the parameters of the trace buffer");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/amd_pmc", amd_pmc_trace_buffer_parameters);

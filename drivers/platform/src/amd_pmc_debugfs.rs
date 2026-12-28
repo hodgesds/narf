@@ -16,6 +16,8 @@
 //!   timestamps and the residency between them (48 MHz ticks → µs).
 //! - `amd_pmc_idlemask` (0644, `amd_pmc_idlemask_show`), on a CPU with an
 //!   idle-mask scratch register: `SMU idlemask : 0x<mask>`.
+//! - `stb_read` (0644), with `amd_pmc.enable_stb`: the smart trace buffer
+//!   (`amd_pmc_stb.rs`).
 //!
 //! Every read is a live mailbox, metrics-table or FCH register read;
 //! nothing is cached but the mappings. `smu_fw_info` and `amd_pmc_idlemask`
@@ -32,6 +34,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use narf_filesystem::debugfs::{DebugDir, DebugFile};
 use narf_filesystem::{FsError, FsFuture};
 
+use super::stb::{self, Cpu, Source};
 use super::{cpu_id, metrics, Mailbox, PmcError, State, PMC};
 
 /// `FCH_BASE_PHY_ADDR_LOW` / `_HIGH` and `FCH_SSC_MAPPING_SIZE`.
@@ -102,22 +105,31 @@ pub(super) fn ip_blocks(cpu: u16, x86_model: u8) -> &'static [&'static str] {
     }
 }
 
-/// `boot_cpu_data.x86_model`.
-fn x86_model() -> u8 {
+/// `boot_cpu_data.x86` and `x86_model`.
+pub(super) fn boot_cpu() -> Cpu {
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: CPUID leaf 1 exists on every x86_64 CPU.
         let sig = unsafe { core::arch::x86_64::__cpuid(1) }.eax;
-        let family = (sig >> 8) & 0xf;
+        let mut family = (sig >> 8) & 0xf;
         let mut model = (sig >> 4) & 0xf;
         if family >= 0x6 {
             model |= ((sig >> 16) & 0xf) << 4;
         }
-        model as u8
+        if family == 0xf {
+            family += (sig >> 20) & 0xff;
+        }
+        Cpu {
+            family: family as u8,
+            model: model as u8,
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        0
+        Cpu {
+            family: 0,
+            model: 0,
+        }
     }
 }
 
@@ -218,7 +230,7 @@ pub(super) fn idlemask_text(mask: u32) -> String {
 }
 
 /// The errno a mailbox failure reads as.
-fn fs_error(error: PmcError) -> FsError {
+pub(super) fn fs_error(error: PmcError) -> FsError {
     match error {
         PmcError::Timeout => FsError::TimedOut,
         PmcError::Busy => FsError::Busy,
@@ -233,7 +245,7 @@ fn show_smu_fw_info() -> FsFuture<'static, String> {
         PMC.with_lock_async(|bound| {
             // smu_fw_info_show: any failure to read the table is -EINVAL.
             let t = table(&mut bound.mmio, &mut bound.state).map_err(|_| FsError::InvalidData)?;
-            let ips = ip_blocks(bound.state.cpu, x86_model());
+            let ips = ip_blocks(bound.state.cpu, boot_cpu().model);
             Ok(smu_fw_info_text(
                 &t,
                 ips,
@@ -304,8 +316,9 @@ fn show_idlemask() -> FsFuture<'static, String> {
 }
 
 /// `amd_pmc_dbgfs_register`, once the PMC bound; `idlemask` when its CPU
-/// has an idle-mask scratch register.
-pub(super) fn register(idlemask: bool) {
+/// has an idle-mask scratch register, `stb_read` when `stb` says where that log
+/// is.
+pub(super) fn register(idlemask: bool, stb: Option<Source>) {
     let root = DebugDir::root();
     root.remove("amd_pmc");
     let Ok(dir) = root.create_dir("amd_pmc") else {
@@ -322,4 +335,12 @@ pub(super) fn register(idlemask: bool) {
             DebugFile::show_async(0o644, show_idlemask),
         );
     }
+    let stb_read = match stb {
+        Some(Source::Fifo) => DebugFile::capture(0o644, || Box::pin(stb::read_fifo(&PMC))),
+        Some(Source::Dram) => {
+            DebugFile::capture(0o644, || Box::pin(stb::read_dram(&PMC, stb::dump_whole())))
+        }
+        None => return,
+    };
+    let _ = dir.create_file("stb_read", stb_read);
 }

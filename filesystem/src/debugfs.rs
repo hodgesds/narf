@@ -74,7 +74,9 @@ mod sched_boost;
 mod sched_linux;
 mod tree;
 pub use sched_linux::sched_base_slice_ns;
-pub use tree::{copy_at, DebugDir, DebugFile, ReadAtFn, ShowAsyncFn, ShowFn, StoreFn, WriteAtFn};
+pub use tree::{
+    copy_at, CaptureFn, DebugDir, DebugFile, ReadAtFn, ShowAsyncFn, ShowFn, StoreFn, WriteAtFn,
+};
 
 /// A `sched/` knob's write handler: takes the written bytes and reports
 /// its own errors (`policy` rejects an unknown name with `EINVAL`).

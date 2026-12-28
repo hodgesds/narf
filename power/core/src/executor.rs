@@ -549,7 +549,7 @@ pub fn prepare_idle(hints: IdleHints) -> IdlePlan {
             state.states,
             state.len,
             state.stats,
-            state.latency_limit_us,
+            state.latency_limit_us.min(super::qos::governor_limit_us()),
             state.generation,
             state.mwait_polls,
             state.disabled,
@@ -773,21 +773,29 @@ pub fn reflect_idle(cpu: usize, plan: IdlePlan, elapsed_cycles: u64) {
     });
 }
 
-/// `find_deepest_state` for suspend-to-idle: the state of `states`, a CPU's
-/// table, with the longest exit latency that [`IdleState::enters_s2idle`] and
-/// is not in `disabled`, a bit for each position.
-pub fn deepest_s2idle_state(states: &[IdleState], disabled: u16) -> Option<usize> {
+/// `find_deepest_state`: the position in `states`, a CPU's table, of the state
+/// with the longest exit latency that is not above `latency_limit_us` and not in
+/// `disabled`, a bit for each position. With `s2idle` only a state that
+/// [`IdleState::enters_s2idle`] counts. Linux's state 0 when none is left.
+pub fn deepest_state(
+    states: &[IdleState],
+    disabled: u16,
+    latency_limit_us: u64,
+    s2idle: bool,
+) -> usize {
     let mut latency = 0;
-    let mut deepest = None;
-    for (index, state) in states.iter().enumerate().take(MAX_IDLE_STATES).skip(1) {
+    let mut deepest = FIRST_DRIVER_STATE;
+    let candidates = states.iter().enumerate().take(MAX_IDLE_STATES);
+    for (index, state) in candidates.skip(FIRST_DRIVER_STATE + 1) {
         if disabled & (1 << index) != 0
             || state.exit_latency_us <= latency
-            || !state.enters_s2idle()
+            || u64::from(state.exit_latency_us) > latency_limit_us
+            || (s2idle && !state.enters_s2idle())
         {
             continue;
         }
         latency = state.exit_latency_us;
-        deepest = Some(index);
+        deepest = index;
     }
     deepest
 }
@@ -807,22 +815,52 @@ impl S2idlePlan {
     }
 }
 
-/// `find_deepest_state` for this CPU, whose interrupts are off. `None` when it
-/// has no state for suspend-to-idle.
-pub fn prepare_s2idle() -> Option<S2idlePlan> {
+impl CpuIdle {
+    fn deepest(&self, latency_limit_us: u64, s2idle: bool) -> usize {
+        let states = &self.states[..self.len];
+        deepest_state(states, self.disabled, latency_limit_us, s2idle)
+    }
+}
+
+/// `cpuidle_enter_s2idle`'s choice for this CPU, whose interrupts are off: a
+/// state that may be entered with the clocks stopped and whose exit latency is
+/// not above `latency_limit_us`. `None` when it has none.
+pub fn prepare_s2idle(latency_limit_us: u64) -> Option<S2idlePlan> {
     let cpu = narf_lib::percpu::current_cpu();
     if cpu >= MAX_CPUS {
         return None;
     }
     refresh_states(cpu);
     let current = CPUS[cpu].0.lock();
-    let index = deepest_s2idle_state(&current.states[..current.len], current.disabled)?;
-    Some(S2idlePlan {
+    let index = current.deepest(latency_limit_us, true);
+    (index > FIRST_DRIVER_STATE).then(|| S2idlePlan {
         state: current.states[index],
         index: index as u8,
         generation: current.generation,
         cpu,
     })
+}
+
+/// `cpuidle_find_deepest_state` for this CPU, whose interrupts are off: what it
+/// enters in suspend-to-idle without a state for [`prepare_s2idle`], and with
+/// the clocks running. The plan is for [`enter_idle`]; only an interrupt ends
+/// its wait.
+pub fn prepare_deepest(latency_limit_us: u64) -> IdlePlan {
+    let cpu = narf_lib::percpu::current_cpu();
+    if cpu >= MAX_CPUS {
+        return IdlePlan::default();
+    }
+    refresh_states(cpu);
+    let current = CPUS[cpu].0.lock();
+    let index = current.deepest(latency_limit_us, false);
+    IdlePlan {
+        state: current.states[index],
+        index: index as u8,
+        stop_tick: true,
+        polls: false,
+        generation: current.generation,
+        cpu,
+    }
 }
 
 /// `cpuidle_state::enter_s2idle`: wait in the state of `plan` for an interrupt,
@@ -857,13 +895,24 @@ pub fn account_s2idle(plan: &S2idlePlan, cycles: u64) {
         .wrapping_add(narf_time::cycles_to_ns(cycles) / 1_000);
 }
 
-/// Whether `cpu` has a state for suspend-to-idle. False for a CPU that has not
-/// built its table yet.
-pub fn has_s2idle_state(cpu: usize) -> bool {
-    CPUS.get(cpu).is_some_and(|slot| {
-        let current = slot.0.lock();
-        deepest_s2idle_state(&current.states[..current.len], current.disabled).is_some()
-    })
+/// `cpuidle_enter_state`'s accounting of a wait of `cycles` in the state of
+/// `plan`, which no governor chose. POLL counts itself.
+pub fn account_idle(plan: &IdlePlan, cycles: u64) {
+    if plan.cpu >= MAX_CPUS || matches!(plan.state.entry, IdleEntry::Poll) {
+        return;
+    }
+    let mut current = CPUS[plan.cpu].0.lock();
+    let index = usize::from(plan.index);
+    if current.generation == plan.generation && index < current.len {
+        current.account(index, narf_time::cycles_to_ns(cycles));
+    }
+}
+
+/// Whether `cpu` has a state for suspend-to-idle within `latency_limit_us`.
+/// False for a CPU that has not built its table yet.
+pub fn has_s2idle_state(cpu: usize, latency_limit_us: u64) -> bool {
+    CPUS.get(cpu)
+        .is_some_and(|slot| slot.0.lock().deepest(latency_limit_us, true) > FIRST_DRIVER_STATE)
 }
 
 const IDENTITY_SLOTS: [u8; MAX_IDLE_STATES] = {

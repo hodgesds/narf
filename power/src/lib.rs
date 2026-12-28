@@ -42,6 +42,7 @@ pub mod cpu_frequency;
 pub mod cpu_idle;
 #[cfg(target_arch = "x86_64")]
 mod cpu_idle_tests;
+mod cpu_latency_dev;
 pub mod cpufreq_drivers;
 pub mod cpufreq_module_packaging;
 pub mod cpufreq_pss_fallback;
@@ -592,6 +593,7 @@ pub fn register_initcalls() {
     //            thermal_sysfs.c:thermal_zone_device_register (6.9 line 344)
     narf_init::register(Stage::Late, "power-sysfs-bridge", || {
         sysfs_bridge::populate_power_supply_and_thermal();
+        cpu_latency_dev::install();
         InitResult::Ok
     });
     // Every PCI function's power/ runtime-PM group (dpm_sysfs_add).

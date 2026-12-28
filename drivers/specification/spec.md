@@ -532,8 +532,17 @@ registration, and the register cache across suspend.
   `pci_pm::register_pci_driver_pm`. An Intel LPSS controller also keeps its
   private registers and is in reset meanwhile. A transfer in the sleep fails with
   `I2cError::Suspended` (`-ESHUTDOWN`), once with a line in the log. LINUX-GAP:
-  they have no runtime power management, and the bus of an `AMDI0019` is not
-  shared with the PSP by its semaphore (`i2c-designware-amdpsp.c`).
+  they have no runtime power management.
+- The PSP uses the bus of an `AMDI0019` too (`amdpsp`,
+  `i2c-designware-amdpsp.c`). A transfer gets it from the PSP and keeps it for
+  100 ms. While the PSP uses it, the CPU asks again every 25 ms, for up to 10 s.
+  The late suspend and the early resume get it for their own registers and give
+  it back at once, so the PSP has it in the sleep. If the PSP fails to answer,
+  the CPU takes the bus for its own from then on. A machine has one such
+  controller; another one is not driven. The messages go through
+  `narf_drivers_psp::platform_access`, by mailbox on Renoir and Cezanne (root
+  complex 1022:1630) and by doorbell on later ones. Without a PSP that takes
+  them, the bus is not shared.
 - Each adapter is published as `/sys/devices/<parent>/i2c-<N>` (`name`,
   0200 `new_device` / `delete_device`, `uevent`, `subsystem`), the link
   `/sys/bus/i2c/devices/i2c-<N>`, the class device
@@ -773,6 +782,12 @@ both rearm level delivery after reading their respective transport.
 Reserved register
 slots are rejected as `InvalidPin` even when below the MMIO-derived pin count.
 
+A machine may have a second AMD bank, the RGPIO, with pins 256 to 271 in a window
+of its own. The `_DSD` property `pinctrl-resource-names` tells which memory window
+of the `_CRS` it is ("rgpio"). Its status register (0xf4) has a bit for each pin.
+The bank interrupts, sleeps and wakes the system through the same controller; it is
+left out if the main window does not hold exactly 256 registers.
+
 `GpioController::set_irq_wake(pin, on)` is `enable_irq_wake` for the interrupt of
 a pin. By default it arms the controller's vector. The AMD controller also sets
 the pin's wake bits for S0i3 and S3 (13 and 14), which its probe has cleared on
@@ -781,8 +796,11 @@ register of each pin in use and masks each interrupt without a wake bit
 (`amd_gpio_suspend`; for a hibernation the S4 bit counts). It also turns the
 debounce filter of the pin off, which can keep it from waking the system. The
 early resume writes the registers back. What an ACPI method or `rearm_irq` sets
-in between is kept. So a driver arms its pin in its own suspend, before the late
-one. With `pm_debug_messages` the LPS0 check before each wait names the pins that
+in between is kept. `WakePin` makes a pin the wake IRQ of the device behind it
+(`bus/` §3.16): the PM core arms it after the late suspend and turns it on, so
+that a level which came meanwhile wakes the system at once. An I2C client is a
+wakeup device (`I2cClient::init_wakeup`), with a `power/wakeup` file, while its
+driver has such a pin. With `pm_debug_messages` the LPS0 check before each wait names the pins that
 have an interrupt pending.
 
 ### 3.11 hwmon registration (`narf_drivers_hwmon::registry`)

@@ -143,7 +143,10 @@ publication before restoring IRQs. No lock or policy callback spans sleep.
 
 While the system is suspended to idle no governor chooses: `prepare_s2idle` takes
 the state with the longest exit latency that is neither C1 nor turned off by user
-space (`find_deepest_state`), and `enter_s2idle` waits in it with IRQs masked.
+space nor slower to leave than `/dev/cpu_wakeup_latency` allows
+(`find_deepest_state`), and `enter_s2idle` waits in it with IRQs masked and the
+clocks stopped. Without such a state `prepare_deepest` takes the deepest one of
+all, for `enter_idle`, with the clocks running.
 
 ### 2.3 Public surface
 

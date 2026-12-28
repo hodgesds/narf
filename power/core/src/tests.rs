@@ -405,7 +405,11 @@ fn s2idle_takes_the_deepest_state() -> TestResult {
         state(4, 350, port(0x415)),
         state(5, 900, IdleEntry::Callback(|| {})),
     ];
-    let deepest = executor::deepest_s2idle_state;
+    // As in the kernel's own callers: state 0 of the driver is "none".
+    let deepest = |states: &[IdleState], disabled| {
+        let index = executor::deepest_state(states, disabled, u64::MAX, true);
+        (index > executor::FIRST_DRIVER_STATE).then_some(index)
+    };
     if deepest(&states, 0) != Some(3) {
         return TestResult::Fail("not the deepest state that can wait with interrupts off");
     }
@@ -428,3 +432,57 @@ fn s2idle_takes_the_deepest_state() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("power/idle", s2idle_takes_the_deepest_state);
+
+/// The latency limit for a wakeup keeps suspend-to-idle out of the states that
+/// take longer to leave. A CPU without one for it takes its deepest idle state,
+/// a halt included.
+fn s2idle_respects_the_wakeup_latency() -> TestResult {
+    let state = |id, exit_latency_us, entry| IdleState {
+        id,
+        exit_latency_us,
+        target_residency_us: 2 * exit_latency_us,
+        entry,
+    };
+    let port = |port| IdleEntry::SystemIo { port, acpi_type: 3 };
+    let states = [
+        state(0, 0, IdleEntry::Poll),
+        state(1, 1, IdleEntry::Halt),
+        state(2, 2, IdleEntry::Callback(|| {})),
+        state(3, 18, port(0x414)),
+        state(4, 350, port(0x415)),
+    ];
+    let none = executor::FIRST_DRIVER_STATE;
+    let s2idle = |limit| executor::deepest_state(&states, 0, limit, true);
+    if [s2idle(350), s2idle(349), s2idle(17)] != [4, 3, none] {
+        return TestResult::Fail("the limit did not bound the state for suspend-to-idle");
+    }
+    let any = |limit| executor::deepest_state(&states, 0, limit, false);
+    if [any(349), any(17), any(0)] != [3, 2, none] {
+        return TestResult::Fail("the limit did not bound the deepest idle state");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/idle", s2idle_respects_the_wakeup_latency);
+
+/// The smallest request is the limit, a request without a wish is none, and one
+/// that is gone counts no more.
+fn latency_requests_set_the_limit() -> TestResult {
+    static LIMITS: qos::LatencyConstraints = qos::LatencyConstraints::new(qos::NO_CONSTRAINT_US);
+    let first = LIMITS.add();
+    let second = LIMITS.add();
+    if LIMITS.limit_us() != qos::NO_CONSTRAINT_US {
+        return TestResult::Fail("a new request limits something");
+    }
+    if !first.update(100) || second.update(200) || LIMITS.limit_us() != 100 {
+        return TestResult::Fail("the smallest request is not the limit");
+    }
+    drop(first);
+    if LIMITS.limit_us() != 200 {
+        return TestResult::Fail("a dropped request still counts");
+    }
+    if !second.remove() || LIMITS.limit_us() != qos::NO_CONSTRAINT_US {
+        return TestResult::Fail("the limit stayed without a request");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/idle", latency_requests_set_the_limit);

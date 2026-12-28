@@ -430,6 +430,68 @@ fn smoke_bus_wakeup_platform_device() -> TestResult {
 }
 kernel_test_in!("bus/wakeup", smoke_bus_wakeup_platform_device);
 
+/// The wake line of an I2C client is armed only while the client may wake the
+/// system, turned on after that, and disarmed once, also if the device has gone
+/// meanwhile.
+fn smoke_bus_wakeup_wake_line() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    /// Arms count 1, enables 0x100 and disarms 0x10000.
+    struct Line(AtomicU32);
+    impl wakeup::WakeLine for Line {
+        fn set_wake(&self, on: bool) -> bool {
+            let step = if on { 1 } else { 0x10000 };
+            self.0.fetch_add(step, Ordering::AcqRel);
+            true
+        }
+        fn enable(&self) {
+            self.0.fetch_add(0x100, Ordering::AcqRel);
+        }
+    }
+    let saved_hook = wakeup::__test_swap_class_hook(None);
+    let device = wakeup::i2c_wakeup_device("i2c-narf-test:00");
+    let line = alloc::sync::Arc::new(Line(AtomicU32::new(0)));
+    let calls = || line.0.swap(0, Ordering::AcqRel);
+    let r = (|| {
+        wakeup::dev_pm_set_wake_line(device, line.clone()).map_err(|_| "set wake line")?;
+        if wakeup::dev_pm_set_wake_line(device, line.clone()) != Err(WakeupError::Exists) {
+            return Err("a second wake line is not EEXIST");
+        }
+        wakeup::device_wakeup_arm_wake_irqs();
+        wakeup::device_wakeup_enable_wake_irqs();
+        wakeup::device_wakeup_disarm_wake_irqs();
+        if calls() != 0 {
+            return Err("a client that may not wake the system has its line armed");
+        }
+        wakeup::i2c_device_init_wakeup(device, true);
+        if wakeup::wakeup_show(device) != "enabled\n" {
+            return Err("the client is no wakeup device");
+        }
+        wakeup::device_wakeup_arm_wake_irqs();
+        // A second suspend after one with no resume.
+        wakeup::device_wakeup_arm_wake_irqs();
+        wakeup::device_wakeup_enable_wake_irqs();
+        if calls() != 0x101 {
+            return Err("the line was not armed once and turned on");
+        }
+        wakeup::dev_pm_clear_wake_line(device);
+        wakeup::i2c_device_init_wakeup(device, false);
+        wakeup::device_wakeup_disarm_wake_irqs();
+        wakeup::device_wakeup_disarm_wake_irqs();
+        if calls() != 0x10000 {
+            return Err("the line was not disarmed once");
+        }
+        Ok(())
+    })();
+    wakeup::dev_pm_clear_wake_line(device);
+    wakeup::i2c_device_init_wakeup(device, false);
+    wakeup::__test_swap_class_hook(saved_hook);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("bus/wakeup", smoke_bus_wakeup_wake_line);
+
 /// A USB device is known by its place. It wakes only if it can, and only once
 /// its driver or its file enables it. The next device at its place starts
 /// anew.

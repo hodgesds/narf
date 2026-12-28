@@ -13,6 +13,10 @@ path = "src/lib.rs"
 
 [dependencies]
 narf-lib          = { path = "../../lib" }
+narf-bus          = { path = "../../bus" }
+narf-io           = { path = "../../io" }
+narf-scheduler    = { path = "../../scheduler" }
+narf-time         = { path = "../../time" }
 narf-kernel-test  = { path = "../../verification/kernel-test" }
 
 [lints]

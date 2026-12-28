@@ -23,13 +23,12 @@
 //!   `mt_suspend`, `hid-multitouch.c:2211`: HIGH latency, no
 //!   reports unless the class keeps wakeup and the device may
 //!   wake up), then `SET_POWER(SLEEP)` — opcode 0x08,
-//!   data [`POWER_SLEEP`] (0x01) — per bound device; then, for a
-//!   device whose wakeup source was configured at probe time
-//!   (issue #2823), arm its GPIO wake IRQ
-//!   (`GpioController::set_irq_wake`) so an attention
-//!   interrupt during the suspend window latches a system wakeup.
-//!   A device that may not wake is never armed.
-//! - **Resume:** disarm the wake IRQ first, then wake the device
+//!   data [`POWER_SLEEP`] (0x01) — per bound device. The PM core
+//!   arms the pin of a device that may wake the system, in the
+//!   noirq phase (`narf_bus::wakeup::dev_pm_set_wake_line`), as
+//!   Linux does: a touch before that is not lost, since the pin
+//!   comes on again there with its level still set.
+//! - **Resume:** the PM core has disarmed the pin. Wake the device
 //!   the way Linux `i2c_hid_core_resume` does (issue #2816): a
 //!   device with `I2C_HID_QUIRK_RESET_ON_RESUME` is `RESET` +
 //!   re-initialised through the transport reset entry point
@@ -70,7 +69,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use narf_drivers_gpio::GpioController;
+use narf_bus::wakeup::{device_may_wakeup, WakeupDevice};
 use narf_drivers_i2c::I2cBus;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_power::device_pm::DeviceSuspendError;
@@ -78,45 +77,12 @@ use narf_power::system_pm::{AsyncSystemPm, SystemPmFuture};
 
 use crate::i2c_hid::{HidDescriptor, I2cHidDriver, POWER_ON, POWER_SLEEP};
 
-/// Wakeup-source configuration for one bound device (issue #2823).
-///
-/// Linux `i2c_device_probe` (`drivers/i2c/i2c-core-base.c`,
-/// v7.4-rc5): an ACPI IRQ that is wake-capable sets
-/// `I2C_CLIENT_WAKE`, and then `device_init_wakeup(dev, true)` +
-/// `dev_pm_set_wake_irq(dev, irq)` configure the source.
-/// Wake-capable for a GPIO IRQ means the GpioInt resource
-/// specifies SharedAndWake or ExclusiveAndWake
-/// (`acpi_dev_gpio_irq_wake_get`,
-/// `drivers/gpio/gpiolib-acpi-core.c:1014-1015`) — the GpioInt
-/// Interrupt-and-IO-Flags wake bit, which NARF's `_CRS` parser
-/// already exposes as `ResourceItem::GpioInt::wake`. The probe
-/// decision does not consult `_PRW`: Linux reads wake capability
-/// off the IRQ resource, and `_PRW` drives the ACPI-core GPE path
-/// instead (which NARF's ACPI PM evaluates separately through
-/// `AcpiDevice::can_wakeup`).
-///
-/// The wake IRQ is the pin's (`GpioController::set_irq_wake`): its
-/// controller lets the pin interrupt in the sleep, and arms its own
-/// vector, as `enable_irq_wake(client->irq)` does.
-#[derive(Clone, Debug, Default)]
-pub struct I2cHidWakeup {
-    /// The `_CRS` GpioInt wake bit, with a registered IRQ behind
-    /// it (Linux `I2C_CLIENT_WAKE`). `false` for polled devices.
-    pub may_wakeup: bool,
-    /// The GPIO controller and the pin that the device interrupts
-    /// through; `None` for polled devices (nothing to arm).
-    pub line: Option<WakeLine>,
-}
-
-/// A pin of a GPIO controller.
-pub type WakeLine = (Arc<dyn GpioController>, u16);
-
 /// One bound HID-over-I2C device's resume/suspend snapshot.
 ///
 /// `mt_modes` carries the probe-time MT mode state (issue #2801)
 /// for touchpad/touchscreen devices — `None` for devices with no
-/// MT shape (keyboard-only / sensor / pen). `wakeup` is the
-/// probe-time wakeup-source configuration (issue #2823).
+/// MT shape (keyboard-only / sensor / pen). `wakeup` is the I2C client
+/// as a wakeup device, if its interrupt can wake the system.
 /// Vendor mode a bound device was left in at probe time, to
 /// re-establish on resume (issue #2818): Linux
 /// `rmi_post_resume` (`rmi_driver.c`) re-issues ATTN mode and
@@ -141,7 +107,7 @@ pub struct I2cHidPmDevice {
     descriptor: HidDescriptor,
     mt_modes: Option<MtModesSnapshot>,
     vendor_mode: VendorMode,
-    wakeup: I2cHidWakeup,
+    wakeup: Option<WakeupDevice>,
 }
 
 /// Probe-time MT mode state for one bound device (issue #2801),
@@ -213,30 +179,6 @@ impl I2cHidPmDevice {
 /// Bound devices, in bind order. Populated by the pump at probe
 /// time; read (cloned, lock dropped) by the PM hooks.
 static PM_DEVICES: IrqSafeSpinLock<Vec<I2cHidPmDevice>> = IrqSafeSpinLock::new(Vec::new());
-
-/// Device keys whose wake IRQ is currently armed, with the pin
-/// each arm took: one `set_irq_wake(pin, true)` without a matching
-/// `set_irq_wake(pin, false)` yet. Keyed the same way as
-/// [`I2cHidPmDevice::key`]. The set (not a bare depth check)
-/// pairs each arm with its own disarm, so a suspend that armed
-/// and a resume that never ran — or two devices sharing one GPIO
-/// vector — cannot unbalance the wake depth of a device that
-/// never armed. The pin is stored with the key (not re-read
-/// from the snapshot) so a re-record between arm and disarm
-/// still disarms exactly what was armed.
-static WAKE_ARMED: IrqSafeSpinLock<Vec<((alloc::string::String, u8), WakeLine)>> =
-    IrqSafeSpinLock::new(Vec::new());
-
-/// Wakeup events recorded on input, per device key — this
-/// driver's own wakeup-source record (Linux `struct wakeup_source`'s
-/// `event_count`, `drivers/base/power/wakeup.c`). The bus crate's
-/// `pm_wakeup_event` needs a `BusDevice`, which ACPI I2C devices
-/// do not have, so the count lives here, keyed the same way as the
-/// PM snapshot. Only counts while the device has a configured
-/// source (`may_wakeup`): Linux's `pm_wakeup_event` is a no-op
-/// without one.
-static WAKEUP_EVENTS: IrqSafeSpinLock<Vec<((alloc::string::String, u8), u64)>> =
-    IrqSafeSpinLock::new(Vec::new());
 
 /// Resume generation, bumped once per device resume (issue
 /// #2805). The PM hooks rebuild a throwaway driver from the
@@ -400,13 +342,12 @@ static HOOK_REGISTERED: AtomicBool = AtomicBool::new(false);
 /// descriptor, and (for MT devices) run the probe-time feature
 /// get/set. Re-recording the same (bus, address) replaces the
 /// prior snapshot so a pump restart can't double-quiesce a device.
-/// `wakeup` is the probe-time wakeup-source configuration
-/// (issue #2823): the `_CRS` GpioInt wake bit plus the GPIO pin.
+/// `wakeup` is the client as a wakeup device, if it can wake the system.
 pub fn record_device(
     driver: &I2cHidDriver,
     mt_modes: Option<MtModesSnapshot>,
     vendor_mode: VendorMode,
-    wakeup: I2cHidWakeup,
+    wakeup: Option<WakeupDevice>,
 ) {
     let Some(descriptor) = driver.descriptor() else {
         return;
@@ -442,16 +383,11 @@ pub fn record_device(
 /// suspend), and a re-probe that fails before [`record_device`]
 /// leaves the old power/mode snapshot in place as if current.
 ///
-/// Also drops the device's wakeup-event count and, if its wake
-/// vector is still armed (the pump died inside a suspend window),
-/// disarms it so the vector's wake depth stays balanced. Keyed by
-/// (bus name, slave address), like [`record_device`]; a no-op for
-/// a device that was never recorded.
+/// Keyed by (bus name, slave address), like [`record_device`]; a
+/// no-op for a device that was never recorded.
 pub fn forget_device(bus: &Arc<dyn I2cBus>, addr: u8) {
     let key = (alloc::string::String::from(bus.name()), addr);
     PM_DEVICES.lock().retain(|d| d.key() != key);
-    WAKEUP_EVENTS.lock().retain(|(k, _)| *k != key);
-    disarm_wake_key(&key);
 }
 
 /// Register the "i2c-hid" async system-PM hook. Called once from
@@ -464,16 +400,9 @@ pub fn register_pm() {
 }
 
 /// Test hook: drop every recorded device (and the hook flag, so a
-/// test can re-register from a clean slate). Also disarms every
-/// armed wake vector and drops the recorded wakeup events, so no
-/// wake depth leaks across tests.
+/// test can re-register from a clean slate).
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    let armed = core::mem::take(&mut *WAKE_ARMED.lock());
-    for (_, (controller, pin)) in armed {
-        let _ = controller.set_irq_wake(pin, false);
-    }
-    WAKEUP_EVENTS.lock().clear();
     PM_DEVICES.lock().clear();
     HOOK_REGISTERED.store(false, Ordering::Release);
 }
@@ -501,105 +430,6 @@ pub async fn __resume_one_for_test(device: &I2cHidPmDevice) -> Result<(), Device
 #[doc(hidden)]
 pub fn __devices_for_test() -> Vec<I2cHidPmDevice> {
     PM_DEVICES.lock().clone()
-}
-
-/// Test hook: how many input wakeup events `driver`'s device has
-/// recorded.
-#[doc(hidden)]
-pub fn __wakeup_event_count_for_test(driver: &I2cHidDriver) -> u64 {
-    let key = (
-        alloc::string::String::from(driver.bus().name()),
-        driver.addr(),
-    );
-    WAKEUP_EVENTS
-        .lock()
-        .iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, n)| *n)
-        .unwrap_or(0)
-}
-
-/// Linux `pm_wakeup_event(dev, 0)` at `i2c_hid_get_input`
-/// (`drivers/hid/i2c-hid/i2c-hid-core.c:579-581`, v7.4-rc5): an
-/// input report on a started device is a wakeup event — except
-/// RMI, whose own `rmi_input_event` (`drivers/hid/hid-rmi.c:341-350`)
-/// reports it. The pump calls this once per input report it
-/// delivers (every report for a non-RMI device, ATTN reports
-/// only for RMI — see the pump loop); the call itself takes no
-/// RMI flag because the snapshot lookup already knows the device,
-/// and the pump decides which reports qualify.
-///
-/// No-op without a recorded device or without a configured
-/// wakeup source (`may_wakeup` false): Linux's `pm_wakeup_event`
-/// is a no-op without an attached source, and the bus crate's
-/// `pm_wakeup_event` needs a `BusDevice`, which ACPI I2C devices
-/// do not have — so the event count lives in [`WAKEUP_EVENTS`].
-/// The actual system wake is the armed vector: a delivery on it
-/// during the suspend window (`narf_interrupts::wake`).
-pub fn note_input_wakeup_event(driver: &I2cHidDriver) {
-    let key = (
-        alloc::string::String::from(driver.bus().name()),
-        driver.addr(),
-    );
-    if !PM_DEVICES
-        .lock()
-        .iter()
-        .any(|d| d.key() == key && d.wakeup.may_wakeup)
-    {
-        return;
-    }
-    let mut events = WAKEUP_EVENTS.lock();
-    if let Some((_, n)) = events.iter_mut().find(|(k, _)| *k == key) {
-        *n += 1;
-    } else {
-        events.push((key, 1));
-    }
-}
-
-/// Arm `device`'s wake IRQ for suspend: Linux's PM core arms
-/// wake IRQs at `dpm_suspend_noirq` (`device_wakeup_arm_wake_irqs`
-/// for bus devices, `dev_pm_arm_wake_irq` → `enable_irq_wake`).
-/// Here it comes before the late suspend of the GPIO controller,
-/// which masks the pins that may not wake the system.
-/// Idempotent per device — a second arm without a resume in
-/// between is a no-op — and best-effort: a pin that cannot
-/// arm (unrouted controller, already at depth) leaves the device
-/// asleep without wake, but suspend itself still succeeds.
-fn arm_wake(device: &I2cHidPmDevice) {
-    if !device.wakeup.may_wakeup {
-        return;
-    }
-    let Some((controller, pin)) = &device.wakeup.line else {
-        return;
-    };
-    let key = device.key();
-    let mut armed = WAKE_ARMED.lock();
-    if armed.iter().any(|(k, _)| *k == key) {
-        return;
-    }
-    if controller.set_irq_wake(*pin, true).is_ok() {
-        armed.push((key, (controller.clone(), *pin)));
-    }
-}
-
-/// Undo [`arm_wake`]: `disable_irq_wake` for the pin this
-/// device armed, and only then — a device that never armed (no
-/// wakeup source, or a suspend that failed before arming) touches
-/// nothing, so a shared vector's depth stays balanced.
-fn disarm_wake(device: &I2cHidPmDevice) {
-    disarm_wake_key(&device.key());
-}
-
-/// [`disarm_wake`] by device key, for a device whose snapshot is
-/// being dropped ([`forget_device`]).
-fn disarm_wake_key(key: &(alloc::string::String, u8)) {
-    let mut armed = WAKE_ARMED.lock();
-    let Some(pos) = armed.iter().position(|(k, _)| k == key) else {
-        return;
-    };
-    let (_, (controller, pin)) = armed.swap_remove(pos);
-    drop(armed);
-    let _ = controller.set_irq_wake(pin, false);
 }
 
 /// The hook object: stateless, the device list lives in
@@ -655,18 +485,15 @@ impl AsyncSystemPm for I2cHidSystemPm {
 /// Quiesce one device: MT modes first (Linux `mt_suspend`,
 /// `hid-multitouch.c:2211`: HIGH latency, no reports unless the
 /// class keeps wakeup and the device may wake up), then
-/// `SET_POWER(SLEEP)` over its bus, then arm its wake IRQ when
-/// it may wake (issue #2823).
+/// `SET_POWER(SLEEP)` over its bus.
 ///
 /// Linux `i2c_hid_core_suspend` (`i2c-hid-core.c:980-1000`) sends
 /// SLEEP, disables the IRQ, and powers the device down only when
 /// `force_poweroff || !device_may_wakeup(dev)`. NARF has no
 /// regulator/GPIO power-down step for i2c-hid (a separate audit
-/// gap), so the may-wakeup branch here is the arming the PM core
-/// performs at `dpm_suspend_noirq`: the vector stays armed across
-/// the suspend window, and an attention interrupt on it latches a
-/// system wakeup. A device that may not wake is never armed — it
-/// sleeps and cannot wake the system. A failed mode-set is logged
+/// gap). The pump is paused, so a pin that interrupts now stays
+/// masked, as Linux's disabled IRQ does, until the PM core arms it.
+/// A failed mode-set is logged
 /// and the SLEEP still goes out — Linux's `mt_suspend` returns 0
 /// unconditionally.
 async fn suspend_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> {
@@ -694,8 +521,9 @@ async fn suspend_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> 
         driver.mark_started();
         // Linux `mt_suspend`: reports stay on only when the class
         // keeps wakeup AND the device may actually wake the system
-        // (issue #2823's probe-time `may_wakeup`); otherwise NONE.
-        let report_mode = if modes.disable_wakeup || !device.wakeup.may_wakeup {
+        // (`hid_hw_may_wakeup`); otherwise NONE.
+        let may_wakeup = device.wakeup.is_some_and(device_may_wakeup);
+        let report_mode = if modes.disable_wakeup || !may_wakeup {
             crate::hid_mt_features::ReportMode::NONE
         } else {
             crate::hid_mt_features::ReportMode::ALL
@@ -717,7 +545,7 @@ async fn suspend_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> 
     }
     // Linux `i2c_hid_core_suspend`: `I2C_HID_QUIRK_NO_SLEEP_ON_SUSPEND`
     // devices (Cirque 0488:1063) are never sent SET_POWER(SLEEP)
-    // (issue #2816); the wake arming below still applies.
+    // (issue #2816).
     if !crate::i2c_hid_quirks::quirks_for(
         device.descriptor.w_vendor_id,
         device.descriptor.w_product_id,
@@ -729,10 +557,6 @@ async fn suspend_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> 
             .await
             .map_err(|_| DeviceSuspendError::DriverError)?;
     }
-    // Arm only after the quiesce succeeded: a failed SLEEP must
-    // not leave a wake armed for a device the coordinator is
-    // about to unwind.
-    arm_wake(device);
     Ok(())
 }
 
@@ -768,11 +592,6 @@ async fn suspend_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> 
 /// inside `set_power`, so it applies to the POWER_ON below without
 /// a second sleep here.
 async fn resume_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> {
-    // Disarm before the wakeup: the device is awake again, its IRQ
-    // is an ordinary IRQ now, and a wakeup-time delivery must not
-    // latch a stale wakeup. Linux disarms wake IRQs in
-    // `dpm_resume_noirq`, before the device resume callbacks run.
-    disarm_wake(device);
     // Contacts held at suspend were dropped by the firmware
     // across the sleep/reset; tell the pump to release its
     // slot tables (issue #2805, Linux `mt_reset_resume`).
@@ -886,7 +705,8 @@ pub mod tests {
     use super::*;
     use alloc::collections::VecDeque;
     use async_trait::async_trait;
-    use narf_drivers_gpio::{GpioError, GpioIrqConfig, GpioIrqHandler, GpioPull};
+    use narf_bus::wakeup;
+    use narf_drivers_gpio::{GpioController, GpioError, GpioIrqConfig, GpioIrqHandler, GpioPull};
     use narf_drivers_i2c::{I2cError, I2cOp};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -943,15 +763,14 @@ pub mod tests {
         }
     }
 
-    /// The pin [`gpio_line`] gives a device.
+    /// The pin of [`FakeGpio`] that a device interrupts through.
     const WAKE_PIN: u16 = 9;
 
-    /// A GPIO controller with the interrupt `vector`, which notes the
-    /// wake settings of its pins.
+    /// A GPIO controller with the interrupt vector 48, a valid one on both
+    /// arches, which notes what happens to its pins.
     #[derive(Debug)]
     struct FakeGpio {
-        vector: Option<u8>,
-        wake: IrqSafeSpinLock<Vec<(u16, bool)>>,
+        calls: IrqSafeSpinLock<Vec<(u16, &'static str)>>,
     }
 
     impl GpioController for FakeGpio {
@@ -977,24 +796,18 @@ pub mod tests {
             Ok(())
         }
         fn irq_vector(&self) -> Option<u8> {
-            self.vector
+            Some(48)
+        }
+        fn rearm_irq(&self, pin: u16) -> Result<(), GpioError> {
+            self.calls.lock().push((pin, "on"));
+            Ok(())
         }
         fn set_irq_wake(&self, pin: u16, on: bool) -> Result<(), GpioError> {
-            self.wake.lock().push((pin, on));
-            narf_drivers_gpio::set_vector_wake(self.vector, on)
+            let call = if on { "arm" } else { "disarm" };
+            self.calls.lock().push((pin, call));
+            narf_drivers_gpio::set_vector_wake(self.irq_vector(), on)
         }
         fn unregister_irq(&self, _pin: u16) {}
-    }
-
-    fn fake_gpio(vector: Option<u8>) -> Arc<FakeGpio> {
-        Arc::new(FakeGpio {
-            vector,
-            wake: IrqSafeSpinLock::new(Vec::new()),
-        })
-    }
-
-    fn gpio_line(gpio: Arc<dyn GpioController>) -> Option<WakeLine> {
-        Some((gpio, WAKE_PIN))
     }
 
     /// The descriptor bytes the `tests.rs` i2c-hid smokes use:
@@ -1053,18 +866,16 @@ pub mod tests {
         vendor: u16,
         product: u16,
     ) -> Option<alloc::sync::Arc<MockBus>> {
-        record_mock_device_wakeup(mt_modes, vendor, product, 0x2c, I2cHidWakeup::default())
+        record_mock_device_wakeup(mt_modes, vendor, product, 0x2c, None)
     }
 
-    /// Same, with the caller's wakeup-source configuration and
-    /// slave address — the snapshot's suspend arming and input
-    /// wakeup events key off those fields.
+    /// Same, with the caller's wakeup device and slave address.
     fn record_mock_device_wakeup(
         mt_modes: Option<MtModesSnapshot>,
         vendor: u16,
         product: u16,
         addr: u8,
-        wakeup: I2cHidWakeup,
+        wakeup: Option<WakeupDevice>,
     ) -> Option<alloc::sync::Arc<MockBus>> {
         __reset_for_test();
         let bus = alloc::sync::Arc::new(MockBus::new());
@@ -1416,7 +1227,7 @@ pub mod tests {
                 0x0001,
                 HidDescriptor::parse(&make_descriptor_bytes()).unwrap(),
             );
-            record_device(&driver, None, vendor_mode, I2cHidWakeup::default());
+            record_device(&driver, None, vendor_mode, None);
             let devices = __devices_for_test();
             if run(__resume_one_for_test(&devices[0])).is_err() {
                 return TestResult::Fail("resume_one errored on a healthy mock bus");
@@ -1538,7 +1349,7 @@ pub mod tests {
             0x0001,
             HidDescriptor::parse(&make_descriptor_bytes()).unwrap(),
         );
-        record_device(&driver, None, VendorMode::None, I2cHidWakeup::default());
+        record_device(&driver, None, VendorMode::None, None);
         if __device_count_for_test() != 1 {
             return TestResult::Fail("re-record duplicated the device entry");
         }
@@ -1549,63 +1360,69 @@ pub mod tests {
         smoke_i2c_hid_pm_record_is_idempotent_per_bus_addr
     );
 
-    fn smoke_i2c_hid_pm_suspend_arms_wake_irq_and_resume_disarms() -> TestResult {
-        // A wakeup-capable device (GpioInt wake bit, vector 48 — a
-        // valid interrupt vector on both arches) arms its vector on
-        // suspend and disarms it on resume; the wire still sees
-        // SET_POWER(SLEEP) first.
-        let gpio = fake_gpio(Some(48));
-        let wakeup = I2cHidWakeup {
-            may_wakeup: true,
-            line: gpio_line(gpio.clone()),
-        };
-        let Some(bus) = record_mock_device_wakeup(None, 0x04F3, 0x3045, 0x2c, wakeup) else {
-            return TestResult::Fail("setup descriptor read failed");
-        };
-        if narf_interrupts::wake::wake_armed(48) {
-            return TestResult::Fail("wake vector armed before suspend");
+    /// The pin of a device that may wake the system is armed by the PM core
+    /// after the device is asleep, and comes on after the interrupts of the
+    /// devices wake the system. The core also takes it back. A write of
+    /// `disabled` to `power/wakeup` leaves it alone, and then the touchpad
+    /// reports nothing in the sleep.
+    fn smoke_i2c_hid_pm_wake_pin_is_armed_by_the_core() -> TestResult {
+        let hook = wakeup::__test_swap_class_hook(None);
+        let device = wakeup::i2c_wakeup_device("i2c-narf-touchpad");
+        let gpio = Arc::new(FakeGpio {
+            calls: IrqSafeSpinLock::new(Vec::new()),
+        });
+        let calls = || core::mem::take(&mut *gpio.calls.lock());
+        let r = (|| {
+            wakeup::i2c_device_init_wakeup(device, true);
+            let pin = narf_drivers_gpio::WakePin::new(gpio.clone(), WAKE_PIN);
+            wakeup::dev_pm_set_wake_line(device, Arc::new(pin)).map_err(|_| "no wake line")?;
+            let bus = record_mock_device_wakeup(None, 0x04F3, 0x3045, 0x2c, Some(device))
+                .ok_or("setup descriptor read failed")?;
+            let devices = __devices_for_test();
+            run(__suspend_one_for_test(&devices[0])).map_err(|_| "the suspend failed")?;
+            if bus.writes().last() != Some(&alloc::vec![0x05, 0x00, 0x01, 0x08]) {
+                return Err("suspend did not emit SET_POWER(SLEEP)");
+            }
+            if !calls().is_empty() {
+                return Err("the suspend of the device touched its pin");
+            }
+            wakeup::device_wakeup_arm_wake_irqs();
+            let armed = narf_interrupts::wake::wake_armed(48);
+            wakeup::device_wakeup_enable_wake_irqs();
+            wakeup::device_wakeup_disarm_wake_irqs();
+            if !armed || calls() != [(WAKE_PIN, "arm"), (WAKE_PIN, "on"), (WAKE_PIN, "disarm")] {
+                return Err("the core did not arm the pin, turn it on and disarm it");
+            }
+            run(__resume_one_for_test(&devices[0])).map_err(|_| "the resume failed")?;
+            let _ = wakeup::wakeup_store(device, b"disabled");
+            wakeup::device_wakeup_arm_wake_irqs();
+            wakeup::device_wakeup_enable_wake_irqs();
+            wakeup::device_wakeup_disarm_wake_irqs();
+            if !calls().is_empty() {
+                return Err("a device that may not wake the system has its pin armed");
+            }
+            Ok(())
+        })();
+        wakeup::dev_pm_clear_wake_line(device);
+        wakeup::i2c_device_init_wakeup(device, false);
+        wakeup::__test_swap_class_hook(hook);
+        __reset_for_test();
+        match r {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
         }
-        let devices = __devices_for_test();
-        if run(__suspend_one_for_test(&devices[0])).is_err() {
-            return TestResult::Fail("suspend_one errored on a healthy mock bus");
-        }
-        if !narf_interrupts::wake::wake_armed(48) {
-            return TestResult::Fail("suspend did not arm the wake vector");
-        }
-        let writes = bus.writes();
-        if writes.len() != 2 || writes[1] != alloc::vec![0x05, 0x00, 0x01, 0x08] {
-            return TestResult::Fail("suspend did not emit SET_POWER(SLEEP)");
-        }
-        if run(__resume_one_for_test(&devices[0])).is_err() {
-            return TestResult::Fail("resume_one errored on a healthy mock bus");
-        }
-        if narf_interrupts::wake::wake_armed(48) {
-            return TestResult::Fail("resume did not disarm the wake vector");
-        }
-        if *gpio.wake.lock() != [(WAKE_PIN, true), (WAKE_PIN, false)] {
-            return TestResult::Fail("the pin's own wake setting did not follow");
-        }
-        TestResult::Pass
     }
     kernel_test_in!(
         "drivers/input/i2c-hid-pm",
-        smoke_i2c_hid_pm_suspend_arms_wake_irq_and_resume_disarms
+        smoke_i2c_hid_pm_wake_pin_is_armed_by_the_core
     );
 
-    fn smoke_i2c_hid_pm_forget_device_drops_snapshot_and_disarms() -> TestResult {
+    fn smoke_i2c_hid_pm_forget_device_drops_snapshot() -> TestResult {
         // Issue #2821: a pump that gives up must leave no PM state
-        // behind (Linux `i2c_hid_remove` frees the driver data).
-        // Record a wakeup-capable device, count one input wakeup
-        // event, suspend it so its vector is armed (the pump died
-        // inside the suspend window), then forget it: the snapshot,
-        // the event count and the armed wake are all gone, so the
-        // suspend hook no longer drives the dead device and a
+        // behind (Linux `i2c_hid_remove` frees the driver data), so
+        // the suspend hook no longer drives the dead device and a
         // re-probe starts from nothing.
-        let wakeup = I2cHidWakeup {
-            may_wakeup: true,
-            line: gpio_line(fake_gpio(Some(48))),
-        };
-        let Some(bus) = record_mock_device_wakeup(None, 0x04F3, 0x3045, 0x2c, wakeup) else {
+        let Some(bus) = record_mock_device(None) else {
             return TestResult::Fail("setup descriptor read failed");
         };
         let bus_dyn: Arc<dyn I2cBus> = bus.clone();
@@ -1615,36 +1432,19 @@ pub mod tests {
             0x0001,
             HidDescriptor::parse(&make_descriptor_bytes()).unwrap(),
         );
-        note_input_wakeup_event(&driver);
-        if __wakeup_event_count_for_test(&driver) != 1 {
-            return TestResult::Fail("input report did not count a wakeup event");
-        }
-        let devices = __devices_for_test();
-        if run(__suspend_one_for_test(&devices[0])).is_err() {
-            return TestResult::Fail("suspend_one errored on a healthy mock bus");
-        }
-        if !narf_interrupts::wake::wake_armed(48) {
-            return TestResult::Fail("suspend did not arm the wake vector");
-        }
         // Another slave address on the same bus is another device:
         // forgetting it must not touch this one.
         forget_device(&bus_dyn, 0x2d);
-        if __device_count_for_test() != 1 || !narf_interrupts::wake::wake_armed(48) {
+        if __device_count_for_test() != 1 {
             return TestResult::Fail("forgetting another address dropped this device");
         }
         forget_device(&bus_dyn, 0x2c);
         if __device_count_for_test() != 0 {
             return TestResult::Fail("PM snapshot survived forget_device");
         }
-        if narf_interrupts::wake::wake_armed(48) {
-            return TestResult::Fail("forget_device left the wake vector armed");
-        }
-        if __wakeup_event_count_for_test(&driver) != 0 {
-            return TestResult::Fail("forget_device left the wakeup event count");
-        }
         // Idempotent, and a re-probe records a fresh snapshot.
         forget_device(&bus_dyn, 0x2c);
-        record_device(&driver, None, VendorMode::None, I2cHidWakeup::default());
+        record_device(&driver, None, VendorMode::None, None);
         if __device_count_for_test() != 1 {
             return TestResult::Fail("re-probe after forget did not record the device");
         }
@@ -1653,145 +1453,7 @@ pub mod tests {
     }
     kernel_test_in!(
         "drivers/input/i2c-hid-pm",
-        smoke_i2c_hid_pm_forget_device_drops_snapshot_and_disarms
-    );
-
-    fn smoke_i2c_hid_pm_suspend_does_not_arm_without_wakeup_source() -> TestResult {
-        // No wakeup source — `may_wakeup` false (polled device /
-        // GpioInt without the wake bit), or no routable vector:
-        // suspend still SLEEPs, but nothing is armed. Other drivers
-        // legitimately hold wake vectors armed from probe (the
-        // PL031 RTC arms its SPI), so snapshot the armed set and
-        // assert suspend adds nothing to it, rather than asserting
-        // the global set is empty.
-        let armed_before = narf_interrupts::wake::armed_vectors();
-        let no_source = I2cHidWakeup {
-            may_wakeup: false,
-            line: gpio_line(fake_gpio(Some(48))),
-        };
-        let Some(bus) = record_mock_device_wakeup(None, 0x04F3, 0x3045, 0x2c, no_source) else {
-            return TestResult::Fail("setup descriptor read failed");
-        };
-        let devices = __devices_for_test();
-        if run(__suspend_one_for_test(&devices[0])).is_err() {
-            return TestResult::Fail("suspend_one errored on a healthy mock bus");
-        }
-        if narf_interrupts::wake::wake_armed(48) {
-            return TestResult::Fail("suspend armed a wake vector for a non-wake device");
-        }
-        let _ = bus;
-        let no_vector = I2cHidWakeup {
-            may_wakeup: true,
-            line: gpio_line(fake_gpio(None)),
-        };
-        let Some(_) = record_mock_device_wakeup(None, 0x04F3, 0x3045, 0x2c, no_vector) else {
-            return TestResult::Fail("setup descriptor read failed");
-        };
-        let devices = __devices_for_test();
-        if run(__suspend_one_for_test(&devices[0])).is_err() {
-            return TestResult::Fail("suspend_one errored on a healthy mock bus");
-        }
-        if narf_interrupts::wake::armed_vectors() != armed_before {
-            return TestResult::Fail("suspend armed a vector with none configured");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!(
-        "drivers/input/i2c-hid-pm",
-        smoke_i2c_hid_pm_suspend_does_not_arm_without_wakeup_source
-    );
-
-    fn smoke_i2c_hid_pm_suspend_arm_is_idempotent() -> TestResult {
-        // Two suspends without a resume in between arm once: one
-        // resume disarms fully, so the shared vector's depth cannot
-        // leak (and a second device on the same vector is not
-        // disarmed early).
-        let wakeup = I2cHidWakeup {
-            may_wakeup: true,
-            line: gpio_line(fake_gpio(Some(48))),
-        };
-        let Some(_) = record_mock_device_wakeup(None, 0x04F3, 0x3045, 0x2c, wakeup) else {
-            return TestResult::Fail("setup descriptor read failed");
-        };
-        let devices = __devices_for_test();
-        if run(__suspend_one_for_test(&devices[0])).is_err()
-            || run(__suspend_one_for_test(&devices[0])).is_err()
-        {
-            return TestResult::Fail("suspend_one errored on a healthy mock bus");
-        }
-        if !narf_interrupts::wake::wake_armed(48) {
-            return TestResult::Fail("double suspend did not leave the wake vector armed");
-        }
-        if run(__resume_one_for_test(&devices[0])).is_err() {
-            return TestResult::Fail("resume_one errored on a healthy mock bus");
-        }
-        if narf_interrupts::wake::wake_armed(48) {
-            return TestResult::Fail("one resume did not fully disarm a doubly-suspended device");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!(
-        "drivers/input/i2c-hid-pm",
-        smoke_i2c_hid_pm_suspend_arm_is_idempotent
-    );
-
-    fn smoke_i2c_hid_pm_input_wakeup_event_counts_only_with_source() -> TestResult {
-        // A recorded wakeup-capable device counts input events
-        // (Linux `pm_wakeup_event`); an unrecorded device and a
-        // recorded device without a source count nothing.
-        let wakeup = I2cHidWakeup {
-            may_wakeup: true,
-            line: gpio_line(fake_gpio(Some(48))),
-        };
-        let Some(bus) = record_mock_device_wakeup(None, 0x04F3, 0x3045, 0x2c, wakeup) else {
-            return TestResult::Fail("setup descriptor read failed");
-        };
-        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
-        let driver = I2cHidDriver::from_descriptor(
-            bus_dyn,
-            0x2c,
-            0x0001,
-            HidDescriptor::parse(&make_descriptor_bytes()).unwrap(),
-        );
-        note_input_wakeup_event(&driver);
-        note_input_wakeup_event(&driver);
-        if __wakeup_event_count_for_test(&driver) != 2 {
-            return TestResult::Fail("wakeup-capable device did not count two input events");
-        }
-        let bus_dyn2: Arc<dyn I2cBus> = bus.clone();
-        let unrecorded = I2cHidDriver::from_descriptor(
-            bus_dyn2,
-            0x2d,
-            0x0001,
-            HidDescriptor::parse(&make_descriptor_bytes()).unwrap(),
-        );
-        note_input_wakeup_event(&unrecorded);
-        if __wakeup_event_count_for_test(&unrecorded) != 0 {
-            return TestResult::Fail("unrecorded device counted a wakeup event");
-        }
-        let Some(_) =
-            record_mock_device_wakeup(None, 0x04F3, 0x3045, 0x2c, I2cHidWakeup::default())
-        else {
-            return TestResult::Fail("setup descriptor read failed");
-        };
-        // The re-record replaces the snapshot with one that has no
-        // wakeup source; the key (bus name, address) is unchanged.
-        let bus_dyn3: Arc<dyn I2cBus> = bus.clone();
-        let no_source = I2cHidDriver::from_descriptor(
-            bus_dyn3,
-            0x2c,
-            0x0001,
-            HidDescriptor::parse(&make_descriptor_bytes()).unwrap(),
-        );
-        note_input_wakeup_event(&no_source);
-        if __wakeup_event_count_for_test(&no_source) != 0 {
-            return TestResult::Fail("device without a wakeup source counted an input event");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!(
-        "drivers/input/i2c-hid-pm",
-        smoke_i2c_hid_pm_input_wakeup_event_counts_only_with_source
+        smoke_i2c_hid_pm_forget_device_drops_snapshot
     );
 
     fn smoke_i2c_hid_pm_hook_prepare_resume_round_trip() -> TestResult {

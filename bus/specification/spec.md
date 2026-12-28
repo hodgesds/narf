@@ -1126,13 +1126,13 @@ pub fn wakeup::device_set_wakeup_enable(cap: &Cap<BusDeviceCap, Write>, device: 
                                         enable: bool) -> Result<(), WakeupError>;
 pub fn wakeup::device_init_wakeup(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice,
                                   enable: bool) -> Result<(), WakeupError>;
-pub fn wakeup::device_can_wakeup(device: &BusDevice) -> bool;
+pub fn wakeup::device_can_wakeup(device: impl Into<WakeupDevice>) -> bool;
 pub fn wakeup::device_may_wakeup(device: impl Into<WakeupDevice>) -> bool;
 // wakeup sources and the power/wakeup* sysfs group:
 pub struct wakeup::WakeupStats { event_count, active_count, relax_count, expire_count,
     wakeup_count, active, total_time_ns, max_time_ns, last_time_ns, timer_expires_ns }
 pub enum wakeup::WakeupDevice { Bus(BusAddr), Platform(&'static str /* dev_name */),
-    Acpi(&'static str /* dev_name */), Usb(UsbName) }                                  // From<&BusDevice>
+    Acpi(&'static str /* dev_name */), Usb(UsbName), I2c(&'static str /* dev_name */) } // From<&BusDevice>
 pub fn wakeup::platform_device_init_wakeup(name: &'static str) -> Result<WakeupDevice, WakeupError>;
 pub fn wakeup::platform_device_set_wakeup_capable(name: &'static str) -> WakeupDevice; // no source yet
 // a USB device, by its place: bus, root port, route string. Displays as its dev_name (`1-2.3`).
@@ -1140,6 +1140,8 @@ pub fn wakeup::UsbName::new(bus: u8, root_port: u8, route: u32) -> UsbName;
 // starts anew at each new device; `enable` counts only for a capable one
 pub fn wakeup::usb_device_init_wakeup(name: UsbName, capable: bool, enable: bool) -> WakeupDevice;
 pub fn wakeup::usb_device_remove_wakeup(name: UsbName);
+pub fn wakeup::i2c_wakeup_device(name: &str) -> WakeupDevice;                          // keeps the name for good
+pub fn wakeup::i2c_device_init_wakeup(device: WakeupDevice, enable: bool);
 pub fn wakeup::pm_wakeup_event(device: impl Into<WakeupDevice>, msec: u32);
 pub fn wakeup::pm_wakeup_hard_event(device: impl Into<WakeupDevice>);
 pub fn wakeup::wakeup_stats(device: impl Into<WakeupDevice>) -> Option<WakeupStats>;
@@ -1160,7 +1162,12 @@ pub fn wakeup::dev_pm_set_wake_irq(cap, device, vector: u8) -> Result<(), Wakeup
 pub fn wakeup::dev_pm_clear_wake_irq(cap, device) -> Result<(), WakeupError>;
 pub fn wakeup::device_wake_irq(device: &BusDevice) -> Option<u8>;
 pub fn wakeup::device_wakeup_arm_wake_irqs();      // dpm_suspend_noirq
+pub fn wakeup::device_wakeup_enable_wake_irqs();   // dpm_suspend_noirq, after suspend_device_irqs
 pub fn wakeup::device_wakeup_disarm_wake_irqs();   // dpm_resume_noirq
+// a wake IRQ that is no vector of its own, such as a GPIO pin:
+pub trait wakeup::WakeLine { fn set_wake(&self, on: bool) -> bool; fn enable(&self); }
+pub fn wakeup::dev_pm_set_wake_line(device: WakeupDevice, line: Arc<dyn WakeLine>) -> Result<(), WakeupError>; // -EEXIST
+pub fn wakeup::dev_pm_clear_wake_line(device: WakeupDevice);
 // device PM QoS flags (drivers/base/power/qos.c):
 pub const pm_qos::PM_QOS_FLAG_NO_POWER_OFF: u32;
 pub enum pm_qos::PmQosFlagsStatus { Undefined, None, Some, All }
@@ -1234,7 +1241,12 @@ by `device_wakeup_arm_wake_irqs` when the device may wake, which the
 `device_pm` fan-out (`power/` §3.5) runs before the noirq suspend phase;
 `device_wakeup_disarm_wake_irqs` after the noirq resume undoes exactly the
 vectors that were armed (Linux re-evaluates `device_may_wakeup`; NARF's
-resume side also runs after suspends that never armed). `pm_qos` keeps
+resume side also runs after suspends that never armed). The pin of a GPIO
+controller is a `WakeLine` instead (`dev_pm_set_wake_line`), armed and disarmed
+at the same places. Its driver has it off in the sleep, so
+`device_wakeup_enable_wake_irqs` turns the armed ones on, once the vectors wake
+the system (`IRQCHIP_ENABLE_WAKEUP_ON_SUSPEND` in `suspend_device_irq`). A level
+that came meanwhile then wakes it at once. `pm_qos` keeps
 `DEV_PM_QOS_FLAGS` requests per device; `dev_pm_qos_flags` is
 `__dev_pm_qos_flags` (undefined without a request, else NONE / SOME / ALL of
 the union against the mask). ACPI device PM caps the D-state at D2 and the

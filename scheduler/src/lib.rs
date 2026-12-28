@@ -5086,6 +5086,18 @@ pub(crate) fn resched_remote_force(target_cpu: u32) {
     kick_remote_cpu(target_cpu);
 }
 
+/// `wake_up_all_idle_cpus`: every other CPU that waits in an idle state leaves
+/// it and chooses again, as after a new limit for the exit latency. A CPU that
+/// goes idle meanwhile sees the request first.
+pub fn wake_up_all_idle_cpus() {
+    let here = narf_lib::percpu::current_cpu();
+    for cpu in narf_lib::smp::online_bitmap().without(here).iter() {
+        if CPU_HALTED[cpu].load(Ordering::SeqCst) {
+            resched_remote_force(cpu as u32);
+        }
+    }
+}
+
 /// Timer-tick half of the idle balance: ask one idle CPU to come and look
 /// (Linux `sched_balance_trigger` -> `nohz_balancer_kick` -> `kick_ilb`).
 ///

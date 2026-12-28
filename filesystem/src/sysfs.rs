@@ -2455,6 +2455,7 @@ fn wakeup_class_change(device: narf_bus::wakeup::WakeupDevice, id: u32, add: boo
         WakeupDevice::Platform(name) => format!("bus/platform/devices/{name}"),
         WakeupDevice::Acpi(name) => format!("bus/acpi/devices/{name}"),
         WakeupDevice::Usb(name) => format!("bus/usb/devices/{name}"),
+        WakeupDevice::I2c(name) => format!("bus/i2c/devices/{name}"),
         WakeupDevice::Bus(_) => return,
     };
     node.add_symlink("device", format!("../../../{parent}"));

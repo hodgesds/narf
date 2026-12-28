@@ -632,12 +632,7 @@ fn s2idle_park(max_halts: Option<u64>) -> (Result<(), SuspendError>, ParkExit) {
     suspend::set_phase(SuspendPhase::SavingCpuState);
     suspend::set_phase(SuspendPhase::PlatformOff);
     STAT_PARKS.fetch_add(1, Ordering::Relaxed);
-    // The firmware may clear the counters of a CPU that is this deep asleep, so
-    // the boot CPU leaves them, as it does in the syscore phase of S3.
-    let boot_cpu = narf_lib::percpu::current_cpu();
-    narf_lib::perf::cpu_down(boot_cpu, false);
     let exit = s2idle_loop(max_halts);
-    narf_lib::perf::cpu_up(boot_cpu);
     STAT_LAST_EXIT.store(exit as u8, Ordering::Release);
     if exit == ParkExit::WakeEvent {
         STAT_WAKES.fetch_add(1, Ordering::Relaxed);
@@ -689,9 +684,10 @@ fn s2idle_loop(max_halts: Option<u64>) -> ParkExit {
 /// unless a wakeup is pending already. An interrupt that wakes nothing ends the
 /// wait of its CPU ([`cpus::idle_call`]), but not this one.
 ///
-/// The clocks stand still once every CPU waits: CLOCK_MONOTONIC stops, and the
-/// time asleep goes into CLOCK_BOOTTIME and CLOCK_REALTIME. The timers that
-/// count in it are off, so none wakes a CPU for nothing.
+/// The clocks stand still once every CPU waits in a state for it:
+/// CLOCK_MONOTONIC stops, and the time asleep goes into CLOCK_BOOTTIME and
+/// CLOCK_REALTIME. The timers that count in it are off, so none wakes a CPU for
+/// nothing. If only one CPU has no such state, all of them run on.
 ///
 /// A bounded test does not `wait`: nothing in the kernel-test boot promises an
 /// interrupt that would end it.
@@ -710,7 +706,11 @@ fn s2idle_enter(wait: bool) {
         cpus::wake_up_all_idle_cpus();
         if wait {
             while STATE.load(Ordering::SeqCst) != STATE_WAKE {
+                // `ct_cpuidle_enter`: with the clocks running, no grace period
+                // may be seen to wait for a CPU that is idle.
+                narf_rcu::reenter_idle();
                 cpus::idle_call();
+                narf_rcu::exit_idle();
                 // SAFETY: as above. The interrupt that ended the wait is served
                 // here, with the clocks running.
                 unsafe {
@@ -719,7 +719,10 @@ fn s2idle_enter(wait: bool) {
                     core::hint::spin_loop();
                     narf_arch::disable_interrupts();
                 }
+                cpus::touched();
             }
+            // `tick_nohz_idle_exit`, if a wait stopped the tick.
+            narf_time::clockevent::restart_local_tick();
         } else {
             cpus::model_idle_call();
         }

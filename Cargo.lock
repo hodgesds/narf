@@ -1863,6 +1863,7 @@ dependencies = [
  "narf-capabilities",
  "narf-clk",
  "narf-console",
+ "narf-drivers-psp",
  "narf-filesystem",
  "narf-firmware-fdt",
  "narf-firmware-smbios",
@@ -2740,8 +2741,12 @@ dependencies = [
 name = "narf-drivers-psp"
 version = "7.0.0"
 dependencies = [
+ "narf-bus",
+ "narf-io",
  "narf-kernel-test",
  "narf-lib",
+ "narf-scheduler",
+ "narf-time",
 ]
 
 [[package]]
@@ -4501,6 +4506,7 @@ dependencies = [
  "narf-lib",
  "narf-memory",
  "narf-power-core",
+ "narf-rcu",
  "narf-scheduler",
  "narf-time",
  "zeroize",

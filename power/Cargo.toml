@@ -21,6 +21,7 @@ narf-time         = { path = "../time" }
 narf-init         = { path = "../init" }
 narf-console      = { path = "../console" }
 narf-scheduler    = { path = "../scheduler" }
+narf-rcu          = { path = "../rcu" }
 narf-capabilities = { path = "../capabilities" }
 narf-bus          = { path = "../bus" }
 narf-acpi         = { path = "../acpi" }
