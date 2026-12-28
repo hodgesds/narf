@@ -47,7 +47,7 @@ use miniz_oxide::DataFormat;
 use narf_console::klog;
 use narf_console::kmsg_dump::{self, KmsgDumpReason, KmsgDumper};
 use narf_efi::runtime::{self, EfiStatus};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::efivarfs::efivars_writable;
 use crate::fsopts::kstrtouint;
@@ -97,7 +97,7 @@ static ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
 /// under a mounted pstore, and there is nothing to look for.
 static UPDATE_MS: AtomicI32 = AtomicI32::new(-1);
 /// Made by [`register`]: a dump must not allocate.
-static BUFFER: SharedRegistryLock<Option<Buffers>> = SharedRegistryLock::new(None);
+static BUFFER: IrqSafeSpinLock<Option<Buffers>> = IrqSafeSpinLock::new(None);
 
 /// What a dump writes into.
 struct Buffers {

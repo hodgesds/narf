@@ -8,7 +8,7 @@
 use super::*;
 use crate::{
     intel_gpu_eu_stall::{Config, Info, Operation, Session},
-    intel_gpu_render::{DeviceInfo, RenderFile, tests::User},
+    intel_gpu_render::{tests::User, DeviceInfo, RenderFile},
     intel_gpu_user::{UserBackend, UserBatch, UserContext, UserStatus},
     intel_gpu_xe_uapi as xe,
 };
@@ -186,9 +186,9 @@ impl UserBackend for Mailbox {
     }
     fn submit<'a>(
         &'a self,
-        _: Arc<UserContext>,
+        _: narf_lib::tcb_arena::TcbArc<UserContext>,
         _: UserBatch,
-    ) -> FsFuture<'a, Arc<crate::intel_gpu_fence::CompletionFence>> {
+    ) -> FsFuture<'a, narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
 }
@@ -328,12 +328,10 @@ fn smoke_lnl_eu_stall_raw_query_open_cancel_reopen_and_full_reset_owner() -> Tes
         ALLOWED.store(true, Ordering::Release);
         // Revoke current privilege across the real Attach await boundary.
         let mut denied = Box::pin(file.dispatch_user(&info, xe::OBSERVATION, 32, &cpu));
-        assert!(
-            denied
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
+        assert!(denied
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
         backend.accept(&mut gt);
         ALLOWED.store(false, Ordering::Release);
         assert_eq!(
@@ -348,11 +346,10 @@ fn smoke_lnl_eu_stall_raw_query_open_cancel_reopen_and_full_reset_owner() -> Tes
         assert!(cpu.file.lock().is_none());
         // Drop a raw open after the real GT accepts Attach but before fd install.
         let mut open = Box::pin(file.dispatch_user(&info, xe::OBSERVATION, 32, &cpu));
-        assert!(
-            open.as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
+        assert!(open
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
         backend.accept(&mut gt);
         drop(open);
         gt.poll_eu_stall(400, || true);
@@ -360,11 +357,10 @@ fn smoke_lnl_eu_stall_raw_query_open_cancel_reopen_and_full_reset_owner() -> Tes
         let retained = arena.live_allocations();
         // A fresh open attaches the same preallocated GGTT mapping.
         let mut open = Box::pin(file.dispatch_user(&info, xe::OBSERVATION, 32, &cpu));
-        assert!(
-            open.as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
+        assert!(open
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
         backend.accept(&mut gt);
         assert_eq!(
             open.as_mut().poll(&mut Context::from_waker(Waker::noop())),
@@ -373,12 +369,10 @@ fn smoke_lnl_eu_stall_raw_query_open_cancel_reopen_and_full_reset_owner() -> Tes
         drop(open);
         let descriptor = cpu.file.lock().take().unwrap();
         let mut enable = Box::pin(descriptor.ioctl_user(0x6900, 0, &cpu));
-        assert!(
-            enable
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
+        assert!(enable
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
         backend.accept(&mut gt);
         assert_eq!(
             enable
@@ -432,11 +426,10 @@ fn smoke_lnl_eu_stall_raw_query_open_cancel_reopen_and_full_reset_owner() -> Tes
             assert_eq!(io.samplers.borrow().values[&(dss, 0xe520)], 0);
         }
         let mut open = Box::pin(file.dispatch_user(&info, xe::OBSERVATION, 32, &cpu));
-        assert!(
-            open.as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
+        assert!(open
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
         backend.accept(&mut gt);
         assert_eq!(
             open.as_mut().poll(&mut Context::from_waker(Waker::noop())),
@@ -445,12 +438,10 @@ fn smoke_lnl_eu_stall_raw_query_open_cancel_reopen_and_full_reset_owner() -> Tes
         drop(open);
         let descriptor = cpu.file.lock().take().unwrap();
         let mut enable = Box::pin(descriptor.ioctl_user(0x6900, 0, &cpu));
-        assert!(
-            enable
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
+        assert!(enable
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
         backend.accept(&mut gt);
         assert_eq!(
             enable
@@ -504,20 +495,18 @@ fn smoke_lnl_eu_stall_live_media_cache_and_partial_authority_loss_retain_dma() -
             io.samplers.borrow_mut().lost = true;
         }
         let reads = io.inner.0.borrow().mmio_reads.get();
-        assert!(
-            gt.control_eu_stall(session.clone(), Operation::Enable, || failure != 5)
-                .is_err()
-        );
+        assert!(gt
+            .control_eu_stall(session.clone(), Operation::Enable, || failure != 5)
+            .is_err());
         if failure == 5 {
             assert_eq!(io.inner.0.borrow().mmio_reads.get(), reads);
         }
-        assert!(
-            !io.samplers
-                .borrow()
-                .values
-                .iter()
-                .any(|((_, r), v)| *r == 0xe520 && v & 2 != 0)
-        );
+        assert!(!io
+            .samplers
+            .borrow()
+            .values
+            .iter()
+            .any(|((_, r), v)| *r == 0xe520 && v & 2 != 0));
         assert!(io.inner.0.borrow().memory.contains_key(&base));
         let retained = arena.live_allocations();
         // Restore model reachability for independent full reset; this is not

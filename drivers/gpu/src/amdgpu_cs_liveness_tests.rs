@@ -16,7 +16,7 @@ impl Submitter for Faults {
         &'a self,
         _: &'a VmState,
         _: &'a Submission,
-        _: &'a Arc<crate::amdgpu_ctx::Health>,
+        _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
         _: &'a [Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async { Err(FsError::Unsupported) })
@@ -221,7 +221,7 @@ fn cs_kill_ends_the_wait_for_a_reset() -> TestResult {
             &'a self,
             _: &'a VmState,
             _: &'a Submission,
-            _: &'a Arc<crate::amdgpu_ctx::Health>,
+            _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
             _: &'a [Arc<dyn narf_filesystem::DrmFence>],
         ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
             Box::pin(async { Err(FsError::Canceled) })
@@ -468,7 +468,7 @@ fn cs_job_fence_reports_its_engines_signal_time() -> TestResult {
             &'a self,
             _: &'a VmState,
             _: &'a Submission,
-            _: &'a Arc<crate::amdgpu_ctx::Health>,
+            _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
             _: &'a [Arc<dyn narf_filesystem::DrmFence>],
         ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
             Box::pin(async { Err(FsError::Unsupported) })
@@ -529,7 +529,7 @@ impl Submitter for WaitRecorder {
         &'a self,
         _: &'a VmState,
         _: &'a Submission,
-        _: &'a Arc<crate::amdgpu_ctx::Health>,
+        _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
         _: &'a [Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async { Err(FsError::Unsupported) })

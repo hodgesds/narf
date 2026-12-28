@@ -44,9 +44,9 @@ impl UserBackend for Timestamps {
     }
     fn submit<'a>(
         &'a self,
-        context: Arc<UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<UserContext>,
         batch: UserBatch,
-    ) -> FsFuture<'a, Arc<CompletionFence>> {
+    ) -> FsFuture<'a, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         self.backend.submit(context, batch)
     }
 }
@@ -267,9 +267,9 @@ impl UserBackend for MediaStamps {
     }
     fn submit<'a>(
         &'a self,
-        context: Arc<UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<UserContext>,
         batch: UserBatch,
-    ) -> FsFuture<'a, Arc<CompletionFence>> {
+    ) -> FsFuture<'a, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         self.backend.submit(context, batch)
     }
 }
@@ -457,7 +457,10 @@ fn smoke_xe_mtl_media_gt1_engine_cycles_and_topology() -> TestResult {
     assert_eq!(guc.publication(), None);
     assert_eq!(guc.state(), MediaGucState::Stopping);
     assert_eq!(guc.error(), Some(MediaGucError::Gt(GtError::WakeLost)));
-    assert_eq!(guc.engine_cycles(now + 2, Engine::Vcs0, 1), Err(GtError::State));
+    assert_eq!(
+        guc.engine_cycles(now + 2, Engine::Vcs0, 1),
+        Err(GtError::State)
+    );
     let (_, polled) = media_until(&mut guc, &mw, &mut hw, now + 3, |p| {
         *p == Poll::Ready(Ok(MediaGucState::Stopped))
     });

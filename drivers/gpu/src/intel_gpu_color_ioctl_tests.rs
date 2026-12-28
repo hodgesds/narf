@@ -1007,7 +1007,7 @@ fn smoke_intel_native_non_color_close_restores_and_retires_owned_front() -> Test
         Some(weak)
     };
     #[cfg(not(target_arch = "x86_64"))]
-    let retained: Option<alloc::sync::Weak<crate::intel_gpu_gem::GemObject>> = {
+    let retained: Option<narf_lib::tcb_arena::TcbWeak<crate::intel_gpu_gem::GemObject>> = {
         let (observed, _, _) = run(queue.submit(
             7,
             observe(),

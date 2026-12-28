@@ -66,12 +66,12 @@ pub use event_irq::{intcapxt, EventIrq, EventIrqRoute, EVENT_IRQ_NAME};
 pub use irq::IrqAllocError;
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{compiler_fence, fence, AtomicBool, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::iommu::{Bdf, DirectMapping, IommuHw, IommuPerms, PageTableFormat};
 use crate::IoError;
@@ -504,7 +504,7 @@ struct EventStats {
     overflows: AtomicU64,
     /// Events seen, for the console cap.
     seen: AtomicU64,
-    recent: IrqSafeSpinLock<Vec<AmdViEvent>>,
+    recent: IrqSafeSpinLock<TcbVec<AmdViEvent>>,
 }
 
 // ── Units and the backend ──────────────────────────────────────────
@@ -585,17 +585,17 @@ struct IrqTable {
 /// table.
 pub struct AmdVi {
     dev_table: Block,
-    units: Vec<Unit>,
+    units: TcbVec<Unit>,
     /// Requester ID → unit index (`u8::MAX` = no unit; Linux
     /// `rlookup_table`).
-    rlookup: Vec<u8>,
+    rlookup: TcbVec<u8>,
     /// Requester ID → the ID the IOMMU sees (Linux `alias_table`).
-    alias: Vec<u16>,
+    alias: TcbVec<u16>,
     /// Requester ID → IVHD DTE setting flags.
-    acpi_flags: Vec<u8>,
-    unity: Vec<UnityRange>,
+    acpi_flags: TcbVec<u8>,
+    unity: TcbVec<UnityRange>,
     /// DTE owner per programmed requester ID: (domain ID, users).
-    owners: IrqSafeSpinLock<BTreeMap<u16, (u16, u32)>>,
+    owners: IrqSafeSpinLock<TcbVec<(u16, (u16, u32))>>,
     /// Per-domain mode entered: unattached DTEs are blocking and
     /// `attach_identity` must not re-open passthrough.
     unattached_blocked: AtomicBool,
@@ -604,10 +604,10 @@ pub struct AmdVi {
     ir: IrMode,
     /// Alias requester ID → interrupt table (Linux `irq_lookup_table`).
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-    irq_tables: IrqSafeSpinLock<BTreeMap<u16, IrqTable>>,
+    irq_tables: IrqSafeSpinLock<TcbVec<(u16, IrqTable)>>,
     /// IVHD special devices of segment 0: `(kind, handle, devid)`.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-    specials: Vec<(u8, u8, u16)>,
+    specials: TcbVec<(u8, u8, u16)>,
     /// How the units' PCI functions are reached, once the event-log
     /// interrupt is set (for resume).
     #[cfg(target_arch = "x86_64")]
@@ -847,7 +847,7 @@ impl AmdVi {
 
     /// The last few logged events, oldest first.
     pub fn recent_events(&self) -> Vec<AmdViEvent> {
-        self.events.recent.lock().clone()
+        self.events.recent.lock().iter().copied().collect()
     }
 
     /// Linux's identity domain (`set_dte_passthrough`): `bdf` and its alias
@@ -864,7 +864,10 @@ impl AmdVi {
         let mut cmds = [[0u32; 4]; 2];
         {
             let owners = self.owners.lock();
-            if ids[..n].iter().any(|d| owners.contains_key(d)) {
+            if ids[..n]
+                .iter()
+                .any(|d| owners.iter().any(|(id, _)| id == d))
+            {
                 return Err(IoError::DomainMismatch);
             }
             for (i, &d) in ids[..n].iter().enumerate() {
@@ -928,14 +931,18 @@ impl IommuHw for AmdVi {
         {
             let mut owners = self.owners.lock();
             for &d in &ids[..n] {
-                if let Some(&(dom, _)) = owners.get(&d) {
+                if let Some(&(_, (dom, _))) = owners.iter().find(|(id, _)| *id == d) {
                     if dom != domain_id {
                         return Err(IoError::DomainMismatch);
                     }
                 }
             }
             for &d in &ids[..n] {
-                owners.entry(d).or_insert((domain_id, 0)).1 += 1;
+                if let Some((_, (_, users))) = owners.iter_mut().find(|(id, _)| *id == d) {
+                    *users += 1;
+                } else {
+                    owners.push((d, (domain_id, 1)));
+                }
             }
         }
         let mut cmds = [[0u32; 4]; 2];
@@ -950,10 +957,10 @@ impl IommuHw for AmdVi {
             let mut owners = self.owners.lock();
             for &d in &ids[..n] {
                 self.write_dte(d, dte_blocked(self.initial(d)));
-                if let Some((_, users)) = owners.get_mut(&d) {
-                    *users -= 1;
-                    if *users == 0 {
-                        owners.remove(&d);
+                if let Some(at) = owners.iter().position(|(id, _)| *id == d) {
+                    owners[at].1 .1 -= 1;
+                    if owners[at].1 .1 == 0 {
+                        owners.remove(at);
                     }
                 }
             }
@@ -973,7 +980,7 @@ impl IommuHw for AmdVi {
         {
             let owners = self.owners.lock();
             for devid in 0..=u16::MAX {
-                if !owners.contains_key(&devid) {
+                if !owners.iter().any(|(id, _)| *id == devid) {
                     self.write_dte(devid, dte_blocked(self.initial(devid)));
                 }
             }
@@ -1003,22 +1010,25 @@ impl IommuHw for AmdVi {
         let mut cmds = Vec::with_capacity(3);
         {
             let mut owners = self.owners.lock();
-            if ids[..n]
-                .iter()
-                .any(|d| owners.get(d).is_none_or(|&(dom, _)| dom != domain_id))
-            {
+            if ids[..n].iter().any(|d| {
+                owners
+                    .iter()
+                    .find(|(id, _)| id == d)
+                    .is_none_or(|&(_, (dom, _))| dom != domain_id)
+            }) {
                 return Err(IoError::NotMapped);
             }
             for &d in &ids[..n] {
-                let last = match owners.get_mut(&d) {
-                    Some((_, users)) => {
-                        *users -= 1;
-                        *users == 0
+                let at = owners.iter().position(|(id, _)| *id == d);
+                let last = match at {
+                    Some(at) => {
+                        owners[at].1 .1 -= 1;
+                        owners[at].1 .1 == 0
                     }
                     None => false,
                 };
                 if last {
-                    owners.remove(&d);
+                    owners.remove(at.expect("last implies present"));
                     self.write_dte(d, dte_blocked(self.initial(d)));
                     cmds.push(cmd_inv_dte(d));
                 }
@@ -1199,12 +1209,15 @@ pub fn bring_up_ir(
     }
     let nomem = |_| BringUpError::NoMemory;
     let dev_table = Block::new(DEV_TABLE_ORDER).map_err(nomem)?;
-    let mut rlookup = alloc::vec![u8::MAX; DEV_TABLE_ENTRIES];
-    let mut alias: Vec<u16> = (0..=u16::MAX).collect();
-    let mut acpi_flags = alloc::vec![0u8; DEV_TABLE_ENTRIES];
+    let mut rlookup = TcbVec::new();
+    rlookup.resize(DEV_TABLE_ENTRIES, u8::MAX);
+    let mut alias: TcbVec<u16> = (0..=u16::MAX).collect();
+    let mut acpi_flags = TcbVec::new();
+    acpi_flags.resize(DEV_TABLE_ENTRIES, 0);
     let mut flagged = alloc::vec![false; DEV_TABLE_ENTRIES];
-    let mut specials = Vec::new();
-    let mut units = Vec::with_capacity(seg0.len());
+    let mut specials = TcbVec::new();
+    let mut units = TcbVec::new();
+    units.reserve(seg0.len());
     for (i, iv) in seg0.iter().enumerate() {
         for d in &iv.devices {
             for id in d.first..=d.last {
@@ -1282,17 +1295,17 @@ pub fn bring_up_ir(
             .filter(|r| r.pci_seg == 0)
             .copied()
             .collect(),
-        owners: IrqSafeSpinLock::new(BTreeMap::new()),
+        owners: IrqSafeSpinLock::new(TcbVec::new()),
         unattached_blocked: AtomicBool::new(false),
         dte_lock: IrqSafeSpinLock::new(()),
         events: EventStats {
             by_type: core::array::from_fn(|_| AtomicU64::new(0)),
             overflows: AtomicU64::new(0),
             seen: AtomicU64::new(0),
-            recent: IrqSafeSpinLock::new(Vec::new()),
+            recent: IrqSafeSpinLock::new(TcbVec::new()),
         },
         ir,
-        irq_tables: IrqSafeSpinLock::new(BTreeMap::new()),
+        irq_tables: IrqSafeSpinLock::new(TcbVec::new()),
         specials,
         #[cfg(target_arch = "x86_64")]
         evt_cfg: IrqSafeSpinLock::new(None),

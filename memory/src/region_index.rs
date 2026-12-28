@@ -14,8 +14,9 @@
 //! reallocates and copies the entire arena for each newly reached high-water
 //! mark.
 
-use alloc::vec::Vec;
 use core::cmp::Ordering;
+
+use narf_lib::tcb_arena::TcbVec;
 
 type Link = Option<usize>;
 
@@ -60,7 +61,7 @@ pub(crate) struct ReserveError;
 /// distinct-key insertions with [`Self::insert_reserved`] without allocation.
 #[derive(Clone, Debug)]
 pub(crate) struct RegionIndex<V> {
-    slots: Vec<Slot<V>>,
+    slots: TcbVec<Slot<V>>,
     root: Link,
     free_head: Link,
     free_len: usize,
@@ -78,7 +79,7 @@ impl<V> Default for RegionIndex<V> {
 impl<V> RegionIndex<V> {
     pub(crate) const fn new() -> Self {
         Self {
-            slots: Vec::new(),
+            slots: TcbVec::new(),
             root: None,
             free_head: None,
             free_len: 0,
@@ -107,7 +108,10 @@ impl<V> RegionIndex<V> {
         }
 
         let new_slots = additional.saturating_sub(self.free_len);
-        self.slots.try_reserve(new_slots).map_err(|_| ReserveError)
+        // TcbVec reserve is infallible; ReserveError remains for
+        // the test failure injection above.
+        self.slots.reserve(new_slots);
+        Ok(())
     }
 
     #[cfg(any(test, feature = "kernel-test"))]
@@ -656,6 +660,7 @@ mod tests {
     use super::*;
     use alloc::collections::BTreeMap;
     use alloc::vec;
+    use alloc::vec::Vec;
 
     fn assert_invariants<V>(map: &RegionIndex<V>) {
         fn walk<V>(map: &RegionIndex<V>, link: Link) -> (usize, i16, Option<u64>, Option<u64>) {

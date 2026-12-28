@@ -9,13 +9,16 @@
 //! The address tables of the IP stacks say which device has an address; there is
 //! no second table (`port->hlhead`) to keep equal to them.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use crate::tcb_map::TcbMap;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 use super::{
@@ -61,7 +64,7 @@ pub(super) struct PortState {
     pub(super) flags: u16,
     dev_id_start: u32,
     /// `ipvlans`, in the order of their creation.
-    pub(super) slaves: Vec<Slave>,
+    pub(super) slaves: TcbVec<Slave>,
 }
 
 impl PortState {
@@ -86,17 +89,16 @@ pub(super) struct Port {
     pub(super) dev: DevUid,
     /// The kernel's own name of the lower device.
     pub(super) dev_name: String,
-    pub(super) state: SharedRegistryLock<PortState>,
+    pub(super) state: IrqSafeSpinLock<PortState>,
     /// `backlog`: groups and broadcasts, of either direction.
-    backlog: SharedRegistryLock<VecDeque<Queued>>,
+    backlog: IrqSafeSpinLock<TcbDeque<Queued>>,
 }
 
-static PORTS: SharedRegistryLock<BTreeMap<DevUid, Arc<Port>>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static PORTS: IrqSafeSpinLock<TcbMap<DevUid, TcbArc<Port>>> = IrqSafeSpinLock::new(TcbMap::new());
 static NR_PORTS: AtomicUsize = AtomicUsize::new(0);
 
 /// `ipvlan_port_get_rcu`.
-pub(super) fn port_of(dev: DevUid) -> Option<Arc<Port>> {
+pub(super) fn port_of(dev: DevUid) -> Option<TcbArc<Port>> {
     if NR_PORTS.load(Ordering::Acquire) == 0 {
         return None;
     }
@@ -105,21 +107,21 @@ pub(super) fn port_of(dev: DevUid) -> Option<Arc<Port>> {
 
 /// `ipvlan_port_create`: `EINVAL` for a device that is not an Ethernet one,
 /// `EBUSY` for one with another `rx_handler`.
-pub(super) fn port_create(lower: &NetIfaceSnapshot) -> Result<Arc<Port>, i32> {
+pub(super) fn port_create(lower: &NetIfaceSnapshot) -> Result<TcbArc<Port>, i32> {
     if lower.hatype() != crate::raw_sock::ARPHRD_ETHER {
         return Err(super::EINVAL);
     }
     iface::netdev_rx_handler_register(&lower.name, ipvlan_handle_frame)?;
-    let port = Arc::new(Port {
+    let port = TcbArc::new(Port {
         dev: lower.uid,
         dev_name: lower.name.clone(),
-        state: SharedRegistryLock::new(PortState {
+        state: IrqSafeSpinLock::new(PortState {
             mode: IPVLAN_MODE_L3,
             flags: 0,
             dev_id_start: 1,
-            slaves: Vec::new(),
+            slaves: TcbVec::new(),
         }),
-        backlog: SharedRegistryLock::new(VecDeque::new()),
+        backlog: IrqSafeSpinLock::new(TcbDeque::new()),
     });
     let mut ports = PORTS.lock();
     ports.insert(lower.uid, port.clone());
@@ -453,10 +455,10 @@ fn ipvlan_process_multicast(_: WorkRef) {
 }
 
 fn process_backlogs() {
-    let ports: Vec<Arc<Port>> = PORTS.lock().values().cloned().collect();
+    let ports: Vec<TcbArc<Port>> = PORTS.lock().values().cloned().collect();
     for port in ports {
         let list = core::mem::take(&mut *port.backlog.lock());
-        for queued in &list {
+        for queued in list.iter() {
             port.process(queued);
         }
     }

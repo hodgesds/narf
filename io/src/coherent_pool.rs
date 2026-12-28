@@ -35,12 +35,11 @@
 extern crate alloc;
 
 use alloc::sync::Arc;
-use alloc::vec;
-use alloc::vec::Vec;
 use core::fmt;
 
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 use narf_memory::{PhysAddr, PAGE_SIZE};
 
 use crate::{Coherency, DmaBuffer, IoError};
@@ -64,7 +63,7 @@ pub struct CoherentPool {
     /// Kernel virtual base of the pool's mapping.
     virt: usize,
     /// One bit per page; set = allocated.
-    bitmap: IrqSafeSpinLock<Vec<u64>>,
+    bitmap: IrqSafeSpinLock<TcbVec<u64>>,
 }
 
 impl fmt::Debug for CoherentPool {
@@ -77,8 +76,14 @@ impl fmt::Debug for CoherentPool {
     }
 }
 
+fn zeroed_bitmap(pages: usize) -> TcbVec<u64> {
+    let mut bitmap = TcbVec::new();
+    bitmap.resize(pages.div_ceil(64), 0);
+    bitmap
+}
+
 /// Every reserved pool created so far, keyed by its physical range.
-static POOLS: IrqSafeSpinLock<Vec<Arc<CoherentPool>>> = IrqSafeSpinLock::new(Vec::new());
+static POOLS: IrqSafeSpinLock<TcbVec<Arc<CoherentPool>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 fn check_range(phys: u64, size: u64) -> Result<usize, IoError> {
     let page = PAGE_SIZE;
@@ -151,10 +156,10 @@ impl CoherentPool {
             phys,
             pages,
             virt,
-            bitmap: IrqSafeSpinLock::new(vec![0; pages.div_ceil(64)]),
+            bitmap: IrqSafeSpinLock::new(zeroed_bitmap(pages)),
         });
         for attempt in 0..4 {
-            narf_lib::sync::vec_reserve_outside_lock(&POOLS, 1);
+            narf_lib::sync::tcb_vec_reserve_outside_lock(&POOLS, 1);
             let install = {
                 let mut pools = POOLS.lock();
                 match check(&pools) {
@@ -196,7 +201,7 @@ impl CoherentPool {
             phys,
             pages,
             virt,
-            bitmap: IrqSafeSpinLock::new(vec![0; pages.div_ceil(64)]),
+            bitmap: IrqSafeSpinLock::new(zeroed_bitmap(pages)),
         }))
     }
 

@@ -56,6 +56,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::IoError;
 
@@ -1618,16 +1619,54 @@ static BACKEND: IrqSafeSpinLock<Option<&'static dyn IommuHw>> = IrqSafeSpinLock:
 static NEXT_DOMAIN_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
 /// BDFs currently pointed at a page table, with their domain ID.
-static ATTACHED: IrqSafeSpinLock<alloc::vec::Vec<(Bdf, u16)>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static ATTACHED: IrqSafeSpinLock<TcbVec<(Bdf, u16)>> = IrqSafeSpinLock::new(TcbVec::new());
+
+/// Ensure `lock`'s arena vec can take `additional` more
+/// elements without allocating under the lock (the tip
+/// pre-reserved shape, on arena storage): spare storage is
+/// allocated unlocked, elements move into it under the lock,
+/// and the emptied old storage drops after release. Bounded;
+/// on arena exhaustion the caller's push takes the ordinary
+/// allocating path.
+fn tcb_reserve_outside_lock<T>(lock: &IrqSafeSpinLock<TcbVec<T>>, additional: usize) {
+    for _ in 0..4 {
+        let (len, capacity) = {
+            let guard = lock.lock();
+            (guard.len(), guard.capacity())
+        };
+        let want = len.saturating_add(additional);
+        if capacity >= want {
+            return;
+        }
+        let mut spare = TcbVec::new();
+        if spare
+            .try_reserve_exact(want.max(capacity.saturating_mul(2)).max(4))
+            .is_err()
+        {
+            return;
+        }
+        let old = {
+            let mut guard = lock.lock();
+            if guard.capacity() >= guard.len().saturating_add(additional) {
+                return;
+            }
+            if spare.capacity() < guard.len().saturating_add(additional) {
+                continue;
+            }
+            spare.append(&mut guard);
+            core::mem::replace(&mut *guard, spare)
+        };
+        drop(old);
+        return;
+    }
+}
 
 /// ACS/IOMMU group of each requester, registered by `narf_bus`
 /// (`bus/src/iommu_group.rs`, the ACS topology owner) as groups are
 /// computed. `narf_io` cannot depend on `narf_bus`, so the grouping is
 /// pushed down here; a requester with no registered group is its own
 /// singleton group.
-static GROUP_OF: IrqSafeSpinLock<alloc::vec::Vec<(Bdf, u32)>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static GROUP_OF: IrqSafeSpinLock<TcbVec<(Bdf, u32)>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Record `bdf`'s IOMMU group (Linux `iommu_group_add_device`).
 /// Re-registering replaces the group; callers must do this before the
@@ -1648,7 +1687,7 @@ pub fn register_group_member(bdf: Bdf, group: u32) {
         }
         // Storage allocated with the registry lock released, then
         // the insert re-claimed under it.
-        narf_lib::sync::vec_reserve_outside_lock(&GROUP_OF, 1);
+        tcb_reserve_outside_lock(&GROUP_OF, 1);
     }
 }
 
@@ -1675,7 +1714,7 @@ struct DefaultDomain {
     /// `(requester, attach published)`: a member is claimed with
     /// `false` before its hardware attach runs unlocked, and only
     /// the claiming caller attaches it; peers wait for `true`.
-    members: alloc::vec::Vec<(Bdf, bool)>,
+    members: TcbVec<(Bdf, bool)>,
 }
 
 /// Default DMA domain per IOMMU group (Linux
@@ -1683,8 +1722,8 @@ struct DefaultDomain {
 /// distinguish (one ACS-alias group) share one page table, because
 /// separate tables would advertise an isolation boundary the topology
 /// does not provide (#4016).
-static DEFAULT_DOMAINS: IrqSafeSpinLock<alloc::vec::Vec<DefaultDomain>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static DEFAULT_DOMAINS: IrqSafeSpinLock<TcbVec<DefaultDomain>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// Claim flag for the per-domain mode flip: exactly one caller runs
 /// the backend's `block_unattached` invalidation wait, and it runs
@@ -1869,7 +1908,7 @@ pub fn default_domain(bdf: Bdf) -> Result<alloc::sync::Arc<IommuDomain>, IoError
         // No domain yet: build it unlocked, claim the registry slot
         // with pre-reserved storage, then attach unlocked.
         let domain = alloc::sync::Arc::new(IommuDomain::new(alloc_domain_id()?));
-        narf_lib::sync::vec_reserve_outside_lock(&DEFAULT_DOMAINS, 1);
+        tcb_reserve_outside_lock(&DEFAULT_DOMAINS, 1);
         let claimed = {
             let mut defaults = DEFAULT_DOMAINS.lock();
             let raced = defaults.iter().any(|e| match (e.group, group) {
@@ -1883,9 +1922,9 @@ pub fn default_domain(bdf: Bdf) -> Result<alloc::sync::Arc<IommuDomain>, IoError
                 // Storage was pre-reserved above; if a peer consumed
                 // it (or the heap could not reserve), this push is
                 // the bounded allocating fallback, not a retry loop.
-                let mut members = alloc::vec::Vec::new();
+                let mut members = TcbVec::new();
                 // Member storage for the group, allocated before the
-                // push; a reserve failure leaves a Vec that grows
+                // push; a reserve failure leaves a vec that grows
                 // on a later claim instead of failing creation.
                 let _ = members.try_reserve_exact(4);
                 members.push((bdf, false));
@@ -1949,7 +1988,7 @@ fn claim_default_member(group: Option<u32>, bdf: Bdf) -> bool {
             }
             entry.members.len()
         };
-        let mut spare = alloc::vec::Vec::new();
+        let mut spare = TcbVec::new();
         if spare
             .try_reserve_exact(spare_needed.saturating_mul(2).max(4))
             .is_err()
@@ -1997,7 +2036,7 @@ fn remove_default_member(bdf: Bdf) {
         for entry in defaults.iter_mut() {
             entry.members.retain(|(b, _)| *b != bdf);
         }
-        let mut removed = alloc::vec::Vec::new();
+        let mut removed = TcbVec::new();
         let mut i = 0;
         while i < defaults.len() {
             if defaults[i].members.is_empty() {
@@ -2156,7 +2195,7 @@ struct IoPageTable {
     coherent: bool,
     root: u64,
     /// Every table frame including `root`, for teardown.
-    frames: alloc::vec::Vec<u64>,
+    frames: TcbVec<u64>,
 }
 
 impl IoPageTable {
@@ -2164,7 +2203,7 @@ impl IoPageTable {
         // Built with no paging lock held (see `ensure_paging`): the
         // root frame and the frames Vec storage allocate here.
         let root = Self::alloc_table_frame(coherent)?;
-        let mut frames = alloc::vec::Vec::new();
+        let mut frames = TcbVec::new();
         if frames.try_reserve_exact(16).is_err() {
             free_table_frames(alloc::vec![root]);
             return Err(IoError::NoMemory);
@@ -2268,9 +2307,9 @@ impl IoPageTable {
     /// unlocked and retries the install.
     fn adopt_frames_storage(
         &mut self,
-        spare: alloc::vec::Vec<u64>,
+        spare: TcbVec<u64>,
         additional: usize,
-    ) -> (Option<alloc::vec::Vec<u64>>, Option<alloc::vec::Vec<u64>>) {
+    ) -> (Option<TcbVec<u64>>, Option<TcbVec<u64>>) {
         if self.frames.capacity() >= self.frames.len().saturating_add(additional) {
             return (None, Some(spare));
         }
@@ -2414,7 +2453,7 @@ struct Paging {
     iova: crate::iova::IovaAllocator,
     iova_bits: u8,
     retain_tables: bool,
-    attached: alloc::vec::Vec<(Bdf, AttachState)>,
+    attached: TcbVec<(Bdf, AttachState)>,
 }
 
 #[derive(Clone, Copy)]
@@ -2445,7 +2484,7 @@ impl Paging {
             iova,
             iova_bits,
             retain_tables: false,
-            attached: alloc::vec::Vec::new(),
+            attached: TcbVec::new(),
         })
     }
 
@@ -2635,7 +2674,7 @@ impl IommuDomain {
         pages: u64,
         perms: IommuPerms,
         spare: &mut alloc::vec::Vec<u64>,
-        storage: &mut Option<alloc::vec::Vec<u64>>,
+        storage: &mut Option<TcbVec<u64>>,
     ) -> Result<Result<(), IoError>, ()> {
         let mut guard = self.paging.lock();
         let Some(p) = guard.as_mut() else {
@@ -2766,8 +2805,8 @@ impl IommuDomain {
             let direct = hw.direct_mappings(bdf);
             // Pre-reserve registry storage unlocked so the claim
             // pushes below do not allocate under either lock.
-            narf_lib::sync::vec_reserve_outside_lock(&ATTACHED, 1);
-            let mut attached_storage: Option<alloc::vec::Vec<(Bdf, AttachState)>> = None;
+            tcb_reserve_outside_lock(&ATTACHED, 1);
+            let mut attached_storage: Option<TcbVec<(Bdf, AttachState)>> = None;
             let mut claim_attempts = 0u32;
             loop {
                 claim_attempts += 1;
@@ -2803,12 +2842,12 @@ impl IommuDomain {
                 if claim.is_some() {
                     break;
                 }
-                narf_lib::sync::vec_reserve_outside_lock(&ATTACHED, 1);
+                tcb_reserve_outside_lock(&ATTACHED, 1);
                 // Grow the domain's attached storage the same way:
-                // swap in a bigger Vec allocated unlocked.
+                // swap in a bigger vec allocated unlocked.
                 if attached_storage.is_none() {
                     let len = self.paging.lock().as_ref().map_or(0, |p| p.attached.len());
-                    let mut spare = alloc::vec::Vec::new();
+                    let mut spare = TcbVec::new();
                     if spare
                         .try_reserve_exact(len.saturating_mul(2).max(4))
                         .is_ok()
@@ -2863,7 +2902,7 @@ impl IommuDomain {
                                 // allocate a bigger one unlocked.
                                 let len =
                                     self.paging.lock().as_ref().map_or(0, |p| p.pt.frames.len());
-                                let mut bigger = alloc::vec::Vec::new();
+                                let mut bigger = TcbVec::new();
                                 if bigger
                                     .try_reserve_exact(len.saturating_add(worst).max(16))
                                     .is_err()
@@ -2911,7 +2950,7 @@ impl IommuDomain {
         &self,
         m: DirectMapping,
         spare: &mut alloc::vec::Vec<u64>,
-        storage: &mut Option<alloc::vec::Vec<u64>>,
+        storage: &mut Option<TcbVec<u64>>,
     ) -> Result<Result<(), IoError>, ()> {
         let mut guard = self.paging.lock();
         let Some(p) = guard.as_mut() else {
@@ -3104,7 +3143,7 @@ impl IommuDomain {
         };
         // Install the leaves under the lock, from pre-allocated
         // frames and pre-reserved frames storage.
-        let mut storage: Option<alloc::vec::Vec<u64>> = None;
+        let mut storage: Option<TcbVec<u64>> = None;
         let installed = loop {
             match self.install_leaves(pfn, phys_base, pages, perms, &mut spare, &mut storage) {
                 Ok(result) => break result,
@@ -3137,7 +3176,7 @@ impl IommuDomain {
                             Err(e) => break Err(e),
                         }
                     }
-                    let mut bigger = alloc::vec::Vec::new();
+                    let mut bigger = TcbVec::new();
                     if bigger
                         .try_reserve_exact(frames_len.saturating_add(need_tables).max(16))
                         .is_err()

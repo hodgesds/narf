@@ -25,11 +25,12 @@
 //! reply), so lookup from either side finds the same entry — matches
 //! `__nf_conntrack_find()` in `net/netfilter/nf_conntrack_core.c:790`.
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use crate::tcb_map::TcbMap;
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::conntrack::{self as sysctl, timeout_ns, Tunables};
 
 use super::filter::Filter;
@@ -95,7 +96,7 @@ pub fn set_max_from_ram(ram_bytes: u64) {
 }
 
 /// A tracked flow (`struct nf_conn`).
-type Flow<A> = Arc<SharedRegistryLock<ConntrackEntry<A>>>;
+type Flow<A> = Arc<IrqSafeSpinLock<ConntrackEntry<A>>>;
 
 /// `skb->_nfct`: the flow that a packet is of, and how it is
 /// (`enum ip_conntrack_info`).
@@ -337,11 +338,11 @@ struct Flows<A> {
     count: Count,
     /// Tuple → Entry id. Both `original` and `reply` tuples are keyed
     /// to the same id so a lookup from either side finds the flow.
-    by_tuple: BTreeMap<Tuple<A>, u64>,
+    by_tuple: TcbMap<Tuple<A>, u64>,
     /// Entry storage, oldest flow first.
-    by_id: BTreeMap<u64, Flow<A>>,
+    by_id: TcbMap<u64, Flow<A>>,
     /// The ids of the flows whose source is translated (`nf_nat_bysource`).
-    by_source: BTreeSet<(Source<A>, u64)>,
+    by_source: TcbMap<(Source<A>, u64), ()>,
     /// Where the next [`Self::sweep`] begins.
     cursor: u64,
 }
@@ -390,9 +391,9 @@ impl<A: Address> Flows<A> {
     const fn new(count: Count) -> Self {
         Self {
             count,
-            by_tuple: BTreeMap::new(),
-            by_id: BTreeMap::new(),
-            by_source: BTreeSet::new(),
+            by_tuple: TcbMap::new(),
+            by_id: TcbMap::new(),
+            by_source: TcbMap::new(),
             cursor: 0,
         }
     }
@@ -467,11 +468,11 @@ impl<A: Address> Flows<A> {
 /// Connection-tracking table of the flows between addresses `A`.
 #[derive(Debug)]
 pub struct Conntrack<A = [u8; 4]> {
-    flows: SharedRegistryLock<Flows<A>>,
+    flows: IrqSafeSpinLock<Flows<A>>,
     /// The id of the next flow.
     next_id: AtomicU64,
     /// The latest packets to leave through loopback, oldest first.
-    looped: SharedRegistryLock<VecDeque<Looped<A>>>,
+    looped: IrqSafeSpinLock<VecDeque<Looped<A>>>,
     /// Hard cap on simultaneous entries; 0 is `nf_conntrack_max`.
     max_entries: usize,
     /// The timeouts and switches of the table's network namespace.
@@ -500,9 +501,9 @@ impl<A: Address> Conntrack<A> {
 
     const fn counted(max_entries: usize, count: Count, sysctl: sysctl::Namespace) -> Self {
         Self {
-            flows: SharedRegistryLock::new(Flows::new(count)),
+            flows: IrqSafeSpinLock::new(Flows::new(count)),
             next_id: AtomicU64::new(1),
-            looped: SharedRegistryLock::new(VecDeque::new()),
+            looped: IrqSafeSpinLock::new(VecDeque::new()),
             max_entries,
             sysctl,
         }
@@ -539,12 +540,13 @@ impl<A: Address> Conntrack<A> {
     /// the source of `original` leaves `address` from.
     pub(super) fn port_of_source(&self, original: &Tuple<A>, address: A) -> Option<u16> {
         let source = source(original);
-        let flows = self.flows.lock();
+        let guard = self.flows.lock();
+        let flows = &*guard;
         flows
             .by_source
             .range((source, 0)..=(source, u64::MAX))
             .take(SWEEP)
-            .find_map(|(_, id)| {
+            .find_map(|((_, id), _)| {
                 let (_, reply) = tuples(flows.by_id.get(id)?);
                 (reply.dst_ip == address).then_some(reply.dst_port)
             })
@@ -646,7 +648,7 @@ impl<A: Address> Conntrack<A> {
     fn new_flow(&self, original: Tuple<A>, tcp: Option<TcpTrack>, now_ns: u64) -> Flow<A> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let entry = ConntrackEntry::new(id, original, tcp, &self.sysctl, now_ns);
-        Arc::new(SharedRegistryLock::new(entry))
+        Arc::new(IrqSafeSpinLock::new(entry))
     }
 
     /// `__nf_conntrack_confirm`: from now on both tuples of `flow` find it. When
@@ -689,7 +691,7 @@ impl<A: Address> Conntrack<A> {
         flows.by_tuple.insert(original, id);
         flows.by_tuple.insert(reply, id);
         if reply != original.invert() {
-            flows.by_source.insert((source(&original), id));
+            flows.by_source.insert((source(&original), id), ());
         }
         flows.by_id.insert(id, flow.clone());
         Ok(())

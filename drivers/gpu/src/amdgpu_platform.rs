@@ -2182,7 +2182,13 @@ async fn prepare_graphics_hibernate() -> Result<(), narf_power::device_pm::Devic
 pub(crate) async fn evict_for_hibernation(
     gate: &crate::amdgpu_gem::PlacementGuard,
     heap: Option<crate::amdgpu_gem::VramHeap>,
-) -> Result<Vec<(Arc<crate::amdgpu_gem::GemObject>, u64)>, narf_filesystem::FsError> {
+) -> Result<
+    Vec<(
+        narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+        u64,
+    )>,
+    narf_filesystem::FsError,
+> {
     let card = gate.card();
     crate::amdgpu_gem::unregister_vram_heap(card);
     let (touched, evicted) = crate::amdgpu_gem::evict_all(gate).await;
@@ -2202,7 +2208,10 @@ pub(crate) async fn evict_for_hibernation(
 /// back now.
 async fn quiesce_graphics(
     next: GraphicsPm,
-    evicted: Vec<(Arc<crate::amdgpu_gem::GemObject>, u64)>,
+    evicted: Vec<(
+        narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+        u64,
+    )>,
 ) {
     use core::fmt::Write as _;
     let mut guard = DISPLAY.lock().await;
@@ -3139,7 +3148,10 @@ struct Display {
     graphics_pm: GraphicsPm,
     /// The client buffers a hibernation moved out of the carve-out, with
     /// the allowed domains to put back at resume.
-    evicted: Vec<(Arc<crate::amdgpu_gem::GemObject>, u64)>,
+    evicted: Vec<(
+        narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+        u64,
+    )>,
 }
 static DISPLAY: narf_lib::mutex::SharedMutex<Option<Display>> =
     narf_lib::mutex::SharedMutex::new(None);

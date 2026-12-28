@@ -582,13 +582,7 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
         ctx.set_return(match remount(&target, flags, mnt_flags, &data) {
             Ok(()) => SyscallReturn::ok(0),
             Err(errno) => {
-                pressure_ns_diag::report(
-                    "mount-remount",
-                    errno,
-                    &target,
-                    flags,
-                    Some(&target_raw),
-                );
+                pressure_ns_diag::report("mount-remount", errno, &target, flags, Some(&target_raw));
                 errno_ret(errno)
             }
         });

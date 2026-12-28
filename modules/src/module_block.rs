@@ -24,10 +24,7 @@
 //! disk before the bus context and module text go away; [`retire_token`]
 //! does the same for one device when the bus retires its context.
 
-use alloc::boxed::Box;
-use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_block::registry::{BlockCaps, BlockDeviceSync, BlockIoError};
@@ -92,11 +89,14 @@ struct Active {
     copying: bool,
 }
 
-static DISKS: IrqSafeSpinLock<Vec<Arc<Disk>>> = IrqSafeSpinLock::new(Vec::new());
-static ACTIVE: IrqSafeSpinLock<Vec<Active>> = IrqSafeSpinLock::new(Vec::new());
+static DISKS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<Disk>>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+static ACTIVE: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Active>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 /// Interned disk names. The block registry keys on `&'static str`; reusing
 /// the leaked string keeps load/unload cycles from leaking more.
-static NAMES: IrqSafeSpinLock<Vec<&'static str>> = IrqSafeSpinLock::new(Vec::new());
+static NAMES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<&'static str>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 fn intern(name: &str) -> &'static str {
@@ -104,7 +104,7 @@ fn intern(name: &str) -> &'static str {
     if let Some(existing) = names.iter().find(|n| **n == name) {
         return existing;
     }
-    let leaked: &'static str = Box::leak(String::from(name).into_boxed_str());
+    let leaked: &'static str = crate::leak_tcb_str(name);
     names.push(leaked);
     leaked
 }
@@ -181,7 +181,7 @@ pub(crate) fn register_unchecked(owner: u64, token: u64, name: &[u8], spec: Disk
         {
             return EEXIST;
         }
-        let disk = Arc::new(Disk {
+        let disk = narf_lib::tcb_arena::TcbArc::new(Disk {
             owner,
             token,
             name: intern(name),
@@ -194,12 +194,12 @@ pub(crate) fn register_unchecked(owner: u64, token: u64, name: &[u8], spec: Disk
             alive: AtomicBool::new(true),
             busy: AtomicBool::new(false),
         });
-        disks.push(Arc::clone(&disk));
+        disks.push(disk.clone());
         disk
     };
     // Outside the lock: registration may read the disk (disk policy), which
     // re-enters this module's request callback.
-    narf_block::register_block_device(disk.name, Arc::new(ModuleDisk(Arc::clone(&disk))));
+    narf_block::register_block_device(disk.name, Arc::new(ModuleDisk(disk.clone())));
     0
 }
 
@@ -295,12 +295,12 @@ pub fn retire_token(owner: u64, token: u64) {
 }
 
 fn retire_where(matches: impl Fn(&Disk) -> bool, why: &str) {
-    let retired: Vec<Arc<Disk>> = {
+    let retired: narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<Disk>> = {
         let mut disks = DISKS.lock();
-        let mut retired = Vec::new();
+        let mut retired = narf_lib::tcb_arena::TcbVec::new();
         disks.retain(|d| {
             if matches(d) {
-                retired.push(Arc::clone(d));
+                retired.push(d.clone());
                 false
             } else {
                 true
@@ -336,7 +336,7 @@ fn errno_to_io(rc: i32) -> BlockIoError {
     }
 }
 
-struct ModuleDisk(Arc<Disk>);
+struct ModuleDisk(narf_lib::tcb_arena::TcbArc<Disk>);
 
 impl core::fmt::Debug for ModuleDisk {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

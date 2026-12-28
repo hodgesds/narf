@@ -16,8 +16,9 @@ const CARD: u32 = 0xfee6;
 
 /// Address spaces the substitute VM hook revokes, plus a one-shot request
 /// to add a fence after preflight but before the freeze.
-static SPACES: SharedRegistryLock<Vec<Arc<AddressSpace>>> = SharedRegistryLock::new(Vec::new());
-static LATE_FENCE: SharedRegistryLock<Option<Arc<GemObject>>> = SharedRegistryLock::new(None);
+static SPACES: IrqSafeSpinLock<Vec<Arc<AddressSpace>>> = IrqSafeSpinLock::new(Vec::new());
+static LATE_FENCE: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbArc<GemObject>>> =
+    IrqSafeSpinLock::new(None);
 
 #[derive(Debug)]
 struct Signalled;
@@ -162,7 +163,7 @@ fn translated(space: &AddressSpace, va: u64) -> Option<(u64, bool)> {
     }
 }
 
-fn relocate(object: &Arc<GemObject>, to_vram: bool) -> Result<(), FsError> {
+fn relocate(object: &narf_lib::tcb_arena::TcbArc<GemObject>, to_vram: bool) -> Result<(), FsError> {
     narf_scheduler::block_on_spin(async {
         let gate = lock_placement(CARD).await;
         crate::amdgpu_vm::relocate(&gate, object, to_vram).await
@@ -269,7 +270,7 @@ fn rdna2_cpu_mappings_revoke_rebind_and_refuse_pins() -> TestResult {
                 || !gpu_follows
                 || object.load_u64(16) != Some(0x1111_2222)
                 || object.load_u64(8192 + 8) != Some(0x3333_4444)
-                || !Arc::ptr_eq(&state.object(handle).unwrap(), &object)
+                || !narf_lib::tcb_arena::TcbArc::ptr_eq(&state.object(handle).unwrap(), &object)
                 || frames.iter().any(|&frame| alias_count(frame) == 0)
             {
                 use core::fmt::Write;

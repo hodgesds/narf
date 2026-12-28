@@ -127,8 +127,8 @@ fn unsupported_or_failed_opregion_operations_never_become_success() -> Result<()
     // access error, not a namespace read of Integer(0).
     crate::push_field_node(crate::shared::SharedString::from("\\ZRG0.LOST"));
     crate::oregion::register_field(crate::oregion::FieldInfo {
-        path: crate::shared::SharedString::from("\\ZRG0.LOST"),
-        region_path: crate::shared::SharedString::from("\\ZRG0.NONE"),
+        path: narf_lib::tcb_arena::TcbString::copy_from_str("\\ZRG0.LOST"),
+        region_path: narf_lib::tcb_arena::TcbString::copy_from_str("\\ZRG0.NONE"),
         bit_offset: 0,
         bit_length: 8,
         access_kind: 1,

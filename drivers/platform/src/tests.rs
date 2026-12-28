@@ -663,14 +663,14 @@ fn smoke_thinkpad_fan_is_left_to_the_ec() -> TestResult {
             .write(0xAA);
     }
     register_region(OpRegionInfo {
-        path: narf_aml::SharedString::from(r"\_SB.PCI0.LPC0.EC0.ECRM"),
+        path: alloc::string::String::from(r"\_SB.PCI0.LPC0.EC0.ECRM").into(),
         space: RegionSpace::SystemMemory,
         offset: addr,
         length: 0x100,
     });
     register_field(FieldInfo {
-        path: narf_aml::SharedString::from(THINKPAD_HFSP_PATH),
-        region_path: narf_aml::SharedString::from(r"\_SB.PCI0.LPC0.EC0.ECRM"),
+        path: alloc::string::String::from(THINKPAD_HFSP_PATH).into(),
+        region_path: alloc::string::String::from(r"\_SB.PCI0.LPC0.EC0.ECRM").into(),
         bit_offset: (THINKPAD_HFSP_OFFSET * 8) as u64,
         bit_length: 8,
         access_kind: 1, // ByteAcc

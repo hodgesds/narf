@@ -55,7 +55,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_drivers_usbpd::acpi_glue::{acpi_child_nodes, acpi_find_child_device};
 use narf_drivers_usbpd::dp_gpu_bridge::{DpBridgeError, Fwnode};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::intel_gpu_ddi::Ddi;
 use crate::intel_gpu_vbt::{Vbt, VbtEncoder, VbtPlatform};
@@ -148,17 +148,17 @@ pub fn assign_connector_fwnodes(
 #[derive(Debug)]
 struct OobState {
     /// The connector list, from the VBT.
-    connectors: Vec<IntelConnector>,
+    connectors: narf_lib::tcb_arena::TcbVec<IntelConnector>,
     /// `connector->fwnode` per connector, once assigned.
-    fwnodes: Option<Vec<Option<Fwnode>>>,
+    fwnodes: Option<narf_lib::tcb_arena::TcbVec<Option<Fwnode>>>,
     /// `hotplug.oob_hotplug_last_state`, by port.
     last_state: u32,
     /// `hotplug.event_bits`, by port.
     event_bits: u32,
 }
 
-static OOB: SharedRegistryLock<OobState> = SharedRegistryLock::new(OobState {
-    connectors: Vec::new(),
+static OOB: IrqSafeSpinLock<OobState> = IrqSafeSpinLock::new(OobState {
+    connectors: narf_lib::tcb_arena::TcbVec::new(),
     fwnodes: None,
     last_state: 0,
     event_bits: 0,
@@ -179,7 +179,7 @@ pub(crate) fn install_vbt(vbt: Option<(&Vbt, VbtPlatform)>) {
         setup_outputs(&vbt.encoders(platform))
     });
     let mut s = OOB.lock();
-    s.connectors = connectors;
+    s.connectors = connectors.into_iter().collect();
     s.fwnodes = None;
 }
 
@@ -207,8 +207,8 @@ fn ensure_assigned() {
     };
     let fwnodes = assign_connector_fwnodes(&connectors, &children, integrated.as_ref());
     let mut s = OOB.lock();
-    if s.fwnodes.is_none() && s.connectors == connectors {
-        s.fwnodes = Some(fwnodes);
+    if s.fwnodes.is_none() && s.connectors.as_slice() == connectors.as_slice() {
+        s.fwnodes = Some(fwnodes.into_iter().collect());
     }
 }
 

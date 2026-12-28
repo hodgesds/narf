@@ -1533,11 +1533,11 @@ mod tests {
     use super::*;
     use alloc::sync::Arc;
     use narf_kernel_test::{kernel_test_in, TestResult};
-    use narf_lib::sync::SharedRegistryLock;
+    use narf_lib::sync::IrqSafeSpinLock;
     #[derive(Debug)]
     struct Model(
-        SharedRegistryLock<Settings>,
-        SharedRegistryLock<alloc::vec::Vec<FlowRule>>,
+        IrqSafeSpinLock<Settings>,
+        IrqSafeSpinLock<alloc::vec::Vec<FlowRule>>,
     );
     impl crate::iface::DeviceControl for Model {
         fn configure(&self, _: &crate::iface::DeviceConfig) -> Result<()> {
@@ -1598,8 +1598,8 @@ mod tests {
     fn setup() -> (Interface, Arc<Model>) {
         let name = crate::iface::register("nic-control%d", [2, 1, 2, 3, 4, 5], send);
         let m = Arc::new(Model(
-            SharedRegistryLock::new(defaults()),
-            SharedRegistryLock::new(alloc::vec::Vec::new()),
+            IrqSafeSpinLock::new(defaults()),
+            IrqSafeSpinLock::new(alloc::vec::Vec::new()),
         ));
         crate::iface::set_device_control(&name, m.clone());
         (Interface(name), m)
@@ -2488,7 +2488,7 @@ mod tests {
     /// 8 queues, 32..=8184 descriptors in multiples of 8, 64-entry RSS
     /// table, WAKE_MAGIC | WAKE_PHY, no `get_channels`).
     #[derive(Debug)]
-    struct Multigig(SharedRegistryLock<Settings>, SharedRegistryLock<Coalesce>);
+    struct Multigig(IrqSafeSpinLock<Settings>, IrqSafeSpinLock<Coalesce>);
     fn multigig_bounds() -> SettingsBounds {
         let ring = RingBounds {
             min: 32,
@@ -2638,8 +2638,8 @@ mod tests {
         crate::iface::set_device_control(
             &name.0,
             Arc::new(Multigig(
-                SharedRegistryLock::new(s),
-                SharedRegistryLock::new(Coalesce::default()),
+                IrqSafeSpinLock::new(s),
+                IrqSafeSpinLock::new(Coalesce::default()),
             )),
         );
         // GLINKSETTINGS: driver masks verbatim in 4-word masks
@@ -2757,8 +2757,8 @@ mod tests {
             send,
         ));
         let m = Arc::new(Multigig(
-            SharedRegistryLock::new(defaults()),
-            SharedRegistryLock::new(Coalesce {
+            IrqSafeSpinLock::new(defaults()),
+            IrqSafeSpinLock::new(Coalesce {
                 rx_usecs: 256,
                 tx_usecs: 512,
                 ..Coalesce::default()
@@ -2841,7 +2841,7 @@ mod tests {
     /// (`AQ_RX_MAX_RXNFC_LOC` = 39), no table size in `data`, -EINVAL for
     /// an absent rule, -EEXIST for a duplicate match (`aq_match_filter`).
     #[derive(Debug)]
-    struct Classifier(SharedRegistryLock<Vec<FlowRule>>);
+    struct Classifier(IrqSafeSpinLock<Vec<FlowRule>>);
     impl crate::iface::DeviceControl for Classifier {
         fn configure(&self, _: &crate::iface::DeviceConfig) -> Result<()> {
             Ok(())
@@ -2902,7 +2902,7 @@ mod tests {
             [2, 9, 9, 9, 9, 3],
             send,
         ));
-        let m = Arc::new(Classifier(SharedRegistryLock::new(Vec::new())));
+        let m = Arc::new(Classifier(IrqSafeSpinLock::new(Vec::new())));
         crate::iface::set_device_control(&name.0, m.clone());
         let put64 = |b: &mut [u8], at: usize, v: u64| {
             b[at..at + 8].copy_from_slice(&v.to_ne_bytes());
@@ -3020,8 +3020,8 @@ mod tests {
     /// shaped hooks recording every call.
     #[derive(Debug)]
     struct FeatureNic {
-        sets: SharedRegistryLock<Vec<(u64, u64)>>,
-        vlans: SharedRegistryLock<Vec<(bool, u16)>>,
+        sets: IrqSafeSpinLock<Vec<(u64, u64)>>,
+        vlans: IrqSafeSpinLock<Vec<(bool, u16)>>,
         fail: core::sync::atomic::AtomicBool,
     }
     impl crate::iface::DeviceControl for FeatureNic {
@@ -3071,8 +3071,8 @@ mod tests {
             send,
         ));
         let m = Arc::new(FeatureNic {
-            sets: SharedRegistryLock::new(Vec::new()),
-            vlans: SharedRegistryLock::new(Vec::new()),
+            sets: IrqSafeSpinLock::new(Vec::new()),
+            vlans: IrqSafeSpinLock::new(Vec::new()),
             fail: core::sync::atomic::AtomicBool::new(false),
         });
         crate::iface::set_device_control(&name.0, m.clone());
@@ -3194,7 +3194,7 @@ mod tests {
     #[derive(Debug)]
     struct VlanNic {
         /// `(add?, vid)` for every driver call, failed adds included.
-        calls: SharedRegistryLock<Vec<(bool, u16)>>,
+        calls: IrqSafeSpinLock<Vec<(bool, u16)>>,
         /// `vlan_rx_add_vid` of this VID fails with -EIO (0: none).
         fail_vid: core::sync::atomic::AtomicU16,
         present: core::sync::atomic::AtomicBool,
@@ -3241,7 +3241,7 @@ mod tests {
             send,
         ));
         let m = Arc::new(VlanNic {
-            calls: SharedRegistryLock::new(Vec::new()),
+            calls: IrqSafeSpinLock::new(Vec::new()),
             fail_vid: core::sync::atomic::AtomicU16::new(0),
             present: core::sync::atomic::AtomicBool::new(true),
         });
@@ -3339,7 +3339,7 @@ mod tests {
     /// `aq_ndo_setup_tc`-shaped mqprio offload: power-of-two TC counts up
     /// to 8, four queues per TC written back into the queue layout.
     #[derive(Debug)]
-    struct TcNic(SharedRegistryLock<Vec<Mqprio>>);
+    struct TcNic(IrqSafeSpinLock<Vec<Mqprio>>);
     impl crate::iface::DeviceControl for TcNic {
         fn configure(&self, _: &crate::iface::DeviceConfig) -> Result<()> {
             Ok(())
@@ -3395,7 +3395,7 @@ mod tests {
     }
     fn smoke_rtnetlink_mqprio_offload() -> TestResult {
         let name = Interface(crate::iface::register("mqprio%d", [2, 9, 9, 9, 9, 5], send));
-        let m = Arc::new(TcNic(SharedRegistryLock::new(Vec::new())));
+        let m = Arc::new(TcNic(IrqSafeSpinLock::new(Vec::new())));
         crate::iface::set_device_control(&name.0, m.clone());
         let Some(ifindex) = crate::netlink_route::ifindex_for_name(&name.0) else {
             return TestResult::Fail("no ifindex");
@@ -3495,8 +3495,8 @@ mod tests {
     /// and a 2 Hz software-blinked identify LED.
     #[derive(Debug)]
     struct PhyNic {
-        tunables: SharedRegistryLock<[u32; 2]>,
-        leds: SharedRegistryLock<Vec<PhysIdState>>,
+        tunables: IrqSafeSpinLock<[u32; 2]>,
+        leds: IrqSafeSpinLock<Vec<PhysIdState>>,
         blink_hz: u32,
     }
     impl crate::iface::DeviceControl for PhyNic {
@@ -3544,8 +3544,8 @@ mod tests {
     fn smoke_ethtool_phy_tunables_module_eeprom_phys_id() -> TestResult {
         let name = Interface(crate::iface::register("phyctl%d", [2, 9, 9, 9, 9, 6], send));
         let m = Arc::new(PhyNic {
-            tunables: SharedRegistryLock::new([3, 0]),
-            leds: SharedRegistryLock::new(Vec::new()),
+            tunables: IrqSafeSpinLock::new([3, 0]),
+            leds: IrqSafeSpinLock::new(Vec::new()),
             blink_hz: 2,
         });
         crate::iface::set_device_control(&name.0, m.clone());
@@ -3676,7 +3676,7 @@ mod tests {
     /// `aq_ndev_hwtstamp_set` / `_get`: PTPv2 filters coerce to
     /// PTP_V2_EVENT; others are -ERANGE.
     #[derive(Debug)]
-    struct TstampNic(SharedRegistryLock<HwTstampConfig>);
+    struct TstampNic(IrqSafeSpinLock<HwTstampConfig>);
     impl crate::iface::DeviceControl for TstampNic {
         fn configure(&self, _: &crate::iface::DeviceConfig) -> Result<()> {
             Ok(())
@@ -3713,9 +3713,7 @@ mod tests {
         let name = Interface(crate::iface::register("tstamp%d", [2, 9, 9, 9, 9, 7], send));
         crate::iface::set_device_control(
             &name.0,
-            Arc::new(TstampNic(
-                SharedRegistryLock::new(HwTstampConfig::default()),
-            )),
+            Arc::new(TstampNic(IrqSafeSpinLock::new(HwTstampConfig::default()))),
         );
         let req = |tx_type, rx_filter| HwTstampConfig {
             flags: 0,
@@ -3763,10 +3761,7 @@ mod tests {
     /// Overrides every per-op set hook and records the calls; `settings()`
     /// follows what the hooks stored (`get_wol` / `get_ringparam` ...).
     #[derive(Debug)]
-    struct PerOp(
-        SharedRegistryLock<Settings>,
-        SharedRegistryLock<Vec<SetCall>>,
-    );
+    struct PerOp(IrqSafeSpinLock<Settings>, IrqSafeSpinLock<Vec<SetCall>>);
     impl crate::iface::DeviceControl for PerOp {
         fn configure(&self, _: &crate::iface::DeviceConfig) -> Result<()> {
             Ok(())
@@ -3818,8 +3813,8 @@ mod tests {
     fn smoke_ethtool_per_op_set_hooks_follow_linux_core() -> TestResult {
         let name = Interface(crate::iface::register("per-op%d", [2, 9, 9, 9, 9, 5], send));
         let m = Arc::new(PerOp(
-            SharedRegistryLock::new(defaults()),
-            SharedRegistryLock::new(Vec::new()),
+            IrqSafeSpinLock::new(defaults()),
+            IrqSafeSpinLock::new(Vec::new()),
         ));
         crate::iface::set_device_control(&name.0, m.clone());
         let run = |b: &mut [u8]| crate::ethtool::execute(&name.0, b);
@@ -4059,10 +4054,10 @@ mod tests {
     #[derive(Debug)]
     struct GetOps {
         settings_calls: core::sync::atomic::AtomicU32,
-        wol: SharedRegistryLock<WolInfo>,
-        channels: SharedRegistryLock<Channels>,
-        rules: SharedRegistryLock<Vec<FlowRule>>,
-        calls: SharedRegistryLock<Vec<&'static str>>,
+        wol: IrqSafeSpinLock<WolInfo>,
+        channels: IrqSafeSpinLock<Channels>,
+        rules: IrqSafeSpinLock<Vec<FlowRule>>,
+        calls: IrqSafeSpinLock<Vec<&'static str>>,
     }
     impl crate::iface::DeviceControl for GetOps {
         fn configure(&self, _: &crate::iface::DeviceConfig) -> Result<()> {
@@ -4139,20 +4134,20 @@ mod tests {
         let name = Interface(crate::iface::register("get-op%d", [2, 9, 9, 9, 8, 5], send));
         let m = Arc::new(GetOps {
             settings_calls: core::sync::atomic::AtomicU32::new(0),
-            wol: SharedRegistryLock::new(WolInfo {
+            wol: IrqSafeSpinLock::new(WolInfo {
                 supported: 0x21,
                 wolopts: 0x20,
                 sopass: [1, 2, 3, 4, 5, 6],
             }),
-            channels: SharedRegistryLock::new(Channels {
+            channels: IrqSafeSpinLock::new(Channels {
                 max_other: 1,
                 max_combined: 8,
                 other_count: 1,
                 combined_count: 4,
                 ..Channels::default()
             }),
-            rules: SharedRegistryLock::new(Vec::new()),
-            calls: SharedRegistryLock::new(Vec::new()),
+            rules: IrqSafeSpinLock::new(Vec::new()),
+            calls: IrqSafeSpinLock::new(Vec::new()),
         });
         crate::iface::set_device_control(&name.0, m.clone());
         let run = |b: &mut [u8]| crate::ethtool::execute(&name.0, b);
@@ -4280,14 +4275,14 @@ mod tests {
         let name = Interface(crate::iface::register("xsk-ch%d", [2, 9, 9, 9, 8, 6], send));
         let m = Arc::new(GetOps {
             settings_calls: core::sync::atomic::AtomicU32::new(0),
-            wol: SharedRegistryLock::new(WolInfo::default()),
-            channels: SharedRegistryLock::new(Channels {
+            wol: IrqSafeSpinLock::new(WolInfo::default()),
+            channels: IrqSafeSpinLock::new(Channels {
                 max_combined: 8,
                 combined_count: 6,
                 ..Channels::default()
             }),
-            rules: SharedRegistryLock::new(Vec::new()),
-            calls: SharedRegistryLock::new(Vec::new()),
+            rules: IrqSafeSpinLock::new(Vec::new()),
+            calls: IrqSafeSpinLock::new(Vec::new()),
         });
         crate::iface::set_device_control(&name.0, m.clone());
         let Ok(umem) = crate::bypass::Umem::register(8192, 2048) else {
@@ -4338,12 +4333,12 @@ mod tests {
     /// PRIVFLAGS_SET and WOL_SET (`ethnl_set_wol` with SOPASS).
     #[derive(Debug)]
     struct NlSets {
-        ks: SharedRegistryLock<LinkKsettings>,
-        msglevel: SharedRegistryLock<u32>,
-        pflags: SharedRegistryLock<u32>,
-        wol: SharedRegistryLock<WolInfo>,
-        links: SharedRegistryLock<Vec<LinkKsettingsSet>>,
-        calls: SharedRegistryLock<Vec<&'static str>>,
+        ks: IrqSafeSpinLock<LinkKsettings>,
+        msglevel: IrqSafeSpinLock<u32>,
+        pflags: IrqSafeSpinLock<u32>,
+        wol: IrqSafeSpinLock<WolInfo>,
+        links: IrqSafeSpinLock<Vec<LinkKsettingsSet>>,
+        calls: IrqSafeSpinLock<Vec<&'static str>>,
         /// `cap_link_lanes_supported`.
         lanes_cap: bool,
     }
@@ -4418,7 +4413,7 @@ mod tests {
         let modes: u128 = (1 << 5) | (1 << ETHTOOL_LINK_MODE_AUTONEG);
         let mk = |lanes_cap: bool| {
             Arc::new(NlSets {
-                ks: SharedRegistryLock::new(LinkKsettings {
+                ks: IrqSafeSpinLock::new(LinkKsettings {
                     supported: modes,
                     advertising: modes,
                     autoneg: true,
@@ -4427,11 +4422,11 @@ mod tests {
                     lanes: 4,
                     ..LinkKsettings::default()
                 }),
-                msglevel: SharedRegistryLock::new(0),
-                pflags: SharedRegistryLock::new(0),
-                wol: SharedRegistryLock::new(WolInfo::default()),
-                links: SharedRegistryLock::new(Vec::new()),
-                calls: SharedRegistryLock::new(Vec::new()),
+                msglevel: IrqSafeSpinLock::new(0),
+                pflags: IrqSafeSpinLock::new(0),
+                wol: IrqSafeSpinLock::new(WolInfo::default()),
+                links: IrqSafeSpinLock::new(Vec::new()),
+                calls: IrqSafeSpinLock::new(Vec::new()),
                 lanes_cap,
             })
         };
@@ -4506,7 +4501,7 @@ mod tests {
         let speeds: u128 = 0x3f | (1 << 47);
         let specials: u128 = (1 << ETHTOOL_LINK_MODE_AUTONEG) | (1 << ETHTOOL_LINK_MODE_TP);
         let m = Arc::new(NlSets {
-            ks: SharedRegistryLock::new(LinkKsettings {
+            ks: IrqSafeSpinLock::new(LinkKsettings {
                 supported: speeds | specials,
                 advertising: speeds | specials,
                 autoneg: true,
@@ -4514,15 +4509,15 @@ mod tests {
                 full_duplex: Some(true),
                 ..LinkKsettings::default()
             }),
-            msglevel: SharedRegistryLock::new(0x5),
-            pflags: SharedRegistryLock::new(0x1),
-            wol: SharedRegistryLock::new(WolInfo {
+            msglevel: IrqSafeSpinLock::new(0x5),
+            pflags: IrqSafeSpinLock::new(0x1),
+            wol: IrqSafeSpinLock::new(WolInfo {
                 supported: 0x20,
                 wolopts: 0x20,
                 sopass: [0; 6],
             }),
-            links: SharedRegistryLock::new(Vec::new()),
-            calls: SharedRegistryLock::new(Vec::new()),
+            links: IrqSafeSpinLock::new(Vec::new()),
+            calls: IrqSafeSpinLock::new(Vec::new()),
             lanes_cap: false,
         });
         crate::iface::set_device_control(&name.0, m.clone());

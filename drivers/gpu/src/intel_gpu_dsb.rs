@@ -191,7 +191,7 @@ impl Commands {
 pub(crate) struct Owner<M: DisplayAccess + Clone> {
     io: M,
     lease: Option<Lease>,
-    object: Option<Arc<GemObject>>,
+    object: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
     dma: Option<Arc<narf_io::sg::PageList>>,
     installed: bool,
     armed: bool,
@@ -269,7 +269,7 @@ impl<M: DisplayAccess + Clone> Owner<M> {
             return Err(FsError::NoDevice);
         }
         let key = io.ggtt_key().ok_or(FsError::Unsupported)?;
-        let lease = Ledger::for_bar(key, bar_len)?.reserve_dsb(BYTES)?;
+        let lease = Ledger::reserve_dsb(&Ledger::for_bar(key, bar_len)?, BYTES)?;
         for page in 0..BYTES / PAGE {
             let r = GGTT_ARRAY_BASE + (lease.start / PAGE + page) * 8;
             if io.read32(r) != 0 || io.read32(r + 4) != 0 {

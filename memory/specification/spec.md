@@ -90,6 +90,14 @@ pub unsafe fn pageattr::set_va_range_protection_key(
     va: u64, len: u64, key: u8) -> Result<usize, PageAttrError>;
 pub unsafe fn pageattr::clear_pages_protection_key(
     pages: &[PhysFrame]) -> Result<(), PageAttrError>;
+// Dynamic TCB arena: dedicated chunks keyed FRAME_TCB before
+// publication (confinement on), never returned to the frame
+// allocator; backs narf_lib::tcb_arena::TcbVec (cap-table
+// slots, cross-domain registries) so growth inside a domain
+// never re-keys storage to that domain. aarch64: untagged
+// Normal pages (no spare MTE tag for the TCB).
+pub fn tcb_arena::install(key_pages: bool) -> bool;
+pub fn tcb_arena::stats() -> tcb_arena::TcbArenaStats;
 pub struct GuardHit { pub stack_base: u64, pub stack_top: u64 }
 pub fn guard_hit(addr: u64) -> Option<GuardHit>;      // lock-free, fault path
 pub fn stack_containing(addr: u64) -> Option<(u64, u64)>;

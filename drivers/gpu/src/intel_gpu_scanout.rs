@@ -580,10 +580,10 @@ impl DptLayout {
 }
 
 struct Surface {
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
     /// The display page table a display-20 tiled surface is fetched through;
     /// `offset`/`pages` then map the table, not the framebuffer.
-    _dpt: Option<Arc<GemObject>>,
+    _dpt: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
     _dma: Vec<Arc<narf_io::sg::PageList>>,
     /// Sub-tile `PLANE_OFFSET` when `_dpt` is present (whole-tile offsets are
     /// folded directly into the DPT entries starting at `offset`); a
@@ -1013,7 +1013,7 @@ impl<M: ScanoutIo> Presenter<M> {
     /// before any PTE changes. The caller must order future GPU/CPU writes.
     pub fn prepare(
         &mut self,
-        object: Arc<GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
         geometry: Geometry,
     ) -> Result<SurfaceId, ScanoutError> {
         self.ready()?;
@@ -1025,7 +1025,7 @@ impl<M: ScanoutIo> Presenter<M> {
 
     pub(crate) fn prepare_layout(
         &mut self,
-        object: Arc<GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
         geometry: Geometry,
         view: View,
     ) -> Result<SurfaceId, ScanoutError> {
@@ -1057,7 +1057,7 @@ impl<M: ScanoutIo> Presenter<M> {
     /// the sub-tile residual in `PLANE_OFFSET`.
     fn prepare_dpt(
         &mut self,
-        object: Arc<GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
         geometry: Geometry,
         view: View,
     ) -> Result<SurfaceId, ScanoutError> {
@@ -1209,7 +1209,7 @@ impl<M: ScanoutIo> Presenter<M> {
 
     fn prepare_object(
         &mut self,
-        object: Arc<GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
         geometry: Geometry,
     ) -> Result<SurfaceId, ScanoutError> {
         self.prepare_object_view(object, geometry, View::default())
@@ -1217,7 +1217,7 @@ impl<M: ScanoutIo> Presenter<M> {
 
     fn prepare_object_view(
         &mut self,
-        object: Arc<GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
         geometry: Geometry,
         view: View,
     ) -> Result<SurfaceId, ScanoutError> {

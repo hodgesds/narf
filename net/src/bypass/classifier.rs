@@ -48,11 +48,11 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_capabilities::{Cap, CapType, Grant};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::umem::Umem;
 use super::xdp::{UmemSlot, XdpSocket};
@@ -137,11 +137,11 @@ impl core::fmt::Debug for DaemonClaim {
     }
 }
 
-static CLAIMS: SharedRegistryLock<Vec<Claim>> = SharedRegistryLock::new(Vec::new());
-static DAEMON_CLAIMS: SharedRegistryLock<Vec<DaemonClaim>> = SharedRegistryLock::new(Vec::new());
+static CLAIMS: IrqSafeSpinLock<TcbVec<Claim>> = IrqSafeSpinLock::new(TcbVec::new());
+static DAEMON_CLAIMS: IrqSafeSpinLock<TcbVec<DaemonClaim>> = IrqSafeSpinLock::new(TcbVec::new());
 
-static NATIVE_QUEUES: SharedRegistryLock<Vec<(String, u32, Arc<XdpSocket>)>> =
-    SharedRegistryLock::new(Vec::new());
+static NATIVE_QUEUES: IrqSafeSpinLock<TcbVec<(String, u32, Arc<XdpSocket>)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 /// Reserve hardware queues before publishing a zero-copy socket. Native
 /// queue ownership is exclusive with software claims for that interface.
 pub fn reserve_native(
@@ -201,8 +201,8 @@ static CLAIM_SEQ: AtomicU32 = AtomicU32::new(0);
 /// in hardware and userspace daemons drive the FILL/RX rings at
 /// their own cadence. Tracked here so the classifier can answer
 /// `is_poll_mode(iface)` without rebinding the driver vtable.
-static POLL_MODE: SharedRegistryLock<Vec<(String, AtomicBool)>> =
-    SharedRegistryLock::new(Vec::new());
+static POLL_MODE: IrqSafeSpinLock<TcbVec<(String, AtomicBool)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// Errors during claim install / lookup.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

@@ -27,11 +27,11 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_block::registry::{BlockDeviceSync, BlockIoError};
 use narf_block::BlockTopology;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::zram::{ZramError, ZramStats, ZramStore};
 
 use crate::{FileOps, FsError, FsFuture, IoctlContext, Stat};
@@ -72,7 +72,7 @@ impl State {
 pub struct ZramDevice {
     number: u32,
     name: &'static str,
-    state: SharedRegistryLock<State>,
+    state: IrqSafeSpinLock<State>,
 }
 
 impl core::fmt::Debug for ZramDevice {
@@ -83,9 +83,9 @@ impl core::fmt::Debug for ZramDevice {
     }
 }
 
-static DEVICES: SharedRegistryLock<Vec<Arc<ZramDevice>>> = SharedRegistryLock::new(Vec::new());
+static DEVICES: IrqSafeSpinLock<TcbVec<Arc<ZramDevice>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// The names given out so far: device `n` is `NAMES[n]`.
-static NAMES: SharedRegistryLock<Vec<&'static str>> = SharedRegistryLock::new(Vec::new());
+static NAMES: IrqSafeSpinLock<TcbVec<&'static str>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// `zram<n>`: exactly the names [`add`] gives out, so not `zram01`.
 fn parse_name(name: &str) -> Option<u32> {
@@ -152,7 +152,7 @@ pub fn add() -> Result<u32, FsError> {
         let device = Arc::new(ZramDevice {
             number,
             name: names[number as usize],
-            state: SharedRegistryLock::new(State {
+            state: IrqSafeSpinLock::new(State {
                 store: None,
                 limit_pages: 0,
                 opens: 0,

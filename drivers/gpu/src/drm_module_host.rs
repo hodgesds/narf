@@ -44,7 +44,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_modules::kabi_gpu::{self, ModuleGpuIo};
 use narf_modules::kabi_gpu_abi::ScanoutDesc;
 
@@ -87,7 +87,7 @@ pub struct ModuleGpuBindSnapshot {
 
 #[derive(Debug, Default)]
 struct HostState {
-    binds: Vec<Bind>,
+    binds: narf_lib::tcb_arena::TcbVec<Bind>,
 }
 
 impl HostState {
@@ -218,8 +218,9 @@ impl HostState {
 
 /// Lazily populated: an empty `Vec` in a static, so installing the host
 /// (and booting with no GPU module ever loaded) allocates nothing.
-static STATE: SharedRegistryLock<HostState> =
-    SharedRegistryLock::new(HostState { binds: Vec::new() });
+static STATE: IrqSafeSpinLock<HostState> = IrqSafeSpinLock::new(HostState {
+    binds: narf_lib::tcb_arena::TcbVec::new(),
+});
 
 fn host_bind(owner: u64, token: u64, io: ModuleGpuIo) -> i32 {
     STATE

@@ -44,7 +44,7 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_capabilities::{Cap, Write};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{
     alloc_mount_id, attach_child_dentry, attach_index, build_bind_fs, build_clone_fs,
@@ -57,7 +57,7 @@ use crate::{
 /// `namespace_sem`: serialises changes to mount topology and propagation
 /// across every mount table. Taken before a table's own lock. Nothing that
 /// can wait runs under it.
-pub(crate) static TOPOLOGY: SharedRegistryLock<()> = SharedRegistryLock::new(());
+pub(crate) static TOPOLOGY: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 /// `mnt_group_ida`. Ids start at 1: 0 is "in no group".
 static NEXT_GROUP_ID: AtomicU64 = AtomicU64::new(1);
@@ -72,7 +72,7 @@ struct PeerGroup {
     id: u64,
     /// The group this one receives from (`mnt_master` of its members). Read
     /// it with [`PeerGroup::master`], which skips groups that emptied.
-    master: SharedRegistryLock<Option<Arc<PeerGroup>>>,
+    master: IrqSafeSpinLock<Option<Arc<PeerGroup>>>,
     /// Mounts in the group, detached ones included.
     members: AtomicUsize,
 }
@@ -86,7 +86,7 @@ impl PeerGroup {
         }
         Arc::new(Self {
             id: NEXT_GROUP_ID.fetch_add(1, Ordering::Relaxed),
-            master: SharedRegistryLock::new(master),
+            master: IrqSafeSpinLock::new(master),
             members: AtomicUsize::new(0),
         })
     }
@@ -180,7 +180,7 @@ pub struct MountPropagation {
     /// Where on this mount a copy was left out ([`Survey::spare_roots`]), and
     /// the superblock it would have been of: what is mounted there is not that
     /// copy, and stays when the original is unmounted.
-    left_out: BTreeMap<String, usize>,
+    left_out: crate::tcb_map::TcbMap<crate::tcb_map::ArenaString, usize>,
 }
 
 impl MountPropagation {
@@ -267,7 +267,7 @@ impl MountPropagation {
     /// one says nothing of what is mounted on the other.
     fn copied(&self) -> Self {
         Self {
-            left_out: BTreeMap::new(),
+            left_out: crate::tcb_map::TcbMap::new(),
             ..self.clone()
         }
     }
@@ -281,14 +281,14 @@ impl MountPropagation {
                 peer: Some(Membership::join(PeerGroup::new(master))),
                 master: None,
                 unbindable: false,
-                left_out: BTreeMap::new(),
+                left_out: crate::tcb_map::TcbMap::new(),
             }
         } else {
             Self {
                 peer: None,
                 master,
                 unbindable: false,
-                left_out: BTreeMap::new(),
+                left_out: crate::tcb_map::TcbMap::new(),
             }
         }
     }
@@ -975,9 +975,12 @@ impl Survey {
                 };
                 let left_out = &mut mount.propagation.left_out;
                 if receiver.spared {
-                    left_out.insert(receiver.rel.clone(), superblock);
+                    left_out.insert(
+                        crate::tcb_map::ArenaString::copy_from_str(&receiver.rel),
+                        superblock,
+                    );
                 } else {
-                    left_out.remove(&receiver.rel);
+                    left_out.remove(receiver.rel.as_str());
                 }
             }
             let copies = (self.receivers.iter().zip(copies.iter_mut()))
@@ -1011,7 +1014,7 @@ fn lock_tree(tree: &[Mount]) {
 /// mount already at the mountpoint stays on top of the copy
 /// (`mnt_change_mountpoint`).
 fn insert_copies<'a>(
-    mounts: &mut Vec<Mount>,
+    mounts: &mut narf_lib::tcb_arena::TcbVec<Mount>,
     copies: impl Iterator<Item = (&'a Receiver, &'a mut Vec<Mount>)>,
     displaced: &mut Vec<Arc<Dentry>>,
 ) {
@@ -1060,7 +1063,8 @@ fn insert_copies<'a>(
     inserts.sort_by_key(|(slot, at, _)| (*slot, core::cmp::Reverse(*at)));
     let added: usize = inserts.iter().map(|(_, _, copy)| copy.len()).sum();
     let mut inserts = inserts.into_iter().peekable();
-    let mut merged = Vec::with_capacity(mounts.len() + added);
+    let mut merged = narf_lib::tcb_arena::TcbVec::new();
+    merged.reserve(mounts.len() + added);
     for (index, mount) in core::mem::take(mounts).into_iter().enumerate() {
         while let Some((_, _, copy)) = inserts.next_if(|(slot, ..)| *slot <= index) {
             merged.extend(copy);
@@ -1155,7 +1159,7 @@ fn propagated_cut(mounts: &[Mount], victims: &[usize], sites: &[(Site, usize)]) 
 /// elsewhere on a removed mount goes back to the mount below, where a walk finds
 /// it by path: [`adopt`] gave it the removed one as its parent.
 fn remove_cut(
-    mounts: &mut Vec<Mount>,
+    mounts: &mut narf_lib::tcb_arena::TcbVec<Mount>,
     cut: &[usize],
     displaced: &mut Vec<Arc<Dentry>>,
 ) -> Vec<Mount> {
@@ -1178,10 +1182,9 @@ fn remove_cut(
     }
     let left = mounts.len() - cut.len();
     let mut removed = Vec::with_capacity(cut.len());
-    for (index, mount) in core::mem::replace(mounts, Vec::with_capacity(left))
-        .into_iter()
-        .enumerate()
-    {
+    let mut kept = narf_lib::tcb_arena::TcbVec::new();
+    kept.reserve(left);
+    for (index, mount) in core::mem::replace(mounts, kept).into_iter().enumerate() {
         if cut.binary_search(&index).is_ok() {
             removed.push(mount);
         } else {
@@ -1417,7 +1420,9 @@ impl VfsRegistry {
                 let mut mounts = self.inner.lock();
                 let slot = attach_index(&mounts, path, placement);
                 let above = slot + source.len();
-                drop(mounts.splice(slot..slot, source.drain(..)));
+                for (offset, mount) in source.drain(..).enumerate() {
+                    mounts.insert(slot + offset, mount);
+                }
                 adopt(&mut mounts, slot..above, &mut displaced);
                 self.publish_lookup_locked(&mounts);
                 self.mountinfo_generation.fetch_add(1, Ordering::AcqRel);
@@ -1794,7 +1799,7 @@ impl VfsRegistry {
         let mounts = self.inner.lock();
         // A directory that nothing is mounted on is no root of a namespace.
         if mounts.iter().any(|mount| mount.path == root) {
-            *self.root.lock() = String::from(root);
+            *self.root.lock() = crate::tcb_map::ArenaString::copy_from_str(root);
         }
         for mount in mounts.iter() {
             let mark = match below(&mount.path, root) {

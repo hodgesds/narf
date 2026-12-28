@@ -33,6 +33,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_bus::of_cpu::{self, PropIter};
 use narf_capabilities::{Cap, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbString, TcbVec};
 use narf_power_core::{IdleEntry, IdleState, Power};
 
 /// `CPUIDLE_STATE_MAX`: WFI plus at most nine DT states per CPU.
@@ -86,7 +87,8 @@ pub enum InitError {
 }
 
 /// Text for every DT state id, shared by the CPUs that use the same node.
-static TEXT: IrqSafeSpinLock<Vec<(String, String, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static TEXT: IrqSafeSpinLock<TcbVec<(TcbString, TcbString, u32)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 /// Whether the driver registered (`current_driver` reads `psci_idle`).
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -197,12 +199,19 @@ pub fn cpu_states(
 }
 
 /// The executor id for a state's text, allocating one for new text.
-fn text_id(text: &mut Vec<(String, String, u32)>, state: &DtIdleState) -> Option<u8> {
-    let key = (state.name.clone(), state.desc.clone(), state.power_state);
-    let index = match text.iter().position(|t| *t == key) {
+fn text_id(text: &mut TcbVec<(TcbString, TcbString, u32)>, state: &DtIdleState) -> Option<u8> {
+    let index = match text.iter().position(|t| {
+        t.0.as_str() == state.name.as_str()
+            && t.1.as_str() == state.desc.as_str()
+            && t.2 == state.power_state
+    }) {
         Some(i) => i,
         None => {
-            text.push(key);
+            text.push((
+                TcbString::copy_from_str(&state.name),
+                TcbString::copy_from_str(&state.desc),
+                state.power_state,
+            ));
             text.len() - 1
         }
     };
@@ -291,7 +300,7 @@ pub fn state_text(id: u8) -> Option<(String, String)> {
     let index = usize::from(id).checked_sub(FIRST_ID)?;
     TEXT.lock()
         .get(index)
-        .map(|(n, d, _)| (n.clone(), d.clone()))
+        .map(|(n, d, _)| (String::from(n.as_str()), String::from(d.as_str())))
 }
 
 /// Forget the registration (fixtures).

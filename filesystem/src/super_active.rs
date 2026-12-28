@@ -38,7 +38,6 @@
 //!   [`flush_deactivations`] waits for every queued shutdown.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt;
@@ -46,9 +45,11 @@ use core::future::{poll_fn, Future};
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
-use narf_lib::sync::SharedRegistryLock;
-
 use narf_block::disk_policy::DevId;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
+
+use crate::tcb_map::TcbMap;
 
 use crate::write_count::WriteCounts;
 use crate::{FsError, FsInstance, HeldInode, ModuleMountPins};
@@ -61,7 +62,7 @@ pub struct SuperActive {
     inodes: usize,
     /// The registration of the block device it is on (`s_bdev`), when it was
     /// mounted from one.
-    device: SharedRegistryLock<Option<DevId>>,
+    device: IrqSafeSpinLock<Option<DevId>>,
     /// The files on it that are written to or run, shared with whoever shows the
     /// same inodes.
     write_counts: Arc<WriteCounts>,
@@ -76,7 +77,7 @@ struct Shutdown {
     /// after the sync — `put_filesystem` after `kill_sb`.
     _module_pins: Option<Arc<ModuleMountPins>>,
     /// The inodes of [`SuperActive::hold_inode`], by the id of their hold.
-    held: SharedRegistryLock<BTreeMap<u64, HeldInode>>,
+    held: IrqSafeSpinLock<TcbMap<u64, HeldInode>>,
 }
 
 /// Keeps an inode of a superblock, and so its number, from being used for
@@ -112,13 +113,15 @@ impl fmt::Debug for SuperActive {
 }
 
 /// The live [`SuperActive`] of each superblock, by backing identity.
-static ACTIVE: SharedRegistryLock<BTreeMap<usize, Weak<SuperActive>>> =
-    SharedRegistryLock::new(BTreeMap::new());
+/// Arena-backed (#5565): mount/unmount/open touch these from
+/// syscall and fs-module domains alike.
+static ACTIVE: IrqSafeSpinLock<TcbMap<usize, Weak<SuperActive>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// The counts of each set of inodes that a live [`SuperActive`] shows, by
 /// [`FsInstance::inode_identity`].
-static WRITE_COUNTS: SharedRegistryLock<BTreeMap<usize, Weak<WriteCounts>>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static WRITE_COUNTS: IrqSafeSpinLock<TcbMap<usize, Weak<WriteCounts>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 fn write_counts_of(inodes: usize) -> Arc<WriteCounts> {
     let mut counts = WRITE_COUNTS.lock();
@@ -147,12 +150,12 @@ pub(crate) fn activate(
     let active = Arc::new(SuperActive {
         identity,
         inodes,
-        device: SharedRegistryLock::new(None),
+        device: IrqSafeSpinLock::new(None),
         write_counts: write_counts_of(inodes),
         inner: Some(Shutdown {
             fs: Arc::clone(fs),
             _module_pins: module_pins,
-            held: SharedRegistryLock::new(BTreeMap::new()),
+            held: IrqSafeSpinLock::new(TcbMap::new()),
         }),
     });
     live.insert(identity, Arc::downgrade(&active));
@@ -398,11 +401,11 @@ fn start(shutdown: Shutdown) -> Started {
 
 /// Shutdowns queued by a destructor, and the ones being run.
 struct Deferred {
-    queue: Vec<Shutdown>,
+    queue: TcbVec<Shutdown>,
     /// Started shutdowns whose runner was dropped before they finished
     /// (a [`flush_deactivations`] its caller gave up on). The worker, or the
     /// next flush, carries each on from where it stopped.
-    handed_on: Vec<Started>,
+    handed_on: TcbVec<Started>,
     /// Shutdowns taken off the queue and not finished yet, the handed-on
     /// ones included.
     running: usize,
@@ -410,15 +413,15 @@ struct Deferred {
     /// before it ends.
     worker: bool,
     /// [`flush_deactivations`] callers waiting for `running` to drain.
-    waiters: Vec<Waker>,
+    waiters: TcbVec<Waker>,
 }
 
-static DEFERRED: SharedRegistryLock<Deferred> = SharedRegistryLock::new(Deferred {
-    queue: Vec::new(),
-    handed_on: Vec::new(),
+static DEFERRED: IrqSafeSpinLock<Deferred> = IrqSafeSpinLock::new(Deferred {
+    queue: TcbVec::new(),
+    handed_on: TcbVec::new(),
     running: 0,
     worker: false,
-    waiters: Vec::new(),
+    waiters: TcbVec::new(),
 });
 
 /// `delayed_mntput`: queue `shutdown` for the worker, starting one if none
@@ -491,7 +494,7 @@ impl Runner {
             if deferred.running == 0 && deferred.queue.is_empty() {
                 core::mem::take(&mut deferred.waiters)
             } else {
-                Vec::new()
+                TcbVec::new()
             }
         };
         for waiter in waiters {
@@ -551,14 +554,15 @@ mod tests {
     extern crate alloc;
 
     use alloc::boxed::Box;
-    use alloc::collections::BTreeMap;
     use alloc::sync::Arc;
     use core::future::poll_fn;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use core::task::{Context, Poll, Waker};
 
     use narf_kernel_test::{kernel_test_in, TestResult};
-    use narf_lib::sync::SharedRegistryLock;
+    use narf_lib::sync::IrqSafeSpinLock;
+
+    use crate::tcb_map::TcbMap;
 
     use crate::{DirEntry, DirOps, FileOps, FsFuture, FsInstance, HeldInode};
 
@@ -597,7 +601,7 @@ mod tests {
     /// A root whose `syncfs` waits for the test to open its gate.
     struct GatedDir {
         open: AtomicBool,
-        waiter: SharedRegistryLock<Option<Waker>>,
+        waiter: IrqSafeSpinLock<Option<Waker>>,
         started: AtomicUsize,
         finished: AtomicUsize,
     }
@@ -612,7 +616,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 open: AtomicBool::new(false),
-                waiter: SharedRegistryLock::new(None),
+                waiter: IrqSafeSpinLock::new(None),
                 started: AtomicUsize::new(0),
                 finished: AtomicUsize::new(0),
             }
@@ -692,7 +696,7 @@ mod tests {
             let mut runner = super::Runner(Some(Box::pin(super::run(super::Shutdown {
                 fs: fs as Arc<dyn FsInstance>,
                 _module_pins: None,
-                held: SharedRegistryLock::new(BTreeMap::new()),
+                held: IrqSafeSpinLock::new(TcbMap::new()),
             }))));
             let mut cx = Context::from_waker(Waker::noop());
             // The names go first, which takes a grace period.

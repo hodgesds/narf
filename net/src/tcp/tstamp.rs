@@ -27,7 +27,7 @@ use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::core::Tcb;
 use crate::sock_tstamp::{self as ts, SockTstamp, Sockcm, StatsFn, TcpOptStats, TcpTsMark, TxReq};
@@ -92,8 +92,8 @@ pub fn opt_stats(t: &Tcb) -> TcpOptStats {
 }
 
 /// The connection's statistics source for its reports.
-fn stats_fn(arc: &Arc<SharedRegistryLock<Tcb>>) -> StatsFn {
-    let weak: Weak<SharedRegistryLock<Tcb>> = Arc::downgrade(arc);
+fn stats_fn(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> StatsFn {
+    let weak: Weak<IrqSafeSpinLock<Tcb>> = Arc::downgrade(arc);
     StatsFn(Arc::new(move || match weak.upgrade() {
         Some(arc) => opt_stats(&arc.lock()).encode(),
         None => TcpOptStats::default().encode(),
@@ -103,7 +103,7 @@ fn stats_fn(arc: &Arc<SharedRegistryLock<Tcb>>) -> StatsFn {
 /// `tcp_tx_timestamp(sk, sockc)`: `sendmsg` queued bytes through
 /// `last_byte_seq`; the request keys on that byte.
 pub(crate) fn tcp_tx_timestamp(
-    arc: &Arc<SharedRegistryLock<Tcb>>,
+    arc: &Arc<IrqSafeSpinLock<Tcb>>,
     t: &mut Tcb,
     sk: &Arc<SockTstamp>,
     sockc: &Sockcm,

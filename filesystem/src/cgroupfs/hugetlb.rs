@@ -39,7 +39,7 @@
 //! Linux ref: `mm/hugetlb_cgroup.c`,
 //! `Documentation/admin-guide/cgroup-v2.rst` §"HugeTLB".
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -48,7 +48,7 @@ use core::any::Any;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::frame::MAX_NUMA_NODES;
 use narf_memory::hugepage::{HugeSize, HUGEPAGE_1G_BYTES, HUGEPAGE_2M_BYTES};
 
@@ -102,8 +102,7 @@ struct PageCharge {
 /// check-then-charge of a whole chain, so two racing mappings cannot both fit
 /// under one limit (`page_counter_try_charge` is atomic per level; one lock is
 /// the simplest equivalent here).
-static CHARGES: SharedRegistryLock<BTreeMap<u64, PageCharge>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static CHARGES: IrqSafeSpinLock<TcbMap<u64, PageCharge>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// hstate index of a huge page size in bytes.
 fn idx_of_bytes(bytes: u64) -> Option<usize> {
@@ -158,8 +157,8 @@ struct Hstate {
     usage: AtomicU64,
     rsvd: AtomicU64,
     /// `.max` in bytes, rounded down to the page size; `None` = "max".
-    max: SharedRegistryLock<Option<u64>>,
-    rsvd_max: SharedRegistryLock<Option<u64>>,
+    max: IrqSafeSpinLock<Option<u64>>,
+    rsvd_max: IrqSafeSpinLock<Option<u64>>,
     /// `.events` `max`: refusals of this cgroup's and its descendants' tasks.
     events: AtomicU64,
     /// `.events.local` `max`: refusals of this cgroup's own tasks.
@@ -173,8 +172,8 @@ impl Hstate {
         Self {
             usage: AtomicU64::new(0),
             rsvd: AtomicU64::new(0),
-            max: SharedRegistryLock::new(None),
-            rsvd_max: SharedRegistryLock::new(None),
+            max: IrqSafeSpinLock::new(None),
+            rsvd_max: IrqSafeSpinLock::new(None),
             events: AtomicU64::new(0),
             events_local: AtomicU64::new(0),
             node_usage: [const { AtomicU64::new(0) }; MAX_NUMA_NODES],

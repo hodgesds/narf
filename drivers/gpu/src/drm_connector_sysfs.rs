@@ -66,7 +66,7 @@ use narf_filesystem::sysfs::{
 };
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::FsError;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::drm::card::Card;
 use crate::drm::connector_state::{mode_name, ConnectorForce};
@@ -113,7 +113,8 @@ struct Node {
 }
 
 /// Every connector device, by card.
-static NODES: SharedRegistryLock<Vec<Node>> = SharedRegistryLock::new(Vec::new());
+static NODES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Node>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Run `f` on card `card`'s KMS state, `ENODEV` when the card or the
 /// connector is gone (the device is about to be removed).

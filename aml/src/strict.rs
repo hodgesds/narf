@@ -9,7 +9,7 @@
 //! methods, literal data and checked plain Fields. Unsupported semantics,
 //! helper failures and hardware-access failures are errors, never zero/no-op.
 
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 
 use crate::{AmlError, AmlNode, NameValue, NodeKind, Value};
 
@@ -79,16 +79,16 @@ struct Context {
 }
 
 struct Frame {
-    scope: String,
-    args: Vec<Value>,
+    scope: narf_lib::tcb_arena::TcbString,
+    args: narf_lib::tcb_arena::TcbVec<Value>,
     locals: [Option<Value>; 8],
 }
 
 impl Frame {
     fn new(scope: &str, args: &[Value]) -> Self {
         Self {
-            scope: String::from(scope),
-            args: args.to_vec(),
+            scope: narf_lib::tcb_arena::TcbString::copy_from_str(scope),
+            args: args.iter().cloned().collect(),
             locals: core::array::from_fn(|_| None),
         }
     }

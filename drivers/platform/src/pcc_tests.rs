@@ -192,7 +192,7 @@ fn request() -> Vec<u8> {
 
 fn region(offset: u64) -> OpRegionInfo {
     OpRegionInfo {
-        path: narf_aml::SharedString::from("\\_SB.PCC0.PCCR"),
+        path: narf_lib::tcb_arena::TcbString::copy_from_str("\\_SB.PCC0.PCCR"),
         space: RegionSpace::Pcc,
         offset,
         length: 0x20,

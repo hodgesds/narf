@@ -11,7 +11,8 @@
 use crate::{FsError, FsInstance};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 mod builtins;
 
@@ -206,7 +207,7 @@ impl FileSystemType {
 
 // Lazy installation also makes the core catalog available to early boot and
 // kernel tests. Initializing this Vec only copies descriptors, never calls init.
-static FSTYPES: SharedRegistryLock<Option<Vec<FileSystemType>>> = SharedRegistryLock::new(None);
+static FSTYPES: IrqSafeSpinLock<Option<TcbVec<FileSystemType>>> = IrqSafeSpinLock::new(None);
 
 /// Register or replace a descriptor. Replacement never accumulates duplicates.
 pub fn register_fs_type(fs_type: FileSystemType) {
@@ -333,7 +334,12 @@ pub fn lookup_fstype(name: &str) -> Option<FileSystemType> {
 
 /// Snapshot the same catalog used by mount and fsopen.
 pub fn registered_fstypes() -> Vec<FileSystemType> {
-    FSTYPES.lock().get_or_insert_with(builtins::types).clone()
+    FSTYPES
+        .lock()
+        .get_or_insert_with(builtins::types)
+        .iter()
+        .copied()
+        .collect()
 }
 
 /// Filesystem-type registration admission (#2952/#3978; Linux

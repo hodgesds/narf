@@ -244,7 +244,7 @@ impl<O: AuxOwner> DpAuxBus for IntelAuxBus<O> {
 /// The production owner: the display's KMS owner.
 #[derive(Debug)]
 struct KmsOwner {
-    display: Arc<Display>,
+    display: narf_lib::tcb_arena::TcbArc<Display>,
 }
 
 fn owner_errno(e: FsError) -> i32 {
@@ -270,7 +270,7 @@ impl AuxOwner for KmsOwner {
 /// A conversation on one channel. It holds no lock between transactions:
 /// each AUX transaction takes the KMS owner for itself.
 struct Conversation<'a> {
-    display: &'a Arc<Display>,
+    display: &'a narf_lib::tcb_arena::TcbArc<Display>,
     port: XeLpgPort,
     /// The route the first transaction found: the channel's AUX block base
     /// and Thunderbolt IO selection, `None` for an external port without a
@@ -595,7 +595,7 @@ fn vdd_forget_due(now: u64) {
 /// `edp_panel_vdd_work`: once no transfer has re-armed it for
 /// `5 * panel_power_cycle_delay`, drop the VDD force under the KMS owner,
 /// taken only for the drop.
-async fn vdd_off_worker(display: Arc<Display>) {
+async fn vdd_off_worker(display: narf_lib::tcb_arena::TcbArc<Display>) {
     loop {
         let off_at = {
             let vdd = VDD.lock();

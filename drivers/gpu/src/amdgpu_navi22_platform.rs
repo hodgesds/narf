@@ -8,7 +8,7 @@ use crate::{amdgpu, amdgpu_navi22_boot as boot, amdgpu_vram_boot as vram};
 use core::ops::Range;
 use narf_capabilities::{Cap, Read};
 use narf_graphics_driver::generic::GenericFb;
-use narf_lib::mutex::SharedMutex;
+use narf_lib::mutex::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -20,9 +20,9 @@ pub enum Error {
     Memory(vram::Error),
 }
 
-static OWNER: SharedMutex<Option<boot::ColdBoot>> = SharedMutex::new(None);
-static RECOVERY: SharedMutex<crate::amdgpu_navi22_recovery::Recovery> =
-    SharedMutex::new(crate::amdgpu_navi22_recovery::Recovery::new());
+static OWNER: Mutex<Option<boot::ColdBoot>> = Mutex::new(None);
+static RECOVERY: Mutex<crate::amdgpu_navi22_recovery::Recovery> =
+    Mutex::new(crate::amdgpu_navi22_recovery::Recovery::new());
 
 /// Firmware progress only, never an acceleration-ready indication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,7 +315,7 @@ pub async unsafe fn run() -> Result<boot::Report, boot::Error> {
 
 /// Serialised access to the retained owner for client submission
 /// (`amdgpu_navi22_cs`). Never held across a fence wait.
-pub(crate) async fn owner() -> narf_lib::mutex::SharedMutexGuard<'static, Option<boot::ColdBoot>> {
+pub(crate) async fn owner() -> narf_lib::mutex::MutexGuard<'static, Option<boot::ColdBoot>> {
     OWNER.lock().await
 }
 
@@ -324,7 +324,7 @@ pub(crate) async fn owner() -> narf_lib::mutex::SharedMutexGuard<'static, Option
 pub(crate) async fn gc_owner() -> Result<
     (
         crate::amdgpu_navi22_gfxoff::Reference,
-        narf_lib::mutex::SharedMutexGuard<'static, Option<boot::ColdBoot>>,
+        narf_lib::mutex::MutexGuard<'static, Option<boot::ColdBoot>>,
     ),
     narf_filesystem::FsError,
 > {
@@ -591,8 +591,8 @@ impl crate::amdgpu_navi22_recovery::Backend for Recovering<'_> {
 /// Pauses (`true`) and resumes (`false`) every kernel CPU writer of the boot
 /// framebuffer; installed by the fb owner.
 type ConsoleHook = fn(bool);
-static CONSOLE_HOOK: narf_lib::sync::SharedRegistryLock<Option<ConsoleHook>> =
-    narf_lib::sync::SharedRegistryLock::new(None);
+static CONSOLE_HOOK: narf_lib::sync::IrqSafeSpinLock<Option<ConsoleHook>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
 /// Install the hook [`recover`] uses to keep kernel CPU writers off this
 /// card's framebuffer while it resets.
 pub fn set_recovery_console_hook(hook: ConsoleHook) {
@@ -703,7 +703,10 @@ struct Suspended {
     baco: Option<Baco>,
     /// The allowed domains runtime suspend's eviction widened, put back
     /// at resume (`crate::amdgpu_gem::restore_domains`).
-    domains: alloc::vec::Vec<(alloc::sync::Arc<crate::amdgpu_gem::GemObject>, u64)>,
+    domains: alloc::vec::Vec<(
+        narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+        u64,
+    )>,
 }
 /// How runtime suspend entered BACO (`sienna_cichlid_baco_enter`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -712,8 +715,8 @@ struct Baco {
     /// BACO when the PCI layer moves the functions to D3.
     armd3: bool,
 }
-static SUSPENDED: narf_lib::sync::SharedRegistryLock<Option<Suspended>> =
-    narf_lib::sync::SharedRegistryLock::new(None);
+static SUSPENDED: narf_lib::sync::IrqSafeSpinLock<Option<Suspended>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
 
 /// The running owner's PCI function and device authority.
 pub(crate) async fn pci_function() -> Option<(
@@ -1541,8 +1544,8 @@ struct DrmCursor {
     dirty: bool,
     running: bool,
 }
-static DRM_CURSOR: narf_lib::sync::SharedRegistryLock<DrmCursor> =
-    narf_lib::sync::SharedRegistryLock::new(DrmCursor {
+static DRM_CURSOR: narf_lib::sync::IrqSafeSpinLock<DrmCursor> =
+    narf_lib::sync::IrqSafeSpinLock::new(DrmCursor {
         image: None,
         pending: None,
         position: (0, 0),
@@ -1901,15 +1904,15 @@ static RELIT: AtomicU64 = AtomicU64::new(0);
 /// each pass checks the lit DP link anyway.
 static LONG_PULSES: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 /// Each board connector's debounced HPD at the last detection or pass.
-static SENSES: narf_lib::sync::SharedRegistryLock<[Option<bool>; 6]> =
-    narf_lib::sync::SharedRegistryLock::new([None; 6]);
-static HDMI_LINKS: narf_lib::sync::SharedRegistryLock<[crate::amdgpu_dcn30_hdmi::LinkMonitor; 6]> =
-    narf_lib::sync::SharedRegistryLock::new([crate::amdgpu_dcn30_hdmi::LinkMonitor::new(); 6]);
+static SENSES: narf_lib::sync::IrqSafeSpinLock<[Option<bool>; 6]> =
+    narf_lib::sync::IrqSafeSpinLock::new([None; 6]);
+static HDMI_LINKS: narf_lib::sync::IrqSafeSpinLock<[crate::amdgpu_dcn30_hdmi::LinkMonitor; 6]> =
+    narf_lib::sync::IrqSafeSpinLock::new([crate::amdgpu_dcn30_hdmi::LinkMonitor::new(); 6]);
 /// The route and sink the lit pipe was lit for, for the long-pulse
 /// `same_edid` check.
-static LIT_SINK: narf_lib::sync::SharedRegistryLock<
+static LIT_SINK: narf_lib::sync::IrqSafeSpinLock<
     Option<(usize, crate::amdgpu_navi22_display::Sink)>,
-> = narf_lib::sync::SharedRegistryLock::new(None);
+> = narf_lib::sync::IrqSafeSpinLock::new(None);
 
 /// `detect_link_and_local_sink`'s `same_edid`: after a long pulse with HPD
 /// still high, a sink whose EDID (and, for DP, receiver capabilities) reads
@@ -2377,8 +2380,8 @@ fn group_running(
         .collect()
 }
 /// The CRTC each stream of the lit context shows.
-static GROUP_CRTCS: narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<usize>> =
-    narf_lib::sync::SharedRegistryLock::new(alloc::vec::Vec::new());
+static GROUP_CRTCS: narf_lib::sync::IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<usize>> =
+    narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// One monitor step for the multi-stream context, ahead of the single-pipe
 /// owner's: while a CRTC other than 0 wants a sink, CRTC 0's single pipe is
@@ -2753,8 +2756,8 @@ struct VblankClock {
     read_ns: u64,
     variable: bool,
 }
-static VBLANK: narf_lib::sync::SharedRegistryLock<Option<VblankClock>> =
-    narf_lib::sync::SharedRegistryLock::new(None);
+static VBLANK: narf_lib::sync::IrqSafeSpinLock<Option<VblankClock>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
 
 /// Fold a reading into the clock: the wrapped 24-bit difference advances
 /// the 64-bit count; the first reading after a relight counts one past the
@@ -2843,23 +2846,23 @@ pub fn crtc_vblank(crtc_id: u32) -> Option<crate::drm::card::VblankTime> {
 struct PresentSlot {
     native: AtomicBool,
     presenting: AtomicBool,
-    next: narf_lib::sync::SharedRegistryLock<Option<Frame>>,
+    next: narf_lib::sync::IrqSafeSpinLock<Option<Frame>>,
     /// What the scanout buffers hold, for damaged (DIRTYFB) frames.
-    damage: narf_lib::sync::SharedRegistryLock<crate::amdgpu_present_damage::Damage>,
+    damage: narf_lib::sync::IrqSafeSpinLock<crate::amdgpu_present_damage::Damage>,
     /// The lit pipe's owned front (pitch and size the HUBP was programmed
     /// with), for choosing in-place scanout before taking OWNER.
-    geometry: narf_lib::sync::SharedRegistryLock<Option<GenericFb>>,
+    geometry: narf_lib::sync::IrqSafeSpinLock<Option<GenericFb>>,
     /// The client framebuffer the pipe may still fetch.
-    shown: narf_lib::sync::SharedRegistryLock<frame_copy::ShownPin>,
+    shown: narf_lib::sync::IrqSafeSpinLock<frame_copy::ShownPin>,
     /// The overlay framebuffer the slave pipe may still fetch, if an
     /// overlay is live. Retired the same way as `shown`: a later flip
     /// latches past it, or the overlay is released.
-    shown_overlay: narf_lib::sync::SharedRegistryLock<frame_copy::ShownPin>,
+    shown_overlay: narf_lib::sync::IrqSafeSpinLock<frame_copy::ShownPin>,
     /// The primary DRM last committed (its ticket and damage cleared), shown
     /// again on the new pipe after a relight: amdgpu_dm's modeset commit
     /// programs its new stream with the committed plane, and a compositor
     /// does not repaint an unchanged frame. Dropped at lastclose.
-    committed: narf_lib::sync::SharedRegistryLock<Option<Frame>>,
+    committed: narf_lib::sync::IrqSafeSpinLock<Option<Frame>>,
     /// Trace counters: frames scanned out in place, frames copied, and
     /// their summed present time.
     direct: AtomicU64,
@@ -2871,12 +2874,12 @@ struct PresentSlot {
 static PRESENT: PresentSlot = PresentSlot {
     native: AtomicBool::new(false),
     presenting: AtomicBool::new(false),
-    next: narf_lib::sync::SharedRegistryLock::new(None),
-    damage: narf_lib::sync::SharedRegistryLock::new(crate::amdgpu_present_damage::Damage::new()),
-    geometry: narf_lib::sync::SharedRegistryLock::new(None),
-    shown: narf_lib::sync::SharedRegistryLock::new(frame_copy::ShownPin::new()),
-    shown_overlay: narf_lib::sync::SharedRegistryLock::new(frame_copy::ShownPin::new()),
-    committed: narf_lib::sync::SharedRegistryLock::new(None),
+    next: narf_lib::sync::IrqSafeSpinLock::new(None),
+    damage: narf_lib::sync::IrqSafeSpinLock::new(crate::amdgpu_present_damage::Damage::new()),
+    geometry: narf_lib::sync::IrqSafeSpinLock::new(None),
+    shown: narf_lib::sync::IrqSafeSpinLock::new(frame_copy::ShownPin::new()),
+    shown_overlay: narf_lib::sync::IrqSafeSpinLock::new(frame_copy::ShownPin::new()),
+    committed: narf_lib::sync::IrqSafeSpinLock::new(None),
     direct: AtomicU64::new(0),
     copied: AtomicU64::new(0),
     present_ns: AtomicU64::new(0),
@@ -2930,8 +2933,8 @@ fn trace_present(direct: Option<u64>, reason: Option<frame_copy::Ineligible>, pi
 
 /// The lit stream placements are validated against without OWNER (the
 /// atomic check), set with the presentation geometry at each relight.
-static PLANE_BASIS: narf_lib::sync::SharedRegistryLock<Option<crate::amdgpu_navi22_plane::Basis>> =
-    narf_lib::sync::SharedRegistryLock::new(None);
+static PLANE_BASIS: narf_lib::sync::IrqSafeSpinLock<Option<crate::amdgpu_navi22_plane::Basis>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
 
 /// `dc_validate_global_state` for a positioned or scaled primary of `fb`
 /// (pitch in bytes, width, height) on a CRTC of `mode`: what the presenter
@@ -3096,7 +3099,7 @@ struct Frame {
     width: u32,
     height: u32,
     offset: u64,
-    bo: Option<alloc::sync::Arc<crate::amdgpu_gem::ScanoutPin>>,
+    bo: Option<narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::ScanoutPin>>,
     ticket: Option<u64>,
     /// The rows that changed since the source's previous frame (DIRTYFB);
     /// None: all of them.
@@ -3586,7 +3589,7 @@ enum FlipPlan {
 /// followed the same way: the caller's follow (and its wait for retired
 /// CPU views) still precedes the frame's flip-complete event.
 async fn flip_unlocked(
-    mut owner: narf_lib::mutex::SharedMutexGuard<'static, Option<boot::ColdBoot>>,
+    mut owner: narf_lib::mutex::MutexGuard<'static, Option<boot::ColdBoot>>,
     kind: ArmedKind,
     external: u64,
     plan: FlipPlan,
@@ -3790,7 +3793,7 @@ enum Direct {
 /// same way.
 async fn present_direct(
     frame: &Frame,
-    pin: &alloc::sync::Arc<crate::amdgpu_gem::ScanoutPin>,
+    pin: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::ScanoutPin>,
     overlay: Option<&frame_copy::OverlayFrame>,
 ) -> Result<Direct, ScanError> {
     phase(Phase::Owner);
@@ -3877,7 +3880,7 @@ enum Blitted {
 /// primary, and its pin is kept the same way as the direct path's.
 async fn present_blit(
     frame: &Frame,
-    pin: &alloc::sync::Arc<crate::amdgpu_gem::ScanoutPin>,
+    pin: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::ScanoutPin>,
     overlay: Option<&frame_copy::OverlayFrame>,
 ) -> Result<Blitted, ScanError> {
     frame_copy::wait_rendered(pin).await?;
@@ -3920,7 +3923,7 @@ async fn present_blit(
     if ops.is_empty() {
         return Ok(Blitted::Unavailable);
     }
-    let held: alloc::sync::Arc<dyn Send + Sync> = pin.clone();
+    let held: alloc::sync::Arc<dyn Send + Sync> = alloc::sync::Arc::new(pin.clone());
     match crate::amdgpu_rdna2_vram::blit(&ops, held).await {
         Ok(()) => {}
         Err(narf_filesystem::FsError::NoDevice | narf_filesystem::FsError::Unsupported) => {
@@ -4127,8 +4130,8 @@ pub async unsafe fn power_saving(
 }
 
 /// The opt-in last requested at boot or through `pp_features`.
-static REQUESTED: narf_lib::sync::SharedRegistryLock<crate::amdgpu_navi22_power_policy::OptIn> =
-    narf_lib::sync::SharedRegistryLock::new(crate::amdgpu_navi22_power_policy::OptIn::NONE);
+static REQUESTED: narf_lib::sync::IrqSafeSpinLock<crate::amdgpu_navi22_power_policy::OptIn> =
+    narf_lib::sync::IrqSafeSpinLock::new(crate::amdgpu_navi22_power_policy::OptIn::NONE);
 /// The opt-in currently requested (for `pp_features` re-planning).
 pub fn requested_power_saving() -> crate::amdgpu_navi22_power_policy::OptIn {
     *REQUESTED.lock()
@@ -4354,7 +4357,7 @@ mod tests {
                 &'a self,
                 _: &'a crate::amdgpu_vm::VmState,
                 _: &'a Submission,
-                _: &'a Arc<crate::amdgpu_ctx::Health>,
+                _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
                 _: &'a [Arc<dyn narf_filesystem::DrmFence>],
             ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
                 Box::pin(async { Err(FsError::NoDevice) })

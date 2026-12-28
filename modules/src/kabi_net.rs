@@ -330,11 +330,12 @@ pub const PM_OP_SAVE_STATE: u32 = 5;
 struct ModulePm {
     owner: u64,
     token: u64,
-    name: String,
+    name: narf_lib::tcb_arena::TcbString,
     pci: Arc<narf_power::pci_pm::PciDevPm>,
 }
 
-static MODULE_PM: IrqSafeSpinLock<Vec<ModulePm>> = IrqSafeSpinLock::new(Vec::new());
+static MODULE_PM: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<ModulePm>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// The module's `dev_pm_ops` behind the PCI bus PM layer.
 #[derive(Debug)]
@@ -407,7 +408,7 @@ pub(crate) fn pm_register(
     g.push(ModulePm {
         owner,
         token: dev,
-        name: name.clone(),
+        name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
         pci: pci.clone(),
     });
     drop(g);
@@ -428,7 +429,7 @@ fn pm_entry(owner: u64, dev: u64) -> Option<(Arc<narf_power::pci_pm::PciDevPm>, 
         .lock()
         .iter()
         .find(|p| p.owner == owner && p.token == dev)
-        .map(|p| (p.pci.clone(), p.name.clone()))
+        .map(|p| (p.pci.clone(), String::from(p.name.as_str())))
 }
 
 /// One PCI PM operation on the registered function: `pci_set_power_state`

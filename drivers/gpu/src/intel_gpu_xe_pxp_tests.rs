@@ -352,20 +352,14 @@ fn smoke_xe_exec_queue_extensions_follow_linux_check_order() -> TestResult {
     // after calc_validate_logical_mask and the VM lookup. An RCS0/RCS0 row
     // is not logically contiguous (-EINVAL) and an unknown or destroyed VM
     // is -ENOENT, whatever the chain holds.
-    assert_eq!(
-        create(0x10000, vm, 528, 2),
-        (Err(FsError::InvalidData), 0)
-    );
+    assert_eq!(create(0x10000, vm, 528, 2), (Err(FsError::InvalidData), 0));
     assert_eq!(create(0x10000, 99, 528, 2), (Err(FsError::InvalidData), 0));
     pxp_extension(&user, 8192, 0, 0, 6, 0);
     for extensions in [8192, 0x10000, edge] {
         assert_eq!(create(extensions, 99, 512, 1), (Err(FsError::NotFound), 0));
         assert_eq!(create(extensions, 99, 520, 1), (Err(FsError::NotFound), 0));
     }
-    assert_eq!(
-        create(8192, doomed, 512, 1),
-        (Err(FsError::NotFound), 0)
-    );
+    assert_eq!(create(8192, doomed, 512, 1), (Err(FsError::NotFound), 0));
     assert_eq!(arena.live_allocations(), before);
 
     drop(file);
@@ -402,9 +396,9 @@ impl UserBackend for PxpNative {
     }
     fn submit<'a>(
         &'a self,
-        context: Arc<UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<UserContext>,
         batch: UserBatch,
-    ) -> FsFuture<'a, Arc<CompletionFence>> {
+    ) -> FsFuture<'a, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         self.native.submit(context, batch)
     }
 }
@@ -550,7 +544,12 @@ fn smoke_xe_pxp_enabled_queues_objects_and_stale_key_checks() -> TestResult {
 
     // VM_BIND with CHECK_PXP maps a protected object while its key is current.
     let pat = batch_pat(platform);
-    bind_wire(&user, vm, &[mapping(stale, 0x10_0000, 0, 4096, pat, 0x10)], &[]);
+    bind_wire(
+        &user,
+        vm,
+        &[mapping(stale, 0x10_0000, 0, 4096, pat, 0x10)],
+        &[],
+    );
     assert_eq!(bind_now(&file, &info, &user), Ok(0));
 
     // A termination (here xe_pxp_pm_suspend) kills the PXP queues and moves
@@ -563,15 +562,30 @@ fn smoke_xe_pxp_enabled_queues_objects_and_stale_key_checks() -> TestResult {
     assert_eq!(pxp.key_assign(), 2);
     // The stale object no longer maps with CHECK_PXP; without it, and for an
     // unprotected object, the bind is unaffected.
-    bind_wire(&user, vm, &[mapping(stale, 0x20_0000, 0, 4096, pat, 0x10)], &[]);
+    bind_wire(
+        &user,
+        vm,
+        &[mapping(stale, 0x20_0000, 0, 4096, pat, 0x10)],
+        &[],
+    );
     assert_eq!(bind_now(&file, &info, &user), Err(FsError::InvalidData));
-    bind_wire(&user, vm, &[mapping(clear, 0x30_0000, 0, 4096, pat, 0x10)], &[]);
+    bind_wire(
+        &user,
+        vm,
+        &[mapping(clear, 0x30_0000, 0, 4096, pat, 0x10)],
+        &[],
+    );
     assert_eq!(bind_now(&file, &info, &user), Ok(0));
     pxp_extension(&user, 8192, 0, 0, 0, 1);
     let (result, fresh) = gem(8192);
     assert_eq!(result, Ok(0));
     assert_eq!(file.gem.object(fresh).unwrap().pxp_key(), 2);
-    bind_wire(&user, vm, &[mapping(fresh, 0x40_0000, 0, 4096, pat, 0x10)], &[]);
+    bind_wire(
+        &user,
+        vm,
+        &[mapping(fresh, 0x40_0000, 0, 4096, pat, 0x10)],
+        &[],
+    );
     assert_eq!(bind_now(&file, &info, &user), Ok(0));
 
     // The killed queue is -ECANCELED; a new PXP queue on the same VM refuses
@@ -590,9 +604,18 @@ fn smoke_xe_pxp_enabled_queues_objects_and_stale_key_checks() -> TestResult {
         narf_scheduler::block_on_spin(file.dispatch_user(&info, xe::EXEC, 64, &user)),
         Some(Err(FsError::InvalidData))
     );
-    assert_eq!(close(&file, &info, &user, xe::EXEC_QUEUE_DESTROY, protected), Ok(0));
-    assert_eq!(close(&file, &info, &user, xe::EXEC_QUEUE_DESTROY, render), Ok(0));
-    assert_eq!(close(&file, &info, &user, xe::EXEC_QUEUE_DESTROY, plain), Ok(0));
+    assert_eq!(
+        close(&file, &info, &user, xe::EXEC_QUEUE_DESTROY, protected),
+        Ok(0)
+    );
+    assert_eq!(
+        close(&file, &info, &user, xe::EXEC_QUEUE_DESTROY, render),
+        Ok(0)
+    );
+    assert_eq!(
+        close(&file, &info, &user, xe::EXEC_QUEUE_DESTROY, plain),
+        Ok(0)
+    );
     assert_eq!(pxp.queues(), 0);
 
     drop(file);
@@ -711,7 +734,9 @@ fn smoke_xe_pxp_protected_queue_lrc_registers_run_alone_through_the_guc() -> Tes
         assert!(registered.is_empty());
         // The queue's LRC on its engine, with nothing else registered there.
         assert!(seen.contains(&(register, control)));
-        assert!(seen.iter().all(|&(at, value)| at != register || value == control));
+        assert!(seen
+            .iter()
+            .all(|&(at, value)| at != register || value == control));
         now += 10;
     }
     // The batch's MI_STORE_DATA_IMM ran.

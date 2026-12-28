@@ -1206,6 +1206,9 @@ pub mod intel_hdcp_shim;
 pub mod qxl;
 pub mod scanout_access;
 pub mod sysfb;
+/// Arena-backed linear map for cross-domain GPU registries
+/// (#5565); see the module docs.
+pub(crate) mod tcb_map;
 pub mod vmware_svga;
 
 mod tests;

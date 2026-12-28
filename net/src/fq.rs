@@ -53,8 +53,8 @@
 //! carried to this qdisc yet, so `low_rate_threshold` does not yet
 //! catch a socket-paced flow that arrives without an EDT.
 
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
 /// `TC_PRIO_CONTROL` (`include/uapi/linux/pkt_sched.h`): the priority
 /// whose packets take fq's internal FIFO.
@@ -173,7 +173,7 @@ enum List {
 
 #[derive(Debug)]
 struct Flow<T> {
-    queue: VecDeque<Queued<T>>,
+    queue: TcbDeque<Queued<T>>,
     credit: i32,
     list: List,
     /// `time_next_packet`: earliest departure the maxrate shaping
@@ -184,7 +184,7 @@ struct Flow<T> {
 impl<T> Default for Flow<T> {
     fn default() -> Self {
         Self {
-            queue: VecDeque::new(),
+            queue: TcbDeque::new(),
             credit: 0,
             list: List::None,
             time_next_packet_ns: 0,
@@ -204,12 +204,12 @@ struct Current {
 #[derive(Debug)]
 pub struct FqQueue<T> {
     params: FqParams,
-    flows: Vec<Flow<T>>,
-    new_flows: VecDeque<usize>,
-    old_flows: VecDeque<usize>,
+    flows: TcbVec<Flow<T>>,
+    new_flows: TcbDeque<usize>,
+    old_flows: TcbDeque<usize>,
     current: Option<Current>,
     /// `TC_PRIO_CONTROL` FIFO (`q->internal`).
-    internal: VecDeque<Queued<T>>,
+    internal: TcbDeque<Queued<T>>,
     qlen: u32,
     backlog: u32,
     stats: FqStats,
@@ -232,10 +232,10 @@ impl<T> FqQueue<T> {
         Self {
             params,
             flows,
-            new_flows: VecDeque::new(),
-            old_flows: VecDeque::new(),
+            new_flows: TcbDeque::new(),
+            old_flows: TcbDeque::new(),
             current: None,
-            internal: VecDeque::new(),
+            internal: TcbDeque::new(),
             qlen: 0,
             backlog: 0,
             stats: FqStats::default(),
@@ -506,9 +506,13 @@ impl<T> FqQueue<T> {
     /// `qdisc_reset`: every queued packet, for the caller to drop.
     pub fn take_all(&mut self) -> Vec<T> {
         let mut out = Vec::with_capacity(self.qlen as usize);
-        out.extend(self.internal.drain(..).map(|q| q.pkt));
+        while let Some(q) = self.internal.pop_front() {
+            out.push(q.pkt);
+        }
         for flow in &mut self.flows {
-            out.extend(flow.queue.drain(..).map(|q| q.pkt));
+            while let Some(q) = flow.queue.pop_front() {
+                out.push(q.pkt);
+            }
             *flow = Flow::default();
         }
         self.new_flows.clear();

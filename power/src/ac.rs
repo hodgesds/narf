@@ -44,6 +44,7 @@ use core::sync::atomic::AtomicU64;
 use narf_aml::eval::evaluate_method_value;
 use narf_aml::{find_all_devices_by_hid, Value};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 /// One AC adapter device.
 #[derive(Clone, Debug)]
@@ -258,7 +259,7 @@ pub fn enumerate() -> Vec<AcAdapter> {
 
 /// The adapters that probed, as Linux binds them once. `None` until the
 /// first probe that found an `ACPI0003` device.
-static PROBED: IrqSafeSpinLock<Option<Vec<AcAdapter>>> = IrqSafeSpinLock::new(None);
+static PROBED: IrqSafeSpinLock<Option<TcbVec<AcAdapter>>> = IrqSafeSpinLock::new(None);
 
 /// `acpi_ac_probe`: an adapter is bound only if its first `_PSR` read
 /// succeeds. `acpi_ac_get_state` fails with `-ENODEV` when `_PSR` is
@@ -285,7 +286,7 @@ fn probe_with(
 /// time.
 pub fn adapters() -> Vec<AcAdapter> {
     if let Some(list) = PROBED.lock().as_ref() {
-        return list.clone();
+        return list.iter().cloned().collect();
     }
     let found = enumerate();
     if found.is_empty() {
@@ -294,7 +295,12 @@ pub fn adapters() -> Vec<AcAdapter> {
     // Evaluate `_PSR` with the lock dropped: it runs AML, and the lock
     // masks interrupts.
     let probed = probe_with(found, AcAdapter::present);
-    PROBED.lock().get_or_insert(probed).clone()
+    PROBED
+        .lock()
+        .get_or_insert(probed.into_iter().collect())
+        .iter()
+        .cloned()
+        .collect()
 }
 
 /// True if **any** probed AC adapter reports on-line. Convenience for
@@ -330,14 +336,14 @@ type Subscriber = Arc<dyn Fn(&AcEvent) + Send + Sync + 'static>;
 /// AML round-trip in the IRQ path, which can be measured in ms on
 /// real silicon (slow EC reads via the AML interpreter).
 struct State {
-    subscribers: Vec<Subscriber>,
+    subscribers: TcbVec<Subscriber>,
     /// `None` until the first notify or first explicit
     /// `set_present()`.
     last_present: Option<bool>,
 }
 
 static STATE: IrqSafeSpinLock<State> = IrqSafeSpinLock::new(State {
-    subscribers: Vec::new(),
+    subscribers: TcbVec::new(),
     last_present: None,
 });
 
@@ -532,7 +538,7 @@ fn fanout(event: &AcEvent) {
     // lock masks interrupts, and a subscriber may evaluate AML or talk
     // to firmware (amd_pmf re-pushes power limits). A callback that
     // subscribes again during delivery lands in the next event.
-    let subscribers: Vec<Subscriber> = STATE.lock().subscribers.clone();
+    let subscribers: Vec<Subscriber> = STATE.lock().subscribers.clone().into();
     for cb in &subscribers {
         cb(event);
     }

@@ -6,29 +6,30 @@
 //! confined to admission; only retained buffers, fences and copied state cross
 //! the worker boundary. Linux drm_atomic_helper_setup_commit/commit_tail model.
 use super::*;
-use alloc::collections::{BTreeMap, VecDeque};
 use narf_filesystem::{DrmFence, InstallFdError};
-use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
+use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 
 const MAX_COMMITS: usize = 32;
-static QUEUES: SharedRegistryLock<BTreeMap<u32, Arc<Queue>>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static QUEUES: IrqSafeSpinLock<crate::tcb_map::TcbMap<u32, narf_lib::tcb_arena::TcbArc<Queue>>> =
+    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
 
-pub(super) fn for_card(index: u32, mode: ModeState) -> Arc<Queue> {
-    QUEUES
-        .lock()
-        .entry(index)
-        .or_insert_with(|| Arc::new(Queue::new(mode)))
-        .clone()
+pub(super) fn for_card(index: u32, mode: ModeState) -> narf_lib::tcb_arena::TcbArc<Queue> {
+    let mut queues = QUEUES.lock();
+    if let Some(queue) = queues.get(&index) {
+        return queue.clone();
+    }
+    let queue = narf_lib::tcb_arena::TcbArc::new(Queue::new(mode));
+    queues.insert(index, queue.clone());
+    queue
 }
 
 pub(super) struct Completion {
-    result: SharedRegistryLock<Option<Result<FlipStamp, FsError>>>,
+    result: IrqSafeSpinLock<Option<Result<FlipStamp, FsError>>>,
 }
 impl Completion {
     fn new() -> Self {
         Self {
-            result: SharedRegistryLock::new(None),
+            result: IrqSafeSpinLock::new(None),
         }
     }
     fn finish(&self, result: Result<FlipStamp, FsError>) {
@@ -114,13 +115,13 @@ pub(super) struct Job {
     plan: Plan,
     open: u64,
     epoch: u64,
-    dependencies: Vec<Arc<dyn DrmFence>>,
+    dependencies: narf_lib::tcb_arena::TcbVec<Arc<dyn DrmFence>>,
     reservation: Option<FlipEventReservation>,
     owner: Option<Events>,
     completion: Arc<Completion>,
     predecessor: Option<Arc<Completion>>,
     _dumb: Option<DumbPin>,
-    _blobs: Vec<BlobPin>,
+    _blobs: narf_lib::tcb_arena::TcbVec<BlobPin>,
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -136,14 +137,14 @@ struct Projection {
     completion: Arc<Completion>,
 }
 struct State {
-    jobs: VecDeque<Job>,
+    jobs: narf_lib::tcb_arena::TcbDeque<Job>,
     running: bool,
     projected: Option<Projection>,
 }
 pub(super) struct Queue {
     mode: ModeState,
-    admission: SharedMutex<()>,
-    state: SharedRegistryLock<State>,
+    admission: Mutex<()>,
+    state: IrqSafeSpinLock<State>,
 }
 #[derive(Debug)]
 pub(super) enum SubmitError {
@@ -160,9 +161,9 @@ impl Queue {
     pub(super) fn new(mode: ModeState) -> Self {
         Self {
             mode,
-            admission: SharedMutex::new(()),
-            state: SharedRegistryLock::new(State {
-                jobs: VecDeque::new(),
+            admission: Mutex::new(()),
+            state: IrqSafeSpinLock::new(State {
+                jobs: narf_lib::tcb_arena::TcbDeque::new(),
                 running: false,
                 projected: None,
             }),
@@ -292,14 +293,12 @@ impl Queue {
         // Admission is serialized. Reserve capacity before exporting any fd;
         // only the worker removes entries while the foreground copies out.
         {
-            let mut state = self.state.lock();
+            let state = self.state.lock();
             if state.jobs.len() + usize::from(state.running) >= MAX_COMMITS {
                 return Err(FsError::WouldBlock.into());
             }
-            state
-                .jobs
-                .try_reserve(1)
-                .map_err(|_| FsError::OutOfMemory)?;
+            // The queue is bounded by MAX_COMMITS above; the
+            // arena deque grows like `Vec` (panic on OOM).
         }
         let completion = Arc::new(Completion::new());
         if let Some(ptr) = plan.out.take() {
@@ -330,13 +329,13 @@ impl Queue {
             plan,
             open,
             epoch,
-            dependencies,
+            dependencies: dependencies.into_iter().collect(),
             reservation,
             owner: events.cloned(),
             completion: completion.clone(),
             predecessor,
             _dumb: dumb,
-            _blobs: blobs,
+            _blobs: blobs.into_iter().collect(),
         });
         let start = !state.running;
         state.running = true;
@@ -449,7 +448,7 @@ pub(super) trait Worker {
     ) -> FsFuture<'a, FlipStamp>;
 }
 pub(super) struct DisplayWorker {
-    pub(super) display: Arc<crate::intel_gpu_kms::Display>,
+    pub(super) display: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_kms::Display>,
     pub(super) mode: ModeState,
 }
 impl Worker for DisplayWorker {

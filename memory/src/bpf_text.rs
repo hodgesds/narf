@@ -82,7 +82,9 @@
 extern crate alloc as alloc_crate;
 
 use alloc_crate::vec::Vec;
+
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_capabilities::{CapKind, CapType, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -514,7 +516,14 @@ enum Backing {
     Huge(crate::hugepage::HugeFrame),
     /// `PACK_SMALL_BYTES / 4096` ordinary frames, mapped by individual PTEs.
     /// The fallback path; see [`PACK_SMALL_BYTES`].
-    Small(Vec<crate::frame::PhysFrame>),
+    Small(TcbVec<crate::frame::PhysFrame>),
+}
+
+/// Zeroed chunk bitmap in the TCB arena (registry-held in `PACKS`).
+fn zeroed_bitmap(words: usize) -> TcbVec<u64> {
+    let mut bitmap = TcbVec::new();
+    bitmap.resize(words, 0);
+    bitmap
 }
 
 #[derive(Debug)]
@@ -526,7 +535,7 @@ struct Pack {
     len: u64,
     backing: Backing,
     /// One bit per [`CHUNK_BYTES`] chunk; set = allocated.
-    bitmap: Vec<u64>,
+    bitmap: TcbVec<u64>,
     /// Chunks currently allocated (including quarantined ones).
     used: usize,
     /// `true` once the leaf mapping has been flipped to RX by [`seal`].
@@ -655,7 +664,7 @@ impl Pack {
             Backing::Huge(h) => (0..self.len / 4096)
                 .map(|i| crate::frame::PhysFrame::containing(PhysAddr::new(h.phys() + i * 4096)))
                 .collect(),
-            Backing::Small(frames) => frames.clone(),
+            Backing::Small(frames) => frames.iter().copied().collect(),
         }
     }
 
@@ -718,7 +727,7 @@ impl Pack {
 
 /// Registry of live packs. Not a hot path — every entry point here runs at
 /// program load, attach, or teardown, never inside a running program.
-static PACKS: IrqSafeSpinLock<Vec<Pack>> = IrqSafeSpinLock::new(Vec::new());
+static PACKS: IrqSafeSpinLock<TcbVec<Pack>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Next pack VA to hand out. Bump-only; a pack's VA is never recycled, which
 /// costs nothing (the window is 512 GiB) and removes a whole class of
@@ -1072,7 +1081,7 @@ pub fn reclaim_all_quarantined() {
 pub type ReclaimHook = fn(TextAlloc);
 
 static RECLAIM_HOOK: IrqSafeSpinLock<Option<ReclaimHook>> = IrqSafeSpinLock::new(None);
-static QUARANTINE: IrqSafeSpinLock<Vec<TextAlloc>> = IrqSafeSpinLock::new(Vec::new());
+static QUARANTINE: IrqSafeSpinLock<TcbVec<TextAlloc>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Install the deferred-reclaim hook. Last writer wins.
 pub fn install_reclaim_hook(h: ReclaimHook) -> Option<ReclaimHook> {
@@ -1230,7 +1239,7 @@ unsafe fn new_pack(root: PhysAddr, node: usize, need: u64) -> Result<Pack, TextE
                 base,
                 len: PACK_HUGE_BYTES,
                 backing: Backing::Huge(h),
-                bitmap: alloc_crate::vec![0u64; (PACK_HUGE_BYTES as usize / CHUNK_BYTES).div_ceil(64)],
+                bitmap: zeroed_bitmap((PACK_HUGE_BYTES as usize / CHUNK_BYTES).div_ceil(64)),
                 used: 0,
                 sealed: false,
                 alias_ro: false,
@@ -1259,7 +1268,8 @@ unsafe fn new_pack(root: PhysAddr, node: usize, need: u64) -> Result<Pack, TextE
                 return Err(TextError::Exhausted);
             }
             let pages = (PACK_SMALL_BYTES / 4096) as usize;
-            let mut frames = Vec::with_capacity(pages);
+            let mut frames = TcbVec::new();
+            frames.reserve(pages);
             for _ in 0..pages {
                 match crate::frame::alloc_frame_on(node) {
                     Ok(f) => frames.push(f),
@@ -1306,10 +1316,7 @@ unsafe fn new_pack(root: PhysAddr, node: usize, need: u64) -> Result<Pack, TextE
                 base,
                 len: PACK_SMALL_BYTES,
                 backing: Backing::Small(frames),
-                bitmap: alloc_crate::vec![
-                    0u64;
-                    (PACK_SMALL_BYTES as usize / CHUNK_BYTES).div_ceil(64)
-                ],
+                bitmap: zeroed_bitmap((PACK_SMALL_BYTES as usize / CHUNK_BYTES).div_ceil(64)),
                 used: 0,
                 sealed: false,
                 alias_ro: false,
@@ -1336,7 +1343,7 @@ fn release_pack_backing(p: &mut Pack) {
         return;
     }
     p.alias_keyed = false;
-    match core::mem::replace(&mut p.backing, Backing::Small(Vec::new())) {
+    match core::mem::replace(&mut p.backing, Backing::Small(TcbVec::new())) {
         Backing::Huge(h) => crate::hugepage::free_hugepage(h),
         Backing::Small(frames) => {
             for f in frames {

@@ -957,3 +957,80 @@ kernel_test_in!(
     "lib/hung_task",
     smoke_lib_mutex_waiter_recorded_for_hung_task
 );
+
+fn smoke_tcb_vec_growth_and_retain() -> TestResult {
+    // Dynamic TCB arena container: growth copies into a fresh
+    // arena buffer (never the caller's heap), retain/remove
+    // preserve order, and a pre-install fallback buffer is
+    // flagged as such rather than claimed arena-backed.
+    use crate::tcb_arena::TcbVec;
+    let mut v: TcbVec<u32> = TcbVec::new();
+    for i in 0..300u32 {
+        v.push(i);
+    }
+    if v.len() != 300 || v[0] != 0 || v[299] != 299 {
+        return TestResult::Fail("TcbVec growth lost elements");
+    }
+    if crate::tcb_arena::tcb_arena_installed() && !v.is_arena_backed() {
+        return TestResult::Fail("TcbVec buffer not arena-backed after install");
+    }
+    v.retain(|x| x % 2 == 0);
+    if v.len() != 150 || v[1] != 2 || v.remove(0) != 0 || v[0] != 2 {
+        return TestResult::Fail("TcbVec retain/remove wrong");
+    }
+    let mut slots: TcbVec<u64> = TcbVec::new();
+    slots.resize(256, 7);
+    slots.resize(512, 9);
+    if slots.len() != 512 || slots[255] != 7 || slots[511] != 9 {
+        return TestResult::Fail("TcbVec resize wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("lib", smoke_tcb_vec_growth_and_retain);
+
+fn smoke_tcb_dyn_payload_and_fallback_census() -> TestResult {
+    // Trait-object registry payloads coerce into the arena
+    // types (no caller-keyed Arc/Box behind a registry), weak
+    // upgrade survives coercion, migrate_to_arena is a no-op
+    // once arena-backed, and the fallback census is monotone.
+    use crate::tcb_arena::{fallback_stats, TcbArc, TcbBox, TcbVec, TcbWeak};
+    trait Greeter: Send + Sync {
+        fn value(&self) -> u32;
+    }
+    struct Answer(u32);
+    impl Greeter for Answer {
+        fn value(&self) -> u32 {
+            self.0
+        }
+    }
+    let arc: TcbArc<dyn Greeter> = TcbArc::new(Answer(42));
+    let weak: TcbWeak<dyn Greeter> = TcbArc::downgrade(&arc);
+    let boxed: TcbBox<dyn Greeter> = TcbBox::new(Answer(7));
+    if arc.value() != 42 || boxed.value() != 7 {
+        return TestResult::Fail("TcbArc/TcbBox dyn payload wrong");
+    }
+    match weak.upgrade() {
+        Some(up) if up.value() == 42 && TcbArc::ptr_eq(&up, &arc) => {}
+        _ => return TestResult::Fail("TcbWeak<dyn> upgrade wrong"),
+    }
+    if crate::tcb_arena::tcb_arena_installed()
+        && (!arc.is_arena_backed() || !boxed.is_arena_backed())
+    {
+        return TestResult::Fail("dyn payload not arena-backed after install");
+    }
+    let mut v: TcbVec<u8> = TcbVec::new();
+    v.extend_from_slice(b"registry");
+    let backed = v.migrate_to_arena();
+    if crate::tcb_arena::tcb_arena_installed() && !backed {
+        return TestResult::Fail("migrate_to_arena did not move fallback buffer");
+    }
+    if v.as_slice() != b"registry" {
+        return TestResult::Fail("migrate_to_arena lost elements");
+    }
+    let (total, live, _at_install) = fallback_stats();
+    if live > total {
+        return TestResult::Fail("fallback census live exceeds total");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("lib", smoke_tcb_dyn_payload_and_fallback_census);

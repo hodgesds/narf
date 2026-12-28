@@ -21,10 +21,10 @@
 //! its own buffer instead (`xsk_rcv_zc`).
 
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::xdp::{UmemSlot, XdpSocket};
 
@@ -35,7 +35,7 @@ const ENOSPC: i32 = 28;
 const ENOBUFS: i32 = 105;
 
 /// The sockets XSK map slots name, by id (never 0).
-static XSKS: SharedRegistryLock<Vec<(u32, Weak<XdpSocket>)>> = SharedRegistryLock::new(Vec::new());
+static XSKS: IrqSafeSpinLock<TcbVec<(u32, Weak<XdpSocket>)>> = IrqSafeSpinLock::new(TcbVec::new());
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
 /// The id an XSK map slot stores for `xs` (`rcu_assign_pointer(*map_entry,

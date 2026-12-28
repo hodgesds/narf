@@ -29,6 +29,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -521,7 +522,8 @@ impl core::fmt::Debug for RegisteredBlockDevice {
     }
 }
 
-static REGISTRY: IrqSafeSpinLock<Vec<RegisteredBlockDevice>> = IrqSafeSpinLock::new(Vec::new());
+static REGISTRY: IrqSafeSpinLock<TcbVec<RegisteredBlockDevice>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// Register a block device. Idempotent on `name` — re-registering
 /// replaces the prior entry so a driver can re-bring-up itself
@@ -724,7 +726,7 @@ fn build_entry(
 /// List `entry`, in place of one of the same name. Returns that one's
 /// identity.
 fn list_entry(
-    registered: &mut Vec<RegisteredBlockDevice>,
+    registered: &mut TcbVec<RegisteredBlockDevice>,
     entry: RegisteredBlockDevice,
 ) -> Option<DevId> {
     if let Some(present) = registered.iter_mut().find(|e| e.name == entry.name) {
@@ -845,7 +847,7 @@ impl RegisteredBlockDevice {
 /// only for a moment: someone who looks at the registry holds every device
 /// too, and lets go soon.
 fn unless_held<T>(
-    mut change: impl FnMut(&mut Vec<RegisteredBlockDevice>) -> Result<T, PartitionError>,
+    mut change: impl FnMut(&mut TcbVec<RegisteredBlockDevice>) -> Result<T, PartitionError>,
 ) -> Result<T, PartitionError> {
     for _ in 0..256 {
         let result = change(&mut REGISTRY.lock());
@@ -902,7 +904,7 @@ fn is_disk(registered: &[RegisteredBlockDevice], disk: &str, id: DevId) -> bool 
 }
 
 fn list_partitions(
-    registered: &mut Vec<RegisteredBlockDevice>,
+    registered: &mut TcbVec<RegisteredBlockDevice>,
     disk: &str,
     new: Vec<NewPartition>,
 ) -> Vec<(RegisteredBlockDevice, Option<DevId>)> {
@@ -1087,7 +1089,7 @@ pub(crate) fn resize_partition(
 
 /// Snapshot of currently-registered block devices.
 pub fn block_devices() -> Vec<RegisteredBlockDevice> {
-    REGISTRY.lock().clone()
+    REGISTRY.lock().iter().cloned().collect()
 }
 
 /// Disk identity of the registered device `name`.
@@ -1227,13 +1229,13 @@ pub fn __reset_for_test() {
 /// registry and fail.
 #[doc(hidden)]
 pub fn __snapshot_for_test() -> Vec<RegisteredBlockDevice> {
-    REGISTRY.lock().clone()
+    REGISTRY.lock().iter().cloned().collect()
 }
 
 /// Test-only: restore a snapshot taken by `__snapshot_for_test`.
 #[doc(hidden)]
 pub fn __restore_for_test(snap: Vec<RegisteredBlockDevice>) {
-    *REGISTRY.lock() = snap;
+    *REGISTRY.lock() = snap.into_iter().collect();
 }
 
 // ── Sync → Async block-device bridge ───────────────────────────────

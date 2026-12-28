@@ -28,7 +28,7 @@ mod authority_lifecycle {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
     }
-    fn owner(id: u64) -> Arc<narf_scheduler::CallerAuthority> {
+    fn owner(id: u64) -> narf_lib::tcb_arena::TcbArc<narf_scheduler::CallerAuthority> {
         let id = narf_scheduler::TaskId(id);
         let owner = narf_scheduler::prepare_user_authority(id);
         narf_scheduler::__set_task_active_domain_for_test(id, narf_lib::id::DomainId::USERSPACE_K);

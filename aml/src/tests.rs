@@ -1575,7 +1575,7 @@ fn sec1300_register_region(
     length: u64,
 ) {
     crate::oregion::register_region(crate::oregion::OpRegionInfo {
-        path: crate::shared::SharedString::from(region_path),
+        path: narf_lib::tcb_arena::TcbString::copy_from_str(region_path),
         space,
         offset,
         length,
@@ -1590,8 +1590,8 @@ fn sec1300_register_field(
     access_kind: u8,
 ) {
     crate::oregion::register_field(crate::oregion::FieldInfo {
-        path: crate::shared::SharedString::from(field_path),
-        region_path: crate::shared::SharedString::from(region_path),
+        path: narf_lib::tcb_arena::TcbString::copy_from_str(field_path),
+        region_path: narf_lib::tcb_arena::TcbString::copy_from_str(region_path),
         bit_offset,
         bit_length,
         access_kind,
@@ -4465,8 +4465,8 @@ fn smoke_aml_silent_zero_field_read_failure_errors() -> TestResult {
     // missing-region receipt.
     crate::push_field_node(crate::shared::SharedString::from("\\SZF0"));
     crate::oregion::register_field(crate::oregion::FieldInfo {
-        path: crate::shared::SharedString::from("\\SZF0"),
-        region_path: crate::shared::SharedString::from("\\SZF0.NONE"),
+        path: narf_lib::tcb_arena::TcbString::copy_from_str("\\SZF0"),
+        region_path: narf_lib::tcb_arena::TcbString::copy_from_str("\\SZF0.NONE"),
         bit_offset: 0,
         bit_length: 8,
         access_kind: 1,

@@ -1073,7 +1073,7 @@ mod acpi_probe_tests {
     fn smoke_acpi_gic_description() -> TestResult {
         // QEMU virt ACPI shape: GICv3, GICR discovery range, two GICC.
         let madt = MadtGic {
-            cpu_interfaces: alloc::vec![
+            cpu_interfaces: [
                 Gicc {
                     flags: GICC_ENABLED | GICC_GICR_VALID,
                     gicr_base_address: 0x080A_0000,
@@ -1086,7 +1086,9 @@ mod acpi_probe_tests {
                     mpidr: 1,
                     ..Gicc::default()
                 },
-            ],
+            ]
+            .into_iter()
+            .collect(),
             distributor: Some(Gicd {
                 gic_id: 0,
                 physical_base_address: 0x0800_0000,

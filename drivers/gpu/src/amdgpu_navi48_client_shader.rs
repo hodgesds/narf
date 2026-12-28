@@ -5,7 +5,7 @@
 //! Opt-in client-address-space compute proof. Hardware completion alone is
 //! insufficient: two independent roots map the same VA to different BOs.
 //! Retained storage survives cancellation, timeout and reset uncertainty.
-use super::{Arc, OWNER, READ_GENERATION, SHADER_PROOF, SUBMITTER};
+use super::{OWNER, READ_GENERATION, SHADER_PROOF, SUBMITTER};
 use crate::amdgpu_cs::{Ib, Submission, Submitter};
 use crate::amdgpu_gfx12_shader as shader;
 use crate::amdgpu_navi48_interrupts::{NativeObserver, Observer, Source};
@@ -33,10 +33,10 @@ struct Client {
     _gem: gem::GemState,
     _contexts: amdgpu_ctx::CtxState,
     vm: vm::VmState,
-    object: Arc<gem::GemObject>,
-    placement: Arc<gem::GemPlacement>,
+    object: narf_lib::tcb_arena::TcbArc<gem::GemObject>,
+    placement: narf_lib::tcb_arena::TcbArc<gem::GemPlacement>,
     context: u32,
-    health: Arc<amdgpu_ctx::Health>,
+    health: narf_lib::tcb_arena::TcbArc<amdgpu_ctx::Health>,
 }
 struct Owned {
     clients: [Client; 2],
@@ -89,7 +89,7 @@ fn prepare(card: u32, gate: &gem::PlacementGuard) -> Result<Owned, FsError> {
         || a.vm.pasid().is_none()
         || b.vm.pasid().is_none()
         || a.vm.pasid() == b.vm.pasid()
-        || Arc::ptr_eq(&a.object, &b.object)
+        || narf_lib::tcb_arena::TcbArc::ptr_eq(&a.object, &b.object)
     {
         return Err(FsError::InvalidData);
     }

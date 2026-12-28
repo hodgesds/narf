@@ -386,8 +386,8 @@ type Knobs = (Option<usize>, Option<fn()>);
 /// For tests of a table: how large the datagrams of [`Dump::into_messages`] are,
 /// and what runs between two of them.
 #[cfg(any(test, feature = "kernel-test"))]
-pub(crate) static TEST_KNOBS: narf_lib::sync::SharedRegistryLock<Knobs> =
-    narf_lib::sync::SharedRegistryLock::new((None, None));
+pub(crate) static TEST_KNOBS: narf_lib::sync::IrqSafeSpinLock<Knobs> =
+    narf_lib::sync::IrqSafeSpinLock::new((None, None));
 
 /// The answer to a request.
 #[derive(Debug)]

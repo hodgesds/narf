@@ -9,13 +9,15 @@
 //! A port's state is behind one short lock. The devices a frame is for are
 //! picked under it and get the frame after it is released.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use crate::tcb_map::TcbMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::filter::{McFilter, RxMode};
 use super::queue::Queued;
@@ -68,9 +70,9 @@ pub(super) struct PortState {
     /// The lower device's own address, which a passthru device gives back.
     pub(super) perm_addr: Mac,
     /// `vlans`, in the order of their creation.
-    pub(super) vlans: Vec<Vlan>,
+    pub(super) vlans: TcbVec<Vlan>,
     /// `vlan_hash`: the running devices, by address.
-    pub(super) by_addr: BTreeMap<Mac, u64>,
+    pub(super) by_addr: TcbMap<Mac, u64>,
     /// The groups that any of them receives.
     pub(super) mc_filter: McFilter,
     /// Those of them whose frames wait in [`Port::bc_queue`].
@@ -82,7 +84,7 @@ pub(super) struct PortState {
     /// queue wants.
     pub(super) bc_queue_len_used: u32,
     /// `vlan_source_hash`: the source devices that take a sender's frames.
-    pub(super) sources: BTreeMap<Mac, Vec<u64>>,
+    pub(super) sources: TcbMap<Mac, TcbVec<u64>>,
 }
 
 impl PortState {
@@ -113,17 +115,16 @@ pub(super) struct Port {
     pub(super) dev: DevUid,
     /// The kernel's own name of the lower device.
     pub(super) dev_name: String,
-    pub(super) state: SharedRegistryLock<PortState>,
+    pub(super) state: IrqSafeSpinLock<PortState>,
     /// `bc_queue`: broadcasts, and frames for groups that many joined.
-    pub(super) bc_queue: SharedRegistryLock<VecDeque<Queued>>,
+    pub(super) bc_queue: IrqSafeSpinLock<TcbDeque<Queued>>,
 }
 
-static PORTS: SharedRegistryLock<BTreeMap<DevUid, Arc<Port>>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static PORTS: IrqSafeSpinLock<TcbMap<DevUid, TcbArc<Port>>> = IrqSafeSpinLock::new(TcbMap::new());
 static NR_PORTS: AtomicUsize = AtomicUsize::new(0);
 
 /// `macvlan_port_get_rcu`.
-pub(super) fn port_of(dev: DevUid) -> Option<Arc<Port>> {
+pub(super) fn port_of(dev: DevUid) -> Option<TcbArc<Port>> {
     if NR_PORTS.load(Ordering::Acquire) == 0 {
         return None;
     }
@@ -131,13 +132,13 @@ pub(super) fn port_of(dev: DevUid) -> Option<Arc<Port>> {
 }
 
 /// Every port.
-pub(super) fn ports() -> Vec<Arc<Port>> {
+pub(super) fn ports() -> Vec<TcbArc<Port>> {
     PORTS.lock().values().cloned().collect()
 }
 
 /// `macvlan_port_create`: `EINVAL` for a device that is not an Ethernet one,
 /// `EBUSY` for one with another `rx_handler`.
-pub(super) fn port_create(lower: &NetIfaceSnapshot) -> Result<Arc<Port>, i32> {
+pub(super) fn port_create(lower: &NetIfaceSnapshot) -> Result<TcbArc<Port>, i32> {
     if lower.hatype() != crate::raw_sock::ARPHRD_ETHER {
         return Err(super::EINVAL);
     }
@@ -145,22 +146,22 @@ pub(super) fn port_create(lower: &NetIfaceSnapshot) -> Result<Arc<Port>, i32> {
     if iface::netdev_rx_handler(&lower.name).is_some() {
         return Err(super::EBUSY);
     }
-    let port = Arc::new(Port {
+    let port = TcbArc::new(Port {
         dev: lower.uid,
         dev_name: lower.name.clone(),
-        state: SharedRegistryLock::new(PortState {
+        state: IrqSafeSpinLock::new(PortState {
             passthru: false,
             addr_change: false,
             perm_addr: lower.mac,
-            vlans: Vec::new(),
-            by_addr: BTreeMap::new(),
+            vlans: TcbVec::new(),
+            by_addr: TcbMap::new(),
             mc_filter: McFilter::default(),
             bc_filter: McFilter::default(),
             bc_cutoff: super::MACVLAN_DEFAULT_BC_CUTOFF,
             bc_queue_len_used: 0,
-            sources: BTreeMap::new(),
+            sources: TcbMap::new(),
         }),
-        bc_queue: SharedRegistryLock::new(VecDeque::new()),
+        bc_queue: IrqSafeSpinLock::new(TcbDeque::new()),
     });
     iface::netdev_rx_handler_register(&lower.name, macvlan_handle_frame)?;
     let mut ports = PORTS.lock();
@@ -409,7 +410,7 @@ fn macvlan_handle_frame(
             state.lookup(&dst)
         };
         vlan.filter(|vlan| vlan.mode != MACVLAN_MODE_SOURCE)
-            .map(|vlan| (vlan.uid, vlan.name.clone(), vlan.up))
+            .map(|vlan| (vlan.uid, alloc::sync::Arc::clone(&vlan.name), vlan.up))
     };
     match vlan {
         None => RxHandlerResult::Pass(None),

@@ -302,10 +302,14 @@ const IOAPIC_RID: u16 = 0xf0f8;
 const HPET_RID: u16 = 0x00ff;
 
 fn model_scopes() -> ScopeMap {
+    let mut ioapics = narf_lib::tcb_arena::TcbVec::new();
+    ioapics.push((8, 0, IOAPIC_RID));
+    let mut hpets = narf_lib::tcb_arena::TcbVec::new();
+    hpets.push((0, 0, HPET_RID));
     ScopeMap {
-        ioapics: alloc::vec![(8, 0, IOAPIC_RID)],
-        hpets: alloc::vec![(0, 0, HPET_RID)],
-        pci: Vec::new(),
+        ioapics,
+        hpets,
+        pci: narf_lib::tcb_arena::TcbVec::new(),
     }
 }
 

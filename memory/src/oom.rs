@@ -157,6 +157,12 @@ fn try_begin_oom_selection() -> Option<OomSelectionGuard> {
 /// Bounded backlog of victims awaiting reaping. Pre-reserved at registration so
 /// enqueue never allocates — freeing memory must not require allocating memory.
 const REAP_BACKLOG: usize = 16;
+/// TCB-arena leftover, justified: allocated once at boot in
+/// `register_oom_killer` (FRAME) with capacity `REAP_BACKLOG + 1`;
+/// enqueue is bounded below `REAP_BACKLOG` and requeue reuses the
+/// popped slot, so the buffer never grows in any domain — and
+/// `TcbDeque` has no reserve API to pre-warm an arena buffer
+/// without allocating on the OOM path itself.
 static REAP_QUEUE: IrqSafeSpinLock<Option<VecDeque<OomVictim>>> = IrqSafeSpinLock::new(None);
 
 /// Only one context may hold an in-flight victim outside the queue. Besides

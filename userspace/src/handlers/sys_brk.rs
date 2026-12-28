@@ -22,14 +22,7 @@ use super::*;
 /// errno; glibc's wrapper detects failure by comparing against the request).
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 fn brk_core(as_ref: &AddressSpace, new_break: u64) -> u64 {
-    brk_core_limited(
-        as_ref,
-        new_break,
-        u64::MAX,
-        u64::MAX,
-        u64::MAX,
-        true,
-    )
+    brk_core_limited(as_ref, new_break, u64::MAX, u64::MAX, u64::MAX, true)
 }
 
 /// `[start_brk, ceiling)` of `as_ref`'s heap. A 64-bit address space uses
@@ -131,7 +124,8 @@ fn brk_shrink(
             return narf_memory::BrkUpdateResult::Complete(current);
         }
         let result = update();
-        if unmaps && matches!(result, narf_memory::BrkUpdateResult::Complete(value) if value == new_break)
+        if unmaps
+            && matches!(result, narf_memory::BrkUpdateResult::Complete(value) if value == new_break)
         {
             crate::mapped_file::retire_unsplittable_within(id, new_end, old_end);
         }
@@ -471,8 +465,13 @@ mod tests {
         };
 
         // Verify that the parent heap region has COW set.
-        let parent_heap = aspace.lookup(VirtAddr::new(base)).expect("parent heap absent");
-        if !parent_heap.perms.contains(narf_memory::address_space::RegionPerms::COW) {
+        let parent_heap = aspace
+            .lookup(VirtAddr::new(base))
+            .expect("parent heap absent");
+        if !parent_heap
+            .perms
+            .contains(narf_memory::address_space::RegionPerms::COW)
+        {
             return TestResult::Fail("fork did not mark parent heap as COW");
         }
 
@@ -515,7 +514,6 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace", smoke_brk_single_growable_vma_after_fork);
-
 
     /// A user MAP_FIXED mapping at the conventional heap base is not a brk
     /// VMA. The in-place grow optimization must reject the collision rather
@@ -601,14 +599,7 @@ mod tests {
         if brk_core_limited(&data_as, exact, 0x2000, u64::MAX, u64::MAX, true) != exact {
             return TestResult::Fail("exact RLIMIT_DATA boundary was rejected");
         }
-        if brk_core_limited(
-            &data_as,
-            exact + 1,
-            0x2000,
-            u64::MAX,
-            u64::MAX,
-            true,
-        ) != exact
+        if brk_core_limited(&data_as, exact + 1, 0x2000, u64::MAX, u64::MAX, true) != exact
             || data_as.brk_top() != exact
         {
             return TestResult::Fail("same-page brk escaped RLIMIT_DATA");
@@ -640,14 +631,7 @@ mod tests {
         if brk_core_limited(&as_as, one_page, u64::MAX, 0x2000, u64::MAX, true) != one_page {
             return TestResult::Fail("synthetic guard was charged to RLIMIT_AS");
         }
-        if brk_core_limited(
-            &as_as,
-            one_page + 0x1000,
-            u64::MAX,
-            0x2000,
-            u64::MAX,
-            true,
-        ) != one_page
+        if brk_core_limited(&as_as, one_page + 0x1000, u64::MAX, 0x2000, u64::MAX, true) != one_page
         {
             return TestResult::Fail("brk growth escaped RLIMIT_AS");
         }

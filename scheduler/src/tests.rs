@@ -34,10 +34,11 @@ fn smoke_parked_slot_growth_is_claimed() -> TestResult {
         return TestResult::Fail("empty parked queue claimed room it does not have");
     }
     let (slots, capped) = parked.growth_targets();
-    parked.install_spares(
-        alloc::vec::Vec::with_capacity_in(slots, narf_memory::SharedAlloc),
-        alloc::vec::Vec::with_capacity_in(capped, narf_memory::SharedAlloc),
-    );
+    let mut spare_slots = narf_lib::tcb_arena::TcbVec::new();
+    spare_slots.reserve(slots);
+    let mut spare_capped = narf_lib::tcb_arena::TcbVec::new();
+    spare_capped.reserve(capped);
+    parked.install_spares(spare_slots, spare_capped);
     // Every claim up to capacity succeeds; the next must grow.
     for _ in 0..slots {
         if !parked.claim(true) {
@@ -6689,7 +6690,7 @@ fn smoke_scheduler_eevdf_buddy_respects_class_and_eligibility() -> TestResult {
         affinity: crate::Affinity::pinned(cpu_id),
         ..crate::TaskSpec::unthrottled()
     };
-    let pick = |queue: &mut narf_memory::SharedVecDeque<crate::TaskSlot>| {
+    let pick = |queue: &mut crate::tcb::ArenaDeque<crate::TaskSlot>| {
         crate::policy::pick_next_slot(Some(&EevdfScheduler), cpu_id, queue)
             .map(|(handle, _)| handle.task_id())
     };
@@ -7539,9 +7540,7 @@ fn smoke_scheduler_local_preempt_wake_keeps_indexed_owner() -> TestResult {
     crate::bump_vfloor(cpu, crate::SchedClass::Default, floor);
     crate::wake_preempt_task(crate::make_waker(cell.clone()), task.raw());
     let hint = crate::take_urgent_wake_cell(cpu);
-    let exact = hint
-        .as_ref()
-        .is_some_and(|hint| alloc::sync::Arc::ptr_eq(hint, &cell));
+    let exact = hint.as_ref().is_some_and(|hint| hint.ptr_eq(&cell));
     let indexed =
         location != crate::NOT_PARKED && cell.parked_location.load(Ordering::Acquire) == location;
     let claim = hint
@@ -7587,22 +7586,21 @@ kernel_test_in!(
 );
 
 fn smoke_scheduler_urgent_scalar_replaces_exact_hint() -> TestResult {
-    use alloc::sync::Arc;
     crate::__reset_queues_for_test();
     let cpu = narf_lib::percpu::current_cpu();
     let cell = crate::new_wake_cell(crate::TaskId(71001), cpu as u32, true);
-    crate::hint_urgent_next_on(cpu as u32, cell.task, Arc::as_ptr(&cell));
+    crate::hint_urgent_next_on(cpu as u32, cell.task, cell.as_ptr());
     crate::hint_urgent_next(cell.task);
     let same = crate::take_urgent_wake_cell(cpu);
-    let same_preserved = same.as_ref().is_some_and(|hint| Arc::ptr_eq(hint, &cell));
+    let same_preserved = same.as_ref().is_some_and(|hint| hint.ptr_eq(&cell));
     drop(same);
-    crate::hint_urgent_next_on(cpu as u32, cell.task, Arc::as_ptr(&cell));
+    crate::hint_urgent_next_on(cpu as u32, cell.task, cell.as_ptr());
     crate::hint_urgent_next(71002);
     let stale = crate::take_urgent_wake_cell(cpu);
     let stale_was_some = stale.is_some();
     let latest = crate::take_urgent_next(cpu as u32);
     drop(stale);
-    let retained = Arc::strong_count(&cell);
+    let retained = cell.strong_count();
     crate::__reset_queues_for_test();
     if !same_preserved || stale_was_some || latest != 71002 || retained != 1 {
         TestResult::Fail("id-only publication retained another task's exact wake handle")
@@ -7665,11 +7663,11 @@ fn smoke_scheduler_preempt_self_wake_keeps_existing_hint() -> TestResult {
         if let Some(cell) = crate::scheduler_wake_cell(cx.waker()) {
             cell.direct_eligible.store(true, Ordering::Release);
         }
-        crate::hint_urgent_next_on(cpu as u32, target.task, Arc::as_ptr(&target));
+        crate::hint_urgent_next_on(cpu as u32, target.task, target.as_ptr());
         crate::wake_preempt_task(cx.waker().clone(), id);
         let hint = crate::take_urgent_wake_cell(cpu);
         observed.store(
-            id != 0 && hint.as_ref().is_some_and(|hint| Arc::ptr_eq(hint, &target)),
+            id != 0 && hint.as_ref().is_some_and(|hint| hint.ptr_eq(&target)),
             Ordering::Release,
         );
         Poll::Ready(())
@@ -8067,7 +8065,7 @@ fn smoke_scheduler_stale_wake_cannot_claim_reused_parked_slot() -> TestResult {
         let token = cell.parked_location.load(Ordering::Acquire);
         (cell, token)
     };
-    let retired_cell = alloc::sync::Arc::downgrade(&old_cell);
+    let retired_cell = old_cell.downgrade();
     {
         // Force deferred activation, as on a remote/contended wake.
         let _ready = crate::READY[cpu].lock();
@@ -9058,14 +9056,12 @@ kernel_test_in!(
 );
 
 fn smoke_scheduler_waker_identity_survives_clone() -> TestResult {
-    use alloc::sync::Arc;
-
     let cell = crate::new_wake_cell(crate::TaskId::NONE, 0, false);
     let original = crate::make_waker(cell.clone());
     let cloned = original.clone();
     let second = crate::make_waker(cell.clone());
     for waker in [&original, &cloned, &second] {
-        if !crate::scheduler_wake_cell(waker).is_some_and(|owner| Arc::ptr_eq(&owner, &cell)) {
+        if !crate::scheduler_wake_cell(waker).is_some_and(|owner| owner.ptr_eq(&cell)) {
             return TestResult::Fail("scheduler waker lost its vtable identity");
         }
     }

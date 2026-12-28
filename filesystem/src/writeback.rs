@@ -62,8 +62,8 @@
 //! `BackingDevInfo::pass_lock` nests outside them all: it is taken alone,
 //! before any other writeback lock, around a whole `wb_writeback` pass, and
 //! — unlike the spinlocks — it is held across `.await`s, because a pass
-//! awaits device I/O; it is an async [`SharedMutex`], never taken while another
-//! lock is held. The spinlocks are [`SharedRegistryLock`]s and none is held
+//! awaits device I/O; it is an async [`Mutex`], never taken while another
+//! lock is held. The spinlocks are [`IrqSafeSpinLock`]s and none is held
 //! across an `.await` or while a filesystem callback runs. There is no lock
 //! shared between superblocks on the write path: dirtying a folio takes the
 //! page cache lock of its superblock, and the first dirtying of a clean inode
@@ -82,8 +82,6 @@
 pub mod dirty_throttle;
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
-use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::Future;
@@ -93,13 +91,15 @@ use core::sync::atomic::{
 };
 use core::task::{Context, Poll, Waker};
 
-use narf_lib::mutex::SharedMutex;
+use narf_lib::mutex::Mutex;
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
-use narf_lib::sync::{OnceLock, SharedRegistryLock};
+use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::tcb_arena::TcbVec;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkFuture, WorkRef, Workqueue};
 use narf_time::timer::{jiffies, msecs_to_jiffies, HZ};
 
 use crate::page_cache::{PageCache, PAGE_SIZE};
+use crate::tcb_map::{ArenaString, TcbMap};
 use crate::{FsError, FsFuture};
 
 // ── Per-CPU counters (lib/percpu_counter.c) ─────────────────────────────
@@ -412,7 +412,7 @@ struct InodeLocked {
     /// `i_nlink == 0`: never pinned.
     unlinked: bool,
     /// Tasks waiting for `I_SYNC` to clear.
-    sync_waiters: Vec<Waker>,
+    sync_waiters: TcbVec<Waker>,
     /// `AS_ENOSPC`.
     enospc: bool,
     /// `AS_EIO`, with the error that set it.
@@ -429,7 +429,7 @@ pub struct WbInode {
     ops: Weak<dyn InodeWritebackOps>,
     /// `inode->i_state`. Written under `i_lock`, read without it.
     i_state: AtomicU32,
-    i_lock: SharedRegistryLock<InodeLocked>,
+    i_lock: IrqSafeSpinLock<InodeLocked>,
     /// `inode->i_io_list`: which list, and the key there. Both under
     /// `bdi.list_lock`.
     io_list: AtomicU8,
@@ -474,10 +474,10 @@ impl WbInode {
             ino,
             ops,
             i_state: AtomicU32::new(0),
-            i_lock: SharedRegistryLock::new(InodeLocked {
+            i_lock: IrqSafeSpinLock::new(InodeLocked {
                 pin: None,
                 unlinked: false,
-                sync_waiters: Vec::new(),
+                sync_waiters: TcbVec::new(),
                 enospc: false,
                 eio: None,
             }),
@@ -693,7 +693,7 @@ impl WbInode {
     /// `inode_sync_complete`: writeback of the inode ended.
     fn sync_complete(&self, st: &mut InodeLocked) -> Vec<Waker> {
         self.i_state.fetch_and(!I_SYNC, Ordering::SeqCst);
-        core::mem::take(&mut st.sync_waiters)
+        core::mem::take(&mut st.sync_waiters).into()
     }
 
     /// `inode->dirtied_when` (tests).
@@ -752,18 +752,20 @@ const MIN_WRITEBACK_PAGES: i64 = 4096 >> (12 - 10);
 /// rising counter: the greatest key is the list's head (Linux `list->next`,
 /// the most recently queued) and the least its tail (`list->prev`, the next
 /// to be written). A move is a removal and an insertion, O(log n).
+/// Arena-backed (#5565): dirtying (any domain) inserts,
+/// the flusher (workqueue domain) drains.
 struct WbLists {
     /// Dirty inodes, by `dirtied_when`.
-    b_dirty: BTreeMap<u64, Arc<WbInode>>,
+    b_dirty: TcbMap<u64, Arc<WbInode>>,
     /// Inodes a pass is working through.
-    b_io: BTreeMap<u64, Arc<WbInode>>,
+    b_io: TcbMap<u64, Arc<WbInode>>,
     /// Inodes whose turn ran out before their pages did.
-    b_more_io: BTreeMap<u64, Arc<WbInode>>,
+    b_more_io: TcbMap<u64, Arc<WbInode>>,
     seq: u64,
 }
 
 impl WbLists {
-    fn list_mut(&mut self, list: IoList) -> Option<&mut BTreeMap<u64, Arc<WbInode>>> {
+    fn list_mut(&mut self, list: IoList) -> Option<&mut TcbMap<u64, Arc<WbInode>>> {
         match list {
             IoList::None => None,
             IoList::Dirty => Some(&mut self.b_dirty),
@@ -823,25 +825,25 @@ pub(crate) struct WbBandwidth {
 /// A superblock's writeback context: Linux `struct backing_dev_info` and
 /// its `struct bdi_writeback`. See the module docs.
 pub struct BackingDevInfo {
-    name: String,
+    name: ArenaString,
     self_weak: Weak<BackingDevInfo>,
     /// `wb->state`.
     state: AtomicU32,
     /// `wb->list_lock`.
-    list_lock: SharedRegistryLock<WbLists>,
+    list_lock: IrqSafeSpinLock<WbLists>,
     /// `wb->dwork`: the flusher.
     dwork: DelayedWork,
     /// `wb->work_lock`: queueing the flusher against `unregister`, so
     /// nothing queues `dwork` once the device is no longer registered.
-    work_lock: SharedRegistryLock<()>,
+    work_lock: IrqSafeSpinLock<()>,
     /// Serialises `wb_writeback` passes on this device: the flusher's pass,
     /// `writeback_inodes_sb` and `sync_inodes_sb` never interleave. Linux
     /// runs one `wb_writeback_work` at a time on the `wb` work list; without
     /// this, a redirty during a flusher pass stamps the inode with the
     /// current time, past a concurrent sync's cutoff, and the sync returns
     /// with data dirtied before it began still unwritten. An async
-    /// [`SharedMutex`]: a pass awaits device I/O while holding it.
-    pass_lock: SharedMutex<()>,
+    /// [`Mutex`]: a pass awaits device I/O while holding it.
+    pass_lock: Mutex<()>,
     /// Whether `dwork` was ever queued, so an unused device is torn down
     /// without waiting for a flusher that never ran.
     dwork_used: AtomicBool,
@@ -849,7 +851,7 @@ pub struct BackingDevInfo {
     stats: Box<PerCpuCounters<4>>,
     /// `wb->completions`: this device's share of recent writeout.
     pub(crate) completions: dirty_throttle::FpropLocal,
-    pub(crate) bw_lock: SharedRegistryLock<()>,
+    pub(crate) bw_lock: IrqSafeSpinLock<()>,
     pub(crate) bw: WbBandwidth,
     /// `wb->dirty_exceeded`.
     pub(crate) dirty_exceeded: AtomicBool,
@@ -864,7 +866,7 @@ pub struct BackingDevInfo {
     cache: OnceLock<Weak<PageCache>>,
     /// `sb->s_wb_err`: the first data write that failed on this superblock
     /// since `syncfs` last reported one.
-    wb_err: SharedRegistryLock<Option<FsError>>,
+    wb_err: IrqSafeSpinLock<Option<FsError>>,
 }
 
 impl core::fmt::Debug for BackingDevInfo {
@@ -878,7 +880,11 @@ impl core::fmt::Debug for BackingDevInfo {
 
 /// `bdi_list`: every registered device. Taken by `sync(2)`, reclaim's
 /// flusher wake and (un)mount — never on the write path.
-static BDI_LIST: SharedRegistryLock<Vec<Arc<BackingDevInfo>>> = SharedRegistryLock::new(Vec::new());
+/// Arena-backed (#5565): (un)mount registers from syscall or
+/// fs-module domain; sync/reclaim walk it from FRAME/foreign
+/// domains. `Arc<BackingDevInfo>` payloads are the public
+/// escaping-Arc remainder; their lists/name are arena below.
+static BDI_LIST: IrqSafeSpinLock<TcbVec<Arc<BackingDevInfo>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 static BDI_WQ: AtomicPtr<Workqueue> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -913,22 +919,22 @@ impl BackingDevInfo {
     pub fn register(name: &str) -> Arc<Self> {
         let now = jiffies();
         let bdi = Arc::new_cyclic(|self_weak| Self {
-            name: String::from(name),
+            name: ArenaString::copy_from_str(name),
             self_weak: self_weak.clone(),
             state: AtomicU32::new(WB_REGISTERED),
-            list_lock: SharedRegistryLock::new(WbLists {
-                b_dirty: BTreeMap::new(),
-                b_io: BTreeMap::new(),
-                b_more_io: BTreeMap::new(),
+            list_lock: IrqSafeSpinLock::new(WbLists {
+                b_dirty: TcbMap::new(),
+                b_io: TcbMap::new(),
+                b_more_io: TcbMap::new(),
                 seq: 0,
             }),
             dwork: DelayedWork::new(WorkFn::Async(wb_workfn), false),
-            work_lock: SharedRegistryLock::new(()),
-            pass_lock: SharedMutex::new(()),
+            work_lock: IrqSafeSpinLock::new(()),
+            pass_lock: Mutex::new(()),
             dwork_used: AtomicBool::new(false),
             stats: PerCpuCounters::new_boxed(),
             completions: dirty_throttle::FpropLocal::new(),
-            bw_lock: SharedRegistryLock::new(()),
+            bw_lock: IrqSafeSpinLock::new(()),
             bw: WbBandwidth {
                 time_stamp: AtomicU64::new(now),
                 dirtied_stamp: AtomicU64::new(0),
@@ -943,7 +949,7 @@ impl BackingDevInfo {
             start_all_reason: AtomicU8::new(WbReason::Background as u8),
             last_bdp_sleep: AtomicU64::new(0),
             cache: OnceLock::new(),
-            wb_err: SharedRegistryLock::new(None),
+            wb_err: IrqSafeSpinLock::new(None),
         });
         // The flusher's workqueue exists before anything can be dirtied:
         // the first dirtying may come from a page fault or from reclaim,
@@ -1925,9 +1931,9 @@ fn wb_workfn(work: WorkRef) -> WorkFuture {
         &*(dwork.sub(core::mem::offset_of!(BackingDevInfo, dwork)) as *const BackingDevInfo)
     };
     let Some(wb) = wb.self_weak.upgrade() else {
-        return Box::pin(async {});
+        return narf_scheduler::workqueue::work_future(async {});
     };
-    Box::pin(async move {
+    narf_scheduler::workqueue::work_future(async move {
         let _ = wb_do_writeback(&wb).await;
         if wb.has_dirty_io() {
             wb.wakeup_delayed();
@@ -1939,7 +1945,7 @@ fn wb_workfn(work: WorkRef) -> WorkFuture {
 /// `sync(2)` before it waits, reclaim when it finds only dirty pages, a
 /// changed `dirty_writeback_centisecs`.
 pub fn wakeup_flusher_threads(reason: WbReason) {
-    let devices: Vec<Arc<BackingDevInfo>> = BDI_LIST.lock().clone();
+    let devices: Vec<Arc<BackingDevInfo>> = BDI_LIST.lock().iter().cloned().collect();
     for wb in devices {
         wb.start_writeback(reason);
     }

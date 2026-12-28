@@ -31,8 +31,8 @@ const LOCAL_IP: [u8; 4] = [10, 0, 124, 1];
 const PEER_IP: [u8; 4] = [10, 0, 124, 2];
 const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x7b, 0x02];
 
-static TX: narf_lib::sync::SharedRegistryLock<Vec<Vec<u8>>> =
-    narf_lib::sync::SharedRegistryLock::new(Vec::new());
+static TX: narf_lib::sync::IrqSafeSpinLock<Vec<Vec<u8>>> =
+    narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
 
 fn discard(frame: &[u8], _: crate::TxMeta) -> Result<(), ()> {
     TX.lock().push(frame.to_vec());
@@ -601,7 +601,7 @@ kernel_test_in!("net/rps", smoke_rps_channel_change_releases_queues);
 /// each `ndo_rx_flow_steer` is recorded and answers filter 7.
 struct Steer {
     rmap: u16,
-    calls: narf_lib::sync::SharedRegistryLock<Vec<(u16, u32)>>,
+    calls: narf_lib::sync::IrqSafeSpinLock<Vec<(u16, u32)>>,
 }
 impl rps::RxFlowSteer for Steer {
     fn rx_cpu_rmap_lookup(&self, _cpu: u32) -> u16 {
@@ -636,7 +636,7 @@ fn smoke_rfs_accel_steers_to_the_cpus_queue() -> TestResult {
         let _ = rps::store_rps_flow_cnt(uid, 1, "64");
         let steer = alloc::sync::Arc::new(Steer {
             rmap: 1,
-            calls: narf_lib::sync::SharedRegistryLock::new(Vec::new()),
+            calls: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
         });
         rps::netif_set_rx_flow_steer(uid, Some(steer.clone()));
         let f = tcp_frame(PEER_IP, LOCAL_IP, 40031, 80);

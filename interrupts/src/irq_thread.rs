@@ -24,7 +24,6 @@
 //! The task may run on any CPU: everything it touches must be SMP-safe
 //! (lock-protected driver state, no per-CPU assumptions).
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
@@ -98,21 +97,31 @@ struct IrqThread<F> {
     /// The thread-affinity generation last applied (`IRQTF_AFFINITY`
     /// clear); `None` before the first poll.
     seen: Option<u32>,
-    inner: Pin<Box<F>>,
+    /// Arena-backed: the bottom half is spawned from driver
+    /// probe and polled by the FRAME executor; its future
+    /// storage must not key to the spawning domain. (Captures
+    /// inside `f` remain the caller's.)
+    inner: Pin<narf_lib::tcb_arena::TcbBox<F>>,
 }
 
 impl<F: Future<Output = ()>> Future for IrqThread<F> {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let vector = self.vector;
-        let id = *self.id.get_or_insert_with(narf_scheduler::current_task_id);
+        // SAFETY: no field is moved out of the pinned
+        // `IrqThread`; the future lives in its arena box for
+        // its whole life, so projecting the pin to the fields
+        // (structural pinning of `inner` only) is sound. The
+        // scalar fields are `Unpin` bookkeeping.
+        let this = unsafe { self.as_mut().get_unchecked_mut() };
+        let vector = this.vector;
+        let id = *this.id.get_or_insert_with(narf_scheduler::current_task_id);
         let generation = crate::affinity::thread_affinity_generation(vector);
-        if self.seen != Some(generation) {
-            self.seen = Some(generation);
+        if this.seen != Some(generation) {
+            this.seen = Some(generation);
             irq_thread_check_affinity(vector, id);
         }
-        self.inner.as_mut().poll(cx)
+        this.inner.as_mut().poll(cx)
     }
 }
 
@@ -170,7 +179,13 @@ where
             vector,
             id: None,
             seen: None,
-            inner: Box::pin(narf_scheduler::domain_scope::DomainTask::new(f, domain)),
+            // SAFETY: the future is never moved out of its arena
+            // box; `Pin` is only ever projected to `Pin<&mut F>`.
+            inner: unsafe {
+                Pin::new_unchecked(narf_lib::tcb_arena::TcbBox::new(
+                    narf_scheduler::domain_scope::DomainTask::new(f, domain),
+                ))
+            },
         },
         spec,
     );

@@ -120,6 +120,7 @@ pub mod steal;
 mod sync_wakes;
 mod task_mm;
 pub mod task_trace;
+pub mod tcb;
 mod topology;
 pub mod tunables;
 pub mod unwind;
@@ -249,13 +250,13 @@ pub use narf_arch::halt_forever;
 // as the `narf-arch` re-export above.
 pub use narf_time;
 
-use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use narf_lib::tcb_arena::{TcbArc, TcbBox, TcbVec};
+use tcb::{ArenaDeque, ArenaFuture};
 
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::AtomicU64;
@@ -269,8 +270,10 @@ use narf_lib::tracepoint::{self, Tp};
 use narf_memory::AddressSpace;
 use narf_time::Instant;
 
-/// A pinned boxed future representing one kernel task.
-type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send>>;
+/// A pinned erased future representing one kernel task, in
+/// TCB-arena storage (see [`tcb::ArenaFuture`]): the spawner's
+/// domain never keys the future the executor polls.
+type BoxedTask = ArenaFuture;
 
 /// Per-CPU runnable queues. Sleeping tasks live in [`PARKED`], not here, so
 /// the built-in FIFO/class scheduler can select the runnable head in O(1),
@@ -279,10 +282,10 @@ type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// hint). `run_until_empty` drains the caller's queue then attempts to steal
 /// one runnable task from another CPU's queue.
 #[repr(align(64))]
-struct ReadyQueueCell(IrqSafeSpinLock<Option<narf_memory::SharedVecDeque<TaskSlot>>>);
+struct ReadyQueueCell(IrqSafeSpinLock<Option<ArenaDeque<TaskSlot>>>);
 
 impl core::ops::Deref for ReadyQueueCell {
-    type Target = IrqSafeSpinLock<Option<narf_memory::SharedVecDeque<TaskSlot>>>;
+    type Target = IrqSafeSpinLock<Option<ArenaDeque<TaskSlot>>>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -313,12 +316,12 @@ struct ParkedSlot {
 /// allocations made outside the lock when no claimed capacity is left,
 /// and [`ParkedTasks::insert`] then only writes into claimed room.
 struct ParkedTasks {
-    slots: narf_memory::SharedVec<ParkedEntry>,
+    slots: TcbVec<ParkedEntry>,
     free: Option<usize>,
     len: usize,
     /// Parked tasks that are idle workers ([`WakeCell::idle_worker`]).
     idle_workers: usize,
-    capped: narf_memory::SharedVec<usize>,
+    capped: TcbVec<usize>,
     /// Slot claims held by parkers between claim and insert.
     reserved: usize,
     /// Of `reserved`, claims that will also push onto `capped`.
@@ -335,11 +338,11 @@ const NOT_PARKED: usize = usize::MAX;
 impl ParkedTasks {
     const fn new() -> Self {
         Self {
-            slots: alloc::vec::Vec::new_in(narf_memory::SharedAlloc),
+            slots: TcbVec::new(),
             free: None,
             len: 0,
             idle_workers: 0,
-            capped: alloc::vec::Vec::new_in(narf_memory::SharedAlloc),
+            capped: TcbVec::new(),
             reserved: 0,
             reserved_capped: 0,
         }
@@ -380,11 +383,7 @@ impl ParkedTasks {
     /// live entries across (no allocation: the spares are sized by
     /// [`Self::growth_targets`]). A spare that no longer beats the
     /// live buffer (another parker grew it first) is dropped.
-    fn install_spares(
-        &mut self,
-        mut slots: narf_memory::SharedVec<ParkedEntry>,
-        mut capped: narf_memory::SharedVec<usize>,
-    ) {
+    fn install_spares(&mut self, mut slots: TcbVec<ParkedEntry>, mut capped: TcbVec<usize>) {
         if slots.capacity() > self.slots.capacity() {
             slots.append(&mut self.slots);
             self.slots = slots;
@@ -532,7 +531,7 @@ impl ParkedTasks {
         }
         let index = token / narf_lib::percpu::MAX_CPUS;
         let entry = self.slots.get(index)?.task.as_ref()?;
-        (entry.slot.id.raw() == cell.task && core::ptr::eq(Arc::as_ptr(&entry.slot.awake), cell))
+        (entry.slot.id.raw() == cell.task && core::ptr::eq(entry.slot.awake.as_ptr(), cell))
             .then_some((index, entry))
     }
 
@@ -794,9 +793,9 @@ impl Drop for NprocGuard {
 /// necessarily transient on SMP: a slot can be moving between queues or be
 /// locally owned by an executor. This registry is installed at user-task
 /// spawn, updated by exec, and removed only with the final slot drop.
-type LiveUserAddressSpaces = alloc::vec::Vec<(TaskId, Arc<AddressSpace>)>;
+type LiveUserAddressSpaces = TcbVec<(TaskId, Arc<AddressSpace>)>;
 static LIVE_USER_ADDRESS_SPACES: SharedRegistryLock<LiveUserAddressSpaces> =
-    SharedRegistryLock::new(alloc::vec::Vec::new());
+    SharedRegistryLock::new(TcbVec::new());
 
 fn register_live_user_address_space(id: TaskId, address_space: &Arc<AddressSpace>) {
     narf_memory::as_origin::note_owner(address_space, id.raw());
@@ -870,6 +869,53 @@ struct AsTeardownWork {
     space: Option<Arc<AddressSpace>>,
 }
 
+/// Retired `AsTeardownWork` containers, singly linked through
+/// the first word. The container is allocated on the exec path
+/// (a user domain's scope) and freed by a `system_wq` worker
+/// (FRAME), so its storage lives in the TCB arena and is
+/// recycled here — bounded by `MAX_DEFERRED_AS_TEARDOWNS` plus
+/// in-flight work — rather than freed through a `TcbBox`
+/// handle the worker no longer has.
+static AS_TEARDOWN_FREE: IrqSafeSpinLock<usize> = IrqSafeSpinLock::new(0);
+
+fn as_teardown_alloc(work: AsTeardownWork) -> *mut AsTeardownWork {
+    let recycled = {
+        let mut head = AS_TEARDOWN_FREE.lock();
+        if *head == 0 {
+            None
+        } else {
+            let ptr = *head as *mut AsTeardownWork;
+            // SAFETY: free-list storage written by
+            // `as_teardown_recycle`.
+            *head = unsafe { ptr.cast::<usize>().read() };
+            Some(ptr)
+        }
+    };
+    match recycled {
+        Some(ptr) => {
+            // SAFETY: recycled storage holds no live value.
+            unsafe { ptr.write(work) };
+            ptr
+        }
+        None => {
+            let mut boxed = TcbBox::new(work);
+            let ptr = &mut *boxed as *mut AsTeardownWork;
+            core::mem::forget(boxed);
+            ptr
+        }
+    }
+}
+
+fn as_teardown_recycle(ptr: *mut AsTeardownWork) {
+    // SAFETY: the caller owns the container exclusively and it
+    // is neither pending nor running.
+    unsafe { core::ptr::drop_in_place(ptr) };
+    let mut head = AS_TEARDOWN_FREE.lock();
+    // SAFETY: payload dropped; storage is ours to link.
+    unsafe { ptr.cast::<usize>().write(*head) };
+    *head = ptr as usize;
+}
+
 /// The background reclaimer: run the deferred `mmput` (detach → `exit_mmap`
 /// iff the last user), drop our `Arc`, and free the container. Runs on a
 /// `system_wq` pool worker in task context, where `exit_mmap`'s locks,
@@ -883,10 +929,10 @@ fn as_teardown_work_fn(r: workqueue::WorkRef) {
         mmput(&space);
     }
     DEFERRED_AS_TEARDOWNS.fetch_sub(1, Ordering::AcqRel);
-    // SAFETY: the container was heap-allocated by `mmput_deferred` for this
+    // The container was arena-allocated by `mmput_deferred` for this
     // single queueing; the workqueue never touches it after the function
     // returns, and nothing else holds a pointer to it.
-    let _ = unsafe { Box::from_raw(container as *mut AsTeardownWork) };
+    as_teardown_recycle(container as *mut AsTeardownWork);
 }
 
 /// True when the executing CPU's NUMA node is under its `low` watermark —
@@ -952,19 +998,18 @@ fn mmput_deferred(space: &Arc<AddressSpace>) {
         mmput(space);
         return;
     }
-    let boxed = Box::new(AsTeardownWork {
+    let raw = as_teardown_alloc(AsTeardownWork {
         work: workqueue::WorkStruct::new(workqueue::WorkFn::Sync(as_teardown_work_fn)),
         space: Some(Arc::clone(space)),
     });
-    let raw = Box::into_raw(boxed);
-    // SAFETY: the box stays at its address until the work function frees
-    // it; queue failure frees it here instead.
+    // SAFETY: the container stays at its address until the work
+    // function recycles it; queue failure recycles it here instead.
     let queued = unsafe { workqueue::queue_work(workqueue::system_wq(), &(*raw).work) };
     if !queued {
         DEFERRED_AS_TEARDOWNS.fetch_sub(1, Ordering::AcqRel);
-        // SAFETY: queueing failed, so the work is neither pending nor
-        // running; reclaim the box.
-        let _ = unsafe { Box::from_raw(raw) };
+        // Queueing failed, so the work is neither pending nor
+        // running; recycle the container.
+        as_teardown_recycle(raw);
         mmput(space);
     }
 }
@@ -1218,7 +1263,7 @@ struct UrgentWakeHint {
     /// one expected to block and hand the CPU over. Written under `cell`
     /// before `task`, and meaningful only beside a nonzero `task`.
     local: AtomicBool,
-    cell: SharedRegistryLock<Option<Arc<WakeCell>>>,
+    cell: SharedRegistryLock<Option<WakeRef>>,
 }
 
 impl UrgentWakeHint {
@@ -1244,7 +1289,7 @@ impl UrgentWakeHint {
         drop(replaced);
     }
 
-    fn publish_cell(&self, task: u64, owned: Option<Arc<WakeCell>>, local: bool) {
+    fn publish_cell(&self, task: u64, owned: Option<WakeRef>, local: bool) {
         let replaced = {
             let mut cell = self.cell.lock();
             let old = core::mem::replace(&mut *cell, owned);
@@ -1255,7 +1300,7 @@ impl UrgentWakeHint {
         drop(replaced);
     }
 
-    fn take_cell(&self) -> Option<Arc<WakeCell>> {
+    fn take_cell(&self) -> Option<WakeRef> {
         if self.task.load(Ordering::Acquire) == 0 {
             return None;
         }
@@ -1284,7 +1329,7 @@ impl UrgentWakeHint {
 
     /// A third task's scalar-only hint also prevents a direct root return.
     /// Leave that hint intact for ordinary executor dispatch.
-    fn take_for_root(&self, root: u64) -> Result<Option<Arc<WakeCell>>, ()> {
+    fn take_for_root(&self, root: u64) -> Result<Option<WakeRef>, ()> {
         if self.task.load(Ordering::Acquire) == 0 {
             return Ok(None);
         }
@@ -1373,9 +1418,9 @@ fn hint_urgent_next_on(home: u32, task: u64, cell: *const WakeCell) {
             // SAFETY: the raw-waker caller holds a live Arc for `cell`.
             // Increment before publication; the locked hint owns that new
             // reference until replacement or one-shot consumption.
-            unsafe { Arc::increment_strong_count(cell) };
+            unsafe { WakeRef::increment_strong_count(cell) };
             // SAFETY: the increment above transfers one owned reference.
-            Some(unsafe { Arc::from_raw(cell) })
+            Some(unsafe { WakeRef::from_raw(cell) })
         } else {
             None
         };
@@ -1397,11 +1442,11 @@ pub(crate) fn local_exact_wake_names(cpu: usize, task: u64) -> bool {
 /// Consume the exact synchronous-wake cell on `cpu`. Used first by a running
 /// stackful task attempting a direct handoff; if that path declines, it
 /// republishes the scalar id for the ordinary executor next-buddy path.
-pub(crate) fn take_urgent_wake_cell(cpu: usize) -> Option<Arc<WakeCell>> {
+pub(crate) fn take_urgent_wake_cell(cpu: usize) -> Option<WakeRef> {
     URGENT_WAKE.get(cpu)?.take_cell()
 }
 
-pub(crate) fn take_urgent_for_root(cpu: usize, root: u64) -> Result<Option<Arc<WakeCell>>, ()> {
+pub(crate) fn take_urgent_for_root(cpu: usize, root: u64) -> Result<Option<WakeRef>, ()> {
     URGENT_WAKE.get(cpu).ok_or(())?.take_for_root(root)
 }
 
@@ -1831,6 +1876,16 @@ pub fn try_current_address_space() -> Option<Arc<AddressSpace>> {
 /// the reschedule-IPI target so a cross-core wake un-halts an idle owner
 /// immediately instead of leaving it to wake at its next timer tick.
 pub(crate) struct WakeCell {
+    /// [`WakeRef`] strong count. The cell allocation lives in
+    /// the TCB arena (see [`WakeRef::new`]), never in the
+    /// spawning domain's slab.
+    /// `ManuallyDrop`: the counts outlive the payload drop at
+    /// strong-zero (weak handles still read them), exactly as
+    /// `Arc`'s counts sit outside the payload.
+    strong: core::mem::ManuallyDrop<AtomicUsize>,
+    /// [`WakeWeak`] count, including the implicit weak held by
+    /// all strong references (the `Arc` shape).
+    weak: core::mem::ManuallyDrop<AtomicUsize>,
     /// Advisory provider wake reason, consumed when a dispatch begins.
     blocking_wake: AtomicBool,
     flag: AtomicBool,
@@ -1936,7 +1991,267 @@ pub(crate) struct WakeCell {
     /// The task's utime/stime (`cputime`). Shared with `UserControl` for a
     /// user task so the process layer reads it without a queue scan. `None`
     /// only for a `block_on` bridge cell, which is never dispatched.
-    pub(crate) cputime: Option<Arc<cputime::TaskCputime>>,
+    pub(crate) cputime: Option<TcbArc<cputime::TaskCputime>>,
+}
+
+/// Strong handle to a [`WakeCell`]: the `Arc<WakeCell>`
+/// replacement. `TcbArc` cannot serve here — the raw-waker
+/// vtable, the parked-wake inbox, and the urgent-wake hint all
+/// manipulate the reference through the bare `*const WakeCell`
+/// (increment / decrement / from-raw), which `TcbArc` does not
+/// expose. So the cell carries its own counts and its storage
+/// is a `TcbBox` allocation in the TCB arena: a domain-spawned
+/// task's wake cell is never keyed to the spawner, and FRAME /
+/// IRQ wakers touch arena storage from any scope.
+///
+/// A retired cell's storage is recycled through a free list
+/// (bounded by the live-cell high-water mark) rather than
+/// returned to the arena, because the final weak drop has no
+/// `TcbBox` handle left to free through — the same reason the
+/// arena provider itself recycles blocks internally. Clone and
+/// drop are allocation-free; only the final weak drop takes
+/// the free-list lock, briefly, with IRQs masked by the lock
+/// itself, and never while a payload destructor runs.
+pub(crate) struct WakeRef {
+    ptr: core::ptr::NonNull<WakeCell>,
+}
+
+/// Weak handle to a [`WakeCell`] (the `Weak<WakeCell>`
+/// replacement): upgrade fails once the last strong reference
+/// has dropped the payload.
+pub(crate) struct WakeWeak {
+    /// `None` is the dead weak (`Weak::new`): never upgrades,
+    /// allocates nothing.
+    ptr: Option<core::ptr::NonNull<WakeCell>>,
+}
+
+// SAFETY: `WakeCell` is shared exactly as it was under `Arc`
+// (atomics + locked/atomically-published fields); the counts
+// make the payload lifetime sound across CPUs.
+unsafe impl Send for WakeRef {}
+// SAFETY: as above.
+unsafe impl Sync for WakeRef {}
+// SAFETY: as above.
+unsafe impl Send for WakeWeak {}
+// SAFETY: as above.
+unsafe impl Sync for WakeWeak {}
+
+/// Retired `WakeCell` storage, singly linked through the first
+/// word of each cell. 0 = empty.
+static WAKE_CELL_FREE: IrqSafeSpinLock<usize> = IrqSafeSpinLock::new(0);
+
+fn wake_cell_recycle(ptr: *mut WakeCell) {
+    let mut head = WAKE_CELL_FREE.lock();
+    // SAFETY: the payload is dropped and no strong or weak
+    // reference remains, so the storage is ours to link.
+    unsafe { ptr.cast::<usize>().write(*head) };
+    *head = ptr as usize;
+}
+
+impl WakeRef {
+    fn new(cell: WakeCell) -> Self {
+        let ptr = {
+            let mut head = WAKE_CELL_FREE.lock();
+            if *head == 0 {
+                None
+            } else {
+                let ptr = *head as *mut WakeCell;
+                // SAFETY: free-list storage written by
+                // `wake_cell_recycle`.
+                *head = unsafe { ptr.cast::<usize>().read() };
+                Some(ptr)
+            }
+        };
+        let ptr = match ptr {
+            Some(ptr) => ptr,
+            None => {
+                let mut boxed = TcbBox::new(cell);
+                let ptr = &mut *boxed as *mut WakeCell;
+                core::mem::forget(boxed);
+                return Self {
+                    // SAFETY: fresh arena allocation.
+                    ptr: unsafe { core::ptr::NonNull::new_unchecked(ptr) },
+                };
+            }
+        };
+        // SAFETY: recycled storage holds no live value.
+        unsafe { ptr.write(cell) };
+        Self {
+            // SAFETY: recycled arena allocation, non-null.
+            ptr: unsafe { core::ptr::NonNull::new_unchecked(ptr) },
+        }
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const WakeCell {
+        self.ptr.as_ptr()
+    }
+
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        self.ptr == other.ptr
+    }
+
+    pub(crate) fn strong_count(&self) -> usize {
+        // SAFETY: a strong reference keeps the payload live.
+        unsafe { self.ptr.as_ref() }.strong.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn downgrade(&self) -> WakeWeak {
+        // SAFETY: as above.
+        unsafe { self.ptr.as_ref() }
+            .weak
+            .fetch_add(1, Ordering::Relaxed);
+        WakeWeak {
+            ptr: Some(self.ptr),
+        }
+    }
+
+    pub(crate) fn into_raw(this: Self) -> *const WakeCell {
+        let ptr = this.ptr.as_ptr();
+        core::mem::forget(this);
+        ptr
+    }
+
+    /// # Safety
+    /// `ptr` came from [`WakeRef::into_raw`] (or an increment
+    /// paired with this reconstruction) and that reference is
+    /// still owned by the caller.
+    pub(crate) unsafe fn from_raw(ptr: *const WakeCell) -> Self {
+        Self {
+            // SAFETY: caller contract; a live cell is non-null.
+            ptr: unsafe { core::ptr::NonNull::new_unchecked(ptr.cast_mut()) },
+        }
+    }
+
+    /// # Safety
+    /// `ptr` names a live cell (some strong reference exists);
+    /// the new reference must be consumed by a matching
+    /// `from_raw` drop or `decrement_strong_count`.
+    pub(crate) unsafe fn increment_strong_count(ptr: *const WakeCell) {
+        // SAFETY: caller contract.
+        let old = unsafe { (*ptr).strong.fetch_add(1, Ordering::Relaxed) };
+        assert!(old < usize::MAX / 2, "WakeCell refcount overflow");
+    }
+
+    /// # Safety
+    /// One strong reference for `ptr` is owned by the caller
+    /// and is consumed by this call.
+    pub(crate) unsafe fn decrement_strong_count(ptr: *const WakeCell) {
+        // SAFETY: caller contract; reconstructing and dropping
+        // consumes exactly that reference.
+        drop(unsafe { Self::from_raw(ptr) });
+    }
+}
+
+impl Clone for WakeRef {
+    fn clone(&self) -> Self {
+        // SAFETY: `self` is a live strong reference.
+        unsafe { Self::increment_strong_count(self.ptr.as_ptr()) };
+        Self { ptr: self.ptr }
+    }
+}
+
+impl core::ops::Deref for WakeRef {
+    type Target = WakeCell;
+    fn deref(&self) -> &WakeCell {
+        // SAFETY: a strong reference keeps the payload live.
+        unsafe { self.ptr.as_ref() }
+    }
+}
+
+impl core::fmt::Debug for WakeRef {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WakeRef")
+            .field("task", &self.task)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for WakeRef {
+    fn drop(&mut self) {
+        // SAFETY: this handle owns one strong reference.
+        let cell = unsafe { self.ptr.as_ref() };
+        if cell.strong.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // Last strong reference: drop the payload in place.
+            // No free-list lock is held here, so a destructor
+            // that drops another cell's waker cannot deadlock
+            // against the recycle below.
+            // SAFETY: strong count reached zero exactly once.
+            unsafe { core::ptr::drop_in_place(self.ptr.as_ptr()) };
+            // Release the implicit weak.
+            WakeWeak {
+                ptr: Some(self.ptr),
+            }
+            .drop_weak();
+        }
+    }
+}
+
+impl WakeWeak {
+    pub(crate) fn new() -> Self {
+        Self { ptr: None }
+    }
+
+    pub(crate) fn upgrade(&self) -> Option<WakeRef> {
+        let ptr = self.ptr?;
+        // SAFETY: a weak reference keeps the storage (not the
+        // payload) live, so the counts are readable.
+        let cell = unsafe { ptr.as_ref() };
+        let mut cur = cell.strong.load(Ordering::Acquire);
+        loop {
+            if cur == 0 {
+                return None;
+            }
+            match cell.strong.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(WakeRef { ptr }),
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    fn drop_weak(self) {
+        if let Some(ptr) = self.ptr {
+            // SAFETY: this handle owns one weak reference; the
+            // storage outlives the count read.
+            let cell = unsafe { ptr.as_ref() };
+            if cell.weak.fetch_sub(1, Ordering::AcqRel) == 1 {
+                wake_cell_recycle(ptr.as_ptr());
+            }
+        }
+        core::mem::forget(self);
+    }
+}
+
+impl Clone for WakeWeak {
+    fn clone(&self) -> Self {
+        if let Some(ptr) = self.ptr {
+            // SAFETY: a weak reference keeps the storage live.
+            unsafe { ptr.as_ref() }.weak.fetch_add(1, Ordering::Relaxed);
+        }
+        Self { ptr: self.ptr }
+    }
+}
+
+impl core::fmt::Debug for WakeWeak {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WakeWeak").finish_non_exhaustive()
+    }
+}
+
+impl Drop for WakeWeak {
+    fn drop(&mut self) {
+        if let Some(ptr) = self.ptr.take() {
+            // SAFETY: this handle owns one weak reference.
+            let cell = unsafe { ptr.as_ref() };
+            if cell.weak.fetch_sub(1, Ordering::AcqRel) == 1 {
+                wake_cell_recycle(ptr.as_ptr());
+            }
+        }
+    }
 }
 
 impl WakeCell {
@@ -2028,7 +2343,7 @@ impl WakeCell {
 pub(crate) struct DirectHandoffTarget {
     pub task: *mut stackful::KernelTask,
     pub id: u64,
-    pub cell: Arc<WakeCell>,
+    pub cell: WakeRef,
     pub sched: policy::CurrentTask,
     /// Why the pick chose this slot. A wake dispatch is charged to the policy
     /// when the run ends, as the executor charges the one it grants.
@@ -2186,7 +2501,7 @@ fn try_bring_wakee(home: u32, current: usize, cell: *const WakeCell) -> bool {
             let mut ready = READY[source].try_lock()?;
             let queue = ready.as_mut()?;
             let position = queue.iter().position(|slot| {
-                core::ptr::eq(Arc::as_ptr(&slot.awake), cell)
+                core::ptr::eq(slot.awake.as_ptr(), cell)
                     && direct_handoff_slot_eligible(slot, CpuId(current as u32))
                     && core_sched::may_switch_to(
                         current,
@@ -2426,7 +2741,7 @@ pub(crate) fn claim_direct_block_target(cpu: usize, current: u64) -> Option<Dire
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn claim_direct_handoff_target(
     cpu: usize,
-    cell: &Arc<WakeCell>,
+    cell: &WakeRef,
 ) -> Option<DirectHandoffTarget> {
     if cpu >= READY.len()
         || !class_fifo_uniform(cpu)
@@ -2454,7 +2769,7 @@ pub(crate) fn claim_direct_handoff_target(
 
     let mut ready = READY[cpu].lock();
     let queue = ready.as_mut()?;
-    if let Some(slot) = queue.iter_mut().find(|slot| Arc::ptr_eq(&slot.awake, cell)) {
+    if let Some(slot) = queue.iter_mut().find(|slot| slot.awake.ptr_eq(cell)) {
         return claim_direct_handoff_slot(cpu, slot);
     }
     drop(ready);
@@ -2489,9 +2804,9 @@ pub(crate) fn release_direct_handoff_target(cell: &WakeCell, completed: bool) {
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) fn fallback_urgent_wake(cell: &Arc<WakeCell>) {
+pub(crate) fn fallback_urgent_wake(cell: &WakeRef) {
     let home = cell.cpu.load(Ordering::Acquire);
-    hint_urgent_next_on(home, cell.task, Arc::as_ptr(cell));
+    hint_urgent_next_on(home, cell.task, cell.as_ptr());
     // The wake placed the task on `home` when it was issued, and the source
     // that blocks now leaves that CPU to it: kick `home`, look for no other.
     notify_wake_cpu(home);
@@ -2531,12 +2846,12 @@ pub(crate) fn activate_direct_task(
     Ok(previous)
 }
 
-fn new_wake_cell(id: TaskId, cpu: u32, direct_eligible: bool) -> Arc<WakeCell> {
+fn new_wake_cell(id: TaskId, cpu: u32, direct_eligible: bool) -> WakeRef {
     new_wake_cell_with_cputime(
         id,
         cpu,
         direct_eligible,
-        narf_lib::sync::with_shared_alloc(|| Arc::new(cputime::TaskCputime::new())),
+        TcbArc::new(cputime::TaskCputime::new()),
     )
 }
 
@@ -2544,47 +2859,47 @@ fn new_wake_cell_with_cputime(
     id: TaskId,
     cpu: u32,
     direct_eligible: bool,
-    cputime: Arc<cputime::TaskCputime>,
-) -> Arc<WakeCell> {
+    cputime: TcbArc<cputime::TaskCputime>,
+) -> WakeRef {
     cputime.trace.bind(id.raw());
     // Wakers run in IRQ and foreign-domain contexts; the cell must
     // not be keyed to the spawning domain.
-    narf_lib::sync::with_shared_alloc(|| {
-        Arc::new(WakeCell {
-            blocking_wake: AtomicBool::new(false),
-            flag: AtomicBool::new(true),
-            cpu: AtomicU32::new(cpu),
-            parked_location: AtomicUsize::new(NOT_PARKED),
-            activation_queued: AtomicBool::new(false),
-            wake_next: AtomicPtr::new(core::ptr::null_mut()),
-            wake_list: AtomicU64::new(0),
-            task: id.raw(),
-            // Runnable from creation (`flag` starts set): Linux's
-            // `wake_up_new_task` → `sched_info_enqueue` stamps the new task's
-            // `last_queued` too, so its first run delay counts from here and a
-            // task that never runs at all is visible to `dbg_oldest_runnable`.
-            wake_cyc: AtomicU64::new(narf_time::now_cycles()),
-            wake_halt_gen: AtomicU64::new(0),
-            stackful: AtomicPtr::new(core::ptr::null_mut()),
-            user_rt: AtomicBool::new(false),
-            rt_priority: core::sync::atomic::AtomicI8::new(0),
-            idle_worker: AtomicBool::new(false),
-            at_user: AtomicBool::new(true),
-            direct_eligible: AtomicBool::new(direct_eligible),
-            direct_claimed: AtomicBool::new(false),
-            direct_runtime_cycles: AtomicU64::new(0),
-            slept: AtomicBool::new(false),
-            boost: boost::TaskBoost::new(),
-            mm: task_mm::TaskMm::new(),
-            last_run_cycles: AtomicU64::new(0),
-            wakee_flips: wake_affine::WakeeFlips::new(),
-            exec_cpu: AtomicU32::new(NO_EXEC_CPU),
-            wake_cpu: AtomicU32::new(NO_WAKE_CPU),
-            core_cookie: AtomicU64::new(0),
-            core_epoch: AtomicU64::new(0),
-            core_forced_idle: AtomicU64::new(0),
-            cputime: Some(cputime),
-        })
+    WakeRef::new(WakeCell {
+        strong: core::mem::ManuallyDrop::new(AtomicUsize::new(1)),
+        weak: core::mem::ManuallyDrop::new(AtomicUsize::new(1)),
+        blocking_wake: AtomicBool::new(false),
+        flag: AtomicBool::new(true),
+        cpu: AtomicU32::new(cpu),
+        parked_location: AtomicUsize::new(NOT_PARKED),
+        activation_queued: AtomicBool::new(false),
+        wake_next: AtomicPtr::new(core::ptr::null_mut()),
+        wake_list: AtomicU64::new(0),
+        task: id.raw(),
+        // Runnable from creation (`flag` starts set): Linux's
+        // `wake_up_new_task` → `sched_info_enqueue` stamps the new task's
+        // `last_queued` too, so its first run delay counts from here and a
+        // task that never runs at all is visible to `dbg_oldest_runnable`.
+        wake_cyc: AtomicU64::new(narf_time::now_cycles()),
+        wake_halt_gen: AtomicU64::new(0),
+        stackful: AtomicPtr::new(core::ptr::null_mut()),
+        user_rt: AtomicBool::new(false),
+        rt_priority: core::sync::atomic::AtomicI8::new(0),
+        idle_worker: AtomicBool::new(false),
+        at_user: AtomicBool::new(true),
+        direct_eligible: AtomicBool::new(direct_eligible),
+        direct_claimed: AtomicBool::new(false),
+        direct_runtime_cycles: AtomicU64::new(0),
+        slept: AtomicBool::new(false),
+        boost: boost::TaskBoost::new(),
+        mm: task_mm::TaskMm::new(),
+        last_run_cycles: AtomicU64::new(0),
+        wakee_flips: wake_affine::WakeeFlips::new(),
+        exec_cpu: AtomicU32::new(NO_EXEC_CPU),
+        wake_cpu: AtomicU32::new(NO_WAKE_CPU),
+        core_cookie: AtomicU64::new(0),
+        core_epoch: AtomicU64::new(0),
+        core_forced_idle: AtomicU64::new(0),
+        cputime: Some(cputime),
     })
 }
 
@@ -3600,7 +3915,12 @@ fn active_push_allowed(
 fn active_push_target(cpu: usize, slot: &TaskSlot) -> Option<usize> {
     let (_, dst) = take_active_push(cpu, Some(slot.id.raw()))?;
     let strategy = crate::steal::snapshot();
-    if !active_push_allowed(slot, dst, narf_time::now_cycles(), strategy.as_deref()) {
+    if !active_push_allowed(
+        slot,
+        dst,
+        narf_time::now_cycles(),
+        strategy.as_deref().map(|s| &**s),
+    ) {
         return None;
     }
     ACTIVE_BALANCE[cpu].failed.store(0, Ordering::Relaxed);
@@ -3623,7 +3943,8 @@ fn run_pending_active_push(cpu: usize) {
         let mut q = READY[cpu].lock();
         let dq = q.as_mut()?;
         let pos = dq.iter().position(|slot| {
-            slot.id.raw() == task && active_push_allowed(slot, dst, now, strategy.as_deref())
+            slot.id.raw() == task
+                && active_push_allowed(slot, dst, now, strategy.as_deref().map(|s| &**s))
         })?;
         let slot = dq.remove(pos)?;
         if let Some(scheduler) = scheduler.filter(|p| policy::observes_queue_events(*p)) {
@@ -5036,12 +5357,12 @@ pub(crate) struct TaskSlot {
     /// Why the policy selected this dispatch; copied into its runtime event.
     pub(crate) dispatch_reason: policy::DispatchReason,
     task: BoxedTask,
-    // Per-task wake state. The slot owns one `Arc<WakeCell>`; each
+    // Per-task wake state. The slot owns one `WakeRef`; each
     // handed-out `Waker` owns another clone, so it outlives the slot if
     // the future stashed its waker. The scheduler swaps `flag` to
     // `false` before polling; if the poll returns `Pending` and nothing
     // re-set it, the slot is skipped until a waker flips it back.
-    awake: Arc<WakeCell>,
+    awake: WakeRef,
     /// Monotonic identifier stamped at spawn time so `donate_to` has
     /// a stable handle into the ready queue. `pub(crate)` so the
     /// `policy` module's `RunQueue` projection can read it.
@@ -5055,7 +5376,7 @@ pub(crate) struct TaskSlot {
     /// Stable caller identity, grants and domain state, prepared before the
     /// slot is published. Dispatchers borrow this same owner directly.
     #[cfg(feature = "native-ring")]
-    authority: Arc<CallerAuthority>,
+    authority: TcbArc<CallerAuthority>,
     #[cfg(not(feature = "native-ring"))]
     domain: narf_lib::id::DomainId,
     /// Last affinity-registry generation folded into `spec.affinity`. Most
@@ -5108,7 +5429,7 @@ pub(crate) struct TaskSlot {
     cgroup_generation: u64,
     /// The quota group that `spec.cgroup.quota` names, folded along with it.
     #[cfg(feature = "cgroup")]
-    quota_group: Option<Arc<cgroup::QuotaGroup>>,
+    quota_group: Option<TcbArc<cgroup::QuotaGroup>>,
 }
 
 impl TaskSlot {
@@ -5317,7 +5638,7 @@ fn poll_with_domain(slot: &mut TaskSlot, ctx: &mut Context<'_>) -> Poll<()> {
     narf_arch::set_current_domain_byte(slot.authority.domain.load(Ordering::Acquire));
     #[cfg(not(feature = "native-ring"))]
     narf_arch::set_current_domain_byte(slot.domain.raw());
-    let result = slot.task.as_mut().poll(ctx);
+    let result = slot.task.poll(ctx);
     #[cfg(not(feature = "native-ring"))]
     {
         slot.domain = DomainId::new(narf_arch::current_domain_byte());
@@ -5681,7 +6002,7 @@ pub fn init() {
     narf_time::hrtimer::set_hardirq_waker_predicate(is_scheduler_waker);
     for (cpu, q) in READY.iter().enumerate() {
         blocking::reset(cpu);
-        *q.lock() = Some(narf_memory::shared_vec_deque());
+        *q.lock() = Some(ArenaDeque::new());
         *PARKED[cpu].lock() = Some(ParkedTasks::new());
         RUNNABLE_STATE[cpu].peer.store(false, Ordering::Release);
         RUNNABLE_STATE[cpu].class_mask.store(0, Ordering::Release);
@@ -5974,10 +6295,10 @@ fn effective_affinity(
     }
 }
 
-const NEW_TASK_AFFINITY_SHARD: IrqSafeSpinLock<narf_memory::SharedVec<TaskAffinityEntry>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new_in(narf_memory::SharedAlloc));
-static TASK_AFFINITY: [IrqSafeSpinLock<narf_memory::SharedVec<TaskAffinityEntry>>;
-    narf_lib::percpu::MAX_CPUS] = [NEW_TASK_AFFINITY_SHARD; narf_lib::percpu::MAX_CPUS];
+const NEW_TASK_AFFINITY_SHARD: IrqSafeSpinLock<TcbVec<TaskAffinityEntry>> =
+    IrqSafeSpinLock::new(TcbVec::new());
+static TASK_AFFINITY: [IrqSafeSpinLock<TcbVec<TaskAffinityEntry>>; narf_lib::percpu::MAX_CPUS] =
+    [NEW_TASK_AFFINITY_SHARD; narf_lib::percpu::MAX_CPUS];
 static TASK_AFFINITY_GENERATION: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicU64::new(1) }; narf_lib::percpu::MAX_CPUS];
 
@@ -7102,7 +7423,7 @@ fn user_ap_affinity() -> Affinity {
 /// keeps a herd of cross-core wakers from spinning on — and starving — a
 /// queue-rich target's own dispatch of that slot lock.
 ///
-/// The inbox is a `VecDeque` that RETAINS its ring-buffer capacity across
+/// The inbox is an arena deque that RETAINS its ring-buffer capacity across
 /// push/drain (`push_back`/`pop_front` never free it), so a steady wake stream
 /// allocates nothing. This is deliberate: an earlier lock-free `llist` design
 /// boxed a node PER WAKE, and under a stress-ng wake storm that serialized all
@@ -7116,11 +7437,9 @@ fn user_ap_affinity() -> Affinity {
 /// one entry under a `try_lock` and a scan bounded by [`STAGED_STEAL_SCAN`]
 /// (`try_steal_staged`), so a task enqueued here is not hostage to this CPU
 /// reaching an executor boundary.
-static WAKE_INBOX: [IrqSafeSpinLock<
-    narf_memory::SharedVecDeque<(TaskSlot, policy::TaskEnqueueReason)>,
->; narf_lib::percpu::MAX_CPUS] =
-    [const { IrqSafeSpinLock::new(VecDeque::new_in(narf_memory::SharedAlloc)) };
-        narf_lib::percpu::MAX_CPUS];
+static WAKE_INBOX: [IrqSafeSpinLock<ArenaDeque<(TaskSlot, policy::TaskEnqueueReason)>>;
+    narf_lib::percpu::MAX_CPUS] =
+    [const { IrqSafeSpinLock::new(ArenaDeque::new()) }; narf_lib::percpu::MAX_CPUS];
 
 /// Lockless depth of `cpu`'s wake inbox, mirrored from `WAKE_INBOX` under its
 /// lock. Lets the idle-halt Dekker final-scan and the halt-poll spin probe the
@@ -7146,7 +7465,7 @@ const WAKE_INBOX_PREALLOC: usize = 64;
 /// Push onto `READY[cpu]`; the caller must have ensured capacity
 /// (`ensure_ready_capacity`, a bring-up floor, or a net-zero move).
 #[inline]
-fn push_ready_no_grow(queue: &mut narf_memory::SharedVecDeque<TaskSlot>, slot: TaskSlot) {
+fn push_ready_no_grow(queue: &mut ArenaDeque<TaskSlot>, slot: TaskSlot) {
     assert!(
         queue.len() < queue.capacity(),
         "scheduler: READY push would grow the ring under its lock (len {} cap {});          ensure capacity outside the lock first",
@@ -7158,7 +7477,7 @@ fn push_ready_no_grow(queue: &mut narf_memory::SharedVecDeque<TaskSlot>, slot: T
 
 /// Head-of-queue form of [`push_ready_no_grow`] (donation placement).
 #[inline]
-fn push_ready_front_no_grow(queue: &mut narf_memory::SharedVecDeque<TaskSlot>, slot: TaskSlot) {
+fn push_ready_front_no_grow(queue: &mut ArenaDeque<TaskSlot>, slot: TaskSlot) {
     assert!(
         queue.len() < queue.capacity(),
         "scheduler: READY push_front would grow the ring under its lock (len {} cap {})",
@@ -7195,7 +7514,7 @@ fn ensure_ready_capacity(cpu: usize, extra: usize) {
             "scheduler: READY[{cpu}] would grow in atomic context (len {len} cap {cap}              extra {extra}); bring-up preallocation exhausted"
         );
         let want = (len + extra).max(cap.saturating_mul(2)).max(READY_PREALLOC);
-        let mut fresh = VecDeque::with_capacity_in(want, narf_memory::SharedAlloc);
+        let mut fresh = ArenaDeque::with_capacity(want);
         let old = {
             let mut queue = READY[cpu].lock();
             let queue = queue.as_mut().expect("scheduler: READY vanished");
@@ -7228,7 +7547,7 @@ fn ensure_wake_capacity(cpu: usize, extra: usize) {
         let want = (len + extra)
             .max(cap.saturating_mul(2))
             .max(WAKE_INBOX_PREALLOC);
-        let mut fresh = VecDeque::with_capacity_in(want, narf_memory::SharedAlloc);
+        let mut fresh = ArenaDeque::with_capacity(want);
         let old = {
             let mut inbox = WAKE_INBOX[cpu].lock();
             if inbox.len() + extra <= inbox.capacity() || inbox.len() > fresh.capacity() {
@@ -7373,7 +7692,7 @@ fn parked_wake_push(cell: &WakeCell) -> Option<u32> {
                 // SAFETY: every WakeCell is Arc-allocated, and the caller's live
                 // Waker, slot, or direct-transfer reference pins it. This additional
                 // reference belongs to the intrusive inbox until drain.
-                unsafe { Arc::increment_strong_count(ptr) };
+                unsafe { WakeRef::increment_strong_count(ptr) };
                 cell.wake_next
                     .store(inbox.head.load(Ordering::Relaxed), Ordering::Relaxed);
                 cell.wake_list.store(inbox.stamp(cpu), Ordering::Relaxed);
@@ -7583,14 +7902,14 @@ fn unlink_parked_wake(cpu: usize, cell: &WakeCell) {
     }
     cell.activation_queued.store(false, Ordering::SeqCst);
     // SAFETY: the unlinked node carried exactly one inbox-owned reference.
-    unsafe { Arc::decrement_strong_count(target.cast_const()) };
+    unsafe { WakeRef::decrement_strong_count(target.cast_const()) };
 }
 
 fn reset_parked_wakes(cpu: usize) {
     let mut batch = take_parked_wake_batch(cpu);
     while !batch.is_null() {
         // SAFETY: this detached node owns exactly one inbox Arc reference.
-        let cell = unsafe { Arc::from_raw(batch) };
+        let cell = unsafe { WakeRef::from_raw(batch) };
         batch = cell.wake_next.load(Ordering::Relaxed);
         cell.activation_queued.store(false, Ordering::Release);
         PARKED_WAKE_INBOX[cpu].len.fetch_sub(1, Ordering::Release);
@@ -7727,7 +8046,7 @@ fn drain_parked_wakes(cpu: usize) -> usize {
     let mut batch = take_parked_wake_batch(cpu);
     while !batch.is_null() {
         // SAFETY: the detached node owns exactly one inbox Arc reference.
-        let cell = unsafe { Arc::from_raw(batch) };
+        let cell = unsafe { WakeRef::from_raw(batch) };
         batch = release_drained_wake(cpu, &cell);
         activated += activate_drained_wake(cpu, &cell);
     }
@@ -7881,8 +8200,10 @@ fn park_slot(
             }
             slots.growth_targets()
         };
-        let spare_slots = alloc::vec::Vec::with_capacity_in(targets.0, narf_memory::SharedAlloc);
-        let spare_capped = alloc::vec::Vec::with_capacity_in(targets.1, narf_memory::SharedAlloc);
+        let mut spare_slots = TcbVec::new();
+        spare_slots.reserve(targets.0);
+        let mut spare_capped = TcbVec::new();
+        spare_capped.reserve(targets.1);
         let mut parked = PARKED[cpu].lock();
         let slots = parked.as_mut().expect("scheduler: park before init");
         slots.install_spares(spare_slots, spare_capped);
@@ -8290,10 +8611,10 @@ where
         dispatch_reason: policy::DispatchReason::Policy,
         // The executor polls this future from FRAME (or the task's
         // declared domain), never necessarily the spawner's domain:
-        // box it in shared memory so a domain-spawned task is not
-        // keyed to its spawner. State the future captured before
-        // spawn stays caller-keyed (named remainder in the census).
-        task: narf_lib::sync::with_shared_alloc(|| Box::pin(f)),
+        // arena-box it so a domain-spawned task is not keyed to its
+        // spawner. State the future captured before spawn stays
+        // caller-keyed (named remainder in the census).
+        task: ArenaFuture::new(f),
         awake,
         id,
         spec,
@@ -8371,9 +8692,7 @@ where
         site: core::panic::Location::caller(),
         user_scheduling: None,
         dispatch_reason: policy::DispatchReason::Policy,
-        task: narf_lib::sync::with_shared_alloc(|| {
-            Box::pin(stackful::StackfulAdapter::with_options(f, opts))
-        }),
+        task: ArenaFuture::new(stackful::StackfulAdapter::with_options(f, opts)),
         awake,
         id,
         spec,
@@ -8726,24 +9045,22 @@ where
     // executor-private continuation model.
     let user_scheduling = user_policy::attach(id, spec.budget_cap);
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    let task: BoxedTask = narf_lib::sync::with_shared_alloc(|| {
-        Box::pin(stackful::StackfulAdapter::with_user_scheduling(
-            f,
-            crate::StackfulOptions {
-                no_preempt: true,
-                user_preempt: true,
-                // The task's kernel-side work (syscall traps, ABI ring
-                // dispatch) runs in USERSPACE_K — the same value the
-                // authority is initialized with below, so
-                // `current_domain()` and dispatch agree.
-                domain: DomainId::USERSPACE_K,
-                ..Default::default()
-            },
-            user_scheduling.control.clone(),
-        ))
-    });
+    let task: BoxedTask = ArenaFuture::new(stackful::StackfulAdapter::with_user_scheduling(
+        f,
+        crate::StackfulOptions {
+            no_preempt: true,
+            user_preempt: true,
+            // The task's kernel-side work (syscall traps, ABI ring
+            // dispatch) runs in USERSPACE_K — the same value the
+            // authority is initialized with below, so
+            // `current_domain()` and dispatch agree.
+            domain: DomainId::USERSPACE_K,
+            ..Default::default()
+        },
+        user_scheduling.control.clone(),
+    ));
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let task: BoxedTask = narf_lib::sync::with_shared_alloc(|| Box::pin(f));
+    let task: BoxedTask = ArenaFuture::new(f);
     // Registration merges any pending cpuset mask (fork inheritance
     // attaches before publication); the slot carries the effective
     // affinity so its first dispatch is already inside the cpuset.
@@ -9380,7 +9697,8 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
             };
             any_initialised = true;
             let mut activated_reason = None;
-            let pos = if let Some(pos) = ready.iter().position(|s| s.id == target) {
+            let found = ready.iter().position(|s| s.id == target);
+            let pos = if let Some(pos) = found {
                 pos
             } else {
                 let entry = PARKED[cpu]
@@ -9650,13 +9968,13 @@ static TASK_VTABLE: RawWakerVTable =
 
 unsafe fn clone_raw(data: *const ()) -> RawWaker {
     // Reconstitute, clone, restore the original — net +1 refcount.
-    // SAFETY: `data` was produced by `Arc::into_raw` in `make_waker`
+    // SAFETY: `data` was produced by `WakeRef::into_raw` in `make_waker`
     // or a prior `clone_raw`, and the Arc is still live.
     // SAFETY: Valid memory or trusted environment
-    let arc = unsafe { Arc::<WakeCell>::from_raw(data as *const WakeCell) };
+    let arc = unsafe { WakeRef::from_raw(data as *const WakeCell) };
     let cloned = arc.clone();
-    let _ = Arc::into_raw(arc);
-    RawWaker::new(Arc::into_raw(cloned) as *const (), &TASK_VTABLE)
+    let _ = WakeRef::into_raw(arc);
+    RawWaker::new(WakeRef::into_raw(cloned) as *const (), &TASK_VTABLE)
 }
 
 // The cooperative executor idles a CPU exactly when no task is RUNNABLE,
@@ -9711,14 +10029,14 @@ fn publish_owned_wake(cell: &WakeCell) -> (u32, Option<u32>) {
 unsafe fn wake_raw(data: *const ()) {
     // wake-by-value: consume the Arc.
     // SAFETY: same as clone_raw; we own the refcount handed to us.
-    let arc = unsafe { Arc::<WakeCell>::from_raw(data as *const WakeCell) };
+    let arc = unsafe { WakeRef::from_raw(data as *const WakeCell) };
     let (home, notified) = publish_owned_wake(&arc);
     // Name this task its home CPU's next-buddy so the dispatch picks it ahead
     // of the tasks already queued in front of it (Linux `set_next_buddy`).
     record_wake_next(home, arc.task);
     // ttwu: the POLICY selects an idle sibling for a busy home and the CORE
     // migrates the wakee there and kicks it (or kicks `home` when idle/kept).
-    wake_place_and_kick(Arc::as_ptr(&arc), home, arc.task, notified);
+    wake_place_and_kick(arc.as_ptr(), home, arc.task, notified);
 }
 
 unsafe fn wake_by_ref_impl(data: *const (), urgent_task: Option<u64>) -> bool {
@@ -9897,7 +10215,7 @@ fn try_migrate_wakee_to(home: u32, target: u32, cell: *const WakeCell) -> bool {
             let mut ready = READY[source].try_lock()?;
             let queue = ready.as_mut()?;
             let position = queue.iter().position(|slot| {
-                core::ptr::eq(Arc::as_ptr(&slot.awake), cell) && wakee_migratable(slot, dest)
+                core::ptr::eq(slot.awake.as_ptr(), cell) && wakee_migratable(slot, dest)
             });
             position.and_then(|position| queue.remove(position))
         };
@@ -10417,7 +10735,7 @@ pub fn __test_resched_ipis_sent(cpu: usize) -> u64 {
 unsafe fn drop_raw(data: *const ()) {
     // SAFETY: reconstructing consumes the refcount owned by this waker.
     unsafe {
-        drop(Arc::<WakeCell>::from_raw(data as *const WakeCell));
+        drop(WakeRef::from_raw(data as *const WakeCell));
     }
 }
 
@@ -10428,9 +10746,9 @@ pub fn is_scheduler_waker(waker: &Waker) -> bool {
     core::ptr::eq(waker.vtable(), &TASK_VTABLE)
 }
 
-fn make_waker(cell: Arc<WakeCell>) -> Waker {
-    let raw = Arc::into_raw(cell) as *const ();
-    // SAFETY: vtable functions are matched to the `Arc<WakeCell>`
+fn make_waker(cell: WakeRef) -> Waker {
+    let raw = WakeRef::into_raw(cell) as *const ();
+    // SAFETY: vtable functions are matched to the `WakeRef`
     // representation encoded in `raw`.
     // SAFETY: Valid memory or trusted environment
     unsafe { Waker::from_raw(RawWaker::new(raw, &TASK_VTABLE)) }
@@ -10439,16 +10757,16 @@ fn make_waker(cell: Arc<WakeCell>) -> Waker {
 /// Clone the scheduler-owned WakeCell behind one of our executor wakers.
 /// StackfulAdapter uses this on its first ordinary poll to publish the stable
 /// KernelTask back-pointer without changing the generic boxed-future layout.
-pub(crate) fn scheduler_wake_cell(waker: &Waker) -> Option<Arc<WakeCell>> {
+pub(crate) fn scheduler_wake_cell(waker: &Waker) -> Option<WakeRef> {
     if !core::ptr::eq(waker.vtable(), &TASK_VTABLE) {
         return None;
     }
     let ptr = waker.data().cast::<WakeCell>();
-    // SAFETY: TASK_VTABLE identity proves `data` came from Arc<WakeCell>, and
+    // SAFETY: TASK_VTABLE identity proves `data` came from WakeRef, and
     // borrowing the Waker keeps the original strong reference live.
-    unsafe { Arc::increment_strong_count(ptr) };
+    unsafe { WakeRef::increment_strong_count(ptr) };
     // SAFETY: the increment above created the strong reference returned here.
-    Some(unsafe { Arc::from_raw(ptr) })
+    Some(unsafe { WakeRef::from_raw(ptr) })
 }
 
 /// Run the ready queue until it's empty.
@@ -12609,7 +12927,7 @@ pub fn local_node() -> Option<u32> {
 /// alternative strategies (e.g. `RandomSteal`) can be installed under
 /// a `Cap<Steal, Grant>`.
 ///
-/// **Lock order**: snapshot the `Arc<dyn StealStrategy>` out of
+/// **Lock order**: snapshot the steal strategy out of
 /// `steal::STEAL` first, drop that lock, then walk victims. Calling
 /// the strategy is allowed while the `READY[victim]` lock is held
 /// (for the `allow_steal` check) because the strategy is a *cloned-
@@ -12646,13 +12964,7 @@ fn try_steal_one(cpu: usize) -> bool {
         }
         _ => IdleBalance::NewlyIdle,
     };
-    steal_pass(
-        cpu,
-        strategy.as_ref(),
-        online,
-        narf_lib::smp::is_online,
-        kind,
-    )
+    steal_pass(cpu, &**strategy, online, narf_lib::smp::is_online, kind)
 }
 
 /// Linux's `enum cpu_idle_type` for an idle steal pass.
@@ -13312,7 +13624,7 @@ fn try_steal_staged(
                 // the cell outlives the gate whatever the owner's drain does
                 // next. Links change only under the gate.
                 unsafe {
-                    Arc::increment_strong_count(node);
+                    WakeRef::increment_strong_count(node);
                     pinned[count] = node;
                     node = (*node).wake_next.load(Ordering::Relaxed);
                 }
@@ -13382,7 +13694,7 @@ fn try_steal_staged(
         // task exited after the gate was released.
         for node in &pinned[..count] {
             // SAFETY: each entry holds the reference taken under the gate.
-            unsafe { Arc::decrement_strong_count(*node) };
+            unsafe { WakeRef::decrement_strong_count(*node) };
         }
         let Some((allowed, taken)) = judged else {
             return false;
@@ -13485,7 +13797,7 @@ fn run_pending_rt_pull(cpu: usize) {
         let _ = try_steal_counted_mode(
             victim as usize - 1,
             cpu,
-            strategy.as_ref(),
+            &**strategy,
             StealMode::RealtimePull(current),
         );
     }
@@ -14326,7 +14638,9 @@ fn block_on_inner<F: Future>(mut fut: F, allow_halt: bool) -> F::Output {
     // duration (see `sleeping_wait_enter`). The spinning one keeps the
     // caller's masked state — that is what it is for.
     let unmasked = allow_halt && sleeping_wait_enter();
-    let awake = Arc::new(WakeCell {
+    let awake = WakeRef::new(WakeCell {
+        strong: core::mem::ManuallyDrop::new(AtomicUsize::new(1)),
+        weak: core::mem::ManuallyDrop::new(AtomicUsize::new(1)),
         blocking_wake: AtomicBool::new(false),
         flag: AtomicBool::new(true),
         cpu: AtomicU32::new(narf_lib::percpu::current_cpu() as u32),

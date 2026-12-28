@@ -21,6 +21,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 /// `EDAC_MAX_LAYERS`.
 pub const EDAC_MAX_LAYERS: usize = 3;
@@ -192,12 +193,14 @@ pub struct McDesc {
 }
 
 /// One DIMM's state (`struct dimm_info`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Dimm {
     /// Index in layer order (`dimm->idx`).
     pub idx: u32,
     pub location: [u32; EDAC_MAX_LAYERS],
-    pub label: String,
+    /// Registry-held (in `MCS`): TCB-arena string, never keyed to
+    /// the registering driver's domain.
+    pub label: TcbString,
     pub nr_pages: u64,
     pub grain: u32,
     pub mtype: MemType,
@@ -207,17 +210,33 @@ pub struct Dimm {
     pub ue_count: u32,
 }
 
+impl PartialEq for Dimm {
+    fn eq(&self, other: &Self) -> bool {
+        self.idx == other.idx
+            && self.location == other.location
+            && self.label.as_str() == other.label.as_str()
+            && self.nr_pages == other.nr_pages
+            && self.grain == other.grain
+            && self.mtype == other.mtype
+            && self.dtype == other.dtype
+            && self.edac_mode == other.edac_mode
+            && self.ce_count == other.ce_count
+            && self.ue_count == other.ue_count
+    }
+}
+impl Eq for Dimm {}
+
 /// One controller's state (`struct mem_ctl_info`).
 #[derive(Clone, Debug)]
 pub struct Mci {
     pub mc_idx: u32,
-    pub mod_name: String,
-    pub ctl_name: String,
-    pub dev_name: String,
-    pub layers: Vec<Layer>,
+    pub mod_name: TcbString,
+    pub ctl_name: TcbString,
+    pub dev_name: TcbString,
+    pub layers: TcbVec<Layer>,
     pub csbased: bool,
     /// Every layer position, populated or not (`tot_dimms`).
-    pub dimms: Vec<Dimm>,
+    pub dimms: TcbVec<Dimm>,
     pub ce_mc: u32,
     pub ue_mc: u32,
     pub ce_noinfo_count: u32,
@@ -304,7 +323,7 @@ pub struct ErrorDesc<'a> {
     pub other_detail: &'a str,
 }
 
-static MCS: IrqSafeSpinLock<Vec<Mci>> = IrqSafeSpinLock::new(Vec::new());
+static MCS: IrqSafeSpinLock<TcbVec<Mci>> = IrqSafeSpinLock::new(TcbVec::new());
 static CHANGE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Called (task context, no lock held) after a controller is added or
@@ -334,7 +353,8 @@ pub fn add_mc(mc_idx: u32, desc: McDesc, now_ns: u64) -> Result<(), EdacError> {
     if tot > 4096 {
         return Err(EdacError::Invalid);
     }
-    let mut dimms = Vec::with_capacity(tot as usize);
+    let mut dimms = TcbVec::new();
+    dimms.reserve(tot as usize);
     for idx in 0..tot as u32 {
         let mut location = [0u32; EDAC_MAX_LAYERS];
         let mut rest = idx;
@@ -350,7 +370,7 @@ pub fn add_mc(mc_idx: u32, desc: McDesc, now_ns: u64) -> Result<(), EdacError> {
         dimms.push(Dimm {
             idx,
             location,
-            label,
+            label: TcbString::copy_from_str(&label),
             nr_pages: 0,
             grain: 0,
             mtype: MemType::Empty,
@@ -362,10 +382,12 @@ pub fn add_mc(mc_idx: u32, desc: McDesc, now_ns: u64) -> Result<(), EdacError> {
     }
     let mut mci = Mci {
         mc_idx,
-        mod_name: desc.mod_name,
-        ctl_name: desc.ctl_name,
-        dev_name: desc.dev_name,
-        layers: desc.layers,
+        // Descriptor strings/vecs are driver-built inputs; the
+        // registry copies them into the TCB arena on registration.
+        mod_name: TcbString::copy_from_str(&desc.mod_name),
+        ctl_name: TcbString::copy_from_str(&desc.ctl_name),
+        dev_name: TcbString::copy_from_str(&desc.dev_name),
+        layers: desc.layers.into_iter().collect(),
         csbased: desc.csbased,
         dimms,
         ce_mc: 0,
@@ -391,7 +413,7 @@ pub fn add_mc(mc_idx: u32, desc: McDesc, now_ns: u64) -> Result<(), EdacError> {
         slot.edac_mode = d.edac_mode;
         if let Some(mut l) = d.label {
             l.truncate(EDAC_MC_LABEL_LEN);
-            slot.label = l;
+            slot.label = TcbString::copy_from_str(&l);
         }
     }
     {
@@ -474,7 +496,7 @@ pub fn set_dimm_label(mc_idx: u32, dimm_idx: u32, data: &[u8]) -> Result<(), Lab
         .find(|m| m.mc_idx == mc_idx)
         .and_then(|m| m.dimms.get_mut(dimm_idx as usize))
         .ok_or(LabelError)?;
-    d.label = label;
+    d.label = TcbString::copy_from_str(&label);
     Ok(())
 }
 

@@ -15,12 +15,12 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::*;
 
 /// A socket's error queue.
-struct Queue(SharedRegistryLock<Vec<TstampSkb>>);
+struct Queue(IrqSafeSpinLock<Vec<TstampSkb>>);
 
 impl ErrQueue for Queue {
     fn queue_err_skb(&self, skb: TstampSkb) -> bool {
@@ -36,7 +36,7 @@ impl Queue {
 }
 
 fn sock(tcp: bool) -> (Arc<Queue>, Arc<SockTstamp>) {
-    let q = Arc::new(Queue(SharedRegistryLock::new(Vec::new())));
+    let q = Arc::new(Queue(IrqSafeSpinLock::new(Vec::new())));
     let sink: Weak<dyn ErrQueue> = Arc::downgrade(&q) as Weak<dyn ErrQueue>;
     (q, Arc::new(SockTstamp::new(tcp, false, sink)))
 }
@@ -582,7 +582,7 @@ fn tstamp_tcp_marks_and_receive() -> TestResult {
     sk.store_tsflags(
         SOF_TIMESTAMPING_TX_SOFTWARE | SOF_TIMESTAMPING_TX_ACK | SOF_TIMESTAMPING_OPT_ID,
     );
-    let arc = Arc::new(SharedRegistryLock::new(Tcb::new_active(
+    let arc = Arc::new(IrqSafeSpinLock::new(Tcb::new_active(
         0,
         [10, 0, 0, 1],
         4000,
@@ -638,8 +638,8 @@ kernel_test_in!("net/tstamp", tstamp_tcp_marks_and_receive);
 
 /// A fake PHY timestamper: it keeps every clone and every deferred frame.
 struct FakePhy {
-    tx: SharedRegistryLock<Vec<PhyTxSkb>>,
-    rx: SharedRegistryLock<Vec<(Vec<u8>, crate::RxMeta)>>,
+    tx: IrqSafeSpinLock<Vec<PhyTxSkb>>,
+    rx: IrqSafeSpinLock<Vec<(Vec<u8>, crate::RxMeta)>>,
 }
 
 impl MiiTimestamper for FakePhy {
@@ -666,8 +666,8 @@ fn tstamp_phy_timestamping_hooks() -> TestResult {
     crate::iface::set_link_state(&name, true);
     let ifindex = crate::iface::lookup(&name).map_or(0, |s| s.ifindex);
     let phy = Arc::new(FakePhy {
-        tx: SharedRegistryLock::new(Vec::new()),
-        rx: SharedRegistryLock::new(Vec::new()),
+        tx: IrqSafeSpinLock::new(Vec::new()),
+        rx: IrqSafeSpinLock::new(Vec::new()),
     });
     register_mii_timestamper(&name, phy.clone(), true);
     install_rx_reinject(crate::tcp_stack::phy_rx_reinject);

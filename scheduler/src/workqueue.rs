@@ -62,7 +62,6 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::future::Future;
@@ -70,6 +69,7 @@ use core::pin::Pin;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::{TcbBox, TcbVec};
 
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -77,48 +77,42 @@ use narf_time::timer::{self as wheel, TimerList, TimerRef};
 
 use crate::{Affinity, CpuId, TaskSpec};
 
-/// Leak `value` in shared (FRAME-keyed) memory. Workqueues and
-/// pools are kernel-global: whichever domain queues work, freezes,
-/// or runs a worker locks them, so allocating one through the
-/// global allocator inside a domain scope would land it in that
-/// domain's keyed slab window and fault for every foreign domain.
-/// See `narf_memory::alloc_shared`.
-fn leak_shared<T>(value: T) -> &'static mut T {
-    let layout = core::alloc::Layout::new::<T>();
-    let raw = narf_memory::alloc_shared(layout);
-    assert!(!raw.is_null(), "shared workqueue allocation failed");
-    let p = raw.cast::<T>();
-    // SAFETY: fresh, uniquely owned shared allocation of one `T`;
-    // leaked, so the reference is `'static`.
-    unsafe {
-        ptr::write(p, value);
-        &mut *p
-    }
+/// A sleeping (async) work's future, in TCB-arena storage: the
+/// work function runs in the work's declared domain while a
+/// pool worker (FRAME) polls and drops it, so the future may
+/// not be keyed to either slab. Construct with [`work_future`].
+pub type WorkFuture = crate::tcb::ArenaFuture;
+
+/// Box `f` as a [`WorkFuture`] in the TCB arena.
+pub fn work_future<F: Future<Output = ()> + Send + 'static>(f: F) -> WorkFuture {
+    crate::tcb::ArenaFuture::new(f)
 }
 
-/// A `Vec` whose buffer is shared memory, for the lists inside
-/// kernel-global workqueue state (see [`leak_shared`]).
-type SharedVec<T> = Vec<T, narf_memory::SharedAlloc>;
-
-fn shared_vec<T>() -> SharedVec<T> {
-    Vec::new_in(narf_memory::SharedAlloc)
+/// Leak an arena box to `&'static`: workqueues and pools are
+/// never freed, and their storage must not be keyed to the
+/// allocating domain.
+fn leak_tcb<T>(mut boxed: TcbBox<T>) -> &'static T {
+    let ptr = &mut *boxed as *mut T;
+    core::mem::forget(boxed);
+    // SAFETY: leaked arena allocation, never freed or moved.
+    unsafe { &*ptr }
 }
 
-fn shared_vec_with_capacity<T>(capacity: usize) -> SharedVec<T> {
-    let mut vec = shared_vec();
-    vec.reserve_exact(capacity);
+fn tcb_vec_with_capacity<T>(capacity: usize) -> TcbVec<T> {
+    let mut vec = TcbVec::new();
+    vec.reserve(capacity);
     vec
 }
 
 /// Swap a spare buffer (allocated with no workqueue lock held) into
 /// a live list, moving its entries across. The pool idle/busy lists
 /// and the flush-waiter list grow only this way: a `push` that
-/// reallocates under the pool/flush lock allocates shared memory
+/// reallocates under the pool/flush lock allocates arena memory
 /// while holding an IRQ-safe lock, and that allocation can enter
 /// reclaim against locks the caller already holds. Callers loop:
 /// check room under the lock, drop it, allocate the spare, install,
 /// and only then push into claimed room.
-fn install_spare<T>(live: &mut SharedVec<T>, mut spare: SharedVec<T>) {
+fn install_spare<T>(live: &mut TcbVec<T>, mut spare: TcbVec<T>) {
     if spare.capacity() > live.capacity() {
         spare.append(live);
         *live = spare;
@@ -126,12 +120,9 @@ fn install_spare<T>(live: &mut SharedVec<T>, mut spare: SharedVec<T>) {
 }
 
 /// Capacity a spare must reach so the next push fits.
-fn growth_target<T>(live: &SharedVec<T>) -> usize {
+fn growth_target<T>(live: &TcbVec<T>) -> usize {
     (live.capacity() * 2).max(live.len() + 1).max(8)
 }
-
-/// A sleeping (async) work's future.
-pub type WorkFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
 /// What a work runs (`work_func_t`).
 #[derive(Copy, Clone)]
@@ -413,7 +404,7 @@ pub fn alloc_workqueue(name: &'static str, flags: u32, max_active: usize) -> &'s
     } else {
         max_active
     };
-    let wq: &'static Workqueue = leak_shared(Workqueue {
+    let wq: &'static Workqueue = leak_tcb(TcbBox::new(Workqueue {
         name,
         flags,
         max_active,
@@ -426,7 +417,7 @@ pub fn alloc_workqueue(name: &'static str, flags: u32, max_active: usize) -> &'s
             list: IrqSafeSpinLock::new(WorkList::new()),
             running: AtomicBool::new(false),
         }),
-    });
+    }));
     if flags & WQ_FREEZABLE != 0 {
         // One made during a freeze starts frozen. The registry's lock
         // orders this against the freeze and the thaw. Growth spares
@@ -440,7 +431,7 @@ pub fn alloc_workqueue(name: &'static str, flags: u32, max_active: usize) -> &'s
                 }
                 growth_target(&list)
             };
-            let spare = shared_vec_with_capacity(target);
+            let spare = tcb_vec_with_capacity(target);
             install_spare(&mut FREEZABLE.lock(), spare);
         }
         let mut list = FREEZABLE.lock();
@@ -455,8 +446,7 @@ pub fn alloc_workqueue(name: &'static str, flags: u32, max_active: usize) -> &'s
 /// `workqueue_freezing`.
 static WQ_FREEZING: AtomicBool = AtomicBool::new(false);
 /// Every `WQ_FREEZABLE` workqueue (they are never freed).
-static FREEZABLE: IrqSafeSpinLock<SharedVec<&'static Workqueue>> =
-    IrqSafeSpinLock::new(Vec::new_in(narf_memory::SharedAlloc));
+static FREEZABLE: IrqSafeSpinLock<TcbVec<&'static Workqueue>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// `freeze_workqueues_begin`: work queued on a `WQ_FREEZABLE` workqueue
 /// from now on waits on its inactive list. Work already active runs to
@@ -595,11 +585,11 @@ struct PoolInner {
     nr_starting: usize,
     nr_running: usize,
     /// `idle_list`, oldest first.
-    idle: SharedVec<IdleWorker>,
+    idle: TcbVec<IdleWorker>,
     next_id: u64,
     /// `busy_hash`: works executing on this pool, with the queue sequence of
     /// the instance (compared by address only; never dereferenced).
-    busy: SharedVec<(usize, u64)>,
+    busy: TcbVec<(usize, u64)>,
 }
 
 impl PoolInner {
@@ -730,7 +720,7 @@ static CPU_POOLS: [[AtomicPtr<Pool>; 2]; MAX_CPUS] =
 static UNBOUND_POOL: AtomicPtr<Pool> = AtomicPtr::new(ptr::null_mut());
 
 fn new_pool(cpu: Option<u32>, highpri: bool) -> &'static Pool {
-    leak_shared(Pool {
+    leak_tcb(TcbBox::new(Pool {
         mayday_timer: TimerList::new(
             pool_mayday_fn,
             if cpu.is_some() {
@@ -747,12 +737,12 @@ fn new_pool(cpu: Option<u32>, highpri: bool) -> &'static Pool {
             nr_workers: 0,
             nr_starting: 0,
             nr_running: 0,
-            idle: shared_vec(),
+            idle: TcbVec::new(),
             next_id: 0,
-            busy: shared_vec(),
+            busy: TcbVec::new(),
         }),
         nr_done: AtomicU64::new(0),
-    })
+    }))
 }
 
 /// Address of `cpu`'s normal pool, 0 when unprepared (tests: a
@@ -1296,8 +1286,7 @@ fn running_upto(w: &WorkStruct, seq: u64) -> bool {
 }
 
 /// Flush waiters, woken whenever a work finishes.
-static FLUSH_WAITERS: IrqSafeSpinLock<SharedVec<Waker>> =
-    IrqSafeSpinLock::new(Vec::new_in(narf_memory::SharedAlloc));
+static FLUSH_WAITERS: IrqSafeSpinLock<TcbVec<Waker>> = IrqSafeSpinLock::new(TcbVec::new());
 /// How many wakers [`FLUSH_WAITERS`] holds, so a completion with nobody
 /// waiting skips the lock. Written only under that lock.
 static NR_FLUSH_WAITERS: AtomicUsize = AtomicUsize::new(0);
@@ -1381,7 +1370,7 @@ impl<F: FnMut() -> bool + Unpin> Future for WaitUntil<F> {
                 }
                 growth_target(&waiters)
             };
-            let spare = shared_vec_with_capacity(target);
+            let spare = tcb_vec_with_capacity(target);
             install_spare(&mut FLUSH_WAITERS.lock(), spare);
         }
         core::sync::atomic::fence(Ordering::SeqCst);
@@ -1521,7 +1510,7 @@ impl Future for Tracked {
         }
         let outcome = {
             let _scope = crate::domain_scope::BuiltinDomainScope::enter(self.domain);
-            self.fut.as_mut().poll(cx)
+            self.fut.poll(cx)
         };
         match outcome {
             Poll::Ready(()) => Poll::Ready(()),
@@ -1578,7 +1567,7 @@ fn worker_needed(pool: &'static Pool) {
 /// `send_mayday`: move this pool's queued works of `WQ_MEM_RECLAIM`
 /// workqueues to their rescuers.
 fn send_mayday(pool: &'static Pool) {
-    let mut moved: Vec<&'static WorkStruct> = Vec::new();
+    let mut moved: TcbVec<&'static WorkStruct> = TcbVec::new();
     {
         let mut g = pool.inner.lock();
         let mut cur = g.worklist.head;
@@ -1642,7 +1631,7 @@ async fn process_one(pool: &'static Pool, w: &'static WorkStruct) {
             }
             growth_target(&g.busy)
         };
-        let spare = shared_vec_with_capacity(target);
+        let spare = tcb_vec_with_capacity(target);
         install_spare(&mut pool.inner.lock().busy, spare);
     }
     // `set_work_pool_and_clear_pending`: from here the work may requeue
@@ -1746,7 +1735,7 @@ impl Future for IdleWait {
                 None if g.idle.len() >= g.idle.capacity() => {
                     let target = growth_target(&g.idle);
                     drop(g);
-                    let spare = shared_vec_with_capacity(target);
+                    let spare = tcb_vec_with_capacity(target);
                     install_spare(&mut pool.inner.lock().idle, spare);
                     continue;
                 }

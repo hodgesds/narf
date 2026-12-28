@@ -444,10 +444,12 @@ impl crate::intel_gpu_user::UserBackend for ProfileBackend {
     }
     fn submit<'a>(
         &'a self,
-        _: alloc::sync::Arc<crate::intel_gpu_user::UserContext>,
+        _: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
         _: crate::intel_gpu_user::UserBatch,
-    ) -> narf_filesystem::FsFuture<'a, alloc::sync::Arc<crate::intel_gpu_fence::CompletionFence>>
-    {
+    ) -> narf_filesystem::FsFuture<
+        'a,
+        narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
+    > {
         alloc::boxed::Box::pin(async { Err(narf_filesystem::FsError::NoDevice) })
     }
 }

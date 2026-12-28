@@ -73,7 +73,7 @@ use core::fmt;
 use narf_drivers_usbpd::dp_gpu_bridge::{
     self, ConnectorId, DpAltModeGpuBridge, DpBridgeError, DpLinkCaps, DpLinkConfig,
 };
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_usbpd::vdm::DpPinAssignment;
 
 use crate::amdgpu;
@@ -149,7 +149,7 @@ pub(crate) fn resolve_endpoint(sinks: &[Sink]) -> Option<(DpEndpoint, bool)> {
 /// Published DP-entered links, keyed by connector. Re-entry replaces.
 #[derive(Debug, Default)]
 struct EnteredTable {
-    entries: Vec<EnteredDpLink>,
+    entries: narf_lib::tcb_arena::TcbVec<EnteredDpLink>,
 }
 
 impl EnteredTable {
@@ -176,14 +176,14 @@ impl EnteredTable {
     }
 }
 
-static ENTERED: SharedRegistryLock<EnteredTable> = SharedRegistryLock::new(EnteredTable {
-    entries: Vec::new(),
+static ENTERED: IrqSafeSpinLock<EnteredTable> = IrqSafeSpinLock::new(EnteredTable {
+    entries: narf_lib::tcb_arena::TcbVec::new(),
 });
 
 /// Snapshot of the DP-entered links the bridge has claimed, for the
 /// modeset stage and diagnostics.
 pub fn entered_links() -> Vec<EnteredDpLink> {
-    ENTERED.lock().entries.clone()
+    ENTERED.lock().entries.clone().into()
 }
 
 /// AMD GPU bridge. Stateless — pulls the live sink set from

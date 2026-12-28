@@ -76,6 +76,7 @@ use alloc::vec::Vec;
 use narf_aml::eval::{evaluate_method, evaluate_method_value};
 use narf_aml::{find_all_devices_by_hid, AmlError, Value};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 // ── Notify fan-out ─────────────────────────────────────────────────
 
@@ -99,7 +100,8 @@ pub enum BatteryTripEvent {
 
 type BatterySubscriber = Box<dyn Fn(&BatteryTripEvent) + Send + Sync + 'static>;
 
-static BATTERY_SUBS: IrqSafeSpinLock<Vec<BatterySubscriber>> = IrqSafeSpinLock::new(Vec::new());
+static BATTERY_SUBS: IrqSafeSpinLock<TcbVec<BatterySubscriber>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// Register a callback for battery trip events. Called from the
 /// ACPI notify dispatcher (0x80/0x81) and from `_BTP` expiry.

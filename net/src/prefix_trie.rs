@@ -12,7 +12,7 @@
 //! The nodes are in one array and name each other by their place in it: no
 //! function here calls itself, not even to free a tree.
 
-use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
 /// No node.
 const NIL: u32 = u32::MAX;
@@ -31,12 +31,12 @@ struct Node<T> {
     /// Where the next bit is 0, and where it is 1.
     child: [u32; 2],
     /// Empty where two prefixes part that have no common one of their own.
-    items: Vec<T>,
+    items: TcbVec<T>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct PrefixTrie<T> {
-    nodes: Vec<Node<T>>,
+    nodes: TcbVec<Node<T>>,
     root: u32,
     free: u32,
     /// Nodes in use.
@@ -69,7 +69,7 @@ impl<T> PrefixTrie<T> {
 
     pub(crate) const fn new() -> Self {
         Self {
-            nodes: Vec::new(),
+            nodes: TcbVec::new(),
             root: NIL,
             free: NIL,
             used: 0,
@@ -185,7 +185,14 @@ impl<T> PrefixTrie<T> {
                 return;
             };
             let before = n.items.len();
-            n.items.retain_mut(&mut keep);
+            let mut at = 0;
+            while at < n.items.len() {
+                if keep(&mut n.items.as_mut_slice()[at]) {
+                    at += 1;
+                } else {
+                    n.items.remove(at);
+                }
+            }
             let removed = before - n.items.len();
             if removed != 0 {
                 self.len -= removed;
@@ -448,7 +455,7 @@ impl<T> PrefixTrie<T> {
             len,
             parent,
             child: [NIL; 2],
-            items: Vec::new(),
+            items: TcbVec::new(),
         };
         self.used += 1;
         if self.free != NIL {
@@ -485,7 +492,7 @@ impl<T> PrefixTrie<T> {
             }
             let n = &mut self.nodes[at as usize];
             n.child = [NIL; 2];
-            n.items = Vec::new();
+            n.items = TcbVec::new();
             n.parent = self.free;
             self.free = at;
             self.used -= 1;

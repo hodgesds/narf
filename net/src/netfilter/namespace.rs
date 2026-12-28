@@ -8,11 +8,11 @@
 //! minted by the userspace namespace layer and select independent rule,
 //! conntrack, and NAT stores here.
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::sync::Arc;
 
 use narf_capabilities::{Cap, CapKind, CapType, Invoke};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::conntrack::Conntrack;
 use super::filter::Filter;
@@ -131,8 +131,8 @@ impl NetfilterNamespace {
     }
 }
 
-static NAMESPACES: SharedRegistryLock<BTreeMap<u64, Arc<NetfilterNamespace>>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static NAMESPACES: IrqSafeSpinLock<TcbMap<u64, Arc<NetfilterNamespace>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// Resolve (and, on first use, create) the state for `id`.
 pub fn get(id: u64) -> Arc<NetfilterNamespace> {

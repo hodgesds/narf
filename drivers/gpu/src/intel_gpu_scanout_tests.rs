@@ -150,7 +150,7 @@ kernel_test_in!(
     "drivers/gpu/intel_gpu_scanout",
     scanout_linear_viewport_decomposition_and_extent_bounds
 );
-fn object(size: u64) -> Arc<GemObject> {
+fn object(size: u64) -> narf_lib::tcb_arena::TcbArc<GemObject> {
     let gem = crate::intel_gpu_gem::GemState::new();
     let handle = gem.create(size, |_, _| Ok(())).expect("GEM allocation");
     let object = gem.object(handle).expect("object");

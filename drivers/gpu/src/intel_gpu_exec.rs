@@ -34,7 +34,7 @@ pub mod copy;
 
 #[derive(Debug)]
 pub struct ExecObject {
-    pub object: Arc<GemObject>,
+    pub object: narf_lib::tcb_arena::TcbArc<GemObject>,
     pub va: u64,
     pub writable: bool,
     /// i915 EXEC_OBJECT_ASYNC: skip prior implicit GPU dependencies only.
@@ -553,7 +553,7 @@ struct FaultVm {
 
 #[derive(Clone, Debug)]
 pub(crate) struct VmMapping {
-    pub object: Option<Arc<GemObject>>,
+    pub object: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
     pub va: u64,
     pub offset: u64,
     pub length: u64,
@@ -755,12 +755,12 @@ impl ResidentBatch {
         let mut resident: BTreeSet<usize> = BTreeSet::new();
         for mapping in mappings {
             if let Some(object) = &mapping.object {
-                if resident.insert(Arc::as_ptr(object) as usize) {
+                if resident.insert(&**object as *const _ as usize) {
                     space.objects.push((object.clone(), mapping.writable));
                 } else if let Some((_, writable)) = space
                     .objects
                     .iter_mut()
-                    .find(|(old, _)| Arc::ptr_eq(old, object))
+                    .find(|(old, _)| narf_lib::tcb_arena::TcbArc::ptr_eq(old, object))
                 {
                     *writable |= mapping.writable;
                 }
@@ -937,7 +937,7 @@ impl ResidentBatch {
     pub(crate) fn fault_map(
         &mut self,
         mappings: &[VmMapping],
-        completion: &Arc<crate::intel_gpu_fence::CompletionFence>,
+        completion: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
     ) -> Result<bool, FsError> {
         let mut vm = self.fault_vm.ok_or(FsError::InvalidData)?;
         let platform = self.platform.ok_or(FsError::InvalidData)?;
@@ -990,7 +990,7 @@ impl ResidentBatch {
                     .space
                     .objects
                     .iter_mut()
-                    .find(|(old, _)| Arc::ptr_eq(old, object))
+                    .find(|(old, _)| narf_lib::tcb_arena::TcbArc::ptr_eq(old, object))
                 {
                     let upgrade = m.writable && !*writable;
                     *writable |= m.writable;
@@ -1102,7 +1102,7 @@ impl ResidentBatch {
 
     pub(crate) fn reserve(
         &self,
-        completion: &Arc<crate::intel_gpu_fence::CompletionFence>,
+        completion: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
     ) -> Result<(), FsError> {
         if self.implicit_sync && self.space.asynchronous.iter().any(|value| *value) {
             crate::intel_gpu_gem::reserve_gpu_mixed(
@@ -1215,14 +1215,14 @@ impl ResidentBatch {
 /// object is installed in a GEM namespace, exported or mapped to userspace.
 #[derive(Debug)]
 pub struct PpgttProbeResult {
-    code: Arc<GemObject>,
-    data: Arc<GemObject>,
+    code: narf_lib::tcb_arena::TcbArc<GemObject>,
+    data: narf_lib::tcb_arena::TcbArc<GemObject>,
 }
 
 #[derive(Debug)]
 pub struct PpgttProbeSubmission {
     pub context_id: u16,
-    pub completion: Arc<crate::intel_gpu_fence::CompletionFence>,
+    pub completion: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
     pub result: PpgttProbeResult,
 }
 
@@ -1240,7 +1240,7 @@ const PROBE_WORDS: [u32; 6] = [
 
 impl PpgttProbeResult {
     #[cfg(feature = "kernel-test")]
-    pub(crate) fn weak_objects(&self) -> [alloc::sync::Weak<GemObject>; 2] {
+    pub(crate) fn weak_objects(&self) -> [narf_lib::tcb_arena::TcbWeak<GemObject>; 2] {
         [Arc::downgrade(&self.code), Arc::downgrade(&self.data)]
     }
 
@@ -1331,7 +1331,7 @@ fn map_error(error: PpgttError) -> FsError {
 pub struct AddressSpace {
     tables: Option<Ppgtt>,
     memory: FramePtMemory,
-    objects: Vec<(Arc<GemObject>, bool)>,
+    objects: Vec<(narf_lib::tcb_arena::TcbArc<GemObject>, bool)>,
     // Aligned with objects for compatibility; native Xe uses its existing
     // globally explicit path and leaves this empty.
     asynchronous: Vec<bool>,
@@ -1369,13 +1369,13 @@ impl AddressSpace {
 
     fn map_object(
         &mut self,
-        object: &Arc<GemObject>,
+        object: &narf_lib::tcb_arena::TcbArc<GemObject>,
         dma: &narf_io::DmaDevice,
     ) -> Result<(), FsError> {
         if object.is_vram() {
             return Ok(());
         }
-        let mapping = object.map_system_for_device(dma)?;
+        let mapping = crate::intel_gpu_gem::GemObject::map_system_for_device(object, dma)?;
         for index in 0..mapping.page_count() {
             let physical = mapping.page(index).ok_or(FsError::BadAddress)?.raw();
             let address = mapping.dma_addr(index).ok_or(FsError::NoDevice)?;

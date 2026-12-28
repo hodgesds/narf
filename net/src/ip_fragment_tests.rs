@@ -24,7 +24,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::ip_fragment::{
     self, __reset_for_test, __set_high_thresh_for_test, expire_at, stats_in, usage_in, ReasmStats,
@@ -47,7 +47,7 @@ const PEER_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x91, 0x07];
 const MF: u16 = 0x2000;
 const DF: u16 = 0x4000;
 
-static TX: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
+static TX: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
 
 fn capture(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     TX.lock().push(frame.to_vec());

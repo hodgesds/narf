@@ -16,7 +16,6 @@
 //! connection tracking (`-200`) and address translation (`-100` and `100`)
 //! as their priority says.
 
-use alloc::boxed::Box;
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -24,9 +23,10 @@ use core::cell::Cell;
 use core::cmp::Reverse;
 use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::mutex::SharedMutex;
-use narf_lib::sync::{OnceLock, SharedRegistryLock};
+use narf_lib::mutex::Mutex;
+use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkFuture, WorkRef};
 
 use super::rules::{BaseHook, Chain, ElemData, Garbage, Match, Rule, Table};
@@ -627,10 +627,10 @@ fn next_generation(generation: u32) -> u32 {
 }
 
 /// What was replaced while a packet read it.
-static RETIRED: SharedRegistryLock<Vec<Arc<Live>>> = SharedRegistryLock::new(Vec::new());
+static RETIRED: IrqSafeSpinLock<TcbVec<Arc<Live>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// What nobody reads and is still to be freed.
-static GARBAGE: SharedRegistryLock<Vec<Garbage>> = SharedRegistryLock::new(Vec::new());
+static GARBAGE: IrqSafeSpinLock<TcbVec<Garbage>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// How many rules, chains and the like are freed at once.
 const FREED_AT_ONCE: usize = 1000;
@@ -667,7 +667,7 @@ fn arm_destroy() {
 }
 
 fn destroy_work(_: WorkRef) -> WorkFuture {
-    Box::pin(async {
+    narf_scheduler::workqueue::work_future(async {
         let retired = core::mem::take(&mut *RETIRED.lock());
         for old in retired {
             // What a packet still reads goes back, for the next run.
@@ -711,7 +711,7 @@ impl Current {
 /// The ruleset of a network namespace, and what packets need to know of it.
 #[derive(Debug)]
 pub struct Filter {
-    inner: SharedRegistryLock<Current>,
+    inner: IrqSafeSpinLock<Current>,
     /// What the ruleset needs of each packet, readable without the lock: a
     /// bit for each [`slot`] with a base chain, [`ACTIVE_CT`] and
     /// [`ACTIVE_CT6`].
@@ -720,7 +720,7 @@ pub struct Filter {
     /// ones.
     conntrack_starts: [AtomicU32; 2],
     /// `nft_net->commit_mutex`: held from the start of a batch to its end.
-    pub(crate) commit_mutex: SharedMutex<()>,
+    pub(crate) commit_mutex: Mutex<()>,
 }
 
 impl Default for Filter {
@@ -732,10 +732,10 @@ impl Default for Filter {
 impl Filter {
     pub fn new() -> Self {
         Self {
-            inner: SharedRegistryLock::new(Current::new()),
+            inner: IrqSafeSpinLock::new(Current::new()),
             active: AtomicU16::new(0),
             conntrack_starts: [AtomicU32::new(0), AtomicU32::new(0)],
-            commit_mutex: SharedMutex::new(()),
+            commit_mutex: Mutex::new(()),
         }
     }
 

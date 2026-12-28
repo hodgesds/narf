@@ -64,7 +64,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::arp_cache;
 use crate::dhcp;
@@ -91,7 +91,7 @@ use crate::route;
 //
 // Each test registers its own TX capture fn (same pattern as e2e_tests.rs).
 
-static DHCP_DNS_TX: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
+static DHCP_DNS_TX: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
 
 fn dhcp_dns_capture(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     DHCP_DNS_TX.lock().push(frame.to_vec());
@@ -1359,7 +1359,7 @@ kernel_test_in!("net/dhcp_dns_e2e", smoke_dns_tc_bit_fallback);
 
 /// NTP servers the responding fake server advertises in option 42.
 /// Set by each NTP smoke before calling `acquire` / `dhcp_acquire`.
-static DHCP_NTP_SERVERS: SharedRegistryLock<Vec<[u8; 4]>> = SharedRegistryLock::new(Vec::new());
+static DHCP_NTP_SERVERS: IrqSafeSpinLock<Vec<[u8; 4]>> = IrqSafeSpinLock::new(Vec::new());
 
 /// Fake-server xmit hook: answer DHCP DISCOVER with OFFER and DHCP REQUEST
 /// with ACK, both carrying the option-42 servers from `DHCP_NTP_SERVERS`.

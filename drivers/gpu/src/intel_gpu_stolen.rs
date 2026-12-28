@@ -68,7 +68,7 @@
 use alloc::vec::Vec;
 use core::task::Poll;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 /// `GGC` (xe_regs.h).
 pub const GGC: u64 = 0x108040;
@@ -540,7 +540,8 @@ enum Claim {
 }
 
 /// Claims per DSM base (`Layout::base_phys`, the function's BSM).
-static CLAIMS: SharedRegistryLock<Vec<(u64, Claims)>> = SharedRegistryLock::new(Vec::new());
+static CLAIMS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, Claims)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// A snapshot: (generation, GSC claim, recent CFB claims).
 type ClaimSnapshot = (u64, Option<(u64, u64)>, Vec<(u64, u64)>);
@@ -612,7 +613,7 @@ enum SlotState {
 /// One function's off-path CFB carve as the present path sees it: polled,
 /// never waited for.
 #[derive(Debug)]
-pub struct CarveSlot(SharedRegistryLock<SlotState>);
+pub struct CarveSlot(IrqSafeSpinLock<SlotState>);
 
 impl Default for CarveSlot {
     fn default() -> Self {
@@ -622,7 +623,7 @@ impl Default for CarveSlot {
 
 impl CarveSlot {
     pub const fn new() -> Self {
-        Self(SharedRegistryLock::new(SlotState::Idle))
+        Self(IrqSafeSpinLock::new(SlotState::Idle))
     }
 
     /// The finished carve for exactly `size`/`min_limit` (`Ready(None)`:

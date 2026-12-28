@@ -524,7 +524,7 @@ static DOUBLE_FREES_REFUSED: AtomicU64 = AtomicU64::new(0);
 /// with the same effect, and the resume's memory-map check makes the
 /// layout the same.
 pub fn saveable_ram_ranges() -> Vec<(u64, u64)> {
-    let mut bytes: Vec<(u64, u64)> = BOOT_KNOWN_RAM.lock().clone();
+    let mut bytes: Vec<(u64, u64)> = BOOT_KNOWN_RAM.lock().iter().copied().collect();
     bytes.extend(BOOT_MEMORY_RANGES.lock().iter().copied());
     bytes.extend(
         HOTPLUG_RANGES
@@ -1367,8 +1367,10 @@ struct HotplugRange {
     pending: bool,
 }
 
-static HOTPLUG_RANGES: IrqSafeSpinLock<Vec<HotplugRange>> = IrqSafeSpinLock::new(Vec::new());
-static BOOT_MEMORY_RANGES: IrqSafeSpinLock<Vec<(u64, u64)>> = IrqSafeSpinLock::new(Vec::new());
+static HOTPLUG_RANGES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<HotplugRange>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+static BOOT_MEMORY_RANGES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, u64)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Boot usable-RAM ranges `(start, len)` as donated to the
 /// allocator — the e820 usable entries a kexec loader stamps
@@ -1376,10 +1378,11 @@ static BOOT_MEMORY_RANGES: IrqSafeSpinLock<Vec<(u64, u64)>> = IrqSafeSpinLock::n
 /// ranges are not recorded here; the loader adds the low
 /// reserved hole itself.
 pub fn boot_memory_ranges() -> Vec<(u64, u64)> {
-    BOOT_MEMORY_RANGES.lock().clone()
+    BOOT_MEMORY_RANGES.lock().iter().copied().collect()
 }
 /// Known RAM, including kernel/ACPI ranges never donated to the allocator.
-static BOOT_KNOWN_RAM: IrqSafeSpinLock<Vec<(u64, u64)>> = IrqSafeSpinLock::new(Vec::new());
+static BOOT_KNOWN_RAM: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, u64)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 static BOOT_KNOWN_RAM_SET: AtomicBool = AtomicBool::new(false);
 static ONLINE_NODE_MASK: AtomicU64 = AtomicU64::new(1);
 static MEMORY_HOTPLUG_HOOK: AtomicUsize = AtomicUsize::new(0);
@@ -5999,7 +6002,7 @@ pub mod cow {
     /// table gives NARF the same average O(1) lookup without allocating metadata
     /// proportional to the machine's highest physical address.
     struct RefTable {
-        slots: Vec<RefSlot>,
+        slots: narf_lib::tcb_arena::TcbVec<RefSlot>,
         len: usize,
         tombstones: usize,
         batch_epoch: u32,
@@ -6008,7 +6011,7 @@ pub mod cow {
     impl RefTable {
         fn new() -> Self {
             Self {
-                slots: Vec::new(),
+                slots: narf_lib::tcb_arena::TcbVec::new(),
                 len: 0,
                 tombstones: 0,
                 batch_epoch: 0,
@@ -6067,8 +6070,11 @@ pub mod cow {
 
         fn rehash(&mut self, capacity: usize) {
             debug_assert!(capacity.is_power_of_two());
-            let mut slots = Vec::with_capacity(capacity);
-            slots.resize_with(capacity, || RefSlot::Vacant);
+            let mut slots = narf_lib::tcb_arena::TcbVec::new();
+            slots.reserve(capacity);
+            for _ in 0..capacity {
+                slots.push(RefSlot::Vacant);
+            }
             let old = core::mem::replace(&mut self.slots, slots);
             self.len = 0;
             self.tombstones = 0;
@@ -6310,7 +6316,7 @@ pub mod cow {
     #[cfg(feature = "cgroup")]
     static MEMCG_FRAMES: AtomicUsize = AtomicUsize::new(0);
     #[cfg(feature = "cgroup")]
-    type MemcgMap = alloc::collections::BTreeMap<u64, u32>;
+    type MemcgMap = narf_lib::tcb_arena::TcbVec<(u64, u32)>;
     #[cfg(feature = "cgroup")]
     static SPILL_MEMCG: [IrqSafeSpinLock<Option<MemcgMap>>; REFCOUNT_SHARDS] =
         [const { IrqSafeSpinLock::new(None) }; REFCOUNT_SHARDS];
@@ -6339,10 +6345,13 @@ pub mod cow {
             word.store(id, Ordering::Release);
             return;
         }
-        SPILL_MEMCG[ref_shard(phys.raw())]
-            .lock()
-            .get_or_insert_with(MemcgMap::new)
-            .insert(phys.raw(), id);
+        let mut guard = SPILL_MEMCG[ref_shard(phys.raw())].lock();
+        let map = guard.get_or_insert_with(MemcgMap::new);
+        if let Some(slot) = map.iter_mut().find(|(p, _)| *p == phys.raw()) {
+            slot.1 = id;
+        } else {
+            map.push((phys.raw(), id));
+        }
     }
 
     /// Take (and clear) the memory cgroup `phys` was charged to; 0 if none.
@@ -6355,7 +6364,11 @@ pub mod cow {
         SPILL_MEMCG[ref_shard(phys.raw())]
             .lock()
             .as_mut()
-            .and_then(|map| map.remove(&phys.raw()))
+            .and_then(|map| {
+                map.iter()
+                    .position(|(p, _)| *p == phys.raw())
+                    .map(|at| map.remove(at).1)
+            })
             .unwrap_or(0)
     }
 
@@ -6373,7 +6386,11 @@ pub mod cow {
         SPILL_MEMCG[ref_shard(phys.raw())]
             .lock()
             .as_ref()
-            .and_then(|map| map.get(&phys.raw()).copied())
+            .and_then(|map| {
+                map.iter()
+                    .find(|(p, _)| *p == phys.raw())
+                    .map(|&(_, id)| id)
+            })
             .unwrap_or(0)
     }
 
@@ -6724,7 +6741,7 @@ pub mod cow {
         let boot_ranges = if super::ALLOC.numa_aware.load(Ordering::Acquire) {
             super::BOOT_MEMORY_RANGES.lock().clone()
         } else {
-            Vec::new()
+            narf_lib::tcb_arena::TcbVec::new()
         };
         for (start, len) in boot_ranges {
             let first = (start.saturating_add(super::PAGE_SIZE - 1) >> super::PAGE_SHIFT) as usize;
@@ -7472,7 +7489,7 @@ pub fn stats() -> FrameStats {
 /// The managed RAM ranges `(start, len)` the buddy allocator was seeded
 /// with, plus hot-plugged ones (a snapshot).
 pub(crate) fn managed_ram_ranges() -> Vec<(u64, u64)> {
-    let mut ranges = BOOT_MEMORY_RANGES.lock().clone();
+    let mut ranges: Vec<(u64, u64)> = BOOT_MEMORY_RANGES.lock().iter().copied().collect();
     ranges.extend(
         HOTPLUG_RANGES
             .lock()
@@ -10231,7 +10248,7 @@ pub unsafe fn register_boot_ram(regions: &[UsableRegion]) {
 
 #[cfg(feature = "kernel-test")]
 pub(crate) fn known_boot_ram_for_test() -> Vec<(u64, u64)> {
-    BOOT_KNOWN_RAM.lock().clone()
+    BOOT_KNOWN_RAM.lock().iter().copied().collect()
 }
 
 /// Whether the page containing `phys` is known System RAM: usable boot

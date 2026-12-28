@@ -54,11 +54,11 @@
 //! memstalls yet; IRQ pressure is not reported. Triggers are not
 //! implemented.
 
-use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::{TcbArc, TcbVec, TcbWeak};
+
+use crate::tcb::ArenaMap;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -256,12 +256,12 @@ struct Averages {
 #[derive(Debug)]
 pub struct PsiGroup {
     system: bool,
-    cpus: Box<[SharedRegistryLock<GroupCpu>]>,
+    cpus: TcbVec<SharedRegistryLock<GroupCpu>>,
     avgs: SharedRegistryLock<Averages>,
 }
 
 impl PsiGroup {
-    fn with_cpus(system: bool, n: usize) -> Arc<Self> {
+    fn with_cpus(system: bool, n: usize) -> TcbArc<Self> {
         let now_ns = narf_time::monotonic_ns();
         let now = narf_time::now_cycles();
         let cpus = (0..n.max(1))
@@ -272,7 +272,7 @@ impl PsiGroup {
                 })
             })
             .collect();
-        let group = Arc::new(Self {
+        let group = TcbArc::new(Self {
             system,
             cpus,
             avgs: SharedRegistryLock::new(Averages {
@@ -281,7 +281,7 @@ impl PsiGroup {
                 ..Averages::default()
             }),
         });
-        GROUPS.lock().push(Arc::downgrade(&group));
+        GROUPS.lock().push(TcbArc::downgrade(&group));
         if enabled() {
             arm_averaging();
         }
@@ -289,7 +289,7 @@ impl PsiGroup {
     }
 
     /// A new, empty group for a cgroup.
-    pub fn new() -> Arc<Self> {
+    pub fn new() -> TcbArc<Self> {
         Self::with_cpus(false, narf_lib::smp::cpu_count() as usize)
     }
 
@@ -435,35 +435,33 @@ fn update_averages(avgs: &mut Averages, now: u64) {
 // ── Groups ──────────────────────────────────────────────────────────
 
 /// Every group, for the periodic averaging.
-static GROUPS: SharedRegistryLock<Vec<alloc::sync::Weak<PsiGroup>>> =
-    SharedRegistryLock::new(Vec::new());
+static GROUPS: SharedRegistryLock<TcbVec<TcbWeak<PsiGroup>>> =
+    SharedRegistryLock::new(TcbVec::new());
 
-static SYSTEM: OnceLock<Arc<PsiGroup>> = OnceLock::new();
+static SYSTEM: OnceLock<TcbArc<PsiGroup>> = OnceLock::new();
 
 /// The system-wide group (`psi_system`), behind `/proc/pressure` and the
 /// root cgroup's pressure files. Sized for every possible CPU.
-pub fn system_group() -> &'static Arc<PsiGroup> {
-    SYSTEM.get_or_init(|| {
-        narf_lib::sync::with_shared_alloc(|| PsiGroup::with_cpus(true, narf_lib::percpu::MAX_CPUS))
-    })
+pub fn system_group() -> &'static TcbArc<PsiGroup> {
+    SYSTEM.get_or_init(|| PsiGroup::with_cpus(true, narf_lib::percpu::MAX_CPUS))
 }
 
 /// The groups of each process's cgroup chain below the root, by pid.
-static CHAINS: SharedRegistryLock<BTreeMap<u64, Chain>> = SharedRegistryLock::new(BTreeMap::new());
+static CHAINS: SharedRegistryLock<ArenaMap<u64, Chain>> = SharedRegistryLock::new(ArenaMap::new());
 /// Bumped by every [`set_process_groups`]: tasks compare it to re-resolve.
 static CHAIN_GEN: AtomicU64 = AtomicU64::new(1);
 
-type Chain = Arc<[Arc<PsiGroup>]>;
+type Chain = TcbArc<TcbVec<TcbArc<PsiGroup>>>;
 
 /// Count process `pid`'s tasks in `groups` (its cgroup and every ancestor
 /// below the root) from their next pick on, or in the system group alone
 /// for `None` (exit, or a move to the root).
-pub fn set_process_groups(pid: u64, groups: Option<Vec<Arc<PsiGroup>>>) {
+pub fn set_process_groups(pid: u64, groups: Option<Vec<TcbArc<PsiGroup>>>) {
     let changed = {
         let mut chains = CHAINS.lock();
         match groups {
             Some(g) if !g.is_empty() => {
-                chains.insert(pid, Arc::from(g));
+                chains.insert(pid, TcbArc::new(g.into_iter().collect()));
                 true
             }
             // A process that never left the root changes nothing.
@@ -514,13 +512,10 @@ fn queue_avg_work() {
 
 /// `psi_avgs_work`: bring every group's averages up to date and re-queue.
 fn avg_work_fn(_: crate::workqueue::WorkRef) {
-    let live: Vec<Arc<PsiGroup>> = {
+    let live: TcbVec<TcbArc<PsiGroup>> = {
         let mut groups = GROUPS.lock();
         groups.retain(|g| g.strong_count() != 0);
-        groups
-            .iter()
-            .filter_map(alloc::sync::Weak::upgrade)
-            .collect()
+        groups.iter().filter_map(TcbWeak::upgrade).collect()
     };
     for group in &live {
         group.refresh();
@@ -716,7 +711,7 @@ impl PsiTask {
         };
         let same = match (&chain, &inner.chain) {
             (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (Some(a), Some(b)) => TcbArc::ptr_eq(a, b),
             _ => false,
         };
         if same {

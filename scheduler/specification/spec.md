@@ -96,7 +96,11 @@ domain byte directly; plain futures save it across polls. Domain scope
 wrappers use the architecture entry/exit implementation directly. Hardware
 domain save/restore, executor policy, and generic IPC remain independent.
 
-`create_user_authority(TaskId)` creates a prepared `Arc<CallerAuthority>`
+`create_user_authority(TaskId)` creates a prepared `TcbArc<CallerAuthority>`
+(TCB-arena storage: dispatchers in any domain retain the owner, so it is
+never keyed to the spawning task's slab; the same holds for
+`prepare_user_authority`, `task_authority`, `CallerAuthority::watch`
+returning `TcbArc<AuthorityWatch>`, and the shared domain state)
 and a unique `AuthorityControl` together before task publication. The Task
 and scheduler slot retain the same owner; spawn publishes it only after
 inherited state is installed. No native capability is implicitly inherited
@@ -129,7 +133,7 @@ an ordered task index. Dispatch retains its source directly; cross-task
 transfer resolves only its selected receiver through that index.
 `AuthorityWatch` is registered once per dispatcher; queue blocking arms its
 waker and rechecks admission to avoid lost retirement/exec/session-close wakes.
-Arc ownership pins storage and does not prove liveness.
+Arena-handle ownership pins storage and does not prove liveness.
 
 ### 3.1 Core executor API
 
@@ -2087,7 +2091,7 @@ pub struct CpuTimes { pub user, nice, system, idle, iowait, irq, softirq, steal:
 pub fn cpu_times(cpu: usize) -> CpuTimes;   // lock-free, includes the open span
 pub fn nr_context_switches() -> u64;        // `ctxt`
 pub fn cputime::cpu_context_switches(cpu: usize) -> u64;
-pub fn user_task_cputime(id: TaskId) -> Option<Arc<TaskCputime>>; // from alloc_user_task_id
+pub fn user_task_cputime(id: TaskId) -> Option<TcbArc<TaskCputime>>; // from alloc_user_task_id; arena-backed
 pub fn cpu_idle_ns(cpu: usize) -> u64;      // idle + iowait
 // Trap boundary, called by frame/ with interrupts masked:
 pub unsafe fn cputime::user_exit_irqs_off(); // entered the kernel from CPL3/EL0
@@ -2287,7 +2291,7 @@ first, because low memory may hold the boot kernel's copy.
 
 | Linux | NARF |
 | --- | --- |
-| `struct work_struct`, `INIT_WORK`, `work_func_t` | `WorkStruct::new(WorkFn::Sync(fn) \| WorkFn::Async(fn -> future))`; the function gets a `WorkRef` (pointer) and may free its work |
+| `struct work_struct`, `INIT_WORK`, `work_func_t` | `WorkStruct::new(WorkFn::Sync(fn) \| WorkFn::Async(fn -> WorkFuture))`; an async future is built with `workqueue::work_future(f)` into TCB-arena storage (the work runs in its declared domain, a FRAME worker polls/drops it); the function gets a `WorkRef` (pointer) and may free its work |
 | `struct delayed_work`, `INIT_(DEFERRABLE_)DELAYED_WORK` | `DelayedWork::new(fn, deferrable)`: a work and a timer-wheel `timer_list` |
 | `alloc_workqueue(name, flags, max_active)`, `alloc_ordered_workqueue` | same; `WQ_UNBOUND`, `WQ_HIGHPRI`, `WQ_MEM_RECLAIM`, `WQ_FREEZABLE`, `WQ_POWER_EFFICIENT` (unbound) |
 | `system_wq`, `system_highpri_wq`, `system_long_wq`, `system_unbound_wq`, `system_power_efficient_wq` | same, created at `workqueue_init` (scheduler `init`) |
@@ -2380,7 +2384,7 @@ pub fn alloc_user_task_id() -> TaskId;
 pub fn task_last_cpu(id: TaskId) -> Option<u32>;
 pub fn user_scheduling(id: TaskId) -> Option<UserScheduling>;
 pub fn set_user_scheduling(id: TaskId, config: UserScheduling,
-    authority: Option<Arc<UserSchedulingAuthority>>) -> Result<(), UserSchedulingError>;
+    authority: Option<TcbArc<UserSchedulingAuthority>>) -> Result<(), UserSchedulingError>;
 pub fn inherit_user_scheduling(parent: TaskId, child: TaskId, config: UserScheduling)
     -> Result<(), UserSchedulingError>;
 pub fn yield_user_scheduling(id: TaskId);

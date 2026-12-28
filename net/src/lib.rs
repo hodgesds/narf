@@ -221,6 +221,7 @@ pub mod stack;
 pub mod strparser;
 pub mod stun;
 pub mod tbf;
+pub(crate) mod tcb_map;
 pub mod tcp;
 pub mod tcp_bpf;
 pub mod tcp_stack;
@@ -318,7 +319,7 @@ use core::fmt;
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant, Rights, Write};
 use narf_io::DmaBuffer;
 use narf_ipc::{channel, Consumer, Producer};
-use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::sync::IrqSafeSpinLock;
 
 // ── Ring depths ─────────────────────────────────────────────────────
 //
@@ -845,7 +846,7 @@ impl fmt::Debug for Entry {
 /// argument from `drivers/` applies identically here.
 #[derive(Debug)]
 pub struct Registry {
-    inner: SharedRegistryLock<Vec<Entry>>,
+    inner: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Entry>>,
 }
 /// Control-only interface registration has no Ethernet metadata/frame ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -932,7 +933,7 @@ impl<I: Interface + 'static> RegisterControl<'_, I> {
 }
 
 static REGISTRY: Registry = Registry {
-    inner: SharedRegistryLock::new(Vec::new()),
+    inner: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
 };
 
 /// Reference the global registry.
@@ -1115,8 +1116,8 @@ pub fn bootstrap_authority() -> Cap<NetIface, Grant> {
 
 /// Trusted network authority — a Grant cap minted once at boot and
 /// stored here for the driver-registration path.
-static TRUSTED_NET_AUTHORITY: SharedRegistryLock<Option<Cap<NetIface, Grant>>> =
-    SharedRegistryLock::new(None);
+static TRUSTED_NET_AUTHORITY: IrqSafeSpinLock<Option<Cap<NetIface, Grant>>> =
+    IrqSafeSpinLock::new(None);
 
 /// Install the trusted network authority. TCB-only.
 pub fn install_trusted_net_authority(cap: Cap<NetIface, Grant>) {

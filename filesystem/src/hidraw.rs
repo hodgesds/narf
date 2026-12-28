@@ -52,18 +52,18 @@
 //!   HID drivers to the bus.
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_input::hid_device::{
     self, Change, HidDevice, HidIoError, ReportType, HID_MAX_BUFFER_SIZE, HID_MAX_DESCRIPTOR_SIZE,
 };
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::sysfs::{
     class_register, get_or_create_child, get_root, kobject_add_attr, kobject_add_bin_attr,
@@ -195,7 +195,7 @@ struct NodeMeta {
     uid: u32,
     gid: u32,
     perms: u16,
-    access_acl: Option<Vec<u8>>,
+    access_acl: Option<narf_lib::tcb_arena::TcbVec<u8>>,
 }
 
 impl NodeMeta {
@@ -211,7 +211,7 @@ impl NodeMeta {
 
 /// One open of a hidraw node (`struct hidraw_list`).
 struct HidrawList {
-    reports: SharedRegistryLock<VecDeque<Vec<u8>>>,
+    reports: IrqSafeSpinLock<narf_lib::tcb_arena::TcbDeque<narf_lib::tcb_arena::TcbVec<u8>>>,
     revoked: AtomicBool,
     /// Level: `POLLOUT | POLLWRNORM` always ("hidraw is always
     /// writable"), `POLLIN | POLLRDNORM` while a report is queued,
@@ -224,7 +224,7 @@ struct HidrawList {
 impl HidrawList {
     fn new() -> Self {
         Self {
-            reports: SharedRegistryLock::new(VecDeque::new()),
+            reports: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbDeque::new()),
             revoked: AtomicBool::new(false),
             readiness: Readiness::new(POLL_OUT | POLL_WRNORM),
         }
@@ -245,7 +245,7 @@ impl HidrawList {
         if q.len() >= HIDRAW_BUFFER_SIZE - 1 {
             return Ok(());
         }
-        q.push_back(copy);
+        q.push_back(copy.into_iter().collect());
         // Linux wakes the wait queue on every report, so an
         // edge-triggered epoll sees each one, not only the first.
         self.readiness
@@ -255,7 +255,7 @@ impl HidrawList {
 
     fn pop(&self) -> Option<Vec<u8>> {
         let mut q = self.reports.lock();
-        let r = q.pop_front();
+        let r = q.pop_front().map(|r| r.as_slice().to_vec());
         if q.is_empty() {
             self.readiness.set(0, POLL_IN | POLL_RDNORM);
         }
@@ -268,17 +268,17 @@ struct NodeState {
     exist: bool,
     /// `hidraw->open`.
     open: u32,
-    lists: Vec<Arc<HidrawList>>,
+    lists: narf_lib::tcb_arena::TcbVec<Arc<HidrawList>>,
 }
 
 /// One hidraw minor (`struct hidraw`).
 pub struct HidrawNode {
     minor: u32,
     hid: Arc<HidDevice>,
-    state: SharedRegistryLock<NodeState>,
+    state: IrqSafeSpinLock<NodeState>,
     /// The report-sink subscription on `hid`.
     sink: AtomicU64,
-    meta: SharedRegistryLock<NodeMeta>,
+    meta: IrqSafeSpinLock<NodeMeta>,
 }
 
 impl core::fmt::Debug for HidrawNode {
@@ -293,8 +293,8 @@ impl core::fmt::Debug for HidrawNode {
 /// `hidraw_table[HIDRAW_MAX_DEVICES]`. A slot is taken at connect and
 /// freed only once the device is gone *and* its last open has closed
 /// (`drop_ref`), so a minor is never reused under an open fd.
-static TABLE: SharedRegistryLock<[Option<Arc<HidrawNode>>; HIDRAW_MAX_DEVICES]> =
-    SharedRegistryLock::new([const { None }; HIDRAW_MAX_DEVICES]);
+static TABLE: IrqSafeSpinLock<[Option<Arc<HidrawNode>>; HIDRAW_MAX_DEVICES]> =
+    IrqSafeSpinLock::new([const { None }; HIDRAW_MAX_DEVICES]);
 
 impl HidrawNode {
     /// The minor (`/dev/hidraw<minor>`).
@@ -779,7 +779,8 @@ impl FileOps for HidrawFile {
                     .meta
                     .lock()
                     .access_acl
-                    .clone()
+                    .as_ref()
+                    .map(|acl| acl.as_slice().to_vec())
                     .ok_or(FsError::NotFound)
             } else {
                 Err(FsError::NotFound)
@@ -793,7 +794,7 @@ impl FileOps for HidrawFile {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let __inner = {
             let r = if name == ACL_XATTR {
-                self.node.meta.lock().access_acl = Some(value.to_vec());
+                self.node.meta.lock().access_acl = Some(value.iter().copied().collect());
                 Ok(())
             } else {
                 // devtmpfs answers EOPNOTSUPP for anything but the ACL.
@@ -924,9 +925,9 @@ struct Published {
     parent: Arc<Kobject>,
 }
 
-static PUBLISHED: SharedRegistryLock<Vec<Published>> = SharedRegistryLock::new(Vec::new());
+static PUBLISHED: IrqSafeSpinLock<TcbVec<Published>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Serialises publication and removal, uevent order included.
-static PUBLICATION: SharedRegistryLock<()> = SharedRegistryLock::new(());
+static PUBLICATION: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 /// `kobj`'s path below `/sys`, e.g. `devices/platform/narf-hid/...`.
 fn sys_rel(kobj: &Kobject) -> String {
@@ -992,13 +993,13 @@ fn connect(hid: &Arc<HidDevice>) -> Option<Arc<HidrawNode>> {
         let node = Arc::new(HidrawNode {
             minor: minor as u32,
             hid: hid.clone(),
-            state: SharedRegistryLock::new(NodeState {
+            state: IrqSafeSpinLock::new(NodeState {
                 exist: true,
                 open: 0,
-                lists: Vec::new(),
+                lists: narf_lib::tcb_arena::TcbVec::new(),
             }),
             sink: AtomicU64::new(0),
-            meta: SharedRegistryLock::new(NodeMeta::DEFAULT),
+            meta: IrqSafeSpinLock::new(NodeMeta::DEFAULT),
         });
         table[minor] = Some(node.clone());
         node
@@ -1150,9 +1151,15 @@ fn publish(hid: &Arc<HidDevice>) {
     // reset) would otherwise hold its minor forever.
     let dead: Vec<Published> = {
         let mut published = PUBLISHED.lock();
-        let (dead, live) = core::mem::take(&mut *published)
-            .into_iter()
-            .partition(|p| !p.hid.is_alive());
+        let mut dead = Vec::new();
+        let mut live = TcbVec::new();
+        for entry in core::mem::take(&mut *published) {
+            if entry.hid.is_alive() {
+                live.push(entry);
+            } else {
+                dead.push(entry);
+            }
+        }
         *published = live;
         dead
     };
@@ -1224,7 +1231,7 @@ pub fn populate_hidraw_class() {
 #[doc(hidden)]
 pub fn __reset_for_test() {
     let _publication = PUBLICATION.lock();
-    let entries: Vec<Published> = core::mem::take(&mut *PUBLISHED.lock());
+    let entries = core::mem::take(&mut *PUBLISHED.lock());
     for entry in &entries {
         if let Some(node) = &entry.node {
             node.disconnect();

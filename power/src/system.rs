@@ -33,9 +33,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 /// sleep on the scheduler.
 pub type ShutdownHook = fn();
 
-type HookList = alloc::vec::Vec<(&'static str, ShutdownHook)>;
+type HookList = narf_lib::tcb_arena::TcbVec<(&'static str, ShutdownHook)>;
 static SHUTDOWN_HOOKS: narf_lib::sync::IrqSafeSpinLock<HookList> =
-    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+    narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register `hook` under `name` (idempotent on `name`). Hooks run on every
 /// [`reboot`] and [`power_off`], after the persistent-log flush, in reverse
@@ -66,7 +66,10 @@ pub fn run_shutdown_hooks() {
 pub fn __swap_shutdown_hooks_for_test(
     hooks: alloc::vec::Vec<(&'static str, ShutdownHook)>,
 ) -> alloc::vec::Vec<(&'static str, ShutdownHook)> {
-    core::mem::replace(&mut *SHUTDOWN_HOOKS.lock(), hooks)
+    core::mem::replace(&mut *SHUTDOWN_HOOKS.lock(), hooks.into_iter().collect())
+        .iter()
+        .copied()
+        .collect()
 }
 
 // ── Transition prologue ────────────────────────────────────────────

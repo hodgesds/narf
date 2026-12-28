@@ -45,7 +45,7 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
 
@@ -64,8 +64,8 @@ struct RtcNodeMetadata {
     perms: u16,
 }
 
-static RTC_NODE_METADATA: SharedRegistryLock<RtcNodeMetadata> =
-    SharedRegistryLock::new(RtcNodeMetadata {
+static RTC_NODE_METADATA: IrqSafeSpinLock<RtcNodeMetadata> =
+    IrqSafeSpinLock::new(RtcNodeMetadata {
         uid: 0,
         gid: 0,
         perms: 0o644,

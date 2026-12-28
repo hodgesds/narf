@@ -18,8 +18,8 @@ use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Waker};
 
-use narf_lib::mutex::SharedMutexGuard;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::mutex::MutexGuard;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::open::{O_EXCL, O_NOCTTY, O_TRUNC};
 use super::{FuseConnection, FuseDir, FuseInode, EIO, PAGE, STATX_ATIME, STATX_MTIME};
@@ -37,7 +37,7 @@ pub(super) struct DirState {
     listed: AtomicBool,
     /// `i_version`: how often a name was made or removed here.
     changes: AtomicU64,
-    names: SharedRegistryLock<CachedNames>,
+    names: IrqSafeSpinLock<CachedNames>,
 }
 
 impl Default for DirState {
@@ -46,7 +46,7 @@ impl Default for DirState {
             advised: AtomicBool::new(false),
             listed: AtomicBool::new(false),
             changes: AtomicU64::new(0),
-            names: SharedRegistryLock::new(CachedNames::default()),
+            names: IrqSafeSpinLock::new(CachedNames::default()),
         }
     }
 }
@@ -96,7 +96,7 @@ pub(super) struct FuseDirHandle {
     /// `FOPEN_*`.
     open_flags: u32,
     flags: u32,
-    read: SharedRegistryLock<CacheRead>,
+    read: IrqSafeSpinLock<CacheRead>,
 }
 
 impl FuseDirHandle {
@@ -320,7 +320,7 @@ impl FuseDir {
             fh: None,
             open_flags: FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR,
             flags: sent,
-            read: SharedRegistryLock::new(CacheRead::default()),
+            read: IrqSafeSpinLock::new(CacheRead::default()),
         };
         if self.conn.no_opendir.load(Ordering::Acquire) {
             return Ok(handle);
@@ -361,7 +361,7 @@ impl FuseDir {
 impl FuseInode {
     /// `fuse_lock_inode`: a server without `FUSE_PARALLEL_DIROPS` gets one
     /// FUSE_LOOKUP or FUSE_READDIR of a directory at a time.
-    pub(super) async fn lock_names(&self) -> Result<Option<SharedMutexGuard<'_, ()>>, FsError> {
+    pub(super) async fn lock_names(&self) -> Result<Option<MutexGuard<'_, ()>>, FsError> {
         if self.conn.has(FuseInitFlag::ParallelDirops) {
             return Ok(None);
         }

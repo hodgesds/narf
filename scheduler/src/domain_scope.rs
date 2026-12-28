@@ -624,7 +624,7 @@ impl StackfulNestedScope {
 #[derive(Debug)]
 pub struct DomainTask<F> {
     domain: DomainId,
-    inner: Pin<alloc::boxed::Box<F>>,
+    inner: Pin<narf_lib::tcb_arena::TcbBox<F>>,
 }
 
 impl<F> DomainTask<F> {
@@ -633,7 +633,8 @@ impl<F> DomainTask<F> {
     pub fn new(f: F, domain: DomainId) -> Self {
         Self {
             domain,
-            inner: alloc::boxed::Box::pin(f),
+            // SAFETY: the arena box never moves its payload.
+            inner: unsafe { Pin::new_unchecked(narf_lib::tcb_arena::TcbBox::new(f)) },
         }
     }
 
@@ -648,7 +649,11 @@ impl<F: Future<Output = ()>> Future for DomainTask<F> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let _scope = BuiltinDomainScope::enter(self.domain);
-        self.inner.as_mut().poll(cx)
+        // SAFETY: `inner` is never moved out of the pinned
+        // `DomainTask`; projecting the pin to it is the
+        // standard structural pinning of the future field.
+        let inner = unsafe { self.as_mut().get_unchecked_mut() }.inner.as_mut();
+        inner.poll(cx)
     }
 }
 

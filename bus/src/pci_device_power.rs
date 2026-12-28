@@ -5,14 +5,13 @@
 //! Endpoint-owned D3hot transitions. BARs and PCIe controls are restored with
 //! mastering disabled; the driver alone decides when rebuilt DMA may run.
 use super::*;
-use alloc::vec::Vec;
 use core::sync::atomic::AtomicBool;
 use narf_lib::sync::IrqSafeSpinLock;
 
 #[derive(Clone, Debug)]
 struct Snapshot {
     header: SavedPciConfig,
-    controls: Vec<(u64, u16)>,
+    controls: narf_lib::tcb_arena::TcbVec<(u64, u16)>,
 }
 
 #[derive(Debug)]
@@ -51,7 +50,7 @@ impl DevicePower {
             header.command =
                 (header.command | cmd::MEM_SPACE | cmd::INTX_DISABLE) & !cmd::BUS_MASTER;
             let controls = self.access(|cfg| {
-                let mut controls = Vec::new();
+                let mut controls = narf_lib::tcb_arena::TcbVec::new();
                 // SAFETY: live endpoint authority; bounded standard cap walk.
                 if let Ok(Some(off)) = unsafe { crate::pci_cap::find_cap(&self.device, 0x10) } {
                     if off > 0xc4 {

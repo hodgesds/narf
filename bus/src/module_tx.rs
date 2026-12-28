@@ -6,7 +6,7 @@
 //! The admission lock spans the short module enqueue callback and host record
 //! publication, so a completion on another CPU cannot overtake its charge.
 use super::*;
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::sync::Arc;
 use narf_net::txq::{TxBackpressure, TxCharge, TxQueue, TxQueueGeometry, TxRefusal};
 
 struct Pending {
@@ -16,7 +16,7 @@ struct Pending {
 struct State {
     running: bool,
     dead: bool,
-    pending: VecDeque<Pending>,
+    pending: narf_lib::tcb_arena::TcbDeque<Pending>,
 }
 pub(super) struct ModuleTxQueue {
     owner: u64,
@@ -226,10 +226,7 @@ pub fn module_netif_enable_tx_queue(owner: u64, token: u64, ifindex: u32, ring_l
             return -16;
         }
         let capacity = ring_len as usize - 1;
-        let mut pending = VecDeque::new();
-        if pending.try_reserve_exact(capacity).is_err() {
-            return -12;
-        }
+        let pending = narf_lib::tcb_arena::TcbDeque::new();
         let queue = Arc::new(ModuleTxQueue {
             owner,
             token,

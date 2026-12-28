@@ -18,7 +18,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::conntrack::{self, Conntrack, CtRef, CtState};
 use super::{
@@ -64,7 +64,7 @@ impl MasqRule {
 /// The masquerade rules of a network namespace.
 #[derive(Debug)]
 pub struct Nat {
-    rules: SharedRegistryLock<Vec<MasqRule>>,
+    rules: IrqSafeSpinLock<Vec<MasqRule>>,
     /// Whether `rules` holds any, or did.
     has_rules: AtomicBool,
     /// How often there began to be rules.
@@ -80,7 +80,7 @@ impl Default for Nat {
 impl Nat {
     pub const fn new() -> Self {
         Self {
-            rules: SharedRegistryLock::new(Vec::new()),
+            rules: IrqSafeSpinLock::new(Vec::new()),
             has_rules: AtomicBool::new(false),
             starts: AtomicU32::new(0),
         }

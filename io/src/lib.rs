@@ -47,7 +47,6 @@ mod tests;
 use core::fmt;
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 pub use coherent_pool::{
     alloc_coherent_for, alloc_coherent_for_unzeroed, dma_alloc_coherent,
     dma_alloc_coherent_unzeroed, dma_bit_mask, CoherentPool, DmaCoherence, DmaDevice,
@@ -56,6 +55,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_capabilities::{Cap, CapError, CapKind, CapOp, CapType};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbBox, TcbVec};
 use narf_memory::{
     alloc_pages_below_on, alloc_pages_on, current_cpu_node, free_pages, FrameAllocError, PhysAddr,
     PhysFrame, PAGE_SIZE,
@@ -107,7 +107,57 @@ impl<R: narf_capabilities::Rights> CapOp<DmaBuffer, R> for GetBuffer {
 // the cap that authorised it (the device's queue still holds the
 // completion in flight).
 
-static REGISTRY: IrqSafeSpinLock<Vec<Option<Registered>>> = IrqSafeSpinLock::new(Vec::new());
+static REGISTRY: IrqSafeSpinLock<TcbVec<Option<Registered>>> = IrqSafeSpinLock::new(TcbVec::new());
+
+/// Grow the registry to at least `len` slots with the storage
+/// allocated outside the registry lock (the tip pre-reserved
+/// shape, on arena storage): the locked section only moves
+/// elements into the spare and fills the new slots. Bounded
+/// retries; on arena exhaustion the fill takes the ordinary
+/// allocating path rather than spinning.
+fn registry_ensure_len(len: usize) {
+    for _ in 0..4 {
+        let (current, capacity) = {
+            let r = REGISTRY.lock();
+            (r.len(), r.capacity())
+        };
+        if current >= len {
+            return;
+        }
+        if capacity >= len {
+            REGISTRY.lock().resize(len, None);
+            return;
+        }
+        let mut spare = TcbVec::new();
+        if spare
+            .try_reserve_exact(len.max(capacity.saturating_mul(2)).max(4))
+            .is_err()
+        {
+            REGISTRY.lock().resize(len, None);
+            return;
+        }
+        let old = {
+            let mut r = REGISTRY.lock();
+            if r.len() >= len {
+                return;
+            }
+            if r.capacity() >= len {
+                r.resize(len, None);
+                return;
+            }
+            if spare.capacity() < r.len().max(len) {
+                continue;
+            }
+            spare.append(&mut r);
+            let old = core::mem::replace(&mut *r, spare);
+            r.resize(len, None);
+            old
+        };
+        drop(old);
+        return;
+    }
+    REGISTRY.lock().resize(len, None);
+}
 
 /// What a registry slot holds: the object its cap kind names.
 #[derive(Clone)]
@@ -133,7 +183,7 @@ pub fn register_with_cap(mut buf: DmaBuffer) -> Cap<DmaBuffer, narf_capabilities
     // Arc allocation and registry storage growth happen with no
     // registry lock held; the locked section only installs.
     let registered = Registered::Buffer(Arc::new(buf));
-    narf_lib::sync::vec_ensure_len_pre_reserved(&REGISTRY, index as usize + 1, &None);
+    registry_ensure_len(index as usize + 1);
     let displaced = {
         let mut r = REGISTRY.lock();
         r[index as usize].replace(registered)
@@ -152,7 +202,7 @@ pub fn register_pages_with_cap(list: sg::PageList) -> Cap<sg::PageList, narf_cap
         Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let index = cap.slot().index;
     let registered = Registered::Pages(Arc::new(list));
-    narf_lib::sync::vec_ensure_len_pre_reserved(&REGISTRY, index as usize + 1, &None);
+    registry_ensure_len(index as usize + 1);
     let displaced = {
         let mut r = REGISTRY.lock();
         r[index as usize].replace(registered)
@@ -350,7 +400,7 @@ pub struct DmaBuffer {
     /// (Linux `iommu_dma_alloc` → `__iommu_dma_map`). The device sees
     /// `iova`, never `phys`.
     /// Boxed so `DmaBuffer` does not grow for the common unmapped case.
-    iommu: Option<alloc::boxed::Box<(Arc<iommu::IommuDomain>, u64)>>,
+    iommu: Option<TcbBox<(Arc<iommu::IommuDomain>, u64)>>,
     /// Requester this buffer was issued to under the backend
     /// bring-up claim (virtio-iommu's own queues, not behind
     /// itself): its physical address stays its DMA address in
@@ -666,7 +716,7 @@ impl DmaBuffer {
             self.freed = true;
         }
         let iova = mapped?;
-        self.iommu = Some(alloc::boxed::Box::new((domain.clone(), iova)));
+        self.iommu = Some(TcbBox::new((domain.clone(), iova)));
         Ok(())
     }
 
@@ -680,7 +730,7 @@ impl DmaBuffer {
         }
         self.freed = true;
         if let Some(mapping) = self.iommu.take() {
-            let (domain, iova) = *mapping;
+            let (domain, iova) = mapping.into_inner();
             if domain.unmap(iova, self.len as u64).is_err() {
                 self.pool = None;
                 return;

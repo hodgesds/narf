@@ -20,7 +20,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::{AmlError, AmlNode, NameValue, NodeKind, Value as PublicValue};
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc, TcbString};
 #[path = "eval_object.rs"]
 mod objects;
 pub(crate) use objects::Object;
@@ -113,9 +113,9 @@ enum Signal {
 }
 
 struct EvalState {
-    budget: Arc<crate::budget::ExecutionBudget, narf_memory::SharedAlloc>,
+    budget: TcbArc<crate::budget::ExecutionBudget>,
     locals: [Slot; 8],
-    args: Vec<Slot>,
+    args: narf_lib::tcb_arena::TcbVec<Slot>,
     /// Current method's scope path. Audit #15: ACPI 6.5 §5.3
     /// resolves a relative NameString by trying the current
     /// scope, then each parent up to root. Pre-fix the eval
@@ -123,7 +123,7 @@ struct EvalState {
     /// which returned the wrong node when two devices defined a
     /// same-named child (`PRTP` etc.). With `scope` populated we
     /// walk parent paths properly.
-    scope: alloc::string::String,
+    scope: TcbString,
     /// Live method-call depth of this frame: 1 for a top-level
     /// `evaluate_method` call, +1 per nested method invocation
     /// (SEC-F1, #1289). Set by `evaluate_method_completion_with_depth`
@@ -151,7 +151,7 @@ struct EvalState {
 /// them too.
 struct Temporaries {
     frame: u64,
-    paths: Vec<String>,
+    paths: narf_lib::tcb_arena::TcbVec<TcbString>,
 }
 
 impl Temporaries {
@@ -159,7 +159,7 @@ impl Temporaries {
         static NEXT_FRAME: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
         Self {
             frame: NEXT_FRAME.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
-            paths: Vec::new(),
+            paths: narf_lib::tcb_arena::TcbVec::new(),
         }
     }
 }
@@ -184,7 +184,7 @@ impl EvalState {
             budget: crate::sync::execution_budget(),
             locals: core::array::from_fn(|_| Object::slot(Value::Integer(0))),
             args: args.iter().cloned().map(Object::slot).collect(),
-            scope: alloc::string::String::from(scope),
+            scope: TcbString::copy_from_str(scope),
             call_depth: 0,
             nest_depth: 0,
             temporaries: Temporaries::new(),
@@ -210,10 +210,10 @@ impl EvalState {
             Value::Reference(Reference::Named(path)) => {
                 // ACPICA dsmthdat.c: an Arg containing RefOf(Name) forwards
                 // Store without implicit conversion; a Local is overwritten.
-                if crate::find_node(&path).is_some_and(|node| node.kind == NodeKind::Name) {
-                    return replace_named_object(&path, value.copy_for_local()?);
+                if crate::find_node(path.as_str()).is_some_and(|node| node.kind == NodeKind::Name) {
+                    return replace_named_object(path.as_str(), value.copy_for_local()?);
                 }
-                return store_named_object(&path, value);
+                return store_named_object(path.as_str(), value);
             }
             Value::Reference(reference @ Reference::Slot(_)) => return reference.write(value),
             _ => {}
@@ -1390,10 +1390,9 @@ fn read_field_source(
             let PublicValue::Buffer(bytes) = convert::to_buffer(&value.snapshot()?) else {
                 return Err(AmlError::TypeMismatch);
             };
-            Arc::new_in(
-                narf_lib::sync::SharedRegistryLock::new(bytes),
-                narf_memory::SharedAlloc,
-            )
+            TcbArc::new(narf_lib::sync::IrqSafeSpinLock::new(
+                bytes.into_iter().collect(),
+            ))
         }
         _ => return Err(AmlError::TypeMismatch),
     };
@@ -1433,7 +1432,7 @@ fn create_buffer_field(
             let frame = state.temporaries.frame;
             crate::register_bound_buffer_field(name, bytes, frame, bit_offset, bit_length)?;
             if !state.temporaries.paths.iter().any(|path| path == name) {
-                state.temporaries.paths.push(name.into());
+                state.temporaries.paths.push(TcbString::copy_from_str(name));
             }
         }
     }
@@ -1509,8 +1508,8 @@ fn write_bound_field(
     // Copy the source before locking the destination: it may be the same
     // buffer (`Store(Arg3, CDW1)` with CDW1 over Arg3).
     let data = match value.resolve()? {
-        Value::Integer(value) => crate::shared::shared_bytes(&value.to_le_bytes()),
-        Value::Buffer(source) | Value::String(source) => source.lock().clone(),
+        Value::Integer(value) => value.to_le_bytes().to_vec(),
+        Value::Buffer(source) | Value::String(source) => source.lock().as_slice().to_vec(),
         _ => return Err(AmlError::TypeMismatch),
     };
     let mut bytes = bytes.lock();
@@ -1637,9 +1636,9 @@ fn eval_term_arg_inner(
                 // the bidirectional transfer buffer, so
                 // `Store(Store(BUFF, FLD), BUFF)` reads the status back.
                 Target::Reference(Reference::Named(path))
-                    if crate::oregion::is_serial_field(path) =>
+                    if crate::oregion::is_serial_field(path.as_str()) =>
                 {
-                    Value::buffer(write_serial_field(path, src)?)
+                    Value::buffer(write_serial_field(path.as_str(), src)?)
                 }
                 _ => {
                     let r = src.clone();
@@ -1816,8 +1815,8 @@ fn eval_term_arg_inner(
         DEREF_OF_OP => match eval_term_arg_raw(buf, cur, state)? {
             Value::Reference(reference) => reference.read()?.resolve()?,
             Value::String(bytes) => {
-                let text =
-                    String::from_utf8(bytes.lock().to_vec()).map_err(|_| AmlError::TypeMismatch)?;
+                let text = String::from_utf8(bytes.lock().as_slice().to_vec())
+                    .map_err(|_| AmlError::TypeMismatch)?;
                 let node = resolve_name(&text, &state.scope).ok_or(AmlError::NameNotFound)?;
                 named_object(&node.path)?
             }
@@ -1894,7 +1893,7 @@ fn eval_term_arg_inner(
             let start = eval_term_arg(buf, cur, state)?.as_integer() as usize;
             let items = match pkg {
                 Value::Package(items) => items.lock().clone(),
-                _ => crate::shared::shared_vec(),
+                _ => narf_lib::tcb_arena::TcbVec::new(),
             };
             let mut found = u64::MAX;
             for (i, elem) in items.iter().enumerate().skip(start) {
@@ -2302,7 +2301,7 @@ fn parse_reference(
     match op {
         0x60..=0x67 => {
             *cur += 1;
-            Ok(Reference::Slot(Arc::downgrade(
+            Ok(Reference::Slot(TcbArc::downgrade(
                 &state.locals[usize::from(op - 0x60)],
             )))
         }
@@ -2312,9 +2311,11 @@ fn parse_reference(
                 .args
                 .get(usize::from(op - 0x68))
                 .ok_or(AmlError::OperandValue)?;
-            Ok(Reference::Slot(Arc::downgrade(slot)))
+            Ok(Reference::Slot(TcbArc::downgrade(slot)))
         }
-        op if is_name_lead(op) => Ok(Reference::Named(parse_named_path(buf, cur, state)?)),
+        op if is_name_lead(op) => Ok(Reference::Named(TcbString::copy_from_str(
+            &parse_named_path(buf, cur, state)?,
+        ))),
         _ => Err(AmlError::UnsupportedOpcode),
     }
 }
@@ -2339,7 +2340,9 @@ fn parse_target(buf: &[u8], cur: &mut usize, state: &mut EvalState) -> Result<Ta
         0x5b if next_u8(buf, cur)? == 0x31 => Target::Null, // Debug object.
         op if is_name_lead(op) => {
             *cur -= 1;
-            Target::Reference(Reference::Named(parse_named_path(buf, cur, state)?))
+            Target::Reference(Reference::Named(TcbString::copy_from_str(
+                &parse_named_path(buf, cur, state)?,
+            )))
         }
         _ => return Err(AmlError::UnsupportedOpcode),
     })
@@ -2397,13 +2400,13 @@ fn named_object(path: &str) -> Result<Value, AmlError> {
     for _ in 0..crate::MAX_EVAL_NESTING {
         let node = {
             let ns = crate::NAMESPACE.lock();
-            if let Some(value) = ns.live_values.get(path) {
+            if let Some(value) = ns.live_get(path) {
                 return Ok(value.clone());
             }
             ns.nodes
                 .iter()
-                .find(|node| node.path == path)
-                .cloned()
+                .find(|node| node.path.as_str() == path)
+                .map(|node| node.snapshot())
                 .ok_or(AmlError::NameNotFound)?
         };
         let value = match node.kind {
@@ -2416,11 +2419,10 @@ fn named_object(path: &str) -> Result<Value, AmlError> {
             _ => name_value_to_value(node.value.clone().ok_or(AmlError::TypeMismatch)?)?,
         };
         let mut ns = crate::NAMESPACE.lock();
-        if !ns
-            .nodes
-            .iter()
-            .any(|current| current.path == path && current.value == node.value)
-        {
+        if !ns.nodes.iter().any(|current| {
+            current.path.as_str() == path
+                && current.value.as_ref().map(|v| v.snapshot()) == node.value
+        }) {
             continue;
         }
         return Ok(ns.live_values.get_or_insert(path.into(), value));
@@ -2500,7 +2502,7 @@ fn store_named_data(path: &str, source: Value) -> Result<(), AmlError> {
             // ACPICA exstorob.c: nonempty Buffer retains its length. A short
             // source zero-fills the remainder; an oversized source truncates.
             if destination.is_empty() {
-                *destination = source;
+                *destination = source.into_iter().collect();
             } else {
                 destination.fill(0);
                 let count = destination.len().min(source.len());
@@ -2527,7 +2529,7 @@ fn store_named_data(path: &str, source: Value) -> Result<(), AmlError> {
                 }
                 PublicValue::Package(_) => return Err(AmlError::TypeMismatch),
             };
-            *bytes.lock() = source;
+            *bytes.lock() = source.into_iter().collect();
             Ok(())
         }
         Value::Integer(_) => {
@@ -2562,16 +2564,18 @@ fn store_named_data(path: &str, source: Value) -> Result<(), AmlError> {
 fn replace_named_object(path: &str, value: Value) -> Result<(), AmlError> {
     let snapshot = value.name_snapshot()?;
     let mut ns = crate::NAMESPACE.lock();
-    let node = ns
-        .nodes
-        .iter_mut()
-        .find(|node| node.path == path)
-        .ok_or(AmlError::NameNotFound)?;
-    if node.kind != NodeKind::Name {
-        return Err(AmlError::TypeMismatch);
+    {
+        let node = ns
+            .nodes
+            .iter_mut()
+            .find(|node| node.path.as_str() == path)
+            .ok_or(AmlError::NameNotFound)?;
+        if node.kind != NodeKind::Name {
+            return Err(AmlError::TypeMismatch);
+        }
+        node.value = Some(crate::StoredNameValue::from_snapshot(&snapshot));
     }
-    node.value = Some(snapshot);
-    ns.live_values.insert(path.into(), value);
+    ns.live_insert(path, value);
     Ok(())
 }
 
@@ -2591,7 +2595,7 @@ fn cond_ref_of(buf: &[u8], cur: &mut usize, state: &mut EvalState) -> Result<Val
 pub(crate) fn named_buffer(path: &str) -> Result<crate::shared::SharedVec<u8>, AmlError> {
     let _sync_scope = crate::sync::evaluation_scope()?;
     match named_object(path)?.resolve()? {
-        Value::Buffer(bytes) => Ok(bytes.lock().clone()),
+        Value::Buffer(bytes) => Ok(crate::shared::shared_bytes(&bytes.lock())),
         _ => Err(AmlError::TypeMismatch),
     }
 }

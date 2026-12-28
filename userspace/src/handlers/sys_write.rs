@@ -242,9 +242,7 @@ fn vfs_write(ctx: &mut dyn TrapContext) {
                 return;
             }
         } else if sends_in_units {
-            handler_sys_socket_send::unix_blocking_send(
-                ctx, 0, &sock, user_ptr, count, None, true,
-            );
+            handler_sys_socket_send::unix_blocking_send(ctx, 0, &sock, user_ptr, count, None, true);
             return;
         }
     }

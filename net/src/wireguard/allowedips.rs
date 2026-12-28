@@ -23,10 +23,10 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::vec::Vec;
 use core::ops::Bound;
+use narf_lib::tcb_arena::TcbBox;
 
 /// A peer's identity in the table: the device's per-peer id.
 pub type PeerId = u64;
@@ -41,7 +41,7 @@ struct Node<const N: usize> {
     peer: Option<PeerId>,
     /// When the prefix was last assigned (per-peer listing order).
     stamp: u64,
-    child: [Option<Box<Node<N>>>; 2],
+    child: [Option<TcbBox<Node<N>>>; 2],
 }
 
 /// Bit `i` (0 = most significant bit of byte 0).
@@ -74,7 +74,7 @@ fn common_bits<const N: usize>(a: &[u8; N], b: &[u8; N]) -> u8 {
 
 #[derive(Debug, Default)]
 struct Trie<const N: usize> {
-    root: Option<Box<Node<N>>>,
+    root: Option<TcbBox<Node<N>>>,
 }
 
 impl<const N: usize> Trie<N> {
@@ -156,8 +156,8 @@ impl<const N: usize> Trie<N> {
     }
 }
 
-fn leaf<const N: usize>(bits: [u8; N], cidr: u8, peer: PeerId, stamp: u64) -> Box<Node<N>> {
-    Box::new(Node {
+fn leaf<const N: usize>(bits: [u8; N], cidr: u8, peer: PeerId, stamp: u64) -> TcbBox<Node<N>> {
+    TcbBox::new(Node {
         bits,
         cidr,
         peer: Some(peer),
@@ -167,7 +167,7 @@ fn leaf<const N: usize>(bits: [u8; N], cidr: u8, peer: PeerId, stamp: u64) -> Bo
 }
 
 fn insert_at<const N: usize>(
-    slot: &mut Option<Box<Node<N>>>,
+    slot: &mut Option<TcbBox<Node<N>>>,
     bits: [u8; N],
     cidr: u8,
     peer: PeerId,
@@ -201,7 +201,7 @@ fn insert_at<const N: usize>(
         return;
     }
     // They diverge at bit `common`: a branching node there.
-    let mut branch = Box::new(Node {
+    let mut branch = TcbBox::new(Node {
         bits: masked(&bits, common),
         cidr: common,
         peer: None,
@@ -216,7 +216,7 @@ fn insert_at<const N: usize>(
 
 /// Drop `slot`'s node if it no longer owns a prefix and branches to fewer
 /// than two children.
-fn compact<const N: usize>(slot: &mut Option<Box<Node<N>>>) {
+fn compact<const N: usize>(slot: &mut Option<TcbBox<Node<N>>>) {
     let Some(node) = slot.as_mut() else {
         return;
     };
@@ -232,7 +232,7 @@ fn compact<const N: usize>(slot: &mut Option<Box<Node<N>>>) {
     }
 }
 
-fn remove_at<const N: usize>(slot: &mut Option<Box<Node<N>>>, bits: &[u8; N], cidr: u8) {
+fn remove_at<const N: usize>(slot: &mut Option<TcbBox<Node<N>>>, bits: &[u8; N], cidr: u8) {
     let Some(node) = slot.as_mut() else {
         return;
     };
@@ -245,7 +245,7 @@ fn remove_at<const N: usize>(slot: &mut Option<Box<Node<N>>>, bits: &[u8; N], ci
     compact(slot);
 }
 
-fn remove_peer_at<const N: usize>(slot: &mut Option<Box<Node<N>>>, peer: PeerId) -> bool {
+fn remove_peer_at<const N: usize>(slot: &mut Option<TcbBox<Node<N>>>, peer: PeerId) -> bool {
     let Some(node) = slot.as_mut() else {
         return false;
     };
@@ -277,7 +277,7 @@ pub struct AllowedIps {
     v4: Trie<4>,
     v6: Trie<16>,
     /// The prefixes of both by their peer and [`Node::stamp`].
-    by_peer: BTreeMap<(PeerId, u64), AllowedIp>,
+    by_peer: TcbMap<(PeerId, u64), AllowedIp>,
     seq: u64,
     stamp: u64,
 }
@@ -368,7 +368,7 @@ impl AllowedIps {
         let a = self.v4.remove_by_peer(peer);
         let b = self.v6.remove_by_peer(peer);
         if a || b {
-            let first = |by_peer: &BTreeMap<(PeerId, u64), AllowedIp>| {
+            let first = |by_peer: &TcbMap<(PeerId, u64), AllowedIp>| {
                 let mut of_peer = by_peer.range((peer, 0)..=(peer, u64::MAX));
                 of_peer.next().map(|(key, _)| *key)
             };

@@ -10,7 +10,7 @@
 extern crate alloc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 // Tiny CPIO newc archive with a single file "hello" containing "world".
 // Hand-built so the test has zero dependency on a host cpio tool;
@@ -4913,7 +4913,7 @@ fn smoke_fs_fuse_attributes_and_the_page_cache() -> TestResult {
     /// Invalidates the node when its server is woken for a request.
     struct Server {
         conn: Arc<FuseConnection>,
-        said: SharedRegistryLock<Option<Result<usize, FsError>>>,
+        said: IrqSafeSpinLock<Option<Result<usize, FsError>>>,
     }
     impl Wake for Server {
         fn wake(self: Arc<Self>) {
@@ -5029,7 +5029,7 @@ fn smoke_fs_fuse_attributes_and_the_page_cache() -> TestResult {
         while conn.dequeue_request().is_some() {}
         let server = Arc::new(Server {
             conn: Arc::clone(&conn),
-            said: SharedRegistryLock::new(None),
+            said: IrqSafeSpinLock::new(None),
         });
         let waker = Waker::from(Arc::clone(&server));
         let armed = dev.arm_readiness(1, crate::POLL_IN, &waker);
@@ -11707,7 +11707,7 @@ fn smoke_ioctl_reserve_fd_create_vm_shape() -> TestResult {
     use alloc::boxed::Box;
     use alloc::sync::Arc;
     use alloc::vec::Vec;
-    use narf_lib::sync::SharedRegistryLock;
+    use narf_lib::sync::IrqSafeSpinLock;
 
     struct VmFile;
     impl FileOps for VmFile {
@@ -11739,10 +11739,10 @@ fn smoke_ioctl_reserve_fd_create_vm_shape() -> TestResult {
         created: usize,
     }
     struct Model {
-        table: Arc<SharedRegistryLock<Table>>,
+        table: Arc<IrqSafeSpinLock<Table>>,
     }
     struct ModelReservation {
-        table: Arc<SharedRegistryLock<Table>>,
+        table: Arc<IrqSafeSpinLock<Table>>,
         fd: usize,
         cloexec: bool,
         active: bool,
@@ -11816,7 +11816,7 @@ fn smoke_ioctl_reserve_fd_create_vm_shape() -> TestResult {
     }
 
     // stdio occupies 0..=2; the limit leaves exactly one descriptor.
-    let table = Arc::new(SharedRegistryLock::new(Table {
+    let table = Arc::new(IrqSafeSpinLock::new(Table {
         slots: alloc::vec![Some((false, 0)), Some((false, 0)), Some((false, 0))],
         reserved: Vec::new(),
         limit: 4,

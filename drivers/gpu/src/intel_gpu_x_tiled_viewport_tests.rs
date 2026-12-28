@@ -61,7 +61,7 @@ fn wc_frame(mode: &ModeState, owner: u64) -> Option<u32> {
 pub(super) fn weak(
     mode: &ModeState,
     fb: u32,
-) -> alloc::sync::Weak<crate::intel_gpu_gem::GemObject> {
+) -> narf_lib::tcb_arena::TcbWeak<crate::intel_gpu_gem::GemObject> {
     Arc::downgrade(
         &mode
             .lock()

@@ -29,7 +29,6 @@
 
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -43,9 +42,9 @@ use narf_hid::quirks::{self, Details, Id};
 use narf_input::hid_device::{
     self, HidDevice, HidInfo, HidIoError, HidTransport, ReportType, HID_MAX_DESCRIPTOR_SIZE,
 };
-use narf_lib::mutex::SharedMutex;
+use narf_lib::mutex::Mutex;
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_time::timer::{jiffies, msecs_to_jiffies, TimeoutHandle};
 
 use crate::{
@@ -170,16 +169,16 @@ struct ChannelInner {
     requests: u32,
     request: Option<Request>,
     /// Events, without the zeros that end them.
-    queue: VecDeque<Vec<u8>>,
+    queue: narf_lib::tcb_arena::TcbDeque<narf_lib::tcb_arena::TcbVec<u8>>,
 }
 
 /// The file's read side, which the device holds on to as well.
 struct Channel {
-    inner: SharedRegistryLock<ChannelInner>,
+    inner: IrqSafeSpinLock<ChannelInner>,
     /// `uhid_char_poll`: always writable, readable while events are queued.
     readiness: Readiness,
     /// `uhid->report_lock`: one report request at a time.
-    report: SharedMutex<()>,
+    report: Mutex<()>,
 }
 
 /// An event of `type_` with room for `len` bytes of union.
@@ -193,15 +192,15 @@ fn event(type_: u32, len: usize) -> Vec<u8> {
 impl Channel {
     fn new() -> Self {
         Self {
-            inner: SharedRegistryLock::new(ChannelInner {
+            inner: IrqSafeSpinLock::new(ChannelInner {
                 device: 0,
                 running: false,
                 requests: 0,
                 request: None,
-                queue: VecDeque::with_capacity(QUEUE_LEN),
+                queue: narf_lib::tcb_arena::TcbDeque::new(),
             }),
             readiness: Readiness::new(POLL_OUT | POLL_WRNORM),
-            report: SharedMutex::new(()),
+            report: Mutex::new(()),
         }
     }
 
@@ -210,7 +209,7 @@ impl Channel {
         if inner.queue.len() >= QUEUE_LEN {
             return;
         }
-        inner.queue.push_back(event);
+        inner.queue.push_back(event.into_iter().collect());
         self.readiness
             .set_event(POLL_IN | POLL_RDNORM, 0, POLL_IN | POLL_RDNORM);
     }
@@ -442,7 +441,7 @@ struct Device {
     hid: Option<Arc<HidDevice>>,
     /// Whether its input reports start with an id, and the ids it has.
     numbered: bool,
-    input_reports: Vec<u8>,
+    input_reports: narf_lib::tcb_arena::TcbVec<u8>,
 }
 
 impl Device {
@@ -464,8 +463,8 @@ impl Device {
 /// `/dev/uhid`. Each open is one device to be.
 pub struct UhidFile {
     /// `uhid->devlock`: one write at a time.
-    writes: SharedMutex<()>,
-    device: SharedRegistryLock<Option<Arc<Device>>>,
+    writes: Mutex<()>,
+    device: IrqSafeSpinLock<Option<Arc<Device>>>,
     channel: Arc<Channel>,
 }
 
@@ -513,8 +512,8 @@ impl UhidFile {
     /// `uhid_char_open`.
     pub fn new() -> Self {
         Self {
-            writes: SharedMutex::new(()),
-            device: SharedRegistryLock::new(None),
+            writes: Mutex::new(()),
+            device: IrqSafeSpinLock::new(None),
             channel: Arc::new(Channel::new()),
         }
     }
@@ -571,7 +570,7 @@ impl UhidFile {
             None => Device {
                 hid: None,
                 numbered: false,
-                input_reports: Vec::new(),
+                input_reports: narf_lib::tcb_arena::TcbVec::new(),
             },
         };
         *self.device.lock() = Some(Arc::new(device));

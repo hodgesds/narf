@@ -159,7 +159,8 @@ impl VmspliceReadEnd<'_> {
             Self::Named(fifo) => crate::pipe::read_to_iter(fifo, max, false, |offset, src, len| {
                 // SAFETY: retained pipe source and imported vmsplice destination.
                 unsafe { copy_raw_to_user(dst + offset as u64, src, len) }
-            }).map_err(|errno| match errno as i64 {
+            })
+            .map_err(|errno| match errno as i64 {
                 EAGAIN => VmspliceReadError::WouldBlock,
                 EBADF => VmspliceReadError::BadFd,
                 _ => VmspliceReadError::User(errno),
@@ -264,8 +265,7 @@ fn vmsplice_to_pipe(
                     break;
                 }
             };
-            poll_blocking(ops.write(0, &kbuf))
-                .unwrap_or(Err(narf_filesystem::FsError::ReadOnly))
+            poll_blocking(ops.write(0, &kbuf)).unwrap_or(Err(narf_filesystem::FsError::ReadOnly))
         };
         match w {
             Ok(0) if total == 0 && ops.write_should_block() => {

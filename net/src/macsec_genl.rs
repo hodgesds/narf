@@ -21,6 +21,7 @@ use crate::iface::walk::{devices_from, Place};
 use crate::netlink_generic::{
     GenlFamily, GenlOperation, GenlReply, RequestContext, GENL_ADMIN_PERM,
 };
+use narf_lib::tcb_arena::TcbArc;
 
 /// The family id NARF registers `macsec` under.
 pub const MACSEC_GENL_ID: u16 = 0x1E;
@@ -412,12 +413,16 @@ fn parse_rxsc_config<'a>(
 fn get_dev_from_nl(
     attrs: &Tb<'_>,
     ctx: &RequestContext<'_>,
-) -> core::result::Result<Arc<MacsecDev>, i32> {
+) -> core::result::Result<TcbArc<MacsecDev>, i32> {
     let ifindex = get_u32(attrs[usize::from(MACSEC_ATTR_IFINDEX)].ok_or(EINVAL)?);
     // `__dev_get_by_index(genl_info_net(info), ifindex)`.
     let netdev = crate::iface::by_index_in(ctx.net_ns_id, ifindex).ok_or(ENODEV)?;
     let dev = dev::by_uid(netdev.uid).ok_or(ENODEV)?;
-    if !ctx.capable && ctx.admin.is_none_or(|a| a.iface_name() != dev.name) {
+    if !ctx.capable
+        && ctx
+            .admin
+            .is_none_or(|a| a.iface_name() != dev.name.as_str())
+    {
         return Err(EPERM);
     }
     Ok(dev)
@@ -648,7 +653,7 @@ fn pn_bytes(secy: &SecY, pn: u64) -> Vec<u8> {
 }
 
 /// `dump_secy`: one `MACSEC_CMD_GET_TXSC` message.
-fn dump_secy(dev: &Arc<MacsecDev>) -> core::result::Result<GenlReply, i32> {
+fn dump_secy(dev: &TcbArc<MacsecDev>) -> core::result::Result<GenlReply, i32> {
     let secy = dev.secy.lock().clone();
     let offload = dev.offload();
     let mut msg = Attrs::default();

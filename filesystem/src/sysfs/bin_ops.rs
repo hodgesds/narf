@@ -13,9 +13,9 @@
 //! layout every other projection shares.
 
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::Kobject;
 use crate::FsError;
@@ -60,7 +60,7 @@ impl core::fmt::Debug for BinOps {
 
 type Entry = (Weak<Kobject>, &'static str, BinOps);
 
-static OPS: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
+static OPS: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Attach `ops` to attribute `name` of `kobj` (replacing earlier ones).
 pub fn set(kobj: &Arc<Kobject>, name: &'static str, ops: BinOps) {

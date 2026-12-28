@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::*;
 use crate::devfs_rtc::DevRtc;
@@ -33,7 +33,7 @@ fn fake_now() -> i64 {
 /// CMOS RTC without the FADT day alarm.
 struct FakeRtc {
     max_ahead: i64,
-    programmed: SharedRegistryLock<Vec<(i64, bool)>>,
+    programmed: IrqSafeSpinLock<Vec<(i64, bool)>>,
     irq: AtomicBool,
     /// The hardware clock, in its own calendar seconds.
     clock: AtomicI64,
@@ -93,7 +93,7 @@ impl Fixture {
         __set_clock_for_test(Some(fake_now));
         let fake = Arc::new(FakeRtc {
             max_ahead: max_ahead.unwrap_or(0),
-            programmed: SharedRegistryLock::new(Vec::new()),
+            programmed: IrqSafeSpinLock::new(Vec::new()),
             irq: AtomicBool::new(false),
             clock: AtomicI64::new(T0),
         });
@@ -621,7 +621,7 @@ fn smoke_rtc_secondary_registry() -> TestResult {
     let mk = |clock: i64| -> Arc<dyn RtcHardware> {
         Arc::new(FakeRtc {
             max_ahead: 86_399,
-            programmed: SharedRegistryLock::new(Vec::new()),
+            programmed: IrqSafeSpinLock::new(Vec::new()),
             irq: AtomicBool::new(false),
             clock: AtomicI64::new(clock),
         })

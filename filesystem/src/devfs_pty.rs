@@ -44,15 +44,15 @@
 
 extern crate alloc;
 
+use crate::tcb_map::TcbMap;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::uaccess::{copy_in, copy_out};
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat};
@@ -212,7 +212,7 @@ pub const KDSETMODE: u32 = 0x4B3A;
 /// Fixed-capacity lock-protected byte ring.  Capacity is specified as a
 /// const-generic `N` so each PTY gets its own appropriately-sized ring.
 pub(crate) struct ByteRing<const N: usize> {
-    inner: SharedRegistryLock<ByteRingInner<N>>,
+    inner: IrqSafeSpinLock<ByteRingInner<N>>,
 }
 
 struct ByteRingInner<const N: usize> {
@@ -224,7 +224,7 @@ struct ByteRingInner<const N: usize> {
 impl<const N: usize> ByteRing<N> {
     fn new() -> Self {
         Self {
-            inner: SharedRegistryLock::new(ByteRingInner {
+            inner: IrqSafeSpinLock::new(ByteRingInner {
                 buf: alloc::vec![0u8; N],
                 head: 0,
                 len: 0,
@@ -771,7 +771,7 @@ pub struct Pty {
     /// the shared n_tty line discipline (cooked line-buffering + echo +
     /// ISIG). The slave reads completed input from here.
     /// (Linux: `master->link->read_buf` after `n_tty_receive_buf`)
-    pub(crate) input: SharedRegistryLock<crate::ntty::LineState>,
+    pub(crate) input: IrqSafeSpinLock<crate::ntty::LineState>,
 
     /// Bytes written by the slave, readable by the master. The line
     /// discipline's echo of master writes also lands here so the master
@@ -801,11 +801,11 @@ pub struct Pty {
     /// Non-canonical read timing (VMIN/VTIME). Linux keeps the equivalent
     /// on the stack of `n_tty_read`, which blocks; NARF's reads are
     /// poll-and-retry, so the deadline has to outlive one attempt.
-    pub(crate) read_timer: SharedRegistryLock<ReadTimer>,
+    pub(crate) read_timer: IrqSafeSpinLock<ReadTimer>,
 
     /// Output-side line-discipline state (OPOST column tracking) for the
     /// slave-to-master direction.
-    pub(crate) output: SharedRegistryLock<crate::ntty::OutputState>,
+    pub(crate) output: IrqSafeSpinLock<crate::ntty::OutputState>,
 
     /// Accumulated packet-mode control bits awaiting delivery to the
     /// master. Linux `tty->ctrl.pktstatus`.
@@ -817,20 +817,20 @@ pub struct Pty {
 
     /// The mask of termios bits `TCSETS` may not change, set by
     /// TIOCSLCKTRMIOS. A set bit keeps the OLD value.
-    pub(crate) locked_termios: SharedRegistryLock<Termios>,
+    pub(crate) locked_termios: IrqSafeSpinLock<Termios>,
 
     /// Line discipline state.
-    pub(crate) termios: SharedRegistryLock<Termios>,
+    pub(crate) termios: IrqSafeSpinLock<Termios>,
 
     /// Window dimensions.  ioctl(TIOCSWINSZ) / ioctl(TIOCGWINSZ) deferred
     /// to Stage 4 when ioctl() is added to NARF's syscall surface.
     #[allow(dead_code)]
-    pub(crate) window: SharedRegistryLock<WinSize>,
+    pub(crate) window: IrqSafeSpinLock<WinSize>,
 
     /// Linux's `tty->ctrl.lock` protects the session and foreground process
     /// group as one state. Keeping both fields under one lock prevents a
     /// concurrent reader from observing half of a `TIOCSCTTY` publication.
-    ctrl: SharedRegistryLock<PtyControl>,
+    ctrl: IrqSafeSpinLock<PtyControl>,
 
     /// Allocation index within its devpts instance; becomes the
     /// `/dev/pts/<N>` name and the minor of rdev 136:N.
@@ -1740,21 +1740,21 @@ impl Pty {
 
     fn new(id: u32, index: u32, fsi: Arc<PtsFsInfo>, uid: u32, gid: u32, perms: u16) -> Self {
         Self {
-            input: SharedRegistryLock::new(crate::ntty::LineState::new()),
-            output: SharedRegistryLock::new(crate::ntty::OutputState::new()),
-            read_timer: SharedRegistryLock::new(ReadTimer::new()),
+            input: IrqSafeSpinLock::new(crate::ntty::LineState::new()),
+            output: IrqSafeSpinLock::new(crate::ntty::OutputState::new()),
+            read_timer: IrqSafeSpinLock::new(ReadTimer::new()),
             pktstatus: core::sync::atomic::AtomicU8::new(0),
             exclusive: AtomicBool::new(false),
             // All-zero: nothing is locked until TIOCSLCKTRMIOS says so.
-            locked_termios: SharedRegistryLock::new(Termios {
+            locked_termios: IrqSafeSpinLock::new(Termios {
                 raw: [0u8; TERMIOS_WIRE_LEN],
             }),
             slave_tx_to_master: ByteRing::new(),
             master_wait: narf_lib::readiness::WaitQueue::new(),
             slave_wait: narf_lib::readiness::WaitQueue::new(),
-            termios: SharedRegistryLock::new(Termios::default()),
-            window: SharedRegistryLock::new(WinSize::default()),
-            ctrl: SharedRegistryLock::new(PtyControl::default()),
+            termios: IrqSafeSpinLock::new(Termios::default()),
+            window: IrqSafeSpinLock::new(WinSize::default()),
+            ctrl: IrqSafeSpinLock::new(PtyControl::default()),
             index,
             id,
             fsi,
@@ -2004,7 +2004,7 @@ impl PtsMountOpts {
 /// One devpts instance — Linux `struct pts_fs_info` with its superblock's
 /// anonymous device and its `ptmx` node's owner.
 pub struct PtsFsInfo {
-    opts: SharedRegistryLock<PtsMountOpts>,
+    opts: IrqSafeSpinLock<PtsMountOpts>,
     /// `mount_opts.reserve`: mounted in the initial mount namespace, so it
     /// may use `kernel.pty.reserve`. Fixed at mount.
     reserve: bool,
@@ -2012,7 +2012,7 @@ pub struct PtsFsInfo {
     ptmx_owner: (u32, u32),
     dev: crate::inode_id::LazyAnonDev,
     /// `allocated_ptys`: index -> live pty.
-    ptys: SharedRegistryLock<BTreeMap<u32, Weak<Pty>>>,
+    ptys: IrqSafeSpinLock<crate::tcb_map::TcbMap<u32, Weak<Pty>>>,
 }
 
 impl core::fmt::Debug for PtsFsInfo {
@@ -2027,11 +2027,11 @@ impl core::fmt::Debug for PtsFsInfo {
 impl PtsFsInfo {
     pub fn new(opts: PtsMountOpts, reserve: bool, ptmx_owner: (u32, u32)) -> Arc<Self> {
         Arc::new(Self {
-            opts: SharedRegistryLock::new(opts),
+            opts: IrqSafeSpinLock::new(opts),
             reserve,
             ptmx_owner,
             dev: crate::inode_id::LazyAnonDev::new(),
-            ptys: SharedRegistryLock::new(BTreeMap::new()),
+            ptys: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),
         })
     }
 
@@ -2067,8 +2067,7 @@ impl PtsFsInfo {
 }
 
 /// System-wide pty id → pty, for the controlling-tty table and `tty_id()`.
-static ALL_PTYS: SharedRegistryLock<BTreeMap<u32, Weak<Pty>>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static ALL_PTYS: IrqSafeSpinLock<TcbMap<u32, Weak<Pty>>> = IrqSafeSpinLock::new(TcbMap::new());
 /// Next system-wide pty id. Never reused, so a stale controlling-tty entry
 /// cannot resolve to a different terminal; stays below the console and
 /// detached sentinels (`TTY_ID_CONSOLE`, `u32::MAX`).
@@ -3649,9 +3648,9 @@ impl FileOps for PtySlave {
 type CttyHook =
     fn(pty_index: u32, tty_sid: u64, arg: usize, readable: bool) -> Result<(u64, u64), FsError>;
 
-static CTTY_HOOK: SharedRegistryLock<Option<CttyHook>> = SharedRegistryLock::new(None);
+static CTTY_HOOK: IrqSafeSpinLock<Option<CttyHook>> = IrqSafeSpinLock::new(None);
 
-static TIOCSCTTY_TXN: SharedRegistryLock<()> = SharedRegistryLock::new(());
+static TIOCSCTTY_TXN: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 /// Install the hook called from `PtySlave::ioctl(TIOCSCTTY)`. Userspace
 /// uses this to record the caller's controlling tty.
@@ -3822,7 +3821,7 @@ pub fn ptmx_open_beside(
 
 /// The devpts that NARF's boot init mounts at `/dev/pts`
 /// (`devfs::mount_default`), as a Linux init does before anything opens a pty.
-static BOOT_DEVPTS: SharedRegistryLock<Option<Arc<PtsFsInfo>>> = SharedRegistryLock::new(None);
+static BOOT_DEVPTS: IrqSafeSpinLock<Option<Arc<PtsFsInfo>>> = IrqSafeSpinLock::new(None);
 
 /// systemd's devpts options (`mount_setup`: `mode=620,gid=5`), which is what
 /// a booted Linux system's `/dev/pts` carries.

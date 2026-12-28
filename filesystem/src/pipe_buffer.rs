@@ -6,7 +6,8 @@
 //! the owning, mergeable tail may append beyond its published end.
 const PIPE_BUF: usize = 4096;
 const PIPE_DEFAULT_BYTES: usize = 65536;
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbVec;
 
 /// A file's retained page fragment, ready for zero-copy pipe publication.
 #[derive(Debug)]
@@ -179,7 +180,7 @@ impl PipeFrame {
 
 #[derive(Debug)]
 pub struct PipeBufs {
-    frames: VecDeque<PipeFrame>,
+    frames: TcbVec<PipeFrame>,
     slots: usize,
     bytes: usize,
     // Match Linux's two-entry tmp_page cache. Only exclusively owned drained
@@ -196,8 +197,10 @@ impl Default for PipeBufs {
 impl PipeBufs {
     pub fn new() -> Self {
         let slots = PIPE_DEFAULT_BYTES / PIPE_BUF;
+        let mut frames = TcbVec::new();
+        frames.reserve(slots);
         Self {
-            frames: VecDeque::with_capacity(slots),
+            frames,
             slots,
             bytes: 0,
             spare: [None, None],
@@ -208,7 +211,7 @@ impl PipeBufs {
     }
     /// Length and packet marker of the first published buffer.
     pub fn front_info(&self) -> Option<(usize, bool)> {
-        self.frames.front().map(|frame| (frame.len, frame.packet))
+        self.frames.first().map(|frame| (frame.len, frame.packet))
     }
     pub fn reset(&mut self) {
         self.frames.clear();
@@ -241,9 +244,7 @@ impl PipeBufs {
             return Err(16u64);
         }
         if slots > self.frames.capacity() {
-            self.frames
-                .try_reserve_exact(slots - self.frames.len())
-                .map_err(|_| 12u64)?;
+            self.frames.reserve(slots - self.frames.len());
         }
         self.slots = slots;
         Ok(())
@@ -255,7 +256,7 @@ impl PipeBufs {
     fn merge_len(&self, len: usize) -> usize {
         let remainder = len % PIPE_BUF;
         self.frames
-            .back()
+            .last()
             .filter(|tail| tail.mergeable && tail.offset + tail.len + remainder <= PIPE_BUF)
             .map_or(0, |_| remainder)
     }
@@ -342,7 +343,7 @@ impl PipeBufs {
             }
             frame.len = accepted;
             frame.mergeable = false;
-            self.frames.push_back(frame);
+            self.frames.push(frame);
             self.bytes += accepted;
             total += accepted;
             if accepted < count {
@@ -379,7 +380,7 @@ impl PipeBufs {
         let mut written = if merge { self.merge_len(len) } else { 0 };
         if written != 0 {
             self.frames
-                .back_mut()
+                .last_mut()
                 .unwrap()
                 .append(written, |dst| copy(0, dst.as_mut_ptr(), dst.len()))?;
             self.bytes += written;
@@ -416,7 +417,7 @@ impl PipeBufs {
                 packet,
                 mergeable: merge && !packet,
             };
-            self.frames.push_back(frame);
+            self.frames.push(frame);
             self.bytes += count;
             written += count;
         }
@@ -424,10 +425,10 @@ impl PipeBufs {
     }
 
     pub fn front_len(&self, max: usize) -> usize {
-        self.frames.front().map_or(0, |frame| frame.len.min(max))
+        self.frames.first().map_or(0, |frame| frame.len.min(max))
     }
     pub fn with_front<R>(&self, max: usize, read: impl FnOnce(&[u8]) -> R) -> R {
-        match self.frames.front() {
+        match self.frames.first() {
             Some(frame) => frame.with_data(max, read),
             None => read(&[]),
         }
@@ -436,7 +437,7 @@ impl PipeBufs {
     /// concurrently, so callers must use guarded assembly, never a Rust slice.
     /// The pointer is valid only during the callback and must not be written.
     pub fn with_front_raw<R>(&self, max: usize, read: impl FnOnce(*const u8, usize) -> R) -> R {
-        let Some(frame) = self.frames.front() else {
+        let Some(frame) = self.frames.first() else {
             return read(core::ptr::null(), 0);
         };
         let pointer = match &frame.page {
@@ -459,7 +460,7 @@ impl PipeBufs {
             return Err(11);
         }
         let pin = Arc::try_new(pin).map_err(|_| 12u64)?;
-        self.frames.push_back(PipeFrame {
+        self.frames.push(PipeFrame {
             page: Page::Pinned(pin),
             offset,
             len,
@@ -518,14 +519,14 @@ impl PipeBufs {
         assert!(count <= self.bytes);
         self.bytes -= count;
         while count != 0 {
-            let front = self.frames.front_mut().unwrap();
+            let front = self.frames.first_mut().unwrap();
             if count < front.len {
                 front.offset += count;
                 front.len -= count;
                 break;
             }
             count -= front.len;
-            let retired = self.frames.pop_front().unwrap();
+            let retired = self.frames.remove(0);
             match retired.page {
                 Page::Owned(page) => self.cache_page(page),
                 Page::Shared(page) => {
@@ -541,7 +542,7 @@ impl PipeBufs {
 
     pub fn copy_prefix_to(&mut self, dst: &mut Self, max: usize) -> Result<usize, u64> {
         let mut copied = 0;
-        for frame in &mut self.frames {
+        for frame in self.frames.iter_mut() {
             if copied == max || dst.is_full() {
                 break;
             }
@@ -551,7 +552,7 @@ impl PipeBufs {
                 Err(_) if copied != 0 => break,
                 Err(errno) => return Err(errno),
             };
-            dst.frames.push_back(reference);
+            dst.frames.push(reference);
             dst.bytes += count;
             copied += count;
         }
@@ -561,10 +562,10 @@ impl PipeBufs {
     pub fn move_prefix_to(&mut self, dst: &mut Self, max: usize) -> Result<usize, u64> {
         let mut moved = 0;
         while moved < max && !dst.is_full() && !self.is_empty() {
-            let front = self.frames.front_mut().unwrap();
+            let front = self.frames.first_mut().unwrap();
             let count = (max - moved).min(front.len);
             if count == front.len {
-                dst.frames.push_back(self.frames.pop_front().unwrap());
+                dst.frames.push(self.frames.remove(0));
             } else {
                 // Only the source retains append rights, beyond its original
                 // end. The new destination view is immutable and nonmergeable.
@@ -573,7 +574,7 @@ impl PipeBufs {
                     Err(_) if moved != 0 => break,
                     Err(errno) => return Err(errno),
                 };
-                dst.frames.push_back(reference);
+                dst.frames.push(reference);
                 front.offset += count;
                 front.len -= count;
             }
@@ -649,7 +650,7 @@ mod tests {
         {
             return TestResult::Fail("pipe promotion fixture write failed");
         }
-        let front = source.frames.front_mut().unwrap();
+        let front = source.frames.first_mut().unwrap();
         let Page::Owned(page) = &front.page else {
             return TestResult::Fail("ordinary pipe write allocated shared page metadata");
         };

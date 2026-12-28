@@ -40,7 +40,7 @@ use core::net::IpAddr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{register_proc, slice_read, ProcFile};
-use narf_lib::sync::{OnceLock, SharedRegistryLock};
+use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
 // ── Net-subsystem snapshot hooks ────────────────────────────────
 //
@@ -1493,7 +1493,7 @@ impl NetworkTable {
         Some(OpenNetworkTable {
             namespace: resolve_namespace(target)?,
             render: self.0,
-            contents: SharedRegistryLock::new(None),
+            contents: IrqSafeSpinLock::new(None),
             perms,
             owners: (0, 0),
         })
@@ -1514,7 +1514,7 @@ impl ProcFile for NetworkTable {
 struct OpenNetworkTable {
     namespace: TableNamespace,
     render: fn(u64) -> Vec<u8>,
-    contents: SharedRegistryLock<Option<Vec<u8>>>,
+    contents: IrqSafeSpinLock<Option<Vec<u8>>>,
     perms: u16,
     owners: (u32, u32),
 }
@@ -1678,7 +1678,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 fn install_tcp_then<F: FnOnce() -> bool>(snap: Vec<TcbSnapshot>, f: F) -> bool {
     // We can't capture the Vec in a fn pointer, so we stash a
     // static slot the hook reads from.
-    static FAKE_TCP: SharedRegistryLock<Vec<TcbSnapshot>> = SharedRegistryLock::new(Vec::new());
+    static FAKE_TCP: IrqSafeSpinLock<Vec<TcbSnapshot>> = IrqSafeSpinLock::new(Vec::new());
     *FAKE_TCP.lock() = snap;
     fn fake_tcp_fn(_: u64) -> Vec<TcbSnapshot> {
         FAKE_TCP.lock().clone()
@@ -1920,8 +1920,7 @@ kernel_test_in!("filesystem/procfs/net", smoke_tcp6_address_is_32_hex_digits);
 
 fn smoke_udp_two_sockets_two_lines() -> TestResult {
     register_all();
-    static FAKE_UDP: SharedRegistryLock<Vec<UdpSocketSnapshot>> =
-        SharedRegistryLock::new(Vec::new());
+    static FAKE_UDP: IrqSafeSpinLock<Vec<UdpSocketSnapshot>> = IrqSafeSpinLock::new(Vec::new());
     *FAKE_UDP.lock() = alloc::vec![
         UdpSocketSnapshot {
             local_addr: [0, 0, 0, 0],
@@ -1962,7 +1961,7 @@ fn smoke_udp_two_sockets_two_lines() -> TestResult {
 kernel_test_in!("filesystem/procfs/net", smoke_udp_two_sockets_two_lines);
 
 fn smoke_arp_one_entry_parses_through_regex() -> TestResult {
-    static FAKE_ARP: SharedRegistryLock<Vec<ArpSnapshot>> = SharedRegistryLock::new(Vec::new());
+    static FAKE_ARP: IrqSafeSpinLock<Vec<ArpSnapshot>> = IrqSafeSpinLock::new(Vec::new());
     *FAKE_ARP.lock() = alloc::vec![ArpSnapshot {
         ip: [192, 168, 1, 1],
         mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
@@ -1992,7 +1991,7 @@ kernel_test_in!(
 );
 
 fn smoke_route_hex_destination_gateway() -> TestResult {
-    static FAKE_ROUTE: SharedRegistryLock<Vec<RouteSnapshot>> = SharedRegistryLock::new(Vec::new());
+    static FAKE_ROUTE: IrqSafeSpinLock<Vec<RouteSnapshot>> = IrqSafeSpinLock::new(Vec::new());
     *FAKE_ROUTE.lock() = alloc::vec![RouteSnapshot {
         iface: String::from("eth0"),
         dst: [0, 0, 0, 0],
@@ -2025,8 +2024,7 @@ fn smoke_route_hex_destination_gateway() -> TestResult {
 kernel_test_in!("filesystem/procfs/net", smoke_route_hex_destination_gateway);
 
 fn smoke_dev_per_iface_counter_line() -> TestResult {
-    static FAKE_DEV: SharedRegistryLock<Vec<IfaceCounterSnapshot>> =
-        SharedRegistryLock::new(Vec::new());
+    static FAKE_DEV: IrqSafeSpinLock<Vec<IfaceCounterSnapshot>> = IrqSafeSpinLock::new(Vec::new());
     *FAKE_DEV.lock() = alloc::vec![IfaceCounterSnapshot {
         name: String::from("eth0"),
         rx_bytes: 123456,
@@ -2062,8 +2060,7 @@ fn smoke_dev_per_iface_counter_line() -> TestResult {
 kernel_test_in!("filesystem/procfs/net", smoke_dev_per_iface_counter_line);
 
 fn smoke_if_inet6_link_local_and_global() -> TestResult {
-    static FAKE_IFADDR: SharedRegistryLock<Vec<Ipv6IfAddrSnapshot>> =
-        SharedRegistryLock::new(Vec::new());
+    static FAKE_IFADDR: IrqSafeSpinLock<Vec<Ipv6IfAddrSnapshot>> = IrqSafeSpinLock::new(Vec::new());
     let mut ll = [0u8; 16];
     ll[0] = 0xfe;
     ll[1] = 0x80;
@@ -2135,8 +2132,7 @@ kernel_test_in!(
 
 /// The lines are those of Linux, to the space.
 fn smoke_nf_conntrack_one_entry_one_line() -> TestResult {
-    static FAKE_CT: SharedRegistryLock<Vec<ConntrackSnapshot>> =
-        SharedRegistryLock::new(Vec::new());
+    static FAKE_CT: IrqSafeSpinLock<Vec<ConntrackSnapshot>> = IrqSafeSpinLock::new(Vec::new());
     let flow = ConntrackSnapshot {
         l3proto: "ipv4",
         l3proto_num: 2,
@@ -2210,7 +2206,7 @@ kernel_test_in!(
 );
 
 fn smoke_ipv6_route_default_line() -> TestResult {
-    static FAKE_R: SharedRegistryLock<Vec<Ipv6RouteSnapshot>> = SharedRegistryLock::new(Vec::new());
+    static FAKE_R: IrqSafeSpinLock<Vec<Ipv6RouteSnapshot>> = IrqSafeSpinLock::new(Vec::new());
     *FAKE_R.lock() = alloc::vec![Ipv6RouteSnapshot {
         dst: [0; 16],
         dst_prefix_len: 0,

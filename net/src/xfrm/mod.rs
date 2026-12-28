@@ -84,19 +84,21 @@ mod subpolicy_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests;
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+#[cfg(any(test, feature = "kernel-test"))]
+use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 /// Per-namespace xfrm state (`struct netns_xfrm`).
 #[derive(Debug)]
 pub struct NetXfrm {
     pub net_ns_id: u64,
-    pub sad: SharedRegistryLock<state::Sad>,
-    pub spd: SharedRegistryLock<policy::Spd>,
+    pub sad: IrqSafeSpinLock<state::Sad>,
+    pub spd: IrqSafeSpinLock<policy::Spd>,
     mib: [AtomicU64; MIB_COUNT],
 }
 
@@ -104,8 +106,8 @@ impl NetXfrm {
     fn new(net_ns_id: u64) -> Self {
         Self {
             net_ns_id,
-            sad: SharedRegistryLock::new(state::Sad::default()),
-            spd: SharedRegistryLock::new(policy::Spd::default()),
+            sad: IrqSafeSpinLock::new(state::Sad::default()),
+            spd: IrqSafeSpinLock::new(policy::Spd::default()),
             mib: [const { AtomicU64::new(0) }; MIB_COUNT],
         }
     }
@@ -121,8 +123,7 @@ impl NetXfrm {
     }
 }
 
-static NETS: SharedRegistryLock<BTreeMap<u64, Arc<NetXfrm>>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static NETS: IrqSafeSpinLock<TcbMap<u64, Arc<NetXfrm>>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// Count of configuration objects across namespaces (states, policies,
 /// socket policies, encapsulation sockets). Zero keeps every packet hook
@@ -344,8 +345,8 @@ pub(crate) fn multicast(net_ns_id: u64, group: u32, msg: &[u8]) -> bool {
 
 /// Kernel tests read the multicasts the xfrm layer emitted.
 #[cfg(any(test, feature = "kernel-test"))]
-pub(crate) static CAPTURED: SharedRegistryLock<Vec<(u64, u32, Vec<u8>)>> =
-    SharedRegistryLock::new(Vec::new());
+pub(crate) static CAPTURED: IrqSafeSpinLock<TcbVec<(u64, u32, Vec<u8>)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 #[cfg(any(test, feature = "kernel-test"))]
 fn tests_capture(net_ns_id: u64, group: u32, msg: &[u8]) {

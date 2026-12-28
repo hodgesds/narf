@@ -556,7 +556,7 @@ fn smoke_power_acpi_pci_link_allocate_from_prs() -> TestResult {
         let srs_buf = super::link_srs_buffer(
             &super::Link {
                 path: "\\_SB.LNKC".into(),
-                possible: alloc::vec![3, 4, 5, 9, 10, 11],
+                possible: alloc::vec![3, 4, 5, 9, 10, 11].into(),
                 active: 0,
                 extended: false,
                 level: true,

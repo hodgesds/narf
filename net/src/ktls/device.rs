@@ -71,7 +71,8 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_crypto::api::{alloc_aead_sync, AeadTfm};
-use narf_lib::{errno, sync::SharedRegistryLock};
+use narf_lib::tcb_arena::TcbVec;
+use narf_lib::{errno, sync::IrqSafeSpinLock};
 
 /// `NETIF_F_HW_TLS_TX_BIT` (ethtool `tls-hw-tx-offload`).
 pub const NETIF_F_HW_TLS_TX_BIT: u32 = 53;
@@ -191,8 +192,8 @@ fn next_epoch() -> u64 {
     EPOCH.fetch_add(1, Ordering::Relaxed)
 }
 
-static OPS: SharedRegistryLock<Vec<OpsEntry>> = SharedRegistryLock::new(Vec::new());
-static LIVE: SharedRegistryLock<Vec<Weak<TlsDevCtx>>> = SharedRegistryLock::new(Vec::new());
+static OPS: IrqSafeSpinLock<TcbVec<OpsEntry>> = IrqSafeSpinLock::new(TcbVec::new());
+static LIVE: IrqSafeSpinLock<TcbVec<Weak<TlsDevCtx>>> = IrqSafeSpinLock::new(TcbVec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// `netdev->tlsdev_ops = ops` for interface `name`. Returns `false` when `name`
@@ -399,7 +400,7 @@ pub struct TlsDevCtx {
     id: u64,
     ns: u64,
     flow: TlsFlow,
-    bound: SharedRegistryLock<Option<Bound>>,
+    bound: IrqSafeSpinLock<Option<Bound>>,
     /// `sk->sk_destruct == tls_device_sk_destruct`: a direction has been
     /// offloaded once.
     attached: AtomicBool,
@@ -409,8 +410,8 @@ pub struct TlsDevCtx {
     flags: AtomicU32,
     tx_hw: AtomicBool,
     rx_hw: AtomicBool,
-    tx: SharedRegistryLock<Option<TxOffload>>,
-    rx: SharedRegistryLock<Option<RxOffload>>,
+    tx: IrqSafeSpinLock<Option<TxOffload>>,
+    rx: IrqSafeSpinLock<Option<RxOffload>>,
     /// `rx_ctx->resync_req`.
     resync_req: AtomicU64,
     /// `resync_async->req`.
@@ -486,14 +487,14 @@ impl TlsDevCtx {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             ns,
             flow,
-            bound: SharedRegistryLock::new(None),
+            bound: IrqSafeSpinLock::new(None),
             attached: AtomicBool::new(false),
             dev_ctx: AtomicU32::new(0),
             flags: AtomicU32::new(0),
             tx_hw: AtomicBool::new(false),
             rx_hw: AtomicBool::new(false),
-            tx: SharedRegistryLock::new(None),
-            rx: SharedRegistryLock::new(None),
+            tx: IrqSafeSpinLock::new(None),
+            rx: IrqSafeSpinLock::new(None),
             resync_req: AtomicU64::new(0),
             resync_async_req: AtomicU64::new(0),
         })

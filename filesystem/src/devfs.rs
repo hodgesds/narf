@@ -26,12 +26,13 @@
 //! `FileType::Block` values so Linux `stat` and `getdents` consumers see
 //! `S_IFCHR`/`DT_CHR` and `S_IFBLK`/`DT_BLK` respectively.
 
+use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat, POLL_OUT,
@@ -100,28 +101,27 @@ impl MknodMetadata {
 
 pub(crate) struct MknodNode {
     inode: u64,
-    metadata: SharedRegistryLock<MknodMetadata>,
+    metadata: IrqSafeSpinLock<MknodMetadata>,
 }
 
 #[derive(Clone)]
 pub(crate) enum DynamicNode {
     Node(Arc<MknodNode>),
-    Symlink { target: String, inode: u64 },
+    Symlink { target: ArenaString, inode: u64 },
     Directory(Arc<DynamicDirectory>),
 }
 
-pub(crate) type DynamicMap = alloc::collections::BTreeMap<String, DynamicNode>;
+pub(crate) type DynamicMap = TcbMap<ArenaString, DynamicNode>;
 
 pub(crate) struct DynamicDirectory {
     inode: u64,
-    perms: SharedRegistryLock<u16>,
-    entries: SharedRegistryLock<DynamicMap>,
+    perms: IrqSafeSpinLock<u16>,
+    entries: IrqSafeSpinLock<DynamicMap>,
 }
 
 /// Runtime-created devtmpfs entries. Keeping devices and symlinks in one map
 /// makes name creation, replacement, rename, and unlink atomic across types.
-static DYNAMIC_NODES: SharedRegistryLock<DynamicMap> =
-    SharedRegistryLock::new(alloc::collections::BTreeMap::new());
+static DYNAMIC_NODES: IrqSafeSpinLock<DynamicMap> = IrqSafeSpinLock::new(TcbMap::new());
 
 static NEXT_DYNAMIC_INO: AtomicU64 = AtomicU64::new(0x1000);
 
@@ -182,7 +182,7 @@ impl FileOps for MknodFile {
 }
 
 fn mknod_register(
-    nodes: &SharedRegistryLock<DynamicMap>,
+    nodes: &IrqSafeSpinLock<DynamicMap>,
     name: &str,
     metadata: MknodMetadata,
 ) -> Result<Arc<dyn FileOps>, FsError> {
@@ -195,14 +195,14 @@ fn mknod_register(
     }
     let node = Arc::new(MknodNode {
         inode: NEXT_DYNAMIC_INO.fetch_add(1, Ordering::Relaxed),
-        metadata: SharedRegistryLock::new(metadata),
+        metadata: IrqSafeSpinLock::new(metadata),
     });
     nodes.insert(name.into(), DynamicNode::Node(node.clone()));
     Ok(Arc::new(MknodFile { node }))
 }
 
 fn dynamic_socket<'a>(
-    nodes: &'a SharedRegistryLock<DynamicMap>,
+    nodes: &'a IrqSafeSpinLock<DynamicMap>,
     name: &'a str,
     perms: u16,
     uid: u32,
@@ -505,13 +505,13 @@ struct DevKmsg {
     /// record. Readiness keys off it, never off the (stale) offset epoll
     /// snapshots at `EPOLL_CTL_ADD`, so a caught-up journald parks instead
     /// of spinning.
-    seq: SharedRegistryLock<u64>,
+    seq: IrqSafeSpinLock<u64>,
 }
 
 impl DevKmsg {
     fn new() -> Self {
         Self {
-            seq: SharedRegistryLock::new(narf_console::klog::first_seq()),
+            seq: IrqSafeSpinLock::new(narf_console::klog::first_seq()),
         }
     }
 
@@ -712,7 +712,7 @@ impl FileOps for DevFuseNode {
 /// Optional `FileOps` delegate for `/dev/fb0`. Installed by the FB
 /// initcall when a scanout is active. Exposes the active framebuffer
 /// as a Linux-compatible character device.
-static FB0_NODE: SharedRegistryLock<Option<Arc<dyn FileOps>>> = SharedRegistryLock::new(None);
+static FB0_NODE: IrqSafeSpinLock<Option<Arc<dyn FileOps>>> = IrqSafeSpinLock::new(None);
 
 /// Register the `/dev/fb0` file node. Called from the `fb-devfs`
 /// initcall after the scanout-picker confirms a backend is active.
@@ -810,7 +810,7 @@ pub fn install_video_hooks(
 /// circular dependency between `narf-filesystem` and `narf-drivers-gpu`.
 ///
 /// Linux ref: `drivers/gpu/drm/drm_drv.c::drm_dev_register` — minor allocation.
-static DRI_DIR: SharedRegistryLock<Option<Arc<dyn DirOps>>> = SharedRegistryLock::new(None);
+static DRI_DIR: IrqSafeSpinLock<Option<Arc<dyn DirOps>>> = IrqSafeSpinLock::new(None);
 
 /// Register (or replace) the `/dev/dri/` directory delegate.
 ///
@@ -833,7 +833,7 @@ pub fn register_dri_dir(dir: Arc<dyn DirOps>) {
 ///
 /// Same hook/delegate pattern as the fingerprint provider to avoid a
 /// circular dependency between `narf-filesystem` and `narf-drivers-sound`.
-static SND_DIR: SharedRegistryLock<Option<Arc<dyn DirOps>>> = SharedRegistryLock::new(None);
+static SND_DIR: IrqSafeSpinLock<Option<Arc<dyn DirOps>>> = IrqSafeSpinLock::new(None);
 
 /// Register (or replace) the `/dev/snd/` directory delegate.
 ///
@@ -950,7 +950,7 @@ impl FileOps for DevFb0Proxy {
 #[derive(Clone)]
 struct NvmeCtrlNode {
     node: Arc<dyn FileOps>,
-    namespaces: Vec<&'static str>,
+    namespaces: narf_lib::tcb_arena::TcbVec<&'static str>,
 }
 
 /// `/dev/nvme<C>` delegates by controller instance — the NVMe controller
@@ -961,8 +961,8 @@ struct NvmeCtrlNode {
 /// Stored as a global so the NVMe crate registers nodes without devfs
 /// depending on the driver (same pattern as `FB0_NODE` / `TPM0_NODE`),
 /// projected into `/dev` through a [`DeviceProvider`].
-static NVME_CTRL_NODES: SharedRegistryLock<alloc::collections::BTreeMap<u32, NvmeCtrlNode>> =
-    SharedRegistryLock::new(alloc::collections::BTreeMap::new());
+static NVME_CTRL_NODES: IrqSafeSpinLock<TcbMap<u32, NvmeCtrlNode>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// Register (or replace) `/dev/nvme<instance>`. `namespaces` are the block
 /// registry names of the controller's namespaces (`nvme<C>n<N>`).
@@ -971,9 +971,13 @@ pub fn register_nvme_controller(
     node: Arc<dyn FileOps>,
     namespaces: Vec<&'static str>,
 ) {
-    NVME_CTRL_NODES
-        .lock()
-        .insert(instance, NvmeCtrlNode { node, namespaces });
+    NVME_CTRL_NODES.lock().insert(
+        instance,
+        NvmeCtrlNode {
+            node,
+            namespaces: namespaces.into_iter().collect(),
+        },
+    );
     register_provider(DeviceProvider {
         name: "nvme-ctrl",
         lookup: nvme_ctrl_lookup,
@@ -1146,9 +1150,8 @@ pub fn __nvme_passthrough_allowed_for_test(instance: u32, cmd: u32) -> Option<bo
 /// stays the block registry's; `devfs_block` delegates 'N'-magic
 /// ioctls here. Same writable gate as the controller node, scoped
 /// to this one namespace; `NVME_IOCTL_ID` is always allowed.
-static NVME_NS_NODES: SharedRegistryLock<
-    alloc::collections::BTreeMap<&'static str, Arc<dyn FileOps>>,
-> = SharedRegistryLock::new(alloc::collections::BTreeMap::new());
+static NVME_NS_NODES: IrqSafeSpinLock<TcbMap<&'static str, Arc<dyn FileOps>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// Register the namespace ioctl handler for block name `name`.
 pub fn register_nvme_namespace(name: &'static str, node: Arc<dyn FileOps>) {
@@ -1192,11 +1195,11 @@ pub fn nvme_ns_ioctl<'a>(
 /// `/dev/tpm0` route to the TPM2 command/response path.
 ///
 /// Linux ref: `drivers/char/tpm/tpm-dev.c` — per-fd buffer model.
-static TPM0_NODE: SharedRegistryLock<Option<Arc<dyn FileOps>>> = SharedRegistryLock::new(None);
+static TPM0_NODE: IrqSafeSpinLock<Option<Arc<dyn FileOps>>> = IrqSafeSpinLock::new(None);
 
 /// Optional `FileOps` delegate for `/dev/tpmrm0`.  Tracks transient
 /// handles and flushes them on close.
-static TPMRM0_NODE: SharedRegistryLock<Option<Arc<dyn FileOps>>> = SharedRegistryLock::new(None);
+static TPMRM0_NODE: IrqSafeSpinLock<Option<Arc<dyn FileOps>>> = IrqSafeSpinLock::new(None);
 
 /// Register both TPM device nodes at once.  Called by `tpm::devfs_bridge::register_dev_nodes()`.
 pub fn register_tpm(tpm0: Arc<dyn FileOps>, tpmrm0: Arc<dyn FileOps>) {
@@ -2011,13 +2014,13 @@ impl FileOps for DevConsole {
 #[derive(Debug)]
 struct DevSymlink {
     /// Symlink target (absolute path).
-    target: String,
+    target: ArenaString,
     inode: u64,
 }
 
 pub(crate) fn symlink_file(name: &str, target: String) -> Arc<dyn FileOps> {
     Arc::new(DevSymlink {
-        target,
+        target: ArenaString::copy_from_str(&target),
         inode: named_inode(name, 2),
     })
 }
@@ -2091,7 +2094,7 @@ fn valid_leaf_name(name: &str) -> bool {
 }
 
 pub(crate) fn dynamic_lookup_file(
-    nodes: &SharedRegistryLock<DynamicMap>,
+    nodes: &IrqSafeSpinLock<DynamicMap>,
     name: &str,
 ) -> Option<Arc<dyn FileOps>> {
     match nodes.lock().get(name).cloned()? {
@@ -2103,17 +2106,14 @@ pub(crate) fn dynamic_lookup_file(
     }
 }
 
-fn dynamic_lookup_dir(
-    nodes: &SharedRegistryLock<DynamicMap>,
-    name: &str,
-) -> Option<Arc<dyn DirOps>> {
+fn dynamic_lookup_dir(nodes: &IrqSafeSpinLock<DynamicMap>, name: &str) -> Option<Arc<dyn DirOps>> {
     match nodes.lock().get(name).cloned()? {
         DynamicNode::Directory(dir) => Some(dir as Arc<dyn DirOps>),
         DynamicNode::Node(_) | DynamicNode::Symlink { .. } => None,
     }
 }
 
-pub(crate) fn dynamic_enumerate(nodes: &SharedRegistryLock<DynamicMap>) -> Vec<(String, FileType)> {
+pub(crate) fn dynamic_enumerate(nodes: &IrqSafeSpinLock<DynamicMap>) -> Vec<(String, FileType)> {
     nodes
         .lock()
         .iter()
@@ -2123,13 +2123,13 @@ pub(crate) fn dynamic_enumerate(nodes: &SharedRegistryLock<DynamicMap>) -> Vec<(
                 DynamicNode::Symlink { .. } => FileType::Symlink,
                 DynamicNode::Directory(_) => FileType::Dir,
             };
-            (name.clone(), file_type)
+            (String::from(name.as_str()), file_type)
         })
         .collect()
 }
 
 pub(crate) fn dynamic_symlink(
-    nodes: &SharedRegistryLock<DynamicMap>,
+    nodes: &IrqSafeSpinLock<DynamicMap>,
     name: &str,
     target: &str,
 ) -> Result<Arc<dyn FileOps>, FsError> {
@@ -2155,7 +2155,7 @@ pub(crate) fn dynamic_symlink(
 }
 
 fn dynamic_mkdir(
-    nodes: &SharedRegistryLock<DynamicMap>,
+    nodes: &IrqSafeSpinLock<DynamicMap>,
     name: &str,
     perms: u16,
 ) -> Result<Arc<dyn DirOps>, FsError> {
@@ -2168,15 +2168,15 @@ fn dynamic_mkdir(
     }
     let dir = Arc::new(DynamicDirectory {
         inode: NEXT_DYNAMIC_INO.fetch_add(1, Ordering::Relaxed),
-        perms: SharedRegistryLock::new(perms & 0o7777),
-        entries: SharedRegistryLock::new(alloc::collections::BTreeMap::new()),
+        perms: IrqSafeSpinLock::new(perms & 0o7777),
+        entries: IrqSafeSpinLock::new(TcbMap::new()),
     });
     entries.insert(name.into(), DynamicNode::Directory(dir.clone()));
     Ok(dir as Arc<dyn DirOps>)
 }
 
 pub(crate) fn dynamic_unlink(
-    nodes: &SharedRegistryLock<DynamicMap>,
+    nodes: &IrqSafeSpinLock<DynamicMap>,
     name: &str,
 ) -> Result<(), FsError> {
     let mut entries = nodes.lock();
@@ -2190,7 +2190,7 @@ pub(crate) fn dynamic_unlink(
     }
 }
 
-fn dynamic_rmdir(nodes: &SharedRegistryLock<DynamicMap>, name: &str) -> Result<(), FsError> {
+fn dynamic_rmdir(nodes: &IrqSafeSpinLock<DynamicMap>, name: &str) -> Result<(), FsError> {
     let mut entries = nodes.lock();
     match entries.get(name) {
         Some(DynamicNode::Directory(dir)) if dir.entries.lock().is_empty() => {
@@ -2204,7 +2204,7 @@ fn dynamic_rmdir(nodes: &SharedRegistryLock<DynamicMap>, name: &str) -> Result<(
 }
 
 pub(crate) fn dynamic_rename(
-    nodes: &SharedRegistryLock<DynamicMap>,
+    nodes: &IrqSafeSpinLock<DynamicMap>,
     old_name: &str,
     new_name: &str,
 ) -> Result<(), FsError> {

@@ -13,6 +13,7 @@ use super::dev::{self, LinkData, MacsecDev, NewLink, PnAttr, SaRequest};
 use super::genl::*;
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 const CTAG_FILTER: u64 = 1 << 9;
 const HW_MACSEC: u64 = 1 << 58;
@@ -22,8 +23,8 @@ fn quiet_send(_: u64, _: &[u8], _: crate::TxMeta) -> core::result::Result<(), ()
     Ok(())
 }
 
-static LOWER_INFO: SharedRegistryLock<Vec<(u64, crate::iface::TxSkbInfo)>> =
-    SharedRegistryLock::new(Vec::new());
+static LOWER_INFO: IrqSafeSpinLock<Vec<(u64, crate::iface::TxSkbInfo)>> =
+    IrqSafeSpinLock::new(Vec::new());
 
 /// The lower device's send hook with the skb fields.
 fn info_send(
@@ -40,7 +41,7 @@ fn info_send(
 /// refuses one VID.
 #[derive(Debug)]
 struct VidLog {
-    calls: SharedRegistryLock<Vec<(bool, u16, u16)>>,
+    calls: IrqSafeSpinLock<Vec<(bool, u16, u16)>>,
     fail: AtomicU32,
 }
 impl crate::iface::DeviceControl for VidLog {
@@ -104,7 +105,7 @@ impl Lower {
         crate::iface::set_mtu(&name, 1500);
         crate::iface::set_link_metadata(&name, true, None, None);
         let ctl = Arc::new(VidLog {
-            calls: SharedRegistryLock::new(Vec::new()),
+            calls: IrqSafeSpinLock::new(Vec::new()),
             fail: AtomicU32::new(u32::MAX),
         });
         crate::iface::set_device_control(&name, ctl.clone());
@@ -131,7 +132,7 @@ impl Drop for Lower {
     }
 }
 
-fn newlink(lower: &Lower, data: LinkData) -> Result<Arc<MacsecDev>> {
+fn newlink(lower: &Lower, data: LinkData) -> Result<TcbArc<MacsecDev>> {
     let name = dev::macsec_newlink(
         &NewLink {
             name: None,
@@ -293,8 +294,8 @@ fn smoke_macsec_vlan_filter_handover() -> TestResult {
 }
 kernel_test_in!("net/macsec", smoke_macsec_vlan_filter_handover);
 
-static PROBE: SharedRegistryLock<Vec<(Option<u16>, crate::RxMeta, usize)>> =
-    SharedRegistryLock::new(Vec::new());
+static PROBE: IrqSafeSpinLock<Vec<(Option<u16>, crate::RxMeta, usize)>> =
+    IrqSafeSpinLock::new(Vec::new());
 fn probe(
     _: &crate::iface::NetIfaceSnapshot,
     frame: &mut [u8],

@@ -37,6 +37,14 @@ use narf_filesystem::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, MmapLifetime, Mode, Stat,
 };
 
+/// Holds an arena-backed GEM mapping for the life of an mmap
+/// (`MmapLifetime` is a blanket trait; the holder is the
+/// trait-object payload).
+#[cfg(feature = "amdgpu")]
+#[derive(Debug)]
+#[allow(dead_code)] // held for its Drop/lifetime, never read
+struct GemMappingHold(narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemMapping>);
+
 /// `st_rdev` for `/dev/dri/card<N>` — `DRM_MAJOR`(226):minor(`index`).
 /// dev_t = `(major << 8) | minor` for this small-number range.
 ///
@@ -59,14 +67,20 @@ pub(crate) fn render_rdev(index: u32) -> u64 {
 /// `setxattr` writes is the same one a later `open()` permission check reads.
 const DRM_ACL_XATTR: &str = "system.posix_acl_access";
 
-type DrmMeta = Arc<narf_lib::sync::SharedRegistryLock<crate::drm_registry::DrmNodeMetadata>>;
+type DrmMeta = narf_lib::tcb_arena::TcbArc<
+    narf_lib::sync::IrqSafeSpinLock<crate::drm_registry::DrmNodeMetadata>,
+>;
 
 fn drm_node_get_xattr(meta: &DrmMeta, name: &str) -> Result<Vec<u8>, FsError> {
     if name == DRM_ACL_XATTR {
         // Missing ACL is ENODATA (FsError::NotFound), NOT "no xattr support":
         // libacl's acl_get_file synthesises a base ACL from the mode on ENODATA,
         // but treats EOPNOTSUPP as "this fs has no ACLs" and gives up.
-        meta.lock().access_acl.clone().ok_or(FsError::NotFound)
+        meta.lock()
+            .access_acl
+            .as_ref()
+            .map(|acl| acl.as_slice().to_vec())
+            .ok_or(FsError::NotFound)
     } else {
         Err(FsError::NotFound)
     }
@@ -74,7 +88,7 @@ fn drm_node_get_xattr(meta: &DrmMeta, name: &str) -> Result<Vec<u8>, FsError> {
 
 fn drm_node_set_xattr(meta: &DrmMeta, name: &str, value: &[u8]) -> Result<(), FsError> {
     if name == DRM_ACL_XATTR {
-        meta.lock().access_acl = Some(value.to_vec());
+        meta.lock().access_acl = Some(value.iter().copied().collect());
         Ok(())
     } else {
         // A non-ACL name on a device node has no store — devtmpfs answers
@@ -121,7 +135,9 @@ pub struct DriCardFile {
     /// from [`NEXT_OPEN_ID`] at open, so two compositors opening the same
     /// `card<N>` get distinct ids and only one can be master at a time.
     open_id: u64,
-    metadata: Arc<narf_lib::sync::SharedRegistryLock<crate::drm_registry::DrmNodeMetadata>>,
+    metadata: narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm_registry::DrmNodeMetadata>,
+    >,
     /// Per-open virtio-gpu resource namespace, mirroring [`DriRenderFile`].
     /// Every VIRTGPU ioctl is `DRM_RENDER_ALLOW` in Linux, which the PRIMARY
     /// (card) node also serves for an authenticated client — and Mesa's
@@ -154,11 +170,11 @@ pub struct DriCardFile {
     /// Per-open flip-complete queue. The event's opaque `user_data` belongs to
     /// this opener's address space, so it must never be visible to another
     /// compositor across a greeter-to-session handoff.
-    events: Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::DrmEventQueue>>,
+    events: Arc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::DrmEventQueue>>,
     /// `drm_file::event_wait`: what `poll`, `epoll` and a blocking `read`
     /// wait on, woken by every transition that makes an event in `events`
     /// readable.
-    event_wait: Arc<crate::drm::card::DrmEventWait>,
+    event_wait: narf_lib::tcb_arena::TcbArc<crate::drm::card::DrmEventWait>,
     /// `event_wait` on the flip logs' wake list while this file is open.
     _event_wait_registration: crate::drm::card::DrmEventWaitRegistration,
     /// `OUT_FENCE_PTR` results of the last atomic commit: (user pointer,
@@ -166,7 +182,7 @@ pub struct DriCardFile {
     /// [`FileOps::drm_take_out_fences`] right after the ioctl returns and
     /// mints the sync_file fds — fd tables belong to that layer, exactly
     /// like EXECBUFFER's FENCE_FD_OUT.
-    pending_out_fences: narf_lib::sync::SharedRegistryLock<Vec<(u64, u64)>>,
+    pending_out_fences: narf_lib::sync::IrqSafeSpinLock<Vec<(u64, u64)>>,
     /// This open on the device's file list (`drm_file`, `dev->filelist`).
     drm_file: crate::drm_file::DrmFileHandle,
     /// Declared last so every per-file namespace drops before reconfiguration
@@ -276,12 +292,12 @@ impl DriCardFile {
             #[cfg(feature = "amdgpu")]
             amdgpu_bo_lists: crate::amdgpu_bo_list::BoListTable::new(),
             client_caps: crate::drm_ioctl_bridge::DrmClientCaps::new(),
-            events: Arc::new(narf_lib::sync::SharedRegistryLock::new(
+            events: Arc::new(narf_lib::sync::IrqSafeSpinLock::new(
                 crate::drm::card::DrmEventQueue::with_wait(event_wait.clone()),
             )),
-            _event_wait_registration: event_wait.register(),
+            _event_wait_registration: crate::drm::card::DrmEventWait::register(&event_wait),
             event_wait,
-            pending_out_fences: narf_lib::sync::SharedRegistryLock::new(Vec::new()),
+            pending_out_fences: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
             drm_file: crate::drm_file::DrmFileHandle::open(index, index, open_id),
             #[cfg(feature = "intel")]
             _intel_client: intel_client,
@@ -1139,7 +1155,7 @@ impl FileOps for DriCardFile {
             return self
                 .amdgpu_gem
                 .mapping_object(offset, len)
-                .map(|object| object as Arc<dyn MmapLifetime>);
+                .map(|object| Arc::new(GemMappingHold(object)) as Arc<dyn MmapLifetime>);
         }
         if crate::drm_registry::driver_name(self.index) != Some("virtio_gpu") {
             return None;
@@ -1351,7 +1367,7 @@ use narf_filesystem::dma_buf::dma_buf_inode;
 #[derive(Debug)]
 struct IntelPrimeDmaBufFile {
     card: u32,
-    object: Arc<crate::intel_gpu_gem::GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
     inode: narf_filesystem::inode_id::InodeId,
 }
 
@@ -1361,7 +1377,7 @@ struct IntelPrimeDmaBufFile {
 #[cfg(feature = "intel")]
 pub(crate) fn intel_dma_buf_file(
     card: u32,
-    object: Arc<crate::intel_gpu_gem::GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
 ) -> Arc<dyn FileOps> {
     let (card, object) = object.prime_origin().unwrap_or((card, object));
     // Shared header: the syscall layer installs this into the
@@ -1445,7 +1461,7 @@ impl FileOps for IntelPrimeDmaBufFile {
     ) -> Result<narf_filesystem::MmapBacking, FsError> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        self.object.backing(offset, len)
+        crate::intel_gpu_gem::GemObject::backing(&self.object, offset, len)
     }
     fn dma_buf_vmap<'a>(
         &'a self,
@@ -1470,12 +1486,14 @@ impl FileOps for IntelPrimeDmaBufFile {
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        Ok(self.object.backing(offset, len)?.frames)
+        Ok(crate::intel_gpu_gem::GemObject::backing(&self.object, offset, len)?.frames)
     }
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        self.object.backing(offset, len).ok()?.lifetime
+        crate::intel_gpu_gem::GemObject::backing(&self.object, offset, len)
+            .ok()?
+            .lifetime
     }
     fn ioctl_domain(&self) -> narf_lib::id::DomainId {
         narf_lib::id::DomainId::DRIVER_2
@@ -1843,7 +1861,7 @@ impl FileOps for VirtGpuPrimeDmaBufFile {
 #[derive(Debug)]
 #[cfg(feature = "amdgpu")]
 pub(crate) struct AmdgpuDmaBufFile {
-    object: Arc<crate::amdgpu_gem::GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
     /// This dma-buf's inode. See [`dma_buf_inode`].
     inode: narf_filesystem::inode_id::InodeId,
 }
@@ -1872,8 +1890,8 @@ pub(crate) fn amdgpu_prime_import(
         }
         let frames = lease.frames(0, lease.byte_len as usize)?;
         return gem.import_foreign(
-            frames,
-            ForeignLease(lease),
+            frames.into_iter().collect(),
+            ForeignLease(alloc::boxed::Box::new(lease)),
             Arc::clone(amdgpu.object.dma_buf()),
         );
     }
@@ -1882,7 +1900,7 @@ pub(crate) fn amdgpu_prime_import(
         let frames = (0..pages).map(|i| prime.phys + i * 4096).collect();
         return gem.import_foreign(
             frames,
-            ForeignLease(Arc::clone(&prime.backing) as Arc<dyn Send + Sync>),
+            ForeignLease(alloc::boxed::Box::new(prime.backing.clone())),
             Arc::clone(&prime.dma_buf),
         );
     }
@@ -1894,7 +1912,7 @@ pub(crate) fn amdgpu_prime_import(
 /// reservation and cannot be shared.
 #[cfg(feature = "amdgpu")]
 pub(crate) fn amdgpu_dma_buf_file(
-    object: Arc<crate::amdgpu_gem::GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
 ) -> Result<Arc<dyn FileOps>, FsError> {
     // ...and a userptr (amdgpu_ttm_tt_get_usermm).
     if object.is_userptr()
@@ -2017,7 +2035,11 @@ impl FileOps for AmdgpuDmaBufFile {
         if self.object.flags & u64::from(crate::amdgpu_uapi::AMDGPU_GEM_CREATE_NO_CPU_ACCESS) != 0 {
             return None;
         }
-        Some(self.object.mapping() as Arc<dyn MmapLifetime>)
+        Some(
+            Arc::new(GemMappingHold(crate::amdgpu_gem::GemObject::mapping(
+                &self.object,
+            ))) as Arc<dyn MmapLifetime>,
+        )
     }
 
     /// Linux `dma_buf_ioctl` against the buffer's shared reservation.
@@ -2099,7 +2121,9 @@ pub(crate) fn prime_export_dumb(
 #[derive(Debug)]
 pub struct DriRenderFile {
     index: u32,
-    metadata: Arc<narf_lib::sync::SharedRegistryLock<crate::drm_registry::DrmNodeMetadata>>,
+    metadata: narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm_registry::DrmNodeMetadata>,
+    >,
     /// Per-open virtio-gpu resource namespace. Kept even for a non-virtio
     /// card; its dispatcher is selected by the DRM driver's advertised name.
     virtgpu: crate::drm_ioctl_bridge::VirtGpuRenderState,
@@ -2728,7 +2752,7 @@ impl FileOps for DriRenderFile {
             return self
                 .amdgpu_gem
                 .mapping_object(offset, len)
-                .map(|object| object as Arc<dyn MmapLifetime>);
+                .map(|object| Arc::new(GemMappingHold(object)) as Arc<dyn MmapLifetime>);
         }
         if crate::drm_registry::driver_name(self.index) != Some("virtio_gpu") {
             return None;
@@ -3471,14 +3495,14 @@ pub struct IntelGpuCard {
     pub subsystem_vid: u16,
     pub subsystem_did: u16,
     hwconfig:
-        narf_lib::sync::SharedRegistryLock<Option<Arc<crate::intel_gpu_hwconfig::HardwareConfig>>>,
-    topology:
-        narf_lib::sync::SharedRegistryLock<Option<Arc<crate::intel_gpu_topology::GtTopology>>>,
-    backend:
-        narf_lib::sync::SharedRegistryLock<Option<Arc<dyn crate::intel_gpu_user::UserBackend>>>,
+        narf_lib::sync::IrqSafeSpinLock<Option<Arc<crate::intel_gpu_hwconfig::HardwareConfig>>>,
+    topology: narf_lib::sync::IrqSafeSpinLock<Option<Arc<crate::intel_gpu_topology::GtTopology>>>,
+    backend: narf_lib::sync::IrqSafeSpinLock<Option<Arc<dyn crate::intel_gpu_user::UserBackend>>>,
     /// The function's LMEM BAR, mapped write-combining at discrete probe.
-    lmem_bar: narf_lib::sync::SharedRegistryLock<Option<narf_bus::MmioRegion>>,
-    vram: narf_lib::sync::SharedRegistryLock<Option<Arc<crate::intel_gpu_vram::Vram>>>,
+    lmem_bar: narf_lib::sync::IrqSafeSpinLock<Option<narf_bus::MmioRegion>>,
+    vram: narf_lib::sync::IrqSafeSpinLock<
+        Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>>,
+    >,
 }
 
 #[cfg(feature = "intel")]
@@ -3496,11 +3520,11 @@ impl IntelGpuCard {
             did,
             subsystem_vid,
             subsystem_did,
-            hwconfig: narf_lib::sync::SharedRegistryLock::new(None),
-            topology: narf_lib::sync::SharedRegistryLock::new(None),
-            backend: narf_lib::sync::SharedRegistryLock::new(None),
-            lmem_bar: narf_lib::sync::SharedRegistryLock::new(None),
-            vram: narf_lib::sync::SharedRegistryLock::new(None),
+            hwconfig: narf_lib::sync::IrqSafeSpinLock::new(None),
+            topology: narf_lib::sync::IrqSafeSpinLock::new(None),
+            backend: narf_lib::sync::IrqSafeSpinLock::new(None),
+            lmem_bar: narf_lib::sync::IrqSafeSpinLock::new(None),
+            vram: narf_lib::sync::IrqSafeSpinLock::new(None),
         }
     }
 
@@ -3673,7 +3697,7 @@ impl crate::drm_registry::DrmCard for IntelGpuCard {
     fn intel_topology(&self) -> Option<Arc<crate::intel_gpu_topology::GtTopology>> {
         self.topology.lock().clone()
     }
-    fn intel_vram(&self) -> Option<Arc<crate::intel_gpu_vram::Vram>> {
+    fn intel_vram(&self) -> Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>> {
         self.vram.lock().clone()
     }
     fn intel_user_backend(&self) -> Option<Arc<dyn crate::intel_gpu_user::UserBackend>> {

@@ -319,7 +319,7 @@ use alloc::vec;
 
 struct FakeBlock {
     #[allow(dead_code)]
-    data: narf_lib::sync::SharedRegistryLock<Vec<u8>>,
+    data: narf_lib::sync::IrqSafeSpinLock<Vec<u8>>,
     lba_size: u32,
     capacity: u64,
 }
@@ -335,7 +335,7 @@ impl FakeBlock {
     #[allow(clippy::new_ret_no_self)]
     fn new(lba_size: u32, cap: u64) -> Arc<dyn narf_block::BlockDeviceSync> {
         Arc::new(Self {
-            data: narf_lib::sync::SharedRegistryLock::new(vec![
+            data: narf_lib::sync::IrqSafeSpinLock::new(vec![
                 0u8;
                 (lba_size as usize) * (cap as usize)
             ]),
@@ -1324,7 +1324,13 @@ fn smoke_sysfs_net_devices_by_name_and_namespace() -> TestResult {
             old.map(|(_, path)| path.clone())
         };
         events
-            .map(|event| (event.action, event.devpath.clone(), old(&event)))
+            .map(|event| {
+                (
+                    event.action,
+                    String::from(event.devpath.as_str()),
+                    old(&event).map(|path| String::from(path.as_str())),
+                )
+            })
             .collect()
     };
     let path = |name: &str| alloc::format!("/devices/virtual/net/{name}");

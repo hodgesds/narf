@@ -56,11 +56,12 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::mem;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_input::evdev::{
     syn, DeviceCaps, DeviceId, EvdevEvent, EventClock, EventType, Reader, ROUTER,
 };
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
 
@@ -136,8 +137,8 @@ impl NodeKey {
 /// device ids monotonically and never recycles them, so a replugged device
 /// gets a fresh node rather than inheriting the previous occupant's uid/gid —
 /// an invariant pinned by `smoke_evdev_device_ids_are_never_recycled`.
-static EVDEV_NODE_META: SharedRegistryLock<Vec<(NodeKey, NodeMeta)>> =
-    SharedRegistryLock::new(Vec::new());
+static EVDEV_NODE_META: IrqSafeSpinLock<TcbVec<(NodeKey, NodeMeta)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 fn node_meta(node: NodeKey) -> NodeMeta {
     EVDEV_NODE_META
@@ -764,10 +765,10 @@ fn input_alias_name(kind: InputAliasKind, caps: &narf_input::evdev::DeviceCaps) 
     }
 }
 
-static INPUT_BY_ID_LINKS: SharedRegistryLock<crate::devfs::DynamicMap> =
-    SharedRegistryLock::new(alloc::collections::BTreeMap::new());
-static INPUT_BY_PATH_LINKS: SharedRegistryLock<crate::devfs::DynamicMap> =
-    SharedRegistryLock::new(alloc::collections::BTreeMap::new());
+static INPUT_BY_ID_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
+    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
+static INPUT_BY_PATH_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
+    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
 
 pub(crate) fn __reset_input_links_for_test() {
     INPUT_BY_ID_LINKS.lock().clear();
@@ -784,7 +785,7 @@ struct DevInputAliasDir {
 }
 
 impl DevInputAliasDir {
-    fn dynamic_map(&self) -> &'static SharedRegistryLock<crate::devfs::DynamicMap> {
+    fn dynamic_map(&self) -> &'static IrqSafeSpinLock<crate::devfs::DynamicMap> {
         match self.kind {
             InputAliasKind::ById => &INPUT_BY_ID_LINKS,
             InputAliasKind::ByPath => &INPUT_BY_PATH_LINKS,

@@ -50,6 +50,7 @@ extern crate alloc as alloc_crate;
 use alloc_crate::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::swap::{SwapBackend, SwapError, SwapSlot};
 use crate::zpool::ZPAGE_SIZE;
@@ -187,7 +188,7 @@ pub fn parse_swap_header(
 
 struct BlockInner {
     /// Populated-slot bitmap, bit `i` = slot `i` holds a page.
-    populated: Vec<u64>,
+    populated: TcbVec<u64>,
     populated_count: usize,
 }
 
@@ -224,10 +225,7 @@ impl<D: SwapBlockIo> BlockSwapBackend<D> {
         let page: &[u8; ZPAGE_SIZE] = page.as_slice().try_into().unwrap();
         let header = parse_swap_header(page, device_pages)?;
         let words = (header.last_page as usize).div_ceil(64);
-        let mut populated = Vec::new();
-        populated
-            .try_reserve_exact(words)
-            .map_err(|_| SwapHeaderError::NoMemory)?;
+        let mut populated = TcbVec::new();
         populated.resize(words, 0u64);
         Ok(Self {
             dev,

@@ -18,13 +18,14 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, VecDeque};
+use crate::tcb_map::TcbMap;
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::pkt_ipv6::{Icmpv6Header, ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST};
 
@@ -58,8 +59,8 @@ struct Sock {
     readiness: Arc<Readiness>,
 }
 
-static SOCKS: SharedRegistryLock<BTreeMap<u32, Arc<SharedRegistryLock<Sock>>>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static SOCKS: IrqSafeSpinLock<TcbMap<u32, Arc<IrqSafeSpinLock<Sock>>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
 /// Open a new ICMPv6 socket in the initial network namespace.
@@ -77,9 +78,7 @@ pub fn open_in(net_ns_id: u64, echo_id: u16) -> u32 {
         echo_id,
         readiness: Arc::new(Readiness::new(crate::raw_sock::POLL_OUT)),
     };
-    SOCKS
-        .lock()
-        .insert(id, Arc::new(SharedRegistryLock::new(s)));
+    SOCKS.lock().insert(id, Arc::new(IrqSafeSpinLock::new(s)));
     id
 }
 
@@ -158,7 +157,7 @@ pub fn on_rx_on(
     code: u8,
     body: &[u8],
 ) {
-    let socks: Vec<Arc<SharedRegistryLock<Sock>>> = SOCKS.lock().values().cloned().collect();
+    let socks: Vec<Arc<IrqSafeSpinLock<Sock>>> = SOCKS.lock().values().cloned().collect();
     let msg = Icmp6Msg {
         src_ip,
         dst_ip,

@@ -94,6 +94,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 /// Suspend / resume handler signature. Driver-supplied,
 /// no-arg, no-state — handlers reach into their own per-device
@@ -332,8 +333,8 @@ fn callback_failed(entry: &DevicePmEntry, phase: Phase, is_async: bool, error: D
 
 /// The tasks that run a device transition now. A list, since the helpers of
 /// an async phase run callbacks beside the coordinator.
-static TRANSITION_TASKS: IrqSafeSpinLock<Vec<narf_scheduler::TaskId>> =
-    IrqSafeSpinLock::new(Vec::new());
+static TRANSITION_TASKS: IrqSafeSpinLock<TcbVec<narf_scheduler::TaskId>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// Marks the current task as one that runs a device transition, until it is
 /// dropped: the coordinator from the first suspend callback to the last
@@ -421,9 +422,9 @@ pub type DevicePmError = DeviceSuspendError;
 #[derive(Clone, Debug, Default)]
 struct Topology {
     /// The bus devices the callbacks act for.
-    devices: Vec<narf_bus::BusAddr>,
+    devices: TcbVec<narf_bus::BusAddr>,
     /// A registration named as this one's parent.
-    parent: Option<String>,
+    parent: Option<TcbString>,
     /// [`set_device_pm_async`] for a registration without a bus device.
     async_opt_in: bool,
 }
@@ -581,7 +582,7 @@ impl DeviceSuspendError {
     }
 }
 
-static REGISTRY: IrqSafeSpinLock<Vec<DevicePmEntry>> = IrqSafeSpinLock::new(Vec::new());
+static REGISTRY: IrqSafeSpinLock<TcbVec<DevicePmEntry>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Register a driver's suspend/resume callbacks. Idempotent on
 /// `name` — re-registering replaces the prior entry so a driver
@@ -692,7 +693,7 @@ pub fn device_pm_add_device(name: &str, addr: narf_bus::BusAddr) -> bool {
 /// registration whose device is not a bus device NARF enumerates, such as a
 /// USB function whose parent is its host controller's registration.
 pub fn set_device_pm_parent(name: &str, parent: &str) -> bool {
-    let parent = String::from(parent);
+    let parent = TcbString::copy_from_str(parent);
     with_topology(name, |t| t.parent = Some(parent))
 }
 
@@ -704,8 +705,8 @@ pub fn set_device_pm_async(name: &str, enable: bool) -> bool {
 }
 
 /// `power.async_suspend` changes made through `power/async`.
-static ASYNC_SUSPEND: IrqSafeSpinLock<Vec<(narf_bus::BusAddr, bool)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static ASYNC_SUSPEND: IrqSafeSpinLock<TcbVec<(narf_bus::BusAddr, bool)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// `device_async_suspend_enabled(dev)` for a bus device: what
 /// `power/async` last set, else the bus default. PCI functions start async
@@ -735,7 +736,7 @@ pub fn __forget_async_suspend_for_test(addr: narf_bus::BusAddr) {
 /// Snapshot of the registry — primarily for diagnostics / the
 /// boot log.
 pub fn registered_devices() -> Vec<DevicePmEntry> {
-    REGISTRY.lock().clone()
+    REGISTRY.lock().iter().cloned().collect()
 }
 
 /// Withdraw a detached device; release the driver's Arc outside the registry lock.
@@ -1115,7 +1116,7 @@ pub fn __test_isolate_registry() -> TestRegistryGuard {
 #[doc(hidden)]
 #[derive(Debug)]
 #[must_use]
-pub struct TestRegistryGuard(Vec<DevicePmEntry>);
+pub struct TestRegistryGuard(TcbVec<DevicePmEntry>);
 
 impl Drop for TestRegistryGuard {
     fn drop(&mut self) {

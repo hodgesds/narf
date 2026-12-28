@@ -30,6 +30,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{compiler_fence, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::iommu::{Bdf, IommuHw, PageTableFormat};
 use crate::IoError;
@@ -171,7 +172,8 @@ static DT_UNIT: IrqSafeSpinLock<Option<DtUnit>> = IrqSafeSpinLock::new(None);
 /// of them, so a second unit's streams cannot bypass in `Blocked`.
 static ALL_UNITS: IrqSafeSpinLock<Vec<DtUnit>> = IrqSafeSpinLock::new(Vec::new());
 /// PCI `iommu-map` ranges: `(rid_base, sid_base, length, rid_mask)`.
-static SID_RANGES: IrqSafeSpinLock<Vec<(u32, u32, u32, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static SID_RANGES: IrqSafeSpinLock<TcbVec<(u32, u32, u32, u32)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// Register the DT-discovered unit (first one wins; multi-unit is a
 /// remainder, as on the AMD-Vi/VT-d paths).
@@ -440,7 +442,9 @@ fn bring_up(regs: Box<dyn SmmuRegs>) -> Result<Smmuv3, EnableError> {
         let order = ((l1_entries * 8).div_ceil(4096)).trailing_zeros() as u8;
         // L1 descriptors start invalid: an unallocated L2 range
         // aborts, exactly like an abort STE.
-        (alloc_zeroed(order)?, alloc::vec![0u64; l1_entries as usize])
+        let mut l2 = TcbVec::new();
+        l2.resize(l1_entries as usize, 0);
+        (alloc_zeroed(order)?, l2)
     } else {
         let strtab_bytes = 64u64 << strtab_log2;
         let order = (strtab_bytes.div_ceil(4096)).trailing_zeros() as u8;
@@ -449,7 +453,7 @@ fn bring_up(regs: Box<dyn SmmuRegs>) -> Result<Smmuv3, EnableError> {
         for i in 0..(1u64 << strtab_log2) {
             write_ste_word(phys, i as u32, 0, STE_0_V | STE_0_CFG_ABORT);
         }
-        (phys, Vec::new())
+        (phys, TcbVec::new())
     };
     // CMDQ: 2^min(IDR1.CMDQS, 10) entries of 16 bytes.
     let cmdqs = ((idr1 >> 21) & 0x1F).min(10);
@@ -539,7 +543,7 @@ pub struct Smmuv3 {
     strtab_log2: u32,
     two_level: bool,
     /// L2 table phys per L1 index (2-level only; 0 = unallocated).
-    l2_tables: IrqSafeSpinLock<Vec<u64>>,
+    l2_tables: IrqSafeSpinLock<TcbVec<u64>>,
     cmdq_phys: u64,
     cmdq_log2: u32,
     prod: IrqSafeSpinLock<u32>,
@@ -560,7 +564,7 @@ pub struct Smmuv3 {
 #[derive(Debug, Default)]
 struct SidOwners {
     /// `(sid, domain_id, root, attached requesters)`.
-    entries: Vec<(u32, u16, u64, u32)>,
+    entries: TcbVec<(u32, u16, u64, u32)>,
 }
 
 impl SidOwners {

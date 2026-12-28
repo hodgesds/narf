@@ -19,7 +19,7 @@
 //! Linux credits up to a bit per event from the timing deltas; NARF credits
 //! nothing.
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 /// The accumulator and how many events it holds since the last fold.
 struct Input {
@@ -65,7 +65,7 @@ impl Input {
     }
 }
 
-static INPUT: SharedRegistryLock<Input> = SharedRegistryLock::new(Input::new());
+static INPUT: IrqSafeSpinLock<Input> = IrqSafeSpinLock::new(Input::new());
 
 /// Mix one device event into the accumulator: `num` names the source
 /// (`0x100 + disk` for a disk), `cycles` is the cycle counter at the event.

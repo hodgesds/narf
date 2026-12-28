@@ -117,6 +117,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_capabilities::{CapKind, CapType, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::bpf_text::{BPF_ARENA_BASE, BPF_ARENA_PML4_SLOT, BPF_TEXT_PML4_SLOT, SLOT_SPAN};
 use crate::{PhysAddr, VirtAddr};
@@ -350,14 +351,14 @@ impl ArenaSlot {
 /// instead of 128 KiB of bitmap.
 #[derive(Debug, Default)]
 struct FreeRanges {
-    runs: Vec<(u64, u64)>,
+    runs: TcbVec<(u64, u64)>,
 }
 
 impl FreeRanges {
     fn new(pages: u64) -> Self {
-        Self {
-            runs: alloc_crate::vec![(0, pages)],
-        }
+        let mut runs = TcbVec::new();
+        runs.push((0, pages));
+        Self { runs }
     }
 
     /// Is `page` still free?
@@ -447,7 +448,7 @@ struct Inner {
     free: FreeRanges,
     /// Populated pages, in population order. Indexed by nothing in
     /// particular — this is the backing store, `free` is the index.
-    frames: Vec<(u64, crate::frame::PhysFrame)>,
+    frames: TcbVec<(u64, crate::frame::PhysFrame)>,
 }
 
 /// A populated arena page: where the kernel sees it, and which frame is under
@@ -545,7 +546,7 @@ impl Arena {
             tag: pick_arena_tag(),
             inner: IrqSafeSpinLock::new(Inner {
                 free: FreeRanges::new(max_pages),
-                frames: Vec::new(),
+                frames: TcbVec::new(),
             }),
         })
     }
@@ -1336,14 +1337,14 @@ mod tests {
         assert!(f.take(4));
         assert!(!f.is_free(4));
         assert_eq!(f.free_pages(), 7);
-        assert_eq!(f.runs, alloc_crate::vec![(0, 4), (5, 8)]);
+        assert_eq!(f.runs.as_slice(), &[(0, 4), (5, 8)]);
         // Taking an already-taken page is a no-op failure, not a corruption.
         assert!(!f.take(4));
         // Head and tail cases.
         assert!(f.take(0));
-        assert_eq!(f.runs, alloc_crate::vec![(1, 4), (5, 8)]);
+        assert_eq!(f.runs.as_slice(), &[(1, 4), (5, 8)]);
         assert!(f.take(7));
-        assert_eq!(f.runs, alloc_crate::vec![(1, 4), (5, 7)]);
+        assert_eq!(f.runs.as_slice(), &[(1, 4), (5, 7)]);
     }
 
     #[test]

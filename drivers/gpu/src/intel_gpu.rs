@@ -70,7 +70,7 @@ pub(crate) mod external_stop;
 use core::sync::atomic::{compiler_fence, Ordering};
 
 use narf_driver_runtime::{
-    map_bar, BusDevice, BusDeviceCap, Cap, Lock as SharedRegistryLock, MmioRegion, Write,
+    map_bar, BusDevice, BusDeviceCap, Cap, Lock as IrqSafeSpinLock, MmioRegion, Write,
 };
 
 use crate::intel_gpu_regions::{self, Region, RegionGeneration, RegionKind};
@@ -368,7 +368,7 @@ pub struct IntelGpu {
     pub gmd_id: Option<u32>,
     display_device: BusDevice,
     display_cap: Cap<BusDeviceCap, Write>,
-    pub active_scanout: narf_lib::sync::SharedRegistryLock<Option<ActiveScanout>>,
+    pub active_scanout: narf_lib::sync::IrqSafeSpinLock<Option<ActiveScanout>>,
     /// Owned scanout backing, set by probe when the allocation
     /// and plane programming succeed. `None` on PTL (display
     /// gated off) or when allocation failed (logged at probe).
@@ -454,7 +454,7 @@ impl IntelGpu {
             gmd_id,
             display_device: *device,
             display_cap: *cap,
-            active_scanout: narf_lib::sync::SharedRegistryLock::new(None),
+            active_scanout: narf_lib::sync::IrqSafeSpinLock::new(None),
             scanout: None,
             firmware_display: false,
             drm_card: None,
@@ -509,7 +509,7 @@ impl IntelGpu {
 
 // ── Driver-match registration ────────────────────────────────────
 
-static CONTROLLER: SharedRegistryLock<Option<IntelGpu>> = SharedRegistryLock::new(None);
+static CONTROLLER: IrqSafeSpinLock<Option<IntelGpu>> = IrqSafeSpinLock::new(None);
 
 // KMS owns the display while its primary plane names a GEM surface. The
 // console's own allocation is retained throughout, never republished as GEM.
@@ -532,7 +532,7 @@ pub fn kms_console_paused() -> bool {
 /// unblank after a blank never ends dark.
 pub fn fbdev_dpms(on: bool) {
     static WANTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
-    static TRANSITION: narf_lib::mutex::SharedMutex<()> = narf_lib::mutex::SharedMutex::new(());
+    static TRANSITION: narf_lib::mutex::Mutex<()> = narf_lib::mutex::Mutex::new(());
     let Some(bar) = with_controller(|gpu| gpu.gtt_mmadr) else {
         return;
     };
@@ -722,8 +722,8 @@ fn route_console_handoff(
     true
 }
 
-static LNL_BOOT_SCANOUT_EXCLUSION: narf_lib::sync::SharedRegistryLock<Option<fn() -> bool>> =
-    narf_lib::sync::SharedRegistryLock::new(None);
+static LNL_BOOT_SCANOUT_EXCLUSION: narf_lib::sync::IrqSafeSpinLock<Option<fn() -> bool>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
 
 /// Install once during trusted early framebuffer initialization. The callback
 /// permanently closes boot-framebuffer/console admission before returning
@@ -1734,12 +1734,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
                 connector_type_id: 1,
                 status: ConnectorStatus::Connected,
                 encoder_id: Some(2),
-                modes: alloc::vec![kms_mode],
+                modes: [kms_mode].into_iter().collect(),
             });
             kms.native.push(NativeOutput {
                 connector: 3,
                 edid: None,
-                timings: alloc::vec::Vec::new(),
+                timings: narf_lib::tcb_arena::TcbVec::new(),
                 color_format: None,
                 broadcast_rgb: Some(0),
                 // Unknown until the panel's EDID/DPCD discovery runs:
@@ -2124,10 +2124,9 @@ pub fn register_pci_driver() {
 
 /// Told when the active Intel scanout appears or goes away.
 pub type ScanoutObserver = fn(Option<narf_graphics_driver::generic::GenericFb>);
-static ACTIVE_GENERIC: SharedRegistryLock<(u64, Option<narf_graphics_driver::generic::GenericFb>)> =
-    SharedRegistryLock::new((0, None));
-static SCANOUT_OBSERVER: SharedRegistryLock<Option<ScanoutObserver>> =
-    SharedRegistryLock::new(None);
+static ACTIVE_GENERIC: IrqSafeSpinLock<(u64, Option<narf_graphics_driver::generic::GenericFb>)> =
+    IrqSafeSpinLock::new((0, None));
+static SCANOUT_OBSERVER: IrqSafeSpinLock<Option<ScanoutObserver>> = IrqSafeSpinLock::new(None);
 
 /// The Intel scanout currently published to the fb console.
 pub fn active_scanout_generic() -> Option<narf_graphics_driver::generic::GenericFb> {
@@ -2402,7 +2401,7 @@ pub(crate) fn with_display_info<R>(f: impl FnOnce(&DisplayInfo) -> R) -> Option<
 type DpSessionState = external_stop::Session<ScanoutAllocation>;
 static NEXT_DP_SESSION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
-static DP_SESSION: SharedRegistryLock<Option<DpSessionState>> = SharedRegistryLock::new(None);
+static DP_SESSION: IrqSafeSpinLock<Option<DpSessionState>> = IrqSafeSpinLock::new(None);
 
 /// Live external-HDMI session state; same shape and
 /// discipline as [`DpSessionState`]. A connector is either
@@ -2422,7 +2421,7 @@ struct HdmiSessionState {
     hdmi_sink: bool,
 }
 
-static HDMI_SESSION: SharedRegistryLock<Option<HdmiSessionState>> = SharedRegistryLock::new(None);
+static HDMI_SESSION: IrqSafeSpinLock<Option<HdmiSessionState>> = IrqSafeSpinLock::new(None);
 
 /// Rocket Lake's owned panel route needs the VBT to declare eDP on port A
 /// (`intel_ddi_init` creates the eDP connector only then); without one the
@@ -2451,10 +2450,10 @@ fn rkl_panel_declared() -> bool {
 /// retirement of a suspend ([`retire_external_sst`]) sleeps while it holds
 /// it, in bounded steps; a synchronous caller waits at most
 /// [`EXTERNAL_PASS_WAIT_MS`].
-static EXTERNAL_PASS: narf_lib::mutex::SharedMutex<()> = narf_lib::mutex::SharedMutex::new(());
+static EXTERNAL_PASS: narf_lib::mutex::Mutex<()> = narf_lib::mutex::Mutex::new(());
 
 /// The held [`EXTERNAL_PASS`].
-pub(crate) type ExternalPass = narf_lib::mutex::SharedMutexGuard<'static, ()>;
+pub(crate) type ExternalPass = narf_lib::mutex::MutexGuard<'static, ()>;
 
 /// How long a synchronous caller waits for another CPU's pass, a modeset
 /// with its link training included.
@@ -2663,8 +2662,8 @@ fn poll_external_hpd<M: crate::intel_gpu_aux::MmioWindow>(
 
 /// The AUX / DDI IO well requests this driver holds for each Gen12 combo
 /// port with a sink attached, indexed by DDI.
-static PORT_WELLS: SharedRegistryLock<[crate::intel_gpu_dp::PortWells; 9]> =
-    SharedRegistryLock::new([crate::intel_gpu_dp::PortWells { aux: 0, ddi: 0 }; 9]);
+static PORT_WELLS: IrqSafeSpinLock<[crate::intel_gpu_dp::PortWells; 9]> =
+    IrqSafeSpinLock::new([crate::intel_gpu_dp::PortWells { aux: 0, ddi: 0 }; 9]);
 
 /// Power the connected port's DDI IO and AUX wells before any session
 /// talks to the sink (Gen12 combo ports; a no-op elsewhere).
@@ -3433,13 +3432,13 @@ fn legacy_external_routes_stopped(bar: &MmioRegion) -> bool {
 
 /// Retained MTL external scanout allocation in Pipe B's window: (BAR
 /// physical base, allocation).
-static MTL_SCANOUT: SharedRegistryLock<Option<(u64, ScanoutAllocation)>> =
-    SharedRegistryLock::new(None);
+static MTL_SCANOUT: IrqSafeSpinLock<Option<(u64, ScanoutAllocation)>> = IrqSafeSpinLock::new(None);
 // Surfaces in Pipe C's and D's windows (keyed by the window's pipe) have
 // separate GGTT and physical backing. A route's publication is its first
 // stream, as with SST.
-static MTL_EXTRA_SCANOUTS: SharedRegistryLock<alloc::vec::Vec<(u64, u8, ScanoutAllocation)>> =
-    SharedRegistryLock::new(alloc::vec::Vec::new());
+static MTL_EXTRA_SCANOUTS: IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<(u64, u8, ScanoutAllocation)>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 /// Serial of the published MTL external image (0 = none published).
 static MTL_PUBLISHED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Serial of the second concurrent route's image (`narf.intel.ext_routes=2`,
@@ -3447,12 +3446,12 @@ static MTL_PUBLISHED: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 static MTL_PUBLISHED_SECOND: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// The image and pipe each route slot last published, so the sibling's
 /// image takes the console back when the active one is withdrawn.
-static MTL_SLOT_IMAGES: SharedRegistryLock<
+static MTL_SLOT_IMAGES: IrqSafeSpinLock<
     [Option<(
         narf_graphics_driver::generic::GenericFb,
         crate::intel_gpu_pipes::Pipe,
     )>; 2],
-> = SharedRegistryLock::new([None, None]);
+> = IrqSafeSpinLock::new([None, None]);
 /// The console GGTT window (`scanout_gtt_offset`) of the next surface the
 /// route owner allocates: that of the Pipe B–D it scans out on, the lowest
 /// free one, which the route's activation (or MST stream) takes next
@@ -3989,7 +3988,7 @@ struct MstSessionState {
     streams: alloc::vec::Vec<MstStreamGlue>,
 }
 
-static MST_SESSION: SharedRegistryLock<Option<MstSessionState>> = SharedRegistryLock::new(None);
+static MST_SESSION: IrqSafeSpinLock<Option<MstSessionState>> = IrqSafeSpinLock::new(None);
 
 /// The DDI the live MST session sits on, if any.
 fn mst_session_ddi() -> Option<crate::intel_gpu_ddi::Ddi> {

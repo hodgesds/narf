@@ -8,10 +8,10 @@
 //! The devices of a namespace a few at a time, for a listing that is made in
 //! pieces, and the numbers that say whether they changed in between.
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::vec::Vec;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{snapshot, NetIfaceSnapshot, IFACES};
 
@@ -28,8 +28,7 @@ pub(crate) enum Counted {
 
 /// Those of each namespace, by [`Counted`]. A namespace that is not in it had no
 /// change.
-static CHANGES: SharedRegistryLock<BTreeMap<u64, [u32; 3]>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static CHANGES: IrqSafeSpinLock<TcbMap<u64, [u32; 3]>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// Something changed in namespace `net_ns_id`. Called behind the change, or with
 /// the lock over it held.

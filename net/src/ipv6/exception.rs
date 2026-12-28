@@ -10,7 +10,7 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::vec::Vec;
 use core::ops::Bound;
 
@@ -24,20 +24,20 @@ type Key = (u64, [u8; 16]);
 #[derive(Debug)]
 pub(crate) struct ExceptionTable<V> {
     /// Each destination's age (its key in `by_age`) and value.
-    entries: BTreeMap<Key, (u64, V)>,
+    entries: TcbMap<Key, (u64, V)>,
     /// (Namespace, age) to destination: each namespace's oldest comes first.
-    by_age: BTreeMap<(u64, u64), [u8; 16]>,
+    by_age: TcbMap<(u64, u64), [u8; 16]>,
     /// Destinations per namespace.
-    held: BTreeMap<u64, usize>,
+    held: TcbMap<u64, usize>,
     next_age: u64,
 }
 
 impl<V> ExceptionTable<V> {
     pub(crate) const fn new() -> Self {
         Self {
-            entries: BTreeMap::new(),
-            by_age: BTreeMap::new(),
-            held: BTreeMap::new(),
+            entries: TcbMap::new(),
+            by_age: TcbMap::new(),
+            held: TcbMap::new(),
             next_age: 0,
         }
     }

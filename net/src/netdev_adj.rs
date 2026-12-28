@@ -33,12 +33,12 @@
 //! Not modelled: the adjacency `private` pointer and lockdep's
 //! `nested_level`.
 
+use crate::tcb_map::TcbMap;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface::{DevUid, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
@@ -94,10 +94,10 @@ impl Node {
     }
 }
 
-type Graph = BTreeMap<DevUid, Node>;
+type Graph = TcbMap<DevUid, Node>;
 
 /// Every device with a neighbour (or a non-initial level), by uid.
-static GRAPH: SharedRegistryLock<Graph> = SharedRegistryLock::new(BTreeMap::new());
+static GRAPH: IrqSafeSpinLock<Graph> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// `struct netdev_notifier_changeupper_info` beyond `info.dev` (the lower
 /// device): the upper device, whether the link is the master link, and
@@ -295,7 +295,7 @@ fn unlink_neighbour(g: &mut Graph, dev: DevUid, upper: DevUid) {
     remove(g, upper, dev, 1, false);
 }
 
-static SYSFS_HOOK: SharedRegistryLock<Option<fn(&str)>> = SharedRegistryLock::new(None);
+static SYSFS_HOOK: IrqSafeSpinLock<Option<fn(&str)>> = IrqSafeSpinLock::new(None);
 
 /// Install what brings the sysfs links of the device named to it up to date.
 pub fn install_sysfs_links_hook(sync: fn(&str)) {
@@ -570,9 +570,9 @@ mod tests {
 
     const PREFIX: &str = "adjtest";
     type Seen = (u32, String, String, bool, bool);
-    static LOG: SharedRegistryLock<Vec<Seen>> = SharedRegistryLock::new(Vec::new());
+    static LOG: IrqSafeSpinLock<Vec<Seen>> = IrqSafeSpinLock::new(Vec::new());
     /// The upper device whose link `veto` refuses, and with which event.
-    static VETO: SharedRegistryLock<Option<(u32, String)>> = SharedRegistryLock::new(None);
+    static VETO: IrqSafeSpinLock<Option<(u32, String)>> = IrqSafeSpinLock::new(None);
 
     fn record(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
         let Some(up) = info.upper else {

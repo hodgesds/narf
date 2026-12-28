@@ -98,7 +98,7 @@ impl Drop for Fixture {
 }
 
 /// A one-page buffer in system memory, and its handle.
-pub(crate) fn page(gem: &GemState) -> (u32, Arc<GemObject>) {
+pub(crate) fn page(gem: &GemState) -> (u32, narf_lib::tcb_arena::TcbArc<GemObject>) {
     let mut create = [0u8; 32];
     create[0..8].copy_from_slice(&GPU_PAGE_SIZE.to_le_bytes());
     create[16..24].copy_from_slice(&u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT).to_le_bytes());

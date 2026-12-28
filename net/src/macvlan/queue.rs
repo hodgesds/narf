@@ -77,7 +77,7 @@ fn macvlan_process_broadcast(_: WorkRef) {
 fn process_broadcasts() {
     for port in ports() {
         let list = core::mem::take(&mut *port.bc_queue.lock());
-        for queued in list {
+        for queued in list.iter() {
             let skb = Skb {
                 frame: &queued.frame,
                 meta: queued.meta,

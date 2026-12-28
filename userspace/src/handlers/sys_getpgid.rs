@@ -24,5 +24,7 @@ pub(crate) fn sys_getpgid(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(ESRCH));
         return;
     };
-    ctx.set_return(SyscallReturn::ok(pgid_to_user(read_pgid(process_state_key(target)))));
+    ctx.set_return(SyscallReturn::ok(pgid_to_user(read_pgid(
+        process_state_key(target),
+    ))));
 }

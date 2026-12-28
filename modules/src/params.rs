@@ -12,8 +12,7 @@
 //! mirror under `/sys/module/<name>/parameters/<param>` so an
 //! operator can tune the value at runtime.
 
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
+use alloc::string::String;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -21,33 +20,33 @@ use narf_lib::sync::IrqSafeSpinLock;
 /// responsible for parsing into whatever Rust type it expects.
 #[derive(Debug)]
 pub struct ParamSlot {
-    pub name: String,
+    pub name: narf_lib::tcb_arena::TcbString,
     /// Current text value (most recent write wins).
-    pub value: IrqSafeSpinLock<String>,
+    pub value: IrqSafeSpinLock<narf_lib::tcb_arena::TcbString>,
 }
 
 impl ParamSlot {
-    pub fn new(name: impl Into<String>, initial: impl Into<String>) -> Self {
+    pub fn new(name: &str, initial: &str) -> Self {
         Self {
-            name: name.into(),
-            value: IrqSafeSpinLock::new(initial.into()),
+            name: narf_lib::tcb_arena::TcbString::copy_from_str(name),
+            value: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbString::copy_from_str(initial)),
         }
     }
 
     pub fn read(&self) -> String {
-        self.value.lock().clone()
+        String::from(self.value.lock().as_str())
     }
 
     pub fn write(&self, s: &str) {
-        *self.value.lock() = s.to_string();
+        *self.value.lock() = narf_lib::tcb_arena::TcbString::copy_from_str(s);
     }
 }
 
 /// Parse a `.narf_kparams` section's bytes into a Vec of slots.
 /// Format: one `key=value` per line; blank and `#`-prefixed lines
 /// are ignored.
-pub fn parse_section(bytes: &[u8]) -> Vec<ParamSlot> {
-    let mut out = Vec::new();
+pub fn parse_section(bytes: &[u8]) -> narf_lib::tcb_arena::TcbVec<ParamSlot> {
+    let mut out = narf_lib::tcb_arena::TcbVec::new();
     let s = match core::str::from_utf8(bytes) {
         Ok(s) => s,
         Err(_) => return out,

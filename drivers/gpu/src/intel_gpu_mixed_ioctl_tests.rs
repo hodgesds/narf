@@ -6,7 +6,6 @@
 //! The native device executes actual command pages; time/register IO are modeled.
 use super::*;
 use crate::intel_gpu_color::{GAMMA, MODE};
-use alloc::sync::Weak;
 use core::pin::Pin;
 
 const SURF: u64 = 0x7019c;
@@ -23,7 +22,10 @@ fn mixed_request(cpu: &Cpu, fb: u32, ctm: u32, gamma: u32, flags: u32) {
     cpu.write(216, &u64::from(fb).to_le_bytes()).unwrap();
     cpu.write(224, &1u64.to_le_bytes()).unwrap();
 }
-fn weak(mode: &ModeState, fb: u32) -> Weak<crate::intel_gpu_gem::GemObject> {
+fn weak(
+    mode: &ModeState,
+    fb: u32,
+) -> narf_lib::tcb_arena::TcbWeak<crate::intel_gpu_gem::GemObject> {
     Arc::downgrade(
         &mode
             .lock()

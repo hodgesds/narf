@@ -9,7 +9,7 @@
 //! effective node mask here; the userspace page-fault bridge reads it when
 //! resolving `set_mempolicy` / `mbind`.
 
-use alloc::collections::BTreeMap;
+use crate::tcb::ArenaMap;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::sync::SharedRegistryLock;
@@ -17,9 +17,9 @@ use narf_lib::sync::SharedRegistryLock;
 /// No cgroup constraint: all node bits accepted by the memory layer.
 pub const ALL_NUMA_NODES: u64 = u64::MAX;
 
-const NEW_MEMS_SHARD: SharedRegistryLock<Option<BTreeMap<u64, u64>>> =
+const NEW_MEMS_SHARD: SharedRegistryLock<Option<ArenaMap<u64, u64>>> =
     SharedRegistryLock::new(None);
-static TASK_MEMS_ALLOWED: [SharedRegistryLock<Option<BTreeMap<u64, u64>>>;
+static TASK_MEMS_ALLOWED: [SharedRegistryLock<Option<ArenaMap<u64, u64>>>;
     narf_lib::percpu::MAX_CPUS] = [NEW_MEMS_SHARD; narf_lib::percpu::MAX_CPUS];
 /// Monotonic fast-path gate. A false value proves no restrictive task mask has
 /// ever been published, so the default lookup cannot find anything but
@@ -44,7 +44,7 @@ pub fn set_task_mems_allowed(task: u64, mask: u64) {
     }
     TASK_MEMS_ALLOWED[shard(task)]
         .lock()
-        .get_or_insert_with(BTreeMap::new)
+        .get_or_insert_with(ArenaMap::new)
         .insert(task, allowed);
 }
 

@@ -81,7 +81,7 @@ pub(crate) static WALK_PROBE: SharedRegistryLock<Option<Arc<dyn Fn() + Send + Sy
 /// `table_objects`' snapshot; everything counted here is counted with it
 /// free, so a reader of fdinfo or a failure report never holds up the
 /// open's own handle lookups.
-fn open_usage(table: &Arc<GemTable>) -> OpenUsage {
+fn open_usage(table: &narf_lib::tcb_arena::TcbArc<GemTable>) -> OpenUsage {
     let objects = table_objects(core::slice::from_ref(table));
     #[cfg(feature = "kernel-test")]
     {
@@ -126,7 +126,7 @@ fn open_usage(table: &Arc<GemTable>) -> OpenUsage {
 
 /// Every open of `card` that holds a handle table, largest holder first.
 pub(crate) fn opens(card: u32) -> Vec<OpenUsage> {
-    let tables: Vec<Arc<GemTable>> = GEM_TABLES
+    let tables: Vec<narf_lib::tcb_arena::TcbArc<GemTable>> = GEM_TABLES
         .lock()
         .iter()
         .filter(|(c, _)| *c == card)

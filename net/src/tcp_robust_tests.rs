@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 use core::net::SocketAddr;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::arp_cache;
 use crate::iface;
@@ -39,7 +39,7 @@ use crate::tcp::recovery::{CaState, XmitTimer};
 use crate::tcp::sack::SackBlock;
 use crate::tcp::state_machine::TcpState;
 
-static CAPTURE: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
+static CAPTURE: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
 
 fn capture_send(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     CAPTURE.lock().push(frame.to_vec());
@@ -2331,12 +2331,12 @@ type PeerSegment = ([u8; 4], [u8; 4], Vec<u8>);
 #[derive(Debug)]
 struct FakeNic {
     queue: Arc<TxQueue>,
-    ring: SharedRegistryLock<FakeRing>,
+    ring: IrqSafeSpinLock<FakeRing>,
     /// A connection to resume from inside the next transmit, the way an
     /// acknowledgement processed during the send re-enters the sender.
     reenter: ::core::sync::atomic::AtomicU32,
     /// The queue object after a resize; `queue` is then the stale one.
-    replacement: SharedRegistryLock<Option<Arc<TxQueue>>>,
+    replacement: IrqSafeSpinLock<Option<Arc<TxQueue>>>,
     /// Frames offered, accepted or not.
     offers: ::core::sync::atomic::AtomicU32,
     /// Answer `Busy` without stopping the queue: a driver breaking the
@@ -2344,12 +2344,12 @@ struct FakeNic {
     busy_unstopped: ::core::sync::atomic::AtomicBool,
     /// A segment the peer delivers right after the next accepted frame:
     /// its ACK overtakes the sender's own bookkeeping for that frame.
-    on_accept: SharedRegistryLock<Option<PeerSegment>>,
+    on_accept: IrqSafeSpinLock<Option<PeerSegment>>,
     /// Refuse, once, the frame that starts at this sequence number.
     refuse_seq: ::core::sync::atomic::AtomicU32,
     /// A segment `(src, dst, bytes)` the peer delivers during that refusal:
     /// after the device said no, before the sender takes its lock again.
-    on_refuse: SharedRegistryLock<Option<PeerSegment>>,
+    on_refuse: IrqSafeSpinLock<Option<PeerSegment>>,
 }
 
 impl FakeNic {
@@ -2359,14 +2359,14 @@ impl FakeNic {
                 ring_len: FAKE_RING_LEN,
                 max_frame_descs: 2,
             }),
-            ring: SharedRegistryLock::new(FakeRing::default()),
+            ring: IrqSafeSpinLock::new(FakeRing::default()),
             reenter: ::core::sync::atomic::AtomicU32::new(0),
-            replacement: SharedRegistryLock::new(None),
+            replacement: IrqSafeSpinLock::new(None),
             offers: ::core::sync::atomic::AtomicU32::new(0),
             busy_unstopped: ::core::sync::atomic::AtomicBool::new(false),
-            on_accept: SharedRegistryLock::new(None),
+            on_accept: IrqSafeSpinLock::new(None),
             refuse_seq: ::core::sync::atomic::AtomicU32::new(0),
-            on_refuse: SharedRegistryLock::new(None),
+            on_refuse: IrqSafeSpinLock::new(None),
         })
     }
     fn free(ring: &FakeRing) -> u32 {

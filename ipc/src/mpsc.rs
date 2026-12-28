@@ -19,8 +19,6 @@
 //! the slot-sequence reclaim path. For now this is the simplest
 //! correct structural shape.
 
-use alloc::collections::VecDeque;
-use alloc::sync::Arc;
 use core::future::Future;
 use core::marker::PhantomData;
 use core::pin::Pin;
@@ -28,6 +26,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbDeque};
 
 /// Errors a non-blocking send can return.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -46,7 +45,7 @@ pub enum MpscRecvError {
 }
 
 struct Inner<T> {
-    q: IrqSafeSpinLock<VecDeque<T>>,
+    q: IrqSafeSpinLock<TcbDeque<T>>,
     cap: usize,
     closed: AtomicBool,
     consumer_waker: IrqSafeSpinLock<Option<Waker>>,
@@ -65,7 +64,7 @@ impl<T> core::fmt::Debug for Inner<T> {
 /// Producer handle. `Clone` so N tasks can hold a producer each.
 #[derive(Debug)]
 pub struct MpscProducer<T> {
-    inner: Arc<Inner<T>>,
+    inner: TcbArc<Inner<T>>,
     /// Present on at least one producer until every producer drops;
     /// when the count goes to zero we flip `closed` and wake the
     /// consumer.
@@ -86,7 +85,7 @@ unsafe impl<T: Send> Sync for MpscProducer<T> {}
 impl<T> Clone for MpscProducer<T> {
     fn clone(&self) -> Self {
         Self {
-            inner: Arc::clone(&self.inner),
+            inner: self.inner.clone(),
             _not_sync_hint: PhantomData,
         }
     }
@@ -120,7 +119,7 @@ impl<T> MpscProducer<T> {
 /// Consumer handle — single-threaded by construction.
 #[derive(Debug)]
 pub struct MpscConsumer<T> {
-    inner: Arc<Inner<T>>,
+    inner: TcbArc<Inner<T>>,
     _not_sync: PhantomData<*const ()>,
 }
 
@@ -204,8 +203,8 @@ impl<T> Drop for MpscConsumer<T> {
 /// zero capacity.
 pub fn mpsc_channel<T>(cap: usize) -> (MpscProducer<T>, MpscConsumer<T>) {
     assert!(cap > 0, "mpsc_channel cap must be non-zero");
-    let inner = Arc::new(Inner {
-        q: IrqSafeSpinLock::new(VecDeque::with_capacity(cap)),
+    let inner = TcbArc::new(Inner {
+        q: IrqSafeSpinLock::new(TcbDeque::new()),
         cap,
         closed: AtomicBool::new(false),
         consumer_waker: IrqSafeSpinLock::new(None),
@@ -213,7 +212,7 @@ pub fn mpsc_channel<T>(cap: usize) -> (MpscProducer<T>, MpscConsumer<T>) {
     });
     (
         MpscProducer {
-            inner: Arc::clone(&inner),
+            inner: inner.clone(),
             _not_sync_hint: PhantomData,
         },
         MpscConsumer {

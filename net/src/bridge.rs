@@ -31,13 +31,14 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbString};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::l2_fdb::{self, Fdb, FdbLimits};
@@ -139,7 +140,7 @@ pub const BR_STATE_BLOCKING: u8 = 4;
 #[derive(Clone, Debug)]
 struct Port {
     uid: DevUid,
-    name: String,
+    name: TcbString,
     /// `p->port_no`.
     port_no: u16,
     state: u8,
@@ -169,7 +170,7 @@ struct Port {
 #[derive(Clone, Debug)]
 struct Bridge {
     id: u64,
-    name: String,
+    name: TcbString,
     /// `br->dev->flags & IFF_UP`.
     up: bool,
     /// `BR_KERNEL_STP`, else `BR_NO_STP`.
@@ -201,14 +202,14 @@ struct Bridge {
     mcast_querier: u8,
     vlan_filtering: u8,
     vlan_default_pvid: u16,
-    ports: Vec<Port>,
+    ports: TcbVec<Port>,
     /// `br->fdb_hash_tbl`: MAC to port. Shared with the per-frame copies of this
     /// structure.
-    fdb: Arc<Fdb<DevUid>>,
+    fdb: TcbArc<Fdb<DevUid>>,
     /// `br->fdb_max_learned`; 0 is no limit.
     fdb_max_learned: u32,
     /// `br->mdb_hash_tbl`, shared likewise.
-    mdb: Arc<Mdb>,
+    mdb: TcbArc<Mdb>,
 }
 
 impl Bridge {
@@ -220,7 +221,7 @@ impl Bridge {
         bridge_id[2..].copy_from_slice(&mac);
         Self {
             id,
-            name: String::from(name),
+            name: TcbString::copy_from_str(name),
             up: false,
             stp: false,
             bridge_id,
@@ -242,10 +243,10 @@ impl Bridge {
             mcast_querier: 0,
             vlan_filtering: 0,
             vlan_default_pvid: 1,
-            ports: Vec::new(),
-            fdb: Arc::new(Fdb::new()),
+            ports: TcbVec::new(),
+            fdb: TcbArc::new(Fdb::new()),
             fdb_max_learned: 0,
-            mdb: Arc::new(Mdb::new()),
+            mdb: TcbArc::new(Mdb::new()),
         }
     }
 
@@ -262,14 +263,14 @@ impl Bridge {
 /// The ports a report for a group came from, with the time of the last
 /// one (monotonic milliseconds) and whether an administrator put the
 /// port in the group (`MDB_PERMANENT`, which does not age).
-type Members = Vec<(DevUid, u64, bool)>;
+type Members = TcbVec<(DevUid, u64, bool)>;
 
 /// Multicast snooping: the known groups, by group address as Linux
 /// keeps them (`br_mdb_entry`); a frame's group MAC finds its groups
 /// by the address it was derived from.
 #[derive(Debug)]
 struct Mdb {
-    groups: SharedRegistryLock<BTreeMap<[u8; 4], Members>>,
+    groups: IrqSafeSpinLock<TcbMap<[u8; 4], Members>>,
 }
 
 /// The group MAC of an IPv4 multicast group.
@@ -280,7 +281,7 @@ fn group_mac(group: &[u8; 4]) -> [u8; 6] {
 impl Mdb {
     fn new() -> Self {
         Self {
-            groups: SharedRegistryLock::new(BTreeMap::new()),
+            groups: IrqSafeSpinLock::new(TcbMap::new()),
         }
     }
 
@@ -330,7 +331,7 @@ impl Mdb {
         if groups.len() >= MCAST_HASH_MAX {
             return false;
         }
-        groups.insert(group, alloc::vec![(port, now_ms, permanent)]);
+        groups.insert(group, [(port, now_ms, permanent)].into_iter().collect());
         true
     }
 
@@ -392,7 +393,7 @@ impl Mdb {
     }
 }
 
-static BRIDGES: SharedRegistryLock<Vec<Bridge>> = SharedRegistryLock::new(Vec::new());
+static BRIDGES: IrqSafeSpinLock<TcbVec<Bridge>> = IrqSafeSpinLock::new(TcbVec::new());
 static NR_BRIDGES: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -411,7 +412,11 @@ pub(crate) fn has_ip(net_ns_id: u64, ip: [u8; 4]) -> bool {
     if !active() {
         return false;
     }
-    let names: Vec<String> = BRIDGES.lock().iter().map(|b| b.name.clone()).collect();
+    let names: Vec<String> = BRIDGES
+        .lock()
+        .iter()
+        .map(|b| String::from(b.name.as_str()))
+        .collect();
     names.iter().any(|name| {
         let mut addrs = iface::get_addrs(name).into_iter();
         addrs.any(|(addr, _)| addr.0 == ip) && iface::lookup_in(net_ns_id, name).is_some()
@@ -427,7 +432,7 @@ pub fn bridge_of_port(name: &str) -> Option<String> {
         .lock()
         .iter()
         .find(|b| b.ports.iter().any(|p| p.name == name))
-        .map(|b| b.name.clone())
+        .map(|b| String::from(b.name.as_str()))
 }
 
 fn bridge_by_name(name: &str) -> Option<Bridge> {
@@ -642,7 +647,7 @@ fn bridge_changelink(name: &str, data: Option<&[u8]>) -> Result<(), i32> {
 /// `br_dev_delete`: the ports leave, and the bridge keeps its address.
 fn bridge_dellink(name: &str) -> Result<(), i32> {
     let bridge = bridge_by_name(name).ok_or(ENODEV)?;
-    for port in &bridge.ports {
+    for port in bridge.ports.iter() {
         let _ = del_nbp(name, &port.name, true);
     }
     {
@@ -1049,7 +1054,7 @@ fn forward(bridge: &Bridge, frame: &[u8], ingress: DevUid, meta: crate::TxMeta) 
                 _ => port::BR_FLOOD,
             };
             let always = members.is_some() || (ingress == DevUid::NONE && flag != port::BR_FLOOD);
-            for port in &bridge.ports {
+            for port in bridge.ports.iter() {
                 if !(always || port.has(flag)) || !should_deliver(port, ingress, isolated) {
                     continue;
                 }
@@ -1233,7 +1238,11 @@ fn bridge_open_stop(name: &str, up: bool) -> Result<(), i32> {
 /// Every bridge, for tests.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    let names: Vec<String> = BRIDGES.lock().iter().map(|b| b.name.clone()).collect();
+    let names: Vec<String> = BRIDGES
+        .lock()
+        .iter()
+        .map(|b| String::from(b.name.as_str()))
+        .collect();
     for name in names {
         let _ = bridge_dellink(&name);
     }
@@ -1282,7 +1291,7 @@ pub fn fdb_add(bridge_name: &str, mac: [u8; 6], port: DevUid, is_static: bool) -
 }
 
 /// The table of a bridge.
-fn fdb_of(bridge_name: &str) -> Option<Arc<Fdb<DevUid>>> {
+fn fdb_of(bridge_name: &str) -> Option<TcbArc<Fdb<DevUid>>> {
     BRIDGES
         .lock()
         .iter()
@@ -1311,7 +1320,7 @@ pub fn fdb_dump(bridge_name: &str) -> Vec<([u8; 6], DevUid, bool)> {
 }
 
 /// The multicast table of a bridge.
-fn mdb_of(bridge_name: &str) -> Option<Arc<Mdb>> {
+fn mdb_of(bridge_name: &str) -> Option<TcbArc<Mdb>> {
     BRIDGES
         .lock()
         .iter()
@@ -1430,8 +1439,11 @@ mod kernel_smoke {
                 (dummy.newlink)(&req, None).map_err(|_| "no dummy")?;
             }
             let numbers = || -> Vec<(String, u16)> {
-                let ports = bridge_by_name(NAME).map_or_else(Vec::new, |bridge| bridge.ports);
-                ports.into_iter().map(|p| (p.name, p.port_no)).collect()
+                let ports = bridge_by_name(NAME).map_or_else(TcbVec::new, |bridge| bridge.ports);
+                ports
+                    .into_iter()
+                    .map(|p| (String::from(p.name.as_str()), p.port_no))
+                    .collect()
             };
             let named = |name: &str, number| (String::from(name), number);
             add_port(NAME, PORTS[0]).map_err(|_| "the first port refused")?;

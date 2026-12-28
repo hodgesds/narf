@@ -51,7 +51,6 @@
 
 use super::gem::GemHandle;
 use crate::dmabuf::DmaBuf;
-use alloc::vec::Vec;
 
 // ── Errors ─────────────────────────────────────────────────────────────
 
@@ -95,7 +94,7 @@ const PRIME_FD_BASE: i32 = 4096;
 /// Linux equivalent: `struct drm_prime_file_private`.
 #[derive(Debug, Default)]
 pub struct PrimeTable {
-    bindings: Vec<PrimeBinding>,
+    bindings: narf_lib::tcb_arena::TcbVec<PrimeBinding>,
     /// Next fd to allocate.  Wraps at i32::MAX (we expect the table
     /// cap to bite first).
     next_fd: i32,
@@ -105,7 +104,7 @@ impl PrimeTable {
     /// New empty table.
     pub fn new() -> Self {
         PrimeTable {
-            bindings: Vec::new(),
+            bindings: narf_lib::tcb_arena::TcbVec::new(),
             next_fd: PRIME_FD_BASE,
         }
     }

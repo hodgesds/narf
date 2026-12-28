@@ -5,6 +5,7 @@
 //! Linux ethtool ioctl wire codec. All user access and CAP_NET_ADMIN checks
 //! remain in userspace/; this bounded codec calls native device controls.
 use crate::nic::{self, Pause};
+use narf_lib::tcb_arena::TcbVec;
 pub(crate) mod features;
 mod genl;
 pub use genl::{
@@ -1249,12 +1250,12 @@ fn rxfh_indir(
 
 /// Interfaces with an identify window running (`dev->ethtool->phys_id_busy`)
 /// and the window's cancel flag.
-static PHYS_ID_BUSY: narf_lib::sync::SharedRegistryLock<
-    alloc::vec::Vec<(
+static PHYS_ID_BUSY: narf_lib::sync::IrqSafeSpinLock<
+    TcbVec<(
         alloc::string::String,
         alloc::sync::Arc<core::sync::atomic::AtomicBool>,
     )>,
-> = narf_lib::sync::SharedRegistryLock::new(alloc::vec::Vec::new());
+> = narf_lib::sync::IrqSafeSpinLock::new(TcbVec::new());
 
 fn phys_id_claim(name: &str) -> nic::Result<alloc::sync::Arc<core::sync::atomic::AtomicBool>> {
     let mut busy = PHYS_ID_BUSY.lock();

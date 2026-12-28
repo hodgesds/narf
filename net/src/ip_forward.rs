@@ -47,7 +47,7 @@
 
 use alloc::vec::Vec;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv4 as sysctl;
 use narf_scheduler::narf_time;
 
@@ -561,7 +561,7 @@ struct RedirectPeer {
     last_ns: u64,
 }
 
-static REDIRECT_LOG: SharedRegistryLock<[RedirectPeer; REDIRECT_PEERS]> = SharedRegistryLock::new(
+static REDIRECT_LOG: IrqSafeSpinLock<[RedirectPeer; REDIRECT_PEERS]> = IrqSafeSpinLock::new(
     [RedirectPeer {
         addr: [0, 0, 0, 0],
         count: 0,

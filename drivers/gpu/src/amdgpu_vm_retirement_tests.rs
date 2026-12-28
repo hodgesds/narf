@@ -33,7 +33,7 @@ impl crate::amdgpu_cs::Submitter for Engine {
         &'a self,
         _: &'a VmState,
         _: &'a crate::amdgpu_cs::Submission,
-        _: &'a Arc<crate::amdgpu_ctx::Health>,
+        _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
         _: &'a [Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         self.submitted.fetch_add(1, Ordering::AcqRel);

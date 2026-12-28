@@ -11,7 +11,7 @@ use crate::{
 };
 use alloc::{sync::Arc, vec, vec::Vec};
 use narf_filesystem::{DrmFence, FsError, IoctlContext};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 /// I915_EXEC_FENCE_WAIT / I915_EXEC_FENCE_SIGNAL; every other bit is
 /// __I915_EXEC_FENCE_UNKNOWN_FLAGS.
@@ -54,11 +54,11 @@ pub(crate) struct SyncRequest {
     /// eb->num_fences: entries added so far (a skipped entry is not).
     fences: u64,
     dependencies: Vec<Dependency>,
-    signals: Vec<(Arc<SyncObjCore>, u64)>,
+    signals: Vec<(narf_lib::tcb_arena::TcbArc<SyncObjCore>, u64)>,
 }
 pub(crate) struct Resolved {
     dependencies: Vec<Dependency>,
-    signals: Vec<(Arc<SyncObjCore>, u64)>,
+    signals: Vec<(narf_lib::tcb_arena::TcbArc<SyncObjCore>, u64)>,
 }
 
 fn read(user: &dyn IoctlContext, address: u64, bytes: usize) -> Result<Vec<u8>, FsError> {
@@ -94,9 +94,9 @@ fn access_ok(address: u64, size: u64) -> bool {
 
 /// drm_syncobj_find: the object behind `handle`, referenced; -ENOENT.
 fn find(
-    table: &SharedRegistryLock<SyncObjTable>,
+    table: &IrqSafeSpinLock<SyncObjTable>,
     handle: u32,
-) -> Result<Arc<SyncObjCore>, FsError> {
+) -> Result<narf_lib::tcb_arena::TcbArc<SyncObjCore>, FsError> {
     let core = table.lock().get(handle).map(|object| object.core().clone());
     core.map_err(|_| FsError::NotFound)
 }
@@ -110,7 +110,7 @@ impl SyncRequest {
     pub fn read(
         user: &dyn IoctlContext,
         wire: &[u8; 64],
-        table: &SharedRegistryLock<SyncObjTable>,
+        table: &IrqSafeSpinLock<SyncObjTable>,
     ) -> Result<Self, FsError> {
         let flags = u64_at(wire, 40);
         let array = flags & abi::EXEC_FENCE_ARRAY != 0;
@@ -196,7 +196,7 @@ impl SyncRequest {
     /// signal_fence_array signals every SIGNAL entry (point 0: replace).
     fn add(
         &mut self,
-        core: Arc<SyncObjCore>,
+        core: narf_lib::tcb_arena::TcbArc<SyncObjCore>,
         flags: u32,
         fence: Option<Arc<dyn so::DmaFence>>,
         point: u64,
@@ -218,7 +218,7 @@ impl SyncRequest {
     fn timeline(
         &mut self,
         user: &dyn IoctlContext,
-        table: &SharedRegistryLock<SyncObjTable>,
+        table: &IrqSafeSpinLock<SyncObjTable>,
         ext: &[u8],
     ) -> Result<(), FsError> {
         let entries = u64_at(ext, 32);
@@ -274,7 +274,7 @@ impl SyncRequest {
     fn binary(
         &mut self,
         user: &dyn IoctlContext,
-        table: &SharedRegistryLock<SyncObjTable>,
+        table: &IrqSafeSpinLock<SyncObjTable>,
         array: u64,
         count: u32,
     ) -> Result<(), FsError> {
@@ -319,11 +319,11 @@ impl Resolved {
             narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
         }
     }
-    pub fn publish(self, fence: Arc<CompletionFence>) {
+    pub fn publish(self, fence: narf_lib::tcb_arena::TcbArc<CompletionFence>) {
         if self.signals.is_empty() {
             return;
         }
-        let fence = so::from_drm_leaves(vec![fence]);
+        let fence = so::from_drm_leaves(vec![CompletionFence::as_drm_fence(&fence)]);
         for (core, point) in self.signals {
             if point == 0 {
                 core.replace_fence(Some(fence.clone()));

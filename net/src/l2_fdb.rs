@@ -14,11 +14,11 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time;
 use narf_scheduler::workqueue;
 
@@ -57,7 +57,7 @@ pub(crate) struct FdbEntry<D> {
 
 #[derive(Debug)]
 struct Table<D> {
-    entries: BTreeMap<[u8; 6], FdbEntry<D>>,
+    entries: TcbMap<[u8; 6], FdbEntry<D>>,
     /// Entries that are not static (`br->fdb_n_learned`).
     learned: usize,
 }
@@ -73,7 +73,7 @@ pub(crate) struct FdbLimits {
 
 #[derive(Debug)]
 pub(crate) struct Fdb<D> {
-    table: SharedRegistryLock<Table<D>>,
+    table: IrqSafeSpinLock<Table<D>>,
 }
 
 /// The clock of [`Fdb::learn`] and [`Fdb::age`].
@@ -85,8 +85,8 @@ impl<D: Copy> Fdb<D> {
     pub(crate) fn new() -> Self {
         TABLES.fetch_add(1, Ordering::Relaxed);
         Self {
-            table: SharedRegistryLock::new(Table {
-                entries: BTreeMap::new(),
+            table: IrqSafeSpinLock::new(Table {
+                entries: TcbMap::new(),
                 learned: 0,
             }),
         }

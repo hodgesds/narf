@@ -11,7 +11,7 @@
 //! a group share one default domain, with reference counting so
 //! the domain lives until the last function detaches.
 
-use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
 /// One device's group membership.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +36,7 @@ pub struct SharedDomain {
 /// Group-keyed domain registry.
 #[derive(Clone, Debug, Default)]
 pub struct GroupDomains {
-    domains: Vec<SharedDomain>,
+    domains: TcbVec<SharedDomain>,
     next_id: u32,
 }
 

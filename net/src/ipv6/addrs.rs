@@ -28,6 +28,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::errno::ENOBUFS;
 
@@ -38,7 +39,7 @@ use crate::per_net::PerNet;
 
 use super::route::{self, Route};
 use crate::netlink_route::{RTM_DELADDR, RTM_DELROUTE, RTM_NEWADDR, RTM_NEWROUTE, RTN_UNICAST};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 /// IPv6 address state (RFC 4862 §5.5.4).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -221,7 +222,7 @@ const DAD_WAIT_NS: u64 = 1_000_000_000;
 /// nodes have them.
 const REGEN_MAX_RETRY: u8 = 3;
 
-static ADDRS: PerNet<Vec<NamespacedAddr>> = PerNet::new(Vec::new());
+static ADDRS: PerNet<TcbVec<NamespacedAddr>> = PerNet::new(TcbVec::new());
 
 /// `MIN_VALID_LIFETIME`: an advertisement does not shorten the life left to
 /// an address below two hours (RFC 4862 §5.5.3 e).
@@ -539,8 +540,8 @@ fn dad_run(net_ns_id: u64, iface: &str) {
 
 /// The devices that lost a link-local address when they were set down, by
 /// namespace and name.
-static LINK_LOCAL_LOST: SharedRegistryLock<Vec<(u64, String)>> =
-    SharedRegistryLock::new(Vec::new());
+static LINK_LOCAL_LOST: IrqSafeSpinLock<TcbVec<(u64, String)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// `addrconf_ifdown` for NETDEV_DOWN: the routes out of `iface` go and its
 /// neighbours are forgotten (`rt6_disable_ip`), and its addresses go too. Where
@@ -553,22 +554,30 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
     let keeps = narf_lib::sysctl::ipv6::keep_addr_on_down(iface);
     let dad = Dad::begin(iface, true, 0);
     let mut gone = Vec::new();
-    ADDRS.of(net_ns_id).lock().retain_mut(|e| {
-        if e.addr.iface != iface {
-            return true;
+    {
+        let table = ADDRS.of(net_ns_id);
+        let mut addrs = table.lock();
+        let mut at = 0;
+        while at < addrs.len() {
+            let e = &mut addrs.as_mut_slice()[at];
+            if e.addr.iface != iface {
+                at += 1;
+                continue;
+            }
+            // `addr_is_local`.
+            let local = matches!(e.addr.scope, AddrScope::LinkLocal | AddrScope::Host);
+            if !keeps || local || !e.addr.permanent() {
+                gone.push(e.addr.clone());
+                addrs.remove(at);
+                continue;
+            }
+            if dad.is_some() && !e.nodad {
+                e.dad = dad;
+                e.addr.state = AddrState::Tentative;
+            }
+            at += 1;
         }
-        // `addr_is_local`.
-        let local = matches!(e.addr.scope, AddrScope::LinkLocal | AddrScope::Host);
-        if !keeps || local || !e.addr.permanent() {
-            gone.push(e.addr.clone());
-            return false;
-        }
-        if dad.is_some() && !e.nodad {
-            e.dad = dad;
-            e.addr.state = AddrState::Tentative;
-        }
-        true
-    });
+    }
     changed(net_ns_id, Counted::Ipv6);
     if gone.iter().any(|addr| addr.scope == AddrScope::LinkLocal) {
         let mut lost = LINK_LOCAL_LOST.lock();
@@ -1367,5 +1376,5 @@ pub fn slaac_compose(prefix: &[u8; 16], prefix_len: u8, iid: &[u8; 8]) -> [u8; 1
 /// Reset the registry. Test-only.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    ADDRS.for_each(Vec::clear);
+    ADDRS.for_each(|addrs| addrs.clear());
 }

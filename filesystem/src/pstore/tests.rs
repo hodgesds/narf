@@ -20,7 +20,7 @@ use narf_efi::runtime::{
 };
 use narf_efi::variable::{Guid, EFI_GLOBAL_VARIABLE};
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::efi::{EfiVars, Name, MIN_RESERVE};
 use super::fs::{kmsg_bytes_option, PstoreFs};
@@ -37,12 +37,12 @@ struct Store {
 
 /// A variable store in memory. Its clones are the same store.
 #[derive(Clone)]
-struct Fake(Arc<SharedRegistryLock<Store>>);
+struct Fake(Arc<IrqSafeSpinLock<Store>>);
 
 impl Fake {
     fn new(free: Result<u64, EfiStatus>) -> Self {
         let vars = Vec::new();
-        Self(Arc::new(SharedRegistryLock::new(Store { vars, free })))
+        Self(Arc::new(IrqSafeSpinLock::new(Store { vars, free })))
     }
 
     fn add(&self, vendor: Guid, name: &str, data: &[u8]) {

@@ -193,7 +193,7 @@ impl DmaBufAttachOps for MoveNotify {
 
 /// One importer of an Intel export (Linux `struct dma_buf_attachment`).
 pub(crate) struct Attachment {
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
     exporter: Exporter,
     /// `attach->peer2peer` after `xe_dma_buf_attach`.
     peer2peer: Option<P2pMapType>,
@@ -228,7 +228,7 @@ impl core::fmt::Debug for Attachment {
 /// (non-Intel) importer with this.
 #[cfg(feature = "kernel-test")]
 pub(crate) fn attach<T: P2pTopology>(
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
     exporter: Exporter,
     topology: &T,
     provider: Option<T::Node>,
@@ -250,7 +250,7 @@ pub(crate) fn attach<T: P2pTopology>(
 /// attachment maps without a pin and follows the exporter's moves through
 /// [`MoveNotify`], registered once the exporter's `attach` admitted it.
 pub(crate) fn attach_dynamic<T: P2pTopology>(
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
     exporter: Exporter,
     topology: &T,
     provider: Option<T::Node>,
@@ -269,7 +269,7 @@ pub(crate) fn attach_dynamic<T: P2pTopology>(
 }
 
 fn attach_with<T: P2pTopology>(
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
     exporter: Exporter,
     topology: &T,
     provider: Option<T::Node>,
@@ -317,7 +317,7 @@ fn attach_with<T: P2pTopology>(
 }
 
 impl Attachment {
-    pub(crate) fn object(&self) -> &Arc<GemObject> {
+    pub(crate) fn object(&self) -> &narf_lib::tcb_arena::TcbArc<GemObject> {
         &self.object
     }
     /// `attach->peer2peer`, with the path the oracle chose.
@@ -369,13 +369,13 @@ impl Attachment {
     async fn pin_locked(&self) -> Result<(), FsError> {
         self.wake().await?;
         let epoch = self.exporter_epoch();
-        self.object
-            .pin_external(
-                self.exporter.backend.as_ref(),
-                epoch,
-                self.exporter.mapped_moves,
-            )
-            .await?;
+        crate::intel_gpu_gem::GemObject::pin_external(
+            &self.object,
+            self.exporter.backend.as_ref(),
+            epoch,
+            self.exporter.mapped_moves,
+        )
+        .await?;
         self.pinned.store(true, Ordering::Release);
         Ok(())
     }
@@ -405,10 +405,13 @@ impl Attachment {
             return Ok(());
         }
         let epoch = self.exporter_epoch().ok_or(FsError::WouldBlock)?;
-        self.object
-            .restore_pinned(self.exporter.backend.as_ref(), epoch)
-            .await
-            .map(drop)
+        crate::intel_gpu_gem::GemObject::restore_pinned(
+            &self.object,
+            self.exporter.backend.as_ref(),
+            epoch,
+        )
+        .await
+        .map(drop)
     }
 
     /// `dma_buf_map_attachment` -> `xe_dma_buf_map`. A static attachment
@@ -430,15 +433,14 @@ impl Attachment {
             let epoch = self.exporter_epoch();
             // Every move takes this placement lock and notifies under it, so
             // the count read here stays current while the table is built.
-            let _placement = self
-                .object
-                .validate_for_dma_buf(
-                    self.exporter.backend.as_ref(),
-                    epoch,
-                    self.peer2peer.is_some(),
-                    self.exporter.mapped_moves,
-                )
-                .await?;
+            let _placement = crate::intel_gpu_gem::GemObject::validate_for_dma_buf(
+                &self.object,
+                self.exporter.backend.as_ref(),
+                epoch,
+                self.peer2peer.is_some(),
+                self.exporter.mapped_moves,
+            )
+            .await?;
             let sg = Arc::new(self.build_sg(self.moves())?);
             *self.mapping.sg.lock() = Some(sg.clone());
             return Ok(sg);
@@ -557,7 +559,7 @@ impl Import {
     pub(crate) fn card(&self) -> u32 {
         self.card
     }
-    pub(crate) fn exporter_object(&self) -> &Arc<GemObject> {
+    pub(crate) fn exporter_object(&self) -> &narf_lib::tcb_arena::TcbArc<GemObject> {
         self.attachment.object()
     }
     pub(crate) fn attachment(&self) -> &Attachment {
@@ -574,7 +576,9 @@ const MAP_RETRIES: usize = 8;
 /// BO), installing its pages. After a move notification the stale pages are
 /// replaced by a fresh mapping: the rebind of `xe_bo_trigger_rebind`. Not an
 /// import: nothing to do.
-pub(crate) async fn ensure_mapped(object: &Arc<GemObject>) -> Result<(), FsError> {
+pub(crate) async fn ensure_mapped(
+    object: &narf_lib::tcb_arena::TcbArc<GemObject>,
+) -> Result<(), FsError> {
     let Some(import) = object.import() else {
         return Ok(());
     };
@@ -606,7 +610,9 @@ pub(crate) async fn ensure_mapped(object: &Arc<GemObject>) -> Result<(), FsError
 /// when `xe_bo_evict` of its pinned sg BO fails). The pin lasts for the
 /// import's life. Then the import's pages are mapped for the GGTT. Not an
 /// import: nothing to do.
-pub(crate) async fn pin_for_scanout(object: &Arc<GemObject>) -> Result<(), FsError> {
+pub(crate) async fn pin_for_scanout(
+    object: &narf_lib::tcb_arena::TcbArc<GemObject>,
+) -> Result<(), FsError> {
     let Some(import) = object.import() else {
         return Ok(());
     };
@@ -623,11 +629,11 @@ pub(crate) async fn pin_for_scanout(object: &Arc<GemObject>) -> Result<(), FsErr
 /// succeeds.
 pub(crate) struct CpuAccess<'a> {
     card: u32,
-    object: &'a Arc<GemObject>,
+    object: &'a narf_lib::tcb_arena::TcbArc<GemObject>,
 }
 
 impl<'a> CpuAccess<'a> {
-    pub(crate) fn new(card: u32, object: &'a Arc<GemObject>) -> Self {
+    pub(crate) fn new(card: u32, object: &'a narf_lib::tcb_arena::TcbArc<GemObject>) -> Self {
         Self { card, object }
     }
 }
@@ -662,7 +668,7 @@ impl DmaBufCpuAccess for CpuAccess<'_> {
 /// [`GemObject::migrate_for_cpu_access`] (or of the runtime-PM wake).
 /// `mapped_moves` lets it move an export a process has mmapped.
 pub(crate) async fn migrate_for_cpu_read(
-    object: &Arc<GemObject>,
+    object: &narf_lib::tcb_arena::TcbArc<GemObject>,
     backend: &dyn UserBackend,
     direction: DmaDataDirection,
     mapped_moves: bool,
@@ -672,15 +678,16 @@ pub(crate) async fn migrate_for_cpu_read(
     }
     let _wakeref = backend.cpu_vram_wakeref().await?;
     let epoch = backend.status().map(|s| s.epoch).filter(|&e| e != 0);
-    object
-        .migrate_for_cpu_access(backend, epoch, mapped_moves)
+    crate::intel_gpu_gem::GemObject::migrate_for_cpu_access(object, backend, epoch, mapped_moves)
         .await
 }
 
 /// Whether any import in `objects` was notified of a move since its pages
 /// were installed: page tables built from them are stale
 /// (`xe_exec_ioctl`'s retry after `xe_vm_validate_rebind`).
-pub(crate) fn imports_stale<'a>(objects: impl IntoIterator<Item = &'a Arc<GemObject>>) -> bool {
+pub(crate) fn imports_stale<'a>(
+    objects: impl IntoIterator<Item = &'a narf_lib::tcb_arena::TcbArc<GemObject>>,
+) -> bool {
     objects
         .into_iter()
         .any(|object| object.is_imported() && !object.import_mapped())
@@ -701,7 +708,7 @@ pub(crate) fn import_foreign(
     importer_card: u32,
     gem: &GemState,
     exporter_card: u32,
-    object: &Arc<GemObject>,
+    object: &narf_lib::tcb_arena::TcbArc<GemObject>,
 ) -> Result<u32, FsError> {
     let importer =
         crate::intel_gpu_render::DeviceInfo::for_card(importer_card).ok_or(FsError::InvalidData)?;
@@ -758,9 +765,12 @@ pub(crate) mod fixture {
         }
         fn submit<'a>(
             &'a self,
-            _: Arc<crate::intel_gpu_user::UserContext>,
+            _: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
             _: crate::intel_gpu_user::UserBatch,
-        ) -> narf_filesystem::FsFuture<'a, Arc<crate::intel_gpu_fence::CompletionFence>> {
+        ) -> narf_filesystem::FsFuture<
+            'a,
+            narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
+        > {
             alloc::boxed::Box::pin(async { Err(FsError::NoDevice) })
         }
     }
@@ -768,9 +778,9 @@ pub(crate) mod fixture {
     /// `xe_gem_prime_import` of a system `exporter` from card `card`: a
     /// dynamic host attachment and the importing open's sg object.
     pub(crate) fn foreign_import(
-        exporter: &Arc<GemObject>,
+        exporter: &narf_lib::tcb_arena::TcbArc<GemObject>,
         card: u32,
-    ) -> (GemState, u32, Arc<GemObject>) {
+    ) -> (GemState, u32, narf_lib::tcb_arena::TcbArc<GemObject>) {
         let attachment = super::attach_dynamic(
             exporter.clone(),
             super::Exporter {

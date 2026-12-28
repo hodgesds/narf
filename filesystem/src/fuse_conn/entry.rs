@@ -7,13 +7,13 @@
 //! the dentry cache, which has no say from a filesystem here
 //! ([`crate::DirOps::rcu_walkable`]).
 
-use alloc::collections::BTreeMap;
-use alloc::string::String;
+use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use super::{FuseConnection, FuseInode};
 
@@ -23,7 +23,7 @@ use super::{FuseConnection, FuseInode};
 const ENTRY_OVERHEAD: usize = 192;
 
 /// A directory's node and a name in it.
-type Name = (u64, String);
+type Name = (u64, ArenaString);
 
 struct Entry {
     /// Keeps the node of the directory known while it has names here.
@@ -44,9 +44,9 @@ type Gone = Vec<Entry>;
 
 #[derive(Default)]
 pub(super) struct EntryCache {
-    entries: BTreeMap<Name, Entry>,
+    entries: TcbMap<Name, Entry>,
     /// The names in the order of their last use.
-    ages: BTreeMap<u64, Name>,
+    ages: TcbMap<u64, Name>,
     /// Of the names in `entries`.
     bytes: usize,
     last_stamp: u64,
@@ -121,7 +121,7 @@ impl FuseConnection {
 
 impl FuseInode {
     fn name(&self, name: &str) -> Name {
-        (self.nodeid, String::from(name))
+        (self.nodeid, ArenaString::copy_from_str(name))
     }
 
     /// What is known of `name` in this directory: its node, or that there is
@@ -234,9 +234,9 @@ impl FuseInode {
     }
 }
 
-type SharedCache = Arc<SharedRegistryLock<EntryCache>>;
-static REGISTRY: SharedRegistryLock<Vec<Weak<SharedRegistryLock<EntryCache>>>> =
-    SharedRegistryLock::new(Vec::new());
+type SharedCache = Arc<IrqSafeSpinLock<EntryCache>>;
+static REGISTRY: IrqSafeSpinLock<TcbVec<Weak<IrqSafeSpinLock<EntryCache>>>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn register(cache: &SharedCache) {

@@ -51,7 +51,7 @@ use crate::amdgpu_dma::alloc_coherent;
 use narf_bus::MmioRegion;
 use narf_driver_runtime::{DmaBuffer, DomainId};
 use narf_filesystem::FsError;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::amdgpu_gem::GemMapping;
 use crate::amdgpu_vm::{self as vm, HdpFlush, PteFormat, GPU_PAGE_SIZE};
@@ -438,8 +438,9 @@ impl Extent {
     }
 }
 
-type Shared = Arc<SharedRegistryLock<Window>>;
-static WINDOWS: SharedRegistryLock<Vec<(u32, Shared)>> = SharedRegistryLock::new(Vec::new());
+type Shared = Arc<IrqSafeSpinLock<Window>>;
+static WINDOWS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u32, Shared)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 fn window(card: u32) -> Option<Shared> {
     WINDOWS
@@ -475,7 +476,7 @@ fn shared(card: u32, pages: u64) -> Result<Shared, FsError> {
         .map_err(|_| FsError::OutOfMemory)?;
     // SAFETY: the new page is this window's alone; its first word is aligned.
     unsafe { core::ptr::write_volatile(report.cpu_mut_ptr_at::<u64>(0), 0) };
-    let new = Arc::new(SharedRegistryLock::new(Window {
+    let new = Arc::new(IrqSafeSpinLock::new(Window {
         table: None,
         pages,
         report,
@@ -643,10 +644,10 @@ impl Stage {
 
 /// The entry of a one-page backing, if it had one.
 #[derive(Debug)]
-pub(crate) struct Entry(SharedRegistryLock<Option<Arc<Binding>>>);
+pub(crate) struct Entry(IrqSafeSpinLock<Option<Arc<Binding>>>);
 impl Default for Entry {
     fn default() -> Self {
-        Self(SharedRegistryLock::new(None))
+        Self(IrqSafeSpinLock::new(None))
     }
 }
 impl Entry {
@@ -670,8 +671,8 @@ pub(crate) fn release(binding: &Binding, page: Held) {
 #[derive(Debug)]
 pub struct FenceBuffer {
     /// Before `mapping`: the page outlives its use.
-    used: SharedRegistryLock<Option<Use>>,
-    mapping: Arc<GemMapping>,
+    used: IrqSafeSpinLock<Option<Use>>,
+    mapping: narf_lib::tcb_arena::TcbArc<GemMapping>,
     offset: u64,
 }
 impl PartialEq for FenceBuffer {
@@ -683,9 +684,9 @@ impl Eq for FenceBuffer {}
 impl FenceBuffer {
     /// The caller has checked that the 8 bytes at `offset` lie in the buffer's
     /// one page and are aligned.
-    pub(crate) fn new(mapping: Arc<GemMapping>, offset: u64) -> Arc<Self> {
+    pub(crate) fn new(mapping: narf_lib::tcb_arena::TcbArc<GemMapping>, offset: u64) -> Arc<Self> {
         Arc::new(Self {
-            used: SharedRegistryLock::new(None),
+            used: IrqSafeSpinLock::new(None),
             mapping,
             offset,
         })

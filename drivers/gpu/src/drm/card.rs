@@ -23,7 +23,6 @@
 //! - `struct drm_crtc` in `include/drm/drm_crtc.h`.
 
 use super::gem::GemTable;
-use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -264,7 +263,7 @@ pub struct Framebuffer {
     pub intel: Option<IntelFb>,
     /// `drm_framebuffer::comm`: the name of the task that made it
     /// (drm_framebuffer_init copies `current->comm`).
-    pub comm: alloc::string::String,
+    pub comm: narf_lib::tcb_arena::TcbString,
 }
 
 impl Framebuffer {
@@ -289,7 +288,7 @@ impl Framebuffer {
 #[cfg(feature = "intel")]
 #[derive(Clone, Debug)]
 pub struct IntelFb {
-    pub object: Arc<crate::intel_gpu_gem::GemObject>,
+    pub object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
     pub owner: u64,
     /// The compressed layout's AUX and clear-colour planes
     /// (`narf.intel.ccs=1`).
@@ -309,7 +308,7 @@ pub struct FbBo {
     /// in every other build, exactly as it is for a dumb or imported
     /// buffer here.
     #[cfg(feature = "amdgpu")]
-    pub object: Arc<crate::amdgpu_gem::GemObject>,
+    pub object: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
     pub owner: u64,
 }
 
@@ -319,7 +318,7 @@ pub struct FbBo {
 /// a frame's `bo` is `None` in every such build, exactly as it is
 /// for a dumb buffer here.
 #[cfg(feature = "amdgpu")]
-pub type ScanoutPin = Arc<crate::amdgpu_gem::ScanoutPin>;
+pub type ScanoutPin = narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::ScanoutPin>;
 #[cfg(not(feature = "amdgpu"))]
 pub type ScanoutPin = Arc<core::convert::Infallible>;
 
@@ -471,7 +470,7 @@ pub(crate) struct VirtGpuImport {
 #[derive(Debug)]
 pub(crate) struct PropertyBlob {
     pub(crate) id: u32,
-    pub(crate) data: Vec<u8>,
+    pub(crate) data: narf_lib::tcb_arena::TcbVec<u8>,
     /// The open that created it with CREATEPROPBLOB (drm_property_blob's
     /// file_priv); `None` for a kernel or fixture blob.
     pub(crate) owner: Option<u64>,
@@ -491,7 +490,7 @@ pub const LEGACY_GAMMA_SIZE: usize = 256;
 /// (`drm_crtc_enable_color_mgmt(crtc, 4096, true, 4096)`: a DEGAMMA_LUT
 /// and DEGAMMA_LUT_SIZE too), with the blobs DRM last committed (0 for
 /// none) and the legacy gamma store GETGAMMA reads.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct CrtcColor {
     pub crtc: u32,
     pub ctm: u32,
@@ -503,7 +502,7 @@ pub struct CrtcColor {
     pub degamma_size: u16,
     /// `drm_crtc::gamma_store`: `LEGACY_GAMMA_SIZE` red, then green, then
     /// blue entries, initialised to the identity ramp (`i << 8`).
-    pub gamma_store: Vec<u16>,
+    pub gamma_store: narf_lib::tcb_arena::TcbVec<u16>,
 }
 impl CrtcColor {
     pub fn new(crtc: u32) -> Self {
@@ -580,9 +579,9 @@ fn event_timer_fired(timer: &narf_time::hrtimer::HrTimer) -> narf_time::hrtimer:
 impl DrmEventWait {
     /// An idle `event_wait`. Flip completions reach it once it is
     /// [registered](DrmEventWait::register).
-    pub(crate) fn new() -> Arc<Self> {
+    pub(crate) fn new() -> narf_lib::tcb_arena::TcbArc<Self> {
         use narf_time::hrtimer::{ClockId, HrTimer, HrtimerMode};
-        Arc::new(Self {
+        narf_lib::tcb_arena::TcbArc::new(Self {
             timer: HrTimer::new(event_timer_fired, ClockId::Monotonic, HrtimerMode::ABS_HARD),
             wait: narf_lib::readiness::WaitQueue::new(),
             flip: [const { AtomicU64::new(NO_TICKET) }; FLIP_DISPLAYS],
@@ -591,9 +590,9 @@ impl DrmEventWait {
 
     /// Let the flip logs wake this queue until the registration drops (at the
     /// file's release, in task context).
-    pub(crate) fn register(self: &Arc<Self>) -> DrmEventWaitRegistration {
-        EVENT_WAITS.lock().push(self.clone());
-        DrmEventWaitRegistration(self.clone())
+    pub(crate) fn register(this: &narf_lib::tcb_arena::TcbArc<Self>) -> DrmEventWaitRegistration {
+        EVENT_WAITS.lock().push(this.clone());
+        DrmEventWaitRegistration(this.clone())
     }
 
     /// The wait queue `poll`, `epoll` and a blocking `read` wait on.
@@ -621,7 +620,7 @@ impl DrmEventWait {
     /// Wake at CLOCK_MONOTONIC `at` (at once if it has passed).
     fn wake_at(&self, at: u64) {
         use narf_time::hrtimer::{hrtimer_start_range_ns, HrtimerMode};
-        // SAFETY: the wait is Arc-allocated, never moves, and `Drop` cancels
+        // SAFETY: the wait is arena-allocated, never moves, and `Drop` cancels
         // the timer and waits out its callback before the memory is freed.
         unsafe { hrtimer_start_range_ns(&self.timer, at, 0, HrtimerMode::ABS) };
     }
@@ -641,7 +640,7 @@ impl Drop for DrmEventWait {
 
 /// A [`DrmEventWait`] on [`EVENT_WAITS`]; dropping it takes it off.
 #[derive(Debug)]
-pub(crate) struct DrmEventWaitRegistration(Arc<DrmEventWait>);
+pub(crate) struct DrmEventWaitRegistration(narf_lib::tcb_arena::TcbArc<DrmEventWait>);
 
 impl Drop for DrmEventWaitRegistration {
     fn drop(&mut self) {
@@ -649,7 +648,7 @@ impl Drop for DrmEventWaitRegistration {
             let mut waits = EVENT_WAITS.lock();
             waits
                 .iter()
-                .position(|w| Arc::ptr_eq(w, &self.0))
+                .position(|w| narf_lib::tcb_arena::TcbArc::ptr_eq(w, &self.0))
                 .map(|index| waits.swap_remove(index))
         };
         // Released outside the IRQ-safe list lock.
@@ -662,8 +661,9 @@ impl Drop for DrmEventWaitRegistration {
 /// log knows only its tickets, so it asks each file which ticket its front
 /// event waits for. Entries are added and removed in task context only, so a
 /// completion never drops one.
-static EVENT_WAITS: narf_lib::sync::SharedRegistryLock<Vec<Arc<DrmEventWait>>> =
-    narf_lib::sync::SharedRegistryLock::new(Vec::new());
+static EVENT_WAITS: narf_lib::sync::IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<DrmEventWait>>,
+> = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Wake every file whose front event waits for a flip of `display` with a
 /// ticket up to `upto`. [`FlipLog::complete`] calls it under that display's
@@ -692,10 +692,10 @@ fn wake_flip_waiters(display: u8, upto: u64) {
 /// readable.
 #[derive(Debug)]
 pub(crate) struct DrmEventQueue {
-    events: VecDeque<QueuedEvent>,
+    events: narf_lib::tcb_arena::TcbDeque<QueuedEvent>,
     event_space: usize,
     /// The owning file's `event_wait`; `None` for a queue no file polls.
-    wait: Option<Arc<DrmEventWait>>,
+    wait: Option<narf_lib::tcb_arena::TcbArc<DrmEventWait>>,
     #[cfg(feature = "intel")]
     closed: bool,
 }
@@ -831,7 +831,7 @@ impl DrmEventQueue {
     /// A queue no file polls.
     pub(crate) fn new() -> Self {
         Self {
-            events: VecDeque::new(),
+            events: narf_lib::tcb_arena::TcbDeque::new(),
             event_space: Self::EVENT_SPACE_BYTES,
             wait: None,
             #[cfg(feature = "intel")]
@@ -840,7 +840,7 @@ impl DrmEventQueue {
     }
 
     /// A file's queue, whose events wake `wait` as they become readable.
-    pub(crate) fn with_wait(wait: Arc<DrmEventWait>) -> Self {
+    pub(crate) fn with_wait(wait: narf_lib::tcb_arena::TcbArc<DrmEventWait>) -> Self {
         Self {
             wait: Some(wait),
             ..Self::new()
@@ -1020,14 +1020,14 @@ pub(crate) struct DrmEventQueueFull;
 #[cfg(feature = "intel")]
 #[derive(Debug)]
 pub(crate) struct FlipEventReservation {
-    queue: Arc<narf_lib::sync::SharedRegistryLock<DrmEventQueue>>,
+    queue: Arc<narf_lib::sync::IrqSafeSpinLock<DrmEventQueue>>,
     pending: bool,
 }
 
 #[cfg(feature = "intel")]
 impl FlipEventReservation {
     pub(crate) fn reserve(
-        queue: &Arc<narf_lib::sync::SharedRegistryLock<DrmEventQueue>>,
+        queue: &Arc<narf_lib::sync::IrqSafeSpinLock<DrmEventQueue>>,
     ) -> Result<Self, DrmEventQueueFull> {
         {
             let mut events = queue.lock();
@@ -1247,11 +1247,11 @@ impl FlipLog {
 const FLIP_DISPLAYS: usize = 4;
 
 /// Hardware flips of the native displays, one log per display (pipe).
-pub static FLIPS: [narf_lib::sync::SharedRegistryLock<FlipLog>; FLIP_DISPLAYS] = [
-    narf_lib::sync::SharedRegistryLock::new(FlipLog::for_display(0)),
-    narf_lib::sync::SharedRegistryLock::new(FlipLog::for_display(1)),
-    narf_lib::sync::SharedRegistryLock::new(FlipLog::for_display(2)),
-    narf_lib::sync::SharedRegistryLock::new(FlipLog::for_display(3)),
+pub static FLIPS: [narf_lib::sync::IrqSafeSpinLock<FlipLog>; FLIP_DISPLAYS] = [
+    narf_lib::sync::IrqSafeSpinLock::new(FlipLog::for_display(0)),
+    narf_lib::sync::IrqSafeSpinLock::new(FlipLog::for_display(1)),
+    narf_lib::sync::IrqSafeSpinLock::new(FlipLog::for_display(2)),
+    narf_lib::sync::IrqSafeSpinLock::new(FlipLog::for_display(3)),
 ];
 
 /// The index of display `display`'s flip log (the last one for an
@@ -1261,7 +1261,7 @@ fn flip_slot(display: u8) -> usize {
 }
 
 /// Display `display`'s flip log (the last one for an out-of-range index).
-pub fn flips(display: u8) -> &'static narf_lib::sync::SharedRegistryLock<FlipLog> {
+pub fn flips(display: u8) -> &'static narf_lib::sync::IrqSafeSpinLock<FlipLog> {
     &FLIPS[flip_slot(display)]
 }
 
@@ -1273,8 +1273,8 @@ pub const FLIP_STALL_NS: u64 = 1_000_000_000;
 
 /// The display driver's account of a stalled flip (its presenter's state),
 /// logged after the stall line.
-static FLIP_STALL_REPORTER: narf_lib::sync::SharedRegistryLock<Option<fn(u8)>> =
-    narf_lib::sync::SharedRegistryLock::new(None);
+static FLIP_STALL_REPORTER: narf_lib::sync::IrqSafeSpinLock<Option<fn(u8)>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
 
 /// Have `report(display)` log the display driver's state when a flip of
 /// one of its displays stalls. Returns the reporter it replaces.
@@ -1379,13 +1379,13 @@ pub struct Card {
     /// copy path. A later, unrelated scanout never inherits this card's master.
     pub(crate) firmware_scanout: Option<narf_graphics_driver::generic::GenericFb>,
     /// Connectors — one entry per physical output port.
-    pub connectors: Vec<Connector>,
+    pub connectors: narf_lib::tcb_arena::TcbVec<Connector>,
     /// Encoders.
-    pub encoders: Vec<Encoder>,
+    pub encoders: narf_lib::tcb_arena::TcbVec<Encoder>,
     /// CRTCs.
-    pub crtcs: Vec<Crtc>,
+    pub crtcs: narf_lib::tcb_arena::TcbVec<Crtc>,
     /// Registered framebuffers (created by ADDFB2, removed by RMFB).
-    pub framebuffers: Vec<Framebuffer>,
+    pub framebuffers: narf_lib::tcb_arena::TcbVec<Framebuffer>,
     /// Next framebuffer id to assign.
     pub(crate) next_fb_id: u32,
     /// Excludes synchronous KMS writes while an Intel async transaction has
@@ -1393,7 +1393,7 @@ pub struct Card {
     #[cfg(feature = "intel")]
     intel_transaction: bool,
     #[cfg(feature = "intel")]
-    intel_deferred_owners: Vec<u64>,
+    intel_deferred_owners: narf_lib::tcb_arena::TcbVec<u64>,
     /// Registered Intel native display owner; independent of color capability
     /// and of native_atomic, which other DRM vendors also use.
     #[cfg(feature = "intel")]
@@ -1440,7 +1440,7 @@ pub struct Card {
     #[cfg(feature = "intel")]
     pub(crate) intel_pxp_planes: bool,
     #[cfg(feature = "intel")]
-    intel_blob_pins: Vec<(u32, usize)>,
+    intel_blob_pins: narf_lib::tcb_arena::TcbVec<(u32, usize)>,
     /// A released master still owns hardware until serialized restoration.
     #[cfg(feature = "intel")]
     intel_restore_pending: bool,
@@ -1448,18 +1448,18 @@ pub struct Card {
     pub gem: GemTable,
     /// Dumb-buffer physical backings. Kept alive here so the memory
     /// is freed when the GEM handle is destroyed (DESTROY_DUMB / GEM_CLOSE).
-    pub dumb_backings: Vec<DumbBacking>,
+    pub dumb_backings: narf_lib::tcb_arena::TcbVec<DumbBacking>,
     /// The dumb buffers' part of each open's handle table
     /// (`drm_file::object_idr`): `(open, gem_handle)` while that open holds
     /// the handle. A buffer has one number on the card, which names it only
     /// in the opens listed here. Each entry owns one reference of its
     /// [`DumbBacking`].
-    dumb_handles: Vec<(u64, u32)>,
+    dumb_handles: narf_lib::tcb_arena::TcbVec<(u64, u32)>,
     /// VirGL resources imported from a render-node dma-buf for KMS scanout.
-    pub(crate) virtgpu_imports: Vec<VirtGpuImport>,
+    pub(crate) virtgpu_imports: narf_lib::tcb_arena::TcbVec<VirtGpuImport>,
     /// KMS property blobs created through MODE_CREATEPROPBLOB.
     /// Per-CRTC committed timing and MODE_ID blob ([`CommittedMode`]).
-    pub committed_modes: Vec<CommittedMode>,
+    pub committed_modes: narf_lib::tcb_arena::TcbVec<CommittedMode>,
     /// The kernel console's framebuffer (drm_fb_helper's fbdev fb): the
     /// primary of every CRTC the console lights while no client is master.
     /// No file owns it; RMFB/CLOSEFB refuse it.
@@ -1471,8 +1471,8 @@ pub struct Card {
     /// unchanged. No entry: the legacy full-screen primary at the CRTC's
     /// x/y (drm_atomic_helper_set_config). Read through
     /// [`Card::primary_placement`].
-    pub(crate) primary_placements: Vec<(u32, Placement)>,
-    pub(crate) property_blobs: Vec<PropertyBlob>,
+    pub(crate) primary_placements: narf_lib::tcb_arena::TcbVec<(u32, Placement)>,
+    pub(crate) property_blobs: narf_lib::tcb_arena::TcbVec<PropertyBlob>,
     /// Next non-zero property-blob id.
     pub(crate) next_property_blob_id: u32,
     /// Monotonic vblank sequence reported in flip-complete events.
@@ -1498,27 +1498,27 @@ pub struct Card {
     /// Opens whose master has its unique name (the bus id) filled in by
     /// SET_VERSION 1.1+ (drm_set_busid). GET_UNIQUE answers an empty name
     /// until then, which libdrm's drmOpenByName depends on.
-    pub(crate) unique_masters: Vec<u64>,
+    pub(crate) unique_masters: narf_lib::tcb_arena::TcbVec<u64>,
     /// Dumb-buffer backings [`Card::release_file_framebuffers`] and
     /// [`Card::release_file_dumb_handles`] removed, for the caller to free
     /// once the card lock is dropped.
-    released_backing: Vec<(u64, u8)>,
+    released_backing: narf_lib::tcb_arena::TcbVec<(u64, u8)>,
     /// Issued DRM magic tokens: `(magic, open_id, authenticated)`. One magic
     /// per open, allocated on its first `GET_MAGIC` and kept for the life of
     /// the fd (a repeat `GET_MAGIC` returns the same value). `AUTH_MAGIC`
     /// consumes an entry by setting `authenticated`, so the same magic cannot
     /// authenticate twice. Linux analogue: `drm_master::magic_map` (an idr
     /// based at 1) plus `drm_file::magic`.
-    magics: Vec<(u32, u64, bool)>,
+    magics: narf_lib::tcb_arena::TcbVec<(u32, u64, bool)>,
     /// Next magic to hand out. Starts at 1: magic 0 is never valid, matching
     /// `idr_init_base(&master->magic_map, 1)`.
     next_magic: u32,
     /// Opens that have held master since they opened (`drm_file::was_master`,
     /// set by drm_set_master): such a file counts as authenticated and keeps
     /// the pid it opened with (drm_file_update_pid). Pruned at close.
-    was_master: Vec<u64>,
+    was_master: narf_lib::tcb_arena::TcbVec<u64>,
     /// Real sink data for native-driver connectors (see [`NativeOutput`]).
-    pub native: Vec<NativeOutput>,
+    pub native: narf_lib::tcb_arena::TcbVec<NativeOutput>,
     /// The hardware vblank clock of a driver that scans out natively;
     /// without one the vblank ioctls are unsupported.
     pub vblank_source: Option<VblankSource>,
@@ -1539,14 +1539,14 @@ pub struct Card {
     pub async_page_flip: bool,
     /// The CRTCs (by id) carrying the "VRR_ENABLED" property, with the value
     /// DRM last committed. Empty on cards that do not expose it.
-    pub vrr_enabled: Vec<(u32, bool)>,
+    pub vrr_enabled: narf_lib::tcb_arena::TcbVec<(u32, bool)>,
     /// The CRTCs carrying color management properties. Empty on cards that
     /// do not expose them.
-    pub crtc_color: Vec<CrtcColor>,
+    pub crtc_color: narf_lib::tcb_arena::TcbVec<CrtcColor>,
     /// A native card's planes with amdgpu_dm's plane properties: every
     /// CRTC's primary, the overlay planes and every CRTC's cursor plane.
     /// Empty on cards without them.
-    pub native_planes: Vec<NativePlane>,
+    pub native_planes: narf_lib::tcb_arena::TcbVec<NativePlane>,
     /// The fourccs the native overlay planes take.
     pub overlay_formats: Option<&'static [u32]>,
     /// The native amdgpu card: its planes list the GFX12 modifiers
@@ -1555,14 +1555,15 @@ pub struct Card {
     pub gfx12_modifiers: bool,
     /// Each dumb BO's GEM_METADATA tiling flags and GFX12_DCC creation flag
     /// (amdgpu_bo_get_tiling_flags), by handle; a BO not listed has none.
-    pub bo_tiling: Vec<(u32, u64, bool)>,
+    pub bo_tiling: narf_lib::tcb_arena::TcbVec<(u32, u64, bool)>,
     /// Connectors carrying "Content Protection" (and "HDCP Content Type")
     /// (`drm_connector_attach_content_protection_property`). Empty unless
     /// a driver attached them.
-    pub content_protection: Vec<ContentProtection>,
+    pub content_protection: narf_lib::tcb_arena::TcbVec<ContentProtection>,
     /// The core's own per-connector state: force, DPMS, last probe
     /// (`crate::drm::connector_state`).
-    pub(crate) connector_core: Vec<crate::drm::connector_state::ConnectorCore>,
+    pub(crate) connector_core:
+        narf_lib::tcb_arena::TcbVec<crate::drm::connector_state::ConnectorCore>,
 }
 
 /// A connector's "Content Protection" uAPI value
@@ -1700,11 +1701,11 @@ pub struct NativeOutput {
     pub connector: u32,
     /// The sink's whole EDID (base block and every extension block, as
     /// drm_edid_read reads it), reported verbatim; None when unplugged.
-    pub edid: Option<Vec<u8>>,
+    pub edid: Option<narf_lib::tcb_arena::TcbVec<u8>>,
     /// Exact driver-admitted timings, authoritative for GETCONNECTOR.
     /// Several may share a size and rounded refresh represented by only
     /// one entry in the connector's simplified `modes` list.
-    pub timings: Vec<crate::drm::ioctl::DrmModeModeInfo>,
+    pub timings: narf_lib::tcb_arena::TcbVec<crate::drm::ioctl::DrmModeModeInfo>,
     /// The connector's "Broadcast RGB" value (0 Automatic, 1 Full,
     /// 2 Limited 16:235), when it has the property.
     pub broadcast_rgb: Option<u8>,
@@ -1774,15 +1775,15 @@ impl Card {
             version,
             driver_desc,
             firmware_scanout: None,
-            connectors: Vec::new(),
-            encoders: Vec::new(),
-            crtcs: Vec::new(),
-            framebuffers: Vec::new(),
+            connectors: narf_lib::tcb_arena::TcbVec::new(),
+            encoders: narf_lib::tcb_arena::TcbVec::new(),
+            crtcs: narf_lib::tcb_arena::TcbVec::new(),
+            framebuffers: narf_lib::tcb_arena::TcbVec::new(),
             next_fb_id: 1,
             #[cfg(feature = "intel")]
             intel_transaction: false,
             #[cfg(feature = "intel")]
-            intel_deferred_owners: Vec::new(),
+            intel_deferred_owners: narf_lib::tcb_arena::TcbVec::new(),
             #[cfg(feature = "intel")]
             intel_ctm: false,
             #[cfg(feature = "intel")]
@@ -1812,39 +1813,39 @@ impl Card {
             #[cfg(feature = "intel")]
             intel_display: false,
             #[cfg(feature = "intel")]
-            intel_blob_pins: Vec::new(),
+            intel_blob_pins: narf_lib::tcb_arena::TcbVec::new(),
             #[cfg(feature = "intel")]
             intel_restore_pending: false,
             gem: GemTable::new(),
-            dumb_backings: Vec::new(),
-            dumb_handles: Vec::new(),
-            virtgpu_imports: Vec::new(),
-            property_blobs: Vec::new(),
-            committed_modes: Vec::new(),
+            dumb_backings: narf_lib::tcb_arena::TcbVec::new(),
+            dumb_handles: narf_lib::tcb_arena::TcbVec::new(),
+            virtgpu_imports: narf_lib::tcb_arena::TcbVec::new(),
+            property_blobs: narf_lib::tcb_arena::TcbVec::new(),
+            committed_modes: narf_lib::tcb_arena::TcbVec::new(),
             console_fb: None,
-            primary_placements: Vec::new(),
+            primary_placements: narf_lib::tcb_arena::TcbVec::new(),
             next_property_blob_id: 1,
             vblank_seq: 0,
             next_vblank_ns: 0,
             current_master: AtomicU64::new(0),
-            unique_masters: Vec::new(),
-            released_backing: Vec::new(),
-            magics: Vec::new(),
+            unique_masters: narf_lib::tcb_arena::TcbVec::new(),
+            released_backing: narf_lib::tcb_arena::TcbVec::new(),
+            magics: narf_lib::tcb_arena::TcbVec::new(),
             next_magic: 1,
-            was_master: Vec::new(),
-            native: Vec::new(),
+            was_master: narf_lib::tcb_arena::TcbVec::new(),
+            native: narf_lib::tcb_arena::TcbVec::new(),
             vblank_source: None,
             plane_formats: None,
             native_atomic: false,
             async_page_flip: false,
-            vrr_enabled: Vec::new(),
-            crtc_color: Vec::new(),
-            native_planes: Vec::new(),
+            vrr_enabled: narf_lib::tcb_arena::TcbVec::new(),
+            crtc_color: narf_lib::tcb_arena::TcbVec::new(),
+            native_planes: narf_lib::tcb_arena::TcbVec::new(),
             overlay_formats: None,
             gfx12_modifiers: false,
-            bo_tiling: Vec::new(),
-            content_protection: Vec::new(),
-            connector_core: Vec::new(),
+            bo_tiling: narf_lib::tcb_arena::TcbVec::new(),
+            content_protection: narf_lib::tcb_arena::TcbVec::new(),
+            connector_core: narf_lib::tcb_arena::TcbVec::new(),
         }
     }
     /// The rectangles the last atomic commit of CRTC `crtc`'s synthesized
@@ -2492,7 +2493,7 @@ impl Card {
         self.next_property_blob_id = id.wrapping_add(1).max(1);
         self.property_blobs.push(PropertyBlob {
             id,
-            data,
+            data: data.into_iter().collect(),
             owner: None,
             user: true,
         });
@@ -3162,7 +3163,7 @@ impl Card {
             creator: None,
             #[cfg(feature = "intel")]
             intel: None,
-            comm: crate::drm_file::current_comm(),
+            comm: narf_lib::tcb_arena::TcbString::copy_from_str(&crate::drm_file::current_comm()),
         });
         Ok(id)
     }
@@ -3179,7 +3180,7 @@ impl Card {
     pub fn addfb2_bo(
         &mut self,
         cmd: &crate::drm::fb_cmd::FbCmd,
-        object: Arc<crate::amdgpu_gem::GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
         owner: u64,
     ) -> Result<u32, CardError> {
         use crate::amdgpu_dm_modifiers as m;
@@ -3243,7 +3244,7 @@ impl Card {
             creator: None,
             #[cfg(feature = "intel")]
             intel: None,
-            comm: crate::drm_file::current_comm(),
+            comm: narf_lib::tcb_arena::TcbString::copy_from_str(&crate::drm_file::current_comm()),
         });
         Ok(id)
     }
@@ -3266,7 +3267,7 @@ impl Card {
     pub fn addfb2_intel(
         &mut self,
         cmd: &crate::drm::fb_cmd::FbCmd,
-        object: Arc<crate::intel_gpu_gem::GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         owner: u64,
         xe: bool,
     ) -> Result<u32, CardError> {
@@ -3413,7 +3414,7 @@ impl Card {
                 owner,
                 ccs: None,
             }),
-            comm: crate::drm_file::current_comm(),
+            comm: narf_lib::tcb_arena::TcbString::copy_from_str(&crate::drm_file::current_comm()),
         });
         Ok(id)
     }
@@ -3428,7 +3429,7 @@ impl Card {
     fn addfb2_intel_ccs(
         &mut self,
         cmd: &crate::drm::fb_cmd::FbCmd,
-        object: Arc<crate::intel_gpu_gem::GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         owner: u64,
         xe: bool,
         modifier: u64,
@@ -3502,7 +3503,7 @@ impl Card {
                 owner,
                 ccs: Some(planes),
             }),
-            comm: crate::drm_file::current_comm(),
+            comm: narf_lib::tcb_arena::TcbString::copy_from_str(&crate::drm_file::current_comm()),
         });
         Ok(id)
     }
@@ -3549,6 +3550,8 @@ impl Card {
     /// handles left to free.
     pub fn take_released_backing(&mut self) -> Vec<(u64, u8)> {
         core::mem::take(&mut self.released_backing)
+            .into_iter()
+            .collect()
     }
 
     #[cfg(feature = "intel")]
@@ -3704,7 +3707,9 @@ impl Card {
                     creator: None,
                     #[cfg(feature = "intel")]
                     intel: None,
-                    comm: crate::drm_file::current_comm(),
+                    comm: narf_lib::tcb_arena::TcbString::copy_from_str(
+                        &crate::drm_file::current_comm(),
+                    ),
                 });
                 self.console_fb = Some(id);
                 id
@@ -4489,7 +4494,7 @@ pub mod tests {
     #[cfg(feature = "intel")]
     fn intel_flip_reservation_completion_wakes_the_poller() -> TestResult {
         let wait = DrmEventWait::new();
-        let queue = Arc::new(narf_lib::sync::SharedRegistryLock::new(
+        let queue = Arc::new(narf_lib::sync::IrqSafeSpinLock::new(
             DrmEventQueue::with_wait(wait.clone()),
         ));
         let Ok(reservation) = FlipEventReservation::reserve(&queue) else {

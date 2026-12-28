@@ -31,7 +31,6 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use zeroize::Zeroize;
@@ -324,7 +323,10 @@ pub fn ensure_registered() {
 
 /// `lookup_interface`: exactly one of ifindex / ifname, in the requester's
 /// namespace, of kind `wireguard`.
-fn lookup_interface(tb: &[Option<&[u8]>], ctx: &RequestContext<'_>) -> Result<Arc<WgDevice>, i32> {
+fn lookup_interface(
+    tb: &[Option<&[u8]>],
+    ctx: &RequestContext<'_>,
+) -> Result<narf_lib::tcb_arena::TcbArc<WgDevice>, i32> {
     let ifindex = tb[usize::from(WGDEVICE_A_IFINDEX)];
     let ifname = tb[usize::from(WGDEVICE_A_IFNAME)];
     if ifindex.is_some() == ifname.is_some() {
@@ -589,7 +591,7 @@ fn set_device(raw: &[u8], ctx: &RequestContext<'_>) -> Result<(), i32> {
     }
     if let Some(k) = tb[usize::from(WGDEVICE_A_PRIVATE_KEY)].and_then(key_of) {
         let mut k = zeroize::Zeroizing::new(k);
-        dev.set_private_key(&k);
+        WgDevice::set_private_key(&dev, &k);
         k.zeroize();
     }
     if let Some(peers) = tb[usize::from(WGDEVICE_A_PEERS)] {
@@ -603,7 +605,7 @@ fn set_device(raw: &[u8], ctx: &RequestContext<'_>) -> Result<(), i32> {
 
 /// `set_peer`.
 fn set_peer(
-    dev: &Arc<WgDevice>,
+    dev: &narf_lib::tcb_arena::TcbArc<WgDevice>,
     tb: &[Option<&[u8]>; WGPEER_A_MAX as usize + 1],
 ) -> Result<(), i32> {
     let public_key = tb[usize::from(WGPEER_A_PUBLIC_KEY)]
@@ -630,7 +632,7 @@ fn set_peer(
             if dev.is_own_public_key(&public_key) {
                 return Ok(());
             }
-            dev.create_peer(&public_key, psk.as_deref())?
+            WgDevice::create_peer(dev, &public_key, psk.as_deref())?
         }
     };
     if flags & WGPEER_F_REMOVE_ME != 0 {

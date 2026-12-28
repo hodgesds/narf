@@ -155,9 +155,9 @@ pub(crate) fn sys_truncate(ctx: &mut dyn TrapContext) {
     };
     // Excluded from writeback, and followed by the cache invalidation:
     // see `mapped_file::size_change_serialized`.
-    let Some(outcome) = crate::mapped_file::size_change_serialized(&ops, || {
-        poll_blocking(ops.truncate(new_size))
-    }) else {
+    let Some(outcome) =
+        crate::mapped_file::size_change_serialized(&ops, || poll_blocking(ops.truncate(new_size)))
+    else {
         // Killed while waiting for the file's writeback lock.
         ctx.set_return(errno_ret(EINTR));
         return;

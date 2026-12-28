@@ -75,7 +75,7 @@ pub fn render_one(module: &Module, show_value: bool) -> String {
 /// snapshots the registry first). One module per line, no trailing
 /// blank line. `show_value` is the opener's `kallsyms_show_value`
 /// answer, as in [`render_one`].
-pub fn render_all(mods: &[Arc<Module>], show_value: bool) -> String {
+pub fn render_all(mods: &[narf_lib::tcb_arena::TcbArc<Module>], show_value: bool) -> String {
     let mut out = String::new();
     for m in mods {
         out.push_str(&render_one(m, show_value));
@@ -88,11 +88,11 @@ pub fn render_all(mods: &[Arc<Module>], show_value: bool) -> String {
 /// snapshot on every read.
 #[derive(Debug)]
 pub struct ProcModulesFile {
-    snapshot: fn() -> Vec<Arc<Module>>,
+    snapshot: fn() -> Vec<narf_lib::tcb_arena::TcbArc<Module>>,
 }
 
 impl ProcModulesFile {
-    pub const fn new(snapshot: fn() -> Vec<Arc<Module>>) -> Self {
+    pub const fn new(snapshot: fn() -> Vec<narf_lib::tcb_arena::TcbArc<Module>>) -> Self {
         Self { snapshot }
     }
 }
@@ -123,7 +123,7 @@ impl narf_filesystem::procfs::ProcFile for ProcModulesFile {
 /// fixed at open as Linux fixes `m->private` in `modules_open`.
 struct ProcModulesOpenFile {
     ino: u64,
-    snapshot: fn() -> Vec<Arc<Module>>,
+    snapshot: fn() -> Vec<narf_lib::tcb_arena::TcbArc<Module>>,
     show_value: bool,
 }
 
@@ -191,7 +191,7 @@ pub fn module_kallsyms() -> Vec<narf_filesystem::procfs::kallsyms::ModuleKallsym
             out.push(narf_filesystem::procfs::kallsyms::ModuleKallsym {
                 addr: sym.addr,
                 kind: sym.kind,
-                name: sym.name.clone(),
+                name: String::from(sym.name.as_str()),
                 module: String::from(module.name()),
             });
         }

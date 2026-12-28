@@ -8,8 +8,10 @@
 //! Legacy-mode VT-d second-level DMA translation. DMA and interrupt
 //! remapping share each DRHD's register state and invalidation queue.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_acpi::{DmarScope, DMAR_SCOPE_BRIDGE, DMAR_SCOPE_ENDPOINT};
 use narf_arch::x86_64::vtd::{
@@ -54,7 +56,7 @@ pub(super) struct Root {
     /// blocking domain). This backend is only enabled for per-domain
     /// mode, so there is no identity/passthrough default to preserve.
     blocked: Pages,
-    contexts: Vec<(u8, Pages)>,
+    contexts: TcbVec<(u8, Pages)>,
     failed: bool,
 }
 
@@ -68,7 +70,7 @@ impl Root {
         Ok(Self {
             top,
             blocked,
-            contexts: Vec::new(),
+            contexts: TcbVec::new(),
             failed: false,
         })
     }
@@ -77,9 +79,7 @@ impl Root {
         if let Some(index) = self.contexts.iter().position(|(b, _)| *b == bus) {
             return Ok(&self.contexts[index].1);
         }
-        self.contexts
-            .try_reserve(1)
-            .map_err(|_| IoError::NoMemory)?;
+        self.contexts.reserve(1);
         let context = Pages::new(0)?;
         let src = narf_memory::PhysAddr::new(self.blocked.phys).kernel_ptr::<u8>();
         let dst = narf_memory::PhysAddr::new(context.phys).kernel_mut_ptr::<u8>();
@@ -248,7 +248,7 @@ fn resolve_pci_scope(scope: &DmarScope, cfg: &dyn ConfigRead) -> Option<PciScope
 
 pub(super) struct VtdDma<'a> {
     chip: &'a VtdIr,
-    reserved: Vec<(PciScope, DirectMapping)>,
+    reserved: TcbVec<(PciScope, DirectMapping)>,
     iova_bits: u8,
     domain_limit: u32,
 }
@@ -354,7 +354,7 @@ impl IommuHw for VtdDma<'_> {
 pub(crate) fn enable() -> Result<&'static dyn IommuHw, EnableError> {
     let chip = crate::irq_remap::vtd_chip().ok_or(EnableError::NoInterruptRemapper)?;
     let rmrrs = narf_acpi::dmar_dma_regions().ok_or(EnableError::UnsupportedTopology)?;
-    let mut reserved = Vec::new();
+    let mut reserved = TcbVec::new();
     for range in rmrrs.into_iter().filter(|r| r.segment == 0) {
         // Like arch_rmrr_sanity_check, map only ranges the firmware
         // memory map set aside. A DMAR scope alone cannot expose RAM.

@@ -92,6 +92,7 @@ pub mod sock_memcg;
 pub mod spd5;
 pub mod swap;
 pub mod swap_block;
+pub mod tcb_arena;
 pub mod text_poke;
 pub mod tlb_shootdown;
 pub mod vmalloc;
@@ -316,12 +317,23 @@ pub use swap::{
 };
 pub use zswap::{ZswapBackend, ZswapConfig, ZswapStats};
 
-/// Static TCB ranges (page tables + PT registry) for tagging.
+/// Static TCB ranges (page tables, PT/keyed registries, and the
+/// capability object-table pools) for tagging. The dynamic
+/// counterpart is [`tcb_arena`]: cap-table slot buffers and
+/// registry storage carved from keyed arena chunks at runtime.
 #[cfg(target_arch = "x86_64")]
-pub fn tcb_static_ranges() -> [(&'static str, u64, u64); 2] {
+pub fn tcb_static_ranges() -> [(&'static str, u64, u64); 5] {
     let (a, b) = x86_64::mmu::early_page_tables_range();
     let (c, d) = frame::pt_registry_range();
-    [("early page tables", a, b), ("PT registry", c, d)]
+    let (e, f) = pageattr::keyed_registry_range();
+    let [(g, h), (i, j)] = narf_capabilities::object_table::tcb_pool_ranges();
+    [
+        ("early page tables", a, b),
+        ("PT registry", c, d),
+        ("keyed-page registry", e, f),
+        ("capability leaf pool", g, h),
+        ("capability directory pool", i, j),
+    ]
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn tcb_static_ranges() -> [(&'static str, u64, u64); 0] {

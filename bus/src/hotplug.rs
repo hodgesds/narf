@@ -80,7 +80,8 @@ impl From<CapError> for HotplugError {
 // the same contention argument that justifies it in `net/` and
 // `drivers/` applies. Stage-4 moves this behind the `rcu/` reader path
 // so dispatch never blocks on a registration.
-static LISTENERS: IrqSafeSpinLock<Vec<Arc<dyn HotplugListener>>> = IrqSafeSpinLock::new(Vec::new());
+static LISTENERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Arc<dyn HotplugListener>>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register a hot-plug listener.
 ///
@@ -109,7 +110,7 @@ pub fn dispatch_event(ev: HotplugEvent) {
     // call back into `register_listener` without deadlocking.
     let list: Vec<Arc<dyn HotplugListener>> = {
         let g = LISTENERS.lock();
-        g.clone()
+        g.clone().into()
     };
     for l in list.iter() {
         l.on_event(ev);

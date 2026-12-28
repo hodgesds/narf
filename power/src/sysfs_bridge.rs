@@ -66,6 +66,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbString;
 
 use narf_filesystem::sysfs::{
     class_device_register, class_register, get_or_create_child, get_root, kobject_add_attr,
@@ -715,7 +716,7 @@ impl BatterySupply {
 struct BatterySlot {
     bat: BatteryDevice,
     /// `acpi_device_bid` of the battery, e.g. `BAT0`.
-    name: String,
+    name: TcbString,
     /// The published supply, while the battery is present.
     supply: IrqSafeSpinLock<Option<Arc<BatterySupply>>>,
     /// The `_BTP` alarm across a removal (`battery->alarm` belongs to
@@ -730,7 +731,7 @@ struct BatterySlot {
 
 impl BatterySlot {
     fn new(bat: BatteryDevice) -> Self {
-        let name = narf_aml::acpi_scan::acpi_device_bid(&bat.path);
+        let name = TcbString::copy_from_str(&narf_aml::acpi_scan::acpi_device_bid(&bat.path));
         Self {
             bat,
             name,
@@ -812,7 +813,7 @@ impl BatterySlot {
     /// class already has a supply of this name (`power_supply_register`
     /// fails with `-EEXIST`).
     fn publish(&self) -> Option<Arc<BatterySupply>> {
-        let name = self.name.clone();
+        let name = String::from(self.name.as_str());
         let kobj = crate::acpi_supply_glue::battery_supply_dir(&self.bat.path, &name)?;
         let alarm = self.alarm.load(core::sync::atomic::Ordering::Acquire);
         let initial =
@@ -969,13 +970,17 @@ pub struct ThermalZoneSysfsState {
 }
 
 static THERMAL_ZONE_STATES: IrqSafeSpinLock<
-    alloc::collections::BTreeMap<u32, Arc<IrqSafeSpinLock<ThermalZoneSysfsState>>>,
-> = IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+    narf_lib::tcb_arena::TcbVec<(u32, Arc<IrqSafeSpinLock<ThermalZoneSysfsState>>)>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Current `policy`/`mode` of `thermal_zone<index>`, for the cooling
 /// governor to consume; `None` before the zone is registered.
 pub fn thermal_zone_policy_mode(index: u32) -> Option<ThermalZoneSysfsState> {
-    THERMAL_ZONE_STATES.lock().get(&index).map(|s| *s.lock())
+    THERMAL_ZONE_STATES
+        .lock()
+        .iter()
+        .find(|(i, _)| *i == index)
+        .map(|(_, s)| *s.lock())
 }
 
 /// Register `/sys/devices/virtual/thermal/thermal_zone<n>/` (and its
@@ -1017,7 +1022,14 @@ pub fn register_thermal_zone_sysfs(zone: ThermalZone, index: u32) {
         policy: "step_wise",
         enabled: true,
     }));
-    THERMAL_ZONE_STATES.lock().insert(index, state.clone());
+    {
+        let mut states = THERMAL_ZONE_STATES.lock();
+        if let Some((_, slot)) = states.iter_mut().find(|(i, _)| *i == index) {
+            *slot = state.clone();
+        } else {
+            states.push((index, state.clone()));
+        }
+    }
     let policy_read = state.clone();
     let policy_write = state.clone();
     kobject_add_writable_attr(
@@ -2044,7 +2056,7 @@ mod tests {
         let mut slot = BatterySlot::new(crate::battery::BatteryDevice {
             path: "\\_SB.NARF.NT26".to_string(),
         });
-        slot.name = NAME.to_string();
+        slot.name = narf_lib::tcb_arena::TcbString::copy_from_str(NAME);
         let listed = || {
             crate::power_supply_ext::batteries()
                 .iter()

@@ -12,7 +12,6 @@ use crate::{
 use alloc::{
     boxed::Box,
     sync::{Arc, Weak},
-    vec::Vec,
 };
 use core::{
     future::Future,
@@ -21,8 +20,8 @@ use core::{
 };
 use narf_drivers_backlight::{BacklightDevice, BacklightKind, Ownership};
 use narf_filesystem::FsError;
-use narf_lib::mutex::{SharedMutex, SharedMutexGuard};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::mutex::{Mutex, MutexGuard};
+use narf_lib::sync::IrqSafeSpinLock;
 
 const NAME: &str = "intel_aux_backlight";
 /// How long a power step waits for the worker's DPCD conversation.
@@ -429,7 +428,7 @@ struct State<C: AuxChannel> {
 struct Vesa<C: AuxChannel> {
     name: &'static str,
     profile: Profile,
-    state: SharedMutex<State<C>>,
+    state: Mutex<State<C>>,
     requested: AtomicU32,
     scheduled: AtomicBool,
     me: Weak<Self>,
@@ -459,7 +458,7 @@ impl<C: ControlledChannel + 'static> Vesa<C> {
         Ok(Arc::new_cyclic(|me| Self {
             name,
             profile,
-            state: SharedMutex::new(State {
+            state: Mutex::new(State {
                 channel,
                 confirmed,
                 parked: false,
@@ -487,7 +486,7 @@ impl<C: ControlledChannel + 'static> Vesa<C> {
     /// holds it for one DPCD conversation, never across an await, and may be
     /// in one on another CPU (a dimmed panel right before suspend). Linux
     /// sleeps on `backlight.lock` and `connection_mutex` here.
-    fn claim(&self) -> Result<SharedMutexGuard<'_, State<C>>, AuxError> {
+    fn claim(&self) -> Result<MutexGuard<'_, State<C>>, AuxError> {
         let deadline = narf_time::Deadline::after_ms(CLAIM_WAIT_MS);
         loop {
             if let Some(state) = self.state.try_lock() {
@@ -738,7 +737,8 @@ impl<C: ControlledChannel + 'static> BacklightDevice for Vesa<C> {
     }
 }
 type Device = Vesa<Channel<Physical>>;
-static DEVICES: SharedRegistryLock<Vec<(u64, Arc<Device>)>> = SharedRegistryLock::new(Vec::new());
+static DEVICES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, Arc<Device>)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 pub(crate) fn install_mtl(
     gpu: &crate::intel_gpu::IntelGpu,

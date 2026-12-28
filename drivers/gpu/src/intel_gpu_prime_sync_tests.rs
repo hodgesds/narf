@@ -102,7 +102,7 @@ fn run<F: Future>(future: F) -> F::Output {
         Poll::Pending => panic!("unexpected parked native PRIME ioctl"),
     }
 }
-fn object() -> Arc<GemObject> {
+fn object() -> narf_lib::tcb_arena::TcbArc<GemObject> {
     let gem = GemState::new();
     gem.object(gem.create(PAGE, |_, _| Ok(())).unwrap())
         .unwrap()
@@ -112,16 +112,16 @@ struct Foreign {
     context: u64,
     seqno: u64,
     dropped: Arc<AtomicBool>,
-    owner: alloc::sync::Weak<GemObject>,
+    owner: narf_lib::tcb_arena::TcbWeak<GemObject>,
 }
 impl Foreign {
-    fn new(owner: &Arc<GemObject>, context: u64, seqno: u64) -> Arc<Self> {
+    fn new(owner: &narf_lib::tcb_arena::TcbArc<GemObject>, context: u64, seqno: u64) -> Arc<Self> {
         Arc::new(Self {
             done: AtomicI32::new(0),
             context,
             seqno,
             dropped: Arc::new(AtomicBool::new(false)),
-            owner: Arc::downgrade(owner),
+            owner: narf_lib::tcb_arena::TcbArc::downgrade(owner),
         })
     }
     fn unlocked(&self) {
@@ -263,7 +263,7 @@ fn smoke_intel_prime_import_implicit_rollback_and_explicit_xe_cpu_exclusion() ->
     let b = object();
     let foreign = Foreign::new(&a, 93, 1);
     a.import_fences(vec![foreign.clone()], true);
-    let completion = Arc::new(CompletionFence::new());
+    let completion = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     let before = b.dma_buf.resv.generation();
     assert_eq!(
         reserve_gpu(&[(b.clone(), true), (a.clone(), false)], &completion),
@@ -307,7 +307,7 @@ fn smoke_intel_prime_foreign_identity_status_and_final_drop_never_hold_admission
     assert!(dropped.load(Ordering::Acquire));
     assert!(dropped3.load(Ordering::Acquire));
     assert_eq!(object.busy(), 0x10001);
-    let completion = Arc::new(CompletionFence::new());
+    let completion = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     reserve_gpu_explicit(&[(object.clone(), false)], &completion);
     new.done.store(1, Ordering::Release);
     assert_eq!(object.busy(), 0x10000);
@@ -322,9 +322,9 @@ kernel_test_in!(
 );
 
 struct Race {
-    object: alloc::sync::Weak<GemObject>,
+    object: narf_lib::tcb_arena::TcbWeak<GemObject>,
     armed: AtomicBool,
-    inserted: Arc<CompletionFence>,
+    inserted: narf_lib::tcb_arena::TcbArc<CompletionFence>,
 }
 impl DrmFence for Race {
     fn is_signalled(&self) -> bool {
@@ -347,7 +347,7 @@ fn smoke_intel_prime_racing_import_invalidates_cpu_and_all_object_gpu_admission(
     let race = Arc::new(Race {
         object: Arc::downgrade(&object),
         armed: AtomicBool::new(false),
-        inserted: Arc::new(CompletionFence::new()),
+        inserted: narf_lib::tcb_arena::TcbArc::new(CompletionFence::new()),
     });
     object.import_fences(vec![race.clone()], false);
     race.armed.store(true, Ordering::Release);
@@ -356,7 +356,7 @@ fn smoke_intel_prime_racing_import_invalidates_cpu_and_all_object_gpu_admission(
     assert_eq!(byte, [77]);
     race.inserted.signal(Ok(()));
     race.armed.store(true, Ordering::Release);
-    let candidate = Arc::new(CompletionFence::new());
+    let candidate = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     let before = b.dma_buf.resv.generation();
     assert_eq!(
         reserve_gpu(&[(b.clone(), true), (object.clone(), false)], &candidate),
@@ -445,7 +445,7 @@ fn smoke_intel_prime_foreign_import_mmap_maps_exporter_pages_under_cpu_sync() ->
 
     // dma_buf_begin_cpu_access waits for the importer's GPU writer.
     let file = intel_dma_buf_file(778, imported.clone());
-    let writer = Arc::new(CompletionFence::new());
+    let writer = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     reserve_gpu_explicit(&[(imported.clone(), true)], &writer);
     let cpu = Cpu::new();
     cpu.request(DMA_BUF_SYNC_READ as u32, 0);

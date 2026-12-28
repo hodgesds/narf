@@ -202,7 +202,7 @@ pub struct MsixTable {
 /// Saved allocated MSI-X entries and function enable state, retained in RAM.
 #[derive(Clone, Debug)]
 pub struct MsixSavedState {
-    entries: alloc::vec::Vec<[u32; 4]>,
+    entries: narf_lib::tcb_arena::TcbVec<[u32; 4]>,
     enabled: bool,
 }
 
@@ -212,7 +212,8 @@ impl MsixTable {
     /// Caller has quiesced the device's interrupt sources and owns its table.
     pub unsafe fn save_power_state(&mut self) -> Result<MsixSavedState, MsixError> {
         let enabled = self.is_enabled();
-        let mut entries = alloc::vec::Vec::with_capacity(self.next_free as usize);
+        let mut entries = narf_lib::tcb_arena::TcbVec::new();
+        entries.reserve(self.next_free as usize);
         if self.next_free != 0 {
             // SAFETY: exclusive live table promised by caller.
             let region = unsafe { self.table_region_shared()? };
@@ -765,8 +766,8 @@ struct LiveTable {
     cap_offset: u64,
 }
 
-static LIVE_TABLES: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<LiveTable>> =
-    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static LIVE_TABLES: narf_lib::sync::IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<LiveTable>> =
+    narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 fn register_live(table: LiveTable) {
     let mut live = LIVE_TABLES.lock();
@@ -799,11 +800,18 @@ pub struct SavedMsixEntry {
 /// `pci_save_state` time. Linux keeps the same values cached in the MSI
 /// descriptors (written whenever a message is composed or an entry masked);
 /// here the bus layer reads them from the live table it owns a mapping of.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct SavedMsix {
     cap_offset: u64,
-    entries: alloc::vec::Vec<SavedMsixEntry>,
+    entries: narf_lib::tcb_arena::TcbVec<SavedMsixEntry>,
 }
+
+impl PartialEq for SavedMsix {
+    fn eq(&self, other: &Self) -> bool {
+        self.cap_offset == other.cap_offset && self.entries.as_slice() == other.entries.as_slice()
+    }
+}
+impl Eq for SavedMsix {}
 
 impl SavedMsix {
     /// The saved entries, table order.
@@ -842,7 +850,8 @@ pub fn save_msix(
     let table = live_table(device.addr)
         .filter(|t| t.cap_offset == cap_offset)
         .ok_or(MsixError::NotEnabled)?;
-    let mut entries = alloc::vec::Vec::with_capacity(usize::from(table.size));
+    let mut entries = narf_lib::tcb_arena::TcbVec::new();
+    entries.reserve(usize::from(table.size));
     for i in 0..u64::from(table.size) {
         let off = u64::from(table.table_offset) + i * 16;
         // SAFETY: the entry lies inside the retained table mapping.

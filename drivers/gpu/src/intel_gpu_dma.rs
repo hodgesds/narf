@@ -15,7 +15,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_bus::{BusAddr, BusDevice, MmioRegion};
 use narf_io::{DmaBuffer, DmaDevice, IoError};
-use narf_lib::{id::DomainId, sync::SharedRegistryLock};
+use narf_lib::{id::DomainId, sync::IrqSafeSpinLock};
 
 struct Entry {
     function: BusAddr,
@@ -29,7 +29,8 @@ struct Entry {
     consoles: Vec<Arc<DmaBuffer>>,
 }
 
-static DEVICES: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
+static DEVICES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Entry>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Replacing a requester's translation root cannot preserve an inherited
 /// Nova firmware plane without proving and retaining every GGTT backing page.
@@ -144,7 +145,7 @@ pub(crate) fn scratch(bar: u64) -> Option<u64> {
 /// cursor buffer reuses its live mapping rather than retargeting hardware.
 pub(crate) fn object_pages(
     bar: Option<u64>,
-    object: &Arc<crate::intel_gpu_gem::GemObject>,
+    object: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
     retained: &mut Option<Arc<narf_io::sg::PageList>>,
 ) -> Result<Vec<u64>, narf_filesystem::FsError> {
     use narf_filesystem::FsError;
@@ -153,7 +154,9 @@ pub(crate) fn object_pages(
     }
     if retained.is_none() {
         if let Some(dma) = bar.and_then(for_bar) {
-            *retained = Some(object.map_system_for_device(&dma)?);
+            *retained = Some(crate::intel_gpu_gem::GemObject::map_system_for_device(
+                object, &dma,
+            )?);
         } else if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain {
             return Err(FsError::NoDevice);
         }

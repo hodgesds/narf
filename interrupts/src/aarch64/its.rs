@@ -80,6 +80,9 @@ static ITS_VA: AtomicUsize = AtomicUsize::new(0);
 static EARLY_GICR_VA: AtomicUsize = AtomicUsize::new(0);
 /// Layout source recorded by discovery (`Source as u8`).
 static SOURCE: AtomicU8 = AtomicU8::new(0);
+/// Arena-backed inside `GicFirmware` (its buffers are `TcbVec`s):
+/// discovery may run beside driver probe and MSI binds read it
+/// from bus/driver domains.
 static FIRMWARE: IrqSafeSpinLock<Option<GicFirmware>> = IrqSafeSpinLock::new(None);
 
 /// Live ITS state. Lock order: `STATE` before `CMD_LOCK`.
@@ -95,7 +98,9 @@ struct Its {
     rd_pa: u64,
     rd_va: usize,
     rd_target: u64,
-    devices: Vec<Device>,
+    /// Arena-backed: devices/events are created on MSI bind
+    /// from bus/driver context and walked on affinity moves.
+    devices: narf_lib::tcb_arena::TcbVec<Device>,
 }
 
 struct Device {
@@ -104,7 +109,7 @@ struct Device {
     itt_order: u8,
     nr_ites: u32,
     /// Events currently mapped.
-    events: Vec<Event>,
+    events: narf_lib::tcb_arena::TcbVec<Event>,
 }
 
 /// One mapped event: its LPI, and the redistributor of the collection it
@@ -422,7 +427,9 @@ unsafe fn acpi_tables(rsdp: PhysAddr, fw: &mut GicFirmware) {
         if i == 0 {
             its_fw::parse_madt(t, fw);
         } else {
-            fw.iort = Some(t.to_vec());
+            let mut copy = narf_lib::tcb_arena::TcbVec::new();
+            copy.extend_from_slice(t);
+            fw.iort = Some(copy);
         }
     }
 }
@@ -436,9 +443,11 @@ pub(crate) type FirmwareRdists = (Vec<(u64, u64)>, Option<u64>, Vec<(u32, u64)>)
 
 pub(crate) fn firmware_rdists() -> Option<FirmwareRdists> {
     match FIRMWARE.lock().as_ref() {
-        Some(fw) if !fw.rd_regions.is_empty() || !fw.gicc_rd.is_empty() => {
-            Some((fw.rd_regions.clone(), fw.rd_stride, fw.gicc_rd.clone()))
-        }
+        Some(fw) if !fw.rd_regions.is_empty() || !fw.gicc_rd.is_empty() => Some((
+            fw.rd_regions.as_slice().to_vec(),
+            fw.rd_stride,
+            fw.gicc_rd.as_slice().to_vec(),
+        )),
         _ => None,
     }
 }
@@ -492,9 +501,11 @@ fn its_regs() -> Regs {
 fn bsp_redistributor() -> Result<(u64, usize, u64), ItsError> {
     let aff = narf_arch::aarch64::cpu::mpidr_aff();
     let (regions, stride, gicc) = match FIRMWARE.lock().as_ref() {
-        Some(fw) if !fw.rd_regions.is_empty() || !fw.gicc_rd.is_empty() => {
-            (fw.rd_regions.clone(), fw.rd_stride, fw.gicc_rd.clone())
-        }
+        Some(fw) if !fw.rd_regions.is_empty() || !fw.gicc_rd.is_empty() => (
+            fw.rd_regions.as_slice().to_vec(),
+            fw.rd_stride,
+            fw.gicc_rd.as_slice().to_vec(),
+        ),
         _ => {
             let _ = writeln!(
                 narf_console::Writer,
@@ -663,7 +674,7 @@ pub unsafe fn init_bsp() -> Result<(), ItsError> {
         rd_pa,
         rd_va,
         rd_target,
-        devices: Vec::new(),
+        devices: narf_lib::tcb_arena::TcbVec::new(),
     });
 
     // ── 6. MAPC collection 0 → BSP, INVALL, SYNC (its_cpu_init_collection)
@@ -742,7 +753,7 @@ fn device_slot(its: &mut Its, device_id: u32, nvecs: u32) -> Result<(usize, bool
         itt_pa: pa,
         itt_order: order_for(plan.bytes),
         nr_ites: plan.nr_ites,
-        events: Vec::new(),
+        events: narf_lib::tcb_arena::TcbVec::new(),
     });
     Ok((its.devices.len() - 1, true))
 }

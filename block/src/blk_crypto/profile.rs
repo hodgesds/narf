@@ -28,11 +28,11 @@
 //! its last request completes, so the next request with that key needs no
 //! programming, until the key is evicted or its slot reused.
 
-use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::task::{Poll, Waker};
+use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -110,11 +110,11 @@ struct Slot {
 
 #[derive(Debug)]
 struct Slots {
-    slots: Vec<Slot>,
+    slots: TcbVec<Slot>,
     /// Idle slots, least recently used first.
-    idle: VecDeque<u32>,
+    idle: TcbDeque<u32>,
     /// Requests waiting for a slot to go idle.
-    waiters: Vec<Waker>,
+    waiters: TcbVec<Waker>,
 }
 
 /// `struct blk_crypto_profile`.
@@ -162,15 +162,21 @@ impl CryptoProfile {
     /// `blk_crypto_profile_init` with `num_slots` keyslots (0: the device
     /// takes the key with each request) and the driver's capabilities.
     pub fn new(ll_ops: Arc<dyn CryptoLlOps>, num_slots: u32, caps: CryptoCaps) -> Arc<Self> {
-        let slots = (0..num_slots).map(|_| Slot::default()).collect();
+        let slots: TcbVec<Slot> = (0..num_slots).map(|_| Slot::default()).collect();
         Arc::new(Self {
             caps,
             num_slots,
             ll_ops,
             slots: IrqSafeSpinLock::new(Slots {
                 slots,
-                idle: (0..num_slots).collect(),
-                waiters: Vec::new(),
+                idle: {
+                    let mut idle = TcbDeque::new();
+                    for slot in 0..num_slots {
+                        idle.push_back(slot);
+                    }
+                    idle
+                },
+                waiters: TcbVec::new(),
             }),
         })
     }

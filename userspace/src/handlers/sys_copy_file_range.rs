@@ -340,11 +340,10 @@ pub(crate) fn sys_copy_file_range(ctx: &mut dyn TrapContext) {
     // `O_SYNC`/`O_DSYNC` description or an `MS_SYNC` mount commits the
     // copied range before returning, reflinked or copied byte by byte.
     if copied != 0 {
-        let sync = crate::killable_wait::WriteSync::of_description(
-            output.description.status_flags(),
-        )
-        .with_sb_flags(output.description.sb_flags())
-        .with_inode_flags(output.ops.inode_flags());
+        let sync =
+            crate::killable_wait::WriteSync::of_description(output.description.status_flags())
+                .with_sb_flags(output.description.sb_flags())
+                .with_inode_flags(output.ops.inode_flags());
         if sync != crate::killable_wait::WriteSync::None {
             let last = start_out.saturating_add(copied as u64 - 1);
             match poll_blocking(output.ops.fsync_range(
@@ -374,7 +373,8 @@ pub(crate) fn sys_copy_file_range(ctx: &mut dyn TrapContext) {
         }
         // Linux writes explicit offsets back only after positive progress. A
         // guarded fault then wins even though data has already moved.
-        if write_offset(off_in_ptr, cur_in).is_err() || write_offset(off_out_ptr, cur_out).is_err() {
+        if write_offset(off_in_ptr, cur_in).is_err() || write_offset(off_out_ptr, cur_out).is_err()
+        {
             ctx.set_return(errno_ret(EFAULT));
             return;
         }

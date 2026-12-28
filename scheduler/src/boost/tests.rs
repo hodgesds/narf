@@ -6,7 +6,8 @@
 
 use super::*;
 use crate::policy::{pick_next_slot, CurrentTask};
-use crate::user_policy::tests::{ready_queue, slot};
+use crate::tcb::ArenaDeque;
+use crate::user_policy::tests::slot;
 use crate::{Priority, TaskSlot, EEVDF_BASE_SLICE as BASE};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -169,7 +170,7 @@ fn smoke_boost_pick_spends_credit() -> TestResult {
         let pick = |light: TaskSlot| {
             let heavy = boosted(0, floor);
             let light_id = light.id;
-            let mut queue = ready_queue([heavy, light]);
+            let mut queue = ArenaDeque::from([heavy, light]);
             pick_next_slot(Some(&BoostScheduler), id, &mut queue)
                 .map(|(_, slot)| (slot.id == light_id, slot.dispatch_reason))
         };
@@ -252,7 +253,7 @@ fn smoke_boost_pick_prefers_higher_level() -> TestResult {
             boosted(2, floor - step),
         ];
         let wanted = [slots[2].id, slots[1].id, slots[0].id];
-        let mut queue = ready_queue(slots);
+        let mut queue = ArenaDeque::from(slots);
         for wanted in wanted {
             let picked = pick_next_slot(Some(&BoostScheduler), id, &mut queue);
             check(
@@ -270,7 +271,7 @@ kernel_test_in!("scheduler/policy", smoke_boost_pick_prefers_higher_level);
 fn smoke_boost_wake_cuts_lower_level() -> TestResult {
     with_boost(|cpu| {
         let id = CpuId(cpu as u32);
-        let queue = ready_queue([boosted(2, 0)]);
+        let queue = ArenaDeque::from([boosted(2, 0)]);
         let decide = |level: u8| {
             let ctx = context(id, level, 0);
             BoostScheduler.wakeup_preemption(&ctx, &RunQueue::projected(&queue))
@@ -292,7 +293,7 @@ fn smoke_boost_wake_cuts_lower_level() -> TestResult {
         let v = 100 * reach(1024);
         let mut idle = boosted(0, 0);
         idle.spec.cgroup.idle = true;
-        let queue = ready_queue([boosted(2, v), idle]);
+        let queue = ArenaDeque::from([boosted(2, v), idle]);
         let ctx = context(id, 0, v);
         check(
             boosted_wake(&ctx, &RunQueue::projected(&queue)),
@@ -437,7 +438,7 @@ fn smoke_boost_alone_carries_the_floor() -> TestResult {
         let floor = 1_000 * BASE;
         crate::bump_vfloor(cpu, SchedClass::Default, floor);
         let run = reach(1024) / 2;
-        let mut queue = ready_queue([boosted(3, floor)]);
+        let mut queue = ArenaDeque::from([boosted(3, floor)]);
         for _ in 0..2_000 {
             let Some((_, mut slot)) = pick_next_slot(Some(&BoostScheduler), id, &mut queue) else {
                 return Err("the only task was not picked");
@@ -477,7 +478,7 @@ fn smoke_boost_leaves_kernel_rounds_alone() -> TestResult {
         crate::bump_vfloor(cpu, SchedClass::Default, floor);
         let slots = [boosted(0, floor), boosted(3, floor + reach(1024) / 2)];
         let due = slots[0].id;
-        let mut queue = ready_queue(slots);
+        let mut queue = ArenaDeque::from(slots);
         let picked = pick_next_slot_in_turn(Some(&BoostScheduler), id, &mut queue);
         check(
             picked.is_some_and(|(_, slot)| {
@@ -494,7 +495,7 @@ fn smoke_boost_leaves_kernel_rounds_alone() -> TestResult {
         user.awake.mm.put(Some(alloc::sync::Arc::new(space)));
         let kernel = boosted(0, floor + reach(1024));
         let (user_id, kernel_id) = (user.id, kernel.id);
-        let mut queue = ready_queue([user, kernel]);
+        let mut queue = ArenaDeque::from([user, kernel]);
         for wanted in [kernel_id, user_id] {
             let picked = pick_next_slot_in_turn(Some(&BoostScheduler), id, &mut queue);
             check(
@@ -610,7 +611,7 @@ fn check_turns<const N: usize>(cpu: usize, slots: [TaskSlot; N]) -> Result<(), &
     let mut seen = slots
         .each_ref()
         .map(|slot| (slot.id, level(slot), 0u64, 0u64, 0u64));
-    let mut queue = ready_queue(slots);
+    let mut queue = ArenaDeque::from(slots);
     let mut now = 0u64;
     for _ in 0..4_000 {
         let Some((task, mut slot)) = pick_next_slot(Some(&BoostScheduler), id, &mut queue) else {

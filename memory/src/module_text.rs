@@ -102,11 +102,9 @@
 //! constraint for the same reason. `bpf_text` *does* set GLOBAL, and may,
 //! because its VA is never recycled.
 
-use alloc::vec;
-use alloc::vec::Vec;
-
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::{PhysAddr, PhysFrame, VirtAddr};
 
@@ -477,11 +475,11 @@ pub struct ModuleImage {
     /// and a shootdown, and nothing wants to.
     pub domain: DomainId,
     /// Current protection of each mapped page.
-    prot: Vec<Prot>,
+    prot: TcbVec<Prot>,
     /// Whether each page's linear-map alias was successfully made read-only.
     /// `false` either because the page is still RW or because
     /// `text_poke::can_protect` refused (aarch64 sub-block granularity).
-    alias_ro: Vec<bool>,
+    alias_ro: TcbVec<bool>,
 }
 
 impl ModuleImage {
@@ -758,8 +756,16 @@ pub fn alloc(pages: usize, domain: DomainId) -> Result<ModuleImage, ModuleTextEr
         pages,
         va_page,
         domain,
-        prot: vec![Prot::Rw; pages],
-        alias_ro: vec![false; pages],
+        prot: {
+            let mut v = TcbVec::new();
+            v.resize(pages, Prot::Rw);
+            v
+        },
+        alias_ro: {
+            let mut v = TcbVec::new();
+            v.resize(pages, false);
+            v
+        },
     })
 }
 

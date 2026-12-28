@@ -18,9 +18,46 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::iommu::{self, Bdf, IommuDomain, IommuHw, PageTableFormat};
 use crate::IoError;
+
+/// Push with the storage reserved outside the lock (the tip
+/// pre-reserved shape, on arena storage); bounded, with the
+/// ordinary allocating push as the exhaustion fallback.
+fn tcb_push_pre_reserved<T>(lock: &IrqSafeSpinLock<TcbVec<T>>, item: T) {
+    for _ in 0..4 {
+        let (len, capacity) = {
+            let guard = lock.lock();
+            (guard.len(), guard.capacity())
+        };
+        if capacity > len {
+            break;
+        }
+        let mut spare = TcbVec::new();
+        if spare
+            .try_reserve_exact((len + 1).max(capacity.saturating_mul(2)).max(4))
+            .is_err()
+        {
+            break;
+        }
+        let old = {
+            let mut guard = lock.lock();
+            if guard.capacity() > guard.len() {
+                break;
+            }
+            if spare.capacity() <= guard.len() {
+                continue;
+            }
+            spare.append(&mut guard);
+            core::mem::replace(&mut *guard, spare)
+        };
+        drop(old);
+        break;
+    }
+    lock.lock().push(item);
+}
 
 /// One recorded backend call.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -58,8 +95,8 @@ pub struct ModelIommu {
     flush_calls: AtomicUsize,
     fail_detach: AtomicBool,
     fail_block: AtomicBool,
-    events: IrqSafeSpinLock<Vec<ModelEvent>>,
-    roots: IrqSafeSpinLock<Vec<(u16, u64)>>,
+    events: IrqSafeSpinLock<TcbVec<ModelEvent>>,
+    roots: IrqSafeSpinLock<TcbVec<(u16, u64)>>,
     /// Domain whose paging lock the backend callbacks probe.
     probe: IrqSafeSpinLock<Option<Weak<IommuDomain>>>,
     /// Set when a backend callback ran with the probed domain's
@@ -77,8 +114,8 @@ impl ModelIommu {
             flush_calls: AtomicUsize::new(0),
             fail_detach: AtomicBool::new(false),
             fail_block: AtomicBool::new(false),
-            events: IrqSafeSpinLock::new(Vec::new()),
-            roots: IrqSafeSpinLock::new(Vec::new()),
+            events: IrqSafeSpinLock::new(TcbVec::new()),
+            roots: IrqSafeSpinLock::new(TcbVec::new()),
             probe: IrqSafeSpinLock::new(None),
             saw_paging_lock_held: AtomicBool::new(false),
         }
@@ -137,7 +174,21 @@ impl ModelIommu {
 
     /// Snapshot of recorded calls.
     pub fn events(&self) -> Vec<ModelEvent> {
-        narf_lib::sync::vec_snapshot_pre_reserved(&self.events)
+        // Snapshot storage reserved outside the lock (tip
+        // pre-reserved shape); the locked section only copies.
+        loop {
+            let len = self.events.lock().len();
+            let mut out = Vec::new();
+            if out.try_reserve_exact(len).is_err() {
+                return self.events.lock().iter().copied().collect();
+            }
+            let guard = self.events.lock();
+            if guard.len() > out.capacity() {
+                continue;
+            }
+            out.extend(guard.iter().copied());
+            return out;
+        }
     }
 
     /// Forget recorded calls only (attached roots stay walkable).
@@ -180,8 +231,8 @@ impl IommuHw for ModelIommu {
 
     fn attach(&self, bdf: Bdf, domain_id: u16, root: u64, _levels: u8) -> Result<(), IoError> {
         self.note_callback();
-        narf_lib::sync::vec_push_pre_reserved(&self.roots, (domain_id, root));
-        narf_lib::sync::vec_push_pre_reserved(
+        tcb_push_pre_reserved(&self.roots, (domain_id, root));
+        tcb_push_pre_reserved(
             &self.events,
             ModelEvent::Attach {
                 bdf,
@@ -196,7 +247,7 @@ impl IommuHw for ModelIommu {
         if self.fail_block.load(Ordering::SeqCst) {
             return Err(IoError::Timeout);
         }
-        narf_lib::sync::vec_push_pre_reserved(&self.events, ModelEvent::BlockUnattached);
+        tcb_push_pre_reserved(&self.events, ModelEvent::BlockUnattached);
         Ok(())
     }
 
@@ -205,7 +256,7 @@ impl IommuHw for ModelIommu {
         if self.fail_detach.load(Ordering::SeqCst) {
             return Err(IoError::Timeout);
         }
-        narf_lib::sync::vec_push_pre_reserved(&self.events, ModelEvent::Detach { bdf, domain_id });
+        tcb_push_pre_reserved(&self.events, ModelEvent::Detach { bdf, domain_id });
         Ok(())
     }
 
@@ -235,7 +286,7 @@ impl IommuHw for ModelIommu {
         let ok = !map_timeout
             && !self.fail_flush.load(Ordering::SeqCst)
             && self.fail_flush_call.load(Ordering::SeqCst) != call;
-        narf_lib::sync::vec_push_pre_reserved(
+        tcb_push_pre_reserved(
             &self.events,
             ModelEvent::Flush {
                 domain_id,

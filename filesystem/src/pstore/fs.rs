@@ -18,8 +18,8 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::Ordering;
 
-use narf_lib::mutex::SharedMutex;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::mutex::Mutex;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::efi::{self, EfiVars};
 use super::{may_write, Record, DEFAULT_KMSG_BYTES, KMSG_BYTES, RECORD_SIZE, REGISTERED};
@@ -31,7 +31,7 @@ use crate::{
 };
 
 /// `pstore_sb`: the superblock while it is mounted.
-static SUPERBLOCK: SharedRegistryLock<Weak<PstoreFs>> = SharedRegistryLock::new(Weak::new());
+static SUPERBLOCK: IrqSafeSpinLock<Weak<PstoreFs>> = IrqSafeSpinLock::new(Weak::new());
 
 /// The `pstore` superblock (`pstore_get_tree`), made by the first mount.
 pub(crate) fn mount(request: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
@@ -83,18 +83,18 @@ struct Entry {
     atime_ns: WallNs,
     mtime_ns: WallNs,
     /// The time it was unlinked.
-    unlinked_ns: SharedRegistryLock<Option<WallNs>>,
+    unlinked_ns: IrqSafeSpinLock<Option<WallNs>>,
 }
 
 struct Inner {
     /// `None` without a backend.
-    vars: SharedMutex<Option<Box<dyn EfiVars>>>,
-    entries: SharedRegistryLock<Vec<Arc<Entry>>>,
+    vars: Mutex<Option<Box<dyn EfiVars>>>,
+    entries: IrqSafeSpinLock<Vec<Arc<Entry>>>,
     dev: u64,
     root_ino: u64,
     made_ns: WallNs,
     /// The directory's mtime and ctime.
-    changed_ns: SharedRegistryLock<WallNs>,
+    changed_ns: IrqSafeSpinLock<WallNs>,
     read_only: bool,
 }
 
@@ -128,12 +128,12 @@ impl PstoreFs {
             .collect();
         Self {
             inner: Arc::new(Inner {
-                vars: SharedMutex::new(vars),
-                entries: SharedRegistryLock::new(entries),
+                vars: Mutex::new(vars),
+                entries: IrqSafeSpinLock::new(entries),
                 dev: alloc_anon_dev(),
                 root_ino: get_next_ino(),
                 made_ns,
-                changed_ns: SharedRegistryLock::new(made_ns),
+                changed_ns: IrqSafeSpinLock::new(made_ns),
                 read_only,
             }),
         }
@@ -155,7 +155,7 @@ impl Entry {
             next,
             atime_ns: made_ns,
             mtime_ns,
-            unlinked_ns: SharedRegistryLock::new(None),
+            unlinked_ns: IrqSafeSpinLock::new(None),
         }
     }
 }

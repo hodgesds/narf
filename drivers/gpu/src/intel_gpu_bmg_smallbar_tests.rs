@@ -112,26 +112,26 @@ fn run_takeover(
     panic!("bounded source takeover did not finish")
 }
 struct ClearPending {
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
     epoch: u64,
     reply: Arc<Reply>,
 }
 struct PublishReply {
-    result: SharedRegistryLock<Option<Result<(), FsError>>>,
+    result: IrqSafeSpinLock<Option<Result<(), FsError>>>,
 }
 struct PublishPending {
     epoch: u64,
-    pool: Arc<Vram>,
-    object: Arc<GemObject>,
-    fence: Arc<CompletionFence>,
+    pool: narf_lib::tcb_arena::TcbArc<Vram>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
+    fence: narf_lib::tcb_arena::TcbArc<CompletionFence>,
     reply: Arc<PublishReply>,
 }
 struct Backend {
     ordinary: Arc<Mailbox>,
     facts: crate::intel_gpu_user::DeviceFacts,
-    pool: Arc<Vram>,
-    clears: SharedRegistryLock<Vec<ClearPending>>,
-    publications: SharedRegistryLock<Vec<PublishPending>>,
+    pool: narf_lib::tcb_arena::TcbArc<Vram>,
+    clears: IrqSafeSpinLock<Vec<ClearPending>>,
+    publications: IrqSafeSpinLock<Vec<PublishPending>>,
 }
 impl core::fmt::Debug for Backend {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -150,22 +150,22 @@ impl UserBackend for Backend {
     }
     fn submit<'a>(
         &'a self,
-        context: Arc<UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<UserContext>,
         batch: UserBatch,
-    ) -> FsFuture<'a, Arc<CompletionFence>> {
+    ) -> FsFuture<'a, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         self.ordinary.submit(context, batch)
     }
     fn publish_vram<'a>(
         &'a self,
         epoch: u64,
-        pool: Arc<Vram>,
-        object: Arc<GemObject>,
-        fence: Arc<CompletionFence>,
+        pool: narf_lib::tcb_arena::TcbArc<Vram>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
+        fence: narf_lib::tcb_arena::TcbArc<CompletionFence>,
         publish: crate::intel_gpu_user::VramPublish<'a>,
     ) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let reply = Arc::new(PublishReply {
-                result: SharedRegistryLock::new(None),
+                result: IrqSafeSpinLock::new(None),
             });
             self.publications.lock().push(PublishPending {
                 epoch,
@@ -192,14 +192,18 @@ impl UserBackend for Backend {
             publish(&mut current)
         })
     }
-    fn clear_vram(&self, object: Arc<GemObject>, epoch: u64) -> FsFuture<'_, Arc<CompletionFence>> {
+    fn clear_vram(
+        &self,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
+        epoch: u64,
+    ) -> FsFuture<'_, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         Box::pin(async move {
             if !object.in_vram_pool(&self.pool) || self.status().is_none_or(|s| s.epoch != epoch) {
                 return Err(FsError::NoDevice);
             }
             let reply = Arc::new(Reply {
-                result: SharedRegistryLock::new(None),
-                waker: SharedRegistryLock::new(None),
+                result: IrqSafeSpinLock::new(None),
+                waker: IrqSafeSpinLock::new(None),
             });
             self.clears.lock().push(ClearPending {
                 object,
@@ -224,7 +228,7 @@ impl Backend {
             .lock()
             .pop()
             .expect("postcopyout owner transaction");
-        let result = if !Arc::ptr_eq(&request.pool, &self.pool)
+        let result = if !narf_lib::tcb_arena::TcbArc::ptr_eq(&request.pool, &self.pool)
             || !request.object.in_vram_pool(&self.pool)
             || !request.object.initialization_complete(&request.fence)
             || request.epoch != core.epoch
@@ -242,7 +246,13 @@ impl Backend {
         };
         *request.reply.result.lock() = Some(result);
     }
-    fn accept(&self, core: &mut PowerRig) -> (Arc<CompletionFence>, alloc::sync::Weak<GemObject>) {
+    fn accept(
+        &self,
+        core: &mut PowerRig,
+    ) -> (
+        narf_lib::tcb_arena::TcbArc<CompletionFence>,
+        narf_lib::tcb_arena::TcbWeak<GemObject>,
+    ) {
         let request = self
             .clears
             .lock()
@@ -303,7 +313,7 @@ struct Rig {
     shadow: narf_memory::frame::PhysFrame,
     local: narf_bus::MmioRegion,
     prefix: Option<UnmappedReservation>,
-    pool: Arc<Vram>,
+    pool: narf_lib::tcb_arena::TcbArc<Vram>,
     backend: Arc<Backend>,
     info: DeviceInfo,
 }
@@ -362,8 +372,8 @@ impl Rig {
             facts: core.gt.device_facts().unwrap(),
             ordinary,
             pool: pool.clone(),
-            clears: SharedRegistryLock::new(Vec::new()),
-            publications: SharedRegistryLock::new(Vec::new()),
+            clears: IrqSafeSpinLock::new(Vec::new()),
+            publications: IrqSafeSpinLock::new(Vec::new()),
         });
         info.vram = Some(pool.clone());
         info.backend = Some(backend.clone());
@@ -446,7 +456,12 @@ impl Rig {
         drop(call);
         u32_at(&user.wire.load(64, 56), 28)
     }
-    fn copy(&mut self, source: Arc<GemObject>, destination: Arc<GemObject>, bytes: u64) {
+    fn copy(
+        &mut self,
+        source: narf_lib::tcb_arena::TcbArc<GemObject>,
+        destination: narf_lib::tcb_arena::TcbArc<GemObject>,
+        bytes: u64,
+    ) {
         let request = CopyRequest::new(source, 0, destination, 0, bytes).unwrap();
         let fence = self
             .core
@@ -679,7 +694,10 @@ fn smoke_bmg_smallbar_cpu_export_alias_and_profile_refusals() -> TestResult {
     assert_eq!(file.gem.mmap_offset(handle), Err(FsError::Unsupported));
     // xe_gem_prime_export admits a VRAM object; attachments decide
     // peer-to-peer or migration (intel_gpu_prime).
-    assert!(Arc::ptr_eq(&file.gem.export_object(handle).unwrap(), &object));
+    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(
+        &file.gem.export_object(handle).unwrap(),
+        &object
+    ));
     {
         use crate::intel_gpu_prime::fixture::{Fabric, DISTANT, EXPORTER, PEER};
         use crate::intel_gpu_prime::{attach, Exporter};
@@ -691,13 +709,28 @@ fn smoke_bmg_smallbar_cpu_export_alias_and_profile_refusals() -> TestResult {
         // xe_dma_buf_attach: this nonvisible object's placement is VRAM
         // only, so an importer without a peer path is -EOPNOTSUPP.
         assert_eq!(
-            attach(object.clone(), exporter(), &Fabric, Some(EXPORTER), Some(DISTANT), true).err(),
+            attach(
+                object.clone(),
+                exporter(),
+                &Fabric,
+                Some(EXPORTER),
+                Some(DISTANT),
+                true
+            )
+            .err(),
             Some(FsError::Unsupported)
         );
         // A peer attaches, but xe_ttm_vram_mgr_alloc_sgt refuses VRAM that is
         // not wholly CPU-visible (-EOPNOTSUPP) and the pin-on-map is undone.
-        let peer =
-            attach(object.clone(), exporter(), &Fabric, Some(EXPORTER), Some(PEER), true).unwrap();
+        let peer = attach(
+            object.clone(),
+            exporter(),
+            &Fabric,
+            Some(EXPORTER),
+            Some(PEER),
+            true,
+        )
+        .unwrap();
         assert_eq!(
             narf_scheduler::block_on_spin(peer.map()).err(),
             Some(FsError::Unsupported)

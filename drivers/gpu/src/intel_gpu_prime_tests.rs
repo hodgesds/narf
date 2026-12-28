@@ -286,7 +286,7 @@ fn smoke_xe_prime_pinned_and_vram_only_refusals() -> TestResult {
     let file = RenderFile::new();
     let user = Cpu::new();
     let epoch = backend.status().unwrap().epoch;
-    let host_attach = |object: &Arc<GemObject>| {
+    let host_attach = |object: &narf_lib::tcb_arena::TcbArc<GemObject>| {
         attach(
             object.clone(),
             exporter(&backend),
@@ -296,7 +296,7 @@ fn smoke_xe_prime_pinned_and_vram_only_refusals() -> TestResult {
             true,
         )
     };
-    let peer_attach = |object: &Arc<GemObject>| {
+    let peer_attach = |object: &narf_lib::tcb_arena::TcbArc<GemObject>| {
         attach(
             object.clone(),
             exporter(&backend),
@@ -420,7 +420,7 @@ fn smoke_xe_prime_move_notify_invalidates_and_rebinds_dynamic_import() -> TestRe
     let handle = create_vram_bo(&file, &info, &user, BO, 3).unwrap();
     let object = file.gem.object(handle).unwrap();
     object.write(0, &pattern(9)).unwrap();
-    let bar = |object: &Arc<GemObject>| -> Vec<u64> {
+    let bar = |object: &narf_lib::tcb_arena::TcbArc<GemObject>| -> Vec<u64> {
         // xe_ttm_vram_mgr_alloc_sgt: the DPA plus the fixture BAR's io_start.
         let bus = frame.start_address().raw() + object.pages().next().unwrap();
         (0..BO / 4096).map(|page| bus + page * 4096).collect()
@@ -1158,7 +1158,7 @@ fn smoke_xe_prime_mmapped_vram_export_migrates_with_its_mappings() -> TestResult
     }
     crate::intel_gpu_gem::cpu_mapping::published(view.lifetime.as_ref());
     assert_eq!(leaf_frame(&spaces[1], VA + 4096), Some(bar[1]));
-    let read = |object: &Arc<GemObject>, mapped_moves| {
+    let read = |object: &narf_lib::tcb_arena::TcbArc<GemObject>, mapped_moves| {
         block_on_spin(migrate_for_cpu_read(
             object,
             backend.as_ref(),

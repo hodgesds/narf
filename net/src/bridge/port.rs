@@ -139,13 +139,13 @@ impl Port {
         // `find_portno`: "zero is reserved".
         let mut used = [false; BR_MAX_PORTS];
         used[0] = true;
-        for port in &bridge.ports {
+        for port in bridge.ports.iter() {
             used[usize::from(port.port_no)] = true;
         }
         let port_no = used.iter().position(|used| !used).ok_or(EXFULL)?;
         Ok(Self {
             uid: dev.uid,
-            name: dev.name.clone(),
+            name: narf_lib::tcb_arena::TcbString::copy_from_str(&dev.name),
             port_no: port_no as u16,
             state: BR_STATE_DISABLED,
             flags: BR_LEARNING | BR_FLOOD | BR_MCAST_FLOOD | BR_BCAST_FLOOD,
@@ -461,7 +461,11 @@ fn port_names(uid: DevUid) -> Option<(String, String, u16)> {
     }
     BRIDGES.lock().iter().find_map(|b| {
         let port = b.ports.iter().find(|p| p.uid == uid)?;
-        Some((b.name.clone(), port.name.clone(), port.pvid))
+        Some((
+            String::from(b.name.as_str()),
+            String::from(port.name.as_str()),
+            port.pvid,
+        ))
     })
 }
 
@@ -496,7 +500,7 @@ pub(crate) fn set_port_state(uid: DevUid, state: u8) -> Result<(), i32> {
 #[cfg(any(test, feature = "kernel-test"))]
 mod kernel_smoke {
     use narf_kernel_test::{kernel_test_in, TestResult};
-    use narf_lib::sync::SharedRegistryLock;
+    use narf_lib::sync::IrqSafeSpinLock;
 
     use super::super::{
         add_port, adopt_address, br_handle_frame, bridge_dellink, fdb_dump, forward,
@@ -517,11 +521,11 @@ mod kernel_smoke {
     /// A bridge with a better priority than the one tested.
     const ROOT: [u8; 8] = [0x10, 0, 0x02, 0, 0, 0xfe, 3, 1];
 
-    static TX0: SharedRegistryLock<usize> = SharedRegistryLock::new(0);
-    static TX1: SharedRegistryLock<usize> = SharedRegistryLock::new(0);
+    static TX0: IrqSafeSpinLock<usize> = IrqSafeSpinLock::new(0);
+    static TX1: IrqSafeSpinLock<usize> = IrqSafeSpinLock::new(0);
 
     /// The bridge-family link messages that were multicast.
-    static NOTES: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
+    static NOTES: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
 
     fn note(_net_ns_id: u64, group_mask: u32, message: &[u8]) {
         if group_mask == 1 && message.get(16) == Some(&7) {
@@ -1340,7 +1344,7 @@ mod kernel_smoke {
     kernel_test_in!("net/bridge", smoke_bridge_address_follows_ports);
 
     /// How often the bridge's address changed.
-    static ADDRESSES: SharedRegistryLock<Vec<[u8; 6]>> = SharedRegistryLock::new(Vec::new());
+    static ADDRESSES: IrqSafeSpinLock<Vec<[u8; 6]>> = IrqSafeSpinLock::new(Vec::new());
 
     fn note_address(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
         if event == nn::NETDEV_CHANGEADDR && info.dev.name == BRIDGE {

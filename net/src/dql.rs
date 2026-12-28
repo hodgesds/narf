@@ -28,7 +28,7 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time::timer::{jiffies, HZ};
 
 /// `DQL_HIST_LEN`: stall history words.
@@ -101,7 +101,7 @@ pub struct Dql {
     stall_thrs: AtomicU32,
     history_head: AtomicU64,
     history: [AtomicU64; DQL_HIST_LEN],
-    c: SharedRegistryLock<Completion>,
+    c: IrqSafeSpinLock<Completion>,
 }
 
 /// What `byte_queue_limits/` shows.
@@ -138,7 +138,7 @@ impl Dql {
             stall_thrs: AtomicU32::new(0),
             history_head: AtomicU64::new(0),
             history: [const { AtomicU64::new(0) }; DQL_HIST_LEN],
-            c: SharedRegistryLock::new(Completion {
+            c: IrqSafeSpinLock::new(Completion {
                 limit: 0,
                 num_completed: 0,
                 prev_ovlimit: 0,

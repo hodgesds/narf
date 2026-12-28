@@ -71,7 +71,7 @@ use core::any::Any;
 
 use narf_lib::cpumask::CpuMask;
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::controller::{Controller, ControllerState};
 use crate::FsError;
@@ -253,18 +253,16 @@ impl Controller for CpuSetController {
             is_root,
             me: me.clone(),
             parent,
-            children: SharedRegistryLock::new(Vec::new()),
-            cpus: SharedRegistryLock::new(String::new()),
-            exclusive: SharedRegistryLock::new(String::new()),
-            mems: SharedRegistryLock::new(String::new()),
+            children: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
+            cpus: IrqSafeSpinLock::new(crate::tcb_map::ArenaString::new()),
+            exclusive: IrqSafeSpinLock::new(crate::tcb_map::ArenaString::new()),
+            mems: IrqSafeSpinLock::new(crate::tcb_map::ArenaString::new()),
             // The hierarchy root is always a partition root (Linux);
             // every other level starts as a plain member.
-            partition: SharedRegistryLock::new(String::from(if is_root {
-                "root"
-            } else {
-                "member"
-            })),
-            members: SharedRegistryLock::new(alloc::collections::BTreeSet::new()),
+            partition: IrqSafeSpinLock::new(crate::tcb_map::ArenaString::copy_from_str(
+                if is_root { "root" } else { "member" },
+            )),
+            members: IrqSafeSpinLock::new(crate::tcb_map::TcbSet::new()),
             live: core::sync::atomic::AtomicBool::new(false),
         });
         if let Some(parent_state) = state.parent_state() {
@@ -291,19 +289,19 @@ pub struct CpuSetState {
     parent: Option<Arc<CpuSetState>>,
     /// Child cpuset states, weakly held: a write here re-propagates
     /// into every live descendant. Dead entries are pruned on use.
-    children: SharedRegistryLock<Vec<Weak<CpuSetState>>>,
+    children: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Weak<CpuSetState>>>,
     /// Requested cpu list, e.g. "0-3" (empty = inherit parent).
-    cpus: SharedRegistryLock<String>,
+    cpus: IrqSafeSpinLock<crate::tcb_map::ArenaString>,
     /// `cpuset.cpus.exclusive`: CPUs this level reserves for itself among
     /// its siblings, and claims when it becomes a partition root (empty =
     /// claim `cpuset.cpus`).
-    exclusive: SharedRegistryLock<String>,
-    mems: SharedRegistryLock<String>,
-    partition: SharedRegistryLock<String>,
+    exclusive: IrqSafeSpinLock<crate::tcb_map::ArenaString>,
+    mems: IrqSafeSpinLock<crate::tcb_map::ArenaString>,
+    partition: IrqSafeSpinLock<crate::tcb_map::ArenaString>,
     /// Pids attached at this cgroup level. The core attaches a task
     /// at every ancestor level, so this is the subtree's membership
     /// as seen from here.
-    members: SharedRegistryLock<alloc::collections::BTreeSet<u64>>,
+    members: IrqSafeSpinLock<crate::tcb_map::TcbSet<u64>>,
     /// The live hierarchy's root (set by cgroupfs): only its isolated
     /// partitions are published to the scheduler, so a detached tree (a
     /// test's) never changes what the scheduler balances.
@@ -505,7 +503,7 @@ impl CpuSetState {
     }
 
     fn partition_kind(&self) -> String {
-        self.partition.lock().clone()
+        String::from(self.partition.lock().as_str())
     }
 
     fn is_partition_root(&self) -> bool {
@@ -871,14 +869,14 @@ impl ControllerState for CpuSetState {
                 // partition violation — leaves state untouched.
                 let requested = parse_cpus(text)?;
                 self.validate_cpus_write(requested)?;
-                *self.cpus.lock() = String::from(text);
+                *self.cpus.lock() = crate::tcb_map::ArenaString::copy_from_str(text);
                 self.apply_change(self.is_partition_child());
                 Ok(())
             }
             "cpuset.cpus.exclusive" => {
                 let requested = parse_cpus(text)?;
                 self.validate_exclusive_write(requested)?;
-                *self.exclusive.lock() = String::from(text);
+                *self.exclusive.lock() = crate::tcb_map::ArenaString::copy_from_str(text);
                 if self.is_partition_child() {
                     self.apply_change(true);
                 }
@@ -891,7 +889,7 @@ impl ControllerState for CpuSetState {
                 if parse_nodelist(text)? & !all_memory_mask() != 0 {
                     return Err(FsError::InvalidData);
                 }
-                *self.mems.lock() = String::from(text);
+                *self.mems.lock() = crate::tcb_map::ArenaString::copy_from_str(text);
                 self.apply_mems();
                 Ok(())
             }
@@ -904,7 +902,7 @@ impl ControllerState for CpuSetState {
                     return Err(FsError::InvalidData);
                 }
                 self.validate_partition(text)?;
-                *self.partition.lock() = String::from(text);
+                *self.partition.lock() = crate::tcb_map::ArenaString::copy_from_str(text);
                 self.apply_change(true);
                 Ok(())
             }

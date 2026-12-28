@@ -243,9 +243,9 @@ impl UserBackend for Backend {
     }
     fn submit<'a>(
         &'a self,
-        _: Arc<UserContext>,
+        _: narf_lib::tcb_arena::TcbArc<UserContext>,
         _: UserBatch,
-    ) -> FsFuture<'a, Arc<crate::intel_gpu_fence::CompletionFence>> {
+    ) -> FsFuture<'a, narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>> {
         Box::pin(async { Err(FsError::NoDevice) })
     }
 }

@@ -20,13 +20,13 @@
 //!   * `misc.capacity` (root, ro) — host capacity by key
 //!   * `misc.events[.local]` (ro) — `<key>.max <n>` lines
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::controller::{Controller, ControllerState};
 use crate::FsError;
@@ -42,8 +42,7 @@ const FILES: &[&str] = &[
 
 /// Global registry of misc resource keys → capacity. Populated by the
 /// platform when it exposes a misc resource; empty otherwise.
-static CAPACITY: SharedRegistryLock<BTreeMap<&'static str, u64>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static CAPACITY: IrqSafeSpinLock<TcbMap<&'static str, u64>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// Register a misc resource and its total capacity (e.g.
 /// `register_misc_resource("sev", 509)`). Call at boot.
@@ -61,9 +60,9 @@ impl Controller for MiscController {
 
     fn new_state(&self, _parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
         Arc::new(MiscState {
-            max: SharedRegistryLock::new(BTreeMap::new()),
-            current: SharedRegistryLock::new(BTreeMap::new()),
-            peak: SharedRegistryLock::new(BTreeMap::new()),
+            max: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),
+            current: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),
+            peak: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),
         })
     }
 }
@@ -71,12 +70,12 @@ impl Controller for MiscController {
 #[derive(Debug)]
 pub struct MiscState {
     /// Per-key `max`. Absent key ⇒ "max" (capacity).
-    max: SharedRegistryLock<BTreeMap<&'static str, u64>>,
+    max: IrqSafeSpinLock<crate::tcb_map::TcbMap<&'static str, u64>>,
     /// Per-key current usage.
-    current: SharedRegistryLock<BTreeMap<&'static str, u64>>,
+    current: IrqSafeSpinLock<crate::tcb_map::TcbMap<&'static str, u64>>,
     /// Per-key high-water mark. NARF has no misc-resource charging seam yet,
     /// so registered resources truthfully remain at zero.
-    peak: SharedRegistryLock<BTreeMap<&'static str, u64>>,
+    peak: IrqSafeSpinLock<crate::tcb_map::TcbMap<&'static str, u64>>,
 }
 
 impl ControllerState for MiscState {
@@ -150,8 +149,9 @@ impl ControllerState for MiscState {
         // Resolve to a registered &'static key.
         let canon = {
             let cap = CAPACITY.lock();
-            *cap.keys()
+            cap.keys()
                 .find(|k| **k == key)
+                .copied()
                 .ok_or(FsError::InvalidData)?
         };
         if val == "max" {

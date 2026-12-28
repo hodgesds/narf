@@ -27,7 +27,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::errno::{
     EAGAIN, EDOM, EFAULT, EINVAL, EIO, EMSGSIZE, ENODEV, ENOSYS, ENOTTY, EPERM, EROFS,
 };
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::scsi_ioctl::{SgIoHdr, INTERFACE_ID, SG_IO, SG_IO_HDR_LEN};
 use crate::sysfs::{get_root, Kobject};
@@ -44,9 +44,9 @@ const O_NONBLOCK: u32 = 0o4000;
 // ── A logical unit in memory ───────────────────────────────────────────
 
 struct Unit {
-    sectors: SharedRegistryLock<Vec<u8>>,
-    sent: SharedRegistryLock<Vec<Vec<u8>>>,
-    resets: SharedRegistryLock<Vec<ResetScope>>,
+    sectors: IrqSafeSpinLock<Vec<u8>>,
+    sent: IrqSafeSpinLock<Vec<Vec<u8>>>,
+    resets: IrqSafeSpinLock<Vec<ResetScope>>,
 }
 
 const MEDIUM_NOT_PRESENT: (u8, u8, u8) = (2, 0x3a, 0);
@@ -104,9 +104,9 @@ impl Rig {
         crate::scsi_generic::populate_scsi_generic_class();
         __set_policy_for_test(Some(DiskPolicy::All));
         let unit = Arc::new(Unit {
-            sectors: SharedRegistryLock::new((0..16 * 512).map(|i| (i / 512) as u8).collect()),
-            sent: SharedRegistryLock::new(Vec::new()),
-            resets: SharedRegistryLock::new(Vec::new()),
+            sectors: IrqSafeSpinLock::new((0..16 * 512).map(|i| (i / 512) as u8).collect()),
+            sent: IrqSafeSpinLock::new(Vec::new()),
+            resets: IrqSafeSpinLock::new(Vec::new()),
         });
         let info = ScsiInfo {
             host_no: scsi_device::alloc_host_numbers(1),
@@ -197,7 +197,7 @@ fn now<F: Future>(f: F) -> Option<F::Output> {
 
 /// A caller with some memory, from [`BASE`] on.
 struct User {
-    bytes: SharedRegistryLock<Vec<u8>>,
+    bytes: IrqSafeSpinLock<Vec<u8>>,
     raw_io: bool,
     writable: bool,
 }
@@ -213,7 +213,7 @@ const DATA: usize = 0x1000;
 impl User {
     fn new(raw_io: bool, writable: bool) -> Self {
         Self {
-            bytes: SharedRegistryLock::new(alloc::vec![0; 0x4000]),
+            bytes: IrqSafeSpinLock::new(alloc::vec![0; 0x4000]),
             raw_io,
             writable,
         }

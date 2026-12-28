@@ -162,7 +162,7 @@ fn check(ok: bool, what: &'static str) -> Result<(), &'static str> {
 
 fn region() -> OpRegionInfo {
     OpRegionInfo {
-        path: narf_aml::SharedString::from("\\_SB.BMC0.IPMR"),
+        path: narf_lib::tcb_arena::TcbString::copy_from_str("\\_SB.BMC0.IPMR"),
         space: RegionSpace::Ipmi,
         offset: 0,
         length: 0x10000,

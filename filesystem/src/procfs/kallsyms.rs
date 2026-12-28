@@ -49,7 +49,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_observability::kallsyms::{self, NameBuf, Table, MAX_NAME};
 
 use super::sys_kernel::{kptr_restrict, perf_event_paranoid};
@@ -100,8 +100,7 @@ pub struct ModuleKallsym {
 /// descriptor's file is stable while it is read.
 pub type ModuleKallsymProvider = fn() -> Vec<ModuleKallsym>;
 
-static MODULE_PROVIDER: SharedRegistryLock<Option<ModuleKallsymProvider>> =
-    SharedRegistryLock::new(None);
+static MODULE_PROVIDER: IrqSafeSpinLock<Option<ModuleKallsymProvider>> = IrqSafeSpinLock::new(None);
 
 /// Register the module-symbol provider, returning the previous
 /// one (tests swap a fixture in and restore it).
@@ -153,7 +152,7 @@ impl ProcFile for KallsymsNode {
             ino,
             show_value,
             modules: modules.clone(),
-            cursor: SharedRegistryLock::new(Some(Cursor::new(modules))),
+            cursor: IrqSafeSpinLock::new(Some(Cursor::new(modules))),
         })))
     }
 }
@@ -302,7 +301,7 @@ struct KallsymsFile {
     /// Module symbols as of open.
     modules: Arc<Vec<ModuleKallsym>>,
     /// `None` while a read has it checked out (see `read`).
-    cursor: SharedRegistryLock<Option<Cursor>>,
+    cursor: IrqSafeSpinLock<Option<Cursor>>,
 }
 
 impl core::fmt::Debug for KallsymsFile {

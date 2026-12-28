@@ -5,9 +5,9 @@
 use super::*;
 use alloc::sync::Arc;
 use narf_kernel_test::{kernel_test_in, kt_assert_eq, TestResult};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 #[derive(Debug)]
-struct Model(Arc<SharedRegistryLock<[u8; 48]>>);
+struct Model(Arc<IrqSafeSpinLock<[u8; 48]>>);
 impl Transport for Model {
     fn request(&self, op: u32, b: &mut [u8]) -> nic::Result<()> {
         match op {
@@ -47,7 +47,7 @@ fn rtl_controls_reach_driver_and_reject_unsupported_features() -> TestResult {
     p::put(&mut state, 40, 2);
     p::put(&mut state, 44, 0x641);
     state[20..26].copy_from_slice(&[2, 1, 2, 3, 4, 5]);
-    let state = Arc::new(SharedRegistryLock::new(state));
+    let state = Arc::new(IrqSafeSpinLock::new(state));
     let iface = Interface(crate::iface::register(
         "rtl-control%d",
         [2, 1, 2, 3, 4, 5],

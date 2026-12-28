@@ -54,18 +54,14 @@ use crate::intel_gpu_xe_vm::{
     svm::{self, guc::PageFault},
     Vm,
 };
-use alloc::{
-    collections::{BTreeMap, VecDeque},
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::vec::Vec;
 use core::{
     future::Future,
     pin::Pin,
     task::{Context, Poll, Waker},
 };
 use narf_filesystem::FsError;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 /// `XE_MAX_ASID` (`xe_device_types.h`): `BIT(20)`.
 pub(crate) const MAX_ASID: u32 = 1 << 20;
@@ -86,7 +82,9 @@ pub(crate) fn queue_capacity(total_eus: usize) -> usize {
 /// The device's USM state: published by its backend under
 /// `narf.intel.svm=1` and only on a USM device (`xe->info.has_asid` and
 /// `has_usm` are both `XE2_GFX_FEATURES`).
-pub(crate) fn for_device(info: &crate::intel_gpu_render::DeviceInfo) -> Option<Arc<Usm>> {
+pub(crate) fn for_device(
+    info: &crate::intel_gpu_render::DeviceInfo,
+) -> Option<narf_lib::tcb_arena::TcbArc<Usm>> {
     info.backend
         .as_ref()
         .and_then(|backend| backend.usm())
@@ -119,7 +117,7 @@ impl Resolution {
 
 #[derive(Debug, Default)]
 struct Asids {
-    vms: BTreeMap<u32, Weak<Vm>>,
+    vms: crate::tcb_map::TcbSortedMap<u32, narf_lib::tcb_arena::TcbWeak<Vm>>,
     /// `xe->usm.next_asid`.
     next: u32,
 }
@@ -131,7 +129,11 @@ impl Asids {
             return None;
         }
         let mut candidate = min;
-        for &taken in self.vms.range(min..=max).map(|(id, _)| id) {
+        for &taken in self
+            .vms
+            .range(&min, &max.saturating_add(1))
+            .map(|(id, _)| id)
+        {
             if taken != candidate {
                 break;
             }
@@ -146,16 +148,16 @@ struct Queue {
     /// Faults the queue holds (`queue_capacity`); 0 until the GT owner that
     /// produces them has read its topology.
     capacity: usize,
-    faults: VecDeque<PageFault>,
-    resolved: VecDeque<Resolution>,
+    faults: narf_lib::tcb_arena::TcbDeque<PageFault>,
+    resolved: narf_lib::tcb_arena::TcbDeque<Resolution>,
     waker: Option<Waker>,
 }
 
 /// `xe->usm` of one device.
 #[derive(Debug)]
 pub struct Usm {
-    asids: SharedRegistryLock<Asids>,
-    queue: SharedRegistryLock<Queue>,
+    asids: IrqSafeSpinLock<Asids>,
+    queue: IrqSafeSpinLock<Queue>,
 }
 
 /// A VM's ASID (`vm->usm.asid`). Dropping it erases the ASID from the device
@@ -163,7 +165,7 @@ pub struct Usm {
 #[derive(Debug)]
 pub struct Asid {
     id: u32,
-    usm: Weak<Usm>,
+    usm: narf_lib::tcb_arena::TcbWeak<Usm>,
 }
 
 impl Asid {
@@ -181,27 +183,32 @@ impl Drop for Asid {
 }
 
 impl Usm {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            asids: SharedRegistryLock::new(Asids::default()),
-            queue: SharedRegistryLock::new(Queue::default()),
+    pub(crate) fn new() -> narf_lib::tcb_arena::TcbArc<Self> {
+        narf_lib::tcb_arena::TcbArc::new(Self {
+            asids: IrqSafeSpinLock::new(Asids::default()),
+            queue: IrqSafeSpinLock::new(Queue::default()),
         })
     }
 
     /// `xa_alloc_cyclic(&xe->usm.asid_to_vm, &asid, vm, XA_LIMIT(1,
     /// XE_MAX_ASID - 1), &xe->usm.next_asid, GFP_NOWAIT)`: the lowest free
     /// ASID from `next_asid`, else from 1; `-EBUSY` when all are taken.
-    pub(crate) fn alloc_asid(self: &Arc<Self>, vm: &Arc<Vm>) -> Result<Asid, FsError> {
-        let mut asids = self.asids.lock();
+    pub(crate) fn alloc_asid(
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
+        vm: &narf_lib::tcb_arena::TcbArc<Vm>,
+    ) -> Result<Asid, FsError> {
+        let mut asids = this.asids.lock();
         let id = asids
             .free_in(asids.next.max(1), MAX_ASID - 1)
             .or_else(|| asids.free_in(1, MAX_ASID - 1))
             .ok_or(FsError::Busy)?;
-        asids.vms.insert(id, Arc::downgrade(vm));
+        asids
+            .vms
+            .insert(id, narf_lib::tcb_arena::TcbArc::downgrade(vm));
         asids.next = id + 1;
         Ok(Asid {
             id,
-            usm: Arc::downgrade(self),
+            usm: narf_lib::tcb_arena::TcbArc::downgrade(this),
         })
     }
 
@@ -213,8 +220,12 @@ impl Usm {
     }
 
     /// `xe_device_asid_to_vm`: the live VM holding `asid`.
-    pub(crate) fn asid_to_vm(&self, asid: u32) -> Option<Arc<Vm>> {
-        self.asids.lock().vms.get(&asid).and_then(Weak::upgrade)
+    pub(crate) fn asid_to_vm(&self, asid: u32) -> Option<narf_lib::tcb_arena::TcbArc<Vm>> {
+        self.asids
+            .lock()
+            .vms
+            .get(&asid)
+            .and_then(|weak| weak.upgrade())
     }
 
     /// Size the fault queue for a GT with `total_eus` EUs
@@ -224,10 +235,7 @@ impl Usm {
         let capacity = queue_capacity(total_eus);
         let mut queue = self.queue.lock();
         let more = capacity.saturating_sub(queue.faults.len());
-        queue
-            .faults
-            .try_reserve(more)
-            .map_err(|_| FsError::OutOfMemory)?;
+        let _ = more;
         queue.capacity = queue.capacity.max(capacity);
         Ok(())
     }
@@ -345,7 +353,7 @@ impl Future for QueuedFault<'_> {
 /// The device's page-fault service task (`xe->usm.pagefault_wq` with one
 /// worker): drain the queue whenever a fault arrives, until the device's
 /// [`Usm`] is gone.
-pub(crate) async fn serve(usm: Weak<Usm>) {
+pub(crate) async fn serve(usm: narf_lib::tcb_arena::TcbWeak<Usm>) {
     loop {
         let Some(usm) = usm.upgrade() else {
             return;

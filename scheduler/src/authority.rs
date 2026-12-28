@@ -5,17 +5,17 @@
 //! Task-owned caller authority. Identity lookup is a control-path operation;
 //! dispatch borrows an already bound owner and never searches the task index.
 
-use alloc::{
-    collections::BTreeMap,
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use core::task::{Context, Waker};
 use narf_capabilities::{
     Cap, CapError, CapKind, CapSlot, CapTable, CapType, Grant, Read, Rights, Write,
 };
-use narf_lib::{id::DomainId, sync::SharedRegistryLock};
+use narf_lib::{
+    id::DomainId,
+    sync::SharedRegistryLock,
+    tcb_arena::{TcbArc, TcbVec, TcbWeak},
+};
 
 use crate::TaskId;
 
@@ -64,18 +64,30 @@ impl DomainState {
 }
 
 /// A bound submitting task's authority, retained by task state and dispatchers.
-/// The Arc proves storage lifetime; the admission word proves current liveness.
-#[derive(Debug)]
+/// The arena handle proves storage lifetime; the admission word proves
+/// current liveness. Authority, domain state, and watches live in the TCB
+/// arena: dispatchers in any domain retain them, so none may be keyed to
+/// the spawning task's slab.
 pub struct CallerAuthority {
     id: TaskId,
-    pub(crate) domain: Arc<DomainState>,
+    pub(crate) domain: TcbArc<DomainState>,
     caps: SharedRegistryLock<CapTable>,
-    watchers: SharedRegistryLock<Vec<Weak<AuthorityWatch>>>,
+    watchers: SharedRegistryLock<TcbVec<TcbWeak<AuthorityWatch>>>,
     /// Bootstrap ring-id record (issue #2543): minted ids,
     /// generation, already-bootstrapped latch. The dispatch
     /// gate admits a presented ring id only through this
     /// record plus the table entry it names.
     bootstrap_rings: SharedRegistryLock<crate::bootstrap_ring_admission::BootstrapRingRecord>,
+}
+
+impl core::fmt::Debug for CallerAuthority {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // `TcbWeak` has no `Debug`; the watcher list is not
+        // diagnostic state worth printing anyway.
+        f.debug_struct("CallerAuthority")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Bootstrap cap marker types (#2543 enumerated set).
@@ -188,9 +200,9 @@ impl CallerAuthority {
     pub(crate) fn prepared(id: TaskId, domain: DomainId) -> Self {
         Self {
             id,
-            domain: Arc::new(DomainState::new(domain, false)),
+            domain: TcbArc::new(DomainState::new(domain, false)),
             caps: SharedRegistryLock::new(CapTable::new()),
-            watchers: SharedRegistryLock::new(Vec::new()),
+            watchers: SharedRegistryLock::new(TcbVec::new()),
             bootstrap_rings: SharedRegistryLock::new(
                 crate::bootstrap_ring_admission::BootstrapRingRecord::new(),
             ),
@@ -394,19 +406,26 @@ impl CallerAuthority {
 
     /// Register a wait endpoint once at dispatcher binding. Only weak edges
     /// point from authority to workers, so closure cannot form a task cycle.
-    pub fn watch(&self) -> Arc<AuthorityWatch> {
-        let watch = Arc::new(AuthorityWatch {
+    pub fn watch(&self) -> TcbArc<AuthorityWatch> {
+        let watch = TcbArc::new(AuthorityWatch {
             waker: SharedRegistryLock::new(None),
         });
         let mut watchers = self.watchers.lock();
         watchers.retain(|w| w.strong_count() != 0);
-        watchers.push(Arc::downgrade(&watch));
+        watchers.push(TcbArc::downgrade(&watch));
         watch
     }
 
     pub fn notify_dispatchers(&self) {
-        let watchers = self.watchers.lock().clone();
-        for watch in watchers.iter().filter_map(Weak::upgrade) {
+        // Upgrade under the lock into an arena buffer, wake after
+        // releasing it: a woken dispatcher may re-enter `watch`.
+        let live: TcbVec<TcbArc<AuthorityWatch>> = self
+            .watchers
+            .lock()
+            .iter()
+            .filter_map(TcbWeak::upgrade)
+            .collect();
+        for watch in live.iter() {
             watch.wake();
         }
     }
@@ -437,7 +456,7 @@ impl CallerAuthority {
 /// image identity or liveness. The scheduler separately owns final retirement.
 #[derive(Debug)]
 pub struct AuthorityControl {
-    owner: Arc<CallerAuthority>,
+    owner: TcbArc<CallerAuthority>,
 }
 impl AuthorityControl {
     pub fn retire(&self) {
@@ -452,17 +471,17 @@ impl AuthorityControl {
 /// either. A control token can never be obtained from an existing read handle.
 pub fn create_user_authority(
     id: TaskId,
-) -> Result<(Arc<CallerAuthority>, AuthorityControl), CapError> {
-    let owner = Arc::new(CallerAuthority::prepared(id, DomainId::USERSPACE_K));
+) -> Result<(TcbArc<CallerAuthority>, AuthorityControl), CapError> {
+    let owner = TcbArc::new(CallerAuthority::prepared(id, DomainId::USERSPACE_K));
     let _ = owner.populate_bootstrap();
     let mut owners = OWNERS.lock();
-    if owners.contains_key(&id) {
+    if owners_get(&owners, id).is_some() {
         return Err(CapError::Revoked);
     }
     let control = AuthorityControl {
         owner: owner.clone(),
     };
-    owners.insert(id, owner.clone());
+    owners.push((id, owner.clone()));
     Ok((owner, control))
 }
 
@@ -499,30 +518,59 @@ impl AuthorityWatch {
 
 // Existing cross-task installation/transfer APIs need an administrative index.
 // It is never consulted by the bound caller-validation path.
-static OWNERS: SharedRegistryLock<BTreeMap<TaskId, Arc<CallerAuthority>>> =
-    SharedRegistryLock::new(BTreeMap::new());
+//
+// Arena-backed linear table, not a heap map: registration can
+// run inside a domain (spawn from a domain scope), and a
+// `BTreeMap` node allocated there would key the registry to
+// that domain for FRAME dispatch to fault on. Lookup is a
+// cold control path (see `task_authority`), so linear scan
+// over live tasks is the right trade; growth copies into a
+// fresh arena buffer and never re-keys to the caller. The
+// The `TcbArc<CallerAuthority>` payloads are arena-allocated
+// too, so a dispatcher retaining an owner never faults on the
+// spawning domain's slab.
+static OWNERS: SharedRegistryLock<TcbVec<(TaskId, TcbArc<CallerAuthority>)>> =
+    SharedRegistryLock::new(TcbVec::new());
+
+fn owners_get(
+    owners: &[(TaskId, TcbArc<CallerAuthority>)],
+    id: TaskId,
+) -> Option<&TcbArc<CallerAuthority>> {
+    owners
+        .iter()
+        .find(|(task, _)| *task == id)
+        .map(|(_, owner)| owner)
+}
+
+fn owners_remove(
+    owners: &mut TcbVec<(TaskId, TcbArc<CallerAuthority>)>,
+    id: TaskId,
+) -> Option<TcbArc<CallerAuthority>> {
+    let at = owners.iter().position(|(task, _)| *task == id)?;
+    Some(owners.remove(at).1)
+}
 
 /// Prepare a user task before constructing its future. Spawn consumes this
 /// same owner; compatibility task preparation does not create native grants.
-pub fn prepare_user_authority(id: TaskId) -> Arc<CallerAuthority> {
+pub fn prepare_user_authority(id: TaskId) -> TcbArc<CallerAuthority> {
     prepare(id, DomainId::USERSPACE_K)
 }
 
-pub(crate) fn prepare(id: TaskId, domain: DomainId) -> Arc<CallerAuthority> {
+pub(crate) fn prepare(id: TaskId, domain: DomainId) -> TcbArc<CallerAuthority> {
     let mut owners = OWNERS.lock();
-    if let Some(owner) = owners.get(&id) {
+    if let Some(owner) = owners_get(&owners, id) {
         return owner.clone();
     }
-    let owner = Arc::new(CallerAuthority::prepared(id, domain));
+    let owner = TcbArc::new(CallerAuthority::prepared(id, domain));
     let _ = owner.populate_bootstrap();
-    owners.insert(id, owner.clone());
+    owners.push((id, owner.clone()));
     owner
 }
 
 /// Cold target selection for management APIs and dispatcher binding. Never
 /// invoke this per submitted operation; retain the returned owner instead.
-pub fn task_authority(id: TaskId) -> Option<Arc<CallerAuthority>> {
-    OWNERS.lock().get(&id).cloned()
+pub fn task_authority(id: TaskId) -> Option<TcbArc<CallerAuthority>> {
+    owners_get(&OWNERS.lock(), id).cloned()
 }
 
 /// Drop an unpublished/retired task owner's administrative entry. Pointer
@@ -532,11 +580,8 @@ pub fn release_caller_authority(control: &AuthorityControl) {
     owner.retire();
     let removed = {
         let mut owners = OWNERS.lock();
-        if owners
-            .get(&owner.id)
-            .is_some_and(|entry| Arc::ptr_eq(entry, owner))
-        {
-            owners.remove(&owner.id)
+        if owners_get(&owners, owner.id).is_some_and(|entry| TcbArc::ptr_eq(entry, owner)) {
+            owners_remove(&mut owners, owner.id)
         } else {
             None
         }
@@ -545,7 +590,7 @@ pub fn release_caller_authority(control: &AuthorityControl) {
 }
 
 pub(crate) fn unregister(id: TaskId) {
-    let owner = OWNERS.lock().remove(&id);
+    let owner = owners_remove(&mut OWNERS.lock(), id);
     if let Some(owner) = owner {
         owner.retire();
     }
@@ -553,7 +598,7 @@ pub(crate) fn unregister(id: TaskId) {
 
 pub(crate) fn reset() {
     let old = core::mem::take(&mut *OWNERS.lock());
-    for owner in old.values() {
+    for (_, owner) in old.iter() {
         owner.retire();
     }
 }
@@ -571,23 +616,28 @@ pub fn __set_task_active_domain_for_test(id: TaskId, domain: DomainId) {
 
 // Each executor owns its cell. Keep poll publication off other CPUs' cache
 // lines, and avoid a locked read/modify/write for same-CPU nested polls.
+// The cell names the polled slot's authority *handle* (not the payload):
+// `TcbArc` has no raw-count reconstruction, so cloning the poll owner
+// goes through the handle the exclusively-borrowed slot keeps live for
+// the whole poll, direct resumes included.
 #[repr(align(64))]
-struct CurrentCell(AtomicPtr<CallerAuthority>);
+struct CurrentCell(AtomicPtr<TcbArc<CallerAuthority>>);
 static CURRENT: [CurrentCell; narf_lib::percpu::MAX_CPUS] =
     [const { CurrentCell(AtomicPtr::new(core::ptr::null_mut())) }; narf_lib::percpu::MAX_CPUS];
 
 pub(crate) struct CurrentGuard {
     cpu: usize,
-    previous: *mut CallerAuthority,
+    previous: *mut TcbArc<CallerAuthority>,
 }
 
 impl CurrentGuard {
-    pub(crate) fn enter(owner: &Arc<CallerAuthority>) -> Self {
+    pub(crate) fn enter(owner: &TcbArc<CallerAuthority>) -> Self {
         let cpu = narf_lib::percpu::current_cpu();
         let previous = CURRENT[cpu].0.load(Ordering::Relaxed);
-        CURRENT[cpu]
-            .0
-            .store(Arc::as_ptr(owner).cast_mut(), Ordering::Release);
+        CURRENT[cpu].0.store(
+            owner as *const TcbArc<CallerAuthority> as *mut _,
+            Ordering::Release,
+        );
         Self { cpu, previous }
     }
 }
@@ -598,7 +648,7 @@ impl Drop for CurrentGuard {
     }
 }
 
-pub(crate) fn clone_poll_owner() -> Option<Arc<CallerAuthority>> {
+pub(crate) fn clone_poll_owner() -> Option<TcbArc<CallerAuthority>> {
     let ptr = CURRENT[narf_lib::percpu::current_cpu()]
         .0
         .load(Ordering::Acquire);
@@ -606,11 +656,9 @@ pub(crate) fn clone_poll_owner() -> Option<Arc<CallerAuthority>> {
         return None;
     }
     // SAFETY: CurrentGuard borrows the exclusively polled TaskSlot. That slot
-    // pins a strong owner until its poll returns, including direct resumes.
-    unsafe {
-        Arc::increment_strong_count(ptr);
-        Some(Arc::from_raw(ptr))
-    }
+    // pins the handle `ptr` names until its poll returns, including direct
+    // resumes, so cloning through it is sound.
+    Some(unsafe { &*ptr }.clone())
 }
 
 pub(crate) fn update_scope_domain(domain: u8) {
@@ -623,7 +671,7 @@ pub(crate) fn update_scope_domain(domain: u8) {
     if !ptr.is_null() {
         // SAFETY: synchronous domain entry/exit occurs inside the current
         // task's pinned poll. No reference escapes or crosses an await.
-        unsafe { (*ptr).domain.store(domain, Ordering::Release) };
+        unsafe { &*ptr }.domain.store(domain, Ordering::Release);
     }
 }
 

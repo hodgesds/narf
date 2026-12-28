@@ -12,10 +12,10 @@
 //! them. Until then nothing here takes a lock or remembers anything.
 
 use alloc::collections::BTreeMap;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{InodeKey, Mount, MountLookup};
 
@@ -57,9 +57,9 @@ pub struct Watcher {
 }
 
 static IS_WATCHED: AtomicBool = AtomicBool::new(false);
-static WATCHER: SharedRegistryLock<Option<Watcher>> = SharedRegistryLock::new(None);
+static WATCHER: IrqSafeSpinLock<Option<Watcher>> = IrqSafeSpinLock::new(None);
 /// The changes of mount tables that are still locked, or were just now.
-static CHANGES: SharedRegistryLock<Vec<MountChange>> = SharedRegistryLock::new(Vec::new());
+static CHANGES: IrqSafeSpinLock<TcbVec<MountChange>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Tell `watcher` from now on.
 pub fn watch(watcher: Watcher) {
@@ -84,7 +84,7 @@ pub(crate) fn note_mounts(ns: u64, old: &[MountLookup], new: &[Mount]) {
     let was: BTreeMap<u64, &MountLookup> = old.iter().map(|mount| (mount.id, mount)).collect();
     let is: BTreeMap<u64, &Mount> = new.iter().map(|mount| (mount.id, mount)).collect();
     let has_moved = |mount: &Mount| (was.get(&mount.id)).is_some_and(|old| old.path != mount.path);
-    let mut changes = Vec::new();
+    let mut changes = TcbVec::new();
     for mount in new {
         let is_new = !was.contains_key(&mount.id);
         // What is mounted below a mount that is moved goes along with it.

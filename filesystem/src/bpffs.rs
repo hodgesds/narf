@@ -60,15 +60,15 @@
 
 extern crate alloc;
 
+use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat};
 
@@ -208,7 +208,7 @@ pub struct BpfDir {
     ino: u64,
     /// The mount's `st_dev`, shared by everything created in it.
     dev: u64,
-    entries: SharedRegistryLock<BTreeMap<String, BpfEntry>>,
+    entries: IrqSafeSpinLock<TcbMap<ArenaString, BpfEntry>>,
     perms: AtomicU32,
     uid: AtomicU32,
     gid: AtomicU32,
@@ -228,7 +228,7 @@ impl BpfDir {
         Self {
             ino,
             dev,
-            entries: SharedRegistryLock::new(BTreeMap::new()),
+            entries: IrqSafeSpinLock::new(TcbMap::new()),
             perms: AtomicU32::new(u32::from(perms)),
             uid: AtomicU32::new(0),
             gid: AtomicU32::new(0),
@@ -266,7 +266,10 @@ impl BpfDir {
             gid: AtomicU32::new(owner.1),
             obj,
         });
-        g.insert(name.to_string(), BpfEntry::Pin(Arc::clone(&pin)));
+        g.insert(
+            ArenaString::copy_from_str(name),
+            BpfEntry::Pin(Arc::clone(&pin)),
+        );
         Ok(pin)
     }
 
@@ -381,7 +384,7 @@ impl DirOps for BpfDir {
                     BpfEntry::Pin(_) => FileType::File,
                     BpfEntry::Dir(_) => FileType::Dir,
                 };
-                (name.clone(), ft)
+                (String::from(name.as_str()), ft)
             })
             .collect()
     }
@@ -434,7 +437,10 @@ impl DirOps for BpfDir {
                 self.dev,
                 crate::inode_id::get_next_ino(),
             ));
-            g.insert(name.to_string(), BpfEntry::Dir(Arc::clone(&d)));
+            g.insert(
+                ArenaString::copy_from_str(name),
+                BpfEntry::Dir(Arc::clone(&d)),
+            );
             Ok(d as Arc<dyn DirOps>)
         })
     }

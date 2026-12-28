@@ -34,18 +34,18 @@
 //!   written, when a command had both.
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_block::scsi_device::{self, host_status, Change, ScsiData, ScsiDevice, ScsiResult};
 use narf_lib::errno::{
     EAGAIN, EBUSY, EDOM, EFAULT, EINVAL, EIO, EMSGSIZE, ENODEV, ENOMEM, ENOSYS, EPERM,
 };
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::scsi_ioctl::{
     masked_status, refused, scsi_ioctl, zeroed, Answer, SgIoHdr, UserPieces, DRIVER_SENSE,
@@ -189,7 +189,7 @@ struct SgFile {
     node: Arc<SgNode>,
     /// Opened with `O_RDWR`.
     read_write: bool,
-    state: SharedRegistryLock<FileState>,
+    state: IrqSafeSpinLock<FileState>,
     readiness: Readiness,
 }
 
@@ -841,7 +841,7 @@ struct Job {
 
 /// The jobs of a device, and whether a task is at them ([`run_jobs`]).
 struct Jobs {
-    queue: VecDeque<Job>,
+    queue: narf_lib::tcb_arena::TcbDeque<Job>,
     running: bool,
 }
 
@@ -851,14 +851,14 @@ struct NodeMeta {
     uid: u32,
     gid: u32,
     perms: u16,
-    access_acl: Option<Vec<u8>>,
+    access_acl: Option<narf_lib::tcb_arena::TcbVec<u8>>,
 }
 
 const ACL_XATTR: &str = "system.posix_acl_access";
 
 /// Who has the device open.
 struct OpenState {
-    files: Vec<Arc<SgFile>>,
+    files: narf_lib::tcb_arena::TcbVec<Arc<SgFile>>,
     exclusive: bool,
     /// The device is gone (`detaching`), and sysfs knows.
     detached: bool,
@@ -868,16 +868,16 @@ struct OpenState {
 struct SgNode {
     minor: u32,
     device: Arc<ScsiDevice>,
-    open: SharedRegistryLock<OpenState>,
-    jobs: SharedRegistryLock<Jobs>,
-    meta: SharedRegistryLock<NodeMeta>,
+    open: IrqSafeSpinLock<OpenState>,
+    jobs: IrqSafeSpinLock<Jobs>,
+    meta: IrqSafeSpinLock<NodeMeta>,
     /// Its class device, once it is there.
-    kobject: SharedRegistryLock<Option<Arc<Kobject>>>,
+    kobject: IrqSafeSpinLock<Option<Arc<Kobject>>>,
 }
 
 /// `sg_index_idr`. A minor is free again once its device is gone and nobody
 /// has it open any more.
-static NODES: SharedRegistryLock<Vec<Arc<SgNode>>> = SharedRegistryLock::new(Vec::new());
+static NODES: IrqSafeSpinLock<TcbVec<Arc<SgNode>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Carry out what is queued for a device, in a task of its own: a command may
 /// take minutes, and the drivers let other tasks run while they wait only
@@ -949,7 +949,7 @@ impl SgNode {
         let file = Arc::new(SgFile {
             node: self.clone(),
             read_write: flags & O_ACCMODE == O_RDWR,
-            state: SharedRegistryLock::new(FileState {
+            state: IrqSafeSpinLock::new(FileState {
                 requests: Vec::new(),
                 next_id: 0,
                 timeout: 60 * 100,
@@ -1151,7 +1151,13 @@ impl FileOps for OpenSg {
     fn get_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, Vec<u8>> {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         let __inner = {
-            let acl = self.node.meta.lock().access_acl.clone();
+            let acl = self
+                .node
+                .meta
+                .lock()
+                .access_acl
+                .as_ref()
+                .map(|acl| acl.as_slice().to_vec());
             let r = acl.filter(|_| name == ACL_XATTR).ok_or(FsError::NotFound);
             Box::pin(async move { r })
         };
@@ -1162,7 +1168,7 @@ impl FileOps for OpenSg {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         let __inner = {
             let r = if name == ACL_XATTR {
-                self.node.meta.lock().access_acl = Some(value.to_vec());
+                self.node.meta.lock().access_acl = Some(value.iter().copied().collect());
                 Ok(())
             } else {
                 Err(FsError::Unsupported)
@@ -1329,23 +1335,23 @@ fn attach(device: &Arc<ScsiDevice>) {
         let node = Arc::new(SgNode {
             minor,
             device: device.clone(),
-            open: SharedRegistryLock::new(OpenState {
-                files: Vec::new(),
+            open: IrqSafeSpinLock::new(OpenState {
+                files: narf_lib::tcb_arena::TcbVec::new(),
                 exclusive: false,
                 detached: false,
             }),
-            jobs: SharedRegistryLock::new(Jobs {
-                queue: VecDeque::new(),
+            jobs: IrqSafeSpinLock::new(Jobs {
+                queue: narf_lib::tcb_arena::TcbDeque::new(),
                 running: false,
             }),
             // `devtmpfs` makes it `root:root 0600`.
-            meta: SharedRegistryLock::new(NodeMeta {
+            meta: IrqSafeSpinLock::new(NodeMeta {
                 uid: 0,
                 gid: 0,
                 perms: 0o600,
                 access_acl: None,
             }),
-            kobject: SharedRegistryLock::new(None),
+            kobject: IrqSafeSpinLock::new(None),
         });
         nodes.push(node.clone());
         node

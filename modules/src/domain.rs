@@ -20,7 +20,6 @@
 //! it has no driver isolation.
 
 use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::id::DomainId;
@@ -67,31 +66,36 @@ pub fn frame_confinement_enabled() -> bool {
 
 /// One registered driver domain. The kernel boot path registers all
 /// driver-domain names; modules subsequently target one of these.
+/// Name bytes live in the TCB arena too: registration can run
+/// inside a domain, and neither the registry buffer nor the
+/// name allocation may key itself to that domain.
 #[derive(Clone, Debug)]
 struct DomainEntry {
-    name: String,
+    name: narf_lib::tcb_arena::TcbVec<u8>,
     id: DomainId,
 }
 
-static REGISTRY: IrqSafeSpinLock<Vec<DomainEntry>> = IrqSafeSpinLock::new(Vec::new());
+static REGISTRY: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<DomainEntry>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register a driver-domain name -> id mapping. Idempotent on name.
 pub fn register_domain(name: &str, id: DomainId) {
     let mut g = REGISTRY.lock();
-    if let Some(e) = g.iter_mut().find(|e| e.name == name) {
+    if let Some(e) = g.iter_mut().find(|e| e.name.as_slice() == name.as_bytes()) {
         e.id = id;
     } else {
-        g.push(DomainEntry {
-            name: name.to_string(),
-            id,
-        });
+        let mut bytes = narf_lib::tcb_arena::TcbVec::new();
+        bytes.extend_from_slice(name.as_bytes());
+        g.push(DomainEntry { name: bytes, id });
     }
 }
 
 /// Look up a domain by name. None if not registered.
 pub fn lookup_domain(name: &str) -> Option<DomainId> {
     let g = REGISTRY.lock();
-    g.iter().find(|e| e.name == name).map(|e| e.id)
+    g.iter()
+        .find(|e| e.name.as_slice() == name.as_bytes())
+        .map(|e| e.id)
 }
 
 /// Number of registered domains. For tests.

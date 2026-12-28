@@ -42,7 +42,7 @@ use narf_block::registry::{BlockDeviceSync, BlockIoError, PartitionMetadata};
 /// file (filesystem/VFS half). Each test file defines its own local
 /// copy so there is no cross-crate dependency.
 struct FakeBlockDevice {
-    data: narf_lib::sync::SharedRegistryLock<Vec<u8>>,
+    data: narf_lib::sync::IrqSafeSpinLock<Vec<u8>>,
     lba_size: u32,
     read_count: AtomicU64,
     write_count: AtomicU64,
@@ -60,7 +60,7 @@ impl FakeBlockDevice {
     fn new_1mib() -> Arc<Self> {
         const N: usize = 1024 * 1024;
         Arc::new(Self {
-            data: narf_lib::sync::SharedRegistryLock::new(vec![0u8; N]),
+            data: narf_lib::sync::IrqSafeSpinLock::new(vec![0u8; N]),
             lba_size: 512,
             read_count: AtomicU64::new(0),
             write_count: AtomicU64::new(0),

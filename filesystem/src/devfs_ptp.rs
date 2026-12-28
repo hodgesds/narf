@@ -354,7 +354,7 @@ mod tests {
         task::{Context, Poll, Waker},
     };
     use narf_kernel_test::{kernel_test_in, TestResult};
-    use narf_lib::sync::SharedRegistryLock;
+    use narf_lib::sync::IrqSafeSpinLock;
     #[derive(Debug)]
     struct Clock;
     impl narf_time::phc::HardwareClock for Clock {
@@ -373,7 +373,7 @@ mod tests {
     }
     struct User {
         input: [u8; 16],
-        output: SharedRegistryLock<Vec<u8>>,
+        output: IrqSafeSpinLock<Vec<u8>>,
     }
     impl IoctlContext for User {
         fn read(&self, _: u64, b: &mut [u8]) -> Result<(), FsError> {
@@ -404,7 +404,7 @@ mod tests {
         };
         let mut user = User {
             input: [0; 16],
-            output: SharedRegistryLock::new(Vec::new()),
+            output: IrqSafeSpinLock::new(Vec::new()),
         };
         if !matches!(poll(file.ioctl_user(0x80503d01, 1, &user)), Some(Ok(0)))
             || user.output.lock().len() != 80
@@ -443,7 +443,7 @@ mod tests {
 
     /// An Atlantic-shaped clock: one PEROUT pin, one EXTTS pin.
     #[derive(Debug)]
-    struct Aux(SharedRegistryLock<Vec<(narf_time::phc::ClockRequest, bool)>>);
+    struct Aux(IrqSafeSpinLock<Vec<(narf_time::phc::ClockRequest, bool)>>);
     impl narf_time::phc::HardwareClock for Aux {
         fn read_ns(&self) -> Result<u64, i32> {
             Ok(0)
@@ -476,7 +476,7 @@ mod tests {
     }
     struct Req {
         input: Vec<u8>,
-        output: SharedRegistryLock<Vec<u8>>,
+        output: IrqSafeSpinLock<Vec<u8>>,
         writable: bool,
     }
     impl IoctlContext for Req {
@@ -499,13 +499,13 @@ mod tests {
         }
     }
     fn smoke_ptp_aux_ioctls_and_extts_read() -> TestResult {
-        let clock = Arc::new(Aux(SharedRegistryLock::new(Vec::new())));
+        let clock = Arc::new(Aux(IrqSafeSpinLock::new(Vec::new())));
         let index = narf_time::phc::register(clock.clone());
         let result = (|| {
             let file = PtpFile::open(index).ok_or("open failed")?;
             let req = |input: Vec<u8>, writable| Req {
                 input,
-                output: SharedRegistryLock::new(Vec::new()),
+                output: IrqSafeSpinLock::new(Vec::new()),
                 writable,
             };
             // GETCAPS: n_ext_ts / n_per_out / n_pins.

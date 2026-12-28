@@ -62,7 +62,7 @@ enum ConnectorColorRequest {
 }
 /// The GEM buffer a legacy cursor request names (amdgpu only).
 #[cfg(feature = "amdgpu")]
-type CursorBo = Arc<crate::amdgpu_gem::GemObject>;
+type CursorBo = narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>;
 /// A native hardware cursor's image (amdgpu only).
 #[cfg(feature = "amdgpu")]
 type CursorImage = crate::amdgpu_navi48_platform::CursorContent;
@@ -226,7 +226,7 @@ pub(crate) struct VirtGpuResource {
     host_owned: bool,
     /// Fence of the last EXECBUFFER that referenced this BO. VIRTGPU_WAIT
     /// consults it the way Linux waits on the GEM object's reservation.
-    pub(crate) last_fence: narf_lib::sync::SharedRegistryLock<Option<Arc<VirtGpuFence>>>,
+    pub(crate) last_fence: narf_lib::sync::IrqSafeSpinLock<Option<Arc<VirtGpuFence>>>,
     /// The buffer's dma-buf reservation and name, shared by every PRIME fd
     /// and imported handle naming this resource (they share this `Arc`'d
     /// resource). EXECBUFFER adds its fence as a WRITE fence, as Linux
@@ -451,8 +451,8 @@ fn host_unref(resource_id: u32) -> bool {
 type HostUnrefHook = fn(u32) -> bool;
 
 #[cfg(feature = "kernel-test")]
-static TEST_HOST_UNREF: narf_lib::sync::SharedRegistryLock<Option<HostUnrefHook>> =
-    narf_lib::sync::SharedRegistryLock::new(None);
+static TEST_HOST_UNREF: narf_lib::sync::IrqSafeSpinLock<Option<HostUnrefHook>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
 
 /// Dropping the last reference to a host-owned VirGL resource must not talk
 /// to the device in the dropper's context. Linux's
@@ -485,7 +485,7 @@ fn smoke_virtgpu_drop_defers_host_unref() -> narf_kernel_test::TestResult {
         blob_mem: None,
         host3d_blob: false,
         host_owned: true,
-        last_fence: narf_lib::sync::SharedRegistryLock::new(None),
+        last_fence: narf_lib::sync::IrqSafeSpinLock::new(None),
         dma_buf: narf_filesystem::dma_buf::DmaBufObject::new(),
     });
     let inline_calls = CALLS.load(Ordering::Relaxed);
@@ -554,7 +554,7 @@ pub(crate) fn test_virtgpu_resource(resource_id: u32, size: usize) -> Arc<VirtGp
         blob_mem: None,
         host3d_blob: false,
         host_owned: false,
-        last_fence: narf_lib::sync::SharedRegistryLock::new(None),
+        last_fence: narf_lib::sync::IrqSafeSpinLock::new(None),
         dma_buf: narf_filesystem::dma_buf::DmaBufObject::new(),
     })
 }
@@ -575,7 +575,7 @@ struct VirtGpuHandle {
 /// All mutable state is behind a lock because ioctl and mmap can arrive from
 /// different threads sharing the same fd.
 pub struct VirtGpuRenderState {
-    resources: narf_lib::sync::SharedRegistryLock<Vec<VirtGpuHandle>>,
+    resources: narf_lib::sync::IrqSafeSpinLock<Vec<VirtGpuHandle>>,
     next_handle: AtomicU32,
     /// This open's virtio-gpu render context id (unique per open).
     ctx_id: u32,
@@ -592,12 +592,12 @@ pub struct VirtGpuRenderState {
     context_ready: AtomicBool,
     /// Per-open DRM syncobj table (like Linux's per-DRM-file syncobj IDR). The
     /// DRM native context creates syncobjs during device init and rendering.
-    syncobjs: narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>,
+    syncobjs: narf_lib::sync::IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>,
     /// Successful FENCE_FD_OUT submissions awaiting fd installation, keyed by
     /// the submitting task. The syscall layer consumes its own entry right
     /// after dispatch, so concurrent ioctls sharing one DRM fd cannot attach
     /// one another's sync_file fence.
-    pending_execbuf_fences: narf_lib::sync::SharedRegistryLock<Vec<(u64, Arc<VirtGpuFence>)>>,
+    pending_execbuf_fences: narf_lib::sync::IrqSafeSpinLock<Vec<(u64, Arc<VirtGpuFence>)>>,
 }
 
 impl core::fmt::Debug for VirtGpuRenderState {
@@ -609,7 +609,7 @@ impl core::fmt::Debug for VirtGpuRenderState {
 impl VirtGpuRenderState {
     pub fn new() -> Self {
         Self {
-            resources: narf_lib::sync::SharedRegistryLock::new(Vec::new()),
+            resources: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
             next_handle: AtomicU32::new(1),
             ctx_id: NEXT_VIRTGPU_CTX_ID.fetch_add(1, Ordering::Relaxed),
             context_capset: AtomicU32::new(0),
@@ -617,10 +617,8 @@ impl VirtGpuRenderState {
             context_ring_mask: AtomicU64::new(0),
             context_explicit_debug_name: AtomicBool::new(false),
             context_ready: AtomicBool::new(false),
-            syncobjs: narf_lib::sync::SharedRegistryLock::new(
-                crate::drm::syncobj::SyncObjTable::new(),
-            ),
-            pending_execbuf_fences: narf_lib::sync::SharedRegistryLock::new(Vec::new()),
+            syncobjs: narf_lib::sync::IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new()),
+            pending_execbuf_fences: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
         }
     }
 
@@ -753,7 +751,7 @@ impl VirtGpuRenderState {
                 blob_mem: None,
                 host3d_blob: false,
                 host_owned: false,
-                last_fence: narf_lib::sync::SharedRegistryLock::new(None),
+                last_fence: narf_lib::sync::IrqSafeSpinLock::new(None),
                 dma_buf: narf_filesystem::dma_buf::DmaBufObject::new(),
             }),
             true,
@@ -769,7 +767,7 @@ impl VirtGpuRenderState {
                 blob_mem: None,
                 host3d_blob: false,
                 host_owned: true,
-                last_fence: narf_lib::sync::SharedRegistryLock::new(None),
+                last_fence: narf_lib::sync::IrqSafeSpinLock::new(None),
                 dma_buf: narf_filesystem::dma_buf::DmaBufObject::new(),
             }),
             true,
@@ -793,7 +791,7 @@ impl VirtGpuRenderState {
                 blob_mem: Some(blob_mem),
                 host3d_blob,
                 host_owned: true,
-                last_fence: narf_lib::sync::SharedRegistryLock::new(None),
+                last_fence: narf_lib::sync::IrqSafeSpinLock::new(None),
                 dma_buf: narf_filesystem::dma_buf::DmaBufObject::new(),
             }),
             attached,
@@ -823,7 +821,7 @@ impl VirtGpuRenderState {
                 blob_mem: Some(narf_drivers_virtio::gpu_pci::BLOB_MEM_HOST3D),
                 host3d_blob: true,
                 host_owned: true,
-                last_fence: narf_lib::sync::SharedRegistryLock::new(None),
+                last_fence: narf_lib::sync::IrqSafeSpinLock::new(None),
                 dma_buf: narf_filesystem::dma_buf::DmaBufObject::new(),
             }),
             attached,
@@ -846,7 +844,7 @@ impl VirtGpuRenderState {
                 blob_mem: Some(narf_drivers_virtio::gpu_pci::BLOB_MEM_HOST3D),
                 host3d_blob: true,
                 host_owned: true,
-                last_fence: narf_lib::sync::SharedRegistryLock::new(None),
+                last_fence: narf_lib::sync::IrqSafeSpinLock::new(None),
                 dma_buf: narf_filesystem::dma_buf::DmaBufObject::new(),
             }),
             attached,
@@ -1213,7 +1211,7 @@ impl VirtGpuRenderState {
     #[cfg(feature = "amdgpu")]
     pub(crate) fn syncobjs(
         &self,
-    ) -> &narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable> {
+    ) -> &narf_lib::sync::IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable> {
         &self.syncobjs
     }
     /// Whether `handle` is one of this open's virtio-gpu buffers.
@@ -2076,12 +2074,12 @@ pub(crate) mod kernel_test_buffers {
 
     use narf_filesystem::FsError;
     use narf_lib::percpu::{current_cpu, MAX_CPUS};
-    use narf_lib::sync::SharedRegistryLock;
+    use narf_lib::sync::IrqSafeSpinLock;
 
     /// What each CPU runs before a store to user memory, if a test asks.
     type Hook = fn() -> Result<(), FsError>;
-    static BEFORE_WRITE: [SharedRegistryLock<Option<Hook>>; MAX_CPUS] =
-        [const { SharedRegistryLock::new(None) }; MAX_CPUS];
+    static BEFORE_WRITE: [IrqSafeSpinLock<Option<Hook>>; MAX_CPUS] =
+        [const { IrqSafeSpinLock::new(None) }; MAX_CPUS];
 
     /// While alive, `hook` runs before each store to user memory on the CPU
     /// that created it. A test sees there what the handler still holds. An
@@ -2206,7 +2204,7 @@ pub fn dispatch_card(
     // Real file objects call `dispatch_card_for_file` so client-cap state is
     // retained across ioctls on that open.
     let client_caps = DrmClientCaps::new();
-    let events = narf_lib::sync::SharedRegistryLock::new(crate::drm::card::DrmEventQueue::new());
+    let events = narf_lib::sync::IrqSafeSpinLock::new(crate::drm::card::DrmEventQueue::new());
     dispatch_card_for_file(
         card_index,
         open_id,
@@ -2241,8 +2239,9 @@ pub(crate) fn note_drm_fd_einval(cmd: u32, result: &Result<u64, FsError>) {
     if !matches!(result, Err(FsError::InvalidData)) {
         return;
     }
-    static SEEN: narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<(u32, u32, &'static str)>> =
-        narf_lib::sync::SharedRegistryLock::new(alloc::vec::Vec::new());
+    static SEEN: narf_lib::sync::IrqSafeSpinLock<
+        narf_lib::tcb_arena::TcbVec<(u32, u32, &'static str)>,
+    > = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
     let line = LAST_INVALID_LINE.load(core::sync::atomic::Ordering::Relaxed);
     let why = last_refusal().unwrap_or("");
     {
@@ -2347,8 +2346,8 @@ pub(crate) fn dispatch_card_for_file(
     arg: usize,
     render: bool,
     client_caps: &DrmClientCaps,
-    events: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::card::DrmEventQueue>>,
-    out_fences: Option<&narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<(u64, u64)>>>,
+    events: Option<&narf_lib::sync::IrqSafeSpinLock<crate::drm::card::DrmEventQueue>>,
+    out_fences: Option<&narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u64, u64)>>>,
 ) -> Result<u64, FsError> {
     LAST_INVALID_LINE.store(0, core::sync::atomic::Ordering::Relaxed);
     let result = dispatch_card_for_file_inner(
@@ -2362,8 +2361,8 @@ pub(crate) fn dispatch_card_for_file(
         out_fences,
     );
     if matches!(result, Err(FsError::InvalidData)) {
-        static SEEN: narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<(u32, u32)>> =
-            narf_lib::sync::SharedRegistryLock::new(alloc::vec::Vec::new());
+        static SEEN: narf_lib::sync::IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u32, u32)>> =
+            narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
         let line = LAST_INVALID_LINE.load(core::sync::atomic::Ordering::Relaxed);
         let key = (cmd, line);
         let fresh = {
@@ -2395,8 +2394,8 @@ fn dispatch_card_for_file_inner(
     arg: usize,
     render: bool,
     client_caps: &DrmClientCaps,
-    events: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::card::DrmEventQueue>>,
-    out_fences: Option<&narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<(u64, u64)>>>,
+    events: Option<&narf_lib::sync::IrqSafeSpinLock<crate::drm::card::DrmEventQueue>>,
+    out_fences: Option<&narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u64, u64)>>>,
 ) -> Result<u64, FsError> {
     // 1. Resolve the card. An unplugged device fails every ioctl with ENODEV
     //    (drm_ioctl: `drm_dev_is_unplugged`). Cards registered without
@@ -2678,7 +2677,9 @@ fn dispatch_card_for_file_inner(
 /// out-buffers (`name_ptr`, `date_ptr`, `desc_ptr`) and updates the
 /// `_len` fields with the byte counts actually written.
 fn handle_version(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     ctx: &DrmFileCtx,
 ) -> Result<u64, FsError> {
@@ -2775,7 +2776,9 @@ fn handle_version(
 /// DRM_IOCTL_MODE_GETRESOURCES — fill counts + (if user pointers
 /// supplied) write per-object id arrays.
 fn handle_getresources(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     ctx: &DrmFileCtx,
 ) -> Result<u64, FsError> {
@@ -2882,7 +2885,9 @@ fn mode_to_bytes(m: &crate::drm::ioctl::DrmModeModeInfo) -> [u8; 68] {
 ///
 /// Linux ref: `drivers/gpu/drm/drm_connector.c::drm_mode_getconnector`.
 fn handle_getconnector(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     ctx: &DrmFileCtx,
 ) -> Result<u64, FsError> {
@@ -2971,7 +2976,9 @@ fn handle_getconnector(
 ///
 /// Linux ref: `drivers/gpu/drm/drm_encoder.c::drm_mode_getencoder`.
 fn handle_getencoder(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     _ctx: &DrmFileCtx,
 ) -> Result<u64, FsError> {
@@ -3005,8 +3012,9 @@ const VBLANK_FLAGS_MASK: u32 = VBLANK_EVENT | VBLANK_SIGNAL | VBLANK_SECONDARY |
 /// `wait_event_interruptible_timeout(..., msecs_to_jiffies(3000))`.
 const VBLANK_WAIT_NS: u64 = 3_000_000_000;
 
-type EventQueue = narf_lib::sync::SharedRegistryLock<crate::drm::card::DrmEventQueue>;
-type ModeState = alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>;
+type EventQueue = narf_lib::sync::IrqSafeSpinLock<crate::drm::card::DrmEventQueue>;
+type ModeState =
+    narf_lib::tcb_arena::TcbArc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>>;
 
 /// `widen_32_to_64`: the 64-bit count nearest `current` whose low half is
 /// `seq`.
@@ -3225,7 +3233,9 @@ fn handle_crtc_queue_sequence(
 ///
 /// Linux ref: `drivers/gpu/drm/drm_crtc.c::drm_mode_getcrtc`.
 fn handle_getcrtc(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     _ctx: &DrmFileCtx,
 ) -> Result<u64, FsError> {
@@ -3274,7 +3284,9 @@ fn handle_getcrtc(
 ///
 /// Linux ref: `drivers/gpu/drm/drm_ioctl.c::drm_setclientcap`.
 fn handle_set_client_cap(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     client_caps: &DrmClientCaps,
 ) -> Result<u64, FsError> {
@@ -3490,6 +3502,7 @@ fn connector_id_from_edid_blob(blob_id: u32) -> Option<u32> {
 /// `None` if the connector is unknown or has no EDID.
 fn connector_edid(card: &crate::drm::card::Card, connector_id: u32) -> Option<Vec<u8>> {
     card.connector_probed_edid(connector_id)
+        .map(|edid| edid.as_slice().to_vec())
 }
 /// DRM_FORMAT_XRGB8888 — the one scanout format the pixman path uses.
 const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
@@ -3507,7 +3520,9 @@ fn primary_plane_index(card: &crate::drm::card::Card, plane: u32) -> Option<usiz
 /// fill the id array iff the caller's count is large enough, always
 /// report the real count.
 fn handle_getplane_res(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     _ctx: &DrmFileCtx,
 ) -> Result<u64, FsError> {
@@ -3544,7 +3559,9 @@ fn handle_getplane_res(
 /// plane_id, crtc_id, fb_id, possible_crtcs, gamma_size,
 /// count_format_types, format_type_ptr.
 fn handle_getplane(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     _ctx: &DrmFileCtx,
 ) -> Result<u64, FsError> {
@@ -4733,7 +4750,9 @@ fn set_property_object(
 /// is connector-only). Master only.
 fn handle_set_property(
     card_index: u32,
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     ctx: &DrmFileCtx,
     object: bool,
@@ -4863,7 +4882,9 @@ fn handle_set_property(
 /// the atomic ioctl prepares signaling.
 fn set_property_atomic(
     card_index: u32,
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     obj_type: u32,
     obj_id: u32,
     prop_id: u32,
@@ -4901,7 +4922,9 @@ fn set_property_atomic(
 /// legacy regamma). GETGAMMA returns the gamma store.
 fn handle_gamma(
     card_index: u32,
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     ctx: &DrmFileCtx,
     set: bool,
@@ -4987,7 +5010,7 @@ fn handle_gamma(
         .create_property_blob(lut)
         .map_err(|_| FsError::OutOfMemory)?;
     if let Some(c) = card.crtc_color.iter_mut().find(|c| c.crtc == crtc_id) {
-        c.gamma_store = store;
+        c.gamma_store = store.into();
     }
     let change = CrtcColorChange {
         ctm: Some(0),
@@ -5010,7 +5033,9 @@ fn handle_gamma(
 /// An unknown id is ENOENT. GEM handles are reported as 0 here;
 /// [`amdgpu_getfb_bo`] fills them in for the master on the native card.
 fn handle_getfb(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     v2: bool,
 ) -> Result<u64, FsError> {
@@ -5092,9 +5117,12 @@ pub fn amdgpu_getfb_bo(
                 return Ok(0);
             }
             match card.framebuffer(fb_id).ok().and_then(|fb| {
-                fb.bo
-                    .as_ref()
-                    .map(|bo| (Arc::clone(&bo.object), fb.chroma_pitch != 0))
+                fb.bo.as_ref().map(|bo| {
+                    (
+                        narf_lib::tcb_arena::TcbArc::clone(&bo.object),
+                        fb.chroma_pitch != 0,
+                    )
+                })
             }) {
                 Some(found) => found,
                 None => return Ok(0),
@@ -5137,7 +5165,9 @@ fn bus_id(card_index: u32) -> Option<alloc::string::String> {
 /// filled in the master's name.
 fn handle_get_unique(
     card_index: u32,
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     open_id: u64,
 ) -> Result<u64, FsError> {
@@ -5167,7 +5197,9 @@ fn handle_get_unique(
 /// the device supports are written back either way.
 fn handle_set_version(
     card_index: u32,
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     open_id: u64,
 ) -> Result<u64, FsError> {
@@ -5214,7 +5246,9 @@ fn handle_set_version(
 /// disabling what scans it (Card::closefb), so the next master takes over a
 /// lit CRTC.
 fn handle_closefb(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     open_id: u64,
 ) -> Result<u64, FsError> {
@@ -5251,7 +5285,7 @@ pub(crate) fn free_backing_pages(phys: u64, order: u8) {
 const INTEL_PRIMARY_FORMATS_BLOB: u32 = 0x4000_0040;
 #[cfg(feature = "intel")]
 fn intel_modifiers_cap(
-    mode: &Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode: &narf_lib::tcb_arena::TcbArc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>>,
     cmd: u32,
     arg: u64,
     context: &dyn IoctlContext,
@@ -5345,7 +5379,9 @@ fn intel_primary_formats_blob(card: &crate::drm::card::Card, id: u32) -> Option<
     Some(bytes)
 }
 fn handle_getpropblob(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     _ctx: &DrmFileCtx,
 ) -> Result<u64, FsError> {
@@ -5608,7 +5644,9 @@ fn object_property_values(
 ///
 /// Linux ref: `drivers/gpu/drm/drm_mode_object.c::drm_mode_obj_get_properties_ioctl`.
 fn handle_obj_getproperties(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     _ctx: &DrmFileCtx,
 ) -> Result<u64, FsError> {
@@ -5644,7 +5682,7 @@ fn handle_obj_getproperties(
 }
 
 struct PropertyBlobCopyBudget {
-    mode: Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode: narf_lib::tcb_arena::TcbArc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>>,
     bytes: usize,
 }
 impl Drop for PropertyBlobCopyBudget {
@@ -5658,7 +5696,7 @@ impl Drop for PropertyBlobCopyBudget {
     }
 }
 fn reserve_property_blob_copy(
-    mode: &Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode: &narf_lib::tcb_arena::TcbArc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>>,
     bytes: usize,
 ) -> Result<Option<PropertyBlobCopyBudget>, FsError> {
     #[cfg(feature = "intel")]
@@ -5684,7 +5722,7 @@ fn property_blob_limit(card: &crate::drm::card::Card) -> usize {
     IOCTL_MAX_BUF
 }
 fn create_property_blob_owned(
-    mode: &Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode: &narf_lib::tcb_arena::TcbArc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>>,
     bytes: &mut [u8],
     copy: impl FnOnce(u64, usize) -> Result<Vec<u8>, FsError>,
 ) -> Result<(), FsError> {
@@ -5713,7 +5751,9 @@ fn create_property_blob_owned(
 /// DRM_IOCTL_MODE_CREATEPROPBLOB — copy an opaque userspace payload into a
 /// per-card blob and return its id. Atomic modesets use a 68-byte modeinfo.
 fn handle_create_property_blob(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     ctx: &DrmFileCtx,
     open_id: u64,
@@ -5744,7 +5784,9 @@ fn handle_create_property_blob(
 
 /// DRM_IOCTL_MODE_DESTROYPROPBLOB — unknown ids are ENOENT, matching Linux.
 fn handle_destroy_property_blob(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     ctx: &DrmFileCtx,
     open_id: u64,
@@ -5910,8 +5952,8 @@ static LAST_INVALID_LINE: core::sync::atomic::AtomicU32 = core::sync::atomic::At
 /// The rule that last refused a request, in words ([`refused`]): the
 /// checks outside this file (`drm_native_planes`) have no line here to
 /// record. Reset with the line.
-static LAST_REFUSAL: narf_lib::sync::SharedRegistryLock<Option<&'static str>> =
-    narf_lib::sync::SharedRegistryLock::new(None);
+static LAST_REFUSAL: narf_lib::sync::IrqSafeSpinLock<Option<&'static str>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
 /// Whether [`LAST_REFUSAL`] holds a rule, so the per-ioctl reset and the
 /// traces take its lock only after a refusal named one.
 static REFUSAL_NAMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -5930,11 +5972,13 @@ fn invalid_why(line: u32, reason: &'static str) -> FsError {
 
 fn handle_atomic(
     card_index: u32,
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     ctx: &DrmFileCtx,
-    events: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::card::DrmEventQueue>>,
-    out_fences: Option<&narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<(u64, u64)>>>,
+    events: Option<&narf_lib::sync::IrqSafeSpinLock<crate::drm::card::DrmEventQueue>>,
+    out_fences: Option<&narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u64, u64)>>>,
 ) -> Result<u64, FsError> {
     // ATOMIC is a DRM_MASTER op (drm_ioctls[] marks DRM_MODE_ATOMIC
     // DRM_MASTER). Only the master may commit; reject render nodes and
@@ -6083,7 +6127,9 @@ fn handle_atomic(
 const ATOMIC_REJECT_LOG_LIMIT: usize = 24;
 
 fn note_atomic_rejection(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     flags: u32,
     error: &FsError,
     objects: &[u32],
@@ -6091,8 +6137,9 @@ fn note_atomic_rejection(
     props: &[u32],
     values: &[u64],
 ) {
-    static SEEN: narf_lib::sync::SharedRegistryLock<Vec<(u32, u64, Vec<u32>)>> =
-        narf_lib::sync::SharedRegistryLock::new(Vec::new());
+    static SEEN: narf_lib::sync::IrqSafeSpinLock<
+        narf_lib::tcb_arena::TcbVec<(u32, u64, narf_lib::tcb_arena::TcbVec<u32>)>,
+    > = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
     let mut error_text = alloc::string::String::new();
     let _ = write!(error_text, "{error:?}");
     // The check that refused it is part of the key: two requests with the
@@ -6114,7 +6161,7 @@ fn note_atomic_rejection(
         {
             return;
         }
-        seen.push((flags, error_key, props.to_vec()));
+        seen.push((flags, error_key, props.to_vec().into()));
     }
     let mut line = alloc::string::String::new();
     let _ = write!(
@@ -6324,10 +6371,12 @@ struct AtomicRequest<'a> {
 /// (or stop after the check for TEST_ONLY).
 fn atomic_commit(
     card_index: u32,
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     req: AtomicRequest<'_>,
-    events: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::card::DrmEventQueue>>,
-    out_fences: Option<&narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<(u64, u64)>>>,
+    events: Option<&narf_lib::sync::IrqSafeSpinLock<crate::drm::card::DrmEventQueue>>,
+    out_fences: Option<&narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u64, u64)>>>,
     admission: Option<&scanout_kms::CommitAdmission<'_>>,
 ) -> Result<u64, FsError> {
     const PAGE_FLIP_EVENT: u32 = 0x0001;
@@ -7521,7 +7570,9 @@ fn atomic_commit(
 /// Linux ref: `drivers/gpu/drm/drm_plane.c::drm_mode_cursor_common`.
 fn handle_cursor(
     card_index: u32,
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     with_hotspot: bool,
     ctx: &DrmFileCtx,
@@ -7608,7 +7659,9 @@ struct LegacyCursor {
 #[cfg(feature = "amdgpu")]
 fn cursor_universal(
     card_index: u32,
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     ctx: &DrmFileCtx,
     req: LegacyCursor,
     bo: Option<CursorBo>,
@@ -7622,10 +7675,12 @@ fn cursor_universal(
 #[cfg(feature = "amdgpu")]
 fn cursor_universal_native(
     card_index: u32,
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     ctx: &DrmFileCtx,
     req: LegacyCursor,
-    bo: Option<Arc<crate::amdgpu_gem::GemObject>>,
+    bo: Option<narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>>,
     admission: Option<&scanout_kms::CommitAdmission<'_>>,
 ) -> Result<u64, FsError> {
     const DRM_MODE_CURSOR_BO: u32 = 0x01;
@@ -7860,7 +7915,9 @@ fn packed_dumb_pitch(width: u32, bpp_bytes: u32) -> Result<u32, FsError> {
 ///
 /// Linux ref: `drivers/gpu/drm/drm_dumb_buffers.c::drm_mode_create_dumb`.
 fn handle_create_dumb(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     ctx: &DrmFileCtx,
     open_id: u64,
@@ -7975,7 +8032,9 @@ fn handle_create_dumb(
 ///
 /// Linux ref: `drivers/gpu/drm/drm_dumb_buffers.c::drm_mode_mmap_dumb`.
 fn handle_map_dumb(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     ctx: &DrmFileCtx,
     open_id: u64,
@@ -8014,7 +8073,9 @@ fn handle_map_dumb(
 ///
 /// Linux ref: `drivers/gpu/drm/drm_dumb_buffers.c::drm_mode_destroy_dumb`.
 fn handle_destroy_dumb(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     ctx: &DrmFileCtx,
     open_id: u64,
@@ -8042,7 +8103,9 @@ fn handle_destroy_dumb(
 /// function is not, or no longer, the open's, and the references its buffer
 /// still has belong to someone else.
 fn handle_gem_close(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     open_id: u64,
 ) -> Result<u64, FsError> {
@@ -8066,7 +8129,9 @@ fn handle_gem_close(
 /// that go with it (shared by DESTROY_DUMB and GEM_CLOSE). False when the
 /// open holds no such handle.
 fn close_dumb_handle(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     open_id: u64,
     gem_handle: u32,
 ) -> bool {
@@ -8266,8 +8331,8 @@ fn note_commit_milestones(
     const MODESET: u8 = 1;
     const PRIMARY: u8 = 2;
     const FULL: u8 = 4;
-    static SEEN: narf_lib::sync::SharedRegistryLock<Vec<(u64, u8)>> =
-        narf_lib::sync::SharedRegistryLock::new(Vec::new());
+    static SEEN: narf_lib::sync::IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, u8)>> =
+        narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
     let seen = SEEN
         .lock()
         .iter()
@@ -8473,7 +8538,9 @@ pub(crate) fn check_native_atomic(
 
 fn handle_setcrtc(
     card_index: u32,
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     ctx: &DrmFileCtx,
 ) -> Result<u64, FsError> {
@@ -8486,7 +8553,9 @@ fn handle_setcrtc(
 
 fn handle_setcrtc_decoded(
     card_index: u32,
-    mode_state: &Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     req: DrmModeCrtcUapi,
     setcrtc_connector: Option<u32>,
     admission: Option<&scanout_kms::CommitAdmission<'_>>,
@@ -8798,7 +8867,9 @@ fn note_missing_backing(op: &str, fb_id: u32) {
 /// framebuffer is scanned out in place and needs nothing.
 fn handle_dirty_fb(
     card_index: u32,
-    mode_state: &Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     ctx: &DrmFileCtx,
 ) -> Result<u64, FsError> {
@@ -8900,10 +8971,12 @@ fn present_dirty(
 /// Linux ref: `drivers/gpu/drm/drm_crtc.c::drm_mode_page_flip_ioctl`.
 fn handle_page_flip(
     card_index: u32,
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     ctx: &DrmFileCtx,
-    events: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::card::DrmEventQueue>>,
+    events: Option<&narf_lib::sync::IrqSafeSpinLock<crate::drm::card::DrmEventQueue>>,
 ) -> Result<u64, FsError> {
     if !ctx.is_master {
         return Err(FsError::PermissionDenied);
@@ -8914,9 +8987,11 @@ fn handle_page_flip(
 
 fn handle_page_flip_decoded(
     card_index: u32,
-    mode_state: &Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     req: DrmModePageFlipUapi,
-    events: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::card::DrmEventQueue>>,
+    events: Option<&narf_lib::sync::IrqSafeSpinLock<crate::drm::card::DrmEventQueue>>,
     admission: Option<&scanout_kms::CommitAdmission<'_>>,
     validate_only: bool,
 ) -> Result<u64, FsError> {
@@ -9225,7 +9300,9 @@ fn hardware_flips(card_index: u32, crtc_id: u32) -> bool {
 /// `drm_atomic_helper_update_plane`.
 fn handle_setplane(
     card_index: u32,
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     arg: usize,
     ctx: &DrmFileCtx,
 ) -> Result<u64, FsError> {
@@ -9239,7 +9316,9 @@ fn handle_setplane(
 
 fn handle_setplane_decoded(
     card_index: u32,
-    mode_state: &Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     bytes: &[u8],
     admission: Option<&scanout_kms::CommitAdmission<'_>>,
     validate_only: bool,
@@ -9260,7 +9339,9 @@ fn handle_setplane_decoded(
 #[cfg(feature = "amdgpu")]
 fn handle_setplane_decoded_native(
     card_index: u32,
-    mode_state: &Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     bytes: &[u8],
     admission: Option<&scanout_kms::CommitAdmission<'_>>,
     validate_only: bool,
@@ -9434,8 +9515,8 @@ impl PreparedFbs {
                 let Some(bo) = card.framebuffer(id).ok().and_then(|fb| fb.bo.as_ref()) else {
                     continue;
                 };
-                match bo.object.pin_scanout() {
-                    Ok(pin) => pins.push((id, Arc::new(pin))),
+                match crate::amdgpu_gem::GemObject::pin_scanout(&bo.object) {
+                    Ok(pin) => pins.push((id, narf_lib::tcb_arena::TcbArc::new(pin))),
                     Err(e) => {
                         let _ = writeln!(
                             narf_console::Writer,
@@ -9999,7 +10080,9 @@ fn fb_of_unheld_buffer(card: &crate::drm::card::Card, nr: u32, arg: &[u8], open_
 /// permission gates fire correctly and a known-but-unimplemented cmd
 /// returns ENOTSUP rather than crashing.
 fn handle_generic(
-    mode_state: &alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
     cmd: u32,
     arg: usize,
     ctx: &DrmFileCtx,
@@ -10318,7 +10401,7 @@ pub fn amdgpu_addfb2_bo(
         return None;
     }
     let object = gem.object(fb.handles[0])?;
-    let retained = Arc::clone(&object);
+    let retained = narf_lib::tcb_arena::TcbArc::clone(&object);
     // Drop the card lock before failure diagnostics take the console lock.
     let result = { mode_state.lock().addfb2_bo(&fb, object, open_id) };
     let id = result.map_err(|error| {
@@ -10414,7 +10497,7 @@ pub fn intel_addfb2_bo(
 #[derive(Clone)]
 struct IntelFrame {
     format: crate::drm::card::PixelFormat,
-    object: Arc<crate::intel_gpu_gem::GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
     pitch: u32,
     width: u32,
     height: u32,

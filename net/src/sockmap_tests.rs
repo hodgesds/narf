@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::skmsg::{
     self, Psock, PsockMap, PsockProg, PsockProgs, PsockSocket, Redirect, SkMeta, SkMsg, SkSkb,
@@ -40,8 +40,8 @@ const EOPNOTSUPP: i32 = 95;
 /// whose receive path takes a psock while `hook` is set. A send fails with
 /// `tx_err` while that is not 0.
 struct FakeSock {
-    rx: SharedRegistryLock<Vec<u8>>,
-    tx: SharedRegistryLock<Vec<u8>>,
+    rx: IrqSafeSpinLock<Vec<u8>>,
+    tx: IrqSafeSpinLock<Vec<u8>>,
     rx_cap: usize,
     tx_cap: AtomicUsize,
     tx_err: AtomicI32,
@@ -53,8 +53,8 @@ struct FakeSock {
 impl FakeSock {
     fn new(rx_cap: usize) -> Arc<Self> {
         Arc::new(Self {
-            rx: SharedRegistryLock::new(Vec::new()),
-            tx: SharedRegistryLock::new(Vec::new()),
+            rx: IrqSafeSpinLock::new(Vec::new()),
+            tx: IrqSafeSpinLock::new(Vec::new()),
             rx_cap,
             tx_cap: AtomicUsize::new(usize::MAX),
             tx_err: AtomicI32::new(0),
@@ -127,7 +127,7 @@ struct TestProg {
     apply: AtomicU32,
     cork: AtomicU32,
     drop_on_d: bool,
-    redir: SharedRegistryLock<Option<Redirect>>,
+    redir: IrqSafeSpinLock<Option<Redirect>>,
     runs: AtomicU32,
 }
 
@@ -138,7 +138,7 @@ impl Default for TestProg {
             apply: AtomicU32::new(0),
             cork: AtomicU32::new(0),
             drop_on_d: false,
-            redir: SharedRegistryLock::new(None),
+            redir: IrqSafeSpinLock::new(None),
             runs: AtomicU32::new(0),
         }
     }
@@ -813,7 +813,7 @@ kernel_test_in!("net/sockmap", smoke_skmsg_link_and_unlink_programs);
 /// A socket that lets go of the reference in `me` while it sends, as a
 /// close(2) on another CPU would.
 struct Closing {
-    me: SharedRegistryLock<Option<Arc<Closing>>>,
+    me: IrqSafeSpinLock<Option<Arc<Closing>>>,
     sent: AtomicBool,
     drain: Arc<TheDrain>,
 }
@@ -872,7 +872,7 @@ fn smoke_skmsg_last_reference_waits_for_work() -> TestResult {
         destroyed: AtomicBool::new(false),
     });
     let closing = Arc::new(Closing {
-        me: SharedRegistryLock::new(None),
+        me: IrqSafeSpinLock::new(None),
         sent: AtomicBool::new(false),
         drain: Arc::clone(&the_drain),
     });

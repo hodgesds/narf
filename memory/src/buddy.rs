@@ -82,6 +82,7 @@
 // the pages that WOULD be migratable so the accounting is already in
 // place for that future work.
 
+#[cfg(any(test, feature = "kernel-test"))]
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -683,16 +684,26 @@ impl FrameStateIndex {
             return false;
         };
         if root.get().is_none() {
-            let mut entries: Vec<OnceLock<StateSection>> = Vec::new();
-            if entries.try_reserve_exact(STATE_TABLE_LEN).is_err() {
-                return false;
+            // TCB-arena table: hot-add can install sections from a
+            // domain, and this registry is read from every scope.
+            // A racing installer may publish its table first; this
+            // one then stays leaked and theirs is used below.
+            // Callers serialize section installation (boot is
+            // single-threaded, hot-add holds the hot-plug registry
+            // lock), so that is a theoretical 98 KiB.
+            let mut entries = narf_lib::tcb_arena::TcbVec::new();
+            entries.reserve(STATE_TABLE_LEN);
+            for _ in 0..STATE_TABLE_LEN {
+                entries.push(OnceLock::new());
             }
-            entries.resize_with(STATE_TABLE_LEN, OnceLock::new);
-            // A racing installer may publish its table first; this one then
-            // stays leaked and theirs is used below. Callers serialize section
-            // installation (boot is single-threaded, hot-add holds the
-            // hot-plug registry lock), so that is a theoretical 98 KiB.
-            let table: StateTable = Box::leak(entries.into_boxed_slice());
+            let table: StateTable = {
+                let ptr = entries.as_slice() as *const [OnceLock<StateSection>];
+                core::mem::forget(entries);
+                // SAFETY: leaked TcbVec buffer, never freed or
+                // grown after this point; the slice is its exact
+                // length.
+                unsafe { &*ptr }
+            };
             let _ = root.set(table);
         }
         let Some(table) = root.get().copied() else {
@@ -1195,6 +1206,13 @@ pub struct BuddyZone {
     /// mobility is the anti-fragmentation mechanism: unmovable and
     /// movable free blocks are kept in separate pools so they don't
     /// checkerboard each other's contiguous regions.
+    /// TCB-arena leftover, justified: `reserve_growth_capacity`
+    /// pre-reserves the pessimistic physical bound for every list
+    /// once at boot (FRAME, bump allocator), and hotplug donation
+    /// is gated by `can_donate_without_growth`, so no list ever
+    /// grows — in any domain — after boot. Growing one through
+    /// the arena under the zone lock would also recurse:
+    /// arena chunk carve takes the frame allocator.
     free_lists: [[Vec<u64>; NUM_ORDERS]; NUM_MIGRATE_TYPES],
     /// Total frames in this zone (free + allocated). For stats.
     total_frames: usize,

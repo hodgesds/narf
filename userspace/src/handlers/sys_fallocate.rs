@@ -31,7 +31,6 @@ use super::*;
 /// to "fall back to writing zeroes" — took the slow path for what is really
 /// a caller bug.
 pub(crate) fn sys_fallocate(ctx: &mut dyn TrapContext) {
-
     let args = *ctx.args();
     let fd = args.arg0 as u32;
     let mode = args.arg1;

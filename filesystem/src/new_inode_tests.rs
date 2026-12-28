@@ -11,7 +11,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::procfs::poll_once;
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
@@ -62,7 +62,7 @@ impl FileOps for PlainFile {
 /// A directory with room for the one file `f`.
 struct PlainDir {
     answer: Option<FsError>,
-    file: SharedRegistryLock<Option<Arc<PlainFile>>>,
+    file: IrqSafeSpinLock<Option<Arc<PlainFile>>>,
 }
 
 impl DirOps for PlainDir {
@@ -101,7 +101,7 @@ fn smoke_fs_create_with_attrs_gives_them_or_no_file() -> TestResult {
     for (answer, want) in cases {
         let dir = PlainDir {
             answer,
-            file: SharedRegistryLock::new(None),
+            file: IrqSafeSpinLock::new(None),
         };
         let Some(made) = poll_once(dir.create_with_attrs("f", 0o4755, 1000, 1000)) else {
             return TestResult::Fail("the create did not end");

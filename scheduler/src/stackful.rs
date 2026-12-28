@@ -6,7 +6,7 @@
 //!
 //! Spec: `scheduler/specification/preemption.md`.
 //!
-//! Wraps a `Pin<Box<dyn Future>>` with a dedicated kernel stack
+//! Wraps an arena-boxed future with a dedicated kernel stack
 //! plus a saved `KernelContext`, so the future's `poll()` runs on
 //! the task's own stack instead of the executor's. Timer traps can switch the
 //! live continuation back to the executor on x86_64 and aarch64.
@@ -63,6 +63,7 @@ use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::{TcbArc, TcbBox};
 
 use narf_memory::kstack::KernelStack;
 
@@ -961,7 +962,7 @@ pub fn __reset_user_own_stack_for_test() {
         let target = direct.target.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !target.is_null() {
             // SAFETY: the direct-target slot owns one Arc strong reference.
-            let cell = unsafe { Arc::from_raw(target) };
+            let cell = unsafe { crate::WakeRef::from_raw(target) };
             crate::release_direct_handoff_target(&cell, false);
         }
     }
@@ -2218,7 +2219,7 @@ unsafe fn try_direct_handoff(
     }
     narf_lib::sync::without_interrupts(|| {
         let urgent = crate::take_urgent_wake_cell(cpu);
-        let fallback = |cell: &Arc<crate::WakeCell>| crate::fallback_urgent_wake(cell);
+        let fallback = |cell: &crate::WakeRef| crate::fallback_urgent_wake(cell);
         // SAFETY: caller supplies the live current stackful task.
         let source_ref = unsafe { &*source };
         let Some(source_cell) = task_wake_cell(source_ref) else {
@@ -2376,7 +2377,7 @@ unsafe fn try_direct_handoff(
             target.reason == crate::policy::DispatchReason::Wakeup,
             Ordering::Relaxed,
         );
-        let target_raw = Arc::into_raw(target.cell.clone()).cast_mut();
+        let target_raw = crate::WakeRef::into_raw(target.cell.clone()).cast_mut();
         let old = direct_state.target.swap(target_raw, Ordering::AcqRel);
         debug_assert!(old.is_null(), "nested direct target publication");
         direct_state.active.store(true, Ordering::Release);
@@ -2577,7 +2578,7 @@ unsafe fn try_direct_return_to_root(
             Err(()) => return false,
         };
         if let Some(cell) = urgent {
-            if !core::ptr::eq(Arc::as_ptr(&cell), root_cell) {
+            if !core::ptr::eq(cell.as_ptr(), root_cell) {
                 // A target other than the root still takes the bounded executor
                 // path. Restore its exact hint and kick its authoritative home;
                 // the original wake may have deferred that kick for a possible
@@ -2645,7 +2646,7 @@ fn complete_direct_return(cpu: usize) {
         return;
     }
     // SAFETY: the slot owned exactly one strong reference.
-    let cell = unsafe { Arc::from_raw(ptr) };
+    let cell = unsafe { crate::WakeRef::from_raw(ptr) };
     let task = cell.stackful.load(Ordering::Acquire);
     let completed = if task.is_null() {
         false
@@ -3300,12 +3301,12 @@ const fn zeroed_trap_frame() -> TrapFrame {
 
 /// A future + the kernel-side context to run it on its own stack.
 ///
-/// Built around `Pin<Box<dyn Future>>` so existing async functions
+/// Built around an arena-boxed future so existing async functions
 /// continue to compile against this without rewrite. The
 /// "stackful" aspect is the *poll* layer: the executor switches
 /// to a dedicated stack before calling `future.poll(cx)`.
 pub struct KernelTask {
-    user_scheduling: Option<alloc::sync::Arc<crate::user_policy::UserControl>>,
+    user_scheduling: Option<TcbArc<crate::user_policy::UserControl>>,
     /// The CPU's interrupt cycles when this slice started, so that the time
     /// interrupts took since then is not counted as the task's.
     slice_irq_start: AtomicU64,
@@ -3314,7 +3315,7 @@ pub struct KernelTask {
     last_cpu: AtomicU32,
     /// The future being driven. Pinned in a Box so its address is
     /// stable across poll calls.
-    future: Pin<Box<dyn Future<Output = ()> + Send>>,
+    future: crate::tcb::ArenaFuture,
     /// Per-task kernel stack: a guarded vmapped [`KernelStack`] (unmapped VA
     /// below and above). Size captured at `new()` time; stacks don't grow.
     stack: KernelStack,
@@ -3341,11 +3342,11 @@ pub struct KernelTask {
     /// `domain_heap` window and misfires `block::encrypted`'s assertion,
     /// silently in both cases.
     #[cfg(feature = "native-ring")]
-    domain_byte: Arc<crate::authority::DomainState>,
+    domain_byte: TcbArc<crate::authority::DomainState>,
     #[cfg(not(feature = "native-ring"))]
     domain_byte: core::sync::atomic::AtomicU8,
     #[cfg(feature = "native-ring")]
-    authority: Option<Arc<crate::CallerAuthority>>,
+    authority: Option<TcbArc<crate::CallerAuthority>>,
     /// Declared domain whose hardware scope `task_body_rust`
     /// enters around each poll (`StackfulOptions::declared_domain`),
     /// or `None` for a task that only reports a domain. Spawn-time
@@ -3533,7 +3534,7 @@ pub struct KernelTask {
     /// Owning scheduler wake cell. Its raw `stackful` back-pointer is cleared
     /// synchronously before this task is retired, while this Arc keeps the
     /// cell and direct address-space owner alive across a handoff.
-    wake_cell: narf_lib::sync::IrqSafeSpinLock<Option<Arc<crate::WakeCell>>>,
+    wake_cell: narf_lib::sync::IrqSafeSpinLock<Option<crate::WakeRef>>,
     /// Borrow-only hot-path view of `wake_cell`. Direct handoff already pins
     /// the root/target KernelTask, so taking the ownership lock and cloning the
     /// Arc at each switch would add three unnecessary locked/refcounted pairs.
@@ -3570,7 +3571,7 @@ impl KernelTask {
     /// Allocate a stack + initial context for `future`. The first
     /// `poll_to_yield` call hands control to `trampoline_entry`,
     /// which calls `task_body_rust` with `self` in `r15`.
-    pub fn new<F>(future: F) -> Box<Self>
+    pub fn new<F>(future: F) -> TcbBox<Self>
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -3580,7 +3581,7 @@ impl KernelTask {
     /// Same as `new` but with a custom stack size. Must be ≥ 4 KiB
     /// (one page), ≤ `KSTACK_MAX_BYTES` (128 KiB) and 16-byte aligned.
     /// Caller-driven for drivers that genuinely need deeper stacks.
-    pub fn with_stack_size<F>(future: F, stack_bytes: usize) -> Box<Self>
+    pub fn with_stack_size<F>(future: F, stack_bytes: usize) -> TcbBox<Self>
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -3604,7 +3605,7 @@ impl KernelTask {
         future: F,
         stack_bytes: usize,
         domain: narf_lib::id::DomainId,
-    ) -> Box<Self>
+    ) -> TcbBox<Self>
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -3622,7 +3623,7 @@ impl KernelTask {
     /// [`try_acquire_kernel_stack`] hands it out. Inlined, so that a large
     /// `future` is not copied once more on the way.
     #[inline(always)]
-    fn on_stack<F>(future: F, mut stack: KernelStack) -> Box<Self>
+    fn on_stack<F>(future: F, mut stack: KernelStack) -> TcbBox<Self>
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -3646,11 +3647,11 @@ impl KernelTask {
 
         // We'll fill in ctx after the Box exists (need its
         // address). Start with a placeholder.
-        let mut me = Box::new(KernelTask {
+        let mut me = TcbBox::new(KernelTask {
             user_scheduling: None,
             slice_irq_start: AtomicU64::new(0),
             last_cpu: AtomicU32::new(u32::MAX),
-            future: Box::pin(future),
+            future: crate::tcb::ArenaFuture::new(future),
             stack,
             // Default: free the stack to the buddy on drop. Set true only on
             // the RCU reclaim path, which is the sole point the stack is
@@ -3659,7 +3660,7 @@ impl KernelTask {
             stack_wait: AtomicPtr::new(core::ptr::null_mut()),
             // A fresh task has no scope open, so it reports FRAME.
             #[cfg(feature = "native-ring")]
-            domain_byte: Arc::new(crate::authority::DomainState::new(
+            domain_byte: TcbArc::new(crate::authority::DomainState::new(
                 narf_lib::id::DomainId::FRAME,
                 true,
             )),
@@ -4431,9 +4432,9 @@ impl KernelTask {
 }
 
 impl KernelTask {
-    fn bind_wake_cell(&self, cell: Arc<crate::WakeCell>) {
+    fn bind_wake_cell(&self, cell: crate::WakeRef) {
         let me = self as *const KernelTask as *mut KernelTask;
-        let cell_ptr = Arc::as_ptr(&cell).cast_mut();
+        let cell_ptr = cell.as_ptr().cast_mut();
         cell.stackful.store(me, Ordering::Release);
         *self.wake_cell.lock() = Some(cell);
         self.wake_cell_ptr.store(cell_ptr, Ordering::Release);
@@ -4771,7 +4772,7 @@ extern "C" fn task_body_rust(task: *mut KernelTask) -> ! {
             // task-owned slot. This lexical scope ends the `Context` borrow
             // before the normal-return destroy below.
             let mut cx = Context::from_waker(unsafe { &*waker });
-            task.future.as_mut().poll(&mut cx)
+            task.future.poll(&mut cx)
         };
         task.drop_active_poll_waker();
         match result {
@@ -6610,7 +6611,7 @@ pub struct StackfulAdapter {
     // `ManuallyDrop` so the reclaim path can move the `Box<KernelTask>` out
     // and hand it to RCU for deferred free instead of dropping it inline —
     // see `impl Drop for StackfulAdapter`.
-    inner: core::mem::ManuallyDrop<Box<KernelTask>>,
+    inner: core::mem::ManuallyDrop<TcbBox<KernelTask>>,
 }
 
 impl Drop for StackfulAdapter {
@@ -6639,7 +6640,11 @@ impl Drop for StackfulAdapter {
         // buddy. No other `KernelTask` free path sets this, so a stack can only
         // re-enter the cache once it is safe.
         task.mark_stack_recyclable();
-        narf_rcu::retire_box(task);
+        // The task payload and its future are arena storage; the
+        // RCU deferral wraps the arena box in a heap box purely
+        // as the retire vehicle (the wrapper/header allocation
+        // is the RCU crate's, named in the census).
+        narf_rcu::retire_box(Box::new(task));
     }
 }
 
@@ -6705,7 +6710,7 @@ impl StackfulAdapter {
         }
     }
 
-    fn configured(mut task: Box<KernelTask>, opts: crate::StackfulOptions) -> Self {
+    fn configured(mut task: TcbBox<KernelTask>, opts: crate::StackfulOptions) -> Self {
         task.set_declared_domain(opts.declared_domain);
         let inner = core::mem::ManuallyDrop::new(task);
         let me = Self { inner };
@@ -6724,7 +6729,7 @@ impl StackfulAdapter {
     pub(crate) fn with_user_scheduling<F>(
         future: F,
         opts: crate::StackfulOptions,
-        control: alloc::sync::Arc<crate::user_policy::UserControl>,
+        control: TcbArc<crate::user_policy::UserControl>,
     ) -> Self
     where
         F: Future<Output = ()> + Send + 'static,
@@ -11024,7 +11029,6 @@ pub mod tests {
     /// runqueue_ns by it.
     #[cfg(target_arch = "x86_64")]
     fn smoke_slice_start_counts_a_dispatch() -> TestResult {
-        use alloc::sync::Arc;
         struct ReadyImmediately;
         impl Future for ReadyImmediately {
             type Output = ();
@@ -11033,7 +11037,7 @@ pub mod tests {
             }
         }
         let cpu = this_cpu();
-        let cputime = Arc::new(crate::cputime::TaskCputime::new());
+        let cputime = TcbArc::new(crate::cputime::TaskCputime::new());
         let cell = crate::new_wake_cell_with_cputime(
             crate::TaskId(24001),
             cpu as u32,
@@ -11064,7 +11068,6 @@ pub mod tests {
     /// double-charge them either.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn smoke_slice_start_feeds_wait_time() -> TestResult {
-        use alloc::sync::Arc;
         struct ReadyImmediately;
         impl Future for ReadyImmediately {
             type Output = ();
@@ -11073,7 +11076,7 @@ pub mod tests {
             }
         }
         let cpu = this_cpu();
-        let cputime = Arc::new(crate::cputime::TaskCputime::new());
+        let cputime = TcbArc::new(crate::cputime::TaskCputime::new());
         let cell = crate::new_wake_cell_with_cputime(
             crate::TaskId(24002),
             cpu as u32,
@@ -11124,7 +11127,6 @@ pub mod tests {
     /// the loop would have its wait charged twice (once per feed).
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn smoke_slice_start_does_not_double_count_executor_dispatch() -> TestResult {
-        use alloc::sync::Arc;
         struct ReadyImmediately;
         impl Future for ReadyImmediately {
             type Output = ();
@@ -11133,7 +11135,7 @@ pub mod tests {
             }
         }
         let cpu = this_cpu();
-        let cputime = Arc::new(crate::cputime::TaskCputime::new());
+        let cputime = TcbArc::new(crate::cputime::TaskCputime::new());
         let cell = crate::new_wake_cell_with_cputime(
             crate::TaskId(24003),
             cpu as u32,
@@ -11181,7 +11183,7 @@ pub mod tests {
     fn smoke_wait_time_starts_at_switch_out() -> TestResult {
         use alloc::sync::Arc;
         struct RunnableWhileRunning {
-            cell: Arc<crate::WakeCell>,
+            cell: crate::WakeRef,
             woken: bool,
             stopped: Arc<AtomicU64>,
         }
@@ -11204,7 +11206,7 @@ pub mod tests {
         const WAIT_NS: u64 = 2_000_000;
         let cpu = this_cpu();
         for woken in [true, false] {
-            let cputime = Arc::new(crate::cputime::TaskCputime::new());
+            let cputime = TcbArc::new(crate::cputime::TaskCputime::new());
             let cell = crate::new_wake_cell_with_cputime(
                 crate::TaskId(24004),
                 cpu as u32,
@@ -11250,7 +11252,7 @@ pub mod tests {
             crate::TaskId(24005),
             this_cpu() as u32,
             false,
-            alloc::sync::Arc::new(crate::cputime::TaskCputime::new()),
+            TcbArc::new(crate::cputime::TaskCputime::new()),
         );
         cell.flag.store(true, Ordering::Release);
         let task = KernelTask::new(core::future::pending());
