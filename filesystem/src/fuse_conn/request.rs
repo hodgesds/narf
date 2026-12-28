@@ -254,6 +254,7 @@ impl FuseConnection {
         end: Option<BackgroundEnd>,
     ) {
         let unique = wire_unique(&message);
+        let message = TcbVec::from(message);
         let background = Background {
             sizes,
             end,
@@ -271,7 +272,7 @@ impl FuseConnection {
                 } else {
                     self.background_deferred
                         .lock()
-                        .push_back((message.into_iter().collect(), background));
+                        .push_back((message, background));
                 }
                 None
             }
@@ -291,6 +292,7 @@ impl FuseConnection {
         bodies: Vec<Vec<u8>>,
     ) -> Vec<Result<Vec<u8>, FsError>> {
         self.admit().await.ok();
+        let mut answers = Vec::with_capacity(bodies.len());
         let slots: ReplySlots = Arc::new(IrqSafeSpinLock::new(
             core::iter::repeat_with(|| None)
                 .take(bodies.len())
@@ -307,11 +309,10 @@ impl FuseConnection {
         }
         let done = || slots.lock().iter().all(Option::is_some);
         let _ = self.wait_until(&self.request_wait, &done).await;
-        let mut slots = slots.lock();
-        slots
-            .iter_mut()
-            .map(|slot| slot.take().unwrap_or(Err(FsError::Interrupted)))
-            .collect()
+        for slot in slots.lock().iter_mut() {
+            answers.push(slot.take().unwrap_or(Err(FsError::Interrupted)));
+        }
+        answers
     }
 
     /// End the background requests of a connection that is gone.
@@ -346,18 +347,14 @@ impl FuseConnection {
         }
         // The daemon is told of a signal after it has read the request again.
         (self.interrupts.lock()).retain(|&unique| !again.contains_key(&request_of(unique)));
+        let again = Vec::from_iter(again.into_values());
         {
             let mut pending = self.pending.lock();
             // `disconnect` clears the queue, and has ended the callers.
             if !self.is_connected() {
                 return;
             }
-            for message in again
-                .into_values()
-                .collect::<alloc::vec::Vec<_>>()
-                .into_iter()
-                .rev()
-            {
+            for message in again.into_iter().rev() {
                 pending.push_front(message);
             }
         }

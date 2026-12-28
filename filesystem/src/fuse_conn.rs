@@ -1761,13 +1761,13 @@ impl FuseConnection {
             ..Default::default()
         };
         self.replies.lock().insert(unique, slot);
-        self.queue_request(message);
+        self.queue_request(message.into());
     }
 
     /// Enqueue an operation whose reply will not be awaited.
     pub(crate) fn submit_noreply(&self, opcode: FuseOpcode, nodeid: u64, body: &[u8]) {
         let unique = self.alloc_unique();
-        self.queue_request(encode(request_context(), opcode, unique, nodeid, &[body]));
+        self.queue_request(encode(request_context(), opcode, unique, nodeid, &[body]).into());
     }
 
     /// Enqueue a reply-bearing operation whose caller cannot await it (for
@@ -1794,7 +1794,7 @@ impl FuseConnection {
                 break;
             };
             active.insert(wire_unique(&request), background);
-            pending.push_back(request.into_iter().collect());
+            pending.push_back(request);
             promoted = true;
         }
         drop(pending);
@@ -1806,9 +1806,11 @@ impl FuseConnection {
     }
 
     /// `fuse_dev_queue_req`: append one request for the daemon, then wake
-    /// the daemon's `/dev/fuse` waiters (`wake_up(&fiq->waitq)`).
-    fn queue_request(&self, request: Vec<u8>) {
-        self.pending.lock().push_back(request.into_iter().collect());
+    /// the daemon's `/dev/fuse` waiters (`wake_up(&fiq->waitq)`). A request
+    /// carries as much as a program writes, so it comes in the form that the
+    /// queue keeps: nothing is copied under the lock.
+    fn queue_request(&self, request: TcbVec<u8>) {
+        self.pending.lock().push_back(request);
         self.request_wait.wake(POLL_IN);
     }
 
@@ -1911,9 +1913,8 @@ impl FuseConnection {
             return;
         }
         let request = request_of(header.unique);
-        self.delivered
-            .lock()
-            .insert(request, message.into_iter().collect());
+        let message = message.into();
+        self.delivered.lock().insert(request, message);
         let interrupted = |slot: &FuseReplySlot| slot.interrupted;
         let told = self.replies.lock().get(&request).map(interrupted);
         if told == Some(true) {
@@ -1965,11 +1966,11 @@ impl FuseConnection {
                 self.notify_replies
                     .fetch_sub(front.len(), Ordering::Relaxed);
             }
-            let request = pending.pop_front().map(|r| r.as_slice().to_vec());
-            if fits {
-                return Ok(request);
-            }
+            let request = pending.pop_front();
             drop(pending);
+            if fits {
+                return Ok(request.map(Vec::from));
+            }
             let value_too_long = header.opcode == FuseOpcode::Setxattr as u32;
             self.end_unread(&header, if value_too_long { E2BIG } else { EIO });
             pending = self.pending.lock();
@@ -2113,6 +2114,7 @@ impl FuseConnection {
             .map_err(|_| FsError::OutOfMemory)?;
         request.extend_from_slice(&pod_as_bytes(&input));
         request.extend_from_slice(data);
+        let request = TcbVec::from(request);
         {
             let mut pending = self.pending.lock();
             if !self.is_connected() {
@@ -2124,7 +2126,7 @@ impl FuseConnection {
             }
             self.notify_replies
                 .store(queued + request.len(), Ordering::Relaxed);
-            pending.push_back(request.into_iter().collect());
+            pending.push_back(request);
         }
         self.request_wait.wake(POLL_IN);
         Ok(())

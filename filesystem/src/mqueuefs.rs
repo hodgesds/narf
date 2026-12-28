@@ -656,16 +656,15 @@ pub fn send(
     if bytes.len() > file.queue.msgsize as usize {
         return Err(MqueueError::MessageTooLarge);
     }
+    // Up to `mq_msgsize`: copied before the lock is taken.
+    let bytes = TcbVec::from(bytes);
     let mut state = file.queue.state.lock();
     if state.messages.len() >= file.queue.maxmsg as usize {
         return Err(MqueueError::WouldBlock);
     }
     let was_empty = state.messages.is_empty();
     state.queued_bytes += bytes.len();
-    state.messages.push(Message {
-        priority,
-        bytes: bytes.into_iter().collect(),
-    });
+    state.messages.push(Message { priority, bytes });
     let notification = if was_empty {
         state.notification.take()
     } else {
