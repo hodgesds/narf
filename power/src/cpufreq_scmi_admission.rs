@@ -19,7 +19,8 @@
 //! policies, what frequency table each exposes (levels mapped
 //! through the domain's level->frequency description), and
 //! whether level changes may use the fast channel. The SCMI
-//! transport wiring slice feeds it protocol responses.
+//! driver (`drivers/platform/src/scmi_perf.rs`) feeds it
+//! protocol responses.
 //!
 //! An admitted domain also gives its CPUs an energy model
 //! ([`ScmiPolicy::register_energy_model`]): the firmware knows the power of
@@ -29,8 +30,8 @@ use narf_lib::cpumask::CpuMask;
 
 use crate::energy_model::{register_perf_domain, ActivePower, EmError, Source};
 
-/// Maximum performance levels retained per domain.
-pub const MAX_SCMI_LEVELS: usize = 32;
+/// Maximum performance levels retained per domain (`MAX_OPPS`).
+pub const MAX_SCMI_LEVELS: usize = 64;
 
 /// One performance level as SCMI describes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -427,12 +427,18 @@ a model, no devfreq devices.
 | Intel hybrid parts (`hybrid_capacity.rs`) | `hybrid_register_perf_domain` | with the capacities |
 | Devicetree operating points (`energy_model/opp.rs`) | `dev_pm_opp_of_register_em` | aarch64 boot (`Stage::Late`) |
 | ACPI `_CPC`, `_PSD` and the MADT's efficiency classes (`energy_model/cppc.rs`) | `cppc_cpufreq_register_em` | aarch64 boot (`Stage::Late`) |
-| SCMI performance domains (`cpufreq_scmi_admission.rs`) | `scmi_cpufreq_register_em` | by the SCMI driver, which NARF does not have |
+| SCMI performance domains (`cpufreq_scmi_admission.rs`) | `scmi_cpufreq_register_em` | when the SCMI node binds (`drivers/platform/src/scmi_perf.rs`, `Stage::Device`) |
 
 In Linux the last three are asked for by the cpufreq driver. NARF has none on
 aarch64, so there the tables are made, and no governor follows the load, which
-energy aware scheduling needs. The power of an operating point is its
-`opp-microwatt`, or `dynamic-power-coefficient * V^2 * f`. On a machine with ACPI
+energy aware scheduling needs. SCMI comes first: its CPUs keep that model. The
+devicetree says which domain a CPU is in (`clocks`, or `power-domains` with the
+name `perf`), and an `opp-shared` table can join domains; the firmware gives the
+levels, their power and its unit, without which there is no model. An SCMI node
+binds once the driver of its mailbox has registered a doorbell.
+
+The power of an operating point is its `opp-microwatt`, or
+`dynamic-power-coefficient * V^2 * f`. On a machine with ACPI
 the `_CPC` gives the capacities too (`topology_init_cpu_capacity_cppc`). It is read
 from integers and memory; a register in a PCC subspace cannot be read, and leaves
 every CPU at 1024 with no model. Where the highest performance of a `_CPC` rounds
@@ -838,7 +844,8 @@ registration re-resolve on late load (Linux cpu-drivers.rst §1.2),
 and the kind-vs-hardware `-ENODEV` check. The `_PSS` backend is
 still a stub (`read_pss_package` returns `None`, `write_desired_pss`
 is a deferred no-op) and is not a module candidate until the backend
-is real. There is no aarch64 cpufreq backend and no SCMI transport;
+is real. There is no aarch64 cpufreq backend: of SCMI's performance
+protocol only discovery is there, for the energy model (§3.2);
 an ARM driver needs a different export set, designed when a backend
 exists.
 
@@ -2235,8 +2242,8 @@ registration, suspend pass) → device mutex (passive parent before child)
 the next update, that work, or `flush_pending_update` (which the
 `min_freq` / `max_freq` stores call before returning) applies it.
 LINUX-GAP: NARF drives no devfreq-capable hardware (no SoC GPU, memory
-controller, bus monitor, interconnect, and no SCMI transport or perf
-driver: `narf-scmi` holds only traits), so no device registers outside
+controller, bus monitor, interconnect, and no driver for the SCMI
+performance domains of devices), so no device registers outside
 kernel tests and `/sys/class/devfreq` stays empty; no cpufreq backend
 installs a `CpufreqSource` (no CPU OPP tables), so a CPU-following passive
 device fails with `-EPROBE_DEFER`; class devices have no `power/` group;

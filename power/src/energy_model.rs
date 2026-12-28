@@ -22,7 +22,8 @@
 //!
 //! - the devicetree's operating points ([`opp`]),
 //! - ACPI's CPPC with the efficiency classes of the MADT ([`cppc`]),
-//! - SCMI's performance domains ([`crate::cpufreq_scmi_admission`]),
+//! - SCMI's performance domains ([`crate::cpufreq_scmi_admission`], from
+//!   `drivers/platform/src/scmi_perf.rs`),
 //! - Intel's hybrid processors (`hybrid_capacity`).
 //!
 //! A source without power figures gives the cost itself (an artificial model).
@@ -498,9 +499,12 @@ pub(crate) fn init() {
 }
 
 /// Models of the CPUs as the firmware of an Arm machine describes them: ACPI's,
-/// or else the devicetree's. In Linux their cpufreq driver does this.
+/// or else the devicetree's. In Linux their cpufreq driver does this. CPUs that
+/// SCMI gave a model keep it: those only follow the capacities, which came
+/// later.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn register_firmware() {
+    check_capacity_update();
     if narf_acpi::madt_gic::discovered().is_some_and(|madt| cppc::register_acpi(&madt)) {
         return;
     }
