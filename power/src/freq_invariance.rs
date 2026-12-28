@@ -203,6 +203,8 @@ fn measure(cpu: usize) -> Option<u32> {
     // The counts are kept for `/proc/cpuinfo` even when the scheduler does
     // not scale by them, as `arch_scale_freq_tick` keeps them.
     let counts = tick_counts(cpu);
+    // Linux has a hook of its own for this (`cpufreq_update_util`).
+    crate::hwp_boost::tick();
     let turbo = TURBO_RATIO.load(Ordering::Relaxed);
     if turbo == 0 {
         // `disable_freq_invariance_workfn` sets every CPU back.

@@ -99,6 +99,7 @@ pub mod cache_allocation;
 pub mod cgroup;
 mod core_sched;
 pub mod cpu_capacity;
+pub mod cpu_hotplug;
 pub mod cpu_lifecycle;
 pub mod cputime;
 #[cfg(feature = "kernel-test")]
@@ -3825,6 +3826,8 @@ pub(crate) fn clear_need_resched(cpu: usize) {
 // with another running task while a whole core is idle (`group_smt_balance`).
 // There the idle CPU's balance pass finds nothing to detach and has the busy
 // CPU's stopper push its running task (`rq->active_balance`, `rq->push_cpu`).
+// The third case, a task that needs a bigger CPU, is `cpu_capacity::misfit`'s,
+// which has the move done here.
 //
 // Here the busy CPU decides on its own tick, where Linux also evaluates the
 // trigger (`nohz_balancer_kick`: `sched_asym(sd, i, cpu)` over the idle CPUs,
@@ -3847,6 +3850,8 @@ struct ActiveBalance {
     failed: AtomicU32,
     /// The running task the pending push names.
     task: AtomicU64,
+    /// The pending push is for [`cpu_capacity::misfit`].
+    misfit: AtomicBool,
     /// The tick does not look again before this cycle count.
     next: AtomicU64,
 }
@@ -3856,6 +3861,7 @@ static ACTIVE_BALANCE: [ActiveBalance; narf_lib::percpu::MAX_CPUS] = [const {
         push_cpu: AtomicU32::new(0),
         failed: AtomicU32::new(0),
         task: AtomicU64::new(0),
+        misfit: AtomicBool::new(false),
         next: AtomicU64::new(0),
     }
 }; narf_lib::percpu::MAX_CPUS];
@@ -3889,6 +3895,10 @@ fn active_balance_from_tick(cpu: usize) {
         // The named task no longer runs here (it exited, or handed the
         // CPU to another task): the decision was about a task running alone.
         state.push_cpu.store(0, Ordering::Relaxed);
+    }
+    if !topology.asym_packing() && !topology.smt_active() {
+        // What is left of it is `cpu_capacity::misfit`'s.
+        return;
     }
     let now = narf_time::now_cycles();
     if now < state.next.load(Ordering::Relaxed) {
@@ -3939,11 +3949,7 @@ fn active_balance_from_tick(cpu: usize) {
     let push = if candidates.is_empty() {
         None
     } else {
-        with_placement_view(|view| {
-            topology
-                .active_balance_target(cpu, candidates, view)
-                .or_else(|| misfit_push(cpu, candidates, now, view))
-        })
+        with_placement_view(|view| topology.active_balance_target(cpu, candidates, view))
     };
     let Some(push) = push else {
         // Linux `out_balanced`.
@@ -3961,29 +3967,19 @@ fn active_balance_from_tick(cpu: usize) {
         }
     }
     state.task.store(task, Ordering::Relaxed);
+    state.misfit.store(false, Ordering::Relaxed);
     state.push_cpu.store(push.dst as u32 + 1, Ordering::Release);
     NEED_RESCHED[cpu].store(true, Ordering::Release);
 }
 
-/// Where the task running alone on `cpu`, this CPU, goes when it needs a bigger
-/// one (Linux `check_misfit_status` in `nohz_balancer_kick`, and what the
-/// balance pass that it asks for then does).
-fn misfit_push(
-    cpu: usize,
-    candidates: CpuMask,
-    now: u64,
-    view: &topology::CpuView<'_>,
-) -> Option<ActivePush> {
-    let topology = topology::current();
-    if !topology.asym_capacity() {
-        return None;
-    }
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    let need = stackful::current_fair_need()?;
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let need = cpu_capacity::Need::unclamped(0);
-    let capacity_of = |cpu: usize| cpu_capacity::capacity_of(cpu, now);
-    topology.misfit_target(cpu, &need, candidates, &capacity_of, view)
+/// Have the executor of `cpu`, this CPU, move the running `task` to `dst`,
+/// which has more capacity for it. From the tick, with no push pending.
+fn push_misfit(cpu: usize, task: u64, dst: usize) {
+    let state = &ACTIVE_BALANCE[cpu];
+    state.task.store(task, Ordering::Relaxed);
+    state.misfit.store(true, Ordering::Relaxed);
+    state.push_cpu.store(dst as u32 + 1, Ordering::Release);
+    NEED_RESCHED[cpu].store(true, Ordering::Release);
 }
 
 /// Whether a push is pending on `cpu` for its running task `current`: the
@@ -3995,10 +3991,17 @@ fn active_push_pending(cpu: usize, current: u64) -> bool {
     state.push_cpu.load(Ordering::Relaxed) != 0 && state.task.load(Ordering::Relaxed) == current
 }
 
-/// Take `cpu`'s pending push: all of it, or only one naming `task`. Returns
-/// the task and the destination. Interrupts are masked for the pair, which
-/// this CPU's tick writes.
-fn take_active_push(cpu: usize, task: Option<u64>) -> Option<(u64, usize)> {
+/// What a CPU's tick has decided about its running task.
+#[derive(Copy, Clone)]
+struct PendingPush {
+    task: u64,
+    dst: usize,
+    misfit: bool,
+}
+
+/// Take `cpu`'s pending push: all of it, or only one naming `task`. Interrupts
+/// are masked for its words, which this CPU's tick writes.
+fn take_active_push(cpu: usize, task: Option<u64>) -> Option<PendingPush> {
     let state = ACTIVE_BALANCE.get(cpu)?;
     if state.push_cpu.load(Ordering::Relaxed) == 0 {
         return None;
@@ -4010,28 +4013,42 @@ fn take_active_push(cpu: usize, task: Option<u64>) -> Option<(u64, usize)> {
             return None;
         }
         state.push_cpu.store(0, Ordering::Relaxed);
-        Some((named, dst as usize - 1))
+        Some(PendingPush {
+            task: named,
+            dst: dst as usize - 1,
+            misfit: state.misfit.load(Ordering::Relaxed),
+        })
     })
 }
 
 /// Whether `slot` may be pushed to `dst` now. The destination is checked
 /// again because the decision is a tick old: it must still be an idle CPU on
-/// an idle core, so two sources that chose it do not both land there. The
+/// an idle core, so two sources that chose it do not both land there. For a
+/// misfit the CPU alone has to be idle ([`cpu_capacity::misfit::may_take`]). The
 /// task passes what an idle thief's steal requires of it, except the
 /// cache-hot test, which a running task always fails and Linux's active
 /// balance skips (`LBF_ACTIVE_LB`). An idle core takes a task of any cookie
 /// (`sched_core_cookie_match`).
 fn active_push_allowed(
     slot: &TaskSlot,
-    dst: usize,
+    push: PendingPush,
     now: u64,
     strategy: Option<&dyn crate::steal::StealStrategy>,
 ) -> bool {
+    let dst = push.dst;
     let to = CpuId(dst as u32);
+    let free = match push.misfit {
+        true => {
+            let cookie = slot.awake.core_cookie.load(Ordering::Relaxed);
+            cpu_capacity::misfit::may_take(dst, cookie)
+        }
+        false => {
+            cpu_available_idle(dst) && topology::current().is_core_idle(dst, &cpu_sibling_idle)
+        }
+    };
     STEAL_ENABLED.load(Ordering::Acquire)
         && narf_lib::smp::is_online(to.0)
-        && cpu_available_idle(dst)
-        && topology::current().is_core_idle(dst, &cpu_sibling_idle)
+        && free
         && slot.rt_reservation.is_none()
         && !matches!(slot.spec.class, SchedClass::Realtime | SchedClass::Deadline)
         && slot.spec.affinity.allowed.contains(to)
@@ -4046,18 +4063,18 @@ fn active_push_allowed(
 /// was running. A push naming another task stays pending for the next round
 /// ([`run_pending_active_push`]).
 fn active_push_target(cpu: usize, slot: &TaskSlot) -> Option<usize> {
-    let (_, dst) = take_active_push(cpu, Some(slot.id.raw()))?;
+    let push = take_active_push(cpu, Some(slot.id.raw()))?;
     let strategy = crate::steal::snapshot();
     if !active_push_allowed(
         slot,
-        dst,
+        push,
         narf_time::now_cycles(),
         strategy.as_deref().map(|s| &**s),
     ) {
         return None;
     }
     ACTIVE_BALANCE[cpu].failed.store(0, Ordering::Relaxed);
-    Some(dst)
+    Some(push.dst)
 }
 
 /// Executor-round handler for a push still pending on `cpu`: the named task
@@ -4066,7 +4083,7 @@ fn active_push_target(cpu: usize, slot: &TaskSlot) -> Option<usize> {
 /// still eligible, as [`run_pending_migration`] does; drop the request
 /// otherwise (the task slept, exited or was stolen).
 fn run_pending_active_push(cpu: usize) {
-    let Some((task, dst)) = take_active_push(cpu, None) else {
+    let Some(push) = take_active_push(cpu, None) else {
         return;
     };
     let strategy = crate::steal::snapshot();
@@ -4076,8 +4093,8 @@ fn run_pending_active_push(cpu: usize) {
         let mut q = READY[cpu].lock();
         let dq = q.as_mut()?;
         let pos = dq.iter().position(|slot| {
-            slot.id.raw() == task
-                && active_push_allowed(slot, dst, now, strategy.as_deref().map(|s| &**s))
+            slot.id.raw() == push.task
+                && active_push_allowed(slot, push, now, strategy.as_deref().map(|s| &**s))
         })?;
         let slot = dq.remove(pos)?;
         if let Some(scheduler) = scheduler.filter(|p| policy::observes_queue_events(*p)) {
@@ -4093,7 +4110,7 @@ fn run_pending_active_push(cpu: usize) {
     });
     if let Some(slot) = slot {
         ACTIVE_BALANCE[cpu].failed.store(0, Ordering::Relaxed);
-        enqueue_on(dst, slot, policy::TaskEnqueueReason::Migrated);
+        enqueue_on(push.dst, slot, policy::TaskEnqueueReason::Migrated);
     }
 }
 
@@ -4637,6 +4654,29 @@ static FREQ_HINT_HOOK: AtomicUsize = AtomicUsize::new(0);
 /// the cpufreq side does.
 pub fn set_freq_hint_hook(f: fn(CpuId, policy::FreqHint)) {
     FREQ_HINT_HOOK.store(f as usize, Ordering::Release);
+}
+
+/// Who wants to know that a task goes on after a wait for I/O. 0: nobody.
+static IO_WAIT_END_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Have `f` called on a CPU when a task goes on there after it waited for I/O,
+/// as Linux calls `cpufreq_update_util` with `SCHED_CPUFREQ_IOWAIT` when it puts
+/// such a task on a run queue. In the task's context. `f` may not sleep or
+/// allocate.
+pub fn set_io_wait_end_hook(f: fn()) {
+    IO_WAIT_END_HOOK.store(f as usize, Ordering::Release);
+}
+
+/// A task goes on after it waited for I/O.
+#[inline]
+pub(crate) fn note_io_wait_end() {
+    let hook = IO_WAIT_END_HOOK.load(Ordering::Acquire);
+    if hook == 0 {
+        return;
+    }
+    // SAFETY: the only value but 0 is a `fn()`, from `set_io_wait_end_hook`.
+    let f: fn() = unsafe { core::mem::transmute::<usize, fn()>(hook) };
+    f();
 }
 
 /// Deliver a frequency hint for `cpu` to the installed governor hook,
@@ -5257,6 +5297,7 @@ pub(crate) fn kick_idle_balance_from_tick() {
     // A task running alone is moved by its own CPU ([`active_balance_from_tick`]);
     // the rest of this function offers queued work to an idle CPU.
     active_balance_from_tick(cpu);
+    cpu_capacity::misfit::from_tick(cpu);
     refresh_idle_scan(cpu, narf_time::now_cycles());
     if !idle_balance_work_held(cpu) {
         return;
@@ -6259,8 +6300,10 @@ pub fn __reset_queues_for_test() {
         state.push_cpu.store(0, Ordering::Relaxed);
         state.failed.store(0, Ordering::Relaxed);
         state.task.store(0, Ordering::Relaxed);
+        state.misfit.store(false, Ordering::Relaxed);
         state.next.store(0, Ordering::Relaxed);
     }
+    cpu_capacity::misfit::reset_for_test();
     policy::__reset_balance_state_for_test();
     eevdf::__reset_idle_bypass_for_test();
     user_policy::reset_for_test();
@@ -6376,6 +6419,9 @@ struct TaskAffinityEntry {
     /// the child to its cgroup before publishing it). Registration
     /// merges into such an entry instead of dropping its cpuset mask.
     registered: bool,
+    /// The CPUs that its masks name are offline: `affinity` is a stand-in until
+    /// one of them is back (`cpu_hotplug::return_tasks`).
+    displaced: bool,
 }
 
 /// What decides where a task may run besides its own masks.
@@ -6531,6 +6577,7 @@ fn register_placed_task(
         realtime_pinned,
         inherit_request,
         registered: true,
+        displaced: false,
     });
     let generation = TASK_AFFINITY_GENERATION[shard]
         .fetch_add(1, Ordering::Release)
@@ -6885,6 +6932,7 @@ fn move_to_housekeeping(spread: bool, due: impl Fn(&TaskAffinityEntry, CpuSet) -
                         let held = core::mem::replace(&mut entry.placement.held, false);
                         let preferred = entry.affinity.preferred.filter(|_| !held);
                         entry.user_mask = allowed;
+                        entry.displaced = false;
                         entry.affinity = effective_affinity(allowed, entry.cpuset_mask, preferred);
                         let generation = TASK_AFFINITY_GENERATION[shard]
                             .fetch_add(1, Ordering::Release)
@@ -6956,6 +7004,7 @@ pub fn set_task_affinity(id: TaskId, requested: CpuSet) -> Result<(), SetAffinit
         // Somebody named its CPUs, so `release_boot_tasks` leaves it alone.
         entry.placement.held = false;
         entry.inherit_request = true;
+        entry.displaced = false;
         entry.affinity = effective_affinity(user_mask, entry.cpuset_mask, None);
         let generation = TASK_AFFINITY_GENERATION[shard]
             .fetch_add(1, Ordering::Release)
@@ -6996,6 +7045,7 @@ pub fn set_task_cpuset_mask(id: TaskId, mask: CpuSet) -> bool {
                 realtime_pinned: false,
                 inherit_request: false,
                 registered: false,
+                displaced: false,
             });
         }
         let entry = entries
@@ -7011,6 +7061,7 @@ pub fn set_task_cpuset_mask(id: TaskId, mask: CpuSet) -> bool {
         }
         entry.cpuset_mask = mask;
         entry.affinity = affinity;
+        entry.displaced = false;
         if !entry.registered {
             // Not in any queue yet: its registration takes this along.
             return true;
@@ -7051,6 +7102,7 @@ pub fn clear_task_cpuset_mask(id: TaskId) -> bool {
         }
         entry.cpuset_mask = CpuSet::ALL;
         entry.affinity = affinity;
+        entry.displaced = false;
         let generation = TASK_AFFINITY_GENERATION[shard]
             .fetch_add(1, Ordering::Release)
             .wrapping_add(1);
@@ -13382,7 +13434,11 @@ fn try_steal_one(cpu: usize) -> bool {
         }
         _ => IdleBalance::NewlyIdle,
     };
-    steal_pass(cpu, &**strategy, online, narf_lib::smp::is_online, kind)
+    let stole = steal_pass(cpu, &**strategy, online, narf_lib::smp::is_online, kind);
+    if !stole {
+        cpu_capacity::misfit::newly_idle(cpu);
+    }
+    stole
 }
 
 /// Linux's `enum cpu_idle_type` for an idle steal pass.
@@ -14326,6 +14382,9 @@ fn park_for_cpu_lifecycle(cpu: usize) -> bool {
     if matches!(state, CpuState::Active | CpuState::Idle) {
         return false;
     }
+    if cpu_hotplug::is_dying(cpu) {
+        cpu_hotplug::play_dead(cpu);
+    }
     // The CPU that asked goes on at the acknowledgement: it may stop this one
     // at any instruction from there on, or take over what it retired to RCU
     // (`rcutree_report_cpu_dead` comes before `rcutree_migrate_callbacks`). So
@@ -14363,7 +14422,8 @@ fn park_for_cpu_lifecycle(cpu: usize) -> bool {
     if state_after_publish == CpuState::Draining {
         cpu_lifecycle::acknowledge_drain(cpu);
     }
-    if matches!(state_after_publish, CpuState::Active | CpuState::Idle) {
+    let dying = cpu_hotplug::is_dying(cpu);
+    if dying || matches!(state_after_publish, CpuState::Active | CpuState::Idle) {
         CPU_HALTED[cpu].store(false, Ordering::SeqCst);
         narf_memory::tlb_shootdown::mark_busy(cpu as u32);
         narf_rcu::exit_idle();
@@ -14371,7 +14431,7 @@ fn park_for_cpu_lifecycle(cpu: usize) -> bool {
             // SAFETY: restores the state masked above.
             unsafe { narf_arch::enable_interrupts() };
         }
-        return false;
+        return dying;
     }
 
     if interrupts_were_enabled {
@@ -14422,6 +14482,7 @@ pub fn run_forever() -> ! {
     // executor leaves RCU idle before every poll.)
     CPU_HALTED[cpu].store(false, Ordering::SeqCst);
     narf_memory::tlb_shootdown::mark_busy(cpu as u32);
+    cpu_hotplug::note_start(cpu);
     // Prepare this CPU's queues, workqueue pools and timer bases
     // before it is published Active: after that, wakes and work
     // can land here from any context, and none of them may

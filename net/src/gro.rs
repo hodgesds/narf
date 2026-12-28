@@ -830,10 +830,24 @@ fn deliver(r: &Released) {
 /// and namespace it was held for, since a drain can span flows from several
 /// ifaces handled on this core.
 pub fn gro_flush() {
-    let drained = NODES[cpu()].lock().flush();
+    flush_node(cpu());
+}
+
+fn flush_node(cpu: usize) {
+    let drained = NODES[cpu].lock().flush();
     for r in &drained {
         deliver(r);
     }
+}
+
+/// `dev_cpu_dead`: a pump that had to leave a CPU left there what it held.
+pub(crate) fn register_cpu_dead() {
+    use narf_scheduler::cpu_hotplug::{register_step, Step};
+    register_step(Step {
+        online: |_| {},
+        offline: |_| {},
+        dead: |cpu| flush_node((cpu.0 as usize).min(MAX_CPUS - 1)),
+    });
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

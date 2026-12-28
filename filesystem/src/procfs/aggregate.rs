@@ -271,6 +271,17 @@ fn gen_interrupts() -> Vec<u8> {
     }
     let _ = writeln!(s, "   Local timer interrupts");
 
+    // `irq_stat.irq_thermal_count`.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let _ = write!(s, "TRM:");
+        for cpu in 0..per_cpu {
+            let n = narf_interrupts::fire_count_on_cpu(narf_interrupts::VECTOR_THERMAL, cpu);
+            let _ = write!(s, " {:>10}", n);
+        }
+        let _ = writeln!(s, "   Thermal event interrupts");
+    }
+
     let _ = write!(s, "SPU:");
     for _ in 0..per_cpu {
         let _ = write!(s, " {:>10}", narf_interrupts::spurious_count(0xFF));

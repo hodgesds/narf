@@ -97,6 +97,11 @@ pub const VECTOR_RESCHED: u8 = 0xF1;
 /// `narf_lib::smp::service_pending_barriers`; this vector only delivers the
 /// interrupt (Linux's `ipi_mb`, kernel/sched/membarrier.c).
 pub const VECTOR_MEMBARRIER: u8 = 0xF2;
+/// Linux `THERMAL_APIC_VECTOR`: the thermal LVT entry of each CPU, through which
+/// Intel's thermal monitor and its hardware P-states interrupt. Whoever takes
+/// it installs a handler and then calls `x86_64::apic::enable_thermal_lvt` on
+/// each CPU.
+pub const VECTOR_THERMAL: u8 = 0xFA;
 pub const VECTOR_APIC_ERROR: u8 = 0xFE;
 pub const VECTOR_SPURIOUS: u8 = 0xFF;
 

@@ -377,20 +377,44 @@ performance, from `_CPC` or, without one or when it says 255, from
 differ, asym packing is turned on (`sched_set_itmt_support`). On a hybrid part
 whose cores have one thread each, the same HWP values become the CPUs'
 capacities instead (`hybrid_init_cpu_capacity_scaling`), with `no_turbo` the
-guaranteed ones, and each CPU's frequency is measured against its own highest
-one (`arch_set_cpu_capacity`). `intel_pstate=no_cas` on the command line keeps
-the ranking. When a CPU comes online or the machine wakes up from sleep, the
-CPU's governor worker turns HWP on again, reads what the CPU reaches now, moves
-the policy's limits to that and writes the request
-(`intel_pstate_hwp_reenable`). Then, and when a CPU goes offline or `no_turbo`
-changes, the capacities of all CPUs are told anew (`hybrid_update_capacity`).
-A CPU with an HWP policy does not go offline today: `cpu_take_offline` refuses
-it with `Busy`, because the CPU's governor worker is bound to it, and nothing
-moves or stops such a worker. In Linux the policy's CPU goes offline
-(`intel_pstate_cpu_offline`). What is said here of offline CPUs takes effect
-once that is possible.
-Not here: the energy model (`hybrid_register_perf_domain`) and the HWP
-notification interrupt, after which Linux reads the capabilities again.
+base performance (`max_pstate_physical`), and each CPU's frequency is measured
+against its own highest one (`arch_set_cpu_capacity`). `intel_pstate=no_cas` on
+the command line keeps the ranking. When a CPU comes online or the machine wakes
+up from sleep, the CPU's governor worker turns HWP on again, reads what the CPU
+reaches now, moves the policy's limits to that and writes the request
+(`intel_pstate_hwp_reenable`). Then, and when the CPU's capabilities change, a CPU
+goes offline or `no_turbo` changes, the capacities of all CPUs are told anew
+(`hybrid_update_capacity`); the first two rank the CPUs anew as well. Not here:
+the energy model (`hybrid_register_perf_domain`).
+
+**The HWP notification** (`power/src/hwp_notify.rs`). A CPU with
+`X86_FEATURE_HWP_NOTIFY` interrupts when its guaranteed performance changes, and
+with `X86_FEATURE_HWP_HIGHEST_PERF_CHANGE` when its highest one does
+(`intel_pstate_enable_hwp_interrupt`). The interrupt comes through the thermal LVT
+entry (`narf_interrupts::x86_64::apic::enable_thermal_lvt`, vector 0xfa, `TRM` in
+`/proc/interrupts`), unless firmware takes thermal events in SMIs. 10 ms later the
+CPU's governor worker takes the capabilities over: `cpuinfo_max_freq`, the
+policy's limits and the request, capacity and rank follow
+(`intel_pstate_notify_work`). It then clears `IA32_HWP_STATUS`, before which the
+CPU does not interrupt again. The interrupt is off while the machine sleeps and
+while the CPU is offline.
+
+**A CPU goes offline** (`cpufreq_offline`, `cpufreq_online`; a step of
+`narf_scheduler::cpu_hotplug`). Before it stops, a CPU with an HWP policy asks for
+its lowest performance with the EPP that saves most, so that it does not hold up
+the other thread of its core (`intel_pstate_hwp_offline`), and its capacity goes
+back to the default. On amd-pstate the BIOS's minimum goes back into the request.
+The policy keeps its settings, and its files fail with EBUSY until the CPU is
+back. Then the CPU's governor worker, which ran nowhere meanwhile, restores the
+policy as after a system sleep.
+
+**`hwp_dynamic_boost`** (`power/src/hwp_boost.rs`, under
+`/sys/devices/system/cpu/intel_pstate/`, 0 or 1). While it is 1, a CPU on which
+two waits for I/O end within two ticks gets a higher minimum in its HWP request:
+half way to the guaranteed performance, then that, then the maximum
+(`intel_pstate_hwp_boost_up`). The minimum goes back at the first tick after 3 ms
+without one. Not under the `performance` and `userspace` policies. It is 1 at boot
+where the FADT says enterprise or performance server.
 
 On `amd-pstate-epp` the files are those of Linux's `setpolicy` driver
 (`cpufreq.c`, `amd-pstate.c`; see "amd-pstate (active mode)" below):

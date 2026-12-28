@@ -322,7 +322,7 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
     //     step 4b), so the LGDT/LTR window can't be interrupted before
     //     TR is valid.
     // SAFETY: kernel mode, IRQs masked, global allocator up (heap was
-    // promoted to slab before start_aps); runs exactly once per AP.
+    // promoted to slab before start_aps); runs once each time an AP starts.
     //
     // UNCONDITIONAL: per-CPU GDT/TSS/rsp0 + the IST stacks, the GS.base
     // PerCpu pointer, EFER.NXE, and the CR4/SSE/XSAVE parity bits are all
@@ -337,7 +337,7 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
     let ap_block;
     let ap_gs_block;
     // SAFETY: kernel mode with IRQs still masked, the global allocator
-    // is up, and this runs exactly once per AP before it goes online,
+    // is up, and this runs before the AP goes online, once for each start,
     // so the per-CPU GDT/TSS, percpu, syscall, and CR4/EFER setup below
     // races nothing on this CPU.
     unsafe {
@@ -658,11 +658,13 @@ pub unsafe fn start_aps() -> u32 {
             }
         }
     }
-    // Hibernation stops parked APs and starts them again through these.
+    // Hibernation and CPU hotplug stop APs and start them again through these.
     narf_scheduler::cpu_lifecycle::set_physical_hooks(
         narf_scheduler::cpu_lifecycle::PhysicalHooks {
             stop: stop_ap,
             restart: restart_ap,
+            dying: ap_dying,
+            starting: ap_starting,
         },
     );
     started
@@ -703,6 +705,19 @@ unsafe fn stop_ap(logical: u32) {
     // SAFETY: a valid APIC id; INIT resets only that core.
     unsafe { narf_interrupts::x86_64::apic::send_init_ipi(apic) };
     delay_us(10_000);
+}
+
+/// `fixup_irqs`: the device interrupts of an AP that goes offline move to other
+/// CPUs. It takes those that are on their way (`mdelay(1)`).
+fn ap_dying(logical: u32) {
+    let _ = narf_interrupts::affinity::irq_migrate_all_off_cpu(logical as usize);
+    delay_us(1_000);
+}
+
+/// `irq_affinity_online_cpu`: managed interrupts of an AP that is back start
+/// again.
+fn ap_starting(logical: u32) {
+    let _ = narf_interrupts::affinity::irq_affinity_online_cpu(logical as usize);
 }
 
 /// Start a stopped AP again with INIT-SIPI-SIPI and wait up to 1 s for it to

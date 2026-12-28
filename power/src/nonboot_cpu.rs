@@ -226,7 +226,10 @@ pub fn disable_nonboot_cpus(unplug: bool) -> Result<(), i32> {
 
 fn disable_cpus(unplug: bool) -> Result<(), i32> {
     let disable = hook(&DISABLE_HOOK).unwrap_or(default_disable);
-    let online: Vec<u32> = (0..narf_lib::smp::cpu_count()).collect();
+    // One that was taken offline before is down already.
+    let online: Vec<u32> = (0..narf_lib::smp::cpu_count())
+        .filter(|&cpu| narf_lib::smp::is_online(cpu))
+        .collect();
     let boot = narf_arch::current_cpu_id().raw() as u32;
     let plan = plan(&online, boot);
     let mut done = Vec::new();

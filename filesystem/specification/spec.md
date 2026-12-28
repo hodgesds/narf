@@ -4859,7 +4859,8 @@ and announced (`add`), a removed one announced (`remove`) and unpublished
 with its links, and bind / unbind update the `driver` links and announce
 `bind` (with `DRIVER=`) / `unbind` (without `DRIVER=` or `MODALIAS=`,
 `zap_modalias_env`) — `uevent::UeventAction::{Bind, Unbind}`, Linux
-`KOBJ_BIND` / `KOBJ_UNBIND`, which a `uevent` write also names. Bind,
+`KOBJ_BIND` / `KOBJ_UNBIND`, which a `uevent` write also names, as it does `Online`
+and `Offline` (`KOBJ_ONLINE`, `KOBJ_OFFLINE`, sent when a CPU comes and goes). Bind,
 unbind, driver-set and MSI-vector changes arrive from driver paths
 (possibly under a driver's spinlock), so they are queued and applied in
 order by a `system_wq` work, by every PCI sysfs write once its bus

@@ -127,7 +127,7 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, 
 use core::task::{Context, Poll, Waker};
 
 use narf_arch::x86_64::cpuid::cpuid;
-use narf_arch::x86_64::msr::{rdmsr_or_gp, wrmsr_or_gp};
+use narf_arch::x86_64::msr::{rdmsr_or_gp, wrmsr_or_gp, wrmsr_safe_on_cpu};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::cppc::epp as cppc_epp;
@@ -264,6 +264,10 @@ struct PerCpu {
     hw_min_perf: u8,
     nominal_perf: u8,
     hw_max_perf: u8,
+    /// The performance that the reference frequency belongs to: the nominal one
+    /// that the CPU had first. The nominal one may change while a step of
+    /// performance keeps its kHz (`pstate.scaling`).
+    anchor_perf: u8,
     /// `cpuinfo.max_freq` lowered to the nominal: intel_pstate with
     /// `no_turbo` (`intel_pstate_update_max_freq`). The policy request
     /// keeps its value; the window in effect is capped, see
@@ -286,6 +290,7 @@ static PERCPU: IrqSafeSpinLock<[PerCpu; MAX_CPUS]> = IrqSafeSpinLock::new(
         hw_min_perf: 0,
         nominal_perf: 0,
         hw_max_perf: 0,
+        anchor_perf: 0,
         turbo_capped: false,
         userspace_speed: None,
         min_perf: 0,
@@ -307,6 +312,21 @@ static AWAITED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_
 /// written: firmware may have set those. The worker writes them again
 /// ([`restore_hwp`]).
 static HWP_LOST: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+/// CPUs that said that their HWP capabilities have changed
+/// ([`crate::hwp_notify`]). The worker reads them ([`update_hwp_limits`]).
+static HWP_CHANGED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+/// CPUs that are offline, or about to be: their policy is inactive
+/// (`policy_is_inactive`).
+static OFFLINE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+/// CPUs whose policy has been inactive since their worker last looked, though it
+/// may be active again ([`offline_worker`]).
+static INTERRUPTED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+/// CPUs that have a governor worker, or a hint applier on amd-pstate.
+static SERVED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
 /// Hysteresis band: skip a re-write when the target sits within
 /// this many perf units of the last value. Cheap MSR-write
@@ -398,7 +418,11 @@ pub fn backend() -> Backend {
 pub fn enable() -> Result<(), CpuFreqError> {
     let b = backend();
     match b {
-        Backend::IntelHwp => seed_intel_hwp_current()?,
+        Backend::IntelHwp => {
+            crate::hwp_notify::init();
+            crate::hwp_boost::init();
+            seed_intel_hwp_current()?;
+        }
         // cpufreq_register_driver(&amd_pstate_epp_driver): every online
         // CPU's policy, each brought up on its own CPU.
         Backend::AmdCppc => crate::amd_pstate::register_driver().map(|_| ())?,
@@ -435,13 +459,12 @@ pub fn start_workers() {
         for cpu in 0..cpus.min(MAX_CPUS) {
             if narf_lib::smp::is_online(cpu as u32) {
                 crate::cpufreq_boost::policy_online(cpu);
-                let mut spec = narf_scheduler::TaskSpec::unthrottled();
-                spec.affinity =
-                    narf_scheduler::Affinity::pinned(narf_scheduler::affinity::CpuId(cpu as u32));
-                narf_scheduler::spawn_with_spec(hint_applier(cpu), spec);
+                SERVED[cpu].store(true, Ordering::Release);
+                narf_scheduler::spawn_with_spec(hint_applier(cpu), on_cpu(cpu));
             }
         }
         crate::cpufreq_extra::try_register();
+        register_hotplug();
         return;
     }
     // Linux `cpufreq_update_util`: the scheduler tells the governor
@@ -462,13 +485,110 @@ pub fn start_workers() {
         awaited.store(narf_lib::smp::is_online(cpu as u32), Ordering::Release);
     }
     for (cpu, awaited) in AWAITED.iter().enumerate().take(cpus) {
-        if !awaited.load(Ordering::Acquire) {
-            continue;
+        if awaited.load(Ordering::Acquire) {
+            SERVED[cpu].store(true, Ordering::Release);
+            narf_scheduler::spawn_with_spec(worker(cpu), on_cpu(cpu));
         }
-        let mut spec = narf_scheduler::TaskSpec::unthrottled();
-        spec.affinity =
-            narf_scheduler::Affinity::pinned(narf_scheduler::affinity::CpuId(cpu as u32));
-        narf_scheduler::spawn_with_spec(worker(cpu), spec);
+    }
+    register_hotplug();
+}
+
+/// The spec of a task that is bound to `cpu`.
+fn on_cpu(cpu: usize) -> narf_scheduler::TaskSpec {
+    let cpu = narf_scheduler::affinity::CpuId(cpu as u32);
+    let mut spec = narf_scheduler::TaskSpec::unthrottled();
+    spec.affinity = narf_scheduler::Affinity::pinned(cpu);
+    spec
+}
+
+/// `cpuhp_setup_state_nocalls_cpuslocked(CPUHP_AP_ONLINE_DYN, "cpufreq:online",
+/// cpuhp_cpufreq_online, cpuhp_cpufreq_offline)`.
+fn register_hotplug() {
+    use narf_scheduler::cpu_hotplug::{register_step, Step};
+    register_step(Step {
+        online: |cpu| cpu_online(cpu.0 as usize),
+        offline: |cpu| cpu_offline(cpu.0 as usize),
+        dead: |_| {},
+    });
+}
+
+/// Whether the policy of `cpu` is inactive because the CPU is offline.
+pub(crate) fn is_offline(cpu: u32) -> bool {
+    OFFLINE
+        .get(cpu as usize)
+        .is_some_and(|offline| offline.load(Ordering::Acquire))
+}
+
+/// `cpufreq_offline`: `cpu` is about to go offline. Its policy stays as it is and
+/// takes effect again in [`cpu_online`].
+fn cpu_offline(cpu: usize) {
+    let Some(offline) = OFFLINE.get(cpu) else {
+        return;
+    };
+    crate::cpufreq_boost::policy_offline(cpu);
+    offline.store(true, Ordering::Release);
+    INTERRUPTED[cpu].store(true, Ordering::Release);
+    match backend() {
+        Backend::IntelHwp => hwp_offline(cpu),
+        // `amd_pstate_cpu_offline`: the BIOS's minimum goes back.
+        Backend::AmdCppc => {
+            let _ = crate::amd_pstate::suspend(cpu as u32);
+        }
+        // Nothing but the worker writes for it, which has stopped.
+        Backend::AcpiPss | Backend::None => {}
+    }
+}
+
+/// `intel_pstate_hwp_offline`: a thread of a core that kept its request "will
+/// prevent its sibling from getting to lower performance levels", so it asks for
+/// the lowest performance.
+fn hwp_offline(cpu: usize) {
+    crate::hwp_boost::disarm(cpu);
+    let request = {
+        // The worker writes under this lock, and not after it saw `OFFLINE`.
+        let mut slots = PERCPU.lock();
+        let slot = &mut slots[cpu];
+        slot.last_hwp_request = None;
+        slot.last_desired = 0;
+        offline_request(slot)
+    };
+    if let Some(request) = request {
+        crate::hwp_notify::disable(cpu);
+        let _ = wrmsr_safe_on_cpu(cpu as u32, MSR_IA32_HWP_REQUEST, u64::from(request));
+    }
+    // `hybrid_clear_cpu_capacity`, and the other CPUs without this one.
+    crate::hybrid_capacity::refresh();
+}
+
+/// The lowest performance with the EPP that saves most. `None` without a policy.
+fn offline_request(slot: &PerCpu) -> Option<u32> {
+    let lowest = slot.hw_min_perf;
+    let epp = slot.hwp_epp_supported.then_some(cppc_epp::POWERSAVE);
+    (slot.hw_max_perf != 0).then(|| crate::hwp::request_value(lowest, lowest, 0, epp))
+}
+
+/// `cpufreq_online`: `cpu` runs tasks again, also those bound to it.
+fn cpu_online(cpu: usize) {
+    let Some(offline) = OFFLINE.get(cpu) else {
+        return;
+    };
+    offline.store(false, Ordering::Release);
+    if backend() == Backend::AmdCppc {
+        // `amd_pstate_cpu_online`.
+        let _ = crate::amd_pstate::resume(cpu as u32);
+        crate::cpufreq_boost::policy_online(cpu);
+        // A hint may have come meanwhile.
+        HINT_PENDING[cpu].store(true, Ordering::Release);
+        wake_hint_waker(cpu);
+        return;
+    }
+    if SERVED[cpu].swap(true, Ordering::AcqRel) {
+        // The worker restores the policy ([`offline_worker`]).
+        kick_cpu(cpu as u32);
+    } else {
+        // Its policy was never set up, so that nothing is known of it.
+        AWAITED[cpu].store(true, Ordering::Release);
+        narf_scheduler::spawn_with_spec(worker(cpu), on_cpu(cpu));
     }
 }
 
@@ -486,6 +606,7 @@ async fn worker(cpu: usize) {
             "  cpufreq: cpu{cpu} {:?} init failed: {err:?}",
             backend()
         );
+        SERVED[cpu].store(false, Ordering::Release);
         return;
     }
     // The policy's boost state (cpufreq_online's policy_set_boost).
@@ -523,6 +644,9 @@ async fn worker(cpu: usize) {
     // uptime since boot.
     anchor_util_baseline(cpu);
     loop {
+        if INTERRUPTED[cpu].load(Ordering::Acquire) {
+            offline_worker(cpu).await;
+        }
         // A deferrable timer, as the ondemand/conservative governors' `dbs`
         // work (`INIT_DEFERRABLE_WORK`): an idle CPU has no load to sample
         // and is not woken for it; the sample runs when the CPU next wakes.
@@ -539,6 +663,37 @@ async fn worker(cpu: usize) {
         core::pin::pin!(wait).await;
         let _ = tick_cpu(cpu);
     }
+}
+
+/// The worker of a CPU that goes offline. It is moved to another CPU, and back
+/// before the CPU's policy is active again. It restores the policy as well where
+/// the CPU then stayed online.
+async fn offline_worker(cpu: usize) {
+    loop {
+        INTERRUPTED[cpu].store(false, Ordering::Release);
+        while OFFLINE[cpu].load(Ordering::Acquire) {
+            TickWait {
+                sleep: core::future::pending::<()>(),
+                cpu,
+            }
+            .await;
+        }
+        if narf_lib::percpu::current_cpu() != cpu {
+            // This poll began before the task was sent back.
+            narf_scheduler::yield_now().await;
+        } else if !INTERRUPTED[cpu].load(Ordering::Acquire) {
+            break;
+        }
+    }
+    if backend() == Backend::IntelHwp {
+        // `intel_pstate_cpu_online`.
+        HWP_LOST[cpu].store(true, Ordering::Release);
+    } else {
+        PERCPU.lock()[cpu].last_desired = 0;
+    }
+    anchor_util_baseline(cpu);
+    let _ = tick_cpu(cpu);
+    crate::cpufreq_boost::cpu_online(cpu);
 }
 
 /// Disable the governor without un-programming any hardware state.
@@ -689,7 +844,9 @@ fn tick_cpu(cpu: usize) -> Result<u32, CpuFreqError> {
         if HWP_LOST[cpu].swap(false, Ordering::AcqRel) {
             return restore_hwp(cpu);
         }
-        crate::hybrid_capacity::refresh_if_stale();
+        if HWP_CHANGED[cpu].swap(false, Ordering::AcqRel) {
+            return update_hwp_limits(cpu);
+        }
         return sync_hwp_policy(cpu);
     }
     if b == Backend::AmdCppc {
@@ -957,16 +1114,16 @@ pub fn khz_to_perf_for_cpu(cpu: u32, khz: u64) -> Option<u8> {
         let khz = u32::try_from(khz).unwrap_or(u32::MAX);
         return Some(crate::amd_pstate::perf(cpu)?.freq_to_perf(limits.nominal, khz));
     }
-    let nominal_perf = {
+    let anchor_perf = {
         let pc = PERCPU.lock();
         let s = pc.get(cpu as usize)?;
         if s.hw_max_perf == 0 {
             return None;
         }
-        s.nominal_perf
+        s.anchor_perf
     };
     let nominal_freq_khz = crate::cpu_frequency::reference_khz()?;
-    Some(khz_to_perf(khz, nominal_perf, nominal_freq_khz))
+    Some(khz_to_perf(khz, anchor_perf, nominal_freq_khz))
 }
 
 /// Hardware (cpuinfo) kHz range for `cpu`. `None` when the CPU has no
@@ -996,8 +1153,8 @@ pub fn cpuinfo_khz_range(cpu: u32) -> Option<(u64, u64)> {
 
 fn cpuinfo_khz(s: &PerCpu, reference_khz: u64) -> (u64, u64) {
     (
-        perf_to_khz(s.hw_min_perf, s.nominal_perf, reference_khz),
-        perf_to_khz(cpuinfo_max_perf(s), s.nominal_perf, reference_khz),
+        perf_to_khz(s.hw_min_perf, s.anchor_perf, reference_khz),
+        perf_to_khz(cpuinfo_max_perf(s), s.anchor_perf, reference_khz),
     )
 }
 
@@ -1028,12 +1185,12 @@ pub fn window_khz(cpu: u32) -> Option<(u64, u64)> {
     let max_khz = if max >= cpuinfo_max_perf(&s) {
         hi
     } else {
-        perf_to_khz(max, s.nominal_perf, reference_khz).min(hi)
+        perf_to_khz(max, s.anchor_perf, reference_khz).min(hi)
     };
     let min_khz = if min <= s.hw_min_perf {
         lo
     } else {
-        perf_to_khz(min, s.nominal_perf, reference_khz).clamp(lo, max_khz.max(lo))
+        perf_to_khz(min, s.anchor_perf, reference_khz).clamp(lo, max_khz.max(lo))
     };
     Some((min_khz, max_khz))
 }
@@ -1126,7 +1283,7 @@ pub(crate) fn set_userspace_speed(cpu: u32, khz: u32) -> Result<(), CpuFreqError
         }
         slot.userspace_speed = Some((
             khz,
-            khz_to_perf(u64::from(khz), slot.nominal_perf, reference),
+            khz_to_perf(u64::from(khz), slot.anchor_perf, reference),
         ));
     }
     kick_cpu(cpu);
@@ -1502,10 +1659,8 @@ fn seed_intel_hwp_current() -> Result<(), CpuFreqError> {
     let mut slots = PERCPU.lock();
     let cpu = narf_lib::percpu::current_cpu();
     let slot = slots.get_mut(cpu).ok_or(CpuFreqError::NoSuchCpu)?;
-    wrmsr_or_gp(MSR_IA32_PM_ENABLE, 1).map_err(|_| CpuFreqError::EnableGp)?;
-    let raw = rdmsr_or_gp(MSR_IA32_HWP_CAPABILITIES).map_err(|_| CpuFreqError::CapabilitiesGp)?;
-    let caps = HwpCapabilities::decode(raw);
-    validate_window(caps.lowest_perf, caps.guaranteed_perf, caps.highest_perf)?;
+    enable_hwp_current()?;
+    let caps = read_hwp_caps()?;
     seed_slot(
         slot,
         caps.lowest_perf,
@@ -1515,6 +1670,22 @@ fn seed_intel_hwp_current() -> Result<(), CpuFreqError> {
     slot.hwp_epp_supported = crate::hwp::HwpFeatures::probe().epp;
     // Apply the initial range on each logical CPU before its first timer tick.
     program_hwp(slot).map(|_| ())
+}
+
+/// `intel_pstate_hwp_enable`, on the running CPU with interrupts masked.
+fn enable_hwp_current() -> Result<(), CpuFreqError> {
+    crate::hwp_notify::disable_current();
+    wrmsr_or_gp(MSR_IA32_PM_ENABLE, 1).map_err(|_| CpuFreqError::EnableGp)?;
+    crate::hwp_notify::enable_current();
+    Ok(())
+}
+
+/// `__intel_pstate_get_hwp_cap`, on the running CPU.
+fn read_hwp_caps() -> Result<HwpCapabilities, CpuFreqError> {
+    let raw = rdmsr_or_gp(MSR_IA32_HWP_CAPABILITIES).map_err(|_| CpuFreqError::CapabilitiesGp)?;
+    let caps = HwpCapabilities::decode(raw);
+    validate_window(caps.lowest_perf, caps.guaranteed_perf, caps.highest_perf)?;
+    Ok(caps)
 }
 
 /// The HWP capabilities of the online CPUs, as each one read its own.
@@ -1529,13 +1700,12 @@ pub(crate) fn hwp_cpus() -> crate::hybrid_capacity::HwpCpus {
     for (cpu, slot) in slots.iter().enumerate().take(count) {
         // One that has a worker counts before its executor is up.
         let awaited = AWAITED[cpu].load(Ordering::Acquire);
-        if !awaited && !cpu_present(cpu as u32) {
+        if is_offline(cpu as u32) || (!awaited && !cpu_present(cpu as u32)) {
             continue;
         }
         let hwp = crate::hybrid_capacity::HwpPerf {
             cpu: cpu as u32,
             highest: slot.hw_max_perf,
-            guaranteed: slot.nominal_perf,
         };
         cpus.add(hwp, awaited);
     }
@@ -1564,48 +1734,94 @@ fn move_hwp_bounds(slot: &mut PerCpu, caps: HwpCapabilities) {
     slot.min_perf = slot.min_perf.clamp(caps.lowest_perf, slot.max_perf);
 }
 
+/// The slot of the running CPU, `cpu`, if it has an active HWP policy.
+fn running_slot(slots: &mut [PerCpu; MAX_CPUS], cpu: usize) -> Result<&mut PerCpu, CpuFreqError> {
+    let runs = cpu == narf_lib::percpu::current_cpu() && !is_offline(cpu as u32);
+    slots
+        .get_mut(cpu)
+        .filter(|slot| runs && slot.hw_max_perf != 0)
+        .ok_or(CpuFreqError::NoSuchCpu)
+}
+
 /// `intel_pstate_hwp_reenable` and `hybrid_update_capacity`, on `cpu`: turn HWP
 /// on, read what the CPU reaches now, and write its request again.
 fn restore_hwp(cpu: usize) -> Result<u32, CpuFreqError> {
     let written = {
         let mut slots = PERCPU.lock();
-        if cpu != narf_lib::percpu::current_cpu() {
-            return Err(CpuFreqError::NoSuchCpu);
-        }
-        let slot = slots.get_mut(cpu).ok_or(CpuFreqError::NoSuchCpu)?;
-        if slot.hw_max_perf == 0 {
-            return Err(CpuFreqError::NoSuchCpu);
-        }
+        let slot = running_slot(&mut slots, cpu)?;
         // Should a step fail, the next tick writes the request.
         slot.last_hwp_request = None;
-        wrmsr_or_gp(MSR_IA32_PM_ENABLE, 1).map_err(|_| CpuFreqError::EnableGp)?;
-        let raw =
-            rdmsr_or_gp(MSR_IA32_HWP_CAPABILITIES).map_err(|_| CpuFreqError::CapabilitiesGp)?;
-        let caps = HwpCapabilities::decode(raw);
-        validate_window(caps.lowest_perf, caps.guaranteed_perf, caps.highest_perf)?;
-        move_hwp_bounds(slot, caps);
+        enable_hwp_current()?;
+        move_hwp_bounds(slot, read_hwp_caps()?);
         program_hwp(slot)?
     };
-    crate::hybrid_capacity::refresh();
+    crate::hybrid_capacity::cpu_changed();
     Ok(written)
+}
+
+/// `intel_pstate_notify_work`, on `cpu`: `cpuinfo.max_freq` and the policy's
+/// limits follow the capabilities that the CPU has now
+/// (`intel_pstate_update_max_freq`), and so do its capacity and its rank among
+/// the CPUs. Then it may interrupt again.
+fn update_hwp_limits(cpu: usize) -> Result<u32, CpuFreqError> {
+    let written = (|| {
+        let mut slots = PERCPU.lock();
+        let slot = running_slot(&mut slots, cpu)?;
+        move_hwp_bounds(slot, read_hwp_caps()?);
+        // The boost goes by the guaranteed performance.
+        slot.last_hwp_request = None;
+        program_hwp(slot)
+    })();
+    crate::hybrid_capacity::cpu_changed();
+    crate::hwp_notify::acknowledge();
+    written
+}
+
+/// Write every CPU's request again, which ends a boost and starts to allow one
+/// (`intel_pstate_update_policies`).
+pub(crate) fn rewrite_hwp_requests() {
+    if backend() != Backend::IntelHwp {
+        return;
+    }
+    for cpu in 0..MAX_CPUS {
+        {
+            let mut slots = PERCPU.lock();
+            let slot = &mut slots[cpu];
+            if slot.hw_max_perf == 0 {
+                continue;
+            }
+            slot.last_hwp_request = None;
+        }
+        kick_cpu(cpu as u32);
+    }
 }
 
 /// Have the worker of `cpu` restore its HWP registers soon.
 fn note_hwp_lost(cpu: usize) {
-    if let (Some(lost), Some(event)) = (HWP_LOST.get(cpu), EVENT_PENDING.get(cpu)) {
+    if let Some(lost) = HWP_LOST.get(cpu) {
         lost.store(true, Ordering::Release);
-        event.store(true, Ordering::Release);
-        wake_event_waker(cpu);
+        kick_cpu(cpu as u32);
     }
 }
 
-/// `intel_pstate_resume`.
+/// Have the worker of `cpu` take new HWP capabilities over soon.
+pub(crate) fn note_hwp_changed(cpu: usize) {
+    if let Some(changed) = HWP_CHANGED.get(cpu) {
+        changed.store(true, Ordering::Release);
+        kick_cpu(cpu as u32);
+    }
+}
+
+/// `intel_pstate_suspend` and `intel_pstate_resume`.
 #[derive(Debug)]
 struct HwpPm;
 
 impl crate::system_pm::AsyncSystemPm for HwpPm {
     fn prepare_suspend<'a>(&'a self) -> crate::system_pm::SystemPmFuture<'a> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async {
+            crate::hwp_notify::disable_all();
+            Ok(())
+        })
     }
 
     fn resume_from_suspend<'a>(&'a self) -> crate::system_pm::SystemPmFuture<'a> {
@@ -1693,6 +1909,7 @@ fn seed_slot(slot: &mut PerCpu, lowest: u8, nominal: u8, highest: u8) {
     slot.hw_min_perf = lowest;
     slot.nominal_perf = nominal;
     slot.hw_max_perf = highest;
+    slot.anchor_perf = nominal;
     slot.last_desired = 0;
     slot.last_hwp_request = None;
     // Boot default of the HWP and `_PSS` backends: Performance. The
@@ -1854,22 +2071,21 @@ pub fn note_cpu_state_change(
     kick_worker_event(cpu);
 }
 
-/// `intel_pstate_cpu_online` and `intel_pstate_cpu_offline`, as far as they can
-/// be done here: the governor workers do the rest.
+/// A CPU that was parked or off runs again: firmware may have set its HWP
+/// registers.
 fn note_cpu_lifecycle(
     cpu: usize,
     previous: narf_scheduler::CpuState,
     current: narf_scheduler::CpuState,
 ) {
     use narf_scheduler::CpuState;
-    if ENABLED.load(Ordering::Acquire) == 0 || backend() != Backend::IntelHwp {
-        return;
-    }
     let runs = |state| matches!(state, CpuState::Active | CpuState::Idle);
-    if runs(current) && !runs(previous) {
+    if ENABLED.load(Ordering::Acquire) != 0
+        && backend() == Backend::IntelHwp
+        && runs(current)
+        && !runs(previous)
+    {
         note_hwp_lost(cpu);
-    } else if current == CpuState::Offline {
-        crate::hybrid_capacity::note_offline();
     }
 }
 
@@ -2037,6 +2253,9 @@ fn hint_floor_khz(hint: narf_scheduler::FreqHint, min_khz: u64, max_khz: u64) ->
 /// write are allowed here. The thermal ceiling still binds —
 /// `aggregate_limits` clamps the floor to the thermal-capped max.
 fn apply_stored_hint(cpu: usize) {
+    if is_offline(cpu as u32) {
+        return;
+    }
     let Some((min, max)) = cpuinfo_khz_range(cpu as u32) else {
         return;
     };
@@ -2305,13 +2524,7 @@ fn write_desired(b: Backend, cpu: usize, desired: u8) -> Result<u32, CpuFreqErro
 /// Serialize the cached request and its MSR write on the owning CPU.
 fn sync_hwp_policy(cpu: usize) -> Result<u32, CpuFreqError> {
     let mut slots = PERCPU.lock();
-    if cpu != narf_lib::percpu::current_cpu() {
-        return Err(CpuFreqError::NoSuchCpu);
-    }
-    let slot = slots.get_mut(cpu).ok_or(CpuFreqError::NoSuchCpu)?;
-    if slot.hw_max_perf == 0 {
-        return Err(CpuFreqError::NoSuchCpu);
-    }
+    let slot = running_slot(&mut slots, cpu)?;
     program_hwp(slot)
 }
 
@@ -2326,9 +2539,13 @@ fn program_hwp(slot: &mut PerCpu) -> Result<u32, CpuFreqError> {
         u64::from(capped_max(min, max, thermal_limit)),
         u64::from(cpuinfo_max_perf(slot)),
     );
-    update_hwp_request(slot, thermal_limit, |request| {
+    let written = update_hwp_request(slot, thermal_limit, |request| {
         wrmsr_or_gp(MSR_IA32_HWP_REQUEST, u64::from(request)).map_err(|_| CpuFreqError::RequestGp)
-    })
+    })?;
+    if let (true, Some(request)) = (written != 0, slot.last_hwp_request) {
+        crate::hwp_boost::set_request(request, slot.nominal_perf, slot.policy);
+    }
+    Ok(written)
 }
 
 fn update_hwp_request(
@@ -2458,9 +2675,18 @@ pub fn __reset_for_test() {
     WORKERS_STARTED.store(false, Ordering::Release);
     TICK_COUNT.store(0, Ordering::Release);
     THERMAL_LIMIT_PERMILLE.store(1000, Ordering::Release);
-    for flag in EVENT_PENDING.iter() {
+    let flags = [
+        &EVENT_PENDING,
+        &HWP_LOST,
+        &HWP_CHANGED,
+        &OFFLINE,
+        &INTERRUPTED,
+        &SERVED,
+    ];
+    for flag in flags.into_iter().flatten() {
         flag.store(false, Ordering::Release);
     }
+    crate::hwp_boost::__reset_for_test();
     for last in EVENT_LAST_NS.iter() {
         last.store(0, Ordering::Release);
     }
@@ -2489,6 +2715,15 @@ pub fn __reset_for_test() {
         }
     }
     crate::amd_pstate::__reset_for_test();
+}
+
+/// Have `cpu`'s policy count as that of an offline CPU, as [`cpu_offline`] and
+/// [`cpu_online`] do.
+#[doc(hidden)]
+pub fn __set_offline_for_test(cpu: u32, offline: bool) {
+    if let Some(flag) = OFFLINE.get(cpu as usize) {
+        flag.store(offline, Ordering::Release);
+    }
 }
 
 #[doc(hidden)]
@@ -2670,6 +2905,49 @@ mod smoke_tests {
         TestResult::Pass
     }
     kernel_test_in!("power/cpufreq", smoke_intel_hwp_bounds_follow_capabilities);
+
+    /// `intel_pstate_notify_work`: another guaranteed performance does not
+    /// change what a step of performance is in kHz (`pstate.scaling`).
+    fn smoke_intel_hwp_step_keeps_its_khz() -> TestResult {
+        let mut slot = PerCpu::default();
+        seed_slot(&mut slot, 1, 13, 56);
+        let caps = HwpCapabilities {
+            highest_perf: 50,
+            guaranteed_perf: 10,
+            efficient_perf: 8,
+            lowest_perf: 2,
+        };
+        move_hwp_bounds(&mut slot, caps);
+        if cpuinfo_khz(&slot, 1_300_000) != (200_000, 5_000_000) {
+            return TestResult::Fail("cpuinfo.max_freq is not that of the new highest performance");
+        }
+        // `no_turbo`: up to the guaranteed performance.
+        slot.turbo_capped = true;
+        if cpuinfo_khz(&slot, 1_300_000) != (200_000, 1_000_000) {
+            return TestResult::Fail("cpuinfo.max_freq is not that of the new guaranteed one");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/cpufreq", smoke_intel_hwp_step_keeps_its_khz);
+
+    /// `intel_pstate_hwp_offline`: the lowest performance, desired 0 and
+    /// `HWP_EPP_POWERSAVE`, whatever the policy.
+    fn smoke_intel_hwp_offline_request() -> TestResult {
+        let mut slot = PerCpu::default();
+        if offline_request(&slot).is_some() {
+            return TestResult::Fail("a CPU without a policy gets a request");
+        }
+        seed_slot(&mut slot, 3, 13, 56);
+        if offline_request(&slot).map(u32::to_le_bytes) != Some([3, 3, 0, 0]) {
+            return TestResult::Fail("the EPP is written without HWP_EPP");
+        }
+        slot.hwp_epp_supported = true;
+        if offline_request(&slot).map(u32::to_le_bytes) != Some([3, 3, 0, 0xff]) {
+            return TestResult::Fail("an offline CPU does not ask for the lowest performance");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/cpufreq", smoke_intel_hwp_offline_request);
 
     /// HWP capabilities decode: bit-position pins per Intel SDM
     /// Vol 4 §2.16. `IA32_HWP_CAPABILITIES` (MSR 0x771):

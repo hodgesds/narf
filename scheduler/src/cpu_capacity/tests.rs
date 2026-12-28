@@ -5,6 +5,7 @@
 //! Placement on models of machines whose CPUs are of unequal capacity, against
 //! what Linux decides (kernel/sched/fair.c, kernel/sched/topology.c).
 
+use super::misfit::{is_misfit, Pass};
 use super::*;
 use crate::affinity::CpuId;
 use crate::fork_balance::{find_dst_cpu, Capacities, Request, RunQueue};
@@ -92,39 +93,67 @@ fn wake_with(
     )
 }
 
-/// [`misfit_with`] for a task without clamps that uses `util`.
-fn misfit(
-    src: usize,
-    util: u64,
-    busy: u64,
-    allowed: u64,
-    taken: &dyn Fn(usize) -> u64,
-) -> Option<usize> {
-    misfit_with(src, Need::unclamped(util), busy, allowed, taken)
+/// The machine as a balance pass sees it: the CPUs of `running` have as many
+/// tasks as their digit says (CPU 0 is the lowest), each of which uses all of its
+/// CPU, and the misfits of `loads` run on the CPUs with these numbers.
+struct Machine<'a> {
+    running: u64,
+    loads: &'a [(usize, u64)],
+    taken: &'a dyn Fn(usize) -> u64,
 }
 
-/// Where the task that runs alone on `src` and needs `need` is pushed.
-fn misfit_with(
-    src: usize,
-    need: Need,
-    busy: u64,
-    allowed: u64,
-    taken: &dyn Fn(usize) -> u64,
-) -> Option<usize> {
-    let busy = busy | (1 << src);
-    MODEL
-        .misfit_target(
-            src,
-            &need,
-            CpuMask::from_u64(allowed & MODELLED).without(src),
-            &|cpu| u64::from(MODEL.cpu_capacity(cpu)).saturating_sub(taken(cpu)),
-            &CpuView {
-                idle: &|cpu| !has(busy, cpu),
-                running: &|cpu| has(busy, cpu),
-                present: &|cpu| has(MODELLED, cpu),
+impl Machine<'_> {
+    fn nr(&self, cpu: usize) -> u32 {
+        match cpu < 16 {
+            true => (self.running >> (4 * cpu)) as u32 & 0xf,
+            false => 0,
+        }
+    }
+
+    fn capacity(&self, cpu: usize) -> u64 {
+        u64::from(MODEL.cpu_capacity(cpu)).saturating_sub((self.taken)(cpu))
+    }
+
+    fn pass<R>(&self, f: impl FnOnce(&Pass<'_>) -> R) -> R {
+        let idle = |cpu: usize| cpu < 16 && self.nr(cpu) == 0;
+        f(&Pass {
+            topology: &MODEL,
+            domain: MODEL.registered_cpus(),
+            idle: &idle,
+            sibling_idle: &idle,
+            run_queue: &|cpu| RunQueue {
+                nr_running: self.nr(cpu),
+                load: u64::from(self.nr(cpu)) * 1024,
+                util: u64::from(self.nr(cpu).min(1)) * 1024,
+                ..RunQueue::default()
             },
-        )
-        .map(|push| push.dst)
+            capacity_of: &|cpu| self.capacity(cpu),
+            misfit_load: &|cpu| {
+                let load = self.loads.iter().find(|(at, _)| *at == cpu);
+                load.map_or(0, |(_, load)| *load)
+            },
+        })
+    }
+
+    /// Where the task on `src` is pushed.
+    fn push(&self, src: usize, allowed: u64) -> Option<usize> {
+        self.pass(|pass| pass.destination(src, &CpuMask::from_u64(allowed)))
+    }
+}
+
+/// Where the misfit that runs alone on `src` is pushed when the CPUs of `busy`
+/// have a task each.
+fn misfit(src: usize, busy: u64, allowed: u64, taken: &dyn Fn(usize) -> u64) -> Option<usize> {
+    let running = (0..16)
+        .filter(|&cpu| cpu == src || has(busy, cpu))
+        .map(|cpu| 1u64 << (4 * cpu))
+        .sum();
+    Machine {
+        running,
+        loads: &[(src, 1024)],
+        taken,
+    }
+    .push(src, allowed)
 }
 
 /// Where a task on `cpu` is placed that uses `util`: 0 for a fork.
@@ -399,42 +428,175 @@ kernel_test_in!(
     smoke_sched_wake_weighs_idle_cores_and_capacity
 );
 
-/// `update_misfit_status` and the balance for `group_misfit_task`.
+/// `update_misfit_status`: which task is a misfit.
+fn smoke_sched_misfit_status() -> TestResult {
+    big_little(false);
+    let status = |cpu: usize, util: u64, left: u64, others: u64| {
+        is_misfit(
+            &MODEL,
+            cpu,
+            &Need::unclamped(util),
+            left,
+            &CpuMask::from_u64(others),
+        )
+    };
+    // 446 * 1024 / 1280 is 356.8.
+    if !status(0, 357, 446, 0xfe) || status(0, 356, 446, 0xfe) {
+        return TestResult::Fail("a task is a misfit without a fifth of the capacity to spare");
+    }
+    if !status(0, 300, 246, 0xfe) {
+        return TestResult::Fail("a CPU that lost capacity has a task that still fits");
+    }
+    if status(5, 1024, 1024, 0xdf) || status(0, 1024, 446, 0b1110) || status(0, 1024, 446, 0) {
+        return TestResult::Fail("a task on the biggest CPU that it may use is a misfit");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler/capacity", smoke_sched_misfit_status);
+
+/// The order of `_nohz_idle_balance`, `should_we_balance` and the group rules
+/// for `group_misfit_task`.
 fn smoke_sched_misfit_task_moves_up() -> TestResult {
     const ALL: u64 = 0xff;
+    for one_cache in [false, true] {
+        big_little(one_cache);
+        // CPU 1 balances for all the idle ones, itself last. 2 and 3 are no
+        // bigger.
+        if misfit(0, 0, ALL, &nothing) != Some(4) {
+            return TestResult::Fail("a task that outgrew its CPU did not go to a big one");
+        }
+        if misfit(0, 0b1_0000, ALL, &nothing) != Some(5) {
+            return TestResult::Fail("the first idle big CPU did not get the task");
+        }
+        // 5 has more left, but 4 is the first that has more than 446.
+        let taken = |cpu: usize| if cpu == 4 { 300 } else { 0 };
+        if misfit(0, 0, ALL, &taken) != Some(4) {
+            return TestResult::Fail("a bigger CPU came before the first one that balances");
+        }
+        if misfit(0, 0xf0, ALL, &nothing).is_some() {
+            return TestResult::Fail("a misfit was moved to a busy CPU, or to an equal one");
+        }
+        if misfit(0, 0, 0b1111, &nothing).is_some() {
+            return TestResult::Fail("a misfit left its affinity");
+        }
+        // Now CPU 4 balances for all, and 5 comes first. In a cache of its own
+        // 4 is the one to do it.
+        let first = if one_cache { 5 } else { 4 };
+        if misfit(2, 0b1111, ALL, &nothing) != Some(first) {
+            return TestResult::Fail("the idle CPUs did not balance in Linux's order");
+        }
+    }
+    // Two caches: CPU 4 balances for its own, and may not have the task, or
+    // has not enough left.
     big_little(false);
-    if misfit(0, 500, 0, ALL, &nothing) != Some(4) {
-        return TestResult::Fail("a task that outgrew its CPU did not go to a big one");
+    let taken = |cpu: usize| if cpu == 4 { 600 } else { 0 };
+    if misfit(0, 0, 0b1110_0001, &nothing).is_some() || misfit(0, 0, ALL, &taken).is_some() {
+        return TestResult::Fail("a CPU balanced that is not the first idle one of its cache");
     }
-    if misfit(0, 300, 0, ALL, &nothing).is_some() {
-        return TestResult::Fail("a task that fits its CPU was moved");
+    // One cache: every CPU is a group of its own.
+    big_little(true);
+    if misfit(0, 0, 0b1110_0001, &nothing) != Some(5) || misfit(0, 0, ALL, &taken) != Some(5) {
+        return TestResult::Fail("a CPU did not balance although it is a group of its own");
     }
-    if misfit(0, 300, 0, ALL, &|cpu| if cpu == 0 { 200 } else { 0 }) != Some(4) {
-        return TestResult::Fail("a CPU that lost capacity kept a task that no longer fits");
-    }
-    if misfit(5, 1024, 0, ALL, &nothing).is_some() {
-        return TestResult::Fail("a task on one of the biggest CPUs is no misfit");
-    }
-    if misfit(0, 500, 0xf0, ALL, &nothing).is_some() {
-        return TestResult::Fail("a misfit was moved to a busy CPU, or to an equal one");
-    }
-    if misfit(0, 500, 0, 0b1111, &nothing).is_some() {
-        return TestResult::Fail("a misfit left its affinity");
-    }
-    if misfit(0, 500, 0, ALL, &|cpu| if cpu == 4 { 300 } else { 0 }) != Some(5) {
-        return TestResult::Fail("the misfit did not go to the CPU with the most capacity");
-    }
-    // A P core with one busy thread is no better place than an E core.
+    // Neither the other thread of a busy core nor a later idle core is passed
+    // over: Linux compares capacities, and the first CPU that balances wins.
     hybrid();
-    if misfit(8, 700, 0b0001_0101, 0xffff, &nothing) != Some(6) {
-        return TestResult::Fail("a misfit did not go to the idle P core");
+    if misfit(8, 0b0001_0101, 0xffff, &nothing) != Some(3) {
+        return TestResult::Fail("a misfit did not go to the first P thread that balances");
     }
-    if misfit(8, 700, 0b0101_0101, 0xffff, &nothing).is_some() {
-        return TestResult::Fail("a misfit went beside a busy thread");
+    if misfit(8, 0b1111_1111, 0xffff, &nothing).is_some() {
+        return TestResult::Fail("a misfit went to a P core without an idle thread");
     }
     TestResult::Pass
 }
 kernel_test_in!("scheduler/capacity", smoke_sched_misfit_task_moves_up);
+
+/// `update_sd_pick_busiest` with several misfits, and with groups that come
+/// before a misfit or that need nothing.
+fn smoke_sched_biggest_misfit_goes_first() -> TestResult {
+    const ALL: u64 = 0xff;
+    let on = |running: u64, loads: &[(usize, u64)], src: usize| {
+        let machine = Machine {
+            running,
+            loads,
+            taken: &nothing,
+        };
+        machine.push(src, ALL)
+    };
+    for one_cache in [false, true] {
+        big_little(one_cache);
+        let two = [(0, 1024), (1, 3121)];
+        if on(0x11, &two, 1) != Some(4) || on(0x11, &two, 0).is_some() {
+            return TestResult::Fail("the task with the most load did not come first");
+        }
+        let equal = [(0, 1024), (1, 1024)];
+        if on(0x11, &equal, 0) != Some(4) || on(0x11, &equal, 1).is_some() {
+            return TestResult::Fail("of equal misfits the first one was not taken");
+        }
+    }
+    // A small CPU with a second task: in a cache with idle CPUs that is no
+    // overload, and the misfit goes. Alone in its group it is one, and its
+    // queued task goes first.
+    big_little(false);
+    if on(0x2, &[(0, 1024)], 0) != Some(4) {
+        return TestResult::Fail("a queued task held back a misfit");
+    }
+    if on(0x2111, &[(0, 1024)], 0).is_some() {
+        return TestResult::Fail("an overloaded cache gave away its misfit first");
+    }
+    big_little(true);
+    if on(0x2, &[(0, 1024)], 0).is_some() {
+        return TestResult::Fail("an overloaded CPU gave away its misfit first");
+    }
+    // The big ones have a queue: their cache has nothing to spare.
+    big_little(false);
+    if on(0x0222_0001, &[(0, 1024)], 0).is_some() {
+        return TestResult::Fail("a cache without spare capacity took a misfit");
+    }
+    // A CPU that has just run out of work takes the task whatever its place.
+    let taken = |cpu: usize| if cpu == 4 { 600 } else { 0 };
+    let machine = Machine {
+        running: 0x1,
+        loads: &[(0, 1024)],
+        taken: &taken,
+    };
+    let sources = machine.pass(|pass| [pass.source(6, false), pass.source(6, true)]);
+    if sources != [None, Some(0)] {
+        return TestResult::Fail("a CPU that ran out of work did not take the misfit");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler/capacity", smoke_sched_biggest_misfit_goes_first);
+
+/// `sched_reduced_capacity`: among CPUs of one size, a task that is alone leaves
+/// one that realtime tasks or interrupts keep busy.
+fn smoke_sched_lone_task_leaves_a_cpu_with_little_left() -> TestResult {
+    big_little(false);
+    let on = |taken: &dyn Fn(usize) -> u64| {
+        let machine = Machine {
+            running: 0x10_0000,
+            loads: &[],
+            taken,
+        };
+        machine.push(5, 0xff)
+    };
+    // 1024 * 100 / 117 is 875.2.
+    if on(&|cpu| if cpu == 5 { 149 } else { 0 }) != Some(4) {
+        return TestResult::Fail("a task stayed on a CPU with reduced capacity");
+    }
+    if on(&|cpu| if cpu == 5 { 148 } else { 0 }).is_some() || on(&nothing).is_some() {
+        return TestResult::Fail("a task left a CPU that has nearly all of its capacity");
+    }
+    // 4 has 850, 6 all of it.
+    if on(&|cpu| if (4..6).contains(&cpu) { 174 } else { 0 }) != Some(6) {
+        return TestResult::Fail("a task went to a CPU that has as little left");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/capacity",
+    smoke_sched_lone_task_leaves_a_cpu_with_little_left
+);
 
 /// `sched_balance_find_dst_group`: an exec leaves CPUs that are too small for
 /// what the task used, and a fork, which has used nothing, goes by the number
@@ -560,16 +722,25 @@ kernel_test_in!("scheduler/capacity", smoke_sched_wake_goes_by_the_clamps);
 
 /// `update_misfit_status` and `update_sg_wakeup_stats` with clamps.
 fn smoke_sched_misfit_and_fork_go_by_the_clamps() -> TestResult {
-    const ALL: u64 = 0xff;
     let need = |util: u64, min: u32, max: u32| Need { util, min, max };
+    let misfit = |cpu: usize, need: Need| {
+        let left = u64::from(MODEL.cpu_capacity(cpu));
+        is_misfit(
+            &MODEL,
+            cpu,
+            &need,
+            left,
+            &CpuMask::from_u64(0xff).without(cpu),
+        )
+    };
     big_little(false);
-    if misfit_with(0, need(50, 600, 1024), 0, ALL, &nothing) != Some(4) {
+    if !misfit(0, need(50, 600, 1024)) {
         return TestResult::Fail("a boosted task stayed on a small CPU");
     }
-    if misfit_with(0, need(1024, 0, 400), 0, ALL, &nothing).is_some() {
+    if misfit(0, need(1024, 0, 400)) {
         return TestResult::Fail("a capped task counted as too big for its CPU");
     }
-    if misfit_with(4, need(50, 1024, 1024), 0, ALL, &nothing).is_some() {
+    if misfit(4, need(50, 1024, 1024)) {
         return TestResult::Fail("a boosted task left one of the biggest CPUs");
     }
     if place_with(0, need(0, 1024, 1024), 0) < 4 {

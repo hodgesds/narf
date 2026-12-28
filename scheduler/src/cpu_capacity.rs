@@ -11,11 +11,9 @@
 // Related Linux source: drivers/base/arch_topology.c, drivers/base/topology.c,
 // arch/x86/kernel/cpu/aperfmperf.c.
 // Modified for NARF, 2026-12-24. fits_capacity, capacity_greater,
-// scale_rt_capacity, util_fits_cpu, select_idle_capacity, update_misfit_status
-// and the choice of the domain that has every capacity
+// scale_rt_capacity, util_fits_cpu, select_idle_capacity and the choice of the domain that has every capacity
 // (asym_cpu_capacity_classify) are adapted from those files. The levels are
-// the topology's CPU masks instead of a tree of domains, and the busy CPU
-// decides about its misfit task on its own tick.
+// the topology's CPU masks instead of a tree of domains.
 // Modified for NARF, 2026-12-28: utilisation clamps, and rt_task_fits_capacity
 // of kernel/sched/rt.c.
 
@@ -34,7 +32,7 @@
 //!   late ([`SchedTopology::select_idle_capacity`]), an idle CPU being no
 //!   reason to stay when it is too small.
 //! - A running task that has outgrown its CPU goes to a bigger one that is
-//!   idle ([`SchedTopology::misfit_target`]).
+//!   idle ([`misfit`]).
 //! - A fork, an exec and an idle CPU's pull weigh groups by what their CPUs can
 //!   do ([`crate::fork_balance`], [`SchedTopology::no_smaller`]).
 //!
@@ -54,10 +52,11 @@ use narf_lib::cpumask::CpuMask;
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::topology::{ActivePush, CpuView, SchedTopology};
+use crate::topology::SchedTopology;
 use crate::uclamp::{Clamp, Fit};
 use crate::user_policy::DeadlineParams;
 
+pub(crate) mod misfit;
 #[cfg(feature = "kernel-test")]
 mod tests;
 
@@ -528,51 +527,5 @@ impl SchedTopology {
             self.set_idle_cores(target, false);
         }
         best.map(|(_, _, cpu)| cpu)
-    }
-
-    /// Where the task that runs alone on `src` should go when it needs more
-    /// than `src` has: an idle CPU on an idle core that has more than any CPU
-    /// of `src`'s core. Linux `update_misfit_status`, `group_misfit_task` as
-    /// `update_sd_pick_busiest` takes it, and `need_active_balance` for
-    /// `migrate_misfit`, which moves the task at once.
-    ///
-    /// `candidates` are the online CPUs that it may use. A task on the biggest CPU that it may use is no misfit
-    /// (`max_allowed_capacity`). Linux takes the bigger CPU that balances
-    /// first, and may move the task again. Here it is the biggest.
-    pub(crate) fn misfit_target(
-        &self,
-        src: usize,
-        need: &Need,
-        candidates: CpuMask,
-        capacity_of: &dyn Fn(usize) -> u64,
-        view: &CpuView<'_>,
-    ) -> Option<ActivePush> {
-        let own = self.cpu_capacity(src);
-        let bigger = |cpu: usize| self.cpu_capacity(cpu) > own;
-        if !candidates.iter().any(bigger) || self.fits(src, need, capacity_of(src)) == Fit::Yes {
-            return None;
-        }
-        // `sg->sgc->max_capacity`.
-        let core = self.smt_mask(src);
-        let present = core.iter().filter(|&cpu| cpu == src || (view.present)(cpu));
-        let has = present.map(capacity_of).max().unwrap_or(0);
-        let sibling_idle = |cpu: usize| !(view.present)(cpu) || (view.idle)(cpu);
-        let mut best: Option<(u64, usize)> = None;
-        for cpu in (candidates & self.capacity_span(src))
-            .and_not(&core)
-            .iter_wrap(src + 1)
-        {
-            if !(view.idle)(cpu) || !self.is_core_idle(cpu, &sibling_idle) {
-                continue;
-            }
-            let capacity = capacity_of(cpu);
-            if capacity_greater(capacity, has) && best.is_none_or(|(most, _)| capacity > most) {
-                best = Some((capacity, cpu));
-            }
-        }
-        best.map(|(_, dst)| ActivePush {
-            dst,
-            immediate: true,
-        })
     }
 }
