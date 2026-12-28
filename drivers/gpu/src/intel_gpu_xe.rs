@@ -988,7 +988,7 @@ impl XeFile {
         address: u64,
         user: &dyn IoctlContext,
         gem: &GemState,
-        syncobjs: &narf_lib::tcb_arena::TcbArc<narf_lib::sync::SharedRegistryLock<SyncObjTable>>,
+        syncobjs: &narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<SyncObjTable>>,
     ) -> Option<Result<u64, FsError>> {
         match cmd {
             abi::GEM_CREATE if info.platform.is_discrete() && info.vram.is_some() => {
@@ -1022,7 +1022,7 @@ impl XeFile {
         info: &DeviceInfo,
         address: u64,
         user: &dyn IoctlContext,
-        syncobjs: &narf_lib::tcb_arena::TcbArc<narf_lib::sync::SharedRegistryLock<SyncObjTable>>,
+        syncobjs: &narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<SyncObjTable>>,
     ) -> Result<u64, FsError> {
         let wire = read(user, address, 32)?;
         if u64_at(&wire, 0) != 0 {
@@ -1266,7 +1266,7 @@ impl XeFile {
         address: u64,
         user: &dyn IoctlContext,
         gem: &GemState,
-        table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
+        table: &IrqSafeSpinLock<SyncObjTable>,
     ) -> Result<(), FsError> {
         let wire = read(user, address, 136)?;
         zero(&wire[..8])?;
@@ -1443,7 +1443,7 @@ impl XeFile {
         info: &DeviceInfo,
         address: u64,
         user: &dyn IoctlContext,
-        table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
+        table: &IrqSafeSpinLock<SyncObjTable>,
     ) -> Result<(), FsError> {
         let wire = read(user, address, 56)?;
         zero(&wire[..8])?;

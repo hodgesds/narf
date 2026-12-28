@@ -23,7 +23,7 @@ fn smoke_hardware_vm_dump_retains_closed_user_bo_through_capture_and_full_reset(
     let object = gem.object(handle).unwrap();
     object.write(0, &[0xa5; 8192]).unwrap();
     object.write(0, &0x05000000u32.to_le_bytes()).unwrap();
-    let weak = Arc::downgrade(&object);
+    let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
     let context = UserContext::new();
     let batch = ResidentBatch::from_vm(
         platform,

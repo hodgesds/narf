@@ -4,7 +4,10 @@
 
 //! Terminal job completion. Cancelling a wait never cancels GPU ownership.
 
-use alloc::collections::BTreeMap;
+use alloc::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+};
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
@@ -30,6 +33,8 @@ struct State {
 #[derive(Debug)]
 pub struct CompletionFence {
     state: SharedRegistryLock<State>,
+    /// What [`CompletionFence::as_drm_fence`] gave out last.
+    view: SharedRegistryLock<Weak<CompletionFenceRef>>,
 }
 
 impl Default for CompletionFence {
@@ -47,6 +52,7 @@ impl CompletionFence {
                 waiters: BTreeMap::new(),
                 next_waiter: 0,
             }),
+            view: SharedRegistryLock::new(Weak::new()),
         }
     }
 
@@ -168,10 +174,19 @@ impl narf_filesystem::DrmFence for CompletionFenceRef {
 }
 
 impl CompletionFence {
+    /// The fence for reservations, syncobjs and sync files. It is the same
+    /// `Arc` for as long as someone holds one: a job is one `dma_fence`, and
+    /// users tell fences apart by their address.
     pub fn as_drm_fence(
         this: &narf_lib::tcb_arena::TcbArc<Self>,
-    ) -> alloc::sync::Arc<dyn narf_filesystem::DrmFence> {
-        alloc::sync::Arc::new(CompletionFenceRef(this.clone()))
+    ) -> Arc<dyn narf_filesystem::DrmFence> {
+        let mut view = this.view.lock();
+        if let Some(live) = view.upgrade() {
+            return live;
+        }
+        let new = Arc::new(CompletionFenceRef(this.clone()));
+        *view = Arc::downgrade(&new);
+        new
     }
 }
 
@@ -216,7 +231,6 @@ impl Drop for FenceWait<'_> {
 #[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
-    use alloc::sync::Arc;
     use alloc::task::Wake;
     use core::sync::atomic::{AtomicUsize, Ordering};
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -291,4 +305,18 @@ mod tests {
         "drivers/gpu/intel_gpu_fence",
         smoke_submission_does_not_complete_or_wake_terminal_waiters
     );
+
+    /// A job is one `dma_fence` to its users, and its view goes with the last.
+    fn smoke_a_job_is_one_drm_fence() -> TestResult {
+        let fence = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
+        let first = CompletionFence::as_drm_fence(&fence);
+        assert!(Arc::ptr_eq(&first, &CompletionFence::as_drm_fence(&fence)));
+        assert_eq!(narf_lib::tcb_arena::TcbArc::strong_count(&fence), 2);
+        drop(first);
+        assert_eq!(narf_lib::tcb_arena::TcbArc::strong_count(&fence), 1);
+        fence.signal(Ok(()));
+        assert!(CompletionFence::as_drm_fence(&fence).is_signalled());
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/gpu/intel_gpu_fence", smoke_a_job_is_one_drm_fence);
 }

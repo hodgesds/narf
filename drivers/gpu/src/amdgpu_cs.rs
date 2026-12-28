@@ -1302,7 +1302,7 @@ pub struct CsOpen<'a> {
     pub vm: &'a VmState,
     pub gem: &'a crate::amdgpu_gem::GemState,
     pub ctx: &'a crate::amdgpu_ctx::CtxState,
-    pub syncobjs: &'a narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>,
+    pub syncobjs: &'a IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>,
     pub bo_lists: &'a crate::amdgpu_bo_list::BoListTable,
     /// The caller's descriptor table (FENCE_TO_HANDLE's fd forms); `None`
     /// for a kernel caller.

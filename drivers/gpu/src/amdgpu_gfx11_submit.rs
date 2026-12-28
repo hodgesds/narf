@@ -90,7 +90,7 @@ use core::ops::Range;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::amdgpu_clearstate;
 use crate::amdgpu_ctx::Health;
@@ -946,12 +946,12 @@ pub struct Navi31Submitter {
     vmids: IrqSafeSpinLock<VmidManager>,
     /// One lock per ring, not one for both: a submit on the GFX ring
     /// never waits on a submit (or a fence sample) on the compute ring.
-    rings: [IrqSafeSpinLock<RingState>; RING_IDS],
+    rings: [SharedRegistryLock<RingState>; RING_IDS],
     inv_engines: [u32; RING_IDS],
     admission: [crate::amdgpu_admission::Queue; RING_IDS],
     /// One hardware emitter per ring selects ready context heads.
     queues: [crate::amdgpu_cs::SubmitQueue; RING_IDS],
-    jobs: narf_lib::sync::SharedRegistryLock<Jobs<RING_IDS>>,
+    jobs: SharedRegistryLock<Jobs<RING_IDS>>,
     /// `amdgpu_fence_navi22::change_sequence()` at the last full sample,
     /// and the monotonic instant of that sample: `progress()` returns the
     /// cached per-ring sequences without touching the device while neither
@@ -1075,14 +1075,14 @@ impl Navi31Submitter {
                 config.client_vmids.0,
                 config.client_vmids.1,
             )),
-            rings: rings.map(IrqSafeSpinLock::new),
+            rings: rings.map(SharedRegistryLock::new),
             inv_engines: config.inv_engines,
             admission: [
                 crate::amdgpu_admission::Queue::new(),
                 crate::amdgpu_admission::Queue::new(),
             ],
             queues: [const { crate::amdgpu_cs::SubmitQueue::new() }; RING_IDS],
-            jobs: narf_lib::sync::SharedRegistryLock::new(Jobs::after_reset(epoch)),
+            jobs: SharedRegistryLock::new(Jobs::after_reset(epoch)),
             last_change: core::sync::atomic::AtomicU64::new(0),
             sampled_at: core::sync::atomic::AtomicU64::new(0),
             workload: IrqSafeSpinLock::new(crate::amdgpu_workload_profile::WorkloadProfile::new()),

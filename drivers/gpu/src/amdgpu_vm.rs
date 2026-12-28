@@ -1873,7 +1873,7 @@ pub fn dispatch(
     arg: usize,
     vm: &VmState,
     gem: &crate::amdgpu_gem::GemState,
-    syncobjs: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
+    syncobjs: Option<&IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
 ) -> Result<u64, FsError> {
     if drm_uapi::ioc_nr(cmd) != drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_VA {
         return Err(FsError::Unsupported);
@@ -1915,7 +1915,7 @@ pub async fn dispatch_async(
     arg: usize,
     vm: &VmState,
     gem: &crate::amdgpu_gem::GemState,
-    syncobjs: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
+    syncobjs: Option<&IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
 ) -> Option<Result<u64, FsError>> {
     if drm_uapi::ioc_nr(cmd) != drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_VA {
         return None;
@@ -2118,7 +2118,7 @@ fn check_va_request(
 /// A short (40-byte) layout or no input handles is an empty list.
 fn snapshot_input_fences(
     bytes: &[u8],
-    syncobjs: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
+    syncobjs: Option<&IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
 ) -> Result<Vec<Arc<dyn crate::drm::syncobj::DmaFence>>, FsError> {
     if bytes.len() < 64 {
         return Ok(Vec::new());
@@ -2228,7 +2228,7 @@ fn dispatch_inner(
     bytes: &[u8],
     vm: &VmState,
     gem: &crate::amdgpu_gem::GemState,
-    syncobjs: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
+    syncobjs: Option<&IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
     input_fences: &[Arc<dyn crate::drm::syncobj::DmaFence>],
 ) -> Result<u64, FsError> {
     let handle = u32::from_le_bytes(bytes[0..4].try_into().unwrap());

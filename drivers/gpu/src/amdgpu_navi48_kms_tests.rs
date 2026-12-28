@@ -81,7 +81,7 @@ fn navi48_kms_discovery_keeps_disabled_connector_connected() -> TestResult {
     assert!(card.crtcs[0].primary_fb.is_none());
     assert_eq!(
         card.native_output(CONNECTOR).and_then(|n| n.edid.clone()),
-        Some(edid.to_vec())
+        Some(edid.to_vec().into())
     );
     assert!(!card.accepts_mode(&timing_wire(&cea_1080p())));
     output.edid = None;
@@ -213,7 +213,7 @@ fn navi48_kms_publishes_connector_edid_and_refuses_other_modes() -> TestResult {
         || c.connector_type != ConnectorType::DisplayPort
         || c.modes != [mode]
         || card.crtcs[0].mode != Some(mode)
-        || card.native_output(CONNECTOR).and_then(|n| n.edid.clone()) != Some(edid.to_vec())
+        || card.native_output(CONNECTOR).and_then(|n| n.edid.clone()) != Some(edid.to_vec().into())
         || geometry(&card.mode_wire(&mode)) != geometry(&wire)
     {
         return TestResult::Fail("lit connector");
@@ -467,11 +467,11 @@ fn navi48_kms_publishes_an_output_per_port() -> TestResult {
         || card
             .native_output(connector_id(0))
             .and_then(|n| n.edid.clone())
-            != Some(edid_a.to_vec())
+            != Some(edid_a.to_vec().into())
         || card
             .native_output(connector_id(2))
             .and_then(|n| n.edid.clone())
-            != Some(edid_c.to_vec())
+            != Some(edid_c.to_vec().into())
         || card
             .native_output(connector_id(1))
             .is_none_or(|n| n.edid.is_some())
@@ -598,7 +598,7 @@ fn navi48_kms_routes_connectors_to_any_crtc() -> TestResult {
     assert_eq!(mst.modes.len(), 1);
     assert_eq!(
         card.native_output(102).and_then(|n| n.edid.clone()),
-        Some(edid_m.to_vec())
+        Some(edid_m.to_vec().into())
     );
     // Dark but discovered: connected with its admitted timing.
     let hdmi = card.connector(6).unwrap();
@@ -671,13 +671,13 @@ fn navi48_kms_publishes_every_edid_block() -> TestResult {
         card.native_output(connector_id(i))
             .and_then(|n| n.edid.clone())
     };
-    if edid(0) != Some(full.clone()) {
+    if edid(0) != Some(full.clone().into()) {
         return TestResult::Fail("lit connector lost its extension block");
     }
-    if edid(1) != Some(other.to_vec()) {
+    if edid(1) != Some(other.to_vec().into()) {
         return TestResult::Fail("lit connector reported an EDID that is not its sink's");
     }
-    if edid(2) != Some(full.clone()) {
+    if edid(2) != Some(full.clone().into()) {
         return TestResult::Fail("dark connector lost its extension block");
     }
     TestResult::Pass

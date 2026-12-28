@@ -14,7 +14,6 @@
 //! DCC word), as Linux's move blit reads and writes it.
 use super::*;
 use narf_filesystem::{dma_buf::DmaResvUsage, FsError};
-use narf_lib::mutex::SharedMutex;
 
 /// The kernel's CPU-mapped transfer window. Each queued/inflight request
 /// retains it independently of its mover or caller. Once its last owner

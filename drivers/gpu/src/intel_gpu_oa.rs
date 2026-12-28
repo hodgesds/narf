@@ -1156,7 +1156,7 @@ pub(crate) async fn observation(
     param: u64,
     user: &dyn IoctlContext,
     queues: QueueLookup<'_>,
-    syncobjs: Option<narf_lib::tcb_arena::TcbArc<narf_lib::sync::SharedRegistryLock<SyncObjTable>>>,
+    syncobjs: Option<narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<SyncObjTable>>>,
 ) -> Result<u64, FsError> {
     errno(match op {
         0 => open(backend, param, user, queues, Gate::PHYSICAL, syncobjs).await,
@@ -1182,7 +1182,7 @@ pub(crate) async fn open(
     user: &dyn IoctlContext,
     queues: QueueLookup<'_>,
     gate: Gate,
-    syncobjs: Option<narf_lib::tcb_arena::TcbArc<narf_lib::sync::SharedRegistryLock<SyncObjTable>>>,
+    syncobjs: Option<narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<SyncObjTable>>>,
 ) -> Result<u64, Error> {
     let device = device_of(backend.as_deref())?;
     let backend = backend.ok_or(FsError::NoDevice)?;
@@ -2408,7 +2408,7 @@ pub(crate) struct File {
     session: Arc<Session>,
     backend: Arc<dyn UserBackend>,
     gate: Gate,
-    syncobjs: Option<narf_lib::tcb_arena::TcbArc<narf_lib::sync::SharedRegistryLock<SyncObjTable>>>,
+    syncobjs: Option<narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<SyncObjTable>>>,
 }
 impl core::fmt::Debug for File {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

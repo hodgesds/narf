@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use narf_capabilities::{Cap, Read};
 use narf_graphics_driver::generic::GenericFb;
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::SharedMutex;
 #[path = "amdgpu_navi48_client_draw.rs"]
 mod client_draw;
 #[path = "amdgpu_navi48_client_shader.rs"]
@@ -40,7 +40,7 @@ pub(crate) fn set_media_idle_reader(jpeg: bool, gated: bool) {
 pub(crate) async fn gc_owner() -> Result<
     (
         crate::amdgpu_navi48_gfxoff::Reference,
-        narf_lib::mutex::MutexGuard<'static, Option<alloc::boxed::Box<boot::ColdBoot>>>,
+        narf_lib::mutex::SharedMutexGuard<'static, Option<alloc::boxed::Box<boot::ColdBoot>>>,
     ),
     narf_filesystem::FsError,
 > {
@@ -130,7 +130,7 @@ pub fn set_shader_proof(enabled: bool) {
     SHADER_PROOF.store(enabled, core::sync::atomic::Ordering::Release);
 }
 
-static OWNER: Mutex<Option<alloc::boxed::Box<boot::ColdBoot>>> = Mutex::new(None);
+static OWNER: SharedMutex<Option<alloc::boxed::Box<boot::ColdBoot>>> = SharedMutex::new(None);
 // Spans each synchronous fence read. Reset freezes/unfreezes ledgers under
 // this lock, draining older samples before changing power or retiring replay.
 // Advancing generation excludes old readers from replacement hardware.
@@ -541,11 +541,11 @@ fn register_submitter(
                 [None; crate::amdgpu_jpeg_navi48::SLOTS],
             ),
             contexts: [const { narf_lib::sync::IrqSafeSpinLock::new((0, 0)) }; RINGS],
-            vmids: narf_lib::sync::SharedRegistryLock::new(crate::amdgpu_vmid::VmidManager::new(
+            vmids: narf_lib::sync::IrqSafeSpinLock::new(crate::amdgpu_vmid::VmidManager::new(
                 CLIENT_VMIDS.0,
                 CLIENT_VMIDS.1,
             )),
-            mm_vmids: narf_lib::sync::SharedRegistryLock::new(crate::amdgpu_vmid::VmidManager::new(
+            mm_vmids: narf_lib::sync::IrqSafeSpinLock::new(crate::amdgpu_vmid::VmidManager::new(
                 CLIENT_VMIDS.0,
                 CLIENT_VMIDS.1,
             )),
@@ -749,7 +749,7 @@ pub fn native_display_running() -> bool {
 static PRESENT_GATED: AtomicBool = AtomicBool::new(false);
 /// The operation retains the transition even if its caller cancels.
 /// Resume waits for suspend/rollback before taking the parked owner.
-static PM_TRANSITION: Mutex<()> = Mutex::new(());
+static PM_TRANSITION: SharedMutex<()> = SharedMutex::new(());
 /// Hold DRM presentation off (`gate`) or let it run again. Holding it off
 /// completes every queued frame without showing it (its event fires; its
 /// framebuffers never show), as its commit is dropped.
@@ -1608,9 +1608,9 @@ struct Submitter {
     /// a reset reuses the retained copy. Touched only under OWNER.
     jpeg_slots: narf_lib::sync::IrqSafeSpinLock<[Option<u64>; crate::amdgpu_jpeg_navi48::SLOTS]>,
     /// Touched only under OWNER, beside the submission it grants.
-    vmids: narf_lib::sync::SharedRegistryLock<crate::amdgpu_vmid::VmidManager>,
+    vmids: narf_lib::sync::IrqSafeSpinLock<crate::amdgpu_vmid::VmidManager>,
     /// MMHUB VMIDs are independent of the graphics/compute/SDMA namespace.
-    mm_vmids: narf_lib::sync::SharedRegistryLock<crate::amdgpu_vmid::VmidManager>,
+    mm_vmids: narf_lib::sync::IrqSafeSpinLock<crate::amdgpu_vmid::VmidManager>,
     /// Each ring's last job's context, `(VmState::owner, ctx_id)`: the
     /// scheduler entity Linux compares for AMDGPU_HAVE_CTX_SWITCH. One
     /// lock per ring: a submit on GFX never waits on a submit on SDMA.
@@ -9102,7 +9102,9 @@ mod tests {
             image: Some(image.clone()),
             pending: Some((
                 GemCursor {
-                    pin: Arc::new(object.pin_scanout().unwrap()),
+                    pin: narf_lib::tcb_arena::TcbArc::new(
+                        crate::amdgpu_gem::GemObject::pin_scanout(&object).unwrap(),
+                    ),
                     offset: 0,
                     pitch,
                     width: 64,
@@ -10251,7 +10253,9 @@ mod tests {
             let object = gem
                 .object(u32::from_le_bytes(b[0..4].try_into().unwrap()))
                 .ok_or("GEM object")?;
-            let pin = Arc::new(object.pin_scanout().map_err(|_| "pin")?);
+            let pin = narf_lib::tcb_arena::TcbArc::new(
+                crate::amdgpu_gem::GemObject::pin_scanout(&object).map_err(|_| "pin")?,
+            );
             // A 64x64 full-frame primary from a 128-pixel-pitch buffer.
             let f = PlaneFrame {
                 bo: Some(pin.clone()),

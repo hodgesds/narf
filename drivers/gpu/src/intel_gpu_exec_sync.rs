@@ -11,6 +11,7 @@ use crate::{
 };
 use alloc::{sync::Arc, vec, vec::Vec};
 use narf_filesystem::{DrmFence, FsError, IoctlContext};
+use narf_lib::sync::IrqSafeSpinLock;
 
 /// I915_EXEC_FENCE_WAIT / I915_EXEC_FENCE_SIGNAL; every other bit is
 /// __I915_EXEC_FENCE_UNKNOWN_FLAGS.
@@ -93,7 +94,7 @@ fn access_ok(address: u64, size: u64) -> bool {
 
 /// drm_syncobj_find: the object behind `handle`, referenced; -ENOENT.
 fn find(
-    table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
+    table: &IrqSafeSpinLock<SyncObjTable>,
     handle: u32,
 ) -> Result<narf_lib::tcb_arena::TcbArc<SyncObjCore>, FsError> {
     let core = table.lock().get(handle).map(|object| object.core().clone());
@@ -109,7 +110,7 @@ impl SyncRequest {
     pub fn read(
         user: &dyn IoctlContext,
         wire: &[u8; 64],
-        table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
+        table: &IrqSafeSpinLock<SyncObjTable>,
     ) -> Result<Self, FsError> {
         let flags = u64_at(wire, 40);
         let array = flags & abi::EXEC_FENCE_ARRAY != 0;
@@ -217,7 +218,7 @@ impl SyncRequest {
     fn timeline(
         &mut self,
         user: &dyn IoctlContext,
-        table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
+        table: &IrqSafeSpinLock<SyncObjTable>,
         ext: &[u8],
     ) -> Result<(), FsError> {
         let entries = u64_at(ext, 32);
@@ -273,7 +274,7 @@ impl SyncRequest {
     fn binary(
         &mut self,
         user: &dyn IoctlContext,
-        table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
+        table: &IrqSafeSpinLock<SyncObjTable>,
         array: u64,
         count: u32,
     ) -> Result<(), FsError> {

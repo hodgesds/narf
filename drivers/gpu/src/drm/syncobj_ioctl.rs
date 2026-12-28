@@ -37,6 +37,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::syncobj::{self as so, SyncObjCore, SyncObjTable, WaitPoll};
 use crate::drm_ioctl_bridge::{copy_in, copy_out};
@@ -121,7 +122,7 @@ fn read_points(ptr: u64, count: usize) -> Result<Vec<u64>, FsError> {
 
 /// `drm_syncobj_array_find`: handles copied in, each resolved (-ENOENT).
 fn find_array(
-    table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
+    table: &IrqSafeSpinLock<SyncObjTable>,
     ptr: u64,
     count: usize,
 ) -> Result<Vec<narf_lib::tcb_arena::TcbArc<SyncObjCore>>, FsError> {
@@ -130,7 +131,7 @@ fn find_array(
 }
 
 fn lookup(
-    table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
+    table: &IrqSafeSpinLock<SyncObjTable>,
     handle: u32,
 ) -> Option<narf_lib::tcb_arena::TcbArc<SyncObjCore>> {
     table.lock().get(handle).ok().map(|o| o.core().clone())
@@ -168,7 +169,7 @@ pub fn find_fence_step(
 pub fn step(
     nr: u32,
     arg: usize,
-    table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
+    table: &IrqSafeSpinLock<SyncObjTable>,
     timeline: bool,
     ctx: Option<&dyn IoctlContext>,
     started_ns: u64,
@@ -182,7 +183,7 @@ pub fn step(
 fn step_inner(
     nr: u32,
     arg: usize,
-    table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
+    table: &IrqSafeSpinLock<SyncObjTable>,
     timeline: bool,
     ctx: Option<&dyn IoctlContext>,
     started_ns: u64,
@@ -672,7 +673,7 @@ pub(crate) async fn signal_eventfd(fence: Arc<dyn so::DmaFence>, file: Arc<dyn F
 pub async fn dispatch(
     nr: u32,
     arg: usize,
-    table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
+    table: &IrqSafeSpinLock<SyncObjTable>,
     timeline: bool,
     ctx: &dyn IoctlContext,
 ) -> Option<Result<u64, FsError>> {
@@ -702,7 +703,7 @@ pub async fn dispatch(
 pub fn dispatch_sync(
     nr: u32,
     arg: usize,
-    table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
+    table: &IrqSafeSpinLock<SyncObjTable>,
     timeline: bool,
 ) -> Option<Result<u64, FsError>> {
     if !is_syncobj_ioctl(nr) {
