@@ -105,6 +105,10 @@ use std::path::Path;
 /// Largest frame a kernel function may have without an allowlist entry.
 pub const BUDGET: u64 = 8 * 1024;
 
+/// How many of the functions that a large generic shim calls are named, to
+/// tell whose state it holds.
+const SHIM_CALLEES: usize = 8;
+
 /// How far under its ceiling the worst path may be before the ceiling has to
 /// be lowered.
 const CEILING_SLACK: u64 = 256;
@@ -466,13 +470,37 @@ fn read_image(elf: &Path) -> Result<Image> {
 }
 
 /// Generic shims from `core`/`alloc` carry whatever the compiler
-/// inlined into them from their caller. Reported, not listed.
+/// inlined into them from their caller. Reported, not listed. So does the
+/// scheduler's own, through which it polls every task: it has taken the place
+/// of `Pin<Box<F>>::poll` there, and holds the poll of the task's future.
 fn is_generic_shim(name: &str) -> bool {
     name.starts_with("core::")
         || name.starts_with("alloc::")
         || name.starts_with("<core::")
         || name.starts_with("<alloc::")
         || name.starts_with("<&")
+        || name == "narf_scheduler::tcb::poll_erased"
+}
+
+/// What the largest instance of the shim `name` calls directly, by name and
+/// without other shims: which caller's state it holds.
+fn shim_callees(
+    name: &str,
+    frames: &BTreeMap<String, u64>,
+    calls: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<String> {
+    let largest = frames
+        .iter()
+        .filter(|(symbol, _)| demangle(symbol) == name)
+        .max_by_key(|(_, size)| **size);
+    let Some(callees) = largest.and_then(|(symbol, _)| calls.get(symbol)) else {
+        return Vec::new();
+    };
+    let names: BTreeSet<String> = callees.iter().map(|callee| demangle(callee)).collect();
+    names
+        .into_iter()
+        .filter(|callee| !is_generic_shim(callee))
+        .collect()
 }
 
 /// Arch an allowlist entry applies to. An unscoped entry applies to
@@ -878,11 +906,15 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
     let big_shims: Vec<String> = shims
         .iter()
         .filter(|(_, size)| **size > BUDGET)
-        .map(|(name, size)| format!("  {size:>7}  {name}"))
+        .map(|(name, size)| {
+            let callees = shim_callees(name, &image.raw_frames, &image.calls);
+            let shown = &callees[..callees.len().min(SHIM_CALLEES)];
+            format!("  {size:>7}  {name}  (calls {})", shown.join(", "))
+        })
         .collect();
     if !big_shims.is_empty() {
         println!(
-            "cargo narf: frame budget: {} core/alloc generic shim(s) over {BUDGET} bytes \
+            "cargo narf: frame budget: {} generic shim(s) over {BUDGET} bytes \
              (their callers' inlined state, not listed):\n{}",
             big_shims.len(),
             big_shims.join("\n")
@@ -1036,8 +1068,8 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
 mod tests {
     use super::{
         applicable, judge_worst_path, parse_allowlist, parse_stack_sizes,
-        parse_worst_path_ceilings, record_verdict, recursion_findings, worst_path, ArchScope,
-        VariantScope, CEILING_SLACK,
+        parse_worst_path_ceilings, record_verdict, recursion_findings, shim_callees, worst_path,
+        ArchScope, VariantScope, CEILING_SLACK,
     };
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -1053,6 +1085,22 @@ mod tests {
             vec![(0x1000, 0x48), (0x2000, 16384)]
         );
         assert!(parse_stack_sizes(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn names_what_the_largest_instance_of_a_shim_calls() {
+        const SMALL: &str = "_ZN14narf_scheduler3tcb11poll_erased17h0000000000000001E";
+        const LARGE: &str = "_ZN14narf_scheduler3tcb11poll_erased17h0000000000000002E";
+        const SHIM: &str = "_ZN4core3ptr13drop_in_place17h0000000000000003E";
+        let set = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let frames = BTreeMap::from([(SMALL.to_string(), 64), (LARGE.to_string(), 9000)]);
+        let calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::from([
+            (SMALL.to_string(), set(&["small_task"])),
+            (LARGE.to_string(), set(&["large_task", SHIM])),
+        ]);
+        let name = "narf_scheduler::tcb::poll_erased";
+        assert_eq!(shim_callees(name, &frames, &calls), ["large_task"]);
+        assert!(shim_callees("core::other", &frames, &calls).is_empty());
     }
 
     #[test]
