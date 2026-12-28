@@ -81,16 +81,14 @@ pub(crate) fn socket_iso(body: Vec<u8>) -> Option<alloc::vec::Vec<u8, narf_memor
 pub fn drain_event(dev: u16) -> Option<Vec<u8>> {
     if crate::pump::is_attached(dev as usize) {
         // Copy out of the shared queue into the caller's domain.
-        return crate::pump::take_socket_event(dev as usize)
-            .map(|frame| frame.iter().copied().collect());
+        return crate::pump::take_socket_event(dev as usize).map(|frame| frame.to_vec());
     }
     if crate::pm::is_parked(dev as usize) {
         return None;
     }
     let controller = controller::get_live(dev as usize)?;
     let Some(event) = controller.transport().recv_event().ok()? else {
-        return socket_iso(controller.transport().recv_iso().ok()??)
-            .map(|frame| frame.iter().copied().collect());
+        return socket_iso(controller.transport().recv_iso().ok()??).map(|frame| frame.to_vec());
     };
     // HCI_EVENT_PKT || code || param-length || params.
     let mut out = Vec::with_capacity(3 + event.params.len());

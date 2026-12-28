@@ -197,7 +197,7 @@ fn dsd_bq_params(dsd: &[Value]) -> Option<Vec<u8>> {
                 }
                 "realtek,bq-params" => {
                     params = Some(match value {
-                        Value::Buffer(bytes) => bytes.iter().copied().collect(),
+                        Value::Buffer(bytes) => bytes.to_vec(),
                         Value::Package(items) => {
                             let mut bytes = Vec::with_capacity(items.len());
                             for item in items {

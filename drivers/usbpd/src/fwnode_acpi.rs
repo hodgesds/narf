@@ -316,15 +316,18 @@ mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn dsd(entries: Vec<Value>, subnodes: Vec<Value>) -> Value {
-        Value::Package(vec![
-            Value::Buffer(DEVICE_PROPERTIES_UUID.to_vec()),
-            Value::Package(entries),
-            Value::Buffer(HIERARCHICAL_DATA_UUID.to_vec()),
-            Value::Package(subnodes),
-        ])
+        Value::Package(narf_aml::shared_vec_of([
+            Value::Buffer(narf_aml::shared_bytes(&DEVICE_PROPERTIES_UUID)),
+            Value::Package(narf_aml::shared_vec_of(entries)),
+            Value::Buffer(narf_aml::shared_bytes(&HIERARCHICAL_DATA_UUID)),
+            Value::Package(narf_aml::shared_vec_of(subnodes)),
+        ]))
     }
     fn kv(key: &str, value: Value) -> Value {
-        Value::Package(vec![Value::String(String::from(key)), value])
+        Value::Package(narf_aml::shared_vec_of([
+            Value::String(narf_aml::SharedString::from(key)),
+            value,
+        ]))
     }
 
     fn acpi_dsd_hierarchical_subnodes_parse() -> TestResult {
@@ -333,9 +336,14 @@ mod tests {
         let device = dsd(
             vec![kv(
                 "compatible",
-                Value::Package(vec![Value::String(String::from("nokia,smia"))]),
+                Value::Package(narf_aml::shared_vec_of([Value::String(
+                    narf_aml::SharedString::from("nokia,smia"),
+                )])),
             )],
-            vec![kv("port@0", Value::String(String::from("PRT0")))],
+            vec![kv(
+                "port@0",
+                Value::String(narf_aml::SharedString::from("PRT0")),
+            )],
         );
         if dsd_data_subnodes(&device) != vec![(String::from("port@0"), String::from("PRT0"))]
             || dsd_device_properties(&device).len() != 1
@@ -347,11 +355,11 @@ mod tests {
                 kv("reg", Value::Integer(0)),
                 kv(
                     "remote-endpoint",
-                    Value::Package(vec![
-                        Value::String(String::from("\\_SB.PCI0.ISP")),
-                        Value::String(String::from("port@4")),
-                        Value::String(String::from("endpoint@0")),
-                    ]),
+                    Value::Package(narf_aml::shared_vec_of([
+                        Value::String(narf_aml::SharedString::from("\\_SB.PCI0.ISP")),
+                        Value::String(narf_aml::SharedString::from("port@4")),
+                        Value::String(narf_aml::SharedString::from("endpoint@0")),
+                    ])),
                 ),
             ],
             Vec::new(),

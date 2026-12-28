@@ -307,7 +307,7 @@ mod tests {
         kt_assert_eq!(
             address(&Value::Package(narf_aml::shared_vec_of([
                 half(1),
-                Value::String(String::from("2"))
+                Value::String(narf_aml::SharedString::from("2"))
             ]))),
             None
         );

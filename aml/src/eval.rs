@@ -1816,8 +1816,8 @@ fn eval_term_arg_inner(
         DEREF_OF_OP => match eval_term_arg_raw(buf, cur, state)? {
             Value::Reference(reference) => reference.read()?.resolve()?,
             Value::String(bytes) => {
-                let text = String::from_utf8(bytes.lock().iter().copied().collect())
-                    .map_err(|_| AmlError::TypeMismatch)?;
+                let text =
+                    String::from_utf8(bytes.lock().to_vec()).map_err(|_| AmlError::TypeMismatch)?;
                 let node = resolve_name(&text, &state.scope).ok_or(AmlError::NameNotFound)?;
                 named_object(&node.path)?
             }

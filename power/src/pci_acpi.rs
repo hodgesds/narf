@@ -685,12 +685,9 @@ fn link_possible(
                 .collect::<Vec<u32>>();
             Some((irqs, false, level, active_low))
         }
-        narf_aml::resource::ResourceItem::ExtendedIrq { flags, gsis } => Some((
-            gsis.iter().copied().collect(),
-            true,
-            flags & 0x02 == 0,
-            flags & 0x04 != 0,
-        )),
+        narf_aml::resource::ResourceItem::ExtendedIrq { flags, gsis } => {
+            Some((gsis.to_vec(), true, flags & 0x02 == 0, flags & 0x04 != 0))
+        }
         _ => None,
     })
 }

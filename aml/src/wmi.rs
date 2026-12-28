@@ -395,7 +395,7 @@ pub fn enumerate_guids() -> Vec<WmiGuid> {
 /// that ran `enumerate_guids()` at boot can call this lock-free
 /// (single reader at a time is fine given boot-sequential model).
 pub fn list_guids() -> Vec<WmiGuid> {
-    WMI_GUIDS.lock().iter().cloned().collect()
+    WMI_GUIDS.lock().to_vec()
 }
 
 /// Invoke the AML method for a WMI GUID (the `WMxx` method on the
