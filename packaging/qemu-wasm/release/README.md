@@ -17,6 +17,10 @@ The `browser-demo` workflow runs them, boots the site behind Caddy at `/narf`
 in Chromium, Firefox and WebKit, and keeps it as the artifact
 `narf-browser-demo`. It publishes nothing.
 
+The QEMU build is reproducible: its three files are bit for bit the ones that
+`build.py` downloads, and `build.py` checks that. So the sources here are also
+the source of the downloaded emulator.
+
 ## Build it by hand
 
 This takes the tools that the main README names, and also Docker, Meson 1.5,

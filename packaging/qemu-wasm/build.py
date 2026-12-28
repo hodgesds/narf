@@ -59,7 +59,13 @@ def runtime(args, output):
     cache = args.cache
     cache.mkdir(parents=True, exist_ok=True)
     if args.qemu:
-        for name in [*(name for name in QEMU if name != "load-rom.data"), *ROMS]:
+        # The build in release/ gives the very files of the download.
+        for name, digest in QEMU.items():
+            if name != "load-rom.data":
+                if hashlib.sha256((args.qemu / name).read_bytes()).hexdigest() != digest:
+                    raise ValueError(f"unexpected digest for {args.qemu / name}")
+                shutil.copyfile(args.qemu / name, output / name)
+        for name in ROMS:
             shutil.copyfile(args.qemu / name, output / name)
     else:
         for name, digest in QEMU.items():

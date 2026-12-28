@@ -36,9 +36,10 @@ LIBFFI = ("https://github.com/libffi/libffi", "adbcf2b247696dde2667ab552cb93e0c7
 GLIB = ("https://gitlab.gnome.org/GNOME/glib.git", "069fd1d8cf3983f3d824ccb4aa6af4028570b9ab")
 
 # Firmware for machines this build does not have. QEMU's tree carries it
-# as binaries only, so it is left out of the published source.
+# as binaries only, so it is left out of the published source. The edk2
+# images stay, because QEMU's build files name them.
 QEMU_BLOBS = [
-    "*.rom", "*.fd.bz2", "*.img", "*.ndrv", "*.rsrc", "openbios-*", "opensbi-*", "u-boot*",
+    "*.rom", "*.img", "*.ndrv", "*.rsrc", "openbios-*", "opensbi-*", "u-boot*",
     "skiboot.lid", "slof.bin", "palcode-clipper", "npcm7xx_bootrom.bin", "QEMU,*.bin",
 ]
 
