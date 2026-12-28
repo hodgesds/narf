@@ -1513,7 +1513,7 @@ pub fn find_video_streaming_iso_in_ep(cfg: &[u8]) -> u8 {
 
 /// The most that an isochronous alternate setting of the interface carries in
 /// an interval, `None` if it has no such setting.
-fn max_isochronous_payload(
+pub(crate) fn max_isochronous_payload(
     endpoints: &[UvcStreamingEndpoint],
     interface_number: u8,
 ) -> Option<u32> {

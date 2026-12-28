@@ -14,38 +14,33 @@
 //! Per camera:
 //!
 //! 1. **probe** reads the configuration descriptor, finds the
-//!    VideoControl / VideoStreaming pair (`crate::probe_uvc`), the formats
-//!    (`crate::parse_streaming_descriptors`), the UVC version and clock
-//!    from the VC header and every streaming alternate setting, then sends
-//!    SET_CONFIGURATION.
+//!    VideoControl / VideoStreaming pair (`crate::probe_uvc`) and every
+//!    streaming alternate setting, sends SET_CONFIGURATION and selects
+//!    alternate setting 0.
 //! 2. **register** publishes `/dev/video<N>` and waits for requests.
-//! 3. **STREAMON** runs the same negotiation as the built-in driver and
-//!    as Linux `uvc_video_start_streaming()`: PROBE SET_CUR with the
-//!    format the application set, PROBE GET_CUR, COMMIT SET_CUR with what
-//!    the camera accepted, then SET_INTERFACE to the least-bandwidth
-//!    alternate setting whose packets fit `dwMaxPayloadTransferSize`
-//!    (`uvc_init_video_isoc()`), or to the bulk alternate. Only then does
-//!    it answer the request, so a refused format fails the ioctl.
+//! 3. **STREAMON**: the kernel has committed the camera to a stream by then
+//!    (see 6) and says how large its payloads and frames get. SET_INTERFACE
+//!    selects the least-bandwidth alternate setting whose packets fit
+//!    `dwMaxPayloadTransferSize` (`uvc_init_video_isoc()`), or the bulk
+//!    alternate. Only then is the request answered, so a stream that cannot
+//!    start fails the ioctl.
 //! 4. **streaming** keeps [`TD_DEPTH`] transfers posted on the streaming
 //!    endpoint and feeds every completed payload, in submission order, to
 //!    the shared [`FrameReassembler`]; each whole frame goes to the node.
 //! 5. **STREAMOFF** cancels the posted transfers, drains them and selects
 //!    alternate setting 0 before it answers.
-//! 6. **controls**: the kernel builds the node's V4L2 control list itself,
-//!    as it does the format table, and sends each Processing Unit / Camera
-//!    Terminal class request it needs through the node's control relay
-//!    (`narf_usb_video_ctrl_request`). This module only carries a request
-//!    to its VideoControl interface and answers with the result
+//! 6. **requests to the camera**: the kernel builds the node's V4L2 control
+//!    list itself, as it does the format table, and negotiates the formats.
+//!    It sends each class request it needs, to a Processing Unit or Camera
+//!    Terminal or, PROBE and COMMIT, to the VideoStreaming interface, through
+//!    the node's control relay (`narf_usb_video_ctrl_request`). This module
+//!    only carries a request to the interface and answers with the result
 //!    (`narf_usb_video_ctrl_done`), between its own EP0 requests, so
 //!    brightness and the other controls work while streaming as they do
 //!    built in.
 //!
 //! Everything runs from completion callbacks and a 1 ms poller in the
 //! module's own domain; nothing blocks.
-//!
-//! STREAMON requests the frame interval the application chose with
-//! `VIDIOC_S_PARM` (`narf_usb_video_interval`), snapped to what the frame
-//! supports.
 //!
 //! Not forwarded yet (built-in only too): still images and the
 //! VideoControl status endpoint.
@@ -58,12 +53,10 @@ use alloc::vec::Vec;
 use narf_module_rt::printkln;
 use narf_module_rt::sync::SpinLock;
 
-use crate::commit::VsProbeCommit;
-use crate::descriptor::VcHeader;
 use crate::negotiate::{self, StreamingAlt};
 use crate::payload::{FrameReassembler, PushResult, ReassemblyConfig};
 use crate::probe::probe_uvc;
-use crate::streaming::{parse_streaming_descriptors, PixelFmt, StreamFormat};
+use crate::streaming::parse_streaming_descriptors;
 
 const NAME: &[u8] = b"uvcvideo-module";
 
@@ -76,9 +69,6 @@ const SUBCLASS_VIDEOCONTROL: u8 = 0x01;
 /// Standard and UVC class requests.
 const STD_REQ_SET_CONFIGURATION: u8 = 0x09;
 const UVC_SET_CUR: u8 = 0x01;
-const UVC_GET_CUR: u8 = 0x81;
-const VS_PROBE_CONTROL: u8 = 0x01;
-const VS_COMMIT_CONTROL: u8 = 0x02;
 const RT_CLASS_INTERFACE_OUT: u8 = 0x21;
 const RT_CLASS_INTERFACE_IN: u8 = 0xA1;
 
@@ -86,9 +76,8 @@ const RT_CLASS_INTERFACE_IN: u8 = 0xA1;
 const VIDEO_OP_START: u32 = 1;
 const VIDEO_OP_STOP: u32 = 2;
 
-/// Largest control payload the relay carries (UVC standard controls are at
-/// most 4 bytes; GET_LEN answers 2).
-const CTRL_MAX: usize = 8;
+/// Largest control payload the relay carries: PROBE and COMMIT of UVC 1.5.
+const CTRL_MAX: usize = 48;
 
 /// Largest configuration descriptor the datapath hands out
 /// (`narf_bus::module_usb::MAX_CONFIG_DESCRIPTOR`).
@@ -160,8 +149,8 @@ unsafe extern "C" {
     fn narf_usb_video_request(dev: u64, node: u32, out: *mut u32) -> i32;
     fn narf_usb_video_done(dev: u64, node: u32, seq: u32, status: i32) -> i32;
     fn narf_usb_video_frame(dev: u64, node: u32, data: *const u8, len: usize) -> i32;
-    fn narf_usb_video_interval(dev: u64, node: u32, out: *mut u32) -> i32;
     fn narf_usb_video_ctrl_request(dev: u64, node: u32, out: *mut u32) -> i32;
+    fn narf_usb_video_ctrl_data(dev: u64, node: u32, seq: u32, out: *mut u8, len: usize) -> i32;
     fn narf_usb_video_ctrl_done(
         dev: u64,
         node: u32,
@@ -277,14 +266,10 @@ fn collect(token: u64, urb: u64, buf: &mut [u8]) -> Option<Result<usize, i32>> {
 enum Phase {
     /// SET_CONFIGURATION in flight.
     SetConfig,
+    /// The first SET_INTERFACE to alternate 0 in flight.
+    Settle,
     /// `/dev/video<N>` published; waiting for STREAMON.
     Idle,
-    /// PROBE SET_CUR in flight.
-    ProbeSet,
-    /// PROBE GET_CUR in flight.
-    ProbeGet,
-    /// COMMIT SET_CUR in flight.
-    Commit,
     /// SET_INTERFACE to the streaming alternate in flight.
     SetAlt,
     /// Transfers posted, frames flowing.
@@ -302,9 +287,6 @@ struct State {
     phase: Phase,
     vc_iface: u8,
     vs_iface: u8,
-    bcd_uvc: u16,
-    clock_frequency: u32,
-    formats: Vec<StreamFormat>,
     alts: Vec<StreamingAlt>,
     node: Option<u32>,
     /// The EP0 / SET_INTERFACE request in flight.
@@ -314,7 +296,10 @@ struct State {
     /// STREAMOFF).
     seq: u32,
     answer: Option<i32>,
-    accepted: Option<VsProbeCommit>,
+    /// The most bytes in a payload transfer and in a frame of the stream that
+    /// starts.
+    max_payload: u32,
+    max_frame: u32,
     alt: Option<StreamingAlt>,
     td_len: usize,
     /// Streaming transfers, oldest first: payloads are fed in submission
@@ -351,17 +336,18 @@ impl Device {
         };
         match state.phase {
             Phase::SetConfig => self.set_config_done(&mut state),
+            Phase::Settle => self.settled(&mut state),
             Phase::Idle => self.idle(&mut state),
-            Phase::ProbeSet => self.probe_set_done(&mut state),
-            Phase::ProbeGet => self.probe_get_done(&mut state),
-            Phase::Commit => self.commit_done(&mut state),
             Phase::SetAlt => self.set_alt_done(&mut state),
             Phase::Streaming => self.stream(&mut state),
             Phase::Drain => self.drain(&mut state),
             Phase::Park => self.park_done(&mut state),
             Phase::Failed => {}
         }
-        if !matches!(state.phase, Phase::SetConfig | Phase::Failed) {
+        if !matches!(
+            state.phase,
+            Phase::SetConfig | Phase::Settle | Phase::Failed
+        ) {
             self.control(&mut state);
         }
     }
@@ -405,19 +391,28 @@ impl Device {
         let mut words = [0u32; 6];
         // SAFETY: `words` is six writable, aligned `u32`s.
         let rc = unsafe { narf_usb_video_ctrl_request(self.token, node, words.as_mut_ptr()) };
-        let [seq, request, selector, unit, len, data] = words;
+        let [seq, request, selector, unit, len, _] = words;
         if rc != 0 || seq == state.ctrl_seq {
             return;
         }
         state.ctrl_seq = seq;
         let len = len as usize;
-        // Only Processing Unit / Camera Terminal class requests on this
-        // camera's VideoControl interface: SET_CUR or a GET_*.
-        let valid = (request == u32::from(UVC_SET_CUR) || (0x81..=0x87).contains(&request))
-            && (1..=255).contains(&unit)
+        let out = request == u32::from(UVC_SET_CUR);
+        // Only class requests to a Processing Unit or Camera Terminal on this
+        // camera's VideoControl interface, or to its VideoStreaming interface
+        // (unit 0): SET_CUR or a GET_*.
+        let mut valid = (out || (0x81..=0x87).contains(&request))
+            && unit <= 255
             && (1..=255).contains(&selector)
-            && (1..=CTRL_MAX).contains(&len)
-            && (request != u32::from(UVC_SET_CUR) || len <= 4);
+            && (1..=CTRL_MAX).contains(&len);
+        let mut bytes = [0u8; CTRL_MAX];
+        if valid && out {
+            // SAFETY: `bytes` names `CTRL_MAX` writable bytes, and `len` is no
+            // more than that.
+            let rc =
+                unsafe { narf_usb_video_ctrl_data(self.token, node, seq, bytes.as_mut_ptr(), len) };
+            valid = rc == 0;
+        }
         if !valid {
             // SAFETY: no data; a stale `seq` is refused harmlessly.
             let _ = unsafe {
@@ -425,7 +420,11 @@ impl Device {
             };
             return;
         }
-        let out = request == u32::from(UVC_SET_CUR);
+        let interface = if unit == 0 {
+            state.vs_iface
+        } else {
+            state.vc_iface
+        };
         let setup = setup_packet(
             if out {
                 RT_CLASS_INTERFACE_OUT
@@ -434,10 +433,9 @@ impl Device {
             },
             request as u8,
             (selector as u16) << 8,
-            ((unit as u16) << 8) | u16::from(state.vc_iface),
+            ((unit as u16) << 8) | u16::from(interface),
             len as u16,
         );
-        let bytes = data.to_le_bytes();
         let submitted = if out {
             submit_control(self.token, setup, &bytes[..len], 0)
         } else {
@@ -462,31 +460,16 @@ impl Device {
             None => {}
             Some(Ok(_)) => {
                 state.setup_urb = 0;
-                let mut node = 0u32;
-                // SAFETY: `kick` is this module's callback; `node` is a
-                // live local. The kernel builds the node's formats from
-                // the probed descriptors.
-                let rc = unsafe {
-                    narf_usb_video_register(
-                        self.token,
-                        state.vs_iface,
-                        kick as *const () as usize,
-                        self.token,
-                        &mut node,
-                    )
-                };
-                if rc != 0 {
-                    printkln!("uvcvideo.ko: video node registration refused ({rc})");
-                    state.phase = Phase::Failed;
-                    return;
+                // Some cameras misbehave unless this is the first request to
+                // the interface (`uvc_video_init`). A camera that refuses it
+                // is there already.
+                match set_interface(self.token, state.vs_iface, 0) {
+                    Ok(urb) => {
+                        state.setup_urb = urb;
+                        state.phase = Phase::Settle;
+                    }
+                    Err(_) => self.publish(state),
                 }
-                state.node = Some(node);
-                state.phase = Phase::Idle;
-                printkln!(
-                    "uvcvideo.ko: UVC {}.{:02x} camera bound /dev/video{node}",
-                    state.bcd_uvc >> 8,
-                    state.bcd_uvc & 0xff
-                );
             }
             Some(Err(error)) => {
                 printkln!("uvcvideo.ko: SET_CONFIGURATION failed ({error})");
@@ -495,13 +478,44 @@ impl Device {
         }
     }
 
-    /// The node's waiting request, `[seq, op, fourcc, width, height]`,
+    fn settled(&self, state: &mut State) {
+        if collect(self.token, state.setup_urb, &mut []).is_some() {
+            state.setup_urb = 0;
+            self.publish(state);
+        }
+    }
+
+    /// Publish `/dev/video<N>`.
+    fn publish(&self, state: &mut State) {
+        let mut node = 0u32;
+        // SAFETY: `kick` is this module's callback; `node` is a live local.
+        // The kernel builds the node's formats from the probed descriptors.
+        let rc = unsafe {
+            narf_usb_video_register(
+                self.token,
+                state.vs_iface,
+                kick as *const () as usize,
+                self.token,
+                &mut node,
+            )
+        };
+        if rc != 0 {
+            printkln!("uvcvideo.ko: video node registration refused ({rc})");
+            state.phase = Phase::Failed;
+            return;
+        }
+        state.node = Some(node);
+        state.phase = Phase::Idle;
+        printkln!("uvcvideo.ko: camera bound /dev/video{node}");
+    }
+
+    /// The node's waiting request, `[seq, op, payload, frame]`,
     /// when it is one this module has not taken up yet. A retired context
     /// (the camera was unplugged) fails the device, so the poller stops.
-    fn new_request(&self, state: &mut State) -> Option<[u32; 5]> {
+    fn new_request(&self, state: &mut State) -> Option<[u32; 4]> {
         let node = state.node?;
-        let mut words = [0u32; 5];
-        // SAFETY: `words` is five writable, aligned `u32`s.
+        let mut words = [0u32; 4];
+        // SAFETY: `words` is four writable, aligned `u32`s.
         let rc = unsafe { narf_usb_video_request(self.token, node, words.as_mut_ptr()) };
         if rc == ENODEV {
             self.fail(state);
@@ -523,164 +537,41 @@ impl Device {
         if state.ctrl_urb != 0 {
             return;
         }
-        let Some([seq, op, fourcc, width, height]) = self.new_request(state) else {
+        let Some([seq, op, max_payload, max_frame]) = self.new_request(state) else {
             return;
         };
         state.seq = seq;
         match op {
-            VIDEO_OP_START => self.start(state, fourcc, width, height),
+            VIDEO_OP_START => {
+                state.max_payload = max_payload;
+                state.max_frame = max_frame;
+                self.start(state);
+            }
             // Already stopped.
             VIDEO_OP_STOP => self.answer(state, seq, 0),
             _ => self.answer(state, seq, EINVAL),
         }
     }
 
-    /// STREAMON: PROBE SET_CUR with the committed format.
-    fn start(&self, state: &mut State, fourcc: u32, width: u32, height: u32) {
-        // The frame interval VIDIOC_S_PARM chose (30 fps by default); 0,
-        // or a refused read, streams at the frame's default interval.
-        let mut interval = 0u32;
-        if let Some(node) = state.node {
-            // SAFETY: `interval` is a live local.
-            if unsafe { narf_usb_video_interval(self.token, node, &mut interval) } != 0 {
-                interval = 0;
-            }
-        }
-        let Some(selection) =
-            negotiate::select_format(&state.formats, fourcc, width, height, interval)
-        else {
-            self.answer(state, state.seq, EINVAL);
+    /// STREAMON: select the alternate setting for the stream that the camera is
+    /// committed to.
+    fn start(&self, state: &mut State) {
+        let required = state.max_payload;
+        let Some(alt) = negotiate::select_alt(&state.alts, required) else {
+            printkln!("uvcvideo.ko: no alternate setting carries {required}-byte payloads");
+            self.answer(state, state.seq, EIO);
             return;
         };
-        let v15 = state.bcd_uvc >= 0x0110;
-        let desired = VsProbeCommit {
-            hint: 1,
-            format_index: selection.format_index,
-            frame_index: selection.frame_index,
-            frame_interval: selection.frame_interval,
-            clock_frequency: if v15 { state.clock_frequency } else { 0 },
-            framing_info: 0,
-            preferred_version: if v15 { 0x10 } else { 0 },
-            min_version: if v15 { 0x10 } else { 0 },
-            max_version: if v15 { 0x10 } else { 0 },
-            ..Default::default()
-        };
-        let bytes = desired.encode_for(state.bcd_uvc);
-        let setup = setup_packet(
-            RT_CLASS_INTERFACE_OUT,
-            UVC_SET_CUR,
-            u16::from(VS_PROBE_CONTROL) << 8,
-            u16::from(state.vs_iface),
-            bytes.len() as u16,
-        );
-        match submit_control(self.token, setup, &bytes, 0) {
+        match set_interface(self.token, state.vs_iface, alt.alt) {
             Ok(urb) => {
+                state.alt = Some(alt);
                 state.setup_urb = urb;
-                state.phase = Phase::ProbeSet;
+                state.phase = Phase::SetAlt;
             }
-            Err(error) => self.answer(state, state.seq, error),
-        }
-    }
-
-    /// End a start that failed before any alternate setting was selected.
-    fn start_failed(&self, state: &mut State, what: &str, error: i32) {
-        printkln!("uvcvideo.ko: {what} failed ({error})");
-        state.setup_urb = 0;
-        state.phase = Phase::Idle;
-        let status = if error == ENODEV { ENODEV } else { EIO };
-        self.answer(state, state.seq, status);
-    }
-
-    fn probe_set_done(&self, state: &mut State) {
-        match collect(self.token, state.setup_urb, &mut []) {
-            None => {}
-            Some(Err(error)) => self.start_failed(state, "PROBE SET_CUR", error),
-            Some(Ok(_)) => {
-                let len = VsProbeCommit::len_for(state.bcd_uvc);
-                let setup = setup_packet(
-                    RT_CLASS_INTERFACE_IN,
-                    UVC_GET_CUR,
-                    u16::from(VS_PROBE_CONTROL) << 8,
-                    u16::from(state.vs_iface),
-                    len as u16,
-                );
-                match submit_control(self.token, setup, &[], len) {
-                    Ok(urb) => {
-                        state.setup_urb = urb;
-                        state.phase = Phase::ProbeGet;
-                    }
-                    Err(error) => self.start_failed(state, "PROBE GET_CUR", error),
-                }
-            }
-        }
-    }
-
-    fn probe_get_done(&self, state: &mut State) {
-        let mut buf = [0u8; VsProbeCommit::LEN_V15];
-        match collect(self.token, state.setup_urb, &mut buf) {
-            None => {}
-            Some(Err(error)) => self.start_failed(state, "PROBE GET_CUR", error),
-            Some(Ok(n)) => {
-                let Some(accepted) = self.validate(state, buf.get(..n).unwrap_or(&[])) else {
-                    self.start_failed(state, "PROBE negotiation", EINVAL);
-                    return;
-                };
-                let bytes = accepted.encode_for(state.bcd_uvc);
-                let setup = setup_packet(
-                    RT_CLASS_INTERFACE_OUT,
-                    UVC_SET_CUR,
-                    u16::from(VS_COMMIT_CONTROL) << 8,
-                    u16::from(state.vs_iface),
-                    bytes.len() as u16,
-                );
-                match submit_control(self.token, setup, &bytes, 0) {
-                    Ok(urb) => {
-                        state.accepted = Some(accepted);
-                        state.setup_urb = urb;
-                        state.phase = Phase::Commit;
-                    }
-                    Err(error) => self.start_failed(state, "COMMIT SET_CUR", error),
-                }
-            }
-        }
-    }
-
-    /// The camera's PROBE answer, checked exactly as the built-in binder
-    /// checks it (`negotiate_and_activate_video_stream_with`).
-    fn validate(&self, state: &State, bytes: &[u8]) -> Option<VsProbeCommit> {
-        // A camera may leave out what only UVC 1.5 has.
-        if bytes.len() < VsProbeCommit::len_for(state.bcd_uvc).min(VsProbeCommit::LEN_V11) {
-            return None;
-        }
-        let accepted = VsProbeCommit::decode(bytes).ok()?;
-        let stream_based = state.formats.iter().any(|f| {
-            f.format_index == accepted.format_index && f.pixel_fmt == PixelFmt::StreamBased
-        });
-        if stream_based && !accepted.accepted_framing_valid() {
-            return None;
-        }
-        Some(accepted)
-    }
-
-    fn commit_done(&self, state: &mut State) {
-        match collect(self.token, state.setup_urb, &mut []) {
-            None => {}
-            Some(Err(error)) => self.start_failed(state, "COMMIT SET_CUR", error),
-            Some(Ok(_)) => {
-                let required = state.accepted.map_or(0, |a| a.max_payload_transfer_size);
-                let Some(alt) = negotiate::select_alt(&state.alts, required) else {
-                    printkln!("uvcvideo.ko: no alternate setting carries {required}-byte payloads");
-                    self.start_failed(state, "bandwidth selection", EIO);
-                    return;
-                };
-                match set_interface(self.token, state.vs_iface, alt.alt) {
-                    Ok(urb) => {
-                        state.alt = Some(alt);
-                        state.setup_urb = urb;
-                        state.phase = Phase::SetAlt;
-                    }
-                    Err(error) => self.start_failed(state, "SET_INTERFACE", error),
-                }
+            Err(error) => {
+                printkln!("uvcvideo.ko: SET_INTERFACE refused ({error})");
+                let status = if error == ENODEV { ENODEV } else { EIO };
+                self.answer(state, state.seq, status);
             }
         }
     }
@@ -696,7 +587,7 @@ impl Device {
             }
             Some(Ok(_)) => {
                 state.setup_urb = 0;
-                let (Some(alt), Some(accepted)) = (state.alt, state.accepted) else {
+                let Some(alt) = state.alt else {
                     self.teardown(state, EIO);
                     return;
                 };
@@ -705,17 +596,11 @@ impl Device {
                 let wanted = if alt.isoch {
                     alt.payload
                 } else {
-                    accepted.max_payload_transfer_size
+                    state.max_payload
                 };
                 state.td_len = (wanted as usize).clamp(1, MAX_TRANSFER);
-                let stream_based = state.formats.iter().any(|f| {
-                    f.format_index == accepted.format_index && f.pixel_fmt == PixelFmt::StreamBased
-                });
-                state.reassembler = FrameReassembler::with_config(ReassemblyConfig {
-                    max_frame_size: negotiate::negotiated_frame_limit(&state.formats, &accepted),
-                    stream_based,
-                    framing_info: accepted.framing_info,
-                });
+                let config = ReassemblyConfig::bounded(state.max_frame);
+                state.reassembler = FrameReassembler::with_config(config);
                 state.stream_errors = 0;
                 if let Err(error) = self.refill(state) {
                     printkln!("uvcvideo.ko: streaming transfer refused ({error})");
@@ -862,7 +747,6 @@ impl Device {
     fn parked(&self, state: &mut State) {
         state.setup_urb = 0;
         state.alt = None;
-        state.accepted = None;
         state.reassembler = FrameReassembler::new();
         state.phase = Phase::Idle;
         let status = state.answer.take().unwrap_or(0);
@@ -946,9 +830,6 @@ fn probe(token: u64) -> Result<(), i32> {
         printkln!("uvcvideo.ko: camera advertises no streaming formats");
         return Err(ENODEV);
     }
-    let (bcd_uvc, clock_frequency) = VcHeader::parse(&found.vc_cs_blob)
-        .map(|h| (h.bcd_uvc, h.clock_frequency))
-        .unwrap_or((0x0100, 0));
     let alts = negotiate::streaming_alts(&config, found.vs_interface);
     let device = Arc::new(Device {
         token,
@@ -956,15 +837,13 @@ fn probe(token: u64) -> Result<(), i32> {
             phase: Phase::SetConfig,
             vc_iface: found.vc_interface,
             vs_iface: found.vs_interface,
-            bcd_uvc,
-            clock_frequency,
-            formats,
             alts,
             node: None,
             setup_urb: 0,
             seq: 0,
             answer: None,
-            accepted: None,
+            max_payload: 0,
+            max_frame: 0,
             alt: None,
             td_len: 0,
             tds: VecDeque::new(),

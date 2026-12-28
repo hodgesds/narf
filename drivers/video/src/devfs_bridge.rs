@@ -38,6 +38,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
+use core::future::Future;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_filesystem::{
@@ -295,6 +296,30 @@ pub fn register_video_with_formats(
     VIDEO_NODES.lock().push(Arc::new(IrqSafeSpinLock::new(dev)));
     register_sysfs(idx, name);
     idx
+}
+
+/// Start a registered video device from what its camera streams by default,
+/// which `defaults` asks it for. If an application has chosen a format by then,
+/// that one stays, and the camera is not asked.
+pub async fn set_default_stream(
+    index: usize,
+    defaults: impl Future<Output = Option<VsProbeCommit>>,
+) {
+    let Some(dev) = get_device(index) else {
+        return;
+    };
+    let queue_lock = dev.lock().queue_lock.clone();
+    let _turn = queue_lock.lock().await;
+    let asked = {
+        let g = dev.lock();
+        g.control.max_payload_transfer_size != 0 || !g.buffers.is_empty()
+    };
+    if asked {
+        return;
+    }
+    if let Some(control) = defaults.await {
+        dev.lock().set_control(control);
+    }
 }
 
 /// Install hardware streaming hooks on a registered video device (see
@@ -770,7 +795,6 @@ pub mod tests {
 pub mod v4l2_tests {
     use super::*;
     use alloc::vec;
-    use core::future::Future;
     use core::sync::atomic::AtomicBool;
     use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
     use narf_filesystem::IoctlContext;

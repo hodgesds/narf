@@ -17,26 +17,27 @@
 //!   `uvc_to_v4l2_formats` mapping the built-in binder uses. A module names
 //!   only which streaming interface backs the node; it never hands the
 //!   kernel a format table.
+//! * **Formats.** The kernel also negotiates them itself, with the code the
+//!   built-in binder uses ([`crate::uvc_probe`]): it sends the PROBE and COMMIT
+//!   requests through the control relay below, to unit 0, which stands for the
+//!   VideoStreaming interface.
 //! * **STREAMON / STREAMOFF.** The V4L2 layer awaits the node's
-//!   `StreamOps`. Each hook records one request (start with the
-//!   `S_FMT`-committed format, or stop), bumps the node's sequence number,
+//!   `StreamOps`. Each hook records one request (start what the camera was
+//!   committed to, or stop), bumps the node's sequence number,
 //!   runs the module's event callback (task context, module gate) and waits
 //!   for the module to answer that sequence number with
-//!   `narf_usb_video_done`, so a failed PROBE/COMMIT fails `STREAMON` just
-//!   as it does built in (#1243: no silent black stream). The module reads
-//!   the request with `narf_usb_video_request`.
-//! * **Frame interval.** A start request carries the interval
-//!   `VIDIOC_S_PARM` chose (snapped to what the committed frame size
-//!   supports); the module reads it with `narf_usb_video_interval` and puts
-//!   it in its PROBE, as the built-in driver does.
+//!   `narf_usb_video_done`, so a camera that does not start fails `STREAMON`
+//!   just as it does built in (#1243: no silent black stream). The module
+//!   reads the request with `narf_usb_video_request`.
 //! * **Controls.** The kernel builds the node's V4L2 control list itself,
 //!   from the VideoControl descriptors and the camera's own answers, with
 //!   the same code the built-in binder uses ([`crate::uvc_ctrl`]): booleans,
 //!   menus and integer ranges alike. It cannot reach the camera's EP0 while
 //!   the module owns it, so every class request goes through a control
 //!   relay: the kernel posts one request (`[seq, bRequest, selector, unit,
-//!   length, data]`), runs the module's event callback, and waits for
-//!   `narf_usb_video_ctrl_done`. The relay carries one request at a time
+//!   length, data]`; a longer payload is read with
+//!   `narf_usb_video_ctrl_data`), runs the module's event callback, and waits
+//!   for `narf_usb_video_ctrl_done`. The relay carries one request at a time
 //!   per node. The list is queried by a kernel task right after the node is
 //!   published, so it fills in shortly after the camera appears; until then
 //!   the node advertises no controls.
@@ -52,6 +53,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -60,9 +62,11 @@ use narf_drivers_video::devfs_bridge;
 use narf_drivers_video::uvc::commit::VsProbeCommit;
 use narf_drivers_video::uvc::ControlId;
 use narf_drivers_video::v4l2_ioctl::{
-    ControlHookFuture, ControlOps, PixFormat, ProbeHookFuture, StreamHookFuture, StreamOps,
+    ControlHookFuture, ControlOps, ProbeHookFuture, StreamHookFuture, StreamOps,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
+
+use crate::uvc_probe::StreamingInterface;
 
 const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
@@ -70,15 +74,14 @@ const EAGAIN: i32 = -11;
 const ENOMEM: i32 = -12;
 const ETIMEDOUT: i32 = -110;
 
-/// `narf_usb_video_request` op: start streaming the request's format.
+/// `narf_usb_video_request` op: start the stream the camera is committed to.
 pub const VIDEO_OP_START: u32 = 1;
 /// `narf_usb_video_request` op: stop streaming.
 pub const VIDEO_OP_STOP: u32 = 2;
 
-/// How long STREAMON/STREAMOFF wait for the module's answer. A UVC
-/// PROBE/COMMIT plus `SET_INTERFACE` is a handful of control transfers;
-/// five seconds is far past any device's answer and still bounds an ioctl
-/// whose module never answers.
+/// How long STREAMON/STREAMOFF wait for the module's answer. `SET_INTERFACE`
+/// is a control transfer; five seconds is far past any device's answer and
+/// still bounds an ioctl whose module never answers.
 const ANSWER_TIMEOUT_NS: u64 = 5_000_000_000;
 
 /// How long one relayed control request may take, queueing behind another
@@ -86,8 +89,8 @@ const ANSWER_TIMEOUT_NS: u64 = 5_000_000_000;
 /// bounds a `VIDIOC_G_CTRL` whose module never answers.
 const CTRL_TIMEOUT_NS: u64 = 1_000_000_000;
 
-/// Largest payload a relayed control request carries back.
-pub const CTRL_MAX: usize = 8;
+/// Largest payload a relayed control request carries.
+pub const CTRL_MAX: usize = module_usb::MAX_VIDEO_CTRL;
 
 /// One relayed answer: `(seq, status, data, len)`.
 type CtrlAnswer = (u32, i32, [u8; CTRL_MAX], usize);
@@ -97,13 +100,42 @@ type CtrlAnswer = (u32, i32, [u8; CTRL_MAX], usize);
 /// future was dropped never collects).
 const CTRL_ANSWERS: usize = 8;
 
+/// The bytes that a control request sends. They are kept in place: the ioctl
+/// that posts them and the module that reads them run in different domains.
+struct Payload {
+    bytes: [u8; CTRL_MAX],
+    len: usize,
+}
+
+impl Default for Payload {
+    fn default() -> Self {
+        Payload::new(&[])
+    }
+}
+
+impl Payload {
+    /// `data`, of which there are at most [`CTRL_MAX`] bytes.
+    fn new(data: &[u8]) -> Self {
+        let len = data.len().min(CTRL_MAX);
+        let mut bytes = [0; CTRL_MAX];
+        bytes[..len].copy_from_slice(&data[..len]);
+        Payload { bytes, len }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
 /// The control relay of one node: one request in flight at a time.
 #[derive(Default)]
 struct CtrlChannel {
     /// Sequence number of the latest request; never 0 once one was made.
     seq: u32,
-    /// `[bRequest, selector, unit, length, data]` of the latest request.
-    words: [u32; 5],
+    /// `[bRequest, selector, unit, length]` of the latest request.
+    words: [u32; 4],
+    /// What the latest request sends, if it is a SET_CUR.
+    data: Payload,
     /// The latest request still waits for the module's answer.
     pending: bool,
     /// When the latest request stops holding the channel even if the
@@ -122,15 +154,17 @@ struct Port {
     /// Sequence number of the latest request; never 0 once one was made.
     seq: u32,
     op: u32,
-    format: PixFormat,
+    /// `dwMaxPayloadTransferSize` and `dwMaxVideoFrameSize` of the stream
+    /// that the latest start request asks for.
+    stream: [u32; 2],
     /// The latest request still waits for the module's answer.
     pending: bool,
     /// `(seq, status)` of the latest answer.
     answer: Option<(u32, i32)>,
-    /// Frame interval (100 ns units) the latest start request asks for.
-    interval: u32,
     /// The control relay.
     ctrl: CtrlChannel,
+    /// What the PROBE and COMMIT controls depend on.
+    streaming: Arc<StreamingInterface>,
     /// Unit ids the bound controls are addressed to, and each bound
     /// control's payload length.
     pu_unit_id: u8,
@@ -138,7 +172,9 @@ struct Port {
     controls: Vec<(ControlId, u8)>,
 }
 
-static PORTS: IrqSafeSpinLock<Vec<Port>> = IrqSafeSpinLock::new(Vec::new());
+/// Modules register ports and answer their requests, ioctls post them: what the
+/// ports hold is shared memory.
+static PORTS: SharedRegistryLock<Vec<Port>> = SharedRegistryLock::new(Vec::new());
 
 static MODULE_STREAM_OPS: StreamOps = StreamOps { probe, start, stop };
 
@@ -165,8 +201,11 @@ pub(crate) fn register(
     if probe.vs_interface != vs_iface {
         return Err(EINVAL);
     }
-    let stream_formats = narf_drivers_video::uvc::parse_streaming_descriptors(&probe.vs_cs_blob)
-        .map_err(|_| EINVAL)?;
+    // The port keeps these.
+    let stream_formats = with_shared_alloc(|| {
+        narf_drivers_video::uvc::parse_streaming_descriptors(&probe.vs_cs_blob)
+    })
+    .map_err(|_| EINVAL)?;
     let formats = narf_drivers_video::v4l2_ioctl::uvc_to_v4l2_formats(&stream_formats);
     // No silent fallback to the default table: a node advertising formats
     // the camera cannot stream would only fail later, at STREAMON.
@@ -177,6 +216,13 @@ pub(crate) fn register(
     let (ct_unit_id, ct_bitmap) = ct.unwrap_or((0, 0));
     let (pu_unit_id, pu_bitmap) = pu.unwrap_or((0, 0));
     let query = pu_bitmap != 0 || ct_bitmap != 0;
+    let endpoints = crate::uvc::find_video_streaming_endpoints(config);
+    let header = crate::uvc::VcHeader::parse(&probe.vc_cs_blob);
+    let streaming = StreamingInterface {
+        formats: stream_formats,
+        uvc_version: header.map_or(0x0100, |header| header.bcd_uvc),
+        max_payload: crate::uvc::max_isochronous_payload(&endpoints, vs_iface),
+    };
     let node = devfs_bridge::register_video_with_formats("USB Video Device", formats, None);
     // No synthetic default table: the controls the camera really has are
     // queried through the relay once the module can answer, and control
@@ -190,16 +236,18 @@ pub(crate) fn register(
     devfs_bridge::set_stream_ops(node, MODULE_STREAM_OPS);
     devfs_bridge::set_control_ops(node, MODULE_CONTROL_OPS);
     let node = node as u32;
-    push_port(node, owner, token, event);
-    if query {
-        narf_scheduler::spawn(async move {
+    push_port(node, owner, token, event, streaming);
+    narf_scheduler::spawn(async move {
+        if query {
             install_controls(node, pu_unit_id, pu_bitmap, ct_unit_id, ct_bitmap).await;
-        });
-    }
+        }
+        start_from_defaults(node).await;
+    });
     Ok(node)
 }
 
-fn push_port(node: u32, owner: u64, token: u64, event: Completion) {
+fn push_port(node: u32, owner: u64, token: u64, event: Completion, streaming: StreamingInterface) {
+    let streaming = with_shared_alloc(|| Arc::new(streaming));
     PORTS.lock().push(Port {
         node,
         owner,
@@ -207,15 +255,11 @@ fn push_port(node: u32, owner: u64, token: u64, event: Completion) {
         event,
         seq: 0,
         op: 0,
-        format: PixFormat {
-            width: 0,
-            height: 0,
-            fourcc: 0,
-        },
+        stream: [0; 2],
         pending: false,
         answer: None,
-        interval: 0,
         ctrl: CtrlChannel::default(),
+        streaming,
         pu_unit_id: 0,
         ct_unit_id: 0,
         controls: Vec::new(),
@@ -246,6 +290,22 @@ async fn install_controls(
     devfs_bridge::set_controls(node as usize, bound.iter().map(|b| b.state).collect());
 }
 
+/// Start the node from what the camera streams by default (`uvc_video_init`).
+async fn start_from_defaults(node: u32) {
+    let Ok(streaming) = streaming_of(node as usize) else {
+        return; // withdrawn
+    };
+    let pipe = RelayPipe::new(node);
+    devfs_bridge::set_default_stream(node as usize, streaming.defaults(&pipe)).await;
+}
+
+/// The streaming interface of `node`.
+fn streaming_of(node: usize) -> Result<Arc<StreamingInterface>, i64> {
+    let ports = PORTS.lock();
+    let port = ports.iter().find(|p| p.node as usize == node);
+    port.map(|p| p.streaming.clone()).ok_or(i64::from(-ENODEV))
+}
+
 /// Withdraw a module's node (context retired). Any STREAMON/STREAMOFF still
 /// waiting on the module fails with `ENODEV`.
 pub(crate) fn retire(owner: u64, token: u64, node: u32) {
@@ -269,20 +329,15 @@ fn owned<T>(
     f(port)
 }
 
-/// The request the module should act on: `[seq, op, fourcc, width,
-/// height]`. `-EAGAIN` when none is waiting for an answer.
-pub(crate) fn request(owner: u64, token: u64, node: u32) -> Result<[u32; 5], i32> {
+/// The request the module should act on: `[seq, op, payload, frame]`.
+/// `-EAGAIN` when none is waiting for an answer.
+pub(crate) fn request(owner: u64, token: u64, node: u32) -> Result<[u32; 4], i32> {
     owned(owner, token, node, |p| {
         if !p.pending {
             return Err(EAGAIN);
         }
-        Ok([
-            p.seq,
-            p.op,
-            p.format.fourcc,
-            p.format.width,
-            p.format.height,
-        ])
+        let [payload, frame] = p.stream;
+        Ok([p.seq, p.op, payload, frame])
     })
 }
 
@@ -320,22 +375,36 @@ pub(crate) fn frame(owner: u64, token: u64, node: u32, data: &[u8]) -> i32 {
     0
 }
 
-/// The frame interval (100 ns units) the latest start request asks for, 0
-/// when it asks for none.
-pub(crate) fn interval(owner: u64, token: u64, node: u32) -> Result<u32, i32> {
-    owned(owner, token, node, |p| Ok(p.interval))
-}
-
 /// The control request waiting on the node: `[seq, bRequest, selector,
-/// unit, length, data]` (`data` the little-endian SET_CUR payload, 0 for a
-/// GET). `-EAGAIN` when none is waiting for an answer.
+/// unit, length, data]` (`data` the first four bytes of the SET_CUR payload,
+/// little-endian, 0 for a GET). `-EAGAIN` when none is waiting for an answer.
 pub(crate) fn ctrl_request(owner: u64, token: u64, node: u32) -> Result<[u32; 6], i32> {
     owned(owner, token, node, |p| {
         if !p.ctrl.pending {
             return Err(EAGAIN);
         }
-        let [request, selector, unit, len, data] = p.ctrl.words;
+        let [request, selector, unit, len] = p.ctrl.words;
+        let bytes = p.ctrl.data.as_slice().iter().take(4).rev();
+        let data = bytes.fold(0, |data, &byte| (data << 8) | u32::from(byte));
         Ok([p.ctrl.seq, request, selector, unit, len, data])
+    })
+}
+
+/// The payload of control request `seq`, a SET_CUR of `out.len()` bytes.
+/// `-EINVAL` for another length and for a request that does not wait any more.
+pub(crate) fn ctrl_data(
+    owner: u64,
+    token: u64,
+    node: u32,
+    seq: u32,
+    out: &mut [u8],
+) -> Result<(), i32> {
+    owned(owner, token, node, |p| {
+        if !p.ctrl.pending || p.ctrl.seq != seq || p.ctrl.data.len != out.len() {
+            return Err(EINVAL);
+        }
+        out.copy_from_slice(p.ctrl.data.as_slice());
+        Ok(())
     })
 }
 
@@ -380,16 +449,16 @@ enum RelayError {
     Device(i64),
 }
 
-/// Relay one VideoControl class request to the module that owns `node`
-/// and wait for its answer: the bytes read (empty for SET_CUR), or why it
-/// failed.
+/// Relay one class request to the module that owns `node`, a SET_CUR of `data`
+/// or a GET of `len` bytes, and wait for its answer: the bytes read (empty for
+/// SET_CUR), or why it failed.
 async fn relay(
     node: u32,
     request: u8,
     selector: u8,
     unit: u8,
     len: usize,
-    data: u32,
+    data: &[u8],
 ) -> Result<([u8; CTRL_MAX], usize), RelayError> {
     let gone = RelayError::Relay(i64::from(-ENODEV));
     let deadline = narf_time::Deadline::after_ns(CTRL_TIMEOUT_NS);
@@ -411,8 +480,8 @@ async fn relay(
                     u32::from(selector),
                     u32::from(unit),
                     len as u32,
-                    data,
                 ];
+                port.ctrl.data = Payload::new(data);
                 port.ctrl.pending = true;
                 port.ctrl.expires = Some(narf_time::Deadline::after_ns(CTRL_TIMEOUT_NS));
                 break (port.owner, port.event, seq);
@@ -472,7 +541,7 @@ fn abandon_ctrl(node: u32, seq: u32) {
     }
 }
 
-/// The camera's VideoControl EP0 as seen through a module node's relay.
+/// The camera's EP0 as seen through a module node's relay.
 struct RelayPipe {
     node: u32,
     /// The relay itself failed (the module stopped answering, or the node
@@ -496,7 +565,7 @@ impl RelayPipe {
         selector: u8,
         unit: u8,
         len: usize,
-        data: u32,
+        data: &[u8],
     ) -> Result<([u8; CTRL_MAX], usize), ()> {
         if self.dead.load(Ordering::Relaxed) {
             return Err(());
@@ -514,27 +583,19 @@ impl RelayPipe {
 impl crate::uvc_ctrl::UvcControlPipe for RelayPipe {
     async fn get(&self, request: u8, selector: u8, unit: u8, buf: &mut [u8]) -> Result<usize, ()> {
         let len = buf.len().min(CTRL_MAX);
-        let (bytes, n) = self.relay(request, selector, unit, len, 0).await?;
+        let (bytes, n) = self.relay(request, selector, unit, len, &[]).await?;
         let n = n.min(len);
         buf[..n].copy_from_slice(&bytes[..n]);
         Ok(n)
     }
 
     async fn set(&self, selector: u8, unit: u8, data: &[u8]) -> Result<(), ()> {
-        if data.len() > 4 {
+        if data.len() > CTRL_MAX {
             return Err(());
         }
-        let mut word = [0u8; 4];
-        word[..data.len()].copy_from_slice(data);
-        self.relay(
-            narf_drivers_video::uvc::control::SET_CUR,
-            selector,
-            unit,
-            data.len(),
-            u32::from_le_bytes(word),
-        )
-        .await
-        .map(|_| ())
+        let request = narf_drivers_video::uvc::control::SET_CUR;
+        let answer = self.relay(request, selector, unit, data.len(), data);
+        answer.await.map(|_| ())
     }
 }
 
@@ -570,40 +631,31 @@ fn control_set(node: usize, id: u32, value: i32) -> ControlHookFuture {
     })
 }
 
-/// The module negotiates when the stream starts; until then the camera is
-/// taken to accept what its descriptors offer.
 fn probe(node: usize, wish: VsProbeCommit) -> ProbeHookFuture {
     Box::pin(async move {
-        let dev = devfs_bridge::get_device(node).ok_or(i64::from(-ENODEV))?;
-        let g = dev.lock();
-        Ok(narf_drivers_video::v4l2_ioctl::agreed(&g.formats, wish))
+        let streaming = streaming_of(node)?;
+        streaming.probe(&RelayPipe::new(node as u32), wish).await
     })
 }
 
 fn start(node: usize, control: VsProbeCommit) -> StreamHookFuture {
     Box::pin(async move {
-        let dev = devfs_bridge::get_device(node).ok_or(i64::from(-ENODEV))?;
-        let format = dev.lock().format;
-        ask(node, VIDEO_OP_START, format, control.frame_interval).await
+        let streaming = streaming_of(node)?;
+        let pipe = RelayPipe::new(node as u32);
+        streaming.commit(&pipe, &control).await?;
+        let payload = control.max_payload_transfer_size;
+        let stream = [payload, control.max_video_frame_size];
+        ask(node, VIDEO_OP_START, stream).await
     })
 }
 
 fn stop(node: usize) -> StreamHookFuture {
-    Box::pin(ask(
-        node,
-        VIDEO_OP_STOP,
-        PixFormat {
-            width: 0,
-            height: 0,
-            fourcc: 0,
-        },
-        0,
-    ))
+    Box::pin(ask(node, VIDEO_OP_STOP, [0; 2]))
 }
 
 /// Post one request to the module that owns `node` and wait for its answer.
 /// `Err` carries the positive errno the ioctl fails with.
-async fn ask(node: usize, op: u32, format: PixFormat, interval: u32) -> Result<(), i64> {
+async fn ask(node: usize, op: u32, stream: [u32; 2]) -> Result<(), i64> {
     let Ok(node) = u32::try_from(node) else {
         return Err(i64::from(-ENODEV));
     };
@@ -614,8 +666,7 @@ async fn ask(node: usize, op: u32, format: PixFormat, interval: u32) -> Result<(
         };
         port.seq = port.seq.wrapping_add(1).max(1);
         port.op = op;
-        port.format = format;
-        port.interval = interval;
+        port.stream = stream;
         port.pending = true;
         port.answer = None;
         (port.owner, port.event, port.seq)
@@ -679,6 +730,11 @@ pub fn __register_for_test() -> u32 {
         Completion {
             callback: None,
             cookie: 0,
+        },
+        StreamingInterface {
+            formats: Vec::new(),
+            uvc_version: 0x0100,
+            max_payload: None,
         },
     );
     node

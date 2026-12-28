@@ -227,17 +227,18 @@ pub struct Datapath {
     /// Publish a module-backed `/dev/video<N>`; see [`video_register`].
     pub video_register:
         fn(owner: u64, token: u64, vs_iface: u8, event: Completion) -> Result<u32, i32>,
-    /// `[seq, op, fourcc, width, height]` of the request waiting on the node.
-    pub video_request: fn(owner: u64, token: u64, node: u32) -> Result<[u32; 5], i32>,
+    /// `[seq, op, payload, frame]` of the request waiting on the node.
+    pub video_request: fn(owner: u64, token: u64, node: u32) -> Result<[u32; 4], i32>,
     /// Answer request `seq` on the node.
     pub video_done: fn(owner: u64, token: u64, node: u32, seq: u32, status: i32) -> i32,
     /// Deliver one whole frame to the node.
     pub video_frame: fn(owner: u64, token: u64, node: u32, data: &[u8]) -> i32,
-    /// Frame interval (100 ns) the latest start request on the node asks for.
-    pub video_interval: fn(owner: u64, token: u64, node: u32) -> Result<u32, i32>,
     /// `[seq, bRequest, selector, unit, length, data]` of the control
     /// request waiting on the node.
     pub video_ctrl_request: fn(owner: u64, token: u64, node: u32) -> Result<[u32; 6], i32>,
+    /// Copy out what control request `seq` on the node sends to the camera.
+    pub video_ctrl_data:
+        fn(owner: u64, token: u64, node: u32, seq: u32, out: &mut [u8]) -> Result<(), i32>,
     /// Answer control request `seq` on the node with `status` and the bytes read.
     pub video_ctrl_done:
         fn(owner: u64, token: u64, node: u32, seq: u32, status: i32, data: &[u8]) -> i32,
@@ -397,9 +398,11 @@ pub fn video_register(owner: u64, token: u64, vs_iface: u8, event: Completion) -
     (datapath()?.video_register)(owner, token, vs_iface, event)
 }
 
-/// The request waiting on a module video node as `[seq, op, fourcc, width,
-/// height]` (op 1 start with that format, 2 stop); `-EAGAIN` when none is.
-pub fn video_request(owner: u64, token: u64, node: u32) -> Result<[u32; 5], i32> {
+/// The request waiting on a module video node as `[seq, op, payload, frame]`:
+/// op 1 starts the stream that the camera was committed to, whose payload
+/// transfers have up to `payload` bytes and whose frames up to `frame`; op 2
+/// stops it. `-EAGAIN` when none is waiting.
+pub fn video_request(owner: u64, token: u64, node: u32) -> Result<[u32; 4], i32> {
     (datapath()?.video_request)(owner, token, node)
 }
 
@@ -412,25 +415,33 @@ pub fn video_done(owner: u64, token: u64, node: u32, seq: u32, status: i32) -> i
     }
 }
 
-/// The frame interval, in 100 ns units, that the latest start request on a
-/// module video node asks for: what `VIDIOC_S_PARM` chose, snapped to the
-/// committed frame size (30 fps when the application set none); 0 before
-/// any start request.
-pub fn video_interval(owner: u64, token: u64, node: u32) -> Result<u32, i32> {
-    (datapath()?.video_interval)(owner, token, node)
-}
+/// Largest payload a video-node control request carries: the PROBE and COMMIT
+/// controls of UVC 1.5.
+pub const MAX_VIDEO_CTRL: usize = 48;
 
-/// Largest payload a video-node control request carries.
-pub const MAX_VIDEO_CTRL: usize = 8;
-
-/// The VideoControl class request waiting on a module video node, as
+/// The class request waiting on a module video node, as
 /// `[seq, bRequest, selector, unit, length, data]`: SET_CUR (0x01) with
-/// `length` bytes of the little-endian `data`, or a GET_* (0x81..=0x87)
-/// reading `length` bytes. The module sends it to its VideoControl interface
-/// (`wValue = selector << 8`, `wIndex = unit << 8 | interface`) and answers
+/// `length` bytes, or a GET_* (0x81..=0x87) reading `length` bytes. `data` is
+/// the first four bytes of a SET_CUR, little-endian; [`video_ctrl_data`]
+/// copies all of them. The module sends the request to its VideoControl
+/// interface, or to its VideoStreaming interface if `unit` is 0
+/// (`wValue = selector << 8`, `wIndex = unit << 8 | interface`), and answers
 /// with [`video_ctrl_done`]. `-EAGAIN` when none is waiting.
 pub fn video_ctrl_request(owner: u64, token: u64, node: u32) -> Result<[u32; 6], i32> {
     (datapath()?.video_ctrl_request)(owner, token, node)
+}
+
+/// Copy the bytes that control request `seq`, a SET_CUR, sends to the camera.
+/// `out` is as long as the request says; otherwise, and for a request that is
+/// not waiting any more, `-EINVAL`.
+pub fn video_ctrl_data(
+    owner: u64,
+    token: u64,
+    node: u32,
+    seq: u32,
+    out: &mut [u8],
+) -> Result<(), i32> {
+    (datapath()?.video_ctrl_data)(owner, token, node, seq, out)
 }
 
 /// Answer control request `seq`: 0 with the bytes a GET read (at most
