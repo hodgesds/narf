@@ -774,9 +774,9 @@ pub(crate) mod amdgpu_phoenix_client;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_phoenix_firmware;
 #[cfg(feature = "amdgpu")]
-pub(crate) mod amdgpu_phoenix_kms;
-#[cfg(feature = "amdgpu")]
 mod amdgpu_phoenix_gating;
+#[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_phoenix_kms;
 #[cfg(feature = "amdgpu")]
 mod amdgpu_phoenix_panel;
 #[cfg(feature = "amdgpu")]
