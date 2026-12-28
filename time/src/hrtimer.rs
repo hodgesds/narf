@@ -70,8 +70,9 @@ use core::sync::atomic::{
 use core::task::Waker;
 
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, IrqSafeSpinLockGuard};
 use narf_lib::tracepoint::{self, Tp};
+use narf_memory::SharedAlloc;
 
 use crate::timerqueue::{TimerQueueHead, TimerQueueNode};
 
@@ -1046,7 +1047,9 @@ fn run_hrtimer(base: &'static HrTimerCpuBase, mut g: Guard, timer: &HrTimer, now
         let basenow = add_offset(now, base_offset(index));
         tracepoint::hrtimer_expire_entry(address, basenow, timer.function as usize);
     }
-    let restart = (timer.function)(timer);
+    // The callback is not the interrupted task's code: what it allocates is
+    // not that task's protection domain's.
+    let restart = with_shared_alloc(|| (timer.function)(timer));
     tracepoint::hrtimer_expire_exit(address);
     let mut g = base.inner.lock();
     if restart == HrtimerRestart::Restart && timer.state.load(Ordering::Relaxed) == STATE_INACTIVE {
@@ -1667,7 +1670,11 @@ fn hrtimer_wakeup(t: &HrTimer) -> HrtimerRestart {
 /// An armed or idle sleeper owned by its waiter (`hrtimer_sleeper` +
 /// `schedule_hrtimeout_range`). Dropping it cancels the timer and waits out
 /// a running callback; drop it only in task context.
-pub struct SleepHandle(Box<HrTimerSleeper>);
+///
+/// The sleeper is a shared (FRAME-keyed) allocation: whoever arms or expires
+/// a timer on this CPU walks the queue through it, so it may not sit in the
+/// keyed slab window of the domain whose task sleeps.
+pub struct SleepHandle(Box<HrTimerSleeper, SharedAlloc>);
 
 impl core::fmt::Debug for SleepHandle {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1692,13 +1699,16 @@ impl SleepHandle {
     }
 
     fn with_mode(clock: ClockId, mode: HrtimerMode) -> Self {
-        Self(Box::new(HrTimerSleeper {
-            timer: HrTimer::new(hrtimer_wakeup, clock, mode),
-            waker: IrqSafeSpinLock::new(None),
-            fired: AtomicBool::new(false),
-            owner_task: AtomicU64::new(0),
-            site: AtomicPtr::new(ptr::null_mut()),
-        }))
+        Self(Box::new_in(
+            HrTimerSleeper {
+                timer: HrTimer::new(hrtimer_wakeup, clock, mode),
+                waker: IrqSafeSpinLock::new(None),
+                fired: AtomicBool::new(false),
+                owner_task: AtomicU64::new(0),
+                site: AtomicPtr::new(ptr::null_mut()),
+            },
+            SharedAlloc,
+        ))
     }
 
     /// New sleeper armed for monotonic `expires_ns` with `slack_ns` range.

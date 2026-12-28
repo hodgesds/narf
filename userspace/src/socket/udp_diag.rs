@@ -85,6 +85,7 @@ fn record4(socket: &SocketFile) -> Option<UdpDiagRecord> {
         rx_queue: socket.rx_queue,
         uid: socket.uid,
         inode: socket.inode,
+        v6only: false,
     })
 }
 
@@ -100,5 +101,6 @@ fn record6(socket: &SocketFile) -> Option<UdpDiagRecord> {
         rx_queue: socket.rx_queue,
         uid: socket.uid,
         inode: socket.inode,
+        v6only: socket.v6only,
     })
 }

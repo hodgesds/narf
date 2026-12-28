@@ -912,3 +912,11 @@ impl Drop for WcPages {
         self.frames.clear();
     }
 }
+
+fn smoke_ram_types_can_grow_under_their_lock() -> narf_kernel_test::TestResult {
+    crate::tcb_arena::grows_under(|| RAM_TYPES.lock())
+}
+narf_kernel_test::kernel_test_in!(
+    "memory/tcb_arena",
+    smoke_ram_types_can_grow_under_their_lock
+);

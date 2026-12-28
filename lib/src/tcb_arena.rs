@@ -66,7 +66,8 @@ static DEALLOC_HOOK: AtomicUsize = AtomicUsize::new(0);
 /// is FRAME boot context (shared heap, never a registering
 /// domain, because no domain scope exists before the MMU
 /// handoff install), and post-install it happens only when the
-/// provider refuses (out of pages / keying failure). Either way
+/// provider refuses (out of pages / keying failure), and then the
+/// buffer comes from the shared heap too. Either way
 /// it is counted here, flagged in its owner, and migrates into
 /// the arena on first growth or explicit
 /// [`TcbVec::migrate_to_arena`]; `fallback_live` reaching the
@@ -132,8 +133,11 @@ fn alloc(layout: Layout) -> (*mut u8, bool) {
         // registration the old `Vec` would have served. The
         // buffer is flagged non-arena and migrates on growth.
     }
+    // The shared heap, as `FALLBACK_TOTAL` promises: the plain
+    // global allocator would serve this from the slab of whatever
+    // domain is current, whose key every other reader faults on.
     // SAFETY: layout contract forwarded; size is non-zero.
-    let ptr = unsafe { alloc::alloc::alloc(layout) };
+    let ptr = crate::sync::with_shared_alloc(|| unsafe { alloc::alloc::alloc(layout) });
     if !ptr.is_null() {
         FALLBACK_TOTAL.fetch_add(1, Ordering::Relaxed);
         FALLBACK_LIVE.fetch_add(1, Ordering::Relaxed);
@@ -1285,13 +1289,14 @@ impl<T> TcbDeque<T> {
         while self.pop_front().is_some() {}
     }
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        let mut kept = TcbDeque::new();
-        while let Some(v) = self.pop_front() {
+        // Once around the ring, in place: what is kept goes back behind the
+        // rest. The buffer stays, so this neither allocates nor frees.
+        for _ in 0..self.len() {
+            let Some(v) = self.pop_front() else { break };
             if keep(&v) {
-                kept.push_back(v);
+                self.push_back(v);
             }
         }
-        *self = kept;
     }
 }
 impl<T> Default for TcbDeque<T> {
@@ -1703,5 +1708,29 @@ impl<'a, T> IntoIterator for &'a mut TcbVec<T> {
     type IntoIter = core::slice::IterMut<'a, T>;
     fn into_iter(self) -> core::slice::IterMut<'a, T> {
         self.as_mut_slice().iter_mut()
+    }
+}
+
+#[cfg(test)]
+mod deque_tests {
+    use super::*;
+
+    /// `retain` keeps the order and the buffer, wherever the ring starts.
+    #[test]
+    fn deque_retain_is_in_place() {
+        let mut deque = TcbDeque::with_capacity(8);
+        for n in 0..12 {
+            deque.push_back(n);
+            if n < 5 {
+                deque.pop_front();
+            }
+        }
+        let capacity = deque.capacity();
+        deque.retain(|n| n % 2 == 1);
+        assert!(deque.iter().copied().eq([5, 7, 9, 11]));
+        assert_eq!(deque.capacity(), capacity);
+        deque.retain(|_| false);
+        assert!(deque.is_empty());
+        assert_eq!(deque.capacity(), capacity);
     }
 }

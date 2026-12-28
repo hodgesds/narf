@@ -5227,6 +5227,16 @@ impl FsInstance for FuseFs {
         &self.fs_type
     }
 
+    /// `process_init_reply`: `fuse_export_fid_operations`, which only encode.
+    fn finds_by_handle(&self) -> bool {
+        !self.conn.no_export_support()
+    }
+
+    /// `fuse_get_dentry`: `if (!fc->export_support) goto out_err;`.
+    fn looks_up_handles(&self) -> bool {
+        self.conn.export_support()
+    }
+
     fn bdi(&self) -> Option<Arc<BackingDevInfo>> {
         self.conn.page_cache.get().map(|(_, bdi)| Arc::clone(bdi))
     }

@@ -64,6 +64,7 @@ impl PumpGate {
     pub fn hold(&self, why: u32) {
         self.held.fetch_or(why, Ordering::SeqCst);
         while self.pumping.load(Ordering::SeqCst) {
+            narf_lib::sync::service_masked_spin();
             core::hint::spin_loop();
         }
     }

@@ -195,16 +195,6 @@ pub(super) fn sendmsg_on_socket(
     if ctrl_len_u64 != 0 && sock.ulp_owns_stream() {
         return SendMsgResult::Error(95); // EOPNOTSUPP
     }
-    // An IP_PKTINFO/IPV6_PKTINFO source override applies to the AF_INET/INET6
-    // datagram send that follows; stash it for the send path to consume.
-    if let Some(pi) = ancillary.src_override {
-        if matches!(
-            sock.domain,
-            crate::socket::AF_INET | crate::socket::AF_INET6
-        ) {
-            sock.stash_send_pktinfo(pi);
-        }
-    }
 
     // `packet_snd` judges the length before it copies.
     let copy_errno = |errno: i64| {
@@ -377,6 +367,11 @@ pub(super) fn sendmsg_on_socket(
     // `sock_cmsg_send`): the stack's paths take it, the rest is cleared.
     if let Some(priority) = ancillary.priority {
         sock.stash_send_priority(priority);
+    }
+    // `SOL_IP` and `SOL_IPV6` records are the UDP send path's too, which takes
+    // them with the datagram that they are for: a corked one goes later.
+    if sock.is_udp() && ancillary.ip != crate::socket::SendIpCmsg::default() {
+        sock.stash_send_ip_cmsg(ancillary.ip);
     }
     let tls_cmsg = sock.ktls_send_control(ctrl_len_u64 as usize, ancillary.tls);
     let result = sock.dispatch_op(crate::socket::SocketOp::Send {

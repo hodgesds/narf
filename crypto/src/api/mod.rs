@@ -203,6 +203,7 @@ pub fn run_sync(fut: CryptoFuture) -> Result<Vec<u8>, CryptoError> {
         if let Poll::Ready(r) = fut.as_mut().poll(&mut cx) {
             return r;
         }
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
 }

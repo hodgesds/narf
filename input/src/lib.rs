@@ -1065,8 +1065,7 @@ static SWITCH_RING: IrqSafeSpinLock<Option<EventRing>> = IrqSafeSpinLock::new(No
 /// tty1), and a single slot let each overwrite the other's waker, so input
 /// for one could wake only the other. Like Linux's `tty->read_wait`, every
 /// parked reader is woken and re-checks its own tty.
-static BYTE_RING_WAKERS: IrqSafeSpinLock<alloc::vec::Vec<Waker>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static BYTE_RING_WAKERS: narf_lib::waker_list::WakerList = narf_lib::waker_list::WakerList::new();
 
 /// The console ttys' `tty->read_wait` for `poll`/`select`/`epoll`: every
 /// console-input push (a serial byte or a key event) wakes it AFTER the event
@@ -1082,7 +1081,7 @@ const CONSOLE_POLL_IN: u32 = 0x0001;
 /// console poller ([`CONSOLE_INPUT_WAIT`]). Call with no ring lock held, after
 /// the event is visible in its ring.
 fn wake_console_readers() {
-    let wakers = core::mem::take(&mut *BYTE_RING_WAKERS.lock());
+    let wakers = BYTE_RING_WAKERS.take();
     if !wakers.is_empty() {
         narf_lib::deferred_wake::push_pending(wakers.into_iter().map(Some));
     }
@@ -1549,10 +1548,7 @@ pub fn pending_input() -> usize {
 /// `tty->read_wait`; each re-checks its own tty. Callers MUST re-check after
 /// registering to close the arrive-between-check-and-register race.
 pub fn register_byte_waker(waker: &core::task::Waker) {
-    let mut q = BYTE_RING_WAKERS.lock();
-    if !q.iter().any(|w| w.will_wake(waker)) {
-        q.push(waker.clone());
-    }
+    BYTE_RING_WAKERS.add(waker);
 }
 
 /// Pop one raw byte from the AsciiByte stream.

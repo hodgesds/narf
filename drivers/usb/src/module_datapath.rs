@@ -1234,7 +1234,7 @@ fn video_register(owner: u64, token: u64, vs_iface: u8, event: Completion) -> Re
     }
 }
 
-fn video_request(owner: u64, token: u64, node: u32) -> Result<[u32; 5], i32> {
+fn video_request(owner: u64, token: u64, node: u32) -> Result<[u32; 4], i32> {
     crate::module_video::request(owner, token, node)
 }
 
@@ -1246,12 +1246,12 @@ fn video_frame(owner: u64, token: u64, node: u32, data: &[u8]) -> i32 {
     crate::module_video::frame(owner, token, node, data)
 }
 
-fn video_interval(owner: u64, token: u64, node: u32) -> Result<u32, i32> {
-    crate::module_video::interval(owner, token, node)
-}
-
 fn video_ctrl_request(owner: u64, token: u64, node: u32) -> Result<[u32; 6], i32> {
     crate::module_video::ctrl_request(owner, token, node)
+}
+
+fn video_ctrl_data(owner: u64, token: u64, node: u32, seq: u32, out: &mut [u8]) -> Result<(), i32> {
+    crate::module_video::ctrl_data(owner, token, node, seq, out)
 }
 
 fn video_ctrl_done(owner: u64, token: u64, node: u32, seq: u32, status: i32, data: &[u8]) -> i32 {
@@ -1282,8 +1282,8 @@ static DATAPATH: Datapath = Datapath {
     video_request,
     video_done,
     video_frame,
-    video_interval,
     video_ctrl_request,
+    video_ctrl_data,
     video_ctrl_done,
 };
 

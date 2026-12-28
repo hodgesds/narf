@@ -32,33 +32,15 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::addrs::{
-    self, ifid_eui48, link_local_from_mac, random_iid, slaac_compose, AddrScope, AddrState,
-    Ipv6IfAddr,
-};
+use super::addrs::{self, link_local_from_mac, AddrScope, AddrState, Ipv6IfAddr, FOREVER_NS};
+use super::ifid;
 use super::ndp::RaPrefix;
 
-/// Configuration knob for SLAAC's privacy addresses.
-#[derive(Copy, Clone, Debug)]
+/// What an advertisement says beside its prefixes.
+#[derive(Copy, Clone, Debug, Default)]
 pub struct SlaacConfig {
-    /// Generate RFC 8981 temporary addresses alongside the stable one.
-    pub privacy_extensions: bool,
-    /// Maximum desired lifetime for temporary addresses, in seconds.
-    /// RFC 8981 §3.3 recommends 86400 (24h).
-    pub temp_valid_lifetime_s: u32,
-    /// Maximum desired preferred lifetime for temporary addresses.
-    /// RFC 8981 §3.3 recommends 21600 (6h).
-    pub temp_preferred_lifetime_s: u32,
-}
-
-impl Default for SlaacConfig {
-    fn default() -> Self {
-        Self {
-            privacy_extensions: true,
-            temp_valid_lifetime_s: 86_400,
-            temp_preferred_lifetime_s: 21_600,
-        }
-    }
+    /// New addresses are used while others are asked for them (RFC 4429).
+    pub optimistic: bool,
 }
 
 /// Generated address tuple (the caller will install it into the addr
@@ -69,7 +51,6 @@ pub struct SlaacAddress {
     pub prefix_len: u8,
     pub preferred_lifetime_s: u32,
     pub valid_lifetime_s: u32,
-    pub temporary: bool,
 }
 
 /// Drop a tentative link-local at iface-up time.
@@ -97,10 +78,9 @@ pub fn link_local(iface: &str, mac: [u8; 6], now_ns: u64) -> Ipv6IfAddr {
 
 /// Process one PIO (Prefix Information Option) from an RA
 /// (`addrconf_prefix_rcv`, RFC 4862 §5.5.3): the interface takes a stable
-/// address from the prefix, or refreshes the lifetimes of the one it has,
-/// and takes a temporary one when none it has there is still preferred.
-/// Returns the addresses it took or refreshed; it takes no more than
-/// `max_addresses` in all.
+/// address from the prefix, or refreshes the lifetimes of the one it has.
+/// Returns that one; it takes no more than `max_addresses` in all. Where
+/// `use_tempaddr` asks for them, temporary ones come with it ([`super::tempaddr`]).
 ///
 /// Skipped silently when:
 /// - `pio.autonomous == false` (A=0)
@@ -115,80 +95,44 @@ pub fn process_pio(
     cfg: SlaacConfig,
     now_ns: u64,
 ) -> Vec<SlaacAddress> {
-    let mut out = Vec::new();
-    if !pio.autonomous {
-        return out;
-    }
-    if pio.prefix_len != 64 {
-        return out;
-    }
-    if !pio.usable() {
-        return out;
+    if !pio.autonomous || pio.prefix_len != 64 || !pio.usable() {
+        return Vec::new();
     }
     let net_ns_id = addrs::iface_namespace(iface);
     let max_addresses = narf_lib::sysctl::ipv6::max_addresses(iface);
-    let deadline = |lifetime_s: u32| {
-        now_ns.saturating_add(u64::from(lifetime_s).saturating_mul(1_000_000_000))
+    let deadline = |lifetime_s: u32| match lifetime_s {
+        u32::MAX => FOREVER_NS,
+        s => now_ns.saturating_add(u64::from(s) * 1_000_000_000),
     };
-    // The registry holds a new address as Tentative until DAD passes
-    // (`addrs::dad_pass`).
-    let install = |a: &SlaacAddress| {
-        addrs::autoconf_in(
-            net_ns_id,
-            Ipv6IfAddr {
-                iface: String::from(iface),
-                addr: a.addr,
-                prefix_len: a.prefix_len,
-                state: AddrState::Tentative,
-                scope: addrs::scope_of(&a.addr),
-                preferred_deadline_ns: deadline(a.preferred_lifetime_s),
-                valid_deadline_ns: deadline(a.valid_lifetime_s),
-                temporary: a.temporary,
-            },
-            max_addresses,
-            now_ns,
-        )
+    // With the identifier that the device has for it.
+    let Some(mut made) = ifid::for_prefix(net_ns_id, iface, mac, &pio.prefix) else {
+        return Vec::new();
     };
-    // Stable: EUI-64 IID.
-    let stable = SlaacAddress {
-        addr: slaac_compose(&pio.prefix, pio.prefix_len, &ifid_eui48(iface, mac)),
+    if cfg.optimistic {
+        made.flags |= addrs::IFA_F_OPTIMISTIC;
+    }
+    let addr = Ipv6IfAddr {
+        iface: String::from(iface),
+        addr: made.addr,
+        prefix_len: pio.prefix_len,
+        // Until DAD passes (`addrs::dad_pass`).
+        state: AddrState::Tentative,
+        scope: addrs::scope_of(&made.addr),
+        preferred_deadline_ns: deadline(pio.preferred_lifetime_s),
+        valid_deadline_ns: deadline(pio.valid_lifetime_s),
+        temporary: false,
+    };
+    if !addrs::autoconf_in(net_ns_id, addr, made, max_addresses, now_ns) {
+        return Vec::new();
+    }
+    // The lifetimes it has now may end before those it had.
+    super::timer::arm_at(deadline(pio.preferred_lifetime_s));
+    alloc::vec![SlaacAddress {
+        addr: made.addr,
         prefix_len: pio.prefix_len,
         preferred_lifetime_s: pio.preferred_lifetime_s,
         valid_lifetime_s: pio.valid_lifetime_s,
-        temporary: false,
-    };
-    if !install(&stable) {
-        return out;
-    }
-    out.push(stable);
-    // The lifetimes it has now may end before those it had.
-    super::timer::arm_at(deadline(pio.preferred_lifetime_s.min(pio.valid_lifetime_s)));
-    let has_temporary = addrs::refresh_temporary_in(
-        net_ns_id,
-        iface,
-        &pio.prefix,
-        deadline(pio.preferred_lifetime_s),
-        deadline(pio.valid_lifetime_s),
-        now_ns,
-    );
-    // Temporary: random IID, possibly with shorter lifetimes
-    // (RFC 8981 §3.3 — caps the lifetimes at TEMP_*_LIFETIME).
-    if cfg.privacy_extensions && !has_temporary && pio.preferred_lifetime_s != 0 {
-        let seed = now_ns.rotate_left(13)
-            ^ u64::from_be_bytes([mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0, 0]);
-        let iid = random_iid(seed);
-        let temporary = SlaacAddress {
-            addr: slaac_compose(&pio.prefix, pio.prefix_len, &iid),
-            prefix_len: pio.prefix_len,
-            preferred_lifetime_s: pio.preferred_lifetime_s.min(cfg.temp_preferred_lifetime_s),
-            valid_lifetime_s: pio.valid_lifetime_s.min(cfg.temp_valid_lifetime_s),
-            temporary: true,
-        };
-        if install(&temporary) {
-            out.push(temporary);
-        }
-    }
-    out
+    }]
 }
 
 /// Mark an address as DAD-passed → Preferred.

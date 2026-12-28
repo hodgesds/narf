@@ -305,13 +305,15 @@ identity and complete firmware/protocol enable before generic HCI commands.
   removed) with `manufacturer`, `hci_version` and `hci_revision` (0444,
   `%llu`, from `ControllerInfo`), `hardware_error` (the last Hardware Error
   event's code, recorded by the pump), `device_id`, `device_list`,
-  `blacklist`, `blocked_keys`, `uuids` (unset / empty: mgmt has no command
-  that fills them), `remote_oob`, `use_debug_keys` and `sc_only_mode` (`N`),
+  `blacklist`, `uuids` (unset / empty: mgmt has no command that fills
+  them), `blocked_keys`, `remote_oob`, `use_debug_keys` and `sc_only_mode` (`N`),
   `dev_class`, `identity`, `random_address`, `static_address` and
   `identity_resolving_keys` in `hci_debugfs.c`'s formats, from
-  `ControllerInfo` and `mgmt::debug_state(index)`. `features`, key stores
-  without the fields Linux prints, and every tunable are not created: the
-  bring-up reads no feature pages and the pump's parameters are fixed.
+  `ControllerInfo` and `mgmt::debug_state(index)`, and the tunable
+  `rpa_timeout` (0644, 30 to 86400 seconds). `features`, key stores
+  without the fields Linux prints, and every other tunable are not
+  created: the bring-up reads no feature pages and the pump's other
+  parameters are fixed.
 - `pump` — the HCI event/ACL driver task. `pump::notify_controller_ready(index)`
   (called by both registration paths above) registers a per-controller
   `PumpCore`; `pump::enable_spawning()` (Stage::Late `bluetooth-pump`
@@ -395,9 +397,10 @@ identity and complete firmware/protocol enable before generic HCI commands.
   reports the real dev_class / local name / short name (the
   bring-up reads them from the controller; the short name stays
   empty until SET_LOCAL_NAME sets one). START/STOP_DISCOVERY
-  drive the GAP central initiator above (LE public only; BR/EDR
-  and LE random are NOT_SUPPORTED pending #1315 / a random-address
-  backend) and publish DISCOVERING / DEVICE_FOUND per report;
+  drive the GAP central initiator above with the types Linux takes:
+  0x06 (LE) and 0x07 (interleaved) scan for LE devices, 0x01 (BR/EDR
+  alone) is NOT_SUPPORTED pending #1315, every other one INVALID_PARAMS.
+  They publish DISCOVERING / DEVICE_FOUND per report;
   SET_SCAN_PARAMS stores the LE scan parameters (HCI §7.8.10
   bounds). PAIR_DEVICE (LE, existing connection required,
   per-pairing IO capability — any of the five §3.5.1 values, so
@@ -419,7 +422,13 @@ identity and complete firmware/protocol enable before generic HCI commands.
   Every bond a pairing makes is reported with NEW_LONG_TERM_KEY
   (0x000a) in the entry LOAD_LONG_TERM_KEYS takes back, after the
   peer's identity, if it handed out a valid one, with NEW_IRK (0x0018)
-  in the entry LOAD_IRKS takes. The MITM user
+  in the entry LOAD_IRKS takes, and the signing keys of both sides
+  with NEW_CSRK (0x0019). A failed LE pairing is an AUTH_FAILED. A link is
+  reported with DEVICE_CONNECTED (0x000b), carrying what the peer
+  advertised if this side called it over LE after having seen that, or the
+  name and class of a BR/EDR peer as far as they are known then, and with
+  DEVICE_DISCONNECTED (0x000c) when it goes. A connect that fails is a
+  CONNECT_FAILED (0x000d), unless it was called off over LE. The MITM user
   flows run through mgmt: USER_CONFIRM_REQUEST / USER_PASSKEY_REQUEST /
   PASSKEY_NOTIFY events and USER_CONFIRM_REPLY / NEG_REPLY,
   USER_PASSKEY_REPLY / NEG_REPLY commands; ADD/REMOVE_REMOTE_OOB_DATA
@@ -431,13 +440,17 @@ identity and complete firmware/protocol enable before generic HCI commands.
   like PAIR_DEVICE — no immediate reply, Command Complete echoing
   the address when the Disconnection Complete lands (or FAILED
   when the controller refuses the HCI command). UNPAIR_DEVICE
-  forgets the bond (idempotent) and disconnects a live connection
-  first when disconnect=1.
+  forgets a peer's link key (BR/EDR), or its bond and IRK (LE,
+  `pump::unpair`), ends an LE pairing with it that is under way
+  (its PAIR_DEVICE completes AUTH_FAILED), stops auto-connecting
+  to it, and with disconnect=1 then disconnects it; a peer with
+  neither key nor pairing is NOT_PAIRED and stays connected.
   SET_ADVERTISING drives the legacy advertising HCI sequence
   (Set Advertising Parameters / Data / Scan Response Data /
   Advertise Enable; mode 0x02 connectable, 0x01 non-connectable
   with a fresh non-resolvable random address when connectable
-  is off) and is re-applied on power-on. READ_ADV_FEATURES /
+  is off) and is re-applied on power-on; an advertisement that is
+  on the air stops before it changes. READ_ADV_FEATURES /
   GET_ADV_SIZE_INFO report the legacy advertising caps honestly
   (31-byte payloads, the managed-record flags the render supports,
   one instance — the single legacy set) with the kernel's
@@ -456,25 +469,24 @@ identity and complete firmware/protocol enable before generic HCI commands.
   SET_STATIC_ADDRESS records a static-random identity address
   (powered is REJECTED, non-ANY needs the static bits) and
   SET_PRIVACY records mode + local IRK (powered is REJECTED);
-  power-on programs the random address — an RPA generated from
-  HCI LE Rand + LE Encrypt (`ah`) when privacy is on, else the
-  static address — and the controller resolving list from the
+  power-on programs the random address — an RPA when privacy is
+  on, else the static address — and, in a controller with address
+  resolution (LE feature LL Privacy), the resolving list from the
   loaded IRKs (Clear + Add per entry + Address Resolution
-  Enable). LOAD_LONG_TERM_KEYS stores accepted LTKs as real
-  bonds (invalid entries skipped, debug key type skipped);
-  LOAD_IRKS replaces the host IRK list (one invalid entry
-  fails the whole command) and mirrors peer IRKs into existing
-  bonds. LOAD_LINK_KEYS is not dispatched (no BR/EDR link-key
-  store or consumer exists).
+  Enable). LOAD_LONG_TERM_KEYS replaces all bonds with the
+  accepted LTKs (invalid entries, the debug key type and blocked
+  keys skipped); LOAD_IRKS replaces the peers' IRKs (one invalid
+  entry fails the whole command, blocked keys are skipped) and
+  mirrors them into existing bonds. SET_BLOCKED_KEYS replaces the
+  list of link keys, LTKs and IRKs that are not to be used,
+  whether they are loaded, held already or handed out in a
+  pairing. LOAD_LINK_KEYS replaces the link keys (debug
+  combination and blocked keys skipped).
   Known limits: mgmt issues its HCI synchronously, so while the
   pump task is draining the same transport a completion can be
   consumed by the pump instead (a single command path via the
   pump/CmdQueue is the follow-up); the discoverable timeout is
-  accepted but never enforced (no mgmt timer); the RPA is
-  generated once per power epoch and never rotated (no mgmt
-  timer); LOAD_LONG_TERM_KEYS merges into the bond store
-  instead of the kernel's clear-first, so live pairings keep
-  their bonds; power-off does not drop live pump connections.
+  accepted but never enforced (no mgmt timer); power-off does not drop live pump connections.
   GATT client (issue #1313): `pump::gatt_client_discover_services` /
   `discover_characteristics` / `discover_descriptors` / `read` /
   `write` / `subscribe` issue ATT requests over a central-role
@@ -713,6 +725,37 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `HCI_RFKILLED`); clearing the block powers nothing on. Unregistering the
   controller removes its switch, and a later controller on the same ordinal
   registers a new one.
+- **LE identities** (`identity`, `pump`): a controller keeps its peers'
+  IRKs, from LOAD_IRKS and from pairings, one per identity address and at
+  most as many as one LOAD_IRKS carries. A resolvable private address made
+  with one of them stands for that peer's identity address (the address
+  seen last is remembered, others go through `ah`, Vol 3 Part H §2.2.2; a
+  blocked IRK resolves nothing), as in Linux `hci_get_irk`: a connection,
+  its bond, BLOCK_DEVICE, auto-connect, DEVICE_FOUND and every mgmt event
+  name the peer by it. A connection also keeps the address used on the air,
+  which its pairing is computed over. An address that the controller has
+  resolved (address types 0x02 and 0x03) is taken as the identity.
+  Connecting to an identity address calls the private address its peer was
+  last seen under. A peer that pairs from a private address goes by the
+  identity address it hands out (public or static random) from then on. An
+  identity whose bond or IRK is held already is refused to a peer that is
+  not known by it (Pairing Failed 0x0F, Key Rejected), also when the keys
+  came from another link while the pairing was under way, and a blocked IRK
+  is refused (0x0A). A bond or IRK that is replaced or removed is
+  overwritten.
+  This side's own identity is its public address, or the static address
+  where that is in use. With privacy (SET_PRIVACY) it scans, connects and
+  advertises under a resolvable private address made with its own IRK; in
+  mode 0x02 an advertisement shows the identity address while this side is
+  discoverable and bondable (Linux `adv_use_rpa`). The address is replaced
+  after `rpa_timeout` seconds (900 unless debugfs says otherwise) or a link
+  that could not be encrypted: with the next scan or connect, in place for
+  an advertisement on the air or a background create, and never under a scan
+  or connect that is in flight. Without a private address to be had, nothing
+  goes out in its place.
+  A pairing offers IdKey (own IRK and identity address) only with privacy,
+  and asks for the peer's once LOAD_IRKS or SET_PRIVACY has been used, as
+  Linux `build_pairing_cmd` does (`smp::KeyOffer`).
 - **LE auto-connect** (`autoconnect`, `pump`): mgmt ADD_DEVICE with action
   0x02 marks an LE identity address (public or static random) for
   auto-connect, REMOVE_DEVICE clears one peer or (zero address, type 0)
@@ -820,44 +863,57 @@ identity and complete firmware/protocol enable before generic HCI commands.
   both sides hold OOB data, table 2.7), LE Secure Connections
   initiator + responder state machines running the full §2.3.5.6
   sequence for **Just Works, Numeric Comparison, Passkey Entry,
-  and Out of Band**: f4 Pairing Confirm values generated and
-  verified on both roles (§2.2.6, table 2.1), f5 MacKey + LTK
-  derivation (§2.2.7), and f6 DHKey Check values generated and
-  verified on both roles (§2.2.8, table 2.2); confirm / DHKey
-  mismatches abort the exchange (Pairing Failed 0x04 / 0x0B via
-  the pump). Numeric Comparison (§2.3.5.6.2) parks after the f5
-  derivation with the g2 value (§2.2.9) and resumes only on the
-  user's confirm (rejection aborts with Pairing Failed 0x0C);
-  Passkey Entry (§2.3.5.6.3) runs 20 Confirm/Random rounds, one
-  per passkey bit (Z = 0x80 | bit), ending with Na = Na20 /
-  Nb = Nb20 for stage 2; Out of Band (§2.3.5.6.4) commits each
-  side's own key to its OOB random, verifies the peer's OOB hash
-  against its public key, and uses the OOB randoms as the f6 R
-  values. The IO capability (and its MITM bit) is configurable
+  and Out of Band**: f4 Pairing Confirm values (§2.2.6, table
+  2.1), f5 MacKey + LTK derivation (§2.2.7), and f6 DHKey Check
+  values generated and verified on both roles (§2.2.8, table 2.2);
+  confirm / DHKey mismatches abort the exchange (Pairing Failed
+  0x04 / 0x0B via the pump). `f4` / `f5` / `f6` / `g2` are the
+  specification's formulas, most significant octet first; the
+  state machines hold keys and nonces as they are sent, least
+  significant octet first (§3.3), and `confirm_value`,
+  `derive_mac_key_and_ltk`, `dhkey_check_value` and
+  `numeric_comparison_value` turn them round. In Just Works and
+  Numeric Comparison (§2.3.5.6.2) only the responder commits: it
+  sends its confirm value after its public key, then the
+  initiator's nonce and its own cross. Numeric Comparison parks
+  after the f5 derivation with the g2 value (§2.2.9) and resumes
+  only on the user's confirm (rejection aborts with Pairing Failed
+  0x0C); Passkey Entry (§2.3.5.6.3) runs 20 Confirm/Random rounds,
+  one per passkey bit (Z = 0x80 | bit), ending with Na = Na20 /
+  Nb = Nb20 for stage 2; Out of Band (§2.3.5.6.4) verifies the
+  peer's OOB hash against its public key, exchanges the nonces
+  with no confirm values, and uses the OOB randoms as the f6 R
+  values. A responder whose user is still typing or comparing
+  keeps the one PDU the initiator may send meanwhile. The IO
+  capability (and its MITM bit) is configurable
   per session via `with_io_capability`, not hardcoded. Crypto
   primitives injected through `SmpCrypto` trait (P-256 keygen +
   DH, AES-CMAC, RNG); keygen and RNG return `None` without entropy
   and DH returns `None` for a point off the curve. A session draws
-  its nonce, key pair, IRK and CSRK before its first PDU and fails
+  its nonce, key pair and CSRK before its first PDU and fails
   (Pairing Failed 0x08) at the feature exchange when any is missing.
   Both roles refuse a peer key that is not on P-256 or repeats their
   own X coordinate (0x08) before they answer it. With
   `confirm_just_works` a Just Works session parks at WaitUserConfirm
-  until the user answers.
+  until the user answers. A session overwrites its keys when it ends.
 - **Bonding** (`bond_store` + pump SMP session): both roles negotiate
   bonding (both Bonding_Flags == 01) and Phase 3 key distribution
   (§3.6.1: IdKey + Sign, negotiated as the intersection of the two
-  sides' distribution bytes; EncKey ignored for LE Secure
-  Connections, LinkKey out of scope). After authentication the
-  session parks at AuthComplete until the link is encrypted —
-  distribution PDUs are only legal on an encrypted link
-  (§3.6.4–§3.6.6) — then the Peripheral distributes first, then the
+  sides' distribution bytes, which is what the response names;
+  EncKey ignored for LE Secure Connections, LinkKey out of scope;
+  `KeyOffer` says what a side offers and asks for). After authentication every
+  session, bonding or not, parks at AuthComplete until the link is
+  encrypted — distribution PDUs are only legal on an encrypted
+  link (§3.6.4–§3.6.6) — then the Peripheral distributes first, then the
   Central, in IRK / identity-address / CSRK order. A completed
   bonded pairing persists in the per-controller `BondStore`
-  (peer address + LTK and its size + EDIV/Rand, both zero for SC, +
-  peer IRK / identity address / CSRK); LE LTK Requests are answered from the
-  in-progress AuthComplete session first, then from the store on
-  exact peer + EDIV/Rand match, else negative-replied. The pump
+  (the peer's identity address + LTK, its size and the side of a link it
+  is for (`KeyRole`: both for SC, one for a loaded legacy key) + EDIV/Rand,
+  both zero for SC, + peer IRK / identity address / CSRK). The store holds
+  as many keys as one LOAD_LONG_TERM_KEYS carries; when it is full a new
+  peer's bonding is refused and no other bond goes. LE LTK Requests are
+  answered from the in-progress AuthComplete session first, then from the
+  store on exact peer + EDIV/Rand match, else negative-replied. The pump
   exposes `smp_initiate_pairing` (application trigger, IO
   capability from mgmt's SET_IO_CAPABILITY store),
   `smp_initiate_pairing_with_io` (per-pairing IO capability, as

@@ -5215,3 +5215,8 @@ pub mod scoped_reclaim {
         }
     }
 }
+
+fn smoke_lru_shard_can_grow_under_its_lock() -> narf_kernel_test::TestResult {
+    crate::tcb_arena::grows_under(|| shard(0).lock())
+}
+narf_kernel_test::kernel_test_in!("memory/tcb_arena", smoke_lru_shard_can_grow_under_its_lock);

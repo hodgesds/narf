@@ -1006,6 +1006,7 @@ fn send_to_endpoint(dev: &TcbArc<WgDevice>, ep: &Endpoint, msg: &[u8]) -> Result
                 crate::ipv6_stack::Udp6TxOpts {
                     route_src,
                     mark,
+                    device_hop_limit: true,
                     ..Default::default()
                 },
             )
