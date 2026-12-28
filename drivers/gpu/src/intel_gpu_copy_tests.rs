@@ -155,7 +155,7 @@ fn smoke_copy_jobs_range_alias_cache_and_epoch_refusals() -> TestResult {
             source.pages().next().unwrap(),
         ))
     };
-    let userptr = GemObject::from_user_pins(alloc::vec![pin], 1).unwrap();
+    let userptr = GemObject::from_user_pins(alloc::vec![pin].into(), 1).unwrap();
     assert_eq!(
         CopyRequest::new(userptr, 0, destination.clone(), 0, 4096).err(),
         Some(FsError::Unsupported)
@@ -254,9 +254,7 @@ impl Local {
             // SAFETY: the fake aperture and GT are exclusively owned here;
             // no real power/capability transition can overlap this chunk.
             unsafe {
-                pending
-                    .object()
-                    .begin_cpu_vram_clear()
+                crate::intel_gpu_gem::GemObject::begin_cpu_vram_clear(&pending.object())
                     .unwrap()
                     .clear_next()
             }
@@ -414,7 +412,10 @@ fn smoke_copy_jobs_canceled_waiter_and_lost_gt_retain_until_full_reset() -> Test
         let gem = GemState::new();
         let source = object(&gem, 4096);
         let destination = object(&gem, 4096);
-        let weak = [Arc::downgrade(&source), Arc::downgrade(&destination)];
+        let weak = [
+            narf_lib::tcb_arena::TcbArc::downgrade(&source),
+            narf_lib::tcb_arena::TcbArc::downgrade(&destination),
+        ];
         let fence = gt
             .copy_objects(
                 250,

@@ -79,7 +79,7 @@ impl Drop for OwnStacks {
 /// that it starts again.
 struct Call<'a> {
     thread: &'a Thread,
-    stack: Option<Box<KernelTask>>,
+    stack: Option<narf_lib::tcb_arena::TcbBox<KernelTask>>,
     result: Arc<IrqSafeSpinLock<Option<i64>>>,
 }
 

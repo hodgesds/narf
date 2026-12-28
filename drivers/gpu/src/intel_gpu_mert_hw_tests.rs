@@ -677,8 +677,8 @@ fn smoke_mert_cpu_clear_cancel_partial_ready_and_busy_retain_target() -> TestRes
         let gem = crate::intel_gpu_gem::GemState::new();
         let pending = gem.prepare_vram(2 * 65536, None, &memory.pool).unwrap();
         let object = pending.object();
-        let weak = Arc::downgrade(&object);
-        let mut clear = object.begin_cpu_vram_clear().unwrap();
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
+        let mut clear = crate::intel_gpu_gem::GemObject::begin_cpu_vram_clear(&object).unwrap();
         let lease = rig
             .gt
             .retain_cpu_vram_clear(object.clone(), rig.epoch, rig.now)
@@ -749,8 +749,8 @@ fn smoke_mert_cpu_clear_timeout_retains_until_postreset_l2_shutdown() -> TestRes
     let gem = crate::intel_gpu_gem::GemState::new();
     let pending = gem.prepare_vram(2 * 65536, None, &memory.pool).unwrap();
     let object = pending.object();
-    let weak = Arc::downgrade(&object);
-    let mut clear = object.begin_cpu_vram_clear().unwrap();
+    let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
+    let mut clear = crate::intel_gpu_gem::GemObject::begin_cpu_vram_clear(&object).unwrap();
     let lease = rig
         .gt
         .retain_cpu_vram_clear(object.clone(), rig.epoch, rig.now)
@@ -817,8 +817,8 @@ fn smoke_mert_cpu_clear_lost_gt_drop_retains_bo_and_pm_fence() -> TestResult {
         .prepare_vram(2 * 65536, None, &memory.pool)
         .unwrap();
     let object = pending.object();
-    let weak = Arc::downgrade(&object);
-    let mut clear = object.begin_cpu_vram_clear().unwrap();
+    let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
+    let mut clear = crate::intel_gpu_gem::GemObject::begin_cpu_vram_clear(&object).unwrap();
     let lease = rig
         .gt
         .retain_cpu_vram_clear(object.clone(), rig.epoch, rig.now)

@@ -336,7 +336,9 @@ impl Scanout {
         scanout
     }
     fn pin(&self, buffer: usize) -> ScanoutPin {
-        alloc::sync::Arc::new(self.buffers[buffer].pin_scanout().unwrap())
+        narf_lib::tcb_arena::TcbArc::new(
+            crate::amdgpu_gem::GemObject::pin_scanout(&self.buffers[buffer]).unwrap(),
+        )
     }
     fn surface(&self, buffer: usize, ticket: Option<u64>) -> Surface {
         Surface {

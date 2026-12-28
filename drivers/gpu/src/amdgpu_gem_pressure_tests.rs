@@ -8,6 +8,7 @@
 //! sleeping lock, with interrupts on).
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 
 /// ttm_pool_alloc: the walk starts at the largest order that fits and,
 /// once an order fails, never asks for it again
