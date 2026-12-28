@@ -218,7 +218,7 @@ fn echo_requests_are_ignored_as_the_keys_say() -> TestResult {
 }
 kernel_test_in!("net/ipv6_net", echo_requests_are_ignored_as_the_keys_say);
 
-/// `icmpv6_xrlim_allow`, `icmpv6_mask_allow`: errors to one destination are limited, and
+/// `icmpv6_global_allow`, `icmpv6_xrlim_allow`: errors to one destination are limited, and
 /// only those that `ratemask` names. Nobody hears of errors at the address of the routers
 /// of a prefix unless `error_anycast_as_unicast` is set.
 fn errors_are_limited_for_each_destination() -> TestResult {
@@ -242,6 +242,26 @@ fn errors_are_limited_for_each_destination() -> TestResult {
         }
         if errors(global(0, 3), unreachable) != 6 {
             return Err("one destination uses up the errors of another");
+        }
+        if counter(net, None, "Icmp6OutRateLimitHost") != 4 {
+            return Err("errors that a destination has had enough of are not counted");
+        }
+        // The limit of the host comes first, and those above that of a destination take
+        // nothing from it.
+        neighbour(net, NAME, global(0, 4));
+        let of_host = ipv6_stack::icmp6_error_rate_limiter();
+        of_host.configure(0, 0);
+        let none = errors(global(0, 4), unreachable);
+        of_host.__reset_for_test();
+        of_host.configure(100, 0);
+        let some = errors(global(0, 4), unreachable);
+        let left = of_host.tokens_available();
+        of_host.__reset_for_test();
+        if (none, some, left) != (0, 6, 94) {
+            return Err("the limits of the host and of a destination do not go together");
+        }
+        if counter(net, None, "Icmp6OutRateLimitHost") != 6 {
+            return Err("errors above the limit of the host count for a destination");
         }
         if errors(global(0, 2), Icmp6ErrorKind::PacketTooBig(1280)) != 8 {
             return Err("Packet Too Big, which ratemask does not name, is limited");

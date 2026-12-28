@@ -11,7 +11,8 @@ use narf_lib::sysctl::ipv6_net::{self as sysctl, NetKey};
 use narf_scheduler::narf_time::monotonic_ns;
 
 use super::exception::ExceptionTable;
-use super::{addrs, anycast, route};
+use super::{addrs, anycast, mib};
+use crate::ipv6_stack::icmp6_error_rate_limiter;
 
 /// `XRLIM_BURST_FACTOR`: so many messages one after another.
 const BURST: u64 = 6;
@@ -28,20 +29,31 @@ struct Peer {
 /// namespace once there are many.
 static PEERS: IrqSafeSpinLock<ExceptionTable<Peer>> = IrqSafeSpinLock::new(ExceptionTable::new());
 
-/// `icmpv6_xrlim_allow`: whether a message of type `kind` may go to `destination` now.
-/// `net.ipv6.icmp.ratelimit` is the time between two to one destination, less where the
-/// route is one for many, and `ratemask` says which messages it is for.
-pub(crate) fn allows(net_ns_id: u64, kind: u8, destination: &[u8; 16]) -> bool {
-    // Out of `lo` nothing is limited.
-    let own = *destination == addrs::LOOPBACK || addrs::is_local_in(net_ns_id, destination);
-    if own || !sysctl::is_rate_limited(net_ns_id, kind) {
+/// `icmpv6_global_allow`, `icmpv6_xrlim_allow`: whether a message of type `kind` about a
+/// packet that came in on `iface` may go to `destination` now, for those types that
+/// `net.ipv6.icmp.ratemask` names. The host has a limit for all of them, and
+/// `net.ipv6.icmp.ratelimit` is the time between two to one destination. A message that its
+/// destination has had enough of takes nothing from what the others may hear.
+pub(crate) fn allows(net_ns_id: u64, iface: &str, kind: u8, destination: &[u8; 16]) -> bool {
+    // Nothing is limited that is about a packet out of `lo`.
+    if iface == "lo" || !sysctl::is_rate_limited(net_ns_id, kind) {
         return true;
     }
+    let of_host = icmp6_error_rate_limiter();
+    if !of_host.has_room(monotonic_ns()) {
+        return false;
+    }
+    let own = *destination == addrs::LOOPBACK || addrs::is_local_in(net_ns_id, destination);
     let ms = u64::try_from(sysctl::get(net_ns_id, NetKey::IcmpRatelimit)).unwrap_or(0);
-    let plen = route::prefix_towards(net_ns_id, destination).map_or(128, |(_, plen, _)| plen);
-    // "Give more bandwidth to wider prefixes."
-    let wait_ns = (ms * 1_000_000) >> ((128 - u32::from(plen.min(128))) >> 5);
-    wait_ns == 0 || peer_allows((net_ns_id, *destination), wait_ns, monotonic_ns())
+    let wait_ns = ms * 1_000_000;
+    let key = (net_ns_id, *destination);
+    if own || wait_ns == 0 || peer_allows(key, wait_ns, monotonic_ns()) {
+        // `icmp_global_consume`: there may be none left by now, which does no harm.
+        let _ = of_host.try_acquire_now();
+        return true;
+    }
+    mib::of(net_ns_id, iface).limited();
+    false
 }
 
 /// `ndisc_send_redirect`, `ip6_forward`: a second of the time of `addr` for a Redirect

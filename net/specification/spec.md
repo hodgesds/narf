@@ -5409,6 +5409,7 @@ References (public-only, all IETF documents):
 - `net.ipv6.*`, `net.ipv6.route.*` and `net.ipv6.icmp.*` have a value for each network
   namespace (`narf_lib::sysctl::ipv6_net`), which starts with Linux's. `ipv6::icmp_limit`
   has `icmp.ratelimit` and `ratemask` for each destination beside the bucket of the node,
+  which is asked first and gives a token only for a message that its destination may have,
   and the requests that `icmp.echo_ignore_*` leave unanswered; `ipv6::dst_gc` goes by
   `route.gc_*`.
 - The settings of a device are `narf_lib::sysctl::ipv6`'s (`Key`, with the

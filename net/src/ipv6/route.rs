@@ -992,18 +992,6 @@ pub(crate) fn lookup_flow_in(
     find_in(net_ns_id, dst, scope_iface, flow).unwrap_or(NextHop::Unreachable)
 }
 
-/// The route that packets to `dst` take: its prefix, the length of that, and whether it
-/// leads through a router (`rt6i_dst`, `RTF_GATEWAY`).
-pub(super) fn prefix_towards(net_ns_id: u64, dst: &[u8; 16]) -> Option<([u8; 16], u8, bool)> {
-    let mut ask = false;
-    let routes = ROUTES.of(net_ns_id);
-    let mut g = routes.lock();
-    let flow = Flow6::default();
-    let (id, node, at) = g.lookup(net_ns_id, dst, Oif::Any, &flow, &mut ask)?.ok()?;
-    let route = &g.table(id)?.items(node)[at].route;
-    Some((route.prefix, route.prefix_len, route.gateway.is_some()))
-}
-
 /// [`lookup_flow_in`], and why there is no way: the errno of the rule that
 /// refuses the packets, or `None` when no table has a route
 /// (`fib6_rule_lookup`).

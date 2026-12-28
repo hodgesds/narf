@@ -2486,8 +2486,9 @@ fn error_may_originate(kind: Icmp6ErrorKind, invoking: &[u8]) -> bool {
 // Two limits hold, as in Linux: this bucket is one for the node
 // (`icmp_global_allow`), and `crate::ipv6::icmp_limit` has one for each
 // destination (`icmpv6_xrlim_allow`, `net.ipv6.icmp.ratelimit`), so that
-// nobody can use up what the others are to hear. Which messages both are for
-// is `net.ipv6.icmp.ratemask`'s to say.
+// nobody can use up what the others are to hear: only a message that both let
+// go takes a token of this one. Which messages both are for is
+// `net.ipv6.icmp.ratemask`'s to say.
 //
 // The algorithm mirrors `crate::netfilter::IcmpRateLimit` (the IPv4
 // ICMP bucket): lock-free atomics, refill from the monotonic clock,
@@ -2498,11 +2499,11 @@ fn error_may_originate(kind: Icmp6ErrorKind, invoking: &[u8]) -> bool {
 // (`icmp6_error_rate_limiter`) instead of growing a second limiter.
 
 /// Token-bucket burst for originated ICMPv6 errors (`icmp_msgs_burst`).
-pub const ICMPV6_ERROR_RATE_LIMIT_BURST: u64 = 50;
+pub const ICMPV6_ERROR_RATE_LIMIT_BURST: u64 = 10_000;
 
 /// Token-bucket refill rate, errors per second, for originated
 /// ICMPv6 errors (`icmp_msgs_per_sec`).
-pub const ICMPV6_ERROR_RATE_LIMIT_PER_SEC: u64 = 1000;
+pub const ICMPV6_ERROR_RATE_LIMIT_PER_SEC: u64 = 10_000;
 
 /// Token-bucket limiter for originated ICMPv6 errors (RFC 4443
 /// §2.4(f)). Lock-free: atomics only, no spinlock, so it is safe on
@@ -2559,6 +2560,12 @@ impl Icmp6ErrorRateLimiter {
     /// `icmp6_error_rate_limiter().try_acquire_now()`.
     pub fn try_acquire_now(&self) -> bool {
         self.try_acquire(narf_scheduler::narf_time::monotonic_ns())
+    }
+
+    /// `icmp_global_allow`: whether there is a token at `now_ns`, which stays.
+    pub(crate) fn has_room(&self, now_ns: u64) -> bool {
+        self.refill(now_ns);
+        self.tokens.load(Ordering::Acquire) != 0
     }
 
     /// Refill based on elapsed time since the last refill.
@@ -2724,13 +2731,7 @@ pub fn send_icmp6_error_in(
     // §2.4(e) suppression rules so a suppressed error never burns a token,
     // and before any frame is built or queued so a limited error costs
     // nothing.
-    if !icmp_limit::allows(net_ns_id, kind.icmp_type(), &dst_ip) {
-        mib::of(net_ns_id, iface_name).limited();
-        return Err(Icmp6SendError::RateLimited);
-    }
-    if net6::is_rate_limited(net_ns_id, kind.icmp_type())
-        && !ICMP6_ERROR_RATE_LIMIT.try_acquire_now()
-    {
+    if !icmp_limit::allows(net_ns_id, iface_name, kind.icmp_type(), &dst_ip) {
         return Err(Icmp6SendError::RateLimited);
     }
     let body = kind.body(invoking);
@@ -3490,8 +3491,7 @@ fn handle_icmp6(
             let Some(src) = icmp_limit::echo_source(net_ns_id, iface, &src_ip, &dst_ip) else {
                 return true;
             };
-            if !icmp_limit::allows(net_ns_id, ICMPV6_ECHO_REPLY, &src_ip) {
-                counters.limited();
+            if !icmp_limit::allows(net_ns_id, iface, ICMPV6_ECHO_REPLY, &src_ip) {
                 return true;
             }
             // The reply has the traffic class of the request, and its label if
