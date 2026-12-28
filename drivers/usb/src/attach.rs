@@ -43,6 +43,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::autosuspend::{self, Place};
 use crate::fingerprint;
 use crate::hid;
 use crate::hid::mouse;
@@ -187,7 +188,7 @@ pub struct HubBinding {
     /// threshold, the supervisor suspends the port.
     /// `u64::MAX` means "active right now, never let it be
     /// suspended on the next pass" (used as a sentinel after
-    /// `port_resume`).
+    /// `port_resume`). A time in the future keeps the port awake until then.
     pub last_activity_tick: [u64; 64],
     /// The supervisor has to walk this hub's ports: it was just bound,
     /// its status-change endpoint reported a change, or a port attempt
@@ -365,18 +366,20 @@ pub fn has_hub_without_status(controller: u8) -> bool {
 /// Monotonic ns at which the earliest bound, awake downstream port's
 /// idle window ends on `controller` — when [`idle_suspend_pass`] next has
 /// work (Linux arms the autosuspend timer for exactly that:
-/// `pm_runtime_autosuspend_expiration`). HID ports, which the pass never
-/// suspends, and ports resumed but not yet active (`u64::MAX`) set none.
+/// `pm_runtime_autosuspend_expiration`), root ports included. HID ports, which
+/// the pass never suspends, and ports resumed but not yet active (`u64::MAX`)
+/// set none.
 pub fn next_idle_suspend_ns(controller: u8) -> Option<u64> {
     // HID registries first: the pumps nest their registry lock outside
     // HUBS, never the other way round.
     let hid = hid::hub_ports(controller);
     // Each device's power/ policy (usb_power) before HUBS, like HID.
     let delays = crate::usb_power::idle_delays(controller);
-    let g = HUBS.of(controller).lock();
-    next_idle_suspend_at(&g[..], &hid, |slot, port| {
+    let on_hubs = next_idle_suspend_at(&HUBS.of(controller).lock(), &hid, |slot, port| {
         crate::usb_power::delay_for(&delays, slot, port)
-    })
+    });
+    let on_root_ports = crate::usb_power::next_root_suspend_ns(controller);
+    on_hubs.into_iter().chain(on_root_ports).min()
 }
 
 /// [`next_idle_suspend_ns`] over a registry snapshot, with each port's
@@ -438,7 +441,7 @@ pub(crate) fn hubs_to_walk(hubs: &[HubBinding]) -> Vec<u8> {
 /// the port replaces it with a real tick on its next completed
 /// transfer via [`mark_port_activity`].
 pub(crate) fn port_idle_expired(last_activity_tick: u64, now: u64, window: u64) -> bool {
-    last_activity_tick != u64::MAX && now.saturating_sub(last_activity_tick) >= window
+    last_activity_tick != u64::MAX && now >= last_activity_tick.saturating_add(window)
 }
 
 /// Select the (parent hub slot id, port) pairs
@@ -541,52 +544,15 @@ pub async fn idle_suspend_pass(xhci_dev: &crate::xhci::Xhci) -> usize {
             mark_port_activity(xhci_dev.id(), *slot, *p);
             continue;
         }
-        // Snapshot the bound hub out of the registry lock so we don't
-        // hold the IrqSafeSpinLock across the .await.
-        let hub_copy: Option<crate::hub::UsbHub> = {
-            let g = HUBS.of(xhci_dev.id()).lock();
-            g.iter().find(|h| h.hub.slot_id == *slot).map(|h| h.hub)
-        };
-        let h = match hub_copy {
-            Some(h) => h,
-            None => continue,
-        };
-        if h.port_suspend(xhci_dev, *p).await.is_ok() {
-            {
-                let mut g = HUBS.of(xhci_dev.id()).lock();
-                if let Some(h) = g.iter_mut().find(|h| h.hub.slot_id == *slot) {
-                    h.suspended_downstream |= 1u64 << (*p as u32 & 63);
-                }
-            }
-            crate::usb_power::note_port_suspend(xhci_dev.id(), *slot, *p, true);
-            suspended += 1;
-        } else {
-            // A refused suspend waits a new idle window too.
-            mark_port_activity(xhci_dev.id(), *slot, *p);
-        }
+        // A refused suspend waits a new idle window too.
+        let place = Place::Hub(*slot, *p);
+        suspended += usize::from(autosuspend::suspend(xhci_dev, place, report.parked > 0).await);
     }
-    // Root-port devices with explicit power/control=auto
-    // (#3747): arm device remote wakeup where supported, then
-    // suspend the root port itself (PLS=U3 + wake enables).
-    // The root-port default stays "on" (Daniel call owed), so
-    // this only fires on an explicit opt-in.
-    for (root_port, slot, wakes) in crate::usb_power::root_suspend_candidates(xhci_dev.id()) {
-        if wakes {
-            // SET_FEATURE(DEVICE_REMOTE_WAKEUP=1), recipient
-            // device (USB 2.0 §9.4.9); failure does not block
-            // suspend — wake-on-connect/disconnect still arms.
-            let _ = xhci_dev.control_out(slot, 0x00, 3, 1, 0, &[]).await;
-        }
-        let dev = crate::usbdev::find(xhci_dev.id(), slot);
-        if let Some(dev) = &dev {
-            crate::usb2_lpm::disable(xhci_dev, dev).await;
-        }
-        if xhci_dev.root_port_suspend(root_port) {
-            crate::usb_power::note_root_port_suspend(xhci_dev.id(), root_port, true);
-            suspended += 1;
-        } else if let Some(dev) = &dev {
-            let _ = crate::usb2_lpm::enable(xhci_dev, dev).await;
-        }
+    // Root-port devices: hubs, and those with explicit power/control=auto
+    // (#3747). The default of the others stays "on" (Daniel call owed).
+    for port in crate::usb_power::root_suspend_candidates(xhci_dev.id()) {
+        let place = Place::Root(port);
+        suspended += usize::from(autosuspend::suspend(xhci_dev, place, false).await);
     }
     suspended
 }
@@ -610,24 +576,17 @@ pub(crate) fn forget_child(controller: u8, hub_slot: u8, port: u8) {
 /// slot id both before and after the await (see
 /// [`mark_port_activity`]): re-resolving by a cached index
 /// after the await could clear the wrong hub's suspend bit
-/// if a detach shifted [`HUBS`] in between (#892).
+/// if a detach shifted [`HUBS`] in between (#892). Hubs that sleep above the
+/// device wake up first.
 ///
 /// A device with `USB_QUIRK_RESET_RESUME` is reset, and its drivers take it up
 /// again before this returns ([`crate::reset_resume::after_port_resume`]).
 pub async fn resume_port(xhci_dev: &crate::xhci::Xhci, parent_hub_slot: u8, port: u8) {
-    let bit = 1u64 << (port as u32 & 63);
+    let place = Place::Hub(parent_hub_slot, port);
     crate::reset_resume::wait_for_reset(xhci_dev.id(), parent_hub_slot, port).await;
-    let hub_copy: Option<crate::hub::UsbHub> = {
-        let g = HUBS.of(xhci_dev.id()).lock();
-        match g.iter().find(|h| h.hub.slot_id == parent_hub_slot) {
-            Some(h) if h.suspended_downstream & bit != 0 => Some(h.hub),
-            _ => None,
-        }
-    };
-    let h = match hub_copy {
-        Some(h) => h,
-        None => return,
-    };
+    if !autosuspend::is_down(xhci_dev.id(), place) {
+        return;
+    }
     let reset = crate::usb_power::resets_on_resume(xhci_dev.id(), parent_hub_slot, port);
     let turn = match reset {
         Some(slot) => match crate::reset_resume::ResumeTurn::take(xhci_dev.id(), slot) {
@@ -640,23 +599,12 @@ pub async fn resume_port(xhci_dev: &crate::xhci::Xhci, parent_hub_slot: u8, port
         },
         None => None,
     };
-    // Issue CLEAR_FEATURE(PORT_SUSPEND) + ack the change bit without
-    // holding the registry lock across the .await.
-    if h.port_resume(xhci_dev, port).await.is_ok() {
-        {
-            let mut g = HUBS.of(xhci_dev.id()).lock();
-            if let Some(h) = g.iter_mut().find(|h| h.hub.slot_id == parent_hub_slot) {
-                h.suspended_downstream &= !bit;
-                // Sentinel value: prevent re-suspend on the very next
-                // pass — let class driver do real work first.
-                h.last_activity_tick[port as usize & 63] = u64::MAX;
-            }
-        }
-        crate::usb_power::note_port_suspend(xhci_dev.id(), parent_hub_slot, port, false);
+    if autosuspend::wake(xhci_dev, place).await {
         if let Some(slot) = reset {
             crate::reset_resume::after_port_resume(xhci_dev, slot).await;
         }
         if let Some(slot) = crate::usb_power::slot_on(xhci_dev.id(), parent_hub_slot, port) {
+            crate::uac::autoresumed(xhci_dev.id(), slot).await;
             crate::usbfs::notify_resume(xhci_dev.id(), Some(slot));
         }
     }
@@ -742,9 +690,10 @@ pub fn nic_pump_action(detached: bool, suspended: bool, pump_running: bool) -> N
 /// in the status word). Used by the NIC wake-watch step: a
 /// suspended NIC port is resumed only on an observed signal, so
 /// idle ports stay suspended and autosuspend + WoL keep working.
-/// Returns `None` when the hub is gone or the status read fails
-/// (no signal observed — the port stays suspended and the watch
-/// retries next cycle).
+/// Returns `None` when the hub is gone or sleeps itself, or the status read
+/// fails (no signal observed — the port stays suspended and the watch
+/// retries next cycle). A SuperSpeed hub has no such change bit: there
+/// the link has left U3 (`hub_handle_remote_wakeup`).
 pub async fn hub_port_suspend_change(
     xhci_dev: &crate::xhci::Xhci,
     parent_hub_slot: u8,
@@ -757,7 +706,11 @@ pub async fn hub_port_suspend_change(
             .map(|h| h.hub)
     };
     let hub = hub_copy?;
+    if crate::usb_power::is_down(xhci_dev.id(), parent_hub_slot) {
+        return None;
+    }
     match hub.port_status(xhci_dev, port).await {
+        Ok(word) if hub.is_super_speed() => Some(!hub::link_in_u3(word)),
         Ok(word) => Some(suspend_change_set(word)),
         Err(_) => None,
     }
@@ -773,16 +726,13 @@ pub async fn parked_port_woke(xhci_dev: &crate::xhci::Xhci, parent_hub_slot: u8,
 
 /// True iff `port` of hub `parent_hub_slot` is currently marked
 /// suspended in the registry — the bookkeeping bit
-/// [`idle_suspend_pass`] sets and [`resume_port`] clears. This
+/// [`idle_suspend_pass`] sets and [`resume_port`] clears — or one of the
+/// two works on it now. This
 /// is a registry read, not a hardware probe (the hardware-side
 /// equivalent is `UsbHub::port_is_suspended`). Resolved by
 /// slot id (see [`mark_port_activity`]).
 pub fn hub_port_is_suspended(controller: u8, parent_hub_slot: u8, port: u8) -> bool {
-    let g = HUBS.of(controller).lock();
-    match g.iter().find(|h| h.hub.slot_id == parent_hub_slot) {
-        Some(h) => h.suspended_downstream & (1u64 << (port as u32 & 63)) != 0,
-        None => false,
-    }
+    autosuspend::is_down(controller, Place::Hub(parent_hub_slot, port))
 }
 
 /// Pure selection behind the supervisor's HID wake step: the
@@ -1402,6 +1352,16 @@ impl Addressed {
 /// when a hub cannot be bound (enumeration); in place (authorization) the
 /// device stays addressed.
 async fn bind_addressed(xhci_dev: &Xhci, a: Addressed, release: bool) -> AttachOutcome {
+    let slot_id = a.slot_id;
+    let outcome = bind_driver(xhci_dev, a, release).await;
+    if let Some(dev) = crate::usbdev::find(xhci_dev.id(), slot_id) {
+        crate::usb3_lpm::configured(xhci_dev, &dev).await;
+    }
+    outcome
+}
+
+/// [`bind_addressed`] without the link power management that follows.
+async fn bind_driver(xhci_dev: &Xhci, a: Addressed, release: bool) -> AttachOutcome {
     if a.class == DEV_CLASS_HUB {
         return match bind_hub(xhci_dev, &a).await {
             Ok(outcome) => outcome,
@@ -1608,17 +1568,6 @@ async fn bind_hub(xhci_dev: &Xhci, a: &Addressed) -> Result<AttachOutcome, ()> {
 
 // ── Authorization in place ──────────────────────────────────────────
 
-/// Resume the hub port `dev` sits on if the idle pass suspended it
-/// (`usb_autoresume_device` before a configuration change).
-async fn resume_for_change(xhci_dev: &Xhci, dev: &crate::usbdev::UsbDev) {
-    if let Some(parent) = dev.parent_slot {
-        let port = crate::usb_sysfs_ext::port_on_parent(dev);
-        if hub_port_is_suspended(xhci_dev.id(), parent, port) {
-            resume_port(xhci_dev, parent, port).await;
-        }
-    }
-}
-
 /// Drop endpoints `dcis` of `dev` from the controller, waiting a while
 /// for a binding that is letting go of one.
 async fn drop_endpoints(
@@ -1674,7 +1623,7 @@ pub(crate) async fn unconfigure_in_place(
     xhci_dev: &Xhci,
     dev: &Arc<crate::usbdev::UsbDev>,
 ) -> Result<(), crate::xhci::XhciError> {
-    resume_for_change(xhci_dev, dev).await;
+    crate::usb_power::autoresume(dev).await;
     for (iface, owner) in dev.claims() {
         if matches!(owner, crate::usbdev::Owner::File(_)) {
             crate::usbfs::disconnect_interface(dev, iface).await;
@@ -1685,6 +1634,7 @@ pub(crate) async fn unconfigure_in_place(
     let dcis = xhci_dev.configured_dcis(dev.slot, dev.generation);
     drop_endpoints(xhci_dev, dev, &dcis).await?;
     crate::usb2_lpm::disable(xhci_dev, dev).await;
+    crate::usb3_lpm::stop(xhci_dev, dev).await;
     // The device is unconfigured whatever it answers (usb_set_configuration
     // "All the old state is gone").
     let _ = xhci_dev
@@ -1709,7 +1659,7 @@ pub(crate) async fn configure_in_place(
     xhci_dev: &Xhci,
     dev: &Arc<crate::usbdev::UsbDev>,
 ) -> AttachOutcome {
-    resume_for_change(xhci_dev, dev).await;
+    crate::usb_power::autoresume(dev).await;
     bind_addressed(xhci_dev, Addressed::of(dev), false).await
 }
 
@@ -1742,13 +1692,13 @@ pub(crate) async fn unbind_interface_forced(
         None => {}
         Some(Owner::File(_)) => crate::usbfs::disconnect_interface(dev, iface).await,
         Some(Owner::Driver(_)) if hid::raw::binds_interface(controller, dev.slot, iface) => {
-            resume_for_change(xhci_dev, dev).await;
+            crate::usb_power::autoresume(dev).await;
             let dcis = interface_dcis(xhci_dev, dev, &[iface]);
             hid::raw::unbind_interface(controller, dev.slot, iface).await;
             let _ = drop_endpoints(xhci_dev, dev, &dcis).await;
         }
         Some(Owner::Driver("hub")) => {
-            resume_for_change(xhci_dev, dev).await;
+            crate::usb_power::autoresume(dev).await;
             let dcis = interface_dcis(xhci_dev, dev, &[iface]);
             unbind_hub_subtree(xhci_dev, dev.slot).await;
             crate::usb_port::remove_hub_ports(dev);
@@ -1759,7 +1709,7 @@ pub(crate) async fn unbind_interface_forced(
             // LINUX-GAP: the class binder lets go of the whole device. What a
             // bind still publishes has to be there for it to find.
             wait_for_bind(xhci_dev, dev.slot).await;
-            resume_for_change(xhci_dev, dev).await;
+            crate::usb_power::autoresume(dev).await;
             unbind_classes(controller, dev.slot);
             let raw: Vec<u8> = dev
                 .claims()
@@ -1771,6 +1721,8 @@ pub(crate) async fn unbind_interface_forced(
             let dcis = interface_dcis(xhci_dev, dev, &released);
             if drop_endpoints(xhci_dev, dev, &dcis).await.is_ok() && dev.claims().is_empty() {
                 rebind_in_place(xhci_dev, dev).await;
+            } else {
+                crate::usb3_lpm::refresh(xhci_dev, dev).await;
             }
         }
     }
@@ -1791,7 +1743,7 @@ pub(crate) async fn probe_interface(xhci_dev: &Xhci, dev: &Arc<crate::usbdev::Us
     {
         return;
     }
-    resume_for_change(xhci_dev, dev).await;
+    crate::usb_power::autoresume(dev).await;
     if dev.claims().is_empty() {
         rebind_in_place(xhci_dev, dev).await;
         return;

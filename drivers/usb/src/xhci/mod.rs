@@ -160,8 +160,7 @@ pub const AMD_VENDOR: u16 = 0x1022;
 /// Linux `PCI_DEVICE_ID_INTEL_ALDER_LAKE_XHCI` (pci.ids "Alder
 /// Lake-P Thunderbolt 4 USB Controller"). Both are class 0c0330
 /// and already bound by the class backstop; the exact matches name
-/// them like the AMD entries and carry the LPM quirk entries in
-/// `lpm::lpm_supported`.
+/// them like the AMD entries.
 pub const INTEL_VENDOR: u16 = 0x8086;
 pub const INTEL_ADL_PCH_XHCI: u16 = 0x51ED;
 pub const INTEL_ADL_TCSS_XHCI: u16 = 0x461E;
@@ -1417,6 +1416,16 @@ impl Xhci {
     /// and `recover_controller` (slots owned).
     pub fn needs_recovery(&self) -> bool {
         self.fatal_error.load(Ordering::Acquire) || self.usbsts() & USBSTS_HCE != 0
+    }
+
+    /// Whether `error` says that somebody else used the default endpoint, and it
+    /// is worth another try. Waits a moment for that.
+    pub(crate) async fn try_again(&self, error: XhciError, patience: &narf_time::Deadline) -> bool {
+        if error != XhciError::NotReady || patience.expired() || self.needs_recovery() {
+            return false;
+        }
+        narf_time::sleep_ms(1).await;
+        true
     }
 
     /// Mark the controller dead until `recover_controller` resets it
@@ -2761,13 +2770,17 @@ impl Xhci {
         unsafe { self.mmio.read32(CAP_HCCPARAMS1) & (1 << 6) != 0 }
     }
 
-    /// The USB 3 root hub's `lpm_capable` (`usb_device_supports_lpm` on
-    /// the BOS `xhci_create_usb3x_bos_desc` builds): HCSPARAMS3's U1 or
-    /// U2 device exit latency is non-zero.
-    pub fn root_hub_lpm_capable(&self) -> bool {
+    /// The exit latencies from U1 and U2 in the USB 3 root hub's BOS, in
+    /// microseconds (`xhci_create_usb3x_bos_desc`). They are zero for a
+    /// controller whose links stay out of U1 and U2, so its root hub is not
+    /// `lpm_capable`, and no device behind it is.
+    pub(crate) fn root_hub_exit_latency_us(&self) -> (u8, u16) {
+        if self.lpm_host().is_none() {
+            return (0, 0);
+        }
         // SAFETY: identity-mapped MMIO; a read-only capability register.
         let p3 = unsafe { self.mmio.read32(CAP_HCSPARAMS3) };
-        p3 & 0xff != 0 || p3 >> 16 != 0
+        (p3 as u8, (p3 >> 16) as u16)
     }
 
     /// Rx / Tx lanes of the link on root port `port`: on a USB 3.1 or
@@ -2847,28 +2860,6 @@ impl Xhci {
         unsafe { self.mmio.read32(CAP_HCCPARAMS1) & (1 << 3) != 0 }
     }
 
-    /// Program USB3 LPM U1/U2 timeouts on root port `port`
-    /// (`xhci_set_usb3_lpm_timeout`): read-modify-write PORTPMSC,
-    /// preserving FLA and reserved bits. The decision of whether
-    /// to call this at all is [`lpm::plan_timeouts`]; enumeration
-    /// does not enable LPM yet (#3747 remainder), so this setter
-    /// currently has no caller. Returns false for a port the
-    /// controller does not have.
-    pub fn set_port_lpm_timeouts(&self, port: u8, timeouts: lpm::LpmTimeouts) -> bool {
-        if port == 0 || port > self.caps.max_ports {
-            return false;
-        }
-        let off = self.op_off
-            + OP_PORTSC_BASE
-            + ((port as u64 - 1) * PORT_REGS_STRIDE)
-            + lpm::PORTPMSC_OFFSET;
-        // SAFETY: identity-mapped MMIO; port-range checked above.
-        let cur = unsafe { self.mmio.read32(off) };
-        // SAFETY: same.
-        unsafe { self.mmio.write32(off, timeouts.encode_into(cur)) };
-        true
-    }
-
     /// Suspend root port `port` (PLS=U3, wake enables armed;
     /// see [`op::port_suspend_write_value`]). Returns false
     /// when the port has no enabled device in U0/U1/U2.
@@ -2893,10 +2884,20 @@ impl Xhci {
         self.portsc(port).is_some_and(op::port_is_suspended)
     }
 
+    /// Whether the device on root port `port`, which this driver suspended,
+    /// signals a wakeup, or its link is active again.
+    pub(crate) fn root_port_wakes(&self, port: u8) -> bool {
+        self.portsc(port).is_some_and(|portsc| {
+            op::port_is_active(portsc)
+                || op::PortLinkState::from_portsc(portsc) == Some(op::PortLinkState::Resume)
+        })
+    }
+
     /// Resume a suspended root port: USB2 ports take resume
     /// signalling (PLS=Resume for 40 ms, USB 2.0 §7.1.7.6)
-    /// then U0; USB3 links go straight to U0. Polls for
-    /// PED+U0 within 50 ms. A port that its device wakes is
+    /// then U0; USB3 links go straight to U0. Polls within 50 ms
+    /// for PED and an active link, which may be in U1 or U2 again
+    /// by then. A port that its device wakes is
     /// finished the same way. Idempotent: any other port
     /// reports success without a write.
     pub async fn root_port_resume(&self, port: u8) -> bool {
@@ -2929,9 +2930,9 @@ impl Xhci {
         let deadline = narf_time::Deadline::after_ms(50);
         loop {
             if let Some(cur) = self.portsc(port) {
-                if cur & PORTSC_PED != 0
-                    && op::PortLinkState::from_portsc(cur) == Some(op::PortLinkState::U0)
-                {
+                if cur & PORTSC_PED != 0 && op::port_is_active(cur) {
+                    // TRSMRCY.
+                    Self::settle(10).await;
                     return true;
                 }
             }
@@ -5649,6 +5650,36 @@ impl Xhci {
         w_index: u16,
         data: &[u8],
     ) -> Result<usize, XhciError> {
+        let setup = (bm_request_type, b_request, w_value, w_index);
+        if let Some(change) = crate::usb3_lpm::Change::of(self, slot_id, generation, setup) {
+            // Boxed: few requests come here, and the others need not pay for it.
+            return alloc::boxed::Box::pin(change.request(self)).await;
+        }
+        self.control_out_as_is(
+            slot_id,
+            generation,
+            bm_request_type,
+            b_request,
+            w_value,
+            w_index,
+            data,
+        )
+        .await
+    }
+
+    /// [`Self::control_out_generation`] for a request that leaves U1 and U2
+    /// alone.
+    #[allow(clippy::too_many_arguments)] // SETUP fields plus retained slot generation.
+    pub(crate) async fn control_out_as_is(
+        &self,
+        slot_id: u8,
+        generation: u64,
+        bm_request_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        data: &[u8],
+    ) -> Result<usize, XhciError> {
         let result = self
             .control_out_transfer(
                 slot_id,
@@ -6031,6 +6062,25 @@ impl Xhci {
         if endpoints.is_empty() {
             return Ok(());
         }
+        // The controller refuses an endpoint whose interval is too short for
+        // the exit latency of the slot.
+        let paused = crate::usb3_lpm::pause(self, slot_id, generation).await?;
+        let result = self
+            .add_endpoints(slot_id, generation, endpoints, usable_streams)
+            .await;
+        if let Some(paused) = paused {
+            paused.end(self).await;
+        }
+        result
+    }
+
+    async fn add_endpoints(
+        &self,
+        slot_id: u8,
+        generation: u64,
+        endpoints: &[EndpointConfig],
+        usable_streams: Option<&[u32]>,
+    ) -> Result<(), XhciError> {
         let _user = self.begin_operation().await;
 
         let mut seen = 0u32;
@@ -7836,6 +7886,17 @@ impl Xhci {
         Ok(Some(xferred))
     }
 
+    /// Whether a transfer of the endpoint ended and its owner has not seen that
+    /// yet.
+    fn has_transfer_event(&self, slot_id: u8, dci: u8) -> bool {
+        while self.demux_one_event().is_some() {}
+        let from = u32::from(slot_id) << 24 | u32::from(dci) << 16;
+        let events = self.transfer_events.lock();
+        events
+            .iter()
+            .any(|event| event[3] & (0xff00_0000 | 0x001f_0000) == from)
+    }
+
     /// Stage one Normal TRB on an interrupt-OUT endpoint carrying
     /// `data` and ring the doorbell, without waiting for
     /// completion. The mirror of [`Xhci::arm_interrupt_in`] for the
@@ -8671,8 +8732,13 @@ fn register_controller(
 /// and the USB supervisor enumerates it; interrupts run in
 /// polling mode until a DT interrupt binding lands. Class
 /// triple is USB xHCI (0x0C/0x03/0x30); vendor/device are 0,
-/// as for other non-PCI transports.
-pub fn probe_platform(base: u64, len: u64) -> Result<(), narf_bus::ProbeError> {
+/// as for other non-PCI transports. `usb3_lpm_capable` is the
+/// property `usb3-lpm-capable` (`xhci_plat_probe`).
+pub fn probe_platform(
+    base: u64,
+    len: u64,
+    usb3_lpm_capable: bool,
+) -> Result<(), narf_bus::ProbeError> {
     let device = BusDevice {
         addr: BusAddr::Mmio(narf_memory::PhysAddr::new(base)),
         id: DeviceId {
@@ -8708,8 +8774,11 @@ pub fn probe_platform(base: u64, len: u64) -> Result<(), narf_bus::ProbeError> {
         },
     };
     // SAFETY: caller owns the window exclusively (above).
-    let dev = unsafe { Xhci::bring_up_mmio(&device, &cap, mmio) }
+    let mut dev = unsafe { Xhci::bring_up_mmio(&device, &cap, mmio) }
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    if usb3_lpm_capable {
+        dev.quirks.usb3_lpm = Some(lpm::LpmHost::Plain);
+    }
     register_controller(dev, &device, &cap)
 }
 

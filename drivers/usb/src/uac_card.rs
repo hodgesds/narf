@@ -24,7 +24,7 @@
 extern crate alloc;
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use narf_drivers_sound as sound;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -194,6 +194,9 @@ pub struct UacCardState {
     /// ([`crate::xhci::Xhci::id`]); `slot_id` is only unique within it.
     /// 0 from [`Self::from_bind`]; the binder sets it before publishing.
     pub controller: AtomicU8,
+    /// Who needs the device awake: open streams and running requests
+    /// (`chip->active`).
+    users: AtomicU32,
     /// Test-only control-transfer transport, installed by kernel
     /// tests through [`Self::__set_control_transport_for_test`].
     /// `None` in production: control transfers go to the xHCI
@@ -203,10 +206,56 @@ pub struct UacCardState {
     control_transport: IrqSafeSpinLock<Option<Arc<dyn ControlTransport>>>,
 }
 
+/// A user of a card, whose device is awake until this goes
+/// (`snd_usb_autoresume`, `snd_usb_autosuspend`).
+struct Awake(Arc<UacCardState>);
+
+impl Awake {
+    /// Waits for the device, so not from a task. `None` if there is no device,
+    /// but a model of one.
+    fn new(card: &Arc<UacCardState>) -> Option<Self> {
+        if card.control_transport.lock().is_some() {
+            return None;
+        }
+        // It counts before it looks, so that no suspend can miss it.
+        card.users.fetch_add(1, Ordering::SeqCst);
+        let user = Self(card.clone());
+        if let Some(dev) = crate::usbdev::find(card.controller(), card.slot_id) {
+            narf_scheduler::block_on(Box::pin(async move {
+                crate::usb_power::autoresume(&dev).await;
+            }));
+        }
+        Some(user)
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        let card = &self.0;
+        if card.users.fetch_sub(1, Ordering::SeqCst) == 1 {
+            crate::usb_power::put(card.controller(), card.slot_id);
+        }
+    }
+}
+
 impl UacCardState {
+    fn controller(&self) -> u8 {
+        self.controller.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_used(&self) -> bool {
+        self.users.load(Ordering::SeqCst) != 0
+    }
+
+    /// Whether the device is suspended while the system runs.
+    fn sleeps(&self) -> bool {
+        self.control_transport.lock().is_none()
+            && crate::usb_power::is_down(self.controller(), self.slot_id)
+    }
+
     /// The controller this card's device is on.
     fn xhci(&self) -> Option<Arc<crate::xhci::Xhci>> {
-        crate::xhci::controller_by_id(self.controller.load(Ordering::Acquire))
+        crate::xhci::controller_by_id(self.controller())
     }
 
     /// Snapshot the negotiated topology after a successful bind
@@ -263,6 +312,7 @@ impl UacCardState {
             card_index: IrqSafeSpinLock::new(None),
             detached: AtomicBool::new(false),
             controller: AtomicU8::new(0),
+            users: AtomicU32::new(0),
             control_transport: IrqSafeSpinLock::new(None),
         })
     }
@@ -326,7 +376,8 @@ impl UacCardState {
         self.need_setup();
     }
 
-    fn need_setup(&self) {
+    /// `snd_usb_endpoint_suspend`.
+    pub(crate) fn need_setup(&self) {
         for dir in [&self.playback, &self.capture].into_iter().flatten() {
             dir.need_setup.store(true, Ordering::SeqCst);
         }
@@ -1003,14 +1054,16 @@ impl PcmDevice for UsbAudioCard {
                     return Err(SoundError::NoSuchControl);
                 }
                 // Live read, falling back to the last programmed
-                // value when the device won't answer.
+                // value when the device won't answer. That is known, so a
+                // device that sleeps is not woken for it, and one that is
+                // awake may still suspend (`get_cur_mix_value`).
                 let mut buf = [0u8; 2];
-                let value = match self.0.fu_get_cur(fu, FU_CS_VOLUME, &mut buf) {
-                    Ok(_) => crate::uac::decode_volume(&buf)
-                        .map(|v| v as i32)
-                        .unwrap_or(*fu.volume_db256.lock()),
-                    Err(_) => *fu.volume_db256.lock(),
-                };
+                let live =
+                    !self.0.sleeps() && self.0.fu_get_cur(fu, FU_CS_VOLUME, &mut buf).is_ok();
+                let value = live
+                    .then(|| crate::uac::decode_volume(&buf))
+                    .flatten()
+                    .map_or_else(|| *fu.volume_db256.lock(), i32::from);
                 Ok(ControlValue::Integer {
                     left: value,
                     right: value,
@@ -1040,6 +1093,7 @@ impl PcmDevice for UsbAudioCard {
                 }
                 let (min, max, _) = fu.volume_range;
                 let clamped = left.clamp(min, max);
+                let _awake = Awake::new(&self.0);
                 self.0
                     .fu_set_cur(fu, FU_CS_VOLUME, &crate::uac::encode_volume(clamped as i16))?;
                 *fu.volume_db256.lock() = clamped;
@@ -1051,6 +1105,7 @@ impl PcmDevice for UsbAudioCard {
                 if !fu.has_mute() {
                     return Err(SoundError::NoSuchControl);
                 }
+                let _awake = Awake::new(&self.0);
                 self.0
                     .fu_set_cur(fu, FU_CS_MUTE, &crate::uac::encode_mute(muted))?;
                 fu.muted.store(muted, Ordering::SeqCst);
@@ -1076,6 +1131,10 @@ impl PcmDevice for UsbAudioCard {
             return Err(SoundError::NoSuchCard);
         }
         let dir = self.dir(capture)?.clone();
+        let awake = Awake::new(&self.0);
+        if self.0.sleeps() {
+            return Err(SoundError::BadState);
+        }
         if dir
             .claimed
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1106,6 +1165,7 @@ impl PcmDevice for UsbAudioCard {
             chosen_alt: None,
             prepared: false,
             running: false,
+            _awake: awake,
         }))
     }
 }
@@ -1132,6 +1192,8 @@ pub struct UacStream {
     chosen_alt: Option<u8>,
     prepared: bool,
     running: bool,
+    /// The device stays awake as long as the stream is open.
+    _awake: Option<Awake>,
 }
 
 impl core::fmt::Debug for UacStream {
@@ -1176,6 +1238,7 @@ impl UacStream {
             chosen_alt: None,
             prepared: false,
             running: false,
+            _awake: None,
         })
     }
 

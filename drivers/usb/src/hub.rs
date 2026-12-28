@@ -215,6 +215,9 @@ const RESET_TIMEOUT_MS: u64 = 800;
 const DETECT_DISCONNECT_TRIES: usize = 5;
 const DETECT_DISCONNECT_MS: u64 = 20;
 
+/// How long a request to a port waits for the control endpoint.
+const PORT_REQUEST_MS: u64 = 2_000;
+
 /// Compliance test selector for [`PORT_TEST`] (USB 2.0
 /// §11.24.2.13 Table 11-24; Linux `include/linux/usb/ch11.h`
 /// `USB_TEST_*`). Test equipment only: entering a mode takes
@@ -415,6 +418,10 @@ pub struct HubDescriptor {
     /// removable (USB 2.0 §11.23.2.1, USB 3.2 §10.15.2.1). Bit 0 is
     /// reserved.
     pub device_removable: u32,
+    /// What a SuperSpeed hub adds to the time that a wakeup from U1 or U2 takes
+    /// to the device and back (`usb_set_lpm_mel`), in nanoseconds:
+    /// bHubHdrDecLat, and twice wHubDelay.
+    pub wakeup_delay_ns: u32,
 }
 
 impl HubDescriptor {
@@ -443,12 +450,18 @@ impl HubDescriptor {
                 .enumerate()
                 .fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (8 * i)))
         };
+        let wakeup_delay_ns = if descriptor_type == SS_HUB_DESC_TYPE {
+            u32::from(buf[7]) * 100 + u32::from(u16::from_le_bytes([buf[8], buf[9]])) * 2
+        } else {
+            0
+        };
         Some(Self {
             num_ports: buf[2],
             characteristics: u16::from_le_bytes([buf[3], buf[4]]),
             poweron_time_2ms: buf[5],
             controller_current: buf[6],
             device_removable,
+            wakeup_delay_ns,
         })
     }
 
@@ -1131,17 +1144,11 @@ impl UsbHub {
     /// goes into Suspend within 3 ms of seeing the J/K bus state.
     /// Re-issue [`port_resume`] to wake it.
     pub async fn port_suspend(&self, xhci_dev: &Xhci, port: u8) -> Result<(), HubError> {
-        let _ = xhci_dev
-            .control_out(
-                self.slot_id,
-                RT_HOST_TO_DEV_CLASS_OTHER,
-                REQ_SET_FEATURE,
-                PORT_SUSPEND,
-                port as u16,
-                &[],
-            )
-            .await?;
-        Ok(())
+        if self.is_super_speed() {
+            return self.enter_u3(xhci_dev, port).await;
+        }
+        self.port_request(xhci_dev, REQ_SET_FEATURE, PORT_SUSPEND, u16::from(port))
+            .await
     }
 
     /// `hub_port_disable` for a USB 2 port: the device behind it is cut off
@@ -1160,34 +1167,43 @@ impl UsbHub {
         Ok(())
     }
 
-    /// Resume a previously suspended downstream port. Clears
-    /// `PORT_SUSPEND` so the hub un-gates D+/D-; the device sees
-    /// the resume signaling and exits Suspend after T_RSMRCY
-    /// (~10 ms). Then acks the change bit via
-    /// `CLEAR_FEATURE(C_PORT_SUSPEND)` so the next suspend cycle
-    /// observes a fresh edge.
+    /// `usb_port_resume`: wake the device on `port`, and give it the time that
+    /// it needs before the next request. The change bit of a USB 2 port is
+    /// cleared, so that the next one is a wakeup of the device.
     pub async fn port_resume(&self, xhci_dev: &Xhci, port: u8) -> Result<(), HubError> {
-        let _ = xhci_dev
-            .control_out(
-                self.slot_id,
-                RT_HOST_TO_DEV_CLASS_OTHER,
-                REQ_CLEAR_FEATURE,
-                PORT_SUSPEND,
-                port as u16,
-                &[],
-            )
-            .await?;
-        let _ = xhci_dev
-            .control_out(
-                self.slot_id,
-                RT_HOST_TO_DEV_CLASS_OTHER,
-                REQ_CLEAR_FEATURE,
-                C_PORT_SUSPEND,
-                port as u16,
-                &[],
-            )
-            .await;
+        let super_speed = self.is_super_speed();
+        let index = u16::from(port);
+        let signals = if super_speed {
+            self.leave_u3(xhci_dev, port).await?
+        } else {
+            self.port_request(xhci_dev, REQ_CLEAR_FEATURE, PORT_SUSPEND, index)
+                .await?;
+            true
+        };
+        if signals {
+            // USB_RESUME_TIMEOUT.
+            narf_time::sleep_ms(40).await;
+        }
+        if !super_speed {
+            // The walk over the ports does it if this fails.
+            let _ = self
+                .port_request(xhci_dev, REQ_CLEAR_FEATURE, C_PORT_SUSPEND, index)
+                .await;
+        }
+        // TRSMRCY.
+        narf_time::sleep_ms(10).await;
         Ok(())
+    }
+
+    /// `check_ports_changed`.
+    pub(crate) async fn has_port_change(&self, xhci_dev: &Xhci) -> bool {
+        for port in 1..=self.descriptor.num_ports {
+            let status = self.port_status(xhci_dev, port).await;
+            if status.is_ok_and(|status| status >> 16 != 0) {
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn is_super_speed(&self) -> bool {
@@ -1200,17 +1216,32 @@ impl UsbHub {
         feature: u16,
         index: u16,
     ) -> Result<(), HubError> {
-        xhci_dev
-            .control_out(
-                self.slot_id,
-                RT_HOST_TO_DEV_CLASS_OTHER,
-                REQ_SET_FEATURE,
-                feature,
-                index,
-                &[],
-            )
-            .await?;
-        Ok(())
+        self.port_request(xhci_dev, REQ_SET_FEATURE, feature, index)
+            .await
+    }
+
+    /// Set or clear a feature of a port. Another task may use the control
+    /// endpoint of the hub, so this waits for it for a while.
+    async fn port_request(
+        &self,
+        xhci_dev: &Xhci,
+        code: u8,
+        feature: u16,
+        index: u16,
+    ) -> Result<(), HubError> {
+        let patience = narf_time::Deadline::after_ms(PORT_REQUEST_MS);
+        let kind = RT_HOST_TO_DEV_CLASS_OTHER;
+        loop {
+            let result = xhci_dev
+                .control_out(self.slot_id, kind, code, feature, index, &[])
+                .await;
+            let Err(error) = result else {
+                return Ok(());
+            };
+            if !xhci_dev.try_again(error, &patience).await {
+                return Err(error.into());
+            }
+        }
     }
 
     /// `usb_port_suspend` on a SuperSpeed hub: the link of `port` goes to U3.
@@ -1443,7 +1474,7 @@ const fn link_state(status: u32) -> u32 {
 }
 
 /// `port_is_suspended` for a port of a SuperSpeed hub.
-const fn link_in_u3(status: u32) -> bool {
+pub(crate) const fn link_in_u3(status: u32) -> bool {
     link_state(status) == LINK_U3 as u32
 }
 

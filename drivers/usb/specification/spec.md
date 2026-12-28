@@ -248,8 +248,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   outcome proceeds. Transfer rings are 64 TRBs in 4 KiB
   allocations, const-asserted overfetch-safe against the VL805's
   four-TRB prefetch, so Linux's `XHCI_TRB_OVERFETCH` dummy page
-  is not needed; `XHCI_LPM_SUPPORT` remains unimplemented with
-  the rest of U1/U2 LPM (no USB 3 port gets a PORTPMSC timeout).
+  is not needed. Its USB 3 links go into U1 and U2 (`XHCI_LPM_SUPPORT`).
 - Each supervisor waits between cycles in `supervisor_wait::park`, which
   ends on a kick of its controller: `Xhci::kick_supervisor()` (an API
   caller with work for the supervisor's pumps), and internally every Port
@@ -619,7 +618,30 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   that resumes the port before it uses the device. A module says so when it
   registers (`DRIVER_SUPPORTS_AUTOSUSPEND`), counts its uses with
   `narf_usb_autopm_get` and `_put`, and the kernel counts the requests to its
-  disks. LINUX-GAP: hubs and sound cards stay awake.
+  disks. A sound card is in use while a stream is open and while a control is
+  written (`uac_card::Awake`, `snd_usb_autoresume`). A control that is read
+  comes from what was written if the card sleeps. After a sleep the mixer gets
+  its values back, and the next stream selects the interface and the rate again.
+- `autosuspend` puts one device to sleep and wakes it (`usb_port_suspend`,
+  `usb_port_resume`), on a root port or on a hub's: `autosuspend::suspend` sets
+  the remote wakeup if a driver needs it and suspends the port, by the link state
+  U3 on a SuperSpeed hub. `autosuspend::wake` first wakes the hubs above the
+  device, from the root hub down, and clears the remote wakeup. A `Turn` on the
+  port keeps the two apart, also against a driver that starts to use the device.
+- A hub sleeps as soon as all devices behind it do, without a delay
+  (`hub_probe`), on a root port as well. It has to have remote wakeup and a
+  status-change endpoint, the supervisor has to have looked at its ports, and
+  the hubs of `hub_id_table` that have trouble with it stay awake
+  (`autosuspend::hub_is_idle`). Before it sleeps, its status-change endpoint
+  stops with the transfer still queued (`Xhci::pause_endpoint`), and a
+  SuperSpeed hub is told to wake the host for every change of a port. When it
+  wakes, the endpoint goes on and the supervisor looks at its ports
+  (`hub_activate`). A SuperSpeed hub then stays awake for 200 ms, in which the
+  links behind it train. A hub that does not wake is disconnected.
+- A device that signals a wakeup is resumed by the supervisor, whatever its
+  driver (`usb_remote_wakeup`): on a root port after a Port Status Change Event
+  (`autosuspend::wake_from_root_ports`), behind a hub after the walk over its
+  ports (`autosuspend::wake_from_hub_ports`).
 - A device with `USB_QUIRK_RESET_RESUME` may suspend if every driver of it can
   go on after a reset and none needs a wakeup. `attach::resume_port` resets it
   once its port is awake (`reset_resume::after_port_resume`), before the driver
@@ -1907,7 +1929,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     hub interface's change uevent), `quirks`, `early_stop` (two failed
     attempts, then ignored), `disable` (PORTSC.PP via
     `Xhci::set_port_power`, hub `PORT_POWER`; applied by the supervisor),
-    `usb3_lpm_permit` on SuperSpeed ports (stored; no LPM), `peer` links
+    `usb3_lpm_permit` on SuperSpeed ports (see USB 3 LPM), `peer` links
     by Linux's location-less default rule and `device`/`port` links.
   - **Links and events:** devices and root hubs are linked from
     `/sys/bus/usb/devices` and `/sys/dev/char/189:<minor>`; interfaces
@@ -1962,8 +1984,27 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     with the device, and comes back when the device resumes. `power/` has
     `usb2_hardware_lpm`, `usb2_lpm_l1_timeout` and `usb2_lpm_besl` for such a
     device; the supervisor carries out a written `usb2_hardware_lpm`.
-    LINUX-GAP: no USB 3 link goes into U1 or U2 (`usb_enable_lpm` in hub.c,
-    `xhci_enable_usb3_lpm_timeout` in xhci.c).
+  - **USB 3 link power management (`usb3_lpm`, `xhci/lpm.rs`):** the link of a
+    SuperSpeed device goes into U1 or U2 between two transfers
+    (`usb_enable_lpm`, `xhci_enable_usb3_lpm_timeout`). It takes a controller
+    with `XHCI_LPM_SUPPORT` (`LpmHost`: all of Intel and Zhaoxin, the VL805,
+    and a DWC3 with `snps,usb3_lpm_capable`), and a device whose BOS has exit
+    latencies, with no NO_LPM, on hubs that can do it too. On Intel it may be
+    behind one hub, on Zhaoxin behind none. Firmware can bar a root port (the
+    `_DSM` of the port). `Usb3Lpm` has the latencies of the path; the device
+    gets them with SET_SEL, the controller as the Max Exit Latency of the slot.
+    The endpoints in use decide the timeouts of the port, so U1 and U2 are off
+    while endpoints are added and while SET_INTERFACE or SET_CONFIGURATION runs.
+    `Xhci::control_out_generation` sees these requests from any driver
+    (`usb3_lpm::Change`). A new configuration gets U1 and U2 once its drivers
+    are bound (`usb3_lpm::configured`), and so does a device after a reset. A
+    driver with `disable_hub_initiated_lpm` leaves the start to the device
+    (`usb3_lpm::disables_hub_lpm`,
+    `class_registry::disables_hub_lpm`; a module says so with
+    `DRIVER_DISABLE_HUB_INITIATED_LPM`). A device that can do it has
+    `usb3_hardware_lpm_u1` and `usb3_hardware_lpm_u2` in `power/`; the
+    supervisor carries out a written `usb3_lpm_permit`. A link in U1 or U2 goes
+    to U3 in a suspend.
   - **`power/` (`usb_power`):** the generic runtime-PM group
     (`narf_power::runtime_pm_sysfs`) plus `autosuspend`, `level`,
     `connected_duration`, `active_duration` and, except on hubs,
@@ -1974,7 +2015,8 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     `next_idle_suspend_at`). Defaults: delay `usb_power::AUTOSUSPEND_DELAY_S`
     (`/sys/module/usbcore/parameters/autosuspend`, 30 s, applied to
     devices that attach later), "auto" on hub ports and "on" on root
-    ports and for HID devices, which the pass never suspends.
+    ports and for HID devices, which the pass never suspends. A hub is "auto"
+    everywhere, with a delay of zero unless autosuspend is off.
   - **Authorization (`usb_authorization`):** root hubs carry
     `authorized_default` (`hcd->dev_policy`, from
     `usb_authorization::AUTHORIZED_DEFAULT`, i.e.

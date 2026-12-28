@@ -51,6 +51,9 @@ mod ffi {
 
 /// `usb_device_id` VID/PID match (`narf_bus::module_usb::MATCH_VENDOR_PRODUCT`).
 const MATCH_VENDOR_PRODUCT: u16 = 1 << 0;
+/// The flag of `narf_register_usb_driver` for a driver whose device alone may
+/// move its link into U1 or U2 (`disable_hub_initiated_lpm`).
+const DRIVER_DISABLE_HUB_INITIATED_LPM: u16 = 1 << 6;
 const ENODEV: i32 = -19;
 const EBUSY: i32 = -16;
 /// The name the USB registry records for the module's matches.
@@ -148,7 +151,7 @@ pub fn register() {
             ffi::narf_register_usb_driver(
                 NAME.as_ptr(),
                 NAME.len(),
-                MATCH_VENDOR_PRODUCT,
+                MATCH_VENDOR_PRODUCT | DRIVER_DISABLE_HUB_INITIATED_LPM,
                 vendor,
                 product,
                 0,

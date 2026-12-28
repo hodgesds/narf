@@ -183,6 +183,7 @@ fn insert_tree() {
                 poweron_time_2ms: 0,
                 device_removable: 0,
                 controller_current: 0,
+                wakeup_delay_ns: 0,
             },
             speed: PortSpeed::High,
             device_protocol: 1,

@@ -284,6 +284,8 @@ pub struct DtUsb {
     /// First `phys` provider phandle, if declared (recorded;
     /// no PHY framework in tree yet).
     pub phy_phandle: Option<u32>,
+    /// `snps,usb3_lpm_capable`: USB 3 links may go into U1 and U2.
+    pub usb3_lpm_capable: bool,
 }
 
 /// Probe/bring-up failures.
@@ -343,6 +345,7 @@ pub fn find_dt(blob: &[u8]) -> Result<DtUsb, Dwc3Error> {
         let mut clock_names = None;
         let mut reset_phandle = None;
         let mut phy_phandle = None;
+        let mut usb3_lpm_capable = false;
         for (name, value) in props {
             match name {
                 "compatible" => matched = fdt::compatible_matches(value, COMPATIBLE),
@@ -372,6 +375,7 @@ pub fn find_dt(blob: &[u8]) -> Result<DtUsb, Dwc3Error> {
                 "clock-names" => clock_names = Some(value.to_vec()),
                 "resets" => reset_phandle = first_cell(value),
                 "phys" => phy_phandle = first_cell(value),
+                "snps,usb3_lpm_capable" => usb3_lpm_capable = true,
                 _ => {}
             }
         }
@@ -403,6 +407,7 @@ pub fn find_dt(blob: &[u8]) -> Result<DtUsb, Dwc3Error> {
             clock_names,
             reset_phandle,
             phy_phandle,
+            usb3_lpm_capable,
         }));
     });
     found.ok_or(Dwc3Error::NotFound)?
@@ -1030,7 +1035,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         PortCapability::Host | PortCapability::Otg => {
             // The xHCI register file sits at the window base;
             // hand it to the existing host stack.
-            super::xhci::probe_platform(node.reg, node.reg_size)
+            super::xhci::probe_platform(node.reg, node.reg_size, node.usb3_lpm_capable)
                 .map_err(|_| narf_bus::ProbeError::BadDevice)?;
             host_handed_off = true;
         }

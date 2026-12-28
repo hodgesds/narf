@@ -7,7 +7,7 @@
 //! drivers/usb/core/config.c `usb_get_bos_descriptor` reads it, and the
 //! answers usbcore takes from it: `usb_device_supports_ltm` (the
 //! `ltm_capable` file) and `usb_device_supports_lpm` (kept as
-//! [`Bos::lpm_capable`] for [`crate::usb2_lpm`]).
+//! [`Bos::lpm_capable`] for [`crate::usb2_lpm`] and [`crate::usb3_lpm`]).
 
 use alloc::vec::Vec;
 

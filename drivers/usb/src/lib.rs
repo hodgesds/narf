@@ -12,6 +12,7 @@ extern crate alloc;
 
 pub mod asix;
 pub mod attach;
+mod autosuspend;
 pub mod ax88179;
 pub mod bluetooth_hooks;
 mod boot_root;
@@ -79,6 +80,7 @@ pub mod uhci;
 pub mod uhci_schedule;
 pub mod uhci_td;
 mod usb2_lpm;
+mod usb3_lpm;
 pub mod usb_authorization;
 #[cfg(feature = "kernel-test")]
 mod usb_authorization_tests;
@@ -602,7 +604,13 @@ async fn device_stays(
     let Some(slot) = controller.slot_for_route(root_port, route) else {
         return false;
     };
-    let asked = alloc::boxed::Box::pin(usbdev::still_there(controller, slot, reconnected));
+    let asked = alloc::boxed::Box::pin(async move {
+        // hub_port_connect_change: usb_remote_wakeup.
+        if let Some(dev) = usbdev::find(controller.id(), slot) {
+            usb_power::autoresume(&dev).await;
+        }
+        usbdev::still_there(controller, slot, reconnected).await
+    });
     enumeration_wait::run(asked, || pump_bound_devices(controller)).await
 }
 
@@ -814,6 +822,9 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                     root_fail_count[(p as usize) & 127] = 0;
                 }
             }
+            // A device that signals a wakeup, or a hub that does so for a
+            // port behind it, before anything looks at the hubs.
+            autosuspend::wake_from_root_ports(c).await;
             // A port without a device keeps no decision, whether its last
             // device was attached or not.
             usb_authorization::root_ports_seen(c.id(), &connected_root);
@@ -821,6 +832,7 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
             // child is gone (usb_port).
             usb_port::apply_root_power(c).await;
             usb2_lpm::run_pending(c).await;
+            usb3_lpm::run_pending(c).await;
             // Written `authorized` values (usb_authorization): root hubs,
             // devices and interfaces are (un)configured and (un)bound in
             // place.
@@ -992,6 +1004,14 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                     continue;
                 }
                 walked_any = true;
+                // Somebody wants something from a hub that sleeps.
+                if let Some(dev) = usbdev::find(c.id(), *hub_slot) {
+                    usb_power::autoresume(&dev).await;
+                }
+                if usb_power::is_suspended(c.id(), *hub_slot) {
+                    // The check of the ports takes it apart.
+                    continue;
+                }
                 // Snapshot the UsbHub copy out of the registry lock so
                 // both connected_downstream_ports() and try_attach_via_hub
                 // can run their now-async control transfers without
@@ -1197,6 +1217,7 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
             // (Linux `hub_irq` → `port_event` → `usb_remote_wakeup`), so
             // the watches read port status only after a hub walk.
             if walked_any {
+                autosuspend::wake_from_hub_ports(c).await;
                 wake_suspended_nic_ports(c).await;
                 {
                     // Bluetooth family wake, DRIVER_3.
@@ -1223,6 +1244,9 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
             // completed transaction (resuming its port first if
             // suspended), so an actively-used device never gets
             // suspended; an idle USB stick / hub does.
+            // Whoever stops to use a device from here on ends the wait
+            // below, which has a new deadline then.
+            let _ = usb_power::take_put(c.id());
             attach::idle_suspend_pass(c).await;
             SUPERVISOR_PHASE.store(9, core::sync::atomic::Ordering::Relaxed);
             // Another root port is still to be tried: start the next
@@ -1303,9 +1327,11 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                     break;
                 }
                 // A sysfs write left work for the supervisor: an
-                // `authorized`, a port's `disable` or `early_stop`, a
-                // device's `usb2_hardware_lpm`.
-                if usb_authorization::supervisor_work_pending(c.id())
+                // `authorized`, a port's `disable`, `early_stop` or
+                // `usb3_lpm_permit`, a device's `usb2_hardware_lpm`. Or a
+                // device has no user any more, and its idle time runs.
+                if usb_power::take_put(c.id())
+                    || usb_authorization::supervisor_work_pending(c.id())
                     || usb2_lpm::has_pending(c.id())
                     || usb_port::has_pending(c.id())
                     || attach::hub_walk_pending(c.id())

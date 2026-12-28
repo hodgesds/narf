@@ -92,10 +92,9 @@
 //! (Linux `r8152b_init` / `r8153b_init` / `r8156_init`, the
 //! counterparts of the VER_03–VER_06 `r8153_init` layer) — see
 //! `r8152b_init_ops` / `r8153b_init_ops` / `r8156_init_ops`.
-//! Two honest gaps stay gaps in all four layers: the host-side
-//! `usb_enable_lpm` call is not modelled (NARF's xHCI stack has
-//! no LPM enable yet) and the Dell TB16 RX-aggregation quirk is
-//! not modelled.
+//! The host side's `usb_enable_lpm` is not theirs: `usb3_lpm`
+//! follows the bind. One gap stays a gap in all four layers: the
+//! Dell TB16 RX-aggregation quirk is not modelled.
 
 extern crate alloc;
 
@@ -5159,10 +5158,9 @@ pub fn rx_aggregation_timers(
 /// `r8156_init_ops`); VER_14 / TEST_01 / unknown keep reset
 /// defaults.
 ///
-/// Deliberately NOT modelled here (see bind): the host-side
-/// `usb_enable_lpm` call (NARF's xHCI stack has no LPM enable yet;
-/// the device-side `USB_LPM_CTRL` byte below is still programmed)
-/// and the Dell TB16 RX-aggregation quirk (Linux keys it on
+/// The host-side `usb_enable_lpm` follows the bind (`usb3_lpm`).
+/// Deliberately NOT modelled here (see bind): the Dell TB16
+/// RX-aggregation quirk (Linux keys it on
 /// bcdDevice 0x3011 + dock serial strings, which bind does not
 /// read — the normal branch runs instead).
 pub fn r8153_init_ops(
@@ -5370,8 +5368,7 @@ pub fn r8153_init_ops(
             addr: PLA_MAC_PWR_CTRL2,
             bits: MAC_CLK_SPDWN_EN,
         },
-        // U1/U2 back on (host-side LPM enable is a stack gap —
-        // see the doc comment above).
+        // U1/U2 back on.
         UsbDwordWrite {
             addr: USB_TOLERANCE,
             value: 0xFFFF_FFFF,
@@ -5596,8 +5593,7 @@ pub fn r8152b_init_ops(version: RtlVersion) -> Vec<PhyInitOp> {
 /// changes them), so the builder stays pure. Returns an empty
 /// sequence for every other version.
 ///
-/// Deliberately NOT modelled here (see bind): the host-side
-/// `usb_enable_lpm` call (see `r8153_init_ops`) and the
+/// Deliberately NOT modelled here (see bind): the
 /// `GREEN_ETHERNET` flag set (a Linux-internal flag consumed
 /// by the already-ported `*_hw_phy_cfg` layers, with no
 /// register effect at init time).
@@ -5648,8 +5644,7 @@ pub fn r8153b_init_ops(
     ops.extend(queue_wake_disable_ops());
     ops.extend(runtime_suspend_disable_ops());
     ops.extend(extra_status_link_ops(link_ok));
-    // U1/U2 back on at SuperSpeed and up (host-side LPM enable
-    // is a stack gap — see the doc comment above).
+    // U1/U2 back on at SuperSpeed and up.
     if matches!(speed, PortSpeed::Super | PortSpeed::SuperPlus) {
         ops.push(UsbWordSetBits {
             addr: USB_LPM_CONFIG,
@@ -5700,8 +5695,7 @@ pub fn r8153b_init_ops(
 /// earlier steps changes them), so the builder stays pure.
 /// Returns an empty sequence for every other version.
 ///
-/// Deliberately NOT modelled here (see bind): the host-side
-/// `usb_enable_lpm` call (see `r8153_init_ops`); the
+/// Deliberately NOT modelled here (see bind): the
 /// `GREEN_ETHERNET` flag set (see `r8153b_init_ops`); the
 /// VER_17 backup-restore timeout abort (Linux aborts the init
 /// — `WaitBackupRestore` is best-effort instead, like the
@@ -5842,8 +5836,7 @@ pub fn r8156_init_ops(
     ops.extend(ups_disable_ops());
     ops.extend(queue_wake_disable_ops());
     ops.extend(runtime_suspend_disable_ops());
-    // U1/U2 back on at SuperSpeed and up (host-side LPM enable
-    // is a stack gap — see the doc comment above).
+    // U1/U2 back on at SuperSpeed and up.
     if matches!(speed, PortSpeed::Super | PortSpeed::SuperPlus) {
         ops.push(UsbWordSetBits {
             addr: USB_LPM_CONFIG,

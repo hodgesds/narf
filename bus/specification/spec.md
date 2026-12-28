@@ -982,9 +982,11 @@ pub mod module_usb {
     pub const MATCH_INT_PROTOCOL: u16 = 1 << 3;
     pub const DRIVER_RESET_RESUME: u16 = 1 << 4;  // no match: Linux usb_driver.reset_resume
     pub const DRIVER_SUPPORTS_AUTOSUSPEND: u16 = 1 << 5; // no match: usb_driver.supports_autosuspend
+    pub const DRIVER_DISABLE_HUB_INITIATED_LPM: u16 = 1 << 6; // no match: the field of the same name
     pub struct ModuleUsbMatch { pub vendor_id: u16, pub product_id: u16,
         pub class: Option<u8>, pub subclass: Option<u8>, pub protocol: Option<u8>,
-        pub reset_resume: bool, pub supports_autosuspend: bool }
+        pub reset_resume: bool, pub supports_autosuspend: bool,
+        pub disable_hub_initiated_lpm: bool }
     impl ModuleUsbMatch {
         pub fn from_flags(flags: u16, vendor: u16, product: u16,
             class: u8, subclass: u8, protocol: u8) -> Result<Self, i32>;

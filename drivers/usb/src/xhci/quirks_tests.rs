@@ -62,10 +62,15 @@ fn smoke_xhci_quirks_follow_the_controller() -> TestResult {
             return TestResult::Fail("an Intel controller got the wrong quirks");
         }
     }
+    // Every Intel controller can do U1 and U2.
+    let plain_intel = Quirks {
+        usb3_lpm: Some(LpmHost::Intel),
+        ..Default::default()
+    };
     for device in [0xa0ed, 0x51ed, 0x54ed] {
         let expected = Quirks {
             no_u3_at_boot: true,
-            ..Default::default()
+            ..plain_intel
         };
         if intel(device) != expected {
             return TestResult::Fail("a Tiger Lake or Alder Lake PCH got the wrong quirks");
@@ -85,7 +90,7 @@ fn smoke_xhci_quirks_follow_the_controller() -> TestResult {
     if !Quirks::of(0x1b73, 0x1000, 4).slow_halt || Quirks::of(0x1b73, 0x1000, 3).slow_halt {
         return TestResult::Fail("the slow halt does not follow the revision");
     }
-    if Quirks::of(0x1022, 0x15b9, 0) != Quirks::default() || intel(0x461e) != Quirks::default() {
+    if Quirks::of(0x1022, 0x15b9, 0) != Quirks::default() || intel(0x461e) != plain_intel {
         return TestResult::Fail("a controller without quirks got one");
     }
     TestResult::Pass

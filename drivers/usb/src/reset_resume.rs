@@ -45,7 +45,7 @@ use crate::usb_quirks::flags;
 use crate::usbdev::{self, Link, Owner, UsbDev};
 use crate::xhci::{PortSpeed, Route, Topology, Xhci, MAX_CONTROLLERS};
 use crate::{
-    asix, cdc_acm, class_registry, control, hid, module_datapath, msc, serial, uac,
+    asix, cdc_acm, class_registry, control, hid, module_datapath, msc, serial, uac, usb3_lpm,
     usb_authorization, usb_port, usb_power, usbfs, usbnet, uvc,
 };
 
@@ -530,8 +530,12 @@ async fn restore(xhci: &Xhci, dev: &UsbDev, connected_by: Deadline) -> bool {
             )
             .await
             .is_ok();
-        let done = addressed && usbdev::unchanged(xhci, dev).await && configure(xhci, dev).await;
-        if done {
+        let same = addressed && usbdev::unchanged(xhci, dev).await;
+        if same {
+            usb3_lpm::after_reset(xhci, dev).await;
+        }
+        if same && configure(xhci, dev).await {
+            usb3_lpm::configured(xhci, dev).await;
             return true;
         }
         let _ = xhci.give_back_slot(dev.slot).await;

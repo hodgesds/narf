@@ -332,6 +332,13 @@ fn pending(ctx: &Context) -> bool {
         .any(|u| matches!(&u.state, State::Pending(p) if !matches!(p, Pending::Waking)))
 }
 
+/// The module that drives the device behind `token`.
+pub(crate) fn owner(token: u64) -> Option<u64> {
+    let contexts = CONTEXTS.lock();
+    let ctx = contexts.iter().find(|c| c.token == token);
+    ctx.map(|c| c.owner)
+}
+
 /// Whether the module that drives the device behind `token` can go on after a
 /// reset. A request that still runs would be lost, and an alternate setting is
 /// the module's own to select again, so with either it cannot.
@@ -460,7 +467,7 @@ fn autopm_get_now(owner: u64, token: u64) -> i32 {
         return e;
     }
     let (controller, slot) = place(token);
-    if !crate::usb_power::is_suspended(controller, slot) {
+    if !crate::usb_power::is_down(controller, slot) {
         return i32::from(take_reset(owner, token));
     }
     // The resume polls its controller by itself, as every xHCI wait.

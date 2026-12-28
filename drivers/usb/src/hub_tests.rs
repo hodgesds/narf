@@ -770,6 +770,7 @@ fn plain_hub(speed: PortSpeed) -> UsbHub {
             poweron_time_2ms: 50,
             controller_current: 0,
             device_removable: 0,
+            wakeup_delay_ns: 0,
         },
         speed,
         device_protocol: 0,

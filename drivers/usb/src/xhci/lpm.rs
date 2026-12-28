@@ -1,295 +1,270 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux sources for portions of this file:
-// - drivers/usb/host/xhci.h (GPL-2.0) — PORTPMSC field layout
-//   (PORT_U1_TIMEOUT / PORT_U2_TIMEOUT / PORT_FLA).
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/master/drivers/usb/host/xhci.h
+// Linux sources for this file:
+// - drivers/usb/host/xhci.c (GPL-2.0): xhci_calculate_lpm_timeout and what it
+//   calls, xhci_get_timeout_no_hub_lpm, xhci_check_tier_policy,
+//   calculate_max_exit_latency.
+// - drivers/usb/host/xhci-hub.c (GPL-2.0): xhci_hub_control
+//   (USB_PORT_FEAT_U1_TIMEOUT, USB_PORT_FEAT_U2_TIMEOUT).
+// - drivers/usb/host/xhci-pci.c (GPL-2.0): xhci_pci_quirks
+//   (XHCI_LPM_SUPPORT), xhci_find_lpm_incapable_ports.
+// - drivers/usb/host/xhci-port.h (GPL-2.0): PORTPMSC of a USB 3 port.
+// - drivers/usb/core/usb-acpi.c (GPL-2.0): usb_acpi_port_lpm_incapable.
 //   Original authors: Sarah Sharp; Mathias Nyman
-// - drivers/usb/host/xhci-pci.c (GPL-2.0) — XHCI_LPM_SUPPORT
-//   quirk assignment, incl. the VIA VL805.
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/master/drivers/usb/host/xhci-pci.c
-//   Original authors: Sarah Sharp; Mathias Nyman
-// - drivers/usb/host/xhci-hub.c (GPL-2.0) —
-//   xhci_set_usb3_lpm_timeout PORTPMSC programming shape.
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/master/drivers/usb/host/xhci-hub.c
-//   Original authors: Sarah Sharp; Mathias Nyman
-// Modified for NARF. Attribution updated 2026-12-14.
+// Linux kernel credits: see LICENSES.md.
 
-//! USB3 Link Power Management (U1/U2) PORTPMSC model (#3747).
-//!
-//! NARF already answers the capability questions —
-//! `Xhci::root_hub_lpm_capable` (HCSPARAMS3 exit latencies) and
-//! BOS `lpm_capable` (`usb_device_supports_lpm`) — but programs
-//! no USB 3 LPM state, which is why the VL805 firmware slice
-//! (#3565) left Linux's `XHCI_LPM_SUPPORT` quirk unimplemented.
-//! This module is the
-//! pure half of closing that: the PORTPMSC field encode/decode,
-//! the quirk gate that decides whether this controller may do
-//! LPM at all, and the timeout plan. The MMIO setter is
-//! `Xhci::set_port_lpm_timeouts`.
-//!
-//! Deliberately not here (remainder on #3747): enabling LPM in
-//! enumeration (device `SET_FEATURE(U1_ENABLE/U2_ENABLE)`, SEL
-//! computation, timeout policy defaults). Nothing calls the setter
-//! yet, so port behaviour is unchanged. USB 2 ports have another
-//! PORTPMSC, see `l1`.
+//! The controller's part of USB 3 link power management: how long a link stays
+//! in U0 before its port moves it to U1 or U2, and the registers for it.
+//! `usb3_lpm` does the rest.
 
-/// PORTPMSC offset within the 16-byte port register set
-/// (xHCI 1.2 §5.4.8: PORTSC / PORTPMSC / PORTLI / PORTHLPMC).
-pub const PORTPMSC_OFFSET: u64 = 0x04;
+use alloc::string::String;
 
-/// Force Link PM Accept (Linux `PORT_FLA`, USB3 PORTPMSC bit 16):
-/// the port accepts U1/U2 entry requests from the device even
-/// when the timeout would not yet have expired.
-pub const PORTPMSC_FLA: u32 = 1 << 16;
+use narf_aml::acpi_scan::{self, AcpiDevice};
+use narf_aml::Value;
 
-/// Timeout field value that disables U1/U2 entry for the port.
-pub const LPM_TIMEOUT_DISABLED: u8 = 0;
-/// Timeout field value for "never time out" (xHCI 1.2 §5.4.8:
-/// 0xFF is infinite for both U1TO and U2TO). A plan never
-/// produces it from a finite request; see [`plan_timeouts`].
-pub const LPM_TIMEOUT_INFINITE: u8 = 0xFF;
+use super::l1::PORTPMSC;
+use super::{Xhci, INTEL_VENDOR, VIA_VENDOR, VIA_VL805};
 
-/// U1/U2 inactivity timeouts for one USB3 root port, in
-/// PORTPMSC field units: U1 in microseconds, U2 in 256 µs
-/// increments (xHCI 1.2 §5.4.8). Zero disables that state.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct LpmTimeouts {
-    pub u1: u8,
-    pub u2: u8,
-}
+const ZHAOXIN_VENDOR: u16 = 0x1d17;
 
-impl LpmTimeouts {
-    pub const DISABLED: Self = Self { u1: 0, u2: 0 };
+/// The device may not leave U0 (`USB3_LPM_DISABLED`).
+pub(crate) const DISABLED: u8 = 0;
+/// The port lets the device leave U0, but does not begin it itself
+/// (`USB3_LPM_DEVICE_INITIATED`).
+pub(crate) const DEVICE_INITIATED: u8 = 0xff;
+/// `USB3_LPM_U1_MAX_TIMEOUT`, in microseconds.
+const U1_MAX_TIMEOUT: u64 = 0x7f;
+/// `USB3_LPM_U2_MAX_TIMEOUT`, in steps of 256 us.
+const U2_MAX_TIMEOUT: u64 = 0xfe;
+const U2_STEP_NS: u64 = 256 * 1000;
 
-    pub const fn any_enabled(self) -> bool {
-        self.u1 != LPM_TIMEOUT_DISABLED || self.u2 != LPM_TIMEOUT_DISABLED
-    }
+/// `UUID_USB_CONTROLLER_DSM` (ce2ee385-00e6-48cb-9f05-2edb927c4899), in the
+/// byte order of a `_DSM`.
+const PORT_DSM_GUID: [u8; 16] = [
+    0x85, 0xe3, 0x2e, 0xce, 0xe6, 0x00, 0xcb, 0x48, 0x9f, 0x05, 0x2e, 0xdb, 0x92, 0x7c, 0x48, 0x99,
+];
+/// `USB_DSM_DISABLE_U1_U2_FOR_PORT`.
+const DSM_DISABLE_U1_U2: u32 = 5;
 
-    /// Encode into a PORTPMSC value, preserving every bit outside
-    /// the U1TO [7:0] / U2TO [15:8] fields (FLA and reserved bits
-    /// belong to whoever set them).
-    pub const fn encode_into(self, portpmsc: u32) -> u32 {
-        (portpmsc & !0xFFFF) | (self.u1 as u32) | ((self.u2 as u32) << 8)
-    }
-
-    pub const fn decode(portpmsc: u32) -> Self {
-        Self {
-            u1: (portpmsc & 0xFF) as u8,
-            u2: ((portpmsc >> 8) & 0xFF) as u8,
-        }
-    }
-}
-
-/// Whether this host controller may do USB3 LPM at all. Linux
-/// gates it on the `XHCI_LPM_SUPPORT` quirk
-/// (`xhci_usb3_lpm_capable`): controllers not quirk-listed get
-/// no LPM even if HCSPARAMS3 advertises exit latencies, because
-/// too many implementations mishandle it. The table here starts
-/// with the controllers this tree has a seam for — the VIA
-/// VL805 (#3565) and the Alder Lake PCH/TCSS pair (#3828) — and
-/// grows by quirk entries, not by default. Linux sets
-/// XHCI_LPM_SUPPORT for every Intel vendor xHCI
-/// (`xhci_pci_quirks`); widening this table to vendor-wide Intel
-/// is the #3747 LPM-default call, not taken here.
-pub const fn lpm_supported(vendor: u16, device: u16) -> bool {
-    // VIA VL805: `xhci_pci_quirks` sets XHCI_LPM_SUPPORT.
-    (vendor == super::VIA_VENDOR && device == super::VIA_VL805)
-        // Alder Lake PCH (51ed) + TCSS/TB4 (461e): Intel vendor
-        // quirk in Linux `xhci_pci_quirks`.
-        || (vendor == super::INTEL_VENDOR
-            && matches!(
-                device,
-                super::INTEL_ADL_PCH_XHCI | super::INTEL_ADL_TCSS_XHCI
-            ))
-}
-
-/// Decide the timeouts to program for one port, or `None` to
-/// leave LPM off. Inputs are the answers the tree already
-/// computes: the quirk gate, the root hub's HCSPARAMS3 exit
-/// latencies, the device's BOS SuperSpeed exit latencies
-/// (`bU1DevExitLat` / `wU2DevExitLat`, via `Bos::ss`), and the
-/// requested timeouts (policy — enumeration's choice, not this
-/// model's). LPM stays off when the controller is not
-/// quirk-listed, when either side advertises no exit latency
-/// for a state, or when nothing was requested. A requested
-/// 0xFF (infinite) is clamped to 0xFE: infinite timeout means
-/// the link never enters the state the caller asked to enable,
-/// which is a policy bug, not a setting.
-pub fn plan_timeouts(
-    vendor: u16,
-    device: u16,
-    hc_u1_exit_us: u8,
-    hc_u2_exit_us: u16,
-    dev_u1_exit_us: u8,
-    dev_u2_exit_us: u16,
-    requested: LpmTimeouts,
-) -> Option<LpmTimeouts> {
-    if !lpm_supported(vendor, device) {
-        return None;
-    }
-    let clamp = |t: u8| {
-        if t == LPM_TIMEOUT_INFINITE {
-            LPM_TIMEOUT_INFINITE - 1
-        } else {
-            t
-        }
-    };
-    let plan = LpmTimeouts {
-        u1: if hc_u1_exit_us != 0 && dev_u1_exit_us != 0 {
-            clamp(requested.u1)
-        } else {
-            LPM_TIMEOUT_DISABLED
-        },
-        u2: if hc_u2_exit_us != 0 && dev_u2_exit_us != 0 {
-            clamp(requested.u2)
-        } else {
-            LPM_TIMEOUT_DISABLED
-        },
-    };
-    plan.any_enabled().then_some(plan)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn portpmsc_round_trip_preserves_fla() {
-        let t = LpmTimeouts { u1: 10, u2: 20 };
-        let v = t.encode_into(PORTPMSC_FLA | 0xDEAD_0000);
-        assert_eq!(v & PORTPMSC_FLA, PORTPMSC_FLA);
-        assert_eq!(LpmTimeouts::decode(v), t);
-        assert_eq!(LpmTimeouts::DISABLED.encode_into(v) & 0xFFFF, 0);
-    }
-
-    #[test]
-    fn vl805_is_the_only_lpm_quirk_entry() {
-        assert!(lpm_supported(
-            super::super::VIA_VENDOR,
-            super::super::VIA_VL805
-        ));
-        // Alder Lake PCH + TCSS xHCI (#3828): Intel LPM quirk.
-        assert!(lpm_supported(
-            super::super::INTEL_VENDOR,
-            super::super::INTEL_ADL_PCH_XHCI
-        ));
-        assert!(lpm_supported(
-            super::super::INTEL_VENDOR,
-            super::super::INTEL_ADL_TCSS_XHCI
-        ));
-        // Other Intel xHCI stays unlisted until the #3747
-        // vendor-wide LPM-default call; QEMU/AMD likewise.
-        assert!(!lpm_supported(0x8086, 0x7AE0));
-        assert!(!lpm_supported(0x1B36, 0x000D));
-        assert!(!lpm_supported(0x1022, 0x15B9));
-    }
-
-    #[test]
-    fn plan_requires_quirk_and_both_exit_latencies() {
-        let (v, d) = (super::super::VIA_VENDOR, super::super::VIA_VL805);
-        let req = LpmTimeouts { u1: 5, u2: 6 };
-        assert_eq!(plan_timeouts(v, d, 1, 10, 1, 10, req), Some(req));
-        // Not quirk-listed.
-        assert_eq!(plan_timeouts(0x1022, 0x15B9, 1, 10, 1, 10, req), None);
-        // Device advertises no U1 exit latency: U1 off, U2 stays.
-        assert_eq!(
-            plan_timeouts(v, d, 1, 10, 0, 10, req),
-            Some(LpmTimeouts { u1: 0, u2: 6 })
-        );
-        // Nothing requested / nothing survives.
-        assert_eq!(
-            plan_timeouts(v, d, 1, 10, 1, 10, LpmTimeouts::DISABLED),
-            None
-        );
-        assert_eq!(plan_timeouts(v, d, 0, 0, 1, 10, req), None);
-        // Infinite clamps to the largest finite timeout.
-        assert_eq!(
-            plan_timeouts(v, d, 1, 10, 1, 10, LpmTimeouts { u1: 0xFF, u2: 0xFF }),
-            Some(LpmTimeouts { u1: 0xFE, u2: 0xFE })
-        );
-    }
-}
-
-// ── LPM enablement in enumeration (#3747 remainder) ─────────
-//
-// Linux `usb_enable_lpm` (drivers/usb/core/hub.c): compute
-// SEL from the BOS SuperSpeed exit latencies, send
-// SET_FEATURE(U1_ENABLE/U2_ENABLE) with the SEL in wIndex,
-// then program PORTPMSC timeouts.
-
-/// `USB_DEVICE_U1_ENABLE` feature selector.
-pub const FEATURE_U1_ENABLE: u16 = 48;
-/// `USB_DEVICE_U2_ENABLE` feature selector.
-pub const FEATURE_U2_ENABLE: u16 = 49;
-
-/// System Exit Latency (µs): device U1/U2 exit latency plus
-/// hub decode latency, as Linux `usb_calc_sel` sums them.
-/// Saturates at the 16-bit wIndex field.
-pub fn calc_sel_us(device_exit_us: u32, hub_decode_us: u32) -> u16 {
-    device_exit_us
-        .saturating_add(hub_decode_us)
-        .min(u32::from(u16::MAX)) as u16
-}
-
-/// One SET_FEATURE request of the LPM enable sequence.
+/// A link state that is quick to leave.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct LpmFeatureRequest {
-    pub feature: u16,
-    /// wIndex: SEL for U1/U2.
-    pub w_index: u16,
+pub(crate) enum LowState {
+    U1,
+    U2,
 }
 
-/// Plan the enable sequence for a SuperSpeed device.
-/// `None` when neither state is admissible (no exit
-/// latency advertised, or the quirk gate refused): LPM
-/// stays off rather than half-enabled.
-pub fn plan_u1_u2_enable(
-    timeouts: LpmTimeouts,
-    u1_sel_us: u16,
-    u2_sel_us: u16,
-) -> Option<[Option<LpmFeatureRequest>; 2]> {
-    let u1 = (timeouts.u1 != 0).then_some(LpmFeatureRequest {
-        feature: FEATURE_U1_ENABLE,
-        w_index: u1_sel_us,
-    });
-    let u2 = (timeouts.u2 != 0).then_some(LpmFeatureRequest {
-        feature: FEATURE_U2_ENABLE,
-        w_index: u2_sel_us,
-    });
-    if u1.is_none() && u2.is_none() {
-        return None;
+/// How a controller with `XHCI_LPM_SUPPORT` picks the timeouts. No other
+/// controller gets U1 or U2.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LpmHost {
+    /// `XHCI_INTEL_HOST`.
+    Intel,
+    /// `XHCI_ZHAOXIN_HOST`: as Intel, but only on root ports.
+    Zhaoxin,
+    /// The timeout is the exit latency of the system.
+    Plain,
+}
+
+/// The exit latencies of one state for the link to a device
+/// (`struct usb3_lpm_parameters`), in nanoseconds.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Latency {
+    /// Maximum exit latency: for the host to wake the path and get an answer.
+    pub(crate) mel: u32,
+    /// From when the device begins the exit until its path is awake.
+    pub(crate) pel: u32,
+    /// From when the device begins the exit until it gets a packet.
+    pub(crate) sel: u32,
+    /// The exit latency of the device alone, from its BOS, in microseconds.
+    pub(crate) exit_us: u16,
+}
+
+/// What moves through an endpoint, with the service interval in nanoseconds.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Traffic {
+    Control,
+    Bulk,
+    /// An interrupt endpoint that only notifies.
+    Notification(u64),
+    /// Any other interrupt endpoint, and an isochronous one.
+    Periodic(u64),
+}
+
+impl Traffic {
+    /// From the start of an endpoint descriptor.
+    pub(crate) fn of(endpoint: &[u8; 7]) -> Self {
+        let (attributes, interval) = (endpoint[3], endpoint[6]);
+        // `xhci_service_interval_to_ns`.
+        let interval = 125_000u64 << (interval.clamp(1, 16) - 1);
+        match attributes & 3 {
+            0 => Self::Control,
+            2 => Self::Bulk,
+            3 if attributes & 0x30 == 0x10 => Self::Notification(interval),
+            _ => Self::Periodic(interval),
+        }
     }
-    Some([u1, u2])
-}
 
-/// LPM default policy admission: Linux enables U1/U2 by
-/// default for capable devices on quirk-listed controllers;
-/// a device quirk (`USB_QUIRK_NO_LPM`) or a hub in the path
-/// without LPM support disables it.
-pub fn lpm_default_enabled(
-    controller_listed: bool,
-    device_no_lpm_quirk: bool,
-    hub_supports_lpm: bool,
-) -> bool {
-    controller_listed && !device_no_lpm_quirk && hub_supports_lpm
-}
-
-#[cfg(test)]
-mod enable_tests {
-    use super::*;
-
-    #[test]
-    fn sel_and_plan() {
-        assert_eq!(calc_sel_us(10, 5), 15);
-        assert_eq!(calc_sel_us(u32::MAX, 5), u16::MAX);
-        let plan = plan_u1_u2_enable(LpmTimeouts { u1: 5, u2: 6 }, 10, 100).unwrap();
-        assert_eq!(plan[0].unwrap().feature, FEATURE_U1_ENABLE);
-        assert_eq!(plan[1].unwrap().w_index, 100);
-        assert!(plan_u1_u2_enable(LpmTimeouts::DISABLED, 0, 0).is_none());
-        let plan = plan_u1_u2_enable(LpmTimeouts { u1: 0, u2: 6 }, 0, 100).unwrap();
-        assert!(plan[0].is_none() && plan[1].is_some());
-        assert!(lpm_default_enabled(true, false, true));
-        assert!(!lpm_default_enabled(true, true, true));
+    pub(crate) fn interval_ns(self) -> Option<u64> {
+        match self {
+            Self::Control | Self::Bulk => None,
+            Self::Notification(ns) | Self::Periodic(ns) => Some(ns),
+        }
     }
 }
+
+/// `xhci_get_timeout_no_hub_lpm`. The values of the latencies have to fit into
+/// SET_SEL.
+pub(crate) fn device_initiated(state: LowState, latency: &Latency) -> u8 {
+    let max = match state {
+        LowState::U1 => 0xff,
+        LowState::U2 => 0xffff,
+    };
+    let us = latency.sel.max(latency.pel).div_ceil(1000);
+    if us <= max {
+        DEVICE_INITIATED
+    } else {
+        DISABLED
+    }
+}
+
+/// `xhci_calculate_intel_u1_timeout`.
+fn intel_u1_ns(sel: u64, traffic: Traffic) -> u64 {
+    match traffic {
+        Traffic::Control | Traffic::Notification(_) => sel * 3,
+        Traffic::Bulk => sel * 5,
+        Traffic::Periodic(interval) => (interval * 105).div_ceil(100).max(sel * 2),
+    }
+}
+
+/// `xhci_calculate_intel_u2_timeout`.
+fn intel_u2_ns(latency: &Latency, traffic: Traffic) -> u64 {
+    10_000_000
+        .max(traffic.interval_ns().unwrap_or(0))
+        .max(u64::from(latency.exit_us) * 1000)
+}
+
+impl LpmHost {
+    /// The PCI controllers with `XHCI_LPM_SUPPORT`.
+    pub(super) fn of(vendor: u16, device: u16) -> Option<Self> {
+        match (vendor, device) {
+            (INTEL_VENDOR, _) => Some(Self::Intel),
+            (ZHAOXIN_VENDOR, _) => Some(Self::Zhaoxin),
+            (VIA_VENDOR, VIA_VL805) => Some(Self::Plain),
+            _ => None,
+        }
+    }
+
+    /// `xhci_check_tier_policy`. The root hub is tier 1.
+    pub(crate) fn allows_tier(self, tier: u32) -> bool {
+        match self {
+            Self::Intel => tier <= 3,
+            Self::Zhaoxin => tier <= 2,
+            Self::Plain => true,
+        }
+    }
+
+    /// `xhci_call_host_update_timeout_for_endpoint`: the timeout that one
+    /// endpoint wants, as a port takes it.
+    pub(crate) fn endpoint_timeout(
+        self,
+        state: LowState,
+        latency: &Latency,
+        traffic: Traffic,
+    ) -> u8 {
+        let too_often = |interval| interval <= u64::from(latency.mel);
+        if traffic.interval_ns().is_some_and(too_often) {
+            return DISABLED;
+        }
+        let sel = u64::from(latency.sel);
+        let (timeout, max) = match (state, self) {
+            (LowState::U1, Self::Plain) => (sel.div_ceil(1000).max(1), U1_MAX_TIMEOUT),
+            (LowState::U1, _) => (
+                intel_u1_ns(sel, traffic).div_ceil(1000).max(1),
+                U1_MAX_TIMEOUT,
+            ),
+            (LowState::U2, Self::Plain) => (sel.div_ceil(U2_STEP_NS), U2_MAX_TIMEOUT),
+            (LowState::U2, _) => (
+                intel_u2_ns(latency, traffic).div_ceil(U2_STEP_NS),
+                U2_MAX_TIMEOUT,
+            ),
+        };
+        if timeout <= max {
+            timeout as u8
+        } else {
+            device_initiated(state, latency)
+        }
+    }
+}
+
+/// PORTPMSC with another timeout for `state`.
+fn with_timeout(portpmsc: u32, state: LowState, timeout: u8) -> u32 {
+    let shift = match state {
+        LowState::U1 => 0,
+        LowState::U2 => 8,
+    };
+    portpmsc & !(0xff << shift) | u32::from(timeout) << shift
+}
+
+/// Whether function 0 of a `_DSM`, which answered `mask`, names `function`
+/// (`acpi_check_dsm`).
+fn dsm_has(mask: &Value, function: u32) -> bool {
+    let wanted = 1 | 1 << function;
+    mask.as_integer() & wanted == wanted
+}
+
+/// `usb_acpi_get_companion_for_port` for root port `port` of the controller
+/// `companion`: the root hub is the child 0 of the controller, and has the
+/// ports as children.
+fn root_port_object(devices: &[AcpiDevice], companion: &str, port: u8) -> Option<String> {
+    let controller = acpi_scan::find(devices, companion)?;
+    let hub = acpi_scan::find_child_device(devices, controller, 0, false)?;
+    let is_port =
+        |device: &&AcpiDevice| device.parent == Some(hub) && device.adr == Some(u64::from(port));
+    devices.iter().find(is_port)?.handle.clone()
+}
+
+/// `usb_acpi_port_lpm_incapable` for the port `path`.
+fn firmware_bars(path: &str) -> bool {
+    let call = |function: u32| {
+        let none = Value::Package(narf_aml::shared_vec());
+        narf_aml::eval::evaluate_dsm(path, PORT_DSM_GUID, 0, u64::from(function), none).ok()
+    };
+    call(0).is_some_and(|mask| dsm_has(&mask, DSM_DISABLE_U1_U2))
+        && matches!(call(DSM_DISABLE_U1_U2), Some(Value::Integer(1)))
+}
+
+impl Xhci {
+    /// How this controller picks the timeouts, or `None` if no link of it goes
+    /// into U1 or U2.
+    pub(crate) fn lpm_host(&self) -> Option<LpmHost> {
+        self.quirks.usb3_lpm
+    }
+
+    /// `lpm_incapable`: the firmware says that U1 and U2 do not work on root
+    /// port `port`, because of the retimer there.
+    pub(crate) fn root_port_bars_lpm(&self, port: u8) -> bool {
+        let Some(companion) = self.function.acpi_companion() else {
+            return false;
+        };
+        let devices = acpi_scan::scanned();
+        devices
+            .and_then(|devices| root_port_object(&devices, &companion, port))
+            .is_some_and(|path| firmware_bars(&path))
+    }
+
+    /// Set the timeout of a USB 3 root port. False for any other port.
+    pub(crate) fn set_root_port_timeout(&self, port: u8, state: LowState, timeout: u8) -> bool {
+        let offset = self.port_reg(port, PORTPMSC);
+        let Some(offset) = offset.filter(|_| self.port_protocol(port) == 3) else {
+            return false;
+        };
+        // SAFETY: mapped MMIO; `port_reg` checked the port.
+        let before = unsafe { self.mmio.read32(offset) };
+        self.write_port_reg(offset, with_timeout(before, state, timeout));
+        true
+    }
+}
+
+#[cfg(feature = "kernel-test")]
+#[path = "lpm_tests.rs"]
+mod tests;

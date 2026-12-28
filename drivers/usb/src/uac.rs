@@ -2702,15 +2702,7 @@ pub(crate) async fn reset_resume(
 ) -> Result<(), UacError> {
     let (_, _, plan) = plan_for(ids, cfg)?;
     execute_bind_plan(xhci_dev, slot_id, &reset_steps(plan)).await?;
-    let controller = xhci_dev.id();
-    let cards: Vec<_> = {
-        let devices = UAC_DEVICES.lock();
-        let here = devices
-            .iter()
-            .filter(|d| (d.controller, d.slot_id) == (controller, slot_id));
-        here.filter_map(|d| d.card.clone()).collect()
-    };
-    for card in cards {
+    for card in cards_of(xhci_dev.id(), slot_id) {
         card.was_reset();
     }
     Ok(())
@@ -2754,6 +2746,37 @@ pub fn is_bound(controller: u8, slot_id: u8) -> bool {
         .lock()
         .iter()
         .any(|d| d.controller == controller && d.slot_id == slot_id)
+}
+
+/// The cards of the device in `slot_id`.
+fn cards_of(controller: u8, slot_id: u8) -> Vec<alloc::sync::Arc<crate::uac_card::UacCardState>> {
+    let devices = UAC_DEVICES.lock();
+    let here = devices
+        .iter()
+        .filter(|d| (d.controller, d.slot_id) == (controller, slot_id));
+    here.filter_map(|d| d.card.clone()).collect()
+}
+
+/// Whether somebody uses the device in `slot_id`, so that it must stay awake
+/// (`chip->active`).
+pub(crate) fn is_used(controller: u8, slot_id: u8) -> bool {
+    cards_of(controller, slot_id)
+        .iter()
+        .any(|card| card.is_used())
+}
+
+/// `usb_audio_suspend` in an autosuspend. No stream is open then.
+pub(crate) fn autosuspended(controller: u8, slot_id: u8) {
+    for card in cards_of(controller, slot_id) {
+        card.need_setup();
+    }
+}
+
+/// `usb_audio_resume` after an autosuspend.
+pub(crate) async fn autoresumed(controller: u8, slot_id: u8) {
+    for card in cards_of(controller, slot_id) {
+        card.resume().await;
+    }
 }
 
 /// Class-registry unbind hook for "snd-usb-audio": adapts infallible

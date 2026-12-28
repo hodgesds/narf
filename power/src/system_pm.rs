@@ -39,12 +39,12 @@ pub enum SystemSleepState {
     S3,
     /// Hibernation. Preparation is Linux's `freeze`: the device is quiesced
     /// and whatever must outlive power loss is moved into system memory,
-    /// which the image captures. Nothing runs between the snapshot and power
-    /// off, so the device stays frozen while the image is written (Linux's
-    /// `thaw` and `poweroff` for a normal hibernation). The paired resume is
-    /// `restore` in the resumed image, or `thaw` after a failed snapshot or
-    /// image write: either way the device may have lost power and must be
-    /// rebuilt from what preparation saved. No coordinator enters S4 yet.
+    /// which the image captures. [`crate::hibernate`] prepares for it, and the
+    /// hooks stay prepared until it ends: while the image is written and the
+    /// machine powers off, only the synchronous callbacks run. The paired
+    /// resume is `restore` in the resumed image, or `thaw` after a failed
+    /// snapshot or image write: either way the device may have lost power and
+    /// must be rebuilt from what preparation saved.
     S4,
     /// Soft power-off (`ACPI_STATE_S5`): the target of a wake route that
     /// stays armed through [`crate::system::power_off`]

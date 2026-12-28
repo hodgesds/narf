@@ -232,7 +232,7 @@ fn port(state: PortLinkState, bits: u32) -> u32 {
     op::PORTSC_PP | (state as u32) << op::PORTSC_PLS_SHIFT | bits
 }
 
-/// Only an enabled port in U0 goes to U3, no write disables a port, and no
+/// Only an enabled port in U0, U1 or U2 goes to U3, no write disables a port, and no
 /// port stays armed for connect or disconnect.
 fn smoke_xhci_ports_go_to_u3() -> TestResult {
     let on = op::PORTSC_CCS | op::PORTSC_PED;
@@ -248,6 +248,11 @@ fn smoke_xhci_ports_go_to_u3() -> TestResult {
         })
     {
         return TestResult::Fail("an enabled port was not sent to U3 cleanly");
+    }
+    for resting in [PortLinkState::U1, PortLinkState::U2] {
+        if port_suspend_step(port(resting, on), false).write != Some(asleep) {
+            return TestResult::Fail("a port in U1 or U2 was not sent to U3");
+        }
     }
     let untouched = PortStep {
         write: None,
@@ -451,6 +456,15 @@ fn smoke_xhci_sleep_keeps_queued_transfers() -> TestResult {
     if sleep.take_stopped(&event(STOPPED, 0x40)) {
         return TestResult::Fail("a Stopped event outside a suspend was taken");
     }
+    // One endpoint stops for a device that suspends alone.
+    for (endpoint, taken) in [((2, 3), true), ((2, 5), false), ((4, 3), false)] {
+        *sleep.pausing.lock() = Some(endpoint);
+        if sleep.take_stopped(&event(STOPPED, 0x40)) != taken {
+            return TestResult::Fail("the wrong endpoint's Stopped event was taken");
+        }
+    }
+    *sleep.pausing.lock() = None;
+    *sleep.interrupted.lock() = None;
     sleep.stopping.store(true, Ordering::SeqCst);
     if !sleep.take_stopped(&event(STOPPED, 0x40))
         || !sleep.take_stopped(&event(STOPPED, 0x50))
