@@ -40,8 +40,8 @@ use crate::usb_quirks::flags;
 use crate::usbdev::{self, Link, Owner, UsbDev};
 use crate::xhci::{PortSpeed, Route, Topology, Xhci, MAX_CONTROLLERS};
 use crate::{
-    cdc_acm, class_registry, control, hid, module_datapath, msc, serial, usb_authorization,
-    usb_port, usb_power, usbfs,
+    cdc_acm, class_registry, control, hid, module_datapath, msc, serial, uac, usb_authorization,
+    usb_port, usb_power, usbfs, uvc,
 };
 
 /// `wait_for_connected`: how long a device may take to show up on its port.
@@ -199,6 +199,26 @@ static DRIVERS: &[Driver] = &[
                 serial::port::reset_resume(xhci, dev.slot, config)
                     .await
                     .is_ok()
+            })
+        },
+    },
+    Driver {
+        name: "uvcvideo",
+        drives: uvc::is_bound,
+        resume: |xhci, dev, _| {
+            Box::pin(async move {
+                uvc::reset_resume_with(xhci, dev.slot).await;
+                true
+            })
+        },
+    },
+    Driver {
+        name: "snd-usb-audio",
+        drives: uac::is_bound,
+        resume: |xhci, dev, config| {
+            Box::pin(async move {
+                let ids = (dev.vendor(), dev.product_id());
+                uac::reset_resume(xhci, dev.slot, ids, config).await.is_ok()
             })
         },
     },

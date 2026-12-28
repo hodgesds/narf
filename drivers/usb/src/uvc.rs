@@ -695,6 +695,9 @@ pub struct UvcControl {
     pub id: narf_drivers_video::uvc::ControlId,
     /// Payload length in bytes (1, 2, or 4) from GET_LEN.
     pub len: u8,
+    /// The value that somebody set, which the camera forgets over a reset
+    /// (`uvc_control::modified`).
+    pub modified: Option<i32>,
 }
 
 /// One bound UVC device — control interface plus its streaming alternates.
@@ -1274,7 +1277,74 @@ pub async fn control_set_with<T: UvcTransport>(
         slot_id,
         vc_iface,
     };
-    crate::uvc_ctrl::set_value(&pipe, control_id, len, pu_unit_id, ct_unit_id, value).await
+    let set =
+        crate::uvc_ctrl::set_value(&pipe, control_id, len, pu_unit_id, ct_unit_id, value).await?;
+    if let Some(idx) = uvc_index_for_video_node(node) {
+        let mut devices = UVC_DEVICES.lock();
+        let controls = devices.get_mut(idx).map(|device| &mut device.controls);
+        for control in controls.into_iter().flatten() {
+            if control.id == control_id {
+                control.modified = Some(value);
+            }
+        }
+    }
+    Ok(set)
+}
+
+/// `uvc_resume` with `reset`, for a camera that forgot its settings: every
+/// VideoStreaming interface gets SET_INTERFACE(0), since "some devices crash or
+/// otherwise misbehave if they don't receive a SET_INTERFACE request before any
+/// other video control request", and the controls that somebody changed get
+/// their values back (`uvc_ctrl_restore_values`). A stream starts again in
+/// [`resume_replay_with`].
+pub(crate) async fn reset_resume_with<T: UvcTransport>(transport: &T, slot_id: u8) {
+    let cameras: Vec<UvcDevice> = {
+        let here = (transport.controller_id(), slot_id);
+        let devices = UVC_DEVICES.lock();
+        let bound = devices.iter().filter(|d| !d.detached);
+        bound
+            .filter(|d| (d.controller, d.slot_id) == here)
+            .cloned()
+            .collect()
+    };
+    for camera in cameras {
+        let _ = select_no_bandwidth(transport, slot_id, camera.vs_iface).await;
+        let pipe = VcPipe {
+            transport,
+            slot_id,
+            vc_iface: camera.vc_iface,
+        };
+        let (pu, ct) = (camera.pu_unit_id, camera.ct_unit_id);
+        for control in camera.controls {
+            let Some(value) = control.modified else {
+                continue;
+            };
+            // One that the camera refuses now does not cost it the others.
+            let _ = crate::uvc_ctrl::set_value(&pipe, control.id, control.len, pu, ct, value).await;
+        }
+    }
+}
+
+/// SET_INTERFACE to the zero-bandwidth alternate setting 0.
+async fn select_no_bandwidth<T: UvcTransport>(
+    transport: &T,
+    slot_id: u8,
+    iface: u8,
+) -> Result<(), UvcError> {
+    transport
+        .control_out(
+            slot_id,
+            crate::control::RT_DIR_OUT
+                | crate::control::RT_TYPE_STANDARD
+                | crate::control::RT_RECIP_INTERFACE,
+            crate::control::REQ_SET_INTERFACE,
+            0,
+            u16::from(iface),
+            &[],
+        )
+        .await
+        .map(|_| ())
+        .map_err(|_| UvcError::SetInterfaceFailed)
 }
 
 /// Transport-generic core of [`try_bind_video_already_addressed`]:
@@ -1372,6 +1442,7 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
             .map(|b| UvcControl {
                 id: b.id,
                 len: b.len,
+                modified: None,
             })
             .collect(),
         hub_port,
@@ -1720,19 +1791,7 @@ pub async fn deactivate_video_stream_with<T: UvcTransport>(
         (device.slot_id, device.active_stream.take())
     };
     if let Some(endpoint) = active {
-        transport
-            .control_out(
-                slot_id,
-                crate::control::RT_DIR_OUT
-                    | crate::control::RT_TYPE_STANDARD
-                    | crate::control::RT_RECIP_INTERFACE,
-                crate::control::REQ_SET_INTERFACE,
-                0,
-                u16::from(endpoint.interface_number),
-                &[],
-            )
-            .await
-            .map_err(|_| UvcError::SetInterfaceFailed)?;
+        select_no_bandwidth(transport, slot_id, endpoint.interface_number).await?;
     }
     Ok(())
 }
@@ -1897,18 +1956,7 @@ pub async fn negotiate_and_activate_video_stream_with<T: UvcTransport>(
         Err(e) => {
             // Unwind the commit: best-effort SET_INTERFACE to the
             // zero-bandwidth alternate before reporting the failure.
-            let _ = transport
-                .control_out(
-                    slot_id,
-                    crate::control::RT_DIR_OUT
-                        | crate::control::RT_TYPE_STANDARD
-                        | crate::control::RT_RECIP_INTERFACE,
-                    crate::control::REQ_SET_INTERFACE,
-                    0,
-                    u16::from(vs_iface),
-                    &[],
-                )
-                .await;
+            let _ = select_no_bandwidth(transport, slot_id, vs_iface).await;
             return Err(e);
         }
     };
@@ -2428,9 +2476,20 @@ pub fn detach_uvc(controller: u8, slot_id: u8) {
     detach_matching_uvc(|device| device.controller == controller && device.slot_id == slot_id);
 }
 
-/// Retire every camera belonging to a recovering controller.
-pub fn detach_all_uvc(controller: u8) {
-    detach_matching_uvc(|device| device.controller == controller);
+/// Retire every camera belonging to a recovering controller, but those in the
+/// slots `keep`.
+pub fn detach_all_uvc(controller: u8, keep: &[u8]) {
+    detach_matching_uvc(|device| {
+        device.controller == controller && !keep.contains(&device.slot_id)
+    });
+}
+
+/// Whether a camera is bound to `slot_id`.
+pub(crate) fn is_bound(controller: u8, slot_id: u8) -> bool {
+    let devices = UVC_DEVICES.lock();
+    devices
+        .iter()
+        .any(|d| !d.detached && (d.controller, d.slot_id) == (controller, slot_id))
 }
 
 fn detach_matching_uvc(matches: impl Fn(&UvcDevice) -> bool) {

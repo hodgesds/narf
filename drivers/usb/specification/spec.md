@@ -440,8 +440,11 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     medium before. It sends the flush without asking for the mode pages, since
     it cannot clear a stall that the question may cause. If the medium was
     changed, the driver is bound anew (`module_usb::rebind`).
-  - LINUX-GAP: the drivers of cameras, sound and network devices have no
-    `reset_resume` yet. A controller other than xHCI has no USB persist, and every
+  - Cameras and sound cards: a camera gets SET_INTERFACE(0) and the controls
+    that somebody changed, and its stream starts again as after any sleep
+    (`uvc::reset_resume_with`). A sound card gets its clock selector back. The
+    rate and the mixer follow as after any sleep (`uac::reset_resume`).
+  - LINUX-GAP: the drivers of network devices have no `reset_resume` yet. A controller other than xHCI has no USB persist, and every
     device behind it is enumerated again. Of a module's driver only the single transfers and the requests to its disks count as
     work, unless its PM callback waits for more. The Wake-on-LAN setting of a
     USB NIC does not change its `power/wakeup`.

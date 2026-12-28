@@ -202,6 +202,7 @@ fn insert_tree() {
     usbdev::__insert_dev_for_test(device(DISK, Some(HUB), 1, 8));
     msc::__insert_msc_on_for_test(CONTROLLER, DISK, 512);
     let camera = usbdev::__insert_dev_for_test(device(CAMERA, Some(HUB), 2, 14));
+    // A driver that no camera is bound to.
     let _ = camera.claim(0, Owner::Driver("uvcvideo"));
 }
 

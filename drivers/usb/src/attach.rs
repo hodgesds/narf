@@ -1202,7 +1202,7 @@ pub(crate) fn detach_bindings_except(controller: u8, keep: &[u8]) {
     crate::rndis::detach_all_rndis(controller);
     crate::ax88179::detach_all_ax(controller);
     crate::asix::detach_all(controller);
-    crate::uvc::detach_all_uvc(controller);
+    crate::uvc::detach_all_uvc(controller, keep);
     HUBS.of(controller)
         .lock()
         .retain(|h| keep.contains(&h.hub.slot_id));

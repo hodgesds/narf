@@ -315,6 +315,18 @@ impl UacCardState {
             // a system sleep.
             let _ = sound::suspend_hardware_card(card).await;
         }
+        self.need_setup();
+    }
+
+    /// The device was reset: every interface is at setting 0.
+    pub(crate) fn was_reset(&self) {
+        for dir in [&self.playback, &self.capture].into_iter().flatten() {
+            dir.active_alt.store(0, Ordering::SeqCst);
+        }
+        self.need_setup();
+    }
+
+    fn need_setup(&self) {
         for dir in [&self.playback, &self.capture].into_iter().flatten() {
             dir.need_setup.store(true, Ordering::SeqCst);
         }
