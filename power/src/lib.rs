@@ -56,6 +56,7 @@ pub mod freezer;
 #[cfg(target_arch = "x86_64")]
 pub mod freq_invariance;
 pub mod hibernate;
+pub mod iosf_mbi;
 pub mod laptop_state;
 pub mod lps0;
 pub mod mem_sleep;

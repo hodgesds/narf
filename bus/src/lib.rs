@@ -76,6 +76,7 @@ pub mod dt_match;
 pub mod ecam;
 pub mod hotplug;
 pub mod iommu_group;
+pub mod iosf_mbi;
 pub mod mlx4_reset;
 pub mod module_dt;
 pub mod module_sdio;

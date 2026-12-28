@@ -593,9 +593,11 @@ fn port_msix(
         if let Some(vector) = vector {
             vectors.push((number, vector));
         }
-        // SAFETY: the probe owns the port, and nothing else uses its table.
-        let written = vector
-            .is_some_and(|v| unsafe { table.activate_vector(number.into(), v, None) }.is_ok());
+        let written = match vector {
+            // SAFETY: the probe owns the port, and nothing else uses its table.
+            Some(v) => unsafe { table.activate_vector(number.into(), v, None) }.is_ok(),
+            None => false,
+        };
         if !written {
             for (_, vector) in vectors {
                 free_message_vector(vector);

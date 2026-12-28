@@ -206,6 +206,7 @@ fn smoke_amdpsp_sleep_gives_the_bus_back() -> TestResult {
             power: Power::default(),
             smart_suspend: true,
             direct_complete: false,
+            noirq: false,
         };
         rig.store(1)?;
         pm.suspend_late().map_err(|_| "the suspend failed")?;

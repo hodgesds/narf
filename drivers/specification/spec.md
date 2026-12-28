@@ -554,8 +554,17 @@ registration, and the register cache across suspend.
   runtime-suspended controller stays as it is if `acpi_dev_needs_resume` allows
   that. It runs again in the early resume like the others. The controllers of Bay
   Trail and Cherry Trail (`80860F41`, `808622C1`) are resumed before the sleep, and
-  so is a PCI function with an ACPI companion. One that the power unit shares
-  (`_SEM`) is never stopped.
+  so is a PCI function with an ACPI companion. Those of Bay Trail and Cherry Trail
+  stop and run again in the noirq phases, as the firmware uses the bus until then
+  (`resume_from_noirq`).
+- Haswell, Broadwell, Bay Trail and Cherry Trail have the private registers of an
+  LPSS controller at 0x800, a clock of 100 or 133 MHz, and need 10 ms after D3
+  except on Cherry Trail (`drivers/acpi/x86/lpss.c`). Later ones have them at
+  0x200 (`drivers/mfd/intel-lpss.c`).
+- The P-Unit of a Bay Trail or Cherry Trail uses the bus to the power chip too
+  (`_SEM`, `i2c-designware-baytrail.c`). The driver gets the bus from it
+  (`narf_power::iosf_mbi`) for a transfer and whenever it programs the controller.
+  Such a controller is never stopped at run time.
 - The PSP uses the bus of an `AMDI0019` too (`amdpsp`,
   `i2c-designware-amdpsp.c`). A transfer gets it from the PSP and keeps it for
   100 ms. While the PSP uses it, the CPU asks again every 25 ms, for up to 10 s.

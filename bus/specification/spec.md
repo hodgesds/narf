@@ -1452,6 +1452,12 @@ pub fn pci_ready::wait_for_secondary_bus(&Cap<BusDeviceCap, Write>, bridge: &Bus
 pub fn pci_ready::answers(&BusDevice) -> bool;                   // the test of pci_dev_wait
 pub fn pci_ready::retrain_link_above(&Cap<BusDeviceCap, Write>, &BusDevice) -> bool;  // pcie_failed_link_retrain
 pub fn amd_smn::{read(PhysAddr, u32) -> Option<u32>, write(PhysAddr, u32, u32) -> bool};
+pub fn iosf_mbi::find() -> Option<Mailbox>;   // the units inside a Bay Trail or Cherry Trail
+impl iosf_mbi::Mailbox {                      // iosf_mbi_read, _write, _modify
+    pub fn read(&self, port: u8, op: u8, offset: u32) -> Option<u32>;
+    pub fn write(&self, port: u8, op: u8, offset: u32, value: u32) -> Option<()>;
+    pub fn modify(&self, port: u8, op: u8, offset: u32, value: u32, mask: u32) -> Option<()>;
+}
 ```
 
 `pci_fixup` holds the fixups of drivers/pci/quirks.c and arch/x86/pci/fixup.c

@@ -31,6 +31,10 @@ mod wakeup;
 #[path = "amd_smn_tests.rs"]
 mod amd_smn;
 
+#[cfg(feature = "kernel-test")]
+#[path = "iosf_mbi_tests.rs"]
+mod iosf_mbi;
+
 /// Restore the live bus registry after a smoke temporarily installs
 /// synthetic devices.  Kernel smokes share one process and therefore one
 /// registry; leaking a fake ECAM address makes later MMIO tests order-
