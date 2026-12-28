@@ -2220,6 +2220,8 @@ struct WakeState {
     phy_wakeup: bool,
     /// PHY identifier with its revision, 0 when it did not answer.
     phy_id: u32,
+    /// K1 stays off in this machine (`FLAG2_DISABLE_K1`).
+    k1_off: bool,
     /// Low power idle was on when the sleep began.
     eee: bool,
     /// The PCI function, or `None` for a register model.
@@ -4086,7 +4088,8 @@ impl E1000 {
             mmio: &self.mmio,
             flash: self.flash.as_ref(),
         };
-        sleep::Nic::new(bars, self.did, self.wake.lock().phy_id)
+        let wake = *self.wake.lock();
+        Some(sleep::Nic::new(bars, self.did, wake.phy_id)?.without_k1(wake.k1_off))
     }
 
     /// Whether the driver lets the link go to low power idle.
@@ -4096,17 +4099,24 @@ impl E1000 {
     }
 
     /// The Wake-on-LAN half of `e1000_probe`: the magic packet wakes when the
-    /// NVM says so.
+    /// NVM says so. And K1 as the machine needs it, which every later reset
+    /// asks for.
     fn init_wake(&self, function: crate::wake::WakeFunction) {
+        let mut system = [narf_firmware_smbios::SmbiosSystem::ZERO];
+        let k1_off = narf_firmware_smbios::copy_system(&mut system) > 0
+            && sleep::k1_stays_off(self.did, &system[0]);
+        self.wake.lock().k1_off = k1_off;
         let Some(nic) = self.sleep_nic() else {
             return;
         };
+        nic.init_k1();
         let (magic, phy_wakeup) = nic.wake_config();
         let wufc = if magic { sleep::WUFC_MAG } else { 0 };
         *self.wake.lock() = WakeState {
             wufc,
             phy_wakeup,
             phy_id: nic.read_phy_id(),
+            k1_off,
             eee: false,
             function: Some(function),
         };
@@ -4306,6 +4316,9 @@ impl E1000 {
         };
         if !cleared {
             return Err(E1000Error::Other("e1000 reset did not self-clear"));
+        }
+        if let Some(nic) = self.sleep_nic().filter(|_| slept.is_none()) {
+            nic.init_k1();
         }
         // Zero the TX ring: a descriptor the reset abandoned keeps
         // whatever DD state it had, and a later frame's DD bit on

@@ -2200,6 +2200,7 @@ dependencies = [
  "narf-drivers",
  "narf-drivers-net-core",
  "narf-filesystem",
+ "narf-firmware-smbios",
  "narf-interrupts",
  "narf-io",
  "narf-ipc",

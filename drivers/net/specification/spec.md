@@ -1020,7 +1020,10 @@ the driver asks the engine for it. Resume undoes the flow, brings the PHY back
 from ULP and from the SMBus, resets it together with the MAC, and loads its
 settings from the NVM where the hardware does not. A step that fails is left
 out: the function sleeps in any case, and the reset on resume builds the rest
-again. A watchdog recovery still resets the MAC alone.
+again. A watchdog recovery still resets the MAC alone. After every reset a
+Meteor Lake or later part gets its K1 settings
+(`e1000_reconfigure_k1_params`), and in the two machines of `disable_k1_list`
+K1 stays off.
 
 A loadable driver on the shared platform (`module_platform.rs`) answers
 `Nic::sleeps` and has `Nic::suspend` and `Nic::resume`. The platform registers

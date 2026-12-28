@@ -55,6 +55,7 @@ builtin = [
     "dep:narf-time",
     "dep:narf-power",
     "dep:narf-filesystem",
+    "dep:narf-firmware-smbios",
 ]
 # Module: NO kernel crates. The only undefined symbols in the `.ko` are the
 # C-ABI KSYMTAB exports; `cargo narf build build-module`'s `nm -u` gate enforces that.
@@ -86,6 +87,7 @@ narf-acpi         = { path = "../../../acpi", optional = true }
 narf-aml          = { path = "../../../aml", optional = true }
 narf-time         = { path = "../../../time", optional = true }
 narf-filesystem   = { path = "../../../filesystem", optional = true }
+narf-firmware-smbios = { path = "../../../firmware/smbios", optional = true }
 
 [lints]
 workspace = true
