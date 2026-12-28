@@ -6,10 +6,9 @@
 //!
 //! The leaf modules the storage drivers and smokes share: SD/MMC protocol
 //! (`sd_proto`), eMMC (`emmc`), RPMB authenticated frames (`rpmb`), UFS
-//! (`ufs`, `ufshci_driver`), the request gate (`req_gate`), ATA IDENTIFY
-//! data (`ata_id`), ATA disks and ATAPI drives as SCSI devices (`satl`), and SCSI
-//! disks and CD-ROM drives over any host adapter (`scsi_cmd`, `scsi_disk`,
-//! `scsi_unit`). Per-driver crates depend on this; the `narf-drivers-storage`
+//! (`ufs`, `ufshci_driver`), ATA IDENTIFY data (`ata_id`), ATA disks and ATAPI
+//! drives as SCSI devices (`satl`), and SCSI disks and CD-ROM drives over any
+//! host adapter (`scsi_cmd`, `scsi_disk`, `scsi_unit`). Per-driver crates depend on this; the `narf-drivers-storage`
 //! facade re-exports it. Mirrors
 //! `narf-drivers-net-core`.
 #![no_std]
@@ -18,7 +17,6 @@
 extern crate alloc;
 pub mod ata_id;
 pub mod emmc;
-pub mod req_gate;
 pub mod rpmb;
 pub mod satl;
 pub mod scsi_cmd;

@@ -3047,6 +3047,7 @@ dependencies = [
  "narf-lib",
  "narf-memory",
  "narf-regulator",
+ "narf-scheduler",
  "narf-time",
 ]
 

@@ -17,9 +17,8 @@
 //! Sync↔async bridging follows the precedent set by
 //! `uac::playback_one_packet` in this crate: control transfers
 //! and the fixture-facing one-packet path use
-//! `narf_scheduler::block_on` from non-executor contexts, while
-//! the spawned pump task awaits the xHCI directly (never
-//! `block_on` from inside an executor poll).
+//! `narf_scheduler::block_on_any`, while the spawned pump task
+//! awaits the xHCI directly.
 
 extern crate alloc;
 
@@ -300,7 +299,7 @@ impl UacCardState {
         }
     }
 
-    // ── Control-transfer helpers (sync, block_on-bridged) ──────
+    // ── Control-transfer helpers (sync, bridged) ──────
 
     fn control_out(
         &self,
@@ -319,7 +318,7 @@ impl UacCardState {
         }
         let ctrl = self.xhci().ok_or(SoundError::NoSuchCard)?;
         let slot = self.slot_id;
-        narf_scheduler::block_on(async move {
+        narf_scheduler::block_on_any(async move {
             ctrl.control_out(slot, rt, req, value, index, data).await
         })
         .map_err(|_| SoundError::BadState)
@@ -340,9 +339,9 @@ impl UacCardState {
         }
         let ctrl = self.xhci().ok_or(SoundError::NoSuchCard)?;
         let slot = self.slot_id;
-        narf_scheduler::block_on(
-            async move { ctrl.control_in(slot, rt, req, value, index, out).await },
-        )
+        narf_scheduler::block_on_any(async move {
+            ctrl.control_in(slot, rt, req, value, index, out).await
+        })
         .map_err(|_| SoundError::BadState)
     }
 
@@ -660,7 +659,7 @@ pub trait ControlTransport: Send + Sync + core::fmt::Debug {
     ) -> Result<usize, SoundError>;
 }
 
-/// Production transport: bridges to the xHCI via `block_on`,
+/// Production transport: bridges to the xHCI via `block_on_any`,
 /// the `playback_one_packet` precedent. Used by the fixture /
 /// one-packet path; the spawned pump task awaits the controller
 /// directly instead (see `spawn_pump`).
@@ -676,13 +675,13 @@ impl IsoTransfer for XhciIso {
     fn isoch_out(&self, data: &[u8]) -> Result<usize, SoundError> {
         let ctrl = crate::xhci::controller_by_id(self.controller).ok_or(SoundError::NoSuchCard)?;
         let (slot, dci) = (self.slot_id, self.dci);
-        narf_scheduler::block_on(async move { ctrl.isoch_out(slot, dci, data).await })
+        narf_scheduler::block_on_any(async move { ctrl.isoch_out(slot, dci, data).await })
             .map_err(|_| SoundError::BadState)
     }
     fn isoch_in(&self, out: &mut [u8]) -> Result<usize, SoundError> {
         let ctrl = crate::xhci::controller_by_id(self.controller).ok_or(SoundError::NoSuchCard)?;
         let (slot, dci) = (self.slot_id, self.dci);
-        narf_scheduler::block_on(async move { ctrl.isoch_in(slot, dci, out).await })
+        narf_scheduler::block_on_any(async move { ctrl.isoch_in(slot, dci, out).await })
             .map_err(|_| SoundError::BadState)
     }
 }

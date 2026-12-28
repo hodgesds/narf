@@ -32,12 +32,13 @@ mod tests;
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_aml::Value;
 use narf_filesystem::sysfs::firmware_attributes::{self as class, Show, Store};
 use narf_filesystem::sysfs::Kobject;
 use narf_filesystem::FsError;
+use narf_lib::mutex::{Mutex, MutexGuard};
+use narf_scheduler::sleep_pumps::NestedBlock;
 
 /// A BIOS password, certificate signature or argument string carrying
 /// one: zeroed when dropped.
@@ -263,45 +264,27 @@ pub(crate) fn boot_param_bool(cmdline: &str, key: &str) -> bool {
 /// multi-call firmware conversation (opcode password, set, save) whole.
 ///
 /// The holder makes WMI calls, which evaluate AML that may wait on an
-/// interrupt, so it is an owner flag spun on without masking
-/// interrupts (the storage `ReqGate` shape), and the holder blocks
-/// nested executor steps for the hold (`sleep_pumps::block_nested`).
-#[derive(Debug, Default)]
-pub(crate) struct OpGate(AtomicBool);
+/// interrupt or give its CPU away. So it is a sleeping lock, and whoever waits
+/// for it gives way too: the holder may be a task of the same CPU. No task is
+/// polled on top of the holder ([`NestedBlock`]).
+#[derive(Debug)]
+pub(crate) struct OpGate(Mutex<()>);
 
 pub(crate) struct OpGuard<'a> {
-    gate: &'a AtomicBool,
-    _nested: narf_scheduler::sleep_pumps::NestedBlock,
+    _lock: MutexGuard<'a, ()>,
+    _nested: NestedBlock,
 }
 
 impl OpGate {
     pub(crate) const fn new() -> Self {
-        Self(AtomicBool::new(false))
+        Self(Mutex::new(()))
     }
 
     pub(crate) fn lock(&self) -> OpGuard<'_> {
-        let mut spins: u32 = 0;
-        while self
-            .0
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-            spins = spins.wrapping_add(1);
-            if spins & 0xFF == 0 {
-                narf_lib::sync::service_masked_spin();
-            }
-        }
         OpGuard {
-            gate: &self.0,
+            _lock: narf_scheduler::block_on_any(self.0.lock()),
             _nested: narf_scheduler::sleep_pumps::block_nested(),
         }
-    }
-}
-
-impl Drop for OpGuard<'_> {
-    fn drop(&mut self) {
-        self.gate.store(false, Ordering::Release);
     }
 }
 

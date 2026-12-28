@@ -102,6 +102,7 @@ pub mod cpu_lifecycle;
 pub mod cputime;
 #[cfg(feature = "kernel-test")]
 mod cputime_tests;
+pub mod device_lock;
 pub mod domain_scope;
 pub mod donation;
 pub mod eevdf;
@@ -14585,6 +14586,49 @@ fn sleeping_wait_exit(unmasked: bool) {
 /// runs the pumps, timers or another task.
 pub fn block_on_spin<F: Future>(fut: F) -> F::Output {
     block_on_inner(fut, /* allow_halt = */ false)
+}
+
+/// Drive a future to completion from synchronous code that may run anywhere: a
+/// system call, a poll of some task, the holder of a
+/// [`DeviceLock`](device_lock::DeviceLock) or of a spin lock.
+///
+/// A driver's synchronous callback (a transmit hook, a register accessor, a
+/// block read) does not choose who calls it. [`block_on`] panics inside a poll,
+/// since the executor cannot go on until it returns. This is [`block_on`] where
+/// that is allowed. Everywhere else it polls the future again and again, and in
+/// between gives way to the other tasks of the CPU
+/// ([`give_way`](device_lock::give_way)), or, where the caller keeps the CPU or
+/// has no stack to leave, runs the sleep pumps and timers as
+/// [`block_on_spin`] does.
+///
+/// The future must not depend on another task of this CPU, since there may be
+/// none that can run: it polls its device, or is completed by an interrupt or
+/// a timer, and it should give up by itself after a time.
+pub fn block_on_any<F: Future>(fut: F) -> F::Output {
+    if !in_poll() && narf_lib::context::may_sleep() {
+        return block_on(fut);
+    }
+    let mut fut = core::pin::pin!(fut);
+    // Polled again after each step, so nothing has to wake it.
+    let mut ctx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(value) = fut.as_mut().poll(&mut ctx) {
+            return value;
+        }
+        if !device_lock::give_way() {
+            bridge_pump();
+            narf_lib::sync::service_masked_spin();
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Whether the caller is inside a task's poll.
+fn in_poll() -> bool {
+    // A task that the timer moves during the lookup could find the CPU it left
+    // without a task, and take itself for none.
+    let _stay = preempt_disable();
+    current_task_slot().load(Ordering::Acquire) != TaskId::NONE.raw()
 }
 
 /// Whether a bridge may halt for an interrupt: not in a panic, which keeps

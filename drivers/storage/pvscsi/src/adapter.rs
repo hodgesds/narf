@@ -33,7 +33,6 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_block::scsi_device::{self, host_status, ResetScope, ScsiData, ScsiDevice};
-use narf_drivers_storage_core::req_gate::{give_way, KeepCpu, ReqGate};
 use narf_drivers_storage_core::scsi_cmd::{
     is_rw, test_unit_ready, HostStatus, Payload, ScsiCmd, ScsiResult, UnitChange, SENSE_BYTES,
 };
@@ -44,6 +43,7 @@ use narf_drivers_storage_core::scsi_unit;
 use narf_io::{DmaBuffer, DmaDevice, IoError};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::{give_way, DeviceGate, DeviceGuard};
 
 use crate::ring::{self, state, Completion, PAGE};
 
@@ -160,12 +160,6 @@ impl Hw {
     }
 }
 
-/// Exclusive use of the error recovery ([`Adapter::recovery`]).
-struct Recovery<'a> {
-    _gate: ReqGate<'a>,
-    _cpu: KeepCpu,
-}
-
 /// Why a command was not posted.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Refused {
@@ -202,7 +196,7 @@ pub struct Adapter {
     irq_mode: AtomicU8,
     req_threshold: AtomicBool,
     /// Serialises error recovery.
-    recovery: AtomicBool,
+    recovery: DeviceGate,
     recovery_step_ms: AtomicU64,
     drain_ms: AtomicU64,
     /// Targets whose parameters a unit attention reported changed.
@@ -327,7 +321,7 @@ impl Adapter {
             }),
             irq_mode: AtomicU8::new(IrqMode::Polled as u8),
             req_threshold: AtomicBool::new(false),
-            recovery: AtomicBool::new(false),
+            recovery: DeviceGate::new(()),
             recovery_step_ms: AtomicU64::new(RECOVERY_STEP_MS),
             drain_ms: AtomicU64::new(DRAIN_MS),
             stale: [const { AtomicU64::new(0) }; (MAX_TARGETS / 64) as usize],
@@ -751,23 +745,8 @@ impl Adapter {
     }
 
     /// The right to recover commands.
-    fn recovery(&self) -> Recovery<'_> {
-        loop {
-            let cpu = KeepCpu::new();
-            if let Some(gate) = ReqGate::try_acquire(&self.recovery) {
-                return Recovery {
-                    _gate: gate,
-                    _cpu: cpu,
-                };
-            }
-            drop(cpu);
-            if !give_way() {
-                let _ = narf_scheduler::responsive_spin_until(
-                    || !self.recovery.load(Ordering::Acquire),
-                    narf_time::Deadline::after_ms(1),
-                );
-            }
-        }
+    fn recovery(&self) -> DeviceGuard<'_, ()> {
+        self.recovery.lock()
     }
 
     /// End the command in `slot` if it is overdue, by the mildest means that

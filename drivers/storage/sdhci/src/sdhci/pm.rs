@@ -89,7 +89,6 @@ use super::{
     CLK_INTERNAL_STABLE, CLK_SD_EN, POWER_3V3, POWER_ON, PSTATE_CARD_INSERTED, REG_CLOCK_CONTROL,
     REG_POWER_CONTROL, REG_PRESENT_STATE, REG_SOFT_RESET, REG_TIMEOUT_CTRL, SRST_ALL,
 };
-use crate::req_gate::ReqGate;
 
 /// NARF idle-gating policy: gate the card clock + power after this
 /// long without block I/O. A NARF policy constant, not a Linux
@@ -321,7 +320,7 @@ fn suspend_all() -> Result<(), DeviceSuspendError> {
     if SYSTEM_SUSPENDED.swap(true, Ordering::AcqRel) {
         return Ok(());
     }
-    let _gate = ReqGate::acquire(&ctrl.req_gate);
+    let _gate = ctrl.req_gate.lock();
     // Already runtime-gated: clock + power are off, and no I/O can
     // be in flight — `with_controller` ungates under the gate first,
     // so anything past the gate check already finished. The
@@ -354,7 +353,7 @@ fn resume_all() -> Result<(), DeviceSuspendError> {
     // Publish/unpublish only after the gate drops (#3940): the
     // partition scan re-enters `with_controller` for its LBA 0 read.
     let action = {
-        let _gate = ReqGate::acquire(&ctrl.req_gate);
+        let _gate = ctrl.req_gate.lock();
         resume_locked(ctrl)?
     };
     apply_resume_action(action);
@@ -366,7 +365,7 @@ fn resume_all() -> Result<(), DeviceSuspendError> {
 /// past the timeout, quiesce it (clock + power off) and mark it
 /// runtime-gated. Skips when system-suspended, already gated, no
 /// controller installed, not yet idle, or I/O is in flight (the
-/// gate is taken with `try_acquire` — never spun on from the
+/// gate is taken with `try_lock` — never spun on from the
 /// monitor; a busy controller is retried on the next tick). An
 /// empty slot (no SD card and no eMMC known) is never gated: the
 /// card-detect poll does not ungate (#3940), so gating an empty
@@ -383,7 +382,7 @@ pub fn try_idle_gate_at(now_ns: u64) -> bool {
     let Some(ctrl) = probed_sdhci() else {
         return false;
     };
-    let Some(_gate) = ReqGate::try_acquire(&ctrl.req_gate) else {
+    let Some(_gate) = ctrl.req_gate.try_lock() else {
         return false;
     };
     // Checked under the gate, where card bindings change, so an
@@ -854,7 +853,7 @@ mod tests {
             let ctrl = probed_sdhci().ok_or("fixture controller not installed")?;
             // Hold the request gate (an I/O in flight): the monitor
             // must not spin on it — it skips this tick.
-            let _gate = ReqGate::acquire(&ctrl.req_gate);
+            let _gate = ctrl.req_gate.lock();
             __set_last_busy_for_test(0);
             if try_idle_gate_at(60_000_000_000) {
                 return Err("must not gate while the request gate is held");
