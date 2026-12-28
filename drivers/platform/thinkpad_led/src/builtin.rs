@@ -358,9 +358,9 @@ pub fn register() {
         if !driver::def_available(&BACKEND, def) {
             continue;
         }
-        narf_drivers_leds::register_led(narf_lib::sync::shared_arc(DriverLed::new(idx)));
+        let led = narf_drivers_leds::register_led(narf_lib::sync::shared_arc(DriverLed::new(idx)));
         if let Some(trigger) = def.default_trigger {
-            set_led_default_trigger(def.name, trigger);
+            set_led_default_trigger(led.name(), trigger);
         }
     }
 }

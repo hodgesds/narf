@@ -195,11 +195,16 @@ impl PumpRecovery {
 #[derive(Debug)]
 pub struct BoundNodes {
     ids: Vec<DeviceId>,
+    /// An Elan touchpad's mute LED, which goes with its node.
+    mute_led: Option<crate::hid_elan::MuteLed>,
 }
 
 impl BoundNodes {
     pub fn new() -> Self {
-        Self { ids: Vec::new() }
+        Self {
+            ids: Vec::new(),
+            mute_led: None,
+        }
     }
 
     /// Register a node and remember its id for later unregister.
@@ -215,6 +220,7 @@ impl BoundNodes {
     /// Unregister every node this device owns. Idempotent —
     /// `unregister_device` is a no-op for unknown ids.
     pub fn unregister_all(&mut self) {
+        self.mute_led = None;
         for id in self.ids.drain(..) {
             narf_input::evdev::ROUTER.unregister_device(id);
         }
@@ -1425,7 +1431,7 @@ async fn pump_task_inner(
                     // Publishes /sys/class/leds/elan:red:mute/;
                     // brightness writes land on the node's LED_MUTE
                     // bit, which the pump syncs to hardware below.
-                    crate::hid_elan::register_mute_led(node.clone());
+                    bound.mute_led = Some(crate::hid_elan::register_mute_led(node.clone()));
                     // LED-change wake (issue #2824, G42): the
                     // class device's brightness write must reach
                     // the device even when no Elan report follows.

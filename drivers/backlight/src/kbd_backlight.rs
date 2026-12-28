@@ -262,20 +262,27 @@ impl LedDevice for KbdBacklightDevice {
 
 // ── Global installed kbd backlight ────────────────────────────────
 
-static KBD_BL: IrqSafeSpinLock<Option<Arc<KbdBacklightDevice>>> = IrqSafeSpinLock::new(None);
+/// The device and its LED as the class has it, which names it.
+struct Installed {
+    dev: Arc<KbdBacklightDevice>,
+    led: Arc<dyn LedDevice>,
+}
+
+static KBD_BL: IrqSafeSpinLock<Option<Installed>> = IrqSafeSpinLock::new(None);
 
 /// Return the currently-installed keyboard backlight device, if any.
 pub fn kbd_backlight_device() -> Option<Arc<KbdBacklightDevice>> {
-    KBD_BL.lock().clone()
+    KBD_BL.lock().as_ref().map(|kbd| kbd.dev.clone())
 }
 
 /// Install a keyboard backlight LED device. Replaces any previous entry.
 pub fn install(dev: Arc<KbdBacklightDevice>) {
-    let prev = KBD_BL.lock().replace(dev.clone());
-    if let Some(p) = prev {
-        unregister_led(p.name());
+    let prev = KBD_BL.lock().take();
+    if let Some(prev) = prev {
+        unregister_led(prev.led.name());
     }
-    register_led(dev as Arc<dyn LedDevice>);
+    let led = register_led(dev.clone());
+    *KBD_BL.lock() = Some(Installed { dev, led });
 }
 
 // ── Dell WMI level encode helpers ─────────────────────────────────

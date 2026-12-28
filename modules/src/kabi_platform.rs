@@ -1078,12 +1078,13 @@ impl narf_drivers_leds::MulticolorLed for ModuleMcShim {
     }
 }
 
-/// One (owner → LED name) record, holding the class device so the
+/// One module LED, holding the class device so the
 /// exit path can drive the LED off through the gate while still
 /// Live. Single-color and multicolor LEDs share it.
 struct LedOwnerEntry {
     owner: u64,
-    name: narf_lib::tcb_arena::TcbString,
+    /// The name the module asked for. The class has another if that was taken.
+    asked: narf_lib::tcb_arena::TcbString,
     shim: Arc<dyn narf_drivers_leds::LedDevice>,
 }
 
@@ -1091,13 +1092,10 @@ static LED_OWNERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<LedOwnerEntry>> =
     IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register a module LED: build the shim, publish it with the LED
-/// class (same-name replacement follows the class rule), record
-/// ownership, and apply the default trigger when one was given.
-/// Another module's LED name is `-EBUSY` — a module may not steal
-/// another module's LED (the class's same-name replacement would
-/// otherwise let the backstop of the first module unregister the
-/// second module's LED). A same-owner re-registration replaces the
-/// shim. The caller validates name/max/callbacks first.
+/// class, record ownership, and apply the default trigger when one was
+/// given. As in Linux, an LED whose name is taken gets the next free one
+/// (`led_classdev_next_name`), whoever has the first. The caller validates
+/// name/max/callbacks first.
 //
 // Eight arguments is the flat KABI form of one registration — the
 // export passes every field separately so no `repr(C)` struct is
@@ -1125,42 +1123,31 @@ pub fn register_module_led(
         cookie,
         trigger: IrqSafeSpinLock::new(narf_drivers_leds::Trigger::None),
     });
-    if !record_led_owner(owner, name, shim.clone()) {
-        return -16; // -EBUSY: another module owns this LED name.
-    }
-    narf_drivers_leds::register_led(shim);
-    if let Some(trigger_name) = default_trigger {
-        narf_drivers_leds::set_led_default_trigger(name, trigger_name);
-    }
+    record_module_led(
+        owner,
+        name,
+        narf_drivers_leds::register_led(shim),
+        default_trigger,
+    );
     0
 }
 
-/// Record `owner` as the owner of LED `name`, with `shim` as its
-/// class device. `false` when another module owns that name. A
-/// same-owner record is replaced.
-fn record_led_owner(owner: u64, name: &str, shim: Arc<dyn narf_drivers_leds::LedDevice>) -> bool {
-    let mut g = LED_OWNERS.lock();
-    if g.iter().any(|e| e.name == name && e.owner != owner) {
-        return false;
+/// Record `owner` as the owner of the LED that the class has as `led` and the
+/// module as `asked`, and give it its default trigger.
+fn record_module_led(
+    owner: u64,
+    asked: &str,
+    led: Arc<dyn narf_drivers_leds::LedDevice>,
+    default_trigger: Option<&str>,
+) {
+    LED_OWNERS.lock().push(LedOwnerEntry {
+        owner,
+        asked: narf_lib::tcb_arena::TcbString::copy_from_str(asked),
+        shim: led.clone(),
+    });
+    if let Some(trigger_name) = default_trigger {
+        narf_drivers_leds::set_led_default_trigger(led.name(), trigger_name);
     }
-    if let Some(pos) = g.iter().position(|e| e.owner == owner && e.name == name) {
-        g[pos].shim = shim;
-    } else {
-        g.push(LedOwnerEntry {
-            owner,
-            name: narf_lib::tcb_arena::TcbString::copy_from_str(name),
-            shim,
-        });
-    }
-    true
-}
-
-/// True when a module other than `owner` owns LED `name`.
-fn led_owned_by_other(owner: u64, name: &str) -> bool {
-    LED_OWNERS
-        .lock()
-        .iter()
-        .any(|e| e.name == name && e.owner != owner)
 }
 
 /// Register a module multicolor LED (`led_classdev_multicolor`):
@@ -1168,9 +1155,8 @@ fn led_owned_by_other(owner: u64, name: &str) -> bool {
 /// (which adds `multi_index` / `multi_intensity`), record ownership
 /// so `narf_led_unregister` and the unload backstop remove it like
 /// any module LED, and apply the default trigger. `colors` are
-/// `LED_COLOR_ID_*` values. Returns `0`, `-EINVAL` for an unknown
-/// color, a `multicolor` / `rgb` channel, no channels or too many,
-/// or `-EBUSY` when another module owns the name.
+/// `LED_COLOR_ID_*` values. Returns `0`, or `-EINVAL` for an unknown
+/// color, a `multicolor` / `rgb` channel, no channels or too many.
 #[allow(clippy::too_many_arguments)]
 pub fn register_module_multicolor_led(
     owner: u64,
@@ -1192,9 +1178,6 @@ pub fn register_module_multicolor_led(
     if narf_drivers_leds::multicolor::validate_channels(&channels).is_err() || max_brightness == 0 {
         return -22;
     }
-    if led_owned_by_other(owner, name) {
-        return -16; // -EBUSY: another module owns this LED name.
-    }
     let hw = narf_lib::sync::shared_arc(ModuleMcShim {
         name: narf_lib::tcb_arena::TcbString::copy_from_str(name),
         channels,
@@ -1206,18 +1189,7 @@ pub fn register_module_multicolor_led(
     let Ok(dev) = narf_drivers_leds::register_multicolor_led(hw) else {
         return -22;
     };
-    if !record_led_owner(owner, name, dev.clone()) {
-        // Lost a race with another module's registration of the same
-        // name: take back what was just published, unless that
-        // module's LED has already replaced it.
-        if narf_drivers_leds::lookup_multicolor_led(name).is_some_and(|d| Arc::ptr_eq(&d, &dev)) {
-            narf_drivers_leds::unregister_led(name);
-        }
-        return -16;
-    }
-    if let Some(trigger_name) = default_trigger {
-        narf_drivers_leds::set_led_default_trigger(name, trigger_name);
-    }
+    record_module_led(owner, name, dev, default_trigger);
     0
 }
 
@@ -1227,10 +1199,19 @@ pub fn register_module_multicolor_led(
 /// gate admits the call; if the gate refuses, the unregister
 /// proceeds anyway (the LED keeps its last brightness). Returns `0`,
 /// or `-ENODEV` when this module owns no LED of that name.
+///
+/// `name` is what the module registered. If it registered several LEDs under
+/// one name, the last of them goes, unless `name` is the one that the class
+/// gave to one of them.
 pub fn unregister_module_led(owner: u64, name: &str, drive_off: bool) -> i32 {
     let shim = {
         let mut g = LED_OWNERS.lock();
-        match g.iter().position(|e| e.owner == owner && e.name == name) {
+        let mine = |e: &LedOwnerEntry| e.owner == owner;
+        let position = g
+            .iter()
+            .position(|e| mine(e) && e.asked != name && e.shim.name() == name)
+            .or_else(|| g.iter().rposition(|e| mine(e) && e.asked == name));
+        match position {
             Some(pos) => g.remove(pos).shim,
             None => return -19, // -ENODEV
         }
@@ -1238,7 +1219,7 @@ pub fn unregister_module_led(owner: u64, name: &str, drive_off: bool) -> i32 {
     if drive_off {
         shim.set_brightness(0);
     }
-    narf_drivers_leds::unregister_led(name);
+    narf_drivers_leds::unregister_led(shim.name());
     0
 }
 
@@ -1253,7 +1234,7 @@ pub fn unregister_module_leds(owner: u64) {
         let mut names = Vec::new();
         g.retain(|e| {
             if e.owner == owner {
-                names.push(String::from(e.name.as_str()));
+                names.push(String::from(e.shim.name()));
                 false
             } else {
                 true
@@ -1783,17 +1764,30 @@ fn smoke_kabi_platform_led_register_rules() -> TestResult {
     if register_module_led(owner_a, "test::kabi-led", 1, set, get, 0, 3, None) != 0 {
         return TestResult::Fail("first LED registration must succeed");
     }
-    if register_module_led(owner_b, "test::kabi-led", 1, set, get, 0, 3, None) != -16 {
+    // Another module's LED of this name, and a second one of the same module,
+    // are LEDs of their own.
+    let class_has = |name| narf_drivers_leds::lookup_led_by_name(name).is_some();
+    if register_module_led(owner_b, "test::kabi-led", 1, set, get, 0, 3, None) != 0
+        || register_module_led(owner_a, "test::kabi-led", 1, set, get, 0, 4, None) != 0
+        || !class_has("test::kabi-led_1")
+        || !class_has("test::kabi-led_2")
+    {
         unregister_module_leds(owner_a);
         unregister_module_leds(owner_b);
         narf_drivers_leds::class::__reset_for_test();
-        return TestResult::Fail("another module's LED name must be -EBUSY");
+        return TestResult::Fail("an LED of a taken name must get the next free one");
     }
-    // Same-owner re-registration replaces the shim.
-    if register_module_led(owner_a, "test::kabi-led", 1, set, get, 0, 3, None) != 0 {
+    // Each module takes its own away by the name that it gave: the last first.
+    let by_name = unregister_module_led(owner_b, "test::kabi-led", false) == 0
+        && !class_has("test::kabi-led_1")
+        && unregister_module_led(owner_a, "test::kabi-led", false) == 0
+        && !class_has("test::kabi-led_2")
+        && class_has("test::kabi-led");
+    if !by_name {
         unregister_module_leds(owner_a);
+        unregister_module_leds(owner_b);
         narf_drivers_leds::class::__reset_for_test();
-        return TestResult::Fail("same-owner re-registration must succeed");
+        return TestResult::Fail("a module's unregister took another LED than its own");
     }
     // The shim's owner (a fake id) is not a Live module, so the gate
     // refuses and brightness reads back 0 — never a jump into the
@@ -1866,8 +1860,8 @@ fn smoke_kabi_platform_multicolor_register_rules() -> TestResult {
     {
         return fail("a valid multicolor registration must succeed");
     }
-    // A single-color LED of another module cannot take the name, and
-    // neither can another module's multicolor LED.
+    // Neither a single-color LED of another module nor its multicolor LED
+    // can take the name: they get the next ones.
     let get = test_led_get as usize;
     if register_module_led(
         owner_b,
@@ -1878,11 +1872,14 @@ fn smoke_kabi_platform_multicolor_register_rules() -> TestResult {
         0,
         3,
         None,
-    ) != -16
-        || register_module_multicolor_led(owner_b, "test::kabi-mc", &[1], 255, set, 1, None) != -16
+    ) != 0
+        || register_module_multicolor_led(owner_b, "test::kabi-mc", &[1], 255, set, 1, None) != 0
+        || narf_drivers_leds::lookup_led_by_name("test::kabi-mc_1").is_none()
+        || narf_drivers_leds::lookup_multicolor_led("test::kabi-mc_2").is_none()
     {
-        return fail("another module's multicolor LED name must be -EBUSY");
+        return fail("another module's LED of the name must get a name of its own");
     }
+    unregister_module_leds(owner_b);
     let Some(mc) = narf_drivers_leds::lookup_multicolor_led("test::kabi-mc") else {
         return fail("the module multicolor LED is not in the multicolor class");
     };

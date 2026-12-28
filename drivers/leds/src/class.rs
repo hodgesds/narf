@@ -77,55 +77,121 @@ static LEDS: SharedRegistryLock<Vec<Arc<dyn LedDevice>>> = SharedRegistryLock::n
 /// that must not contend with the LEDS lock.
 pub static REGISTERED_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// Register an LED device.
+/// An LED under another name than its driver asked for, because that one was
+/// taken.
+#[derive(Debug)]
+struct Renamed {
+    name: String,
+    dev: Arc<dyn LedDevice>,
+}
+
+impl LedDevice for Renamed {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn max_brightness(&self) -> u32 {
+        self.dev.max_brightness()
+    }
+    fn brightness(&self) -> u32 {
+        self.dev.brightness()
+    }
+    fn set_brightness(&self, level: u32) {
+        self.dev.set_brightness(level);
+    }
+    fn blink_set(&self, on_ms: u32, off_ms: u32) -> bool {
+        self.dev.blink_set(on_ms, off_ms)
+    }
+    fn current_trigger(&self) -> Trigger {
+        self.dev.current_trigger()
+    }
+    fn set_trigger(&self, trigger: Trigger) {
+        self.dev.set_trigger(trigger);
+    }
+}
+
+/// `led_classdev_next_name`: `None` if `asked` is free, else the first free one
+/// of `<asked>_1`, `<asked>_2` and so on.
+fn next_name(asked: &str) -> Option<String> {
+    let leds = led_devices();
+    let taken = |name: &str| leds.iter().any(|d| d.name() == name);
+    if !taken(asked) {
+        return None;
+    }
+    let mut i = 1u32;
+    loop {
+        let name = alloc::format!("{asked}_{i}");
+        if !taken(&name) {
+            return Some(name);
+        }
+        i += 1;
+    }
+}
+
+/// Register an LED device and return it as the class has it.
 ///
-/// If a device with the same `name()` already exists it is replaced,
-/// matching Linux's `led_classdev_register` idempotency convention
-/// (`drivers/leds/led-class.c:led_classdev_register`).
+/// Names are unique. If an LED of this name is there already, the new one gets
+/// the next free name of `<name>_1`, `<name>_2` and so on, and the first one
+/// stays as it is (`led_classdev_register_ext`, `led_classdev_next_name`,
+/// `drivers/leds/led-class.c`). So [`LedDevice::name`] of what this returns,
+/// and not of `dev`, is the name for [`unregister_led`] and
+/// [`crate::set_led_default_trigger`].
 ///
 /// Publication is dynamic (#956): the sysfs directory is
 /// reconciled after every registration, so a device registered
-/// from a probe — after all Stage::Device initcalls have run — is
-/// published immediately, and a same-name replacement rebuilds
-/// its directory against the new device object.
+/// from a probe, after all Stage::Device initcalls have run, is
+/// published immediately.
 ///
 /// sysfs, the trigger engine and other drivers call through it, each in its
 /// own domain: `dev` is shared memory (`narf_lib::sync::shared_arc`), its
 /// strings included.
-pub fn register_led(dev: Arc<dyn LedDevice>) {
+pub fn register_led(dev: Arc<dyn LedDevice>) -> Arc<dyn LedDevice> {
     narf_memory::debug_assert_shared(&*dev);
-    let _shared = SharedAllocScope::enter();
-    let name: String = String::from(dev.name());
-    let replaced = {
-        let mut g = LEDS.lock();
-        let replaced = if let Some(slot) = g.iter_mut().find(|d| d.name() == name.as_str()) {
-            *slot = dev;
-            true
-        } else {
-            g.push(dev);
-            false
+    let asked = narf_lib::sync::with_shared_alloc(|| String::from(dev.name()));
+    register_as(&asked, |renamed| {
+        let class: Arc<dyn LedDevice> = match renamed {
+            None => dev.clone(),
+            Some(name) => Arc::new(Renamed {
+                name,
+                dev: dev.clone(),
+            }),
         };
-        REGISTERED_COUNT.store(g.len() as u32, Ordering::Release);
-        replaced
+        (class.clone(), class)
+    })
+}
+
+/// Register the LED that `make` builds, which calls itself `asked` or, if that
+/// name is taken, what `make` is told. `make` runs again if another LED takes
+/// the name in the meantime. Returns what comes with the LED that is in.
+pub(crate) fn register_as<T>(
+    asked: &str,
+    mut make: impl FnMut(Option<String>) -> (Arc<dyn LedDevice>, T),
+) -> T {
+    let _shared = SharedAllocScope::enter();
+    let (dev, made) = loop {
+        let (dev, made) = make(next_name(asked));
+        let mut leds = LEDS.lock();
+        if !leds.iter().any(|d| d.name() == dev.name()) {
+            leds.push(dev.clone());
+            REGISTERED_COUNT.store(leds.len() as u32, Ordering::Release);
+            break (dev, made);
+        }
     };
-    // A single-color LED replacing a multicolor one of the same name
-    // takes its multicolor attributes away with it.
-    crate::multicolor::forget_unless_current(&name);
-    // Publication follows the registry dynamically (#956). The
-    // sysfs attribute closures capture the device `Arc`, so a
-    // same-name replacement must rebuild its directory rather than
-    // leave sysfs driving the superseded device object.
-    if replaced {
-        crate::sysfs_bridge::unpublish(&name);
+    if dev.name() != asked {
+        narf_console::klog!(
+            "leds: LED {} renamed to {} due to name collision",
+            asked,
+            dev.name()
+        );
     }
     crate::sysfs_bridge::sync_publication();
     // A default trigger recorded before this LED existed (or a
     // trigger that loaded after the default was recorded) applies
     // now that the LED is registered.
-    crate::triggers::apply_pending_default(&name);
+    crate::triggers::apply_pending_default(dev.name());
+    made
 }
 
-/// Unregister a device by name. No-op if not present.
+/// Unregister the device that the class has as `name`. No-op if not present.
 ///
 /// Publication follows the registry (#956): the sysfs directory
 /// is removed with the device.
@@ -136,6 +202,9 @@ pub fn unregister_led(name: &str) {
         REGISTERED_COUNT.store(g.len() as u32, Ordering::Release);
     }
     crate::multicolor::forget(name);
+    // By name, and first: if another LED has taken the name since, the
+    // directory that is there is still this one's.
+    crate::sysfs_bridge::unpublish(name);
     crate::sysfs_bridge::sync_publication();
 }
 

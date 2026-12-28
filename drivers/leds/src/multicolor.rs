@@ -153,6 +153,8 @@ pub trait MulticolorLed: Send + Sync + core::fmt::Debug {
 /// The LED-class face of a multicolor LED: brightness, trigger and the
 /// per-channel intensities, with the hardware behind it.
 pub struct McClassDev {
+    /// Its name in the class: `hw`'s, unless another LED had that.
+    name: String,
     hw: Arc<dyn MulticolorLed>,
     brightness: AtomicU32,
     intensity: IrqSafeSpinLock<Vec<u32>>,
@@ -162,7 +164,7 @@ pub struct McClassDev {
 impl core::fmt::Debug for McClassDev {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("McClassDev")
-            .field("name", &self.hw.name())
+            .field("name", &self.name)
             .field("channels", &self.hw.channels())
             .field("brightness", &self.brightness.load(Ordering::Relaxed))
             .finish_non_exhaustive()
@@ -200,7 +202,7 @@ pub fn parse_intensity(s: &str, channels: usize, max_brightness: u32) -> Option<
 }
 
 impl McClassDev {
-    fn new(hw: Arc<dyn MulticolorLed>) -> Self {
+    fn new(name: String, hw: Arc<dyn MulticolorLed>) -> Self {
         let n = hw.channels().len();
         // Linux leaves the intensities at what the driver set — zero
         // unless it chose a default. Start white-balanced at full so
@@ -208,6 +210,7 @@ impl McClassDev {
         // producing black.
         let max = hw.max_brightness();
         Self {
+            name,
             hw,
             brightness: AtomicU32::new(0),
             intensity: IrqSafeSpinLock::new(alloc::vec![max; n]),
@@ -282,7 +285,7 @@ impl McClassDev {
 
 impl LedDevice for McClassDev {
     fn name(&self) -> &str {
-        self.hw.name()
+        &self.name
     }
 
     fn max_brightness(&self) -> u32 {
@@ -339,22 +342,28 @@ pub fn validate_channels(channels: &[LedColor]) -> Result<(), McError> {
 /// Register a multicolor LED with the LED class
 /// (`devm_led_classdev_multicolor_register`). Publishes
 /// `/sys/class/leds/<name>/` with `multi_index` and `multi_intensity`
-/// beside the usual attributes. A same-name registration replaces the
-/// earlier device, as for single-color LEDs.
+/// beside the usual attributes. [`LedDevice::name`] of the device returned is
+/// its name in the class, which is another than `hw`'s if an LED had that
+/// already ([`crate::class::register_led`]).
 pub fn register_multicolor_led(hw: Arc<dyn MulticolorLed>) -> Result<Arc<McClassDev>, McError> {
     narf_memory::debug_assert_shared(&*hw);
     validate_channels(hw.channels())?;
     if hw.max_brightness() == 0 {
         return Err(McError::BadMaxBrightness);
     }
-    let dev = with_shared_alloc(|| Arc::new(McClassDev::new(hw)));
-    {
-        let mut g = MC_LEDS.lock();
-        g.retain(|d| d.name() != dev.name());
-        g.push(dev.clone());
-    }
-    crate::class::register_led(dev.clone() as Arc<dyn LedDevice>);
-    Ok(dev)
+    let asked = with_shared_alloc(|| String::from(hw.name()));
+    let mut listed: Option<Arc<McClassDev>> = None;
+    Ok(crate::class::register_as(&asked, |renamed| {
+        let name = renamed.unwrap_or_else(|| asked.clone());
+        let dev = Arc::new(McClassDev::new(name, hw.clone()));
+        // Before the class has it, for sysfs to see that it is multicolor.
+        let mut table = MC_LEDS.lock();
+        if let Some(before) = listed.replace(dev.clone()) {
+            table.retain(|d| !Arc::ptr_eq(d, &before));
+        }
+        table.push(dev.clone());
+        (dev.clone() as Arc<dyn LedDevice>, dev)
+    }))
 }
 
 /// The multicolor class device published as `name`, if that LED is
@@ -364,21 +373,11 @@ pub fn lookup_multicolor_led(name: &str) -> Option<Arc<McClassDev>> {
     MC_LEDS.lock().iter().find(|d| d.name() == name).cloned()
 }
 
-/// Drop `name` from the multicolor table. Called by
-/// [`crate::class::unregister_led`], so the table never outlives the
-/// class entry.
+/// Drop `name` from the multicolor and RGB tables. Called by
+/// [`crate::class::unregister_led`], so neither outlives the class entry.
 pub(crate) fn forget(name: &str) {
     MC_LEDS.lock().retain(|d| d.name() != name);
-}
-
-/// Drop the multicolor entry for `name` unless it is the device the
-/// LED class now holds under that name. Called by
-/// [`crate::class::register_led`] after every registration.
-pub(crate) fn forget_unless_current(name: &str) {
-    let current = crate::class::lookup_led_by_name(name);
-    MC_LEDS
-        .lock()
-        .retain(|d| d.name() != name || current.as_ref().is_some_and(|c| same_object(c, d)));
+    RGB_LEDS.lock().retain(|(_, class)| class.name() != name);
 }
 
 fn same_object(a: &Arc<dyn LedDevice>, b: &Arc<McClassDev>) -> bool {
@@ -411,7 +410,9 @@ pub trait RgbLed: Send + Sync {
     fn color(&self) -> (u8, u8, u8);
 }
 
-static RGB_LEDS: SharedRegistryLock<Vec<Arc<dyn RgbLed>>> = SharedRegistryLock::new(Vec::new());
+/// Each with the class device that shows it.
+static RGB_LEDS: SharedRegistryLock<Vec<(Arc<dyn RgbLed>, Arc<McClassDev>)>> =
+    SharedRegistryLock::new(Vec::new());
 
 const RGB_CHANNELS: [LedColor; 3] = [LedColor::Red, LedColor::Green, LedColor::Blue];
 
@@ -445,51 +446,39 @@ impl MulticolorLed for RgbAdapter {
     }
 }
 
-/// Register an RGB LED. Replaces any existing device with the same
-/// `name()`, and publishes it in the LED class as a `red green blue`
-/// multicolor LED.
+/// Register an RGB LED: publish it in the LED class as a `red green blue`
+/// multicolor LED, under a name that is free
+/// ([`crate::class::register_led`]).
 pub fn register_rgb_led(dev: Arc<dyn RgbLed>) {
     narf_memory::debug_assert_shared(&*dev);
-    {
-        let mut g = RGB_LEDS.lock();
-        if let Some(slot) = g.iter_mut().find(|d| d.name() == dev.name()) {
-            *slot = dev.clone();
-        } else {
-            g.push(dev.clone());
-        }
-    }
     let adapter = with_shared_alloc(|| {
         Arc::new(RgbAdapter {
             name: String::from(dev.name()),
-            inner: dev,
+            inner: dev.clone(),
         })
     });
     // Three single-color channels and max 255 always validate.
-    let _ = register_multicolor_led(adapter);
+    if let Ok(class) = register_multicolor_led(adapter) {
+        RGB_LEDS.lock().push((dev, class));
+    }
 }
 
 /// Set RGB LED `idx` (in [`rgb_led_devices`] order) to `(r, g, b)` —
-/// the BPF `ACTION_SET_COLOR` command. When the LED is published as a
-/// multicolor LED the color becomes its intensities at full
-/// brightness, so sysfs reads back what was set; otherwise the color
-/// goes straight to the device.
+/// the BPF `ACTION_SET_COLOR` command. The color becomes the intensities of
+/// its multicolor LED at full brightness, so sysfs reads back what was set.
 pub fn set_rgb_color(idx: usize, r: u8, g: u8, b: u8) -> bool {
-    let Some(dev) = rgb_led_devices().get(idx).cloned() else {
+    let Some(class) = RGB_LEDS.lock().get(idx).map(|(_, class)| class.clone()) else {
         return false;
     };
-    if let Some(mc) = lookup_multicolor_led(dev.name()) {
-        let _ = mc.set_intensity(&[u32::from(r), u32::from(g), u32::from(b)]);
-        mc.set_brightness(mc.max_brightness());
-    } else {
-        dev.set_color(r, g, b);
-    }
+    let _ = class.set_intensity(&[u32::from(r), u32::from(g), u32::from(b)]);
+    class.set_brightness(class.max_brightness());
     true
 }
 
 /// Snapshot the registered RGB LEDs. Allocates — callers must be able
 /// to sleep (the drain worker, not a BPF atomic kfunc).
 pub fn rgb_led_devices() -> Vec<Arc<dyn RgbLed>> {
-    RGB_LEDS.lock().clone()
+    RGB_LEDS.lock().iter().map(|(dev, _)| dev.clone()).collect()
 }
 
 /// Number of registered RGB LEDs.
@@ -497,9 +486,11 @@ pub fn rgb_led_count() -> usize {
     RGB_LEDS.lock().len()
 }
 
-/// Look an RGB LED up by name.
+/// Look an RGB LED up by its name in the class.
 pub fn lookup_rgb_led_by_name(name: &str) -> Option<Arc<dyn RgbLed>> {
-    RGB_LEDS.lock().iter().find(|d| d.name() == name).cloned()
+    let leds = RGB_LEDS.lock();
+    let (dev, _) = leds.iter().find(|(_, class)| class.name() == name)?;
+    Some(dev.clone())
 }
 
 #[doc(hidden)]

@@ -1899,6 +1899,7 @@ version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-bus",
+ "narf-console",
  "narf-drivers-gpio",
  "narf-filesystem",
  "narf-firmware-fdt",
