@@ -4,7 +4,7 @@
 // (C) 2004 Zou Nan hai <nanhai.zou@intel.com>.
 // Linux sources for portions of this file:
 // - drivers/cpufreq/cpufreq_stats.c (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/cpufreq/cpufreq_stats.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/cpufreq/cpufreq_stats.c
 // Linux kernel credits: see LICENSES.md.
 
 //! How long a policy ran at each of its frequencies, and how often it changed

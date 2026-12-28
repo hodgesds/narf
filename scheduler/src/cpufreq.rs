@@ -3,10 +3,10 @@
 // Copyright (C) 2016, Intel Corporation
 // Linux sources for portions of this file:
 // - kernel/sched/cpufreq.c (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/kernel/sched/cpufreq.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/kernel/sched/cpufreq.c
 //   Original author: Rafael J. Wysocki
 // - kernel/sched/cpufreq_schedutil.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/kernel/sched/cpufreq_schedutil.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/kernel/sched/cpufreq_schedutil.c
 //   Original author: Rafael J. Wysocki
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28. cpufreq_add_update_util_hook,

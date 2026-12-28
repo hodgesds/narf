@@ -467,12 +467,24 @@ driver there is no policy, no task and no hook, and `cpufreq/` stays empty.
   `stats/`, `boost`, and the tunables of the governor. Those are in
   `cpufreq/<governor>/` for all policies, or in the directory of each policy with
   `scmi` and on one machine with `cpufreq-dt` (`CPUFREQ_HAVE_GOVERNOR_PER_POLICY`).
-  `cpufreq/boost` allows the frequencies above the sustained one. The files of a
-  policy without an online CPU fail with EBUSY.
+  `cpufreq/boost` allows the frequencies above the sustained one, and leaves
+  `scaling_max_freq` as the user has set it. The files of a policy without an online
+  CPU fail with EBUSY.
+- *`cppc_cpufreq`.* The limits of the policy go to the minimum and maximum
+  performance registers with each change, and as `auto_select` has the CPU choose its
+  performance itself. `scaling_min_freq` starts with the lowest performance that is
+  efficient, not the lowest one. `perf_limited` shows whether something kept the CPU
+  slower than it was to be, and `3` written there clears it. The driver turns CPPC on
+  where a CPU has a register for that. A `_CPC` counts only if its registers can be
+  used as it describes them (`power/src/cppc_acpi/layout.rs`): each in whole accesses
+  at an aligned address, both limits or none, and none that is written where another
+  register of any CPU has its bits. An optional register that fails this counts as not
+  there. I/O ports are not used.
 - *Hotplug and sleep.* The governor stops while the CPUs of the policy change. When
   the last one goes the driver is told, and the policy keeps its governor and
   limits. Before the devices go to sleep all governors stop, and the frequency goes
-  to that of `opp-suspend`.
+  to that of `opp-suspend`. A governor that is chosen from then on starts as the
+  machine wakes up.
 - *Locks.* `CpuPolicy::state` is a sleeping mutex (`policy->rwsem`), and the driver
   is called under it. A governor that changes the frequency from the scheduler has
   a spinlock of its own that masks interrupts. The driver then writes one register

@@ -209,6 +209,13 @@ impl Worker {
         }
     }
 
+    /// [`Self::kick`] again if the last one found no place for the wake.
+    pub(crate) fn kick_again(&self) {
+        if self.pending.load(Ordering::Relaxed) {
+            self.kick();
+        }
+    }
+
     /// Whether there was work.
     pub(crate) fn take(&self) -> bool {
         self.pending.swap(false, Ordering::AcqRel)

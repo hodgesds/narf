@@ -3,9 +3,9 @@
 // Copyright (C) 2002 - 2003 Dominik Brodowski
 // Linux sources for portions of this file:
 // - drivers/cpufreq/freq_table.c (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/cpufreq/freq_table.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/cpufreq/freq_table.c
 // - include/linux/cpufreq.h (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/include/linux/cpufreq.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/include/linux/cpufreq.h
 //   Original authors: Russell King, Dominik Brodowski
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28. The table is always in ascending order.

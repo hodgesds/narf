@@ -33,6 +33,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_acpi::{PccGas, PccReg, PccSubspace};
@@ -43,6 +44,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 /// Bytes of the shared-memory signature the OpRegion skips
 /// (`PCC_SIGNATURE_SIZE`).
 pub const PCC_SIGNATURE_SIZE: usize = 4;
+/// The signature of subspace 0. The number of the subspace is in the lowest byte.
+const PCC_SIGNATURE: u32 = 0x5043_4300;
 /// Linux `PCC_CMD_WAIT_RETRIES_NUM`: the timeout is this many nominal
 /// latencies.
 const PCC_CMD_WAIT_RETRIES_NUM: u64 = 500;
@@ -275,6 +278,11 @@ impl PccChannel {
         let offset = usize::try_from(address).ok()?.checked_add(start)?;
         let end = offset.checked_add(len)?;
         (end as u64 <= self.sub.shmem_length).then_some(offset)
+    }
+
+    /// Whether the communication space holds `len` bytes at `address`.
+    pub fn has_space(&self, address: u64, len: usize) -> bool {
+        self.space_offset(address, len).is_some()
     }
 
     /// Read from the communication space. `None` outside of it.
@@ -550,6 +558,16 @@ pub fn channel(id: u8) -> Result<Arc<PccChannel>, PccError> {
     }
     let sub = narf_acpi::pcc_subspace(id).ok_or(PccError::NoChannel)?;
     let chan = Arc::new(PccChannel::new(sub, Box::new(MappedIo::map(&sub)?)));
+    // `pcc_mbox_validate_signature`: a wrong one is no reason not to use it.
+    let mut signature = [0; PCC_SIGNATURE_SIZE];
+    chan.io.read_shmem(0, &mut signature);
+    let (found, expected) = (u32::from_le_bytes(signature), PCC_SIGNATURE | u32::from(id));
+    if found != expected {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  PCC subspace {id} invalid signature {found:#x} expected {expected:#x}"
+        );
+    }
     let mut table = CHANNELS.lock();
     if let Some((_, c)) = table.iter().find(|(i, _)| *i == id) {
         return Ok(c.clone());

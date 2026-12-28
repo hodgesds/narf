@@ -54,10 +54,12 @@ pub(crate) fn number(value: u64) -> Option<CpcEntry> {
     Some(CpcEntry::Integer(value))
 }
 
+/// A `_CPC` of revision 3 with these registers. The others that every CPU has are 0.
 pub(crate) fn cpc(registers: &[(usize, Option<CpcEntry>)]) -> Cpc {
+    let needed = |at: usize| (at <= NOMINAL_FREQ && OPTIONAL & (1 << at) == 0).then_some(0);
     let mut cpc = Cpc {
         revision: 3,
-        regs: [None; CPC_REGS],
+        regs: core::array::from_fn(|at| needed(at).and_then(number)),
     };
     for &(at, entry) in registers {
         cpc.regs[at] = entry;
@@ -67,13 +69,14 @@ pub(crate) fn cpc(registers: &[(usize, Option<CpcEntry>)]) -> Cpc {
 
 /// The activity monitors of a CPU: its number and 1000 times as much, with bits on
 /// both sides that do not belong to the register.
-fn monitors(cpu: u32, reg: &CpcReg) -> Result<u64, CppcError> {
-    let count = match reg.address {
-        0 => u64::from(cpu),
-        1 => u64::from(cpu) * 1000,
-        _ => return Err(CppcError::Unsupported),
-    };
-    Ok((count << 4) | 0xf | (1 << 60))
+fn monitors(cpu: u32) -> Result<[u64; 2], CppcError> {
+    let counts = [u64::from(cpu), u64::from(cpu) * 1000];
+    Ok(counts.map(|count| (count << 4) | 0xf | (1 << 60)))
+}
+
+fn monitor(cpu: u32, address: u64) -> Result<u64, CppcError> {
+    let count = monitors(cpu)?.get(address as usize).copied();
+    count.ok_or(CppcError::Unsupported)
 }
 
 fn fixed(address: u64) -> Option<CpcEntry> {
@@ -84,6 +87,24 @@ fn fixed(address: u64) -> Option<CpcEntry> {
         access_width: 4,
         address,
     }))
+}
+
+/// A register in an I/O port.
+fn port() -> Option<CpcEntry> {
+    Some(CpcEntry::Register(CpcReg {
+        space_id: 1,
+        bit_width: 32,
+        bit_offset: 0,
+        access_width: 3,
+        address: 0x80,
+    }))
+}
+
+fn ask(cpu: &CpuCpc, desired: u64) -> Result<(), CppcError> {
+    cpu.set_controls(&Controls {
+        desired,
+        ..Controls::default()
+    })
 }
 
 /// `cpc_read` and `cpc_write` in memory and in fixed hardware.
@@ -101,13 +122,20 @@ fn smoke_cppc_registers_in_memory() -> TestResult {
         (AUTO_ACT_WINDOW, in_memory(16, 32, 32, 0)),
         (ENERGY_PERF, in_memory(24, 8, 8, 0)),
     ]);
-    let places = Places {
-        map: &|address, bytes| memory.map(address, bytes),
-        subspace: &|_| None,
-        fixed: Some(monitors),
+    let new = |cpc, fixed| {
+        let places = Places {
+            map: &|address, bytes| memory.map(address, bytes),
+            subspace: &|_| None,
+            fixed,
+            taken: &Taken::default(),
+        };
+        CpuCpc::new(7, cpc, Psd::default(), 0, &places)
     };
-    let new = |cpc, places| CpuCpc::new(7, cpc, Psd::default(), 0, places);
-    let Some(cpu) = new(registers, &places) else {
+    let counters = Some(Fixed {
+        read: monitor,
+        read_both: monitors,
+    });
+    let Some(cpu) = new(registers, counters) else {
         return TestResult::Fail("a good _CPC is refused");
     };
     memory.word(1).store(50, Ordering::Relaxed);
@@ -118,7 +146,7 @@ fn smoke_cppc_registers_in_memory() -> TestResult {
     memory
         .word(0)
         .store(0x1122_3344_5566_7788, Ordering::Relaxed);
-    if cpu.set_desired(0x1ab).is_err()
+    if ask(&cpu, 0x1ab).is_err()
         || memory.word(0).load(Ordering::Relaxed) != 0x1122_3344_5566_ab88
         || cpu.desired() != Ok(0xab)
     {
@@ -130,8 +158,7 @@ fn smoke_cppc_registers_in_memory() -> TestResult {
     let expected = Feedback {
         reference: 7000,
         delivered: 7,
-        // The nominal performance, and counters that never wrap.
-        reference_perf: 200,
+        // They never wrap.
         wraparound_time: u64::MAX,
     };
     if cpu.feedback() != Ok(expected) || cpu.feedback_is_in_pcc() {
@@ -140,6 +167,9 @@ fn smoke_cppc_registers_in_memory() -> TestResult {
     if cpu.set(DELIVERED_CTR, 1) != Err(CppcError::Unsupported)
         || cpu.autonomous() != Err(CppcError::Unsupported)
         || cpu.set_autonomous(true) != Err(CppcError::Unsupported)
+        || cpu.enable(true) != Err(CppcError::Unsupported)
+        || cpu.limited() != Err(CppcError::Unsupported)
+        || cpu.controls() != Ok(Controls::default())
     {
         return TestResult::Fail("a register that is not there or read-only is written");
     }
@@ -168,29 +198,109 @@ fn smoke_cppc_registers_in_memory() -> TestResult {
         return TestResult::Fail("a value that is out of range is taken");
     }
 
-    // What the CPU cannot reach makes the whole `_CPC` useless.
-    let without_monitors = Places {
-        fixed: None,
-        ..places
+    // Since revision 4 nobody can read what a CPU is asked for. One that always chooses
+    // its performance itself can be told to, but not to stop.
+    let mut later = registers;
+    later.revision = 4;
+    later.regs[AUTO_SEL_ENABLE] = number(1);
+    let Some(later) = new(later, counters) else {
+        return TestResult::Fail("a _CPC of revision 4 is refused");
     };
+    if later.desired() != Err(CppcError::Unsupported)
+        || later.autonomous() != Ok(true)
+        || later.set_autonomous(true).is_err()
+        || later.set_autonomous(false) != Err(CppcError::Unsupported)
+    {
+        return TestResult::Fail("a _CPC of revision 4 is not used as in Linux");
+    }
+
+    // What the CPU needs and cannot reach makes the whole `_CPC` useless.
     let outside = cpc(&[(DESIRED_PERF, in_memory(4096, 32, 32, 0))]);
-    let port = CpcReg {
-        space_id: 1,
-        bit_width: 32,
-        bit_offset: 0,
-        access_width: 3,
-        address: 0x80,
-    };
-    let port = cpc(&[(DESIRED_PERF, Some(CpcEntry::Register(port)))]);
-    if new(registers, &without_monitors).is_some()
-        || new(outside, &places).is_some()
-        || new(port, &places).is_some()
+    let port = cpc(&[(DESIRED_PERF, port())]);
+    if new(registers, None).is_some()
+        || new(outside, counters).is_some()
+        || new(port, counters).is_some()
     {
         return TestResult::Fail("a register that cannot be reached is taken");
     }
     TestResult::Pass
 }
 kernel_test_in!("power/cppc_acpi", smoke_cppc_registers_in_memory);
+
+/// `cpc_resolve_unsupported`, `cpc_validate_required_controls`,
+/// `cpc_validate_bound_controls` and `cpc_validate_sysmem_pair`: which registers a CPU
+/// can do without, and which are in each other's way.
+fn smoke_cppc_registers_that_clash() -> TestResult {
+    /// What becomes of the `_CPC`s of some CPUs.
+    fn all<const N: usize>(cpcs: [&[(usize, Option<CpcEntry>)]; N]) -> [Option<CpuCpc>; N] {
+        let taken = Taken::default();
+        let places = Places {
+            map: &|address, _| Some(address),
+            subspace: &|_| None,
+            fixed: None,
+            taken: &taken,
+        };
+        let mut cpu = 0;
+        cpcs.map(|registers| {
+            cpu += 1;
+            CpuCpc::new(cpu, cpc(registers), Psd::default(), 0, &places)
+        })
+    }
+    let desired = (DESIRED_PERF, in_memory(0, 32, 32, 0));
+    let low_byte = (DESIRED_PERF, in_memory(0, 32, 8, 0));
+    let elsewhere = (DESIRED_PERF, in_memory(8, 32, 32, 0));
+    let next_byte = (ENERGY_PERF, in_memory(0, 32, 8, 8));
+    let limited = (PERF_LIMITED, in_memory(0, 32, 2, 0));
+    let min = (MIN_PERF, in_memory(16, 32, 32, 0));
+    let max = (MAX_PERF, in_memory(20, 32, 32, 0));
+    let crooked = in_memory(2, 32, 32, 0);
+
+    let good: [&[(usize, Option<CpcEntry>)]; 4] = [
+        &[desired, min, max],
+        // Two parts of a word, which one lock is for.
+        &[low_byte, next_byte],
+        // The next CPU has the same register.
+        &[elsewhere, (AUTO_ACT_WINDOW, crooked), (ENERGY_PERF, port())],
+        &[elsewhere, limited, next_byte],
+    ];
+    let bad: [&[(usize, Option<CpcEntry>)]; 7] = [
+        // Nothing to ask for a performance with, and one limit without the other.
+        &[],
+        &[(DESIRED_PERF, crooked)],
+        &[desired, min],
+        &[desired, (LOWEST_PERF, crooked)],
+        // A switch that is there has to work, though a CPU need not have it.
+        &[desired, (AUTO_SEL_ENABLE, crooked)],
+        // Two registers in one word, and one beside bits that the platform sets.
+        &[desired, next_byte],
+        &[(DESIRED_PERF, in_memory(0, 32, 8, 8)), limited],
+    ];
+    if good.iter().any(|&registers| all([registers])[0].is_none()) {
+        return TestResult::Fail("a _CPC that Linux takes is refused");
+    }
+    if bad.iter().any(|&registers| all([registers])[0].is_some()) {
+        return TestResult::Fail("a _CPC that Linux refuses is taken");
+    }
+    // An optional register that is out of reach, or in the way, counts as not there.
+    let without = |registers, at| {
+        let [cpu] = all([registers]);
+        cpu.is_some_and(|cpu| cpu.get(at) == Err(CppcError::Unsupported))
+    };
+    if !without(good[2], AUTO_ACT_WINDOW)
+        || !without(good[2], ENERGY_PERF)
+        || !without(good[3], ENERGY_PERF)
+    {
+        return TestResult::Fail("a register that is of no use is used");
+    }
+    // Several CPUs: one register for both, or two parts of a word with a lock each.
+    let same = all([good[2], good[2]]);
+    let apart = all([&[low_byte], &[elsewhere, next_byte]]);
+    if same.iter().any(Option::is_none) || apart.map(|cpu| cpu.is_some()) != [true, false] {
+        return TestResult::Fail("the registers of two CPUs are not compared as in Linux");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/cppc_acpi", smoke_cppc_registers_that_clash);
 
 const DOORBELL: u64 = 0x100;
 const COMPLETE: u64 = 0x120;
@@ -364,6 +474,7 @@ fn smoke_cppc_registers_in_pcc() -> TestResult {
             map: &|_, _| None,
             subspace: &|id| subspace.clone().filter(|_| id == 5),
             fixed: None,
+            taken: &Taken::default(),
         };
         CpuCpc::new(0, cpc, Psd::default(), 0, &places)
     };
@@ -378,32 +489,30 @@ fn smoke_cppc_registers_in_pcc() -> TestResult {
         {
             return TestResult::Fail("the platform is not asked for its values once");
         }
-        if cpu.set_desired(150).is_err()
-            || state.lock().desired != 150
-            || state.lock().commands != [0, 1]
+        if ask(&cpu, 150).is_err() || state.lock().desired != 150 || state.lock().commands != [0, 1]
         {
             return TestResult::Fail("the platform does not learn of a new value");
         }
         state.lock().mode = Mode::Fails;
-        if cpu.set_desired(170) != Err(CppcError::Io) || cpu.caps() != Err(CppcError::Io) {
+        if ask(&cpu, 170) != Err(CppcError::Io) || cpu.caps() != Err(CppcError::Io) {
             return TestResult::Fail("a command that failed counts");
         }
         state.lock().mode = Mode::Works;
-        if cpu.set_desired(180).is_err() || state.lock().desired != 180 {
+        if ask(&cpu, 180).is_err() || state.lock().desired != 180 {
             return TestResult::Fail("an error stays");
         }
         // One that takes too long is waited for before the space is used again.
         state.lock().mode = Mode::Sleeps;
         let count = state.lock().commands.len();
-        if cpu.set_desired(190) != Err(CppcError::Io)
-            || cpu.set_desired(200) != Err(CppcError::Io)
+        if ask(&cpu, 190) != Err(CppcError::Io)
+            || ask(&cpu, 200) != Err(CppcError::Io)
             || state.lock().commands.len() != count + 1
         {
             return TestResult::Fail("a command is sent though another one goes on");
         }
         state.lock().mode = Mode::Works;
         state.lock().end();
-        if cpu.set_desired(200).is_err() || state.lock().desired != 200 {
+        if ask(&cpu, 200).is_err() || state.lock().desired != 200 {
             return TestResult::Fail("the space is not used again after a timeout");
         }
         // The turnaround is longer than the nominal latency.
@@ -439,6 +548,67 @@ fn smoke_cppc_registers_in_pcc() -> TestResult {
     if new(mixed, subspace(0, 0).0).is_some() {
         return TestResult::Fail("registers in two subspaces are taken");
     }
+    // `cpc_validate_pcc_bounds`: the region has 64 bytes.
+    let mut long = registers;
+    long.regs[ENERGY_PERF] = in_pcc(56);
+    let energy = new(long, subspace(0, 0).0).map(|cpu| cpu.energy_preference());
+    long.regs[DESIRED_PERF] = in_pcc(56);
+    if energy != Some(Err(CppcError::Unsupported)) || new(long, subspace(0, 0).0).is_some() {
+        return TestResult::Fail("a register outside of the subspace is used");
+    }
     TestResult::Pass
 }
 kernel_test_in!("power/cppc_acpi", smoke_cppc_registers_in_pcc);
+
+/// `cppc_set_perf` with registers in memory and in a PCC subspace.
+fn smoke_cppc_controls_in_two_places() -> TestResult {
+    let memory = Memory::new();
+    let (subspace, state) = subspace(0, 0);
+    let registers = cpc(&[
+        (DESIRED_PERF, in_memory(0, 32, 32, 0)),
+        (MIN_PERF, in_pcc(20)),
+        (MAX_PERF, in_pcc(24)),
+    ]);
+    let places = Places {
+        map: &|address, bytes| memory.map(address, bytes),
+        subspace: &|_| subspace.clone(),
+        fixed: None,
+        taken: &Taken::default(),
+    };
+    let Some(cpu) = CpuCpc::new(0, registers, Psd::default(), 0, &places) else {
+        return TestResult::Fail("registers in two places are refused");
+    };
+    let wanted = Controls {
+        desired: 150,
+        min: Some(60),
+        max: Some(250),
+        autonomous: false,
+    };
+    // That takes a command, which the scheduler cannot wait for.
+    if cpu.allows_fast_switch() || cpu.set_controls(&wanted).is_err() {
+        return TestResult::Fail("the CPU is not asked for its performance");
+    }
+    let limits = [8 + 20, 8 + 24].map(|at| state.lock().word(at));
+    if memory.word(0).load(Ordering::Relaxed) != 150
+        || limits != [60, 250]
+        || state.lock().commands != [1]
+    {
+        return TestResult::Fail("not every register gets its value with one command");
+    }
+    let known = cpu.controls().map(|of| (of.min, of.max));
+    if known != Ok((Some(60), Some(250))) {
+        return TestResult::Fail("the limits are not read back");
+    }
+    // A minimum that nobody gives stays, and a maximum of 0 is none.
+    let _ = cpu.set_controls(&Controls {
+        min: None,
+        max: Some(0),
+        ..wanted
+    });
+    let limits = [8 + 20, 8 + 24].map(|at| state.lock().word(at));
+    if limits != [60, 250] {
+        return TestResult::Fail("a limit changes that nobody gave");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/cppc_acpi", smoke_cppc_controls_in_two_places);

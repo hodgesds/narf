@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 // Linux sources for portions of this file:
 // - kernel/sched/cpufreq.c (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/kernel/sched/cpufreq.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/kernel/sched/cpufreq.c
 //   Original author: Rafael J. Wysocki
 
 //! From the scheduler to the governors that follow the load (`struct

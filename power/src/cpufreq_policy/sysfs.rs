@@ -5,9 +5,9 @@
 //           (C) 2013 Viresh Kumar <viresh.kumar@linaro.org>
 // Linux sources for portions of this file:
 // - drivers/cpufreq/cpufreq.c (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/cpufreq/cpufreq.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/cpufreq/cpufreq.c
 // - drivers/cpufreq/cpufreq_governor_attr_set.c (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/cpufreq/cpufreq_governor_attr_set.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/cpufreq/cpufreq_governor_attr_set.c
 //   Original author: Rafael J. Wysocki
 // Linux kernel credits: see LICENSES.md.
 
@@ -28,9 +28,10 @@ use narf_filesystem::sysfs::{
 };
 use narf_filesystem::FsError;
 use narf_lib::cpumask::CpuMask;
+use narf_lib::mutex::MutexGuard;
 
 use super::{dbs, schedutil, stats};
-use super::{Core, CpuPolicy, Frequency, Governor, Running, USER_MAX, USER_MIN};
+use super::{Core, CpuPolicy, Frequency, Governor, Running, State, USER_MAX, USER_MIN};
 use crate::cpufreq_common::{
     kstrtobool, kstrtouint, kstrtoul, policy_linux_name, store_error, wait_for,
 };
@@ -41,7 +42,8 @@ pub type Show = Arc<dyn Fn() -> Result<String, FsError> + Send + Sync>;
 /// What is written to it.
 pub type Store = Arc<dyn Fn(&[u8]) -> Result<(), FsError> + Send + Sync>;
 
-/// A file that a driver adds to its policies (`struct freq_attr`).
+/// A file that a driver adds to its policies (`struct freq_attr`). Its functions run
+/// with the policy locked, one at a time.
 pub struct Attribute {
     pub name: &'static str,
     pub show: Show,
@@ -270,6 +272,15 @@ impl CpuPolicy {
         freq_scale::average_khz(self.cpu() as usize, &online)
     }
 
+    /// The policy, locked, for a file that needs an online CPU (`show` and `store`).
+    fn lock_active(&self) -> Result<MutexGuard<'_, State>, FsError> {
+        let state = self.lock();
+        match self.is_inactive() {
+            true => Err(FsError::Busy),
+            false => Ok(state),
+        }
+    }
+
     /// `store_scaling_governor`: the first word names it.
     fn store_governor(self: &Arc<Self>, data: &[u8]) -> Result<(), FsError> {
         let text = core::str::from_utf8(data).map_err(|_| FsError::InvalidData)?;
@@ -277,7 +288,7 @@ impl CpuPolicy {
         let kind = name
             .and_then(super::governor_from_name)
             .ok_or(FsError::InvalidData)?;
-        let mut state = self.lock();
+        let mut state = self.lock_active()?;
         // `cpufreq_set_policy`: the governor that is there already goes on.
         if state.governor.as_ref().map(Running::kind) == Some(kind) {
             self.refresh_limits(&mut state);
@@ -395,20 +406,25 @@ pub(super) fn add_files(policy: &Arc<CpuPolicy>) {
         });
     }
     for Attribute { name, show, store } in policy.ops.attributes(policy) {
-        match store {
-            None => kobject_add_fallible_attr(&dir, name, move || show()),
-            Some(store) => kobject_add_fallible_writable_attr(
-                &dir,
-                name,
-                move || show(),
-                move |data| store(data),
-            ),
-        }
+        let of = policy.clone();
+        let show = move || {
+            let _state = of.lock_active()?;
+            show()
+        };
+        let Some(store) = store else {
+            kobject_add_fallible_attr(&dir, name, show);
+            continue;
+        };
+        let of = policy.clone();
+        kobject_add_fallible_writable_attr(&dir, name, show, move |data| {
+            let _state = of.lock_active()?;
+            store(data)
+        });
     }
     let of = policy.clone();
     kobject_add_attr_mode(&dir, "cpuinfo_cur_freq", 0o400, move || {
-        let _one = of.lock();
-        match of.verify_current(true) {
+        let state = of.lock_active();
+        match state.map_or(0, |_state| of.verify_current(true)) {
             0 => String::from("<unknown>\n"),
             khz => format!("{khz}\n"),
         }

@@ -5,10 +5,10 @@
 //           (C) 2013 Viresh Kumar <viresh.kumar@linaro.org>
 // Linux sources for portions of this file:
 // - drivers/cpufreq/cpufreq.c (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/cpufreq/cpufreq.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/cpufreq/cpufreq.c
 // - drivers/cpufreq/cpufreq_userspace.c, cpufreq_performance.c,
 //   cpufreq_powersave.c (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/cpufreq/cpufreq_userspace.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/cpufreq/cpufreq_userspace.c
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28. A policy is an object that lives as long as its
 // driver, and a change of its limits takes effect before the call returns.
@@ -182,6 +182,12 @@ pub trait PolicyOps: Send + Sync {
     /// `->register_em`: give the CPUs an energy model.
     fn register_energy_model(&self, _policy: &CpuPolicy) {}
 
+    /// `policy->min` as `->init` sets it: the minimum that the user finds, in kHz.
+    /// 0 for the lowest frequency.
+    fn first_min(&self) -> u32 {
+        0
+    }
+
     /// The policy can be used. The driver keeps of it what it needs for later
     /// ([`CpuPolicy::set_driver_max`]). The governor has not started.
     fn created(&self, _policy: &Arc<CpuPolicy>) {}
@@ -209,6 +215,9 @@ pub struct CpuPolicy {
     min: AtomicU32,
     max: AtomicU32,
     cur: AtomicU32,
+    /// The driver is to be told of the next frequency though it stays the same
+    /// (`force_target`).
+    force_target: AtomicBool,
     transition_latency_ns: u32,
     transition_delay_us: u32,
     any_cpu: bool,
@@ -251,6 +260,10 @@ struct State {
     last_governor: Option<Governor>,
     /// `min_freq_req` and `max_freq_req`: what the user wants.
     user: [i32; 2],
+    /// `boost_freq_req`: the highest frequency as boost is now.
+    boost_max: u32,
+    /// The machine goes to sleep: the governor has stopped (`policy->suspended`).
+    suspended: bool,
 }
 
 /// The places in [`State::user`].
@@ -375,7 +388,8 @@ impl CpuPolicy {
     /// [`Self::state`] locked.
     fn target(&self, khz: u32, relation: Relation, efficient: bool) -> Result<(), CpuFreqError> {
         let to = self.resolve_within(khz, self.limits(), relation, efficient);
-        if to.khz == self.current_khz() && !self.core.flags.need_update_limits {
+        let forced = self.force_target.swap(false, Ordering::Relaxed);
+        if to.khz == self.current_khz() && !forced {
             return Ok(());
         }
         self.ops.target(self.cpu(), to)?;
@@ -478,7 +492,7 @@ impl CpuPolicy {
 
     /// `cpufreq_start_governor`. Without effect while the machine goes to sleep.
     fn start_governor(self: &Arc<Self>, state: &mut State) -> Result<(), CpuFreqError> {
-        if self.core.suspended.load(Ordering::Acquire) {
+        if state.suspended || self.core.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
         self.verify_current(false);
@@ -622,6 +636,7 @@ impl CpuPolicy {
         let range = self.range();
         // `freq_qos_read_value` for both.
         let [min, max] = state.user.map(i32::unsigned_abs);
+        let max = max.min(state.boost_max);
         let max = max.min(self.driver_max.load(Ordering::Acquire));
         let thermal = u64::from(THERMAL_PERMILLE.load(Ordering::Acquire));
         let cooled = match thermal {
@@ -635,8 +650,12 @@ impl CpuPolicy {
         };
         let max = self.resolve_within(new.1, new, Relation::High, false).khz;
         let min = self.resolve_within(new.0, new, Relation::Low, false).khz;
-        self.max.store(max, Ordering::Release);
-        self.min.store(min.min(max), Ordering::Release);
+        let min = min.min(max);
+        let changed = self.max.swap(max, Ordering::AcqRel) != max;
+        let changed = self.min.swap(min, Ordering::AcqRel) != min || changed;
+        if changed && self.core.flags.need_update_limits {
+            self.force_target.store(true, Ordering::Relaxed);
+        }
         self.update_pressure(max);
     }
 
@@ -694,7 +713,11 @@ impl CpuPolicy {
     }
 
     /// `policy_set_boost`, and what the `->set_boost` of the drivers do
-    /// (`cpufreq_boost_set_sw`, `cppc_cpufreq_set_boost`).
+    /// (`cpufreq_boost_set_sw`, `cppc_cpufreq_set_boost`). What the user wants stays.
+    ///
+    /// Without boost the highest frequency counts that is not one for boost. Linux
+    /// takes `cpuinfo.max_freq`, which a driver with a table never lowers again, so
+    /// that its CPUs would go on with boost.
     fn set_boost(&self, state: &mut State, on: bool) -> Result<(), CpuFreqError> {
         if self.boost.swap(on, Ordering::AcqRel) == on {
             return Ok(());
@@ -703,7 +726,7 @@ impl CpuPolicy {
             self.boost.store(!on, Ordering::Release);
             return Err(CpuFreqError::Unsupported);
         };
-        state.user[USER_MAX] = i32::try_from(max).unwrap_or(QOS_MAX_DEFAULT);
+        state.boost_max = max;
         self.refresh_limits(state);
         Ok(())
     }
@@ -756,6 +779,8 @@ struct Core {
     cpu_dir: Arc<Kobject>,
     /// `cpufreq_driver->boost_enabled`.
     boost: AtomicBool,
+    /// `cpufreq_boost_mutex`.
+    boost_change: Mutex<()>,
     /// `cpufreq_suspended`.
     suspended: AtomicBool,
     /// `cpufreq_policy_list`.
@@ -781,6 +806,7 @@ impl Core {
             flags,
             cpu_dir,
             boost: AtomicBool::new(false),
+            boost_change: Mutex::new(()),
             suspended: AtomicBool::new(false),
             policies: SharedRegistryLock::new(TcbVec::new()),
             tunables: Mutex::new(sysfs::SharedTunables::new()),
@@ -802,7 +828,8 @@ impl Core {
         found.cloned()
     }
 
-    /// `cpufreq_policy_alloc` and what `->init` leaves to the core.
+    /// `cpufreq_policy_alloc`, `cpufreq_policy_init_qos` and what else `->init` leaves
+    /// to the core.
     fn new_policy(self: &Arc<Self>, cpu: u32) -> Result<Arc<CpuPolicy>, CpuFreqError> {
         let setup = self.driver.init(cpu)?;
         let table = Table::new(setup.table)?;
@@ -814,6 +841,8 @@ impl Core {
         };
         let related = setup.cpus.with(cpu as usize);
         let online = related.iter().filter(|&cpu| (self.is_online)(cpu as u32));
+        let first_min = setup.ops.first_min();
+        let boost_supported = setup.boost || table.has_boost();
         Ok(Arc::new(CpuPolicy {
             core: self.clone(),
             number: cpu,
@@ -822,16 +851,17 @@ impl Core {
             cpu: AtomicU32::new(cpu),
             lowest: AtomicU32::new(range.0),
             highest: AtomicU32::new(range.1),
-            min: AtomicU32::new(range.0),
+            min: AtomicU32::new(first_min.clamp(range.0, range.1.max(range.0))),
             max: AtomicU32::new(range.1),
             cur: AtomicU32::new(0),
+            force_target: AtomicBool::new(false),
             transition_latency_ns: setup.transition_latency_ns,
             transition_delay_us: setup.transition_delay_us,
             any_cpu: setup.any_cpu,
             fast_switch_possible: setup.fast_switch,
             fast_switch: AtomicBool::new(false),
             suspend_khz: setup.suspend_khz,
-            boost_supported: setup.boost || table.has_boost(),
+            boost_supported,
             boost: AtomicBool::new(false),
             ops: setup.ops,
             stats: stats::Stats::new(&table),
@@ -843,7 +873,12 @@ impl Core {
                 governor: None,
                 started: false,
                 last_governor: None,
-                user: [QOS_MIN_DEFAULT, QOS_MAX_DEFAULT],
+                user: [
+                    i32::try_from(first_min).unwrap_or(QOS_MIN_DEFAULT),
+                    QOS_MAX_DEFAULT,
+                ],
+                boost_max: if boost_supported { range.1 } else { u32::MAX },
+                suspended: false,
             }),
             dir: OnceLock::new(),
         }))
@@ -953,6 +988,7 @@ impl Core {
     /// `cpufreq_boost_trigger_state`: boost for every policy that has it, or for
     /// none.
     fn trigger_boost(&self, on: bool) -> Result<(), CpuFreqError> {
+        let _one = wait_for(&self.boost_change);
         let before = self.boost.swap(on, Ordering::AcqRel);
         let mut result = Err(CpuFreqError::Unsupported);
         for policy in self.all_policies() {
@@ -979,8 +1015,10 @@ impl Core {
             if policy.is_inactive() {
                 continue;
             }
+            // `cpufreq_suspend_policy`.
             let mut state = policy.state.lock().await;
             policy.stop_governor(&mut state);
+            state.suspended = true;
             // `cpufreq_generic_suspend`.
             if policy.suspend_khz != 0 {
                 let set = policy.target(policy.suspend_khz, Relation::High, false);
@@ -1001,10 +1039,13 @@ impl Core {
             return;
         }
         for policy in self.all_policies() {
-            if policy.is_inactive() {
+            // `cpufreq_resume_policy`. A policy whose CPUs have all gone meanwhile has
+            // no governor any more, and one whose CPUs came back has a new one.
+            let mut state = policy.state.lock().await;
+            state.suspended = false;
+            if policy.is_inactive() || state.started {
                 continue;
             }
-            let mut state = policy.state.lock().await;
             if policy.start_governor(&mut state).is_err() {
                 say(format_args!(
                     "cpufreq: Failed to start governor for CPU{}'s policy",
@@ -1060,13 +1101,9 @@ impl CpuPolicy {
         self.ops.online(cpu)?;
         self.online.set(cpu as usize, Ordering::AcqRel);
         if !self.core.flags.light_offline {
-            // A new `->init` starts with the highest frequency.
+            // What a new `->init` finds. The limits of the user stay.
             self.reset_range();
-            let (_, max) = self.range();
-            self.max.store(max, Ordering::Release);
         }
-        let (_, max) = self.limits();
-        state.user[USER_MAX] = i32::try_from(max).unwrap_or(QOS_MAX_DEFAULT);
         self.verify_current(false);
         let governor = state.last_governor.unwrap_or_else(default_governor);
         self.set_limits(state);
