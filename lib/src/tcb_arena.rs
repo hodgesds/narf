@@ -1418,6 +1418,11 @@ pub struct TcbDequeIter<'a, T> {
     index: usize,
     end: usize,
 }
+impl<T> Clone for TcbDequeIter<'_, T> {
+    fn clone(&self) -> Self {
+        Self { ..*self }
+    }
+}
 impl<'a, T> Iterator for TcbDequeIter<'a, T> {
     type Item = &'a T;
     fn next(&mut self) -> Option<&'a T> {
