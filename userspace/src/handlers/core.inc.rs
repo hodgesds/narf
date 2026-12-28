@@ -25089,6 +25089,11 @@ fn mapping_limits(task: u64, authority: MlockAuthority) -> narf_memory::MremapLi
     }
 }
 
+/// [`mapping_limits`] of the running task, for the memory of the program it executes.
+pub(crate) fn current_mapping_limits() -> narf_memory::MremapLimits {
+    mapping_limits(current_task_id(), current_mlock_authority())
+}
+
 /// Resolve Linux prlimit's pid argument to a live task. A non-container build
 /// must still reject unregistered numeric IDs rather than manufacturing a
 /// default rlimit row for a phantom process.

@@ -1471,6 +1471,9 @@ struct RegionTable {
     /// once it is there, and does not go below in between; else 0
     /// ([`AddressSpace::hold_commit_for`]).
     commit_floor: u64,
+    /// The program goes and its mappings hold nothing of `vm_committed_as` any more
+    /// ([`AddressSpace::count_committed`]).
+    commit_given_up: bool,
     /// Counts the calls that may change a VMA or the table's topology.
     changes: Cell<u64>,
     /// For the check against `vm.max_map_count` ([`map_count`]).
@@ -1792,6 +1795,7 @@ impl RegionTable {
             acct: RegionAcct::default(),
             commit: Committed::new(),
             commit_floor: 0,
+            commit_given_up: false,
             changes: Cell::new(0),
             settled: map_count::Settled::default(),
             #[cfg(target_arch = "x86_64")]
@@ -1828,6 +1832,7 @@ impl RegionTable {
             acct: RegionAcct::default(),
             commit: Committed::new(),
             commit_floor: 0,
+            commit_given_up: false,
             changes: Cell::new(0),
             settled: map_count::Settled::default(),
             #[cfg(target_arch = "x86_64")]
@@ -2472,8 +2477,11 @@ impl RegionTable {
     /// [`AddressSpace::settle_commit`].
     fn settle_commit(&mut self, charge: Committed) {
         self.commit.join(charge);
-        self.commit
-            .settle((self.acct.account_bytes >> 12).max(self.commit_floor));
+        self.commit.settle(if self.commit_given_up {
+            0
+        } else {
+            (self.acct.account_bytes >> 12).max(self.commit_floor)
+        });
     }
 
     /// Linux `data_vm`: private writable mappings which are not stacks.
@@ -3913,6 +3921,20 @@ impl AddressSpace {
             .load(core::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Whether what is mapped, hugetlb mappings aside, stays within `RLIMIT_AS` and
+    /// `RLIMIT_DATA`: `may_expand_vm` for a program whose mappings were made without
+    /// asking for each.
+    pub fn is_within(&self, limits: MremapLimits) -> bool {
+        let regions = self.regions.lock();
+        let data = regions.data_mapped_bytes() >> 12;
+        let data_limit = match limits.data_bytes {
+            // "Workaround for Valgrind": a soft limit of 0 leaves the hard one.
+            0 => limits.data_max_bytes,
+            soft => soft,
+        };
+        regions.mapped_bytes() >> 12 <= limits.address_space_bytes >> 12 && data <= data_limit >> 12
+    }
+
     /// [`RegionTable::settle_commit`] of this space's `regions`, whose lock is held.
     fn settle_commit(&self, regions: &mut RegionTable, charge: Committed) {
         regions.settle_commit(charge);
@@ -3920,6 +3942,17 @@ impl AddressSpace {
             regions.mapped_bytes() >> 12,
             core::sync::atomic::Ordering::Relaxed,
         );
+    }
+
+    /// Whether the mappings count in `vm_committed_as`. execve has the new program's
+    /// memory counted as if the old one was unmapped by then (`setup_new_exec`), which
+    /// it is once the new one is complete. Nobody but a program that ends may run in
+    /// a space that does not count: who finds that another one does has it count
+    /// again, for which `vm.overcommit_memory` is not asked.
+    pub fn count_committed(&self, counts: bool) {
+        let mut regions = self.regions.lock();
+        regions.commit_given_up = !counts;
+        regions.settle_commit(Committed::new());
     }
 
     /// How many pages the mappings hold of `vm_committed_as` ([`crate::commit`]).

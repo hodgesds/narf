@@ -1733,6 +1733,11 @@ impl AddressSpace {
     pub fn mprotect_range(
         &self, base: VirtAddr, len: u64, new_perms: impl Into<pkeys::Protection>,
     ) -> Result<(), AddressSpaceError>;
+    /// Whether the mappings count in `vm_committed_as`. Without that only a program
+    /// that ends may run in the space.
+    pub fn count_committed(&self, counts: bool);
+    /// Whether what is mapped stays within `RLIMIT_AS` and `RLIMIT_DATA`.
+    pub fn is_within(&self, limits: MremapLimits) -> bool;
     /// The protection keys that the program has allocated. `clone_for_fork`
     /// copies them to the child.
     pub fn protection_keys(&self) -> &pkeys::ProtectionKeys;
@@ -3467,9 +3472,14 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   `mprotect` that made it writable; a fork child holds as much as its parent.
   Shared anonymous and SysV memory holds its size, tmpfs and memfd each page they
   have. Hugetlb has its own reservations. A refusal is `ENOMEM` (`ENOSPC` for a
-  page of tmpfs, SIGSEGV for the stack) and changes nothing. The part of an address
+  page of tmpfs, SIGSEGV for the stack) and changes nothing but what the call has
+  done before it asks: the earlier mappings of an `mprotect`, the destination that
+  `MREMAP_FIXED` unmapped. The part of an address
   space is held by its region table and equals `account_bytes` whenever the region
-  lock is free, so it goes with the mappings on every path.
+  lock is free, so it goes with the mappings on every path. It is that of the new
+  mapping already while one takes the place of others, and nothing for the
+  program that an execve past its point of no return replaces
+  (`AddressSpace::count_committed`), unless another process runs in its memory.
 - OOM victim execution liveness is independent of allocation lifetime. Each
   scheduler slot increments its address space's atomic live-task count before
   publication, exec attaches the replacement before exposing it and detaches

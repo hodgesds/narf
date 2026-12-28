@@ -65,6 +65,7 @@ pub mod elf;
 pub mod epoll;
 pub mod errno;
 mod exec_lock;
+mod exec_old;
 pub mod fd;
 mod file_caps;
 pub(crate) mod file_handle;

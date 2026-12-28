@@ -160,6 +160,11 @@ pub enum ProcessLoadError {
     /// the caller may not search, and that of a walk which could not be carried
     /// out.
     InterpRefused(i64),
+    /// The argument strings are more than `vm.overcommit_memory` allows
+    /// (`get_arg_page`): `E2BIG`.
+    ArgumentsRefused,
+    /// The program has more mapped than `RLIMIT_AS` or `RLIMIT_DATA` allows.
+    PastLimits,
     StackAllocFailed,
     StackMapFailed,
     StackMaterializeFailed,
@@ -178,7 +183,7 @@ impl ProcessLoadError {
         use crate::loader::LoadError;
         use crate::tls::TlsError;
         match self {
-            Self::StackAllocFailed | Self::Tls(TlsError::Frames(_)) => true,
+            Self::StackAllocFailed | Self::PastLimits | Self::Tls(TlsError::Frames(_)) => true,
             Self::Load(e) => matches!(
                 e,
                 LoadBytesError::NoFrame
@@ -296,124 +301,44 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
     file: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
     execfn: Option<&str>,
 ) -> Result<UserProcess, ProcessLoadError> {
-    // SAFETY: caller upholds this fn's `# Safety` contract (live low-4-GiB
-    // identity map + initialised frame allocator), which is precisely what
-    // `load_elf_bytes` needs to map the program's PT_LOAD segments.
-    // SAFETY: Valid memory or trusted environment
-    // The image comes back parsed: with a file-backed source, re-parsing it
-    // here would re-read the header and program headers from the device for
-    // bytes the loader already had.
-    let crate::loader::LoadedElf {
-        address_space,
-        program_entry,
-        program_bias,
-        mut image,
-    } = unsafe { crate::loader::load_elf_bytes_file(src, file) }?;
+    // SAFETY: forwarding this function's contract.
+    unsafe { load_user_process_past(src, argv, envp, aux, root, pid, file, execfn, &|| {}) }
+}
 
-    // An i386 ELF32 image runs under the IA-32 compat ABI in a `TASK_SIZE_32`
-    // address space (`load_elf_binary` built for Elf32). Its layout choices
-    // differ below: interpreter, stack window, startup-stack word size, no
-    // 64-bit vDSO and no staged TLS.
-    let compat32 = image.is_compat32();
-
-    // PT_INTERP follow-through: if the program names an interpreter
-    // and we have its bytes registered, load it at a fixed bias and
-    // hand the scheduler the interpreter's entry. The interpreter
-    // is then responsible for relocating the program and jumping to
-    // `AT_ENTRY`. Bias is well-separated from the typical low-half
-    // program load address so the two ranges never collide.
-    // Interpreter load base. Randomised like the program base — a fixed
-    // ld.so base is the most useful thing an attacker can be handed,
-    // since the interpreter is the one object guaranteed to be mapped and
-    // full of gadgets. The nominal base is a user-range address well
-    // clear of the program window and the mmap arena.
-    const INTERP_NOMINAL_BASE: u64 = 0x0000_4000_0000_0000;
-    // An IA-32 interpreter's base is chosen once its size is known (see
-    // `compat32_interp_bias`); 0 stands in until then.
-    let mut interp_bias: u64 = if compat32 {
-        0
-    } else if crate::handlers::randomize_user_layout() {
-        narf_memory::kaslr::user_elf_slot(INTERP_NOMINAL_BASE)
-    } else {
-        INTERP_NOMINAL_BASE
-    };
-
-    // Mirror Linux binfmt_elf's `start_data` / `end_data` bookkeeping for
-    // RLIMIT_DATA: each PT_LOAD contributes its start and file-backed end;
-    // the load bias cancels when the span is subtracted. The interpreter is
-    // intentionally excluded because Linux charges the main executable here.
-    let start_data = image
-        .segments
-        .iter()
-        .map(|segment| segment.vaddr)
-        .max()
-        .unwrap_or(0);
-    let end_data = image
-        .segments
-        .iter()
-        .map(|segment| segment.vaddr.saturating_add(segment.file_size))
-        .max()
-        .unwrap_or(0);
-    address_space.set_program_data_bytes(end_data.saturating_sub(start_data));
-    let mut entry = program_entry;
-    let mut interp_loaded = false;
-
-    // Program-side relocations are never applied by the kernel.
-    // PT_DYNAMIC may name R_X86_64_RELATIVE entries, but the program
-    // loads at vaddr 0 by convention so there is no bias to apply, and
-    // when the binary names a dynamic linker, ld-musl resolves every
-    // program relocation (including symbol-bound R_X86_64_GLOB_DAT /
-    // JUMP_SLOT against `write`, `__libc_start_main`, `__cxa_finalize`,
-    // …) after the kernel hands control to its entry point. A kernel
-    // pass here would `UnresolvedSymbol`-fail on those externals —
-    // they're defined inside libc.so, which ld-musl hasn't mapped yet
-    // at this point. Static-PIE binaries self-relocate the same way
-    // (see below); the kernel trusts self-relocation for the program
-    // exactly as it does for the interpreter.
-    // `program_bias` comes back from `load_elf_bytes` above — it is the
-    // bias that was actually used to map the segments. This used to be
-    // recomputed here from a second copy of PROGRAM_DYN_BASE, kept in
-    // sync by comment; with a randomised base a second draw would give a
-    // different answer, so the loader now reports the one it picked.
-    let segment_mapping = |seg: &crate::Segment,
-                           bias: u64,
-                           filename: Option<alloc::string::String>,
-                           file_identity: Option<(u64, u64)>| {
-        let vaddr = seg.vaddr.wrapping_add(bias);
-        let mut prot = 0;
-        if seg.flags.contains(crate::SegmentFlags::READ) {
-            prot |= 1;
-        }
-        if seg.flags.contains(crate::SegmentFlags::WRITE) {
-            prot |= 2;
-        }
-        if seg.flags.contains(crate::SegmentFlags::EXEC) {
-            prot |= 4;
-        }
-        LoadedMapping {
-            addr: vaddr & !0xfff,
-            file_len: (vaddr & 0xfff).saturating_add(seg.file_size),
-            len: ((vaddr & 0xfff)
-                .saturating_add(seg.mem_size)
-                .saturating_add(0xfff))
-                & !0xfff,
-            pgoff: seg.file_off & !0xfff,
-            prot,
-            device: file_identity.map(|(dev, _)| dev).unwrap_or(0),
-            inode: file_identity.map(|(_, ino)| ino).unwrap_or(0),
-            filename,
+/// [`load_user_process_with_root_file`] for execve, which tells the caller when it
+/// comes to `begin_new_exec`, the point of no return: `no_return` runs once the headers
+/// of the image and of its interpreter are read and the argument strings have room,
+/// and before anything of the image is mapped. An error before it is execve's. After
+/// one behind it `bprm_execve` ends the process.
+///
+/// # Safety
+/// Same contract as [`load_user_process_with_root`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn load_user_process_past<S: crate::elf::ExecBytes + ?Sized>(
+    src: &S,
+    argv: &[&str],
+    envp: &[&str],
+    aux: &[AuxEntry],
+    root: Option<&str>,
+    pid: crate::ProcessId,
+    file: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
+    execfn: Option<&str>,
+    no_return: &dyn Fn(),
+) -> Result<UserProcess, ProcessLoadError> {
+    let strings = commit_arg_strings(argv, envp, execfn)?;
+    let (image, address_space) = match crate::loader::prepare_elf(src) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            // "p_filesz > p_memsz" is found where the segments are mapped.
+            if matches!(
+                error,
+                LoadBytesError::Elf(crate::ElfError::SegmentFileSizeExceedsMemSize)
+            ) {
+                no_return();
+            }
+            return Err(error.into());
         }
     };
-    let program_file_identity = file.map(|file| (file.inode_attrs().dev, file.ino()));
-    let mut loaded_mappings: alloc::vec::Vec<LoadedMapping> = image
-        .segments
-        .iter()
-        .map(|seg| segment_mapping(seg, program_bias, None, program_file_identity))
-        .collect();
-    // Static-PIE binaries (no interpreter, but PT_DYNAMIC is present)
-    // use rcrt1.o from musl to self-relocate using AT_PHDR. The kernel
-    // must NOT apply relocations itself, otherwise R_X86_64_RELATIVE
-    // biases will be applied twice and crash the process!
     // FS-backed PT_INTERP fallback: when the in-memory `interp::`
     // registry misses, read the path through the VFS. The mount the
     // path lives under is whatever `registry().resolve_absolute`
@@ -546,34 +471,163 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
     if let Some(errno) = interp_refused {
         return Err(ProcessLoadError::InterpRefused(errno));
     }
+    let interp_image = match image.interp.as_deref() {
+        None => None,
+        Some(name) => {
+            let registered: Option<&[u8]> = interp::lookup_interpreter(name).map(|s| s as &[u8]);
+            // Parse the interpreter ONCE. Filesystem-backed: from the file
+            // source, with bounded range reads — the file is never slurped
+            // whole. Registered (in-memory): from its bytes, as before.
+            let parsed = match (&registered, interp_fs_owned.as_ref()) {
+                (Some(bytes), _) => crate::parse_elf(bytes),
+                (None, Some((file, size))) => {
+                    let source = crate::handlers::ExecSource::File {
+                        ops: alloc::sync::Arc::clone(file),
+                        size: *size,
+                    };
+                    crate::elf::parse_from(&source)
+                }
+                (None, None) => {
+                    // HARD FAILURE — never fall through to the program's own
+                    // entry. A PT_INTERP binary started without its interpreter
+                    // has an unrelocated GOT: _start's very first indirect call
+                    // lands on a zeroed slot (#PF faultva=0 rip=0). This exact
+                    // fallback intermittently killed freshly fork+exec'd
+                    // processes whenever the interp read transiently failed
+                    // under contended block I/O. Linux fails the execve with
+                    // ENOENT instead.
+                    narf_console::klog!("execve: PT_INTERP {} unresolvable; failing load", name);
+                    return Err(ProcessLoadError::InterpUnavailable);
+                }
+            };
+            let parsed = parsed.map_err(interp_error)?;
+            // `elf_check_arch(interp_elf_ex)`, which is that of the program's own ABI.
+            if parsed.is_compat32() != image.is_compat32() {
+                return Err(ProcessLoadError::InterpRefused(narf_lib::errno::ELIBBAD));
+            }
+            Some(parsed)
+        }
+    };
+    no_return();
+    // The image comes back parsed: with a file-backed source, re-parsing it
+    // here would re-read the header and program headers from the device for
+    // bytes the loader already had.
+    // SAFETY: caller upholds this fn's `# Safety` contract (live low-4-GiB
+    // identity map + initialised frame allocator), which is precisely what
+    // the loader needs to map the program's PT_LOAD segments.
+    let crate::loader::LoadedElf {
+        address_space,
+        program_entry,
+        program_bias,
+        mut image,
+    } = unsafe { crate::loader::map_prepared_elf(image, address_space, src, file) }?;
 
-    if let Some(name) = image.interp.as_deref() {
+    // An i386 ELF32 image runs under the IA-32 compat ABI in a `TASK_SIZE_32`
+    // address space (`load_elf_binary` built for Elf32). Its layout choices
+    // differ below: interpreter, stack window, startup-stack word size, no
+    // 64-bit vDSO and no staged TLS.
+    let compat32 = image.is_compat32();
+
+    // PT_INTERP follow-through: if the program names an interpreter
+    // and we have its bytes registered, load it at a fixed bias and
+    // hand the scheduler the interpreter's entry. The interpreter
+    // is then responsible for relocating the program and jumping to
+    // `AT_ENTRY`. Bias is well-separated from the typical low-half
+    // program load address so the two ranges never collide.
+    // Interpreter load base. Randomised like the program base — a fixed
+    // ld.so base is the most useful thing an attacker can be handed,
+    // since the interpreter is the one object guaranteed to be mapped and
+    // full of gadgets. The nominal base is a user-range address well
+    // clear of the program window and the mmap arena.
+    const INTERP_NOMINAL_BASE: u64 = 0x0000_4000_0000_0000;
+    // An IA-32 interpreter's base is chosen once its size is known (see
+    // `compat32_interp_bias`); 0 stands in until then.
+    let mut interp_bias: u64 = if compat32 {
+        0
+    } else if crate::handlers::randomize_user_layout() {
+        narf_memory::kaslr::user_elf_slot(INTERP_NOMINAL_BASE)
+    } else {
+        INTERP_NOMINAL_BASE
+    };
+
+    // Mirror Linux binfmt_elf's `start_data` / `end_data` bookkeeping for
+    // RLIMIT_DATA: each PT_LOAD contributes its start and file-backed end;
+    // the load bias cancels when the span is subtracted. The interpreter is
+    // intentionally excluded because Linux charges the main executable here.
+    let start_data = image
+        .segments
+        .iter()
+        .map(|segment| segment.vaddr)
+        .max()
+        .unwrap_or(0);
+    let end_data = image
+        .segments
+        .iter()
+        .map(|segment| segment.vaddr.saturating_add(segment.file_size))
+        .max()
+        .unwrap_or(0);
+    address_space.set_program_data_bytes(end_data.saturating_sub(start_data));
+    let mut entry = program_entry;
+    let mut interp_loaded = false;
+
+    // Program-side relocations are never applied by the kernel.
+    // PT_DYNAMIC may name R_X86_64_RELATIVE entries, but the program
+    // loads at vaddr 0 by convention so there is no bias to apply, and
+    // when the binary names a dynamic linker, ld-musl resolves every
+    // program relocation (including symbol-bound R_X86_64_GLOB_DAT /
+    // JUMP_SLOT against `write`, `__libc_start_main`, `__cxa_finalize`,
+    // …) after the kernel hands control to its entry point. A kernel
+    // pass here would `UnresolvedSymbol`-fail on those externals —
+    // they're defined inside libc.so, which ld-musl hasn't mapped yet
+    // at this point. Static-PIE binaries self-relocate the same way
+    // (see below); the kernel trusts self-relocation for the program
+    // exactly as it does for the interpreter.
+    // `program_bias` comes back from `load_elf_bytes` above — it is the
+    // bias that was actually used to map the segments. This used to be
+    // recomputed here from a second copy of PROGRAM_DYN_BASE, kept in
+    // sync by comment; with a randomised base a second draw would give a
+    // different answer, so the loader now reports the one it picked.
+    let segment_mapping = |seg: &crate::Segment,
+                           bias: u64,
+                           filename: Option<alloc::string::String>,
+                           file_identity: Option<(u64, u64)>| {
+        let vaddr = seg.vaddr.wrapping_add(bias);
+        let mut prot = 0;
+        if seg.flags.contains(crate::SegmentFlags::READ) {
+            prot |= 1;
+        }
+        if seg.flags.contains(crate::SegmentFlags::WRITE) {
+            prot |= 2;
+        }
+        if seg.flags.contains(crate::SegmentFlags::EXEC) {
+            prot |= 4;
+        }
+        LoadedMapping {
+            addr: vaddr & !0xfff,
+            file_len: (vaddr & 0xfff).saturating_add(seg.file_size),
+            len: ((vaddr & 0xfff)
+                .saturating_add(seg.mem_size)
+                .saturating_add(0xfff))
+                & !0xfff,
+            pgoff: seg.file_off & !0xfff,
+            prot,
+            device: file_identity.map(|(dev, _)| dev).unwrap_or(0),
+            inode: file_identity.map(|(_, ino)| ino).unwrap_or(0),
+            filename,
+        }
+    };
+    let program_file_identity = file.map(|file| (file.inode_attrs().dev, file.ino()));
+    let mut loaded_mappings: alloc::vec::Vec<LoadedMapping> = image
+        .segments
+        .iter()
+        .map(|seg| segment_mapping(seg, program_bias, None, program_file_identity))
+        .collect();
+    // Static-PIE binaries (no interpreter, but PT_DYNAMIC is present)
+    // use rcrt1.o from musl to self-relocate using AT_PHDR. The kernel
+    // must NOT apply relocations itself, otherwise R_X86_64_RELATIVE
+    // biases will be applied twice and crash the process!
+    if let (Some(name), Some(interp_image)) = (image.interp.as_deref(), interp_image) {
         let registered: Option<&[u8]> = interp::lookup_interpreter(name).map(|s| s as &[u8]);
-        // Parse the interpreter ONCE. Filesystem-backed: from the file
-        // source, with bounded range reads — the file is never slurped
-        // whole. Registered (in-memory): from its bytes, as before.
-        let interp_image = match (&registered, interp_fs_owned.as_ref()) {
-            (Some(bytes), _) => crate::parse_elf(bytes).map_err(LoadBytesError::Elf)?,
-            (None, Some((file, size))) => {
-                let source = crate::handlers::ExecSource::File {
-                    ops: alloc::sync::Arc::clone(file),
-                    size: *size,
-                };
-                crate::elf::parse_from(&source).map_err(LoadBytesError::Elf)?
-            }
-            (None, None) => {
-                // HARD FAILURE — never fall through to the program's own
-                // entry. A PT_INTERP binary started without its interpreter
-                // has an unrelocated GOT: _start's very first indirect call
-                // lands on a zeroed slot (#PF faultva=0 rip=0). This exact
-                // fallback intermittently killed freshly fork+exec'd
-                // processes whenever the interp read transiently failed
-                // under contended block I/O. Linux fails the execve with
-                // ENOENT instead.
-                narf_console::klog!("execve: PT_INTERP {} unresolvable; failing load", name);
-                return Err(ProcessLoadError::InterpUnavailable);
-            }
-        };
         {
             if compat32 {
                 interp_bias = compat32_interp_bias(&interp_image, &address_space)?;
@@ -714,6 +768,8 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         stack_perms = stack_perms | RegionPerms::EXEC;
     }
 
+    // They are a part of the stack from here on.
+    drop(strings);
     map_stack(&address_space, stack_region_base, &stack_size, stack_perms)?;
     loaded_mappings.push(LoadedMapping {
         addr: stack_region_base,
@@ -746,6 +802,10 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
     } else {
         crate::vdso::map_into(&address_space)
     };
+    // `may_expand_vm`, which Linux asks at each of these mappings.
+    if !address_space.is_within(crate::handlers::current_mapping_limits()) {
+        return Err(ProcessLoadError::PastLimits);
+    }
 
     // SAFETY: AS is from `load_elf_bytes` (hence `new_for_user`)
     // and stack region was just pushed.
@@ -1200,6 +1260,36 @@ fn map_stack(
     frames
         .map(space, base, size.pages as usize, perms)
         .map_err(stack_map_error)
+}
+
+/// Count the argument strings in `vm_committed_as`, next to the memory of the program
+/// that makes the call: `create_init_stack_vma` asks for the first page, `ENOMEM` if it
+/// is refused, and `get_arg_page` for the others, `E2BIG`.
+#[inline(never)]
+fn commit_arg_strings(
+    argv: &[&str],
+    envp: &[&str],
+    execfn: Option<&str>,
+) -> Result<narf_memory::commit::Committed, ProcessLoadError> {
+    let mut held = narf_memory::commit::Committed::new();
+    held.charge(1, Some(0))
+        .map_err(|_| ProcessLoadError::StackAllocFailed)?;
+    // `bprm->p` starts below a last word that stays zero.
+    let pages = (arg_string_bytes(argv, envp, execfn) + 8).div_ceil(PAGE_BYTES);
+    held.charge(pages - 1, Some(1))
+        .map_err(|_| ProcessLoadError::ArgumentsRefused)?;
+    Ok(held)
+}
+
+/// What `load_elf_binary` makes of the headers of an interpreter: `ELIBBAD` for one that
+/// is no program of this machine, and `EIO` for a header that cannot be read.
+fn interp_error(error: crate::ElfError) -> ProcessLoadError {
+    use crate::ElfError;
+    ProcessLoadError::InterpRefused(match error {
+        ElfError::TooShort | ElfError::ImageReadFailed => narf_lib::errno::EIO,
+        ElfError::NoMemory => narf_lib::errno::ENOMEM,
+        _ => narf_lib::errno::ELIBBAD,
+    })
 }
 
 /// Why the stack could not be mapped.

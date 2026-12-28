@@ -24,6 +24,8 @@ const PT_TLS: u32 = 7;
 const PF_R: u32 = 4;
 const PF_X: u32 = 1;
 
+const SIGSEGV: u32 = 11;
+
 const PAGE: u64 = 4096;
 /// Where the test programs lie, and where their bytes start in the image.
 const TEXT_VA: u64 = 0x0000_0080_0000_1000;
@@ -518,7 +520,8 @@ kernel_test_in!(
 );
 
 /// `elf_map`: a segment whose place in the page differs from that of its bytes
-/// in the file cannot be mapped. The execve fails, and the caller runs on.
+/// in the file cannot be mapped. That is found past the point of no return, so the
+/// caller does not run on: `bprm_execve` has it die of SIGSEGV.
 fn smoke_execve_refuses_a_misaligned_segment() -> TestResult {
     let good = image(ET_EXEC, &[TEXT], TEXT_OFF + PAGE);
     let misaligned = image(
@@ -541,14 +544,18 @@ fn smoke_execve_refuses_a_misaligned_segment() -> TestResult {
         || {
             // The harness has no user task to enter a new image with, so an
             // exec that succeeds ends in -ENOSYS.
-            for (path, end) in [
-                (c"/exec-load/misaligned", ENOEXEC),
-                (c"/exec-load/good", ENOSYS),
-                (c"/exec-load/bss", ENOSYS),
+            for (path, end, killed) in [
+                (c"/exec-load/misaligned", ENOEXEC, true),
+                (c"/exec-load/good", ENOSYS, false),
+                (c"/exec-load/bss", ENOSYS, false),
             ] {
                 if call(Syscall::Execve.raw(), a2(path.as_ptr() as u64, 0, 0)) != Some(end) {
                     return Err("wrong end of an execve");
                 }
+                if crate::handlers::is_signal_pending(FAKE_TASK) != killed {
+                    return Err("not just the execve past its point of no return is fatal");
+                }
+                crate::handlers::clear_signal_pending(FAKE_TASK, SIGSEGV);
             }
             Ok(())
         },
@@ -649,4 +656,175 @@ fn smoke_exec_stack_begins_small_and_grows_to_its_limit() -> TestResult {
 kernel_test_in!(
     "userspace/exec",
     smoke_exec_stack_begins_small_and_grows_to_its_limit
+);
+
+/// Load an image as execve does. `passed` runs at the point of no return; the second
+/// result tells whether it was passed.
+fn load_past(
+    src: &[u8],
+    argv: &[&str],
+    passed: &dyn Fn(),
+) -> (Result<UserProcess, ProcessLoadError>, bool) {
+    let past = core::cell::Cell::new(false);
+    let no_return = || {
+        past.set(true);
+        passed();
+    };
+    let pid = crate::alloc_pid();
+    // SAFETY: as in `load`.
+    let loaded = unsafe {
+        crate::process::load_user_process_past(
+            src,
+            argv,
+            &[],
+            &[],
+            None,
+            pid,
+            None,
+            None,
+            &no_return,
+        )
+    };
+    if loaded.is_err() {
+        crate::release_pid(pid);
+    }
+    (loaded, past.get())
+}
+
+/// `load_elf_binary`: the headers of the program and of its interpreter are looked at
+/// before the point of no return, and the segments are mapped after it.
+fn smoke_exec_load_reads_all_headers_before_it_maps() -> TestResult {
+    const NAME: &[u8] = b"/no/such/interpreter\0";
+    let twice = [TEXT, TEXT];
+    let interp = header(PT_INTERP, TEXT_OFF, TEXT_VA, NAME.len() as u64);
+    let mut no_interpreter = image(ET_EXEC, &[TEXT, TEXT, interp], TEXT_OFF + PAGE);
+    no_interpreter[TEXT_OFF as usize..][..NAME.len()].copy_from_slice(NAME);
+    let mut no_program = image(ET_EXEC, &twice, TEXT_OFF + PAGE);
+    no_program[1] = b'X';
+    with_setup(|| {
+        let (loaded, past) = load_past(&no_program, &["x"], &|| {});
+        let bad_magic = ProcessLoadError::Load(LoadBytesError::Elf(ElfError::BadMagic));
+        if past || failure(loaded) != Some(bad_magic) {
+            return Err("what is no program was found too late");
+        }
+        let (loaded, past) = load_past(&no_interpreter, &["x"], &|| {});
+        let missing = matches!(
+            failure(loaded),
+            Some(ProcessLoadError::InterpUnavailable | ProcessLoadError::InterpRefused(_))
+        );
+        if past || !missing {
+            return Err("a missing interpreter was found too late");
+        }
+        let (loaded, past) = load_past(&image(ET_EXEC, &twice, TEXT_OFF + PAGE), &["x"], &|| {});
+        if !past || failure(loaded).is_none() {
+            return Err("segments were mapped before the point of no return");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "userspace/exec",
+    smoke_exec_load_reads_all_headers_before_it_maps
+);
+
+/// `setup_new_exec`: `vm.overcommit_memory` is asked about the new program as if the old
+/// one was gone, and about the argument strings while it is there.
+fn smoke_exec_counts_the_new_program_without_the_old() -> TestResult {
+    use narf_memory::{commit, Region, RegionPerms};
+
+    use crate::abi_map_limits_tests::Overcommit;
+
+    let _settings = Overcommit::never(1 << 20);
+    // A CPU keeps less than this to itself, and no more is kept for administrators.
+    let unit = (commit::batch() as u64 * 2).max(2048);
+    let size = 8 * unit;
+    let mut data = header(PT_LOAD, TEXT_OFF, TEXT_VA + PAGE, PAGE);
+    data.memsz = size * PAGE;
+    let mut program = image(ET_EXEC, &[TEXT, data], TEXT_OFF + PAGE);
+    // The second segment is to be written.
+    let flags = 64 + 56 + 4;
+    program[flags..flags + 4].copy_from_slice(&(PF_R | 2u32).to_le_bytes());
+    with_setup(|| {
+        let before = commit::memory_committed();
+        let old = AddressSpace::empty();
+        old.map_region(Region {
+            base: VirtAddr::new(TEXT_VA),
+            len: size * PAGE,
+            perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::ANON_MERGEABLE,
+            phys: Vec::new().into(),
+        })
+        .map_err(|_| "the old program was refused")?;
+        Overcommit::leave(2 * unit);
+        let (loaded, past) = load_past(&program, &["x"], &|| {});
+        if !past || !failure(loaded).is_some_and(|error| error.is_out_of_memory()) {
+            return Err("two programs were allowed where one has room");
+        }
+        let (loaded, _) = load_past(&program, &["x"], &|| old.count_committed(false));
+        let process = loaded.map_err(|_| "the old program counts next to the new one")?;
+        let held = process.address_space.committed_pages();
+        if old.committed_pages() != 0 || commit::memory_committed() != before + held {
+            return Err("not just the new program counts");
+        }
+        unload(process);
+        old.count_committed(true);
+        if old.committed_pages() != size || commit::memory_committed() != before + size {
+            return Err("a program that goes on does not count");
+        }
+        // The strings have no room at all.
+        commit::set_overcommit_kbytes(4);
+        let (loaded, past) = load_past(&program, &["x"], &|| {});
+        if past || failure(loaded) != Some(ProcessLoadError::StackAllocFailed) {
+            return Err("the argument strings were not asked about first");
+        }
+        drop(old);
+        if commit::memory_committed() != before {
+            return Err("a program that is gone counts");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "userspace/exec",
+    smoke_exec_counts_the_new_program_without_the_old
+);
+
+/// The memory of the old program counts again if the exec does not come to its end, and
+/// not if it does and nobody else runs in it.
+fn smoke_exec_old_program_counts_as_long_as_it_runs() -> TestResult {
+    use crate::exec_old::OldProgram;
+
+    with_setup(|| {
+        install_test_address_space()?;
+        let space = crate::handlers::current_address_space().ok_or("no address space")?;
+        let args = SyscallArgs {
+            arg0: 0,
+            arg1: 8 * PAGE,
+            arg2: 3,    // PROT_READ | PROT_WRITE
+            arg3: 0x22, // MAP_PRIVATE | MAP_ANONYMOUS
+            arg4: (-1i64) as u64,
+            arg5: 0,
+        };
+        if call(Syscall::Mmap.raw(), args).is_none_or(|at| at <= 0) {
+            return Err("the old program got no memory");
+        }
+        let held = space.committed_pages();
+        let failed = OldProgram::give_up(FAKE_TASK);
+        if held < 8 || space.committed_pages() != 0 {
+            return Err("the old program counts past the point of no return");
+        }
+        drop(failed);
+        if space.committed_pages() != held {
+            return Err("a program that was not replaced does not count");
+        }
+        OldProgram::give_up(FAKE_TASK).finish(FAKE_TASK);
+        if space.committed_pages() != 0 {
+            return Err("a program that was replaced counts");
+        }
+        space.count_committed(true);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "userspace/exec",
+    smoke_exec_old_program_counts_as_long_as_it_runs
 );
