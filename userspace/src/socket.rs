@@ -78,7 +78,7 @@ pub(crate) mod tcp_port;
 mod tstamp;
 mod udp_demux;
 mod udp_diag;
-mod ulp;
+pub(crate) mod ulp;
 pub(crate) mod xfrm;
 pub use af_alg::{AF_ALG, SOL_ALG};
 pub use can::{

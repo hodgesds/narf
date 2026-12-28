@@ -278,6 +278,23 @@ tunables! {
     /// `tcp_autocorking`: not 0, short writes go together while earlier segments wait in
     /// the device.
     autocorking = 1;
+    /// `tcp_retrans_collapse`: not 0, a segment that is sent again takes the small ones
+    /// after it along.
+    retrans_collapse = 1;
+    /// `tcp_stdurg`: not 0, the urgent pointer names the last urgent byte (RFC 1122) and
+    /// not the one after it.
+    stdurg = 0;
+    /// `tcp_migrate_req`: not 0, another listener of a `SO_REUSEPORT` group takes over the
+    /// connections of one that stops.
+    migrate_req = 0;
+    /// `tcp_early_demux`: not 0, the connection of a segment is looked up before its
+    /// route. It is looked up once here, and the outcome is the same.
+    early_demux = 1;
+    /// `tcp_fack`, `tcp_adv_win_scale` and `tcp_low_latency`: nothing goes by them any
+    /// more. The last one is that of the initial namespace everywhere.
+    fack = 0;
+    adv_win_scale = 1;
+    low_latency = 0;
     /// `tcp_moderate_rcvbuf`: not 0, the receive buffer grows with what the
     /// application reads in a round trip.
     moderate_rcvbuf = 1;

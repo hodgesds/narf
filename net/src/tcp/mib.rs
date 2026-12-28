@@ -154,6 +154,11 @@ pub enum Mib {
     MtuProbeFail,
     /// `TCPMTUPSuccess`: those that did.
     MtuProbeSuccess,
+    /// `TCPMigrateReqSuccess`: connections that another listener took over from one
+    /// that stopped (`tcp::migrate`).
+    MigrateReqSuccess,
+    /// `TCPMigrateReqFailure`: those for which it had stopped as well.
+    MigrateReqFailure,
     /// `TCPRetransFail`: retransmissions the device refused.
     RetransFail,
     /// `TCPSynRetrans`: SYNs and SYN-ACKs resent.
@@ -230,6 +235,8 @@ const NAMES: [&str; COUNT] = [
     "TCPAutoCorking",
     "TCPMTUPFail",
     "TCPMTUPSuccess",
+    "TCPMigrateReqSuccess",
+    "TCPMigrateReqFailure",
     "TCPRetransFail",
     "TCPSynRetrans",
     "TCPKeepAlive",

@@ -1925,6 +1925,23 @@ fn bound_to(listener: &Arc<IrqSafeSpinLock<Tcb>>) -> BoundTo {
     }
 }
 
+/// The other listeners of the `SO_REUSEPORT` group of `listener`.
+pub(super) fn others_of_group(
+    listener: &Arc<IrqSafeSpinLock<Tcb>>,
+) -> Vec<Arc<IrqSafeSpinLock<Tcb>>> {
+    let place = bound_to(listener);
+    let (net_ns_id, port) = {
+        let l = listener.lock();
+        (l.net_ns_id, l.local_port)
+    };
+    let mut group = match place.is_ipv6 {
+        true => listen_index6_group(net_ns_id, place.addr6, port),
+        false => listen_index_group(net_ns_id, place.addr, port),
+    };
+    group.retain(|other| !Arc::ptr_eq(other, listener) && bound_to(other) == place);
+    group
+}
+
 /// The listener of a `listen_index*_group` for a flow that arrived on `dif`
 /// (`inet_lhash2_lookup`, `compute_score`): one on the segment's own address
 /// before a wildcard, of those an AF_INET one before an AF_INET6 one, and of
@@ -2653,7 +2670,8 @@ fn reset_and_remove_child(arc: &Arc<IrqSafeSpinLock<Tcb>>, expected_parent: Opti
 
 /// `inet_csk_listen_stop`'s queue purge: every not-yet-accepted child
 /// of `listen_id` — SYN-RECEIVED, deferred-accept, and accept-queued —
-/// is reset and reaped. Accepted children have `parent_listener`
+/// is reset and reaped, unless another listener takes it over
+/// (`tcp::migrate`). Accepted children have `parent_listener`
 /// cleared and are untouched. Called from `remove_tcb` after the
 /// listener leaves the listen index (no new SYN can be routed to it)
 /// and `listen_stopped` is claimed (no in-flight SYN can claim a
@@ -2680,6 +2698,7 @@ fn purge_listener_children(listen_id: u32, accept_queue: &[u32]) {
             }
         }
     }
+    super::migrate::give_away(listen_id, &mut children, accept_queue);
     for child in &children {
         reset_and_remove_child(child, Some(listen_id));
     }
@@ -4397,23 +4416,21 @@ pub fn send_oob_errno(id: u32, buf: &[u8]) -> Result<usize, i32> {
         return send_errno(id, buf);
     }
     let arc = lookup_tcb(id).ok_or(errno::EPIPE as i32)?;
-    let n = send_errno(id, buf)?;
-    if n > 0 {
+    // `tcp_mark_urg` comes before `tcp_push`: the segment that carries the byte is
+    // to have the pointer. Only the whole buffer has the last byte.
+    let marked = {
         let mut t = arc.lock();
         let end = t
             .send_buf
             .unacked_head_seq
-            .wrapping_add(t.send_buf.len() as u32);
-        // Only mark when the whole buffer queued: a partial queue
-        // means the urgent (last) byte was not accepted yet.
-        if n == buf.len() {
-            t.urg_send_seq = Some(end.wrapping_sub(1));
-        }
+            .wrapping_add((t.send_buf.len() + buf.len()) as u32);
+        t.urg_send_seq.replace(end.wrapping_sub(1))
+    };
+    let sent = send_errno(id, buf);
+    if sent != Ok(buf.len()) {
+        arc.lock().urg_send_seq = marked;
     }
-    if n == buf.len() {
-        pump_send(&arc);
-    }
-    Ok(n)
+    sent
 }
 
 /// `recv(MSG_OOB)` on a wired connection (`tcp_recv_urg`): the held
@@ -8984,10 +9001,15 @@ fn tick_deferred_accept(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
 /// `tcp_urg`: record an URG segment's urgent byte/mark and owe
 /// SIGURG when the mark advances (#4124).
 fn note_urgent(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload: &[u8]) {
-    if hdr.flags & FLAG_URG == 0 || hdr.urgent_ptr == 0 {
+    if hdr.flags & FLAG_URG == 0 {
         return;
     }
-    let urg_seq = hdr.sequence.wrapping_add(u32::from(hdr.urgent_ptr) - 1);
+    // `tcp_check_urg`: the byte before the one that the pointer names, or that one as
+    // RFC 1122 has it with `net.ipv4.tcp_stdurg`.
+    let before = u32::from(!arc.lock().ctl.stdurg.is_on());
+    let urg_seq = hdr
+        .sequence
+        .wrapping_add(u32::from(hdr.urgent_ptr).saturating_sub(before));
     let idx = urg_seq.wrapping_sub(hdr.sequence) as usize;
     let Some(&byte) = payload.get(idx) else {
         return;

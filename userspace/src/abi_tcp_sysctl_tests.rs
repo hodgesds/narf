@@ -81,6 +81,13 @@ fn smoke_abi_tcp_sysctl_ranges() -> TestResult {
         ("ipv4/tcp_moderate_rcvbuf", U8),
         ("ipv4/tcp_no_metrics_save", U8),
         ("ipv4/tcp_no_ssthresh_metrics_save", (0, 1)),
+        ("ipv4/tcp_retrans_collapse", U8),
+        ("ipv4/tcp_stdurg", U8),
+        ("ipv4/tcp_early_demux", U8),
+        ("ipv4/tcp_fack", U8),
+        ("ipv4/tcp_migrate_req", (0, 1)),
+        ("ipv4/tcp_adv_win_scale", (-31, 31)),
+        ("ipv4/tcp_low_latency", INT),
         ("ipv4/tcp_base_mss", INT),
         ("ipv4/tcp_probe_threshold", INT),
         ("ipv4/tcp_probe_interval", (0, 4_294_967)),
@@ -211,6 +218,11 @@ fn smoke_abi_tcp_congestion_control_sysctls() -> TestResult {
         _ => Err("no socket"),
     };
     let checks = || -> Result<bool, &'static str> {
+        if value("ipv4/tcp_available_ulp")? != "espintcp tls"
+            || set("ipv4/tcp_available_ulp", "tls") != EACCES
+        {
+            return Err("tcp_available_ulp does not name the protocols");
+        }
         if value("ipv4/tcp_available_congestion_control")? != "reno cubic bbr"
             || set("ipv4/tcp_available_congestion_control", "reno") != EACCES
             || set("ipv4/tcp_congestion_control", "vegas\n") != ENOENT

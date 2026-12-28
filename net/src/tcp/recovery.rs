@@ -2007,7 +2007,7 @@ pub(crate) fn resend_len(t: &Tcb, seq: u32, mss: u32) -> u32 {
     for r in t.retx_queue.iter().filter(|r| seq_gt(r.end_seq(), seq)) {
         if len == 0 {
             len = r.end_seq().wrapping_sub(seq);
-        } else if r.sacked || len.saturating_add(r.len) > mss {
+        } else if r.sacked || len.saturating_add(r.len) > mss || !t.ctl.retrans_collapse.is_on() {
             break;
         } else {
             len = len.saturating_add(r.len);

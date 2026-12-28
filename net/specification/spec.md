@@ -2669,7 +2669,9 @@ a FIN arrives or its time is over; one that a SYN cookie opened has no such
 place and goes to the accept queue at once. Dead accept-queue ids are pruned by
 `accept`/`listen_has_pending`, and removing a listener (close, shutdown,
 disconnect) resets and reaps every not-yet-accepted child while accepted
-connections are untouched.
+connections are untouched. With `net.ipv4.tcp_migrate_req` another listener of its
+`SO_REUSEPORT` group takes the children over (`tcp::migrate`), those that wait for
+`accept` in their order.
 Data past a gap is held in `tcp::socket_buf::RecvBuf` as an ordered map of
 disjoint runs, each charged the memory it takes plus the 576 bytes of an skb's
 own structures (`SKB_TRUESIZE_OVERHEAD`). Together with the in-order data they
@@ -3537,7 +3539,9 @@ takes when it begins (`tcp::tunables::init_sock`: the bounds of its timeout,
 reordering, buffers, congestion control). A new namespace has Linux's defaults
 (`tcp_sk_init`), but the buffer sizes and the congestion control of the initial one.
 `tcp_mem` and `tcp_max_orphans` are one for the machine
-(`narf_lib::sysctl::ipv4`).
+(`narf_lib::sysctl::ipv4`). `tcp_fack`, `tcp_adv_win_scale` and `tcp_low_latency` are there and change
+nothing, as in Linux; `tcp_early_demux` is as well, since a segment's connection is
+looked up once either way. `tcp_ecn` is kept, and connections do without ECN.
 
 `narf_lib::sysctl::ipv4::init_memory_limits(free, all)` sets what goes by the memory
 of the machine as `tcp_init` does. Linux's table of established connections has a

@@ -159,6 +159,11 @@ pub(crate) fn install() {
         "ipv4/tcp_no_metrics_save", no_metrics_save, 0, U8_MAX;
         "ipv4/tcp_no_ssthresh_metrics_save", no_ssthresh_metrics_save, 0, 1;
         "ipv4/tcp_slow_start_after_idle", slow_start_after_idle, 0, U8_MAX;
+        "ipv4/tcp_retrans_collapse", retrans_collapse, 0, U8_MAX;
+        "ipv4/tcp_stdurg", stdurg, 0, U8_MAX;
+        "ipv4/tcp_early_demux", early_demux, 0, U8_MAX;
+        "ipv4/tcp_fack", fack, 0, U8_MAX;
+        "ipv4/tcp_migrate_req", migrate_req, 0, 1;
         "ipv4/tcp_min_tso_segs", min_tso_segs, 1, U8_MAX;
         "ipv4/tcp_tso_rtt_log", tso_rtt_log, 0, U8_MAX;
         "ipv4/tcp_tso_win_divisor", tso_win_divisor, 0, U8_MAX;
@@ -169,6 +174,7 @@ pub(crate) fn install() {
         "ipv4/tcp_syn_linear_timeouts", syn_linear_timeouts, 0, 127;
         "ipv4/tcp_ecn", ecn, 0, 2;
         // `proc_dointvec_minmax`.
+        "ipv4/tcp_adv_win_scale", adv_win_scale, -31, 31;
         "ipv4/tcp_min_snd_mss", min_snd_mss, 48, 65_535;
         "ipv4/tcp_mtu_probe_floor", mtu_probe_floor, 48, 65_535;
         "ipv4/tcp_pacing_ss_ratio", pacing_ss_ratio, 0, 1000;
@@ -216,6 +222,21 @@ pub(crate) fn install() {
     NetSysctl {
         path: "net/ipv4/tcp_available_congestion_control",
         read: |_| CONGESTION_CONTROLS.join(" ") + "\n",
+        write: |_, _| Err(FsError::ReadOnly),
+        append: None,
+    }
+    .register_for(Writers::Nowhere);
+    // The machine has it once (`ipv4_table`), and nothing goes by it any more.
+    NetSysctl {
+        path: "net/ipv4/tcp_low_latency",
+        read: |_| show(0, |own| &own.low_latency),
+        write: |_, text| store(0, text, INT_MIN, INT_MAX, |own| &own.low_latency),
+        append: None,
+    }
+    .register_for(Writers::InitialNamespace);
+    NetSysctl {
+        path: "net/ipv4/tcp_available_ulp",
+        read: |_| crate::socket::ulp::available_ulps() + "\n",
         write: |_, _| Err(FsError::ReadOnly),
         append: None,
     }
