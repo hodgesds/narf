@@ -363,6 +363,12 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     event (`XHCI_COMP_MODE_QUIRK`): their supervisor looks at the ports every
     2 s and resets such a port, until each port was in U0 once. A sleep or a
     controller reset starts that again.
+  - A port of a SuperSpeed hub hangs in SS.Inactive or in compliance mode
+    (`UsbHub::needs_warm_reset`, `hub_port_warm_reset_required`). Its reset is
+    a warm one then, also the next one if a hot reset left it so
+    (`hub_port_reset`). The walk over the ports of a hub frees a hanging port
+    without a device by itself, and has the device of any other one enumerated
+    again (`port_event`).
   - USB persist (`reset_resume`, Linux `usb_reset_and_verify_device`): a device
     whose port is off after the sleep, or whose controller or hub was reset,
     goes on as the same device if its `power/persist` allows it. So does one
@@ -372,7 +378,9 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     number with those from before (`usbdev::unchanged`,
     `descriptors_changed`). Without a serial number two devices of a kind look
     the same, as in Linux. Then its configuration is set again. A device that
-    fails any of this is disconnected, with all devices behind it.
+    fails any of this is disconnected, with all devices behind it. The speed
+    has to be the one from before, but a SuperSpeed device may come back faster
+    (`may_change_speed`, `hub_port_init`).
   - The device keeps its slot number and its generation
     (`Xhci::take_slot`, `Xhci::readdress_device`), so its records, its number,
     its sysfs entries and open usbfs files stay. Receipts of earlier transfers
@@ -420,9 +428,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     `reset_resume`. A controller other than xHCI has no USB persist, and every
     device behind it is enumerated again. If the
     medium of one logical unit was changed, all units of the device are bound
-    anew. A SuperSpeed device that comes back at the other SuperSpeed rate
-    counts as another device, and a hub port gets no warm reset. Of a module's
-    driver only the single transfers and the requests to its disks count as
+    anew. Of a module's driver only the single transfers and the requests to its disks count as
     work, unless its PM callback waits for more. The Wake-on-LAN setting of a
     USB NIC does not change its `power/wakeup`.
 - Which CPU: supervisors, class pumps without completions of their own and

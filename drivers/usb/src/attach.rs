@@ -1343,7 +1343,7 @@ impl Addressed {
                 None => dev.root_port,
                 Some(_) => crate::usb_sysfs_ext::port_on_parent(dev),
             },
-            speed: dev.speed,
+            speed: dev.speed(),
             route: dev.route,
             root_port: dev.root_port,
             parent_hub_slot: dev.parent_slot,
@@ -1951,7 +1951,7 @@ async fn settle_outcome(
     // types, by the boot protocol.
     if hid::raw::has_boot_keyboard(&usb)
         && boot_keyboard_authorized(xhci_dev.id(), slot_id)
-        && hid::try_bind_kbd_already_addressed(xhci_dev, slot_id, port, usb.speed, usb.hub_port())
+        && hid::try_bind_kbd_already_addressed(xhci_dev, slot_id, port, usb.speed(), usb.hub_port())
             .await
             .is_ok()
     {

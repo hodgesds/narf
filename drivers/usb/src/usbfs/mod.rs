@@ -325,7 +325,7 @@ impl Target {
 
     fn speed(&self) -> u32 {
         match self {
-            Target::Device(d) => speed_code(d.speed),
+            Target::Device(d) => speed_code(d.speed()),
             Target::RootHub(h) if h.usb3 => 5,
             Target::RootHub(_) => 3,
         }
@@ -820,7 +820,7 @@ impl UsbfsFile {
         let pipe: Option<Arc<dyn Pipe>> = match &target {
             Target::RootHub(_) => None,
             Target::Device(d) => {
-                let dev = crate::device::in_slot(d.controller, d.slot, d.root_port, d.speed)
+                let dev = crate::device::in_slot(d.controller, d.slot, d.root_port, d.speed())
                     .ok_or(FsError::NoDevice)?;
                 if dev.generation() != d.generation {
                     return Err(FsError::NoDevice);

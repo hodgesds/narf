@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux sources for this file:
 // - drivers/usb/core/hub.c (GPL-2.0): check_port_resume_type,
-//   wait_for_connected, finish_port_resume, usb_reset_and_verify_device.
+//   wait_for_connected, finish_port_resume, usb_reset_and_verify_device,
+//   hub_port_init.
 // - drivers/usb/core/driver.c (GPL-2.0): usb_resume_device,
 //   usb_resume_interface, unbind_marked_interfaces, rebind_marked_interfaces.
 // Linux kernel credits: see LICENSES.md.
@@ -34,7 +35,7 @@ use narf_time::Deadline;
 use crate::attach::{self, HUBS};
 use crate::hub::{self, UsbHub};
 use crate::usb_quirks::flags;
-use crate::usbdev::{self, Owner, UsbDev};
+use crate::usbdev::{self, Link, Owner, UsbDev};
 use crate::xhci::{PortSpeed, Route, Topology, Xhci, MAX_CONTROLLERS};
 use crate::{
     class_registry, control, hid, module_datapath, msc, usb_authorization, usb_port, usb_power,
@@ -151,6 +152,12 @@ fn decide(port: Port, above: Step, policy: Policy) -> Step {
     }
 }
 
+/// `hub_port_init`: "Don't allow speed changes at reset, except usb 3.0 to
+/// faster".
+fn may_change_speed(before: PortSpeed, now: PortSpeed) -> bool {
+    now == before || (before, now) == (PortSpeed::Super, PortSpeed::SuperPlus)
+}
+
 /// Whether the drivers of `dev` can go on after a reset. A device without a
 /// driver can as well: it keeps its `authorized`. usbfs is no driver here, its
 /// claims end with the reset, as in Linux.
@@ -233,25 +240,42 @@ impl Place {
         }
     }
 
-    /// `wait_for_connected`.
+    /// `hub_port_warm_reset_required`: the link hangs, so that the port may
+    /// not show its device before it is reset.
+    async fn hangs(&self, xhci: &Xhci) -> bool {
+        match self {
+            // [`run`] frees them all at once.
+            Self::Root(_) => false,
+            Self::Hub { hub, port, .. } => hub
+                .port_status(xhci, *port)
+                .await
+                .is_ok_and(|status| hub.needs_warm_reset(status)),
+        }
+    }
+
+    /// `wait_for_connected`, and what `check_port_resume_type` makes of a port
+    /// that shows no device.
     async fn wait_connected(&self, xhci: &Xhci, by: Deadline) -> bool {
         loop {
             if self.connected(xhci).await {
                 return true;
             }
             if by.expired() {
-                return false;
+                return self.hangs(xhci).await;
             }
             narf_time::sleep_ms(CONNECT_POLL_MS).await;
         }
     }
 
-    /// `hub_port_reset`. Gives the speed that the device has now.
-    async fn reset(&self, xhci: &Xhci) -> Option<PortSpeed> {
+    /// `hub_port_reset`. Gives the link that the device has now.
+    async fn reset(&self, xhci: &Xhci) -> Option<Link> {
         match self {
             Self::Root(port) => {
                 xhci.port_reset(*port).await.ok()?;
-                xhci.port_speed(*port)
+                Some(Link {
+                    speed: xhci.port_speed(*port)?,
+                    lanes: xhci.port_lanes(*port),
+                })
             }
             Self::Hub { hub, port, .. } => {
                 // The supervisor need not compare the device once more, unless
@@ -267,7 +291,8 @@ impl Place {
                     )
                     .await;
                 hub.port_reset(xhci, *port).await.ok()?;
-                hub.port_speed(xhci, *port).await.ok()
+                let (speed, lanes) = hub.port_link(xhci, *port).await.ok()?;
+                Some(Link { speed, lanes })
             }
         }
     }
@@ -365,9 +390,7 @@ async fn restore(xhci: &Xhci, dev: &UsbDev, connected_by: Deadline) -> bool {
             return false;
         }
         match place.reset(xhci).await {
-            Some(speed) if speed == dev.speed => {}
-            // LINUX-GAP: a SuperSpeed device that comes back at the other
-            // SuperSpeed rate may be the same.
+            Some(link) if may_change_speed(dev.speed(), link.speed) => dev.set_link(link),
             Some(_) => return false,
             None => continue,
         }
@@ -379,8 +402,8 @@ async fn restore(xhci: &Xhci, dev: &UsbDev, connected_by: Deadline) -> bool {
                 dev.slot,
                 dev.generation,
                 dev.root_port,
-                dev.speed,
-                place.topology(dev.speed),
+                dev.speed(),
+                place.topology(dev.speed()),
             )
             .await
             .is_ok();
@@ -439,7 +462,7 @@ async fn restart_hub(xhci: &Xhci, dev: &UsbDev, config: &[u8]) -> bool {
         return false;
     };
     let (_, _, protocol) = dev.class_triple();
-    let Ok(mut hub) = UsbHub::attach(xhci, dev.slot, iface, protocol, dev.speed, config).await
+    let Ok(mut hub) = UsbHub::attach(xhci, dev.slot, iface, protocol, dev.speed(), config).await
     else {
         return false;
     };
@@ -533,6 +556,10 @@ pub(crate) async fn run(xhci: &Xhci, kept: bool) {
         drop_all_but(xhci, &resets);
     }
 
+    if !steps.is_empty() {
+        // A USB 3 root port that hangs shows no device before that.
+        xhci.reset_stuck_ports().await;
+    }
     // The ports of all devices settle at the same time. Those of a hub do once
     // it has its power back.
     let mut connected_by = Deadline::after_ms(CONNECT_MS);

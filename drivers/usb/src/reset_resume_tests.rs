@@ -125,6 +125,32 @@ fn smoke_usb_persist_decision() -> TestResult {
 }
 kernel_test_in!("drivers/usb/reset-resume", smoke_usb_persist_decision);
 
+/// `hub_port_init`: a reset may make a SuperSpeed device faster. Any other
+/// change of the speed means another device.
+fn smoke_usb_persist_device_may_come_back_faster() -> TestResult {
+    use PortSpeed::{Full, High, Super, SuperPlus};
+    let allowed = [(High, High), (SuperPlus, SuperPlus), (Super, SuperPlus)];
+    let refused = [(SuperPlus, Super), (Full, High), (High, Super)];
+    if !allowed.iter().all(|&(was, is)| may_change_speed(was, is))
+        || refused.iter().any(|&(was, is)| may_change_speed(was, is))
+    {
+        return TestResult::Fail("the wrong change of the speed counts as the same device");
+    }
+    let disk = device(DISK, None, 0, 8);
+    disk.set_link(Link {
+        speed: SuperPlus,
+        lanes: (2, 2),
+    });
+    if disk.speed() != SuperPlus || disk.link().lanes != (2, 2) {
+        return TestResult::Fail("the device kept its old link");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/reset-resume",
+    smoke_usb_persist_device_may_come_back_faster
+);
+
 /// A device whose only interface is of `class`.
 fn device(slot: u8, parent_slot: Option<u8>, route: Route, class: u8) -> UsbDev {
     let config = alloc::vec![9, 2, 18, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 0, class, 0, 0, 0];

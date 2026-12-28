@@ -500,7 +500,7 @@ pub(crate) fn publish_hub_ports(dev: &Arc<UsbDev>, desc: &crate::hub::HubDescrip
         return;
     };
     let superspeed = matches!(
-        dev.speed,
+        dev.speed(),
         crate::xhci::PortSpeed::Super | crate::xhci::PortSpeed::SuperPlus
     );
     // hub_power_on_good_delay: at least 100 ms below a root hub.

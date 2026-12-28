@@ -467,7 +467,7 @@ struct Parent<'a> {
 
 impl<'a> Parent<'a> {
     fn of(dev: &'a UsbDev) -> Option<Self> {
-        let mut usb = crate::device::in_slot(dev.controller, dev.slot, dev.root_port, dev.speed)?;
+        let mut usb = crate::device::in_slot(dev.controller, dev.slot, dev.root_port, dev.speed())?;
         usb.set_ids(dev.vendor(), dev.product_id());
         let controller = crate::usb_sysfs::bus_addr_of(dev.controller)?;
         (usb.generation() == dev.generation).then(|| Self {

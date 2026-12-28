@@ -196,7 +196,7 @@ pub(crate) fn track(dev: &UsbDev) {
                 .configs
                 .first()
                 .is_some_and(|c| c.get(7).is_some_and(|a| a & 0x20 != 0)),
-        super_speed: matches!(dev.speed, PortSpeed::Super | PortSpeed::SuperPlus),
+        super_speed: matches!(dev.speed(), PortSpeed::Super | PortSpeed::SuperPlus),
         runtime_auto: None,
         delay_ms: AUTOSUSPEND_DELAY_S
             .load(Ordering::Relaxed)

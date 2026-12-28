@@ -161,8 +161,10 @@ fn smoke_bos_device_files() -> TestResult {
             config: 1,
         });
         dev.bos = bos;
-        dev.rx_lanes = lanes;
-        dev.tx_lanes = lanes;
+        dev.set_link(usbdev::Link {
+            speed,
+            lanes: (lanes, lanes),
+        });
         let dev = Arc::new(dev);
         publish_device_at(PCI, &dev);
         dev

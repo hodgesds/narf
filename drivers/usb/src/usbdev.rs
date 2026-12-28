@@ -71,6 +71,14 @@ struct DevState {
     alts: Vec<(u8, u8)>,
 }
 
+/// The link of a device: `udev->speed`, and its Rx and Tx lanes
+/// (`udev->rx_lanes`, `tx_lanes`). A reset may make a SuperSpeed one faster.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub speed: PortSpeed,
+    pub lanes: (u8, u8),
+}
+
 /// One addressed USB device.
 #[derive(Debug)]
 pub struct UsbDev {
@@ -85,7 +93,7 @@ pub struct UsbDev {
     pub route: Route,
     /// Linux `devpath`: root-hub port, then hub ports (`2.3`).
     pub devpath: String,
-    pub speed: PortSpeed,
+    link: IrqSafeSpinLock<Link>,
     /// Slot of the parent hub, `None` on a root port.
     pub parent_slot: Option<u8>,
     /// The 18-byte device descriptor.
@@ -95,9 +103,6 @@ pub struct UsbDev {
     /// The BOS descriptor set (`udev->bos`), read when bcdUSB is 0x0201
     /// or later.
     pub bos: Option<crate::bos::Bos>,
-    /// Lanes of the device's link (`udev->rx_lanes` / `tx_lanes`).
-    pub rx_lanes: u8,
-    pub tx_lanes: u8,
     pub manufacturer: Option<String>,
     pub product: Option<String>,
     pub serial: Option<String>,
@@ -113,6 +118,19 @@ impl UsbDev {
     /// `dev_name(&udev->dev)`: `busnum-devpath`.
     pub fn name(&self) -> String {
         format!("{}-{}", self.busnum, self.devpath)
+    }
+
+    pub fn link(&self) -> Link {
+        *self.link.lock()
+    }
+
+    /// The link that the device has after a reset.
+    pub(crate) fn set_link(&self, link: Link) {
+        *self.link.lock() = link;
+    }
+
+    pub fn speed(&self) -> PortSpeed {
+        self.link().speed
     }
 
     pub fn vendor(&self) -> u16 {
@@ -570,13 +588,14 @@ pub fn root_hub_record(hub: &RootHub) -> UsbDev {
         root_port: 0,
         route: 0,
         devpath: String::from("0"),
-        speed: crate::usb_sysfs::hcd_of(hub.controller).root_hub_speed(hub.usb3),
+        link: IrqSafeSpinLock::new(Link {
+            speed: crate::usb_sysfs::hcd_of(hub.controller).root_hub_speed(hub.usb3),
+            lanes: (1, 1),
+        }),
         parent_slot: None,
         descriptor,
         configs: alloc::vec![blob[18..].to_vec()],
         bos: None,
-        rx_lanes: 1,
-        tx_lanes: 1,
         manufacturer: None,
         product: None,
         serial: None,
@@ -763,13 +782,14 @@ pub async fn register(
         root_port: at.root_port,
         route: at.route,
         devpath: devpath(rh_port(xhci, at.root_port), at.route),
-        speed: at.speed,
+        link: IrqSafeSpinLock::new(Link {
+            speed: at.speed,
+            lanes: at.lanes,
+        }),
         parent_slot: at.parent_slot,
         descriptor,
         configs,
         bos,
-        rx_lanes: at.lanes.0,
-        tx_lanes: at.lanes.1,
         manufacturer,
         product,
         serial,
@@ -833,13 +853,14 @@ pub(crate) async fn register_legacy(
         root_port: at.root_port,
         route: at.route,
         devpath: devpath(at.root_port, at.route),
-        speed: at.speed,
+        link: IrqSafeSpinLock::new(Link {
+            speed: at.speed,
+            lanes: at.lanes,
+        }),
         parent_slot: at.parent_slot,
         descriptor,
         configs,
         bos,
-        rx_lanes: at.lanes.0,
-        tx_lanes: at.lanes.1,
         manufacturer,
         product,
         serial,
@@ -1044,13 +1065,14 @@ pub fn __spec_for_test(spec: UsbDevSpec) -> UsbDev {
         root_port: spec.root_port,
         route: spec.route,
         devpath: spec.devpath,
-        speed: spec.speed,
+        link: IrqSafeSpinLock::new(Link {
+            speed: spec.speed,
+            lanes: (1, 1),
+        }),
         parent_slot: None,
         descriptor: spec.descriptor,
         configs: spec.configs,
         bos: None,
-        rx_lanes: 1,
-        tx_lanes: 1,
         manufacturer: None,
         product: None,
         serial: None,
