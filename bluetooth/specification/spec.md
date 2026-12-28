@@ -306,7 +306,7 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `%llu`, from `ControllerInfo`), `hardware_error` (the last Hardware Error
   event's code, recorded by the pump), `device_id`, `device_list`,
   `blacklist`, `uuids` (unset / empty: mgmt has no command that fills
-  them), `blocked_keys`, `remote_oob`, `use_debug_keys` and `sc_only_mode` (`N`),
+  them), `blocked_keys`, `remote_oob`, `use_debug_keys`, `sc_only_mode` (`N`),
   `dev_class`, `identity`, `random_address`, `static_address` and
   `identity_resolving_keys` in `hci_debugfs.c`'s formats, from
   `ControllerInfo` and `mgmt::debug_state(index)`, and the tunable
@@ -482,7 +482,17 @@ identity and complete firmware/protocol enable before generic HCI commands.
   list of link keys, LTKs and IRKs that are not to be used,
   whether they are loaded, held already or handed out in a
   pairing. LOAD_LINK_KEYS replaces the link keys (debug
-  combination and blocked keys skipped).
+  combination and blocked keys and entries with no BR/EDR address or no
+  defined type skipped) and says whether debug keys are kept.
+  SET_DEBUG_KEYS (0x002e) says so too, which READ_INFO and NEW_SETTINGS
+  show as setting bit 12, and with 0x02 has this side pair with the debug
+  key pair of the specification itself: in SMP, and in the controller by
+  Write Simple Pairing Debug Mode (Vol 4 Part E §7.6.4) while it is powered
+  and does Simple Pairing. A key from a pairing in which either side used
+  that pair is a debug key: reported as one (LTK type 0x04; link key type
+  0x03, not to be stored), and dropped when the pairing ends unless debug
+  keys are kept. A kept LTK is in no sealed image, and a kept link key goes
+  with its link.
   Known limits: mgmt issues its HCI synchronously, so while the
   pump task is draining the same transport a completion can be
   consumed by the pump instead (a single command path via the
@@ -550,7 +560,7 @@ identity and complete firmware/protocol enable before generic HCI commands.
   authentication or encryption command fails the link the command was
   sent for, and no other; an HCI_Reset leaves none of them waiting. LOW asks nothing of an LE link;
   MEDIUM asks for encryption, HIGH for a key from an authenticated
-  pairing, FIPS also for P-256 and 16 bytes.
+  pairing, FIPS also for P-256 and 16 bytes. A BR/EDR debug key gives LOW.
   A BR/EDR Connection Request that names this controller's own address is
   rejected (Unacceptable BD_ADDR), and an all-zero link key is neither kept
   nor reported: the link ends (reason 0x05), as soon as it is up if the key
@@ -911,8 +921,10 @@ identity and complete firmware/protocol enable before generic HCI commands.
   its nonce, key pair and CSRK before its first PDU and fails
   (Pairing Failed 0x08) at the feature exchange when any is missing.
   Both roles refuse a peer key that is not on P-256 (0x08) or repeats
-  their own X coordinate (DHKey Check Failed, 0x0B) before they answer
-  it. A session overwrites its keys when it ends.
+  their own X coordinate (DHKey Check Failed, 0x0B; not with the debug
+  key pair of §2.3.5.6.1, `use_debug_key`) before they answer it, and note
+  in `debug_key` that one of the two keys is of that pair. A session
+  overwrites its keys when it ends.
 - **Bonding** (`bond_store` + pump SMP session): both roles negotiate
   bonding (both Bonding_Flags == 01) and Phase 3 key distribution
   (§3.6.1: IdKey + Sign, negotiated as the intersection of the two

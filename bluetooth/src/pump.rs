@@ -4924,6 +4924,7 @@ fn responder_bond(r: &Responder<NarfSmpCrypto>, peer_addr: [u8; 7]) -> Paired {
         rand: [0; 8],
         key_size: r.key_size,
         authenticated: r.method != smp::PairingMethod::JustWorks,
+        debug: r.debug_key,
         peer_irk: r.peer_irk,
         peer_identity_addr: r.peer_identity_addr,
         peer_csrk: r.peer_csrk,
@@ -4944,6 +4945,7 @@ fn initiator_bond(i: &Initiator<NarfSmpCrypto>, peer_addr: [u8; 7]) -> Paired {
         rand: [0; 8],
         key_size: i.key_size,
         authenticated: i.method != smp::PairingMethod::JustWorks,
+        debug: i.debug_key,
         peer_irk: i.peer_irk,
         peer_identity_addr: i.peer_identity_addr,
         peer_csrk: i.peer_csrk,
@@ -5091,6 +5093,9 @@ impl PumpCore {
             initiator.set_peer_oob(oob);
         }
         initiator.require_level(level);
+        if crate::mgmt::uses_debug_keys(self.index as u16) {
+            initiator.use_debug_key();
+        }
         let req = initiator.start();
         let conn = self
             .connection_mut(handle)
@@ -5432,7 +5437,9 @@ impl PumpCore {
     /// peer's identity and the keys to userspace (NEW_IRK, NEW_CSRK,
     /// NEW_LONG_TERM_KEY). A peer that has said who it is goes by its
     /// identity address from here on (Linux `smp_notify_keys`); an identity
-    /// that cannot be one is forgotten with its key.
+    /// that cannot be one is forgotten with its key. A debug key ends with
+    /// the pairing unless userspace has debug keys kept, and so does the key
+    /// that it has taken the place of (`smp_chan_destroy`).
     fn store_paired_bond(&mut self, conn_idx: usize, paired: Paired) {
         let Paired { mut bond, own_csrk } = paired;
         let on_air = self.connections[conn_idx].on_air;
@@ -5461,7 +5468,11 @@ impl PumpCore {
         if self.bonds.has_room_for(&bond.peer_addr) {
             crate::mgmt::new_csrks(self.index, &bond, own_csrk);
             crate::mgmt::new_long_term_key(self.index, &bond);
-            let _ = self.bonds.store(bond);
+            if bond.debug && !crate::mgmt::keeps_debug_keys(self.index as u16) {
+                let _ = self.bonds.forget(&bond.peer_addr);
+            } else {
+                let _ = self.bonds.store(bond);
+            }
             self.refresh_sealed_bonds();
         }
     }
@@ -6764,6 +6775,7 @@ impl PumpCore {
         let local = self.connections[conn_idx].own_on_air;
         let io = self.smp_io_capability();
         let oob = crate::mgmt::remote_oob(self.index as u16, &peer);
+        let debug = crate::mgmt::uses_debug_keys(self.index as u16);
         if pdu.code == smp::SMP_SECURITY_REQUEST {
             // Part H §3.6.7: the Peripheral asks the Central to
             // initiate security. The Security Request itself is
@@ -6775,6 +6787,9 @@ impl PumpCore {
             if let Some(oob) = oob {
                 initiator.set_peer_oob(oob);
             }
+            if debug {
+                initiator.use_debug_key();
+            }
             let req = initiator.start();
             self.connections[conn_idx].smp = Some(SmpSession::Initiator(initiator));
             self.queue_frame(handle, true, &BFrame::new(CID_SMP, req.encode()));
@@ -6785,6 +6800,9 @@ impl PumpCore {
         responder.required_level = self.central_answered(conn_idx).unwrap_or(BT_SECURITY_LOW);
         if let Some(oob) = oob {
             responder.set_peer_oob(oob);
+        }
+        if debug {
+            responder.use_debug_key();
         }
         self.connections[conn_idx].smp = Some(SmpSession::Responder(responder));
         true
@@ -19267,6 +19285,7 @@ mod tests {
             ediv: 0x1234,
             rand: [0x22; 8],
             authenticated: true,
+            debug: false,
             peer_irk: Some([0x33; 16]),
             peer_identity_addr: Some([0x00, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5]),
             peer_csrk: Some([0x44; 16]),
@@ -19279,6 +19298,7 @@ mod tests {
             ediv: 0,
             rand: [0; 8],
             authenticated: false,
+            debug: false,
             peer_irk: None,
             peer_identity_addr: None,
             peer_csrk: None,
@@ -19816,6 +19836,7 @@ mod tests {
             ediv: 0,
             rand: [0; 8],
             authenticated: false,
+            debug: false,
             peer_irk: None,
             peer_identity_addr: None,
             peer_csrk: None,
@@ -22231,6 +22252,7 @@ mod tests {
                     ediv: 0,
                     rand: [0; 8],
                     authenticated: false,
+                    debug: false,
                     peer_irk: None,
                     peer_identity_addr: None,
                     peer_csrk: None,
@@ -22430,6 +22452,7 @@ mod tests {
                 ediv: 0,
                 rand: [0; 8],
                 authenticated: false,
+                debug: false,
                 peer_irk: None,
                 peer_identity_addr: None,
                 peer_csrk: None,
@@ -23177,6 +23200,7 @@ mod tests {
                         ediv: 0,
                         rand: [0; 8],
                         authenticated: false,
+                        debug: false,
                         peer_irk: None,
                         peer_identity_addr: None,
                         peer_csrk: None,
@@ -23398,6 +23422,108 @@ mod tests {
         smoke_pump_security_request_refreshes_the_key
     );
 
+    /// Pair on `handle` with a peer that uses the debug key pair, up to the
+    /// encrypted link. No keys are handed out.
+    fn pair_with_debug_key(fake: &ScriptedTransport, handle: u16) -> Result<(), &'static str> {
+        smp888_replenish(fake, handle);
+        if smp_initiate_pairing(0, handle) != Some(Ok(())) {
+            return Err("the pairing did not start");
+        }
+        let features = [0x03, 0x00, 0x09, 16, 0x00, 0x00];
+        let mut public_key = smp::DEBUG_PUBLIC_X.to_vec();
+        public_key.extend_from_slice(&smp::DEBUG_PUBLIC_Y);
+        let acls = [
+            smp888_acl(handle, smp::SMP_PAIRING_RESPONSE, &features),
+            smp888_acl(handle, smp::SMP_PAIRING_PUBLIC_KEY, &public_key),
+        ];
+        let _ = smp888_step_acls(fake, &acls, handle);
+        // As after the last DHKey Check.
+        let ready = with_core(0, |core| {
+            match core.connection_mut(handle).and_then(|c| c.smp.as_mut()) {
+                Some(SmpSession::Initiator(i)) if i.state == smp::PairingState::WaitConfirm => {
+                    i.state = smp::PairingState::AuthComplete;
+                    true
+                }
+                _ => false,
+            }
+        });
+        if ready != Some(true) {
+            return Err("the debug public key was not taken");
+        }
+        fake.enqueue_event(smp888_encryption_change_event(handle, 0, 1));
+        let _ = pump_once(0);
+        Ok(())
+    }
+
+    /// The key of a pairing in which the peer used the debug key pair is
+    /// reported as a debug key and ends with the pairing, together with the
+    /// bond it took the place of, while the link goes on over it. SET_DEBUG_KEYS
+    /// has it kept, but in no sealed image, and has this side use the pair.
+    fn smoke_pump_debug_key_ends_with_its_pairing() -> TestResult {
+        let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(mgmt_capture_sink);
+        let result = run_fixture(|| {
+            test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+            let fake = Arc::new(ScriptedTransport::new());
+            let handle = gatt_client_bring_up_connected(fake.clone())?;
+            set_bondable(true);
+            let set_debug_keys = |mode: u8| {
+                let _ = crate::mgmt::handle(&mgmt_frame(0x002e, 0, &[mode]));
+            };
+            let peer = [0x00, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5];
+            for keep in [false, true] {
+                set_debug_keys(u8::from(keep));
+                let _ = store_bond(0, id_bond(peer, [0x5C; 16]));
+                MGMT_CAPTURED.lock().clear();
+                pair_with_debug_key(&fake, handle)?;
+                // NEW_LONG_TERM_KEY: the peer and its type, then the key's
+                // type, MGMT_LTK_P256_DEBUG.
+                let reported = MGMT_CAPTURED.lock().iter().any(|e| {
+                    e.len() > 14
+                        && e[..2] == [0x0a, 0x00]
+                        && e[7..13] == peer[1..]
+                        && e[13..15] == [0x01, 0x04]
+                });
+                if !reported {
+                    return Err("the key was not reported as a debug key");
+                }
+                if bond_count(0) != Some(usize::from(keep)) {
+                    return Err("a debug key was not kept as userspace says");
+                }
+                let link = link_state(0, handle).map(|s| (s.sec_level, s.key_size));
+                if link != Some((BT_SECURITY_MEDIUM, 16)) {
+                    return Err("the link does not have its key's level and size");
+                }
+            }
+            let lasting = with_core(0, |core| {
+                BondStore::decode(&core.bonds.encode()).map(|store| store.len())
+            });
+            if lasting != Some(Some(0)) {
+                return Err("an image of the bonds holds a debug key");
+            }
+
+            set_debug_keys(2);
+            smp888_replenish(&fake, handle);
+            if smp_initiate_pairing(0, handle) != Some(Ok(())) {
+                return Err("the pairing did not start");
+            }
+            let features = [0x03, 0x00, 0x09, 16, 0x00, 0x00];
+            let answer = smp888_acl(handle, smp::SMP_PAIRING_RESPONSE, &features);
+            let out = smp888_step_acls(&fake, &[answer], handle);
+            let mut own = alloc::vec![smp::SMP_PAIRING_PUBLIC_KEY];
+            own.extend_from_slice(&smp::DEBUG_PUBLIC_X);
+            own.extend_from_slice(&smp::DEBUG_PUBLIC_Y);
+            if out.last() != Some(&own) {
+                return Err("this side did not use the debug key pair");
+            }
+            Ok(())
+        });
+        if let Some(prev) = previous {
+            narf_filesystem::bluetooth::install_mgmt_event_sink(prev);
+        }
+        result
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_debug_key_ends_with_its_pairing);
+
     /// A peer's IRK, a private address made with it, and the identity the
     /// peer hands out with it (the sample of Vol 3 Part H Appendix D.7).
     const ID_IRK: [u8; 16] = [
@@ -23441,6 +23567,7 @@ mod tests {
             ediv: 0,
             rand: [0; 8],
             authenticated: false,
+            debug: false,
             peer_irk: None,
             peer_identity_addr: None,
             peer_csrk: None,

@@ -1378,6 +1378,58 @@ fn smoke_smp_key_size_is_agreed() -> TestResult {
 }
 kernel_test_in!("bluetooth/smp", smoke_smp_key_size_is_agreed);
 
+/// A pairing in which either side uses the debug key pair of the
+/// specification gives a debug key. This side uses it when it is told to,
+/// also against a peer that does the same.
+fn smoke_smp_debug_key_is_recognised() -> TestResult {
+    use crate::smp::{
+        Initiator, Pdu, Responder, DEBUG_PUBLIC_X, DEBUG_PUBLIC_Y, SMP_PAIRING_PUBLIC_KEY,
+        SMP_PAIRING_REQUEST, SMP_PAIRING_RESPONSE,
+    };
+
+    let mut payload = DEBUG_PUBLIC_X.to_vec();
+    payload.extend_from_slice(&DEBUG_PUBLIC_Y);
+    let debug = Pdu {
+        code: SMP_PAIRING_PUBLIC_KEY,
+        payload,
+    };
+    for (ours, theirs, want) in [
+        (false, false, false),
+        (false, true, true),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let peer_key = if theirs {
+            debug.clone()
+        } else {
+            gate_public_key(0x66)
+        };
+        let mut i = Initiator::new(GateCrypto::new(0xA0), [1; 7], [2; 7]);
+        let mut r = Responder::new(GateCrypto::new(0xB0), [1; 7], [2; 7]);
+        if ours {
+            i.use_debug_key();
+            r.use_debug_key();
+        }
+        let _ = i.start();
+        let own_key = match one(i.feed(&gate_features(SMP_PAIRING_RESPONSE))) {
+            Ok(pdu) => pdu,
+            Err(e) => return TestResult::Fail(e),
+        };
+        if (own_key == debug) != ours
+            || r.feed(&gate_features(SMP_PAIRING_REQUEST)).is_err()
+            || i.feed(&peer_key).is_err()
+            || r.feed(&peer_key).is_err()
+        {
+            return TestResult::Fail("the public keys were not exchanged as told");
+        }
+        if i.debug_key != want || r.debug_key != want {
+            return TestResult::Fail("a debug key was not told from another");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bluetooth/smp", smoke_smp_debug_key_is_recognised);
+
 /// Passkey Entry with both users typing, the initiator's first. Its
 /// confirm value waits for the responder's user, and the twenty rounds
 /// then give both sides one key.

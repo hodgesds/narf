@@ -335,6 +335,33 @@ pub fn cut_to_size(mut key: [u8; 16], size: u8) -> [u8; 16] {
     key
 }
 
+// ── The debug key pair (§2.3.5.6.1) ────────────────────────────────
+//
+// The specification publishes one P-256 key pair, so that a protocol
+// analyser can follow a pairing in which either side uses it. A key from
+// such a pairing is a debug key (Linux `SMP_FLAG_DEBUG_KEY`).
+
+/// The public half as it is sent, last octet first (Linux `debug_pk`).
+pub const DEBUG_PUBLIC_X: [u8; 32] = [
+    0xe6, 0x9d, 0x35, 0x0e, 0x48, 0x01, 0x03, 0xcc, 0xdb, 0xfd, 0xf4, 0xac, 0x11, 0x91, 0xf4, 0xef,
+    0xb9, 0xa5, 0xf9, 0xe9, 0xa7, 0x83, 0x2c, 0x5e, 0x2c, 0xbe, 0x97, 0xf2, 0xd2, 0x03, 0xb0, 0x20,
+];
+pub const DEBUG_PUBLIC_Y: [u8; 32] = [
+    0x8b, 0xd2, 0x89, 0x15, 0xd0, 0x8e, 0x1c, 0x74, 0x24, 0x30, 0xed, 0x8f, 0xc2, 0x45, 0x63, 0x76,
+    0x5c, 0x15, 0x52, 0x5a, 0xbf, 0x9a, 0x32, 0x63, 0x6d, 0xeb, 0x2a, 0x65, 0x49, 0x9c, 0x80, 0xdc,
+];
+/// The private half, first octet first as [`SmpCrypto`] takes it (Linux
+/// `debug_sk` in the opposite order).
+pub const DEBUG_PRIVATE: [u8; 32] = [
+    0x3f, 0x49, 0xf6, 0xd4, 0xa3, 0xc5, 0x5f, 0x38, 0x74, 0xc9, 0xb3, 0xe3, 0xd2, 0x10, 0x3f, 0x50,
+    0x4a, 0xff, 0x60, 0x7b, 0xeb, 0x40, 0xb7, 0x99, 0x58, 0x99, 0xb8, 0xa6, 0xcd, 0x3c, 0x1a, 0xbd,
+];
+
+/// Whether a public key is that of the debug key pair.
+fn is_debug_key(x: &[u8; 32], y: &[u8; 32]) -> bool {
+    *x == DEBUG_PUBLIC_X && *y == DEBUG_PUBLIC_Y
+}
+
 // ── PDU types ──────────────────────────────────────────────────────
 
 /// Pairing Request / Pairing Response payload (§3.5.1). Same shape
@@ -796,7 +823,13 @@ impl SessionSecrets {
     /// has all of its secrets or none of them.
     fn draw(crypto: &dyn SmpCrypto) -> Option<Self> {
         let nonce = crypto.rand128()?;
-        let (priv_key, pub_x, pub_y) = crypto.p256_keygen()?;
+        let (priv_key, pub_x, pub_y) = loop {
+            let pair = crypto.p256_keygen()?;
+            // As unlikely as it is.
+            if !is_debug_key(&pair.1, &pair.2) {
+                break pair;
+            }
+        };
         Some(Self {
             nonce,
             priv_key,
@@ -811,16 +844,18 @@ impl SessionSecrets {
 /// Like Linux's `smp_cmd_public_key`, an X coordinate equal to our own
 /// is refused whatever the method: the f4 commitments bind the two X
 /// coordinates, so they tell the two sides apart only while these
-/// differ.
+/// differ. With the debug key pair (`own_debug`) both sides may well
+/// have the same.
 fn agree_dh_key(
     crypto: &dyn SmpCrypto,
     own_priv: Option<&[u8; 32]>,
     own_x: &[u8; 32],
+    own_debug: bool,
     peer_x: &[u8; 32],
     peer_y: &[u8; 32],
 ) -> Result<[u8; 32], PairingError> {
     let own_priv = own_priv.ok_or(PairingError::NoEntropy)?;
-    if own_x == peer_x {
+    if !own_debug && own_x == peer_x {
         return Err(PairingError::OwnPublicKey);
     }
     crypto
@@ -967,6 +1002,8 @@ pub struct Initiator<C: SmpCrypto> {
     required_level: u8,
     /// How many octets of the key the two sides use.
     pub key_size: u8,
+    /// One of the two sides used the debug key pair.
+    pub debug_key: bool,
     /// Passkey for Passkey Entry (typed in, or generated for
     /// display). `None` until supplied or generated.
     passkey: Option<u32>,
@@ -1093,6 +1130,7 @@ impl<C: SmpCrypto> Initiator<C> {
             numeric_comparison: None,
             required_level: BT_SECURITY_LOW,
             key_size: MAX_ENC_KEY_SIZE,
+            debug_key: false,
             passkey: None,
             peer_oob: None,
             r_own: [0; 16],
@@ -1140,6 +1178,15 @@ impl<C: SmpCrypto> Initiator<C> {
     pub fn match_peer(&mut self, auth_req: u8) {
         self.required_level = level_asked_for(self.features.io_capability, auth_req);
         self.features.auth_req = (self.features.auth_req & !AUTH_MITM) | (auth_req & AUTH_MITM);
+    }
+
+    /// Use the debug key pair (Linux `HCI_USE_DEBUG_KEYS`). Set before
+    /// [`Self::start`].
+    pub fn use_debug_key(&mut self) {
+        self.priv_key = self.priv_key.map(|_| DEBUG_PRIVATE);
+        self.pub_x = DEBUG_PUBLIC_X;
+        self.pub_y = DEBUG_PUBLIC_Y;
+        self.debug_key = true;
     }
 
     /// Record the peer's OOB data (from mgmt ADD_REMOTE_OOB_DATA)
@@ -1437,6 +1484,7 @@ impl<C: SmpCrypto> Initiator<C> {
             &self.crypto,
             self.priv_key.as_ref(),
             &self.pub_x,
+            self.debug_key,
             &self.peer_pub_x,
             &self.peer_pub_y,
         ) {
@@ -1446,6 +1494,7 @@ impl<C: SmpCrypto> Initiator<C> {
                 return Err(e);
             }
         };
+        self.debug_key |= is_debug_key(&self.peer_pub_x, &self.peer_pub_y);
 
         match self.method {
             PairingMethod::PasskeyEntryInitiatorDisplays
@@ -1784,6 +1833,8 @@ pub struct Responder<C: SmpCrypto> {
     pub required_level: u8,
     /// How many octets of the key the two sides use.
     pub key_size: u8,
+    /// One of the two sides used the debug key pair.
+    pub debug_key: bool,
     /// What the initiator sent while our user was still being asked: its
     /// DHKey Check, or the first confirm value of the passkey rounds. It
     /// does not wait for our user, so this is taken up once they have
@@ -1911,6 +1962,7 @@ impl<C: SmpCrypto> Responder<C> {
             numeric_comparison: None,
             required_level: BT_SECURITY_LOW,
             key_size: MAX_ENC_KEY_SIZE,
+            debug_key: false,
             held: None,
             passkey: None,
             peer_oob: None,
@@ -1938,6 +1990,15 @@ impl<C: SmpCrypto> Responder<C> {
         self.features_local.responder_key_distribution = own;
         self.features_local.initiator_key_distribution = peers;
         self.own_identity = offer.own_identity;
+    }
+
+    /// Use the debug key pair (Linux `HCI_USE_DEBUG_KEYS`). Set before the
+    /// Pairing Request arrives.
+    pub fn use_debug_key(&mut self) {
+        self.priv_key = self.priv_key.map(|_| DEBUG_PRIVATE);
+        self.pub_x = DEBUG_PUBLIC_X;
+        self.pub_y = DEBUG_PUBLIC_Y;
+        self.debug_key = true;
     }
 
     /// Record the peer's OOB data (from mgmt ADD_REMOTE_OOB_DATA)
@@ -2197,6 +2258,7 @@ impl<C: SmpCrypto> Responder<C> {
             &self.crypto,
             self.priv_key.as_ref(),
             &self.pub_x,
+            self.debug_key,
             &self.peer_pub_x,
             &self.peer_pub_y,
         ) {
@@ -2206,6 +2268,7 @@ impl<C: SmpCrypto> Responder<C> {
                 return Err(e);
             }
         };
+        self.debug_key |= is_debug_key(&self.peer_pub_x, &self.peer_pub_y);
 
         if self.method == PairingMethod::OutOfBand {
             // The peer's OOB hash binds its public key to the

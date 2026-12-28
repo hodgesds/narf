@@ -281,8 +281,8 @@ impl PumpCore {
     /// Link Key Notification (§7.7.24, Linux `hci_link_key_notify_evt`):
     /// record the key, tell userspace (NEW_LINK_KEY, with whether to keep
     /// it), and mark keys that must not outlive the link. An all-zero key is
-    /// none, so the link ends and nothing is recorded. Debug keys are
-    /// reported but never kept.
+    /// none, so the link ends and nothing is recorded. A debug key is
+    /// reported, and dropped at once unless userspace has debug keys kept.
     fn on_link_key_notification(&mut self, n: &LinkKeyNotification) {
         let index = self.index as u16;
         // A pairing before the link is up has its record already.
@@ -314,7 +314,7 @@ impl PumpCore {
             pin_len,
         };
         crate::mgmt::new_link_key(self.index, &key, new.persistent);
-        if n.key_type == sec::LK_DEBUG_COMBINATION {
+        if new.stored_type == sec::LK_DEBUG_COMBINATION && !crate::mgmt::keeps_debug_keys(index) {
             crate::mgmt::forget_link_key(index, &n.bd_addr);
             return;
         }

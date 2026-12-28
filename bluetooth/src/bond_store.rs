@@ -115,6 +115,10 @@ pub struct Bond {
     /// does not gate LTK replies (the LTK Request match is
     /// address + EDIV/Rand, above).
     pub authenticated: bool,
+    /// The pairing used the debug key pair of the specification (Linux
+    /// `SMP_LTK_P256_DEBUG`). Such a bond lasts as long as the store: no
+    /// image holds one.
+    pub debug: bool,
     /// Peer's IRK from Identity Information, if distributed.
     pub peer_irk: Option<[u8; 16]>,
     /// Peer's identity address from Identity Address Information,
@@ -295,6 +299,7 @@ impl Bond {
                 ediv,
                 rand,
                 authenticated,
+                debug: false,
                 peer_irk,
                 peer_identity_addr,
                 peer_csrk,
@@ -396,15 +401,17 @@ impl BondStore {
         held
     }
 
-    /// Encode every bond as one versioned image (the on-disk
-    /// format): magic + version + count + one record per bond.
+    /// Encode every bond but those of debug keys, which need a new
+    /// pairing (Linux `load_long_term_keys`), as one versioned image (the
+    /// on-disk format): magic + version + count + one record per bond.
     /// Decoding is strict — see [`BondStore::decode`].
     pub fn encode(&self) -> Vec<u8> {
+        let lasting = || self.bonds.iter().filter(|b| !b.debug);
         let mut out = Vec::with_capacity(11 + self.bonds.len() * 61);
         out.extend_from_slice(BOND_IMAGE_MAGIC);
         out.push(BOND_IMAGE_VERSION);
-        out.extend_from_slice(&(self.bonds.len() as u16).to_le_bytes());
-        for bond in &self.bonds {
+        out.extend_from_slice(&(lasting().count() as u16).to_le_bytes());
+        for bond in lasting() {
             out.extend_from_slice(&bond.encode());
         }
         out

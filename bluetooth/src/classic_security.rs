@@ -94,10 +94,9 @@ pub const LK_AUTH_COMBINATION_P256: u8 = 0x08;
 
 // ── Link key store ──────────────────────────────────────────────────
 
-/// Most link keys one controller holds. Linux has no cap; this one
-/// bounds memory against remote-triggered pairings, and is far above
-/// what bluetoothd loads for a desktop.
-pub const MAX_LINK_KEYS: usize = 256;
+/// Most link keys one controller holds: as many as one LOAD_LINK_KEYS can
+/// carry (Linux `load_link_keys`, `max_key_count`).
+pub const MAX_LINK_KEYS: usize = (u16::MAX as usize - 3) / 25;
 
 /// One BR/EDR link key, in the shape mgmt `mgmt_link_key_info`
 /// carries it (address type is always BR/EDR).

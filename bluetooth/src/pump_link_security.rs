@@ -39,7 +39,7 @@ use super::{
     MAX_SERVICE_CHANNELS,
 };
 use crate::bond_store::FULL_KEY_SIZE;
-use crate::classic_security::{LinkKey, LK_AUTH_COMBINATION_P256};
+use crate::classic_security::{LinkKey, LK_AUTH_COMBINATION_P256, LK_DEBUG_COMBINATION};
 use crate::event::RemoteFeatures;
 use crate::gap::DISCONNECT_REASON_AUTH_FAILURE;
 use crate::l2cap::{self, BFrame, SignallingCommand, CID_SIGNALLING, CID_SMP};
@@ -225,11 +225,12 @@ impl Connection {
 
 /// The level a BR/EDR link key gives an encrypted link (Linux
 /// `hci_conn_security`): authenticated P-256 with AES-CCM is FIPS, any
-/// other authenticated key HIGH, an unauthenticated one MEDIUM. A key
-/// that was not kept (a debug key) gives no more than LOW.
+/// other authenticated key HIGH, an unauthenticated one MEDIUM. A debug
+/// key, kept or not, gives no more than LOW (`conn_set_key`).
 fn classic_key_level(key: Option<&LinkKey>, enabled: u8) -> u8 {
     match key {
         None => BT_SECURITY_LOW,
+        Some(k) if k.key_type == LK_DEBUG_COMBINATION => BT_SECURITY_LOW,
         Some(k) if k.key_type == LK_AUTH_COMBINATION_P256 && enabled == ENCRYPTED_AES_CCM => {
             BT_SECURITY_FIPS
         }

@@ -19,9 +19,10 @@
 //!   first.
 //! - `remote_oob` (0400): ADD_REMOTE_OOB_DATA's LE (P-256) data, `present`
 //!   2 and zero P-192 values as `hci_add_remote_oob_data` keeps an LE entry.
-//! - `use_debug_keys`, `sc_only_mode` (0444): `N` — NARF has no
-//!   SET_DEBUG_KEYS and refuses SC-only mode (`HCI_USE_DEBUG_KEYS` and
-//!   `HCI_SC_ONLY` are never set).
+//! - `use_debug_keys` (0444): `Y` when SET_DEBUG_KEYS has this side pair with
+//!   the debug key pair (`HCI_USE_DEBUG_KEYS`).
+//! - `sc_only_mode` (0444): `N` — SC-only mode is refused (`HCI_SC_ONLY` is
+//!   never set).
 //! - `dev_class` (0444): the Class of Device (`0x%.2x%.2x%.2x`).
 //! - `identity` (0400): `hci_copy_identity_address`, the local IRK and the
 //!   current RPA; `random_address`, `static_address` (0444).
@@ -212,7 +213,11 @@ const FILES: [(&str, u16, Show); 14] = [
     }),
     ("use_debug_keys", 0o444, |i, out| {
         live(i)?;
-        out.push_str("N\n");
+        out.push_str(if crate::mgmt::uses_debug_keys(i as u16) {
+            "Y\n"
+        } else {
+            "N\n"
+        });
         Ok(())
     }),
     ("sc_only_mode", 0o444, |i, out| {
