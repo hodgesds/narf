@@ -230,7 +230,7 @@ pub unsafe fn copy_user_guarded(dst: *mut u8, src: *const u8, len: usize) -> Res
 /// The aarch64 analogue of `crate::x86_64::smap::cmpxchg_user_guarded`, and
 /// the atomic half of `FUTEX_WAKE_OP`. Linux implements that op with a real
 /// exclusive-monitor sequence (`arch/arm64/include/asm/futex.h` — `ldxr` /
-/// `stxr` with `_ASM_EXTABLE` fixups); a plain load followed by a plain
+/// `stlxr` with `_ASM_EXTABLE` fixups); a plain load followed by a plain
 /// store lets two CPUs racing on one futex word silently lose updates.
 ///
 /// Returns the word actually observed at `uaddr`: equal to `old` means the
@@ -248,6 +248,26 @@ pub unsafe fn copy_user_guarded(dst: *mut u8, src: *const u8, len: usize) -> Res
 /// - `uaddr` may be an arbitrary (even hostile) user pointer — surviving it
 ///   is the point of this helper.
 pub unsafe fn cmpxchg_user_guarded(uaddr: *mut u32, old: u32, new: u32) -> Result<u32, ()> {
+    loop {
+        // SAFETY: forwarded caller contract.
+        if let Some(observed) = unsafe { try_cmpxchg_user_guarded(uaddr, old, new)? } {
+            return Ok(observed);
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// `FUTEX_MAX_LOOPS`: how often the exchange is tried with interrupts masked. A
+/// thread on another CPU that keeps writing the word can fail it any number of
+/// times.
+const CMPXCHG_MAX_LOOPS: u32 = 128;
+
+/// One masked round of [`cmpxchg_user_guarded`] (`futex_atomic_cmpxchg_inatomic`);
+/// `None` when it gave up.
+///
+/// # Safety
+/// As [`cmpxchg_user_guarded`].
+unsafe fn try_cmpxchg_user_guarded(uaddr: *mut u32, old: u32, new: u32) -> Result<Option<u32>, ()> {
     // Save DAIF.I, then mask IRQs: no context switch may run while the
     // probe is armed (single per-CPU slot). Mirrors `copy_user_guarded`.
     let daif: u64;
@@ -272,6 +292,8 @@ pub unsafe fn cmpxchg_user_guarded(uaddr: *mut u32, old: u32, new: u32) -> Resul
     probe::arm(recovery);
 
     let observed: u32;
+    // The status of the last store: 0 if it landed, or none was tried.
+    let mut failed: u32 = 0;
     compiler_fence(Ordering::SeqCst);
     // SAFETY: `uaddr` may fault; on an unrecoverable abort the handler sets
     // ELR to `98:`, whose `clrex` drops any exclusive reservation the
@@ -279,24 +301,32 @@ pub unsafe fn cmpxchg_user_guarded(uaddr: *mut u32, old: u32, new: u32) -> Resul
     // guarantee the monitor is cleared). `observed` is then undefined, but
     // `caught.fired` below discards it and returns Err. A healable abort
     // heals first and the `eret` re-executes the faulting instruction; the
-    // `stxr` can still fail spuriously afterwards, which the retry handles.
+    // `stlxr` can still fail spuriously afterwards, which the retry handles.
+    //
+    // The store releases and the `dmb` follows it: a waiter that reads the
+    // new value on another CPU sees everything before, and the kernel's next
+    // look at its own state is after the exchange.
     unsafe {
         asm!(
             "1:",
             "ldxr {obs:w}, [{p}]",
             "cmp {obs:w}, {o:w}",
             "b.ne 98f",
-            "stxr {st:w}, {n:w}, [{p}]",
-            // A spurious stxr failure re-reads rather than reporting a
-            // mismatch, so `observed == old` always means the store landed.
-            "cbnz {st:w}, 1b",
+            "stlxr {st:w}, {n:w}, [{p}]",
+            "cbz {st:w}, 2f",
+            "subs {loops:w}, {loops:w}, #1",
+            "b.ne 1b",
+            "b 98f",
+            "2:",
+            "dmb ish",
             "98:",
             "clrex",
             p = in(reg) uaddr,
             o = in(reg) old,
             n = in(reg) new,
             obs = out(reg) observed,
-            st = out(reg) _,
+            st = inout(reg) failed,
+            loops = inout(reg) CMPXCHG_MAX_LOOPS => _,
             options(nostack),
         );
     }
@@ -316,7 +346,7 @@ pub unsafe fn cmpxchg_user_guarded(uaddr: *mut u32, old: u32, new: u32) -> Resul
     if caught.fired {
         return Err(());
     }
-    Ok(observed)
+    Ok((failed == 0).then_some(observed))
 }
 
 /// One aligned, fault-contained user qword load-acquire or store-release.

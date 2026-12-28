@@ -283,26 +283,13 @@ _start:
      * Kernel-mode SIMD use still requires lazy FPU-state save/restore
      * at the trap prologue once Stage 3 adds context switches; Stage 2
      * single-task just needs the access to not trap.
+     *
+     * The whole register is written: SVE and SME (ZEN, SMEN) and the trace
+     * registers (TTA) have UNKNOWN reset values, and a user task that moves
+     * must find the same traps on every CPU. smp_entry.S writes the same.
      */
-    mrs  x0, cpacr_el1
-    orr  x0, x0, #(3 << 20)
+    mov  x0, #(3 << 20)
     msr  cpacr_el1, x0
-    isb
-
-    /* Enable Allocation Tag Access at EL1 (SCTLR_EL1.ATA, bit 43).
-     *
-     * ATA=1 makes `GCR_EL1`, `TFSR_EL1`, and the MTE tag-memory
-     * instructions (STG/LDG/IRG/...) accessible at EL1; without it
-     * they #UD. Only takes effect on CPUs that actually support MTE
-     * L2 — gated at boot by the feature probe below.
-     *
-     * Does NOT enable tag checking itself (SCTLR_EL1.TCF stays at
-     * its reset value = Ignore). Actual check-mode enable pairs
-     * with tag storage in Stage 3.
-     */
-    mrs  x0, sctlr_el1
-    orr  x0, x0, #(1 << 43)
-    msr  sctlr_el1, x0
     isb
 
     /* Paint the boot stack and the guard below it, so the kernel can tell how
@@ -645,6 +632,41 @@ _start:
 
     dsb sy
 
+    /* ── Caches, before SCTLR_EL1.C turns the data cache on ──
+     *
+     * With the MMU off every store above went to memory, and a line some
+     * firmware left in the cache, or this CPU fetched speculatively, would hide
+     * it as soon as accesses are cacheable. So the whole running image is
+     * invalidated to the PoC once the last store is done (Linux
+     * `primary_entry` does it for the tables head.S wrote).
+     *
+     * Entered with the MMU on (UEFI) it is the other way round: the stores
+     * are in the cache and must stay. There `.boot` is cleaned to the PoC,
+     * because every AP runs it with its MMU off. */
+    mrs  x5, ctr_el0
+    ubfx x5, x5, #16, #4
+    mov  x6, #4
+    lsl  x6, x6, x5                     /* smallest D-cache line in bytes */
+    sub  x7, x6, #1
+    ldr  x3, =__kernel_start
+    add  x3, x3, x21
+    bic  x3, x3, x7
+    mrs  x0, sctlr_el1
+    tbnz x0, #0, 2f
+    ldr  x4, =__kernel_end
+    add  x4, x4, x21
+1:  dc   ivac, x3
+    add  x3, x3, x6
+    cmp  x3, x4
+    b.lo 1b
+    b    3f
+2:  ldr  x4, =__boot_end                /* x21 is 0 on this path */
+1:  dc   civac, x3
+    add  x3, x3, x6
+    cmp  x3, x4
+    b.lo 1b
+3:  dsb  sy
+
     /* MAIR_EL1: Attr0 = Normal WB (0xFF), Attr1 = Device nGnRE (0x04),
      * Attr2 = Normal WB Tagged (0xF0), Attr3 = Normal Non-cacheable (0x44,
      * Linux MAIR_ATTR_NORMAL_NC, the pgprot_writecombine target), Attr4 =
@@ -681,7 +703,8 @@ _start:
     orr  x0, x0, #(1 << 8)      /* IRGN0 */
     orr  x0, x0, #(1 << 24)     /* IRGN1 */
     orr  x0, x0, #(2 << 30)     /* TG1=4KB */
-    mov  x1, #0x62              /* IPS=40-bit, TBI0=1, TBI1=1 */
+    mov  x1, #0x72              /* IPS=40-bit, AS=1 (16-bit ASIDs, ignored
+                                 * by a CPU with 8), TBI0=1, TBI1=1 */
     orr  x0, x0, x1, lsl #32
     msr  tcr_el1, x0
     isb
@@ -698,12 +721,27 @@ _start:
     dsb  sy
     isb
 
-    /* Enable MMU */
-    mrs  x0, sctlr_el1
-    orr  x0, x0, #0x1           /* M=1 */
-    orr  x0, x0, #0x1000        /* I=1 */
+    /* Whatever ran before may have left translations (Linux `__cpu_setup`). */
+    tlbi vmalle1
+    dsb  nsh
+    isb
+
+    /* Enable the MMU and both caches: NARF_SCTLR_EL1_MMU_OFF (el2.S) with M,
+     * C, I and ATA (0x80030d5183d, `sysreg::SCTLR_EL1_BOOT`). The whole
+     * register is written, not or-ed into what firmware left: a kernel
+     * context carries its SCTLR_EL1 from CPU to CPU, so all CPUs must hold the
+     * same value, as Linux's INIT_SCTLR_EL1_MMU_ON gives them.
+     *
+     * ATA (bit 43) makes GCR_EL1, TFSR_EL1 and the tag instructions work at
+     * EL1 on a CPU with MTE. Tag checking itself stays off (TCF = 0). */
+    movz x0, #0x183d
+    movk x0, #0x30d5, lsl #16
+    movk x0, #0x0800, lsl #32
     msr  sctlr_el1, x0
-    dsb  sy
+    isb
+    /* Drop instructions fetched from the PoC before this (Linux `set_sctlr`). */
+    ic   iallu
+    dsb  nsh
     isb
 
     /* Jump to Virtual.
