@@ -1356,20 +1356,27 @@ const MB_REGISTER_GLOBAL_EXPEDITED: u64 = 1 << 2;
 const MB_PRIVATE_EXPEDITED: u64 = 1 << 3;
 const MB_REGISTER_PRIVATE_EXPEDITED: u64 = 1 << 4;
 const MB_PRIVATE_EXPEDITED_SYNC_CORE: u64 = 1 << 5;
+const MB_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: u64 = 1 << 6;
 const MB_PRIVATE_EXPEDITED_RSEQ: u64 = 1 << 7;
 const MB_GET_REGISTRATIONS: u64 = 1 << 9;
 const MB_FLAG_CPU: u64 = 1 << 0;
 
+/// The SYNC_CORE pair, which aarch64 has and x86_64 does not (no
+/// `sync_core_before_usermode`).
+const MB_SYNC_CORE: u64 = MB_PRIVATE_EXPEDITED_SYNC_CORE | MB_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE;
+const MB_HAS_SYNC_CORE: bool = cfg!(target_arch = "aarch64");
+
 /// The mask this configuration must report: every command except QUERY,
-/// minus the SYNC_CORE and RSEQ pairs (no `sync_core_before_usermode`, and
-/// `rseq(2)` is -ENOSYS). Matches Linux's `MEMBARRIER_CMD_BITMASK` with
-/// both CONFIGs off.
+/// minus the RSEQ pair (`rseq(2)` is -ENOSYS) and, where the architecture has
+/// none, the SYNC_CORE pair. Matches Linux's `MEMBARRIER_CMD_BITMASK` with
+/// those CONFIGs off.
 const MB_SUPPORTED: u64 = MB_GLOBAL
     | MB_GLOBAL_EXPEDITED
     | MB_REGISTER_GLOBAL_EXPEDITED
     | MB_PRIVATE_EXPEDITED
     | MB_REGISTER_PRIVATE_EXPEDITED
-    | MB_GET_REGISTRATIONS;
+    | MB_GET_REGISTRATIONS
+    | if MB_HAS_SYNC_CORE { MB_SYNC_CORE } else { 0 };
 
 fn membarrier(cmd: u64, flags: u64) -> Option<i64> {
     call(Syscall::Membarrier.raw(), a1(cmd, flags))
@@ -1389,14 +1396,19 @@ fn smoke_abi_sched_membarrier_query_pos() -> TestResult {
             Some(v) if v == expect => {}
             _ => return Err("membarrier QUERY reported the wrong supported mask"),
         }
-        // The two unsupported pairs must be absent from the mask AND
+        // An unsupported pair must be absent from the mask AND
         // rejected when issued — Linux's CONFIG-off shape. A mask that
-        // advertised them would send a JIT down a path that never
+        // advertised it would send a JIT down a path that never
         // serializes.
-        if expect as u64 & (MB_PRIVATE_EXPEDITED_SYNC_CORE | MB_PRIVATE_EXPEDITED_RSEQ) != 0 {
-            return Err("QUERY advertised SYNC_CORE/RSEQ, which are not implemented");
-        }
-        for cmd in [MB_PRIVATE_EXPEDITED_SYNC_CORE, MB_PRIVATE_EXPEDITED_RSEQ] {
+        let missing: &[u64] = if MB_HAS_SYNC_CORE {
+            &[MB_PRIVATE_EXPEDITED_RSEQ]
+        } else {
+            &[MB_PRIVATE_EXPEDITED_SYNC_CORE, MB_PRIVATE_EXPEDITED_RSEQ]
+        };
+        for &cmd in missing {
+            if expect as u64 & cmd != 0 {
+                return Err("QUERY advertised a command that is not implemented");
+            }
             match membarrier(cmd, 0) {
                 Some(v) if v == EINVAL => {}
                 _ => return Err("an unadvertised membarrier command must be -EINVAL"),
@@ -1523,6 +1535,37 @@ kernel_test_in!(
     "syscall_abi",
     smoke_abi_sched_membarrier_registration_gates_expedited
 );
+
+/// SYNC_CORE has a registration of its own: the plain one does not let it in.
+fn smoke_abi_sched_membarrier_sync_core() -> TestResult {
+    with_setup(|| {
+        if !MB_HAS_SYNC_CORE || !narf_lib::smp::remote_barrier_available() {
+            return Ok(());
+        }
+        install_test_address_space()?;
+        if membarrier(MB_REGISTER_PRIVATE_EXPEDITED, 0) != Some(0) {
+            return Err("REGISTER_PRIVATE_EXPEDITED should succeed");
+        }
+        if membarrier(MB_PRIVATE_EXPEDITED_SYNC_CORE, 0) != Some(EPERM) {
+            return Err("SYNC_CORE without its own registration must be -EPERM");
+        }
+        if membarrier(MB_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, 0) != Some(0) {
+            return Err("REGISTER_PRIVATE_EXPEDITED_SYNC_CORE should succeed");
+        }
+        if membarrier(MB_PRIVATE_EXPEDITED_SYNC_CORE, 0) != Some(0) {
+            return Err("SYNC_CORE after registration should succeed");
+        }
+        if membarrier(MB_PRIVATE_EXPEDITED_SYNC_CORE, 1) != Some(EINVAL) {
+            return Err("SYNC_CORE takes no flags");
+        }
+        let both = (MB_REGISTER_PRIVATE_EXPEDITED | MB_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE) as i64;
+        if membarrier(MB_GET_REGISTRATIONS, 0) != Some(both) {
+            return Err("GET_REGISTRATIONS should report both private registrations");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_sched_membarrier_sync_core);
 
 fn smoke_abi_sched_membarrier_global_needs_no_mm() -> TestResult {
     with_setup(|| {
