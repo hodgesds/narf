@@ -10,7 +10,7 @@
 //!     name in the get/list/remove cores, ERANGE on an undersized *get*
 //!     buffer (the first file only pins ERANGE on the *list* path), and the
 //!     XATTR_CREATE/XATTR_REPLACE flag branches (EEXIST / ENODATA).
-//!   - name_to_handle_at: EINVAL (empty path), EFAULT (bad handle buf),
+//!   - name_to_handle_at: ENOENT (empty path), EFAULT (bad handle buf),
 //!     EOVERFLOW (caller capacity smaller than the handle).
 //!   - open_by_handle_at: EINVAL (right handle type, zero handle_bytes),
 //!     EFAULT (unreadable handle pointer).
@@ -820,7 +820,8 @@ kernel_test_in!("syscall_abi", smoke_abi_fsx2_name_to_handle_at_einval_neg);
 // ── name_to_handle_at: EOVERFLOW when the handle does not fit ─────────
 //
 // `do_sys_name_to_handle`: a buffer that is too small gets the size of the
-// handle and FILEID_INVALID with -EOVERFLOW, and one of that size is enough.
+// handle and FILEID_INVALID with -EOVERFLOW, and one of that size is enough. The
+// mount id is told in both cases.
 // Eight bytes hold a handle of cgroupfs, which is the inode number alone
 // (smoke_abi_fsx_name_to_handle_at_cgroup_dir_id), but none of tmpfs, which has
 // a generation too.
@@ -832,15 +833,22 @@ fn smoke_abi_fsx2_name_to_handle_at_overflow_neg() -> TestResult {
         let encode = |room: u32| {
             let mut handle = [0u8; 8 + 128];
             handle[0..4].copy_from_slice(&room.to_ne_bytes());
-            let args = a3(0, path.as_ptr() as u64, handle.as_mut_ptr() as u64, 0);
+            let mut mount_id = [0u8; 4];
+            let args = a3(
+                0,
+                path.as_ptr() as u64,
+                handle.as_mut_ptr() as u64,
+                mount_id.as_mut_ptr() as u64,
+            );
             let result = call(Syscall::NameToHandleAt.raw(), args);
+            let result = result.filter(|_| i32::from_ne_bytes(mount_id) > 0);
             let word = |at: usize| u32::from_ne_bytes(handle[at..at + 4].try_into().unwrap());
             (result, word(0), word(4))
         };
         for room in [2, 8] {
             let (result, needed, kind) = encode(room);
             if result != Some(EOVERFLOW) {
-                return Err("name_to_handle_at with too-small capacity must return -EOVERFLOW");
+                return Err("want -EOVERFLOW and the mount id for a handle that does not fit");
             }
             if needed <= room || kind != FILEID_INVALID {
                 return Err("name_to_handle_at EOVERFLOW should report the required size");
