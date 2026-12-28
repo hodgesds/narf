@@ -820,6 +820,23 @@ fn arms2_pte_and_ste_encodings() -> TestResult {
     {
         return TestResult::Fail("ArmS2 perms/present decode");
     }
+    // Registers, as `IOMMU_WRITE | IOMMU_NOEXEC | IOMMU_MMIO` has them:
+    // MemAttr Device (1<<2), SH outer.
+    let doorbell = crate::iommu::msi_page_at(0x0809_0040);
+    let leaf = fmt.leaf_entry(doorbell.start, doorbell.perms);
+    let want =
+        0b11 | (0x1 << 2) | (0b10 << 6) | (0b10 << 8) | (1 << 10) | (0b11u64 << 53) | 0x0809_0000;
+    if leaf != want
+        || fmt.leaf_perms(leaf) != doorbell.perms
+        || (doorbell.start, doorbell.end) != (0x0809_0000, 0x0809_1000)
+    {
+        return TestResult::Fail("ArmS2 leaf entry of a doorbell");
+    }
+    // A unit that is told its mappings is told again that these are registers.
+    let told = PageTableFormat::Virtio;
+    if told.leaf_perms(told.leaf_entry(doorbell.start, doorbell.perms)) != doorbell.perms {
+        return TestResult::Fail("the bookkeeping entry forgot that it is a register");
+    }
     let ste = crate::smmuv3::ste_words(0x1234, 0x4000_0000);
     // Dword0: V | CFG=S2_TRANS (6<<1). Dword2: VMID | VTCR<<32 |
     // S2AA64 | S2PTW | S2R. Dword3: S2TTB.

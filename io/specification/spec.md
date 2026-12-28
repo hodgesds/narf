@@ -384,7 +384,8 @@ pub trait IommuHw: Send + Sync {                      // one per unit type
     /// Invalidate + completion wait; Ok = no cached translation survives.
     fn flush_iotlb(&self, domain_id: u16, iova: u64, len: u64) -> Result<(), IoError>;
     fn sync_map(&self, domain_id: u16, iova: u64, len: u64) -> Result<(), IoError>; // default Ok
-    /// IVMD unity / RMRR ranges; attach maps them 1:1 first. Default empty.
+    /// IVMD unity / RMRR / RMR ranges, and the interrupt doorbell where the
+    /// unit translates it; attach maps them 1:1 first. Default empty.
     fn direct_mappings(&self, bdf: Bdf) -> Vec<DirectMapping>;
     /// What bdf cannot use for DMA (get_resv_regions). Default empty.
     fn reserved_ranges(&self, bdf: Bdf) -> Result<Vec<ReservedRange>, IoError>;
@@ -398,6 +399,9 @@ pub trait IommuHw: Send + Sync {                      // one per unit type
 }
 pub struct DirectMapping { pub start: u64, pub end: u64, pub perms: IommuPerms } // [start, end)
 pub struct ReservedRange { pub start: u64, pub last: u64, pub msi: bool }        // [start, last]
+/// The ITS doorbell page, which arm-smmu-v3 and virtio-iommu put in
+/// direct_mappings (Linux IOMMU_RESV_SW_MSI). None without an ITS and on x86_64.
+pub fn msi_page() -> Option<DirectMapping>;       // perms WRITE | MMIO
 pub enum IoError { /* … */ Timeout }              // invalidation did not complete
 pub const PER_DOMAIN_CMDLINE_KEY: &str = "iommu.passthrough";
 // Default true (translated, #4014). Last recognised token wins:
@@ -822,6 +826,13 @@ the allocating APIs.
   devicetree `iommus` property; `bus/` exposes a StreamID lookup by
   BDF. NARF does not synthesize StreamIDs — they are device-tree
   facts.
+  An IORT ID mapping names its SMMU by the offset of the node, covers one ID
+  more than its count field says, and a range that ends where another begins is
+  one shorter (`iort_id_map`).
+- **An attached stream reaches, 1:1, the page of the ITS doorbell** (as
+  registers, write only), since the SMMU translates interrupt messages too,
+  **and the memory that an IORT RMR node reserves for it**. A stream that is
+  not attached is blocked, reserved memory or not.
 - DMA coherency: `narf_bus::dma::configure` reads `dma-coherent` /
   `dma-noncoherent` (host bridge node for PCI); non-coherent devices use
   `alloc_coherent_for` and a reserved Normal-NC pool (§3). Non-coherent

@@ -1303,6 +1303,10 @@ impl IommuPerms {
     pub const READ: IommuPerms = IommuPerms(0b01);
     pub const WRITE: IommuPerms = IommuPerms(0b10);
     pub const READ_WRITE: IommuPerms = IommuPerms(0b11);
+    /// With one of the above: what is mapped are registers and no memory
+    /// (Linux `IOMMU_MMIO`). A unit whose tables have no memory type ignores
+    /// it.
+    pub const MMIO: IommuPerms = IommuPerms(0b100);
 
     #[inline]
     pub const fn from_bits(bits: u8) -> Self {
@@ -1322,6 +1326,20 @@ impl IommuPerms {
     #[inline]
     pub const fn write(self) -> bool {
         self.0 & 0b10 != 0
+    }
+
+    #[inline]
+    pub const fn mmio(self) -> bool {
+        self.0 & Self::MMIO.0 != 0
+    }
+
+    /// The same access, to registers if `mmio`.
+    const fn with_mmio(self, mmio: bool) -> Self {
+        if mmio {
+            IommuPerms(self.0 | Self::MMIO.0)
+        } else {
+            self
+        }
     }
 }
 
@@ -1408,12 +1426,18 @@ const VTDSS_R: u64 = 1 << 0;
 const VTDSS_W: u64 = 1 << 1;
 // Arm stage-2 descriptor bits (Linux io-pgtable-arm.c).
 const ARMS2_TYPE_TABLE: u64 = 0b11;
+const ARMS2_MEMATTR_MASK: u64 = 0xF << 2;
 const ARMS2_MEMATTR_OIWB: u64 = 0xF << 2;
+const ARMS2_MEMATTR_DEV: u64 = 0x1 << 2;
 const ARMS2_S2AP_READ: u64 = 0b01 << 6;
 const ARMS2_S2AP_WRITE: u64 = 0b10 << 6;
 const ARMS2_SH_INNER: u64 = 0b11 << 8;
+const ARMS2_SH_OUTER: u64 = 0b10 << 8;
 const ARMS2_AF: u64 = 1 << 10;
 const ARMS2_XN: u64 = 0b11 << 53;
+/// Of the bookkeeping table of a [`PageTableFormat::Virtio`] unit, which no
+/// hardware reads: the MAP request said that these are registers.
+const VIRTIO_SOFT_MMIO: u64 = 1 << 62;
 /// Output-address field shared by both formats (bits 51:12).
 const PTE_OA_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
@@ -1487,15 +1511,19 @@ impl PageTableFormat {
                 if perms.write() {
                     e |= VTDSS_W;
                 }
+                if perms.mmio() {
+                    e |= VIRTIO_SOFT_MMIO;
+                }
                 e
             }
             PageTableFormat::ArmS2 => {
-                let mut e = ARMS2_TYPE_TABLE
-                    | ARMS2_MEMATTR_OIWB
-                    | ARMS2_SH_INNER
-                    | ARMS2_AF
-                    | ARMS2_XN
-                    | oa;
+                // `arm_lpae_prot_to_pte` for `IOMMU_MMIO` and `IOMMU_CACHE`.
+                let memory = if perms.mmio() {
+                    ARMS2_MEMATTR_DEV | ARMS2_SH_OUTER
+                } else {
+                    ARMS2_MEMATTR_OIWB | ARMS2_SH_INNER
+                };
+                let mut e = ARMS2_TYPE_TABLE | memory | ARMS2_AF | ARMS2_XN | oa;
                 if perms.read() {
                     e |= ARMS2_S2AP_READ;
                 }
@@ -1517,8 +1545,11 @@ impl PageTableFormat {
             PageTableFormat::VtdSecondStage => IommuPerms::from_bits((pte & 0b11) as u8),
             PageTableFormat::ArmS2 => IommuPerms::from_bits(
                 ((pte & ARMS2_S2AP_READ != 0) as u8) | (((pte & ARMS2_S2AP_WRITE != 0) as u8) << 1),
-            ),
-            PageTableFormat::Virtio => IommuPerms::from_bits((pte & 0b11) as u8),
+            )
+            .with_mmio(pte & ARMS2_MEMATTR_MASK == ARMS2_MEMATTR_DEV),
+            PageTableFormat::Virtio => {
+                IommuPerms::from_bits((pte & 0b11) as u8).with_mmio(pte & VIRTIO_SOFT_MMIO != 0)
+            }
         }
     }
 }
@@ -1640,6 +1671,39 @@ pub struct DirectMapping {
     pub start: u64,
     pub end: u64,
     pub perms: IommuPerms,
+}
+
+/// The page that takes the interrupt messages of a device whose writes the
+/// unit translates without an exception: the doorbell of the GIC's ITS. A unit
+/// lists it in [`IommuHw::direct_mappings`]. It keeps its physical address,
+/// which the messages are sent to; Linux maps it at an address of the
+/// domain's and rewrites the message (`iommu_dma_get_msi_page`, in the window
+/// that `IOMMU_RESV_SW_MSI` leaves).
+///
+/// `None` without an ITS, where nothing takes messages at that address, and on
+/// x86_64, where they go to a window that no IOMMU translates.
+pub fn msi_page() -> Option<DirectMapping> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use narf_interrupts::aarch64::its;
+        its::status()?;
+        Some(msi_page_at(its::doorbell_pa()))
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        None
+    }
+}
+
+/// [`msi_page`] for a doorbell at `doorbell`: the page around it, to be
+/// written as registers (`IOMMU_WRITE | IOMMU_NOEXEC | IOMMU_MMIO`).
+pub fn msi_page_at(doorbell: u64) -> DirectMapping {
+    let start = doorbell & !0xfff;
+    DirectMapping {
+        start,
+        end: start + 0x1000,
+        perms: IommuPerms::WRITE | IommuPerms::MMIO,
+    }
 }
 
 /// Addresses that a device cannot use for DMA ([`IommuHw::reserved_ranges`]).

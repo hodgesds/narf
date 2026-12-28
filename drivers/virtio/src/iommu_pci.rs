@@ -770,9 +770,8 @@ impl narf_io::iommu::IommuHw for VirtioIommuBackend {
     /// The page that takes the interrupt messages of `bdf`, if they are
     /// translated like its other writes (Linux `viommu_get_resv_regions`, which
     /// adds a software-mapped window for an endpoint without one of its own).
-    /// It keeps its physical address, which the messages are sent to.
     fn direct_mappings(&self, bdf: narf_io::iommu::Bdf) -> Vec<narf_io::iommu::DirectMapping> {
-        let Some(page) = msi_doorbell_page().filter(|_| msi_doorbell_works()) else {
+        let Some(page) = narf_io::iommu::msi_page() else {
             return Vec::new();
         };
         let bypassed = self
@@ -781,11 +780,7 @@ impl narf_io::iommu::IommuHw for VirtioIommuBackend {
         if bypassed {
             return Vec::new();
         }
-        alloc::vec![narf_io::iommu::DirectMapping {
-            start: page,
-            end: page + 0x1000,
-            perms: narf_io::iommu::IommuPerms::WRITE,
-        }]
+        alloc::vec![page]
     }
     fn attach(
         &self,
@@ -880,7 +875,7 @@ fn map_range(
         if perms.write() {
             flags |= VIRTIO_IOMMU_MAP_F_WRITE;
         }
-        if msi_doorbell_page() == Some(phys) && c.negotiated & (1u64 << VIRTIO_IOMMU_F_MMIO) != 0 {
+        if perms.mmio() && c.negotiated & (1u64 << VIRTIO_IOMMU_F_MMIO) != 0 {
             flags |= VIRTIO_IOMMU_MAP_F_MMIO;
         }
         c.map(
@@ -892,28 +887,6 @@ fn map_range(
         )
     })
     .unwrap_or(Err(VirtioPciError::NoCommonCfg))
-}
-
-/// The physical page that a device writes its interrupt messages to, where
-/// they are ordinary writes: the doorbell of the GIC's ITS. On x86_64 they go
-/// to a window that no IOMMU translates.
-#[cfg(target_arch = "aarch64")]
-fn msi_doorbell_page() -> Option<u64> {
-    Some(narf_interrupts::aarch64::its::doorbell_pa() & !0xfff)
-}
-#[cfg(not(target_arch = "aarch64"))]
-fn msi_doorbell_page() -> Option<u64> {
-    None
-}
-
-/// Whether anything takes the messages at [`msi_doorbell_page`].
-#[cfg(target_arch = "aarch64")]
-fn msi_doorbell_works() -> bool {
-    narf_interrupts::aarch64::its::status().is_some()
-}
-#[cfg(not(target_arch = "aarch64"))]
-fn msi_doorbell_works() -> bool {
-    false
 }
 
 mod tests;
