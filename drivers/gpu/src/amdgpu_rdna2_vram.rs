@@ -14,6 +14,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 struct Completion(AtomicBool);
 impl DrmFence for Completion {
     fn is_signalled(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.0.load(Ordering::Acquire)
     }
     fn wait(&self, timeout_ms: u64) -> bool {

@@ -346,6 +346,8 @@ impl crate::drm::syncobj::DmaFence for VirtGpuFence {
 /// (`virtio_gpu_fence_emit`).
 impl narf_filesystem::DrmFence for VirtGpuFence {
     fn is_signalled(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.is_device_signalled()
     }
 
@@ -354,10 +356,14 @@ impl narf_filesystem::DrmFence for VirtGpuFence {
     }
 
     fn context(&self) -> Option<u64> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Some(self.context)
     }
 
     fn seqno(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.transport.id()
     }
 
@@ -370,6 +376,8 @@ impl narf_filesystem::DrmFence for VirtGpuFence {
     }
 
     fn timestamp_ns(&self) -> Option<u64> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         match self.signalled_at_ns.load(Ordering::Acquire) {
             0 => None,
             at => Some(at),

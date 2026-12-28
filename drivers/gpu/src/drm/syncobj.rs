@@ -624,18 +624,29 @@ struct AsDrmFence(Arc<dyn DmaFence>);
 
 impl narf_filesystem::DrmFence for AsDrmFence {
     fn completion_hint(self: Arc<Self>, deadline_ns: u64) -> Option<FsFuture<'static, bool>> {
-        self.0.clone().completion_hint(deadline_ns)
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { self.0.clone().completion_hint(deadline_ns) };
+        __inner.map(|__fut| {
+            narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __fut)
+        })
     }
     fn is_signalled(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.0.is_signalled()
     }
     fn wait(&self, timeout_ms: u64) -> bool {
         self.0.wait(timeout_ms.saturating_mul(1_000_000))
     }
     fn context(&self) -> Option<u64> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.0.context()
     }
     fn seqno(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.0.seqno()
     }
     fn driver_name(&self) -> &str {

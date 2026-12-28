@@ -50,6 +50,56 @@
 //! domain and are fine), and allocations it retains are keyed to
 //! the instance, so other entry points that later touch them must
 //! run in the instance domain or in FRAME, not in a third domain.
+//! That cross-entry rule is enforced at the implementation, not at
+//! each dispatch site: every non-FRAME file in the census enters
+//! its instance domain at the top of its read/write, poll/readiness,
+//! mmap (validate/backing/fault/lifetime), flush/fsync and release
+//! (`Drop`) entry points — synchronously via [`enter_instance`],
+//! per poll via [`scope_future`] — so no caller (syscall layer,
+//! splice/sendfile, epoll, fault path, another subsystem) can reach
+//! retained instance state from a third domain. Proxies forward
+//! `ioctl_domain` and dispatch through the scoped entry points, and
+//! the inner file's own entry scope covers the forwarded call.
+//!
+//! An installed file's `Arc` header is shared memory, always. A
+//! handler creates the file inside its instance domain and installs
+//! it into the caller's fd table, whose code then clones and drops
+//! that `Arc` under the caller's rights for the descriptor's whole
+//! life — dup, fork, close, SCM passing — long after the ioctl
+//! scope closed. An instance-keyed header faults on the first such
+//! clone. Creation therefore goes through [`shared_file`], which
+//! allocates the `Arc` in FRAME/shared memory (the memory
+//! `narf_memory::alloc_shared` serves; an `Arc<T, SharedAlloc>`
+//! cannot coerce to the fd table's `Arc<dyn FileOps>`, so the
+//! allocation is made under a FRAME crossing instead of through an
+//! allocator parameter), and the install services refuse a file
+//! whose allocation is domain-owned, so a handler that forgets
+//! fails closed at install instead of faulting at close. The
+//! file's retained state stays instance-keyed and its entry points
+//! enter the instance domain as above; only the header is shared.
+//! Fences handed to `install_sync_file` get the same treatment by
+//! wrapping: the sync file retains and clones them in the caller's
+//! domain, so each fence is re-homed behind a shared-allocated
+//! wrapper whose checks and drop re-enter the instance domain.
+//! Readiness is the same shape: `FileOps::with_readiness` lends
+//! the cell inside the entry scope and results leave by value
+//! (`readiness_mask`/`readiness_seq`/`readiness_id`), so no
+//! `&Readiness` escapes into caller-domain arm/mask/disarm.
+//!
+//! FRAME is a declaration, not an omission: a file whose state is
+//! shared kernel core (sockets, tty/console, filesystems, KVM,
+//! perf/fanotify/inotify/seccomp/timerfd, pipes, the entropy pool)
+//! overrides `ioctl_domain` to return `FRAME` explicitly, with the
+//! reason at the declaration. Its retained allocations then come
+//! from the shared FRAME/USERSPACE_K heap (neither has its own
+//! slab), which is reachable from every scope because FRAME stays
+//! open — that is the cross-entry enforcement for a FRAME file, and
+//! the seam test pins that FRAME dispatch is never scoped. The
+//! trait default is FRAME only for files with no ioctl handler at
+//! all (the default handler answers ENOTTY); every implementation
+//! that overrides `ioctl`, `ioctl_user` or `ioctl_async` declares
+//! its domain in code, and the census in
+//! `docs/BUILTIN_DOMAIN_SCOPING.md` ends at zero undeclared.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -213,7 +263,9 @@ impl ScopedIoctlContext<'_> {
 /// A caller-domain [`ReservedFd`] seen from the handler. Its
 /// reservation lives in the caller's fd table, so `install` and
 /// drop cross back (with the instance key unioned for the file
-/// being installed); without this, installing from the instance
+/// being installed), and the installed file must carry a shared
+/// header exactly as on the one-step install path; without this,
+/// installing from the instance
 /// domain charges fd-table growth to the instance and can leave
 /// an instance-keyed table buffer the caller later faults on.
 struct ScopedReservedFd {
@@ -238,6 +290,7 @@ impl ReservedFd for ScopedReservedFd {
         file: Arc<dyn FileOps>,
         status_flags: u32,
     ) -> Result<i32, FsError> {
+        check_shared_file(&file)?;
         let inner = self.inner.take().expect("reservation present");
         let _crossing = CrossingScope::enter(self.caller, Some(self.instance));
         inner.install(file, status_flags)
@@ -334,6 +387,7 @@ impl IoctlContext for ScopedIoctlContext<'_> {
         self.service(|inner| inner.process_id())
     }
     fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
+        check_shared_file(&file)?;
         self.service_instance(|inner| inner.install_file(file, cloexec))
     }
     fn reserve_fd(&self, cloexec: bool) -> Result<Box<dyn ReservedFd>, FsError> {
@@ -350,6 +404,7 @@ impl IoctlContext for ScopedIoctlContext<'_> {
         cloexec: bool,
         status_flags: u32,
     ) -> Result<i32, FsError> {
+        check_shared_file(&file)?;
         self.service_instance(|inner| inner.install_file_flags(file, cloexec, status_flags))
     }
     fn sync_file_fences(&self, fd: i32) -> Option<Vec<Arc<dyn DrmFence>>> {
@@ -360,6 +415,13 @@ impl IoctlContext for ScopedIoctlContext<'_> {
         fences: Vec<Arc<dyn DrmFence>>,
         report: &mut dyn FnMut(i32) -> Result<(), FsError>,
     ) -> Result<i32, InstallFdError> {
+        // Re-home each fence behind a shared header before the
+        // sync file retains it in the caller's domain (module
+        // docs); wrapping runs here, in the instance domain.
+        let fences = fences
+            .into_iter()
+            .map(|fence| shared_fence(fence, self.instance))
+            .collect();
         // The reservation and the sync file are caller objects;
         // only `report` is handler code. Cross for the service
         // (instance key unioned for the fence vector), re-enter
@@ -397,6 +459,137 @@ impl IoctlContext for ScopedIoctlContext<'_> {
         };
         self.service(|inner| inner.restart_on(repoll_ns, &mut make_hint))
     }
+}
+
+/// Allocate an installed file's `Arc` in FRAME/shared memory, so
+/// fd-table clone/drop under any domain's rights is safe (module
+/// docs). Call this at every creation site whose file is installed
+/// into a caller's fd table from inside a declared ioctl — and at
+/// the PRIME-export minting sites, whose file the syscall layer
+/// installs after the instance scope closes. The value is moved
+/// in; its retained fields keep whatever keying they already have
+/// and are reached through the file's scoped entry points.
+pub fn shared_file<T: FileOps + 'static>(file: T) -> Arc<dyn FileOps> {
+    let _crossing = CrossingScope::enter(DomainId::FRAME, None);
+    Arc::new(file)
+}
+
+/// Refuse an installed file whose `Arc` allocation is domain-owned:
+/// its header would be cloned/dropped by fd-table code under the
+/// caller's rights. Shared memory (no owner), FRAME and
+/// USERSPACE_K (the shared heap) pass; anything else is a handler
+/// that created the file with a plain `Arc::new` in its instance
+/// domain instead of [`shared_file`]. Fail closed here, in the
+/// instance domain where dropping the refused file is safe,
+/// rather than faulting at dup/close.
+fn check_shared_file(file: &Arc<dyn FileOps>) -> Result<(), FsError> {
+    match narf_memory::allocation_domain(Arc::as_ptr(file) as *const () as *const u8) {
+        None => Ok(()),
+        Some(domain) if domain == DomainId::FRAME || domain == DomainId::USERSPACE_K => Ok(()),
+        Some(_) => Err(FsError::InvalidData),
+    }
+}
+
+/// A fence re-homed behind a shared `Arc` header for retention by
+/// a caller's sync file (module docs). Checks enter the instance
+/// domain, the final drop drops the inner fence there, and the
+/// names are copied out at wrap time so no `&str` into instance
+/// memory escapes.
+struct SharedFence {
+    inner: Option<Arc<dyn DrmFence>>,
+    instance: DomainId,
+    driver_name: alloc::string::String,
+    timeline_name: alloc::string::String,
+}
+
+impl core::fmt::Debug for SharedFence {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SharedFence")
+            .field("instance", &self.instance)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SharedFence {
+    fn inner(&self) -> &Arc<dyn DrmFence> {
+        self.inner.as_ref().expect("fence present")
+    }
+}
+
+impl Drop for SharedFence {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            let _scope = enter_instance(self.instance);
+            drop(inner);
+        }
+    }
+}
+
+impl DrmFence for SharedFence {
+    fn is_signalled(&self) -> bool {
+        let _scope = enter_instance(self.instance);
+        self.inner().is_signalled()
+    }
+    fn completion_hint(self: Arc<Self>, deadline_ns: u64) -> Option<FsFuture<'static, bool>> {
+        let inner = {
+            let _scope = enter_instance(self.instance);
+            self.inner().clone()
+        };
+        let hint = {
+            let _scope = enter_instance(self.instance);
+            inner.completion_hint(deadline_ns)
+        };
+        hint.map(|hint| scope_future(self.instance, hint))
+    }
+    fn status(&self) -> i32 {
+        let _scope = enter_instance(self.instance);
+        self.inner().status()
+    }
+    fn wait(&self, timeout_ms: u64) -> bool {
+        let _scope = enter_instance(self.instance);
+        self.inner().wait(timeout_ms)
+    }
+    fn is_submit_ready(&self) -> bool {
+        let _scope = enter_instance(self.instance);
+        self.inner().is_submit_ready()
+    }
+    fn context(&self) -> Option<u64> {
+        let _scope = enter_instance(self.instance);
+        self.inner().context()
+    }
+    fn seqno(&self) -> u64 {
+        let _scope = enter_instance(self.instance);
+        self.inner().seqno()
+    }
+    fn driver_name(&self) -> &str {
+        &self.driver_name
+    }
+    fn timeline_name(&self) -> &str {
+        &self.timeline_name
+    }
+    fn owner(&self) -> Option<u64> {
+        let _scope = enter_instance(self.instance);
+        self.inner().owner()
+    }
+    fn timestamp_ns(&self) -> Option<u64> {
+        let _scope = enter_instance(self.instance);
+        self.inner().timestamp_ns()
+    }
+}
+
+/// Wrap `fence` in a shared-allocated [`SharedFence`] for
+/// retention by a caller's sync file. The wrapper
+/// and its copied names allocate under a FRAME crossing with the
+/// instance key unioned, so reading the inner names is rights-safe
+/// while nothing retained lands in the instance window.
+pub fn shared_fence(fence: Arc<dyn DrmFence>, instance: DomainId) -> Arc<dyn DrmFence> {
+    let _crossing = CrossingScope::enter(DomainId::FRAME, Some(instance));
+    Arc::new(SharedFence {
+        driver_name: alloc::string::String::from(fence.driver_name()),
+        timeline_name: alloc::string::String::from(fence.timeline_name()),
+        inner: Some(fence),
+        instance,
+    })
 }
 
 /// A future that re-enters the instance domain around every poll
@@ -469,6 +662,55 @@ impl Future for ScopedIoctlFuture<'_> {
 /// space or silently run unscoped.
 fn valid_instance(instance: DomainId) -> bool {
     instance.raw() < 16
+}
+
+/// Enter `instance`'s domain for one synchronous cross-entry call
+/// (read/write prologue, poll/readiness, mmap validate/backing,
+/// release). FRAME is the explicit no-op: a FRAME file's retained
+/// state is shared-heap and FRAME-reachable from any scope, so
+/// there is nothing to enter. Nested entry in the same domain is
+/// likewise a no-op, so a forwarding layer under an outer scope
+/// composes.
+pub fn enter_instance(instance: DomainId) -> narf_scheduler::domain_scope::BuiltinDomainScope {
+    narf_scheduler::domain_scope::BuiltinDomainScope::enter(instance)
+}
+
+/// Wrap one cross-entry future in `instance`'s domain, per poll.
+/// FRAME is the plain future. Already-in-instance still wraps:
+/// the prologue scope that created `inner` ends before the first
+/// poll, and a nested same-domain entry at poll time is a no-op,
+/// so wrapping is correct under an outer scope too.
+pub fn scope_future<'a, T: 'a>(instance: DomainId, inner: FsFuture<'a, T>) -> FsFuture<'a, T> {
+    if instance == DomainId::FRAME {
+        return inner;
+    }
+    Box::pin(ScopedFuture {
+        domain: instance,
+        inner: Some(inner),
+    })
+}
+
+/// Run one synchronous user-pointer entry point (`UserIo`
+/// read/write, the sg request path) in `instance`'s domain, with
+/// the context crossed back to the caller exactly as an ioctl's:
+/// the handler's retained state is instance-keyed, its user copies
+/// are the caller's. FRAME is the plain call.
+pub fn scope_user_io<T>(
+    instance: DomainId,
+    context: &dyn IoctlContext,
+    f: impl FnOnce(&dyn IoctlContext) -> T,
+) -> T {
+    if instance == DomainId::FRAME || narf_arch::current_domain_byte() == instance.raw() {
+        return f(context);
+    }
+    let caller = DomainId::new(narf_arch::current_domain_byte() & 0xF);
+    let scoped = ScopedIoctlContext {
+        inner: context,
+        caller,
+        instance,
+    };
+    let _scope = enter_instance(instance);
+    f(&scoped)
 }
 
 /// Run one ioctl dispatch in `instance`'s domain. `make` is the
@@ -551,11 +793,25 @@ mod tests {
     use core::task::Waker;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
-    /// Records the domain each context copy runs in.
-    struct RecordingContext(Arc<AtomicU64>);
+    /// Records the domain each context copy runs in, and captures
+    /// installed files/fences for the shared-header assertions.
+    struct RecordingContext {
+        copy_domain: Arc<AtomicU64>,
+        installed: narf_lib::sync::IrqSafeSpinLock<Option<Arc<dyn FileOps>>>,
+        fences: narf_lib::sync::IrqSafeSpinLock<Vec<Arc<dyn DrmFence>>>,
+    }
+    impl RecordingContext {
+        fn new(copy_domain: Arc<AtomicU64>) -> Self {
+            Self {
+                copy_domain,
+                installed: narf_lib::sync::IrqSafeSpinLock::new(None),
+                fences: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+            }
+        }
+    }
     impl IoctlContext for RecordingContext {
         fn read(&self, _address: u64, destination: &mut [u8]) -> Result<(), FsError> {
-            self.0.store(
+            self.copy_domain.store(
                 u64::from(narf_arch::current_domain_byte()),
                 Ordering::Release,
             );
@@ -568,24 +824,29 @@ mod tests {
         fn nonblocking(&self) -> bool {
             false
         }
+        fn install_file(&self, file: Arc<dyn FileOps>, _cloexec: bool) -> Result<i32, FsError> {
+            *self.installed.lock() = Some(file);
+            Ok(3)
+        }
         fn install_sync_file(
             &self,
-            _fences: Vec<Arc<dyn DrmFence>>,
+            fences: Vec<Arc<dyn DrmFence>>,
             report: &mut dyn FnMut(i32) -> Result<(), FsError>,
         ) -> Result<i32, InstallFdError> {
-            self.0.store(
+            self.copy_domain.store(
                 u64::from(narf_arch::current_domain_byte()),
                 Ordering::Release,
             );
-            report(9).map_err(InstallFdError::Report)?;
-            Ok(9)
+            report(4).map_err(InstallFdError::Report)?;
+            *self.fences.lock() = fences;
+            Ok(4)
         }
         fn restart_on(
             &self,
             _repoll_ns: u64,
             make_hint: &mut dyn FnMut() -> Option<FsFuture<'static, bool>>,
         ) -> bool {
-            self.0.store(
+            self.copy_domain.store(
                 u64::from(narf_arch::current_domain_byte()),
                 Ordering::Release,
             );
@@ -611,12 +872,61 @@ mod tests {
         }
     }
 
+    /// A file with a readiness cell, for the shared-header and
+    /// scoped-readiness assertions.
+    struct TestFile {
+        cell: narf_lib::readiness::Readiness,
+    }
+    impl FileOps for TestFile {
+        fn read<'a>(&'a self, _o: u64, _b: &'a mut [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Err(FsError::InvalidData) })
+        }
+        fn write<'a>(&'a self, _o: u64, _b: &'a [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Err(FsError::InvalidData) })
+        }
+        fn stat(&self) -> crate::Stat {
+            crate::Stat {
+                size: 0,
+                blocks: 0,
+                mode: crate::Mode::FILE_RW,
+                mtime_cycles: 0,
+            }
+        }
+        fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+            let _scope = enter_instance(DomainId::DRIVER_2);
+            f(&self.cell);
+            true
+        }
+        fn ioctl_domain(&self) -> DomainId {
+            DomainId::DRIVER_2
+        }
+    }
+
+    /// A fence recording the domain its drop runs in.
+    struct TestFence(Arc<AtomicU64>);
+    impl Drop for TestFence {
+        fn drop(&mut self) {
+            self.0.store(
+                u64::from(narf_arch::current_domain_byte()),
+                Ordering::Release,
+            );
+        }
+    }
+    impl DrmFence for TestFence {
+        fn is_signalled(&self) -> bool {
+            true
+        }
+        fn wait(&self, _timeout_ms: u64) -> bool {
+            true
+        }
+    }
+
     /// The handler's prologue and every poll run in the instance
     /// domain, the user copy crosses back to the caller, the scope
     /// is dropped between polls, and FRAME dispatch is untouched.
     fn smoke_ioctl_instance_domain_seam() -> TestResult {
         let copy_domain = Arc::new(AtomicU64::new(u64::MAX));
-        let context = RecordingContext(copy_domain.clone());
+        let context = RecordingContext::new(copy_domain.clone());
         let prologue = Arc::new(AtomicU64::new(u64::MAX));
         let polls = Arc::new(AtomicU64::new(0));
         // Ambient syscall domain, as a user task's kernel side runs.
@@ -755,6 +1065,123 @@ mod tests {
             || frame_seen.load(Ordering::Acquire) != u64::from(DomainId::FRAME.raw())
         {
             return TestResult::Fail("FRAME ioctl dispatch was scoped");
+        }
+        // Cross-entry: scope_future polls in the instance domain and
+        // drops the scope between polls; enter_instance(FRAME) is a
+        // no-op, which is what an explicit FRAME declaration means.
+        let _caller =
+            narf_scheduler::domain_scope::BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+        let seen_polls = polls.clone();
+        polls.store(0, Ordering::Release);
+        let mut future = scope_future(
+            DomainId::DRIVER_2,
+            Box::pin(async move {
+                core::future::poll_fn(|_| {
+                    seen_polls.fetch_or(1u64 << narf_arch::current_domain_byte(), Ordering::AcqRel);
+                    Poll::Ready(Ok(()))
+                })
+                .await
+            }),
+        );
+        if future.as_mut().poll(&mut cx) != Poll::Ready(Ok(()))
+            || polls.load(Ordering::Acquire) != 1u64 << DomainId::DRIVER_2.raw()
+            || narf_arch::current_domain_byte() != DomainId::USERSPACE_K.raw()
+        {
+            return TestResult::Fail("cross-entry future did not poll in the instance domain");
+        }
+        {
+            let _frame = enter_instance(DomainId::FRAME);
+            if narf_arch::current_domain_byte() != DomainId::USERSPACE_K.raw() {
+                return TestResult::Fail("explicit FRAME entry scoped the caller");
+            }
+        }
+        {
+            let _instance = enter_instance(DomainId::DRIVER_2);
+            if narf_arch::current_domain_byte() != DomainId::DRIVER_2.raw() {
+                return TestResult::Fail("enter_instance did not enter the instance domain");
+            }
+        }
+        if narf_arch::current_domain_byte() != DomainId::USERSPACE_K.raw() {
+            return TestResult::Fail("cross-entry scope leaked past its guard");
+        }
+        // Shared installed header: a file created in the instance
+        // domain through shared_file carries no instance owner and
+        // installs; a plain instance Arc::new is refused at
+        // install, in the instance domain where its drop is safe.
+        let scoped = ScopedIoctlContext {
+            inner: &context,
+            caller: DomainId::USERSPACE_K,
+            instance: DomainId::DRIVER_2,
+        };
+        {
+            let _instance = enter_instance(DomainId::DRIVER_2);
+            let shared = shared_file(TestFile {
+                cell: narf_lib::readiness::Readiness::new(crate::POLL_IN),
+            });
+            if narf_memory::allocation_domain(Arc::as_ptr(&shared) as *const () as *const u8)
+                == Some(DomainId::DRIVER_2)
+            {
+                return TestResult::Fail("shared_file header is instance-owned");
+            }
+            if scoped.install_file(shared, true) != Ok(3) {
+                return TestResult::Fail("shared-header file refused at install");
+            }
+            let plain: Arc<dyn FileOps> = Arc::new(TestFile {
+                cell: narf_lib::readiness::Readiness::new(0),
+            });
+            // Only a domain-slab allocation reports an owner; on a
+            // shared/bootstrap heap the plain header is already
+            // reachable and install legitimately succeeds.
+            if narf_memory::allocation_domain(Arc::as_ptr(&plain) as *const () as *const u8)
+                == Some(DomainId::DRIVER_2)
+                && scoped.install_file(plain, true) != Err(FsError::InvalidData)
+            {
+                return TestResult::Fail("instance-owned header installed");
+            }
+        }
+        // Clone/drop of the installed header in the caller domain.
+        let installed = context.installed.lock().take();
+        let Some(installed) = installed else {
+            return TestResult::Fail("install captured no file");
+        };
+        drop(installed.clone());
+        // Scoped readiness: the cell is lent inside the instance
+        // scope, the mask leaves by value, the caller domain is
+        // restored afterwards.
+        let seen = Arc::new(AtomicU64::new(u64::MAX));
+        let seen_in = seen.clone();
+        if !installed.with_readiness(&mut |cell| {
+            seen_in.store(
+                u64::from(narf_arch::current_domain_byte()),
+                Ordering::Release,
+            );
+            let _ = cell.mask();
+        }) || seen.load(Ordering::Acquire) != u64::from(DomainId::DRIVER_2.raw())
+            || installed.readiness_mask() != Some(crate::POLL_IN)
+            || narf_arch::current_domain_byte() != DomainId::USERSPACE_K.raw()
+        {
+            return TestResult::Fail("readiness cell not lent inside the instance scope");
+        }
+        drop(installed);
+        // Shared fence header: wrapped at install_sync_file, its
+        // inner drop re-enters the instance domain even though the
+        // retained wrapper is dropped in the caller domain.
+        let fence_drop = Arc::new(AtomicU64::new(u64::MAX));
+        {
+            let _instance = enter_instance(DomainId::DRIVER_2);
+            let fence: Arc<dyn DrmFence> = Arc::new(TestFence(fence_drop.clone()));
+            let mut report = |_fd: i32| Ok(());
+            if scoped.install_sync_file(alloc::vec![fence], &mut report) != Ok(4) {
+                return TestResult::Fail("install_sync_file refused");
+            }
+        }
+        let fences = core::mem::take(&mut *context.fences.lock());
+        if fences.len() != 1 || !fences[0].is_signalled() {
+            return TestResult::Fail("wrapped fence check failed");
+        }
+        drop(fences);
+        if fence_drop.load(Ordering::Acquire) != u64::from(DomainId::DRIVER_2.raw()) {
+            return TestResult::Fail("inner fence dropped outside the instance domain");
         }
         TestResult::Pass
     }

@@ -236,60 +236,75 @@ pub struct DevFb0;
 impl FileOps for DevFb0 {
     /// The devfs inode of this device's `/dev` node.
     fn ino(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         narf_filesystem::devfs::char_device_inode(self.rdev())
     }
 
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let n = match fbdev_info() {
-            Some(info) => {
-                let map_len = info.map_len() as u64;
-                if offset >= map_len || buf.is_empty() {
-                    0
-                } else {
-                    let avail = (map_len - offset) as usize;
-                    let n = avail.min(buf.len());
-                    // SAFETY: phys is identity-mapped (KERNEL_PHYS_OFFSET==0 on
-                    // x86_64); offset < map_len and n <= avail keeps the read
-                    // in-bounds of the scanout buffer.
-                    // SAFETY: Valid memory or trusted environment
-                    unsafe {
-                        let src = narf_memory::PhysAddr::new(info.phys + offset).kernel_ptr::<u8>();
-                        core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), n);
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            let n = match fbdev_info() {
+                Some(info) => {
+                    let map_len = info.map_len() as u64;
+                    if offset >= map_len || buf.is_empty() {
+                        0
+                    } else {
+                        let avail = (map_len - offset) as usize;
+                        let n = avail.min(buf.len());
+                        // SAFETY: phys is identity-mapped (KERNEL_PHYS_OFFSET==0 on
+                        // x86_64); offset < map_len and n <= avail keeps the read
+                        // in-bounds of the scanout buffer.
+                        // SAFETY: Valid memory or trusted environment
+                        unsafe {
+                            let src =
+                                narf_memory::PhysAddr::new(info.phys + offset).kernel_ptr::<u8>();
+                            core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), n);
+                        }
+                        n
                     }
-                    n
                 }
-            }
-            None => 0,
+                None => 0,
+            };
+            Box::pin(async move { Ok(n) })
         };
-        Box::pin(async move { Ok(n) })
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        let n = match fbdev_info() {
-            Some(info) => {
-                let map_len = info.map_len() as u64;
-                if offset >= map_len || buf.is_empty() {
-                    0
-                } else {
-                    let avail = (map_len - offset) as usize;
-                    let n = avail.min(buf.len());
-                    // SAFETY: identity-mapped; in-bounds by construction above.
-                    // SAFETY: Valid memory or trusted environment
-                    unsafe {
-                        let dst =
-                            narf_memory::PhysAddr::new(info.phys + offset).kernel_mut_ptr::<u8>();
-                        core::ptr::copy_nonoverlapping(buf.as_ptr(), dst, n);
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            let n = match fbdev_info() {
+                Some(info) => {
+                    let map_len = info.map_len() as u64;
+                    if offset >= map_len || buf.is_empty() {
+                        0
+                    } else {
+                        let avail = (map_len - offset) as usize;
+                        let n = avail.min(buf.len());
+                        // SAFETY: identity-mapped; in-bounds by construction above.
+                        // SAFETY: Valid memory or trusted environment
+                        unsafe {
+                            let dst = narf_memory::PhysAddr::new(info.phys + offset)
+                                .kernel_mut_ptr::<u8>();
+                            core::ptr::copy_nonoverlapping(buf.as_ptr(), dst, n);
+                        }
+                        fbdev_flush();
+                        n
                     }
-                    fbdev_flush();
-                    n
                 }
-            }
-            None => 0,
+                None => 0,
+            };
+            Box::pin(async move { Ok(n) })
         };
-        Box::pin(async move { Ok(n) })
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Stat {
             size: fbdev_info().map(|i| i.map_len() as u64).unwrap_or(0),
             blocks: 0,
@@ -306,10 +321,14 @@ impl FileOps for DevFb0 {
     /// matches `st_rdev` (fbset, plymouth, some compositors) fail to identify
     /// the node. Linux: `include/uapi/linux/major.h` FB_MAJOR = 29.
     fn rdev(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         29u64 << 8 // FB_MAJOR(29):minor(0)
     }
 
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let info = fbdev_info().ok_or(FsError::Unsupported)?;
         let map_len = info.map_len();
         let end = (offset as usize)
@@ -331,6 +350,8 @@ impl FileOps for DevFb0 {
         offset: u64,
         len: usize,
     ) -> Result<narf_filesystem::MmapBacking, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Ok(narf_filesystem::MmapBacking {
             frames: self.mmap_frames(offset, len)?,
             lifetime: None,
@@ -340,6 +361,9 @@ impl FileOps for DevFb0 {
         })
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_2
+    }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
         let info = match fbdev_info() {
             Some(i) => i,

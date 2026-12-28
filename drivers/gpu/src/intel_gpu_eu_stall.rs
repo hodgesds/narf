@@ -442,7 +442,8 @@ async fn open_with_gate(
         session.fail(error);
         return Err(error);
     }
-    let file = Arc::new(File {
+    // Shared header: installed into the caller's fd table.
+    let file = narf_filesystem::ioctl_domain::shared_file(File {
         session,
         backend,
         gate,
@@ -475,12 +476,17 @@ impl core::fmt::Debug for File {
 }
 impl Drop for File {
     fn drop(&mut self) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.session.stop.store(true, Ordering::Release);
     }
 }
 impl FileOps for File {
     fn read<'a>(&'a self, _: u64, output: &'a mut [u8]) -> FsFuture<'a, usize> {
-        self.read_with_options(0, output, ReadOptions::default())
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { self.read_with_options(0, output, ReadOptions::default()) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
     fn read_with_options<'a>(
         &'a self,
@@ -488,18 +494,28 @@ impl FileOps for File {
         output: &'a mut [u8],
         options: ReadOptions,
     ) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            if !(self.gate.capable)() {
-                self.session.fail(FsError::OperationNotPermitted);
-                return Err(FsError::OperationNotPermitted);
-            }
-            self.session.read_with_options(output, options)
-        })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            Box::pin(async move {
+                if !(self.gate.capable)() {
+                    self.session.fail(FsError::OperationNotPermitted);
+                    return Err(FsError::OperationNotPermitted);
+                }
+                self.session.read_with_options(output, options)
+            })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
     fn write<'a>(&'a self, _: u64, _: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async { Err(FsError::ReadOnly) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { Box::pin(async { Err(FsError::ReadOnly) }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Stat {
             size: 0,
             blocks: 0,
@@ -536,20 +552,29 @@ impl FileOps for File {
         })
     }
     fn is_stream(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         true
     }
     fn nonblock_read_eagain(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         true
     }
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         if (self.gate.capable)() {
             self.session.ready.mask()
         } else {
             POLL_ERR | POLL_HUP
         }
     }
-    fn readiness(&self) -> Option<&Readiness> {
-        Some(&self.session.ready)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        f(&self.session.ready);
+        true
     }
 }
 

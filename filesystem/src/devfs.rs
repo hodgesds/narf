@@ -304,6 +304,12 @@ impl FileOps for DevRandom {
     /// seeded, 0 before (#1026), the same truth that reads and getrandom(2)
     /// enforce. The bytes of `RNDADDENTROPY` are mixed in, but no credit that
     /// userspace gives counts: only a hardware source seeds the pool.
+    /// Explicit FRAME declaration: the entropy pool is shared FRAME/crypto core touched from every domain. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
         const RNDGETENTCNT: u32 = 0x8004_5200;
         const RNDADDTOENTCNT: u32 = 0x4004_5201;
@@ -410,6 +416,12 @@ impl FileOps for DevBlockingRandom {
     }
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         DevRandom.write(offset, buf)
+    }
+    /// Explicit FRAME declaration: the entropy pool is shared FRAME/crypto core touched from every domain. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
     }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
         DevRandom.ioctl(cmd, arg)
@@ -841,24 +853,33 @@ struct DevFb0Proxy;
 
 impl FileOps for DevFb0Proxy {
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let node = FB0_NODE.lock().clone();
-        Box::pin(async move {
-            match node {
-                Some(n) => n.read(offset, buf).await,
-                None => Ok(0),
-            }
-        })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            let node = FB0_NODE.lock().clone();
+            Box::pin(async move {
+                match node {
+                    Some(n) => n.read(offset, buf).await,
+                    None => Ok(0),
+                }
+            })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        let node = FB0_NODE.lock().clone();
-        Box::pin(async move {
-            match node {
-                Some(n) => n.write(offset, buf).await,
-                None => Ok(0),
-            }
-        })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            let node = FB0_NODE.lock().clone();
+            Box::pin(async move {
+                match node {
+                    Some(n) => n.write(offset, buf).await,
+                    None => Ok(0),
+                }
+            })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         FB0_NODE
             .lock()
             .as_ref()
@@ -874,18 +895,24 @@ impl FileOps for DevFb0Proxy {
             })
     }
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<alloc::vec::Vec<u64>, FsError> {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         match FB0_NODE.lock().clone() {
             Some(n) => n.mmap_frames(offset, len),
             None => Err(FsError::Unsupported),
         }
     }
     fn mmap_backing(&self, offset: u64, len: usize) -> Result<crate::MmapBacking, FsError> {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         match FB0_NODE.lock().clone() {
             Some(node) => node.mmap_backing(offset, len),
             None => Err(FsError::Unsupported),
         }
     }
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_2
+    }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         // The node's user copies may sleep on a fault, so not under the lock.
         let node = FB0_NODE.lock().clone();
         match node {
@@ -894,6 +921,7 @@ impl FileOps for DevFb0Proxy {
         }
     }
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         FB0_NODE
             .lock()
             .as_ref()
@@ -901,9 +929,11 @@ impl FileOps for DevFb0Proxy {
             .unwrap_or(0)
     }
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         named_inode("fb0", 1)
     }
     fn owners(&self) -> (u32, u32) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         FB0_NODE
             .lock()
             .as_ref()
@@ -1620,6 +1650,12 @@ impl FileOps for DevConsole {
         Box::pin(async move { Ok(()) })
     }
 
+    /// Explicit FRAME declaration: console/tty state is shared FRAME core (printk, IRQ, every session). Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,

@@ -6969,6 +6969,12 @@ impl FileOps for PerfEventFile {
         }
     }
 
+    /// Explicit FRAME declaration: perf state is shared FRAME core (PMU, scheduler, mmap ring fault path). Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
         match cmd {
             PERF_EVENT_IOC_ENABLE => {
@@ -7192,10 +7198,11 @@ impl FileOps for PerfEventFile {
         true
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
         // `event->waitq`: the rings this event is attached to wake it
         // (`ring_buffer_wakeup`), as do its own wakeups (`perf_event_wakeup`).
-        Some(&self.readiness)
+        f(&self.readiness);
+        true
     }
 
     /// `perf_fasync`: an `O_ASYNC` subscription joins `event->fasync`.

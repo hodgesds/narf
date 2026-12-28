@@ -62,8 +62,81 @@ Before declaring a domain, its dispatch path must be shown to not:
 | Crypto accelerators (CCP etc.) | DRIVER_4 "crypto" (13) candidate | unscoped — audit owed; note DMA coherent allocations are hardcoded `DRIVER_0` across audio/bluetooth/crypto today, which must be reconciled with per-subsystem domains before any of them declare one |
 | Audio / bluetooth / input IRQ + work | DRIVER_3 candidate | unscoped — audit owed, same DMA-domain note |
 | ACPI / platform / power work (`power::ac`, devfreq) | unassigned | unscoped — platform code touches firmware tables and module notify shims; needs its own audit |
-| Driver ioctl dispatch (`FileOps::ioctl_user_scoped`) | per instance | **seam scoped** — handler prologue, each poll and future drop in the declared instance domain (also `ioctl_async_scoped` fixed-image transport), user copies/caller services cross back through `ScopedIoctlContext` (copy/install rights union caller+instance+stack; PCID copy restores the caller root; `install_sync_file` report and `restart_on` hint re-enter the instance, hint poll/drop wrapped). Declared: GPU card/render/dma-buf/OA/EU-stall DRIVER_2, block/loop/zram/dm/sg/NVMe-char/MTD/NBD DRIVER_1, evdev/legacy/uinput/hidraw/sound/gpio/i2c/spi DRIVER_3, rfkill DRIVER_0. Undeclared (FRAME) with reason: sockets/tun/vhost (net objects touched from every syscall domain), KVM, filesystem dir/file ioctls (shared fs metadata; fscrypt nests KEYS), tty/console/pty, USB host files, video, PTP/RTC/watchdog, perf/fanotify/inotify/seccomp/timerfd syscall objects. Retained allocations are instance-keyed: other entry points (mmap fault, read/write, fd-table `Arc` clone/drop of a file installed from an ioctl) touching them must enter the instance domain, FRAME, or the object must be shared-allocated at creation — that cross-entry/shared-alloc audit is the remainder, per subsystem, and is a merge blocker on PKS/MTE hardware until each declared family is audited |
+| Driver ioctl dispatch (`FileOps::ioctl_user_scoped`, `ioctl_async_scoped`) | per instance | **scoped, census complete: zero undeclared** — handler prologue, each poll and future drop in the declared instance domain (also `ioctl_async_scoped` fixed-image transport), user copies/caller services cross back through `ScopedIoctlContext` (copy/install rights union caller+instance+stack; PCID copy restores the caller root; `install_sync_file` report and `restart_on` hint re-enter the instance, hint poll/drop wrapped); cross-entry enforcement at every non-FRAME file's other entry points — see "Ioctl instance-domain census" below |
 | IRQ handlers generally | per-device candidate | unscoped — hard IRQ context has no domain entry seam; deferred work is the scoping point until trap-entry rights save/restore lands |
+
+## Ioctl instance-domain census
+
+Every `FileOps`/`DirOps` implementation that overrides `ioctl`,
+`ioctl_user` or `ioctl_async` (72 trait implementations at this
+audit, plus the btrfs/FUSE `ioctl_async` files and the
+syscall-object files whose ioctls are syscall-layer arms) declares
+`ioctl_domain()` in code. The trait default is FRAME only for a
+file with no ioctl handler, whose default handler answers ENOTTY.
+Dispatch is `ioctl_user_scoped` / `ioctl_async_scoped` /
+`ioctl_new_dir_async_scoped` at the syscall layer, the generic
+filesystem-ioctl relay, and every forwarding wrapper (idmap,
+overlay, devfs NVMe proxy, loop/zram, compat DirFd/CurrentTty);
+proxies forward `ioctl_domain` itself, and legacy sync `ioctl`
+forwarding in a proxy enters the forwarded domain directly. The
+syscall-layer pre-dispatch arms (FIONBIO, TIOCCONS, nsfs, fileattr,
+FITRIM, FUSE clone/backing, tty job control/TIOCGPTPEER, pidfd,
+DRM PRIME fd minting) are FRAME core by decision: they touch
+shared task/tty/fs state and mint caller fds, and retain no
+instance allocation.
+
+| Domain | Declared ioctl files |
+|---|---|
+| DRIVER_0 "net" | rfkill, tun, vhost |
+| DRIVER_1 "block" | block, loop + loop-control, zram, dm control, sg, NVMe char/ns (+ devfs proxy forwarding), MTD, NBD |
+| DRIVER_2 "graphics" | GPU card/render, dma-buf files, Intel OA/EU-stall, video (V4L2), fbdev (+ devfs proxy), DRM sync_file |
+| DRIVER_3 "input/misc" | evdev, legacy input, uinput, hidraw, sound control/PCM, gpio, i2c, spi, USB (usbfs, serial, CDC-ACM, CCID, fingerprint), PTP, RTC (devfs + class), watchdog |
+| FRAME (explicit, reason at each declaration) | sockets, KVM, filesystem file/dir ioctls (ext2, ubifs, btrfs, FUSE, btrfs-control; fscrypt nests KEYS), tty/console/pty, perf, fanotify, inotify, seccomp user-notify, timerfd/eventfd/signalfd, pipes, entropy pool, pidfd/nsfs, epoll, memfd, mount-API, BPF iter/link files (program runs nest BPF) |
+| Forwarded (proxy) | idmap file/dir, overlay file, compat DirFd/CurrentTty, devfs NVMe proxy |
+
+Cross-entry enforcement: allocations retained by a non-FRAME ioctl
+handler are instance-keyed (domain slab), so every non-FRAME file
+above enters its instance domain at the implementation entry of
+its other entry points — read/write (prologue scope + per-poll
+`scope_future`), poll/readiness arm/disarm, mmap
+validate/backing/frames/lifetime/fault, flush/fsync, stat and the
+remaining `FileOps` surface, and release (`Drop` bodies; field
+frees route cross-domain through the slab's deferred ring, never
+touching the owner page). The sg `UserIo` read/write path enters
+DRIVER_1 with the context crossed back to the caller
+(`scope_user_io`), as an ioctl's copies do. GPU fence check
+entries (`is_signalled`/`status`/`context`/`seqno`/
+`completion_hint`) enter DRIVER_2; fence `wait` spins through
+those scoped checks rather than pinning preemption across the
+wait. A FRAME file needs no entry scope: its retained allocations
+come from the shared FRAME/USERSPACE_K heap, reachable from every
+scope because FRAME stays open — that, plus the explicit
+declaration and the seam test pinning FRAME dispatch unscoped, is
+its cross-entry enforcement. Work/IRQ/spawned-task entry in FRAME
+ambient rights is the other allowed entry for retained instance
+state; no entry point runs in a third driver domain.
+
+Installed-file headers and readiness cells are the two retained
+objects the fd table / poll layer touches under the caller's
+rights, so neither may be instance-keyed at the point of touch.
+A file created inside a declared ioctl and installed into the
+caller's table (gpio line, syncobj, OA/EU-stall stream, V4L2
+dma-buf, PRIME dma-buf minted for the syscall layer to install,
+sync_file) is allocated through `ioctl_domain::shared_file`:
+FRAME/shared `Arc` header, clone/drop safe in any domain, while
+its retained state stays instance-keyed behind the scoped entry
+points above. The scoped install services (`install_file`,
+`install_file_flags`, `ReservedFd::install`) refuse a
+domain-owned header (`allocation_domain` check), so a future
+handler that forgets fails closed at install. Fences retained by
+a sync_file are re-homed behind `ioctl_domain::shared_fence`
+(shared header, checks/drop re-enter the instance, names copied
+out). Readiness has no escaping reference:
+`FileOps::with_readiness` lends the cell inside the entry scope
+only, and mask/seq/identity leave by value
+(`readiness_mask`/`readiness_seq`/`readiness_id`); the default
+arm/disarm path runs through that accessor, so arming a
+non-FRAME cell registers its waiter in the instance domain.
 
 ## Remainder, honestly
 

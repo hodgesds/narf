@@ -222,15 +222,22 @@ impl FileOps for DevRtc {
     /// [`crate::rtc_class::RtcFile`]; this serves only callers that read
     /// the node directly.
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let r = crate::rtc_class::read_event(buf);
-        Box::pin(async move { r })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let r = crate::rtc_class::read_event(buf);
+            Box::pin(async move { r })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { Err(FsError::Unsupported) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = { Box::pin(async move { Err(FsError::Unsupported) }) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         Stat {
             size: 0,
             blocks: 0,
@@ -243,27 +250,38 @@ impl FileOps for DevRtc {
     }
 
     fn owners(&self) -> (u32, u32) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let metadata = RTC_NODE_METADATA.lock();
         (metadata.uid, metadata.gid)
     }
 
     fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
-        let mut metadata = RTC_NODE_METADATA.lock();
-        metadata.uid = uid;
-        metadata.gid = gid;
-        Box::pin(async { Ok(()) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let mut metadata = RTC_NODE_METADATA.lock();
+            metadata.uid = uid;
+            metadata.gid = gid;
+            Box::pin(async { Ok(()) })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-        RTC_NODE_METADATA.lock().perms = perms & 0o7777;
-        Box::pin(async { Ok(()) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            RTC_NODE_METADATA.lock().perms = perms & 0o7777;
+            Box::pin(async { Ok(()) })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         crate::devfs::linux_makedev(254, 0)
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
     }
 
@@ -276,6 +294,9 @@ impl FileOps for DevRtc {
     }
 
     /// `rtc_dev_ioctl` (`crate::rtc_class::ioctl`).
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -297,12 +318,17 @@ pub struct DevRtcSecondary {
 
 impl FileOps for DevRtcSecondary {
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async { Err(FsError::Unsupported) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = { Box::pin(async { Err(FsError::Unsupported) }) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async { Err(FsError::Unsupported) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = { Box::pin(async { Err(FsError::Unsupported) }) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         Stat {
             size: 0,
             blocks: 0,
@@ -314,10 +340,15 @@ impl FileOps for DevRtcSecondary {
         }
     }
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         crate::devfs::linux_makedev(RTC_MAJOR, self.id)
     }
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
+    }
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
     }
     fn ioctl_user<'a>(
         &'a self,

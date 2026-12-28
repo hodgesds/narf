@@ -306,6 +306,8 @@ impl DriCardFile {
 
 impl Drop for DriCardFile {
     fn drop(&mut self) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
         self.events.lock().close();
         // Quiesce any virtio-gpu host resources this open created (Mesa may
@@ -399,6 +401,8 @@ impl FileOps for DriCardFile {
         offset: u64,
         len: usize,
     ) -> Result<narf_filesystem::MmapBacking, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
         if crate::drm_registry::driver_name(self.index) == Some("intel-gpu")
             && offset >= 0x1000_0000_0000
@@ -428,9 +432,16 @@ impl FileOps for DriCardFile {
     /// An amdgpu buffer's pending clear or move.
     #[cfg(feature = "amdgpu")]
     fn prepare_shared_mmap<'a>(&'a self, offset: u64, _len: usize) -> Option<FsFuture<'a, ()>> {
-        self.amdgpu_gem.prepare_mmap(offset)
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { self.amdgpu_gem.prepare_mmap(offset) };
+        __inner.map(|__fut| {
+            narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __fut)
+        })
     }
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
         crate::intel_gpu_gem::cpu_mapping::published(lifetime);
         #[cfg(feature = "amdgpu")]
@@ -444,22 +455,29 @@ impl FileOps for DriCardFile {
     /// maps that to `EAGAIN` for `O_NONBLOCK`, while a blocking fd parks on
     /// `event_wait` (`drm_read`).
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            let now = narf_time::wall::monotonic_ns();
-            // Only surface a flip-complete event once its simulated-vblank
-            // time has arrived. Linux returns 0 without consuming when `buf`
-            // cannot hold the whole event; DrmEventQueue preserves that rule.
-            if let Some(read) = self.events.lock().read_deliverable_event(now, buf) {
-                return Ok(read);
-            }
-            Err(FsError::WouldBlock)
-        })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            Box::pin(async move {
+                let now = narf_time::wall::monotonic_ns();
+                // Only surface a flip-complete event once its simulated-vblank
+                // time has arrived. Linux returns 0 without consuming when `buf`
+                // cannot hold the whole event; DrmEventQueue preserves that rule.
+                if let Some(read) = self.events.lock().read_deliverable_event(now, buf) {
+                    return Ok(read);
+                }
+                Err(FsError::WouldBlock)
+            })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     /// `drm_poll`: `POLLIN | POLLRDNORM` while the front event is readable —
     /// its simulated vblank has arrived, its hardware flip completed or the
     /// vblank count it waits for began.
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let now = narf_time::wall::monotonic_ns();
         let (ready, flip_pending) = self.events.lock().poll(now);
         // A poller waiting on a flip that never comes is where a lost flip
@@ -479,6 +497,8 @@ impl FileOps for DriCardFile {
         interest: u32,
         waker: &core::task::Waker,
     ) -> Option<core::task::Poll<u32>> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Some(
             self.event_wait
                 .queue()
@@ -494,6 +514,8 @@ impl FileOps for DriCardFile {
         interest: u32,
         waker: &core::task::Waker,
     ) -> Option<u32> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Some(
             self.event_wait
                 .queue()
@@ -502,35 +524,50 @@ impl FileOps for DriCardFile {
     }
 
     fn disarm_readiness(&self, id: u64) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.event_wait.queue().disarm(id);
         true
     }
 
     /// Every way an event becomes readable wakes `event_wait`.
     fn readiness_notifies(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         true
     }
 
     /// Drain the (user pointer, vblank deadline) pairs the last atomic
     /// commit's OUT_FENCE_PTR properties produced. See the field docs.
     fn drm_take_out_fences(&self) -> Vec<(u64, u64)> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         core::mem::take(&mut *self.pending_out_fences.lock())
     }
 
     /// Consume this task's pending fenced-EXECBUFFER fence for FENCE_FD_OUT.
     fn drm_execbuf_fence(&self) -> Option<Arc<dyn narf_filesystem::DrmFence>> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.virtgpu.take_execbuf_fence()
     }
 
     fn drm_execbuf_context(&self, ring_idx: u32) -> Option<u64> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Some(self.virtgpu.execbuf_context(ring_idx))
     }
 
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { Err(FsError::InvalidData) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { Box::pin(async move { Err(FsError::InvalidData) }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let perms = self.metadata.lock().perms;
         Stat {
             size: 0,
@@ -545,57 +582,95 @@ impl FileOps for DriCardFile {
 
     /// `st_rdev` = DRM_MAJOR(226):minor(card index). See [`card_rdev`].
     fn rdev(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         card_rdev(self.index)
     }
 
     /// The devtmpfs node's inode: every open of `/dev/dri/cardN` is the
     /// same inode on Linux, so it reports devfs's number for this `rdev`.
     fn ino(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         narf_filesystem::devfs::char_device_inode(self.rdev())
     }
 
     fn owners(&self) -> (u32, u32) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let m = self.metadata.lock();
         (m.uid, m.gid)
     }
 
     fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
-        let mut metadata = self.metadata.lock();
-        metadata.uid = uid;
-        metadata.gid = gid;
-        Box::pin(async { Ok(()) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            let mut metadata = self.metadata.lock();
+            metadata.uid = uid;
+            metadata.gid = gid;
+            Box::pin(async { Ok(()) })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-        self.metadata.lock().perms = perms & 0o7777;
-        Box::pin(async { Ok(()) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            self.metadata.lock().perms = perms & 0o7777;
+            Box::pin(async { Ok(()) })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     // POSIX-ACL xattr storage on the shared per-device metadata — see the
     // `drm_node_*_xattr` helpers. logind's udev `uaccess` builtin setxattr's the
     // active session's ACL here; the open-time permission check reads it back.
     fn get_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, Vec<u8>> {
-        let r = drm_node_get_xattr(&self.metadata, name);
-        Box::pin(async move { r })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            let r = drm_node_get_xattr(&self.metadata, name);
+            Box::pin(async move { r })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], _flags: u32) -> FsFuture<'a, ()> {
-        let r = drm_node_set_xattr(&self.metadata, name, value);
-        Box::pin(async move { r })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            let r = drm_node_set_xattr(&self.metadata, name, value);
+            Box::pin(async move { r })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn list_xattr<'a>(&'a self) -> FsFuture<'a, Vec<u8>> {
-        let out = drm_node_list_xattr(&self.metadata);
-        Box::pin(async move { Ok(out) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            let out = drm_node_list_xattr(&self.metadata);
+            Box::pin(async move { Ok(out) })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn remove_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        let r = drm_node_remove_xattr(&self.metadata, name);
-        Box::pin(async move { r })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            let r = drm_node_remove_xattr(&self.metadata, name);
+            Box::pin(async move { r })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     /// drm_show_fdinfo.
     fn show_fdinfo(&self, out: &mut String) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "amdgpu")]
         drm_show_fdinfo(self.index, &self.amdgpu_gem, out);
         #[cfg(not(feature = "amdgpu"))]
@@ -1011,6 +1086,8 @@ impl FileOps for DriCardFile {
     /// serves. Without the fallback, kmscube's first buffer map produced
     /// an unbackable mapping and a fatal fault at first write.
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         match crate::drm_ioctl_bridge::dispatch_mmap(self.index, self.open_id, offset, len) {
             Ok(frames) => Ok(frames),
             Err(dumb_miss) => {
@@ -1044,6 +1121,8 @@ impl FileOps for DriCardFile {
     }
 
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         if let Some(lease) = retain_dumb_mapping(self.index, self.open_id, offset, len) {
             return Some(lease as Arc<dyn MmapLifetime>);
         }
@@ -1068,10 +1147,14 @@ impl FileOps for DriCardFile {
     /// `sys_ioctl(DRM_IOCTL_PRIME_HANDLE_TO_FD)` can export a GEM handle
     /// on this card as a fresh dma-buf fd.
     fn as_drm_card_index(&self) -> Option<u32> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Some(self.index)
     }
 
     fn drm_prime_export_file(&self, gem_handle: u32) -> Result<Arc<dyn FileOps>, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
         if crate::drm_registry::driver_name(self.index) == Some("intel-gpu") {
             return Ok(intel_dma_buf_file(
@@ -1085,10 +1168,12 @@ impl FileOps for DriCardFile {
             return amdgpu_dma_buf_file(object);
         }
         if let Some(resource) = self.virtgpu.export_resource(gem_handle) {
-            return Ok(Arc::new(VirtGpuPrimeDmaBufFile {
-                resource,
-                inode: dma_buf_inode(),
-            }));
+            return Ok(narf_filesystem::ioctl_domain::shared_file(
+                VirtGpuPrimeDmaBufFile {
+                    resource,
+                    inode: dma_buf_inode(),
+                },
+            ));
         }
         // A dumb buffer of the card, by this open's handle; ENOENT for any
         // other number (drm_gem_object_lookup in the calling file's table).
@@ -1096,6 +1181,8 @@ impl FileOps for DriCardFile {
     }
 
     fn drm_prime_import_file(&self, dmabuf: &Arc<dyn FileOps>) -> Result<u32, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
         if crate::drm_registry::driver_name(self.index) == Some("intel-gpu") {
             return intel_prime_import(self.index, &self.intel.gem, dmabuf);
@@ -1271,7 +1358,9 @@ pub(crate) fn intel_dma_buf_file(
     object: Arc<crate::intel_gpu_gem::GemObject>,
 ) -> Arc<dyn FileOps> {
     let (card, object) = object.prime_origin().unwrap_or((card, object));
-    Arc::new(IntelPrimeDmaBufFile {
+    // Shared header: the syscall layer installs this into the
+    // caller's fd table after the instance scope closes.
+    narf_filesystem::ioctl_domain::shared_file(IntelPrimeDmaBufFile {
         card,
         object,
         inode: dma_buf_inode(),
@@ -1309,18 +1398,30 @@ impl FileOps for IntelPrimeDmaBufFile {
         Some(self)
     }
     fn ino(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.inode.ino
     }
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.inode.attrs()
     }
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async { Err(FsError::InvalidData) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { Box::pin(async { Err(FsError::InvalidData) }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async { Err(FsError::InvalidData) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { Box::pin(async { Err(FsError::InvalidData) }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Stat {
             size: self.object.size(),
             blocks: self.object.size().div_ceil(512),
@@ -1336,23 +1437,38 @@ impl FileOps for IntelPrimeDmaBufFile {
         offset: u64,
         len: usize,
     ) -> Result<narf_filesystem::MmapBacking, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.object.backing(offset, len)
     }
     fn dma_buf_vmap<'a>(
         &'a self,
     ) -> Option<FsFuture<'a, Arc<dyn narf_filesystem::dma_buf::DmaBufVmap>>> {
-        Some(Box::pin(crate::intel_gpu_gem::cpu_mapping::vmap(
-            self.card,
-            self.object.clone(),
-        )))
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            Some(Box::pin(crate::intel_gpu_gem::cpu_mapping::vmap(
+                self.card,
+                self.object.clone(),
+            )))
+        };
+        __inner.map(|__fut| {
+            narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __fut)
+        })
     }
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         crate::intel_gpu_gem::cpu_mapping::published(lifetime);
     }
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Ok(self.object.backing(offset, len)?.frames)
     }
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.object.backing(offset, len).ok()?.lifetime
     }
     fn ioctl_domain(&self) -> narf_lib::id::DomainId {
@@ -1431,6 +1547,8 @@ struct DumbBackingLease {
 
 impl Drop for DumbBackingLease {
     fn drop(&mut self) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         crate::drm_ioctl_bridge::release_dumb_backing_ref(self.card_index, self.gem_handle);
     }
 }
@@ -1510,23 +1628,37 @@ impl FileOps for PrimeDmaBufFile {
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.inode.ino
     }
 
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.inode.attrs()
     }
 
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        // A dma-buf is not byte-readable; it is mmap'd. read() → 0 (EOF).
-        Box::pin(async move { Ok(0) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            // A dma-buf is not byte-readable; it is mmap'd. read() → 0 (EOF).
+            Box::pin(async move { Ok(0) })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { Err(FsError::InvalidData) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { Box::pin(async move { Err(FsError::InvalidData) }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Stat {
             size: self.byte_len as u64,
             blocks: (self.byte_len as u64).div_ceil(512),
@@ -1543,6 +1675,8 @@ impl FileOps for PrimeDmaBufFile {
     /// straight into the scanout-source frames. `offset` is a byte offset
     /// into the buffer (0 for a whole-buffer map, as gbm/kwin issue).
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         // The range's end is computed without wrapping: every frame handed out
         // lies inside the buffer.
         if offset % 4096 != 0
@@ -1558,6 +1692,8 @@ impl FileOps for PrimeDmaBufFile {
     }
 
     fn mmap_lifetime(&self, _offset: u64, _len: usize) -> Option<Arc<dyn MmapLifetime>> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Some(Arc::clone(&self.backing) as Arc<dyn MmapLifetime>)
     }
 
@@ -1580,6 +1716,8 @@ impl FileOps for PrimeDmaBufFile {
     /// This fd is an exported DRM buffer — hand back the GEM handle it
     /// wraps so `PRIME_FD_TO_HANDLE` can re-import it.
     fn as_prime_gem_handle(&self) -> Option<u32> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Some(self.gem_handle)
     }
 }
@@ -1604,22 +1742,34 @@ impl FileOps for VirtGpuPrimeDmaBufFile {
     dma_buf_poll_ops!();
 
     fn ino(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.inode.ino
     }
 
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.inode.attrs()
     }
 
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { Ok(0) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { Box::pin(async move { Ok(0) }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { Err(FsError::InvalidData) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { Box::pin(async move { Err(FsError::InvalidData) }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let size = self.resource.len() as u64;
         Stat {
             size,
@@ -1633,6 +1783,8 @@ impl FileOps for VirtGpuPrimeDmaBufFile {
     }
 
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         if !self.resource.is_cpu_mappable()
             || offset & 0xfff != 0
             || len == 0
@@ -1648,6 +1800,8 @@ impl FileOps for VirtGpuPrimeDmaBufFile {
     }
 
     fn mmap_lifetime(&self, _offset: u64, _len: usize) -> Option<Arc<dyn MmapLifetime>> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Some(Arc::clone(&self.resource) as Arc<dyn MmapLifetime>)
     }
 
@@ -1742,10 +1896,13 @@ pub(crate) fn amdgpu_dma_buf_file(
     {
         return Err(FsError::OperationNotPermitted);
     }
-    Ok(Arc::new(AmdgpuDmaBufFile {
-        object,
-        inode: dma_buf_inode(),
-    }))
+    // Shared header: installed by the syscall layer (see above).
+    Ok(narf_filesystem::ioctl_domain::shared_file(
+        AmdgpuDmaBufFile {
+            object,
+            inode: dma_buf_inode(),
+        },
+    ))
 }
 
 #[cfg(feature = "amdgpu")]
@@ -1764,42 +1921,70 @@ impl FileOps for AmdgpuDmaBufFile {
         offset: u64,
         len: usize,
     ) -> Result<narf_filesystem::MmapBacking, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         crate::amdgpu_gem::cpu_mapping::backing(self.object.clone(), offset, len)
     }
     fn dma_buf_vmap<'a>(
         &'a self,
     ) -> Option<FsFuture<'a, Arc<dyn narf_filesystem::dma_buf::DmaBufVmap>>> {
-        Some(Box::pin(crate::amdgpu_gem::cpu_mapping::vmap(
-            self.object.clone(),
-        )))
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            Some(Box::pin(crate::amdgpu_gem::cpu_mapping::vmap(
+                self.object.clone(),
+            )))
+        };
+        __inner.map(|__fut| {
+            narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __fut)
+        })
     }
     /// The buffer's pending clear or move.
     fn prepare_shared_mmap<'a>(&'a self, _offset: u64, _len: usize) -> Option<FsFuture<'a, ()>> {
-        crate::amdgpu_gem::cpu_mapping::prepare(&self.object)
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { crate::amdgpu_gem::cpu_mapping::prepare(&self.object) };
+        __inner.map(|__fut| {
+            narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __fut)
+        })
     }
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "amdgpu")]
         crate::amdgpu_gem::cpu_mapping::published(lifetime);
         #[cfg(not(feature = "amdgpu"))]
         let _ = lifetime;
     }
     fn ino(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.inode.ino
     }
 
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.inode.attrs()
     }
 
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { Ok(0) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { Box::pin(async move { Ok(0) }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { Err(FsError::InvalidData) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { Box::pin(async move { Err(FsError::InvalidData) }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Stat {
             size: self.object.byte_len,
             blocks: self.object.byte_len.div_ceil(512),
@@ -1812,6 +1997,8 @@ impl FileOps for AmdgpuDmaBufFile {
     }
 
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         if self.object.flags & u64::from(crate::amdgpu_uapi::AMDGPU_GEM_CREATE_NO_CPU_ACCESS) != 0 {
             return Err(FsError::OperationNotPermitted);
         }
@@ -1819,6 +2006,8 @@ impl FileOps for AmdgpuDmaBufFile {
     }
 
     fn mmap_lifetime(&self, _offset: u64, _len: usize) -> Option<Arc<dyn MmapLifetime>> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         if self.object.flags & u64::from(crate::amdgpu_uapi::AMDGPU_GEM_CREATE_NO_CPU_ACCESS) != 0 {
             return None;
         }
@@ -1880,14 +2069,17 @@ pub(crate) fn prime_export_dumb(
         card_index,
         gem_handle,
     });
-    Some(Arc::new(PrimeDmaBufFile {
-        phys,
-        byte_len,
-        gem_handle,
-        backing,
-        dma_buf,
-        inode: dma_buf_inode(),
-    }))
+    // Shared header: installed by the syscall layer (see above).
+    Some(narf_filesystem::ioctl_domain::shared_file(
+        PrimeDmaBufFile {
+            phys,
+            byte_len,
+            gem_handle,
+            backing,
+            dma_buf,
+            inode: dma_buf_inode(),
+        },
+    ))
 }
 
 // ── DriRenderFile ──────────────────────────────────────────────────────────
@@ -1973,6 +2165,8 @@ impl DriRenderFile {
 
 impl Drop for DriRenderFile {
     fn drop(&mut self) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         device_closed(self.index);
         // Quiesce the host resource before `DmaBuffer::drop` releases its
         // pages. If the device is already gone or rejects teardown, retain
@@ -1988,6 +2182,8 @@ impl Drop for DriRenderFile {
 impl FileOps for DriRenderFile {
     /// drm_show_fdinfo.
     fn show_fdinfo(&self, out: &mut String) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "amdgpu")]
         drm_show_fdinfo(self.index, &self.amdgpu_gem, out);
         #[cfg(not(feature = "amdgpu"))]
@@ -1998,6 +2194,8 @@ impl FileOps for DriRenderFile {
         offset: u64,
         len: usize,
     ) -> Result<narf_filesystem::MmapBacking, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
         if crate::drm_registry::driver_name(self.index) == Some("intel-gpu") {
             return self.intel.gem.mmap_backing(offset, len);
@@ -2014,9 +2212,16 @@ impl FileOps for DriRenderFile {
     /// An amdgpu buffer's pending clear or move.
     #[cfg(feature = "amdgpu")]
     fn prepare_shared_mmap<'a>(&'a self, offset: u64, _len: usize) -> Option<FsFuture<'a, ()>> {
-        self.amdgpu_gem.prepare_mmap(offset)
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { self.amdgpu_gem.prepare_mmap(offset) };
+        __inner.map(|__fut| {
+            narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __fut)
+        })
     }
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
         crate::intel_gpu_gem::cpu_mapping::published(lifetime);
         #[cfg(feature = "amdgpu")]
@@ -2027,12 +2232,17 @@ impl FileOps for DriRenderFile {
     /// `drm_read` on a file with no event: `EAGAIN` for `O_NONBLOCK`,
     /// otherwise it waits on `event_wait`.
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { Err(FsError::WouldBlock) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { Box::pin(async move { Err(FsError::WouldBlock) }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     /// `drm_poll`: an empty `event_list` is not readable (and a DRM file is
     /// never writable).
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         0
     }
 
@@ -2042,6 +2252,8 @@ impl FileOps for DriRenderFile {
         interest: u32,
         waker: &core::task::Waker,
     ) -> Option<core::task::Poll<u32>> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Some(
             self.event_wait
                 .arm(id, interest, waker, || self.poll_readiness()),
@@ -2054,6 +2266,8 @@ impl FileOps for DriRenderFile {
         interest: u32,
         waker: &core::task::Waker,
     ) -> Option<u32> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Some(
             self.event_wait
                 .arm_persistent(id, interest, waker, || self.poll_readiness()),
@@ -2061,15 +2275,22 @@ impl FileOps for DriRenderFile {
     }
 
     fn disarm_readiness(&self, id: u64) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.event_wait.disarm(id);
         true
     }
 
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { Err(FsError::InvalidData) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { Box::pin(async move { Err(FsError::InvalidData) }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let perms = self.metadata.lock().perms;
         Stat {
             size: 0,
@@ -2084,52 +2305,88 @@ impl FileOps for DriRenderFile {
 
     /// `st_rdev` = DRM_MAJOR(226):minor(128 + card index). See [`render_rdev`].
     fn rdev(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         render_rdev(self.index)
     }
 
     /// See `DriCardFile::ino`: the devtmpfs node's inode for this `rdev`.
     fn ino(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         narf_filesystem::devfs::char_device_inode(self.rdev())
     }
 
     fn owners(&self) -> (u32, u32) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let m = self.metadata.lock();
         (m.uid, m.gid)
     }
 
     fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
-        let mut metadata = self.metadata.lock();
-        metadata.uid = uid;
-        metadata.gid = gid;
-        Box::pin(async { Ok(()) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            let mut metadata = self.metadata.lock();
+            metadata.uid = uid;
+            metadata.gid = gid;
+            Box::pin(async { Ok(()) })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-        self.metadata.lock().perms = perms & 0o7777;
-        Box::pin(async { Ok(()) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            self.metadata.lock().perms = perms & 0o7777;
+            Box::pin(async { Ok(()) })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     // POSIX-ACL xattr storage on the shared per-device metadata — see the
     // `drm_node_*_xattr` helpers. logind's udev `uaccess` builtin setxattr's the
     // active session's ACL here; the open-time permission check reads it back.
     fn get_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, Vec<u8>> {
-        let r = drm_node_get_xattr(&self.metadata, name);
-        Box::pin(async move { r })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            let r = drm_node_get_xattr(&self.metadata, name);
+            Box::pin(async move { r })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], _flags: u32) -> FsFuture<'a, ()> {
-        let r = drm_node_set_xattr(&self.metadata, name, value);
-        Box::pin(async move { r })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            let r = drm_node_set_xattr(&self.metadata, name, value);
+            Box::pin(async move { r })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn list_xattr<'a>(&'a self) -> FsFuture<'a, Vec<u8>> {
-        let out = drm_node_list_xattr(&self.metadata);
-        Box::pin(async move { Ok(out) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            let out = drm_node_list_xattr(&self.metadata);
+            Box::pin(async move { Ok(out) })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn remove_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        let r = drm_node_remove_xattr(&self.metadata, name);
-        Box::pin(async move { r })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            let r = drm_node_remove_xattr(&self.metadata, name);
+            Box::pin(async move { r })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     /// DRM_IOCTL_* dispatch for `/dev/dri/renderD<N+128>`. Render-node
@@ -2373,19 +2630,27 @@ impl FileOps for DriRenderFile {
     /// import/export ioctls Mesa issues on the render fd (it opens the render
     /// node, not the card node, for its GBM/EGL context).
     fn as_drm_render_index(&self) -> Option<u32> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Some(self.index)
     }
 
     /// Consume this task's pending fenced-EXECBUFFER fence for FENCE_FD_OUT.
     fn drm_execbuf_fence(&self) -> Option<Arc<dyn narf_filesystem::DrmFence>> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.virtgpu.take_execbuf_fence()
     }
 
     fn drm_execbuf_context(&self, ring_idx: u32) -> Option<u64> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Some(self.virtgpu.execbuf_context(ring_idx))
     }
 
     fn drm_prime_export_file(&self, gem_handle: u32) -> Result<Arc<dyn FileOps>, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
         if crate::drm_registry::driver_name(self.index) == Some("intel-gpu") {
             return Ok(intel_dma_buf_file(
@@ -2400,13 +2665,17 @@ impl FileOps for DriRenderFile {
         let Some(resource) = self.virtgpu.export_resource(gem_handle) else {
             return Err(FsError::NotFound);
         };
-        Ok(Arc::new(VirtGpuPrimeDmaBufFile {
-            resource,
-            inode: dma_buf_inode(),
-        }))
+        Ok(narf_filesystem::ioctl_domain::shared_file(
+            VirtGpuPrimeDmaBufFile {
+                resource,
+                inode: dma_buf_inode(),
+            },
+        ))
     }
 
     fn drm_prime_import_file(&self, dmabuf: &Arc<dyn FileOps>) -> Result<u32, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
         if crate::drm_registry::driver_name(self.index) == Some("intel-gpu") {
             return intel_prime_import(self.index, &self.intel.gem, dmabuf);
@@ -2431,6 +2700,8 @@ impl FileOps for DriRenderFile {
     }
 
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         if crate::drm_registry::driver_name(self.index) == Some("virtio_gpu") {
             return crate::drm_ioctl_bridge::dispatch_virtgpu_mmap(&self.virtgpu, offset, len);
         }
@@ -2443,6 +2714,8 @@ impl FileOps for DriRenderFile {
     }
 
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "amdgpu")]
         if crate::drm_registry::driver_name(self.index) == Some("amdgpu") {
             // As on the card node: the mapping holds the buffer.

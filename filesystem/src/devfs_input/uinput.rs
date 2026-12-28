@@ -858,47 +858,61 @@ fn user_string(ctx: &dyn IoctlContext, address: u64) -> Result<String, FsError> 
 impl FileOps for UinputControlFile {
     /// Events of the device once there is one, its description before that.
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            if buf.is_empty() {
-                return Ok(0);
-            }
-            // `udev->mutex`, over the whole of it: two threads that write a
-            // frame each do not mix them.
-            let mut draft = self.draft.lock().await;
-            let node = self.created.lock().as_ref().map(|(_, node)| node.clone());
-            if let Some(node) = node {
-                return self.inject(&node, buf);
-            }
-            draft.editable()?;
-            draft.set_up_legacy(buf)?;
-            Ok(buf.len())
-        })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            Box::pin(async move {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                // `udev->mutex`, over the whole of it: two threads that write a
+                // frame each do not mix them.
+                let mut draft = self.draft.lock().await;
+                let node = self.created.lock().as_ref().map(|(_, node)| node.clone());
+                if let Some(node) = node {
+                    return self.inject(&node, buf);
+                }
+                draft.editable()?;
+                draft.set_up_legacy(buf)?;
+                Ok(buf.len())
+            })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     /// What clients sent the device. Nothing yet is would-block, never a
     /// 0-byte read, which would tell the process its device had hung up.
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let result = self.channel.read(buf);
-        Box::pin(async move { result })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let result = self.channel.read(buf);
+            Box::pin(async move { result })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn nonblock_read_eagain(&self) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         true
     }
 
     fn is_stream(&self) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         true
     }
 
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         self.channel.readiness.mask()
     }
 
-    fn readiness(&self) -> Option<&Readiness> {
-        Some(&self.channel.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        f(&self.channel.readiness);
+        true
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         Stat {
             size: 0,
             blocks: 0,
@@ -911,11 +925,13 @@ impl FileOps for UinputControlFile {
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         // UINPUT_MINOR.
         crate::devfs::linux_makedev(10, 223)
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
     }
 

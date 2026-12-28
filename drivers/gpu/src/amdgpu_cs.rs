@@ -921,32 +921,49 @@ impl narf_filesystem::DrmFence for JobFence {
         self: Arc<Self>,
         deadline_ns: u64,
     ) -> Option<narf_filesystem::FsFuture<'static, bool>> {
-        crate::drm::syncobj::DmaFence::completion_hint(self, deadline_ns)
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { crate::drm::syncobj::DmaFence::completion_hint(self, deadline_ns) };
+        __inner.map(|__fut| {
+            narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __fut)
+        })
     }
 
     fn is_signalled(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.engine.signalled(self.seq)
     }
     fn is_submit_ready(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.engine.scheduled(self.seq)
     }
     fn wait(&self, timeout_ms: u64) -> bool {
         crate::drm::syncobj::DmaFence::wait(self, timeout_ms.saturating_mul(1_000_000))
     }
     fn context(&self) -> Option<u64> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.timeline
     }
     fn seqno(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.seq
     }
     fn driver_name(&self) -> &str {
         "amdgpu"
     }
     fn owner(&self) -> Option<u64> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Some(self.owner)
     }
     /// `dma_fence.timestamp`: when the engine saw the job complete.
     fn timestamp_ns(&self) -> Option<u64> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.engine.signal_time(self.seq)
     }
 }
@@ -955,6 +972,8 @@ impl narf_filesystem::DrmFence for JobFence {
 struct Scheduled(Arc<JobFence>);
 impl narf_filesystem::DrmFence for Scheduled {
     fn is_signalled(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.0.engine.scheduled(self.0.seq)
     }
     fn wait(&self, timeout_ms: u64) -> bool {

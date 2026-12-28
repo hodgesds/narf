@@ -257,7 +257,7 @@ fn step_inner(
             // drm_syncobj_handle_to_fd: an unknown handle is -EINVAL.
             let core = lookup(table, handle).ok_or(FsError::InvalidData)?;
             let fd = ctx
-                .install_file(Arc::new(SyncobjFile { core }), true)
+                .install_file(syncobj_file(core), true)
                 .map_err(|_| FsError::OutOfMemory);
             let fd = match fd {
                 Ok(fd) => fd,
@@ -741,7 +741,8 @@ impl SyncobjFile {
 /// A syncobj fd for `core`, for callers that mint one themselves
 /// (`AMDGPU_FENCE_TO_HANDLE_GET_SYNCOBJ_FD`).
 pub fn syncobj_file(core: Arc<SyncObjCore>) -> Arc<dyn FileOps> {
-    Arc::new(SyncobjFile { core })
+    // Shared header: installed into the caller's fd table.
+    narf_filesystem::ioctl_domain::shared_file(SyncobjFile { core })
 }
 
 impl FileOps for SyncobjFile {

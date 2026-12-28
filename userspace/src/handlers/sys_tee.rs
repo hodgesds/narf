@@ -78,9 +78,9 @@ pub(crate) fn sys_tee(ctx: &mut dyn TrapContext) {
         || {
             input
                 .ops
-                .readiness()
-                .zip(output.ops.readiness())
-                .is_some_and(|(left, right)| core::ptr::eq(left, right))
+                .readiness_id()
+                .zip(output.ops.readiness_id())
+                .is_some_and(|(left, right)| left == right)
         },
         |(read, write)| read.shares_pipe_with(write),
     );
@@ -97,7 +97,8 @@ pub(crate) fn sys_tee(ctx: &mut dyn TrapContext) {
     // the payload to the destination's OWN framing: teeing a packet pipe ran
     // every record together, and teeing into a packet pipe invented record
     // boundaries the source never had.
-    if let Some(outcome) = crate::pipe::transfer(input.ops.as_ref(), output.ops.as_ref(), len, true) {
+    if let Some(outcome) = crate::pipe::transfer(input.ops.as_ref(), output.ops.as_ref(), len, true)
+    {
         match outcome {
             // 0 reaches here only from `ipipe_prep`'s end-of-stream arm — an
             // empty source whose last writer is gone. Every other empty-source
@@ -125,9 +126,8 @@ pub(crate) fn sys_tee(ctx: &mut dyn TrapContext) {
             ctx.set_return(SyscallReturn::ok(0)); // real EOF: no writers left
             return;
         }
-        let nonblock = flags & SPLICE_F_NONBLOCK != 0
-            || input.nonblocking()
-            || output.nonblocking();
+        let nonblock =
+            flags & SPLICE_F_NONBLOCK != 0 || input.nonblocking() || output.nonblocking();
         if nonblock {
             ctx.set_return(errno_ret(EAGAIN));
             return;
@@ -152,10 +152,7 @@ pub(crate) fn sys_tee(ctx: &mut dyn TrapContext) {
     match poll_blocking(output.ops.write(0, &data)) {
         Some(Ok(n)) => teed(ctx, &input, &output, n),
         Some(Err(narf_filesystem::FsError::WouldBlock)) => {
-            if flags & SPLICE_F_NONBLOCK != 0
-                || input.nonblocking()
-                || output.nonblocking()
-            {
+            if flags & SPLICE_F_NONBLOCK != 0 || input.nonblocking() || output.nonblocking() {
                 ctx.set_return(errno_ret(EAGAIN));
                 return;
             }
@@ -178,12 +175,7 @@ pub(crate) fn sys_tee(ctx: &mut dyn TrapContext) {
 }
 
 /// The end of a tee of `copied` bytes.
-fn teed(
-    ctx: &mut dyn TrapContext,
-    input: &CopyFdEndpoint,
-    output: &CopyFdEndpoint,
-    copied: usize,
-) {
+fn teed(ctx: &mut dyn TrapContext, input: &CopyFdEndpoint, output: &CopyFdEndpoint, copied: usize) {
     if copied != 0 {
         input.accessed();
         output.modified();

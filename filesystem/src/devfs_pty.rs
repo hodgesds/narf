@@ -2760,6 +2760,13 @@ impl FileOps for PtyMaster {
     /// - `TIOCGPGRP`    — read fg_pgrp into *(i32*)arg
     /// - `TIOCGPTPEER`  — NOT handled here; the syscall layer special-cases
     ///   it to allocate a fresh fd in the caller's table.
+    ///
+    /// Explicit FRAME declaration: pty/tty state is shared FRAME core (line discipline, sessions, IRQ). Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
         if self.hung_up() {
             return Err(hung_up_tty_ioctl(cmd));
@@ -3345,6 +3352,13 @@ impl FileOps for PtySlave {
     /// - `TIOCGPGRP`  — read the per-tty fg_pgrp
     /// - `TIOCSCTTY`  — install this PTY as the caller's controlling tty
     ///   via the userspace registry (see `set_controlling_tty_hook`).
+    ///
+    /// Explicit FRAME declaration: pty/tty state is shared FRAME core (line discipline, sessions, IRQ). Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
         if self.hung_up() {
             return Err(hung_up_tty_ioctl(cmd));

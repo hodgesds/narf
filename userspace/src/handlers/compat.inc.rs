@@ -4413,6 +4413,8 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
     }
 
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, narf_filesystem::FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(self.inner.ioctl_domain());
         self.inner.ioctl(cmd, arg)
     }
 
@@ -4476,8 +4478,11 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
     // a blocking read had no readiness source to park on and failed EAGAIN
     // (sudo / su password prompts).
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        self.inner.readiness()
+    fn with_readiness(
+        &self,
+        f: &mut dyn FnMut(&narf_lib::readiness::Readiness),
+    ) -> bool {
+        self.inner.with_readiness(f)
     }
 
     fn readiness_notifies(&self) -> bool {

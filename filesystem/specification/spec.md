@@ -1352,7 +1352,9 @@ pub trait FileOps {
     fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError>;
     fn llseek_pos(&self, offset: i64, whence: u32, pos: u64) -> Option<Result<u64, i64>>;
     fn unsigned_offsets(&self) -> bool;
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness>;
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness))
+        -> bool; // scoped accessor: cell lent inside entry scope only,
+                 // results by value (readiness_mask/seq/id copy-outs)
     fn arm_readiness(&self, task_id: u64, interest: u32, waker: &Waker)
         -> Option<Poll<u32>>;
     fn arm_readiness_exclusive(&self, task_id: u64, interest: u32, waker: &Waker)
@@ -1404,7 +1406,10 @@ pub trait NetNs: Send + Sync + Debug {
 }
 fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool;
 fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool)
-    -> Result<i32, FsError>; // O_RDONLY; full table is TooManyOpenFiles (EMFILE)
+    -> Result<i32, FsError>; // O_RDONLY; full table is TooManyOpenFiles (EMFILE);
+                             // from a declared ioctl the file's Arc header must
+                             // be shared-allocated (ioctl_domain::shared_file),
+                             // a domain-owned header is refused InvalidData
 fn reserve_fd(&self, cloexec: bool)
     -> Result<Box<dyn ReservedFd>, FsError>; // get_unused_fd_flags; EMFILE first
 fn install_file_flags(&self, file: Arc<dyn FileOps>, cloexec: bool,
@@ -1773,12 +1778,24 @@ overlay forwards it to the active file of a special file, and refuses one on a
 regular file that was in a lower layer when it was looked up, as
 `ovl_file_operations` has no ioctl handler.
 Drivers never dereference process addresses themselves.
-A device file may declare `ioctl_domain()`; dispatch through
-`ioctl_user_scoped` (the syscall layer and forwarding wrappers) then runs
-the handler's prologue and every poll in that instance domain, while
-`IoctlContext` user copies and caller services cross back to the caller's
-domain (copies with the instance key unioned for the kernel buffer).
-`FRAME`, the default, is unscoped. See `filesystem/src/ioctl_domain.rs`.
+Every file that overrides `ioctl`, `ioctl_user` or `ioctl_async`
+declares `ioctl_domain()` explicitly: a driver domain, a forwarded
+inner domain (proxies), or `FRAME` with the shared-core reason at
+the declaration. The default is FRAME only for a file with no
+ioctl handler (ENOTTY). Dispatch through `ioctl_user_scoped` /
+`ioctl_async_scoped` (the syscall layer, the generic
+filesystem-ioctl relay and forwarding wrappers) runs the handler's
+prologue and every poll in that instance domain, while
+`IoctlContext` user copies and caller services cross back to the
+caller's domain (copies with the instance key unioned for the
+kernel buffer). Cross-entry points that can touch allocations an
+ioctl retained — read/write, poll/readiness, mmap
+validate/backing/fault, flush/fsync, release — enter the same
+instance domain at the implementation entry (`enter_instance` /
+`scope_future`); a FRAME file's retained state is shared-heap and
+FRAME-reachable from every scope. The census in
+`docs/BUILTIN_DOMAIN_SCOPING.md` ends at zero undeclared. See
+`filesystem/src/ioctl_domain.rs`.
 `caller_file(fd: i32) -> Result<Arc<dyn FileOps>, FsError>` is the lookup for a
 request that names a descriptor and arrives without an `IoctlContext`, such as
 a netlink message: the calling process's table, `BadFd` for a descriptor that is

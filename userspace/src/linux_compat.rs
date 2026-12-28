@@ -88,6 +88,13 @@ impl SignalFdFile {
 }
 
 impl FileOps for SignalFdFile {
+    /// Explicit FRAME declaration: syscall-object state is shared FRAME core. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
+
     /// Linux `signalfd4` uses `anon_inode_getfile_fmode("[signalfd]")`: every such file shares the ONE `anon_inodefs` inode
     /// (`fs/anon_inodes.c::anon_inode_inode`), so all of them report the
     /// same `(st_dev, st_ino)`.
@@ -178,8 +185,9 @@ impl FileOps for SignalFdFile {
         );
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        Some(&self.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        f(&self.readiness);
+        true
     }
 
     /// Publish the waiter before reconciling the cell to the live pending level.
@@ -471,6 +479,13 @@ impl MemFdFile {
 }
 
 impl FileOps for MemFdFile {
+    /// Explicit FRAME declaration: shmem/page-cache state is shared FRAME core. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
+
     fn ino(&self) -> u64 {
         self.inode.ino
     }

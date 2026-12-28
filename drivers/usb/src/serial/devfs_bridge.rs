@@ -943,6 +943,8 @@ impl TtyUsbFile {
 impl FileOps for TtyUsbFile {
     /// The devfs inode of this device's `/dev` node.
     fn ino(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         narf_filesystem::devfs::char_device_inode(self.rdev())
     }
 
@@ -951,8 +953,13 @@ impl FileOps for TtyUsbFile {
     /// Returns immediately with the bytes available; callers that want
     /// blocking behaviour must poll until `poll_readiness` returns `POLL_IN`.
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let n = self.port.lock().rx.pop(buf);
-        Box::pin(async move { Ok(n) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let n = self.port.lock().rx.pop(buf);
+            Box::pin(async move { Ok(n) })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     /// Push `buf` into the TX ring.
@@ -964,21 +971,28 @@ impl FileOps for TtyUsbFile {
     /// `drivers/usb/serial/generic.c` — enqueues data into the urb
     /// write buffer, then calls `usb_serial_generic_write_start`.
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        let (n, index) = {
-            let mut port = self.port.lock();
-            (port.tx.push(buf), port.index)
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let (n, index) = {
+                let mut port = self.port.lock();
+                (port.tx.push(buf), port.index)
+            };
+            // A module-owned node has no supervisor pump: tell its driver
+            // (outside the port lock) that bytes are queued; a built-in
+            // binding's supervisor pump is kicked the same way.
+            if n > 0 {
+                crate::module_datapath::serial_kick(index, false);
+                port::kick_tty(index);
+            }
+            Box::pin(async move { Ok(n) })
         };
-        // A module-owned node has no supervisor pump: tell its driver
-        // (outside the port lock) that bytes are queued; a built-in
-        // binding's supervisor pump is kicked the same way.
-        if n > 0 {
-            crate::module_datapath::serial_kick(index, false);
-            port::kick_tty(index);
-        }
-        Box::pin(async move { Ok(n) })
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         Stat {
             size: 0,
             blocks: 0,
@@ -994,6 +1008,8 @@ impl FileOps for TtyUsbFile {
     /// (major<<8)|minor. A 0 rdev (the default) breaks udev devnum resolution.
     /// Linux: `Documentation/admin-guide/devices` ttyUSB major = 188.
     fn rdev(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         (188u64 << 8) | self.port.lock().index as u64
     }
 
@@ -1001,10 +1017,14 @@ impl FileOps for TtyUsbFile {
     /// Known wait-queue gap: the USB-serial bulk-in completion fills `rx`
     /// without waking any poller, so a blocking poll keeps a bounded rescan.
     fn poll_requires_rescan(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         true
     }
 
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let has_rx = self.port.lock().rx.has_data();
         if has_rx {
             POLL_IN | POLL_OUT
@@ -1018,6 +1038,9 @@ impl FileOps for TtyUsbFile {
     /// `ioctl` keeps the trait default (`Unsupported`): line
     /// reconfiguration awaits USB control transfers and cannot
     /// run synchronously.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,

@@ -2121,6 +2121,13 @@ impl EpollInstance {
 }
 
 impl FileOps for EpollInstance {
+    /// Explicit FRAME declaration: epoll state is shared FRAME core (arms readiness on files of every domain). Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
+
     /// Linux `epoll_create1` uses `anon_inode_getfile("[eventpoll]")`: every such file shares the ONE `anon_inodefs` inode
     /// (`fs/anon_inodes.c::anon_inode_inode`), so all of them report the
     /// same `(st_dev, st_ino)`.
@@ -2253,8 +2260,9 @@ impl FileOps for EpollInstance {
     /// `poll(2)` arms a persistent per-fd waker on this instance when it is
     /// nested. The wake is chained from [`EpollInstance::push_ready`];
     /// [`EpollInstance::poll_readiness`] remains the authoritative level query.
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        Some(&self.self_readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        f(&self.self_readiness);
+        true
     }
 
     /// A parent epoll arming its persistent per-fd waker (Linux `eppoll_entry`)
@@ -3743,8 +3751,9 @@ mod tests {
             0
         }
 
-        fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-            Some(&self.readiness)
+        fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+            f(&self.readiness);
+            true
         }
 
         fn arm_readiness_persistent(
@@ -3879,8 +3888,9 @@ mod tests {
                     mtime_cycles: 0,
                 }
             }
-            fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-                Some(&self.readiness)
+            fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+                f(&self.readiness);
+                true
             }
             fn poll_readiness(&self) -> u32 {
                 // Cap the fixture's re-notifications so a broken unbounded

@@ -50,9 +50,13 @@ impl Completion {
 }
 impl DrmFence for Completion {
     fn is_signalled(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.result().is_some()
     }
     fn status(&self) -> i32 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         match self.result() {
             None => 0,
             Some(Ok(_)) => 1,
@@ -89,6 +93,8 @@ impl DrmFence for Completion {
         "primary"
     }
     fn timestamp_ns(&self) -> Option<u64> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.result().and_then(Result::ok).map(|stamp| stamp.ns)
     }
 }

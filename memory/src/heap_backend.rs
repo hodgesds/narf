@@ -395,6 +395,26 @@ pub fn alloc_shared(layout: Layout) -> *mut u8 {
     ptr
 }
 
+/// The protection domain owning the live allocation containing
+/// `ptr`, or `None` for shared memory: the shared slab, the
+/// bootstrap arena, a custom backend, or a foreign pointer. A
+/// domain-slab block reports its slab owner; a large block in a
+/// domain window reports that window. This is the install-seam
+/// check for objects foreign domains will clone/drop by header
+/// (an installed file's `Arc`): `None` (or FRAME/USERSPACE_K,
+/// the shared heap) is reachable from every admitted scope, any
+/// other domain is not. Reads only the frame-owner record /
+/// address arithmetic, never the allocation itself, so it is
+/// sound from any domain for a live allocation.
+#[must_use]
+pub fn allocation_domain(ptr: *const u8) -> Option<narf_lib::id::DomainId> {
+    if let Some(domain) = crate::domain_heap::owner(ptr) {
+        return Some(domain);
+    }
+    let ptr = NonNull::new(ptr as *mut u8)?;
+    crate::slab::domain::owner(ptr).map(|(domain, _class)| domain)
+}
+
 /// Free a block from [`alloc_shared`], from whatever domain is
 /// current. A bootstrap-arena block is leaked (bump semantics),
 /// exactly as a stranded bump-era `GlobalAlloc` pointer is, so a

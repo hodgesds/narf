@@ -156,52 +156,76 @@ pub(crate) fn parse_write(buf: &[u8], max_size: usize) -> Result<(u32, u8, u8, b
 
 impl FileOps for RfkillFile {
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(core::future::poll_fn(move |cx| {
-            if let Some(size) = self.pop(buf) {
-                return Poll::Ready(Ok(size));
-            }
-            // Register, then re-check under the cell: an event pushed in
-            // between either is seen here or wakes this waker.
-            let id = self as *const Self as u64;
-            match self.readiness.arm(id, POLL_IN, cx.waker()) {
-                Poll::Ready(_) => match self.pop(buf) {
-                    Some(size) => Poll::Ready(Ok(size)),
-                    None => Poll::Pending,
-                },
-                Poll::Pending => Poll::Pending,
-            }
-        }))
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
+        let __inner = {
+            Box::pin(core::future::poll_fn(move |cx| {
+                if let Some(size) = self.pop(buf) {
+                    return Poll::Ready(Ok(size));
+                }
+                // Register, then re-check under the cell: an event pushed in
+                // between either is seen here or wakes this waker.
+                let id = self as *const Self as u64;
+                match self.readiness.arm(id, POLL_IN, cx.waker()) {
+                    Poll::Ready(_) => match self.pop(buf) {
+                        Some(size) => Poll::Ready(Ok(size)),
+                        None => Poll::Pending,
+                    },
+                    Poll::Pending => Poll::Pending,
+                }
+            }))
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_0, __inner)
     }
 
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            let (idx, rtype, op, soft) = parse_write(buf, self.max_size.load(Ordering::Relaxed))?;
-            crate::rfkill::apply_user_change(idx, rtype, op == OP_CHANGE_ALL, soft);
-            Ok(buf.len())
-        })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
+        let __inner = {
+            Box::pin(async move {
+                let (idx, rtype, op, soft) =
+                    parse_write(buf, self.max_size.load(Ordering::Relaxed))?;
+                crate::rfkill::apply_user_change(idx, rtype, op == OP_CHANGE_ALL, soft);
+                Ok(buf.len())
+            })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_0, __inner)
     }
 
     fn nonblock_read_eagain(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         true
     }
 
-    fn readiness(&self) -> Option<&Readiness> {
-        Some(&self.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
+        f(&self.readiness);
+        true
     }
 
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         self.readiness.mask()
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         stat()
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         narf_filesystem::devfs::linux_makedev(10, 242)
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
     }
 

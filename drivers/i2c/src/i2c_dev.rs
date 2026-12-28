@@ -876,15 +876,24 @@ impl I2cDevFile {
 impl FileOps for I2cDevFile {
     /// `i2cdev_read`: up to 8192 bytes from the client's address.
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { self.master_io(buf, true).await.map_err(errno_fs) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner =
+            { Box::pin(async move { self.master_io(buf, true).await.map_err(errno_fs) }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     /// `i2cdev_write`: up to 8192 bytes to the client's address.
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            let mut copy = buf[..buf.len().min(MAX_MSG_LEN)].to_vec();
-            self.master_io(&mut copy, false).await.map_err(errno_fs)
-        })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            Box::pin(async move {
+                let mut copy = buf[..buf.len().min(MAX_MSG_LEN)].to_vec();
+                self.master_io(&mut copy, false).await.map_err(errno_fs)
+            })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     /// `i2cdev_ioctl`. Failures are returned as the negative errno the
@@ -908,24 +917,34 @@ impl FileOps for I2cDevFile {
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         self.node.stat()
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         self.node.rdev()
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         narf_filesystem::devfs::char_device_inode(self.node.rdev())
     }
 
     fn owners(&self) -> (u32, u32) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let m = self.node.meta.lock();
         (m.uid, m.gid)
     }
 
     /// No file position (i2c-dev has no `llseek`).
     fn is_stream(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         true
     }
 }
