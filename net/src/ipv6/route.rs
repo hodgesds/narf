@@ -1557,7 +1557,7 @@ mod silent_router_tests {
             protocol: RTPROT_RA,
             pref: PREF_MEDIUM,
         };
-        let mut routes = [NamespacedRoute::new(NS, route, true)];
+        let mut routes = TcbChunks::from_iter([NamespacedRoute::new(NS, route, true)]);
         routes[0].silent_since = Some(SINCE);
         for (now, due) in [
             (SINCE + ROUTER_PROBE_NS - 1, false),
