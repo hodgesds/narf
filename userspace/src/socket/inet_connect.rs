@@ -406,14 +406,12 @@ impl SocketFile {
             listening: true,
             pending,
             backlog,
-            listen_id,
             ..
         }
         | SocketState::Inet6Listener {
             listening: true,
             pending,
             backlog,
-            listen_id,
             ..
         }) = &mut *state
         else {
@@ -424,7 +422,7 @@ impl SocketFile {
             drop(state);
             return Err(SockError::ConnectionRefused);
         }
-        let waiting = pending.waiting(*listen_id);
+        let waiting = pending.waiting();
         let defers = half_open.is_some();
         let Some(waits) = AcceptQueue::admits(waiting, *backlog, defers, &self.tcp_sysctls())
         else {

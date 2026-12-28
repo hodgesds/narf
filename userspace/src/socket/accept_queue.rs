@@ -40,7 +40,7 @@ use super::{RingBuf, SocketFile, SocketState};
 const NONE_YET: u64 = 0;
 /// That of one which does not wait: it has no place in the queue, or no need to.
 const NOT_WAITING: u64 = 1;
-/// That of one which its client has reset.
+/// That of one which has been reset.
 const RESET: u64 = u64::MAX - 1;
 /// That of one whose listener is gone.
 const LISTENER_GONE: u64 = u64::MAX;
@@ -64,8 +64,11 @@ pub(super) struct HalfOpen {
     timeouts: AtomicU8,
     /// It has not timed out yet, and counts as young.
     young: AtomicBool,
+    /// The client has sent something, but the accept queue was full (`inet_rsk(req)->acked`).
+    answered: AtomicBool,
     /// Where it counts.
     within: TcbArc<WithinHost>,
+    net_ns_id: u64,
     listener: Weak<SocketFile>,
     /// Where the listener waits for connections.
     readiness: Arc<Readiness>,
@@ -76,7 +79,7 @@ pub(super) struct HalfOpen {
 /// Those of [`HalfOpen::orphan`] whose client has sent something: it is reset, as with every
 /// connection that is closed before `accept` returned it.
 static TO_RESET: IrqSafeSpinLock<Vec<Arc<SocketFile>>> = IrqSafeSpinLock::new(Vec::new());
-/// Those which their client has reset: they leave the queue of their listener.
+/// Those which have been reset: they leave the queue of their listener.
 static TO_FORGET: IrqSafeSpinLock<Vec<Arc<HalfOpen>>> = IrqSafeSpinLock::new(Vec::new());
 static RESET_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(reset_work));
 
@@ -117,6 +120,8 @@ impl HalfOpen {
             turn: AtomicU64::new(NOT_WAITING),
             timeouts: AtomicU8::new(0),
             young: AtomicBool::new(false),
+            answered: AtomicBool::new(false),
+            net_ns_id: listener.net_ns_id(),
             // One that does not listen any more takes no connection.
             within: within.unwrap_or_else(|| TcbArc::new(WithinHost::default())),
             listener: Arc::downgrade(listener),
@@ -163,6 +168,28 @@ impl HalfOpen {
         }
     }
 
+    /// Whether it waits for nothing but room in the accept queue.
+    fn is_answered(&self) -> bool {
+        self.turn.load(Ordering::Acquire) == NONE_YET && self.answered.load(Ordering::Acquire)
+    }
+
+    /// `tcp_check_req`: the client has answered as it has to, so the connection is
+    /// established. With a full accept queue it stays half-open until there is room, or
+    /// with `net.ipv4.tcp_abort_on_overflow` it is reset. What it is if not established. The
+    /// caller may hold locks of the client and the state of the listener.
+    fn complete(self: &Arc<Self>) -> Result<(), u64> {
+        if self.turn.load(Ordering::Acquire) != NONE_YET || !self.within.is_full() {
+            return self.establish();
+        }
+        let ctl = narf_lib::sysctl::tcp::of(self.net_ns_id);
+        if ctl.abort_on_overflow.is_on() {
+            self.drop_request();
+        } else {
+            self.answered.store(true, Ordering::Release);
+        }
+        Err(NONE_YET)
+    }
+
     /// `inet_csk_complete_hashdance`: the handshake is over, and `accept` may return the
     /// connection. What the connection was before, if that is not half-open.
     fn establish(self: &Arc<Self>) -> Result<(), u64> {
@@ -191,7 +218,7 @@ impl HalfOpen {
 
     /// The client has sent data or a FIN. The caller may hold locks of the client.
     pub(super) fn client_sent(self: &Arc<Self>) {
-        if self.turn().is_some() || self.establish() != Err(LISTENER_GONE) {
+        if self.turn().is_some() || self.complete() != Err(LISTENER_GONE) {
             return;
         }
         // Nobody listens at the port: a reset.
@@ -204,9 +231,10 @@ impl HalfOpen {
         let _ = unsafe { schedule_work(&RESET_WORK) };
     }
 
-    /// `tcp_check_req`: a reset by the client ends a half-open connection, which nobody has
-    /// seen (`inet_csk_reqsk_queue_drop`). The caller may hold locks of the client.
-    pub(super) fn client_reset(self: &Arc<Self>) {
+    /// `inet_csk_reqsk_queue_drop`: a reset ends the half-open connection, which nobody has
+    /// seen. The listener's end is closed soon, which resets the client unless the reset is
+    /// its own. The caller may hold any lock of a socket.
+    pub(super) fn drop_request(self: &Arc<Self>) {
         let was = self
             .turn
             .compare_exchange(NONE_YET, RESET, Ordering::AcqRel, Ordering::Acquire);
@@ -232,9 +260,10 @@ impl HalfOpen {
             return;
         };
         let seconds = listener.options.lock().tcp_defer_accept;
-        if timeouts >= secs_to_retrans(seconds.min(i32::MAX as u32) as i32) {
-            let _ = self.establish();
-        } else if self.turn.load(Ordering::Acquire) == NONE_YET {
+        if self.is_answered() || timeouts >= secs_to_retrans(seconds.min(i32::MAX as u32) as i32) {
+            let _ = self.complete();
+        }
+        if self.turn.load(Ordering::Acquire) == NONE_YET {
             self.arm();
         }
     }
@@ -326,16 +355,32 @@ impl AcceptQueue {
         }
     }
 
+    /// The listener has this backlog from now on.
+    pub(super) fn set_backlog(&self, backlog: u32) {
+        self.within.set_backlog(backlog);
+    }
+
     /// The listener `listen_id` in the stack is for the same port.
     pub(super) fn share(&self, listen_id: u32) {
         backlog::share(listen_id, self.within.clone());
     }
 
-    /// The connections that wait at this listener, with those from other hosts, which are
-    /// at the listener `listen_id` in the stack.
-    pub(super) fn waiting(&self, listen_id: Option<u32>) -> Waiting {
-        let elsewhere = listen_id.map(backlog::waiting_from_elsewhere);
-        elsewhere.unwrap_or_default() + self.within.waiting()
+    /// The connections that wait at this listener, with those from other hosts.
+    pub(super) fn waiting(&self) -> Waiting {
+        self.within.all()
+    }
+
+    /// `accept` has returned a connection: there is room for one that is half-open only
+    /// because there was none.
+    pub(super) fn fill(&self) {
+        if !self.deferring {
+            return;
+        }
+        let mut half_open = self.children.iter().filter_map(|c| c.half_open.as_ref());
+        let answered = half_open.find(|half_open| half_open.is_answered());
+        if let Some(answered) = answered.filter(|_| !self.within.is_full()) {
+            let _ = answered.establish();
+        }
     }
 
     /// The connection of `socket` to this listener is there, at first perhaps
@@ -380,6 +425,7 @@ impl AcceptQueue {
             Some(half_open) => half_open.within.removed(),
             None => self.within.removed(),
         }
+        self.fill();
         Some(child.socket)
     }
 

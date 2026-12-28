@@ -350,3 +350,57 @@ kernel_test_in!(
     "syscall_abi/defer_accept",
     smoke_abi_defer_accept_client_resets
 );
+
+/// `tcp_check_req`, `listen_overflow`: data does not establish a connection while the accept
+/// queue is full. It is established once accept(2) has made room, or with
+/// `net.ipv4.tcp_abort_on_overflow` it is reset.
+fn smoke_abi_defer_accept_waits_for_room() -> TestResult {
+    let abort_on_overflow = &narf_lib::sysctl::tcp::INITIAL.abort_on_overflow;
+    let result = with_setup(|| {
+        for (abort, [(family, addr), _]) in [(0, addresses(31_065)), (1, addresses(31_066))] {
+            abort_on_overflow.set(abort);
+            // One more than the backlog may wait.
+            let service = listener(family, &addr, 1, 60)?;
+            let first = client(family, &addr)?;
+            if !send(first, b"1st") {
+                return Err("send failed");
+            }
+            let second = client(family, &addr)?;
+            let third = client(family, &addr)?;
+            if !send(second, b"2nd") || !send(third, b"3rd") || waiting(service)? != (2, 1) {
+                return Err("data established a connection beyond the backlog");
+            }
+            if !accepts(service, b"1st")? {
+                return Err("accept does not go by when the data came");
+            }
+            let mut buf = [0u8; 4];
+            if abort == 0 {
+                if waiting(service)? != (2, 1) || recv(third, &mut buf) != Some(EAGAIN) {
+                    return Err("room in the queue did not establish the connection");
+                }
+            } else {
+                let mut ended = Some(EAGAIN);
+                let _ = wait_until(2, || {
+                    ended = recv(third, &mut buf);
+                    Ok(ended != Some(EAGAIN))
+                })?;
+                if waiting(service)? != (1, 1) || ended != Some(ECONNRESET_ERR) {
+                    return Err("tcp_abort_on_overflow did not reset the connection");
+                }
+            }
+            if !accepts(service, b"2nd")? || (abort == 0 && !accepts(service, b"3rd")?) {
+                return Err("a connection that waited for room is lost");
+            }
+            for fd in [first, second, third, service] {
+                close(fd);
+            }
+        }
+        Ok(())
+    });
+    abort_on_overflow.set(0);
+    result
+}
+kernel_test_in!(
+    "syscall_abi/defer_accept",
+    smoke_abi_defer_accept_waits_for_room
+);

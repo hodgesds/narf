@@ -11282,24 +11282,18 @@ impl SocketFile {
                         listening: true,
                         pending,
                         backlog,
-                        listen_id,
                         ..
                     }
                     | SocketState::Inet6Listener {
                         listening: true,
                         pending,
                         backlog,
-                        listen_id,
                         ..
                     } => {
                         info[0] = 0x0A;
                         // "listeners aliased fields: tcpi_unacked -> Number of children
                         // ready for accept(), tcpi_sacked -> max backlog".
-                        put32(
-                            &mut info,
-                            24,
-                            pending.waiting(*listen_id).established as u32,
-                        );
+                        put32(&mut info, 24, pending.waiting().established as u32);
                         put32(&mut info, 28, *backlog);
                         None
                     }
@@ -12799,6 +12793,7 @@ impl SocketFile {
                             }
                         }
                         *b = self.clamp_backlog(backlog);
+                        pending.set_backlog(*b);
                         *listening = true;
                         // Leaving TCP_CLOSE: drop the bound/stopped
                         // terminal HUP|OUT level from the accept cell.
@@ -12919,6 +12914,7 @@ impl SocketFile {
                             ..
                         } = &*state
                         {
+                            pending.fill();
                             let ready = !pending.is_empty()
                                 || listen_id
                                     .map(narf_net::tcp_stack::listen_has_pending)
@@ -14206,6 +14202,7 @@ impl SocketFile {
                         }
                     }
                     *b = self.clamp_backlog(backlog);
+                    pending.set_backlog(*b);
                     *listening = true;
                     // Leaving TCP_CLOSE: drop the bound/stopped terminal
                     // HUP|OUT level from the accept cell.
@@ -14302,6 +14299,7 @@ impl SocketFile {
                             ..
                         } = &*state
                         {
+                            pending.fill();
                             let ready = !pending.is_empty()
                                 || listen_id
                                     .map(narf_net::tcp_stack::listen_has_pending)
@@ -16283,7 +16281,7 @@ impl RingBuf {
             _ => errno::ECONNRESET,
         };
         if let Some(half_open) = tx.half_open.as_ref() {
-            half_open.client_reset();
+            half_open.drop_request();
         }
         rx.reset.store(error as i32, Ordering::Release);
     }

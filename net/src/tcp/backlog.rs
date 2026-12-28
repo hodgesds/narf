@@ -49,10 +49,34 @@ pub struct WithinHost {
     established: AtomicU32,
     half_open: AtomicU32,
     young: AtomicU32,
+    /// `sk_max_ack_backlog` of the listener.
+    backlog: AtomicU32,
+    /// The listener in the stack for the same port, 0 for none.
+    listener: AtomicU32,
 }
 
 impl WithinHost {
-    pub fn waiting(&self) -> Waiting {
+    /// The backlog that listen(2) gives, limited already.
+    pub fn set_backlog(&self, backlog: u32) {
+        self.backlog.store(backlog, Ordering::Relaxed);
+    }
+
+    /// All that wait at the listener, with those from other hosts. The caller has not
+    /// locked it.
+    pub fn all(&self) -> Waiting {
+        let elsewhere = match self.listener.load(Ordering::Relaxed) {
+            0 => Waiting::default(),
+            id => waiting_from_elsewhere(id),
+        };
+        elsewhere + self.waiting()
+    }
+
+    /// `sk_acceptq_is_full`, as [`Self::all`].
+    pub fn is_full(&self) -> bool {
+        self.all().established > self.backlog.load(Ordering::Relaxed) as usize
+    }
+
+    fn waiting(&self) -> Waiting {
         let of = |count: &AtomicU32| count.load(Ordering::Relaxed) as usize;
         Waiting {
             established: of(&self.established),
@@ -108,7 +132,7 @@ pub(super) fn at(l: &Tcb) -> Waiting {
 }
 
 /// The connections from other hosts at the listener `id`, none if it is gone.
-pub fn waiting_from_elsewhere(id: u32) -> Waiting {
+fn waiting_from_elsewhere(id: u32) -> Waiting {
     lookup_tcb(id)
         .map(|listener| from_elsewhere(&listener.lock()))
         .unwrap_or_default()
@@ -116,6 +140,7 @@ pub fn waiting_from_elsewhere(id: u32) -> Waiting {
 
 /// The socket of the listener `id` counts the connections within the host in `within`.
 pub fn share(id: u32, within: TcbArc<WithinHost>) {
+    within.listener.store(id, Ordering::Relaxed);
     if let Some(listener) = lookup_tcb(id) {
         let before = listener.lock().within_host.replace(within);
         drop(before);
@@ -124,7 +149,7 @@ pub fn share(id: u32, within: TcbArc<WithinHost>) {
 
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
-    use narf_kernel_test::{kernel_test_in, kt_assert_eq, TestResult};
+    use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 
     use super::super::core::{self as tcp_core, __with_tcb, __with_tcb_mut, listen, snapshot_in};
     use super::*;
@@ -158,8 +183,12 @@ mod tests {
         kt_assert_eq!(shown.map(|row| row.rx_queue), Some(4));
         within.removed();
         kt_assert_eq!(all(), Some((3, 4, 2)));
-        let elsewhere = waiting_from_elsewhere(id);
-        kt_assert_eq!((elsewhere.established, elsewhere.half_open), (2, 3));
+        kt_assert_eq!(__with_tcb(id, at), Some(within.all()));
+        // Full is one more than the backlog.
+        within.set_backlog(3);
+        kt_assert!(!within.is_full());
+        within.set_backlog(2);
+        kt_assert!(within.is_full());
         tcp_core::__reset_for_test();
         TestResult::Pass
     }

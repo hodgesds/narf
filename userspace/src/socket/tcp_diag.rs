@@ -57,7 +57,7 @@ pub(super) fn listed(socket: &SocketFile) -> Option<DiagSocket> {
             (widen(*addr), *port),
             ([0; 16], 0),
             LISTEN,
-            pending.waiting(None).established as u32,
+            pending.waiting().established as u32,
             *backlog,
         ),
         SocketState::Inet6Listener {
@@ -71,7 +71,7 @@ pub(super) fn listed(socket: &SocketFile) -> Option<DiagSocket> {
             (*addr, *port),
             ([0; 16], 0),
             LISTEN,
-            pending.waiting(None).established as u32,
+            pending.waiting().established as u32,
             *backlog,
         ),
         // What is written is with the receiver at once: nothing waits here.
