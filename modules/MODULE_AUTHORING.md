@@ -1133,6 +1133,13 @@ does) until the device is in reset, within a fixed budget. The registration
 goes inert when the device context is retired. `ath11k.ko` is the first
 user (`drivers/wireless/ath11k/src/ath11k/iface_module.rs`).
 
+A PCI function sleeps in D3, as Linux's PCI bus has it: after suspend returned
+0 for every device the kernel saves its configuration and puts it there, and
+before resume it is in D0 again with its configuration, MSI and MSI-X. Program
+the registers behind the BARs again on resume and touch none of them in
+between. A function that the driver left in a low-power state is not touched.
+D3 arms PME when the driver enabled wakeup (`narf_pci_pm_op`).
+
 If the device has disks (`narf_blk_register`), register the callback before
 them. The kernel then holds new requests back from before suspend until after
 resume, except for S4, and no request runs when suspend is called.
