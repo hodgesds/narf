@@ -222,7 +222,7 @@ impl Flow4<'_> {
             sport: self.sport,
             dport: self.dport,
         };
-        crate::multipath::hash(&own, self.packet)
+        crate::multipath::hash(self.net_ns_id, &own, self.packet)
     }
 }
 

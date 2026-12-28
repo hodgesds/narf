@@ -372,7 +372,7 @@ impl<'a> Flow6<'a> {
     }
 
     /// `rt6_multipath_hash`, for the packets to `dst`.
-    pub(super) fn multipath_hash(&self, dst: &[u8; 16]) -> u32 {
+    pub(super) fn multipath_hash(&self, net_ns_id: u64, dst: &[u8; 16]) -> u32 {
         let own = Keys {
             v6: true,
             src: key(&self.src),
@@ -382,7 +382,7 @@ impl<'a> Flow6<'a> {
             sport: self.sport,
             dport: self.dport,
         };
-        crate::multipath::hash(&own, self.packet)
+        crate::multipath::hash(net_ns_id, &own, self.packet)
     }
 }
 

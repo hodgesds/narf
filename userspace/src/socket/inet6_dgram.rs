@@ -479,6 +479,7 @@ impl SocketFile {
                 *ip == UNSPEC
                     || narf_net::ipv6::addrs::is_loopback_in(self.net_ns_id(), ip)
                     || narf_net::ipv6::addrs::is_local_in(self.net_ns_id(), ip)
+                    || self.can_bind_nonlocal_v6()
             }
         };
         if !bindable {

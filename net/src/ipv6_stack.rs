@@ -36,10 +36,11 @@ use narf_lib::tcb_arena::TcbDeque;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv6::{device_in, Key};
+use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
 
 use crate::arp_cache::{NeighCont, PendingTable};
 use crate::ipv6::mib::{self, Icmp6, Ip6, Udp6};
-use crate::ipv6::{icmp6_sock, ndp, slaac};
+use crate::ipv6::{icmp6_sock, icmp_limit, ndp, slaac};
 use crate::netfilter::HOOKS_IN;
 use crate::pkt::{ip_checksum, write_eth_header, ETHERTYPE_IPV6, ETH_HDR_LEN};
 use crate::pkt_ipv6::{
@@ -133,6 +134,8 @@ struct FragBuf {
     nh: u8,
     /// Monotonic time the first-arriving fragment was received.
     first_ns: u64,
+    /// How long after that it may take (`net.ipv6.ip6frag_time`).
+    lives_ns: u64,
     /// When the timer abandons the reassembly.
     deadline_ns: u64,
     /// Whether the offset-0 (first) fragment arrived (Linux
@@ -157,16 +160,16 @@ struct FragBuf {
     /// This reassembly's share of [`Frags6::mem`].
     mem: usize,
     /// Its key in [`Frags6::by_age`].
-    age: u64,
+    age: (u64, u64),
 }
 
 /// One network namespace's reassemblies (`net->ipv6.fqdir`).
 #[derive(Debug, Default)]
 struct Frags6 {
     queues: TcbMap<FragKey, FragBuf>,
-    /// The reassemblies in the order they started, which is the order they
-    /// time out in.
-    by_age: TcbMap<u64, FragKey>,
+    /// The reassemblies in the order they time out in: by that time, and by the order
+    /// they started in.
+    by_age: TcbMap<(u64, u64), FragKey>,
     next_age: u64,
     /// Memory in use (`fqdir->mem`).
     mem: usize,
@@ -230,10 +233,11 @@ pub struct ExpiredReassembly {
 /// Each network namespace's reassemblies.
 static FRAGS: IrqSafeSpinLock<TcbMap<u64, Frags6>> = IrqSafeSpinLock::new(TcbMap::new());
 
-/// `net->ipv6.fqdir->high_thresh` (IPV6_FRAG_HIGH_THRESH): a namespace whose
-/// reassemblies use more memory than this takes no further fragment until
-/// some of them complete or time out.
-pub const IPV6_FRAG_HIGH_THRESH: usize = 4 * 1024 * 1024;
+/// `net.ipv6.ip6frag_high_thresh`: a namespace whose reassemblies use more memory than
+/// this takes no further fragment until some of them complete or time out.
+fn frag_high_thresh(net_ns_id: u64) -> usize {
+    usize::try_from(net6::get(net_ns_id, NetKey::FragHighThresh)).unwrap_or(0)
+}
 
 /// A learned path MTU (`rt6_do_update_pmtu`).
 #[derive(Copy, Clone, Debug)]
@@ -246,14 +250,17 @@ struct PathMtu {
 static PMTU: IrqSafeSpinLock<crate::ipv6::exception::ExceptionTable<PathMtu>> =
     IrqSafeSpinLock::new(crate::ipv6::exception::ExceptionTable::new());
 
-/// `net->ipv6.sysctl.ip6_rt_mtu_expires`: a path MTU is forgotten after ten
-/// minutes, and the path tried with the interface's again (RFC 8201 §5.3).
-const PMTU_EXPIRES_NS: u64 = 600 * 1_000_000_000;
+/// When a path MTU that is learned now is forgotten, and the path tried with the
+/// interface's again (RFC 8201 §5.3): after `net.ipv6.route.mtu_expires`.
+fn pmtu_expires_at(net_ns_id: u64) -> u64 {
+    let lives_ns = net6::seconds_ns(net_ns_id, NetKey::RouteMtuExpires);
+    narf_scheduler::narf_time::monotonic_ns().saturating_add(lives_ns)
+}
 
 static NEXT_FRAGMENT_ID: AtomicU32 = AtomicU32::new(1);
 
 /// RFC 8200 §4.5: reassembly not complete within 60 seconds of the
-/// first-arriving fragment must be abandoned.
+/// first-arriving fragment must be abandoned. What `net.ipv6.ip6frag_time` starts at.
 pub const FRAG_REASSEMBLY_TIMEOUT_NS: u64 = 60_000_000_000;
 
 /// Process a fragment. Returns the completed reassembly, if any,
@@ -397,26 +404,28 @@ pub(crate) fn process_fragment_in(
 
     let mut expired = Vec::new();
     let mut started = None;
+    let high_thresh = frag_high_thresh(net_ns_id);
+    let lives_ns = net6::seconds_ns(net_ns_id, NetKey::FragTime);
     let done = {
         let mut all = FRAGS.lock();
         let frags = all.entry(net_ns_id).or_default();
-        // Abandon reassemblies that outlived the 60 s window; the timer
+        // Abandon reassemblies that outlived their window; the timer
         // ([`expire_reassemblies`]) does the same when no fragment comes.
         frags.expire(
             net_ns_id,
-            |b| now_ns.saturating_sub(b.first_ns) >= FRAG_REASSEMBLY_TIMEOUT_NS,
+            |b| now_ns.saturating_sub(b.first_ns) >= b.lives_ns,
             &mut expired,
         );
         // `inet_frag_find`: over the threshold nothing is looked up or
         // created.
-        if frags.mem > IPV6_FRAG_HIGH_THRESH {
+        if frags.mem > high_thresh {
             None
         } else {
             if let crate::tcb_map::Entry::Vacant(slot) = frags.queues.entry(key) {
-                let deadline_ns = narf_scheduler::narf_time::monotonic_ns()
-                    .saturating_add(FRAG_REASSEMBLY_TIMEOUT_NS);
+                let deadline_ns =
+                    narf_scheduler::narf_time::monotonic_ns().saturating_add(lives_ns);
                 started = Some(deadline_ns);
-                let age = frags.next_age;
+                let age = (now_ns.saturating_add(lives_ns), frags.next_age);
                 frags.next_age += 1;
                 let mem = core::mem::size_of::<FragBuf>();
                 frags.mem += mem;
@@ -427,6 +436,7 @@ pub(crate) fn process_fragment_in(
                     meat: 0,
                     nh: 0,
                     first_ns: now_ns,
+                    lives_ns,
                     deadline_ns,
                     first_in: false,
                     last_in: false,
@@ -511,8 +521,8 @@ fn queue_fragment(
     Some((buf.nh, assembled, !buf.csum_none))
 }
 
-/// `ip6_frag_expire`: abandon every reassembly that has not completed within
-/// 60 seconds and tell its sender. Returns when the next one is due.
+/// `ip6_frag_expire`: abandon every reassembly that has not completed in time and
+/// tell its sender. Returns when the next one is due.
 pub(crate) fn expire_reassemblies(now_ns: u64) -> Option<u64> {
     let mut expired = Vec::new();
     let next = {
@@ -2207,6 +2217,16 @@ impl Icmp6ErrorKind {
         }
     }
 
+    /// The message's ICMPv6 type.
+    fn icmp_type(self) -> u8 {
+        match self {
+            Self::DestinationUnreachable(_) => ICMPV6_DESTINATION_UNREACHABLE,
+            Self::PacketTooBig(_) => ICMPV6_PACKET_TOO_BIG,
+            Self::TimeExceeded(_) => ICMPV6_TIME_EXCEEDED,
+            Self::ParameterProblem(..) => ICMPV6_PARAMETER_PROBLEM,
+        }
+    }
+
     /// The two §2.4(e.3) exceptions that MAY answer a
     /// multicast-destined packet: Packet Too Big, and Parameter
     /// Problem code 2.
@@ -2266,21 +2286,14 @@ fn error_may_originate(kind: Icmp6ErrorKind, invoking: &[u8]) -> bool {
 // requirement elsewhere to originate an error. The recommended method
 // is a token bucket: up to B error messages in a burst, refilling at
 // an average rate of N per second. The parameters SHOULD be
-// configurable; for a small/mid-size device the RFC's example
-// defaults are B=10, N=10/s, and those are the defaults here — NARF
-// is a host, not a high-end router, so no deviation from the RFC
-// examples is warranted.
+// configurable; the defaults here are Linux's (`icmp_msgs_burst`,
+// `icmp_msgs_per_sec`).
 //
-// Scope decision: ONE bucket per node (global), not per-interface or
-// per-destination. The RFC frames the limit per node ("an IPv6 node
-// MUST limit the rate of ICMPv6 error messages it originates"), and
-// a single bucket is the smallest mechanism that satisfies the MUST
-// without unbounded per-destination state (which would need bounded
-// eviction). Trade-off, stated plainly: one destination flooding the
-// stack with erroneous packets can exhaust the shared bucket and
-// suppress errors to other destinations until it refills. A
-// per-destination limiter is a possible follow-up if that starvation
-// matters; it is not required by §2.4(f).
+// Two limits hold, as in Linux: this bucket is one for the node
+// (`icmp_global_allow`), and `crate::ipv6::icmp_limit` has one for each
+// destination (`icmpv6_xrlim_allow`, `net.ipv6.icmp.ratelimit`), so that
+// nobody can use up what the others are to hear. Which messages both are for
+// is `net.ipv6.icmp.ratemask`'s to say.
 //
 // The algorithm mirrors `crate::netfilter::IcmpRateLimit` (the IPv4
 // ICMP bucket): lock-free atomics, refill from the monotonic clock,
@@ -2290,14 +2303,12 @@ fn error_may_originate(kind: Icmp6ErrorKind, invoking: &[u8]) -> bool {
 // `#1727` RX-triggered error generators consume the same entry point
 // (`icmp6_error_rate_limiter`) instead of growing a second limiter.
 
-/// Token-bucket burst for originated ICMPv6 errors (RFC 4443
-/// §2.4(f) example default for a small/mid-size device).
-pub const ICMPV6_ERROR_RATE_LIMIT_BURST: u64 = 10;
+/// Token-bucket burst for originated ICMPv6 errors (`icmp_msgs_burst`).
+pub const ICMPV6_ERROR_RATE_LIMIT_BURST: u64 = 50;
 
 /// Token-bucket refill rate, errors per second, for originated
-/// ICMPv6 errors (RFC 4443 §2.4(f) example default for a
-/// small/mid-size device).
-pub const ICMPV6_ERROR_RATE_LIMIT_PER_SEC: u64 = 10;
+/// ICMPv6 errors (`icmp_msgs_per_sec`).
+pub const ICMPV6_ERROR_RATE_LIMIT_PER_SEC: u64 = 1000;
 
 /// Token-bucket limiter for originated ICMPv6 errors (RFC 4443
 /// §2.4(f)). Lock-free: atomics only, no spinlock, so it is safe on
@@ -2431,8 +2442,7 @@ impl Icmp6ErrorRateLimiter {
         self.tokens.load(Ordering::Acquire)
     }
 
-    /// Restore the RFC 4443 §2.4(f) example defaults (B=10, N=10/s)
-    /// with a full bucket. Test-only; also called from
+    /// Restore the defaults with a full bucket. Test-only; also called from
     /// [`__reset_for_test`] so every smoke starts un-limited.
     #[doc(hidden)]
     pub fn __reset_for_test(&self) {
@@ -2447,7 +2457,7 @@ impl Icmp6ErrorRateLimiter {
 }
 
 /// The node's single originated-ICMPv6-error token bucket
-/// (RFC 4443 §2.4(f), defaults B=10, N=10/s).
+/// (RFC 4443 §2.4(f)).
 static ICMP6_ERROR_RATE_LIMIT: Icmp6ErrorRateLimiter = Icmp6ErrorRateLimiter::new(
     ICMPV6_ERROR_RATE_LIMIT_BURST,
     ICMPV6_ERROR_RATE_LIMIT_PER_SEC,
@@ -2472,9 +2482,9 @@ pub fn icmp6_error_rate_limiter() -> &'static Icmp6ErrorRateLimiter {
 /// §3, "Destination Address"). The invoking packet is quoted up to
 /// the minimum-IPv6-MTU bound (RFC 4443 §2.4(c)) and the §2.4(e)
 /// suppression rules are applied — a suppressed error returns
-/// `ErrorSuppressed` and sends nothing. The §2.4(f) token bucket
-/// ([`icmp6_error_rate_limiter`]) is then consulted: an exhausted
-/// bucket returns `RateLimited` and sends nothing, so the §2.4(e)/(f)
+/// `ErrorSuppressed` and sends nothing. The §2.4(f) token buckets
+/// (that of the destination and [`icmp6_error_rate_limiter`]) are then
+/// consulted: an exhausted one returns `RateLimited` and sends nothing, so the §2.4(e)/(f)
 /// restrictions take precedence over any requirement to originate an
 /// error, as §2.4 requires. Callers no longer need to self-throttle
 /// per-packet on a fast path — the limiter bounds the originated
@@ -2510,16 +2520,24 @@ pub fn send_icmp6_error_in(
     if !error_may_originate(kind, invoking) {
         return Err(Icmp6SendError::ErrorSuppressed);
     }
-    // RFC 4443 §2.4(f): limit the rate of originated errors. The
-    // bucket is checked after the §2.4(e) suppression rules so a
-    // suppressed error never burns a token, and before any frame is
-    // built or queued so a limited error costs nothing.
-    if !ICMP6_ERROR_RATE_LIMIT.try_acquire_now() {
+    // §3: the error's destination is the invoking packet's source.
+    let dst_ip: [u8; 16] = invoking[8..24].try_into().unwrap();
+    if !icmp_limit::may_hear_errors(net_ns_id, &dst_ip) {
+        return Err(Icmp6SendError::ErrorSuppressed);
+    }
+    // RFC 4443 §2.4(f): limit the rate of originated errors, after the
+    // §2.4(e) suppression rules so a suppressed error never burns a token,
+    // and before any frame is built or queued so a limited error costs
+    // nothing.
+    if !icmp_limit::allows(net_ns_id, kind.icmp_type(), &dst_ip) {
         mib::of(net_ns_id, iface_name).icmp(Icmp6::OutRateLimitHost);
         return Err(Icmp6SendError::RateLimited);
     }
-    // §3: the error's destination is the invoking packet's source.
-    let dst_ip: [u8; 16] = invoking[8..24].try_into().unwrap();
+    if net6::is_rate_limited(net_ns_id, kind.icmp_type())
+        && !ICMP6_ERROR_RATE_LIMIT.try_acquire_now()
+    {
+        return Err(Icmp6SendError::RateLimited);
+    }
     let body = kind.body(invoking);
     send_icmp6_in(
         net_ns_id,
@@ -3081,14 +3099,13 @@ fn handle_icmp6(
             // answered from the address it was sent to; a
             // multicast/anycast request from a unicast address of
             // the receiving interface.
-            let src = if dst_ip[0] == 0xff {
-                match crate::ipv6::addrs::source_for(net_ns_id, iface, &src_ip) {
-                    Some(addr) => addr,
-                    None => return true,
-                }
-            } else {
-                dst_ip
+            let Some(src) = icmp_limit::echo_source(net_ns_id, iface, &src_ip, &dst_ip) else {
+                return true;
             };
+            if !icmp_limit::allows(net_ns_id, ICMPV6_ECHO_REPLY, &src_ip) {
+                counters.icmp(Icmp6::OutRateLimitHost);
+                return true;
+            }
             // A cold neighbor cache queues the reply (NeighborPending)
             // and solicits; any other send failure drops it silently
             // — the request itself was already consumed.
@@ -3472,7 +3489,7 @@ fn update_path_mtu(net_ns_id: u64, iface: &str, ifindex: u32, body: &[u8]) {
             ifindex,
             u32::from_be_bytes([head[4], head[5], head[6], head[7]]),
             mtu,
-            narf_scheduler::narf_time::monotonic_ns().saturating_add(PMTU_EXPIRES_NS),
+            pmtu_expires_at(net_ns_id),
         ),
         NEXT_HEADER_ICMPV6 => large_icmp6(net_ns_id, sent.dst_ip, head)
             .is_some_and(|quoted| LARGE_ICMP6.lock().contains(&quoted)),
@@ -3504,9 +3521,10 @@ fn update_path_mtu(net_ns_id: u64, iface: &str, ifindex: u32, body: &[u8]) {
         (net_ns_id, sent.dst_ip),
         PathMtu {
             mtu,
-            expires_ns: narf_scheduler::narf_time::monotonic_ns().saturating_add(PMTU_EXPIRES_NS),
+            expires_ns: pmtu_expires_at(net_ns_id),
         },
     );
+    crate::ipv6::dst_gc::exception_came(net_ns_id);
 }
 
 /// The next `count` destinations in `net_ns_id` behind `last`, or the first ones,
@@ -3525,8 +3543,13 @@ pub(crate) fn path_mtus_behind(
         .collect()
 }
 
+/// Forget the path MTUs of `net_ns_id` whose time is over.
+pub(crate) fn forget_old_path_mtus(net_ns_id: u64, now_ns: u64) {
+    PMTU.lock()
+        .retain(|(ns, _), known| *ns != net_ns_id || now_ns < known.expires_ns);
+}
+
 /// Destinations with a learned path MTU in `net_ns_id`.
-#[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn path_mtus_held_in(net_ns_id: u64) -> usize {
     PMTU.lock().held_in(net_ns_id)
 }
@@ -3551,4 +3574,5 @@ pub fn __reset_for_test() {
     let gone = PENDING6.lock().remove_where(|_| true);
     drop(gone);
     ICMP6_ERROR_RATE_LIMIT.__reset_for_test();
+    icmp_limit::__reset_for_test();
 }

@@ -5114,6 +5114,20 @@ fn build_tcb_frame(
     }
 }
 
+/// `ip6_default_advmss`: the MSS that this host offers for connections over IPv6 out of
+/// `dev`, at least `net.ipv6.route.min_adv_mss`.
+pub(crate) fn advmss6(dev: &iface::NetIfaceSnapshot) -> u16 {
+    use narf_lib::sysctl::ipv6_net::{get, NetKey};
+    let least = u32::try_from(get(dev.net_ns_id, NetKey::RouteMinAdvMss)).unwrap_or(0);
+    let mss = crate::ipv6::conf::mtu(dev).saturating_sub(60).max(least);
+    // Longer ones than any packet can be mean "any MSS" (`IPV6_MAXPLEN`).
+    let most = u32::from(u16::MAX) - TCP_HDR_MIN as u32;
+    match u16::try_from(mss) {
+        Ok(mss) if u32::from(mss) <= most => mss.max(MIN_MSS),
+        _ => u16::MAX,
+    }
+}
+
 fn send_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool) {
     let iface = match iface_for_tcb(&arc.lock()) {
         Some(i) => i,
@@ -5133,7 +5147,7 @@ fn send_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool) {
         )
     };
     if arc.lock().is_ipv6 {
-        mss = mss.min(iface.mtu.saturating_sub(60).max(MIN_MSS as u32) as u16);
+        mss = mss.min(advmss6(&iface));
     }
     // For a SYN-ACK the TSecr must echo the peer's most recent TSval
     // (captured into `ts_recent` from the incoming SYN), NOT the ACK

@@ -237,6 +237,7 @@ mod abi_init_signal_tests;
 mod abi_inode_identity_tests;
 mod abi_ioerrno_tests;
 mod abi_ipc_tests;
+mod abi_ipv6_sysctl_tests;
 mod abi_itimer_tests;
 mod abi_kallsyms_tests;
 mod abi_kill_permission_tests;

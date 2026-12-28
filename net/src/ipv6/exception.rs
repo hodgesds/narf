@@ -122,7 +122,6 @@ impl<V> ExceptionTable<V> {
     }
 
     /// Destinations held for `net_ns_id`.
-    #[cfg(any(test, feature = "kernel-test"))]
     pub(crate) fn held_in(&self, net_ns_id: u64) -> usize {
         self.held.get(&net_ns_id).copied().unwrap_or(0)
     }

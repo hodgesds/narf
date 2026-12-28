@@ -46,6 +46,7 @@ use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv6 as sysctl;
+use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
 use narf_scheduler::narf_time::monotonic_ns;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
@@ -396,9 +397,11 @@ fn key(addr: &[u8; 16]) -> u128 {
     u128::from_be_bytes(*addr)
 }
 
-/// `net->ipv6.sysctl.ip6_rt_gc_timeout`: a redirect that no packet has used
-/// for this long is forgotten (`rt6_age_examine_exception`).
-const REDIRECT_IDLE_NS: u64 = 60_000_000_000;
+/// `net.ipv6.route.gc_interval`: a redirect that no packet has used for this long is
+/// forgotten (`fib6_run_gc`, `rt6_age_examine_exception`).
+fn redirect_idle_ns(net_ns_id: u64) -> u64 {
+    net6::seconds_ns(net_ns_id, NetKey::RouteGcInterval)
+}
 
 /// A better first hop for one destination (`rt6_do_redirect`).
 #[derive(Clone, Debug)]
@@ -414,8 +417,8 @@ struct Redirect {
 
 impl Redirect {
     /// `rt6_age_examine_exception`.
-    fn in_use(&self, now_ns: u64) -> bool {
-        now_ns.saturating_sub(self.used_ns) < REDIRECT_IDLE_NS
+    fn in_use(&self, now_ns: u64, idle_ns: u64) -> bool {
+        now_ns.saturating_sub(self.used_ns) < idle_ns
     }
 }
 
@@ -779,7 +782,7 @@ pub(crate) fn with_rules<T>(net_ns_id: u64, f: impl FnOnce(&mut RuleSet) -> T) -
 /// Whether the ports of a flow may count in namespace `net_ns_id`: to its rules,
 /// or where a route has several next hops.
 pub(crate) fn ports_count_in(net_ns_id: u64) -> bool {
-    crate::multipath::ports_count(true) || ROUTES.of(net_ns_id).lock().rules.is_changed()
+    crate::multipath::ports_count(net_ns_id, true) || ROUTES.of(net_ns_id).lock().rules.is_changed()
 }
 
 /// [`RuleSet::list_from`] of the rules of namespace `net_ns_id`.
@@ -969,6 +972,18 @@ pub(crate) fn lookup_flow_in(
     find_in(net_ns_id, dst, scope_iface, flow).unwrap_or(NextHop::Unreachable)
 }
 
+/// The route that packets to `dst` take: its prefix, the length of that, and whether it
+/// leads through a router (`rt6i_dst`, `RTF_GATEWAY`).
+pub(super) fn prefix_towards(net_ns_id: u64, dst: &[u8; 16]) -> Option<([u8; 16], u8, bool)> {
+    let mut ask = false;
+    let routes = ROUTES.of(net_ns_id);
+    let mut g = routes.lock();
+    let flow = Flow6::default();
+    let (id, node, at) = g.lookup(net_ns_id, dst, Oif::Any, &flow, &mut ask)?.ok()?;
+    let route = &g.table(id)?.items(node)[at].route;
+    Some((route.prefix, route.prefix_len, route.gateway.is_some()))
+}
+
 /// [`lookup_flow_in`], and why there is no way: the errno of the rule that
 /// refuses the packets, or `None` when no table has a route
 /// (`fib6_rule_lookup`).
@@ -1076,7 +1091,7 @@ fn pol_route(
     let (node, at) = choose(net_ns_id, g, dst, best, ask)?;
     let held = g.items(node);
     let picked = if held.len() > 1 {
-        let hash = flow.multipath_hash(dst);
+        let hash = flow.multipath_hash(net_ns_id, dst);
         let answering = sysctl::all(net_ns_id, sysctl::Key::Forwarding) == 0;
         change::select_path(held, at, hash, answering)
     } else {
@@ -1186,7 +1201,8 @@ fn redirected(net_ns_id: u64, dst: &[u8; 16], iface: &str, router: &[u8; 16]) ->
     let key = (net_ns_id, *dst);
     let mut table = REDIRECTS.lock();
     let redirects = table.get_mut(&key)?;
-    redirects.retain(|r| r.in_use(now));
+    let idle = redirect_idle_ns(net_ns_id);
+    redirects.retain(|r| r.in_use(now, idle));
     if let Some(r) = redirects
         .iter_mut()
         .find(|r| r.iface == iface && &r.router == router)
@@ -1244,7 +1260,8 @@ pub(crate) fn redirect_in(
     let key = (net_ns_id, dst);
     let mut table = REDIRECTS.lock();
     let mut kept = table.get_mut(&key).map(core::mem::take).unwrap_or_default();
-    kept.retain(|r| r.in_use(now));
+    let idle = redirect_idle_ns(net_ns_id);
+    kept.retain(|r| r.in_use(now, idle));
     let router = routers.into_iter().find(|router| {
         *router == from
             || kept
@@ -1269,7 +1286,19 @@ pub(crate) fn redirect_in(
         *redirects = kept;
     }
     REDIRECTED.store(!table.is_empty(), Ordering::Relaxed);
+    drop(table);
+    super::dst_gc::exception_came(net_ns_id);
     router.is_some()
+}
+
+/// Forget the redirects of `net_ns_id` that no packet has used for `idle_ns`.
+pub(super) fn forget_idle_redirects(net_ns_id: u64, now_ns: u64, idle_ns: u64) {
+    forget_redirects(|ns, _, r| ns == net_ns_id && !r.in_use(now_ns, idle_ns));
+}
+
+/// Destinations with a redirect in `net_ns_id`.
+pub(super) fn redirects_held_in(net_ns_id: u64) -> usize {
+    REDIRECTS.lock().held_in(net_ns_id)
 }
 
 /// Forget the redirects `gone` picks by namespace, destination and content.
@@ -1379,7 +1408,8 @@ impl Tables {
         };
         // Each with the gateway of the route it belongs to.
         let mut found: Vec<(Option<[u8; 16]>, Exception)> = Vec::new();
-        for redirect in redirects.iter().filter(|r| r.in_use(now)) {
+        let idle = redirect_idle_ns(net_ns_id);
+        for redirect in redirects.iter().filter(|r| r.in_use(now, idle)) {
             let of_router = |routes: &Fib6| {
                 let mut up = routes.longest(key(dst));
                 while let Some(node) = up {
@@ -1465,7 +1495,10 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
         }
     }
     forget_orphaned_redirects();
-    crate::netlink_route::rtmsg_routes6(net_ns_id, RTM_DELROUTE, &gone);
+    // `fib6_clean_all_skip_notify`.
+    if !net6::is_on(net_ns_id, NetKey::RouteSkipNotifyOnDevDown) {
+        crate::netlink_route::rtmsg_routes6(net_ns_id, RTM_DELROUTE, &gone);
+    }
 }
 
 /// [`device_down`] for the table `id`. What is no longer in it is added to `gone`.

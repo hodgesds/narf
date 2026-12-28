@@ -15,7 +15,7 @@ use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync::SharedRegistryLock;
 
@@ -70,12 +70,6 @@ pub enum Key {
     RaHonorPioPflag = 61,
     RegenMinAdvance = 62,
 }
-
-/// `net.ipv6.idgen_retries`: how many identifiers of RFC 7217 a device tries besides
-/// the first where other nodes have them. One for every namespace.
-pub static IDGEN_RETRIES: AtomicU32 = AtomicU32::new(3);
-/// `net.ipv6.idgen_delay`: the seconds before it asks for the next one.
-pub static IDGEN_DELAY: AtomicU32 = AtomicU32::new(1);
 
 /// `DEVCONF_MAX`: how many values `IFLA_INET6_CONF` has.
 pub const DEVCONF_MAX: usize = 60;
@@ -216,7 +210,8 @@ const LINUX_ALL: Conf = {
 };
 
 /// What the settings of a namespace and of its `lo` take, for its maker to be charged.
-pub const NAMESPACE_MEMORY: usize = size_of::<NetConf>() + size_of::<DevConf>();
+pub const NAMESPACE_MEMORY: usize =
+    size_of::<NetConf>() + size_of::<DevConf>() + super::ipv6_net::NAMESPACE_MEMORY;
 /// The same for a device.
 pub const DEVICE_MEMORY: usize = size_of::<DevConf>();
 
@@ -457,6 +452,7 @@ pub fn forget_device_conf(iface: &str) {
 /// `creator`, starts with what `net.core.devconf_inherit_init_net` says, and with a
 /// device `lo`.
 pub fn init_namespace(net_ns_id: u64, creator: u64) {
+    super::ipv6_net::init_namespace(net_ns_id);
     let from = match super::core::DEVCONF_INHERIT_INIT_NET.load(Ordering::Relaxed) {
         1 => Some(0),
         3 => Some(creator),
@@ -477,6 +473,7 @@ pub fn init_namespace(net_ns_id: u64, creator: u64) {
 
 /// Namespace `net_ns_id` ended.
 pub fn remove_namespace(net_ns_id: u64) {
+    super::ipv6_net::remove_namespace(net_ns_id);
     let mut state = STATE.lock();
     state.nets.remove(&net_ns_id);
     state.devices.remove(&*key_of(net_ns_id, "lo"));

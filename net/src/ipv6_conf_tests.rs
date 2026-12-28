@@ -89,7 +89,7 @@ fn listen(net_ns_id: u64, group: u32, message: &[u8]) {
 }
 
 /// The messages to `group` that `body` made the kernel send to namespace `net_ns_id`.
-fn told(net_ns_id: u64, group: u32, body: impl FnOnce()) -> Vec<Vec<u8>> {
+pub(crate) fn told(net_ns_id: u64, group: u32, body: impl FnOnce()) -> Vec<Vec<u8>> {
     TOLD.lock().clear();
     let prior = rt::install_event_sink(listen);
     body();
@@ -107,7 +107,7 @@ fn told(net_ns_id: u64, group: u32, body: impl FnOnce()) -> Vec<Vec<u8>> {
 }
 
 /// The payload of attribute `kind` behind the `head` bytes of the family's header.
-fn attr(message: &[u8], head: usize, kind: u16) -> Option<&[u8]> {
+pub(crate) fn attr(message: &[u8], head: usize, kind: u16) -> Option<&[u8]> {
     let mut rest = message.get(rt::NLMSG_HDRLEN + head..)?;
     loop {
         let len = usize::from(u16::from_ne_bytes([*rest.first()?, *rest.get(1)?]));

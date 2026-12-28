@@ -1462,22 +1462,31 @@ fn render_nf_conntrack_count(namespace: u64) -> Vec<u8> {
 #[derive(Debug)]
 pub enum TableNamespace {
     Initial,
-    /// A namespace, and the host's ids of the root its files belong to.
-    Private(Arc<dyn crate::NsObject>, (u32, u32)),
+    /// A namespace, the host's ids of the root its files belong to, and whether it
+    /// belongs to the initial user namespace.
+    Private(Arc<dyn crate::NsObject>, (u32, u32), bool),
 }
 
 impl TableNamespace {
     pub(super) fn id(&self) -> u64 {
         match self {
             Self::Initial => 0,
-            Self::Private(namespace, _) => namespace.ns_id(),
+            Self::Private(namespace, ..) => namespace.ns_id(),
         }
     }
 
     pub(super) fn root(&self) -> (u32, u32) {
         match self {
             Self::Initial => (0, 0),
-            Self::Private(_, root) => *root,
+            Self::Private(_, root, _) => *root,
+        }
+    }
+
+    /// `net->user_ns == &init_user_ns`.
+    pub(super) fn is_of_host_users(&self) -> bool {
+        match self {
+            Self::Initial => true,
+            Self::Private(_, _, host) => *host,
         }
     }
 }

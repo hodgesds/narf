@@ -264,12 +264,15 @@ pub(crate) fn is_disabled(net_ns_id: u64, name: &str) -> bool {
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     IDEVS.remove(net_ns_id);
     super::mib::remove_namespace(net_ns_id);
+    super::dst_gc::remove_namespace(net_ns_id);
+    super::icmp_limit::remove_namespace(net_ns_id);
 }
 
 /// `addrconf_init`: from now on writes to the files and what happens to devices come
 /// here.
 pub fn init() {
     sysctl::install_writer(write);
+    narf_lib::sysctl::ipv6_net::install_flusher(super::dst_gc::flush);
     let _ = nn::register_netdevice_notifier(&NOTIFIER);
 }
 

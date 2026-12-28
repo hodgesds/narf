@@ -36,6 +36,7 @@
 //! | `ipv6/conf/{all,default,<dev>}/*` | `net::ipv6`, a value for each network namespace |
 //! | `net/core/devconf_inherit_init_net` | what `ipv6/conf` of a new namespace starts with |
 //! | `{ipv4,ipv6}/fib_multipath_hash_{policy,fields}` | `net::multipath`     |
+//! | `ipv6/*`, `ipv6/{route,icmp}/*` | `net::ipv6`, a value for each network namespace |
 //! | `fib_multipath_use_neigh`      | `net::route`, routes with several next hops |
 //! | `fib_multipath_hash_seed`      | `net::multipath`, both address families |
 //! | `ip_default_ttl`               | `net::pkt::write_ipv4_header`          |
@@ -97,6 +98,7 @@
 extern crate alloc;
 
 mod conf6;
+mod net6;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -550,8 +552,14 @@ pub(super) fn shown_in(dir: &[&str], name: alloc::string::String) -> alloc::stri
 
 /// Whether the caller's network namespace has what the registry has at `path`:
 /// of the directories `conf/<device>` those of its own devices, `all`, `default`
-/// and `lo` (`__devinet_sysctl_register` in the `net->sysctls` of the device).
+/// and `lo` (`__devinet_sysctl_register` in the `net->sysctls` of the device), and not all
+/// of `net.ipv6` ([`net6::is_here`]).
 pub(super) fn is_here(path: &[&str]) -> bool {
+    if let ["sys", "net", "ipv6", rest @ ..] = path {
+        if !net6::is_here(rest) {
+            return false;
+        }
+    }
     let ["sys", "net", "ipv4" | "ipv6", "conf", device, ..] = path else {
         return true;
     };
@@ -562,7 +570,7 @@ pub(super) fn is_here(path: &[&str]) -> bool {
 }
 
 /// Linux has these settings once for each network namespace. Here all but the
-/// ones of a device (`conf/<device>/`) and those of [`conf6`] hold for the machine, and `lo`'s for that
+/// ones of a device (`conf/<device>/`) and those of [`conf6`] and [`net6`] hold for the machine, and `lo`'s for that
 /// of every namespace: only the initial namespace changes those, and a device's
 /// are changed from the namespace that the device is in as well. `EPERM`
 /// otherwise, as `proc_sys_call_handler` says.
@@ -1151,18 +1159,7 @@ pub fn register_all() {
         }),
         perms: 0o644,
     });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv6/idgen_retries",
-        read: || read_atomic(&narf_lib::sysctl::ipv6::IDGEN_RETRIES),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv6::IDGEN_RETRIES, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv6/idgen_delay",
-        read: || read_atomic(&narf_lib::sysctl::ipv6::IDGEN_DELAY),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv6::IDGEN_DELAY, s)),
-        perms: 0o644,
-    });
+    net6::register();
     register_sysctl(SysctlEntry {
         path: "net/ipv6/bindv6only",
         read: || read_atomic(&IPV6_BINDV6ONLY),
@@ -1193,19 +1190,6 @@ pub fn register_all() {
         read: || read_atomic(&multipath::HASH_SEED),
         // `proc_douintvec_minmax`.
         write: Some(|s| write_atomic(&multipath::HASH_SEED, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv6/fib_multipath_hash_policy",
-        read: || read_atomic(&multipath::IPV6_HASH_POLICY),
-        write: Some(|s| write_u8_minmax(&multipath::IPV6_HASH_POLICY, s, 0, 3)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv6/fib_multipath_hash_fields",
-        read: || read_atomic(&multipath::IPV6_HASH_FIELDS),
-        // `proc_douintvec_minmax`.
-        write: Some(|s| write_u8_minmax(&multipath::IPV6_HASH_FIELDS, s, 1, multipath::ALL_FIELDS)),
         perms: 0o644,
     });
 

@@ -20,13 +20,18 @@
 //! - `icmp6_sock` — Echo (Ping6) + raw type-filtered receive.
 //! - `mld`    — MLDv2 report builder (skeleton).
 //! - `exception` — per-destination path MTUs and redirects, bounded.
+//! - `dst_gc` — when the latter are looked over (`net.ipv6.route.gc_*`).
+//! - `icmp_limit` — how many ICMPv6 messages a destination gets, and which echo requests
+//!   are answered (`net.ipv6.icmp.*`).
 //! - `timer`  — what retransmits, expires and collects the state above.
 
 pub mod addrs;
 pub mod conf;
 pub mod dhcpv6;
+pub(crate) mod dst_gc;
 pub(crate) mod exception;
 pub mod icmp6_sock;
+pub(crate) mod icmp_limit;
 mod ifid;
 pub mod mcast;
 pub mod mib;

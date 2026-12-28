@@ -14792,13 +14792,24 @@ impl SocketFile {
                     && (!link_local || a.ifindex == device)
             })
         };
-        if !freebind && !has {
+        if !has && !self.can_bind_nonlocal_v6() {
             return Err(SockError::AddrNotAvail);
         }
         if link_local && scope_id != 0 {
             self.set_device_option(scope_id);
         }
         Ok(())
+    }
+
+    /// `ipv6_can_nonlocal_bind`: whether the socket may be bound to an IPv6 address that
+    /// this host has not (`net.ipv6.ip_nonlocal_bind`, IP_FREEBIND, IP_TRANSPARENT).
+    fn can_bind_nonlocal_v6(&self) -> bool {
+        use narf_lib::sysctl::ipv6_net::{is_on, NetKey};
+        let own = {
+            let o = self.options.lock();
+            o.ip_freebind || o.ext.ip_transparent
+        };
+        own || is_on(self.net_ns_id(), NetKey::IpNonlocalBind)
     }
 
     /// The address checks of `tcp_v6_connect`, and the device the connection

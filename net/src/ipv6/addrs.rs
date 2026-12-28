@@ -27,10 +27,10 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
 
 use narf_lib::errno::{EACCES, EINVAL, ENOBUFS};
 use narf_lib::sysctl::ipv6::{self as sysctl, Key};
+use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
 use narf_lib::tcb_arena::TcbVec;
 use narf_scheduler::narf_time::monotonic_ns;
 
@@ -1148,8 +1148,7 @@ pub(super) fn dad_failed_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
     let flags = failed.flags & (IFA_F_STABLE_PRIVACY | IFA_F_MANAGETEMPADDR);
     let (failed, proto) = (failed.addr, failed.proto);
     let retry = dad.map_or(1, |dad| dad.regenerated.saturating_add(1));
-    let limit = sysctl::IDGEN_RETRIES.load(Ordering::Relaxed);
-    if u32::from(retry) > limit {
+    if i64::from(retry) > net6::get(net_ns_id, NetKey::IdgenRetries) {
         return;
     }
     let Some(next) = super::ifid::stable(net_ns_id, iface, addr, retry) else {
@@ -1162,9 +1161,7 @@ pub(super) fn dad_failed_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
     }
     let mut dad = Dad::begin(net_ns_id, iface, false, retry);
     if let Some(dad) = &mut dad {
-        // `idgen_delay`.
-        let wait = sysctl::IDGEN_DELAY.load(Ordering::Relaxed);
-        let wait = u64::from(wait) * 1_000_000_000;
+        let wait = net6::seconds_ns(net_ns_id, NetKey::IdgenDelay);
         dad.next_ns = dad.next_ns.max(monotonic_ns()).saturating_add(wait);
     }
     let addr = Ipv6IfAddr {
