@@ -17145,6 +17145,7 @@ the external stream off; backlight off, stream blank, the receiver's end of the
 picture (T9), receiver asleep, OTG off, PHY off, panel power off; the clocks of
 the pipes off and their domains gated; PMFW allowed every Z state, the idle
 optimizations of no display, and low clocks (`dcn314_update_clocks`).
+`narf_power::suspend::display_engine_off` is then true until the resume.
 
 The wake follows `dm_resume`: DMCUB checked, or booted again from the TMR; its
 DCN restore if it asks for it (`dcn31_z10_restore`); the D0 notice; PMFW's

@@ -2313,6 +2313,7 @@ async fn prepare_phoenix_idle() -> Result<(), narf_power::device_pm::DevicePmErr
         if left.engines { "stopped" } else { "left on" },
         if display_is_off { "off" } else { "powered" }
     );
+    narf_power::suspend::set_display_engine_off(display_is_off);
     *LEFT_ON.lock() = Some(left);
     Ok(())
 }
@@ -2324,6 +2325,7 @@ async fn wake_phoenix(mut left: LeftOn) {
     use core::fmt::Write as _;
     let mut engines = Ok(());
     let mut lit = true;
+    narf_power::suspend::set_display_engine_off(false);
     if let Some(display) = DISPLAY.lock().await.as_mut() {
         if left.engines {
             if let Some(boot) = display.graphics_phoenix.as_deref_mut() {
