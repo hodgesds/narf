@@ -85,7 +85,8 @@ pub fn unregister_set_report() {
 /// Push the current `HID_LED_BYTE` to the keyboard.
 pub(crate) fn flush_led_byte() {
     let byte = HID_LED_BYTE.load(Ordering::Acquire);
-    if let Some(f) = *SET_REPORT.lock() {
+    let f = *SET_REPORT.lock();
+    if let Some(f) = f {
         f(byte);
     }
 }

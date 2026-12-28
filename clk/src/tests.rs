@@ -98,6 +98,62 @@ fn smoke_clk_prepare_enable_refcounted() -> TestResult {
 }
 kernel_test_in!("clk", smoke_clk_prepare_enable_refcounted);
 
+/// A provider behind a firmware mailbox: it waits for each answer.
+struct MailboxProvider {
+    calls: IrqSafeSpinLock<u32>,
+    masked: IrqSafeSpinLock<u32>,
+}
+
+impl MailboxProvider {
+    fn transaction(&self) {
+        let locked = narf_lib::sync::irq_safe_locks_held().unwrap_or(0) != 0;
+        *self.calls.lock() += 1;
+        *self.masked.lock() += u32::from(locked);
+    }
+}
+
+impl ClockProvider for MailboxProvider {
+    fn rate(&self, _specifier: &[u32]) -> Result<u64, ClockError> {
+        Err(ClockError::RateUnknown)
+    }
+    fn prepare(&self, _specifier: &[u32]) -> Result<(), ClockError> {
+        self.transaction();
+        Ok(())
+    }
+    fn unprepare(&self, _specifier: &[u32]) {
+        self.transaction();
+    }
+    fn enable(&self, _specifier: &[u32]) -> Result<(), ClockError> {
+        self.transaction();
+        Ok(())
+    }
+    fn disable(&self, _specifier: &[u32]) {
+        self.transaction();
+    }
+}
+
+/// The provider's transactions run with interrupts on: the counts were under a
+/// spin lock that masked them for as long as the firmware took.
+fn smoke_clk_provider_waits_unmasked() -> TestResult {
+    let provider = Arc::new(MailboxProvider {
+        calls: IrqSafeSpinLock::new(0),
+        masked: IrqSafeSpinLock::new(0),
+    });
+    let clock = Clock::from_provider(provider.clone(), Vec::new());
+    if clock.prepare_enable().is_err() {
+        return TestResult::Fail("prepare_enable failed");
+    }
+    clock.disable_unprepare();
+    if *provider.calls.lock() != 4 {
+        return TestResult::Fail("each transition must reach the provider once");
+    }
+    if *provider.masked.lock() != 0 {
+        return TestResult::Fail("a provider ran under a spin lock that masks interrupts");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("clk", smoke_clk_provider_waits_unmasked);
+
 fn smoke_clk_registry_deferred_then_resolves() -> TestResult {
     // A phandle no other clk test touches.
     let phandle = 0xC10C_0001;
