@@ -53,6 +53,12 @@
 //! One whole chunk is kept ready ([`refill_reserve`]), so that a
 //! registry that grows under a spinlock finds storage that is
 //! keyed already and seldom has to flush every CPU's TLB there.
+//! When it does, the flush waits for CPUs that may be waiting for
+//! that spinlock. They answer: every lock of `narf_lib::sync`, and
+//! every other wait for a CPU that has no end of its own, calls
+//! `narf_lib::sync::service_masked_spin`, interrupts masked or not.
+//! A new wait has to do so too. Serving the caller from a heap
+//! without the key instead would weaken the registry.
 //!
 //! What a caller holds must still not be a lock that the frame
 //! allocator, `pageattr::key_fresh_frames` or `free_pages` takes.
@@ -415,7 +421,8 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 /// Allocate whole chunks until the arena has to take new pages, and give
 /// them all back. Whether it did.
-pub(crate) fn take_new_pages() -> bool {
+#[doc(hidden)]
+pub fn take_new_pages() -> bool {
     const LIMIT: usize = 64;
     let layout = Layout::from_size_align(CHUNK_BYTES, MIN_BLOCK).expect("layout");
     let before = CHUNKS.load(Ordering::Relaxed);

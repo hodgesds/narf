@@ -18,10 +18,12 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
-use narf_memory::{deferred_free, domain_heap, heap, slab, vmalloc};
+use narf_memory::{deferred_free, domain_heap, heap, slab, tcb_arena, vmalloc};
 use narf_scheduler::{Affinity, CpuId, TaskSpec};
 
 const ROUNDS: usize = 256;
+/// The arena keeps what it takes, so it grows in the first rounds only.
+const GROWING_ROUNDS: usize = 32;
 const DOMAINS: [DomainId; 2] = [DomainId::DRIVER_0, DomainId::DRIVER_1];
 /// A size class, a whole page and a large block.
 const SIZES: [usize; 3] = [64, 4096, 3 * 4096];
@@ -47,6 +49,8 @@ static MEETING: IrqSafeSpinLock<Meeting> = IrqSafeSpinLock::new(Meeting {
 });
 static FINISHED: AtomicUsize = AtomicUsize::new(0);
 static SERVED: AtomicUsize = AtomicUsize::new(0);
+/// How often the arena took new pages with [`MEETING`] held.
+static GREW: AtomicUsize = AtomicUsize::new(0);
 
 /// Run `f` as code of `domain`: the global allocator routes by it. The domain
 /// is recorded per CPU, so this one is kept for the scope.
@@ -85,6 +89,11 @@ fn one_side(side: usize) {
             meeting.registry.push(round);
             if meeting.registry.len() == 300 {
                 meeting.registry = TcbVec::new();
+            }
+            // The arena keys new pages with the lock held: it flushes the
+            // other side's TLB while that side may wait for this lock.
+            if heavy && round < GROWING_ROUNDS {
+                GREW.fetch_add(usize::from(tcb_arena::take_new_pages()), Ordering::Relaxed);
             }
             // The other domain's block is freed from this one's scope.
             let theirs = meeting.left_for[side].take();
@@ -126,6 +135,7 @@ fn smoke_two_domains_allocate_against_each_other() -> TestResult {
     slab::domain::set_enabled(true);
     FINISHED.store(0, Ordering::Release);
     SERVED.store(0, Ordering::Release);
+    GREW.store(0, Ordering::Release);
     for (side, cpu) in [first, second].into_iter().enumerate() {
         narf_scheduler::spawn_with_spec(
             async move { one_side(side) },
@@ -153,6 +163,9 @@ fn smoke_two_domains_allocate_against_each_other() -> TestResult {
     left.into_iter().for_each(free);
     if SERVED.load(Ordering::Acquire) < ROUNDS {
         return TestResult::Fail("most of the allocations were refused");
+    }
+    if narf_lib::tcb_arena::tcb_arena_installed() && GREW.load(Ordering::Acquire) == 0 {
+        return TestResult::Fail("the arena took no new pages under the lock");
     }
     TestResult::Pass
 }

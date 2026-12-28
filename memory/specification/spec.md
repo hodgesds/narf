@@ -3246,7 +3246,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   atomic-scope) callers onto the atomic form whether or not flags
   were spelled — no silent blocking anywhere in the tree. Atomic
   frees park in the magazine/reserve or queue on the freeing CPU's
-  bounded deferred-free ring (overflow leaks, counted), completed by
+  deferred-free ring, which goes on in pages of its own when it is full
+  (only a machine without a free page leaks, counted), completed by
   the executor maintenance drain — never inline, where a large/domain
   free would unmap under `pt_lock`; `heap_backend::dealloc_shared`
   takes the same path. The module heap (`domain_heap`) gives the blocks
@@ -3259,7 +3260,12 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   the slabs take all of those), so a lock that covers only bookkeeping
   is a leaf: its holder reads and writes the guarded data and takes no
   other leaf lock, allocates and frees nothing, maps nothing and waits
-  for no CPU. Leaf locks are the arena's, the deferred-free ring's, the
+  for no CPU. Under any other lock an allocator may still flush every
+  CPU's TLB (the arena does when its ready chunk is used up), and a flush
+  waits until every CPU has answered. So a wait for another CPU that has
+  no end of its own answers flushes meanwhile, with
+  `narf_lib::sync::service_masked_spin`; every lock of `narf_lib::sync`
+  does. Leaf locks are the arena's, the deferred-free ring's, the
   VA maps of `valloc`, kernel stacks and module text, the module heap's
   pools, and the domain slab's window map, cross-domain free ring,
   large-block and quarantine tables. Debug and `kernel-test` kernels
