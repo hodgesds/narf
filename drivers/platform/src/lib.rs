@@ -38,6 +38,11 @@ pub mod amd_pmc_quirks;
 #[cfg(target_arch = "x86_64")]
 pub mod amd_pmf;
 pub mod amd_smu;
+/// Arm's Message Handling Unit (`arm,mhu`, `arm,mhu-doorbell`): the mailbox that
+/// tells SCMI firmware of a message.
+pub mod arm_mhu;
+/// Its second version (`arm,mhuv2-tx`, `arm,mhuv2-rx`).
+pub mod arm_mhuv2;
 /// ACPI battery (`PNP0C0A`, `MSHW0146`), built on every
 /// architecture as Linux's `drivers/acpi/battery.c` is wherever ACPI
 /// is: an ACPI aarch64 laptop binds its batteries, a devicetree-only
@@ -117,6 +122,8 @@ pub mod ipmi;
 pub mod itco_wdt;
 #[cfg(target_arch = "x86_64")]
 pub mod lid;
+/// What the mailbox controllers have in common.
+mod mailbox;
 #[cfg(target_arch = "x86_64")]
 pub mod mce;
 /// Intel MEI / HECI — host interface to the CSME. Uses PCI
@@ -380,6 +387,11 @@ pub fn register_initcalls() {
     // bcm2835-mbox: claim the VideoCore mailbox node on DT
     // boards (Pi 4); binds nothing where the node is absent.
     bcm2835_mbox::register_dt_driver();
+    // arm-mhu / arm-mhuv2: claim the mailbox controllers on DT
+    // boards, which ring for SCMI below; bind nothing where
+    // absent.
+    arm_mhu::register_dt_driver();
+    arm_mhuv2::register_dt_driver();
     // arm-scmi: claim the SCMI firmware node on DT boards;
     // binds nothing where absent, and defers until a mailbox
     // controller registers its doorbell. Registered here so

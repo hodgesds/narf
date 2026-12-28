@@ -352,6 +352,19 @@ impl<T: ScmiTransport> ScmiClient<T> {
         })
     }
 
+    /// BASE_DISCOVER_IMPLEMENTATION_VERSION: the vendor's own version of
+    /// its firmware.
+    pub fn implementation_version(&mut self) -> Result<u32, ScmiError> {
+        let mut reply = [0u8; 64];
+        let len = self.transact(
+            protocol::BASE,
+            base_msg::DISCOVER_IMPLEMENTATION_VERSION,
+            &[],
+            &mut reply,
+        )?;
+        reply_word(&reply, len, 2).ok_or(ScmiError::MalformedReply)
+    }
+
     /// BASE_DISCOVER_LIST_PROTOCOLS, paged by `skip` until the
     /// firmware returns no more: the reply carries a count word
     /// then that many protocol IDs packed as bytes (four per
