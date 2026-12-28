@@ -11,6 +11,7 @@
 //! and the stack's way to the transmit queues.
 
 use alloc::string::String;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -648,6 +649,19 @@ impl narf_net::watchdog::NetdevWatchdog for Port {
     }
 }
 
+
+/// Arena-backed `DevicePmOps` handle; the device stays driver-private.
+struct EnaPm(Arc<Port>);
+
+impl narf_power::device_pm::DevicePmOps for EnaPm {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume(self.0.as_ref())
+    }
+}
+
 impl narf_power::device_pm::DevicePmOps for Port {
     /// `ena_suspend`.
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
@@ -855,7 +869,10 @@ pub fn publish_port(port: &Arc<Port>, bus_info: String) {
         &name,
         Arc::new(EnaXdp(Arc::downgrade(port))),
     );
-    narf_power::device_pm::register_device_pm_ops(&name, port.clone());
+    narf_power::device_pm::register_device_pm_ops(
+        &name,
+        TcbArc::new(EnaPm(port.clone())),
+    );
     if let Some(auth) = narf_net::trusted_net_authority().and_then(|a| a.derive().ok()) {
         let _ = narf_net::registry().register(&auth, Nic(port.clone()));
     }

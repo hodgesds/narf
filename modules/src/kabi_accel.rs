@@ -8,7 +8,6 @@
 
 use alloc::boxed::Box;
 use narf_lib::tcb_arena::{TcbArc};
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_accel::{

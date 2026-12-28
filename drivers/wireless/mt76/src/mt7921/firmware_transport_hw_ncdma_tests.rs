@@ -11,7 +11,6 @@
 //! prove non-cacheable behaviour on hardware.
 use super::super::*;
 use narf_lib::tcb_arena::TcbArc;
-use alloc::sync::Arc;
 use narf_io::{CoherentPool, DmaCoherence, DmaDevice};
 use narf_kernel_test::{kernel_test_in, TestResult};
 

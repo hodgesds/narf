@@ -170,6 +170,7 @@ use crate::{
     queue::{Queue, COUNT},
 };
 use alloc::{sync::Arc, vec::Vec};
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use narf_bus::{enable_msix, map_bar_control, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
@@ -499,7 +500,7 @@ impl Drop for ControlLease<'_> {
 
 // Failed initialization retains all DMA and BAR ownership. A failed reset
 // cannot prove that the controller has stopped touching its old rings.
-static RETAINED: IrqSafeSpinLock<Vec<Arc<Igc>>> = IrqSafeSpinLock::new(Vec::new());
+static RETAINED: IrqSafeSpinLock<TcbVec<Arc<Igc>>> = IrqSafeSpinLock::new(TcbVec::new());
 static NEXT_COOKIE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IrqRoute {
@@ -2071,6 +2072,19 @@ impl narf_power::device_pm::DevicePmOps for Igc {
     }
 }
 
+
+/// Arena-backed `DevicePmOps` handle; the controller stays driver-private.
+struct IgcPm(Arc<Igc>);
+
+impl narf_power::device_pm::DevicePmOps for IgcPm {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume(self.0.as_ref())
+    }
+}
+
 pub(crate) fn decode_link(status: u32) -> crate::publish::LinkSample {
     use narf_net::iface::LinkDuplex;
     if status == u32::MAX || status & 2 == 0 {
@@ -2207,7 +2221,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         // an administrator can subsequently install a selective group list.
         let _ = narf_net::iface::dev_set_allmulti(iface.net_ns_id, iface.ifindex, 1);
     }
-    narf_power::device_pm::register_device_pm_ops(controller.name(), controller.clone());
+    narf_power::device_pm::register_device_pm_ops(
+        controller.name(),
+        TcbArc::new(IgcPm(controller.clone())),
+    );
     narf_bus::pcie_recovery::register_error_callback(controller.device.addr, controller.clone());
     narf_net::iface::set_open_stop(controller.name(), admin_hook);
     let bus_info = match device.addr {

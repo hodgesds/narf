@@ -678,6 +678,7 @@ pub const fn cr_reset_value() -> u8 {
 // ── Live driver state ────────────────────────────────────────────────
 
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::sync::Arc;
 #[cfg(target_arch = "x86_64")]
@@ -1763,6 +1764,19 @@ fn rtl8126_link_sample_with_phy(device: &Rtl8126Nic, status: u8) -> crate::publi
     }
 }
 
+
+/// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
+struct Rtl8126Pm(Arc<Rtl8126Nic>);
+
+impl narf_power::device_pm::DevicePmOps for Rtl8126Pm {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume(self.0.as_ref())
+    }
+}
+
 impl narf_power::device_pm::DevicePmOps for Rtl8126Nic {
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
         self.suspend()
@@ -1842,7 +1856,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // There is no detach path to withdraw the entry from yet —
     // the CONTROLLER slot is never drained either, so the entry
     // lives as long as the device does.
-    narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
+    narf_power::device_pm::register_device_pm_ops(
+        dev.ifname(),
+        TcbArc::new(Rtl8126Pm(dev.clone())),
+    );
 
     let auth = match narf_net::trusted_net_authority() {
         Some(a) => a.derive().ok(),

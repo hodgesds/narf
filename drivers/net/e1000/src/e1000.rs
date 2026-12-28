@@ -67,6 +67,7 @@
 //! | 0x5404  | RAH  | Receive Address High (MAC[4..6] + valid bit) |
 
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicI32, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::sync::Arc;
 use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
@@ -4412,6 +4413,19 @@ impl narf_power::device_pm::DevicePmOps for E1000 {
     }
 }
 
+
+/// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
+struct E1000Pm(Arc<E1000>);
+
+impl narf_power::device_pm::DevicePmOps for E1000Pm {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume(self.0.as_ref())
+    }
+}
+
 // ── Driver-match registration ────────────────────────────────────────
 
 /// Every probed controller, by probe order. The index is the cookie
@@ -4685,7 +4699,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // through `E1000::suspend` / `E1000::resume` via the
     // `DevicePmOps` impl above. The registry is idempotent on the
     // interface name; detach withdraws the entry.
-    narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
+    narf_power::device_pm::register_device_pm_ops(
+        dev.ifname(),
+        TcbArc::new(E1000Pm(dev.clone())),
+    );
     narf_net::iface::install_rx_drain(rx_pump_step);
     // The legacy e1000 has one RX queue and delivers ordinary MTU-sized
     // descriptors, so software GRO is what amortizes the shared stack work at

@@ -20,7 +20,6 @@ use crate::abi_test_support::*;
 // reaches the disk was counted when its pages were dirtied, and is mostly
 // submitted by somebody else.
 fn smoke_process_storage_io() -> TestResult {
-    use alloc::sync::Arc;
     use narf_block::{BlockDeviceSync, BlockIoError};
     struct Disk;
     impl BlockDeviceSync for Disk {
@@ -44,7 +43,8 @@ fn smoke_process_storage_io() -> TestResult {
         let group = &leader.io_group;
         let tid = narf_scheduler::alloc_task_id().raw();
         let writer = crate::task::Task::new_registered(tid, FAKE_TASK);
-        let raw: Arc<dyn BlockDeviceSync> = Arc::new(Disk);
+        let raw: narf_lib::tcb_arena::TcbArc<dyn BlockDeviceSync> =
+            narf_lib::tcb_arena::TcbArc::new(Disk);
         narf_block::register_block_device("task-io-test", raw.clone());
         narf_block::disk_policy::__set_policy_for_test(Some(
             narf_block::disk_policy::DiskPolicy::All,
@@ -63,7 +63,8 @@ fn smoke_process_storage_io() -> TestResult {
                     narf_block::register_partition_device(
                         "task-io-testp1",
                         "task-io-test",
-                        Arc::new(narf_block::partition::PartitionBlockDevice::new(
+                        narf_lib::tcb_arena::TcbArc::new(
+                            narf_block::partition::PartitionBlockDevice::new(
                             backing, 1, 8,
                         )),
                         None,
@@ -169,14 +170,14 @@ fn smoke_process_storage_io_through_ext2() -> TestResult {
 
     with_setup(|| {
         let image = testing::hard_link_image(b"narf-ext2-io\n");
-        let device = alloc::sync::Arc::new(MemDisk {
+        let device = narf_lib::tcb_arena::TcbArc::new(MemDisk {
             bytes: narf_lib::sync::IrqSafeSpinLock::new(image),
         });
-        let guard = alloc::sync::Arc::new(PolicyGuard::new(
+        let guard = narf_lib::tcb_arena::TcbArc::new(PolicyGuard::new(
             "proc-io-ext2-test",
             u64::MAX - 0x10ca,
-            device as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>,
-        )) as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>;
+            device as narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>,
+        )) as narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>;
         narf_block::disk_policy::__set_policy_for_test(Some(DiskPolicy::All));
         let result = (|| {
             let volume = match crate::handlers::poll_io_to_completion(Ext2Volume::mount(

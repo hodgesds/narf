@@ -320,7 +320,7 @@ fn tstamp_setup(
 ) -> Option<(
     Arc<AqNic>,
     alloc::string::String,
-    Arc<narf_net::raw_sock::PacketSock>,
+    narf_lib::tcb_arena::TcbArc<narf_net::raw_sock::PacketSock>,
 )> {
     let board = crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, 0x04C0, 0)?;
     let r: Arc<dyn RegIo + Send + Sync> = regs.clone();

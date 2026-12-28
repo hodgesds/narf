@@ -72,7 +72,6 @@
 //! | +0x38   | CI    | Command Issue                   |
 
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use narf_lib::tcb_arena::{TcbArc};
 
 use crate::req_gate::ReqGate;
 use crate::satl::{self, AtaEnd, AtaFailure, AtaPort, Taskfile};

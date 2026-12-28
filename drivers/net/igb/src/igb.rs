@@ -47,6 +47,7 @@
 //! | 0x5404  | RAH0   | Receive Address High + Address Valid   |
 
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicI32, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::{sync::Arc, vec::Vec};
 use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
@@ -4966,6 +4967,19 @@ mod pm {
     }
 }
 
+
+/// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
+struct IgbPm(Arc<Igb>);
+
+impl narf_power::device_pm::DevicePmOps for IgbPm {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume(self.0.as_ref())
+    }
+}
+
 impl narf_power::device_pm::DevicePmOps for Igb {
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
         // System suspend: not a runtime suspend, so the caller's
@@ -5124,7 +5138,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // through `Igb::suspend(false)` / `Igb::resume` via the
     // `DevicePmOps` impl above. The registry is idempotent on the
     // interface name; detach withdraws the entry.
-    narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
+    narf_power::device_pm::register_device_pm_ops(
+        dev.ifname(),
+        TcbArc::new(IgbPm(dev.clone())),
+    );
     narf_net::iface::install_rx_drain(igb_rx_pump_step);
 
     // Stage-4 registry (cap-gated) — the newer `Interface` consumer path.

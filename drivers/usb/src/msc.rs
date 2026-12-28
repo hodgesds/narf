@@ -76,7 +76,6 @@
 //! before.
 
 use alloc::vec::Vec;
-use narf_lib::tcb_arena::{TcbArc};
 
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};

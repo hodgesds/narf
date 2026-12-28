@@ -169,6 +169,7 @@
 //! DC9 (Linux treats those ports as off).
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -2059,9 +2060,9 @@ pub(crate) fn install(
         arming: AtomicBool::new(false),
     }));
     drop(slot);
-    narf_power::system_pm::register_async_system_pm(PM_NAME, Arc::new(SystemPm));
+    narf_power::system_pm::register_async_system_pm(PM_NAME, TcbArc::new(SystemPm));
     // The late step (DC9) runs in the device-PM fan-out, interrupts gated.
-    narf_power::device_pm::register_device_pm_ops(PM_NAME, Arc::new(SystemPm));
+    narf_power::device_pm::register_device_pm_ops(PM_NAME, TcbArc::new(SystemPm));
 }
 
 /// End of probe (`intel_display_power_enable` dropping the init

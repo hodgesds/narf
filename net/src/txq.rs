@@ -91,6 +91,7 @@
 //! frames up to what BQL allows (`qdisc_avail_bulklimit`).
 
 use alloc::sync::{Arc, Weak};
+use narf_lib::tcb_arena::TcbWeak;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_lib::tcb_arena::{TcbBox, TcbDeque, TcbString, TcbVec};
@@ -332,7 +333,7 @@ pub(crate) struct QdiscSkb {
     /// `skb->protocol` for the taps.
     pub(crate) protocol: u16,
     /// The sending packet socket, skipped by its own tap (`skb_loop_sk`).
-    pub(crate) origin: Option<Weak<crate::raw_sock::PacketSock>>,
+    pub(crate) origin: Option<TcbWeak<crate::raw_sock::PacketSock>>,
 }
 
 /// `qdisc_pkt_len_segs_init`: the bytes and packets a qdisc counts for a

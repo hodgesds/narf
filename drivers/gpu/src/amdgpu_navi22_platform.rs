@@ -1219,7 +1219,7 @@ impl narf_power::system_pm::AsyncSystemPm for SystemPm {
 pub unsafe fn register_system_pm() {
     narf_power::system_pm::register_async_system_pm(
         "amdgpu-navi22",
-        alloc::sync::Arc::new(SystemPm),
+        narf_lib::tcb_arena::TcbArc::new(SystemPm),
     );
 }
 

@@ -124,6 +124,7 @@ pub mod irq;
 /// and the register program for a requested MTU. Pure — no MMIO.
 pub(crate) mod mtu;
 use core::mem::ManuallyDrop;
+use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::AtomicBool;
 pub mod offload;
 pub mod pm;
@@ -272,6 +273,19 @@ pub const fn name_for(did: u16) -> &'static str {
 }
 
 /// `true` iff this driver claims `did`.
+
+/// Arena-backed `DevicePmOps` handle; the device stays driver-private.
+struct I40ePm(Arc<I40eNic>);
+
+impl narf_power::device_pm::DevicePmOps for I40ePm {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume(self.0.as_ref())
+    }
+}
+
 pub fn is_supported_device(did: u16) -> bool {
     let mut i = 0;
     while i < SUPPORTED_DEVICE_IDS.len() {
@@ -2678,7 +2692,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // is no i40e detach path to withdraw the entry from yet — the
     // CONTROLLERS table is never drained either, so the entry lives
     // as long as the PF does.
-    narf_power::device_pm::register_device_pm_ops(nic.ifname(), nic.clone());
+    narf_power::device_pm::register_device_pm_ops(
+        nic.ifname(),
+        TcbArc::new(I40ePm(nic.clone())),
+    );
 
     // Every PF is published under its own name. The X710 presents one
     // PF per port and the MS-03 has two, so this is the difference

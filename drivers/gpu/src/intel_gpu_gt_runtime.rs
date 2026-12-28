@@ -19,6 +19,7 @@ use crate::{
     intel_gpu_rcs::{GgttArena, SharedArena},
 };
 use alloc::{boxed::Box, sync::Arc};
+use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Read, Write};
@@ -1658,7 +1659,7 @@ impl narf_capabilities::CapOp<BusDeviceCap, Write> for ClearVramChunk<'_> {
 }
 
 /// A runtime-PM usage reference: the function stays in D0 until it drops.
-struct Awake(Arc<narf_power::runtime_pm::RuntimePmDevice>);
+struct Awake(TcbArc<narf_power::runtime_pm::RuntimePmDevice>);
 impl Awake {
     async fn take(owner: &Owner) -> Result<Self, narf_filesystem::FsError> {
         let device = owner.pm.device.clone();
@@ -2135,12 +2136,12 @@ pub(crate) fn start_pending() {
         // only while the device may wake) and resume_noirq restores D0
         // and config before the async relight. Direct-complete, when
         // granted, skips both and leaves the runtime wake setting.
-        let bus_pm = Arc::new(narf_power::pci_pm::PciSystemPm::new_async_prepared(
+        let bus_pm = TcbArc::new(narf_power::pci_pm::PciSystemPm::new_async_prepared(
             owner.pci_pm.clone(),
-            Arc::new(OwnerPm(owner.clone())),
+            TcbArc::new(OwnerPm(owner.clone())),
         ));
         narf_power::device_pm::register_device_pm_ops(&name, bus_pm);
-        narf_power::system_pm::register_async_system_pm(&name, Arc::new(OwnerPm(owner.clone())));
+        narf_power::system_pm::register_async_system_pm(&name, TcbArc::new(OwnerPm(owner.clone())));
         narf_scheduler::spawn(async move { Owner::run(owner).await });
     }
 }

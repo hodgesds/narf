@@ -56,7 +56,6 @@
 //! write, all single-frame); RPMB is exposed only through those
 //! authenticated methods.
 
-use alloc::sync::Arc;
 use narf_lib::tcb_arena::TcbArc;
 
 use crate::emmc::{

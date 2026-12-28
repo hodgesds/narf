@@ -27,7 +27,6 @@ extern crate alloc;
 
 use alloc::string::String;
 use narf_lib::tcb_arena::{TcbArc};
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -62,9 +61,9 @@ impl core::fmt::Debug for FakeBlockDevice {
 
 impl FakeBlockDevice {
     /// 4 MiB device (8192 × 512-byte sectors), zero-filled.
-    fn new_4mib() -> Arc<Self> {
+    fn new_4mib() -> TcbArc<Self> {
         const N: usize = 4 * 1024 * 1024;
-        Arc::new(Self {
+        TcbArc::new(Self {
             data: narf_lib::sync::IrqSafeSpinLock::new(vec![0u8; N]),
             lba_size: 512,
             read_count: AtomicU64::new(0),
@@ -73,9 +72,9 @@ impl FakeBlockDevice {
     }
 
     /// 4 MiB device with 4096-byte LBAs (1024 sectors).
-    fn new_4mib_4k() -> Arc<Self> {
+    fn new_4mib_4k() -> TcbArc<Self> {
         const N: usize = 4 * 1024 * 1024;
-        Arc::new(Self {
+        TcbArc::new(Self {
             data: narf_lib::sync::IrqSafeSpinLock::new(vec![0u8; N]),
             lba_size: 4096,
             read_count: AtomicU64::new(0),
@@ -1736,7 +1735,7 @@ fn smoke_nvme_gpt_partition_resolves_inner() -> TestResult {
     const LABEL: &str = "TEST_NVME";
 
     // Build a 2 MiB fake disk with GPT.
-    let dev = Arc::new({
+    let dev = TcbArc::new({
         let n: usize = 2 * 1024 * 1024;
         FakeBlockDevice {
             data: narf_lib::sync::IrqSafeSpinLock::new({
@@ -1828,7 +1827,7 @@ fn smoke_ahci_gpt_partition_resolves_inner() -> TestResult {
 
     const LABEL: &str = "TEST_SATA";
 
-    let dev = Arc::new({
+    let dev = TcbArc::new({
         let n: usize = 2 * 1024 * 1024;
         FakeBlockDevice {
             data: narf_lib::sync::IrqSafeSpinLock::new({

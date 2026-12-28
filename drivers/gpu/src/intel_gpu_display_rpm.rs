@@ -78,7 +78,6 @@
 //! may ask, and only while runtime-suspended, not wakeup-enabled and
 //! holding no unsaved local memory ([`direct_complete`]).
 
-use alloc::sync::Arc;
 use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 use narf_lib::sync::SharedRegistryLock;
@@ -366,7 +365,7 @@ impl Registry {
             if entry
                 .device
                 .as_ref()
-                .is_some_and(|old| Arc::ptr_eq(old, &device))
+                .is_some_and(|old| TcbArc::ptr_eq(old, &device))
             {
                 return (0, None);
             }

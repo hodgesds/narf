@@ -56,7 +56,6 @@ mod tests_multi;
 mod tests_retry;
 
 use core::cell::UnsafeCell;
-use narf_lib::tcb_arena::{TcbArc};
 use core::future::Future;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -6459,7 +6458,7 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
         }
     }
     let names = ns::register_namespaces(&ident, &namespaces, |nsid| {
-        alloc::sync::Arc::new(NvmeNamespaceBlock::new(instance, nsid))
+        narf_lib::tcb_arena::TcbArc::new(NvmeNamespaceBlock::new(instance, nsid))
             as narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>
     });
     let ctrl_name = ns::controller_name(instance);
@@ -6477,7 +6476,7 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
     // the callbacks receive none.
     narf_power::device_pm::register_device_pm_ops(
         &ctrl_name,
-        alloc::sync::Arc::new(NvmePm { instance, cap }),
+        narf_lib::tcb_arena::TcbArc::new(NvmePm { instance, cap }),
     );
     // `/dev/nvme<C>`: admin passthrough (smartctl / nvme-cli) for this
     // controller. devfs gates it on every one of its namespaces being

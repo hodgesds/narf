@@ -5,6 +5,7 @@
 //! One retained Navi48 firmware owner, entered by the framebuffer boot handoff.
 //! Preparation is read-only; the caller stops CPU writers before entering it.
 use crate::amdgpu_dcn401_dml as dml;
+use narf_lib::tcb_arena::TcbArc;
 use crate::amdgpu_dcn401_otg::SurfaceFormat;
 use crate::amdgpu_navi48_display as display;
 use crate::suspend_transition;
@@ -1135,7 +1136,7 @@ impl narf_power::system_pm::AsyncSystemPm for SystemPm {
 /// The caller accepts [`prepare_suspend`]'s contract for every user, as
 /// [`set_automatic_recovery`] does for recovery.
 pub unsafe fn register_system_pm() {
-    narf_power::system_pm::register_async_system_pm("amdgpu-navi48", Arc::new(SystemPm));
+    narf_power::system_pm::register_async_system_pm("amdgpu-navi48", TcbArc::new(SystemPm));
 }
 
 /// A withdrawn owner between `quiesce` and `restart`.

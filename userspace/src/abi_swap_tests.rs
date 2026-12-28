@@ -37,8 +37,8 @@ struct Disk {
 }
 
 impl Disk {
-    fn new(data: Vec<u8>) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(data: Vec<u8>) -> narf_lib::tcb_arena::TcbArc<Self> {
+        narf_lib::tcb_arena::TcbArc::new(Self {
             data: IrqSafeSpinLock::new(data),
             trims: IrqSafeSpinLock::new(Vec::new()),
         })

@@ -52,6 +52,7 @@
 extern crate alloc;
 
 use core::fmt::Write as _;
+use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 
 use alloc::sync::Arc;
@@ -1845,6 +1846,19 @@ impl narf_power::device_pm::DevicePmOps for Tg3Nic {
     }
 }
 
+
+/// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
+struct Tg3Pm(Arc<Tg3Nic>);
+
+impl narf_power::device_pm::DevicePmOps for Tg3Pm {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume(self.0.as_ref())
+    }
+}
+
 // ── Driver-match registration ────────────────────────────────────────
 
 /// Every probed controller, by probe order. The index is the cookie
@@ -1939,7 +1953,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // interface name. There is no tg3 detach path to withdraw the
     // entry from yet — the CONTROLLER slot is never drained either,
     // so the entry lives as long as the device does.
-    narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
+    narf_power::device_pm::register_device_pm_ops(
+        dev.ifname(),
+        TcbArc::new(Tg3Pm(dev.clone())),
+    );
 
     // Stage-4 registry (cap-gated)
     let auth = match narf_net::trusted_net_authority() {

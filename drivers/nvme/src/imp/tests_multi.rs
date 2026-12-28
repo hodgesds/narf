@@ -32,8 +32,8 @@ struct MemDisk {
 }
 
 impl MemDisk {
-    fn new(image: Vec<u8>) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(image: Vec<u8>) -> TcbArc<Self> {
+        TcbArc::new(Self {
             data: IrqSafeSpinLock::new(image),
             lba: 512,
             writes: AtomicU64::new(0),
@@ -151,7 +151,7 @@ fn ns_info(nsid: u32, ids: NsIds) -> NamespaceInfo {
 struct ModelCtrl {
     ident: ControllerIdentity,
     namespaces: Vec<NamespaceInfo>,
-    disks: Vec<Arc<MemDisk>>,
+    disks: Vec<TcbArc<MemDisk>>,
 }
 
 fn model_controllers() -> (ModelCtrl, ModelCtrl) {

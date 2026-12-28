@@ -596,7 +596,6 @@ impl narf_block::BlockDeviceSync for DummyPartition {
 /// Runs without hardware via `msc::__insert_msc_for_test`.
 fn smoke_msc_detach_replug_publication() -> TestResult {
     use crate::{class_registry, msc};
-    use alloc::sync::Arc;
 
     msc::__reset_msc_for_test();
     // Ensure the detach hook is in the class registry. A full boot

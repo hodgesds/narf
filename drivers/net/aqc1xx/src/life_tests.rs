@@ -16,6 +16,7 @@
 #![cfg(target_arch = "x86_64")]
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -1403,7 +1404,7 @@ fn registered_nic(dev: &Arc<A2Dev>) -> Option<Arc<crate::nic::AqNic>> {
     crate::netdev::register_netdev(&nic).ok()?;
     narf_power::device_pm::register_device_pm_ops(
         nic.ifname(),
-        Arc::new(crate::pci::AqPmOps(Arc::downgrade(&nic))),
+        TcbArc::new(crate::pci::AqPmOps(Arc::downgrade(&nic))),
     );
     Some(nic)
 }

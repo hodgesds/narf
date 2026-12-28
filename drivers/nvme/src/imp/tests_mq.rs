@@ -688,7 +688,7 @@ fn smoke_nvme_mq_concurrent_integrity_qemu() -> TestResult {
     let (lba_bytes, nsid) =
         super::with_controller(|c| (c.lba_bytes, c.primary_nsid)).unwrap_or((512, 1));
     let bytes = BLOCKS as usize * lba_bytes as usize;
-    let ns_dev: TcbArc<dyn BlockDeviceSync> = Arc::new(super::NvmeNamespaceBlock::new(0, nsid));
+    let ns_dev: TcbArc<dyn BlockDeviceSync> = TcbArc::new(super::NvmeNamespaceBlock::new(0, nsid));
     let Some(queue) = ns_dev.queue() else {
         return TestResult::Fail("NvmeNamespaceBlock exposes no queue");
     };
@@ -816,7 +816,7 @@ fn smoke_nvme_mq_scatter_gather_round_trip_qemu() -> TestResult {
     }
     let (lba_bytes, nsid) =
         super::with_controller(|c| (c.lba_bytes, c.primary_nsid)).unwrap_or((512, 1));
-    let ns_dev: TcbArc<dyn BlockDeviceSync> = Arc::new(super::NvmeNamespaceBlock::new(0, nsid));
+    let ns_dev: TcbArc<dyn BlockDeviceSync> = TcbArc::new(super::NvmeNamespaceBlock::new(0, nsid));
     let Some(queue) = ns_dev.queue() else {
         return TestResult::Fail("no queue");
     };

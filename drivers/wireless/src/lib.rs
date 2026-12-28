@@ -170,7 +170,7 @@ pub fn register_initcalls() {
         #[cfg(not(feature = "mt76-module-only"))]
         narf_power::system_pm::register_async_system_pm(
             "mt76",
-            alloc::sync::Arc::new(Mt76SystemPm),
+            narf_lib::tcb_arena::TcbArc::new(Mt76SystemPm),
         );
         InitResult::Ok
     });

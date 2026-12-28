@@ -16,7 +16,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use narf_lib::tcb_arena::{TcbArc, TcbBox, TcbString, TcbVec};
+use narf_lib::tcb_arena::{TcbArc, TcbBox, TcbString, TcbVec, TcbWeak};
 
 use narf_io::pool::DmaPool;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -3785,7 +3785,7 @@ impl NetIfaceSnapshot {
         &self,
         frame: crate::Frame,
         info: TxSkbInfo,
-        origin: &Arc<crate::raw_sock::PacketSock>,
+        origin: &TcbArc<crate::raw_sock::PacketSock>,
         bypass: bool,
     ) -> Result<(), ()> {
         self.xmit_owned(
@@ -3965,7 +3965,7 @@ impl NetIfaceSnapshot {
         frame: &[u8],
         protocol: u16,
         info: TxSkbInfo,
-        origin: &Arc<crate::raw_sock::PacketSock>,
+        origin: &TcbArc<crate::raw_sock::PacketSock>,
     ) -> Result<(), ()> {
         self.xmit_lent(
             frame,
@@ -4393,7 +4393,7 @@ impl NetIfaceSnapshot {
             protocol,
             origin,
         } = skb;
-        let sender = origin.as_ref().and_then(alloc::sync::Weak::upgrade);
+        let sender = origin.as_ref().and_then(TcbWeak::upgrade);
         crate::raw_sock::dev_queue_xmit_nit(self, frame.payload(), protocol, sender.as_deref());
         let len = frame.len() as usize;
         let tstamp = frame.tx_tstamp().cloned();
@@ -4552,7 +4552,7 @@ impl TxSkb<'_> {
 enum TxOrigin<'a> {
     None,
     Ref(&'a crate::raw_sock::PacketSock),
-    Sock(&'a Arc<crate::raw_sock::PacketSock>),
+    Sock(&'a TcbArc<crate::raw_sock::PacketSock>),
 }
 
 impl<'a> TxOrigin<'a> {
@@ -4566,9 +4566,9 @@ impl<'a> TxOrigin<'a> {
     /// What a frame waiting in the qdisc keeps of its sender. Only an
     /// owning reference can be kept; a borrowed sender's own tap may then
     /// see its frame when the qdisc sends it.
-    fn weak(self) -> Option<alloc::sync::Weak<crate::raw_sock::PacketSock>> {
+    fn weak(self) -> Option<TcbWeak<crate::raw_sock::PacketSock>> {
         match self {
-            TxOrigin::Sock(sock) => Some(Arc::downgrade(sock)),
+            TxOrigin::Sock(sock) => Some(TcbArc::downgrade(sock)),
             _ => None,
         }
     }

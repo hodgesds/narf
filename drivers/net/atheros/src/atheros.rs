@@ -51,6 +51,7 @@
 #![allow(dead_code)]
 
 use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::sync::Arc;
 use narf_driver_runtime::{
@@ -1262,6 +1263,19 @@ impl AtlNic {
     }
 }
 
+
+/// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
+struct AtlPm(Arc<AtlNic>);
+
+impl narf_power::device_pm::DevicePmOps for AtlPm {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume(self.0.as_ref())
+    }
+}
+
 impl narf_power::device_pm::DevicePmOps for AtlNic {
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
         self.suspend()
@@ -1365,7 +1379,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // interface name. There is no atheros detach path to withdraw
     // the entry from yet — the CONTROLLER slot is never drained
     // either, so the entry lives as long as the device does.
-    narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
+    narf_power::device_pm::register_device_pm_ops(
+        dev.ifname(),
+        TcbArc::new(AtlPm(dev.clone())),
+    );
 
     // Stage-4 registry (cap-gated)
     let auth = match narf_net::trusted_net_authority() {

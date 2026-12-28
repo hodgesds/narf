@@ -15,6 +15,7 @@
 //! one, a mount for example, gets errors and never another server's data.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -66,9 +67,9 @@ impl Disk {
         config: &Arc<Config>,
         bytes: u64,
         block_size: u32,
-    ) -> Arc<Self> {
+    ) -> TcbArc<Self> {
         let (flags, connections) = config.read(|st| (st.flags, st.connections() as u32));
-        Arc::new(Self {
+        TcbArc::new(Self {
             device: Arc::downgrade(device),
             config: config.clone(),
             bytes: Arc::new(AtomicU64::new(bytes)),

@@ -63,6 +63,7 @@
 //! first, then CR (TE|RE), then the rest. RST is self-clearing.
 
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::sync::Arc;
 
@@ -2111,6 +2112,19 @@ fn r8169_link_sample(status: u8) -> crate::publish::LinkSample {
     }
 }
 
+
+/// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
+struct RtlPm(Arc<RtlNic>);
+
+impl narf_power::device_pm::DevicePmOps for RtlPm {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume(self.0.as_ref())
+    }
+}
+
 impl narf_power::device_pm::DevicePmOps for RtlNic {
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
         self.suspend()
@@ -2220,7 +2234,10 @@ fn publish_controller(dev: &Arc<RtlNic>, index: usize, name: &str) {
 
     // Device-PM registration (#793): system suspend fans out through
     // `RtlNic::suspend` / `RtlNic::resume` via the `DevicePmOps` impl.
-    narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
+    narf_power::device_pm::register_device_pm_ops(
+        dev.ifname(),
+        TcbArc::new(RtlPm(dev.clone())),
+    );
 
     // Stage-4 registry (cap-gated)
     let auth = match narf_net::trusted_net_authority() {

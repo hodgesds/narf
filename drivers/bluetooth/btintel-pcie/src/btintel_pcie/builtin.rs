@@ -581,7 +581,7 @@ fn register_transport(controller: &alloc::sync::Arc<BtIntelPcie>) {
     *TRANSPORT.lock() = Some(t.clone());
     narf_power::device_pm::register_device_pm_ops(
         "btintel-pcie",
-        alloc::sync::Arc::new(BtIntelPciePm::new(controller.clone(), t)),
+        narf_lib::tcb_arena::TcbArc::new(BtIntelPciePm::new(controller.clone(), t)),
     );
     spawn_firmware_reload_supervisor();
     let _ = writeln!(

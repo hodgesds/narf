@@ -1391,6 +1391,9 @@ pub struct SocketFile {
     err_rmem: core::sync::atomic::AtomicUsize,
     /// `SO_TIMESTAMPING`: `sk_tsflags`, `sk_tskey`, `SOCK_TSTAMP_NEW`.
     tstamp: Arc<narf_net::sock_tstamp::SockTstamp>,
+    /// Keeps the arena-backed error-queue handle alive for `tstamp`.
+    #[allow(dead_code)]
+    err_sink: narf_lib::tcb_arena::TcbArc<tstamp::SocketErrSink>,
     /// Per-task `SO_TIMESTAMPING` / `SCM_TS_OPT_ID` sendmsg control
     /// messages (`__sock_cmsg_send`).
     send_tscmsg: IrqSafeSpinLock<BTreeMap<u64, SendTsCmsg>>,
@@ -2030,7 +2033,7 @@ enum SocketState {
     },
     /// AF_PACKET socket state, registered with the net-side protocol hooks.
     Packet {
-        sock: Arc<narf_net::raw_sock::PacketSock>,
+        sock: narf_lib::tcb_arena::TcbArc<narf_net::raw_sock::PacketSock>,
     },
     /// `AF_KEY` (PF_KEY v2) socket in its network namespace's table.
     Key { sock: Arc<narf_net::key::PfkeySock> },
@@ -2935,7 +2938,11 @@ impl SocketFile {
         };
         let options = SockOptions::of_new_socket(domain, kind, protocol);
         let sndbuf = options.sndbuf as usize;
-        let socket = Arc::new_cyclic(|self_weak| Self {
+        let socket = Arc::new_cyclic(|self_weak| {
+            let err_sink = narf_lib::tcb_arena::TcbArc::new(tstamp::SocketErrSink::new(
+                self_weak.clone(),
+            ));
+            Self {
             domain,
             kind,
             protocol,
@@ -2966,10 +2973,12 @@ impl SocketFile {
             err_rmem: core::sync::atomic::AtomicUsize::new(0),
             // `sk_is_tcp`; `skb_may_tx_timestamp` asks for the opener's
             // CAP_NET_RAW.
+            err_sink: err_sink.clone(),
             tstamp: Arc::new(narf_net::sock_tstamp::SockTstamp::new(
                 matches!(domain, AF_INET | AF_INET6) && kind == SOCK_STREAM,
                 crate::handlers::capable(crate::handlers::CAP_NET_RAW),
-                self_weak.clone() as Weak<dyn narf_net::sock_tstamp::ErrQueue>,
+                narf_lib::tcb_arena::TcbArc::downgrade(&err_sink)
+                    as narf_lib::tcb_arena::TcbWeak<dyn narf_net::sock_tstamp::ErrQueue>,
             )),
             send_tscmsg: IrqSafeSpinLock::new(BTreeMap::new()),
             loopback_tx_seq: AtomicU32::new(0),
@@ -3050,6 +3059,7 @@ impl SocketFile {
             uevent_readiness: Arc::new(narf_lib::readiness::Readiness::new(0)),
             ktls: ktls::KtlsSlot::new(),
             psock: sockmap::PsockSlot::new(),
+            }
         });
         if let Some(id) = socket.alt_id() {
             // An accepted endpoint has the sizes of its listener.
@@ -5928,7 +5938,7 @@ impl FileOps for SocketFile {
             Listener,
             Uevent,
             Netlink,
-            Packet(Arc<narf_net::raw_sock::PacketSock>),
+            Packet(narf_lib::tcb_arena::TcbArc<narf_net::raw_sock::PacketSock>),
             Key(Arc<narf_net::key::PfkeySock>),
             Can(Arc<narf_net::can::CanSock>),
             Legacy,
@@ -6101,7 +6111,7 @@ impl SocketFile {
             // durable cell reconciled to whether the socket is readable (a kernel
             // reply queued OR a userspace unicast/broadcast in the inbox).
             Netlink(bool),
-            Packet(Arc<narf_net::raw_sock::PacketSock>),
+            Packet(narf_lib::tcb_arena::TcbArc<narf_net::raw_sock::PacketSock>),
             Key(Arc<narf_net::key::PfkeySock>),
             Can(Arc<narf_net::can::CanSock>),
             // AF_ALG: the datagram cell, reconciled to what a parked send or

@@ -23,6 +23,7 @@
 //! full GT reset otherwise.
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
@@ -1430,7 +1431,7 @@ pub(crate) fn start_pending() {
         // System sleep (`narf.intel.execlists_suspend=1`, default off).
         if sleep_hooks {
             let name = alloc::format!("intel-execlists-card{}", owner.index);
-            let pm = Arc::new(SleepPm(owner.clone()));
+            let pm = TcbArc::new(SleepPm(owner.clone()));
             narf_power::system_pm::register_async_system_pm(&name, pm.clone());
             narf_power::device_pm::register_device_pm_ops(&name, pm);
         }

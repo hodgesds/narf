@@ -17,6 +17,7 @@ use core::sync::atomic::{
 };
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 
 use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
@@ -4082,6 +4083,19 @@ impl narf_power::device_pm::DevicePmOps for Ixgbe {
     }
 }
 
+
+/// Arena-backed `DevicePmOps` handle; the device stays driver-private.
+struct IxgbePm(Arc<Ixgbe>);
+
+impl narf_power::device_pm::DevicePmOps for IxgbePm {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume(self.0.as_ref())
+    }
+}
+
 // ── MTU control hook ────────────────────────────────────────────────
 
 /// The live device behind its `xfrmdev_ops`. Weak: the ops stay in the
@@ -4725,7 +4739,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // `DevicePmOps` impl above. The registry is idempotent on the
     // interface name; detach withdraws the entry. The suspend/resume
     // register plans are fixture-pinned in `ixgbe::pm` (`tests.rs`).
-    narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
+    narf_power::device_pm::register_device_pm_ops(
+        dev.ifname(),
+        TcbArc::new(IxgbePm(dev.clone())),
+    );
 
     // Stage-4 registry (cap-gated)
     let auth = match narf_net::trusted_net_authority() {

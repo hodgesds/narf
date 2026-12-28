@@ -929,11 +929,11 @@ impl PacketSock {
     /// `packet_sendmsg` / `packet_sendmsg_spkt`. `name` is the raw sockaddr
     /// the caller passed (family included) — `None` for `send(2)`/`write(2)`.
     /// Returns the byte count Linux reports (`len`).
-    pub fn sendmsg(self: &Arc<Self>, data: &[u8], name: Option<&[u8]>) -> Result<usize, i32> {
+    pub fn sendmsg(self: &TcbArc<Self>, data: &[u8], name: Option<&[u8]>) -> Result<usize, i32> {
         self.sendmsg_timestamped(data, name, false)
     }
     pub fn sendmsg_timestamped(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         data: &[u8],
         name: Option<&[u8]>,
         timestamp: bool,
@@ -944,7 +944,7 @@ impl PacketSock {
     /// `packet_sendmsg` with the hardware timestamp request
     /// (`SOF_TIMESTAMPING_TX_HARDWARE`), launch time and `skb->priority`.
     pub fn sendmsg_timed(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         data: &[u8],
         name: Option<&[u8]>,
         timestamp: bool,
@@ -964,7 +964,7 @@ impl PacketSock {
     /// `sock_set_timestamping`'s checks) and sends with `sockcm_init`'s
     /// cookie.
     pub fn sendmsg_tsflags(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         data: &[u8],
         name: Option<&[u8]>,
         tsflags: u32,
@@ -1067,7 +1067,7 @@ impl PacketSock {
     /// launch time (`SCM_TXTIME`) and `skb->priority` (`sockc.priority`,
     /// the socket's `SO_PRIORITY`: `packet_snd` sets it on every frame).
     pub fn sendmsg_sockc(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         data: &[u8],
         name: Option<&[u8]>,
         sockc: crate::sock_tstamp::Sockcm,
@@ -1219,7 +1219,7 @@ impl PacketSock {
     }
 
     /// `packet_sendmsg_spkt`.
-    fn sendmsg_spkt(self: &Arc<Self>, data: &[u8], name: Option<&[u8]>) -> Result<usize, i32> {
+    fn sendmsg_spkt(self: &TcbArc<Self>, data: &[u8], name: Option<&[u8]>) -> Result<usize, i32> {
         let len = data.len();
         let (dev, proto) = self.spkt_target(len, name)?;
         if len < ETH_HDR_LEN {

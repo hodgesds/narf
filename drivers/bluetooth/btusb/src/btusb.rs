@@ -70,6 +70,7 @@
 extern crate alloc;
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -1864,7 +1865,7 @@ pub async fn try_bind_btusb_already_addressed(
     // second dongle must not replace the first's entry.
     narf_power::device_pm::register_device_pm_ops(
         &alloc::format!("btusb-hci{}", hci_index),
-        Arc::new(BtUsbPm { hci_index }),
+        TcbArc::new(BtUsbPm { hci_index }),
     );
 
     {

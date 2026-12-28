@@ -12,7 +12,6 @@
 use crate::abi_test_support::*;
 use crate::abi_time_tests::let_timers_run;
 use crate::handlers::{sig_bit, sigwait_take, CAP_WAKE_ALARM};
-use alloc::sync::Arc;
 use narf_filesystem::rtc_class::{self, RtcHardware};
 use narf_scheduler::narf_time::alarmtimer::take_soonest;
 
@@ -69,7 +68,9 @@ impl RtcHardware for FakeRtc {
 
 /// Run `body` on a machine whose RTC can wake it, or cannot.
 pub(crate) fn with_rtc<R>(can_wake: bool, body: impl FnOnce() -> R) -> R {
-    let old = rtc_class::__swap_hardware_for_test(Some(Arc::new(FakeRtc { can_wake })));
+    let old = rtc_class::__swap_hardware_for_test(Some(narf_lib::tcb_arena::TcbArc::new(FakeRtc {
+        can_wake,
+    })));
     let result = body();
     rtc_class::__swap_hardware_for_test(old);
     result

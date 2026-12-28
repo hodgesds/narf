@@ -108,6 +108,7 @@
 #![allow(dead_code)]
 
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::sync::Arc;
 use narf_driver_runtime::{
@@ -1896,6 +1897,19 @@ impl ForcedethNic {
     }
 }
 
+
+/// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
+struct ForcedethPm(Arc<ForcedethNic>);
+
+impl narf_power::device_pm::DevicePmOps for ForcedethPm {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume(self.0.as_ref())
+    }
+}
+
 impl narf_power::device_pm::DevicePmOps for ForcedethNic {
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
         self.suspend()
@@ -2008,7 +2022,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // the interface name. There is no forcedeth detach path to
     // withdraw the entry from yet — the CONTROLLER slot is never
     // drained either, so the entry lives as long as the device does.
-    narf_power::device_pm::register_device_pm_ops(nic.ifname(), nic.clone());
+    narf_power::device_pm::register_device_pm_ops(
+        nic.ifname(),
+        TcbArc::new(ForcedethPm(nic.clone())),
+    );
 
     // Stage-4 registry (cap-gated)
     let auth = match narf_net::trusted_net_authority() {

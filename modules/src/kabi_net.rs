@@ -17,6 +17,7 @@
 //! values cross as flat integers (layouts in `MODULE_AUTHORING.md`).
 
 use alloc::string::String;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -415,7 +416,7 @@ pub(crate) fn pm_register(
     let _ = narf_power::pci_pm::register_pci_driver_pm(
         &name,
         pci,
-        Arc::new(ModulePmOps {
+        TcbArc::new(ModulePmOps {
             owner,
             callback,
             cookie,
