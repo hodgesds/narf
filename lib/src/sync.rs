@@ -1085,6 +1085,11 @@ pub fn tcb_vec_reserve_outside_lock<T>(
             if guard.capacity() >= guard.len().saturating_add(additional) {
                 return;
             }
+            if spare.capacity() < guard.len().saturating_add(additional) {
+                // A peer grew the Vec past the spare while it was
+                // reserved; retry with the new length.
+                continue;
+            }
             core::mem::replace(&mut *guard, spare)
         };
         let mut guard = lock.lock();
