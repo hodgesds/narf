@@ -14624,7 +14624,10 @@ impl SocketFile {
         if self.domain == AF_UNIX && flags & MSG_OOB != 0 {
             return Err(SockError::NotSupported);
         }
-        let sndbuf = self.options.lock().sndbuf as usize;
+        let (sndbuf, tclass) = {
+            let options = self.options.lock();
+            (options.sndbuf as usize, options.ext.ipv6_tclass as u8)
+        };
         let state = self.state.lock();
         // InetWired sockets route through the kernel TCP-over-NIC stack.
         if let SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } =
@@ -14734,6 +14737,12 @@ impl SocketFile {
         if let Some(flow) = loopback {
             if n > 0 {
                 self.loopback_stream_tstamps(flow, &buf[..n]);
+                if let tstamp::LoopbackFlow::V6 { dst, .. } = flow {
+                    if inet6_dgram::mapped_v4(&dst).is_none() {
+                        let ns = self.net_ns_id();
+                        narf_net::ipv6::mib::stream_within_host(ns, &dst, tclass, n);
+                    }
+                }
             }
         }
         // Wake any peer parked in poll/epoll/recv on the other end of this

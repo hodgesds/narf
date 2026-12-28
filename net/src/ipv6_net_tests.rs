@@ -7,6 +7,7 @@
 //! both away at the end.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -15,7 +16,7 @@ use narf_scheduler::narf_time::monotonic_ns;
 
 use crate::iface;
 use crate::ipv6::addrs::{self, Ifa6Config};
-use crate::ipv6::{dst_gc, ndp, route};
+use crate::ipv6::{dst_gc, mib, ndp, route};
 use crate::ipv6_conf_tests::told;
 use crate::ipv6_stack::{self, Icmp6ErrorKind};
 use crate::pkt::ETH_HDR_LEN;
@@ -29,7 +30,13 @@ pub(crate) const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x6e, 0x02];
 /// The frames that the devices here sent.
 static SENT: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
 
+/// Whether the devices here have no room for a frame.
+static FULL: AtomicBool = AtomicBool::new(false);
+
 fn keep(frame: &[u8], _: crate::TxMeta) -> Result<(), ()> {
+    if FULL.load(Ordering::Relaxed) {
+        return Err(());
+    }
     SENT.lock().push(frame.to_vec());
     Ok(())
 }
@@ -254,6 +261,101 @@ fn errors_are_limited_for_each_destination() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_net", errors_are_limited_for_each_destination);
+
+/// The counter `name` of the namespace, or of its device `dev`.
+fn counter(net: u64, dev: Option<&str>, name: &str) -> u64 {
+    let text = mib::render(net, dev);
+    let mut lines = text.lines().map(str::split_whitespace);
+    let found = lines.find_map(|mut words| (words.next()? == name).then(|| words.next())?);
+    found.and_then(|n| n.parse().ok()).unwrap_or(u64::MAX)
+}
+
+/// `ip6_xmit`, `ip6_rcv_core`: packets from this host to itself are counted as others are,
+/// though the socket layer hands them over without sending them on `lo`.
+fn packets_within_the_host_are_counted() -> TestResult {
+    use core::net::{IpAddr, Ipv6Addr, SocketAddr};
+    const NAME: &str = "v6net-own";
+    const ECT0: u8 = 2;
+    with_net(0x7636_0091, &[NAME], |net| {
+        let names = [
+            "Ip6OutRequests",
+            "Ip6OutTransmits",
+            "Ip6OutOctets",
+            "Ip6InReceives",
+            "Ip6InOctets",
+            "Ip6InDelivers",
+            "Ip6InNoECTPkts",
+            "Ip6InECT0Pkts",
+        ];
+        let counters = |dev| names.map(|name| counter(net, dev, name));
+        let lo = || counters(Some("lo"));
+        let own = addrs::LOOPBACK;
+        let datagram =
+            |to, class| ipv6_stack::udp_passes_loopback(net, own, to, 1, 2, 64, class, &[0; 100]);
+        if datagram(own, ECT0).is_err() || lo() != [1, 1, 148, 1, 148, 1, 0, 1] {
+            return Err("a datagram to ::1 is not counted for lo");
+        }
+        if ipv6_stack::raw_passes_loopback(net, own, 58, 64, &[0; 8]).is_err()
+            || lo() != [2, 2, 196, 2, 196, 2, 1, 1]
+        {
+            return Err("a packet of a raw socket is not counted");
+        }
+        // SYN, SYN-ACK and ACK.
+        let end = |port| SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
+        if !crate::tcp_stack::loopback_handshake_passes(net, end(1), end(2), true)
+            || lo() != [5, 5, 428, 5, 428, 5, 4, 1]
+        {
+            return Err("the handshake of a connection is not counted");
+        }
+        mib::stream_within_host(net, &own, 0, 1000);
+        if lo() != [6, 6, 1500, 6, 1500, 6, 5, 1] {
+            return Err("the data of a connection is not counted");
+        }
+        // To the address of a device: it leaves and is delivered there, but arrives on lo.
+        let (now, device) = (lo(), counters(Some(NAME)));
+        if datagram(global(0, 1), 0).is_err() {
+            return Err("a datagram to an address of this host does not pass");
+        }
+        let [sent, left, out, came, octets, delivered, ..] = device;
+        let expected = [sent + 1, left + 1, out + 148, came, octets, delivered + 1];
+        if counters(Some(NAME))[..6] != expected {
+            return Err("a datagram is not counted for the device of the address");
+        }
+        if lo()[..6] != [now[0], now[1], now[2], 7, 1648, now[5]] {
+            return Err("a datagram to a device's address does not arrive on lo");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_net", packets_within_the_host_are_counted);
+
+/// `ip6_dst_lookup_tail`, `udp_v6_send_skb`: what has no route, and what the device has no
+/// room for, is counted, and is no datagram that was sent.
+fn datagrams_that_do_not_leave_are_counted() -> TestResult {
+    const NAME: &str = "v6net-lost";
+    with_net(0x7636_0092, &[NAME], |net| {
+        let names = ["Ip6OutNoRoutes", "Udp6SndbufErrors", "Udp6OutDatagrams"];
+        let counters = || names.map(|name| counter(net, None, name));
+        let send = |to| {
+            let tx = ipv6_stack::Udp6TxOpts::default();
+            ipv6_stack::send_udp(net, None, 1, to, 2, b"x", 0, 64, 0, None, 0, false, tx)
+        };
+        if send(global(0, 2)).is_err() || counters() != [0, 0, 1] {
+            return Err("a datagram to a neighbour is not counted");
+        }
+        if send(global(9, 9)).is_ok() || counters() != [1, 0, 1] {
+            return Err("a datagram without a route is not counted as one");
+        }
+        FULL.store(true, Ordering::Relaxed);
+        let sent = send(global(0, 2));
+        FULL.store(false, Ordering::Relaxed);
+        if sent != Err(ipv6_stack::Udp6SendError::DeviceFailure) || counters() != [1, 1, 1] {
+            return Err("a datagram that the device refuses is not counted as one");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_net", datagrams_that_do_not_leave_are_counted);
 
 /// `ip6_rt_gc_interval`, `ip6_dst_gc`: a redirect that nobody uses is forgotten, and
 /// `skip_notify_on_dev_down` keeps the routes of a device that goes down to itself.

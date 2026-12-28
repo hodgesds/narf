@@ -1039,6 +1039,7 @@ fn route6(
 ) -> Result<(iface::NetIfaceSnapshot, [u8; 16]), i32> {
     use crate::ipv6::route::{find_in, find_on_in, NextHop};
     let unreachable = errno::ENETUNREACH as i32;
+    let lost = || crate::ipv6::mib::no_route(net_ns_id);
     let found = match oif {
         0 => find_in(net_ns_id, remote, None, flow),
         oif => {
@@ -1046,10 +1047,19 @@ fn route6(
             find_on_in(net_ns_id, remote, &bound.name, flow)
         }
     };
-    let (device, nexthop) = match found.map_err(crate::route::no_route_errno)? {
+    let found = found.map_err(|why| {
+        if why.is_none() {
+            lost();
+        }
+        crate::route::no_route_errno(why)
+    });
+    let (device, nexthop) = match found? {
         NextHop::Direct(device) => (device, *remote),
         NextHop::Gateway { iface, gateway } => (iface, gateway),
-        NextHop::Unreachable => return Err(unreachable),
+        NextHop::Unreachable => {
+            lost();
+            return Err(unreachable);
+        }
     };
     let mut device = iface::lookup_in(net_ns_id, &device).ok_or(unreachable)?;
     // `dst_mtu`: that of IPv6 on the device may be smaller.
@@ -4045,10 +4055,11 @@ pub fn loopback_handshake_passes(
     to: SocketAddr,
     listening: bool,
 ) -> bool {
+    let (from, to) = loopback_ends(from, to);
     if !loopback_is_hooked(net_ns_id, to.ip()) {
+        count_loopback_handshake(net_ns_id, from, to, listening);
         return true;
     }
-    let (from, to) = loopback_ends(from, to);
     let iss = tsval_now();
     let (answer, seq) = if listening {
         (FLAG_SYN | FLAG_ACK, iss)
@@ -4056,8 +4067,35 @@ pub fn loopback_handshake_passes(
         (FLAG_RST | FLAG_ACK, 0)
     };
     let ack = iss.wrapping_add(1);
-    loopback_segment_passes(net_ns_id, from, to, iss, 0, FLAG_SYN)
-        && loopback_segment_passes(net_ns_id, to, from, seq, ack, answer)
+    let passes = loopback_segment_passes(net_ns_id, from, to, iss, 0, FLAG_SYN)
+        && loopback_segment_passes(net_ns_id, to, from, seq, ack, answer);
+    if passes {
+        count_loopback_handshake(net_ns_id, from, to, listening);
+    }
+    passes
+}
+
+/// Count the packets of a handshake over IPv6 that the socket layer makes without
+/// segments: the SYN, its answer, and the last ACK if there was a listener.
+fn count_loopback_handshake(net_ns_id: u64, from: SocketAddr, to: SocketAddr, listening: bool) {
+    /// The headers of IPv6 and TCP, with the options of a SYN and of any other segment.
+    const SYN: usize = 40 + 40;
+    const RST: usize = 40 + 20;
+    const ACK: usize = 40 + 32;
+    let (IpAddr::V6(from), IpAddr::V6(to)) = (from.ip(), to.ip()) else {
+        return;
+    };
+    let (from, to) = (from.octets(), to.octets());
+    let count = |to: &[u8; 16], len| {
+        crate::ipv6::mib::within_host(net_ns_id, to, (1, len), 0, Some(true));
+    };
+    count(&to, SYN);
+    if listening {
+        count(&from, SYN);
+        count(&to, ACK);
+    } else {
+        count(&from, RST);
+    }
 }
 
 /// Whether the netfilter hooks let a segment without data out of `lo` and back

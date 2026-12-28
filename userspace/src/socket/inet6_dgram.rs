@@ -267,8 +267,24 @@ fn egress_of(
 ) -> Result<alloc::string::String, SockError> {
     match narf_net::ipv6::route::find_in(ns, dst, scope_iface, sent) {
         Ok(NextHop::Direct(iface) | NextHop::Gateway { iface, .. }) => Ok(iface),
-        Ok(NextHop::Unreachable) | Err(None) => Err(SockError::NetUnreach),
+        Ok(NextHop::Unreachable) | Err(None) => Err(no_route(ns)),
         Err(Some(errno)) => Err(SockError::from_stack(errno)),
+    }
+}
+
+/// `ip6_dst_lookup_tail`: nothing leads to where a datagram should go.
+fn no_route(ns: u64) -> SockError {
+    narf_net::ipv6::mib::no_route(ns);
+    SockError::NetUnreach
+}
+
+/// `udp_v6_send_skb`: the device has no room for the datagram of `len` bytes, which only
+/// a socket with IPV6_RECVERR hears of.
+fn refused_by_device(options: &SockOptions, len: usize) -> SocketOpResult {
+    if options.ipv6_recverr {
+        SocketOpResult::Err(SockError::NoBufs)
+    } else {
+        SocketOpResult::Ok(len as u64)
     }
 }
 
@@ -304,7 +320,7 @@ fn select_source_v6(
     } else {
         let iface = egress_of(ns, &dst, scope_iface.as_deref(), sent)?;
         if scope_iface.is_some_and(|pinned| pinned != iface) {
-            return Err(SockError::NetUnreach);
+            return Err(no_route(ns));
         }
         iface
     };
@@ -1070,6 +1086,9 @@ impl SocketFile {
                 Err(narf_net::ipv6_stack::Udp6SendError::NotPermitted) => {
                     SocketOpResult::Err(SockError::PermDenied)
                 }
+                Err(narf_net::ipv6_stack::Udp6SendError::DeviceFailure) => {
+                    refused_by_device(&options, buf.len())
+                }
                 Err(_) => SocketOpResult::Err(SockError::NetUnreach),
             };
         }
@@ -1196,7 +1215,7 @@ impl SocketFile {
             super::sockopt::mc_egress_v6(ns, &options, dest.2)
         };
         let Some(egress) = egress else {
-            return SocketOpResult::Err(SockError::NetUnreach);
+            return SocketOpResult::Err(no_route(ns));
         };
         // lo carries no multicast route: `addrconf_add_mroute` installs
         // ff00::/8 only on a device `addrconf_dev_config` configures, which
@@ -1204,7 +1223,7 @@ impl SocketFile {
         // `ip6_dst_lookup_flow` finds no route, so the send is -ENETUNREACH,
         // though joining a group on lo succeeds.
         if egress == super::sockopt::LOOPBACK_IFINDEX {
-            return SocketOpResult::Err(SockError::NetUnreach);
+            return SocketOpResult::Err(no_route(ns));
         }
         // `udp_v6_send_skb`'s GSO checks precede `ip6_finish_output2`'s
         // loopback of the group copy.
@@ -1324,6 +1343,9 @@ impl SocketFile {
             }
             Err(narf_net::ipv6_stack::Udp6SendError::NotPermitted) => {
                 SocketOpResult::Err(SockError::PermDenied)
+            }
+            Err(narf_net::ipv6_stack::Udp6SendError::DeviceFailure) => {
+                refused_by_device(&options, buf.len())
             }
             Err(_) => SocketOpResult::Err(SockError::NetUnreach),
         }

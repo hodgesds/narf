@@ -5526,7 +5526,11 @@ References (public-only, all IETF documents):
 - `ipv6::mib` counts the packets and messages of each device and namespace
   (`IPSTATS_MIB_*`, `ICMP6_MIB_*`, `UDP_MIB_*`) while it is registered, a datagram as
   received when a program has read it, and `mib::render` is `/proc/net/snmp6` and
-  `/proc/net/dev_snmp6/<dev>`. The messages that a destination has had enough of count
+  `/proc/net/dev_snmp6/<dev>`. Packets from this host to itself, which the socket layer
+  hands over without frames on `lo`, count as if they had been sent (`mib::within_host`):
+  they arrive on `lo`, and leave and are delivered at the device of the address. Of a
+  TCP connection these are its handshake and its data. A datagram without a route, or
+  that a device has no room for, is counted as that and not as sent. The messages that a destination has had enough of count
   for the namespace alone. Link messages have the counters of the device in the order of
   `IPSTATS_MIB_*` and `ICMP6_MIB_*`, and no statistics at all if IFLA_EXT_MASK has
   `RTEXT_FILTER_SKIP_STATS`.

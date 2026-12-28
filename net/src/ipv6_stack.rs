@@ -1155,11 +1155,19 @@ pub fn send_udp_tstamped(
     };
     let next_hop =
         crate::ipv6::route::find_in(net_ns_id, &destination, scoped_iface.as_deref(), &flow)
-            .map_err(|why| why.map_or(Udp6SendError::NetworkUnreachable, Udp6SendError::Refused))?;
+            .map_err(|why| {
+                if why.is_none() {
+                    mib::no_route(net_ns_id);
+                }
+                why.map_or(Udp6SendError::NetworkUnreachable, Udp6SendError::Refused)
+            })?;
     let (iface_name, neighbor_ip) = match next_hop {
         crate::ipv6::route::NextHop::Direct(iface) => (iface, destination),
         crate::ipv6::route::NextHop::Gateway { iface, gateway } => (iface, gateway),
-        crate::ipv6::route::NextHop::Unreachable => return Err(Udp6SendError::NetworkUnreachable),
+        crate::ipv6::route::NextHop::Unreachable => {
+            mib::no_route(net_ns_id);
+            return Err(Udp6SendError::NetworkUnreachable);
+        }
     };
     let iface =
         crate::iface::lookup_in(net_ns_id, &iface_name).ok_or(Udp6SendError::NetworkUnreachable)?;
@@ -1394,7 +1402,18 @@ pub fn udp_copy_passes(
     traffic_class: u8,
     payload: &[u8],
 ) -> Result<bool, Udp6SendError> {
+    let to_group = destination[0] == 0xff;
+    let len = IPV6_HDR_LEN + 8 + payload.len();
+    let count = |passed: Option<bool>| match passed {
+        Some(received) if to_group => {
+            let device = crate::iface::name_of_in(net_ns_id, ifindex);
+            mib::group_copy(net_ns_id, &device, len, traffic_class, received);
+        }
+        None if to_group => {}
+        _ => mib::within_host(net_ns_id, &destination, (1, len), traffic_class, passed),
+    };
     if !crate::netfilter::filter::meets_ipv6(net_ns_id) {
+        count(Some(true));
         return Ok(true);
     }
     let udp = build_udp_segment(source, destination, source_port, destination_port, payload)?;
@@ -1409,7 +1428,9 @@ pub fn udp_copy_passes(
         dst_ip: destination,
     };
     let device = crate::iface::name_of_in(net_ns_id, ifindex);
-    passes_loopback(net_ns_id, &device, header, &udp).ok_or(Udp6SendError::NotPermitted)
+    let passed = passes_loopback(net_ns_id, &device, header, &udp);
+    count(passed);
+    passed.ok_or(Udp6SendError::NotPermitted)
 }
 
 /// [`udp_passes_loopback`] for what a raw socket sends from `address` to
@@ -1421,7 +1442,12 @@ pub fn raw_passes_loopback(
     hop_limit: u8,
     body: &[u8],
 ) -> Result<bool, Icmp6SendError> {
+    let count = |passed| {
+        let whole = (1, IPV6_HDR_LEN + body.len());
+        mib::within_host(net_ns_id, &address, whole, 0, passed);
+    };
     if !crate::netfilter::filter::meets_ipv6(net_ns_id) {
+        count(Some(true));
         return Ok(true);
     }
     let header = Ipv6Header {
@@ -1434,7 +1460,9 @@ pub fn raw_passes_loopback(
         src_ip: address,
         dst_ip: address,
     };
-    passes_loopback(net_ns_id, "lo", header, body).ok_or(Icmp6SendError::NotPermitted)
+    let passed = passes_loopback(net_ns_id, "lo", header, body);
+    count(passed);
+    passed.ok_or(Icmp6SendError::NotPermitted)
 }
 
 /// Whether the netfilter hooks let a packet out of `device`, `None` when not,
@@ -1483,62 +1511,71 @@ fn emit_udp6(
     {
         return Ok(());
     }
-    mib::of(iface.net_ns_id, &iface.name).udp(Udp6::OutDatagrams);
-    if IPV6_HDR_LEN + udp.len() <= mtu as usize {
-        return xmit_ipv6_tstamped(
-            iface,
-            Ipv6FrameSpec {
-                src_mac: iface.mac,
-                dst_mac: destination_mac,
-                src_ip: source,
-                dst_ip: destination,
-                next_header: NEXT_HEADER_UDP,
-                hop_limit,
-                body: udp,
-            },
-            flowinfo,
-            info,
-            tstamp,
-        )
-        .map_err(|_| Udp6SendError::DeviceFailure);
-    }
-    if !may_fragment || mtu as usize <= IPV6_HDR_LEN + 8 {
-        return Err(Udp6SendError::MessageTooLong);
-    }
-    if is_discarded(iface) {
-        return Ok(());
-    }
-    let id = NEXT_FRAGMENT_ID.fetch_add(1, Ordering::Relaxed);
-    let fragments =
-        fragment6(NEXT_HEADER_UDP, udp, mtu, id).ok_or(Udp6SendError::MessageTooLong)?;
     let counters = mib::of(iface.net_ns_id, &iface.name);
-    counters.fragmented(fragments.len());
-    for fragment in fragments {
-        counters.sent(IPV6_HDR_LEN + fragment.len(), destination[0] == 0xff, false);
-        let mut frame = Vec::new();
-        build_frame(
-            &mut frame,
-            Ipv6FrameSpec {
-                src_mac: iface.mac,
-                dst_mac: destination_mac,
-                src_ip: source,
-                dst_ip: destination,
-                next_header: NEXT_HEADER_FRAGMENT,
-                hop_limit,
-                body: &fragment,
-            },
-        );
-        apply_flowinfo(&mut frame, flowinfo);
-        crate::sock_tstamp::xmit_tstamped(
-            iface,
-            &frame,
-            crate::TxMeta::plain(),
-            info,
-            tstamp.take(),
-        )
-        .map_err(|_| Udp6SendError::DeviceFailure)?;
+    let mut send = || {
+        if IPV6_HDR_LEN + udp.len() <= mtu as usize {
+            return xmit_ipv6_tstamped(
+                iface,
+                Ipv6FrameSpec {
+                    src_mac: iface.mac,
+                    dst_mac: destination_mac,
+                    src_ip: source,
+                    dst_ip: destination,
+                    next_header: NEXT_HEADER_UDP,
+                    hop_limit,
+                    body: udp,
+                },
+                flowinfo,
+                info,
+                tstamp,
+            )
+            .map_err(|_| Udp6SendError::DeviceFailure);
+        }
+        if !may_fragment || mtu as usize <= IPV6_HDR_LEN + 8 {
+            return Err(Udp6SendError::MessageTooLong);
+        }
+        if is_discarded(iface) {
+            return Ok(());
+        }
+        let id = NEXT_FRAGMENT_ID.fetch_add(1, Ordering::Relaxed);
+        let fragments =
+            fragment6(NEXT_HEADER_UDP, udp, mtu, id).ok_or(Udp6SendError::MessageTooLong)?;
+        counters.fragmented(fragments.len());
+        for fragment in fragments {
+            counters.sent(IPV6_HDR_LEN + fragment.len(), destination[0] == 0xff, false);
+            let mut frame = Vec::new();
+            build_frame(
+                &mut frame,
+                Ipv6FrameSpec {
+                    src_mac: iface.mac,
+                    dst_mac: destination_mac,
+                    src_ip: source,
+                    dst_ip: destination,
+                    next_header: NEXT_HEADER_FRAGMENT,
+                    hop_limit,
+                    body: &fragment,
+                },
+            );
+            apply_flowinfo(&mut frame, flowinfo);
+            crate::sock_tstamp::xmit_tstamped(
+                iface,
+                &frame,
+                crate::TxMeta::plain(),
+                info,
+                tstamp.take(),
+            )
+            .map_err(|_| Udp6SendError::DeviceFailure)?;
+        }
+        Ok(())
+    };
+    // `udp_v6_send_skb`.
+    let sent = send();
+    match sent {
+        Ok(()) => counters.udp(Udp6::OutDatagrams),
+        Err(Udp6SendError::DeviceFailure) => counters.udp(Udp6::SndbufErrors),
+        Err(_) => {}
     }
-    Ok(())
+    sent
 }
 
 /// `ip6_fragment`: `payload`, of protocol `next_header`, in pieces that fit
@@ -2697,14 +2734,18 @@ pub fn send_icmp6_error_in(
         return Err(Icmp6SendError::RateLimited);
     }
     let body = kind.body(invoking);
-    send_icmp6_in(
+    let sent = send_icmp6_in(
         net_ns_id,
         iface_name,
         src_ip,
         dst_ip,
         &body,
         crate::ipv6::conf::hop_limit(net_ns_id, iface_name),
-    )
+    );
+    if sent == Err(Icmp6SendError::MessageTooLong) {
+        mib::of(net_ns_id, iface_name).icmp(Icmp6::OutErrors);
+    }
+    sent
 }
 
 /// `icmpv6_send` about `packet`, whole as it came in on `iface` in a frame to `l2_dst`: from
@@ -3470,7 +3511,10 @@ fn handle_icmp6(
             // A cold neighbor cache queues the reply (NeighborPending)
             // and solicits; any other send failure drops it silently
             // — the request itself was already consumed.
-            let _ = send_icmp6_prio_in(net_ns_id, iface, src, src_ip, &reply, hop_limit, 0, tx);
+            let sent = send_icmp6_prio_in(net_ns_id, iface, src, src_ip, &reply, hop_limit, 0, tx);
+            if sent == Err(Icmp6SendError::MessageTooLong) {
+                counters.icmp(Icmp6::OutErrors);
+            }
             true
         }
         ICMPV6_ECHO_REPLY => {

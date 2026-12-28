@@ -141,19 +141,26 @@ impl Counters {
 
     /// `ip6_rcv_core`: `packet` came in.
     pub(crate) fn received(&self, packet: &[u8]) {
-        self.ip(Ip6::InReceives, 1);
-        self.ip(Ip6::InOctets, packet.len());
         // The lower half of the traffic class begins in the second byte.
-        let ecn = match packet.get(1).map(|b| (b >> 4) & 3) {
-            Some(1) => Ip6::InECT1Pkts,
-            Some(2) => Ip6::InECT0Pkts,
-            Some(3) => Ip6::InCEPkts,
+        let class = packet.get(1).map_or(0, |b| b >> 4);
+        self.arrived((1, packet.len()), class, packet.get(24) == Some(&0xff));
+    }
+
+    /// `ip6_rcv_core`: `packets` of `len` bytes together came in with the traffic class
+    /// `class`, to a group with `mcast`.
+    fn arrived(&self, (packets, len): (usize, usize), class: u8, mcast: bool) {
+        self.ip(Ip6::InReceives, packets);
+        self.ip(Ip6::InOctets, len);
+        let ecn = match class & 3 {
+            1 => Ip6::InECT1Pkts,
+            2 => Ip6::InECT0Pkts,
+            3 => Ip6::InCEPkts,
             _ => Ip6::InNoECTPkts,
         };
-        self.ip(ecn, 1);
-        if packet.get(24) == Some(&0xff) {
-            self.ip(Ip6::InMcastPkts, 1);
-            self.ip(Ip6::InMcastOctets, packet.len());
+        self.ip(ecn, packets);
+        if mcast {
+            self.ip(Ip6::InMcastPkts, packets);
+            self.ip(Ip6::InMcastOctets, len);
         }
     }
 
@@ -263,6 +270,66 @@ pub fn datagram_looped(net_ns_id: u64) {
 /// `__udp6_lib_rcv`: nobody here has the port of a datagram of this host.
 pub fn datagram_unclaimed(net_ns_id: u64) {
     count_udp(net_ns_id, Udp6::NoPorts);
+}
+
+/// `ip6_dst_lookup_tail`: there is no route for what a socket would send.
+pub fn no_route(net_ns_id: u64) {
+    let mibs = MIBS.of_mut(net_ns_id);
+    let mut mibs = mibs.lock();
+    let all = mibs.all.get_or_insert_with(Mib::new);
+    add(&all.ip[Ip6::OutNoRoutes as usize], 1);
+}
+
+/// `ip6_xmit`, `ip6_finish_output2`, `ip6_rcv_core`, `ip6_protocol_deliver_rcu`: this host
+/// sends `packets` of `len` bytes together to its own address `to`, which the socket layer
+/// hands over without a frame on `lo`. `passed` is `None` if they did not get out, else
+/// whether they got in. They arrive on `lo`; the rest counts for the device that has the
+/// address (`rt6i_idev`).
+pub(crate) fn within_host(
+    net_ns_id: u64,
+    to: &[u8; 16],
+    (packets, len): (usize, usize),
+    class: u8,
+    passed: Option<bool>,
+) {
+    let own = (*to != super::addrs::LOOPBACK)
+        .then(|| super::addrs::find_in(net_ns_id, to, None))
+        .flatten();
+    let device = of(
+        net_ns_id,
+        own.as_ref().map_or("lo", |ifa| ifa.addr.iface.as_str()),
+    );
+    device.ip(Ip6::OutRequests, packets);
+    let Some(received) = passed else {
+        return;
+    };
+    device.ip(Ip6::OutTransmits, packets);
+    device.ip(Ip6::OutOctets, len);
+    of(net_ns_id, "lo").arrived((packets, len), class, false);
+    if received {
+        device.ip(Ip6::InDelivers, packets);
+    }
+}
+
+/// `ip6_dev_loopback_xmit`: a copy of `len` bytes of a packet to a group comes back to this
+/// host on the device `name`, and is `received` by it.
+pub(crate) fn group_copy(net_ns_id: u64, name: &str, len: usize, class: u8, received: bool) {
+    let device = of(net_ns_id, name);
+    device.arrived((1, len), class, true);
+    if received {
+        device.ip(Ip6::InDelivers, 1);
+    }
+}
+
+/// [`within_host`] for `len` bytes of a TCP stream: in segments as large as `lo` takes
+/// them, with the option of time stamps.
+pub fn stream_within_host(net_ns_id: u64, to: &[u8; 16], class: u8, len: usize) {
+    const HEADERS: usize = 40 + 32;
+    let mtu = crate::iface::lookup_in(net_ns_id, "lo").map_or(65_536, |lo| lo.mtu as usize);
+    let most = mtu.min(65_536).saturating_sub(HEADERS).max(1);
+    let segments = len.div_ceil(most);
+    let octets = len + segments * HEADERS;
+    within_host(net_ns_id, to, (segments, octets), class, Some(true));
 }
 
 /// `snmp6_unregister_dev`.
