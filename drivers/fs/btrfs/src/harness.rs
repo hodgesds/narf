@@ -15,7 +15,7 @@
 //! filesystem the command line names as `root=UUID=` outright.
 
 use alloc::string::String;
-use narf_lib::tcb_arena::{TcbArc};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockDeviceSync;
 

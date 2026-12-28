@@ -59,10 +59,10 @@
 extern crate alloc;
 
 use alloc::sync::{Arc, Weak};
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_bus::msi::SavedMsi;
 use narf_bus::msix::SavedMsix;

@@ -1067,7 +1067,10 @@ fn smoke_s2idle_event_during_the_suspend() -> TestResult {
 
     let _pm_registry = s2idle_fixture_reset();
     // Registered after the counting device, so it suspends first.
-    crate::device_pm::register_device_pm_ops("s2idle-event", narf_lib::tcb_arena::TcbArc::new(S2idleEvent));
+    crate::device_pm::register_device_pm_ops(
+        "s2idle-event",
+        narf_lib::tcb_arena::TcbArc::new(S2idleEvent),
+    );
     crate::s2idle::__test_arm_s2idle();
     crate::s2idle::__test_set_park_step_hook(Some(s2idle_hook_record_phase));
     let cap: Cap<crate::Power, Invoke> =

@@ -19,9 +19,9 @@
 //! Linux `drivers/md/dm-crypt.c`.
 
 use alloc::format;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_crypto::api::{self, Dir};
 use narf_crypto::pbkdf2::{pbkdf2_hmac_sha1, pbkdf2_hmac_sha256, pbkdf2_hmac_sha512};
@@ -951,7 +951,10 @@ pub(crate) mod tests {
     /// passphrase, then GRUB's keyfile). Slot 0 opens with [`PASSPHRASE`]
     /// with `slot0_iterations`. Slot 1 is enabled with `slot1_iterations`
     /// but no passphrase opens it.
-    fn two_slot_volume(slot0_iterations: u32, slot1_iterations: u32) -> TcbArc<dyn BlockDeviceSync> {
+    fn two_slot_volume(
+        slot0_iterations: u32,
+        slot1_iterations: u32,
+    ) -> TcbArc<dyn BlockDeviceSync> {
         TcbArc::new(Image(
             two_slot_image(slot0_iterations, slot1_iterations),
             SECTOR_BYTES,

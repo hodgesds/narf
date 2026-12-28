@@ -24,8 +24,8 @@
 //! Two fixtures: a one-level index at 4 KiB (16 leaves) and a two-level
 //! index at 1 KiB (about 250 leaves).
 
+use narf_lib::tcb_arena::TcbArc;
 use std::collections::BTreeSet;
-use narf_lib::tcb_arena::{TcbArc};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

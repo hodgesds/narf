@@ -4967,7 +4967,6 @@ mod pm {
     }
 }
 
-
 /// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
 struct IgbPm(Arc<Igb>);
 
@@ -5138,10 +5137,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // through `Igb::suspend(false)` / `Igb::resume` via the
     // `DevicePmOps` impl above. The registry is idempotent on the
     // interface name; detach withdraws the entry.
-    narf_power::device_pm::register_device_pm_ops(
-        dev.ifname(),
-        TcbArc::new(IgbPm(dev.clone())),
-    );
+    narf_power::device_pm::register_device_pm_ops(dev.ifname(), TcbArc::new(IgbPm(dev.clone())));
     narf_net::iface::install_rx_drain(igb_rx_pump_step);
 
     // Stage-4 registry (cap-gated) — the newer `Interface` consumer path.

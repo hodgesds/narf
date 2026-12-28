@@ -23,10 +23,10 @@
 //! full GT reset otherwise.
 
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FsError, FsFuture};
 use narf_lib::mutex::Mutex;

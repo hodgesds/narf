@@ -32,8 +32,8 @@
 //! are recomputed from atomics.
 
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::{TcbArc};
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use narf_lib::sync::IrqSafeSpinLock;

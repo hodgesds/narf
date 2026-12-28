@@ -35,8 +35,8 @@
 extern crate alloc;
 
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::{TcbArc};
 use core::fmt;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;

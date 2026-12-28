@@ -35,11 +35,11 @@
 //!   <https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification>
 
 use alloc::collections::{BTreeMap, VecDeque};
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::{BlockDevice, BlockError, BlockOp, BlockRequest, LbaRange, QosHint};
 use narf_capabilities::{Cap, Read, Write};

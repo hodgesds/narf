@@ -26,8 +26,8 @@
 //! hook instead of registering a duplicate resume pass.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::TcbArc;
 use core::fmt::Write as _;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::device_pm::DevicePmError;
 use crate::system_pm::{AsyncSystemPm, SystemPmFuture};

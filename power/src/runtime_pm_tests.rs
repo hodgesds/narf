@@ -8,7 +8,6 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -16,6 +15,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::pci::{PciError, PciPowerState};
 use narf_kernel_test::{kernel_test_in, TestResult};

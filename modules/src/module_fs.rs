@@ -91,11 +91,11 @@
 //! the root mount path never calls it, so root never autoloads.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::registry::{BlockDeviceSync, BlockIoError};
 use narf_filesystem::{

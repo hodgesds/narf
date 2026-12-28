@@ -29,9 +29,9 @@
 //! the CMOS may run in UTC or local time, so an alarm is written at
 //! `cmos_now + (alarm − wall_now)`.
 
-use narf_lib::tcb_arena::TcbArc;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_arch::x86_64::rtc as cmos;
 use narf_bus::wakeup::{self, WakeupDevice};

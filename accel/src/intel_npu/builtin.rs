@@ -5,11 +5,11 @@
 // Linux kernel credits: see LICENSES.md.
 
 use alloc::{sync::Arc, vec::Vec};
-use narf_lib::tcb_arena::TcbArc;
 use narf_bus::{pci, BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, CapError, CapOp, Read, Write};
 use narf_firmware::FirmwareBlob;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::platform::Device;
 use super::{

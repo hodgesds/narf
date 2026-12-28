@@ -8,9 +8,9 @@
 //! range out again.
 
 use super::*;
-use narf_lib::tcb_arena::{TcbArc};
 use crate::mount_opts::Discard;
 use narf_filesystem::{DirOps, FileOps, FsInstance};
+use narf_lib::tcb_arena::TcbArc;
 
 type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
 

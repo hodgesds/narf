@@ -2939,126 +2939,127 @@ impl SocketFile {
         let options = SockOptions::of_new_socket(domain, kind, protocol);
         let sndbuf = options.sndbuf as usize;
         let socket = Arc::new_cyclic(|self_weak| {
-            let err_sink = narf_lib::tcb_arena::TcbArc::new(tstamp::SocketErrSink::new(
-                self_weak.clone(),
-            ));
+            let err_sink =
+                narf_lib::tcb_arena::TcbArc::new(tstamp::SocketErrSink::new(self_weak.clone()));
             Self {
-            domain,
-            kind,
-            protocol,
-            inode: narf_filesystem::inode_id::PseudoFs::Sock.new_inode(),
-            sk_uid: crate::handlers::current_fsuid(),
-            memcg: IrqSafeSpinLock::new(
-                matches!(domain, AF_INET | AF_INET6)
-                    .then(SockMemcg::current)
-                    .unwrap_or_default(),
-            ),
-            own_memory: IrqSafeSpinLock::new(Default::default()),
-            landlock: crate::landlock::domain_of(crate::handlers::current_task_id()),
-            self_weak: self_weak.clone(),
-            unix_pending_accept: AtomicBool::new(pending_accept),
-            unix_dgram_established: AtomicBool::new(false),
-            state: IrqSafeSpinLock::new(state),
-            options: IrqSafeSpinLock::new(options),
-            // `unix_create1`.
-            dgram_backlog: narf_filesystem::procfs::sys_net::UNIX_MAX_DGRAM_QLEN
-                .load(Ordering::Relaxed),
-            nonblock: AtomicBool::new(false),
-            inet_connecting: AtomicBool::new(false),
-            connect_timeo_errno: core::sync::atomic::AtomicI32::new(0),
-            optmem_in_calls: core::sync::atomic::AtomicUsize::new(0),
-            pending_error: IrqSafeSpinLock::new(None),
-            inet_err_queue: IrqSafeSpinLock::new(VecDeque::new()),
-            inet_err_ancillary: IrqSafeSpinLock::new(BTreeMap::new()),
-            err_rmem: core::sync::atomic::AtomicUsize::new(0),
-            // `sk_is_tcp`; `skb_may_tx_timestamp` asks for the opener's
-            // CAP_NET_RAW.
-            err_sink: err_sink.clone(),
-            tstamp: Arc::new(narf_net::sock_tstamp::SockTstamp::new(
-                matches!(domain, AF_INET | AF_INET6) && kind == SOCK_STREAM,
-                crate::handlers::capable(crate::handlers::CAP_NET_RAW),
-                narf_lib::tcb_arena::TcbArc::downgrade(&err_sink)
-                    as narf_lib::tcb_arena::TcbWeak<dyn narf_net::sock_tstamp::ErrQueue>,
-            )),
-            send_tscmsg: IrqSafeSpinLock::new(BTreeMap::new()),
-            loopback_tx_seq: AtomicU32::new(0),
-            tcp_rx_tstamp: IrqSafeSpinLock::new(BTreeMap::new()),
-            rx_tstamp_wanted: AtomicBool::new(false),
-            inet_id: core::sync::atomic::AtomicU16::new(0),
-            send_pktinfo: IrqSafeSpinLock::new(BTreeMap::new()),
-            send_udp_gso: IrqSafeSpinLock::new(BTreeMap::new()),
-            send_txtime: IrqSafeSpinLock::new(BTreeMap::new()),
-            send_priority: IrqSafeSpinLock::new(BTreeMap::new()),
-            sk_shutdown: AtomicU8::new(0),
-            sk_rxhash: core::sync::atomic::AtomicU32::new(0),
-            net_ns_id: core::sync::atomic::AtomicU64::new(net_ns_id),
-            icmp_echo: IrqSafeSpinLock::new(IcmpEchoState::default()),
-            bound_unix_path: IrqSafeSpinLock::new(None),
-            keepers: core::sync::atomic::AtomicUsize::new(0),
-            bound_unix_node: IrqSafeSpinLock::new(None),
-            connected_unix_path: IrqSafeSpinLock::new(None),
-            peer_unix_addr: IrqSafeSpinLock::new(None),
-            #[cfg(feature = "container")]
-            net_namespace: IrqSafeSpinLock::new(None),
-            local_cred: IrqSafeSpinLock::new(Ucred::default()),
-            peer_cred: IrqSafeSpinLock::new(Ucred::default()),
-            local_groups: IrqSafeSpinLock::new(Vec::new()),
-            peer_groups: IrqSafeSpinLock::new(Vec::new()),
-            passcred: AtomicBool::new(false),
-            dgram_recv_ancillary: IrqSafeSpinLock::new(BTreeMap::new()),
-            inet6_recv_ancillary: IrqSafeSpinLock::new(BTreeMap::new()),
-            inet4_recv_ancillary: IrqSafeSpinLock::new(BTreeMap::new()),
-            packet_recv_ancillary: IrqSafeSpinLock::new(BTreeMap::new()),
-            // A fresh dgram socket is always sendable, not yet readable; a fresh
-            // listener has no pending connection; a fresh netlink queue is empty
-            // (readable only once a reply/monitor message is enqueued) but always
-            // sendable.
-            dgram_readiness: narf_lib::readiness::Readiness::new(narf_filesystem::POLL_OUT),
-            send_room: ((domain == AF_UNIX && kind == SOCK_DGRAM) || domain == AF_NETLINK)
-                .then(|| Arc::new(send_room::SendRoom::new(sndbuf))),
-            listener_readiness: Arc::new(narf_lib::readiness::Readiness::new(0)),
-            #[cfg(feature = "unix-latency-trace")]
-            listen_owner_tid: AtomicU64::new(0),
-            #[cfg(feature = "unix-latency-trace")]
-            listen_owner_fd: AtomicU32::new(u32::MAX),
-            netlink_readiness: narf_lib::readiness::Readiness::new(narf_filesystem::POLL_OUT),
-            netlink_portid: AtomicU32::new(0),
-            native_source: IrqSafeSpinLock::new(narf_net::native_emission::ProviderLifetime::new()),
-            netlink_groups: AtomicU32::new(0),
-            netlink_memberships: IrqSafeSpinLock::new(BTreeSet::new()),
-            netlink_ngroups: AtomicU32::new(0),
-            netlink_peer_portid: AtomicU32::new(0),
-            netlink_connected: AtomicBool::new(false),
-            netlink_peer_groups: AtomicU32::new(0),
-            netlink_pktinfo: AtomicBool::new(false),
-            netlink_broadcast_error: AtomicBool::new(false),
-            netlink_no_enobufs: AtomicBool::new(false),
-            netlink_cap_ack: AtomicBool::new(false),
-            netlink_ext_ack: AtomicBool::new(false),
-            netlink_strict_check: AtomicBool::new(false),
-            netlink_listen_all_nsid: AtomicBool::new(false),
-            netlink_reply_groups: IrqSafeSpinLock::new(VecDeque::new()),
-            netlink_recv_groups: IrqSafeSpinLock::new(BTreeMap::new()),
-            netlink_recv_nsids: IrqSafeSpinLock::new(BTreeMap::new()),
-            netlink_user_recv_creds: IrqSafeSpinLock::new(BTreeMap::new()),
-            netlink_admin: IrqSafeSpinLock::new(None),
-            netlink_controls: IrqSafeSpinLock::new(Vec::new()),
-            opener_net_admin: AtomicBool::new(false),
-            opener_init_net_admin: AtomicBool::new(false),
-            #[cfg(feature = "container")]
-            opener_cred: IrqSafeSpinLock::new(crate::handlers::CapCred::default()),
-            opener_init_sys_admin: AtomicBool::new(false),
-            netfilter_admin: IrqSafeSpinLock::new(None),
-            netlink_user_inbox: IrqSafeSpinLock::new(VecDeque::new()),
-            netlink_rmem: core::sync::atomic::AtomicUsize::new(0),
-            netlink_congested: AtomicBool::new(false),
-            netlink_max_recv: core::sync::atomic::AtomicUsize::new(0),
-            netlink_dump: IrqSafeSpinLock::new(netlink_queue::RunningDump::None),
-            netlink_send_waiters: IrqSafeSpinLock::new(send_room::SendWaiters::default()),
-            netlink_uevent_subscribed: AtomicBool::new(false),
-            uevent_readiness: Arc::new(narf_lib::readiness::Readiness::new(0)),
-            ktls: ktls::KtlsSlot::new(),
-            psock: sockmap::PsockSlot::new(),
+                domain,
+                kind,
+                protocol,
+                inode: narf_filesystem::inode_id::PseudoFs::Sock.new_inode(),
+                sk_uid: crate::handlers::current_fsuid(),
+                memcg: IrqSafeSpinLock::new(
+                    matches!(domain, AF_INET | AF_INET6)
+                        .then(SockMemcg::current)
+                        .unwrap_or_default(),
+                ),
+                own_memory: IrqSafeSpinLock::new(Default::default()),
+                landlock: crate::landlock::domain_of(crate::handlers::current_task_id()),
+                self_weak: self_weak.clone(),
+                unix_pending_accept: AtomicBool::new(pending_accept),
+                unix_dgram_established: AtomicBool::new(false),
+                state: IrqSafeSpinLock::new(state),
+                options: IrqSafeSpinLock::new(options),
+                // `unix_create1`.
+                dgram_backlog: narf_filesystem::procfs::sys_net::UNIX_MAX_DGRAM_QLEN
+                    .load(Ordering::Relaxed),
+                nonblock: AtomicBool::new(false),
+                inet_connecting: AtomicBool::new(false),
+                connect_timeo_errno: core::sync::atomic::AtomicI32::new(0),
+                optmem_in_calls: core::sync::atomic::AtomicUsize::new(0),
+                pending_error: IrqSafeSpinLock::new(None),
+                inet_err_queue: IrqSafeSpinLock::new(VecDeque::new()),
+                inet_err_ancillary: IrqSafeSpinLock::new(BTreeMap::new()),
+                err_rmem: core::sync::atomic::AtomicUsize::new(0),
+                // `sk_is_tcp`; `skb_may_tx_timestamp` asks for the opener's
+                // CAP_NET_RAW.
+                err_sink: err_sink.clone(),
+                tstamp: Arc::new(narf_net::sock_tstamp::SockTstamp::new(
+                    matches!(domain, AF_INET | AF_INET6) && kind == SOCK_STREAM,
+                    crate::handlers::capable(crate::handlers::CAP_NET_RAW),
+                    narf_lib::tcb_arena::TcbArc::downgrade(&err_sink)
+                        as narf_lib::tcb_arena::TcbWeak<dyn narf_net::sock_tstamp::ErrQueue>,
+                )),
+                send_tscmsg: IrqSafeSpinLock::new(BTreeMap::new()),
+                loopback_tx_seq: AtomicU32::new(0),
+                tcp_rx_tstamp: IrqSafeSpinLock::new(BTreeMap::new()),
+                rx_tstamp_wanted: AtomicBool::new(false),
+                inet_id: core::sync::atomic::AtomicU16::new(0),
+                send_pktinfo: IrqSafeSpinLock::new(BTreeMap::new()),
+                send_udp_gso: IrqSafeSpinLock::new(BTreeMap::new()),
+                send_txtime: IrqSafeSpinLock::new(BTreeMap::new()),
+                send_priority: IrqSafeSpinLock::new(BTreeMap::new()),
+                sk_shutdown: AtomicU8::new(0),
+                sk_rxhash: core::sync::atomic::AtomicU32::new(0),
+                net_ns_id: core::sync::atomic::AtomicU64::new(net_ns_id),
+                icmp_echo: IrqSafeSpinLock::new(IcmpEchoState::default()),
+                bound_unix_path: IrqSafeSpinLock::new(None),
+                keepers: core::sync::atomic::AtomicUsize::new(0),
+                bound_unix_node: IrqSafeSpinLock::new(None),
+                connected_unix_path: IrqSafeSpinLock::new(None),
+                peer_unix_addr: IrqSafeSpinLock::new(None),
+                #[cfg(feature = "container")]
+                net_namespace: IrqSafeSpinLock::new(None),
+                local_cred: IrqSafeSpinLock::new(Ucred::default()),
+                peer_cred: IrqSafeSpinLock::new(Ucred::default()),
+                local_groups: IrqSafeSpinLock::new(Vec::new()),
+                peer_groups: IrqSafeSpinLock::new(Vec::new()),
+                passcred: AtomicBool::new(false),
+                dgram_recv_ancillary: IrqSafeSpinLock::new(BTreeMap::new()),
+                inet6_recv_ancillary: IrqSafeSpinLock::new(BTreeMap::new()),
+                inet4_recv_ancillary: IrqSafeSpinLock::new(BTreeMap::new()),
+                packet_recv_ancillary: IrqSafeSpinLock::new(BTreeMap::new()),
+                // A fresh dgram socket is always sendable, not yet readable; a fresh
+                // listener has no pending connection; a fresh netlink queue is empty
+                // (readable only once a reply/monitor message is enqueued) but always
+                // sendable.
+                dgram_readiness: narf_lib::readiness::Readiness::new(narf_filesystem::POLL_OUT),
+                send_room: ((domain == AF_UNIX && kind == SOCK_DGRAM) || domain == AF_NETLINK)
+                    .then(|| Arc::new(send_room::SendRoom::new(sndbuf))),
+                listener_readiness: Arc::new(narf_lib::readiness::Readiness::new(0)),
+                #[cfg(feature = "unix-latency-trace")]
+                listen_owner_tid: AtomicU64::new(0),
+                #[cfg(feature = "unix-latency-trace")]
+                listen_owner_fd: AtomicU32::new(u32::MAX),
+                netlink_readiness: narf_lib::readiness::Readiness::new(narf_filesystem::POLL_OUT),
+                netlink_portid: AtomicU32::new(0),
+                native_source: IrqSafeSpinLock::new(
+                    narf_net::native_emission::ProviderLifetime::new(),
+                ),
+                netlink_groups: AtomicU32::new(0),
+                netlink_memberships: IrqSafeSpinLock::new(BTreeSet::new()),
+                netlink_ngroups: AtomicU32::new(0),
+                netlink_peer_portid: AtomicU32::new(0),
+                netlink_connected: AtomicBool::new(false),
+                netlink_peer_groups: AtomicU32::new(0),
+                netlink_pktinfo: AtomicBool::new(false),
+                netlink_broadcast_error: AtomicBool::new(false),
+                netlink_no_enobufs: AtomicBool::new(false),
+                netlink_cap_ack: AtomicBool::new(false),
+                netlink_ext_ack: AtomicBool::new(false),
+                netlink_strict_check: AtomicBool::new(false),
+                netlink_listen_all_nsid: AtomicBool::new(false),
+                netlink_reply_groups: IrqSafeSpinLock::new(VecDeque::new()),
+                netlink_recv_groups: IrqSafeSpinLock::new(BTreeMap::new()),
+                netlink_recv_nsids: IrqSafeSpinLock::new(BTreeMap::new()),
+                netlink_user_recv_creds: IrqSafeSpinLock::new(BTreeMap::new()),
+                netlink_admin: IrqSafeSpinLock::new(None),
+                netlink_controls: IrqSafeSpinLock::new(Vec::new()),
+                opener_net_admin: AtomicBool::new(false),
+                opener_init_net_admin: AtomicBool::new(false),
+                #[cfg(feature = "container")]
+                opener_cred: IrqSafeSpinLock::new(crate::handlers::CapCred::default()),
+                opener_init_sys_admin: AtomicBool::new(false),
+                netfilter_admin: IrqSafeSpinLock::new(None),
+                netlink_user_inbox: IrqSafeSpinLock::new(VecDeque::new()),
+                netlink_rmem: core::sync::atomic::AtomicUsize::new(0),
+                netlink_congested: AtomicBool::new(false),
+                netlink_max_recv: core::sync::atomic::AtomicUsize::new(0),
+                netlink_dump: IrqSafeSpinLock::new(netlink_queue::RunningDump::None),
+                netlink_send_waiters: IrqSafeSpinLock::new(send_room::SendWaiters::default()),
+                netlink_uevent_subscribed: AtomicBool::new(false),
+                uevent_readiness: Arc::new(narf_lib::readiness::Readiness::new(0)),
+                ktls: ktls::KtlsSlot::new(),
+                psock: sockmap::PsockSlot::new(),
             }
         });
         if let Some(id) = socket.alt_id() {

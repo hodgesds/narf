@@ -105,10 +105,10 @@
 //! where an I2C-backed transport would attach.
 
 use alloc::string::String;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_acpi::battery::{
     canonical_technology_name, BatteryInfo, BatteryState, BatteryStatus, BatteryTech, PowerUnit,

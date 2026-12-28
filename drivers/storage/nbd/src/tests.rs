@@ -6,7 +6,6 @@
 //! socket that is a pair of byte queues.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
@@ -16,6 +15,7 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::task::{Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::registry::{find_block_device, BlockDeviceSync};
 use narf_block::{BlockOp, BlockRequest, LbaRange, QosHint, SgRequest, SyncBlock};

@@ -33,11 +33,11 @@
 //! dirents land at the tail via the linear walker.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockDevice;
 use narf_filesystem::page_cache::wait_for_folio;

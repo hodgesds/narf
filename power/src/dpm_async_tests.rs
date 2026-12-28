@@ -6,9 +6,9 @@
 //! path at `pm_async` 0, the error abort, and `power/async`.
 
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::device_link::{self, DL_FLAG_STATELESS};
 use narf_bus::BusAddr;

@@ -12,8 +12,8 @@
 use super::dev::{self, LinkData, MacsecDev, NewLink, PnAttr, SaRequest};
 use super::genl::*;
 use super::*;
-use narf_lib::tcb_arena::TcbArc;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbArc;
 
 const CTAG_FILTER: u64 = 1 << 9;

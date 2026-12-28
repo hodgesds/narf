@@ -7,8 +7,8 @@
 //! option table, and `bond_fill_info`.
 
 use alloc::collections::BTreeMap;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::main::bond_sync_rx_mode;
 use super::options::{bond_opt_set, Input, Opt};

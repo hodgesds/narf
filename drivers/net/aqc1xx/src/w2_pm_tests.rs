@@ -13,8 +13,8 @@
 //! bits 1:0, PME_En bit 8, PME_Status bit 15 W1C).
 
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::pci::PciError;
 use narf_bus::{BusAddr, BusDevice, BusDeviceCap, BusKind, DeviceId, PcieAddr};

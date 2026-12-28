@@ -49,10 +49,10 @@
 //!   alarm API, so no alarm is ever pending, which is
 //!   `amd_pmc_verify_czn_rtc`'s "no alarm" path.
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `amd_pmc_acpi_ids`.
 pub const ACPI_IDS: [&str; 10] = [

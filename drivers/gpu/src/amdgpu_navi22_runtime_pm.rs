@@ -32,9 +32,9 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::FsError;
 use narf_lib::sync::SharedRegistryLock;

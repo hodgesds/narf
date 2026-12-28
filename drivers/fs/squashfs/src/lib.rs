@@ -22,11 +22,11 @@ pub mod volume;
 mod tests;
 
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::{TcbArc};
 use narf_block::{BlockDevice, BlockDeviceSync, SyncBlock};
 use narf_capabilities::{Cap, Grant, Write};
 use narf_driver_runtime::DomainId;
 use narf_filesystem::{registry, FsError, FsInstance, MountPoint};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Mount a SquashFS volume and attach it at `path`.
 pub async fn mount_squashfs<B: BlockDevice + 'static>(

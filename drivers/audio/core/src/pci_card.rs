@@ -6,10 +6,10 @@
 //! or a port BAR, an interrupt pin, and one system sleep hook per card.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::{BarKind, BusDevice, BusDeviceCap, MmioRegion, PcieAddr};
 use narf_capabilities::{Cap, Write};

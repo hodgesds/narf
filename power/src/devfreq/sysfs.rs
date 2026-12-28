@@ -22,10 +22,10 @@
 extern crate alloc;
 
 use alloc::format;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::string::String;
-use alloc::sync::{Arc};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_filesystem::debugfs::{DebugDir, DebugFile};
 use narf_filesystem::sysfs::{

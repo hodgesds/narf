@@ -78,9 +78,9 @@
 //! may ask, and only while runtime-suspended, not wakeup-enabled and
 //! holding no unsaved local memory ([`direct_complete`]).
 
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_power::runtime_pm::{RpmStatus, RuntimePmDevice};
 
 use crate::intel_gpu::Generation;

@@ -91,9 +91,9 @@
 //! frames up to what BQL allows (`qdisc_avail_bulklimit`).
 
 use alloc::sync::{Arc, Weak};
-use narf_lib::tcb_arena::TcbWeak;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbWeak;
 use narf_lib::tcb_arena::{TcbBox, TcbDeque, TcbString, TcbVec};
 
 use narf_lib::percpu::MAX_CPUS;

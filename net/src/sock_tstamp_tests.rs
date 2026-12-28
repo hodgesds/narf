@@ -12,8 +12,8 @@
 //! PHY timestamping hooks. Expected values are Linux 7.4's.
 
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;

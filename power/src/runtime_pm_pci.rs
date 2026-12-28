@@ -36,12 +36,12 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::pci::{PciError, PciPowerState, SavedPciConfig};
 use narf_bus::{BusDevice, BusDeviceCap, BusKind, PcieAddr};

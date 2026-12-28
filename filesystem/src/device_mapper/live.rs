@@ -8,12 +8,12 @@
 //! suspension closes on its I/O, and its events.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
-use alloc::sync::{Arc};
+use alloc::sync::Arc;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_block::dm::{EventSink, Limits, Table, TableError, SECTOR};
 use narf_block::registry::{BlockCaps, BlockDeviceSync, BlockIoError, HeldBack};

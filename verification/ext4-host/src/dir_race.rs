@@ -23,8 +23,8 @@
 //! driver's `ext4fs_dirhash`, checked first against the hashes `debugfs`
 //! printed for the names already there.
 
+use narf_lib::tcb_arena::TcbArc;
 use std::collections::BTreeMap;
-use narf_lib::tcb_arena::{TcbArc};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};

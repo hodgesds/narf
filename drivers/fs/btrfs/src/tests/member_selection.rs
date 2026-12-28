@@ -9,9 +9,9 @@
 //! another disk with its fsid.
 
 use super::*;
-use narf_lib::tcb_arena::{TcbArc};
 use narf_block::{BlockDeviceSync, DiskIdentity, SyncBlock};
 use narf_filesystem::FsInstance;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `generation`, `num_devices`, `nodesize`, `dev_item.devid` and
 /// `dev_item.uuid` in the superblock.

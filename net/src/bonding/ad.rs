@@ -13,8 +13,8 @@
 //! happen under that lock (sending, carrier, the slave array) they leave in
 //! [`Actions`], and the caller runs it once the lock is dropped.
 
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_scheduler::narf_time::timer::msecs_to_jiffies;
 

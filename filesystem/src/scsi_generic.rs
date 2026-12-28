@@ -34,11 +34,11 @@
 //!   written, when a command had both.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_block::scsi_device::{self, host_status, Change, ScsiData, ScsiDevice, ScsiResult};

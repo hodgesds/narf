@@ -373,8 +373,7 @@ mod imp {
             return;
         }
         let word = v.as_ptr().cast_mut();
-        let wd_tcb = pks::pkrs_for_irq(OWNER.raw())
-            | (0b01u64 << (2 * pks::FRAME_TCB_KEY as u32));
+        let wd_tcb = pks::pkrs_for_irq(OWNER.raw()) | (0b01u64 << (2 * pks::FRAME_TCB_KEY as u32));
         // SAFETY: PKS active; key 15 stays readable so trap
         // delivery through the TCB tables works during the
         // deliberate write fault.
@@ -386,9 +385,7 @@ mod imp {
         let stats = narf_memory::tcb_arena::stats();
         tally.step(
             "tcb-arena-keyed",
-            read.vector.is_none()
-                && is_pk_refusal(write, true)
-                && stats.keyed_chunks > 0,
+            read.vector.is_none() && is_pk_refusal(write, true) && stats.keyed_chunks > 0,
             &format!(
                 "read_vector={:?} write_vector={:?} write_error_code={:#x} \
                  chunks={} keyed_chunks={} live_bytes={} fallback_total={fb_total} \

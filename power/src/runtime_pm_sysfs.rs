@@ -45,9 +45,9 @@
 extern crate alloc;
 
 use alloc::format;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::string::String;
-use alloc::sync::{Arc};
+use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_bus::{BusAddr, BusDevice};
 use narf_filesystem::sysfs::{

@@ -11,7 +11,6 @@ use super::{
     runtime::Hardware,
 };
 use crate::firmware_asset::Asset;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::{
     boxed::Box,
     sync::{Arc, Weak},
@@ -25,6 +24,7 @@ use core::{
 };
 use narf_capabilities::{Cap, Grant};
 use narf_ipc::{Consumer, Producer};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use narf_wireless::{

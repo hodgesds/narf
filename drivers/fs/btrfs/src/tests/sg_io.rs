@@ -6,7 +6,6 @@
 //! caller's pages, concurrently, nothing held across the round trip.
 
 use super::*;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -19,6 +18,7 @@ use narf_block::{
     BlockCompletion, BlockDevice, BlockFeature, BlockRequest, CancelResult, LbaRange, SgRequest,
 };
 use narf_filesystem::FsInstance;
+use narf_lib::tcb_arena::TcbArc;
 
 /// A device that answers every scatter-gather request `latency_ms` later
 /// and counts how many it has in flight: a slow disk whose queue depth is

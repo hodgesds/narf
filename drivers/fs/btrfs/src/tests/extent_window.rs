@@ -3,9 +3,9 @@
 // Linux kernel credits: see LICENSES.md.
 
 use super::*;
-use narf_lib::tcb_arena::{TcbArc};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_block::BlockDeviceSync;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Count reads of the synthetic file's tree, excluding mount/checksum trees.
 struct WindowDevice {

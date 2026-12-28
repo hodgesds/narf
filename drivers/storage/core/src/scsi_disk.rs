@@ -23,13 +23,13 @@
 //! `SG_IO`, come through [`crate::scsi_unit`].
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::scsi as t10;
 use narf_block::scsi_device::ResetScope;

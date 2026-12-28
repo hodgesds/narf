@@ -68,9 +68,9 @@
 //! field is re-checked against the requesting hook at open time.
 
 use alloc::string::String;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 use core::fmt;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_crypto::aead::{chacha20_poly1305_open, chacha20_poly1305_seal};
 use narf_lib::sync::IrqSafeSpinLock;

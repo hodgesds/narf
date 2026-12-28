@@ -25,8 +25,8 @@ mod rng;
 mod stall;
 mod workload;
 
+use narf_lib::tcb_arena::TcbArc;
 use std::path::{Path, PathBuf};
-use narf_lib::tcb_arena::{TcbArc};
 use std::sync::Arc;
 
 use crate::dev::ImageDev;

@@ -77,5 +77,8 @@ impl AsyncSystemPm for SystemPm {
 
 /// Register the family hook once, from `rtl8xxxu::register`.
 pub(super) fn register() {
-    narf_power::system_pm::register_async_system_pm("rtl8xxxu", narf_lib::tcb_arena::TcbArc::new(SystemPm));
+    narf_power::system_pm::register_async_system_pm(
+        "rtl8xxxu",
+        narf_lib::tcb_arena::TcbArc::new(SystemPm),
+    );
 }

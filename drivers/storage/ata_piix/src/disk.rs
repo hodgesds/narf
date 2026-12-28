@@ -14,11 +14,11 @@
 //! SCSI layer drives.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::scsi_device::{self, ScsiData, ScsiInfo};
 use narf_block::{BlockCaps, BlockIoError, BlockTopology};

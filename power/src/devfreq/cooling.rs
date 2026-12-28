@@ -22,12 +22,12 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::{Arc};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_filesystem::FsError;
 use narf_lib::tcb_arena::TcbVec;

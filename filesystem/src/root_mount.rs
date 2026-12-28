@@ -32,12 +32,12 @@
 extern crate alloc;
 
 use alloc::string::String;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_block::fs_detect::{detect_filesystem, FsType};
 use narf_block::BlockDeviceSync;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use crate::{FsError, FsInstance, TmpFs};

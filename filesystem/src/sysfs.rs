@@ -110,7 +110,6 @@ pub use pci_hooks::{install_pci_function_hook, PciFunctionHook};
 pub use perf_pmus::publish_perf_pmu;
 
 use crate::tcb_map::{ArenaString, TcbMap};
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -121,6 +120,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::cpumask::CpuMask;

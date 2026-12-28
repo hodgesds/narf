@@ -26,8 +26,8 @@
 //! Afterwards each directory lists every name once (`debugfs ls -p`;
 //! e2fsck finds a duplicate only within one block) and e2fsck is clean.
 
+use narf_lib::tcb_arena::TcbArc;
 use std::collections::BTreeMap;
-use narf_lib::tcb_arena::{TcbArc};
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};

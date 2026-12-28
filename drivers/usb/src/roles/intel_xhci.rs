@@ -22,7 +22,6 @@
 //! as a host port and nothing on the NARF side answers as a USB device.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -32,6 +31,7 @@ use core::fmt::Write as _;
 use core::future::Future;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::{MmioRegion, PcieAddr};
 use narf_drivers_extcon::fwnode::{

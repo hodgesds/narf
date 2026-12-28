@@ -5,9 +5,9 @@
 //! Table construction, limits and mapping tests over in-memory devices.
 
 use alloc::string::{String, ToString};
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -169,7 +169,10 @@ kernel_test_in!("block/dm", smoke_dm_split_args);
 /// Two linear segments on two disks: an LV that was extended onto a second
 /// PV. I/O crossing the boundary reaches both.
 fn smoke_dm_linear_segments() -> TestResult {
-    let disks = [TcbArc::new(Disk::new(64, 512)), TcbArc::new(Disk::new(64, 512))];
+    let disks = [
+        TcbArc::new(Disk::new(64, 512)),
+        TcbArc::new(Disk::new(64, 512)),
+    ];
     disks[0].number();
     disks[1].number();
     let table = match build(
@@ -287,7 +290,10 @@ impl EventSink for Counter {
 /// A failing disk marks its stripe dead and raises events up to the
 /// threshold.
 fn smoke_dm_striped_errors() -> TestResult {
-    let disks = [TcbArc::new(Disk::new(64, 512)), TcbArc::new(Disk::new(64, 512))];
+    let disks = [
+        TcbArc::new(Disk::new(64, 512)),
+        TcbArc::new(Disk::new(64, 512)),
+    ];
     let table = match build(&disks, &[(0, 64, "striped", "2 8 8:0 0 8:1 0")]) {
         Ok(t) => t,
         Err(_) => return TestResult::Fail("striped table refused"),

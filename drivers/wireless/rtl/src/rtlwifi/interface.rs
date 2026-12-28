@@ -14,7 +14,6 @@ use super::{
     },
 };
 use crate::platform::lib::{mutex::Mutex, sync::IrqSafeSpinLock};
-use narf_lib::tcb_arena::TcbArc;
 use crate::platform::net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use crate::platform::wireless::WirelessNetIface;
 use alloc::{
@@ -25,6 +24,7 @@ use alloc::{
     vec::Vec,
 };
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 use narf_wireless::{
     AssociateRequest, BssInfo, ScanRequest, SecurityConfig, WirelessConfig, WirelessError,
 };

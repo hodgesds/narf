@@ -14,10 +14,10 @@
 //! `roots` whole columns can be lost as long as the hashes tell which.
 
 use alloc::format;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::super::{parse_sector, TableDevice, TargetContext};
 use super::reed_solomon::{self, N};

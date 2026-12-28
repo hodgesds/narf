@@ -15,7 +15,6 @@
 //! Reed-Solomon parity when the table names some ([`fec`]).
 
 use crate::tcb_map::TcbMap;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::collections::TryReserveError;
 use alloc::format;
@@ -24,6 +23,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_crypto::api::{self, HashTfm};
 use narf_lib::sync::IrqSafeSpinLock;

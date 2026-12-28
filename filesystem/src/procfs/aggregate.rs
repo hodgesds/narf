@@ -56,10 +56,10 @@
 extern crate alloc;
 
 use alloc::string::String;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_interrupts::{snapshot_counters, PERCPU_FIRES_MAX};
 use narf_lib::smp::cpu_count;

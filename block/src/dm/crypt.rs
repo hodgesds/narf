@@ -8,9 +8,9 @@
 //! a table.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::{Discards, Limits, Span, StatusType, TableDevice, Target, TargetContext, SECTOR};
 use crate::dm_crypt::{crypt_ctr, CtrError, DEVICE_LOOKUP};

@@ -46,7 +46,7 @@ pub mod smmuv3_event;
 mod tests;
 
 use core::fmt;
-use narf_lib::tcb_arena::{TcbArc};
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::sync::Arc;
 pub use coherent_pool::{

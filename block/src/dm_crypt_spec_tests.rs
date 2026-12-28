@@ -19,13 +19,13 @@
 //! --test-passphrase`), and the digests below are of those images.
 
 use alloc::format;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 #[cfg(not(test))]
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_crypto::api::{self, AlgInfo, CryptoFuture, Dir, Imp, Kind, SkcipherImpl};
 use narf_crypto::sha256::Sha256;

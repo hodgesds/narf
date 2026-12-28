@@ -8,8 +8,8 @@
 //! its interrupt.
 
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::{AtomicI64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::of_cpu::FdtBuilder;
 use narf_kernel_test::{kernel_test_in, TestResult};

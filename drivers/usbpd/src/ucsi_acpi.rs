@@ -5,7 +5,6 @@
 //! ACPI PNP0CA0 UCSI transport, matching Linux ucsi_acpi.c's _DSM
 //! revision 1 functions 1 (write) and 2 (refresh shared memory).
 use super::ucsi::{Error, Ppm, Transport};
-use narf_lib::tcb_arena::TcbArc;
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{
     fmt::Write as _,
@@ -13,6 +12,7 @@ use core::{
 };
 use narf_aml::{resource::ResourceItem, NameValue, Value};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_memory::ioremap::{ioremap, iounmap, IoMapping, MmioAttrs};
 
 const UUID: [u8; 16] = [

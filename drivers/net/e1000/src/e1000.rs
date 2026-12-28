@@ -4413,7 +4413,6 @@ impl narf_power::device_pm::DevicePmOps for E1000 {
     }
 }
 
-
 /// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
 struct E1000Pm(Arc<E1000>);
 
@@ -4699,10 +4698,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // through `E1000::suspend` / `E1000::resume` via the
     // `DevicePmOps` impl above. The registry is idempotent on the
     // interface name; detach withdraws the entry.
-    narf_power::device_pm::register_device_pm_ops(
-        dev.ifname(),
-        TcbArc::new(E1000Pm(dev.clone())),
-    );
+    narf_power::device_pm::register_device_pm_ops(dev.ifname(), TcbArc::new(E1000Pm(dev.clone())));
     narf_net::iface::install_rx_drain(rx_pump_step);
     // The legacy e1000 has one RX queue and delivers ordinary MTU-sized
     // descriptors, so software GRO is what amortizes the shared stack work at

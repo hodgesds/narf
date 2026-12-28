@@ -27,9 +27,9 @@
 //!     model/serial, namespace EUI64/NGUID/UUID).
 
 use alloc::string::String;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -684,8 +684,9 @@ fn build_entry(
     // child registered as a device of its own, has its own queue.
     let window_of = parent_entry.filter(|p| {
         write_parent.is_none()
-            && backing_id
-                .is_some_and(|b| b == p.raw_id() || b == TcbArc::as_ptr(&p.dev).cast::<()>() as usize)
+            && backing_id.is_some_and(|b| {
+                b == p.raw_id() || b == TcbArc::as_ptr(&p.dev).cast::<()>() as usize
+            })
     });
     let knobs = window_of.map_or_else(
         || Arc::new(crate::knobs::QueueKnobs::new(disk)),

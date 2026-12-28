@@ -2112,7 +2112,6 @@ fn r8169_link_sample(status: u8) -> crate::publish::LinkSample {
     }
 }
 
-
 /// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
 struct RtlPm(Arc<RtlNic>);
 
@@ -2234,10 +2233,7 @@ fn publish_controller(dev: &Arc<RtlNic>, index: usize, name: &str) {
 
     // Device-PM registration (#793): system suspend fans out through
     // `RtlNic::suspend` / `RtlNic::resume` via the `DevicePmOps` impl.
-    narf_power::device_pm::register_device_pm_ops(
-        dev.ifname(),
-        TcbArc::new(RtlPm(dev.clone())),
-    );
+    narf_power::device_pm::register_device_pm_ops(dev.ifname(), TcbArc::new(RtlPm(dev.clone())));
 
     // Stage-4 registry (cap-gated)
     let auth = match narf_net::trusted_net_authority() {

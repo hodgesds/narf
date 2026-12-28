@@ -6,9 +6,9 @@
 //! frame crate owns the proc registry and installs the two hooks.
 
 use alloc::string::String;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 use core::fmt::Write;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 

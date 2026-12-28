@@ -21,12 +21,12 @@
 //! (`/sys/devices/virtual/block`), as Linux places dm, loop, zram and ram.
 
 use crate::tcb_map::{ArenaString, TcbMap};
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::scsi::PDT_CD_DVD;
 use narf_block::scsi_device::{self, ScsiInfo};

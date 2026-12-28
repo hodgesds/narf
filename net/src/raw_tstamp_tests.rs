@@ -10,9 +10,9 @@
 //! and `include/linux/skbuff.h` `skb_tx_timestamp`.
 
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;

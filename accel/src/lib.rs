@@ -90,7 +90,9 @@ pub mod registry {
 
     /// Withdraw this registration. Existing references must handle device removal.
     pub fn unregister(device: &TcbArc<dyn AccelDeviceTrait>) {
-        REGISTRY.lock().retain(|entry| !TcbArc::ptr_eq(entry, device));
+        REGISTRY
+            .lock()
+            .retain(|entry| !TcbArc::ptr_eq(entry, device));
     }
 
     pub fn list() -> Vec<TcbArc<dyn AccelDeviceTrait>> {

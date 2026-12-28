@@ -11,8 +11,8 @@
 //! `CONFIG_ZRAM_MEMORY_TRACKING`.
 
 use alloc::format;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::attr_mode::kobject_set_attr_mode;
 use super::{

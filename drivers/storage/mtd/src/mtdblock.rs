@@ -40,12 +40,12 @@
 //! goes, not on the last close.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc, TcbVec};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 
 use narf_block::registry::{
     register_block_device, unregister_block_device, BlockCaps, BlockDeviceSync, BlockIoError,

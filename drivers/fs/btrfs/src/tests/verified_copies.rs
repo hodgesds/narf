@@ -9,8 +9,8 @@
 //! scrub).
 
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockDeviceSync;
 use narf_filesystem::{FsError, FsInstance};

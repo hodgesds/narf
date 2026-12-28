@@ -8,11 +8,11 @@
 //! that can misbehave (QEMU's never do), and live I/O on QEMU's PIIX.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::scsi_device::{host_status, ScsiData, ScsiResult, ScsiTransport};
 use narf_block::{BlockDeviceSync, BlockIoError};

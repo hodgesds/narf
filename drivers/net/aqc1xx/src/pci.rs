@@ -21,9 +21,9 @@
 #![allow(dead_code)]
 
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_driver_runtime::{BusDevice, BusDeviceCap, Cap, Lock as IrqSafeSpinLock, Write};
 

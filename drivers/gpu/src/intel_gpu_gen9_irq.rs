@@ -1573,7 +1573,10 @@ pub(crate) fn install(
         return false;
     }
     *OWNER.lock() = Some(installed.clone());
-    narf_power::system_pm::register_async_system_pm(PM_NAME, narf_lib::tcb_arena::TcbArc::new(SystemPm));
+    narf_power::system_pm::register_async_system_pm(
+        PM_NAME,
+        narf_lib::tcb_arena::TcbArc::new(SystemPm),
+    );
     // DRIVER_2: display IRQ service on this GPU's registers; the
     // HPD pass it may run is the same one the scoped HPD drain runs.
     let _ =

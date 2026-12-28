@@ -18,8 +18,8 @@
 //! Each hold is bounded, so a serialised (correct) driver, in which the
 //! awaited peer never arrives, passes after the timeout instead of hanging.
 
+use narf_lib::tcb_arena::TcbArc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use narf_lib::tcb_arena::{TcbArc};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;

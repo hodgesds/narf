@@ -35,8 +35,8 @@
 
 extern crate alloc;
 
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::registry::{BlockDeviceSync, BlockIoError};
 

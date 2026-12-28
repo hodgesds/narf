@@ -30,10 +30,10 @@
 //! the request's result.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::string::{String, ToString};
-use alloc::sync::{Arc};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_lib::sync::IrqSafeSpinLock;
 

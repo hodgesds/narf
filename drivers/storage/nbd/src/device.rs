@@ -16,11 +16,11 @@
 //! when netlink made it.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::killable::interruptible;
 use narf_filesystem::stream_socket::KeptSocket;

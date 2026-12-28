@@ -11,8 +11,8 @@
 //! free 2 MiB buddy block they skip, as the memory crate's hugetlb smokes do.
 
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_memory::hugepage::{alloc_hugepage_2m, charge_hugetlb_cgroup, free_hugepage, HugeSize};

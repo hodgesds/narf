@@ -7,10 +7,10 @@
 //! LVM logical volume is made of.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::{
     parse_sector, split_args, Discards, Span, StatusType, TableDevice, Target, TargetContext,

@@ -6,13 +6,13 @@
 //! the RTC is programmed for, and when the suspend is refused.
 
 use super::*;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_filesystem::rtc_class::RtcHardware;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_time::hrtimer::{
     clock_now, hrtimer_cancel, hrtimer_start_range_ns, ClockId, HrTimer, HrtimerMode,
     HrtimerRestart,

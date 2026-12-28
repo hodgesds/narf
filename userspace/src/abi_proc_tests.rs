@@ -64,9 +64,8 @@ fn smoke_process_storage_io() -> TestResult {
                         "task-io-testp1",
                         "task-io-test",
                         narf_lib::tcb_arena::TcbArc::new(
-                            narf_block::partition::PartitionBlockDevice::new(
-                            backing, 1, 8,
-                        )),
+                            narf_block::partition::PartitionBlockDevice::new(backing, 1, 8),
+                        ),
                         None,
                     );
                     let part = narf_block::find_block_device("task-io-testp1")

@@ -18,8 +18,8 @@
 //! the last one goes builds a fresh instance from disk.
 
 use alloc::sync::{Arc, Weak};
-use narf_lib::tcb_arena::{TcbArc, TcbVec, TcbWeak};
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::{TcbArc, TcbVec, TcbWeak};
 
 use narf_block::{BlockDeviceSync, DiskIdentity, SyncBlock};
 use narf_driver_runtime::DomainId;

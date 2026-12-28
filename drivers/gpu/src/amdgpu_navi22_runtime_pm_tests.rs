@@ -10,12 +10,12 @@
 //! and PCI function are models.
 
 use super::*;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicU8;
 use narf_bus::pci::{PciError, PciPowerState};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 use narf_power::runtime_pm::{ManualEnv, RpmOk, RpmStatus};
 use narf_power::runtime_pm_pci::{register_with_io, PciPmIo};
 

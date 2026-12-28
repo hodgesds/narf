@@ -52,8 +52,8 @@
 extern crate alloc;
 
 use core::fmt::Write as _;
-use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::sync::Arc;
 use narf_driver_runtime::{
@@ -1846,7 +1846,6 @@ impl narf_power::device_pm::DevicePmOps for Tg3Nic {
     }
 }
 
-
 /// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
 struct Tg3Pm(Arc<Tg3Nic>);
 
@@ -1953,10 +1952,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // interface name. There is no tg3 detach path to withdraw the
     // entry from yet — the CONTROLLER slot is never drained either,
     // so the entry lives as long as the device does.
-    narf_power::device_pm::register_device_pm_ops(
-        dev.ifname(),
-        TcbArc::new(Tg3Pm(dev.clone())),
-    );
+    narf_power::device_pm::register_device_pm_ops(dev.ifname(), TcbArc::new(Tg3Pm(dev.clone())));
 
     // Stage-4 registry (cap-gated)
     let auth = match narf_net::trusted_net_authority() {

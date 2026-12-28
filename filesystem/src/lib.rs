@@ -78,7 +78,7 @@
 
 extern crate alloc;
 use crate::tcb_map::{ArenaString, TcbMap};
-use narf_lib::tcb_arena::{TcbArc};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 pub mod bluetooth;

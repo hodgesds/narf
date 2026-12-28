@@ -33,10 +33,10 @@
 //! field layouts.
 
 use alloc::string::String;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_aml::eval::evaluate_method;
 use narf_aml::Value;

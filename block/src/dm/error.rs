@@ -7,9 +7,9 @@
 //! partial volume with it, and `dmsetup wipe_table` a device's whole table.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::zero::any_discard;
 use super::{

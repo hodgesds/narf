@@ -124,8 +124,8 @@ pub mod irq;
 /// and the register program for a requested MTU. Pure — no MMIO.
 pub(crate) mod mtu;
 use core::mem::ManuallyDrop;
-use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::AtomicBool;
+use narf_lib::tcb_arena::TcbArc;
 pub mod offload;
 pub mod pm;
 pub mod ptp;
@@ -2692,10 +2692,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // is no i40e detach path to withdraw the entry from yet — the
     // CONTROLLERS table is never drained either, so the entry lives
     // as long as the PF does.
-    narf_power::device_pm::register_device_pm_ops(
-        nic.ifname(),
-        TcbArc::new(I40ePm(nic.clone())),
-    );
+    narf_power::device_pm::register_device_pm_ops(nic.ifname(), TcbArc::new(I40ePm(nic.clone())));
 
     // Every PF is published under its own name. The X710 presents one
     // PF per port and the MS-03 has two, so this is the difference

@@ -56,8 +56,8 @@
 //! only when probe programmed it (`narf.intel.pp_divisor=1`).
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::SharedRegistryLock;
 use narf_power::system_pm::SystemSleepState;

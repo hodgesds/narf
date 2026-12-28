@@ -34,9 +34,9 @@
 extern crate alloc;
 
 use alloc::string::{String, ToString};
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 

@@ -5,11 +5,11 @@
 //! Raw device-mapper crypt-target compatibility and guard regressions.
 
 use super::{DmCryptError, DmCryptParams, EncryptedBlockDevice};
-use narf_lib::tcb_arena::{TcbArc};
 use crate::{BlockDeviceSync, BlockIoError};
 use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{assert::current_domain, id::DomainId};
 
 struct MemoryDisk {

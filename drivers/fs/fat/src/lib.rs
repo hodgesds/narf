@@ -34,7 +34,7 @@
 extern crate alloc;
 
 use narf_driver_macros::narf_driver;
-use narf_lib::tcb_arena::{TcbArc};
+use narf_lib::tcb_arena::TcbArc;
 
 #[cfg(feature = "builtin")]
 pub mod bootlog;
@@ -223,7 +223,9 @@ pub fn register_initcalls() {
 /// Errors bubble up unchanged so the root-mount walker can log the
 /// reason and try the next candidate device.
 #[cfg(feature = "builtin")]
-fn fat_factory(dev: TcbArc<dyn narf_block::BlockDeviceSync>) -> Result<Arc<dyn FsInstance>, FsError> {
+fn fat_factory(
+    dev: TcbArc<dyn narf_block::BlockDeviceSync>,
+) -> Result<Arc<dyn FsInstance>, FsError> {
     use narf_block::SyncBlock;
 
     // SyncBlock::new returns Arc<SyncBlock> — exactly the

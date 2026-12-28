@@ -23,7 +23,7 @@
 extern crate alloc;
 
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::{TcbArc};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::{BlockDeviceSync, SyncBlock};
 use narf_filesystem::{FsError, FsInstance};

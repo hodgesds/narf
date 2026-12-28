@@ -33,10 +33,10 @@
 //! blocked by cgroup policies". Only a fork is ([`ControllerState::can_fork`]).
 
 use alloc::string::String;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;

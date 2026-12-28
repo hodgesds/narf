@@ -911,7 +911,12 @@ impl<T> TcbArc<T> {
         // SAFETY: caller contract; data sits `offset` bytes
         // into its inner block.
         unsafe {
-            NonNull::new_unchecked(data.cast::<u8>().sub(offset).cast::<TcbArcInner<T>>().cast_mut())
+            NonNull::new_unchecked(
+                data.cast::<u8>()
+                    .sub(offset)
+                    .cast::<TcbArcInner<T>>()
+                    .cast_mut(),
+            )
         }
     }
 

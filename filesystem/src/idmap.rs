@@ -28,11 +28,11 @@
 //! -1, and lets a new file inherit it.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::posix_acl::{
     PosixAcl, ACL_GROUP, ACL_USER, XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT,

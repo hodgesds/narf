@@ -170,7 +170,8 @@ pub trait PowerSource: Send + Sync {
     fn name(&self) -> &'static str;
 }
 
-static SOURCES: IrqSafeSpinLock<TcbVec<TcbArc<dyn PowerSource>>> = IrqSafeSpinLock::new(TcbVec::new());
+static SOURCES: IrqSafeSpinLock<TcbVec<TcbArc<dyn PowerSource>>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 pub fn register_source(source: TcbArc<dyn PowerSource>) {
     SOURCES.lock().push(source);
@@ -648,12 +649,12 @@ pub fn register_initcalls() {
 }
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_capabilities::{Cap, CapKind, CapType, Grant};
 use narf_lib::sync::IrqSafeSpinLock;

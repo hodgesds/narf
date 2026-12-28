@@ -44,12 +44,12 @@
 //! modelled (NARF has no clock framework; firmware leaves them on).
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::rtc_class::{self, errno::ERANGE, RtcHardware};
 use narf_firmware_fdt::{self as fdt, Cells};

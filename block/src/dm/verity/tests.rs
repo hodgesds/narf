@@ -7,10 +7,10 @@
 //! (Documentation/admin-guide/device-mapper/verity.rst) outside the kernel.
 
 use alloc::format;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::string::{String, ToString};
-use alloc::sync::{Arc};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_crypto::api;
 use narf_kernel_test::{kernel_test_in, TestResult};

@@ -14,8 +14,8 @@
 //! constructor, which hands back views over one shared core. This module
 //! does exactly those calls, minus attaching the result to a VFS mount tree.
 
+use narf_lib::tcb_arena::TcbArc;
 use std::collections::BTreeMap;
-use narf_lib::tcb_arena::{TcbArc};
 use std::sync::Arc;
 
 use narf_block::disk_policy::{self, DiskPolicy};

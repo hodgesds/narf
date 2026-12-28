@@ -7,8 +7,8 @@
 //! Accelerator registrations backed by a module's owner-scoped PCI token.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc};
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_accel::{
     device::{AccelFeatures, AccelId, AccelKind},

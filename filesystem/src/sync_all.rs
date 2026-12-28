@@ -31,9 +31,9 @@
 //! sync: do that yourself before calling this").
 
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 /// [`sync_all`] passes started this boot.
 static RUNS: AtomicU64 = AtomicU64::new(0);

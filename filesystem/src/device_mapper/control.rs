@@ -13,11 +13,11 @@
 //! [`BUFFER_FULL`] and the caller retries with a larger area.
 
 use super::*;
-use narf_lib::tcb_arena::{TcbArc};
 use crate::{IoctlContext, Mode, Stat};
 use core::sync::atomic::AtomicBool;
 use narf_block::dm::{self, StatusType, TableBuilder};
 use narf_block::dm_crypt::errno;
+use narf_lib::tcb_arena::TcbArc;
 use zeroize::{Zeroize, Zeroizing};
 
 /// `sizeof(struct dm_ioctl)`: where the data area starts.

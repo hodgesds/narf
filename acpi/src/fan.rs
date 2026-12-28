@@ -29,7 +29,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use narf_lib::tcb_arena::{TcbArc};
+use narf_lib::tcb_arena::TcbArc;
 
 // ── _FST decoder ──────────────────────────────────────────────────
 

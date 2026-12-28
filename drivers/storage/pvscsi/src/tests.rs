@@ -8,12 +8,12 @@
 //! misbehave (QEMU's never times out), and live I/O on QEMU's `pvscsi`.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::{BlockDeviceSync, BlockIoError, BlockOp, BlockRequest, QosHint};
 use narf_drivers_storage_core::scsi_cmd::{DataDir, HostStatus, Payload, ScsiCmd, ScsiResult};

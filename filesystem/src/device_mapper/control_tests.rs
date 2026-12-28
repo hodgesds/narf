@@ -6,10 +6,10 @@
 //! live reload and resize, suspension, events, deferred removal.
 
 use super::*;
-use narf_lib::tcb_arena::{TcbArc};
 use crate::uevent::{UeventAction, UeventEnv, UeventReader};
 use narf_block::dm::devt_text;
 use narf_block::{disk_policy as policy, registry};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Two disks of 1024 sectors, each sector filled with its own number, in an
 /// otherwise empty registry.

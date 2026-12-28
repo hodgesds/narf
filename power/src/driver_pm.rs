@@ -12,15 +12,12 @@ use crate::{
     runtime_pm::{RpmError, RpmFuture, RpmStatus, RuntimePmDevice, RuntimePmOps, SchedulerEnv},
     system_pm::{AsyncSystemPm, SystemPmFuture},
 };
-use alloc::{
-    boxed::Box,
-    sync::Arc,
-};
+use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::{AtomicBool, Ordering};
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 /// Driver event ABI shared by built-in and module NICs. 0: may autosuspend

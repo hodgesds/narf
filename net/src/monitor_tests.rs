@@ -4,10 +4,10 @@
 
 //! Raw monitor capture, bound-hook invalidation and namespace ownership.
 use crate::iface::{self, LinkLayer, MonitorRxToken};
-use narf_lib::tcb_arena::{TcbArc};
 use crate::raw_sock::{self, PacketSock};
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 struct Fixture {
     name: String,
@@ -20,7 +20,12 @@ impl Fixture {
             socks: Vec::new(),
         }
     }
-    fn bind(&mut self, ns: u64, kind: u32, protocol: u16) -> Result<TcbArc<PacketSock>, &'static str> {
+    fn bind(
+        &mut self,
+        ns: u64,
+        kind: u32,
+        protocol: u16,
+    ) -> Result<TcbArc<PacketSock>, &'static str> {
         let sock = PacketSock::create(ns, kind, 0, 212992);
         let index = iface::ifindex_of(&self.name).ok_or("monitor fixture index")?;
         sock.bind(None, index as i32, protocol.to_be())

@@ -15,7 +15,6 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -24,6 +23,7 @@ use core::future::Future;
 use core::pin::{pin, Pin};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_bus::opp::OppTable;
 use narf_filesystem::sysfs::{get_or_create_child, get_root, Kobject};
@@ -442,7 +442,11 @@ fn smoke_devfreq_governor_switching() -> TestResult {
         ) -> DevfreqFuture<'a, u64> {
             Box::pin(async { Ok(200 * MHZ) })
         }
-        fn event_handler<'a>(&'a self, df: &'a TcbArc<Devfreq>, e: GovEvent) -> DevfreqFuture<'a, ()> {
+        fn event_handler<'a>(
+            &'a self,
+            df: &'a TcbArc<Devfreq>,
+            e: GovEvent,
+        ) -> DevfreqFuture<'a, ()> {
             Box::pin(async move {
                 match e {
                     GovEvent::Start => df.update_devfreq().await,

@@ -24,8 +24,8 @@
 //! disk before the bus context and module text go away; [`retire_token`]
 //! does the same for one device when the bus retires its context.
 
-use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::registry::{BlockCaps, BlockDeviceSync, BlockIoError};
 use narf_lib::sync::IrqSafeSpinLock;

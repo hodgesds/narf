@@ -72,7 +72,6 @@
 //! see the boot-time audit in `docs/BOOTING_ON_CACHYOS.md`.
 
 use crate::stats::{Accounting, Operation};
-use narf_lib::tcb_arena::{TcbArc};
 use crate::tcb_map::ArenaString;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -80,6 +79,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;

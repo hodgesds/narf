@@ -47,9 +47,9 @@
 //! and cryptsetup see the failure they would on Linux.
 
 use alloc::format;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_crypto::api::{self, CryptoError, Dir, HashTfm, SkcipherTfm};
 use narf_crypto::md5::Md5;

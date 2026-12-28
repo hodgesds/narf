@@ -82,7 +82,6 @@
 pub mod dirty_throttle;
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::Future;
@@ -91,6 +90,7 @@ use core::sync::atomic::{
     AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering,
 };
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_lib::mutex::Mutex;
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
@@ -885,7 +885,8 @@ impl core::fmt::Debug for BackingDevInfo {
 /// fs-module domain; sync/reclaim walk it from FRAME/foreign
 /// domains. `TcbArc<BackingDevInfo>` payloads are the public
 /// escaping-Arc remainder; their lists/name are arena below.
-static BDI_LIST: IrqSafeSpinLock<TcbVec<TcbArc<BackingDevInfo>>> = IrqSafeSpinLock::new(TcbVec::new());
+static BDI_LIST: IrqSafeSpinLock<TcbVec<TcbArc<BackingDevInfo>>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 static BDI_WQ: AtomicPtr<Workqueue> = AtomicPtr::new(core::ptr::null_mut());
 

@@ -7,7 +7,7 @@
 //! states it may be set in, and what setting it does.
 
 use alloc::string::String;
-use narf_lib::tcb_arena::{TcbArc};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::main::{
     bond_change_active_slave, bond_enslave, bond_release_one, bond_select_active_slave,

@@ -90,12 +90,12 @@ impl AcmDescriptor {
 // ── Live driver: discovery + bind + bulk-IN pump ──────────────────
 
 extern crate alloc;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::cdc::{CDC_SUBCLASS_ACM, USB_CLASS_CDC_COMM, USB_CLASS_CDC_DATA};
 use crate::serial::port::{apply_plan, ControlTransport, ControlXfer};

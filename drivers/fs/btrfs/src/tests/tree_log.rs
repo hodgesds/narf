@@ -8,9 +8,9 @@
 //! follows drops the log, and the cases the log does not carry commit.
 
 use super::commit_handover::{crash_image, poll_n, HoldWriteOut};
-use narf_lib::tcb_arena::{TcbArc};
 use super::*;
 use narf_filesystem::{DirOps, FileOps, FsInstance};
+use narf_lib::tcb_arena::TcbArc;
 
 type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
 

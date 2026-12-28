@@ -170,12 +170,12 @@ use crate::{
     queue::{Queue, COUNT},
 };
 use alloc::{sync::Arc, vec::Vec};
-use narf_lib::tcb_arena::{TcbArc, TcbVec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use narf_bus::{enable_msix, map_bar_control, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
 use narf_ipc::{channel, Consumer, Producer};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 use narf_net::{Frame, OffloadCapabilities, TxMeta, RX_RING_N, TX_RING_N};
 
 const STOPPED: u8 = 0;
@@ -2071,7 +2071,6 @@ impl narf_power::device_pm::DevicePmOps for Igc {
         Ok(())
     }
 }
-
 
 /// Arena-backed `DevicePmOps` handle; the controller stays driver-private.
 struct IgcPm(Arc<Igc>);

@@ -19,10 +19,10 @@ use crate::{
     intel_gpu_rcs::{GgttArena, SharedArena},
 };
 use alloc::{boxed::Box, sync::Arc};
-use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Read, Write};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_power::runtime_pm::{RpmError, RpmFuture, RpmStatus, RuntimePmOps, SchedulerEnv};
 

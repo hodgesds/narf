@@ -19,7 +19,6 @@ use narf_net::sock_tstamp::{
     TstampSkb,
 };
 
-
 /// Arena-backed `ErrQueue` handle for a socket: the timestamping state
 /// holds a `TcbWeak` to this, and this holds the socket weakly, so
 /// neither side keeps the other alive.

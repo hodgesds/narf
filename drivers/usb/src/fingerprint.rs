@@ -626,7 +626,10 @@ impl narf_power::system_pm::AsyncSystemPm for FpSystemPm {
 /// crate's Stage::Subsys initcalls; registration is idempotent
 /// on the hook name.
 pub fn register_pm() {
-    narf_power::system_pm::register_async_system_pm("usb-fp", narf_lib::tcb_arena::TcbArc::new(FpSystemPm));
+    narf_power::system_pm::register_async_system_pm(
+        "usb-fp",
+        narf_lib::tcb_arena::TcbArc::new(FpSystemPm),
+    );
 }
 
 /// Registry probe that never claims: fingerprint binds through

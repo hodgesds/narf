@@ -7,7 +7,6 @@
 //! waits drain RX themselves and never depend on another executor task.
 
 use super::connection::{Beacon, Connection};
-use narf_lib::tcb_arena::TcbArc;
 use super::progress::{PendingTx, Transmit, Work};
 use super::{runtime::Hardware, scan_api, station_api};
 use alloc::{
@@ -23,6 +22,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 use narf_ipc::{Consumer, Producer};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use narf_wireless::{

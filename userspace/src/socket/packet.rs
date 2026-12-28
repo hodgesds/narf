@@ -133,9 +133,7 @@ impl SocketFile {
         *self.state.lock() = SocketState::Packet { sock };
     }
 
-    pub(crate) fn packet_sock(
-        &self,
-    ) -> Option<narf_lib::tcb_arena::TcbArc<PacketSock>> {
+    pub(crate) fn packet_sock(&self) -> Option<narf_lib::tcb_arena::TcbArc<PacketSock>> {
         match &*self.state.lock() {
             SocketState::Packet { sock } => Some(sock.clone()),
             _ => None,

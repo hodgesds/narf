@@ -32,11 +32,11 @@
 //!   overwrite.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc, TcbVec};
 use alloc::sync::{Arc, Weak};
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 
 use narf_block::{BlockDeviceSync, SyncBlock};
 use narf_driver_runtime::DomainId;

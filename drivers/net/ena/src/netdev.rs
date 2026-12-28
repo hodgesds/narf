@@ -11,11 +11,11 @@
 //! and the stack's way to the transmit queues.
 
 use alloc::string::String;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::{BusDevice, BusDeviceCap, ProbeError};
 use narf_capabilities::{Cap, Write};
@@ -649,7 +649,6 @@ impl narf_net::watchdog::NetdevWatchdog for Port {
     }
 }
 
-
 /// Arena-backed `DevicePmOps` handle; the device stays driver-private.
 struct EnaPm(Arc<Port>);
 
@@ -869,10 +868,7 @@ pub fn publish_port(port: &Arc<Port>, bus_info: String) {
         &name,
         Arc::new(EnaXdp(Arc::downgrade(port))),
     );
-    narf_power::device_pm::register_device_pm_ops(
-        &name,
-        TcbArc::new(EnaPm(port.clone())),
-    );
+    narf_power::device_pm::register_device_pm_ops(&name, TcbArc::new(EnaPm(port.clone())));
     if let Some(auth) = narf_net::trusted_net_authority().and_then(|a| a.derive().ok()) {
         let _ = narf_net::registry().register(&auth, Nic(port.clone()));
     }

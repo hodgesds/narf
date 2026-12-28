@@ -1897,7 +1897,6 @@ impl ForcedethNic {
     }
 }
 
-
 /// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
 struct ForcedethPm(Arc<ForcedethNic>);
 

@@ -75,13 +75,13 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::string::String;
-use alloc::sync::{Arc};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_bus::opp::{Opp, OppError, OppEvent, OppTable};
 use narf_filesystem::FsError;
@@ -329,7 +329,11 @@ pub trait Governor: Send + Sync {
     /// the frequency the governor wants.
     fn get_target_freq<'a>(&'a self, g: &'a DevfreqGuard<'a>, hint: u64) -> DevfreqFuture<'a, u64>;
     /// `event_handler`, without the device lock (the handler takes it).
-    fn event_handler<'a>(&'a self, df: &'a TcbArc<Devfreq>, event: GovEvent) -> DevfreqFuture<'a, ()>;
+    fn event_handler<'a>(
+        &'a self,
+        df: &'a TcbArc<Devfreq>,
+        event: GovEvent,
+    ) -> DevfreqFuture<'a, ()>;
 }
 
 /// `struct devfreq_stats`.
@@ -523,7 +527,8 @@ fn same_governor(a: &TcbArc<dyn Governor>, b: &TcbArc<dyn Governor>) -> bool {
 /// `devfreq_list`, oldest first (Linux prepends; its walks are mirrored).
 static DEVICES: IrqSafeSpinLock<TcbVec<TcbArc<Devfreq>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// `devfreq_governor_list`, newest first (`list_add`).
-static GOVERNORS: IrqSafeSpinLock<TcbVec<TcbArc<dyn Governor>>> = IrqSafeSpinLock::new(TcbVec::new());
+static GOVERNORS: IrqSafeSpinLock<TcbVec<TcbArc<dyn Governor>>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 /// `devfreq_list_lock`'s serialising role (see the module docs).
 static LIST_LOCK: Mutex<()> = Mutex::new(());
 static INIT: narf_lib::sync::Once = narf_lib::sync::Once::new();

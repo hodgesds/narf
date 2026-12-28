@@ -1764,7 +1764,6 @@ fn rtl8126_link_sample_with_phy(device: &Rtl8126Nic, status: u8) -> crate::publi
     }
 }
 
-
 /// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
 struct Rtl8126Pm(Arc<Rtl8126Nic>);
 

@@ -29,12 +29,12 @@
 //! those gates.
 
 use alloc::string::String;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 use narf_crypto::api::Dir;
 use narf_lib::assert::current_domain;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use zeroize::Zeroizing;
 
 use crate::dm_crypt::{CryptEngine, CryptFeatures, CryptOptions, CryptTableInfo, CtrError};

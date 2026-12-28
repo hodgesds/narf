@@ -18,7 +18,6 @@
 //! name and DM UUID cryptsetup would give it), so the installed system's
 //! cryptsetup sees the volume as already active and udev names it.
 use crate::tcb_map::TcbMap;
-use narf_lib::tcb_arena::{TcbArc};
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture};
 use alloc::{
     boxed::Box,
@@ -34,6 +33,7 @@ use narf_block::{
     encrypted::EncryptedBlockDevice,
     registry::{BlockDeviceSync, BlockIoError},
 };
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 

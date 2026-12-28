@@ -11,11 +11,11 @@
 //! `ethtool` asks for.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::pci::cmd;
 use narf_bus::{BusDevice, BusDeviceCap, ProbeError};
@@ -245,7 +245,6 @@ impl AsyncSystemPm for Port {
         })
     }
 }
-
 
 /// Arena-backed PM handle; the port stays driver-private.
 struct PortPm(Arc<Port>);
@@ -732,14 +731,8 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
     iface::set_driver_info(&name, "e100", None, bus_info);
     let _ = iface::set_device_control(&name, port.clone());
     let _ = iface::set_software_gro(&name, true);
-    narf_power::device_pm::register_device_pm_ops(
-        &name,
-        TcbArc::new(PortPm(port.clone())),
-    );
-    narf_power::system_pm::register_async_system_pm(
-        &name,
-        TcbArc::new(PortPm(port.clone())),
-    );
+    narf_power::device_pm::register_device_pm_ops(&name, TcbArc::new(PortPm(port.clone())));
+    narf_power::system_pm::register_async_system_pm(&name, TcbArc::new(PortPm(port.clone())));
     iface::install_rx_drain(drain);
     if let Some(auth) = narf_net::trusted_net_authority().and_then(|a| a.derive().ok()) {
         let _ = narf_net::registry().register(&auth, Nic(port.clone()));

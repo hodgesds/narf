@@ -12,9 +12,9 @@
 //! the target per slave: balance-rr, active-backup, balance-xor, broadcast.
 
 use alloc::collections::BTreeSet;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_scheduler::narf_time::timer::{jiffies, msecs_to_jiffies};
 

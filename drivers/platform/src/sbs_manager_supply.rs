@@ -13,11 +13,11 @@ use super::{
     CMD_SELECTOR_STATE,
 };
 use alloc::{format, string::String, sync::Arc};
-use narf_lib::tcb_arena::TcbArc;
 use narf_filesystem::sysfs::{
     acpi_bus, class_glue, kobject_add_attr, kobject_add_fallible_attr, kobject_add_uevent_attr,
     Kobject,
 };
+use narf_lib::tcb_arena::TcbArc;
 use narf_power::{register_source, PowerSource, PowerSourceType};
 
 /// `BatterySystemStateCont()` (Linux `SBSM_CMD_BATSYSSTATECONT`).

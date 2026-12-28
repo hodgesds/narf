@@ -48,7 +48,6 @@
 //! `set_offset`, which neither rtc-cmos nor rtc-pl031 has.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -57,6 +56,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::readiness::Readiness;
@@ -1454,7 +1454,9 @@ pub fn __set_clock_for_test(clock: Option<fn() -> i64>) {
 /// Swap the registered hardware without starting the worker or touching
 /// sysfs, returning the previous one; resets the timers and the rates.
 #[doc(hidden)]
-pub fn __swap_hardware_for_test(hw: Option<TcbArc<dyn RtcHardware>>) -> Option<TcbArc<dyn RtcHardware>> {
+pub fn __swap_hardware_for_test(
+    hw: Option<TcbArc<dyn RtcHardware>>,
+) -> Option<TcbArc<dyn RtcHardware>> {
     let mut core = CORE.lock();
     core.aie = Timer::default();
     core.uie = Timer::default();

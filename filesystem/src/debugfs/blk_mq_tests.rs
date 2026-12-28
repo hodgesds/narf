@@ -7,9 +7,9 @@
 //! the debugfs `DirOps` / `FileOps` surface.
 
 use alloc::string::String;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use alloc::vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::queue::{ready_completion, BoxedCancel, BoxedCompletion, BoxedResult};
 use narf_block::registry::BlockDeviceSync;

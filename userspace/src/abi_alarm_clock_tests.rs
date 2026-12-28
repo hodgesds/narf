@@ -68,9 +68,10 @@ impl RtcHardware for FakeRtc {
 
 /// Run `body` on a machine whose RTC can wake it, or cannot.
 pub(crate) fn with_rtc<R>(can_wake: bool, body: impl FnOnce() -> R) -> R {
-    let old = rtc_class::__swap_hardware_for_test(Some(narf_lib::tcb_arena::TcbArc::new(FakeRtc {
-        can_wake,
-    })));
+    let old =
+        rtc_class::__swap_hardware_for_test(Some(narf_lib::tcb_arena::TcbArc::new(FakeRtc {
+            can_wake,
+        })));
     let result = body();
     rtc_class::__swap_hardware_for_test(old);
     result

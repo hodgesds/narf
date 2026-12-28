@@ -94,7 +94,6 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use async_trait::async_trait;
@@ -102,6 +101,7 @@ use core::future::Future;
 use core::pin::pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 use narf_tpm::{TpmDevice, TpmError as HighLevelTpmError, TpmInfo};
 
 use narf_lib::mutex::{Mutex, MutexGuard};
@@ -1563,7 +1563,10 @@ pub fn try_init_default() {
         narf_power::system::register_shutdown_hook("tpm", tpm_shutdown_hook);
         // System sleep: the chip saves its state and takes no command
         // until the resume (Linux `crb_pm` / `tpm_tis_pm`).
-        narf_power::device_pm::register_device_pm_ops("tpm", TcbArc::new(TpmPm { dev: dev.clone() }));
+        narf_power::device_pm::register_device_pm_ops(
+            "tpm",
+            TcbArc::new(TpmPm { dev: dev.clone() }),
+        );
         *TPM.lock() = Some(dev);
     }
 }

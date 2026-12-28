@@ -20,9 +20,9 @@
 //! Linux validates them. A re-registered disk starts from its own defaults.
 
 use alloc::format;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::string::{String, ToString};
-use alloc::sync::{Arc};
+use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_block::knobs::{DeviceLimits, Feature, KnobError, QueueKnobs, Scheduler};
 use narf_block::mq_deadline::Tunable;
@@ -173,7 +173,11 @@ fn add_scheduler_attr(
 
 /// `queue/iosched/` (`elv_register_queue`): the settings of the disk's
 /// scheduler, while it has one.
-fn update_iosched(queue: &Arc<Kobject>, dev: &TcbWeak<dyn BlockDeviceSync>, knobs: &Arc<QueueKnobs>) {
+fn update_iosched(
+    queue: &Arc<Kobject>,
+    dev: &TcbWeak<dyn BlockDeviceSync>,
+    knobs: &Arc<QueueKnobs>,
+) {
     /// Of two stores at once, the later one here sees both choices made.
     static UPDATE: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
     let _guard = UPDATE.lock();

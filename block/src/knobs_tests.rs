@@ -7,11 +7,11 @@
 //! records every request it is given and completes queued ones when told.
 
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_capabilities::{Cap, Read};
 use narf_io::DmaBuffer;

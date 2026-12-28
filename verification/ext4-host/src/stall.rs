@@ -32,8 +32,8 @@
 //! After every phase the image is unmounted and checked with `e2fsck`, and
 //! the files read back with `debugfs`.
 
+use narf_lib::tcb_arena::TcbArc;
 use std::sync::{Arc, Condvar, Mutex};
-use narf_lib::tcb_arena::{TcbArc};
 use std::time::Duration;
 
 use narf_block::{BlockCaps, BlockDeviceSync, BlockIoError};

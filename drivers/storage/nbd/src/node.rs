@@ -12,10 +12,10 @@
 //! an open count. It is there whether the device is connected or not.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::registry::{BlockDeviceSync, BlockIoError};
 use narf_filesystem::devfs::{linux_makedev, register_provider, DeviceProvider};

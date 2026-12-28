@@ -8,8 +8,8 @@
 //! write goes through the `narf.disks` guard, as on a boot) and mounted with
 //! the named `ext4` constructor the root path and fstab mounts use.
 
+use narf_lib::tcb_arena::TcbArc;
 use std::sync::Arc;
-use narf_lib::tcb_arena::{TcbArc};
 
 use narf_block::disk_policy::{self, DiskPolicy};
 use narf_block::BlockDeviceSync;

@@ -5,7 +5,7 @@
 //! The structure of tree nodes (Linux `fs/btrfs/tree-checker.c`).
 
 use super::*;
-use narf_lib::tcb_arena::{TcbArc};
+use narf_lib::tcb_arena::TcbArc;
 
 const SECTOR: u64 = 4096;
 /// Where the hand-made trees of [`trees`] begin.

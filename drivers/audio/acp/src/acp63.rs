@@ -13,7 +13,6 @@ use crate::{
     native_pcm::Ring,
 };
 use alloc::{boxed::Box, sync::Arc};
-use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_bus::{BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
@@ -23,6 +22,7 @@ use narf_drivers_sound::{
     SoundError,
 };
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_time::Deadline;
 
 pub const VENDOR: u16 = crate::codec::VENDOR;

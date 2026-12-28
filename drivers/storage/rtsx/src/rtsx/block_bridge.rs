@@ -51,9 +51,9 @@
 //! - MMC cards / HS200 tuning — this bridge serves SD cards only.
 
 use alloc::format;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::registry::{
     register_block_device, unregister_block_device, BlockDeviceSync, BlockIoError,

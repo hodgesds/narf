@@ -14,7 +14,7 @@
 //! belongs in a `drivers/virtio/blk` test module rather than block/.
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::tcb_arena::{TcbArc};
+use narf_lib::tcb_arena::TcbArc;
 
 fn smoke_block_encrypted_round_trip() -> TestResult {
     use crate::encrypted::{DmCryptParams, EncryptedBlockDevice};
@@ -97,13 +97,15 @@ fn smoke_block_encrypted_round_trip() -> TestResult {
         // #1005: slot-wrapped format/open round-trips through the
         // slot service; an unformatted device refuses to open.
         assert!(
-            EncryptedBlockDevice::open(inner.clone() as TcbArc<dyn BlockDeviceSync>, &slot).is_err(),
+            EncryptedBlockDevice::open(inner.clone() as TcbArc<dyn BlockDeviceSync>, &slot)
+                .is_err(),
             "unformatted slot open must refuse"
         );
         EncryptedBlockDevice::format(inner.clone() as TcbArc<dyn BlockDeviceSync>, &slot)
             .expect("slot format");
-        let slot_enc = EncryptedBlockDevice::open(inner.clone() as TcbArc<dyn BlockDeviceSync>, &slot)
-            .expect("slot open");
+        let slot_enc =
+            EncryptedBlockDevice::open(inner.clone() as TcbArc<dyn BlockDeviceSync>, &slot)
+                .expect("slot open");
         assert_eq!(slot_enc.key_len(), 64);
         // The round trip itself uses an explicit test key through the
         // real raw-key constructor, same 8-LBA data offset as before.

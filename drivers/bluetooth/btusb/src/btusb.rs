@@ -70,10 +70,10 @@
 extern crate alloc;
 
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bluetooth::btusb_quirks::USB_CLASS_VENDOR_SPEC;
 use narf_bluetooth::controller::ControllerInfo;

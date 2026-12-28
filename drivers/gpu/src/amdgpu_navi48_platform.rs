@@ -5,7 +5,6 @@
 //! One retained Navi48 firmware owner, entered by the framebuffer boot handoff.
 //! Preparation is read-only; the caller stops CPU writers before entering it.
 use crate::amdgpu_dcn401_dml as dml;
-use narf_lib::tcb_arena::TcbArc;
 use crate::amdgpu_dcn401_otg::SurfaceFormat;
 use crate::amdgpu_navi48_display as display;
 use crate::suspend_transition;
@@ -16,6 +15,7 @@ use core::ops::Range;
 use narf_capabilities::{Cap, Read};
 use narf_graphics_driver::generic::GenericFb;
 use narf_lib::mutex::SharedMutex;
+use narf_lib::tcb_arena::TcbArc;
 #[path = "amdgpu_navi48_client_draw.rs"]
 mod client_draw;
 #[path = "amdgpu_navi48_client_shader.rs"]

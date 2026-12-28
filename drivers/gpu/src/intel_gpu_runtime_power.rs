@@ -10,13 +10,13 @@
 //! selection is distinct from live active/suspended state and callback errors.
 
 use alloc::{format, string::String, sync::Arc};
-use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_filesystem::{
     sysfs::{get_or_create_child, kobject_add_attr, kobject_add_writable_attr, Kobject},
     FsError,
 };
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_power::runtime_pm::{RpmError, RpmStatus, RuntimePmDevice};
 
 #[derive(Clone, Copy, Debug)]

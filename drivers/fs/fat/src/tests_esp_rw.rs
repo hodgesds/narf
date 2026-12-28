@@ -13,10 +13,10 @@
 //! disk, and nothing on a second disk with its own ESP, may change.
 
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::disk_policy::{self, DiskPolicy};
 use narf_block::fs_detect::FsType;

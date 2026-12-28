@@ -105,12 +105,12 @@
 //! reads, and a store after it faults and dirties the folio again.
 
 use alloc::sync::{Arc, Weak};
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use narf_lib::tcb_arena::{TcbDeque, TcbVec};

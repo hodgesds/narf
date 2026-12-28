@@ -9,8 +9,8 @@
 //! from a committed `mkfs.btrfs` fixture.
 
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::FsError;
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -1734,7 +1734,8 @@ fn smoke_btrfs_device_lifecycle() -> TestResult {
     }
 
     let unused = blank_writable(devices[0].total);
-    let unused_async = narf_block::SyncBlock::new(unused as TcbArc<dyn narf_block::BlockDeviceSync>);
+    let unused_async =
+        narf_block::SyncBlock::new(unused as TcbArc<dyn narf_block::BlockDeviceSync>);
     if !matches!(poll_once(vol.add_device(unused_async)), Some(Ok(4)))
         || !matches!(poll_once(vol.remove_device(4)), Some(Ok(())))
     {
@@ -13372,7 +13373,8 @@ fn recording(sparse: &[u8]) -> Arc<RecordingDevice> {
 fn mount_recording(
     dev: &Arc<RecordingDevice>,
 ) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
-    let async_dev = narf_block::SyncBlock::new(dev.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
+    let async_dev =
+        narf_block::SyncBlock::new(dev.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     poll_once(BtrfsVolume::mount(async_dev, DomainId::DRIVER_0)).ok_or(FsError::InvalidData)?
 }
 

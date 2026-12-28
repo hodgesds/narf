@@ -12,7 +12,6 @@
 //! (Linux codec core, GPL-2.0-only). Subsystem identity follows its root
 //! parameter then function-group verb fallback before codec quirk selection.
 use super::*;
-use narf_lib::tcb_arena::TcbArc;
 use crate::{
     hda_codec::Codec,
     native_irq::{Kind, Route, State},
@@ -25,6 +24,7 @@ use core::{
 use narf_bus::{bar, BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_io::{dma_alloc_coherent, DmaBuffer, DmaDevice};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{id::DomainId, sync::IrqSafeSpinLock};
 use narf_time::Deadline;
 

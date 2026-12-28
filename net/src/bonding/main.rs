@@ -10,8 +10,8 @@
 //! `BondDev::state` only while it reads or writes it.
 
 use alloc::string::String;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::{ad, alb, arp, monitor, sysfs, xmit};
 use super::{

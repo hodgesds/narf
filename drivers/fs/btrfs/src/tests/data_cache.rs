@@ -3,9 +3,9 @@
 // Linux kernel credits: see LICENSES.md.
 
 use super::*;
-use narf_lib::tcb_arena::{TcbArc};
 use core::sync::atomic::Ordering;
 use narf_filesystem::FsInstance;
+use narf_lib::tcb_arena::TcbArc;
 
 fn cache_handle(vol: &BtrfsVolume<narf_block::SyncBlock>) -> crate::decompress_cache::VolumeRef {
     let core = Arc::downgrade(vol.core());

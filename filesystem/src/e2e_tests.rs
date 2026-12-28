@@ -25,11 +25,11 @@
 extern crate alloc;
 
 use alloc::string::String;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -307,7 +307,8 @@ fn smoke_e2e_gpt_partition_label_partuuid_resolution() -> TestResult {
 
     // Build the PartitionBlockDevice for partition 1 (LBAs 34..=2047).
     // PartitionBlockDevice translates sub-LBAs to parent LBAs.
-    let part_dev: TcbArc<dyn BlockDeviceSync> = TcbArc::new(PartitionBlockDevice::new(parent, 34, 2014));
+    let part_dev: TcbArc<dyn BlockDeviceSync> =
+        TcbArc::new(PartitionBlockDevice::new(parent, 34, 2014));
 
     // Build PartitionMetadata matching the GPT entry.
     // The partuuid string must match what the GPT scanner produces from

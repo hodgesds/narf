@@ -62,11 +62,11 @@ mod sysfs;
 mod xmit;
 
 use crate::tcb_map::TcbMap;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -403,7 +403,8 @@ impl Drop for BondDev {
 static BONDS: IrqSafeSpinLock<TcbVec<TcbArc<BondDev>>> = IrqSafeSpinLock::new(TcbVec::new());
 static NR_BONDS: AtomicUsize = AtomicUsize::new(0);
 /// The bond of each slave (`dev->rx_handler_data`).
-static SLAVES: IrqSafeSpinLock<TcbMap<DevUid, TcbArc<BondDev>>> = IrqSafeSpinLock::new(TcbMap::new());
+static SLAVES: IrqSafeSpinLock<TcbMap<DevUid, TcbArc<BondDev>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn active() -> bool {

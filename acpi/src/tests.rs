@@ -3187,7 +3187,7 @@ fn smoke_acpi_fan_registry_register_and_iterate() -> TestResult {
     use crate::fan::{
         __reset_for_test, fan_count, register_fan, registered_fans, Fan, FanRuntimeError, FanStatus,
     };
-        __reset_for_test();
+    __reset_for_test();
     if fan_count() != 0 {
         return TestResult::Fail("fresh registry must be empty");
     }

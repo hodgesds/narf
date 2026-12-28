@@ -19,9 +19,9 @@
 //! intent is that only the bus driver (TCB) calls it, and Stage-4's
 //! PCIe-bridge IRQ handler will be the sole caller on real hardware.
 
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 use core::fmt;
+use narf_lib::tcb_arena::TcbArc;
 use narf_memory::PhysAddr;
 
 use narf_capabilities::{Cap, CapError, Grant};

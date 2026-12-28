@@ -9,11 +9,11 @@
 //! per-controller teardown on the real driver.
 
 use alloc::string::String;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::disk_policy::{self, DiskPolicy};
 use narf_block::{BlockDeviceSync, BlockIoError};

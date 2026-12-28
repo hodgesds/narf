@@ -21,9 +21,9 @@
 //! UUID / GPT PARTUUID.
 
 use alloc::format;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::{BlockDeviceSync, DiskIdentity};
 

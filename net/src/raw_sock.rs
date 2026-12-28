@@ -34,12 +34,12 @@
 extern crate alloc;
 
 use alloc::collections::VecDeque;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -1667,7 +1667,8 @@ pub fn dev_queue_xmit_nit(
                 sock.rcv(&dev, dev.ifindex, dev.ifindex, &skb);
             }
             Hook::Group(f) => {
-                if f.ignore_outgoing || origin_group.as_ref().is_some_and(|o| TcbArc::ptr_eq(o, &f)) {
+                if f.ignore_outgoing || origin_group.as_ref().is_some_and(|o| TcbArc::ptr_eq(o, &f))
+                {
                     continue;
                 }
                 let hook_dev = f.dev.unwrap_or(dev.ifindex);

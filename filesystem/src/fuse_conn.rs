@@ -29,7 +29,6 @@
 //! [`FuseConnection`].
 
 use crate::tcb_map::TcbMap;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -40,6 +39,7 @@ use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};

@@ -38,11 +38,11 @@
 //! re-check — it trusts the kernel open path.
 
 use crate::tcb_map::{ArenaString, TcbMap};
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_block::{partition, registry::BlockDeviceSync, BlockError};

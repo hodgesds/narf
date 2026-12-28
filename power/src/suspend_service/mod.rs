@@ -60,9 +60,9 @@
 //! derivations ([`derive_hook_key`], [`derive_hook_anchor_key`])
 //! stay inside the service.
 
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 use core::fmt;
+use narf_lib::tcb_arena::TcbArc;
 
 mod anchor;
 mod custody;

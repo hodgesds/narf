@@ -30,12 +30,12 @@
 extern crate alloc;
 
 use alloc::string::String;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::rc::Rc;
 use narf_crypto::aead::{chacha20_poly1305_open, chacha20_poly1305_seal};
