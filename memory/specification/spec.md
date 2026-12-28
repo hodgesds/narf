@@ -628,16 +628,26 @@ pub fn overcommit_mode() -> OvercommitMode;
 /// `vm_committed_as`, the limit of mode 2 (`vm_commit_limit`), both in pages, and
 /// the settings behind it: `vm.overcommit_ratio`, `vm.overcommit_kbytes`,
 /// `vm.admin_reserve_kbytes`, `vm.user_reserve_kbytes`.
+/// The two reserves follow memory that is added or removed (`reserve_mem_notifier`).
 pub fn commit::memory_committed() -> u64;
 pub fn commit::commit_limit() -> u64;
+/// What the kernel above answers for the current task: whether it has
+/// `CAP_SYS_ADMIN`, how large its address space is, and how a line for the kernel
+/// log is written. Set once; without it nobody is an administrator and nothing is
+/// logged.
+pub struct commit::CurrentTask { pub is_admin, pub total_vm, pub log }
+pub fn commit::install_current_task(current: CurrentTask);
 /// A holder's part of `vm_committed_as`, which goes when the holder does. `charge`
-/// is `security_vm_enough_memory_mm`.
+/// is `security_vm_enough_memory_mm`: a refusal is logged, that of `try_charge` is
+/// not, its caller having another way.
 pub struct commit::Committed { .. }
 impl commit::Committed {
     pub fn charge(&mut self, pages: u64, total_vm: Option<u64>) -> Result<(), NotEnough>;
+    pub fn try_charge(&mut self, pages: u64, total_vm: Option<u64>) -> Result<(), NotEnough>;
     pub fn settle(&mut self, pages: u64);
 }
-/// The same for shared memory: its size, or its pages one by one.
+/// The same for shared memory: its size, or its pages one by one, for which mode 2
+/// looks at the address space of the current task (`shmem_acct_blocks`).
 pub struct commit::SharedCommit { .. }
 pub struct commit::CommittedPage(..);
 

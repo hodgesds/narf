@@ -2461,7 +2461,8 @@ impl RegionTable {
 
     /// The table has changed: hold as much of `vm_committed_as` as its mappings
     /// count for, `charge` being a part of it already. Every operation that adds,
-    /// removes or resizes mappings ends with this.
+    /// removes or resizes mappings ends with this, through
+    /// [`AddressSpace::settle_commit`].
     fn settle_commit(&mut self, charge: Committed) {
         self.commit.join(charge);
         self.commit.settle(self.acct.account_bytes >> 12);
@@ -3360,6 +3361,8 @@ pub struct AddressSpace {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     context_tag: crate::asid_alloc::DomainTag,
     regions: IrqSafeSpinLock<RegionTable>,
+    /// [`Self::total_vm_hint`]; written with the lock of `regions` held.
+    total_vm_pages: core::sync::atomic::AtomicU64,
     huge_regions: IrqSafeSpinLock<Vec<HugeRegion>>,
     /// Per-address-space VMA write transaction. Linux serializes mmap, mlock,
     /// stack growth, and mremap through the mm's mmap write lock. Keeping the
@@ -3711,6 +3714,7 @@ impl AddressSpace {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             context_tag: crate::asid_alloc::DomainTag::RESERVED,
             regions: IrqSafeSpinLock::new(RegionTable::new()),
+            total_vm_pages: core::sync::atomic::AtomicU64::new(0),
             huge_regions: IrqSafeSpinLock::new(Vec::new()),
             vma_transaction: vma_lock::VmaLock::new(),
             deferred_flush: IrqSafeSpinLock::new(DeferredFlush::default()),
@@ -3912,6 +3916,22 @@ impl AddressSpace {
     /// Linux `mm->total_vm`, in pages.
     pub fn total_vm(&self) -> u64 {
         self.regions.lock().accounted_mapped_bytes() >> 12
+    }
+
+    /// [`Self::total_vm`] as the last operation on the mappings left it, for a caller
+    /// that may hold any lock.
+    pub fn total_vm_hint(&self) -> u64 {
+        self.total_vm_pages
+            .load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// [`RegionTable::settle_commit`] of this space's `regions`, whose lock is held.
+    fn settle_commit(&self, regions: &mut RegionTable, charge: Committed) {
+        regions.settle_commit(charge);
+        self.total_vm_pages.store(
+            regions.accounted_mapped_bytes() >> 12,
+            core::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// How many pages the mappings hold of `vm_committed_as` ([`crate::commit`]).
@@ -4871,7 +4891,7 @@ impl AddressSpace {
                 })?
                 .is_none());
         }
-        regions.settle_commit(charge);
+        self.settle_commit(&mut regions, charge);
         drop(regions);
         Ok((grow_hi, tail_perms))
     }
@@ -4945,6 +4965,7 @@ impl AddressSpace {
             address_space_id: core::sync::atomic::AtomicU64::new(0),
             context_tag: crate::asid_alloc::allocate_process_context(),
             regions: IrqSafeSpinLock::new(regions),
+            total_vm_pages: core::sync::atomic::AtomicU64::new(0),
             huge_regions: IrqSafeSpinLock::new(Vec::new()),
             vma_transaction: vma_lock::VmaLock::new(),
             deferred_flush: IrqSafeSpinLock::new(DeferredFlush::default()),
@@ -5001,6 +5022,7 @@ impl AddressSpace {
             address_space_id: core::sync::atomic::AtomicU64::new(0),
             context_tag: crate::asid_alloc::allocate_process_context(),
             regions: IrqSafeSpinLock::new(regions),
+            total_vm_pages: core::sync::atomic::AtomicU64::new(0),
             huge_regions: IrqSafeSpinLock::new(Vec::new()),
             vma_transaction: vma_lock::VmaLock::new(),
             deferred_flush: IrqSafeSpinLock::new(DeferredFlush::default()),
@@ -5669,7 +5691,7 @@ impl AddressSpace {
             retain_shared_frames(&region);
         }
         assert!(regions.insert_reserved(region).is_none());
-        regions.settle_commit(charge);
+        self.settle_commit(&mut regions, charge);
         let mapping_id = regions
             .mapping_id(rb)
             .expect("newly inserted VMA must have a publication generation");
@@ -6384,7 +6406,7 @@ impl AddressSpace {
         regions
             .acct
             .add_flat(region_perms, rl.saturating_sub(region_len));
-        regions.settle_commit(charge);
+        self.settle_commit(&mut regions, charge);
         drop(regions);
         drop(huge);
         // Keep the mmap-allocation cursor past the grown region, exactly as
@@ -7020,7 +7042,7 @@ impl AddressSpace {
             assert!(regions.insert_reserved(tail).is_none());
         }
         assert!(regions.insert_reserved(moved).is_none());
-        regions.settle_commit(charge);
+        self.settle_commit(&mut regions, charge);
         // `move_ptes` carries guard markers with the pages: what is kept
         // moves to the destination, a truncated tail's markers go with it.
         regions.drop_guards(old_lo + kept, old_hi);
@@ -7732,7 +7754,7 @@ impl AddressSpace {
         );
         regions.invalidate_mapping(old_lo);
         assert!(regions.insert_reserved(moved).is_none());
-        regions.settle_commit(charge);
+        self.settle_commit(&mut regions, charge);
         // MREMAP_DONTUNMAP moves the page tables, guard markers included; the
         // source stays mapped but empty.
         regions.move_guards(old_lo, old_hi, new_lo);
@@ -8456,7 +8478,7 @@ impl AddressSpace {
             let region = regions
                 .remove(base.as_u64())
                 .ok_or(AddressSpaceError::Unmapped)?;
-            regions.settle_commit(Committed::new());
+            self.settle_commit(&mut regions, Committed::new());
             // munmap takes the guard markers with the mapping.
             regions.drop_guards(
                 region.base.as_u64(),
@@ -8796,7 +8818,7 @@ impl AddressSpace {
             let region = regions
                 .remove(lo)
                 .expect("exact VMA disappeared under region lock");
-            regions.settle_commit(Committed::new());
+            self.settle_commit(&mut regions, Committed::new());
             // The punched range stops being mapped: its guard markers and
             // its swapped-out pages go too.
             regions.drop_guards(lo, hi);
@@ -9181,7 +9203,7 @@ impl AddressSpace {
                 assert!(regions.insert_reserved(region).is_none());
             }
         }
-        regions.settle_commit(Committed::new());
+        self.settle_commit(&mut regions, Committed::new());
         drop(regions);
         // ONE cross-CPU invalidation covering the punched window, BEFORE any
         // frame is freed for reuse (same mmu_gather shape as the live
@@ -12795,7 +12817,7 @@ impl AddressSpace {
             })
             .is_none());
         assert!(regions.insert_reserved(guard).is_none());
-        regions.settle_commit(charge);
+        self.settle_commit(&mut regions, charge);
         // Both insertions invalidated the stack-chain cache. The new chain is
         // exactly the admitted old chain plus this interval; publish that
         // identity while the VMA transaction still excludes mutation. (The
@@ -13535,7 +13557,7 @@ impl AddressSpace {
             hits.push(r.clone());
         });
         g.acct.exchange(&acct_delta, &acct_sub);
-        g.settle_commit(Committed::new());
+        self.settle_commit(&mut g, Committed::new());
         if hits.is_empty() {
             return Err(AddressSpaceError::Unmapped);
         }
@@ -13986,7 +14008,7 @@ impl AddressSpace {
             cursor = region_end.max(cursor.saturating_add(4096));
         }
         g.acct.exchange(&acct_add, &acct_sub);
-        g.settle_commit(charge);
+        self.settle_commit(&mut g, charge);
 
         if !ordinary_touched && !huge_touched {
             return Err(AddressSpaceError::Unmapped);
@@ -14864,18 +14886,18 @@ impl AddressSpace {
         // `dup_mmap` asks for each accounted mapping. It takes no walk where all of
         // them together are allowed.
         let account = RegionPerms::ACCOUNT;
-        let charge = match parent.enough_memory(account, parent.acct.account_bytes) {
-            Ok(charge) => charge,
-            Err(_) => {
-                let mut charge = Committed::new();
-                for region in parent.iter().filter(copied) {
-                    if region.perms.contains(account) {
-                        charge.join(parent.enough_memory(account, region.len)?);
-                    }
+        let mut charge = Committed::new();
+        let total_vm = Some(parent.accounted_mapped_bytes() >> 12);
+        if charge
+            .try_charge(parent.acct.account_bytes >> 12, total_vm)
+            .is_err()
+        {
+            for region in parent.iter().filter(copied) {
+                if region.perms.contains(account) {
+                    charge.join(parent.enough_memory(account, region.len)?);
                 }
-                charge
             }
-        };
+        }
         let mut retain = crate::frame::cow::begin_fork_retain();
         let root_live = self.root.as_u64() != 0;
 
@@ -15842,6 +15864,7 @@ impl AddressSpace {
                     fork_child_reserve_failure_injected,
                 )
             }?;
+            child.settle_commit(&mut child_regions, Committed::new());
             // A swapped-out page has no frame to share above: the child gets
             // its own reference to the swap slot instead.
             // SAFETY: the parent's region lock is held with nothing in

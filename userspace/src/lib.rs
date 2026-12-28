@@ -52,6 +52,7 @@ pub mod anon_reclaim;
 pub(crate) mod bpf_iter;
 #[cfg(feature = "cgroup")]
 pub(crate) mod cgroup_bpf;
+pub mod commit_log;
 /// IA-32 (i386) system calls: the `int 0x80` dispatch hook, TLS and the
 /// i386 table.
 #[cfg(target_arch = "x86_64")]

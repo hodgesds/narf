@@ -2344,6 +2344,7 @@ pub unsafe fn online_memory_range(
         drop(retired_dma);
         drop(retired_normal);
         crate::reclaim::recompute_watermarks_after_hotplug();
+        crate::commit::memory_changed(true);
         notify_memory_hotplug();
         return Ok(());
     }
@@ -2416,6 +2417,7 @@ pub fn offline_memory_range(start: PhysAddr, len: u64) -> Result<usize, MemoryHo
     }
     drop(ranges);
     crate::reclaim::recompute_watermarks_after_hotplug();
+    crate::commit::memory_changed(false);
     notify_memory_hotplug();
     Ok(range.node)
 }
