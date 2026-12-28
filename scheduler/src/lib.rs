@@ -7881,10 +7881,8 @@ fn park_slot(
             }
             slots.growth_targets()
         };
-        let spare_slots =
-            alloc::vec::Vec::with_capacity_in(targets.0, narf_memory::SharedAlloc);
-        let spare_capped =
-            alloc::vec::Vec::with_capacity_in(targets.1, narf_memory::SharedAlloc);
+        let spare_slots = alloc::vec::Vec::with_capacity_in(targets.0, narf_memory::SharedAlloc);
+        let spare_capped = alloc::vec::Vec::with_capacity_in(targets.1, narf_memory::SharedAlloc);
         let mut parked = PARKED[cpu].lock();
         let slots = parked.as_mut().expect("scheduler: park before init");
         slots.install_spares(spare_slots, spare_capped);
