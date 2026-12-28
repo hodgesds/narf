@@ -185,6 +185,10 @@ pub struct Completion {
 pub type ControlHook =
     fn(owner: u64, token: u64, setup: [u8; 8], data: &[u8], done: Completion) -> Result<u64, i32>;
 
+/// `(owner, token, node, seq, out)`. See [`video_ctrl_data`].
+pub type VideoCtrlDataHook =
+    fn(owner: u64, token: u64, node: u32, seq: u32, out: &mut [u8]) -> Result<(), i32>;
+
 /// `(owner, token, endpoint, data, len, done)` → request id. See [`transfer`].
 pub type TransferHook = fn(
     owner: u64,
@@ -237,8 +241,7 @@ pub struct Datapath {
     /// request waiting on the node.
     pub video_ctrl_request: fn(owner: u64, token: u64, node: u32) -> Result<[u32; 6], i32>,
     /// Copy out what control request `seq` on the node sends to the camera.
-    pub video_ctrl_data:
-        fn(owner: u64, token: u64, node: u32, seq: u32, out: &mut [u8]) -> Result<(), i32>,
+    pub video_ctrl_data: VideoCtrlDataHook,
     /// Answer control request `seq` on the node with `status` and the bytes read.
     pub video_ctrl_done:
         fn(owner: u64, token: u64, node: u32, seq: u32, status: i32, data: &[u8]) -> i32,
