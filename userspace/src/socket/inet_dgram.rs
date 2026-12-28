@@ -151,7 +151,7 @@ pub(super) fn deliver_icmp_error(e: &narf_net::udp_sock::UdpIcmpError) {
     // Without IP_RECVERR, `if (!harderr || sk->sk_state != TCP_ESTABLISHED)
     // goto out;`.
     let recverr = sock.options.lock().ext.ip_recverr;
-    if !recverr && !(hard && sock.udp_connected()) {
+    if !(recverr || hard && sock.udp_connected()) {
         return;
     }
     if recverr {

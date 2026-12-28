@@ -60,6 +60,8 @@ fn source_of(addr: &[u8; 16]) -> [u8; 16] {
 pub(super) static INET6_DGRAM_BOUND: IrqSafeSpinLock<Option<DgramMap>> = IrqSafeSpinLock::new(None);
 
 type Inet6Peer = ([u8; 16], u16, u32);
+/// An IPv4 address and a port.
+type Name4 = (u32, u16);
 
 /// What `sock` is bound to, for IPv6 datagrams. Call with [`INET6_DGRAM_BOUND`]
 /// held.
@@ -695,7 +697,7 @@ impl SocketFile {
     /// What IPv4 has for the names of this socket: the address and port that it
     /// is bound to (`inet_rcv_saddr`, `inet_sport`), and the peer (`inet_daddr`,
     /// `inet_dport`).
-    fn udp6_name4(&self) -> Option<((u32, u16), Option<(u32, u16)>)> {
+    fn udp6_name4(&self) -> Option<(Name4, Option<Name4>)> {
         /// `LOOPBACK4_IPV6`: `inet_daddr` of a socket with an IPv6 peer.
         const IPV6_PEER: u32 = 0x7f00_0006;
         let v4 = |addr: &[u8; 16]| mapped_v4(addr).map(u32::from_be_bytes);
