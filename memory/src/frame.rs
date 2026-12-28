@@ -8598,8 +8598,8 @@ fn smoke_dma32_helps_out_above_its_reserve() -> narf_kernel_test::TestResult {
 #[cfg(feature = "kernel-test")]
 narf_kernel_test::kernel_test_in!("memory/frame", smoke_dma32_helps_out_above_its_reserve);
 
-/// A page that may come from any node is not taken from one that is down to its
-/// share of `min` while another has more.
+/// A page that may come from any node is not taken from one that is below its share of
+/// `low`, or down to that of `min`, while another has more.
 #[cfg(feature = "kernel-test")]
 fn smoke_node_at_its_min_is_passed_over() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
@@ -8629,13 +8629,17 @@ fn smoke_node_at_its_min_is_passed_over() -> narf_kernel_test::TestResult {
     // nothing to spare, or it would serve the request.
     let saved_reserve = crate::reclaim::lowmem_reserve_pages();
     crate::reclaim::__set_lowmem_reserve_pages_for_test(1 << 40);
-    let saved = crate::reclaim::__test_swap_watermark_min(zone, low + (high - low) / 2);
+    let middle = low + (high - low) / 2;
+    let saved_low = crate::reclaim::__test_swap_watermark_low(zone, middle);
+    let between = alloc_frame_on(full);
+    let saved = crate::reclaim::__test_swap_watermark_min(zone, middle);
     let page = alloc_frame_on(full);
     let block = alloc_pages_on(full, 0);
     crate::reclaim::__test_swap_watermark_min(zone, saved);
+    crate::reclaim::__test_swap_watermark_low(zone, saved_low);
     crate::reclaim::__set_lowmem_reserve_pages_for_test(saved_reserve);
     let mut passed_over = true;
-    for frame in [page, block] {
+    for frame in [between, page, block] {
         let Ok(frame) = frame else {
             passed_over = false;
             continue;
@@ -8650,7 +8654,7 @@ fn smoke_node_at_its_min_is_passed_over() -> narf_kernel_test::TestResult {
     if passed_over {
         TestResult::Pass
     } else {
-        TestResult::Fail("a node at its min served a request that another could serve")
+        TestResult::Fail("a node that is low served a request that another could serve")
     }
 }
 #[cfg(feature = "kernel-test")]
