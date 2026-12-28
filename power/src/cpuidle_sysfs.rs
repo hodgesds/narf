@@ -248,7 +248,7 @@ pub fn register_cpu(cpu_dir: &Arc<Kobject>, cpu: usize, authority: Cap<Power, Gr
     let cpuidle = get_or_create_child(&cpu_kobj, "cpuidle");
     // stateK is table position K + FIRST_DRIVER_STATE: arm64 shows no POLL.
     let first = executor::FIRST_DRIVER_STATE;
-    for position in first..rows.len() {
+    for (position, usage) in rows.iter().enumerate().skip(first) {
         let dir = get_or_create_child(&cpuidle, &format!("state{}", position - first));
         add_row_attr(&dir, "name", cpu, position, |position, r| {
             str_or_null(&state_name(
@@ -289,7 +289,7 @@ pub fn register_cpu(cpu_dir: &Arc<Kobject>, cpu: usize, authority: Cap<Power, Gr
             format!("{}\n", r.below)
         });
         // cpuidle_state_s2idle_group.
-        if rows[position].state.enters_s2idle() {
+        if usage.state.enters_s2idle() {
             let s2idle = get_or_create_child(&dir, "s2idle");
             add_row_attr(&s2idle, "time", cpu, position, |_, r| {
                 format!("{}\n", r.s2idle_time_us)
