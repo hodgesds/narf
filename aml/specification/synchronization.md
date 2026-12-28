@@ -68,6 +68,9 @@ The lock is given up, with all its levels, and taken back afterwards around:
   as ACPICA does for every handler that is not its own. SystemMemory, SystemIO,
   PCI_Config and CMOS accesses keep it, and so do both halves of an IndexField
   access and the parts of a read-modify-write on them;
+- the hook of `oregion::claim_system_io`, which runs before a SystemIO access to
+  ports that a driver shares with the AML of its device. The access itself keeps
+  it;
 - the hook that reports an installed table.
 
 An evaluation by the owner itself does not wait: a region handler or a helper

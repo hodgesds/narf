@@ -53,6 +53,7 @@ use narf_filesystem::sysfs::{
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_time::Deadline;
 
 use crate::usb_sysfs::{kobj_lookup, up_to_root};
 use crate::usb_sysfs_ext::kstrtobool;
@@ -94,6 +95,52 @@ impl HubId {
 /// (include/linux/usb.h).
 pub const USB_PORT_QUIRK_OLD_SCHEME: u32 = 1 << 0;
 pub const USB_PORT_QUIRK_FAST_ENUM: u32 = 1 << 1;
+
+/// How long the ports may take to shut down. A controller or a device that does
+/// not answer must not keep the system on.
+const SHUTDOWN_MS: u64 = 10_000;
+
+/// The devices of `controller` whose ports have something to do in a shutdown.
+/// A port with a suspended device has nothing (`port_is_suspended`). Those far
+/// from the root hub come first, as `device_shutdown` has it.
+pub(crate) fn children_to_shut_down(
+    mut devices: Vec<Arc<UsbDev>>,
+    controller: u8,
+    suspended: &[u8],
+) -> Vec<Arc<UsbDev>> {
+    devices.retain(|dev| {
+        dev.controller == controller
+            && (dev.usb2_lpm.is_some() || dev.usb3_lpm.is_some())
+            && !suspended.contains(&dev.slot)
+    });
+    devices.sort_by_key(|dev| core::cmp::Reverse(crate::attach::route_tier(dev.route)));
+    devices
+}
+
+/// `usb_port_shutdown` for every port: the links stay active for whoever uses
+/// them next, the firmware or another kernel.
+fn shutdown() {
+    let limit = Deadline::after_ms(SHUTDOWN_MS);
+    for xhci in crate::xhci::controllers() {
+        let suspended: Vec<u8> = crate::usb_power::suspended_devices(xhci.id())
+            .iter()
+            .map(|dev| dev.slot)
+            .collect();
+        for dev in children_to_shut_down(crate::usbdev::all(), xhci.id(), &suspended) {
+            if limit.expired() || xhci.needs_recovery() {
+                break;
+            }
+            narf_scheduler::block_on_spin(async {
+                crate::usb2_lpm::disable(&xhci, &dev).await;
+                crate::usb3_lpm::stop(&xhci, &dev).await;
+            });
+        }
+    }
+}
+
+pub(crate) fn register_shutdown() {
+    narf_power::system::register_shutdown_hook("usb-port", shutdown);
+}
 
 /// One port device (`struct usb_port`).
 #[derive(Debug)]

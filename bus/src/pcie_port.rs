@@ -18,11 +18,15 @@
 //! This module is that wiring, scoped to the services whose
 //! ISRs exist:
 //!
-//! - one MSI vector per port (Linux may allocate one per service;
-//!   the AER Root Error Status MSI-number field and the slot
-//!   interrupt both default to vector 0, so one shared vector is
-//!   the Linux single-vector configuration, `pcie_portdrv` with
-//!   `PCIE_PORT_SERVICE_*` on one IRQ);
+//! - the interrupt of the port, as `pcie_init_service_irqs`
+//!   chooses it: one MSI (with a single message every service
+//!   signals number 0), else the MSI-X entries that the services
+//!   name, else the INTx line, which [`set_intx_request`]'s
+//!   function finds. `pcie_pme=nomsi` puts a port with PME on
+//!   INTx at once. Linux has a DMI entry for that too, of a
+//!   machine with a 32-bit CPU, which NARF does not run on. A
+//!   port without any interrupt has no services and keeps its
+//!   link setup;
 //! - AER: root ports only, `configure_aer_defaults` +
 //!   `enable_root_error_reporting` (Linux `aer_enable_rootport`);
 //! - hot-plug: ports whose Slot Capabilities report
@@ -51,16 +55,15 @@
 //! PME: root ports and Root Complex Event Collectors, if the
 //! firmware left it to the system ([`crate::pcie_pme`]).
 //!
-//! Not wired, deliberately: INTx fallback for ports without MSI
-//! and with it `pcie_pme=nomsi` (declined when AER, hot-plug or
-//! DPC needs the vector; without PME otherwise), and threaded deferral of
-//! the hot-plug dispatch — `hotplug_isr` dispatches inline, as
-//! its existing contract specifies; Linux `pciehp` threads it.
+//! A task does the hot-plug work. On an INTx line the interrupt
+//! handler takes the events out of Slot Status first, as the
+//! line is asserted until they are gone.
 
 extern crate alloc;
 
 use alloc::vec::Vec;
 use narf_capabilities::{Cap, Write};
+use narf_interrupts::dispatch::{IrqStatus, SyncHandler};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::device::{BusDevice, BusKind};
@@ -166,10 +169,13 @@ pub const SLOT_CONTROL_ENABLE: u16 = crate::hotplug::slot_bits::HOT_PLUG_INTERRU
 #[derive(Copy, Clone, Debug)]
 pub struct WiredPort {
     pub addr: crate::BusAddr,
-    /// The port's MSI vector; `None` when firmware kept every service
-    /// (`_OSC`) and the port is bound for link setup only.
+    /// The vector of the port's interrupt; `None` when firmware kept every
+    /// service (`_OSC`) or the port has no interrupt, and it is bound for link
+    /// setup only.
     pub vector: Option<u8>,
     pub services: PortServices,
+    /// AER cap offset when the AER service is wired.
+    pub aer: Option<u16>,
     /// ECAM config base + DPC cap offset when the DPC service is
     /// wired, so `port_isr` can service `dpc_isr` per port.
     pub dpc: Option<(u64, u16)>,
@@ -177,8 +183,7 @@ pub struct WiredPort {
     /// the slot check after a sleep (#1847); `None` without
     /// hot-plug service.
     pub slot: Option<(u64, u8, crate::hotplug::SlotCaps)>,
-    /// Device id for a card that comes up in the slot after a sleep.
-    pub device_id: crate::device::DeviceId,
+    pub device: BusDevice,
 }
 
 static WIRED: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<WiredPort>> =
@@ -316,8 +321,23 @@ static HOTPLUG_WORKER_RUNNING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 static HOTPLUG_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-fn port_isr(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
+/// The handler of a port's messages.
+fn port_isr(_cookie: u64) -> IrqStatus {
     crate::pcie_aer::aer_isr();
+    start_hotplug_worker();
+    // DPC service (#1845): the shared vector carries every wired
+    // port, so poll each DPC-armed port; `dpc_isr` returns None
+    // (and touches nothing beyond the status read) when its port
+    // did not trigger. Snapshot the wired list first: recovery
+    // callbacks must not run under the WIRED lock.
+    let ports = WIRED.lock().clone();
+    for port in &ports {
+        service_dpc(port);
+    }
+    IrqStatus::Handled
+}
+
+fn start_hotplug_worker() {
     // Threaded hot-plug dispatch (#1847, Linux pciehp
     // threads it): coalesce pending events into one
     // worker; the ISR only latches.
@@ -342,22 +362,258 @@ fn port_isr(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
             }
         });
     }
-    // DPC service (#1845): the shared vector carries every wired
-    // port, so poll each DPC-armed port; `dpc_isr` returns None
-    // (and touches nothing beyond the status read) when its port
-    // did not trigger. Snapshot the wired list first: recovery
-    // callbacks must not run under the WIRED lock.
-    let ports = WIRED.lock().clone();
-    for port in &ports {
-        if let Some((cfg_phys, dpc_off)) = port.dpc {
-            // SAFETY: cfg_phys/dpc_off captured at probe from the
-            // enumerated ECAM window and the validated cap walk.
-            if let Some(event) = unsafe { crate::pcie_dpc::dpc_isr(cfg_phys, dpc_off) } {
-                drive_dpc_recovery(port, cfg_phys, dpc_off, event);
-            }
+}
+
+fn service_dpc(port: &WiredPort) {
+    if let Some((cfg_phys, dpc_off)) = port.dpc {
+        // SAFETY: cfg_phys/dpc_off captured at probe from the
+        // enumerated ECAM window and the validated cap walk.
+        if let Some(event) = unsafe { crate::pcie_dpc::dpc_isr(cfg_phys, dpc_off) } {
+            drive_dpc_recovery(port, cfg_phys, dpc_off, event);
         }
     }
-    narf_interrupts::dispatch::IrqStatus::Handled
+}
+
+/// The test of `aer_irq`: whether Root Error Status holds an error message.
+const fn aer_raised(root_status: u32) -> bool {
+    use crate::pcie_aer::root_sts as sts;
+    // AER_ERR_STATUS_MASK.
+    const ERRORS: u32 = sts::ERR_COR_RECEIVED
+        | sts::MULTIPLE_ERR_COR_RECEIVED
+        | sts::ERR_FATAL_NONFATAL_RECEIVED
+        | sts::MULTIPLE_ERR_FATAL_NONFATAL_RECEIVED;
+    root_status != u32::MAX && root_status & ERRORS != 0
+}
+
+/// The test of `dpc_irq`: whether DPC Status holds an interrupt.
+const fn dpc_raised(status: u16) -> bool {
+    status != u16::MAX && status & crate::pcie_dpc::sts::INTERRUPT != 0
+}
+
+/// The handler of a port on an INTx line. Other functions may share the line,
+/// and it stays asserted until its cause is gone. So each source of this port
+/// is looked at and cleared here (`aer_irq`, `pciehp_isr`, `dpc_irq`). PME has
+/// a handler of its own.
+fn port_intx(cookie: u64) -> IrqStatus {
+    use crate::pci_cfg as cfg;
+    let port = WIRED
+        .lock()
+        .iter()
+        .find(|p| crate::pcie_pme::cookie(p.addr) == cookie)
+        .copied();
+    let Some(port) = port else {
+        return IrqStatus::None;
+    };
+    let mut status = IrqStatus::None;
+    if let Some(pos) = port.aer {
+        let reg = u64::from(pos) + crate::pcie_aer::regs::ROOT_ERROR_STATUS as u64;
+        if cfg::read32(&port.device, reg).is_some_and(aer_raised) {
+            crate::pcie_aer::aer_isr();
+            status = IrqStatus::Handled;
+        }
+    }
+    if port.slot.is_some() && crate::hotplug::take_slot_events(&port.device) {
+        start_hotplug_worker();
+        status = IrqStatus::Handled;
+    }
+    if let Some((_, pos)) = port.dpc {
+        let reg = pos + crate::pcie_dpc::regs::STATUS;
+        if cfg::read16(&port.device, reg.into()).is_some_and(dpc_raised) {
+            service_dpc(&port);
+            status = IrqStatus::Handled;
+        }
+    }
+    status
+}
+
+/// Route a port's INTx and run the handler with the cookie on every interrupt
+/// of the line. Returns the vector, or `None` if the port has no line.
+pub type IntxRequest = fn(&Cap<BusDeviceCap, Write>, &BusDevice, u64, SyncHandler) -> Option<u8>;
+
+static INTX_REQUEST: IrqSafeSpinLock<Option<IntxRequest>> = IrqSafeSpinLock::new(None);
+
+/// Set who knows the routes of the INTx lines, before the ports are probed.
+pub fn set_intx_request(request: IntxRequest) {
+    *INTX_REQUEST.lock() = Some(request);
+}
+
+/// `pcie_pme_setup`: whether `pcie_pme=` keeps ports with PME off MSI.
+fn pme_msi_disabled<'a>(values: impl IntoIterator<Item = &'a str>) -> bool {
+    values.into_iter().any(|v| v.starts_with("nomsi"))
+}
+
+/// `pcie_init_service_irqs`: messages if the port can send them, else INTx.
+fn init_service_irqs<T>(
+    services: PortServices,
+    pme_msi_disabled: bool,
+    messages: impl FnOnce() -> Option<T>,
+    intx: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if !services.any() {
+        return None;
+    }
+    let found = if services.pme && pme_msi_disabled {
+        None
+    } else {
+        messages()
+    };
+    found.or_else(intx)
+}
+
+/// `pcie_message_numbers`: the MSI-X entry of PME and hot-plug, the one of AER
+/// and the one of DPC.
+fn message_numbers(
+    services: PortServices,
+    flags: u16,
+    root_status: u32,
+    dpc_capability: u16,
+) -> [Option<u8>; 3] {
+    /// `PCI_EXP_FLAGS_IRQ`.
+    const FLAGS_IRQ: u16 = 0x3e00;
+    [
+        (services.pme || services.hotplug).then_some(((flags & FLAGS_IRQ) >> 9) as u8),
+        services
+            .aer
+            .then(|| crate::pcie_aer::aer_msi_number(root_status)),
+        services
+            .dpc
+            .then_some((dpc_capability & crate::pcie_dpc::cap::IRQ_MASK) as u8),
+    ]
+}
+
+/// How the interrupts of a port arrive.
+#[derive(Debug)]
+enum PortIrq {
+    /// The message is programmed, and off until [`PortIrq::enable`].
+    Msi(crate::msi::MsiConfig, u8),
+    /// As before, with the vector of the first service.
+    Msix(crate::msix::MsixTable, u8),
+    Intx(u8),
+}
+
+impl PortIrq {
+    const fn vector(&self) -> u8 {
+        match self {
+            Self::Msi(_, vector) | Self::Msix(_, vector) | Self::Intx(vector) => *vector,
+        }
+    }
+
+    /// Turn the delivery on, for good: a port keeps its services.
+    fn enable(self) {
+        match self {
+            Self::Msi(msi, _) => {
+                // SAFETY: the probe owns the port's configuration space, the
+                // handler is installed and the message is programmed.
+                let _ = unsafe { crate::msi::enable(&msi) };
+            }
+            Self::Msix(mut table, _) => {
+                // SAFETY: as above.
+                let _ = unsafe { table.enable() };
+                // Its record lets the PCI core write the table again after D3.
+                core::mem::forget(table);
+            }
+            Self::Intx(_) => {}
+        }
+    }
+}
+
+/// A vector for a message, with the handler of the services beside PME.
+fn message_vector(services: PortServices) -> Option<u8> {
+    let vector = narf_interrupts::vector::alloc().ok()?;
+    if services.beside_pme() {
+        narf_interrupts::dispatch::install_handler_named(vector, "pcieport", 0, port_isr);
+    }
+    Some(vector)
+}
+
+fn free_message_vector(vector: u8) {
+    let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
+    let _ = narf_interrupts::vector::free(vector);
+}
+
+/// `pcie_port_enable_irq_vec`. No affinity is given, so the interrupt core
+/// places the vectors.
+fn port_messages(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    port: &WiredPort,
+) -> Option<PortIrq> {
+    use crate::pci::cmd;
+    let irq = port_msi(cap, device, port).or_else(|| port_msix(cap, device, port))?;
+    // A message is a write of the port to memory (pci_set_master).
+    let _ = crate::pci::set_command(cap, device, cmd::BUS_MASTER);
+    Some(irq)
+}
+
+fn port_msi(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    port: &WiredPort,
+) -> Option<PortIrq> {
+    let mut msi = crate::msi::enable_msi(cap, device, 1).ok()?;
+    let vector = message_vector(port.services)?;
+    // SAFETY: the probe owns this function's configuration space; the handler is
+    // installed before the delivery is enabled.
+    if unsafe { crate::msi::activate_msi(&mut msi, vector, None) }.is_err() {
+        free_message_vector(vector);
+        return None;
+    }
+    Some(PortIrq::Msi(msi, vector))
+}
+
+fn port_msix(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    port: &WiredPort,
+) -> Option<PortIrq> {
+    use crate::pci_cfg as cfg;
+    let mut table = crate::msix::enable_msix(cap, device).ok()?;
+    // The table is in a BAR of the port.
+    crate::pci::set_command(cap, device, crate::pci::cmd::MEM_SPACE).ok()?;
+    let root_status = port.aer.and_then(|pos| {
+        let reg = u64::from(pos) + crate::pcie_aer::regs::ROOT_ERROR_STATUS as u64;
+        cfg::read32(device, reg)
+    });
+    let dpc_capability = port.dpc.and_then(|(_, pos)| {
+        let reg = pos + crate::pcie_dpc::regs::CAPABILITY;
+        cfg::read16(device, reg.into())
+    });
+    let numbers = message_numbers(
+        port.services,
+        cfg::pcie_read16(device, cfg::exp::FLAGS)?,
+        root_status.unwrap_or(0),
+        dpc_capability.unwrap_or(0),
+    );
+    let mut vectors: Vec<(u8, u8)> = Vec::new();
+    for number in numbers.into_iter().flatten() {
+        if vectors.iter().any(|&(n, _)| n == number) {
+            continue;
+        }
+        let vector = message_vector(port.services);
+        if let Some(vector) = vector {
+            vectors.push((number, vector));
+        }
+        let written = match vector {
+            // SAFETY: the probe owns the port, and nothing else uses its table.
+            Some(v) => unsafe { table.activate_vector(number.into(), v, None) }.is_ok(),
+            None => false,
+        };
+        if !written {
+            for (_, vector) in vectors {
+                free_message_vector(vector);
+            }
+            return None;
+        }
+    }
+    let &(_, first) = vectors.first()?;
+    Some(PortIrq::Msix(table, first))
+}
+
+/// The port's INTx line. Its handler runs from here on.
+fn port_line(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> Option<PortIrq> {
+    let request = (*INTX_REQUEST.lock())?;
+    let cookie = crate::pcie_pme::cookie(device.addr);
+    request(cap, device, cookie, port_intx).map(PortIrq::Intx)
 }
 
 /// Probe entry — class 06:04:00 match; declines everything that
@@ -404,43 +660,44 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
         crate::pcie_pme::quiet(&device);
     }
 
-    // MSI first: a port with services but no MSI capability is
-    // declined before any source is enabled (INTx fallback is
-    // remainder). One that has PME alone keeps its link setup.
-    let msi = if services.any() {
-        match crate::msi::enable_msi(&cap, &device, 1) {
-            Ok(msi) => Some(msi),
-            Err(_) if services.beside_pme() => return Err(ProbeError::NotForThisDriver),
-            Err(_) => {
-                services.pme = false;
-                None
+    let mut port = WiredPort {
+        addr: device.addr,
+        vector: None,
+        services,
+        aer: aer_off.filter(|_| services.aer),
+        dpc: dpc_off.filter(|_| services.dpc).map(|off| (cfg_phys, off)),
+        slot: match (pcie_off, slot_caps) {
+            (Some(off), Some(caps)) if services.hotplug => {
+                Some((cfg_phys, off, crate::hotplug::SlotCaps::decode(caps)))
             }
-        }
-    } else {
-        None
+            _ => None,
+        },
+        device,
     };
-    let wired = if let Some(mut msi) = msi {
-        let vector = narf_interrupts::vector::alloc().map_err(|_| ProbeError::NoMemory)?;
-        if services.beside_pme() {
-            narf_interrupts::dispatch::install_handler_named(vector, "pcieport", 0, port_isr);
-        }
-        // Linux `pcie_port_enable_irq_vec`: `pci_alloc_irq_vectors` with no
-        // affinity, so the interrupt core places the vector.
-        // SAFETY: probe owns this function's config space; handler is
-        // installed before delivery is enabled below.
-        let programmed = unsafe { crate::msi::activate_msi(&mut msi, vector, None) };
-        if programmed.is_err() {
-            let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
-            let _ = narf_interrupts::vector::free(vector);
-            return Err(ProbeError::BadDevice);
-        }
-        Some((msi, vector))
-    } else {
-        None
-    };
+    // The handler of a line looks the port up here, and may run as soon as the
+    // line is requested.
+    WIRED.lock().push(port);
+    let irq = init_service_irqs(
+        services,
+        pme_msi_disabled(narf_boot::args().values("pcie_pme")),
+        || port_messages(&cap, &device, &port),
+        || port_line(&cap, &device),
+    );
+    if irq.is_none() {
+        services = PortServices::default();
+        port.services = services;
+        port.aer = None;
+        port.dpc = None;
+        port.slot = None;
+    }
+    port.vector = irq.as_ref().map(PortIrq::vector);
+    if let Some(wired) = WIRED.lock().iter_mut().find(|w| w.addr == device.addr) {
+        *wired = port;
+    }
 
     // Clear stale latched status, then enable the sources, then
-    // MSI delivery last — no event can fire into a half-wired port.
+    // the delivery of messages last — no event can fire into a
+    // half-wired port.
     if services.aer {
         if let Some(off) = aer_off {
             // SAFETY: AER cap offset validated above; ECAM window.
@@ -491,21 +748,13 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
             }
         }
     }
-    let vector = match wired {
-        Some((msi, vector)) => {
-            // SAFETY: sources enabled, handler installed, message programmed.
-            if unsafe { crate::msi::enable(&msi) }.is_err() {
-                let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
-                let _ = narf_interrupts::vector::free(vector);
-                return Err(ProbeError::BadDevice);
-            }
-            if services.pme {
-                crate::pcie_pme::probe(&cap, &device, vector);
-            }
-            Some(vector)
+    if let Some(irq) = irq {
+        let vector = irq.vector();
+        irq.enable();
+        if services.pme {
+            crate::pcie_pme::probe(&cap, &device, vector);
         }
-        None => None,
-    };
+    }
 
     // Link downgrade detection + one retrain (#1846): record
     // ports training below capability, then give the link a
@@ -584,27 +833,6 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
             crate::pci_express::enable_ltr_downstream(&cap, &endpoints);
         }
     }
-    WIRED.lock().push(WiredPort {
-        addr: device.addr,
-        vector,
-        services,
-        dpc: if services.dpc {
-            dpc_off.map(|off| (cfg_phys, off))
-        } else {
-            None
-        },
-        slot: if services.hotplug {
-            match (pcie_off, slot_caps) {
-                (Some(off), Some(caps)) => {
-                    Some((cfg_phys, off, crate::hotplug::SlotCaps::decode(caps)))
-                }
-                _ => None,
-            }
-        } else {
-            None
-        },
-        device_id: device.id,
-    });
     Ok(())
 }
 
@@ -846,7 +1074,7 @@ fn check_presence(port: WiredPort, device: &BusDevice) {
                 policy.on_remove(port.addr);
             }
             if matches!(change, SlotChange::Insert | SlotChange::Replace) {
-                policy.on_insert(port.addr, port.device_id);
+                policy.on_insert(port.addr, port.device.id);
             }
         }
     });
@@ -1028,4 +1256,65 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/pcie_port", smoke_pcie_port_osc_gate);
+
+    /// `pcie_init_service_irqs`.
+    fn smoke_pcie_port_interrupt_choice() -> TestResult {
+        let none = PortServices::default();
+        let aer = PortServices { aer: true, ..none };
+        let pme = PortServices { pme: true, ..none };
+        let choose = |services, nomsi, messages: Option<u8>, line: Option<u8>| {
+            init_service_irqs(services, nomsi, || messages, || line)
+        };
+        if choose(aer, false, Some(1), Some(2)) != Some(1) {
+            return TestResult::Fail("a port that has MSI uses it");
+        }
+        if choose(aer, false, None, Some(2)) != Some(2) {
+            return TestResult::Fail("a port without MSI uses INTx");
+        }
+        if choose(pme, true, Some(1), Some(2)) != Some(2)
+            || choose(aer, true, Some(1), Some(2)) != Some(1)
+        {
+            return TestResult::Fail("pcie_pme=nomsi is for the ports with PME");
+        }
+        if choose(pme, true, Some(1), None).is_some()
+            || choose(none, false, Some(1), None).is_some()
+        {
+            return TestResult::Fail("an interrupt where there is none, or no service");
+        }
+        if !pme_msi_disabled(["nomsi"]) || pme_msi_disabled(["force"]) || pme_msi_disabled([]) {
+            return TestResult::Fail("pcie_pme= was misread");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pcie_port", smoke_pcie_port_interrupt_choice);
+
+    /// `pcie_message_numbers`, and what an INTx handler answers for.
+    fn smoke_pcie_port_interrupt_sources() -> TestResult {
+        let all = PortServices {
+            aer: true,
+            hotplug: true,
+            dpc: true,
+            pme: true,
+        };
+        // Interrupt Message Numbers 3, 5 and 7, among other bits.
+        let numbers = |services| message_numbers(services, 3 << 9 | 0x42, 5 << 27 | 1, 0x20 | 7);
+        if numbers(all) != [Some(3), Some(5), Some(7)] {
+            return TestResult::Fail("the Interrupt Message Numbers were misread");
+        }
+        let dpc = PortServices {
+            dpc: true,
+            ..PortServices::default()
+        };
+        if numbers(dpc) != [None, None, Some(7)] {
+            return TestResult::Fail("a message for a service that the port lacks");
+        }
+        if !aer_raised(0x1) || !aer_raised(0x8) || aer_raised(5 << 27 | 0x70) || aer_raised(!0) {
+            return TestResult::Fail("Root Error Status was misread");
+        }
+        if !dpc_raised(0x9) || dpc_raised(0x1) || dpc_raised(!0) {
+            return TestResult::Fail("DPC Status was misread");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pcie_port", smoke_pcie_port_interrupt_sources);
 }

@@ -621,14 +621,20 @@ pub(crate) async fn refresh(xhci: &Xhci, dev: &UsbDev) {
     set_up(xhci, dev, false).await;
 }
 
-/// `dev` loses its configuration (`usb_disable_device`).
+/// `dev` loses its configuration (`usb_disable_device`), or the system goes down
+/// (`usb_unlocked_disable_lpm` of `usb_port_shutdown`).
 pub(crate) async fn stop(xhci: &Xhci, dev: &UsbDev) {
+    turn_off(xhci, dev).await;
+}
+
+/// U1 and U2 go off, and stay off.
+async fn turn_off(links: &impl Links, dev: &UsbDev) {
     let Some(lpm) = &dev.usb3_lpm else {
         return;
     };
     let _turn = Turn::take(dev).await;
     lpm.state.lock().wanted = false;
-    let _ = disable(xhci, dev, lpm).await;
+    let _ = disable(links, dev, lpm).await;
 }
 
 /// The device in `slot`, if it has U1 and U2.

@@ -492,6 +492,68 @@ pub unsafe fn enable_slot_irqs(cfg_phys: u64, pcie_off: u8, bits: u16) {
     }
 }
 
+/// `ctrl->pending_events`: the events that [`take_slot_events`] took and
+/// [`hotplug_isr`] has not seen, by the configuration space of the port.
+static TAKEN_EVENTS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, u16)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+
+/// The event bits of Slot Status, those that [`slot_control_enable`] turns on
+/// and those that firmware may have. None if the port is gone.
+const fn slot_events(status: u16) -> u16 {
+    /// `PCI_EXP_SLTSTA_DLLSC`.
+    const LINK_STATE_CHANGED: u16 = 0x0100;
+    if status == u16::MAX {
+        return 0;
+    }
+    status
+        & (slot_bits::ATTENTION_BUTTON_PRESSED
+            | slot_bits::POWER_FAULT_DETECTED
+            | slot_bits::MRL_SENSOR_CHANGED
+            | slot_bits::PRESENCE_DETECT_CHANGED
+            | slot_bits::COMMAND_COMPLETED
+            | LINK_STATE_CHANGED)
+}
+
+/// `pciehp_isr` for a port on an INTx line, which is asserted for as long as an
+/// event is in Slot Status: take the events out and keep them for
+/// [`hotplug_isr`]. Returns whether there were any.
+pub(crate) fn take_slot_events(port: &crate::BusDevice) -> bool {
+    use crate::pci_cfg::{self as cfg, exp};
+    let crate::BusKind::Pcie { cfg_phys, .. } = port.kind else {
+        return false;
+    };
+    // The slot interrupts only if it is told to.
+    let enabled = cfg::pcie_read16(port, exp::SLTCTL)
+        .is_some_and(|c| c & slot_bits::HOT_PLUG_INTERRUPT_ENABLE != 0);
+    if !enabled {
+        return false;
+    }
+    let events = cfg::pcie_read16(port, exp::SLTSTA).map_or(0, slot_events);
+    if events == 0 {
+        return false;
+    }
+    cfg::pcie_write16(port, exp::SLTSTA, events);
+    keep_events(cfg_phys.raw(), events);
+    true
+}
+
+fn keep_events(port: u64, events: u16) {
+    let mut taken = TAKEN_EVENTS.lock();
+    match taken.iter_mut().find(|t| t.0 == port) {
+        Some(t) => t.1 |= events,
+        None => taken.push((port, events)),
+    }
+}
+
+/// The events kept for the port, once.
+fn taken_events(port: u64) -> u16 {
+    TAKEN_EVENTS
+        .lock()
+        .iter_mut()
+        .find(|t| t.0 == port)
+        .map_or(0, |t| core::mem::take(&mut t.1))
+}
+
 /// Hot-plug ISR — runs in IRQ context. Walks every PCIe
 /// device, reads SlotStatus on every hot-plug-capable bridge,
 /// dispatches the corresponding `HotplugEvent` via the
@@ -534,6 +596,7 @@ pub fn hotplug_isr() {
         }
         // SAFETY: same.
         let sts = unsafe { read_and_clear_slot_status(cfg_phys, pcie_off) };
+        let sts = sts | taken_events(cfg_phys);
         // Attention / MRL / power-fault (#1847): counted, and a
         // power fault cuts slot power when a controller is
         // present — leaving a faulted slot powered is the unsafe
@@ -1010,4 +1073,31 @@ mod attention_tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/hotplug", smoke_boot_slot_needs_power);
+
+    /// The events of a slot on an INTx line reach the worker once.
+    fn smoke_taken_slot_events() -> TestResult {
+        // No port has its configuration space here.
+        const PORT: u64 = 1;
+        let live = SLOT_STATUS_PRESENCE_DETECT_STATE | SLOT_STATUS_MRL_SENSOR_STATE;
+        if slot_events(live) != 0 || slot_events(u16::MAX) != 0 {
+            return TestResult::Fail("the state of a slot is no event");
+        }
+        if slot_events(live | slot_bits::PRESENCE_DETECT_CHANGED | 0x0100)
+            != slot_bits::PRESENCE_DETECT_CHANGED | 0x0100
+        {
+            return TestResult::Fail("an event would hold the line");
+        }
+        keep_events(PORT, slot_bits::PRESENCE_DETECT_CHANGED);
+        keep_events(PORT, slot_bits::POWER_FAULT_DETECTED);
+        if taken_events(PORT)
+            != slot_bits::PRESENCE_DETECT_CHANGED | slot_bits::POWER_FAULT_DETECTED
+        {
+            return TestResult::Fail("an event was lost");
+        }
+        if taken_events(PORT) != 0 {
+            return TestResult::Fail("an event was reported twice");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/hotplug", smoke_taken_slot_events);
 }

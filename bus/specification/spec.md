@@ -620,7 +620,7 @@ As implemented today, hot-plug events flow as `HotplugEvent` via
 `probe_all` on attach and routes detach to the bound driver's
 remove hook (§9.6). The bridge-ISR event source is
 `pcie_port` (Linux `pcieport`): a class-06:04 match that wires
-one MSI vector per root/downstream port to `pcie_aer::aer_isr`
+the interrupt of a root/downstream port to `pcie_aer::aer_isr`
 + `hotplug::hotplug_isr`, enables AER root-error reporting on
 root ports and Slot Control `HPIE|PDC` on hot-plug-capable
 slots. The hot-plug and AER workers run on any CPU and hold
@@ -632,7 +632,15 @@ interrupts off, and the PME one unless it may wake the system, and notes the ser
 `false` when another card is in the slot, and `resume_services(addr)` turns the
 services on again and brings a slot up or down that was filled, emptied or
 changed in the sleep.
-INTx fallback remains unwired, and with it `pcie_pme=nomsi`.
+A port gets its interrupt as `pcie_init_service_irqs` chooses it: one MSI, else
+the MSI-X entries that its services name (`pcie_message_numbers`), else INTx.
+`pcie_pme=nomsi` puts a port with PME on INTx. `set_intx_request(request)` gives
+the bus the function that routes a port's pin and installs the handler, which
+`narf_power::pci_intx::serve_ports` sets before the ports are probed. The handler
+of a shared line looks at the sources of its own port, clears each one that is
+raised and answers `IrqStatus::None` if none was. It takes the slot events out of
+Slot Status for the hot-plug worker. A port that gets no interrupt has no
+services and keeps its link setup.
 
 `pcie_pme` is the native PME service (Linux v7.4 `drivers/pci/pcie/pme.c`) of a
 root port or Root Complex Event Collector whose firmware granted PME through
@@ -645,8 +653,7 @@ one message after the other out of Root Status, hands its requester ID to
 waits a second at most for a message that the port calls pending, where Linux has
 no limit. In a sleep the interrupt wakes the system (`enable_irq_wake`) if the
 port or a function below it may do that, or if the driver of one armed its PME
-itself (`pci::pme::armed_by_driver`). It is off otherwise. A port without MSI
-that has no other service gets no PME and keeps its link setup.
+itself (`pci::pme::armed_by_driver`). It is off otherwise.
 
 Error recovery is `pcie_recovery::do_recovery` (Linux
 `pcie_do_recovery` voting: `error_detected` → `mmio_enabled` /
@@ -1445,6 +1452,12 @@ pub fn pci_ready::wait_for_secondary_bus(&Cap<BusDeviceCap, Write>, bridge: &Bus
 pub fn pci_ready::answers(&BusDevice) -> bool;                   // the test of pci_dev_wait
 pub fn pci_ready::retrain_link_above(&Cap<BusDeviceCap, Write>, &BusDevice) -> bool;  // pcie_failed_link_retrain
 pub fn amd_smn::{read(PhysAddr, u32) -> Option<u32>, write(PhysAddr, u32, u32) -> bool};
+pub fn iosf_mbi::find() -> Option<Mailbox>;   // the units inside a Bay Trail or Cherry Trail
+impl iosf_mbi::Mailbox {                      // iosf_mbi_read, _write, _modify
+    pub fn read(&self, port: u8, op: u8, offset: u32) -> Option<u32>;
+    pub fn write(&self, port: u8, op: u8, offset: u32, value: u32) -> Option<()>;
+    pub fn modify(&self, port: u8, op: u8, offset: u32, value: u32, mask: u32) -> Option<()>;
+}
 ```
 
 `pci_fixup` holds the fixups of drivers/pci/quirks.c and arch/x86/pci/fixup.c

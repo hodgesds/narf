@@ -2004,7 +2004,9 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     `DRIVER_DISABLE_HUB_INITIATED_LPM`). A device that can do it has
     `usb3_hardware_lpm_u1` and `usb3_hardware_lpm_u2` in `power/`; the
     supervisor carries out a written `usb3_lpm_permit`. A link in U1 or U2 goes
-    to U3 in a suspend.
+    to U3 in a suspend. Before a reboot or power-off, U1, U2 and L1 go off for
+    every device that is not suspended (`usb_port_shutdown`, a shutdown hook of at
+    most about 10 s).
   - **`power/` (`usb_power`):** the generic runtime-PM group
     (`narf_power::runtime_pm_sysfs`) plus `autosuspend`, `level`,
     `connected_duration`, `active_duration` and, except on hubs,

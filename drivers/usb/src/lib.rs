@@ -173,6 +173,7 @@ pub fn register_initcalls() {
     // ones here.
     narf_init::register(Stage::PostCore, "usb-bus-pm", || {
         system_sleep::register();
+        usb_port::register_shutdown();
         InitResult::Ok
     });
     // Suspend/resume state replay for the serial classes (#763):

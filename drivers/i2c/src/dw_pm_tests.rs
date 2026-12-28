@@ -11,8 +11,10 @@ use crate::dw_model::{DwModel, VirtualTarget};
 use crate::lpss::LpssI2c;
 use crate::{I2cBus, I2cOp};
 use alloc::string::ToString;
+use core::sync::atomic::AtomicU32;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_memory::PhysAddr;
+use narf_power::iosf_mbi::Semaphore;
 use narf_power::runtime_pm::ManualEnv;
 
 const ADDR: u8 = 0x2c;
@@ -20,6 +22,7 @@ const IC_TAR: u64 = 0x04;
 const IC_FS_SCL_HCNT: u64 = 0x1c;
 const LPSS_RESETS: u64 = 0x204;
 const LPSS_IDLE_LTR: u64 = 0x214;
+const BYT_SW_LTR: u64 = 0x810;
 
 /// Write `value` to register 0x10 of the target.
 fn store(bus: &dyn I2cBus, value: u8) -> Result<(), I2cError> {
@@ -51,6 +54,7 @@ fn pm<C: DwSleep>(controller: C) -> DwPm<C> {
         power: Power::default(),
         smart_suspend: true,
         direct_complete: false,
+        noirq: false,
     }
 }
 
@@ -151,6 +155,129 @@ fn smoke_lpss_sleep_keeps_the_private_registers() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers-i2c", smoke_lpss_sleep_keeps_the_private_registers);
+
+/// A P-Unit that gives the bus away unless it is told to `refuse`.
+#[derive(Default)]
+struct Punit {
+    refuse: AtomicBool,
+    requests: AtomicU32,
+    returns: AtomicU32,
+}
+
+struct PunitLink(Arc<Punit>);
+
+impl Semaphore for PunitLink {
+    fn request(&self) -> bool {
+        self.0.requests.fetch_add(1, Ordering::Relaxed);
+        !self.0.refuse.load(Ordering::Relaxed)
+    }
+    fn granted(&self) -> bool {
+        true
+    }
+    fn give_back(&self) {
+        self.0.returns.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Punit {
+    /// The requests since the last call, or `None` if the P-Unit lacks the bus.
+    fn requests(&self) -> Option<u32> {
+        let requests = self.requests.swap(0, Ordering::Relaxed);
+        (requests == self.returns.swap(0, Ordering::Relaxed)).then_some(requests)
+    }
+}
+
+fn bay_trail(
+    model: &DwModel,
+    punit: Option<&Arc<Punit>>,
+) -> Result<DwPm<LpssI2c<DwModel>>, &'static str> {
+    let name = "smoke-dw-pm-byt".to_string();
+    let controller = LpssI2c::with_regs(name, PhysAddr::new(0), 4096, None, model.clone())
+        .bay_trail_for_test(punit.map(|punit| PmicBus::new(Box::new(PunitLink(punit.clone())))));
+    controller
+        .probe_component_type()
+        .and_then(|()| controller.enable())
+        .map_err(|_| "bring-up failed against the DW model")?;
+    let mut pm = pm(controller);
+    pm.smart_suspend = false;
+    pm.noirq = true;
+    Ok(pm)
+}
+
+/// `i2c-designware-baytrail.c`: each transfer gets the bus from the P-Unit and
+/// gives it back, also when it fails. Without the bus there is no transfer.
+fn smoke_dw_punit_shares_the_bus() -> TestResult {
+    verdict((|| {
+        let model = model();
+        let punit = Arc::new(Punit::default());
+        let pm = bay_trail(&model, Some(&punit))?;
+        let bus = &*pm.controller;
+        store(bus, 1).map_err(|_| "a transfer failed")?;
+        if punit.requests() != Some(1) || model.target_reg(ADDR, 0x10) != 1 {
+            return Err("a transfer did not get the bus once");
+        }
+        let absent = block_on_spin(bus.transfer(ADDR + 1, &mut [I2cOp::Write(&[0])]));
+        if absent != Err(I2cError::Nack) || punit.requests() != Some(1) {
+            return Err("the bus did not go back after an error");
+        }
+        punit.refuse.store(true, Ordering::Relaxed);
+        if store(bus, 2) != Err(I2cError::Timeout) || model.target_reg(ADDR, 0x10) != 1 {
+            return Err("a transfer without the bus");
+        }
+        punit.refuse.store(false, Ordering::Relaxed);
+        if punit.requests() != Some(1) {
+            return Err("the refused request was not taken back");
+        }
+        // shared_with_punit: the controller goes on, and is programmed again.
+        pm.suspend_late().map_err(|_| "suspend_late failed")?;
+        pm.suspend_noirq().map_err(|_| "suspend_noirq failed")?;
+        if model.stored_reg(IC_ENABLE) & 1 == 0 || punit.requests() != Some(0) {
+            return Err("the suspend touched a controller that the P-Unit shares");
+        }
+        pm.resume_noirq().map_err(|_| "resume_noirq failed")?;
+        if punit.requests() != Some(1) {
+            return Err("the resume did not ask for the bus");
+        }
+        store(bus, 3).map_err(|_| "a transfer after the sleep failed")
+    })())
+}
+kernel_test_in!("drivers-i2c", smoke_dw_punit_shares_the_bus);
+
+/// `resume_from_noirq`: a controller of Bay Trail runs until the interrupts are
+/// off, and again before they are on. Its private registers come back.
+fn smoke_dw_bay_trail_sleeps_in_the_noirq_phase() -> TestResult {
+    verdict((|| {
+        let model = model();
+        let pm = bay_trail(&model, None)?;
+        let bus = &*pm.controller;
+        // SAFETY: a register of the model.
+        unsafe { model.write32(BYT_SW_LTR, 0x1234) };
+        pm.suspend_late().map_err(|_| "suspend_late failed")?;
+        store(bus, 1).map_err(|_| "the firmware could not use the bus in the late phase")?;
+        pm.suspend_noirq().map_err(|_| "suspend_noirq failed")?;
+        if model.stored_reg(IC_ENABLE) != 0 || store(bus, 2) != Err(I2cError::Suspended) {
+            return Err("the controller still ran in the sleep");
+        }
+        lose(&model, BYT_SW_LTR);
+        lose(&model, 0x804);
+        pm.resume_noirq().map_err(|_| "resume_noirq failed")?;
+        store(bus, 3).map_err(|_| "a transfer before the interrupts are on failed")?;
+        pm.resume_early().map_err(|_| "resume_early failed")?;
+        if model.stored_reg(BYT_SW_LTR) != 0x1234 || model.stored_reg(0x804) != 0b11 {
+            return Err("the private registers were lost");
+        }
+        // The image of a hibernation is written with the driver's own callbacks.
+        pm.freeze_late().map_err(|_| "freeze_late failed")?;
+        pm.freeze_noirq().map_err(|_| "freeze_noirq failed")?;
+        if model.stored_reg(IC_ENABLE) != 0 {
+            return Err("the controller ran while the image was made");
+        }
+        pm.thaw_noirq().map_err(|_| "thaw_noirq failed")?;
+        pm.thaw_early().map_err(|_| "thaw_early failed")?;
+        store(bus, 4).map_err(|_| "a transfer after the image failed")
+    })())
+}
+kernel_test_in!("drivers-i2c", smoke_dw_bay_trail_sleeps_in_the_noirq_phase);
 
 /// A controller with runtime power management on a clock of its own, idle now.
 fn runtime_pm() -> Result<(DwModel, DwPm<AmdFchI2c<DwModel>>, Arc<ManualEnv>), &'static str> {

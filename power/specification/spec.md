@@ -1292,6 +1292,14 @@ is a request, a write gives it microseconds, a read the smallest of all requests
 The governor obeys both (`cpuidle_governor_latency_req`), and a new limit for the
 running system wakes the idle CPUs (`scheduler::wake_up_all_idle_cpus`).
 
+`iosf_mbi::PmicBus::block` keeps the P-Unit of a Bay Trail or Cherry Trail off the
+I2C bus to the power chip until its result is dropped
+(`iosf_mbi_block_punit_i2c_access`). The first user asks for the semaphore, for up
+to 500 ms, and the last one gives it back. Meanwhile a request of 0 us keeps the
+CPUs out of deep idle states, as entering one would need the P-Unit to use the bus.
+`pmic_bus()` is the bus of this machine, if it has the mailbox
+(`narf_bus::iosf_mbi`).
+
 `can_reach_deepest_state()` says whether the hardware can reach its deepest state
 in this sleep: every CPU has such an idle state within the latency limit, and the graphics driver has said
 in its suspend that the display engine is off (`suspend::set_display_engine_off`). Each
@@ -2757,6 +2765,7 @@ impl Intx {
         name: &'static str, cookie: u64, handler: SyncHandler) -> Option<Intx>;
     pub fn vector(&self) -> u8;
 }   // Drop is free_irq
+pub fn serve_ports();  // INTx for PCIe ports that cannot send messages
 ```
 
 `Intx::request` resolves the function's pin (x86_64: `_PRT` through

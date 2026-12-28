@@ -66,7 +66,7 @@ use narf_power::runtime_pm::{RuntimePmDevice, SchedulerEnv};
 
 use crate::amdpsp::{Arbitration, NotShared};
 use crate::dw::{DwRegs, MmioDwRegs};
-use crate::dw_pm::{self, AdapterSleep, DwPm, DwSleep, Power};
+use crate::dw_pm::{self, AdapterSleep, DwPm, DwSleep, Power, Sharer};
 use crate::{I2cBus, I2cError, I2cOp};
 
 // ── ACPI HIDs we recognise ─────────────────────────────────────────
@@ -461,8 +461,8 @@ impl<R: DwRegs> DwSleep for AmdFchI2c<R> {
     fn runtime(&self) -> &OnceLock<Arc<RuntimePmDevice>> {
         &self.runtime
     }
-    fn arbitration(&self) -> Option<&Arbitration> {
-        self.arbitration.as_deref()
+    fn sharer(&self) -> Option<Sharer<'_>> {
+        self.arbitration.as_deref().map(Sharer::Psp)
     }
     fn stop(&self) {
         dw_pm::disable(&self.regs);
@@ -909,7 +909,8 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     let up = narf_scheduler::block_on_spin(dw_pm::with_lock(&driver, || {
         driver.probe_component_type().map_err(|e| ("probe", e))?;
         driver.enable().map_err(|e| ("enable", e))
-    }));
+    }))
+    .unwrap_or_else(|e| Err(("bus", e)));
     if let Err((step, e)) = up {
         let _ = writeln!(
             narf_console::Writer,
@@ -934,6 +935,7 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
         power,
         smart_suspend: true,
         direct_complete: false,
+        noirq: false,
     });
     narf_power::device_pm::register_device_pm_ops(path, pm.clone());
     pm.register_async(path);

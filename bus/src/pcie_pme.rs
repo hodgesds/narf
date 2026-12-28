@@ -195,7 +195,8 @@ pub fn source_kind(device: &BusDevice) -> PmeSource {
     }
 }
 
-fn cookie(addr: BusAddr) -> u64 {
+/// Names a port to its interrupt handler.
+pub(crate) fn cookie(addr: BusAddr) -> u64 {
     match addr {
         BusAddr::Pcie(a) => {
             u64::from(a.segment) << 16

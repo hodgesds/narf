@@ -12,13 +12,17 @@
 //! last one the controller stops, and its ACPI device goes into the deepest
 //! state. The next transfer starts it again. A transfer takes the reference
 //! before the bus, and the runtime callbacks take the bus, so neither waits for
-//! the other in a circle.
+//! the other in a circle. A controller that the P-Unit shares goes on, as the
+//! probe keeps a reference.
 //!
 //! **Sleep.** The devices on the bus still use it in their own suspend. So a
 //! controller stops in the late phase, and runs again in the early one, before
 //! their resume. A transfer in between fails ([`I2cError::Suspended`]). A
 //! controller that is runtime-suspended already stays so if its ACPI state fits
-//! the sleep.
+//! the sleep. On Bay Trail and Cherry Trail the firmware uses the bus until the
+//! interrupts are off, to turn other devices off and on. There the controller
+//! stops and runs again in that phase (`resume_from_noirq` in
+//! `drivers/acpi/x86/lpss.c`).
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -30,6 +34,7 @@ use narf_lib::mutex::{Mutex as AsyncMutex, MutexGuard};
 use narf_lib::sync::OnceLock;
 use narf_power::acpi_pm_domain::{AcpiCompanion, Wake};
 use narf_power::device_pm::{DevicePmError, DevicePmOps};
+use narf_power::iosf_mbi::{PmicAccess, PmicBus};
 use narf_power::runtime_pm::{
     active_auto, RpmActiveRef, RpmEnv, RpmError, RpmFuture, RpmStatus, RuntimePmDevice,
     RuntimePmOps,
@@ -107,6 +112,19 @@ pub(crate) fn hold_bus(mutex: &AsyncMutex<()>) -> Option<MutexGuard<'_, ()>> {
     bus
 }
 
+/// Who uses the bus of a controller besides the CPU.
+pub(crate) enum Sharer<'a> {
+    /// `i2c-designware-amdpsp.c`.
+    Psp(&'a Arbitration),
+    /// `i2c-designware-baytrail.c`.
+    Punit(&'a Arc<PmicBus>),
+}
+
+/// Keep the P-Unit off the bus until the result is dropped.
+pub(crate) async fn block_punit(bus: &Arc<PmicBus>) -> Result<PmicAccess, I2cError> {
+    bus.block().await.map_err(|_| I2cError::Timeout)
+}
+
 /// A driver of a DesignWare controller, for [`DwPm`].
 pub(crate) trait DwSleep: Send + Sync {
     /// The mutex that a transfer holds.
@@ -114,11 +132,11 @@ pub(crate) trait DwSleep: Send + Sync {
     fn sleep(&self) -> &AdapterSleep;
     /// The runtime power management, once the probe has set it up.
     fn runtime(&self) -> &OnceLock<Arc<RuntimePmDevice>>;
-    /// Who shares the bus.
-    fn arbitration(&self) -> Option<&Arbitration> {
+    fn sharer(&self) -> Option<Sharer<'_>> {
         None
     }
-    /// Stop the controller, by the holder of the bus.
+    /// Stop the controller, by the holder of the bus. One that the P-Unit shares
+    /// goes on (`shared_with_punit`).
     fn stop(&self);
     /// `i2c_dw_init`: program the controller, which may have lost its registers.
     /// An error when it does not answer.
@@ -126,20 +144,38 @@ pub(crate) trait DwSleep: Send + Sync {
 }
 
 /// `i2c_dw_acquire_lock`, `step` and `i2c_dw_release_lock`, by the holder of the
-/// bus. The waits have a limit.
+/// bus. The waits have a limit. Without the lock there is no `step`.
 pub(crate) async fn with_lock<C: DwSleep, T: Send>(
     controller: &C,
     step: impl FnOnce() -> T + Send,
-) -> T {
-    let arbitration = controller.arbitration();
-    if let Some(arbitration) = arbitration {
-        arbitration.take().await;
+) -> Result<T, I2cError> {
+    match controller.sharer() {
+        None => Ok(step()),
+        Some(Sharer::Psp(psp)) => {
+            psp.take().await;
+            let result = step();
+            psp.release().await;
+            Ok(result)
+        }
+        Some(Sharer::Punit(bus)) => {
+            let _access = block_punit(bus).await?;
+            Ok(step())
+        }
     }
-    let result = step();
-    if let Some(arbitration) = arbitration {
-        arbitration.release().await;
+}
+
+/// `i2c_dw_runtime_suspend`, by the holder of the bus.
+async fn stop<C: DwSleep>(controller: &C) {
+    if matches!(controller.sharer(), Some(Sharer::Punit(_))) {
+        controller.stop();
+    } else {
+        let _ = with_lock(controller, || controller.stop()).await;
     }
-    result
+}
+
+/// `i2c_dw_runtime_resume`, by the holder of the bus.
+async fn start<C: DwSleep>(controller: &C) -> Result<(), I2cError> {
+    with_lock(controller, || controller.start()).await?
 }
 
 /// How long a controller may take to answer after it was powered on. Linux waits
@@ -254,13 +290,13 @@ impl<C: DwSleep + 'static> RuntimePmOps for RuntimeOps<C> {
         Box::pin(async move {
             let controller = self.controller.upgrade().ok_or(RpmError::Failed)?;
             let _bus = controller.bus().lock().await;
-            with_lock(&*controller, || controller.stop()).await;
+            stop(&*controller).await;
             if self.power.down(true) {
                 return Ok(());
             }
             // The core has the controller as running from here on.
             self.power.up();
-            let _ = with_lock(&*controller, || controller.start()).await;
+            let _ = start(&*controller).await;
             Err(RpmError::Again)
         })
     }
@@ -270,9 +306,7 @@ impl<C: DwSleep + 'static> RuntimePmOps for RuntimeOps<C> {
             let _bus = controller.bus().lock().await;
             self.power.up();
             // The next transfer tries again.
-            with_lock(&*controller, || controller.start())
-                .await
-                .map_err(|_| RpmError::Again)
+            start(&*controller).await.map_err(|_| RpmError::Again)
         })
     }
 }
@@ -342,6 +376,8 @@ pub(crate) struct DwPm<C> {
     /// What `i2c_dw_prepare` returns: nothing uses the controller in the suspend
     /// and resume of other devices.
     pub(crate) direct_complete: bool,
+    /// `resume_from_noirq`: it runs until the interrupts are off.
+    pub(crate) noirq: bool,
 }
 
 impl<C: DwSleep + 'static> DwPm<C> {
@@ -360,7 +396,7 @@ impl<C: DwSleep> DwPm<C> {
     fn stop(&self) -> Result<(), DevicePmError> {
         let _bus = hold_bus(self.controller.bus()).ok_or(DevicePmError::Busy)?;
         self.controller.sleep().mark(true);
-        block_on_spin(with_lock(&*self.controller, || self.controller.stop()));
+        block_on_spin(stop(&*self.controller));
         Ok(())
     }
 
@@ -369,8 +405,7 @@ impl<C: DwSleep> DwPm<C> {
     fn start(&self) -> Result<(), DevicePmError> {
         // No transfer runs now, and none can start.
         let _bus = hold_bus(self.controller.bus());
-        block_on_spin(with_lock(&*self.controller, || self.controller.start()))
-            .map_err(|_| DevicePmError::DriverError)?;
+        block_on_spin(start(&*self.controller)).map_err(|_| DevicePmError::DriverError)?;
         self.controller.sleep().mark(false);
         Ok(())
     }
@@ -410,16 +445,33 @@ impl<C: DwSleep> DwPm<C> {
         if !self.runtime_disable() {
             return Ok(());
         }
-        let mut result = self.stop();
-        if result.is_ok() && power_down && !self.power.down(false) {
-            self.power.up();
-            let _ = self.start();
-            result = Err(DevicePmError::DriverError);
-        }
+        let result = self.stop_and_power_down(power_down);
         if result.is_err() {
             self.runtime_enable();
         }
         result
+    }
+
+    /// Stop the controller, or leave it running and return an error.
+    fn stop_and_power_down(&self, power_down: bool) -> Result<(), DevicePmError> {
+        self.stop()?;
+        if power_down && !self.power.down(false) {
+            self.power.up();
+            let _ = self.start();
+            return Err(DevicePmError::DriverError);
+        }
+        Ok(())
+    }
+
+    /// Run the controller again. With `device_resume_noirq`, which has a device
+    /// that stayed suspended resumed like the others.
+    fn power_up_and_start(&self) -> Result<(), DevicePmError> {
+        self.power.up();
+        self.start()?;
+        if let Some(rpm) = self.runtime() {
+            let _ = rpm.set_active();
+        }
+        Ok(())
     }
 }
 
@@ -445,16 +497,33 @@ impl<C: DwSleep> DevicePmOps for DwPm<C> {
         Ok(())
     }
     fn suspend_late(&self) -> Result<(), DevicePmError> {
+        if self.noirq {
+            self.runtime_disable();
+            return Ok(());
+        }
         self.suspend_with(true)
     }
-    /// With `device_resume_noirq`, which has a device that stayed suspended resumed
-    /// like the others.
-    fn resume_early(&self) -> Result<(), DevicePmError> {
-        self.power.up();
-        let result = self.start();
-        if let Some(rpm) = self.runtime().filter(|_| result.is_ok()) {
-            let _ = rpm.set_active();
+    /// `acpi_lpss_suspend_noirq`.
+    fn suspend_noirq(&self) -> Result<(), DevicePmError> {
+        let suspended = |rpm: &Arc<RuntimePmDevice>| rpm.status() == RpmStatus::Suspended;
+        if !self.noirq || self.runtime().is_some_and(suspended) {
+            return Ok(());
         }
+        self.stop_and_power_down(true)
+    }
+    /// `acpi_lpss_resume_noirq`.
+    fn resume_noirq(&self) -> Result<(), DevicePmError> {
+        if self.noirq {
+            self.power_up_and_start()?;
+        }
+        Ok(())
+    }
+    fn resume_early(&self) -> Result<(), DevicePmError> {
+        let result = if self.noirq {
+            Ok(())
+        } else {
+            self.power_up_and_start()
+        };
         self.runtime_enable();
         result
     }
@@ -465,6 +534,17 @@ impl<C: DwSleep> DevicePmOps for DwPm<C> {
     /// The image is written with the power on.
     fn freeze_late(&self) -> Result<(), DevicePmError> {
         self.suspend_with(false)
+    }
+    fn freeze_noirq(&self) -> Result<(), DevicePmError> {
+        Ok(())
+    }
+    fn thaw_noirq(&self) -> Result<(), DevicePmError> {
+        Ok(())
+    }
+    fn thaw_early(&self) -> Result<(), DevicePmError> {
+        let result = self.power_up_and_start();
+        self.runtime_enable();
+        result
     }
     /// With `device_complete`.
     fn complete(&self) {
