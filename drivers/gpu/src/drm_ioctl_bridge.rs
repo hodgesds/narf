@@ -592,7 +592,7 @@ pub struct VirtGpuRenderState {
     context_ready: AtomicBool,
     /// Per-open DRM syncobj table (like Linux's per-DRM-file syncobj IDR). The
     /// DRM native context creates syncobjs during device init and rendering.
-    syncobjs: narf_lib::sync::IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>,
+    syncobjs: narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>,
     /// Successful FENCE_FD_OUT submissions awaiting fd installation, keyed by
     /// the submitting task. The syscall layer consumes its own entry right
     /// after dispatch, so concurrent ioctls sharing one DRM fd cannot attach
@@ -617,7 +617,7 @@ impl VirtGpuRenderState {
             context_ring_mask: AtomicU64::new(0),
             context_explicit_debug_name: AtomicBool::new(false),
             context_ready: AtomicBool::new(false),
-            syncobjs: narf_lib::sync::IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new()),
+            syncobjs: narf_lib::sync::SharedRegistryLock::new(crate::drm::syncobj::SyncObjTable::new()),
             pending_execbuf_fences: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
         }
     }
@@ -1211,7 +1211,7 @@ impl VirtGpuRenderState {
     #[cfg(feature = "amdgpu")]
     pub(crate) fn syncobjs(
         &self,
-    ) -> &narf_lib::sync::IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable> {
+    ) -> &narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable> {
         &self.syncobjs
     }
     /// Whether `handle` is one of this open's virtio-gpu buffers.

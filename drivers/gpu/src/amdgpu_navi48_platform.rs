@@ -541,11 +541,11 @@ fn register_submitter(
                 [None; crate::amdgpu_jpeg_navi48::SLOTS],
             ),
             contexts: [const { narf_lib::sync::IrqSafeSpinLock::new((0, 0)) }; RINGS],
-            vmids: narf_lib::sync::IrqSafeSpinLock::new(crate::amdgpu_vmid::VmidManager::new(
+            vmids: narf_lib::sync::SharedRegistryLock::new(crate::amdgpu_vmid::VmidManager::new(
                 CLIENT_VMIDS.0,
                 CLIENT_VMIDS.1,
             )),
-            mm_vmids: narf_lib::sync::IrqSafeSpinLock::new(crate::amdgpu_vmid::VmidManager::new(
+            mm_vmids: narf_lib::sync::SharedRegistryLock::new(crate::amdgpu_vmid::VmidManager::new(
                 CLIENT_VMIDS.0,
                 CLIENT_VMIDS.1,
             )),
@@ -1608,9 +1608,9 @@ struct Submitter {
     /// a reset reuses the retained copy. Touched only under OWNER.
     jpeg_slots: narf_lib::sync::IrqSafeSpinLock<[Option<u64>; crate::amdgpu_jpeg_navi48::SLOTS]>,
     /// Touched only under OWNER, beside the submission it grants.
-    vmids: narf_lib::sync::IrqSafeSpinLock<crate::amdgpu_vmid::VmidManager>,
+    vmids: narf_lib::sync::SharedRegistryLock<crate::amdgpu_vmid::VmidManager>,
     /// MMHUB VMIDs are independent of the graphics/compute/SDMA namespace.
-    mm_vmids: narf_lib::sync::IrqSafeSpinLock<crate::amdgpu_vmid::VmidManager>,
+    mm_vmids: narf_lib::sync::SharedRegistryLock<crate::amdgpu_vmid::VmidManager>,
     /// Each ring's last job's context, `(VmState::owner, ctx_id)`: the
     /// scheduler entity Linux compares for AMDGPU_HAVE_CTX_SWITCH. One
     /// lock per ring: a submit on GFX never waits on a submit on SDMA.

@@ -47,10 +47,13 @@ use alloc::string::String;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::FsError;
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{
+    mutex::{Mutex, SharedMutex},
+    sync::IrqSafeSpinLock,
+};
 
 /// Serializes every queued control change.
-static CONTROL: Mutex<()> = Mutex::new(());
+static CONTROL: SharedMutex<()> = SharedMutex::new(());
 /// Set once a completed boot publishes its controls; cleared on loss.
 static READY: AtomicBool = AtomicBool::new(false);
 /// The applied level ([`ForcedLevel::code`]); the user's level for a
