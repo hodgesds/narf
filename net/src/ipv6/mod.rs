@@ -24,6 +24,7 @@
 //! - `exthdrs` — extension headers.
 //! - `seg6` — segment routing.
 //! - `rpl` — the source routes of low-power networks.
+//! - `ioam6` — what nodes say of themselves in the packets that pass them.
 //! - `pneigh` — the addresses that this host answers for (`proxy_ndp`).
 //! - `dst_gc` — when the latter are looked over (`net.ipv6.route.gc_*`).
 //! - `icmp_limit` — how many ICMPv6 messages a destination gets, and which echo requests
@@ -40,6 +41,7 @@ pub(crate) mod forward;
 pub mod icmp6_sock;
 pub(crate) mod icmp_limit;
 mod ifid;
+pub(crate) mod ioam6;
 pub mod mcast;
 pub mod mib;
 pub mod mld;

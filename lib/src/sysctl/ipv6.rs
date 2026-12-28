@@ -78,6 +78,11 @@ pub enum Key {
     /// The device takes the source routes of low-power networks, if all do.
     RplSegEnabled = 51,
     RaDefrtrMetric = 52,
+    /// The device takes in-situ telemetry, and what it is called there.
+    Ioam6Enabled = 53,
+    Ioam6Id = 54,
+    /// [`Key::is_unsigned`].
+    Ioam6IdWide = 55,
     NdiscEvictNocarrier = 56,
     AcceptUntrackedNa = 57,
     AcceptRaMinLft = 58,
@@ -177,6 +182,10 @@ const TABLE: &[(Key, &str, i32, (i32, i32))] = &[
     (Key::DisablePolicy, "disable_policy", 0, ANY),
     (Key::NdiscTclass, "ndisc_tclass", 0, (0, 255)),
     (Key::RplSegEnabled, "rpl_seg_enabled", 0, ANY),
+    (Key::Ioam6Enabled, "ioam6_enabled", 0, BOOL),
+    // `IOAM6_DEFAULT_IF_ID`, `IOAM6_DEFAULT_IF_ID_WIDE`: every bit is set.
+    (Key::Ioam6Id, "ioam6_id", 0xffff, (0, 0xffff)),
+    (Key::Ioam6IdWide, "ioam6_id_wide", -1, ANY),
     (Key::NdiscEvictNocarrier, "ndisc_evict_nocarrier", 1, BOOL),
     (Key::AcceptUntrackedNa, "accept_untracked_na", 0, (0, 2)),
     (Key::ForceForwarding, "force_forwarding", 0, BOOL),
@@ -196,6 +205,11 @@ impl Key {
     /// Whether its files are there to be read alone.
     pub fn is_read_only(self) -> bool {
         self == Self::McForwarding
+    }
+
+    /// Whether its values are the bits of a `u32` (`proc_douintvec`).
+    pub fn is_unsigned(self) -> bool {
+        self == Self::Ioam6IdWide
     }
 
     /// The values a write may set (the key's `proc_handler` bounds).

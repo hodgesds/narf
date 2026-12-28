@@ -16,7 +16,7 @@ use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
 use super::addrs;
 use super::forward::{forward, Transit};
 use super::mib::{self, Ip6};
-use super::{rpl, seg6};
+use super::{ioam6, rpl, seg6};
 use crate::ipv6_stack::{self, Icmp6ErrorKind, L2Dst};
 use crate::pkt_ipv6::IPV6_HDR_LEN;
 use crate::xfrm::{self, input::SecPath};
@@ -32,6 +32,7 @@ const TLV_PAD1: u8 = 0;
 const TLV_PADN: u8 = 1;
 const TLV_ROUTER_ALERT: u8 = 5;
 const TLV_CALIPSO: u8 = 7;
+const TLV_IOAM: u8 = 49;
 const TLV_JUMBO: u8 = 194;
 const TLV_HOME_ADDRESS: u8 = 201;
 
@@ -264,6 +265,11 @@ impl<'a> Chain<'a> {
                     // `ipv6_hop_calipso`, without a label that anybody maps.
                     let fits = size >= 10 && usize::from(self.packet[at + 6]) * 4 + 10 <= size;
                     if !fits {
+                        return Err(None);
+                    }
+                }
+                TLV_IOAM if hop_by_hop => {
+                    if !ioam6::receive(self, at) {
                         return Err(None);
                     }
                 }

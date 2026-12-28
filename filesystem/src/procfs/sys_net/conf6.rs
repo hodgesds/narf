@@ -124,6 +124,9 @@ impl Conf6 {
             Dir::Default => ipv6::default_value(net_ns_id, key),
             Dir::Device(iface) => ipv6::device_in(net_ns_id, iface, key),
         };
+        if key.is_unsigned() {
+            return Ok(format!("{}\n", v as u32));
+        }
         Ok(format!("{v}\n"))
     }
 
@@ -197,7 +200,12 @@ impl ProcFile for Conf6 {
             self.set_secret(text)?;
             return Ok(buf.len());
         };
-        let v = text.parse::<i32>().map_err(|_| FsError::InvalidData)?;
+        let v = if key.is_unsigned() {
+            text.parse::<u32>().map(|v| v as i32)
+        } else {
+            text.parse::<i32>()
+        };
+        let v = v.map_err(|_| FsError::InvalidData)?;
         let (min, max) = key.bounds();
         if !(min..=max).contains(&v) {
             return Err(FsError::InvalidData);
@@ -233,6 +241,13 @@ fn conf6_files_belong_to_their_namespace() -> narf_kernel_test::TestResult {
         let routed = file(NET, Dir::All, Some(Key::McForwarding));
         if routed.perms() != 0o444 || routed.write(b"1\n") != Err(FsError::ReadOnly) {
             return Err("mc_forwarding can be written");
+        }
+        let wide = file(NET, dev(), Some(Key::Ioam6IdWide));
+        if wide.read() != b"4294967295\n" || wide.write(b"4294967294\n").is_err() {
+            return Err("ioam6_id_wide has not 32 bits");
+        }
+        if wide.read() != b"4294967294\n" || wide.write(b"-1\n").is_ok() {
+            return Err("ioam6_id_wide is below 0");
         }
         let secret = file(NET, dev(), None);
         let mut buf = [0u8; 64];
