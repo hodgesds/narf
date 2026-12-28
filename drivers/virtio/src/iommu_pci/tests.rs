@@ -5,16 +5,16 @@
 
 //! virtio-iommu-pci smokes — clean-room, sourced from VirtIO 1.2 §5.16.
 //!
-//! Stage 1: PCI match table + §5.16.4 device-cfg decode round-trip.
-//! Stage 2: §5.16.6 request encode/decode round-trips.
+//! The PCI match table, the device config, and the wire form of the requests.
 
 #![cfg(target_arch = "x86_64")]
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::{
-    unattached_bypass, IommuDeviceConfig, IommuOp, ReqAttach, ReqDetach, ReqHeader, ReqMap,
-    ReqUnmap, VIRTIO_IOMMU_F_BYPASS, VIRTIO_IOMMU_F_BYPASS_CONFIG, VIRTIO_IOMMU_PCI_DEVICE,
+    unattached_bypass, IommuDeviceConfig, IommuOp, ReqAttach, ReqDetach, ReqMap, ReqUnmap,
+    VIRTIO_IOMMU_ATTACH_F_BYPASS, VIRTIO_IOMMU_F_BYPASS, VIRTIO_IOMMU_F_BYPASS_CONFIG,
+    VIRTIO_IOMMU_MAP_F_READ, VIRTIO_IOMMU_MAP_F_WRITE, VIRTIO_IOMMU_PCI_DEVICE,
     VIRTIO_IOMMU_PCI_VENDOR,
 };
 
@@ -104,7 +104,7 @@ kernel_test_in!(
     smoke_virtio_iommu_pci_config_decode
 );
 
-// ── Stage 2: §5.16.6 request encode/decode round-trips ─────────────
+// ── Requests ───────────────────────────────────────────────────────
 
 fn smoke_virtio_iommu_pci_opcode_values() -> TestResult {
     // §5.16.6 fixes the opcode numbers; pin them here.
@@ -142,176 +142,61 @@ kernel_test_in!(
     smoke_virtio_iommu_pci_opcode_values
 );
 
-fn smoke_virtio_iommu_pci_req_attach_roundtrip() -> TestResult {
-    let req = ReqAttach {
-        domain: 0xDEAD_BEEF,
-        endpoint: 0x1234_5678,
+/// Each request byte for byte as `struct virtio_iommu_req_*` without its tail
+/// has it (Linux v7.4 `include/uapi/linux/virtio_iommu.h`): a head of four
+/// bytes, then the fields. A device reads them by offset, so a round trip
+/// through our own decoder would prove nothing.
+fn smoke_virtio_iommu_pci_requests_have_the_wire_form() -> TestResult {
+    let attach = ReqAttach {
+        domain: 0x0403_0201,
+        endpoint: 0x0807_0605,
+        flags: VIRTIO_IOMMU_ATTACH_F_BYPASS,
     };
-    let bytes = req.encode(0xA5A5_5A5A);
-    if bytes.len() != ReqAttach::WIRE_SIZE {
-        return TestResult::Fail("attach wire size");
+    if attach.encode() != [1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 1, 0, 0, 0, 0, 0, 0, 0] {
+        return TestResult::Fail("ATTACH");
     }
-    if bytes[0] != IommuOp::Attach as u8 {
-        return TestResult::Fail("attach opcode byte");
-    }
-    let (h, back) = match ReqAttach::decode(&bytes) {
-        Some(t) => t,
-        None => return TestResult::Fail("attach decode None"),
+    let detach = ReqDetach {
+        domain: 0x0403_0201,
+        endpoint: 0x0807_0605,
     };
-    if h.op != IommuOp::Attach || h.flags != 0xA5A5_5A5A {
-        return TestResult::Fail("attach header round-trip");
+    if detach.encode() != [2, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0] {
+        return TestResult::Fail("DETACH");
     }
-    if back != req {
-        return TestResult::Fail("attach payload round-trip");
+    let map = ReqMap {
+        domain: 0x0403_0201,
+        virt_start: 0x1000,
+        virt_end: 0x1FFF,
+        phys_start: 0x8000_0000,
+        flags: VIRTIO_IOMMU_MAP_F_READ | VIRTIO_IOMMU_MAP_F_WRITE,
+    };
+    let mut want = [0u8; 36];
+    want[0] = 3;
+    want[4..8].copy_from_slice(&[1, 2, 3, 4]);
+    want[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    want[16..24].copy_from_slice(&0x1FFFu64.to_le_bytes());
+    want[24..32].copy_from_slice(&0x8000_0000u64.to_le_bytes());
+    want[32] = 3;
+    if map.encode() != want {
+        return TestResult::Fail("MAP");
+    }
+    let unmap = ReqUnmap {
+        domain: 0x0403_0201,
+        virt_start: 0x1000,
+        virt_end: 0x1FFF,
+    };
+    let mut want = [0u8; 28];
+    want[0] = 4;
+    want[4..8].copy_from_slice(&[1, 2, 3, 4]);
+    want[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    want[16..24].copy_from_slice(&0x1FFFu64.to_le_bytes());
+    if unmap.encode() != want {
+        return TestResult::Fail("UNMAP");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/virtio/iommu_pci",
-    smoke_virtio_iommu_pci_req_attach_roundtrip
-);
-
-fn smoke_virtio_iommu_pci_req_detach_roundtrip() -> TestResult {
-    let req = ReqDetach {
-        domain: 0x0000_0042,
-        endpoint: 0xCAFE_F00D,
-    };
-    let bytes = req.encode(0);
-    if bytes.len() != ReqDetach::WIRE_SIZE {
-        return TestResult::Fail("detach wire size");
-    }
-    if bytes[0] != IommuOp::Detach as u8 {
-        return TestResult::Fail("detach opcode byte");
-    }
-    let (h, back) = match ReqDetach::decode(&bytes) {
-        Some(t) => t,
-        None => return TestResult::Fail("detach decode None"),
-    };
-    if h.op != IommuOp::Detach || h.flags != 0 {
-        return TestResult::Fail("detach header round-trip");
-    }
-    if back != req {
-        return TestResult::Fail("detach payload round-trip");
-    }
-    // Cross-op rejection: an Attach-encoded blob must not decode as Detach.
-    let attach_bytes = ReqAttach {
-        domain: 1,
-        endpoint: 2,
-    }
-    .encode(0);
-    if ReqDetach::decode(&attach_bytes).is_some() {
-        return TestResult::Fail("detach decoded an attach blob");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/virtio/iommu_pci",
-    smoke_virtio_iommu_pci_req_detach_roundtrip
-);
-
-fn smoke_virtio_iommu_pci_req_map_roundtrip() -> TestResult {
-    let req = ReqMap {
-        domain: 7,
-        virt_start: 0x0000_1000_0000_0000,
-        virt_end: 0x0000_1000_0000_0FFF,
-        phys_start: 0x0000_0000_8000_0000,
-        map_flags: 0b0000_0111, // READ|WRITE|EXEC
-    };
-    let bytes = req.encode(0x1);
-    if bytes.len() != ReqMap::WIRE_SIZE {
-        return TestResult::Fail("map wire size");
-    }
-    if bytes[0] != IommuOp::Map as u8 {
-        return TestResult::Fail("map opcode byte");
-    }
-    let (h, back) = match ReqMap::decode(&bytes) {
-        Some(t) => t,
-        None => return TestResult::Fail("map decode None"),
-    };
-    if h.op != IommuOp::Map || h.flags != 0x1 {
-        return TestResult::Fail("map header round-trip");
-    }
-    if back != req {
-        return TestResult::Fail("map payload round-trip");
-    }
-    // Spot-check that virt_start lands at +0x18 (header=16 + domain=4 + resv=4).
-    let want = 0x0000_1000_0000_0000u64.to_le_bytes();
-    if bytes[0x18..0x20] != want {
-        return TestResult::Fail("map virt_start offset");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/virtio/iommu_pci",
-    smoke_virtio_iommu_pci_req_map_roundtrip
-);
-
-fn smoke_virtio_iommu_pci_req_unmap_roundtrip() -> TestResult {
-    let req = ReqUnmap {
-        domain: 7,
-        virt_start: 0x0000_1000_0000_0000,
-        virt_end: 0x0000_1000_0000_0FFF,
-    };
-    let bytes = req.encode(0);
-    if bytes.len() != ReqUnmap::WIRE_SIZE {
-        return TestResult::Fail("unmap wire size");
-    }
-    if bytes[0] != IommuOp::Unmap as u8 {
-        return TestResult::Fail("unmap opcode byte");
-    }
-    let (h, back) = match ReqUnmap::decode(&bytes) {
-        Some(t) => t,
-        None => return TestResult::Fail("unmap decode None"),
-    };
-    if h.op != IommuOp::Unmap || h.flags != 0 {
-        return TestResult::Fail("unmap header round-trip");
-    }
-    if back != req {
-        return TestResult::Fail("unmap payload round-trip");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/virtio/iommu_pci",
-    smoke_virtio_iommu_pci_req_unmap_roundtrip
-);
-
-fn smoke_virtio_iommu_pci_req_header_roundtrip() -> TestResult {
-    for op in [
-        IommuOp::Attach,
-        IommuOp::Detach,
-        IommuOp::Map,
-        IommuOp::Unmap,
-        IommuOp::Probe,
-    ] {
-        let h = ReqHeader {
-            op,
-            flags: 0xDEAD_BEEF,
-        };
-        let bytes = h.encode();
-        if bytes.len() != ReqHeader::WIRE_SIZE {
-            return TestResult::Fail("header wire size");
-        }
-        if bytes[0] != op as u8 {
-            return TestResult::Fail("header op byte");
-        }
-        // Reserved bytes 1..4 must be zero.
-        if bytes[1] != 0 || bytes[2] != 0 || bytes[3] != 0 {
-            return TestResult::Fail("header reserved nonzero");
-        }
-        let back = match ReqHeader::decode(&bytes) {
-            Some(h) => h,
-            None => return TestResult::Fail("header decode None"),
-        };
-        if back != h {
-            return TestResult::Fail("header round-trip");
-        }
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/virtio/iommu_pci",
-    smoke_virtio_iommu_pci_req_header_roundtrip
+    smoke_virtio_iommu_pci_requests_have_the_wire_form
 );
 
 fn smoke_virtio_iommu_pci_live_attach_map_unmap_detach() -> TestResult {

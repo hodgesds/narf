@@ -10,7 +10,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_io::{DmaAddr, DmaBuffer};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 use narf_memory::PAGE_SIZE;
 
 /// A single descriptor in the descriptor table.
@@ -272,7 +272,7 @@ unsafe impl Send for Virtqueue {}
 // SAFETY: All ring access goes through &mut self (add_buffer/poll_used) or
 // volatile reads (used_idx_snapshot); concurrent shared access is serialised
 // by the wrapping SpinLock in each device driver and the release/acquire
-// ordering established by virtio_fence, so &Virtqueue is safe to share.
+// ordering established by the ring barriers, so &Virtqueue is safe to share.
 unsafe impl Sync for Virtqueue {}
 
 impl Virtqueue {
@@ -504,7 +504,7 @@ impl Virtqueue {
         // `capacity` entries within one page by VirtqueueLayout::new). `slot`
         // is taken modulo capacity so `ring.add(slot)` (ring = base+2, skipping
         // flags+idx) and base+1 (idx field) are in-bounds, aligned u16 writes
-        // to DMA memory owned by this queue. virtio_fence orders the ring-entry
+        // to DMA memory owned by this queue. virtio_wmb orders the ring-entry
         // store before the idx publication the device observes.
         // SAFETY: Valid MMIO bounds or trusted driver environment
         unsafe {
@@ -514,7 +514,7 @@ impl Virtqueue {
             // A plain store lets the compiler elide/coalesce it (it can't
             // prove the device is a reader), so under KVM — where the device
             // polls these from another host CPU — a posted buffer could be
-            // invisible and the queue would stall. `virtio_fence` keeps the
+            // invisible and the queue would stall. `virtio_wmb` keeps the
             // ring-entry store ordered before the idx publication.
             core::ptr::write_volatile(ring.add(slot), head);
 
@@ -616,6 +616,12 @@ impl Virtqueue {
         });
     }
 
+    /// Whether the device still has a request that nobody waits for, going by
+    /// the completions consumed so far.
+    pub fn has_abandoned(&self) -> bool {
+        self.abandoned.iter().any(|a| !a.returned)
+    }
+
     /// Whether the device is done with every abandoned request, after taking
     /// back those it has returned. Requests that share one staging buffer
     /// must ask before they write to it.
@@ -623,7 +629,7 @@ impl Virtqueue {
     /// For a queue with one request at a time: a completion that somebody
     /// still waits for would be dropped here.
     pub fn abandoned_returned(&mut self) -> bool {
-        while self.abandoned.iter().any(|a| !a.returned) {
+        while self.has_abandoned() {
             if self.poll_used().is_none() {
                 return false;
             }
@@ -679,7 +685,7 @@ impl Virtqueue {
         let slot = (self.last_used_idx as usize) % (self.layout.capacity as usize);
         // SAFETY: `slot` is taken modulo capacity, so ring.add(slot) is an
         // in-bounds, aligned VirtqUsedElem in this queue's used ring; the
-        // device wrote it before bumping used_idx (ordered by virtio_fence).
+        // device wrote it before bumping used_idx (ordered by virtio_rmb).
         // `read_volatile`: DMA memory written by the device (see used_idx).
         // SAFETY: Valid MMIO bounds or trusted driver environment
         let elem = unsafe { core::ptr::read_volatile(ring.add(slot)) };
@@ -775,6 +781,13 @@ impl Virtqueue {
         let used_idx = unsafe { core::ptr::read_volatile(self.used_base().add(1)) };
         used_idx != self.last_used_idx
     }
+}
+
+/// Share a request's buffer with the queue that may have to keep it, see
+/// [`Virtqueue::abandon`]. Whoever uses the queue next frees it, so the count
+/// is in memory that every protection domain reaches.
+pub(crate) fn keepable(buffer: DmaBuffer) -> Arc<DmaBuffer> {
+    with_shared_alloc(|| Arc::new(buffer))
 }
 
 /// [`Virtqueue::abandoned_returned`] for the queue behind `lock`, freeing the

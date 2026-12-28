@@ -22,6 +22,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::iommu_pci::requests::{RequestQueue, STATUS_IOERR, STATUS_OK};
 use crate::queue::{
     settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
 };
@@ -448,7 +449,7 @@ fn smoke_virtqueue_keeps_an_abandoned_request_for_the_device() -> TestResult {
         return TestResult::Fail("add_buffer failed");
     };
     q.abandon(late, Some(data.clone()));
-    if q.abandoned_returned() {
+    if !q.has_abandoned() || q.abandoned_returned() {
         return TestResult::Fail("the device had not returned the chain");
     }
     let Some(next) = q.add_buffer(&[desc()]) else {
@@ -463,7 +464,7 @@ fn smoke_virtqueue_keeps_an_abandoned_request_for_the_device() -> TestResult {
     if q.poll_used() != Some((u32::from(next), 9)) || q.poll_used().is_some() {
         return TestResult::Fail("the late completion was reported");
     }
-    if !q.free_chain(u32::from(next)) || q.free_chain(u32::from(late)) {
+    if q.has_abandoned() || !q.free_chain(u32::from(next)) || q.free_chain(u32::from(late)) {
         return TestResult::Fail("the late chain was not taken back once");
     }
     if Arc::strong_count(&data) != 2 {
@@ -478,4 +479,57 @@ fn smoke_virtqueue_keeps_an_abandoned_request_for_the_device() -> TestResult {
 kernel_test_in!(
     "drivers/virtio/queue",
     smoke_virtqueue_keeps_an_abandoned_request_for_the_device
+);
+
+/// Several IOMMU requests are with the device at once, each in memory of its
+/// own: the answers go to their submitters in whatever order they come, and
+/// one that nobody waits for any more keeps its memory until the device
+/// returns it.
+fn smoke_virtio_iommu_requests_do_not_share_memory() -> TestResult {
+    let (Some((ring, queue)), Ok(pool)) = (make_queue(), alloc_coherent(4096, DomainId::HOST))
+    else {
+        return TestResult::Skip("alloc_coherent failed");
+    };
+    let (pool_dma, pool_cpu) = (pool.dma_addr().raw(), pool.cpu_mut_ptr::<u8>());
+    let mut requests = RequestQueue::new(queue, pool);
+    // The device's side: the status goes where the second descriptor points.
+    let answer = |slot: u16, head: u16, status: u8| {
+        let tail = read_desc(&ring, read_desc(&ring, head).next).addr - pool_dma;
+        // SAFETY: the queue put the tail in the pool page, which `requests`
+        // owns.
+        unsafe { pool_cpu.add(tail as usize).write_volatile(status) };
+        complete(&ring, slot, u32::from(head), 4)
+    };
+    // The free list hands descriptors out in order, two to a request.
+    let (Some(first), Some(second)) = (requests.send(&[1; 20]), requests.send(&[2; 36])) else {
+        return TestResult::Fail("two requests did not fit");
+    };
+    if first == second || read_desc(&ring, 0).addr == read_desc(&ring, 2).addr {
+        return TestResult::Fail("two requests share memory");
+    }
+    if !answer(0, 2, STATUS_OK) || requests.take(first).is_some() {
+        return TestResult::Fail("an answer went to another request");
+    }
+    if requests.take(second) != Some(STATUS_OK) || requests.take(second).is_some() {
+        return TestResult::Fail("the answer was not given once");
+    }
+    // The first one's submitter gives up, and the device answers late.
+    requests.abandon(first);
+    let Some(third) = requests.send(&[3; 20]) else {
+        return TestResult::Fail("a third request did not fit");
+    };
+    if third == first {
+        return TestResult::Fail("memory of a live request was reused");
+    }
+    if !answer(1, 0, STATUS_IOERR) || requests.take(third).is_some() {
+        return TestResult::Fail("the late answer was taken for another's");
+    }
+    if requests.send(&[4; 20]) != Some(first) {
+        return TestResult::Fail("the returned slot was not given back");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/virtio/iommu_pci",
+    smoke_virtio_iommu_requests_do_not_share_memory
 );

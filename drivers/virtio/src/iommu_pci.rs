@@ -6,11 +6,14 @@
 //! virtio-iommu over modern virtio-PCI transport (VirtIO 1.2 §5.16).
 //!   <https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html>
 //!
-//! Stage 1: PCI match (1AF4:1057) + virtio cfg cap discovery + decode
-//! of the device-specific config (§5.16.4).
-//! Stage 2: pure-data builders for the request types in §5.16.6.
-//!
-//! No virtqueue traffic yet — that lands in a follow-up stage.
+//! PCI match (1AF4:1057), config decode, and the requests that
+//! make the device the [`narf_io::iommu::IommuHw`] of the other devices' DMA.
+
+extern crate alloc;
+
+pub(crate) mod requests;
+
+use alloc::sync::Arc;
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -22,11 +25,14 @@ use crate::pci::{
     discover, enable_msix_queue, map_cap, VirtioCaps, VirtioPciError, VirtioRegion,
     CC_DEVICE_STATUS, CC_NUM_QUEUES, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
-use crate::queue::{settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::queue::{Virtqueue, VirtqueueLayout};
 use crate::{
     VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
 };
+
+pub use requests::{IommuOp, ReqAttach, ReqDetach, ReqMap, ReqUnmap, STATUS_IOERR, STATUS_OK};
+use requests::{RequestQueue, POOL_LEN};
 
 /// PCI vendor / device id for virtio-iommu (VirtIO 1.2 §5.16, §4.1.2).
 pub const VIRTIO_IOMMU_PCI_VENDOR: u16 = 0x1AF4;
@@ -148,312 +154,19 @@ pub unsafe fn read_device_config(
     IommuDeviceConfig::decode(&buf[..want]).ok_or(VirtioPciError::NoCommonCfg)
 }
 
-// ── Stage 2: §5.16.6 request builders ──────────────────────────────
-
-/// Request opcodes (VirtIO 1.2 §5.16.6).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum IommuOp {
-    Attach = 1,
-    Detach = 2,
-    Map = 3,
-    Unmap = 4,
-    Probe = 5,
-}
-
-impl IommuOp {
-    pub fn from_raw(b: u8) -> Option<Self> {
-        Some(match b {
-            1 => Self::Attach,
-            2 => Self::Detach,
-            3 => Self::Map,
-            4 => Self::Unmap,
-            5 => Self::Probe,
-            _ => return None,
-        })
-    }
-}
-
-/// Common 16-byte request header (§5.16.6).
-///
-/// Wire layout:
-///   +0x00 type       : u8   (one of `IommuOp`)
-///   +0x01 reserved   : u8 × 3
-///   +0x04 flags      : u32 LE
-///   +0x08 _padding   : u8 × 8 (kept zero so payloads align at +0x10)
-///
-/// The spec defines per-request structs that prefix a `tail` (status +
-/// reserved). Headers here are the request envelope; the per-op
-/// `Req*` structs below are the payloads that follow.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ReqHeader {
-    pub op: IommuOp,
-    pub flags: u32,
-}
-
-impl ReqHeader {
-    pub const WIRE_SIZE: usize = 16;
-
-    pub fn encode(&self) -> [u8; Self::WIRE_SIZE] {
-        let mut b = [0u8; Self::WIRE_SIZE];
-        b[0] = self.op as u8;
-        b[4..8].copy_from_slice(&self.flags.to_le_bytes());
-        b
-    }
-
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < Self::WIRE_SIZE {
-            return None;
-        }
-        let op = IommuOp::from_raw(bytes[0])?;
-        let flags = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-        Some(Self { op, flags })
-    }
-}
-
-/// `virtio_iommu_req_attach` payload (§5.16.6.1).
-///
-/// Wire layout (after the 16-byte header):
-///   domain   : u32 LE
-///   endpoint : u32 LE
-///   reserved : u8 × 8
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ReqAttach {
-    pub domain: u32,
-    pub endpoint: u32,
-}
-
-impl ReqAttach {
-    pub const PAYLOAD_SIZE: usize = 16;
-    pub const WIRE_SIZE: usize = ReqHeader::WIRE_SIZE + Self::PAYLOAD_SIZE;
-
-    pub fn encode(&self, flags: u32) -> [u8; Self::WIRE_SIZE] {
-        let mut b = [0u8; Self::WIRE_SIZE];
-        let h = ReqHeader {
-            op: IommuOp::Attach,
-            flags,
-        }
-        .encode();
-        b[..ReqHeader::WIRE_SIZE].copy_from_slice(&h);
-        let p = ReqHeader::WIRE_SIZE;
-        b[p..p + 4].copy_from_slice(&self.domain.to_le_bytes());
-        b[p + 4..p + 8].copy_from_slice(&self.endpoint.to_le_bytes());
-        b
-    }
-
-    pub fn decode(bytes: &[u8]) -> Option<(ReqHeader, Self)> {
-        let h = ReqHeader::decode(bytes)?;
-        if h.op != IommuOp::Attach {
-            return None;
-        }
-        if bytes.len() < Self::WIRE_SIZE {
-            return None;
-        }
-        let p = ReqHeader::WIRE_SIZE;
-        let domain = u32::from_le_bytes(bytes[p..p + 4].try_into().ok()?);
-        let endpoint = u32::from_le_bytes(bytes[p + 4..p + 8].try_into().ok()?);
-        Some((h, Self { domain, endpoint }))
-    }
-}
-
-/// `virtio_iommu_req_detach` payload (§5.16.6.2).
-///
-/// Wire layout (after the 16-byte header):
-///   domain   : u32 LE
-///   endpoint : u32 LE
-///   reserved : u8 × 8
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ReqDetach {
-    pub domain: u32,
-    pub endpoint: u32,
-}
-
-impl ReqDetach {
-    pub const PAYLOAD_SIZE: usize = 16;
-    pub const WIRE_SIZE: usize = ReqHeader::WIRE_SIZE + Self::PAYLOAD_SIZE;
-
-    pub fn encode(&self, flags: u32) -> [u8; Self::WIRE_SIZE] {
-        let mut b = [0u8; Self::WIRE_SIZE];
-        let h = ReqHeader {
-            op: IommuOp::Detach,
-            flags,
-        }
-        .encode();
-        b[..ReqHeader::WIRE_SIZE].copy_from_slice(&h);
-        let p = ReqHeader::WIRE_SIZE;
-        b[p..p + 4].copy_from_slice(&self.domain.to_le_bytes());
-        b[p + 4..p + 8].copy_from_slice(&self.endpoint.to_le_bytes());
-        b
-    }
-
-    pub fn decode(bytes: &[u8]) -> Option<(ReqHeader, Self)> {
-        let h = ReqHeader::decode(bytes)?;
-        if h.op != IommuOp::Detach {
-            return None;
-        }
-        if bytes.len() < Self::WIRE_SIZE {
-            return None;
-        }
-        let p = ReqHeader::WIRE_SIZE;
-        let domain = u32::from_le_bytes(bytes[p..p + 4].try_into().ok()?);
-        let endpoint = u32::from_le_bytes(bytes[p + 4..p + 8].try_into().ok()?);
-        Some((h, Self { domain, endpoint }))
-    }
-}
-
-/// `virtio_iommu_req_map` payload (§5.16.6.3).
-///
-/// Wire layout (after the 16-byte header):
-///   domain      : u32 LE
-///   _reserved   : u32 LE (zero on the wire)
-///   virt_start  : u64 LE
-///   virt_end    : u64 LE
-///   phys_start  : u64 LE
-///   flags_inner : u32 LE   (per-mapping flags, distinct from header.flags)
-///   _reserved2  : u32 LE
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ReqMap {
-    pub domain: u32,
-    pub virt_start: u64,
-    pub virt_end: u64,
-    pub phys_start: u64,
-    pub map_flags: u32,
-}
-
-impl ReqMap {
-    pub const PAYLOAD_SIZE: usize = 40;
-    pub const WIRE_SIZE: usize = ReqHeader::WIRE_SIZE + Self::PAYLOAD_SIZE;
-
-    pub fn encode(&self, flags: u32) -> [u8; Self::WIRE_SIZE] {
-        let mut b = [0u8; Self::WIRE_SIZE];
-        let h = ReqHeader {
-            op: IommuOp::Map,
-            flags,
-        }
-        .encode();
-        b[..ReqHeader::WIRE_SIZE].copy_from_slice(&h);
-        let p = ReqHeader::WIRE_SIZE;
-        b[p..p + 4].copy_from_slice(&self.domain.to_le_bytes());
-        // +4..+8 reserved
-        b[p + 8..p + 16].copy_from_slice(&self.virt_start.to_le_bytes());
-        b[p + 16..p + 24].copy_from_slice(&self.virt_end.to_le_bytes());
-        b[p + 24..p + 32].copy_from_slice(&self.phys_start.to_le_bytes());
-        b[p + 32..p + 36].copy_from_slice(&self.map_flags.to_le_bytes());
-        // +36..+40 reserved
-        b
-    }
-
-    pub fn decode(bytes: &[u8]) -> Option<(ReqHeader, Self)> {
-        let h = ReqHeader::decode(bytes)?;
-        if h.op != IommuOp::Map {
-            return None;
-        }
-        if bytes.len() < Self::WIRE_SIZE {
-            return None;
-        }
-        let p = ReqHeader::WIRE_SIZE;
-        let domain = u32::from_le_bytes(bytes[p..p + 4].try_into().ok()?);
-        let virt_start = u64::from_le_bytes(bytes[p + 8..p + 16].try_into().ok()?);
-        let virt_end = u64::from_le_bytes(bytes[p + 16..p + 24].try_into().ok()?);
-        let phys_start = u64::from_le_bytes(bytes[p + 24..p + 32].try_into().ok()?);
-        let map_flags = u32::from_le_bytes(bytes[p + 32..p + 36].try_into().ok()?);
-        Some((
-            h,
-            Self {
-                domain,
-                virt_start,
-                virt_end,
-                phys_start,
-                map_flags,
-            },
-        ))
-    }
-}
-
-/// `virtio_iommu_req_unmap` payload (§5.16.6.4).
-///
-/// Wire layout (after the 16-byte header):
-///   domain     : u32 LE
-///   _reserved  : u32 LE
-///   virt_start : u64 LE
-///   virt_end   : u64 LE
-///   _reserved2 : u8 × 4
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ReqUnmap {
-    pub domain: u32,
-    pub virt_start: u64,
-    pub virt_end: u64,
-}
-
-impl ReqUnmap {
-    pub const PAYLOAD_SIZE: usize = 24;
-    pub const WIRE_SIZE: usize = ReqHeader::WIRE_SIZE + Self::PAYLOAD_SIZE;
-
-    pub fn encode(&self, flags: u32) -> [u8; Self::WIRE_SIZE] {
-        let mut b = [0u8; Self::WIRE_SIZE];
-        let h = ReqHeader {
-            op: IommuOp::Unmap,
-            flags,
-        }
-        .encode();
-        b[..ReqHeader::WIRE_SIZE].copy_from_slice(&h);
-        let p = ReqHeader::WIRE_SIZE;
-        b[p..p + 4].copy_from_slice(&self.domain.to_le_bytes());
-        // +4..+8 reserved
-        b[p + 8..p + 16].copy_from_slice(&self.virt_start.to_le_bytes());
-        b[p + 16..p + 24].copy_from_slice(&self.virt_end.to_le_bytes());
-        b
-    }
-
-    pub fn decode(bytes: &[u8]) -> Option<(ReqHeader, Self)> {
-        let h = ReqHeader::decode(bytes)?;
-        if h.op != IommuOp::Unmap {
-            return None;
-        }
-        if bytes.len() < Self::WIRE_SIZE {
-            return None;
-        }
-        let p = ReqHeader::WIRE_SIZE;
-        let domain = u32::from_le_bytes(bytes[p..p + 4].try_into().ok()?);
-        let virt_start = u64::from_le_bytes(bytes[p + 8..p + 16].try_into().ok()?);
-        let virt_end = u64::from_le_bytes(bytes[p + 16..p + 24].try_into().ok()?);
-        Some((
-            h,
-            Self {
-                domain,
-                virt_start,
-                virt_end,
-            },
-        ))
-    }
-}
-
-// ── Driver-match registration ───────────────────────────────────────
-
-/// `virtio_iommu_req_tail` (§5.16.6): 4-byte device-written tail
-/// appended after every request. Status 0 = OK, 1 = IO error,
-/// 2 = unsupported, 3 = invalid, 4 = range, 5 = entry-conflict.
-pub const REQ_TAIL_LEN: usize = 4;
-pub const STATUS_OK: u8 = 0;
-
-/// Probed virtio-iommu controller. Holds the live transport
-/// regions, the request queue, plus a 4 KiB request scratch
-/// pool — the driver issues one request at a time.
+/// Probed virtio-iommu controller: the live transport regions, the request
+/// queue and the event queue.
 pub struct VirtioIommuPci {
     pub config: IommuDeviceConfig,
     pub negotiated: u64,
     common: VirtioRegion,
     notify: VirtioRegion,
     notify_off_multiplier: u32,
-    requestq: IrqSafeSpinLock<Option<Virtqueue>>,
+    /// Locked to look at the queue, never to wait for the device.
+    requestq: IrqSafeSpinLock<RequestQueue>,
     eventq: IrqSafeSpinLock<Option<Virtqueue>>,
     _q_buf: DmaBuffer,
     _eq_buf: DmaBuffer,
-    /// 4 KiB pool for the next request: the encoded request lives
-    /// at offset 0; the device writes the 4-byte tail at offset
-    /// 0x800. Single-inflight driver — the lock around `requestq`
-    /// already serialises callers.
-    pool: DmaBuffer,
     request_notify_off: u16,
     pub irq_vector: Option<u8>,
     msix: Option<narf_bus::MsixTable>,
@@ -494,8 +207,9 @@ impl VirtioIommuPci {
         // Shared transport bring-up (#4102): reset+wait, ACK/DRIVER,
         // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered, plus
         // the implemented class features (#4106) — ranges (config
-        // decode), map/unmap, probe, MMIO map flag and bypass
-        // config; FEATURES_OK verified, FAILED on rejection.
+        // decode), map/unmap, MMIO map flag and bypass config;
+        // FEATURES_OK verified, FAILED on rejection. F_PROBE is not
+        // accepted: nothing here asks for an endpoint's properties.
         // F_BYPASS is deliberately not accepted: negotiating it
         // means every unattached endpoint bypasses translation,
         // which is the opposite of the blocking default per-domain
@@ -508,7 +222,6 @@ impl VirtioIommuPci {
                 (1u64 << VIRTIO_IOMMU_F_INPUT_RANGE)
                     | (1u64 << VIRTIO_IOMMU_F_DOMAIN_RANGE)
                     | (1u64 << VIRTIO_IOMMU_F_MAP_UNMAP)
-                    | (1u64 << VIRTIO_IOMMU_F_PROBE)
                     | (1u64 << VIRTIO_IOMMU_F_MMIO)
                     | (1u64 << VIRTIO_IOMMU_F_BYPASS_CONFIG),
             )
@@ -534,6 +247,10 @@ impl VirtioIommuPci {
 
         requestq.set_event_idx(event_idx);
         eventq.set_event_idx(event_idx);
+        // Nothing may fail once the device is live: it would go on using
+        // freed rings.
+        let pool = narf_io::dma_alloc_coherent(&dma, POOL_LEN, DomainId::MEMORY_MGR)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
         // SAFETY: identity-mapped MMIO.
         unsafe {
             common.write8(
@@ -545,26 +262,16 @@ impl VirtioIommuPci {
             );
         }
 
-        // Pool: 4 KiB scratch — request at +0, tail-write slot
-        // at +0x800.
-        let pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::MEMORY_MGR)
-            .map_err(|_| VirtioPciError::BarMapFailed)?;
-        // SAFETY: page-sized DMA.
-        unsafe {
-            core::ptr::write_bytes(pool.cpu_mut_ptr::<u8>(), 0, 4096);
-        }
-
         Ok(Self {
             config,
             negotiated,
             common,
             notify,
             notify_off_multiplier,
-            requestq: IrqSafeSpinLock::new(Some(requestq)),
+            requestq: IrqSafeSpinLock::new(RequestQueue::new(requestq, pool)),
             eventq: IrqSafeSpinLock::new(Some(eventq)),
             _q_buf: q_buf,
             _eq_buf: eq_buf,
-            pool,
             request_notify_off,
             irq_vector: None,
             msix: None,
@@ -589,96 +296,30 @@ impl VirtioIommuPci {
         Ok(v)
     }
 
-    /// Issue a single request (encoded bytes), wait for completion,
-    /// return the tail status. The request is staged at pool[0..N];
-    /// the device writes its 4-byte tail at pool[0x800..0x804].
-    fn submit_request(&self, req: &[u8]) -> Result<u8, VirtioPciError> {
-        if req.is_empty() || req.len() > 0x800 {
-            return Err(VirtioPciError::QueueTooSmall);
+    /// Send one request, wait for the device and return the status it wrote
+    /// (Linux `viommu_send_req_sync`).
+    fn submit_request(&self, request: &[u8]) -> Result<u8, VirtioPciError> {
+        let deadline = narf_time::Deadline::after_ms(1_000);
+        let slot = poll(|| self.requestq.lock().send(request), deadline)
+            .ok_or(VirtioPciError::CompletionTimeout)?;
+        let off = u64::from(self.request_notify_off) * u64::from(self.notify_off_multiplier);
+        // SAFETY: the notify window and the queue's offset in it came from the
+        // device's capabilities.
+        unsafe { self.notify.write16(off, 0) };
+        let status = poll(|| self.requestq.lock().take(slot), deadline);
+        if status.is_none() {
+            self.requestq.lock().abandon(slot);
         }
-        // An earlier request that timed out may still have the shared buffer.
-        if !settle_abandoned(&self.requestq) {
-            return Err(VirtioPciError::CompletionTimeout);
-        }
-        let pool_phys = self.pool.dma_addr().raw();
-        let req_phys = pool_phys;
-        let tail_phys = pool_phys + 0x800;
-        // SAFETY: owned DMA buffer CPU mapping.
-        unsafe {
-            for (i, &b) in req.iter().enumerate() {
-                core::ptr::write_volatile(self.pool.cpu_mut_ptr_at::<u8>(i as u64), b);
-            }
-            // Mark the tail slot so a stale 0 can't masquerade as OK.
-            core::ptr::write_volatile(self.pool.cpu_mut_ptr_at::<u8>(0x800), 0xFF);
-            for i in 1..REQ_TAIL_LEN {
-                core::ptr::write_volatile(self.pool.cpu_mut_ptr_at::<u8>(0x800 + i as u64), 0);
-            }
-        }
-        let descs = [
-            VirtqDesc {
-                addr: req_phys,
-                len: req.len() as u32,
-                flags: 0,
-                next: 0,
-            },
-            VirtqDesc {
-                addr: tail_phys,
-                len: REQ_TAIL_LEN as u32,
-                flags: VIRTQ_DESC_F_WRITE,
-                next: 0,
-            },
-        ];
-        let head = {
-            let mut g = self.requestq.lock();
-            let q = g.as_mut().ok_or(VirtioPciError::NoQueues)?;
-            q.add_buffer(&descs).ok_or(VirtioPciError::QueueTooSmall)?
-        };
-        let off = (self.request_notify_off as u64) * (self.notify_off_multiplier as u64);
-        // SAFETY: identity-mapped notify region.
-        unsafe {
-            self.notify.write16(off, 0);
-        }
-
-        // responsive_spin_until ticks sleep_pumps so cursor/FB stay alive
-        // while waiting for the device to publish a used-ring entry.
-        let mut q_err = false;
-        let done = narf_scheduler::responsive_spin_until(
-            || {
-                let elem = {
-                    let mut g = self.requestq.lock();
-                    match g.as_mut() {
-                        Some(q) => q.poll_used(),
-                        None => {
-                            q_err = true;
-                            return true;
-                        }
-                    }
-                };
-                matches!(elem, Some((id, _)) if id == head as u32)
-            },
-            narf_time::Deadline::after_ms(1_000),
-        );
-        if q_err {
-            return Err(VirtioPciError::NoQueues);
-        }
-        if !done {
-            if let Some(q) = self.requestq.lock().as_mut() {
-                q.abandon(head, None);
-            }
-            return Err(VirtioPciError::QueueTooSmall);
-        }
-        // SAFETY: the owned coherent allocation supplies this in-bounds CPU view.
-        let status = unsafe { core::ptr::read_volatile(self.pool.cpu_ptr_at::<u8>(0x800)) };
-        let mut g = self.requestq.lock();
-        if let Some(q) = g.as_mut() {
-            q.free_chain(head as u32);
-        }
-        Ok(status)
+        status.ok_or(VirtioPciError::CompletionTimeout)
     }
 
     pub fn attach(&self, domain: u32, endpoint: u32) -> Result<u8, VirtioPciError> {
-        let r = ReqAttach { domain, endpoint }.encode(0);
-        self.submit_request(&r)
+        let request = ReqAttach {
+            domain,
+            endpoint,
+            flags: 0,
+        };
+        self.submit_request(&request.encode())
     }
     /// Attach with bypass (the ATTACH flag under F_BYPASS_CONFIG);
     /// refused when that feature was not negotiated. The legacy
@@ -687,29 +328,15 @@ impl VirtioIommuPci {
         if self.negotiated & (1u64 << VIRTIO_IOMMU_F_BYPASS_CONFIG) == 0 {
             return Err(VirtioPciError::DeviceRejectedFeatures);
         }
-        let r = ReqAttach { domain, endpoint }.encode(VIRTIO_IOMMU_ATTACH_F_BYPASS);
-        self.submit_request(&r)
-    }
-    /// Probe an endpoint's reserved-memory properties (F_PROBE).
-    /// Returns the device status byte.
-    pub fn probe_endpoint(&self, endpoint: u32) -> Result<u8, VirtioPciError> {
-        if self.negotiated & (1u64 << VIRTIO_IOMMU_F_PROBE) == 0 {
-            return Err(VirtioPciError::DeviceRejectedFeatures);
-        }
-        let mut req = [0u8; ReqHeader::WIRE_SIZE + 16];
-        req[..ReqHeader::WIRE_SIZE].copy_from_slice(
-            &ReqHeader {
-                op: IommuOp::Probe,
-                flags: 0,
-            }
-            .encode(),
-        );
-        req[ReqHeader::WIRE_SIZE..ReqHeader::WIRE_SIZE + 4]
-            .copy_from_slice(&endpoint.to_le_bytes());
-        self.submit_request(&req)
+        let request = ReqAttach {
+            domain,
+            endpoint,
+            flags: VIRTIO_IOMMU_ATTACH_F_BYPASS,
+        };
+        self.submit_request(&request.encode())
     }
     pub fn detach(&self, domain: u32, endpoint: u32) -> Result<u8, VirtioPciError> {
-        let r = ReqDetach { domain, endpoint }.encode(0);
+        let r = ReqDetach { domain, endpoint }.encode();
         self.submit_request(&r)
     }
     pub fn map(
@@ -733,9 +360,9 @@ impl VirtioIommuPci {
             virt_start,
             virt_end,
             phys_start,
-            map_flags,
+            flags: map_flags,
         }
-        .encode(0);
+        .encode();
         self.submit_request(&r)
     }
     pub fn unmap(&self, domain: u32, virt_start: u64, virt_end: u64) -> Result<u8, VirtioPciError> {
@@ -744,7 +371,7 @@ impl VirtioIommuPci {
             virt_start,
             virt_end,
         }
-        .encode(0);
+        .encode();
         self.submit_request(&r)
     }
 
@@ -773,6 +400,24 @@ impl VirtioIommuPci {
             }
         }
         n
+    }
+}
+
+/// Ask `look` until it answers or `deadline` passes, with nothing else run in
+/// between. DMA is mapped with spin locks held and interrupts off, where Linux
+/// polls the queue under `request_lock` too, and a sleep pump or timer run here
+/// (`responsive_spin_until`) could itself want a mapping.
+fn poll<T>(mut look: impl FnMut() -> Option<T>, deadline: narf_time::Deadline) -> Option<T> {
+    loop {
+        // Before the look, so that the last one is after the deadline.
+        let last = deadline.expired();
+        let found = look();
+        if found.is_some() || last {
+            return found;
+        }
+        // A CPU with interrupts off takes no TLB-shootdown IPI.
+        narf_lib::sync::service_masked_spin();
+        core::hint::spin_loop();
     }
 }
 
@@ -805,7 +450,7 @@ unsafe fn setup_queue(
     Ok((buf, q, notify_off))
 }
 
-static CONTROLLER: IrqSafeSpinLock<Option<VirtioIommuPci>> = IrqSafeSpinLock::new(None);
+static CONTROLLER: IrqSafeSpinLock<Option<Arc<VirtioIommuPci>>> = IrqSafeSpinLock::new(None);
 
 /// Probe entry — installed via `bus::register_pci_driver`.
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
@@ -862,7 +507,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // SAFETY: same.
     let _ = unsafe { dev.enable_msix(&cap, &device) };
     let map_unmap = dev.negotiated & (1u64 << VIRTIO_IOMMU_F_MAP_UNMAP) != 0;
-    *CONTROLLER.lock() = Some(dev);
+    *CONTROLLER.lock() = Some(Arc::new(dev));
     if map_unmap {
         // Under the boot policy: a silicon backend may already own
         // per-domain mode and `iommu=pt` keeps DMA identity — in
@@ -880,8 +525,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
                 narf_io::iommu::PerDomainOptIn::Enabled
                     | narf_io::iommu::PerDomainOptIn::AlreadyPerDomain
             ) {
-                let _ = narf_bus::pci::clear_command(&cap, &device, narf_bus::pci::cmd::BUS_MASTER);
-                *CONTROLLER.lock() = None;
+                withdraw(&cap, &device);
                 return Err(narf_bus::ProbeError::BadDevice);
             }
         }
@@ -889,11 +533,21 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         // No map/unmap feature: this endpoint cannot become the
         // backend, so the claim must not leave it DMAing identity.
         narf_io::iommu::release_backend_bringup();
-        let _ = narf_bus::pci::clear_command(&cap, &device, narf_bus::pci::cmd::BUS_MASTER);
-        *CONTROLLER.lock() = None;
+        withdraw(&cap, &device);
         return Err(narf_bus::ProbeError::BadDevice);
     }
     Ok(())
+}
+
+/// Take back a controller that cannot become the backend: stop the device,
+/// then free its queues, with nothing locked.
+fn withdraw(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) {
+    let dev = CONTROLLER.lock().take();
+    if let Some(dev) = &dev {
+        // SAFETY: the live common-cfg window of the device this driver owns.
+        unsafe { dev.common.write8(CC_DEVICE_STATUS, 0) };
+    }
+    let _ = narf_bus::pci::clear_command(cap, device, narf_bus::pci::cmd::BUS_MASTER);
 }
 
 /// Register the driver with the bus-level match table.
@@ -912,8 +566,11 @@ pub fn is_probed() -> bool {
     CONTROLLER.lock().is_some()
 }
 
+/// Run `f` on the device. No lock is held meanwhile: a request waits for the
+/// device, and other devices' DMA is mapped through it at the same time.
 pub fn with_controller<R>(f: impl FnOnce(&VirtioIommuPci) -> R) -> Option<R> {
-    CONTROLLER.lock().as_ref().map(f)
+    let dev = CONTROLLER.lock().clone()?;
+    Some(f(&dev))
 }
 
 /// DMA backend wiring (#4106): virtio-iommu as the per-domain
@@ -929,6 +586,8 @@ static BACKEND: VirtioIommuBackend = VirtioIommuBackend;
 fn status_ok(status: Result<u8, VirtioPciError>) -> Result<(), narf_io::IoError> {
     match status {
         Ok(STATUS_OK) => Ok(()),
+        // The device may still carry it out.
+        Err(VirtioPciError::CompletionTimeout) => Err(narf_io::IoError::Timeout),
         _ => Err(narf_io::IoError::NotMapped),
     }
 }
