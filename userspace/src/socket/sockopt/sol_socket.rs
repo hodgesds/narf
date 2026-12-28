@@ -174,9 +174,6 @@ impl SocketFile {
                 self.update_tcb(|id, opts| {
                     let _ = narf_net::tcp::core::set_buffer_limits(id, None, Some(opts.rcvbuf));
                 });
-                if let Some(echo) = self.icmp_echo_socket() {
-                    echo.set_rcvbuf(rcvbuf as usize);
-                }
                 self.bt_buffers_changed();
                 OK
             }

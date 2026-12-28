@@ -2514,11 +2514,18 @@ holds a registry lock while waking a waiter. This permits unrelated echo flows
 to complete concurrently on distinct RX CPUs while retaining namespace-safe
 lookup when a flow moves between NIC queues.
 `icmp_sock::ping_group_range(ns)` is the namespace's `net.ipv4.ping_group_range`,
-nobody (`1 0`) by default. `socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)` is
+nobody (`1 0`) by default. `socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)` and
+`socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6)` are
 `EACCES` unless the caller's effective or a supplementary group is in it,
 whatever its capabilities (`ping_init_sock`). The 0644 file shows and takes ids
 of the caller's user namespace: one that has no group there is `EINVAL`, and an
 upper bound below the lower one means nobody (`ipv4_ping_group_range`).
+`ping_table` has the identifiers, which the sockets of both families have from one
+space in each namespace. `get_port` gives a socket the one that it asks for, which
+others may have if all of them set `SO_REUSEADDR`, or one that nobody has;
+`lookup` finds the socket for a reply by its family, the address and the device that
+it came to, the last one first (`ping_lookup`), and `unhash` takes the identifier back.
+`IcmpEchoSocket::set_filter` is the socket filter: it sees the ICMP message.
 `icmp_sock::icmp_echo_open()` / `icmp_echo_open_in(ns)` return `None` when
 every identifier of the namespace is held (`ping_get_port`); identifier 0 is
 never given out. The socket ABI reports that as `EADDRINUSE` from bind(2) and
@@ -5325,16 +5332,21 @@ References (public-only, all IETF documents):
   no "fragment reassembly time exceeded" and no unreachable code above 15 over IPv4.
   `icmp_err::ErrorRx` is how the error arrived; the errors for UDP sockets have it too.
 - `ipv6::icmp6_sock::open_in(ns, echo_id)` opens a raw ICMPv6 socket in a
-  namespace and `set_net_ns(id, ns)` moves it; `on_rx` / `on_rx_on` take the
+  namespace and `set_net_ns(id, ns)` moves it; `deliver`, `on_rx` and `on_rx_on` take the
   namespace a message arrived in and deliver to that namespace's sockets
-  only (`raw_v6_match`).
+  only, by what `set_place` says that they are bound and connected to
+  (`raw_v6_match`). They see Echo Requests too, which the kernel answers with the
+  traffic class of the request.
+- `ipv6::echo` gives Echo Replies to ping sockets (`ping_rcv`), and `Within` takes an
+  ICMPv6 message to an address of this host, or the copy of one to a group, through the
+  netfilter hooks to the raw and ping sockets, and answers an Echo Request.
 - `ipv6_stack::send_icmp6_in` is the ICMPv6 transmit entry point
   (`#1536`): it resolves the link-layer destination (RFC 2464 §7
   multicast mapping for ff00::/8, neighbor-cache lookup of the first hop
   otherwise), sends a message above the path MTU in fragments (with
   `IPV6_DONTFRAG` or a DF-preserving `IPV6_MTU_DISCOVER` a raw socket gets
   `EMSGSIZE`; `Icmp6TxOpts::device_mtu`: from `IPV6_PMTUDISC_PROBE` on the device's
-  MTU counts and not the path's),
+  MTU counts and not the path's, `frag_size`: `IPV6_MTU`),
   stamps the RFC 4443 §2.3 pseudo-header checksum, and emits the
   Ethernet + IPv6 frame through the interface's device path. A unicast
   cache miss queues the complete message on the neighbour's queue (the one

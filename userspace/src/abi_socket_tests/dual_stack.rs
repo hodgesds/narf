@@ -22,6 +22,7 @@ mod error_queue;
 mod headers;
 mod listener;
 mod path_mtu;
+mod ping6;
 mod send_messages;
 
 const ANY6: [u8; 16] = [0; 16];

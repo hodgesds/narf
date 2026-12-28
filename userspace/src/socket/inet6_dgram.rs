@@ -35,7 +35,7 @@ pub(super) fn ipv6_only_address(addr: &[u8; 16]) -> bool {
 /// `ipv6_chk_addr` with a device: whether the address `ip` of this host is on
 /// another one than `dev`, 0 for any. That counts for a link-local address and
 /// for `::1` alone.
-fn is_elsewhere(ns: u64, ip: &[u8; 16], dev: u32) -> bool {
+pub(super) fn is_elsewhere(ns: u64, ip: &[u8; 16], dev: u32) -> bool {
     match dev {
         0 => false,
         dev if *ip == LOOPBACK => dev != super::sockopt::LOOPBACK_IFINDEX,
@@ -227,7 +227,7 @@ pub(super) fn local_arrival_ifindex(ns: u64, dst: &[u8; 16], scope_id: u32) -> u
 }
 
 /// The device MTU of interface `ifindex` (lo's 64 KiB when unregistered).
-fn dev_mtu_v6(ns: u64, ifindex: u32) -> u32 {
+pub(super) fn dev_mtu_v6(ns: u64, ifindex: u32) -> u32 {
     let lo_default = || narf_net::iface::lookup_in(ns, "lo").map_or(64 * 1024, |lo| lo.mtu);
     if ifindex == super::sockopt::LOOPBACK_IFINDEX {
         return lo_default();
@@ -239,7 +239,7 @@ fn dev_mtu_v6(ns: u64, ifindex: u32) -> u32 {
 
 /// The address a multicast leaving device `ifindex` carries: ::1 out lo,
 /// else the device's first (link-local preferred) address.
-fn mc_source_v6(ns: u64, ifindex: u32) -> [u8; 16] {
+pub(super) fn mc_source_v6(ns: u64, ifindex: u32) -> [u8; 16] {
     if ifindex == super::sockopt::LOOPBACK_IFINDEX {
         return LOOPBACK;
     }
@@ -279,7 +279,7 @@ fn egress_of(
     }
 }
 
-fn select_source_v6(
+pub(super) fn select_source_v6(
     ns: u64,
     dst: [u8; 16],
     scope_id: u32,
@@ -374,7 +374,7 @@ impl SocketFile {
             SocketState::Inet6Connected { .. }
             | SocketState::Inet6Wired { .. }
             | SocketState::Inet6Raw { .. } => true,
-            _ => false,
+            _ => self.is_ping() && self.ping_socket().identifier() != 0,
         };
         if has_port {
             return SocketOpResult::Err(SockError::InvalidArg);
@@ -444,7 +444,7 @@ impl SocketFile {
     /// The scope of the address `ip` for a bind, 0 where it needs none
     /// (`__ipv6_addr_needs_scope_id`), or why this host cannot bind it
     /// (`__inet6_bind`).
-    fn inet6_bind_scope(&self, ip: &[u8; 16], scope_id: u32) -> Result<u32, SockError> {
+    pub(super) fn inet6_bind_scope(&self, ip: &[u8; 16], scope_id: u32) -> Result<u32, SockError> {
         let (bound_dev, freebind) = {
             let o = self.options.lock();
             (o.bindtodevice_index, o.ip_freebind || o.ext.ip_transparent)

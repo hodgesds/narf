@@ -6,7 +6,10 @@
 
 //! What raw and ping sockets hear of ICMP errors about their packets.
 
+use core::net::IpAddr;
+
 use narf_net::icmp_err::{ErrorRx, Quoted};
+use narf_net::ipv6::echo::supported;
 use narf_net::ipv6_stack::icmpv6_err_convert;
 use narf_net::udp_sock::icmp_err_convert;
 
@@ -126,9 +129,21 @@ impl SocketFile {
         if errno == EMSGSIZE && !self.hears_of_mtu(error.peer, error.info) {
             return;
         }
-        let connected = self.icmp_echo.lock().peer.is_some();
+        let connected = self.ping.lock().peer.is_some();
         if self.options.lock().ext.ip_recverr {
             self.queue_icmp_error(error, errno, error.transport);
+        } else if !hard || !connected {
+            return;
+        }
+        self.report_error(errno);
+    }
+
+    /// `ping_err` over IPv6.
+    fn ping6_err(&self, error: &Quoted<'_, [u8; 16]>) {
+        let (errno, hard) = icmpv6_err_convert(error.icmp_type, error.icmp_code);
+        let connected = self.ping.lock().peer.is_some();
+        if self.options.lock().ipv6_recverr {
+            self.queue_icmp6_error(error, errno, error.transport);
         } else if !hard || !connected {
             return;
         }
@@ -192,27 +207,14 @@ pub(super) fn raw_or_ping4(error: &Quoted<'_, [u8; 4]>) {
         return;
     }
     let identifier = u16::from_be_bytes(echo);
-    let mut pings = sockets_in(
-        AF_INET,
-        error.net_ns_id,
-        Some(SOCK_DGRAM),
-        Some(IPPROTO_ICMP),
-    );
-    // `ping_lookup`.
-    let sender = pings.find(|socket| {
-        let bound = socket.options.lock().bindtodevice_index;
-        let ping = socket.icmp_echo.lock();
-        let its = ping.socket.as_ref();
-        its.is_some_and(|its| its.identifier == identifier)
-            && (ping.local_addr == 0 || ping.local_addr == local)
-            && on_its_device(bound, ifindex)
-    });
+    let from = IpAddr::V4(error.local.into());
+    let sender = ping::sender_of(AF_INET, error.net_ns_id, identifier, from, ifindex);
     if let Some(socket) = sender {
         socket.ping_err(error);
     }
 }
 
-/// `raw6_icmp_error`.
+/// `raw6_icmp_error`, and `ping_err` for an Echo Request.
 pub(super) fn raw_or_ping6(error: &Quoted<'_, [u8; 16]>) {
     let raw = sockets_in(
         AF_INET6,
@@ -236,5 +238,19 @@ pub(super) fn raw_or_ping6(error: &Quoted<'_, [u8; 16]>) {
         if sent && on_its_device(bound, error.rx.ifindex) {
             socket.rawv6_err(error, connected);
         }
+    }
+    let identifier = match error.body() {
+        [typ, code, _, _, high, low, ..] if supported(*typ, *code) => {
+            u16::from_be_bytes([*high, *low])
+        }
+        _ => return,
+    };
+    if u32::from(error.protocol) != IPPROTO_ICMPV6 {
+        return;
+    }
+    let from = IpAddr::V6(error.local.into());
+    let (ns, ifindex) = (error.net_ns_id, error.rx.ifindex);
+    if let Some(socket) = ping::sender_of(AF_INET6, ns, identifier, from, ifindex) {
+        socket.ping6_err(error);
     }
 }

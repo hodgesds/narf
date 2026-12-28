@@ -48,6 +48,7 @@ pub(crate) mod can;
 #[cfg(all(feature = "kernel-test", feature = "cgroup"))]
 mod cgroup_tests;
 mod inet6_dgram;
+mod inet6_raw;
 mod inet_connect;
 mod inet_dgram;
 mod inet_listen;
@@ -76,6 +77,7 @@ mod sockmap_tests;
 pub(crate) use ktls::{render_tls_stat, TlsPass, TlsRecv};
 pub(crate) mod packet;
 pub(crate) mod pfkey;
+pub(crate) mod ping;
 pub(crate) mod proc_sockets;
 mod sockopt;
 mod tcp_diag;
@@ -1472,10 +1474,10 @@ pub struct SocketFile {
     /// socket() time. Keys AF_INET bind tables and selects namespace-scoped
     /// netlink, routing, interface, and netfilter views.
     net_ns_id: core::sync::atomic::AtomicU64,
-    /// `AF_INET` `SOCK_DGRAM` / `IPPROTO_ICMP` state. It is deliberately
+    /// `SOCK_DGRAM` state with `IPPROTO_ICMP` or `IPPROTO_ICMPV6`. It is deliberately
     /// separate from the UDP endpoint state: ICMP echo identifiers are not
     /// UDP ports, and the packet/RX queues live in `narf_net::icmp_sock`.
-    icmp_echo: IrqSafeSpinLock<IcmpEchoState>,
+    ping: IrqSafeSpinLock<ping::PingState>,
     /// Filesystem identity of this socket's bound pathname, if any.  Keep it
     /// with the endpoint so close/listen unregister the same inode even if an
     /// fd crossed into a different mount namespace.
@@ -1720,17 +1722,6 @@ pub struct SocketFile {
     psock: sockmap::PsockSlot,
 }
 
-/// Per-open ICMP echo compatibility state. The net socket is allocated on
-/// first use, after `sys_socket` has installed the creator's network
-/// namespace; it therefore cannot accidentally join the initial namespace.
-#[derive(Default)]
-struct IcmpEchoState {
-    socket: Option<Arc<narf_net::icmp_sock::IcmpEchoSocket>>,
-    local_addr: u32,
-    peer: Option<u32>,
-    bound: bool,
-}
-
 static NETLINK_SOCKETS: IrqSafeSpinLock<Vec<Weak<SocketFile>>> = IrqSafeSpinLock::new(Vec::new());
 /// Open `AF_BLUETOOTH` sockets, tracked weakly so the mgmt/HCI event sink can
 /// fan asynchronous events (INDEX_ADDED, …) out to subscribed channels.
@@ -1822,13 +1813,20 @@ impl SockOptions {
         use narf_net::ip_sysctl;
         let tcp =
             matches!(domain, AF_INET | AF_INET6) && kind == SOCK_STREAM && protocol != IPPROTO_SCTP;
+        let ping = kind == SOCK_DGRAM
+            && matches!(
+                (domain, protocol),
+                (AF_INET, IPPROTO_ICMP) | (AF_INET6, IPPROTO_ICMPV6)
+            );
         let (sndbuf, rcvbuf) = narf_filesystem::procfs::sys_net::socket_buffer_defaults(tcp);
         Self {
             sndbuf,
             rcvbuf,
-            // `inet6_create`.
+            // `inet6_create`, `ping_init_sock`.
             ipv6_v6only: domain == AF_INET6
-                && ip_sysctl::get(net_ns_id, ip_sysctl::Key::BindV6Only) != 0,
+                && (ping || ip_sysctl::get(net_ns_id, ip_sysctl::Key::BindV6Only) != 0),
+            // `INET_PROTOSW_REUSE`.
+            reuseaddr: ping || matches!(domain, AF_INET | AF_INET6) && kind == SOCK_RAW,
             // `inet_create`, `inet6_create`.
             ext: SockOptExt {
                 ip_pmtudisc: match ip_sysctl::get(net_ns_id, ip_sysctl::Key::NoPmtuDisc) {
@@ -3099,7 +3097,7 @@ impl SocketFile {
             sk_shutdown: AtomicU8::new(0),
             sk_rxhash: core::sync::atomic::AtomicU32::new(0),
             net_ns_id: core::sync::atomic::AtomicU64::new(net_ns_id),
-            icmp_echo: IrqSafeSpinLock::new(IcmpEchoState::default()),
+            ping: IrqSafeSpinLock::new(ping::PingState::default()),
             bound_unix_path: IrqSafeSpinLock::new(None),
             keepers: core::sync::atomic::AtomicUsize::new(0),
             bound_unix_node: IrqSafeSpinLock::new(None),
@@ -4299,38 +4297,6 @@ impl SocketFile {
         self.net_ns_id.load(core::sync::atomic::Ordering::Relaxed)
     }
 
-    #[inline]
-    fn is_inet_icmp_echo(&self) -> bool {
-        self.domain == AF_INET && self.kind == SOCK_DGRAM && self.protocol == IPPROTO_ICMP
-    }
-
-    /// `ping_get_port`: create the net-layer socket only after the creator's
-    /// namespace has been stamped on this file description. `None` when the
-    /// namespace has no free echo identifier.
-    fn ensure_icmp_echo_socket(&self) -> Option<Arc<narf_net::icmp_sock::IcmpEchoSocket>> {
-        if let Some(echo) = self.icmp_echo_socket() {
-            return Some(echo);
-        }
-        let opened = narf_net::icmp_sock::icmp_echo_open_in(self.net_ns_id())?;
-        let mut echo = self.icmp_echo.lock();
-        if let Some(first) = echo.socket.clone() {
-            drop(echo);
-            // Another caller was first.
-            narf_net::icmp_sock::icmp_echo_close(&opened);
-            return Some(first);
-        }
-        echo.socket = Some(opened.clone());
-        drop(echo);
-        // Read once the socket is there to be found: an SO_RCVBUF meanwhile
-        // is either seen here or sets the size on the socket itself.
-        opened.set_rcvbuf(self.options.lock().rcvbuf as usize);
-        Some(opened)
-    }
-
-    fn icmp_echo_socket(&self) -> Option<Arc<narf_net::icmp_sock::IcmpEchoSocket>> {
-        self.icmp_echo.lock().socket.clone()
-    }
-
     /// Create a pre-connected AF_UNIX SOCK_STREAM pair for
     /// `socketpair(2)`. Mints two ring buffers and crosses tx/rx so
     /// each end's `tx` is the other end's `rx` — the same wiring the
@@ -4630,15 +4596,8 @@ impl SocketFile {
     /// Encode the socket's locally-bound address (if any). Honors
     /// the same shape as `copy_user_addr`'s input.
     pub fn local_addr(&self) -> Option<SockAddr> {
-        if self.is_inet_icmp_echo() {
-            let identifier = self
-                .ensure_icmp_echo_socket()
-                .map_or(0, |echo| echo.identifier);
-            let local_addr = self.icmp_echo.lock().local_addr;
-            // `ping_get_port` stores the allocated echo identifier in
-            // inet_sport, so `getsockname` exposes it in sin_port (0 on a
-            // socket that has none).
-            return Some(make_sockaddr_in(local_addr, identifier));
+        if self.is_ping() {
+            return Some(self.ping_name());
         }
         if self.alt_id().is_some() {
             return self.alt_local_addr();
@@ -4715,12 +4674,8 @@ impl SocketFile {
 
     /// Encode the socket's connected peer address (if any).
     pub fn peer_addr(&self) -> Option<SockAddr> {
-        if self.is_inet_icmp_echo() {
-            return self
-                .icmp_echo
-                .lock()
-                .peer
-                .map(|peer| make_sockaddr_in(peer, 0));
+        if self.is_ping() {
+            return self.ping_peer_name();
         }
         if self.alt_id().is_some() {
             return self.alt_peer_addr();
@@ -5954,10 +5909,8 @@ impl FileOps for SocketFile {
     }
 
     fn poll_readiness(&self) -> u32 {
-        if self.is_inet_icmp_echo() {
-            return self
-                .icmp_echo_socket()
-                .map_or(narf_filesystem::POLL_OUT, |echo| echo.poll_mask());
+        if self.is_ping() {
+            return self.ping_poll();
         }
         let error = self.netlink_error_bits();
         if self.domain == AF_NETLINK && !self.netlink_user_inbox.lock().is_empty() {
@@ -6054,12 +6007,9 @@ impl FileOps for SocketFile {
     /// legacy disarm path.
     fn disarm_readiness(&self, task_id: u64) -> bool {
         self.disarm_send_room(task_id);
-        if self.is_inet_icmp_echo() {
-            if let Some(echo) = self.icmp_echo_socket() {
-                echo.readiness().disarm(task_id);
-                return true;
-            }
-            return false;
+        if self.is_ping() {
+            self.ping_socket().readiness().disarm(task_id);
+            return true;
         }
         enum D {
             Connected(Arc<RingBuf>, Arc<RingBuf>),
@@ -6198,19 +6148,18 @@ impl SocketFile {
         {
             return None;
         }
-        if self.is_inet_icmp_echo() {
-            return self.icmp_echo_socket().map(|echo| {
-                let ready = arm_one(
-                    echo.readiness(),
-                    interest & (narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT),
-                );
-                if ready != 0 {
-                    if let Some(id) = one_shot_id {
-                        echo.readiness().disarm(id);
-                    }
+        if self.is_ping() {
+            let echo = self.ping_socket();
+            let ready = arm_one(
+                echo.readiness(),
+                interest & (narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT),
+            );
+            if ready != 0 {
+                if let Some(id) = one_shot_id {
+                    echo.readiness().disarm(id);
                 }
-                ready
-            });
+            }
+            return Some(ready);
         }
         if let SocketState::Inet6Raw {
             icmp6_sock_id: Some(id),
@@ -6835,11 +6784,8 @@ impl SocketFile {
     /// factored out so `poll_readiness` computes the mask under a single `state`
     /// lock.
     fn readiness_bits_for_state(&self, state: &SocketState) -> u32 {
-        if self.is_inet_icmp_echo() {
-            return self
-                .icmp_echo_socket()
-                .map_or(narf_filesystem::POLL_OUT, |echo| echo.poll_mask())
-                | self.poll_error();
+        if self.is_ping() {
+            return self.ping_poll();
         }
         match state {
             // A fresh UDP socket is already writable (`datagram_poll`,
@@ -7314,11 +7260,8 @@ impl SocketFile {
     }
 
     pub(crate) fn inq_bytes(&self) -> usize {
-        if self.is_inet_icmp_echo() {
-            return self
-                .icmp_echo_socket()
-                .and_then(|echo| narf_net::icmp_sock::icmp_echo_next_reply_len(&echo))
-                .unwrap_or(0);
+        if self.is_ping() {
+            return self.ping_socket().next_len().unwrap_or(0);
         }
         if self.domain == AF_NETLINK {
             if let Some(packet) = self.netlink_user_inbox.lock().front() {
@@ -7523,7 +7466,11 @@ impl SocketFile {
                 };
             }
             SocketOp::SetSockOpt { level, name, value } => {
-                return self.handle_setsockopt(level, name, value);
+                let result = self.handle_setsockopt(level, name, value);
+                if level == SOL_SOCKET && self.is_ping() {
+                    self.ping_changed();
+                }
+                return result;
             }
             SocketOp::GetSockOpt { level, name, buf } => {
                 return self.handle_getsockopt(level, name, buf);
@@ -7554,6 +7501,9 @@ impl SocketFile {
             (AF_INET, SOCK_RAW) => self.dispatch_inet_raw(op),
             (AF_UNIX, SOCK_DGRAM) => self.dispatch_unix_dgram(op),
             (AF_INET6, SOCK_STREAM) => self.dispatch_inet6_stream(op),
+            (AF_INET6, SOCK_DGRAM) if self.protocol == IPPROTO_ICMPV6 => {
+                self.dispatch_inet6_ping(op)
+            }
             (AF_INET6, SOCK_DGRAM) => self.dispatch_inet6_dgram(op),
             (AF_INET6, SOCK_RAW) => self.dispatch_inet6_raw(op),
             (AF_XDP | AF_BYPASS, SOCK_RAW) => self.dispatch_bypass(op),
@@ -11312,68 +11262,18 @@ impl SocketFile {
     /// Linux `ping.c`'s unprivileged `AF_INET` `SOCK_DGRAM` / `IPPROTO_ICMP`
     /// endpoint. The net layer owns the real L2/L3/ICMP packet path; this
     /// adapter owns POSIX sockaddr parsing, open-file socket state and the
-    /// userspace ICMP echo datagram shape.
+    /// userspace ICMP echo datagram shape. What both families have in common
+    /// is in `socket/ping.rs`.
     fn dispatch_inet_icmp_echo(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
         match op {
-            SocketOp::Bind { addr } => {
-                if addr.body.len() < SOCKADDR_IN_BODY_LEN {
-                    return SocketOpResult::Err(SockError::InvalidArg);
-                }
-                let (ip, _port) = match parse_sockaddr_in(&addr) {
-                    Some(value) => value,
-                    None => return SocketOpResult::Err(SockError::AfNoSupport),
-                };
-                if addr.family != AF_INET && (addr.family != AF_UNSPEC || ip != 0) {
-                    return SocketOpResult::Err(SockError::AfNoSupport);
-                }
-                if let Err(error) = self.inet4_bind_precheck(ip, None) {
-                    return SocketOpResult::Err(error);
-                }
-                // `ping_bind`: `ping_get_port` failing is -EADDRINUSE. A
-                // socket bound or connected before has its identifier.
-                if self.ensure_icmp_echo_socket().is_none() {
-                    return SocketOpResult::Err(SockError::AddrInUse);
-                }
-                let mut echo = self.icmp_echo.lock();
-                if echo.bound || echo.peer.is_some() {
-                    return SocketOpResult::Err(SockError::InvalidArg);
-                }
-                echo.local_addr = ip;
-                echo.bound = true;
-                SocketOpResult::Ok(0)
-            }
-            SocketOp::Connect { addr } => {
-                if addr.family == AF_UNSPEC {
-                    self.icmp_echo.lock().peer = None;
-                    return SocketOpResult::Ok(0);
-                }
-                if addr.body.len() < SOCKADDR_IN_BODY_LEN {
-                    return SocketOpResult::Err(SockError::InvalidArg);
-                }
-                let (ip, _port) = match parse_sockaddr_in(&addr) {
-                    Some(value) => value,
-                    None => return SocketOpResult::Err(SockError::AfNoSupport),
-                };
-                if addr.family != AF_INET {
-                    return SocketOpResult::Err(SockError::AfNoSupport);
-                }
-                if ip == u32::MAX && !self.options.lock().broadcast {
-                    return SocketOpResult::Err(SockError::Access);
-                }
-                // `inet_dgram_connect` → `inet_autobind`: -EAGAIN without a
-                // free identifier, also on a blocking socket.
-                if self.ensure_icmp_echo_socket().is_none() {
-                    return SocketOpResult::Err(SockError::Stack(errno::EAGAIN as i32));
-                }
-                self.icmp_echo.lock().peer = Some(ip);
-                // `ip4_datagram_connect` → `__ip4_datagram_connect`:
-                // `atomic_set(&inet->inet_id, get_random_u16())`.
-                self.inet_id.store(
-                    narf_net::ip_output::get_random_u16(),
-                    core::sync::atomic::Ordering::Relaxed,
-                );
-                SocketOpResult::Ok(0)
-            }
+            SocketOp::Bind { addr } => match self.ping_bind(&addr) {
+                Ok(()) => SocketOpResult::Ok(0),
+                Err(error) => SocketOpResult::Err(error),
+            },
+            SocketOp::Connect { addr } => match self.ping_connect(&addr) {
+                Ok(()) => SocketOpResult::Ok(0),
+                Err(error) => SocketOpResult::Err(error),
+            },
             SocketOp::Send { buf, flags, addr } => {
                 // `ping_sendmsg` accepts an ICMP Echo Request including its
                 // eight-byte header. The kernel owns the checksum and echo
@@ -11395,7 +11295,8 @@ impl SocketFile {
                     Some(a) => parse_sockaddr_in(&a).map(|(ip, _port)| ip),
                     None => None,
                 };
-                let target = match explicit.or_else(|| self.icmp_echo.lock().peer) {
+                let (own, peer) = self.ping_ends4();
+                let target = match explicit.or(peer) {
                     Some(target) => target,
                     None => return SocketOpResult::Err(SockError::DestAddrReq),
                 };
@@ -11418,26 +11319,19 @@ impl SocketFile {
                 }
                 let sequence = u16::from_be_bytes([buf[6], buf[7]]);
                 // `inet_send_prepare` → `inet_autobind`: likewise.
-                let Some(echo) = self.ensure_icmp_echo_socket() else {
-                    return SocketOpResult::Err(SockError::Stack(errno::EAGAIN as i32));
+                let echo = match self.ping_autobind() {
+                    Ok(echo) => echo,
+                    Err(e) => return SocketOpResult::Err(e),
                 };
                 let pmtudisc = self.options.lock().ext.ip_pmtudisc;
                 // A connected ping socket numbers its datagrams from
                 // `inet_id` (`ip_select_ident_segs` keys on `inet_daddr`).
-                let connected = self.icmp_echo.lock().peer.is_some();
+                let connected = peer.is_some();
                 // `ip_setup_cork` → `sock_tx_timestamp` with the send's
                 // `sockc`, and the key `__ip_append_data` takes.
                 let sockc = self.send_sockc();
                 let tstamp = narf_net::sock_tstamp::TxReq::ip_append(&self.tstamp, &sockc);
-                let bound = {
-                    let state = self.icmp_echo.lock();
-                    if state.bound {
-                        state.local_addr
-                    } else {
-                        0
-                    }
-                };
-                let opts = self.raw_send_opts(&ipc, bound, target, ip_options);
+                let opts = self.raw_send_opts(&ipc, own, target, ip_options);
                 let sent = narf_net::icmp_sock::icmp_echo_send_tstamped(
                     &echo,
                     target.to_be_bytes(),
@@ -11482,94 +11376,8 @@ impl SocketFile {
                     }
                 }
             }
-            SocketOp::Recv { buf, flags } => {
-                // `ping_recvmsg` → `inet_recv_error` → `ip_recv_error`: pop
-                // the oldest queued extended error; EAGAIN when empty.
-                if flags & MSG_ERRQUEUE != 0 {
-                    return self.inet_recv_error(buf);
-                }
-                // `__skb_try_recv_datagram` looks at `sk_err` first.
-                if let Some(error) = self.take_pending_error() {
-                    return SocketOpResult::Err(error);
-                }
-                let peek = flags & MSG_PEEK != 0;
-                if let Some(echo) = self.icmp_echo_socket() {
-                    if let Some((sequence, peer_ip, payload, rx)) =
-                        narf_net::icmp_sock::icmp_echo_recv_reply_meta(&echo, peek)
-                    {
-                        // `ping_recvmsg` → `ip_cmsg_recv`: IP_TTL / IP_TOS /
-                        // IP_PKTINFO from the reply's header and arrival.
-                        let dst = u32::from_be_bytes(rx.dst);
-                        self.stash_inet4_recv_ancillary(Some(Inet4RxInfo {
-                            dst,
-                            dport: 0,
-                            ifindex: rx.ifindex,
-                            spec_dst: dst,
-                            ttl: rx.ttl,
-                            tos: rx.tos,
-                            gso_size: 0,
-                            // `sock_recv_cmsgs`: the reply's arrival stamps.
-                            tstamp_ns: if rx.tstamp_ns != 0 {
-                                rx.tstamp_ns
-                            } else {
-                                rx_tstamp_now_ns()
-                            },
-                            hwtstamp_ns: rx.hwtstamp_ns,
-                            // Ethernet + IPv4 + the ICMP message.
-                            pkt_len: (14 + 20 + 8 + payload.len()) as u32,
-                        }));
-                        let full_len = 8 + payload.len();
-                        let mut reply = Vec::with_capacity(full_len);
-                        reply.extend_from_slice(&[
-                            narf_net::pkt::ICMP_ECHO_REPLY,
-                            0,
-                            0,
-                            0,
-                            (echo.identifier >> 8) as u8,
-                            echo.identifier as u8,
-                            (sequence >> 8) as u8,
-                            sequence as u8,
-                        ]);
-                        reply.extend_from_slice(&payload);
-                        let checksum = narf_net::pkt::ip_checksum(&reply);
-                        reply[2..4].copy_from_slice(&checksum.to_be_bytes());
-                        let copied = buf.len().min(full_len);
-                        buf[..copied].copy_from_slice(&reply[..copied]);
-                        let peer = Some(make_sockaddr_in(u32::from_be_bytes(peer_ip), 0));
-                        return if copied < full_len {
-                            SocketOpResult::ReceivedTruncated {
-                                copied,
-                                full_len,
-                                peer,
-                            }
-                        } else {
-                            SocketOpResult::Received { n: copied, peer }
-                        };
-                    }
-                }
-                if self.sk_shutdown() & 0b01 != 0 {
-                    SocketOpResult::Received { n: 0, peer: None }
-                } else {
-                    SocketOpResult::Err(SockError::WouldBlock)
-                }
-            }
-            SocketOp::Shutdown { how } => {
-                if how > SHUT_RDWR {
-                    return SocketOpResult::Err(SockError::InvalidArg);
-                }
-                self.sk_shutdown
-                    .fetch_or(((how + 1) as u8) & 0b11, Ordering::AcqRel);
-                if let Some(echo) = self.icmp_echo_socket() {
-                    echo.readiness().set(narf_filesystem::POLL_IN, 0);
-                    echo.readiness().notify(narf_filesystem::POLL_IN);
-                }
-                narf_net::readiness::notify(0);
-                if self.icmp_echo.lock().peer.is_some() {
-                    SocketOpResult::Ok(0)
-                } else {
-                    SocketOpResult::Err(SockError::NotConnected)
-                }
-            }
+            SocketOp::Recv { buf, flags } => self.ping_recvmsg(buf, flags),
+            SocketOp::Shutdown { how } => self.ping_shutdown(how),
             SocketOp::Listen { .. } | SocketOp::Accept => {
                 SocketOpResult::Err(SockError::NotSupported)
             }
@@ -11751,52 +11559,15 @@ impl SocketFile {
                 if addr.body.len() < SOCKADDR_IN6_BODY_LEN {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
-                let (ip, _port, _scope_id) = match inet6_sockaddr_scoped(&addr) {
-                    Ok(parsed) => parsed,
-                    Err(e) => return SocketOpResult::Err(e),
-                };
-                // `rawv6_bind`: "Raw sockets are IPv6 only".
-                if inet6_dgram::mapped_v4(&ip).is_some() {
-                    return SocketOpResult::Err(SockError::AddrNotAvail);
-                }
-                match &mut *self.state.lock() {
-                    SocketState::Inet6Raw {
-                        local_addr,
-                        peer: None,
-                        ..
-                    } => {
-                        *local_addr = ip;
-                        SocketOpResult::Ok(0)
-                    }
-                    _ => SocketOpResult::Err(SockError::InvalidArg),
+                match self.rawv6_bind(&addr) {
+                    Ok(()) => SocketOpResult::Ok(0),
+                    Err(error) => SocketOpResult::Err(error),
                 }
             }
-            SocketOp::Connect { addr } => {
-                if addr.family == AF_UNSPEC {
-                    if let SocketState::Inet6Raw { peer, .. } = &mut *self.state.lock() {
-                        *peer = None;
-                    }
-                    return SocketOpResult::Ok(0);
-                }
-                if addr.body.len() < SOCKADDR_IN6_BODY_LEN {
-                    return SocketOpResult::Err(SockError::InvalidArg);
-                }
-                if addr.family != AF_INET6 {
-                    return SocketOpResult::Err(SockError::AfNoSupport);
-                }
-                let (ip, port, _scope_id) = match inet6_sockaddr_scoped(&addr) {
-                    Ok(parsed) => parsed,
-                    Err(e) => return SocketOpResult::Err(e),
-                };
-                self.note_flow_label(&addr);
-                let mut state = self.state.lock();
-                if let SocketState::Inet6Raw { peer, .. } = &mut *state {
-                    *peer = Some((ip, port));
-                    SocketOpResult::Ok(0)
-                } else {
-                    SocketOpResult::Err(SockError::InvalidArg)
-                }
-            }
+            SocketOp::Connect { addr } => match self.rawv6_connect(&addr) {
+                Ok(()) => SocketOpResult::Ok(0),
+                Err(error) => SocketOpResult::Err(error),
+            },
             SocketOp::Send { buf, flags, addr } => {
                 let cmsg = self.take_send_ip_cmsg();
                 let flowinfo = self.flowinfo_to(addr.as_ref());
@@ -11852,6 +11623,14 @@ impl SocketFile {
                     Ok(ipc) => ipc,
                     Err(e) => return SocketOpResult::Err(e),
                 };
+                if protocol == IPPROTO_ICMPV6 && buf.len() < 4 {
+                    // `rawv6_probe_proto_opt` reads the type and the code,
+                    // `rawv6_push_pending_frames` puts the checksum behind them.
+                    return SocketOpResult::Err(match buf.len() {
+                        0 | 1 => SockError::Stack(errno::EFAULT as i32),
+                        _ => SockError::InvalidArg,
+                    });
+                }
                 // `sock_alloc_send_pskb`.
                 if let Some(error) = self.take_pending_error() {
                     return SocketOpResult::Err(error);
@@ -11866,6 +11645,14 @@ impl SocketFile {
                     // `ipv6_rthdr_rcv`: this host does not send on what came
                     // through `lo`.
                     return SocketOpResult::Ok(buf.len() as u64);
+                }
+                if protocol == IPPROTO_ICMPV6 && first_hop == dest.0 {
+                    let within = self.rawv6_within_host(buf, dest, local_addr, &options, &ipc);
+                    match within {
+                        Some(Ok(())) => return SocketOpResult::Ok(buf.len() as u64),
+                        Some(Err(error)) => return SocketOpResult::Err(error),
+                        None => {}
+                    }
                 }
                 if dest.0 == LOOPBACK_V6 {
                     let hop_limit = u8::try_from(options.ipv6_unicast_hops).unwrap_or(64);
@@ -11885,16 +11672,6 @@ impl SocketFile {
                             return SocketOpResult::Err(SockError::MsgSize);
                         }
                         Err(_) => return SocketOpResult::Err(SockError::PermDenied),
-                    }
-                    if protocol == IPPROTO_ICMPV6 && buf.len() >= 2 {
-                        narf_net::ipv6::icmp6_sock::on_rx(
-                            self.net_ns_id(),
-                            LOOPBACK_V6,
-                            dest.0,
-                            buf[0],
-                            buf[1],
-                            buf,
-                        );
                     }
                     return self.deliver_icmp6_loopback(buf, dest, fields);
                 }
@@ -11972,23 +11749,22 @@ impl SocketFile {
                         buf,
                         hop_limit,
                         self.send_priority(),
-                        narf_net::ipv6_stack::Icmp6TxOpts {
-                            // `ip6_sk_ignore_df`: IPV6_PMTUDISC_DO, PROBE and
-                            // INTERFACE keep a message whole.
-                            dontfrag: options.ipv6_dontfrag
-                                || matches!(options.ipv6_mtu_discover, 2..=4),
-                            // PROBE, INTERFACE and OMIT.
-                            device_mtu: options.ipv6_mtu_discover >= 3,
-                            by: flow.by,
+                        narf_net::ipv6_stack::Icmp6TxOpts::of_socket(
+                            options.ipv6_dontfrag,
+                            options.ipv6_mtu_discover,
+                            options.ipv6_mtu_set.then_some(options.ipv6_mtu),
+                            flow.by,
                             nexthop,
-                        },
+                        ),
                         &ipc.headers,
                     ) {
                         Ok(()) | Err(narf_net::ipv6_stack::Icmp6SendError::NeighborPending) => {
                             SocketOpResult::Ok(buf.len() as u64)
                         }
                         Err(narf_net::ipv6_stack::Icmp6SendError::MessageTooLong) => {
-                            SocketOpResult::Err(SockError::MsgSize)
+                            let to = (dest.0, 0);
+                            let error = self.ip6_too_long(to, ipc.oif, &ipc.headers, &options);
+                            SocketOpResult::Err(error)
                         }
                         Err(narf_net::ipv6_stack::Icmp6SendError::NetworkUnreachable) => {
                             SocketOpResult::Err(SockError::NetUnreach)
@@ -12016,59 +11792,7 @@ impl SocketFile {
                 if let Some(error) = self.take_pending_error() {
                     return SocketOpResult::Err(error);
                 }
-                let mut state = self.state.lock();
-                if let SocketState::Inet6Raw {
-                    inbox,
-                    rx_bytes,
-                    icmp6_sock_id,
-                    ..
-                } = &mut *state
-                {
-                    if let Some(pkt) = inbox.pop_front() {
-                        *rx_bytes -= pkt.payload.len() + narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD;
-                        let n = core::cmp::min(buf.len(), pkt.payload.len());
-                        buf[..n].copy_from_slice(&pkt.payload[..n]);
-                        let peer =
-                            make_sockaddr_in6_scoped(pkt.peer_addr, pkt.peer_port, pkt.scope_id);
-                        return SocketOpResult::Received {
-                            n,
-                            peer: Some(peer),
-                        };
-                    }
-                    if let Some(id) = *icmp6_sock_id {
-                        if let Some(msg) = narf_net::ipv6::icmp6_sock::next_msg(id) {
-                            let n = core::cmp::min(buf.len(), msg.body.len());
-                            buf[..n].copy_from_slice(&msg.body[..n]);
-                            // `rawv6_recvmsg`: `sin6_scope_id =
-                            // ipv6_iface_scope_id(saddr, inet6_iif(skb))`,
-                            // and `ip6_datagram_recv_ctl` reports the
-                            // destination, ingress device and hop limit.
-                            let link_local = msg.src_ip[0] == 0xfe && msg.src_ip[1] & 0xc0 == 0x80;
-                            let scope = if link_local { msg.ifindex } else { 0 };
-                            let peer = make_sockaddr_in6_scoped(msg.src_ip, 0, scope);
-                            // It reads a port behind any IPv6 header.
-                            let port = msg.body.get(2..4);
-                            self.stash_inet6_recv_ancillary(Inet6RecvAncillary {
-                                destination: msg.dst_ip,
-                                dport: port.map_or(0, |b| u16::from_be_bytes([b[0], b[1]])),
-                                ifindex: msg.ifindex,
-                                hop_limit: i32::from(msg.hop_limit),
-                                traffic_class: 0,
-                                gso_size: 0,
-                                tstamp_ns: rx_tstamp_now_ns(),
-                                hwtstamp_ns: None,
-                                pkt_len: 0,
-                                inet4: None,
-                            });
-                            return SocketOpResult::Received {
-                                n,
-                                peer: Some(peer),
-                            };
-                        }
-                    }
-                    return SocketOpResult::Err(SockError::WouldBlock);
-                }
-                SocketOpResult::Err(SockError::NotConnected)
+                self.rawv6_receive(buf, flags & MSG_PEEK != 0)
             }
             SocketOp::Shutdown { how } => {
                 if how > SHUT_RDWR {
@@ -15231,9 +14955,7 @@ impl Drop for SocketFile {
                 narf_net::netlink_generic::notify_release(self.net_ns_id(), portid);
             }
         }
-        if let Some(echo) = self.icmp_echo.lock().socket.take() {
-            narf_net::icmp_sock::icmp_echo_close(&echo);
-        }
+        self.ping_release();
         if let SocketState::Packet { sock } = &*self.state.lock() {
             sock.release();
         }

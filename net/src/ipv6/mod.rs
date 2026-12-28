@@ -16,6 +16,7 @@
 //! - `slaac`  — Stateless Address Autoconfig + RFC 8981 privacy.
 //! - `dhcpv6` — DHCPv6 client state machine (RFC 8415).
 //! - `icmp6_sock` — Echo (Ping6) + raw type-filtered receive.
+//! - `echo`   — ping sockets, and ICMPv6 messages within the host.
 //! - `mld`    — MLDv2 report builder (skeleton).
 //! - `exception` — per-destination path MTUs and redirects, bounded.
 //! - `timer`  — what retransmits, expires and collects the state above.
@@ -23,6 +24,7 @@
 
 pub mod addrs;
 pub mod dhcpv6;
+pub mod echo;
 pub(crate) mod exception;
 pub mod icmp6_sock;
 pub mod mld;

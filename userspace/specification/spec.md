@@ -5091,9 +5091,9 @@ A listener holds one connection more than its backlog. The next one is
 MPTCP. A socket that does not ask for a port gets one that nobody has.
 
 AF_INET `SOCK_DGRAM` with `IPPROTO_ICMP` is a distinct unprivileged echo
-endpoint rather than a UDP or raw-ICMP alias. Socket creation assigns a
-namespace-scoped echo identifier, returned in the `sin_port` field of local
-addresses. `sendto` accepts Echo Request datagrams, derives the wire
+endpoint rather than a UDP or raw-ICMP alias (`socket/ping.rs`). bind(2) names its
+echo identifier as the port, or its first connect or send gives it one
+(`ping_get_port`); it is the `sin_port` of the local address. `sendto` accepts Echo Request datagrams, derives the wire
 identifier and checksum from that socket, and routes through the ICMP echo
 path; Echo Replies that carry the identifier are returned as datagrams with
 their peer address, and dropped while the unread ones fill `SO_RCVBUF`. When
@@ -5101,6 +5101,17 @@ no identifier is free, bind(2) is `EADDRINUSE` and connect(2) and the send
 calls are `EAGAIN`. `MSG_PEEK`, readiness (`POLLIN` once a reply is queued and `POLLOUT`
 while live), `FIONREAD`, connect/disconnect, and shutdown use the same durable
 per-socket state. Other ICMP types and `listen`/`accept` are unsupported.
+A disconnect gives back an address and an identifier that bind(2) did not name.
+
+AF_INET6 `SOCK_DGRAM` with `IPPROTO_ICMPV6` is the same over IPv6
+(`net/ipv6/ping.c`), and shares its identifiers with AF_INET. It is an IPv6-only
+socket. bind(2) takes `::` and addresses of this host, a link-local one with its
+scope; a group or a v4-mapped address is `EINVAL`. A send takes an Echo Request or
+Extended Echo Request of code 0 to an IPv6 address, else `EINVAL`. The messages of
+`ip6_datagram_send_ctl` count, but for a source and extension headers. A request to an
+address of this host is answered before the send returns. `/proc/net/icmp` and
+`/proc/net/icmp6` list the sockets with an identifier. `SO_REUSEADDR` is on at first
+for ping and raw sockets (`INET_PROTOSW_REUSE`).
 
 AF_INET `SOCK_DGRAM` (UDP) follows Linux `net/ipv4/{af_inet,udp,
 datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):

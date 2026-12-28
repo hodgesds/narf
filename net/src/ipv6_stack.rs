@@ -911,7 +911,7 @@ pub fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8; 16], m
                     (packet.hop_limit, packet.traffic_class),
                     &packet.headers,
                     &packet.body,
-                    packet.device_mtu,
+                    packet.mtu,
                     packet.priority,
                 );
             }
@@ -975,8 +975,7 @@ struct PendingIcmp6 {
     traffic_class: u8,
     headers: TxHeaders,
     body: Vec<u8>,
-    /// [`Icmp6TxOpts::device_mtu`].
-    device_mtu: bool,
+    mtu: MtuBy,
     priority: u32,
 }
 
@@ -1370,7 +1369,7 @@ pub fn raw_passes_loopback(
 
 /// Whether the netfilter hooks let a packet out of `device`, `None` when not,
 /// and back in.
-fn passes_loopback(net_ns_id: u64, device: &str, packet: &[u8]) -> Option<bool> {
+pub(crate) fn passes_loopback(net_ns_id: u64, device: &str, packet: &[u8]) -> Option<bool> {
     let passes = |points: &[crate::netfilter::HookPoint], iface_in: &str, iface_out: &str| {
         crate::netfilter::ipv6_passes(net_ns_id, points, iface_in, iface_out, packet)
     };
@@ -1698,7 +1697,15 @@ fn emit_icmp6_frame(
     let fields = (hop_limit, 0);
     let body = icmp6_out(iface, src_ip, dst_ip, fields, &headers, body)?;
     xmit_icmp6(
-        iface, dst_mac, src_ip, dst_ip, fields, &headers, &body, false, 0,
+        iface,
+        dst_mac,
+        src_ip,
+        dst_ip,
+        fields,
+        &headers,
+        &body,
+        MtuBy::default(),
+        0,
     )
 }
 
@@ -1743,7 +1750,7 @@ fn icmp6_out(
 }
 
 /// Send what [`icmp6_out`] made, in fragments if it exceeds the MTU
-/// (`ip6_finish_output`), with [`Icmp6TxOpts::device_mtu`] and `skb->priority`,
+/// (`ip6_finish_output`), which `mtu_by` says, with `skb->priority`,
 /// a hop limit and a traffic class.
 #[allow(clippy::too_many_arguments)]
 fn xmit_icmp6(
@@ -1754,14 +1761,14 @@ fn xmit_icmp6(
     (hop_limit, traffic_class): (u8, u8),
     headers: &TxHeaders,
     body: &[u8],
-    device_mtu: bool,
+    mtu_by: MtuBy,
     priority: u32,
 ) -> Result<(), Icmp6SendError> {
     let packet = headers.packet(&dst_ip, NEXT_HEADER_ICMPV6, body);
     let destination = packet.first_hop;
     let flowinfo = flowinfo(traffic_class, headers.flow_label);
     let (next_header, whole) = packet.body();
-    let mtu = icmp6_path_mtu(iface, &destination, device_mtu);
+    let mtu = mtu_by.of(iface, &destination);
     if crate::xfrm::active()
         && crate::xfrm::output::local_out6(
             iface.net_ns_id,
@@ -1827,6 +1834,57 @@ pub struct Icmp6TxOpts {
     /// The neighbour that the route leads to, where the sender has looked it up;
     /// else it is looked up for the device.
     pub nexthop: Option<[u8; 16]>,
+    /// `IPV6_MTU`: the longest packet that the socket sends, 0 for any.
+    pub frag_size: u32,
+}
+
+impl Icmp6TxOpts {
+    /// What the options IPV6_DONTFRAG, IPV6_MTU_DISCOVER and IPV6_MTU of a socket mean
+    /// for a message that is routed by `by`.
+    #[must_use]
+    pub fn of_socket(
+        dontfrag: bool,
+        pmtudisc: u32,
+        frag_size: Option<u32>,
+        by: crate::route::RouteBy,
+        nexthop: Option<[u8; 16]>,
+    ) -> Self {
+        Self {
+            // `ip6_sk_ignore_df`: IPV6_PMTUDISC_DO, PROBE and INTERFACE keep a message
+            // whole.
+            dontfrag: dontfrag || matches!(pmtudisc, 2..=4),
+            // PROBE, INTERFACE and OMIT.
+            device_mtu: pmtudisc >= 3,
+            by,
+            nexthop,
+            frag_size: frag_size.unwrap_or(0),
+        }
+    }
+
+    fn mtu(&self) -> MtuBy {
+        MtuBy {
+            device: self.device_mtu,
+            frag_size: self.frag_size,
+        }
+    }
+}
+
+/// By what the MTU for a message is found (`ip6_setup_cork`).
+#[derive(Clone, Copy, Debug, Default)]
+struct MtuBy {
+    /// [`Icmp6TxOpts::device_mtu`].
+    device: bool,
+    frag_size: u32,
+}
+
+impl MtuBy {
+    fn of(self, iface: &crate::iface::NetIfaceSnapshot, destination: &[u8; 16]) -> u32 {
+        let mtu = icmp6_path_mtu(iface, destination, self.device);
+        match self.frag_size {
+            0 => mtu,
+            own => mtu.min(own),
+        }
+    }
 }
 
 /// The MTU for a message out of `iface`: the device's or, unless `device_mtu`,
@@ -2006,8 +2064,7 @@ pub fn send_icmp6_headers_in(
         crate::iface::lookup_in(net_ns_id, iface_name).ok_or(Icmp6SendError::NetworkUnreachable)?;
     let first_hop = headers.first_hop(&dst_ip);
     if tx.dontfrag
-        && IPV6_HDR_LEN + headers.len() + body.len()
-            > icmp6_path_mtu(&iface, &first_hop, tx.device_mtu) as usize
+        && IPV6_HDR_LEN + headers.len() + body.len() > tx.mtu().of(&iface, &first_hop) as usize
     {
         return Err(Icmp6SendError::MessageTooLong);
     }
@@ -2038,7 +2095,7 @@ pub fn send_icmp6_headers_in(
             traffic_class: tx.by.tos,
             headers: headers.clone(),
             body,
-            device_mtu: tx.device_mtu,
+            mtu: tx.mtu(),
             priority,
         };
         queue_pending6(net_ns_id, iface_name, neighbor, len, Pending6::Icmp(packet));
@@ -2053,7 +2110,7 @@ pub fn send_icmp6_headers_in(
         fields,
         headers,
         &body,
-        tx.device_mtu,
+        tx.mtu(),
         priority,
     )
 }
@@ -3001,9 +3058,14 @@ fn handle_icmp6(
     }
     // `rawv6_local_deliver`, to the sockets of the arrival device's namespace.
     let deliver_raw = || {
-        icmp6_sock::on_rx_on(
-            net_ns_id, ifindex, hop_limit, src_ip, dst_ip, hdr.typ, hdr.code, body,
-        );
+        let rx = icmp6_sock::Icmp6Rx {
+            ifindex,
+            hop_limit,
+            flowinfo: flowinfo_of(ctx.invoking),
+            hwtstamp_ns: crate::sock_tstamp::current_rx_hwtstamp(),
+            ..icmp6_sock::Icmp6Rx::between(src_ip, dst_ip)
+        };
+        icmp6_sock::deliver(net_ns_id, &rx, body);
     };
     match hdr.typ {
         ICMPV6_DESTINATION_UNREACHABLE | ICMPV6_TIME_EXCEEDED | ICMPV6_PARAMETER_PROBLEM => {
@@ -3057,8 +3119,8 @@ fn handle_icmp6(
         ICMPV6_ECHO_REQUEST => {
             // Build a matching Echo Reply and transmit it (RFC 4443
             // §4.2: id, sequence and data are echoed unmodified).
-            // Per Linux icmpv6_rcv(): the kernel answers Echo Requests
-            // itself; raw/ping sockets do not see inbound type 128.
+            // `raw6_local_deliver`: raw sockets see the request too.
+            deliver_raw();
             if body.len() < 8 {
                 return false;
             }
@@ -3082,6 +3144,12 @@ fn handle_icmp6(
                 }
             } else {
                 dst_ip
+            };
+            // `icmpv6_echo_reply`: with the traffic class of the request.
+            let send_icmp6_in = |ns, dev: &str, from, to, message: &[u8], hop_limit| {
+                let mut tx = Icmp6TxOpts::default();
+                tx.by.tos = class_of(ctx.invoking);
+                send_icmp6_prio_in(ns, dev, from, to, message, hop_limit, 0, tx)
             };
             // A cold neighbor cache queues the reply (NeighborPending)
             // and solicits; any other send failure drops it silently
@@ -3326,6 +3394,12 @@ fn class_of(packet: &[u8]) -> u8 {
         [first, second, ..] => first << 4 | second >> 4,
         _ => 0,
     }
+}
+
+/// `ip6_flowinfo`: the traffic class and the flow label.
+fn flowinfo_of(packet: &[u8]) -> u32 {
+    let word = packet.first_chunk::<4>();
+    word.map_or(0, |word| u32::from_be_bytes(*word) & 0x0fff_ffff)
 }
 
 /// `icmpv6_notify`: tell the socket that sent the packet which the ICMPv6 error `body`

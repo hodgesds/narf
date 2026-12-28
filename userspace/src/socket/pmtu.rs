@@ -56,6 +56,7 @@ impl SocketFile {
         let peer = match self.alt_id() {
             // These have a route for each address of the peer, not one of the socket.
             Some(_) => None,
+            None if self.is_ping() => self.ping_peer(),
             None => self.peer_addr(),
         };
         peer.and_then(|peer| self.mtu_to(&peer))
