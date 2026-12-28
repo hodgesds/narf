@@ -39,7 +39,7 @@ use super::{
     MAX_SERVICE_CHANNELS,
 };
 use crate::bond_store::FULL_KEY_SIZE;
-use crate::classic_security::{LinkKey, LK_AUTH_COMBINATION_P256, LK_DEBUG_COMBINATION};
+use crate::classic_security::{LinkKey, LK_AUTH_COMBINATION_P256};
 use crate::event::RemoteFeatures;
 use crate::gap::DISCONNECT_REASON_AUTH_FAILURE;
 use crate::l2cap::{self, BFrame, SignallingCommand, CID_SIGNALLING, CID_SMP};
@@ -237,17 +237,27 @@ impl Connection {
 
 /// The level a BR/EDR link key gives an encrypted link (Linux
 /// `hci_conn_security`): authenticated P-256 with AES-CCM is FIPS, any
-/// other authenticated key HIGH, an unauthenticated one MEDIUM. A debug
-/// key, kept or not, gives no more than LOW (`conn_set_key`).
+/// other authenticated key HIGH, an unauthenticated one MEDIUM.
 fn classic_key_level(key: Option<&LinkKey>, enabled: u8) -> u8 {
     match key {
         None => BT_SECURITY_LOW,
-        Some(k) if k.key_type == LK_DEBUG_COMBINATION => BT_SECURITY_LOW,
         Some(k) if k.key_type == LK_AUTH_COMBINATION_P256 && enabled == ENCRYPTED_AES_CCM => {
             BT_SECURITY_FIPS
         }
         Some(k) if k.authenticated() => BT_SECURITY_HIGH,
         Some(_) => BT_SECURITY_MEDIUM,
+    }
+}
+
+/// The level of a BR/EDR link whose key has a type that says nothing of it,
+/// a debug or a unit key: what the link was asked for (Linux
+/// `conn_set_key`, `hci_auth_complete_evt`). FIPS takes AES-CCM with any key
+/// (`hci_conn_check_link_mode`).
+fn unrated_key_level(asked: u8, enabled: u8) -> u8 {
+    if asked >= BT_SECURITY_FIPS && enabled != ENCRYPTED_AES_CCM {
+        BT_SECURITY_HIGH
+    } else {
+        asked.max(BT_SECURITY_LOW)
     }
 }
 
@@ -384,6 +394,10 @@ impl PumpCore {
         if !conn.le {
             let mut bd = [0u8; 6];
             bd.copy_from_slice(&conn.peer_addr[1..7]);
+            let mut records = self.classic_pairings.iter();
+            if let Some(p) = records.find(|p| p.bd_addr == bd && p.unrated_key) {
+                return unrated_key_level(p.level_asked, conn.cipher.enabled);
+            }
             let key = crate::mgmt::link_key(self.index as u16, &bd);
             return classic_key_level(key.as_ref(), conn.cipher.enabled);
         }

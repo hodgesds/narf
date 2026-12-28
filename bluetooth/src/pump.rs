@@ -22134,6 +22134,57 @@ mod tests {
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_raise_during_a_step);
 
+    /// A debug link key gives the link what a program has asked of it, and
+    /// no more than LOW when none has, though the key itself is dropped at
+    /// once.
+    fn smoke_pump_debug_link_key_gives_what_was_asked() -> TestResult {
+        for (asked, want) in [
+            (None, BT_SECURITY_LOW),
+            (Some(BT_SECURITY_MEDIUM), BT_SECURITY_MEDIUM),
+            (Some(BT_SECURITY_HIGH), BT_SECURITY_HIGH),
+        ] {
+            let result = run_fixture(|| {
+                let fake = Arc::new(ScriptedTransport::new());
+                classic_link(&fake)?;
+                let open = |level| connect_secured(0, SEC_SOCKET_PEER, 0x1001, false, false, level);
+                if asked.is_some_and(|level| open(level) != BtConnectStatus::Pending) {
+                    return Err("the connect did not start");
+                }
+                let mut params = SEC_PEER.to_vec();
+                params.extend_from_slice(&[0x4B; 16]);
+                params.push(crate::classic_security::LK_DEBUG_COMBINATION);
+                fake.enqueue_event(Event {
+                    code: EventCode::LinkKeyNotification as u8,
+                    params,
+                });
+                if asked.is_some() {
+                    fake.enqueue_event(authentication_complete(0));
+                }
+                let _ = pump_once(0);
+                if crate::mgmt::link_key(0, &SEC_PEER).is_some() {
+                    return Err("the debug key was kept");
+                }
+                encrypt_classic(&fake, SEC_HANDLE, 16);
+                if link_state(0, SEC_HANDLE).map(|s| s.sec_level) != Some(want) {
+                    return Err("the link does not have the level it was asked for");
+                }
+                replenish(&fake, SEC_HANDLE);
+                if asked_for(&fake, 0x1001) != asked.is_some() {
+                    return Err("the open did not go on over the debug key");
+                }
+                Ok(())
+            });
+            if !matches!(result, TestResult::Pass) {
+                return result;
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "bluetooth/pump",
+        smoke_pump_debug_link_key_gives_what_was_asked
+    );
+
     /// Let the timeouts that run on every link of controller 0 run out.
     fn expire_link_timeouts() {
         let _ = with_core(0, |core| {

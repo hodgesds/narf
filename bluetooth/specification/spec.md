@@ -560,7 +560,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   authentication or encryption command fails the link the command was
   sent for, and no other; an HCI_Reset leaves none of them waiting. LOW asks nothing of an LE link;
   MEDIUM asks for encryption, HIGH for a key from an authenticated
-  pairing, FIPS also for P-256 and 16 bytes. A BR/EDR debug key gives LOW.
+  pairing, FIPS also for P-256 and 16 bytes. A BR/EDR debug
+  key gives the link what programs have asked of it, LOW when none has
+  (Linux `conn_set_key`).
   A BR/EDR Connection Request that names this controller's own address is
   rejected (Unacceptable BD_ADDR), and an all-zero link key is neither kept
   nor reported: the link ends (reason 0x05), as soon as it is up if the key
