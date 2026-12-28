@@ -411,6 +411,9 @@ pub fn reserve_kernel_slots() -> Result<(), TextError> {
             // BPF map storage (`bpf_map_store`): BPF-keyed map bytes,
             // confined to FRAME+BPF clones under PCID like text/arena.
             crate::bpf_map_store::MAP_STORE_L0_SLOT,
+            // TCB arena window (aarch64 tagged pages; reserved
+            // on x86_64 too so the slot map is arch-uniform).
+            crate::tcb_arena::TCB_L0_SLOT,
         ] {
             // SAFETY: `root` is the live kernel PML4, identity-reachable
             // (page tables live in low RAM), and we are single-threaded on the
@@ -438,6 +441,9 @@ pub fn reserve_kernel_slots() -> Result<(), TextError> {
             crate::kstack::KSTACK_L0_SLOT,
             crate::slab::domain::SLAB_L0_SLOT,
             crate::bpf_map_store::MAP_STORE_L0_SLOT,
+            // TCB arena window (aarch64 tagged pages; reserved
+            // on x86_64 too so the slot map is arch-uniform).
+            crate::tcb_arena::TCB_L0_SLOT,
         ] {
             // SAFETY: same as x86_64 — live kernel root, single-threaded BSP.
             unsafe { reserve_slot_aarch64(root, slot)? };
