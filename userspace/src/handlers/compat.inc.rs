@@ -6936,6 +6936,7 @@ pub(crate) fn validate_user_range(ptr: u64, len: usize) -> Result<(), u64> {
 /// # Safety
 /// - The caller's address space must match the AS that mapped `src_uptr`.
 /// - Must not be called from IRQ context.
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) unsafe fn copy_from_user(dst: &mut [u8], src_uptr: u64) -> Result<(), u64> {
     // SAFETY: the slice retains an exclusive writable destination for the copy.
     unsafe { copy_raw_from_user(dst.as_mut_ptr(), src_uptr, dst.len()) }
@@ -6948,12 +6949,14 @@ pub(crate) unsafe fn copy_from_user(dst: &mut [u8], src_uptr: u64) -> Result<(),
 /// # Safety
 /// `dst` must retain `len` exclusively writable bytes, disjoint from the source.
 /// The active address space must be that of the source; IRQ context is forbidden.
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) unsafe fn copy_raw_from_user(
     dst: *mut u8,
     src_uptr: u64,
     len: usize,
 ) -> Result<(), u64> {
     validate_user_range(src_uptr, len)?;
+    narf_lib::context::might_fault();
     let src = src_uptr as *const u8;
     // SAFETY: dst retains writable kernel RAM; src is range-validated; the
     // guarded copy opens the SMAP bracket itself and catches any
@@ -7013,6 +7016,7 @@ pub(crate) unsafe fn copy_raw_from_user(
 /// # Safety
 /// - The caller's address space must match the AS that mapped `uptr`.
 /// - Must not be called from IRQ context.
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) unsafe fn cmpxchg_user_u32(uptr: u64, old: u32, new: u32) -> Result<u32, u64> {
     validate_user_range(uptr, 4)?;
     if uptr % 4 != 0 {
@@ -7021,6 +7025,7 @@ pub(crate) unsafe fn cmpxchg_user_u32(uptr: u64, old: u32, new: u32) -> Result<u
         // rather than a slow split access, so refuse rather than trap.
         return Err(EINVAL as u64);
     }
+    narf_lib::context::might_fault();
     let ptr = uptr as *mut u32;
     #[cfg(target_arch = "x86_64")]
     // SAFETY: range- and alignment-validated user pointer; the guarded
@@ -7076,6 +7081,7 @@ pub(crate) fn try_zeroed_staging(len: usize) -> Result<alloc::vec::Vec<u8>, i64>
 ///
 /// # Safety
 /// Same as `copy_from_user`.
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) unsafe fn copy_from_user_vec(
     src_uptr: u64,
     len: usize,
@@ -7101,6 +7107,7 @@ pub(crate) unsafe fn copy_from_user_vec(
 ///
 /// # Safety
 /// Same as `copy_from_user`.
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) unsafe fn copy_to_user(dst_uptr: u64, src: &[u8]) -> Result<(), u64> {
     // SAFETY: the borrowed source remains live for the complete guarded copy.
     unsafe { copy_raw_to_user(dst_uptr, src.as_ptr(), src.len()) }
@@ -7112,12 +7119,14 @@ pub(crate) unsafe fn copy_to_user(dst_uptr: u64, src: &[u8]) -> Result<(), u64> 
 /// `src` must retain at least `len` readable bytes for the duration of the
 /// copy. Destination must obey copy_to_user's user-access contract. No Rust
 /// reference may alias externally mutable source bytes during the copy.
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) unsafe fn copy_raw_to_user(
     dst_uptr: u64,
     src: *const u8,
     len: usize,
 ) -> Result<(), u64> {
     validate_user_range(dst_uptr, len)?;
+    narf_lib::context::might_fault();
     let dst = dst_uptr as *mut u8;
     // SAFETY: src is a live kernel slice; dst is range-validated; the
     // guarded copy opens the SMAP bracket itself and catches any

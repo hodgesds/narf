@@ -182,11 +182,13 @@ impl User {
 
 impl IoctlContext for User {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let r = self.range(address, destination.len())?;
         destination.copy_from_slice(&self.bytes.lock()[r]);
         Ok(())
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let r = self.range(address, source.len())?;
         self.bytes.lock()[r].copy_from_slice(source);
         Ok(())

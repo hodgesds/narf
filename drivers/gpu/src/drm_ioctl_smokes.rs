@@ -3910,12 +3910,14 @@ impl DmaBufCtx {
 
 impl narf_filesystem::IoctlContext for DmaBufCtx {
     fn read(&self, a: u64, b: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let data = self.bytes.lock();
         let a = a as usize;
         b.copy_from_slice(data.get(a..a + b.len()).ok_or(FsError::BadAddress)?);
         Ok(())
     }
     fn write(&self, a: u64, b: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let mut data = self.bytes.lock();
         let a = a as usize;
         data.get_mut(a..a + b.len())

@@ -6362,12 +6362,14 @@ impl MemCtx {
 
 impl narf_filesystem::IoctlContext for MemCtx {
     fn read(&self, address: u64, dest: &mut [u8]) -> Result<(), narf_filesystem::FsError> {
+        narf_lib::context::might_fault();
         let off = self.offset(address, dest.len())?;
         dest.copy_from_slice(&self.mem.lock()[off..off + dest.len()]);
         Ok(())
     }
 
     fn write(&self, address: u64, src: &[u8]) -> Result<(), narf_filesystem::FsError> {
+        narf_lib::context::might_fault();
         let off = self.offset(address, src.len())?;
         self.mem.lock()[off..off + src.len()].copy_from_slice(src);
         Ok(())
@@ -11381,6 +11383,7 @@ impl FixtureCtx {
 
 impl narf_filesystem::IoctlContext for FixtureCtx {
     fn read(&self, a: u64, b: &mut [u8]) -> Result<(), narf_filesystem::FsError> {
+        narf_lib::context::might_fault();
         let m = self.mem.lock();
         let a = a as usize;
         b.copy_from_slice(
@@ -11390,6 +11393,7 @@ impl narf_filesystem::IoctlContext for FixtureCtx {
         Ok(())
     }
     fn write(&self, a: u64, b: &[u8]) -> Result<(), narf_filesystem::FsError> {
+        narf_lib::context::might_fault();
         let mut m = self.mem.lock();
         let a = a as usize;
         m.get_mut(a..a + b.len())

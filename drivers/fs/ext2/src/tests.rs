@@ -10499,11 +10499,13 @@ struct FitrimTestCtx {
 
 impl narf_filesystem::IoctlContext for FitrimTestCtx {
     fn read(&self, _address: u64, destination: &mut [u8]) -> Result<(), narf_filesystem::FsError> {
+        narf_lib::context::might_fault();
         let n = destination.len().min(self.input.len());
         destination[..n].copy_from_slice(&self.input[..n]);
         Ok(())
     }
     fn write(&self, _address: u64, source: &[u8]) -> Result<(), narf_filesystem::FsError> {
+        narf_lib::context::might_fault();
         *self.output.lock() = source.to_vec();
         Ok(())
     }

@@ -2034,6 +2034,7 @@ impl IoctlContext for GuardedIoctl {
         atomic_user(address, Some(value)).map(|_| ())
     }
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         // SAFETY: called only in the ioctl trap context, like the shared bridge.
         let bytes =
             unsafe { crate::drm_ioctl_bridge::copy_in(address as usize, destination.len())? };
@@ -2041,6 +2042,7 @@ impl IoctlContext for GuardedIoctl {
         Ok(())
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         // SAFETY: same syscall/address-space contract as read().
         unsafe { crate::drm_ioctl_bridge::copy_out(address as usize, source) }
     }
@@ -2632,6 +2634,7 @@ pub(crate) mod tests {
     }
     impl IoctlContext for User {
         fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             if *self.fail_read.lock() == Some(address) {
                 return Err(FsError::BadAddress);
             }
@@ -2646,6 +2649,7 @@ pub(crate) mod tests {
             Ok(())
         }
         fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             if *self.fail_write.lock() == Some(address) {
                 return Err(FsError::BadAddress);
             }
@@ -3455,6 +3459,7 @@ pub(crate) mod tests {
     }
     impl IoctlContext for DestroyVmOnRead<'_> {
         fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             if address == self.at && !self.done.swap(true, core::sync::atomic::Ordering::Relaxed) {
                 let nested = User::new();
                 let mut destroy = [0; 16];
@@ -3465,6 +3470,7 @@ pub(crate) mod tests {
             self.user.read(address, destination)
         }
         fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             self.user.write(address, source)
         }
         fn nonblocking(&self) -> bool {

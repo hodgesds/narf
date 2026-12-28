@@ -1925,10 +1925,12 @@ pub(crate) fn virtgpu_frames(resource: &VirtGpuResource, len: usize) -> Result<V
 /// # Safety
 /// The caller must hold the syscall trap context (not IRQ context, the
 /// calling task's address space active). `uptr` itself may be hostile.
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) unsafe fn copy_in(uptr: usize, len: usize) -> Result<Vec<u8>, FsError> {
     // SAFETY: forwards the identical user-copy contract with generic bound.
     unsafe { copy_in_bounded(uptr, len, IOCTL_MAX_BUF) }
 }
+#[cfg_attr(debug_assertions, track_caller)]
 unsafe fn copy_in_bounded(uptr: usize, len: usize, limit: usize) -> Result<Vec<u8>, FsError> {
     if len > limit {
         return Err(invalid_at(line!()));
@@ -1952,6 +1954,7 @@ unsafe fn copy_in_bounded(uptr: usize, len: usize, limit: usize) -> Result<Vec<u
 ///
 /// # Safety
 /// As [`copy_in`].
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) unsafe fn copy_out(uptr: usize, bytes: &[u8]) -> Result<(), FsError> {
     #[cfg(feature = "kernel-test")]
     kernel_test_buffers::before_write()?;
@@ -2041,10 +2044,12 @@ narf_kernel_test::kernel_test_in!(
 /// # Safety
 /// The kernel side of the copy must be valid for `len` bytes; the user side
 /// must have passed [`access_ok`].
+#[cfg_attr(debug_assertions, track_caller)]
 unsafe fn guarded_copy(dst: *mut u8, src: *const u8, len: usize) -> Result<(), FsError> {
     if len == 0 {
         return Ok(());
     }
+    narf_lib::context::might_fault();
     // SAFETY: forwarded from the caller; the arch helper arms the per-CPU
     // recovery probe and the STAC/CLAC window itself.
     #[cfg(target_arch = "x86_64")]

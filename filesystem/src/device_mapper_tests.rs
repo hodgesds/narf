@@ -193,6 +193,7 @@ kernel_test_in!("filesystem/device_mapper", dm_crypt_lifecycle);
 struct Context(IrqSafeSpinLock<Vec<u8>>);
 impl IoctlContext for Context {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let g = self.0.lock();
         destination.copy_from_slice(
             g.get(address as usize..address as usize + destination.len())
@@ -201,6 +202,7 @@ impl IoctlContext for Context {
         Ok(())
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.0
             .lock()
             .get_mut(address as usize..address as usize + source.len())
@@ -217,6 +219,7 @@ impl IoctlContext for Context {
 struct FaultingReadContext(Context);
 impl IoctlContext for FaultingReadContext {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if address >= FIXED as u64 && !destination.is_empty() {
             let prefix = destination.len().min(8);
             self.0.read(address, &mut destination[..prefix])?;
@@ -225,6 +228,7 @@ impl IoctlContext for FaultingReadContext {
         self.0.read(address, destination)
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.0.write(address, source)
     }
     fn nonblocking(&self) -> bool {

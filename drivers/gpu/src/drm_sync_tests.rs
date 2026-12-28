@@ -674,9 +674,11 @@ impl IoctlContext for Files {
     }
 
     fn read(&self, _: u64, _: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         Err(FsError::BadAddress)
     }
     fn write(&self, _: u64, _: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         Err(FsError::BadAddress)
     }
     fn nonblocking(&self) -> bool {

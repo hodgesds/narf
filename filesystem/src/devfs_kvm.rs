@@ -1889,6 +1889,7 @@ mod tests {
 
     impl IoctlContext for TestContext {
         fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             let user = self.user.lock();
             let start = usize::try_from(address).map_err(|_| FsError::BadAddress)?;
             let end = start
@@ -1900,6 +1901,7 @@ mod tests {
         }
 
         fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             let mut user = self.user.lock();
             let start = usize::try_from(address).map_err(|_| FsError::BadAddress)?;
             let end = start.checked_add(source.len()).ok_or(FsError::BadAddress)?;

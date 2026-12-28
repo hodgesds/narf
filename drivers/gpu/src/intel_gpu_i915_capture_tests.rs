@@ -1155,9 +1155,11 @@ struct Output {
 }
 impl IoctlContext for Output {
     fn read(&self, at: u64, out: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.wire.read(at, out)
     }
     fn write(&self, at: u64, data: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if at == 120 && self.fail.load(core::sync::atomic::Ordering::Acquire) {
             return Err(FsError::BadAddress);
         }
