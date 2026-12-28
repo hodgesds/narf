@@ -27,8 +27,11 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::future::Future;
+use core::task::Poll;
 use narf_lib::sync::{shared_arc, shared_box, IrqSafeSpinLock};
 use narf_lib::tcb_arena::TcbVec;
+use narf_scheduler::callback_gate::CallbackGate;
 use narf_scheduler::domain_scope::NestedDomainScope;
 
 use crate::published::{self, Published};
@@ -184,7 +187,19 @@ struct FileNode {
     ino: u64,
     mode: u16,
     size: u64,
+    /// Who is in a callback of `body` (`debugfs_fsdata::active_users`).
+    gate: CallbackGate,
     body: Body,
+}
+
+/// What an open file answers once it is removed (`debugfs_file_get`).
+const REMOVED: FsError = FsError::Io(narf_block::BlockError::IOError);
+
+impl FileNode {
+    /// Run `call`, a callback of the file. Its removal waits for that.
+    fn run<R>(&self, call: impl FnOnce() -> Result<R, FsError>) -> Result<R, FsError> {
+        self.gate.run(call).unwrap_or(Err(REMOVED))
+    }
 }
 
 struct SymlinkNode {
@@ -229,7 +244,40 @@ impl Node {
     }
 }
 
+impl Node {
+    /// Let no callback here or below begin any more (`__debugfs_file_removed`).
+    fn close(&self) {
+        match self {
+            Node::File(file) => file.gate.close(),
+            Node::Dir(dir) => dir.for_nodes(Node::close),
+            Node::Symlink(_) | Node::Mounted(_) => {}
+        }
+    }
+
+    /// Wait for those that run, but for the caller's own.
+    fn drain(&self) {
+        match self {
+            Node::File(file) => {
+                file.gate.close_and_wait();
+            }
+            Node::Dir(dir) => dir.for_nodes(Node::drain),
+            Node::Symlink(_) | Node::Mounted(_) => {}
+        }
+    }
+}
+
 impl DirNode {
+    /// Call `f` for each entry, with no lock held.
+    fn for_nodes(&self, f: fn(&Node)) {
+        let mut next = 0;
+        loop {
+            let node = self.entries.lock().get(next).map(|(_, node)| node.clone());
+            let Some(node) = node else { break };
+            f(&node);
+            next += 1;
+        }
+    }
+
     pub(super) fn new(ino: u64) -> Self {
         Self {
             ino,
@@ -376,6 +424,7 @@ impl DebugDir {
             ino: super::alloc_ino(),
             mode: file.mode & 0o7777,
             size: file.size,
+            gate: CallbackGate::new(),
             body: file.body,
         });
         self.0.insert(name, Node::File(node))
@@ -419,7 +468,11 @@ impl DebugDir {
 
     /// `debugfs_lookup_and_remove(name, self)`: remove `name` and, for a
     /// directory, everything under it (`debugfs_remove_recursive`).
-    /// Nothing if absent. Open files keep working on what they opened.
+    /// Nothing if absent. Open files answer `-EIO` from then on.
+    ///
+    /// When this returns nobody is in a callback of the files any more, except
+    /// for the caller's own, or if the caller may not sleep or has a lock
+    /// ([`CallbackGate::close_and_wait`]).
     pub fn remove(&self, name: &str) {
         let node = {
             let mut entries = self.0.entries.lock();
@@ -427,14 +480,22 @@ impl DebugDir {
             at.map(|at| entries.remove(at))
         };
         // Its callbacks hold a driver's own objects: not with the lock held.
-        drop(node);
+        if let Some((_, node)) = node {
+            node.close();
+            node.drain();
+        }
     }
 
     /// Remove every entry (`debugfs_remove_recursive` of the contents).
     pub fn clear(&self) {
         // As in [`Self::remove`].
         let entries = core::mem::take(&mut *self.0.entries.lock());
-        drop(entries);
+        for (_, node) in entries.iter() {
+            node.close();
+        }
+        for (_, node) in entries.iter() {
+            node.drain();
+        }
     }
 
     /// Register `owner`'s refresh hook on this directory, replacing an
@@ -559,8 +620,17 @@ impl OpenFile {
             return Err(FsError::InvalidData);
         };
         let text = match show {
-            Some(Show::Sync(show)) => show()?,
-            Some(Show::Async(show)) => show().await?,
+            Some(Show::Sync(show)) => self.node.run(show)?,
+            Some(Show::Async(show)) => {
+                let mut text = self.node.run(|| Ok(show()))?;
+                // A removal waits for a poll that runs, and ends the show at the
+                // next one (`debugfs_enter_cancellation`).
+                core::future::poll_fn(|cx| {
+                    let polled = self.node.gate.run(|| Future::poll(text.as_mut(), cx));
+                    polled.unwrap_or(Poll::Ready(Err(REMOVED)))
+                })
+                .await?
+            }
             // Linux: a fops without .read fails the read with EINVAL.
             None => return Err(FsError::InvalidData),
         };
@@ -579,7 +649,7 @@ impl FileOps for OpenFile {
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         if let Body::Binary { read, .. } = &self.node.body {
-            let result = read(offset, buf);
+            let result = self.node.run(|| read(offset, buf));
             return Box::pin(async move { result });
         }
         Box::pin(async move {
@@ -595,12 +665,12 @@ impl FileOps for OpenFile {
                 if buf.is_empty() {
                     Ok(0)
                 } else {
-                    store(buf).map(|()| buf.len())
+                    self.node.run(|| store(buf)).map(|()| buf.len())
                 }
             }
             Body::Binary {
                 write: Some(write), ..
-            } => write(offset, buf),
+            } => self.node.run(|| write(offset, buf)),
             _ => Err(FsError::PermissionDenied),
         };
         Box::pin(async move { result })

@@ -410,6 +410,7 @@ fn publish_card(info: &CardInfo, parent: Option<narf_bus::BusAddr>) {
 /// Remove a native card during driver teardown. Existing stream leases keep
 /// their hardware alive until they have stopped DMA.
 pub fn unregister_hardware_card(index: u32) {
+    let _settle = narf_filesystem::sysfs::SettleRemovals::after_unlock();
     let _publication = CARD_PUBLICATION.lock();
     let removed = {
         let mut cards = CARD_REGISTRY.lock();
