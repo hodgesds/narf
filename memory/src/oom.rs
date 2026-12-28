@@ -258,6 +258,10 @@ pub fn __reset_oom_killer_for_test() {
 /// "Out of memory: Killed process N" line), or `None` if nothing was
 /// eligible. Safe to call from the reclaim pump (executor context).
 pub fn request_oom_relief() -> Option<u64> {
+    // OOM selection/reap allocations run under the memalloc scope: they may
+    // draw the reserve and must never request reclaim/OOM or wake kswapd
+    // (that would kill to satisfy the killer's own metadata).
+    let _scope = crate::context::MemallocScope::reclaim();
     let selection = try_begin_oom_selection()?;
     let killed = request_oom_relief_unserialized(Constraint::None);
     drop(selection);
@@ -285,6 +289,7 @@ pub fn request_oom_relief_and_reap_if(
     constraint: Constraint,
     still_needed: fn(Constraint) -> bool,
 ) -> Option<u64> {
+    let _scope = crate::context::MemallocScope::reclaim();
     let selection = try_begin_oom_selection()?;
     if !still_needed(constraint) {
         return None;
@@ -490,6 +495,7 @@ pub fn take_reap_retry_request() -> bool {
 /// O(1), and the extra reserved slot covers the sole serialized in-flight
 /// victim, so freeing memory never allocates.
 pub fn reap_all() -> usize {
+    let _scope = crate::context::MemallocScope::reclaim();
     // Memory-cgroup OOMs queued by refused user charges run first, here,
     // where no allocator or address-space lock is held; a victim they pick
     // joins the queue this pass then reaps.

@@ -886,8 +886,13 @@ pub fn split_block(frame: PhysFrame, order: u8) -> bool {
 //   which returns at most `free_count` frames — again `batch <<
 //   CACHE_BATCH_SCALE_MAX` plus a chunk — across several zone-lock holds;
 // * a coordinated drain (`with_node_zone_caches_drained`,
-//   `with_node_cache_bypassed`): the drain lock is held from the first cache
-//   to the last, so its section covers whatever the node's caches still hold.
+//   `with_node_cache_bypassed`): the drain lock is held only for the drain
+//   phase (first cache to last), never across the caller's closure —
+//   compaction migrates pages there, taking region/pt locks and allocating,
+//   and holding an IRQ-masking lock across that both stalls interrupts and
+//   AB-BA deadlocks against a cross-node compaction. The bypass itself is a
+//   refcounted atomic published before the drain phase and dropped after
+//   the closure, so caches stay bypassed without the lock.
 //   `predrain_node_caches` empties them first in slices with every lock
 //   dropped in between, which leaves the coordinated pass only what was
 //   freed in the meantime; the ceiling on that, if every CPU refilled its
@@ -1209,7 +1214,13 @@ static FRAME_CACHE_ENABLED: AtomicBool = AtomicBool::new(false);
 #[repr(align(64))]
 struct FrameCacheDrain {
     lock: IrqSafeSpinLock<()>,
-    bypass: AtomicBool,
+    /// Refcounted cache bypass: > 0 while a drain/compaction closure runs.
+    /// Published (incremented) before the drain phase takes `lock`, so a
+    /// cache operation that observes it under its cache lock goes straight
+    /// to the zone, and one that observed 0 is drained by the phase that
+    /// follows. The lock is therefore only needed for the drain phase
+    /// itself, not across the closure.
+    bypass_depth: AtomicUsize,
     /// CPU holding `lock`, plus one; 0 when free. Lets a re-entrant drain on
     /// the same CPU be caught instead of spinning forever with interrupts
     /// off (the lock is IRQ-safe and not re-entrant).
@@ -1220,7 +1231,7 @@ impl FrameCacheDrain {
     const fn new() -> Self {
         Self {
             lock: IrqSafeSpinLock::new(()),
-            bypass: AtomicBool::new(false),
+            bypass_depth: AtomicUsize::new(0),
             owner: AtomicUsize::new(0),
         }
     }
@@ -1231,15 +1242,15 @@ impl FrameCacheDrain {
         self.owner.load(Ordering::Relaxed) == narf_lib::percpu::current_cpu() + 1
     }
 
-    /// Take the drain lock. Lock order: drain -> per-CPU cache -> zone. A
-    /// drain is never nested inside another drain of the same node: code
-    /// running under one (the closure of `with_node_cache_bypassed`) sees the
-    /// node's `bypass` set and must not start a second (see
-    /// `with_node_zone_caches_drained`).
+    /// Take the drain lock for the drain phase only. Lock order:
+    /// drain -> per-CPU cache -> zone. Never held across a caller closure,
+    /// so a nested drain (compaction allocating, which drains again) takes
+    /// it afresh rather than self-deadlocking; re-entry inside the drain
+    /// phase itself is still caught.
     fn lock(&self) -> FrameCacheDrainGuard<'_> {
         assert!(
             !self.held_by_this_cpu(),
-            "re-entrant frame-cache drain on one node would self-deadlock"
+            "re-entrant frame-cache drain phase on one node would self-deadlock"
         );
         let guard = self.lock.lock();
         self.owner
@@ -1248,6 +1259,52 @@ impl FrameCacheDrain {
             drain: self,
             _guard: guard,
         }
+    }
+
+    /// Try the drain lock without spinning. Cross-node callers (a
+    /// compaction of one node allocating from another, an allocator
+    /// fallback draining a remote node) use this: if the remote node's
+    /// drain phase is contended they fail/skip that node instead of
+    /// spinning IRQ-off in an AB-BA against the other node's compaction.
+    fn try_lock(&self) -> Option<FrameCacheDrainGuard<'_>> {
+        if self.held_by_this_cpu() {
+            return None;
+        }
+        let guard = self.lock.try_lock()?;
+        self.owner
+            .store(narf_lib::percpu::current_cpu() + 1, Ordering::Relaxed);
+        Some(FrameCacheDrainGuard {
+            drain: self,
+            _guard: guard,
+        })
+    }
+
+    fn bypassed(&self) -> bool {
+        self.bypass_depth.load(Ordering::Acquire) > 0
+    }
+}
+
+/// RAII published bypass for one node: increments the depth on creation
+/// (before any drain phase) and decrements on drop, including panic paths,
+/// so the bypass outlives the closure but never leaks.
+struct FrameCacheBypass {
+    node: usize,
+}
+
+impl FrameCacheBypass {
+    fn publish(node: usize) -> Self {
+        FRAME_CACHE_DRAIN[node]
+            .bypass_depth
+            .fetch_add(1, Ordering::AcqRel);
+        Self { node }
+    }
+}
+
+impl Drop for FrameCacheBypass {
+    fn drop(&mut self) {
+        FRAME_CACHE_DRAIN[self.node]
+            .bypass_depth
+            .fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -2313,53 +2370,217 @@ impl AllocContext {
     }
 }
 
-/// Central reserve gate. Returns `ReservePressure` (and wakes the reclaimer)
-/// when an allocation would breach the `min` watermark reserve; `Kernel`
-/// allocations always pass.
-/// Enforced once, here, so every allocation entry inherits the same policy —
-/// an ordinary user path cannot silently drain the reserve.
+/// Pages of a zone's reserve kept for atomic allocations alone (Linux's
+/// `ALLOC_HARDER` headroom below `min`): a non-atomic kernel allocation may
+/// draw the reserve down to this floor, no further, so an IRQ/spinlock
+/// allocation still finds frames while kswapd/OOM works. Capped at a
+/// quarter of `min`; inert while watermarks are unset.
+const ATOMIC_RESERVE_PAGES: u64 = 64;
+
+fn atomic_reserve_floor(zone: buddy::Zone) -> u64 {
+    let min = crate::reclaim::watermark_min_zone(zone);
+    ATOMIC_RESERVE_PAGES.min(min / 4)
+}
+
+/// In-flight reserve claims per zone, and per (node, zone) for strict-node
+/// allocations. The gate used to be check-then-allocate: every CPU could
+/// pass `free > min` concurrently and collectively drain far below `min`
+/// (or below the atomic headroom) before any of them allocated. A claim
+/// atomically reserves `pages` of headroom above the caller's floor for
+/// the duration of the allocation attempt; it is released when the attempt
+/// ends, by which time a success has already lowered the free count, so
+/// the accounting is conservative in the overlap and exact at rest.
+static RESERVE_CLAIMS: [AtomicUsize; buddy::NUM_ZONES] =
+    [const { AtomicUsize::new(0) }; buddy::NUM_ZONES];
+static RESERVE_CLAIMS_NODE: [[AtomicUsize; buddy::NUM_ZONES]; MAX_NUMA_NODES] =
+    [const { [const { AtomicUsize::new(0) }; buddy::NUM_ZONES] }; MAX_NUMA_NODES];
+
+/// RAII reserve claim; inert when `pages` is 0 (atomic/memalloc/unset
+/// watermarks). Held across the allocation attempt it gates.
+struct ReserveClaim {
+    counter: Option<&'static AtomicUsize>,
+    pages: usize,
+}
+
+impl ReserveClaim {
+    const INERT: Self = Self {
+        counter: None,
+        pages: 0,
+    };
+}
+
+impl Drop for ReserveClaim {
+    fn drop(&mut self) {
+        if let Some(counter) = self.counter {
+            counter.fetch_sub(self.pages, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Atomically claim `pages` of headroom: succeeds iff
+/// `free >= floor + already_claimed + pages`, checked and claimed in one
+/// CAS loop so concurrent claimants cannot overshoot the floor together.
+/// `free` is re-read each retry; a stale-high read can only over-claim by
+/// what concurrent successes took in the same window, which their own
+/// claims already accounted for.
+fn try_reserve_claim_on(
+    counter: &'static AtomicUsize,
+    free: impl Fn() -> u64,
+    pages: usize,
+    floor: u64,
+) -> Option<ReserveClaim> {
+    if pages == 0 || floor == 0 {
+        return Some(ReserveClaim::INERT);
+    }
+    let mut claimed = counter.load(Ordering::Acquire);
+    loop {
+        if free() < floor + claimed as u64 + pages as u64 {
+            return None;
+        }
+        match counter.compare_exchange_weak(
+            claimed,
+            claimed + pages,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                return Some(ReserveClaim {
+                    counter: Some(counter),
+                    pages,
+                })
+            }
+            Err(now) => claimed = now,
+        }
+    }
+}
+
+/// Claim `pages` in `zone` above `floor`, falling back to the Dma32
+/// stand-in leg (above `min(Dma32)` plus the lowmem reserve) when the
+/// requested zone is Normal and that leg is open — the same zonelist the
+/// allocation itself will walk.
+fn claim_zone_headroom(zone: buddy::Zone, pages: usize, floor: u64) -> Option<ReserveClaim> {
+    if let Some(claim) = try_reserve_claim_on(
+        &RESERVE_CLAIMS[zone.index()],
+        || zone_free(zone) as u64,
+        pages,
+        floor,
+    ) {
+        return Some(claim);
+    }
+    if zone == buddy::Zone::Normal {
+        let order = pages.trailing_zeros() as u8;
+        if pages.is_power_of_two() && crate::reclaim::dma32_can_stand_in(order) {
+            let dma_floor = crate::reclaim::watermark_min_zone(buddy::Zone::Dma32)
+                + crate::reclaim::lowmem_reserve_pages();
+            return try_reserve_claim_on(
+                &RESERVE_CLAIMS[buddy::Zone::Dma32.index()],
+                || zone_free(buddy::Zone::Dma32) as u64,
+                pages,
+                dma_floor,
+            );
+        }
+    }
+    None
+}
+
+/// Central reserve gate for a `pages`-page allocation. Returns the claim
+/// to hold across the attempt, or `ReservePressure`/`Exhausted` (and wakes
+/// the reclaimer) when granting it would breach the caller's floor:
+/// user/kernel-above-min allocations leave `min` intact, non-atomic kernel
+/// allocations leave the atomic headroom, atomic and memalloc-scope
+/// allocations may draw to zero. Enforced once, here, so every allocation
+/// entry inherits the same policy.
 #[inline]
-fn reserve_permits(ctx: AllocContext, node: usize) -> Result<(), FrameAllocError> {
-    reserve_permits_zoned(ctx, node, default_zone())
+fn reserve_permits(
+    ctx: AllocContext,
+    node: usize,
+    pages: usize,
+) -> Result<ReserveClaim, FrameAllocError> {
+    reserve_permits_zoned(ctx, node, default_zone(), pages)
 }
 
 /// Zone-aware central reserve gate. The watermarks consulted are the
-/// REQUESTED zone's — every current caller allocates from the default
-/// zone, and a future Dma32 caller gets Dma32's band instead of the old
-/// global triple. The request draws from the zone the early-phys ceiling maps
-/// it to: while the ceiling is in force a Normal request is served from
-/// Dma32, the only mapped RAM, so the Dma32 watermarks are the ones
+/// REQUESTED zone's. The request draws from the zone the early-phys ceiling
+/// maps it to: while the ceiling is in force a Normal request is served
+/// from Dma32, the only mapped RAM, so the Dma32 watermarks are the ones
 /// that apply.
-#[inline]
 fn reserve_permits_zoned(
     ctx: AllocContext,
     node: usize,
     zone: buddy::Zone,
-) -> Result<(), FrameAllocError> {
+    pages: usize,
+) -> Result<ReserveClaim, FrameAllocError> {
     let node = node.min(MAX_NUMA_NODES - 1);
     let zone = effective_zone(zone);
-    // Start background balancing at the low watermark for both kernel and user
-    // allocations rather than waiting for either to collide with the protected
-    // minimum. Kernel allocations may consume the reserve but must still wake
-    // the task-context reclaimer proactively.
+    let flags = crate::context::alloc_flags();
+    if flags.contains(crate::context::AllocFlags::MEMALLOC) {
+        // Reclaim itself: draw the reserve to zero, never wake or request.
+        return Ok(ReserveClaim::INERT);
+    }
+    // Start background balancing at the low watermark rather than waiting
+    // to collide with the protected minimum. `wake_kswapd` only pends a
+    // bit when a lock may be held, so this is safe under allocator locks.
     let low = crate::reclaim::under_low_watermark_node_zone(node, zone);
     if low {
         crate::reclaim::wake_kswapd(node);
     }
+    if flags.contains(crate::context::AllocFlags::ATOMIC) {
+        return Ok(ReserveClaim::INERT);
+    }
+    let floor = if ctx.may_use_reserve() {
+        atomic_reserve_floor(zone)
+    } else {
+        crate::reclaim::watermark_min_zone(zone)
+    };
+    if let Some(claim) = claim_zone_headroom(zone, pages, floor) {
+        return Ok(claim);
+    }
+    // The claim failed: this allocation would breach its floor. Ask for
+    // the memory back now — OOM-authorized only for a sleepable kernel
+    // allocation living on its reserve (Linux goes to the OOM killer at
+    // this mark; it looks again before it kills), a waiter ticket for a
+    // user allocation, a plain request otherwise.
     if ctx.may_use_reserve() {
-        // The kernel is living on its reserve. Its heap cannot wait for memory,
-        // so what has to be freed for it is asked for now: Linux goes to the
-        // OOM killer at this mark. That looks again before it kills. An
-        // interrupt asks for nothing, as `GFP_ATOMIC` (no `__GFP_DIRECT_RECLAIM`).
-        if low && !narf_lib::context::in_irq() && crate::reclaim::zone_is_short(zone) {
-            crate::reclaim::request_reclaim_with_oom(reclaim_node(node), 1);
+        if flags.may_reclaim() && crate::reclaim::zone_is_short(zone) {
+            crate::reclaim::request_reclaim_with_oom(reclaim_node(node), pages);
+        } else {
+            crate::reclaim::request_reclaim(reclaim_node(node), pages);
         }
-        return Ok(());
+        return Err(FrameAllocError::Exhausted);
     }
-    if crate::reclaim::zone_is_short(zone) {
-        return Err(pressure_ticket(node));
+    Err(pressure_ticket(node))
+}
+
+/// Strict-node variant of the gate: the claim is against the node's own
+/// share of the floor and its own free pages, so a strict allocation
+/// cannot drain its node below the share while other nodes look healthy.
+fn reserve_permits_strict(ctx: AllocContext, node: usize) -> Result<ReserveClaim, FrameAllocError> {
+    let node = node.min(MAX_NUMA_NODES - 1);
+    let zone = strict_zone(node);
+    let flags = crate::context::alloc_flags();
+    if flags.contains(crate::context::AllocFlags::MEMALLOC)
+        || flags.contains(crate::context::AllocFlags::ATOMIC)
+    {
+        return Ok(ReserveClaim::INERT);
     }
-    Ok(())
+    if crate::reclaim::under_low_watermark_node(node) {
+        crate::reclaim::wake_kswapd(node);
+    }
+    let floor = if ctx.may_use_reserve() {
+        atomic_reserve_floor(zone).min(crate::reclaim::watermark_min_node_zone(node, zone) / 4)
+    } else {
+        crate::reclaim::watermark_min_node_zone(node, zone)
+    };
+    try_reserve_claim_on(
+        &RESERVE_CLAIMS_NODE[node][zone.index()],
+        || node_zone_free(node, zone) as u64,
+        1,
+        floor,
+    )
+    .ok_or_else(|| {
+        crate::reclaim::request_reclaim(node, 1);
+        FrameAllocError::Exhausted
+    })
 }
 
 /// The error of an allocation for a program that found no memory. The ticket in
@@ -2398,7 +2619,7 @@ pub fn alloc_frame_on_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame, F
 /// Reserve-respecting variant of [`alloc_frame_anywhere`].
 pub fn alloc_frame_anywhere_ctx(ctx: AllocContext) -> Result<PhysFrame, FrameAllocError> {
     let node = current_cpu_node();
-    reserve_permits(ctx, node)?;
+    let _claim = reserve_permits(ctx, node, 1)?;
     let charge = charge_user_alloc(ctx, node, PAGE_SIZE)?;
     let r = with_installed(|a| a.alloc_frame_anywhere());
     commit_user_charge(charge, &r, PAGE_SIZE);
@@ -2786,8 +3007,7 @@ fn alloc_below_ceiling(zone: &mut BuddyZone) -> Option<PhysFrame> {
 
 #[inline]
 fn frame_cache_bypassed(node: usize) -> bool {
-    FRAME_CACHE_DRAIN[node].bypass.load(Ordering::Acquire)
-        || FRAME_CACHE_HOTPLUG_BYPASS[node].load(Ordering::Acquire)
+    FRAME_CACHE_DRAIN[node].bypassed() || FRAME_CACHE_HOTPLUG_BYPASS[node].load(Ordering::Acquire)
 }
 
 /// Take one order-0 frame straight from (`node`, `zone`)'s zone: the path
@@ -3420,46 +3640,78 @@ fn predrain_node_caches(node: usize) {
     }
 }
 
+/// Publish `node`'s cache bypass and drain every CPU's cache for it into
+/// the zones, holding the drain lock only for that phase. Returns the
+/// bypass guard (kept across the caller's closure) and whether the drain
+/// phase ran. With `try_only`, a contended drain lock skips the phase
+/// (caches stay bypassed but undrained, so a reserving caller simply races
+/// and fails cleanly) instead of spinning — the cross-node rule.
+fn publish_bypass_and_drain(node: usize, try_only: bool) -> (FrameCacheBypass, bool) {
+    predrain_node_caches(node);
+    // Publish before the drain phase: a cache operation observing the
+    // bypass under its cache lock goes straight to the zone, and one that
+    // observed no bypass is emptied by the phase below.
+    let bypass = FrameCacheBypass::publish(node);
+    let drain = &FRAME_CACHE_DRAIN[node];
+    if drain.held_by_this_cpu() {
+        // Inside another drain phase of this node (not a closure: closures
+        // no longer hold the lock). The outer phase is emptying the caches.
+        return (bypass, false);
+    }
+    let guard = if try_only {
+        match drain.try_lock() {
+            Some(guard) => guard,
+            None => return (bypass, false),
+        }
+    } else {
+        drain.lock()
+    };
+    for cpu_cache in &FRAME_CACHES {
+        let mut cache = cpu_cache.0.lock();
+        drain_cpu_node_cache(&mut cache, node);
+    }
+    drop(guard);
+    (bypass, true)
+}
+
 /// Drain every CPU's cache for one node — both address zones — and run
 /// `f` on (`node`, `zone`)'s lock while new cache entries are bypassed.
 /// The bypass is node-wide, so the drain covers both zones even though
 /// `f` only needs one of them; frames return to their own zones.
-/// Lock order is drain -> per-CPU cache -> zone; ordinary paths take at
-/// most one per-CPU cache before the zone and never take a drain lock.
-///
-/// When this CPU already holds the node's drain lock — inside the closure of
-/// [`with_node_cache_bypassed`], which keeps the lock while that closure
-/// allocates — the caches have just been emptied and, bypassed, receive
-/// nothing new, so there is nothing to drain: `f` runs on the zone directly.
-/// Taking the drain lock again there would spin forever with interrupts off
-/// on a node whose zone cannot satisfy the allocation. A drain held by
-/// another CPU is waited for as before.
+/// Lock order is drain -> per-CPU cache -> zone, and the drain lock is
+/// dropped before `f` runs; ordinary paths take at most one per-CPU cache
+/// before the zone and never take a drain lock.
 fn with_node_zone_caches_drained<R>(
     node: usize,
     zone: buddy::Zone,
     f: impl FnOnce(&mut BuddyZone) -> R,
 ) -> R {
     let node = node.min(MAX_NUMA_NODES - 1);
-    let drain = &FRAME_CACHE_DRAIN[node];
-    if drain.held_by_this_cpu() {
-        debug_assert!(drain.bypass.load(Ordering::Acquire));
-        return f(&mut lock_zone(node, zone));
+    let (_bypass, _drained) = publish_bypass_and_drain(node, false);
+    f(&mut lock_zone(node, zone))
+}
+
+/// [`with_node_zone_caches_drained`] for a node other than the caller's
+/// own (allocator cross-node fallback): if that node's drain phase is
+/// contended, return `None` without spinning IRQ-off against a compaction
+/// or drain running there — the caller treats the node as a miss.
+fn with_node_zone_caches_drained_try<R>(
+    node: usize,
+    zone: buddy::Zone,
+    f: impl FnOnce(&mut BuddyZone) -> R,
+) -> Option<R> {
+    let node = node.min(MAX_NUMA_NODES - 1);
+    let (_bypass, drained) = publish_bypass_and_drain(node, true);
+    if !drained {
+        return None;
     }
-    predrain_node_caches(node);
-    let _drain_guard = drain.lock();
-    drain.bypass.store(true, Ordering::Release);
-    for cpu_cache in &FRAME_CACHES {
-        let mut cache = cpu_cache.0.lock();
-        drain_cpu_node_cache(&mut cache, node);
-    }
-    let result = f(&mut lock_zone(node, zone));
-    drain.bypass.store(false, Ordering::Release);
-    result
+    Some(f(&mut lock_zone(node, zone)))
 }
 
 /// Drain every CPU's cache for `node` into the zone and run `f` with the
-/// per-CPU cache BYPASSED — but WITHOUT holding the zone lock across `f`, so `f`
-/// may itself allocate / free / reserve frames (which take the zone lock).
+/// per-CPU cache BYPASSED — holding neither the zone lock nor the drain
+/// lock across `f`, so `f` may itself allocate / free / reserve frames,
+/// take region and page-table locks, and compact another node.
 ///
 /// This is what memory compaction needs: draining makes every currently-free
 /// frame visible in the zone free lists (so `reserve_frame_range` can hold it),
@@ -3467,20 +3719,15 @@ fn with_node_zone_caches_drained<R>(
 /// just-migrated frame is immediately reservable and a destination allocation
 /// never comes from the cache). The node's allocations run cache-cold for the
 /// duration; keep `f` bounded.
+///
+/// The drain phase is try-locked: compaction entered from another node's
+/// compaction (or racing a drain of this node) does not spin on the drain
+/// lock — it runs `f` with the bypass published but caches possibly
+/// undrained, and its reservations fail cleanly as raced/unmovable.
 pub fn with_node_cache_bypassed<R>(node: usize, f: impl FnOnce() -> R) -> R {
     let node = node.min(MAX_NUMA_NODES - 1);
-    predrain_node_caches(node);
-    let drain = &FRAME_CACHE_DRAIN[node];
-    let _drain_guard = drain.lock();
-    drain.bypass.store(true, Ordering::Release);
-    for cpu_cache in &FRAME_CACHES {
-        let mut cache = cpu_cache.0.lock();
-        drain_cpu_node_cache(&mut cache, node);
-    }
-    // The zone lock is released here; `f` takes it per operation as needed.
-    let result = f();
-    drain.bypass.store(false, Ordering::Release);
-    result
+    let (_bypass, _drained) = publish_bypass_and_drain(node, true);
+    f()
 }
 
 /// Second half of publishing a PERSISTENT (hot-plug) bypass for `node`: wait
@@ -3545,18 +3792,11 @@ fn alloc_frame_on_strict_inner(
     charge: bool,
 ) -> Result<PhysFrame, FrameAllocError> {
     let node = node.min(MAX_NUMA_NODES - 1);
-    if ctx.may_use_reserve() {
-        reserve_permits_zoned(ctx, node, strict_zone(node))?;
-    } else {
-        if crate::reclaim::under_low_watermark_node(node) {
-            crate::reclaim::wake_kswapd(node);
-        }
-        // Whoever asks may have another node to go to, so nobody is asked to kill.
-        if nodes_are_short(1 << node) {
-            crate::reclaim::request_reclaim(node, 1);
-            return Err(FrameAllocError::Exhausted);
-        }
-    }
+    // Atomic claim against the node's own share of the floor (the old
+    // check-then-allocate let every CPU pass `nodes_are_short` together
+    // and drain the node below its share). Whoever asks may have another
+    // node to go to, so nobody is asked to kill.
+    let _claim = reserve_permits_strict(ctx, node)?;
     let charge_ctx = if charge { ctx } else { AllocContext::Kernel };
     let charged = charge_user_alloc(charge_ctx, node, PAGE_SIZE)?;
     let r = buddy_alloc_frame_on_strict(node, preferred, ctx);
@@ -3715,7 +3955,8 @@ const SLAB_DIRECT_RECLAIM_PAGES: usize = 512;
 /// are refused (and the reclaimer woken) once they would breach the `min`
 /// watermark reserve; `Kernel` allocations may consume it.
 fn alloc_frame_on_inner_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame, FrameAllocError> {
-    reserve_permits(ctx, node)?;
+    let _claim = reserve_permits(ctx, node, 1)?;
+    let flags = crate::context::alloc_flags();
     // Memory-cgroup accounting: a user page is charged to the current task's
     // cgroup before the allocation commits, and the charge is recorded on
     // the frame so its final free uncharges the same cgroup. Kernel
@@ -3736,7 +3977,12 @@ fn alloc_frame_on_inner_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame,
         // reclaim there deadlocks against the holder), so this retry simply
         // does not happen and the failure surfaces. Linux does the
         // analogous direct reclaim of slab caches before failing an allocation.
-        if crate::slab::reclaim_empty_frames_to_buddy(SLAB_DIRECT_RECLAIM_PAGES) > 0 {
+        // Skipped under NoFs/NoIo/Atomic/memalloc flags: reclaim entry there
+        // deadlocks against the caller's filesystem/writeback locks, or is
+        // reclaim recursing into itself.
+        if flags.may_reclaim()
+            && crate::slab::reclaim_empty_frames_to_buddy(SLAB_DIRECT_RECLAIM_PAGES) > 0
+        {
             r = with_installed(|a| a.alloc_frame_on(node));
         }
     }
@@ -3746,7 +3992,7 @@ fn alloc_frame_on_inner_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame,
         r = alloc_pages_on_inner_zoned(node, buddy::Zone::Dma32, 0, ctx.migrate_type());
     }
     commit_user_charge(charge, &r, PAGE_SIZE);
-    if r.is_err() {
+    if r.is_err() && !flags.contains(crate::context::AllocFlags::MEMALLOC) {
         if ctx.may_use_reserve() {
             // What a kernel allocation wants beyond the reserve has been asked
             // for in `reserve_permits`.
@@ -3764,7 +4010,10 @@ fn alloc_frame_on_inner_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame,
 /// that don't care about locality. Dispatches through the installed
 /// `FrameAlloc` impl.
 pub fn alloc_frame_anywhere() -> Result<PhysFrame, FrameAllocError> {
-    // Kernel memory: not charged to any cgroup.
+    // Kernel memory: not charged to any cgroup. Still gated by the reserve
+    // claim (atomic headroom for a non-atomic caller); inert at boot while
+    // watermarks are unset.
+    let _claim = reserve_permits(AllocContext::Kernel, current_cpu_node(), 1)?;
     with_installed(|a| a.alloc_frame_anywhere())
 }
 
@@ -3875,12 +4124,24 @@ pub fn alloc_pages_on_ctx_zoned(
     if order > MAX_ORDER {
         return Err(FrameAllocError::Exhausted);
     }
-    if ctx.may_use_reserve() {
-        reserve_permits_zoned(ctx, node, zone)?;
-    } else if !block_leaves_min(effective_zone(zone), order) {
-        crate::reclaim::request_reclaim(reclaim_node(node), 1usize << order);
-        return Err(FrameAllocError::Exhausted);
-    }
+    let flags = crate::context::alloc_flags();
+    // One atomic claim for the whole block against the caller's floor. A
+    // non-kernel block that only fails the claim because slab frames are
+    // parked gets the slab-reclaim retry `block_leaves_min` used to give
+    // the plain check, then claims again.
+    let _claim = match reserve_permits_zoned(ctx, node, zone, 1usize << order) {
+        Ok(claim) => claim,
+        Err(error) => {
+            if !ctx.may_use_reserve()
+                && flags.may_reclaim()
+                && crate::slab::reclaim_empty_frames_to_buddy(SLAB_DIRECT_RECLAIM_PAGES) > 0
+            {
+                reserve_permits_zoned(ctx, node, zone, 1usize << order)?
+            } else {
+                return Err(error);
+            }
+        }
+    };
     // Memory-cgroup accounting: a user block is charged whole before it is
     // allocated and the charge is recorded on its head frame; a kernel block
     // is not charged.
@@ -3903,6 +4164,7 @@ pub fn alloc_pages_on_ctx_zoned(
     // so a lock-free heap grow still unsticks inline. The freed frames
     // additionally give compaction more room to coalesce.
     let r = if r.is_err()
+        && flags.may_reclaim()
         && crate::slab::reclaim_empty_frames_to_buddy(SLAB_DIRECT_RECLAIM_PAGES) > 0
     {
         alloc_pages_on_inner_zoned(node, zone, order, ctx.migrate_type())
@@ -3918,7 +4180,9 @@ pub fn alloc_pages_on_ctx_zoned(
     // Every node's per-CPU caches, not only the preferred node's (which the
     // inner path drained already): a NUMA fallback or a block whose buddies
     // sit in another node's caches needs them back in the zones too.
-    let r = if r.is_err() {
+    // Draining every node's caches takes every drain lock in turn; an
+    // atomic/memalloc allocation does not pay that under its caller's lock.
+    let r = if r.is_err() && flags.may_reclaim() {
         drain_all_frame_caches();
         alloc_pages_on_inner_zoned(node, zone, order, ctx.migrate_type())
     } else {
@@ -3931,14 +4195,6 @@ pub fn alloc_pages_on_ctx_zoned(
     }
     commit_user_charge(charge, &r, charge_bytes);
     r
-}
-
-/// Whether `zone` can give `1 << order` pages and stay at its `min` watermark,
-/// if need be after the slab has returned pages it does not use.
-fn block_leaves_min(zone: buddy::Zone, order: u8) -> bool {
-    !crate::reclaim::zone_alloc_breaches_min(zone, order)
-        || (crate::slab::reclaim_empty_frames_to_buddy(SLAB_DIRECT_RECLAIM_PAGES) > 0
-            && !crate::reclaim::zone_alloc_breaches_min(zone, order))
 }
 
 /// Why the most recent `alloc_pages_on_ctx` failed: the cgroup charge was
@@ -4125,8 +4381,11 @@ fn alloc_pages_on_inner_zoned(
             let mut buddy_zone = lock_zone(i, zone);
             try_alloc(&mut buddy_zone)
         };
-        if let Some(no) =
-            first_try.or_else(|| with_node_zone_caches_drained(i, zone, |z| try_alloc(z)))
+        // Cross-node drain is try-locked: a contended remote drain phase
+        // (compaction running there) makes this node a miss rather than
+        // spinning IRQ-off against it.
+        if let Some(no) = first_try
+            .or_else(|| with_node_zone_caches_drained_try(i, zone, |z| try_alloc(z)).flatten())
         {
             account_allocated_frames(i, 1usize << order);
             account_numa_allocation(preferred, i, 1u64 << order);
@@ -4178,9 +4437,38 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
     // the Normal zone can only serve when the ceiling admits such a
     // frame. A 32-bit mask never reaches it.
     let try_normal = ceil > buddy::Zone::DMA32_LIMIT_FRAME;
-    // A masked allocation that hit the lowmem reserve on some leg, so the
-    // caller can wake the reclaimer when the whole request fails below.
-    let reserve_blocked = core::cell::Cell::new(false);
+    let flags = crate::context::alloc_flags();
+    let pages = 1usize << order;
+    // Atomic headroom claim for the whole block, held across the scan: a
+    // wide-mask request leaves Normal's `min` intact (device buffers are
+    // `GFP_KERNEL`), a true 32-bit request may draw Dma32's reserve but
+    // leaves the atomic headroom. Atomic/memalloc callers claim nothing.
+    // Without the claim, concurrent masked allocations check-then-allocate
+    // past both floors together.
+    let _claim = if flags.contains(crate::context::AllocFlags::ATOMIC)
+        || flags.contains(crate::context::AllocFlags::MEMALLOC)
+    {
+        ReserveClaim::INERT
+    } else {
+        let (claim_zone, floor) = if try_normal {
+            (
+                buddy::Zone::Normal,
+                crate::reclaim::watermark_min_zone(buddy::Zone::Normal),
+            )
+        } else {
+            (buddy::Zone::Dma32, atomic_reserve_floor(buddy::Zone::Dma32))
+        };
+        match claim_zone_headroom(claim_zone, pages, floor) {
+            Some(claim) => claim,
+            None => {
+                crate::reclaim::request_reclaim(preferred, pages);
+                if !try_normal {
+                    note_masked_alloc_failure(buddy::Zone::Dma32, order);
+                }
+                return Err(FrameAllocError::Exhausted);
+            }
+        }
+    };
     // Try Dma32 first, then Normal (when eligible), on one node, with a
     // cache drain before giving up on the node.
     let try_node = |node: usize, drain: bool| -> Option<u64> {
@@ -4198,7 +4486,6 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
                 && try_normal
                 && crate::reclaim::dma32_leg_blocked_by_reserve(order)
             {
-                reserve_blocked.set(true);
                 continue;
             }
             // Normal leg: a device's buffer leaves the `min` reserve of the
@@ -4206,12 +4493,17 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
             if zone == buddy::Zone::Normal
                 && crate::reclaim::zone_alloc_breaches_min(buddy::Zone::Normal, order)
             {
-                reserve_blocked.set(true);
                 continue;
             }
             let first_try = try_alloc(&mut lock_zone(node, zone));
-            let hit = if drain {
+            // Own node's drain blocks; a remote node's is try-locked so a
+            // compaction/drain there is a miss, not an IRQ-off spin.
+            let hit = if drain && node == preferred {
                 first_try.or_else(|| with_node_zone_caches_drained(node, zone, |zb| try_alloc(zb)))
+            } else if drain {
+                first_try.or_else(|| {
+                    with_node_zone_caches_drained_try(node, zone, |zb| try_alloc(zb)).flatten()
+                })
             } else {
                 first_try
             };
@@ -4229,12 +4521,16 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
     // succeeds. That made a masked-allocation failure unstable: on
     // the 1 GiB aarch64 guest (CI run 47671819735) the Dma32
     // order-8 drain's terminal failure was followed by a successful
-    // order-8 allocation from the next call's fresh reclaim. A failed
-    // call must therefore reclaim to exhaustion — every pass consumes
-    // parked slab frames, so the loop ends when none remain — before
-    // the failure below is reported. Each pass re-checks the buddy
-    // first, so a block freed into place exits immediately.
-    loop {
+    // order-8 allocation from the next call's fresh reclaim. The scan
+    // therefore repeats — but capped: masked allocations run under device
+    // locks, and reclaim-to-exhaustion made their latency (and IRQ-off
+    // drain work) proportional to everything the slab had parked. After
+    // `MAX_BELOW_RECLAIM_PASSES` the failure is reported and kswapd is
+    // woken to keep reclaiming; a retry then succeeds. Each pass
+    // re-checks the buddy first, so a block freed into place exits
+    // immediately. No slab reclaim at all under NoFs/NoIo/Atomic/memalloc.
+    const MAX_BELOW_RECLAIM_PASSES: usize = 8;
+    for _pass in 0..MAX_BELOW_RECLAIM_PASSES {
         let mut nodes = online_node_mask() | 1;
         let mut reclaimed = false;
         while nodes != 0 {
@@ -4257,7 +4553,9 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
             // routes order-0 frees there), so drain them into the zone before
             // retrying; without the drain the retry would look in the same
             // empty zone and fail again.
-            if crate::slab::reclaim_empty_frames_to_buddy(SLAB_DIRECT_RECLAIM_PAGES) > 0 {
+            if flags.may_reclaim()
+                && crate::slab::reclaim_empty_frames_to_buddy(SLAB_DIRECT_RECLAIM_PAGES) > 0
+            {
                 reclaimed = true;
                 if let Some(no) = try_node(node, true) {
                     account_allocated_frames(node, 1usize << order);
@@ -4270,10 +4568,12 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
             break;
         }
     }
-    // The request failed after the reserve refused one of its legs: wake
-    // the reclaimer so the reserve can be refilled before the caller retries.
-    if reserve_blocked.get() {
-        crate::reclaim::request_reclaim(preferred, 1usize << order);
+    // Every failure wakes the reclaimer (not only a reserve refusal: a
+    // plain Dma32 exhaustion previously woke nobody, so the reserve stayed
+    // drained until some other allocation happened to ask). The request
+    // pends a wake bit safely under the caller's lock.
+    if !flags.contains(crate::context::AllocFlags::MEMALLOC) {
+        crate::reclaim::request_reclaim(preferred, pages);
     }
     // A 32-bit mask admits Dma32 alone, so this is a Dma32 exhaustion:
     // count it. A wider limit could have been served from either zone,
@@ -7203,6 +7503,89 @@ fn smoke_alloc_pages_below_honours_mask() -> narf_kernel_test::TestResult {
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("memory/frame", smoke_alloc_pages_below_honours_mask);
+
+/// Reserve claims are atomic: concurrent claimants cannot overshoot the
+/// floor together, and dropping a claim returns its headroom.
+fn smoke_reserve_claim_headroom_is_atomic() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    // free 110, floor 100: exactly 10 pages of claimable headroom.
+    let first = try_reserve_claim_on(&COUNTER, || 110, 8, 100);
+    if first.is_none() {
+        return TestResult::Fail("first claim within headroom refused");
+    }
+    if try_reserve_claim_on(&COUNTER, || 110, 4, 100).is_some() {
+        return TestResult::Fail("claims overshot the floor together");
+    }
+    if try_reserve_claim_on(&COUNTER, || 110, 2, 100).is_none() {
+        return TestResult::Fail("claim exactly to the floor refused");
+    }
+    drop(first);
+    if COUNTER.load(Ordering::Acquire) != 2 {
+        return TestResult::Fail("dropping a claim did not return its headroom");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("memory/frame", smoke_reserve_claim_headroom_is_atomic);
+
+/// The compaction drain lock is not held across the closure: nesting a
+/// bypass of the same node (compaction allocating, which drains again)
+/// and of another node (cross-node compaction) both run instead of
+/// self-deadlocking or AB-BA spinning, and the bypass stays published
+/// for the whole closure.
+fn smoke_cache_bypass_nests_without_drain_lock() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let node = current_cpu_node().min(MAX_NUMA_NODES - 1);
+    let other = (node + 1) % MAX_NUMA_NODES;
+    let inner = with_node_cache_bypassed(node, || {
+        if !frame_cache_bypassed(node) {
+            return 0;
+        }
+        let same = with_node_cache_bypassed(node, || 3);
+        let cross = with_node_cache_bypassed(other, || 4);
+        same + cross
+    });
+    if inner != 7 {
+        return TestResult::Fail("nested cache bypass did not run");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("memory/frame", smoke_cache_bypass_nests_without_drain_lock);
+
+/// Memalloc scope flags nest and restore; NoFs and the reclaim scope both
+/// forbid reclaim entry.
+fn smoke_memalloc_scope_flags_nest() -> narf_kernel_test::TestResult {
+    use crate::context::{alloc_flags, in_memalloc_scope, AllocFlags, MemallocScope};
+    use narf_kernel_test::TestResult;
+    if in_memalloc_scope() {
+        return TestResult::Skip("already in a memalloc scope");
+    }
+    {
+        let _nofs = MemallocScope::nofs();
+        let flags = alloc_flags();
+        if !flags.contains(AllocFlags::NO_FS) || flags.may_reclaim() {
+            return TestResult::Fail("NoFs scope did not forbid reclaim entry");
+        }
+        {
+            let _reclaim = MemallocScope::reclaim();
+            let flags = alloc_flags();
+            if !flags.contains(AllocFlags::MEMALLOC)
+                || !flags.contains(AllocFlags::NO_IO)
+                || flags.may_reclaim()
+            {
+                return TestResult::Fail("reclaim scope flags missing");
+            }
+        }
+        if alloc_flags().contains(AllocFlags::MEMALLOC) {
+            return TestResult::Fail("nested scope did not restore flags");
+        }
+    }
+    if in_memalloc_scope() || alloc_flags().contains(AllocFlags::NO_FS) {
+        return TestResult::Fail("memalloc scope leaked");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("memory/frame", smoke_memalloc_scope_flags_nest);
 
 /// Early-phys-ceiling release canary (zone-isolation 3rd sighting, CI run
 /// 47671819735): the aarch64 MMU-handoff path never called

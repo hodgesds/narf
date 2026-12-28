@@ -235,7 +235,11 @@ pub fn alloc_folio(order: u8) -> Option<Folio>;     // 2^order base frames
 /// (inclusive), searched across all online nodes — the frame half of
 /// Linux `dma_set_coherent_mask` (32-bit masks: `0xffff_ffff`). No
 /// fitting block (incl. a limit below managed RAM) is `Exhausted`, never
-/// a frame above the limit. Free with `free_pages`.
+/// a frame above the limit. The block is claimed atomically against its
+/// floor first (Normal `min` for a wide mask, the atomic headroom for a
+/// true 32-bit mask), the slab-reclaim retry scan is capped at 8 passes,
+/// a remote node's cache drain is try-locked, and every failure wakes
+/// kswapd. Free with `free_pages`.
 pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameAllocError>;
 /// Address zones of the buddy allocator (Linux `ZONE_DMA32` / `ZONE_NORMAL`,
 /// `include/linux/mmzone.h:862-875`): a frame's zone is a property of its
@@ -278,8 +282,15 @@ pub fn alloc_pages_on_zoned(node: usize, zone: Zone, order: u8) -> Result<PhysFr
 /// wakeups. User memory, and kernel memory whose amount a program decides
 /// (`AllocContext::KernelAboveMin`), is refused at `min` of the zone it comes
 /// from (Linux `ALLOC_WMARK_MIN`), a copy-on-write copy like any other;
-/// `AllocContext::Kernel` goes below, down to the last page, since the heap cannot
-/// wait; a single page of it comes from what Dma32 keeps when nothing else is left.
+/// `AllocContext::Kernel` goes below `min` but a non-atomic caller leaves the
+/// atomic headroom (64 pages, capped at `min`/4 — Linux `ALLOC_HARDER`) for
+/// IRQ/spinlock allocations, which may draw to zero, as may reclaim itself
+/// under the memalloc scope. The gate is an atomic claim, not a check: a
+/// caller claims its pages of headroom above its floor (per zone; per
+/// node+zone for strict-node allocations) for the attempt's duration, so
+/// concurrent allocators cannot pass the check together and drain past the
+/// floor. A claim refusal wakes/requests reclaim (OOM-authorized only for a
+/// sleepable kernel allocation; a ticket for a user allocation).
 /// A single page that may come from any node comes last from the nodes that are
 /// down to their share of `min` (`get_page_from_freelist`).
 /// A masked allocation that could be
@@ -600,9 +611,19 @@ pub fn try_to_free(target_pages: usize) -> usize;
 pub fn set_flusher_wake_hook(hook: fn());
 pub fn wake_flushers();
 /// Install/wake the per-node background reclaimer without a scheduler
-/// dependency in this crate.
+/// dependency in this crate. `wake_kswapd` is safe under any lock and in
+/// IRQ: there it only pends the node's wake bit and raises deferred work —
+/// the hook (waker lock + scheduler wake) runs at the scheduler's drain or
+/// the next lock-free wake, never under the caller's lock. Inside a
+/// memalloc scope it is a no-op, as are reclaim/OOM requests: kswapd and
+/// the OOM reaper run their synchronous chunks under
+/// `context::MemallocScope::reclaim()` (Linux `PF_MEMALLOC`), and ambient
+/// `context::AllocFlags` (`NO_FS`/`NO_IO`/`ATOMIC`/`MEMALLOC`, the
+/// `memalloc_nofs/noio_save` axis) gate direct slab reclaim, direct
+/// compaction, cache-drain-all, and OOM authorization in the allocator.
 pub fn set_kswapd_wake_hook(hook: fn(node: usize));
 pub fn wake_kswapd(node: usize);
+pub fn drain_pending_kswapd_wakes();
 /// Publish bounded allocation-failure work. Concurrent requests for one node
 /// coalesce to their maximum target rather than accumulating without bound.
 pub fn request_reclaim(node: usize, target_pages: usize);

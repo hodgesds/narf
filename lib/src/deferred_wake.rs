@@ -85,8 +85,12 @@ pub enum Work {
     BpfRecords = 1,
     /// Tell the reader of the perf samples of context switches.
     PerfSwitches = 2,
+    /// Wake the kswapd threads whose pending bits the allocator set while
+    /// it held a lock (or ran in IRQ): waking takes the waker lock and the
+    /// scheduler's locks, so under an allocator lock it is deferred here.
+    KswapdWake = 3,
 }
-const WORK_KINDS: usize = 3;
+const WORK_KINDS: usize = 4;
 static WORK: [OnceLock<fn()>; WORK_KINDS] = [const { OnceLock::new() }; WORK_KINDS];
 
 /// Set what [`raise_work`] has done, once.
