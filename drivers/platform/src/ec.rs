@@ -1507,7 +1507,7 @@ mod gpe_dispatch_tests {
             Ok(model) => model,
             Err(_) => return TestResult::Fail("GPE byte model registration failed"),
         };
-        let handlers = narf_aml::gpe::__swap_handlers_for_test(Vec::new());
+        let handlers = narf_aml::gpe::__swap_handlers_for_test(narf_aml::shared_vec());
         narf_aml::gpe::install_aml_handlers();
         update_all_gpes();
         let queued = PENDING_GPES[1].fetch_and(!EDGE, Ordering::AcqRel) & EDGE != 0;

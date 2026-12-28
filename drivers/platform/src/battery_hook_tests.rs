@@ -477,7 +477,7 @@ fn smoke_battery_hook_system76_asus_ideapad() -> TestResult {
             != vec![
                 Value::Integer(0),
                 Value::Integer(u64::from(crate::asus_wmi::METHODID_DEVS)),
-                Value::Buffer(narf_aml::shared_bytes(args)),
+                Value::Buffer(narf_aml::shared_bytes(&args)),
             ]
             || bat.show("charge_control_end_threshold").as_deref() != Ok("100\n")
             || bat.store("charge_control_end_threshold", "60") != Some(Ok(()))
@@ -572,7 +572,7 @@ fn smoke_battery_hook_hp_acer() -> TestResult {
                     return Err(AmlError::OperandValue);
                 };
                 let verb = u32::from_le_bytes([args[4], args[5], args[6], args[7]]);
-                let mut out = vec![0u8; 8];
+                let mut out = narf_aml::shared_vec_of([0u8; 8]);
                 if verb == 2 {
                     m.store(u64::from(args[17]), Ordering::Release);
                 } else {
