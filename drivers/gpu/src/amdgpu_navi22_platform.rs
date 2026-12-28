@@ -8,7 +8,7 @@ use crate::{amdgpu, amdgpu_navi22_boot as boot, amdgpu_vram_boot as vram};
 use core::ops::Range;
 use narf_capabilities::{Cap, Read};
 use narf_graphics_driver::generic::GenericFb;
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::SharedMutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -20,9 +20,9 @@ pub enum Error {
     Memory(vram::Error),
 }
 
-static OWNER: Mutex<Option<boot::ColdBoot>> = Mutex::new(None);
-static RECOVERY: Mutex<crate::amdgpu_navi22_recovery::Recovery> =
-    Mutex::new(crate::amdgpu_navi22_recovery::Recovery::new());
+static OWNER: SharedMutex<Option<boot::ColdBoot>> = SharedMutex::new(None);
+static RECOVERY: SharedMutex<crate::amdgpu_navi22_recovery::Recovery> =
+    SharedMutex::new(crate::amdgpu_navi22_recovery::Recovery::new());
 
 /// Firmware progress only, never an acceleration-ready indication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,7 +315,7 @@ pub async unsafe fn run() -> Result<boot::Report, boot::Error> {
 
 /// Serialised access to the retained owner for client submission
 /// (`amdgpu_navi22_cs`). Never held across a fence wait.
-pub(crate) async fn owner() -> narf_lib::mutex::MutexGuard<'static, Option<boot::ColdBoot>> {
+pub(crate) async fn owner() -> narf_lib::mutex::SharedMutexGuard<'static, Option<boot::ColdBoot>> {
     OWNER.lock().await
 }
 
@@ -324,7 +324,7 @@ pub(crate) async fn owner() -> narf_lib::mutex::MutexGuard<'static, Option<boot:
 pub(crate) async fn gc_owner() -> Result<
     (
         crate::amdgpu_navi22_gfxoff::Reference,
-        narf_lib::mutex::MutexGuard<'static, Option<boot::ColdBoot>>,
+        narf_lib::mutex::SharedMutexGuard<'static, Option<boot::ColdBoot>>,
     ),
     narf_filesystem::FsError,
 > {
@@ -3589,7 +3589,7 @@ enum FlipPlan {
 /// followed the same way: the caller's follow (and its wait for retired
 /// CPU views) still precedes the frame's flip-complete event.
 async fn flip_unlocked(
-    mut owner: narf_lib::mutex::MutexGuard<'static, Option<boot::ColdBoot>>,
+    mut owner: narf_lib::mutex::SharedMutexGuard<'static, Option<boot::ColdBoot>>,
     kind: ArmedKind,
     external: u64,
     plan: FlipPlan,

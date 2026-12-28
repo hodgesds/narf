@@ -4128,18 +4128,21 @@ pub mod tests {
         // Xe: a VM-bound object not created SCANOUT cannot become one.
         let bound = gem.object(other).unwrap();
         let mut state = crate::intel_gpu_xe_vm::State {
-            mappings: Vec::new(),
-            active: Vec::new(),
+            mappings: narf_lib::tcb_arena::TcbVec::new(),
+            active: narf_lib::tcb_arena::TcbVec::new(),
         };
-        state.publish(alloc::vec![crate::intel_gpu_exec::VmMapping {
-            object: Some(bound.clone()),
-            va: 0x10000,
-            offset: 0,
-            length: 4096,
-            writable: true,
-            dumpable: false,
-            pat: 3,
-        }]);
+        state.publish(
+            alloc::vec![crate::intel_gpu_exec::VmMapping {
+                object: Some(bound.clone()),
+                va: 0x10000,
+                offset: 0,
+                length: 4096,
+                writable: true,
+                dumpable: false,
+                pat: 3,
+            }]
+            .into(),
+        );
         let mut bound_cmd = cmd(256, 256, 1024);
         bound_cmd.handles[0] = other;
         if card.addfb2_intel(&bound_cmd, bound.clone(), 7, true)
@@ -4166,18 +4169,21 @@ pub mod tests {
         }
         // A SCANOUT object stays admissible while bound.
         let mut state = crate::intel_gpu_xe_vm::State {
-            mappings: Vec::new(),
-            active: Vec::new(),
+            mappings: narf_lib::tcb_arena::TcbVec::new(),
+            active: narf_lib::tcb_arena::TcbVec::new(),
         };
-        state.publish(alloc::vec![crate::intel_gpu_exec::VmMapping {
-            object: Some(bound.clone()),
-            va: 0x10000,
-            offset: 0,
-            length: 4096,
-            writable: true,
-            dumpable: false,
-            pat: 3,
-        }]);
+        state.publish(
+            alloc::vec![crate::intel_gpu_exec::VmMapping {
+                object: Some(bound.clone()),
+                va: 0x10000,
+                offset: 0,
+                length: 4096,
+                writable: true,
+                dumpable: false,
+                pat: 3,
+            }]
+            .into(),
+        );
         if card
             .addfb2_intel(&bound_cmd, bound.clone(), 7, true)
             .is_err()
@@ -4416,7 +4422,7 @@ pub mod tests {
     /// that event points the wait at the next one.
     fn event_wait_follows_the_front_flip_event() -> TestResult {
         let wait = DrmEventWait::new();
-        let _registration = wait.register();
+        let _registration = DrmEventWait::register(&wait);
         let mut queue = DrmEventQueue::with_wait(wait.clone());
         let mut card = Card::new("test", "test", (1, 0, 0));
         // Display 2's log: nothing else in the test image presents there.
@@ -4475,11 +4481,17 @@ pub mod tests {
     /// registration releases the reference the list held.
     fn event_wait_leaves_the_flip_wake_list_on_close() -> TestResult {
         let wait = DrmEventWait::new();
-        let registration = wait.register();
-        let listed = EVENT_WAITS.lock().iter().any(|w| Arc::ptr_eq(w, &wait));
+        let registration = DrmEventWait::register(&wait);
+        let listed = EVENT_WAITS
+            .lock()
+            .iter()
+            .any(|w| narf_lib::tcb_arena::TcbArc::ptr_eq(w, &wait));
         drop(registration);
-        let gone = !EVENT_WAITS.lock().iter().any(|w| Arc::ptr_eq(w, &wait));
-        if !listed || !gone || Arc::strong_count(&wait) != 1 {
+        let gone = !EVENT_WAITS
+            .lock()
+            .iter()
+            .any(|w| narf_lib::tcb_arena::TcbArc::ptr_eq(w, &wait));
+        if !listed || !gone || narf_lib::tcb_arena::TcbArc::strong_count(&wait) != 1 {
             return TestResult::Fail("event wait not added to and removed from the wake list");
         }
         TestResult::Pass

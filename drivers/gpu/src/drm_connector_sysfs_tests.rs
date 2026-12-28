@@ -74,7 +74,7 @@ fn connector(id: u32, kind: ConnectorType, status: ConnectorStatus, encoder: u32
         connector_type_id: 1,
         status,
         encoder_id: Some(encoder),
-        modes: narf_lib::tcb_arena::TcbVec::new(),
+        modes: alloc::vec::Vec::new(),
     }
 }
 
@@ -670,7 +670,7 @@ fn smoke_drm_connector_hotplug_uevents() -> TestResult {
         connector_type_id: 2,
         status: ConnectorStatus::Disconnected,
         encoder_id: None,
-        modes: narf_lib::tcb_arena::TcbVec::new(),
+        modes: alloc::vec::Vec::new(),
     });
     if !hpd_irq_event(h.index) {
         return TestResult::Fail("connector addition not reported");

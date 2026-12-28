@@ -12,6 +12,7 @@ use core::{
 };
 use narf_bus::pci::{PciError, PciPowerState};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 use narf_power::{
     runtime_pm::{ManualEnv, RpmFuture, RuntimePmOps},
     runtime_pm_pci::{register_with_io, PciPmIo, PciRuntimeNode, PciTarget},
@@ -112,7 +113,7 @@ struct Fixture {
     driver: Arc<Driver>,
     node: PciRuntimeNode,
     epoch: Arc<AtomicU64>,
-    control: Arc<Control>,
+    control: narf_lib::tcb_arena::TcbArc<Control>,
     power: Arc<Kobject>,
 }
 impl Fixture {

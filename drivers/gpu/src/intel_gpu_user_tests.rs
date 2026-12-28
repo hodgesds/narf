@@ -19,7 +19,7 @@ use core::{
     task::{Context, Waker},
 };
 use narf_filesystem::{FsError, FsFuture};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 mod vm_dump {
     include!("intel_gpu_vm_dump_hw_tests.rs");
@@ -1286,9 +1286,9 @@ fn smoke_userspace_priority_update_follows_guc_context_set_prio() -> TestResult 
         .submit_user_batch(100, context.clone(), UserBatch(batch))
         .unwrap();
     context.set_i915_priority(-3);
-    drop(context.queue_request());
+    drop(crate::intel_gpu_user::UserContext::queue_request(&context));
     context.set_i915_priority(9);
-    drop(context.queue_request());
+    drop(crate::intel_gpu_user::UserContext::queue_request(&context));
     let (full, updates) =
         drive_policies(&mut gt, &w, &mut registered, 101..200, true, Some(&fence));
     assert_eq!(full, [(u32::from(id), 1, 1000)]);
@@ -1314,14 +1314,14 @@ fn smoke_userspace_priority_update_follows_guc_context_set_prio() -> TestResult 
     let (full, updates) = drive_policies(&mut gt, &w, &mut registered, 330..335, false, None);
     assert!(full.is_empty() && updates.is_empty());
     // The next request raises the registered job, once.
-    let raise = context.queue_request();
+    let raise = crate::intel_gpu_user::UserContext::queue_request(&context);
     let (full, updates) = drive_policies(&mut gt, &w, &mut registered, 335..340, false, None);
     assert!(full.is_empty());
     assert_eq!(updates, [(id, 2)]);
     assert_eq!(w.0.borrow().priority_updates, [(id, 2)]);
     // A lower request never demotes it.
     context.set_i915_priority(-1);
-    let lower = context.queue_request();
+    let lower = crate::intel_gpu_user::UserContext::queue_request(&context);
     let (full, updates) = drive_policies(&mut gt, &w, &mut registered, 340..345, false, None);
     assert!(full.is_empty() && updates.is_empty());
     // configure_schedule stores for the next registration, busy or not.
@@ -1332,7 +1332,7 @@ fn smoke_userspace_priority_update_follows_guc_context_set_prio() -> TestResult 
     complete_by_hand(&w, base);
     ready(&mut gt, 345);
     context.set_i915_priority(1023);
-    let late = context.queue_request();
+    let late = crate::intel_gpu_user::UserContext::queue_request(&context);
     let (full, updates) =
         drive_policies(&mut gt, &w, &mut registered, 346..400, false, Some(&fence));
     assert!(full.is_empty() && updates.is_empty());
@@ -1357,9 +1357,9 @@ fn smoke_userspace_priority_update_follows_guc_context_set_prio() -> TestResult 
     // A staged request at NORMAL3 is raised at its claim by a HIGH1 request
     // queued behind it; once both are gone the stored band applies again.
     context.set_i915_priority(-1);
-    let mut first = context.queue_request();
+    let mut first = crate::intel_gpu_user::UserContext::queue_request(&context);
     context.set_i915_priority(5);
-    let behind = context.queue_request();
+    let behind = crate::intel_gpu_user::UserContext::queue_request(&context);
     context.set_i915_priority(-1);
     first.stage();
     let (batch, result) = PpgttProbeResult::prepare(platform).unwrap();

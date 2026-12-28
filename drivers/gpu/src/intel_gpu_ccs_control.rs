@@ -228,7 +228,7 @@ impl Control {
 
     #[cfg(feature = "kernel-test")]
     pub(crate) fn fixture_client(&self) -> Result<ClientLease, FsError> {
-        self.gate.open()
+        ClientGate::open(&self.gate)
     }
 
     #[cfg(feature = "kernel-test")]
