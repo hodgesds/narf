@@ -2789,6 +2789,13 @@ pub trait FileOps: Send + Sync {
         self.poll_readiness()
     }
 
+    /// [`Self::poll_readiness_at`] for a caller that waits for `interest`
+    /// (Linux `poll_requested_events`), errors and hangups always among them. A
+    /// file whose answer depends on what is asked for overrides it.
+    fn poll_readiness_for(&self, offset: u64, _interest: u32) -> u32 {
+        self.poll_readiness_at(offset)
+    }
+
     /// The durable per-descriptor readiness cell backing blocking `poll`/
     /// `epoll` waits, if this file has one.
     ///

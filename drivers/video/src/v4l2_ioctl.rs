@@ -713,7 +713,7 @@ struct Subscription {
 #[derive(Debug)]
 pub struct FdEvents {
     subs: Vec<Subscription>,
-    /// Number of the next event.
+    /// Number of the last event, the first being 1.
     seq: u32,
     /// `enum v4l2_priority`, see [`VideoDevice::opens`].
     pub(crate) priority: u32,
@@ -734,7 +734,7 @@ impl FdEvents {
         Self::default()
     }
 
-    /// Whether the file waits for events at all.
+    /// Whether the file subscribed to any event.
     pub fn has_subscriptions(&self) -> bool {
         !self.subs.is_empty()
     }
@@ -758,22 +758,22 @@ impl FdEvents {
             let changes = rd_u32(&old.payload, 0) | rd_u32(&payload, 0);
             wr_u32(&mut payload, 0, changes);
         }
+        self.seq = self.seq.wrapping_add(1);
         sub.pending = Some(EventRecord {
             seq: self.seq,
             at_ns: narf_time::monotonic_ns(),
             payload,
         });
-        self.seq = self.seq.wrapping_add(1);
     }
 
     /// The oldest event, the control it is about, and how many there are
     /// after it.
     fn dequeue(&mut self) -> Option<(u32, EventRecord, u32)> {
         // Numbers go round, so the oldest is the one furthest back.
-        let next = self.seq;
+        let last = self.seq;
         let age = |sub: &&mut Subscription| {
             let event = sub.pending.as_ref();
-            event.map(|event| next.wrapping_sub(event.seq))
+            event.map(|event| last.wrapping_sub(event.seq))
         };
         let waiting = self.subs.iter_mut().filter(|sub| sub.pending.is_some());
         let sub = waiting.max_by_key(age)?;

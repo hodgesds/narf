@@ -18,7 +18,8 @@
 //! ## FileOps
 //!
 //! - `read`, `write` → `EINVAL`: `uvc_fops` has neither.
-//! - `poll_readiness` → `POLL_IN` when a frame is ready.
+//! - `poll_readiness_for` → `POLL_IN` when a frame is ready, `POLL_PRI` for an
+//!   event.
 //!
 //! ## Sysfs
 //!
@@ -43,7 +44,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_filesystem::{
     FileOps, FileType, FsError, FsFuture, IoctlContext, MmapBacking, MmapLifetime, Mode, Stat,
-    POLL_ERR, POLL_HUP, POLL_IN, POLL_PRI,
+    POLL_ERR, POLL_HUP, POLL_IN, POLL_PRI, POLL_RDNORM,
 };
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -57,6 +58,9 @@ use crate::uvc::commit::VsProbeCommit;
 /// Linux: `include/uapi/linux/major.h` → `VIDEO_MAJOR 81`.
 /// (`drivers/media/v4l2-core/v4l2-dev.c:__video_register_device:918`).
 pub const VIDEO_MAJOR: u32 = 81;
+
+/// What `poll` says of a frame that waits.
+const READABLE: u32 = POLL_IN | POLL_RDNORM;
 
 // ── Index allocator ───────────────────────────────────────────────────────
 
@@ -224,7 +228,8 @@ impl VideoDevice {
         self.sequence = sequence.wrapping_add(1);
         let ts = narf_time::monotonic_ns();
         if crate::v4l2_ioctl::fill_queued_buffer(self, &data, ts, sequence) {
-            self.refresh_readiness();
+            // `vb2_buffer_done` wakes for every frame, not for the first alone.
+            self.readiness.set_event(READABLE, 0, READABLE);
         }
     }
 
@@ -238,7 +243,7 @@ impl VideoDevice {
             buf.cancel();
         }
         self.refresh_readiness();
-        self.readiness.notify(POLL_IN | POLL_ERR);
+        self.readiness.notify(READABLE | POLL_ERR);
     }
 
     /// Recompute the `POLL_IN` readiness level from the current buffer
@@ -249,9 +254,9 @@ impl VideoDevice {
             .iter()
             .any(|b| b.state == crate::v4l2_ioctl::QState::Done);
         if ready {
-            self.readiness.set(POLL_IN, 0);
+            self.readiness.set(READABLE, 0);
         } else {
-            self.readiness.set(0, POLL_IN);
+            self.readiness.set(0, READABLE);
         }
     }
 
@@ -628,32 +633,35 @@ impl FileOps for VideoFile {
         (81u64 << 8) | self.dev.lock().index as u64
     }
 
-    /// `vb2_poll`: `POLL_IN` when a captured frame is ready (a `Done` buffer),
-    /// or `POLL_ERR` where none will come: while nothing streams, no buffer was
-    /// queued yet, or the queue failed. `POLL_PRI` when a V4L2 event is pending
-    /// for this fd (`DQEVENT`).
-    ///
-    /// Linux leaves `POLLERR` out for a caller that asks for events alone, which
-    /// this does not know. It takes a file that subscribed to events for one.
+    /// All that [`Self::poll_readiness_for`] knows.
     fn poll_readiness(&self) -> u32 {
+        self.poll_readiness_for(0, u32::MAX)
+    }
+
+    /// `v4l2_poll` and `vb2_poll`. Whoever asks for frames is told of one, or of
+    /// an error where none will come: while nothing streams, no buffer was queued
+    /// yet, or the queue failed. `POLL_PRI` is for an event of this file
+    /// (`DQEVENT`), and alone for a file that asks for no frames. Without its
+    /// camera the node says all but that there is a frame.
+    fn poll_readiness_for(&self, _offset: u64, interest: u32) -> u32 {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        let mut mask = self.readiness.mask();
-        let (pending, subscribed) = {
-            let events = self.open.events.lock();
-            (events.has_events(), events.has_subscriptions())
-        };
-        let idle = {
+        let mut mask = 0;
+        {
             let dev = self.dev.lock();
-            !dev.streaming || dev.waiting_for_buffers
-        };
-        if idle && !subscribed {
-            mask |= POLL_ERR;
+            if dev.disconnected {
+                return POLL_ERR | POLL_HUP | POLL_PRI;
+            }
+            if interest & READABLE != 0 {
+                let idle = !dev.streaming || dev.waiting_for_buffers;
+                mask = if idle || dev.queue_error {
+                    POLL_ERR
+                } else {
+                    self.readiness.mask() & READABLE
+                };
+            }
         }
-        if mask & POLL_ERR != 0 {
-            mask &= !POLL_IN;
-        }
-        if pending || mask & POLL_HUP != 0 {
+        if self.open.events.lock().has_events() {
             mask |= POLL_PRI;
         }
         mask
@@ -678,8 +686,13 @@ impl FileOps for VideoFile {
     ) -> Option<core::task::Poll<u32>> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        let armed = self.readiness.arm(task_id, interest, waker);
-        let ready = self.poll_readiness() & interest;
+        // The error of the queue is for who waits for frames.
+        let on_cell = match interest & READABLE {
+            0 => interest & !POLL_ERR,
+            _ => interest,
+        };
+        let armed = self.readiness.arm(task_id, on_cell, waker);
+        let ready = self.poll_readiness_for(0, interest) & interest;
         if ready == 0 {
             return Some(armed);
         }
@@ -696,7 +709,19 @@ impl FileOps for VideoFile {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let _ = self.readiness.arm_persistent(id, interest, waker);
-        Some(self.poll_readiness() & interest)
+        Some(self.poll_readiness_for(0, interest) & interest)
+    }
+
+    fn arm_readiness_persistent_exclusive(
+        &self,
+        id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> Option<u32> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let _ = self.readiness.arm_persistent_exclusive(id, interest, waker);
+        Some(self.poll_readiness_for(0, interest) & interest)
     }
 
     /// V4L2 `VIDIOC_*` ioctl surface (format/controls/streaming buffers).
@@ -2851,15 +2876,24 @@ pub mod v4l2_tests {
     }
     kernel_test_in!("drivers/video/v4l2", dqbuf_waits_for_a_frame);
 
-    /// `poll` reports an error where no frame will come, except to a file that
-    /// waits for events.
+    /// `poll` reports an error where no frame will come, and to who waits for
+    /// events alone nothing but an event.
     fn poll_tells_whether_a_frame_will_come() -> TestResult {
+        const BRIGHTNESS: u32 = 0x0098_0900;
+        const EVENTS: u32 = POLL_PRI | POLL_ERR | POLL_HUP;
         let dev = small();
         let m = Mock::new(true);
         let file = VideoFile::new(dev.clone());
-        let arm = || file.arm_readiness(1, POLL_IN | POLL_ERR, Waker::noop());
-        if file.poll_readiness() != POLL_ERR || arm() != Some(Poll::Ready(POLL_ERR)) {
-            return TestResult::Fail("a camera that does not stream should be POLLERR");
+        let ask = |interest: u32| file.poll_readiness_for(0, interest) & interest;
+        let arm = |interest: u32| file.arm_readiness(1, interest, Waker::noop());
+        // POLLIN and POLLRDNORM say the same.
+        for frames in [POLL_IN | POLL_ERR, POLL_RDNORM | POLL_ERR] {
+            if ask(frames) != POLL_ERR || arm(frames) != Some(Poll::Ready(POLL_ERR)) {
+                return TestResult::Fail("a camera that does not stream should be POLLERR");
+            }
+        }
+        if ask(EVENTS) != 0 || arm(EVENTS) != Some(Poll::Pending) {
+            return TestResult::Fail("who asks for events should wait for one");
         }
         if request(&dev, &m, 1, 1) != 0 || stream(&dev, &m, true) != 0 {
             return TestResult::Fail("REQBUFS and STREAMON should succeed");
@@ -2870,27 +2904,73 @@ pub mod v4l2_tests {
         if on_buffer(&dev, &m, QBUF, 0) != 0 {
             return TestResult::Fail("QBUF should succeed");
         }
-        if file.poll_readiness() != 0 || arm() != Some(Poll::Pending) {
+        if file.poll_readiness() != 0 || arm(POLL_IN | POLL_ERR) != Some(Poll::Pending) {
             return TestResult::Fail("poll should wait for a frame");
         }
         dev.lock().deliver_frame(vec![0; 8]);
-        if file.poll_readiness() != POLL_IN || arm() != Some(Poll::Ready(POLL_IN)) {
+        if file.poll_readiness() != POLL_IN | POLL_RDNORM
+            || arm(POLL_RDNORM | POLL_ERR) != Some(Poll::Ready(POLL_RDNORM))
+            || arm(EVENTS) != Some(Poll::Pending)
+        {
             return TestResult::Fail("poll should tell of the frame");
+        }
+        dev.lock().set_queue_error();
+        if ask(POLL_IN | POLL_ERR) != POLL_ERR || arm(EVENTS) != Some(Poll::Pending) {
+            return TestResult::Fail("a queue that failed is for who waits for frames");
         }
         if stream(&dev, &m, false) != 0 || file.poll_readiness() != POLL_ERR {
             return TestResult::Fail("STREAMOFF should take the frame back");
         }
-        // SUBSCRIBE_EVENT(V4L2_EVENT_CTRL, V4L2_CID_BRIGHTNESS)
+        // SUBSCRIBE_EVENT(V4L2_EVENT_CTRL, V4L2_CID_BRIGHTNESS), then S_CTRL by
+        // another file.
         m.put_u32(0, 3);
-        m.put_u32(4, 0x0098_0900);
+        m.put_u32(4, BRIGHTNESS);
         m.put_u32(8, 0);
-        if file_ioctl(&file, &m, ioc(DIR_W, 90, 32)) != 0 || file.poll_readiness() != 0 {
-            return TestResult::Fail("a file that waits for events should wait");
+        if file_ioctl(&file, &m, ioc(DIR_W, 90, 32)) != 0 || ask(EVENTS) != 0 {
+            return TestResult::Fail("SUBSCRIBE_EVENT should succeed");
+        }
+        m.put_u32(0, BRIGHTNESS);
+        m.put_u32(4, 21);
+        if ioctl(&dev, &m, ioc(DIR_WR, 28, 8)) != 0
+            || ask(EVENTS) != POLL_PRI
+            || arm(EVENTS) != Some(Poll::Ready(POLL_PRI))
+            || ask(POLL_IN | EVENTS) != POLL_ERR | POLL_PRI
+        {
+            return TestResult::Fail("poll should tell of the event");
         }
         file.disarm_readiness(1);
         TestResult::Pass
     }
     kernel_test_in!("drivers/video/v4l2", poll_tells_whether_a_frame_will_come);
+
+    /// Every frame wakes who watches the file, also while there is one that
+    /// nobody took (`EPOLLET`).
+    fn every_frame_wakes_the_watcher() -> TestResult {
+        let dev = small();
+        let m = Mock::new(true);
+        let file = VideoFile::new(dev.clone());
+        if request(&dev, &m, 2, 1) != 0
+            || stream(&dev, &m, true) != 0
+            || on_buffer(&dev, &m, QBUF, 0) != 0
+            || on_buffer(&dev, &m, QBUF, 1) != 0
+        {
+            return TestResult::Fail("the stream should start");
+        }
+        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        if file.arm_readiness_persistent(1, POLL_IN | POLL_ERR, &waker) != Some(0) {
+            return TestResult::Fail("there is no frame yet");
+        }
+        for want in 1..=2 {
+            dev.lock().deliver_frame(vec![0; 8]);
+            if wakes.0.load(Ordering::Relaxed) != want {
+                return TestResult::Fail("a frame should wake the watcher once");
+            }
+        }
+        file.disarm_readiness(1);
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", every_frame_wakes_the_watcher);
 
     /// A buffer is mapped by its cookie, shared and readable, and no further
     /// than it goes.
@@ -3178,14 +3258,14 @@ pub mod v4l2_tests {
             return TestResult::Fail("empty DQEVENT should be ENOENT");
         }
         // V4L2_EVENT_SUB_FL_SEND_INITIAL: its value and flags.
-        if subscribe(90, 3, CONTRAST, 1) != 0 || dequeue() != Ok([CONTRAST, 3, 32, 0, 0]) {
+        if subscribe(90, 3, CONTRAST, 1) != 0 || dequeue() != Ok([CONTRAST, 3, 32, 0, 1]) {
             return TestResult::Fail("the control's state should come first");
         }
         if !set(BRIGHTNESS, 10) || !set(CONTRAST, 5) || !set(BRIGHTNESS, 11) {
             return TestResult::Fail("S_CTRL should succeed");
         }
         // The second change of the brightness took the place of the first.
-        if dequeue() != Ok([CONTRAST, 1, 5, 1, 2]) || dequeue() != Ok([BRIGHTNESS, 1, 11, 0, 3]) {
+        if dequeue() != Ok([CONTRAST, 1, 5, 1, 3]) || dequeue() != Ok([BRIGHTNESS, 1, 11, 0, 4]) {
             return TestResult::Fail("each control should have one event with its last value");
         }
         // What the file does itself it knows, unless it asks to be told.
@@ -3207,7 +3287,7 @@ pub mod v4l2_tests {
         m.put_u32(0, BRIGHTNESS);
         m.put_u32(4, 14);
         if ioctl_ev(&dev, &m, ioc(DIR_WR, 28, 8), &events) != 0
-            || dequeue() != Ok([BRIGHTNESS, 1, 14, 0, 5])
+            || dequeue() != Ok([BRIGHTNESS, 1, 14, 0, 6])
         {
             return TestResult::Fail("a file that asks for it should hear of its own change");
         }
@@ -3244,7 +3324,7 @@ pub mod v4l2_tests {
         if ioctl(&dev, &m, ioc(DIR_WR, 28, 8)) != 0 || wakes.0.load(Ordering::Relaxed) == 0 {
             return TestResult::Fail("a change should wake DQEVENT");
         }
-        if file.poll_readiness() != POLL_PRI {
+        if file.poll_readiness_for(0, POLL_PRI | POLL_ERR) != POLL_PRI {
             return TestResult::Fail("poll should tell of the event");
         }
         if !matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(0))) || blocking.get_u32(16) != 9 {
