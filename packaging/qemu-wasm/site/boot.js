@@ -44,7 +44,7 @@ async function guestFile(name) {
     const response = await fetch(asset(name));
     if (!response.ok) throw Error(name + " failed to load (HTTP " + response.status + ")");
     let body = response.body;
-    if (name === "kernel.gz" && !response.headers.has("Content-Encoding")) {
+    if (name.endsWith(".gz") && !response.headers.has("Content-Encoding")) {
         body = body.pipeThrough(new DecompressionStream("gzip"));
     }
     return new Uint8Array(await new Response(body).arrayBuffer());

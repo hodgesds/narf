@@ -9,7 +9,7 @@ everything from pinned source and put both beside the demo.
 | `sources.py` | Downloads the pinned third-party sources and repacks them. The builds use these archives, and the site offers the same ones. |
 | `Dockerfile` | Builds QEMU Wasm with GLib, PCRE2, pixman, zlib and libffi. |
 | `busybox.sh` | Builds the guest's static BusyBox with musl. |
-| `stage.py` | Adds notices, the kernel's source with its crates, and compressed copies. Puts all but the page and the service worker in a directory named after its contents. |
+| `stage.py` | Adds notices, the kernel's source with its crates, and compressed copies, among them a Brotli kernel that is two fifths smaller. Puts all but the page and the service worker in a directory named after its contents. |
 | `narf.caddy` | Serves the result at `/narf` with Caddy. |
 | `check.py` | Checks a running server: redirect, headers, types, compression and caching. |
 
@@ -64,8 +64,8 @@ An update is unpacked over the old copy. The page is checked for changes on
 each visit and names the directory with the new files, so no cache has to be
 cleared. Directories of older builds can be removed after a day or so.
 
-With Cloudflare in front, only `kernel.gz` and the `.js`, `.css` and `.bin` files
-are cached by default, and the default browser lifetime of four hours replaces
+With Cloudflare in front, only the `.js`, `.css` and `.bin` files are cached by
+default, and the default browser lifetime of four hours replaces
 shorter ones. A cache rule for the path covers the rest:
 
 - **Expression:** `(http.request.uri.path eq "/narf" or starts_with(http.request.uri.path, "/narf/"))`

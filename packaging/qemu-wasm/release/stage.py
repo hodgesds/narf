@@ -107,11 +107,27 @@ def compress(path):
     subprocess.run(["brotli", "--quality=11", "--lgwin=24", "--keep", "--force", path], check=True)
 
 
+def brotli_kernel(build):
+    """Brotli makes the kernel two fifths smaller than gzip does. Browsers undo
+    it only as an HTTP encoding, so the server has to name it for this file."""
+    launcher = build / "boot.js"
+    text = launcher.read_text()
+    if text.count('"kernel.gz"') != 1:
+        raise SystemExit("check kernel.gz in boot.js")
+    launcher.write_text(text.replace('"kernel.gz"', '"kernel.br"'))
+    kernel = build / "kernel"
+    with gzip.open(build / "kernel.gz") as packed, kernel.open("wb") as out:
+        shutil.copyfileobj(packed, out)
+    subprocess.run(["brotli", "--quality=11", "--lgwin=24", "--rm", kernel], check=True)
+    (build / "kernel.gz").unlink()
+
+
 def stage(args):
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPOSITORY, text=True).strip()
     args.output.mkdir(parents=True)
     build = args.output / "build"
     shutil.copytree(args.site, build)
+    brotli_kernel(build)
     notices = build / "licenses"
     source = build / "source"
     source.mkdir()

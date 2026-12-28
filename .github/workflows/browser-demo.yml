@@ -91,7 +91,7 @@ jobs:
             --file packaging/qemu-wasm/release/Dockerfile target/demo-sources
 
       - name: Show what was built
-        run: sha256sum target/demo-qemu/* target/demo-busybox/* target/demo-sources/*
+        run: find target/demo-qemu target/demo-busybox target/demo-sources -type f -exec sha256sum {} +
 
       - uses: actions/upload-artifact@v4
         with:

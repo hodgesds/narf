@@ -54,17 +54,16 @@ def check(url):
 
     build = urljoin(root, found[1] + "/")
     total = 0
-    for name, kind, encoding in (
-            ("boot.js", "text/javascript", True), ("out.js", "text/javascript", True),
-            ("qemu-system-x86_64.worker.js", "text/javascript", True),
-            ("qemu-system-x86_64.wasm", "application/wasm", True), ("initramfs.cpio", None, True),
-            ("kernel.gz", None, False), ("notice.html", "text/html", True)):
+    for name, kind in (
+            ("boot.js", "text/javascript"), ("out.js", "text/javascript"),
+            ("qemu-system-x86_64.worker.js", "text/javascript"),
+            ("qemu-system-x86_64.wasm", "application/wasm"), ("initramfs.cpio", None),
+            ("kernel.br", None), ("notice.html", "text/html")):
         status, headers, body = get(build + name)
         want(status == 200, f"{name} is there (HTTP {status})")
         if kind:
             want(headers.get("content-type", "").startswith(kind), f"{name} is served as {kind}")
-        want(bool(headers.get("content-encoding")) == encoding,
-             f"{name} is {'compressed' if encoding else 'not compressed twice'}")
+        want("content-encoding" in headers, f"{name} is sent compressed")
         want("immutable" in headers.get("cache-control", ""), f"{name} can stay in caches")
         want(headers.get("cross-origin-embedder-policy") == "require-corp", f"{name} may run in the page")
         total += len(body)

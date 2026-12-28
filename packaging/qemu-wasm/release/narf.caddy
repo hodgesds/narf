@@ -26,7 +26,9 @@ handle_path /narf/* {
 
 	header *.wasm Content-Type application/wasm
 
-	# The archive has the large files compressed already.
+	# The archive has the large files compressed already, and the kernel in
+	# this form alone.
+	header *.br Content-Encoding br
 	file_server {
 		precompressed br gzip
 	}
