@@ -162,9 +162,9 @@ pub fn __test_inject(button: Button) {
 /// Test helper: drain registries.
 #[doc(hidden)]
 pub fn __test_reset() {
-    POWER_SUBS.lock().clear();
-    SLEEP_SUBS.lock().clear();
-    ANY_SUBS.lock().clear();
+    POWER_SUBS.clear();
+    SLEEP_SUBS.clear();
+    ANY_SUBS.clear();
     POWER_PRESSES.store(0, Ordering::Release);
     SLEEP_PRESSES.store(0, Ordering::Release);
     SUBSCRIBED_TO_EC.store(false, Ordering::Release);
