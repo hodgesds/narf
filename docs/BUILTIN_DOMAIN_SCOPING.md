@@ -181,6 +181,13 @@ non-FRAME cell registers its waiter in the instance domain.
   (rows above). Still unscoped: GPU client/presenter tasks,
   shutdown-reaching thermal tasks, block probe/submit paths in
   caller context, and CCP dispatch.
+- A driver's own service tasks may stay undeclared, and in the net
+  and wireless drivers most do: their state is allocated at probe,
+  in FRAME, and system calls work on it too. Declaring such a task
+  would put what it allocates for them out of their reach. A task
+  that takes over memory from declared code must declare the same
+  domain, or that memory must be shared (`with_shared_alloc`): the
+  RMI worker of a USB touchpad does both.
 - DMA-coherent labels name the owning subsystem for every family
   with an assigned domain (block DRIVER_1, graphics DRIVER_2,
   audio/bluetooth/input DRIVER_3, crypto DRIVER_4; #5556 and the
