@@ -195,7 +195,7 @@ use crate::gatt_server::GattServer;
 use crate::hci::{AclData, Command, Event, ScoData};
 use crate::hogp::HidInformation;
 use crate::hogp_client::{HogpClient, HogpHandles};
-use crate::identity::{self, is_identity, Irk};
+use crate::identity::{self, is_identity, Irk, KeyKind};
 use crate::l2cap::{
     self, BFrame, CidAllocator, CidClass, SignallingCode, CID_ATT, CID_LE_SIGNALLING,
     CID_SIGNALLING, CID_SMP,
@@ -4797,6 +4797,7 @@ fn smp_fail_reason(err: &PairingError) -> u8 {
         PairingError::PasskeyEntryFailed => smp::SMP_FAILED_PASSKEY_ENTRY,
         PairingError::OobNotAvailable => smp::SMP_FAILED_OOB_NOT_AVAILABLE,
         PairingError::AuthRequirements => smp::SMP_FAILED_AUTH_REQUIREMENTS,
+        PairingError::BlockedKey => smp::SMP_FAILED_INVALID_PARAMETERS,
         PairingError::KnownIdentity => smp::SMP_FAILED_KEY_REJECTED,
         _ => smp::SMP_FAILED_UNSPECIFIED,
     }
@@ -4965,7 +4966,14 @@ impl PumpCore {
         } else {
             KeyRole::Peripheral
         };
-        self.bonds.lookup(&conn.peer_addr, role)
+        self.bonds
+            .lookup(&conn.peer_addr, role)
+            .filter(|b| self.may_use(b))
+    }
+
+    /// Whether userspace lets the bond's LTK be used.
+    fn may_use(&self, bond: &Bond) -> bool {
+        !identity::is_blocked(self.index as u16, KeyKind::LongTerm, &bond.ltk)
     }
 }
 
@@ -5584,6 +5592,7 @@ impl PumpCore {
                                             req.ediv,
                                             req.random_number,
                                         )
+                                        .filter(|b| self.may_use(b))
                                         .map(|b| b.ltk)
                                 }
                             }
@@ -6451,22 +6460,29 @@ impl PumpCore {
         self.apply_smp_outcome(conn_idx, outcome);
     }
 
-    /// Why the identity that a pairing hands out is not taken: this controller
-    /// holds keys of the peer it names. The sender, under a private address
-    /// nobody here knows, is not shown to be that peer, whose keys stay as
-    /// they are until userspace removes them. Asked for the PDU that names
-    /// the identity and for those after it: the keys may have come from
-    /// another link's pairing in between.
+    /// Why the identity that a pairing hands out is not taken: its IRK is
+    /// blocked (Linux `smp_cmd_ident_info`), or this controller holds keys of
+    /// the peer it names. The sender, under a private address nobody here
+    /// knows, is not shown to be that peer, whose keys stay as they are until
+    /// userspace removes them. Asked for the PDU that names the identity and
+    /// for those after it: the keys may have come from another link's pairing
+    /// in between.
     fn refuse_identity(&self, conn_idx: usize, pdu: &smp::Pdu) -> Option<PairingError> {
+        let index = self.index as u16;
         let conn = &self.connections[conn_idx];
         let session = conn.smp.as_ref().filter(|s| s.keys_the_link())?;
+        if pdu.code == smp::SMP_IDENTITY_INFORMATION {
+            let key = pdu.payload.first_chunk::<16>()?;
+            return identity::is_blocked(index, KeyKind::Identity, key)
+                .then_some(PairingError::BlockedKey);
+        }
         let named = match pdu.code {
             smp::SMP_IDENTITY_ADDRESS_INFORMATION => pdu.payload.first_chunk::<7>().copied(),
             _ => session.peer_identity(),
         }
         .filter(|_| !is_identity(&conn.peer_addr))?;
         let held = self.bonds.lookup(&named, KeyRole::Both).is_some()
-            || identity::by_address(self.index as u16, &named).is_some();
+            || identity::by_address(index, &named).is_some();
         held.then_some(PairingError::KnownIdentity)
     }
 
@@ -23067,6 +23083,13 @@ mod tests {
             if sent_ltk(&fake, ID_HANDLE) != Some(alloc::vec![0x5C; 16]) {
                 return Err("the key was not found under the identity");
             }
+            // A blocked key is as good as none.
+            identity::set_blocked(0, [(KeyKind::LongTerm as u8, [0x5C; 16])].into_iter());
+            fake.enqueue_event(smp888_ltk_request_event(ID_HANDLE, 0, 0));
+            let _ = pump_once(0);
+            if fake.sent_opcodes().last() != Some(&op::HCI_LE_LTK_REQUEST_NEGATIVE_REPLY) {
+                return Err("a blocked key was used");
+            }
             fake.enqueue_event(Event {
                 code: EventCode::DisconnectionComplete as u8,
                 params: alloc::vec![0x00, 0x47, 0x00, 0x13],
@@ -23261,6 +23284,20 @@ mod tests {
             let kept = identity::by_address(0, &ID_PEER).map(|irk| irk.key);
             if kept != Some(ID_IRK) || bond_count(0) != Some(1) {
                 return Err("a pairing changed another peer's keys");
+            }
+
+            // A blocked IRK ends the pairing as well.
+            identity::set_blocked(0, [(KeyKind::Identity as u8, [0x66; 16])].into_iter());
+            pair_to_distribution(&fake, handle)?;
+            let acls = identity_acls(handle, &[0x66; 16], &[0, 9, 9, 9, 9, 9, 9]);
+            let out = smp888_step_acls(&fake, &acls[..1], handle);
+            if out
+                != [alloc::vec![
+                    smp::SMP_PAIRING_FAILED,
+                    smp::SMP_FAILED_INVALID_PARAMETERS
+                ]]
+            {
+                return Err("a blocked key was taken from a peer");
             }
 
             // Unpairing takes everything, and only once.

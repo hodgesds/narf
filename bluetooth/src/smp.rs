@@ -635,6 +635,10 @@ pub enum PairingError {
     /// so nothing derived from it leaves this side. The pump maps
     /// this to Pairing Failed 0x08.
     NoEntropy,
+    /// The peer hands out an IRK that userspace has blocked. The pump
+    /// maps this to Pairing Failed 0x0A (Invalid Parameters), as
+    /// Linux's `smp_cmd_ident_info` does.
+    BlockedKey,
     /// The peer names an identity whose keys are held already, and is
     /// not known to be that peer. The pump maps this to Pairing Failed
     /// 0x0F (Key Rejected).

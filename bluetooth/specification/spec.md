@@ -305,8 +305,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   removed) with `manufacturer`, `hci_version` and `hci_revision` (0444,
   `%llu`, from `ControllerInfo`), `hardware_error` (the last Hardware Error
   event's code, recorded by the pump), `device_id`, `device_list`,
-  `blacklist`, `blocked_keys`, `uuids` (unset / empty: mgmt has no command
-  that fills them), `remote_oob`, `use_debug_keys` and `sc_only_mode` (`N`),
+  `blacklist`, `uuids` (unset / empty: mgmt has no command that fills
+  them), `blocked_keys`, `remote_oob`, `use_debug_keys` and `sc_only_mode` (`N`),
   `dev_class`, `identity`, `random_address`, `static_address` and
   `identity_resolving_keys` in `hci_debugfs.c`'s formats, from
   `ControllerInfo` and `mgmt::debug_state(index)`. `features`, key stores
@@ -466,11 +466,14 @@ identity and complete firmware/protocol enable before generic HCI commands.
   (LE feature LL Privacy), the resolving list from the
   loaded IRKs (Clear + Add per entry + Address Resolution
   Enable). LOAD_LONG_TERM_KEYS replaces all bonds with the
-  accepted LTKs (invalid entries and the debug key type
-  skipped); LOAD_IRKS replaces the peers' IRKs (one invalid
-  entry fails the whole command) and
-  mirrors them into existing bonds. LOAD_LINK_KEYS is not dispatched (no BR/EDR link-key
-  store or consumer exists).
+  accepted LTKs (invalid entries, the debug key type and blocked
+  keys skipped); LOAD_IRKS replaces the peers' IRKs (one invalid
+  entry fails the whole command, blocked keys are skipped) and
+  mirrors them into existing bonds. SET_BLOCKED_KEYS replaces the
+  list of link keys, LTKs and IRKs that are not to be used,
+  whether they are loaded, held already or handed out in a
+  pairing. LOAD_LINK_KEYS replaces the link keys (debug
+  combination and blocked keys skipped).
   Known limits: mgmt issues its HCI synchronously, so while the
   pump task is draining the same transport a completion can be
   consumed by the pump instead (a single command path via the
@@ -720,8 +723,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   IRKs, from LOAD_IRKS and from pairings, one per identity address and at
   most as many as one LOAD_IRKS carries. A resolvable private address made
   with one of them stands for that peer's identity address (the address
-  seen last is remembered, others go through `ah`, Vol 3 Part H §2.2.2),
-  as in Linux `hci_get_irk`: a connection,
+  seen last is remembered, others go through `ah`, Vol 3 Part H §2.2.2; a
+  blocked IRK resolves nothing), as in Linux `hci_get_irk`: a connection,
   its bond, BLOCK_DEVICE, auto-connect, DEVICE_FOUND and every mgmt event
   name the peer by it. A connection also keeps the address used on the air,
   which its pairing is computed over. An address that the controller has
@@ -731,8 +734,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   identity address it hands out (public or static random) from then on. An
   identity whose bond or IRK is held already is refused to a peer that is
   not known by it (Pairing Failed 0x0F, Key Rejected), also when the keys
-  came from another link while the pairing was under way. A bond or IRK that
-  is replaced or removed is overwritten.
+  came from another link while the pairing was under way, and a blocked IRK
+  is refused (0x0A). A bond or IRK that is replaced or removed is
+  overwritten.
 - **LE auto-connect** (`autoconnect`, `pump`): mgmt ADD_DEVICE with action
   0x02 marks an LE identity address (public or static random) for
   auto-connect, REMOVE_DEVICE clears one peer or (zero address, type 0)

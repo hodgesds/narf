@@ -43,7 +43,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::bond_store::KeyRole;
 use crate::controller::{self, BringupError};
-use crate::identity::{self, Irk};
+use crate::identity::{self, Irk, KeyKind};
 use crate::opcode as op;
 
 /// `struct mgmt_hdr` size: opcode(le16) + index(le16) + len(le16).
@@ -116,6 +116,7 @@ const OP_READ_EXT_INFO: u16 = 0x0042;
 const OP_SET_APPEARANCE: u16 = 0x0043;
 const OP_GET_PHY_CONFIGURATION: u16 = 0x0044;
 const OP_SET_PHY_CONFIGURATION: u16 = 0x0045;
+const OP_SET_BLOCKED_KEYS: u16 = 0x0046;
 const OP_SET_WIDEBAND_SPEECH: u16 = 0x0047;
 
 // Events (mgmt.h MGMT_EV_*).
@@ -287,12 +288,14 @@ static PENDING_PAIR_BREDR: IrqSafeSpinLock<BTreeSet<(u16, [u8; 6])>> =
 static LINK_KEYS: IrqSafeSpinLock<BTreeMap<u16, crate::classic_security::LinkKeyStore>> =
     IrqSafeSpinLock::new(BTreeMap::new());
 
-/// The link key controller `index` holds for `bd_addr`, if any.
+/// The link key controller `index` holds for `bd_addr`, if any that
+/// userspace has not blocked (Linux `hci_find_link_key`).
 pub(crate) fn link_key(index: u16, bd_addr: &[u8; 6]) -> Option<crate::classic_security::LinkKey> {
-    LINK_KEYS
+    let held = LINK_KEYS
         .lock()
         .get(&index)
-        .and_then(|keys| keys.lookup(bd_addr).copied())
+        .and_then(|keys| keys.lookup(bd_addr).copied());
+    held.filter(|key| !identity::is_blocked(index, KeyKind::Link, &key.value))
 }
 
 /// Store a new link key for controller `index`, replacing the peer's
@@ -567,6 +570,8 @@ pub(crate) struct DebugState {
     pub rpa: Option<[u8; 6]>,
     /// The peers' identity resolving keys.
     pub irks: Vec<Irk>,
+    /// SET_BLOCKED_KEYS' keys.
+    pub blocked_keys: Vec<identity::BlockedKey>,
     /// ADD_REMOTE_OOB_DATA's LE (P-256) data per peer.
     pub remote_oob: Vec<([u8; 7], crate::smp::OobData)>,
 }
@@ -586,6 +591,7 @@ pub(crate) fn debug_state(index: u16) -> DebugState {
         irk: PRIVACY.lock().get(&index).map_or([0; 16], |(_, irk)| *irk),
         rpa: CURRENT_RPA.lock().get(&index).copied(),
         irks: identity::irks(index).to_vec(),
+        blocked_keys: identity::blocked(index).to_vec(),
         remote_oob: REMOTE_OOB
             .lock()
             .get(&index)
@@ -3254,7 +3260,8 @@ fn set_privacy(index: u16, params: &[u8]) -> Vec<u8> {
 /// bluetoothd sends the keys it stored at start-up. The list
 /// replaces the controller's link keys wholesale. The length must
 /// be exact, `debug_keys` 0 or 1, every address BR/EDR and every key
-/// type a defined one (0..=8); debug-combination keys are skipped.
+/// type a defined one (0..=8); debug-combination and blocked keys are
+/// skipped.
 /// Allowed while powered off, so keys are in place before the
 /// first connection.
 fn load_link_keys(index: u16, params: &[u8]) -> Vec<u8> {
@@ -3278,7 +3285,7 @@ fn load_link_keys(index: u16, params: &[u8]) -> Vec<u8> {
         }
         let mut value = [0u8; 16];
         value.copy_from_slice(&e[8..24]);
-        if e[7] == LK_DEBUG_COMBINATION {
+        if e[7] == LK_DEBUG_COMBINATION || identity::is_blocked(index, KeyKind::Link, &value) {
             continue;
         }
         let mut bd_addr = [0u8; 6];
@@ -3302,7 +3309,7 @@ fn load_link_keys(index: u16, params: &[u8]) -> Vec<u8> {
 /// kernel (`ltk_is_valid` + key-type switch): initiator must be
 /// 0/1, the address must be LE public or a static LE random, key
 /// types 0x00/0x01 (unauth/auth) and 0x02/0x03 (P-256 unauth/auth)
-/// are accepted, 0x04 (debug) and anything else is
+/// are accepted, 0x04 (debug), a blocked key and anything else is
 /// skipped — the kernel skips invalid entries with a warning and still
 /// replies success, and this does the same (there is no warning
 /// channel here). The accepted keys replace all bonds in the pump's
@@ -3360,6 +3367,9 @@ fn load_long_term_keys(index: u16, params: &[u8]) -> Vec<u8> {
         peer[1..7].copy_from_slice(&addr);
         let mut ltk = [0u8; 16];
         ltk.copy_from_slice(&e[20..36]);
+        if identity::is_blocked(index, KeyKind::LongTerm, &ltk) {
+            continue;
+        }
         let mut rand = [0u8; 8];
         rand.copy_from_slice(&e[12..20]);
         bonds.push(crate::bond_store::Bond {
@@ -3388,9 +3398,9 @@ fn load_long_term_keys(index: u16, params: &[u8]) -> Vec<u8> {
 /// (`irk_is_valid`: LE public, or LE random with the static bits
 /// set) — one invalid entry fails the whole command and nothing
 /// is stored, as the kernel does. The load replaces the stored
-/// list; each entry is also mirrored into an existing bond's
-/// `peer_irk` where one exists. While powered with privacy on,
-/// the controller copy is re-programmed too (clear + add +
+/// list, blocked keys left out; each entry is also mirrored into an
+/// existing bond's `peer_irk` where one exists. While powered with
+/// privacy on, the controller copy is re-programmed too (clear + add +
 /// address-resolution enable). As in the kernel the stored list is
 /// what counts: a controller that does not take its copy now gets it
 /// at the next power-on.
@@ -3440,6 +3450,33 @@ fn load_irks(index: u16, params: &[u8]) -> Vec<u8> {
         let _ = apply_resolving_list(index);
     }
     cmd_complete(index, OP_LOAD_IRKS, STATUS_SUCCESS, &[])
+}
+
+/// SET_BLOCKED_KEYS (0x0046): `key_count` (2) + that many entries of
+/// { type (1), value (16) } (Linux `set_blocked_keys`): keys that are
+/// known to others and so are not to be used, whether loaded, handed out
+/// in a pairing or held already. Type 0 is a link key, 1 an LTK and 2 an
+/// IRK. The length must match the count exactly. The list replaces the
+/// one before it. Usable while unpowered.
+fn set_blocked_keys(index: u16, params: &[u8]) -> Vec<u8> {
+    const ENTRY: usize = 17;
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_SET_BLOCKED_KEYS, STATUS_INVALID_INDEX);
+    }
+    if params.len() < 2 {
+        return cmd_status(index, OP_SET_BLOCKED_KEYS, STATUS_INVALID_PARAMS);
+    }
+    let count = u16::from_le_bytes([params[0], params[1]]) as usize;
+    if params.len() != 2 + count * ENTRY {
+        return cmd_status(index, OP_SET_BLOCKED_KEYS, STATUS_INVALID_PARAMS);
+    }
+    let keys = params[2..].chunks_exact(ENTRY).map(|e| {
+        let mut value = [0u8; 16];
+        value.copy_from_slice(&e[1..]);
+        (e[0], value)
+    });
+    identity::set_blocked(index, keys);
+    cmd_complete(index, OP_SET_BLOCKED_KEYS, STATUS_SUCCESS, &[])
 }
 
 /// `MGMT_EV_NEW_SETTINGS` carrying the controller's current settings bitmap.
@@ -4199,6 +4236,7 @@ const COMMANDS: &[u16] = &[
     OP_SET_APPEARANCE,
     OP_GET_PHY_CONFIGURATION,
     OP_SET_PHY_CONFIGURATION,
+    OP_SET_BLOCKED_KEYS,
     OP_SET_WIDEBAND_SPEECH,
     OP_GET_CLOCK_INFO,
     OP_READ_UNCONF_INDEX_LIST,
@@ -4415,6 +4453,7 @@ fn handle_inner(command: &[u8], trusted: bool) -> Vec<Vec<u8>> {
         OP_LOAD_LINK_KEYS => alloc::vec![load_link_keys(index, params)],
         OP_LOAD_LONG_TERM_KEYS => alloc::vec![load_long_term_keys(index, params)],
         OP_LOAD_IRKS => alloc::vec![load_irks(index, params)],
+        OP_SET_BLOCKED_KEYS => alloc::vec![set_blocked_keys(index, params)],
         OP_SET_SCAN_PARAMS => alloc::vec![set_scan_params(index, params)],
         OP_START_DISCOVERY => {
             alloc::vec![start_discovery(index, params, OP_START_DISCOVERY, false)]
@@ -7694,6 +7733,60 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_load_keys);
+
+    /// SET_BLOCKED_KEYS takes a list whose length matches its count, in
+    /// place of the one before. A blocked key is neither loaded nor used.
+    fn smoke_mgmt_set_blocked_keys() -> TestResult {
+        let (_lt, index) = setup_controller(controller::ControllerInfo::default());
+        let mut blocked = alloc::vec![2u8, 0, 0x00];
+        blocked.extend_from_slice(&[0x5A; 16]);
+        blocked.push(0x01);
+        blocked.extend_from_slice(&[0x5B; 16]);
+        let short = handle(&mgmt_cmd(OP_SET_BLOCKED_KEYS, index, &blocked[..35]));
+        let refused = is_cmd_status(&short, OP_SET_BLOCKED_KEYS, STATUS_INVALID_PARAMS);
+        let r = handle(&mgmt_cmd(OP_SET_BLOCKED_KEYS, index, &blocked));
+        let taken = is_cmd_complete(&r, OP_SET_BLOCKED_KEYS, STATUS_SUCCESS);
+
+        // The same value as a link key and as an LTK: each is blocked as
+        // what it was listed as.
+        let bd = [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
+        let ltk_loads = |value: u8| {
+            let mut entry = [0u8; 2 + 36];
+            entry[0] = 1;
+            entry[2..8].copy_from_slice(&bd);
+            entry[2 + 6] = ADDR_LE_PUBLIC;
+            entry[2 + 7] = 0x02;
+            entry[2 + 9] = 16;
+            entry[2 + 20..].copy_from_slice(&[value; 16]);
+            let _ = handle(&mgmt_cmd(OP_LOAD_LONG_TERM_KEYS, index, &entry));
+            crate::pump::bond_count(index as usize) == Some(1)
+        };
+        let ltks = ltk_loads(0x5A) && !ltk_loads(0x5B);
+        let key = |value: u8| crate::classic_security::LinkKey {
+            bd_addr: bd,
+            key_type: crate::classic_security::LK_UNAUTH_COMBINATION_P256,
+            value: [value; 16],
+            pin_len: 0,
+        };
+        let _ = store_link_key(index, key(0x5B));
+        let other = link_key(index, &bd).is_some();
+        let _ = store_link_key(index, key(0x5A));
+        let hidden = link_key(index, &bd).is_none();
+        let _ = handle(&mgmt_cmd(OP_SET_BLOCKED_KEYS, index, &[0, 0]));
+        let back = link_key(index, &bd).is_some();
+        cleanup_mgmt();
+        if !refused || !taken {
+            return TestResult::Fail("SET_BLOCKED_KEYS did not judge its length");
+        }
+        if !ltks || !other || !hidden {
+            return TestResult::Fail("a blocked key was used, or another was not");
+        }
+        if !back {
+            return TestResult::Fail("an empty list did not replace the one before");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_set_blocked_keys);
 
     /// NEW_LONG_TERM_KEY names the identity address a peer gave only when
     /// the peer paired from a private address. An address that is an

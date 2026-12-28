@@ -3,8 +3,9 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Who LE devices are: the identity resolving keys (IRKs) a controller's
-//! peers have handed out, and the identity a resolvable private address
-//! stands for. Linux keeps the same in `hdev->identity_resolving_keys`
+//! peers have handed out, the identity a resolvable private address stands
+//! for, and the keys userspace has blocked. Linux keeps the same in
+//! `hdev->identity_resolving_keys` and `hdev->blocked_keys`
 //! (`net/bluetooth/hci_core.c`, `net/bluetooth/smp.c`).
 //!
 //! An address here is `[type, bd_addr]` with type 0 for public and 1 for
@@ -56,9 +57,23 @@ pub(crate) fn rebuild<T: Clone, A: Allocator + Clone>(
     *list = kept;
 }
 
+/// What a blocked key is not to be used as (Linux
+/// `HCI_BLOCKED_KEY_TYPE_*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum KeyKind {
+    Link = 0x00,
+    LongTerm = 0x01,
+    Identity = 0x02,
+}
+
+/// A key SET_BLOCKED_KEYS named, with the type it gave.
+pub(crate) type BlockedKey = (u8, [u8; 16]);
+
 struct Controller {
     index: u16,
     irks: SharedVec<Irk>,
+    blocked: SharedVec<BlockedKey>,
 }
 
 static CONTROLLERS: IrqSafeSpinLock<SharedVec<Controller>> =
@@ -73,6 +88,7 @@ fn with<R>(index: u16, f: impl FnOnce(&mut Controller) -> R) -> R {
             all.push(Controller {
                 index,
                 irks: shared_vec(),
+                blocked: shared_vec(),
             });
             all.len() - 1
         }
@@ -137,7 +153,8 @@ fn find_by_rpa(index: u16, addr: &[u8; 7]) -> Option<Irk> {
     let mut rpa = [0u8; 6];
     rpa.copy_from_slice(&addr[1..]);
     let known = with(index, |c| c.irks.iter().find(|i| i.rpa == rpa).cloned());
-    known.or_else(|| search(index, &rpa))
+    let found = known.or_else(|| search(index, &rpa))?;
+    (!is_blocked(index, KeyKind::Identity, &found.key)).then_some(found)
 }
 
 /// The IRK that made `rpa`, which is remembered with it.
@@ -162,9 +179,10 @@ fn search(index: u16, rpa: &[u8; 6]) -> Option<Irk> {
 /// The IRK of the peer with this identity address (Linux
 /// `hci_find_irk_by_addr`).
 pub(crate) fn by_address(index: u16, identity: &[u8; 7]) -> Option<Irk> {
-    with(index, |c| {
+    let found = with(index, |c| {
         c.irks.iter().find(|i| i.identity == *identity).cloned()
-    })
+    })?;
+    (!is_blocked(index, KeyKind::Identity, &found.key)).then_some(found)
 }
 
 /// Where to reach `peer`: the resolvable private address it was last seen
@@ -199,17 +217,43 @@ pub(crate) fn add(index: u16, irk: Irk) -> bool {
     })
 }
 
-/// Replace all of controller `index`'s IRKs (Linux `load_irks`).
+/// Replace all of controller `index`'s IRKs (Linux `load_irks`). Blocked
+/// ones are left out.
 pub(crate) fn load(index: u16, irks: &[Irk]) {
     with(index, |c| c.irks.clear());
     for irk in irks {
-        let _ = add(index, irk.clone());
+        if !is_blocked(index, KeyKind::Identity, &irk.key) {
+            let _ = add(index, irk.clone());
+        }
     }
 }
 
 /// Forget the IRK of `identity` (Linux `hci_remove_irk`).
 pub(crate) fn remove(index: u16, identity: &[u8; 7]) {
     with(index, |c| rebuild(&mut c.irks, |i| i.identity != *identity));
+}
+
+/// Replace the keys that are not to be used on controller `index` (Linux
+/// `set_blocked_keys`).
+pub(crate) fn set_blocked(index: u16, keys: impl Iterator<Item = BlockedKey>) {
+    let mut list = shared_vec();
+    list.extend(keys);
+    with(index, |c| c.blocked = list);
+}
+
+/// The keys that are not to be used on controller `index`.
+pub(crate) fn blocked(index: u16) -> SharedVec<BlockedKey> {
+    with(index, |c| c.blocked.clone())
+}
+
+/// Whether `key` is not to be used as a `kind` of key (Linux
+/// `hci_is_blocked_key`).
+pub(crate) fn is_blocked(index: u16, kind: KeyKind, key: &[u8; 16]) -> bool {
+    with(index, |c| {
+        c.blocked
+            .iter()
+            .any(|(k, value)| *k == kind as u8 && value == key)
+    })
 }
 
 /// Forget all about controller `index`, which is gone.
@@ -287,6 +331,20 @@ mod tests {
         remove(INDEX, &BOB);
         if by_address(INDEX, &BOB).is_some() || by_address(INDEX, &ALICE).is_none() {
             return Err("removing one peer's key did not remove exactly that");
+        }
+
+        // A key blocked as another kind may still resolve.
+        set_blocked(INDEX, [(KeyKind::LongTerm as u8, KEY)].into_iter());
+        if resolve(INDEX, &on_air) != ALICE {
+            return Err("a key was blocked as something else than it is");
+        }
+        set_blocked(INDEX, [(KeyKind::Identity as u8, KEY)].into_iter());
+        if resolve(INDEX, &on_air) != on_air || address_to_call(INDEX, &ALICE) != ALICE {
+            return Err("a blocked key was used");
+        }
+        load(INDEX, &[irk(ALICE, KEY), irk(BOB, [7; 16])]);
+        if irks(INDEX).iter().any(|i| i.identity == ALICE) {
+            return Err("a blocked key was loaded");
         }
         Ok(())
     }

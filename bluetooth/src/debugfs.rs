@@ -12,9 +12,11 @@
 //!   event (`hci_hardware_error_evt`), 0 before one.
 //! - `device_id` (0444): `0000:0000:0000:0000` — NARF's mgmt has no
 //!   SET_DEVICE_ID, so the Device ID record is never set.
-//! - `device_list`, `blacklist`, `blocked_keys`, `uuids` (0444): empty;
-//!   the ADD_DEVICE and BLOCK_DEVICE registries are not exported here
-//!   yet, and NARF's mgmt has no SET_BLOCKED_KEYS or ADD_UUID.
+//! - `device_list`, `blacklist`, `uuids` (0444): empty; the ADD_DEVICE and
+//!   BLOCK_DEVICE registries are not exported here yet, and NARF's mgmt
+//!   has no ADD_UUID.
+//! - `blocked_keys` (0444): SET_BLOCKED_KEYS' keys with their types, newest
+//!   first.
 //! - `remote_oob` (0400): ADD_REMOTE_OOB_DATA's LE (P-256) data, `present`
 //!   2 and zero P-192 values as `hci_add_remote_oob_data` keeps an LE entry.
 //! - `use_debug_keys`, `sc_only_mode` (0444): `N` — NARF has no
@@ -47,7 +49,7 @@ use narf_filesystem::debugfs::{DebugDir, DebugFile};
 use narf_filesystem::FsError;
 
 use crate::controller::{self, ControllerInfo};
-use crate::identity::Irk;
+use crate::identity::{BlockedKey, Irk};
 
 /// `"%llu\n"`, the `debugfs_create_u8`/`u16` format.
 pub(crate) fn unsigned_text(value: u64) -> String {
@@ -150,6 +152,14 @@ pub(crate) fn irks_text(irks: &[Irk]) -> String {
     out
 }
 
+/// `blocked_keys_show`, newest first.
+pub(crate) fn blocked_keys_text(keys: &[BlockedKey]) -> String {
+    keys.iter()
+        .rev()
+        .map(|(kind, key)| format!("{kind} {}\n", hex(key)))
+        .collect()
+}
+
 /// A text file of controller `index`.
 type Show = fn(usize, &mut String) -> Result<(), FsError>;
 
@@ -179,7 +189,10 @@ const FILES: [(&str, u16, Show); 14] = [
     }),
     ("device_list", 0o444, |i, _| live(i).map(drop)),
     ("blacklist", 0o444, |i, _| live(i).map(drop)),
-    ("blocked_keys", 0o444, |i, _| live(i).map(drop)),
+    ("blocked_keys", 0o444, |i, out| {
+        out.push_str(&blocked_keys_text(&state(i)?.blocked_keys));
+        Ok(())
+    }),
     ("uuids", 0o444, |i, _| live(i).map(drop)),
     ("remote_oob", 0o400, |i, out| {
         out.push_str(&remote_oob_text(&state(i)?.remote_oob));
@@ -410,6 +423,10 @@ mod tests {
         );
         if irks_text(&irks) != want {
             return TestResult::Fail("identity_resolving_keys order/format");
+        }
+        let want = format!("2 {}\n0 {}\n", "02".repeat(16), "01".repeat(16));
+        if blocked_keys_text(&[(0, [0x01; 16]), (2, [0x02; 16])]) != want {
+            return TestResult::Fail("blocked_keys order/format");
         }
         TestResult::Pass
     }
