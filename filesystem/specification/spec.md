@@ -5060,13 +5060,17 @@ also controls them through sockets, ioctl, and rtnetlink). `/dev/net/tun`
 opener's network namespace (`IoctlContext::net_ns`). The device core is reached
 through `install_tun_hooks(TunHooks { set_iff, detach, name, flags, features,
 set_tx_filter, attach_filter, detach_filter, get_filter, set_ebpf, read, write,
-set_persist, set_owner_group, readable })`: `set_iff(name, flags,
-&TunIffCaller { net_ns_id, net_admin, euid, in_egroup }) -> (id, name)` decides
+max_write, set_persist, set_owner_group, poll, set_queue, set_carrier,
+set_offload, get_vnet, set_vnet })`: `set_iff(name, flags, &TunIffCaller {
+net_ns_id, net_admin, init_net_admin, euid, in_egroup }) -> (id, name)` decides
 who may create or attach (net spec, "TUN/TAP devices"), and the file uses the
 device by that id until its last close calls `detach(id)`. A file without a
 device answers EBADFD, a second `TUNSETIFF` EEXIST; `TUNSETOWNER` and
 `TUNSETGROUP` take ids of the caller's user namespace (`make_kuid`, EINVAL
-without a mapping).
+without a mapping). Each read and write is one packet (`message_ops`), EMSGSIZE
+past `max_write`; the caller's memory is copied outside the drivers' domain, in
+which the hooks run. `poll` is `POLLERR` without a device, and `POLLOUT` while the
+device is up.
 The bounded boot udev replay begins at the first completed late device
 projection and never advances past already-queued ADD events when another
 projection completes. This lets independently registered DRM and block

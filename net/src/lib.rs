@@ -248,6 +248,8 @@ pub mod tls_crypto;
 pub mod tls_x25519;
 pub mod tls_x509;
 pub mod tun_pi;
+#[cfg(feature = "kernel-test")]
+mod tun_vnet_tests;
 pub mod txq;
 pub mod udp_cork;
 pub mod udp_gso;
@@ -259,6 +261,7 @@ pub mod veth;
 #[cfg(any(test, feature = "kernel-test"))]
 mod veth_tests;
 pub mod vlan;
+pub(crate) mod vnet_hdr;
 pub mod vxlan;
 pub mod watchdog;
 pub mod wireguard;

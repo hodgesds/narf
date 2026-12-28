@@ -9,7 +9,9 @@
 //! the `%d` template), the packet-information header codec, and
 //! multi-queue attach rules, plus the device itself: netdev
 //! registration, the transmit queue the chardev reads, and
-//! packet injection on chardev write. `TUNSETIFF`'s permission rules
+//! packet injection on chardev write, both with the header of
+//! `IFF_VNET_HDR` ([`crate::vnet_hdr`]) if the device has it. `TUNSETIFF`'s
+//! permission rules
 //! are here too; the `/dev/net/tun` chardev says who asks ([`TunCaller`]).
 
 use alloc::string::String;
@@ -20,6 +22,13 @@ use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 pub const IFF_TUN: u16 = 0x0001;
 /// `IFF_TAP`: Ethernet frame device.
 pub const IFF_TAP: u16 = 0x0002;
+/// `IFF_NAPI`: what the file writes goes through GRO.
+pub const IFF_NAPI: u16 = 0x0010;
+/// `IFF_NAPI_FRAGS`: with `IFF_NAPI`, each buffer of a `writev` is a fragment
+/// of the frame.
+pub const IFF_NAPI_FRAGS: u16 = 0x0020;
+/// `IFF_NO_CARRIER`: the device has no carrier until `TUNSETCARRIER`.
+pub const IFF_NO_CARRIER: u16 = 0x0040;
 /// `IFF_BACKPRESSURE`: a full ring stops the device's queue, so that frames
 /// wait in its qdisc, instead of losing them.
 pub const IFF_BACKPRESSURE: u16 = 0x0080;
@@ -43,13 +52,22 @@ pub const IFF_ATTACH_QUEUE: u16 = 0x0200;
 /// `IFF_DETACH_QUEUE`: detach from a queue.
 pub const IFF_DETACH_QUEUE: u16 = 0x0400;
 
-/// `TUN_FEATURES`, as far as this device has them.
-const TUN_FEATURES: u16 = IFF_NO_PI | IFF_ONE_QUEUE | IFF_MULTI_QUEUE | IFF_BACKPRESSURE;
+/// `TUN_FEATURES`: the flags that a device keeps.
+const TUN_FEATURES: u16 = IFF_NO_PI
+    | IFF_ONE_QUEUE
+    | IFF_VNET_HDR
+    | IFF_MULTI_QUEUE
+    | IFF_NAPI
+    | IFF_NAPI_FRAGS
+    | IFF_BACKPRESSURE;
 /// What `TUNGETFEATURES` answers.
-pub const TUN_GET_FEATURES: u32 = (IFF_TUN | IFF_TAP | TUN_FEATURES) as u32;
+pub const TUN_GET_FEATURES: u32 = (IFF_TUN | IFF_TAP | IFF_NO_CARRIER | TUN_FEATURES) as u32;
 
 const KNOWN_FLAGS: u16 = IFF_TUN
     | IFF_TAP
+    | IFF_NAPI
+    | IFF_NAPI_FRAGS
+    | IFF_NO_CARRIER
     | IFF_BACKPRESSURE
     | IFF_NO_PI
     | IFF_ONE_QUEUE
@@ -108,8 +126,11 @@ pub fn expand_name(template: &str, unit: u32) -> String {
     }
 }
 
-/// Packet-information header (`struct tun_pi`): flags + protocol,
-/// both big-endian on the wire.
+/// `TUN_PKT_STRIP`: the reader's buffer was too short for the packet.
+pub const TUN_PKT_STRIP: u16 = 0x0001;
+
+/// Packet-information header (`struct tun_pi`): the flags in the machine's
+/// byte order, and the protocol big-endian.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PacketInfo {
     /// `TUN_PKT_STRIP` and friends.
@@ -121,7 +142,7 @@ pub struct PacketInfo {
 impl PacketInfo {
     /// Encode the 4-byte header.
     pub fn encode(self) -> [u8; 4] {
-        let f = self.flags.to_be_bytes();
+        let f = self.flags.to_ne_bytes();
         let p = self.proto.to_be_bytes();
         [f[0], f[1], p[0], p[1]]
     }
@@ -132,7 +153,7 @@ impl PacketInfo {
             return None;
         }
         Some(PacketInfo {
-            flags: u16::from_be_bytes([data[0], data[1]]),
+            flags: u16::from_ne_bytes([data[0], data[1]]),
             proto: u16::from_be_bytes([data[2], data[3]]),
         })
     }
@@ -179,6 +200,12 @@ mod tests {
         };
         assert_eq!(pi.encode(), [0, 0, 0x86, 0xdd]);
         assert_eq!(PacketInfo::decode(&pi.encode()), Some(pi));
+        let strip = PacketInfo {
+            flags: TUN_PKT_STRIP,
+            ..pi
+        };
+        assert_eq!(strip.encode()[..2], TUN_PKT_STRIP.to_ne_bytes());
+        assert_eq!(PacketInfo::decode(&strip.encode()), Some(strip));
         assert_eq!(PacketInfo::decode(&[0, 0]), None);
     }
 }
@@ -231,6 +258,7 @@ mod kernel_smoke {
         TunCaller {
             net_ns_id: 0,
             net_admin: true,
+            init_net_admin: true,
             euid: 0,
             in_egroup: &no_group,
         }
@@ -368,7 +396,7 @@ mod kernel_smoke {
                     && d.files[0]
                         .ring
                         .iter()
-                        .all(|packet| narf_memory::is_shared(packet.as_slice()))
+                        .all(|packet| narf_memory::is_shared(packet.data.as_slice()))
             });
             if shared != Some(true) {
                 return Err("a queued packet belongs to the domain that sent it");
@@ -740,6 +768,12 @@ mod kernel_smoke {
 // on queueing, with the `tun_pi` protocol field naming the EtherType unless
 // `IFF_NO_PI`.
 //
+// With `IFF_VNET_HDR` a packet has a `struct virtio_net_hdr` in either
+// direction. A reader gets a packet whose checksum or segmentation is still to
+// be done if it said so with `TUNSETOFFLOAD`; for any other the work is done
+// here. What a writer leaves to be done is done on the way in, because the
+// stack's receive side has no frame that is still to be cut or summed.
+//
 // `/dev/net/tun` (`devfs_misc::DevTun` in the filesystem crate) binds to
 // this API through hooks. An open file is a queue of its device, by the id
 // from `tun_set_iff`, until `tun_detach`.
@@ -751,15 +785,18 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::{shared_arc, with_shared_alloc, SharedRegistryLock};
 
+use crate::gso::{self, Gso, GsoKind, Offload};
 use crate::netdev_notifier as nn;
 use crate::raw_sock::{SkFilterProg, SkFilterSkb};
 use crate::tcb_map::TcbMap;
 use crate::txq::{TxBackpressure, TxCharge, TxQueue, TxQueueGeometry, TxRefusal};
+use crate::vnet_hdr::{self, VnetHdr};
 use crate::{cbpf, iface, netlink_route};
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
-const EOPNOTSUPP: i32 = 95;
+const EIO: i32 = 5;
+const EBADFD: i32 = 77;
 const EPERM: i32 = 1;
 const E2BIG: i32 = 7;
 const EBUSY: i32 = 16;
@@ -810,6 +847,40 @@ pub const TUNSETSTEERINGEBPF: u64 = 0x8004_54e0;
 pub const TUNSETFILTEREBPF: u64 = 0x8004_54e1;
 /// `TUNSETCARRIER`.
 pub const TUNSETCARRIER: u64 = 0x4004_54e2;
+
+/// `TUN_F_*`, which `TUNSETOFFLOAD` takes.
+pub const TUN_F_CSUM: u64 = 0x01;
+/// `TUN_F_TSO4`.
+pub const TUN_F_TSO4: u64 = 0x02;
+/// `TUN_F_TSO6`.
+pub const TUN_F_TSO6: u64 = 0x04;
+/// `TUN_F_TSO_ECN`.
+pub const TUN_F_TSO_ECN: u64 = 0x08;
+/// `TUN_F_UFO`, which means nothing any more.
+pub const TUN_F_UFO: u64 = 0x10;
+/// `TUN_F_USO4`.
+pub const TUN_F_USO4: u64 = 0x20;
+/// `TUN_F_USO6`.
+pub const TUN_F_USO6: u64 = 0x40;
+/// `TUN_F_UDP_TUNNEL_GSO`.
+pub const TUN_F_UDP_TUNNEL_GSO: u64 = 0x80;
+/// `TUN_F_UDP_TUNNEL_GSO_CSUM`.
+pub const TUN_F_UDP_TUNNEL_GSO_CSUM: u64 = 0x100;
+
+/// The longest IP packet, and with it `MAX_MTU` of a device.
+const MAX_PACKET: usize = 65_535;
+/// The longest header that `TUNSETVNETHDRSZ` takes. Linux has no limit; a
+/// header of `struct virtio_net_hdr`'s family has at most 24 bytes, and each
+/// packet has it in kernel memory here.
+const MAX_VNET_HDR: usize = 4096;
+/// The longest write that can be a packet: everything before it, and a frame
+/// with two VLAN tags.
+pub const TUN_MAX_WRITE: usize = 4 + MAX_VNET_HDR + crate::pkt::ETH_HDR_LEN + 8 + MAX_PACKET;
+/// `ETH_MAX_MTU - NET_SKB_PAD - NET_IP_ALIGN` of `tun_napi_alloc_frags`, its
+/// `MAX_SKB_FRAGS + 1` buffers and the longest fragment.
+const MAX_FRAGS_LEN: usize = 65_535 - 64;
+const MAX_FRAGS_PARTS: usize = 18;
+const MAX_FRAG: usize = 4096;
 
 /// `TUN_READQ_SIZE`: `dev->tx_queue_len` of a new device, and with it the
 /// packets that wait for one file.
@@ -886,14 +957,112 @@ impl TapFilter {
     }
 }
 
+/// A packet that waits for its reader.
+struct TunPacket {
+    /// `skb->protocol`.
+    protocol: u16,
+    data: Vec<u8>,
+    /// What the reader is left to do, which it said that it can.
+    offload: Offload,
+}
+
 /// An attached file (`struct tun_file`), which is one queue of its device.
 struct TunFile {
     id: u64,
     /// `tfile->tx_ring`, of at most `dev->tx_queue_len` packets.
-    ring: TcbDeque<Vec<u8>>,
+    ring: TcbDeque<TunPacket>,
     /// Packets read since the queue was stopped.
     cons_cnt: usize,
     nofilter: bool,
+    /// `napi_enabled` and `napi_frags_enabled`.
+    napi: bool,
+    napi_frags: bool,
+}
+
+impl TunFile {
+    fn new(id: u64, flags: u16, nofilter: bool) -> Self {
+        let napi = flags & IFF_NAPI != 0;
+        Self {
+            id,
+            ring: TcbDeque::new(),
+            cons_cnt: 0,
+            nofilter,
+            napi,
+            napi_frags: napi && flags & IFF_NAPI_FRAGS != 0,
+        }
+    }
+}
+
+/// `tun->set_features`: the work that the readers said they can do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TunOffloads {
+    csum: bool,
+    tso4: bool,
+    tso6: bool,
+    ecn: bool,
+    uso: bool,
+}
+
+impl TunOffloads {
+    /// `set_offload`. A bit that is unknown, or that needs another one, is
+    /// -EINVAL, so that a program can find out what there is.
+    fn new(mut arg: u64) -> Result<Self, i32> {
+        let mut offloads = Self::default();
+        if arg & TUN_F_CSUM != 0 {
+            offloads.csum = true;
+            arg &= !TUN_F_CSUM;
+            if arg & (TUN_F_TSO4 | TUN_F_TSO6) != 0 {
+                offloads.ecn = arg & TUN_F_TSO_ECN != 0;
+                offloads.tso4 = arg & TUN_F_TSO4 != 0;
+                offloads.tso6 = arg & TUN_F_TSO6 != 0;
+                arg &= !(TUN_F_TSO_ECN | TUN_F_TSO4 | TUN_F_TSO6);
+            }
+            arg &= !TUN_F_UFO;
+            if arg & TUN_F_USO4 != 0 && arg & TUN_F_USO6 != 0 {
+                offloads.uso = true;
+                arg &= !(TUN_F_USO4 | TUN_F_USO6);
+            }
+            // The stack cuts what goes into a tunnel before that, so that a
+            // reader with this gets nothing it would not get without.
+            if (offloads.tso4 || offloads.tso6 || offloads.uso) && arg & TUN_F_UDP_TUNNEL_GSO != 0 {
+                arg &= !(TUN_F_UDP_TUNNEL_GSO | TUN_F_UDP_TUNNEL_GSO_CSUM);
+            }
+        }
+        if arg != 0 {
+            return Err(EINVAL);
+        }
+        Ok(offloads)
+    }
+
+    /// `skb_gso_ok`: whether a reader can be given a packet to cut.
+    fn takes(&self, gso: &Gso) -> bool {
+        let kind = match gso.kind {
+            GsoKind::Tcp4 => self.tso4,
+            GsoKind::Tcp6 => self.tso6,
+            GsoKind::UdpL4 => self.uso,
+            GsoKind::UdpFragments => false,
+        };
+        kind && gso.tunnel.is_none() && (self.ecn || !gso.ecn)
+    }
+
+    /// The same as `dev->features`. The stack has one switch for TSO, which is
+    /// for the IPv4 it does it for.
+    fn capabilities(&self) -> crate::OffloadCapabilities {
+        crate::OffloadCapabilities {
+            tx_checksum: self.csum,
+            max_tso_bytes: if self.tso4 { MAX_PACKET as u32 } else { 0 },
+            ..crate::OffloadCapabilities::default()
+        }
+    }
+}
+
+/// What stands before each packet of a device.
+#[derive(Clone, Copy, Debug)]
+struct Framing {
+    /// `struct tun_pi`.
+    pi: bool,
+    /// `tun->vnet_hdr_sz`, and whether its words are little-endian.
+    vnet: Option<(usize, bool)>,
 }
 
 struct TunDev {
@@ -907,6 +1076,15 @@ struct TunDev {
     group: u32,
     /// `tun->tfiles`: the files attached, by the number of their queue.
     files: TcbVec<TunFile>,
+    /// `tun->disabled`: files that gave their queue up with `TUNSETQUEUE`.
+    disabled: TcbVec<TunFile>,
+    /// What `IFF_NO_CARRIER` and `TUNSETCARRIER` made of `netif_carrier_ok`.
+    carrier: bool,
+    /// `tun->vnet_hdr_sz`, `TUN_VNET_LE` and `TUN_VNET_BE`.
+    vnet_hdr_sz: usize,
+    vnet_le: bool,
+    vnet_be: bool,
+    offloads: TunOffloads,
     /// `dev->tx_queue_len`.
     ring_size: usize,
     /// The device's `struct netdev_queue`s. As many as there were files at a
@@ -928,6 +1106,57 @@ struct TunDev {
 }
 
 impl TunDev {
+    fn framing(&self) -> Framing {
+        // `tun_vnet_is_little_endian`: without either flag it is the machine's
+        // byte order, which is little-endian.
+        let little = self.vnet_le || !self.vnet_be;
+        Framing {
+            pi: self.flags & IFF_NO_PI == 0,
+            vnet: (self.flags & IFF_VNET_HDR != 0).then_some((self.vnet_hdr_sz, little)),
+        }
+    }
+
+    /// Whether the device ends now that a file left it, or loses its carrier.
+    fn left(&mut self) -> bool {
+        let unused = self.files.is_empty() && self.disabled.is_empty();
+        self.carrier &= !unused;
+        unused && !self.persist
+    }
+
+    /// `__tun_detach`: the last file takes over the queue, with what waits for
+    /// it. The packets of the file that leaves go. The caller runs the wake
+    /// passes once `DEVS` is unlocked, and drops the file.
+    fn vacate(&mut self, queue: usize) -> (TunFile, [Option<Arc<TxQueue>>; 2]) {
+        let file = self.files.swap_remove(queue);
+        let last = self.files.len();
+        self.flows.retain(|_, (at, _)| usize::from(*at) != last);
+        if let Some(file) = self.files.get_mut(queue) {
+            file.cons_cnt = 0;
+        }
+        // The queue goes on if its new file has nothing to read, and the queue
+        // that is no more gets rid of what its qdisc holds.
+        let goes_on = self
+            .files
+            .get(queue)
+            .is_none_or(|file| file.ring.is_empty());
+        let woken = [
+            goes_on.then(|| self.force_wake(queue)).flatten(),
+            self.force_wake(last),
+        ];
+        (file, woken)
+    }
+
+    /// `tun_attach`: `file` is the next queue. `txq` is for a device that never
+    /// had so many.
+    fn occupy(&mut self, file: TunFile, txq: Arc<TxQueue>) -> Option<Arc<TxQueue>> {
+        let queue = self.files.len();
+        self.files.push(file);
+        if self.txqs.len() == queue {
+            self.txqs.push(txq);
+        }
+        self.force_wake(queue)
+    }
+
     /// `netdev_get_tx_queue` of a queue that backpressure may stop: the device
     /// asks for it, runs, and has a qdisc that keeps the frames.
     fn stoppable(&self, queue: usize) -> Option<&Arc<TxQueue>> {
@@ -991,11 +1220,13 @@ impl TunDev {
     }
 }
 
-/// The device of an attached file, and the number of the file's queue.
-fn by_file(devs: &mut TcbVec<TunDev>, id: u64) -> Option<(&mut TunDev, usize)> {
+/// The device of a file, and the number of the file's queue. A file that gave
+/// its queue up is still of its device.
+fn by_file(devs: &mut TcbVec<TunDev>, id: u64) -> Option<(&mut TunDev, Option<usize>)> {
     devs.iter_mut().find_map(|dev| {
-        let queue = dev.files.iter().position(|file| file.id == id)?;
-        Some((dev, queue))
+        let queue = dev.files.iter().position(|file| file.id == id);
+        let known = queue.is_some() || dev.disabled.iter().any(|file| file.id == id);
+        known.then_some((dev, queue))
     })
 }
 
@@ -1034,6 +1265,8 @@ pub struct TunCaller<'a> {
     pub net_ns_id: u64,
     /// `ns_capable(net->user_ns, CAP_NET_ADMIN)` for that namespace.
     pub net_admin: bool,
+    /// `capable(CAP_NET_ADMIN)`, which `IFF_NAPI_FRAGS` takes.
+    pub init_net_admin: bool,
     /// `cred->euid`.
     pub euid: u32,
     /// `in_egroup_p`.
@@ -1045,6 +1278,7 @@ impl core::fmt::Debug for TunCaller<'_> {
         f.debug_struct("TunCaller")
             .field("net_ns_id", &self.net_ns_id)
             .field("net_admin", &self.net_admin)
+            .field("init_net_admin", &self.init_net_admin)
             .field("euid", &self.euid)
             .finish_non_exhaustive()
     }
@@ -1071,6 +1305,14 @@ pub fn tun_set_iff(
     flags: u16,
     caller: &TunCaller<'_>,
 ) -> Result<(u64, String), i32> {
+    if flags & IFF_NAPI_FRAGS != 0 {
+        if !caller.init_net_admin {
+            return Err(EPERM);
+        }
+        if flags & IFF_NAPI == 0 || flags & (IFF_TUN | IFF_TAP) != IFF_TAP {
+            return Err(EINVAL);
+        }
+    }
     let _rtnl = crate::rtnl::rtnl_lock();
     if let Some(dev) = iface::dev_get_by_name(caller.net_ns_id, name_template) {
         return tun_attach(&dev.name, flags, caller);
@@ -1079,11 +1321,6 @@ pub fn tun_set_iff(
         return Err(EPERM);
     }
     let kind = validate_flags(flags).map_err(|_| EINVAL)?;
-    if flags & IFF_VNET_HDR != 0 {
-        // No virtio-net header datapath yet; refuse rather than
-        // silently misframe.
-        return Err(EOPNOTSUPP);
-    }
     let template = if name_template.is_empty() {
         match kind {
             TunKind::Tun => "tun%d",
@@ -1120,10 +1357,18 @@ pub fn tun_set_iff(
         None,
         String::new(),
     );
+    // `tun_net_init`: a tagged frame has the same offloads as any other.
     iface::set_offloads(&name, crate::OffloadCapabilities::default());
+    crate::vlan::set_vlan_features(
+        &name,
+        crate::vlan::NETIF_F_CSUM_MASK | crate::vlan::NETIF_F_TSO_BOTH,
+    );
+    // What a file with `IFF_NAPI` writes goes through it.
+    let _ = iface::set_software_gro(&name, true);
     // `tun_setup`: "We prefer our own queue length".
     let _ = iface::change_tx_queue_len(&name, TUN_READQ_SIZE);
-    iface::set_link_metadata(&name, true, None, None);
+    let carrier = flags & IFF_NO_CARRIER == 0;
+    iface::set_link_metadata(&name, carrier, None, None);
     let txq = new_txq();
     {
         let mut g = DEVS.lock();
@@ -1136,6 +1381,12 @@ pub fn tun_set_iff(
             owner: INVALID_ID,
             group: INVALID_ID,
             files: TcbVec::new(),
+            disabled: TcbVec::new(),
+            carrier,
+            vnet_hdr_sz: vnet_hdr::HDR_LEN,
+            vnet_le: false,
+            vnet_be: false,
+            offloads: TunOffloads::default(),
             ring_size: TUN_READQ_SIZE as usize,
             txqs: TcbVec::new(),
             tx: None,
@@ -1146,12 +1397,7 @@ pub fn tun_set_iff(
             steering_prog: None,
             flows: TcbMap::new(),
         };
-        dev.files.push(TunFile {
-            id: file,
-            ring: TcbDeque::new(),
-            cons_cnt: 0,
-            nofilter: false,
-        });
+        dev.files.push(TunFile::new(file, flags, false));
         dev.txqs.push(txq);
         g.push(dev);
         NR_DEVS.store(g.len(), Ordering::Release);
@@ -1208,9 +1454,6 @@ fn tun_attach(name: &str, flags: u16, caller: &TunCaller<'_>) -> Result<(u64, St
     if tun_not_capable(owner, group, caller) {
         return Err(EPERM);
     }
-    if flags & IFF_VNET_HDR != 0 {
-        return Err(EOPNOTSUPP);
-    }
     let file = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let txq = new_txq();
     let woken = {
@@ -1219,24 +1462,16 @@ fn tun_attach(name: &str, flags: u16, caller: &TunCaller<'_>) -> Result<(u64, St
         if flags & IFF_MULTI_QUEUE == 0 && !dev.files.is_empty() {
             return Err(EBUSY);
         }
-        if dev.files.len() >= MAX_TAP_QUEUES {
+        if dev.files.len() + dev.disabled.len() >= MAX_TAP_QUEUES {
             return Err(E2BIG);
         }
-        if dev.files.is_empty() {
+        if dev.files.is_empty() && dev.disabled.is_empty() {
             // The first queue says how the device's packets are framed.
             dev.flags = flags;
         }
-        let queue = dev.files.len();
-        dev.files.push(TunFile {
-            id: file,
-            ring: TcbDeque::new(),
-            cons_cnt: 0,
-            nofilter: flags & IFF_NOFILTER != 0,
-        });
-        if dev.txqs.len() == queue {
-            dev.txqs.push(txq);
-        }
-        dev.force_wake(queue)
+        dev.carrier = flags & IFF_NO_CARRIER == 0;
+        let file = TunFile::new(file, flags, flags & IFF_NOFILTER != 0);
+        dev.occupy(file, txq)
     };
     publish_queues(cookie);
     if let Some(txq) = woken {
@@ -1262,25 +1497,29 @@ pub fn tun_flags(id: u64) -> Option<u16> {
     if dev.persist {
         flags |= IFF_PERSIST;
     }
-    if dev.files[queue].nofilter || dev.cbpf_prog.is_none() {
+    if queue.is_none() {
+        flags |= IFF_DETACH_QUEUE;
+    }
+    let mut files = dev.files.iter().chain(dev.disabled.iter());
+    if dev.cbpf_prog.is_none() || files.any(|file| file.id == id && file.nofilter) {
         flags |= IFF_NOFILTER;
     }
     Some(flags)
 }
 
-/// `netif_carrier_on` for a device with a file attached, `netif_carrier_off`
-/// for one without. `DEVS` is not held while the change is announced, so it is
-/// made again when files came or went meanwhile: the last change matches.
+/// `netif_carrier_on` and `netif_carrier_off`. `DEVS` is not held while the
+/// change is announced, so it is
+/// made again when another came meanwhile: the last one matches.
 fn update_carrier(cookie: u64) {
-    let attached = || {
+    let wanted = || {
         DEVS.lock()
             .iter()
             .find(|d| d.cookie == cookie)
-            .map(|d| (String::from(d.name.as_str()), !d.files.is_empty()))
+            .map(|d| (String::from(d.name.as_str()), d.carrier))
     };
-    while let Some((name, carrier)) = attached() {
+    while let Some((name, carrier)) = wanted() {
         iface::set_link_metadata(&name, carrier, None, None);
-        if attached().is_none_or(|(_, now)| now == carrier) {
+        if wanted().is_none_or(|(_, now)| now == carrier) {
             return;
         }
     }
@@ -1298,35 +1537,31 @@ fn unregister_device(name: &str) {
 /// its queue goes, and with the last one the device, or the carrier of a
 /// persistent one.
 pub fn tun_detach(id: u64) {
-    let (cookie, woken, gone) = {
+    let (cookie, file, woken, gone) = {
         let mut g = DEVS.lock();
         let Some((dev, queue)) = by_file(&mut g, id) else {
             return;
         };
         let cookie = dev.cookie;
-        // The last file takes over the queue, with what waits for it. The
-        // packets of this one go.
-        drop(dev.files.swap_remove(queue));
-        let last = dev.files.len();
-        dev.flows.retain(|_, (at, _)| usize::from(*at) != last);
-        if let Some(file) = dev.files.get_mut(queue) {
-            file.cons_cnt = 0;
-        }
-        // The queue goes on if its new file has nothing to read, and the queue
-        // that is no more gets rid of what its qdisc holds.
-        let goes_on = dev.files.get(queue).is_none_or(|file| file.ring.is_empty());
-        let woken = [
-            goes_on.then(|| dev.force_wake(queue)).flatten(),
-            dev.force_wake(last),
-        ];
-        let ends = last == 0 && !dev.persist;
-        let gone = ends
+        let (file, woken) = match queue {
+            Some(queue) => {
+                let (file, woken) = dev.vacate(queue);
+                (Some(file), woken)
+            }
+            None => {
+                let at = dev.disabled.iter().position(|file| file.id == id);
+                (at.map(|at| dev.disabled.swap_remove(at)), [None, None])
+            }
+        };
+        let gone = dev
+            .left()
             .then(|| g.iter().position(|d| d.cookie == cookie))
             .flatten()
             .map(|at| g.remove(at));
         NR_DEVS.store(g.len(), Ordering::Release);
-        (cookie, woken, gone)
+        (cookie, file, woken, gone)
     };
+    drop(file);
     for txq in woken.iter().flatten() {
         txq.run_wakeups();
     }
@@ -1337,6 +1572,108 @@ pub fn tun_detach(id: u64) {
             update_carrier(cookie);
         }
     }
+}
+
+/// `TUNSETQUEUE`: with `IFF_DETACH_QUEUE` the file `id` gives its queue up and
+/// stays with its device, with `IFF_ATTACH_QUEUE` it gets one again. Only a
+/// file of a multi-queue device can; -EINVAL when there is nothing to change.
+pub fn tun_set_queue(id: u64, flags: u16) -> Result<(), i32> {
+    let _rtnl = crate::rtnl::rtnl_lock();
+    let txq = new_txq();
+    let (cookie, name, woken) = {
+        let mut g = DEVS.lock();
+        let (dev, queue) = by_file(&mut g, id).ok_or(EINVAL)?;
+        let woken = if flags & IFF_ATTACH_QUEUE != 0 {
+            let at = dev.disabled.iter().position(|file| file.id == id);
+            let mut file = dev.disabled.swap_remove(at.ok_or(EINVAL)?);
+            file.nofilter = false;
+            [dev.occupy(file, txq), None]
+        } else {
+            let may = flags & IFF_DETACH_QUEUE != 0 && dev.flags & IFF_MULTI_QUEUE != 0;
+            let queue = queue.filter(|_| may).ok_or(EINVAL)?;
+            let (mut file, woken) = dev.vacate(queue);
+            // `tun_queue_purge`.
+            while file.ring.pop_front().is_some() {}
+            dev.disabled.push(file);
+            woken
+        };
+        (dev.cookie, String::from(dev.name.as_str()), woken)
+    };
+    publish_queues(cookie);
+    for txq in woken.iter().flatten() {
+        txq.run_wakeups();
+    }
+    // `netdev_state_change`.
+    if let Some(dev) = iface::lookup(&name).filter(|dev| dev.link_up) {
+        nn::call_netdevice_notifiers(nn::NETDEV_CHANGE, &dev);
+        netlink_route::rtmsg_ifinfo(dev.net_ns_id, &name, netlink_route::RTM_NEWLINK);
+    }
+    Ok(())
+}
+
+/// `TUNSETCARRIER`. A device none of whose files has a queue gets no carrier
+/// (-EPERM).
+pub fn tun_set_carrier(id: u64, carrier: bool) -> Result<(), i32> {
+    let _rtnl = crate::rtnl::rtnl_lock();
+    let cookie = {
+        let mut g = DEVS.lock();
+        let (dev, _) = by_file(&mut g, id).ok_or(EBADFD)?;
+        if carrier && dev.files.is_empty() {
+            return Err(EPERM);
+        }
+        dev.carrier = carrier;
+        dev.cookie
+    };
+    update_carrier(cookie);
+    Ok(())
+}
+
+/// `TUNSETOFFLOAD`: what the readers of the device can do themselves, as
+/// `TUN_F_*`.
+pub fn tun_set_offload(id: u64, arg: u64) -> Result<(), i32> {
+    let _rtnl = crate::rtnl::rtnl_lock();
+    let (name, offloads) = {
+        let mut g = DEVS.lock();
+        let (dev, _) = by_file(&mut g, id).ok_or(EBADFD)?;
+        let offloads = TunOffloads::new(arg)?;
+        dev.offloads = offloads;
+        (String::from(dev.name.as_str()), offloads)
+    };
+    // `netdev_update_features`.
+    iface::set_offloads(&name, offloads.capabilities());
+    Ok(())
+}
+
+/// The half of `tun_vnet_ioctl` that answers: `TUNGETVNETHDRSZ`,
+/// `TUNGETVNETLE` and `TUNGETVNETBE`. Any other `cmd` is -EINVAL.
+pub fn tun_get_vnet(id: u64, cmd: u64) -> Result<i32, i32> {
+    let mut g = DEVS.lock();
+    let (dev, _) = by_file(&mut g, id).ok_or(EBADFD)?;
+    match cmd {
+        TUNGETVNETHDRSZ => Ok(dev.vnet_hdr_sz as i32),
+        TUNGETVNETLE => Ok(i32::from(dev.vnet_le)),
+        TUNGETVNETBE => Ok(i32::from(dev.vnet_be)),
+        _ => Err(EINVAL),
+    }
+}
+
+/// The other half: `TUNSETVNETHDRSZ`, which takes no length that a
+/// `struct virtio_net_hdr` does not fit in, `TUNSETVNETLE` and `TUNSETVNETBE`.
+pub fn tun_set_vnet(id: u64, cmd: u64, value: i32) -> Result<(), i32> {
+    let mut g = DEVS.lock();
+    let (dev, _) = by_file(&mut g, id).ok_or(EBADFD)?;
+    match cmd {
+        TUNSETVNETHDRSZ => {
+            dev.vnet_hdr_sz = usize::try_from(value)
+                .ok()
+                .filter(|size| (vnet_hdr::HDR_LEN..=MAX_VNET_HDR).contains(size))
+                .ok_or(EINVAL)?;
+        }
+        TUNSETVNETLE => dev.vnet_le = value != 0,
+        TUNSETVNETBE => dev.vnet_be = value != 0,
+        _ => return Err(EINVAL),
+    }
+    Ok(())
 }
 
 /// `default_device_exit_batch`: the tun/tap devices of a network namespace
@@ -1378,7 +1715,7 @@ pub fn tun_delete(name: &str) -> Result<(), i32> {
 /// attached as `id`.
 pub fn tun_set_persist(id: u64, persist: bool) -> Result<(), i32> {
     let mut g = DEVS.lock();
-    let (dev, _) = by_file(&mut g, id).ok_or(ENODEV)?;
+    let (dev, _) = by_file(&mut g, id).ok_or(EBADFD)?;
     dev.persist = persist;
     Ok(())
 }
@@ -1386,7 +1723,7 @@ pub fn tun_set_persist(id: u64, persist: bool) -> Result<(), i32> {
 /// `owner` and `group` are ids of the initial user namespace.
 pub fn tun_set_owner_group(id: u64, owner: Option<u32>, group: Option<u32>) -> Result<(), i32> {
     let mut g = DEVS.lock();
-    let (dev, _) = by_file(&mut g, id).ok_or(ENODEV)?;
+    let (dev, _) = by_file(&mut g, id).ok_or(EBADFD)?;
     if let Some(owner) = owner {
         dev.owner = owner;
     }
@@ -1412,10 +1749,10 @@ fn tun_xmit_ctx(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> Result<(), ()
 fn tun_hard_start_xmit(
     cookie: u64,
     frame: &[u8],
-    _meta: crate::TxMeta,
+    meta: crate::TxMeta,
     _info: iface::TxSkbInfo,
 ) -> Result<(), ()> {
-    tun_net_xmit(cookie, tun_select_queue(cookie, frame), frame)
+    tun_net_xmit(cookie, tun_select_queue(cookie, frame), frame, &meta)
 }
 
 /// `__skb_get_hash_symmetric` of a frame with its Ethernet header.
@@ -1469,14 +1806,45 @@ fn tun_select_queue(cookie: u64, frame: &[u8]) -> u16 {
         .map_or(0, |dev| dev.flow_queue(hash))
 }
 
-/// `tun_net_xmit`: run the filters, and queue what they leave of the frame for
-/// the reader of `queue`. `Err` when the frame is dropped.
-fn tun_net_xmit(cookie: u64, queue: u16, frame: &[u8]) -> Result<(), ()> {
+/// `validate_xmit_skb` and then `tun_net_xmit`: what `meta` leaves to the
+/// device and the readers of this one cannot do is done first. `Err` when the
+/// frame, or a segment of it, is dropped.
+fn tun_net_xmit(cookie: u64, queue: u16, frame: &[u8], meta: &crate::TxMeta) -> Result<(), ()> {
     if !active() || frame.len() < crate::pkt::ETH_HDR_LEN {
         return Err(());
     }
+    let _stack = crate::crossing::into_stack();
+    let tagged = meta.vlan_tag.map(|tci| crate::vlan_reinsert(frame, tci));
+    let frame = tagged.as_deref().unwrap_or(frame);
+    let offload = Offload::of_tx(frame, meta)?;
+    let can = {
+        let g = DEVS.lock();
+        g.iter().find(|d| d.cookie == cookie).ok_or(())?.offloads
+    };
+    if let Some(gso) = offload.gso.filter(|gso| !can.takes(gso)) {
+        let mut result = Ok(());
+        let protocol = crate::raw_sock::tx_protocol(frame);
+        let l3 = crate::pkt::ETH_HDR_LEN;
+        gso::segment(frame, l3, protocol, &gso, &mut |segment| {
+            let queued = tun_queue_frame(cookie, queue, &segment, Offload::default());
+            result = result.and(queued);
+        })
+        .ok_or(())?;
+        return result;
+    }
+    if let Some(csum) = offload.csum.filter(|_| !can.csum) {
+        let mut whole = frame.to_vec();
+        gso::complete_checksum(&mut whole, csum);
+        return tun_queue_frame(cookie, queue, &whole, Offload::default());
+    }
+    tun_queue_frame(cookie, queue, frame, offload)
+}
+
+/// `tun_net_xmit`: run the filters, and queue what they leave of the frame for
+/// the reader of `queue`. `Err` when the frame is dropped.
+fn tun_queue_frame(cookie: u64, queue: u16, frame: &[u8], offload: Offload) -> Result<(), ()> {
     let queue = usize::from(queue);
-    let (kind, flags, name, txflt, classic, ebpf) = {
+    let (kind, name, txflt, classic, ebpf) = {
         let g = DEVS.lock();
         let dev = g.iter().find(|d| d.cookie == cookie).ok_or(())?;
         // Dropped with no file attached to take it.
@@ -1484,7 +1852,6 @@ fn tun_net_xmit(cookie: u64, queue: u16, frame: &[u8]) -> Result<(), ()> {
         let classic = dev.cbpf_prog.clone().filter(|_| !file.nofilter);
         (
             dev.kind,
-            dev.flags,
             dev.name.clone(),
             dev.txflt,
             classic,
@@ -1532,22 +1899,17 @@ fn tun_net_xmit(cookie: u64, queue: u16, frame: &[u8]) -> Result<(), ()> {
         }
         data = &data[..data.len().min(keep as usize)];
     }
-    let packet = with_shared_alloc(|| {
-        if kind == TunKind::Tap || flags & IFF_NO_PI != 0 {
-            data.to_vec()
-        } else {
-            let pi = PacketInfo {
-                flags: 0,
-                proto: protocol,
-            };
-            [&pi.encode()[..], data].concat()
-        }
-    });
+    let packet = TunPacket {
+        protocol,
+        data: with_shared_alloc(|| data.to_vec()),
+        offload: offload.moved(-(start as isize)).cut_to(data.len()),
+    };
     let mut g = DEVS.lock();
     let dev = g.iter_mut().find(|d| d.cookie == cookie).ok_or(())?;
     let size = dev.ring_size;
     let file = dev.files.get_mut(queue).ok_or(())?;
     let room = file.ring.len() < size;
+    let was_empty = file.ring.is_empty();
     if room {
         file.ring.push_back(packet);
     }
@@ -1558,11 +1920,15 @@ fn tun_net_xmit(cookie: u64, queue: u16, frame: &[u8]) -> Result<(), ()> {
             txq.stop();
         }
     }
-    if room {
-        Ok(())
-    } else {
-        Err(())
+    drop(g);
+    if !room {
+        return Err(());
     }
+    // `sk_data_ready`: a reader sleeps only while its ring is empty.
+    if was_empty {
+        crate::readiness::notify(0);
+    }
+    Ok(())
 }
 
 /// The transmit side of a device with `IFF_BACKPRESSURE`, with a qdisc before
@@ -1607,27 +1973,28 @@ impl TxBackpressure for TunTx {
         &self,
         q: u16,
         frame: crate::Frame,
-        _meta: crate::TxMeta,
+        meta: crate::TxMeta,
     ) -> Result<(), (TxRefusal, Option<crate::Frame>)> {
         if self.tx_queue(q).is_some_and(|txq| txq.is_stopped()) {
             return Err((TxRefusal::Busy, Some(frame)));
         }
         // `skb_orphan`: the frame, and the sender's charge with it, goes when
         // the packet is copied.
-        tun_net_xmit(self.cookie, q, frame.payload()).map_err(|()| (TxRefusal::Dropped, None))
+        tun_net_xmit(self.cookie, q, frame.payload(), &meta)
+            .map_err(|()| (TxRefusal::Dropped, None))
     }
 
     fn try_xmit_copy(
         &self,
         q: u16,
         frame: &[u8],
-        _meta: crate::TxMeta,
+        meta: crate::TxMeta,
         _charge: Option<TxCharge>,
     ) -> Result<(), TxRefusal> {
         if self.tx_queue(q).is_some_and(|txq| txq.is_stopped()) {
             return Err(TxRefusal::Busy);
         }
-        tun_net_xmit(self.cookie, q, frame).map_err(|()| TxRefusal::Dropped)
+        tun_net_xmit(self.cookie, q, frame, &meta).map_err(|()| TxRefusal::Dropped)
     }
 
     fn tx_uses_picked_queue(&self) -> bool {
@@ -1638,6 +2005,10 @@ impl TxBackpressure for TunTx {
 /// `tun_device_event`: the rings follow `dev->tx_queue_len`. What no longer
 /// fits is dropped, the oldest packets stay (`ptr_ring_resize_multiple_bh`).
 fn tun_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
+    if event == nn::NETDEV_UP && is_tun(&info.dev.name) {
+        // `tun_sock_write_space`: a file can write now.
+        crate::readiness::notify(0);
+    }
     if event != nn::NETDEV_CHANGE_TX_QUEUE_LEN || !active() {
         return nn::NOTIFY_DONE;
     }
@@ -1677,7 +2048,7 @@ fn ensure_notifier() {
 /// The tap that the file `id` is attached to: the filters by address and by
 /// classic program are for taps only (-EINVAL).
 fn tap_by_file(devs: &mut TcbVec<TunDev>, id: u64) -> Result<&mut TunDev, i32> {
-    let (dev, _) = by_file(devs, id).ok_or(ENODEV)?;
+    let (dev, _) = by_file(devs, id).ok_or(EBADFD)?;
     if dev.kind != TunKind::Tap {
         return Err(EINVAL);
     }
@@ -1739,7 +2110,7 @@ pub fn tun_set_ebpf(
 ) -> Result<(), i32> {
     let old = {
         let mut g = DEVS.lock();
-        let (dev, _) = by_file(&mut g, id).ok_or(ENODEV)?;
+        let (dev, _) = by_file(&mut g, id).ok_or(EBADFD)?;
         let slot = if steering {
             &mut dev.steering_prog
         } else {
@@ -1751,89 +2122,274 @@ pub fn tun_set_ebpf(
     Ok(())
 }
 
-/// Chardev read: one queued packet (`tun_do_read`), -EAGAIN when
-/// empty. A packet larger than `buf` is truncated as Linux does
-/// (the rest is dropped).
-pub fn tun_read(id: u64, buf: &mut [u8]) -> Result<usize, i32> {
-    let (packet, woken) = {
+/// Chardev read: one queued packet (`tun_do_read`), with what stands before it,
+/// for a buffer of `max` bytes; -EAGAIN when there is none. The end of a packet
+/// that does not fit is lost, as in Linux, and the whole packet if the buffer
+/// is too short even for the headers (-EINVAL).
+pub fn tun_recv(id: u64, max: usize) -> Result<Vec<u8>, i32> {
+    let (packet, framing, woken) = {
         let mut g = DEVS.lock();
-        let (dev, queue) = by_file(&mut g, id).ok_or(ENODEV)?;
+        let (dev, queue) = by_file(&mut g, id).ok_or(EBADFD)?;
+        if max == 0 {
+            return Ok(Vec::new());
+        }
+        // Nothing comes for a file without a queue.
+        let queue = queue.ok_or(EAGAIN)?;
         let packet = dev.files[queue].ring.pop_front().ok_or(EAGAIN)?;
-        (packet, dev.consumed(queue))
+        (packet, dev.framing(), dev.consumed(queue))
     };
-    let n = packet.len().min(buf.len());
-    buf[..n].copy_from_slice(&packet[..n]);
     if let Some(txq) = woken {
         txq.run_wakeups();
     }
-    Ok(n)
+    with_shared_alloc(|| put_user(&packet, framing, max))
 }
 
-/// Whether packets are queued for the file `id` (poll readiness).
-pub fn tun_readable(id: u64) -> bool {
-    active()
-        && by_file(&mut DEVS.lock(), id)
-            .is_some_and(|(dev, queue)| !dev.files[queue].ring.is_empty())
+/// [`tun_recv`] into `buf`.
+pub fn tun_read(id: u64, buf: &mut [u8]) -> Result<usize, i32> {
+    let packet = tun_recv(id, buf.len())?;
+    buf[..packet.len()].copy_from_slice(&packet);
+    Ok(packet.len())
+}
+
+/// `tun_put_user`.
+fn put_user(packet: &TunPacket, framing: Framing, max: usize) -> Result<Vec<u8>, i32> {
+    let mut total = packet.data.len() + framing.vnet.map_or(0, |(size, _)| size);
+    if framing.pi {
+        total += 4;
+    }
+    let mut out = Vec::with_capacity(total.min(max));
+    if framing.pi {
+        if max < 4 {
+            return Err(EINVAL);
+        }
+        let pi = PacketInfo {
+            flags: if max < total { TUN_PKT_STRIP } else { 0 },
+            proto: packet.protocol,
+        };
+        out.extend_from_slice(&pi.encode());
+    }
+    if let Some((size, little)) = framing.vnet {
+        if max - out.len() < size {
+            return Err(EINVAL);
+        }
+        let hdr = VnetHdr::of(&packet.offload).ok_or(EINVAL)?;
+        let end = out.len() + size;
+        out.extend_from_slice(&hdr.encode(little));
+        out.resize(end, 0);
+    }
+    let room = max - out.len();
+    out.extend_from_slice(&packet.data[..packet.data.len().min(room)]);
+    Ok(out)
+}
+
+/// `tun_chr_poll`: whether a packet waits for the file `id`, and whether one
+/// that it writes would be taken, which takes a device that is up. `None` once
+/// the device is gone (`EPOLLERR`).
+pub fn tun_poll(id: u64) -> Option<(bool, bool)> {
+    let (name, readable) = {
+        let mut g = DEVS.lock();
+        let (dev, queue) = by_file(&mut g, id)?;
+        let readable = queue.is_some_and(|queue| !dev.files[queue].ring.is_empty());
+        (dev.name.clone(), readable)
+    };
+    let writable = iface::lookup(&name).is_some_and(|dev| dev.link_up);
+    Some((readable, writable))
 }
 
 /// Chardev write: inject one packet as a received frame
-/// (`tun_get_user` → `netif_rx`).
+/// (`tun_get_user` → `netif_receive_skb`).
 pub fn tun_write(id: u64, packet: &[u8]) -> Result<usize, i32> {
-    let (name, kind, flags, learn) = {
+    tun_write_parts(id, packet, &[packet.len()])
+}
+
+/// `tun_napi_alloc_frags`: whether the buffers `parts` of a write, of which the
+/// first `skip` bytes are no part of the frame, can be the fragments of one.
+fn check_fragments(parts: &[usize], mut skip: usize) -> Result<(), i32> {
+    let mut frags = parts.iter().copied().skip_while(|part| {
+        let before = *part <= skip && skip != 0;
+        if before {
+            skip -= *part;
+        }
+        before
+    });
+    // The first one is the linear part, however long.
+    let Some(first) = frags.next() else {
+        return Ok(());
+    };
+    let rest: Vec<usize> = frags.collect();
+    let len = first - skip + rest.iter().sum::<usize>();
+    if rest.len() >= MAX_FRAGS_PARTS || len > MAX_FRAGS_LEN {
+        return Err(EMSGSIZE);
+    }
+    if rest.iter().any(|part| *part == 0 || *part > MAX_FRAG) {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// [`tun_write`] of a packet that came in buffers of the lengths `parts`.
+pub fn tun_write_parts(id: u64, packet: &[u8], parts: &[usize]) -> Result<usize, i32> {
+    let _stack = crate::crossing::into_stack();
+    let (name, kind, framing, queue, napi, frags, learn) = {
         let mut g = DEVS.lock();
-        let (dev, _) = by_file(&mut g, id).ok_or(ENODEV)?;
+        let (dev, queue) = by_file(&mut g, id).ok_or(EBADFD)?;
+        let mut files = dev.files.iter().chain(dev.disabled.iter());
+        let file = files.find(|file| file.id == id).ok_or(EBADFD)?;
         // Which file a flow belongs to matters with more than one, and unless
         // a program chooses it.
-        let learn = dev.files.len() > 1 && dev.steering_prog.is_none();
-        (dev.name.clone(), dev.kind, dev.flags, learn)
+        let learn = dev.files.len() > 1 && dev.steering_prog.is_none() && queue.is_some();
+        (
+            dev.name.clone(),
+            dev.kind,
+            dev.framing(),
+            queue,
+            file.napi,
+            file.napi_frags,
+            learn,
+        )
     };
     let name = name.as_str();
-    let frame: Vec<u8> = match kind {
-        TunKind::Tap => {
-            if packet.len() < crate::pkt::ETH_HDR_LEN {
-                return Err(EINVAL);
-            }
-            packet.to_vec()
+    let mut data = packet;
+    let mut protocol = None;
+    if framing.pi {
+        protocol = Some(PacketInfo::decode(data).ok_or(EINVAL)?.proto);
+        data = &data[4..];
+    }
+    let mut hdr = VnetHdr::default();
+    let mut tunnels = false;
+    if let Some((size, little)) = framing.vnet {
+        let (raw, rest) = data.split_at_checked(size).ok_or(EINVAL)?;
+        // `tun_vnet_hdr_guest_features`.
+        tunnels = size >= vnet_hdr::TUNNEL_HDR_LEN;
+        let known = if tunnels {
+            vnet_hdr::TUNNEL_HDR_LEN
+        } else {
+            vnet_hdr::HDR_LEN
+        };
+        let mut whole = [0u8; vnet_hdr::TUNNEL_HDR_LEN];
+        whole[..known].copy_from_slice(&raw[..known]);
+        hdr = VnetHdr::parse(&whole, little);
+        data = rest;
+        if hdr.header_len() > data.len() {
+            return Err(EINVAL);
         }
-        TunKind::Tun => {
-            let (proto, ip) = if flags & IFF_NO_PI != 0 {
-                if packet.is_empty() {
-                    return Err(EINVAL);
-                }
-                let proto = match packet[0] >> 4 {
-                    4 => 0x0800,
-                    6 => 0x86dd,
-                    _ => return Err(EINVAL),
-                };
-                (proto, packet)
-            } else {
-                let pi = PacketInfo::decode(packet).ok_or(EINVAL)?;
-                (pi.proto, &packet[4..])
-            };
-            if ip.len() > 65535 {
-                return Err(EMSGSIZE);
-            }
-            let mac = iface::lookup(name).map_or([0; 6], |d| d.mac);
-            let mut frame = Vec::with_capacity(crate::pkt::ETH_HDR_LEN + ip.len());
-            frame.extend_from_slice(&mac);
+    }
+    let l2 = crate::pkt::ETH_HDR_LEN;
+    if kind == TunKind::Tap && (data.len() < l2 || (1..l2).contains(&hdr.header_len())) {
+        return Err(EINVAL);
+    }
+
+    let dropped = |errno: i32| {
+        iface::note_rx_drop(name, 1);
+        errno
+    };
+    if frags {
+        check_fragments(parts, packet.len() - data.len()).map_err(dropped)?;
+    }
+    let longest = match kind {
+        TunKind::Tap => l2 + 8 + MAX_PACKET,
+        TunKind::Tun => MAX_PACKET,
+    };
+    if data.len() > longest {
+        return Err(dropped(EMSGSIZE));
+    }
+    let protocol = match (kind, protocol) {
+        (TunKind::Tap, _) => None,
+        (TunKind::Tun, Some(protocol)) => Some(protocol),
+        (TunKind::Tun, None) => Some(vnet_hdr::ip_ethertype(data).ok_or_else(|| dropped(EINVAL))?),
+    };
+    // Linux counts these as `rx_frame_errors`.
+    let Some(offload) = hdr.offload(data, protocol, tunnels) else {
+        iface::note_rx_errors(name, 1);
+        return Err(EINVAL);
+    };
+    let Some(mut dev) = iface::lookup(name).filter(|dev| dev.link_up) else {
+        return Err(dropped(EIO));
+    };
+    if napi && queue.is_none() {
+        return Err(EBUSY);
+    }
+
+    let (mut frame, offload) = match protocol {
+        None => (data.to_vec(), offload),
+        Some(protocol) => {
+            let mut frame = Vec::with_capacity(l2 + data.len());
+            frame.extend_from_slice(&dev.mac);
             frame.extend_from_slice(&[0x02, 0, 0, 0, 0, 1]);
-            frame.extend_from_slice(&proto.to_be_bytes());
-            frame.extend_from_slice(ip);
-            frame
+            frame.extend_from_slice(&protocol.to_be_bytes());
+            frame.extend_from_slice(data);
+            (frame, offload.moved(l2 as isize))
         }
     };
-    if iface::lookup(name).is_some_and(|d| d.link_up) {
-        let mut buf = frame;
-        let hash = if learn { flow_hash(&buf) } else { 0 };
-        iface::on_native_rx_frame(name, &mut buf);
-        if hash != 0 {
-            let mut g = DEVS.lock();
-            if let Some((dev, queue)) = by_file(&mut g, id) {
-                dev.flow_update(hash, queue);
-            }
+    let hash = if learn { flow_hash(&frame) } else { 0 };
+    let queue = queue.map(|queue| queue as u16);
+    let multicast = kind == TunKind::Tap && frame[0] & 1 != 0 && !frame.starts_with(&[0xff; 6]);
+    if napi {
+        // `napi_schedule`: the round that is going on takes the packet, or one
+        // that starts here. A full queue has counted the drop.
+        let entry = crate::softnet::Entry::Napi { offload, queue };
+        if !crate::softnet::netif_rx(&dev, frame, entry) {
+            return Ok(packet.len());
+        }
+    } else {
+        dev.software_gro = false;
+        receive(&dev, &mut frame, &offload, queue);
+    }
+    iface::note_rx_frame(name, data.len() as u64, multicast);
+    if hash != 0 {
+        let mut g = DEVS.lock();
+        if let Some((dev, Some(queue))) = by_file(&mut g, id) {
+            dev.flow_update(hash, queue);
         }
     }
     Ok(packet.len())
+}
+
+/// `tun_napi_poll` for one packet: GRO merges the segments it is cut into, and
+/// what it holds at the end goes to the stack.
+pub(crate) fn napi_receive(
+    dev: &iface::NetIfaceSnapshot,
+    frame: &mut [u8],
+    offload: &Offload,
+    queue: Option<u16>,
+) {
+    receive(dev, frame, offload, queue);
+    if dev.software_gro {
+        crate::tcp_stack::gro_flush();
+    }
+}
+
+/// `netif_receive_skb` of a frame that `offload` was left to be done for. The
+/// stack has its frames whole, so it is done here. The checksum is not looked
+/// at again (`CHECKSUM_PARTIAL` is as good as verified).
+fn receive(dev: &iface::NetIfaceSnapshot, frame: &mut [u8], offload: &Offload, queue: Option<u16>) {
+    let enter = |frame: &mut [u8], csum_l4: bool| {
+        let meta = crate::RxMeta {
+            csum_l4,
+            ..crate::RxMeta::default()
+        };
+        crate::tcp_stack::rx_handler_meta(Some(dev), &dev.name, frame, &meta, queue, false);
+    };
+    let Some(gso) = &offload.gso else {
+        if let Some(csum) = offload.csum {
+            gso::complete_checksum(frame, csum);
+        }
+        return enter(frame, offload.csum.is_some());
+    };
+    // Each segment has a new IP header checksum, so that a wrong one has to be
+    // found before (`ip_rcv_core`).
+    let sound = gso::headers_of(frame)
+        .is_some_and(|at| at.v6 || crate::pkt::ip_checksum(&frame[at.l3..at.l4]) == 0);
+    let protocol = crate::raw_sock::tx_protocol(frame);
+    let l3 = crate::pkt::ETH_HDR_LEN;
+    let cut = || {
+        gso::segment(frame, l3, protocol, gso, &mut |mut segment| {
+            enter(&mut segment, true);
+        })
+    };
+    if !sound || cut().is_none() {
+        iface::note_rx_drop(&dev.name, 1);
+    }
 }
 
 /// Every tun/tap device, for tests.

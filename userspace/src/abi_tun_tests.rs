@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: drivers/net/tun.c (tun_set_iff, tun_not_capable,
-// tun_attach, __tun_detach, __tun_chr_ioctl).
+// tun_attach, __tun_detach, __tun_chr_ioctl, set_offload, tun_get_user,
+// tun_chr_poll) and drivers/net/tun_vnet.h (tun_vnet_ioctl).
 // Linux kernel credits: see LICENSES.md.
 
 //! Linux syscall ABI conformance — `/dev/net/tun`: who may create a tun/tap
@@ -85,6 +86,7 @@ impl Devices {
                     &narf_net::tun_pi::TunCaller {
                         net_ns_id: caller.net_ns_id,
                         net_admin: caller.net_admin,
+                        init_net_admin: caller.init_net_admin,
                         euid: caller.euid,
                         in_egroup: caller.in_egroup,
                     },
@@ -105,11 +107,17 @@ impl Devices {
                 };
                 narf_net::tun_pi::tun_set_ebpf(id, steering, program)
             },
-            read: narf_net::tun_pi::tun_read,
-            write: narf_net::tun_pi::tun_write,
+            read: narf_net::tun_pi::tun_recv,
+            write: narf_net::tun_pi::tun_write_parts,
+            max_write: narf_net::tun_pi::TUN_MAX_WRITE,
             set_persist: narf_net::tun_pi::tun_set_persist,
             set_owner_group: narf_net::tun_pi::tun_set_owner_group,
-            readable: narf_net::tun_pi::tun_readable,
+            poll: narf_net::tun_pi::tun_poll,
+            set_queue: narf_net::tun_pi::tun_set_queue,
+            set_carrier: narf_net::tun_pi::tun_set_carrier,
+            set_offload: narf_net::tun_pi::tun_set_offload,
+            get_vnet: narf_net::tun_pi::tun_get_vnet,
+            set_vnet: narf_net::tun_pi::tun_set_vnet,
         });
         Self
     }
@@ -359,6 +367,195 @@ fn smoke_abi_tun_features_and_filters() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/tun", smoke_abi_tun_features_and_filters);
+
+/// `TUNGETFEATURES` lists what `TUNSETIFF` takes; `TUNSETOFFLOAD`,
+/// `TUNSETCARRIER`, `TUNSETQUEUE` and the header's requests take their arguments
+/// as Linux does; and `IFF_NAPI_FRAGS` needs CAP_NET_ADMIN.
+fn smoke_abi_tun_header_offload_carrier_and_queue() -> TestResult {
+    const TUNGETFEATURES: u64 = 0x8004_54cf;
+    const TUNSETOFFLOAD: u64 = 0x4004_54d0;
+    const TUNGETVNETHDRSZ: u64 = 0x8004_54d7;
+    const TUNSETVNETHDRSZ: u64 = 0x4004_54d8;
+    const TUNSETQUEUE: u64 = 0x4004_54d9;
+    const TUNSETVNETLE: u64 = 0x4004_54dc;
+    const TUNGETVNETLE: u64 = 0x8004_54dd;
+    const TUNSETVNETBE: u64 = 0x4004_54de;
+    const TUNGETVNETBE: u64 = 0x8004_54df;
+    const TUNSETCARRIER: u64 = 0x4004_54e2;
+    const IFF_NAPI: u16 = 0x0010;
+    const IFF_NAPI_FRAGS: u16 = 0x0020;
+    const IFF_NO_CARRIER: u16 = 0x0040;
+    const IFF_ATTACH_QUEUE: u16 = 0x0200;
+    const IFF_DETACH_QUEUE: u16 = 0x0400;
+    const IFF_VNET_HDR: u16 = 0x4000;
+    with_setup(|| {
+        let _devices = Devices::none();
+        let set = |fd: u64, cmd: u64, value: i32| ioctl(fd, cmd, (&raw const value) as u64);
+        let get = |fd: u64, cmd: u64| {
+            let mut value = i32::MIN;
+            let result = ioctl(fd, cmd, (&raw mut value) as u64);
+            (result, value)
+        };
+        let set_queue = |fd: u64, flags: u16| {
+            let mut ifr = [0u8; 40];
+            ifr[16..18].copy_from_slice(&flags.to_ne_bytes());
+            ioctl(fd, TUNSETQUEUE, ifr.as_ptr() as u64)
+        };
+
+        let tap = open()?;
+        // IFF_TUN | IFF_TAP | IFF_NAPI | IFF_NAPI_FRAGS | IFF_NO_CARRIER |
+        // IFF_BACKPRESSURE | IFF_MULTI_QUEUE | IFF_NO_PI | IFF_ONE_QUEUE |
+        // IFF_VNET_HDR
+        if get(tap, TUNGETFEATURES) != (0, 0x71f3) {
+            return Err("TUNGETFEATURES");
+        }
+        if set(tap, TUNSETVNETHDRSZ, 12) != EBADFD
+            || get(tap, TUNGETVNETLE).0 != EBADFD
+            || ioctl(tap, TUNSETOFFLOAD, 1) != EBADFD
+            || set(tap, TUNSETCARRIER, 1) != EBADFD
+            || ioctl(tap, 0x4004_54ff, 0) != EBADFD
+            || set_queue(tap, IFF_DETACH_QUEUE) != EINVAL
+        {
+            return Err("a request on a file without a device");
+        }
+        let flags = IFF_TAP | IFF_NO_PI | IFF_VNET_HDR | IFF_MULTI_QUEUE | IFF_NO_CARRIER;
+        if set_iff(tap, "abivnet0", flags) != 0 {
+            return Err("IFF_VNET_HDR with IFF_NO_CARRIER");
+        }
+        let device = || narf_net::iface::lookup("abivnet0");
+        if get(tap, TUNGETVNETHDRSZ) != (0, 10)
+            || set(tap, TUNSETVNETHDRSZ, 9) != EINVAL
+            || set(tap, TUNSETVNETHDRSZ, -1) != EINVAL
+            || set(tap, TUNSETVNETHDRSZ, 12) != 0
+            || get(tap, TUNGETVNETHDRSZ) != (0, 12)
+        {
+            return Err("TUNSETVNETHDRSZ");
+        }
+        for (set_cmd, get_cmd) in [(TUNSETVNETLE, TUNGETVNETLE), (TUNSETVNETBE, TUNGETVNETBE)] {
+            if get(tap, get_cmd) != (0, 0)
+                || set(tap, set_cmd, 7) != 0
+                || get(tap, get_cmd) != (0, 1)
+                || set(tap, set_cmd, 0) != 0
+                || get(tap, get_cmd) != (0, 0)
+            {
+                return Err("the byte order of the header");
+            }
+        }
+        // TUN_F_CSUM | TUN_F_TSO4, and TUN_F_TSO4 alone.
+        if ioctl(tap, TUNSETOFFLOAD, 3) != 0
+            || !device().is_some_and(|dev| dev.offloads.tx_checksum)
+            || ioctl(tap, TUNSETOFFLOAD, 2) != EINVAL
+            || ioctl(tap, 0x4004_54ff, 0) != EINVAL
+        {
+            return Err("TUNSETOFFLOAD, or a request that is none");
+        }
+        let carrier = || device().map(|dev| dev.carrier);
+        if carrier() != Some(false)
+            || set(tap, TUNSETCARRIER, 1) != 0
+            || carrier() != Some(true)
+            || set(tap, TUNSETCARRIER, 0) != 0
+            || carrier() != Some(false)
+        {
+            return Err("IFF_NO_CARRIER or TUNSETCARRIER");
+        }
+        if set_queue(tap, IFF_ATTACH_QUEUE) != EINVAL
+            || set_queue(tap, IFF_DETACH_QUEUE) != 0
+            || set(tap, TUNSETCARRIER, 1) != EPERM
+            || set_queue(tap, IFF_ATTACH_QUEUE) != 0
+        {
+            return Err("TUNSETQUEUE");
+        }
+
+        become_user(1000, 1000);
+        let frags = IFF_TAP | IFF_NAPI | IFF_NAPI_FRAGS;
+        if try_iff("abivnet0", frags | IFF_MULTI_QUEUE)? != EPERM {
+            return Err("IFF_NAPI_FRAGS without CAP_NET_ADMIN");
+        }
+        become_root();
+        if try_iff("abivnet1", IFF_TAP | IFF_NAPI_FRAGS)? != EINVAL
+            || try_iff("abivnet1", frags)? != 0
+        {
+            return Err("IFF_NAPI_FRAGS with and without IFF_NAPI");
+        }
+        close(tap);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/tun",
+    smoke_abi_tun_header_offload_carrier_and_queue
+);
+
+/// Each `write` and `writev` is one packet, however long, or none: `EMSGSIZE`
+/// for one that is too long, `EIO` for a device that is down. `poll` says when
+/// a packet can be written, and `POLLERR` for a file without a device.
+fn smoke_abi_tun_writes_are_whole_packets() -> TestResult {
+    const EIO: i64 = -5;
+    const EMSGSIZE: i64 = -90;
+    const POLLIN: u16 = 1;
+    const POLLOUT: u16 = 4;
+    const POLLERR: u16 = 8;
+    /// The Ethernet header, two VLAN tags and the longest packet.
+    const LONG: usize = 14 + 8 + 65_535;
+    with_setup(|| {
+        let _devices = Devices::none();
+        let poll = |fd: u64| {
+            let mut pollfd = [0u8; 8];
+            pollfd[..4].copy_from_slice(&(fd as i32).to_ne_bytes());
+            pollfd[4..6].copy_from_slice(&(POLLIN | POLLOUT).to_ne_bytes());
+            let now = [0u64; 2];
+            let args = a4(pollfd.as_mut_ptr() as u64, 1, now.as_ptr() as u64, 0, 8);
+            let _ = sys(Syscall::Ppoll, args);
+            u16::from_ne_bytes([pollfd[6], pollfd[7]])
+        };
+        let mut packet = alloc::vec![0u8; LONG + 1];
+        packet[6] = 2;
+        packet[12..14].copy_from_slice(&0x88b5u16.to_be_bytes());
+        let write =
+            |fd: u64, len: usize| sys(Syscall::Write, a2(fd, packet.as_ptr() as u64, len as u64));
+
+        let tap = open()?;
+        if poll(tap) != POLLERR || write(tap, 60) != EBADFD {
+            return Err("a file without a device");
+        }
+        if set_iff(tap, "abiwrite0", IFF_TAP | IFF_NO_PI) != 0 {
+            return Err("root could not make a tap");
+        }
+        if poll(tap) & POLLOUT != 0 || write(tap, 60) != EIO {
+            return Err("a write to a device that is down is not EIO");
+        }
+        if !narf_net::iface::set_link_state("abiwrite0", true) || poll(tap) & POLLOUT == 0 {
+            return Err("a device that is up cannot be written to");
+        }
+        let count = || {
+            narf_net::iface::snapshot_counters()
+                .iter()
+                .find(|stats| stats.name == "abiwrite0")
+                .map_or(0, |stats| stats.rx_packets)
+        };
+        let before = count();
+        if write(tap, LONG) != LONG as i64 || count() != before + 1 {
+            return Err("a write of more than 64 KiB is not one packet");
+        }
+        let half = LONG / 2;
+        let iovecs = [
+            packet.as_ptr() as u64,
+            half as u64,
+            packet.as_ptr() as u64,
+            (LONG - half) as u64,
+        ];
+        let written = sys(Syscall::Writev, a2(tap, iovecs.as_ptr() as u64, 2));
+        if written != LONG as i64 || count() != before + 2 {
+            return Err("a writev of more than 64 KiB is not one packet");
+        }
+        if write(tap, LONG + 1) != EMSGSIZE || write(tap, 13) != EINVAL || count() != before + 2 {
+            return Err("a write that no packet can be");
+        }
+        close(tap);
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/tun", smoke_abi_tun_writes_are_whole_packets);
 
 /// `sock_net(&tfile->sk)`: a file works in the network namespace it was opened
 /// in, whoever uses it. The owner of a new namespace makes devices there and

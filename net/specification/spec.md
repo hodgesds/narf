@@ -4528,8 +4528,34 @@ on when half of the ring or all of it was read.
 program of `TUNATTACHFILTER` (taps only; not for a file attached with
 `IFF_NOFILTER`, which is the bit of `IFF_NO_PI`), and the socket-filter program of
 `TUNSETFILTEREBPF`. A program answers how many bytes are kept, 0 to drop.
-`TUNGETFEATURES` lists the `TUNSETIFF` flags there are. Not there: `IFF_VNET_HDR`
-(-EOPNOTSUPP), `IFF_NAPI`, `IFF_NO_CARRIER`, `TUNSETQUEUE`, `TUNSETOFFLOAD`.
+`TUNGETFEATURES` lists the `TUNSETIFF` flags there are.
+
+With `IFF_VNET_HDR` a `struct virtio_net_hdr` (`vnet_hdr`) stands before each
+packet, in the `TUNSETVNETHDRSZ` bytes (10 to 4096) and the byte order of
+`TUNSETVNETLE` / `TUNSETVNETBE`. `TUNSETOFFLOAD` says what the readers do
+themselves (`TunOffloads::new`: a bit that is unknown or lacks the one it builds on
+is -EINVAL). It sets the device's `OffloadCapabilities`; a frame that still asks for
+more than the readers take is cut (`gso::segment`) or summed before it is queued.
+A writer's header is held against the packet (`VnetHdr::offload`,
+`__virtio_net_hdr_to_skb` and `virtio_net_hdr_tnl_to_skb`): -EINVAL for a length,
+offset, kind or size that does not fit. What it leaves to be done is done before
+the stack has the packet, since no received frame here has work left: TCP and UDP
+segments, IP fragments of a UDP datagram, and both inside a UDP tunnel if the
+header has 24 bytes. LINUX-GAP: XDP therefore runs for each segment.
+
+What a file with `IFF_NAPI` writes goes through the backlog and software GRO, any
+other write straight to the stack. With `IFF_NAPI_FRAGS` too (a tap, and
+CAP_NET_ADMIN in the initial user namespace) each buffer of a `writev` past the
+first is a fragment of 1 to 4096 bytes, at most 17 of them. `tun_set_queue` takes a
+file's queue away and gives it one again; without one it reads nothing and keeps
+the device, and its writes are -EBUSY with `IFF_NAPI`. `IFF_NO_CARRIER` and
+`tun_set_carrier` set the carrier. A write to a device that is down is -EIO. The
+first packet of an empty ring wakes who waits for the file.
+
+LINUX-GAP, not there: `TUNSETIFINDEX`, `TUNGETSNDBUF` / `TUNSETSNDBUF`,
+`TUNSETLINK`, `TUNSETNOCSUM`, `TUNSETDEBUG`, `SIOCGIFHWADDR` / `SIOCSIFHWADDR` and
+`SIOCGSKNS` on the file (-EINVAL), and the sysfs files `tun_flags`, `owner` and
+`group`.
 
 `iface::try_register*` refuse a `%d` template whose name would pass `IFNAMSIZ`
 with -ENFILE.

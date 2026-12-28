@@ -276,6 +276,8 @@ pub struct TunIffCaller<'a> {
     pub net_ns_id: u64,
     /// `ns_capable(net->user_ns, CAP_NET_ADMIN)` for that namespace.
     pub net_admin: bool,
+    /// `capable(CAP_NET_ADMIN)`.
+    pub init_net_admin: bool,
     /// `cred->euid`.
     pub euid: u32,
     /// `in_egroup_p`.
@@ -287,6 +289,7 @@ impl core::fmt::Debug for TunIffCaller<'_> {
         f.debug_struct("TunIffCaller")
             .field("net_ns_id", &self.net_ns_id)
             .field("net_admin", &self.net_admin)
+            .field("init_net_admin", &self.init_net_admin)
             .field("euid", &self.euid)
             .finish_non_exhaustive()
     }
@@ -322,16 +325,31 @@ pub struct TunHooks {
     pub get_filter: fn(u64) -> Result<[u8; 16], i32>,
     /// `TUNSETSTEERINGEBPF` and `TUNSETFILTEREBPF`.
     pub set_ebpf: TunSetEbpfFn,
-    /// `tun_read(id, buf) -> bytes or errno` (EAGAIN when empty).
-    pub read: fn(u64, &mut [u8]) -> Result<usize, i32>,
-    /// `tun_write(id, packet) -> bytes or errno`.
-    pub write: fn(u64, &[u8]) -> Result<usize, i32>,
+    /// The next packet for the file, as a buffer of so many bytes gets it, in
+    /// shared memory (EAGAIN when there is none).
+    pub read: fn(u64, usize) -> Result<alloc::vec::Vec<u8>, i32>,
+    /// Take a packet that came in buffers of the given lengths.
+    pub write: fn(u64, &[u8], &[usize]) -> Result<usize, i32>,
+    /// No packet is longer than this with what stands before it.
+    pub max_write: usize,
     /// `tun_set_persist(id, on)`.
     pub set_persist: fn(u64, bool) -> Result<(), i32>,
     /// `tun_set_owner_group(id, owner, group)`.
     pub set_owner_group: SetOwnerGroupFn,
-    /// Readable check for poll.
-    pub readable: fn(u64) -> bool,
+    /// Whether the file can be read and written; `None` when its device is
+    /// gone.
+    pub poll: fn(u64) -> Option<(bool, bool)>,
+    /// `TUNSETQUEUE` with its `ifr_flags`.
+    pub set_queue: fn(u64, u16) -> Result<(), i32>,
+    /// `TUNSETCARRIER`.
+    pub set_carrier: fn(u64, bool) -> Result<(), i32>,
+    /// `TUNSETOFFLOAD` with its `TUN_F_*`.
+    pub set_offload: fn(u64, u64) -> Result<(), i32>,
+    /// `TUNGETVNETHDRSZ`, `TUNGETVNETLE` or `TUNGETVNETBE`, by the number of
+    /// the request.
+    pub get_vnet: fn(u64, u64) -> Result<i32, i32>,
+    /// `TUNSETVNETHDRSZ`, `TUNSETVNETLE` or `TUNSETVNETBE`.
+    pub set_vnet: fn(u64, u64, i32) -> Result<(), i32>,
 }
 
 static TUN_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<TunHooks>> =
@@ -351,14 +369,16 @@ fn tun_hooks() -> Result<TunHooks, FsError> {
 fn errno_to_fs(errno: i32) -> FsError {
     match errno {
         1 => FsError::OperationNotPermitted,
+        5 => FsError::Io(narf_block::BlockError::IOError),
         7 => FsError::ArgumentListTooLong,
         11 => FsError::WouldBlock,
         12 => FsError::OutOfMemory,
         19 => FsError::NoDevice,
         17 => FsError::AlreadyExists,
         16 => FsError::Busy,
+        77 => FsError::BadFileState,
         95 => FsError::Unsupported,
-        90 => FsError::FileTooLarge,
+        90 => FsError::MessageTooLong,
         _ => FsError::InvalidData,
     }
 }
@@ -489,6 +509,7 @@ impl DevTun {
             let caller = TunIffCaller {
                 net_ns_id: net.id(),
                 net_admin: net.capable(CAP_NET_ADMIN),
+                init_net_admin: context.capable(CAP_NET_ADMIN),
                 euid: context.euid().ok_or(FsError::OperationNotPermitted)?,
                 in_egroup: &|gid| context.in_egroup(gid),
             };
@@ -510,6 +531,13 @@ impl DevTun {
         }
         Ok(())
     }
+}
+
+/// `get_user` of an `int`.
+fn read_int(arg: u64, context: &dyn crate::IoctlContext) -> Result<i32, FsError> {
+    let mut value = [0u8; 4];
+    context.read(arg, &mut value)?;
+    Ok(i32::from_ne_bytes(value))
 }
 
 /// The user address `offset` bytes after `arg`.
@@ -546,35 +574,93 @@ const TUNSETPERSIST: u32 = 0x4004_54cb;
 const TUNSETOWNER: u32 = 0x4004_54cc;
 const TUNSETGROUP: u32 = 0x4004_54ce;
 const TUNGETFEATURES: u32 = 0x8004_54cf;
+const TUNSETOFFLOAD: u32 = 0x4004_54d0;
 const TUNSETTXFILTER: u32 = 0x4004_54d1;
 const TUNGETIFF: u32 = 0x8004_54d2;
 const TUNATTACHFILTER: u32 = 0x4010_54d5;
 const TUNDETACHFILTER: u32 = 0x4010_54d6;
+const TUNGETVNETHDRSZ: u32 = 0x8004_54d7;
+const TUNSETVNETHDRSZ: u32 = 0x4004_54d8;
+const TUNSETQUEUE: u32 = 0x4004_54d9;
 const TUNGETFILTER: u32 = 0x8010_54db;
+const TUNSETVNETLE: u32 = 0x4004_54dc;
+const TUNGETVNETLE: u32 = 0x8004_54dd;
+const TUNSETVNETBE: u32 = 0x4004_54de;
+const TUNGETVNETBE: u32 = 0x8004_54df;
 const TUNSETSTEERINGEBPF: u32 = 0x8004_54e0;
 const TUNSETFILTEREBPF: u32 = 0x8004_54e1;
+const TUNSETCARRIER: u32 = 0x4004_54e2;
+
+/// Every read and write is one packet. The device core runs in the network
+/// drivers' domain; the caller's memory is copied outside of it.
+impl crate::MessageOps for DevTun {
+    fn read_message(
+        &self,
+        max: usize,
+        copy: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
+    ) -> Result<usize, FsError> {
+        let packet = {
+            let _instance_scope =
+                crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
+            let id = self.device()?;
+            (tun_hooks()?.read)(id, max).map_err(errno_to_fs)?
+        };
+        copy(&packet)?;
+        Ok(packet.len())
+    }
+
+    fn write_message(
+        &self,
+        len: usize,
+        fetch: &mut crate::MessageFetch<'_>,
+    ) -> Result<usize, FsError> {
+        self.write_message_parts(&[len], fetch)
+    }
+
+    fn write_message_parts(
+        &self,
+        parts: &[usize],
+        fetch: &mut crate::MessageFetch<'_>,
+    ) -> Result<usize, FsError> {
+        let (id, hooks) = {
+            let _instance_scope =
+                crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
+            (self.device()?, tun_hooks()?)
+        };
+        let len: usize = parts.iter().sum();
+        if len > hooks.max_write {
+            return Err(FsError::MessageTooLong);
+        }
+        let mut packet = alloc::vec![0u8; len];
+        if len != 0 {
+            fetch(0, &mut packet)?;
+        }
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
+        (hooks.write)(id, &packet, parts).map_err(errno_to_fs)
+    }
+}
 
 impl FileOps for DevTun {
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
-        let __inner = {
-            Box::pin(async move {
-                let id = self.device()?;
-                (tun_hooks()?.read)(id, buf).map_err(errno_to_fs)
+        Box::pin(async move {
+            crate::MessageOps::read_message(self, buf.len(), &mut |packet| {
+                buf[..packet.len()].copy_from_slice(packet);
+                Ok(())
             })
-        };
-        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_0, __inner)
+        })
     }
 
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
-        let __inner = {
-            Box::pin(async move {
-                let id = self.device()?;
-                (tun_hooks()?.write)(id, buf).map_err(errno_to_fs)
+        Box::pin(async move {
+            crate::MessageOps::write_message(self, buf.len(), &mut |at, part| {
+                part.copy_from_slice(&buf[at..at + part.len()]);
+                Ok(())
             })
-        };
-        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_0, __inner)
+        })
+    }
+
+    fn message_ops(&self) -> Option<&dyn crate::MessageOps> {
+        Some(self)
     }
 
     /// `tun_chr_open`: a file of its own, in the opener's network namespace.
@@ -611,16 +697,21 @@ impl FileOps for DevTun {
 
     fn poll_readiness(&self) -> u32 {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
-        // POLLIN when a packet is queued, POLLOUT always.
-        let readable = match (self.device(), tun_hooks()) {
-            (Ok(id), Ok(hooks)) => (hooks.readable)(id),
-            _ => false,
+        let state = match (self.device(), tun_hooks()) {
+            (Ok(id), Ok(hooks)) => (hooks.poll)(id),
+            _ => None,
         };
+        let Some((readable, writable)) = state else {
+            return crate::POLL_ERR;
+        };
+        let mut ready = 0;
         if readable {
-            0x1 | 0x4
-        } else {
-            0x4
+            ready |= crate::POLL_IN | crate::POLL_RDNORM;
         }
+        if writable {
+            ready |= crate::POLL_OUT | crate::POLL_WRNORM;
+        }
+        ready
     }
 
     fn ioctl_domain(&self) -> narf_lib::id::DomainId {
@@ -668,6 +759,38 @@ impl FileOps for DevTun {
                     context.write(arg, &fprog)?;
                     Ok(0)
                 }
+                TUNSETQUEUE => {
+                    let mut ifr = [0u8; 40];
+                    context.read(arg, &mut ifr)?;
+                    let flags = u16::from_ne_bytes([ifr[16], ifr[17]]);
+                    // A file without a device has no queue to give up or get.
+                    let id = self.device().map_err(|_| FsError::InvalidData)?;
+                    (tun_hooks()?.set_queue)(id, flags).map_err(errno_to_fs)?;
+                    Ok(0)
+                }
+                TUNSETCARRIER => {
+                    let id = self.device()?;
+                    let carrier = read_int(arg, context)? != 0;
+                    (tun_hooks()?.set_carrier)(id, carrier).map_err(errno_to_fs)?;
+                    Ok(0)
+                }
+                TUNSETOFFLOAD => {
+                    let id = self.device()?;
+                    (tun_hooks()?.set_offload)(id, arg).map_err(errno_to_fs)?;
+                    Ok(0)
+                }
+                TUNGETVNETHDRSZ | TUNGETVNETLE | TUNGETVNETBE => {
+                    let id = self.device()?;
+                    let value = (tun_hooks()?.get_vnet)(id, u64::from(cmd)).map_err(errno_to_fs)?;
+                    context.write(arg, &value.to_ne_bytes())?;
+                    Ok(0)
+                }
+                TUNSETVNETHDRSZ | TUNSETVNETLE | TUNSETVNETBE => {
+                    let id = self.device()?;
+                    let value = read_int(arg, context)?;
+                    (tun_hooks()?.set_vnet)(id, u64::from(cmd), value).map_err(errno_to_fs)?;
+                    Ok(0)
+                }
                 TUNSETSTEERINGEBPF => self.set_ebpf(true, arg, context),
                 TUNSETFILTEREBPF => self.set_ebpf(false, arg, context),
                 TUNSETPERSIST | TUNSETOWNER | TUNSETGROUP => {
@@ -697,7 +820,11 @@ impl FileOps for DevTun {
                     .map_err(errno_to_fs)?;
                     Ok(0)
                 }
-                _ => Err(FsError::Unsupported),
+                // `tun_vnet_ioctl`'s default, once there is a device.
+                _ => {
+                    self.device()?;
+                    Err(FsError::InvalidData)
+                }
             }
         })
     }

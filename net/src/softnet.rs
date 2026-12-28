@@ -54,6 +54,12 @@ pub(crate) enum Entry {
         queue: Option<u16>,
         pkt_type: u8,
     },
+    /// The Ethernet frame that a file with `IFF_NAPI` wrote to its tun device,
+    /// which is counted ([`crate::tun_pi::napi_receive`]).
+    Napi {
+        offload: crate::gso::Offload,
+        queue: Option<u16>,
+    },
     /// An IPv6 packet, without a link header.
     Ipv6,
     /// An IP packet an SA decapsulated on an xfrm interface that left the
@@ -196,6 +202,9 @@ fn deliver(dev: &NetIfaceSnapshot, frame: &mut [u8], entry: Entry) {
             queue,
             pkt_type,
         } => crate::rx_core::netif_receive_handed(dev, frame, &meta, queue, pkt_type),
+        Entry::Napi { offload, queue } => {
+            crate::tun_pi::napi_receive(dev, frame, &offload, queue);
+        }
         Entry::Ipv6 => {
             let _ = crate::ipv6_stack::rx_frame_csum(dev.net_ns_id, &dev.name, frame, false);
         }

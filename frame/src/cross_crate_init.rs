@@ -627,6 +627,7 @@ fn install_procfs_net_hooks() {
                 &narf_net::tun_pi::TunCaller {
                     net_ns_id: caller.net_ns_id,
                     net_admin: caller.net_admin,
+                    init_net_admin: caller.init_net_admin,
                     euid: caller.euid,
                     in_egroup: caller.in_egroup,
                 },
@@ -647,11 +648,17 @@ fn install_procfs_net_hooks() {
             };
             narf_net::tun_pi::tun_set_ebpf(id, steering, program)
         },
-        read: narf_net::tun_pi::tun_read,
-        write: narf_net::tun_pi::tun_write,
+        read: narf_net::tun_pi::tun_recv,
+        write: narf_net::tun_pi::tun_write_parts,
+        max_write: narf_net::tun_pi::TUN_MAX_WRITE,
         set_persist: narf_net::tun_pi::tun_set_persist,
         set_owner_group: narf_net::tun_pi::tun_set_owner_group,
-        readable: narf_net::tun_pi::tun_readable,
+        poll: narf_net::tun_pi::tun_poll,
+        set_queue: narf_net::tun_pi::tun_set_queue,
+        set_carrier: narf_net::tun_pi::tun_set_carrier,
+        set_offload: narf_net::tun_pi::tun_set_offload,
+        get_vnet: narf_net::tun_pi::tun_get_vnet,
+        set_vnet: narf_net::tun_pi::tun_set_vnet,
     });
     // /dev/vhost-* (#4107): chardev hooks into the vhost core.
     narf_filesystem::devfs_misc::install_vhost_hooks(narf_filesystem::devfs_misc::VhostHooks {
