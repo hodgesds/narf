@@ -779,12 +779,9 @@ impl GovernorPolicy for OnDemand {
 /// Stage-4 EnergyAware governor. Three-band mapping keyed off a
 /// `scheduler/`-supplied load hint: idle (0..=100) clocks down to
 /// minimum, moderate (100..=700) picks the midpoint, heavy
-/// (700..=1000) maxes out. The real EAS model in Linux consumes a
-/// per-OPP energy table; that table lives behind `arch/` DVFS
-/// primitives that are not yet exposed, so this structural form
-/// picks a reasonable frequency *for the stub* without pretending to
-/// minimise energy-per-work. Once `arch/` exposes the table, swap
-/// the midpoint selector for a per-OPP energy walk.
+/// (700..=1000) maxes out. It does not minimise energy-per-work: that
+/// is the scheduler's part, which places tasks by the tables of
+/// [`energy_model`] while the governor is schedutil.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct EnergyAware;
 impl GovernorPolicy for EnergyAware {

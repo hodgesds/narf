@@ -3252,7 +3252,7 @@ description is missing or incomplete. `cpu<N>/cpu_capacity`, on both
 architectures, is the capacity that the scheduler uses
 (`narf_scheduler::cpu_capacity`), 1024 for the best CPU and for equal ones. On
 arm64 it is `capacity-dmips-mhz` from the CPUs `cpu-map` references, scaled to
-1024. `cpu<N>/regs/identification/{midr_el1,revidr_el1,aidr_el1}` are the
+1024, or with ACPI the highest performance in the CPUs' `_CPC`, scaled alike. `cpu<N>/regs/identification/{midr_el1,revidr_el1,aidr_el1}` are the
 registers the CPU recorded, by the first of which perf finds its event tables;
 `smidr_el1` is absent. The global `cpufreq/` exists with no driver.
 
@@ -5518,6 +5518,12 @@ are installed it reads `0` and refuses writes.
 (`console/` §3.2). `kernel.panic_print` is the mask of what a panic prints
 besides, `kernel.panic_sys_info` the same mask as Linux's names, and
 `kernel.kernel_sys_info` the mask that counts while that one is 0.
+
+`kernel.sched_energy_aware` (0644) turns energy aware scheduling off and on
+(`narf_scheduler::energy`, `sched_energy_aware_handler`). On a machine that cannot
+do it, because its CPUs are equal, it has SMT, or a governor is not `schedutil`,
+the file is empty and a write is `EOPNOTSUPP`. A write needs `CAP_SYS_ADMIN`
+(`EPERM`) and is 0 or 1.
 
 The files of the lockup detectors (`kernel.watchdog`, `nmi_watchdog`,
 `soft_watchdog`, `watchdog_thresh`, `softlockup_panic`, `hardlockup_panic`)
