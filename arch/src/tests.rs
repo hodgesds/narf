@@ -3468,6 +3468,95 @@ fn smoke_psci_negotiation_under_fake() -> TestResult {
 #[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
 kernel_test_in!("arch/psci", smoke_psci_negotiation_under_fake);
 
+/// Firmware with a trusted OS, for [`smoke_psci_cpu_off_and_trusted_os`]:
+/// PSCI_VERSION, MIGRATE_INFO_TYPE, MIGRATE_INFO_UP_CPU, and the first argument
+/// that CPU_OFF was called with.
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+static FAKE_TRUSTED_OS: narf_lib::sync::IrqSafeSpinLock<(u64, i64, u64, u64)> =
+    narf_lib::sync::IrqSafeSpinLock::new((0, 0, 0, 0));
+
+/// CPU 0x203 of cluster 0x81 is off, and CPU_OFF is refused.
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+fn fake_trusted_os_trap(
+    _conduit: crate::aarch64::psci::Conduit,
+    fn_id: u32,
+    a1: u64,
+    a2: u64,
+    _a3: u64,
+) -> [u64; 4] {
+    use crate::aarch64::psci;
+    let mut firmware = FAKE_TRUSTED_OS.lock();
+    let ret = match fn_id {
+        psci::PSCI_VERSION => firmware.0,
+        psci::PSCI_MIGRATE_INFO_TYPE => firmware.1 as u64,
+        psci::PSCI_MIGRATE_INFO_UP_CPU_64 => firmware.2,
+        psci::PSCI_CPU_OFF => {
+            firmware.3 = a1;
+            i64::from(psci::PSCI_DENIED) as u64
+        }
+        psci::PSCI_AFFINITY_INFO_64 if a2 != 0 => i64::from(psci::PSCI_INVALID_PARAMS) as u64,
+        psci::PSCI_AFFINITY_INFO_64 => u64::from(a1 == 0x81_0000_0203),
+        _ => 0,
+    };
+    [ret, 0, 0, 0]
+}
+
+/// `psci_init_migrate`: a trusted OS that is on one CPU keeps it on. And what
+/// CPU_OFF and AFFINITY_INFO pass to the firmware.
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+fn smoke_psci_cpu_off_and_trusted_os() -> TestResult {
+    use crate::aarch64::psci::{self, Conduit};
+    const THERE: u64 = 0x81_0000_0203;
+    psci::set_fake_trap(Some(fake_trusted_os_trap));
+    psci::set_conduit(Conduit::Hvc);
+    let probe = |version: u64, kind: i32, cpu: u64| {
+        *FAKE_TRUSTED_OS.lock() = (version, i64::from(kind), cpu, 0);
+        psci::init()
+    };
+    // PSCI 0.2, which cannot be asked for its functions.
+    let old = probe(2, psci::TOS_MP, 0);
+    let everywhere = psci::cpu_off_supported() && !psci::tos_resident_on(0);
+    // The version before it has other function ids.
+    probe(1, psci::TOS_MP, 0);
+    let too_old = psci::cpu_off_supported();
+    let mut resident = [false; 2];
+    for (kind, found) in [psci::TOS_UP_MIGRATE, psci::TOS_UP_NO_MIGRATE]
+        .into_iter()
+        .zip(&mut resident)
+    {
+        probe(0x1_0001, kind, THERE);
+        *found = psci::tos_resident_on(THERE) && !psci::tos_resident_on(0x203);
+    }
+    // Bit 24 of an MPIDR is no affinity, so this names no CPU.
+    probe(0x1_0001, psci::TOS_UP_NO_MIGRATE, 0x100_0001);
+    let invalid = psci::tos_resident_on(0x100_0001) || psci::tos_resident_on(1);
+    probe(0x1_0001, psci::PSCI_NOT_SUPPORTED, THERE);
+    let unknown = psci::tos_resident_on(THERE);
+    let denied = psci::cpu_off();
+    let state = FAKE_TRUSTED_OS.lock().3;
+    let levels = [psci::affinity_info(THERE, 0), psci::affinity_info(0x203, 0)];
+    restore_live_psci();
+
+    if !old.cpu_off || !old.affinity_info || !everywhere || too_old {
+        return TestResult::Fail("PSCI 0.2 has CPU_OFF and AFFINITY_INFO, and 0.1 has not");
+    }
+    if resident != [true; 2] {
+        return TestResult::Fail("a trusted OS is not found on its CPU alone");
+    }
+    if invalid || unknown {
+        return TestResult::Fail("a trusted OS is found where the firmware names none");
+    }
+    if denied != psci::PSCI_DENIED || state != 1 << 16 {
+        return TestResult::Fail("CPU_OFF does not ask for a power-down, or hides the answer");
+    }
+    if levels != [psci::AFFINITY_LEVEL_OFF, psci::AFFINITY_LEVEL_ON] {
+        return TestResult::Fail("AFFINITY_INFO does not ask for the one CPU");
+    }
+    TestResult::Pass
+}
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+kernel_test_in!("arch/psci", smoke_psci_cpu_off_and_trusted_os);
+
 /// Fake PSCI 1.1 + SMCCC 1.2 firmware: CPU_SUSPEND with the extended
 /// StateID format, ARCH_WORKAROUND_1 implemented, WORKAROUND_2 not
 /// required, WORKAROUND_3 unknown.

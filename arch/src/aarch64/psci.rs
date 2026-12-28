@@ -53,11 +53,12 @@
 //! | 0xC400_0003  | CPU_ON (64-bit)           |
 //! | 0xC400_0004  | AFFINITY_INFO (64-bit)    |
 //!
-//! Stage cut: PSCI_VERSION + CPU_ON + CPU_OFF + CPU_SUSPEND +
-//! SYSTEM_OFF + SYSTEM_RESET, with PSCI_FEATURES negotiation at
-//! init. The remaining IDs are the table, for callers that need
-//! them; issuing one the firmware does not implement returns
-//! `PSCI_NOT_SUPPORTED`.
+//! Used: PSCI_VERSION, CPU_ON, CPU_OFF, AFFINITY_INFO, CPU_SUSPEND,
+//! SYSTEM_OFF, SYSTEM_RESET and SYSTEM_RESET2, with PSCI_FEATURES
+//! negotiation at init, where MIGRATE_INFO_TYPE and MIGRATE_INFO_UP_CPU
+//! also say which CPU a trusted OS keeps to itself. The remaining IDs are
+//! the table, for callers that need them; issuing one the firmware does not
+//! implement returns `PSCI_NOT_SUPPORTED`.
 
 #![cfg(target_arch = "aarch64")]
 #![allow(dead_code)]
@@ -98,6 +99,21 @@ pub const PSCI_ON_PENDING: i32 = -5;
 pub const PSCI_INTERNAL_FAIL: i32 = -6;
 pub const PSCI_NOT_PRESENT: i32 = -7;
 pub const PSCI_DISABLED: i32 = -8;
+pub const PSCI_INVALID_ADDRESS: i32 = -9;
+
+/// `PSCI_0_2_AFFINITY_LEVEL_*`: what [`affinity_info`] answers of a CPU.
+pub const AFFINITY_LEVEL_ON: i32 = 0;
+pub const AFFINITY_LEVEL_OFF: i32 = 1;
+pub const AFFINITY_LEVEL_ON_PENDING: i32 = 2;
+
+/// `PSCI_0_2_TOS_*`: what [`migrate_info_type`] answers. A trusted OS that
+/// runs on one CPU only, with a firmware that can move it or not, and one that
+/// runs on all or is not there.
+pub const TOS_UP_MIGRATE: i32 = 0;
+pub const TOS_UP_NO_MIGRATE: i32 = 1;
+pub const TOS_MP: i32 = 2;
+/// `MPIDR_HWID_BITMASK`: Aff3 and Aff2 to Aff0.
+const MPIDR_HWID_MASK: u64 = 0xff_00ff_ffff;
 
 /// Issue an SMC32 call per SMCCC §5. Returns the four 32-bit
 /// result registers (X0..X3 truncated).
@@ -168,7 +184,7 @@ pub enum Conduit {
     Smc,
 }
 
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 static CONDUIT: AtomicU8 = AtomicU8::new(0); // 0 = HVC, 1 = SMC.
 
@@ -293,10 +309,35 @@ pub fn system_reset2_supported() -> bool {
     version().0 >= 1 && features(PSCI_SYSTEM_RESET2_64) != PSCI_NOT_SUPPORTED
 }
 
-/// Power off the calling CPU. Returns only on failure.
+/// Power off the calling CPU, whose interrupts are masked (`cpu_psci_cpu_die`,
+/// `psci_0_2_cpu_off`). The firmware writes back the caches that go with it.
+/// Returns only on failure.
+///
+/// "There are no known implementations of PSCI actually using the power state
+/// field, pass a sensible default for now."
 pub fn cpu_off() -> i32 {
-    let r = dispatch(PSCI_CPU_OFF, 0, 0, 0);
+    let r = dispatch(PSCI_CPU_OFF, u64::from(POWER_STATE_0_2_TYPE), 0, 0);
     r[0] as i32
+}
+
+/// AFFINITY_INFO: whether the CPUs of the affinity instance `target_aff` at
+/// `lowest_level` are on. For one CPU, its MPIDR and level 0
+/// (`psci_affinity_info`).
+pub fn affinity_info(target_aff: u64, lowest_level: u64) -> i32 {
+    let r = dispatch(PSCI_AFFINITY_INFO_64, target_aff, lowest_level, 0);
+    r[0] as i32
+}
+
+/// MIGRATE_INFO_TYPE: which kind of trusted OS there is.
+pub fn migrate_info_type() -> i32 {
+    let r = dispatch(PSCI_MIGRATE_INFO_TYPE, 0, 0, 0);
+    r[0] as i32
+}
+
+/// MIGRATE_INFO_UP_CPU: the MPIDR of the CPU that a [`TOS_UP_MIGRATE`] or
+/// [`TOS_UP_NO_MIGRATE`] one is on.
+pub fn migrate_info_up_cpu() -> u64 {
+    dispatch(PSCI_MIGRATE_INFO_UP_CPU_64, 0, 0, 0)[0]
 }
 
 /// Power on a CPU (PSCI 1.0 §5.1.4). `target_aff` is the MPIDR
@@ -359,6 +400,9 @@ static NEGOTIATED_FEATURES: AtomicU32 = AtomicU32::new(0);
 static NEGOTIATED_PRESENT: AtomicU8 = AtomicU8::new(0); // 0 = unprobed, 1 = present, 2 = absent.
 /// `psci_cpu_suspend_feature`: CPU_SUSPEND's PSCI_FEATURES flags.
 static CPU_SUSPEND_FEATURE: AtomicU32 = AtomicU32::new(0);
+/// `resident_cpu`: the MPIDR of the CPU that a trusted OS is resident on.
+static RESIDENT: AtomicU64 = AtomicU64::new(NOT_RESIDENT);
+const NOT_RESIDENT: u64 = u64::MAX;
 
 /// Outcome of [`init`]: the negotiated PSCI version, which of the
 /// functions the firmware implements, and the conduit they were
@@ -405,6 +449,7 @@ pub fn init() -> InitReport {
         NEGOTIATED_VERSION.store(0, Ordering::Release);
         NEGOTIATED_FEATURES.store(0, Ordering::Release);
         CPU_SUSPEND_FEATURE.store(0, Ordering::Release);
+        RESIDENT.store(NOT_RESIDENT, Ordering::Release);
         NEGOTIATED_PRESENT.store(2, Ordering::Release);
         return report();
     }
@@ -439,19 +484,44 @@ pub fn init() -> InitReport {
         }
     } else {
         // PSCI 0.2: no PSCI_FEATURES. Its function set is fixed by
-        // the spec: CPU_SUSPEND / CPU_ON / CPU_OFF / SYSTEM_OFF /
-        // SYSTEM_RESET, nothing else.
+        // the spec: CPU_SUSPEND / CPU_ON / CPU_OFF / AFFINITY_INFO /
+        // SYSTEM_OFF / SYSTEM_RESET (`psci_0_2_set_functions`).
         feats |= FEATURE_CPU_SUSPEND
             | FEATURE_CPU_ON
             | FEATURE_CPU_OFF
             | FEATURE_SYSTEM_OFF
-            | FEATURE_SYSTEM_RESET;
+            | FEATURE_SYSTEM_RESET
+            | FEATURE_AFFINITY_INFO;
     }
     NEGOTIATED_VERSION.store(((major as u32) << 16) | (minor as u32), Ordering::Release);
     NEGOTIATED_FEATURES.store(feats, Ordering::Release);
     CPU_SUSPEND_FEATURE.store(suspend_feature, Ordering::Release);
+    RESIDENT.store(resident_cpu().unwrap_or(NOT_RESIDENT), Ordering::Release);
     NEGOTIATED_PRESENT.store(1, Ordering::Release);
     report()
+}
+
+/// `psci_init_migrate`: "Detect the presence of a resident Trusted OS which may
+/// cause CPU_OFF to return DENIED (which would be fatal)."
+fn resident_cpu() -> Option<u64> {
+    if !matches!(migrate_info_type(), TOS_UP_MIGRATE | TOS_UP_NO_MIGRATE) {
+        return None;
+    }
+    let mpidr = migrate_info_up_cpu();
+    (mpidr & !MPIDR_HWID_MASK == 0).then_some(mpidr)
+}
+
+/// `psci_tos_resident_on`, for the CPU with MPIDR `mpidr`: the trusted OS runs
+/// there and nowhere else, so the firmware refuses its CPU_OFF. "We never migrate
+/// a Trusted OS even if it claims to be capable of migration."
+pub fn tos_resident_on(mpidr: u64) -> bool {
+    RESIDENT.load(Ordering::Acquire) == mpidr & MPIDR_HWID_MASK
+}
+
+/// Whether the last [`init`] call found a firmware with the functions of PSCI
+/// 0.2, which a CPU needs to go off and come back (`psci_0_2_set_functions`).
+pub fn cpu_off_supported() -> bool {
+    NEGOTIATED_PRESENT.load(Ordering::Acquire) == 1 && negotiated_version() >= (0, 2)
 }
 
 /// Record PSCI as absent without trapping to firmware: the devicetree has
@@ -462,6 +532,7 @@ pub fn set_absent() -> InitReport {
     NEGOTIATED_VERSION.store(0, Ordering::Release);
     NEGOTIATED_FEATURES.store(0, Ordering::Release);
     CPU_SUSPEND_FEATURE.store(0, Ordering::Release);
+    RESIDENT.store(NOT_RESIDENT, Ordering::Release);
     NEGOTIATED_PRESENT.store(2, Ordering::Release);
     report()
 }
