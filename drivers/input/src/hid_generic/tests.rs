@@ -1376,6 +1376,40 @@ fn smoke_hid_generic_leds() -> TestResult {
 }
 kernel_test_in!("drivers/input/hid_generic", smoke_hid_generic_leds);
 
+/// A device that was reset has forgotten its LEDs and its multiplier. It is
+/// told both again.
+fn smoke_hid_generic_reset_resume() -> TestResult {
+    run(|| {
+        let rig = Rig::new(keyboard(None));
+        let client = rig.client(0)?;
+        set_led(&client, led::LED_CAPSL, 1);
+        settle();
+        rig.wire.0.lock().outputs.clear();
+        rig.hid.reset_resume();
+        settle();
+        check(
+            rig.wire.0.lock().outputs == [[0x02u8]],
+            "a keyboard shows its LEDs again",
+        )?;
+        drop((client, rig));
+
+        let manner = Manner {
+            reports: vec![vec![0, 0]],
+            ..Manner::default()
+        };
+        let rig = Rig::of(device(0x1234, 0x5678, FINE_WHEEL.to_vec()), manner);
+        settle();
+        rig.wire.0.lock().set.clear();
+        rig.hid.reset_resume();
+        settle();
+        check(
+            rig.wire.0.lock().set == [[0u8, 1]],
+            "the multiplier is set again",
+        )
+    })
+}
+kernel_test_in!("drivers/input/hid_generic", smoke_hid_generic_reset_resume);
+
 // ── Through /dev/uhid ─────────────────────────────────────────────────
 
 /// `UHID_CREATE2` for `descriptor`.

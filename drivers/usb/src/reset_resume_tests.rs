@@ -233,10 +233,15 @@ fn kept_devices() -> Result<(), &'static str> {
         return Err("the wrong drivers go on after a reset");
     }
     let unused = device(9, None, 0, 0xff);
-    let keyboard = device(9, None, 0, CLASS_HID);
     let _ = unused.claim(0, Owner::File(1));
-    if !goes_on(&unused) || goes_on(&keyboard) {
-        return Err("a device without a driver goes on, one with a HID driver does not");
+    if !goes_on(&unused) {
+        return Err("a device without a driver does not go on");
+    }
+    // RNDIS has the name of a driver that goes on, but it does not.
+    let rndis = device(9, None, 0, 2);
+    let _ = rndis.claim(0, Owner::Driver("cdc_ether"));
+    if goes_on(&rndis) {
+        return Err("a device with a driver that has no reset_resume goes on");
     }
 
     // A full-speed disk behind a high-speed hub gets the same place again.

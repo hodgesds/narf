@@ -71,7 +71,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_block::BlockError;
 use narf_filesystem::{
-    FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat, POLL_IN, POLL_OUT,
+    FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat, POLL_ERR, POLL_HUP, POLL_IN,
+    POLL_OUT,
 };
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -426,6 +427,9 @@ pub struct AcmPort {
     /// signals on change — no SIGWINCH source exists for
     /// devfs ttys).
     winsize: [u16; 4],
+    /// The files that are open on this port have nothing to do with the device
+    /// any more ([`hang_up`]).
+    hung_up: bool,
 }
 
 /// The `serial_icounter_struct` counters for one port.
@@ -464,6 +468,21 @@ impl AcmPort {
             break_on: false,
             network_up: false,
             winsize: [0; 4],
+            hung_up: false,
+        }
+    }
+
+    /// The port that a file opened after a hangup gets. It keeps the settings.
+    fn reopened(&self) -> Self {
+        Self {
+            termios: self.termios,
+            ispeed: self.ispeed,
+            ospeed: self.ospeed,
+            line_coding: self.line_coding,
+            dtr: self.dtr,
+            rts: self.rts,
+            winsize: self.winsize,
+            ..Self::new(self.index, self.transport.clone())
         }
     }
 
@@ -550,6 +569,27 @@ pub fn unregister_tty_acm(index: usize) {
         }
     }
     unregister_sysfs(index);
+}
+
+/// `tty_port_tty_hangup`: whoever has `/dev/ttyACM<N>` open reads its end and
+/// cannot write any more. The node can be opened again.
+pub fn hang_up(index: usize) {
+    let mut nodes = TTY_ACM_NODES.lock();
+    let Some(Some(node)) = nodes.get_mut(index) else {
+        return;
+    };
+    if Arc::strong_count(node) == 1 {
+        // Nobody has it open.
+        return;
+    }
+    let reopened = {
+        let mut port = node.lock();
+        port.hung_up = true;
+        port.rx.clear();
+        port.tx.clear();
+        port.reopened()
+    };
+    *node = Arc::new(IrqSafeSpinLock::new(reopened));
 }
 
 /// The live port at `index`, when one is published.
@@ -740,12 +780,17 @@ impl FileOps for TtyAcmFile {
         let __inner = {
             let (n, index) = {
                 let mut port = self.port.lock();
-                (port.tx.push(buf), port.index)
+                let n = if port.hung_up {
+                    Err(map_acm_err(AcmError::Transfer))
+                } else {
+                    Ok(port.tx.push(buf))
+                };
+                (n, port.index)
             };
-            if n > 0 {
+            if matches!(n, Ok(1..)) {
                 crate::cdc_acm::kick_tty(index);
             }
-            Box::pin(async move { Ok(n) })
+            Box::pin(async move { n })
         };
         narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
@@ -785,6 +830,10 @@ impl FileOps for TtyAcmFile {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let p = self.port.lock();
+        if p.hung_up {
+            // `hung_up_tty_poll`
+            return POLL_IN | POLL_OUT | POLL_ERR | POLL_HUP;
+        }
         let mut ev = 0u32;
         if p.rx.has_data() {
             ev |= POLL_IN;
@@ -815,6 +864,10 @@ impl FileOps for TtyAcmFile {
         ctx: &'a dyn IoctlContext,
     ) -> FsFuture<'a, u64> {
         Box::pin(async move {
+            if self.port.lock().hung_up {
+                // `hung_up_tty_ioctl`
+                return Err(map_acm_err(AcmError::Transfer));
+            }
             match cmd {
                 TCGETS => {
                     let img = self.port.lock().termios;
@@ -1429,6 +1482,55 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/cdc_acm_bridge", bridge_b0_hangup);
+
+    /// A device that was reset hangs up: an open file reads its end and cannot
+    /// write, and the next one has the same node with the same settings.
+    fn bridge_reset_hangs_up_open_files() -> TestResult {
+        let (idx, _fake, fd) = fresh_port();
+        let before = {
+            let port = get_port(idx).expect("port");
+            let mut port = port.lock();
+            port.dtr = false;
+            port.rx.push(b"old");
+            port.termios
+        };
+        hang_up(idx);
+        let mut buf = [0u8; 4];
+        let read = narf_scheduler::block_on(fd.read(0, &mut buf));
+        let written = narf_scheduler::block_on(fd.write(0, b"x"));
+        if !matches!(read, Ok(0)) || written.is_ok() {
+            return TestResult::Fail("a file of the port before the reset still works");
+        }
+        if fd.poll_readiness() & POLL_HUP == 0
+            || ioctl(&fd, TCGETS, FakeCtx::BASE, &FakeCtx::new()).is_ok()
+        {
+            return TestResult::Fail("poll or ioctl do not show the hangup");
+        }
+        let Some(reopened) = lookup_tty_acm(&format!("ttyACM{idx}")) else {
+            return TestResult::Fail("the node went away");
+        };
+        let written = narf_scheduler::block_on(reopened.write(0, b"x"));
+        let port = get_port(idx).expect("port");
+        let kept = {
+            let port = port.lock();
+            port.termios == before && !port.dtr
+        };
+        if !matches!(written, Ok(1)) || !kept {
+            return TestResult::Fail("the node does not work as before when opened again");
+        }
+        drop((fd, reopened, port));
+        // Nobody has it open, so its input stays.
+        feed_rx(idx, b"new");
+        hang_up(idx);
+        if !get_port(idx).expect("port").lock().rx.has_data() {
+            return TestResult::Fail("a port that nobody has open was hung up");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/cdc_acm_bridge",
+        bridge_reset_hangs_up_open_files
+    );
 
     /// Modem lines: TIOCMGET merges committed outputs with the
     /// SerialState inputs; TIOCMBIC actuates; TIOCMSET ignores

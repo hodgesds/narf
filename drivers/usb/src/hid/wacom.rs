@@ -852,6 +852,7 @@ pub fn wacom_evdev_caps(f: &WacomFeatures) -> narf_input::evdev::DeviceCaps {
 pub struct WacomTablet {
     pub slot_id: u8,
     interrupt_in_ep: u8,
+    interface_num: u8,
     state: WacomState,
     evdev_id: narf_input::evdev::DeviceId,
     evdev_node: alloc::sync::Arc<narf_input::evdev::DeviceNode>,
@@ -874,6 +875,29 @@ static TABLETS: crate::xhci::PerController<alloc::vec::Vec<WacomTablet>> =
 /// True when (vid, pid) is a Wacom tablet in the feature table.
 pub fn is_wacom_tablet(vid: u16, pid: u16) -> bool {
     vid == WACOM_VENDOR_ID && lookup(pid).is_some()
+}
+
+/// The size of the buffer for one input report.
+const REPORT_BUF_BYTES: u32 = 64;
+
+/// `wacom_set_device_mode`.
+async fn select_pen_mode(
+    xhci_dev: &crate::xhci::Xhci,
+    slot_id: u8,
+    iface: u8,
+) -> Result<(), crate::xhci::XhciError> {
+    let (report_id, value) = WacomState::pen_mode_report();
+    xhci_dev
+        .control_out(
+            slot_id,
+            0x21,
+            0x09,
+            (3u16 << 8) | u16::from(report_id),
+            u16::from(iface),
+            &[report_id, value],
+        )
+        .await
+        .map(|_| ())
 }
 
 /// Bind an already-addressed Wacom tablet: configure the interrupt
@@ -916,28 +940,20 @@ pub async fn try_bind_wacom_already_addressed(
     // carry pressure/tilt. Failure is fatal to the bind — a tablet
     // that refuses pen mode is not usable as a tablet.
     if state.needs_mode_select() {
-        let (report_id, value) = WacomState::pen_mode_report();
-        xhci_dev
-            .control_out(
-                slot_id,
-                0x21,
-                0x09,
-                (3u16 << 8) | u16::from(report_id),
-                iface as u16,
-                &[report_id, value],
-            )
+        select_pen_mode(xhci_dev, slot_id, iface)
             .await
             .map_err(super::HidError::Xhci)?;
     }
     let dci = ((ep.ep_addr & 0x0F) * 2) + 1;
     xhci_dev
-        .arm_interrupt_in(slot_id, dci, 64)
+        .arm_interrupt_in(slot_id, dci, REPORT_BUF_BYTES)
         .map_err(super::HidError::Xhci)?;
     let caps = wacom_evdev_caps(state.features);
     let (evdev_id, evdev_node) = narf_input::evdev::ROUTER.register_device(caps);
     TABLETS.of(xhci_dev.id()).lock().push(WacomTablet {
         slot_id,
         interrupt_in_ep: dci,
+        interface_num: iface,
         state,
         evdev_id,
         evdev_node,
@@ -973,6 +989,62 @@ pub fn pump_all(xhci_dev: &crate::xhci::Xhci) -> usize {
         total += t.pump_once(xhci_dev);
     });
     total
+}
+
+/// The part of `hid_reset_resume` that comes before `wacom_reset_resume`
+/// ([`resume_tablets`]): the tablet's interface is started again after a reset.
+/// False if it cannot go on.
+pub(crate) async fn reset_resume(
+    xhci_dev: &crate::xhci::Xhci,
+    dev: &crate::usbdev::UsbDev,
+    cfg: &[u8],
+) -> bool {
+    let tablet = {
+        let tablets = TABLETS.of(xhci_dev.id()).lock();
+        let found = tablets.iter().find(|t| t.slot_id == dev.slot);
+        found.map(|t| (t.interface_num, t.interrupt_in_ep))
+    };
+    let Some((iface, dci)) = tablet else {
+        return false;
+    };
+    super::raw::restart_published(dev, cfg, iface)
+        .await
+        .is_some()
+        && xhci_dev
+            .arm_interrupt_in(dev.slot, dci, REPORT_BUF_BYTES)
+            .is_ok()
+}
+
+/// `wacom_resume`, and `wacom_reset_resume`, which does the same: every tablet
+/// bound on `xhci_dev` is switched to its pen mode. Gives how many refused.
+pub(crate) async fn resume_tablets(xhci_dev: &crate::xhci::Xhci) -> usize {
+    let tablets: alloc::vec::Vec<(u8, u8)> = {
+        let tablets = TABLETS.of(xhci_dev.id()).lock();
+        let wanted = tablets.iter().filter(|t| t.state.needs_mode_select());
+        wanted.map(|t| (t.slot_id, t.interface_num)).collect()
+    };
+    let mut failed = 0;
+    for (slot_id, iface) in tablets {
+        failed += usize::from(select_pen_mode(xhci_dev, slot_id, iface).await.is_err());
+    }
+    failed
+}
+
+/// Whether a tablet is bound on `slot_id`.
+pub(crate) fn is_bound(controller: u8, slot_id: u8) -> bool {
+    let tablets = TABLETS.of(controller).lock();
+    tablets.iter().any(|t| t.slot_id == slot_id)
+}
+
+/// Detach the tablets on `controller`, but those in the slots `keep` stay.
+pub(crate) fn detach_all(controller: u8, keep: &[u8]) {
+    let slots: alloc::vec::Vec<u8> = {
+        let tablets = TABLETS.of(controller).lock();
+        tablets.iter().map(|t| t.slot_id).collect()
+    };
+    for slot_id in slots.into_iter().filter(|slot| !keep.contains(slot)) {
+        detach_wacom(controller, slot_id);
+    }
 }
 
 /// Detach the tablet on `slot_id`, unregistering its evdev node.

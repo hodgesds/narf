@@ -391,10 +391,24 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     to spin up (`msc::reset_resume`). If a logical unit says that its removable
     medium was changed, its block devices go, and the unit gets new ones for the
     new medium after the resume (`change_medium`). The other units of the
-    device go on. The interfaces that a disk has for usbhid
-    or usbfs are unbound, and the supervisor probes them again
-    (`unbind_marked_interfaces`, `rebind_marked_interfaces`). A device with any
-    other driver is disconnected, and the supervisor enumerates it again.
+    device go on. Interfaces that a program uses through usbfs are unbound, and
+    the supervisor probes them again (`unbind_marked_interfaces`,
+    `rebind_marked_interfaces`). `reset_resume::DRIVERS` lists the other class
+    drivers that go on: those that have a `reset_resume` in Linux. A device
+    with any other driver is disconnected, and the supervisor enumerates it
+    again.
+  - HID (`hid::raw::reset_resume`, `hid_reset_resume`): an interface goes on if
+    it still has the same report descriptor. It gets SET_IDLE and its
+    endpoints, a report that was on its way out is given up, and its input
+    driver sets the LEDs, the touch mode and the wheel resolution again
+    (`HidDriver::reset_resume`). An interface that cannot go on is bound again
+    alone. Precision touchpads, RMI4 and Elan pads and Wacom tablets do the
+    same and get their modes back.
+  - Serial: a CDC-ACM device hangs up the tty that somebody has open, as
+    `acm_reset_resume` does: the file reads its end, and the same
+    `/dev/ttyACM<N>` can be opened again with its settings
+    (`cdc_acm_bridge::hang_up`). Of the vendor adapters only the CH341 goes on.
+    The system resume of both sends the line settings again.
   - The hook does this parents first, before it lets go of the controller and
     before the class drivers resume, so it waits for none of them. While a
     driver still binds, or if the controller failed, it leaves every device to
@@ -426,8 +440,8 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     medium before. It sends the flush without asking for the mode pages, since
     it cannot clear a stall that the question may cause. If the medium was
     changed, the driver is bound anew (`module_usb::rebind`).
-  - LINUX-GAP: of the built-in drivers only those of hubs and disks have a
-    `reset_resume`. A controller other than xHCI has no USB persist, and every
+  - LINUX-GAP: the drivers of cameras, sound and network devices have no
+    `reset_resume` yet. A controller other than xHCI has no USB persist, and every
     device behind it is enumerated again. Of a module's driver only the single transfers and the requests to its disks count as
     work, unless its PM callback waits for more. The Wake-on-LAN setting of a
     USB NIC does not change its `power/wakeup`.

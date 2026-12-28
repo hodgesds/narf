@@ -1004,15 +1004,7 @@ pub async fn try_bind_serial_already_addressed(
 ) -> Result<usize, PortError> {
     let family = super::identify(vid, pid).ok_or(PortError::UnknownDevice)?;
     let eps = find_serial_endpoints(cfg).ok_or(PortError::NoSerialInterface)?;
-
-    let mut ep_list: Vec<EndpointConfig> = alloc::vec![eps.bulk_in, eps.bulk_out];
-    if let Some(intr) = eps.intr_in {
-        ep_list.push(intr);
-    }
-    xhci_dev
-        .configure_endpoints(slot_id, &ep_list)
-        .await
-        .map_err(|_| PortError::Transfer)?;
+    configure_endpoints(xhci_dev, slot_id, &eps).await?;
 
     // SET_CONFIGURATION before any class/vendor request (USB 2.0
     // §9.4.7) — the configuration value is byte 5 of the
@@ -1038,12 +1030,7 @@ pub async fn try_bind_serial_already_addressed(
 
     let bulk_in_dci = crate::bulk::dci_for(eps.bulk_in.ep_addr);
     let bulk_out_dci = crate::bulk::dci_for(eps.bulk_out.ep_addr);
-    // Pre-arm the bulk-IN endpoint so the controller polls the
-    // device for bytes — the same persistent-arm pattern the
-    // CDC-ACM binder uses for its bulk-IN.
-    xhci_dev
-        .arm_interrupt_in(slot_id, bulk_in_dci, eps.bulk_in.max_packet.min(64) as u32)
-        .map_err(|_| PortError::Transfer)?;
+    arm_bulk_in(xhci_dev, slot_id, &eps)?;
 
     let tty_index = devfs_bridge::register_tty_usb(family);
     // No lock is held across any .await above; the registry lock
@@ -1061,6 +1048,52 @@ pub async fn try_bind_serial_already_addressed(
         hub_port,
     });
     Ok(tty_index)
+}
+
+async fn configure_endpoints(
+    xhci_dev: &Xhci,
+    slot_id: u8,
+    eps: &SerialEndpoints,
+) -> Result<(), PortError> {
+    let mut ep_list: Vec<EndpointConfig> = alloc::vec![eps.bulk_in, eps.bulk_out];
+    ep_list.extend(eps.intr_in);
+    xhci_dev
+        .configure_endpoints(slot_id, &ep_list)
+        .await
+        .map_err(|_| PortError::Transfer)
+}
+
+/// Pre-arm the bulk-IN endpoint so the controller polls the
+/// device for bytes — the same persistent-arm pattern the
+/// CDC-ACM binder uses for its bulk-IN.
+fn arm_bulk_in(xhci_dev: &Xhci, slot_id: u8, eps: &SerialEndpoints) -> Result<(), PortError> {
+    let dci = crate::bulk::dci_for(eps.bulk_in.ep_addr);
+    let len = u32::from(eps.bulk_in.max_packet.min(64));
+    xhci_dev
+        .arm_interrupt_in(slot_id, dci, len)
+        .map(|_| ())
+        .map_err(|_| PortError::Transfer)
+}
+
+/// Whether the port bound to `slot_id` can go on after a reset. As in Linux,
+/// only the CH341 driver has a `reset_resume`.
+pub(crate) fn reset_resumes(controller: u8, slot_id: u8) -> bool {
+    let ports = SERIAL_PORTS.of(controller).lock();
+    ports
+        .iter()
+        .any(|p| p.slot_id == slot_id && p.family == ChipFamily::Ch341)
+}
+
+/// `ch341_reset_resume`: the port in `slot_id` was reset. [`UsbSerialPm`] sends
+/// its settings.
+pub(crate) async fn reset_resume(
+    xhci_dev: &Xhci,
+    slot_id: u8,
+    cfg: &[u8],
+) -> Result<(), PortError> {
+    let eps = find_serial_endpoints(cfg).ok_or(PortError::NoSerialInterface)?;
+    configure_endpoints(xhci_dev, slot_id, &eps).await?;
+    arm_bulk_in(xhci_dev, slot_id, &eps)
 }
 
 /// Reprogram a bound port's line configuration on the live
@@ -1236,9 +1269,6 @@ pub fn detach_serial(controller: u8, slot_id: u8) -> bool {
     }
 }
 
-/// Drop every vendor-serial binding and publication on `controller`. Called on a
-/// controller recovery epoch change, mirroring
-/// `cdc_acm::clear_acm`.
 /// Tell the supervisor pumping tty `tty_index` that it has bytes to
 /// send (Linux `usb_serial_generic_write` submits the write URB at once):
 /// kick the supervisor of the controller the port is bound on.
@@ -1253,15 +1283,16 @@ pub fn kick_tty(tty_index: usize) {
     }
 }
 
-pub fn clear_serial(controller: u8) {
-    let indices: Vec<usize> = {
-        let mut g = SERIAL_PORTS.of(controller).lock();
-        let v: Vec<usize> = g.iter().map(|p| p.tty_index).collect();
-        g.clear();
-        v
+/// Drop every vendor-serial binding and publication on `controller`, but those
+/// of the devices in the slots `keep`. Called on a controller recovery epoch
+/// change, mirroring `cdc_acm::clear_acm`.
+pub fn clear_serial(controller: u8, keep: &[u8]) {
+    let slots: Vec<u8> = {
+        let ports = SERIAL_PORTS.of(controller).lock();
+        ports.iter().map(|p| p.slot_id).collect()
     };
-    for idx in indices {
-        devfs_bridge::unregister_tty_usb(idx);
+    for slot_id in slots.into_iter().filter(|slot| !keep.contains(slot)) {
+        detach_serial(controller, slot_id);
     }
 }
 
@@ -1887,7 +1918,7 @@ pub mod tests {
         // header stripped) into a published ttyUSB port's ring,
         // and reading the ring returns exactly the payload.
         devfs_bridge::__reset_for_test();
-        clear_serial(0);
+        clear_serial(0, &[]);
         let idx = devfs_bridge::register_tty_usb(family);
         let tty = match devfs_bridge::get_port(idx) {
             Some(t) => t,
@@ -1922,8 +1953,8 @@ pub mod tests {
     fn smoke_serial_detach_unregisters_publication() -> TestResult {
         use narf_filesystem::sysfs::{__reset_for_test as reset_sysfs, class_register};
         reset_sysfs();
-        clear_serial(0);
-        clear_serial(1);
+        clear_serial(0, &[]);
+        clear_serial(1, &[]);
         devfs_bridge::__reset_for_test();
         for controller in 0..2 {
             let idx = devfs_bridge::register_tty_usb(ChipFamily::Cp210x);
@@ -1977,8 +2008,8 @@ pub mod tests {
             }
             Ok(())
         })();
-        clear_serial(0);
-        clear_serial(1);
+        clear_serial(0, &[]);
+        clear_serial(1, &[]);
         devfs_bridge::__reset_for_test();
         reset_sysfs();
         match result {
@@ -2206,6 +2237,35 @@ pub mod tests {
         idx
     }
 
+    /// `ch341_reset_resume` is the only one: after a reset of the controller a
+    /// CH341 keeps its tty, and an adapter of another family is bound again.
+    fn smoke_serial_only_ch341_goes_on_after_a_reset() -> TestResult {
+        devfs_bridge::__reset_for_test();
+        clear_serial(0, &[]);
+        let port =
+            |slot, family, pid| fabricate_port(slot, family, pid, LineSettings::default(), None);
+        let kept = port(206, ChipFamily::Ch341, 0x7523);
+        let gone = port(207, ChipFamily::Ftdi, 0x6001);
+        let resumes = (reset_resumes(0, 206), reset_resumes(0, 207));
+        clear_serial(0, &[206]);
+        let left = (
+            binding_for_tty(kept).is_some() && devfs_bridge::get_port(kept).is_some(),
+            binding_for_tty(gone).is_some() || devfs_bridge::get_port(gone).is_some(),
+        );
+        clear_serial(0, &[]);
+        if resumes != (true, false) {
+            return TestResult::Fail("the wrong family goes on after a reset");
+        }
+        if left != (true, false) {
+            return TestResult::Fail("the wrong ttyUSB went with the reset");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/serial/port",
+        smoke_serial_only_ch341_goes_on_after_a_reset
+    );
+
     /// A write to /dev/ttyUSB<N> kicks the supervisor that pumps the
     /// port, so the bytes go out at once (Linux `usb_serial_generic_write`
     /// submits the write URB from the write itself) instead of waiting
@@ -2215,7 +2275,7 @@ pub mod tests {
             return TestResult::Skip("no xHCI controller");
         };
         devfs_bridge::__reset_for_test();
-        clear_serial(0);
+        clear_serial(0, &[]);
         let idx = fabricate_port(
             206,
             ChipFamily::Ch341,
@@ -2230,7 +2290,7 @@ pub mod tests {
         let before = c.supervisor_kicks();
         let wrote = narf_scheduler::block_on(narf_filesystem::FileOps::write(&node, 0, b"hi"));
         let after = c.supervisor_kicks();
-        clear_serial(0);
+        clear_serial(0, &[]);
         devfs_bridge::__reset_for_test();
         if !matches!(wrote, Ok(2)) {
             return TestResult::Fail("the write did not queue its bytes");
@@ -2247,7 +2307,7 @@ pub mod tests {
 
     fn smoke_serial_resume_snapshot_rebuilds_open_plan() -> TestResult {
         devfs_bridge::__reset_for_test();
-        clear_serial(0);
+        clear_serial(0, &[]);
         // Non-default retained state: 9600 baud, DTR only (RTS
         // dropped) — a replay that fell back to defaults or to
         // the bind-time DTR|RTS would be visible here.
@@ -2282,7 +2342,7 @@ pub mod tests {
         if modem_step.w_value != 0x0301 {
             return TestResult::Fail("resume: modem step lost the DTR-only state");
         }
-        clear_serial(0);
+        clear_serial(0, &[]);
         TestResult::Pass
     }
     kernel_test_in!(
@@ -2292,7 +2352,7 @@ pub mod tests {
 
     fn smoke_serial_resume_replay_fake_conversation() -> TestResult {
         devfs_bridge::__reset_for_test();
-        clear_serial(0);
+        clear_serial(0, &[]);
         fabricate_port(207, ChipFamily::Ftdi, 0x6001, LineSettings::default(), None);
         let cp_settings = LineSettings {
             baud: 9_600,
@@ -2342,7 +2402,7 @@ pub mod tests {
             return TestResult::Fail("resume: transcript is not the two open plans in order");
         }
         drop(log);
-        clear_serial(0);
+        clear_serial(0, &[]);
         TestResult::Pass
     }
     kernel_test_in!(
@@ -2352,7 +2412,7 @@ pub mod tests {
 
     fn smoke_serial_resume_replay_dead_slot_typed() -> TestResult {
         devfs_bridge::__reset_for_test();
-        clear_serial(0);
+        clear_serial(0, &[]);
         fabricate_port(207, ChipFamily::Ftdi, 0x6001, LineSettings::default(), None);
         fabricate_port(
             208,
@@ -2388,7 +2448,7 @@ pub mod tests {
             return TestResult::Fail("resume: surviving port's plan must replay in full");
         }
         drop(log);
-        clear_serial(0);
+        clear_serial(0, &[]);
         TestResult::Pass
     }
     kernel_test_in!(
@@ -2398,7 +2458,7 @@ pub mod tests {
 
     fn smoke_serial_hub_ports_filter_and_pm_latch() -> TestResult {
         devfs_bridge::__reset_for_test();
-        clear_serial(0);
+        clear_serial(0, &[]);
         fabricate_port(
             207,
             ChipFamily::Ftdi,
@@ -2423,7 +2483,7 @@ pub mod tests {
         if hub_ports(0) != alloc::vec![(1u8, 3u8), (1u8, 4u8)] {
             return TestResult::Fail("hub_ports must list only hub-bound ports, sorted");
         }
-        clear_serial(0);
+        clear_serial(0, &[]);
         // The PM latch the prepare/resume hooks drive: the pump
         // consults `pm_quiesced` before touching any endpoint.
         if pm_quiesced() {

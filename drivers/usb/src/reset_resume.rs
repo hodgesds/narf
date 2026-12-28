@@ -17,10 +17,10 @@
 //! serial number are the same as before. Otherwise another device may have
 //! come to the port, so the old one is disconnected.
 //!
-//! The drivers that can go on with a device after a reset (Linux: those with
-//! `reset_resume`) are those of hubs and disks, and modules that say so. A device
-//! with another driver is disconnected and found again by the supervisor, which
-//! binds the driver anew.
+//! The drivers that can go on with a device after a reset are those that have a
+//! `reset_resume` in Linux ([`DRIVERS`]), hubs, HID, and modules that say so. A
+//! device with another driver is disconnected and found again by the supervisor,
+//! which binds the driver anew.
 //!
 //! All of this runs in the resume of the bus, before the class drivers resume
 //! and while the supervisor is still held. So it must not wait for either.
@@ -28,6 +28,8 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_time::Deadline;
@@ -38,8 +40,8 @@ use crate::usb_quirks::flags;
 use crate::usbdev::{self, Link, Owner, UsbDev};
 use crate::xhci::{PortSpeed, Route, Topology, Xhci, MAX_CONTROLLERS};
 use crate::{
-    class_registry, control, hid, module_datapath, msc, usb_authorization, usb_port, usb_power,
-    usbfs,
+    cdc_acm, class_registry, control, hid, module_datapath, msc, serial, usb_authorization,
+    usb_port, usb_power, usbfs,
 };
 
 /// `wait_for_connected`: how long a device may take to show up on its port.
@@ -47,8 +49,8 @@ const CONNECT_MS: u64 = 2_000;
 const CONNECT_POLL_MS: u64 = 20;
 /// `PORT_INIT_TRIES`.
 const PORT_INIT_TRIES: usize = 4;
-/// `USB_CLASS_HID`.
-const CLASS_HID: u8 = 3;
+/// The driver of the interfaces that [`hid`] binds.
+const USBHID: &str = "usbhid";
 
 /// The controllers on which [`run`] works now.
 static RUNNING: [AtomicBool; MAX_CONTROLLERS] = [const { AtomicBool::new(false) }; MAX_CONTROLLERS];
@@ -158,23 +160,88 @@ fn may_change_speed(before: PortSpeed, now: PortSpeed) -> bool {
     now == before || (before, now) == (PortSpeed::Super, PortSpeed::SuperPlus)
 }
 
+/// What a driver does after a reset of its device. False if it cannot go on.
+type Resumed<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+
+/// A driver with a `reset_resume`.
+struct Driver {
+    /// Its name on the interfaces that it holds.
+    name: &'static str,
+    /// Whether it drives `(controller, slot)`.
+    drives: fn(u8, u8) -> bool,
+    /// Its part of the reset, with the device's configuration set again. What
+    /// the driver's own resume from a system sleep does comes after it.
+    resume: for<'a> fn(&'a Xhci, &'a UsbDev, &'a [u8]) -> Resumed<'a>,
+}
+
+/// The drivers of whole devices. One device may have several of them, such as a
+/// camera with a microphone.
+static DRIVERS: &[Driver] = &[
+    Driver {
+        name: "usb-storage",
+        drives: msc::is_bound,
+        resume: |xhci, dev, config| {
+            Box::pin(async move { msc::reset_resume(xhci, dev.slot, config).await.is_ok() })
+        },
+    },
+    Driver {
+        name: "cdc_acm",
+        drives: cdc_acm::is_bound,
+        resume: |xhci, dev, config| {
+            Box::pin(async move { cdc_acm::reset_resume(xhci, dev.slot, config).await.is_ok() })
+        },
+    },
+    Driver {
+        name: "usbserial_generic",
+        drives: serial::port::reset_resumes,
+        resume: |xhci, dev, config| {
+            Box::pin(async move {
+                serial::port::reset_resume(xhci, dev.slot, config)
+                    .await
+                    .is_ok()
+            })
+        },
+    },
+    Driver {
+        name: USBHID,
+        drives: hid::touchpad::is_bound,
+        resume: |xhci, dev, config| Box::pin(hid::touchpad::reset_resume(xhci, dev, config)),
+    },
+    Driver {
+        name: USBHID,
+        drives: hid::rmi_elan::is_bound,
+        resume: |xhci, dev, config| Box::pin(hid::rmi_elan::reset_resume(xhci, dev, config)),
+    },
+    Driver {
+        name: USBHID,
+        drives: hid::wacom::is_bound,
+        resume: |xhci, dev, config| Box::pin(hid::wacom::reset_resume(xhci, dev, config)),
+    },
+];
+
+/// Those of [`DRIVERS`] that drive `dev`.
+fn drivers_of(dev: &UsbDev) -> impl Iterator<Item = &'static Driver> {
+    let (controller, slot) = (dev.controller, dev.slot);
+    DRIVERS
+        .iter()
+        .filter(move |driver| (driver.drives)(controller, slot))
+}
+
 /// Whether the drivers of `dev` can go on after a reset. A device without a
 /// driver can as well: it keeps its `authorized`. usbfs is no driver here, its
 /// claims end with the reset, as in Linux.
 fn goes_on(dev: &UsbDev) -> bool {
-    if driver_goes_on(dev) {
+    if is_hub(dev) || module_datapath::reset_resumes(module_token(dev)) {
         return true;
     }
-    // Some HID drivers of narf bind without a claim.
-    let driven = |(_, owner): &(u8, Owner)| matches!(owner, Owner::Driver(_));
-    !dev.claims().iter().any(driven) && !dev.interfaces().iter().any(|i| i.class == CLASS_HID)
-}
-
-/// Whether the driver of `dev` has a `reset_resume`.
-fn driver_goes_on(dev: &UsbDev) -> bool {
-    is_hub(dev)
-        || msc::is_bound(dev.controller, dev.slot)
-        || module_datapath::reset_resumes(module_token(dev))
+    let goes_on = |(iface, owner): (u8, Owner)| match owner {
+        Owner::File(_) => true,
+        Owner::Driver(name) => {
+            hid::raw::binds_interface(dev.controller, dev.slot, iface)
+                || drivers_of(dev).any(|driver| driver.name == name)
+        }
+    };
+    dev.claims().into_iter().all(goes_on) && !hid::has_boot_driver(dev.controller, dev.slot)
 }
 
 fn module_token(dev: &UsbDev) -> u64 {
@@ -348,8 +415,9 @@ async fn plan(xhci: &Xhci, devs: Vec<Arc<UsbDev>>, kept: bool) -> Vec<(Arc<UsbDe
     steps
 }
 
-/// `unbind_marked_interfaces`: the interfaces of `dev` whose driver cannot go
-/// on lose it. Gives their numbers.
+/// `unbind_marked_interfaces`: the programs that use `dev` through usbfs lose
+/// its interfaces. Gives their numbers. The drivers of a device that is reset
+/// can go on.
 async fn let_go(dev: &UsbDev) -> Vec<u8> {
     let mut ifaces = Vec::new();
     for (iface, owner) in dev.claims() {
@@ -357,11 +425,6 @@ async fn let_go(dev: &UsbDev) -> Vec<u8> {
             usbfs::disconnect_interface(dev, iface).await;
             ifaces.push(iface);
         }
-    }
-    ifaces.extend(hid::raw::drop_bindings(dev));
-    if !driver_goes_on(dev) {
-        // One that holds none of its interfaces.
-        attach::unbind_classes(dev.controller, dev.slot);
     }
     ifaces
 }
@@ -443,16 +506,19 @@ async fn configure(xhci: &Xhci, dev: &UsbDev) -> bool {
     // Every interface is at setting 0 again.
     dev.set_config_value(value);
     if is_hub(dev) {
-        restart_hub(xhci, dev, config).await
-    } else if msc::is_bound(dev.controller, dev.slot) {
-        msc::reset_resume(xhci, dev.slot, config).await.is_ok()
-    } else if module_datapath::reset_resumes(module_token(dev)) {
-        module_datapath::reset_resume(module_token(dev))
-            .await
-            .is_ok()
-    } else {
-        true
+        return restart_hub(xhci, dev, config).await;
     }
+    let token = module_token(dev);
+    if module_datapath::reset_resumes(token) && module_datapath::reset_resume(token).await.is_err()
+    {
+        return false;
+    }
+    for driver in drivers_of(dev) {
+        if !(driver.resume)(xhci, dev, config).await {
+            return false;
+        }
+    }
+    true
 }
 
 /// `hub_reset_resume`: the hub is set up as in its probe, and its ports get
@@ -570,6 +636,10 @@ pub(crate) async fn run(xhci: &Xhci, kept: bool) {
         if !orphan && Box::pin(restore(xhci, dev, connected_by)).await {
             if is_hub(dev) {
                 connected_by = Deadline::after_ms(CONNECT_MS);
+            }
+            if let Some(config) = dev.active_config() {
+                let changed = Box::pin(hid::raw::reset_resume(dev, config)).await;
+                unbound.push((dev.clone(), changed));
             }
             continue;
         }

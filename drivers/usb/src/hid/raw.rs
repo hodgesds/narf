@@ -32,6 +32,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use narf_hid::quirks::{self, Id};
@@ -159,6 +160,13 @@ pub fn hid_interface_offsets(cfg: &[u8]) -> Vec<usize> {
     out
 }
 
+/// Interface `number` of `cfg`, at alternate setting 0.
+pub(super) fn interface(cfg: &[u8], number: u8) -> Option<HidInterface> {
+    let offsets = hid_interface_offsets(cfg).into_iter();
+    let mut found = offsets.filter_map(|at| parse_interface(cfg, at));
+    found.find(|hi| hi.number == number)
+}
+
 impl HidInterface {
     /// `USB_INTERFACE_SUBCLASS_BOOT` with the protocol of a keyboard or a
     /// mouse.
@@ -255,6 +263,8 @@ pub struct UsbHidTransport {
     /// a driver's reports may meet those of a hidraw client. The length of a
     /// report whose sender gave up on it, which still has that buffer.
     sending: Mutex<u32>,
+    /// A reset of the device took the report that was under way.
+    lost: AtomicBool,
     /// Closed when the interface is unbound.
     gate: PumpGate,
 }
@@ -276,6 +286,7 @@ impl UsbHidTransport {
             out_ep,
             flags,
             sending: Mutex::new(0),
+            lost: AtomicBool::new(false),
             gate: PumpGate::new(),
         }
     }
@@ -296,6 +307,10 @@ impl UsbHidTransport {
             // The interface may be unbound, or the slot belong to another
             // device, after a wait.
             let usb = self.device()?;
+            if self.lost.swap(false, Ordering::AcqRel) {
+                *left = 0;
+                return Err(HidIoError::Io);
+            }
             let sent = usb.poll_interrupt_out(ep.dci(), *left);
             if let Some(sent) = sent.transpose() {
                 *left = 0;
@@ -341,6 +356,7 @@ impl HidTransport for UsbHidTransport {
                 return earlier;
             }
         }
+        self.lost.store(false, Ordering::Release);
         self.device()?
             .arm_interrupt_out(ep.dci(), payload)
             .map_err(io_error)?;
@@ -424,6 +440,8 @@ struct RawBinding {
     iface: u8,
     in_ep: EndpointConfig,
     in_len: u32,
+    /// The interrupt endpoints as they were configured.
+    eps: Vec<EndpointConfig>,
     transport: Arc<UsbHidTransport>,
     dev: Arc<HidDevice>,
 }
@@ -534,19 +552,51 @@ impl<'a> Parent<'a> {
         }
     }
 
-    /// LINUX-GAP: a boot keyboard whose report descriptor cannot be used
-    /// still types, by the boot protocol, whose one report is always the same.
-    async fn boot_keyboard(&self, hi: &HidInterface) -> Option<(Vec<u8>, ReportDescriptor)> {
+    /// `hid_set_idle(dev, ifnum, 0, 0)`. Not every device answers it.
+    async fn set_idle(&self, hi: &HidInterface) {
+        let _ = self
+            .usb
+            .control_out(
+                RT_CLASS_IFACE_OUT,
+                HID_REQ_SET_IDLE,
+                0,
+                u16::from(hi.number),
+                &[],
+            )
+            .await;
+    }
+
+    /// SET_PROTOCOL. False if the device refuses it.
+    async fn set_protocol(&self, hi: &HidInterface, protocol: u16) -> bool {
         self.usb
             .control_out(
                 RT_CLASS_IFACE_OUT,
                 super::HID_REQ_SET_PROTOCOL,
-                super::HID_BOOT_PROTOCOL,
+                protocol,
                 u16::from(hi.number),
                 &[],
             )
             .await
-            .ok()?;
+            .is_ok()
+    }
+
+    /// `hid_post_reset`: whether the interface describes its reports as
+    /// `before` the reset. One in the boot protocol gets that again.
+    async fn same_reports(&self, hi: &HidInterface, before: &[u8]) -> bool {
+        if before == BOOT_KEYBOARD {
+            return self.set_protocol(hi, super::HID_BOOT_PROTOCOL).await;
+        }
+        self.report_descriptor(hi)
+            .await
+            .is_ok_and(|now| now == before)
+    }
+
+    /// LINUX-GAP: a boot keyboard whose report descriptor cannot be used
+    /// still types, by the boot protocol, whose one report is always the same.
+    async fn boot_keyboard(&self, hi: &HidInterface) -> Option<(Vec<u8>, ReportDescriptor)> {
+        if !self.set_protocol(hi, super::HID_BOOT_PROTOCOL).await {
+            return None;
+        }
         let parsed = narf_hid::parse(BOOT_KEYBOARD).ok()?;
         Some((BOOT_KEYBOARD.to_vec(), parsed))
     }
@@ -570,16 +620,7 @@ impl<'a> Parent<'a> {
             flags |= quirks::NOGET;
         }
         let usb = &self.usb;
-        // hid_set_idle(dev, ifnum, 0, 0), result ignored.
-        let _ = usb
-            .control_out(
-                RT_CLASS_IFACE_OUT,
-                HID_REQ_SET_IDLE,
-                0,
-                u16::from(hi.number),
-                &[],
-            )
-            .await;
+        self.set_idle(hi).await;
         let described = self.report_descriptor(hi).await.and_then(|rdesc| {
             let parsed = narf_hid::parse(&rdesc).map_err(|_| RawError::NotHid)?;
             Ok((rdesc, parsed))
@@ -622,6 +663,7 @@ impl<'a> Parent<'a> {
             iface: hi.number,
             in_ep,
             in_len,
+            eps,
             transport,
             dev: dev.clone(),
         });
@@ -794,6 +836,29 @@ impl RawBinding {
         }
     }
 
+    /// `hid_reset_resume`: the interface is started again after a reset of the
+    /// device, in the slot that it had. False if it is another one now or does
+    /// not answer.
+    async fn reset_resume(&self, parent: &Parent<'_>, cfg: &[u8]) -> bool {
+        self.transport.lost.store(true, Ordering::Release);
+        let Some(hi) = interface(cfg, self.iface) else {
+            return false;
+        };
+        let before = &self.dev.info().report_descriptor;
+        if !parent.same_reports(&hi, before).await {
+            return false;
+        }
+        parent.set_idle(&hi).await;
+        let dci = self.in_ep.dci();
+        if configure(&self.usb, &self.eps).await.is_err()
+            || self.usb.arm_interrupt_in(dci, self.in_len).is_err()
+        {
+            return false;
+        }
+        self.dev.reset_resume();
+        true
+    }
+
     /// The end of the binding: the pump and the raw users stay out from here
     /// on, and the device is gone.
     fn unregister(&self) {
@@ -926,12 +991,81 @@ pub(crate) fn drop_bindings(dev: &UsbDev) -> Vec<u8> {
     ifaces
 }
 
-/// Unbind every interface on `controller` (controller recovery).
-pub fn detach_all(controller: u8) {
-    for b in take(|b| b.controller == controller) {
+/// `hid_reset_resume` for the interfaces of `dev` that are bound here. Those
+/// that cannot go on are unbound. Gives their numbers.
+pub(crate) async fn reset_resume(dev: &UsbDev, cfg: &[u8]) -> Vec<u8> {
+    let of_dev = |b: &RawBinding| b.controller == dev.controller && b.slot == dev.slot;
+    let bindings: Vec<Arc<RawBinding>> = {
+        let all = RAW.lock();
+        all.iter().filter(|b| of_dev(b)).cloned().collect()
+    };
+    if bindings.is_empty() {
+        return Vec::new();
+    }
+    let parent = Parent::of(dev);
+    let mut failed = Vec::new();
+    for binding in bindings {
+        let done = match &parent {
+            Some(parent) => binding.reset_resume(parent, cfg).await,
+            None => false,
+        };
+        if !done {
+            failed.push(binding.iface);
+        }
+    }
+    for b in take(|b| of_dev(b) && failed.contains(&b.iface)) {
+        b.unregister();
+        // Its endpoints may be there already. A new binding configures them.
+        let dcis: Vec<u8> = b
+            .eps
+            .iter()
+            .map(|ep| ep.dci())
+            .filter(|&dci| b.usb.endpoint_kind(dci).is_some())
+            .collect();
+        if !dcis.is_empty() {
+            let _ = b.usb.drop_endpoints(&dcis).await;
+        }
+        dev.release(b.iface, &Owner::Driver("usbhid"));
+    }
+    failed
+}
+
+/// The same for interface `iface` of `dev`, which a driver of its own has
+/// bound and [`publish`]ed. That driver has yet to arm the interrupt endpoint.
+/// `None` if the interface cannot go on.
+pub(super) async fn restart_published(dev: &UsbDev, cfg: &[u8], iface: u8) -> Option<HidInterface> {
+    let hi = interface(cfg, iface)?;
+    let parent = Parent::of(dev)?;
+    let before = {
+        let all = PUBLISHED.lock();
+        let found = all
+            .iter()
+            .find(|p| (p.controller, p.slot) == (dev.controller, dev.slot));
+        found.map(|p| p.raw.0.clone())
+    };
+    if let Some(before) = before {
+        if !parent
+            .same_reports(&hi, &before.info().report_descriptor)
+            .await
+        {
+            return None;
+        }
+    }
+    let _ = parent.set_protocol(&hi, super::HID_REPORT_PROTOCOL).await;
+    parent.set_idle(&hi).await;
+    let mut eps = alloc::vec![hi.in_ep];
+    eps.extend(hi.out_ep);
+    configure(&parent.usb, &eps).await.ok()?;
+    Some(hi)
+}
+
+/// Unbind the interfaces on `controller` (controller recovery), but those of
+/// the devices in the slots `keep` stay.
+pub fn detach_all(controller: u8, keep: &[u8]) {
+    for b in take(|b| b.controller == controller && !keep.contains(&b.slot)) {
         b.unregister();
     }
-    withdraw(|p| p.controller == controller);
+    withdraw(|p| p.controller == controller && !keep.contains(&p.slot));
 }
 
 /// Drain the endpoint of the binding behind `dev`, for a caller
@@ -1039,10 +1173,7 @@ pub async fn register_binder_interface(xhci: &Xhci, slot: u8, iface: u8) -> Opti
     let usb = crate::usbdev::find(xhci.id(), slot)?;
     let cfg = usb.configs.first()?.clone();
     let config_value = *cfg.get(5)?;
-    let offset = hid_interface_offsets(&cfg)
-        .into_iter()
-        .find(|&o| cfg[o + 2] == iface)?;
-    let hi = parse_interface(&cfg, offset)?;
+    let hi = interface(&cfg, iface)?;
     if hi.report_len == 0 || usize::from(hi.report_len) > hid_device::HID_MAX_DESCRIPTOR_SIZE {
         return None;
     }

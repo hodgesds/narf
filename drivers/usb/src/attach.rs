@@ -1144,7 +1144,7 @@ pub(crate) fn take_hub(controller: u8, slot_id: u8) -> Option<HubBinding> {
 ///
 /// What this drops, exactly: the supervisor-pumped classes are
 /// cleared from their own registries (boot + report keyboards,
-/// mouse, touchpad, RMI/Elan touchpad, consumer, generic, ACM, xpad), every bound
+/// mouse, tablet, touchpad, RMI/Elan touchpad, consumer, generic, ACM, xpad), every bound
 /// MSC device is removed from `MSC_DEVICES` and unpublished via
 /// `msc::unbind_all_msc`, every bound fingerprint reader (including
 /// WBDI-bridged sensors) is removed and unpublished via
@@ -1185,13 +1185,14 @@ pub(crate) fn detach_bindings_except(controller: u8, keep: &[u8]) {
     hid::clear_boot_keyboards(controller);
     hid::keyboard::unregister_all_keyboards(controller);
     mouse::clear_mice(controller);
-    hid::touchpad::unregister_all_touchpads(controller);
-    hid::rmi_elan::unregister_all_rmi_elan(controller);
+    hid::wacom::detach_all(controller, keep);
+    hid::touchpad::unregister_all_touchpads(controller, keep);
+    hid::rmi_elan::unregister_all_rmi_elan(controller, keep);
     hid::consumer::clear_consumers(controller);
     hid::generic::unregister_all_generic(controller);
-    hid::raw::detach_all(controller);
-    crate::cdc_acm::clear_acm(controller);
-    crate::serial::port::clear_serial(controller);
+    hid::raw::detach_all(controller, keep);
+    crate::cdc_acm::clear_acm(controller, keep);
+    crate::serial::port::clear_serial(controller, keep);
     crate::xpad::clear_xpad(controller);
     crate::msc::unbind_all_msc(controller, keep);
     crate::fingerprint::unbind_all_fp(controller);

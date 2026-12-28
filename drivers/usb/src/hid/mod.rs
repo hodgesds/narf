@@ -979,6 +979,20 @@ pub fn hub_ports(controller: u8) -> alloc::vec::Vec<(u8, u8)> {
     v
 }
 
+/// Whether one of narf's own HID drivers that Linux has no counterpart for
+/// drives `slot_id`: those take what usbhid cannot use.
+pub(crate) fn has_boot_driver(controller: u8, slot_id: u8) -> bool {
+    let keyboard = {
+        let keyboards = KEYBOARDS.of(controller).lock();
+        keyboards.iter().any(|k| k.slot_id == slot_id)
+    };
+    keyboard
+        || keyboard::is_bound(controller, slot_id)
+        || mouse::is_bound(controller, slot_id)
+        || consumer::is_bound(controller, slot_id)
+        || generic::is_bound(controller, slot_id)
+}
+
 /// Supervisor wake step for hub-attached HID, run immediately
 /// before the pump calls each cycle (#840). A suspended port
 /// gates the device's interrupt endpoint, so the pump can
