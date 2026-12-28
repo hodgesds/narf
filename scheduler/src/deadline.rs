@@ -37,6 +37,8 @@ mod balance;
 mod bandwidth;
 mod entity;
 mod inherit;
+#[cfg(feature = "kernel-test")]
+mod inherit_tests;
 mod server;
 mod task;
 #[cfg(feature = "kernel-test")]
@@ -52,6 +54,11 @@ pub(crate) use bandwidth::{
 };
 pub use entity::to_ratio;
 pub(crate) use entity::Params;
+#[cfg(feature = "kernel-test")]
+pub use inherit::{
+    __test_in_force, __test_instance, __test_set_deadline, __test_settle, __test_use_up,
+    __test_zero_lag_passes,
+};
 pub use inherit::{last_deadline, DeadlineLoan};
 pub(crate) use server::{fair_queued, prepare_cpu, tick};
 pub use server::{fair_server_params, set_fair_server_params, ParamError};

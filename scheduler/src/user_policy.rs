@@ -1263,6 +1263,27 @@ pub(crate) fn budget_view(slot: &crate::TaskSlot, now: u64) -> BudgetView {
     view
 }
 
+/// What [`refresh`] does with the reservation of a task that has no slot.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn settle_for_test(id: TaskId, awake: bool) {
+    let control = CONTROLS.lock().get(&id).cloned();
+    let Some(control) = control else {
+        return;
+    };
+    let config = control.desired.lock().config;
+    control.policy.store(config.policy as u8, Ordering::Release);
+    let dl = control.dl.lock().clone();
+    let Some(dl) = dl else {
+        return;
+    };
+    if config.policy.is_deadline() {
+        dl.configure(&config.deadline, false);
+        dl.settle(narf_lib::percpu::current_cpu(), awake);
+    } else {
+        dl.leave();
+    }
+}
+
 pub(crate) fn reset_for_test() {
     crate::tunables::__reset_rt_limits();
     CONTROLS.lock().clear();
@@ -1997,5 +2018,146 @@ pub(crate) mod tests {
     kernel_test_in!(
         "scheduler/user_policy",
         smoke_user_deadline_preempts_fifo99_throttles_and_replenishes
+    );
+
+    /// Run `slot` as `config` with what the sleeping task `lender` lends it.
+    fn lend(
+        slot: &crate::TaskSlot,
+        lender: TaskId,
+        grant: &TcbArc<UserSchedulingAuthority>,
+    ) -> Result<(), &'static str> {
+        let loan = DeadlineLoan::from_task(lender).ok_or("a deadline task has nothing to lend")?;
+        let config = UserScheduling {
+            policy: UserPolicy::Deadline,
+            slice_cycles: 1000,
+            ..Default::default()
+        };
+        if set_user_scheduling(slot.id, config, Some(grant.clone()))
+            != Err(UserSchedulingError::InvalidParameters)
+        {
+            return Err("a task is a deadline task without a reservation and without a loan");
+        }
+        set_user_scheduling_lent(slot.id, config, Some(grant.clone()), Some(loan))
+            .map_err(|_| "a loan was refused")
+    }
+
+    /// `rt_mutex_setprio` as the queue sees it: a task on a loan runs before
+    /// realtime tasks and deadline tasks with a later deadline, is not throttled,
+    /// and has its old place back afterwards.
+    fn smoke_user_deadline_loan_moves_a_task_up_and_back() -> TestResult {
+        crate::__reset_queues_for_test();
+        let result = loan_moves_a_task_up_and_back();
+        // The timers of the tasks are seconds ahead.
+        crate::__reset_queues_for_test();
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(reason) => TestResult::Fail(reason),
+        }
+    }
+
+    fn loan_moves_a_task_up_and_back() -> Result<(), &'static str> {
+        let grant = authority();
+        let cpu = narf_lib::percpu::current_cpu();
+        let (owner, fifo, late) = (slot(), slot(), slot());
+        configure(&fifo, UserPolicy::Fifo, 99, &grant);
+        configure_dl(&late, 1_000_000_000, 9_000_000_000, 9_000_000_000, &grant);
+        // It waits for the lock of the owner.
+        let mut lender = slot();
+        configure_dl(&lender, 1_000_000_000, 2_000_000_000, 2_000_000_000, &grant);
+        refresh(&mut lender, cpu);
+        lender.awake.flag.store(false, Ordering::Release);
+        refresh(&mut lender, cpu);
+        let (owner_id, late_id) = (owner.id, late.id);
+        let mut q = ArenaDeque::from([fifo, late, owner]);
+        lend(&q[2], lender.id, &grant)?;
+        let owner = pick(&mut q);
+        if owner.id != owner_id || owner.spec.class != SchedClass::Deadline {
+            return Err("a task on a loan did not run first");
+        }
+        let deadline = dl_abs_deadline(&owner).ok_or("a task on a loan has no deadline")?;
+        let left = budget_view(&owner, narf_time::now_cycles()).remaining_cycles;
+        if left < 1_000_000_000 {
+            return Err("a task on a loan does not have its runtime");
+        }
+        // More than that, in case the CPU gets slower meanwhile.
+        charge(&owner, cpu, left.saturating_mul(4));
+        if budget_view(&owner, narf_time::now_cycles()).eligibility != BudgetEligibility::Eligible
+            || dl_abs_deadline(&owner) < Some(deadline)
+            || take_dl_overrun(owner_id)
+        {
+            return Err("a task on a loan was throttled, or told of an overrun");
+        }
+        set_user_scheduling(owner_id, UserScheduling::default(), None)
+            .map_err(|_| "the end of a loan was refused")?;
+        q.push_back(owner);
+        let late = pick(&mut q);
+        if late.id != late_id {
+            return Err("a task ran on a loan that was over");
+        }
+        let owner = q.iter().find(|slot| slot.id == owner_id);
+        if owner.is_none_or(|owner| owner.spec.class != SchedClass::Default) {
+            return Err("a task did not get its class back");
+        }
+        Ok(())
+    }
+    kernel_test_in!(
+        "scheduler/user_policy",
+        smoke_user_deadline_loan_moves_a_task_up_and_back
+    );
+
+    /// A loan does not touch what a `SCHED_RR` task has left of its quantum, and
+    /// ends at the head of its queue (`oldprio < prio`). It needs no big CPU.
+    fn smoke_user_deadline_loan_keeps_the_quantum() -> TestResult {
+        crate::__reset_queues_for_test();
+        let result = loan_keeps_the_quantum();
+        crate::__reset_queues_for_test();
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(reason) => TestResult::Fail(reason),
+        }
+    }
+
+    fn loan_keeps_the_quantum() -> Result<(), &'static str> {
+        let grant = authority();
+        let cpu = narf_lib::percpu::current_cpu();
+        let mut other = slot();
+        configure(&other, UserPolicy::RoundRobin, 50, &grant);
+        refresh(&mut other, cpu);
+        let mut owner = slot();
+        bind(
+            owner.user_scheduling.as_ref().ok_or("no user slot")?,
+            &owner.awake,
+        );
+        configure(&owner, UserPolicy::RoundRobin, 50, &grant);
+        refresh(&mut owner, cpu);
+        after_dispatch(&owner, 400);
+        let mut lender = slot();
+        configure_dl(&lender, 1_000_000_000, 2_000_000_000, 2_000_000_000, &grant);
+        refresh(&mut lender, cpu);
+        lend(&owner, lender.id, &grant)?;
+        refresh(&mut owner, cpu);
+        if owner.spec.class != SchedClass::Deadline
+            || owner.awake.dl_capacity.load(Ordering::Acquire) != 1
+        {
+            return Err("a task on a loan is no deadline task to a wake");
+        }
+        configure(&owner, UserPolicy::RoundRobin, 50, &grant);
+        refresh(&mut owner, cpu);
+        let control = owner
+            .user_scheduling
+            .as_ref()
+            .map(|user| user.control.clone());
+        let left = control.map(|control| control.rr_remaining.load(Ordering::Acquire));
+        if left != Some(600) || owner.awake.dl_capacity.load(Ordering::Acquire) != 0 {
+            return Err("a loan changed the quantum of a round robin task");
+        }
+        if order(&owner) >= order(&other) {
+            return Err("a realtime task went to the tail of its queue after a loan");
+        }
+        Ok(())
+    }
+    kernel_test_in!(
+        "scheduler/user_policy",
+        smoke_user_deadline_loan_keeps_the_quantum
     );
 }

@@ -16,7 +16,7 @@ use crate::tcb::ArenaDeque;
 use crate::user_policy::DeadlineParams;
 use crate::{BudgetEligibility, ClassScheduler, CpuId, SchedClass, TaskSlot};
 
-fn entity(runtime: u64, deadline: u64, period: u64) -> Entity {
+pub(super) fn entity(runtime: u64, deadline: u64, period: u64) -> Entity {
     let mut se = Entity::default();
     se.set_params(Params {
         runtime,
@@ -27,9 +27,9 @@ fn entity(runtime: u64, deadline: u64, period: u64) -> Entity {
 }
 
 /// Queued, throttled, the runtime, the deadline and the timer.
-type Seen = (bool, bool, i64, u64, Option<u64>);
+pub(super) type Seen = (bool, bool, i64, u64, Option<u64>);
 
-fn seen(se: &Entity) -> Seen {
+pub(super) fn seen(se: &Entity) -> Seen {
     (se.queued, se.throttled, se.runtime, se.deadline, se.timer)
 }
 
@@ -237,7 +237,7 @@ kernel_test_in!(
 );
 
 /// In cycles, long enough that no step waits for one on a slow machine.
-const SECONDS: u64 = 4_000_000_000;
+pub(super) const SECONDS: u64 = 4_000_000_000;
 
 fn bandwidth_checks() -> Result<(), &'static str> {
     let me = narf_lib::percpu::current_cpu();
@@ -253,7 +253,7 @@ fn bandwidth_checks() -> Result<(), &'static str> {
         return Err("one percent of a CPU was refused");
     }
     let task = TcbArc::new(DlTask::new());
-    task.configure(&params);
+    task.configure(&params, false);
     task.settle(me, true);
     if bandwidth::on_cpu(me) != (bandwidth, bandwidth) {
         return Err("a CPU does not count a task that is runnable there");
@@ -293,7 +293,7 @@ fn bandwidth_checks() -> Result<(), &'static str> {
     if !bandwidth::reserve(0, bandwidth) {
         return Err("bandwidth that was given back cannot be had");
     }
-    task.configure(&params);
+    task.configure(&params, false);
     task.settle(me, true);
     task.with_entity(|se| se.runtime = se.params.runtime as i64 / 2);
     task.owe(bandwidth);
