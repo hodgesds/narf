@@ -451,8 +451,8 @@ impl Vram {
         &self,
     ) -> alloc::vec::Vec<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>> {
         self.resident.lock().retain(|weak| weak.strong_count() != 0);
-        crate::tcb_map::snapshot(
-            &self.resident,
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.resident.lock(),
             |resident| resident.len(),
             |resident, objects| {
                 objects.extend(resident.iter().filter_map(|weak| weak.upgrade()));

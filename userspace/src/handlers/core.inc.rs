@@ -10944,15 +10944,17 @@ fn xattr_side_remove(path: &str, name: &str) -> bool {
 
 /// The attribute names the side table holds for `path`.
 fn xattr_side_names(path: &str) -> alloc::vec::Vec<alloc::string::String> {
-    let g = XATTR_TABLE.lock();
-    match g.as_ref() {
-        Some(m) => m
-            .keys()
-            .filter(|(p, _)| p == path)
-            .map(|(_, n)| n.clone())
-            .collect(),
-        None => alloc::vec::Vec::new(),
-    }
+    narf_lib::sync::snapshot_pre_reserved(
+        || XATTR_TABLE.lock(),
+        |table| {
+            let names = table.iter().flat_map(|m| m.keys());
+            names.filter(|(p, _)| p == path).count()
+        },
+        |table, out| {
+            let names = table.iter().flat_map(|m| m.keys());
+            out.extend(names.filter(|(p, _)| p == path).map(|(_, n)| n.clone()));
+        },
+    )
 }
 
 /// Seed a side-table entry directly. Staging the overlay copy-up state
@@ -12331,16 +12333,9 @@ fn xattr_list_core(path: CheckedPath, held: Option<HeldXattr>, ctx: &mut dyn Tra
         None => {}
     }
     let mut names: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-    {
-        let g = XATTR_TABLE.lock();
-        if let Some(m) = g.as_ref() {
-            for (p, n) in m.keys() {
-                if **p == *path {
-                    names.extend_from_slice(n.as_bytes());
-                    names.push(0);
-                }
-            }
-        }
+    for name in xattr_side_names(&path) {
+        names.extend_from_slice(name.as_bytes());
+        names.push(0);
     }
     hide_trusted_names(&mut names);
     if size == 0 {
@@ -20066,13 +20061,12 @@ pub fn __test_parent_of_set_with_signal(child: u64, parent: u64, exit_signal: u8
 /// `task->children`: the processes that `task` itself created and that were not
 /// waited for yet, in the order of their pids.
 pub(crate) fn children_of(task: u64) -> alloc::vec::Vec<u64> {
-    let links = PARENT_OF.lock();
-    links.as_ref().map_or_else(alloc::vec::Vec::new, |map| {
-        map.iter()
-            .filter(|(_, link)| link.parent == task)
-            .map(|(&child, _)| child)
-            .collect()
-    })
+    let own = |(&child, link): (&u64, &ChildLink)| (link.parent == task).then_some(child);
+    narf_lib::sync::snapshot_pre_reserved(
+        || PARENT_OF.lock(),
+        |links| links.iter().flatten().filter_map(own).count(),
+        |links, out| out.extend(links.iter().flatten().filter_map(own)),
+    )
 }
 
 pub(crate) fn parent_of_remove(child: u64) {
@@ -20623,17 +20617,7 @@ fn move_children(
 
     // Still-running children: deliver each one's PR_SET_PDEATHSIG before the
     // rows move, then retarget them to the selected reaper.
-    let children: alloc::vec::Vec<u64> = {
-        let g = PARENT_OF.lock();
-        g.as_ref()
-            .map(|m| {
-                m.iter()
-                    .filter(|(_, link)| link.parent == parent_tid)
-                    .map(|(&c, _)| c)
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
+    let children = children_of(parent_tid);
     for child_pid in &children {
         let child_tid = pid_to_task_raw(*child_pid).unwrap_or(*child_pid);
         let sig = read_prctl(child_tid).pdeathsig;
@@ -21205,12 +21189,17 @@ pub(crate) fn for_each_group_member(tgid: u64, mut f: impl FnMut(u64) -> bool) {
 /// May include a task that has since exited (best-effort removal); callers
 /// re-check liveness. Replaces `task_pid_snapshot().filter(pid == tgid)`.
 pub(crate) fn thread_group_members(tgid: u64) -> alloc::vec::Vec<u64> {
-    TGID_MEMBERS
-        .lock()
-        .as_ref()
-        .and_then(|m| m.get(&tgid))
-        .map(|s| s.iter().copied().collect())
-        .unwrap_or_default()
+    narf_lib::sync::snapshot_pre_reserved(
+        || TGID_MEMBERS.lock(),
+        |groups| {
+            let group = groups.as_ref().and_then(|m| m.get(&tgid));
+            group.map_or(0, |tasks| tasks.len())
+        },
+        |groups, out| {
+            let group = groups.as_ref().and_then(|m| m.get(&tgid));
+            out.extend(group.into_iter().flatten().copied());
+        },
+    )
 }
 
 /// Test-only: drop a task's TASK_TO_PID row and its [`TGID_MEMBERS`] entry, so a
@@ -22062,15 +22051,12 @@ fn session_of_pgrp(pgrp: u64) -> Option<u64> {
         return Some(read_sid(current));
     }
 
-    let members: alloc::vec::Vec<u64> = PGID_TABLE
-        .lock()
-        .as_ref()
-        .map(|m| {
-            m.iter()
-                .filter_map(|(&task, &group)| (group == pgrp).then_some(task))
-                .collect()
-        })
-        .unwrap_or_default();
+    let member = |(&task, &group): (&u64, &u64)| (group == pgrp).then_some(task);
+    let members = narf_lib::sync::snapshot_pre_reserved(
+        || PGID_TABLE.lock(),
+        |groups| groups.iter().flatten().filter_map(member).count(),
+        |groups, out| out.extend(groups.iter().flatten().filter_map(member)),
+    );
     members
         .into_iter()
         .find(|&task| crate::task::task_get(task).is_some())
@@ -25897,18 +25883,27 @@ struct ShmAttachment {
 
 type ShmAttachmentKey = (u64, u64); // (address-space incarnation, detach base)
 
+/// The attachments of one address space that start at one address.
+type ShmAttachmentRow = (ShmAttachmentKey, alloc::vec::Vec<ShmAttachment>);
+
 /// Sorted attachment index with fallible preparation for insertion.
 ///
 /// BTreeMap has no stable fallible entry API: inserting a post-mremap
 /// destination could therefore invoke the kernel allocation-error handler
-/// after page tables had already changed. This compact index retains O(log n)
-/// exact lookup through binary search while allowing callers to reserve both
-/// the outer key slot and inner attachment slot before mutation. Insertion and
-/// removal shift O(n) records, which is acceptable for low-frequency SysV
-/// topology changes and does not affect normal `shmdt` lookup complexity.
+/// after page tables had already changed. The rows of an address space are a
+/// compact list, which retains O(log n) exact lookup through binary search
+/// while allowing callers to reserve both the outer key slot and inner
+/// attachment slot before mutation. Insertion and removal shift O(n) records,
+/// which is acceptable for low-frequency SysV topology changes and does not
+/// affect normal `shmdt` lookup complexity.
+///
+/// Each address space has a list of its own. One for all of them would be as
+/// long as every process together makes it, and it grows under a spinlock,
+/// where there is no long piece of memory to be had.
 #[derive(Default)]
 struct ShmAttachmentRegistry {
-    entries: alloc::vec::Vec<(ShmAttachmentKey, alloc::vec::Vec<ShmAttachment>)>,
+    /// None is empty, but for a moment in [`Self::try_reserve_key`].
+    spaces: alloc::collections::BTreeMap<u64, alloc::vec::Vec<ShmAttachmentRow>>,
 }
 
 impl ShmAttachmentRegistry {
@@ -25916,73 +25911,67 @@ impl ShmAttachmentRegistry {
         Self::default()
     }
 
-    fn search(&self, key: ShmAttachmentKey) -> Result<usize, usize> {
-        self.entries
-            .binary_search_by_key(&key, |(entry_key, _)| *entry_key)
+    fn search(rows: &[ShmAttachmentRow], key: ShmAttachmentKey) -> Result<usize, usize> {
+        rows.binary_search_by_key(&key, |(row_key, _)| *row_key)
     }
 
     fn get(&self, key: &ShmAttachmentKey) -> Option<&alloc::vec::Vec<ShmAttachment>> {
-        self.search(*key).ok().map(|index| &self.entries[index].1)
+        let rows = self.as_slice(key.0);
+        let index = Self::search(rows, *key).ok()?;
+        Some(&rows[index].1)
     }
 
     fn get_mut(&mut self, key: &ShmAttachmentKey) -> Option<&mut alloc::vec::Vec<ShmAttachment>> {
-        self.search(*key)
-            .ok()
-            .map(|index| &mut self.entries[index].1)
+        let rows = self.as_slice_mut(key.0);
+        let index = Self::search(rows, *key).ok()?;
+        Some(&mut rows[index].1)
     }
 
     fn contains_key(&self, key: &ShmAttachmentKey) -> bool {
-        self.search(*key).is_ok()
+        self.get(key).is_some()
     }
 
-    fn as_bounds(&self, as_key: u64) -> core::ops::Range<usize> {
-        let start = self
-            .entries
-            .partition_point(|((entry_as, _), _)| *entry_as < as_key);
-        let end = self
-            .entries
-            .partition_point(|((entry_as, _), _)| *entry_as <= as_key);
-        start..end
+    fn as_slice(&self, as_key: u64) -> &[ShmAttachmentRow] {
+        match self.spaces.get(&as_key) {
+            Some(rows) => rows,
+            None => &[],
+        }
     }
 
-    fn as_slice(&self, as_key: u64) -> &[(ShmAttachmentKey, alloc::vec::Vec<ShmAttachment>)] {
-        let bounds = self.as_bounds(as_key);
-        &self.entries[bounds]
-    }
-
-    fn as_slice_mut(
-        &mut self,
-        as_key: u64,
-    ) -> &mut [(ShmAttachmentKey, alloc::vec::Vec<ShmAttachment>)] {
-        let bounds = self.as_bounds(as_key);
-        &mut self.entries[bounds]
+    fn as_slice_mut(&mut self, as_key: u64) -> &mut [ShmAttachmentRow] {
+        match self.spaces.get_mut(&as_key) {
+            Some(rows) => rows,
+            None => &mut [],
+        }
     }
 
     /// Ensure a key exists and its value Vec can accept `additional` records.
     /// Both allocations complete before the empty key is published.
     fn try_reserve_key(&mut self, key: ShmAttachmentKey, additional: usize) -> Result<(), ()> {
-        match self.search(key) {
-            Ok(index) => self.entries[index]
-                .1
-                .try_reserve_exact(additional)
-                .map_err(|_| ()),
-            Err(index) => {
-                let mut values = alloc::vec::Vec::new();
-                values.try_reserve_exact(additional).map_err(|_| ())?;
-                self.entries.try_reserve_exact(1).map_err(|_| ())?;
-                self.entries.insert(index, (key, values));
-                Ok(())
-            }
+        if let Some(entries) = self.get_mut(&key) {
+            return entries.try_reserve_exact(additional).map_err(|_| ());
         }
+        let mut values = alloc::vec::Vec::new();
+        values.try_reserve_exact(additional).map_err(|_| ())?;
+        let rows = self.spaces.entry(key.0).or_default();
+        if rows.try_reserve(1).is_err() {
+            if rows.is_empty() {
+                self.spaces.remove(&key.0);
+            }
+            return Err(());
+        }
+        let index = Self::search(rows, key).unwrap_or_else(|index| index);
+        rows.insert(index, (key, values));
+        Ok(())
     }
 
     /// Push after [`Self::try_reserve_key`], without allocation.
     fn push_reserved(&mut self, key: ShmAttachmentKey, attachment: ShmAttachment) {
-        let index = self
-            .search(key)
+        let entries = self
+            .get_mut(&key)
             .expect("reserved SysV attachment key disappeared");
-        debug_assert!(self.entries[index].1.len() < self.entries[index].1.capacity());
-        self.entries[index].1.push(attachment);
+        debug_assert!(entries.len() < entries.capacity());
+        entries.push(attachment);
     }
 
     fn try_push(
@@ -25998,16 +25987,28 @@ impl ShmAttachmentRegistry {
     }
 
     fn remove(&mut self, key: &ShmAttachmentKey) -> Option<alloc::vec::Vec<ShmAttachment>> {
-        self.search(*key)
-            .ok()
-            .map(|index| self.entries.remove(index).1)
+        let rows = self.spaces.get_mut(&key.0)?;
+        let index = Self::search(rows, *key).ok()?;
+        let (_, entries) = rows.remove(index);
+        if rows.is_empty() {
+            self.spaces.remove(&key.0);
+        }
+        Some(entries)
+    }
+
+    /// Take out all attachments of an address space.
+    fn remove_space(&mut self, as_key: u64) -> alloc::vec::Vec<ShmAttachmentRow> {
+        self.spaces.remove(&as_key).unwrap_or_default()
     }
 
     fn retain(
         &mut self,
         mut keep: impl FnMut(&ShmAttachmentKey, &mut alloc::vec::Vec<ShmAttachment>) -> bool,
     ) {
-        self.entries.retain_mut(|(key, entries)| keep(key, entries));
+        self.spaces.retain(|_, rows| {
+            rows.retain_mut(|(key, entries)| keep(key, entries));
+            !rows.is_empty()
+        });
     }
 }
 type ShmAddressSpaceOwners = alloc::collections::BTreeMap<u64, alloc::collections::BTreeSet<u64>>;
@@ -26084,18 +26085,19 @@ pub fn proc_sysvipc_shm() -> alloc::string::String {
     let ns = current_shm_ipc_ns_id();
     let reader = current_task_id();
     let mut out = alloc::string::String::new();
-    let rows: alloc::vec::Vec<(u64, ShmSegment)> = {
-        let segments = SHM_SEGMENTS.lock();
-        segments
-            .as_ref()
-            .map(|map| {
-                map.iter()
+    let rows: alloc::vec::Vec<(u64, ShmSegment)> = narf_lib::sync::snapshot_pre_reserved(
+        || SHM_SEGMENTS.lock(),
+        |segments| segments.as_ref().map_or(0, |map| map.len()),
+        |segments, rows| {
+            rows.extend(
+                segments
+                    .iter()
+                    .flatten()
                     .filter(|((seg_ns, _), seg)| *seg_ns == ns && !seg.removed)
-                    .map(|((_, id), seg)| (*id, seg.clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
+                    .map(|((_, id), seg)| (*id, seg.clone())),
+            );
+        },
+    );
     for (id, seg) in rows {
         let _ = writeln!(
             out,
@@ -26147,24 +26149,38 @@ fn shm_forced_rmid(ipc_ns: u64) -> bool {
     crate::sysvipc::limits_of(ipc_ns).shm_rmid_forced
 }
 
+/// The segments of an IPC namespace: as many as its programs make.
+fn shm_objects_of(ipc_ns: u64) -> alloc::vec::Vec<ShmObjectKey> {
+    let own = |object: &&ShmObjectKey| object.0 == ipc_ns;
+    narf_lib::sync::snapshot_pre_reserved(
+        || SHM_SEGMENTS.lock(),
+        |segments| {
+            let objects = segments.iter().flat_map(|map| map.keys());
+            objects.filter(own).count()
+        },
+        |segments, out| {
+            let objects = segments.iter().flat_map(|map| map.keys());
+            out.extend(objects.filter(own).copied());
+        },
+    )
+}
+
 /// `ipc/shm.c::shm_destroy_orphaned`, which
 /// `proc_ipc_dointvec_minmax_orphans` runs the moment `shm_rmid_forced` is
 /// written: every segment in the namespace that is ALREADY unattached goes
 /// away immediately rather than waiting for a detach that will never come.
 pub fn shm_destroy_orphaned(ipc_ns: u64) {
-    let destroy: alloc::vec::Vec<u64> = {
+    let objects = shm_objects_of(ipc_ns);
+    let mut destroy = alloc::vec::Vec::with_capacity(objects.len());
+    {
         let mut segments = SHM_SEGMENTS.lock();
         let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
-        let orphans: alloc::vec::Vec<ShmObjectKey> = map
-            .iter()
-            .filter(|((ns, _), seg)| *ns == ipc_ns && seg.nattch == 0)
-            .map(|(object, _)| *object)
-            .collect();
-        orphans
-            .into_iter()
-            .filter_map(|object| map.remove(&object).map(|seg| seg.handle))
-            .collect()
-    };
+        for object in objects {
+            if map.get(&object).is_some_and(|seg| seg.nattch == 0) {
+                destroy.extend(map.remove(&object).map(|seg| seg.handle));
+            }
+        }
+    }
     if let Some(vtable) = shmem_vtable() {
         for handle in destroy {
             if handle != 0 {
@@ -26210,26 +26226,21 @@ fn shm_fork_process(
     let inherited = {
         let mut attachments = SHM_ATTACHMENTS.lock();
         let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
-        let inherited: alloc::vec::Vec<_> = map
-            .as_slice(parent_key)
-            .iter()
-            .flat_map(|((_, base), entries)| {
-                entries
-                    .iter()
-                    .cloned()
-                    .map(|entry| (*base, entry))
-                    .collect::<alloc::vec::Vec<_>>()
-            })
-            .filter_map(|(base, mut entry)| {
+        let mut inherited = alloc::vec::Vec::new();
+        // One row at a time, as a copy of all would be made under the lock.
+        for row in 0..map.as_slice(parent_key).len() {
+            let ((_, base), entries) = map.as_slice(parent_key)[row].clone();
+            for mut entry in entries {
                 for &(lo, hi) in &withheld {
                     shm_punch_fragments(&mut entry.fragments, lo, hi);
                 }
-                (!entry.fragments.is_empty()).then_some((base, entry))
-            })
-            .collect();
-        for (base, entry) in &inherited {
-            if map.try_push((child_key, *base), entry.clone()).is_err() {
-                panic!("could not reserve inherited SysV attachment registry entry");
+                if entry.fragments.is_empty() {
+                    continue;
+                }
+                inherited.push((entry.ipc_ns, entry.shmid));
+                if map.try_push((child_key, base), entry).is_err() {
+                    panic!("could not reserve inherited SysV attachment registry entry");
+                }
             }
         }
         inherited
@@ -26240,8 +26251,8 @@ fn shm_fork_process(
     let now = shm_now_seconds();
     let mut segments = SHM_SEGMENTS.lock();
     let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
-    for (_, attachment) in inherited {
-        if let Some(seg) = map.get_mut(&(attachment.ipc_ns, attachment.shmid)) {
+    for object in inherited {
+        if let Some(seg) = map.get_mut(&object) {
             seg.nattch = seg.nattch.saturating_add(1);
             seg.lpid = lpid;
             seg.atime = now;
@@ -26256,17 +26267,13 @@ pub(crate) fn shm_process_exit(pid: u64, _tid: u64) {
         let mut owners = SHM_AS_OWNERS.lock();
         let map = owners.get_or_insert_with(alloc::collections::BTreeMap::new);
         let mut closing = alloc::vec::Vec::new();
-        let keys: alloc::vec::Vec<_> = map.keys().copied().collect();
-        for key in keys {
-            let remove = map.get_mut(&key).is_some_and(|pids| {
-                pids.remove(&pid);
-                pids.is_empty()
-            });
-            if remove {
-                map.remove(&key);
+        map.retain(|&key, pids| {
+            pids.remove(&pid);
+            if pids.is_empty() {
                 closing.push(key);
             }
-        }
+            !pids.is_empty()
+        });
         closing
     };
     shm_close_address_spaces(&closing_keys, pid);
@@ -26281,11 +26288,10 @@ pub fn drop_address_space_shm(address_space_id: u64) {
         .lock()
         .as_mut()
         .is_some_and(|owners| owners.remove(&address_space_id).is_some());
-    let attached = SHM_ATTACHMENTS.lock().as_ref().is_some_and(|map| {
-        map.entries
-            .iter()
-            .any(|((key, _), _)| *key == address_space_id)
-    });
+    let attached = SHM_ATTACHMENTS
+        .lock()
+        .as_ref()
+        .is_some_and(|map| !map.as_slice(address_space_id).is_empty());
     if tracked || attached {
         shm_close_address_spaces(&[address_space_id], 0);
     } else if let Some(map) = SHM_MAPPING_TRANSACTIONS.lock().as_mut() {
@@ -26313,14 +26319,10 @@ fn shm_close_address_spaces(closing_keys: &[u64], pid: u64) {
     let detached = {
         let mut attachments = SHM_ATTACHMENTS.lock();
         let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
-        let keys: alloc::vec::Vec<_> = map
-            .entries
+        closing_keys
             .iter()
-            .map(|(key, _)| *key)
-            .filter(|(as_key, _)| closing_keys.contains(as_key))
-            .collect();
-        keys.into_iter()
-            .flat_map(|key| map.remove(&key).unwrap_or_default())
+            .flat_map(|&key| map.remove_space(key))
+            .flat_map(|(_, entries)| entries)
             .map(|attachment| (attachment.ipc_ns, attachment.shmid))
             .collect::<alloc::vec::Vec<_>>()
     };
@@ -27508,15 +27510,11 @@ mod child_reap_signalfd_tests {
 /// attachment records retain the backing until final detach/process exit.
 #[cfg(feature = "container")]
 pub(crate) fn shm_ipc_namespace_drop(ipc_ns: u64) {
-    let mut destroy = alloc::vec::Vec::new();
+    let objects = shm_objects_of(ipc_ns);
+    let mut destroy = alloc::vec::Vec::with_capacity(objects.len());
     {
         let mut segments = SHM_SEGMENTS.lock();
         let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
-        let objects: alloc::vec::Vec<_> = map
-            .keys()
-            .filter(|(namespace, _)| *namespace == ipc_ns)
-            .copied()
-            .collect();
         for object in objects {
             let Some(seg) = map.get_mut(&object) else {
                 continue;

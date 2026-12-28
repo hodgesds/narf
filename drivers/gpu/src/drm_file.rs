@@ -215,8 +215,8 @@ pub fn set_client_name_ioctl(
 
 /// The open files of card `card`, oldest first.
 pub fn files_of(card: u32) -> Vec<narf_lib::tcb_arena::TcbArc<DrmFile>> {
-    crate::tcb_map::snapshot(
-        &FILES,
+    narf_lib::sync::snapshot_pre_reserved(
+        || FILES.lock(),
         |all| all.len(),
         |all, files| files.extend(all.iter().filter(|f| f.card == card).cloned()),
     )

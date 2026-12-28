@@ -207,7 +207,7 @@ impl Drop for CpuState {
         // removed while members were still published: restore them to
         // the default config instead of leaving a stale weight/quota
         // keyed to a dead state, and withdraw the quota group.
-        let mut direct: Vec<u64> = self.direct.lock().iter().copied().collect();
+        let mut direct = super::ids_in(&self.direct);
         {
             // One that another level has taken over keeps what that one gave it.
             let mut leaf = LEAF_BY_KEY.lock();
@@ -350,7 +350,7 @@ impl CpuState {
     /// Collect `(key, effective config)` for every direct member of
     /// this level, for one batched scheduler publication.
     fn collect_direct(&self, out: &mut Vec<(u64, narf_scheduler::CgroupCpuConfig)>) {
-        let direct: Vec<u64> = self.direct.lock().iter().copied().collect();
+        let direct = super::ids_in(&self.direct);
         if direct.is_empty() {
             // The way up to the root is as long as userspace made it.
             return;
@@ -562,7 +562,7 @@ impl ControllerState for CpuState {
     fn read(&self, file: &str) -> String {
         match file {
             "cpu.stat" => {
-                let members: Vec<u64> = self.members.lock().iter().copied().collect();
+                let members = super::ids_in(&self.members);
                 let usage = usage_usec(&members);
                 let forced_idle = members_forced_idle_usec(&members);
                 // user_usec/system_usec: the cooperative executor does

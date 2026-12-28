@@ -733,8 +733,8 @@ static VMS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::Tcb
 
 /// The live address spaces, or those of card `card` alone.
 fn live_spaces(card: Option<u32>) -> Vec<narf_lib::tcb_arena::TcbArc<VmInner>> {
-    let mut spaces = crate::tcb_map::snapshot(
-        &VMS,
+    let mut spaces = narf_lib::sync::snapshot_pre_reserved(
+        || VMS.lock(),
         |vms| vms.len(),
         |vms, live| live.extend(vms.iter().filter_map(|vm| vm.upgrade())),
     );
@@ -925,8 +925,8 @@ pub(crate) async fn relocate_until(
     let mut bindings = narf_lib::tcb_arena::TcbVec::new();
     let mut jobs = Vec::new();
     for vm in vms {
-        let mapped = crate::tcb_map::snapshot(
-            &vm.mappings,
+        let mapped = narf_lib::sync::snapshot_pre_reserved(
+            || vm.mappings.lock(),
             |mappings| mappings.as_ref().map_or(0, |m| m.of(object).count()),
             |mappings, mapped| {
                 mapped.extend(
@@ -1245,8 +1245,8 @@ impl VmInner {
             return Ok(receipt.clone());
         }
         let gone = |r: &EntityReceipt| r.health.strong_count() == 0;
-        let mut closed = crate::tcb_map::snapshot(
-            &self.entities,
+        let mut closed = narf_lib::sync::snapshot_pre_reserved(
+            || self.entities.lock(),
             |entities| entities.values().filter(|r| gone(r)).count(),
             |entities, closed| {
                 // `take`: a context may close after the count.
@@ -1329,16 +1329,16 @@ impl VmInner {
         };
         // One added after `revision` was read also changes it: the scan ends
         // without being remembered.
-        let mut held = crate::tcb_map::snapshot(
-            &self.kernel_fences,
+        let mut held = narf_lib::sync::snapshot_pre_reserved(
+            || self.kernel_fences.lock(),
             |state| state.held.len(),
             |state, held| held.extend(state.held.iter().cloned()),
         );
         // Move fences can be attached after GEM_VA established a mapping.
         // Snapshot BO identities first; never query driver fences under the
         // mappings lock, since progress can retire resources from this VM.
-        let mut objects = crate::tcb_map::snapshot(
-            &self.mappings,
+        let mut objects = narf_lib::sync::snapshot_pre_reserved(
+            || self.mappings.lock(),
             |mappings| mappings.as_ref().map_or(0, Records::len),
             |mappings, objects| {
                 objects.extend(
@@ -1430,8 +1430,8 @@ impl VmInner {
 
     /// All independent execution timelines which may still use this VM.
     pub fn last_jobs(&self) -> Vec<u64> {
-        crate::tcb_map::snapshot(
-            &self.entities,
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.entities.lock(),
             |entities| RINGS + entities.len(),
             |entities, jobs| {
                 jobs.extend(

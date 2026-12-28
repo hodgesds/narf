@@ -1661,19 +1661,31 @@ fn thread_cgroup_of(tid: u64, tgid: u64) -> Arc<Cgroup> {
         .unwrap_or_else(|| cgroup_of(tgid))
 }
 
+/// The ids in `set`. As many as a program makes tasks.
+fn ids_in(set: &IrqSafeSpinLock<TcbSet<u64>>) -> Vec<u64> {
+    narf_lib::sync::snapshot_pre_reserved(
+        || set.lock(),
+        |ids| ids.len(),
+        |ids, out| out.extend(ids.iter().copied()),
+    )
+}
+
+/// The threads of process `pid` that [`THREAD_TGID`] has.
+fn threads_of(pid: u64) -> Vec<u64> {
+    let of_pid = |(&tid, &tgid): (&u64, &u64)| (tgid == pid).then_some(tid);
+    narf_lib::sync::snapshot_pre_reserved(
+        || THREAD_TGID.lock(),
+        |threads| threads.iter().filter_map(of_pid).count(),
+        |threads, out| out.extend(threads.iter().filter_map(of_pid)),
+    )
+}
+
 /// A whole-process move (`cgroup.procs`, fork, boot placement) takes every
 /// non-leader thread recorded in `THREAD_TGID` along, so none stays behind
 /// in the previous cgroup's `cgroup.threads`. It ends when the process is moved
 /// on from `dst`: that move takes the threads, and they are not taken back.
 fn migrate_process_threads(pid: u64, dst: &Arc<Cgroup>) {
-    let candidate_tids: Vec<u64> = {
-        THREAD_TGID
-            .lock()
-            .iter()
-            .filter_map(|(&tid, &tgid)| (tgid == pid).then_some(tid))
-            .collect()
-    };
-    for tid in candidate_tids {
+    for tid in threads_of(pid) {
         let Some(from) = THREAD_CGROUP.lock().get(&tid).cloned() else {
             continue;
         };
@@ -1869,18 +1881,7 @@ pub fn task_exited(pid: u64) {
     // belonging to `pid` that outlived leader teardown or raced thread cleanup,
     // so `cgroup.threads` cannot stay non-empty and wedge `populated 1`.
     thread_exited(pid);
-    let sibling_tids: Vec<u64> = {
-        let mut tgid_map = THREAD_TGID.lock();
-        let tids: Vec<u64> = tgid_map
-            .iter()
-            .filter_map(|(&tid, &tgid)| (tgid == pid).then_some(tid))
-            .collect();
-        for tid in &tids {
-            tgid_map.remove(tid);
-        }
-        tids
-    };
-    for tid in sibling_tids {
+    for tid in threads_of(pid) {
         thread_exited(tid);
     }
     TASK_NS_ROOT.lock().remove(&pid);
@@ -2488,8 +2489,9 @@ fn render_core(cg: &Arc<Cgroup>, f: CoreFile) -> String {
             // Every thread in this cgroup itself: leaders (whose tid is
             // their pid) and the other threads placed here. Tids are
             // reported in the reader's namespace like pids.
-            let mut ids: BTreeSet<u64> = cg.members.lock().iter().copied().collect();
-            ids.extend(cg.threads.lock().iter().copied());
+            let mut ids = BTreeSet::new();
+            ids.extend(ids_in(&cg.members));
+            ids.extend(ids_in(&cg.threads));
             let ids: Vec<u64> = ids.into_iter().collect();
             render_visible_ids(&ids)
         }
@@ -2896,9 +2898,9 @@ pub fn install_kill_hook(h: KillHook) {
 
 /// Collect every member pid in `cg`'s subtree.
 fn subtree_pids(cg: &Arc<Cgroup>, out: &mut Vec<u64>) {
-    out.extend(cg.members.lock().iter().copied());
+    out.extend(ids_in(&cg.members));
     for below in cg.descendants() {
-        out.extend(below.members.lock().iter().copied());
+        out.extend(ids_in(&below.members));
     }
 }
 
@@ -2917,8 +2919,8 @@ fn bump_events_subtree(cg: &Arc<Cgroup>) {
 /// sit elsewhere (a threaded subtree) are not here; threads of a process
 /// whose leader sits elsewhere but who were placed here are.
 fn cgroup_tids(cg: &Arc<Cgroup>, out: &mut Vec<u64>) {
-    out.extend(cg.members.lock().iter().copied());
-    out.extend(cg.threads.lock().iter().copied());
+    out.extend(ids_in(&cg.members));
+    out.extend(ids_in(&cg.threads));
 }
 
 /// Tell the freeze hook about every thread in `cg`'s subtree, whose

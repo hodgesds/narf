@@ -283,7 +283,10 @@ impl<K: Ord, V> TcbTree<K, V> {
             Ok((leaf, at)) => (leaf, at + 1),
             Err(place) => place,
         };
-        let rows: &[(K, V)] = self.leaves.get(leaf).map_or(&[][..], |rows| &rows[..end]);
+        let rows: &[(K, V)] = match self.leaves.get(leaf) {
+            Some(rows) => &rows[..end],
+            None => &[],
+        };
         let before = &self.leaves[..leaf];
         rows.iter()
             .rev()

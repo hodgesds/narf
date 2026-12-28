@@ -1246,8 +1246,8 @@ pub fn retire(card: u32, done: &dyn Fn(u64) -> bool) {
     // Sample it outside DEFERRED, then revalidate the immutable tickets under
     // the lock. Newly queued holds are released only for sampled completions.
     let of_card = |entry: &&(u32, narf_lib::tcb_arena::TcbVec<u64>, Held)| entry.0 == card;
-    let mut tickets = crate::tcb_map::snapshot(
-        &DEFERRED,
+    let mut tickets = narf_lib::sync::snapshot_pre_reserved(
+        || DEFERRED.lock(),
         |all| all.iter().filter(of_card).map(|entry| entry.1.len()).sum(),
         |all, tickets: &mut Vec<u64>| {
             tickets.extend(

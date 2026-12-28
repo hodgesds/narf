@@ -102,26 +102,6 @@ pub(crate) fn lock_with_room<M: Rows>(
     }
 }
 
-/// A list of what a spinlock guards, in a buffer allocated with the lock
-/// free: `count` says how much room `fill` needs.
-pub(crate) fn snapshot<M, T>(
-    table: &IrqSafeSpinLock<M>,
-    count: impl Fn(&M) -> usize,
-    fill: impl Fn(&M, &mut Vec<T>),
-) -> Vec<T> {
-    loop {
-        let room = count(&table.lock());
-        let mut list = Vec::with_capacity(room);
-        let held = table.lock();
-        // More came meanwhile: `list` would grow under the lock.
-        if count(&held) > list.capacity() {
-            continue;
-        }
-        fill(&held, &mut list);
-        return list;
-    }
-}
-
 /// A sorted copy of `keys`, to look them up under a lock.
 // Only the amdgpu and intel CPU mappings move frames.
 #[allow(dead_code)]
@@ -469,7 +449,11 @@ mod tests {
                 return TestResult::Fail("growing lost a row");
             }
         }
-        let list = snapshot(&table, |t| t.len(), |t, list| list.extend_from_slice(t));
+        let list = narf_lib::sync::snapshot_pre_reserved(
+            || table.lock(),
+            |t| t.len(),
+            |t, list| list.extend_from_slice(t),
+        );
         if list.len() != 3 * ROWS || lock_with_room(&table, usize::MAX).is_ok() {
             return TestResult::Fail("wrong snapshot, or room for more than there is");
         }

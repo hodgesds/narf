@@ -2044,8 +2044,8 @@ fn card_objects(card: u32) -> Vec<narf_lib::tcb_arena::TcbArc<GemObject>> {
 
 /// The handle tables of card `card`'s opens.
 fn card_tables(card: u32) -> Vec<narf_lib::tcb_arena::TcbArc<GemTable>> {
-    crate::tcb_map::snapshot(
-        &GEM_TABLES,
+    narf_lib::sync::snapshot_pre_reserved(
+        || GEM_TABLES.lock(),
         |all| all.len(),
         |all, tables| {
             tables.extend(

@@ -198,14 +198,7 @@ pub(crate) fn learn_parents() {
         return;
     }
     for shard in INDEX.iter() {
-        // Dropped outside the shard lock: see `any_on_mounts`.
-        let files: Vec<Arc<OpenFileDescription>> = shard
-            .names
-            .lock()
-            .values()
-            .flatten()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let files = shard.files();
         for file in files {
             learn_parent(&file);
         }
@@ -259,14 +252,7 @@ pub(crate) fn open_file_of(
     is_it: impl Fn(&FileName) -> bool,
 ) -> Option<(Arc<OpenFileDescription>, FileName)> {
     INDEX.iter().find_map(|shard| {
-        // Dropped outside the shard lock: see `any_on_mounts`.
-        let files: Vec<Arc<OpenFileDescription>> = shard
-            .names
-            .lock()
-            .values()
-            .flatten()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let files = shard.files();
         files.into_iter().find_map(|file| {
             let name = file.name()?;
             (name.object == *inode && is_it(&name)).then_some((file, name))
@@ -277,14 +263,7 @@ pub(crate) fn open_file_of(
 /// Whether some open file, or a program that runs, is of `inode`.
 pub(crate) fn is_open(inode: &Inode) -> bool {
     INDEX.iter().any(|shard| {
-        // Dropped outside the shard lock: see `any_on_mounts`.
-        let files: Vec<Arc<OpenFileDescription>> = shard
-            .names
-            .lock()
-            .values()
-            .flatten()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let files = shard.files();
         files
             .iter()
             .any(|file| (file.name.lock().as_ref()).is_some_and(|name| name.object == *inode))
@@ -315,6 +294,29 @@ impl Shard {
         Self {
             names: IrqSafeSpinLock::new(BTreeMap::new()),
         }
+    }
+
+    /// The open files here whose name `is_it` says yes to. One may be closed by
+    /// the time it is looked at, and the reference its last: its drop takes the
+    /// shard's lock, so they are dropped with the lock free.
+    fn files_named(&self, is_it: impl Fn(&str) -> bool) -> Vec<Arc<OpenFileDescription>> {
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.names.lock(),
+            |names| {
+                let named = names.iter().filter(|(name, _)| is_it(name));
+                named.map(|(_, files)| files.len()).sum()
+            },
+            |names, open| {
+                for (_, files) in names.iter().filter(|(name, _)| is_it(name)) {
+                    open.extend(files.iter().filter_map(Weak::upgrade));
+                }
+            },
+        )
+    }
+
+    /// [`Self::files_named`] anything.
+    fn files(&self) -> Vec<Arc<OpenFileDescription>> {
+        self.files_named(|_| true)
     }
 }
 
@@ -650,13 +652,15 @@ impl<'a> Place<'a> {
 
     /// Unlist and return the live open files named exactly `path`.
     fn take_exact(&self, path: &str, out: &mut Taken) {
-        let mut listed = Vec::new();
-        {
-            let names = shard_of(path).names.lock();
-            if let Some((key, files)) = names.get_key_value(path) {
-                listed.extend(files.iter().map(|file| (Arc::clone(key), file.clone())));
-            }
-        }
+        let listed = narf_lib::sync::snapshot_pre_reserved(
+            || shard_of(path).names.lock(),
+            |names| names.get(path).map_or(0, |files| files.len()),
+            |names, listed| {
+                if let Some((key, files)) = names.get_key_value(path) {
+                    listed.extend(files.iter().map(|file| (Arc::clone(key), file.clone())));
+                }
+            },
+        );
         self.take(listed, out);
     }
 
@@ -673,17 +677,24 @@ impl<'a> Place<'a> {
     fn take_below(&self, path: &str, out: &mut Taken) {
         let below = alloc::format!("{}/", path.trim_end_matches('/'));
         for shard in INDEX.iter() {
-            let listed: Listed = shard
-                .names
-                .lock()
-                .range::<str, _>((Bound::Included(below.as_str()), Bound::Unbounded))
-                .take_while(|(key, _)| key.starts_with(below.as_str()))
-                .flat_map(|(key, files)| {
-                    files
-                        .iter()
-                        .map(move |file| (Arc::clone(key), file.clone()))
-                })
-                .collect();
+            let start = (Bound::Included(below.as_str()), Bound::Unbounded);
+            let under = |key: &str| key.starts_with(below.as_str());
+            let listed: Listed = narf_lib::sync::snapshot_pre_reserved(
+                || shard.names.lock(),
+                |names| {
+                    let names = names.range::<str, _>(start);
+                    names
+                        .take_while(|(key, _)| under(key))
+                        .map(|(_, files)| files.len())
+                        .sum()
+                },
+                |names, listed| {
+                    let names = names.range::<str, _>(start);
+                    for (key, files) in names.take_while(|(key, _)| under(key)) {
+                        listed.extend(files.iter().map(|file| (Arc::clone(key), file.clone())));
+                    }
+                },
+            );
             self.take(listed, out);
         }
     }
@@ -841,14 +852,7 @@ fn orphan(files: &[(Arc<str>, Arc<OpenFileDescription>)]) {
 pub(crate) fn any_unpinned_under(prefix: &str) -> bool {
     let below = alloc::format!("{}/", prefix.trim_end_matches('/'));
     INDEX.iter().any(|shard| {
-        // Dropped outside the shard lock: see `any_on_mounts`.
-        let files: Vec<Arc<OpenFileDescription>> = shard
-            .names
-            .lock()
-            .iter()
-            .filter(|(name, _)| ***name == *prefix || name.starts_with(below.as_str()))
-            .flat_map(|(_, files)| files.iter().filter_map(Weak::upgrade))
-            .collect();
+        let files = shard.files_named(|name| *name == *prefix || name.starts_with(below.as_str()));
         files
             .iter()
             .any(|file| file.name().is_some_and(|name| name.mount_id.is_none()))
@@ -862,16 +866,7 @@ pub(crate) fn any_on_mounts(ids: &BTreeSet<u64>) -> bool {
         return true;
     }
     INDEX.iter().any(|shard| {
-        // A description may be closed by the time it is looked at, and this
-        // reference its last; its drop takes the shard lock.
-        let files: Vec<Arc<OpenFileDescription>> = shard
-            .names
-            .lock()
-            .values()
-            .flatten()
-            .filter_map(Weak::upgrade)
-            .collect();
-        files.iter().any(|file| {
+        shard.files().iter().any(|file| {
             file.name()
                 .and_then(|name| name.mount_id)
                 .is_some_and(|id| ids.contains(&id))

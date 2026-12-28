@@ -1164,6 +1164,28 @@ pub fn vec_snapshot_pre_reserved_shared<T: Clone>(
     }
 }
 
+/// List something about what the spinlock guards that `lock` takes, in a
+/// buffer allocated with the lock free: `most` says how many items `fill` adds
+/// at the most. An allocation under a spinlock cannot be long, and a list that
+/// grows with what programs make (tasks, open files, mappings) may be.
+pub fn snapshot_pre_reserved<G: core::ops::Deref, U>(
+    lock: impl Fn() -> G,
+    most: impl Fn(&G::Target) -> usize,
+    fill: impl Fn(&G::Target, &mut alloc::vec::Vec<U>),
+) -> alloc::vec::Vec<U> {
+    let mut out = alloc::vec::Vec::new();
+    loop {
+        let guard = lock();
+        let most = most(&guard);
+        if most <= out.capacity() {
+            fill(&guard, &mut out);
+            return out;
+        }
+        drop(guard);
+        out.reserve(most);
+    }
+}
+
 /// Opaque saved IRQ state — the value stashed by `irq_save_disable`
 /// and consumed by `irq_restore`.
 #[derive(Copy, Clone, Debug)]
