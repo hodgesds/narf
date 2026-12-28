@@ -3459,9 +3459,10 @@ what has arrived is charged past it (`gfp_memcg_charge`). A CPU gathers `net.cor
 pages before it changes the count, and `SockMemcg` has a stock for each CPU, so
 a packet writes nothing that CPUs share.
 
-`UdpRmem` is the receive queue of a UDP socket: `queue(size, rcvbuf)` is
+`UdpRmem` is the receive queue of a UDP socket: `queue(size, rcvbuf, ipv6)` is
 `__udp_enqueue_schedule_skb`, and what it refuses is counted for its namespace
-(`mib_in`: `RcvbufErrors`, `MemErrors`). ICMP and raw sockets have `SO_RCVBUF`
+(`mib_in`: `RcvbufErrors`, `MemErrors`), under UDP or, with `ipv6`, UDPv6: that
+goes by the datagram, not by the family of the socket. ICMP and raw sockets have `SO_RCVBUF`
 alone, as `ping_prot` and `raw_prot`.
 
 A TCP connection (`tcp::mem`) holds pages for the storage of its two buffers. A

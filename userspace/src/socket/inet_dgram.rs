@@ -49,7 +49,7 @@ pub const SOCKADDR_IN_BODY_LEN: usize = 14;
 /// against `SO_RCVBUF`. An approximation — the exact figure depends on the
 /// kernel config — but it keeps a flood of tiny datagrams bounded the same
 /// way.
-const DGRAM_TRUESIZE_OVERHEAD: usize = 576;
+pub(super) const DGRAM_TRUESIZE_OVERHEAD: usize = 576;
 
 /// The AF_INET datagram binding table. See the module docs for lock order.
 pub(super) static INET_DGRAM_BOUND: IrqSafeSpinLock<Option<DgramMap>> = IrqSafeSpinLock::new(None);
@@ -268,18 +268,23 @@ fn copy_passes(
 }
 
 /// Insert `sock` at the head of its port's chain.
-fn hash(map: &mut DgramMap, ns: u64, port: u16, sock: &Arc<SocketFile>) {
+pub(super) fn hash(map: &mut DgramMap, ns: u64, port: u16, sock: &Arc<SocketFile>) {
     map.entry((ns, port)).or_default().insert(0, sock.clone());
 }
 
-/// Remove `sock` (and only `sock`) from its port's chain.
-fn unhash(map: &mut DgramMap, ns: u64, port: u16, sock: &SocketFile) {
-    if let Some(v) = map.get_mut(&(ns, port)) {
-        v.retain(|s| !core::ptr::eq(Arc::as_ptr(s), sock));
-        if v.is_empty() {
-            map.remove(&(ns, port));
-        }
+/// Remove `sock` (and only `sock`) from its port's chain. `false` when it was
+/// not there.
+pub(super) fn unhash(map: &mut DgramMap, ns: u64, port: u16, sock: &SocketFile) -> bool {
+    let Some(v) = map.get_mut(&(ns, port)) else {
+        return false;
+    };
+    let before = v.len();
+    v.retain(|s| !core::ptr::eq(Arc::as_ptr(s), sock));
+    let found = v.len() < before;
+    if v.is_empty() {
+        map.remove(&(ns, port));
     }
+    found
 }
 
 /// `ip_route_output_key_hash_rcu`: a destination of 0.0.0.0 is the source
@@ -399,7 +404,7 @@ fn enqueue(sock: &SocketFile, peer: (u32, u16), rx: super::Inet4RxInfo, payload:
     let mut st = sock.state.lock();
     match &mut *st {
         SocketState::InetDgram { inbox, rmem, .. } => {
-            if !rmem.queue(charge, rcvbuf) {
+            if !rmem.queue(charge, rcvbuf, false) {
                 return;
             }
             inbox.push_back(DgramPacket {
@@ -414,10 +419,10 @@ fn enqueue(sock: &SocketFile, peer: (u32, u16), rx: super::Inet4RxInfo, payload:
             });
         }
         SocketState::Inet6Dgram { inbox, rmem, .. } => {
-            if !rmem.queue(charge, rcvbuf) {
+            if !rmem.queue(charge, rcvbuf, false) {
                 return;
             }
-            inbox.push_back(inet6_dgram::packet_of_inet(peer, &rx, payload));
+            inbox.push_back(inet6_dgram::packet_of_inet(peer, rx, payload));
         }
         _ => return,
     }
@@ -653,7 +658,7 @@ impl SocketFile {
             peer: None,
             addr_locked,
             port_locked,
-            rmem: UdpRmem::new(self.net_ns_id(), self.memcg.lock().clone(), false),
+            rmem: UdpRmem::new(self.net_ns_id(), self.memcg.lock().clone()),
         };
     }
 

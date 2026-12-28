@@ -8,7 +8,7 @@
 //! does not encode IPv4-mapped addresses as IPv4 entries: `IPV6_V6ONLY` and
 //! dual-stack wildcard arbitration are policy layered over this table.
 
-use super::inet_dgram::{sin_of, Inet4Send};
+use super::inet_dgram::{sin_of, Inet4Send, DGRAM_TRUESIZE_OVERHEAD};
 use super::udp_demux::{copies6, lookup6, Arrival, BindView, DgramMap};
 use super::*;
 use narf_net::ipv6::route::{Flow6, NextHop};
@@ -16,7 +16,6 @@ use narf_net::netlink_diag::UserUdpPlace;
 
 const UNSPEC: [u8; 16] = [0; 16];
 const LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-const DGRAM_TRUESIZE_OVERHEAD: usize = 576;
 
 pub(super) fn mapped_v4(addr: &[u8; 16]) -> Option<[u8; 4]> {
     if addr[..10] == [0; 10] && addr[10..12] == [0xff, 0xff] {
@@ -112,12 +111,13 @@ pub(super) fn view4_of(sock: &SocketFile) -> Option<BindView<u32>> {
 /// AF_INET6 socket gets it: with v4-mapped addresses.
 pub(super) fn packet_of_inet(
     peer: (u32, u16),
-    rx: &super::Inet4RxInfo,
+    rx: super::Inet4RxInfo,
     payload: Vec<u8>,
 ) -> DgramPacket6 {
     DgramPacket6 {
         peer_addr: v4_mapped(peer.0),
         peer_port: peer.1,
+        dport: rx.dport,
         scope_id: 0,
         ifindex: rx.ifindex,
         destination: v4_mapped(rx.dst),
@@ -128,6 +128,7 @@ pub(super) fn packet_of_inet(
         tstamp_ns: rx.tstamp_ns,
         hwtstamp_ns: rx.hwtstamp_ns,
         pkt_len: rx.pkt_len,
+        inet4_rx: Some(rx),
     }
 }
 
@@ -138,7 +139,7 @@ fn enqueue6(target: &SocketFile, pkt: DgramPacket6) {
     let mut state = target.state.lock();
     if let SocketState::Inet6Dgram { inbox, rmem, .. } = &mut *state {
         let charge = pkt.payload.len() + DGRAM_TRUESIZE_OVERHEAD;
-        if rmem.queue(charge, rcvbuf) {
+        if rmem.queue(charge, rcvbuf, true) {
             inbox.push_back(pkt);
             drop(state);
             target.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
@@ -151,7 +152,7 @@ fn enqueue6(target: &SocketFile, pkt: DgramPacket6) {
 /// (`gso`, payload > gso_size) reaches a `UDP_GRO` socket whole, marked with
 /// its segment size, and any other socket as the batched datagrams
 /// (`udp_unexpected_gso` -> `udp_rcv_segment`). See `inet_dgram::enqueue_local`.
-fn enqueue6_local(target: &SocketFile, pkt: DgramPacket6, gso: Option<u16>) {
+fn enqueue6_local(target: &SocketFile, mut pkt: DgramPacket6, gso: Option<u16>) {
     let Some(gso) = gso else {
         enqueue6(target, pkt);
         return;
@@ -166,22 +167,13 @@ fn enqueue6_local(target: &SocketFile, pkt: DgramPacket6, gso: Option<u16>) {
         );
         return;
     }
-    for chunk in narf_net::udp_gso::segment_payload(&pkt.payload, usize::from(gso)) {
+    let payload = core::mem::take(&mut pkt.payload);
+    for chunk in narf_net::udp_gso::segment_payload(&payload, usize::from(gso)) {
         enqueue6(
             target,
             DgramPacket6 {
-                peer_addr: pkt.peer_addr,
-                peer_port: pkt.peer_port,
-                scope_id: pkt.scope_id,
-                ifindex: pkt.ifindex,
-                destination: pkt.destination,
-                hop_limit: pkt.hop_limit,
-                traffic_class: pkt.traffic_class,
                 payload: chunk.to_vec(),
-                gso_size: 0,
-                tstamp_ns: pkt.tstamp_ns,
-                hwtstamp_ns: pkt.hwtstamp_ns,
-                pkt_len: pkt.pkt_len,
+                ..pkt.clone()
             },
         );
     }
@@ -264,7 +256,7 @@ fn mc_source_v6(ns: u64, ifindex: u32) -> [u8; 16] {
         .map_or(UNSPEC, |a| a.addr)
 }
 
-fn v4_mapped(v4: u32) -> [u8; 16] {
+pub(super) fn v4_mapped(v4: u32) -> [u8; 16] {
     let b = v4.to_be_bytes();
     [
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, b[0], b[1], b[2], b[3],
@@ -417,7 +409,7 @@ impl SocketFile {
             peer: None,
             addr_locked: addr != UNSPEC,
             port_locked,
-            rmem: UdpRmem::new(self.net_ns_id(), self.memcg.lock().clone(), true),
+            rmem: UdpRmem::new(self.net_ns_id(), self.memcg.lock().clone()),
         };
     }
 
@@ -431,7 +423,9 @@ impl SocketFile {
                 local_scope_id,
                 ..
             } => (*local_addr, *local_scope_id),
-            _ => (UNSPEC, 0),
+            SocketState::Fresh => (UNSPEC, 0),
+            // An AF_INET one since IPV6_ADDRFORM.
+            _ => return Err(SockError::InvalidArg),
         };
         let v6only = self.options.lock().ipv6_v6only;
         let bind_addr = inet_port::BindAddr::V6 { addr, v6only };
@@ -1101,6 +1095,7 @@ impl SocketFile {
                 DgramPacket6 {
                     peer_addr: source,
                     peer_port: local_port,
+                    dport: dest.1,
                     scope_id: dest.2,
                     ifindex: local_arrival_ifindex(self.net_ns_id(), &dest.0, dest.2),
                     destination: dest.0,
@@ -1111,6 +1106,7 @@ impl SocketFile {
                     tstamp_ns: super::rx_tstamp_now_ns(),
                     hwtstamp_ns: None,
                     pkt_len: 0,
+                    inet4_rx: None,
                 },
                 gso,
             );
@@ -1220,6 +1216,7 @@ impl SocketFile {
                     DgramPacket6 {
                         peer_addr: source,
                         peer_port: local_port,
+                        dport: dest.1,
                         scope_id: egress,
                         // `ip6_finish_output2`'s looped copy arrives on the
                         // egress device.
@@ -1232,6 +1229,7 @@ impl SocketFile {
                         tstamp_ns: super::rx_tstamp_now_ns(),
                         hwtstamp_ns: None,
                         pkt_len: 0,
+                        inet4_rx: None,
                     },
                     gso,
                 );
@@ -1312,6 +1310,7 @@ impl SocketFile {
                 ));
                 self.stash_inet6_recv_ancillary(super::Inet6RecvAncillary {
                     destination: packet.destination,
+                    dport: packet.dport,
                     ifindex: packet.ifindex,
                     hop_limit: packet.hop_limit,
                     traffic_class: packet.traffic_class,
@@ -1319,6 +1318,7 @@ impl SocketFile {
                     tstamp_ns: packet.tstamp_ns,
                     hwtstamp_ns: packet.hwtstamp_ns,
                     pkt_len: packet.pkt_len,
+                    inet4: packet.inet4_rx,
                 });
                 if !peek {
                     inbox.pop_front();
@@ -1346,17 +1346,19 @@ impl SocketFile {
         }
     }
 
+    /// Drop this socket's binding on close.
     pub(super) fn inet6_dgram_unregister(&self, port: u16) {
         let ns = self.net_ns_id();
         if let Some(map) = INET6_DGRAM_BOUND.lock().as_mut() {
-            if let Some(socks) = map.get_mut(&(ns, port)) {
-                socks.retain(|s| !core::ptr::eq(Arc::as_ptr(s), self));
-                if socks.is_empty() {
-                    map.remove(&(ns, port));
-                }
-            }
+            inet_dgram::unhash(map, ns, port, self);
         }
-        inet_port::release(self, port);
+        // An IPV6_ADDRFORM that came before has put it into the other table.
+        // One that comes now finds it in neither.
+        if self.family() == AF_INET {
+            self.inet_dgram_unregister(port);
+        } else {
+            inet_port::release(self, port);
+        }
     }
 }
 
@@ -1464,6 +1466,7 @@ pub(super) fn deliver_wire(
             DgramPacket6 {
                 peer_addr: src_ip,
                 peer_port: src_port,
+                dport: dst_port,
                 // `ipv6_iface_scope_id`.
                 scope_id: if inet6_is_link_local(&src_ip) {
                     in_ifindex
@@ -1480,6 +1483,7 @@ pub(super) fn deliver_wire(
                 hwtstamp_ns: narf_net::sock_tstamp::current_rx_hwtstamp(),
                 // Ethernet + IPv6 + UDP headers and the payload.
                 pkt_len: (14 + 40 + 8 + payload.len()) as u32,
+                inet4_rx: None,
             },
         );
     }

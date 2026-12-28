@@ -5196,6 +5196,26 @@ a `SO_REUSEPORT` group, the sockets of one uid, shares the flows. A datagram to
 an IPv4 group or broadcast address goes to every matching socket of both
 families (`__udp4_lib_mcast_deliver`), and an ICMP error to the one that would
 get the answer.
+
+With an IPv4 datagram `recvmsg` on an AF_INET6 socket gives `IPV6_PKTINFO` with
+the v4-mapped destination, if asked for, and then the IPv4 control messages that
+the socket asked for with its `IPPROTO_IP` options, but not `IPV6_HOPLIMIT`,
+`IPV6_TCLASS` and `IPV6_ORIGDSTADDR`, which come with IPv6 ones
+(`udpv6_recvmsg`). An error about an IPv4 datagram, which the socket asks for
+with `IP_RECVERR`, is an `IPV6_RECVERR` message with v4-mapped addresses
+(`ipv6_recv_error`). A raw IPv6 socket carries no IPv4 (`EADDRNOTAVAIL` from
+`bind`).
+
+`IPV6_ADDRFORM` with AF_INET makes a TCP or UDP socket that is connected to a
+v4-mapped address an AF_INET one for good (`socket/addrform.rs`).
+`SocketFile::family` is the family that a socket has now, `domain` the one it was
+made with. The socket keeps its connection, port, options and the IPv4 datagrams
+that wait, leaves its IPv6 groups, and has AF_INET addresses, options and
+`SO_DOMAIN`. It is `ENOTCONN` for a socket without a peer, `EADDRNOTAVAIL` for one
+with an IPv6 peer, `EBUSY` with a `TCP_ULP` or in a sockmap, and `ENOPROTOOPT` for
+a raw socket. It alone locks both tables of bound UDP sockets at once, the IPv6
+one first.
+
 IPv4 and IPv6 UDP bindings share one atomic port reservation space
 (`socket/inet_port.rs`). This mirrors Linux's `udp_v4_get_port` and
 `udp_v6_get_port` convergence on `udp_lib_get_port` and its primary

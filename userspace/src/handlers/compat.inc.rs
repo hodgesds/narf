@@ -20458,15 +20458,13 @@ fn install_ipv6_ancillary(
     msg_ptr: u64,
     sock: &crate::socket::SocketFile,
     ancillary: Option<crate::socket::Inet6RecvAncillary>,
-    pktinfo: bool,
-    hoplimit: bool,
-    tclass: bool,
-    udp_gro: bool,
 ) -> bool {
     const SOL_IPV6: i32 = 41;
     const IPV6_PKTINFO: i32 = 50;
     const IPV6_HOPLIMIT: i32 = 52;
     const IPV6_TCLASS: i32 = 67;
+    const IPV6_ORIGDSTADDR: i32 = 74;
+    let asked = sock.inet6_cmsg_options();
     let mut records = alloc::vec::Vec::new();
     if let Some(ancillary) = ancillary {
         records.extend(sock.recv_tstamp_cmsgs(
@@ -20475,28 +20473,50 @@ fn install_ipv6_ancillary(
             ancillary.ifindex,
             ancillary.pkt_len,
         ));
-        push_udp_gro_cmsg(&mut records, udp_gro, ancillary.gso_size);
-        // `ip6_datagram_recv_common_ctl` emits PKTINFO first, followed by
-        // `ip6_datagram_recv_specific_ctl`'s HOPLIMIT and TCLASS records.
-        if pktinfo {
+        push_udp_gro_cmsg(&mut records, sock.udp_gro_enabled(), ancillary.gso_size);
+        // `ip6_datagram_recv_common_ctl` emits PKTINFO first.
+        if asked.pktinfo {
             let mut payload = [0u8; 20];
             payload[..16].copy_from_slice(&ancillary.destination);
             payload[16..20].copy_from_slice(&ancillary.ifindex.to_ne_bytes());
             records.push((SOL_IPV6, IPV6_PKTINFO, payload.to_vec()));
         }
-        if hoplimit {
+        // What came over IPv4 has the records of IPv4 next
+        // (`ip_cmsg_recv_offset`), and none of those that follow.
+        if let Some(rx) = ancillary.inet4 {
+            push_ip_cmsgs(&mut records, &rx, sock.inet4_cmsg_options());
+            return put_cmsgs(msg_ptr, &records);
+        }
+        // `ip6_datagram_recv_specific_ctl`.
+        if asked.hoplimit {
             records.push((
                 SOL_IPV6,
                 IPV6_HOPLIMIT,
                 ancillary.hop_limit.to_ne_bytes().to_vec(),
             ));
         }
-        if tclass {
+        if asked.tclass {
             records.push((
                 SOL_IPV6,
                 IPV6_TCLASS,
                 i32::from(ancillary.traffic_class).to_ne_bytes().to_vec(),
             ));
+        }
+        if asked.origdstaddr {
+            let destination = ancillary.destination;
+            // `__ipv6_addr_needs_scope_id`.
+            let on_device = match destination {
+                [0xfe, scope, ..] => scope & 0xc0 == 0x80,
+                [0xff, scope, ..] => matches!(scope & 0xf, 1 | 2),
+                _ => false,
+            };
+            let scope_id = if on_device { ancillary.ifindex } else { 0 };
+            let mut sin6 = alloc::vec![0u8; 28];
+            sin6[..2].copy_from_slice(&crate::socket::AF_INET6.to_ne_bytes());
+            sin6[2..4].copy_from_slice(&ancillary.dport.to_be_bytes());
+            sin6[8..24].copy_from_slice(&destination);
+            sin6[24..].copy_from_slice(&scope_id.to_ne_bytes());
+            records.push((SOL_IPV6, IPV6_ORIGDSTADDR, sin6));
         }
     }
     put_cmsgs(msg_ptr, &records)
@@ -20606,36 +20626,6 @@ fn push_ip_cmsgs(
             records.push((SOL_IP, IP_ORIGDSTADDR, sin));
         }
     }
-}
-
-/// Install the `IP_RECVERR` control message for a `recvmsg(MSG_ERRQUEUE)` on an
-/// AF_INET datagram socket: a `struct sock_extended_err` (16 bytes) immediately
-/// followed by the offender `sockaddr_in` (16 bytes), which `SO_EE_OFFENDER`
-/// points at. QUIC reads `ee_info` (the discovered next-hop MTU) for PMTU
-/// discovery. Returns whether the record was truncated by the control buffer.
-fn install_ipv4_errqueue(msg_ptr: u64, ext: crate::socket::ExtSockError) -> bool {
-    const SOL_IP: i32 = 0;
-    const IP_RECVERR: i32 = 11;
-    let mut data = alloc::vec::Vec::with_capacity(32);
-    data.extend_from_slice(&ext.errno.to_ne_bytes()); // ee_errno
-    data.push(ext.origin); // ee_origin
-    data.push(ext.icmp_type); // ee_type
-    data.push(ext.icmp_code); // ee_code
-    data.push(0); // ee_pad
-    data.extend_from_slice(&ext.info.to_ne_bytes()); // ee_info (MTU)
-    data.extend_from_slice(&0u32.to_ne_bytes()); // ee_data
-                                                 // Offender sockaddr_in. `ip_recv_error` zeroes it and fills family +
-                                                 // address only when `ipv4_datagram_support_cmsg` holds — true for an
-                                                 // ICMP-origin error, false for SO_EE_ORIGIN_LOCAL.
-    if ext.origin == crate::socket::SO_EE_ORIGIN_ICMP {
-        data.extend_from_slice(&2u16.to_ne_bytes());
-        data.extend_from_slice(&0u16.to_be_bytes());
-        data.extend_from_slice(&ext.offender_ip);
-        data.extend_from_slice(&[0u8; 8]);
-    } else {
-        data.extend_from_slice(&[0u8; 16]);
-    }
-    put_cmsgs(msg_ptr, &[(SOL_IP, IP_RECVERR, data)])
 }
 
 /// Install the control records produced by `packet_recvmsg`: generic receive

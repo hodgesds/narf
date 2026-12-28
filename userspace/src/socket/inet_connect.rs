@@ -45,7 +45,7 @@ impl From<IpAddr> for TcpAddr {
 impl SocketFile {
     /// This socket's state when `tcb_id` is its connection to `peer`.
     pub(super) fn wired_to(&self, tcb_id: u32, peer: SocketAddr) -> SocketState {
-        if self.domain == AF_INET6 {
+        if self.family() == AF_INET6 {
             SocketState::Inet6Wired {
                 tcb_id,
                 peer_addr: inet6_name(peer.ip()),
@@ -69,7 +69,7 @@ impl SocketFile {
         local: SocketAddr,
         peer: SocketAddr,
     ) -> SocketState {
-        if self.domain == AF_INET6 {
+        if self.family() == AF_INET6 {
             SocketState::Inet6Connected {
                 tx,
                 rx,
@@ -255,7 +255,7 @@ impl SocketFile {
             priority: o.ext.priority,
             route_by: self.route_by(&o),
             port_sharing,
-            inet6: self.domain == AF_INET6,
+            inet6: self.family() == AF_INET6,
             v6only: o.ipv6_v6only,
             ..Default::default()
         }
@@ -296,7 +296,7 @@ impl SocketFile {
         // called, so it never runs while the seam lock is held.
         #[cfg(feature = "kernel-test")]
         {
-            let hook = if self.domain == AF_INET6 {
+            let hook = if self.family() == AF_INET6 {
                 *INET6_CONNECT_PRE_ENQUEUE_HOOK.lock()
             } else {
                 *INET_CONNECT_PRE_ENQUEUE_HOOK.lock()
@@ -347,7 +347,7 @@ impl SocketFile {
     /// with the listener's timestamping state, device and IPV6_V6ONLY.
     fn tcp_child_within_host(&self, to: SocketAddr, dev: u32) -> Arc<Self> {
         let child =
-            Self::with_protocol_in(self.domain, SOCK_STREAM, 0, self.net_ns_id(), false, None);
+            Self::with_protocol_in(self.family(), SOCK_STREAM, 0, self.net_ns_id(), false, None);
         child.inherit_tstamp(self);
         let (bound, v6only) = {
             let o = self.options.lock();

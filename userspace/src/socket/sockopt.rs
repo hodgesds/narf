@@ -845,11 +845,18 @@ impl SocketFile {
     pub(super) fn release_multicast(&self) {
         let ns = self.net_ns_id();
         let mut guard = self.options.lock();
-        let opts = &mut *guard;
-        for m in core::mem::take(&mut opts.ext.ip_mc_list) {
+        for m in core::mem::take(&mut guard.ext.ip_mc_list) {
             mc_dec_v4(ns, m.ifindex, m.group);
         }
-        for m in core::mem::take(&mut opts.ext.ipv6_mc_list) {
+        drop(guard);
+        self.leave_groups_v6();
+    }
+
+    /// `__ipv6_sock_mc_close`.
+    pub(super) fn leave_groups_v6(&self) {
+        let ns = self.net_ns_id();
+        let left = core::mem::take(&mut self.options.lock().ext.ipv6_mc_list);
+        for m in left {
             mc_dec_v6(ns, m.ifindex, m.group);
         }
     }
@@ -869,8 +876,8 @@ impl SocketFile {
                 Some(self.icmp_filter_set(name, value))
             }
             IPPROTO_IP if self.ip_level_applies() => self.ip_set(name, value),
-            IPPROTO_IP if self.domain == AF_INET6 => Some(ENOPROTOOPT_R),
-            IPPROTO_IPV6 if self.domain == AF_INET6 => self.ipv6_set(name, value),
+            IPPROTO_IP if self.family() == AF_INET6 => Some(ENOPROTOOPT_R),
+            IPPROTO_IPV6 if self.family() == AF_INET6 => self.ipv6_set(name, value),
             IPPROTO_ICMPV6 if self.domain == AF_INET6 && self.kind == SOCK_RAW => {
                 self.icmp6_set(name, value)
             }
@@ -897,7 +904,7 @@ impl SocketFile {
                 Some(self.icmp_filter_get(name, buf))
             }
             IPPROTO_IP if self.ip_level_applies() => self.ip_get(name, buf),
-            IPPROTO_IPV6 if self.domain == AF_INET6 => self.ipv6_get(name, buf),
+            IPPROTO_IPV6 if self.family() == AF_INET6 => self.ipv6_get(name, buf),
             IPPROTO_ICMPV6 if self.domain == AF_INET6 && self.kind == SOCK_RAW => {
                 self.icmp6_get(name, buf)
             }
