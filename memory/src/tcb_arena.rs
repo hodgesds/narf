@@ -188,6 +188,9 @@ static ARENA: LeafLock<Arena> = LeafLock::new(Arena::new());
 /// Whether chunk pages are keyed `FRAME_TCB`. Set at install
 /// from the frame-confinement gate (x86_64 only in effect).
 static KEYING: AtomicBool = AtomicBool::new(false);
+/// The last keying was refused. Maintenance then leaves the next try to
+/// an allocation that needs the pages, or it would repeat it every tick.
+static KEY_REFUSED: AtomicBool = AtomicBool::new(false);
 static CHUNKS: AtomicUsize = AtomicUsize::new(0);
 static KEYED_CHUNKS: AtomicUsize = AtomicUsize::new(0);
 static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -279,8 +282,10 @@ fn fresh_pages(order: u8, bytes: usize) -> Option<usize> {
                 )
             };
             if keyed.is_err() {
-                // Nothing published, and with no batch before this one
-                // nothing keyed: ordinary pages again.
+                KEY_REFUSED.store(true, Ordering::Relaxed);
+                // Nothing published. With no batch before this one the
+                // pages go back; the keyed-page registry has them in the
+                // rare case that their old key could not be restored.
                 if done == 0 && crate::context::inline_reclaim_unsafe() {
                     // SAFETY: pages of this function that nothing uses.
                     unsafe { push(&mut ARENA.lock().unkeyed[order as usize], va) };
@@ -291,6 +296,7 @@ fn fresh_pages(order: u8, bytes: usize) -> Option<usize> {
             }
             done += batch;
         }
+        KEY_REFUSED.store(false, Ordering::Relaxed);
         KEYED_CHUNKS.fetch_add(1, Ordering::Relaxed);
     }
     // SAFETY: fresh pages through the direct map, exclusively
@@ -322,7 +328,7 @@ pub(crate) fn refill_reserve() {
             crate::frame::free_pages(crate::frame::PhysFrame::new(base), order);
         }
     }
-    if ARENA.lock().free[CHUNK_BUCKET] != 0 {
+    if KEY_REFUSED.load(Ordering::Relaxed) || ARENA.lock().free[CHUNK_BUCKET] != 0 {
         return;
     }
     if let Some(chunk) = fresh_chunk() {
@@ -409,8 +415,8 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 /// Allocate whole chunks until the arena has to take new pages, and give
 /// them all back. Whether it did.
-fn take_new_pages() -> bool {
-    const LIMIT: usize = 32;
+pub(crate) fn take_new_pages() -> bool {
+    const LIMIT: usize = 64;
     let layout = Layout::from_size_align(CHUNK_BYTES, MIN_BLOCK).expect("layout");
     let before = CHUNKS.load(Ordering::Relaxed);
     let mut blocks = [core::ptr::null_mut::<u8>(); LIMIT];
@@ -495,20 +501,30 @@ fn smoke_tcb_arena_serves_a_registry_that_grows_under_its_lock() -> TestResult {
         return TestResult::Skip("no arena installed");
     }
     refill_reserve();
-    if ARENA.lock().free[CHUNK_BUCKET] == 0 {
+    if ARENA.lock().free[CHUNK_BUCKET] == 0 && !KEY_REFUSED.load(Ordering::Relaxed) {
         return TestResult::Fail("maintenance left no chunk ready");
     }
     static REGISTRY: narf_lib::sync::IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<u64>> =
         narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+    // Twice a chunk at the end, which is a run of its own.
+    const ELEMENTS: u64 = (2 * CHUNK_BYTES / 8) as u64;
     let mut registry = REGISTRY.lock();
-    for i in 0..40_000u64 {
+    let mut served = true;
+    for i in 0..ELEMENTS {
+        if registry.len() == registry.capacity() && registry.try_reserve(1).is_err() {
+            served = false;
+            break;
+        }
         registry.push(i);
     }
     let arena = registry.is_arena_backed();
-    let kept = registry.iter().copied().eq(0..40_000);
+    let kept = registry.iter().copied().eq(0..registry.len() as u64);
     let old = core::mem::take(&mut *registry);
     drop(registry);
     drop(old);
+    if !served {
+        return TestResult::Skip("no contiguous memory for the registry");
+    }
     if !arena {
         return TestResult::Fail("the registry's storage is not the arena's");
     }

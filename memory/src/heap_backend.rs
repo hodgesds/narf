@@ -348,6 +348,7 @@ pub(crate) fn current_backend() -> Option<&'static dyn HeapBackend> {
 /// Returns null on failure (including alignment above a page, which
 /// neither phase can promise), matching `GlobalAlloc::alloc`.
 pub fn alloc_shared(layout: Layout) -> *mut u8 {
+    crate::leaf_lock::assert_none_held("shared heap allocation");
     if layout.align() > crate::PAGE_SIZE as usize {
         return core::ptr::null_mut();
     }
@@ -426,11 +427,14 @@ pub fn allocation_domain(ptr: *const u8) -> Option<narf_lib::id::DomainId> {
 /// deferred exactly as `GlobalAlloc::dealloc` does it: a registry
 /// drops its shared buffers under its own lock, and a large one
 /// would otherwise go through the buddy and the vmalloc unmap there.
+/// As there, a block that finds the CPU's deferred ring full leaks,
+/// counted in `heap::deferred_irq_free_stats`.
 ///
 /// # Safety
 /// `ptr` must have been returned by `alloc_shared(layout)` with the
 /// same layout, and freed exactly once.
 pub unsafe fn dealloc_shared(ptr: *mut u8, layout: Layout) {
+    crate::leaf_lock::assert_none_held("shared heap free");
     if ptr.is_null() || !crate::heap::ptr_aligned(ptr, layout) {
         return; // invalid free: leak, never corrupt a free list
     }

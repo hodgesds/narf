@@ -74,7 +74,13 @@ mod held {
 #[inline]
 #[track_caller]
 pub(crate) fn assert_none_held(what: &str) {
-    if held::count() != 0 && !narf_lib::panic_cpu::on_this_cpu() {
+    if held::count() == 0 {
+        return;
+    }
+    // A task with interrupts on can move between reading which CPU it runs on
+    // and reading that CPU's count. A holder has them masked, so look again.
+    let held = narf_lib::sync::without_interrupts(|| held::count() != 0);
+    if held && !narf_lib::panic_cpu::on_this_cpu() {
         // Reporting may allocate.
         held::set(0);
         panic!("{what} with an allocator's leaf lock held");

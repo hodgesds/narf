@@ -126,8 +126,9 @@ caller holds (`GlobalAlloc::dealloc`, RCU reclaim, unload paths).
 `drain()` does nothing in an interrupt or with a spinlock held. A
 `vfree` or stack drop that finds the ring full there goes on an
 overflow list linked through the retired memory itself (Linux
-`vfree_atomic`), so it neither waits nor fails; the next drain that may
-run empties both. `deferred_free::stats()` reports
+`vfree_atomic`), or, for a stack, which its domain can write to until it
+is unmapped, into a bitmap of slots, so it neither waits nor fails; the
+next drain that may run empties them all. `deferred_free::stats()` reports
 pending/deferred/drained and overflowed counts and the counted inline
 fallbacks when the ring stays full through a drain. The allocator failure report follows the same rule: it prints
 through a try-lock console path inline when free, and otherwise

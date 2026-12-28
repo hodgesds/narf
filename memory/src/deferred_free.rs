@@ -37,9 +37,9 @@
 //! Neither runs where waiting is unsafe: [`drain`] does nothing in an
 //! interrupt or with a spinlock held, because the unmap would take the
 //! page-table lock and wait for CPUs under whatever the caller holds. A
-//! free that finds the ring full there goes on the overflow list, which
-//! has room for every range because its links are in the freed memory
-//! itself (Linux `vfree_atomic`). The bound then waits for the next drain
+//! free that finds the ring full there overflows: a `vfree` onto a list
+//! linked through the freed memory itself (Linux `vfree_atomic`), a stack
+//! into a bit per slot, so there is room for every one. The bound then waits for the next drain
 //! from a context that may do the work.
 //!
 //! Until an entry drains, its VA stays mapped and unreused and its
@@ -159,61 +159,39 @@ static DRAINED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static INLINE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static OVERFLOWED: AtomicU64 = AtomicU64::new(0);
 
-/// Ranges retired while the ring was full and nobody could drain it, as a
-/// stack linked through their own first pages. Holds the physical address
-/// of the newest [`Overflow`], 0 for none. Pushed with a compare-exchange
-/// and only ever emptied whole, so no entry can come back under a push.
+/// `valloc` ranges retired while the ring was full and nobody could drain
+/// it, as a stack linked through their own first pages. Holds the physical
+/// address of the newest [`Overflow`], 0 for none. Pushed with a
+/// compare-exchange and only ever emptied whole, so no entry can come back
+/// under a push.
 static OVERFLOW: AtomicU64 = AtomicU64::new(0);
 
-/// What the overflow list keeps of an entry, at the start of the range's
-/// first frame. Written through the direct map: the range's own mapping
-/// may carry the key of a domain that the freeing CPU has no rights to.
+/// What the overflow list keeps of a range, at the start of its first frame.
+/// The range is FRAME memory, as the free lists of the shared slab are, so
+/// the links need no more trust than those. A stack may carry the key of a
+/// domain that can write to it until it is unmapped, so stacks are not
+/// linked: `kstack` marks their slots in a table of its own.
 struct Overflow {
     next: u64,
     base: u64,
-    len: usize,
-    stack: bool,
+    size: usize,
 }
 
-/// Put `entry` on the overflow list, or hand it back when it has no memory
-/// to link through. Takes no lock and waits for nothing.
+/// Keep `entry` for a drain without room in the ring, or hand it back. Takes
+/// no lock and waits for nothing.
 fn overflow(entry: DeferredFree) -> Result<(), DeferredFree> {
-    let (base, len, stack) = match entry {
-        DeferredFree::Valloc { base, size } => (base, size, false),
-        DeferredFree::Kstack { base, len } => (base, len, true),
+    let kept = match entry {
+        DeferredFree::Valloc { base, size } => overflow_range(base, size),
+        DeferredFree::Kstack { base, .. } => {
+            crate::kstack::retire_slot(base);
+            true
+        }
         // Read-only text by now, and freed by module unload alone, which
         // holds no lock.
-        DeferredFree::ModuleText(_) => return Err(entry),
+        DeferredFree::ModuleText(_) => false,
     };
-    let first = crate::bpf_text::kernel_root_for_mapping()
-        // SAFETY: read-only walk of the live kernel root. The range is
-        // still mapped: only a drain unmaps it.
-        .and_then(|root| unsafe { crate::paging::translate(root, crate::VirtAddr::new(base)) });
-    let Some(first) = first else {
+    if !kept {
         return Err(entry);
-    };
-    let node = first.kernel_mut_ptr::<Overflow>();
-    let mut next = OVERFLOW.load(Ordering::Relaxed);
-    loop {
-        // SAFETY: the page-aligned first frame of a retired range, which
-        // nothing references any more and no drain can see yet.
-        unsafe {
-            node.write(Overflow {
-                next,
-                base,
-                len,
-                stack,
-            })
-        };
-        match OVERFLOW.compare_exchange_weak(
-            next,
-            first.raw(),
-            Ordering::Release,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => break,
-            Err(newest) => next = newest,
-        }
     }
     PENDING.fetch_add(1, Ordering::AcqRel);
     DEFERRED_TOTAL.fetch_add(1, Ordering::Relaxed);
@@ -221,32 +199,55 @@ fn overflow(entry: DeferredFree) -> Result<(), DeferredFree> {
     Ok(())
 }
 
-/// Unmap and free everything on the overflow list. Drain context only.
+/// Link the retired `valloc` range at `base`. False when it is not mapped.
+fn overflow_range(base: u64, size: usize) -> bool {
+    let first = crate::bpf_text::kernel_root_for_mapping()
+        // SAFETY: read-only walk of the live kernel root. The range is
+        // still mapped: only a drain unmaps it.
+        .and_then(|root| unsafe { crate::paging::translate(root, crate::VirtAddr::new(base)) });
+    let Some(first) = first else {
+        return false;
+    };
+    let node = first.kernel_mut_ptr::<Overflow>();
+    let mut next = OVERFLOW.load(Ordering::Relaxed);
+    loop {
+        // SAFETY: the page-aligned first frame of a retired range, which
+        // nothing references any more and no drain can see yet.
+        unsafe { node.write(Overflow { next, base, size }) };
+        match OVERFLOW.compare_exchange_weak(
+            next,
+            first.raw(),
+            Ordering::Release,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(newest) => next = newest,
+        }
+    }
+}
+
+/// Unmap and free everything that overflowed. Drain context only.
 fn drain_overflow() -> usize {
-    let mut at = OVERFLOW.swap(0, Ordering::Acquire);
     let mut drained = 0;
-    while at != 0 {
-        // SAFETY: written by `overflow` before it published the address;
-        // the swap above made this list ours. Read out before the frame
-        // that holds it is freed.
-        let node = unsafe { crate::PhysAddr::new(at).kernel_ptr::<Overflow>().read() };
-        at = node.next;
+    let mut execute = |entry: DeferredFree| {
         PENDING.fetch_sub(1, Ordering::AcqRel);
-        let entry = if node.stack {
-            DeferredFree::Kstack {
-                base: node.base,
-                len: node.len,
-            }
-        } else {
-            DeferredFree::Valloc {
-                base: node.base,
-                size: node.len,
-            }
-        };
         entry.execute();
         drained += 1;
         DRAINED_TOTAL.fetch_add(1, Ordering::Relaxed);
+    };
+    let mut at = OVERFLOW.swap(0, Ordering::Acquire);
+    while at != 0 {
+        // SAFETY: written by `overflow_range` before it published the
+        // address; the swap above made this list ours. Read out before the
+        // frame that holds it is freed.
+        let node = unsafe { crate::PhysAddr::new(at).kernel_ptr::<Overflow>().read() };
+        at = node.next;
+        execute(DeferredFree::Valloc {
+            base: node.base,
+            size: node.size,
+        });
     }
+    crate::kstack::take_retired_slots(|base, len| execute(DeferredFree::Kstack { base, len }));
     drained
 }
 
@@ -457,20 +458,24 @@ fn retire_past_capacity(lock: Option<&narf_lib::sync::IrqSafeSpinLock<()>>) -> T
         }
     }
     let unmapped_inline = stats().inline_fallbacks != inline;
-    // Another CPU's pump may hold the drain claim; it does the same work.
+    // Another CPU's pump may hold the drain claim; it does the same work, and
+    // may wait for this CPU's answer to a TLB flush to finish it.
     let mapped = |at: &core::ptr::NonNull<u8>| {
         // SAFETY: read-only walk of the live kernel root.
         unsafe { crate::paging::translate(root, crate::VirtAddr::new(at.as_ptr() as u64)) }
             .is_some()
     };
     let mut left = RANGES;
-    for _ in 0..1_000_000 {
+    for _ in 0..100_000_000u32 {
         drain();
-        left = ranges.iter().flatten().filter(|at| mapped(at)).count();
-        if left == 0 {
-            break;
-        }
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
+        if pending() == 0 {
+            left = ranges.iter().flatten().filter(|at| mapped(at)).count();
+            if left == 0 {
+                break;
+            }
+        }
     }
     if !served {
         return TestResult::Skip("vmalloc window or memory exhausted");
