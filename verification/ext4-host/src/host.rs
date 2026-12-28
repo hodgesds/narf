@@ -45,6 +45,11 @@ static __kallsyms_end: u8 = 0;
 static __narf_probes_start: u8 = 0;
 #[no_mangle]
 static __narf_probes_end: u8 = 0;
+// `frame/src/x86_64/percpu.rs` defines it, and the context switch in `arch`
+// reads it: 0, there is no per-CPU state to look up.
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+static NARF_X86_NMI_GS_READY: u64 = 0;
 
 /// Inert NUMA topology (one node), as `frame/src/bare_main.rs` reports when
 /// ACPI has no SRAT.

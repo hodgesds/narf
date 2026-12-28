@@ -147,7 +147,7 @@ impl Submitter for Instant {
 fn submit_with_user_fence(card: u32, gem: &GemState, fence_bo: u32) -> (Result<u64, FsError>, u64) {
     let vm = crate::amdgpu_vm::VmState::new();
     let ctxs = crate::amdgpu_ctx::CtxState::new();
-    let syncobjs = SharedRegistryLock::new(crate::drm::syncobj::SyncObjTable::new());
+    let syncobjs = narf_lib::sync::IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new());
     let ib_bo = create(gem, 4096, uapi::AMDGPU_GEM_DOMAIN_GTT as u64);
     // GEM_VA MAP the IB buffer at a high VA, as radeonsi does.
     let mut va = [0u8; 40];
@@ -1360,27 +1360,29 @@ fn userptr_object(card: Option<u32>, frames: &[narf_memory::PhysFrame], flags: u
     let byte_len = frames.len() as u64 * PAGE_SIZE;
     let gtt = u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT);
     GemObject {
-        placement: SharedRegistryLock::new(Arc::new(GemPlacement {
-            phys: first,
-            gpu: first,
-            system: true,
-            byte_len,
-            backing: Backing::User(pins),
-            dma: None,
-            gart: crate::amdgpu_gart::Entry::default(),
-            wipe: None,
-        })),
+        placement: narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbArc::new(
+            GemPlacement {
+                phys: first,
+                gpu: first,
+                system: true,
+                byte_len,
+                backing: Backing::User(pins),
+                dma: None,
+                gart: crate::amdgpu_gart::Entry::default(),
+                wipe: None,
+            },
+        )),
         byte_len,
         alignment: PAGE_SIZE,
         preferred_domains: AtomicU64::new(gtt),
         allowed_domains: AtomicU64::new(gtt),
         flags,
-        metadata: SharedRegistryLock::new(Metadata::default()),
+        metadata: narf_lib::sync::IrqSafeSpinLock::new(Metadata::default()),
         card,
         dma_buf: Arc::new(narf_filesystem::dma_buf::DmaBufObject::default()),
         pin_count: AtomicU32::new(0),
         leases: AtomicU64::new(0),
-        retired: SharedRegistryLock::new(Vec::new()),
+        retired: narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
         retry_ns: AtomicU64::new(0),
         last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
         clear: None,

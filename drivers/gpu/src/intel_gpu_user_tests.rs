@@ -19,7 +19,7 @@ use core::{
     task::{Context, Waker},
 };
 use narf_filesystem::{FsError, FsFuture};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 mod vm_dump {
     include!("intel_gpu_vm_dump_hw_tests.rs");

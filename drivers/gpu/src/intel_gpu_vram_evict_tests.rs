@@ -173,13 +173,13 @@ pub(super) fn evict_fixture(
     .unwrap();
     vram_clear::fixture_seed(0, len, bar.virt);
     let mailbox = Arc::new(Mailbox {
-        status: SharedRegistryLock::new(Some(UserStatus {
+        status: IrqSafeSpinLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
             submission_version: gt.submission_version(),
             engines: gt.engines().unwrap(),
         })),
-        pending: SharedRegistryLock::new(Vec::new()),
+        pending: IrqSafeSpinLock::new(Vec::new()),
     });
     let backend = Arc::new(EvictBackend {
         platform,

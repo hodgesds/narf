@@ -105,7 +105,7 @@ fn fixture() -> (MockPlatform, ModeState, queue::Queue, Worker, Cpu, Events) {
             platform: p.clone(),
         },
         Cpu::new(),
-        Events::new(SharedRegistryLock::new(Default::default())),
+        Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default())),
     )
 }
 fn object(

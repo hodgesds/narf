@@ -280,13 +280,13 @@ fn setup_media<M: MmioWindow, A: BootAllocator>(
     let facts = gt.device_facts().unwrap();
     assert_eq!(facts.reference_clock, 25_000_000);
     let mailbox = Arc::new(Mailbox {
-        status: SharedRegistryLock::new(Some(UserStatus {
+        status: IrqSafeSpinLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
             submission_version: gt.submission_version(),
             engines: gt.engines().unwrap(),
         })),
-        pending: SharedRegistryLock::new(Vec::new()),
+        pending: IrqSafeSpinLock::new(Vec::new()),
     });
     let info = DeviceInfo {
         device_id: match platform {

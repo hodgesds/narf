@@ -13,6 +13,7 @@ use core::{
 };
 use narf_filesystem::{dma_buf::*, DrmFence, InstallFdError, IoctlContext};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 
 struct Cpu {
     bytes: SharedRegistryLock<[u8; 32]>,

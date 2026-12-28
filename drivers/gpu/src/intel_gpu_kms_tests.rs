@@ -8,8 +8,10 @@
 
 use super::*;
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 use core::task::{Context, Poll, Waker};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 
 static NEXT_GGTT_KEY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1 << 63);
 

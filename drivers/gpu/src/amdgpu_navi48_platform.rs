@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use narf_capabilities::{Cap, Read};
 use narf_graphics_driver::generic::GenericFb;
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::SharedMutex;
 #[path = "amdgpu_navi48_client_draw.rs"]
 mod client_draw;
 #[path = "amdgpu_navi48_client_shader.rs"]
@@ -40,7 +40,7 @@ pub(crate) fn set_media_idle_reader(jpeg: bool, gated: bool) {
 pub(crate) async fn gc_owner() -> Result<
     (
         crate::amdgpu_navi48_gfxoff::Reference,
-        narf_lib::mutex::MutexGuard<'static, Option<alloc::boxed::Box<boot::ColdBoot>>>,
+        narf_lib::mutex::SharedMutexGuard<'static, Option<alloc::boxed::Box<boot::ColdBoot>>>,
     ),
     narf_filesystem::FsError,
 > {
@@ -130,7 +130,7 @@ pub fn set_shader_proof(enabled: bool) {
     SHADER_PROOF.store(enabled, core::sync::atomic::Ordering::Release);
 }
 
-static OWNER: Mutex<Option<alloc::boxed::Box<boot::ColdBoot>>> = Mutex::new(None);
+static OWNER: SharedMutex<Option<alloc::boxed::Box<boot::ColdBoot>>> = SharedMutex::new(None);
 // Spans each synchronous fence read. Reset freezes/unfreezes ledgers under
 // this lock, draining older samples before changing power or retiring replay.
 // Advancing generation excludes old readers from replacement hardware.
@@ -749,7 +749,7 @@ pub fn native_display_running() -> bool {
 static PRESENT_GATED: AtomicBool = AtomicBool::new(false);
 /// The operation retains the transition even if its caller cancels.
 /// Resume waits for suspend/rollback before taking the parked owner.
-static PM_TRANSITION: Mutex<()> = Mutex::new(());
+static PM_TRANSITION: SharedMutex<()> = SharedMutex::new(());
 /// Hold DRM presentation off (`gate`) or let it run again. Holding it off
 /// completes every queued frame without showing it (its event fires; its
 /// framebuffers never show), as its commit is dropped.

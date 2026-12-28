@@ -3,8 +3,10 @@
 // Linux kernel credits: see LICENSES.md.
 
 use super::*;
+use alloc::sync::Weak;
 use narf_filesystem::DirOps;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 use narf_memory::{AddressSpace, MemoryType, PhysAddr, Region, RegionPerms, VirtAddr};
 
 fn create(gem: &GemState, pages: u64) -> (u32, narf_lib::tcb_arena::TcbArc<GemObject>) {

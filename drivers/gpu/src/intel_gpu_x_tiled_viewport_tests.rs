@@ -240,7 +240,7 @@ fn smoke_intel_x_viewport_literal_bounds_and_foreground_test_only() -> TestResul
     let mode = tiled_mode();
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(SharedRegistryLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let wb = frame(&mode, 7, false).unwrap();
     request(&cpu, wb, 129, 17, NONBLOCK | TEST_ONLY, None);
     assert!(matches!(
@@ -296,7 +296,7 @@ fn smoke_intel_x_viewport_joint_uapi_requires_both_native_witnesses() -> TestRes
     let gamma = gamma_blob(&mode, false);
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(SharedRegistryLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     request(&cpu, fb, 129, 17, NONBLOCK | EVENT, Some((ctm, gamma)));
     let done = submit(&queue, &cpu, &events);
     let fence = cpu.exported.lock()[0].clone();
@@ -376,7 +376,7 @@ fn smoke_intel_x_viewport_fifo_pageflip_and_same_bo_view_identity() -> TestResul
     let old = weak(&mode, a);
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(SharedRegistryLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     request(&cpu, a, 129, 17, NONBLOCK, None);
     let first = submit(&queue, &cpu, &events);
     let mut bytes = [0; 24];
@@ -457,7 +457,7 @@ fn smoke_intel_x_viewport_cancel_reset_and_replacement_master_keep_dma_owned() -
     let old = weak(&mode, a);
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(SharedRegistryLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let p = MockPlatform::new();
     let mut worker = worker(&p);
     request(&cpu, a, 129, 17, NONBLOCK | EVENT, None);

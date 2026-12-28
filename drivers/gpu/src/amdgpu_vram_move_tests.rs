@@ -8,6 +8,7 @@
 use super::*;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 
 /// A fence the test signals by hand: an in-flight job, a clear, or a move
 /// fence.
