@@ -59,6 +59,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use super::dp::{HAL_TLV_HDR_LEN, HAL_TLV_HDR_TAG};
@@ -958,9 +959,9 @@ impl Dp {
         cmd: &mut HalReoCmd,
         cb: Option<(ReoCmdHandler, RxTidData)>,
         now_ms: u64,
-    ) -> Result<u16, (TransportError, Option<RxTidData>)> {
+    ) -> Result<u16, (TransportError, Option<Box<RxTidData>>)> {
         let back = |e: TransportError, cb: Option<(ReoCmdHandler, RxTidData)>| {
-            Err((e, cb.map(|(_, d)| d)))
+            Err((e, cb.map(|(_, d)| Box::new(d))))
         };
         if self.crash_flush {
             return back(perr(step::REO_CMD_SHUTDOWN, ty, errno::ESHUTDOWN), cb);
