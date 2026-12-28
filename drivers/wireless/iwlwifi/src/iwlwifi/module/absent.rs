@@ -16,7 +16,6 @@
 //! fences, power servicing, RX epoch selection) the module answers exactly
 //! what the built-in answers with no such role installed.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_wireless::reg::RegulatoryDomain;

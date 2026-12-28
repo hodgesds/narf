@@ -34,7 +34,7 @@ use crate::platform::{
     self, alloc_dma, ffi, map_bar, network, scheduler, time::Deadline, BusDevice, DmaBuffer,
     MmioRegion,
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 

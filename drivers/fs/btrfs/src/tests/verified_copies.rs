@@ -8,7 +8,6 @@
 //! reads through the verified paths; `btrfs_dev_replace` copies through
 //! scrub).
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbArc;
 

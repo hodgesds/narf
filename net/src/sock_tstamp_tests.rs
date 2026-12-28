@@ -583,7 +583,7 @@ fn tstamp_tcp_marks_and_receive() -> TestResult {
     sk.store_tsflags(
         SOF_TIMESTAMPING_TX_SOFTWARE | SOF_TIMESTAMPING_TX_ACK | SOF_TIMESTAMPING_OPT_ID,
     );
-    let arc = Arc::new(IrqSafeSpinLock::new(Tcb::new_active(
+    let arc = TcbArc::new(IrqSafeSpinLock::new(Tcb::new_active(
         0,
         [10, 0, 0, 1],
         4000,

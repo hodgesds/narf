@@ -365,7 +365,6 @@ unsafe fn dealloc(ptr: *mut u8, layout: Layout, arena: bool) {
         let dealloc_fn: TcbDeallocFn = unsafe { core::mem::transmute(hook) };
         // SAFETY: as above.
         unsafe { dealloc_fn(ptr, layout) };
-        return;
     }
     // Arena-backed but no provider: an early-pool block freed
     // in the install race window. Retire it in place rather

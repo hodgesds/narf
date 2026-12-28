@@ -13,7 +13,7 @@ use crate::volume::Subvol;
 use crate::write::drop_tree::{drop_step, Step};
 use alloc::string::String;
 use narf_filesystem::{DirOps, FileOps, FsInstance};
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
+use narf_lib::tcb_arena::TcbArc;
 
 type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 type Dir = TcbArc<dyn DirOps>;

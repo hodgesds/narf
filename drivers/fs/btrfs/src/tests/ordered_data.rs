@@ -10,7 +10,7 @@
 
 use super::commit_handover::{crash_image, poll_n};
 use super::*;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Hold the next data write before its device write until the guard drops.
 struct HoldDataWrite;

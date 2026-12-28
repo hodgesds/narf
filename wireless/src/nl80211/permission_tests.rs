@@ -74,7 +74,7 @@ fn advertised_flags(command: u8) -> Option<u32> {
 
 fn smoke_nl80211_command_permissions() -> TestResult {
     register();
-    let iface: TcbArc<dyn crate::WirelessNetIface> = Arc::new(super::InterfaceStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = TcbArc::new(super::InterfaceStub {
         name: PERM_NAME,
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),

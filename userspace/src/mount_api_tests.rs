@@ -46,7 +46,7 @@ fn context_file(released: &Arc<AtomicUsize>) -> TcbArc<dyn FileOps> {
             id,
             FsContext {
                 fsname: String::from("mount-release-probe"),
-                created: Some(Arc::new(ReleaseProbe(released.clone()))),
+                created: Some(TcbArc::new(ReleaseProbe(released.clone()))),
                 active: None,
                 options: BTreeMap::new(),
                 sb_flags: 0,
@@ -121,7 +121,7 @@ kernel_test_in!(
 fn smoke_detached_mount_last_close_releases_tree_and_attrs() -> TestResult {
     let root_released = Arc::new(AtomicUsize::new(0));
     let child_released = Arc::new(AtomicUsize::new(0));
-    let fs: TcbArc<dyn FsInstance> = Arc::new(ReleaseProbe(root_released.clone()));
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(ReleaseProbe(root_released.clone()));
     // An independently retained namespace mount must survive handle close.
     let namespace_mount = fs.clone();
     let root = MountRoot::of(&fs);
@@ -133,7 +133,7 @@ fn smoke_detached_mount_last_close_releases_tree_and_attrs() -> TestResult {
                 fs,
                 descendants: alloc::vec![TreeMount {
                     path: String::from("/child"),
-                    fs: Arc::new(ReleaseProbe(child_released.clone())),
+                    fs: TcbArc::new(ReleaseProbe(child_released.clone())),
                     flags: 0,
                     devname: None,
                     propagation: MountPropagation::default(),
@@ -211,7 +211,7 @@ kernel_test_in!(
 fn smoke_mount_operation_pins_attrs_after_concurrent_close() -> TestResult {
     const TASK: u64 = 0x4d4f_554e_5402;
     let released = Arc::new(AtomicUsize::new(0));
-    let fs: TcbArc<dyn FsInstance> = Arc::new(ReleaseProbe(released.clone()));
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(ReleaseProbe(released.clone()));
     let root = MountRoot::of(&fs);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     with_mounts(|mounts| {
@@ -277,8 +277,8 @@ fn smoke_detached_mount_keeps_its_superblock() -> TestResult {
         (CloneFor::Detached, [true, true]),
         (CloneFor::Walk, [true, false]),
     ] {
-        let mounted =
-            ["top", "below"].map(|name| TcbArc::new(narf_filesystem::MemFs::new(name)) as Arc<_>);
+        let mounted = ["top", "below"]
+            .map(|name| TcbArc::new(narf_filesystem::MemFs::new(name)) as TcbArc<_>);
         let [top, below]: &[TcbArc<dyn FsInstance>; 2] = &mounted;
         let _ = crate::handlers::poll_blocking(top.root().mkdir("below"));
         let (Ok(on_top), Ok(on_below)) = (
@@ -352,7 +352,7 @@ fn smoke_fscontext_keeps_its_superblock() -> TestResult {
     if !held || narf_filesystem::active_of(&*fs).is_some() {
         return TestResult::Fail("the superblock does not go with the context");
     }
-    if !narf_filesystem::__test_flush_deactivations() || Arc::strong_count(&fs) != 1 {
+    if !narf_filesystem::__test_flush_deactivations() || TcbArc::strong_count(&fs) != 1 {
         return TestResult::Fail("a filesystem that was never mounted was not shut down");
     }
     TestResult::Pass

@@ -39,7 +39,7 @@ pub(crate) fn now<F: Future>(future: F) -> F::Output {
 }
 
 pub(crate) fn layer(name: &'static str) -> TcbArc<dyn DirOps> {
-    let fs: TcbArc<dyn FsInstance> = Arc::new(MemFs::new(name));
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::new(name));
     fs.root()
 }
 

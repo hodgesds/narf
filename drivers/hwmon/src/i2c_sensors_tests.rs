@@ -13,6 +13,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use async_trait::async_trait;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_drivers_i2c::client::{self, I2cClient};
 use narf_drivers_i2c::smbus::{I2cFunc, SmbusOp};

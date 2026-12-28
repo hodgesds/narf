@@ -33,7 +33,6 @@
 //! One netdev per module (the bridge's TX callback carries no identity).
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -157,7 +156,7 @@ struct Netdev {
     session: u64,
     /// The station's TX entry (none: diagnostic).
     send: Option<Send>,
-    device: Option<Arc<Station>>,
+    device: Option<TcbArc<Station>>,
     /// Carrier, as the device reports it.
     up: AtomicBool,
     /// Centre frequency of the current association.
@@ -616,7 +615,7 @@ fn encode_register_wiphy(ifindex: u32, mac: [u8; 6], device: Option<&Station>) -
 /// Session, netdev (`wlan%d`), then its wiphy.
 fn register(
     mac: [u8; 6],
-    device: Option<Arc<Station>>,
+    device: Option<TcbArc<Station>>,
     send: Option<Send>,
 ) -> Result<Published, Error> {
     let dev = platform::device();
@@ -676,7 +675,7 @@ pub fn publish_diagnostic(mac: [u8; 6]) -> Result<Published, Error> {
 
 /// A station's publication in the module (the drivers' `publish` /
 /// `attach`): its netdev and wiphy, TX entering through `send`.
-pub(crate) fn attach(device: Arc<Station>, send: Send) -> Result<Published, Error> {
+pub(crate) fn attach(device: TcbArc<Station>, send: Send) -> Result<Published, Error> {
     if netdev().is_some() {
         return Err(Error::Netdev(-16));
     }
@@ -709,7 +708,7 @@ pub fn describe() -> String {
 /// as `rtw88.ko` does: [`autoconnect`] scans for the SSID and associates
 /// through the station's own `WirelessNetIface` methods, and reconnects
 /// after a link loss.
-pub(crate) fn attach_usb(device: Arc<Station>, send: Send) -> Result<Published, Error> {
+pub(crate) fn attach_usb(device: TcbArc<Station>, send: Send) -> Result<Published, Error> {
     if netdev().is_some() {
         return Err(Error::Netdev(-16));
     }
@@ -790,7 +789,7 @@ fn security_from_params(ssid: &[u8]) -> Option<SecurityConfig> {
 /// Retry interval of the parameter-driven SME.
 const AUTOCONNECT_RETRY_NS: u64 = 5_000_000_000;
 
-async fn autoconnect(netdev: TcbArc<Netdev>, device: Arc<Station>) {
+async fn autoconnect(netdev: TcbArc<Netdev>, device: TcbArc<Station>) {
     let ssid = param("ssid");
     if ssid.is_empty() {
         log(format_args!(

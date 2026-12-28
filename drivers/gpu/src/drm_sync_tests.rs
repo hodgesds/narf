@@ -1832,7 +1832,7 @@ fn cs_polls_listed_buffer_before_taking_placement_once() -> TestResult {
     }
     let rig = Rig::new(CARD);
     let listed = rig.bo(4096);
-    let probe = Arc::new(Probe(AtomicU32::new(0)));
+    let probe = TcbArc::new(Probe(AtomicU32::new(0)));
     rig.gem
         .object(listed)
         .unwrap()

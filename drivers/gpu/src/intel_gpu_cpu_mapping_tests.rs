@@ -314,7 +314,7 @@ fn smoke_intel_dma_buf_kernel_mapping_writes_bar_and_system() -> TestResult {
         let prime = crate::drm_devfs_bridge::intel_dma_buf_file(u32::MAX, object.clone());
         let map = narf_scheduler::block_on_spin(prime.dma_buf_vmap().unwrap()).unwrap();
         drop(prime);
-        let reader = Arc::new(Told(AtomicBool::new(false)));
+        let reader = narf_lib::tcb_arena::TcbArc::new(Told(AtomicBool::new(false)));
         let resv = &object.dma_buf.resv;
         resv.add_fence(reader.clone(), DmaResvUsage::Read);
         assert_eq!(object.write(0, &[1]), Err(FsError::WouldBlock));

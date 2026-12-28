@@ -7,7 +7,6 @@
 //! and nothing else — never on a read-only mount, never when both copies are
 //! bad, never over a range rewritten or being written since the read.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbArc;
 
@@ -23,7 +22,7 @@ use super::{
 use crate::format;
 use crate::repair::{RateLimit, RepairHook, RepairStats};
 use crate::volume::BtrfsVolume;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
+use narf_lib::tcb_arena::TcbArc;
 
 type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 

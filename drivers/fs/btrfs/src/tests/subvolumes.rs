@@ -10,7 +10,7 @@
 use super::snapshots::check_ref_counts;
 use super::*;
 use narf_filesystem::{DirOps, FileOps, FsInstance};
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
+use narf_lib::tcb_arena::TcbArc;
 
 type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 type Dir = TcbArc<dyn DirOps>;

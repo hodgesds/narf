@@ -13,7 +13,7 @@ use alloc::format;
 use narf_filesystem::{FsInstance, FsStat};
 
 use crate::space_info::{self, SpaceReport};
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
+use narf_lib::tcb_arena::TcbArc;
 
 type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 type Dir = TcbArc<dyn narf_filesystem::DirOps>;

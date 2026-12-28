@@ -13,7 +13,6 @@
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -375,7 +374,7 @@ fn smoke_vlan_rx_mode_reaches_real_dev() -> TestResult {
             return Err("promiscuity given back while down stayed on the real device");
         }
         // The real device is busy for one call each.
-        let busy = Arc::new(BusyDriver(AtomicU32::new(1)));
+        let busy = TcbArc::new(BusyDriver(AtomicU32::new(1)));
         iface::set_device_control(&real.name, busy.clone());
         retry_busy(|| iface::dev_set_promiscuity(0, vi, 1)).map_err(|_| "promiscuity, busy")?;
         if counts() != Some((1, 1)) {

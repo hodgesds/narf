@@ -199,7 +199,7 @@ fn smoke_pd_capabilities_and_pdos() -> TestResult {
             .kobject()
             .get_child("source-capabilities")
             .ok_or("source-capabilities missing")?;
-        if !Arc::ptr_eq(&caps, src.kobject())
+        if !TcbArc::ptr_eq(&caps, src.kobject())
             || show(&caps, "uevent").as_deref() != Some("")
             || !events.drain(8).is_empty()
         {
@@ -402,7 +402,7 @@ fn smoke_typec_pd_links() -> TestResult {
         if ppd.name() != "pd1"
             || !partner
                 .get_child("pd1")
-                .is_some_and(|n| Arc::ptr_eq(&n, ppd.kobject()))
+                .is_some_and(|n| TcbArc::ptr_eq(&n, ppd.kobject()))
         {
             return Err("partner object not pd1 under the partner");
         }

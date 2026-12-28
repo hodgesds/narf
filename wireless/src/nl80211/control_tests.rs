@@ -49,7 +49,7 @@ impl Drop for CacheNetdev {
     }
 }
 fn cache_netdev(name: &'static str) -> (CacheNetdev, TcbArc<dyn crate::WirelessNetIface>, u32) {
-    let iface: TcbArc<dyn crate::WirelessNetIface> = Arc::new(InterfaceStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = TcbArc::new(InterfaceStub {
         name,
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
@@ -563,7 +563,7 @@ fn smoke_nl80211_interface_name_attribute() -> TestResult {
 kernel_test_in!("wireless/nl80211", smoke_nl80211_interface_name_attribute);
 
 fn smoke_nl80211_authority_and_scan_completion() -> TestResult {
-    let iface: TcbArc<dyn crate::WirelessNetIface> = Arc::new(InterfaceStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = TcbArc::new(InterfaceStub {
         name: "nlwifi-test",
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
@@ -940,7 +940,7 @@ fn smoke_nl80211_supplicant_interop() -> TestResult {
     super::register();
     let _restore = SinkRestore(install_event_sink(interop_sink));
 
-    let iface: TcbArc<dyn crate::WirelessNetIface> = Arc::new(OffloadStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = TcbArc::new(OffloadStub {
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
     });
@@ -1225,7 +1225,7 @@ fn smoke_nl80211_wpa3_sae_connect() -> TestResult {
     // End to end: SAE association selects the WPA3 BSS and emits a success event.
     super::register();
     let _restore = SinkRestore(install_event_sink(interop_sink));
-    let iface: TcbArc<dyn crate::WirelessNetIface> = Arc::new(OffloadStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = TcbArc::new(OffloadStub {
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
     });
@@ -1697,7 +1697,7 @@ fn smoke_nl80211_userspace_sme_mlme() -> TestResult {
     }
 
     // A driver that does not run its SME in userspace rejects the MLME path.
-    let plain: TcbArc<dyn crate::WirelessNetIface> = Arc::new(InterfaceStub {
+    let plain: TcbArc<dyn crate::WirelessNetIface> = TcbArc::new(InterfaceStub {
         name: "wlan-nosme",
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
@@ -2171,7 +2171,7 @@ fn smoke_nl80211_ap_mode() -> TestResult {
     }
 
     // A non-AP driver rejects the AP path with EOPNOTSUPP.
-    let plain: TcbArc<dyn crate::WirelessNetIface> = Arc::new(InterfaceStub {
+    let plain: TcbArc<dyn crate::WirelessNetIface> = TcbArc::new(InterfaceStub {
         name: "wlan-noap",
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
@@ -2505,7 +2505,7 @@ impl crate::WirelessNetIface for HeldBssStub {
 /// misses the connected BSS still dumps it, as NL80211_BSS_STATUS_ASSOCIATED,
 /// so wpa_supplicant keeps finding its current network.
 fn smoke_nl80211_scan_table_holds_the_connected_bss() -> TestResult {
-    let iface: TcbArc<dyn crate::WirelessNetIface> = Arc::new(HeldBssStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = TcbArc::new(HeldBssStub {
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
     });
@@ -2590,7 +2590,7 @@ kernel_test_in!(
 /// and the DISCONNECT event leads with NL80211_ATTR_WIPHY, then IFINDEX,
 /// REASON_CODE and DISCONNECTED_BY_AP, on the mlme group.
 fn smoke_nl80211_driver_disconnect_matches_cfg80211_disconnected() -> TestResult {
-    let iface: TcbArc<dyn crate::WirelessNetIface> = Arc::new(HeldBssStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = TcbArc::new(HeldBssStub {
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
     });

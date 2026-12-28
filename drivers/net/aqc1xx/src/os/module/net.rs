@@ -27,7 +27,7 @@
 
 #![allow(clippy::result_unit_err)]
 
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
+use narf_lib::tcb_arena::TcbArc;
 
 pub mod narf_net {
     use alloc::vec::Vec;

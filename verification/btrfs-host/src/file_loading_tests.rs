@@ -9,6 +9,7 @@ use super::*;
 use crate::host::block_on;
 use narf_filesystem::{FileOps, FsInstance};
 use narf_lib::tcb_arena::TcbArc;
+use std::sync::Arc;
 
 // The harness models one boot's block registry and scheduler.
 static BOOT: std::sync::Mutex<()> = std::sync::Mutex::new(());

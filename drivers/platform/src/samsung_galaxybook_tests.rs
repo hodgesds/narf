@@ -175,7 +175,7 @@ fn smoke_galaxybook_reply_checks() -> TestResult {
         return TestResult::Fail("feature enable without success code");
     }
     // A device without CSFI: no hook, though the probe itself succeeds.
-    let none = Arc::new(Galaxybook::new(fw.clone(), "\\_SB.NONE"));
+    let none = TcbArc::new(Galaxybook::new(fw.clone(), "\\_SB.NONE"));
     if battery_threshold_init(none).is_some() {
         return TestResult::Fail("no hook without a readable threshold");
     }

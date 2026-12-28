@@ -870,7 +870,10 @@ mod tests {
             [2, 1, 2, 3, 4, 6],
             send,
         ));
-        narf_net::iface::set_device_control(&iface.0, Arc::new(FailedRestart));
+        narf_net::iface::set_device_control(
+            &iface.0,
+            narf_lib::tcb_arena::TcbArc::new(FailedRestart),
+        );
         let state = XdpSocketState::new();
         if handle_umem_reg(
             &state,
