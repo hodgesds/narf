@@ -519,15 +519,18 @@ impl SmuMailbox for Mmio {
 }
 impl Mailbox for Mmio {
     fn map_table(&mut self, phys: u64) -> bool {
+        // The address is the firmware's answer to a mailbox command, so the
+        // claim refuses one that names memory the kernel uses.
         // SAFETY: PMFW owns the table at `phys` and hands its address out
-        // for exactly this read-only use; Device attributes keep it
-        // uncached.
+        // for exactly this read-only use.
+        let Ok(window) =
+            (unsafe { narf_memory::ioremap_cap::claim_firmware_window(phys, METRICS_SIZE) })
+        else {
+            return false;
+        };
+        // SAFETY: claimed above; Device attributes keep it uncached.
         match unsafe {
-            narf_memory::ioremap::ioremap(
-                phys,
-                METRICS_SIZE,
-                narf_memory::ioremap::MmioAttrs::Device,
-            )
+            narf_memory::ioremap::ioremap_window(&window, narf_memory::ioremap::MmioAttrs::Device)
         } {
             Ok(mapping) => {
                 self.table = Some(mapping.va());

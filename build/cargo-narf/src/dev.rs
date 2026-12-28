@@ -20744,17 +20744,29 @@ mod dma_addr_source_guard {
         );
     }
 
-    /// Drivers that map something other than a register window as Device
-    /// memory: firmware tables and mailboxes that live in reserved RAM, and
-    /// one probe that unmaps the controllers it does not find.
-    const DEVICE_IOREMAP_FILES: &[&str] = &[
-        "drivers/platform/src/amd_pmc.rs",
-        "drivers/platform/src/edac/igen6.rs",
-        "drivers/platform/src/pcc.rs",
-        "drivers/platform/src/vmgenid.rs",
-        "drivers/soc/qcom/src/io.rs",
-        "drivers/storage/mtd/src/tests_cfi.rs",
-    ];
+    /// Whether a source maps Device memory with the unchecked `ioremap`.
+    /// `ioremap_window` takes a claimed window, so it does not count.
+    fn maps_device_memory_unchecked(src: &str) -> bool {
+        let text = decomment(src);
+        text.contains(concat!("MmioAttrs::", "Device")) && text.contains(concat!("ior", "emap("))
+    }
+
+    #[test]
+    fn an_unchecked_device_mapping_is_recognised() {
+        assert!(maps_device_memory_unchecked(concat!(
+            "let m = ior",
+            "emap(p, 4096, MmioAttrs::",
+            "Device);"
+        )));
+        assert!(!maps_device_memory_unchecked(concat!(
+            "let m = ioremap_window(&w, MmioAttrs::",
+            "Device);"
+        )));
+        assert!(!maps_device_memory_unchecked(concat!(
+            "let m = ior",
+            "emap(p, 16, MmioAttrs::WriteBack);"
+        )));
+    }
 
     /// `ioremap` maps what it is told to, System RAM included. A driver's
     /// register window comes from a devicetree, ACPI or a BAR, so it goes
@@ -20772,21 +20784,18 @@ mod dma_addr_source_guard {
         assert!(files.len() > 100, "the source walk found nothing");
         let mut offenders = Vec::new();
         for f in &files {
-            let name = f.strip_prefix(&root).unwrap_or(f).display().to_string();
-            if DEVICE_IOREMAP_FILES.contains(&name.as_str()) {
-                continue;
-            }
             let Ok(raw) = std::fs::read_to_string(f) else {
                 continue;
             };
-            if decomment(&raw).contains(concat!("MmioAttrs::", "Device")) {
-                offenders.push(name);
+            if maps_device_memory_unchecked(&raw) {
+                offenders.push(f.strip_prefix(&root).unwrap_or(f).display().to_string());
             }
         }
         assert!(
             offenders.is_empty(),
-            "map a register window with narf_bus::claim_mmio or narf_bus::map_bar, \
-             not with ioremap:\n{}",
+            "map a register window with narf_bus::claim_mmio or narf_bus::map_bar, and \
+             memory the firmware kept with ioremap_cap::claim_firmware_window, not \
+             with ioremap:\n{}",
             offenders.join("\n")
         );
     }

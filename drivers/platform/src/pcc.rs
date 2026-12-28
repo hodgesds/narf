@@ -223,6 +223,22 @@ fn reg_bytes(gas: &PccGas) -> Option<usize> {
     }
 }
 
+/// Map a range the PCCT names: `acpi_os_ioremap`. It is device registers or
+/// memory the firmware kept, which may be ACPI RAM; a table that names
+/// memory the kernel uses is refused.
+///
+/// # Safety
+/// The PCCT gives `phys..phys + len` to this subspace.
+unsafe fn map_pcct(phys: u64, len: u64) -> Option<narf_memory::ioremap::IoMapping> {
+    // SAFETY: forwarded.
+    let window = unsafe { narf_memory::ioremap_cap::claim_firmware_window(phys, len) }.ok()?;
+    // SAFETY: claimed above.
+    unsafe {
+        narf_memory::ioremap::ioremap_window(&window, narf_memory::ioremap::MmioAttrs::Device)
+    }
+    .ok()
+}
+
 impl MappedIo {
     fn map(sub: &PccSubspace) -> Result<Self, PccError> {
         if sub.shmem_base == 0 || sub.shmem_length < PCC_SIGNATURE_SIZE as u64 {
@@ -230,14 +246,8 @@ impl MappedIo {
         }
         // SAFETY: the PCCT hands this range to the OS as the subspace's
         // shared memory.
-        let shmem = unsafe {
-            narf_memory::ioremap::ioremap(
-                sub.shmem_base,
-                sub.shmem_length,
-                narf_memory::ioremap::MmioAttrs::Device,
-            )
-        }
-        .map_err(|_| PccError::NoChannel)?;
+        let shmem =
+            unsafe { map_pcct(sub.shmem_base, sub.shmem_length) }.ok_or(PccError::NoChannel)?;
         let mut regs = Vec::new();
         for reg in [
             &sub.doorbell,
@@ -255,14 +265,8 @@ impl MappedIo {
                 GAS_SYSTEM_MEMORY => {
                     // SAFETY: a PCCT register the platform defines for
                     // this subspace.
-                    let m = unsafe {
-                        narf_memory::ioremap::ioremap(
-                            gas.address,
-                            len as u64,
-                            narf_memory::ioremap::MmioAttrs::Device,
-                        )
-                    }
-                    .map_err(|_| PccError::Unsupported)?;
+                    let m = unsafe { map_pcct(gas.address, len as u64) }
+                        .ok_or(PccError::Unsupported)?;
                     regs.push((gas.address, m.va()));
                 }
                 GAS_SYSTEM_IO if cfg!(target_arch = "x86_64") && len <= 4 => {}
