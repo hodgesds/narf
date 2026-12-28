@@ -452,10 +452,7 @@ impl IoctlContext for ScopedIoctlContext<'_> {
                 let _scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(instance);
                 make_hint()
             }?;
-            Some(Box::pin(ScopedFuture {
-                domain: instance,
-                inner: Some(hint),
-            }) as FsFuture<'static, bool>)
+            Some(scoped_box(instance, hint))
         };
         self.service(|inner| inner.restart_on(repoll_ns, &mut make_hint))
     }
@@ -472,6 +469,87 @@ impl IoctlContext for ScopedIoctlContext<'_> {
 pub fn shared_file<T: FileOps + 'static>(file: T) -> Arc<dyn FileOps> {
     let _crossing = CrossingScope::enter(DomainId::FRAME, None);
     Arc::new(file)
+}
+
+/// The owner of a mapping's frames, behind a shared `Arc` header. The
+/// syscall layer keeps it for the life of the mapping and drops it from
+/// `munmap` or exit, under the caller's rights; the drop of the driver's own
+/// object re-enters the instance domain.
+struct SharedLifetime {
+    inner: Option<Arc<dyn crate::MmapLifetime>>,
+    instance: DomainId,
+}
+
+impl Drop for SharedLifetime {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            let _scope = enter_instance(self.instance);
+            drop(inner);
+        }
+    }
+}
+
+/// What a file of `instance` answers to [`FileOps::mmap_lifetime`]: `owner`
+/// itself if it is shared memory already, else a shared wrapper of it. Call
+/// it inside the instance scope that built `owner`.
+pub fn shared_lifetime(
+    instance: DomainId,
+    owner: Arc<dyn crate::MmapLifetime>,
+) -> Arc<dyn crate::MmapLifetime> {
+    if instance == DomainId::FRAME || narf_memory::is_shared(&*owner) {
+        return owner;
+    }
+    narf_lib::sync::shared_arc(SharedLifetime {
+        inner: Some(owner),
+        instance,
+    })
+}
+
+/// The driver's own object behind [`shared_lifetime`], for
+/// [`FileOps::mmap_published`], which hands the driver what the mapping
+/// holds. The caller is in the instance domain.
+pub fn driver_lifetime(owner: &Arc<dyn crate::MmapLifetime>) -> &Arc<dyn crate::MmapLifetime> {
+    let any: &dyn core::any::Any = &**owner;
+    match any.downcast_ref::<SharedLifetime>() {
+        Some(shared) => shared.inner.as_ref().unwrap_or(owner),
+        None => owner,
+    }
+}
+
+/// What a file of `instance` answers to [`FileOps::mmap_backing`]: the
+/// syscall layer reads the frame list and keeps the owner under the caller's
+/// rights, so both are shared memory. Call it inside the instance scope that
+/// built `backing`.
+pub fn shared_mmap_backing(
+    instance: DomainId,
+    backing: crate::MmapBacking,
+) -> Result<crate::MmapBacking, FsError> {
+    if instance == DomainId::FRAME {
+        return Ok(backing);
+    }
+    let crate::MmapBacking {
+        frames,
+        lifetime,
+        memory_type,
+    } = backing;
+    let frames = if frames.is_empty() || narf_memory::is_shared(frames.as_slice()) {
+        frames
+    } else {
+        // As long as the mapping, which the caller chose: refuse rather than
+        // stop the kernel.
+        narf_lib::sync::with_shared_alloc(|| {
+            let mut shared = Vec::new();
+            shared.try_reserve_exact(frames.len())?;
+            shared.extend_from_slice(&frames);
+            Ok(shared)
+        })
+        .map_err(|_: alloc::collections::TryReserveError| FsError::OutOfMemory)?
+    };
+    Ok(crate::MmapBacking {
+        frames,
+        lifetime: lifetime.map(|owner| shared_lifetime(instance, owner)),
+        memory_type,
+    })
 }
 
 /// Refuse an installed file whose `Arc` allocation is domain-owned:
@@ -675,6 +753,20 @@ pub fn enter_instance(instance: DomainId) -> narf_scheduler::domain_scope::Built
     narf_scheduler::domain_scope::BuiltinDomainScope::enter(instance)
 }
 
+/// Box a [`ScopedFuture`] in shared memory. The caller polls and drops
+/// this outer box under its own rights, before and after the scope that the
+/// future enters, so it must not be `instance`'s memory. `scope_future` often
+/// runs with that scope still open (the prologue of a `read`), where a plain
+/// `Box` would be.
+fn scoped_box<'a, T: 'a>(instance: DomainId, inner: FsFuture<'a, T>) -> FsFuture<'a, T> {
+    narf_lib::sync::with_shared_alloc(|| -> FsFuture<'a, T> {
+        Box::pin(ScopedFuture {
+            domain: instance,
+            inner: Some(inner),
+        })
+    })
+}
+
 /// Wrap one cross-entry future in `instance`'s domain, per poll.
 /// FRAME is the plain future. Already-in-instance still wraps:
 /// the prologue scope that created `inner` ends before the first
@@ -684,10 +776,7 @@ pub fn scope_future<'a, T: 'a>(instance: DomainId, inner: FsFuture<'a, T>) -> Fs
     if instance == DomainId::FRAME {
         return inner;
     }
-    Box::pin(ScopedFuture {
-        domain: instance,
-        inner: Some(inner),
-    })
+    scoped_box(instance, inner)
 }
 
 /// Run one synchronous user-pointer entry point (`UserIo`
@@ -733,7 +822,7 @@ pub fn scope_ioctl<'a>(
         return make(context);
     }
     let caller = DomainId::new(narf_arch::current_domain_byte() & 0xF);
-    let context = Box::new(ScopedIoctlContext {
+    let context = narf_lib::sync::shared_box(ScopedIoctlContext {
         inner: context,
         caller,
         instance,
@@ -751,12 +840,14 @@ pub fn scope_ioctl<'a>(
         let _scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(instance);
         make(context_ref)
     };
-    Box::pin(ScopedIoctlFuture {
-        inner: ScopedFuture {
-            domain: instance,
-            inner: Some(inner),
-        },
-        _context: context,
+    narf_lib::sync::with_shared_alloc(|| -> FsFuture<'a, u64> {
+        Box::pin(ScopedIoctlFuture {
+            inner: ScopedFuture {
+                domain: instance,
+                inner: Some(inner),
+            },
+            _context: context,
+        })
     })
 }
 
@@ -779,10 +870,7 @@ pub fn scope_ioctl_async<'a, T: 'a>(
         let _scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(instance);
         make()
     };
-    Box::pin(ScopedFuture {
-        domain: instance,
-        inner: Some(inner),
-    })
+    scoped_box(instance, inner)
 }
 
 #[cfg(feature = "kernel-test")]
@@ -1089,6 +1177,17 @@ mod tests {
         {
             return TestResult::Fail("cross-entry future did not poll in the instance domain");
         }
+        drop(future);
+        // The caller polls and drops the outer box under its own rights,
+        // also when the file made it with its own scope still open.
+        let nested = {
+            let _instance = enter_instance(DomainId::DRIVER_2);
+            scope_future(DomainId::DRIVER_2, Box::pin(async { Ok(()) }))
+        };
+        if !narf_memory::is_shared(&*nested) {
+            return TestResult::Fail("a cross-entry future is its instance's memory");
+        }
+        drop(nested);
         {
             let _frame = enter_instance(DomainId::FRAME);
             if narf_arch::current_domain_byte() != DomainId::USERSPACE_K.raw() {
@@ -1186,4 +1285,50 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("filesystem/ioctl-domain", smoke_ioctl_instance_domain_seam);
+
+    /// The syscall layer reads a device's frame list and keeps the owner
+    /// until `munmap`: both are shared memory, and the driver's own object
+    /// is dropped, and handed back, inside its domain.
+    fn smoke_mmap_backing_is_shared() -> TestResult {
+        let dropped = Arc::new(AtomicU64::new(u64::MAX));
+        let _caller =
+            narf_scheduler::domain_scope::BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+        let backing = {
+            let _instance = enter_instance(DomainId::DRIVER_2);
+            let owner: Arc<dyn crate::MmapLifetime> = Arc::new(DropRecorder(dropped.clone()));
+            shared_mmap_backing(
+                DomainId::DRIVER_2,
+                crate::MmapBacking {
+                    frames: alloc::vec![0x1000, 0x2000],
+                    lifetime: Some(owner),
+                    memory_type: narf_memory::MemoryType::WriteBack,
+                },
+            )
+        };
+        let Ok(backing) = backing else {
+            return TestResult::Fail("shared_mmap_backing refused two frames");
+        };
+        if backing.frames != [0x1000, 0x2000] {
+            return TestResult::Fail("the frame list changed");
+        }
+        let Some(owner) = backing.lifetime else {
+            return TestResult::Fail("the owner is gone");
+        };
+        if !narf_memory::is_shared(backing.frames.as_slice()) || !narf_memory::is_shared(&*owner) {
+            return TestResult::Fail("a mapping holds its driver's own memory");
+        }
+        {
+            let _instance = enter_instance(DomainId::DRIVER_2);
+            let any: &dyn core::any::Any = &**driver_lifetime(&owner);
+            if !any.is::<DropRecorder>() {
+                return TestResult::Fail("mmap_published does not see the driver's object");
+            }
+        }
+        drop(owner);
+        if dropped.load(Ordering::Acquire) != u64::from(DomainId::DRIVER_2.raw()) {
+            return TestResult::Fail("the driver's owner was dropped outside its domain");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("filesystem/ioctl-domain", smoke_mmap_backing_is_shared);
 }

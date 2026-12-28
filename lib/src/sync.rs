@@ -712,6 +712,21 @@ pub fn with_shared_alloc<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// `Arc::new(value)` in shared memory: for an object that code of
+/// another domain clones, drops or calls through, above all one that is
+/// about to become an `Arc<dyn Trait>` in a registry. What `value`
+/// already holds stays where it was allocated.
+#[inline]
+pub fn shared_arc<T>(value: T) -> alloc::sync::Arc<T> {
+    with_shared_alloc(|| alloc::sync::Arc::new(value))
+}
+
+/// `Box::new(value)` in shared memory. See [`shared_arc`].
+#[inline]
+pub fn shared_box<T>(value: T) -> alloc::boxed::Box<T> {
+    with_shared_alloc(|| alloc::boxed::Box::new(value))
+}
+
 /// An [`IrqSafeSpinLock`] for kernel-global registries: every
 /// allocation made while the guard is held lands in shared
 /// (FRAME-keyed) memory, whoever registered first.

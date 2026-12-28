@@ -415,6 +415,35 @@ pub fn allocation_domain(ptr: *const u8) -> Option<narf_lib::id::DomainId> {
     crate::slab::domain::owner(ptr).map(|(domain, _class)| domain)
 }
 
+/// Whether every admitted scope can reach the live allocation that
+/// `object` starts: it is shared memory, or not heap memory at all.
+#[must_use]
+pub fn is_shared<T: ?Sized>(object: &T) -> bool {
+    use narf_lib::id::DomainId;
+    match allocation_domain(core::ptr::from_ref(object).cast::<u8>()) {
+        None => true,
+        Some(domain) => domain == DomainId::FRAME || domain == DomainId::USERSPACE_K,
+    }
+}
+
+/// The check of a publish seam: a registry whose rows code of any domain
+/// reads calls this for what it takes in. With debug assertions a
+/// publisher that built the object in its own domain's memory stops here,
+/// at its own call, and not at some later reader's page fault. On a machine
+/// without protection keys nothing else would show the mistake.
+#[inline]
+#[track_caller]
+pub fn debug_assert_shared<T: ?Sized>(object: &T) {
+    if cfg!(debug_assertions) && !is_shared(object) {
+        let owner = allocation_domain(core::ptr::from_ref(object).cast::<u8>());
+        panic!(
+            "{} published from domain {:?}'s own memory; build it with narf_lib::sync::shared_arc",
+            core::any::type_name::<T>(),
+            owner,
+        );
+    }
+}
+
 /// Free a block from [`alloc_shared`], from whatever domain is
 /// current. A bootstrap-arena block is leaked (bump semantics),
 /// exactly as a stranded bump-era `GlobalAlloc` pointer is, so a
