@@ -437,6 +437,7 @@ pub fn alloc_ino_range(count: u64) -> u64 {
 /// appears as `/sys/kernel/debug/<name>` in every debugfs mount. A name
 /// already present (or `sched` or `tracing`) is `AlreadyExists`.
 pub fn register_dir(name: &'static str, dir: Arc<dyn DirOps>) -> Result<(), FsError> {
+    narf_memory::debug_assert_shared(&*dir);
     DebugDir::root().mount(name, dir)
 }
 

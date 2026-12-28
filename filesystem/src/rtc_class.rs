@@ -560,6 +560,7 @@ fn update_pie_hrtimer(enabled: bool, freq: u32) -> bool {
 /// `devm_rtc_register_device` for the alarm hardware of rtc0. Starts the
 /// timer work, resets the periodic rate and shows `wakealarm`.
 pub fn register_hardware(hw: Arc<dyn RtcHardware>) {
+    narf_memory::debug_assert_shared(&*hw);
     let can_wake = hw.can_wake();
     {
         let mut core = CORE.lock();
@@ -617,6 +618,7 @@ pub fn rtc_name(id: u32) -> String {
 /// Register a secondary RTC, allocating the lowest free id
 /// from 1. Returns the id.
 pub fn register_secondary_hardware(hw: Arc<dyn RtcHardware>) -> u32 {
+    narf_memory::debug_assert_shared(&*hw);
     let id = {
         let mut secondary = SECONDARY.lock();
         let mut id = 1u32;

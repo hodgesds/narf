@@ -35,7 +35,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
 
 // ── Poller wake hook ──────────────────────────────────────────────────
 //
@@ -230,7 +230,7 @@ impl Ring {
         env.seqnum = self.next_seqnum;
         self.next_seqnum += 1;
         let hearers: Vec<Arc<Hearing>> = self.hearers.iter().filter_map(Weak::upgrade).collect();
-        let heard = (!hearers.is_empty()).then(|| (Arc::new(env.clone()), hearers));
+        let heard = (!hearers.is_empty()).then(|| (shared_arc(env.clone()), hearers));
         let (entries, floor) = match env.net_ns.filter(|of| *of != 0) {
             None => (&mut self.entries, &mut self.floor),
             Some(net_ns) => match self.lanes.get_mut(&net_ns) {
@@ -644,7 +644,7 @@ impl UeventReader {
             UeventScope::Initial => None,
             UeventScope::Namespace(net_ns) | UeventScope::OwnDevices(net_ns) => {
                 let lane = ring.lanes.get_or_insert_default(net_ns);
-                let listens = lane.listener.upgrade().unwrap_or_else(|| Arc::new(()));
+                let listens = lane.listener.upgrade().unwrap_or_else(|| shared_arc(()));
                 lane.listener = Arc::downgrade(&listens);
                 Some(listens)
             }
@@ -667,7 +667,7 @@ impl UeventReader {
                 queue.entries = core::mem::take(&mut before.queue.lock().entries);
             }
             let (own, _) = ring.read_from(self.next_seqnum, usize::MAX, self.scope);
-            let own = own.into_iter().map(|event| (Arc::new(event), None));
+            let own = own.into_iter().map(|event| (shared_arc(event), None));
             for item in own {
                 queue.entries.push_back(item);
             }
@@ -680,7 +680,9 @@ impl UeventReader {
                 queue.overrun = true;
             }
             let queue = IrqSafeSpinLock::new(queue);
-            let hearing = Arc::new(Hearing { ear, queue });
+            // Every emitter, in whatever domain, calls it.
+            narf_memory::debug_assert_shared(&*ear);
+            let hearing = shared_arc(Hearing { ear, queue });
             ring.hearers.push(Arc::downgrade(&hearing));
             self.hearing = Some(hearing);
             self.hears = true;
