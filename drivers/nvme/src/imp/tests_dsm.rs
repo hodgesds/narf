@@ -80,7 +80,7 @@ fn fake_controller(oncs: u16, nsze: u64, cqe0_status: u16) -> Option<FakeCtrl> {
     }
     let mut ctrl = Controller::new(0);
     let bar_region = MmioRegion {
-        phys: narf_memory::PhysAddr::new(bar.dma_addr().raw()),
+        phys: bar.phys_addr(),
         virt: bar.cpu_ptr::<u8>() as u64,
         len: bar.len() as u64,
         kind: BarKind::Mmio32 {

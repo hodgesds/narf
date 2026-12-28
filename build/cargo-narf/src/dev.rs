@@ -20469,6 +20469,130 @@ mod dma_addr_source_guard {
         assert!(!mentions("rx_phys", "phys"));
     }
 
+    /// Conversions that yield a dereferenceable pointer or a CPU address, so
+    /// a name bound from one is not a device address.
+    const SANCTIONED: &[&str] = &[
+        "ioremap(",
+        "kernel_ptr",
+        "kernel_mut_ptr",
+        "cpu_ptr",
+        "cpu_mut_ptr",
+        "as_ptr(",
+        "as_mut_ptr(",
+    ];
+
+    /// Statements that turn a device address into a physical one:
+    /// `PhysAddr::new(buf.dma_addr().raw())`, or the same through locals.
+    ///
+    /// The two are equal only without translation. Behind an IOMMU the
+    /// result names some other page of RAM, and `kernel_ptr` then hands out
+    /// a perfectly valid pointer to it, which is how the virtqueue rings
+    /// were written. Taint is followed inside one function, where a local's
+    /// name means one thing.
+    fn device_addresses_used_as_physical(src: &str) -> Vec<String> {
+        // Split so this file does not match its own detector.
+        let phys = concat!("PhysAddr", "::new(");
+        let device = |s: &str| {
+            s.contains(concat!("dma_addr", "()")) || s.contains(concat!("dma_addr", "_at("))
+        };
+        let text = decomment(src);
+        let mut offenders = Vec::new();
+        let mut tainted: Vec<&str> = Vec::new();
+        for stmt in text.split([';', '}', '{']) {
+            if mentions(stmt, "fn") {
+                tainted.clear();
+            }
+            for (at, _) in stmt.match_indices(phys) {
+                let arg = &stmt[at + phys.len()..];
+                let mut depth = 1u32;
+                let end = arg.find(|c: char| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                });
+                let arg = &arg[..end.unwrap_or(arg.len())];
+                if device(arg) || tainted.iter().any(|t| mentions(arg, t)) {
+                    offenders.push(stmt.split_whitespace().collect::<Vec<_>>().join(" "));
+                    break;
+                }
+            }
+            let Some(name) = bound_name(stmt) else {
+                continue;
+            };
+            let dirty = device(stmt) || tainted.iter().any(|t| mentions(stmt, t));
+            tainted.retain(|t| *t != name);
+            if dirty && !SANCTIONED.iter().any(|k| stmt.contains(k)) {
+                tainted.push(name);
+            }
+        }
+        offenders
+    }
+
+    #[test]
+    fn a_device_address_is_followed_into_a_physical_one() {
+        let bad = concat!(
+            "fn f() { let a = buf.dma_addr",
+            "().raw(); let b = a + 16; let p = PhysAddr",
+            "::new(b).kernel_mut_ptr::<u8>(); }",
+        );
+        assert_eq!(device_addresses_used_as_physical(bad).len(), 1);
+        let direct = concat!("let p = PhysAddr", "::new(buf.dma_addr", "_at(8).raw());");
+        assert_eq!(device_addresses_used_as_physical(direct).len(), 1);
+        // The name means something else in the next function, after a new
+        // binding, and as a field.
+        for good in [
+            concat!(
+                "fn f() { let a = buf.dma_addr",
+                "().raw(); } fn g(a: u64) { PhysAddr",
+                "::new(a); }",
+            ),
+            concat!(
+                "let a = buf.dma_addr",
+                "().raw(); let a = frame.raw(); PhysAddr",
+                "::new(a);",
+            ),
+            concat!("let a = buf.dma_addr", "(); PhysAddr", "::new(self.a);"),
+            concat!(
+                "write(REG, buf.dma_addr",
+                "().raw()); PhysAddr",
+                "::new(base);"
+            ),
+        ] {
+            assert!(device_addresses_used_as_physical(good).is_empty(), "{good}");
+        }
+    }
+
+    #[test]
+    fn device_address_is_never_taken_for_a_physical_one() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("cargo narf manifest dir has a workspace grandparent")
+            .to_path_buf();
+        let mut files = Vec::new();
+        rust_sources(&root, &mut files);
+        assert!(files.len() > 100, "the source walk found nothing");
+        let mut offenders = Vec::new();
+        for f in &files {
+            let Ok(raw) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            let name = f.strip_prefix(&root).unwrap_or(f).display();
+            for stmt in device_addresses_used_as_physical(&raw) {
+                offenders.push(format!("{name}: {stmt}"));
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "a DEVICE address became a PhysAddr — use the buffer's phys_addr(), \
+             or cpu_ptr/cpu_mut_ptr/_at for CPU access:\n{}",
+            offenders.join("\n")
+        );
+    }
+
     #[test]
     fn device_address_is_never_dereferenced() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -20488,18 +20612,6 @@ mod dma_addr_source_guard {
         let dma = concat!("dma_addr", "()");
         let cast_mut = concat!(" as *", "mut ");
         let cast_const = concat!(" as *", "const ");
-
-        // Conversions that legitimately produce a dereferenceable pointer, so
-        // neither taint nor a cast through them is a defect.
-        const SANCTIONED: &[&str] = &[
-            "ioremap(",
-            "kernel_ptr",
-            "kernel_mut_ptr",
-            "cpu_ptr",
-            "cpu_mut_ptr",
-            "as_ptr(",
-            "as_mut_ptr(",
-        ];
 
         let mut offenders = Vec::new();
         for f in &files {
