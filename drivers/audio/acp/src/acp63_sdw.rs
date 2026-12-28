@@ -563,6 +563,7 @@ fn register_cards(
 ) -> Bound {
     let mut capture_card = None;
     let mut registered = Vec::new();
+    let mut indices = Vec::new();
     for card in cards {
         let profile = card.profile();
         let info = narf_drivers_sound::CardInfo {
@@ -575,6 +576,7 @@ fn register_cards(
                 + u32::from(profile.source2.is_some()),
         };
         let index = narf_drivers_sound::register_hardware_card_at(info, card.clone(), Some(addr));
+        indices.push(index);
         if capture_card.is_none() {
             capture_card = Some(index);
         }
@@ -590,6 +592,7 @@ fn register_cards(
         }
         registered.push(card);
     }
+    crate::sleep::pause_streams_for_sleep("acp63-sdw", indices);
     Bound {
         cards: registered,
         capture_card: capture_card.unwrap_or(0),
