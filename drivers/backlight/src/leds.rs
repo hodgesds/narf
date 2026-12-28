@@ -15,8 +15,6 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
-
 // Re-export the canonical LED types from narf-drivers-leds.
 pub use narf_drivers_leds::class::{
     __reset_for_test, led_devices, lookup_led_by_name as led_device, register_led, unregister_led,
@@ -32,10 +30,18 @@ pub use narf_drivers_leds::triggers::Trigger;
 ///
 /// Reference: `Documentation/leds/leds-class.rst`.
 pub fn init() {
-    register_led(Arc::new(SimpleLed::onoff("platform::power")));
-    register_led(Arc::new(SimpleLed::onoff("input3::capslock")));
-    register_led(Arc::new(SimpleLed::onoff("input3::scrolllock")));
-    register_led(Arc::new(SimpleLed::onoff("input3::numlock")));
+    register_led(narf_lib::sync::shared_arc(SimpleLed::onoff(
+        "platform::power",
+    )));
+    register_led(narf_lib::sync::shared_arc(SimpleLed::onoff(
+        "input3::capslock",
+    )));
+    register_led(narf_lib::sync::shared_arc(SimpleLed::onoff(
+        "input3::scrolllock",
+    )));
+    register_led(narf_lib::sync::shared_arc(SimpleLed::onoff(
+        "input3::numlock",
+    )));
 
     let _ = core::fmt::Write::write_fmt(
         &mut narf_console::Writer,

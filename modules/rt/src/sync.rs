@@ -10,10 +10,16 @@
 //! a spin-lock guard across `.await` is itself `!Send`, and
 //! [`crate::exec::Executor::spawn`] requires `Send`.
 //!
+//! Its holder is not preempted: a task that the timer put in its place on the
+//! same CPU would spin for a holder that cannot go on.
+//!
+//! [`SleepingLock`] is for a synchronous holder that waits for the hardware or
+//! for the kernel. Whoever waits for it lets other tasks run.
+//!
 //! [`Mutex`] is the async lock that *may* be held across `.await`. Waiters
 //! park their waker; the release wakes them.
 //!
-//! Neither masks interrupts: module code never runs in hard-IRQ context (see
+//! None masks interrupts: module code never runs in hard-IRQ context (see
 //! the crate docs), so an upcall can only contend with another CPU.
 
 use alloc::vec::Vec;
@@ -24,6 +30,43 @@ use core::ops::{Deref, DerefMut};
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
+
+/// A waiter's part in the holder's progress: the holder may allocate, which can
+/// flush every CPU's TLB and wait for each to answer. The kernel answers for a
+/// caller with interrupts masked when that caller reads the clock.
+pub(crate) fn answer_other_cpus() {
+    // Host tests wait for no CPU.
+    #[cfg(target_os = "none")]
+    // SAFETY: takes nothing and reads a clock.
+    unsafe {
+        crate::abi::narf_monotonic_ns();
+    }
+}
+
+/// Keeps the calling upcall's CPU for it, as the holder of a lock that others
+/// spin for needs. Host tests have threads instead.
+struct KeepCpu;
+
+impl KeepCpu {
+    fn new() -> Self {
+        #[cfg(target_os = "none")]
+        // SAFETY: undone when this is dropped.
+        unsafe {
+            crate::abi::narf_preempt_disable();
+        }
+        Self
+    }
+}
+
+impl Drop for KeepCpu {
+    fn drop(&mut self) {
+        #[cfg(target_os = "none")]
+        // SAFETY: pairs with the call in `new`.
+        unsafe {
+            crate::abi::narf_preempt_enable();
+        }
+    }
+}
 
 /// A test-and-test-and-set spin lock.
 pub struct SpinLock<T: ?Sized> {
@@ -55,27 +98,33 @@ impl<T> SpinLock<T> {
 impl<T: ?Sized> SpinLock<T> {
     /// Spin until the lock is acquired.
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
+        let mut spins: u32 = 0;
         loop {
             if let Some(guard) = self.try_lock() {
                 return guard;
             }
             while self.locked.load(Ordering::Relaxed) {
                 core::hint::spin_loop();
+                spins = spins.wrapping_add(1);
+                if spins & 0xFF == 0 {
+                    answer_other_cpus();
+                }
             }
         }
     }
 
     /// Acquire the lock if it is free.
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
-        if self
-            .locked
+        // Before the attempt, so that there is no moment in which the lock is
+        // taken and its holder can be preempted.
+        let cpu = KeepCpu::new();
+        self.locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            Some(SpinLockGuard { lock: self })
-        } else {
-            None
-        }
+            .ok()?;
+        Some(SpinLockGuard {
+            lock: self,
+            _cpu: cpu,
+        })
     }
 
     /// Whether some holder has the lock right now (a racy hint).
@@ -107,6 +156,8 @@ impl<T: Default> Default for SpinLock<T> {
 /// Holds a [`SpinLock`]; releases it on drop.
 pub struct SpinLockGuard<'a, T: ?Sized> {
     lock: &'a SpinLock<T>,
+    // Dropped after `drop` below has released the lock.
+    _cpu: KeepCpu,
 }
 
 impl<T: ?Sized> !Send for SpinLockGuard<'_, T> {}
@@ -140,6 +191,134 @@ impl<T: ?Sized> Drop for SpinLockGuard<'_, T> {
 impl<T: ?Sized + fmt::Debug> fmt::Debug for SpinLockGuard<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&**self, f)
+    }
+}
+
+/// A task's part in a lock that it may sleep with.
+struct SleepingHolder;
+
+impl SleepingHolder {
+    fn new() -> Self {
+        #[cfg(target_os = "none")]
+        // SAFETY: undone when this is dropped.
+        unsafe {
+            crate::abi::narf_sleep_lock_begin();
+        }
+        Self
+    }
+}
+
+impl Drop for SleepingHolder {
+    fn drop(&mut self) {
+        #[cfg(target_os = "none")]
+        // SAFETY: pairs with the call in `new`.
+        unsafe {
+            crate::abi::narf_sleep_lock_end();
+        }
+    }
+}
+
+/// A lock for synchronous holders that wait: for the hardware (`narf_udelay`)
+/// or for a kernel service that does. The kernel's
+/// `narf_scheduler::device_lock::SleepingLock`, for modules.
+pub struct SleepingLock<T: ?Sized> {
+    locked: AtomicBool,
+    data: UnsafeCell<T>,
+}
+
+// SAFETY: as for `SpinLock`.
+unsafe impl<T: ?Sized + Send> Send for SleepingLock<T> {}
+// SAFETY: as for `SpinLock`.
+unsafe impl<T: ?Sized + Send> Sync for SleepingLock<T> {}
+
+impl<T> SleepingLock<T> {
+    /// An unlocked lock around `value`.
+    pub const fn new(value: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            data: UnsafeCell::new(value),
+        }
+    }
+}
+
+impl<T: ?Sized> SleepingLock<T> {
+    /// Take the lock, waiting for its holder.
+    pub fn lock(&self) -> SleepingGuard<'_, T> {
+        loop {
+            if let Some(guard) = self.try_lock() {
+                return guard;
+            }
+            wait_for_holder();
+        }
+    }
+
+    /// Take the lock if it is free.
+    pub fn try_lock(&self) -> Option<SleepingGuard<'_, T>> {
+        let holder = SleepingHolder::new();
+        self.locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        Some(SleepingGuard {
+            lock: self,
+            _holder: holder,
+        })
+    }
+}
+
+/// One step of a wait for a [`SleepingLock`]. Other tasks of this CPU run, its
+/// holder perhaps among them.
+pub fn wait_for_holder() {
+    #[cfg(target_os = "none")]
+    // SAFETY: takes nothing. The caller has no spin lock, since it waits.
+    unsafe {
+        crate::abi::narf_sleep_lock_wait();
+    }
+    core::hint::spin_loop();
+}
+
+impl<T: ?Sized> fmt::Debug for SleepingLock<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SleepingLock").finish_non_exhaustive()
+    }
+}
+
+/// Holds a [`SleepingLock`]; releases it on drop.
+#[must_use = "dropping the guard releases the lock"]
+pub struct SleepingGuard<'a, T: ?Sized> {
+    lock: &'a SleepingLock<T>,
+    // Dropped after `drop` below has released the lock.
+    _holder: SleepingHolder,
+}
+
+impl<T: ?Sized> !Send for SleepingGuard<'_, T> {}
+// SAFETY: a shared guard only hands out `&T`; see `SpinLockGuard`.
+unsafe impl<T: ?Sized + Sync> Sync for SleepingGuard<'_, T> {}
+
+impl<T: ?Sized> Deref for SleepingGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: the guard is the unique holder of the lock.
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T: ?Sized> DerefMut for SleepingGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: the guard is the unique holder of the lock.
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T: ?Sized> Drop for SleepingGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+    }
+}
+
+impl<T: ?Sized> fmt::Debug for SleepingGuard<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SleepingGuard").finish_non_exhaustive()
     }
 }
 

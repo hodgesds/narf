@@ -101,6 +101,7 @@ mod usbdev_tests;
 pub mod usbfs;
 pub mod uvc;
 pub mod uvc_ctrl;
+mod uvc_probe;
 pub mod wbdi;
 pub mod xhci;
 pub mod xpad;

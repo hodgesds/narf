@@ -2678,7 +2678,8 @@ fn drop_stale_registration() {
         node.swap(core::ptr::null_mut(), Ordering::SeqCst);
     }
     crate::i8042::synchronize_port_irqs();
-    if let Some(id) = MOUSE_EVDEV_ID.lock().take() {
+    let id = MOUSE_EVDEV_ID.lock().take();
+    if let Some(id) = id {
         ROUTER.unregister_device(id);
     }
     *MOUSE_EVDEV_NODE.lock() = None;
@@ -2686,11 +2687,13 @@ fn drop_stale_registration() {
     // registration: a re-probe that re-negotiates a different
     // (or no) ALPS pad must not leave a stale stick/bare-mouse
     // node behind (Linux `alps_disconnect` unregisters dev2/dev3).
-    if let Some(id) = ALPS_DEV2_ID.lock().take() {
+    let taken_id = ALPS_DEV2_ID.lock().take();
+    if let Some(id) = taken_id {
         ROUTER.unregister_device(id);
     }
     *ALPS_DEV2_NODE.lock() = None;
-    if let Some(id) = ALPS_DEV3_ID.lock().take() {
+    let taken_id = ALPS_DEV3_ID.lock().take();
+    if let Some(id) = taken_id {
         ROUTER.unregister_device(id);
     }
     *ALPS_DEV3_NODE.lock() = None;
@@ -2699,7 +2702,8 @@ fn drop_stale_registration() {
     // `init()` re-registers it when the renegotiated pad still
     // carries a stick, and the port forgets any half-assembled
     // guest packet with it.
-    if let Some(id) = PT_EVDEV_ID.lock().take() {
+    let taken_id = PT_EVDEV_ID.lock().take();
+    if let Some(id) = taken_id {
         ROUTER.unregister_device(id);
     }
     *PT_EVDEV_NODE.lock() = None;
@@ -2710,7 +2714,8 @@ fn drop_stale_registration() {
     // The trackpoint is a second registration on the same
     // channel; a stale one must go with the pad node, or a
     // re-probe would leave two trackpoint nodes behind.
-    if let Some(id) = ELANTECH_TP_ID.lock().take() {
+    let taken_id = ELANTECH_TP_ID.lock().take();
+    if let Some(id) = taken_id {
         ROUTER.unregister_device(id);
     }
     *ELANTECH_TP_NODE.lock() = None;

@@ -42,8 +42,10 @@ scope spans synchronous sleeps on the task's own stack (rights
 are task context `kernel_switch` carries); hard-IRQ handlers
 declare at install (`install_handler_named_domain`) and dispatch
 enters the scope per handler; driver ioctls declare per instance
-(`ioctl_domain`, census row below); devfreq profiles carry a
-domain.
+(`ioctl_domain`, census row below), through
+`filesystem::ioctl_domain::enter_instance`, which on a stackful
+task may span a sleep as `NestedDomainScope` may; devfreq profiles
+carry a domain.
 
 A scope also decides whose memory is allocated. It sets the open
 shared-allocation windows (`with_shared_alloc`, registry and
@@ -177,6 +179,20 @@ only, and mask/seq/identity leave by value
 (`readiness_mask`/`readiness_seq`/`readiness_id`); the default
 arm/disarm path runs through that accessor, so arming a
 non-FRAME cell registers its waiter in the instance domain.
+
+A file of the block family is the exception to instance-keyed memory:
+`enter_instance(DRIVER_1)` opens a shared-allocation window as well.
+Its ioctls build disks, partitions, mapping tables and requests, which
+filesystems, swap, the block workers and sysfs use in other domains.
+The scope still has only DRIVER_1's rights. The hex key of a `crypt`
+table is read into a buffer of DRIVER_1's own (`OwnAllocScope`), and
+the key it spells is KEYS memory from the first byte to the last.
+
+What another driver holds of an instance goes through a shared
+wrapper that enters the instance domain: `shared_file`,
+`shared_fence`, `scope_vmap` for the kernel mapping of a dma-buf, and
+`scope_fdinfo` for the text that a reader of `/proc/<pid>/fdinfo`
+collects.
 
 ## Remainder, honestly
 

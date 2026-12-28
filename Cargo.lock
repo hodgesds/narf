@@ -844,6 +844,7 @@ dependencies = [
  "narf-io",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
  "narf-module-rt",
  "narf-scheduler",
  "narf-time",
@@ -970,6 +971,7 @@ dependencies = [
  "narf-power",
  "narf-scheduler",
  "narf-time",
+ "zeroize",
 ]
 
 [[package]]
@@ -1148,6 +1150,8 @@ dependencies = [
  "narf-firmware-fdt",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
+ "narf-scheduler",
 ]
 
 [[package]]
@@ -1207,6 +1211,7 @@ dependencies = [
  "narf-ipc",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
  "narf-scheduler",
  "polyval",
  "rand_chacha",
@@ -1490,6 +1495,7 @@ dependencies = [
  "narf-io",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
 ]
 
 [[package]]
@@ -1501,6 +1507,7 @@ dependencies = [
  "narf-filesystem",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
  "narf-usbpd",
 ]
 
@@ -1892,12 +1899,14 @@ version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-bus",
+ "narf-console",
  "narf-drivers-gpio",
  "narf-filesystem",
  "narf-firmware-fdt",
  "narf-init",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
  "narf-pwm",
  "narf-scheduler",
  "narf-time",
@@ -3047,6 +3056,7 @@ dependencies = [
  "narf-lib",
  "narf-memory",
  "narf-regulator",
+ "narf-scheduler",
  "narf-time",
 ]
 
@@ -4182,6 +4192,7 @@ dependencies = [
  "narf-io",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
  "narf-scheduler",
 ]
 
@@ -4518,6 +4529,7 @@ dependencies = [
  "narf-capabilities",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
  "narf-scheduler",
 ]
 
@@ -4540,6 +4552,7 @@ dependencies = [
  "narf-firmware-fdt",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
 ]
 
 [[package]]
@@ -4636,6 +4649,7 @@ dependencies = [
  "narf-crypto",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
  "narf-scheduler",
 ]
 

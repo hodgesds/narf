@@ -449,3 +449,29 @@ fn smoke_i6300esb_live() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/watchdog", smoke_i6300esb_live);
+
+/// The node that the class makes for a timer whose driver registers it from
+/// its own domain is opened, and dropped, by a system call.
+fn smoke_watchdog_of_a_driver() -> TestResult {
+    use narf_lib::id::DomainId;
+    use narf_scheduler::domain_scope::BuiltinDomainScope;
+    {
+        let _driver = BuiltinDomainScope::enter(DomainId::DRIVER_3);
+        register_watchdog(narf_lib::sync::shared_arc(Model::default()));
+    }
+    let _task = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+    let device = watchdog_device("model");
+    let node = nodes()
+        .into_iter()
+        .find(|node| node.device().name() == "model");
+    unregister_watchdog("model");
+    let (Some(device), Some(node)) = (device, node) else {
+        return TestResult::Fail("the timer has no node");
+    };
+    kt_assert!(narf_memory::is_shared(&*device) && narf_memory::is_shared(&*node));
+    device.pet();
+    device.stop();
+    kt_assert!(!device.status().armed);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/watchdog", smoke_watchdog_of_a_driver);

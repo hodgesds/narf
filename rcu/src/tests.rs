@@ -1444,6 +1444,37 @@ fn smoke_rcu_hazard_publish_retire() -> TestResult {
 }
 kernel_test_in!("rcu", smoke_rcu_hazard_publish_retire);
 
+fn smoke_rcu_hazard_dropper_may_retire() -> TestResult {
+    // A dropper that retires something itself: it runs with the list
+    // unlocked, and the scan that ran it frees that too.
+    use crate::hazard::HazardDomain;
+    use alloc::boxed::Box;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static DOMAIN: HazardDomain = HazardDomain::new();
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    fn drop_inner(p: *mut u32) {
+        // SAFETY: `retire` passes what the test leaked, once.
+        drop(unsafe { Box::from_raw(p) });
+        DROPS.fetch_add(1, Ordering::Relaxed);
+    }
+    fn drop_outer(p: *mut u64) {
+        // SAFETY: as above.
+        drop(unsafe { Box::from_raw(p) });
+        DOMAIN.retire(Box::into_raw(Box::new(1u32)), drop_inner);
+        DROPS.fetch_add(1, Ordering::Relaxed);
+    }
+    DROPS.store(0, Ordering::Relaxed);
+    DOMAIN.retire(Box::into_raw(Box::new(1u64)), drop_outer);
+    DOMAIN.scan();
+    DOMAIN.scan();
+    if DROPS.load(Ordering::Relaxed) != 2 || DOMAIN.pending_retires() != 0 {
+        return TestResult::Fail("a dropper's own retire was lost");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("rcu", smoke_rcu_hazard_dropper_may_retire);
+
 fn smoke_rcu_hazard_retired_but_held() -> TestResult {
     // Reader acquires the guard, THEN publisher retires the pointer.
     // scan() while the guard is live must NOT reclaim. Drop the guard,

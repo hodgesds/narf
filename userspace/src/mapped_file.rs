@@ -52,15 +52,17 @@ struct AnonymousSharedFile {
     inline: [AtomicU64; ANON_SHARED_INLINE_PAGES],
     overflow: IrqSafeSpinLock<narf_memory::region_backing::RegionBacking>,
     policy: narf_memory::SharedPolicy,
+    commit: narf_memory::commit::SharedCommit,
 }
 
 impl AnonymousSharedFile {
-    fn new(len: u64) -> Self {
+    fn new(len: u64, commit: narf_memory::commit::SharedCommit) -> Self {
         Self {
             len,
             inline: [const { AtomicU64::new(0) }; ANON_SHARED_INLINE_PAGES],
             overflow: IrqSafeSpinLock::new(narf_memory::region_backing::RegionBacking::new()),
             policy: narf_memory::SharedPolicy::new(),
+            commit,
         }
     }
 
@@ -69,8 +71,13 @@ impl AnonymousSharedFile {
         // Shared anonymous memory is shmem: charged to the memory cgroup of
         // the task that faults it in, uncharged by its final free.
         // The memory policy places it (`shmem_get_pgoff_policy`).
-        let frame = narf_memory::frame::alloc_shmem_frame(self.policy.at(index), index)
-            .map_err(|_| FsError::OutOfMemory)?;
+        // `shmem_inode_acct_blocks` comes before.
+        self.commit.add_page().map_err(|_| FsError::NoSpace)?;
+        let frame =
+            narf_memory::frame::alloc_shmem_frame(self.policy.at(index), index).map_err(|_| {
+                self.commit.remove_page();
+                FsError::OutOfMemory
+            })?;
         // SAFETY: this fresh allocator frame is exclusively owned here and is
         // reachable through the kernel direct map.
         unsafe {
@@ -91,6 +98,7 @@ impl AnonymousSharedFile {
             Ok(_) => Ok(candidate),
             Err(winner) => {
                 narf_memory::free_frame(frame);
+                self.commit.remove_page();
                 Ok(winner)
             }
         }
@@ -173,8 +181,23 @@ impl FileOps for AnonymousSharedFile {
     }
 }
 
-pub(crate) fn new_anonymous_shared_file(len: u64) -> Result<Arc<dyn FileOps>, FsError> {
-    Arc::try_new(AnonymousSharedFile::new(len))
+/// `shmem_zero_setup` for a mapping of `len` bytes, in `space`. It counts in
+/// `vm_committed_as` with its whole size, or with `no_reserve` (`VM_NORESERVE`) page
+/// by page as it gets them.
+pub(crate) fn new_anonymous_shared_file(
+    len: u64,
+    no_reserve: bool,
+    space: &AddressSpace,
+) -> Result<Arc<dyn FileOps>, FsError> {
+    use narf_memory::commit::SharedCommit;
+
+    let commit = if no_reserve {
+        SharedCommit::by_page()
+    } else {
+        // `shmem_acct_size`.
+        SharedCommit::of_size(len, Some(space.total_vm())).map_err(|_| FsError::OutOfMemory)?
+    };
+    Arc::try_new(AnonymousSharedFile::new(len, commit))
         .map(|file| file as Arc<dyn FileOps>)
         .map_err(|_| FsError::OutOfMemory)
 }
@@ -5203,7 +5226,8 @@ static FORK_DONT_COPY: IrqSafeSpinLock<BTreeMap<u64, Vec<(u64, u64)>>> =
 pub(crate) fn finish_fork_address_space(
     child: &narf_memory::AddressSpace,
 ) -> Result<(), AddressSpaceError> {
-    if let Some(ranges) = FORK_DONT_COPY.lock().remove(&child.identity()) {
+    let ranges = FORK_DONT_COPY.lock().remove(&child.identity());
+    if let Some(ranges) = ranges {
         for (base, len) in ranges {
             child.punch_fixed(narf_memory::VirtAddr::new(base), len)?;
         }
@@ -5761,7 +5785,7 @@ pub(crate) fn cached_page_state_for_test(
 /// Used by the x86_64 `sys_mmap` tests only.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn reclaim_mapped_for_test(target: usize) -> usize {
-    writeback::reclaim_mapped(target)
+    writeback::reclaim_mapped(u64::MAX, target)
 }
 pub(crate) use writeback::shrink_all_for_test;
 /// Read by the x86_64 `sys_mmap` writeback tests only.
@@ -6312,7 +6336,8 @@ mod tests {
                 // produces.
                 self.generation.fetch_add(1, Ordering::Release);
                 self.size.store(4096, Ordering::Release);
-                if let Some(aspace) = self.zap_as.lock().clone() {
+                let aspace = self.zap_as.lock().clone();
+                if let Some(aspace) = aspace {
                     let id = aspace.identity();
                     let base = self.zap_base.load(Ordering::Acquire);
                     let outcome = aspace.with_vma_transaction(|| {

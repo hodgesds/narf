@@ -1012,7 +1012,8 @@ pub fn free(a: TextAlloc) {
     // here means the pack is already gone.
     let _ = fill_traps(&a);
 
-    if let Some(hook) = RECLAIM_HOOK.lock().as_ref().copied() {
+    let hook = RECLAIM_HOOK.lock().as_ref().copied();
+    if let Some(hook) = hook {
         hook(a);
         return;
     }
@@ -2569,3 +2570,11 @@ mod tests {
         }
     }
 }
+
+fn smoke_bpf_packs_can_grow_under_their_lock() -> TestResult {
+    crate::tcb_arena::grows_under(|| PACKS.lock())
+}
+kernel_test_in!(
+    "memory/tcb_arena",
+    smoke_bpf_packs_can_grow_under_their_lock
+);

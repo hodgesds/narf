@@ -103,9 +103,9 @@
 //! because its VA is never recycled.
 
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
 
+use crate::leaf_lock::LeafLock;
 use crate::{PhysAddr, PhysFrame, VirtAddr};
 
 // ── Window ─────────────────────────────────────────────────────────────
@@ -453,7 +453,7 @@ impl VaMap {
     }
 }
 
-static VA_MAP: IrqSafeSpinLock<VaMap> = IrqSafeSpinLock::new(VaMap::new());
+static VA_MAP: LeafLock<VaMap> = LeafLock::new(VaMap::new());
 
 // ── Handle ─────────────────────────────────────────────────────────────
 
@@ -685,7 +685,10 @@ pub fn alloc(pages: usize, domain: DomainId) -> Result<ModuleImage, ModuleTextEr
     crate::deferred_free::drain_if_pending_at_least(crate::deferred_free::DRAIN_THRESHOLD);
     // +1 for the guard page: reserved in the bitmap, never mapped.
     let want = pages + 1;
-    let va_page = match VA_MAP.lock().alloc_run(want) {
+    // Bound first: a guard in the `match` head would live to the end of the
+    // `match`, and the drain takes this lock.
+    let claimed = VA_MAP.lock().alloc_run(want);
+    let va_page = match claimed {
         Some(page) => page,
         None => {
             crate::deferred_free::drain();
@@ -1470,3 +1473,30 @@ fn smoke_module_text_guard_page_unmapped() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("memory/module_text", smoke_module_text_guard_page_unmapped);
+
+/// A load that no run of the window can serve is refused. Regression: the
+/// second look, after a drain, waited for the map lock that the first still
+/// held.
+fn smoke_module_text_refuses_what_the_window_cannot_hold() -> TestResult {
+    let img = match alloc(1, DomainId::SCRATCH) {
+        Ok(img) => img,
+        Err(_) => return TestResult::Fail("module_text::alloc(1) failed"),
+    };
+    // With its guard page this is the whole window, which `img` is part of.
+    let whole = alloc(MODULE_VA_PAGES - 1, DomainId::SCRATCH);
+    // SAFETY: never executed.
+    unsafe { free(img) };
+    match whole {
+        Err(ModuleTextError::VaExhausted) => TestResult::Pass,
+        Err(_) => TestResult::Fail("refused for another reason than the window"),
+        Ok(whole) => {
+            // SAFETY: never executed.
+            unsafe { free(whole) };
+            TestResult::Fail("the whole window was served while part of it was in use")
+        }
+    }
+}
+kernel_test_in!(
+    "memory/module_text",
+    smoke_module_text_refuses_what_the_window_cannot_hold
+);

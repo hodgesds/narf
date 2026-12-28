@@ -163,6 +163,13 @@ pub fn mint_for(pid: u64, tid: u64, assume_alive: bool) -> Arc<PidFdState> {
     st
 }
 
+/// The state with the pidfs inode number `ino`, `None` once its process is reaped.
+pub(crate) fn state_by_ino(ino: u64) -> Option<Arc<PidFdState>> {
+    let table = PIDFD_TABLE.lock();
+    let mut states = table.as_ref()?.values();
+    states.find(|state| state.ino == ino).cloned()
+}
+
 /// Drop the pid→state row so a FUTURE `mint_for` on this pid number
 /// starts fresh. Called from `release_pid`, i.e. the moment the number
 /// goes back to the allocation pool.

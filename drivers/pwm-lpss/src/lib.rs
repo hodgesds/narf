@@ -535,7 +535,8 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
         }
         _ => String::from("pwm-lpss-unknown"),
     };
-    let dev = Arc::new(LpssPwm::new(name.clone(), mmio, info));
+    let dev =
+        narf_lib::sync::with_shared_alloc(|| Arc::new(LpssPwm::new(name.clone(), mmio, info)));
     PROBED.lock().push(Arc::clone(&dev));
     // Register under the function's own DT node phandle when the
     // boot tree describes one, so DT consumers can resolve it; a

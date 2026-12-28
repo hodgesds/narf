@@ -15,7 +15,6 @@
 //! unlock sequence, and the enable bit lives in configuration space, where
 //! it can be locked until the next reset.
 
-use alloc::sync::Arc;
 use core::fmt::Debug;
 
 use narf_bus::pci::{cmd, read_config8, set_command, write_config16, write_config8};
@@ -222,7 +221,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
     }
     let header = EcamSleepIo::new(cap, device);
     header.save_state().map_err(|_| ProbeError::BadDevice)?;
-    register_watchdog(Arc::new(Esb::new(PciRegs {
+    register_watchdog(narf_lib::sync::shared_arc(Esb::new(PciRegs {
         header,
         bar,
         device,

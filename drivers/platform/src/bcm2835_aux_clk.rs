@@ -428,7 +428,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             None => String::from("unknown (rates defer)"),
         },
     );
-    let provider = Arc::new(AuxClkProvider::new(
+    let provider = narf_lib::sync::shared_arc(AuxClkProvider::new(
         Mmio {
             va: region.va() as usize,
         },

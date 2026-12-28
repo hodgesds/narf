@@ -25,7 +25,6 @@
 //! holds are forwarded.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_clk::{ClockError, ClockProvider};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -173,7 +172,7 @@ pub fn register_clk_provider(owner: u64, dev: u64, callback: usize, cookie: u64)
     let callback: ClkCallback = unsafe { core::mem::transmute(callback) };
     narf_clk::register_provider(
         info.phandle,
-        Arc::new(ModuleClkProvider {
+        narf_lib::sync::shared_arc(ModuleClkProvider {
             owner,
             callback,
             cookie,
@@ -359,7 +358,7 @@ pub fn register_pwm_controller(
     let callback: PwmCallback = unsafe { core::mem::transmute(callback) };
     narf_pwm::register_controller(
         info.phandle,
-        Arc::new(ModulePwm {
+        narf_lib::sync::shared_arc(ModulePwm {
             owner,
             callback,
             cookie,

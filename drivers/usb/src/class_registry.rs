@@ -21,7 +21,7 @@
 //!
 //! ## Design
 //!
-//! - Registry is a global `SharedRegistryLock<Vec<_>>` capped at
+//! - Registry is a global `IrqSafeSpinLock<TcbVec<_>>` capped at
 //!   `MAX_DRIVERS` entries. Held only during registration and the
 //!   initial VID/PID scan, never across a `.await`.
 //! - `probe_fn` is a plain sync fn. The probe stores the device Arc
@@ -53,7 +53,8 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::readiness::WaitQueue;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::device::USBDevice;
 
@@ -231,7 +232,7 @@ struct DriverEntry {
 }
 
 /// The global USB class-driver registry.
-static REGISTRY: SharedRegistryLock<Vec<DriverEntry>> = SharedRegistryLock::new(Vec::new());
+static REGISTRY: IrqSafeSpinLock<TcbVec<DriverEntry>> = IrqSafeSpinLock::new(TcbVec::new());
 
 struct SuspendEntry {
     name: &'static str,
@@ -242,7 +243,7 @@ struct SuspendEntry {
 /// [`REGISTRY`]: suspend hooks are addressed by hub port, not by
 /// VID/PID match, and they run in the supervisor's idle-suspend
 /// pass rather than at attach time.
-static SUSPEND_HOOKS: SharedRegistryLock<Vec<SuspendEntry>> = SharedRegistryLock::new(Vec::new());
+static SUSPEND_HOOKS: IrqSafeSpinLock<TcbVec<SuspendEntry>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Bound on match entries registered by loadable modules (all modules
 /// together). Separate from [`MAX_DRIVERS`]: a module's id table must not
@@ -262,8 +263,10 @@ struct ModuleDriverEntry {
     probe: narf_bus::ModuleProbeFn,
 }
 
-static MODULE_DRIVERS: SharedRegistryLock<Vec<ModuleDriverEntry>> =
-    SharedRegistryLock::new(Vec::new());
+/// Each module registers from its own protection domain, and reads the entries
+/// of the others on the way.
+static MODULE_DRIVERS: IrqSafeSpinLock<TcbVec<ModuleDriverEntry>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 // ── Public API ──────────────────────────────────────────────────────
 

@@ -90,6 +90,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 
+use narf_lib::shared_alloc::SharedAllocScope;
 use narf_lib::sync::{IrqSafeSpinLock, Once};
 use narf_lib::tcb_arena::{TcbArc, TcbString, TcbVec};
 use zeroize::Zeroizing;
@@ -203,6 +204,7 @@ pub fn run_sync(fut: CryptoFuture) -> Result<Vec<u8>, CryptoError> {
         if let Poll::Ready(r) = fut.as_mut().poll(&mut cx) {
             return r;
         }
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
 }
@@ -480,6 +482,21 @@ impl core::fmt::Debug for Imp {
 }
 
 impl Imp {
+    /// [`narf_memory::debug_assert_shared`] of the implementation.
+    fn assert_shared(&self) {
+        match self {
+            Imp::Hash(i) => narf_memory::debug_assert_shared(&**i),
+            Imp::Skcipher(i) => narf_memory::debug_assert_shared(&**i),
+            Imp::Aead(i) => narf_memory::debug_assert_shared(&**i),
+            Imp::Sig(i) => narf_memory::debug_assert_shared(&**i),
+            Imp::Kpp(i) => narf_memory::debug_assert_shared(&**i),
+            Imp::Akcipher(i) => narf_memory::debug_assert_shared(&**i),
+            Imp::Rng(i) => narf_memory::debug_assert_shared(&**i),
+            Imp::Kem(i) => narf_memory::debug_assert_shared(&**i),
+            Imp::Cipher(i) => narf_memory::debug_assert_shared(&**i),
+        }
+    }
+
     fn kind(&self) -> Kind {
         match self {
             Imp::Hash(_) => Kind::Hash,
@@ -538,6 +555,7 @@ fn ensure_generic_only() {
 /// generic set ([`register`] calls [`ensure_generic_only`]), which
 /// must not re-enter the gate that is running the CPU registrations.
 fn ensure_generic() {
+    let _shared = SharedAllocScope::enter();
     ensure_generic_only();
     CPU.call_once(|| {
         let _ = crate::arch::register_all();
@@ -633,11 +651,20 @@ fn hmac_reference(name: &str) -> Option<TcbArc<Entry>> {
 /// any other implementation of its name whose priority is not above its
 /// own (`crypto_alg_finish_registration`), so the next lookup of such a
 /// template builds over the newcomer.
+///
+/// Users of every domain (KEYS for dm-crypt, the network, drivers) call
+/// through the implementation: what is in `imp` is shared memory
+/// (`narf_lib::sync::shared_arc`).
 pub fn register(info: AlgInfo, imp: Imp) -> Result<(), CryptoError> {
     register_as(info, imp, false)
 }
 
 fn register_as(info: AlgInfo, imp: Imp, instance: bool) -> Result<(), CryptoError> {
+    // A template is instantiated by whoever first asks for it and then serves
+    // every other user of the API, each in its own domain.
+    imp.assert_shared();
+    let _shared = SharedAllocScope::enter();
+    let info = info.clone();
     if imp.kind() != info.kind
         || !(testmgr::has_vectors(&info.name) || testmgr::has_vectors(&info.driver))
     {
@@ -836,6 +863,8 @@ fn by_driver(driver: &str, kind: Kind) -> Option<TcbArc<Entry>> {
 /// [`by_driver`] without building an `hmac()`. The hash inside one is looked
 /// up here, so a name that nests them (`hmac(hmac(...))`) does not recurse.
 fn by_driver_but_hmac(driver: &str, kind: Kind) -> Option<TcbArc<Entry>> {
+    // What it builds is registered. See [`register_as`].
+    let _shared = SharedAllocScope::enter();
     ensure_generic();
     let find = || registered_driver(driver, kind);
     find()
@@ -859,6 +888,8 @@ fn by_driver_but_hmac(driver: &str, kind: Kind) -> Option<TcbArc<Entry>> {
 /// templates ([`templates_net`]) and the block-cipher mode templates
 /// ([`templates_sym`]).
 fn lookup(name: &str, kind: Kind) -> Result<TcbArc<Entry>, CryptoError> {
+    // What it builds is registered. See [`register_as`].
+    let _shared = SharedAllocScope::enter();
     ensure_generic();
     asym_tmpl::instantiate(name, kind);
     if let Some(e) = best(name, kind) {

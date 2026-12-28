@@ -21,6 +21,7 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
+use crate::lockdep::{self, LockMap};
 use crate::tracepoint;
 
 // ──────────────────────────────────────────────────────────────────
@@ -100,6 +101,19 @@ pub fn service_masked_work() {
     run_lock_spin_hook();
 }
 
+/// One pause of a waiter for a lock that is taken with interrupts on. Nothing
+/// checks [`IrqsEnabled`], and the holder may grow a registry, which flushes
+/// every CPU's TLB. So this waiter answers as the others do: masked, it would
+/// leave the holder waiting for it, and itself for the holder.
+#[inline]
+fn plain_spin(spins: &mut u32) {
+    spin_loop();
+    *spins = spins.wrapping_add(1);
+    if *spins & 0xFF == 0 {
+        run_lock_spin_hook();
+    }
+}
+
 /// Run the installed spin-wait hook if any. Tiny by design — one acquire load
 /// and an early return when nothing is wired (kernel-test, pre-boot, or the
 /// xAPIC fallback where shootdowns aren't broadcast).
@@ -158,6 +172,7 @@ impl IrqState for IrqsDisabled {}
 /// the same lock. Use `IrqSafeSpinLock` from IRQ-possible contexts.
 pub struct SpinLock<T: ?Sized> {
     locked: AtomicBool,
+    map: LockMap,
     data: UnsafeCell<T>,
 }
 
@@ -168,9 +183,11 @@ unsafe impl<T: ?Sized + Send> Send for SpinLock<T> {}
 unsafe impl<T: ?Sized + Send> Sync for SpinLock<T> {}
 
 impl<T> SpinLock<T> {
+    #[track_caller]
     pub const fn new(data: T) -> Self {
         Self {
             locked: AtomicBool::new(false),
+            map: LockMap::new(),
             data: UnsafeCell::new(data),
         }
     }
@@ -221,12 +238,26 @@ impl<T: ?Sized> SpinLock<T> {
     /// witness `IrqsEnabled` — a future `frame/` will mint this from the
     /// per-CPU IRQ-state register as proof.
     #[inline]
-    pub fn lock(&self, _: IrqsEnabled) -> SpinLockGuard<'_, T, IrqsEnabled> {
+    #[track_caller]
+    pub fn lock(&self, irqs: IrqsEnabled) -> SpinLockGuard<'_, T, IrqsEnabled> {
+        self.lock_nested(irqs, 0)
+    }
+
+    /// [`Self::lock`] with another lock made at the same place held, which
+    /// something other than this lock puts before it: their addresses, or that
+    /// one belongs to the parent of the other. `nest` counts from 1. It changes
+    /// nothing about the lock, only what [`crate::lockdep`] makes of the order
+    /// (Linux `spin_lock_nested`).
+    #[inline]
+    #[track_caller]
+    pub fn lock_nested(&self, _: IrqsEnabled, nest: u8) -> SpinLockGuard<'_, T, IrqsEnabled> {
         // Pinned before the lock can be won (Linux `__raw_spin_lock`): a
         // holder that the timer takes off the CPU leaves everyone else
         // spinning until it runs again.
         let pin = PreemptPin::new();
+        lockdep::before(&self.map, nest);
         let mut wait = Contention::NONE;
+        let mut spins: u32 = 0;
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -234,13 +265,15 @@ impl<T: ?Sized> SpinLock<T> {
         {
             while self.locked.load(Ordering::Relaxed) {
                 wait.begin(self as *const Self as *const ());
-                spin_loop();
+                plain_spin(&mut spins);
             }
         }
         wait.end();
+        let held = HeldPlainLock::take(pin);
+        lockdep::taken(&self.map, nest, true);
         SpinLockGuard {
             lock: self,
-            held: HeldPlainLock::take(pin),
+            held,
             _irq: IrqsEnabled,
         }
     }
@@ -264,16 +297,23 @@ impl<T: ?Sized> SpinLock<T> {
 
     /// Attempt to acquire without blocking; returns `None` on contention.
     #[inline]
+    #[track_caller]
     pub fn try_lock(&self, _: IrqsEnabled) -> Option<SpinLockGuard<'_, T, IrqsEnabled>> {
         let pin = PreemptPin::new();
-        self.locked
+        if self
+            .locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .ok()
-            .map(|_| SpinLockGuard {
-                lock: self,
-                held: HeldPlainLock::take(pin),
-                _irq: IrqsEnabled,
-            })
+            .is_err()
+        {
+            return None;
+        }
+        let held = HeldPlainLock::take(pin);
+        lockdep::taken(&self.map, 0, false);
+        Some(SpinLockGuard {
+            lock: self,
+            held,
+            _irq: IrqsEnabled,
+        })
     }
 }
 
@@ -317,6 +357,7 @@ impl<T: ?Sized, I: IrqState> Drop for SpinLockGuard<'_, T, I> {
     #[inline]
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
+        lockdep::release(&self.lock.map, false);
         self.held.release();
     }
 }
@@ -357,9 +398,22 @@ unsafe impl<T: ?Sized + Send> Send for IrqSafeSpinLock<T> {}
 unsafe impl<T: ?Sized + Send> Sync for IrqSafeSpinLock<T> {}
 
 impl<T> IrqSafeSpinLock<T> {
+    #[track_caller]
     pub const fn new(data: T) -> Self {
         Self {
             inner: SpinLock::new(data),
+        }
+    }
+
+    /// A lock for [`crate::lockdep`] of the class of `other`, not one of its own:
+    /// for a type that makes locks for its owner while it runs.
+    pub const fn new_like<U: ?Sized>(other: &IrqSafeSpinLock<U>, data: T) -> Self {
+        Self {
+            inner: SpinLock {
+                locked: AtomicBool::new(false),
+                map: other.inner.map.same_class(),
+                data: UnsafeCell::new(data),
+            },
         }
     }
 
@@ -369,6 +423,19 @@ impl<T> IrqSafeSpinLock<T> {
 }
 
 impl<T: ?Sized> IrqSafeSpinLock<T> {
+    /// What the checker of lock orders knows it by, for its tests.
+    #[cfg(any(
+        test,
+        all(
+            target_os = "none",
+            any(debug_assertions, feature = "lockdep"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    pub(crate) fn checked_map(&self) -> &LockMap {
+        &self.inner.map
+    }
+
     /// Raw pointer to the guarded value, without acquiring the lock.
     /// See [`SpinLock::as_ptr`] for the (narrow) supported use and the
     /// reason a hard-coded "offset 0 of the lock" is not one.
@@ -378,12 +445,22 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
     }
 
     #[inline]
+    #[track_caller]
     pub fn lock(&self) -> IrqSafeSpinLockGuard<'_, T> {
+        self.lock_nested(0)
+    }
+
+    /// [`Self::lock`] with another lock made at the same place held. See
+    /// [`SpinLock::lock_nested`].
+    #[inline]
+    #[track_caller]
+    pub fn lock_nested(&self, nest: u8) -> IrqSafeSpinLockGuard<'_, T> {
         // SAFETY: save+disable inline asm is the canonical local IRQ-
         // disable sequence on each arch; no platform state is touched
         // beyond the IF / DAIF.I bit of the running CPU.
         // SAFETY: Valid memory or trusted environment
         let saved = unsafe { irq_save_disable() };
+        lockdep::acquire(&self.inner.map, nest);
         // Spin count drives a throttled `run_lock_spin_hook` (every 256 pause
         // iterations): we hold IRQs masked here, so without draining we can't
         // service a peer's TLB-shootdown IPI — see LOCK_SPIN_HOOK. 256 pauses
@@ -450,6 +527,7 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
     /// `user-task-smp`). `try_lock` keeps the masked window to a single
     /// CAS, so a contended victim queue is skipped rather than spun on.
     #[inline]
+    #[track_caller]
     pub fn try_lock(&self) -> Option<IrqSafeSpinLockGuard<'_, T>> {
         // SAFETY: same canonical local IRQ save+disable as `lock`.
         // SAFETY: Valid memory or trusted environment
@@ -460,6 +538,7 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
+            lockdep::taken(&self.inner.map, 0, false);
             Some(IrqSafeSpinLockGuard {
                 lock: &self.inner,
                 saved,
@@ -526,6 +605,7 @@ impl<T: ?Sized> Drop for IrqSafeSpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
         self.held.release();
+        lockdep::release(&self.lock.map, self.saved.enabled());
         // SAFETY: pairs with `irq_save_disable` from the matching lock
         // call; restoring the saved state is always sound.
         // SAFETY: Valid memory or trusted environment
@@ -636,6 +716,28 @@ impl HeldPlainLock {
     fn release(&self) {
         #[cfg(all(not(test), target_os = "none"))]
         PLAIN_LOCKS_HELD[self.cpu].0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Keeps the calling task's CPU for it, as the holder of a plain lock is kept:
+/// for a lock word of a crate below the scheduler whose holder others spin for.
+/// It is not a spin lock to those who ask whether one is held, so the holder may
+/// allocate as any task does. Take it before the attempt.
+#[must_use = "dropping it lets the caller be preempted again"]
+#[derive(Debug)]
+pub struct HolderPin(core::marker::PhantomData<*const ()>);
+
+/// See [`HolderPin`].
+#[inline]
+pub fn pin_holder() -> HolderPin {
+    plain_lock_preempt(true);
+    HolderPin(core::marker::PhantomData)
+}
+
+impl Drop for HolderPin {
+    #[inline]
+    fn drop(&mut self) {
+        plain_lock_preempt(false);
     }
 }
 
@@ -778,6 +880,7 @@ pub struct SharedRegistryLock<T: ?Sized> {
 }
 
 impl<T> SharedRegistryLock<T> {
+    #[track_caller]
     pub const fn new(data: T) -> Self {
         Self {
             inner: IrqSafeSpinLock::new(data),
@@ -799,12 +902,21 @@ impl<T: ?Sized> SharedRegistryLock<T> {
     }
 
     #[inline]
+    #[track_caller]
     pub fn lock(&self) -> SharedRegistryLockGuard<'_, T> {
+        self.lock_nested(0)
+    }
+
+    /// [`Self::lock`] with another lock made at the same place held. See
+    /// [`SpinLock::lock_nested`].
+    #[inline]
+    #[track_caller]
+    pub fn lock_nested(&self, nest: u8) -> SharedRegistryLockGuard<'_, T> {
         // Acquire first (IRQs masked, no allocation while spinning),
         // then open the window: the byte swap itself allocates
         // nothing, and a contended spin must not run with routing
         // already swapped if the spin hook allocates.
-        let guard = self.inner.lock();
+        let guard = self.inner.lock_nested(nest);
         shared_alloc_enter();
         SharedRegistryLockGuard {
             guard: Some(guard),
@@ -819,6 +931,7 @@ impl<T: ?Sized> SharedRegistryLock<T> {
     /// under this guard reintroduces the caller-keyed bug for that
     /// allocation; when in doubt use [`Self::lock`].
     #[inline]
+    #[track_caller]
     pub fn lock_without_shared_window(&self) -> SharedRegistryLockGuard<'_, T> {
         SharedRegistryLockGuard {
             guard: Some(self.inner.lock()),
@@ -827,6 +940,7 @@ impl<T: ?Sized> SharedRegistryLock<T> {
     }
 
     #[inline]
+    #[track_caller]
     pub fn try_lock(&self) -> Option<SharedRegistryLockGuard<'_, T>> {
         let guard = self.inner.try_lock()?;
         shared_alloc_enter();
@@ -1131,10 +1245,14 @@ pub fn tcb_vec_reserve_outside_lock<T>(
                 // reserved; retry with the new length.
                 continue;
             }
+            // One hold for the move and the swap: a registry that is
+            // empty between two of them loses what a peer looks up or
+            // adds meanwhile. The spare has room, so nothing grows here.
+            spare.append(&mut guard);
             core::mem::replace(&mut *guard, spare)
         };
-        let mut guard = lock.lock();
-        guard.extend(old);
+        // The emptied old storage is freed with no lock held.
+        drop(old);
         return;
     }
 }
@@ -1211,6 +1329,29 @@ pub fn vec_snapshot_pre_reserved_shared<T: Clone>(
 #[cfg_attr(any(test, not(target_os = "none")), allow(dead_code))]
 pub struct IrqSavedState(u64);
 
+impl IrqSavedState {
+    /// Whether interrupts were on, and come on again with [`irq_restore`].
+    #[inline(always)]
+    fn enabled(self) -> bool {
+        #[cfg(all(not(test), target_os = "none", target_arch = "x86_64"))]
+        {
+            // RFLAGS.IF.
+            self.0 & (1u64 << 9) != 0
+        }
+        #[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+        {
+            // DAIF.I masks them.
+            self.0 & (1u64 << 7) == 0
+        }
+        #[cfg(any(
+            test,
+            not(target_os = "none"),
+            not(any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        false
+    }
+}
+
 #[cfg(all(not(test), target_os = "none", target_arch = "x86_64"))]
 #[inline(always)]
 unsafe fn irq_save_disable() -> IrqSavedState {
@@ -1239,7 +1380,7 @@ unsafe fn irq_restore(saved: IrqSavedState) {
     // If the caller had IRQs enabled (bit 9 = IF), re-enable. We avoid
     // a full popfq because we don't want to restore arithmetic flags
     // and risk surprising the surrounding code.
-    if saved.0 & (1u64 << 9) != 0 {
+    if saved.enabled() {
         // SAFETY: sti just sets IF. Don't claim `preserves_flags` —
         // sti mutates IF — and don't claim `nomem`, since the
         // moment IF flips, an IRQ handler may run and observe
@@ -1276,7 +1417,7 @@ unsafe fn irq_restore(saved: IrqSavedState) {
     // If the caller had IRQs enabled (DAIF.I clear), unmask. We
     // restore only the I bit; touching the full DAIF would risk
     // re-enabling FIQ/SError/D unintentionally.
-    if saved.0 & (1u64 << 7) == 0 {
+    if saved.enabled() {
         // SAFETY: clear DAIF.I. PSTATE-mutating, IRQ may fire after.
         unsafe {
             core::arch::asm!("msr DAIFClr, #0x2", options(nostack));
@@ -1334,6 +1475,24 @@ pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// [`without_interrupts`] for the checker of lock orders, whose `f` is told
+/// whether they were on.
+#[cfg(all(
+    not(test),
+    target_os = "none",
+    any(debug_assertions, feature = "lockdep"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[inline]
+pub(crate) fn with_irqs_masked<R>(f: impl FnOnce(bool) -> R) -> R {
+    // SAFETY: as in `without_interrupts`.
+    let saved = unsafe { irq_save_disable() };
+    let r = f(saved.enabled());
+    // SAFETY: pairs with the save above.
+    unsafe { irq_restore(saved) };
+    r
+}
+
 impl<T: ?Sized + fmt::Debug> fmt::Debug for IrqSafeSpinLock<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IrqSafeSpinLock").finish_non_exhaustive()
@@ -1360,6 +1519,7 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for IrqSafeSpinLock<T> {
 /// once, which cannot happen (outstanding waiters are bounded by the CPU
 /// count).
 pub struct TicketSpinLock<T: ?Sized> {
+    map: LockMap,
     next_ticket: AtomicUsize,
     now_serving: AtomicUsize,
     data: UnsafeCell<T>,
@@ -1372,8 +1532,10 @@ unsafe impl<T: ?Sized + Send> Send for TicketSpinLock<T> {}
 unsafe impl<T: ?Sized + Send> Sync for TicketSpinLock<T> {}
 
 impl<T> TicketSpinLock<T> {
+    #[track_caller]
     pub const fn new(data: T) -> Self {
         Self {
+            map: LockMap::new(),
             next_ticket: AtomicUsize::new(0),
             now_serving: AtomicUsize::new(0),
             data: UnsafeCell::new(data),
@@ -1400,15 +1562,14 @@ impl<T: ?Sized> TicketSpinLock<T> {
         self.next_ticket.fetch_add(1, Ordering::AcqRel)
     }
 
-    /// Spin until `now_serving` reaches `ticket`. IRQs are enabled here
-    /// (this is the [`IrqsEnabled`] variant), so no shootdown drain is
-    /// needed — an IPI can be taken while spinning.
+    /// Spin until `now_serving` reaches `ticket`.
     #[inline]
     fn wait_for_ticket(&self, ticket: usize) {
         let mut wait = Contention::NONE;
+        let mut spins: u32 = 0;
         while self.now_serving.load(Ordering::Acquire) != ticket {
             wait.begin(self as *const Self as *const ());
-            spin_loop();
+            plain_spin(&mut spins);
         }
         wait.end();
     }
@@ -1445,15 +1606,19 @@ impl<T: ?Sized> TicketSpinLock<T> {
     /// Acquire the lock, in ticket order. Caller asserts IRQs are enabled
     /// via the zero-sized witness `IrqsEnabled`.
     #[inline]
+    #[track_caller]
     pub fn lock(&self, _: IrqsEnabled) -> TicketSpinLockGuard<'_, T, IrqsEnabled> {
         // Pinned before the ticket is taken: the queue moves past a ticket
         // only when its owner runs.
         let pin = PreemptPin::new();
+        lockdep::before(&self.map, 0);
         let ticket = self.take_ticket();
         self.wait_for_ticket(ticket);
+        let held = HeldPlainLock::take(pin);
+        lockdep::taken(&self.map, 0, true);
         TicketSpinLockGuard {
             lock: self,
-            held: HeldPlainLock::take(pin),
+            held,
             _irq: IrqsEnabled,
         }
     }
@@ -1461,11 +1626,17 @@ impl<T: ?Sized> TicketSpinLock<T> {
     /// Attempt to acquire without blocking and without jumping the queue;
     /// returns `None` on contention.
     #[inline]
+    #[track_caller]
     pub fn try_lock(&self, _: IrqsEnabled) -> Option<TicketSpinLockGuard<'_, T, IrqsEnabled>> {
         let pin = PreemptPin::new();
-        self.try_take_ticket().then(|| TicketSpinLockGuard {
+        if !self.try_take_ticket() {
+            return None;
+        }
+        let held = HeldPlainLock::take(pin);
+        lockdep::taken(&self.map, 0, false);
+        Some(TicketSpinLockGuard {
             lock: self,
-            held: HeldPlainLock::take(pin),
+            held,
             _irq: IrqsEnabled,
         })
     }
@@ -1511,6 +1682,7 @@ impl<T: ?Sized, I: IrqState> Drop for TicketSpinLockGuard<'_, T, I> {
     #[inline]
     fn drop(&mut self) {
         self.lock.release_ticket();
+        lockdep::release(&self.lock.map, false);
         self.held.release();
     }
 }
@@ -1548,6 +1720,7 @@ unsafe impl<T: ?Sized + Send> Send for IrqSafeTicketSpinLock<T> {}
 unsafe impl<T: ?Sized + Send> Sync for IrqSafeTicketSpinLock<T> {}
 
 impl<T> IrqSafeTicketSpinLock<T> {
+    #[track_caller]
     pub const fn new(data: T) -> Self {
         Self {
             inner: TicketSpinLock::new(data),
@@ -1569,12 +1742,14 @@ impl<T: ?Sized> IrqSafeTicketSpinLock<T> {
     }
 
     #[inline]
+    #[track_caller]
     pub fn lock(&self) -> IrqSafeTicketSpinLockGuard<'_, T> {
         // SAFETY: save+disable inline asm is the canonical local IRQ-
         // disable sequence on each arch; no platform state is touched
         // beyond the IF / DAIF.I bit of the running CPU.
         // SAFETY: Valid memory or trusted environment
         let saved = unsafe { irq_save_disable() };
+        lockdep::acquire(&self.inner.map, 0);
         let ticket = self.inner.take_ticket();
         // Spin count drives a throttled `run_lock_spin_hook` (every 256 pause
         // iterations): we hold IRQs masked here, so without draining we can't
@@ -1629,11 +1804,13 @@ impl<T: ?Sized> IrqSafeTicketSpinLock<T> {
     /// when a waiter already holds a ticket, even if the lock itself is
     /// momentarily free.
     #[inline]
+    #[track_caller]
     pub fn try_lock(&self) -> Option<IrqSafeTicketSpinLockGuard<'_, T>> {
         // SAFETY: same canonical local IRQ save+disable as `lock`.
         // SAFETY: Valid memory or trusted environment
         let saved = unsafe { irq_save_disable() };
         if self.inner.try_take_ticket() {
+            lockdep::taken(&self.inner.map, 0, false);
             Some(IrqSafeTicketSpinLockGuard {
                 lock: &self.inner,
                 saved,
@@ -1692,6 +1869,7 @@ impl<T: ?Sized> Drop for IrqSafeTicketSpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.release_ticket();
         self.held.release();
+        lockdep::release(&self.lock.map, self.saved.enabled());
         // SAFETY: pairs with the `irq_save_disable` from the matching lock
         // call; restoring the saved state is always sound.
         // SAFETY: Valid memory or trusted environment
@@ -2136,5 +2314,69 @@ mod tests {
         let c: OnceLock<u32> = OnceLock::new();
         assert_eq!(*c.get_or_init(|| 3), 3);
         assert_eq!(*c.get_or_init(|| 4), 3); // init not rerun
+    }
+
+    /// Regression: a CPU that waits masked for a lock without a mask of its own
+    /// never answered a TLB flush, and the holder that sent it waited for good.
+    #[test]
+    fn a_waiter_for_a_plain_lock_answers_other_cpus() {
+        std::thread_local!(static WAITER: core::cell::Cell<bool> =
+            const { core::cell::Cell::new(false) });
+        static ANSWERS: AtomicUsize = AtomicUsize::new(0);
+        fn answer() {
+            if WAITER.get() {
+                ANSWERS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn answered_while_waiting(wait: impl FnOnce() + Send, release: impl FnOnce()) -> bool {
+            let before = ANSWERS.load(Ordering::Relaxed);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    WAITER.set(true);
+                    wait();
+                });
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while ANSWERS.load(Ordering::Relaxed) == before && std::time::Instant::now() < end {
+                    std::thread::yield_now();
+                }
+                let answered = ANSWERS.load(Ordering::Relaxed) != before;
+                release();
+                answered
+            })
+        }
+        let previous = __test_swap_lock_spin_hook(Some(answer));
+        let plain = SpinLock::new(());
+        let guard = plain.lock(IrqsEnabled);
+        let spin = answered_while_waiting(|| drop(plain.lock(IrqsEnabled)), || drop(guard));
+        let queued = TicketSpinLock::new(());
+        let guard = queued.lock(IrqsEnabled);
+        let ticket = answered_while_waiting(|| drop(queued.lock(IrqsEnabled)), || drop(guard));
+        __test_swap_lock_spin_hook(previous);
+        assert!(spin && ticket, "spin {spin}, ticket {ticket}");
+    }
+
+    /// Regression: the elements were moved in a second hold of the lock, so
+    /// another CPU found the registry empty in between.
+    #[test]
+    fn a_tcb_registry_is_never_empty_while_it_grows() {
+        use crate::tcb_arena::TcbVec;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let lock = IrqSafeSpinLock::new(TcbVec::<u32>::new());
+        lock.lock().extend([1, 2, 3]);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..12 {
+                    let more = lock.lock().capacity() + 1;
+                    super::tcb_vec_reserve_outside_lock(&lock, more);
+                }
+                done.store(true, Ordering::Release);
+            });
+            while !done.load(Ordering::Acquire) {
+                assert_eq!(lock.lock().as_slice(), [1, 2, 3]);
+            }
+        });
+        assert_eq!(lock.lock().as_slice(), [1, 2, 3]);
+        assert!(lock.lock().capacity() >= 4096);
     }
 }

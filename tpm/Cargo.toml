@@ -8,6 +8,7 @@ release-managed = true
 
 [dependencies]
 narf-lib = { path = "../lib" }
+narf-memory = { path = "../memory" }
 narf-capabilities = { path = "../capabilities" }
 narf-crypto = { path = "../crypto" }
 narf-scheduler = { path = "../scheduler" }

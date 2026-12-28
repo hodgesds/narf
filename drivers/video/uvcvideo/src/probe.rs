@@ -135,7 +135,11 @@ pub fn probe_uvc(cfg: &[u8]) -> Result<UvcProbeResult, ProbeError> {
                 if cur_class == USB_CLASS_VIDEO {
                     if cur_subclass == USB_VIDEO_SUBCLASS_VIDEOCONTROL {
                         vc_cs_blob.extend_from_slice(&cfg[i..i + blen]);
-                    } else if cur_subclass == USB_VIDEO_SUBCLASS_VIDEOSTREAMING {
+                    } else if cur_subclass == USB_VIDEO_SUBCLASS_VIDEOSTREAMING
+                        && vs_iface_num == Some(cur_iface)
+                    {
+                        // Another streaming interface has formats of its own,
+                        // under the same numbers.
                         vs_cs_blob.extend_from_slice(&cfg[i..i + blen]);
                     }
                 }

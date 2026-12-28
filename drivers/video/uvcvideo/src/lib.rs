@@ -16,9 +16,9 @@
 //! - [`descriptor`] — VC/VS class-specific descriptor parsing (VC_HEADER,
 //!   INPUT/OUTPUT_TERMINAL, PROCESSING_UNIT, EXTENSION_UNIT, VS_FORMAT_*,
 //!   VS_FRAME_*).
-//! - [`commit`] — the VS PROBE/COMMIT payload (26- and 34-byte forms).
+//! - [`commit`] — the VS PROBE/COMMIT payload (26-, 34- and 48-byte forms).
 //! - [`control`] — UVC class request codes (GET_CUR/SET_CUR/…) and
-//!   probe/commit payload encoding (26-byte and 34-byte variants).
+//!   probe/commit payload encoding (26-, 34- and 48-byte variants).
 //! - [`streaming`] — VS descriptor blob walker; produces `StreamFormat`
 //!   lists used by the V4L2 surface.
 //! - [`probe`] — USB class 0x0E detection; walks config descriptor to locate
@@ -116,7 +116,7 @@ pub use control::{
 };
 
 pub use streaming::{
-    flatten_formats, parse_streaming_descriptors, FormatDescriptor, FrameMode, PixelFmt,
+    flatten_formats, parse_streaming_descriptors, FormatDescriptor, FrameMode, PixelFmt, RawFormat,
     StreamFormat, StreamingError,
 };
 

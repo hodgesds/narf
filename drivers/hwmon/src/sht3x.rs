@@ -353,7 +353,7 @@ pub fn bind_clients() -> usize {
                         description: "Sensirion SHT3x I2C temperature/humidity sensor",
                         bus_loc: "i2c",
                     });
-                    crate::registry::register_device(Arc::new(dev));
+                    crate::registry::register_device(narf_lib::sync::shared_arc(dev));
                     bound += 1;
                 }
                 Err(e) => {

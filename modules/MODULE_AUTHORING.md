@@ -376,12 +376,12 @@ So the surface is small and grows deliberately. Today:
 | `narf_usb_serial_rx` | `(u64, u32, *const u8, usize) -> i32` | deliver received bytes to readers; returns bytes accepted |
 | `narf_usb_set_interface` | `(u64, u8, u8, usize, u64, *mut u64) -> i32` | select an alternate setting: reconfigure its endpoints (isochronous IN included) and send `SET_INTERFACE`; `-16` while a transfer is pending on the old endpoints; returns a request id |
 | `narf_usb_video_register` | `(u64, u8, usize, u64, *mut u32) -> i32` | publish `/dev/video<N>` for a VideoStreaming interface; formats and controls come from its descriptors; the event callback runs on each STREAMON / STREAMOFF and each relayed control request |
-| `narf_usb_video_request` | `(u64, u32, *mut u32) -> i32` | the waiting request as five `u32`s `[seq, op (1 start, 2 stop), fourcc, width, height]`; `-11` when none waits |
+| `narf_usb_video_request` | `(u64, u32, *mut u32) -> i32` | the waiting request as four `u32`s `[seq, op (1 start, 2 stop), payload bytes, frame bytes]`, once the camera is committed to the stream; `-11` when none waits |
 | `narf_usb_video_done` | `(u64, u32, u32, i32) -> i32` | answer request `seq` with 0 or a negative errno (which fails the ioctl) |
 | `narf_usb_video_frame` | `(u64, u32, *const u8, usize) -> i32` | deliver one whole frame (at most 32 MiB) to the node's readers |
-| `narf_usb_video_interval` | `(u64, u32, *mut u32) -> i32` | the frame interval (100 ns units) the latest start request asks for: the `VIDIOC_S_PARM` choice snapped to the frame size, 30 fps by default |
-| `narf_usb_video_ctrl_request` | `(u64, u32, *mut u32) -> i32` | the waiting control request as six `u32`s `[seq, bRequest, selector, unit, length, SET_CUR data]`, for the camera's VideoControl interface; `-11` when none waits |
-| `narf_usb_video_ctrl_done` | `(u64, u32, u32, i32, *const u8, usize) -> i32` | answer control request `seq` with 0 and the bytes a GET read (at most 8), or a negative errno |
+| `narf_usb_video_ctrl_request` | `(u64, u32, *mut u32) -> i32` | the waiting control request as six `u32`s `[seq, bRequest, selector, unit, length, first 4 bytes of SET_CUR]`, for the camera's VideoControl interface, or its VideoStreaming interface if the unit is 0; `-11` when none waits |
+| `narf_usb_video_ctrl_data` | `(u64, u32, u32, *mut u8, usize) -> i32` | all the bytes that SET_CUR request `seq` sends (at most 48) |
+| `narf_usb_video_ctrl_done` | `(u64, u32, u32, i32, *const u8, usize) -> i32` | answer control request `seq` with 0 and the bytes a GET read (at most 48), or a negative errno |
 | `narf_blk_register` | `(u64, *const u8, usize, *const u64, usize, u64) -> i32` | publish a disk: name, geometry `[block size, capacity, max blocks, flags]`, request callback, cookie |
 | `narf_blk_copy_in` | `(u64, u64, u64, u64, usize, usize) -> i32` | inside a write request: copy request bytes into one of the module's DMA buffers |
 | `narf_blk_copy_out` | `(u64, u64, u64, u64, usize, usize) -> i32` | inside a read request: copy DMA buffer bytes into the request |
@@ -389,6 +389,9 @@ So the surface is small and grows deliberately. Today:
 | `narf_blk_fetch` | `(u64, u64, usize, *mut u8, usize) -> i32` | inside a write request: copy request bytes into module memory (USB drivers) |
 | `narf_usb_wait` | `(u64, u64, u64) -> i32` | wait up to 1 s for a callback-less bulk/interrupt request, polling it inline |
 | `narf_udelay` | `(u64) -> i32` | busy-wait 1 ns–1 s while the kernel sleep pumps keep ticking |
+| `narf_preempt_disable` / `narf_preempt_enable` | `() -> ()` | keep the CPU for the calling upcall, as the holder of a lock that others spin for must; nests; undone when the upcall returns |
+| `narf_sleep_lock_begin` / `narf_sleep_lock_end` | `() -> ()` | around a lock the upcall may sleep with, from before the attempt until after the release; nests; undone when the upcall returns |
+| `narf_sleep_lock_wait` | `() -> ()` | one step of a wait for such a lock: other tasks of the CPU run, the holder perhaps among them |
 | `narf_random_bytes` | `(*mut u8, usize) -> i32` | ≤ 4096 bytes from the health-tested entropy source; `-11` when none is healthy (output zeroed) |
 | `narf_smbios_read` | `(usize, *mut u8, usize, *mut usize) -> i32` | copy the firmware SMBIOS structure table from an offset; writes its total length; `-61` with no table |
 | `narf_firmware_signed` | `(u64) -> i32` | 1/0: whether an open firmware handle carries a verified signer; requires `Firmware` |
@@ -409,8 +412,8 @@ So the surface is small and grows deliberately. Today:
 | `narf_acpi_find_devices_by_hid` | `(*const u8, usize, *mut u8, usize, *mut usize, *mut usize) -> i32` | NUL-separated device paths matching a HID; null buffer + len 0 is a size query; requires `PlatformDriver` |
 | `narf_acpi_register_notify_handler` | `(*const u8, usize, usize, u64) -> i32` | subscribe a handler to ACPI notify events on a path; `-ENODEV` unknown path, `-EEXIST` duplicate; requires `PlatformDriver` |
 | `narf_acpi_unregister_notify_handler` | `(*const u8, usize, usize) -> i32` | remove a notify subscription; `-ENODEV` when absent; requires `PlatformDriver` |
-| `narf_led_register` | `(*const u8, usize, u32, usize, usize, usize, u64, *const u8, usize) -> i32` | publish an LED with set/get/trigger callbacks and an optional default trigger; requires `PlatformDriver` |
-| `narf_led_unregister` | `(*const u8, usize) -> i32` | remove an LED, single-color or multicolor (driven off first); `-ENODEV` when absent; requires `PlatformDriver` |
+| `narf_led_register` | `(*const u8, usize, u32, usize, usize, usize, u64, *const u8, usize) -> i32` | publish an LED with set/get/trigger callbacks and an optional default trigger (if the name is taken, as `<name>_1` and so on); requires `PlatformDriver` |
+| `narf_led_unregister` | `(*const u8, usize) -> i32` | remove an LED, single-color or multicolor, by the name it was registered with (driven off first); `-ENODEV` when absent; requires `PlatformDriver` |
 | `narf_led_register_multicolor` | `(*const u8, usize, *const u32, usize, u32, usize, u64, *const u8, usize) -> i32` | publish a multicolor LED: name, `LED_COLOR_ID_*` channel table, max brightness, `set_channels(cookie, levels, n)`, cookie, optional default trigger; sysfs gains `multi_index` / `multi_intensity`; requires `PlatformDriver` |
 | `narf_led_register_trigger` | `(*const u8, usize, usize, u64) -> i32` | publish a trigger: `compute(cookie, value, max) -> level`; requires `PlatformDriver` |
 | `narf_led_unregister_trigger` | `(*const u8, usize) -> i32` | remove a trigger; `-EBUSY` while LEDs use it; requires `PlatformDriver` |
@@ -603,14 +606,16 @@ symbol.
 ## Writing against `narf-module-rt`
 
 [`narf-module-rt`](./rt) is a kernel-free crate built only from
-`narf_printk`, `narf_kmalloc`, `narf_kfree` and `narf_monotonic_ns`.
+`narf_printk`, `narf_kmalloc`, `narf_kfree`, `narf_monotonic_ns` and the
+lock helpers `narf_preempt_*` and `narf_sleep_lock_*`.
 Depending on it gives a module:
 
 | Piece | What it is |
 |---|---|
 | `heap::KernelHeap` | The module's `#[global_allocator]` (installed for you on the kernel target), so `alloc::{vec, boxed, string, format}` work. |
 | `printkln!` | Whole-line console output, split only at UTF-8 boundaries. |
-| `sync::SpinLock` | For state shared between concurrent upcalls; its guard is `!Send`. |
+| `sync::SpinLock` | For state shared between concurrent upcalls; its guard is `!Send`, and its holder is not preempted, so it must not wait for another task. |
+| `sync::SleepingLock` | For a synchronous holder that waits for the hardware or a kernel service; its guard is `!Send`, and waiters let other tasks run. |
 | `sync::Mutex` | Async mutex whose guard may be held across `.await`. |
 | `time` | `now_ns`, `Deadline`, `sleep_until`/`sleep_ms`, `yield_now`, `spin_ns`. |
 | `exec::Executor` | Runs the module's own futures. Keep one in a `static` and call `run()` from every upcall (poller, IRQ vector callbacks, probe). Tasks must be `Send`. |

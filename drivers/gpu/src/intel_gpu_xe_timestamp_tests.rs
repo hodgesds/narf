@@ -148,7 +148,8 @@ fn smoke_xe_engine_cycles_live_owner_and_query_snapshot() -> TestResult {
             assert_eq!(stamp.engine_cycles, expected);
             assert_eq!(stamp.width, width);
             *reply.result.lock() = Some(Ok(stamp));
-            if let Some(waker) = reply.waker.lock().take() {
+            let waker = reply.waker.lock().take();
+            if let Some(waker) = waker {
                 waker.wake();
             }
             // Copyout uses the retained destination and touches only outputs.
@@ -403,7 +404,8 @@ fn smoke_xe_mtl_media_gt1_engine_cycles_and_topology() -> TestResult {
             assert_eq!(stamp.engine_cycles, expected);
             assert_eq!(stamp.width, 36, "GRAPHICS_VER < 20");
             *reply.result.lock() = Some(Ok(stamp));
-            if let Some(waker) = reply.waker.lock().take() {
+            let waker = reply.waker.lock().take();
+            if let Some(waker) = waker {
                 waker.wake();
             }
             user.wire.store(0x2008, &[0x5a; 4]);

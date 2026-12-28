@@ -777,10 +777,12 @@ impl FileOps for DriCardFile {
 
     /// drm_show_fdinfo.
     fn show_fdinfo(&self, out: &mut String) {
-        let _instance_scope =
-            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "amdgpu")]
-        drm_show_fdinfo(self.index, &self.amdgpu_gem, out);
+        narf_filesystem::ioctl_domain::scope_fdinfo(
+            narf_lib::id::DomainId::DRIVER_2,
+            out,
+            |lines| drm_show_fdinfo(self.index, &self.amdgpu_gem, lines),
+        );
         #[cfg(not(feature = "amdgpu"))]
         let _ = out;
     }
@@ -1522,7 +1524,7 @@ impl FileOps for IntelPrimeDmaBufFile {
             )))
         };
         __inner.map(|__fut| {
-            narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __fut)
+            narf_filesystem::ioctl_domain::scope_vmap(narf_lib::id::DomainId::DRIVER_2, __fut)
         })
     }
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>) {
@@ -2012,7 +2014,7 @@ impl FileOps for AmdgpuDmaBufFile {
             )))
         };
         __inner.map(|__fut| {
-            narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __fut)
+            narf_filesystem::ioctl_domain::scope_vmap(narf_lib::id::DomainId::DRIVER_2, __fut)
         })
     }
     /// The buffer's pending clear or move.
@@ -2322,10 +2324,12 @@ impl Drop for DriRenderState {
 impl FileOps for DriRenderFile {
     /// drm_show_fdinfo.
     fn show_fdinfo(&self, out: &mut String) {
-        let _instance_scope =
-            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "amdgpu")]
-        drm_show_fdinfo(self.index, &self.amdgpu_gem, out);
+        narf_filesystem::ioctl_domain::scope_fdinfo(
+            narf_lib::id::DomainId::DRIVER_2,
+            out,
+            |lines| drm_show_fdinfo(self.index, &self.amdgpu_gem, lines),
+        );
         #[cfg(not(feature = "amdgpu"))]
         let _ = out;
     }
@@ -3559,7 +3563,7 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
 ///
 /// Linux ref: `drm_dev_register` (drivers/gpu/drm/drm_drv.c).
 pub fn install_dri_dir() {
-    narf_filesystem::devfs::register_dri_dir(Arc::new(DriDir));
+    narf_filesystem::devfs::register_dri_dir(narf_lib::sync::shared_arc(DriDir));
 }
 // ── IntelGpuCard ──────────────────────────────────────────────────────────
 

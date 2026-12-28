@@ -173,9 +173,12 @@ caller-routed heap:
   pages; on aarch64 there is no spare MTE tag for the TCB,
   so they stay untagged Normal memory. Both are stated
   degradations (`tcb_arena::stats`), not silent claims.
-  Buffers allocated before the provider installs are flagged
-  global-heap fallbacks and migrate into the arena on first
-  growth.
+  Buffers allocated before the provider installs, and those the
+  provider refuses later, are flagged fallbacks on the shared heap,
+  whatever domain asks, and migrate into the arena on first growth.
+  The arena's own lock is a leaf: it is not held while pages are
+  allocated and keyed, so a registry may grow under any lock that
+  the frame allocator and the page-attribute code do not take.
 - Migrated: `CapTable` slot buffers (birth and doubling
   growth), the scheduler authority `OWNERS` registry (heap
   `BTreeMap` → arena linear table; cold control path), the
@@ -238,6 +241,38 @@ A new driver uses `DeviceTimer` and `WakerList` rather than a `TimerList` or a
 which such code deadlocked: waiting for a timer callback inside that callback
 (the last reference to the device went away there), and waking or dropping a
 waker with the list locked.
+
+## Device classes, block devices and algorithms
+
+A class registry is filled by a driver from its own domain and used by system
+calls, sysfs, workers and other drivers. What it takes in is shared memory, and
+its publish function says so with `narf_memory::debug_assert_shared`: a driver
+that builds the object with a plain `Arc::new` stops there, at its own call, and
+not in some later reader.
+
+| Registry | What is shared | Publish function |
+|---|---|---|
+| block devices, partitions, SCSI units | device, name, identity, metadata, statistics | `block::registry`, `partition`, `scsi_device::add` |
+| requests of a block device | what the driver allocates in `submit`, in a poll and in the drop, and the future itself | `disk_policy::PolicyGuard`, `dispatch::Entry` |
+| device-mapper tables | table, targets, devices, events | `dm::TableBuilder` |
+| loop, zram, nbd, sg, mtdblock | device, backing file, name | their `add` |
+| NVMe controllers | queues, namespaces and I/O path that a reset or rescan installs | `ControllerGuard` |
+| inline-encryption profiles | profile and driver operations | `CryptoProfile::new` |
+| crypto algorithms, templates, hardware random sources | implementation, description | `crypto::api::register`, `hwrng::register` |
+| virtio-crypto engine | queues, requests, sessions | `register_algs`, `HwQueue::post` |
+| clocks, PWM, regulators, DMA engines, TPMs, accelerators, I3C buses | provider, and the core's handles and names | their `register*` |
+| hwmon, cooling, LEDs and triggers, watchdogs, extcon, Type-C, PTP clocks | device, class object, event queues | their `register*` |
+| MTD devices, partitions, UBI, nvmem | device, operations, names | `MtdInfo::new_master`, `registry::add_device` |
+| firmware blobs | name, version, backing | `firmware::registry::publish` |
+| bound drivers | names, firmware records | `drivers::bound` |
+| devfs, debugfs, procfs, cgroup, RTC nodes | the file or directory | their `register*` |
+
+Key material is the opposite case. It is never shared, and whatever holds it
+enters its owner's domain to read, use, wipe and free it: `KeyBytes`,
+`CryptEngine` and the `KeyedTfm` of the blk-crypto fallback do that in KEYS.
+`narf_memory::OwnAllocScope` closes the windows that callers have open. The
+session cache of virtio-crypto recognises a key by a salted SHA-256 and keeps
+none.
 
 ## Published attributes
 

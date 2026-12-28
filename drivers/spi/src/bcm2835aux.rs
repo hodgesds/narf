@@ -512,7 +512,8 @@ impl<R: AuxRegs> AuxSpi<R> {
             }
             core::hint::spin_loop();
         }
-        if let Some(x) = self.xfer.lock().take() {
+        let taken_x = self.xfer.lock().take();
+        if let Some(x) = taken_x {
             let copy = core::cmp::min(rx.len(), x.rx.len());
             rx[..copy].copy_from_slice(&x.rx[..copy]);
         }

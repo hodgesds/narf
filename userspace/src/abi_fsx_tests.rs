@@ -6016,11 +6016,12 @@ fn smoke_abi_fsx_open_by_handle_at_pos() -> TestResult {
     let handle_of = |path: &core::ffi::CStr| {
         let mut handle = [0u8; 64];
         handle[0..4].copy_from_slice(&56u32.to_ne_bytes());
+        let mut mount_id = 0i32;
         let args = a3(
             AT_FDCWD,
             path.as_ptr() as u64,
             handle.as_mut_ptr() as u64,
-            0,
+            &mut mount_id as *mut i32 as u64,
         );
         (call(Syscall::NameToHandleAt.raw(), args) == Some(0)).then_some(handle)
     };

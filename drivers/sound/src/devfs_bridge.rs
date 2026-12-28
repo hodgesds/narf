@@ -830,7 +830,8 @@ impl DirOps for DevSndDir {
 /// Linux ref: `sound/core/sound.c::snd_register_device` — registers
 /// each ALSA device node in the devtmpfs/udev namespace.
 pub fn register_devfs_snd() {
-    let dir = alloc::sync::Arc::new(DevSndDir) as alloc::sync::Arc<dyn narf_filesystem::DirOps>;
+    let dir =
+        narf_lib::sync::shared_arc(DevSndDir) as alloc::sync::Arc<dyn narf_filesystem::DirOps>;
     narf_filesystem::register_snd_dir(dir);
 }
 

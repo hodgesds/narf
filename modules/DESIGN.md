@@ -330,7 +330,8 @@ from the CPU (ath11k) also has `narf_pci_identity`, `narf_msi_enable` /
 (Link Control's ASPM field only) and `narf_dma_alloc_mapped` (a coherent
 buffer under an address limit, with its CPU mapping — see the
 [DMA safety decision](DATAPATH_ABI_DESIGN.md#dma-safety-the-load-bearing-decision)),
-plus the device-independent `narf_udelay`, `narf_random_bytes`,
+plus the device-independent `narf_udelay`, `narf_preempt_disable` /
+`narf_preempt_enable`, `narf_sleep_lock_begin` / `_end` / `_wait`, `narf_random_bytes`,
 `narf_smbios_read`, `narf_firmware_signed` and `narf_module_param`. Each is
 additive and goes through the same CRC/whole-table hash and cap-at-resolution
 gates.

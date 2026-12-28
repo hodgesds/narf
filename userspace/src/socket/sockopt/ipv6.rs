@@ -19,6 +19,15 @@ impl SocketFile {
                 narf_net::tcp::core::set_pmtudisc6(id, val as u32);
             }
         }
+        if name == IPV6_ADDRFORM {
+            if short || val != i32::from(AF_INET) {
+                return Some(EINVAL_R);
+            }
+            return Some(
+                self.ipv6_addrform()
+                    .map_or_else(SocketOpResult::Err, |()| OK),
+            );
+        }
         let mut o = self.options.lock();
         let r = match name {
             super::IPV6_UNICAST_HOPS => {
@@ -412,7 +421,8 @@ impl SocketFile {
             }
             super::IPV6_UNICAST_HOPS => {
                 if o.ipv6_unicast_hops < 0 {
-                    IPV6_DEFAULT_HOPLIMIT
+                    use narf_lib::sysctl::ipv6::{all, Key};
+                    all(self.net_ns_id(), Key::HopLimit)
                 } else {
                     o.ipv6_unicast_hops
                 }

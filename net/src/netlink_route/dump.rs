@@ -34,8 +34,8 @@ use super::devices::{self, Device, Numbers};
 use super::link_ops::{LinkNet, LinkNets};
 use super::nsid::{self, net_by_id_capable};
 use super::{
-    append_attr, build_error, build_newaddr, build_newaddr_v6, build_newlink, build_newneigh,
-    build_newroute, build_qdisc_messages, build_route_v6, build_tclass_messages,
+    append_attr, build_error, build_ifaddr6, build_newaddr, build_newaddr_v6, build_newlink,
+    build_newneigh, build_newroute, build_qdisc_messages, build_route_v6, build_tclass_messages,
     builtin_loopback_ipv6, frame_message, nlmsg_align, parse_hdr, push_rtattr, rta_align, rule,
     Hop6, LinkInfo, NeighInfo, Node6, AF_INET, AF_INET6, EAFNOSUPPORT, EINVAL, ENODEV, ENOENT,
     EOPNOTSUPP, NLMSG_HDRLEN, NLM_F_MULTI, NTF_ROUTER, NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE,
@@ -44,6 +44,7 @@ use super::{
     RTM_GETTCLASS, RTM_GETTFILTER, RTN_UNICAST,
 };
 
+use super::netconf::{self, RTM_GETNETCONF};
 use super::stats::{self, RTM_GETSTATS};
 use crate::fib_rules;
 use crate::iface::walk::{base_seq, Counted};
@@ -582,6 +583,8 @@ enum Table {
     Nsid,
     /// `rtnl_stats_dump`.
     Stats,
+    /// `inet6_netconf_dump_devconf`, which `rtnl_dump_all` runs too.
+    Netconf6,
 }
 
 /// The `rtnl_msg_handlers[family][type].dumpit` table for the families
@@ -615,6 +618,7 @@ fn registered(msg_type: u16, family: u8) -> Option<&'static [Table]> {
         (RTM_GETNEXTHOP, 0 | AF_INET | AF_INET6) => &[Table::Nexthop],
         (RTM_GETNSID, 0) => &[Table::Nsid],
         (RTM_GETSTATS, 0) => &[Table::Stats],
+        (RTM_GETNETCONF, 0 | AF_INET6) => &[Table::Netconf6],
         _ => return None,
     })
 }
@@ -643,6 +647,7 @@ pub fn is_dump_type(msg_type: u16) -> bool {
             | RTM_GETNEXTHOP
             | RTM_GETNSID
             | RTM_GETSTATS
+            | RTM_GETNETCONF
     )
 }
 
@@ -828,15 +833,17 @@ impl Walk for Listing {
     }
 
     fn done_apart(&self) -> bool {
-        !matches!(
-            self.tables,
+        match self.tables {
             [Table::Addr6
-                | Table::Route6
-                | Table::Neigh
-                | Table::Rule
-                | Table::Stats
-                | Table::Nexthop]
-        )
+            | Table::Route6
+            | Table::Neigh
+            | Table::Rule
+            | Table::Stats
+            | Table::Nexthop] => false,
+            // With `PF_UNSPEC` it is `rtnl_dump_all`.
+            [Table::Netconf6] => self.family != AF_INET6,
+            _ => true,
+        }
     }
 }
 
@@ -877,6 +884,7 @@ impl Table {
             Self::Nexthop => dump_nexthop(d),
             Self::Nsid => dump_nsid(d),
             Self::Stats => dump_stats(d),
+            Self::Netconf6 => dump_netconf6(d),
         }
     }
 }
@@ -1123,6 +1131,37 @@ fn dump_stats(d: &mut Dump<'_>) -> Result<(), i32> {
     result
 }
 
+/// `inet6_netconf_dump_devconf`: the settings of each device, and then those for all
+/// and for new ones. Whether the devices changed meanwhile is not told of.
+fn dump_netconf6(d: &mut Dump<'_>) -> Result<(), i32> {
+    /// `sizeof(struct netconfmsg)`.
+    const NETCONFMSG_LEN: usize = 1;
+    if d.strict {
+        if !has_payload(d.req, NETCONFMSG_LEN) {
+            d.cb.extack
+                .set("ipv6: Invalid header for netconf dump request");
+            return Err(EINVAL);
+        }
+        if has_attrs(d.req, NETCONFMSG_LEN) {
+            d.cb.extack
+                .set("ipv6: Invalid data after header in netconf dump request");
+            return Err(EINVAL);
+        }
+    }
+    let (net_ns_id, seq) = (d.net_ns_id, d.seq);
+    d.for_each_device(|d, device| {
+        let place = netconf::Place::Device(device.name());
+        let message = netconf::dumped(net_ns_id, place, device.ifindex() as i32, seq);
+        d.push(message, 0)
+    })?;
+    let rest = [
+        (netconf::Place::All, netconf::NETCONFA_IFINDEX_ALL),
+        (netconf::Place::Default, netconf::NETCONFA_IFINDEX_DEFAULT),
+    ];
+    let messages = rest.map(|(place, ifindex)| netconf::dumped(net_ns_id, place, ifindex, seq));
+    d.push_rest(messages.into_iter(), 0)
+}
+
 /// `inet6_valid_dump_ifinfo`, the strict-only validator of
 /// `inet6_dump_ifinfo`.
 fn dump_inet6_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
@@ -1142,10 +1181,8 @@ fn dump_inet6_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
             return Err(EINVAL);
         }
     }
-    // LINUX-GAP: inet6_fill_ifinfo emits AF_INET6 RTM_NEWLINK messages with
-    // IFLA_PROTINFO (IFLA_INET6_*); NARF emits its AF_UNSPEC link shape.
     d.for_each_device(|d, device| {
-        let message = build_newlink(&d.link(device), d.seq, 0, d.net_admin);
+        let message = super::inet6_link::fill_ifinfo(&d.link(device), d.seq, NLM_F_MULTI);
         d.push(message, 0)
     })
 }
@@ -1337,14 +1374,10 @@ fn dump_addr6(d: &mut Dump<'_>) -> Result<(), i32> {
             }
         }
     }
-    // A namespace's own `lo` holds `::1` only while it is up
-    // (`addrconf_notify` → `init_loopback` on NETDEV_UP, `addrconf_ifdown`
-    // on NETDEV_DOWN); the initial namespace's `lo` is always up.
     let net = d.net();
-    let loopback_up = net == 0 || crate::iface::namespace_loopback(net).is_none_or(|lo| lo.up);
     d.cb.seq = base_seq(net, Counted::Ipv6);
     if !d.place.begun {
-        if loopback_up && (ifindex == 0 || ifindex == 1) {
+        if crate::ipv6::addrs::has_loopback(net) && (ifindex == 0 || ifindex == 1) {
             let message = build_newaddr_v6(&builtin_loopback_ipv6(), 1, d.seq, 0);
             d.push_target(message, flags, IFA_TARGET_NETNSID)?;
         }
@@ -1359,13 +1392,14 @@ fn dump_addr6(d: &mut Dump<'_>) -> Result<(), i32> {
             d.cb.seq = base_seq(net, Counted::Ipv6);
             return Ok(());
         }
-        for (at, addr) in addrs {
+        for (at, ifa) in addrs {
+            let addr = &ifa.addr;
             let shown = numbers.of(&addr.iface).filter(|number| {
                 addr.state != crate::ipv6::addrs::AddrState::Invalid
                     && (ifindex == 0 || ifindex == *number)
             });
             if let Some(number) = shown {
-                let message = build_newaddr_v6(&addr, number, d.seq, 0);
+                let message = build_ifaddr6(&ifa, number, d.seq, 0);
                 d.push_target(message, flags, IFA_TARGET_NETNSID)?;
             }
             (d.place.index, d.place.last) = (at, Some(addr.addr));
@@ -2218,25 +2252,55 @@ static ADDRLABELS: narf_lib::sync::IrqSafeSpinLock<AddrLabelTables> =
     narf_lib::sync::IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
 
 /// Linux's default label table (`ip6addrlbl_init_table`).
-fn addrlabel_defaults() -> narf_lib::tcb_arena::TcbVec<AddrLabel> {
-    let of = |bytes: &[u8], prefixlen: u8, label: u32| {
-        let mut prefix = [0u8; 16];
-        prefix[..bytes.len()].copy_from_slice(bytes);
-        (prefix, prefixlen, label)
-    };
-    vec![
-        of(&[], 0, 1),                        // ::/0
-        of(&[0xfc], 7, 5),                    // fc00::/7
-        of(&[0xfe, 0xc0], 10, 11),            // fec0::/10
-        of(&[0x20, 0x02], 16, 2),             // 2002::/16
-        of(&[0x3f, 0xfe], 16, 12),            // 3ffe::/16
-        of(&[0x20, 0x01], 32, 6),             // 2001::/32
-        of(&[0x20, 0x01, 0x00, 0x10], 28, 7), // 2001:10::/28
-        of(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff], 96, 4),
-        of(&[], 96, 3), // ::/96
-        of(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 128, 0),
+static ADDRLABEL_DEFAULTS: [AddrLabel; 10] = {
+    /// The prefix that begins with the words `a` and `b` and goes on with zeros.
+    const fn of(a: u16, b: u16, prefixlen: u8, label: u32) -> AddrLabel {
+        let prefix = core::net::Ipv6Addr::new(a, b, 0, 0, 0, 0, 0, 0);
+        (prefix.octets(), prefixlen, label)
+    }
+    let v4_mapped = core::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0);
+    [
+        of(0, 0, 0, 1),            // ::/0
+        of(0xfc00, 0, 7, 5),       // fc00::/7
+        of(0xfec0, 0, 10, 11),     // fec0::/10
+        of(0x2002, 0, 16, 2),      // 2002::/16
+        of(0x3ffe, 0, 16, 12),     // 3ffe::/16
+        of(0x2001, 0, 32, 6),      // 2001::/32
+        of(0x2001, 0x0010, 28, 7), // 2001:10::/28
+        (v4_mapped.octets(), 96, 4),
+        of(0, 0, 96, 3), // ::/96
+        (crate::ipv6::addrs::LOOPBACK, 128, 0),
     ]
-    .into()
+};
+
+fn addrlabel_defaults() -> narf_lib::tcb_arena::TcbVec<AddrLabel> {
+    ADDRLABEL_DEFAULTS.into()
+}
+
+/// `ipv6_addr_label`: the label of the longest prefix that `addr` is in. A destination and
+/// a good source for it have the same (RFC 6724 §5). A namespace whose table nobody has
+/// asked for has the defaults.
+/// LINUX-GAP: a label for one device alone (`ifal_index`).
+pub(crate) fn addrlabel_of(net_ns_id: u64, addr: &[u8; 16]) -> u32 {
+    /// `IPV6_ADDR_LABEL_DEFAULT`.
+    const NO_LABEL: u32 = u32::MAX;
+    let tables = ADDRLABELS.lock();
+    let entries: &[AddrLabel] = match tables.get(&net_ns_id) {
+        Some(table) => table,
+        None => &ADDRLABEL_DEFAULTS,
+    };
+    entries
+        .iter()
+        .filter(|(prefix, len, _)| crate::ipv6::route::match_prefix(addr, prefix, *len))
+        .max_by_key(|(_, len, _)| *len)
+        .map_or(NO_LABEL, |(_, _, label)| *label)
+}
+
+/// `ip6addrlbl_net_exit`: namespace `net_ns_id` ended.
+pub(crate) fn addrlabel_remove_namespace(net_ns_id: u64) {
+    let table = ADDRLABELS.lock().remove(&net_ns_id);
+    // Freed without the lock.
+    drop(table);
 }
 
 /// The address-label table of a namespace, seeded with the defaults
@@ -2250,8 +2314,13 @@ fn addrlabel_table(net_ns_id: u64) -> Vec<AddrLabel> {
         .into()
 }
 
+/// How many labels a namespace other than the initial one can have: each choice of a
+/// source looks through them, with interrupts off.
+const MAX_ADDRLABELS: usize = 64;
+
 /// `ip6addrlbl_add` / `ip6addrlbl_del`: one entry of the table.
 pub fn addrlabel_apply(net_ns_id: u64, request: &[u8], add: bool) -> Result<(), i32> {
+    const ENOBUFS: i32 = 105;
     if !has_payload(request, IFADDRLBLMSG_LEN) || request[NLMSG_HDRLEN] != AF_INET6 {
         return Err(EINVAL);
     }
@@ -2283,11 +2352,13 @@ pub fn addrlabel_apply(net_ns_id: u64, request: &[u8], add: bool) -> Result<(), 
     let entries = tables.entry(net_ns_id).or_insert_with(addrlabel_defaults);
     if add {
         let label = label.ok_or(EINVAL)?;
+        let full = net_ns_id != 0 && entries.len() >= MAX_ADDRLABELS;
         match entries
             .iter_mut()
             .find(|(p, len, _)| *p == prefix && *len == prefixlen)
         {
             Some(entry) => entry.2 = label,
+            None if full => return Err(ENOBUFS),
             None => entries.push((prefix, prefixlen, label)),
         }
         Ok(())

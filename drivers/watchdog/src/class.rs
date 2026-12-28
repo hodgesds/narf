@@ -123,7 +123,8 @@ pub trait WatchdogDevice: Send + Sync + Debug {
 }
 
 /// Register a watchdog device and publish `/dev/watchdog<N>`. The name must
-/// be unique; duplicate names silently replace the previous entry.
+/// be unique; duplicate names silently replace the previous entry. `dev` is
+/// shared memory (`narf_lib::sync::shared_arc`).
 pub fn register_watchdog(dev: Arc<dyn WatchdogDevice>) {
     dev::register(dev);
 }

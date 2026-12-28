@@ -261,8 +261,7 @@ pub fn register_msr_driver() -> narf_init::InitResult {
         description: "Intel CPU core temperature",
         bus_loc: "msr",
     });
-    use alloc::sync::Arc;
-    registry::register_device(Arc::new(Coretemp::new(tjmax, 0)));
+    registry::register_device(narf_lib::sync::shared_arc(Coretemp::new(tjmax, 0)));
     narf_init::InitResult::Ok
 }
 

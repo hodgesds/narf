@@ -610,7 +610,8 @@ fn drop_stale_registration() {
     // Unpublish the node, then wait for a handler that may still use it.
     KBD_NODE_PTR.swap(core::ptr::null_mut(), Ordering::SeqCst);
     synchronize_port_irqs();
-    if let Some(id) = KBD_EVDEV_ID.lock().take() {
+    let id = KBD_EVDEV_ID.lock().take();
+    if let Some(id) = id {
         ROUTER.unregister_device(id);
     }
     *KBD_EVDEV_NODE.lock() = None;
