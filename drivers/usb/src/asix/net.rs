@@ -33,6 +33,7 @@ use narf_lib::tcb_arena::{TcbArc, TcbVec};
 
 use narf_drivers_net_core::publish::{self, IfName, LinkSample};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::waker_list::WakerList;
 use narf_net::iface::{self, DeviceConfig, DeviceControl};
 use narf_net::nic::{
     Diagnostic, LinkKsettings, LinkKsettingsSet, NicControl, Pause, SettingsBounds, WolInfo,
@@ -84,22 +85,18 @@ pub fn errno(e: AsixError) -> i32 {
 
 /// The tasks to wake when something changes.
 #[derive(Debug)]
-struct Wakers(IrqSafeSpinLock<Vec<Waker>>);
+struct Wakers(WakerList);
 
 impl Wakers {
     const fn new() -> Self {
-        Self(IrqSafeSpinLock::new(Vec::new()))
+        Self(WakerList::new())
     }
     fn add(&self, waker: &Waker) {
-        let mut all = self.0.lock();
-        if !all.iter().any(|w| w.will_wake(waker)) {
-            all.push(waker.clone());
-        }
+        self.0.add(waker);
     }
     /// Wake them all. Call after the change is there to be seen.
     fn wake(&self) {
-        let all = core::mem::take(&mut *self.0.lock());
-        all.into_iter().for_each(Waker::wake);
+        self.0.wake_all();
     }
     /// Wait until `ready` has something; `None` at the time `until`.
     async fn wait<T>(

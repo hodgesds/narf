@@ -7,11 +7,14 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::device_timer::DeviceTimer;
 use crate::timer::{
     self, add_timer_on, calc_wheel_index, del_timer, del_timer_sync, jiffies, mod_timer, TimerList,
     LVL_DEPTH, TIMER_DEFERRABLE, TIMER_PINNED,
@@ -335,3 +338,85 @@ kernel_test_in!(
     "time/timer",
     smoke_timer_raised_softirq_is_pending_not_next_event
 );
+
+/// The object of a [`DeviceTimer`].
+struct Device {
+    timer: DeviceTimer<Device>,
+    /// What the callback lets go of: the last reference but its own.
+    held: IrqSafeSpinLock<Option<Arc<Device>>>,
+    fired: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+}
+
+impl Device {
+    fn new(fired: &Arc<AtomicUsize>, dropped: &Arc<AtomicUsize>) -> Arc<Self> {
+        Arc::new_cyclic(|me| Device {
+            timer: DeviceTimer::new(me.clone(), Device::expired, TIMER_PINNED),
+            held: IrqSafeSpinLock::new(None),
+            fired: fired.clone(),
+            dropped: dropped.clone(),
+        })
+    }
+
+    fn expired(&self) {
+        self.fired.fetch_add(1, Ordering::AcqRel);
+        let held = self.held.lock().take();
+        drop(held);
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        self.dropped.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// A device timer fires once for each arm, goes with its object while it is
+/// queued, and may take the last reference to the object in its callback
+/// without waiting for itself.
+fn smoke_device_timer_goes_with_its_object() -> TestResult {
+    let fired = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let fires = |n| run_until(|| fired.load(Ordering::Acquire) >= n);
+
+    let device = Device::new(&fired, &dropped);
+    for n in 1..=2 {
+        device.timer.arm(jiffies() + 1);
+        if !fires(n) || device.timer.is_pending() {
+            return TestResult::Fail("a device timer did not fire once for its arm");
+        }
+    }
+    device.timer.arm(jiffies() + 60_000);
+    device.timer.arm_no_later(jiffies() + 120_000);
+    device.timer.stop_sync();
+    if device.timer.is_pending() {
+        return TestResult::Fail("a stopped device timer is still queued");
+    }
+
+    // Queued when the object goes away.
+    device.timer.arm(jiffies() + 1);
+    drop(device);
+    if dropped.load(Ordering::Acquire) != 1 {
+        return TestResult::Fail("a queued timer kept its object");
+    }
+    let past = jiffies() + 5;
+    run_until(|| jiffies() > past);
+    if fired.load(Ordering::Acquire) != 2 {
+        return TestResult::Fail("a timer fired after its object was dropped");
+    }
+
+    // The callback has the last reference.
+    let device = Device::new(&fired, &dropped);
+    let last = device.clone();
+    device.timer.arm(jiffies() + 1);
+    *last.held.lock() = Some(device);
+    drop(last);
+    if !fires(3) || dropped.load(Ordering::Acquire) != 2 {
+        return TestResult::Fail("the callback did not drop the last reference");
+    }
+    if Arc::strong_count(&fired) != 1 || Arc::strong_count(&dropped) != 1 {
+        return TestResult::Fail("a dropped object was not freed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("time/timer", smoke_device_timer_goes_with_its_object);

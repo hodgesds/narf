@@ -507,10 +507,7 @@ fn smoke_v6_ra_pio_slaac_global_addr() -> TestResult {
         preferred_lifetime_s: 604_800,
     };
 
-    let cfg = slaac::SlaacConfig {
-        privacy_extensions: false, // test stable addr only
-        ..Default::default()
-    };
+    let cfg = slaac::SlaacConfig::default();
 
     let addrs_generated = slaac::process_pio(IFACE, MAC, &pio, cfg, 0);
 
@@ -523,7 +520,7 @@ fn smoke_v6_ra_pio_slaac_global_addr() -> TestResult {
     let eui64 = addrs::eui64_from_mac(MAC);
     let expected = addrs::slaac_compose(&prefix, 64, &eui64);
 
-    let stable = match addrs_generated.iter().find(|a| !a.temporary) {
+    let stable = match addrs_generated.first() {
         Some(a) => a,
         None => return TestResult::Fail("no stable SLAAC address generated"),
     };
@@ -1198,10 +1195,7 @@ fn smoke_v6_proc_if_inet6_reflects_slaac() -> TestResult {
         valid_lifetime_s: 2_592_000,
         preferred_lifetime_s: 604_800,
     };
-    let cfg = slaac::SlaacConfig {
-        privacy_extensions: false,
-        ..Default::default()
-    };
+    let cfg = slaac::SlaacConfig::default();
     slaac::process_pio(IFACE, MAC, &pio, cfg, 0);
 
     let eui64 = addrs::eui64_from_mac(MAC);
@@ -2972,7 +2966,9 @@ fn smoke_v6_loopback_addresses_only_on_lo() -> TestResult {
 kernel_test_in!("net/ipv6_e2e", smoke_v6_loopback_addresses_only_on_lo);
 
 /// `tcp_check_req` for an IPv6 listener: only the acknowledgement of our
-/// initial sequence number plus one completes the handshake.
+/// initial sequence number plus one completes the handshake. The same goes
+/// for one answered with a SYN cookie, which until then takes no place in the
+/// listener's SYN queue (`cookie_v6_check`).
 fn smoke_v6_half_open_child_takes_only_the_exact_ack() -> TestResult {
     use crate::pkt_tcp::{FLAG_ACK, FLAG_RST, FLAG_SYN};
     const IFACE: &str = "v6e2e-ack";
@@ -3001,8 +2997,8 @@ fn smoke_v6_half_open_child_takes_only_the_exact_ack() -> TestResult {
     };
     let _ = crate::tcp::core::set_port_sharing(listener, sharing);
     // Inject one segment; the `(flags, sequence)` of each one sent back.
-    let exchange = |seq, ack, flags| -> Vec<(u8, u32)> {
-        let packet = tcp6_packet(peer, local, 51_301, seq, ack, flags);
+    let exchange = |port, seq, ack, flags| -> Vec<(u8, u32)> {
+        let packet = tcp6_packet(peer, local, port, seq, ack, flags);
         ipv6_stack::rx_frame(IFACE, &packet);
         drain_v6()
             .iter()
@@ -3020,7 +3016,7 @@ fn smoke_v6_half_open_child_takes_only_the_exact_ack() -> TestResult {
     };
 
     let result = (|| {
-        let replies = exchange(100, 0, FLAG_SYN);
+        let replies = exchange(51_301, 100, 0, FLAG_SYN);
         let [(flags, iss)] = replies[..] else {
             return TestResult::Fail("setup: expected one SYN-ACK");
         };
@@ -3029,15 +3025,15 @@ fn smoke_v6_half_open_child_takes_only_the_exact_ack() -> TestResult {
         }
         for off in [0, 2, 0x4000_0000, 0xffff_ffff] {
             let ack = iss.wrapping_add(off);
-            if exchange(101, ack, FLAG_ACK) != [(FLAG_RST, ack)] {
+            if exchange(51_301, 101, ack, FLAG_ACK) != [(FLAG_RST, ack)] {
                 return TestResult::Fail("a wrong acknowledgement was not answered with its reset");
             }
             if crate::tcp::core::listen_has_pending(listener) {
                 return TestResult::Fail("a wrong acknowledgement completed the handshake");
             }
         }
-        let _ = exchange(101, iss.wrapping_add(1), FLAG_ACK);
-        if !crate::tcp::core::listen_has_pending(listener) {
+        let _ = exchange(51_301, 101, iss.wrapping_add(1), FLAG_ACK);
+        if !matches!(crate::tcp::core::accept(listener), Ok(Some(_))) {
             return TestResult::Fail("the exact acknowledgement did not complete the handshake");
         }
         let addr = crate::tcp::port_users::LocalAddr::V6(local);
@@ -3047,8 +3043,44 @@ fn smoke_v6_half_open_child_takes_only_the_exact_ack() -> TestResult {
         if !has_port || !crate::tcp::port_users::is_bound(0, TCP6_PORT) {
             return TestResult::Fail("a passive connection does not have its listener's port");
         }
+
+        narf_lib::sysctl::ipv4::TCP_SYNCOOKIES.store(2, Ordering::Relaxed);
+        let replies = exchange(51_302, 700, 0, FLAG_SYN);
+        let [(flags, cookie)] = replies[..] else {
+            return TestResult::Fail("expected one SYN-ACK with a cookie");
+        };
+        let half_open = crate::tcp::core::__with_tcb(listener, |t| t.syn_queue_len);
+        if flags != FLAG_SYN | FLAG_ACK || half_open != Some(0) {
+            return TestResult::Fail("a cookie SYN-ACK left something in the SYN queue");
+        }
+        let ack = cookie.wrapping_add(0x101);
+        if exchange(51_302, 701, ack, FLAG_ACK) != [(FLAG_RST, ack)] {
+            return TestResult::Fail("an ACK that returns no cookie was not reset");
+        }
+        let _ = exchange(51_302, 701, cookie.wrapping_add(1), FLAG_ACK);
+        let child = match crate::tcp::core::accept(listener) {
+            Ok(Some(child)) => child,
+            _ => return TestResult::Fail("the returned cookie did not open a connection"),
+        };
+        let ends = crate::tcp::core::endpoints6(child);
+        if ends != Some((local, TCP6_PORT, peer, 51_302)) {
+            return TestResult::Fail("the connection a cookie opened has the wrong ends");
+        }
+        if crate::tcp::core::__with_tcb(child, |t| t.opts.peer_mss) != Some(1_220) {
+            return TestResult::Fail("a SYN without an MSS did not stand for 1220 bytes");
+        }
+        let mut users = 0;
+        let others = crate::tcp::port_users::any(0, TCP6_PORT, |user| {
+            users += 1;
+            user.addr != addr || user.sharing != sharing
+        });
+        if users != 2 || others {
+            return TestResult::Fail("the connection a cookie opened has no share of the port");
+        }
         TestResult::Pass
     })();
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    crate::tcp::core::remove_namespace(0);
     crate::tcp::core::remove_tcb(listener);
     crate::ipv6::route::remove(&PREFIX, 64, IFACE);
     ndp::neigh_remove(IFACE, &peer);
@@ -3917,7 +3949,7 @@ fn smoke_v6_waiting_packets_meet_the_hooks_once() -> TestResult {
             return Err("want each output hook to see the SYN once, and one SYN sent");
         }
         crate::tcp::core::__reset_for_test();
-        set_device(hosts.iface, Key::Forwarding, 1);
+        set_device(hosts.iface, Key::ForceForwarding, 1);
         let Some((met, packets)) = waits(&forward) else {
             return Err("a packet in transit did not wait for the next router");
         };

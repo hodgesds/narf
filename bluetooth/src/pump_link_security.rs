@@ -381,8 +381,7 @@ impl PumpCore {
             Some(session) if session.authenticated() => BT_SECURITY_FIPS,
             Some(_) => BT_SECURITY_MEDIUM,
             None => self
-                .bonds
-                .lookup(&conn.peer_addr)
+                .bond_of(conn_idx)
                 .map_or(BT_SECURITY_MEDIUM, crate::bond_store::Bond::sec_level),
         }
     }
@@ -464,13 +463,13 @@ impl PumpCore {
     /// that userspace loaded comes with its length.
     fn learn_key(&mut self, conn_idx: usize) {
         let level = self.key_level(conn_idx);
+        let bonded_size = self.bond_of(conn_idx).map(|b| b.key_size);
         let conn = &mut self.connections[conn_idx];
         conn.cipher.sec_level = level;
         if conn.le {
             let paired_here = conn.smp.as_ref().is_some_and(SmpSession::keys_the_link);
-            let bond = self.bonds.lookup(&conn.peer_addr);
-            conn.cipher.key_size = Some(match bond {
-                Some(b) if !paired_here => b.key_size,
+            conn.cipher.key_size = Some(match bonded_size {
+                Some(size) if !paired_here => size,
                 _ => FULL_KEY_SIZE,
             });
             return;
@@ -808,6 +807,7 @@ impl PumpCore {
                 ]
             })
             .flatten()
+            .chain(self.next_address_change())
             .min()
     }
 
@@ -815,6 +815,7 @@ impl PumpCore {
     /// `smp_timeout`), and close channels whose link has been without
     /// encryption for too long (`l2cap_chan_timeout`).
     pub(super) fn run_link_timeouts(&mut self) {
+        self.change_address();
         for conn_idx in 0..self.connections.len() {
             let conn = &mut self.connections[conn_idx];
             let handle = conn.handle;
@@ -923,8 +924,7 @@ impl PumpCore {
         // also in place of a weaker key; otherwise the two pair, again if
         // need be.
         if self
-            .bonds
-            .lookup(&peer)
+            .bond_of(conn_idx)
             .is_some_and(|b| b.sec_level() >= level)
         {
             return self.start_from_bond(conn_idx);

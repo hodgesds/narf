@@ -176,6 +176,7 @@ use narf_capabilities::{Cap, CapError, CapOp, Write};
 use narf_ipc::{channel, Consumer, Producer};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::{TcbArc, TcbVec};
+use narf_lib::waker_list::WakerList;
 use narf_net::{Frame, OffloadCapabilities, TxMeta, RX_RING_N, TX_RING_N};
 
 const STOPPED: u8 = 0;
@@ -448,7 +449,7 @@ pub struct Igc {
     /// Tasks parked until the device goes away (`until_removed`): the
     /// receive pumps and the transmit consumer, which otherwise sleep on
     /// their interrupt or ring alone.
-    removal_wakers: IrqSafeSpinLock<Vec<core::task::Waker>>,
+    removal_wakers: WakerList,
     /// The maintenance worker while it sleeps out its watchdog period, and
     /// whether something asked for a pass sooner (an admin or recovery
     /// request, a TX timestamp, the link-change interrupt) — Linux's
@@ -589,12 +590,7 @@ impl Igc {
             if self.removed.load(Ordering::Acquire) {
                 return core::task::Poll::Ready(None);
             }
-            {
-                let mut w = self.removal_wakers.lock();
-                if !w.iter().any(|w| w.will_wake(cx.waker())) {
-                    w.push(cx.waker().clone());
-                }
-            }
+            self.removal_wakers.add(cx.waker());
             // Registered before the re-check: `remove` sets the flag, then
             // wakes every registered waiter.
             if self.removed.load(Ordering::Acquire) {
@@ -663,10 +659,7 @@ impl Igc {
 
     /// Wake every task parked in [`Self::until_removed`].
     pub(crate) fn wake_removal_waiters(&self) {
-        let wakers = core::mem::take(&mut *self.removal_wakers.lock());
-        for w in wakers {
-            w.wake();
-        }
+        self.removal_wakers.wake_all();
     }
 
     /// Initialize a single exclusively owned PCI function.
@@ -785,7 +778,7 @@ impl Igc {
             ifname: crate::publish::IfName::new(),
             cookie: NEXT_COOKIE.fetch_add(1, Ordering::Relaxed),
             removed: AtomicBool::new(false),
-            removal_wakers: IrqSafeSpinLock::new(Vec::new()),
+            removal_wakers: WakerList::new(),
             maint_waker: IrqSafeSpinLock::new(None),
             maint_kicked: AtomicBool::new(false),
             admin_up: AtomicBool::new(true),

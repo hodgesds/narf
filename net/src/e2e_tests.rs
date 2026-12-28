@@ -3836,7 +3836,7 @@ fn smoke_somaxconn_clamps_listen_backlog() -> TestResult {
 
     let backlog_of = |id: u32| core::lookup_tcb(id).map(|t| t.lock().backlog);
 
-    // Default somaxconn is 128, so an absurd backlog lands there.
+    // Default somaxconn is 4096, so an absurd backlog lands there.
     let big = match core::listen(RT_LOCAL_IP, 22101, 9999) {
         Ok(id) => id,
         Err(_) => return TestResult::Fail("listen failed"),
@@ -3863,7 +3863,7 @@ fn smoke_somaxconn_clamps_listen_backlog() -> TestResult {
         let _ = core::close(id);
     }
 
-    if clamped_default != Some(128) {
+    if clamped_default != Some(4096) {
         return TestResult::Fail("backlog not clamped to the default somaxconn");
     }
     if untouched != Some(5) {

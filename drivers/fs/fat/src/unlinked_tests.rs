@@ -221,7 +221,7 @@ fn smoke_fat_removed_open_directory_has_no_names() -> TestResult {
         // The one that replaced it leaves nothing behind.
         if before.is_none()
             || free(&volume) != before
-            || !done(poll_once(root.syncfs()))
+            || !done(wait_rcu(root.syncfs()))
             || free_on_device(&device) != before.map(|free| (free, true))
         {
             return TestResult::Fail("a removed directory kept its cluster");
@@ -245,14 +245,14 @@ fn smoke_fat_unmount_frees_what_a_dentry_holds() -> TestResult {
     let Some(file) = write_new(&*root, "F", 3 * CLUSTER, b'f') else {
         return TestResult::Fail("could not write the file");
     };
-    if !done(poll_once(root.unlink("F"))) || !done(poll_once(root.syncfs())) {
+    if !done(poll_once(root.unlink("F"))) || !done(wait_rcu(root.syncfs())) {
         return TestResult::Fail("unlink or syncfs failed");
     }
     if free_on_device(&device).map(|(free, _)| free + 3) != before {
         return TestResult::Fail("syncfs freed a file that is open");
     }
     volume.kill_sb();
-    if !done(poll_once(root.syncfs()))
+    if !done(wait_rcu(root.syncfs()))
         || before.is_none()
         || free_on_device(&device) != before.map(|free| (free, true))
     {
@@ -267,7 +267,7 @@ fn smoke_fat_unmount_frees_what_a_dentry_holds() -> TestResult {
         return TestResult::Fail("a node of the freed file reads another one");
     }
     drop(file);
-    if !done(poll_once(root.syncfs())) || !holds(&*next, all, b'n') || free(&volume) != Some(0) {
+    if !done(wait_rcu(root.syncfs())) || !holds(&*next, all, b'n') || free(&volume) != Some(0) {
         return TestResult::Fail("a cluster was freed twice");
     }
     TestResult::Pass

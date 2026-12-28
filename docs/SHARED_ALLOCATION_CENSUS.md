@@ -207,6 +207,31 @@ claim made here. Structures the closed work unit never
 touches stay denied in the closed scope rather than being
 made readable through the TCB key.
 
+## Timers and waits
+
+A task that sleeps, waits or defers a free enters something into a structure
+that every CPU and every domain follows: the timer queues, a wait list, the RCU
+retirement lists. What it enters is shared, whichever domain the task runs in:
+
+| Structure | Entry | Where it comes from |
+|---|---|---|
+| hrtimer queue, timer wheel | the timer of a sleep or timeout (`SleepHandle`, `TimeoutHandle`) | `Box<_, SharedAlloc>` |
+| timer wheel | a driver's own timer | `narf_time::device_timer::DeviceTimer` |
+| timer wheel, workqueues | an object that embeds a timer or a delayed work (network, writeback, devfreq, Wi-Fi watchdog) | made in `with_shared_alloc` |
+| `narf_lib::mutex::Mutex`, `Readiness`/`WaitQueue` | the waiters | the TCB arena, or a shared-allocation window for the map |
+| a list of wakers of a driver | the wakers | `narf_lib::waker_list::WakerList`, or `TcbVec`/`TcbDeque` where the list has more in it |
+| RCU retirement lists | the header, with the object behind it | made in `with_shared_alloc` |
+| block layer stage | the entry of a request, with its wakers | made in `with_shared_alloc` |
+
+A timer callback runs in the round of whatever task is on the CPU, so what it
+allocates is shared as well: both expiry paths open the window around it.
+
+A new driver uses `DeviceTimer` and `WakerList` rather than a `TimerList` or a
+`Vec<Waker>` of its own. Besides the allocation they settle the two ways in
+which such code deadlocked: waiting for a timer callback inside that callback
+(the last reference to the device went away there), and waking or dropping a
+waker with the list locked.
+
 ## No-gaps follow-up (same PR, redispatch)
 
 - `TcbArc`/`TcbBox`/`TcbWeak` are `?Sized` with unsize
