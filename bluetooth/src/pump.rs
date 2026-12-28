@@ -17780,7 +17780,6 @@ mod tests {
     const MGMT_OP_USER_PASSKEY_REPLY: u16 = 0x001e;
     const MGMT_OP_ADD_REMOTE_OOB_DATA: u16 = 0x0021;
     const MGMT_EV_CMD_COMPLETE: u16 = 0x0001;
-    const MGMT_EV_CMD_STATUS: u16 = 0x0002;
     const MGMT_EV_USER_CONFIRM_REQUEST: u16 = 0x000f;
     const MGMT_EV_USER_PASSKEY_REQUEST: u16 = 0x0010;
     const MGMT_EV_PASSKEY_NOTIFY: u16 = 0x0017;
@@ -17867,19 +17866,15 @@ mod tests {
         {
             return fail("mgmt power-on failed");
         }
-        // PAIR_DEVICE via mgmt: Command Status (SUCCESS) now — the
-        // pairing runs async and completes on the event sink.
+        // PAIR_DEVICE via mgmt: no answer now — the pairing runs
+        // async and completes on the event sink.
         let mut pair_params = [0u8; 8];
         pair_params[..6].copy_from_slice(&SMP888_PEER6);
         pair_params[6] = 0x01; // LE public
         pair_params[7] = 0x03; // NoInputNoOutput
         let pair = crate::mgmt::handle(&mgmt_frame(MGMT_OP_PAIR_DEVICE, 0, &pair_params));
-        if pair.len() != 1
-            || u16::from_le_bytes([pair[0][0], pair[0][1]]) != MGMT_EV_CMD_STATUS
-            || u16::from_le_bytes([pair[0][6], pair[0][7]]) != MGMT_OP_PAIR_DEVICE
-            || pair[0][8] != 0
-        {
-            return fail("mgmt PAIR_DEVICE did not return Command Status SUCCESS");
+        if !pair.is_empty() {
+            return fail("mgmt PAIR_DEVICE was answered before the pairing ended");
         }
         let _ = pump_once(0);
         let frames = fake.sent_acl_frames();
@@ -18204,12 +18199,8 @@ mod tests {
         pair_params[6] = 0x01; // LE public
         pair_params[7] = io_cap;
         let pair = crate::mgmt::handle(&mgmt_frame(MGMT_OP_PAIR_DEVICE, 0, &pair_params));
-        if pair.len() != 1
-            || u16::from_le_bytes([pair[0][0], pair[0][1]]) != MGMT_EV_CMD_STATUS
-            || u16::from_le_bytes([pair[0][6], pair[0][7]]) != MGMT_OP_PAIR_DEVICE
-            || pair[0][8] != 0
-        {
-            return Err("mgmt PAIR_DEVICE did not return Command Status SUCCESS");
+        if !pair.is_empty() {
+            return Err("mgmt PAIR_DEVICE was answered before the pairing ended");
         }
         Ok(())
     }

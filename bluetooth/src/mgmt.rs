@@ -1275,34 +1275,39 @@ fn disconnect_device(index: u16, params: &[u8]) -> Vec<Vec<u8>> {
     }
 }
 
-/// PAIR_DEVICE (0x0019): `addr (6) + type (1) + io_cap (1)`.
-/// Powered-only; LE setting off → REJECTED. BR/EDR goes to
+/// PAIR_DEVICE (0x0019, Linux `pair_device`): `addr (6) + type (1) +
+/// io_cap (1)`. Powered-only; LE setting off → REJECTED. BR/EDR goes to
 /// [`pair_device_bredr`]. The io_cap temporarily overrides the controller's
 /// SET_IO_CAPABILITY value for this one pairing (mgmt-api) and is
 /// what the SMP initiator advertises — any of the five §3.5.1
 /// values is accepted, so MITM methods (Numeric Comparison,
 /// Passkey Entry) are reachable, not just Just Works (#818). A
 /// peer that is not connected is NOT_CONNECTED. A bonded peer is
-/// ALREADY_PAIRED. Success is asynchronous per mgmt(7): the reply
-/// is Command Status now, and the Command Complete arrives via
-/// [`pairing_complete`] when the SMP session ends.
-fn pair_device(index: u16, params: &[u8]) -> Vec<u8> {
+/// ALREADY_PAIRED. A refusal is a Command Complete that echoes the address.
+/// A pairing that starts is not answered here: its one answer is the
+/// Command Complete of [`pairing_complete`], when it ends.
+fn pair_device(index: u16, params: &[u8]) -> Vec<Vec<u8>> {
     if (index as usize) >= controller::controller_count() {
-        return cmd_status(index, OP_PAIR_DEVICE, STATUS_INVALID_INDEX);
+        return alloc::vec![cmd_status(index, OP_PAIR_DEVICE, STATUS_INVALID_INDEX)];
     }
     if params.len() < 8 {
-        return cmd_status(index, OP_PAIR_DEVICE, STATUS_INVALID_PARAMS);
+        return alloc::vec![cmd_status(index, OP_PAIR_DEVICE, STATUS_INVALID_PARAMS)];
     }
+    match pair_device_start(index, params) {
+        Ok(()) => Vec::new(),
+        Err(status) => alloc::vec![cmd_complete(index, OP_PAIR_DEVICE, status, &params[..7])],
+    }
+}
+
+/// Start the pairing [`pair_device`] is about, or say why not.
+fn pair_device_start(index: u16, params: &[u8]) -> Result<(), u8> {
     let addr_type = params[6];
     let io_cap = params[7];
-    if addr_type != ADDR_BREDR && addr_type != ADDR_LE_PUBLIC && addr_type != ADDR_LE_RANDOM {
-        return cmd_status(index, OP_PAIR_DEVICE, STATUS_INVALID_PARAMS);
-    }
-    if crate::smp::IoCapability::from_u8(io_cap).is_none() {
-        return cmd_status(index, OP_PAIR_DEVICE, STATUS_INVALID_PARAMS);
+    if addr_type > ADDR_LE_RANDOM || crate::smp::IoCapability::from_u8(io_cap).is_none() {
+        return Err(STATUS_INVALID_PARAMS);
     }
     if current_settings(index) & SETTING_POWERED == 0 {
-        return cmd_status(index, OP_PAIR_DEVICE, STATUS_NOT_POWERED);
+        return Err(STATUS_NOT_POWERED);
     }
     // An LE peer that is known here goes by its identity (Linux
     // `hci_bdaddr_is_paired`, `hci_connect_le`).
@@ -1313,91 +1318,73 @@ fn pair_device(index: u16, params: &[u8]) -> Vec<u8> {
         blocked_key = peer;
         blocked_key[0] += ADDR_LE_PUBLIC;
     }
-    // BLOCK_DEVICE enforcement: Linux refuses pairing with a
-    // blocked peer (hci_bdaddr_is_blocked in pair_device).
+    // BLOCK_DEVICE enforcement: no link comes up with a blocked peer, so
+    // there is none to pair.
     if is_blocked(index, &blocked_key) {
-        return cmd_status(index, OP_PAIR_DEVICE, STATUS_REJECTED);
+        return Err(STATUS_REJECTED);
     }
     if addr_type == ADDR_BREDR {
         return pair_device_bredr(index, params, io_cap);
     }
+    if crate::pump::has_bond(index as usize, &peer).ok_or(STATUS_FAILED)? {
+        return Err(STATUS_ALREADY_PAIRED);
+    }
     if current_settings(index) & SETTING_LE == 0 {
-        return cmd_status(index, OP_PAIR_DEVICE, STATUS_REJECTED);
+        return Err(STATUS_REJECTED);
     }
-    match crate::pump::has_bond(index as usize, &peer) {
-        Some(true) => return cmd_status(index, OP_PAIR_DEVICE, STATUS_ALREADY_PAIRED),
-        None => return cmd_status(index, OP_PAIR_DEVICE, STATUS_FAILED),
-        Some(false) => {}
-    }
-    // The SMP initiator takes a connection handle: resolve the
-    // peer first. A peer with no live connection is NOT_CONNECTED
-    // (mgmt pairs an existing connection; connect-then-pair is a
-    // remainder).
-    let conns = match crate::pump::connections(index as usize) {
-        Some(conns) => conns,
-        None => return cmd_status(index, OP_PAIR_DEVICE, STATUS_FAILED),
-    };
-    let Some(handle) = conns.iter().find(|c| c.peer_addr == peer).map(|c| c.handle) else {
-        return cmd_status(index, OP_PAIR_DEVICE, STATUS_NOT_CONNECTED);
-    };
+    // The link to the peer over LE: one over BR/EDR to the same public
+    // address is another.
+    let handle = connection_handle(index, &peer, true).ok_or(STATUS_NOT_CONNECTED)?;
     match crate::pump::smp_initiate_pairing_with_io(index as usize, handle, io_cap) {
         Some(Ok(())) => {
             PENDING_PAIR.lock().insert((index, peer));
-            cmd_status(index, OP_PAIR_DEVICE, STATUS_SUCCESS)
+            Ok(())
         }
-        Some(Err(crate::pump::SmpInitiateError::AlreadyPairing)) => {
-            cmd_status(index, OP_PAIR_DEVICE, STATUS_BUSY)
-        }
-        Some(Err(crate::pump::SmpInitiateError::UnknownHandle)) => {
-            // Raced: the connection dropped between the snapshot
-            // and the initiation.
-            cmd_status(index, OP_PAIR_DEVICE, STATUS_NOT_CONNECTED)
-        }
-        Some(Err(crate::pump::SmpInitiateError::NotLe)) => {
-            cmd_status(index, OP_PAIR_DEVICE, STATUS_NOT_SUPPORTED)
-        }
-        Some(Err(crate::pump::SmpInitiateError::InvalidIoCap)) => {
-            // Unreachable from here: io_cap was validated against
-            // `IoCapability::from_u8` above, but the pump refuses
-            // out-of-range bytes with this error.
-            cmd_status(index, OP_PAIR_DEVICE, STATUS_INVALID_PARAMS)
-        }
-        Some(Err(crate::pump::SmpInitiateError::NoRoom)) => {
-            cmd_status(index, OP_PAIR_DEVICE, STATUS_NO_RESOURCES)
-        }
-        None => cmd_status(index, OP_PAIR_DEVICE, STATUS_FAILED),
+        Some(Err(crate::pump::SmpInitiateError::AlreadyPairing)) => Err(STATUS_BUSY),
+        // Raced: the connection dropped between the snapshot and the
+        // initiation.
+        Some(Err(crate::pump::SmpInitiateError::UnknownHandle)) => Err(STATUS_NOT_CONNECTED),
+        Some(Err(crate::pump::SmpInitiateError::NotLe)) => Err(STATUS_NOT_SUPPORTED),
+        // Unreachable from here: io_cap was validated against
+        // `IoCapability::from_u8` above, but the pump refuses
+        // out-of-range bytes with this error.
+        Some(Err(crate::pump::SmpInitiateError::InvalidIoCap)) => Err(STATUS_INVALID_PARAMS),
+        Some(Err(crate::pump::SmpInitiateError::NoRoom)) => Err(STATUS_NO_RESOURCES),
+        None => Err(STATUS_FAILED),
     }
 }
 
 /// PAIR_DEVICE for a BR/EDR peer (Linux `pair_device` with
-/// `BDADDR_BREDR`): refused when BR/EDR is off, when a link key is
-/// already held (ALREADY_PAIRED, as Linux checks `hci_bdaddr_is_paired`)
-/// or a pairing with the peer is already pending (BUSY). Otherwise
-/// the pump authenticates the link, paging the peer first when no
-/// link is up, and switches encryption on; the Command Complete
+/// `BDADDR_BREDR`): refused when a link key is
+/// already held (ALREADY_PAIRED, as Linux checks `hci_bdaddr_is_paired`),
+/// when BR/EDR is off or the address is this side's own (REJECTED, Linux
+/// `hci_connect_acl`), or a pairing with the peer is already pending
+/// (BUSY). Otherwise the pump authenticates the link, paging the peer first
+/// when no link is up, and switches encryption on; the Command Complete
 /// follows through [`bredr_pairing_complete`].
-fn pair_device_bredr(index: u16, params: &[u8], io_cap: u8) -> Vec<u8> {
-    if current_settings(index) & SETTING_BREDR == 0 {
-        return cmd_status(index, OP_PAIR_DEVICE, STATUS_NOT_SUPPORTED);
-    }
+fn pair_device_bredr(index: u16, params: &[u8], io_cap: u8) -> Result<(), u8> {
     let mut bd = [0u8; 6];
     bd.copy_from_slice(&params[..6]);
     if link_key(index, &bd).is_some() {
-        return cmd_status(index, OP_PAIR_DEVICE, STATUS_ALREADY_PAIRED);
+        return Err(STATUS_ALREADY_PAIRED);
     }
-    if PENDING_PAIR_BREDR.lock().contains(&(index, bd)) {
-        return cmd_status(index, OP_PAIR_DEVICE, STATUS_BUSY);
+    if current_settings(index) & SETTING_BREDR == 0
+        || controller(index).is_some_and(|c| c.info().bd_addr == bd)
+    {
+        return Err(STATUS_REJECTED);
     }
     // Insert before the pump runs so a completion it reports
     // synchronously still finds the pending entry.
-    PENDING_PAIR_BREDR.lock().insert((index, bd));
+    if !PENDING_PAIR_BREDR.lock().insert((index, bd)) {
+        return Err(STATUS_BUSY);
+    }
     let status = match crate::pump::classic_pair(index as usize, bd, io_cap) {
-        Some(Ok(())) => return cmd_status(index, OP_PAIR_DEVICE, STATUS_SUCCESS),
+        Some(Ok(())) => return Ok(()),
         Some(Err(crate::pump::ClassicPairError::Busy)) => STATUS_BUSY,
         Some(Err(crate::pump::ClassicPairError::Transport)) | None => STATUS_FAILED,
     };
     PENDING_PAIR_BREDR.lock().remove(&(index, bd));
-    cmd_status(index, OP_PAIR_DEVICE, status)
+    Err(status)
 }
 
 /// CANCEL_PAIR_DEVICE (0x001a): `addr (6) + type (1)` (BlueZ
@@ -1461,11 +1448,7 @@ fn cancel_pair_device(index: u16, params: &[u8]) -> Vec<u8> {
     // pending pairing as DISCONNECTED and dropped the entry, so
     // a missing connection here is unreachable in practice; the
     // NOT_CONNECTED is defensive, mirroring PAIR_DEVICE.
-    let handle = match crate::pump::connections(index as usize) {
-        Some(conns) => conns.iter().find(|c| c.peer_addr == peer).map(|c| c.handle),
-        None => None,
-    };
-    let Some(handle) = handle else {
+    let Some(handle) = connection_handle(index, &peer, true) else {
         return cmd_status(index, OP_CANCEL_PAIR_DEVICE, STATUS_NOT_CONNECTED);
     };
     match crate::pump::smp_cancel_pairing(index as usize, handle) {
@@ -1506,33 +1489,31 @@ fn unpair_device(index: u16, params: &[u8]) -> Vec<u8> {
     }
     let addr_type = params[6];
     let disconnect = params[7];
-    if addr_type != ADDR_BREDR && addr_type != ADDR_LE_PUBLIC && addr_type != ADDR_LE_RANDOM {
-        return cmd_status(index, OP_UNPAIR_DEVICE, STATUS_INVALID_PARAMS);
-    }
-    if disconnect > 1 {
-        return cmd_status(index, OP_UNPAIR_DEVICE, STATUS_INVALID_PARAMS);
+    let mut addr_info = [0u8; 7];
+    addr_info.copy_from_slice(&params[..7]);
+    let refuse = |status| cmd_complete(index, OP_UNPAIR_DEVICE, status, &addr_info);
+    if addr_type > ADDR_LE_RANDOM || disconnect > 1 {
+        return refuse(STATUS_INVALID_PARAMS);
     }
     if current_settings(index) & SETTING_POWERED == 0 {
-        return cmd_status(index, OP_UNPAIR_DEVICE, STATUS_NOT_POWERED);
+        return refuse(STATUS_NOT_POWERED);
     }
     // The LE bond store is keyed by `[hci_addr_type, addr]`; BR/EDR
     // bonds are link keys in [`LINK_KEYS`]. A BR/EDR unpair forgets
     // only the link key and never touches an LE bond for the same
     // address.
     let is_le = addr_type != ADDR_BREDR;
-    let mut addr_info = [0u8; 7];
-    addr_info.copy_from_slice(&params[..7]);
     let peer = le_peer_key(addr_type, &params[..6]);
     let paired = if is_le {
         match crate::pump::unpair(index as usize, &peer) {
             Some(paired) => paired,
-            None => return cmd_status(index, OP_UNPAIR_DEVICE, STATUS_FAILED),
+            None => return refuse(STATUS_FAILED),
         }
     } else {
         forget_link_key(index, &peer[1..7].try_into().unwrap_or([0; 6]))
     };
     if !paired {
-        return cmd_complete(index, OP_UNPAIR_DEVICE, STATUS_NOT_PAIRED, &addr_info);
+        return refuse(STATUS_NOT_PAIRED);
     }
     let handle = connection_handle(index, &peer, is_le);
     if is_le {
@@ -1541,21 +1522,10 @@ fn unpair_device(index: u16, params: &[u8]) -> Vec<u8> {
             crate::autoconnect::forget_peer(index as usize, &peer);
         }
     }
+    // The keys are gone whatever comes of the link (Linux
+    // `unpair_device_sync`).
     if let Some(handle) = handle.filter(|_| disconnect == 1) {
-        match crate::pump::disconnect(index as usize, handle) {
-            // Also when the connection dropped since the lookup, or is
-            // on its way down already.
-            Some(
-                Ok(())
-                | Err(
-                    crate::pump::DisconnectError::UnknownHandle
-                    | crate::pump::DisconnectError::AlreadyDisconnecting,
-                ),
-            ) => {}
-            Some(Err(crate::pump::DisconnectError::Transport)) | None => {
-                return cmd_status(index, OP_UNPAIR_DEVICE, STATUS_FAILED);
-            }
-        }
+        let _ = crate::pump::disconnect(index as usize, handle);
     }
     narf_filesystem::bluetooth::publish_mgmt_event(&device_unpaired(index, &addr_info));
     cmd_complete(index, OP_UNPAIR_DEVICE, STATUS_SUCCESS, &addr_info)
@@ -4739,7 +4709,7 @@ fn handle_inner(command: &[u8], trusted: bool) -> Vec<Vec<u8>> {
         OP_PIN_CODE_REPLY => alloc::vec![pin_code_reply(index, opcode, params)],
         OP_PIN_CODE_NEG_REPLY => alloc::vec![pin_code_reply(index, opcode, params)],
         OP_SET_IO_CAPABILITY => alloc::vec![set_io_capability(index, params)],
-        OP_PAIR_DEVICE => alloc::vec![pair_device(index, params)],
+        OP_PAIR_DEVICE => pair_device(index, params),
         OP_CANCEL_PAIR_DEVICE => alloc::vec![cancel_pair_device(index, params)],
         OP_UNPAIR_DEVICE => alloc::vec![unpair_device(index, params)],
         OP_USER_CONFIRM_REPLY => alloc::vec![user_confirm_reply(index, opcode, params)],
@@ -5190,7 +5160,7 @@ mod tests {
         pair.push(ADDR_LE_PUBLIC);
         pair.push(0x03); // NoInputNoOutput
         let r = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &pair));
-        if !is_cmd_status(&r, OP_PAIR_DEVICE, STATUS_REJECTED) {
+        if !is_cmd_complete(&r, OP_PAIR_DEVICE, STATUS_REJECTED) {
             return TestResult::Fail("PAIR_DEVICE to blocked peer must be REJECTED");
         }
         // GET_CONN_INFO powered, no link: NOT_CONNECTED + echo + 127s.
@@ -6422,24 +6392,25 @@ mod tests {
         pair_params[6] = 0x01; // LE public
         pair_params[7] = 0x03; // NoInputNoOutput
         let np = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &pair_params));
-        let np_ok = is_cmd_status(&np, OP_PAIR_DEVICE, STATUS_NOT_POWERED);
+        let np_ok = is_cmd_complete(&np, OP_PAIR_DEVICE, STATUS_NOT_POWERED)
+            && np[0][9..] == pair_params[..7];
         let powered = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
         let conns = handle(&mgmt_cmd(OP_GET_CONNECTIONS, index, &[]));
         let conns_empty = is_cmd_complete(&conns, OP_GET_CONNECTIONS, STATUS_SUCCESS)
             && u16::from_le_bytes([conns[0][9], conns[0][10]]) == 0;
         let nc = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &pair_params));
-        let nc_ok = is_cmd_status(&nc, OP_PAIR_DEVICE, STATUS_NOT_CONNECTED);
+        let nc_ok = is_cmd_complete(&nc, OP_PAIR_DEVICE, STATUS_NOT_CONNECTED);
         let mut bredr_params = pair_params;
         bredr_params[6] = 0x00;
         bredr_params[7] = 0x05; // not an IO capability
         let br = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &bredr_params));
-        let br_ok = is_cmd_status(&br, OP_PAIR_DEVICE, STATUS_INVALID_PARAMS);
+        let br_ok = is_cmd_complete(&br, OP_PAIR_DEVICE, STATUS_INVALID_PARAMS);
         let mut mitm_params = pair_params;
         mitm_params[7] = 0x01; // DisplayYesNo — accepted now (#818):
                                // without a connection the pairing cannot start, so the
                                // refusal is NOT_CONNECTED, not NOT_SUPPORTED.
         let mitm = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &mitm_params));
-        let mitm_ok = is_cmd_status(&mitm, OP_PAIR_DEVICE, STATUS_NOT_CONNECTED);
+        let mitm_ok = is_cmd_complete(&mitm, OP_PAIR_DEVICE, STATUS_NOT_CONNECTED);
         let mut unpair_params = [0u8; 8];
         unpair_params[..6].copy_from_slice(&peer6);
         unpair_params[6] = 0x01;
@@ -6456,9 +6427,9 @@ mod tests {
             && conns[0][17] == 0x01;
         CAPTURED.lock().clear();
         let pair = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &pair_params));
-        let pair_ok = is_cmd_status(&pair, OP_PAIR_DEVICE, STATUS_SUCCESS);
+        let pair_ok = pair.is_empty();
         let pair2 = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &pair_params));
-        let pair_busy = is_cmd_status(&pair2, OP_PAIR_DEVICE, STATUS_BUSY);
+        let pair_busy = is_cmd_complete(&pair2, OP_PAIR_DEVICE, STATUS_BUSY);
         let mut unpair_disc = unpair_params;
         unpair_disc[7] = 0x01;
         let ud = handle(&mgmt_cmd(OP_UNPAIR_DEVICE, index, &unpair_disc));
@@ -6726,9 +6697,9 @@ mod tests {
         pair_params[7] = 0x03; // NoInputNoOutput
         CAPTURED.lock().clear();
         let pair = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &pair_params));
-        let pair_ok = is_cmd_status(&pair, OP_PAIR_DEVICE, STATUS_SUCCESS);
+        let pair_ok = pair.is_empty();
         let pair2 = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &pair_params));
-        let pair_busy = is_cmd_status(&pair2, OP_PAIR_DEVICE, STATUS_BUSY);
+        let pair_busy = is_cmd_complete(&pair2, OP_PAIR_DEVICE, STATUS_BUSY);
         // Cancel the in-flight pairing: Command Complete SUCCESS
         // echoing addr(6) + type(1), and the pending PAIR_DEVICE
         // completes with CANCELLED on the event sink.
@@ -6750,7 +6721,7 @@ mod tests {
         let cancel2 = handle(&mgmt_cmd(OP_CANCEL_PAIR_DEVICE, index, &cancel_params));
         let cancel2_ok = is_cmd_status(&cancel2, OP_CANCEL_PAIR_DEVICE, STATUS_INVALID_PARAMS);
         let pair3 = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &pair_params));
-        let pair3_ok = is_cmd_status(&pair3, OP_PAIR_DEVICE, STATUS_SUCCESS);
+        let pair3_ok = pair3.is_empty();
         let cancel3 = handle(&mgmt_cmd(OP_CANCEL_PAIR_DEVICE, index, &cancel_params));
         let cancel3_ok = is_cmd_complete(&cancel3, OP_CANCEL_PAIR_DEVICE, STATUS_SUCCESS);
         crate::pump::test_entropy::clear();
@@ -6784,6 +6755,47 @@ mod tests {
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_cancel_pair_device);
 
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_pair_unpair_and_get_connections);
+
+    /// Every refusal of PAIR_DEVICE and UNPAIR_DEVICE is a Command Complete
+    /// with the address it is about, and the link to the same public
+    /// address over the other transport is not taken for the peer's.
+    fn smoke_mgmt_pair_refusals_echo_the_address() -> TestResult {
+        let own = [0x0F, 0x0E, 0x0D, 0x0C, 0x0B, 0x0A];
+        let (lt, index) = setup_controller(controller::ControllerInfo {
+            bd_addr: own,
+            ..controller::ControllerInfo::default()
+        });
+        let ask = |opcode, addr: [u8; 6], kind, last| {
+            let mut params = addr.to_vec();
+            params.extend_from_slice(&[kind, last]);
+            let r = handle(&mgmt_cmd(opcode, index, &params));
+            let echoed = r.len() == 1 && r[0].len() == 16 && r[0][9..] == params[..7];
+            let complete = echoed && u16::from_le_bytes([r[0][0], r[0][1]]) == EV_CMD_COMPLETE;
+            complete.then(|| r[0][8])
+        };
+        let peer = [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
+        let mut ok = ask(OP_UNPAIR_DEVICE, peer, 0x01, 0) == Some(STATUS_NOT_POWERED)
+            && power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
+        for opcode in [OP_PAIR_DEVICE, OP_UNPAIR_DEVICE] {
+            ok &= ask(opcode, peer, 0x03, 0) == Some(STATUS_INVALID_PARAMS);
+            ok &= ask(opcode, peer, 0x01, 5) == Some(STATUS_INVALID_PARAMS);
+        }
+        ok &= ask(OP_PAIR_DEVICE, own, ADDR_BREDR, 3) == Some(STATUS_REJECTED);
+        // A BR/EDR link to the address is none over LE.
+        feed(&lt, index, bredr_conn_complete(0, 0x0029, &peer));
+        let over_le = ask(OP_PAIR_DEVICE, peer, ADDR_LE_PUBLIC, 3);
+        set_setting_bit(index, SETTING_BREDR, false);
+        ok &= ask(OP_PAIR_DEVICE, peer, ADDR_BREDR, 3) == Some(STATUS_REJECTED);
+        cleanup_mgmt();
+        if !ok {
+            return TestResult::Fail("a refusal did not echo the address with its status");
+        }
+        if over_le != Some(STATUS_NOT_CONNECTED) {
+            return TestResult::Fail("a BR/EDR link was taken for the LE peer's");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_pair_refusals_echo_the_address);
 
     /// #1527: mgmt DISCONNECT tears a connection down by
     /// handle. The command is async: no immediate reply, HCI
@@ -8628,10 +8640,10 @@ mod tests {
         feed(&lt, index, bredr_conn_complete(0, 0x0015, &bd));
         let params = bd_then(&bd, &[0x00, 0x03]);
         let r = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &params));
-        let started = is_cmd_status(&r, OP_PAIR_DEVICE, STATUS_SUCCESS)
-            && sent_last(&lt, op::HCI_AUTHENTICATION_REQUESTED, &[0x15, 0x00]);
+        let started =
+            r.is_empty() && sent_last(&lt, op::HCI_AUTHENTICATION_REQUESTED, &[0x15, 0x00]);
         let r2 = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &params));
-        let busy = is_cmd_status(&r2, OP_PAIR_DEVICE, STATUS_BUSY);
+        let busy = is_cmd_complete(&r2, OP_PAIR_DEVICE, STATUS_BUSY);
         feed(
             &lt,
             index,
@@ -8660,7 +8672,7 @@ mod tests {
                 && e[9..] == addr[..]
         });
         let r3 = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &params));
-        let already = is_cmd_status(&r3, OP_PAIR_DEVICE, STATUS_ALREADY_PAIRED);
+        let already = is_cmd_complete(&r3, OP_PAIR_DEVICE, STATUS_ALREADY_PAIRED);
         let un = handle(&mgmt_cmd(
             OP_UNPAIR_DEVICE,
             index,
@@ -8765,7 +8777,7 @@ mod tests {
             index,
             &bd_then(&bd, &[0x00, 0x03]),
         ));
-        let paged = is_cmd_status(&r, OP_PAIR_DEVICE, STATUS_SUCCESS)
+        let paged = r.is_empty()
             && last_sent(&lt).is_some_and(|(o, p)| {
                 o == op::HCI_CREATE_CONNECTION && p.len() >= 6 && p[..6] == bd[..]
             });
@@ -8782,7 +8794,7 @@ mod tests {
             index,
             &bd_then(&bd, &[0x00, 0x03]),
         ));
-        let paged_again = is_cmd_status(&r2, OP_PAIR_DEVICE, STATUS_SUCCESS);
+        let paged_again = r2.is_empty();
         let c = handle(&mgmt_cmd(OP_CANCEL_PAIR_DEVICE, index, &addr));
         let cancel_ok = is_cmd_complete(&c, OP_CANCEL_PAIR_DEVICE, STATUS_SUCCESS);
         let cancelled = CAPTURED.lock().iter().any(|e| {
