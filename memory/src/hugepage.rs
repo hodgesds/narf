@@ -886,3 +886,14 @@ pub fn __forget_foreign_for_test(frame: HugeFrame) -> bool {
     hs.max_huge_pages = hs.max_huge_pages.saturating_sub(1);
     true
 }
+
+fn smoke_hugepage_pool_can_grow_under_its_lock() -> narf_kernel_test::TestResult {
+    match crate::tcb_arena::grows_under(|| POOL.lock()) {
+        narf_kernel_test::TestResult::Pass => crate::tcb_arena::grows_under(|| EXTRA_REFS.lock()),
+        other => other,
+    }
+}
+narf_kernel_test::kernel_test_in!(
+    "memory/tcb_arena",
+    smoke_hugepage_pool_can_grow_under_its_lock
+);

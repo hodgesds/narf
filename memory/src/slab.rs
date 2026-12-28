@@ -1977,6 +1977,7 @@ pub fn refill_atomic_reserve() {
             }
         }
     }
+    crate::tcb_arena::refill_reserve();
 }
 
 /// Atomic-reserve snapshot for diagnostics/tests:

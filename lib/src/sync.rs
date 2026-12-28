@@ -1090,10 +1090,14 @@ pub fn tcb_vec_reserve_outside_lock<T>(
                 // reserved; retry with the new length.
                 continue;
             }
+            // One hold for the move and the swap: a registry that is
+            // empty between two of them loses what a peer looks up or
+            // adds meanwhile. The spare has room, so nothing grows here.
+            spare.append(&mut guard);
             core::mem::replace(&mut *guard, spare)
         };
-        let mut guard = lock.lock();
-        guard.extend(old);
+        // The emptied old storage is freed with no lock held.
+        drop(old);
         return;
     }
 }
@@ -1991,5 +1995,30 @@ mod tests {
         let c: OnceLock<u32> = OnceLock::new();
         assert_eq!(*c.get_or_init(|| 3), 3);
         assert_eq!(*c.get_or_init(|| 4), 3); // init not rerun
+    }
+
+    /// Regression: the elements were moved in a second hold of the lock, so
+    /// another CPU found the registry empty in between.
+    #[test]
+    fn a_tcb_registry_is_never_empty_while_it_grows() {
+        use crate::tcb_arena::TcbVec;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let lock = IrqSafeSpinLock::new(TcbVec::<u32>::new());
+        lock.lock().extend([1, 2, 3]);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..12 {
+                    let more = lock.lock().capacity() + 1;
+                    super::tcb_vec_reserve_outside_lock(&lock, more);
+                }
+                done.store(true, Ordering::Release);
+            });
+            while !done.load(Ordering::Acquire) {
+                assert_eq!(lock.lock().as_slice(), [1, 2, 3]);
+            }
+        });
+        assert_eq!(lock.lock().as_slice(), [1, 2, 3]);
+        assert!(lock.lock().capacity() >= 4096);
     }
 }
