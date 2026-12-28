@@ -60,6 +60,10 @@ impl LaneTails {
 pub(crate) trait SchedJob {
     fn health(&self) -> &narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>;
     fn deps(&self) -> &[TcbArc<dyn narf_filesystem::DrmFence>];
+    /// The edit of the job's address space that goes before it, as Linux has
+    /// each job wait for `vm->last_update`. It takes as long as the jobs that
+    /// the edit waits for.
+    fn update(&self) -> Option<&crate::amdgpu_vm::Update>;
     fn order(&self) -> Option<&LaneOrder>;
 }
 
@@ -151,6 +155,11 @@ impl<T: SchedJob> SubmitQueue<T> {
         Ok(if spawn { owner } else { None })
     }
 
+    /// Whether no job is queued, or taken out and not yet emitted.
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().entities.is_empty()
+    }
+
     pub fn close(&self, error: FsError) {
         let wake = {
             let mut state = self.0.lock();
@@ -213,11 +222,26 @@ impl<T: SchedJob> SubmitQueue<T> {
                 {
                     continue;
                 }
-                if job.deps().iter().all(|f| f.is_signalled()) {
+                let made = match job.update().map(|update| update.made()) {
+                    Some(Some(Err(e))) => return Some((head, Err(e))),
+                    Some(None) => false,
+                    None | Some(Some(Ok(()))) => true,
+                };
+                let mut waits = !made;
+                let mut foreign = false;
+                for fence in job.deps().iter().filter(|f| !f.is_signalled()) {
+                    waits = true;
+                    foreign |= fence.driver_name() != "amdgpu";
+                }
+                if !waits {
                     return Some((head, Ok(())));
                 }
                 if let Err(e) = crate::amdgpu_gem::ensure_placement_live(card) {
                     return Some((head, Err(e)));
+                }
+                if !foreign {
+                    entry.deadline = None;
+                    continue;
                 }
                 if narf_time::monotonic_ns()
                     >= *entry.deadline.get_or_insert_with(super::dep_deadline)
@@ -349,6 +373,7 @@ mod tests {
         seq: usize,
         health: narf_lib::tcb_arena::TcbArc<Health>,
         deps: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
+        update: Option<TcbArc<crate::amdgpu_vm::Update>>,
         order: Option<LaneOrder>,
     }
     impl SchedJob for Job {
@@ -357,6 +382,9 @@ mod tests {
         }
         fn deps(&self) -> &[TcbArc<dyn narf_filesystem::DrmFence>] {
             &self.deps
+        }
+        fn update(&self) -> Option<&crate::amdgpu_vm::Update> {
+            self.update.as_deref()
         }
         fn order(&self) -> Option<&LaneOrder> {
             self.order.as_ref()
@@ -374,6 +402,7 @@ mod tests {
                 .into_iter()
                 .map(|g| g.clone() as TcbArc<dyn narf_filesystem::DrmFence>)
                 .collect(),
+            update: None,
             order: None,
         }
     }
@@ -422,6 +451,55 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/amdgpu_cs",
         amd_ready_entity_passes_blocked_head_and_preserves_fifo
+    );
+
+    /// `amdgpu_cs_vm_handling`: a job waits for the edit of its address space that
+    /// goes before it, for as long as that takes, and fails if the edit's card is
+    /// lost. The jobs of others pass it. The fence of another driver has a time
+    /// limit.
+    fn amd_job_waits_for_the_edit_before_it() -> TestResult {
+        use crate::amdgpu_vm::Update;
+        let q = SubmitQueue::new();
+        let a = narf_lib::tcb_arena::TcbArc::new(Health::default());
+        let b = narf_lib::tcb_arena::TcbArc::new(Health::default());
+        let limited = |ctx: &narf_lib::tcb_arena::TcbArc<Health>| {
+            let state = q.0.lock();
+            let jobs = state.entities.get(&(&**ctx as *const _ as usize));
+            jobs.and_then(|jobs| jobs.front())
+                .is_some_and(|entry| entry.deadline.is_some())
+        };
+        let (made, lost) = (Update::new(), Update::new());
+        for (seq, update) in [(1, &made), (2, &lost)] {
+            q.try_push(Job {
+                update: Some(update.clone()),
+                ..job(seq, &a, None)
+            })
+            .unwrap();
+        }
+        q.try_push(job(3, &b, None)).unwrap();
+        assert_eq!(emit(&q), 3);
+        let gate = TcbArc::new(Gate(AtomicBool::new(false)));
+        q.try_push(job(4, &b, Some(&gate))).unwrap();
+        assert!(poll(&q).is_pending());
+        assert!(!limited(&a) && limited(&b));
+        gate.0.store(true, Ordering::Release);
+        made.end_for_test(false);
+        let sequence = [emit(&q), emit(&q)];
+        assert!(sequence == [1, 4] || sequence == [4, 1]);
+        assert!(poll(&q).is_pending());
+        lost.end_for_test(true);
+        let mut next = core::pin::pin!(q.next(0xfeed_a411));
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Some((head, Err(FsError::NoDevice)))) = next.as_mut().poll(&mut cx) else {
+            return TestResult::Fail("a job behind an edit that failed ran");
+        };
+        assert_eq!(head.job().seq, 2);
+        head.disarm();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu_cs",
+        amd_job_waits_for_the_edit_before_it
     );
 
     struct TestEngine {

@@ -146,7 +146,8 @@ impl Submitter for Instant {
 fn submit_with_user_fence(card: u32, gem: &GemState, fence_bo: u32) -> (Result<u64, FsError>, u64) {
     let vm = crate::amdgpu_vm::VmState::new();
     let ctxs = crate::amdgpu_ctx::CtxState::new();
-    let syncobjs = narf_lib::sync::IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new());
+    let syncobjs =
+        narf_lib::sync::SharedRegistryLock::new(crate::drm::syncobj::SyncObjTable::new());
     let ib_bo = create(gem, 4096, uapi::AMDGPU_GEM_DOMAIN_GTT as u64);
     // GEM_VA MAP the IB buffer at a high VA, as radeonsi does.
     let mut va = [0u8; 40];

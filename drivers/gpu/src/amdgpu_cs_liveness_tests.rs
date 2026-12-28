@@ -54,7 +54,8 @@ fn cs_wait_errors_survive_engine_replacement_and_unregistration() -> TestResult 
     let gem = crate::amdgpu_gem::GemState::new();
     let ctx = crate::amdgpu_ctx::CtxState::new();
     let id = ctx.alloc(0).unwrap();
-    let syncobjs = narf_lib::sync::IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new());
+    let syncobjs =
+        narf_lib::sync::SharedRegistryLock::new(crate::drm::syncobj::SyncObjTable::new());
     let lists = crate::amdgpu_bo_list::BoListTable::new();
     let open = CsOpen {
         vm: &vm,
