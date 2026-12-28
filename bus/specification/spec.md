@@ -410,7 +410,8 @@ every registered table and calls the first hit's probe with the full node
 path. A node binds once (recorded by path); a probe error leaves it unbound
 for a later walk. A bus core whose devices are not platform devices (SPI,
 serdev) registers a retry for its own deferred probes, which every
-`probe_all_dt` runs after the walk, also with no Devicetree; its devices
+`probe_all_dt` runs after the walk, also with no Devicetree. A PCI walk that
+bound a device runs them too (`driver_deferred_probe_trigger`). Its devices
 each hold a `probe_slot::ProbeSlot`, which loses no driver or provider that
 registers during a probe (`attach`, `retry`, `trigger`). Walks are
 idempotent, so each DT driver's

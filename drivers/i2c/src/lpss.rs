@@ -63,11 +63,12 @@ use narf_aml::resource::ResourceItem;
 use narf_bus::{BusDevice, BusDeviceCap, MatchKind, PciMatch};
 use narf_capabilities::{Cap, Write};
 use narf_lib::mutex::Mutex as AsyncMutex;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use narf_memory::PhysAddr;
+use narf_power::runtime_pm::{RuntimePmDevice, SchedulerEnv};
 
 use crate::dw::{DwRegs, MmioDwRegs};
-use crate::dw_pm::{AdapterSleep, DwPm, DwSleep};
+use crate::dw_pm::{self, AdapterSleep, DwPm, DwSleep, Power};
 use crate::{I2cBus, I2cError, I2cOp};
 
 // ── ACPI HIDs we recognise ─────────────────────────────────────────
@@ -188,7 +189,12 @@ pub struct LpssI2c<R = MmioDwRegs> {
     enabled: AtomicBool,
     /// Whether the system sleeps, which ends every transfer.
     sleep: AdapterSleep,
-    /// `priv_ctx`: the private registers during a sleep.
+    /// The runtime power management, once the probe has set it up.
+    runtime: OnceLock<Arc<RuntimePmDevice>>,
+    /// The power unit of a Bay Trail or Cherry Trail uses the bus too. Then the
+    /// controller stays on.
+    shared_with_punit: bool,
+    /// `priv_ctx`: the private registers while the controller is off.
     private: IrqSafeSpinLock<[u32; LPSS_PRIV_REG_COUNT]>,
     last_target: AtomicU8,
     /// DW core input clock in kHz for this controller's HID, when
@@ -279,6 +285,8 @@ impl<R: DwRegs> LpssI2c<R> {
             bus: AsyncMutex::new(()),
             enabled: AtomicBool::new(false),
             sleep: AdapterSleep::new(),
+            runtime: OnceLock::new(),
+            shared_with_punit: false,
             private: IrqSafeSpinLock::new([0; LPSS_PRIV_REG_COUNT]),
             last_target: AtomicU8::new(0xff),
             ic_clk_khz: None,
@@ -491,10 +499,6 @@ impl<R: DwRegs> LpssI2c<R> {
     }
 }
 
-/// How long a controller may take to answer after it was powered on. Linux waits
-/// for all of it (`acpi_lpss_d3_to_d0_delay`).
-const D3_TO_D0_MS: u64 = 10;
-
 impl<R: DwRegs> DwSleep for LpssI2c<R> {
     fn bus(&self) -> &AsyncMutex<()> {
         &self.bus
@@ -502,10 +506,16 @@ impl<R: DwRegs> DwSleep for LpssI2c<R> {
     fn sleep(&self) -> &AdapterSleep {
         &self.sleep
     }
+    fn runtime(&self) -> &OnceLock<Arc<RuntimePmDevice>> {
+        &self.runtime
+    }
     /// With `intel_lpss_suspend`: save the private registers, and put the
     /// controller into reset.
     fn stop(&self) {
-        crate::dw_pm::disable(&self.regs);
+        if self.shared_with_punit {
+            return;
+        }
+        dw_pm::disable(&self.regs);
         let mut private = self.private.lock();
         for (off, value) in private_registers().zip(private.iter_mut()) {
             // SAFETY: a private register of the controller's window; the caller
@@ -517,17 +527,13 @@ impl<R: DwRegs> DwSleep for LpssI2c<R> {
     }
     /// With `intel_lpss_resume`.
     fn start(&self) -> Result<(), I2cError> {
-        let answers = narf_scheduler::responsive_spin_until(
-            || self.probe_component_type().is_ok(),
-            narf_time::Deadline::after_ms(D3_TO_D0_MS),
-        );
-        if !answers {
-            return Err(I2cError::BadHardware);
-        }
-        for (off, value) in private_registers().zip(self.private.lock().iter()) {
-            // SAFETY: a private register of the controller's window, which
-            // nobody uses before the controller is enabled below.
-            unsafe { self.write32(off, *value) };
+        dw_pm::wait_powered(|| self.probe_component_type())?;
+        if !self.shared_with_punit {
+            for (off, value) in private_registers().zip(self.private.lock().iter()) {
+                // SAFETY: a private register of the controller's window, which
+                // nobody uses before the controller is enabled below.
+                unsafe { self.write32(off, *value) };
+            }
         }
         self.last_target.store(0xff, Ordering::Release);
         self.enable()
@@ -544,6 +550,8 @@ impl<R: DwRegs> I2cBus for LpssI2c<R> {
         if !self.enabled.load(Ordering::Acquire) {
             return Err(I2cError::BadHardware);
         }
+        self.sleep.check(&self.name)?;
+        let _active = dw_pm::active(self).await?;
         let _bus_guard = self.bus.lock().await;
         self.sleep.check(&self.name)?;
 
@@ -822,6 +830,10 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
         }
     };
 
+    // The ACPI PM domain powers the device on before the probe.
+    let power = Power::acpi(path);
+    power.up();
+
     let irq_vec = res.gsi.and_then(|gsi| try_route_irq(gsi, res.irq_flags));
 
     let mut driver = LpssI2c::with_regs(
@@ -863,13 +875,26 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     // i2c_dw_probe: `adap->dev.parent = dev->dev`, the controller's
     // platform device.
     driver.set_sysfs_parent(crate::adapter_parent::designware_parent(hid, path));
+    // i2c_dw_baytrail_probe_lock_support.
+    driver.shared_with_punit = narf_aml::eval::evaluate_object(&format!("{path}._SEM"), &[])
+        .is_ok_and(|shared| shared.as_integer() != 0);
     let driver = Arc::new(driver);
+    let rpm = dw_pm::enable_runtime(path, &driver, &power, Arc::new(SchedulerEnv));
+    if driver.shared_with_punit {
+        rpm.get_noresume();
+    }
+    dw_pm::publish_runtime(driver.parent.as_deref(), &rpm);
     let registered = crate::registry::register_unique(driver.clone());
-    let pm = DwPm {
+    let pm = Arc::new(DwPm {
         controller: driver,
-        acpi: Some(path.to_string()),
-    };
-    narf_power::device_pm::register_device_pm_ops(path, Arc::new(pm));
+        power,
+        // ACCESS_NO_IRQ_SUSPEND.
+        smart_suspend: !matches!(hid, "80860F41" | "808622C1"),
+        direct_complete: false,
+    });
+    narf_power::device_pm::register_device_pm_ops(path, pm.clone());
+    pm.register_async(path);
+    let _ = rpm.put();
     let _ = writeln!(
         narf_console::Writer,
         "  lpss-i2c: detected at MMIO={:#x}+{:#x} {} irq=GSI{}->v{} bus-speed={}",
@@ -998,17 +1023,33 @@ pub fn probe_pci(
         device.id.device,
         name
     );
+    let direct_complete = driver.companion.is_none();
     let driver = Arc::new(driver);
-    crate::registry::register_unique(driver.clone());
-    // The PCI layer saves the function and puts it into D3.
-    narf_power::pci_pm::register_pci_driver_pm(
+    // The PCI layer saves the function and puts it into D3, at run time too.
+    let runtime = narf_power::runtime_pm_pci::register_pci_device(
         &name,
-        narf_power::pci_pm::PciDevPm::new(cap, device),
-        Arc::new(DwPm {
-            controller: driver,
-            acpi: None,
-        }),
-    );
+        cap,
+        device,
+        dw_pm::runtime_ops(&driver, Power::default()),
+        None,
+        Arc::new(SchedulerEnv),
+    )
+    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    dw_pm::use_autosuspend(&*driver, &runtime.device);
+    crate::registry::register_unique(driver.clone());
+    let pci = narf_power::pci_pm::PciDevPm::new(cap, device);
+    narf_power::runtime_pm_pci::link_pci_dev_pm(&runtime, Some(&pci));
+    let pm = Arc::new(DwPm {
+        controller: driver,
+        power: Power::default(),
+        smart_suspend: direct_complete,
+        direct_complete,
+    });
+    narf_power::pci_pm::register_pci_driver_pm(&name, pci, pm.clone());
+    pm.register_async(&name);
+    // intel_lpss_pci_probe: pm_runtime_put and pm_runtime_allow.
+    let _ = runtime.device.put();
+    runtime.device.allow();
     Ok(())
 }
 

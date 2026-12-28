@@ -154,37 +154,50 @@ fn log(args: core::fmt::Arguments<'_>) {
     let _ = writeln!(narf_console::Writer, "i2c-designware-amdpsp: {args}");
 }
 
-/// The bus is managed for a controller already (`-EEXIST`).
+/// Why a controller with a shared bus gets no driver now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Taken;
+pub(crate) enum NotShared {
+    /// The PSP shares the bus of another controller already (`-EEXIST`).
+    Taken,
+    /// There is no PSP to ask yet (`-EPROBE_DEFER`).
+    NoPsp,
+}
 
 /// `i2c_dw_amdpsp_probe_lock_support` for a controller with
-/// `ARBITRATION_SEMAPHORE`. None if there is no PSP to ask: then the bus is not
-/// shared, as in a Linux without the driver of the PSP.
-pub(crate) fn probe(
-    name: &str,
-    bus: &Arc<AsyncMutex<()>>,
-) -> Result<Option<Arc<Arbitration>>, Taken> {
+/// `ARBITRATION_SEMAPHORE`.
+pub(crate) fn probe(name: &str, bus: &Arc<AsyncMutex<()>>) -> Result<Arc<Arbitration>, NotShared> {
     /// `psp_i2c_dev`.
     static MANAGED: AtomicBool = AtomicBool::new(false);
-    if MANAGED.load(Ordering::Acquire) {
-        return Err(Taken);
-    }
-    let Some(access) = platform_access::open() else {
-        log(format_args!("{name}: no PSP to share the bus with"));
-        return Ok(None);
-    };
+    manage(&MANAGED, open, name, bus)
+}
+
+/// The PSP of this machine, if it takes messages
+/// (`psp_check_platform_access_status`).
+fn open() -> Option<Box<dyn Psp>> {
+    let access = platform_access::open()?;
     let root = BusAddr::Pcie(PcieAddr::new(0, 0, 0, 0));
     let cezanne = narf_bus::devices()
         .iter()
         .any(|device| device.addr == root && device.id.device == CEZANNE_ROOT);
-    MANAGED.store(true, Ordering::Release);
-    log(format_args!("{name}: I2C bus managed by AMD PSP"));
-    let link = Link {
+    Some(Box::new(Link {
         access: AsyncMutex::new(access),
         doorbell: !cezanne,
-    };
-    Ok(Some(Arbitration::new(Box::new(link), name, bus)))
+    }))
+}
+
+fn manage(
+    managed: &AtomicBool,
+    open: impl FnOnce() -> Option<Box<dyn Psp>>,
+    name: &str,
+    bus: &Arc<AsyncMutex<()>>,
+) -> Result<Arc<Arbitration>, NotShared> {
+    if managed.load(Ordering::Acquire) {
+        return Err(NotShared::Taken);
+    }
+    let psp = open().ok_or(NotShared::NoPsp)?;
+    managed.store(true, Ordering::Release);
+    log(format_args!("{name}: I2C bus managed by AMD PSP"));
+    Ok(Arbitration::new(psp, name, bus))
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

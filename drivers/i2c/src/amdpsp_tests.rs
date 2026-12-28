@@ -7,7 +7,7 @@
 use super::*;
 use crate::amd_fch::AmdFchI2c;
 use crate::dw_model::{DwModel, VirtualTarget};
-use crate::dw_pm::DwPm;
+use crate::dw_pm::{DwPm, Power};
 use crate::{I2cBus, I2cError, I2cOp};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -203,7 +203,9 @@ fn smoke_amdpsp_sleep_gives_the_bus_back() -> TestResult {
         let rig = Rig::new(false, &[])?;
         let pm = DwPm {
             controller: rig.bus.clone(),
-            acpi: None,
+            power: Power::default(),
+            smart_suspend: true,
+            direct_complete: false,
         };
         rig.store(1)?;
         pm.suspend_late().map_err(|_| "the suspend failed")?;
@@ -243,3 +245,30 @@ fn smoke_psp_mailbox_in_recovery_is_busy() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers-i2c", smoke_psp_mailbox_in_recovery_is_busy);
+
+/// A PSP that says yes to everything.
+struct Willing;
+impl Psp for Willing {
+    fn request(&self, _request: Request) -> Result<(), PlatformAccessError> {
+        Ok(())
+    }
+}
+
+/// `i2c_dw_amdpsp_probe_lock_support`: without a PSP the controller has to wait,
+/// and takes nothing. Only one controller gets the PSP.
+fn smoke_amdpsp_probe_waits_for_the_psp() -> TestResult {
+    let managed = AtomicBool::new(false);
+    let bus = Arc::new(AsyncMutex::new(()));
+    let probe = |psp: Option<Box<dyn Psp>>| manage(&managed, || psp, "smoke", &bus).map(|_| ());
+    if probe(None) != Err(NotShared::NoPsp) || managed.load(Ordering::Acquire) {
+        return TestResult::Fail("a controller went on without its PSP");
+    }
+    if probe(Some(Box::new(Willing))) != Ok(()) {
+        return TestResult::Fail("a second probe did not find the PSP");
+    }
+    if probe(Some(Box::new(Willing))) != Err(NotShared::Taken) {
+        return TestResult::Fail("two controllers share their bus with the PSP");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers-i2c", smoke_amdpsp_probe_waits_for_the_psp);
