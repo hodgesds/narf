@@ -1037,11 +1037,12 @@ polling, transmits and ethtool out until the device is back. A driver that
 answers `Nic::wake_on_lan` gets the two ethtool operations and the wake flag of
 its function (`module_wake.rs`). `atheros.ko`, `forcedeth.ko`, `i40e.ko`,
 `igb.ko`, `mlx4_en.ko`, `mlx5_core.ko`, `rtl8139.ko`, `tg3.ko` and `vmxnet3.ko`
-do it. A driver with a datapath of its own, `igc.ko` or `ixgbe.ko`, registers
-the callback itself (`module_sleep.rs`): it lets no new pass start, asks to be
-called again while one runs, and holds them all for the time of the call. When
-igc does not stop, both builds start the port again and refuse the sleep. Both
-start with the magic packet on, as `igc_probe` does.
+do it. A driver with a datapath of its own, `e1000.ko`, `igc.ko` or `ixgbe.ko`,
+registers the callback itself (`module_sleep.rs`): it lets no new pass start,
+asks to be called again while one runs, and holds them all for the time of the
+call. When igc does not stop, both builds start the port again and refuse the
+sleep. Both start with the magic packet on, as `igc_probe` does. `e1000.ko`
+asks the EEPROM of its 82540EM, as the built-in driver does.
 
 ### 3.4 Receive mode (`ndo_set_rx_mode`)
 

@@ -8,15 +8,37 @@
 //   Derived work from Linux v7.4. Modified for NARF. See LICENSES.md.
 
 //! Wake-on-LAN of a classic 8254x: what its serial EEPROM says at probe, and
-//! the registers of `__e1000_shutdown`.
+//! the registers of `__e1000_shutdown`. The built-in driver and `e1000.ko` use
+//! it.
 //!
 //! The parts with management firmware that Linux handles there (82541 and
 //! 82547) are not bound here.
 
-use super::sleep::{Regs, REG_WUC, REG_WUFC, REG_WUS, WUC_PME_EN, WUFC_MAG, WUFC_MC};
 use super::{
     E1000_DEV_82544GC, E1000_DEV_82545EM, RCTL_EN, RCTL_MPE, REG_CTRL, REG_RCTL, REG_STATUS,
 };
+use crate::wake::{WAKE_BCAST, WAKE_MAGIC, WAKE_MCAST, WAKE_PHY, WAKE_UCAST};
+
+pub(super) const REG_WUC: u64 = 0x05800;
+pub(super) const REG_WUFC: u64 = 0x05808;
+pub(super) const REG_WUS: u64 = 0x05810;
+pub const WUC_PME_EN: u32 = 0x0002;
+/// Bits of `WUFC` and `WUS`.
+pub const WUFC_LNKC: u32 = 0x0001;
+pub const WUFC_MAG: u32 = 0x0002;
+pub const WUFC_EX: u32 = 0x0004;
+pub const WUFC_MC: u32 = 0x0008;
+pub const WUFC_BC: u32 = 0x0010;
+/// The options of ethtool and the filters behind them.
+const FILTERS: [(u32, u32); 5] = [
+    (WAKE_UCAST, WUFC_EX),
+    (WAKE_MCAST, WUFC_MC),
+    (WAKE_BCAST, WUFC_BC),
+    (WAKE_MAGIC, WUFC_MAG),
+    (WAKE_PHY, WUFC_LNKC),
+];
+/// The options that every part with Wake-on-LAN has.
+pub(super) const WAKE_FRAMES: u32 = WAKE_UCAST | WAKE_MCAST | WAKE_BCAST | WAKE_MAGIC;
 
 const REG_EECD: u64 = 0x00010;
 /// The pins of the EEPROM: clock, chip select, data in and data out.
@@ -42,14 +64,46 @@ const STATUS_FUNC_1: u32 = 0x0000_0004;
 const CTRL_ADVD3WUC: u32 = 0x0010_0000;
 const CTRL_EN_PHY_PWR_MGMT: u32 = 0x0020_0000;
 
+/// The filters of the options `wolopts`.
+pub(super) fn filters(wolopts: u32) -> u32 {
+    let chosen = FILTERS.iter().filter(|(option, _)| wolopts & option != 0);
+    chosen.fold(0u32, |wufc, (_, filter)| wufc | filter)
+}
+
+/// The options of the filters `wufc`.
+pub(super) fn options(wufc: u32) -> u32 {
+    let armed = FILTERS.iter().filter(|(_, filter)| wufc & filter != 0);
+    armed.fold(0u32, |wolopts, (option, _)| wolopts | option)
+}
+
+/// What this file needs of a device.
+pub(super) trait Registers {
+    fn read32(&self, offset: u64) -> u32;
+    fn write32(&self, offset: u64, value: u32);
+    fn delay_us(&self, us: u64);
+}
+
+#[cfg(feature = "builtin")]
+impl Registers for super::sleep::Bars<'_> {
+    fn read32(&self, offset: u64) -> u32 {
+        super::sleep::Regs::read32(self, offset)
+    }
+    fn write32(&self, offset: u64, value: u32) {
+        super::sleep::Regs::write32(self, offset, value);
+    }
+    fn delay_us(&self, us: u64) {
+        super::sleep::Regs::delay_us(self, us);
+    }
+}
+
 /// A classic 8254x, as far as it wakes the machine.
 #[derive(Debug)]
-pub(super) struct Classic<R: Regs> {
+pub(super) struct Classic<R: Registers> {
     pub(super) regs: R,
     pub(super) did: u16,
 }
 
-impl<R: Regs> Classic<R> {
+impl<R: Registers> Classic<R> {
     /// Write the pins and give the EEPROM its time.
     fn pins(&self, eecd: u32) {
         self.regs.write32(REG_EECD, eecd);
@@ -159,6 +213,17 @@ impl<R: Regs> Classic<R> {
             || (self.regs.read32(REG_STATUS) & STATUS_FUNC_1 != 0 && eeprom_wol == 0)
     }
 
+    /// `e1000_get_wol`: the supported and the armed options.
+    pub(super) fn wol(&self, eeprom_wol: u32, can_wake: bool, wufc: u32) -> (u32, u32) {
+        if self.excluded(eeprom_wol) {
+            (0, 0)
+        } else if can_wake {
+            (WAKE_FRAMES, options(wufc))
+        } else {
+            (WAKE_FRAMES, 0)
+        }
+    }
+
     /// The wake-up half of `__e1000_shutdown`, with the units stopped. `rctl`
     /// is the receive word without its enable bit.
     pub(super) fn suspend(&self, wufc: u32, rctl: u32) {
@@ -185,6 +250,7 @@ impl<R: Regs> Classic<R> {
     }
 }
 
+#[cfg(feature = "builtin")]
 mod tests {
     use core::cell::RefCell;
 
@@ -192,7 +258,6 @@ mod tests {
 
     use super::super::E1000_DEV_82540EM;
     use super::*;
-    use crate::e1000::MmioRegion;
 
     /// A Microwire EEPROM behind `EECD`.
     #[derive(Default)]
@@ -260,7 +325,7 @@ mod tests {
         }
     }
 
-    impl Regs for &Model {
+    impl Registers for &Model {
         fn read32(&self, offset: u64) -> u32 {
             let state = self.0.borrow();
             if offset != REG_EECD {
@@ -277,9 +342,6 @@ mod tests {
             }
         }
         fn delay_us(&self, _us: u64) {}
-        fn flash(&self) -> Option<&MmioRegion> {
-            None
-        }
     }
 
     /// The probe asks the right word of the EEPROM whether the board wakes on

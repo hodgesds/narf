@@ -25,6 +25,8 @@
 
 use core::cell::Cell;
 
+pub(super) use super::wol::{REG_WUC, REG_WUFC, REG_WUS};
+pub use super::wol::{WUC_PME_EN, WUFC_BC, WUFC_EX, WUFC_LNKC, WUFC_MAG, WUFC_MC};
 use super::*;
 
 /// Registers of the MAC (`regs.h`, `ich8lan.h`).
@@ -47,9 +49,6 @@ const PACKET_BUFFER_POINTERS: [u64; 10] = [
 const REG_KABGTXD: u64 = 0x03004;
 const REG_MTA: u64 = 0x05200;
 const REG_RAL: u64 = 0x05400;
-pub(super) const REG_WUC: u64 = 0x05800;
-pub(super) const REG_WUFC: u64 = 0x05808;
-pub(super) const REG_WUS: u64 = 0x05810;
 const REG_MANC: u64 = 0x05820;
 const REG_H2ME: u64 = 0x05B50;
 const REG_EXFWSM: u64 = 0x05B58;
@@ -102,16 +101,9 @@ const MANC_BLK_PHY_RST_ON_IDE: u32 = 0x0004_0000;
 
 /// Bits of `WUC`.
 pub const WUC_APME: u32 = 0x0001;
-pub const WUC_PME_EN: u32 = 0x0002;
 const WUC_PME_STATUS: u32 = 0x0004;
 const WUC_APMPME: u32 = 0x0008;
 pub const WUC_PHY_WAKE: u32 = 0x0100;
-/// Bits of `WUFC` and `WUS`.
-pub const WUFC_LNKC: u32 = 0x0001;
-pub const WUFC_MAG: u32 = 0x0002;
-pub const WUFC_EX: u32 = 0x0004;
-pub const WUFC_MC: u32 = 0x0008;
-pub const WUFC_BC: u32 = 0x0010;
 
 /// `RCTL_MO_3`, `RCTL_BAM` and `RCTL_PMCF`, copied to the PHY's `BM_RCTL`.
 const RCTL_MO_MASK: u32 = 0x0000_3000;
