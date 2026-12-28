@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_net::tcp::core::{__install_test_tcb, __with_tcb, __with_tcb_mut, remove_tcb, Tcb};
-use narf_net::tcp_stack::{release, TcpState};
+use narf_net::tcp_stack::{getsockopt_int, release, TcpState};
 use narf_net::xfrm::sock::{user_policy, SockBinding, XfrmSock, IP_XFRM_POLICY};
 
 use super::inet6_dgram::{self, INET6_DGRAM_BOUND};
@@ -584,7 +584,8 @@ fn smoke_tcb_gets_the_stored_option() -> TestResult {
         };
         let _ = set(&listener.socket, IPPROTO_TCP, TCP_DEFER_ACCEPT, 3);
         let stored = listener.socket.options.lock().tcp_defer_accept;
-        if stored == 0 || __with_tcb(listener.tcb, |t| t.defer_accept_secs) != Some(stored) {
+        let of_tcb = getsockopt_int(listener.tcb, narf_net::tcp_stack::TCP_DEFER_ACCEPT);
+        if stored == 0 || of_tcb != Ok(stored as i32) {
             return Err("an option set on a listener did not reach its TCB");
         }
         Ok(())

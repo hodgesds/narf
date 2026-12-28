@@ -18,6 +18,8 @@
 //! - [`port_users`] — the connections that have each local port.
 //! - [`socket_buf`] — send queue + receive reassembly buffer.
 //! - [`mib`] — the `TcpExt` counters of `/proc/net/netstat`.
+//! - [`defer`] — `TCP_DEFER_ACCEPT`.
+//! - [`listing`] — what `/proc/net/tcp` and `sock_diag` say of a connection.
 //! - `syncookies` — stateless answers of a listener whose SYN queue is full.
 //! - [`core`] — TCB struct, the per-segment arrival processor, the
 //!   `tcp_listen` / `tcp_connect` / `tcp_send` / etc. public API.
@@ -28,6 +30,8 @@
 pub mod autotune;
 pub mod congestion;
 pub mod core;
+pub mod defer;
+pub mod listing;
 pub mod mem;
 pub mod mib;
 pub mod options;

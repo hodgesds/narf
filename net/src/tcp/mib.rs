@@ -53,6 +53,9 @@ pub enum Mib {
     /// `TCPReqQFullDrop`: SYNs dropped because the SYN queue was full and
     /// cookies are off.
     ReqQFullDrop,
+    /// `TCPDeferAcceptDrop`: answers without data that `TCP_DEFER_ACCEPT` held
+    /// back.
+    DeferAcceptDrop,
     /// `TCPOFOQueue`: segments queued past a gap.
     OfoQueue,
     /// `TCPOFOMerge`: pieces past a gap dropped because others hold their
@@ -169,6 +172,7 @@ const NAMES: [&str; COUNT] = [
     "ListenDrops",
     "TCPReqQFullDoCookies",
     "TCPReqQFullDrop",
+    "TCPDeferAcceptDrop",
     "TCPOFOQueue",
     "TCPOFOMerge",
     "TCPRcvCollapsed",

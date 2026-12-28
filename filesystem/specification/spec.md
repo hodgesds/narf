@@ -5166,8 +5166,12 @@ interface indices, group addresses and device membership counts for the
 selected namespace, including implicit all-hosts and all-nodes groups.
 
 `/proc/net/tcp` rows follow Linux `get_tcp4_sock` column order through the
-congestion-window and slow-start-threshold tail. Timer, probe, RTO, delayed-ACK,
-and congestion values come from the TCP snapshot hook. The uid and inode
+congestion-window and slow-start-threshold tail, and `/proc/net/tcp6` rows are the
+same with IPv6 addresses. The row of a half-open connection of a listener and of
+one in TIME-WAIT (`TcpRow`) ends after the reference count (`get_openreq4`,
+`get_timewait4_sock`), and `sockstat` counts neither as a socket in use. Timer,
+probe, RTO, delayed-ACK, and congestion values come from the TCP snapshot hook. The
+uid and inode
 columns of `/proc/net/{tcp,tcp6,udp,udp6}` are the owning socket's `sk_uid`
 (creator fsuid) and sockfs inode — the inode `/proc/<pid>/fd/<n>` names as
 `socket:[ino]`; a TCB that outlives its socket, and kernel-internal endpoints,

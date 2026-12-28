@@ -694,32 +694,50 @@ fn install_procfs_net_hooks() {
     }
 }
 
+/// The row of one connection, with the user and the inode of its socket. One that
+/// `accept` has not returned has no inode, and the user of its listener.
+fn tcp_row<A>(
+    t: narf_net::tcp::core::TcbSnapshot<A>,
+) -> narf_filesystem::procfs::net::TcbSnapshot<A> {
+    use narf_filesystem::procfs::net::TcpRow;
+    use narf_net::tcp::core::RowKind;
+    use narf_userspace::handlers::tcb_socket;
+    let (uid, inode) = match (t.kind, t.listener) {
+        (RowKind::TimeWait, _) => (0, 0),
+        (_, Some(listener)) => (tcb_socket(listener).map_or(0, |(uid, _)| uid), 0),
+        (_, None) => tcb_socket(t.id).unwrap_or((0, 0)),
+    };
+    narf_filesystem::procfs::net::TcbSnapshot {
+        row: match t.kind {
+            RowKind::Socket => TcpRow::Socket,
+            RowKind::Request => TcpRow::Request,
+            RowKind::TimeWait => TcpRow::TimeWait,
+        },
+        timer_expires: t.timer_expires(),
+        local_addr: t.local_addr,
+        local_port: t.local_port,
+        remote_addr: t.remote_addr,
+        remote_port: t.remote_port,
+        state_code: t.state_code,
+        tx_queue: t.tx_queue,
+        rx_queue: t.rx_queue,
+        retrnsmt: t.retrnsmt,
+        timer_active: t.timer_active,
+        probes_out: t.probes_out,
+        rto: t.rto,
+        ack_timeout: t.ack_timeout,
+        snd_cwnd: t.snd_cwnd,
+        snd_ssthresh: t.snd_ssthresh,
+        uid,
+        timeout: 0,
+        inode,
+    }
+}
+
 fn tcp_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net::TcbSnapshot> {
     narf_net::tcp::core::snapshot_in(net_ns_id)
         .into_iter()
-        .map(|t| {
-            let (uid, inode) = narf_userspace::handlers::tcb_socket(t.id).unwrap_or((0, 0));
-            narf_filesystem::procfs::net::TcbSnapshot {
-                local_addr: t.local_addr,
-                local_port: t.local_port,
-                remote_addr: t.remote_addr,
-                remote_port: t.remote_port,
-                state_code: t.state_code,
-                tx_queue: t.tx_queue,
-                rx_queue: t.rx_queue,
-                retrnsmt: t.retrnsmt,
-                timer_active: t.timer_active,
-                timer_expires: t.timer_expires,
-                probes_out: t.probes_out,
-                rto: t.rto,
-                ack_timeout: t.ack_timeout,
-                snd_cwnd: t.snd_cwnd,
-                snd_ssthresh: t.snd_ssthresh,
-                uid,
-                timeout: 0,
-                inode,
-            }
-        })
+        .map(tcp_row)
         .chain(narf_userspace::socket::tcp4_loopback_snapshot_in(net_ns_id))
         .collect()
 }
@@ -956,22 +974,7 @@ narf_kernel_test::kernel_test_in!(
 fn tcp6_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net::Tcb6Snapshot> {
     narf_net::tcp::core::snapshot6_in(net_ns_id)
         .into_iter()
-        .map(|t| {
-            let (uid, inode) = narf_userspace::handlers::tcb_socket(t.id).unwrap_or((0, 0));
-            narf_filesystem::procfs::net::Tcb6Snapshot {
-                local_addr: t.local_addr,
-                local_port: t.local_port,
-                remote_addr: t.remote_addr,
-                remote_port: t.remote_port,
-                state_code: t.state_code,
-                tx_queue: t.tx_queue,
-                rx_queue: t.rx_queue,
-                retrnsmt: t.retrnsmt,
-                uid,
-                timeout: 0,
-                inode,
-            }
-        })
+        .map(tcp_row)
         .chain(narf_userspace::socket::tcp6_loopback_snapshot_in(net_ns_id))
         .collect()
 }

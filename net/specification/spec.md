@@ -2625,21 +2625,34 @@ connections. `set_bound_device(id, oif)` changes the binding of a listener or a
 connection; a connection takes a new route and next hop with it.
 `bound_device(id)` reads it, and `inet_diag` reports it as `idiag_if`.
 Passive-open children are bounded and owned until accepted. A listener's SYN
-queue (SYN-RECEIVED children, and those that `TCP_DEFER_ACCEPT` holds back) and
+queue (SYN-RECEIVED children, those that wait for data among them) and
 accept queue are each full with more entries than its `listen(2)` backlog, which
 a later `listen(2)` changes (`set_backlog`). A SYN that finds the SYN queue full
 is answered with a SYN cookie (below), one that finds the accept queue full is
 dropped. Without SYN cookies the last quarter of `net.ipv4.tcp_max_syn_backlog`
 is not given out either (`tcp_conn_request`). A handshake that completes while
 the accept queue is full leaves the child SYN-RECEIVED for the peer's next ACK,
-or resets it with `net.ipv4.tcp_abort_on_overflow`; a `TCP_DEFER_ACCEPT` child
-whose data finds the queue full is reset and reaped. Under `TCP_DEFER_ACCEPT` a
-child that completed without data keeps its place in the SYN queue until data or
-a FIN arrives or its time is over; one that a SYN cookie opened has no such
-place and goes to the accept queue at once. Dead accept-queue ids are pruned by
-`accept`/`listen_has_pending`, and removing a listener (close, shutdown,
-disconnect) resets and reaps every not-yet-accepted child while accepted
-connections are untouched.
+or resets it with `net.ipv4.tcp_abort_on_overflow`.
+`TCP_DEFER_ACCEPT` (`tcp::defer`) is kept as a number of timeouts of the SYN-ACK
+(`secs_to_retrans`) and reads as the seconds that these take. Until as many have
+passed, an answer to the SYN-ACK without data or a FIN is counted
+(`TCPDeferAcceptDrop`) and dropped: the child stays SYN-RECEIVED in the SYN queue,
+and its timer sends nothing. The last timeout sends the SYN-ACK once more, and the
+answer to that completes the handshake (`tcp_check_req`, `syn_ack_recalc`). A
+connection that a SYN cookie opens has no place in the SYN queue and is not held
+back, and one that `accept` returns does not have the option. A connecting socket
+with the option leaves the last ACK of its handshake to its first data, for
+200 ms at most.
+Dead accept-queue ids are pruned by `accept`/`listen_has_pending`. Removing a
+listener (close, shutdown, disconnect) resets and reaps the connections in its
+accept queue and drops the half-open ones without a segment
+(`inet_csk_listen_stop`), while accepted connections are untouched.
+`tcp::core::snapshot_in`, `snapshot6_in` and `connections_from` give the rows of
+`/proc/net/tcp`, `tcp6` and `sock_diag` (`tcp::listing::TcbSnapshot`). Its `kind`
+tells a socket from a half-open connection of a listener (`RowKind::Request`:
+`TCP_SYN_RECV`, the SYN-ACK timer, no queues, no inode) and from one in TIME-WAIT;
+of a listener the queues are the connections that wait for `accept` and, in
+`sock_diag`, the most that may.
 Data past a gap is held in `tcp::socket_buf::RecvBuf` as an ordered map of
 disjoint runs, each charged the memory it takes plus the 576 bytes of an skb's
 own structures (`SKB_TRUESIZE_OVERHEAD`). Together with the in-order data they
@@ -2851,8 +2864,8 @@ Per-TCB transport controls are effective, not passive metadata:
 `TCP_NOTSENT_LOWAT` backpressures writes at the unsent-byte threshold;
 `TCP_THIN_LINEAR_TIMEOUTS` suppresses exponential RTO growth for thin flights;
 `TCP_THIN_DUPACK` is retained as Linux's accepted no-op (and reads back zero);
-and `TCP_DEFER_ACCEPT` holds ACK-only children off the accept queue until
-data arrives or the configured deadline expires.
+and `TCP_DEFER_ACCEPT` keeps connections half-open until data arrives or the
+configured time is over.
 DHCP reply and DNS side channels are keyed by the ingress interface's network
 namespace. The final namespace reference reclaims its TCP, UDP, raw, ICMP,
 ARP-resolution, DHCP, route, and netfilter state; physical interfaces return

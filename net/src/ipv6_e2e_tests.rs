@@ -56,6 +56,7 @@ use crate::pkt_ipv6::{
 use crate::resolv_conf;
 
 mod bound_device;
+mod defer_accept;
 
 // ── TX-capture cell ─────────────────────────────────────────────────
 //

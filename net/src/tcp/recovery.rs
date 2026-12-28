@@ -37,6 +37,7 @@ use crate::pkt_tcp::FLAG_FIN;
 
 use super::congestion::{rescale_window, seq_gt, seq_lt};
 use super::core::{path_mss, send_mss, tsval_now, Tcb, MAX_RECORDS};
+use super::defer::SynAckTimer;
 use super::mib::{self, Mib};
 use super::rack::{Rack, NO_DUPTHRESH, STATIC_REO_WND};
 use super::retransmit::{OutSeg, RttEstimator, RTO_INITIAL_NS, RTO_MAX_NS, RTO_MIN_NS};
@@ -1562,12 +1563,17 @@ fn syn_retry_limit(t: &Tcb, default: u32) -> u32 {
 
 /// `tcp_write_timeout`, and `reqsk_timer_handler`'s limit for the SYN-ACK of
 /// a listener's child: whether the connection is given up.
-fn write_timeout(t: &mut Tcb, synack_retries: Option<u32>) -> bool {
+fn write_timeout(t: &mut Tcb, synack: Option<SynAckTimer>) -> bool {
     if t.state == TcpState::SynReceived && t.parent_listener.is_some() {
-        let limit = synack_retries.unwrap_or_else(|| {
-            syn_retry_limit(t, sysctl::TCP_SYNACK_RETRIES.load(Ordering::Relaxed))
-        });
-        return t.rto_count >= limit;
+        // `inet_csk_route_req`: each SYN-ACK has a route of its own.
+        t.loss.route_stale = true;
+        return match synack {
+            Some(timer) => timer.expires(t.rto_count, t.synack_acked),
+            None => {
+                let default = sysctl::TCP_SYNACK_RETRIES.load(Ordering::Relaxed);
+                t.rto_count >= syn_retry_limit(t, default)
+            }
+        };
     }
     let retry_until = if matches!(t.state, TcpState::SynSent | TcpState::SynReceived) {
         if t.rto_count != 0 {
@@ -1635,11 +1641,14 @@ pub(crate) enum RtoAction {
     GiveUp,
     /// Resend the oldest segment, then call [`rto_sent`].
     Retransmit,
+    /// Send nothing, and call [`rto_sent`]: the half-open child waits for
+    /// data ([`super::defer`]).
+    Wait,
 }
 
 /// The first half of `tcp_retransmit_timer`, up to the retransmission.
-/// `synack_retries` is the limit that its listener sets a half-open child.
-pub(crate) fn retransmit_timer(t: &mut Tcb, synack_retries: Option<u32>) -> RtoAction {
+/// `synack` is what its listener has set for a half-open child.
+pub(crate) fn retransmit_timer(t: &mut Tcb, synack: Option<SynAckTimer>) -> RtoAction {
     let Some(head) = t.retx_queue.front().copied() else {
         clear_xmit_timer(t);
         return RtoAction::Idle;
@@ -1667,7 +1676,7 @@ pub(crate) fn retransmit_timer(t: &mut Tcb, synack_retries: Option<u32>) -> RtoA
         return RtoAction::Retransmit;
     }
     stat(t, Mib::Timeouts);
-    if write_timeout(t, synack_retries) {
+    if write_timeout(t, synack) {
         // A listener's request is only dropped (`inet_csk_reqsk_queue_drop`).
         if t.parent_listener.is_none() || t.state != TcpState::SynReceived {
             stat(t, Mib::AbortOnTimeout);
@@ -1688,11 +1697,15 @@ pub(crate) fn retransmit_timer(t: &mut Tcb, synack_retries: Option<u32>) -> RtoA
             stat(t, counter);
         }
     }
+    let resend = synack.is_none_or(|timer| timer.resends(t.rto_count, t.synack_acked));
     enter_loss(t);
     // `tcp_update_rto_stats`.
     t.rto_count = t.rto_count.saturating_add(1);
     t.loss.total_rto = t.loss.total_rto.saturating_add(1);
-    RtoAction::Retransmit
+    match resend {
+        true => RtoAction::Retransmit,
+        false => RtoAction::Wait,
+    }
 }
 
 /// The second half of `tcp_retransmit_timer`: the retransmission was handed
@@ -1728,7 +1741,11 @@ pub(crate) fn rto_sent(t: &mut Tcb, una: u32, refused: bool) {
     {
         t.rtt.back_off();
     }
-    let rto = clamp_rto_to_user_timeout(t);
+    let rto = match t.in_syn_queue {
+        // `tcp_reqsk_timeout`: no socket option has a say in it.
+        true => t.rtt.current_rto(),
+        false => clamp_rto_to_user_timeout(t),
+    };
     reset_xmit_timer(t, XmitTimer::Rto, rto);
     let retries1 = sysctl::TCP_RETRIES1.load(Ordering::Relaxed);
     if retransmits_timed_out(t, retries1.saturating_add(1), 0) {

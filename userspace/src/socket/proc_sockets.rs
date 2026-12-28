@@ -128,6 +128,7 @@ pub fn tcp4_loopback_snapshot_in(namespace: u64) -> Vec<narf_filesystem::procfs:
                     _ => return None,
                 };
             Some(narf_filesystem::procfs::net::TcbSnapshot {
+                row: narf_filesystem::procfs::net::TcpRow::Socket,
                 local_addr: local_addr.to_be_bytes(),
                 local_port,
                 remote_addr: remote_addr.to_be_bytes(),
@@ -188,6 +189,7 @@ pub fn tcp6_loopback_snapshot_in(
                     _ => return None,
                 };
             Some(narf_filesystem::procfs::net::Tcb6Snapshot {
+                row: narf_filesystem::procfs::net::TcpRow::Socket,
                 local_addr,
                 local_port,
                 remote_addr,
@@ -196,6 +198,13 @@ pub fn tcp6_loopback_snapshot_in(
                 tx_queue: 0,
                 rx_queue,
                 retrnsmt: 0,
+                timer_active: 0,
+                timer_expires: 0,
+                probes_out: 0,
+                rto: 0,
+                ack_timeout: 0,
+                snd_cwnd: 0,
+                snd_ssthresh: 0,
                 uid: socket.sk_uid,
                 timeout: 0,
                 inode: socket.inode.ino,

@@ -10647,30 +10647,9 @@ impl SocketFile {
             },
             (IPPROTO_TCP, TCP_DEFER_ACCEPT) => match read_u32(value) {
                 Ok(v) => {
-                    // Linux stores a retransmit count, then getsockopt converts
-                    // it back to the corresponding exponential-RTO period.
-                    let mut remaining = v;
-                    let mut timeout = 1u32;
-                    let mut period = u32::from(remaining > 0);
-                    let mut retrans = 0u8;
-                    if remaining > 0 {
-                        retrans = 1;
-                        while remaining > period && retrans < u8::MAX {
-                            retrans += 1;
-                            timeout = timeout.saturating_mul(2).min(120);
-                            period = period.saturating_add(timeout);
-                        }
-                    }
-                    remaining = 0;
-                    timeout = 1;
-                    if retrans > 0 {
-                        remaining = timeout;
-                        for _ in 1..retrans {
-                            timeout = timeout.saturating_mul(2).min(120);
-                            remaining = remaining.saturating_add(timeout);
-                        }
-                    }
-                    opts.tcp_defer_accept = remaining;
+                    // An `int`: a negative one switches it off.
+                    let seconds = narf_net::tcp::defer::stored_seconds(v as i32);
+                    opts.tcp_defer_accept = seconds as u32;
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -12913,6 +12892,8 @@ impl SocketFile {
                         let child = SocketFile::new(AF_INET, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
                         *child.options.lock() = self.options.lock().clone();
+                        // `inet_csk_clone_lock` clears what is about the queue.
+                        child.options.lock().tcp_defer_accept = 0;
                         // The listener may be bound to another device since.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
                         child.inherit_tstamp(self);
@@ -14289,6 +14270,8 @@ impl SocketFile {
                         let child = SocketFile::new(AF_INET6, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
                         *child.options.lock() = self.options.lock().clone();
+                        // `inet_csk_clone_lock` clears what is about the queue.
+                        child.options.lock().tcp_defer_accept = 0;
                         // `tcp_v6_syn_recv_sock`: bound to `ir_iif`, which
                         // for a link-local peer is where its SYN arrived.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));

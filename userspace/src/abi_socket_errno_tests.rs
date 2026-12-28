@@ -2535,6 +2535,8 @@ fn smoke_abi_socket_errno_tcp_extended_options() -> TestResult {
             (TCP_LINGER2, 999, 120),
             (TCP_LINGER2, -1, u32::MAX),
             (TCP_DEFER_ACCEPT, 2, 3),
+            (TCP_DEFER_ACCEPT, 60, 63),
+            (TCP_DEFER_ACCEPT, -1, 0),
             (TCP_WINDOW_CLAMP, 1, 1152),
             (TCP_THIN_LINEAR_TIMEOUTS, 1, 1),
             // Current Linux accepts this legacy knob as a no-op.

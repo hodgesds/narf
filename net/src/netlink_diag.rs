@@ -14,7 +14,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::netlink_dump::{Answer, Callback, Dump, NoSocket, Reader, Skb, Walk};
-use crate::tcp::core::TcbPlace;
+use crate::tcp::core::{RowKind, TcbPlace};
 use crate::udp_sock::SocketPlace;
 
 const NLMSG_HDRLEN: usize = 16;
@@ -60,9 +60,15 @@ struct DiagRecord {
     remote_port: u16,
     tx_queue: u32,
     rx_queue: u32,
+    /// `idiag_timer`, `idiag_retrans` and `idiag_expires`, the last in
+    /// milliseconds.
+    timer: u8,
     retransmits: u32,
+    expires_ms: u32,
     uid: u32,
     inode: u64,
+    /// `idiag_if`: the device a TCP socket is bound to.
+    oif: u32,
     /// The kernel TCP connection behind a TCP record (for its ULP info).
     tcb: Option<u32>,
     /// `ipv6_only_sock`.
@@ -159,19 +165,17 @@ fn encode_record(record: DiagRecord, attrs: &[u8], seq: u32, multipart: bool) ->
     body.extend_from_slice(&[
         record.family,
         record.state,
-        0,
+        record.timer,
         record.retransmits.min(255) as u8,
     ]);
     body.extend_from_slice(&record.local_port.to_be_bytes());
     body.extend_from_slice(&record.remote_port.to_be_bytes());
     body.extend_from_slice(&record.local_addr);
     body.extend_from_slice(&record.remote_addr);
-    // `idiag_if`: the device a TCP socket is bound to.
-    let idiag_if = record.tcb.map_or(0, crate::tcp::core::bound_device);
-    body.extend_from_slice(&idiag_if.to_ne_bytes());
+    body.extend_from_slice(&record.oif.to_ne_bytes());
     body.extend_from_slice(&INET_DIAG_NOCOOKIE.to_ne_bytes());
     body.extend_from_slice(&INET_DIAG_NOCOOKIE.to_ne_bytes());
-    body.extend_from_slice(&0u32.to_ne_bytes()); // idiag_expires
+    body.extend_from_slice(&record.expires_ms.to_ne_bytes());
     body.extend_from_slice(&record.rx_queue.to_ne_bytes());
     body.extend_from_slice(&record.tx_queue.to_ne_bytes());
     body.extend_from_slice(&record.uid.to_ne_bytes());
@@ -246,7 +250,21 @@ impl Sockets {
     }
 
     fn tcp(&self, socket: crate::tcp::core::Tcb6Snapshot) -> DiagRecord {
-        let (uid, inode) = (self.user.tcp_identity)(socket.id).unwrap_or((0, 0));
+        let owner = self.user.tcp_identity;
+        let (uid, inode) = match (socket.kind, socket.listener) {
+            // `accept` has not returned it: it has no inode yet.
+            (RowKind::Socket, Some(listener)) => (owner(listener).map_or(0, |(uid, _)| uid), 0),
+            (RowKind::Socket, None) => owner(socket.id).unwrap_or((0, 0)),
+            // `inet_req_diag_fill`, `inet_twsk_diag_fill`.
+            _ => (0, 0),
+        };
+        let retransmits = match (socket.kind, socket.timer_active) {
+            (RowKind::Request, _) => socket.total_retrans,
+            (RowKind::Socket, 1) => socket.retrnsmt,
+            (RowKind::Socket, 2 | 4) => socket.probes_out,
+            _ => 0,
+        };
+        let expires_ms = socket.timer_expires_ns / 1_000_000;
         DiagRecord {
             family: self.family,
             state: socket.state_code,
@@ -254,12 +272,19 @@ impl Sockets {
             local_port: socket.local_port,
             remote_addr: socket.remote_addr,
             remote_port: socket.remote_port,
-            tx_queue: socket.tx_queue,
+            // `tcp_diag_get_info`: of a listener, how many may wait.
+            tx_queue: match socket.state_code {
+                TCP_LISTEN => socket.backlog,
+                _ => socket.tx_queue,
+            },
             rx_queue: socket.rx_queue,
-            retransmits: socket.retrnsmt,
+            timer: socket.timer_active,
+            retransmits,
+            expires_ms: expires_ms.min(u64::from(u32::MAX)) as u32,
             uid,
             inode,
-            tcb: Some(socket.id),
+            oif: socket.oif,
+            tcb: (socket.kind == RowKind::Socket).then_some(socket.id),
             v6only: socket.v6only,
         }
     }
@@ -274,9 +299,12 @@ impl Sockets {
             remote_port: socket.remote_port,
             tx_queue: socket.tx_queue,
             rx_queue: socket.rx_queue,
+            timer: 0,
             retransmits: 0,
+            expires_ms: 0,
             uid: 0,
             inode: 0,
+            oif: 0,
             tcb: None,
             v6only: false,
         }
@@ -292,9 +320,12 @@ impl Sockets {
             remote_port: socket.remote_port,
             tx_queue: socket.tx_queue,
             rx_queue: socket.rx_queue,
+            timer: 0,
             retransmits: 0,
+            expires_ms: 0,
             uid: socket.uid,
             inode: socket.inode,
+            oif: 0,
             tcb: None,
             v6only: socket.v6only,
         }
@@ -552,9 +583,12 @@ mod tests {
                 remote_port: 0,
                 tx_queue: 3,
                 rx_queue: 4,
+                timer: 1,
                 retransmits: 2,
+                expires_ms: 1500,
                 uid: 0,
                 inode: 0,
+                oif: 9,
                 tcb: None,
                 v6only: false,
             },
@@ -565,6 +599,10 @@ mod tests {
         narf_kernel_test::kt_assert_eq!(message.len(), NLMSG_HDRLEN + 72);
         narf_kernel_test::kt_assert_eq!(&message[20..22], &8080u16.to_be_bytes());
         narf_kernel_test::kt_assert_eq!(&message[24..28], &[127, 0, 0, 1]);
+        // idiag_timer, idiag_retrans, idiag_if and idiag_expires.
+        narf_kernel_test::kt_assert_eq!(&message[18..20], &[1, 2]);
+        narf_kernel_test::kt_assert_eq!(&message[56..60], &9u32.to_ne_bytes());
+        narf_kernel_test::kt_assert_eq!(&message[68..72], &1500u32.to_ne_bytes());
         narf_kernel_test::kt_assert_eq!(
             u32::from_ne_bytes(
                 message[NLMSG_HDRLEN + 56..NLMSG_HDRLEN + 60]
