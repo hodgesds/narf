@@ -1520,14 +1520,7 @@ pub fn install_dt_device_ctx(owner: u64, info: DtCtxInfo) -> Option<u64> {
     // SAFETY: the DT node is this driver's exclusive claim (the bus
     // DT-match registry binds a node at most once) and `reg` is the
     // firmware-described register window, translated by the caller.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(
-            info.reg_phys,
-            info.reg_len,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .ok()?;
+    let region = unsafe { crate::claim_mmio(info.reg_phys, info.reg_len) }.ok()?;
     let token = info.reg_phys;
     let device = BusDevice {
         addr: BusAddr::Mmio(narf_memory::PhysAddr::new(info.reg_phys)),
@@ -1550,16 +1543,9 @@ pub fn install_dt_device_ctx(owner: u64, info: DtCtxInfo) -> Option<u64> {
     let ctx = g
         .iter_mut()
         .find(|c| c.owner == owner && c.token == token)?;
-    ctx.bars.push(crate::bar::MmioRegion {
-        phys: narf_memory::PhysAddr::new(info.reg_phys),
-        virt: region.va(),
-        len: info.reg_len,
-        kind: crate::bar::BarKind::Mmio64 {
-            prefetchable: false,
-        },
-    });
+    ctx.bars.push(region);
     let mut info = info;
-    info.reg_virt = region.va();
+    info.reg_virt = region.virt;
     ctx.dt = Some(info);
     Some(token)
 }

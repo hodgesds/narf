@@ -80,7 +80,7 @@ pub fn enumerate_acpi_uarts() {
             name: ACPI_UART_NAME,
             baud: 115_200,
             kind: registry::UartFamily::Uart8250,
-            virt: None,
+            regs: None,
         });
         found += 1;
     }
@@ -225,7 +225,7 @@ pub fn register_spcr_uart() {
                 name: "acpi-spcr",
                 baud,
                 kind: registry::UartFamily::Uart8250,
-                virt: None,
+                regs: None,
             });
             let _ = writeln!(
                 narf_console::Writer,

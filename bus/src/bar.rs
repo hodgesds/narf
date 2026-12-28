@@ -384,55 +384,97 @@ unsafe fn map_decoded_bar(bar: Bar, attrs: MmioAttrs) -> Result<MmioRegion, BarE
     if let Some(region) = fixture::region(&bar) {
         return Ok(region);
     }
-    let virt = {
-        // Capability-scoped mapping (#4016): claim the BAR window
-        // first, which refuses a BAR decoding over System RAM — a
-        // firmware/device-derived address must not become a writable
-        // RAM alias. A BAR base is naturally aligned to its size
-        // (>= 16 bytes) but not necessarily to a page; the mapping
-        // rounds out to whole pages and `va()` gives the first byte.
-        // SAFETY: `device` ownership is the caller's contract (see fn
-        // safety).
-        let window = match unsafe { narf_memory::ioremap_cap::claim_device_window(phys, bar.size) }
-        {
-            Ok(w) => w,
-            Err(_) => return Err(BarError::MappingFailed),
-        };
-        // SAFETY: the claim above verified the window is device MMIO;
-        // ownership is the caller's contract.
-        match unsafe { narf_memory::ioremap::ioremap_window(&window, attrs) } {
-            Ok(m) => m.va(),
-            Err(_) => return Err(BarError::MappingFailed),
-        }
-    };
+    // Capability-scoped mapping (#4016): claim the BAR window first,
+    // which refuses a BAR decoding over System RAM — a firmware/
+    // device-derived address must not become a writable RAM alias. A BAR
+    // base is naturally aligned to its size (>= 16 bytes) but not
+    // necessarily to a page; the mapping rounds out to whole pages and
+    // `va()` gives the first byte.
+    // SAFETY: `device` ownership is the caller's contract (see fn safety).
+    unsafe { claim_window(bar.phys, bar.size, bar.kind, attrs) }
+}
 
+/// Claim a register window firmware describes — a devicetree `reg`, an
+/// ACPI `_CRS` memory range, a chipset base read from configuration
+/// space — and map it as Device memory: the platform-device counterpart
+/// of [`map_bar_control`] (Linux `devm_platform_ioremap_resource`).
+///
+/// The address in the description is physical, and the kernel maps no
+/// MMIO at its physical address, so a driver keeps the returned region
+/// and never the address. Like a BAR, the window is refused when it is
+/// empty, wraps, or covers System RAM: firmware naming RAM as a device
+/// must not hand a driver a writable alias of it.
+///
+/// # Safety
+/// The caller must own the device `phys..phys + len` belongs to, for as
+/// long as it uses the region. The mapping is cache-owned and persists.
+pub unsafe fn claim_mmio(phys: u64, len: u64) -> Result<MmioRegion, BarError> {
+    if len == 0 {
+        return Err(BarError::Unimplemented);
+    }
+    let kind = BarKind::Mmio64 {
+        prefetchable: false,
+    };
+    // SAFETY: forwarded ownership of the described device window.
+    unsafe { claim_window(PhysAddr::new(phys), len, kind, MmioAttrs::Device) }
+}
+
+/// The one place a device-described physical range becomes a region.
+unsafe fn claim_window(
+    phys: PhysAddr,
+    len: u64,
+    kind: BarKind,
+    attrs: MmioAttrs,
+) -> Result<MmioRegion, BarError> {
+    // SAFETY: ownership of the window is the caller's contract; the claim
+    // itself checks what the range is.
+    let window = unsafe { narf_memory::ioremap_cap::claim_device_window(phys.raw(), len) }
+        .map_err(|_| BarError::MappingFailed)?;
+    // SAFETY: the claim above verified the window is device MMIO.
+    let mapping = unsafe { narf_memory::ioremap::ioremap_window(&window, attrs) }
+        .map_err(|_| BarError::MappingFailed)?;
     Ok(MmioRegion {
-        phys: bar.phys,
-        virt,
-        len: bar.size,
-        kind: bar.kind,
+        phys,
+        virt: mapping.va(),
+        len,
+        kind,
     })
 }
 
 /// A mapped MMIO region. `virt` is the kernel virtual address the
-/// device window is reachable at — from `ioremap` when `map_bar`
-/// mapped it (the Linux `pci_iomap` model: BARs above the boot
-/// identity map get their own VA), or equal to `phys` for regions a
-/// caller built directly over an identity-mapped window. All MMIO
+/// device window is reachable at: the `ioremap` address `map_bar` or
+/// [`claim_mmio`] gave it (the Linux `pci_iomap` /
+/// `devm_platform_ioremap_resource` model). The kernel does not map
+/// MMIO at its physical address, so `virt` is never `phys`. All MMIO
 /// reads/writes go through this handle's `read32` / `write32` helpers
 /// (which deref `virt`) and do the volatile + barrier dance. `phys`
 /// is retained for callers that record or re-derive the BAR base.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct MmioRegion {
     pub phys: PhysAddr,
-    /// Dereferenceable kernel VA for MMIO access. `== phys.raw()` for
-    /// identity-mapped regions; an ioremap VA for above-map BARs.
+    /// Dereferenceable kernel VA for MMIO access.
     pub virt: u64,
     pub len: u64,
     pub kind: BarKind,
 }
 
 impl MmioRegion {
+    /// A region a test backs with its own memory: `va` is the address of
+    /// a live, writable buffer of `len` bytes. Hardware is never reached
+    /// this way — [`map_bar`] and [`claim_mmio`] are the only sources of
+    /// a region over a device.
+    #[doc(hidden)]
+    pub const fn over_memory(va: u64, len: u64) -> Self {
+        Self {
+            phys: PhysAddr::new(va),
+            virt: va,
+            len,
+            kind: BarKind::Mmio64 {
+                prefetchable: false,
+            },
+        }
+    }
+
     /// Whether `[offset, offset + width)` lies inside the region.
     #[inline]
     pub fn contains(&self, offset: u64, width: u64) -> bool {

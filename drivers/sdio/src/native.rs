@@ -1262,23 +1262,10 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // SAFETY: the DT node is this driver's exclusive claim (the
     // match registry binds a node at most once) and `reg` is the
     // firmware-described register window.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(
-            host.reg,
-            host.reg_size,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let region = unsafe { narf_bus::claim_mmio(host.reg, host.reg_size) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     let mmio = PlatformMmio {
-        region: MmioRegion {
-            phys: narf_memory::PhysAddr::new(host.reg),
-            virt: region.va(),
-            len: host.reg_size,
-            kind: narf_bus::BarKind::Mmio32 {
-                prefetchable: false,
-            },
-        },
+        region,
         base_clock_hz,
         gone: false,
     };

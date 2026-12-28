@@ -236,13 +236,13 @@ impl<R> core::fmt::Debug for LpssI2c<R> {
 }
 
 impl LpssI2c<MmioDwRegs> {
-    pub fn new(name: String, mmio_base: PhysAddr, mmio_len: u64, irq_vector: Option<u8>) -> Self {
+    pub fn new(name: String, regs: narf_bus::MmioRegion, irq_vector: Option<u8>) -> Self {
         Self::with_regs(
             name,
-            mmio_base,
-            mmio_len,
+            regs.phys,
+            regs.len,
             irq_vector,
-            MmioDwRegs::new(mmio_base),
+            MmioDwRegs::new(&regs),
         )
     }
 }
@@ -747,13 +747,7 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     }
     // SAFETY: this serial platform probe owns the controller's CRS window;
     // the mapping covers every driver register and remains cache-owned.
-    let mapping = match unsafe {
-        narf_memory::ioremap::ioremap(
-            res.mmio_base,
-            res.mmio_len,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    } {
+    let mapping = match unsafe { narf_bus::claim_mmio(res.mmio_base, res.mmio_len) } {
         Ok(mapping) => mapping,
         Err(error) => {
             let _ = writeln!(
@@ -768,10 +762,10 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
 
     let mut driver = LpssI2c::with_regs(
         path.to_string(),
-        PhysAddr::new(res.mmio_base),
-        res.mmio_len,
+        mapping.phys,
+        mapping.len,
         irq_vec,
-        MmioDwRegs::from_mapping(mapping),
+        MmioDwRegs::new(&mapping),
     );
     // #772: record the grounded input clock for this HID and the
     // composed _CRS bus speed (slowest declared wins, Linux
@@ -914,7 +908,7 @@ pub fn probe_pci(
         mmio.phys,
         mmio.len,
         None,
-        MmioDwRegs::from_virt(mmio.virt),
+        MmioDwRegs::new(&mmio),
     );
     driver.set_ic_clk_khz(Some(LPSS_PCI_IC_CLK_KHZ));
     // A companion's children may declare ConnectionSpeed (#772),
@@ -960,5 +954,9 @@ pub fn recognised_hids() -> &'static [&'static str] {
 
 #[doc(hidden)]
 pub fn __new_for_test(name: String, mmio_base: PhysAddr, mmio_len: u64) -> LpssI2c {
-    LpssI2c::new(name, mmio_base, mmio_len, None)
+    LpssI2c::new(
+        name,
+        narf_bus::MmioRegion::over_memory(mmio_base.raw(), mmio_len),
+        None,
+    )
 }

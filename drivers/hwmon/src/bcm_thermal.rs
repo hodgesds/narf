@@ -477,18 +477,8 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // SAFETY: the DT node is this driver's exclusive claim (the
     // bus DT-match registry binds a node at most once) and `reg`
     // is the firmware-described register window.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(dt.reg, dt.reg_size, narf_memory::ioremap::MmioAttrs::Device)
-    }
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    let mmio = narf_bus::MmioRegion {
-        phys: narf_memory::PhysAddr::new(dt.reg),
-        virt: region.va(),
-        len: dt.reg_size,
-        kind: narf_bus::BarKind::Mmio32 {
-            prefetchable: false,
-        },
-    };
+    let mmio = unsafe { narf_bus::claim_mmio(dt.reg, dt.reg_size) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     // SAFETY: mmio is the exclusively-claimed window above.
     let dev = Arc::new(BcmThermal::new(unsafe { RealMmio::new(mmio) }, dt));
     dev.init_tsens();

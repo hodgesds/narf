@@ -532,22 +532,8 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // SAFETY: the DT node is this driver's exclusive claim (the bus
     // DT-match registry binds a node at most once) and `reg` is the
     // firmware-described register window.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(
-            host.reg,
-            host.reg_size,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    let mmio = narf_bus::MmioRegion {
-        phys: narf_memory::PhysAddr::new(host.reg),
-        virt: region.va(),
-        len: host.reg_size,
-        kind: narf_bus::BarKind::Mmio32 {
-            prefetchable: false,
-        },
-    };
+    let mmio = unsafe { narf_bus::claim_mmio(host.reg, host.reg_size) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     let irq_va = mmio.virt;
     let io = alloc::sync::Arc::new(Iproc32Transport::new(MmioTransport { region: mmio }));
     // DMA admission: EMMC2 inside its parsed `dma-ranges`

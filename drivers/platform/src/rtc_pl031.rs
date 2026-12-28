@@ -465,16 +465,9 @@ pub fn probe(node: &Pl031Node) -> Result<(), ProbeError> {
     }
     // SAFETY: the window is the PL031's `reg` as the devicetree describes
     // it; this probe is its only user.
-    let map = unsafe {
-        narf_memory::ioremap::ioremap(
-            node.base,
-            node.size,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .map_err(|_| ProbeError::Map)?;
+    let map = unsafe { narf_bus::claim_mmio(node.base, node.size) }.map_err(|_| ProbeError::Map)?;
     let io = Box::new(Mmio {
-        va: map.va() as usize,
+        va: map.virt as usize,
     });
     let periphid = node
         .periphid

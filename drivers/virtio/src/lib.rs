@@ -286,13 +286,11 @@ impl VirtioMmioDevice {
         // own description of the device, and we own it while mapped.
         // `ioremap` handles the sub-page length (a virtio-mmio window is 0x200
         // bytes) and `va()` gives back the window's first byte.
-        let mapping = unsafe {
-            narf_memory::ioremap::ioremap(base.raw(), len, narf_memory::ioremap::MmioAttrs::Device)
-        }
-        .map_err(|_| ProbeError::MapFailed)?;
+        let mapping =
+            unsafe { narf_bus::claim_mmio(base.raw(), len) }.map_err(|_| ProbeError::MapFailed)?;
         // SAFETY: `va()` is a live register window, which is exactly
         // probe_raw's requirement.
-        unsafe { Self::probe_raw(mapping.va()) }
+        unsafe { Self::probe_raw(mapping.virt) }
     }
 
     /// Probe a virtio-mmio transport at a raw physical/identity-mapped base.

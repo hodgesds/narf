@@ -13,8 +13,8 @@ extern crate alloc;
 
 use alloc::string::String;
 
+use narf_bus::MmioRegion;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_memory::PhysAddr;
 
 use crate::{SpiBus, SpiError, SpiMode};
 
@@ -41,15 +41,17 @@ const PL022_SR_BSY: u32 = 1 << 4; // Busy
 #[derive(Debug)]
 pub struct Pl022Spi {
     name: String,
-    mmio_base: PhysAddr,
+    regs: MmioRegion,
     state: IrqSafeSpinLock<()>,
 }
 
 impl Pl022Spi {
-    pub fn new(name: String, mmio_base: PhysAddr) -> Self {
+    /// Take over the controller behind `regs`, the window its probe
+    /// claimed ([`narf_bus::claim_mmio`]).
+    pub fn new(name: String, regs: MmioRegion) -> Self {
         let spi = Self {
             name,
-            mmio_base,
+            regs,
             state: IrqSafeSpinLock::new(()),
         };
         // Disable SSP
@@ -72,13 +74,13 @@ impl Pl022Spi {
     }
 
     fn read_u32(&self, off: u64) -> u32 {
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        unsafe { narf_arch::mmio::read32(self.mmio_base.raw() + off) }
+        // SAFETY: a register of the claimed window, which bounds `off`.
+        unsafe { self.regs.read32(off) }
     }
 
     fn write_u32(&self, off: u64, val: u32) {
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        unsafe { narf_arch::mmio::write32(self.mmio_base.raw() + off, val) }
+        // SAFETY: a register of the claimed window, which bounds `off`.
+        unsafe { self.regs.write32(off, val) }
     }
 
     fn read_rx(&self) -> u32 {

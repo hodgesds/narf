@@ -69,7 +69,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use narf_memory::PhysAddr;
+use narf_bus::MmioRegion;
 
 use crate::{SpiBus, SpiError, SpiMode};
 
@@ -183,8 +183,7 @@ pub enum AmdSpiVersion {
 /// One AMD FCH SPI controller instance.
 pub struct AmdFchSpi {
     name: String,
-    mmio_base: PhysAddr,
-    mmio_len: u64,
+    regs: MmioRegion,
     version: AmdSpiVersion,
     /// Cached current mode (CPOL/CPHA). Updated by `set_mode()`.
     mode: AtomicU32,
@@ -198,20 +197,19 @@ impl core::fmt::Debug for AmdFchSpi {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("AmdFchSpi")
             .field("name", &self.name)
-            .field("mmio_base", &self.mmio_base)
+            .field("regs", &self.regs)
             .field("version", &self.version)
             .finish()
     }
 }
 
 impl AmdFchSpi {
-    /// Construct a controller. Used both by `probe_all` and by
-    /// the smoke tests (synthetic MMIO buffer).
-    pub fn new(name: String, mmio_base: PhysAddr, mmio_len: u64, version: AmdSpiVersion) -> Self {
+    /// Construct a controller over its claimed register window. Used both
+    /// by `probe_all` and by the smoke tests (synthetic MMIO buffer).
+    pub fn new(name: String, regs: MmioRegion, version: AmdSpiVersion) -> Self {
         Self {
             name,
-            mmio_base,
-            mmio_len,
+            regs,
             version,
             mode: AtomicU32::new(SpiMode::Mode0 as u32),
             cs: AtomicU32::new(0),
@@ -223,30 +221,26 @@ impl AmdFchSpi {
 
     #[inline]
     unsafe fn read8(&self, off: u64) -> u8 {
-        debug_assert!(off < self.mmio_len);
-        // SAFETY: caller holds the bus lock; offset bounds-checked.
-        unsafe { narf_arch::mmio::read8(self.mmio_base.raw() + off) }
+        // SAFETY: caller holds the bus lock; the region bounds the offset.
+        unsafe { self.regs.read8(off) }
     }
 
     #[inline]
     unsafe fn write8(&self, off: u64, val: u8) {
-        debug_assert!(off < self.mmio_len);
         // SAFETY: same.
-        unsafe { narf_arch::mmio::write8(self.mmio_base.raw() + off, val) }
+        unsafe { self.regs.write8(off, val) }
     }
 
     #[inline]
     unsafe fn read32(&self, off: u64) -> u32 {
-        debug_assert!(off + 4 <= self.mmio_len);
-        // SAFETY: same.
-        unsafe { narf_arch::mmio::read32(self.mmio_base.raw() + off) }
+        // SAFETY: caller holds the bus lock; the region bounds the offset.
+        unsafe { self.regs.read32(off) }
     }
 
     #[inline]
     unsafe fn write32(&self, off: u64, val: u32) {
-        debug_assert!(off + 4 <= self.mmio_len);
         // SAFETY: same.
-        unsafe { narf_arch::mmio::write32(self.mmio_base.raw() + off, val) }
+        unsafe { self.regs.write32(off, val) }
     }
 
     // ── Private helpers ────────────────────────────────────────────
@@ -584,12 +578,27 @@ fn probe_one(path: &str, version: AmdSpiVersion) -> Option<()> {
         }
     };
 
-    let drv = Arc::new(AmdFchSpi::new(
-        path.to_string(),
-        PhysAddr::new(base),
-        len,
-        version,
-    ));
+    // The FIFO is the highest register a transfer reaches.
+    if len < AMD_SPI_FIFO_BASE + AMD_SPI_FIFO_SIZE as u64 {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  amd-fch-spi: {path} invalid MMIO range {base:#x}+{len:#x}"
+        );
+        return None;
+    }
+    // SAFETY: the range is this device's `_CRS` memory resource, and the
+    // serialized platform probe is its only owner.
+    let regs = match unsafe { narf_bus::claim_mmio(base, len) } {
+        Ok(regs) => regs,
+        Err(error) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  amd-fch-spi: {path} MMIO mapping failed: {error:?}"
+            );
+            return None;
+        }
+    };
+    let drv = Arc::new(AmdFchSpi::new(path.to_string(), regs, version));
     crate::registry::register_unique(drv);
     let _ = writeln!(
         narf_console::Writer,
@@ -609,8 +618,8 @@ pub fn recognised_hids() -> &'static [&'static str] {
 }
 
 /// Test-only: construct a driver instance directly against a
-/// caller-supplied MMIO base (synthetic buffer in tests).
+/// caller-supplied region (synthetic buffer in tests).
 #[doc(hidden)]
-pub fn __new_for_test(name: String, mmio_base: PhysAddr, mmio_len: u64) -> AmdFchSpi {
-    AmdFchSpi::new(name, mmio_base, mmio_len, AmdSpiVersion::V1)
+pub fn __new_for_test(name: String, regs: MmioRegion) -> AmdFchSpi {
+    AmdFchSpi::new(name, regs, AmdSpiVersion::V1)
 }

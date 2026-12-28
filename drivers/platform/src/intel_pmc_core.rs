@@ -735,16 +735,10 @@ pub fn init() -> Result<(), PmcError> {
     });
     // SAFETY: PWRMBASE is PMC MMIO that no other driver maps; Device
     // attributes keep the accesses uncached and ordered.
-    let mapping = unsafe {
-        narf_memory::ioremap::ioremap(
-            base,
-            map.regmap_length,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .map_err(|_| PmcError::Map)?;
+    let mapping =
+        unsafe { narf_bus::claim_mmio(base, map.regmap_length) }.map_err(|_| PmcError::Map)?;
     let regs = Box::new(Mmio {
-        va: mapping.va(),
+        va: mapping.virt,
         len: map.regmap_length,
     });
     PMC.set(Pmc::new(map, regs)).map_err(|_| PmcError::Bound)?;

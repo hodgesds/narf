@@ -1167,15 +1167,9 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), ProbeError> {
     // SAFETY: the DT node is this driver's exclusive claim (the
     // bus DT-match registry binds a node at most once) and `reg`
     // is the firmware-described register window.
-    let mapping = unsafe {
-        narf_memory::ioremap::ioremap(
-            host.reg,
-            host.reg_size,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .map_err(|_| ProbeError::BadDevice)?;
-    let mut regs = MmioRegs { va: mapping.va() };
+    let mapping =
+        unsafe { crate::claim_mmio(host.reg, host.reg_size) }.map_err(|_| ProbeError::BadDevice)?;
+    let mut regs = MmioRegs { va: mapping.virt };
     if setup(&mut regs, &host).is_err() {
         PROBED.store(false, Ordering::Release);
         return Err(ProbeError::BadDevice);
@@ -1184,7 +1178,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), ProbeError> {
     // `brcm_pcie_probe`: setup, `brcm_pcie_enable_msi`, scan).
     let layout = enable_msi_regs(&mut regs, &host);
     *MSI_STATE.lock() = Some(MsiState {
-        va: mapping.va(),
+        va: mapping.virt,
         layout,
         target: msi_target_addr(host.inbound),
         used: 0,
@@ -1201,7 +1195,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), ProbeError> {
         crate::ecam::map_indexed_segment(
             PhysAddr::new(host.reg),
             2 << 20,
-            mapping.va(),
+            mapping.virt,
             EXT_CFG_INDEX,
             EXT_CFG_DATA,
             PCIE_STATUS,

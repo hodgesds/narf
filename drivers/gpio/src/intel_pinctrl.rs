@@ -661,13 +661,7 @@ pub fn probe(hid: &str, path: &str, soc: &'static IntelSocDesc) -> usize {
         // SAFETY: firmware-declared MMIO for this GPIO community from the
         // device's `_CRS`, owned by this serialized probe. Device mappings
         // persist for the controller's lifetime.
-        let mapping = match unsafe {
-            narf_memory::ioremap::ioremap(
-                w.mmio_base,
-                w.mmio_len,
-                narf_memory::ioremap::MmioAttrs::Device,
-            )
-        } {
+        let mapping = match unsafe { narf_bus::claim_mmio(w.mmio_base, w.mmio_len) } {
             Ok(mapping) => mapping,
             Err(error) => {
                 let _ = writeln!(
@@ -680,7 +674,7 @@ pub fn probe(hid: &str, path: &str, soc: &'static IntelSocDesc) -> usize {
             }
         };
         // SAFETY: `mapping` covers `mmio_len` bytes of device memory.
-        regs.push(unsafe { probe_regs(mapping.va(), w.mmio_len) });
+        regs.push(unsafe { probe_regs(mapping.virt, w.mmio_len) });
     }
     let live = regs.iter().filter(|r| r.is_some()).count();
     if live == 0 {

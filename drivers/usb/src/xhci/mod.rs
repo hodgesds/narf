@@ -8676,18 +8676,8 @@ pub fn probe_platform(base: u64, len: u64) -> Result<(), narf_bus::ProbeError> {
     // SAFETY: the DT node is the claiming driver's exclusive
     // claim and `base`/`len` are its firmware-described
     // register window.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(base, len, narf_memory::ioremap::MmioAttrs::Device)
-    }
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    let mmio = MmioRegion {
-        phys: narf_memory::PhysAddr::new(base),
-        virt: region.va(),
-        len,
-        kind: BarKind::Mmio64 {
-            prefetchable: false,
-        },
-    };
+    let mmio =
+        unsafe { narf_bus::claim_mmio(base, len) }.map_err(|_| narf_bus::ProbeError::BadDevice)?;
     // SAFETY: caller owns the window exclusively (above).
     let dev = unsafe { Xhci::bring_up_mmio(&device, &cap, mmio) }
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;

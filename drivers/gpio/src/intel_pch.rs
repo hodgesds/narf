@@ -29,9 +29,9 @@ use alloc::sync::Arc;
 use core::fmt::Write as _;
 
 use narf_aml::resource::ResourceItem;
+use narf_bus::MmioRegion;
 use narf_interrupts::IrqStatus;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_memory::PhysAddr;
 
 use crate::{GpioController, GpioError, GpioIrqConfig, GpioIrqHandler, GpioPull};
 
@@ -100,10 +100,8 @@ pub struct IntelPchGpioConfig {
     pub acpi_path: String,
     /// Zero-based index of this community within the parent device.
     pub community_index: u8,
-    /// Physical base of the community's MMIO window.
-    pub mmio_base: PhysAddr,
-    /// Length of the MMIO window in bytes.
-    pub mmio_len: u64,
+    /// The community's claimed register window.
+    pub regs: MmioRegion,
     /// Probed REVID (`None` if the window couldn't be probed).
     pub revid: Option<u16>,
     /// Probed PADBAR offset (`None` if the window couldn't be probed).
@@ -120,8 +118,7 @@ pub struct IntelPchGpio {
     acpi_path: String,
     #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
     community_index: u8,
-    mmio_base: PhysAddr,
-    mmio_len: u64,
+    regs: MmioRegion,
     #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
     revid: Option<u16>,
     padbar: Option<u32>,
@@ -147,8 +144,7 @@ impl IntelPchGpio {
         let IntelPchGpioConfig {
             acpi_path,
             community_index,
-            mmio_base,
-            mmio_len,
+            regs,
             revid,
             padbar,
             pin_count,
@@ -160,18 +156,21 @@ impl IntelPchGpio {
         // TGL/MTL use 0x100/0x120 or 0x200/0x220 depending on community/generation.
         // We probe them by looking for non-zero bits or valid revision.
         // Defaulting to 0x100/0x120 for Tiger Lake (Stage-1 target).
-        let (is_offset, ie_offset) = if revid.unwrap_or(0) >= 0x94 {
+        let (is_offset, ie_offset): (u32, u32) = if revid.unwrap_or(0) >= 0x94 {
             (0x200, 0x220) // Alder Lake+
         } else {
             (0x100, 0x120) // Tiger Lake and older
         };
+        // A pad is usable only while its GPI_IS/GPI_IE group registers are
+        // inside the window firmware declared.
+        let groups = regs.len.saturating_sub(u64::from(ie_offset)) / 4;
+        let pin_count = u64::from(pin_count).min(groups * 32) as u16;
 
         Self {
             name,
             acpi_path,
             community_index,
-            mmio_base,
-            mmio_len,
+            regs,
             revid,
             padbar,
             pin_count,
@@ -182,41 +181,27 @@ impl IntelPchGpio {
         }
     }
 
-    /// Read a 32-bit register at byte offset `off` within this
-    /// community's MMIO window.
+    /// Read the 32-bit register at byte offset `off` of this community.
     ///
     /// # Safety
-    /// `off + 4` must be within `self.mmio_len`, i.e. the access must
-    /// fall inside the community's mapped MMIO window. Callers obtain
-    /// `off` from [`Self::padcfg0_offset`] (which bounds-checks against
-    /// `mmio_len`) or from interrupt-register offsets that are bounded
-    /// by `pin_count`. The window itself is identity-mapped MMIO, so
-    /// `mmio_base.raw() + off` is a valid, correctly-aligned device
-    /// address with no aliasing Rust references.
+    /// `off` must name a register of the community: one from
+    /// [`Self::padcfg0_offset`], or a GPI_IS/GPI_IE group of a pad below
+    /// `pin_count`. The region refuses anything outside the window.
     #[inline]
     unsafe fn read32(&self, off: u64) -> u32 {
-        // SAFETY: the caller guarantees `off + 4 <= mmio_len`, so
-        // `mmio_base.raw() + off` addresses a dword fully inside this
-        // community's mapped MMIO window.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        unsafe { narf_arch::mmio::read32(self.mmio_base.raw() + off) }
+        // SAFETY: forwarded; the window is claimed for this controller.
+        unsafe { self.regs.read32(off) }
     }
 
-    /// Write `val` to the 32-bit register at byte offset `off` within
-    /// this community's MMIO window.
+    /// Write `val` to the 32-bit register at byte offset `off`.
     ///
     /// # Safety
-    /// Same contract as [`Self::read32`]: `off + 4` must lie within
-    /// `self.mmio_len`. The write targets a hardware register; the
-    /// caller is responsible for the value being meaningful for that
-    /// register.
+    /// Same contract as [`Self::read32`], and `val` must be meaningful
+    /// for that register.
     #[inline]
     unsafe fn write32(&self, off: u64, val: u32) {
-        // SAFETY: the caller guarantees `off + 4 <= mmio_len`, so
-        // `mmio_base.raw() + off` addresses a dword fully inside this
-        // community's mapped MMIO window.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        unsafe { narf_arch::mmio::write32(self.mmio_base.raw() + off, val) }
+        // SAFETY: forwarded; the window is claimed for this controller.
+        unsafe { self.regs.write32(off, val) }
     }
 
     fn stride(&self) -> u64 {
@@ -228,9 +213,13 @@ impl IntelPchGpio {
     }
 
     fn padcfg0_offset(&self, pin: u16) -> Option<u64> {
+        if pin >= self.pin_count {
+            return None;
+        }
         let base = self.padbar? as u64;
         let off = base + (pin as u64 * self.stride());
-        if off + 4 <= self.mmio_len {
+        // PADCFG0 and PADCFG1.
+        if self.regs.contains(off, 8) {
             Some(off)
         } else {
             None
@@ -251,7 +240,7 @@ impl IntelPchGpio {
             // constants chosen from REVID) plus `g*4`, with
             // `g < ceil(pin_count/32)`. The community window always
             // contains the full GPI_IS/GPI_IE arrays for its pads, so
-            // these offsets are within `mmio_len`.
+            // these offsets are within the window.
             // SAFETY: Valid MMIO bounds or trusted driver environment
             let status = unsafe { self.read32(is_reg) };
             // SAFETY: as above — `ie_reg` is the matching GPI_IE group
@@ -267,8 +256,10 @@ impl IntelPchGpio {
             for bit in 0..32 {
                 if active & (1 << bit) != 0 {
                     let pin = (g * 32 + bit) as u16;
-                    let h = self.handlers.lock();
-                    if let Some(handler) = h.get(&pin) {
+                    // Not under the table lock: a handler may re-register
+                    // or unregister its own pin.
+                    let handler = self.handlers.lock().get(&pin).copied();
+                    if let Some(handler) = handler {
                         handler(pin);
                         handled = IrqStatus::Handled;
                     }
@@ -311,7 +302,7 @@ impl GpioController for IntelPchGpio {
     fn read_pin(&self, pin: u16) -> Result<bool, GpioError> {
         let off = self.padcfg0_offset(pin).ok_or(GpioError::InvalidPin)?;
         // SAFETY: `padcfg0_offset` returned `Some`, which guarantees
-        // `off + 4 <= mmio_len`, satisfying `read32`'s contract.
+        // `off + 4 <= regs.len`, satisfying `read32`'s contract.
         // SAFETY: Valid MMIO bounds or trusted driver environment
         let val = unsafe { self.read32(off) };
         Ok(val & PADCFG0_GPIORXSTATE != 0)
@@ -319,7 +310,7 @@ impl GpioController for IntelPchGpio {
 
     fn set_pin(&self, pin: u16, value: bool) -> Result<(), GpioError> {
         let off = self.padcfg0_offset(pin).ok_or(GpioError::InvalidPin)?;
-        // SAFETY: `padcfg0_offset` returned `Some`, so `off + 4 <= mmio_len`.
+        // SAFETY: `padcfg0_offset` returned `Some`, so `off + 4 <= regs.len`.
         let mut val = unsafe { self.read32(off) };
         if value {
             val |= PADCFG0_GPIOTXSTATE;
@@ -343,7 +334,7 @@ impl GpioController for IntelPchGpio {
         let off = self.padcfg0_offset(pin).ok_or(GpioError::InvalidPin)?;
 
         // 1. Program pad configuration.
-        // SAFETY: `padcfg0_offset` returned `Some`, so `off + 4 <= mmio_len`.
+        // SAFETY: `padcfg0_offset` returned `Some`, so `off + 4 <= regs.len`.
         let mut val = unsafe { self.read32(off) };
         // Mode = GPIO, RX enabled, TX disabled.
         val &= !PADCFG0_PMODE_MASK;
@@ -377,9 +368,9 @@ impl GpioController for IntelPchGpio {
         // 2. Program pull-up/down in PADCFG1.
         // SAFETY: PADCFG1 sits at `off + 4` within the same pad slot.
         // The pad stride is >= 8 bytes and `pin_count` was derived in
-        // `probe_community` as `(mmio_len - padbar) / stride`, so every
+        // `probe_community` as `(regs.len - padbar) / stride`, so every
         // pad's full slot (including PADCFG1 at `off + 4`) lies inside
-        // `mmio_len`; thus `(off + 4) + 4 <= mmio_len`.
+        // the window; thus `(off + 4) + 4 <= regs.len`.
         // SAFETY: Valid MMIO bounds or trusted driver environment
         let mut val1 = unsafe { self.read32(off + 4) };
         val1 &= !(0b1111 << 10); // Termination mask.
@@ -400,7 +391,7 @@ impl GpioController for IntelPchGpio {
         let ie_reg = self.ie_offset as u64 + (g * 4);
         // SAFETY: `ie_reg` is the GPI_IE group register for `pin`'s
         // group (`g = pin / 32`), within the GPI_IE array that the
-        // community window always maps; so `ie_reg + 4 <= mmio_len`.
+        // community window always maps; so `ie_reg + 4 <= regs.len`.
         // SAFETY: Valid MMIO bounds or trusted driver environment
         let mut ie = unsafe { self.read32(ie_reg) };
         ie |= 1 << bit;
@@ -417,7 +408,7 @@ impl GpioController for IntelPchGpio {
             let ie_reg = self.ie_offset as u64 + (g * 4);
             // SAFETY: `ie_reg` is the GPI_IE group register for `pin`'s
             // group, within the always-mapped GPI_IE array, so
-            // `ie_reg + 4 <= mmio_len`.
+            // `ie_reg + 4 <= regs.len`.
             // SAFETY: Valid MMIO bounds or trusted driver environment
             let mut ie = unsafe { self.read32(ie_reg) };
             ie &= !(1 << bit);
@@ -425,7 +416,7 @@ impl GpioController for IntelPchGpio {
             unsafe { self.write32(ie_reg, ie) };
 
             // Disable RX to save power.
-            // SAFETY: `padcfg0_offset` returned `Some`, so `off + 4 <= mmio_len`.
+            // SAFETY: `padcfg0_offset` returned `Some`, so `off + 4 <= regs.len`.
             let mut val = unsafe { self.read32(off) };
             val |= PADCFG0_GPIORXDIS;
             // SAFETY: same bounded `off` from `padcfg0_offset`.
@@ -518,18 +509,11 @@ pub(crate) fn decode_ctrl_crs(path: &str) -> Option<CtrlResources> {
 /// return shape.
 ///
 /// # Safety
-/// `mmio_base..mmio_base + mmio_len` must be a readable, mapped MMIO
-/// (or test-backed) region. See [`probe_community`].
+/// See [`probe_community`].
 #[doc(hidden)]
-pub unsafe fn __probe_community_for_test(
-    mmio_base: PhysAddr,
-    mmio_len: u64,
-) -> Option<(u16, u32, bool, u16)> {
-    // SAFETY: forwarded directly from this function's own contract:
-    // the caller guarantees the `[mmio_base, mmio_base + mmio_len)`
-    // region is mapped and readable.
-    // SAFETY: Valid MMIO bounds or trusted driver environment
-    unsafe { probe_community(mmio_base, mmio_len) }
+pub unsafe fn __probe_community_for_test(regs: &MmioRegion) -> Option<(u16, u32, bool, u16)> {
+    // SAFETY: forwarded directly from this function's own contract.
+    unsafe { probe_community(regs) }
 }
 
 /// Probe a candidate community MMIO window: read REVID + PADBAR and
@@ -538,11 +522,10 @@ pub unsafe fn __probe_community_for_test(
 /// or has an out-of-range PADBAR.
 ///
 /// # Safety
-/// `mmio_base..mmio_base + mmio_len` must be a mapped, readable MMIO
-/// region for the duration of the call. Only the REVID (offset 0x0)
-/// and PADBAR (offset 0xC) dwords are read, and only after checking
-/// `mmio_len >= 0x10`, so both reads stay inside the window.
-unsafe fn probe_community(mmio_base: PhysAddr, mmio_len: u64) -> Option<(u16, u32, bool, u16)> {
+/// `regs` must be a live window whose REVID (offset 0x0) and PADBAR
+/// (offset 0xC) dwords may be read.
+unsafe fn probe_community(regs: &MmioRegion) -> Option<(u16, u32, bool, u16)> {
+    let mmio_len = regs.len;
     if mmio_len < 0x10 {
         return None;
     }
@@ -550,7 +533,7 @@ unsafe fn probe_community(mmio_base: PhysAddr, mmio_len: u64) -> Option<(u16, u3
     // at offset `REG_REVID` (0x0) is within the caller-provided mapped
     // window.
     // SAFETY: Valid MMIO bounds or trusted driver environment
-    let revid_raw = unsafe { narf_arch::mmio::read32(mmio_base.raw() + REG_REVID) };
+    let revid_raw = unsafe { regs.read32(REG_REVID) };
     if revid_raw == u32::MAX {
         return None;
     }
@@ -559,7 +542,7 @@ unsafe fn probe_community(mmio_base: PhysAddr, mmio_len: u64) -> Option<(u16, u3
     // SAFETY: `REG_PADBAR` (0xC) + 4 = 0x10 <= mmio_len (checked above),
     // so the PADBAR dword is within the mapped window.
     // SAFETY: Valid MMIO bounds or trusted driver environment
-    let padbar = unsafe { narf_arch::mmio::read32(mmio_base.raw() + REG_PADBAR) };
+    let padbar = unsafe { regs.read32(REG_PADBAR) };
     if (padbar as u64) >= mmio_len || padbar < 0x10 {
         return None;
     }
@@ -606,13 +589,20 @@ fn probe_one(hid: &str, path: &str) -> usize {
     let mut controllers = alloc::vec::Vec::new();
     let mut registered = 0usize;
     for (idx, c) in res.communities.iter().enumerate() {
-        let phys = PhysAddr::new(c.mmio_base);
-        // SAFETY: `phys`/`c.mmio_len` come from a Memory/AddressSpace
-        // resource in the device's `_CRS`, i.e. firmware-declared MMIO
-        // for this GPIO community; that physical range is identity-
-        // mapped and readable, satisfying `probe_community`'s contract.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        let probe = unsafe { probe_community(phys, c.mmio_len) };
+        // SAFETY: the range is a memory resource of this device's `_CRS`,
+        // and the serialized platform probe is its only owner.
+        let regs = match unsafe { narf_bus::claim_mmio(c.mmio_base, c.mmio_len) } {
+            Ok(regs) => regs,
+            Err(error) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  intel-pch-gpio: {path} community {idx} mapping failed: {error:?}"
+                );
+                continue;
+            }
+        };
+        // SAFETY: the window just claimed; REVID and PADBAR are read-only.
+        let probe = unsafe { probe_community(&regs) };
         let (revid, padbar, has_debounce, pin_count) = match probe {
             Some(t) => (Some(t.0), Some(t.1), t.2, t.3),
             None => (None, None, false, 0),
@@ -620,8 +610,7 @@ fn probe_one(hid: &str, path: &str) -> usize {
         let ctrl = Arc::new(IntelPchGpio::new(IntelPchGpioConfig {
             acpi_path: path.to_string(),
             community_index: idx as u8,
-            mmio_base: phys,
-            mmio_len: c.mmio_len,
+            regs,
             revid,
             padbar,
             pin_count,
@@ -688,9 +677,11 @@ static GSI_MAPPING: IrqSafeSpinLock<BTreeMap<u8, &'static [Arc<IntelPchGpio>]>> 
 #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 fn global_gsi_dispatch(vector: u8) -> IrqStatus {
     let mut handled = IrqStatus::None;
-    let g = GSI_MAPPING.lock();
-    if let Some(ctrls) = g.get(&vector) {
-        for ctrl in *ctrls {
+    // The list is leaked, so only the lookup needs the lock: a pin handler
+    // may ask for its controller's vector.
+    let ctrls = GSI_MAPPING.lock().get(&vector).copied();
+    if let Some(ctrls) = ctrls {
+        for ctrl in ctrls {
             if ctrl.dispatch_irq() == IrqStatus::Handled {
                 handled = IrqStatus::Handled;
             }

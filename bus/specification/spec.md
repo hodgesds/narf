@@ -140,6 +140,21 @@ this entry point from their first mapping. Identical ready mappings reuse
 their VA; conflicting prior mappings still fail closed. Its exclusive
 device/config-space ownership contract is the same as `map_bar`.
 
+`unsafe claim_mmio(phys, len) -> Result<MmioRegion, BarError>` is the same for
+a window firmware describes instead of a BAR: a devicetree `reg`, an ACPI
+`_CRS` memory range, a chipset base read from configuration space (Linux
+`devm_platform_ioremap_resource`). The window is claimed, mapped Device, and
+refused when it is empty, wraps, or covers System RAM. A driver's constructor
+takes the returned region, not the physical address: the kernel maps no MMIO at
+its physical address, so `MmioRegion::virt` is never `phys`. Two host checks in
+`cargo-narf` hold this: no register access or `virt` takes a `PhysAddr`'s raw
+value, and no driver maps Device memory with `ioremap` outside a short list of
+firmware tables that live in reserved RAM.
+
+`unsafe pci_rom::read_image(device, max) -> Result<Vec<u8>, PciOpError>` gives
+the driver that owns a function its expansion ROM: the decoder is turned on,
+the ROM claimed and mapped, the image chain copied, and both undone.
+
 `MsixTable::enable()` enables delivery and clears the function mask after
 entries and handlers are programmed. `unsafe MsixTable::disable()` masks
 the function and clears MSI-X enable; the owner must stop device causes

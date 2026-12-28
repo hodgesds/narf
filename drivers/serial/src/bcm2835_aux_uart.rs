@@ -557,21 +557,15 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // most once) and `reg` is the firmware-described
     // register window, at least the binding's 0x40
     // bytes.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(
-            node.reg,
-            node.reg_size,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let region = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     let baud = node
         .current_speed
         .filter(|&speed| speed != 0)
         .unwrap_or(DEFAULT_BAUD);
     let port = Arc::new(MiniUart::new(
         Mmio {
-            va: region.va() as usize,
+            va: region.virt as usize,
         },
         clock_hz,
         Some(clock),
@@ -602,7 +596,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             name: NAME,
             baud,
             kind: UartFamily::Bcm2835Aux,
-            virt: Some(region.va()),
+            regs: Some(region),
         });
     }
     let console = narf_firmware_fdt::console::stdout_console_node(blob);

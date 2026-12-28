@@ -17,15 +17,15 @@
 //! backend from the shim would poke the wrong ports, so the registry
 //! now carries the real base and the MMIO exclusion is gone.
 //!
-//! Entries whose registers need a non-identity mapping also carry
-//! the kernel VA (`virt`): the kernel does not identity-map MMIO, so
-//! a consumer that rebuilds a handle from such an entry must use
-//! `virt`, never the physical base. `None` means the physical base
-//! is directly reachable (the identity map, x86_64).
+//! The base names the port. An MMIO entry also carries the window its
+//! probe claimed (`regs`): the kernel maps no MMIO at its physical
+//! address, so a consumer that rebuilds a handle from an entry uses that
+//! window, and an MMIO entry without one cannot be driven.
 
 extern crate alloc;
 
 use alloc::vec::Vec;
+use narf_bus::MmioRegion;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::uart_8250::UartBase;
@@ -76,11 +76,9 @@ pub struct UartInfo {
     /// Which UART hardware family this entry describes — the
     /// handle a consumer rebuilds from it.
     pub kind: UartFamily,
-    /// Kernel VA of the register block, when the port needs a
-    /// non-identity mapping (PL011 on aarch64: the probe's `ioremap`
-    /// Device mapping). `None` means the physical base is directly
-    /// reachable.
-    pub virt: Option<u64>,
+    /// The register window the port's probe claimed. `None` for a
+    /// port-I/O UART; an MMIO entry without one cannot be driven.
+    pub regs: Option<MmioRegion>,
 }
 
 static REGISTRY: IrqSafeSpinLock<Vec<UartInfo>> = IrqSafeSpinLock::new(Vec::new());

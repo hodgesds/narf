@@ -122,3 +122,29 @@ fn mmio_region_bounds_enforced() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("bus/bar", mmio_region_bounds_enforced);
+
+/// The platform form refuses what `map_bar` refuses: a device window over
+/// System RAM, an empty one, and one that wraps.
+fn claim_mmio_refuses_ram_and_empty_windows() -> TestResult {
+    let Ok(frame) = narf_memory::alloc_pages_on(0, 0) else {
+        return TestResult::Skip("frame allocator drained");
+    };
+    let phys = frame.start_address().raw();
+    // SAFETY: the test owns the frame; every claim here is to be refused.
+    let (over_ram, empty, wrapping) = unsafe {
+        (
+            crate::claim_mmio(phys, 0x1000),
+            crate::claim_mmio(phys, 0),
+            crate::claim_mmio(u64::MAX - 0xFFF, 0x2000),
+        )
+    };
+    narf_memory::free_pages(frame, 0);
+    if over_ram.is_ok() {
+        return TestResult::Fail("a register window over System RAM was mapped");
+    }
+    if empty.is_ok() || wrapping.is_ok() {
+        return TestResult::Fail("an empty or wrapping window was mapped");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bus/bar", claim_mmio_refuses_ram_and_empty_windows);

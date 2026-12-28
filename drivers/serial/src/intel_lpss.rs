@@ -22,7 +22,7 @@ use alloc::sync::Arc;
 use core::fmt::Write as _;
 
 use narf_aml::resource::ResourceItem;
-use narf_memory::PhysAddr;
+use narf_bus::MmioRegion;
 
 use crate::uart_8250::Uart8250;
 
@@ -44,48 +44,45 @@ const LPSS_PRIV_REMAP_ADDR: u64 = LPSS_PRIV_OFFSET + 0x40;
 pub struct IntelLpssUart {
     pub name: String,
     pub uart: Arc<narf_lib::sync::IrqSafeSpinLock<Uart8250>>,
-    pub mmio_base: PhysAddr,
-    pub mmio_len: u64,
+    pub regs: MmioRegion,
 }
 
 impl core::fmt::Debug for IntelLpssUart {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("IntelLpssUart")
             .field("name", &self.name)
-            .field("mmio_base", &self.mmio_base)
+            .field("regs", &self.regs)
             .finish()
     }
 }
 
 impl IntelLpssUart {
-    pub fn new(name: String, mmio_base: PhysAddr, mmio_len: u64, irq: Option<u8>) -> Self {
+    pub fn new(name: String, regs: MmioRegion, irq: Option<u8>) -> Self {
         // DesignWare UARTs on Intel PCH typically use 100MHz or 120MHz clock.
         // TGL/ADL use 100MHz.
-        let uart = Uart8250::new_mmio(mmio_base, irq, 2, 100_000_000);
+        let uart = Uart8250::new_mmio(regs, irq, 2, 100_000_000);
         Self {
             name,
             uart: Arc::new(narf_lib::sync::IrqSafeSpinLock::new(uart)),
-            mmio_base,
-            mmio_len,
+            regs,
         }
     }
 
     /// Ungate the LPSS core and initialize the DesignWare 8250.
     pub fn init(&self, baud: u32) -> bool {
-        // SAFETY: exclusive access during probe.
+        // The controller wants its own bus address back, so this is the
+        // one place the physical base is a value.
+        let base = self.regs.phys.raw();
+        // SAFETY: exclusive access during probe; `probe_one` checked that
+        // the claimed window reaches the private registers.
         unsafe {
             // Un-gate LPSS core.
-            narf_arch::mmio::write32(self.mmio_base.raw() + LPSS_PRIV_RESETS, 0);
-            narf_arch::mmio::write32(self.mmio_base.raw() + LPSS_PRIV_RESETS, 0x7); // FUNC | APB | IDMA
-                                                                                    // Program Remap Address.
-            narf_arch::mmio::write32(
-                self.mmio_base.raw() + LPSS_PRIV_REMAP_ADDR,
-                (self.mmio_base.raw() & 0xFFFFFFFF) as u32,
-            );
-            narf_arch::mmio::write32(
-                self.mmio_base.raw() + LPSS_PRIV_REMAP_ADDR + 4,
-                (self.mmio_base.raw() >> 32) as u32,
-            );
+            self.regs.write32(LPSS_PRIV_RESETS, 0);
+            self.regs.write32(LPSS_PRIV_RESETS, 0x7); // FUNC | APB | IDMA
+                                                      // Program Remap Address.
+            self.regs.write32(LPSS_PRIV_REMAP_ADDR, base as u32);
+            self.regs
+                .write32(LPSS_PRIV_REMAP_ADDR + 4, (base >> 32) as u32);
         }
 
         let mut u = self.uart.lock();
@@ -132,10 +129,30 @@ fn probe_one(path: &str) -> Option<()> {
 
     let (base, len) = mmio?;
 
+    if len < LPSS_PRIV_REMAP_ADDR + 8 {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  lpss-uart: {path} invalid MMIO range {base:#x}+{len:#x}"
+        );
+        return None;
+    }
+    // SAFETY: the range is this device's `_CRS` memory resource, and the
+    // serialized platform probe is its only owner.
+    let regs = match unsafe { narf_bus::claim_mmio(base, len) } {
+        Ok(regs) => regs,
+        Err(error) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  lpss-uart: {path} MMIO mapping failed: {error:?}"
+            );
+            return None;
+        }
+    };
+
     // IRQ routing.
     let irq_vec = gsi.and_then(try_route_gsi);
 
-    let drv = IntelLpssUart::new(path.to_string(), PhysAddr::new(base), len, irq_vec);
+    let drv = IntelLpssUart::new(path.to_string(), regs, irq_vec);
 
     if !drv.init(115_200) {
         let _ = writeln!(
@@ -166,17 +183,17 @@ fn probe_one(path: &str) -> Option<()> {
     // Leak the path string for the static registry.
     let static_name: &'static str = Box::leak(path.to_string().into_boxed_str());
     crate::registry::register(crate::registry::UartInfo {
-        base: crate::uart_8250::UartBase::Mmio(PhysAddr::new(base)),
+        base: crate::uart_8250::UartBase::Mmio(regs.phys),
         reg_shift: 2,
         clock_hz: 100_000_000,
         irq: irq_vec,
         name: static_name,
         baud: 115_200,
         kind: crate::registry::UartFamily::Uart8250,
-        virt: None,
+        regs: Some(regs),
     });
     crate::serdev::controller_add(
-        crate::uart_8250::UartBase::Mmio(PhysAddr::new(base)),
+        crate::uart_8250::UartBase::Mmio(regs.phys),
         crate::serdev::ControllerNode::Acpi(path.to_string()),
     );
 

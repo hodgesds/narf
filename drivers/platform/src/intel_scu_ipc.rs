@@ -532,10 +532,7 @@ fn probe_one(path: &str, name: &str) -> Result<(), i64> {
     }
     // SAFETY: `_CRS` hands this block to the IPC driver alone; Device
     // attributes keep the registers uncached.
-    let mapping = unsafe {
-        narf_memory::ioremap::ioremap(base, len, narf_memory::ioremap::MmioAttrs::Device)
-    }
-    .map_err(|_| ENOMEM)?;
+    let mapping = unsafe { narf_bus::claim_mmio(base, len) }.map_err(|_| ENOMEM)?;
     let parent = acpi_platform_device_node(
         path,
         name,
@@ -546,7 +543,7 @@ fn probe_one(path: &str, name: &str) -> Result<(), i64> {
         Some(&parent),
         IntelScuIpcData {
             io: Arc::new(MmioIo {
-                va: mapping.va(),
+                va: mapping.virt,
                 len,
             }),
             irq: first_irq(&items),

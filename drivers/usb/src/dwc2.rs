@@ -1321,16 +1321,10 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // bus DT-match registry binds a node at most once) and `reg`
     // is the firmware-described register window, at least the
     // accepted `REG_WINDOW` bytes.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(
-            node.reg,
-            node.reg_size,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let region = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     let io = Mmio {
-        va: region.va() as usize,
+        va: region.virt as usize,
     };
     let core = identify(&io).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     let fifo = fifo_plan(&node, &core).map_err(|_| narf_bus::ProbeError::BadDevice)?;

@@ -44,12 +44,14 @@
 extern crate alloc;
 
 use crate::registry;
+use narf_bus::MmioRegion;
 use narf_memory::PhysAddr;
 
 // ── UartBase ──────────────────────────────────────────────────────────
 
-/// UART register base address — either an I/O port (legacy x86) or
-/// a physical MMIO address.
+/// What names a UART: an I/O port (legacy x86) or a physical MMIO
+/// address. An MMIO port's registers are reached through the window its
+/// probe claimed, never through this address.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum UartBase {
     Io(u16),
@@ -160,29 +162,41 @@ pub fn baud_divisor(baud: u32, clock_hz: u32) -> Option<u16> {
 
 // ── Register accessors ────────────────────────────────────────────────
 
+/// Bytes the eight 8250 registers span at stride `1 << shift`.
+pub const fn register_bytes(shift: u8) -> u64 {
+    ((REG_SCR as u64) << shift) + 1
+}
+
+/// How a port's registers are reached. The physical MMIO base in
+/// [`UartBase`] names the port and is never dereferenced: the kernel maps
+/// no MMIO at its physical address.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Access {
+    Port(u16),
+    Mmio(MmioRegion),
+}
+
 /// Write a byte to a UART register.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-unsafe fn uart_write(base: UartBase, shift: u8, reg: u16, val: u8) {
-    match base {
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        UartBase::Io(p) => unsafe { narf_arch::x86_64::io_port::outb(p + (reg << shift), val) },
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        UartBase::Mmio(a) => unsafe {
-            narf_arch::mmio::write8(a.raw() + ((reg as u64) << shift), val)
-        },
+unsafe fn uart_write(access: &Access, shift: u8, reg: u16, val: u8) {
+    match access {
+        // SAFETY: the port's own registers, per the caller.
+        Access::Port(p) => unsafe { narf_arch::x86_64::io_port::outb(p + (reg << shift), val) },
+        // SAFETY: a register of the claimed window, which bounds it.
+        Access::Mmio(regs) => unsafe { regs.write8((reg as u64) << shift, val) },
     }
 }
 
 /// Read a byte from a UART register.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-unsafe fn uart_read(base: UartBase, shift: u8, reg: u16) -> u8 {
-    match base {
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        UartBase::Io(p) => unsafe { narf_arch::x86_64::io_port::inb(p + (reg << shift)) },
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        UartBase::Mmio(a) => unsafe { narf_arch::mmio::read8(a.raw() + ((reg as u64) << shift)) },
+unsafe fn uart_read(access: &Access, shift: u8, reg: u16) -> u8 {
+    match access {
+        // SAFETY: the port's own registers, per the caller.
+        Access::Port(p) => unsafe { narf_arch::x86_64::io_port::inb(p + (reg << shift)) },
+        // SAFETY: a register of the claimed window, which bounds it.
+        Access::Mmio(regs) => unsafe { regs.read8((reg as u64) << shift) },
     }
 }
 
@@ -221,8 +235,9 @@ pub enum UartType {
 /// from the registry entry, as the PCI and LPSS probes already do.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Uart8250 {
-    /// Register base address.
+    /// The port's identity.
     pub base: UartBase,
+    access: Access,
     /// Register stride (log2). 0 = 1 byte, 2 = 4 bytes.
     pub reg_shift: u8,
     /// Input clock frequency in Hz.
@@ -240,6 +255,7 @@ impl Uart8250 {
     pub fn new(base: u16, irq: Option<u8>) -> Self {
         Self {
             base: UartBase::Io(base),
+            access: Access::Port(base),
             reg_shift: 0,
             clock_hz: UART_CLOCK_HZ,
             irq,
@@ -248,15 +264,42 @@ impl Uart8250 {
         }
     }
 
-    /// Construct a new handle for an MMIO-mapped 8250 port.
-    pub fn new_mmio(base_addr: PhysAddr, irq: Option<u8>, reg_shift: u8, clock_hz: u32) -> Self {
+    /// Construct a new handle for an MMIO 8250 port over the window its
+    /// probe claimed ([`narf_bus::map_bar_control`] for a PCI function,
+    /// [`narf_bus::claim_mmio`] for a firmware-described one).
+    pub fn new_mmio(regs: MmioRegion, irq: Option<u8>, reg_shift: u8, clock_hz: u32) -> Self {
         Self {
-            base: UartBase::Mmio(base_addr),
+            base: UartBase::Mmio(regs.phys),
+            access: Access::Mmio(regs),
             reg_shift,
             clock_hz,
             irq,
             uart_type: UartType::NotDetected,
             baud: 0,
+        }
+    }
+
+    /// Rebuild the handle of a registered 8250. `None` for an MMIO entry
+    /// that carries no claimed window, or one too short for the register
+    /// file: there is nothing such a handle could reach.
+    pub fn from_entry(entry: &registry::UartInfo) -> Option<Self> {
+        match entry.base {
+            UartBase::Io(port) => {
+                let mut uart = Self::new(port, entry.irq);
+                uart.clock_hz = entry.clock_hz;
+                Some(uart)
+            }
+            UartBase::Mmio(_) => {
+                let regs = entry
+                    .regs
+                    .filter(|regs| regs.contains(0, register_bytes(entry.reg_shift)))?;
+                Some(Self::new_mmio(
+                    regs,
+                    entry.irq,
+                    entry.reg_shift,
+                    entry.clock_hz,
+                ))
+            }
         }
     }
 
@@ -268,8 +311,8 @@ impl Uart8250 {
     pub fn detect(&mut self) -> UartType {
         // SAFETY: all I/O to base registers, kernel context.
         let has_scratch = unsafe {
-            uart_write(self.base, self.reg_shift, REG_SCR, 0xAB);
-            let rb = uart_read(self.base, self.reg_shift, REG_SCR);
+            uart_write(&self.access, self.reg_shift, REG_SCR, 0xAB);
+            let rb = uart_read(&self.access, self.reg_shift, REG_SCR);
             rb == 0xAB
         };
         if !has_scratch {
@@ -280,12 +323,12 @@ impl Uart8250 {
         // SAFETY: Valid MMIO bounds or trusted driver environment
         let has_fifo = unsafe {
             uart_write(
-                self.base,
+                &self.access,
                 self.reg_shift,
                 REG_FCR,
                 FCR_FIFO_ENABLE | FCR_CLEAR_RX | FCR_CLEAR_TX,
             );
-            let iir = uart_read(self.base, self.reg_shift, REG_IIR);
+            let iir = uart_read(&self.access, self.reg_shift, REG_IIR);
             (iir & IIR_FIFO_ENABLED) == IIR_FIFO_ENABLED
         };
         self.uart_type = if has_fifo {
@@ -311,15 +354,15 @@ impl Uart8250 {
         };
         // SAFETY: LCR.DLAB sequence.
         unsafe {
-            uart_write(self.base, self.reg_shift, REG_LCR, LCR_DLAB);
-            uart_write(self.base, self.reg_shift, REG_DLL, (div & 0xFF) as u8);
+            uart_write(&self.access, self.reg_shift, REG_LCR, LCR_DLAB);
+            uart_write(&self.access, self.reg_shift, REG_DLL, (div & 0xFF) as u8);
             uart_write(
-                self.base,
+                &self.access,
                 self.reg_shift,
                 REG_DLM,
                 ((div >> 8) & 0xFF) as u8,
             );
-            uart_write(self.base, self.reg_shift, REG_LCR, LCR_8N1);
+            uart_write(&self.access, self.reg_shift, REG_LCR, LCR_8N1);
         }
         self.baud = baud;
         true
@@ -338,7 +381,7 @@ impl Uart8250 {
             return false;
         }
         // SAFETY: Valid MMIO bounds or trusted driver environment
-        unsafe { uart_write(self.base, self.reg_shift, REG_IER, 0x00) };
+        unsafe { uart_write(&self.access, self.reg_shift, REG_IER, 0x00) };
         if !self.set_baud(baud) {
             return false;
         }
@@ -346,7 +389,7 @@ impl Uart8250 {
             // SAFETY: Valid MMIO bounds or trusted driver environment
             unsafe {
                 uart_write(
-                    self.base,
+                    &self.access,
                     self.reg_shift,
                     REG_FCR,
                     FCR_FIFO_ENABLE | FCR_CLEAR_RX | FCR_CLEAR_TX | FCR_TRIGGER_14,
@@ -356,7 +399,7 @@ impl Uart8250 {
         // SAFETY: Valid MMIO bounds or trusted driver environment
         unsafe {
             uart_write(
-                self.base,
+                &self.access,
                 self.reg_shift,
                 REG_MCR,
                 MCR_DTR | MCR_RTS | MCR_OUT2,
@@ -374,7 +417,7 @@ impl Uart8250 {
     #[cfg(target_arch = "x86_64")]
     pub fn enable_rx_irq(&self) {
         // SAFETY: Valid MMIO bounds or trusted driver environment
-        unsafe { uart_write(self.base, self.reg_shift, REG_IER, IER_RDA) };
+        unsafe { uart_write(&self.access, self.reg_shift, REG_IER, IER_RDA) };
     }
 
     /// Write a single byte, blocking until THRE = 1.
@@ -383,12 +426,12 @@ impl Uart8250 {
         // SAFETY: Valid MMIO bounds or trusted driver environment
         unsafe {
             loop {
-                let lsr = uart_read(self.base, self.reg_shift, REG_LSR);
+                let lsr = uart_read(&self.access, self.reg_shift, REG_LSR);
                 if lsr & LSR_THRE != 0 {
                     break;
                 }
             }
-            uart_write(self.base, self.reg_shift, REG_THR_RBR, byte);
+            uart_write(&self.access, self.reg_shift, REG_THR_RBR, byte);
         }
     }
 
@@ -400,9 +443,9 @@ impl Uart8250 {
     pub fn read_byte(&self) -> Option<u8> {
         // SAFETY: Valid MMIO bounds or trusted driver environment
         unsafe {
-            let lsr = uart_read(self.base, self.reg_shift, REG_LSR);
+            let lsr = uart_read(&self.access, self.reg_shift, REG_LSR);
             if lsr & LSR_DR != 0 {
-                Some(uart_read(self.base, self.reg_shift, REG_THR_RBR))
+                Some(uart_read(&self.access, self.reg_shift, REG_THR_RBR))
             } else {
                 None
             }
@@ -417,7 +460,7 @@ impl Uart8250 {
     #[cfg(target_arch = "x86_64")]
     pub fn read_lsr(&self) -> u8 {
         // SAFETY: Valid MMIO bounds or trusted driver environment
-        unsafe { uart_read(self.base, self.reg_shift, REG_LSR) }
+        unsafe { uart_read(&self.access, self.reg_shift, REG_LSR) }
     }
 
     #[cfg(not(target_arch = "x86_64"))]
@@ -460,7 +503,7 @@ pub fn register_legacy_uarts() {
             name,
             baud: 115_200,
             kind: registry::UartFamily::Uart8250,
-            virt: None,
+            regs: None,
         });
     }
 }

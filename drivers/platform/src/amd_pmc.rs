@@ -557,16 +557,9 @@ impl Mailbox for Mmio {
         use crate::amd_pmc_quirks::FCH_PM_SCRATCH;
         // SAFETY: the FCH PM scratch byte is chipset MMIO no other NARF owner
         // maps; one byte is read and written back, as Linux does.
-        if let Ok(mapping) = unsafe {
-            narf_memory::ioremap::ioremap(
-                FCH_PM_SCRATCH,
-                1,
-                narf_memory::ioremap::MmioAttrs::Device,
-            )
-        } {
-            let at = mapping.va() as *mut u8;
+        if let Ok(scratch) = unsafe { narf_bus::claim_mmio(FCH_PM_SCRATCH, 1) } {
             // SAFETY: the byte just mapped.
-            unsafe { core::ptr::write_volatile(at, core::ptr::read_volatile(at) & !1) };
+            unsafe { scratch.write8(0, scratch.read8(0) & !1) };
         }
     }
 }
@@ -793,10 +786,8 @@ pub fn init() -> Result<(), PmcError> {
     let phys = amd_smu::window(lo, hi);
     // SAFETY: the PMC's mailbox window is device MMIO that no other owner
     // maps; Device attributes keep the accesses uncached and ordered.
-    let mapping = unsafe {
-        narf_memory::ioremap::ioremap(phys, MAPPING_SIZE, narf_memory::ioremap::MmioAttrs::Device)
-    }
-    .map_err(|_| PmcError::Absent)?;
+    let mapping =
+        unsafe { narf_bus::claim_mmio(phys, MAPPING_SIZE) }.map_err(|_| PmcError::Absent)?;
     let options = Options::parse(&narf_boot::args());
     let quirk = if options.disable_workarounds {
         crate::amd_pmc_quirks::Quirk::default()
@@ -815,7 +806,7 @@ pub fn init() -> Result<(), PmcError> {
     };
     *amd_smu::lock(&PMC.lock, WaitMode::current()) = Some(Bound {
         mmio: Mmio {
-            regs: mapping.va(),
+            regs: mapping.virt,
             table: None,
             wait: WaitMode::Spin,
         },

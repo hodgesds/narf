@@ -959,14 +959,11 @@ fn probe_iom_acpi() -> Result<PmcUsbIom, i64> {
     }
     // SAFETY: `_CRS` hands the IOM block to this driver; Device attributes
     // keep the status registers uncached.
-    let mapping = unsafe {
-        narf_memory::ioremap::ioremap(base, len, narf_memory::ioremap::MmioAttrs::Device)
-    }
-    .map_err(|_| ENOMEM)?;
+    let mapping = unsafe { narf_bus::claim_mmio(base, len) }.map_err(|_| ENOMEM)?;
     Ok(PmcUsbIom {
         hid: hid.to_string(),
         io: Arc::new(MmioIom {
-            va: mapping.va(),
+            va: mapping.virt,
             len,
         }),
         port_status_offset: iom_port_status_regs_offset(regs),

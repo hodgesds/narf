@@ -677,21 +677,15 @@ impl Tpm {
         }
         // SAFETY: caller-asserted MMIO window; mapped Device
         // (uncached) for the device's lifetime.
-        let mapped = unsafe {
-            narf_memory::ioremap::ioremap(
-                base,
-                TPM_LOCALITY_LEN,
-                narf_memory::ioremap::MmioAttrs::Device,
-            )
-        }
-        .map_err(|_| TpmError::NotPresent)?;
-        let regs = MmioCrbRegs { va: mapped.va() };
+        let mapped = unsafe { narf_bus::claim_mmio(base, TPM_LOCALITY_LEN) }
+            .map_err(|_| TpmError::NotPresent)?;
+        let regs = MmioCrbRegs { va: mapped.virt };
         let kind = identify(&regs)?;
         match kind {
             TpmKind::Tis => Ok(Self {
                 base,
                 kind,
-                regs_va: mapped.va(),
+                regs_va: mapped.virt,
                 cmd_buf: None,
                 rsp_buf: None,
                 info: IrqSafeSpinLock::new(UNQUERIED_INFO),
@@ -719,7 +713,7 @@ impl Tpm {
                 Ok(Self {
                     base,
                     kind,
-                    regs_va: mapped.va(),
+                    regs_va: mapped.virt,
                     cmd_buf: Some(cmd_buf),
                     rsp_buf: Some(rsp_buf),
                     info: IrqSafeSpinLock::new(UNQUERIED_INFO),

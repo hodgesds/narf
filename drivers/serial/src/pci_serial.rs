@@ -55,7 +55,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-use narf_bus::{read_bar, Bar, BarKind, BusDevice, BusDeviceCap};
+use narf_bus::{read_bar, Bar, BarKind, BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -181,6 +181,8 @@ pub enum PciSerialError {
 /// One probed PCI UART.
 #[derive(Debug)]
 pub struct PciUart {
+    /// The claimed window of a memory-mapped port.
+    pub regs: Option<MmioRegion>,
     /// PCI vendor / device ids.
     pub vendor: u16,
     pub device: u16,
@@ -221,23 +223,29 @@ fn bring_up(device: &BusDevice) -> Result<PciUart, PciSerialError> {
         return Err(PciSerialError::BadBar);
     }
 
-    let base = match bar.kind {
+    let (base, regs) = match bar.kind {
         BarKind::Io => {
             // An I/O BAR's base must fit the 16-bit port space.
             let port = bar.phys.raw();
             if port > u16::MAX as u64 {
                 return Err(PciSerialError::BadBar);
             }
-            UartBase::Io(port as u16)
+            (UartBase::Io(port as u16), None)
         }
-        BarKind::Mmio32 { .. } | BarKind::Mmio64 { .. } => UartBase::Mmio(bar.phys),
+        BarKind::Mmio32 { .. } | BarKind::Mmio64 { .. } => {
+            // SAFETY: the probe owns the function and its BARs.
+            let regs = unsafe { narf_bus::map_bar_control(device, 0) }
+                .map_err(|_| PciSerialError::BadBar)?;
+            (UartBase::Mmio(regs.phys), Some(regs))
+        }
     };
 
-    let mut uart = match base {
-        UartBase::Io(port) => Uart8250::new(port, None),
+    let mut uart = match (base, regs) {
         // A memory-mapped PCI UART uses a byte stride unless the
         // board says otherwise; Linux's `pbn_default` does the same.
-        UartBase::Mmio(addr) => Uart8250::new_mmio(addr, None, 0, crate::uart_8250::UART_CLOCK_HZ),
+        (_, Some(regs)) => Uart8250::new_mmio(regs, None, 0, crate::uart_8250::UART_CLOCK_HZ),
+        (UartBase::Io(port), None) => Uart8250::new(port, None),
+        (UartBase::Mmio(_), None) => return Err(PciSerialError::BadBar),
     };
 
     if !uart.init(DEFAULT_BAUD) {
@@ -245,6 +253,7 @@ fn bring_up(device: &BusDevice) -> Result<PciUart, PciSerialError> {
     }
 
     Ok(PciUart {
+        regs,
         vendor: device.id.vendor,
         device: device.id.device,
         prog_if: prog_if_of(device.id.class),
@@ -315,7 +324,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         name: "pci-serial",
         baud: DEFAULT_BAUD,
         kind: registry::UartFamily::Uart8250,
-        virt: None,
+        regs: port.regs,
     });
 
     narf_drivers::record_bound(narf_drivers::BoundDriver {

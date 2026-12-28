@@ -1335,7 +1335,6 @@ static SERIAL_PORTS: IrqSafeSpinLock<Option<&'static [&'static TtyPort]>> =
 
 fn build_serial_ports() -> &'static [&'static TtyPort] {
     use narf_drivers_serial::registry::{self, UartFamily};
-    use narf_drivers_serial::uart_8250::UartBase;
     let entries = registry::uarts();
     let numbers = serial_numbers_for(&entries);
     let mut ports: Vec<&'static TtyPort> = Vec::new();
@@ -1356,12 +1355,11 @@ fn build_serial_ports() -> &'static [&'static TtyPort] {
         if narf_drivers_serial::serdev::owns(entry.base) {
             continue;
         }
-        let handle: &'static Uart8250 = Box::leak(Box::new(match entry.base {
-            UartBase::Io(port) => Uart8250::new(port, entry.irq),
-            UartBase::Mmio(addr) => {
-                Uart8250::new_mmio(addr, entry.irq, entry.reg_shift, entry.clock_hz)
-            }
-        }));
+        // An MMIO port nobody mapped has no registers to be a tty over.
+        let Some(uart) = Uart8250::from_entry(entry) else {
+            continue;
+        };
+        let handle: &'static Uart8250 = Box::leak(Box::new(uart));
         ports.push(Box::leak(Box::new(TtyPort::new(PortKind::SerialPort(
             handle, index,
         )))));
@@ -2495,7 +2493,7 @@ fn smoke_serial_numbers_skip_console_and_cap() -> narf_kernel_test::TestResult {
         name: "test",
         baud: 115_200,
         kind: UartFamily::Uart8250,
-        virt: None,
+        regs: None,
     };
     let entries = alloc::vec![
         entry(UartBase::Io(COM1_BASE), 0, UART_CLOCK_HZ),

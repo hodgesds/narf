@@ -10,7 +10,6 @@
 
 use narf_bus::{BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
-use narf_memory::ioremap::{ioremap, MmioAttrs};
 
 use crate::itco::NoReboot;
 
@@ -110,13 +109,5 @@ fn gcs(lpc: &BusDevice) -> Option<MmioRegion> {
     let phys = u64::from(rcba & 0xFFFF_C000) + GCS;
     // SAFETY: the chipset decodes its own registers here while the enable
     // bit is set; nothing else in the kernel writes GCS.
-    let map = unsafe { ioremap(phys, 4, MmioAttrs::Device) }.ok()?;
-    Some(MmioRegion {
-        phys: narf_memory::PhysAddr::new(phys),
-        virt: map.va(),
-        len: 4,
-        kind: narf_bus::BarKind::Mmio32 {
-            prefetchable: false,
-        },
-    })
+    unsafe { narf_bus::claim_mmio(phys, 4) }.ok()
 }

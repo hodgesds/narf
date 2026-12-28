@@ -3487,9 +3487,7 @@ pub(crate) fn boot_clock_ready() -> bool {
             let phys = narf_time::hpet::base_phys_for_ioremap();
             // SAFETY: exclusive boot-time clock setup; this is the same
             // platform HPET window used by frame's later timer installation.
-            if let Ok(mapping) = unsafe {
-                narf_memory::ioremap::ioremap(phys, 0x1000, narf_memory::ioremap::MmioAttrs::Device)
-            } {
+            if let Ok(mapping) = unsafe { narf_bus::claim_mmio(phys, 0x1000) } {
                 // SAFETY: permanent device mapping, before IRQ timer setup;
                 // no other CPU or HPET owner accesses the counter here.
                 if let Some(measured) = unsafe { narf_time::hpet::calibrate_tsc_at(mapping.virt) }
@@ -3644,91 +3642,17 @@ pub(crate) fn read_discovery(
 // On any failure, returns None without affecting probe.
 // Linux ref: drivers/gpu/drm/amd/amdgpu/amdgpu_bios.c::amdgpu_read_bios.
 
-/// Try to read the VBIOS from the PCI expansion ROM BAR and parse the
+/// Try to read the VBIOS from the PCI expansion ROM and parse the
 /// ATOMBIOS version string.  Returns `None` on any failure.
 ///
 /// # Safety
-/// Caller holds `cap` (authority over the PCI device). Reads are
-/// performed through the identity-mapped MMIO path; garbage reads
-/// are safe (we check for the 0xFF sentinel before proceeding).
-unsafe fn read_vbios_version_from_rom(
-    cap: &Cap<BusDeviceCap, Write>,
-    device: &BusDevice,
-) -> Option<alloc::string::String> {
-    use narf_bus::bar::{BarKind, MmioRegion};
-    use narf_memory::PhysAddr;
-
-    // Get the expansion ROM BAR address from the PCI config snapshot.
-    let saved = narf_bus::pci::save_config(cap, device).ok()?;
-    let rom_bar_reg = saved.expansion_rom_bar;
-
-    // Bits[31:11] are the phys base; bit 0 = ROM_ENABLE.
-    let rom_phys_base = rom_bar_reg & !0x1u32;
-    if rom_phys_base == 0 {
-        return None;
-    }
-    let rom_phys = rom_phys_base as u64;
-
-    // Map a small probe window to read the PCI ROM header (first 3 bytes).
-    // Identity-mapped ROM window, so virt == phys.
-    let probe_region = MmioRegion {
-        phys: PhysAddr::new(rom_phys),
-        virt: rom_phys,
-        len: 512,
-        kind: BarKind::Mmio32 {
-            prefetchable: false,
-        },
-    };
-
-    // Guard against unmapped / absent ROM (reads back 0xFF 0xFF).
-    // SAFETY: identity-mapped MMIO in NARF's kernel context.
-    let b0 = unsafe { probe_region.read8(0) };
-    // SAFETY: identity-mapped MMIO in NARF's kernel context; offset 1 is the
-    // second byte of the 512-byte `probe_region` mapped at the PCI ROM base,
-    // well within bounds.
-    // SAFETY: Valid MMIO bounds or trusted driver environment
-    let b1 = unsafe { probe_region.read8(1) };
-    if b0 == 0xFF && b1 == 0xFF {
-        return None;
-    }
-
-    // PCI ROM header byte 2: image size in 512-byte blocks.
-    // SAFETY: identity-mapped MMIO in NARF's kernel context; offset 2 is the
-    // third byte of the 512-byte `probe_region` mapped at the PCI ROM base,
-    // well within bounds.
-    // SAFETY: Valid MMIO bounds or trusted driver environment
-    let blocks = unsafe { probe_region.read8(2) };
-    let rom_size: u64 = if blocks == 0 {
-        65536 // fallback: 64 KiB
-    } else {
-        (blocks as u64).saturating_mul(512)
-    }
-    // Hard cap: real AMD VBIOSes are <= 256 KiB.
-    .min(256 * 1024);
-
-    // Re-map with the full ROM size. Identity-mapped, so virt == phys.
-    let region = MmioRegion {
-        phys: PhysAddr::new(rom_phys),
-        virt: rom_phys,
-        len: rom_size,
-        kind: BarKind::Mmio32 {
-            prefetchable: false,
-        },
-    };
-
-    // Slurp ROM bytes via 32-bit reads.
-    let n_bytes = rom_size as usize;
-    let mut buf = alloc::vec![0u8; n_bytes];
-    let n4 = n_bytes / 4;
-    for i in 0..n4 {
-        // SAFETY: offset i*4 is within [0, rom_size).
-        let word = unsafe { region.read32(i as u64 * 4) };
-        let bytes = word.to_le_bytes();
-        buf[i * 4] = bytes[0];
-        buf[i * 4 + 1] = bytes[1];
-        buf[i * 4 + 2] = bytes[2];
-        buf[i * 4 + 3] = bytes[3];
-    }
+/// Caller owns the PCI function's configuration space: reading the ROM
+/// turns its address decoder on and off again.
+unsafe fn read_vbios_version_from_rom(device: &BusDevice) -> Option<alloc::string::String> {
+    // Real AMD VBIOSes are <= 256 KiB.
+    const MAX_VBIOS: usize = 256 * 1024;
+    // SAFETY: forwarded ownership of the function.
+    let buf = unsafe { narf_bus::pci_rom::read_image(device, MAX_VBIOS) }.ok()?;
 
     // Parse the ATOMBIOS header and extract the version string.
     match crate::atombios::parse(&buf) {
@@ -3967,11 +3891,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     {
         vbios_version
     } else {
-        // SAFETY: caller-authority over the device. ROM BAR is read-only
-        // from the CPU side once the phys address is known.
+        // SAFETY: this probe owns the function.
         // Linux ref: amdgpu_bios.c::amdgpu_read_bios (lines 101-140).
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        unsafe { read_vbios_version_from_rom(&cap, &device) }
+        unsafe { read_vbios_version_from_rom(&device) }
     };
 
     // Register with the DRM card registry so /sys/class/drm/card<N>/

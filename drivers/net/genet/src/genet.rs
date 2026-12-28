@@ -1011,22 +1011,8 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // SAFETY: the DT node is this driver's exclusive claim (the
     // bus DT-match registry binds a node at most once) and `reg`
     // is the firmware-described register window.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(
-            node.reg,
-            node.reg_size,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    let mmio = MmioRegion {
-        phys: narf_memory::PhysAddr::new(node.reg),
-        virt: region.va(),
-        len: node.reg_size,
-        kind: narf_bus::BarKind::Mmio32 {
-            prefetchable: false,
-        },
-    };
+    let mmio = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     // SAFETY: boot reserved every enabled shared-dma-pool in this DTB.
     let dma = unsafe { narf_bus::dma::platform_from_dt(blob, path, GENET_DMA_MASK) }
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;

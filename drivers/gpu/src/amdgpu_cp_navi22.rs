@@ -88,20 +88,11 @@ impl Doorbells {
         {
             return Err(Error::Unsupported);
         }
-        use narf_memory::ioremap::{ioremap, MmioAttrs};
         // SAFETY: the BAR window belongs to this device; doorbells require
         // uncached device memory so each 64-bit store reaches the NBIF.
-        let mapping = unsafe { ioremap(phys, DOORBELL_BYTES, MmioAttrs::Device) }
-            .map_err(|_| Error::Allocation)?;
-        Ok(Self {
-            map: MmioRegion {
-                phys: bar.phys,
-                virt: mapping.va(),
-                len: DOORBELL_BYTES,
-                kind: bar.kind,
-            },
-            bus: phys,
-        })
+        let map =
+            unsafe { narf_bus::claim_mmio(phys, DOORBELL_BYTES) }.map_err(|_| Error::Allocation)?;
+        Ok(Self { map, bus: phys })
     }
     #[cfg(feature = "kernel-test")]
     pub(crate) fn from_region(map: MmioRegion) -> Self {

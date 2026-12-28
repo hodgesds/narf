@@ -430,7 +430,14 @@ pub fn register_serial_port(
         name,
         baud,
         kind,
-        virt: Some(info.reg_virt),
+        regs: Some(narf_bus::MmioRegion {
+            phys: narf_memory::PhysAddr::new(info.reg_phys),
+            virt: info.reg_virt,
+            len: info.reg_len,
+            kind: narf_bus::BarKind::Mmio64 {
+                prefetchable: false,
+            },
+        }),
     });
     0
 }

@@ -107,34 +107,15 @@ pub(crate) fn probe_firmware_primary(
             firmware_bar(config(0x10)?, config(0x14)?).ok_or(no_device)
         };
         let bar = bar_base()?;
-        let (base, kind) = bar;
-        if (0..ROOT_REGISTERS)
-            .step_by(4096)
-            .any(|off| narf_memory::frame::is_system_ram(narf_memory::PhysAddr::new(base + off)))
-            || bar_base()? != bar
-        {
+        if bar_base()? != bar {
             return Err(no_device);
         }
         // SAFETY: the probe owns this native PCI function. The stable assigned
         // non-prefetchable BAR0 is decoded in D0; the source-defined root
-        // register block fits in its first 16 MiB. No PCI BAR is resized.
-        let mapping = unsafe {
-            narf_memory::ioremap::ioremap(
-                base,
-                ROOT_REGISTERS,
-                narf_memory::ioremap::MmioAttrs::Device,
-            )
-        }
-        .map_err(|_| no_device)?;
-        let window = crate::intel_gpu_gt_hw::AuthorizedWindow::new(
-            narf_bus::MmioRegion {
-                phys: narf_memory::PhysAddr::new(base),
-                virt: mapping.va(),
-                len: ROOT_REGISTERS,
-                kind,
-            },
-            *cap,
-        );
+        // register block fits in its first 16 MiB. No PCI BAR is resized. The
+        // claim refuses a base inside System RAM.
+        let regs = unsafe { narf_bus::claim_mmio(bar.0, ROOT_REGISTERS) }.map_err(|_| no_device)?;
+        let window = crate::intel_gpu_gt_hw::AuthorizedWindow::new(regs, *cap);
         // VF_CAP_REG is read-only; a VF or an inaccessible function cannot
         // expose a host display snapshot. Recheck the firmware mapping after
         // both register samples while the probe still owns the function.

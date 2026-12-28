@@ -689,15 +689,9 @@ fn pm_window(revision: u8, io: &Arc<dyn PortIo>) -> Option<Box<dyn FchPm>> {
     }
     // SAFETY: FCH_PM_BASE is the FCH's PM register window (fixed by the
     // platform); only PMx00..PMx02 are addressed through the mapping.
-    let mapping = unsafe {
-        narf_memory::ioremap::ioremap(
-            FCH_PM_BASE,
-            SB800_PIIX4_FCH_PM_SIZE,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    };
+    let mapping = unsafe { narf_bus::claim_mmio(FCH_PM_BASE, SB800_PIIX4_FCH_PM_SIZE) };
     match mapping {
-        Ok(m) => Some(Box::new(PmMmio { va: m.va() })),
+        Ok(m) => Some(Box::new(PmMmio { va: m.virt })),
         Err(_) => {
             log(format_args!("SMBus base address mapping failed."));
             None

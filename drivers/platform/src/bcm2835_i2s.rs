@@ -664,14 +664,8 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // (the bus DT-match registry binds a node at most once)
     // and `reg` is the firmware-described register window,
     // at least the binding's 0x24 bytes.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(
-            node.reg,
-            node.reg_size,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let region = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     // The CPRMAN node sits ahead of this one in the tree,
     // so its provider is registered by the time the walk
     // reaches here. An unresolved clock still binds: slave
@@ -694,7 +688,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     );
     let dev = Arc::new(I2s::new(
         Mmio {
-            va: region.va() as usize,
+            va: region.virt as usize,
         },
         clock,
     ));

@@ -20641,6 +20641,155 @@ mod dma_addr_source_guard {
         );
     }
 
+    /// Register accesses whose address is a physical one: an accessor of
+    /// `narf_arch::mmio` given `base.raw()`, or an `MmioRegion` whose
+    /// `virt` is.
+    ///
+    /// The kernel maps no MMIO at its physical address, so such an access
+    /// faults, or reaches whatever user page has that address.
+    fn physical_addresses_used_as_registers(src: &str) -> Vec<String> {
+        let raw = concat!(".raw", "()");
+        let text = decomment(src);
+        let mut offenders = Vec::new();
+        for (at, call) in text.match_indices("mmio::") {
+            let rest = &text[at + call.len()..];
+            let Some(open) = rest.find('(') else {
+                continue;
+            };
+            let name = &rest[..open];
+            let width = name
+                .strip_prefix("read")
+                .or_else(|| name.strip_prefix("write"));
+            if !matches!(width, Some("8" | "16" | "32" | "64")) {
+                continue;
+            }
+            // The address is the first argument.
+            let mut depth = 0u32;
+            let end = rest[open + 1..].find(|c: char| match c {
+                '(' => {
+                    depth += 1;
+                    false
+                }
+                ')' if depth > 0 => {
+                    depth -= 1;
+                    false
+                }
+                ')' | ',' => depth == 0,
+                _ => false,
+            });
+            let arg = &rest[open + 1..];
+            let arg = &arg[..end.unwrap_or(arg.len())];
+            if arg.contains(raw) {
+                offenders.push(format!("mmio::{name}({arg})"));
+            }
+        }
+        for line in text.lines() {
+            let field = line.trim();
+            if field.starts_with("virt: ") && field.contains(raw) {
+                offenders.push(field.to_string());
+            }
+        }
+        offenders
+    }
+
+    #[test]
+    fn a_physical_register_address_is_recognised() {
+        for bad in [
+            concat!("mmio::read32(self.base.raw", "() + off)"),
+            concat!("narf_arch::mmio::write8(\n a.raw", "() + (r << 2), v)"),
+            concat!("virt: phys.raw", "(),"),
+        ] {
+            assert_eq!(physical_addresses_used_as_registers(bad).len(), 1, "{bad}");
+        }
+        for good in [
+            "mmio::read32(self.base + off)",
+            concat!("mmio::write64(self.regs + LO, buf.phys_addr().raw", "())"),
+            concat!("phys: bar.raw", "(),"),
+            "mmio::claim(x)",
+        ] {
+            assert!(
+                physical_addresses_used_as_registers(good).is_empty(),
+                "{good}"
+            );
+        }
+    }
+
+    #[test]
+    fn registers_are_never_reached_at_their_physical_address() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("cargo narf manifest dir has a workspace grandparent")
+            .to_path_buf();
+        let mut files = Vec::new();
+        rust_sources(&root, &mut files);
+        assert!(files.len() > 100, "the source walk found nothing");
+        let mut offenders = Vec::new();
+        for f in &files {
+            let Ok(raw) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            let name = f.strip_prefix(&root).unwrap_or(f).display();
+            for access in physical_addresses_used_as_registers(&raw) {
+                offenders.push(format!("{name}: {access}"));
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "a PHYSICAL address is used as a register pointer — map the window with \
+             narf_bus::claim_mmio (devicetree, ACPI) or narf_bus::map_bar (PCI) and \
+             use the region it returns:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// Drivers that map something other than a register window as Device
+    /// memory: firmware tables and mailboxes that live in reserved RAM, and
+    /// one probe that unmaps the controllers it does not find.
+    const DEVICE_IOREMAP_FILES: &[&str] = &[
+        "drivers/platform/src/amd_pmc.rs",
+        "drivers/platform/src/edac/igen6.rs",
+        "drivers/platform/src/pcc.rs",
+        "drivers/platform/src/vmgenid.rs",
+        "drivers/soc/qcom/src/io.rs",
+        "drivers/storage/mtd/src/tests_cfi.rs",
+    ];
+
+    /// `ioremap` maps what it is told to, System RAM included. A driver's
+    /// register window comes from a devicetree, ACPI or a BAR, so it goes
+    /// through `claim_mmio` or `map_bar`, which refuse a description that
+    /// names RAM.
+    #[test]
+    fn drivers_claim_the_register_windows_they_map() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("cargo narf manifest dir has a workspace grandparent")
+            .to_path_buf();
+        let mut files = Vec::new();
+        rust_sources(&root.join("drivers"), &mut files);
+        assert!(files.len() > 100, "the source walk found nothing");
+        let mut offenders = Vec::new();
+        for f in &files {
+            let name = f.strip_prefix(&root).unwrap_or(f).display().to_string();
+            if DEVICE_IOREMAP_FILES.contains(&name.as_str()) {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            if decomment(&raw).contains(concat!("MmioAttrs::", "Device")) {
+                offenders.push(name);
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "map a register window with narf_bus::claim_mmio or narf_bus::map_bar, \
+             not with ioremap:\n{}",
+            offenders.join("\n")
+        );
+    }
+
     #[test]
     fn device_address_is_never_dereferenced() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))

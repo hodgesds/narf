@@ -268,18 +268,8 @@ fn map(base: u64, len: u64) -> Option<Register> {
     }
     // SAFETY: firmware describes the window as this device's register, and
     // each device is bound once.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(base, len, narf_memory::ioremap::MmioAttrs::Device)
-    }
-    .ok()?;
-    Some(Register::Memory(MmioRegion {
-        phys: narf_memory::PhysAddr::new(base),
-        virt: region.va(),
-        len,
-        kind: narf_bus::BarKind::Mmio32 {
-            prefetchable: false,
-        },
-    }))
+    let region = unsafe { narf_bus::claim_mmio(base, len) }.ok()?;
+    Some(Register::Memory(region))
 }
 
 /// `qemu,pvpanic-mmio` in a device tree.

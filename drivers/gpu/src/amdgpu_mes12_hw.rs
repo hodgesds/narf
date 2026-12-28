@@ -678,22 +678,9 @@ pub(crate) unsafe fn map_doorbells(
             }
             // SAFETY: bounded pages of exclusively owned BAR2. Use Device even for
             // prefetchable BARs: a doorbell is a side effect, never a WC buffer.
-            let mapping = unsafe {
-                narf_memory::ioremap::ioremap(
-                    bar.phys.raw(),
-                    DOORBELL_BYTES,
-                    narf_memory::ioremap::MmioAttrs::Device,
-                )
-            }
-            .map_err(|_| Error::Allocation)?;
-            // ioremap mappings persist until explicit iounmap; the GPU owns this
-            // mapping until reset. Do not fall back to an unmapped physical address.
-            Ok(MmioRegion {
-                phys: bar.phys,
-                virt: mapping.va(),
-                len: DOORBELL_BYTES,
-                kind: bar.kind,
-            })
+            // The mapping persists; the GPU owns it until reset.
+            unsafe { narf_bus::claim_mmio(bar.phys.raw(), DOORBELL_BYTES) }
+                .map_err(|_| Error::Allocation)
         }))
         .map_err(|_| Error::Revoked)?
 }

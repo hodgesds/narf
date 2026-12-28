@@ -216,16 +216,16 @@ impl<R> core::fmt::Debug for AmdFchI2c<R> {
 }
 
 impl AmdFchI2c<MmioDwRegs> {
-    /// Construct a controller against an already-decoded MMIO region
+    /// Construct a controller against an already-mapped MMIO region
     /// + IRQ vector. Used both by `probe_all` (real discovery) and by
     ///   the smoke tests (synthetic backing buffer instead of MMIO).
-    pub fn new(name: String, mmio_base: PhysAddr, mmio_len: u64, irq_vector: Option<u8>) -> Self {
+    pub fn new(name: String, regs: narf_bus::MmioRegion, irq_vector: Option<u8>) -> Self {
         Self::with_regs(
             name,
-            mmio_base,
-            mmio_len,
+            regs.phys,
+            regs.len,
             irq_vector,
-            MmioDwRegs::new(mmio_base),
+            MmioDwRegs::new(&regs),
         )
     }
 }
@@ -751,13 +751,7 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     }
     // SAFETY: this serial platform probe owns the controller's CRS window;
     // the mapping covers every driver register and remains cache-owned.
-    let mapping = match unsafe {
-        narf_memory::ioremap::ioremap(
-            res.mmio_base,
-            res.mmio_len,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    } {
+    let mapping = match unsafe { narf_bus::claim_mmio(res.mmio_base, res.mmio_len) } {
         Ok(mapping) => mapping,
         Err(error) => {
             let _ = writeln!(
@@ -774,10 +768,10 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
 
     let mut driver = AmdFchI2c::with_regs(
         path.to_string(),
-        PhysAddr::new(res.mmio_base),
-        res.mmio_len,
+        mapping.phys,
+        mapping.len,
         irq_vec,
-        MmioDwRegs::from_mapping(mapping),
+        MmioDwRegs::new(&mapping),
     );
     // #772: compose the bus speed from the _CRS ConnectionSpeed
     // of every device attached to this controller (slowest wins,

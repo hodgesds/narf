@@ -702,17 +702,11 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // SAFETY: the DT node is this driver's exclusive claim (the
     // bus DT-match registry binds a node at most once) and `reg`
     // is the firmware-described register window.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(
-            node.reg,
-            node.reg_size,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    // SAFETY: region.va() is the live mapping just made; the
+    let region = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    // SAFETY: region.virt is the live mapping just made; the
     // mapping is cache-owned and outlives the registered bus.
-    let regs = unsafe { MmioRegs::new(region.va()) };
+    let regs = unsafe { MmioRegs::new(region.virt) };
     let mut bus = AuxSpi::with_core_clock(String::from(path), regs, core_hz);
     bus.clock = Some(clock);
     let bus = Arc::new(bus);
