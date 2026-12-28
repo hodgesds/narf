@@ -5075,7 +5075,8 @@ with none of them (`inet_csk_find_open_port`). `listen` asks again: `EADDRINUSE`
 when another socket began to listen on the port since the bind
 (`inet_csk_listen_start`); the socket stays bound. The listeners of an
 `SO_REUSEPORT` group share the connections that arrive over loopback. A listener
-holds one of those more than its backlog (`sk_acceptq_is_full`). A blocking
+holds one connection more than its backlog (`sk_acceptq_is_full`), those of other
+hosts and those of this one together (`narf_net::tcp::backlog`). A blocking
 `connect` then waits for room as long as Linux would send the SYN again
 (`TCP_SYNCNT`), or for `SO_SNDTIMEO`; after that, and at once for a non-blocking
 socket, it is `ETIMEDOUT`.
@@ -5083,8 +5084,9 @@ With `TCP_DEFER_ACCEPT` the listener's end of such a connection is half-open at
 first (`socket/accept_queue.rs`), as with one from elsewhere (`narf_net::tcp::defer`):
 the client is connected, and `accept` returns the connection when data or a FIN has
 come, in that order, or when the timeouts that the option stands for are over. Until
-then it counts against the SYN queue, whose overflow drops the SYN or, with SYN
-cookies, has the connection accepted at once, and `/proc/net/tcp` shows it as
+then it counts against the SYN queue, with the half-open ones of other hosts. An
+overflow drops the SYN of any connection within the host or, with SYN cookies, has
+it accepted at once. A connection that waits counts as young until its first timeout, and `/proc/net/tcp` shows it as
 `SYN_RECV`. If the listener closes first, the client learns of that when it sends.
 
 The TCP socket-option compatibility surface validates and round-trips Linux
@@ -5096,7 +5098,8 @@ never accepted without effect.
 `getsockopt(TCP_INFO)` returns the current Linux UAPI `struct tcp_info` size,
 honors short-buffer truncation, and fills transport metrics from the live TCB;
 untracked statistics are zero. A listener has the number of connections that wait
-for `accept` in `tcpi_unacked` and its backlog in `tcpi_sacked`.
+for `accept` in `tcpi_unacked` and its backlog, as `listen` limited it, in
+`tcpi_sacked`.
 TCP options configured before a wired `connect` or `listen` are applied when
 the TCB is created. Accepted sockets inherit the listener's option state and
 apply the transport-effective values to the accepted child TCB.

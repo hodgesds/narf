@@ -2687,7 +2687,10 @@ connection; a connection takes a new route and next hop with it.
 Passive-open children are bounded and owned until accepted. A listener's SYN
 queue (SYN-RECEIVED children, those that wait for data among them) and
 accept queue are each full with more entries than its `listen(2)` backlog, which
-a later `listen(2)` changes (`set_backlog`). A SYN that finds the SYN queue full
+a later `listen(2)` changes (`set_backlog`). The connections from within the host,
+which have no segments, count in both with the others (`tcp::backlog`): the socket
+layer keeps their number in the `WithinHost` that `backlog::share(id, within)` gives
+to the listener. A SYN that finds the SYN queue full
 is answered with a SYN cookie (below), one that finds the accept queue full is
 dropped. Without SYN cookies the last quarter of `net.ipv4.tcp_max_syn_backlog`
 is only for peers a connection was open to in the last hour (`tcp_conn_request`,

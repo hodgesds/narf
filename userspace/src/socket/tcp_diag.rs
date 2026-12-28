@@ -57,7 +57,7 @@ pub(super) fn listed(socket: &SocketFile) -> Option<DiagSocket> {
             (widen(*addr), *port),
             ([0; 16], 0),
             LISTEN,
-            pending.len() as u32,
+            pending.waiting(None).established as u32,
             *backlog,
         ),
         SocketState::Inet6Listener {
@@ -71,7 +71,7 @@ pub(super) fn listed(socket: &SocketFile) -> Option<DiagSocket> {
             (*addr, *port),
             ([0; 16], 0),
             LISTEN,
-            pending.len() as u32,
+            pending.waiting(None).established as u32,
             *backlog,
         ),
         // What is written is with the receiver at once: nothing waits here.
@@ -173,7 +173,6 @@ fn row_of(socket: &SocketFile, state: u8, local: ([u8; 16], u16)) -> DiagSocket 
         traits: DiagTraits {
             port_named,
             mark: options.ext.mark,
-            accept_queue: 0,
         },
     }
 }
@@ -195,21 +194,8 @@ pub(super) fn traits(family: u8, inode: u64) -> DiagTraits {
     let Some(socket) = tcp_socket(u16::from(family), inode) else {
         return DiagTraits::default();
     };
-    let accept_queue = match &*socket.state.lock() {
-        SocketState::InetListener { pending, .. } | SocketState::Inet6Listener { pending, .. } => {
-            pending.len() as u32
-        }
-        _ => 0,
-    };
     DiagTraits {
         port_named: socket.tcp_named_port(),
         mark: socket.options.lock().ext.mark,
-        accept_queue,
     }
-}
-
-/// How many connections from within this host wait for accept(2) at the socket of the
-/// address family `family` with the inode `inode`, a listener that the stack knows.
-pub fn waiting_within_host(family: u16, inode: u64) -> u32 {
-    traits(family as u8, inode).accept_queue
 }

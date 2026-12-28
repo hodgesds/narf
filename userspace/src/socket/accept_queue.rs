@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/tcp_minisocks.c (tcp_check_req),
 // net/ipv4/inet_connection_sock.c (reqsk_timer_handler, inet_csk_reqsk_queue_add,
-// inet_csk_listen_stop), net/ipv4/tcp_input.c (tcp_conn_request) of v6.17.
+// inet_csk_listen_stop), net/ipv4/tcp_input.c (tcp_conn_request) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! The connections within the host that a TCP listener has not accepted yet.
@@ -12,24 +12,29 @@
 //! from elsewhere (`narf_net::tcp::defer`): `accept` returns it when the client has sent
 //! data or a FIN, or when the timeouts that the option stands for are over. The client is
 //! connected all the time and knows nothing of that.
+//!
+//! The backlog of a listener is for these connections and those from other hosts together,
+//! so the listener in the stack counts them too (`narf_net::tcp::backlog`).
 
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use narf_filesystem::POLL_IN;
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 use narf_lib::sysctl::tcp::Tunables;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_diag::DiagRequest;
+use narf_net::tcp::backlog::{self, Waiting, WithinHost};
 use narf_net::tcp::defer::secs_to_retrans;
 use narf_scheduler::narf_time::timer::{
     del_timer, jiffies, jiffies_to_ns, mod_timer_checked, ns_to_jiffies, TimerList, TimerRef,
 };
 use narf_scheduler::workqueue::{schedule_work, WorkFn, WorkRef, WorkStruct};
 
-use super::{RingBuf, SocketFile};
+use super::{RingBuf, SocketFile, SocketState};
 
 /// The [`HalfOpen::turn`] of a connection that is not established.
 const NONE_YET: u64 = 0;
@@ -55,6 +60,10 @@ pub(super) struct HalfOpen {
     turn: AtomicU64,
     /// `num_timeout`.
     timeouts: AtomicU8,
+    /// It has not timed out yet, and counts as young.
+    young: AtomicBool,
+    /// Where it counts.
+    within: TcbArc<WithinHost>,
     listener: Weak<SocketFile>,
     /// Where the listener waits for connections.
     readiness: Arc<Readiness>,
@@ -79,12 +88,20 @@ fn timeout_ns(timeouts: u8) -> u64 {
 }
 
 impl HalfOpen {
-    /// For a connection to `listener`.
+    /// For a connection to `listener`, whose state the caller has not locked.
     pub(super) fn new(listener: &Arc<SocketFile>) -> Arc<Self> {
+        let within = match &*listener.state.lock() {
+            SocketState::InetListener { pending, .. }
+            | SocketState::Inet6Listener { pending, .. } => Some(pending.within.clone()),
+            _ => None,
+        };
         let half_open = Self {
             timer: TimerList::new(timed_out, 0),
             turn: AtomicU64::new(NOT_WAITING),
             timeouts: AtomicU8::new(0),
+            young: AtomicBool::new(false),
+            // One that does not listen any more takes no connection.
+            within: within.unwrap_or_else(|| TcbArc::new(WithinHost::default())),
             listener: Arc::downgrade(listener),
             readiness: listener.listener_readiness.clone(),
             orphan: IrqSafeSpinLock::new(None),
@@ -103,6 +120,8 @@ impl HalfOpen {
 
     /// It is in the queue, and waits from now on.
     fn begin(self: &Arc<Self>) {
+        self.within.requested();
+        self.young.store(true, Ordering::Relaxed);
         self.turn.store(NONE_YET, Ordering::Release);
         self.arm();
     }
@@ -130,12 +149,27 @@ impl HalfOpen {
     /// `inet_csk_complete_hashdance`: the handshake is over, and `accept` may return the
     /// connection. What the connection was before, if that is not half-open.
     fn establish(self: &Arc<Self>) -> Result<(), u64> {
-        self.turn
-            .compare_exchange(NONE_YET, next_turn(), Ordering::AcqRel, Ordering::Acquire)?;
-        self.stop_timer();
+        // Counted first, since `accept` may return it from then on.
+        self.within.added();
+        let turn = next_turn();
+        let was = self
+            .turn
+            .compare_exchange(NONE_YET, turn, Ordering::AcqRel, Ordering::Acquire);
+        if let Err(other) = was {
+            self.within.removed();
+            return Err(other);
+        }
+        self.request_over();
         self.readiness.set(POLL_IN, 0);
         self.readiness.notify(POLL_IN);
         Ok(())
+    }
+
+    /// It is not half-open any more, which only one caller finds.
+    fn request_over(self: &Arc<Self>) {
+        self.within
+            .request_over(self.young.swap(false, Ordering::Relaxed));
+        self.stop_timer();
     }
 
     /// The client has sent data or a FIN. The caller may hold locks of the client.
@@ -158,6 +192,9 @@ impl HalfOpen {
     fn timeout(self: &Arc<Self>) {
         let timeouts = self.timeouts.load(Ordering::Relaxed).saturating_add(1);
         self.timeouts.store(timeouts, Ordering::Relaxed);
+        if self.young.swap(false, Ordering::Relaxed) {
+            self.within.aged();
+        }
         let Some(listener) = self.listener.upgrade() else {
             return;
         };
@@ -182,10 +219,11 @@ impl HalfOpen {
             Ordering::Acquire,
         );
         if gone.is_ok() {
-            self.stop_timer();
+            self.request_over();
             return;
         }
         // It has been established meanwhile, so it ends with the listener.
+        self.within.removed();
         let socket = self.orphan.lock().take();
         drop(socket);
     }
@@ -216,31 +254,52 @@ impl Child {
     }
 }
 
-/// What a listener has of the connections within the host. Its length and what it gives
-/// out are of those that are established (`icsk_accept_queue`); the others wait beside.
-#[derive(Debug, Default)]
+/// What a listener has of the connections within the host. What it gives out are those that
+/// are established (`icsk_accept_queue`); the others wait beside.
+#[derive(Debug)]
 pub(super) struct AcceptQueue {
     children: VecDeque<Child>,
     /// Whether there may be half-open ones.
     deferring: bool,
+    /// How many there are, which the listener in the stack knows too.
+    within: TcbArc<WithinHost>,
+}
+
+impl Default for AcceptQueue {
+    fn default() -> Self {
+        Self {
+            children: VecDeque::new(),
+            deferring: false,
+            within: TcbArc::new(WithinHost::default()),
+        }
+    }
 }
 
 impl AcceptQueue {
-    /// `sk_ack_backlog`.
-    pub(super) fn len(&self) -> usize {
-        if !self.deferring {
-            return self.children.len();
-        }
-        self.children.iter().filter_map(Child::turn).count()
-    }
-
+    /// Whether there is none for `accept`.
     pub(super) fn is_empty(&self) -> bool {
         self.children.iter().all(|child| child.turn().is_none())
     }
 
-    /// `reqsk_queue_len`.
-    pub(super) fn half_open(&self) -> usize {
-        self.children.len() - self.len()
+    /// What it holds. An empty queue of the same listener stays.
+    pub(super) fn take(&mut self) -> Self {
+        Self {
+            children: core::mem::take(&mut self.children),
+            deferring: core::mem::take(&mut self.deferring),
+            within: self.within.clone(),
+        }
+    }
+
+    /// The listener `listen_id` in the stack is for the same port.
+    pub(super) fn share(&self, listen_id: u32) {
+        backlog::share(listen_id, self.within.clone());
+    }
+
+    /// The connections that wait at this listener, with those from other hosts, which are
+    /// at the listener `listen_id` in the stack.
+    pub(super) fn waiting(&self, listen_id: Option<u32>) -> Waiting {
+        let elsewhere = listen_id.map(backlog::waiting_from_elsewhere);
+        elsewhere.unwrap_or_default() + self.within.waiting()
     }
 
     /// The connection of `socket` to this listener is there, at first perhaps
@@ -250,9 +309,12 @@ impl AcceptQueue {
         socket: Arc<SocketFile>,
         half_open: Option<Arc<HalfOpen>>,
     ) -> bool {
-        if let Some(half_open) = &half_open {
-            self.deferring = true;
-            half_open.begin();
+        match &half_open {
+            Some(half_open) => {
+                self.deferring = true;
+                half_open.begin();
+            }
+            None => self.within.added(),
         }
         let child = Child {
             socket,
@@ -278,6 +340,10 @@ impl AcceptQueue {
         };
         let child = self.children.remove(first)?;
         self.deferring &= !self.children.is_empty();
+        match &child.half_open {
+            Some(half_open) => half_open.within.removed(),
+            None => self.within.removed(),
+        }
         Some(child.socket)
     }
 
@@ -286,25 +352,34 @@ impl AcceptQueue {
         for child in self.children.drain(..) {
             match child.half_open {
                 Some(half_open) if half_open.turn().is_none() => half_open.leave(child.socket),
-                _ => {}
+                Some(half_open) => half_open.within.removed(),
+                None => self.within.removed(),
             }
         }
         self.deferring = false;
     }
 
-    /// `tcp_conn_request` for the SYN of a connection that is to wait for data, with
-    /// `backlog` connections at most and the sysctls `ctl`: whether there is a place for
-    /// it. If not, a SYN cookie stands for it, and it cannot wait; or the SYN is dropped,
-    /// which is `None`.
-    pub(super) fn has_place_to_wait(&self, backlog: u32, ctl: &Tunables) -> Option<bool> {
-        let waiting = self.half_open();
+    /// `tcp_conn_request` for the SYN of a connection within the host, with `waiting` at
+    /// the listener, its `backlog` and the sysctls `ctl`. With more than the backlog that
+    /// are established (`sk_acceptq_is_full`) the SYN is dropped, which is `None`; with
+    /// more than that half-open there is a SYN cookie, or without cookies the same.
+    /// Otherwise it is whether the connection may wait for data if it `defers` that: one
+    /// that a cookie stands for cannot.
+    pub(super) fn admits(
+        waiting: Waiting,
+        backlog: u32,
+        defers: bool,
+        ctl: &Tunables,
+    ) -> Option<bool> {
         let syncookies = ctl.syncookies.unsigned();
-        if syncookies == 2 || waiting > ctl.clamp_backlog(backlog as usize) {
-            return (syncookies != 0).then_some(false);
+        let overflow = syncookies == 2 || waiting.half_open > backlog as usize;
+        if waiting.established > backlog as usize || (overflow && syncookies == 0) {
+            return None;
         }
         let most = i64::from(ctl.max_syn_backlog.int());
-        let last_quarter = most - (waiting as i64) < most >> 2;
-        (syncookies != 0 || !last_quarter).then_some(true)
+        let last_quarter = most - (waiting.half_open as i64) < most >> 2;
+        let kept = !defers || syncookies != 0 || !last_quarter;
+        kept.then_some(defers && !overflow)
     }
 }
 

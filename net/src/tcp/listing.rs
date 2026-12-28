@@ -13,7 +13,8 @@
 
 use narf_scheduler::narf_time;
 
-use super::core::{lookup_tcb, tcp_state_code, Tcb};
+use super::backlog;
+use super::core::{tcp_state_code, Tcb};
 use super::delack::AckState;
 use super::state_machine::TcpState;
 
@@ -80,11 +81,6 @@ pub struct TcbSnapshot<A = [u8; 4]> {
 /// One entry with IPv6 addresses.
 pub type Tcb6Snapshot = TcbSnapshot<[u8; 16]>;
 
-/// `sk_ack_backlog` of the listener `id`: how many connections wait for `accept`.
-pub fn accepting(id: u32) -> u32 {
-    lookup_tcb(id).map_or(0, |listener| listener.lock().accept_queue.len() as u32)
-}
-
 /// `jiffies_delta_to_clock_t`: `ns` in hundredths of a second.
 pub(super) fn user_hz(ns: u64) -> u32 {
     (ns / 10_000_000).min(u64::from(u32::MAX)) as u32
@@ -132,7 +128,7 @@ impl<A> TcbSnapshot<A> {
                 false => 0,
             },
             rx_queue: match socket {
-                true if listens => t.accept_queue.len() as u32,
+                true if listens => backlog::at(t).established as u32,
                 true => t.recv_buf.in_order_len().min(i32::MAX as usize) as u32,
                 false => 0,
             },

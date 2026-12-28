@@ -49,7 +49,7 @@ use alloc::vec::Vec;
 use core::net::{IpAddr, SocketAddr};
 use core::ops::Bound;
 use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 
 use narf_capabilities::{Cap, Grant};
 use narf_lib::errno;
@@ -71,6 +71,7 @@ use crate::pkt_tcp::{
 use crate::sk_mem::SkMem;
 use crate::txq::TxRefusal;
 
+use super::backlog::{self, WithinHost};
 use super::comp_sack;
 use super::congestion::{
     default_cc, install as install_cc, seq_geq, seq_gt, seq_leq, seq_lt, AckSample, Bbr, Cc,
@@ -511,6 +512,8 @@ pub struct Tcb {
     /// When this TCB is in LISTEN state: queue of fully-established
     /// child TCB ids waiting for `tcp_accept`.
     pub accept_queue: VecDeque<u32>,
+    /// The connections from within the host that wait at this listener too.
+    pub within_host: Option<TcbArc<WithinHost>>,
     /// `sk_max_ack_backlog`, the `listen(2)` backlog: both the accept queue
     /// and the SYN queue are full with more than this many entries.
     pub backlog: usize,
@@ -1451,6 +1454,7 @@ impl Tcb {
             fin_seq: 0,
             fin_received: false,
             accept_queue: VecDeque::new(),
+            within_host: None,
             backlog: 0,
             syn_queue_len: 0,
             syn_queue_young: 0,
@@ -1548,7 +1552,7 @@ impl Tcb {
 
     /// `sk_acceptq_is_full` for a listener.
     fn acceptq_is_full(&self) -> bool {
-        self.accept_queue.len() > self.backlog
+        backlog::at(self).established > self.backlog
     }
 
     /// Take a child's place in its listener's SYN queue, once: whether it is
@@ -2371,7 +2375,8 @@ fn admit_syn(
         return SynAdmission::Drop;
     }
     // `inet_csk_reqsk_queue_is_full`.
-    let overflow = !reopens && (syncookies == 2 || l.syn_queue_len > l.backlog);
+    let half_open = backlog::at(&l).half_open;
+    let overflow = !reopens && (syncookies == 2 || half_open > l.backlog);
     let mut warn = false;
     let mut share_overflow = false;
     if overflow {
@@ -2383,7 +2388,7 @@ fn admit_syn(
         mib::count(&l, stat, 1);
         warn = syncookies != 2 && !core::mem::replace(&mut l.synflood_warned, true);
     }
-    let free = max_syn_backlog - l.syn_queue_len as i64;
+    let free = max_syn_backlog - half_open as i64;
     let admission = if overflow && syncookies == 0 {
         SynAdmission::Drop
     } else if l.acceptq_is_full() {
@@ -2510,9 +2515,10 @@ fn synack_retry_limit(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> Option<SynAckTimer> {
         0 => l.ctl.synack_retries.unsigned(),
         retries => u32::from(retries),
     };
-    if l.syn_queue_len * 2 > l.backlog.max(8) {
-        let mut young = l.syn_queue_young * 2;
-        while limit > 2 && l.syn_queue_len >= young {
+    let waiting = backlog::at(&l);
+    if waiting.half_open * 2 > l.backlog.max(8) {
+        let mut young = waiting.young * 2;
+        while limit > 2 && waiting.half_open >= young {
             limit -= 1;
             young *= 2;
         }

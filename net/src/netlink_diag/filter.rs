@@ -248,7 +248,6 @@ mod tests {
     const TRAITS: DiagTraits = DiagTraits {
         port_named: true,
         mark: 0x123,
-        accept_queue: 0,
     };
 
     fn takes(program: &[u8], family: u8) -> Option<bool> {

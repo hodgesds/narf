@@ -7,7 +7,7 @@
 //! The TCP sockets that listen on a port, for AF_INET and AF_INET6. Which of
 //! them may share it is for `tcp_port` to say.
 
-use super::{AcceptQueue, SockError, SockOptions, SocketFile, INET6_LISTENERS, INET_LISTENERS};
+use super::{SockError, SockOptions, SocketFile, INET6_LISTENERS, INET_LISTENERS};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -73,12 +73,6 @@ pub(super) fn listener4(ip: u32, to: Arriving) -> Option<Arc<SocketFile>> {
 pub(super) fn listener6(ip: [u8; 16], to: Arriving) -> Option<Arc<SocketFile>> {
     let inet6 = |ip| listener_on(&INET6_LISTENERS, ip, to, |_| true);
     inet6(ip).or_else(|| inet6([0; 16]))
-}
-
-/// `sk_acceptq_is_full`: a listener holds one connection more than its backlog,
-/// which `listen` limits to `net.core.somaxconn` of the listener's namespace.
-pub(super) fn accept_queue_is_full(pending: &AcceptQueue, backlog: u32, net_ns_id: u64) -> bool {
-    pending.len() > narf_lib::sysctl::tcp::of(net_ns_id).clamp_backlog(backlog as usize)
 }
 
 impl SocketFile {

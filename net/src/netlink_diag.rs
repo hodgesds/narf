@@ -162,9 +162,6 @@ pub struct DiagTraits {
     pub port_named: bool,
     /// `sk_mark`.
     pub mark: u32,
-    /// Of a listener that the stack knows: how many connections from within this host
-    /// wait for accept(2) beside those of the stack.
-    pub accept_queue: u32,
 }
 
 /// One TCP socket that the network stack does not know: an end of a connection within
@@ -279,7 +276,6 @@ impl UserSockets {
         tcp_traits: |_, _| DiagTraits {
             port_named: false,
             mark: 0,
-            accept_queue: 0,
         },
         tcp_identity: |_| None,
         tcp_ulp_info: |_| None,
@@ -438,14 +434,10 @@ impl Sockets {
             _ => 0,
         };
         let expires_ms = socket.timer_expires_ns / 1_000_000;
-        // `tcp_diag_get_info`: of a listener, how many may wait. Those from within the
-        // host wait beside those of the stack.
-        let (tx_queue, within_host) = match socket.state_code {
-            TCP_LISTEN => {
-                let traits = (self.user.tcp_traits)(self.family, inode);
-                (socket.backlog, traits.accept_queue)
-            }
-            _ => (socket.tx_queue, 0),
+        // `tcp_diag_get_info`: of a listener, how many may wait.
+        let tx_queue = match socket.state_code {
+            TCP_LISTEN => socket.backlog,
+            _ => socket.tx_queue,
         };
         DiagRecord {
             family: self.family,
@@ -455,7 +447,7 @@ impl Sockets {
             remote_addr: socket.remote_addr,
             remote_port: socket.remote_port,
             tx_queue,
-            rx_queue: socket.rx_queue + within_host,
+            rx_queue: socket.rx_queue,
             timer: socket.timer_active,
             retransmits,
             expires_ms: expires_ms.min(u64::from(u32::MAX)) as u32,

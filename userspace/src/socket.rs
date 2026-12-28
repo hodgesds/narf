@@ -112,7 +112,6 @@ pub(crate) use scm::{collect_if_needed, note_close, ScmRightsFile};
 pub(crate) use send_ctl::SendIpCmsg;
 pub use sockopt::{igmp6_snapshot_in, igmp_snapshot_in};
 pub use sockopt::{timeo_ns, SockOptExt};
-pub use tcp_diag::waiting_within_host;
 use tcp_port::TcpAddr;
 pub(crate) use tstamp::{ErrQueueEntry, SendTsCmsg};
 
@@ -5066,7 +5065,7 @@ impl SocketFile {
                         | narf_filesystem::POLL_HUP;
                     self.set_listener_readiness_mask(bits);
                     self.listener_readiness.notify(bits);
-                    core::mem::take(pending)
+                    pending.take()
                 }
                 _ => AcceptQueue::default(),
             }
@@ -11275,9 +11274,12 @@ impl SocketFile {
                         info[0] = 0x0A;
                         // "listeners aliased fields: tcpi_unacked -> Number of children
                         // ready for accept(), tcpi_sacked -> max backlog".
-                        let from_elsewhere = listen_id.map_or(0, narf_net::tcp::listing::accepting);
-                        put32(&mut info, 24, pending.len() as u32 + from_elsewhere);
-                        put32(&mut info, 28, self.clamp_backlog(*backlog));
+                        put32(
+                            &mut info,
+                            24,
+                            pending.waiting(*listen_id).established as u32,
+                        );
+                        put32(&mut info, 28, *backlog);
                         None
                     }
                     SocketState::InetConnected { rx, tx, .. }
@@ -12775,7 +12777,7 @@ impl SocketFile {
                                 return SocketOpResult::Err(e);
                             }
                         }
-                        *b = backlog;
+                        *b = self.clamp_backlog(backlog);
                         *listening = true;
                         // Leaving TCP_CLOSE: drop the bound/stopped
                         // terminal HUP|OUT level from the accept cell.
@@ -12807,6 +12809,7 @@ impl SocketFile {
                             ) {
                                 self.apply_tcp_options_to_tcb(id);
                                 *listen_id = Some(id);
+                                pending.share(id);
                                 // The TCP stack publishes accept-ready events
                                 // by listener TCB id. Bridge that key directly
                                 // to this fd's durable accept cell before
@@ -14180,7 +14183,7 @@ impl SocketFile {
                             return SocketOpResult::Err(e);
                         }
                     }
-                    *b = backlog;
+                    *b = self.clamp_backlog(backlog);
                     *listening = true;
                     // Leaving TCP_CLOSE: drop the bound/stopped terminal
                     // HUP|OUT level from the accept cell.
@@ -14212,6 +14215,7 @@ impl SocketFile {
                         ) {
                             self.apply_tcp_options_to_tcb(id);
                             *listen_id = Some(id);
+                            pending.share(id);
                             // See the IPv4 listen path: wire the TCP
                             // listener-id wake directly to this fd's durable
                             // accept cell before publishing its owner.

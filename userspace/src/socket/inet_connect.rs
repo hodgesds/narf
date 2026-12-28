@@ -406,12 +406,14 @@ impl SocketFile {
             listening: true,
             pending,
             backlog,
+            listen_id,
             ..
         }
         | SocketState::Inet6Listener {
             listening: true,
             pending,
             backlog,
+            listen_id,
             ..
         }) = &mut *state
         else {
@@ -422,24 +424,15 @@ impl SocketFile {
             drop(state);
             return Err(SockError::ConnectionRefused);
         }
-        // `tcp_conn_request` drops the SYN.
-        if inet_listen::accept_queue_is_full(pending, *backlog, self.net_ns_id()) {
+        let waiting = pending.waiting(*listen_id);
+        let defers = half_open.is_some();
+        let Some(waits) = AcceptQueue::admits(waiting, *backlog, defers, &self.tcp_sysctls())
+        else {
+            // The SYN is dropped.
             drop(state);
             return Err(SockError::AcceptQueueFull);
-        }
-        let mut half_open = half_open;
-        if half_open.is_some() {
-            match pending.has_place_to_wait(*backlog, &self.tcp_sysctls()) {
-                Some(true) => {}
-                // Established by the answer to a SYN cookie.
-                Some(false) => half_open = None,
-                None => {
-                    drop(state);
-                    return Err(SockError::AcceptQueueFull);
-                }
-            }
-        }
-        if !pending.push_back(child, half_open) {
+        };
+        if !pending.push_back(child, half_open.filter(|_| waits)) {
             return Ok(());
         }
         // Durable accept wake; poll_readiness clears on accept.

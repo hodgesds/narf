@@ -186,3 +186,73 @@ kernel_test_in!(
     "syscall_abi/dual-stack",
     smoke_abi_dual_stack_bindv6only_is_per_namespace
 );
+
+/// How many connections wait for accept(2) at `listener`: its `tcpi_unacked`.
+fn waiting(listener: u64) -> Result<u32, &'static str> {
+    const TCP_INFO: u64 = 11;
+    let mut info = [0u8; 28];
+    match sockopt_get(listener, IPPROTO_TCP, TCP_INFO, &mut info)? {
+        (0, 28) => Ok(u32::from_ne_bytes([info[24], info[25], info[26], info[27]])),
+        _ => Err("TCP_INFO of a listener failed"),
+    }
+}
+
+/// `sk_acceptq_is_full`: the backlog of a listener is for the connections of another
+/// host and those within the host together, whichever comes first.
+fn one_backlog_for_all() -> Result<(), &'static str> {
+    const PORT: u16 = 46_370;
+    const SYN: u8 = 2;
+    const RST: u8 = 4;
+    const ACK: u8 = 16;
+    const ETIMEDOUT: i64 = -110;
+    for (port, at) in [(PORT, At::Inet([0; 4])), (PORT + 1, At::Inet6(ANY6))] {
+        let listener = bound(at, SOCK_STREAM, port)?;
+        // One more than the backlog may wait.
+        if call(Syscall::SocketListen.raw(), a1(listener, 1)) != Some(0) {
+            return Err("listen failed");
+        }
+        let _ = sent(6);
+        segment((710, port), 100, 0, SYN);
+        let answers = sent(6);
+        let [answer] = answers.as_slice() else {
+            return Err("a SYN was not answered once");
+        };
+        let iss = u32::from_be_bytes([answer[4], answer[5], answer[6], answer[7]]);
+        segment((710, port), 101, iss.wrapping_add(1), ACK);
+        let clients = [
+            socket_for(At::Inet(LOOP4), SOCK_STREAM)?,
+            socket_for(At::Inet(LOOP4), SOCK_STREAM)?,
+        ];
+        let connect = |client: u64| connect_at(client, At::Inet(LOOP4), port);
+        if waiting(listener)? != 1 || connect(clients[0]) != Some(0) || waiting(listener)? != 2 {
+            return Err("a listener does not count both kinds of connections");
+        }
+        if connect(clients[1]) != Some(ETIMEDOUT) {
+            return Err("a connection within the host passed the backlog");
+        }
+        segment((711, port), 100, 0, SYN);
+        if !sent(6).is_empty() {
+            return Err("a connection of another host passed the backlog");
+        }
+        let (first, _) = accept(listener)?;
+        if waiting(listener)? != 1 || connect(clients[1]) != Some(0) || waiting(listener)? != 2 {
+            return Err("accept did not make room for another connection");
+        }
+        let ((second, _), (third, _)) = (accept(listener)?, accept(listener)?);
+        if waiting(listener)? != 0 {
+            return Err("a connection that was accepted still counts");
+        }
+        segment((710, port), 101, 0, RST);
+        sockopt_close(&clients);
+        sockopt_close(&[first, second, third, listener]);
+        let _ = sent(6);
+    }
+    Ok(())
+}
+fn smoke_abi_dual_stack_one_backlog_for_all() -> TestResult {
+    with_nic(one_backlog_for_all)
+}
+kernel_test_in!(
+    "syscall_abi/dual-stack",
+    smoke_abi_dual_stack_one_backlog_for_all
+);

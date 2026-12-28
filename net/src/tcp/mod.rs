@@ -21,6 +21,7 @@
 //! - `metrics` — what connections found out about the path, for the next ones.
 //! - [`metrics_genl`] — `ip tcp_metrics`.
 //! - [`rate`] — how fast a connection sends, and how much at a time.
+//! - [`backlog`] — how many connections wait at a listener.
 //! - [`migrate`] — who takes over the connections of a listener that stops.
 //! - [`mtu_probe`] — what size of segment the path takes.
 //! - [`port_users`] — the connections that have each local port.
@@ -43,6 +44,7 @@
 //! sites use `narf_net::tcp_stack::send` etc. unchanged.
 
 pub mod autotune;
+pub mod backlog;
 pub mod comp_sack;
 pub mod congestion;
 pub mod core;
