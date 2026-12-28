@@ -14,6 +14,7 @@
 use super::*;
 use crate::Value;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 
 /// (subspace, buffer the handler got).
 static CALLS: SharedRegistryLock<Vec<(u64, Vec<u8>)>> = SharedRegistryLock::new(Vec::new());

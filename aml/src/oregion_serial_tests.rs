@@ -15,6 +15,7 @@
 use super::*;
 use crate::Value;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 
 /// (space, address, write, attribute, access length, first 4 bytes in).
 type Call = (RegionSpace, u64, bool, u8, u8, [u8; 4]);
