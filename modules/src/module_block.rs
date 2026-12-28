@@ -23,11 +23,21 @@
 //! fails new requests, waits out the running one, and unregisters every
 //! disk before the bus context and module text go away; [`retire_token`]
 //! does the same for one device when the bus retires its context.
+//!
+//! Over a system sleep the disks of a device whose driver registered a PM
+//! callback take no new request (`module_pm`): [`hold_token`] waits for the
+//! running one before the driver suspends, and [`release_token`] lets the
+//! others go on after it resumed.
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
+use core::future::Future;
+use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::task::{Context, Poll};
 
-use narf_block::registry::{BlockCaps, BlockDeviceSync, BlockIoError};
+use narf_block::registry::{BlockCaps, BlockDeviceSync, BlockIoError, HeldBack};
+use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// Module request callback. Runs in the module's domain, performs the whole
@@ -55,6 +65,10 @@ pub const MAX_DISKS_PER_OWNER: usize = 8;
 pub const MAX_NAME: usize = 31;
 /// How long unload waits for a running request before unregistering.
 const RETIRE_WAIT_NS: u64 = 5_000_000_000;
+/// How long a system sleep waits for a running request.
+const HOLD_MS: u64 = 30_000; // linux: n/a (Linux has no limit)
+/// How long a request on a held disk waits if its caller cannot leave the CPU.
+const HELD_WAIT_MS: u64 = 2_000; // linux: n/a (callers sleep in Linux)
 
 const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
@@ -75,6 +89,8 @@ struct Disk {
     cookie: u64,
     alive: AtomicBool,
     busy: AtomicBool,
+    /// A system sleep holds new requests back.
+    held: AtomicBool,
 }
 
 /// One request while its callback runs. `buf`/`len` is the caller's buffer
@@ -193,6 +209,7 @@ pub(crate) fn register_unchecked(owner: u64, token: u64, name: &[u8], spec: Disk
             cookie: spec.cookie,
             alive: AtomicBool::new(true),
             busy: AtomicBool::new(false),
+            held: AtomicBool::new(false),
         });
         disks.push(disk.clone());
         disk
@@ -311,6 +328,8 @@ fn retire_where(matches: impl Fn(&Disk) -> bool, why: &str) {
     for disk in &retired {
         disk.alive.store(false, Ordering::Release);
     }
+    // A request that a sleep holds back fails now.
+    release(&retired);
     for disk in &retired {
         let idle = narf_scheduler::responsive_spin_until(
             || !disk.busy.load(Ordering::Acquire),
@@ -325,6 +344,77 @@ fn retire_where(matches: impl Fn(&Disk) -> bool, why: &str) {
             );
         }
         narf_block::unregister_block_device(disk.name);
+    }
+}
+
+type Disks = narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<Disk>>;
+
+fn disks_of(owner: u64, token: u64) -> Disks {
+    let mut found = Disks::new();
+    for disk in DISKS.lock().iter() {
+        if disk.owner == owner && disk.token == token {
+            found.push(disk.clone());
+        }
+    }
+    found
+}
+
+/// Have new requests to the disks of one device wait, and wait for the end of a
+/// running one (`usb_stor_suspend` takes `dev_mutex`). False if that one does
+/// not end; the disks take requests again then.
+pub async fn hold_token(owner: u64, token: u64) -> bool {
+    let disks = disks_of(owner, token);
+    for disk in &disks {
+        disk.held.store(true, Ordering::SeqCst);
+    }
+    let deadline = narf_time::Deadline::after_ms(HOLD_MS);
+    while disks.iter().any(|d| d.busy.load(Ordering::SeqCst)) {
+        if deadline.expired() {
+            release(&disks);
+            return false;
+        }
+        narf_time::sleep_ms(1).await;
+    }
+    true
+}
+
+/// End [`hold_token`].
+pub fn release_token(owner: u64, token: u64) {
+    release(&disks_of(owner, token));
+}
+
+fn release(disks: &Disks) {
+    for disk in disks {
+        disk.held.store(false, Ordering::SeqCst);
+    }
+    RELEASED.wake(1);
+}
+
+/// Woken when a held disk takes requests again.
+static RELEASED: WaitQueue = WaitQueue::new();
+static NEXT_WAITER: AtomicU64 = AtomicU64::new(1);
+
+/// The wait of [`BlockDeviceSync::held_back`].
+struct Released {
+    disk: narf_lib::tcb_arena::TcbArc<Disk>,
+    id: u64,
+}
+
+impl Future for Released {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        // Registered before the look, so the release is not missed.
+        RELEASED
+            .arm(self.id, 1, cx.waker(), || {
+                u32::from(!self.disk.held.load(Ordering::SeqCst))
+            })
+            .map(|_| ())
+    }
+}
+
+impl Drop for Released {
+    fn drop(&mut self) {
+        RELEASED.disarm(self.id);
     }
 }
 
@@ -348,6 +438,42 @@ impl core::fmt::Debug for ModuleDisk {
 }
 
 impl ModuleDisk {
+    /// Take the disk for one request, once no other runs and no system sleep
+    /// holds it. A caller that the sleep itself waits for fails at once, and one
+    /// that cannot leave its CPU after a while.
+    fn take(&self) -> Result<(), BlockIoError> {
+        let disk = &self.0;
+        let deadline = narf_time::Deadline::after_ms(HELD_WAIT_MS);
+        loop {
+            while disk
+                .busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+            let alive = disk.alive.load(Ordering::Acquire);
+            if alive && !disk.held.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            disk.busy.store(false, Ordering::Release);
+            if !alive {
+                return Err(BlockIoError::DeviceRemoved);
+            }
+            while disk.held.load(Ordering::SeqCst) {
+                if narf_power::device_pm::in_transition() {
+                    return Err(BlockIoError::DriverError);
+                }
+                if !narf_scheduler::cooperative_yield() {
+                    if deadline.expired() {
+                        return Err(BlockIoError::DriverError);
+                    }
+                    core::hint::spin_loop();
+                }
+            }
+        }
+    }
+
     /// Run one request (at most `max_blocks`) through the module.
     fn submit(
         &self,
@@ -358,26 +484,13 @@ impl ModuleDisk {
         len: usize,
     ) -> Result<(), BlockIoError> {
         let disk = &self.0;
-        if !disk.alive.load(Ordering::Acquire) {
-            return Err(BlockIoError::DeviceRemoved);
-        }
         // A request issued from inside this module's own context (disk policy
         // reading the disk while the probe registers it) is already pinned and
         // in the module's domain, so it skips the gate. It still takes the
         // per-disk slot: no export a request callback can reach reads a disk,
         // so the slot is never held by the same call chain.
         let nested = crate::symbols::current_execution_id().0 == disk.owner;
-        while disk
-            .busy
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        if !disk.alive.load(Ordering::Acquire) {
-            disk.busy.store(false, Ordering::Release);
-            return Err(BlockIoError::DeviceRemoved);
-        }
+        self.take()?;
         let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         ACTIVE.lock().push(Active {
             id,
@@ -471,6 +584,16 @@ impl BlockDeviceSync for ModuleDisk {
         self.submit(OP_FLUSH, 0, 0, 0, 0)
     }
 
+    fn held_back(&self) -> Option<HeldBack> {
+        if !self.0.held.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(Box::pin(Released {
+            disk: self.0.clone(),
+            id: NEXT_WAITER.fetch_add(1, Ordering::Relaxed),
+        }))
+    }
+
     fn has_real_flush(&self) -> bool {
         self.0.flags & FLAG_VOLATILE_CACHE != 0
     }
@@ -493,6 +616,13 @@ pub fn owner_of_disk(name: &str) -> Option<u64> {
         .iter()
         .find(|d| d.name == name)
         .map(|d| d.owner)
+}
+
+/// Whether a sleep holds back every disk of one device, which has at least one
+/// (test introspection).
+pub fn __held_for_test(owner: u64, token: u64) -> bool {
+    let disks = disks_of(owner, token);
+    !disks.is_empty() && disks.iter().all(|d| d.held.load(Ordering::SeqCst))
 }
 
 /// Disks `owner` has registered (test introspection).

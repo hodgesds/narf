@@ -2835,8 +2835,9 @@ extern "C" fn module_usb_smoke_probe(_dev_token: u64, _reserved: u64) -> i32 {
 fn smoke_usb_class_registry_module_matches() -> TestResult {
     use crate::class_registry::{module_candidates, module_match_count, module_usb_token};
     use narf_bus::module_usb::{
-        register_module_usb_driver, unregister_module_usb_drivers, ModuleUsbMatch, MATCH_INT_CLASS,
-        MATCH_INT_PROTOCOL, MATCH_INT_SUBCLASS, MATCH_VENDOR_PRODUCT,
+        register_module_usb_driver, unregister_module_usb_drivers, ModuleUsbMatch,
+        DRIVER_RESET_RESUME, MATCH_INT_CLASS, MATCH_INT_PROTOCOL, MATCH_INT_SUBCLASS,
+        MATCH_VENDOR_PRODUCT,
     };
     const OWNER_A: u64 = 0x5A5A_0001;
     const OWNER_B: u64 = 0x5A5A_0002;
@@ -2868,6 +2869,18 @@ fn smoke_usb_class_registry_module_matches() -> TestResult {
     };
     if by_class.vendor_id != 0 || by_class.product_id != 0 {
         return TestResult::Fail("class-only module match kept a VID/PID");
+    }
+    // The reset-resume flag selects no device by itself.
+    let kept = ModuleUsbMatch::from_flags(flags | DRIVER_RESET_RESUME, 0, 0, 0x02, 0x0E, 0x00);
+    if by_class.reset_resume
+        || kept
+            != Ok(ModuleUsbMatch {
+                reset_resume: true,
+                ..by_class
+            })
+        || ModuleUsbMatch::from_flags(DRIVER_RESET_RESUME, 1, 1, 0, 0, 0) != Err(-22)
+    {
+        return TestResult::Fail("the reset-resume flag changed what a match selects");
     }
 
     // SAFETY: `probe` is a valid `ModuleProbeFn` for the program's lifetime.
@@ -14220,6 +14233,8 @@ struct FakeLun {
     /// SYNCHRONIZE CACHE.
     mode: Option<Vec<u8>>,
     sync_sense: Option<[u8; 18]>,
+    /// What it says to each TEST UNIT READY until it is ready.
+    not_ready: Vec<[u8; 18]>,
     sense: [u8; 18],
     written: BTreeMap<u64, Vec<u8>>,
 }
@@ -14234,6 +14249,7 @@ impl FakeLun {
             capacity16: true,
             mode: None,
             sync_sense: None,
+            not_ready: Vec::new(),
             sense: fake_sense(0, 0, 0),
             written: BTreeMap::new(),
         }
@@ -14427,6 +14443,10 @@ impl FakeBot {
                 }
                 0x35 if st.luns[lun].sync_sense.is_some() => {
                     st.luns[lun].sense = st.luns[lun].sync_sense.unwrap_or_default();
+                    status = 1;
+                }
+                0x00 if !st.luns[lun].not_ready.is_empty() => {
+                    st.luns[lun].sense = st.luns[lun].not_ready.remove(0);
                     status = 1;
                 }
                 0x00 | 0x1B | 0x35 => {}
@@ -15485,6 +15505,90 @@ fn smoke_msc_flush_for_sleep() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/msc", smoke_msc_flush_for_sleep);
+
+/// How a disk that answers with `senses` comes out of a reset: whether it goes
+/// on, and how often it was asked.
+async fn msc_ready_after_reset(
+    senses: &[[u8; 18]],
+    removable: bool,
+    patience_ms: u64,
+) -> Result<(bool, usize), &'static str> {
+    let fake = FakeBot::new(alloc::vec![FakeLun::new(2048, 512)]);
+    let mut devs = fake_attach(&fake).await.map_err(|_| "attach failed")?;
+    fake.state.lock().luns[0].not_ready = senses.to_vec();
+    let before = fake.stats().cbw_opcode_count(0);
+    let ways = crate::msc::DeviceWays::default();
+    let ready_by = narf_time::Deadline::after_ms(patience_ms);
+    let ready = devs
+        .remove(0)
+        .ready_after_reset(&fake, &ways, removable, ready_by)
+        .await;
+    Ok((ready, fake.stats().cbw_opcode_count(0) - before))
+}
+
+/// A disk that goes on after a reset hides its unit attentions from its users
+/// and gets the time to spin up. One whose medium was changed does not go on.
+fn smoke_msc_ready_after_reset() -> TestResult {
+    let reset = fake_sense(6, 0x29, 0);
+    let mode_changed = fake_sense(6, 0x2a, 1);
+    let changed = fake_sense(6, 0x28, 0);
+    let spinning_up = fake_sense(2, 4, 1);
+    let empty = fake_sense(2, 0x3a, 0);
+    let cases = [
+        (Vec::new(), true, 5_000, (true, 1), "a ready disk"),
+        (
+            alloc::vec![reset, mode_changed],
+            true,
+            5_000,
+            (true, 3),
+            "a unit attention was left for the user",
+        ),
+        (
+            alloc::vec![reset, spinning_up],
+            false,
+            5_000,
+            (true, 3),
+            "a disk that spins up",
+        ),
+        (
+            alloc::vec![spinning_up, spinning_up],
+            false,
+            0,
+            (true, 1),
+            "the wait for a disk has no end",
+        ),
+        (
+            alloc::vec![reset; 40],
+            true,
+            5_000,
+            (true, 9),
+            "endless attentions",
+        ),
+        (
+            alloc::vec![reset, changed],
+            true,
+            5_000,
+            (false, 2),
+            "a changed medium kept its block device",
+        ),
+        (
+            alloc::vec![changed, empty],
+            false,
+            5_000,
+            (true, 2),
+            "a fixed disk",
+        ),
+    ];
+    for (senses, removable, patience_ms, want, what) in cases {
+        match narf_scheduler::block_on(msc_ready_after_reset(&senses, removable, patience_ms)) {
+            Ok(got) if got == want => {}
+            Ok(_) => return TestResult::Fail(what),
+            Err(m) => return TestResult::Fail(m),
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/msc", smoke_msc_ready_after_reset);
 
 /// Two controllers number their slots independently: the same slot id
 /// on xhci0 and xhci1 names two different devices. Hub bookkeeping and

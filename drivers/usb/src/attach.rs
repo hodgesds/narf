@@ -1093,7 +1093,7 @@ pub(crate) async fn unbind_device(xhci_dev: &Xhci, slot_id: u8) {
 
 /// The class bindings of `(controller, slot_id)` except usbhid's, which
 /// binds per interface, and the HID devices those bindings published.
-fn unbind_classes(controller: u8, slot_id: u8) {
+pub(crate) fn unbind_classes(controller: u8, slot_id: u8) {
     hid::detach_boot_keyboard(controller, slot_id);
     hid::keyboard::unregister_keyboard_evdev(controller, slot_id);
     mouse::detach_mouse(controller, slot_id);
@@ -1169,13 +1169,19 @@ pub(crate) fn take_hub(controller: u8, slot_id: u8) -> Option<HubBinding> {
 /// the same BOT device (queue 16, Concern C); the fingerprint clear serves the
 /// same purpose for re-enumerated readers.
 pub fn detach_all_bindings(controller: u8) {
+    detach_bindings_except(controller, &[]);
+}
+
+/// [`detach_all_bindings`], but the devices in the slots `keep` stay: those that
+/// go on after the reset (`reset_resume`).
+pub(crate) fn detach_bindings_except(controller: u8, keep: &[u8]) {
     // Before the registry forgets which slots were bound.
     for dev in crate::usbdev::all() {
-        if dev.controller == controller {
+        if dev.controller == controller && !keep.contains(&dev.slot) {
             crate::class_registry::dispatch_unbind(controller, dev.slot);
         }
     }
-    crate::usbdev::remove_controller(controller);
+    crate::usbdev::remove_controller(controller, keep);
     hid::clear_boot_keyboards(controller);
     hid::keyboard::unregister_all_keyboards(controller);
     mouse::clear_mice(controller);
@@ -1187,7 +1193,7 @@ pub fn detach_all_bindings(controller: u8) {
     crate::cdc_acm::clear_acm(controller);
     crate::serial::port::clear_serial(controller);
     crate::xpad::clear_xpad(controller);
-    crate::msc::unbind_all_msc(controller);
+    crate::msc::unbind_all_msc(controller, keep);
     crate::fingerprint::unbind_all_fp(controller);
     crate::cdc_ncm::detach_all_ncm(controller);
     crate::r8152::detach_all_r8152(controller);
@@ -1196,7 +1202,9 @@ pub fn detach_all_bindings(controller: u8) {
     crate::ax88179::detach_all_ax(controller);
     crate::asix::detach_all(controller);
     crate::uvc::detach_all_uvc(controller);
-    HUBS.of(controller).lock().clear();
+    HUBS.of(controller)
+        .lock()
+        .retain(|h| keep.contains(&h.hub.slot_id));
 }
 
 /// Free function so the dispatcher logic stays one place. `port` is

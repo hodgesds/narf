@@ -958,8 +958,10 @@ pub mod module_usb {
     pub const MATCH_INT_CLASS: u16 = 1 << 1;
     pub const MATCH_INT_SUBCLASS: u16 = 1 << 2;
     pub const MATCH_INT_PROTOCOL: u16 = 1 << 3;
+    pub const DRIVER_RESET_RESUME: u16 = 1 << 4;  // no match: Linux usb_driver.reset_resume
     pub struct ModuleUsbMatch { pub vendor_id: u16, pub product_id: u16,
-        pub class: Option<u8>, pub subclass: Option<u8>, pub protocol: Option<u8> }
+        pub class: Option<u8>, pub subclass: Option<u8>, pub protocol: Option<u8>,
+        pub reset_resume: bool }
     impl ModuleUsbMatch {
         pub fn from_flags(flags: u16, vendor: u16, product: u16,
             class: u8, subclass: u8, protocol: u8) -> Result<Self, i32>;
@@ -977,7 +979,7 @@ pub mod module_usb {
 }
 ```
 
-`from_flags` rejects no/unknown flags and a vendor/product match on the
+`from_flags` rejects no match flag, unknown flags and a vendor/product match on the
 reserved VID 0. A module USB probe only ever runs through
 `call_module_usb_probe`, i.e. the same module probe call gate as PCI
 (§3.6): no gate installed means `-ENODEV`, never a direct call into module
@@ -996,7 +998,7 @@ pub mod module_usb {
     pub struct Datapath {                         // all fields are fn pointers
         pub config_descriptor, pub configure, pub control, pub transfer,
         pub poll, pub cancel, pub serial_register, pub serial_tx, pub serial_rx,
-        pub wait, pub context_live,
+        pub wait, pub context_live, pub take_reset, pub rebind,
     }
     pub fn register_datapath(d: &'static Datapath) -> Result<(), i32>; // other = -EBUSY
     pub fn config_descriptor(owner: u64, token: u64, out: &mut [u8]) -> (i32, usize);
@@ -1013,6 +1015,10 @@ pub mod module_usb {
     /// (0; collect with `poll`) or `timeout_ns` (1 ns..=1 s) passes.
     pub fn wait(owner: u64, token: u64, urb: u64, timeout_ns: u64) -> i32;
     pub fn context_live(owner: u64, token: u64) -> bool;
+    /// Whether the device was reset and set up again since the last call.
+    pub fn take_reset(owner: u64, token: u64) -> bool;
+    /// Unbind the device from its driver and probe it again.
+    pub fn rebind(owner: u64, token: u64);
     pub fn call_module_usb_callback(owner: u64, cb: ModuleCallbackFn, cookie: u64) -> i32;
 }
 ```

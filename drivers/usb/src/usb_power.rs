@@ -30,11 +30,13 @@
 //! remote wakeup requested first — #3747); the root-port *default*
 //! stays "on" until Daniel calls it.
 //!
+//! `persist` says whether a device goes on after a system sleep in which its
+//! port lost its power, or its controller was reset ([`crate::reset_resume`]).
+//! With `persist` off it is enumerated again as a new device.
+//!
 //! Gaps against Linux (each `// LINUX-GAP` below): "auto" on a HID
 //! device behind a hub is recorded but the pass still leaves the
-//! device running; `persist` is recorded but NARF has no
-//! reset-resume across system sleep: a device whose port lost its
-//! power is enumerated again.
+//! device running.
 
 use alloc::format;
 use alloc::string::String;
@@ -84,7 +86,8 @@ struct Entry {
     runtime_auto: Option<bool>,
     delay_ms: i32,
     persist: bool,
-    /// `USB_QUIRK_RESET_RESUME`: the device needs a reset after resume.
+    /// `USB_QUIRK_RESET_RESUME`: the device needs a reset after each resume.
+    /// It gets one after a system sleep (`reset_resume`).
     reset_resume: bool,
     connect_ns: u64,
     suspended: bool,
@@ -102,9 +105,9 @@ impl Entry {
     }
 
     /// Whether the idle pass may suspend the device (`rpm_check_suspend_allowed`).
-    /// A `RESET_RESUME` device is never autosuspended: Linux refuses it
-    /// unless every interface driver has `reset_resume`
-    /// (`autosuspend_check`), and NARF has none.
+    /// A `RESET_RESUME` device is never autosuspended.
+    // LINUX-GAP: `autosuspend_check` allows it if every interface driver has
+    // `reset_resume`; the resume of a single port resets nothing here.
     fn allows_suspend(&self, hid: &[(u8, u8)]) -> bool {
         self.runtime_auto(hid) && self.delay_ms >= 0 && !self.reset_resume
     }
@@ -388,6 +391,11 @@ pub(crate) fn hub_port_woke(controller: u8, hub_slot: u8, port: u8) {
     device_woke(|e| e.key.0 == controller && e.hub_port == Some((hub_slot, port)));
 }
 
+/// `udev->persist_enabled`.
+pub(crate) fn persist_enabled(dev: &UsbDev) -> bool {
+    entry(key_of(dev)).is_some_and(|e| e.persist)
+}
+
 /// The hub slot and port that the device in `slot` sits on; `None` on a
 /// root port.
 pub(crate) fn hub_port_of(controller: u8, slot: u8) -> Option<(u8, u8)> {
@@ -587,8 +595,6 @@ pub(crate) fn publish_device(k: &Arc<Kobject>, dev: &Arc<UsbDev>) {
             move || entry(key).map_or_else(String::new, |e| format!("{}\n", u32::from(e.persist))),
             move |buf| {
                 // persist_store.
-                // LINUX-GAP: recorded only; system resume re-enumerates
-                // every device rather than reset-resuming it.
                 let v = crate::usb_sysfs_ext::kstrtobool(buf)?;
                 update(key, |e| e.persist = v).map(|_| ())
             },

@@ -911,6 +911,21 @@ pub async fn unbind_interface(controller: u8, slot: u8, iface: u8) -> bool {
     true
 }
 
+/// Unbind every interface of `dev`, whose slot is about to go or is gone
+/// (Linux `unbind_marked_interfaces`), and give their numbers. Unlike
+/// [`detach`] it does not wait for a report on its way out: that one may itself
+/// wait for the end of a system sleep.
+pub(crate) fn drop_bindings(dev: &UsbDev) -> Vec<u8> {
+    let gone = take(|b| b.controller == dev.controller && b.slot == dev.slot);
+    let mut ifaces = Vec::new();
+    for b in gone {
+        b.unregister();
+        dev.release(b.iface, &Owner::Driver("usbhid"));
+        ifaces.push(b.iface);
+    }
+    ifaces
+}
+
 /// Unbind every interface on `controller` (controller recovery).
 pub fn detach_all(controller: u8) {
     for b in take(|b| b.controller == controller) {

@@ -62,6 +62,7 @@ pub mod ohci_ed;
 pub mod ohci_schedule;
 pub mod ohci_td;
 pub mod r8152;
+mod reset_resume;
 pub mod rndis;
 pub mod roles;
 pub mod serial;
@@ -707,20 +708,28 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
             let epoch = c.recovery_epoch();
             if epoch != last_epoch {
                 if last_epoch != u64::MAX {
-                    use core::fmt::Write as _;
-                    let _ = writeln!(
-                        narf_console::Writer,
-                        "  usb-supervisor: controller recovery epoch {}→{} — dropping all bindings for re-enumeration",
-                        last_epoch,
-                        epoch
-                    );
-                    // Binds in tasks of their own fail now that their
-                    // slots are gone; what they published until then has
-                    // to be there for the detach to find.
-                    class_registry::wait_for_probes(c.id(), None).await;
-                    usb_authorization::controller_reset(c.id());
-                    attach::detach_all_bindings(c.id());
-                    claimed_root = 0;
+                    claimed_root = match reset_resume::claimed_after_reset(c, epoch) {
+                        // The resume from a system sleep reset the
+                        // controller and set up what goes on.
+                        Some(ports) => ports,
+                        None => {
+                            use core::fmt::Write as _;
+                            let _ = writeln!(
+                                narf_console::Writer,
+                                "  usb-supervisor: controller recovery epoch {}→{} — dropping all bindings for re-enumeration",
+                                last_epoch,
+                                epoch
+                            );
+                            // Binds in tasks of their own fail now that
+                            // their slots are gone; what they published
+                            // until then has to be there for the detach
+                            // to find.
+                            class_registry::wait_for_probes(c.id(), None).await;
+                            usb_authorization::controller_reset(c.id());
+                            attach::detach_all_bindings(c.id());
+                            0
+                        }
+                    };
                     root_fail_count = [0u8; 128];
                     last_pls = [0xFFu8; 128];
                     next_root_idx = 0;

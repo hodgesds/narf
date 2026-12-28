@@ -17,7 +17,18 @@ Dual-build crate (`narf-drivers-usb-storage`):
 
 The module handles LUN 0 and READ/WRITE(10) only, at most 4 KiB (or
 one larger block) per command, with no BOT reset recovery: a stall or phase error takes the
-device offline. Build the kernel with `narf-drivers-usb/msc-module-only`
+device offline.
+
+Over a system sleep the kernel holds requests back and waits for the running
+one. The module then sends SYNCHRONIZE CACHE, and the sleep is refused if the
+stick fails to write (`sd_suspend`). It always sends it, while the built-in
+binder asks the mode pages first whether there is a cache. If the stick was
+reset over the sleep, it keeps its disk like with Linux `usb-storage`: the
+kernel sets the endpoints up again, and the module clears the unit attentions
+and waits up to 30 s until the stick is ready. If its medium was changed, it is
+probed again.
+
+Build the kernel with `narf-drivers-usb/msc-module-only`
 so the built-in binder leaves the stick to the module. The proof is
 `cargo narf smoke usb-storage-module-block-smoke`.
 

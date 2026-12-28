@@ -29,7 +29,7 @@ use crate::attach::HUBS;
 use crate::hub::UsbHub;
 use crate::usb_power::Sleeper;
 use crate::xhci::{self, PortSpeed, Xhci};
-use crate::{attach, control, msc, usb_power};
+use crate::{attach, control, msc, reset_resume, usb_power};
 
 /// `USB_RESUME_TIMEOUT` and TRSMRCY: a hub port signals the resume, then
 /// the device has time to recover (`usb_port_resume`).
@@ -177,13 +177,16 @@ async fn suspend(xhci: &Xhci) -> Result<Armed, DevicePmError> {
 }
 
 async fn resume(xhci: &Xhci, armed: &Armed) {
-    if xhci.resume_bus().await {
+    let slept = xhci.bus_sleeps();
+    let kept = xhci.resume_bus().await;
+    if kept {
         let _user = xhci.sleep_user();
         disarm(xhci, armed).await;
-    } else {
-        // The slots are gone with the reset. The class drivers resume next
-        // and must not use them.
-        attach::detach_all_bindings(xhci.id());
+    }
+    if slept || !kept {
+        // The class drivers resume next. They must not find a device that lost
+        // its state.
+        Box::pin(reset_resume::run(xhci, kept)).await;
     }
     // hub_activate(HUB_RESUME) looks at every port of every hub.
     for hub in HUBS.of(xhci.id()).lock().iter_mut() {

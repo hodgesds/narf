@@ -10,15 +10,18 @@
 //! with real module text driving a real controller is `cargo narf
 //! nvme-module-block-smoke`.
 
+use alloc::boxed::Box;
+use core::future::Future;
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use core::task::{Context, Waker};
 
 use narf_block::registry::{BlockDeviceSync, BlockIoError};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
-    copy, register_unchecked, retire_owner, DiskSpec, Endpoint, ModuleDisk, DISKS, FLAG_READ_ONLY,
-    FLAG_VOLATILE_CACHE, OP_FLUSH, OP_READ, OP_WRITE,
+    copy, hold_token, register_unchecked, release_token, retire_owner, retire_token, DiskSpec,
+    Endpoint, ModuleDisk, DISKS, FLAG_READ_ONLY, FLAG_VOLATILE_CACHE, OP_FLUSH, OP_READ, OP_WRITE,
 };
 
 const OWNER: u64 = crate::symbols::KERNEL_MODULE_ID.0;
@@ -403,3 +406,71 @@ kernel_test_in!(
     "modules/block",
     smoke_module_block_retire_token_is_per_device
 );
+
+/// A system sleep waits for the running request of a device's disk and holds
+/// the next ones back until the resume, or until the device is gone. The disks
+/// of other devices go on.
+fn smoke_module_block_sleep_holds_requests() -> TestResult {
+    reset();
+    let a = register_unchecked(OWNER, TOKEN, b"mblkh0", spec(64, 8, 0));
+    let b = register_unchecked(OWNER, TOKEN + 1, b"mblkh1", spec(64, 8, 0));
+    let result = match (a, b, disk_named("mblkh0"), disk_named("mblkh1")) {
+        (0, 0, Some(disk), Some(other)) => held_requests(&disk, &other),
+        _ => Err("could not register the test disks"),
+    };
+    reset();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("modules/block", smoke_module_block_sleep_holds_requests);
+
+fn held_requests(disk: &ModuleDisk, other: &ModuleDisk) -> Result<(), &'static str> {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut buf = [0u8; 512];
+    if disk.held_back().is_some() {
+        return Err("a disk holds requests back without a sleep");
+    }
+    disk.0.busy.store(true, Ordering::SeqCst);
+    let mut hold = Box::pin(hold_token(OWNER, TOKEN));
+    let early = hold.as_mut().poll(&mut cx).is_ready();
+    drop(hold);
+    disk.0.busy.store(false, Ordering::SeqCst);
+    if early {
+        return Err("the sleep did not wait for the running request");
+    }
+    if !narf_scheduler::block_on(hold_token(OWNER, TOKEN)) {
+        return Err("the sleep waits for a request that is over");
+    }
+    let mut wait = disk
+        .held_back()
+        .ok_or("a disk takes requests during a sleep")?;
+    if wait.as_mut().poll(&mut cx).is_ready() {
+        return Err("a request started during a sleep");
+    }
+    if other.held_back().is_some() || other.read(0, 1, &mut buf).is_err() {
+        return Err("a sleep of one device held back the disk of another");
+    }
+    release_token(OWNER, TOKEN);
+    if wait.as_mut().poll(&mut cx).is_pending() || disk.read(0, 1, &mut buf).is_err() {
+        return Err("a request still waits after the resume");
+    }
+    if !narf_scheduler::block_on(hold_token(OWNER, TOKEN)) {
+        return Err("a second sleep did not hold the disk");
+    }
+    let mut wait = disk
+        .held_back()
+        .ok_or("a disk takes requests during a second sleep")?;
+    if wait.as_mut().poll(&mut cx).is_ready() {
+        return Err("a request started during a second sleep");
+    }
+    retire_token(OWNER, TOKEN);
+    if wait.as_mut().poll(&mut cx).is_pending() {
+        return Err("a request waits for a device that is gone");
+    }
+    if disk.read(0, 1, &mut buf) != Err(BlockIoError::DeviceRemoved) {
+        return Err("a device that is gone took a request");
+    }
+    Ok(())
+}

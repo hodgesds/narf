@@ -770,6 +770,18 @@ pub(crate) fn note_hub_walk(controller: u8, slot: u8, walk: &crate::hub::PortWal
     }
 }
 
+/// `hub_power_on` after a reset of the hub in `slot`: every port got its power
+/// back, so the ones that `disable` had switched off go off again.
+pub(crate) fn hub_was_reset(controller: u8, slot: u8) {
+    let hub = HubId::Hub { controller, slot };
+    for p in PORTS.lock().iter_mut() {
+        if p.hub == hub && !p.powered {
+            p.disabled = true;
+            p.power_request = Some(false);
+        }
+    }
+}
+
 /// `hub_port_stop_enumerate`: whether the supervisor may try to enumerate
 /// the device on `port1` of `hub` again. With `early_stop` a port gets two
 /// failed attempts, then is ignored (`ignore_event`) until `early_stop` is

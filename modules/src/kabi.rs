@@ -646,11 +646,15 @@ kernel_abi! {
     /// selects which fields are compared, as Linux `usb_device_id`:
     /// bit 0 `(idVendor, idProduct)`, bit 1 interface class, bit 2 interface
     /// subclass, bit 3 interface protocol; unselected fields are ignored.
+    /// Bit 4 is no match: with it the driver keeps a device that was reset over
+    /// a system sleep (Linux `reset_resume`), and the resume callback of
+    /// `narf_register_device_pm` says so. Without it such a device is probed
+    /// again.
     /// `probe` is a `ModuleProbeFn` called through the module call gate, in
     /// task context, for a device no built-in driver claimed; its `dev_token`
     /// is an opaque USB device token, accepted by the `narf_usb_*` exports,
     /// and a 0 return claims the device. Returns 0, `-EINVAL` for a bad
-    /// name, null probe, no/unknown flags or a vendor match on VID 0,
+    /// name, null probe, no match or unknown flags or a vendor match on VID 0,
     /// `-ENODEV` when the kernel has no USB stack, `-EBUSY` when another
     /// module holds the same match, or `-ENOSPC` when the module match table
     /// is full.
@@ -1543,12 +1547,14 @@ kernel_abi! {
     /// through the module call gate in task context with `event`:
     /// 1 = suspend (`arg` = target: 0 suspend-to-idle, 3 S3, 4 S4), before
     /// the synchronous device fan-out gates interrupts; 2 = resume, after it
-    /// restored them; 3 = shutdown, on reboot / power-off (synchronous and
+    /// restored them (`arg` = 1 when a USB device was reset over the sleep and
+    /// its endpoints are set up again, else 0); 3 = shutdown, on reboot / power-off (synchronous and
     /// bounded; the return is ignored). Suspend and resume return 0 when
     /// done, 1 while still running (the kernel calls again about every
     /// millisecond, up to 120 s), or a negative errno. At suspend, `-EBUSY`,
-    /// `-EAGAIN` or `-ETIMEDOUT` abort the transition as retryable. The
-    /// registration lives until the device context is retired. `dev` is a
+    /// `-EAGAIN` or `-ETIMEDOUT` abort the transition as retryable. The disks
+    /// of the device (`narf_blk_register`) take no request from before suspend
+    /// until after resume, except for S4. The registration lives until the device context is retired. `dev` is a
     /// PCI/MMIO or USB probe token. Returns 0, `-EINVAL` for a null
     /// callback, `-ENODEV` when `dev` is not this module's live device,
     /// `-EBUSY` when it already has one.
