@@ -82,6 +82,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     ip_fragment::remove_namespace(net_ns_id);
     sk_mem::remove_namespace(net_ns_id);
     ip_output::remove_namespace(net_ns_id);
+    ip_sysctl::remove_namespace(net_ns_id);
     dhcp::remove_namespace(net_ns_id);
     alt_proto::remove_namespace(net_ns_id);
     route::remove_namespace(net_ns_id);
@@ -130,6 +131,7 @@ pub mod ip_forward;
 pub mod ip_fragment;
 pub mod ip_local;
 pub mod ip_output;
+pub mod ip_sysctl;
 pub mod ipv4;
 pub mod ipv6;
 #[cfg(any(test, feature = "kernel-test"))]

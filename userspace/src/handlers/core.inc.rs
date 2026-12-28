@@ -1721,6 +1721,7 @@ pub fn init_per_task_state() {
     crate::perf_event::install_bpf_ops();
     // `net.ipv4.ip_local_port_range` and its like; same reasoning.
     crate::local_port_files::install();
+    crate::ip_sysctl_files::install();
     // `no_file_caps` and `/sys/kernel/fscaps`; same reasoning.
     crate::file_caps::install();
     // `/proc/net/vlan` (8021q's `vlan_proc_init`); same reasoning.

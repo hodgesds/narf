@@ -95,7 +95,8 @@
 //!
 //! `net.ipv4.{ip_local_port_range, ip_local_reserved_ports,
 //! ip_unprivileged_port_start}` differ between network namespaces, which this
-//! crate cannot tell apart: `narf-userspace`'s `local_port_files` registers them.
+//! crate cannot tell apart: `narf-userspace`'s `local_port_files` registers them, and
+//! its `ip_sysctl_files` `net.ipv6.bindv6only`.
 //!
 //! ## Write validation
 //!
@@ -233,7 +234,6 @@ static TCP_ALLOWED_CONG: IrqSafeSpinLock<[u8; 32]> =
 
 // ── net.ipv6 atomics ────────────────────────────────────────────────────
 
-static IPV6_BINDV6ONLY: AtomicU32 = AtomicU32::new(0);
 // `conf.{all,default,<dev>}.{accept_ra, autoconf, use_tempaddr,
 // disable_ipv6, addr_gen_mode, hop_limit, mtu, forwarding,
 // accept_redirects, max_addresses}` live in
@@ -650,12 +650,6 @@ pub fn socket_buffer_defaults(tcp: bool) -> (u32, u32) {
 #[inline]
 pub fn ip_forward() -> bool {
     narf_lib::sysctl::ipv4::ip_forward()
-}
-
-/// `net.ipv6.bindv6only`: what IPV6_V6ONLY of a new IPv6 socket is.
-#[inline]
-pub fn ipv6_bindv6only() -> bool {
-    IPV6_BINDV6ONLY.load(Ordering::Relaxed) != 0
 }
 
 /// True iff IPv6 forwarding is globally enabled.
@@ -1303,12 +1297,6 @@ pub fn register_all() {
         "net/ipv6/conf/default/ignore_routes_with_linkdown",
         V6::IgnoreRoutesWithLinkdown
     );
-    register_sysctl(SysctlEntry {
-        path: "net/ipv6/bindv6only",
-        read: || read_atomic(&IPV6_BINDV6ONLY),
-        write: Some(|s| write_bool_atomic(&IPV6_BINDV6ONLY, s)),
-        perms: 0o644,
-    });
 
     register_sysctl(SysctlEntry {
         path: "net/ipv4/fib_multipath_hash_policy",

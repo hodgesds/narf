@@ -1871,7 +1871,8 @@ pub struct SockOptions {
 impl SockOptions {
     /// Those of a new socket (`sock_init_data`, `inet6_create`,
     /// `tcp_init_sock`, `mptcp_init_sock`).
-    fn of_new_socket(domain: u16, kind: u32, protocol: u32) -> Self {
+    fn of_new_socket(domain: u16, kind: u32, protocol: u32, net_ns_id: u64) -> Self {
+        use narf_net::ip_sysctl;
         let tcp =
             matches!(domain, AF_INET | AF_INET6) && kind == SOCK_STREAM && protocol != IPPROTO_SCTP;
         let (sndbuf, rcvbuf) = narf_filesystem::procfs::sys_net::socket_buffer_defaults(tcp);
@@ -1879,7 +1880,8 @@ impl SockOptions {
             sndbuf,
             rcvbuf,
             // `inet6_create`.
-            ipv6_v6only: domain == AF_INET6 && narf_filesystem::procfs::sys_net::ipv6_bindv6only(),
+            ipv6_v6only: domain == AF_INET6
+                && ip_sysctl::get(net_ns_id, ip_sysctl::Key::BindV6Only) != 0,
             ..Self::default()
         }
     }
@@ -3047,7 +3049,7 @@ impl SocketFile {
         } else {
             SocketState::Fresh
         };
-        let options = SockOptions::of_new_socket(domain, kind, protocol);
+        let options = SockOptions::of_new_socket(domain, kind, protocol, net_ns_id);
         let sndbuf = options.sndbuf as usize;
         let socket = Arc::new_cyclic(|self_weak| Self {
             domain,

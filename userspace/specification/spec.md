@@ -5164,7 +5164,8 @@ reported on received datagrams, and used as the outbound interface selector.
 `IPV6_V6ONLY` requires a full integer option and may be changed only before
 the socket owns a local port, matching `do_ipv6_setsockopt`'s `inet_num`
 guard; connected stream sockets and raw sockets have one too. A new AF_INET6
-socket has the value of `/proc/sys/net/ipv6/bindv6only` (`inet6_create`), and a
+socket has the value of `/proc/sys/net/ipv6/bindv6only` in its network namespace
+(`inet6_create`), which starts with 0, and a
 `bind` to an address that is neither `::` nor v4-mapped sets the option
 (`__inet6_bind`). A datagram bind
 reads the option, and looks whether the socket is bound, with

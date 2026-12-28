@@ -17,6 +17,8 @@ use crate::abi_proc2_tests::read_proc_file;
 use crate::socket::SocketFile;
 use alloc::vec::Vec;
 
+mod listener;
+
 const ANY6: [u8; 16] = [0; 16];
 const LOOP6: [u8; 16] = IN6ADDR_LOOPBACK;
 const LOOP4: [u8; 4] = [127, 0, 0, 1];
