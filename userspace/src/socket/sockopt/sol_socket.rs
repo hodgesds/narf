@@ -87,6 +87,7 @@ impl SocketFile {
                     v = SYSCTL_TXREHASH;
                 }
                 self.options.lock().ext.txrehash = v;
+                self.give_label6();
                 OK
             }
             SO_PEEK_OFF => return None,

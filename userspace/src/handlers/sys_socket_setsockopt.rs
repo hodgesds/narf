@@ -61,6 +61,26 @@ pub(crate) fn sys_socket_setsockopt(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EFAULT));
         return;
     }
+    // `ipv6_flowlabel_get` tells the program which label it was given; a fault then is
+    // no error.
+    if sock.domain == crate::socket::AF_INET6
+        && level == crate::socket::IPPROTO_IPV6
+        && name == crate::socket::IPV6_FLOWLABEL_MGR
+    {
+        match sock.flow_label_set(&buf) {
+            Ok(given) => {
+                if let Some(label) = given {
+                    let label = label.to_be_bytes();
+                    // SAFETY: AS active; copy_to_user range-checks the four bytes at the
+                    // label of the request, and brackets SMAP.
+                    let _ = unsafe { copy_to_user(val_ptr.wrapping_add(16), &label) };
+                }
+                ctx.set_return(SyscallReturn::ok(0));
+            }
+            Err(errno) => ctx.set_return(errno_ret(i64::from(errno))),
+        }
+        return;
+    }
     match sock.dispatch_op(crate::socket::SocketOp::SetSockOpt {
         level,
         name,

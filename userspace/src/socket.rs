@@ -46,6 +46,7 @@ mod alt;
 pub(crate) mod can;
 #[cfg(all(feature = "kernel-test", feature = "cgroup"))]
 mod cgroup_tests;
+mod flow_label;
 mod inet6_dgram;
 mod inet_dgram;
 mod inet_listen;
@@ -715,6 +716,7 @@ pub const IP_MULTICAST_TTL: u32 = 33;
 pub const IPV6_V6ONLY: u32 = 26;
 pub const IPV6_UNICAST_HOPS: u32 = 16;
 pub const IPV6_MTU_DISCOVER: u32 = 23;
+pub const IPV6_FLOWLABEL_MGR: u32 = 32;
 pub const IPV6_MTU: u32 = 24;
 pub const IPV6_RECVERR: u32 = 25;
 pub const IPV6_RECVPKTINFO: u32 = 49;
@@ -2685,6 +2687,7 @@ impl SocketFile {
         // `sk->sk_priority`: every segment's `skb->priority`.
         let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
         let _ = narf_net::tcp::core::set_route_by(id, self.route_by(&opts));
+        narf_net::tcp::flow_label::set(id, flow_label::of_connection(&opts));
         narf_net::tcp_stack::set_oobinline(id, opts.ext.oobinline);
         // `sk->sk_max_pacing_rate` (`SO_MAX_PACING_RATE` set before
         // connect): the EDT pacing ceiling.
@@ -2933,7 +2936,8 @@ impl SocketFile {
         } else {
             SocketState::Fresh
         };
-        let options = SockOptions::of_new_socket(domain, kind, protocol);
+        let mut options = SockOptions::of_new_socket(domain, kind, protocol);
+        options.ext.ipv6_repflow = domain == AF_INET6 && flow_label::reflects(net_ns_id);
         let sndbuf = options.sndbuf as usize;
         let socket = Arc::new_cyclic(|self_weak| Self {
             domain,
@@ -11821,6 +11825,7 @@ impl SocketFile {
                             by: flow.by,
                             nexthop,
                             flowinfo: u32::from(flow.by.tos) << 20,
+                            auto_label: options.ext.ipv6_autoflowlabel.into(),
                         },
                     ) {
                         Ok(()) | Err(narf_net::ipv6_stack::Icmp6SendError::NeighborPending) => {
@@ -14883,13 +14888,14 @@ impl SocketFile {
         if inet6_dgram::mapped_v4(&peer_addr).is_some() {
             return SocketOpResult::Err(SockError::NetUnreach);
         }
-        let (syn_retries, port_range, priority, route_by) = {
+        let (syn_retries, port_range, priority, route_by, label6) = {
             let o = self.options.lock();
             (
                 o.tcp_syncnt as u8,
                 o.ext.ip_local_port_range,
                 o.ext.priority,
                 self.route_by6(&o),
+                flow_label::of_connection(&o),
             )
         };
         // As for IPv4, a bound socket keeps its name.
@@ -14910,6 +14916,7 @@ impl SocketFile {
             oif,
             priority,
             route_by,
+            label6,
             port_sharing: self.tcp_port_sharing(),
             ..Default::default()
         };

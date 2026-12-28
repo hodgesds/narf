@@ -22,6 +22,7 @@
 //! - `exception` — per-destination path MTUs and redirects, bounded.
 //! - `forward` — packets for other hosts, and Redirects.
 //! - `exthdrs` — extension headers.
+//! - `flowlabel` — flow labels, those of packets and those that programs hold.
 //! - `seg6` — segment routing.
 //! - `rpl` — the source routes of low-power networks.
 //! - `ioam6` — what nodes say of themselves in the packets that pass them.
@@ -37,6 +38,7 @@ pub mod dhcpv6;
 pub(crate) mod dst_gc;
 pub(crate) mod exception;
 pub(crate) mod exthdrs;
+pub mod flowlabel;
 pub(crate) mod forward;
 pub mod icmp6_sock;
 pub(crate) mod icmp_limit;

@@ -67,6 +67,7 @@ mod exec_lock;
 pub mod fd;
 mod file_caps;
 pub(crate) mod file_handle;
+mod flow_label_files;
 mod fork_signals;
 pub(crate) mod fsnotify;
 mod futex_pi;

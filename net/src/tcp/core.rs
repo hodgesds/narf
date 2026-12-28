@@ -153,6 +153,7 @@ fn rxtx_note_tx() {
         );
     }
 }
+use super::flow_label::{self, Arrived6, ConnLabel, SocketLabel};
 use super::sack::{SackBlock, SackBook, SenderScoreboard};
 use super::socket_buf::{RecvBuf, SendBuf, DEFAULT_RCV_BUF, DEFAULT_SND_BUF};
 use super::state_machine::{DropCause, Shutdown, TcpState};
@@ -261,6 +262,8 @@ pub struct Tcb {
     /// `sk_mark`, `sk_uid` and `sk_tos`, by which the rules route the segments.
     /// A passive child has those of its listener (`inet_csk_route_req`).
     pub route_by: crate::route::RouteBy,
+    /// The flow labels of its IPv6 segments.
+    pub(super) label6: ConnLabel,
     /// Who may be bound to the local port beside this connection.
     pub port_sharing: PortSharing,
     /// The local port came from a bind(), this connection's or its
@@ -549,6 +552,8 @@ struct Way {
     /// which is answered, or of the route so far. 0 for none.
     dif: u32,
     by: crate::route::RouteBy,
+    /// The flow label of an answer by IPv6, 0 for none of its own.
+    label: u32,
 }
 
 impl Way {
@@ -735,6 +740,7 @@ fn emit_tcb_frame_on(
     let iface_name = dev.name.as_str();
     let (net_ns_id, is_ipv6, priority, tstamp, unheard) = {
         let mut tcb = arc.lock();
+        flow_label::stamp(&tcb, frame.bytes_mut());
         // The `SO_TIMESTAMPING` request of the key this segment holds.
         let tstamp = if tcb.tstamp.is_some() {
             let v6 = tcb.is_ipv6;
@@ -1294,6 +1300,7 @@ impl Tcb {
             oif: 0,
             priority: 0,
             route_by: crate::route::RouteBy::default(),
+            label6: ConnLabel::new(SocketLabel::default()),
             port_sharing: PortSharing::default(),
             port_bound: false,
             max_pacing_rate: u64::MAX,
@@ -2980,6 +2987,8 @@ pub struct ConnectOptions {
     pub priority: u32,
     /// `sk_mark`, `sk_uid` and `sk_tos` of the connecting socket.
     pub route_by: crate::route::RouteBy,
+    /// What that socket says of flow labels.
+    pub label6: SocketLabel,
     /// Who may be bound to the local port beside the connection.
     pub port_sharing: PortSharing,
 }
@@ -3050,8 +3059,8 @@ pub fn connect_start_in(
     let way = Way {
         net_ns_id,
         oif: options.oif,
-        dif: 0,
         by: options.route_by,
+        ..Way::default()
     };
     let peer = (remote_addr, remote_port);
     let bound_addr = options.local_addr.unwrap_or([0; 4]);
@@ -3431,6 +3440,7 @@ pub fn connect6_start_in(
         tcb.route_src6 = route_src;
         tcb.oif = options.oif;
         tcb.route_by = options.route_by;
+        tcb.label6 = ConnLabel::new(options.label6);
         tcb.priority = options.priority;
         tcb.port_bound = options.local_port != 0;
         tcb.port_sharing = options.port_sharing;
@@ -4826,8 +4836,8 @@ fn way_of(t: &Tcb) -> Way {
     Way {
         net_ns_id: t.net_ns_id,
         oif: t.oif,
-        dif: 0,
         by: t.route_by,
+        ..Way::default()
     }
 }
 
@@ -6884,6 +6894,18 @@ pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
 /// `inet6_lookup_listener` and `inet6_match` compare the device a socket is
 /// bound to.
 pub fn handle_segment6_on(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment: &[u8], dif: u32) {
+    handle_segment6_from(net_ns_id, src, dst, segment, Arrived6 { dif, label: 0 });
+}
+
+/// [`handle_segment6_on`] for a segment that arrived as `rx` says (`tcp_v6_rcv`).
+pub fn handle_segment6_from(
+    net_ns_id: u64,
+    src: [u8; 16],
+    dst: [u8; 16],
+    segment: &[u8],
+    rx: Arrived6,
+) {
+    let dif = rx.dif;
     let (hdr, _) = match TcpHeader::decode(segment) {
         Ok(header) => header,
         Err(_) => return,
@@ -6894,7 +6916,7 @@ pub fn handle_segment6_on(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
         if time_wait_accepts_syn(&arc, &hdr, segment) {
             if let Some(listen_arc) = listener() {
                 abort_tcb(&arc, 0, DropCause::Graceful);
-                accept_into_listen6(&listen_arc, src, dst, &hdr, segment, dif);
+                accept_into_listen6(&listen_arc, src, dst, &hdr, segment, rx);
                 return;
             }
         }
@@ -6913,12 +6935,13 @@ pub fn handle_segment6_on(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
         return;
     }
     if let Some(listener) = listener() {
-        accept_into_listen6(&listener, src, dst, &hdr, segment, dif);
+        accept_into_listen6(&listener, src, dst, &hdr, segment, rx);
         return;
     }
     let way = Way {
         net_ns_id,
         dif,
+        label: flow_label::of_reset(net_ns_id, rx.label),
         ..Way::default()
     };
     let payload_len = segment.len().saturating_sub(hdr.header_len as usize);
@@ -6983,6 +7006,7 @@ fn send_stateless_rst6(
         false,
         0,
     );
+    flow_label::stamp_reset(net_ns_id, way.label, &mut frame[ETH_HDR_LEN..]);
     if !crate::netfilter::ipv6_passes(
         net_ns_id,
         &crate::netfilter::HOOKS_OUT,
@@ -7210,13 +7234,18 @@ fn accept_into_listen6(
     dst: [u8; 16],
     hdr: &TcpHeader,
     segment: &[u8],
-    dif: u32,
+    rx: Arrived6,
 ) {
+    let dif = rx.dif;
     if hdr.flags & FLAG_SYN == 0 {
         if hdr.flags & FLAG_ACK != 0 {
-            let way = Way {
-                dif,
-                ..way_of(&listen_arc.lock())
+            let way = {
+                let l = listen_arc.lock();
+                Way {
+                    dif,
+                    label: l.label6.of_child(rx.label).own(),
+                    ..way_of(&l)
+                }
             };
             let payload_len = segment.len().saturating_sub(hdr.header_len as usize);
             send_stateless_rst6(&way, src, dst, hdr, payload_len);
@@ -7229,7 +7258,7 @@ fn accept_into_listen6(
         &[]
     };
     let parsed = ParsedOptions::parse(opts);
-    let (way, priority, max_pacing_rate, port_sharing, timers) = {
+    let (way, priority, max_pacing_rate, port_sharing, timers, label6) = {
         let l = listen_arc.lock();
         (
             Way { dif, ..way_of(&l) },
@@ -7237,6 +7266,7 @@ fn accept_into_listen6(
             l.max_pacing_rate,
             l.port_sharing,
             InheritedTimers::of(&l),
+            l.label6.of_child(rx.label),
         )
     };
     let net_ns_id = way.net_ns_id;
@@ -7264,6 +7294,7 @@ fn accept_into_listen6(
         child.route_src6 = dst;
         child.oif = oif;
         child.route_by = by;
+        child.label6 = label6;
         child.priority = priority;
         child.max_pacing_rate = max_pacing_rate;
         // `__inet_inherit_port`.

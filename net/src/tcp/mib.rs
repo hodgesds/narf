@@ -91,10 +91,12 @@ pub enum Mib {
     KeepAlive,
     /// `TCPWinProbe`: probes of a closed window sent.
     WinProbe,
+    /// `TcpTimeoutRehash`: timeouts that gave a connection another flow label.
+    TimeoutRehash,
 }
 
 /// Number of counters.
-pub const COUNT: usize = Mib::WinProbe as usize + 1;
+pub const COUNT: usize = Mib::TimeoutRehash as usize + 1;
 
 /// Their names in `/proc/net/netstat`, in the order of [`Mib`].
 const NAMES: [&str; COUNT] = [
@@ -133,6 +135,7 @@ const NAMES: [&str; COUNT] = [
     "TCPSynRetrans",
     "TCPKeepAlive",
     "TCPWinProbe",
+    "TcpTimeoutRehash",
 ];
 
 static TABLE: IrqSafeSpinLock<TcbMap<u64, Box<[u64; COUNT]>>> = IrqSafeSpinLock::new(TcbMap::new());

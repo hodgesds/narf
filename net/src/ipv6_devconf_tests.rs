@@ -118,7 +118,8 @@ fn discovery_has_its_traffic_class() -> TestResult {
         if starts(135, &packets) != Some([0x6b, 0x80, 0, 0]) {
             return Err("a solicitation has not the class of ndisc_tclass");
         }
-        if starts(129, &packets) != Some([0x60, 0, 0, 0]) {
+        let class = |word: [u8; 4]| [word[0], word[1] & 0xf0];
+        if starts(129, &packets).map(class) != Some([0x60, 0]) {
             return Err("an echo reply has the class of ndisc_tclass");
         }
         Ok(())

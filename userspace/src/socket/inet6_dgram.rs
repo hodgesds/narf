@@ -901,6 +901,7 @@ impl SocketFile {
                     mark: options.ext.mark,
                     uid: self.sk_uid,
                     device_hop_limit: hop_limit < 0,
+                    auto_label: options.ext.ipv6_autoflowlabel.into(),
                 },
                 tstamp.clone(),
             );
@@ -1162,6 +1163,7 @@ impl SocketFile {
                 mark: options.ext.mark,
                 uid: self.sk_uid,
                 device_hop_limit: false,
+                auto_label: options.ext.ipv6_autoflowlabel.into(),
             },
             tstamp,
         ) {

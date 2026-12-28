@@ -1661,6 +1661,7 @@ pub(crate) fn retransmit_timer(t: &mut Tcb) -> RtoAction {
         }
         return RtoAction::GiveUp;
     }
+    super::flow_label::timed_out(t);
     if t.rto_count == 0 {
         let sack = t.opts.sack_active;
         let failed = match t.loss.ca_state {

@@ -1729,6 +1729,8 @@ pub fn init_per_task_state() {
     // `queues/rx-<n>/rps_*` and `net.core.rps_sock_flow_entries`; same
     // reasoning as the UTS hooks above.
     crate::rps_files::install();
+    // `/proc/net/ip6_flowlabel`; same reasoning.
+    crate::flow_label_files::install();
     // What BPF programs do with perf events; same reasoning.
     crate::perf_event::install_bpf_ops();
     // `net.ipv4.ip_local_port_range` and its like; same reasoning.

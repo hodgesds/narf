@@ -15,6 +15,7 @@ const AF_INET6: u16 = 10;
 const SOCK_STREAM: u64 = 1;
 const SOCK_DGRAM: u64 = 2;
 const O_WRONLY: u64 = 1;
+const IPPROTO_IPV6: u64 = 41;
 const EADDRNOTAVAIL: i64 = -99;
 
 /// Write `text` to `/proc/sys/net/ipv6/<name>`: its length, or the errno.
@@ -74,3 +75,110 @@ fn smoke_abi_ipv6_nonlocal_bind() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/ipv6_sysctl", smoke_abi_ipv6_nonlocal_bind);
+
+/// `getsockopt` of `name` at IPPROTO_IPV6 into `value`: what it answers.
+fn ask(fd: u64, name: u64, value: &mut [u8]) -> i64 {
+    let mut len = value.len() as u32;
+    let args = SyscallArgs {
+        arg0: fd,
+        arg1: IPPROTO_IPV6,
+        arg2: name,
+        arg3: value.as_mut_ptr() as u64,
+        arg4: core::ptr::from_mut(&mut len) as u64,
+        ..Default::default()
+    };
+    let answer = call(Syscall::SocketGetSockOpt.raw(), args);
+    answer.unwrap_or(i64::MIN)
+}
+
+/// `setsockopt` of `name` at IPPROTO_IPV6 to `value`, which the kernel may write to.
+fn tell(fd: u64, name: u64, value: &mut [u8]) -> i64 {
+    let at = value.as_mut_ptr() as u64;
+    let args = a4(fd, IPPROTO_IPV6, name, at, value.len() as u64);
+    call(Syscall::SocketSetSockOpt.raw(), args).unwrap_or(i64::MIN)
+}
+
+/// `ipv6_flowlabel_opt`: a program asks for a flow label and is told which it has, which
+/// `/proc/net/ip6_flowlabel` lists. `flowlabel_consistency` keeps it from having those of its
+/// peers, and `auto_flowlabels` says what `IPV6_AUTOFLOWLABEL` is until it is set.
+fn smoke_abi_ipv6_flow_labels() -> TestResult {
+    const MANAGER: u64 = 32;
+    const AUTO: u64 = 70;
+    const PUT: u8 = 1;
+    const ANY: u8 = 255;
+    const EPERM: i64 = -1;
+    const ENOENT: i64 = -2;
+    const EINVAL: i64 = -22;
+    const ENOPROTOOPT: i64 = -92;
+    // `struct in6_flowlabel_req` with `action`, `share` and `flags`.
+    let request = |action: u8, share: u8, flags: u16| {
+        let mut raw = [0u8; 32];
+        raw[..2].copy_from_slice(&[0x20, 1]);
+        (raw[20], raw[21]) = (action, share);
+        raw[22..24].copy_from_slice(&flags.to_ne_bytes());
+        raw
+    };
+    let socket = |kind: u64| {
+        let fd = call(Syscall::SocketOpen.raw(), a2(AF_INET6.into(), kind, 0));
+        fd.and_then(|fd| u64::try_from(fd).ok()).ok_or("no socket")
+    };
+    let try_all = |datagrams: u64, stream: u64| {
+        let mut made = request(0, ANY, 1);
+        if tell(datagrams, MANAGER, &mut made[..31]) != EINVAL {
+            return Err("a request that is too short is taken");
+        }
+        if tell(datagrams, MANAGER, &mut made) != 0 || made[16..20] == [0; 4] {
+            return Err("a program is not told which label it has");
+        }
+        let label = u32::from_be_bytes([made[16], made[17], made[18], made[19]]);
+        let table = crate::flow_label_files::render(0);
+        let line = format!("\n{label:05X} 255 0      1      6      ");
+        if !core::str::from_utf8(&table).is_ok_and(|table| table.contains(&line)) {
+            return Err("a label is not in /proc/net/ip6_flowlabel");
+        }
+        made[20] = PUT;
+        let gone = [
+            tell(datagrams, MANAGER, &mut made),
+            tell(datagrams, MANAGER, &mut made),
+        ];
+        if gone != [0, -3] {
+            return Err("a label is not given back once");
+        }
+        // `IPV6_FL_F_REFLECT`.
+        let mut reflect = request(0, 0, 4);
+        if tell(stream, MANAGER, &mut reflect) != EPERM {
+            return Err("flowlabel_consistency lets a socket have the labels of its peers");
+        }
+        if ask(stream, MANAGER, &mut request(0, 0, 0)) != ENOENT {
+            return Err("a socket has a label unasked");
+        }
+        if set("flowlabel_consistency", "0\n") != 2
+            || tell(datagrams, MANAGER, &mut reflect) != ENOPROTOOPT
+            || tell(stream, MANAGER, &mut reflect) != 0
+            || ask(stream, MANAGER, &mut request(0, 0, 0)) != 0
+        {
+            return Err("a TCP socket cannot have the labels of its peers");
+        }
+        let mut auto = [0u8; 4];
+        let asked = ask(stream, AUTO, &mut auto);
+        if (asked, i32::from_ne_bytes(auto)) != (0, 1) {
+            return Err("packets have no labels unasked");
+        }
+        if set("auto_flowlabels", "2\n") != 2 || ask(stream, AUTO, &mut auto) != 0 || auto != [0; 4]
+        {
+            return Err("auto_flowlabels does not say what IPV6_AUTOFLOWLABEL is");
+        }
+        Ok(())
+    };
+    with_setup(|| {
+        let (datagrams, stream) = (socket(SOCK_DGRAM)?, socket(SOCK_STREAM)?);
+        let outcome = try_all(datagrams, stream);
+        let _ = set("flowlabel_consistency", "1\n");
+        let _ = set("auto_flowlabels", "1\n");
+        for fd in [datagrams, stream] {
+            let _ = call(Syscall::Close.raw(), a0(fd));
+        }
+        outcome
+    })
+}
+kernel_test_in!("syscall_abi/ipv6_sysctl", smoke_abi_ipv6_flow_labels);

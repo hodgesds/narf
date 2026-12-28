@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! What an AF_INET6 socket says of flow labels: `IPV6_AUTOFLOWLABEL` and
+//! `IPV6_FLOWLABEL_MGR` (`ipv6_flowlabel_opt`, `ipv6_flowlabel_opt_get`,
+//! net/ipv6/ip6_flowlabel.c of v6.17). [`narf_net::ipv6::flowlabel`] has the labels.
+
+use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
+use narf_net::ipv6::flowlabel::{self, Caller, Reflect, Request, FLAG_REFLECT, FLAG_REMOTE};
+use narf_net::tcp::flow_label::{self as connection, SocketLabel};
+
+use super::{SockOptions, SocketFile};
+
+const EPERM: i32 = 1;
+const ESRCH: i32 = 3;
+const EINVAL: i32 = 22;
+const ENOPROTOOPT: i32 = 92;
+
+/// `IPV6_FL_A_GET`, `IPV6_FL_A_PUT`, `IPV6_FL_A_RENEW`.
+const GET: u8 = 0;
+const PUT: u8 = 1;
+const RENEW: u8 = 2;
+
+/// `inet6_create`: whether a new socket of namespace `net_ns_id` has the labels of its peers.
+pub(super) fn reflects(net_ns_id: u64) -> bool {
+    flowlabel::reflects(net_ns_id, Reflect::Established)
+}
+
+/// What a socket with `options` says for its connections.
+pub(super) fn of_connection(options: &SockOptions) -> SocketLabel {
+    SocketLabel {
+        auto: options.ext.ipv6_autoflowlabel.into(),
+        reflects: options.ext.ipv6_repflow,
+        keeps: options.ext.txrehash == 0,
+    }
+}
+
+impl SocketFile {
+    /// The connection of the socket has what its options say of labels.
+    pub(super) fn give_label6(&self) {
+        self.update_tcb(|id, options| connection::set(id, of_connection(options)));
+    }
+
+    fn is_tcp6(&self) -> bool {
+        self.kind == super::SOCK_STREAM && matches!(self.protocol, 0 | super::IPPROTO_TCP)
+    }
+
+    fn flow_label_caller(&self) -> Caller {
+        let task = crate::handlers::current_task_id();
+        Caller {
+            task,
+            user: crate::cred::read(task, |cred| cred.ids.euid),
+            is_host_admin: crate::handlers::capable(crate::handlers::CAP_NET_ADMIN),
+            is_net_admin: self.task_net_admin(task),
+        }
+    }
+
+    /// `ipv6_flowlabel_opt`: set `IPV6_FLOWLABEL_MGR`. Returns the label that a request
+    /// which names none is given.
+    pub(crate) fn flow_label_set(&self, value: &[u8]) -> Result<Option<u32>, i32> {
+        let request = Request::decode(value.first_chunk().ok_or(EINVAL)?);
+        // Behind it the options that go with the label could follow, of which sockets here
+        // send none.
+        const CONTROL_MESSAGE: usize = 16;
+        let net_ns_id = self.net_ns_id();
+        let reflect = request.flags & FLAG_REFLECT != 0;
+        match request.action {
+            GET if reflect => {
+                if net6::is_on(net_ns_id, NetKey::FlowlabelConsistency) {
+                    return Err(EPERM);
+                }
+                if !self.is_tcp6() {
+                    return Err(ENOPROTOOPT);
+                }
+                self.options.lock().ext.ipv6_repflow = true;
+                self.give_label6();
+                Ok(None)
+            }
+            GET => {
+                if value.len() >= Request::LEN + CONTROL_MESSAGE {
+                    return Err(EINVAL);
+                }
+                let caller = self.flow_label_caller();
+                let held = &mut self.options.lock().ext.ipv6_flow_labels;
+                let label = held.get(net_ns_id, &request, &caller)?;
+                Ok((request.label == 0).then_some(label))
+            }
+            PUT if reflect => {
+                if !self.is_tcp6() {
+                    return Err(ENOPROTOOPT);
+                }
+                if !core::mem::take(&mut self.options.lock().ext.ipv6_repflow) {
+                    return Err(ESRCH);
+                }
+                self.give_label6();
+                Ok(None)
+            }
+            PUT => {
+                let held = &mut self.options.lock().ext.ipv6_flow_labels;
+                held.put(request.label).map(|()| None)
+            }
+            RENEW => {
+                let caller = self.flow_label_caller();
+                let held = &self.options.lock().ext.ipv6_flow_labels;
+                let renewed = held.renew(net_ns_id, &request, &caller);
+                renewed.map(|()| None)
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
+    /// `ipv6_flowlabel_opt_get`: the label of the socket, or with `IPV6_FL_F_REMOTE` that of
+    /// its peer. `buf` has the request, and then the answer. Returns how long that is.
+    pub(super) fn flow_label_get(&self, buf: &mut [u8]) -> Result<usize, i32> {
+        let raw = buf.first_chunk_mut::<{ Request::LEN }>().ok_or(EINVAL)?;
+        let request = Request::decode(raw);
+        if request.action != GET {
+            return Err(EINVAL);
+        }
+        let labels = self.kernel_tcb_id().and_then(connection::of);
+        let (own, peer) = labels.unwrap_or((0, 0));
+        let of = |label| Request {
+            label,
+            ..Request::default()
+        };
+        let options = self.options.lock();
+        let answer = if request.flags & FLAG_REMOTE != 0 {
+            of(peer)
+        } else if options.ext.ipv6_repflow {
+            of(own)
+        } else {
+            options.ext.ipv6_flow_labels.describe(own)?
+        };
+        *raw = answer.encode();
+        Ok(Request::LEN)
+    }
+}
