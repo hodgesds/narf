@@ -777,7 +777,7 @@ pub trait AsyncSystemPm: Send + Sync {
 }
 pub enum SystemSleepState { S0Idle, S3, S4, S5 }   // S5: wake routes kept through power-off
 impl SystemSleepState { pub fn wowlan_allowed(self) -> bool; } // S0Idle/S3 only; freeze never arms WoWLAN
-pub fn register_async_system_pm(name: &str, ops: Arc<dyn AsyncSystemPm>);
+pub fn register_async_system_pm(name: &str, ops: TcbArc<dyn AsyncSystemPm>);
 pub async fn prepare_async_system_pm_for(target: SystemSleepState) -> AsyncSystemPmTransition;
 pub async fn suspend_async(cap: &Cap<Power, Invoke>) -> Result<(), SuspendError>;
 
@@ -888,7 +888,7 @@ pub trait DevicePmOps: Send + Sync {
 pub struct HibernationFns { pub freeze: PmFn, pub thaw: PmFn, pub poweroff: PmFn, pub restore: PmFn }
 pub fn register_device_pm(name: &str, suspend: PmFn, resume: PmFn);
 pub fn register_device_pm_hibernation(name: &str, suspend: PmFn, resume: PmFn, h: HibernationFns);
-pub fn register_device_pm_ops(name: &str, ops: Arc<dyn DevicePmOps>);
+pub fn register_device_pm_ops(name: &str, ops: TcbArc<dyn DevicePmOps>);
 pub fn device_pm_add_device(name: &str, addr: BusAddr) -> bool;   // registration acts for addr
 pub fn set_device_pm_parent(name: &str, parent: &str) -> bool;    // dev->parent by name
 pub fn set_device_pm_async(name: &str, enable: bool) -> bool;     // async for a named-parent entry
@@ -1455,18 +1455,18 @@ impl UnsealCtx {
     pub fn take_anchor(&mut self) -> BlobOutcome;
 }
 
-pub fn register_suspend_state_hook(hook: Arc<dyn SuspendStateHook>);  // replace-by-name
+pub fn register_suspend_state_hook(hook: TcbArc<dyn SuspendStateHook>);  // replace-by-name
 impl<E: KeyEntropy> SuspendService<E> {
     pub fn seal_image_with_hooks(&mut self, store: &mut dyn ImageStore,
         policy: RecordedPolicy, image: &[u8],
-        hooks: &[Arc<dyn SuspendStateHook>])
+        hooks: &[TcbArc<dyn SuspendStateHook>])
         -> Result<([u8; 16], SealFanoutReport), ServiceError>;
     pub fn seal_image_registered(&mut self, store: &mut dyn ImageStore,
         policy: RecordedPolicy, image: &[u8])
         -> Result<([u8; 16], SealFanoutReport), ServiceError>;
 }
 pub fn run_unseal_fanout(trusted: &TrustedImage, store: &dyn ImageStore,
-    sms: &Secret32, hooks: &[Arc<dyn SuspendStateHook>],
+    sms: &Secret32, hooks: &[TcbArc<dyn SuspendStateHook>],
     device_resumed: &dyn Fn(&str) -> bool)
     -> Result<UnsealFanoutReport, UnsealFanoutError>;
 ```
@@ -2110,11 +2110,11 @@ pub type DevfreqFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, FsError>> 
 pub trait DevfreqDevice { fn target(&self, freq: u64, flags: u32) -> DevfreqFuture<'_, u64>;
     fn get_dev_status(&self) -> Option<DevfreqFuture<'_, DevStatus>>; fn get_cur_freq(&self) -> Option<DevfreqFuture<'_, u64>>; fn exit(&self); }
 pub struct DevfreqConfig { name, parent: Option<Arc<Kobject>>, opp_table: Arc<OppTable>, profile: DevfreqProfile, governor: String, data: GovernorData }
-pub async fn devfreq_add_device(dev: Arc<dyn DevfreqDevice>, cfg: DevfreqConfig) -> Result<Arc<Devfreq>, FsError>;
-pub async fn devfreq_remove_device(df: &Arc<Devfreq>) -> Result<(), FsError>;
+pub async fn devfreq_add_device(dev: Arc<dyn DevfreqDevice>, cfg: DevfreqConfig) -> Result<TcbArc<Devfreq>, FsError>;
+pub async fn devfreq_remove_device(df: &TcbArc<Devfreq>) -> Result<(), FsError>;
 pub trait Governor { name, attrs, flags,
     get_target_freq<'a>(&'a self, g: &'a DevfreqGuard<'a>, hint: u64) -> DevfreqFuture<'a, u64>,
-    event_handler<'a>(&'a self, df: &'a Arc<Devfreq>, GovEvent) -> DevfreqFuture<'a, ()> }
+    event_handler<'a>(&'a self, df: &'a TcbArc<Devfreq>, GovEvent) -> DevfreqFuture<'a, ()> }
 pub async fn devfreq_{add,remove}_governor(..);  pub async fn devfreq_{suspend,resume}();
 pub fn devfreq_recommended_opp(table: &OppTable, freq: &mut u64, flags: u32) -> Result<Opp, OppError>;
 impl Devfreq { async lock() -> DevfreqGuard, async update_devfreq, async flush_pending_update, get_freq_range,
@@ -2205,43 +2205,43 @@ pub trait RuntimePmOps: Send + Sync {           // dev_pm_ops runtime half
 }
 pub trait RpmEnv: Send + Sync {                  // pm_wq + suspend_timer + clock
     fn now_ns(&self) -> u64;
-    fn queue_work(&self, dev: Arc<RuntimePmDevice>);
-    fn arm_timer(&self, dev: Arc<RuntimePmDevice>, expires_ns: u64);
+    fn queue_work(&self, dev: TcbArc<RuntimePmDevice>);
+    fn arm_timer(&self, dev: TcbArc<RuntimePmDevice>, expires_ns: u64);
 }
 pub struct SchedulerEnv;                          // executor tasks + timer wheel
 pub struct ManualEnv;                             // fake clock for tests
 
 impl RuntimePmDevice {
     pub fn new(name: &str, ops: Option<Arc<dyn RuntimePmOps>>,
-               parent: Option<Arc<RuntimePmDevice>>, env: Arc<dyn RpmEnv>) -> Arc<Self>;
+               parent: Option<TcbArc<RuntimePmDevice>>, env: Arc<dyn RpmEnv>) -> TcbArc<Self>;
     pub fn set_active(&self) -> Result<(), RpmError>;     // while disabled
     pub fn set_suspended(&self) -> Result<(), RpmError>;
     pub fn enable(&self);
-    pub async fn disable(self: &Arc<Self>);
+    pub async fn disable(self: &TcbArc<Self>);
     pub fn ignore_children(&self, enable: bool);
-    pub async fn forbid(self: &Arc<Self>) -> Result<RpmOk, RpmError>;
+    pub async fn forbid(self: &TcbArc<Self>) -> Result<RpmOk, RpmError>;
     pub fn set_forbidden_active(&self) -> Result<(), RpmError>;
-    pub fn allow(self: &Arc<Self>);
-    pub async fn use_autosuspend(self: &Arc<Self>, use_it: bool);
-    pub async fn set_autosuspend_delay(self: &Arc<Self>, delay_ms: i32);
+    pub fn allow(self: &TcbArc<Self>);
+    pub async fn use_autosuspend(self: &TcbArc<Self>, use_it: bool);
+    pub async fn set_autosuspend_delay(self: &TcbArc<Self>, delay_ms: i32);
     pub fn mark_last_busy(&self);
     pub fn get_noresume(&self);
     pub fn put_noidle(&self);
-    pub async fn get_sync(self: &Arc<Self>) -> Result<RpmOk, RpmError>;
-    pub async fn resume_and_get(self: &Arc<Self>) -> Result<RpmOk, RpmError>;
-    pub fn get(self: &Arc<Self>) -> Result<RpmOk, RpmError>;          // + async resume
+    pub async fn get_sync(self: &TcbArc<Self>) -> Result<RpmOk, RpmError>;
+    pub async fn resume_and_get(self: &TcbArc<Self>) -> Result<RpmOk, RpmError>;
+    pub fn get(self: &TcbArc<Self>) -> Result<RpmOk, RpmError>;          // + async resume
     pub fn get_if_active(&self) -> Result<bool, RpmError>;
-    pub fn put(self: &Arc<Self>) -> Result<RpmOk, RpmError>;          // + async idle
-    pub async fn put_sync(self: &Arc<Self>) -> Result<RpmOk, RpmError>;
-    pub fn put_autosuspend(self: &Arc<Self>) -> Result<RpmOk, RpmError>;
-    pub fn request_idle / request_resume / request_autosuspend(self: &Arc<Self>) -> Result<RpmOk, RpmError>;
-    pub async fn idle / suspend / autosuspend / resume(self: &Arc<Self>) -> Result<RpmOk, RpmError>;
+    pub fn put(self: &TcbArc<Self>) -> Result<RpmOk, RpmError>;          // + async idle
+    pub async fn put_sync(self: &TcbArc<Self>) -> Result<RpmOk, RpmError>;
+    pub fn put_autosuspend(self: &TcbArc<Self>) -> Result<RpmOk, RpmError>;
+    pub fn request_idle / request_resume / request_autosuspend(self: &TcbArc<Self>) -> Result<RpmOk, RpmError>;
+    pub async fn idle / suspend / autosuspend / resume(self: &TcbArc<Self>) -> Result<RpmOk, RpmError>;
     pub fn autosuspend_expiration(&self) -> u64;
     pub fn state(&self) -> RpmState;
-    pub async fn run_work(self: &Arc<Self>);      // pm_runtime_work (called by the env)
-    pub fn timer_fn(self: &Arc<Self>);            // pm_suspend_timer_fn (called by the env)
+    pub async fn run_work(self: &TcbArc<Self>);      // pm_runtime_work (called by the env)
+    pub fn timer_fn(self: &TcbArc<Self>);            // pm_suspend_timer_fn (called by the env)
 }
-pub async fn active_auto(dev: &Arc<RuntimePmDevice>) -> (RpmActiveRef, Result<RpmOk, RpmError>);
+pub async fn active_auto(dev: &TcbArc<RuntimePmDevice>) -> (RpmActiveRef, Result<RpmOk, RpmError>);
 ```
 
 Semantics follow `rpm_idle` / `rpm_suspend` / `rpm_resume` exactly:
@@ -2281,7 +2281,7 @@ pub struct PciRuntimePm;                           // RuntimePmOps around a driv
 impl PciRuntimePm { pub fn save_state(&self) -> Result<(), PciError>; pub fn current(&self) -> PciTarget; }
 pub fn register_pci_device(name, cap, device, driver, platform, env) -> Result<PciRuntimeNode, RpmError>;
 pub fn register_with_io(name, io, driver, platform, parent, env) -> Result<PciRuntimeNode, RpmError>;
-pub fn bridge_node(bridge: &BusDevice, env: &Arc<dyn RpmEnv>) -> Option<Arc<RuntimePmDevice>>;
+pub fn bridge_node(bridge: &BusDevice, env: &Arc<dyn RpmEnv>) -> Option<TcbArc<RuntimePmDevice>>;
 ```
 
 Suspend runs the driver's `runtime_suspend`; on success, unless the driver
@@ -2313,10 +2313,10 @@ EOPNOTSUPP. Formats and store parsing are Linux's.
 pub trait RuntimePmSysfs { fn sysfs_state(&self) -> RpmSysfsState;
     fn set_runtime_auto(&self, auto: bool) -> Result<(), FsError>;
     fn set_autosuspend_delay_ms(&self, ms: i32) -> Result<(), FsError>; }
-pub struct CoreRpm { pub device: Arc<RuntimePmDevice>, pub driver_policy: bool }
+pub struct CoreRpm { pub device: TcbArc<RuntimePmDevice>, pub driver_policy: bool }
 pub fn populate_group(power: &Kobject, resolve: Resolve);   // owner resolved per access
-pub fn register(addr: BusAddr, rpm: &Arc<RuntimePmDevice>);  // register_pci_device, driver_pm
-pub fn claim_policy(rpm: &Arc<RuntimePmDevice>);             // driver-owned control files
+pub fn register(addr: BusAddr, rpm: &TcbArc<RuntimePmDevice>);  // register_pci_device, driver_pm
+pub fn claim_policy(rpm: &TcbArc<RuntimePmDevice>);             // driver-owned control files
 pub fn install();                                            // every PCI function's power/
 ```
 
@@ -2433,7 +2433,7 @@ impl PciDevPm {
 }
 pub struct PciSystemPm;                 // DevicePmOps around a driver's DevicePmOps
 pub fn register_pci_driver_pm(name: &str, pci: Arc<PciDevPm>,
-                              driver: Arc<dyn DevicePmOps>) -> Arc<PciSystemPm>;
+                              driver: TcbArc<dyn DevicePmOps>) -> TcbArc<PciSystemPm>;
 ```
 
 `PciDevPm::new` reads PMC once (`pm_cap`, `pme_support`, D1/D2) and runs

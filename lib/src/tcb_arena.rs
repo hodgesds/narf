@@ -28,11 +28,11 @@
 //! falls back to the global allocator and the buffer records
 //! that fact, so a later growth frees the fallback buffer to
 //! the global heap and moves the structure into the arena —
-//! never the reverse. On aarch64 there is no spare MTE tag for
-//! the TCB (tag 15 is the untagged value; FRAME is the domain
-//! given up), so arena pages stay untagged Normal memory:
-//! reachable from every scope exactly like FRAME, but never
-//! keyed to a registering domain.
+//! never the reverse. On aarch64 frame confinement reclaims MTE
+//! tag 14 for the TCB in the same way, and arena pages carry it
+//! in a window of their own. With confinement off, or without
+//! MTE, they are dedicated pages that every scope reaches like
+//! FRAME, never keyed to a registering domain.
 
 use core::alloc::Layout;
 use core::fmt;
@@ -41,7 +41,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Arena allocation: serve `layout` from TCB-keyed (or, with
-/// confinement off / on aarch64, dedicated shared) pages.
+/// confinement off or without MTE, dedicated shared) pages.
 /// Null on failure, including "provider not ready yet" — the
 /// caller then falls back to the global allocator for that
 /// buffer only.
@@ -794,6 +794,9 @@ impl<T: ?Sized> Drop for TcbBox<T> {
     }
 }
 
+/// The weak count while `TcbArc::is_unique` looks at the strong one.
+const WEAK_LOCKED: usize = usize::MAX;
+
 struct TcbArcInner<T: ?Sized> {
     strong: AtomicUsize,
     weak: AtomicUsize,
@@ -875,12 +878,14 @@ impl<T> TcbArc<T> {
         let (raw, arena) = alloc(layout);
         let ptr = NonNull::new(raw.cast::<TcbArcInner<T>>()).expect("TcbArc allocation failure");
         // SAFETY: fresh allocation; counts/flag/layout first,
-        // payload written once `data_fn` returns. Weak count
+        // payload written once `data_fn` returns. The strong
+        // count is 0 until then, so `data_fn` cannot upgrade
+        // and read a payload that is not there. The weak count
         // covers the implicit weak plus the cyclic weak handed
         // to `data_fn` (dropped below, after any clones it
         // stored have taken their own counts).
         unsafe {
-            core::ptr::addr_of_mut!((*ptr.as_ptr()).strong).write(AtomicUsize::new(1));
+            core::ptr::addr_of_mut!((*ptr.as_ptr()).strong).write(AtomicUsize::new(0));
             core::ptr::addr_of_mut!((*ptr.as_ptr()).weak).write(AtomicUsize::new(2));
             core::ptr::addr_of_mut!((*ptr.as_ptr()).arena).write(arena);
             core::ptr::addr_of_mut!((*ptr.as_ptr()).size).write(layout.size());
@@ -892,8 +897,12 @@ impl<T> TcbArc<T> {
         };
         let data = data_fn(&weak);
         // SAFETY: payload slot is uninitialised and exclusively
-        // ours; no strong ref exists yet to observe it.
-        unsafe { core::ptr::addr_of_mut!((*ptr.as_ptr()).data).write(data) };
+        // ours; no strong ref exists yet to observe it. Release
+        // pairs with the Acquire of an `upgrade` elsewhere.
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr.as_ptr()).data).write(data);
+            ptr.as_ref().strong.store(1, Ordering::Release);
+        }
         drop(weak);
         Self {
             ptr,
@@ -964,9 +973,21 @@ impl<T> TcbArc<T> {
 impl<T: ?Sized> TcbArc<T> {
     pub fn downgrade(this: &Self) -> TcbWeak<T> {
         // SAFETY: live inner while a strong ref exists.
-        unsafe { this.ptr.as_ref() }
-            .weak
-            .fetch_add(1, Ordering::Relaxed);
+        let weak = &unsafe { this.ptr.as_ref() }.weak;
+        let mut cur = weak.load(Ordering::Relaxed);
+        loop {
+            // `get_mut` on another CPU has the count locked while
+            // it looks whether it has the only reference.
+            if cur == WEAK_LOCKED {
+                core::hint::spin_loop();
+                cur = weak.load(Ordering::Relaxed);
+                continue;
+            }
+            match weak.compare_exchange_weak(cur, cur + 1, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
         TcbWeak {
             ptr: this.ptr,
             _marker: PhantomData,
@@ -980,10 +1001,10 @@ impl<T: ?Sized> TcbArc<T> {
     pub fn weak_count(this: &Self) -> usize {
         // SAFETY: this strong ref holds the implicit weak, so
         // the inner block cannot be freed concurrently.
-        unsafe { this.ptr.as_ref() }
-            .weak
-            .load(Ordering::Acquire)
-            .saturating_sub(1)
+        match unsafe { this.ptr.as_ref() }.weak.load(Ordering::Acquire) {
+            WEAK_LOCKED => 0,
+            count => count.saturating_sub(1),
+        }
     }
     pub fn as_ptr(this: &Self) -> *const T {
         // SAFETY: the allocation outlives `this`; callers only
@@ -996,8 +1017,27 @@ impl<T: ?Sized> TcbArc<T> {
             other.ptr.as_ptr() as *const (),
         )
     }
+    /// Whether this is the only strong reference and there is no
+    /// weak one. Two loads would not do: another holder could turn
+    /// its strong reference into a weak one in between.
+    fn is_unique(this: &mut Self) -> bool {
+        // SAFETY: this strong ref keeps the inner block alive.
+        let inner = unsafe { this.ptr.as_ref() };
+        // Pairs with the Release of a dropped weak ref.
+        if inner
+            .weak
+            .compare_exchange(1, WEAK_LOCKED, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        // Pairs with the Release of a dropped strong ref.
+        let unique = inner.strong.load(Ordering::Acquire) == 1;
+        inner.weak.store(1, Ordering::Release);
+        unique
+    }
     pub fn get_mut(this: &mut Self) -> Option<&mut T> {
-        if Self::strong_count(this) == 1 && Self::weak_count(this) == 0 {
+        if Self::is_unique(this) {
             // SAFETY: sole owner.
             Some(&mut unsafe { this.ptr.as_mut() }.data)
         } else {

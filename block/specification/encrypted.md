@@ -75,20 +75,20 @@ open closed.
 ```rust
 pub fn Luks1Header::parse(bytes: &[u8]) -> Result<Luks1Header, Luks1Error>;
 pub fn EncryptedBlockDevice::open_luks1(
-    inner: Arc<dyn BlockDeviceSync>,
+    inner: TcbArc<dyn BlockDeviceSync>,
     passphrase: &[u8],
 ) -> Result<EncryptedBlockDevice, Luks1Error>;
 pub fn EncryptedBlockDevice::open_luks1_with_policy(
-    inner: Arc<dyn BlockDeviceSync>,
+    inner: TcbArc<dyn BlockDeviceSync>,
     passphrase: &[u8],
     policy: Luks1UnlockPolicy,
 ) -> Result<EncryptedBlockDevice, Luks1Error>;
 pub fn EncryptedBlockDevice::open_luks2(
-    inner: Arc<dyn BlockDeviceSync>,
+    inner: TcbArc<dyn BlockDeviceSync>,
     passphrase: &[u8],
 ) -> Result<EncryptedBlockDevice, Luks2Error>;
 pub fn EncryptedBlockDevice::open_luks2_with_policy(
-    inner: Arc<dyn BlockDeviceSync>,
+    inner: TcbArc<dyn BlockDeviceSync>,
     passphrase: &[u8],
     policy: Luks2UnlockPolicy,
 ) -> Result<EncryptedBlockDevice, Luks2Error>;
@@ -98,7 +98,7 @@ pub fn probe_luks_volume(
     inner: &dyn BlockDeviceSync,
 ) -> Result<Option<LuksVolumeInfo>, LuksOpenError>;
 pub fn open_luks_with_provider(
-    inner: Arc<dyn BlockDeviceSync>,
+    inner: TcbArc<dyn BlockDeviceSync>,
 ) -> Result<EncryptedBlockDevice, LuksOpenError>;
 ```
 
@@ -187,12 +187,12 @@ pub struct DmCryptParams {
     pub iv_large_sectors: bool,
 }
 pub fn EncryptedBlockDevice::from_dm_crypt(
-    inner: Arc<dyn BlockDeviceSync>,
+    inner: TcbArc<dyn BlockDeviceSync>,
     key: &[u8],
     params: DmCryptParams,
 ) -> Result<EncryptedBlockDevice, DmCryptError>;
 pub fn EncryptedBlockDevice::from_dm_crypt_hex(
-    inner: Arc<dyn BlockDeviceSync>,
+    inner: TcbArc<dyn BlockDeviceSync>,
     hex: &str,
     params: DmCryptParams,
 ) -> Result<EncryptedBlockDevice, DmCryptError>;
@@ -263,7 +263,7 @@ impl CryptEngine {
 pub fn crypt_ctr<D>(
     params: &str,
     len_sectors: u64,
-    lookup: impl FnOnce(&str) -> Result<(Arc<dyn BlockDeviceSync>, D), CtrError>,
+    lookup: impl FnOnce(&str) -> Result<(TcbArc<dyn BlockDeviceSync>, D), CtrError>,
 ) -> Result<(EncryptedBlockDevice, D), CtrError>;
 pub struct CtrError { pub message: &'static str, pub errno: i32 }
 pub struct CryptFeatures { /* allow_discards ... integrity_key_size */ }

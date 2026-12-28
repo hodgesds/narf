@@ -44,12 +44,16 @@
 //! plus power-of-two free lists (32 B..=64 KiB); larger
 //! requests get dedicated page runs recycled by order. One
 //! lock, cold paths only (registration, table growth) — the
-//! read paths these structures serve never allocate. The
+//! read paths these structures serve never allocate. Pages of
+//! the aarch64 window are taken, mapped, tagged and zeroed
+//! before the lock is taken. The
 //! keying registry in `pageattr` is a fixed static table, so
 //! keying a chunk from inside a domain allocates nothing that
 //! could recurse into this lock or key itself to the caller.
 
 use core::alloc::Layout;
+#[cfg(target_arch = "aarch64")]
+use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -77,6 +81,9 @@ const _: () = assert!(
     ((TCB_BASE >> 39) & 0x1FF) as usize == TCB_L0_SLOT,
     "TCB_BASE does not decode to TCB_L0_SLOT"
 );
+/// End of the window: its slot, 512 GiB.
+#[cfg(target_arch = "aarch64")]
+const TCB_END: u64 = TCB_BASE + (1 << 39);
 /// MTE tag of TCB arena granules on aarch64: domain 15
 /// (`FRAME_TCB`, reclaiming `SCRATCH` under confinement) maps
 /// to tag 14 (`domain_tag` in arch).
@@ -94,9 +101,6 @@ struct Arena {
     /// Recycled dedicated runs by order; head pointers, with
     /// the next pointer stored in the run's first word.
     runs: [usize; (MAX_ORDER + 1) as usize],
-    /// Next unmapped VA in the aarch64 TCB window.
-    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-    window_next: u64,
 }
 
 static ARENA: IrqSafeSpinLock<Arena> = IrqSafeSpinLock::new(Arena {
@@ -104,11 +108,11 @@ static ARENA: IrqSafeSpinLock<Arena> = IrqSafeSpinLock::new(Arena {
     chunk_end: 0,
     free: [0; BUCKETS],
     runs: [0; (MAX_ORDER + 1) as usize],
-    window_next: TCB_BASE,
 });
 
-/// Whether chunk pages are keyed `FRAME_TCB`. Set at install
-/// from the frame-confinement gate (x86_64 only in effect).
+/// Whether chunk pages are keyed `FRAME_TCB`: key 15 on x86_64,
+/// tag 14 on aarch64. Set at install from the frame-confinement
+/// gate and, on aarch64, from what the CPU has.
 static KEYING: AtomicBool = AtomicBool::new(false);
 static CHUNKS: AtomicUsize = AtomicUsize::new(0);
 static KEYED_CHUNKS: AtomicUsize = AtomicUsize::new(0);
@@ -116,7 +120,7 @@ static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// Arena census for boot logs / tests: chunks carved, chunks
 /// actually TCB-keyed (the rest are the stated degradations:
-/// confinement off, or aarch64's missing spare tag), and bytes
+/// confinement off, or an aarch64 CPU without MTE), and bytes
 /// currently handed out.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TcbArenaStats {
@@ -137,8 +141,8 @@ pub fn stats() -> TcbArenaStats {
 
 /// Install the arena as the `narf_lib::tcb_arena` provider.
 /// `key_pages` is the frame-confinement gate: only then may
-/// pages be tagged `FRAME_TCB` (key 15 reclaimed from
-/// `SCRATCH`). First install wins.
+/// pages be tagged `FRAME_TCB` (key 15, or tag 14, reclaimed
+/// from `SCRATCH`). First install wins.
 pub fn install(key_pages: bool) -> bool {
     // Keying also needs a backend that can key: MTE on
     // aarch64 (STG on a CPU without it would fault), PKS
@@ -165,38 +169,72 @@ fn block_size(layout: Layout) -> usize {
     layout.size().max(layout.align()).max(MIN_BLOCK)
 }
 
-/// Map `pages` fresh frames into the aarch64 TCB window at
-/// the window cursor, Tagged Normal with [`TCB_TAG`] on every
-/// granule, and return the tagged base pointer. The cursor
-/// advances even on failure: a partially mapped span leaks
-/// (never remapped or reused under its tag) and the caller
-/// falls back, flagged. Arena lock held.
+/// Next unmapped address of the aarch64 TCB window.
 #[cfg(target_arch = "aarch64")]
-fn map_window_pages(arena: &mut Arena, pages: usize) -> Option<*mut u8> {
-    let base_va = arena.window_next;
-    arena.window_next += (pages * PAGE) as u64;
-    if arena.window_next >= TCB_BASE + (1u64 << 39) {
+static WINDOW_NEXT: AtomicU64 = AtomicU64::new(TCB_BASE);
+
+/// `1 << order` fresh pages in the aarch64 TCB window, Tagged
+/// Normal with [`TCB_TAG`] on every granule, the first `bytes`
+/// zeroed: the tagged address of the first one.
+///
+/// Runs with no arena lock held: the window has a cursor of its
+/// own, and nobody sees the pages before they are handed over.
+/// Addresses are never used again, so a run whose mapping fails
+/// after its first page is leaked rather than freed under its tag.
+#[cfg(target_arch = "aarch64")]
+fn map_window_pages(order: u8, bytes: usize) -> Option<usize> {
+    let base = crate::frame::alloc_pages(order).ok()?;
+    let len = (PAGE as u64) << order;
+    let claimed = WINDOW_NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+        next.checked_add(len).filter(|end| *end <= TCB_END)
+    });
+    let Ok(window) = claimed else {
+        crate::frame::free_pages(base, order);
         return None;
-    }
-    for i in 0..pages {
-        let frame = crate::frame::alloc_frame().ok()?;
-        // SAFETY: window VA claimed by the cursor advance
-        // above (arena lock held, so no other carve races it),
-        // fresh exclusively-owned frame, leaked to the arena.
+    };
+    for offset in (0..len).step_by(PAGE) {
+        let frame = crate::frame::PhysFrame::containing(crate::PhysAddr::new(
+            base.start_address().raw() + offset,
+        ));
+        // SAFETY: an address of the window that only this call has,
+        // and a fresh frame that nothing else uses.
         let mapped = unsafe {
             crate::domain_heap::map_domain_page(
-                base_va + (i * PAGE) as u64,
+                window + offset,
                 crate::domain_heap::Protection::Key(TCB_TAG),
                 frame,
             )
         };
         if !mapped {
-            crate::frame::free_frame(frame);
+            if offset == 0 {
+                crate::frame::free_pages(base, order);
+            }
             return None;
         }
     }
+    let at = narf_arch::aarch64::mte::with_tag(window, TCB_TAG) as usize;
+    // SAFETY: pages just mapped that nothing else uses. Stores
+    // through the tagged pointer keep the granules' tags.
+    unsafe { core::ptr::write_bytes(at as *mut u8, 0, bytes) };
     KEYED_CHUNKS.fetch_add(1, Ordering::Relaxed);
-    Some(narf_arch::aarch64::mte::with_tag(base_va, TCB_TAG) as *mut u8)
+    Some(at)
+}
+
+/// The first `size` bytes of a new chunk in the window. The chunk
+/// becomes the current one unless another CPU has brought one with
+/// more room meanwhile.
+#[cfg(target_arch = "aarch64")]
+fn window_block(size: usize) -> *mut u8 {
+    let Some(chunk) = map_window_pages(CHUNK_ORDER, CHUNK_BYTES) else {
+        return core::ptr::null_mut();
+    };
+    CHUNKS.fetch_add(1, Ordering::Relaxed);
+    let mut arena = ARENA.lock();
+    if arena.chunk_end - arena.cursor < CHUNK_BYTES - size {
+        arena.cursor = chunk + size;
+        arena.chunk_end = chunk + CHUNK_BYTES;
+    }
+    chunk as *mut u8
 }
 
 /// Carve a fresh chunk: allocate pages, key them `FRAME_TCB`
@@ -212,20 +250,6 @@ fn map_window_pages(arena: &mut Arena, pages: usize) -> Option<*mut u8> {
 /// lock; the frame allocator and CPA path are the same ones
 /// trap-table tagging already runs under.
 fn carve_chunk(arena: &mut Arena) -> bool {
-    #[cfg(target_arch = "aarch64")]
-    if KEYING.load(Ordering::Acquire) {
-        let Some(va) = map_window_pages(arena, 1 << CHUNK_ORDER) else {
-            return false;
-        };
-        // SAFETY: fresh tagged window pages, exclusively
-        // owned; zero through the tagged pointer before
-        // publication (stores preserve the allocation tag).
-        unsafe { core::ptr::write_bytes(va, 0, CHUNK_BYTES) };
-        arena.cursor = va as usize;
-        arena.chunk_end = va as usize + CHUNK_BYTES;
-        CHUNKS.fetch_add(1, Ordering::Relaxed);
-        return true;
-    }
     let Ok(base) = crate::frame::alloc_pages(CHUNK_ORDER) else {
         return false;
     };
@@ -266,14 +290,15 @@ fn carve_chunk(arena: &mut Arena) -> bool {
 }
 
 /// Dedicated run for a request past the chunk size, recycled
-/// by order. Arena lock held.
-fn alloc_run(arena: &mut Arena, layout: Layout) -> *mut u8 {
+/// by order.
+fn alloc_run(layout: Layout) -> *mut u8 {
     let need = block_size(layout);
     let pages = need.div_ceil(PAGE);
     let order = pages.next_power_of_two().trailing_zeros() as u8;
     if order > MAX_ORDER {
         return core::ptr::null_mut();
     }
+    let mut arena = ARENA.lock();
     let head = arena.runs[order as usize];
     if head != 0 {
         // SAFETY: recycled run; first word is the next pointer
@@ -284,14 +309,12 @@ fn alloc_run(arena: &mut Arena, layout: Layout) -> *mut u8 {
     }
     #[cfg(target_arch = "aarch64")]
     if KEYING.load(Ordering::Acquire) {
-        let Some(va) = map_window_pages(arena, 1usize << order) else {
+        drop(arena);
+        let Some(run) = map_window_pages(order, need) else {
             return core::ptr::null_mut();
         };
-        // SAFETY: fresh tagged window pages; zero the
-        // requested span through the tagged pointer.
-        unsafe { core::ptr::write_bytes(va, 0, need) };
         LIVE_BYTES.fetch_add(need, Ordering::Relaxed);
-        return va;
+        return run as *mut u8;
     }
     let Ok(base) = crate::frame::alloc_pages(order) else {
         return core::ptr::null_mut();
@@ -353,8 +376,7 @@ unsafe fn alloc(layout: Layout) -> *mut u8 {
     }
     let need = block_size(layout);
     let Some(bucket) = bucket_for(need) else {
-        let mut arena = ARENA.lock();
-        return alloc_run(&mut arena, layout);
+        return alloc_run(layout);
     };
     let size = MIN_BLOCK << bucket;
     let mut arena = ARENA.lock();
@@ -376,6 +398,15 @@ unsafe fn alloc(layout: Layout) -> *mut u8 {
     let align = layout.align().max(MIN_BLOCK);
     let mut at = arena.cursor.next_multiple_of(align);
     if at + size > arena.chunk_end {
+        #[cfg(target_arch = "aarch64")]
+        if KEYING.load(Ordering::Acquire) {
+            drop(arena);
+            let block = window_block(size);
+            if !block.is_null() {
+                LIVE_BYTES.fetch_add(need, Ordering::Relaxed);
+            }
+            return block;
+        }
         if !carve_chunk(&mut arena) {
             return core::ptr::null_mut();
         }
@@ -451,7 +482,7 @@ fn smoke_tcb_arena_keying_state() -> TestResult {
             return TestResult::Fail("aarch64 arena pointer not tag 14");
         }
         let canon = narf_arch::aarch64::mte::with_tag(ptr, 0xF);
-        if !(TCB_BASE..TCB_BASE + (1u64 << 39)).contains(&canon) {
+        if !(TCB_BASE..TCB_END).contains(&canon) {
             return TestResult::Fail("aarch64 arena pointer outside TCB window");
         }
     }
@@ -463,3 +494,57 @@ fn smoke_tcb_arena_keying_state() -> TestResult {
 }
 #[cfg(feature = "kernel-test")]
 kernel_test_in!("memory/tcb_arena", smoke_tcb_arena_keying_state);
+
+/// Blocks and runs that are handed out together do not overlap, keep what was
+/// written to them and, on aarch64 with keying on, carry the tag.
+#[cfg(feature = "kernel-test")]
+fn smoke_tcb_arena_new_pages_do_not_overlap() -> TestResult {
+    if !narf_lib::tcb_arena::tcb_arena_installed() {
+        return TestResult::Skip("no arena installed");
+    }
+    // Whole chunks, which the current one cannot serve once it is begun, and
+    // runs past a chunk's size.
+    let sizes = [
+        MIN_BLOCK,
+        CHUNK_BYTES,
+        CHUNK_BYTES,
+        2 * CHUNK_BYTES,
+        3 * PAGE + 1,
+    ];
+    let mut blocks = [(core::ptr::null_mut::<u8>(), 0usize); 2 * 5];
+    let mut verdict = TestResult::Pass;
+    for (i, block) in blocks.iter_mut().enumerate() {
+        let size = sizes[i % sizes.len()];
+        let layout = Layout::from_size_align(size, MIN_BLOCK).expect("layout");
+        // SAFETY: a valid layout; every block is given back below.
+        *block = (unsafe { alloc(layout) }, size);
+        if block.0.is_null() {
+            verdict = TestResult::Skip("no contiguous memory for the arena");
+            break;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if KEYING.load(Ordering::Acquire)
+            && narf_arch::aarch64::mte::tag_of(block.0 as u64) != TCB_TAG
+        {
+            verdict = TestResult::Fail("a block of the arena has not its tag");
+        }
+        // SAFETY: `size` bytes that only this test has.
+        unsafe { core::ptr::write_bytes(block.0, i as u8 + 1, size) };
+    }
+    for (i, &(at, size)) in blocks.iter().enumerate() {
+        if at.is_null() {
+            continue;
+        }
+        // SAFETY: as above, written by the loop before.
+        let bytes = unsafe { core::slice::from_raw_parts(at, size) };
+        if bytes.iter().any(|&byte| byte != i as u8 + 1) {
+            verdict = TestResult::Fail("two blocks of the arena overlap");
+        }
+        let layout = Layout::from_size_align(size, MIN_BLOCK).expect("layout");
+        // SAFETY: from `alloc` with this layout, given back once.
+        unsafe { dealloc(at, layout) };
+    }
+    verdict
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!("memory/tcb_arena", smoke_tcb_arena_new_pages_do_not_overlap);

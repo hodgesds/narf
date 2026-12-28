@@ -423,7 +423,7 @@ do it this way) uses `devfs_block`:
 pub struct BlockMajor { major: u32, name: &'static str,
                         number: fn(&str) -> Option<(u32, u32)> }
 pub fn register_blkdev(major: BlockMajor);        // numbers, /proc/devices
-pub fn add_disk(name: &'static str, dev: Arc<dyn BlockDeviceSync>); // does not read
+pub fn add_disk(name: &'static str, dev: TcbArc<dyn BlockDeviceSync>); // does not read
 pub fn del_disk(name: &str);                      // its partitions first
 pub fn disk_changed(name: &str, resized: bool);   // sysfs, uevent `change`
 pub fn read_partitions(name: &str);               // reads the disk: may wait
@@ -462,7 +462,7 @@ pub mod device_mapper {
     pub fn activate_boot_root(name: &str, uuid: &str, backing_name: &str,
                               crypt: EncryptedBlockDevice) -> Result<&'static str, BlockIoError>;
     pub fn release_boot_root(registry_name: &str);
-    pub fn boot_root() -> Option<(&'static str, Arc<dyn BlockDeviceSync>)>;
+    pub fn boot_root() -> Option<(&'static str, TcbArc<dyn BlockDeviceSync>)>;
     pub fn take_activation_cookie(registry_name: &str) -> Option<u32>;
     pub fn luks_dm_uuid(version: LuksVersion, header_uuid: &str, name: &str) -> String;
 }
@@ -618,7 +618,7 @@ open, the `rtc_dev_read`/`poll` event word, the `RTC_*` alarm, update,
 periodic and param ioctls, and `/sys/class/rtc/rtc0/{name,max_user_freq,
 wakealarm}`. `rtc0/hctosys` is `narf_time::hctosys::hctosys_show`. A
 driver registers its hardware with
-`rtc_class::register_hardware(Arc<dyn RtcHardware>)`; without one the alarm
+`rtc_class::register_hardware(TcbArc<dyn RtcHardware>)`; without one the alarm
 ioctls fail EINVAL and `wakealarm` is absent, as without
 `RTC_FEATURE_ALARM`. `RTC_RD_TIME` and sysfs `date`/`time`/`since_epoch`
 read the hardware clock (`ops->read_time`; the wall clock without
@@ -3808,7 +3808,7 @@ pub const I_DIRTY: u32 = I_DIRTY_INODE | I_DIRTY_PAGES;
 
 /// The writeback fields of `struct inode` and its `struct address_space`.
 impl WbInode {
-    pub fn new(bdi: &Arc<BackingDevInfo>, cache: Arc<PageCache>, fs_id: u32,
+    pub fn new(bdi: &TcbArc<BackingDevInfo>, cache: Arc<PageCache>, fs_id: u32,
                ino: u64, ops: Weak<dyn InodeWritebackOps>) -> Arc<Self>;
     pub fn mark_dirty(self: &Arc<Self>, flags: u32);  // __mark_inode_dirty
     pub fn clear_nlink(&self);                        // i_nlink reached 0
@@ -3818,16 +3818,16 @@ impl WbInode {
     pub fn check_errors(&self) -> Result<(), FsError>;// filemap_check_errors
     pub fn mapping_tagged_dirty(&self) -> bool;
     pub fn mapping_tagged_writeback(&self) -> bool;
-    pub fn bdi(&self) -> &Arc<BackingDevInfo>;
+    pub fn bdi(&self) -> &TcbArc<BackingDevInfo>;
     pub fn ino(&self) -> u64;
     pub fn state(&self) -> u32;                       // i_state
 }
 
 /// `struct backing_dev_info` + its one `struct bdi_writeback`.
 impl BackingDevInfo {
-    pub fn register(name: &str) -> Arc<Self>;
-    pub fn unregister(self: &Arc<Self>);
-    pub async fn unregister_and_wait(self: &Arc<Self>);
+    pub fn register(name: &str) -> TcbArc<Self>;
+    pub fn unregister(self: &TcbArc<Self>);
+    pub async fn unregister_and_wait(self: &TcbArc<Self>);
     pub fn start_writeback(&self, reason: WbReason);  // wb_start_writeback
     pub fn start_background_writeback(&self);         // wb_start_background_writeback
     pub fn has_dirty_io(&self) -> bool;
@@ -3836,8 +3836,8 @@ impl BackingDevInfo {
 }
 
 pub fn wakeup_flusher_threads(reason: WbReason);
-pub async fn writeback_inodes_sb(wb: &Arc<BackingDevInfo>, reason: WbReason);
-pub async fn sync_inodes_sb(wb: &Arc<BackingDevInfo>);
+pub async fn writeback_inodes_sb(wb: &TcbArc<BackingDevInfo>, reason: WbReason);
+pub async fn sync_inodes_sb(wb: &TcbArc<BackingDevInfo>);
 pub async fn write_inode_now(inode: &Arc<WbInode>, sync: bool) -> Result<(), FsError>;
 pub async fn sync_inode_metadata(inode: &Arc<WbInode>, wait: bool) -> Result<(), FsError>;
 pub async fn filemap_fdatawrite_wbc(inode: &Arc<WbInode>, wbc: &mut WritebackControl) -> Result<(), FsError>;
@@ -3856,8 +3856,8 @@ pub fn global_dirty_limits() -> (u64 /* background */, u64 /* dirty */); // page
 
 // page_cache.rs
 impl PageCache {
-    pub fn attach_bdi(self: &Arc<Self>, bdi: &Arc<BackingDevInfo>) -> bool;
-    pub fn bdi(&self) -> Option<&Arc<BackingDevInfo>>;
+    pub fn attach_bdi(self: &Arc<Self>, bdi: &TcbArc<BackingDevInfo>) -> bool;
+    pub fn bdi(&self) -> Option<&TcbArc<BackingDevInfo>>;
 }
 impl FileMapping {
     pub fn with_host(host: Arc<WbInode>) -> Self;
@@ -3891,7 +3891,7 @@ trait FileOps {
     fn sync_file_range<'a>(&'a self, start: u64, end: u64, flags: u32) -> FsFuture<'a, ()>;  // default: Ok
 }
 trait FsInstance {
-    fn bdi(&self) -> Option<Arc<writeback::BackingDevInfo>>; // default: None
+    fn bdi(&self) -> Option<TcbArc<writeback::BackingDevInfo>>; // default: None
 }
 ```
 
@@ -5874,7 +5874,7 @@ pub fn any_file_on(dev: u64, which: impl Fn(&str) -> bool) -> bool;
 pub fn any_in(fs: &Arc<dyn FsInstance>) -> bool;
 pub fn totals() -> (u64, u64);                     // si_swapinfo, in pages
 // FileOps
-fn swap_device(&self) -> Option<Arc<dyn BlockDeviceSync>>;
+fn swap_device(&self) -> Option<TcbArc<dyn BlockDeviceSync>>;
 fn pin_blocks(&self) -> FsFuture<'_, ()>;
 fn unpin_blocks(&self);
 ```

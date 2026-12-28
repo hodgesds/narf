@@ -1392,8 +1392,7 @@ pub struct SocketFile {
     /// `SO_TIMESTAMPING`: `sk_tsflags`, `sk_tskey`, `SOCK_TSTAMP_NEW`.
     tstamp: Arc<narf_net::sock_tstamp::SockTstamp>,
     /// Keeps the arena-backed error-queue handle alive for `tstamp`.
-    #[allow(dead_code)]
-    err_sink: narf_lib::tcb_arena::TcbArc<tstamp::SocketErrSink>,
+    _err_sink: narf_lib::tcb_arena::TcbArc<tstamp::SocketErrSink>,
     /// Per-task `SO_TIMESTAMPING` / `SCM_TS_OPT_ID` sendmsg control
     /// messages (`__sock_cmsg_send`).
     send_tscmsg: IrqSafeSpinLock<BTreeMap<u64, SendTsCmsg>>,
@@ -2972,7 +2971,7 @@ impl SocketFile {
                 err_rmem: core::sync::atomic::AtomicUsize::new(0),
                 // `sk_is_tcp`; `skb_may_tx_timestamp` asks for the opener's
                 // CAP_NET_RAW.
-                err_sink: err_sink.clone(),
+                _err_sink: err_sink.clone(),
                 tstamp: Arc::new(narf_net::sock_tstamp::SockTstamp::new(
                     matches!(domain, AF_INET | AF_INET6) && kind == SOCK_STREAM,
                     crate::handlers::capable(crate::handlers::CAP_NET_RAW),

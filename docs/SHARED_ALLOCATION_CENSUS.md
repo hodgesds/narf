@@ -162,9 +162,10 @@ caller-routed heap:
   it never reallocates through the caller's heap, so growing
   inside a domain cannot re-key a structure to that domain.
   With confinement off the pages stay FRAME-keyed dedicated
-  pages; on aarch64 there is no spare MTE tag for the TCB,
-  so they stay untagged Normal memory. Both are stated
-  degradations (`tcb_arena::stats`), not silent claims.
+  pages, and so they do on an aarch64 CPU without MTE, where
+  they are untagged. Both are stated
+  degradations (`tcb_arena::stats`), not silent claims. With
+  MTE they carry tag 14 (see the follow-up below).
   Buffers allocated before the provider installs are flagged
   global-heap fallbacks and migrate into the arena on first
   growth.
@@ -205,9 +206,6 @@ behaviour remains the verification fixture's verdict, not a
 claim made here. Structures the closed work unit never
 touches stay denied in the closed scope rather than being
 made readable through the TCB key.
-
-`frame_tcb_tagged` stays false until FRAME closure + PKS
-hardware verification.
 
 ## No-gaps follow-up (same PR, redispatch)
 

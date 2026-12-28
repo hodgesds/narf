@@ -56,7 +56,7 @@ pub trait BlockDevice: Send + Sync {
 
     /// The registered device underneath, with the same block numbers, for swap
     /// files; default `None`.
-    fn sync_device(&self) -> Option<Arc<dyn BlockDeviceSync>>;
+    fn sync_device(&self) -> Option<TcbArc<dyn BlockDeviceSync>>;
 
     /// Inline encryption (§3.9); defaults: no profile, submit_inline refuses.
     fn crypto_profile(&self) -> Option<Arc<blk_crypto::CryptoProfile>>;
@@ -231,7 +231,7 @@ are no zoned disks, so no zone locks.
 
 **Queued submission behind registry devices** (`block/src/queue.rs`,
 Linux `request_queue` + `queue_limits`). The registry holds
-`Arc<dyn BlockDeviceSync>`; a driver with a real queued data path
+`TcbArc<dyn BlockDeviceSync>`; a driver with a real queued data path
 publishes it through the object-safe `BlockQueue`:
 
 ```rust
@@ -281,10 +281,10 @@ registered disk the software stage (§3.8) splits it to the disk's
 ### 3.5 Registry lookup
 
 ```rust
-pub fn find_block_device(name: &str) -> Option<Arc<dyn BlockDeviceSync>>;
+pub fn find_block_device(name: &str) -> Option<TcbArc<dyn BlockDeviceSync>>;
 pub fn find_block_device_indexed(
     name: &str,
-) -> Option<(u32, Arc<dyn BlockDeviceSync>)>;
+) -> Option<(u32, TcbArc<dyn BlockDeviceSync>)>;
 pub fn is_disk_claimed(disk: &str) -> bool;
 ```
 
@@ -587,7 +587,7 @@ says which. `designate_esp` is the only grant; there is no implicit widening.
 
 ### 3.6 Encrypted-device stacking
 
-`EncryptedBlockDevice` wraps an `Arc<dyn BlockDeviceSync>` and exposes the
+`EncryptedBlockDevice` wraps an `TcbArc<dyn BlockDeviceSync>` and exposes the
 decrypted payload as another `BlockDeviceSync`. Native NARF volumes use the
 TPM-unseal path described in `encrypted.md`; existing Linux installations use
 `EncryptedBlockDevice::open_luks1(inner, passphrase)` or
@@ -859,7 +859,7 @@ device itself: names, ioctls, suspension and the registry entry are
 `narf_filesystem::device_mapper` (filesystem §3.0a.1).
 
 ```rust
-pub type DeviceLookup<'a> = &'a dyn Fn(&str) -> Result<Arc<TableDevice>, i32>;
+pub type DeviceLookup<'a> = &'a dyn Fn(&str) -> Result<TcbArc<TableDevice>, i32>;
 pub struct TableBuilder<'a>;                     // new(read_only, lookup)
 //   add_target(kind, begin, len, params), complete() -> Result<Table, TableError>
 pub struct TableError { target: Option<String>, message, errno }

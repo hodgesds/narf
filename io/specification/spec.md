@@ -90,10 +90,10 @@ impl CoherentPool {
     /// `shared-dma-pool` once, write-combining (aarch64 Normal-NC), shared
     /// by later callers, permanent. `PoolRejected` for empty/unaligned,
     /// overlapping or System-RAM ranges.
-    pub unsafe fn reserved(phys: u64, size: u64) -> Result<Arc<Self>, IoError>;
+    pub unsafe fn reserved(phys: u64, size: u64) -> Result<TcbArc<Self>, IoError>;
     /// Pool over an existing caller-owned mapping (tests; not registered).
     pub unsafe fn from_mapping(phys: u64, virt: usize, size: u64)
-        -> Result<Arc<Self>, IoError>;
+        -> Result<TcbArc<Self>, IoError>;
     pub fn phys(&self) -> PhysAddr;
     pub fn virt(&self) -> usize;
     pub fn pages(&self) -> usize;
@@ -118,8 +118,8 @@ impl DmaDevice {
     pub const fn coherent() -> Self;
     /// Device pool wins; else a NonCoherent device takes the default
     /// (`linux,dma-default`) pool; a Coherent device never does.
-    pub fn new(c: DmaCoherence, device_pool: Option<Arc<CoherentPool>>,
-               default_pool: Option<Arc<CoherentPool>>) -> Self;
+    pub fn new(c: DmaCoherence, device_pool: Option<TcbArc<CoherentPool>>,
+               default_pool: Option<TcbArc<CoherentPool>>) -> Self;
     pub fn coherence(&self) -> DmaCoherence;
     /// The device's NUMA node (Linux `dev_to_node`/`set_dev_node`):
     /// coherent allocations, IOMMU-mapped or direct, prefer frames
@@ -127,7 +127,7 @@ impl DmaDevice {
     /// prefers the allocating CPU's node — never node 0 by default.
     pub fn with_node(self, node: usize) -> Self;
     pub fn node(&self) -> Option<usize>;
-    pub fn pool(&self) -> Option<&Arc<CoherentPool>>;
+    pub fn pool(&self) -> Option<&TcbArc<CoherentPool>>;
     /// `*dev->dma_mask` / `dev->coherent_dma_mask`: all-ones from
     /// `coherent()` / `new()`; `with_pci_default_masks` sets both to
     /// `DMA_BIT_MASK(32)` (`pci_setup_device`).
