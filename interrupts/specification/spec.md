@@ -723,7 +723,8 @@ run after the resume; a level line still asserted is delivered by itself. The
 edge is sent also when the vector has no handler or waker at that moment: it
 moves the fire count, which `WaitForIrq` compares. One
 lock per line, Linux's `desc->lock`, covers its state and its mask at the source.
-LINUX-GAP: aarch64 sends no edge again. `last_wakeup()` is Linux `pm_wakeup_irq`,
+On aarch64 the GIC makes an edge SPI pending again (`gic_retrigger`), and the
+ITS sends an MSI again (`its_irq_retrigger`). `last_wakeup()` is Linux `pm_wakeup_irq`,
 and `pm_wakeup_clear(irq)` forgets it. `oneshot::Line::set_wake(on)` is the
 per-owner,
 idempotent wrapper (one wake user per line); `Drop` disarms it. Whether a

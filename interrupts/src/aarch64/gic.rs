@@ -720,6 +720,15 @@ pub fn pend_spi(intid: u32) -> Result<(), SpiError> {
     Ok(())
 }
 
+/// Whether SPI `intid` is edge triggered (`GICD_ICFGR`).
+pub fn spi_is_edge(intid: u32) -> bool {
+    spi_check(intid).is_ok() && {
+        let cfg = gicd_base() + GICD_ICFGR + (intid / 16) as usize * 4;
+        // SAFETY: as in `configure_spi`; reading has no side effect.
+        unsafe { read_u32(cfg as *mut u32) & (2 << (intid % 16 * 2)) != 0 }
+    }
+}
+
 // ── PMU interrupt ──────────────────────────────────────────────────
 
 /// Linux `per_cpu(cpu_irq, cpu)`: the INTID of each CPU's PMU interrupt, a PPI

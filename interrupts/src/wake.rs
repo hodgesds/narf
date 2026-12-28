@@ -34,8 +34,7 @@
 //! not decided here: an s2idle park keeps the CPU powered so the armed
 //! vector itself ends the park (`narf-power` `s2idle`), while ACPI S3 wake
 //! is firmware-owned (GPE/PME routing, `narf-power` `pci_wake`). An
-//! aarch64 platform has no s2idle park yet. LINUX-GAP: no edge is sent once
-//! more there.
+//! aarch64 platform has no s2idle park yet.
 
 use core::sync::atomic::{fence, AtomicBool, AtomicU8, AtomicUsize, Ordering};
 

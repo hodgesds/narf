@@ -1089,6 +1089,29 @@ pub(crate) fn release_vector(vector: u8) -> Result<(), ItsError> {
     Ok(())
 }
 
+/// `its_irq_retrigger`: have the ITS deliver `vector`'s MSI again (INT, then
+/// SYNC on the event's redistributor). Without an ITS or a mapped event this
+/// does nothing. Allocates nothing.
+pub(crate) fn retrigger_vector(vector: u8) -> Result<(), ItsError> {
+    let lpi = lpi_for_vector(vector);
+    let g = STATE.lock();
+    let Some(its) = g.as_ref() else {
+        return Ok(());
+    };
+    // One is enough: they all reach the handlers of the vector.
+    let event = its
+        .devices
+        .iter()
+        .find_map(|d| d.events.iter().find(|e| e.lpi == lpi).map(|e| (d.id, *e)));
+    match event {
+        Some((device, event)) => submit(&[
+            itsc::cmd_int(device, event.id),
+            itsc::cmd_sync(event.target),
+        ]),
+        None => Ok(()),
+    }
+}
+
 /// Raise `(device_id, event_id)` from software (ITS `INT` + SYNC). Used by
 /// the kernel tests to exercise the full ITS → redistributor path without
 /// a device.

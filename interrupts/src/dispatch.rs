@@ -1455,10 +1455,17 @@ pub(crate) fn resend_edge(vector: u8) {
     }
 }
 
-/// LINUX-GAP: nothing is sent again here (`gic_retrigger`). No sleep state of
-/// these platforms runs on past its interrupts.
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) fn resend_edge(_vector: u8) {}
+/// `gic_retrigger` and `its_irq_retrigger`: the controller makes the interrupt
+/// pending again.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn resend_edge(vector: u8) {
+    let intid = u32::from(vector);
+    if crate::irq_desc::is_msi(vector) {
+        let _ = crate::aarch64::its::retrigger_vector(vector);
+    } else if crate::aarch64::gic::spi_is_edge(intid) {
+        let _ = crate::aarch64::gic::pend_spi(intid);
+    }
+}
 
 /// Whether the unhandled-IRQ detector disabled `vector`.
 pub fn spurious_disabled(vector: u8) -> bool {
