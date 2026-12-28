@@ -341,6 +341,10 @@ impl<T> TcbChunks<T> {
         self.get(self.len.checked_sub(1)?)
     }
 
+    pub fn last_mut(&mut self) -> Option<&mut T> {
+        self.get_mut(self.len.checked_sub(1)?)
+    }
+
     pub fn contains(&self, row: &T) -> bool
     where
         T: PartialEq,
@@ -365,18 +369,29 @@ impl<T> TcbChunks<T> {
 
     /// Room for one more row, or an error where there is no memory for it.
     pub fn try_reserve_one(&mut self) -> Result<(), ()> {
-        let chunk = self.len / Self::CHUNK;
-        let (group, chunk) = (chunk / Self::GROUP, chunk % Self::GROUP);
-        if group == self.groups.len() {
-            self.groups.try_reserve(1)?;
-            self.groups.push(TcbVec::new());
+        self.try_reserve(1)
+    }
+
+    /// Room for `more` rows, or an error where there is no memory for them. What is
+    /// taken out meanwhile leaves its room, as with a `Vec`.
+    pub fn try_reserve(&mut self, more: usize) -> Result<(), ()> {
+        let len = self.len.checked_add(more).ok_or(())?;
+        for chunk in self.len / Self::CHUNK..len.div_ceil(Self::CHUNK) {
+            let rows = (len - chunk * Self::CHUNK).min(Self::CHUNK);
+            let (group, chunk) = (chunk / Self::GROUP, chunk % Self::GROUP);
+            if group == self.groups.len() {
+                self.groups.try_reserve(1)?;
+                self.groups.push(TcbVec::new());
+            }
+            let chunks = &mut self.groups[group];
+            if chunk == chunks.len() {
+                chunks.try_reserve(1)?;
+                chunks.push(TcbVec::new());
+            }
+            let have = chunks[chunk].len();
+            chunks[chunk].try_reserve(rows - have)?;
         }
-        let chunks = &mut self.groups[group];
-        if chunk == chunks.len() {
-            chunks.try_reserve(1)?;
-            chunks.push(TcbVec::new());
-        }
-        chunks[chunk].try_reserve(1)
+        Ok(())
     }
 
     pub fn push(&mut self, row: T) {
@@ -387,19 +402,14 @@ impl<T> TcbChunks<T> {
         self.len += 1;
     }
 
+    fn chunk_mut(&mut self, chunk: usize) -> &mut TcbVec<T> {
+        &mut self.groups[chunk / Self::GROUP][chunk % Self::GROUP]
+    }
+
     pub fn pop(&mut self) -> Option<T> {
         let at = self.len.checked_sub(1)?;
-        let chunk = at / Self::CHUNK;
-        let (group, chunk) = (chunk / Self::GROUP, chunk % Self::GROUP);
-        let row = self.groups[group][chunk].pop();
         self.len = at;
-        if at % Self::CHUNK == 0 {
-            self.groups[group].truncate(chunk);
-            if chunk == 0 {
-                self.groups.truncate(group);
-            }
-        }
-        row
+        self.chunk_mut(at / Self::CHUNK).pop()
     }
 
     pub fn truncate(&mut self, len: usize) {
@@ -417,19 +427,51 @@ impl<T> TcbChunks<T> {
     /// Put a row at `at`, and every one from there on one place further to the
     /// back (`Vec::insert`).
     pub fn insert(&mut self, at: usize, row: T) {
-        self.push(row);
-        for at in (at + 1..self.len).rev() {
-            self.swap(at - 1, at);
+        assert!(at <= self.len, "TcbChunks::insert out of bounds");
+        self.try_reserve_one()
+            .expect("TcbChunks allocation failure");
+        let last = self.len / Self::CHUNK;
+        self.len += 1;
+        // The last row of each chunk goes to the front of the next one.
+        let (mut row, mut from) = (row, at % Self::CHUNK);
+        for chunk in at / Self::CHUNK..last {
+            let rows = &mut self.chunk_mut(chunk)[from..];
+            rows.rotate_right(1);
+            core::mem::swap(&mut rows[0], &mut row);
+            from = 0;
         }
+        self.chunk_mut(last).insert(from, row);
     }
 
     /// The row at `at`, and every one behind it one place further to the front
     /// (`Vec::remove`).
     pub fn remove(&mut self, at: usize) -> T {
-        for at in at + 1..self.len {
-            self.swap(at - 1, at);
+        assert!(at < self.len, "TcbChunks::remove out of bounds");
+        self.len -= 1;
+        let first = at / Self::CHUNK;
+        // The first row of each chunk goes to the back of the one before.
+        let mut next = None;
+        for chunk in (first + 1..=self.len / Self::CHUNK).rev() {
+            let rows = self.chunk_mut(chunk);
+            let row = rows.remove(0);
+            rows.extend(next.replace(row));
         }
-        self.pop().expect("a place that has a row")
+        let rows = self.chunk_mut(first);
+        let row = rows.remove(at % Self::CHUNK);
+        rows.extend(next);
+        row
+    }
+
+    /// Take the rows from place `from` up to `to` out, in no order, and give each to
+    /// `gone`. Those behind them move up once, however many go.
+    pub fn remove_range(&mut self, from: usize, to: usize, mut gone: impl FnMut(T)) {
+        assert!(from <= to && to <= self.len, "TcbChunks: no such rows");
+        for at in to..self.len {
+            self.swap(at - (to - from), at);
+        }
+        for _ in from..to {
+            gone(self.pop().expect("a place that has a row"));
+        }
     }
 
     pub fn swap(&mut self, a: usize, b: usize) {
@@ -455,6 +497,20 @@ impl<T> TcbChunks<T> {
         let mut kept = 0;
         for at in 0..self.len {
             if keep(&self[at]) {
+                if kept != at {
+                    self.swap(kept, at);
+                }
+                kept += 1;
+            }
+        }
+        self.truncate(kept);
+    }
+
+    /// [`Self::retain`] for a `keep` that changes the rows.
+    pub fn retain_mut(&mut self, mut keep: impl FnMut(&mut T) -> bool) {
+        let mut kept = 0;
+        for at in 0..self.len {
+            if keep(&mut self[at]) {
                 if kept != at {
                     self.swap(kept, at);
                 }
@@ -1089,6 +1145,13 @@ mod tests {
             if chunks.remove(at)[0] != model.remove(at) {
                 return TestResult::Fail("remove took another row");
             }
+        }
+        chunks.remove_range(20, 90, |_| {});
+        model.drain(20..90);
+        for n in 0..70 {
+            let at = n * 13 % model.len();
+            chunks.insert(at, [n as u64; 128]);
+            model.insert(at, n as u64);
         }
         if !same(&chunks, &model) {
             return TestResult::Fail("the chunks and the vector differ");

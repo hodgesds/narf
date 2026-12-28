@@ -38,7 +38,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::{FileOps, FsError, FsFuture, InodeHold, InodeKey, Mode, Stat};
 use narf_lib::byte_queue::ByteQueue;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_map::TcbQueue;
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 use narf_memory::SockMemcg;
 use narf_net::sk_mem::{SkMem, UdpRmem, Want, TCP_MEM};
 
@@ -296,8 +296,8 @@ pub struct BtChannelState {
 /// Listening SCO sockets by local bdaddr (`sco_sk_list` +
 /// `__sco_get_sock_listen_by_addr`); a dropped socket's entry is pruned on
 /// the next lookup.
-static SCO_LISTENERS: IrqSafeSpinLock<Vec<([u8; 6], alloc::sync::Weak<SocketFile>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static SCO_LISTENERS: IrqSafeSpinLock<TcbChunks<([u8; 6], alloc::sync::Weak<SocketFile>)>> =
+    IrqSafeSpinLock::new(TcbChunks::new());
 
 /// A live SCO link owned by one socket (`struct sco_conn` +
 /// `sco_pi(sk)->conn`, issue #814). One socket holds at most one:
@@ -333,8 +333,8 @@ fn bt_sco_refused_errno(status: u8) -> SockError {
 /// listeners need no socket-side registry — the pump's PSM
 /// registry is the authority and refuses a second listener with
 /// EADDRINUSE.
-static RFCOMM_LISTENERS: IrqSafeSpinLock<Vec<(u16, u8, alloc::sync::Weak<SocketFile>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static RFCOMM_LISTENERS: IrqSafeSpinLock<TcbChunks<(u16, u8, alloc::sync::Weak<SocketFile>)>> =
+    IrqSafeSpinLock::new(TcbChunks::new());
 
 /// `hci_get_route` found something: a registered controller that is up
 /// (`struct hci_dev_info.flags` bit HCI_UP).
@@ -408,8 +408,8 @@ fn kernel_nl_sockaddr_body() -> Vec<u8> {
 /// sets POLL_IN on each so a uevent emit wakes ONLY the monitors. Weak so a
 /// closed monitor's cell is pruned lazily and never leaks.
 static UEVENT_READINESS_SUBS: IrqSafeSpinLock<
-    alloc::vec::Vec<alloc::sync::Weak<narf_lib::readiness::Readiness>>,
-> = IrqSafeSpinLock::new(alloc::vec::Vec::new());
+    TcbChunks<alloc::sync::Weak<narf_lib::readiness::Readiness>>,
+> = IrqSafeSpinLock::new(TcbChunks::new());
 
 /// Register a monitor's cell for `uevent_wake_hook` to fire, once. The cells of
 /// closed monitors go at the same time.
@@ -1708,15 +1708,17 @@ struct IcmpEchoState {
     bound: bool,
 }
 
-static NETLINK_SOCKETS: IrqSafeSpinLock<Vec<Weak<SocketFile>>> = IrqSafeSpinLock::new(Vec::new());
+static NETLINK_SOCKETS: IrqSafeSpinLock<TcbChunks<Weak<SocketFile>>> =
+    IrqSafeSpinLock::new(TcbChunks::new());
 /// Open `AF_BLUETOOTH` sockets, tracked weakly so the mgmt/HCI event sink can
 /// fan asynchronous events (INDEX_ADDED, …) out to subscribed channels.
-static BLUETOOTH_SOCKETS: IrqSafeSpinLock<Vec<Weak<SocketFile>>> = IrqSafeSpinLock::new(Vec::new());
+static BLUETOOTH_SOCKETS: IrqSafeSpinLock<TcbChunks<Weak<SocketFile>>> =
+    IrqSafeSpinLock::new(TcbChunks::new());
 
 /// The open sockets in `list`. Room for them is allocated with its lock free,
 /// and the caller lets go of them without it: a reference may turn out to be the
 /// last one, and what closes with that socket may look at the list.
-fn live_sockets(list: &IrqSafeSpinLock<Vec<Weak<SocketFile>>>) -> Vec<Arc<SocketFile>> {
+fn live_sockets(list: &IrqSafeSpinLock<TcbChunks<Weak<SocketFile>>>) -> Vec<Arc<SocketFile>> {
     list.lock().retain(|weak| weak.strong_count() != 0);
     narf_lib::sync::snapshot_pre_reserved(
         || list.lock(),
@@ -8582,7 +8584,7 @@ impl SocketFile {
         };
         {
             let mut listeners = RFCOMM_LISTENERS.lock();
-            listeners.retain(|(_, _, w)| w.upgrade().is_some());
+            listeners.retain(|(_, _, w)| w.strong_count() != 0);
             if listeners.iter().any(|(d, c, _)| *d == dev && *c == channel) {
                 return SocketOpResult::Err(SockError::AddrInUse);
             }
@@ -8610,10 +8612,9 @@ impl SocketFile {
     /// Take this socket (and any that are gone) off the listening
     /// RFCOMM sockets.
     fn forget_rfcomm_listener(&self) {
-        RFCOMM_LISTENERS.lock().retain(|(_, _, w)| {
-            w.upgrade()
-                .is_some_and(|s| !core::ptr::eq(Arc::as_ptr(&s), self))
-        });
+        RFCOMM_LISTENERS
+            .lock()
+            .retain(|(_, _, w)| w.strong_count() != 0 && !core::ptr::eq(w.as_ptr(), self));
     }
 
     /// `l2cap_sock_accept` / `rfcomm_sock_accept` (issue #814):
@@ -9175,10 +9176,7 @@ impl SocketFile {
         }
         if sco_listening {
             let mut listeners = SCO_LISTENERS.lock();
-            listeners.retain(|(_, w)| {
-                w.upgrade()
-                    .is_some_and(|s| !core::ptr::eq(Arc::as_ptr(&s), self))
-            });
+            listeners.retain(|(_, w)| w.strong_count() != 0 && !core::ptr::eq(w.as_ptr(), self));
         }
     }
 

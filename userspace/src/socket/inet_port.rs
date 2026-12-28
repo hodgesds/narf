@@ -35,7 +35,8 @@ struct Reservation {
     owner: Weak<SocketFile>,
 }
 
-static RESERVATIONS: IrqSafeSpinLock<Vec<Reservation>> = IrqSafeSpinLock::new(Vec::new());
+static RESERVATIONS: IrqSafeSpinLock<TcbChunks<Reservation>> =
+    IrqSafeSpinLock::new(TcbChunks::new());
 
 fn mapped_v4(addr: &[u8; 16]) -> Option<u32> {
     (addr[..10] == [0; 10] && addr[10..12] == [0xff, 0xff])
@@ -146,10 +147,8 @@ pub(super) fn pick_and_reserve(
 
 pub(super) fn release(sock: &SocketFile, port: u16) {
     RESERVATIONS.lock().retain(|entry| {
-        !(entry.port == port
-            && entry
-                .owner
-                .upgrade()
-                .is_some_and(|owner| core::ptr::eq(Arc::as_ptr(&owner), sock)))
+        // Not upgraded: what is upgraded may be the last reference by the time it
+        // is let go of, and a socket that goes takes this lock.
+        entry.port != port || !core::ptr::eq(entry.owner.as_ptr(), sock)
     });
 }

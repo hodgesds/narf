@@ -140,7 +140,7 @@ fn smoke_futex_key_split_reuse_fork_and_alias() -> TestResult {
         0x8000,
         file(91, &observed),
         None,
-        None,
+        false,
     );
     let _ = shared_futex_key_at(PARENT, 0x2004);
     fork_address_space(PARENT, CHILD);
@@ -159,7 +159,7 @@ fn smoke_futex_key_split_reuse_fork_and_alias() -> TestResult {
         0x5000,
         file(92, &observed),
         None,
-        None,
+        false,
     );
     if shared_futex_key_at(PARENT, 0x2004) != key(92, 0x5004) {
         return TestResult::Fail("address reuse retained the prior object's key");
@@ -176,7 +176,7 @@ fn smoke_futex_key_split_reuse_fork_and_alias() -> TestResult {
         return TestResult::Fail("remap alias changed the shared-futex file offset");
     }
     // Whole-table replacement must cross the same invalidation boundary.
-    *owner.lock() = Vec::new();
+    *owner.lock() = TcbChunks::new();
     if shared_futex_key_at(PARENT, 0x9004).is_some() {
         return TestResult::Fail("whole-table replacement left a stale key");
     }

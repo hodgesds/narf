@@ -64,8 +64,8 @@ pub(super) const LEVELS: u32 = narf_filesystem::POLL_IN
 /// Live `SocketFile`s by alt-protocol endpoint id, so a send /
 /// connect / shutdown / close can wake the peer socket's readiness
 /// cell (the registry itself knows endpoints, not files).
-static ALT_SOCKETS: IrqSafeSpinLock<Vec<(u32, Weak<SocketFile>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static ALT_SOCKETS: IrqSafeSpinLock<TcbChunks<(u32, Weak<SocketFile>)>> =
+    IrqSafeSpinLock::new(TcbChunks::new());
 
 /// Register a freshly created (or accepted) alt-protocol socket.
 pub(super) fn register_alt_socket(id: u32, sock: &Arc<SocketFile>) {

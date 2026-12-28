@@ -1142,7 +1142,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                         file_offset: offset,
                                         ops: Arc::clone(ops),
                                         lifetime: mmap_lifetime.clone(),
-                                        writeback_phys: None,
+                                        fallback: false,
                                         futex_identity,
                                         private_copy: false,
                                         replace: destructive_fixed,
@@ -1344,7 +1344,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                             file_offset: offset,
                                             ops: Arc::clone(ops),
                                             lifetime: mmap_lifetime.clone(),
-                                            writeback_phys: None,
+                                            fallback: false,
                                             futex_identity,
                                             private_copy: false,
                                             replace: destructive_fixed,
@@ -1498,7 +1498,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                             file_offset: offset,
                                             ops: Arc::clone(ops),
                                             lifetime: writable.clone(),
-                                            writeback_phys: None,
+                                            fallback: false,
                                             futex_identity,
                                             private_copy: false,
                                             replace: destructive_fixed,
@@ -1786,10 +1786,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    let writeback_phys = shared_file_ops
-        .as_ref()
-        .filter(|_| !direct_shared_file)
-        .map(|_| phys_list.clone());
+    let fallback = shared_file_ops.is_some() && !direct_shared_file;
     let region = Region {
         base: VirtAddr::new(base),
         len,
@@ -1839,7 +1836,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         file_offset: offset,
                         ops: Arc::clone(ops),
                         lifetime: None,
-                        writeback_phys,
+                        fallback,
                         futex_identity,
                         private_copy: false,
                         replace: destructive_fixed,
@@ -1908,7 +1905,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     file_offset: offset,
                     ops: Arc::clone(ops),
                     lifetime: None,
-                    writeback_phys: None,
+                    fallback: false,
                     futex_identity: None,
                     private_copy: true,
                     replace: destructive_fixed,

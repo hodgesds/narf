@@ -16,6 +16,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat, POLL_IN, POLL_OUT};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 // ── eventfd ─────────────────────────────────────────────────────
 
@@ -393,8 +394,7 @@ unsafe impl Send for Cancelable {}
 
 /// `cancel_list`: the timerfds set with TFD_TIMER_CANCEL_ON_SET. Lock order:
 /// the list, then an fd's state.
-static CANCEL_LIST: IrqSafeSpinLock<alloc::vec::Vec<Cancelable>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static CANCEL_LIST: IrqSafeSpinLock<TcbChunks<Cancelable>> = IrqSafeSpinLock::new(TcbChunks::new());
 
 /// `timerfd_clock_was_set`: CLOCK_REALTIME may have been set. Cancel the timers
 /// that asked for it and wake whoever waits for them, which needs `expirations`
