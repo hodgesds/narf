@@ -398,7 +398,10 @@ impl PumpCore {
     }
 
     /// Do what sockets asked for while a step had the core.
-    pub(super) fn serve_all(&mut self, requests: Vec<SocketRequest>) {
+    pub(super) fn serve_all(
+        &mut self,
+        requests: alloc::vec::Vec<SocketRequest, narf_memory::SharedAlloc>,
+    ) {
         for request in requests {
             self.serve(request);
         }
@@ -453,6 +456,12 @@ pub fn set_buffers(dev: u16, handle: u16, cid: u16, dlci: u8, buffers: BtBuffers
 /// when there is no pump, or while a step has the core: sockets are told
 /// to look again when that is over.
 pub(super) fn reach<R>(dev: u16, f: impl FnOnce(&mut PumpCore) -> Option<R>) -> Option<R> {
+    // Core state is DRIVER_3 (#4011 S4): socket/mgmt callers nest
+    // it here. Payloads taken out are copied to the caller's
+    // domain by the read wrappers below, never handed over as
+    // DRIVER_3-tagged allocations.
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     let mut pumps = PUMPS.lock();
     let slot = find_slot_mut_quiet(&mut pumps, dev as usize)?;
     let Some(core) = slot.core.as_mut() else {
@@ -475,12 +484,18 @@ pub(super) fn reach<R>(dev: u16, f: impl FnOnce(&mut PumpCore) -> Option<R>) -> 
 /// such channel, or while a pump step has the core. See
 /// `PumpCore::take_channel_rx`.
 pub fn read_channel(dev: u16, handle: u16, cid: u16) -> Option<Vec<Vec<u8>>> {
-    reach(dev, |core| core.take_channel_rx(handle, cid, 1))
+    reach(dev, |core| core.take_channel_rx(handle, cid, 1)).map(copy_out)
+}
+
+/// Copy payloads out of DRIVER_3-tagged core allocations into
+/// the caller's domain (the scope in [`reach`] has dropped).
+fn copy_out(payloads: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    payloads.iter().map(|p| p.to_vec()).collect()
 }
 
 /// [`read_channel`] for the next payload on DLC `dlci`.
 pub fn read_rfcomm(dev: u16, handle: u16, cid: u16, dlci: u8) -> Option<Vec<Vec<u8>>> {
-    reach(dev, |core| core.take_rfcomm_rx(handle, cid, dlci, 1))
+    reach(dev, |core| core.take_rfcomm_rx(handle, cid, dlci, 1)).map(copy_out)
 }
 
 /// The next frame on the SCO link `handle` of controller `dev`, for one
@@ -488,5 +503,6 @@ pub fn read_rfcomm(dev: u16, handle: u16, cid: u16, dlci: u8) -> Option<Vec<Vec<
 /// the core. `None` when the link has gone.
 pub fn read_sco(dev: u16, handle: u16) -> Option<Vec<Vec<u8>>> {
     reach(dev, |core| Some(core.take_sco_rx(handle, 1)))
+        .map(|payloads| payloads.map(copy_out))
         .unwrap_or_else(|| pump_registered(dev).then(Vec::new))
 }

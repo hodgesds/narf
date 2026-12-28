@@ -254,6 +254,18 @@ memory-window ownership and do not use this control-register path.
   surfaced. A device without CTL support still probes and plays (and
   captures, when it has an input stream) with an empty control list.
 
+Domain scoping (#4011 S4): virtio is a transport, not a family —
+each device type labels its queue/payload DMA with its owning
+family and declares the same domain for its pump/IRQ where one
+exists: net/vsock DRIVER_0 (RX/TX/config pumps declared), blk/fs/
+9p/pmem/scsi DRIVER_1 (blk IRQ declared; `virtio_blk` module
+`target_domain: "block"`), gpu/video DRIVER_2 (gpu IRQ declared),
+input/snd/console/gpio/i2c DRIVER_3 (input and gpio pumps
+declared), crypto/rng DRIVER_4 (crypto IRQ declared), and
+balloon/mem/iommu MEMORY_MGR (mem config pump declared; memory
+hotplug and DMA-mapping are the memory manager's). The generic
+virtqueue test buffers label HOST, the transport domain.
+
 Internal modules: `transport_pci`, `transport_mmio`, `queue_split`,
 `queue_packed`, `class_blk`, `class_net`, `class_console`.
 

@@ -168,8 +168,8 @@ fn out(pin: u16) -> ResourceItem {
         pin_config: 0,
         drive_strength: 0,
         debounce_timeout: 0,
-        pins: vec![pin],
-        resource_source: String::from("G"),
+        pins: narf_aml::shared_vec_of([pin]),
+        resource_source: narf_aml::SharedString::from("G"),
         resource_source_index: 0,
     }
 }
@@ -182,8 +182,8 @@ fn int(pin: u16) -> ResourceItem {
         wake: false,
         pin_config: 0,
         debounce_timeout: 0,
-        pins: vec![pin],
-        resource_source: String::from("G"),
+        pins: narf_aml::shared_vec_of([pin]),
+        resource_source: narf_aml::SharedString::from("G"),
         resource_source_index: 0,
     }
 }
@@ -196,7 +196,7 @@ fn smoke_bluetooth_broadcom_gpio_order() -> TestResult {
     };
     let irq = ResourceItem::ExtendedIrq {
         flags: 1,
-        gsis: vec![70],
+        gsis: narf_aml::shared_vec_of([70]),
     };
     let cases = [
         (vec![out(1), out(2), int(3)], wake_then_shutdown(1, 2)),

@@ -250,7 +250,9 @@ pub fn quirks() -> AcQuirks {
 pub fn enumerate() -> Vec<AcAdapter> {
     find_all_devices_by_hid("ACPI0003")
         .into_iter()
-        .map(|n| AcAdapter { path: n.path })
+        .map(|n| AcAdapter {
+            path: n.path.to_string(),
+        })
         .collect()
 }
 

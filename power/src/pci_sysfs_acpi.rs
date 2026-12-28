@@ -91,7 +91,14 @@ pub fn companion(d: &BusDevice) -> Option<String> {
 
 /// `acpi_evaluate_dsm(handle, &pci_acpi_dsm_guid, 2, func, NULL)`.
 fn dsm(path: &str, func: u64) -> Option<Value> {
-    narf_aml::eval::evaluate_dsm(path, PCI_ACPI_DSM_GUID, 2, func, Value::Package(Vec::new())).ok()
+    narf_aml::eval::evaluate_dsm(
+        path,
+        PCI_ACPI_DSM_GUID,
+        2,
+        func,
+        Value::Package(narf_aml::shared_vec()),
+    )
+    .ok()
 }
 
 /// `acpi_check_dsm(handle, &pci_acpi_dsm_guid, 2, 1 << func)`: function 0's
@@ -124,7 +131,7 @@ fn acpi_name(d: &BusDevice) -> Option<AcpiName> {
         if let [Value::Integer(index), second] = elements.as_slice() {
             name.index = Some(*index);
             name.label = match second {
-                Value::String(s) => Some(s.clone()),
+                Value::String(s) => Some(s.to_string()),
                 Value::Buffer(b) => Some(pci_firmware::utf16le_to_string(b)),
                 _ => None,
             };

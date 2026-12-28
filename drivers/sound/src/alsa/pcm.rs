@@ -48,7 +48,7 @@ const MAX_TRANSFER: usize = 256 * 1024;
 struct Pages(narf_io::DmaBuffer);
 impl Pages {
     fn new(len: usize) -> Result<Arc<Self>, FsError> {
-        narf_io::alloc_staging(len, narf_lib::id::DomainId::DRIVER_0)
+        narf_io::alloc_staging(len, narf_lib::id::DomainId::DRIVER_3)
             .map(|b| Arc::new(Self(b)))
             .map_err(|_| FsError::OutOfMemory)
     }

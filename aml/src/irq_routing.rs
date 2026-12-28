@@ -17,8 +17,6 @@
 //! will need a richer surface; this module is the seam.
 
 extern crate alloc;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -33,12 +31,13 @@ pub struct Route {
     /// Path of the PCIe root bridge whose `_PRT` produced this row,
     /// e.g. `"\\_SB.PCI0"`. Useful when multiple bridges expose the
     /// same `(slot, pin)` pair behind different IOAPICs.
-    pub bridge: String,
+    pub bridge: crate::shared::SharedString,
     /// The decoded `_PRT` 4-tuple.
     pub entry: PrtEntry,
 }
 
-static ROUTES: IrqSafeSpinLock<Vec<Route>> = IrqSafeSpinLock::new(Vec::new());
+static ROUTES: IrqSafeSpinLock<crate::shared::SharedVec<Route>> =
+    IrqSafeSpinLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
 
 /// Append every entry in `entries` to the global routing table,
 /// tagged with `bridge`. Idempotent across `_PRT` re-evaluations
@@ -49,7 +48,7 @@ pub fn register_bridge(bridge: &str, entries: &[PrtEntry]) {
     g.reserve(entries.len());
     for e in entries {
         g.push(Route {
-            bridge: bridge.to_string(),
+            bridge: crate::shared::SharedString::from(bridge),
             entry: e.clone(),
         });
     }

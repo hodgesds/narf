@@ -575,7 +575,7 @@ fn prt_rows(ns: &impl Namespace, owner: &str) -> Vec<PrtRow> {
             };
             let link = match source {
                 Value::Integer(0) => None,
-                Value::String(path) => Some(path.clone()),
+                Value::String(path) => Some(path.to_string()),
                 _ => return None,
             };
             Some(PrtRow {
@@ -686,7 +686,7 @@ fn link_possible(
             Some((irqs, false, level, active_low))
         }
         narf_aml::resource::ResourceItem::ExtendedIrq { flags, gsis } => {
-            Some((gsis.clone(), true, flags & 0x02 == 0, flags & 0x04 != 0))
+            Some((gsis.to_vec(), true, flags & 0x02 == 0, flags & 0x04 != 0))
         }
         _ => None,
     })
@@ -786,7 +786,11 @@ fn acpi_pci_link_allocate(ns: &impl Namespace, path: &str) -> Option<PciIrq> {
     // acpi_pci_link_set: _SRS, _STA, _CRS read back.
     let buffer = link_srs_buffer(&link, irq);
     drop(links);
-    if ns.execute(&alloc::format!("{path}._SRS"), &[Value::Buffer(buffer)]) != Ok(true) {
+    if ns.execute(
+        &alloc::format!("{path}._SRS"),
+        &[Value::Buffer(narf_aml::shared_bytes(&buffer))],
+    ) != Ok(true)
+    {
         return None;
     }
     // "BIOS reported IRQ %d, using IRQ %d": the IRQ set wins.

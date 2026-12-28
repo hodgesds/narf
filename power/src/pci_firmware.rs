@@ -192,10 +192,10 @@ impl PciMetadata {
                     return Ok(None);
                 }
                 let args = [
-                    Value::Buffer(family.guid().to_vec()),
+                    Value::Buffer(narf_aml::shared_bytes(&family.guid())),
                     Value::Integer(family.revision()),
                     Value::Integer(u64::from(function)),
-                    Value::Package(alloc::vec::Vec::new()),
+                    Value::Package(narf_aml::shared_vec()),
                 ];
                 narf_aml::eval::strict::evaluate_object(&method, &args)
                     .map(Some)

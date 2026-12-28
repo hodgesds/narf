@@ -193,7 +193,7 @@ pub fn discover(cap: &Cap<Power, Grant>) -> Result<usize, PowerError> {
         if !processors.iter().any(|cpu| cpu.path == node.path) {
             narf_aml::sync::register_notify_handler(&node.path, notify);
             processors.push(Processor {
-                path: node.path,
+                path: node.path.to_string(),
                 apic_id,
                 authority: *cap,
                 revision: 0,

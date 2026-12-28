@@ -227,10 +227,10 @@ pub fn run_osc(
     let value = crate::eval::evaluate_method_value(
         &path,
         &[
-            Value::Buffer(PCI_HOST_BRIDGE_UUID.to_vec()),
+            Value::Buffer(crate::shared::shared_bytes(&PCI_HOST_BRIDGE_UUID)),
             Value::Integer(OSC_REVISION),
             Value::Integer(caps.len() as u64),
-            Value::Buffer(bytes),
+            Value::Buffer(crate::shared::shared_bytes(&bytes)),
         ],
     )
     // The method exists, so any error, even a missing callee inside it,
@@ -353,7 +353,7 @@ pub fn pci_roots() -> Vec<String> {
     const STA_FUNCTIONING: u64 = 1 << 3;
     let is_root = |id: &str| id == "PNP0A03" || id == "PNP0A08";
     let mut paths = Vec::new();
-    crate::for_each_device(|n| paths.push(n.path.clone()));
+    crate::for_each_device(|n| paths.push(n.path.to_string()));
     paths
         .into_iter()
         .filter(|path| {

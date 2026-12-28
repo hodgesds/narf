@@ -477,7 +477,10 @@ pub fn attach(bmc: Bmc) -> Result<IpmiResponse, KcsError> {
         return Err(KcsError::Hosed);
     }
     *BMC.lock() = Some(Arc::new(bmc));
-    narf_aml::oregion::register_ipmi_region_handler(region_handler);
+    narf_aml::oregion::register_ipmi_region_handler_in_domain(
+        region_handler,
+        narf_lib::id::DomainId::ACPI,
+    );
     Ok(id)
 }
 

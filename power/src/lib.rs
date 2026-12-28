@@ -18,6 +18,7 @@
 //! the `narf-net` registration pattern (see `net/src/lib.rs::register`).
 //!
 #![no_std]
+#![feature(allocator_api)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
 

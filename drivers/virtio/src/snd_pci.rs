@@ -579,7 +579,7 @@ impl VirtioSoundPci {
                 _ => 4,
             }
             .min(qmax);
-            let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             let layout = VirtqueueLayout::new(qsize, buf.dma_addr().raw())
                 .ok_or(VirtioPciError::QueueTooSmall)?;
@@ -605,16 +605,16 @@ impl VirtioSoundPci {
         // Scratch DMA buffers for ctrl + tx round-trips. Allocated
         // once at probe so submissions don't allocate on the hot
         // path.
-        let ctrl_scratch = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let ctrl_scratch = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let tx_scratch = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let tx_scratch = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         // Event-queue slot memory (4 × 8-byte device-writable slots)
         // and the CTL_WRITE scratch (520-byte request + 4-byte status
         // at +1024). Both allocated once at probe.
-        let event_slot_buf = narf_io::dma_alloc_coherent(&dma, 128, DomainId::DRIVER_0)
+        let event_slot_buf = narf_io::dma_alloc_coherent(&dma, 128, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let ctl_write_buf = narf_io::dma_alloc_coherent(&dma, 2048, DomainId::DRIVER_0)
+        let ctl_write_buf = narf_io::dma_alloc_coherent(&dma, 2048, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
 
         // DRIVER_OK.

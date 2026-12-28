@@ -84,7 +84,7 @@ pub struct AcpiSerdev {
     pub handle: String,
     pub identity: AcpiIdentity,
     /// The device's `_CRS`.
-    pub resources: Vec<ResourceItem>,
+    pub resources: narf_aml::SharedVec<ResourceItem>,
 }
 
 /// The firmware node a device came from.

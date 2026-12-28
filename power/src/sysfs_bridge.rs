@@ -1724,11 +1724,11 @@ mod tests {
         ] {
             fields[index] = Value::Integer(value);
         }
-        fields[16] = Value::String("Laptop battery".into());
-        fields[18] = Value::Buffer(b"LION\0".to_vec());
+        fields[16] = Value::String(narf_aml::SharedString::from("Laptop battery"));
+        fields[18] = Value::Buffer(narf_aml::shared_bytes(b"LION\0"));
         BatteryReading {
             present: Ok(true),
-            info: decode_bix(&Value::Package(fields)),
+            info: decode_bix(&Value::Package(narf_aml::shared_vec_of(fields))),
             status: Ok(crate::battery::BatteryStatus {
                 state: BatteryStateBits::DISCHARGING,
                 present_rate: 1200,
@@ -2409,32 +2409,31 @@ mod tests {
 
     fn smoke_sysfs_bat_model_name_from_bix() -> TestResult {
         __reset_for_test();
-        use alloc::vec;
         use narf_aml::Value;
 
         // Build a synthetic _BIX package with model "ThinkPad-X1".
-        let pkg = Value::Package(vec![
-            Value::Integer(0),                        // revision
-            Value::Integer(0),                        // power_unit = mWh
-            Value::Integer(50_000),                   // design_capacity
-            Value::Integer(47_000),                   // last_full_charge
-            Value::Integer(1),                        // technology
-            Value::Integer(12_000),                   // design_voltage
-            Value::Integer(5_000),                    // warning
-            Value::Integer(2_500),                    // low
-            Value::Integer(501),                      // cycle_count
-            Value::Integer(80_000),                   // accuracy
-            Value::Integer(60_000),                   // max_sampling_ms
-            Value::Integer(1_000),                    // min_sampling_ms
-            Value::Integer(60_000),                   // max_avg_ms
-            Value::Integer(1_000),                    // min_avg_ms
-            Value::Integer(100),                      // gran1
-            Value::Integer(100),                      // gran2
-            Value::String("ThinkPad-X1".to_string()), // model_number
-            Value::String("SN-99999".to_string()),    // serial_number
-            Value::String("LIon".to_string()),        // battery_type
-            Value::String("Lenovo".to_string()),      // oem_info
-        ]);
+        let pkg = Value::Package(narf_aml::shared_vec_of([
+            Value::Integer(0),                                          // revision
+            Value::Integer(0),                                          // power_unit = mWh
+            Value::Integer(50_000),                                     // design_capacity
+            Value::Integer(47_000),                                     // last_full_charge
+            Value::Integer(1),                                          // technology
+            Value::Integer(12_000),                                     // design_voltage
+            Value::Integer(5_000),                                      // warning
+            Value::Integer(2_500),                                      // low
+            Value::Integer(501),                                        // cycle_count
+            Value::Integer(80_000),                                     // accuracy
+            Value::Integer(60_000),                                     // max_sampling_ms
+            Value::Integer(1_000),                                      // min_sampling_ms
+            Value::Integer(60_000),                                     // max_avg_ms
+            Value::Integer(1_000),                                      // min_avg_ms
+            Value::Integer(100),                                        // gran1
+            Value::Integer(100),                                        // gran2
+            Value::String(narf_aml::SharedString::from("ThinkPad-X1")), // model_number
+            Value::String(narf_aml::SharedString::from("SN-99999")),    // serial_number
+            Value::String(narf_aml::SharedString::from("LIon")),        // battery_type
+            Value::String(narf_aml::SharedString::from("Lenovo")),      // oem_info
+        ]));
         let info = match decode_bix(&pkg) {
             Ok(b) => b,
             Err(_) => return TestResult::Fail("decode_bix failed on synthetic package"),

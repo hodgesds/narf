@@ -599,7 +599,7 @@ impl VirtioInputPci {
         if qsize_e == 0 {
             qsize_e = 1;
         }
-        let q0_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let q0_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let layout_e = VirtqueueLayout::new(qsize_e, q0_buf.dma_addr().raw())
             .ok_or(VirtioPciError::QueueTooSmall)?;
@@ -621,7 +621,7 @@ impl VirtioInputPci {
             if qsize_s == 0 {
                 qsize_s = 1;
             }
-            let q1_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            let q1_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             let layout_s = VirtqueueLayout::new(qsize_s, q1_buf.dma_addr().raw())
                 .ok_or(VirtioPciError::QueueTooSmall)?;
@@ -633,7 +633,7 @@ impl VirtioInputPci {
             // Make a placeholder zero-size Virtqueue is awkward; reuse
             // a tiny buffer + size=1 layout instead. LED writes are
             // disabled in this branch via status_q_notify_off = None.
-            let q1_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            let q1_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             let layout_s = VirtqueueLayout::new(1, q1_buf.dma_addr().raw())
                 .ok_or(VirtioPciError::QueueTooSmall)?;
@@ -653,7 +653,7 @@ impl VirtioInputPci {
         // into NUM_RX × 8-byte chunks, post each as a device-writable
         // descriptor. The device drops events into these and posts
         // descriptor heads to the used ring.
-        let rx_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let rx_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let rx_phys = rx_buf.dma_addr().raw();
         for i in 0..qsize_e {
@@ -740,7 +740,7 @@ impl VirtioInputPci {
         // Scratch buffer for outbound EV_LED events. One 4 KiB
         // page is enough for LED_SLOTS × 8-byte events with room
         // to spare.
-        let led_event_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let led_event_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
 
         Ok(Self {

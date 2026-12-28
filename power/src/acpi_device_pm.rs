@@ -584,7 +584,7 @@ impl AcpiPm {
                 let (Value::String(device), Value::Integer(gpe)) = (&block[0], &block[1]) else {
                     return None;
                 };
-                (Some(device.clone()), *gpe as u32)
+                (Some(device.to_string()), *gpe as u32)
             }
             Value::Integer(gpe) => (None, *gpe as u32),
             _ => return None,
@@ -638,7 +638,7 @@ impl AcpiPm {
                 .iter()
                 .position(|(o, _)| *o > order)
                 .unwrap_or(list.len());
-            list.insert(at, (order, path.clone()));
+            list.insert(at, (order, path.to_string()));
         }
         Ok(list.into_iter().map(|(_, p)| p).collect())
     }

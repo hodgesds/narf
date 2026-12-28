@@ -434,7 +434,7 @@ builds) and `narf-drivers-audio-acp` (ACP PDM + SoundWire). Both share
 `native_pcm::Ring`, `native_firmware` ACPI queries), which is always
 built-in. Either driver also builds as a registration-only loadable `.ko`
 (`cargo narf build build-module --package <crate> --no-default-features
---features module`, `target_domain=scratch`) whose probe returns
+--features module`, `target_domain=input`) whose probe returns
 `-ENOSYS` until the device datapath ABI covers a PCM device.
 
 Subsystem initcalls register PCI probes; late init publishes native cards

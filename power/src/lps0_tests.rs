@@ -39,7 +39,7 @@ impl Dsm for Fake {
             return mask.clone().map(Value::Buffer);
         }
         self.calls.push((name(uuid), revision, function));
-        Some(Value::Buffer(vec![0]))
+        Some(Value::Buffer(narf_aml::shared_vec_of([0])))
     }
 }
 

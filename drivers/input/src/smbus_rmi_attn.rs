@@ -238,7 +238,7 @@ pub fn resolve_attn_gpio() -> Option<AttnGpio> {
                     ..
                 } => {
                     gpio = Some((
-                        resource_source.clone(),
+                        resource_source.to_string(),
                         pins.first().copied(),
                         *level_triggered,
                         *polarity,

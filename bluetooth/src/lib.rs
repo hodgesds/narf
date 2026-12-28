@@ -40,6 +40,7 @@
 //! `narf-drivers-bluetooth-btintel-pcie` (both dual-build, built-in or `.ko`).
 
 #![no_std]
+#![feature(allocator_api)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
 

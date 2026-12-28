@@ -142,11 +142,11 @@ fn smoke_hda_corb_size_layout() -> TestResult {
     // change can't silently regress it.
     use narf_io::alloc_coherent;
     use narf_lib::id::DomainId;
-    let corb = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let corb = match alloc_coherent(4096, DomainId::DRIVER_3) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent CORB"),
     };
-    let rirb = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let rirb = match alloc_coherent(4096, DomainId::DRIVER_3) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent RIRB"),
     };

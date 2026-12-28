@@ -8,8 +8,9 @@
 //! are parser/scope design references. The explicit driver-selected Name-copy
 //! policy is NARF-specific; it is not ACPICA module-level code execution.
 
+use crate::shared::{SharedString, SharedVec};
 use crate::{AmlError, NodeKind, Parser, Value, NAMESPACE};
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 use core::ops::Range;
 
 #[derive(Clone, Debug)]
@@ -19,10 +20,10 @@ pub(crate) struct Guard {
 }
 #[derive(Clone, Debug)]
 pub(crate) struct Assignment {
-    pub scope: String,
+    pub scope: SharedString,
     pub source: Range<usize>,
-    pub target: String,
-    pub guards: Vec<Guard>,
+    pub target: SharedString,
+    pub guards: SharedVec<Guard>,
 }
 
 /// Skip an encoded operand without executing it or accessing hardware.
@@ -119,7 +120,7 @@ fn reference(name: &str, scope: &str) -> Option<crate::AmlNode> {
     if name.starts_with('\\') {
         return crate::find_node(name);
     }
-    let mut scope = String::from(scope);
+    let mut scope = alloc::string::String::from(scope);
     loop {
         let path = if scope == "\\" {
             alloc::format!("\\{name}")

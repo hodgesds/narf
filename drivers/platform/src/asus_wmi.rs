@@ -277,7 +277,7 @@ pub fn evaluate_method3_on(
             &[
                 Value::Integer(0),
                 Value::Integer(u64::from(method_id)),
-                Value::Buffer(bios_args(arg0, arg1, arg2).to_vec()),
+                Value::Buffer(narf_aml::shared_bytes(&bios_args(arg0, arg1, arg2))),
             ],
         )
         .map_err(|_| AsusWmiError::Io)?;

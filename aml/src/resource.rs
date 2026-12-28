@@ -15,8 +15,7 @@
 
 extern crate alloc;
 
-use alloc::string::String;
-use alloc::vec::Vec;
+use crate::shared::{shared_bytes, shared_vec, SharedString, SharedVec};
 
 // ── Public types ────────────────────────────────────────────────────────────
 
@@ -123,7 +122,7 @@ pub enum ResourceItem {
         width: u8,
     },
     /// Large Extended Interrupt Descriptor (large tag 0x09): flags, GSI list.
-    ExtendedIrq { flags: u8, gsis: Vec<u32> },
+    ExtendedIrq { flags: u8, gsis: SharedVec<u32> },
     /// Large GPIO Connection Descriptor (large tag 0x0C), Connection Type 0
     /// = Interrupt. ACPI 6.5 §6.4.3.8.1. Used by HID-over-I2C children that
     /// route their attention line through a host GPIO controller.
@@ -143,10 +142,10 @@ pub enum ResourceItem {
         /// Debounce timeout in 10-µs units (zero = none).
         debounce_timeout: u16,
         /// Pin numbers within the parent GPIO controller's pin space.
-        pins: Vec<u16>,
+        pins: SharedVec<u16>,
         /// AML path of the GPIO controller (`ResourceSource`); empty
         /// string when absent.
-        resource_source: String,
+        resource_source: SharedString,
         /// Index inside the named ResourceSource (typically 0).
         resource_source_index: u8,
     },
@@ -163,9 +162,9 @@ pub enum ResourceItem {
         /// Debounce timeout in 10-µs units.
         debounce_timeout: u16,
         /// Pin numbers within the parent GPIO controller's pin space.
-        pins: Vec<u16>,
+        pins: SharedVec<u16>,
         /// AML path of the GPIO controller.
-        resource_source: String,
+        resource_source: SharedString,
         /// Index inside the named ResourceSource.
         resource_source_index: u8,
     },
@@ -183,7 +182,7 @@ pub enum ResourceItem {
         /// `true` = device acts as bus slave (rare). General-flags bit 0.
         slave_mode: bool,
         /// AML path of the I2C controller node (`ResourceSource`).
-        resource_source: String,
+        resource_source: SharedString,
         /// Index inside the named ResourceSource.
         resource_source_index: u8,
     },
@@ -202,7 +201,7 @@ pub enum ResourceItem {
         clock_polarity: u8,
         connection_speed: u32,
         slave_mode: bool,
-        resource_source: String,
+        resource_source: SharedString,
         resource_source_index: u8,
     },
     /// Large Serial Bus Connection Descriptor with Bus Type 3 = UART.
@@ -219,7 +218,7 @@ pub enum ResourceItem {
         data_bits: u8,
         endianness_big: bool,
         slave_mode: bool,
-        resource_source: String,
+        resource_source: SharedString,
         resource_source_index: u8,
     },
     /// GPIO PinFunction Connection Descriptor (large tag 0x0D).
@@ -230,8 +229,8 @@ pub enum ResourceItem {
         shared: bool,
         pull: u8,
         function_number: u16,
-        pins: Vec<u16>,
-        resource_source: String,
+        pins: SharedVec<u16>,
+        resource_source: SharedString,
         resource_source_index: u8,
     },
     /// PinConfig Connection Descriptor (large tag 0x0F). ACPI 6.5
@@ -241,14 +240,14 @@ pub enum ResourceItem {
         shared: bool,
         config_type: u8,
         config_value: u32,
-        pins: Vec<u16>,
-        resource_source: String,
+        pins: SharedVec<u16>,
+        resource_source: SharedString,
         resource_source_index: u8,
     },
     /// EndTag — small tag 0x79. Emitted so callers can verify termination.
     EndTag,
     /// Any descriptor type we don't decode. Carries the raw tag byte and payload.
-    Unknown { tag: u8, payload: Vec<u8> },
+    Unknown { tag: u8, payload: SharedVec<u8> },
 }
 
 /// Errors from resource template decoding.
@@ -270,7 +269,7 @@ pub struct PrtEntry {
     /// Interrupt pin: 0=INTA, 1=INTB, 2=INTC, 3=INTD.
     pub pin: u8,
     /// Named interrupt source (e.g. "\\_SB.LNKB"). None when the source field was integer 0.
-    pub source: Option<String>,
+    pub source: Option<SharedString>,
     /// When source is None, this is the GSI directly. When source is Some, it is the
     /// source index within the named link device.
     pub source_index: u32,
@@ -285,8 +284,8 @@ pub struct PrtEntry {
 /// `Err(Truncated)` if the buffer is exhausted before `EndTag`. Unknown
 /// descriptor types are pushed as `Unknown { tag, payload }` and decoding
 /// continues.
-pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, ResourceError> {
-    let mut items: Vec<ResourceItem> = Vec::new();
+pub fn decode_resource_template(buf: &[u8]) -> Result<SharedVec<ResourceItem>, ResourceError> {
+    let mut items: SharedVec<ResourceItem> = shared_vec();
     let mut pos = 0usize;
 
     loop {
@@ -328,7 +327,7 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
                     if payload_len < 2 {
                         items.push(ResourceItem::Unknown {
                             tag,
-                            payload: payload.to_vec(),
+                            payload: shared_bytes(payload),
                         });
                     } else {
                         let mask = u16::from_le_bytes([payload[0], payload[1]]);
@@ -345,7 +344,7 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
                     if payload_len < 2 {
                         items.push(ResourceItem::Unknown {
                             tag,
-                            payload: payload.to_vec(),
+                            payload: shared_bytes(payload),
                         });
                     } else {
                         items.push(ResourceItem::Dma {
@@ -359,7 +358,7 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
                     if payload_len < 7 {
                         items.push(ResourceItem::Unknown {
                             tag,
-                            payload: payload.to_vec(),
+                            payload: shared_bytes(payload),
                         });
                     } else {
                         let info = payload[0];
@@ -381,7 +380,7 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
                     if payload_len < 3 {
                         items.push(ResourceItem::Unknown {
                             tag,
-                            payload: payload.to_vec(),
+                            payload: shared_bytes(payload),
                         });
                     } else {
                         let base = u16::from_le_bytes([payload[0], payload[1]]);
@@ -394,7 +393,7 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
                     if payload_len < 5 {
                         items.push(ResourceItem::Unknown {
                             tag,
-                            payload: payload.to_vec(),
+                            payload: shared_bytes(payload),
                         });
                     } else {
                         items.push(ResourceItem::FixedDma {
@@ -407,7 +406,7 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
                 _ => {
                     items.push(ResourceItem::Unknown {
                         tag,
-                        payload: payload.to_vec(),
+                        payload: shared_bytes(payload),
                     });
                 }
             }
@@ -435,7 +434,7 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
                     if payload_len < 9 {
                         items.push(ResourceItem::Unknown {
                             tag,
-                            payload: payload.to_vec(),
+                            payload: shared_bytes(payload),
                         });
                     } else {
                         items.push(ResourceItem::Memory24 {
@@ -452,7 +451,7 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
                     if payload_len < 17 {
                         items.push(ResourceItem::Unknown {
                             tag,
-                            payload: payload.to_vec(),
+                            payload: shared_bytes(payload),
                         });
                     } else {
                         let info = payload[0];
@@ -482,7 +481,7 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
                     if payload_len < 9 {
                         items.push(ResourceItem::Unknown {
                             tag,
-                            payload: payload.to_vec(),
+                            payload: shared_bytes(payload),
                         });
                     } else {
                         let info = payload[0];
@@ -498,7 +497,7 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
                     if payload_len < 26 {
                         items.push(ResourceItem::Unknown {
                             tag,
-                            payload: payload.to_vec(),
+                            payload: shared_bytes(payload),
                         });
                     } else {
                         let kind = payload[0];
@@ -545,7 +544,7 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
                     if payload_len < 43 {
                         items.push(ResourceItem::Unknown {
                             tag,
-                            payload: payload.to_vec(),
+                            payload: shared_bytes(payload),
                         });
                     } else {
                         let kind = payload[0];
@@ -620,7 +619,7 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
                     if payload_len < 13 {
                         items.push(ResourceItem::Unknown {
                             tag,
-                            payload: payload.to_vec(),
+                            payload: shared_bytes(payload),
                         });
                     } else {
                         items.push(ResourceItem::AddressSpace16 {
@@ -642,7 +641,7 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
                     if payload_len < 53 {
                         items.push(ResourceItem::Unknown {
                             tag,
-                            payload: payload.to_vec(),
+                            payload: shared_bytes(payload),
                         });
                     } else {
                         items.push(ResourceItem::ExtendedAddressSpace {
@@ -666,7 +665,7 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
                     if payload_len < 2 {
                         items.push(ResourceItem::Unknown {
                             tag,
-                            payload: payload.to_vec(),
+                            payload: shared_bytes(payload),
                         });
                     } else {
                         let flags = payload[0];
@@ -674,10 +673,10 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
                         if payload_len < 2 + count * 4 {
                             items.push(ResourceItem::Unknown {
                                 tag,
-                                payload: payload.to_vec(),
+                                payload: shared_bytes(payload),
                             });
                         } else {
-                            let mut gsis = Vec::with_capacity(count);
+                            let mut gsis = shared_vec();
                             for i in 0..count {
                                 let off = 2 + i * 4;
                                 gsis.push(u32::from_le_bytes([
@@ -710,7 +709,7 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
                 _ => {
                     items.push(ResourceItem::Unknown {
                         tag,
-                        payload: payload.to_vec(),
+                        payload: shared_bytes(payload),
                     });
                 }
             }
@@ -745,7 +744,7 @@ fn decode_gpio_connection(tag: u8, payload: &[u8]) -> ResourceItem {
     if payload.len() < 20 {
         return ResourceItem::Unknown {
             tag,
-            payload: payload.to_vec(),
+            payload: shared_bytes(payload),
         };
     }
     // payload[0] = Revision ID
@@ -773,7 +772,7 @@ fn decode_gpio_connection(tag: u8, payload: &[u8]) -> ResourceItem {
     } else {
         payload.len()
     };
-    let mut pins = Vec::new();
+    let mut pins = shared_vec();
     if pin_off <= payload.len() && pin_end <= payload.len() && pin_end >= pin_off {
         let pin_bytes = &payload[pin_off..pin_end];
         for chunk in pin_bytes.chunks_exact(2) {
@@ -785,9 +784,9 @@ fn decode_gpio_connection(tag: u8, payload: &[u8]) -> ResourceItem {
     let resource_source = if res_src_name_off_desc != 0 && res_off < payload.len() {
         let tail = &payload[res_off..];
         let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-        String::from_utf8_lossy(&tail[..end]).into_owned()
+        SharedString::from_utf8_lossy(&tail[..end])
     } else {
-        String::new()
+        SharedString::new()
     };
 
     match conn_type {
@@ -813,7 +812,7 @@ fn decode_gpio_connection(tag: u8, payload: &[u8]) -> ResourceItem {
         },
         _ => ResourceItem::Unknown {
             tag,
-            payload: payload.to_vec(),
+            payload: shared_bytes(payload),
         },
     }
 }
@@ -826,7 +825,7 @@ fn decode_serial_bus(tag: u8, payload: &[u8]) -> ResourceItem {
     if payload.len() < 9 {
         return ResourceItem::Unknown {
             tag,
-            payload: payload.to_vec(),
+            payload: shared_bytes(payload),
         };
     }
     // payload[0] = Revision ID
@@ -844,7 +843,7 @@ fn decode_serial_bus(tag: u8, payload: &[u8]) -> ResourceItem {
     if type_data_end > payload.len() {
         return ResourceItem::Unknown {
             tag,
-            payload: payload.to_vec(),
+            payload: shared_bytes(payload),
         };
     }
 
@@ -856,7 +855,7 @@ fn decode_serial_bus(tag: u8, payload: &[u8]) -> ResourceItem {
         .iter()
         .position(|&b| b == 0)
         .unwrap_or(res_src_bytes.len());
-    let resource_source = String::from_utf8_lossy(&res_src_bytes[..end]).into_owned();
+    let resource_source = SharedString::from_utf8_lossy(&res_src_bytes[..end]);
 
     let td = &payload[type_data_start..type_data_end];
     match bus_type {
@@ -866,7 +865,7 @@ fn decode_serial_bus(tag: u8, payload: &[u8]) -> ResourceItem {
             if type_data_len < 6 {
                 return ResourceItem::Unknown {
                     tag,
-                    payload: payload.to_vec(),
+                    payload: shared_bytes(payload),
                 };
             }
             let connection_speed = u32::from_le_bytes([td[0], td[1], td[2], td[3]]);
@@ -887,7 +886,7 @@ fn decode_serial_bus(tag: u8, payload: &[u8]) -> ResourceItem {
             if type_data_len < 9 {
                 return ResourceItem::Unknown {
                     tag,
-                    payload: payload.to_vec(),
+                    payload: shared_bytes(payload),
                 };
             }
             let connection_speed = u32::from_le_bytes([td[0], td[1], td[2], td[3]]);
@@ -915,7 +914,7 @@ fn decode_serial_bus(tag: u8, payload: &[u8]) -> ResourceItem {
             if type_data_len < 10 {
                 return ResourceItem::Unknown {
                     tag,
-                    payload: payload.to_vec(),
+                    payload: shared_bytes(payload),
                 };
             }
             let baud_rate = u32::from_le_bytes([td[0], td[1], td[2], td[3]]);
@@ -946,7 +945,7 @@ fn decode_serial_bus(tag: u8, payload: &[u8]) -> ResourceItem {
         }
         _ => ResourceItem::Unknown {
             tag,
-            payload: payload.to_vec(),
+            payload: shared_bytes(payload),
         },
     }
 }
@@ -956,7 +955,7 @@ fn decode_pin_function(_tag: u8, payload: &[u8]) -> ResourceItem {
     if payload.len() < 18 {
         return ResourceItem::Unknown {
             tag: 0x0D,
-            payload: payload.to_vec(),
+            payload: shared_bytes(payload),
         };
     }
     // Layout per ACPI 6.5 §6.4.3.8.5:
@@ -985,7 +984,7 @@ fn decode_pin_function(_tag: u8, payload: &[u8]) -> ResourceItem {
     } else {
         payload.len()
     };
-    let mut pins = Vec::new();
+    let mut pins = shared_vec();
     let mut p = pin_off;
     while p + 2 <= pin_end {
         pins.push(u16::from_le_bytes([payload[p], payload[p + 1]]));
@@ -994,9 +993,9 @@ fn decode_pin_function(_tag: u8, payload: &[u8]) -> ResourceItem {
     let resource_source = if res_src_off < payload.len() {
         let tail = &payload[res_src_off..];
         let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-        String::from_utf8_lossy(&tail[..end]).into_owned()
+        SharedString::from_utf8_lossy(&tail[..end])
     } else {
-        String::new()
+        SharedString::new()
     };
     ResourceItem::PinFunction {
         shared: flags & 0x1 != 0,
@@ -1013,7 +1012,7 @@ fn decode_pin_config(_tag: u8, payload: &[u8]) -> ResourceItem {
     if payload.len() < 18 {
         return ResourceItem::Unknown {
             tag: 0x0F,
-            payload: payload.to_vec(),
+            payload: shared_bytes(payload),
         };
     }
     // Layout per ACPI 6.5 §6.4.3.8.6:
@@ -1037,7 +1036,7 @@ fn decode_pin_config(_tag: u8, payload: &[u8]) -> ResourceItem {
     } else {
         payload.len()
     };
-    let mut pins = Vec::new();
+    let mut pins = shared_vec();
     let mut p = pin_off;
     while p + 2 <= pin_end {
         pins.push(u16::from_le_bytes([payload[p], payload[p + 1]]));
@@ -1046,9 +1045,9 @@ fn decode_pin_config(_tag: u8, payload: &[u8]) -> ResourceItem {
     let resource_source = if res_src_off < payload.len() {
         let tail = &payload[res_src_off..];
         let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-        String::from_utf8_lossy(&tail[..end]).into_owned()
+        SharedString::from_utf8_lossy(&tail[..end])
     } else {
-        String::new()
+        SharedString::new()
     };
     ResourceItem::PinConfig {
         shared: flags & 0x1 != 0,
@@ -1071,8 +1070,8 @@ fn decode_pin_config(_tag: u8, payload: &[u8]) -> ResourceItem {
 /// 2. Pin (integer) — 0=INTA, 1=INTB, 2=INTC, 3=INTD.
 /// 3. Source — `Value::Integer(0)` (no named source) or `Value::String(s)`.
 /// 4. Source Index (integer).
-pub fn decode_prt(items: &[crate::Value]) -> Result<Vec<PrtEntry>, ResourceError> {
-    let mut entries = Vec::with_capacity(items.len());
+pub fn decode_prt(items: &[crate::Value]) -> Result<SharedVec<PrtEntry>, ResourceError> {
+    let mut entries = shared_vec();
 
     for item in items {
         let inner = match item {

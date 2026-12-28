@@ -32,6 +32,13 @@ declines to the storage SDHCI driver.
 
 ## 3. Public interface
 
+Domain scoping (#4011 S4): the SDHCI host's ADMA table and bounce
+buffer label `DomainId::HOST` (4) — host transport carrying any
+function driver's payload (wifi today); payload copies in/out at
+the host seam keep the caller's buffers in the caller's domain.
+SDIO host is built-in only (no module `target_domain`) and installs
+no IRQ handler; transfers are synchronous in the caller's context.
+
 - `pio::HostIdentity { address: BusAddr, id: DeviceId }` exposes immutable host
   facts captured by its exclusive owner. `Registers::host_identity`,
   `Controller::host_identity` and `Card::host_identity` return them without I/O

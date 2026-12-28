@@ -2793,7 +2793,7 @@ fn sdw_link_mask() -> u32 {
     let mut paths: Vec<alloc::string::String> = Vec::new();
     narf_aml::for_each_device(|node| {
         if node.path.ends_with(".SNDW") {
-            paths.push(node.path.clone());
+            paths.push(node.path.to_string());
         }
     });
     let mut mask = 0;

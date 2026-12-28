@@ -253,7 +253,7 @@ fn smoke_irq_handler_runs_unlocked() -> TestResult {
     static VECTOR: AtomicU8 = AtomicU8::new(0);
     fn handler(_cookie: u64) -> crate::dispatch::IrqStatus {
         let names = crate::dispatch::installed_handler_names(VECTOR.load(Ordering::Acquire));
-        if names.iter().any(|n| *n == "unlocked-probe") {
+        if names.contains(&"unlocked-probe") {
             SAW_SELF.store(true, Ordering::Release);
         }
         crate::dispatch::IrqStatus::Handled

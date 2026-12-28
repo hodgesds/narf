@@ -173,7 +173,7 @@ impl VirtioVideoPci {
             return Err(VirtioPciError::InvalidArgument);
         }
         let cq_size = queue_depth(&common, COMMANDQ, 16)?;
-        let commandq_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let commandq_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_2)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let cq_layout = VirtqueueLayout::new(cq_size, commandq_buf.dma_addr().raw())
             .ok_or(VirtioPciError::QueueTooSmall)?;
@@ -182,7 +182,7 @@ impl VirtioVideoPci {
         // Eventq is set up so the device sees both queues; no
         // buffers are posted until an event consumer exists.
         let eq_size = queue_depth(&common, EVENTQ, 16)?;
-        let eventq_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let eventq_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_2)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let eq_layout = VirtqueueLayout::new(eq_size, eventq_buf.dma_addr().raw())
             .ok_or(VirtioPciError::QueueTooSmall)?;
@@ -220,7 +220,7 @@ impl VirtioVideoPci {
         let resp_len = self.max_caps_length as usize;
         let _gate = ReqGate::acquire(&self.req_gate);
         let scratch =
-            narf_io::dma_alloc_coherent(&self.dma, (64 + resp_len).max(4096), DomainId::DRIVER_0)
+            narf_io::dma_alloc_coherent(&self.dma, (64 + resp_len).max(4096), DomainId::DRIVER_2)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
         let base = scratch.dma_addr().raw();
         // SAFETY: scratch is ours; request at +0, response at +64

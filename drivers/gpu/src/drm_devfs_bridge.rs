@@ -377,16 +377,22 @@ impl Drop for DriCardFile {
                 // master's first transaction consume the same pending marker
                 // under this session, so stale close work cannot restore over
                 // a replacement master's already committed primary/color.
-                let _ = narf_scheduler::spawn_stackful(async move {
-                    let Ok(mut session) = display.session().await else {
-                        return;
-                    };
-                    let _ = crate::drm_ioctl_bridge::intel_kms_restore_released_master(
-                        &mut session,
-                        &mode,
-                    )
-                    .await;
-                });
+                // Declared DRIVER_2 (#4011 S4): KMS restore is
+                // graphics-family state; the mode snapshot crosses
+                // by value and completions are by value/atomic.
+                let _ = narf_scheduler::spawn_stackful_in_domain(
+                    async move {
+                        let Ok(mut session) = display.session().await else {
+                            return;
+                        };
+                        let _ = crate::drm_ioctl_bridge::intel_kms_restore_released_master(
+                            &mut session,
+                            &mode,
+                        )
+                        .await;
+                    },
+                    narf_lib::id::DomainId::DRIVER_2,
+                );
             }
         }
         #[cfg(not(feature = "intel"))]

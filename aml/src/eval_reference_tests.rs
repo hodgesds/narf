@@ -104,9 +104,9 @@ fn battery_package_arguments_keep_identity() -> TestResult {
             return Err("GBIX result type");
         };
         if info.len() != 20
-            || info[16] != Value::Buffer(model.to_vec())
-            || info[17] != Value::Buffer(b"    7\0".to_vec())
-            || info[18] != Value::Buffer(b"LION\0".to_vec())
+            || info[16] != Value::Buffer(crate::shared::shared_bytes(&model))
+            || info[17] != Value::Buffer(crate::shared::shared_bytes(b"    7\0"))
+            || info[18] != Value::Buffer(crate::shared::shared_bytes(b"LION\0"))
         {
             return Err("GBIX lost package/string mutation or Buffer target conversion");
         }
@@ -114,12 +114,12 @@ fn battery_package_arguments_keep_identity() -> TestResult {
             return Err("named package snapshot stale");
         }
         if crate::eval::evaluate_method_value("\\_BST", &[]).ok()
-            != Some(Value::Package(alloc::vec![
+            != Some(Value::Package(crate::shared::shared_vec_of([
                 Value::Integer(2),
                 Value::Integer(50),
                 Value::Integer(100),
-                Value::Integer(0)
-            ]))
+                Value::Integer(0),
+            ])))
         {
             return Err("GBST argument package was copied");
         }
@@ -159,10 +159,10 @@ fn buffer_package_references_and_replacement() -> TestResult {
         code.extend(ret);
         body.extend(method(b"REFS", 0, &code));
         parse(&body)?;
-        let expected = Value::Package(alloc::vec![
-            Value::Buffer(alloc::vec![7, 0, 0, 0]),
-            Value::Buffer(alloc::vec![5, 0xff])
-        ]);
+        let expected = Value::Package(crate::shared::shared_vec_of([
+            Value::Buffer(crate::shared::shared_bytes(&[7, 0, 0, 0])),
+            Value::Buffer(crate::shared::shared_bytes(&[5, 0xff])),
+        ]));
         if crate::eval::evaluate_method_value("\\REFS", &[]).ok() != Some(expected) {
             return Err("named Buffer/nested Package reference identity");
         }
@@ -176,10 +176,10 @@ fn buffer_package_references_and_replacement() -> TestResult {
         code.extend(data_package(&[b"POLD".to_vec(), alloc::vec![0x83, 0x60]]));
         old.extend(method(b"OLDI", 0, &code));
         parse(&old)?;
-        let expected = Value::Package(alloc::vec![
-            Value::Package(alloc::vec![Value::Integer(8)]),
-            Value::Integer(9)
-        ]);
+        let expected = Value::Package(crate::shared::shared_vec_of([
+            Value::Package(crate::shared::shared_vec_of([Value::Integer(8)])),
+            Value::Integer(9),
+        ]));
         if crate::eval::evaluate_method_value("\\OLDI", &[]).ok() != Some(expected) {
             return Err("Index followed replacement Name instead of old package");
         }
@@ -208,11 +208,11 @@ fn local_store_copy_and_explicit_argument_reference() -> TestResult {
         ]));
         body.extend(method(b"LCOP", 0, &code));
         parse(&body)?;
-        let expected = Value::Package(alloc::vec![
+        let expected = Value::Package(crate::shared::shared_vec_of([
             Value::Integer(42),
-            Value::Buffer(alloc::vec![2, 3]),
-            Value::Buffer(alloc::vec![9, 3])
-        ]);
+            Value::Buffer(crate::shared::shared_bytes(&[2, 3])),
+            Value::Buffer(crate::shared::shared_bytes(&[9, 3])),
+        ]));
         if crate::eval::evaluate_method_value("\\LCOP", &[]).ok() != Some(expected) {
             return Err("Local Store copy or explicit Arg reference semantics");
         }
@@ -226,7 +226,7 @@ kernel_test_in!(
 
 fn index_targets_consume_extent_and_fail_closed() -> TestResult {
     let mut state = super::EvalState::new(&[]);
-    state.set_local(0, super::Value::buffer(alloc::vec![0]));
+    state.set_local(0, super::Value::buffer(crate::shared::shared_bytes(&[0])));
     for (bytes, error, extent) in [
         (
             alloc::vec![0x88, 0x60, 0x0a, 2, 0, 0xa3],
@@ -244,7 +244,7 @@ fn index_targets_consume_extent_and_fail_closed() -> TestResult {
             return TestResult::Fail("Index target error lost cursor extent");
         }
     }
-    if state.local(0).snapshot().ok() != Some(Value::Buffer(alloc::vec![0])) {
+    if state.local(0).snapshot().ok() != Some(Value::Buffer(crate::shared::shared_bytes(&[0]))) {
         return TestResult::Fail("failed Index target modified data");
     }
     TestResult::Pass
@@ -362,7 +362,8 @@ fn return_resolves_frame_slots_and_retains_index_descriptors() -> TestResult {
         {
             return Err("Return retained a dead Local/Arg slot");
         }
-        if crate::eval::evaluate_method_value("\\RCAL", &[]) != Ok(Value::Buffer(alloc::vec![1, 9]))
+        if crate::eval::evaluate_method_value("\\RCAL", &[])
+            != Ok(Value::Buffer(crate::shared::shared_bytes(&[1, 9])))
         {
             return Err("Return eagerly dereferenced a live Index descriptor");
         }
@@ -424,13 +425,13 @@ fn declared_package_extent_survives_namespace_and_argument_paths() -> TestResult
             return Err("partial package snapshot missing");
         };
         if node.value
-            != Some(crate::NameValue::Package(
-                alloc::vec![crate::NameValue::Uninitialized; 4],
-            ))
+            != Some(crate::NameValue::Package(crate::shared::shared_vec_of(
+                core::iter::repeat_n(crate::NameValue::Uninitialized, 4),
+            )))
         {
             return Err("partial package namespace snapshot fabricated initialized values");
         }
-        let expected = Value::Package((10..14).map(Value::Integer).collect());
+        let expected = Value::Package(crate::shared::shared_vec_of((10..14).map(Value::Integer)));
         if crate::eval::evaluate_method_value("\\STAT", &[]) != Ok(expected.clone())
             || crate::eval::evaluate_object("\\BT0P", &[]) != Ok(expected.clone())
             || crate::eval::evaluate_method_value("\\RUNT", &[Value::Integer(4)]) != Ok(expected)
@@ -464,19 +465,26 @@ fn declared_buffer_extent_supports_named_fields_and_runtime_literals() -> TestRe
         ]);
         body.extend(method(b"RBRT", 0, &code));
         parse(&body)?;
-        if crate::eval::evaluate_object("\\XX00", &[]) != Ok(Value::Buffer(alloc::vec![0; 3]))
+        if crate::eval::evaluate_object("\\XX00", &[])
+            != Ok(Value::Buffer(crate::shared::shared_bytes(&[0; 3])))
             || crate::eval::evaluate_method_value("\\ACRD", &[])
-                != Ok(Value::Buffer(alloc::vec![0x34, 0x12, 7]))
+                != Ok(Value::Buffer(crate::shared::shared_bytes(&[0x34, 0x12, 7])))
             || crate::eval::evaluate_method_value("\\RBRT", &[])
-                != Ok(Value::Buffer(alloc::vec![0, 0, 9]))
+                != Ok(Value::Buffer(crate::shared::shared_bytes(&[0, 0, 9])))
         {
             return Err("declared Buffer length lost through Name/BufferField/runtime path");
         }
         // A longer initializer wins over the declared length, as in ACPICA.
         for (encoded, expected) in [
-            (package(0x11, &[0x0a, 4, 1, 2]), alloc::vec![1, 2, 0, 0]),
-            (package(0x11, &[0x0a, 1, 1, 2, 3]), alloc::vec![1, 2, 3]),
-            (package(0x11, &[0]), alloc::vec![]),
+            (
+                package(0x11, &[0x0a, 4, 1, 2]),
+                crate::shared::shared_bytes(&[1, 2, 0, 0]),
+            ),
+            (
+                package(0x11, &[0x0a, 1, 1, 2, 3]),
+                crate::shared::shared_bytes(&[1, 2, 3]),
+            ),
+            (package(0x11, &[0]), crate::shared::shared_bytes(&[])),
         ] {
             if crate::eval::decode_value(&encoded) != Ok(Value::Buffer(expected)) {
                 return Err("Buffer max(declared, initializer) extent");
@@ -505,7 +513,9 @@ fn declared_extents_are_bounded_and_do_not_consume_siblings() -> TestResult {
         || crate::eval::decode_value(&[0x12, 9, 4]) != Err(AmlError::Truncated)
         || crate::eval::decode_value(&[0x12, 2, 1]) != Err(AmlError::UninitializedElement)
         || crate::eval::decode_value(&package(0x12, &[1, 0x0a, 7, 0x0a, 9]))
-            != Ok(Value::Package(alloc::vec![Value::Integer(7)]))
+            != Ok(Value::Package(crate::shared::shared_vec_of([
+                Value::Integer(7),
+            ])))
     {
         return TestResult::Fail("malformed/partial/truncated aggregate handling");
     }
@@ -566,8 +576,8 @@ const CDW1: &[u8; 4] = b"CDW1";
 const CDW2: &[u8; 4] = b"CDW2";
 const CDW3: &[u8; 4] = b"CDW3";
 
-fn dwords(values: [u32; 3]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+fn dwords(values: [u32; 3]) -> crate::shared::SharedVec<u8> {
+    crate::shared::shared_vec_of(values.iter().flat_map(|v| v.to_le_bytes()))
 }
 
 fn osc_writes_through_arg3_and_returns_it() -> TestResult {
@@ -613,7 +623,7 @@ fn osc_writes_through_arg3_and_returns_it() -> TestResult {
 
         let expected = Value::Buffer(dwords([0x10, 0x1f, 0x1d]));
         let args = [
-            Value::Buffer(alloc::vec![0; 16]),
+            Value::Buffer(crate::shared::shared_bytes(&[0; 16])),
             Value::Integer(1),
             Value::Integer(3),
             Value::Buffer(dwords([0, 0x1f, 0xff])),
@@ -688,14 +698,16 @@ fn local_and_call_result_fields_bind_their_buffer() -> TestResult {
         parse(&body)?;
 
         if crate::eval::evaluate_method_value("\\LOCF", &[])
-            != Ok(Value::Buffer(alloc::vec![0x11, 0xef, 0xbe, 0x44]))
+            != Ok(Value::Buffer(crate::shared::shared_bytes(&[
+                0x11, 0xef, 0xbe, 0x44,
+            ])))
         {
             return Err("Local buffer field store not visible through the Local");
         }
         if crate::eval::evaluate_method_value("\\MCSR", &[]) != Ok(Value::Integer(0x0403_0201)) {
             return Err("field over a method call result");
         }
-        let mut wide = alloc::vec![0x0f, 0xf0, 0, 0, 0, 0, 0, 0, 0x5a, 0xff];
+        let mut wide = crate::shared::shared_bytes(&[0x0f, 0xf0, 0, 0, 0, 0, 0, 0, 0x5a, 0xff]);
         let result = crate::eval::evaluate_method_value("\\CFLD", &[Value::Buffer(wide.clone())]);
         wide[0] = 0xbf;
         wide[1] = 0xfa;
@@ -751,7 +763,9 @@ fn arg_field_reads_later_buffer_stores() -> TestResult {
         {
             return Err("Arg field did not read later stores to its buffer");
         }
-        if crate::read_name_as_buffer("\\SBUF") != Some(alloc::vec![0x78, 0x56, 0x34, 0x9a]) {
+        if crate::read_name_as_buffer("\\SBUF")
+            != Some(crate::shared::shared_bytes(&[0x78, 0x56, 0x34, 0x9a]))
+        {
             return Err("named Buffer passed as Arg0 lost the callee's store");
         }
         if crate::find_node("\\SRD1.SFLD").is_some() {
@@ -796,7 +810,7 @@ fn arg_field_past_buffer_end_is_an_error() -> TestResult {
         body.extend(method(b"PART", 1, &code));
         parse(&body)?;
 
-        let four = [Value::Buffer(alloc::vec![1, 2, 3, 4])];
+        let four = [Value::Buffer(crate::shared::shared_bytes(&[1, 2, 3, 4]))];
         if crate::eval::evaluate_method_value("\\FITS", &four) != Ok(Value::Integer(0x0403_0201)) {
             return Err("a field that exactly fits the buffer");
         }
@@ -818,7 +832,9 @@ fn arg_field_past_buffer_end_is_an_error() -> TestResult {
             return Err("failed method left a field node behind");
         }
         // A non-Buffer source that cannot convert is AE_AML_OPERAND_TYPE.
-        let package = [Value::Package(alloc::vec![Value::Integer(0); 4])];
+        let package = [Value::Package(crate::shared::shared_vec_of(
+            core::iter::repeat_n(Value::Integer(0), 4),
+        ))];
         if crate::eval::evaluate_method_value("\\FITS", &package) != Err(AmlError::TypeMismatch) {
             return Err("Package source accepted as a buffer");
         }
@@ -852,7 +868,7 @@ fn recursive_field_creation_does_not_rebind_the_outer_frame() -> TestResult {
         code.push(0xa4);
         code.extend_from_slice(b"RFLD");
         parse(&method(b"RECU", 2, &code))?;
-        let arg = Value::Buffer(alloc::vec![0x11]);
+        let arg = Value::Buffer(crate::shared::shared_bytes(&[0x11]));
         if crate::eval::evaluate_method_value("\\RECU", &[arg.clone(), Value::Integer(0)])
             != Ok(Value::Integer(0x11))
         {

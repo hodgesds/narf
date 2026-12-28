@@ -48,6 +48,13 @@ The shared snapshot cache and its lifetime are NARF policy. -->
 
 ## 3. Public interface
 
+Domain scoping (#4011 S4): the power monitor is declared in the
+ACPI domain (key 7); cooling callbacks nest their device domain
+(hwmon DRIVER_3, iwlwifi DRIVER_0, ACPI fans/devfreq ACPI) and
+critical thermal shutdown nests a FRAME crossing. AML evaluation
+nests ACPI whoever called it, with namespace/result allocation on
+the shared seam.
+
 `battery::enumerate()` lists every device whose `_HID` is one of
 `battery::BATTERY_HIDS` (`PNP0C0A`, and `MSHW0146` for the Surface Go 3),
 as Linux `battery_device_ids`; the sysfs bridge, the notify handlers and the

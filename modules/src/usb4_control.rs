@@ -34,10 +34,10 @@ fn handshake(uuid: [u8; 16], caps: &[u32]) -> Option<Vec<u32>> {
         let value = narf_aml::eval::evaluate_method(
             "\\_SB._OSC",
             &[
-                Value::Buffer(uuid.to_vec()),
+                Value::Buffer(narf_aml::shared_bytes(&uuid)),
                 Value::Integer(1),
                 Value::Integer(caps.len() as u64),
-                Value::Buffer(bytes),
+                Value::Buffer(narf_aml::shared_bytes(&bytes)),
             ],
         )
         .ok()?;

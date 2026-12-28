@@ -32,7 +32,6 @@ mod tests;
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_aml::Value;
@@ -357,7 +356,7 @@ pub(crate) fn line(s: &str) -> String {
 }
 
 /// The element of a package, if the object is one.
-pub(crate) fn package(obj: &Value) -> Option<&Vec<Value>> {
+pub(crate) fn package(obj: &Value) -> Option<&narf_aml::SharedVec<Value>> {
     match obj {
         Value::Package(p) => Some(p),
         _ => None,

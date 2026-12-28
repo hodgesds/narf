@@ -119,12 +119,24 @@ pub fn install_standard_domains() {
     register_domain("driver4", DomainId::DRIVER_4);
     register_domain("bpf", DomainId::BPF);
     register_domain("scratch", DomainId::SCRATCH);
+    // ACPI/platform/thermal (#4011 S4): key 7, reclaimed from the
+    // reserved-but-unused OBSERVE. Platform modules already
+    // declared `target_domain: "platform"` with no registered
+    // name to resolve it; both spellings land here.
+    register_domain("acpi", DomainId::ACPI);
+    register_domain("platform", DomainId::ACPI);
     // Named aliases for the common driver subsystems.
     register_domain("net", DomainId::DRIVER_0);
     register_domain("block", DomainId::DRIVER_1);
     register_domain("graphics", DomainId::DRIVER_2);
     register_domain("input", DomainId::DRIVER_3);
     register_domain("crypto", DomainId::DRIVER_4);
+    // Host/bus controllers (#4011 S4): key 4, reclaimed from the
+    // reserved-but-unused IPC (see `DomainId::HOST`). The
+    // Thunderbolt NHI module declares `target_domain: "host"`;
+    // USB host, SDIO and MEI are built-in only and label their
+    // transport DMA `HOST` directly.
+    register_domain("host", DomainId::HOST);
 }
 
 /// Resolve a domain name (from a manifest) to a DomainId, returning

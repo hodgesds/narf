@@ -426,7 +426,10 @@ pub fn __set_channel_for_test(id: u8, chan: Option<Arc<PccChannel>>) {
 
 /// Install the PCC OpRegion handler (Linux `acpi_init_pcc`).
 pub fn init() {
-    narf_aml::oregion::register_pcc_region_handler(region_handler);
+    narf_aml::oregion::register_pcc_region_handler_in_domain(
+        region_handler,
+        narf_lib::id::DomainId::ACPI,
+    );
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

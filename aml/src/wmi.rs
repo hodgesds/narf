@@ -190,7 +190,7 @@ pub struct WmiGuid {
     /// Raw 16-byte GUID in mixed-endian _WDG wire format.
     pub guid: [u8; 16],
     /// Absolute AML path of the PNP0C14 device that owns this GUID.
-    pub device_path: String,
+    pub device_path: crate::shared::SharedString,
     /// Two-char ASCII object identifier used in method names.
     pub object_id: [u8; 2],
     /// Instance count from _WDG.
@@ -313,7 +313,8 @@ pub struct WmiEvent {
 
 /// All WMI GUIDs enumerated from every `PNP0C14` device in the
 /// namespace. Populated by `enumerate_guids()`.
-static WMI_GUIDS: IrqSafeSpinLock<Vec<WmiGuid>> = IrqSafeSpinLock::new(Vec::new());
+static WMI_GUIDS: IrqSafeSpinLock<crate::shared::SharedVec<WmiGuid>> =
+    IrqSafeSpinLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
 
 // ── Event-handler registry (GUID → handler dispatcher) ────────────
 
@@ -327,7 +328,8 @@ struct WmiRegistration {
     handler: WmiEventHandler,
 }
 
-static WMI_HANDLERS: IrqSafeSpinLock<Vec<WmiRegistration>> = IrqSafeSpinLock::new(Vec::new());
+static WMI_HANDLERS: IrqSafeSpinLock<crate::shared::SharedVec<WmiRegistration>> =
+    IrqSafeSpinLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
 
 // ── Public API ─────────────────────────────────────────────────────
 
@@ -393,7 +395,7 @@ pub fn enumerate_guids() -> Vec<WmiGuid> {
 /// that ran `enumerate_guids()` at boot can call this lock-free
 /// (single reader at a time is fine given boot-sequential model).
 pub fn list_guids() -> Vec<WmiGuid> {
-    WMI_GUIDS.lock().clone()
+    WMI_GUIDS.lock().to_vec()
 }
 
 /// Invoke the AML method for a WMI GUID (the `WMxx` method on the
@@ -468,7 +470,7 @@ pub fn register_wmi_event_handler(guid: [u8; 16], handler: fn(notify_value: u64)
 /// Reference: Linux `wmi.c::acpi_wmi_notify_handler`.
 pub fn dispatch_wmi_event(guid: &[u8; 16], notify_value: u64) -> usize {
     // Find the device path for this GUID so we can evaluate _WED.
-    let device_path: Option<String> = {
+    let device_path: Option<crate::shared::SharedString> = {
         let g = WMI_GUIDS.lock();
         g.iter()
             .find(|wg| &wg.guid == guid)
@@ -531,7 +533,7 @@ pub fn query_block(guid: &WmiGuid, instance: u8) -> Result<Vec<u8>, WmiError> {
     // fabricated `Integer(0)` (then `NotABuffer`).
     let val = crate::eval::evaluate_method_value(&path, &args)?;
     match val {
-        crate::Value::Buffer(b) => Ok(b),
+        crate::Value::Buffer(b) => Ok(b.into_iter().collect()),
         _ => Err(WmiError::NotABuffer),
     }
 }
@@ -585,9 +587,9 @@ pub fn evaluate_method_input(
     }
     let path = guid.method_path().ok_or(WmiError::MethodNotFound)?;
     let arg = if guid.flags & WDG_FLAG_STRING != 0 {
-        crate::Value::String(String::from_utf8_lossy(input).into_owned())
+        crate::Value::String(crate::shared::SharedString::from_utf8_lossy(input))
     } else {
-        crate::Value::Buffer(input.to_vec())
+        crate::Value::Buffer(crate::shared::shared_bytes(input))
     };
     let args = [
         crate::Value::Integer(instance as u64),
@@ -609,7 +611,7 @@ pub fn set_block(guid: &WmiGuid, instance: u8, data: &[u8]) -> Result<(), WmiErr
         return Err(WmiError::BadInstance);
     }
     let path = guid.set_path().ok_or(WmiError::MethodNotFound)?;
-    let buf_arg = crate::Value::Buffer(data.to_vec());
+    let buf_arg = crate::Value::Buffer(crate::shared::shared_bytes(data));
     let args = [crate::Value::Integer(instance as u64), buf_arg];
     crate::eval::evaluate_method(&path, &args)?;
     Ok(())
@@ -622,7 +624,8 @@ struct LegacyRegistration {
     handler: fn(u64),
 }
 
-static LEGACY_HANDLERS: IrqSafeSpinLock<Vec<LegacyRegistration>> = IrqSafeSpinLock::new(Vec::new());
+static LEGACY_HANDLERS: IrqSafeSpinLock<crate::shared::SharedVec<LegacyRegistration>> =
+    IrqSafeSpinLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
 
 // ── Test helpers ───────────────────────────────────────────────────
 
@@ -661,7 +664,7 @@ pub fn __test_install_guid_multi(
 ) {
     WMI_GUIDS.lock().push(WmiGuid {
         guid,
-        device_path: String::from(device_path),
+        device_path: crate::shared::SharedString::from(device_path),
         object_id,
         instance_count,
         flags: WDG_FLAG_METHOD,

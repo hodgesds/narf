@@ -133,10 +133,10 @@ impl Ring {
             return Err(Error::Invalid);
         }
         let descriptors = dma
-            .alloc_coherent(4096, DomainId::DRIVER_0)
+            .alloc_coherent(4096, DomainId::HOST)
             .map_err(|_| Error::Allocation)?;
         let buffers = dma
-            .alloc_coherent(2 * COUNT * FRAME, DomainId::DRIVER_0)
+            .alloc_coherent(2 * COUNT * FRAME, DomainId::HOST)
             .map_err(|_| Error::Allocation)?;
         Ok(Self {
             dma,
@@ -230,11 +230,14 @@ impl Ring {
             intel: self.intel,
             pending: AtomicBool::new(false),
         });
-        dispatch::install_handler_named(
+        // Declared HOST (#4011 S4): the handler acks the NHI
+        // whose control ring labels HOST.
+        dispatch::install_handler_named_domain(
             vector,
             "usb4-ring0",
             Arc::as_ptr(&state) as u64,
             interrupt,
+            narf_lib::id::DomainId::HOST.raw(),
         );
         let mut route = IrqRoute {
             vector,

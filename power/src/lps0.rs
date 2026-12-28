@@ -211,7 +211,7 @@ impl Dsm for AmlDsm<'_> {
             uuid,
             revision,
             u64::from(function),
-            narf_aml::Value::Package(Vec::new()),
+            narf_aml::Value::Package(narf_aml::shared_vec()),
         )
         .ok()
     }

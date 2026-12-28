@@ -119,7 +119,7 @@ pub struct ActiveTripPoint {
     pub index: u8,
     pub milli_c: i32,
     /// The namespace paths `_ALx` lists, fans as a rule. Never empty.
-    pub devices: Vec<String>,
+    pub devices: narf_aml::SharedVec<narf_aml::SharedString>,
 }
 
 /// Processor device paths returned by `_PSL` (Passive cooling
@@ -260,7 +260,7 @@ impl ThermalZone {
     /// evaluate to a non-empty Package whose every element references a
     /// namespace object. Returns those objects' paths; `None` for anything
     /// else, which Linux logs as an evaluation failure.
-    fn reference_list(&self, leaf: &str) -> Option<Vec<String>> {
+    fn reference_list(&self, leaf: &str) -> Option<narf_aml::SharedVec<narf_aml::SharedString>> {
         // The strict evaluator returns a package element naming a
         // Processor or Device as that object's path.
         let Ok(narf_aml::Value::Package(items)) =
@@ -268,37 +268,38 @@ impl ThermalZone {
         else {
             return None;
         };
-        items
-            .into_iter()
-            .map(|item| match item {
-                narf_aml::Value::String(path) => Some(path),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-            .filter(|paths| !paths.is_empty())
+        let mut paths = narf_aml::shared_vec();
+        for item in items {
+            match item {
+                narf_aml::Value::String(path) => paths.push(path),
+                _ => return None,
+            }
+        }
+        (!paths.is_empty()).then_some(paths)
     }
 
     /// Return the list of processor device paths for passive cooling
     /// (`_PSL`), empty when it does not evaluate. ACPI 6.5 §11.4.12.
     pub fn passive_cooling_list(&self) -> PassiveCoolingList {
         PassiveCoolingList {
-            processors: self.reference_list("_PSL").unwrap_or_default(),
+            processors: self
+                .reference_list("_PSL")
+                .map(|paths| paths.iter().map(|p| p.to_string()).collect())
+                .unwrap_or_default(),
         }
     }
 
     /// The zone's active trip points (`acpi_thermal_get_trip_points`): `_AC0`,
     /// `_AC1`, … up to the first that is no temperature or whose `_ALx` lists
     /// no device.
-    pub fn active_trips(&self) -> Vec<ActiveTripPoint> {
-        (0..10u8)
-            .map_while(|index| {
-                Some(ActiveTripPoint {
-                    index,
-                    milli_c: self.active_trip_milli_c(index)?,
-                    devices: self.active_devices(index)?,
-                })
+    pub fn active_trips(&self) -> narf_aml::SharedVec<ActiveTripPoint> {
+        narf_aml::shared_vec_of((0..10u8).map_while(|index| {
+            Some(ActiveTripPoint {
+                index,
+                milli_c: self.active_trip_milli_c(index)?,
+                devices: self.active_devices(index)?,
             })
-            .collect()
+        }))
     }
 
     /// `get_active_temp`.
@@ -311,7 +312,7 @@ impl ThermalZone {
         }
     }
 
-    fn active_devices(&self, index: u8) -> Option<Vec<String>> {
+    fn active_devices(&self, index: u8) -> Option<narf_aml::SharedVec<narf_aml::SharedString>> {
         self.reference_list(&alloc::format!("_AL{index}"))
     }
 
@@ -505,14 +506,14 @@ pub fn classify(milli_c: i32, trips: &ThermalTripPoints) -> ActiveTrip {
 pub fn enumerate() -> Vec<ThermalZone> {
     let mut paths: Vec<String> = Vec::new();
     for_each_node_of_kind(NodeKind::ThermalZone, |n| {
-        paths.push(n.path.clone());
+        paths.push(n.path.to_string());
     });
     for node in find_all_devices_by_hid("PNP0C0F") {
         // Skip duplicates — a zone CAN have both forms (one declares
         // a ThermalZone(...) block, the other declares a Device(...)
         // with HID=PNP0C0F that contains the same methods).
-        if !paths.contains(&node.path) {
-            paths.push(node.path);
+        if !paths.iter().any(|p| p == &*node.path) {
+            paths.push(node.path.to_string());
         }
     }
     paths.into_iter().map(|path| ThermalZone { path }).collect()
@@ -571,8 +572,10 @@ use narf_time::timer::{jiffies, msecs_to_jiffies, round_jiffies_relative, HZ};
 /// One ACPI zone in the generic registry.
 #[derive(Clone, Debug)]
 struct Bridged {
-    /// The zone's ACPI path.
-    path: String,
+    /// The zone's ACPI path. Shared-seam (#4011 S4): the bridge
+    /// registry is written by the ACPI monitor and read by
+    /// notify/resume paths in other domains.
+    path: narf_aml::SharedString,
     /// Its generic registry id.
     id: u32,
     /// `_CRT`.
@@ -583,7 +586,7 @@ struct Bridged {
     /// Consecutive readings at or above `_CRT` so far.
     critical_streak: u8,
     /// The active trip points that are valid.
-    active: Vec<ActiveTripPoint>,
+    active: narf_aml::SharedVec<ActiveTripPoint>,
     /// The last reading (`tz->last_temp_dk`); `None` before the first and
     /// after a resume.
     last_reading: Option<i32>,
@@ -621,14 +624,19 @@ const NOTIFY_DEVICES: u64 = 0x82;
 impl Bridged {
     /// A zone just registered: it is checked at once
     /// (`thermal_zone_device_enable`).
-    fn new(path: String, id: u32, passive_trip: Option<i32>, delays: Delays) -> Self {
+    fn new(
+        path: narf_aml::SharedString,
+        id: u32,
+        passive_trip: Option<i32>,
+        delays: Delays,
+    ) -> Self {
         Self {
             path,
             id,
             critical_trip: None,
             critical: false,
             critical_streak: 0,
-            active: Vec::new(),
+            active: narf_aml::shared_vec(),
             last_reading: None,
             passive_trip,
             passive: false,
@@ -708,7 +716,8 @@ impl Delays {
 
 /// The bridged zones, held for the lifetime of the boot. The lock is for
 /// short copies: no AML is evaluated and no cooling device driven under it.
-static BRIDGE: IrqSafeSpinLock<AVec<Bridged>> = IrqSafeSpinLock::new(AVec::new());
+static BRIDGE: IrqSafeSpinLock<narf_aml::SharedVec<Bridged>> =
+    IrqSafeSpinLock::new(narf_aml::shared_vec());
 
 /// [`monitor`]'s waker, for a check asked for while it sleeps.
 static MONITOR_WAKER: IrqSafeSpinLock<Option<Waker>> = IrqSafeSpinLock::new(None);
@@ -759,6 +768,12 @@ fn record_sample(index: usize, milli_c: i32) -> bool {
         );
         // CONFIG_THERMAL_EMERGENCY_POWEROFF_DELAY_MS is 0 by default: the
         // orderly shutdown is not forced after a time.
+        // Orderly shutdown is a FRAME crossing out of the ACPI
+        // monitor: it reaches every subsystem, so it runs with
+        // FRAME-only rights and the displaced ACPI rights are
+        // restored if it returns.
+        let _scope =
+            narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::FRAME);
         crate::orderly::hw_protection_shutdown("Temperature too high", 0);
     }
     // Not under the bridge lock: this drives the fans, which is AML.
@@ -815,6 +830,9 @@ fn with_zone(index: usize, id: u32, f: impl FnOnce(&mut Bridged)) {
 /// when that changed. Not under the bridge lock: on amd-pstate this
 /// writes every policy's request on its own CPU.
 fn drive_processor_passive(level: u8) {
+    // Passive processor cooling is ACPI/power family: the caller
+    // (the ACPI-declared monitor, or a notify/resume path nested
+    // in ACPI) already holds the right domain; no crossing.
     if PROCESSOR_PASSIVE_LEVEL.swap(level, Ordering::AcqRel) != level {
         #[cfg(target_arch = "x86_64")]
         crate::cpufreq::processor_passive_cooling(level);
@@ -873,7 +891,7 @@ pub fn register_with_generic_registry(cap: &Cap<generic::Thermal, Grant>) -> usi
                 let bridged = Bridged {
                     critical_trip,
                     active,
-                    ..Bridged::new(zone.path.clone(), id, passive_trip, delays)
+                    ..Bridged::new(zone.path.as_str().into(), id, passive_trip, delays)
                 };
                 BRIDGE.lock().push(bridged);
                 narf_aml::sync::register_notify_handler(&zone.path, thermal_notify);
@@ -947,7 +965,7 @@ fn wake_monitor() {
 /// its value.
 fn update_trips(index: usize, bridged: &Bridged) {
     let zone = ThermalZone {
-        path: bridged.path.clone(),
+        path: bridged.path.to_string(),
     };
     let mut passive_trip = bridged.passive_trip;
     let mut active = bridged.active.clone();
@@ -964,7 +982,9 @@ fn update_trips(index: usize, bridged: &Bridged) {
     if bridged.devices_changed {
         passive_trip = passive_trip.filter(|_| zone.reference_list("_PSL").is_some());
         active.retain_mut(|trip| {
-            trip.devices = zone.active_devices(trip.index).unwrap_or_default();
+            trip.devices = zone
+                .active_devices(trip.index)
+                .unwrap_or_else(narf_aml::shared_vec);
             !trip.devices.is_empty()
         });
     }
@@ -998,7 +1018,9 @@ fn check_zone(index: usize) -> bool {
         update_trips(index, &bridged);
     }
     let id = bridged.id;
-    let zone = ThermalZone { path: bridged.path };
+    let zone = ThermalZone {
+        path: bridged.path.to_string(),
+    };
     match zone.temperature_c_milli() {
         Ok(milli_c) => {
             let taken = record_sample(index, milli_c);
@@ -1517,15 +1539,20 @@ mod tests {
             .map_err(|_| "zone registration")?;
         // The paths name no AML object: `sample_all` reads no `_TMP`, and
         // each zone keeps the level its last reading asked for.
-        *BRIDGE.lock() = alloc::vec![
-            Bridged::new(String::from("\\TZR0"), placeholder, None, Delays::default(),),
+        *BRIDGE.lock() = narf_aml::shared_vec_of([
             Bridged::new(
-                String::from("\\TZR1"),
+                narf_aml::SharedString::from("\\TZR0"),
+                placeholder,
+                None,
+                Delays::default(),
+            ),
+            Bridged::new(
+                narf_aml::SharedString::from("\\TZR1"),
                 cpu_zone,
                 Some(80_000),
                 Delays::default(),
             ),
-        ];
+        ]);
         let reading = |index: usize, milli_c: i32| {
             let taken = record_sample(index, milli_c);
             sample_all();
@@ -1566,14 +1593,14 @@ mod tests {
     }
 
     fn smoke_acpi_thermal_processor_cooling_follows_bound_zones() -> TestResult {
-        let saved = core::mem::take(&mut *BRIDGE.lock());
+        let saved = core::mem::replace(&mut *BRIDGE.lock(), narf_aml::shared_vec());
         generic::__test_reset();
         generic::init();
         // Start from released processors, whatever ran before.
         PROCESSOR_PASSIVE_LEVEL.store(u8::MAX, Ordering::Release);
         drive_processor_passive(0);
         let r = processor_cooling_follows_bound_zones();
-        *BRIDGE.lock() = AVec::new();
+        *BRIDGE.lock() = narf_aml::shared_vec();
         drive_processor_passive(0);
         generic::__test_reset();
         *BRIDGE.lock() = saved;
@@ -1591,7 +1618,7 @@ mod tests {
     /// The machine's monitor, if it runs, sleeps meanwhile.
     fn with_empty_bridge(f: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
         let monitor = MONITOR_WAKER.lock().take();
-        let saved = core::mem::take(&mut *BRIDGE.lock());
+        let saved = core::mem::replace(&mut *BRIDGE.lock(), narf_aml::shared_vec());
         generic::__test_reset();
         generic::init();
         let r = f();
@@ -1612,7 +1639,7 @@ mod tests {
     fn smoke_acpi_thermal_polls_only_at_firmware_rates() -> TestResult {
         let zone = |polling_ms, passive_ms| {
             let mut z = Bridged::new(
-                String::from("\\TZS0"),
+                narf_aml::SharedString::from("\\TZS0"),
                 0,
                 Some(80_000),
                 Delays {
@@ -1664,7 +1691,12 @@ mod tests {
     /// `thermal_zone_recheck`: a `_TMP` that keeps failing is tried again
     /// after growing delays and then given up.
     fn smoke_acpi_thermal_failed_read_backs_off() -> TestResult {
-        let mut z = Bridged::new(String::from("\\TZS1"), 0, None, Delays::default());
+        let mut z = Bridged::new(
+            narf_aml::SharedString::from("\\TZS1"),
+            0,
+            None,
+            Delays::default(),
+        );
         let mut last = 0;
         for _ in 0..64 {
             z.next_check = None;
@@ -1695,11 +1727,16 @@ mod tests {
     /// other; new trip points are read again with it.
     fn notify_queues_a_check() -> Result<(), &'static str> {
         let idle = |path: &str| {
-            let mut z = Bridged::new(String::from(path), 0, None, Delays::default());
+            let mut z = Bridged::new(
+                narf_aml::SharedString::from(path),
+                0,
+                None,
+                Delays::default(),
+            );
             z.next_check = None;
             z
         };
-        *BRIDGE.lock() = alloc::vec![idle("\\TZN0"), idle("\\TZN1")];
+        *BRIDGE.lock() = narf_aml::shared_vec_of([idle("\\TZN0"), idle("\\TZN1")]);
         let queued = || {
             BRIDGE
                 .lock()
@@ -1751,12 +1788,17 @@ mod tests {
         let id = generic::register_bound_zone(&cap, path, 70_000, i32::MAX)
             .map_err(|_| "zone registration")?;
         Ok(Bridged {
-            active: alloc::vec![ActiveTripPoint {
+            active: narf_aml::shared_vec_of([ActiveTripPoint {
                 index: 0,
                 milli_c: 70_000,
-                devices: alloc::vec![String::from(fan)],
-            }],
-            ..Bridged::new(String::from(path), id, None, Delays::default())
+                devices: narf_aml::shared_vec_of([narf_aml::SharedString::from(fan)]),
+            }]),
+            ..Bridged::new(
+                narf_aml::SharedString::from(path),
+                id,
+                None,
+                Delays::default(),
+            )
         })
     }
 
@@ -1808,7 +1850,7 @@ mod tests {
         let own = SteppedFan::register(Some("\\FANA"))?;
         let other = SteppedFan::register(Some("\\FANB"))?;
         let hardware = SteppedFan::register(None)?;
-        *BRIDGE.lock() = alloc::vec![cooled_zone("\\TZA0", "\\FANA")?];
+        *BRIDGE.lock() = narf_aml::shared_vec_of([cooled_zone("\\TZA0", "\\FANA")?]);
         for (milli_c, want) in [
             (40_000, 0),
             (70_000, 85),
@@ -1863,7 +1905,7 @@ mod tests {
 
         let mut zone = cooled_zone("\\TZC0", "\\FANC")?;
         zone.critical_trip = Some(100_000);
-        *BRIDGE.lock() = alloc::vec![zone, cooled_zone("\\TZC1", "\\FANC")?];
+        *BRIDGE.lock() = narf_aml::shared_vec_of([zone, cooled_zone("\\TZC1", "\\FANC")?]);
         record_sample(0, 99_900);
         record_sample(1, 150_000);
         if pending().is_some() {
@@ -1958,7 +2000,7 @@ mod tests {
         let trip = |index, milli_c, fan: &str| ActiveTripPoint {
             index,
             milli_c,
-            devices: alloc::vec![String::from(fan)],
+            devices: narf_aml::shared_vec_of([narf_aml::SharedString::from(fan)]),
         };
         let path = String::from("\\TZV0");
         if (ThermalZone { path: path.clone() }).active_trips() != [trip(0, 70_050, "\\FAN0")] {
@@ -1967,10 +2009,10 @@ mod tests {
         let cap = crate::bootstrap_thermal_authority();
         let id = generic::register_bound_zone(&cap, &path, 0, i32::MAX)
             .map_err(|_| "zone registration")?;
-        *BRIDGE.lock() = alloc::vec![Bridged {
-            active: alloc::vec![trip(0, 1_000, "\\OLD0"), trip(1, 2_000, "\\OLD1")],
-            ..Bridged::new(path.clone(), id, None, Delays::default())
-        }];
+        *BRIDGE.lock() = narf_aml::shared_vec_of([Bridged {
+            active: narf_aml::shared_vec_of([trip(0, 1_000, "\\OLD0"), trip(1, 2_000, "\\OLD1")]),
+            ..Bridged::new(path.as_str().into(), id, None, Delays::default())
+        }]);
         let notified = |event| {
             thermal_notify(&path, event);
             check_zone(0);
@@ -2099,7 +2141,7 @@ mod tests {
             seen: AtomicU32::new(0),
         });
         generic::register_cooling_device(&cap, probe.clone()).map_err(|_| "device registration")?;
-        *BRIDGE.lock() = alloc::vec![cooled_zone("\\TZL0", "\\FANL")?];
+        *BRIDGE.lock() = narf_aml::shared_vec_of([cooled_zone("\\TZL0", "\\FANL")?]);
         if !record_sample(0, 75_000) {
             return Err("the crossing was not recorded");
         }

@@ -1227,11 +1227,17 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
         // On CPU 0, as `acpi_os_execute` queues GPE work there: "on some
         // machines, a software-initiated SMI causes corruption unless the SMI
         // runs on CPU 0", and GPE methods are what starts one.
-        narf_scheduler::spawn_stackful_on_boot_cpu(sci_drain_task());
+        narf_scheduler::spawn_stackful_on_boot_cpu_in_domain(
+            sci_drain_task(),
+            narf_lib::id::DomainId::ACPI,
+        );
         if let Some(b) = ec_gpe_bit {
             // On CPU 0 with the drain it feeds, for the same SMI: it reads the
             // EC's status port.
-            narf_scheduler::spawn_on_boot_cpu(ec_resync_task(b as u32));
+            narf_scheduler::spawn_on_boot_cpu_in_domain(
+                ec_resync_task(b as u32),
+                narf_lib::id::DomainId::ACPI,
+            );
         }
         crate::acpi_interrupts::publish();
     }

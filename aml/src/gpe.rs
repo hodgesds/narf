@@ -12,7 +12,6 @@
 
 extern crate alloc;
 
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_acpi::gpe_wake::{self, GpeDispatch};
@@ -32,7 +31,7 @@ use crate::{NodeKind, Value};
 pub struct GpeHandler {
     pub gpe_num: u32,
     /// Fully-qualified AML path of the `_Lxx` or `_Exx` method, if any.
-    pub aml_path: Option<String>,
+    pub aml_path: Option<crate::shared::SharedString>,
     /// Native (kernel-side) handler function pointer, if any.
     pub native: Option<fn(u32)>,
     /// `ACPI_GPE_AUTO_ENABLED`: [`update_all_gpes`] holds a runtime
@@ -60,11 +59,12 @@ impl core::fmt::Debug for GpeHandler {
 
 // ── Global handler table ──────────────────────────────────────────────────────
 
-static HANDLERS: IrqSafeSpinLock<Vec<GpeHandler>> = IrqSafeSpinLock::new(Vec::new());
+static HANDLERS: IrqSafeSpinLock<crate::shared::SharedVec<GpeHandler>> =
+    IrqSafeSpinLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
 
 /// Snapshot of a handler's dispatch targets: an optional native function
 /// pointer and an optional fully-qualified AML method path.
-type HandlerSnapshot = (Option<fn(u32)>, Option<String>);
+type HandlerSnapshot = (Option<fn(u32)>, Option<crate::shared::SharedString>);
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
@@ -382,7 +382,9 @@ pub fn __reset_for_test() {
 
 /// Replace the handler table; returns the old one, to put back. Test-only.
 #[doc(hidden)]
-pub fn __swap_handlers_for_test(handlers: Vec<GpeHandler>) -> Vec<GpeHandler> {
+pub fn __swap_handlers_for_test(
+    handlers: crate::shared::SharedVec<GpeHandler>,
+) -> crate::shared::SharedVec<GpeHandler> {
     core::mem::replace(&mut *HANDLERS.lock(), handlers)
 }
 

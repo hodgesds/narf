@@ -25,7 +25,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use narf_aml::eval::evaluate_method;
 use narf_aml::find_all_devices_by_hid;
-use narf_aml::sync::register_notify_handler;
+use narf_aml::sync::register_notify_handler_in_domain;
 use narf_input::evdev::{self, DeviceCaps, DeviceNode};
 use narf_input::{push_global, push_key, InputEvent, KeyCode, SwitchEvent};
 
@@ -150,7 +150,7 @@ pub fn register() {
                 Kind::PowerButton => power_notify,
                 Kind::SleepButton => sleep_notify,
             };
-            register_notify_handler(&dev.path, handler);
+            register_notify_handler_in_domain(&dev.path, handler, narf_aml::DomainId::DRIVER_3);
             if kind == Kind::Lid {
                 // Node first, then prime: the primed state must land
                 // in the node's EVIOCGSW state, not just the ring.
