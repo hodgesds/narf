@@ -466,7 +466,7 @@ impl SocketFile {
     }
 
     /// Whether the TCP connection is ESTABLISHED (`tls_init`).
-    fn ktls_established(&self) -> bool {
+    pub(super) fn tcp_established(&self) -> bool {
         let wired = match &*self.state.lock() {
             SocketState::InetConnected { tx, rx, .. }
             | SocketState::Inet6Connected { tx, rx, .. } => {
@@ -524,7 +524,7 @@ impl SocketFile {
             return Err(err(errno::EEXIST));
         }
         drop(slot);
-        if !self.ktls_established() {
+        if !self.tcp_established() {
             return Err(SockError::NotConnected);
         }
         slot = self.ktls.ctx.lock();

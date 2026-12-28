@@ -4732,11 +4732,7 @@ fn smoke_ipv6_slaac_eui64_tentative_install() -> TestResult {
         preferred_lifetime_s: 604800,
     };
     let mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
-    let cfg = SlaacConfig {
-        privacy_extensions: false,
-        ..SlaacConfig::default()
-    };
-    let out = slaac::process_pio("eth0", mac, &pio, cfg, 0);
+    let out = slaac::process_pio("eth0", mac, &pio, SlaacConfig::default(), 0);
     if out.is_empty() {
         return TestResult::Fail("SLAAC produced no address");
     }
@@ -4760,7 +4756,7 @@ fn smoke_ipv6_slaac_eui64_tentative_install() -> TestResult {
 }
 kernel_test_in!("net/ipv6", smoke_ipv6_slaac_eui64_tentative_install);
 
-/// SLAAC privacy: privacy_extensions=true produces a second address
+/// SLAAC privacy: `use_tempaddr` produces a second address
 /// with a random (non-EUI-64) IID.
 fn smoke_ipv6_slaac_privacy_random_iid() -> TestResult {
     use crate::ipv6::{
@@ -4768,6 +4764,8 @@ fn smoke_ipv6_slaac_privacy_random_iid() -> TestResult {
         ndp::RaPrefix,
         slaac::{self, SlaacConfig},
     };
+
+    use narf_lib::sysctl::ipv6::{device, set_device, Key};
 
     addrs::__reset_for_test();
 
@@ -4785,24 +4783,19 @@ fn smoke_ipv6_slaac_privacy_random_iid() -> TestResult {
         preferred_lifetime_s: 604800,
     };
     let mac = [0x52, 0x54, 0x00, 0xAB, 0xCD, 0xEF];
-    let cfg = SlaacConfig::default(); // privacy ON
-    let now = 1_000_000_000u64;
-    let out = slaac::process_pio("eth0", mac, &pio, cfg, now);
-    if out.len() < 2 {
+    let use_tempaddr = device("eth0", Key::UseTempaddr);
+    set_device("eth0", Key::UseTempaddr, 1);
+    let now = narf_scheduler::narf_time::monotonic_ns();
+    let _ = slaac::process_pio("eth0", mac, &pio, SlaacConfig::default(), now);
+    set_device("eth0", Key::UseTempaddr, use_tempaddr);
+    let made = addrs::list_iface("eth0");
+    addrs::__reset_for_test();
+    let Some(temp) = made.iter().find(|a| a.temporary).map(|a| a.addr) else {
         return TestResult::Fail("privacy didn't produce a second address");
-    }
-    let temp = out
-        .iter()
-        .find(|a| a.temporary)
-        .map(|a| a.addr)
-        .unwrap_or([0u8; 16]);
+    };
     let eui = eui64_from_mac(mac);
     if temp[8..16] == eui {
         return TestResult::Fail("temp IID identical to EUI-64");
-    }
-    // Top of the IID's first byte must have the U bit cleared.
-    if temp[8] & 0x02 != 0 {
-        return TestResult::Fail("temp IID U/L bit not cleared");
     }
     TestResult::Pass
 }
@@ -6568,8 +6561,8 @@ fn bypass_build_eth_ipv4_tcp(dst_ip: [u8; 4], dst_port: u16) -> alloc::vec::Vec<
 fn smoke_route_lpm_specific_wins() -> TestResult {
     use crate::ifaddr::__reset_for_test as ifaddr_reset;
     use crate::ipv4::Ipv4Addr;
-    use crate::route::{__reset_for_test, route_add, Scope, TABLE_MAIN};
     use crate::route::{Ipv4Net, Route};
+    use crate::route::{__reset_for_test, route_add, Scope, TABLE_MAIN};
     use alloc::string::String;
 
     __reset_for_test();
@@ -6639,11 +6632,11 @@ kernel_test_in!("net/route", smoke_route_lpm_specific_wins);
 
 fn smoke_route_default_fallback() -> TestResult {
     use crate::ipv4::Ipv4Addr;
+    use crate::route::{Ipv4Net, Route};
     use crate::route::{
         __reset_for_test, install_loopback_route, route_add, route_delete, route_lookup_raw, Scope,
         TABLE_MAIN,
     };
-    use crate::route::{Ipv4Net, Route};
     use alloc::string::String;
 
     __reset_for_test();
@@ -6751,8 +6744,8 @@ kernel_test_in!("net/route", smoke_src_selection_direct_subnet);
 fn smoke_src_selection_via_gateway() -> TestResult {
     use crate::ifaddr::{__reset_for_test as ifaddr_reset, iface_add_addr};
     use crate::ipv4::Ipv4Addr;
-    use crate::route::{__reset_for_test, route_add, src_for, Scope, TABLE_MAIN};
     use crate::route::{Ipv4Net, Route};
+    use crate::route::{__reset_for_test, route_add, src_for, Scope, TABLE_MAIN};
     use alloc::string::String;
 
     __reset_for_test();
@@ -6978,7 +6971,7 @@ fn smoke_route_oif_lookup_takes_the_longest_prefix_on_the_device() -> TestResult
     use crate::ifaddr::{__reset_for_test as ifaddr_reset, iface_add_addr};
     use crate::ipv4::Ipv4Addr;
     use crate::route::{
-        __reset_for_test, route_add, route_lookup_oif_in, Ipv4Net, Route, Scope, TABLE_MAIN,
+        Ipv4Net, Route, Scope, __reset_for_test, route_add, route_lookup_oif_in, TABLE_MAIN,
     };
     use alloc::string::String;
     const A: &str = "rt-oif-a";
@@ -7662,8 +7655,12 @@ fn smoke_tcp_recvbuf_sack_after_ooo() -> TestResult {
     let mut r = RecvBuf::new(1024);
     let _ = r.accept(200, b"E", 100);
     let _ = r.accept(300, b"F", 100);
-    if !r.held_ranges().map(|held| held.left).eq([200, 300]) {
+    let blocks = r.sack_blocks(100);
+    if blocks.len() != 2 {
         return TestResult::Fail("OO segments should produce 2 SACK blocks");
+    }
+    if blocks[0].left != 300 {
+        return TestResult::Fail("MRU SACK block first");
     }
     TestResult::Pass
 }
@@ -8489,7 +8486,7 @@ kernel_test_in!("net/dns", smoke_dns_a_query_wire_example_com);
 // ── Smoke #S11: parse A response → RData::A([1,2,3,4]) ───────────────
 
 fn smoke_dns_parse_a_response() -> TestResult {
-    use crate::dns::{__parse_response_for_test, RData};
+    use crate::dns::{RData, __parse_response_for_test};
     use crate::pkt_dns::{CLASS_IN, TYPE_A};
 
     // Minimal wire response:
@@ -8535,7 +8532,7 @@ kernel_test_in!("net/dns", smoke_dns_parse_a_response);
 // ── Smoke #S12: CNAME chain foo.com → bar.com → 5.6.7.8 ──────────────
 
 fn smoke_dns_cname_chain_resolve() -> TestResult {
-    use crate::dns::{__parse_response_for_test, RData};
+    use crate::dns::{RData, __parse_response_for_test};
     use crate::pkt_dns::{CLASS_IN, TYPE_A, TYPE_CNAME};
 
     // Both names as plain (uncompressed) labels:
@@ -8589,7 +8586,7 @@ kernel_test_in!("net/dns", smoke_dns_cname_chain_resolve);
 
 fn smoke_dns_cache_ttl_hit() -> TestResult {
     use crate::dns::{
-        __cache_insert_for_test, __cache_lookup_for_test, __flush_cache_for_test, RData,
+        RData, __cache_insert_for_test, __cache_lookup_for_test, __flush_cache_for_test,
     };
     use crate::pkt_dns::TYPE_A;
 

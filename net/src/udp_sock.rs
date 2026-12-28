@@ -1310,7 +1310,7 @@ pub fn sockets_from(
         let entries = PORTS.get(from.shard)?.entries.lock();
         let first = match from.last {
             0 => 0,
-            last => crate::netlink_dump::behind(&entries, from.index, |(_, socket)| {
+            last => crate::netlink_dump::behind(entries.iter(), from.index, |(_, socket)| {
                 Arc::as_ptr(socket).addr() == last
             }),
         };

@@ -17,12 +17,12 @@
 //! - A send that gets no memory queues what fits, and up to `tcp_wmem[0]` in any
 //!   case, so that every connection goes on. A writer that got nothing waits for
 //!   an ACK, or for up to a fifth of a second.
-//! - A segment that arrives when there is no memory costs the out-of-order
-//!   data after it. If that is not enough it is dropped, unless the reader has
-//!   nothing at all to read, and the ACK closes the window: the peer probes, and
-//!   does not take it for a loss.
+//! - A segment that `sk_rcvbuf` has no room for, with what the pieces past a gap
+//!   take, has those joined that touch. If that is not enough, or there is no
+//!   memory, it costs the out-of-order data after it. If that is not enough
+//!   either it is dropped, unless the reader has nothing at all to read, and the
+//!   ACK closes the window: the peer probes, and does not take it for a loss.
 
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -32,7 +32,8 @@ use narf_scheduler::narf_time;
 
 use super::congestion::seq_leq;
 use super::core::Tcb;
-use super::sack::MAX_SACK_BLOCKS;
+use super::mib::{self, Mib};
+use super::socket_buf::ofo_overhead;
 use crate::sk_mem::{count, MemMib, Want, TCP_MEM};
 
 /// `HZ / 5`, the longest wait of `sk_stream_wait_memory` for memory alone.
@@ -150,7 +151,12 @@ pub(super) fn may_queue_segment(t: &mut Tcb, seq: u32, len: usize) -> bool {
         return true;
     }
     let in_order = seq_leq(seq, t.rcv_nxt);
-    let len = len.min(t.recv_buf.window() as usize);
+    let window = t.recv_buf.window();
+    if !in_order && seq.wrapping_sub(t.rcv_nxt) >= window {
+        // Out of the window, so it is not queued either.
+        return true;
+    }
+    let len = len.min(window as usize);
     let mut capacity = t.recv_buf.capacity_for(len);
     if t.mem.under_pressure() {
         capacity = capacity.min(t.recv_buf.least_capacity(len));
@@ -158,9 +164,9 @@ pub(super) fn may_queue_segment(t: &mut Tcb, seq: u32, len: usize) -> bool {
     let growth = if in_order {
         capacity - t.recv_buf.in_order_capacity()
     } else {
-        len
+        len + ofo_overhead(len)
     };
-    let ok = growth == 0 || hold_for_segment(t, seq, growth, in_order);
+    let ok = hold_for_segment(t, seq, len, growth, in_order);
     if ok && in_order {
         t.recv_buf.reserve(capacity);
     }
@@ -175,33 +181,43 @@ fn count_for(t: &Tcb, f: impl FnOnce(&mut MemMib)) {
     }
 }
 
-/// `tcp_try_rmem_schedule`, and what its callers do when it fails.
-fn hold_for_segment(t: &mut Tcb, seq: u32, growth: usize, in_order: bool) -> bool {
-    let want = |t: &Tcb| Want::Receive {
-        queued: t.recv_buf.queued(),
-    };
+/// Whether the buffer may take a segment of `len` bytes, for which it needs
+/// `growth` bytes more: its memory is held then.
+fn has_room(t: &mut Tcb, len: usize, growth: usize, in_order: bool) -> bool {
     let total = held(t) + growth;
-    if t.mem.hold(total, want(t)) {
+    let queued = t.recv_buf.queued();
+    t.recv_buf.can_ingest(len, in_order) && t.mem.hold(total, Want::Receive { queued })
+}
+
+/// `tcp_try_rmem_schedule`, and what its callers do when it fails.
+fn hold_for_segment(t: &mut Tcb, seq: u32, len: usize, growth: usize, in_order: bool) -> bool {
+    if has_room(t, len, growth, in_order) {
         return true;
     }
     count_for(t, |c| c.tcp_prune_called += 1);
+    // `tcp_prune_queue`.
+    if !t.recv_buf.can_ingest(len, in_order) {
+        let joined = t.recv_buf.collapse_out_of_order();
+        if joined != 0 {
+            mib::count(t, Mib::RcvCollapsed, joined);
+            settle(t);
+            if has_room(t, len, growth, in_order) {
+                return true;
+            }
+        }
+    }
     // `tcp_prune_ofo_queue`.
     let mut pruned = false;
-    while t.recv_buf.prune_out_of_order(seq) {
+    while t.recv_buf.prune_out_of_order(seq, t.rcv_nxt) {
         if !pruned {
             pruned = true;
             count_for(t, |c| c.tcp_ofo_pruned += 1);
         }
-        // `tcp_sack_reset`: a peer must not count on what is gone.
+        // `tcp_sack_reset`: a peer must not count on what is gone, and to go
+        // through all that is left would cost as much as there is of it.
         t.sack_book.clear();
-        // As many as an ACK reports, the first last: that is reported first.
-        let first: Vec<_> = t.recv_buf.held_ranges().take(MAX_SACK_BLOCKS).collect();
-        for block in first.into_iter().rev() {
-            t.sack_book.add_range(block.left, block.right);
-        }
         settle(t);
-        let total = held(t) + growth;
-        if t.mem.hold(total, want(t)) {
+        if has_room(t, len, growth, in_order) {
             return true;
         }
     }

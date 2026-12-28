@@ -5096,6 +5096,19 @@ pub trait FsInstance: Send + Sync + 'static {
         self.name()
     }
 
+    /// Whether this instance of a filesystem that can find its files by a handle
+    /// (`sb->s_export_op->fh_to_dentry`) does. A FUSE server may say that it does
+    /// not (`FUSE_NO_EXPORT_SUPPORT`).
+    fn finds_by_handle(&self) -> bool {
+        true
+    }
+
+    /// Whether it also finds one that it has not in use. A FUSE server has to offer
+    /// that (`FUSE_EXPORT_SUPPORT`).
+    fn looks_up_handles(&self) -> bool {
+        true
+    }
+
     /// The superblock magic `statfs(2)` reports as `f_type`: Linux's
     /// `sb->s_magic`, which every filesystem's `->statfs` copies into
     /// `buf->f_type`. The default derives it from [`Self::fs_type`]
@@ -11022,6 +11035,12 @@ impl FsInstance for BindMount {
     fn fs_type(&self) -> &str {
         self.source.fs_type()
     }
+    fn finds_by_handle(&self) -> bool {
+        self.source.finds_by_handle()
+    }
+    fn looks_up_handles(&self) -> bool {
+        self.source.looks_up_handles()
+    }
     fn statfs_fsid(&self) -> Option<u64> {
         self.source.statfs_fsid()
     }
@@ -11168,6 +11187,12 @@ impl FsInstance for FileMount {
     }
     fn fs_type(&self) -> &str {
         self.source.fs_type()
+    }
+    fn finds_by_handle(&self) -> bool {
+        self.source.finds_by_handle()
+    }
+    fn looks_up_handles(&self) -> bool {
+        self.source.looks_up_handles()
     }
     fn statfs_fsid(&self) -> Option<u64> {
         self.source.statfs_fsid()

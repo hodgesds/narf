@@ -21,17 +21,24 @@
 //!
 //! - `in_order`: byte queue contiguous with the user-visible
 //!   `rcv_nxt`. The user drains this via `tcp_recv`.
-//! - `out_of_order`: pieces that do not overlap, in the order of
-//!   the stream, for the gap-fill flow.
+//! - `ofo`: runs of data past a gap, ordered by their place in the stream
+//!   (Linux `tp->out_of_order_queue`, an rb-tree).
 //!
 //! When a segment arrives:
 //!
 //! 1. If `seq == rcv_nxt`, push into `in_order`, advance
-//!    `rcv_nxt`, then try to drain consecutive out-of-order
-//!    segments into `in_order`.
-//! 2. Else queue into `out_of_order` what of it is not there yet.
-//!    Data that came is never moved to a longer piece, but for
-//!    tiny ones that are joined.
+//!    `rcv_nxt`, then drain the out-of-order runs it reached into
+//!    `in_order`.
+//! 2. Else queue what no run holds yet into `ofo`, appending to the
+//!    run it continues.
+//!
+//! Every run is charged the memory it takes and `OFO_RUN_OVERHEAD`, and
+//! [`super::mem`] holds the whole queue to `sk_rcvbuf` and to what the
+//! connection gets of `tcp_mem`: past the first the runs that touch are joined
+//! (`tcp_collapse_ofo_queue`), and if that is not enough, or past the second,
+//! the runs furthest from the gap are dropped (`tcp_prune_ofo_queue`) and the
+//! peer sends them again. So a segment costs a tree lookup whatever is queued,
+//! and memory does not depend on how the peer cuts its data.
 //!
 //! ## Window math
 //!
@@ -39,6 +46,9 @@
 //! bytes; capped by the socket buffer limit (256 KiB default).
 //!
 //! Linux ref: `net/ipv4/tcp_input.c::tcp_data_queue`,
+//! `net/ipv4/tcp_input.c::tcp_data_queue_ofo`,
+//! `net/ipv4/tcp_input.c::tcp_collapse_ofo_queue`,
+//! `net/ipv4/tcp_input.c::tcp_prune_ofo_queue`,
 //! `net/ipv4/tcp_input.c::tcp_ofo_queue`,
 //! `include/net/tcp.h::tcp_rcv_wnd_update`.
 
@@ -47,12 +57,9 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::ops::Bound;
 
 use narf_lib::byte_queue::ByteQueue;
 use narf_lib::tcb_map::TcbMap;
-
-use super::sack::SackBlock;
 
 /// Default receive buffer size — 256 KiB matches the spec
 /// requirement and slots into the wscale=7 ceiling cleanly.
@@ -202,30 +209,77 @@ impl SendBuf {
     }
 }
 
-/// What an out-of-order segment takes beside its data.
-const SEGMENT: usize = size_of::<(i64, Vec<u8>)>();
-/// The most that one piece of out-of-order data holds: a merged segment may have
-/// 64 KiB, and it is copied under the connection lock.
-const PIECE: usize = 16 * 1024;
-/// Small segments are joined up to this length (`tcp_try_coalesce`): there may be
-/// one for every byte.
-const JOINED: usize = 2048;
+/// The `sk_buff` and `skb_shared_info` part of `skb->truesize`, charged for
+/// each out-of-order run on top of its allocation.
+const OFO_RUN_OVERHEAD: usize = crate::raw_sock::SKB_TRUESIZE_OVERHEAD;
+/// The longest run that a segment is appended to, and the longest piece of a merged
+/// segment, which may have 64 KiB. An skb coalesces up to its page fragments
+/// (`skb_try_coalesce`), which are of pages; a run is one piece of memory, got under
+/// the connection lock.
+const OFO_RUN_MAX: usize = 16 * 1024;
+/// `SKB_WITH_OVERHEAD(PAGE_SIZE)`: a run shorter than this is a tiny one for
+/// [`RecvBuf::collapse_out_of_order`].
+const OFO_RUN_TINY: usize = 4096 - 320;
+
+/// `skb->truesize` of an out-of-order run.
+fn run_truesize(run: &Vec<u8>) -> usize {
+    run.capacity() + OFO_RUN_OVERHEAD
+}
+
+/// What `len` bytes past a gap take on top of themselves.
+pub(super) fn ofo_overhead(len: usize) -> usize {
+    len.div_ceil(OFO_RUN_MAX) * OFO_RUN_OVERHEAD
+}
 
 /// Receive buffer + reassembly book.
 #[derive(Debug, Default)]
 pub struct RecvBuf {
     /// Contiguous in-order data the user can read.
     in_order: ByteQueue,
-    /// `tp->out_of_order_queue`: data that waits to be stitched in, by where in
-    /// the stream it starts ([`Self::place`]). No two pieces overlap.
-    out_of_order: TcbMap<i64, Vec<u8>>,
-    /// Bytes in `out_of_order`, and what they take.
-    ooo_len: usize,
-    ooo_held: usize,
-    /// RCV.NXT as a place in the stream, whose low 32 bits are the sequence number.
-    next: i64,
+    /// Data past a gap: disjoint, non-empty runs keyed by their offset in
+    /// the stream (see `received`), which unlike a sequence number does not
+    /// wrap.
+    ofo: TcbMap<u64, Vec<u8>>,
+    /// Bytes in `ofo`.
+    ofo_bytes: usize,
+    /// What `ofo` is charged, the sum of its [`run_truesize`]s.
+    ofo_truesize: usize,
+    /// In-order bytes accepted so far: the stream offset of `rcv_nxt`.
+    received: u64,
     /// Receive-buffer capacity in bytes.
     pub limit: usize,
+}
+
+/// What [`RecvBuf::queue`] did with a segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Queued {
+    /// RCV.NXT after stitching.
+    pub rcv_nxt: u32,
+    /// The range to report in a SACK option: the part of an out-of-order
+    /// segment that is held.
+    pub sack: Option<(u32, u32)>,
+    /// The range that arrived twice, for a D-SACK block (`tcp_dsack_set`,
+    /// `tcp_dsack_extend`).
+    pub dup: Option<(u32, u32)>,
+    /// How many pieces, earlier ones or the segment itself, were dropped
+    /// because others hold all of their bytes.
+    pub ofo_merged: u32,
+}
+
+impl Queued {
+    /// `tcp_dsack_extend`: `left..right` arrived twice. A range that touches
+    /// the one noted before extends it, any other is left out.
+    fn note_dup(&mut self, left: u32, right: u32) {
+        let after = |a: u32, b: u32| (a.wrapping_sub(b) as i32) > 0;
+        self.dup = Some(match self.dup {
+            None => (left, right),
+            Some((l, r)) if after(left, r) || after(l, right) => (l, r),
+            Some((l, r)) => (
+                if after(l, left) { left } else { l },
+                if after(right, r) { right } else { r },
+            ),
+        });
+    }
 }
 
 impl RecvBuf {
@@ -236,30 +290,10 @@ impl RecvBuf {
         }
     }
 
-    /// The place in the stream that has the sequence number `seq`: the one next to
-    /// RCV.NXT, as sequence numbers come round again.
-    fn place(&self, seq: u32) -> i64 {
-        self.next + i64::from(seq.wrapping_sub(self.next as u32) as i32)
-    }
-
-    /// Put a piece in at a place where there is none.
-    fn put_piece(&mut self, at: i64, data: Vec<u8>) {
-        self.ooo_len += data.len();
-        self.ooo_held += data.capacity() + SEGMENT;
-        self.out_of_order.insert(at, data);
-    }
-
-    fn take_piece(&mut self, at: i64) {
-        if let Some(data) = self.out_of_order.remove(&at) {
-            self.ooo_len -= data.len();
-            self.ooo_held -= data.capacity() + SEGMENT;
-        }
-    }
-
     /// `true` iff no in-order data is queued and no out-of-order
     /// segments are pending.
     pub fn is_idle(&self) -> bool {
-        self.in_order.is_empty() && self.out_of_order.is_empty()
+        self.in_order.is_empty() && self.ofo.is_empty()
     }
 
     /// Remaining bytes that fit. Used for the advertised window.
@@ -312,28 +346,7 @@ impl RecvBuf {
 
     /// Bytes that wait: for the reader, or for those missing before them.
     pub fn queued(&self) -> usize {
-        self.in_order.len() + self.ooo_len
-    }
-
-    /// `tcp_prune_ofo_queue`: forget the last out-of-order segments that lie past
-    /// `seq`, an eighth of the buffer at a time: small ones come in any number,
-    /// and the caller asks for memory after each time. Whether there was one. The
-    /// peer sends them again.
-    pub fn prune_out_of_order(&mut self, seq: u32) -> bool {
-        let goal = self.limit / 8;
-        let seq = self.place(seq);
-        let mut pruned = 0;
-        while pruned <= goal {
-            let last = match self.out_of_order.last_key_value() {
-                Some((at, data)) if *at > seq => {
-                    pruned += data.len();
-                    *at
-                }
-                _ => break,
-            };
-            self.take_piece(last);
-        }
-        pruned != 0
+        self.in_order.len() + self.ofo_bytes
     }
 
     /// `MSG_PEEK`: copy up to `dst.len()` in-order bytes without consuming
@@ -342,20 +355,19 @@ impl RecvBuf {
         self.in_order.copy_to(0, dst)
     }
 
-    /// Bytes of storage currently allocated (in-order + out-of-order), with
-    /// what each out-of-order segment takes beside its data: that may be a byte.
+    /// The memory that the connection is charged: the storage of the in-order
+    /// queue and the [`run_truesize`] of each run past the gap, which may hold
+    /// a single byte.
     pub fn capacity(&self) -> usize {
-        self.in_order.capacity() + self.ooo_held
+        self.in_order.capacity() + self.ofo_truesize
     }
 
     /// How far past `rcv_nxt` the out-of-order queue reaches (Linux
     /// `ooo_last_skb->end_seq - rcv_nxt`), 0 with no hole outstanding.
-    pub fn ooo_span(&self, rcv_nxt: u32) -> u32 {
-        self.out_of_order
-            .last_key_value()
-            .map(|(at, data)| ((at + data.len() as i64) as u32).wrapping_sub(rcv_nxt))
-            .filter(|&span| (span as i32) > 0)
-            .unwrap_or(0)
+    pub fn ooo_span(&self) -> u32 {
+        self.ofo.last_key_value().map_or(0, |(&at, run)| {
+            (at + run.len() as u64).saturating_sub(self.received) as u32
+        })
     }
 
     /// In-order bytes the user can read now.
@@ -368,145 +380,311 @@ impl RecvBuf {
         !self.in_order.is_empty()
     }
 
+    /// [`Self::queue`], returning the new `rcv_nxt` alone.
+    pub fn accept(&mut self, seq: u32, data: &[u8], rcv_nxt: u32) -> u32 {
+        self.queue(seq, data, rcv_nxt).rcv_nxt
+    }
+
     /// Accept a segment of length `data.len()` starting at `seq`.
     /// If it's contiguous with `rcv_nxt` it lands directly in
-    /// `in_order`; otherwise it goes into the out-of-order pool.
-    /// What there is no memory for is left out, for the peer to send again.
-    ///
-    /// Returns the new `rcv_nxt` after stitching.
-    pub fn accept(&mut self, seq: u32, data: &[u8], rcv_nxt: u32) -> u32 {
-        self.next = self.place(rcv_nxt);
+    /// `in_order`; otherwise it goes into the out-of-order pool. The caller
+    /// has made room for it ([`Self::can_ingest`]). What there is no memory for
+    /// at the moment is left out, for the peer to send again.
+    pub fn queue(&mut self, mut seq: u32, mut data: &[u8], rcv_nxt: u32) -> Queued {
+        let mut out = Queued {
+            rcv_nxt,
+            sack: None,
+            dup: None,
+            ofo_merged: 0,
+        };
+        if data.is_empty() {
+            return out;
+        }
         // Trim bytes that are already in-order (pure overlap with
         // existing in_order delivery).
-        let start = self.place(seq);
-        let skip = (self.next - start).max(0) as usize;
-        let Some(data) = data.get(skip..) else {
-            return rcv_nxt;
-        };
-        let start = start + skip as i64;
+        let skip = rcv_nxt.wrapping_sub(seq);
+        if (skip as i32) > 0 && (skip as usize) < data.len() {
+            out.note_dup(seq, rcv_nxt);
+            data = &data[skip as usize..];
+            seq = seq.wrapping_add(skip);
+        } else if (skip as i32) >= data.len() as i32 {
+            // Whole segment was already consumed: a duplicate (RFC 2883).
+            out.note_dup(seq, seq.wrapping_add(data.len() as u32));
+            return out;
+        }
         // Clamp to the window's right edge, `rcv_nxt + window()`, so
         // in-order + out-of-order bytes never exceed the buffer.
-        let room = (self.window() as usize).saturating_sub((start - self.next) as usize);
-        let data = &data[..data.len().min(room)];
-        if data.is_empty() {
-            return rcv_nxt;
+        let offset = seq.wrapping_sub(rcv_nxt) as usize;
+        let window = self.window() as usize;
+        if offset >= window {
+            return out;
         }
-        if start != self.next {
-            self.hold(start, data);
-            return rcv_nxt;
+        let take = data.len().min(window - offset);
+        let data = &data[..take];
+
+        if offset == 0 {
+            let before = self.received;
+            let taken = self.in_order.push(data);
+            self.received += taken as u64;
+            if taken == data.len() {
+                self.drain_ofo(rcv_nxt.wrapping_add(taken as u32), &mut out);
+            }
+            out.rcv_nxt = rcv_nxt.wrapping_add((self.received - before) as u32);
+        } else {
+            let held = self.insert_ofo(self.received + offset as u64, data, &mut out);
+            out.sack = (held != 0).then(|| (seq, seq.wrapping_add(held as u32)));
         }
-        let taken = self.in_order.push(data);
-        self.next += taken as i64;
-        if taken == data.len() {
-            self.stitch();
-        }
-        self.next as u32
+        out
     }
 
-    /// `tcp_data_queue_ofo`: keep what of `data`, from `start` on, is not here yet.
-    fn hold(&mut self, mut start: i64, mut data: &[u8]) {
-        let end = start + data.len() as i64;
-        if let Some((at, held)) = self.out_of_order.range(..=start).next_back() {
-            let held_to = at + held.len() as i64;
-            if held_to >= end {
-                return;
+    /// `sk_rmem_alloc`: the in-order bytes and the memory of the runs.
+    fn charged(&self) -> usize {
+        self.in_order.len() + self.ofo_truesize
+    }
+
+    /// `sk_rcvbuf`: `limit` is the window it allows, half of it
+    /// (`tcp_win_from_space`).
+    fn rcvbuf(&self) -> usize {
+        self.limit.saturating_mul(2)
+    }
+
+    /// `tcp_can_ingest`: whether a segment of `len` bytes, the next `in_order`
+    /// or one past the gap, stays within `sk_rcvbuf`.
+    pub fn can_ingest(&self, len: usize, in_order: bool) -> bool {
+        let overhead = if in_order { 0 } else { ofo_overhead(len) };
+        self.charged() + len + overhead <= self.rcvbuf()
+    }
+
+    /// Give a run's memory back that has left `ofo`.
+    fn uncharge(&mut self, run: &Vec<u8>) {
+        self.ofo_bytes -= run.len();
+        self.ofo_truesize -= run_truesize(run);
+    }
+
+    /// `tcp_collapse_ofo_queue`: join the runs that touch, which gives back what
+    /// each takes on top of its bytes. How many are gone by that. A tiny run
+    /// with a gap on both sides gains nothing: the walk ends once such runs make
+    /// up an eighth of `sk_rcvbuf`, so that no segment pays for a long queue of
+    /// them.
+    pub fn collapse_out_of_order(&mut self) -> u32 {
+        let before = self.ofo.len();
+        let enough = self.rcvbuf() / 8;
+        let mut tiny = 0;
+        let mut next = self.ofo.first_key_value().map(|(&at, _)| at);
+        while let Some(start) = next.take() {
+            // The runs from `start` on that touch, as long as one may get.
+            let mut len = 0usize;
+            let mut truesize = 0usize;
+            let mut runs = 0u32;
+            for (&at, run) in self.ofo.range(start..) {
+                let joins = at == start + len as u64 && len + run.len() <= OFO_RUN_MAX;
+                if runs != 0 && !joins {
+                    next = Some(at);
+                    break;
+                }
+                len += run.len();
+                truesize += run_truesize(run);
+                runs += 1;
             }
-            if held_to > start {
-                data = &data[(held_to - start) as usize..];
-                start = held_to;
+            if runs > 1 {
+                let mut joined = Vec::new();
+                if joined.try_reserve_exact(len).is_err() {
+                    break;
+                }
+                while let Some(run) = self.ofo.remove(&(start + joined.len() as u64)) {
+                    self.uncharge(&run);
+                    joined.extend_from_slice(&run);
+                    if joined.len() >= len {
+                        break;
+                    }
+                }
+                self.ofo_bytes += joined.len();
+                self.ofo_truesize += run_truesize(&joined);
+                self.ofo.insert(start, joined);
+            } else if len < OFO_RUN_TINY {
+                tiny += truesize;
+                if tiny > enough {
+                    break;
+                }
             }
         }
-        // What it covers goes, but for a piece that reaches further.
-        while let Some((at, held)) = self.out_of_order.range(start..end).next() {
-            let at = *at;
-            if at + held.len() as i64 > end {
-                data = &data[..(at - start) as usize];
+        (before - self.ofo.len()) as u32
+    }
+
+    /// `tcp_prune_ofo_queue`: forget the runs furthest from the gap, an eighth
+    /// of `sk_rcvbuf` at a time: small ones come in any number, and the caller
+    /// asks for room after each time. Runs before `seq` stay, since they fill the
+    /// gap sooner than what is coming. Whether there was one to forget. The peer
+    /// sends them again.
+    pub fn prune_out_of_order(&mut self, seq: u32, rcv_nxt: u32) -> bool {
+        let ahead = (seq.wrapping_sub(rcv_nxt) as i32).max(0);
+        let start = self.received + ahead as u64;
+        let goal = self.rcvbuf() / 8;
+        let mut pruned = 0;
+        while pruned <= goal {
+            let Some(last) = self.ofo.last_entry().filter(|run| *run.key() >= start) else {
+                break;
+            };
+            let run = last.remove();
+            self.uncharge(&run);
+            pruned += run_truesize(&run);
+        }
+        pruned != 0
+    }
+
+    /// `skb_rbtree_purge(&tp->out_of_order_queue)`: nothing past the gap is
+    /// wanted any more.
+    pub fn purge_out_of_order(&mut self) {
+        self.ofo.clear();
+        self.ofo_bytes = 0;
+        self.ofo_truesize = 0;
+    }
+
+    /// `tcp_data_queue_ofo`: hold `data` at stream offset `start`, past the
+    /// gap. Returns how much of it, from its front on, is held then. `out`, whose
+    /// `rcv_nxt` stands for `received`, learns which bytes came twice and how
+    /// many pieces that made redundant.
+    fn insert_ofo(&mut self, start: u64, data: &[u8], out: &mut Queued) -> usize {
+        let mut held = 0;
+        let mut redundant = true;
+        for piece in data.chunks(OFO_RUN_MAX) {
+            match self.insert_piece(start + held as u64, piece, out) {
+                Some(fresh) => redundant &= !fresh,
+                None => return held,
+            }
+            held += piece.len();
+        }
+        out.ofo_merged += u32::from(redundant);
+        held
+    }
+
+    /// Hold `data` at `start`. Bytes a run already holds are kept as they are, so
+    /// the runs stay disjoint and each byte is copied once on its way in. Whether
+    /// there were bytes that no run had. `None`, and nothing has changed, where
+    /// there is no memory for those.
+    fn insert_piece(&mut self, mut start: u64, mut data: &[u8], out: &mut Queued) -> Option<bool> {
+        let (rcv_nxt, received) = (out.rcv_nxt, self.received);
+        let seq = |at: u64| rcv_nxt.wrapping_add((at - received) as u32);
+        let room = self.rcvbuf().saturating_sub(self.charged());
+        // The run that starts at or before the segment.
+        let mut append_to = None;
+        let mut twice = None;
+        if let Some((&at, run)) = self.ofo.range(..=start).next_back() {
+            let run_end = at + run.len() as u64;
+            if run_end >= start {
+                let held = ((run_end - start) as usize).min(data.len());
+                if held > 0 {
+                    twice = Some((start, start + held as u64));
+                }
+                data = &data[held..];
+                start += held as u64;
+                if run.len() + data.len() <= OFO_RUN_MAX {
+                    append_to = Some(at);
+                }
+            }
+        }
+        // The last run that starts inside it may reach past it.
+        let end = start + data.len() as u64;
+        let last = self.ofo.range(start..end).next_back();
+        let last = last.map(|(&at, run)| (at, at + run.len() as u64));
+        let last = last.filter(|(_, run_end)| *run_end > end);
+        if let Some((at, _)) = last {
+            data = &data[..(at - start) as usize];
+        }
+        // The memory comes first.
+        let mut run = Vec::new();
+        if !data.is_empty() {
+            let fits = match append_to.and_then(|at| self.ofo.get_mut(&at)) {
+                None => false,
+                Some(run) => {
+                    let before = run.capacity();
+                    // Grown by half: a run takes no more than one and a half
+                    // times its bytes, and `sk_rcvbuf` is twice the window.
+                    let more = data.len().max((run.len() / 2).min(room));
+                    let fits =
+                        before - run.len() >= data.len() || run.try_reserve_exact(more).is_ok();
+                    self.ofo_truesize += run.capacity() - before;
+                    fits
+                }
+            };
+            if !fits {
+                append_to = None;
+                run.try_reserve_exact(data.len()).ok()?;
+            }
+        }
+        if let Some((left, right)) = twice {
+            out.note_dup(seq(left), seq(right));
+        }
+        // The runs that it covers go.
+        let covers_to = last.map_or(end, |(at, _)| at);
+        while let Some((&at, _)) = self.ofo.range(start..covers_to).next() {
+            if let Some(covered) = self.ofo.remove(&at) {
+                out.note_dup(seq(at), seq(at + covered.len() as u64));
+                self.uncharge(&covered);
+            }
+            out.ofo_merged += 1;
+        }
+        if let Some((at, _)) = last {
+            out.note_dup(seq(at), seq(end));
+        }
+        if data.is_empty() {
+            return Some(false);
+        }
+        self.ofo_bytes += data.len();
+        match append_to.and_then(|at| self.ofo.get_mut(&at)) {
+            Some(run) => run.extend_from_slice(data),
+            None => {
+                run.extend_from_slice(data);
+                self.ofo_truesize += run_truesize(&run);
+                self.ofo.insert(start, run);
+            }
+        }
+        Some(true)
+    }
+
+    /// `tcp_ofo_queue`: move the runs `received` has reached into `in_order`.
+    /// The segment in hand ended at `high_seq`; what a run holds before that
+    /// came twice (`dsack_high`).
+    fn drain_ofo(&mut self, high_seq: u32, out: &mut Queued) {
+        let high = self.received;
+        while let Some((&at, run)) = self.ofo.first_key_value() {
+            if at > self.received {
                 break;
             }
-            self.take_piece(at);
-        }
-        if let Some((at, held)) = self.out_of_order.range_mut(..start).next_back() {
-            let was = held.capacity();
-            if at + held.len() as i64 == start
-                && held.len() + data.len() <= JOINED
-                && held.try_reserve(data.len()).is_ok()
-            {
-                held.extend_from_slice(data);
-                self.ooo_len += data.len();
-                self.ooo_held += held.capacity() - was;
-                return;
+            let held = (self.received - at) as usize;
+            let len = run.len();
+            let fresh = run.get(held..).unwrap_or(&[]);
+            let taken = self.in_order.push(fresh);
+            self.received += taken as u64;
+            if taken < fresh.len() {
+                // No memory: the rest comes with what the peer sends again.
+                break;
             }
-        }
-        for piece in data.chunks(PIECE) {
-            let mut copy = Vec::new();
-            if copy.try_reserve_exact(piece.len()).is_err() {
-                return;
+            if at < high {
+                let left = high_seq.wrapping_sub((high - at) as u32);
+                let twice = (high - at).min(len as u64) as u32;
+                out.note_dup(left, left.wrapping_add(twice));
             }
-            copy.extend_from_slice(piece);
-            self.put_piece(start, copy);
-            start += piece.len() as i64;
+            if let Some(run) = self.ofo.remove(&at) {
+                self.uncharge(&run);
+            }
         }
     }
 
-    /// `tcp_ofo_queue`: move what has become contiguous to the in-order data.
-    fn stitch(&mut self) {
-        while let Some((at, held)) = self.out_of_order.first_key_value() {
-            let at = *at;
-            if at > self.next {
-                return;
-            }
-            let rest = held.get((self.next - at) as usize..).unwrap_or(&[]);
-            let taken = self.in_order.push(rest);
-            self.next += taken as i64;
-            if taken != rest.len() {
-                return;
-            }
-            self.take_piece(at);
-        }
-    }
-
-    /// The contiguous ranges that are held out of order, in the order of the
-    /// stream.
-    pub fn held_ranges(&self) -> impl Iterator<Item = SackBlock> + '_ {
-        let mut pieces = self.out_of_order.iter().peekable();
-        core::iter::from_fn(move || {
-            let (left, held) = pieces.next()?;
-            let mut right = left + held.len() as i64;
-            while let Some((_, held)) = pieces.next_if(|(at, _)| **at == right) {
-                right += held.len() as i64;
-            }
-            Some(SackBlock {
-                left: *left as u32,
-                right: right as u32,
-            })
-        })
-    }
-
-    /// The first part of `[seq, end)` that is held out of order.
-    pub fn held_in(&self, seq: u32, end: u32) -> Option<SackBlock> {
-        let (from, to) = (self.place(seq), self.place(end));
-        if from >= to {
-            return None;
-        }
-        let first = self.out_of_order.range(..=from).next_back();
-        let behind = (Bound::Excluded(from), Bound::Excluded(to));
-        let mut found: Option<(i64, i64)> = None;
-        for (at, held) in first.into_iter().chain(self.out_of_order.range(behind)) {
-            let left = from.max(*at);
-            let right = to.min(at + held.len() as i64);
-            if left >= right {
-                continue;
-            }
-            match &mut found {
-                None => found = Some((left, right)),
-                Some((_, until)) if *until == left => *until = right,
-                Some(_) => break,
+    /// SACK blocks describing currently-held out-of-order ranges, furthest
+    /// first.
+    pub fn sack_blocks(&self, rcv_nxt: u32) -> Vec<super::sack::SackBlock> {
+        let seq = |at: u64| rcv_nxt.wrapping_add((at - self.received) as u32);
+        let mut blocks: Vec<super::sack::SackBlock> = Vec::new();
+        for (&at, run) in &self.ofo {
+            let (left, right) = (seq(at), seq(at + run.len() as u64));
+            match blocks.last_mut() {
+                Some(block) if block.right == left => block.right = right,
+                _ => blocks.push(super::sack::SackBlock { left, right }),
             }
         }
-        found.map(|(left, right)| SackBlock {
-            left: left as u32,
-            right: right as u32,
-        })
+        blocks.reverse();
+        blocks
     }
 }
 
@@ -567,14 +745,169 @@ mod tests {
         let mut rcv_nxt = 100;
         rcv_nxt = r.accept(200, b"E", rcv_nxt);
         rcv_nxt = r.accept(300, b"F", rcv_nxt);
-        let blocks: Vec<_> = r.held_ranges().collect();
+        let blocks = r.sack_blocks(rcv_nxt);
         narf_kernel_test::kt_assert_eq!(blocks.len(), 2);
-        narf_kernel_test::kt_assert_eq!(blocks[0].left, 200);
-        narf_kernel_test::kt_assert_eq!(blocks[1].left, 300);
-        let _ = rcv_nxt;
+        // MRU first.
+        narf_kernel_test::kt_assert_eq!(blocks[0].left, 300);
+        narf_kernel_test::kt_assert_eq!(blocks[1].left, 200);
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/tcp/socket_buf", recv_buf_sack_blocks_after_ooo);
+
+    /// Whatever order overlapping pieces of a stream arrive in, and across a
+    /// sequence number wrap, what is read is the stream, and nothing of the
+    /// out-of-order accounting is left over.
+    fn recv_buf_overlapping_pieces_reassemble() -> narf_kernel_test::TestResult {
+        const LEN: usize = 200 * 1024;
+        let stream: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+        let base = u32::MAX - 70_000;
+        // Pieces of 3000 bytes every 2000, in steps that visit all of them in
+        // a scattered order; every third one again, longer.
+        let pieces = LEN / 2000;
+        for step in [1usize, 37, 65, pieces - 1] {
+            let mut r = RecvBuf::new(256 * 1024);
+            let mut rcv_nxt = base;
+            for i in 0..pieces {
+                let n = (i * step + step) % pieces;
+                let at = n * 2000;
+                for len in [3000, if n % 3 == 0 { 7000 } else { 0 }] {
+                    let piece = &stream[at..(at + len).min(LEN)];
+                    let q = r.queue(base.wrapping_add(at as u32), piece, rcv_nxt);
+                    rcv_nxt = q.rcv_nxt;
+                    let held: usize = r.ofo.values().map(Vec::len).sum();
+                    narf_kernel_test::kt_assert_eq!(held, r.ofo_bytes);
+                    let charged: usize = r.ofo.values().map(run_truesize).sum();
+                    narf_kernel_test::kt_assert_eq!(charged, r.ofo_truesize);
+                }
+            }
+            narf_kernel_test::kt_assert_eq!(rcv_nxt, base.wrapping_add(LEN as u32));
+            narf_kernel_test::kt_assert_eq!((r.ofo_bytes, r.ofo_truesize), (0, 0));
+            narf_kernel_test::kt_assert_eq!(r.ofo.len(), 0);
+            let mut got = alloc::vec![0u8; LEN + 1];
+            narf_kernel_test::kt_assert_eq!(r.read(&mut got), LEN);
+            narf_kernel_test::kt_assert!(got[..LEN] == stream[..]);
+        }
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/socket_buf", recv_buf_overlapping_pieces_reassemble);
+
+    /// `tcp_try_rmem_schedule` as `tcp::mem` does it, but for the limits of
+    /// `tcp_mem`: `None` when the segment has no room.
+    fn arrive(r: &mut RecvBuf, seq: u32, data: &[u8], rcv_nxt: u32) -> Option<Queued> {
+        let in_order = crate::tcp::congestion::seq_leq(seq, rcv_nxt);
+        if !r.can_ingest(data.len(), in_order) {
+            r.collapse_out_of_order();
+        }
+        while !r.can_ingest(data.len(), in_order) {
+            if !r.prune_out_of_order(seq, rcv_nxt) {
+                return None;
+            }
+        }
+        Some(r.queue(seq, data, rcv_nxt))
+    }
+
+    /// One-byte pieces with gaps between them stay within the buffer they
+    /// are charged to (`tcp_prune_ofo_queue`): the ones furthest from the
+    /// gap go first, nearer ones are still taken, a dropped piece is not
+    /// reported as held, and the stream completes once it is sent again.
+    fn recv_buf_ofo_overhead_is_bounded() -> narf_kernel_test::TestResult {
+        const LIMIT: usize = 64 * 1024;
+        let mut r = RecvBuf::new(LIMIT);
+        let mut refused = 0;
+        // Furthest first, every second byte of the window.
+        for at in (1..LIMIT as u32).rev().step_by(2) {
+            let held = arrive(&mut r, at, &[at as u8], 0).and_then(|q| q.sack);
+            refused += usize::from(held.is_none());
+            narf_kernel_test::kt_assert!(r.charged() <= 2 * LIMIT);
+        }
+        // Each piece was nearer the gap than all held ones: always taken.
+        narf_kernel_test::kt_assert_eq!(refused, 0);
+        narf_kernel_test::kt_assert!(r.ofo.len() <= 2 * LIMIT / OFO_RUN_OVERHEAD);
+        // One beyond everything held is refused when there is no room.
+        while r.charged() + OFO_RUN_OVERHEAD < 2 * LIMIT {
+            let end = r.ooo_span();
+            narf_kernel_test::kt_assert!(arrive(&mut r, end + 1, b"x", 0).is_some());
+        }
+        let (end, runs) = (r.ooo_span(), r.ofo.len());
+        narf_kernel_test::kt_assert_eq!(arrive(&mut r, end + 1, b"x", 0), None);
+        narf_kernel_test::kt_assert_eq!((r.ooo_span(), r.ofo.len()), (end, runs));
+        // The peer sends the window again, in order.
+        let stream: Vec<u8> = (0..LIMIT).map(|i| i as u8).collect();
+        let mut rcv_nxt = 0;
+        for (i, piece) in stream.chunks(1400).enumerate() {
+            let Some(q) = arrive(&mut r, (i * 1400) as u32, piece, rcv_nxt) else {
+                return narf_kernel_test::TestResult::Fail("no room for data in order");
+            };
+            rcv_nxt = q.rcv_nxt;
+            narf_kernel_test::kt_assert!(r.charged() <= 2 * LIMIT);
+        }
+        narf_kernel_test::kt_assert_eq!(rcv_nxt, LIMIT as u32);
+        narf_kernel_test::kt_assert!(r.ofo.is_empty() && r.ofo_truesize == 0);
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/socket_buf", recv_buf_ofo_overhead_is_bounded);
+
+    /// Pieces that touch are joined before anything is dropped
+    /// (`tcp_collapse_ofo_queue`): a whole window in small pieces, the last one
+    /// first, is held and read as it was sent.
+    fn recv_buf_joins_pieces_that_touch() -> narf_kernel_test::TestResult {
+        const LIMIT: usize = 256 * 1024;
+        const PIECE: usize = 100;
+        const LEN: usize = LIMIT / PIECE * PIECE;
+        let stream: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+        let base = u32::MAX - 100_000;
+        let mut r = RecvBuf::new(LIMIT);
+        for at in (PIECE..LEN).step_by(PIECE).rev() {
+            let seq = base.wrapping_add(at as u32);
+            let took = arrive(&mut r, seq, &stream[at..at + PIECE], base);
+            narf_kernel_test::kt_assert_eq!(took.map(|q| q.ofo_merged), Some(0));
+            narf_kernel_test::kt_assert_eq!(r.ofo_bytes, LEN - at);
+            narf_kernel_test::kt_assert!(r.charged() <= 2 * LIMIT);
+        }
+        let charged: usize = r.ofo.values().map(run_truesize).sum();
+        narf_kernel_test::kt_assert_eq!(charged, r.ofo_truesize);
+        narf_kernel_test::kt_assert!(r.ofo.values().all(|run| run.len() <= OFO_RUN_MAX));
+        let rcv_nxt = r.accept(base, &stream[..PIECE], base);
+        narf_kernel_test::kt_assert_eq!(rcv_nxt, base.wrapping_add(LEN as u32));
+        let mut got = alloc::vec![0u8; LEN + 1];
+        narf_kernel_test::kt_assert_eq!(r.read(&mut got), LEN);
+        narf_kernel_test::kt_assert!(got[..LEN] == stream[..]);
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/socket_buf", recv_buf_joins_pieces_that_touch);
+
+    /// What arrives twice is reported as such, before the gap and past it, one
+    /// range at a time.
+    fn recv_buf_reports_what_came_twice() -> narf_kernel_test::TestResult {
+        let base = u32::MAX - 20;
+        let seq = |off: u32| base.wrapping_add(off);
+        let range = |a: u32, b: u32| Some((seq(a), seq(b)));
+        let data = [0u8; 100];
+        let mut r = RecvBuf::new(4096);
+        let mut rcv_nxt = r.accept(base, &data[..30], base);
+        // (offset, length) and the range that came twice.
+        for (off, len, want) in [
+            (0u32, 30usize, range(0, 30)),
+            (10, 5, range(10, 15)),
+            (20, 20, range(20, 30)),
+            (60, 10, None),
+            (62, 5, range(62, 67)),
+            (55, 10, range(60, 65)),
+            (68, 12, range(68, 70)),
+            (90, 5, None),
+            // Reaches two runs that do not touch: the first counts.
+            (50, 50, range(55, 80)),
+            // Fills the gap and reaches into the run past it.
+            (40, 15, range(50, 55)),
+        ] {
+            let q = r.queue(seq(off), &data[..len], rcv_nxt);
+            narf_kernel_test::kt_assert_eq!((off, q.dup), (off, want));
+            rcv_nxt = q.rcv_nxt;
+        }
+        narf_kernel_test::kt_assert_eq!(rcv_nxt, seq(100));
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/socket_buf", recv_buf_reports_what_came_twice);
 
     fn recv_buf_free_window_decreases() -> narf_kernel_test::TestResult {
         let mut r = RecvBuf::new(100);
@@ -616,7 +949,11 @@ mod tests {
             let held = model[whole..].iter().filter(|here| **here).count();
             narf_kernel_test::kt_assert_eq!(r.queued(), whole + held);
             narf_kernel_test::kt_assert!(r.capacity() >= r.queued());
-            let ranges: usize = r.held_ranges().map(|range| range.len() as usize).sum();
+            let ranges: usize = r
+                .sack_blocks(next)
+                .iter()
+                .map(|b| b.right.wrapping_sub(b.left) as usize)
+                .sum();
             narf_kernel_test::kt_assert_eq!(ranges, held);
             got = whole;
         }
@@ -628,29 +965,32 @@ mod tests {
     }
     narf_kernel_test::kernel_test_in!("net/tcp/socket_buf", recv_buf_stitches_whatever_order);
 
-    /// A hole at the front of a long window full of tiny segments: each arrives
-    /// under the connection lock, which has no long piece of memory to give.
-    fn recv_buf_holds_many_tiny_segments() -> narf_kernel_test::TestResult {
-        const N: u32 = 20_000;
-        let r = narf_lib::sync::IrqSafeSpinLock::new(RecvBuf::new(1 << 20));
-        for n in 0..N {
-            // Every other byte, so that no two of them join.
-            r.lock().accept(2 * n + 2, b"x", 1);
-        }
+    /// A merged segment is held in pieces: it arrives under the connection lock,
+    /// which has no long piece of memory to give.
+    fn recv_buf_holds_a_long_segment_in_pieces() -> narf_kernel_test::TestResult {
+        const LEN: usize = 60_000;
+        let stream: Vec<u8> = (0..=LEN).map(|i| (i % 251) as u8).collect();
+        let r = narf_lib::sync::IrqSafeSpinLock::new(RecvBuf::new(256 * 1024));
+        let q = r.lock().queue(1, &stream[1..], 0);
+        narf_kernel_test::kt_assert_eq!(q.sack, Some((1, LEN as u32 + 1)));
+        narf_kernel_test::kt_assert_eq!((q.dup, q.ofo_merged), (None, 0));
+        // The same again is one segment that was not needed.
+        let q = r.lock().queue(1, &stream[1..], 0);
+        narf_kernel_test::kt_assert_eq!(q.dup, Some((1, LEN as u32 + 1)));
+        narf_kernel_test::kt_assert_eq!(q.ofo_merged, 1);
         let mut r = r.into_inner();
-        narf_kernel_test::kt_assert_eq!(r.queued(), N as usize);
-        narf_kernel_test::kt_assert_eq!(r.held_ranges().count(), N as usize);
-        narf_kernel_test::kt_assert_eq!(r.held_in(7, 12), Some(SackBlock { left: 8, right: 9 }));
-        // Those between them make one range of it.
-        for n in 0..N - 1 {
-            r.accept(2 * n + 3, b"y", 1);
-        }
-        narf_kernel_test::kt_assert_eq!(r.held_ranges().count(), 1);
-        narf_kernel_test::kt_assert_eq!(r.accept(1, b"z", 1), 2 * N + 1);
-        narf_kernel_test::kt_assert_eq!(r.queued(), 2 * N as usize);
+        narf_kernel_test::kt_assert!(r.ofo.values().all(|run| run.capacity() <= OFO_RUN_MAX));
+        narf_kernel_test::kt_assert_eq!(r.sack_blocks(0).len(), 1);
+        narf_kernel_test::kt_assert_eq!(r.accept(0, &stream[..1], 0), LEN as u32 + 1);
+        let mut got = alloc::vec![0u8; LEN + 2];
+        narf_kernel_test::kt_assert_eq!(r.read(&mut got), LEN + 1);
+        narf_kernel_test::kt_assert!(got[..=LEN] == stream[..]);
         narf_kernel_test::TestResult::Pass
     }
-    narf_kernel_test::kernel_test_in!("net/tcp/socket_buf", recv_buf_holds_many_tiny_segments);
+    narf_kernel_test::kernel_test_in!(
+        "net/tcp/socket_buf",
+        recv_buf_holds_a_long_segment_in_pieces
+    );
 
     /// Block copies must preserve byte order across the end of a page
     /// for both buffers, including a partial read and a partial ACK.

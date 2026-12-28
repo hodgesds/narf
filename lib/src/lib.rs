@@ -54,6 +54,7 @@ pub mod perf;
 pub mod perf_limits;
 pub mod perf_pmu;
 pub mod readiness;
+pub mod siphash;
 pub mod smp;
 pub mod smp_call;
 pub mod sync;
