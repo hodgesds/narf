@@ -10,17 +10,14 @@
 //! [`register_video`] which:
 //!
 //! 1. Allocates the next `/dev/video<N>` index.
-//! 2. Registers a [`VideoFile`] node that exposes the camera's frame
-//!    queue as a byte-stream file.
+//! 2. Registers a [`VideoFile`] node, whose ioctls and mappings
+//!    ([`crate::v4l2_ioctl`]) stream the camera's frames.
 //! 3. Registers `/sys/class/video4linux/video<N>/` kobject with `dev`,
 //!    `name`, and `index` attributes.
 //!
 //! ## FileOps
 //!
-//! - `read`  → return next reassembled frame bytes (waits if streaming not
-//!   yet delivered a frame; returns 0 / empty on no frame in NARF
-//!   since there is no blocking sleep here — caller polls).
-//! - `write` → `InvalidData` (V4L2 output devices not supported).
+//! - `read`, `write` → `EINVAL`: `uvc_fops` has neither.
 //! - `poll_readiness` → `POLL_IN` when a frame is ready.
 //!
 //! ## Sysfs
@@ -34,12 +31,6 @@
 //! `drivers/media/v4l2-core/v4l2-dev.c::__video_register_device`
 //! (GPL-2.0-or-later).  Major 81 = `VIDEO_MAJOR` as defined in
 //! `include/uapi/linux/major.h`.
-//!
-//! ## Deferred
-//!
-//! - V4L2 VIDIOC_* ioctl surface (NARF has no ioctl today).
-//! - mmap'd buffer delivery (VIDIOC_MMAP / DMABUF).
-//! - V4L2 control ioctls (brightness, contrast, etc.).
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -47,6 +38,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
+use core::future::Future;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_filesystem::{
@@ -55,6 +47,8 @@ use narf_filesystem::{
 };
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::uvc::commit::VsProbeCommit;
 
 // ── Major number ─────────────────────────────────────────────────────────
 
@@ -72,35 +66,28 @@ fn alloc_index() -> usize {
     VIDEO_NEXT_INDEX.fetch_add(1, Ordering::Relaxed)
 }
 
-// ── Per-device frame buffer ───────────────────────────────────────────────
-
-/// A single captured video frame stored as a heap-allocated byte vector.
-#[derive(Clone, Debug)]
-pub struct VideoFrame {
-    pub data: Vec<u8>,
-}
+// ── Per-device state ──────────────────────────────────────────────────────
 
 /// Shared state for one video device.
 ///
-/// The camera driver enqueues completed frames here via `push_frame`;
-/// the devfs file node dequeues them via `pop_frame` (raw-read path) or the
-/// V4L2 `DQBUF` ioctl fills a streaming buffer from the same queue.
+/// The camera driver hands completed frames to `deliver_frame`, which fills
+/// the first queued buffer; the V4L2 `DQBUF` ioctl gives that to the reader.
 #[derive(Debug)]
 pub struct VideoDevice {
     pub index: usize,
     /// Camera description string (e.g. "USB 2.0 Camera").
     pub name: String,
-    /// Pending frame queue (FIFO, capacity 4).
-    frames: Vec<VideoFrame>,
     /// Current negotiated capture format (`VIDIOC_G/S_FMT`).
     pub format: crate::v4l2_ioctl::PixFormat,
     /// Supported pixel formats for `VIDIOC_ENUM_FMT`.
     pub formats: Vec<crate::v4l2_ioctl::FmtEntry>,
-    /// The frame interval `VIDIOC_S_PARM` asked for, in 100 ns units; 0
-    /// when the application never set one. STREAMON requests the nearest
-    /// one the committed frame size supports
-    /// ([`VideoDevice::frame_interval_100ns`]).
-    pub frame_interval: u32,
+    /// What the camera answered when it was last asked for a format or an
+    /// interval (`uvc_streaming::ctrl`), which `VIDIOC_STREAMON` commits it
+    /// to. While it has not answered, `max_payload_transfer_size` is 0.
+    pub control: VsProbeCommit,
+    /// `bFormatIndex` of the format that stands in for one the camera does
+    /// not have (`uvc_streaming::def_format`).
+    pub(crate) default_format: u8,
     /// User controls (`VIDIOC_QUERYCTRL` / `G_CTRL` / `S_CTRL`).
     ///
     /// Synthetic nodes start with the invented
@@ -132,18 +119,30 @@ pub struct VideoDevice {
     /// queue: from the `REQBUFS` that made the pool to the one that frees it,
     /// or to the last close.
     pub(crate) owner: Option<Weak<IrqSafeSpinLock<crate::v4l2_ioctl::FdEvents>>>,
+    /// How many opens there are of each `enum v4l2_priority`
+    /// (`v4l2_prio_state`).
+    pub(crate) opens: [usize; 4],
+    /// The files that subscribed to events.
+    pub(crate) listeners: Vec<Weak<IrqSafeSpinLock<crate::v4l2_ioctl::FdEvents>>>,
     /// Whoever sets the queue up, starts or stops it has it to themselves
     /// (`vb2_queue::lock`).
     pub(crate) queue_lock: Arc<narf_lib::mutex::Mutex<()>>,
     /// The last close of `owner` has happened, and a task is still stopping
     /// the stream or giving up the buffers.
     pub(crate) releasing: bool,
-    /// Running capture sequence counter, stamped into dequeued buffers.
+    /// Number of the next frame since `STREAMON`, whether a buffer waits for it
+    /// or not.
     pub sequence: u32,
+    /// How many buffers were queued so far, which gives each its place.
+    pub(crate) turns: u64,
+    /// A `DQBUF` waits for a frame.
+    pub(crate) waiting_in_dqbuf: bool,
+    /// No buffer was queued since the queue was set up or stopped.
+    pub(crate) waiting_for_buffers: bool,
     /// Poll/epoll readiness cell. `POLL_IN` is raised when a frame is ready
-    /// (a `Done` MMAP buffer or a queued raw-read frame) and cleared when
-    /// drained. Shared (`Arc`) with every [`VideoFile`] so `FileOps::with_readiness`
-    /// can borrow it without taking the device lock.
+    /// (a `Done` buffer) and cleared when drained. Shared (`Arc`) with every
+    /// [`VideoFile`] so `FileOps::with_readiness` can borrow it without taking
+    /// the device lock.
     pub readiness: Arc<Readiness>,
     /// The capture stream failed for good (vb2's `q->error`): `QBUF` and a
     /// waiting `DQBUF` fail with `EIO` and `poll` reports `POLLERR` until
@@ -160,20 +159,21 @@ impl VideoDevice {
     }
 
     /// Construct a device advertising `formats` (from the UVC descriptor walk).
-    /// The initial capture format is the first format's first frame size.
+    /// The initial capture format is the first format's first frame size,
+    /// until [`Self::set_control`] knows better.
     pub fn with_formats(
         index: usize,
         name: String,
         formats: Vec<crate::v4l2_ioctl::FmtEntry>,
     ) -> Self {
-        let format = crate::v4l2_ioctl::pix_format_from(&formats);
+        let (format, control) = crate::v4l2_ioctl::initial_format(&formats, None);
         VideoDevice {
             index,
             name,
-            frames: Vec::new(),
             format,
             formats,
-            frame_interval: 0,
+            control,
+            default_format: control.format_index,
             controls: crate::v4l2_ioctl::default_controls(),
             controls_pending: false,
             control_ops: None,
@@ -181,61 +181,73 @@ impl VideoDevice {
             stream_ops: None,
             buffers: Vec::new(),
             owner: None,
+            opens: [0; 4],
+            listeners: Vec::new(),
             queue_lock: Arc::new(narf_lib::mutex::Mutex::new(())),
             releasing: false,
             sequence: 0,
+            turns: 0,
+            waiting_in_dqbuf: false,
+            waiting_for_buffers: true,
             readiness: Arc::new(Readiness::new(0)),
             queue_error: false,
             disconnected: false,
         }
     }
 
-    /// The frame interval (100 ns units) a stream of the committed format
-    /// runs at: the `VIDIOC_S_PARM` request snapped to what the frame size
-    /// supports, or 30 fps when none was made. This is what `VIDIOC_G_PARM`
-    /// reports and what the class driver puts in the UVC PROBE.
-    pub fn frame_interval_100ns(&self) -> u32 {
-        crate::v4l2_ioctl::effective_frame_interval(
-            &self.formats,
-            &self.format,
-            self.frame_interval,
-        )
-        .0
+    /// Start from `control`, what the camera streams unless it is told
+    /// otherwise. If that is none of the node's formats, it starts from the
+    /// first of them, which the camera has not been asked for.
+    fn set_control(&mut self, control: VsProbeCommit) {
+        let initial = crate::v4l2_ioctl::initial_format(&self.formats, Some(control));
+        (self.format, self.control) = initial;
+        self.default_format = self.control.format_index;
     }
 
-    /// Enqueue a complete frame. Drops oldest if over capacity (4).
-    pub fn push_frame(&mut self, data: Vec<u8>) {
-        if self.frames.len() >= 4 {
-            self.frames.remove(0);
-        }
-        self.frames.push(VideoFrame { data });
+    /// `v4l2_prio_max`: the highest priority of an open, 0 without one.
+    pub(crate) fn highest_priority(&self) -> u32 {
+        let highest = self.opens.iter().rposition(|opens| *opens != 0);
+        highest.unwrap_or(0) as u32
     }
 
     /// Deliver a freshly captured frame from the driver's capture pump.
     ///
-    /// While streaming with a queued MMAP buffer, the frame is copied straight
-    /// into that buffer and stamped with a monotonic capture timestamp (the
-    /// live `DQBUF` path). Otherwise it falls back to the raw-read FIFO. Either
-    /// way `POLL_IN` is raised so blocked `poll`/`select`/`epoll`/`DQBUF`
-    /// waiters wake.
+    /// The frame is copied straight into the first queued buffer and stamped
+    /// with a monotonic capture timestamp, and `POLL_IN` is raised so blocked
+    /// `poll`/`select`/`epoll`/`DQBUF` waiters wake. A frame that no buffer
+    /// waits for is lost (`uvc_queue_get_current_buffer`).
     pub fn deliver_frame(&mut self, data: Vec<u8>) {
-        let ts = narf_time::monotonic_ns();
-        if self.streaming && crate::v4l2_ioctl::fill_queued_buffer(self, &data, ts) {
-            self.refresh_readiness();
+        if !self.streaming {
             return;
         }
-        self.push_frame(data);
-        self.refresh_readiness();
+        let sequence = self.sequence;
+        self.sequence = sequence.wrapping_add(1);
+        let ts = narf_time::monotonic_ns();
+        if crate::v4l2_ioctl::fill_queued_buffer(self, &data, ts, sequence) {
+            self.refresh_readiness();
+        }
     }
 
-    /// Recompute the `POLL_IN` readiness level from the current frame/buffer
+    /// `__vb2_queue_cancel`: nothing streams, and every buffer is userspace's.
+    /// Whoever waits for a frame hears of it.
+    pub(crate) fn cancel_queue(&mut self) {
+        self.streaming = false;
+        self.waiting_for_buffers = true;
+        self.clear_queue_error();
+        for buf in &mut self.buffers {
+            buf.cancel();
+        }
+        self.refresh_readiness();
+        self.readiness.notify(POLL_IN | POLL_ERR);
+    }
+
+    /// Recompute the `POLL_IN` readiness level from the current buffer
     /// state. Called after every produce/consume transition.
     pub fn refresh_readiness(&self) {
-        let ready = !self.frames.is_empty()
-            || self
-                .buffers
-                .iter()
-                .any(|b| b.state == crate::v4l2_ioctl::QState::Done);
+        let ready = self
+            .buffers
+            .iter()
+            .any(|b| b.state == crate::v4l2_ioctl::QState::Done);
         if ready {
             self.readiness.set(POLL_IN, 0);
         } else {
@@ -272,30 +284,10 @@ impl VideoDevice {
         self.readiness.set(POLL_ERR | POLL_HUP, 0);
     }
 
-    /// Dequeue the oldest frame, if any.
-    pub fn pop_frame(&mut self) -> Option<VideoFrame> {
-        if self.frames.is_empty() {
-            None
-        } else {
-            Some(self.frames.remove(0))
-        }
-    }
-
-    /// Drop all pending frames (e.g. on `VIDIOC_STREAMOFF`).
-    pub fn clear_frames(&mut self) {
-        self.frames.clear();
-    }
-
     /// The queue has no buffers, stream or owner any more.
     pub(crate) fn give_up_queue(&mut self) {
-        self.clear_frames();
         self.owner = None;
         self.refresh_readiness();
-    }
-
-    /// `true` when at least one frame is waiting.
-    pub fn has_frame(&self) -> bool {
-        !self.frames.is_empty()
     }
 }
 
@@ -325,22 +317,50 @@ pub fn register_video(name: &str) -> usize {
 /// Register a camera advertising a real format table parsed from its UVC
 /// streaming descriptors (see [`crate::v4l2_ioctl::uvc_to_v4l2_formats`]).
 /// An empty `formats` falls back to [`crate::v4l2_ioctl::default_formats`], so
-/// a parse failure still yields a usable node.
-pub fn register_video_with_formats(name: &str, formats: Vec<crate::v4l2_ioctl::FmtEntry>) -> usize {
+/// a parse failure still yields a usable node. `control` is what the camera
+/// says it streams by default, if it did.
+pub fn register_video_with_formats(
+    name: &str,
+    formats: Vec<crate::v4l2_ioctl::FmtEntry>,
+    control: Option<VsProbeCommit>,
+) -> usize {
     let idx = alloc_index();
     let formats = if formats.is_empty() {
         crate::v4l2_ioctl::default_formats()
     } else {
         formats
     };
-    let dev = Arc::new(IrqSafeSpinLock::new(VideoDevice::with_formats(
-        idx,
-        name.into(),
-        formats,
-    )));
-    VIDEO_NODES.lock().push(dev);
+    let mut dev = VideoDevice::with_formats(idx, name.into(), formats);
+    if let Some(control) = control {
+        dev.set_control(control);
+    }
+    VIDEO_NODES.lock().push(Arc::new(IrqSafeSpinLock::new(dev)));
     register_sysfs(idx, name);
     idx
+}
+
+/// Start a registered video device from what its camera streams by default,
+/// which `defaults` asks it for. If an application has chosen a format by then,
+/// that one stays, and the camera is not asked.
+pub async fn set_default_stream(
+    index: usize,
+    defaults: impl Future<Output = Option<VsProbeCommit>>,
+) {
+    let Some(dev) = get_device(index) else {
+        return;
+    };
+    let queue_lock = dev.lock().queue_lock.clone();
+    let _turn = queue_lock.lock().await;
+    let asked = {
+        let g = dev.lock();
+        g.control.max_payload_transfer_size != 0 || !g.buffers.is_empty()
+    };
+    if asked {
+        return;
+    }
+    if let Some(control) = defaults.await {
+        dev.lock().set_control(control);
+    }
 }
 
 /// Install hardware streaming hooks on a registered video device (see
@@ -498,14 +518,21 @@ fn register_sysfs(idx: usize, camera_name: &str) {
 #[derive(Debug)]
 struct VideoOpen {
     dev: Arc<IrqSafeSpinLock<VideoDevice>>,
-    /// V4L2 event state (`SUBSCRIBE_EVENT`/`DQEVENT`).
+    /// V4L2 event state (`SUBSCRIBE_EVENT`/`DQEVENT`) and priority.
     events: Arc<IrqSafeSpinLock<crate::v4l2_ioctl::FdEvents>>,
+    /// Counted in [`VideoDevice::opens`]. The devfs node itself is not.
+    counted: bool,
 }
 
 impl Drop for VideoOpen {
     fn drop(&mut self) {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        if self.counted {
+            let mut dev = self.dev.lock();
+            let priority = self.events.lock().priority as usize;
+            dev.opens[priority] = dev.opens[priority].saturating_sub(1);
+        }
         crate::v4l2_ioctl::release(&self.dev, &self.events);
     }
 }
@@ -530,12 +557,23 @@ pub struct VideoFile {
 
 impl VideoFile {
     pub fn new(dev: Arc<IrqSafeSpinLock<VideoDevice>>) -> Self {
-        let readiness = dev.lock().readiness.clone();
-        let events = Arc::new(IrqSafeSpinLock::new(crate::v4l2_ioctl::FdEvents::new()));
+        Self::with(dev, false)
+    }
+
+    fn with(dev: Arc<IrqSafeSpinLock<VideoDevice>>, counted: bool) -> Self {
+        let events = crate::v4l2_ioctl::FdEvents::new();
+        let readiness = {
+            let mut dev = dev.lock();
+            if counted {
+                dev.opens[events.priority as usize] += 1;
+            }
+            dev.readiness.clone()
+        };
         VideoFile {
             open: Arc::new(VideoOpen {
                 dev: dev.clone(),
-                events,
+                events: Arc::new(IrqSafeSpinLock::new(events)),
+                counted,
             }),
             dev,
             readiness,
@@ -551,52 +589,19 @@ impl FileOps for VideoFile {
         narf_filesystem::devfs::char_device_inode(self.rdev())
     }
 
-    /// Return the next complete frame's bytes.
-    ///
-    /// Returns 0 bytes (EOF-ish) when no frame is queued; callers that
-    /// want blocking behaviour poll on `poll_readiness` returning `POLL_IN`.
-    ///
-    /// Note: real V4L2 needs VIDIOC_* ioctl for format negotiation and
-    /// DMABUF/MMAP buffer mapping; this simple read path is sufficient for
-    /// a single-frame capture test without ioctl support.
-    ///
-    /// While another open has the buffer queue, `EBUSY` (`vb2_fop_read`).
-    ///
-    /// Linux ref: `v4l2_read` → `vb2_read` in
-    /// `drivers/media/common/videobuf2/videobuf2-v4l2.c`.
-    fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+    /// `v4l2_read` of a device whose driver reads nothing.
+    fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        let __inner = {
-            Box::pin(async move {
-                crate::v4l2_ioctl::wait_for_release(&self.dev).await;
-                let mut dev = self.dev.lock();
-                if crate::v4l2_ioctl::is_busy(&dev, &self.open.events) {
-                    return Err(FsError::Busy);
-                }
-                let n = match dev.pop_frame() {
-                    Some(f) => {
-                        let copy = f.data.len().min(buf.len());
-                        buf[..copy].copy_from_slice(&f.data[..copy]);
-                        copy
-                    }
-                    None => 0,
-                };
-                dev.refresh_readiness();
-                Ok(n)
-            })
-        };
+        let __inner = Box::pin(async move { Err(FsError::InvalidData) });
         narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
-    /// Video capture devices do not support write.
-    ///
-    /// Linux: `v4l2_write` returns `-EINVAL` for capture devices.
-    /// NARF has no `FsError::InvalidData`; `Unsupported` is the closest match.
+    /// `v4l2_write`, as [`Self::read`].
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        let __inner = { Box::pin(async move { Err(FsError::Unsupported) }) };
+        let __inner = Box::pin(async move { Err(FsError::InvalidData) });
         narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
@@ -623,14 +628,32 @@ impl FileOps for VideoFile {
         (81u64 << 8) | self.dev.lock().index as u64
     }
 
-    /// Current readiness level: `POLL_IN` when a captured frame is ready
-    /// (a `Done` MMAP buffer or a queued raw-read frame), plus `POLL_PRI` when
-    /// a V4L2 event is pending for this fd (`DQEVENT`).
+    /// `vb2_poll`: `POLL_IN` when a captured frame is ready (a `Done` buffer),
+    /// or `POLL_ERR` where none will come: while nothing streams, no buffer was
+    /// queued yet, or the queue failed. `POLL_PRI` when a V4L2 event is pending
+    /// for this fd (`DQEVENT`).
+    ///
+    /// Linux leaves `POLLERR` out for a caller that asks for events alone, which
+    /// this does not know. It takes a file that subscribed to events for one.
     fn poll_readiness(&self) -> u32 {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let mut mask = self.readiness.mask();
-        if self.open.events.lock().has_events() {
+        let (pending, subscribed) = {
+            let events = self.open.events.lock();
+            (events.has_events(), events.has_subscriptions())
+        };
+        let idle = {
+            let dev = self.dev.lock();
+            !dev.streaming || dev.waiting_for_buffers
+        };
+        if idle && !subscribed {
+            mask |= POLL_ERR;
+        }
+        if mask & POLL_ERR != 0 {
+            mask &= !POLL_IN;
+        }
+        if pending || mask & POLL_HUP != 0 {
             mask |= POLL_PRI;
         }
         mask
@@ -643,6 +666,37 @@ impl FileOps for VideoFile {
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         f(&self.readiness);
         true
+    }
+
+    /// The cell knows only of frames and of a queue that failed. The rest of
+    /// [`Self::poll_readiness`] counts too for who starts to wait.
+    fn arm_readiness(
+        &self,
+        task_id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> Option<core::task::Poll<u32>> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let armed = self.readiness.arm(task_id, interest, waker);
+        let ready = self.poll_readiness() & interest;
+        if ready == 0 {
+            return Some(armed);
+        }
+        self.readiness.disarm(task_id);
+        Some(core::task::Poll::Ready(ready))
+    }
+
+    fn arm_readiness_persistent(
+        &self,
+        id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> Option<u32> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let _ = self.readiness.arm_persistent(id, interest, waker);
+        Some(self.poll_readiness() & interest)
     }
 
     /// V4L2 `VIDIOC_*` ioctl surface (format/controls/streaming buffers).
@@ -667,8 +721,29 @@ impl FileOps for VideoFile {
     /// Linux ref: `v4l2_open` → `v4l2_fh_init` per `struct file`.
     fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
         Ok(Some(
-            Arc::new(VideoFile::new(self.dev.clone())) as Arc<dyn FileOps>
+            Arc::new(VideoFile::with(self.dev.clone(), true)) as Arc<dyn FileOps>
         ))
+    }
+
+    /// `vb2_mmap`: a buffer is mapped shared and readable.
+    fn validate_mmap(
+        &self,
+        _offset: u64,
+        _len: usize,
+        prot: u32,
+        flags: u32,
+    ) -> Result<u32, FsError> {
+        const PROT_READ: u32 = 1;
+        const MAP_SHARED: u32 = 1;
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        if self.dev.lock().disconnected {
+            return Err(FsError::NoDevice);
+        }
+        if flags & MAP_SHARED == 0 || prot & PROT_READ == 0 {
+            return Err(FsError::InvalidData);
+        }
+        Ok(prot)
     }
 
     /// `mmap(2)` a `V4L2_MEMORY_MMAP` capture buffer. `offset` is the cookie
@@ -811,35 +886,23 @@ pub mod tests {
     }
     kernel_test_in!("drivers/video/devfs_bridge", smoke_video_sysfs_name_attr);
 
-    /// /dev/video0 read returns frame bytes after frame push.
-    fn smoke_video_read_returns_frame() -> TestResult {
+    /// A camera has neither `read` nor `write`.
+    fn smoke_video_has_no_read_or_write() -> TestResult {
         __reset_for_test();
         let idx = register_video("TestCam");
-        let dev = get_device(idx).unwrap();
-        // Simulate a captured frame.
-        dev.lock().push_frame(alloc::vec![0xABu8; 64]);
-        let _file = VideoFile::new(dev.clone());
-        let mut out = [0u8; 128];
-        let n = {
-            let frame = dev.lock().pop_frame();
-            match frame {
-                Some(f) => {
-                    let copy = f.data.len().min(out.len());
-                    out[..copy].copy_from_slice(&f.data[..copy]);
-                    copy
-                }
-                None => 0,
-            }
-        };
-        if n != 64 {
-            return TestResult::Fail("expected 64 frame bytes");
-        }
-        if out[0] != 0xAB {
-            return TestResult::Fail("frame byte mismatch");
+        let file = VideoFile::new(get_device(idx).unwrap());
+        let mut byte = [0u8; 1];
+        if narf_scheduler::block_on(file.read(0, &mut byte)) != Err(FsError::InvalidData)
+            || narf_scheduler::block_on(file.write(0, &byte)) != Err(FsError::InvalidData)
+        {
+            return TestResult::Fail("read and write should be EINVAL");
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/video/devfs_bridge", smoke_video_read_returns_frame);
+    kernel_test_in!(
+        "drivers/video/devfs_bridge",
+        smoke_video_has_no_read_or_write
+    );
 
     /// lookup_video("video0") returns Some after registration.
     fn smoke_video_lookup() -> TestResult {
@@ -862,11 +925,12 @@ pub mod tests {
 pub mod v4l2_tests {
     use super::*;
     use alloc::vec;
-    use core::future::Future;
     use core::sync::atomic::AtomicBool;
     use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
     use narf_filesystem::IoctlContext;
     use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_memory::address_space::UserPagePin;
+    use narf_memory::frame::{alloc_frame, free_frame, PhysFrame};
 
     /// Base user-address the mock copies to/from (nonzero, like a real arg).
     const ARG: u64 = 512;
@@ -891,6 +955,19 @@ pub mod v4l2_tests {
         nonblock: bool,
         /// Files "installed" via `install_file`, indexed by returned fd.
         installed: IrqSafeSpinLock<Vec<Arc<dyn FileOps>>>,
+        /// The pages that are mapped at [`PAGES`].
+        pages: Vec<PhysFrame>,
+    }
+
+    /// Where the pages of a [`Mock`] are.
+    const PAGES: u64 = 0x10_0000;
+
+    impl Drop for Mock {
+        fn drop(&mut self) {
+            for page in self.pages.drain(..) {
+                free_frame(page);
+            }
+        }
     }
     impl Mock {
         fn new(nonblock: bool) -> Self {
@@ -898,7 +975,27 @@ pub mod v4l2_tests {
                 mem: IrqSafeSpinLock::new(vec![0u8; 8192]),
                 nonblock,
                 installed: IrqSafeSpinLock::new(Vec::new()),
+                pages: Vec::new(),
             }
+        }
+        /// With `count` zeroed pages.
+        fn with_pages(count: usize) -> Option<Self> {
+            let mut mock = Self::new(true);
+            for _ in 0..count {
+                let page = alloc_frame().ok()?;
+                // SAFETY: the page is new and nobody else's.
+                unsafe {
+                    core::ptr::write_bytes(page.start_address().kernel_mut_ptr::<u8>(), 0, 4096);
+                }
+                mock.pages.push(page);
+            }
+            Some(mock)
+        }
+        /// The byte at `at` of the pages.
+        fn page_byte(&self, at: usize) -> u8 {
+            let page = self.pages[at / 4096].start_address();
+            // SAFETY: the page is this mock's, and `at % 4096` is within it.
+            unsafe { *page.kernel_ptr::<u8>().add(at % 4096) }
         }
         fn installed_file(&self, fd: i32) -> Arc<dyn FileOps> {
             self.installed.lock()[fd as usize].clone()
@@ -952,6 +1049,22 @@ pub mod v4l2_tests {
                 .get(fd as usize)
                 .cloned()
                 .ok_or(FsError::BadFd)
+        }
+        fn pin_user_pages(
+            &self,
+            address: u64,
+            pages: u64,
+            _writable: bool,
+        ) -> Result<Vec<UserPagePin>, FsError> {
+            let first = address.checked_sub(PAGES).ok_or(FsError::BadAddress)? / 4096;
+            let range = first as usize..(first + pages) as usize;
+            let pages = self.pages.get(range).ok_or(FsError::BadAddress)?;
+            let pin = |page: &PhysFrame| {
+                // SAFETY: the mock has the page, which came from `alloc_frame`,
+                // and gives it back with `free_frame`.
+                unsafe { UserPagePin::retain_ram(page.start_address()) }
+            };
+            Ok(pages.iter().map(pin).collect())
         }
     }
 
@@ -1008,6 +1121,66 @@ pub mod v4l2_tests {
         get_device(idx).unwrap()
     }
 
+    /// Bytes of a frame of the camera that [`small`] makes.
+    const SMALL: u32 = 48 * 32 * 2;
+
+    /// A camera whose frames take less than a page.
+    fn small() -> Arc<IrqSafeSpinLock<VideoDevice>> {
+        use crate::uvc::{FrameMode, PixelFmt, StreamFormat};
+        __reset_for_test();
+        let format = StreamFormat {
+            format_index: 1,
+            pixel_fmt: PixelFmt::Yuyv,
+            guid_format: None,
+            default_frame_index: 1,
+            color: None,
+            frames: vec![FrameMode {
+                frame_index: 1,
+                width: 48,
+                height: 32,
+                max_frame_bytes: SMALL,
+                frame_intervals: vec![333_333],
+                continuous_min: None,
+                continuous_max: None,
+                continuous_step: None,
+                default_frame_interval: 333_333,
+            }],
+        };
+        let formats = crate::v4l2_ioctl::uvc_to_v4l2_formats(&[format]);
+        let idx = register_video_with_formats("SmallCam", formats, None);
+        get_device(idx).unwrap()
+    }
+
+    /// REQBUFS.
+    fn request(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, m: &Mock, count: u32, memory: u32) -> u64 {
+        m.put_u32(0, count);
+        m.put_u32(4, 1);
+        m.put_u32(8, memory);
+        ioctl(dev, m, ioc(DIR_WR, 8, 20))
+    }
+
+    const QUERYBUF: u32 = 9;
+    const QBUF: u32 = 15;
+    const DQBUF: u32 = 17;
+    const PREPARE_BUF: u32 = 93;
+
+    /// The request `nr` on MMAP buffer `index`.
+    fn on_buffer(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, m: &Mock, nr: u32, index: u32) -> u64 {
+        for off in 0..22 {
+            m.put_u32(off * 4, 0);
+        }
+        m.put_u32(0, index);
+        m.put_u32(4, 1);
+        m.put_u32(60, 1);
+        ioctl(dev, m, ioc(DIR_WR, nr, 88))
+    }
+
+    /// STREAMON or STREAMOFF.
+    fn stream(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, m: &Mock, on: bool) -> u64 {
+        m.put_u32(0, 1);
+        ioctl(dev, m, ioc(DIR_W, if on { 18 } else { 19 }, 4))
+    }
+
     // v4l2 fourccs for assertions.
     const YUYV: u32 =
         (b'Y' as u32) | ((b'U' as u32) << 8) | ((b'Y' as u32) << 16) | ((b'V' as u32) << 24);
@@ -1025,8 +1198,13 @@ pub mod v4l2_tests {
         if version != 0x0007_0000 {
             return TestResult::Fail("version should be KERNEL_VERSION(7,0,0)");
         }
-        if caps & 0x0000_0001 == 0 || caps & 0x0400_0000 == 0 {
-            return TestResult::Fail("caps must advertise CAPTURE|STREAMING");
+        // DEVICE_CAPS | STREAMING | EXT_PIX_FORMAT | VIDEO_CAPTURE, and of the
+        // node itself all but the first.
+        if caps != 0x8420_0001 || m.get_u32(88) != 0x0420_0001 {
+            return TestResult::Fail("caps are not those of uvcvideo");
+        }
+        if m.get_str(0, 16) != "uvcvideo" {
+            return TestResult::Fail("driver should be uvcvideo");
         }
         if m.get_str(16, 32) != "TestCam" {
             return TestResult::Fail("card should echo the device name");
@@ -1117,10 +1295,10 @@ pub mod v4l2_tests {
         if m.get_u32(0) != 2 {
             return TestResult::Fail("REQBUFS should grant 2 buffers");
         }
-        if m.get_u32(12) & 0x1 == 0 {
-            return TestResult::Fail("REQBUFS caps should advertise SUPPORTS_MMAP");
+        if m.get_u32(12) != 0x17 {
+            return TestResult::Fail("REQBUFS caps should be those of a camera on Linux");
         }
-        // QUERYBUF index 1 → MMAP, offset == length of one buffer.
+        // QUERYBUF index 1 → MMAP, with a cookie of its own.
         m.put_u32(0, 1);
         m.put_u32(4, 1);
         if ioctl(&dev, &m, ioc(DIR_WR, 9, 88)) != 0 {
@@ -1131,12 +1309,11 @@ pub mod v4l2_tests {
         }
         let length = m.get_u32(72);
         let offset = m.get_u32(64);
-        let expect = (640u32 * 480 * 2).div_ceil(4096) * 4096;
-        if length != expect {
-            return TestResult::Fail("buffer length should be page-rounded sizeimage");
+        if length != 640 * 480 * 2 {
+            return TestResult::Fail("buffer length should be sizeimage");
         }
-        if offset != expect {
-            return TestResult::Fail("buffer 1 offset should equal one buffer length");
+        if offset != 1 << 15 {
+            return TestResult::Fail("the cookie should say which buffer it is");
         }
         // REQBUFS(0) frees the pool.
         m.put_u32(0, 0);
@@ -1212,7 +1389,7 @@ pub mod v4l2_tests {
             return TestResult::Fail("DQBUF w/o frame (nonblock) should be EAGAIN");
         }
         // Deliver a frame and DQBUF it.
-        dev.lock().push_frame(alloc::vec![0xABu8; 4096]);
+        dev.lock().deliver_frame(alloc::vec![0xABu8; 4096]);
         m.put_u32(4, 1);
         m.put_u32(60, 1);
         if ioctl(&dev, &m, ioc(DIR_WR, 17, 88)) != 0 {
@@ -1372,11 +1549,24 @@ pub mod v4l2_tests {
 
     static STOPS: AtomicUsize = AtomicUsize::new(0);
 
-    fn start_hook(
-        _node: usize,
-        _format: crate::v4l2_ioctl::PixFormat,
-    ) -> crate::v4l2_ioctl::StreamHookFuture {
-        Box::pin(async { Ok(()) })
+    /// What the camera answers to a PROBE, and what it was asked for so far.
+    static ANSWER: IrqSafeSpinLock<Result<VsProbeCommit, i64>> = IrqSafeSpinLock::new(Err(5));
+    static ASKED: IrqSafeSpinLock<Vec<VsProbeCommit>> = IrqSafeSpinLock::new(Vec::new());
+    /// What STREAMON committed it to.
+    static STARTED: IrqSafeSpinLock<Option<VsProbeCommit>> = IrqSafeSpinLock::new(None);
+
+    fn probe_hook(_node: usize, wish: VsProbeCommit) -> crate::v4l2_ioctl::ProbeHookFuture {
+        Box::pin(async move {
+            ASKED.lock().push(wish);
+            *ANSWER.lock()
+        })
+    }
+
+    fn start_hook(_node: usize, control: VsProbeCommit) -> crate::v4l2_ioctl::StreamHookFuture {
+        Box::pin(async move {
+            *STARTED.lock() = Some(control);
+            Ok(())
+        })
     }
 
     /// The camera answers [`stop_hook`].
@@ -1391,6 +1581,90 @@ pub mod v4l2_tests {
             Ok(())
         })
     }
+
+    const HOOKS: crate::v4l2_ioctl::StreamOps = crate::v4l2_ioctl::StreamOps {
+        probe: probe_hook,
+        start: start_hook,
+        stop: stop_hook,
+    };
+
+    /// TRY_FMT, S_FMT and S_PARM ask the camera and report its answer; STREAMON
+    /// commits it to the last one that an application set.
+    fn formats_are_what_the_camera_answers() -> TestResult {
+        let dev = fresh("c");
+        dev.lock().stream_ops = Some(HOOKS);
+        ASKED.lock().clear();
+        *STARTED.lock() = None;
+        let m = Mock::new(true);
+        // (error, width, sizeimage) of a request for 700x500 YUYV.
+        let format = |nr: u32| {
+            m.put_u32(0, 1);
+            m.put_u32(8, 700);
+            m.put_u32(12, 500);
+            m.put_u32(16, YUYV);
+            let error = ioctl(&dev, &m, ioc(DIR_WR, nr, 208));
+            (error, m.get_u32(8), m.get_u32(28))
+        };
+        let mut answer = VsProbeCommit {
+            hint: 1,
+            format_index: 1,
+            frame_index: 2,
+            frame_interval: 666_666,
+            max_video_frame_size: 12_345,
+            max_payload_transfer_size: 800,
+            ..Default::default()
+        };
+        *ANSWER.lock() = Ok(answer);
+        let wish = VsProbeCommit {
+            hint: 1,
+            format_index: 1,
+            frame_index: 1,
+            frame_interval: 333_333,
+            ..Default::default()
+        };
+        if format(64) != (0, 1280, 12_345) || *ASKED.lock() != [wish] {
+            return TestResult::Fail("TRY_FMT should report what the camera makes of 640x480");
+        }
+        if format(4) != (0, 640, 640 * 480 * 2) {
+            return TestResult::Fail("TRY_FMT should change nothing");
+        }
+        if format(5) != (0, 1280, 12_345) || format(4) != (0, 1280, 12_345) {
+            return TestResult::Fail("S_FMT should set what the camera answered");
+        }
+        m.put_u32(0, 1);
+        if ioctl(&dev, &m, ioc(DIR_WR, 21, 204)) != 0 || m.get_u32(16) != 15 {
+            return TestResult::Fail("the interval should be the camera's");
+        }
+        // An index that no descriptor has stands for what it was asked for.
+        answer.frame_index = 9;
+        *ANSWER.lock() = Ok(answer);
+        if format(5) != (0, 640, 12_345) {
+            return TestResult::Fail("an unknown frame should leave the chosen one");
+        }
+        *ANSWER.lock() = Err(5);
+        if format(5).0 != eno(5) || format(64).0 != eno(5) || format(4) != (0, 640, 12_345) {
+            return TestResult::Fail("a format the camera refuses should be EIO and not be set");
+        }
+        // With buffers the format stays, and the camera is not asked.
+        m.put_u32(0, 1);
+        m.put_u32(4, 1);
+        m.put_u32(8, 1);
+        ioctl(&dev, &m, ioc(DIR_WR, 8, 20));
+        ASKED.lock().clear();
+        if format(5).0 != eno(16) {
+            return TestResult::Fail("S_FMT with buffers should be EBUSY");
+        }
+        m.put_u32(0, 1);
+        if ioctl(&dev, &m, ioc(DIR_W, 18, 4)) != 0 || *STARTED.lock() != Some(answer) {
+            return TestResult::Fail("STREAMON should commit the camera to its answer");
+        }
+        if !ASKED.lock().is_empty() {
+            return TestResult::Fail("nothing should ask the camera again");
+        }
+        __reset_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", formats_are_what_the_camera_answers);
 
     /// Run the executor until the task that `release` leaves is done.
     fn released(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) -> bool {
@@ -1417,14 +1691,8 @@ pub mod v4l2_tests {
         ];
         let dev = fresh("c");
         STOPS.store(0, Ordering::Relaxed);
-        let index = dev.lock().index;
-        set_stream_ops(
-            index,
-            crate::v4l2_ioctl::StreamOps {
-                start: start_hook,
-                stop: stop_hook,
-            },
-        );
+        *ANSWER.lock() = Ok(dev.lock().control);
+        dev.lock().stream_ops = Some(HOOKS);
         let node = VideoFile::new(dev.clone());
         let open = || node.open_instance_checked(true).ok().flatten();
         let (Some(first), Some(second)) = (open(), open()) else {
@@ -1449,9 +1717,6 @@ pub mod v4l2_tests {
         }
         if reqbufs(&*second, 1) != eno(16) {
             return TestResult::Fail("REQBUFS on the queue of another open should be EBUSY");
-        }
-        if run(second.read(0, &mut [0u8; 1])) != Err(FsError::Busy) {
-            return TestResult::Fail("read from the queue of another open should be EBUSY");
         }
         m.put_u32(0, 0);
         m.put_u32(4, 1);
@@ -1478,7 +1743,6 @@ pub mod v4l2_tests {
         if dev.lock().buffers.len() != 1 || !dev.lock().streaming {
             return TestResult::Fail("a mapping should keep its open file");
         }
-        dev.lock().push_frame(vec![1]);
         let Some(third) = open() else {
             return TestResult::Fail("open");
         };
@@ -1490,9 +1754,8 @@ pub mod v4l2_tests {
             let g = dev.lock();
             g.releasing && !g.streaming && g.buffers.is_empty()
         };
-        let mut byte = [0u8; 1];
         let waits = third
-            .read(0, &mut byte)
+            .ioctl_user(ioc(DIR_WR, 8, 20), ARG, &m)
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_pending();
@@ -1505,7 +1768,7 @@ pub mod v4l2_tests {
         }
         {
             let g = dev.lock();
-            if !g.buffers.is_empty() || g.streaming || g.has_frame() || g.owner.is_some() {
+            if !g.buffers.is_empty() || g.streaming || g.owner.is_some() {
                 return TestResult::Fail("the last close should free the queue");
             }
         }
@@ -1804,7 +2067,7 @@ pub mod v4l2_tests {
         ioctl(&dev, &m, ioc(DIR_WR, 15, 88)); // QBUF 0
         m.put_u32(0, 1);
         ioctl(&dev, &m, ioc(DIR_W, 18, 4)); // STREAMON
-        dev.lock().push_frame(alloc::vec![0u8; 16]);
+        dev.lock().deliver_frame(alloc::vec![0u8; 16]);
         // STREAMOFF.
         m.put_u32(0, 1);
         if ioctl(&dev, &m, ioc(DIR_W, 19, 4)) != 0 {
@@ -1813,9 +2076,6 @@ pub mod v4l2_tests {
         let g = dev.lock();
         if g.streaming {
             return TestResult::Fail("STREAMOFF should clear streaming");
-        }
-        if g.has_frame() {
-            return TestResult::Fail("STREAMOFF should drop pending frames");
         }
         if g.buffers
             .iter()
@@ -1837,6 +2097,7 @@ pub mod v4l2_tests {
             pixel_fmt: PixelFmt::Mjpeg,
             guid_format: None,
             default_frame_index: 1,
+            color: None,
             frames: alloc::vec![FrameMode {
                 frame_index: 1,
                 width: 1920,
@@ -1850,7 +2111,7 @@ pub mod v4l2_tests {
             }],
         }];
         let table = crate::v4l2_ioctl::uvc_to_v4l2_formats(&uvc);
-        let idx = register_video_with_formats("RealCam", table);
+        let idx = register_video_with_formats("RealCam", table, None);
         let dev = get_device(idx).unwrap();
         let m = Mock::new(true);
         // ENUM_FMT index 0 → MJPG.
@@ -1898,6 +2159,7 @@ pub mod v4l2_tests {
             pixel_fmt,
             guid_format: None,
             default_frame_index: 1,
+            color: None,
             frames: alloc::vec![FrameMode {
                 frame_index: 1,
                 width,
@@ -1924,6 +2186,7 @@ pub mod v4l2_tests {
             let idx = register_video_with_formats(
                 "SizeCam",
                 crate::v4l2_ioctl::uvc_to_v4l2_formats(&formats),
+                None,
             );
             let dev = get_device(idx).unwrap();
             let m = Mock::new(true);
@@ -1953,7 +2216,7 @@ pub mod v4l2_tests {
                 return TestResult::Fail("REQBUFS should succeed");
             }
             let length = dev.lock().buffers.first().map(|b| b.length);
-            if length != Some(want.div_ceil(4096) * 4096) {
+            if length != Some(want) {
                 return TestResult::Fail("a buffer is not as long as sizeimage");
             }
             m.put_u32(0, 0);
@@ -2040,9 +2303,11 @@ pub mod v4l2_tests {
         if set(AE_MODE, 3) != 0 || m.get_i32(4) != 3 {
             return TestResult::Fail("S_CTRL must accept an offered menu item");
         }
-        // A boolean takes any non-zero value as 1.
-        if set(AUTO_FOCUS, 7) != 0 || m.get_i32(4) != 1 || set(AUTO_FOCUS, 0) != 0 {
-            return TestResult::Fail("S_CTRL must normalise a boolean");
+        // A boolean goes from 0 to 1.
+        for (value, taken) in [(7, 1), (-1, 0), (0, 0)] {
+            if set(AUTO_FOCUS, value) != 0 || m.get_i32(4) != taken {
+                return TestResult::Fail("S_CTRL must clamp a boolean");
+            }
         }
         if set(PRIVACY, 1) != eno(13) {
             return TestResult::Fail("S_CTRL on a read-only control must be EACCES");
@@ -2051,7 +2316,16 @@ pub mod v4l2_tests {
         for off in (0..232).step_by(4) {
             m.put_u32(off, 0);
         }
+        // The heading of the user controls comes first.
         m.put_u32(0, 0x8000_0000);
+        if ioctl(&dev, &m, ioc(DIR_WR, 103, 232)) != 0
+            || m.get_u32(0) != 0x0098_0001
+            || m.get_u32(4) != 6
+            || m.get_u32(72) != 0x44
+        {
+            return TestResult::Fail("QUERY_EXT_CTRL must report the class first");
+        }
+        m.put_u32(0, 0x8000_0000 | 0x0098_0001);
         if ioctl(&dev, &m, ioc(DIR_WR, 103, 232)) != 0
             || m.get_u32(0) != BRIGHTNESS
             || m.get_u32(4) != 1
@@ -2082,10 +2356,9 @@ pub mod v4l2_tests {
         menu_and_boolean_controls_follow_their_type
     );
 
-    /// S_PARM stores the requested frame interval snapped to the frame size,
-    /// G_PARM reports it, the device hands it to STREAMON, and S_PARM is
-    /// refused while streaming.
-    fn s_parm_snaps_and_reaches_streamon() -> TestResult {
+    /// S_PARM sets the interval of the frame size that is nearest to the
+    /// request, G_PARM reports it, and S_PARM is refused while streaming.
+    fn s_parm_snaps_to_the_frame_size() -> TestResult {
         let dev = fresh("c");
         let m = Mock::new(true);
         let parm = |nr: u32, num: u32, den: u32| -> u64 {
@@ -2109,26 +2382,30 @@ pub mod v4l2_tests {
         if parm(22, 1, 10) != 0 || m.get_u32(12) != 1 || m.get_u32(16) != 15 {
             return TestResult::Fail("S_PARM must report the nearest offered interval");
         }
-        if dev.lock().frame_interval_100ns() != 666_667 {
+        if dev.lock().control.frame_interval != 666_666 {
             return TestResult::Fail("STREAMON must see the chosen interval");
         }
         if parm(21, 0, 0) != 0 || m.get_u32(16) != 15 {
             return TestResult::Fail("G_PARM must report the chosen interval");
         }
-        // A frame size with only 30 fps streams at 30 fps.
-        dev.lock().format.width = 1280;
-        dev.lock().format.height = 720;
-        if parm(21, 0, 0) != 0
+        // No fraction is the longest interval, a zero one the shortest.
+        if parm(22, 0, 1) != 0 || m.get_u32(16) != 30 {
+            return TestResult::Fail("S_PARM 0/1 must be the fastest rate");
+        }
+        if parm(22, 0, 0) != 0 || m.get_u32(16) != 15 {
+            return TestResult::Fail("S_PARM 0/0 must be the slowest rate");
+        }
+        // A new format starts with its default.
+        m.put_u32(0, 1);
+        m.put_u32(8, 1280);
+        m.put_u32(12, 720);
+        m.put_u32(16, YUYV);
+        if ioctl(&dev, &m, ioc(DIR_WR, 5, 208)) != 0
+            || parm(21, 0, 0) != 0
             || m.get_u32(16) != 30
-            || dev.lock().frame_interval_100ns() != 333_333
+            || dev.lock().control.frame_interval != 333_333
         {
             return TestResult::Fail("the interval must follow the committed frame size");
-        }
-        dev.lock().format.width = 640;
-        dev.lock().format.height = 480;
-        // A zero fraction asks for the default again.
-        if parm(22, 0, 0) != 0 || m.get_u32(16) != 30 {
-            return TestResult::Fail("S_PARM 0/0 must restore the default");
         }
         dev.lock().streaming = true;
         let busy = parm(22, 1, 15);
@@ -2138,9 +2415,9 @@ pub mod v4l2_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/video/v4l2", s_parm_snaps_and_reaches_streamon);
+    kernel_test_in!("drivers/video/v4l2", s_parm_snaps_to_the_frame_size);
 
-    /// A continuous frame-interval range is enumerated as one CONTINUOUS
+    /// A continuous frame-interval range is enumerated as one STEPWISE
     /// entry (Linux `uvc_ioctl_enum_frameintervals()`), and S_PARM snaps a
     /// request to its nearest step.
     fn continuous_intervals_enumerate_and_snap() -> TestResult {
@@ -2151,6 +2428,7 @@ pub mod v4l2_tests {
             pixel_fmt: PixelFmt::Mjpeg,
             guid_format: None,
             default_frame_index: 1,
+            color: None,
             frames: alloc::vec![FrameMode {
                 frame_index: 1,
                 width: 1280,
@@ -2164,8 +2442,8 @@ pub mod v4l2_tests {
                 default_frame_interval: 333_333,
             }],
         }];
-        let idx =
-            register_video_with_formats("RangeCam", crate::v4l2_ioctl::uvc_to_v4l2_formats(&uvc));
+        let table = crate::v4l2_ioctl::uvc_to_v4l2_formats(&uvc);
+        let idx = register_video_with_formats("RangeCam", table, None);
         let dev = get_device(idx).unwrap();
         let m = Mock::new(true);
         let enum_ival = |index: u32| -> u64 {
@@ -2179,7 +2457,7 @@ pub mod v4l2_tests {
             ioctl(&dev, &m, ioc(DIR_WR, 75, 52))
         };
         if enum_ival(0) != 0
-            || m.get_u32(16) != 2
+            || m.get_u32(16) != 3
             || (m.get_u32(20), m.get_u32(24)) != (1, 60)
             || (m.get_u32(28), m.get_u32(32)) != (1, 5)
             || (m.get_u32(36), m.get_u32(40)) != (1, 60)
@@ -2197,7 +2475,7 @@ pub mod v4l2_tests {
         m.put_u32(12, 1);
         m.put_u32(16, 24);
         if ioctl(&dev, &m, ioc(DIR_WR, 22, 204)) != 0
-            || dev.lock().frame_interval_100ns() != 499_998
+            || dev.lock().control.frame_interval != 499_998
         {
             return TestResult::Fail("S_PARM must snap to the nearest step of the range");
         }
@@ -2207,6 +2485,91 @@ pub mod v4l2_tests {
         "drivers/video/v4l2",
         continuous_intervals_enumerate_and_snap
     );
+
+    /// Frames of one size are listed once, with the intervals of all of them,
+    /// and S_PARM finds the frame that has the interval. The colours are those
+    /// of the descriptor.
+    fn frames_of_one_size_count_once() -> TestResult {
+        use crate::uvc::{FrameMode, PixelFmt, StreamFormat};
+        __reset_for_test();
+        let frame = |frame_index, width, interval| FrameMode {
+            frame_index,
+            width,
+            height: 480,
+            max_frame_bytes: 0,
+            frame_intervals: alloc::vec![interval],
+            continuous_min: None,
+            continuous_max: None,
+            continuous_step: None,
+            default_frame_interval: interval,
+        };
+        let uvc = [StreamFormat {
+            format_index: 3,
+            pixel_fmt: PixelFmt::Yuyv,
+            guid_format: None,
+            default_frame_index: 1,
+            color: Some([4, 7, 1]),
+            frames: alloc::vec![
+                frame(1, 640, 333_333),
+                frame(2, 640, 166_666),
+                frame(3, 320, 333_333),
+            ],
+        }];
+        let control = VsProbeCommit {
+            format_index: 3,
+            frame_index: 3,
+            frame_interval: 333_333,
+            max_video_frame_size: 320 * 480 * 2,
+            max_payload_transfer_size: 1024,
+            ..Default::default()
+        };
+        let table = crate::v4l2_ioctl::uvc_to_v4l2_formats(&uvc);
+        let idx = register_video_with_formats("DoubleCam", table, Some(control));
+        let dev = get_device(idx).unwrap();
+        let m = Mock::new(true);
+        m.put_u32(0, 1);
+        if ioctl(&dev, &m, ioc(DIR_WR, 4, 208)) != 0 || m.get_u32(8) != 320 {
+            return TestResult::Fail("the node should start with what the camera streams");
+        }
+        // colorspace, ycbcr_enc, xfer_func: SMPTE 170M, BT.709, sRGB.
+        if (m.get_u32(32), m.get_u32(44), m.get_u32(52)) != (1, 2, 2) {
+            return TestResult::Fail("the colours should be the descriptor's");
+        }
+        let size = |index: u32| {
+            m.put_u32(0, index);
+            m.put_u32(4, YUYV);
+            (ioctl(&dev, &m, ioc(DIR_WR, 74, 44)) == 0).then(|| m.get_u32(12))
+        };
+        if (size(0), size(1), size(2)) != (Some(640), Some(320), None) {
+            return TestResult::Fail("ENUM_FRAMESIZES should list each size once");
+        }
+        let rate = |index: u32| {
+            m.put_u32(0, index);
+            m.put_u32(4, YUYV);
+            m.put_u32(8, 640);
+            m.put_u32(12, 480);
+            (ioctl(&dev, &m, ioc(DIR_WR, 75, 52)) == 0).then(|| m.get_u32(24))
+        };
+        if (rate(0), rate(1), rate(2)) != (Some(30), Some(60), None) {
+            return TestResult::Fail("ENUM_FRAMEINTERVALS should list those of both frames");
+        }
+        m.put_u32(0, 1);
+        m.put_u32(8, 640);
+        m.put_u32(12, 480);
+        m.put_u32(16, YUYV);
+        ioctl(&dev, &m, ioc(DIR_WR, 5, 208));
+        let first = dev.lock().control.frame_index;
+        m.put_u32(0, 1);
+        m.put_u32(12, 1);
+        m.put_u32(16, 60);
+        ioctl(&dev, &m, ioc(DIR_WR, 22, 204));
+        let control = dev.lock().control;
+        if first != 1 || (control.frame_index, control.frame_interval) != (2, 166_666) {
+            return TestResult::Fail("S_PARM should take the frame that has the interval");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", frames_of_one_size_count_once);
 
     /// deliver_frame fills a queued buffer, raises POLL_IN, stamps a capture
     /// timestamp, and the readiness clears once the buffer is dequeued.
@@ -2254,6 +2617,299 @@ pub mod v4l2_tests {
     }
     kernel_test_in!("drivers/video/v4l2", deliver_frame_readiness_and_timestamp);
 
+    /// CREATE_BUFS adds buffers of a size that the caller chooses to the queue,
+    /// if a frame fits in them and they are of the queue's kind.
+    fn create_bufs_adds_to_the_queue() -> TestResult {
+        let dev = small();
+        let m = Mock::new(true);
+        let create = |count: u32, memory: u32, size: u32| {
+            for off in 0..64 {
+                m.put_u32(off * 4, 0);
+            }
+            m.put_u32(4, count);
+            m.put_u32(8, memory);
+            m.put_u32(16, 1); // format.type
+            m.put_u32(44, size); // format.fmt.pix.sizeimage
+            ioctl(&dev, &m, ioc(DIR_WR, 92, 256))
+        };
+        let made = || (m.get_u32(0), m.get_u32(4));
+        if create(0, 1, 0) != 0 || made() != (0, 0) {
+            return TestResult::Fail("CREATE_BUFS of no buffer is a question");
+        }
+        if m.get_u32(224) != 0x97 || m.get_u32(232) != 32 {
+            return TestResult::Fail("CREATE_BUFS should tell what the queue can do");
+        }
+        if create(2, 1, SMALL) != 0 || made() != (0, 2) {
+            return TestResult::Fail("CREATE_BUFS should make two buffers");
+        }
+        if create(1, 1, 8192) != 0 || made() != (2, 1) {
+            return TestResult::Fail("CREATE_BUFS should add a longer buffer");
+        }
+        for (memory, size) in [(1, 0), (1, SMALL - 1), (2, SMALL), (3, SMALL)] {
+            if create(1, memory, size) != eno(22) {
+                return TestResult::Fail("another kind of buffer or a short one is EINVAL");
+            }
+        }
+        if create(1, 1, crate::uvc::MAX_FRAME_BYTES + 1) != eno(12) {
+            return TestResult::Fail("a buffer is no longer than the longest frame");
+        }
+        if on_buffer(&dev, &m, QUERYBUF, 2) != 0
+            || m.get_u32(64) != 2 << 15
+            || m.get_u32(72) != 8192
+        {
+            return TestResult::Fail("QUERYBUF should tell the new buffer");
+        }
+        if create(100, 1, SMALL) != 0 || made() != (3, 29) {
+            return TestResult::Fail("a queue should have up to 32 buffers");
+        }
+        if create(1, 1, SMALL) != eno(105) {
+            return TestResult::Fail("CREATE_BUFS on a full queue should be ENOBUFS");
+        }
+        if request(&dev, &m, 0, 1) != 0 || !dev.lock().buffers.is_empty() {
+            return TestResult::Fail("REQBUFS 0 should free them all");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", create_bufs_adds_to_the_queue);
+
+    /// A buffer is prepared once and queued once, and STREAMOFF gives it back.
+    fn buffers_change_state_as_in_videobuf2() -> TestResult {
+        const STATE: u32 = 0x407; // MAPPED, QUEUED, DONE, PREPARED
+        let dev = small();
+        let m = Mock::new(true);
+        if request(&dev, &m, 2, 1) != 0 {
+            return TestResult::Fail("REQBUFS should succeed");
+        }
+        if on_buffer(&dev, &m, PREPARE_BUF, 0) != 0 || m.get_u32(12) & STATE != 0x400 {
+            return TestResult::Fail("PREPARE_BUF should prepare the buffer");
+        }
+        if on_buffer(&dev, &m, PREPARE_BUF, 0) != eno(22) {
+            return TestResult::Fail("PREPARE_BUF of a prepared buffer should be EINVAL");
+        }
+        if on_buffer(&dev, &m, QBUF, 0) != 0 || m.get_u32(12) & STATE != 2 {
+            return TestResult::Fail("QBUF should queue a prepared buffer");
+        }
+        for nr in [QBUF, PREPARE_BUF] {
+            if on_buffer(&dev, &m, nr, 0) != eno(22) || on_buffer(&dev, &m, nr, 2) != eno(22) {
+                return TestResult::Fail("a queued buffer and one that is not there are EINVAL");
+            }
+            // The other kinds of memory.
+            for memory in [0, 2, 4] {
+                m.put_u32(0, 1);
+                m.put_u32(60, memory);
+                if ioctl(&dev, &m, ioc(DIR_WR, nr, 88)) != eno(22) {
+                    return TestResult::Fail("a buffer of another kind should be EINVAL");
+                }
+            }
+        }
+        for (nr, want) in [(QBUF, 53), (PREPARE_BUF, 22)] {
+            m.put_u32(0, 1);
+            m.put_u32(12, 0x80_0000); // V4L2_BUF_FLAG_REQUEST_FD
+            m.put_u32(60, 1);
+            if ioctl(&dev, &m, ioc(DIR_WR, nr, 88)) != eno(want) {
+                return TestResult::Fail("a camera takes no media requests");
+            }
+        }
+        // Nothing streams yet, but the buffer comes back all the same.
+        if stream(&dev, &m, false) != 0
+            || on_buffer(&dev, &m, QUERYBUF, 0) != 0
+            || m.get_u32(12) & STATE != 0
+        {
+            return TestResult::Fail("STREAMOFF should give the buffer back");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", buffers_change_state_as_in_videobuf2);
+
+    /// Buffers are filled and dequeued in the order in which they were queued.
+    /// A frame that no buffer waits for is counted, and one that does not fit
+    /// is marked.
+    fn frames_fill_buffers_in_turn() -> TestResult {
+        let dev = small();
+        let m = Mock::new(true);
+        if request(&dev, &m, 3, 1) != 0 || stream(&dev, &m, true) != 0 {
+            return TestResult::Fail("REQBUFS and STREAMON should succeed");
+        }
+        let deliver = |bytes: u32| dev.lock().deliver_frame(vec![0x11; bytes as usize]);
+        let queue = |index| on_buffer(&dev, &m, QBUF, index) == 0;
+        deliver(1); // 0, lost
+        if !queue(2) || !queue(0) {
+            return TestResult::Fail("QBUF should succeed");
+        }
+        deliver(10); // 1
+        deliver(SMALL + 1); // 2
+        deliver(20); // 3, lost
+        if !queue(1) {
+            return TestResult::Fail("QBUF should succeed");
+        }
+        deliver(30); // 4
+        for (index, bytes, sequence, error) in [(2, 10, 1, 0), (0, SMALL, 2, 0x40), (1, 30, 4, 0)] {
+            if on_buffer(&dev, &m, DQBUF, 0) != 0 {
+                return TestResult::Fail("DQBUF should succeed");
+            }
+            let got = (
+                m.get_u32(0),
+                m.get_u32(8),
+                m.get_u32(56),
+                m.get_u32(12) & 0x47,
+            );
+            if got != (index, bytes, sequence, error) {
+                return TestResult::Fail("DQBUF should give the frames in their order");
+            }
+        }
+        if on_buffer(&dev, &m, DQBUF, 0) != eno(11) {
+            return TestResult::Fail("DQBUF of a stream with no buffer queued should be EAGAIN");
+        }
+        // The next stream counts from 0.
+        if stream(&dev, &m, false) != 0 || stream(&dev, &m, true) != 0 || !queue(1) {
+            return TestResult::Fail("the stream should start again");
+        }
+        deliver(5);
+        if on_buffer(&dev, &m, DQBUF, 0) != 0 || m.get_u32(56) != 0 {
+            return TestResult::Fail("STREAMON should start the count again");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", frames_fill_buffers_in_turn);
+
+    /// Counts how often it is woken.
+    struct Wakes(AtomicUsize);
+
+    impl alloc::task::Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// One DQBUF at a time waits, until there is a frame or none will come.
+    fn dqbuf_waits_for_a_frame() -> TestResult {
+        let dev = small();
+        let m = Mock::new(true);
+        let blocking = Mock::new(false);
+        blocking.put_u32(4, 1);
+        blocking.put_u32(60, 1);
+        let dqbuf = || {
+            let events = Arc::new(IrqSafeSpinLock::new(crate::v4l2_ioctl::FdEvents::new()));
+            let cmd = ioc(DIR_WR, DQBUF, 88);
+            crate::v4l2_ioctl::dispatch(dev.clone(), cmd, ARG, &blocking, events)
+        };
+        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        if request(&dev, &m, 1, 1) != 0 || stream(&dev, &m, true) != 0 {
+            return TestResult::Fail("REQBUFS and STREAMON should succeed");
+        }
+
+        let mut call = dqbuf();
+        if call.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("DQBUF should wait for a frame");
+        }
+        if !matches!(dqbuf().as_mut().poll(&mut cx), Poll::Ready(Ok(e)) if e == eno(16)) {
+            return TestResult::Fail("a second DQBUF should be EBUSY");
+        }
+        if on_buffer(&dev, &m, QBUF, 0) != 0 {
+            return TestResult::Fail("QBUF while a DQBUF waits should succeed");
+        }
+        dev.lock().deliver_frame(vec![0x22; 7]);
+        if wakes.0.load(Ordering::Relaxed) == 0 {
+            return TestResult::Fail("a frame should wake DQBUF");
+        }
+        if !matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(0))) || blocking.get_u32(8) != 7 {
+            return TestResult::Fail("DQBUF should give the frame");
+        }
+        drop(call);
+
+        let mut call = dqbuf();
+        if call.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("DQBUF should wait for the next frame");
+        }
+        wakes.0.store(0, Ordering::Relaxed);
+        if stream(&dev, &m, false) != 0 || wakes.0.load(Ordering::Relaxed) == 0 {
+            return TestResult::Fail("STREAMOFF should wake DQBUF");
+        }
+        if !matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(e)) if e == eno(22)) {
+            return TestResult::Fail("DQBUF should be EINVAL once the stream is off");
+        }
+        drop(call);
+
+        // One that is given up leaves nothing.
+        if stream(&dev, &m, true) != 0 || dqbuf().as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("DQBUF should wait in the next stream");
+        }
+        if dev.lock().waiting_in_dqbuf {
+            return TestResult::Fail("nobody waits any more");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", dqbuf_waits_for_a_frame);
+
+    /// `poll` reports an error where no frame will come, except to a file that
+    /// waits for events.
+    fn poll_tells_whether_a_frame_will_come() -> TestResult {
+        let dev = small();
+        let m = Mock::new(true);
+        let file = VideoFile::new(dev.clone());
+        let arm = || file.arm_readiness(1, POLL_IN | POLL_ERR, Waker::noop());
+        if file.poll_readiness() != POLL_ERR || arm() != Some(Poll::Ready(POLL_ERR)) {
+            return TestResult::Fail("a camera that does not stream should be POLLERR");
+        }
+        if request(&dev, &m, 1, 1) != 0 || stream(&dev, &m, true) != 0 {
+            return TestResult::Fail("REQBUFS and STREAMON should succeed");
+        }
+        if file.poll_readiness() != POLL_ERR {
+            return TestResult::Fail("a stream that never had a buffer should be POLLERR");
+        }
+        if on_buffer(&dev, &m, QBUF, 0) != 0 {
+            return TestResult::Fail("QBUF should succeed");
+        }
+        if file.poll_readiness() != 0 || arm() != Some(Poll::Pending) {
+            return TestResult::Fail("poll should wait for a frame");
+        }
+        dev.lock().deliver_frame(vec![0; 8]);
+        if file.poll_readiness() != POLL_IN || arm() != Some(Poll::Ready(POLL_IN)) {
+            return TestResult::Fail("poll should tell of the frame");
+        }
+        if stream(&dev, &m, false) != 0 || file.poll_readiness() != POLL_ERR {
+            return TestResult::Fail("STREAMOFF should take the frame back");
+        }
+        // SUBSCRIBE_EVENT(V4L2_EVENT_CTRL, V4L2_CID_BRIGHTNESS)
+        m.put_u32(0, 3);
+        m.put_u32(4, 0x0098_0900);
+        m.put_u32(8, 0);
+        if file_ioctl(&file, &m, ioc(DIR_W, 90, 32)) != 0 || file.poll_readiness() != 0 {
+            return TestResult::Fail("a file that waits for events should wait");
+        }
+        file.disarm_readiness(1);
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", poll_tells_whether_a_frame_will_come);
+
+    /// A buffer is mapped by its cookie, shared and readable, and no further
+    /// than it goes.
+    fn mmap_takes_a_whole_buffer() -> TestResult {
+        let dev = small();
+        let m = Mock::new(true);
+        let file = VideoFile::new(dev.clone());
+        if request(&dev, &m, 2, 1) != 0 {
+            return TestResult::Fail("REQBUFS should succeed");
+        }
+        // PROT_READ 1, PROT_WRITE 2; MAP_SHARED 1, MAP_PRIVATE 2
+        for (prot, flags, allowed) in [(3, 1, true), (1, 1, true), (3, 2, false), (2, 1, false)] {
+            if file.validate_mmap(0, 4096, prot, flags).is_ok() != allowed {
+                return TestResult::Fail("a mapping should be shared and readable");
+            }
+        }
+        let want = dev.lock().buffers[1].frames[0].start_address().raw();
+        if file.mmap_frames(1 << 15, 4096).ok() != Some(vec![want]) {
+            return TestResult::Fail("the cookie should map its buffer");
+        }
+        if file.mmap_frames(4096, 4096).is_ok() || file.mmap_frames(0, 8192).is_ok() {
+            return TestResult::Fail("no buffer is there");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", mmap_takes_a_whole_buffer);
+
     /// EXT_CTRLS: set/get via the pointed-to control array, with clamping and
     /// an error_idx on an unknown id.
     fn ext_ctrls_get_set_clamp() -> TestResult {
@@ -2293,67 +2949,319 @@ pub mod v4l2_tests {
         if ioctl(&dev, &m, ioc(DIR_WR, 72, 32)) != 0 || m.get_i32(ctrl_off + 12) != 64 {
             return TestResult::Fail("S_EXT_CTRLS should clamp to 64");
         }
-        // Unknown id → EINVAL with error_idx = 0.
+        // Unknown id → EINVAL before any control is read: error_idx = count.
         setup(0);
         m.put_u32(ctrl_off, 0xDEAD_BEEF);
-        if ioctl(&dev, &m, ioc(DIR_WR, 71, 32)) != eno(22) || m.get_u32(8) != 0 {
-            return TestResult::Fail("unknown id should be EINVAL with error_idx 0");
+        if ioctl(&dev, &m, ioc(DIR_WR, 71, 32)) != eno(22) || m.get_u32(8) != 1 {
+            return TestResult::Fail("unknown id should be EINVAL with error_idx 1");
         }
         TestResult::Pass
     }
     kernel_test_in!("drivers/video/v4l2", ext_ctrls_get_set_clamp);
 
-    /// Subscribe to a control's events, change it, and dequeue the resulting
-    /// V4L2_EVENT_CTRL; the queue then reports ENOENT.
+    /// The request `nr` (71 G, 72 S, 73 TRY_EXT_CTRLS) for the controls
+    /// `wanted`. Returns the values, and the `error_idx`.
+    fn ext_ctrls(
+        dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+        m: &Mock,
+        nr: u32,
+        which: u32,
+        wanted: &[(u32, i32)],
+    ) -> (u64, Vec<i32>, u32) {
+        const AT: usize = 256;
+        for (off, value) in [
+            (0, which),
+            (4, wanted.len() as u32),
+            (8, 77),
+            (12, 0),
+            (16, 0),
+        ] {
+            m.put_u32(off, value);
+        }
+        m.put_u32(24, ARG as u32 + AT as u32);
+        m.put_u32(28, 0);
+        for (i, (id, value)) in wanted.iter().enumerate() {
+            m.put_u32(AT + i * 20, *id);
+            m.put_u32(AT + i * 20 + 4, 0);
+            m.put_u32(AT + i * 20 + 8, 0);
+            m.put_u32(AT + i * 20 + 12, *value as u32);
+        }
+        let ret = ioctl(dev, m, ioc(DIR_WR, nr, 32));
+        let values = (0..wanted.len()).map(|i| m.get_i32(AT + i * 20 + 12));
+        (ret, values.collect(), m.get_u32(8))
+    }
+
+    /// A request for several controls tells which one failed, and changes
+    /// nothing unless all of it is good.
+    fn ext_ctrls_are_checked_first() -> TestResult {
+        const BRIGHTNESS: u32 = 0x0098_0900;
+        const CONTRAST: u32 = 0x0098_0901;
+        const UNKNOWN: u32 = 0x0098_0980;
+        const USER: u32 = 0x0098_0000;
+        let dev = fresh("c");
+        let m = Mock::new(true);
+        let good = [(BRIGHTNESS, 5), (CONTRAST, 100)];
+        if ext_ctrls(&dev, &m, 72, USER, &good) != (0, vec![5, 64], 0) {
+            return TestResult::Fail("S_EXT_CTRLS of a class should set both");
+        }
+        let bad = [(BRIGHTNESS, 7), (UNKNOWN, 1)];
+        for (nr, index) in [(71, 2), (72, 2), (73, 1)] {
+            let (ret, _, at) = ext_ctrls(&dev, &m, nr, 0, &bad);
+            if ret != eno(22) || at != index {
+                return TestResult::Fail("error_idx should say how far the request came");
+            }
+        }
+        // The heading of a class has no value.
+        if ext_ctrls(&dev, &m, 71, 0, &[(USER | 1, 0)]).0 != eno(13) {
+            return TestResult::Fail("G_EXT_CTRLS of a heading should be EACCES");
+        }
+        let both = [(BRIGHTNESS, 0), (CONTRAST, 0)];
+        for (which, want) in [
+            (0, [5, 64]),
+            (0x0f00_0000, [0, 32]),  // default
+            (0x0f02_0000, [-64, 0]), // minimum
+            (0x0f03_0000, [64, 64]), // maximum
+        ] {
+            if ext_ctrls(&dev, &m, 71, which, &both) != (0, want.to_vec(), 0) {
+                return TestResult::Fail("G_EXT_CTRLS should tell the values and their limits");
+            }
+            let refused = ext_ctrls(&dev, &m, 72, which, &both);
+            if which != 0 && (refused.0 != eno(22) || refused.2 != 2) {
+                return TestResult::Fail("the limits cannot be set");
+            }
+            // Put back what the first round changed.
+            ext_ctrls(&dev, &m, 72, 0, &good);
+        }
+        // Media requests, and a class that the controls are not of.
+        for which in [0x0f01_0000, 0x009a_0000] {
+            if ext_ctrls(&dev, &m, 71, which, &both).0 != eno(22) {
+                return TestResult::Fail("G_EXT_CTRLS of another class should be EINVAL");
+            }
+        }
+        m.put_u32(0, 0);
+        m.put_u32(4, 1025);
+        if ioctl(&dev, &m, ioc(DIR_WR, 71, 32)) != eno(22) {
+            return TestResult::Fail("a request has up to 1024 controls");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", ext_ctrls_are_checked_first);
+
+    /// A control that another one has is marked and cannot be set, unless the
+    /// request takes it over. A value goes to the nearest step.
+    fn automatic_controls_keep_theirs() -> TestResult {
+        use crate::v4l2_ioctl::ControlState;
+        const AE_MODE: u32 = 0x009a_0901;
+        const EXPOSURE: u32 = 0x009a_0902;
+        let dev = fresh("c");
+        let m = Mock::new(true);
+        let mut ae = ControlState::integer(AE_MODE, "Auto Exposure", 0, 3, 1, 3, 3);
+        ae.ctrl_type = 3;
+        ae.menu_mask = 0b1010;
+        ae.menu = crate::uvc::control::EXPOSURE_AUTO_MENU;
+        let exposure = ControlState::integer(EXPOSURE, "Exposure Time, Absolute", 1, 100, 10, 1, 1);
+        let index = dev.lock().index;
+        if !set_controls(index, vec![ae, exposure]) {
+            return TestResult::Fail("installing the control list failed");
+        }
+        let inactive = || {
+            m.put_u32(0, EXPOSURE);
+            ioctl(&dev, &m, ioc(DIR_WR, 36, 68)) == 0 && m.get_u32(56) & 0x10 != 0
+        };
+        if !inactive() || ext_ctrls(&dev, &m, 72, 0, &[(EXPOSURE, 21)]).0 != eno(13) {
+            return TestResult::Fail("the camera has the exposure");
+        }
+        m.put_u32(0, EXPOSURE);
+        m.put_u32(4, 21);
+        if ioctl(&dev, &m, ioc(DIR_WR, 28, 8)) != eno(13) {
+            return TestResult::Fail("S_CTRL of what the camera has should be EACCES");
+        }
+        if ext_ctrls(&dev, &m, 73, 0, &[(EXPOSURE, 21)]) != (0, vec![21], 0) {
+            return TestResult::Fail("TRY_EXT_CTRLS looks at the value alone");
+        }
+        let both = [(AE_MODE, 1), (EXPOSURE, 21)];
+        if ext_ctrls(&dev, &m, 72, 0, &both) != (0, vec![1, 21], 0) || inactive() {
+            return TestResult::Fail("a request may take the exposure over");
+        }
+        for (value, taken) in [(-5, 1), (15, 11), (16, 21), (99, 100), (200, 100)] {
+            if ext_ctrls(&dev, &m, 72, 0, &[(EXPOSURE, value)]) != (0, vec![taken], 0) {
+                return TestResult::Fail("a value should go to the nearest step");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", automatic_controls_keep_theirs);
+
+    /// While an open has a higher priority, the others change nothing.
+    fn priority_keeps_others_out() -> TestResult {
+        let dev = fresh("c");
+        let m = Mock::new(true);
+        let node = VideoFile::new(dev.clone());
+        let open = || node.open_instance_checked(true).ok().flatten();
+        let (Some(first), Some(second)) = (open(), open()) else {
+            return TestResult::Fail("open");
+        };
+        let set = |file: &dyn FileOps, priority: u32| {
+            m.put_u32(0, priority);
+            file_ioctl(file, &m, ioc(DIR_W, 68, 4))
+        };
+        let highest = || {
+            let got = file_ioctl(&*second, &m, ioc(DIR_R, 67, 4)) == 0;
+            got.then(|| m.get_u32(0))
+        };
+        let brightness = |file: &dyn FileOps| {
+            m.put_u32(0, 0x0098_0900);
+            m.put_u32(4, 3);
+            file_ioctl(file, &m, ioc(DIR_WR, 28, 8))
+        };
+        if highest() != Some(2) || set(&*first, 0) != eno(22) || set(&*first, 4) != eno(22) {
+            return TestResult::Fail("an open should start with the default priority");
+        }
+        if set(&*first, 3) != 0 || highest() != Some(3) {
+            return TestResult::Fail("S_PRIORITY should succeed");
+        }
+        if brightness(&*second) != eno(16) || set(&*second, 3) != eno(16) {
+            return TestResult::Fail("a lower priority should be EBUSY");
+        }
+        m.put_u32(0, 0x0098_0900);
+        if brightness(&*first) != 0 || file_ioctl(&*second, &m, ioc(DIR_WR, 27, 8)) != 0 {
+            return TestResult::Fail("the owner may change it, and all may read it");
+        }
+        drop(first);
+        if highest() != Some(2) || brightness(&*second) != 0 {
+            return TestResult::Fail("the priority should go with its open");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", priority_keeps_others_out);
+
+    /// A file hears of what others do to the controls that it subscribed to,
+    /// once for each control.
     fn events_subscribe_ctrl_dqevent() -> TestResult {
         const BRIGHTNESS: u32 = 0x0098_0900;
+        const CONTRAST: u32 = 0x0098_0901;
         let dev = fresh("c");
         let m = Mock::new(true);
         let events = Arc::new(IrqSafeSpinLock::new(crate::v4l2_ioctl::FdEvents::new()));
-
-        // SUBSCRIBE_EVENT(V4L2_EVENT_CTRL, brightness).
-        m.put_u32(0, 3);
-        m.put_u32(4, BRIGHTNESS);
-        m.put_u32(8, 0);
-        if ioctl_ev(&dev, &m, ioc(DIR_W, 90, 32), &events) != 0 {
+        let subscribe = |nr: u32, ev_type: u32, id: u32, flags: u32| {
+            m.put_u32(0, ev_type);
+            m.put_u32(4, id);
+            m.put_u32(8, flags);
+            ioctl_ev(&dev, &m, ioc(DIR_W, nr, 32), &events)
+        };
+        let set = |id: u32, value: u32| {
+            m.put_u32(0, id);
+            m.put_u32(4, value);
+            // By another file.
+            ioctl(&dev, &m, ioc(DIR_WR, 28, 8)) == 0
+        };
+        // type@0, u@8 (changes, type, value@16), pending@72, sequence@76, id@96
+        let dequeue = || match ioctl_ev(&dev, &m, ioc(DIR_R, 89, 136), &events) {
+            0 if m.get_u32(0) == 3 => Ok([96, 8, 16, 72, 76].map(|off| m.get_u32(off))),
+            e => Err(e),
+        };
+        if subscribe(90, 2, 0, 0) != eno(22) || subscribe(90, 3, 0xDEAD, 0) != eno(22) {
+            return TestResult::Fail("a camera has events of its controls alone");
+        }
+        if subscribe(90, 3, BRIGHTNESS, 0) != 0 || subscribe(90, 3, 0x0098_0001, 1) != 0 {
             return TestResult::Fail("SUBSCRIBE_EVENT should succeed");
         }
-        // Nothing queued yet → DQEVENT is ENOENT.
-        if ioctl_ev(&dev, &m, ioc(DIR_R, 89, 136), &events) != eno(2) {
+        if dequeue() != Err(eno(2)) {
             return TestResult::Fail("empty DQEVENT should be ENOENT");
         }
-        // S_CTRL brightness = 10 emits a control-change event.
-        m.put_u32(0, BRIGHTNESS);
-        m.put_u32(4, 10);
-        if ioctl_ev(&dev, &m, ioc(DIR_WR, 28, 8), &events) != 0 {
+        // V4L2_EVENT_SUB_FL_SEND_INITIAL: its value and flags.
+        if subscribe(90, 3, CONTRAST, 1) != 0 || dequeue() != Ok([CONTRAST, 3, 32, 0, 0]) {
+            return TestResult::Fail("the control's state should come first");
+        }
+        if !set(BRIGHTNESS, 10) || !set(CONTRAST, 5) || !set(BRIGHTNESS, 11) {
             return TestResult::Fail("S_CTRL should succeed");
         }
-        if !events.lock().has_events() {
-            return TestResult::Fail("S_CTRL should queue a CTRL event");
+        // The second change of the brightness took the place of the first.
+        if dequeue() != Ok([CONTRAST, 1, 5, 1, 2]) || dequeue() != Ok([BRIGHTNESS, 1, 11, 0, 3]) {
+            return TestResult::Fail("each control should have one event with its last value");
         }
-        // DQEVENT returns it: type@0, changes@8 (payload+0), value@16 (payload+8),
-        // id@96.
-        for off in 0..34 {
-            m.put_u32(off * 4, 0);
+        // What the file does itself it knows, unless it asks to be told.
+        m.put_u32(0, BRIGHTNESS);
+        m.put_u32(4, 12);
+        if ioctl_ev(&dev, &m, ioc(DIR_WR, 28, 8), &events) != 0 || events.lock().has_events() {
+            return TestResult::Fail("a file should not hear of its own change");
         }
-        if ioctl_ev(&dev, &m, ioc(DIR_R, 89, 136), &events) != 0 {
-            return TestResult::Fail("DQEVENT should return the event");
+        if !set(BRIGHTNESS, 13) || subscribe(91, 3, BRIGHTNESS, 0) != 0 {
+            return TestResult::Fail("UNSUBSCRIBE_EVENT should succeed");
         }
-        if m.get_u32(0) != 3 || m.get_u32(96) != BRIGHTNESS {
-            return TestResult::Fail("event type/id mismatch");
+        if dequeue() != Err(eno(2)) {
+            return TestResult::Fail("an event should go with its subscription");
         }
-        if m.get_u32(8) != 1 || m.get_i32(16) != 10 {
-            return TestResult::Fail("event payload should carry CH_VALUE + value 10");
+        // V4L2_EVENT_SUB_FL_ALLOW_FEEDBACK
+        if subscribe(90, 3, BRIGHTNESS, 2) != 0 {
+            return TestResult::Fail("SUBSCRIBE_EVENT should succeed again");
         }
-        // Drained.
-        if ioctl_ev(&dev, &m, ioc(DIR_R, 89, 136), &events) != eno(2) {
-            return TestResult::Fail("DQEVENT should be ENOENT after draining");
+        m.put_u32(0, BRIGHTNESS);
+        m.put_u32(4, 14);
+        if ioctl_ev(&dev, &m, ioc(DIR_WR, 28, 8), &events) != 0
+            || dequeue() != Ok([BRIGHTNESS, 1, 14, 0, 5])
+        {
+            return TestResult::Fail("a file that asks for it should hear of its own change");
+        }
+        // V4L2_EVENT_ALL
+        if subscribe(91, 0, 0, 0) != 0 || events.lock().has_subscriptions() {
+            return TestResult::Fail("UNSUBSCRIBE_EVENT should take them all");
         }
         TestResult::Pass
     }
     kernel_test_in!("drivers/video/v4l2", events_subscribe_ctrl_dqevent);
 
-    /// CROPCAP/G_SELECTION/G_CROP all report the full (uncropped) frame.
+    /// A blocking DQEVENT waits for a change, and `poll` tells of it.
+    fn dqevent_waits_for_an_event() -> TestResult {
+        const BRIGHTNESS: u32 = 0x0098_0900;
+        let dev = fresh("c");
+        let m = Mock::new(true);
+        let blocking = Mock::new(false);
+        let file = VideoFile::new(dev.clone());
+        m.put_u32(0, 3);
+        m.put_u32(4, BRIGHTNESS);
+        m.put_u32(8, 0);
+        if file_ioctl(&file, &m, ioc(DIR_W, 90, 32)) != 0 {
+            return TestResult::Fail("SUBSCRIBE_EVENT should succeed");
+        }
+        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut call = file.ioctl_user(ioc(DIR_R, 89, 136), ARG, &blocking);
+        if call.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("DQEVENT should wait");
+        }
+        m.put_u32(0, BRIGHTNESS);
+        m.put_u32(4, 9);
+        if ioctl(&dev, &m, ioc(DIR_WR, 28, 8)) != 0 || wakes.0.load(Ordering::Relaxed) == 0 {
+            return TestResult::Fail("a change should wake DQEVENT");
+        }
+        if file.poll_readiness() != POLL_PRI {
+            return TestResult::Fail("poll should tell of the event");
+        }
+        if !matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(0))) || blocking.get_u32(16) != 9 {
+            return TestResult::Fail("DQEVENT should give the event");
+        }
+        drop(call);
+        // An unplugged camera ends the wait.
+        let mut call = file.ioctl_user(ioc(DIR_R, 89, 136), ARG, &blocking);
+        if call.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("DQEVENT should wait for the next event");
+        }
+        wakes.0.store(0, Ordering::Relaxed);
+        let index = dev.lock().index;
+        if !unregister_video(index) || wakes.0.load(Ordering::Relaxed) == 0 {
+            return TestResult::Fail("the end of the camera should wake DQEVENT");
+        }
+        if !matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(e)) if e == eno(19)) {
+            return TestResult::Fail("DQEVENT should be ENODEV without the camera");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", dqevent_waits_for_an_event);
+
+    /// CROPCAP and the two crop limits of G_SELECTION report the full frame.
+    /// A camera has no crop rectangle and nothing sets one.
     fn selection_reports_full_frame() -> TestResult {
         let dev = fresh("c"); // default YUYV 640x480
         let m = Mock::new(true);
@@ -2368,25 +3276,29 @@ pub mod v4l2_tests {
         if m.get_u32(36) != 1 || m.get_u32(40) != 1 {
             return TestResult::Fail("pixelaspect should be 1:1");
         }
-        // G_SELECTION target CROP.
-        for off in 0..16 {
-            m.put_u32(off * 4, 0);
+        // G_SELECTION: CROP, CROP_DEFAULT, CROP_BOUNDS, COMPOSE.
+        for (target, want) in [(0, eno(22)), (1, 0), (2, 0), (0x100, eno(22))] {
+            for off in 0..16 {
+                m.put_u32(off * 4, 0);
+            }
+            m.put_u32(0, 1); // type
+            m.put_u32(4, target);
+            if ioctl(&dev, &m, ioc(DIR_WR, 94, 64)) != want {
+                return TestResult::Fail("G_SELECTION knows the crop limits alone");
+            }
+            if want == 0 && (m.get_u32(20), m.get_u32(24)) != (640, 480) {
+                return TestResult::Fail("G_SELECTION r should be the full frame");
+            }
         }
-        m.put_u32(0, 1); // type
-        m.put_u32(4, 0); // V4L2_SEL_TGT_CROP
-        if ioctl(&dev, &m, ioc(DIR_WR, 94, 64)) != 0 {
-            return TestResult::Fail("G_SELECTION should succeed");
-        }
-        if m.get_u32(20) != 640 || m.get_u32(24) != 480 {
-            return TestResult::Fail("G_SELECTION r should be the full frame");
-        }
-        // G_CROP.
         m.put_u32(0, 1);
-        if ioctl(&dev, &m, ioc(DIR_WR, 59, 20)) != 0 {
-            return TestResult::Fail("G_CROP should succeed");
+        if ioctl(&dev, &m, ioc(DIR_WR, 59, 20)) != eno(22) {
+            return TestResult::Fail("G_CROP should be EINVAL");
         }
-        if m.get_u32(12) != 640 || m.get_u32(16) != 480 {
-            return TestResult::Fail("G_CROP c should be the full frame");
+        // S_CROP and S_SELECTION.
+        for cmd in [ioc(DIR_W, 60, 20), ioc(DIR_WR, 95, 64)] {
+            if ioctl(&dev, &m, cmd) != eno(25) {
+                return TestResult::Fail("a camera has no way to set a crop rectangle");
+            }
         }
         TestResult::Pass
     }
@@ -2423,6 +3335,23 @@ pub mod v4l2_tests {
             Ok(frames) if frames.first() == Some(&want) => {}
             _ => return TestResult::Fail("dma-buf should alias the buffer's frame"),
         }
+        // Exported for reading only, and for both.
+        let export = |plane: u32, flags: u32| {
+            m.put_u32(0, 1);
+            m.put_u32(4, 0);
+            m.put_u32(8, plane);
+            m.put_u32(12, flags);
+            ioctl(&dev, &m, ioc(DIR_WR, 16, 64))
+        };
+        for (flags, prot) in [(0, 5), (2, 7)] {
+            let exported = export(0, flags) == 0;
+            if !exported || m.installed_file(m.get_i32(16)).mmap_max_prot(0) != prot {
+                return TestResult::Fail("a dma-buf is writable only if it is exported so");
+            }
+        }
+        if export(1, 0) != eno(22) || export(0, 0o4000) != eno(22) {
+            return TestResult::Fail("EXPBUF of another plane or with other flags is EINVAL");
+        }
         let memory = Arc::downgrade(dev.lock().buffers[0].own.as_ref().unwrap());
         m.put_u32(0, 0);
         m.put_u32(4, 1);
@@ -2442,51 +3371,67 @@ pub mod v4l2_tests {
     }
     kernel_test_in!("drivers/video/v4l2", expbuf_exports_dmabuf);
 
-    /// USERPTR: QBUF a user address, deliver a frame, and DQBUF copies the
-    /// captured bytes into that address.
+    /// A frame goes straight to the application's memory, which may start
+    /// anywhere in a page and is held from QBUF on.
     fn userptr_qbuf_dqbuf_roundtrip() -> TestResult {
-        let dev = fresh("c");
-        let m = Mock::new(true);
-        // REQBUFS 1 USERPTR.
-        m.put_u32(0, 1);
-        m.put_u32(4, 1);
-        m.put_u32(8, 2); // V4L2_MEMORY_USERPTR
-        if ioctl(&dev, &m, ioc(DIR_WR, 8, 20)) != 0 || m.get_u32(0) != 1 {
+        const AT: usize = 3000;
+        let dev = small();
+        let Some(m) = Mock::with_pages(2) else {
+            return TestResult::Skip("no pages");
+        };
+        if request(&dev, &m, 1, 2) != 0 || m.get_u32(0) != 1 {
             return TestResult::Fail("REQBUFS USERPTR should grant 1");
         }
-        if m.get_u32(12) & (1 << 1) == 0 {
-            return TestResult::Fail("caps should advertise SUPPORTS_USERPTR");
+        let queue = |address: u64, length: u32| {
+            for off in 0..22 {
+                m.put_u32(off * 4, 0);
+            }
+            m.put_u32(4, 1); // type
+            m.put_u32(60, 2); // memory USERPTR
+            m.put_u32(64, address as u32);
+            m.put_u32(68, (address >> 32) as u32);
+            m.put_u32(72, length);
+            ioctl(&dev, &m, ioc(DIR_WR, QBUF, 88))
+        };
+        let address = PAGES + AT as u64;
+        if queue(address, SMALL - 1) != eno(22) {
+            return TestResult::Fail("memory that a frame does not fit in should be EINVAL");
         }
-        // QBUF 0 with a user pointer at ARG + 1024, length 64.
-        let uptr = ARG + 1024;
-        for off in 0..22 {
-            m.put_u32(off * 4, 0);
+        if queue(address + 4096, SMALL) != eno(14) || queue(1000, SMALL) != eno(14) {
+            return TestResult::Fail("memory that is not there should be EFAULT");
         }
-        m.put_u32(4, 1); // type
-        m.put_u32(60, 2); // memory USERPTR
-        m.put_u32(64, uptr as u32);
-        m.put_u32(68, (uptr >> 32) as u32);
-        m.put_u32(72, 64); // length
-        if ioctl(&dev, &m, ioc(DIR_WR, 15, 88)) != 0 {
-            return TestResult::Fail("QBUF USERPTR should succeed");
+        if stream(&dev, &m, true) != 0 {
+            return TestResult::Fail("STREAMON should succeed");
         }
-        // STREAMON, deliver a frame, DQBUF.
-        m.put_u32(0, 1);
-        ioctl(&dev, &m, ioc(DIR_W, 18, 4));
-        dev.lock().deliver_frame(alloc::vec![0x5Au8; 64]);
-        for off in 0..22 {
-            m.put_u32(off * 4, 0);
+        // The second time the memory is held already.
+        for byte in [0x5A, 0xA5] {
+            if queue(address, SMALL) != 0 {
+                return TestResult::Fail("QBUF USERPTR should succeed");
+            }
+            dev.lock().deliver_frame(vec![byte; SMALL as usize]);
+            for off in 0..22 {
+                m.put_u32(off * 4, 0);
+            }
+            m.put_u32(4, 1);
+            m.put_u32(60, 2);
+            if ioctl(&dev, &m, ioc(DIR_WR, DQBUF, 88)) != 0 {
+                return TestResult::Fail("DQBUF USERPTR should succeed");
+            }
+            if m.get_u32(8) != SMALL
+                || m.get_u32(64) != address as u32
+                || m.get_u32(68) != 0
+                || m.get_u32(72) != SMALL
+            {
+                return TestResult::Fail("DQBUF should tell the frame and where it is");
+            }
+            let end = AT + SMALL as usize;
+            let bytes = [AT - 1, AT, 4095, 4096, end - 1, end].map(|at| m.page_byte(at));
+            if bytes != [0, byte, byte, byte, byte, 0] {
+                return TestResult::Fail("the frame should fill the memory and no more");
+            }
         }
-        m.put_u32(4, 1);
-        m.put_u32(60, 2);
-        if ioctl(&dev, &m, ioc(DIR_WR, 17, 88)) != 0 {
-            return TestResult::Fail("DQBUF USERPTR should succeed");
-        }
-        if m.get_u32(8) != 64 {
-            return TestResult::Fail("bytesused should be 64");
-        }
-        if m.get_u32(1024) != 0x5A5A_5A5A {
-            return TestResult::Fail("captured bytes should land in the user pointer");
+        if stream(&dev, &m, false) != 0 || request(&dev, &m, 0, 2) != 0 {
+            return TestResult::Fail("the queue should be given up");
         }
         TestResult::Pass
     }
@@ -2633,6 +3578,10 @@ pub mod v4l2_tests {
         if queue_dmabuf(&dev, &m, 0) != eno(22) {
             return TestResult::Fail("QBUF of a dma-buf that is too short should be EINVAL");
         }
+        m.put_u32(72, needed as u32); // length
+        if ioctl(&dev, &m, ioc(DIR_WR, QBUF, 88)) != eno(14) {
+            return TestResult::Fail("a dma-buf shorter than is said should be EFAULT");
+        }
         if queue_dmabuf(&dev, &m, 1) != 0 {
             return TestResult::Fail("QBUF of a dma-buf in device memory should succeed");
         }
@@ -2738,63 +3687,41 @@ pub mod v4l2_tests {
     }
     kernel_test_in!("drivers/video/v4l2", dmabuf_import_holds_the_dmabuf);
 
-    /// Multiplanar: QUERYCAP advertises MPLANE, S_FMT/G_FMT negotiate a
-    /// single-plane pix_mp, and QUERYBUF fills the plane array.
-    fn mplane_format_and_querybuf() -> TestResult {
+    /// A camera has the single-planar capture queue alone, and a request is
+    /// known by its whole number.
+    fn single_planar_queue_and_exact_requests() -> TestResult {
         const MPLANE: u32 = 9;
-        const YUYV: u32 =
-            (b'Y' as u32) | ((b'U' as u32) << 8) | ((b'Y' as u32) << 16) | ((b'V' as u32) << 24);
-        let dev = fresh("c"); // YUYV 640x480
+        let dev = fresh("c");
         let m = Mock::new(true);
-        // QUERYCAP advertises the MPLANE capability.
-        if ioctl(&dev, &m, ioc(DIR_R, 0, 104)) != 0 || m.get_u32(84) & 0x1000 == 0 {
-            return TestResult::Fail("QUERYCAP should advertise CAPTURE_MPLANE");
-        }
-        // S_FMT MPLANE YUYV 640x480.
-        for off in 0..52 {
-            m.put_u32(off * 4, 0);
-        }
-        m.put_u32(0, MPLANE);
-        m.put_u32(8, 640);
-        m.put_u32(12, 480);
-        m.put_u32(16, YUYV);
-        if ioctl(&dev, &m, ioc(DIR_WR, 5, 208)) != 0 {
-            return TestResult::Fail("S_FMT MPLANE should succeed");
-        }
-        if m.get_u32(188) & 0xff != 1 {
-            return TestResult::Fail("num_planes should be 1");
-        }
-        if m.get_u32(28) != 640 * 480 * 2 {
-            return TestResult::Fail("plane_fmt[0].sizeimage mismatch");
-        }
-        // REQBUFS MPLANE MMAP 1.
-        for off in 0..5 {
-            m.put_u32(off * 4, 0);
-        }
-        m.put_u32(0, 1);
-        m.put_u32(4, MPLANE);
-        m.put_u32(8, 1);
-        if ioctl(&dev, &m, ioc(DIR_WR, 8, 20)) != 0 || m.get_u32(0) != 1 {
-            return TestResult::Fail("REQBUFS MPLANE should grant 1");
-        }
-        // QUERYBUF MPLANE with a plane array at ARG + 512.
-        let planes = ARG + 512;
-        for off in 0..22 {
-            m.put_u32(off * 4, 0);
-        }
-        m.put_u32(4, MPLANE);
-        m.put_u32(64, planes as u32);
-        m.put_u32(68, (planes >> 32) as u32);
-        if ioctl(&dev, &m, ioc(DIR_WR, 9, 88)) != 0 {
-            return TestResult::Fail("QUERYBUF MPLANE should succeed");
-        }
-        if m.get_u32(512 + 4) != 640 * 480 * 2 {
-            return TestResult::Fail("plane[0].length mismatch");
-        }
-        if m.get_u32(512 + 8) != 0 {
-            return TestResult::Fail("plane[0].m.mem_offset should be buffer 0");
+        // (nr, size, offset of the buffer type)
+        for (nr, size, at) in [
+            (2, 64, 4),
+            (4, 208, 0),
+            (5, 208, 0),
+            (64, 208, 0),
+            (8, 20, 4),
+            (9, 88, 4),
+            (15, 88, 4),
+            (17, 88, 4),
+            (21, 204, 0),
+            (22, 204, 0),
+        ] {
+            for off in 0..52 {
+                m.put_u32(off * 4, 0);
+            }
+            m.put_u32(at, MPLANE);
+            if ioctl(&dev, &m, ioc(DIR_WR, nr, size)) != eno(22) {
+                return TestResult::Fail("the multi-planar queue should be EINVAL");
+            }
+            // The same number with another size or direction.
+            m.put_u32(at, 1);
+            if ioctl(&dev, &m, ioc(DIR_WR, nr, size - 4)) != eno(25)
+                || ioctl(&dev, &m, ioc(DIR_W, nr, size)) != eno(25)
+            {
+                return TestResult::Fail("another size or direction is another request");
+            }
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/video/v4l2", mplane_format_and_querybuf);
+    kernel_test_in!("drivers/video/v4l2", single_planar_queue_and_exact_requests);
 }
