@@ -173,7 +173,7 @@ fn ethernet() -> Vec<u8> {
     out
 }
 struct Bound {
-    device: Arc<ModelDevice>,
+    device: TcbArc<ModelDevice>,
     iface: TcbArc<dyn WirelessNetIface>,
     bus: Handle,
     admin: narf_net::AdminHandle,

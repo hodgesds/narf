@@ -158,7 +158,7 @@ impl PacketTransport for Bus {
 }
 
 type ModelDevice = Device<Runtime<Bus>>;
-static ACTIVE_TEST: IrqSafeSpinLock<Option<Arc<ModelDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE_TEST: IrqSafeSpinLock<Option<TcbArc<ModelDevice>>> = IrqSafeSpinLock::new(None);
 
 fn send(bytes: &[u8], _: narf_net::TxMeta) -> Result<(), ()> {
     let device = ACTIVE_TEST.lock().clone().ok_or(())?;
@@ -182,7 +182,7 @@ fn ready<F: Future>(future: F) -> Result<F::Output, &'static str> {
 }
 
 struct Harness {
-    device: Arc<ModelDevice>,
+    device: TcbArc<ModelDevice>,
     bus: Bus,
     name: String,
     association_ies: Vec<u8>,

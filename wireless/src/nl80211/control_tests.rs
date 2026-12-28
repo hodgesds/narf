@@ -235,7 +235,7 @@ fn smoke_nl80211_retired_async_connect_cannot_touch_replacement_or_publish() -> 
             "wifi-wait-join"
         };
         let (_cleanup, _, index) = cache_netdev(name);
-        let iface = Arc::new(CacheWaitIface {
+        let iface = TcbArc::new(CacheWaitIface {
             base: InterfaceStub {
                 name,
                 rx: IrqSafeSpinLock::new(None),
@@ -1516,7 +1516,7 @@ fn smoke_nl80211_userspace_sme_mlme() -> TestResult {
     use narf_net::netlink_generic::install_event_sink;
     super::register();
     let _restore = SinkRestore(install_event_sink(interop_sink));
-    let stub = Arc::new(SmeStub {
+    let stub = TcbArc::new(SmeStub {
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
         registered: core::sync::atomic::AtomicU32::new(0),
@@ -2045,7 +2045,7 @@ impl crate::WirelessNetIface for ApStub {
 fn smoke_nl80211_ap_mode() -> TestResult {
     use core::sync::atomic::Ordering;
     super::register();
-    let stub = Arc::new(ApStub {
+    let stub = TcbArc::new(ApStub {
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
         started: core::sync::atomic::AtomicBool::new(false),
@@ -2215,7 +2215,7 @@ fn roam_connect(mlo: bool) -> TestResult {
     use narf_net::netlink_generic::install_event_sink;
     super::register();
     let _restore = SinkRestore(install_event_sink(interop_sink));
-    let stub = Arc::new(RoamStub {
+    let stub = TcbArc::new(RoamStub {
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
         mlo_roams: core::sync::atomic::AtomicUsize::new(0),
@@ -2359,7 +2359,7 @@ fn smoke_nl80211_passive_only_wiphy_scan_limit_and_connect_discovery() -> TestRe
     use narf_net::netlink_generic::install_event_sink;
     super::register();
     let _restore = SinkRestore(install_event_sink(interop_sink));
-    let stub = Arc::new(PassiveOnlyStub {
+    let stub = TcbArc::new(PassiveOnlyStub {
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
         associated: core::sync::atomic::AtomicBool::new(false),

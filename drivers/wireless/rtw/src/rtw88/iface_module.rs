@@ -27,7 +27,6 @@
 //!   parameters ([`autoconnect`]), reconnecting after link loss.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -85,7 +84,7 @@ fn netdev(name: &str) -> Option<TcbArc<Netdev>> {
 
 /// `interface::publish` for the module: register `wlan%d` for the shell.
 pub(super) fn publish<D: WirelessNetIface + 'static>(
-    station: Arc<D>,
+    station: TcbArc<D>,
     mac: [u8; 6],
     cookie: u64,
 ) -> Result<(), station::Error> {
@@ -102,7 +101,7 @@ pub(super) fn publish<D: WirelessNetIface + 'static>(
     };
     if rc != 0 {
         log(format_args!("netdev registration refused ({rc})"));
-        super::endpoints::remove(Arc::as_ptr(&station) as *const ());
+        super::endpoints::remove(TcbArc::as_ptr(&station) as *const ());
         return Err(station::Error::Profile);
     }
     *NETDEV.lock() = Some(TcbArc::new(Netdev {

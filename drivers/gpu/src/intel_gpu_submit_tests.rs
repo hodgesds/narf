@@ -178,8 +178,9 @@ fn smoke_submit_fence_composites_keep_foreign_and_syncobj_completion() -> TestRe
     );
     core.add_point(so::from_drm_leaves(alloc::vec![foreign.clone()]), 11);
     let leaves = so::to_drm_leaves(&core.fence().unwrap());
-    let exact: TcbArc<dyn DrmFence> = crate::intel_gpu_fence::CompletionFence::as_drm_fence(&producer);
-    assert!(leaves.iter().any(|f| Arc::ptr_eq(f, &exact)));
+    let exact: TcbArc<dyn DrmFence> =
+        crate::intel_gpu_fence::CompletionFence::as_drm_fence(&producer);
+    assert!(leaves.iter().any(|f| TcbArc::ptr_eq(f, &exact)));
     assert_eq!(leaves.len(), 2);
     user.files.lock().insert(9, leaves);
     let mut wire = [0; 64];

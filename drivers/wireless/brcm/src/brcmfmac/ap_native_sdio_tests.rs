@@ -16,12 +16,12 @@ use narf_drivers_sdio::{
 use narf_lib::tcb_arena::TcbArc;
 type SdioRuntime = Runtime<SdioTransport<Card<Model>>>;
 type SdioDevice = Device<SdioRuntime>;
-static ACTIVE_SDIO: IrqSafeSpinLock<Option<Arc<SdioDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE_SDIO: IrqSafeSpinLock<Option<TcbArc<SdioDevice>>> = IrqSafeSpinLock::new(None);
 fn sdio_send(bytes: &[u8], _: narf_net::TxMeta) -> Result<(), ()> {
     let device = ACTIVE_SDIO.lock().clone().ok_or(())?;
     device.enqueue(bytes)
 }
-fn sdio_shell(name: String, station: Station<SdioRuntime>) -> Arc<SdioDevice> {
+fn sdio_shell(name: String, station: Station<SdioRuntime>) -> TcbArc<SdioDevice> {
     let channels = station
         .channels
         .iter()
@@ -81,7 +81,7 @@ fn sdio_shell(name: String, station: Station<SdioRuntime>) -> Arc<SdioDevice> {
     device
 }
 struct SdioBound {
-    device: Arc<SdioDevice>,
+    device: TcbArc<SdioDevice>,
     iface: TcbArc<dyn WirelessNetIface>,
     bus: sdio_ap_model::Handle,
     host: Option<Model>,
@@ -1704,7 +1704,7 @@ fn sdio_reset_rejoin() -> Result<(), &'static str> {
     if !opcodes[enumerated..].contains(&53) {
         return Err("reset did not download the firmware again");
     }
-    if Arc::ptr_eq(&device, &b.device)
+    if TcbArc::ptr_eq(&device, &b.device)
         || !b.device.withdrawn()
         || device.withdrawn()
         || device.interface_name() != b.name

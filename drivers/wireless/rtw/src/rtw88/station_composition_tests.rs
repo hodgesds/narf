@@ -540,7 +540,7 @@ impl Peer {
 }
 
 type TestDevice = Device<RadioIo>;
-static ACTIVE_TEST: IrqSafeSpinLock<Option<Arc<TestDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE_TEST: IrqSafeSpinLock<Option<TcbArc<TestDevice>>> = IrqSafeSpinLock::new(None);
 fn send(bytes: &[u8], meta: TxMeta) -> Result<(), ()> {
     let device = ACTIVE_TEST.lock().clone().ok_or(())?;
     device.enqueue(bytes, meta)
@@ -562,7 +562,7 @@ fn complete<T>(future: impl Future<Output = T>) -> T {
     panic!("RTL8822CE retained station fixture stalled");
 }
 struct Harness {
-    device: Arc<TestDevice>,
+    device: TcbArc<TestDevice>,
     lifecycle: Arc<Lifecycle<RadioIo>>,
     peer: Arc<IrqSafeSpinLock<Peer>>,
     env: Arc<Env>,
@@ -753,7 +753,7 @@ impl Drop for Harness {
         let mut active = ACTIVE_TEST.lock();
         if active
             .as_ref()
-            .is_some_and(|held| Arc::ptr_eq(held, &self.device))
+            .is_some_and(|held| TcbArc::ptr_eq(held, &self.device))
         {
             *active = None;
         }

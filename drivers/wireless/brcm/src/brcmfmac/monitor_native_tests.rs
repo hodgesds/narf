@@ -56,7 +56,7 @@ fn raw(tsft: bool) -> Vec<u8> {
     bytes
 }
 struct Bound {
-    device: Arc<ModelDevice>,
+    device: TcbArc<ModelDevice>,
     bus: Handle,
     admin: narf_net::AdminHandle,
     socket: TcbArc<PacketSock>,

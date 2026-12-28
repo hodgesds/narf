@@ -344,7 +344,7 @@ mod tests {
             let mut published = Vec::new();
             let mut record = |d: &narf_lib::tcb_arena::TcbArc<narf_filesystem::sysfs::Kobject>,
                               index: u32| {
-                published.push((alloc::sync::Arc::ptr_eq(d, &dir), index))
+                published.push((narf_lib::tcb_arena::TcbArc::ptr_eq(d, &dir), index))
             };
             if directory_first {
                 node.device_dir(&dir, &mut record);

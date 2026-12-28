@@ -602,7 +602,8 @@ kernel_test_in!(
     smoke_brcmf_vht80_native_final_ipc_and_callback_remote_policy
 );
 
-static CALLBACK_DEVICE: IrqSafeSpinLock<Option<Arc<ModelDevice>>> = IrqSafeSpinLock::new(None);
+static CALLBACK_DEVICE: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbArc<ModelDevice>>> =
+    IrqSafeSpinLock::new(None);
 static CALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
 static CALLBACK_UNLOCKED: AtomicBool = AtomicBool::new(true);
 fn close_from_stack(_: &str, _: &mut [u8]) {

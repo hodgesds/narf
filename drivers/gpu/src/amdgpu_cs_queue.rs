@@ -362,7 +362,11 @@ mod tests {
             self.order.as_ref()
         }
     }
-    fn job(seq: usize, ctx: &narf_lib::tcb_arena::TcbArc<Health>, gate: Option<&Arc<Gate>>) -> Job {
+    fn job(
+        seq: usize,
+        ctx: &narf_lib::tcb_arena::TcbArc<Health>,
+        gate: Option<&TcbArc<Gate>>,
+    ) -> Job {
         Job {
             seq,
             health: ctx.clone(),

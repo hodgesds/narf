@@ -255,7 +255,7 @@ impl Io for AssociatedLink {
 }
 
 type AssociatedDevice = Device<Fake, AssociatedLink, Env>;
-static ACTIVE_ASSOCIATED: IrqSafeSpinLock<Option<Arc<AssociatedDevice>>> =
+static ACTIVE_ASSOCIATED: IrqSafeSpinLock<Option<TcbArc<AssociatedDevice>>> =
     IrqSafeSpinLock::new(None);
 fn send_associated(bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let device = ACTIVE_ASSOCIATED.lock().clone().ok_or(())?;
@@ -266,7 +266,7 @@ fn drain_associated() -> bool {
     device.is_some_and(|device| device.drain())
 }
 struct AssociatedFixture {
-    device: Arc<AssociatedDevice>,
+    device: TcbArc<AssociatedDevice>,
     link: AssociatedLink,
     source: Cap<FirmwareBlob, Read>,
     ht_source: Cap<FirmwareBlob, Read>,

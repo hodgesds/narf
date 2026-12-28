@@ -151,7 +151,7 @@ type ChannelFixtureSource = (
 );
 struct DeviceEnvironment {
     firmware: IrqSafeSpinLock<Arc<Firmware<BootPort>>>,
-    device: IrqSafeSpinLock<alloc::sync::Weak<TestDevice>>,
+    device: IrqSafeSpinLock<TcbWeak<TestDevice>>,
     irq: Arc<IrqFixture>,
     admission: Arc<Admission>,
     base: Arc<Env>,
@@ -448,7 +448,7 @@ impl Environment for DeviceEnvironment {
     }
 }
 type TestDevice = Device<PacketIo<BootPort>, Block, DeviceEnvironment>;
-static ACTIVE_TEST: IrqSafeSpinLock<Option<Arc<TestDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE_TEST: IrqSafeSpinLock<Option<TcbArc<TestDevice>>> = IrqSafeSpinLock::new(None);
 fn send(bytes: &[u8], meta: TxMeta) -> Result<(), ()> {
     let device = ACTIVE_TEST.lock().clone().ok_or(())?;
     device.enqueue(bytes, meta)
@@ -458,7 +458,7 @@ fn drain() -> bool {
     device.is_some_and(|device| device.drain())
 }
 struct Harness {
-    device: Arc<TestDevice>,
+    device: TcbArc<TestDevice>,
     packet: PacketPort,
     peer: Arc<IrqSafeSpinLock<Peer>>,
     env: Arc<Env>,
@@ -596,7 +596,7 @@ impl Harness {
             factory,
             DeviceEnvironment {
                 firmware: IrqSafeSpinLock::new(firmware.clone()),
-                device: IrqSafeSpinLock::new(alloc::sync::Weak::new()),
+                device: IrqSafeSpinLock::new(TcbWeak::new()),
                 irq: irq.clone(),
                 admission: Arc::new(Admission::new()),
                 base: env.clone(),

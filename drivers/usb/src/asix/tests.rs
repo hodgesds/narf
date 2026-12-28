@@ -596,7 +596,7 @@ impl Drop for Rig {
         // The tasks see it, and let go of the port.
         self.a.change(|_| {});
         let port = &self.port;
-        wait(|| Arc::strong_count(port) == 1);
+        wait(|| TcbArc::strong_count(port) == 1);
         PUMPED.store(false, Ordering::Release);
     }
 }

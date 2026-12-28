@@ -367,7 +367,7 @@ fn group_sequences(f: &Fixture) -> Result<(), &'static str> {
         let authority = f.authority()?;
         let iface: TcbArc<dyn WirelessNetIface> = f.h.device.clone();
         crate::iwlwifi::ap_owner::Owner::new(
-            Arc::downgrade(&iface),
+            TcbArc::downgrade(&iface),
             authority
                 .identity()
                 .map_err(|_| "API77 GO foreign owner identity")?,

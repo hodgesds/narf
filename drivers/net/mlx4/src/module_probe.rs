@@ -9,7 +9,7 @@ use crate::{
 };
 use alloc::sync::Arc;
 
-struct Nic(Arc<mlx4::Mlx4Eth>);
+struct Nic(narf_lib::tcb_arena::TcbArc<mlx4::Mlx4Eth>);
 impl network::Nic for Nic {
     fn transmit(&self, frame: &[u8]) -> Result<(), i32> {
         self.0.transmit(frame, false).map_err(|error| match error {

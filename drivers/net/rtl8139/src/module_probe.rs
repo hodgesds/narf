@@ -25,7 +25,7 @@
 //!   for the stack's nested synchronous drain.
 
 use crate::platform::{self, ffi, network, time::Deadline, BusDevice, DmaBuffer, Lock, MmioRegion};
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU8, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 
@@ -1035,7 +1035,7 @@ fn bring_up(token: u64) -> Result<(), i32> {
         platform::alloc_dma_masked(&device, NUM_TX_DESC * TX_BUF_STRIDE, 32).map_err(|()| -12)?;
     let rx_bus = u32::try_from(rx_ring.dma_addr().raw()).map_err(|_| -5)?;
     let tx_bus = u32::try_from(tx_bufs.dma_addr().raw()).map_err(|_| -5)?;
-    let nic = Arc::new(Rtl8139 {
+    let nic = TcbArc::new(Rtl8139 {
         device,
         mmio,
         rx_ring,
@@ -1075,7 +1075,7 @@ fn bring_up(token: u64) -> Result<(), i32> {
     DEVICES.lock().push(nic.clone());
     if let Err(error) = network::publish(device, mac, nic.clone()) {
         nic.fail("interface registration failed");
-        DEVICES.lock().retain(|other| !Arc::ptr_eq(other, &nic));
+        DEVICES.lock().retain(|other| !TcbArc::ptr_eq(other, &nic));
         return Err(error);
     }
     nic.bind_intx();

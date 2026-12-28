@@ -918,7 +918,7 @@ mod poll_tests {
 
     /// Signal `fence` from another task, as its interrupt does, then run
     /// executor rounds and due timers until `done`.
-    fn signal_from_task(fence: &Arc<Fence>, mut done: impl FnMut() -> bool) -> bool {
+    fn signal_from_task(fence: &TcbArc<Fence>, mut done: impl FnMut() -> bool) -> bool {
         let fence = fence.clone();
         narf_scheduler::spawn(async move {
             fence.done.store(true, Ordering::Release);

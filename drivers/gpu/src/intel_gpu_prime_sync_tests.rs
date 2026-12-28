@@ -117,8 +117,12 @@ struct Foreign {
     owner: narf_lib::tcb_arena::TcbWeak<GemObject>,
 }
 impl Foreign {
-    fn new(owner: &narf_lib::tcb_arena::TcbArc<GemObject>, context: u64, seqno: u64) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(
+        owner: &narf_lib::tcb_arena::TcbArc<GemObject>,
+        context: u64,
+        seqno: u64,
+    ) -> TcbArc<Self> {
+        TcbArc::new(Self {
             done: AtomicI32::new(0),
             context,
             seqno,
@@ -233,7 +237,7 @@ fn smoke_intel_prime_import_shared_aliases_cpu_direction_and_sync_file_export() 
         Ok(0)
     );
     let exact: TcbArc<dyn DrmFence> = reader.clone();
-    assert!(Arc::ptr_eq(&cpu.exported.lock()[0], &exact));
+    assert!(TcbArc::ptr_eq(&cpu.exported.lock()[0], &exact));
     let writer = Foreign::new(&object, 92, 1);
     *cpu.input.lock() = Some(vec![writer.clone()]);
     cpu.request(3, 7);
@@ -346,7 +350,7 @@ impl DrmFence for Race {
 fn smoke_intel_prime_racing_import_invalidates_cpu_and_all_object_gpu_admission() -> TestResult {
     let b = object();
     let object = object();
-    let race = Arc::new(Race {
+    let race = TcbArc::new(Race {
         object: narf_lib::tcb_arena::TcbArc::downgrade(&object),
         armed: AtomicBool::new(false),
         inserted: narf_lib::tcb_arena::TcbArc::new(CompletionFence::new()),

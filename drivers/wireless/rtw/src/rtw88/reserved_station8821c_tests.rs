@@ -375,7 +375,7 @@ impl Environment for Env {
     }
 }
 type TestDevice = Device<Backend<Port, Block>>;
-static ACTIVE: IrqSafeSpinLock<Option<Arc<TestDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE: IrqSafeSpinLock<Option<TcbArc<TestDevice>>> = IrqSafeSpinLock::new(None);
 fn send(frame: &[u8], meta: TxMeta) -> Result<(), ()> {
     ACTIVE.lock().clone().ok_or(())?.enqueue(frame, meta)
 }
@@ -395,7 +395,7 @@ fn complete<T>(future: impl Future<Output = T>) -> Result<T, &'static str> {
     Err("C21 retained native fixture did not complete in bounded polls")
 }
 struct Harness {
-    device: Arc<TestDevice>,
+    device: TcbArc<TestDevice>,
     lifecycle: Arc<Lifecycle<Backend<Port, Block>>>,
     port: Port,
     peer: Arc<IrqSafeSpinLock<Peer>>,

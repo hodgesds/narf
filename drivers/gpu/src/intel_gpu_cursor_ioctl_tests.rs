@@ -78,7 +78,7 @@ fn submit(
     q: &queue::Queue,
     cpu: &Cpu,
     gem: &crate::intel_gpu_gem::GemState,
-) -> Arc<queue::Completion> {
+) -> TcbArc<queue::Completion> {
     run(admit_with_gem(
         q,
         7,

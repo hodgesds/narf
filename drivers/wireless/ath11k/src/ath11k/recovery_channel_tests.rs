@@ -6,7 +6,7 @@
 use super::*;
 
 struct Sibling {
-    dev: Arc<TNetdev>,
+    dev: narf_lib::tcb_arena::TcbArc<TNetdev>,
     name: &'static str,
     shared: Arc<TShared>,
 }
@@ -54,7 +54,7 @@ fn sibling_ap(u: &Up) -> Result<Sibling, &'static str> {
         1,
         3,
     );
-    let dev = Arc::new(nd);
+    let dev = narf_lib::tcb_arena::TcbArc::new(nd);
     narf_net::iface::register(name, own, test_send);
     dev.request_admin(true);
     run!(dev.service_once());

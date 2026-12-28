@@ -108,7 +108,7 @@ impl Io for ChannelLink {
 }
 
 type ChannelDevice = Device<Fake, ChannelLink, Env>;
-static ACTIVE_CHANNEL: IrqSafeSpinLock<Option<Arc<ChannelDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE_CHANNEL: IrqSafeSpinLock<Option<TcbArc<ChannelDevice>>> = IrqSafeSpinLock::new(None);
 fn send_channel(bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let device = ACTIVE_CHANNEL.lock().clone().ok_or(())?;
     device.enqueue(bytes, meta)
@@ -153,7 +153,7 @@ fn calibration(factory: super::super::super::super::device_init::Factory) -> Cal
     .unwrap()
 }
 struct Fixture {
-    device: Arc<ChannelDevice>,
+    device: TcbArc<ChannelDevice>,
     link: ChannelLink,
     control: Fake,
     source: Cap<FirmwareBlob, Read>,

@@ -164,7 +164,7 @@ impl Io for ProbeLink {
     }
 }
 type ProbeDevice = Device<Fake, ProbeLink, Env>;
-static ACTIVE_PROBE: IrqSafeSpinLock<Option<Arc<ProbeDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE_PROBE: IrqSafeSpinLock<Option<TcbArc<ProbeDevice>>> = IrqSafeSpinLock::new(None);
 fn send_probe_device(bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let device = ACTIVE_PROBE.lock().clone().ok_or(())?;
     device.enqueue(bytes, meta)
@@ -174,7 +174,7 @@ fn drain_probe_device() -> bool {
     device.is_some_and(|device| device.drain())
 }
 struct Harness {
-    device: Arc<ProbeDevice>,
+    device: TcbArc<ProbeDevice>,
     link: ProbeLink,
     control: Fake,
     source: Cap<FirmwareBlob, Read>,

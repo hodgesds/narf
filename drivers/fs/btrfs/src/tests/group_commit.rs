@@ -95,7 +95,7 @@ fn check() -> Result<(), &'static str> {
     RUNNING_RELEASE.store(false, Ordering::Release);
     RUNNING_DONE.store(false, Ordering::Release);
     let _release = ReleaseRunning;
-    let running_vol = Arc::clone(&vol);
+    let running_vol = TcbArc::clone(&vol);
     narf_scheduler::spawn(async move {
         let joined = running_vol.join_txn().await;
         RUNNING_JOINED.store(true, Ordering::Release);

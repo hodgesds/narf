@@ -29,7 +29,7 @@ use narf_lib::tcb_arena::TcbArc;
 use narf_wifi_fixtures::udp_ipv4;
 use narf_wireless::reg::{self, RegFlags, RegRule, RegulatoryDomain};
 type TestDevice = Device<Arc<Model>, WideEnvironment>;
-static ACTIVE: IrqSafeSpinLock<Option<Arc<TestDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE: IrqSafeSpinLock<Option<TcbArc<TestDevice>>> = IrqSafeSpinLock::new(None);
 fn send(bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let device = ACTIVE.lock().clone().ok_or(())?;
     device.enqueue(bytes, meta)
@@ -61,11 +61,11 @@ struct Nominal {
 }
 struct Owner {
     spec: Spec,
-    current: Mutex<Option<Arc<TestDevice>>>,
+    current: Mutex<Option<TcbArc<TestDevice>>>,
     reference: Mutex<Option<Nominal>>,
     generation: AtomicU32,
     physical_calibrations: AtomicU32,
-    devices: IrqSafeSpinLock<Vec<Arc<TestDevice>>>,
+    devices: IrqSafeSpinLock<Vec<TcbArc<TestDevice>>>,
     models: IrqSafeSpinLock<Vec<Arc<Model>>>,
     peers: IrqSafeSpinLock<Vec<Arc<IrqSafeSpinLock<Peer>>>>,
     clocks: IrqSafeSpinLock<Vec<Arc<Env>>>,
@@ -197,7 +197,7 @@ impl Owner {
         *owner.current.try_lock().unwrap() = Some(device);
         owner
     }
-    fn device(&self) -> Arc<TestDevice> {
+    fn device(&self) -> TcbArc<TestDevice> {
         self.current.try_lock().unwrap().as_ref().unwrap().clone()
     }
     fn model(&self) -> Arc<Model> {
@@ -206,7 +206,7 @@ impl Owner {
     fn peer(&self) -> Arc<IrqSafeSpinLock<Peer>> {
         self.peers.lock().last().unwrap().clone()
     }
-    fn prepare_twenty(self: &Arc<Self>, frequency: u16) -> Result<Arc<TestDevice>, Error> {
+    fn prepare_twenty(self: &Arc<Self>, frequency: u16) -> Result<TcbArc<TestDevice>, Error> {
         self.physical_calibrations.fetch_add(1, Ordering::AcqRel);
         let receipt = match self.spec.factory {
             Some(factory) => calibration::tests::channel_receipt_factory(
@@ -249,7 +249,10 @@ impl Owner {
         });
         self.finish(model, receipt.identity.mac, receipt.report.noise_dbm, false)
     }
-    fn prepare_wide(self: &Arc<Self>, grant: Arc<ht40::Grant>) -> Result<Arc<TestDevice>, Error> {
+    fn prepare_wide(
+        self: &Arc<Self>,
+        grant: Arc<ht40::Grant>,
+    ) -> Result<TcbArc<TestDevice>, Error> {
         grant.check()?;
         self.physical_calibrations.fetch_add(1, Ordering::AcqRel);
         let receipt = match self.spec.factory {
@@ -297,7 +300,7 @@ impl Owner {
         local: [u8; 6],
         noise: i16,
         wide: bool,
-    ) -> Result<Arc<TestDevice>, Error> {
+    ) -> Result<TcbArc<TestDevice>, Error> {
         if self.spec.periodic {
             if wide && self.spec.periodic_low_child {
                 let base = { model.ht.borrow().clone().ok_or(Error::State)? };

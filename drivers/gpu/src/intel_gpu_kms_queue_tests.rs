@@ -52,7 +52,7 @@ fn submit(
     request: Request,
     cpu: &Cpu,
     events: &Events,
-) -> (Arc<queue::Completion>, bool, bool) {
+) -> (TcbArc<queue::Completion>, bool, bool) {
     let geometry = Geometry {
         width: 64,
         height: 32,

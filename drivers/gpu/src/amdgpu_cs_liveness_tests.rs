@@ -295,8 +295,8 @@ fn cs_admission_rechecks_kernel_fences_after_releasing_placement() -> TestResult
 
     const CARD: u32 = 0xfeed_0417;
     let vm = VmState::new();
-    let first = Arc::new(Fence(AtomicBool::new(false)));
-    let second = Arc::new(Fence(AtomicBool::new(false)));
+    let first = TcbArc::new(Fence(AtomicBool::new(false)));
+    let second = TcbArc::new(Fence(AtomicBool::new(false)));
     vm.depend_on(alloc::vec![first.clone()]);
     let mut admission =
         core::pin::pin!(admit_submission(CARD, &vm, &[], narf_time::monotonic_ns()));

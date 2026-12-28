@@ -103,7 +103,7 @@ fn smoke_explicit_output_transaction_and_real_terminal_fence() -> TestResult {
     );
     let exported = user.sync_file_fences(17).unwrap().pop().unwrap();
     let exact: TcbArc<dyn DrmFence> = crate::intel_gpu_fence::CompletionFence::as_drm_fence(&fence);
-    assert!(Arc::ptr_eq(&exported, &exact));
+    assert!(TcbArc::ptr_eq(&exported, &exact));
     assert!(!exported.is_signalled());
     user.files.lock().clear();
     complete(&mut gt, &w, &fence, 101, 0xc01dcafe, 0x12345678);

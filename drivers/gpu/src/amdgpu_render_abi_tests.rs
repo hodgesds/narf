@@ -757,7 +757,7 @@ fn rdna2_hidden_readback_preserves_vm_and_rolls_back_failure() -> TestResult {
             _: u64,
             _: Arc<dyn Send + Sync>,
         ) -> Result<TcbArc<dyn narf_filesystem::DrmFence>, FsError> {
-            Ok(Arc::new(Done))
+            Ok(TcbArc::new(Done))
         }
     }
     #[derive(Debug)]
@@ -898,7 +898,7 @@ fn rdna2_hidden_readback_preserves_vm_and_rolls_back_failure() -> TestResult {
             self.is_signalled()
         }
     }
-    let moving = Arc::new(Moving(core::sync::atomic::AtomicBool::new(false)));
+    let moving = TcbArc::new(Moving(core::sync::atomic::AtomicBool::new(false)));
     let fence: TcbArc<dyn narf_filesystem::DrmFence> = moving.clone();
     object.dma_buf().resv.add_fence(
         fence.clone(),
@@ -907,7 +907,7 @@ fn rdna2_hidden_readback_preserves_vm_and_rolls_back_failure() -> TestResult {
     if !vm
         .kernel_fences()
         .iter()
-        .any(|pending| Arc::ptr_eq(pending, &fence))
+        .any(|pending| TcbArc::ptr_eq(pending, &fence))
     {
         return TestResult::Fail("VM missed a move fence attached after GEM_VA");
     }

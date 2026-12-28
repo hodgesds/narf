@@ -888,7 +888,7 @@ pub mod narf_net {
         /// (`narf_netif_set_tx_backpressure`).
         pub fn set_tx_backpressure(
             name: &str,
-            driver: Arc<dyn super::txq::TxBackpressure>,
+            driver: TcbArc<dyn super::txq::TxBackpressure>,
         ) -> bool {
             super::super::super::data::set_tx_backpressure(name, driver)
         }

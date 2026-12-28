@@ -50,7 +50,7 @@ mod wmm_tests;
 mod wowl_tests;
 
 type ModelDevice = Device<TestAdapter>;
-static ACTIVE_TEST: IrqSafeSpinLock<Option<Arc<ModelDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE_TEST: IrqSafeSpinLock<Option<TcbArc<ModelDevice>>> = IrqSafeSpinLock::new(None);
 fn send(bytes: &[u8], _: narf_net::TxMeta) -> Result<(), ()> {
     let device = ACTIVE_TEST.lock().clone().ok_or(())?;
     device.enqueue(bytes)
@@ -80,7 +80,7 @@ struct Configuration {
     chip: Option<(u32, u16, u16)>,
 }
 /// The station shell the harness and the generation publisher build.
-fn shell(name: String, station: Station<TestAdapter>) -> Arc<ModelDevice> {
+fn shell(name: String, station: Station<TestAdapter>) -> TcbArc<ModelDevice> {
     let channels = station
         .channels
         .iter()
@@ -141,7 +141,7 @@ fn shell(name: String, station: Station<TestAdapter>) -> Arc<ModelDevice> {
     device
 }
 struct Harness {
-    device: Arc<ModelDevice>,
+    device: TcbArc<ModelDevice>,
     bus: Handle,
     name: String,
     channel: u8,

@@ -94,7 +94,7 @@ impl MacsecOffload for Accept {
 
 struct Lower {
     name: String,
-    ctl: Arc<VidLog>,
+    ctl: TcbArc<VidLog>,
 }
 impl Lower {
     /// A lower Ethernet device with a CTAG filter and the given

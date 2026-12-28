@@ -115,7 +115,7 @@ impl WirelessNetIface for Control {
         Err(WirelessError::NotSupported)
     }
 }
-struct RegisteredControl(Arc<Control>);
+struct RegisteredControl(TcbArc<Control>);
 impl Interface for RegisteredControl {
     fn name(&self) -> &str {
         self.0.name()
@@ -140,7 +140,7 @@ impl Interface for RegisteredControl {
     }
 }
 struct Child {
-    radio: Arc<Control>,
+    radio: TcbArc<Control>,
     iface: TcbArc<dyn WirelessNetIface>,
     cap: Cap<narf_net::NetIface, Write>,
     registration: crate::registry::ControlWdev,
@@ -154,7 +154,7 @@ impl Child {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         inner.mode.store(10, Ordering::Release);
-        let radio = Arc::new(Control {
+        let radio = TcbArc::new(Control {
             inner,
             physical: parent.iface.wiphy_id(),
         });

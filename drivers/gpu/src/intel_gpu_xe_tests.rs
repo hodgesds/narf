@@ -747,7 +747,7 @@ fn smoke_xe_native_exec_user_fence_close_and_retirement() -> TestResult {
         let exact: TcbArc<dyn narf_filesystem::DrmFence> = CompletionFence::as_drm_fence(&fence);
         assert!(so::to_drm_leaves(&payload)
             .iter()
-            .any(|leaf| Arc::ptr_eq(leaf, &exact)));
+            .any(|leaf| TcbArc::ptr_eq(leaf, &exact)));
         assert!(!payload.is_signalled());
         for handle in handles {
             assert_eq!(close(&file, &info, &user, abi::GEM_CLOSE, handle), Ok(0));

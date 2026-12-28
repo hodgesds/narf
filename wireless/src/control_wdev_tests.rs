@@ -225,7 +225,7 @@ impl WirelessNetIface for ControlRadio {
         self.terminal_callback(authority).await
     }
 }
-struct RegisteredControl(Arc<ControlRadio>);
+struct RegisteredControl(TcbArc<ControlRadio>);
 impl Interface for RegisteredControl {
     fn name(&self) -> &str {
         self.0.name()
@@ -250,7 +250,7 @@ impl Interface for RegisteredControl {
     }
 }
 struct Child {
-    radio: Arc<ControlRadio>,
+    radio: TcbArc<ControlRadio>,
     iface: TcbArc<dyn WirelessNetIface>,
     cap: Cap<narf_net::NetIface, Write>,
     admin: AdminHandle,
@@ -278,7 +278,7 @@ fn child_at(
     let name = name
         .map(String::from)
         .unwrap_or_else(|| alloc::format!("p2p-ctl{}", NEXT.fetch_add(1, Ordering::Relaxed)));
-    let radio = Arc::new(ControlRadio {
+    let radio = TcbArc::new(ControlRadio {
         inner: Radio::new(name),
         namespace,
         physical: parent.iface.wiphy_id(),

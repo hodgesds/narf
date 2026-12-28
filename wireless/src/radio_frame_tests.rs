@@ -259,7 +259,7 @@ impl crate::ap_control::RadioFrameCompletion for CompletionProof {
     }
 }
 struct LateRadio {
-    radio: Arc<Radio>,
+    radio: TcbArc<Radio>,
     live: Arc<AtomicBool>,
     armed: AtomicBool,
     boundary: u8,
@@ -357,7 +357,7 @@ impl WirelessNetIface for LateRadio {
         Ok(true)
     }
 }
-struct LateRegistered(Arc<LateRadio>);
+struct LateRegistered(TcbArc<LateRadio>);
 impl Interface for LateRegistered {
     fn name(&self) -> &str {
         self.0.name()
@@ -379,7 +379,7 @@ impl Interface for LateRegistered {
     }
 }
 struct LateSocket {
-    radio: Arc<LateRadio>,
+    radio: TcbArc<LateRadio>,
     messages: IrqSafeSpinLock<Vec<Vec<u8>>>,
 }
 impl core::fmt::Debug for LateSocket {
@@ -406,10 +406,10 @@ fn late_completion() -> Result<(), &'static str> {
         let name =
             narf_net::iface::register("client-frame-final%d", [2, 0, 0, 0, 0x76, 0x40], reject);
         let _binding = Binding(name.clone());
-        let radio = Arc::new(Radio::new(name));
+        let radio = TcbArc::new(Radio::new(name));
         radio.mode.store(8, Ordering::Release);
         radio.p2p_roles.store(true, Ordering::Release);
-        let late = Arc::new(LateRadio {
+        let late = TcbArc::new(LateRadio {
             radio,
             live: Arc::new(AtomicBool::new(true)),
             armed: AtomicBool::new(false),

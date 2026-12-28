@@ -30,7 +30,7 @@ const ETIME: u64 = (-62i64) as u64;
 const EOPNOTSUPP: u64 = (-95i64) as u64;
 const EBADF: u64 = (-9i64) as u64;
 
-fn fence() -> Arc<BinaryFence> {
+fn fence() -> TcbArc<BinaryFence> {
     BinaryFence::new()
 }
 
@@ -125,7 +125,7 @@ fn far_future() -> i64 {
 /// every earlier point; an unsubmitted point is -EINVAL.
 fn sync_timeline_points_and_query() -> TestResult {
     let core = SyncObjCore::new(None);
-    let f: Vec<Arc<BinaryFence>> = (0..3).map(|_| fence()).collect();
+    let f: Vec<TcbArc<BinaryFence>> = (0..3).map(|_| fence()).collect();
     for (i, f) in f.iter().enumerate() {
         core.add_point(f.clone(), i as u64 + 1);
     }
@@ -238,8 +238,8 @@ struct DeviceFence {
     done: AtomicBool,
 }
 impl DeviceFence {
-    fn new(context: u64, seqno: u64) -> Arc<Self> {
-        Arc::new(DeviceFence {
+    fn new(context: u64, seqno: u64) -> TcbArc<Self> {
+        TcbArc::new(DeviceFence {
             context,
             seqno,
             done: AtomicBool::new(false),
@@ -300,9 +300,9 @@ fn sync_timeline_points_never_nest() -> TestResult {
     let dst = SyncObjCore::new(None);
     dst.add_point(src.fence().unwrap(), 1);
     let kept = so::to_drm_leaves(&dst.fence().unwrap());
-    let held = |fence: &Arc<DeviceFence>| {
+    let held = |fence: &TcbArc<DeviceFence>| {
         let fence: TcbArc<dyn DrmFence> = fence.clone();
-        kept.iter().any(|leaf| Arc::ptr_eq(leaf, &fence))
+        kept.iter().any(|leaf| TcbArc::ptr_eq(leaf, &fence))
     };
     if kept.len() != 4 || [1, 3, 4, 5].iter().any(|&i| !held(&fences[i])) {
         return TestResult::Fail("a merged point keeps the latest fence of each context");

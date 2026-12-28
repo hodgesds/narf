@@ -129,7 +129,7 @@ fn smoke_r8169_multi_instance_cookie_dispatch() -> TestResult {
         Some(c) => c,
         None => return TestResult::Fail("controller(0) vanished across re-probe"),
     };
-    if alloc::sync::Arc::as_ptr(&after) != alloc::sync::Arc::as_ptr(&ctrl) {
+    if narf_lib::tcb_arena::TcbArc::as_ptr(&after) != narf_lib::tcb_arena::TcbArc::as_ptr(&ctrl) {
         return TestResult::Fail("re-probe replaced controller(0)");
     }
     let ring_ptr = narf_net::registry().with_interface(name, |i| i.rx_ring() as *const _ as usize);
@@ -236,14 +236,14 @@ fn smoke_e1000_controller_handle_is_stable() -> TestResult {
         return TestResult::Skip("e1000 not probed");
     }
     let before = match e1000::controller(0) {
-        Some(c) => alloc::sync::Arc::as_ptr(&c) as usize,
+        Some(c) => narf_lib::tcb_arena::TcbArc::as_ptr(&c) as usize,
         None => return TestResult::Fail("probed controller has no handle"),
     };
 
     // A repeat probe must be refused, not install a fresh controller.
     let authority = bootstrap_registry_authority();
     let _ = probe_all_pci(&authority);
-    match e1000::controller(0).map(|c| alloc::sync::Arc::as_ptr(&c) as usize) {
+    match e1000::controller(0).map(|c| narf_lib::tcb_arena::TcbArc::as_ptr(&c) as usize) {
         Some(a) if a == before => {}
         Some(_) => return TestResult::Fail("re-probe REPLACED the installed controller"),
         None => return TestResult::Fail("re-probe removed the installed controller"),
@@ -252,7 +252,7 @@ fn smoke_e1000_controller_handle_is_stable() -> TestResult {
     // And it must survive ordinary traffic through the unlocked path.
     let mut buf = [0u8; 64];
     let _ = e1000::with_controller(0, |c| c.rx_recv(&mut buf));
-    match e1000::controller(0).map(|c| alloc::sync::Arc::as_ptr(&c) as usize) {
+    match e1000::controller(0).map(|c| narf_lib::tcb_arena::TcbArc::as_ptr(&c) as usize) {
         Some(a) if a == before => TestResult::Pass,
         Some(_) => TestResult::Fail("controller handle changed across I/O"),
         None => TestResult::Fail("controller vanished across I/O"),
@@ -620,7 +620,7 @@ fn smoke_igb_multi_instance_cookie_dispatch() -> TestResult {
         Some(c) => c,
         None => return TestResult::Fail("controller(0) vanished across re-probe"),
     };
-    if alloc::sync::Arc::as_ptr(&after) != alloc::sync::Arc::as_ptr(&ctrl) {
+    if narf_lib::tcb_arena::TcbArc::as_ptr(&after) != narf_lib::tcb_arena::TcbArc::as_ptr(&ctrl) {
         return TestResult::Fail("re-probe replaced controller(0)");
     }
     let ring_ptr = narf_net::registry().with_interface(name, |i| i.rx_ring() as *const _ as usize);
@@ -963,7 +963,7 @@ fn smoke_e1000_multi_instance_cookie_dispatch() -> TestResult {
         Some(c) => c,
         None => return TestResult::Fail("controller(0) vanished across re-probe"),
     };
-    if alloc::sync::Arc::as_ptr(&after) != alloc::sync::Arc::as_ptr(&ctrl) {
+    if narf_lib::tcb_arena::TcbArc::as_ptr(&after) != narf_lib::tcb_arena::TcbArc::as_ptr(&ctrl) {
         return TestResult::Fail("re-probe replaced controller(0)");
     }
     // Ring identity: the registry adapter borrows the NIC's own
@@ -1020,7 +1020,7 @@ fn smoke_e1000_multi_instance_two_nic(e1000_addrs: &[narf_bus::BusAddr]) -> Test
     }
     // Distinct instances, each bound to the PCI function it was
     // probed at — not two handles to one controller.
-    if alloc::sync::Arc::as_ptr(&ctrl0) == alloc::sync::Arc::as_ptr(&ctrl1) {
+    if narf_lib::tcb_arena::TcbArc::as_ptr(&ctrl0) == narf_lib::tcb_arena::TcbArc::as_ptr(&ctrl1) {
         return TestResult::Fail("controller(0) and controller(1) are the same Arc");
     }
     if ctrl0.addr != e1000_addrs[0] {
@@ -1062,14 +1062,14 @@ fn smoke_e1000_multi_instance_two_nic(e1000_addrs: &[narf_bus::BusAddr]) -> Test
         Some(c) => c,
         None => return TestResult::Fail("controller(0) vanished across re-probe"),
     };
-    if alloc::sync::Arc::as_ptr(&after0) != alloc::sync::Arc::as_ptr(&ctrl0) {
+    if narf_lib::tcb_arena::TcbArc::as_ptr(&after0) != narf_lib::tcb_arena::TcbArc::as_ptr(&ctrl0) {
         return TestResult::Fail("re-probe replaced controller(0)");
     }
     let after1 = match e1000::controller(1) {
         Some(c) => c,
         None => return TestResult::Fail("controller(1) vanished across re-probe"),
     };
-    if alloc::sync::Arc::as_ptr(&after1) != alloc::sync::Arc::as_ptr(&ctrl1) {
+    if narf_lib::tcb_arena::TcbArc::as_ptr(&after1) != narf_lib::tcb_arena::TcbArc::as_ptr(&ctrl1) {
         return TestResult::Fail("re-probe replaced controller(1)");
     }
     // Ring identity, both ports: the registry adapter borrows each
@@ -1439,7 +1439,7 @@ fn smoke_atheros_multi_instance_cookie_dispatch() -> TestResult {
         Some(c) => c,
         None => return TestResult::Fail("controller(0) vanished across re-probe"),
     };
-    if alloc::sync::Arc::as_ptr(&after) != alloc::sync::Arc::as_ptr(&ctrl) {
+    if narf_lib::tcb_arena::TcbArc::as_ptr(&after) != narf_lib::tcb_arena::TcbArc::as_ptr(&ctrl) {
         return TestResult::Fail("re-probe replaced controller(0)");
     }
     let ring_ptr = narf_net::registry().with_interface(name, |i| i.rx_ring() as *const _ as usize);
@@ -2112,7 +2112,7 @@ fn smoke_tg3_multi_instance_cookie_dispatch() -> TestResult {
         Some(c) => c,
         None => return TestResult::Fail("controller(0) vanished across re-probe"),
     };
-    if alloc::sync::Arc::as_ptr(&after) != alloc::sync::Arc::as_ptr(&ctrl) {
+    if narf_lib::tcb_arena::TcbArc::as_ptr(&after) != narf_lib::tcb_arena::TcbArc::as_ptr(&ctrl) {
         return TestResult::Fail("re-probe replaced controller(0)");
     }
     let ring_ptr = narf_net::registry().with_interface(name, |i| i.rx_ring() as *const _ as usize);
@@ -2331,7 +2331,7 @@ fn smoke_rtl8125_multi_instance_cookie_dispatch() -> TestResult {
         Some(c) => c,
         None => return TestResult::Fail("controller(0) vanished across re-probe"),
     };
-    if alloc::sync::Arc::as_ptr(&after) != alloc::sync::Arc::as_ptr(&ctrl) {
+    if narf_lib::tcb_arena::TcbArc::as_ptr(&after) != narf_lib::tcb_arena::TcbArc::as_ptr(&ctrl) {
         return TestResult::Fail("re-probe replaced controller(0)");
     }
     let ring_ptr = narf_net::registry().with_interface(name, |i| i.rx_ring() as *const _ as usize);
@@ -2677,7 +2677,7 @@ fn smoke_rtl8126_multi_instance_cookie_dispatch() -> TestResult {
         Some(c) => c,
         None => return TestResult::Fail("controller(0) vanished across re-probe"),
     };
-    if alloc::sync::Arc::as_ptr(&after) != alloc::sync::Arc::as_ptr(&ctrl) {
+    if narf_lib::tcb_arena::TcbArc::as_ptr(&after) != narf_lib::tcb_arena::TcbArc::as_ptr(&ctrl) {
         return TestResult::Fail("re-probe replaced controller(0)");
     }
     let ring_ptr = narf_net::registry().with_interface(name, |i| i.rx_ring() as *const _ as usize);
@@ -3146,7 +3146,7 @@ fn smoke_rtl8127_multi_instance_cookie_dispatch() -> TestResult {
         Some(c) => c,
         None => return TestResult::Fail("controller(0) vanished across re-probe"),
     };
-    if alloc::sync::Arc::as_ptr(&after) != alloc::sync::Arc::as_ptr(&ctrl) {
+    if narf_lib::tcb_arena::TcbArc::as_ptr(&after) != narf_lib::tcb_arena::TcbArc::as_ptr(&ctrl) {
         return TestResult::Fail("re-probe replaced controller(0)");
     }
     let ring_ptr = narf_net::registry().with_interface(name, |i| i.rx_ring() as *const _ as usize);
@@ -3276,7 +3276,7 @@ fn smoke_rtl8139_multi_instance_cookie_dispatch() -> TestResult {
         Some(c) => c,
         None => return TestResult::Fail("controller(0) vanished across re-probe"),
     };
-    if alloc::sync::Arc::as_ptr(&after) != alloc::sync::Arc::as_ptr(&ctrl) {
+    if narf_lib::tcb_arena::TcbArc::as_ptr(&after) != narf_lib::tcb_arena::TcbArc::as_ptr(&ctrl) {
         return TestResult::Fail("re-probe replaced controller(0)");
     }
     let ring_ptr = narf_net::registry().with_interface(name, |i| i.rx_ring() as *const _ as usize);

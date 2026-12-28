@@ -1531,7 +1531,6 @@ pub fn with_control<T>(name: &str, f: impl FnOnce(&dyn NicControl) -> Result<T>)
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
     use super::*;
-    use alloc::sync::Arc;
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
     #[derive(Debug)]
@@ -1595,7 +1594,7 @@ mod tests {
             crate::iface::unregister(&self.0);
         }
     }
-    fn setup() -> (Interface, Arc<Model>) {
+    fn setup() -> (Interface, narf_lib::tcb_arena::TcbArc<Model>) {
         let name = crate::iface::register("nic-control%d", [2, 1, 2, 3, 4, 5], send);
         let m = narf_lib::tcb_arena::TcbArc::new(Model(
             IrqSafeSpinLock::new(defaults()),
@@ -4414,7 +4413,7 @@ mod tests {
         ));
         let modes: u128 = (1 << 5) | (1 << ETHTOOL_LINK_MODE_AUTONEG);
         let mk = |lanes_cap: bool| {
-            Arc::new(NlSets {
+            narf_lib::tcb_arena::TcbArc::new(NlSets {
                 ks: IrqSafeSpinLock::new(LinkKsettings {
                     supported: modes,
                     advertising: modes,

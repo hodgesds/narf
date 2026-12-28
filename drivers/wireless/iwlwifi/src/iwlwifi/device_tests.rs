@@ -40,7 +40,7 @@ impl Fixture {
             .unwrap();
         let mut phy = super::super::ht_vht::Local::from_nvm(0, 1, 1);
         phy.eht = eht;
-        let device = Arc::new_cyclic(|me| Device {
+        let device = TcbArc::new_cyclic(|me| Device {
             // Private model owners must not consume the adapter's cached
             // production wlan-name reservation. Other families legitimately
             // allocate a name once its test registration is removed.
@@ -155,7 +155,7 @@ impl Drop for Fixture {
             return;
         };
         *device.control.try_lock().unwrap() = None;
-        let device = Arc::try_unwrap(device).expect("private fixture owner");
+        let device = TcbArc::try_unwrap(device).expect("private fixture owner");
         let state = device.state.into_inner();
         // SAFETY: only model::create produced this unarmed hardware. No
         // future or device reference remains, and firmware storage is live
