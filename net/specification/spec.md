@@ -5421,8 +5421,8 @@ References (public-only, all IETF documents):
   numbers of DEVCONF_*), for `all`, `default` and each device of each network
   namespace; a write goes through `ipv6::conf::write`, which does what belongs to
   it. `disable_ipv6` takes the addresses and routes of the device away, which then
-  takes no IPv6 packet, sends none and refuses an address with EACCES (`lo` may have
-  one), and sets it up again. A device whose MTU is below 1280 has no IPv6: its addresses,
+  takes no IPv6 packet, sends none and refuses an address, and a route out of it, with
+  EACCES (`lo` too), and sets it up again. A device whose MTU is below 1280 has no IPv6: its addresses,
   settings and counters go with their files, it is in no dump of links or settings of
   AF_INET6, and it starts as a new one when the MTU is large enough. `forwarding` for all is
   written to every device, makes routers of them (the Router flag, the groups ff02::2,

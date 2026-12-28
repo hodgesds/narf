@@ -798,7 +798,7 @@ fn add_configured(mut new: NamespacedAddr, now_ns: u64) -> Result<(Ifa, Option<K
     }
     // `ipv6_add_addr`. Under the lock, which whoever disables IPv6 takes the addresses
     // away with after that.
-    if super::conf::takes_none(new.net_ns_id, &new.addr.iface) {
+    if super::conf::is_disabled(new.net_ns_id, &new.addr.iface) {
         return Err(EACCES as i32);
     }
     if new.dad.is_none() {
@@ -1072,7 +1072,8 @@ pub(super) fn autoconf_in(
             Some(e.shown())
         } else {
             // As in [`add_configured`].
-            if addr.valid_deadline_ns <= now_ns || super::conf::takes_none(net_ns_id, &addr.iface) {
+            if addr.valid_deadline_ns <= now_ns || super::conf::is_disabled(net_ns_id, &addr.iface)
+            {
                 return false;
             }
             // `ipv6_count_addresses`: every address counts, configured ones too.
@@ -1252,7 +1253,7 @@ pub(super) fn push(new: NamespacedAddr, iface: &str) {
         let table = ADDRS.of_mut(net_ns_id);
         let mut table = table.lock();
         let known = |e: &NamespacedAddr| e.addr.iface == iface && e.addr.addr == addr;
-        if table.iter().any(known) || super::conf::takes_none(net_ns_id, iface) {
+        if table.iter().any(known) || super::conf::is_disabled(net_ns_id, iface) {
             return;
         }
         changed(net_ns_id, Counted::Ipv6);

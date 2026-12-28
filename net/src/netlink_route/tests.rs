@@ -2967,6 +2967,20 @@ fn the_gateway_of_a_new_route_is_looked_up() -> narf_kernel_test::TestResult {
         if told.len() != 1 || dev != oif.map(|oif| oif.to_ne_bytes().to_vec()) {
             return Err("the listeners are not told the device of a deleted route");
         }
+        // Where IPv6 is disabled there is neither a route nor an address, also on `lo`.
+        for name in [DEV, "lo"] {
+            use narf_lib::sysctl::ipv6::{Key, Target};
+            let disabled = Target::Device(name);
+            crate::ipv6::conf::write(NET, disabled, Key::DisableIpv6, 1).map_err(|_| "no key")?;
+        }
+        if add(&body(AF_INET6, 0, None, oif)) != -(narf_lib::errno::EACCES as i32) {
+            return Err("a device without IPv6 is given a route");
+        }
+        let config = crate::ipv6::addrs::Ifa6Config::default();
+        let given = crate::ipv6::addrs::configure_in(NET, "lo", v6(3, 1), 128, config);
+        if given != Err(narf_lib::errno::EACCES as i32) {
+            return Err("lo without IPv6 is given an address");
+        }
         Ok(())
     })();
     crate::release_network_namespace(NET);

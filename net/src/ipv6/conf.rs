@@ -252,19 +252,14 @@ pub(crate) fn may_have_addresses(net_ns_id: u64, name: &str) -> Result<(), i32> 
     if iface::lookup_in(net_ns_id, name).is_some_and(|dev| !has_room(&dev)) {
         return Err(EINVAL);
     }
-    if takes_none(net_ns_id, name) {
+    if is_disabled(net_ns_id, name) {
         return Err(EACCES);
     }
     Ok(())
 }
 
-/// `ipv6_add_addr`: whether the device may have no address, because IPv6 is disabled on
-/// it. `lo` may.
-pub(super) fn takes_none(net_ns_id: u64, name: &str) -> bool {
-    name != "lo" && is_disabled(net_ns_id, name)
-}
-
-/// `idev->cnf.disable_ipv6`.
+/// `idev->cnf.disable_ipv6`: the device, `lo` too, may be given neither an address
+/// (`ipv6_add_addr`) nor a route (`fib6_nh_init`).
 pub(crate) fn is_disabled(net_ns_id: u64, name: &str) -> bool {
     sysctl::device_in(net_ns_id, name, Key::DisableIpv6) != 0
 }

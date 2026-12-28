@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! `::1` of `lo` (`init_loopback`, net/ipv6/addrconf.c of v6.17). The table of addresses
+//! `::1` of `lo` (`init_loopback`, net/ipv6/addrconf.c of v7.4). The table of addresses
 //! does not have it until somebody changes it or takes it away. From then on it is there
 //! as any other, or not at all, until `lo` is set up again.
 

@@ -52,9 +52,10 @@ pub(super) fn left(net_ns_id: u64, ifa: &Ifa) {
     }
 }
 
-/// `fib6_nh_init`: a device that is down gets no route.
+/// `fib6_nh_init`: a device that is down, or that IPv6 is disabled on, gets no route.
 pub(super) fn takes_routes(net_ns_id: u64, iface: &str) -> bool {
     crate::iface::lookup_in(net_ns_id, iface).is_none_or(|dev| dev.link_up)
+        && !crate::ipv6::conf::is_disabled(net_ns_id, iface)
 }
 
 /// `addrconf_get_prefix_route`: the first route out of `iface` to the first `len` bits of
