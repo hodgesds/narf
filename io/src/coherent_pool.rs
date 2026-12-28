@@ -104,18 +104,29 @@ impl CoherentPool {
     /// for the life of the kernel.
     pub unsafe fn reserved(phys: u64, size: u64) -> Result<Arc<Self>, IoError> {
         let pages = check_range(phys, size)?;
-        // Creation is serialized under the registry lock so two callers can
-        // never build two bitmaps over one shared (cached) mapping.
-        let mut pools = POOLS.lock();
         let end = phys + size;
-        for pool in pools.iter() {
-            let pool_end = pool.phys + (pool.pages as u64) * PAGE_SIZE;
-            if pool.phys == phys && pool_end == end {
-                return Ok(pool.clone());
+        // Claim/install: the registry is checked under its lock, the
+        // mapping and bitmap are built with no lock held (ioremap
+        // allocates page tables and may flush TLBs), and install
+        // rechecks under the lock with pre-reserved storage. A
+        // racing creator of the same range wins; the loser's pool
+        // (never published, its bitmap untouched) drops unlocked.
+        // The ioremap itself is cached/shared, so building it twice
+        // aliases nothing.
+        let check = |pools: &[Arc<Self>]| -> Result<Option<Arc<Self>>, IoError> {
+            for pool in pools {
+                let pool_end = pool.phys + (pool.pages as u64) * PAGE_SIZE;
+                if pool.phys == phys && pool_end == end {
+                    return Ok(Some(pool.clone()));
+                }
+                if phys < pool_end && pool.phys < end {
+                    return Err(IoError::PoolRejected);
+                }
             }
-            if phys < pool_end && pool.phys < end {
-                return Err(IoError::PoolRejected);
-            }
+            Ok(None)
+        };
+        if let Some(pool) = check(&POOLS.lock())? {
+            return Ok(pool);
         }
         if (0..pages as u64)
             .any(|i| narf_memory::frame::is_system_ram(PhysAddr::new(phys + i * PAGE_SIZE)))
@@ -142,8 +153,28 @@ impl CoherentPool {
             virt,
             bitmap: IrqSafeSpinLock::new(vec![0; pages.div_ceil(64)]),
         });
-        pools.push(pool.clone());
-        Ok(pool)
+        for attempt in 0..4 {
+            narf_lib::sync::vec_reserve_outside_lock(&POOLS, 1);
+            let install = {
+                let mut pools = POOLS.lock();
+                match check(&pools) {
+                    Ok(Some(existing)) => Ok(existing),
+                    Ok(None) if pools.len() < pools.capacity() || attempt == 3 => {
+                        pools.push(pool.clone());
+                        Ok(pool.clone())
+                    }
+                    Ok(None) => Err(None),
+                    Err(e) => Err(Some(e)),
+                }
+            };
+            match install {
+                Ok(installed) => return Ok(installed),
+                Err(Some(e)) => return Err(e),
+                // Reservation consumed by a peer; grow and retry.
+                Err(None) => continue,
+            }
+        }
+        Err(IoError::NoMemory)
     }
 
     /// A pool over memory the caller has already mapped at `virt`. Used by
@@ -658,6 +689,7 @@ fn alloc_coherent_for_zeroed(
     dma_mask: u64,
     zero: bool,
 ) -> Result<DmaBuffer, IoError> {
+    crate::assert_coherent_alloc_context();
     let dma_mask = dma_mask.min(dev.coherent_dma_mask);
     let phys_mask = match &dev.iommu {
         Some(_) => u64::MAX,

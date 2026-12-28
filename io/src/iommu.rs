@@ -1247,7 +1247,7 @@ pub fn __reset_for_test() {
     *BACKEND.lock() = None;
     let defaults = core::mem::take(&mut *DEFAULT_DOMAINS.lock());
     for entry in defaults {
-        for bdf in entry.members {
+        for (bdf, _) in entry.members {
             let _ = entry.domain.detach(bdf);
         }
     }
@@ -1634,11 +1634,21 @@ static GROUP_OF: IrqSafeSpinLock<alloc::vec::Vec<(Bdf, u32)>> =
 /// device's first [`default_domain`] so the shared domain is the one
 /// created.
 pub fn register_group_member(bdf: Bdf, group: u32) {
-    let mut g = GROUP_OF.lock();
-    if let Some(slot) = g.iter_mut().find(|(b, _)| *b == bdf) {
-        slot.1 = group;
-    } else {
-        g.push((bdf, group));
+    for attempt in 0..4 {
+        {
+            let mut g = GROUP_OF.lock();
+            if let Some(slot) = g.iter_mut().find(|(b, _)| *b == bdf) {
+                slot.1 = group;
+                return;
+            }
+            if g.len() < g.capacity() || attempt == 3 {
+                g.push((bdf, group));
+                return;
+            }
+        }
+        // Storage allocated with the registry lock released, then
+        // the insert re-claimed under it.
+        narf_lib::sync::vec_reserve_outside_lock(&GROUP_OF, 1);
     }
 }
 
@@ -1662,7 +1672,10 @@ struct DefaultDomain {
     /// Group id, or `None` for a singleton (unregistered) requester.
     group: Option<u32>,
     domain: alloc::sync::Arc<IommuDomain>,
-    members: alloc::vec::Vec<Bdf>,
+    /// `(requester, attach published)`: a member is claimed with
+    /// `false` before its hardware attach runs unlocked, and only
+    /// the claiming caller attaches it; peers wait for `true`.
+    members: alloc::vec::Vec<(Bdf, bool)>,
 }
 
 /// Default DMA domain per IOMMU group (Linux
@@ -1673,9 +1686,10 @@ struct DefaultDomain {
 static DEFAULT_DOMAINS: IrqSafeSpinLock<alloc::vec::Vec<DefaultDomain>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
-/// Serializes default-domain creation/attach so two functions of one
-/// group racing their first DMA setup cannot create two domains.
-static DEFAULT_DOMAIN_CREATE: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+/// Claim flag for the per-domain mode flip: exactly one caller runs
+/// the backend's `block_unattached` invalidation wait, and it runs
+/// with no mode/registry lock held.
+static ENABLE_CLAIM: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Switch to [`IommuMode::PerDomain`] with `hw` as the translation
 /// backend. Must run before any device is handed a DMA address: buffers
@@ -1683,16 +1697,32 @@ static DEFAULT_DOMAIN_CREATE: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 ///
 /// Errors: `DomainMismatch` if per-domain mode is already active.
 pub fn enable_per_domain(hw: &'static dyn IommuHw) -> Result<(), IoError> {
-    let mut mode = STATE.mode.lock();
-    if *mode == IommuMode::PerDomain {
+    if mode() == IommuMode::PerDomain {
+        return Err(IoError::DomainMismatch);
+    }
+    // Claim the flip, then block with no lock held: the invalidation
+    // wait must not run under the mode lock (IRQs masked, completion
+    // interrupt stranded, peers spinning on `mode()`).
+    if ENABLE_CLAIM
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
         return Err(IoError::DomainMismatch);
     }
     // Block first, flip second: if blocking cannot be confirmed the
     // kernel never claims per-domain isolation it does not have.
-    hw.block_unattached()?;
-    *BACKEND.lock() = Some(hw);
-    *mode = IommuMode::PerDomain;
-    Ok(())
+    let blocked = hw.block_unattached();
+    let result = blocked.and_then(|()| {
+        let mut mode = STATE.mode.lock();
+        if *mode == IommuMode::PerDomain {
+            return Err(IoError::DomainMismatch);
+        }
+        *BACKEND.lock() = Some(hw);
+        *mode = IommuMode::PerDomain;
+        Ok(())
+    });
+    ENABLE_CLAIM.store(false, Ordering::Release);
+    result
 }
 
 /// The registered per-domain backend, if any.
@@ -1770,42 +1800,215 @@ pub fn default_domain(bdf: Bdf) -> Result<alloc::sync::Arc<IommuDomain>, IoError
     if mode() != IommuMode::PerDomain {
         return Err(IoError::NotMapped);
     }
-    let _create = DEFAULT_DOMAIN_CREATE.lock();
-    let group = group_of(bdf);
-    let existing = {
-        let defaults = DEFAULT_DOMAINS.lock();
-        defaults
-            .iter()
-            .find(|e| match (e.group, group) {
-                (Some(a), Some(b)) => a == b,
-                (None, None) => e.members.contains(&bdf),
-                _ => false,
-            })
-            .map(|e| (e.domain.clone(), e.members.contains(&bdf)))
-    };
-    if let Some((domain, member)) = existing {
-        if !member {
-            domain.attach(bdf)?;
-            let mut defaults = DEFAULT_DOMAINS.lock();
-            if let Some(entry) = defaults
-                .iter_mut()
-                .find(|e| e.group == group && group.is_some())
-            {
-                if !entry.members.contains(&bdf) {
-                    entry.members.push(bdf);
+    // Claim/install: the registry entry (and the member slot) is
+    // claimed under the registry lock with pre-reserved storage,
+    // the hardware attach runs with no registry lock held, and a
+    // failed attach removes the claim. Two functions of one group
+    // racing their first DMA setup therefore share one domain, and
+    // a caller that finds its own member claim still attaching
+    // waits for that attach instead of handing out a DMA address
+    // the device cannot translate yet.
+    loop {
+        let group = group_of(bdf);
+        let existing = {
+            let defaults = DEFAULT_DOMAINS.lock();
+            defaults
+                .iter()
+                .find(|e| match (e.group, group) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => e.members.iter().any(|(b, _)| *b == bdf),
+                    _ => false,
+                })
+                .map(|e| {
+                    (
+                        e.domain.clone(),
+                        e.members
+                            .iter()
+                            .find(|(b, _)| *b == bdf)
+                            .map(|(_, live)| *live),
+                    )
+                })
+        };
+        if let Some((domain, member)) = existing {
+            match member {
+                Some(true) => match domain.attach_state(bdf) {
+                    Some(AttachState::Pending | AttachState::Detaching) => {
+                        narf_lib::sync::service_masked_spin();
+                        core::hint::spin_loop();
+                        continue;
+                    }
+                    // Live, or blocked by `block_device_dma` (the
+                    // retained-domain state restore re-attaches).
+                    _ => return Ok(domain),
+                },
+                Some(false) => {
+                    // Another caller claimed this member and is in
+                    // the backend attach wait unlocked.
+                    narf_lib::sync::service_masked_spin();
+                    core::hint::spin_loop();
+                    continue;
+                }
+                None => {}
+            }
+            // New member of a group domain: claim the member slot
+            // (storage pre-reserved unlocked), then attach unlocked.
+            if !claim_default_member(group, bdf) {
+                continue;
+            }
+            match domain.attach(bdf) {
+                Ok(()) => {
+                    mark_default_member_live(bdf);
+                    return Ok(domain);
+                }
+                Err(e) => {
+                    remove_default_member(bdf);
+                    return Err(e);
                 }
             }
         }
-        return Ok(domain);
+        // No domain yet: build it unlocked, claim the registry slot
+        // with pre-reserved storage, then attach unlocked.
+        let domain = alloc::sync::Arc::new(IommuDomain::new(alloc_domain_id()?));
+        narf_lib::sync::vec_reserve_outside_lock(&DEFAULT_DOMAINS, 1);
+        let claimed = {
+            let mut defaults = DEFAULT_DOMAINS.lock();
+            let raced = defaults.iter().any(|e| match (e.group, group) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => e.members.iter().any(|(b, _)| *b == bdf),
+                _ => false,
+            });
+            if raced {
+                false
+            } else {
+                // Storage was pre-reserved above; if a peer consumed
+                // it (or the heap could not reserve), this push is
+                // the bounded allocating fallback, not a retry loop.
+                let mut members = alloc::vec::Vec::new();
+                // Member storage for the group, allocated before the
+                // push; a reserve failure leaves a Vec that grows
+                // on a later claim instead of failing creation.
+                let _ = members.try_reserve_exact(4);
+                members.push((bdf, false));
+                defaults.push(DefaultDomain {
+                    group,
+                    domain: domain.clone(),
+                    members,
+                });
+                true
+            }
+        };
+        if !claimed {
+            // Lost the creation race (or the reservation was
+            // consumed): drop our unattached domain unlocked and
+            // take the winner's.
+            drop(domain);
+            continue;
+        }
+        match domain.attach(bdf) {
+            Ok(()) => {
+                mark_default_member_live(bdf);
+                return Ok(domain);
+            }
+            Err(e) => {
+                remove_default_member(bdf);
+                return Err(e);
+            }
+        }
     }
-    let domain = alloc::sync::Arc::new(IommuDomain::new(alloc_domain_id()?));
-    domain.attach(bdf)?;
-    DEFAULT_DOMAINS.lock().push(DefaultDomain {
-        group,
-        domain: domain.clone(),
-        members: alloc::vec![bdf],
-    });
-    Ok(domain)
+}
+
+/// Publish a claimed member's completed attach.
+fn mark_default_member_live(bdf: Bdf) {
+    let mut defaults = DEFAULT_DOMAINS.lock();
+    for entry in defaults.iter_mut() {
+        if let Some(slot) = entry.members.iter_mut().find(|(b, _)| *b == bdf) {
+            slot.1 = true;
+        }
+    }
+}
+
+/// Claim `bdf`'s member slot in `group`'s default domain, growing
+/// the members storage outside the registry lock. `false` asks the
+/// caller to retry (the entry vanished or storage ran short).
+fn claim_default_member(group: Option<u32>, bdf: Bdf) -> bool {
+    loop {
+        let spare_needed = {
+            let mut defaults = DEFAULT_DOMAINS.lock();
+            let Some(entry) = defaults
+                .iter_mut()
+                .find(|e| e.group == group && group.is_some())
+            else {
+                return false;
+            };
+            if entry.members.iter().any(|(b, _)| *b == bdf) {
+                return true;
+            }
+            if entry.members.len() < entry.members.capacity() {
+                entry.members.push((bdf, false));
+                return true;
+            }
+            entry.members.len()
+        };
+        let mut spare = alloc::vec::Vec::new();
+        if spare
+            .try_reserve_exact(spare_needed.saturating_mul(2).max(4))
+            .is_err()
+        {
+            // Heap exhaustion: claim with the old allocating push
+            // rather than retrying a reservation that cannot be made.
+            let mut defaults = DEFAULT_DOMAINS.lock();
+            let Some(entry) = defaults
+                .iter_mut()
+                .find(|e| e.group == group && group.is_some())
+            else {
+                return false;
+            };
+            if !entry.members.iter().any(|(b, _)| *b == bdf) {
+                entry.members.push((bdf, false));
+            }
+            return true;
+        }
+        let old = {
+            let mut defaults = DEFAULT_DOMAINS.lock();
+            match defaults
+                .iter_mut()
+                .find(|e| e.group == group && group.is_some())
+            {
+                Some(entry)
+                    if spare.capacity() > entry.members.len()
+                        && entry.members.len() >= entry.members.capacity() =>
+                {
+                    spare.append(&mut entry.members);
+                    Some(core::mem::replace(&mut entry.members, spare))
+                }
+                _ => None,
+            }
+        };
+        drop(old);
+    }
+}
+
+/// Remove `bdf`'s member claim, dropping any emptied domain entry
+/// with the registry lock released (its `Arc` drop can free page
+/// tables).
+fn remove_default_member(bdf: Bdf) {
+    let removed = {
+        let mut defaults = DEFAULT_DOMAINS.lock();
+        for entry in defaults.iter_mut() {
+            entry.members.retain(|(b, _)| *b != bdf);
+        }
+        let mut removed = alloc::vec::Vec::new();
+        let mut i = 0;
+        while i < defaults.len() {
+            if defaults[i].members.is_empty() {
+                removed.push(defaults.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        removed
+    };
+    drop(removed);
 }
 
 /// Detach `bdf` from its (possibly group-shared) default domain and
@@ -1816,11 +2019,7 @@ pub fn default_domain(bdf: Bdf) -> Result<alloc::sync::Arc<IommuDomain>, IoError
 pub fn release_default_domain(bdf: Bdf) -> Result<(), IoError> {
     let domain = default_domain_of(bdf).ok_or(IoError::NotMapped)?;
     domain.detach(bdf)?;
-    let mut defaults = DEFAULT_DOMAINS.lock();
-    for entry in defaults.iter_mut() {
-        entry.members.retain(|b| *b != bdf);
-    }
-    defaults.retain(|e| !e.members.is_empty());
+    remove_default_member(bdf);
     Ok(())
 }
 
@@ -1913,7 +2112,7 @@ fn default_domain_of(bdf: Bdf) -> Option<alloc::sync::Arc<IommuDomain>> {
     DEFAULT_DOMAINS
         .lock()
         .iter()
-        .find(|e| e.members.contains(&bdf))
+        .find(|e| e.members.iter().any(|(b, _)| *b == bdf))
         .map(|e| e.domain.clone())
 }
 
@@ -1962,26 +2161,37 @@ struct IoPageTable {
 
 impl IoPageTable {
     fn new(format: PageTableFormat, coherent: bool) -> Result<Self, IoError> {
-        let mut pt = Self {
+        // Built with no paging lock held (see `ensure_paging`): the
+        // root frame and the frames Vec storage allocate here.
+        let root = Self::alloc_table_frame(coherent)?;
+        let mut frames = alloc::vec::Vec::new();
+        if frames.try_reserve_exact(16).is_err() {
+            free_table_frames(alloc::vec![root]);
+            return Err(IoError::NoMemory);
+        }
+        frames.push(root);
+        Ok(Self {
             format,
             coherent,
-            root: 0,
-            frames: alloc::vec::Vec::new(),
-        };
-        pt.root = pt.alloc_table()?;
-        Ok(pt)
+            root,
+            frames,
+        })
     }
 
-    fn alloc_table(&mut self) -> Result<u64, IoError> {
+    /// Allocate and zero one page-table frame. Callers run this with
+    /// no paging lock held: `alloc_pages_on` may drain frame caches
+    /// or compact, and neither may run under an IRQ-safe metadata
+    /// lock (the allocator gates both, so under the lock this could
+    /// also simply fail where it would succeed unlocked).
+    fn alloc_table_frame(coherent: bool) -> Result<u64, IoError> {
         let frame = narf_memory::alloc_pages_on(0, 0)?;
         let phys = frame.start_address().raw();
         let ptr = pt_ptr(phys);
         // SAFETY: freshly allocated, exclusively owned 4 KiB frame.
         unsafe { core::ptr::write_bytes(ptr as *mut u8, 0, 4096) };
-        if !self.coherent {
+        if !coherent {
             crate::cache_clean(ptr as usize, ptr as usize + 4096);
         }
-        self.frames.push(phys);
         Ok(phys)
     }
 
@@ -2001,8 +2211,96 @@ impl IoPageTable {
         unsafe { core::ptr::read_volatile(pt_ptr(table).add(index)) }
     }
 
-    /// Install one 4 KiB leaf. `NotMapped` if a leaf already exists.
-    fn map_page(&mut self, iova: u64, phys: u64, perms: IommuPerms) -> Result<(), IoError> {
+    /// Exact intermediate tables a contiguous range of `pages`
+    /// leaves at `pfn` still needs: one per absent table node the
+    /// range touches, shared intermediates counted once. Counted
+    /// under the paging lock at claim time.
+    fn missing_tables_range(&self, pfn: u64, pages: u64) -> usize {
+        if pages == 0 {
+            return 0;
+        }
+        let mut missing = 0usize;
+        // A table node at `level - 1` covers `512^(level-1)` pages.
+        // It is missing when its entry at `level` is absent or an
+        // ancestor is absent (the ancestor counts at its own level;
+        // this node is still needed once the ancestor exists).
+        for level in 2..=PT_LEVELS {
+            let span = 1u64 << (9 * (level as u32 - 1));
+            let first = pfn & !(span - 1);
+            let last = (pfn + pages - 1) & !(span - 1);
+            let mut block = first;
+            loop {
+                let iova = block << 12;
+                let mut table = self.root;
+                let mut present = true;
+                let mut walk_level = PT_LEVELS;
+                while walk_level > level {
+                    let pte = Self::load(table, pt_index(iova, walk_level));
+                    if !self.format.present(pte) {
+                        present = false;
+                        break;
+                    }
+                    table = pte & PTE_OA_MASK;
+                    walk_level -= 1;
+                }
+                if present {
+                    let pte = Self::load(table, pt_index(iova, level));
+                    present = self.format.present(pte);
+                }
+                if !present {
+                    missing += 1;
+                }
+                if block == last {
+                    break;
+                }
+                block += span;
+            }
+        }
+        missing
+    }
+
+    /// Swap in `spare` as the frames storage when it can hold the
+    /// live frames plus `additional` more and the current storage
+    /// cannot. Returns the emptied old storage for the caller to
+    /// free after releasing the paging lock, or `None` (spare handed
+    /// back in the second element) when no swap was needed or the
+    /// spare is too small — the caller then allocates a bigger spare
+    /// unlocked and retries the install.
+    fn adopt_frames_storage(
+        &mut self,
+        spare: alloc::vec::Vec<u64>,
+        additional: usize,
+    ) -> (Option<alloc::vec::Vec<u64>>, Option<alloc::vec::Vec<u64>>) {
+        if self.frames.capacity() >= self.frames.len().saturating_add(additional) {
+            return (None, Some(spare));
+        }
+        if spare.capacity() < self.frames.len().saturating_add(additional) {
+            return (None, Some(spare));
+        }
+        let mut spare = spare;
+        spare.append(&mut self.frames);
+        (Some(core::mem::replace(&mut self.frames, spare)), None)
+    }
+
+    /// Whether installing `additional` more table frames would
+    /// allocate under the paging lock.
+    fn frames_storage_short(&self, additional: usize) -> bool {
+        self.frames.capacity() < self.frames.len().saturating_add(additional)
+    }
+
+    /// Install one 4 KiB leaf from pre-allocated intermediate frames
+    /// (`spare`, allocated unlocked at claim time). The caller has
+    /// reserved frames-storage capacity for every frame this can
+    /// consume, so nothing here allocates. `NotMapped` if a leaf
+    /// already exists; `NoMemory` if `spare` ran dry (a peer's
+    /// install changed the tree shape since the claim count).
+    fn map_page_prealloc(
+        &mut self,
+        iova: u64,
+        phys: u64,
+        perms: IommuPerms,
+        spare: &mut alloc::vec::Vec<u64>,
+    ) -> Result<(), IoError> {
         let mut table = self.root;
         let mut level = PT_LEVELS;
         while level > 1 {
@@ -2011,9 +2309,11 @@ impl IoPageTable {
             table = if self.format.present(pte) {
                 pte & PTE_OA_MASK
             } else {
-                let next = self.alloc_table()?;
+                let next = spare.pop().ok_or(IoError::NoMemory)?;
+                debug_assert!(self.frames.len() < self.frames.capacity());
+                self.frames.push(next);
                 // The zeroed child is visible before the parent points
-                // at it (store ordering + clean above).
+                // at it (store ordering + clean at allocation).
                 core::sync::atomic::fence(Ordering::Release);
                 self.store(table, idx, self.format.table_entry(level, next));
                 next
@@ -2052,6 +2352,36 @@ impl IoPageTable {
     }
 }
 
+/// Free pre-allocated page-table frames that were never installed.
+/// Runs with no paging lock held.
+fn free_table_frames(frames: alloc::vec::Vec<u64>) {
+    for phys in frames {
+        narf_memory::free_pages(
+            narf_memory::PhysFrame::new(narf_memory::PhysAddr::new(phys)),
+            0,
+        );
+    }
+}
+
+/// Allocate `count` zeroed page-table frames with no lock held. On
+/// failure the frames already taken are freed before returning.
+fn alloc_table_frames(coherent: bool, count: usize) -> Result<alloc::vec::Vec<u64>, IoError> {
+    let mut frames = alloc::vec::Vec::new();
+    if frames.try_reserve_exact(count).is_err() {
+        return Err(IoError::NoMemory);
+    }
+    for _ in 0..count {
+        match IoPageTable::alloc_table_frame(coherent) {
+            Ok(phys) => frames.push(phys),
+            Err(e) => {
+                free_table_frames(frames);
+                return Err(e);
+            }
+        }
+    }
+    Ok(frames)
+}
+
 impl Drop for IoPageTable {
     fn drop(&mut self) {
         for &phys in &self.frames {
@@ -2063,6 +2393,19 @@ impl Drop for IoPageTable {
     }
 }
 
+/// Attachment lifecycle of one requester in a domain. `Pending` is
+/// claimed under the paging lock before the backend attach (a
+/// hardware invalidation wait) runs unlocked; `Detaching` likewise
+/// brackets the backend detach. A second attach/detach of the same
+/// requester while either is in flight is refused rather than
+/// racing the hardware operation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum AttachState {
+    Pending,
+    Live,
+    Detaching,
+}
+
 /// Live per-domain translation state.
 #[derive(Debug)]
 struct Paging {
@@ -2071,7 +2414,7 @@ struct Paging {
     iova: crate::iova::IovaAllocator,
     iova_bits: u8,
     retain_tables: bool,
-    attached: alloc::vec::Vec<Bdf>,
+    attached: alloc::vec::Vec<(Bdf, AttachState)>,
 }
 
 #[derive(Clone, Copy)]
@@ -2106,13 +2449,12 @@ impl Paging {
         })
     }
 
-    /// Reserve `m` in the IOVA space and map it 1:1 (pages already mapped
-    /// identically are kept). Ranges above [`crate::amd_vi::MAX_DIRECT_MAP_BYTES`]
-    /// or outside the table's IOVA width are refused (`NoMemory` /
-    /// `OutOfIova`).
-    fn map_direct(&mut self, m: DirectMapping) -> Result<(), IoError> {
+    /// Validate a direct mapping and reserve its IOVA range (the
+    /// claim half of [`Self::map_direct_install`]). Returns the page
+    /// count, or `None` for an empty/permless range.
+    fn map_direct_claim(&mut self, m: DirectMapping) -> Result<Option<usize>, IoError> {
         if m.end <= m.start || m.perms == IommuPerms::NONE {
-            return Ok(());
+            return Ok(None);
         }
         let (lo, hi) = (m.start >> 12, (m.end - 1) >> 12);
         if hi >= 1u64 << (self.iova_bits - 12) {
@@ -2122,6 +2464,21 @@ impl Paging {
             return Err(IoError::NoMemory);
         }
         self.iova.reserve(lo, hi);
+        Ok(Some(self.pt.missing_tables_range(lo, hi - lo + 1)))
+    }
+
+    /// Install a claimed direct mapping 1:1 from pre-allocated table
+    /// frames (pages already mapped identically are kept).
+    /// Request-based backends need the identity range pushed too;
+    /// domain id is not known here, and direct mappings are
+    /// per-device firmware ranges the virtio backend does not
+    /// report, so this is a no-op for it today.
+    fn map_direct_install(
+        &mut self,
+        m: DirectMapping,
+        spare: &mut alloc::vec::Vec<u64>,
+    ) -> Result<(), IoError> {
+        let (lo, hi) = (m.start >> 12, (m.end - 1) >> 12);
         for pfn in lo..=hi {
             let iova = pfn << 12;
             if let Some(pte) = walk(self.pt.format, self.pt.root, iova) {
@@ -2130,40 +2487,9 @@ impl Paging {
                 }
                 return Err(IoError::DomainMismatch);
             }
-            self.pt.map_page(iova, iova, m.perms)?;
+            self.pt.map_page_prealloc(iova, iova, m.perms, spare)?;
         }
-        // Request-based backends need the identity range pushed too;
-        // domain id is not known here, and direct mappings are
-        // per-device firmware ranges the virtio backend does not
-        // report, so this is a no-op for it today.
         Ok(())
-    }
-
-    /// Clear `pages` leaves at `pfn`, invalidate, then free the IOVA.
-    /// Linux `__iommu_dma_unmap` (strict): `iommu_unmap_fast` →
-    /// `iommu_iotlb_sync` → `iommu_dma_free_iova`. A failed flush
-    /// quarantines the IOVA instead of freeing it.
-    fn teardown(&mut self, domain_id: u16, pfn: u64, pages: u64) -> Result<(), IoError> {
-        for i in 0..pages {
-            self.pt.unmap_page((pfn + i) << 12);
-        }
-        // PTE stores are globally visible before the invalidation command
-        // is queued (invariant #4 style ordering on the CPU side).
-        core::sync::atomic::fence(Ordering::SeqCst);
-        if let Err(e) = self.hw.0.unmap_range(domain_id, pfn << 12, pages << 12) {
-            self.iova.quarantine(pfn);
-            return Err(e);
-        }
-        match self.hw.0.flush_iotlb(domain_id, pfn << 12, pages << 12) {
-            Ok(()) => {
-                self.iova.free(pfn);
-                Ok(())
-            }
-            Err(e) => {
-                self.iova.quarantine(pfn);
-                Err(e)
-            }
-        }
     }
 }
 
@@ -2244,21 +2570,179 @@ impl IommuDomain {
             .map_or(0, |p| p.iova.quarantined_pages())
     }
 
-    fn with_paging<T>(
-        &self,
-        f: impl FnOnce(&mut Paging) -> Result<T, IoError>,
-    ) -> Result<T, IoError> {
-        let mut guard = self.paging.lock();
-        if guard.is_none() {
-            if self.domain_id == 0 {
-                return Err(IoError::DomainMismatch);
-            }
-            let hw = backend().ok_or(IoError::NotMapped)?;
-            *guard = Some(Paging::new(hw)?);
+    /// Build the per-domain paging state if absent. The page table
+    /// (root frame, IOVA allocator) is allocated with no paging lock
+    /// held and installed under it; a racing builder's loser state
+    /// is dropped unlocked. Claim/install, like every operation
+    /// below: allocation and hardware waits never run under the
+    /// paging lock, because both can take locks (allocator drain /
+    /// compaction, backend command queues) whose holders may be
+    /// waiting for this lock — and a flush wait with IRQs masked by
+    /// the lock cannot take its own completion interrupt.
+    fn ensure_paging(&self) -> Result<(), IoError> {
+        if self.domain_id == 0 {
+            return Err(IoError::DomainMismatch);
         }
-        match guard.as_mut() {
-            Some(p) => f(p),
-            None => Err(IoError::NotMapped),
+        if self.paging.lock().is_some() {
+            return Ok(());
+        }
+        let hw = backend().ok_or(IoError::NotMapped)?;
+        let built = Paging::new(hw)?;
+        let loser = {
+            let mut guard = self.paging.lock();
+            if guard.is_none() {
+                *guard = Some(built);
+                None
+            } else {
+                Some(built)
+            }
+        };
+        drop(loser);
+        Ok(())
+    }
+
+    /// The backend and page-table root of the live paging state.
+    fn paging_hw_root(&self) -> Option<(&'static dyn IommuHw, u64)> {
+        self.paging.lock().as_ref().map(|p| (p.hw.0, p.pt.root))
+    }
+
+    /// Test probe: whether the paging lock is currently held (by
+    /// anyone). Backends record this from their attach/flush
+    /// callbacks to prove those waits run unlocked.
+    #[doc(hidden)]
+    pub fn paging_lock_held_for_test(&self) -> bool {
+        self.paging.try_lock().is_none()
+    }
+
+    /// Attachment state of `bdf` in this domain, if claimed.
+    fn attach_state(&self, bdf: Bdf) -> Option<AttachState> {
+        self.paging
+            .lock()
+            .as_ref()
+            .and_then(|p| p.attached.iter().find(|(b, _)| *b == bdf).map(|(_, s)| *s))
+    }
+
+    /// Install pre-allocated table frames for `pages` leaves starting
+    /// at `pfn`, growing the frames storage from `storage` (allocated
+    /// unlocked) when needed. `Err(())` means the storage spare was
+    /// too small and nothing was installed: allocate a bigger spare
+    /// unlocked and retry. The emptied old storage, if swapped, is
+    /// returned for freeing unlocked.
+    fn install_leaves(
+        &self,
+        pfn: u64,
+        phys_base: u64,
+        pages: u64,
+        perms: IommuPerms,
+        spare: &mut alloc::vec::Vec<u64>,
+        storage: &mut Option<alloc::vec::Vec<u64>>,
+    ) -> Result<Result<(), IoError>, ()> {
+        let mut guard = self.paging.lock();
+        let Some(p) = guard.as_mut() else {
+            return Ok(Err(IoError::NotMapped));
+        };
+        let missing = p.pt.missing_tables_range(pfn, pages);
+        if missing > spare.len() {
+            // The tree shape changed since the claim count (a peer
+            // installed tables this range now shares, or the claim
+            // undercounted shared intermediates): top up unlocked.
+            return Err(());
+        }
+        let mut old_storage = None;
+        if p.pt.frames_storage_short(missing) {
+            let Some(spare_storage) = storage.take() else {
+                return Err(());
+            };
+            let (old, back) = p.pt.adopt_frames_storage(spare_storage, missing);
+            *storage = back;
+            if p.pt.frames_storage_short(missing) {
+                return Err(());
+            }
+            old_storage = old;
+        }
+        let mut result = Ok(());
+        for i in 0..pages {
+            if let Err(e) =
+                p.pt.map_page_prealloc((pfn + i) << 12, phys_base + (i << 12), perms, spare)
+            {
+                result = Err(e);
+                break;
+            }
+        }
+        drop(guard);
+        drop(old_storage);
+        Ok(result)
+    }
+
+    /// Claim `pfn`'s range for teardown and clear its leaves under
+    /// the paging lock. Returns `(pages, hw)` for the unlocked
+    /// invalidation in [`Self::finish_teardown`], or `None` when the
+    /// range is absent, pending, already tearing down, or
+    /// quarantined. `rollback` additionally claims a still-pending
+    /// range (the map path unwinding its own claim).
+    fn claim_teardown(&self, pfn: u64, rollback: bool) -> Option<(u64, &'static dyn IommuHw)> {
+        let mut guard = self.paging.lock();
+        let p = guard.as_mut()?;
+        let pages = if rollback {
+            p.iova.claim_rollback(pfn)?
+        } else {
+            p.iova.claim_teardown(pfn)?
+        };
+        for i in 0..pages {
+            p.pt.unmap_page((pfn + i) << 12);
+        }
+        Some((pages, p.hw.0))
+    }
+
+    /// Invalidate a claimed teardown with no paging lock held, then
+    /// free or quarantine the IOVA under it. Linux
+    /// `__iommu_dma_unmap` (strict): `iommu_unmap_fast` →
+    /// `iommu_iotlb_sync` → `iommu_dma_free_iova`. A failed flush
+    /// quarantines the IOVA instead of freeing it.
+    fn finish_teardown(
+        &self,
+        pfn: u64,
+        pages: u64,
+        hw: &'static dyn IommuHw,
+    ) -> Result<(), IoError> {
+        // PTE stores are globally visible before the invalidation
+        // command is queued (invariant #4 style ordering).
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let result = hw
+            .unmap_range(self.domain_id, pfn << 12, pages << 12)
+            .and_then(|()| hw.flush_iotlb(self.domain_id, pfn << 12, pages << 12));
+        let mut guard = self.paging.lock();
+        if let Some(p) = guard.as_mut() {
+            match result {
+                Ok(()) => {
+                    p.iova.free(pfn);
+                }
+                Err(_) => {
+                    p.iova.quarantine(pfn);
+                }
+            }
+        }
+        result
+    }
+
+    /// Roll back a claimed map range: claim its teardown, clear any
+    /// leaves installed, and invalidate unlocked. A range whose
+    /// leaves were never installed needs no invalidation; its IOVA
+    /// is freed directly.
+    fn rollback_map(&self, pfn: u64, installed: bool) -> Result<(), IoError> {
+        match self.claim_teardown(pfn, true) {
+            Some((pages, hw)) => {
+                if installed {
+                    self.finish_teardown(pfn, pages, hw)
+                } else {
+                    let mut guard = self.paging.lock();
+                    if let Some(p) = guard.as_mut() {
+                        p.iova.free(pfn);
+                    }
+                    Ok(())
+                }
+            }
+            None => Ok(()),
         }
     }
 
@@ -2268,49 +2752,241 @@ impl IommuDomain {
     /// invalidates its cached entry before this returns (Linux
     /// `amd_iommu_attach_device` / `intel_iommu_attach_device`). A
     /// device already attached to any domain is `DomainMismatch`.
+    /// The requester is claimed (`Pending`) under the paging lock;
+    /// direct-mapping table frames and the backend attach wait run
+    /// with it released.
     pub fn attach(&self, bdf: Bdf) -> Result<(), IoError> {
         if mode() == IommuMode::Blocked || pre_init_blocked() {
             return Err(IoError::NotMapped);
         }
         if mode() == IommuMode::PerDomain {
-            self.with_paging(|p| {
-                let mut attached = ATTACHED.lock();
-                if attached.iter().any(|(b, _)| *b == bdf) {
-                    return Err(IoError::DomainMismatch);
+            self.ensure_paging()?;
+            let (hw, root) = self.paging_hw_root().ok_or(IoError::NotMapped)?;
+            // Backend query (allocates its answer) unlocked.
+            let direct = hw.direct_mappings(bdf);
+            // Pre-reserve registry storage unlocked so the claim
+            // pushes below do not allocate under either lock.
+            narf_lib::sync::vec_reserve_outside_lock(&ATTACHED, 1);
+            let mut attached_storage: Option<alloc::vec::Vec<(Bdf, AttachState)>> = None;
+            let mut claim_attempts = 0u32;
+            loop {
+                claim_attempts += 1;
+                let claim = {
+                    let mut guard = self.paging.lock();
+                    let Some(p) = guard.as_mut() else {
+                        return Err(IoError::NotMapped);
+                    };
+                    if p.attached.iter().any(|(b, _)| *b == bdf) {
+                        return Err(IoError::DomainMismatch);
+                    }
+                    let mut attached = ATTACHED.lock();
+                    if attached.iter().any(|(b, _)| *b == bdf) {
+                        return Err(IoError::DomainMismatch);
+                    }
+                    if claim_attempts < 4
+                        && (attached.len() >= attached.capacity()
+                            || p.attached.len() >= p.attached.capacity())
+                    {
+                        // A peer consumed the reservation; grow
+                        // unlocked and re-claim. Bounded: after a
+                        // few attempts (or under heap exhaustion,
+                        // where the reservation cannot be made) the
+                        // push below takes the old allocating path
+                        // rather than spinning.
+                        None
+                    } else {
+                        attached.push((bdf, self.domain_id));
+                        p.attached.push((bdf, AttachState::Pending));
+                        Some(())
+                    }
+                };
+                if claim.is_some() {
+                    break;
                 }
-                for m in p.hw.0.direct_mappings(bdf) {
-                    p.map_direct(m)?;
+                narf_lib::sync::vec_reserve_outside_lock(&ATTACHED, 1);
+                // Grow the domain's attached storage the same way:
+                // swap in a bigger Vec allocated unlocked.
+                if attached_storage.is_none() {
+                    let len = self.paging.lock().as_ref().map_or(0, |p| p.attached.len());
+                    let mut spare = alloc::vec::Vec::new();
+                    if spare
+                        .try_reserve_exact(len.saturating_mul(2).max(4))
+                        .is_ok()
+                    {
+                        attached_storage = Some(spare);
+                    }
                 }
-                core::sync::atomic::fence(Ordering::SeqCst);
-                if let Err(error) = p.hw.0.attach(bdf, self.domain_id, p.pt.root, PT_LEVELS) {
-                    p.retain_tables |= error == IoError::Timeout;
-                    return Err(error);
+                if let Some(spare) = attached_storage.take() {
+                    let old = {
+                        let mut guard = self.paging.lock();
+                        match guard.as_mut() {
+                            Some(p)
+                                if spare.capacity() > p.attached.len()
+                                    && p.attached.len() >= p.attached.capacity() =>
+                            {
+                                let mut spare = spare;
+                                spare.append(&mut p.attached);
+                                Some(core::mem::replace(&mut p.attached, spare))
+                            }
+                            _ => None,
+                        }
+                    };
+                    drop(old);
                 }
-                attached.push((bdf, self.domain_id));
-                p.attached.push(bdf);
+            }
+            // Direct mappings: claim each range, allocate its table
+            // frames unlocked, install under the lock.
+            let direct_result = (|| -> Result<(), IoError> {
+                for m in direct {
+                    let missing = {
+                        let mut guard = self.paging.lock();
+                        let Some(p) = guard.as_mut() else {
+                            return Err(IoError::NotMapped);
+                        };
+                        match p.map_direct_claim(m)? {
+                            Some(missing) => missing,
+                            None => continue,
+                        }
+                    };
+                    let coherent = self.paging.lock().as_ref().is_some_and(|p| p.pt.coherent);
+                    // Exact intermediate-table count from the claim;
+                    // unused frames (a peer installed some) are
+                    // freed unlocked.
+                    let worst = missing;
+                    let mut spare = alloc_table_frames(coherent, worst)?;
+                    let mut storage = None;
+                    let result = loop {
+                        match self.install_direct(m, &mut spare, &mut storage) {
+                            Ok(result) => break result,
+                            Err(()) => {
+                                // Frames-storage spare too small:
+                                // allocate a bigger one unlocked.
+                                let len =
+                                    self.paging.lock().as_ref().map_or(0, |p| p.pt.frames.len());
+                                let mut bigger = alloc::vec::Vec::new();
+                                if bigger
+                                    .try_reserve_exact(len.saturating_add(worst).max(16))
+                                    .is_err()
+                                {
+                                    break Err(IoError::NoMemory);
+                                }
+                                storage = Some(bigger);
+                            }
+                        }
+                    };
+                    free_table_frames(spare);
+                    result?;
+                }
                 Ok(())
-            })?;
+            })();
+            if let Err(e) = direct_result {
+                self.release_attach_claim(bdf, false);
+                return Err(e);
+            }
+            core::sync::atomic::fence(Ordering::SeqCst);
+            // Hardware attach + invalidation wait, unlocked.
+            if let Err(error) = hw.attach(bdf, self.domain_id, root, PT_LEVELS) {
+                self.release_attach_claim(bdf, error == IoError::Timeout);
+                return Err(error);
+            }
+            {
+                let mut guard = self.paging.lock();
+                if let Some(p) = guard.as_mut() {
+                    if let Some(slot) = p.attached.iter_mut().find(|(b, _)| *b == bdf) {
+                        slot.1 = AttachState::Live;
+                    }
+                }
+            }
         }
         self.devices.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Inverse of [`Self::attach`]. In per-domain mode the backend
-    /// blocks the device and flushes its device entry + IOTLB before the
-    /// device is forgotten.
-    pub fn detach(&self, bdf: Bdf) -> Result<(), IoError> {
+    /// Install one claimed direct mapping; `Err(())` asks the caller
+    /// for a bigger frames-storage spare (nothing installed yet is
+    /// not guaranteed for direct ranges — already-identical pages
+    /// are kept and re-installing them is a no-op, so retry is
+    /// idempotent).
+    fn install_direct(
+        &self,
+        m: DirectMapping,
+        spare: &mut alloc::vec::Vec<u64>,
+        storage: &mut Option<alloc::vec::Vec<u64>>,
+    ) -> Result<Result<(), IoError>, ()> {
+        let mut guard = self.paging.lock();
+        let Some(p) = guard.as_mut() else {
+            return Ok(Err(IoError::NotMapped));
+        };
+        if p.pt.frames_storage_short(spare.len()) {
+            let Some(spare_storage) = storage.take() else {
+                return Err(());
+            };
+            let (old, back) = p.pt.adopt_frames_storage(spare_storage, spare.len());
+            *storage = back;
+            if p.pt.frames_storage_short(spare.len()) {
+                return Err(());
+            }
+            drop(guard);
+            drop(old);
+            guard = self.paging.lock();
+            let Some(p) = guard.as_mut() else {
+                return Ok(Err(IoError::NotMapped));
+            };
+            return Ok(p.map_direct_install(m, spare));
+        }
+        Ok(p.map_direct_install(m, spare))
+    }
+
+    /// Undo an attach claim after a failed direct-map install or
+    /// backend attach. `retain` keeps the tables leak-on-drop when
+    /// the hardware may still walk them (attach timeout).
+    fn release_attach_claim(&self, bdf: Bdf, retain: bool) {
         {
             let mut guard = self.paging.lock();
             if let Some(p) = guard.as_mut() {
-                let pos = p
-                    .attached
-                    .iter()
-                    .position(|b| *b == bdf)
-                    .ok_or(IoError::NotMapped)?;
-                p.hw.0.detach(bdf, self.domain_id)?;
-                p.attached.swap_remove(pos);
-                ATTACHED.lock().retain(|(b, _)| *b != bdf);
+                p.retain_tables |= retain;
+                p.attached.retain(|(b, _)| *b != bdf);
             }
+        }
+        ATTACHED.lock().retain(|(b, _)| *b != bdf);
+    }
+
+    /// Inverse of [`Self::attach`]. In per-domain mode the backend
+    /// blocks the device and flushes its device entry + IOTLB before the
+    /// device is forgotten. The requester is claimed (`Detaching`)
+    /// under the paging lock; the backend detach wait runs unlocked,
+    /// and a failed detach restores the live claim.
+    pub fn detach(&self, bdf: Bdf) -> Result<(), IoError> {
+        let claimed = {
+            let mut guard = self.paging.lock();
+            match guard.as_mut() {
+                Some(p) => match p.attached.iter_mut().find(|(b, _)| *b == bdf) {
+                    Some(slot) if slot.1 == AttachState::Live => {
+                        slot.1 = AttachState::Detaching;
+                        Some(p.hw.0)
+                    }
+                    _ => return Err(IoError::NotMapped),
+                },
+                None => None,
+            }
+        };
+        if let Some(hw) = claimed {
+            if let Err(e) = hw.detach(bdf, self.domain_id) {
+                let mut guard = self.paging.lock();
+                if let Some(p) = guard.as_mut() {
+                    if let Some(slot) = p.attached.iter_mut().find(|(b, _)| *b == bdf) {
+                        slot.1 = AttachState::Live;
+                    }
+                }
+                return Err(e);
+            }
+            {
+                let mut guard = self.paging.lock();
+                if let Some(p) = guard.as_mut() {
+                    p.attached.retain(|(b, _)| *b != bdf);
+                }
+            }
+            ATTACHED.lock().retain(|(b, _)| *b != bdf);
         }
         let prev = self.devices.fetch_sub(1, Ordering::Relaxed);
         if prev == 0 {
@@ -2391,7 +3067,15 @@ impl IommuDomain {
         let offset = phys & 0xFFF;
         let pages = (offset.checked_add(len).ok_or(IoError::OutOfIova)?).div_ceil(4096);
         let phys_base = phys & !0xFFF;
-        let out = self.with_paging(|p| {
+        self.ensure_paging()?;
+        // Claim: allocate the IOVA (pending) and count the table
+        // frames the install needs, under the paging lock. Nothing
+        // here waits on hardware or the frame allocator; the claim
+        // makes the range unreusable and un-unmappable until it is
+        // published live or rolled back.
+        let (pfn, missing, coherent, hw) = {
+            let mut guard = self.paging.lock();
+            let p = guard.as_mut().ok_or(IoError::NotMapped)?;
             let pfn = if iova != 0 {
                 if iova & 0xFFF != offset || !p.iova.alloc_fixed(iova >> 12, pages) {
                     return Err(IoError::OutOfIova);
@@ -2407,46 +3091,109 @@ impl IommuDomain {
                 low.or_else(|| p.iova.alloc(pages, limit, true))
                     .ok_or(IoError::OutOfIova)?
             };
-            for i in 0..pages {
-                if let Err(e) = p.pt.map_page((pfn + i) << 12, phys_base + (i << 12), perms) {
-                    // Undo the pages already made visible: clear,
-                    // invalidate, then release (or quarantine) the IOVA.
-                    p.teardown(self.domain_id, pfn, pages)?;
-                    return Err(e);
+            let missing = p.pt.missing_tables_range(pfn, pages);
+            (pfn, missing, p.pt.coherent, p.hw.0)
+        };
+        // Allocate the intermediate table frames unlocked.
+        let mut spare = match alloc_table_frames(coherent, missing) {
+            Ok(spare) => spare,
+            Err(e) => {
+                let _ = self.rollback_map(pfn, false);
+                return Err(e);
+            }
+        };
+        // Install the leaves under the lock, from pre-allocated
+        // frames and pre-reserved frames storage.
+        let mut storage: Option<alloc::vec::Vec<u64>> = None;
+        let installed = loop {
+            match self.install_leaves(pfn, phys_base, pages, perms, &mut spare, &mut storage) {
+                Ok(result) => break result,
+                Err(()) => {
+                    // Spare table frames or frames storage ran short
+                    // (tree shape changed since the claim): top up
+                    // unlocked and retry. Leaves may be partially
+                    // installed; re-installing an identical leaf is
+                    // refused by `map_page_prealloc`, so first clear
+                    // this range's leaves under the lock — the range
+                    // is still pending and unpublished, so no device
+                    // can be translating through them yet beyond what
+                    // the rollback invalidation below covers.
+                    let (need_tables, frames_len) = {
+                        let mut guard = self.paging.lock();
+                        match guard.as_mut() {
+                            Some(p) => {
+                                for i in 0..pages {
+                                    p.pt.unmap_page((pfn + i) << 12);
+                                }
+                                let need = p.pt.missing_tables_range(pfn, pages);
+                                (need, p.pt.frames.len())
+                            }
+                            None => (0, 0),
+                        }
+                    };
+                    if need_tables > spare.len() {
+                        match alloc_table_frames(coherent, need_tables - spare.len()) {
+                            Ok(mut more) => spare.append(&mut more),
+                            Err(e) => break Err(e),
+                        }
+                    }
+                    let mut bigger = alloc::vec::Vec::new();
+                    if bigger
+                        .try_reserve_exact(frames_len.saturating_add(need_tables).max(16))
+                        .is_err()
+                    {
+                        break Err(IoError::NoMemory);
+                    }
+                    storage = Some(bigger);
                 }
             }
-            core::sync::atomic::fence(Ordering::SeqCst);
-            if let Err(e) =
-                p.hw.0
-                    .map_range(self.domain_id, pfn << 12, phys_base, pages << 12, perms)
-            {
-                p.teardown(self.domain_id, pfn, pages)?;
-                return Err(e);
+        };
+        free_table_frames(spare);
+        if let Err(e) = installed {
+            // Undo the pages already made visible: clear, invalidate
+            // unlocked, then release (or quarantine) the IOVA. A
+            // teardown error outranks the install error: it means a
+            // translation may still be live.
+            self.rollback_map(pfn, true)?;
+            return Err(e);
+        }
+        core::sync::atomic::fence(Ordering::SeqCst);
+        // Publish to request-based backends and sync caching-mode
+        // units, unlocked: both may wait on hardware completion.
+        let published = hw
+            .map_range(self.domain_id, pfn << 12, phys_base, pages << 12, perms)
+            .and_then(|()| hw.sync_map(self.domain_id, pfn << 12, pages << 12));
+        if let Err(e) = published {
+            self.rollback_map(pfn, true)?;
+            return Err(e);
+        }
+        {
+            let mut guard = self.paging.lock();
+            let live = guard.as_mut().is_some_and(|p| p.iova.mark_live(pfn));
+            if !live {
+                drop(guard);
+                self.rollback_map(pfn, true)?;
+                return Err(IoError::NotMapped);
             }
-            if let Err(e) = p.hw.0.sync_map(self.domain_id, pfn << 12, pages << 12) {
-                p.teardown(self.domain_id, pfn, pages)?;
-                return Err(e);
-            }
-            Ok((pfn << 12) | offset)
-        })?;
+        }
         self.mappings.fetch_add(1, Ordering::Relaxed);
-        Ok(out)
+        Ok((pfn << 12) | offset)
     }
 
     /// Unmap the mapping that starts at IOVA `iova`. Identity mode
-    /// just decrements the counter. Per-domain mode clears the PTEs,
-    /// invalidates the IOTLB and waits for completion, and only then
-    /// frees the IOVA; if the invalidation fails the IOVA is quarantined
-    /// and the error returned — the caller must then also keep the
-    /// backing frames out of reuse. `len` is ignored in per-domain mode:
-    /// the allocator records the mapping's size (Linux `iova_size`).
+    /// just decrements the counter. Per-domain mode claims the range
+    /// and clears the PTEs under the paging lock, invalidates the
+    /// IOTLB and waits for completion with the lock released, and
+    /// only then frees the IOVA; if the invalidation fails the IOVA
+    /// is quarantined and the error returned — the caller must then
+    /// also keep the backing frames out of reuse. `len` is ignored in
+    /// per-domain mode: the allocator records the mapping's size
+    /// (Linux `iova_size`).
     pub fn unmap(&self, iova: u64, _len: u64) -> Result<(), IoError> {
         if mode() == IommuMode::PerDomain {
-            let mut guard = self.paging.lock();
-            let p = guard.as_mut().ok_or(IoError::NotMapped)?;
             let pfn = iova >> 12;
-            let pages = p.iova.range_pages(pfn).ok_or(IoError::NotMapped)?;
-            p.teardown(self.domain_id, pfn, pages)?;
+            let (pages, hw) = self.claim_teardown(pfn, false).ok_or(IoError::NotMapped)?;
+            self.finish_teardown(pfn, pages, hw)?;
         }
         let prev = self.mappings.fetch_sub(1, Ordering::Relaxed);
         if prev == 0 {

@@ -13,12 +13,13 @@
 
 extern crate alloc;
 
+use alloc::sync::Weak;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::iommu::{self, Bdf, IommuHw, PageTableFormat};
+use crate::iommu::{self, Bdf, IommuDomain, IommuHw, PageTableFormat};
 use crate::IoError;
 
 /// One recorded backend call.
@@ -59,6 +60,11 @@ pub struct ModelIommu {
     fail_block: AtomicBool,
     events: IrqSafeSpinLock<Vec<ModelEvent>>,
     roots: IrqSafeSpinLock<Vec<(u16, u64)>>,
+    /// Domain whose paging lock the backend callbacks probe.
+    probe: IrqSafeSpinLock<Option<Weak<IommuDomain>>>,
+    /// Set when a backend callback ran with the probed domain's
+    /// paging lock held — the deadlock shape claim/install removes.
+    saw_paging_lock_held: AtomicBool,
 }
 
 impl ModelIommu {
@@ -73,6 +79,8 @@ impl ModelIommu {
             fail_block: AtomicBool::new(false),
             events: IrqSafeSpinLock::new(Vec::new()),
             roots: IrqSafeSpinLock::new(Vec::new()),
+            probe: IrqSafeSpinLock::new(None),
+            saw_paging_lock_held: AtomicBool::new(false),
         }
     }
 
@@ -106,9 +114,30 @@ impl ModelIommu {
         self.fail_block.store(fail, Ordering::SeqCst);
     }
 
+    /// Probe `domain`'s paging lock from every backend callback.
+    pub fn set_probe(&self, domain: &alloc::sync::Arc<IommuDomain>) {
+        *self.probe.lock() = Some(alloc::sync::Arc::downgrade(domain));
+        self.saw_paging_lock_held.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether any backend callback ran with the probed domain's
+    /// paging lock held.
+    pub fn saw_paging_lock_held(&self) -> bool {
+        self.saw_paging_lock_held.load(Ordering::SeqCst)
+    }
+
+    fn note_callback(&self) {
+        let domain = self.probe.lock().as_ref().and_then(Weak::upgrade);
+        if let Some(domain) = domain {
+            if domain.paging_lock_held_for_test() {
+                self.saw_paging_lock_held.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
     /// Snapshot of recorded calls.
     pub fn events(&self) -> Vec<ModelEvent> {
-        self.events.lock().clone()
+        narf_lib::sync::vec_snapshot_pre_reserved(&self.events)
     }
 
     /// Forget recorded calls only (attached roots stay walkable).
@@ -124,6 +153,8 @@ impl ModelIommu {
         self.fail_sync_map.store(false, Ordering::SeqCst);
         self.set_fail_flush_on_call(None);
         self.fail_detach.store(false, Ordering::SeqCst);
+        *self.probe.lock() = None;
+        self.saw_paging_lock_held.store(false, Ordering::SeqCst);
     }
 
     /// Reset NARF's IOMMU state, then enter `PerDomain` with this model.
@@ -148,12 +179,16 @@ impl IommuHw for ModelIommu {
     }
 
     fn attach(&self, bdf: Bdf, domain_id: u16, root: u64, _levels: u8) -> Result<(), IoError> {
-        self.roots.lock().push((domain_id, root));
-        self.events.lock().push(ModelEvent::Attach {
-            bdf,
-            domain_id,
-            root,
-        });
+        self.note_callback();
+        narf_lib::sync::vec_push_pre_reserved(&self.roots, (domain_id, root));
+        narf_lib::sync::vec_push_pre_reserved(
+            &self.events,
+            ModelEvent::Attach {
+                bdf,
+                domain_id,
+                root,
+            },
+        );
         Ok(())
     }
 
@@ -161,21 +196,21 @@ impl IommuHw for ModelIommu {
         if self.fail_block.load(Ordering::SeqCst) {
             return Err(IoError::Timeout);
         }
-        self.events.lock().push(ModelEvent::BlockUnattached);
+        narf_lib::sync::vec_push_pre_reserved(&self.events, ModelEvent::BlockUnattached);
         Ok(())
     }
 
     fn detach(&self, bdf: Bdf, domain_id: u16) -> Result<(), IoError> {
+        self.note_callback();
         if self.fail_detach.load(Ordering::SeqCst) {
             return Err(IoError::Timeout);
         }
-        self.events
-            .lock()
-            .push(ModelEvent::Detach { bdf, domain_id });
+        narf_lib::sync::vec_push_pre_reserved(&self.events, ModelEvent::Detach { bdf, domain_id });
         Ok(())
     }
 
     fn sync_map(&self, _: u16, _: u64, _: u64) -> Result<(), IoError> {
+        self.note_callback();
         if self.fail_sync_map.load(Ordering::SeqCst) {
             Err(IoError::Timeout)
         } else {
@@ -184,6 +219,7 @@ impl IommuHw for ModelIommu {
     }
 
     fn flush_iotlb(&self, domain_id: u16, iova: u64, len: u64) -> Result<(), IoError> {
+        self.note_callback();
         let root = self
             .roots
             .lock()
@@ -199,13 +235,16 @@ impl IommuHw for ModelIommu {
         let ok = !map_timeout
             && !self.fail_flush.load(Ordering::SeqCst)
             && self.fail_flush_call.load(Ordering::SeqCst) != call;
-        self.events.lock().push(ModelEvent::Flush {
-            domain_id,
-            iova,
-            len,
-            cleared,
-            ok,
-        });
+        narf_lib::sync::vec_push_pre_reserved(
+            &self.events,
+            ModelEvent::Flush {
+                domain_id,
+                iova,
+                len,
+                cleared,
+                ok,
+            },
+        );
         if ok {
             Ok(())
         } else if map_timeout {

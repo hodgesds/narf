@@ -40,6 +40,23 @@ struct SearchCache {
     failed: Option<(u64, u64, bool)>,
 }
 
+/// Lifecycle of one allocated range. A range is claimed
+/// (`Pending`) under the domain paging lock, its page-table leaves
+/// and hardware publication happen with that lock released, and only
+/// then is it `Live`. Teardown claims it again (`TearingDown`)
+/// before the lock is released for the invalidation wait, so a
+/// concurrent unmap of the same IOVA cannot double-teardown and a
+/// concurrent map cannot reuse the IOVA until the flush completed
+/// and the range is freed. `Quarantined` is terminal: the flush did
+/// not complete, so the IOVA is never reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeState {
+    Pending,
+    Live,
+    TearingDown,
+    Quarantined,
+}
+
 /// IOVA page-frame allocator for one translation domain.
 #[derive(Debug, Clone)]
 pub struct IovaAllocator {
@@ -48,8 +65,9 @@ pub struct IovaAllocator {
     start_pfn: u64,
     /// One past the last pfn the domain's page table can translate.
     end_pfn: u64,
-    /// Live and reserved ranges: `pfn_lo -> pfn_hi` (inclusive).
-    ranges: BTreeMap<u64, u64>,
+    /// Live, pending, tearing-down and reserved ranges:
+    /// `pfn_lo -> (pfn_hi, state)` (hi inclusive).
+    ranges: BTreeMap<u64, (u64, RangeState)>,
     /// Ranges parked forever because their invalidation did not complete.
     quarantined: u64,
     /// Separate cursors for PCI's initial 32-bit search and wider mappings.
@@ -94,16 +112,16 @@ impl IovaAllocator {
         let overlapping: alloc::vec::Vec<u64> = self
             .ranges
             .range(..=pfn_hi)
-            .filter(|(_, &h)| h >= pfn_lo)
+            .filter(|(_, &(h, _))| h >= pfn_lo)
             .map(|(&l, _)| l)
             .collect();
         for l in overlapping {
-            if let Some(h) = self.ranges.remove(&l) {
+            if let Some((h, _)) = self.ranges.remove(&l) {
                 lo = lo.min(l);
                 hi = hi.max(h);
             }
         }
-        self.ranges.insert(lo, hi);
+        self.ranges.insert(lo, (hi, RangeState::Live));
     }
 
     /// Allocate `pages` pfns whose last pfn is `<= limit_pfn`, highest
@@ -161,7 +179,7 @@ impl IovaAllocator {
                 self.search_steps += 1;
             }
             let (gap_lo, next_hi) = match iter.peek() {
-                Some((&lo, &hi)) => {
+                Some((&lo, &(hi, _))) => {
                     if hi >= gap_hi {
                         // Range covers the top of the gap; move below it.
                         gap_hi = lo.checked_sub(1)?;
@@ -175,7 +193,8 @@ impl IovaAllocator {
             if gap_hi >= gap_lo && gap_hi - gap_lo + 1 >= pages {
                 let start = (gap_hi + 1 - pages) & !(align - 1);
                 if start >= gap_lo && start >= self.start_pfn {
-                    self.ranges.insert(start, start + pages - 1);
+                    self.ranges
+                        .insert(start, (start + pages - 1, RangeState::Pending));
                     return Some(start);
                 }
             }
@@ -198,11 +217,11 @@ impl IovaAllocator {
             .ranges
             .range(..=last)
             .next_back()
-            .is_some_and(|(_, &h)| h >= pfn)
+            .is_some_and(|(_, &(h, _))| h >= pfn)
         {
             return false;
         }
-        self.ranges.insert(pfn, last);
+        self.ranges.insert(pfn, (last, RangeState::Pending));
         true
     }
 
@@ -210,7 +229,13 @@ impl IovaAllocator {
     /// must already have completed IOTLB invalidation for it. Returns the
     /// freed page count, or `None` if `pfn` does not start a range.
     pub fn free(&mut self, pfn: u64) -> Option<u64> {
-        let hi = self.ranges.remove(&pfn)?;
+        let (hi, state) = self.ranges.remove(&pfn)?;
+        if state == RangeState::Quarantined {
+            // Terminal: put it back rather than recycle an IOVA whose
+            // invalidation never completed.
+            self.ranges.insert(pfn, (hi, state));
+            return None;
+        }
         // Called only after completed invalidation. Move the cursor up so
         // higher released gaps are immediately reusable, and drop negative
         // search results because freeing can make a previously failed fit work.
@@ -234,9 +259,58 @@ impl IovaAllocator {
     /// invalidation did not complete, so reuse could alias a stale
     /// translation. Returns the parked page count.
     pub fn quarantine(&mut self, pfn: u64) -> Option<u64> {
-        let pages = self.ranges.get(&pfn).map(|&hi| hi - pfn + 1)?;
-        self.quarantined += pages;
+        let (hi, state) = self.ranges.get_mut(&pfn)?;
+        let pages = *hi - pfn + 1;
+        if *state != RangeState::Quarantined {
+            *state = RangeState::Quarantined;
+            self.quarantined += pages;
+        }
         Some(pages)
+    }
+
+    /// Mark a claimed (`Pending`) range `Live`: its leaves are
+    /// installed and the backend publication completed. Returns
+    /// `false` if the range is absent or not pending (a teardown
+    /// claim won the race; the caller must tear its leaves down).
+    pub fn mark_live(&mut self, pfn: u64) -> bool {
+        match self.ranges.get_mut(&pfn) {
+            Some((_, state @ RangeState::Pending)) => {
+                *state = RangeState::Live;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Claim a `Live` range for teardown, returning its page count.
+    /// `None` when absent, still `Pending` (its map has not published
+    /// yet — unmapping it would race that publication), already
+    /// tearing down, or quarantined: the caller must not flush or
+    /// free it again. The range stays allocated (unreusable) until
+    /// [`Self::free`] or [`Self::quarantine`] after the invalidation.
+    pub fn claim_teardown(&mut self, pfn: u64) -> Option<u64> {
+        self.claim_teardown_from(pfn, false)
+    }
+
+    /// [`Self::claim_teardown`] for the map path's own rollback,
+    /// which owns the `Pending` claim it is unwinding.
+    pub fn claim_rollback(&mut self, pfn: u64) -> Option<u64> {
+        self.claim_teardown_from(pfn, true)
+    }
+
+    fn claim_teardown_from(&mut self, pfn: u64, allow_pending: bool) -> Option<u64> {
+        let (hi, state) = self.ranges.get_mut(&pfn)?;
+        match state {
+            RangeState::Live => {
+                *state = RangeState::TearingDown;
+                Some(*hi - pfn + 1)
+            }
+            RangeState::Pending if allow_pending => {
+                *state = RangeState::TearingDown;
+                Some(*hi - pfn + 1)
+            }
+            _ => None,
+        }
     }
 
     /// Pages parked by [`Self::quarantine`].
@@ -246,7 +320,7 @@ impl IovaAllocator {
 
     /// Size in pages of the range starting at `pfn`.
     pub fn range_pages(&self, pfn: u64) -> Option<u64> {
-        self.ranges.get(&pfn).map(|&hi| hi - pfn + 1)
+        self.ranges.get(&pfn).map(|&(hi, _)| hi - pfn + 1)
     }
 
     /// Number of ranges (allocations + reservations).

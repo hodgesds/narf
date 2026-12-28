@@ -673,6 +673,129 @@ pub fn irq_safe_locks_held() -> Option<u32> {
     None
 }
 
+// ──────────────────────────────────────────────────────────────────
+// Pre-reserved Vec growth for IRQ-safe registries.
+//
+// Growing a `Vec` under an `IrqSafeSpinLock` runs the heap allocator
+// (and, on a slab miss, the frame allocator's slow path) with IRQs
+// masked and the registry lock held: a peer that holds a lock the
+// allocator's drain/compaction wants and is itself waiting for this
+// registry closes a deadlock cycle. These helpers allocate the
+// replacement storage with no lock held, then move the live elements
+// into it under the lock — a move of already-owned values allocates
+// and drops nothing — and free the emptied old storage after the lock
+// is released. Linux's shape is `prealloc` + `list_add` under the
+// lock; a Vec registry needs the storage swap instead.
+// ──────────────────────────────────────────────────────────────────
+
+/// Ensure `lock`'s Vec can take `additional` more elements without
+/// allocating under the lock. Allocation happens only with the lock
+/// released; the locked section moves elements and swaps storage.
+pub fn vec_reserve_outside_lock<T>(lock: &IrqSafeSpinLock<alloc::vec::Vec<T>>, additional: usize) {
+    // Bounded: under sustained peer growth the caller's push takes
+    // the ordinary allocating path instead of livelocking here.
+    for _ in 0..4 {
+        let (len, capacity) = {
+            let guard = lock.lock();
+            (guard.len(), guard.capacity())
+        };
+        let want = len.saturating_add(additional);
+        if capacity >= want {
+            return;
+        }
+        // Geometric growth, allocated unlocked. `want` is the floor:
+        // a peer may have grown the Vec while this allocation ran, in
+        // which case the recheck below loops with the new length.
+        let mut spare = alloc::vec::Vec::new();
+        if spare
+            .try_reserve_exact(want.max(capacity.saturating_mul(2)).max(4))
+            .is_err()
+        {
+            // Out of heap: leave the Vec as it is. The caller's push
+            // then takes the ordinary allocating path (or fails the
+            // way it would have without pre-reservation); refusing to
+            // grow here must not turn a registry insert into a panic
+            // the old code did not have.
+            return;
+        }
+        let old = {
+            let mut guard = lock.lock();
+            if guard.capacity() >= guard.len().saturating_add(additional) {
+                return;
+            }
+            if spare.capacity() < guard.len().saturating_add(additional) {
+                continue;
+            }
+            spare.extend(guard.drain(..));
+            core::mem::replace(&mut *guard, spare)
+        };
+        // The emptied old storage is freed with no lock held.
+        drop(old);
+        return;
+    }
+}
+
+/// Push `item` onto `lock`'s Vec, pre-reserving its storage outside
+/// the lock (see [`vec_reserve_outside_lock`]).
+pub fn vec_push_pre_reserved<T>(lock: &IrqSafeSpinLock<alloc::vec::Vec<T>>, item: T) {
+    vec_reserve_outside_lock(lock, 1);
+    lock.lock().push(item);
+}
+
+/// Grow `lock`'s Vec to at least `len` elements, filling with clones
+/// of `fill`, with the storage allocated outside the lock. A no-op
+/// when the Vec is already that long.
+pub fn vec_ensure_len_pre_reserved<T: Clone>(
+    lock: &IrqSafeSpinLock<alloc::vec::Vec<T>>,
+    len: usize,
+    fill: &T,
+) {
+    loop {
+        let current = lock.lock().len();
+        if current >= len {
+            return;
+        }
+        vec_reserve_outside_lock(lock, len - current);
+        let mut guard = lock.lock();
+        if guard.len() >= len {
+            return;
+        }
+        if guard.capacity() < len && current != guard.len() {
+            // A peer grew the length past the reservation; retry
+            // rather than allocate under the lock. (When the length
+            // is unchanged the reservation itself failed — out of
+            // heap — and the resize below is the old allocating
+            // path, not an infinite retry.)
+            continue;
+        }
+        guard.resize(len, fill.clone());
+        return;
+    }
+}
+
+/// Clone `lock`'s Vec into storage reserved outside the lock, so the
+/// locked section only clones elements (for `Arc` elements, atomic
+/// refcount bumps) and never allocates.
+pub fn vec_snapshot_pre_reserved<T: Clone>(
+    lock: &IrqSafeSpinLock<alloc::vec::Vec<T>>,
+) -> alloc::vec::Vec<T> {
+    loop {
+        let len = lock.lock().len();
+        let mut out = alloc::vec::Vec::new();
+        if out.try_reserve_exact(len).is_err() {
+            // Fall back to the allocating clone rather than fail a
+            // snapshot the old code served.
+            return lock.lock().clone();
+        }
+        let guard = lock.lock();
+        if guard.len() > out.capacity() {
+            continue;
+        }
+        out.extend(guard.iter().cloned());
+        return out;
+    }
+}
+
 /// Opaque saved IRQ state — the value stashed by `irq_save_disable`
 /// and consumed by `irq_restore`.
 #[derive(Copy, Clone, Debug)]

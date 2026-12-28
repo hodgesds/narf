@@ -179,6 +179,74 @@ kernel_test_in!(
     perdomain_partial_unmap_does_not_retry_reused_iova
 );
 
+fn perdomain_backend_waits_run_outside_paging_lock() -> TestResult {
+    with_model(&MODEL, || {
+        let domain = iommu::default_domain(Bdf::new(0x72, 0, 0)).map_err(|_| "domain")?;
+        MODEL.set_probe(&domain);
+        // Map (sync_map publication), unmap (flush), detach and
+        // re-attach: every backend callback probes the paging lock
+        // and must find it released. Under the old shape each ran
+        // with the lock held and IRQs masked.
+        let buf = DmaDevice::coherent()
+            .with_iommu_domain(domain.clone())
+            .alloc_coherent(8192, DomainId::DRIVER_0)
+            .map_err(|_| "alloc")?;
+        drop(buf);
+        domain.detach(Bdf::new(0x72, 0, 0)).map_err(|_| "detach")?;
+        domain.attach(Bdf::new(0x72, 0, 0)).map_err(|_| "attach")?;
+        if MODEL.saw_paging_lock_held() {
+            return Err("backend callback ran under the paging lock");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "io/iommu/perdomain",
+    perdomain_backend_waits_run_outside_paging_lock
+);
+
+fn iova_claim_states_gate_teardown() -> TestResult {
+    let mut a = IovaAllocator::new(1, 1 << 20);
+    let Some(pfn) = a.alloc(2, u64::MAX, true) else {
+        return TestResult::Fail("alloc failed");
+    };
+    // Pending: a public unmap cannot claim it before publication.
+    if a.claim_teardown(pfn).is_some() {
+        return TestResult::Fail("pending range claimed for teardown");
+    }
+    if !a.mark_live(pfn) || a.mark_live(pfn) {
+        return TestResult::Fail("mark_live not exactly once");
+    }
+    if a.claim_teardown(pfn) != Some(2) || a.claim_teardown(pfn).is_some() {
+        return TestResult::Fail("teardown claim not exactly once");
+    }
+    // Tearing down: still allocated, so a same-size alloc cannot
+    // reuse it until freed after the invalidation.
+    let Some(other) = a.alloc(2, u64::MAX, true) else {
+        return TestResult::Fail("second alloc failed");
+    };
+    if other == pfn {
+        return TestResult::Fail("tearing-down IOVA reused before flush");
+    }
+    if a.free(pfn) != Some(2) {
+        return TestResult::Fail("free after teardown failed");
+    }
+    // Quarantine is terminal and counted once.
+    if !a.mark_live(other) {
+        return TestResult::Fail("second mark_live failed");
+    }
+    if a.claim_teardown(other) != Some(2)
+        || a.quarantine(other) != Some(2)
+        || a.quarantine(other) != Some(2)
+        || a.quarantined_pages() != 2
+        || a.free(other).is_some()
+    {
+        return TestResult::Fail("quarantine not terminal/counted once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("io/iommu/perdomain", iova_claim_states_gate_teardown);
+
 /// Run `f` in PerDomain mode with `model`, always restoring Disabled mode.
 fn with_model(
     model: &'static ModelIommu,

@@ -273,6 +273,13 @@ pub fn alloc_pages(order: u8) -> Result<PhysFrame, FrameAllocError>;
 /// `alloc_pages_zoned` on one NUMA node (cross-node fallback only when the
 /// node cannot supply the zone at all).
 pub fn alloc_pages_on_zoned(node: usize, zone: Zone, order: u8) -> Result<PhysFrame, FrameAllocError>;
+/// The cache-drain and direct-compaction retries of the `alloc_pages`
+/// family run only from a context holding no IRQ-safe spinlock and not
+/// servicing an IRQ/trap (the `GFP_ATOMIC` boundary): both take locks a
+/// peer may hold while waiting for a lock the caller holds, so under a
+/// metadata lock they fail fast instead. Refusals are counted by
+/// `drain_compaction_gated()`.
+pub fn drain_compaction_gated() -> u64;
 /// Per-zone free-memory watermarks (Linux `struct zone._watermark[]`,
 /// `include/linux/mmzone.h:959`): each zone sizes its own min/low/high
 /// from its own total RAM with the existing scale machinery

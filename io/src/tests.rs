@@ -522,6 +522,34 @@ fn smoke_io_register_with_cap_resolves() -> TestResult {
 }
 kernel_test_in!("io", smoke_io_register_with_cap_resolves);
 
+/// Registry growth and teardown churn: many buffers registered at
+/// once (storage pre-reserved outside the registry lock), resolved,
+/// then unregistered (entries dropped outside it). Every cap must
+/// resolve to its own buffer throughout.
+fn smoke_io_registry_churn_pre_reserved() -> TestResult {
+    use crate::{alloc_coherent, register_with_cap, resolve_cap, unregister};
+    use narf_lib::id::DomainId;
+    let mut caps = alloc::vec::Vec::new();
+    for _ in 0..64 {
+        let buf = match alloc_coherent(256, DomainId::DRIVER_0) {
+            Ok(b) => b,
+            Err(_) => return TestResult::Skip("frame allocator unavailable"),
+        };
+        caps.push(register_with_cap(buf));
+    }
+    for cap in &caps {
+        match resolve_cap(cap) {
+            Some(b) if b.slot_index() == Some(cap.slot().index) => {}
+            _ => return TestResult::Fail("registry churn lost a buffer"),
+        }
+    }
+    for cap in caps {
+        unregister(cap);
+    }
+    TestResult::Pass
+}
+kernel_test_in!("io", smoke_io_registry_churn_pre_reserved);
+
 // ── deep io coverage ──────────────────────────────────────────────
 
 fn smoke_io_error_variants_distinct() -> TestResult {
