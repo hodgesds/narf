@@ -5,7 +5,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The aarch64 parts of `/sys/devices/system/cpu/`: `vulnerabilities/`,
-//! the (driverless) `cpufreq/`, `cpu<N>/cache/` and
+//! an empty `cpufreq/` for `narf_power::cpufreq_policy`, `cpu<N>/cache/` and
 //! `cpu<N>/regs/identification/`, and what `cpu<N>/cpu_capacity` shows.
 //!
 //! Per-CPU identification (MIDR, ID registers, CLIDR, the firmware's
@@ -42,10 +42,9 @@ fn populate_regs(cpu_kobj: &Arc<Kobject>, facts: &CpuFacts) {
 pub(super) fn populate(cpu_dir: &Arc<Kobject>, n: u32, online_mask: fn() -> CpuMask) {
     vulnerabilities_arm64::populate(cpu_dir, online_mask);
     arch_topology::init_capacities(n);
-    // cpufreq_core_init: the global directory exists without a driver.
-    // LINUX-GAP: no aarch64 cpufreq driver (SCMI perf, cppc_cpufreq,
-    // cpufreq-dt), so it stays empty and no cpu<N>/cpufreq link exists,
-    // which is also Linux on a platform without one (QEMU virt).
+    // cpufreq_core_init: the global directory exists without a driver. On a
+    // platform without one (QEMU virt) it stays empty and there is no
+    // cpu<N>/cpufreq link.
     get_or_create_child(cpu_dir, "cpufreq");
     for cpu in 0..n {
         if cacheinfo_arm64::recorded(cpu) {

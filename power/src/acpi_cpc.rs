@@ -13,21 +13,32 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_aml::{NodeKind, Value};
+use narf_filesystem::FsError;
 
-/// `enum cppc_regs`: the positions of the capabilities.
-pub(crate) const HIGHEST_PERF: usize = 0;
-pub(crate) const NOMINAL_PERF: usize = 1;
-pub(crate) const LOW_NON_LINEAR_PERF: usize = 2;
-pub(crate) const LOWEST_PERF: usize = 3;
-pub(crate) const GUARANTEED_PERF: usize = 4;
-pub(crate) const REFERENCE_PERF: usize = 18;
-const LOWEST_FREQ: usize = 19;
-const NOMINAL_FREQ: usize = 20;
+/// `enum cppc_regs`: the positions of the registers.
+pub const HIGHEST_PERF: usize = 0;
+pub const NOMINAL_PERF: usize = 1;
+pub const LOW_NON_LINEAR_PERF: usize = 2;
+pub const LOWEST_PERF: usize = 3;
+pub const GUARANTEED_PERF: usize = 4;
+pub const DESIRED_PERF: usize = 5;
+pub const CTR_WRAP_TIME: usize = 10;
+pub const REFERENCE_CTR: usize = 11;
+pub const DELIVERED_CTR: usize = 12;
+pub const AUTO_SEL_ENABLE: usize = 15;
+pub const AUTO_ACT_WINDOW: usize = 16;
+pub const ENERGY_PERF: usize = 17;
+pub const REFERENCE_PERF: usize = 18;
+pub const LOWEST_FREQ: usize = 19;
+pub const NOMINAL_FREQ: usize = 20;
 /// Registers kept: up to `NOMINAL_FREQ`.
-const CPC_REGS: usize = NOMINAL_FREQ + 1;
+pub const CPC_REGS: usize = NOMINAL_FREQ + 1;
 
-/// The ACPI address space id of memory.
-pub(crate) const SPACE_SYSTEM_MEMORY: u8 = 0;
+/// The ACPI address space ids of memory, functional fixed hardware and a PCC
+/// subspace.
+pub const SPACE_SYSTEM_MEMORY: u8 = 0;
+pub const SPACE_FFH: u8 = 0x7f;
+pub const SPACE_PLATFORM_COMM: u8 = 0x0a;
 
 /// `struct cpc_reg`: a Generic Register descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +68,7 @@ impl CpcEntry {
 }
 
 /// `IS_NULL_REG`.
-fn is_null(reg: CpcReg) -> bool {
+pub(crate) fn is_null(reg: CpcReg) -> bool {
     reg.space_id == SPACE_SYSTEM_MEMORY
         && reg.address == 0
         && reg.bit_width == 0
@@ -136,9 +147,26 @@ pub fn decode_cpc(value: &Value) -> Option<Cpc> {
 pub enum CppcError {
     /// `cppc_get_perf_caps`' sanity checks failed (`-EFAULT`).
     Invalid,
-    /// LINUX-GAP: the register lives where the caller cannot reach: PCC, and for
-    /// a sysfs read on x86 memory or an MSR other than the cached CAP1.
+    /// The register lives where the caller cannot reach.
+    ///
+    /// LINUX-GAP: for a sysfs read on x86 that is PCC, memory, or an MSR other than
+    /// the cached CAP1.
     Unreadable,
+    /// The CPU does not have the register (`-EOPNOTSUPP`).
+    Unsupported,
+    /// The platform did not do it (`-EIO`).
+    Io,
+}
+
+impl CppcError {
+    /// The errno of a file that shows a value.
+    pub(crate) fn errno(self) -> FsError {
+        match self {
+            Self::Invalid | Self::Unreadable => FsError::BadAddress,
+            Self::Unsupported => FsError::OperationNotSupported,
+            Self::Io => FsError::Io(narf_block::BlockError::IOError),
+        }
+    }
 }
 
 /// `struct cppc_perf_caps`.
@@ -153,6 +181,21 @@ pub struct PerfCaps {
     pub lowest_freq: u64,
     pub nominal_freq: u64,
 }
+
+/// One `struct cppc_perf_caps` member.
+pub(crate) type PerfCapsField = fn(&PerfCaps) -> u64;
+
+/// The files of `cpuN/acpi_cppc/` that show a capability (`cppc_attrs`).
+pub(crate) const CAPABILITY_FILES: [(&str, PerfCapsField); 8] = [
+    ("reference_perf", |c| c.reference_perf),
+    ("highest_perf", |c| c.highest_perf),
+    ("lowest_perf", |c| c.lowest_perf),
+    ("lowest_nonlinear_perf", |c| c.lowest_nonlinear_perf),
+    ("guaranteed_perf", |c| c.guaranteed_perf),
+    ("nominal_perf", |c| c.nominal_perf),
+    ("nominal_freq", |c| c.nominal_freq),
+    ("lowest_freq", |c| c.lowest_freq),
+];
 
 /// `drivers/acpi/cppc_acpi.c::cppc_get_perf_caps`. `read` gives the value of a
 /// register (`cpc_read`).

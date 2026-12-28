@@ -179,7 +179,7 @@ impl ScmiPolicy {
             active_power: &active_power,
             get_cost: None,
             microwatts: scale != ScmiPowerScale::BogoWatts,
-            set_inefficient: None,
+            set_inefficient: Some(crate::cpufreq_policy::set_inefficient),
         };
         register_perf_domain(cpu, cpus, &source)
     }

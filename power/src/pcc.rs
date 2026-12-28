@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! PCC (Platform Communication Channel) channels and the PCC OpRegion
-//! handler.
+//! PCC (Platform Communication Channel) channels, for the PCC OpRegion
+//! handler and for the registers of the CPPC ([`crate::cppc_acpi`]).
 //!
 //! A PCCT subspace is a shared-memory mailbox to the platform: the OS
 //! fills the shared memory after its 4-byte signature, rings the
@@ -17,11 +17,16 @@
 //! OpRegion handler: copy `length` bytes after the signature, send,
 //! wait `500 * latency`, copy back).
 //!
-//! LINUX-GAP: Linux waits for the subspace's completion interrupt and
-//! refuses a channel without one; narf has no PCC interrupt plumbing yet
-//! and polls the Command Complete Check register instead, so it serves
-//! only subspaces that have one (the extended types 3 and 4). Other PCC
-//! clients (CPPC, the PCC-based hwmon and thermal drivers) are not here.
+//! The CPPC sends a command word instead of a buffer and polls for its end
+//! ([`PccChannel::start`], [`PccChannel::finish`]), as Linux's `cppc_acpi.c`
+//! does: the types 0 to 2 say it in the shared memory, type 3 in a register.
+//! A subspace of type 4 is for the platform's own messages.
+//!
+//! LINUX-GAP: for an OpRegion Linux waits for the subspace's completion
+//! interrupt and refuses a channel without one; narf polls the Command
+//! Complete Check register instead, so it serves only subspaces that have
+//! one (the extended types 3 and 4). The PCC-based hwmon and thermal drivers
+//! are not here.
 
 extern crate alloc;
 
@@ -32,6 +37,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_acpi::{PccGas, PccReg, PccSubspace};
 use narf_aml::oregion::{FieldAccessError, OpRegionInfo};
+use narf_arch::mmio;
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// Bytes of the shared-memory signature the OpRegion skips
@@ -40,6 +46,20 @@ pub const PCC_SIGNATURE_SIZE: usize = 4;
 /// Linux `PCC_CMD_WAIT_RETRIES_NUM`: the timeout is this many nominal
 /// latencies.
 const PCC_CMD_WAIT_RETRIES_NUM: u64 = 500;
+
+/// Where a generic subspace has the command, the status and the communication
+/// space (`struct acpi_pcct_shared_memory`).
+const GENERIC_COMMAND: usize = 4;
+const GENERIC_STATUS: usize = 6;
+const GENERIC_SPACE: usize = 8;
+/// `PCC_STATUS_CMD_COMPLETE` and `PCC_STATUS_ERROR`.
+const STATUS_COMPLETE: u16 = 1 << 0;
+const STATUS_ERROR: u16 = 1 << 2;
+/// The same of an extended one (`struct acpi_pcct_ext_pcc_shared_memory`).
+const EXTENDED_FLAGS: usize = 4;
+const EXTENDED_LENGTH: usize = 8;
+const EXTENDED_COMMAND: usize = 12;
+const EXTENDED_SPACE: usize = 16;
 
 /// GAS address spaces a PCC register can live in.
 const GAS_SYSTEM_MEMORY: u8 = 0;
@@ -177,6 +197,100 @@ impl PccChannel {
         Ok(())
     }
 
+    /// Whether [`Self::start`] works: the OS starts the commands of this subspace.
+    pub fn takes_commands(&self) -> bool {
+        match self.sub.kind {
+            0..=2 => true,
+            3 => self.sub.cmd_complete.gas.is_present(),
+            _ => false,
+        }
+    }
+
+    /// Have the platform do `command` with the communication space
+    /// (`send_pcc_cmd` from the write of the command on). The space is the
+    /// platform's until [`Self::finish`].
+    pub fn start(&self, command: u16) -> Result<(), PccError> {
+        match self.sub.kind {
+            0..=2 => {
+                self.io.write_shmem(GENERIC_COMMAND, &command.to_le_bytes());
+                self.io.write_shmem(GENERIC_STATUS, &0u16.to_le_bytes());
+            }
+            3 => {
+                // The length is that of the command and the space.
+                let length = self
+                    .sub
+                    .shmem_length
+                    .saturating_sub(EXTENDED_COMMAND as u64);
+                let words = [
+                    (EXTENDED_FLAGS, 0),
+                    (EXTENDED_LENGTH, length as u32),
+                    (EXTENDED_COMMAND, u32::from(command)),
+                ];
+                for (offset, word) in words {
+                    self.io.write_shmem(offset, &word.to_le_bytes());
+                }
+            }
+            _ => return Err(PccError::Unsupported),
+        }
+        self.read_modify_write(&self.sub.cmd_update)?;
+        self.read_modify_write(&self.sub.doorbell)
+    }
+
+    /// Wait until the platform is done with the command of [`Self::start`]
+    /// (`check_pcc_chan`). `Platform` if it says that the command failed.
+    pub fn finish(&self) -> Result<(), PccError> {
+        let extended = self.sub.kind == 3;
+        let status = || {
+            let mut status = [0; 2];
+            self.io.read_shmem(GENERIC_STATUS, &mut status);
+            u16::from_le_bytes(status)
+        };
+        let done = || match extended {
+            true => self.complete().unwrap_or(false),
+            false => status() & STATUS_COMPLETE != 0,
+        };
+        if !narf_scheduler::responsive_spin_until(
+            done,
+            narf_time::Deadline::after_ms(self.timeout_ms()),
+        ) {
+            return Err(PccError::Timeout);
+        }
+        self.read_modify_write(&self.sub.platform_ack)?;
+        if extended {
+            return self.error_check_and_clear();
+        }
+        match status() & STATUS_ERROR {
+            0 => Ok(()),
+            _ => Err(PccError::Platform),
+        }
+    }
+
+    /// Where the communication space holds `address`, if `len` bytes fit.
+    fn space_offset(&self, address: u64, len: usize) -> Option<usize> {
+        let start = if self.sub.kind == 3 {
+            EXTENDED_SPACE
+        } else {
+            GENERIC_SPACE
+        };
+        let offset = usize::try_from(address).ok()?.checked_add(start)?;
+        let end = offset.checked_add(len)?;
+        (end as u64 <= self.sub.shmem_length).then_some(offset)
+    }
+
+    /// Read from the communication space. `None` outside of it.
+    pub fn read_space(&self, address: u64, out: &mut [u8]) -> Option<()> {
+        let offset = self.space_offset(address, out.len())?;
+        self.io.read_shmem(offset, out);
+        Some(())
+    }
+
+    /// Write to the communication space. `None` outside of it.
+    pub fn write_space(&self, address: u64, data: &[u8]) -> Option<()> {
+        let offset = self.space_offset(address, data.len())?;
+        self.io.write_shmem(offset, data);
+        Some(())
+    }
+
     fn lock(&self) -> Result<BusyGuard<'_>, PccError> {
         let free = || {
             self.busy
@@ -284,8 +398,33 @@ impl MappedIo {
     }
 }
 
+impl MappedIo {
+    /// The address of `len` bytes that are read or written at once, as a register
+    /// in the shared memory: a word that is aligned.
+    fn word(&self, offset: usize, len: usize) -> Option<u64> {
+        let fits = offset + len <= self.shmem_len;
+        let address = self.shmem + offset as u64;
+        let aligned = matches!(len, 2 | 4 | 8) && address % len as u64 == 0;
+        (fits && aligned).then_some(address)
+    }
+}
+
 impl PccIo for MappedIo {
     fn read_shmem(&self, offset: usize, out: &mut [u8]) {
+        if let Some(va) = self.word(offset, out.len()) {
+            // SAFETY: an aligned word inside the mapped shared memory.
+            unsafe {
+                match out.len() {
+                    2 => out
+                        .copy_from_slice(&core::ptr::read_volatile(va as *const u16).to_ne_bytes()),
+                    4 => out
+                        .copy_from_slice(&core::ptr::read_volatile(va as *const u32).to_ne_bytes()),
+                    _ => out
+                        .copy_from_slice(&core::ptr::read_volatile(va as *const u64).to_ne_bytes()),
+                }
+            }
+            return;
+        }
         for (i, b) in out.iter_mut().enumerate() {
             if offset + i < self.shmem_len {
                 // SAFETY: inside the mapped shared memory.
@@ -297,6 +436,19 @@ impl PccIo for MappedIo {
     }
 
     fn write_shmem(&self, offset: usize, data: &[u8]) {
+        if let Some(va) = self.word(offset, data.len()) {
+            // SAFETY: an aligned word inside the mapped shared memory.
+            unsafe {
+                if let Ok(word) = data.try_into() {
+                    core::ptr::write_volatile(va as *mut u16, u16::from_ne_bytes(word));
+                } else if let Ok(word) = data.try_into() {
+                    core::ptr::write_volatile(va as *mut u32, u32::from_ne_bytes(word));
+                } else if let Ok(word) = data.try_into() {
+                    core::ptr::write_volatile(va as *mut u64, u64::from_ne_bytes(word));
+                }
+            }
+            return;
+        }
         for (i, b) in data.iter().enumerate() {
             if offset + i < self.shmem_len {
                 // SAFETY: inside the mapped shared memory.
@@ -313,13 +465,15 @@ impl PccIo for MappedIo {
             return port_read(gas.address, len);
         }
         let va = self.va(gas)?;
+        // The register says what the shared memory holds, so the access is ordered
+        // with those to it.
         // SAFETY: a register mapped in `map` with its full width.
         Some(unsafe {
             match len {
-                1 => u64::from(core::ptr::read_volatile(va as *const u8)),
-                2 => u64::from(core::ptr::read_volatile(va as *const u16)),
-                4 => u64::from(core::ptr::read_volatile(va as *const u32)),
-                _ => core::ptr::read_volatile(va as *const u64),
+                1 => u64::from(mmio::read8(va)),
+                2 => u64::from(mmio::read16(va)),
+                4 => u64::from(mmio::read32(va)),
+                _ => mmio::read64(va),
             }
         })
     }
@@ -333,10 +487,10 @@ impl PccIo for MappedIo {
         // SAFETY: as for `read_reg`.
         unsafe {
             match len {
-                1 => core::ptr::write_volatile(va as *mut u8, value as u8),
-                2 => core::ptr::write_volatile(va as *mut u16, value as u16),
-                4 => core::ptr::write_volatile(va as *mut u32, value as u32),
-                _ => core::ptr::write_volatile(va as *mut u64, value),
+                1 => mmio::write8(va, value as u8),
+                2 => mmio::write16(va, value as u16),
+                4 => mmio::write32(va, value as u32),
+                _ => mmio::write64(va, value),
             }
         }
         Some(())

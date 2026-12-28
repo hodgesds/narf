@@ -132,10 +132,9 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::cppc::epp as cppc_epp;
 pub use crate::cpufreq_common::{
-    cooling_level_limit_permille, policy_from_linux_name, policy_linux_name,
-    util_permille_from_cputime, CpuFreqError, Policy,
+    cooling_level_limit_permille, policy_from_linux_name, policy_linux_name, CpuFreqError, Policy,
 };
-use crate::cpufreq_common::{store_hint, stored_hint, util_busy_ns, util_total_ns};
+use crate::cpufreq_common::{store_hint, stored_hint};
 use crate::hwp::HwpCapabilities;
 use crate::pstate::{MSR_IA32_HWP_CAPABILITIES, MSR_IA32_HWP_REQUEST, MSR_IA32_PM_ENABLE};
 
@@ -1821,6 +1820,39 @@ fn validate_window(lowest: u8, nominal: u8, highest: u8) -> Result<(), CpuFreqEr
 }
 
 // ── Utilisation sampling ───────────────────────────────────────────
+
+/// Busy nanoseconds in a [`narf_scheduler::CpuTimes`] snapshot:
+/// user + nice + system + IRQ + softirq. Idle and iowait are not
+/// busy; steal time is time the vCPU never received, so it belongs
+/// to neither side of the ratio.
+fn util_busy_ns(times: &narf_scheduler::CpuTimes) -> u64 {
+    times
+        .user
+        .saturating_add(times.nice)
+        .saturating_add(times.system)
+        .saturating_add(times.irq)
+        .saturating_add(times.softirq)
+}
+
+/// Denominator for the graded signal: busy + idle + iowait.
+fn util_total_ns(times: &narf_scheduler::CpuTimes) -> u64 {
+    util_busy_ns(times)
+        .saturating_add(times.idle)
+        .saturating_add(times.iowait)
+}
+
+/// Pure helper: graded utilisation permille from a busy/total
+/// window. `u128` keeps `busy * 1000` exact for any `u64` window.
+/// A zero-length window reports 0 (the caller keeps its last
+/// sample); busy above total saturates to 1000.
+#[inline]
+pub fn util_permille_from_cputime(busy_ns: u64, total_ns: u64) -> u16 {
+    if total_ns == 0 {
+        return 0;
+    }
+    let busy = busy_ns.min(total_ns) as u128;
+    ((busy * 1000) / total_ns as u128).min(1000) as u16
+}
 
 /// Snapshot the graded-utilisation baseline for `cpu` at the
 /// current `cpu_times`: the next sample measures only the span

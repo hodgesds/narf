@@ -24,10 +24,11 @@ use narf_net::netlink_generic::{
 };
 use narf_scheduler::cpu_capacity::set_cpu_capacity;
 
-use super::cppc::{decode_psd, sharing_cpus, squeeze_classes, CppcCpu, Psd};
+use super::cppc::{squeeze_classes, CppcCpu};
 use super::netlink::*;
 use super::*;
 use crate::acpi_cpc::PerfCaps;
+use crate::cppc_acpi::{decode_psd, shared_cpus, Psd, Shared};
 use crate::cpufreq_scmi_admission::{
     admit_scmi_domain, ScmiDomainFacts, ScmiLevel, ScmiPowerScale,
 };
@@ -595,9 +596,19 @@ fn smoke_energy_model_from_operating_points() -> TestResult {
     let empty = Empty::new();
     empty.capacity(&[0, 1], 400);
     let blob = devicetree();
-    opp::register_devicetree(&blob, &|affinity| {
+    let groups = opp::devicetree_groups(&blob, &|affinity| {
         (affinity < CPUS as u32).then(|| cpu(affinity as usize))
     });
+    for group in &groups {
+        // Whether there is a model is up to the devicetree.
+        let _ = opp::register(
+            group.cpu,
+            &group.cpus,
+            &group.table,
+            group.coefficient,
+            None,
+        );
+    }
     let of = |at: usize| {
         let domain = perf_domain(cpu(at)).unwrap_or_default();
         let states = domain.states.iter();
@@ -783,8 +794,18 @@ fn smoke_energy_model_groups_acpi_cpus() -> TestResult {
     let Some(good) = good else {
         return TestResult::Fail("a good _PSD is refused");
     };
-    let sharing = |cpu: usize| sharing_cpus(cpu, &good).low_u64();
-    if [0, 1, 2, 3, 4].map(sharing) != [0b11, 0b11, 0b100, 0b1000, 0b10000] {
+    let sharing = |cpu: usize| {
+        let shared = shared_cpus(cpu, &good);
+        shared.map(|(cpus, shared)| (cpus.low_u64(), shared))
+    };
+    let expected = [
+        Some((0b11, Shared::All)),
+        Some((0b11, Shared::All)),
+        None,
+        None,
+        Some((0b10000, Shared::None)),
+    ];
+    if [0, 1, 2, 3, 4].map(sharing) != expected {
         return TestResult::Fail("the CPUs are not in the domains of the _PSD");
     }
     TestResult::Pass

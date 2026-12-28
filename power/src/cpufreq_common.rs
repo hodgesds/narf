@@ -4,13 +4,17 @@
 
 //! What both cpufreq cores share: the per-CPU one of x86's autonomous drivers
 //! (`cpufreq`) and the one with policy objects that Linux's other drivers use
-//! ([`crate::cpufreq_policy`]). The governors' names, the errors, the time a CPU
-//! was busy, a scheduling policy's frequency hints and what passive cooling
-//! leaves.
+//! ([`crate::cpufreq_policy`]). The governors' names, the errors, a scheduling
+//! policy's frequency hints, what passive cooling leaves, and how the files read
+//! what is written to them.
 
-use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use core::task::{Poll, Waker};
 
+use narf_filesystem::FsError;
+use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::percpu::MAX_CPUS;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::FreqHint;
 
 /// Linux-compatible policy modes: the governors, or what an autonomous driver
@@ -127,39 +131,12 @@ pub const fn cooling_level_limit_permille(level: u8) -> u16 {
     1000 - ((level as u32 * 1000) / 255) as u16
 }
 
-// ── The time a CPU was busy ────────────────────────────────────────
-
-/// Busy nanoseconds in a [`narf_scheduler::CpuTimes`] snapshot:
-/// user + nice + system + IRQ + softirq. Idle and iowait are not
-/// busy; steal time is time the vCPU never received, so it belongs
-/// to neither side of the ratio.
-pub(crate) fn util_busy_ns(times: &narf_scheduler::CpuTimes) -> u64 {
-    times
-        .user
-        .saturating_add(times.nice)
-        .saturating_add(times.system)
-        .saturating_add(times.irq)
-        .saturating_add(times.softirq)
-}
-
-/// Denominator for the graded signal: busy + idle + iowait.
-pub(crate) fn util_total_ns(times: &narf_scheduler::CpuTimes) -> u64 {
-    util_busy_ns(times)
-        .saturating_add(times.idle)
-        .saturating_add(times.iowait)
-}
-
-/// Pure helper: graded utilisation permille from a busy/total
-/// window. `u128` keeps `busy * 1000` exact for any `u64` window.
-/// A zero-length window reports 0 (the caller keeps its last
-/// sample); busy above total saturates to 1000.
-#[inline]
-pub fn util_permille_from_cputime(busy_ns: u64, total_ns: u64) -> u16 {
-    if total_ns == 0 {
-        return 0;
+/// Lock `mutex`, in a task that may sleep.
+pub(crate) fn wait_for<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.try_lock() {
+        Some(guard) => guard,
+        None => narf_filesystem::sync_wait::wait_sync(mutex.lock()),
     }
-    let busy = busy_ns.min(total_ns) as u128;
-    ((busy * 1000) / total_ns as u128).min(1000) as u16
 }
 
 // ── Frequency hints of a scheduling policy ─────────────────────────
@@ -202,4 +179,122 @@ pub(crate) fn stored_hint(cpu: usize) -> Option<FreqHint> {
         return Some(FreqHint::Util(util));
     }
     None
+}
+
+// ── Work for later ─────────────────────────────────────────────────
+
+/// A task that does what cannot be done where the need for it shows, like in the
+/// scheduler (an `irq_work` with a kthread or a work item).
+pub(crate) struct Worker {
+    pending: AtomicBool,
+    waker: IrqSafeSpinLock<Option<Waker>>,
+}
+
+impl Worker {
+    pub(crate) const fn new() -> Self {
+        Self {
+            pending: AtomicBool::new(false),
+            waker: IrqSafeSpinLock::new(None),
+        }
+    }
+
+    /// There is work (`irq_work_queue`). For any context: the CPU wakes the task as
+    /// soon as it may.
+    pub(crate) fn kick(&self) {
+        self.pending.store(true, Ordering::Release);
+        let mut parked = self.waker.lock();
+        if let Some(waker) = parked.take() {
+            // A full queue gives the waker back, for the next one that comes.
+            *parked = narf_lib::deferred_wake::try_push_one(waker).err();
+        }
+    }
+
+    /// Whether there was work.
+    pub(crate) fn take(&self) -> bool {
+        self.pending.swap(false, Ordering::AcqRel)
+    }
+
+    /// Until there is work.
+    pub(crate) async fn wait(&self) {
+        core::future::poll_fn(|cx| {
+            if self.take() {
+                return Poll::Ready(());
+            }
+            let before = self.waker.lock().replace(cx.waker().clone());
+            drop(before);
+            // Work that came in between has not seen the waker.
+            match self.take() {
+                true => Poll::Ready(()),
+                false => Poll::Pending,
+            }
+        })
+        .await;
+    }
+}
+
+// ── What is written to a file ──────────────────────────────────────
+
+/// `kstrtobool` (lib/kstrtox.c).
+pub(crate) fn kstrtobool(buf: &[u8]) -> Result<bool, FsError> {
+    match (buf.first(), buf.get(1)) {
+        (Some(b'e' | b'E' | b'y' | b'Y' | b't' | b'T' | b'1'), _) => Ok(true),
+        (Some(b'd' | b'D' | b'n' | b'N' | b'f' | b'F' | b'0'), _) => Ok(false),
+        (Some(b'o' | b'O'), Some(b'n' | b'N')) => Ok(true),
+        (Some(b'o' | b'O'), Some(b'f' | b'F')) => Ok(false),
+        _ => Err(FsError::InvalidData),
+    }
+}
+
+/// `sscanf(buf, "%u", &input) == 1`: white space, then decimal digits
+/// (no sign), truncated to 32 bits as the conversion stores them.
+pub(crate) fn scan_uint(data: &[u8]) -> Option<u32> {
+    let start = data
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'))?;
+    let rest = &data[start..];
+    let n = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    if n == 0 {
+        return None;
+    }
+    let v = rest[..n].iter().fold(0u64, |v, &d| {
+        v.wrapping_mul(10).wrapping_add(u64::from(d - b'0'))
+    });
+    Some(v as u32)
+}
+
+/// `kstrtoul` with base 0, and `kstrtouint`: a number and no more than a newline
+/// after it. `0x` makes it hexadecimal, a leading 0 octal.
+pub(crate) fn kstrtoul(data: &[u8]) -> Result<u64, FsError> {
+    let text = core::str::from_utf8(data).map_err(|_| FsError::InvalidData)?;
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let text = text.strip_prefix('+').unwrap_or(text);
+    let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"));
+    let (digits, base) = match (hex, text.strip_prefix('0')) {
+        (Some(digits), _) => (digits, 16),
+        (None, Some(digits)) if !digits.is_empty() => (digits, 8),
+        _ => (text, 10),
+    };
+    if digits.starts_with(['+', '-']) {
+        return Err(FsError::InvalidData);
+    }
+    u64::from_str_radix(digits, base).map_err(|_| FsError::InvalidData)
+}
+
+/// `kstrtouint` with base 0.
+pub(crate) fn kstrtouint(data: &[u8]) -> Result<u32, FsError> {
+    u32::try_from(kstrtoul(data)?).map_err(|_| FsError::OutOfRange)
+}
+
+/// The errno of a refused cpufreq store: `-EBUSY`, `-EOPNOTSUPP`, `-EIO`
+/// for an access to the hardware that failed, else `-EINVAL`.
+pub(crate) fn store_error(error: CpuFreqError) -> FsError {
+    match error {
+        CpuFreqError::Busy => FsError::Busy,
+        CpuFreqError::Unsupported => FsError::OperationNotSupported,
+        CpuFreqError::RequestGp
+        | CpuFreqError::EnableGp
+        | CpuFreqError::CapabilitiesGp
+        | CpuFreqError::Io => FsError::Io(narf_block::BlockError::IOError),
+        _ => FsError::InvalidData,
+    }
 }

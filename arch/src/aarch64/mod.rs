@@ -4,6 +4,7 @@
 
 //! aarch64 arch backend.
 
+pub mod amu;
 pub mod asm;
 pub mod brbe;
 pub mod bti;

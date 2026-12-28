@@ -36,6 +36,8 @@ pub mod autosleep;
 pub mod battery;
 pub mod battery_quirks;
 pub mod button;
+pub mod cppc_acpi;
+pub mod cppc_cpufreq;
 #[cfg(target_arch = "x86_64")]
 pub mod cpu_frequency;
 #[cfg(target_arch = "x86_64")]
@@ -45,6 +47,7 @@ mod cpu_idle_tests;
 mod cpufreq_common;
 pub mod cpufreq_drivers;
 pub mod cpufreq_module_packaging;
+pub mod cpufreq_policy;
 pub mod cpufreq_pss_fallback;
 pub mod cpufreq_scmi_admission;
 mod creator;
@@ -55,6 +58,7 @@ pub mod energy_model;
 pub mod freezer;
 #[cfg(target_arch = "x86_64")]
 pub mod freq_invariance;
+pub mod freq_scale;
 pub mod hibernate;
 pub mod laptop_state;
 pub mod lps0;
@@ -62,6 +66,7 @@ pub mod mem_sleep;
 pub mod monitor;
 pub mod nonboot_cpu;
 pub mod orderly;
+pub mod pcc;
 pub mod pci_acpi;
 pub mod pci_firmware;
 pub mod pci_intx;
@@ -287,11 +292,21 @@ pub fn register_initcalls() {
         energy_model::init();
         InitResult::Ok
     });
-    // After sysfs, which gives the CPUs the capacities of the devicetree.
+    // `cppc_cpufreq_init`, and the policies of whichever cpufreq driver came first.
+    // The others are in drivers/platform: `scmi-cpufreq` binds at Stage::Device, and
+    // `cpufreq-dt` before this. After sysfs, which gives the CPUs the capacities of
+    // the devicetree.
     #[cfg(target_arch = "aarch64")]
-    narf_init::register(Stage::Late, "energy-model-cpus", || {
-        energy_model::register_firmware();
-        InitResult::Ok
+    narf_init::register(Stage::Late, "cpufreq", || {
+        if let Some(madt) = narf_acpi::madt_gic::discovered() {
+            cppc_acpi::discover(&madt);
+            cppc_cpufreq::init_capacities();
+            cppc_cpufreq::register();
+        }
+        match cpufreq_policy::start() {
+            true => InitResult::Ok,
+            false => InitResult::NotPresent,
+        }
     });
     // `pm_debugfs_init`: /sys/kernel/debug/suspend_stats.
     narf_init::register(Stage::Late, "suspend-stats-debugfs", || {

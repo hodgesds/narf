@@ -44,8 +44,9 @@ use narf_filesystem::FsError;
 
 pub use crate::acpi_cpc::{decode_cpc, Cpc, CpcEntry, CpcReg, CppcError, PerfCaps};
 use crate::acpi_cpc::{
-    perf_caps_with, processor_objects, GUARANTEED_PERF, HIGHEST_PERF, LOWEST_PERF,
-    LOW_NON_LINEAR_PERF, NOMINAL_PERF, REFERENCE_PERF,
+    perf_caps_with, processor_objects, CAPABILITY_FILES, CTR_WRAP_TIME, DELIVERED_CTR,
+    GUARANTEED_PERF, HIGHEST_PERF, LOWEST_PERF, LOW_NON_LINEAR_PERF, NOMINAL_PERF, REFERENCE_CTR,
+    REFERENCE_PERF, SPACE_FFH,
 };
 use crate::cppc::{Cap1, MSR_AMD_CPPC_CAP1};
 use crate::cpufreq::{backend, Backend};
@@ -432,14 +433,6 @@ pub fn register_global(cpu_dir: &Arc<Kobject>) {
 
 // ── acpi_cppc ──────────────────────────────────────────────────────
 
-/// `enum cppc_regs`: the positions of the counters.
-const CTR_WRAP_TIME: usize = 10;
-const REFERENCE_CTR: usize = 11;
-const DELIVERED_CTR: usize = 12;
-
-/// The ACPI address space id of functional fixed hardware: MSRs.
-const SPACE_FFH: u8 = 0x7f;
-
 /// `cpc_read` of an FFH register on `MSR_AMD_CPPC_CAP1` (`cpc_read_ffh`: the
 /// masked, shifted MSR field) from the cached CAP1.
 fn read_cap1(reg: CpcReg, cap1: Option<Cap1>) -> Result<u64, CppcError> {
@@ -541,9 +534,6 @@ pub fn perf_ctrs(cpu: usize, cpc: &Cpc) -> Result<PerfFbCtrs, FsError> {
     })
 }
 
-/// One `struct cppc_perf_caps` member.
-type PerfCapsField = fn(&PerfCaps) -> u64;
-
 /// `cpuN/acpi_cppc/` (`cppc_attrs`, `show_cppc_data`: `"%llu\n"`). The
 /// capability values are static, so they are resolved now; an invalid
 /// table reads `-EFAULT` as Linux's. Nothing is registered when a register
@@ -559,21 +549,10 @@ pub fn register_acpi_cppc(
 ) -> bool {
     let caps = match perf_caps(cpc, cap1) {
         Err(CppcError::Unreadable) => return false,
-        Err(CppcError::Invalid) => Err(FsError::BadAddress),
-        Ok(caps) => Ok(caps),
+        caps => caps.map_err(CppcError::errno),
     };
     let dir = get_or_create_child(cpu_kobj, "acpi_cppc");
-    let fields: [(&'static str, PerfCapsField); 8] = [
-        ("reference_perf", |c| c.reference_perf),
-        ("highest_perf", |c| c.highest_perf),
-        ("lowest_perf", |c| c.lowest_perf),
-        ("lowest_nonlinear_perf", |c| c.lowest_nonlinear_perf),
-        ("guaranteed_perf", |c| c.guaranteed_perf),
-        ("nominal_perf", |c| c.nominal_perf),
-        ("nominal_freq", |c| c.nominal_freq),
-        ("lowest_freq", |c| c.lowest_freq),
-    ];
-    for (name, field) in fields {
+    for (name, field) in CAPABILITY_FILES {
         kobject_add_fallible_attr(&dir, name, move || caps.map(|c| format!("{}\n", field(&c))));
     }
     if counter_readable(cpc.regs[DELIVERED_CTR], false)

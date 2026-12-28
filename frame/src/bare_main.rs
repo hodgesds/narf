@@ -3968,6 +3968,12 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         let _ = writeln!(console::Writer, "  acpi: MCFG parse skipped: {e:?}");
                     }
                 }
+                // PCCT: PCC subspaces, for the PCC OpRegion handler and the
+                // registers of the CPPC (Linux `acpi_pcc_probe`).
+                // SAFETY: same validated RSDP.
+                if let Ok(n) = unsafe { narf_acpi::parse_pcct(p) } {
+                    let _ = writeln!(console::Writer, "  acpi: PCCT parsed, {n} subspaces");
+                }
                 let _ = writeln!(console::Writer, "  aml: parsing namespace...");
                 // SAFETY: same validated RSDP.
                 match unsafe { narf_aml::parse_namespace(p) } {
