@@ -60,15 +60,6 @@ impl SackBlock {
         in_left && in_right
     }
 
-    /// The part of `[left, right)` that is in this block.
-    pub fn overlap(&self, left: u32, right: u32) -> Option<SackBlock> {
-        let part = SackBlock {
-            left: seq_max(self.left, left),
-            right: seq_min(self.right, right),
-        };
-        ((part.right.wrapping_sub(part.left) as i32) > 0).then_some(part)
-    }
-
     /// Length of the block in bytes (handles wrap by reading as
     /// a 32-bit subtraction).
     #[inline]

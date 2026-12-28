@@ -122,7 +122,7 @@ struct FragKey {
 #[derive(Debug)]
 struct FragBuf {
     /// The fragments, joined where they touch, by offset.
-    runs: Vec<crate::ip_fragment::Run>,
+    runs: crate::ip_fragment::Runs,
     /// The datagram's length as far as it is known (`q.len`).
     len: usize,
     /// Bytes queued (`q.meat`).
@@ -420,7 +420,7 @@ pub(crate) fn process_fragment_in(
                 frags.mem += mem;
                 frags.by_age.insert(age, key);
                 slot.insert(FragBuf {
-                    runs: Vec::new(),
+                    runs: crate::ip_fragment::Runs::new(),
                     len: 0,
                     meat: 0,
                     nh: 0,
@@ -503,8 +503,8 @@ fn queue_fragment(
     }
     let buf = frags.remove(key)?;
     let mut assembled = Vec::with_capacity(buf.len);
-    for run in &buf.runs {
-        assembled.extend_from_slice(&run.data);
+    for run in buf.runs.values() {
+        assembled.extend_from_slice(run);
     }
     Some((buf.nh, assembled, !buf.csum_none))
 }
