@@ -603,13 +603,19 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
 pub(crate) fn device_up(net_ns_id: u64, iface: &str) {
     use narf_lib::sysctl::ipv6::{device, Key};
     route::device_up(net_ns_id, iface);
-    let kept: Vec<(Ipv6IfAddr, u32)> = ADDRS
-        .of(net_ns_id)
-        .lock()
-        .iter()
-        .filter(|e| e.addr.iface == iface && e.addr.permanent() && !e.noprefixroute)
-        .map(|e| (e.addr.clone(), e.rt_priority))
-        .collect();
+    let addrs = ADDRS.of(net_ns_id);
+    let kept: Vec<(Ipv6IfAddr, u32)> = narf_lib::sync::snapshot_pre_reserved(
+        || addrs.lock(),
+        |addrs| addrs.len(),
+        |addrs, kept| {
+            let of_it = addrs.iter().filter(|e| e.addr.iface == iface);
+            kept.extend(
+                of_it
+                    .filter(|e| e.addr.permanent() && !e.noprefixroute)
+                    .map(|e| (e.addr.clone(), e.rt_priority)),
+            );
+        },
+    );
     for (addr, metric) in &kept {
         // Another address may have brought the same one.
         if prefix_routes(net_ns_id, addr).0.is_some() {
@@ -940,13 +946,15 @@ pub fn list_iface(iface: &str) -> Vec<Ipv6IfAddr> {
 }
 
 pub fn list_iface_in(net_ns_id: u64, iface: &str) -> Vec<Ipv6IfAddr> {
-    ADDRS
-        .of(net_ns_id)
-        .lock()
-        .iter()
-        .filter(|e| e.addr.iface == iface)
-        .map(|e| e.addr.clone())
-        .collect()
+    let addrs = ADDRS.of(net_ns_id);
+    narf_lib::sync::snapshot_pre_reserved(
+        || addrs.lock(),
+        |addrs| addrs.iter().filter(|e| e.addr.iface == iface).count(),
+        |addrs, listed| {
+            let of_it = addrs.iter().filter(|e| e.addr.iface == iface);
+            listed.extend(of_it.map(|e| e.addr.clone()));
+        },
+    )
 }
 
 /// List every address in every interface. Boot-time / diagnostic.
@@ -955,12 +963,12 @@ pub fn list_all() -> Vec<Ipv6IfAddr> {
 }
 
 pub fn list_all_in(net_ns_id: u64) -> Vec<Ipv6IfAddr> {
-    ADDRS
-        .of(net_ns_id)
-        .lock()
-        .iter()
-        .map(|entry| entry.addr.clone())
-        .collect()
+    let addrs = ADDRS.of(net_ns_id);
+    narf_lib::sync::snapshot_pre_reserved(
+        || addrs.lock(),
+        |addrs| addrs.len(),
+        |addrs, listed| listed.extend(addrs.iter().map(|entry| entry.addr.clone())),
+    )
 }
 
 /// The next few addresses of namespace `net_ns_id`, each with its number: behind

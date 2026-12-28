@@ -535,8 +535,11 @@ pub(crate) fn transfer_features(name: &str, lower: &NetIfaceSnapshot) {
 
 /// The kernel's own names of the devices of `port`.
 fn names_on(port: &Port) -> Vec<Arc<str>> {
-    let state = port.state.lock();
-    state.vlans.iter().map(|vlan| vlan.name.clone()).collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || port.state.lock(),
+        |state| state.vlans.len(),
+        |state, names| names.extend(state.vlans.iter().map(|vlan| vlan.name.clone())),
+    )
 }
 
 /// `macvlan_device_event`.

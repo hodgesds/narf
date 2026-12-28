@@ -188,11 +188,11 @@ pub(crate) fn by_name(name: &str) -> Option<TcbArc<MacsecDev>> {
 }
 /// `macsec_data_rcu(real_dev)->secys`.
 fn secys_on(real_dev: &str) -> Vec<TcbArc<MacsecDev>> {
-    DEVS.lock()
-        .iter()
-        .filter(|d| d.real_dev == real_dev)
-        .cloned()
-        .collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || DEVS.lock(),
+        |devs| devs.iter().filter(|d| d.real_dev == real_dev).count(),
+        |devs, secys| secys.extend(devs.iter().filter(|d| d.real_dev == real_dev).cloned()),
+    )
 }
 /// Every MACsec device, in creation order (tests).
 #[cfg(any(test, feature = "kernel-test"))]

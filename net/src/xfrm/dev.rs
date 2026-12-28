@@ -410,7 +410,11 @@ pub fn netns_exit(net_ns_id: u64) {
     if COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let devs: Vec<XfrmIf> = DEVS.lock().iter().cloned().collect();
+    let devs: Vec<XfrmIf> = narf_lib::sync::snapshot_pre_reserved(
+        || DEVS.lock(),
+        |devs| devs.len(),
+        |devs, all| all.extend(devs.iter().cloned()),
+    );
     for d in devs {
         let Some(dev) = crate::iface::lookup_uid(d.uid) else {
             continue;

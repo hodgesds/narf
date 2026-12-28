@@ -893,6 +893,7 @@ impl TlsDevCtx {
     /// offload and leaves as is. `Err`: drop it (its record was already
     /// acknowledged; TCP retransmits what still matters).
     pub fn sw_fallback(&self, seq: u32, payload: &[u8]) -> Result<Option<Vec<u8>>, i32> {
+        let mut out = payload.to_vec();
         let g = self.tx.lock();
         let tx = g.as_ref().ok_or(errno::EINVAL as i32)?;
         let einval = errno::EINVAL as i32;
@@ -906,7 +907,6 @@ impl TlsDevCtx {
             }
             return Err(einval);
         }
-        let mut out = payload.to_vec();
         let end = seq.wrapping_add(payload.len() as u32);
         let mut at = seq;
         while before(at, end) {

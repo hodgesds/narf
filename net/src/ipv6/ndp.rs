@@ -441,12 +441,14 @@ pub fn neigh_list() -> Vec<Neigh> {
 /// somebody has looked since.
 pub fn neigh_list_in(net_ns_id: u64) -> Vec<Neigh> {
     let now = now_ns();
-    NEIGH
-        .lock()
-        .iter()
-        .filter(|e| e.net_ns_id == net_ns_id)
-        .map(|e| e.shown(now))
-        .collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || NEIGH.lock(),
+        |neighs| neighs.len(),
+        |neighs, listed| {
+            let here = neighs.iter().filter(|e| e.net_ns_id == net_ns_id);
+            listed.extend(here.map(|e| e.shown(now)));
+        },
+    )
 }
 
 /// The next few of [`neigh_list_in`], each with its number: behind the one with
@@ -620,12 +622,14 @@ pub fn routers() -> Vec<DefaultRouter> {
 }
 
 pub fn routers_in(net_ns_id: u64) -> Vec<DefaultRouter> {
-    ROUTERS
-        .lock()
-        .iter()
-        .filter(|e| e.net_ns_id == net_ns_id)
-        .map(|e| e.router.clone())
-        .collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || ROUTERS.lock(),
+        |routers| routers.len(),
+        |routers, listed| {
+            let here = routers.iter().filter(|e| e.net_ns_id == net_ns_id);
+            listed.extend(here.map(|e| e.router.clone()));
+        },
+    )
 }
 
 fn router_upsert_in(net_ns_id: u64, r: DefaultRouter) {

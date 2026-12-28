@@ -1470,12 +1470,11 @@ fn on_real(uid: DevUid) -> Vec<Vlan> {
     if !active() {
         return Vec::new();
     }
-    VLANS
-        .lock()
-        .iter()
-        .filter(|v| v.real_uid == uid)
-        .cloned()
-        .collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || VLANS.lock(),
+        |vlans| vlans.iter().filter(|v| v.real_uid == uid).count(),
+        |vlans, on_it| on_it.extend(vlans.iter().filter(|v| v.real_uid == uid).cloned()),
+    )
 }
 
 /// `vlan_device_event` NETDEV_UP / NETDEV_DOWN on the real device `name`
@@ -1954,11 +1953,15 @@ pub fn proc_config_show(net_ns_id: u64) -> String {
             .copied()
             .unwrap_or("UNKNOWN")
     );
-    let mut devs: Vec<(u32, Arc<str>, u16, Arc<str>)> = VLANS
-        .lock()
-        .iter()
-        .map(|v| (String::from(v.name.as_str()), v.vid, v.real_uid))
-        .collect::<Vec<_>>()
+    let vlans = narf_lib::sync::snapshot_pre_reserved(
+        || VLANS.lock(),
+        |vlans| vlans.len(),
+        |vlans, all| {
+            let vlans = vlans.iter();
+            all.extend(vlans.map(|v| (String::from(v.name.as_str()), v.vid, v.real_uid)));
+        },
+    );
+    let mut devs: Vec<(u32, Arc<str>, u16, Arc<str>)> = vlans
         .into_iter()
         .filter_map(|(name, vid, real)| {
             let dev = iface::lookup(&name).filter(|d| d.net_ns_id == net_ns_id)?;

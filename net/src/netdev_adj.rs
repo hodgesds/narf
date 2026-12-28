@@ -333,12 +333,12 @@ pub fn sysfs_links(name: &str) -> Vec<(String, String)> {
     let Some(dev) = crate::iface::lookup(name) else {
         return links;
     };
-    let (upper, lower) = {
-        let g = GRAPH.lock();
-        let upper = list(&g, dev.uid, true).to_vec();
-        (upper, list(&g, dev.uid, false).to_vec())
-    };
-    for (prefix, adjacent) in [("upper", upper), ("lower", lower)] {
+    for (prefix, up) in [("upper", true), ("lower", false)] {
+        let adjacent = narf_lib::sync::snapshot_pre_reserved(
+            || GRAPH.lock(),
+            |graph| list(graph, dev.uid, up).len(),
+            |graph, adjacent| adjacent.extend_from_slice(list(graph, dev.uid, up)),
+        );
         for a in adjacent {
             let Some(other) = crate::iface::lookup_uid(a.uid) else {
                 continue;

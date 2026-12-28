@@ -701,27 +701,35 @@ pub fn list_all() -> Vec<Route> {
 }
 
 pub fn list_all_in(net_ns_id: u64) -> Vec<Route> {
-    ROUTES
-        .of(net_ns_id)
-        .lock()
-        .routes()
-        .map(|entry| entry.route.clone())
-        .collect()
+    let routes = ROUTES.of(net_ns_id);
+    narf_lib::sync::snapshot_pre_reserved(
+        || routes.lock(),
+        |tables| tables.len(),
+        |tables, listed| listed.extend(tables.routes().map(|entry| entry.route.clone())),
+    )
 }
 
 /// The routes of the main table to exactly `prefix/prefix_len`, but for those
 /// that refuse their packets.
 pub(crate) fn list_prefix_in(net_ns_id: u64, prefix: &[u8; 16], prefix_len: u8) -> Vec<Route> {
     let routes = ROUTES.of(net_ns_id);
-    let tables = routes.lock();
-    let g = &tables.main;
-    let Some(node) = g.find(key(prefix), prefix_len) else {
-        return Vec::new();
-    };
-    let held = g.items(node).iter();
-    held.filter(|entry| entry.route.prefix == *prefix && refusal(entry.kind).is_none())
-        .map(|entry| entry.route.clone())
-        .collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || routes.lock(),
+        |tables| {
+            let node = tables.main.find(key(prefix), prefix_len);
+            node.map_or(0, |node| tables.main.items(node).len())
+        },
+        |tables, listed| {
+            let Some(node) = tables.main.find(key(prefix), prefix_len) else {
+                return;
+            };
+            let held = tables.main.items(node).iter();
+            listed.extend(
+                held.filter(|entry| entry.route.prefix == *prefix && refusal(entry.kind).is_none())
+                    .map(|entry| entry.route.clone()),
+            );
+        },
+    )
 }
 
 /// How many routes and rules namespace `net_ns_id` has.
@@ -792,33 +800,36 @@ pub fn snapshot() -> Vec<Ipv6RouteSnapshot> {
 
 pub fn snapshot_in(net_ns_id: u64) -> Vec<Ipv6RouteSnapshot> {
     let routes = ROUTES.of(net_ns_id);
-    let g = routes.lock();
-    let mut out = Vec::with_capacity(g.len());
-    for entry in g.routes() {
-        let r = &entry.route;
-        let gateway = r.gateway.unwrap_or([0u8; 16]);
-        let mut flags: u32 = if refusal(entry.kind).is_some() {
-            0x0020_0200 // RTF_NONEXTHOP | RTF_REJECT
-        } else {
-            0x0001 // RTF_UP
-        };
-        if r.gateway.is_some() {
-            flags |= 0x0002; // RTF_GATEWAY
-        }
-        out.push(Ipv6RouteSnapshot {
-            dst: r.prefix,
-            dst_prefix_len: r.prefix_len,
-            src: [0u8; 16],
-            src_prefix_len: 0,
-            gateway,
-            metric: r.metric,
-            refcnt: 0,
-            use_count: 0,
-            flags,
-            iface: r.iface.clone(),
-        });
+    narf_lib::sync::snapshot_pre_reserved(
+        || routes.lock(),
+        |tables| tables.len(),
+        |tables, out| out.extend(tables.routes().map(snapshot_of)),
+    )
+}
+
+fn snapshot_of(entry: &NamespacedRoute) -> Ipv6RouteSnapshot {
+    let r = &entry.route;
+    let gateway = r.gateway.unwrap_or([0u8; 16]);
+    let mut flags: u32 = if refusal(entry.kind).is_some() {
+        0x0020_0200 // RTF_NONEXTHOP | RTF_REJECT
+    } else {
+        0x0001 // RTF_UP
+    };
+    if r.gateway.is_some() {
+        flags |= 0x0002; // RTF_GATEWAY
     }
-    out
+    Ipv6RouteSnapshot {
+        dst: r.prefix,
+        dst_prefix_len: r.prefix_len,
+        src: [0u8; 16],
+        src_prefix_len: 0,
+        gateway,
+        metric: r.metric,
+        refcnt: 0,
+        use_count: 0,
+        flags,
+        iface: r.iface.clone(),
+    }
 }
 
 /// Walk routes and drop any whose deadline has elapsed. Returns whether a
@@ -1187,14 +1198,19 @@ pub(crate) fn redirect_in(
                 let g = tables.table(id)?;
                 let mut up = g.longest(key(&dst));
                 while let Some(node) = up {
-                    routers.extend(
-                        g.items(node)
-                            .iter()
-                            .map(|r| &r.route)
-                            .filter(|r| r.iface == iface)
-                            .filter(|r| r.valid_deadline_ns == 0 || now < r.valid_deadline_ns)
-                            .filter_map(|r| r.gateway),
-                    );
+                    let gateways = g
+                        .items(node)
+                        .iter()
+                        .map(|r| &r.route)
+                        .filter(|r| r.iface == iface)
+                        .filter(|r| r.valid_deadline_ns == 0 || now < r.valid_deadline_ns)
+                        .filter_map(|r| r.gateway);
+                    for gateway in gateways {
+                        // Without memory for more it is no router's word.
+                        if routers.try_reserve(1).is_ok() {
+                            routers.push(gateway);
+                        }
+                    }
                     up = g.shorter(node);
                 }
                 None

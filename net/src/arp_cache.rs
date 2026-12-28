@@ -853,7 +853,11 @@ pub fn take_pending(net_ns_id: u64, iface_name: &str, ip: [u8; 4]) -> Vec<NeighC
 
 /// The neighbours with transmits queued, once each.
 pub fn pending_neighbours() -> Vec<(u64, String, [u8; 4])> {
-    PENDING.lock().queues.keys().cloned().collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || PENDING.lock(),
+        |pending| pending.queues.len(),
+        |pending, listed| listed.extend(pending.queues.keys().cloned()),
+    )
 }
 
 /// End the resolution of a neighbour that lost its queue to

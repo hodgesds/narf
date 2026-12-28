@@ -283,14 +283,21 @@ fn neigh_del_timer(name: &str, ip: [u8; 4]) {
 /// Out of line: `iface::unregister` is on a deep device teardown path.
 #[inline(never)]
 pub(crate) fn neigh_del_timers_on(name: &str) {
-    let gone: alloc::vec::Vec<alloc::sync::Arc<NeighTimer>> = {
-        let mut m = NEIGH_TIMERS.lock();
-        let keys: alloc::vec::Vec<NeighKey> =
-            m.keys().filter(|(n, _)| n == name).cloned().collect();
-        keys.iter().filter_map(|k| m.remove(k)).collect()
-    };
-    for nt in gone {
-        neigh_timer_stop(nt);
+    /// So many are taken with the lock over the timers held.
+    const TAKEN: usize = 32;
+    loop {
+        let gone: alloc::vec::Vec<alloc::sync::Arc<NeighTimer>> = {
+            let mut m = NEIGH_TIMERS.lock();
+            let on_it = m.keys().filter(|(n, _)| n == name).take(TAKEN);
+            let keys: alloc::vec::Vec<NeighKey> = on_it.cloned().collect();
+            keys.iter().filter_map(|k| m.remove(k)).collect()
+        };
+        if gone.is_empty() {
+            return;
+        }
+        for nt in gone {
+            neigh_timer_stop(nt);
+        }
     }
 }
 
@@ -360,8 +367,11 @@ fn neigh_timer_handler(nt: &alloc::sync::Arc<NeighTimer>) {
 /// Run every neighbour timer's handler now, whatever its deadline (tests
 /// that drive ARP time by hand; normal operation runs each from its timer).
 pub fn neigh_tick() {
-    let all: alloc::vec::Vec<alloc::sync::Arc<NeighTimer>> =
-        NEIGH_TIMERS.lock().values().cloned().collect();
+    let all: alloc::vec::Vec<alloc::sync::Arc<NeighTimer>> = narf_lib::sync::snapshot_pre_reserved(
+        || NEIGH_TIMERS.lock(),
+        |timers| timers.len(),
+        |timers, all| all.extend(timers.values().cloned()),
+    );
     for nt in all {
         neigh_timer_handler(&nt);
     }

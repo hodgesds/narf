@@ -628,11 +628,14 @@ fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
 /// moves to another namespace, goes with it (`vxlan_handle_lowerdev_unregister`).
 fn vxlan_netdevice_event(event: u32, info: &NetdevNotifierInfo<'_>) -> i32 {
     if event == netdev_notifier::NETDEV_UNREGISTER && active() {
-        let names: Vec<String> = {
-            let devs = DEVS.lock();
-            let on_it = devs.iter().filter(|d| d.link == info.dev.uid);
-            on_it.map(|d| String::from(d.name.as_str())).collect()
-        };
+        let names: Vec<String> = narf_lib::sync::snapshot_pre_reserved(
+            || DEVS.lock(),
+            |devs| devs.len(),
+            |devs, names| {
+                let on_it = devs.iter().filter(|d| d.link == info.dev.uid);
+                names.extend(on_it.map(|d| String::from(d.name.as_str())));
+            },
+        );
         for name in names {
             if let Some(dev) = iface::lookup(&name) {
                 rtmsg_ifinfo(dev.net_ns_id, &name, RTM_DELLINK);
@@ -670,11 +673,14 @@ fn vxlan_dellink(name: &str) -> Result<(), i32> {
 /// `vxlan_exit_rtnl`: the devices that send in network namespace `net_ns_id`
 /// go with it, wherever they are.
 pub(crate) fn netns_exit(net_ns_id: u64) {
-    let names: Vec<String> = {
-        let devs = DEVS.lock();
-        let here = devs.iter().filter(|d| d.net_ns_id == net_ns_id);
-        here.map(|d| String::from(d.name.as_str())).collect()
-    };
+    let names: Vec<String> = narf_lib::sync::snapshot_pre_reserved(
+        || DEVS.lock(),
+        |devs| devs.len(),
+        |devs, names| {
+            let here = devs.iter().filter(|d| d.net_ns_id == net_ns_id);
+            names.extend(here.map(|d| String::from(d.name.as_str())));
+        },
+    );
     for name in names {
         if let Some(dev) = iface::lookup(&name) {
             rtmsg_ifinfo(dev.net_ns_id, &name, RTM_DELLINK);
@@ -949,11 +955,16 @@ pub fn vxlan_tick(now_ms: u64) {
     if !active() {
         return;
     }
-    let tables: Vec<_> = DEVS
-        .lock()
-        .iter()
-        .map(|d| (d.fdb.clone(), u64::from(d.params.ageing) * 1000))
-        .collect();
+    let tables = narf_lib::sync::snapshot_pre_reserved(
+        || DEVS.lock(),
+        |devs| devs.len(),
+        |devs, tables| {
+            let of_each = devs
+                .iter()
+                .map(|d| (d.fdb.clone(), u64::from(d.params.ageing) * 1000));
+            tables.extend(of_each);
+        },
+    );
     for (fdb, ageing_ms) in tables {
         fdb.age(now_ms, ageing_ms);
     }

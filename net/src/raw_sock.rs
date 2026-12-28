@@ -841,7 +841,15 @@ impl PacketSock {
             }
             return;
         }
-        let data = skb.frame[data_off..data_off + snaplen].to_vec();
+        // `skb_clone` with GFP_ATOMIC: without memory the packet is lost.
+        let mut data = Vec::new();
+        if data.try_reserve_exact(snaplen).is_err() {
+            if !spkt {
+                self.tp_drops.fetch_add(1, Ordering::AcqRel);
+            }
+            return;
+        }
+        data.extend_from_slice(&skb.frame[data_off..data_off + snaplen]);
         let mut addr = [0u8; 8];
         // `dev_parse_header` → `eth_header_parse`: the source MAC.
         if dev.hatype != ARPHRD_IEEE80211_RADIOTAP {
@@ -1392,17 +1400,23 @@ enum Hook {
 /// own (`dev->ptype_all` / `dev->ptype_specific`). Sockets and fanout
 /// groups share the lists.
 fn ptype_list(net_ns_id: u64, dev: Option<u32>, matches: impl Fn(u16) -> bool) -> Vec<Hook> {
-    let mut list: Vec<(u64, Hook)> = SKLIST
-        .lock()
-        .iter()
-        .filter(|s| s.net_ns_id == net_ns_id)
-        .filter_map(|s| {
-            let g = s.inner.lock();
-            // A fanout member's own hook is off the lists; its group's is on.
-            (g.running && g.fanout.is_none() && g.bound_dev == dev && matches(g.num))
-                .then(|| (g.hook_seq, Hook::Sock(s.clone())))
-        })
-        .collect();
+    let hook_seq = |s: &PacketSock| {
+        if s.net_ns_id != net_ns_id {
+            return None;
+        }
+        let g = s.inner.lock();
+        // A fanout member's own hook is off the lists; its group's is on.
+        (g.running && g.fanout.is_none() && g.bound_dev == dev && matches(g.num))
+            .then_some(g.hook_seq)
+    };
+    let mut list: Vec<(u64, Hook)> = narf_lib::sync::snapshot_pre_reserved(
+        || SKLIST.lock(),
+        |socks| socks.iter().filter(|s| hook_seq(s).is_some()).count(),
+        |socks, list| {
+            let hooks = socks.iter().filter_map(|s| Some((hook_seq(s)?, s)));
+            list.extend(hooks.map(|(seq, s)| (seq, Hook::Sock(s.clone()))));
+        },
+    );
     {
         let all = FANOUTS.lock();
         for f in all.iter() {
@@ -1729,12 +1743,11 @@ fn netdev_event_inner(
     let live_dev = cleanup_dev
         .cloned()
         .or_else(|| dev_by_index(net_ns_id, ifindex));
-    let socks: Vec<Arc<PacketSock>> = SKLIST
-        .lock()
-        .iter()
-        .filter(|s| s.net_ns_id == net_ns_id)
-        .cloned()
-        .collect();
+    let socks: Vec<Arc<PacketSock>> = narf_lib::sync::snapshot_pre_reserved(
+        || SKLIST.lock(),
+        |socks| socks.len(),
+        |socks, here| here.extend(socks.iter().filter(|s| s.net_ns_id == net_ns_id).cloned()),
+    );
     for sock in socks {
         let mut g = sock.inner.lock();
         let removed = if event == NetdevEvent::Unregister {
@@ -1810,27 +1823,30 @@ pub fn snapshot() -> Vec<RawSocketSnapshot> {
 
 #[must_use]
 pub fn snapshot_in(net_ns_id: u64) -> Vec<RawSocketSnapshot> {
-    SKLIST
-        .lock()
-        .iter()
-        .filter(|s| s.net_ns_id == net_ns_id)
-        .map(|s| {
-            let num = s.inner.lock().num;
-            RawSocketSnapshot {
-                local_addr: [0u8; 4],
-                local_port: 0,
-                remote_addr: [0u8; 4],
-                remote_port: 0,
-                state_code: 0x07,
-                // ETH_P_ALL → 0xFF sentinel: there is no L4 protocol number.
-                protocol: if num == ETH_P_ALL {
-                    0xFF
-                } else {
-                    (num & 0xFF) as u8
-                },
-            }
-        })
-        .collect()
+    let snapshot_of = |s: &Arc<PacketSock>| {
+        let num = s.inner.lock().num;
+        RawSocketSnapshot {
+            local_addr: [0u8; 4],
+            local_port: 0,
+            remote_addr: [0u8; 4],
+            remote_port: 0,
+            state_code: 0x07,
+            // ETH_P_ALL → 0xFF sentinel: there is no L4 protocol number.
+            protocol: if num == ETH_P_ALL {
+                0xFF
+            } else {
+                (num & 0xFF) as u8
+            },
+        }
+    };
+    narf_lib::sync::snapshot_pre_reserved(
+        || SKLIST.lock(),
+        |socks| socks.len(),
+        |socks, listed| {
+            let here = socks.iter().filter(|s| s.net_ns_id == net_ns_id);
+            listed.extend(here.map(snapshot_of));
+        },
+    )
 }
 
 pub(crate) fn remove_namespace(net_ns_id: u64) {
@@ -2138,13 +2154,6 @@ fn fanout_demux_rollover(
     idx
 }
 
-/// A fanout group's members and its classic / eBPF demux programs.
-type FanoutView = (
-    Vec<Arc<PacketSock>>,
-    Option<Arc<cbpf::Program>>,
-    Option<Arc<dyn SkFilterProg>>,
-);
-
 /// `packet_rcv_fanout`: pick one member of `f` for the frame and run its
 /// `packet_rcv`.
 fn packet_rcv_fanout(
@@ -2154,13 +2163,15 @@ fn packet_rcv_fanout(
     hook_dev: u32,
     skb: &Skb<'_>,
 ) {
-    let (arr, prog, ebpf): FanoutView = {
+    // Up to PACKET_FANOUT_MAX of them.
+    let arr: Vec<Arc<PacketSock>> = narf_lib::sync::snapshot_pre_reserved(
+        || f.state.lock(),
+        |st| st.arr.len(),
+        |st, arr| arr.extend(st.arr.iter().filter_map(Weak::upgrade)),
+    );
+    let (prog, ebpf) = {
         let st = f.state.lock();
-        (
-            st.arr.iter().filter_map(Weak::upgrade).collect(),
-            st.prog.clone(),
-            st.ebpf.clone(),
-        )
+        (st.prog.clone(), st.ebpf.clone())
     };
     let num = arr.len();
     if dev.net_ns_id != f.net_ns_id || num == 0 {

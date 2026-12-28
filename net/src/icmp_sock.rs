@@ -1024,6 +1024,7 @@ fn handle_echo_reply(net_ns_id: u64, src_ip: [u8; 4], icmp_body: &[u8], meta: Ec
         return;
     };
 
+    let payload = icmp_body[ICMP_ECHO_HDR_LEN..].to_vec();
     {
         let mut rx = sock.rx.lock();
         if rx.rmem >= sock.rcvbuf.load(Ordering::Relaxed) {
@@ -1032,7 +1033,7 @@ fn handle_echo_reply(net_ns_id: u64, src_ip: [u8; 4], icmp_body: &[u8], meta: Ec
         let reply = EchoReply {
             seq,
             peer: src_ip,
-            payload: icmp_body[ICMP_ECHO_HDR_LEN..].to_vec(),
+            payload,
             rx: EchoRxMeta {
                 tstamp_ns: crate::sock_tstamp::now_real_ns(),
                 hwtstamp_ns: crate::sock_tstamp::current_rx_hwtstamp(),

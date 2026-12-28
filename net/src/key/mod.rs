@@ -184,12 +184,15 @@ static SOCKS: IrqSafeSpinLock<TcbVec<Weak<PfkeySock>>> = IrqSafeSpinLock::new(Tc
 
 /// The live PF_KEY sockets of `net_ns_id`.
 fn socks_in(net_ns_id: u64) -> Vec<Arc<PfkeySock>> {
-    let mut v = SOCKS.lock();
-    v.retain(|w| w.strong_count() != 0);
-    v.iter()
-        .filter_map(Weak::upgrade)
-        .filter(|s| s.net_ns_id == net_ns_id)
-        .collect()
+    SOCKS.lock().retain(|w| w.strong_count() != 0);
+    let mut live: Vec<Arc<PfkeySock>> = narf_lib::sync::snapshot_pre_reserved(
+        || SOCKS.lock(),
+        |socks| socks.len(),
+        |socks, live| live.extend(socks.iter().filter_map(Weak::upgrade)),
+    );
+    // Without the lock: this may drop a socket's last reference.
+    live.retain(|s| s.net_ns_id == net_ns_id);
+    live
 }
 
 /// `pfkey_broadcast`: deliver `msg` to the sockets of `net_ns_id` that
@@ -325,13 +328,14 @@ impl PfkeySock {
     /// `pfkey_broadcast_one`: queue `msg` unless the receive buffer is
     /// already over `sk_rcvbuf` (`-ENOBUFS`).
     fn deliver(&self, msg: &[u8]) -> Result<(), i32> {
+        let message = msg.to_vec();
         {
             let mut g = self.inner.lock();
             if g.rmem > g.rcvbuf {
                 return Err(ENOBUFS);
             }
             g.rmem += truesize(msg.len());
-            g.queue.push_back(msg.to_vec());
+            g.queue.push_back(message);
             // `sk->sk_data_ready`: the level under the queue lock, so a
             // concurrent receive cannot leave POLL_IN set on an empty queue.
             self.readiness.set(POLL_IN, 0);

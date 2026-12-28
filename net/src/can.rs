@@ -589,7 +589,11 @@ pub fn unregister_device(name: &str) -> bool {
 
 /// Every registered CAN device.
 pub fn devices() -> Vec<CanDeviceInfo> {
-    DEVICES.lock().iter().map(DeviceEntry::info).collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || DEVICES.lock(),
+        |devices| devices.len(),
+        |devices, infos| infos.extend(devices.iter().map(DeviceEntry::info)),
+    )
 }
 
 /// One device by its number in the initial network namespace.
@@ -1686,10 +1690,13 @@ fn bcm_has_timer(state: &BcmState) -> bool {
 /// Flow-control / consecutive-frame timeout (`N_Bs`/`N_Cr`
 /// in ISO 15765-2; Linux uses one second).
 const ISOTP_TIMEOUT_NS: u64 = 1_000_000_000;
-/// Allocation bound for one ISO-TP payload. The wire format
-/// (FD escape length) admits far more; Linux bounds it by
-/// socket buffer allocation failure instead.
-const ISOTP_MAX_PAYLOAD: usize = 0x00ff_ffff;
+/// `max_pdu_size` as it is unless the module is told otherwise
+/// (`DEFAULT_MAX_PDU_SIZE`): the longest message sent or
+/// received. The wire format (FD escape length) admits far more.
+const ISOTP_MAX_PAYLOAD: usize = 8300;
+/// How many consecutive frames are built at once, with the
+/// socket's lock held. The timer goes on with the others.
+const ISOTP_BURST: usize = 64;
 
 struct IsotpTx {
     data: Vec<u8>,
@@ -1803,6 +1810,10 @@ fn isotp_tx_pump(state: &mut IsotpState, now: u64) -> Vec<CanFrame> {
             }
             if !frames.is_empty() && tx.stmin_ns > 0 {
                 tx.deadline = Some(now.saturating_add(tx.stmin_ns));
+                break;
+            }
+            if frames.len() >= ISOTP_BURST {
+                tx.deadline = Some(now);
                 break;
             }
             let take = capacity.min(tx.data.len() - tx.offset);
@@ -2180,6 +2191,9 @@ const J1939_HOLD_TIMEOUT_NS: u64 = 550_000_000;
 /// `J1939_MAX_TP_PACKET_SIZE`: longer messages take the
 /// extended protocol.
 const J1939_MAX_TP: usize = 255 * 7;
+/// The longest message taken. The wire format has room for
+/// 7 * 0xffffff bytes.
+const J1939_MAX_PAYLOAD: usize = 0x00ff_ffff;
 // `enum j1939_xtp_abort`.
 const J1939_ABORT_BUSY: u8 = 1;
 const J1939_ABORT_RESOURCE: u8 = 2;
@@ -2494,6 +2508,13 @@ impl J1939State {
 impl CanSock {
     fn j1939_send(&self, buf: &[u8], addr: Option<CanAddr>) -> Result<usize, i32> {
         let now = now_ns();
+        // What a transfer sends from, copied before the lock.
+        let mut long = Vec::new();
+        if buf.len() > CAN_MAX_DLEN {
+            long.try_reserve_exact(buf.len())
+                .map_err(|_| errno::ENOBUFS)?;
+            long.extend_from_slice(buf);
+        }
         let (ifindex, frame, session_started) = {
             let mut inner = self.inner.lock();
             if inner.released {
@@ -2589,7 +2610,7 @@ impl CanSock {
                     if bam && etp {
                         return Err(errno::EMSGSIZE);
                     }
-                    if buf.len() > ISOTP_MAX_PAYLOAD {
+                    if buf.len() > J1939_MAX_PAYLOAD {
                         return Err(errno::EMSGSIZE);
                     }
                     let packets = j1939_packets(buf.len());
@@ -2623,7 +2644,7 @@ impl CanSock {
                         pgn,
                         dest_addr,
                         src_addr,
-                        data: buf.to_vec(),
+                        data: long,
                         next_packet: 1,
                         block_start: 1,
                         block_remaining: None,
@@ -2887,7 +2908,7 @@ fn j1939_offer(state: &mut J1939State, ifindex: u32, frame: &CanFrame, now: u64)
                     // sizes.
                     let refused = if total <= CAN_MAX_DLEN || etp != (total > J1939_MAX_TP) {
                         Some(J1939_ABORT_FAULT)
-                    } else if total > ISOTP_MAX_PAYLOAD {
+                    } else if total > J1939_MAX_PAYLOAD {
                         Some(J1939_ABORT_RESOURCE)
                     } else {
                         None
@@ -2991,6 +3012,7 @@ fn j1939_offer(state: &mut J1939State, ifindex: u32, frame: &CanFrame, now: u64)
                             J1939_TP_TIMEOUT_NS
                         }));
                     }
+                    actions.reserve_exact(frames.len());
                     for frame in frames {
                         actions.push((ifindex, frame, None));
                     }
@@ -3132,6 +3154,23 @@ fn j1939_offer(state: &mut J1939State, ifindex: u32, frame: &CanFrame, now: u64)
                 return (actions, messages, err_messages, pending_error);
             }
             let take = (payload.len() - 1).min(session.total - session.data.len());
+            // Bytes that came, not those that were announced: one
+            // frame asks for no more memory than it has data.
+            if session.data.try_reserve(take).is_err() {
+                let session = state.rx.remove(index);
+                if let Some(dest) = local.filter(|_| !session.bam) {
+                    let refusal = j1939_abort(
+                        state.prio,
+                        etp,
+                        src_addr,
+                        dest,
+                        J1939_ABORT_RESOURCE,
+                        session.pgn,
+                    );
+                    actions.push((ifindex, refusal, None));
+                }
+                return (actions, messages, err_messages, pending_error);
+            }
             session.data.extend_from_slice(&payload[1..1 + take]);
             session.next_packet += 1;
             session.since_cts += 1;
@@ -3806,9 +3845,12 @@ static NEXT_SOCK_ID: AtomicU64 = AtomicU64::new(1);
 static SOCKS: IrqSafeSpinLock<TcbVec<Weak<CanSock>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 fn live_socks() -> Vec<Arc<CanSock>> {
-    let mut socks = SOCKS.lock();
-    socks.retain(|w| w.strong_count() != 0);
-    socks.iter().filter_map(Weak::upgrade).collect()
+    SOCKS.lock().retain(|w| w.strong_count() != 0);
+    narf_lib::sync::snapshot_pre_reserved(
+        || SOCKS.lock(),
+        |socks| socks.len(),
+        |socks, live| live.extend(socks.iter().filter_map(Weak::upgrade)),
+    )
 }
 
 impl CanSock {
@@ -5265,4 +5307,41 @@ mod kernel_smoke {
         }
     }
     kernel_test_in!("net/can", smoke_can_sockets_lose_a_device_that_moves);
+
+    /// A receiver that asks for no pause gets a long message in pieces that are
+    /// small enough to be built with the socket's lock held.
+    fn smoke_isotp_sends_a_long_message_in_bursts() -> TestResult {
+        let total = 4095;
+        let mut state = IsotpState {
+            bound: Some(CanAddr::default()),
+            ..IsotpState::default()
+        };
+        state.tx = Some(IsotpTx {
+            data: alloc::vec![0x5a; total],
+            offset: 6,
+            seq: 1,
+            block_remaining: None,
+            stmin_ns: 0,
+            wait_fc: false,
+            deadline: None,
+        });
+        let mut sent = 6;
+        while let Some(tx) = &mut state.tx {
+            tx.deadline = None;
+            let frames = isotp_tx_pump(&mut state, 5);
+            if frames.is_empty() || frames.len() > ISOTP_BURST {
+                return TestResult::Fail("a burst has too few or too many frames");
+            }
+            sent += frames.iter().map(|f| usize::from(f.len) - 1).sum::<usize>();
+            let waits = state.tx.as_ref().map(|tx| tx.deadline);
+            if waits.is_some_and(|deadline| deadline != Some(5)) {
+                return TestResult::Fail("nothing goes on with the rest");
+            }
+        }
+        if sent != total {
+            return TestResult::Fail("the message was not sent whole");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/can", smoke_isotp_sends_a_long_message_in_bursts);
 }

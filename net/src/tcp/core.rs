@@ -1502,8 +1502,8 @@ impl Tcb {
 const TCB_SHARDS: usize = 32;
 
 #[allow(clippy::type_complexity)]
-static TCB_TABLE: [IrqSafeSpinLock<Option<TcbMap<u32, Arc<IrqSafeSpinLock<Tcb>>>>>; TCB_SHARDS] =
-    [const { IrqSafeSpinLock::new(None) }; TCB_SHARDS];
+type TcbShard = IrqSafeSpinLock<Option<TcbMap<u32, Arc<IrqSafeSpinLock<Tcb>>>>>;
+static TCB_TABLE: [TcbShard; TCB_SHARDS] = [const { IrqSafeSpinLock::new(None) }; TCB_SHARDS];
 
 #[inline]
 fn tcb_shard(id: u32) -> usize {
@@ -1713,20 +1713,20 @@ fn listen_index6_group(
     dst: [u8; 16],
     port: u16,
 ) -> alloc::vec::Vec<Arc<IrqSafeSpinLock<Tcb>>> {
-    let mut out = Vec::new();
-    let index = LISTEN_INDEX6.lock();
-    let Some(map) = index.as_ref() else {
-        return out;
-    };
-    if let Some(group) = map.get(&(net_ns_id, dst, port)) {
-        out.extend(group.iter().cloned());
-    }
-    if dst != [0; 16] {
-        if let Some(group) = map.get(&(net_ns_id, [0; 16], port)) {
-            out.extend(group.iter().cloned());
-        }
-    }
-    out
+    let keys = [(net_ns_id, dst, port), (net_ns_id, [0; 16], port)];
+    let keys = &keys[usize::from(dst == [0; 16])..];
+    narf_lib::sync::snapshot_pre_reserved(
+        || LISTEN_INDEX6.lock(),
+        |index| {
+            let groups = keys.iter().filter_map(|key| index.as_ref()?.get(key));
+            groups.map(|group| group.len()).sum()
+        },
+        |index, out| {
+            for group in keys.iter().filter_map(|key| index.as_ref()?.get(key)) {
+                out.extend(group.iter().cloned());
+            }
+        },
+    )
 }
 
 fn conn_index_insert(key: ConnKey, oif: u32, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
@@ -1797,21 +1797,22 @@ fn listen_index_group(
     dst: [u8; 4],
     port: u16,
 ) -> alloc::vec::Vec<Arc<IrqSafeSpinLock<Tcb>>> {
-    let mut out: alloc::vec::Vec<Arc<IrqSafeSpinLock<Tcb>>> = alloc::vec::Vec::new();
-    let g = LISTEN_INDEX.lock();
-    let m = match g.as_ref() {
-        Some(m) => m,
-        None => return out,
-    };
-    if let Some(v) = m.get(&(net_ns_id, u32::from_be_bytes(dst), port)) {
-        out.extend(v.iter().cloned());
-    }
-    if dst != [0, 0, 0, 0] {
-        if let Some(v) = m.get(&(net_ns_id, 0u32, port)) {
-            out.extend(v.iter().cloned());
-        }
-    }
-    out
+    let dst = u32::from_be_bytes(dst);
+    let keys = [(net_ns_id, dst, port), (net_ns_id, 0, port)];
+    let keys = &keys[usize::from(dst == 0)..];
+    // Any number of listeners can share a port with SO_REUSEPORT.
+    narf_lib::sync::snapshot_pre_reserved(
+        || LISTEN_INDEX.lock(),
+        |index| {
+            let groups = keys.iter().filter_map(|key| index.as_ref()?.get(key));
+            groups.map(|group| group.len()).sum()
+        },
+        |index, out| {
+            for group in keys.iter().filter_map(|key| index.as_ref()?.get(key)) {
+                out.extend(group.iter().cloned());
+            }
+        },
+    )
 }
 
 /// Internal: register a TCB and return its id.
@@ -2163,6 +2164,19 @@ fn reset_and_remove_child(arc: &Arc<IrqSafeSpinLock<Tcb>>, expected_parent: Opti
     release(id);
 }
 
+/// The connections of one part of [`TCB_TABLE`], in the order of their ids.
+fn connections_of(shard: &TcbShard) -> Vec<Arc<IrqSafeSpinLock<Tcb>>> {
+    narf_lib::sync::snapshot_pre_reserved(
+        || shard.lock(),
+        |table| table.as_ref().map_or(0, |table| table.len()),
+        |table, arcs| {
+            if let Some(table) = table.as_ref() {
+                arcs.extend(table.values().cloned());
+            }
+        },
+    )
+}
+
 /// `inet_csk_listen_stop`'s queue purge: every not-yet-accepted child
 /// of `listen_id` — SYN-RECEIVED, deferred-accept, and accept-queued —
 /// is reset and reaped. Accepted children have `parent_listener`
@@ -2175,11 +2189,7 @@ fn purge_listener_children(listen_id: u32, accept_queue: &[u32]) {
     for shard in TCB_TABLE.iter() {
         // Clone the arcs out under the shard lock; lock TCBs only
         // after dropping it (no shard → TCB nesting).
-        let arcs: Vec<_> = match shard.lock().as_ref() {
-            Some(m) => m.values().cloned().collect(),
-            None => Vec::new(),
-        };
-        for arc in arcs {
+        for arc in connections_of(shard) {
             if arc.lock().parent_listener == Some(listen_id) {
                 children.push(arc);
             }
@@ -2215,7 +2225,12 @@ pub fn remove_tcb(id: u32) {
     let mut purge_children = false;
     if let Some(arc) = lookup_tcb(id) {
         let (ns, ipv6, is_listen, la, la6, lp, ra, ra6, rp) = {
-            let mut t = arc.lock();
+            // Room for its accept queue, made with the lock free.
+            let mut t = narf_lib::sync::lock_with_room(
+                || arc.lock(),
+                &mut accept_queue,
+                |t| t.accept_queue.len(),
+            );
             let was_listen = t.state == TcpState::Listen;
             if was_listen && !t.listen_stopped {
                 // Claim teardown before the purge: a SYN already
@@ -2225,7 +2240,7 @@ pub fn remove_tcb(id: u32) {
                 // not purge again.
                 t.listen_stopped = true;
                 purge_children = true;
-                accept_queue = t.accept_queue.iter().copied().collect();
+                accept_queue.extend(t.accept_queue.iter().copied());
             }
             parent_listener = t.parent_listener;
             syn_charge_taken = core::mem::take(&mut t.in_syn_queue);
@@ -2291,12 +2306,11 @@ pub fn remove_tcb(id: u32) {
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     let mut ids = Vec::new();
     for shard in TCB_TABLE.iter() {
-        if let Some(table) = shard.lock().as_ref() {
-            ids.extend(
-                table
-                    .iter()
-                    .filter_map(|(id, tcb)| (tcb.lock().net_ns_id == net_ns_id).then_some(*id)),
-            );
+        for arc in connections_of(shard) {
+            let t = arc.lock();
+            if t.net_ns_id == net_ns_id {
+                ids.push(t.id);
+            }
         }
     }
     for id in ids {
@@ -6172,13 +6186,22 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                 // Pre-reserved to the segment count: the pushes
                 // below run under the TCB lock and must not grow
                 // the vec there.
-                let mut chunks: Vec<Vec<u8>> =
-                    Vec::with_capacity((remaining.div_ceil(seg_cap.max(1))) as usize);
+                // The copies are made there too: without memory for one,
+                // what was copied before it goes out, as when
+                // `tcp_write_xmit` cannot clone a segment.
+                let mut chunks: Vec<Vec<u8>> = Vec::new();
+                let count = remaining.div_ceil(seg_cap.max(1)) as usize;
+                if chunks.try_reserve_exact(count).is_err() {
+                    remaining = 0;
+                }
                 let starting_seq = t.send_buf.seq_at_sent_offset();
                 while remaining > 0 {
                     let take = remaining.min(seg_cap);
                     let (a, b) = t.send_buf.unsent_slices(take as usize);
-                    let mut chunk = Vec::with_capacity(take as usize);
+                    let mut chunk = Vec::new();
+                    if chunk.try_reserve_exact(take as usize).is_err() {
+                        break;
+                    }
                     chunk.extend_from_slice(a);
                     chunk.extend_from_slice(b);
                     if chunk.is_empty() {
@@ -6187,6 +6210,10 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                     t.send_buf.mark_sent(chunk.len());
                     remaining = remaining.saturating_sub(chunk.len() as u32);
                     chunks.push(chunk);
+                }
+                if chunks.is_empty() {
+                    recovery::check_probe_timer(&mut t);
+                    break;
                 }
                 let total: u32 = chunks.iter().map(|c| c.len() as u32).sum();
                 t.snd_nxt = t.snd_nxt.wrapping_add(total);
@@ -6416,7 +6443,11 @@ fn pump_send_queued_once(
             } else {
                 let seq = t.send_buf.seq_at_sent_offset();
                 let (a, b) = t.send_buf.unsent_slices(take as usize);
-                let mut payload = Vec::with_capacity(take as usize);
+                let mut payload = Vec::new();
+                if payload.try_reserve_exact(take as usize).is_err() {
+                    recovery::check_probe_timer(&mut t);
+                    return;
+                }
                 payload.extend_from_slice(a);
                 payload.extend_from_slice(b);
                 if payload.is_empty() {

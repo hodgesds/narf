@@ -525,7 +525,11 @@ fn destruct(dev: &TcbArc<WgDevice>) {
 /// `wg_netns_pre_exit`: namespace `net_ns_id` is going away. Its devices
 /// go with it; devices elsewhere whose socket lived there lose it.
 pub fn netns_pre_exit(net_ns_id: u64) {
-    let devs: Vec<TcbArc<WgDevice>> = DEVICES.lock().iter().cloned().collect();
+    let devs: Vec<TcbArc<WgDevice>> = narf_lib::sync::snapshot_pre_reserved(
+        || DEVICES.lock(),
+        |devs| devs.len(),
+        |devs, all| all.extend(devs.iter().cloned()),
+    );
     for dev in devs {
         if dev.creating_net() != Some(net_ns_id) {
             continue;
@@ -603,7 +607,7 @@ fn open(dev: &TcbArc<WgDevice>) -> Result<(), i32> {
     let port = dev.cfg.lock().incoming_port;
     socket_init(dev, port)?;
     dev.running.store(true, Ordering::Release);
-    let peers: Vec<Arc<Peer>> = dev.cfg.lock().peers.iter().cloned().collect();
+    let peers = dev.peers();
     for p in &peers {
         let keepalive = {
             let mut st = p.state.lock();
@@ -622,7 +626,7 @@ fn open(dev: &TcbArc<WgDevice>) -> Result<(), i32> {
 /// initiation is not held back.
 fn stop(dev: &TcbArc<WgDevice>) {
     dev.running.store(false, Ordering::Release);
-    let peers: Vec<Arc<Peer>> = dev.cfg.lock().peers.iter().cloned().collect();
+    let peers = dev.peers();
     for p in &peers {
         let (gone, hs_idx) = {
             let mut st = p.state.lock();
@@ -752,7 +756,7 @@ pub fn peer_tick(dev: &TcbArc<WgDevice>, peer: &Arc<Peer>, now: u64) {
 
 /// Run every peer's due timers on `dev` at `now` (tests).
 pub fn tick_all(dev: &TcbArc<WgDevice>, now: u64) {
-    let peers: Vec<Arc<Peer>> = dev.cfg.lock().peers.iter().cloned().collect();
+    let peers = dev.peers();
     for p in &peers {
         peer_tick(dev, p, now);
     }
@@ -810,9 +814,10 @@ pub fn xmit_packet(dev: &TcbArc<WgDevice>, packet: &[u8]) {
         crate::iface::note_tx_errors(&name, 1);
         return;
     }
+    let packet = packet.to_vec();
     let dropped = {
         let mut st = peer.state.lock();
-        st.staged.push_back(packet.to_vec());
+        st.staged.push_back(packet);
         let mut n = 0;
         while st.staged.len() > MAX_STAGED_PACKETS {
             st.staged.pop_front();
@@ -1823,7 +1828,11 @@ impl WgDevice {
 
     /// Every peer, in creation order.
     pub fn peers(&self) -> Vec<Arc<Peer>> {
-        self.cfg.lock().peers.iter().cloned().collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.cfg.lock(),
+            |cfg| cfg.peers.len(),
+            |cfg, peers| peers.extend(cfg.peers.iter().cloned()),
+        )
     }
 
     /// Treat the device as under load for the next `ns` of device time

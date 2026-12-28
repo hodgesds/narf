@@ -2127,11 +2127,20 @@ pub fn snapshot_all() -> Vec<NetIfaceSnapshot> {
 /// Every interface of every network namespace, those of the initial one first
 /// (`for_each_net` + `for_each_netdev`, for the netdev notifier replay).
 pub fn snapshot_every_namespace() -> Vec<NetIfaceSnapshot> {
-    IFACES
-        .lock()
-        .as_ref()
-        .map(|v| v.iter().map(snapshot).collect())
-        .unwrap_or_default()
+    snapshot_where(|_| true)
+}
+
+/// The devices for which `wanted` holds, in the order they registered. Room for
+/// them is allocated before the lock over the devices is taken.
+fn snapshot_where(wanted: impl Fn(&NetIfaceEntry) -> bool) -> Vec<NetIfaceSnapshot> {
+    narf_lib::sync::snapshot_pre_reserved(
+        || IFACES.lock(),
+        |devs| devs.iter().flatten().filter(|dev| wanted(dev)).count(),
+        |devs, listed| {
+            let devs = devs.iter().flatten();
+            listed.extend(devs.filter(|dev| wanted(dev)).map(snapshot));
+        },
+    )
 }
 
 /// The network namespace of device `name`; not of a namespace's own `lo`.
@@ -2153,13 +2162,15 @@ pub(crate) fn group_of(name: &str) -> Option<u32> {
 
 /// The names of the devices of namespace `net_ns_id`, without its own `lo`.
 pub(crate) fn names_in(net_ns_id: u64) -> Vec<String> {
-    let g = IFACES.lock();
-    let entries = g.as_deref().unwrap_or(&[]);
-    entries
-        .iter()
-        .filter(|entry| entry.net_ns_id == net_ns_id)
-        .map(|entry| entry.name.clone())
-        .collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || IFACES.lock(),
+        |devs| devs.as_ref().map_or(0, |devs| devs.len()),
+        |devs, names| {
+            let devs = devs.iter().flatten();
+            let here = devs.filter(|entry| entry.net_ns_id == net_ns_id);
+            names.extend(here.map(|entry| entry.name.clone()));
+        },
+    )
 }
 
 /// How many IPv4 addresses namespace `net_ns_id`'s own `lo` has.
@@ -2171,15 +2182,7 @@ pub(crate) fn loopback_addrs_in(net_ns_id: u64) -> usize {
 }
 
 pub fn snapshot_all_in(net_ns_id: u64) -> Vec<NetIfaceSnapshot> {
-    let g = IFACES.lock();
-    let v = match g.as_ref() {
-        Some(v) => v,
-        None => return Vec::new(),
-    };
-    v.iter()
-        .filter(|e| e.net_ns_id == net_ns_id)
-        .map(snapshot)
-        .collect()
+    snapshot_where(|dev| dev.net_ns_id == net_ns_id)
 }
 
 /// Find the first registered interface (Stage-1: there's at most
@@ -2780,17 +2783,28 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
         crate::rps::remove_device(lo.entry.uid);
         net_sysfs_notify(NetSysfsEvent::Removed(&sysfs_key(net_ns_id, "lo")));
     }
-    let _capture = monitor::PUBLISH.lock();
     let mut retired = Vec::new();
-    let moved: Vec<(NetIfaceSnapshot, u32, crate::native_emission::Retirement)> = {
-        let mut interfaces = IFACES.lock();
+    // Room for all its devices, made with the locks free.
+    let mut moved: Vec<(NetIfaceSnapshot, u32, crate::native_emission::Retirement)> = Vec::new();
+    let (_capture, mut interfaces) = loop {
+        let capture = monitor::PUBLISH.lock();
+        let interfaces = IFACES.lock();
+        let devs = interfaces.iter().flatten();
+        let held = devs.filter(|dev| dev.net_ns_id == net_ns_id).count();
+        if held <= moved.capacity() {
+            break (capture, interfaces);
+        }
+        drop(interfaces);
+        drop(capture);
+        moved.reserve(held);
+    };
+    {
         index::forget_namespace(net_ns_id);
         walk::forget_namespace(net_ns_id);
         walk::changed(0, walk::Counted::Devices);
         let Some(entries) = interfaces.as_mut() else {
             return;
         };
-        let mut moved = Vec::new();
         for at in 0..entries.len() {
             if entries[at].net_ns_id != net_ns_id {
                 continue;
@@ -2815,8 +2829,8 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
         }
         by_namespace(entries);
         retired.extend(retired_go_home(entries, net_ns_id));
-        moved
-    };
+    }
+    drop(interfaces);
     for (entry, old_ifindex, _) in &moved {
         crate::arp_cache::remove_interface(&entry.name);
         crate::tcp_stack::neigh_del_timers_on(&entry.name);
@@ -2966,8 +2980,12 @@ pub fn snapshot_by_sysfs_key(key: &str) -> Option<NetIfaceSnapshot> {
 /// others among them.
 pub fn snapshot_for_sysfs() -> Vec<NetIfaceSnapshot> {
     let mut devices = snapshot_every_namespace();
-    let loopbacks = NAMESPACE_LOOPBACKS.lock();
-    devices.extend(loopbacks.values().map(|lo| snapshot(&lo.entry)));
+    let mut loopbacks = narf_lib::sync::snapshot_pre_reserved(
+        || NAMESPACE_LOOPBACKS.lock(),
+        |loopbacks| loopbacks.len(),
+        |loopbacks, listed| listed.extend(loopbacks.values().map(|lo| snapshot(&lo.entry))),
+    );
+    devices.append(&mut loopbacks);
     devices
 }
 

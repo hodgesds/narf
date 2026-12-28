@@ -757,8 +757,11 @@ pub fn route_list() -> Vec<Route> {
 
 pub fn route_list_in(net_ns_id: u64) -> Vec<Route> {
     let fib = ROUTE_TABLE.of(net_ns_id);
-    let fib = fib.lock();
-    fib.aliases().map(|a| a.route.clone()).collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || fib.lock(),
+        |fib| fib.len(),
+        |fib, listed| listed.extend(fib.aliases().map(|a| a.route.clone())),
+    )
 }
 
 /// [`route_list_in`] with what the tables know of the routes besides.

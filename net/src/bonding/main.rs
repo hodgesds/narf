@@ -1339,8 +1339,11 @@ fn keeps_own_mac(bond: &BondDev) -> bool {
 }
 
 fn slave_names(bond: &BondDev) -> Vec<String> {
-    let s = bond.state.lock();
-    s.slaves.iter().map(|sl| sl.name.clone()).collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || bond.state.lock(),
+        |s| s.slaves.len(),
+        |s, names| names.extend(s.slaves.iter().map(|sl| sl.name.clone())),
+    )
 }
 
 /// Apply `set` to each slave; on a failure put the ones already changed back

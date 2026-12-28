@@ -412,11 +412,11 @@ pub(crate) fn has_ip(net_ns_id: u64, ip: [u8; 4]) -> bool {
     if !active() {
         return false;
     }
-    let names: Vec<String> = BRIDGES
-        .lock()
-        .iter()
-        .map(|b| String::from(b.name.as_str()))
-        .collect();
+    let names: Vec<String> = narf_lib::sync::snapshot_pre_reserved(
+        || BRIDGES.lock(),
+        |bridges| bridges.len(),
+        |bridges, names| names.extend(bridges.iter().map(|b| String::from(b.name.as_str()))),
+    );
     names.iter().any(|name| {
         let mut addrs = iface::get_addrs(name).into_iter();
         addrs.any(|(addr, _)| addr.0 == ip) && iface::lookup_in(net_ns_id, name).is_some()
@@ -1360,11 +1360,14 @@ pub(crate) fn age_tables(now_ms: u64) {
     if !active() {
         return;
     }
-    let tables: Vec<_> = BRIDGES
-        .lock()
-        .iter()
-        .map(|b| (b.fdb.clone(), b.mdb.clone(), b.hold_time()))
-        .collect();
+    let tables = narf_lib::sync::snapshot_pre_reserved(
+        || BRIDGES.lock(),
+        |bridges| bridges.len(),
+        |bridges, tables| {
+            let of_each = |b: &Bridge| (b.fdb.clone(), b.mdb.clone(), b.hold_time());
+            tables.extend(bridges.iter().map(of_each));
+        },
+    );
     for (fdb, mdb, ageing_ms) in tables {
         // `has_expired` with an ageing time of 0 is always true.
         fdb.age(now_ms, ageing_ms.max(1));
