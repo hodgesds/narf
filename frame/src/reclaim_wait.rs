@@ -331,7 +331,7 @@ pub(crate) fn wake_waiters_above_high() {
 
 /// Whether the caller may sleep. A BPF program's load from a user buffer and an
 /// interrupt that looks at the user stack fault where they may not.
-fn may_sleep() -> bool {
+pub(crate) fn may_sleep() -> bool {
     narf_scheduler::stackful::preempt_count() == 0
         && narf_rcu::reader_nesting() == 0
         && !narf_lib::context::in_irq()

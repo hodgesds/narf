@@ -2794,6 +2794,24 @@ fn reserve_permits_zoned(
     Err(pressure_ticket(node))
 }
 
+/// [`reserve_permits_zoned`]. Memory of the kernel that it refuses, whose user can do
+/// without, has its caller take clean cache back in place first, if that may.
+fn reserve_or_reclaim(
+    ctx: AllocContext,
+    node: usize,
+    zone: buddy::Zone,
+    pages: usize,
+) -> Result<ReserveClaim, FrameAllocError> {
+    let claim = reserve_permits_zoned(ctx, node, zone, pages);
+    if claim.is_err()
+        && ctx == AllocContext::KernelAboveMin
+        && crate::direct_reclaim::reclaim_in_place(node) != 0
+    {
+        return reserve_permits_zoned(ctx, node, zone, pages);
+    }
+    claim
+}
+
 /// Strict-node variant of the gate: the claim is against the node's own
 /// share of the floor and its own free pages, so a strict allocation
 /// cannot drain its node below the share while other nodes look healthy.
@@ -4252,7 +4270,7 @@ fn alloc_frame_on_inner_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame,
     crate::leaf_lock::assert_none_held("frame allocation");
     let flags = crate::context::alloc_flags();
     make_room_first(node, default_zone(), 1, ctx);
-    let _claim = reserve_permits(ctx, node, 1)?;
+    let _claim = reserve_or_reclaim(ctx, node, default_zone(), 1)?;
     // Memory-cgroup accounting: a user page is charged to the current task's
     // cgroup before the allocation commits, and the charge is recorded on
     // the frame so its final free uncharges the same cgroup. Kernel
@@ -4491,7 +4509,7 @@ pub fn alloc_pages_on_ctx_zoned(
     // non-kernel block that only fails the claim because slab frames are
     // parked gets the slab-reclaim retry `block_leaves_min` used to give
     // the plain check, then claims again.
-    let _claim = match reserve_permits_zoned(ctx, node, zone, 1usize << order) {
+    let _claim = match reserve_or_reclaim(ctx, node, zone, 1usize << order) {
         Ok(claim) => claim,
         Err(error) => {
             if !ctx.may_use_reserve()

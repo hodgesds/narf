@@ -2362,6 +2362,15 @@ pub fn shrink_all_ctx(ctx: &ReclaimCtx) -> usize {
     shrink_snapshot(&snap, ctx)
 }
 
+/// [`shrink_all_ctx`] over the caches of files alone.
+pub(crate) fn shrink_files(ctx: &ReclaimCtx) -> usize {
+    let mut snap = *SHRINKERS.lock();
+    for entry in &mut snap {
+        *entry = entry.filter(|shrinker| shrinker.holds == Holds::File);
+    }
+    shrink_snapshot(&snap, ctx)
+}
+
 /// Worker-partitioned [`shrink_all_ctx`]: this worker scans only
 /// shrinker slots it owns (`slot % workers == worker`), so parallel
 /// kswapd workers never scan the same cache concurrently.
