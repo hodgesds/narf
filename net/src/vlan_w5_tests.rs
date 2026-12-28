@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::iface;
 use crate::rx_mode::{retry_busy, BusyDriver};
@@ -26,14 +26,16 @@ use crate::vlan::{self, garp, mrp};
 
 const REAL_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x7b, 0x01];
 
-static TX: IrqSafeSpinLock<Vec<(u64, Vec<u8>, crate::TxMeta)>> = IrqSafeSpinLock::new(Vec::new());
+static TX: SharedRegistryLock<Vec<(u64, Vec<u8>, crate::TxMeta)>> =
+    SharedRegistryLock::new(Vec::new());
 
 fn capture(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> Result<(), ()> {
     TX.lock().push((cookie, frame.to_vec(), meta));
     Ok(())
 }
 
-static TX_INFO: IrqSafeSpinLock<Vec<(u64, iface::TxSkbInfo)>> = IrqSafeSpinLock::new(Vec::new());
+static TX_INFO: SharedRegistryLock<Vec<(u64, iface::TxSkbInfo)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// The real device's send hook with the skb fields (`iface::set_send_info`).
 fn capture_info(

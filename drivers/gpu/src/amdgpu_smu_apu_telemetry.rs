@@ -69,7 +69,7 @@
 use crate::amdgpu_dma::alloc_coherent;
 use narf_driver_runtime::{DmaBuffer, DomainId};
 use narf_io::DmaDirection;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::amdgpu_dpm_level::apu_tables::{self, Clocks, DpmClocks, DpmMsg, Generation};
 use crate::amdgpu_smu::{
@@ -790,7 +790,7 @@ impl ApuSnapshot {
     }
 }
 
-static SNAPSHOT: IrqSafeSpinLock<Option<ApuSnapshot>> = IrqSafeSpinLock::new(None);
+static SNAPSHOT: SharedRegistryLock<Option<ApuSnapshot>> = SharedRegistryLock::new(None);
 
 /// What APU sensor readers last fetched. `None` before the first read.
 pub fn snapshot() -> Option<ApuSnapshot> {

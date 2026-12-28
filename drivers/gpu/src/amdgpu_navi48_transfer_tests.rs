@@ -113,8 +113,8 @@ kernel_test_in!(
 );
 
 fn navi48_transfer_quiesce_retains_inflight_until_reset_proof() -> TestResult {
-    static QUARANTINE: narf_lib::sync::IrqSafeSpinLock<Option<VramClearer>> =
-        narf_lib::sync::IrqSafeSpinLock::new(None);
+    static QUARANTINE: narf_lib::sync::SharedRegistryLock<Option<VramClearer>> =
+        narf_lib::sync::SharedRegistryLock::new(None);
     struct Held(Arc<AtomicUsize>);
     impl Drop for Held {
         fn drop(&mut self) {
@@ -223,8 +223,8 @@ fn navi48_transfer_queued_copy_retains_stage_until_proven_retirement() -> TestRe
     let pool = unsafe { crate::amdgpu_vram::Pool::from_owned_range(map, 0x8_0000_0000) }.unwrap();
     let stage = Arc::new(Stage {
         memory: crate::amdgpu_gart::Stage::vram(pool.reserve(4096).unwrap()),
-        access: Mutex::new(()),
-        last: narf_lib::sync::IrqSafeSpinLock::new(None),
+        access: SharedMutex::new(()),
+        last: narf_lib::sync::SharedRegistryLock::new(None),
     });
     let observed = Arc::downgrade(&stage);
     let clearer = VramClearer::new(Arc::new(|| Some(0)));
@@ -291,8 +291,9 @@ fn navi48_reset_admission_wakes_terminal_waiters_and_retains_unknown_owner() -> 
     use core::future::Future;
     use core::task::{Context, Waker};
     const CARD: u32 = 0xfeed_0401;
-    static QUARANTINE: narf_lib::sync::IrqSafeSpinLock<Option<crate::amdgpu_gem::PlacementGuard>> =
-        narf_lib::sync::IrqSafeSpinLock::new(None);
+    static QUARANTINE: narf_lib::sync::SharedRegistryLock<
+        Option<crate::amdgpu_gem::PlacementGuard>,
+    > = narf_lib::sync::SharedRegistryLock::new(None);
     struct Wakes(AtomicUsize);
     impl Wake for Wakes {
         fn wake(self: Arc<Self>) {
@@ -580,7 +581,8 @@ fn navi48_lost_upload_keeps_actual_placement_and_gpu_ptes() -> TestResult {
         false,
     )
     .unwrap();
-    let syncobjs = narf_lib::sync::IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new());
+    let syncobjs =
+        narf_lib::sync::SharedRegistryLock::new(crate::drm::syncobj::SyncObjTable::new());
     let bo_lists = crate::amdgpu_bo_list::BoListTable::new();
     let open = crate::amdgpu_cs::CsOpen {
         vm: &vm,

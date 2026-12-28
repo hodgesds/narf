@@ -26,7 +26,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::rps::NETDEV_MAX_BACKLOG;
@@ -79,8 +79,8 @@ struct Backlog {
     draining: bool,
 }
 
-static BACKLOG: [IrqSafeSpinLock<Backlog>; MAX_CPUS] = [const {
-    IrqSafeSpinLock::new(Backlog {
+static BACKLOG: [SharedRegistryLock<Backlog>; MAX_CPUS] = [const {
+    SharedRegistryLock::new(Backlog {
         queue: VecDeque::new(),
         draining: false,
     })
@@ -214,10 +214,10 @@ const DEPTH_SHARDS: usize = 64;
 /// The transmits in progress, as `(context, depth)`. Linux counts per CPU,
 /// with bottom halves off; a NARF transmit can be preempted and can move to
 /// another CPU, so the count belongs to the task that transmits.
-static XMIT_DEPTH: [IrqSafeSpinLock<Vec<(u64, u32)>>; DEPTH_SHARDS] =
-    [const { IrqSafeSpinLock::new(Vec::new()) }; DEPTH_SHARDS];
+static XMIT_DEPTH: [SharedRegistryLock<Vec<(u64, u32)>>; DEPTH_SHARDS] =
+    [const { SharedRegistryLock::new(Vec::new()) }; DEPTH_SHARDS];
 
-fn depth_shard(context: u64) -> &'static IrqSafeSpinLock<Vec<(u64, u32)>> {
+fn depth_shard(context: u64) -> &'static SharedRegistryLock<Vec<(u64, u32)>> {
     &XMIT_DEPTH[context as usize % DEPTH_SHARDS]
 }
 

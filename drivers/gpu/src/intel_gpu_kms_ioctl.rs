@@ -14,9 +14,9 @@ use crate::intel_gpu_scanout::{
 use alloc::boxed::Box;
 use narf_filesystem::FsFuture;
 
-type ModeState = Arc<narf_lib::sync::IrqSafeSpinLock<Card>>;
-type Events = Arc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::DrmEventQueue>>;
-type OutFences = narf_lib::sync::IrqSafeSpinLock<Vec<(u64, u64)>>;
+type ModeState = Arc<narf_lib::sync::SharedRegistryLock<Card>>;
+type Events = Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::DrmEventQueue>>;
+type OutFences = narf_lib::sync::SharedRegistryLock<Vec<(u64, u64)>>;
 const EVENT: u32 = 1;
 const TEST_ONLY: u32 = 0x100;
 const NONBLOCK: u32 = 0x200;

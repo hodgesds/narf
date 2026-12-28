@@ -74,8 +74,8 @@ pub(crate) struct OpenUsage {
 /// Test probe run between a walk's snapshot of an open's handles and its
 /// accounting of them.
 #[cfg(feature = "kernel-test")]
-pub(crate) static WALK_PROBE: IrqSafeSpinLock<Option<Arc<dyn Fn() + Send + Sync>>> =
-    IrqSafeSpinLock::new(None);
+pub(crate) static WALK_PROBE: SharedRegistryLock<Option<Arc<dyn Fn() + Send + Sync>>> =
+    SharedRegistryLock::new(None);
 
 /// One open's usage. The open's handle table is locked only for
 /// `table_objects`' snapshot; everything counted here is counted with it

@@ -20,7 +20,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::iface;
 use crate::pkt::{
@@ -36,7 +36,7 @@ const LOCAL_IP: [u8; 4] = [10, 0, 122, 1];
 const PEER_IP: [u8; 4] = [10, 0, 122, 2];
 const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x7a, 0x02];
 
-static TX: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+static TX: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
 
 fn capture(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     TX.lock().push(frame.to_vec());
@@ -346,7 +346,8 @@ const NLM_F_DUMP: u16 = 0x300;
 const NLM_F_DUMP_FILTERED: u16 = 0x20;
 const IFF_UP: u32 = 1;
 
-static TX_META: IrqSafeSpinLock<Vec<(Vec<u8>, crate::TxMeta)>> = IrqSafeSpinLock::new(Vec::new());
+static TX_META: SharedRegistryLock<Vec<(Vec<u8>, crate::TxMeta)>> =
+    SharedRegistryLock::new(Vec::new());
 
 fn capture_meta(frame: &[u8], meta: crate::TxMeta) -> Result<(), ()> {
     TX_META.lock().push((frame.to_vec(), meta));

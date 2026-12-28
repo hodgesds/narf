@@ -1141,7 +1141,7 @@ kernel_test_in!(
 
 struct Output {
     wire: User,
-    fences: IrqSafeSpinLock<Vec<Arc<dyn DrmFence>>>,
+    fences: SharedRegistryLock<Vec<Arc<dyn DrmFence>>>,
     fail: core::sync::atomic::AtomicBool,
 }
 impl IoctlContext for Output {
@@ -1176,7 +1176,7 @@ fn smoke_i915_capture_faultable_output_rollback_and_exact_native_fence() -> Test
     let file = RenderFile::new();
     let user = Output {
         wire: User::new(),
-        fences: IrqSafeSpinLock::new(Vec::new()),
+        fences: SharedRegistryLock::new(Vec::new()),
         fail: core::sync::atomic::AtomicBool::new(true),
     };
     let handles = make_buffers(&user.wire, |cmd| {

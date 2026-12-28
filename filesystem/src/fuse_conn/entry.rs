@@ -13,7 +13,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::{FuseConnection, FuseInode};
 
@@ -234,9 +234,9 @@ impl FuseInode {
     }
 }
 
-type SharedCache = Arc<IrqSafeSpinLock<EntryCache>>;
-static REGISTRY: IrqSafeSpinLock<Vec<Weak<IrqSafeSpinLock<EntryCache>>>> =
-    IrqSafeSpinLock::new(Vec::new());
+type SharedCache = Arc<SharedRegistryLock<EntryCache>>;
+static REGISTRY: SharedRegistryLock<Vec<Weak<SharedRegistryLock<EntryCache>>>> =
+    SharedRegistryLock::new(Vec::new());
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn register(cache: &SharedCache) {

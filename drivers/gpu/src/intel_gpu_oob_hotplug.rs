@@ -55,7 +55,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_drivers_usbpd::acpi_glue::{acpi_child_nodes, acpi_find_child_device};
 use narf_drivers_usbpd::dp_gpu_bridge::{DpBridgeError, Fwnode};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::intel_gpu_ddi::Ddi;
 use crate::intel_gpu_vbt::{Vbt, VbtEncoder, VbtPlatform};
@@ -157,7 +157,7 @@ struct OobState {
     event_bits: u32,
 }
 
-static OOB: IrqSafeSpinLock<OobState> = IrqSafeSpinLock::new(OobState {
+static OOB: SharedRegistryLock<OobState> = SharedRegistryLock::new(OobState {
     connectors: Vec::new(),
     fwnodes: None,
     last_state: 0,

@@ -23,11 +23,11 @@ pub(crate) struct LaneOrder {
 
 type LaneTail = Option<(bool, Weak<()>)>;
 #[derive(Debug)]
-pub(crate) struct LaneTails(IrqSafeSpinLock<[LaneTail; 2]>);
+pub(crate) struct LaneTails(SharedRegistryLock<[LaneTail; 2]>);
 
 impl Default for LaneTails {
     fn default() -> Self {
-        Self(IrqSafeSpinLock::new([None, None]))
+        Self(SharedRegistryLock::new([None, None]))
     }
 }
 
@@ -81,7 +81,7 @@ struct State<T> {
     parked: Option<Waker>,
 }
 
-pub(crate) struct SubmitQueue<T = QueuedJob>(IrqSafeSpinLock<State<T>>);
+pub(crate) struct SubmitQueue<T = QueuedJob>(SharedRegistryLock<State<T>>);
 impl<T> core::fmt::Debug for SubmitQueue<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SubmitQueue")
@@ -92,7 +92,7 @@ impl<T> core::fmt::Debug for SubmitQueue<T> {
 
 impl<T: SchedJob> SubmitQueue<T> {
     pub const fn new() -> Self {
-        Self(IrqSafeSpinLock::new(State {
+        Self(SharedRegistryLock::new(State {
             entities: HashMap::with_hasher(FxBuildHasher),
             heads: VecDeque::new(),
             spare: VecDeque::new(),

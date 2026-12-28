@@ -36,7 +36,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 #[path = "vt_keys.rs"]
 mod keys;
@@ -101,7 +101,7 @@ struct State {
     owners: BTreeMap<u32, (u32, u32)>,
 }
 
-static STATE: IrqSafeSpinLock<State> = IrqSafeSpinLock::new(State {
+static STATE: SharedRegistryLock<State> = SharedRegistryLock::new(State {
     active: 1,
     last: 1,
     allocated: BTreeSet::new(),
@@ -176,7 +176,7 @@ fn complete_switch(state: &mut State, target: u32) {
 }
 
 /// Keeps the calls of [`show_active`] in the order of what they saw.
-static SHOW: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+static SHOW: SharedRegistryLock<()> = SharedRegistryLock::new(());
 
 /// Tell the console output paths which VT is on the screen, and whether its
 /// text is, which is also the answer. Runs under no VT lock.
@@ -360,8 +360,8 @@ const VT_MAX_EVENT: u32 = 0x0F;
 type VtEvent = [u32; 3];
 
 /// `vt_events`: who waits for which events, and what came, by the id of the wait.
-static EVENT_WAITS: IrqSafeSpinLock<BTreeMap<u64, (u32, Option<VtEvent>)>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static EVENT_WAITS: SharedRegistryLock<BTreeMap<u64, (u32, Option<VtEvent>)>> =
+    SharedRegistryLock::new(BTreeMap::new());
 static EVENT_POSTED: Readiness = Readiness::new(0);
 
 /// `vt_event_post`. A wait that has not ended yet has the last event that it is
@@ -836,7 +836,7 @@ impl Kbd {
     }
 }
 
-static KBD: IrqSafeSpinLock<Kbd> = IrqSafeSpinLock::new(Kbd::new());
+static KBD: SharedRegistryLock<Kbd> = SharedRegistryLock::new(Kbd::new());
 
 /// `defkeymap.c::key_maps[]`: plain, shift, altgr, ctrl, shift_ctrl, alt,
 /// ctrl_alt.
@@ -879,7 +879,7 @@ pub(crate) fn press_key(
 }
 
 /// `vt_spawn_con`: who wants to hear of a `KeyboardSignal` key, and the signal.
-static SPAWN_CON: IrqSafeSpinLock<Option<(u64, i16)>> = IrqSafeSpinLock::new(None);
+static SPAWN_CON: SharedRegistryLock<Option<(u64, i16)>> = SharedRegistryLock::new(None);
 
 /// `KDSIGACCEPT`: the calling thread gets `signal` for that key.
 pub(crate) fn accept_spawn(signal: i16) {
@@ -967,7 +967,7 @@ pub fn kbd_lamps() -> u8 {
 }
 
 /// `ledstate`: the lamps as every keyboard shows them.
-static LAMPS: IrqSafeSpinLock<u8> = IrqSafeSpinLock::new(0);
+static LAMPS: SharedRegistryLock<u8> = SharedRegistryLock::new(0);
 
 /// `kbd_bh`: have the keyboards show [`kbd_lamps`], if those changed. Runs under no
 /// VT lock.

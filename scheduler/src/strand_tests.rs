@@ -32,7 +32,7 @@ use core::task::{Context, Poll, Waker};
 use alloc::sync::Arc;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_time::hrtimer::{ClockId, HrTimer, HrtimerMode, HrtimerRestart};
 
 use crate::affinity::{Affinity, CpuId, CpuSet};
@@ -43,8 +43,8 @@ use crate::{TaskId, TaskSpec, WakeCell};
 const PROBES: usize = 4;
 const NO_CPU: usize = usize::MAX;
 
-static PROBE_WAKER: [IrqSafeSpinLock<Option<Waker>>; PROBES] =
-    [const { IrqSafeSpinLock::new(None) }; PROBES];
+static PROBE_WAKER: [SharedRegistryLock<Option<Waker>>; PROBES] =
+    [const { SharedRegistryLock::new(None) }; PROBES];
 static PROBE_POLLS: [AtomicUsize; PROBES] = [const { AtomicUsize::new(0) }; PROBES];
 static PROBE_LAST_CPU: [AtomicUsize; PROBES] = [const { AtomicUsize::new(NO_CPU) }; PROBES];
 
@@ -1051,8 +1051,8 @@ const STRESS_TASKS: usize = STRESS_FREE + STRESS_PINNED;
 const STRESS_ROUNDS: usize = 60;
 const STRESS_LIMIT_NS: u64 = 20_000_000_000;
 
-static STRESS_WAKER: [IrqSafeSpinLock<Option<Waker>>; STRESS_TASKS] =
-    [const { IrqSafeSpinLock::new(None) }; STRESS_TASKS];
+static STRESS_WAKER: [SharedRegistryLock<Option<Waker>>; STRESS_TASKS] =
+    [const { SharedRegistryLock::new(None) }; STRESS_TASKS];
 static STRESS_IN_POLL: [AtomicBool; STRESS_TASKS] =
     [const { AtomicBool::new(false) }; STRESS_TASKS];
 static STRESS_POLLS: [AtomicUsize; STRESS_TASKS] = [const { AtomicUsize::new(0) }; STRESS_TASKS];
@@ -1567,8 +1567,8 @@ kernel_test_in!(
 /// One more than a pull judges in one visit, plus the task behind them.
 const CROWD: usize = 34;
 
-static CROWD_WAKER: [IrqSafeSpinLock<Option<Waker>>; CROWD] =
-    [const { IrqSafeSpinLock::new(None) }; CROWD];
+static CROWD_WAKER: [SharedRegistryLock<Option<Waker>>; CROWD] =
+    [const { SharedRegistryLock::new(None) }; CROWD];
 static CROWD_POLLS: [AtomicUsize; CROWD] = [const { AtomicUsize::new(0) }; CROWD];
 
 /// Sleeps once, then finishes.
@@ -2240,11 +2240,11 @@ kernel_test_in!(
     smoke_scheduler_tick_kick_sees_ready_queue_work
 );
 
-static MAINT_PROBE: IrqSafeSpinLock<Option<crate::TaskSlot>> = IrqSafeSpinLock::new(None);
+static MAINT_PROBE: SharedRegistryLock<Option<crate::TaskSlot>> = SharedRegistryLock::new(None);
 static MAINT_STARTED: AtomicBool = AtomicBool::new(false);
 static MAINT_RELEASE: AtomicBool = AtomicBool::new(false);
 static MAINT_DONE: AtomicBool = AtomicBool::new(false);
-static MAINT_HOLDER_WAKER: IrqSafeSpinLock<Option<Waker>> = IrqSafeSpinLock::new(None);
+static MAINT_HOLDER_WAKER: SharedRegistryLock<Option<Waker>> = SharedRegistryLock::new(None);
 static MAINT_HOLDER_DONE: AtomicBool = AtomicBool::new(false);
 static MAINT_PUSHED: AtomicBool = AtomicBool::new(false);
 

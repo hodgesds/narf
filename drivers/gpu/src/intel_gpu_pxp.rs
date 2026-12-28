@@ -54,7 +54,7 @@ use alloc::{
     vec::Vec,
 };
 use core::task::Poll;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Default-off opt-in for PXP, with the shared pre-`--` grammar of
 /// `narf.intel.media_gt=1` and `narf.intel.gsc=1`.
@@ -477,7 +477,7 @@ enum Work {
 
 /// `struct xe_pxp`'s software state, shared by the uAPI and the worker.
 pub struct Pxp {
-    core: IrqSafeSpinLock<Core>,
+    core: SharedRegistryLock<Core>,
 }
 
 impl core::fmt::Debug for Pxp {
@@ -545,7 +545,7 @@ impl Pxp {
     /// NEEDS_TERMINATION, key instance 1, both completions done.
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            core: IrqSafeSpinLock::new(Core {
+            core: SharedRegistryLock::new(Core {
                 status: Status::NeedsTermination,
                 activation_done: true,
                 termination_done: true,
@@ -1512,7 +1512,7 @@ impl<C: Client> Runtime<C> {
 /// The PXP the display checks plane keys against (`xe->pxp` as
 /// `xe_pxp_obj_key_check` reaches it): published when PXP initializes on
 /// the media GT, withdrawn with it.
-static DISPLAY_PXP: IrqSafeSpinLock<Option<Weak<Pxp>>> = IrqSafeSpinLock::new(None);
+static DISPLAY_PXP: SharedRegistryLock<Option<Weak<Pxp>>> = SharedRegistryLock::new(None);
 
 /// Publish (or withdraw) the PXP whose key the display checks.
 pub(crate) fn set_display_pxp(pxp: Option<&Arc<Pxp>>) {

@@ -19,7 +19,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::narf_time::timer::msecs_to_jiffies;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef, Workqueue};
 
@@ -38,7 +38,7 @@ use crate::rtnl::rtnl_trylock;
 /// Workqueues of bonds that are gone. NARF does not free a workqueue, so the
 /// next bond takes one of these, and there are never more than there were
 /// bonds at one time.
-static FREE_WQS: IrqSafeSpinLock<Vec<&'static Workqueue>> = IrqSafeSpinLock::new(Vec::new());
+static FREE_WQS: SharedRegistryLock<Vec<&'static Workqueue>> = SharedRegistryLock::new(Vec::new());
 
 /// `alloc_ordered_workqueue` of `bond_init`. Task context.
 pub(super) fn alloc_workqueue() -> &'static Workqueue {

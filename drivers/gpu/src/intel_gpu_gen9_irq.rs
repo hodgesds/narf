@@ -1362,7 +1362,7 @@ impl Gen9IrqCore {
 /// The owner's controller: the window and the core under one lock, which
 /// the hard handler and the service pass share.
 pub(crate) struct Controller<M> {
-    inner: narf_lib::sync::IrqSafeSpinLock<(M, Gen9IrqCore)>,
+    inner: narf_lib::sync::SharedRegistryLock<(M, Gen9IrqCore)>,
 }
 
 impl<M: MmioWindow> Controller<M> {
@@ -1388,13 +1388,13 @@ type Window = crate::intel_gpu_gt_hw::AuthorizedWindow;
 /// One installed owner: the controller, its MSI route and vector.
 struct Installed {
     controller: alloc::sync::Arc<Controller<Window>>,
-    route: narf_lib::sync::IrqSafeSpinLock<crate::intel_gpu_gt_irq::PciMsi>,
+    route: narf_lib::sync::SharedRegistryLock<crate::intel_gpu_gt_irq::PciMsi>,
     vector: u8,
     bar: narf_bus::MmioRegion,
 }
 
-static OWNER: narf_lib::sync::IrqSafeSpinLock<Option<alloc::sync::Arc<Installed>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static OWNER: narf_lib::sync::SharedRegistryLock<Option<alloc::sync::Arc<Installed>>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 fn owner() -> Option<alloc::sync::Arc<Installed>> {
     OWNER.lock().clone()
@@ -1542,7 +1542,7 @@ pub(crate) fn install(
         EARLY_UNDERRUN_REPORTING.load(core::sync::atomic::Ordering::Acquire),
     );
     let controller = alloc::sync::Arc::new(Controller {
-        inner: narf_lib::sync::IrqSafeSpinLock::new((window, core)),
+        inner: narf_lib::sync::SharedRegistryLock::new((window, core)),
     });
     if route.program(vector).is_err() {
         // Uncertain PCI delivery (the disable did not take) keeps its vector.
@@ -1560,7 +1560,7 @@ pub(crate) fn install(
     );
     let installed = alloc::sync::Arc::new(Installed {
         controller,
-        route: narf_lib::sync::IrqSafeSpinLock::new(route),
+        route: narf_lib::sync::SharedRegistryLock::new(route),
         vector,
         bar,
     });

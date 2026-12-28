@@ -63,7 +63,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use zeroize::Zeroizing;
 
 use super::addr::{Endpoint, IpAddr};
@@ -188,10 +188,10 @@ pub struct WgDevice {
     token: u64,
     mac: [u8; 6],
     creating_net: AtomicU64,
-    identity: IrqSafeSpinLock<Arc<StaticIdentity>>,
-    cfg: IrqSafeSpinLock<DevConfig>,
-    cookie_checker: IrqSafeSpinLock<CookieChecker>,
-    ratelimiter: IrqSafeSpinLock<Ratelimiter>,
+    identity: SharedRegistryLock<Arc<StaticIdentity>>,
+    cfg: SharedRegistryLock<DevConfig>,
+    cookie_checker: SharedRegistryLock<CookieChecker>,
+    ratelimiter: SharedRegistryLock<Ratelimiter>,
     last_under_load: AtomicU64,
     running: AtomicBool,
     dead: AtomicBool,
@@ -222,7 +222,7 @@ pub struct Peer {
     pub id: PeerId,
     pub public_key: [u8; 32],
     dev: Weak<WgDevice>,
-    state: IrqSafeSpinLock<PeerState>,
+    state: SharedRegistryLock<PeerState>,
     rx_bytes: AtomicU64,
     tx_bytes: AtomicU64,
     dead: AtomicBool,
@@ -237,7 +237,7 @@ impl core::fmt::Debug for Peer {
     }
 }
 
-static DEVICES: IrqSafeSpinLock<Vec<Arc<WgDevice>>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: SharedRegistryLock<Vec<Arc<WgDevice>>> = SharedRegistryLock::new(Vec::new());
 static DEVICE_COUNT: AtomicU32 = AtomicU32::new(0);
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
@@ -470,15 +470,15 @@ fn create(
         token,
         mac,
         creating_net: AtomicU64::new(net_ns_id),
-        identity: IrqSafeSpinLock::new(Arc::new(StaticIdentity::default())),
-        cfg: IrqSafeSpinLock::new(DevConfig {
+        identity: SharedRegistryLock::new(Arc::new(StaticIdentity::default())),
+        cfg: SharedRegistryLock::new(DevConfig {
             allowedips: AllowedIps::new(),
             next_peer_id: 1,
             next_keypair_id: 1,
             ..DevConfig::default()
         }),
-        cookie_checker: IrqSafeSpinLock::new(CookieChecker::default()),
-        ratelimiter: IrqSafeSpinLock::new(Ratelimiter::new()),
+        cookie_checker: SharedRegistryLock::new(CookieChecker::default()),
+        ratelimiter: SharedRegistryLock::new(Ratelimiter::new()),
         last_under_load: AtomicU64::new(0),
         running: AtomicBool::new(false),
         dead: AtomicBool::new(false),
@@ -1146,8 +1146,8 @@ fn encap_rcv(net_ns_id: u64, src: IpAddr, dst: IpAddr, datagram: &[u8], in_ifind
 /// Whether handshake processing is deferred to the workqueue (production)
 /// or done inline (tests, and before the workqueue pools exist).
 static DEFER_HANDSHAKES: AtomicBool = AtomicBool::new(true);
-static HANDSHAKE_QUEUE: IrqSafeSpinLock<VecDeque<QueuedHandshake>> =
-    IrqSafeSpinLock::new(VecDeque::new());
+static HANDSHAKE_QUEUE: SharedRegistryLock<VecDeque<QueuedHandshake>> =
+    SharedRegistryLock::new(VecDeque::new());
 static HANDSHAKE_WORK: narf_scheduler::workqueue::WorkStruct =
     narf_scheduler::workqueue::WorkStruct::new(narf_scheduler::workqueue::WorkFn::Sync(
         handshake_work_fn,
@@ -1764,7 +1764,7 @@ impl WgDevice {
             id,
             public_key: *public_key,
             dev: Arc::downgrade(self),
-            state: IrqSafeSpinLock::new(PeerState {
+            state: SharedRegistryLock::new(PeerState {
                 handshake: Handshake::new(&identity, public_key, preshared_key),
                 keypairs: Keypairs::default(),
                 endpoint: None,

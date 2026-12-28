@@ -30,7 +30,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 pub mod conntrack;
 pub mod filter;
@@ -401,7 +401,7 @@ impl core::fmt::Debug for HookEntry {
 /// ordered `Vec<HookEntry>` sorted by ascending priority.
 #[derive(Debug)]
 pub struct HookTable {
-    slots: [IrqSafeSpinLock<Vec<HookEntry>>; HookPoint::NUM],
+    slots: [SharedRegistryLock<Vec<HookEntry>>; HookPoint::NUM],
     /// Cumulative dispatch counters per hook point (smoke instrumentation).
     counters: [AtomicU64; HookPoint::NUM],
 }
@@ -410,11 +410,11 @@ impl HookTable {
     const fn new() -> Self {
         Self {
             slots: [
-                IrqSafeSpinLock::new(Vec::new()),
-                IrqSafeSpinLock::new(Vec::new()),
-                IrqSafeSpinLock::new(Vec::new()),
-                IrqSafeSpinLock::new(Vec::new()),
-                IrqSafeSpinLock::new(Vec::new()),
+                SharedRegistryLock::new(Vec::new()),
+                SharedRegistryLock::new(Vec::new()),
+                SharedRegistryLock::new(Vec::new()),
+                SharedRegistryLock::new(Vec::new()),
+                SharedRegistryLock::new(Vec::new()),
             ],
             counters: [
                 AtomicU64::new(0),

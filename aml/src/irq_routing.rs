@@ -18,7 +18,7 @@
 
 extern crate alloc;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::resource::PrtEntry;
 
@@ -36,8 +36,8 @@ pub struct Route {
     pub entry: PrtEntry,
 }
 
-static ROUTES: IrqSafeSpinLock<crate::shared::SharedVec<Route>> =
-    IrqSafeSpinLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
+static ROUTES: SharedRegistryLock<crate::shared::SharedVec<Route>> =
+    SharedRegistryLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
 
 /// Append every entry in `entries` to the global routing table,
 /// tagged with `bridge`. Idempotent across `_PRT` re-evaluations

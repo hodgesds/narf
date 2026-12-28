@@ -11,27 +11,27 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Deref;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// A `T` for each network namespace.
 pub(crate) struct PerNet<T> {
-    initial: IrqSafeSpinLock<T>,
+    initial: SharedRegistryLock<T>,
     /// Those of the other namespaces, made with their first entry. The lock is
     /// not held while one of them is.
-    others: IrqSafeSpinLock<BTreeMap<u64, Arc<IrqSafeSpinLock<T>>>>,
+    others: SharedRegistryLock<BTreeMap<u64, Arc<SharedRegistryLock<T>>>>,
 }
 
 /// The `T` of one namespace.
 pub(crate) enum Table<'a, T> {
-    Initial(&'a IrqSafeSpinLock<T>),
-    Other(Arc<IrqSafeSpinLock<T>>),
+    Initial(&'a SharedRegistryLock<T>),
+    Other(Arc<SharedRegistryLock<T>>),
     /// The namespace has none.
-    Empty(IrqSafeSpinLock<T>),
+    Empty(SharedRegistryLock<T>),
 }
 
 impl<T> Deref for Table<'_, T> {
-    type Target = IrqSafeSpinLock<T>;
-    fn deref(&self) -> &IrqSafeSpinLock<T> {
+    type Target = SharedRegistryLock<T>;
+    fn deref(&self) -> &SharedRegistryLock<T> {
         match self {
             Self::Initial(table) => table,
             Self::Other(table) => table,
@@ -44,8 +44,8 @@ impl<T: Default> PerNet<T> {
     /// With what the initial namespace starts with.
     pub(crate) const fn new(initial: T) -> Self {
         Self {
-            initial: IrqSafeSpinLock::new(initial),
-            others: IrqSafeSpinLock::new(BTreeMap::new()),
+            initial: SharedRegistryLock::new(initial),
+            others: SharedRegistryLock::new(BTreeMap::new()),
         }
     }
 
@@ -58,7 +58,7 @@ impl<T: Default> PerNet<T> {
         let table = self.others.lock().get(&net_ns_id).cloned();
         match table {
             Some(table) => Table::Other(table),
-            None => Table::Empty(IrqSafeSpinLock::new(T::default())),
+            None => Table::Empty(SharedRegistryLock::new(T::default())),
         }
     }
 
@@ -70,14 +70,15 @@ impl<T: Default> PerNet<T> {
         let mut others = self.others.lock();
         let table = others
             .entry(net_ns_id)
-            .or_insert_with(|| Arc::new(IrqSafeSpinLock::new(T::default())));
+            .or_insert_with(|| Arc::new(SharedRegistryLock::new(T::default())));
         Table::Other(table.clone())
     }
 
     /// Run `f` on that of every namespace, one after another.
     pub(crate) fn for_each(&self, mut f: impl FnMut(&mut T)) {
         f(&mut self.initial.lock());
-        let others: Vec<Arc<IrqSafeSpinLock<T>>> = self.others.lock().values().cloned().collect();
+        let others: Vec<Arc<SharedRegistryLock<T>>> =
+            self.others.lock().values().cloned().collect();
         for table in others {
             f(&mut table.lock());
         }

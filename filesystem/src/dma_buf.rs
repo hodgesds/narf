@@ -39,7 +39,7 @@
 use crate::{DrmFence, FileOps, FsError, FsFuture, InstallFdError, IoctlContext};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// A new dma-buf inode: `dma_buf_getfile` makes one
 /// `alloc_anon_inode(dma_buf_mnt->mnt_sb)` per buffer and renumbers it from a
@@ -257,7 +257,7 @@ static KERNEL_FENCE_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::A
 
 /// Linux `struct dma_resv`: the implicit-sync fences attached to one buffer.
 pub struct DmaResv {
-    fences: IrqSafeSpinLock<Vec<ReservationEntry>>,
+    fences: SharedRegistryLock<Vec<ReservationEntry>>,
     /// Counts additions, including same-context replacements.
     generation: core::sync::atomic::AtomicU64,
 }
@@ -271,7 +271,7 @@ impl core::fmt::Debug for DmaResv {
 impl Default for DmaResv {
     fn default() -> Self {
         Self {
-            fences: IrqSafeSpinLock::new(Vec::new()),
+            fences: SharedRegistryLock::new(Vec::new()),
             generation: core::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -412,10 +412,10 @@ pub struct DmaBufObject {
     pub resv: DmaResv,
     /// `dmabuf->poll` and its fence callbacks.
     poll: Arc<DmaBufPoll>,
-    name: IrqSafeSpinLock<Option<Vec<u8>>>,
+    name: SharedRegistryLock<Option<Vec<u8>>>,
     /// Dynamic importers, held weakly: the importer's attachment owns its
     /// ops and detaches them when it drops.
-    importers: IrqSafeSpinLock<Vec<Weak<dyn DmaBufAttachOps>>>,
+    importers: SharedRegistryLock<Vec<Weak<dyn DmaBufAttachOps>>>,
 }
 
 impl Default for DmaBufObject {
@@ -423,8 +423,8 @@ impl Default for DmaBufObject {
         Self {
             resv: DmaResv::new(),
             poll: Arc::new(DmaBufPoll::default()),
-            name: IrqSafeSpinLock::new(None),
-            importers: IrqSafeSpinLock::new(Vec::new()),
+            name: SharedRegistryLock::new(None),
+            importers: SharedRegistryLock::new(Vec::new()),
         }
     }
 }

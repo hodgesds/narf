@@ -25,7 +25,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// `DRM_CLIENT_NAME_MAX_LEN` (include/uapi/drm/drm.h).
 pub const DRM_CLIENT_NAME_MAX_LEN: usize = 64;
@@ -56,14 +56,14 @@ pub struct DrmFile {
     /// then whoever issues ioctls on it unless it was ever master.
     pid: AtomicU64,
     /// `drm_file::client_name`.
-    name: IrqSafeSpinLock<Option<String>>,
+    name: SharedRegistryLock<Option<String>>,
 }
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Every open file, oldest first (Linux keeps `filelist` youngest first and
 /// `drm_clients_info` walks it backwards).
-static FILES: IrqSafeSpinLock<Vec<Arc<DrmFile>>> = IrqSafeSpinLock::new(Vec::new());
+static FILES: SharedRegistryLock<Vec<Arc<DrmFile>>> = SharedRegistryLock::new(Vec::new());
 
 /// An open's registration; dropping it removes the file from the list
 /// (drm_close_helper's `list_del(&file_priv->lhead)`).
@@ -93,7 +93,7 @@ impl DrmFileHandle {
             client_id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
             sys_admin,
             pid: AtomicU64::new(narf_filesystem::procfs::current_process_id()),
-            name: IrqSafeSpinLock::new(None),
+            name: SharedRegistryLock::new(None),
         });
         FILES.lock().push(file.clone());
         Self(file)

@@ -12,12 +12,12 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
     task::Waker,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 #[derive(Debug)]
 struct State {
     live: AtomicBool,
-    waiters: IrqSafeSpinLock<Vec<Waker>>,
+    waiters: SharedRegistryLock<Vec<Waker>>,
 }
 
 /// Owned by the actual registration/socket provider. Cloning shares that
@@ -54,7 +54,7 @@ impl ProviderLifetime {
     pub fn new() -> Self {
         Self(Arc::new(State {
             live: AtomicBool::new(true),
-            waiters: IrqSafeSpinLock::new(Vec::new()),
+            waiters: SharedRegistryLock::new(Vec::new()),
         }))
     }
     pub fn observe(&self) -> Lifetime {

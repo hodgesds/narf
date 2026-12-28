@@ -120,7 +120,7 @@ const PCI0: [&str; 4] = ["devices", "LNXSYSTM:00", "LNXSYBUS:00", "PNP0A08:00"];
 
 /// The hierarchy, the bus links and every attribute format.
 fn smoke_sysfs_acpi_device_attrs() -> TestResult {
-    let slot: Slot = IrqSafeSpinLock::new(None);
+    let slot: Slot = SharedRegistryLock::new(None);
     let root = Kobject::new_root("acpi-attrs-test");
     publish_in(&slot, root.clone(), fixture());
     result((|| {
@@ -264,7 +264,7 @@ kernel_test_in!("filesystem/sysfs_acpi", smoke_sysfs_acpi_device_attrs);
 /// `acpi_bind_one` / `acpi_unbind_one`: link names, id reuse, `-EEXIST`,
 /// the primary physical node and `ACPI_COMPANION`.
 fn smoke_sysfs_acpi_bind_physical_nodes() -> TestResult {
-    let slot: Slot = IrqSafeSpinLock::new(None);
+    let slot: Slot = SharedRegistryLock::new(None);
     let root = Kobject::new_root("acpi-bind-test");
     publish_in(&slot, root.clone(), fixture());
     result((|| {
@@ -345,7 +345,7 @@ kernel_test_in!(
 /// `acpi_device_modalias` of a companion: the recorded string; none for a
 /// device that is not present or an object the scan does not know.
 fn smoke_sysfs_acpi_companion_modalias() -> TestResult {
-    let slot: Slot = IrqSafeSpinLock::new(None);
+    let slot: Slot = SharedRegistryLock::new(None);
     publish_in(&slot, Kobject::new_root("acpi-modalias-test"), fixture());
     result((|| {
         check(
@@ -370,7 +370,7 @@ kernel_test_in!("filesystem/sysfs_acpi", smoke_sysfs_acpi_companion_modalias);
 /// bound to the companion; none for a device that is not present, an
 /// unknown object, or a device that already has another physical node.
 fn smoke_sysfs_acpi_platform_device() -> TestResult {
-    let slot: Slot = IrqSafeSpinLock::new(None);
+    let slot: Slot = SharedRegistryLock::new(None);
     let root = Kobject::new_root("acpi-platform-test");
     publish_in(&slot, root.clone(), fixture());
     result((|| {

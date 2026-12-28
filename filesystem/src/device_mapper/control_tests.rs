@@ -24,7 +24,7 @@ impl Disks {
             for (i, sector) in bytes.chunks_mut(512).enumerate() {
                 sector.fill(i as u8);
             }
-            Arc::new(Ram(IrqSafeSpinLock::new(bytes)))
+            Arc::new(Ram(SharedRegistryLock::new(bytes)))
         }
         crate::sysfs::__reset_for_test();
         let saved = Some(registry::__snapshot_for_test());
@@ -357,7 +357,7 @@ fn live_reload() -> Result<(), &'static str> {
         return Err("geometry accepted or refused wrongly");
     }
     let node = crate::devfs_block::lookup_block_file(dm).ok_or("node")?;
-    let context = Context(IrqSafeSpinLock::new(vec![0u8; 16]));
+    let context = Context(SharedRegistryLock::new(vec![0u8; 16]));
     narf_scheduler::block_on_spin(node.ioctl_user(0x301, 0, &context)).map_err(|_| "getgeo")?;
     if context.0.lock()[..] != [2, 8, 4, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0] {
         return Err("HDIO_GETGEO");
@@ -769,7 +769,7 @@ impl BlockDeviceSync for Coarse {
 /// limits of the one it replaces.
 fn block_size_change() -> Result<(), &'static str> {
     let _disks = Disks::new();
-    let coarse = Coarse(Ram(IrqSafeSpinLock::new(vec![0u8; 1024 * 512])));
+    let coarse = Coarse(Ram(SharedRegistryLock::new(vec![0u8; 1024 * 512])));
     narf_block::register_block_device("dmt-c", Arc::new(coarse));
     let fine = [(0, 64, "linear", "/dev/dmt-a 0")];
     let dm = activate("dmt-lv", &fine)?;
@@ -813,7 +813,7 @@ fn events() -> Result<(), &'static str> {
     })));
     let file = Control.open_instance().ok_or("control does not open")?;
     let ioctl = |cmd: u8, b: Vec<u8>| {
-        let ctx = Context(IrqSafeSpinLock::new(b));
+        let ctx = Context(SharedRegistryLock::new(b));
         narf_scheduler::block_on_spin(file.ioctl_user(0xc138_fd00 | u32::from(cmd), 0, &ctx))
             .map(|_| core::mem::take(&mut *ctx.0.lock()))
     };

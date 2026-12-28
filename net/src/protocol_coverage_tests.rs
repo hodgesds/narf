@@ -31,7 +31,7 @@ use alloc::vec::Vec;
 use ::core::sync::atomic::Ordering;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::pkt::{
     ip_checksum, set_ipv4_checksum, write_eth_header, ETHERTYPE_IPV4, ETH_HDR_LEN, IPV4_HDR_LEN,
@@ -42,7 +42,7 @@ use crate::pkt::{
 
 /// Outbound frames captured from the `cov-*` interfaces. Separate from the
 /// capture cells other test modules use, so no cross-module interference.
-static COV_TX: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+static COV_TX: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
 
 fn cov_send(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     COV_TX.lock().push(frame.to_vec());

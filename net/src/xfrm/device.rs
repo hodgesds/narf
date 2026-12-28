@@ -81,7 +81,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::output::Way;
 use super::policy::XfrmPolicy;
@@ -254,7 +254,7 @@ struct OpsEntry {
     ops: Arc<dyn XfrmDevOps>,
 }
 
-static OPS: IrqSafeSpinLock<Vec<OpsEntry>> = IrqSafeSpinLock::new(Vec::new());
+static OPS: SharedRegistryLock<Vec<OpsEntry>> = SharedRegistryLock::new(Vec::new());
 
 /// `netdev->xfrmdev_ops = ops` for interface `name`. Call before
 /// advertising [`NETIF_F_HW_ESP`] ([`crate::iface::set_hw_features`]):

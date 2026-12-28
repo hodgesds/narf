@@ -15,9 +15,9 @@ use narf_filesystem::{dma_buf::*, DrmFence, InstallFdError, IoctlContext};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 struct Cpu {
-    bytes: IrqSafeSpinLock<[u8; 32]>,
-    input: IrqSafeSpinLock<Option<Vec<Arc<dyn DrmFence>>>>,
-    exported: IrqSafeSpinLock<Vec<Arc<dyn DrmFence>>>,
+    bytes: SharedRegistryLock<[u8; 32]>,
+    input: SharedRegistryLock<Option<Vec<Arc<dyn DrmFence>>>>,
+    exported: SharedRegistryLock<Vec<Arc<dyn DrmFence>>>,
     lookups: AtomicUsize,
     parks: AtomicUsize,
     fault: AtomicBool,
@@ -25,9 +25,9 @@ struct Cpu {
 impl Cpu {
     fn new() -> Self {
         Self {
-            bytes: IrqSafeSpinLock::new([0; 32]),
-            input: IrqSafeSpinLock::new(None),
-            exported: IrqSafeSpinLock::new(Vec::new()),
+            bytes: SharedRegistryLock::new([0; 32]),
+            input: SharedRegistryLock::new(None),
+            exported: SharedRegistryLock::new(Vec::new()),
             lookups: AtomicUsize::new(0),
             parks: AtomicUsize::new(0),
             fault: AtomicBool::new(false),

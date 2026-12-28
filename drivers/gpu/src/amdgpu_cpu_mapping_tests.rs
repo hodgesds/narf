@@ -16,8 +16,8 @@ const CARD: u32 = 0xfee6;
 
 /// Address spaces the substitute VM hook revokes, plus a one-shot request
 /// to add a fence after preflight but before the freeze.
-static SPACES: IrqSafeSpinLock<Vec<Arc<AddressSpace>>> = IrqSafeSpinLock::new(Vec::new());
-static LATE_FENCE: IrqSafeSpinLock<Option<Arc<GemObject>>> = IrqSafeSpinLock::new(None);
+static SPACES: SharedRegistryLock<Vec<Arc<AddressSpace>>> = SharedRegistryLock::new(Vec::new());
+static LATE_FENCE: SharedRegistryLock<Option<Arc<GemObject>>> = SharedRegistryLock::new(None);
 
 #[derive(Debug)]
 struct Signalled;

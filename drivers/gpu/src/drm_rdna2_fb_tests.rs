@@ -14,7 +14,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 struct Fixture {
     index: u32,
-    mode: Arc<narf_lib::sync::IrqSafeSpinLock<Card>>,
+    mode: Arc<narf_lib::sync::SharedRegistryLock<Card>>,
     _bar: Vec<u8>,
 }
 

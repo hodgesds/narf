@@ -13,7 +13,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::fuse::{
     pod_as_bytes, pod_from_bytes, FuseAttr, FuseAttrOut, FuseEntryOut, FuseInHeader, FuseInitOut,
@@ -44,7 +44,7 @@ struct Server {
     refuse: i32,
 }
 
-static SERVER: IrqSafeSpinLock<Option<Server>> = IrqSafeSpinLock::new(None);
+static SERVER: SharedRegistryLock<Option<Server>> = SharedRegistryLock::new(None);
 
 /// Look at the server, or change it, between two requests.
 fn server<T>(look: impl FnOnce(&mut Server) -> T) -> T {

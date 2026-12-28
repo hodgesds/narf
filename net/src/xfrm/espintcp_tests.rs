@@ -13,7 +13,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::espintcp::{self, MSG_DONTWAIT, MSG_PEEK};
 use super::output::output_one;
@@ -41,7 +41,7 @@ const KEY: [u8; 20] = [
 ];
 const PORT: u16 = 4500;
 
-static WIRE: IrqSafeSpinLock<Vec<(u64, Vec<u8>)>> = IrqSafeSpinLock::new(Vec::new());
+static WIRE: SharedRegistryLock<Vec<(u64, Vec<u8>)>> = SharedRegistryLock::new(Vec::new());
 
 fn wire_send(cookie: u64, frame: &[u8], _: crate::TxMeta) -> Result<(), ()> {
     WIRE.lock().push((cookie, frame.to_vec()));

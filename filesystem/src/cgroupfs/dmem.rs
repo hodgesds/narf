@@ -35,7 +35,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::controller::{Controller, ControllerState};
 use crate::FsError;
@@ -52,8 +52,8 @@ const FILES: &[&str] = &[
 /// Registered device-memory regions: name -> capacity bytes.
 /// Populated by a GPU/accelerator driver at probe; empty on
 /// machines without one.
-static REGIONS: IrqSafeSpinLock<BTreeMap<&'static str, u64>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static REGIONS: SharedRegistryLock<BTreeMap<&'static str, u64>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Register a device-memory region so the `dmem.*` files carry
 /// its row. Call at probe.
@@ -94,14 +94,14 @@ impl Controller for DmemController {
 
     fn new_state(&self, _parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
         Arc::new(DmemState {
-            limits: IrqSafeSpinLock::new(BTreeMap::new()),
+            limits: SharedRegistryLock::new(BTreeMap::new()),
         })
     }
 }
 
 #[derive(Debug)]
 pub struct DmemState {
-    limits: IrqSafeSpinLock<BTreeMap<&'static str, DmemLimits>>,
+    limits: SharedRegistryLock<BTreeMap<&'static str, DmemLimits>>,
 }
 
 impl ControllerState for DmemState {
@@ -205,7 +205,7 @@ mod tests {
         }
         // Unregistered region: write refused, no inert row.
         let state = DmemState {
-            limits: IrqSafeSpinLock::new(BTreeMap::new()),
+            limits: SharedRegistryLock::new(BTreeMap::new()),
         };
         if state.write("dmem.max", b"no_such_gpu0 1\n").is_ok() {
             return TestResult::Fail("unregistered dmem region accepted");

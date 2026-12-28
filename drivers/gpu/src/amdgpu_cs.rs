@@ -87,7 +87,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use narf_filesystem::dma_buf::{DmaResvFence, DmaResvSnapshot, DmaResvUsage};
 use narf_filesystem::killable::{interruptible, killable};
@@ -623,8 +623,8 @@ pub trait Submitter: Send + Sync {
     }
 }
 
-static SUBMITTERS: IrqSafeSpinLock<Vec<(u32, Arc<dyn Submitter>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static SUBMITTERS: SharedRegistryLock<Vec<(u32, Arc<dyn Submitter>)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Let DRM card `card`'s clients submit through `submitter`.
 pub fn register_submitter(card: u32, submitter: Arc<dyn Submitter>) {
@@ -737,7 +737,7 @@ pub(crate) fn elide_ordered_deps(
 
 /// The last ticket each (card, ring) handed out — `centity->sequence - 1`,
 /// kept per ring rather than per context entity (tickets are per ring).
-static ISSUED: IrqSafeSpinLock<Vec<(u32, u32, u64)>> = IrqSafeSpinLock::new(Vec::new());
+static ISSUED: SharedRegistryLock<Vec<(u32, u32, u64)>> = SharedRegistryLock::new(Vec::new());
 
 fn note_issued(card: u32, ticket: u64) {
     let ring = (ticket >> 32) as u32;
@@ -1005,7 +1005,8 @@ impl narf_filesystem::DrmFence for Scheduled {
 /// Memory a running job may still reach, freed once its card's engine
 /// completes every ticket it waits for.
 type Held = Box<dyn core::any::Any + Send + Sync>;
-static DEFERRED: IrqSafeSpinLock<Vec<(u32, Vec<u64>, Held)>> = IrqSafeSpinLock::new(Vec::new());
+static DEFERRED: SharedRegistryLock<Vec<(u32, Vec<u64>, Held)>> =
+    SharedRegistryLock::new(Vec::new());
 
 // A hold can be registered after its ticket completed, including from
 // another CPU. Let native reapers cheaply detect that case on a cache hit.
@@ -1214,7 +1215,7 @@ pub struct CsOpen<'a> {
     pub vm: &'a VmState,
     pub gem: &'a crate::amdgpu_gem::GemState,
     pub ctx: &'a crate::amdgpu_ctx::CtxState,
-    pub syncobjs: &'a IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>,
+    pub syncobjs: &'a SharedRegistryLock<crate::drm::syncobj::SyncObjTable>,
     pub bo_lists: &'a crate::amdgpu_bo_list::BoListTable,
     /// The caller's descriptor table (FENCE_TO_HANDLE's fd forms); `None`
     /// for a kernel caller.

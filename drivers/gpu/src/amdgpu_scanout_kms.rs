@@ -10,11 +10,11 @@ use super::*;
 #[cfg(feature = "amdgpu")]
 use crate::amdgpu_gem::{GemObject, GemState};
 #[cfg(feature = "amdgpu")]
-type ModeState = Arc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>>;
+type ModeState = Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::Card>>;
 #[cfg(feature = "amdgpu")]
-type Events = narf_lib::sync::IrqSafeSpinLock<crate::drm::card::DrmEventQueue>;
+type Events = narf_lib::sync::SharedRegistryLock<crate::drm::card::DrmEventQueue>;
 #[cfg(feature = "amdgpu")]
-type OutFences = narf_lib::sync::IrqSafeSpinLock<Vec<(u64, u64)>>;
+type OutFences = narf_lib::sync::SharedRegistryLock<Vec<(u64, u64)>>;
 
 #[cfg(feature = "amdgpu")]
 #[derive(Debug)]
@@ -776,8 +776,9 @@ pub(crate) async fn dispatch(
 /// [`invalid_at`] line. Returns the error unchanged.
 #[cfg(feature = "amdgpu")]
 fn note_kms_step(nr: u32, step: &'static str, error: FsError) -> FsError {
-    static SEEN: narf_lib::sync::IrqSafeSpinLock<Vec<(u32, &'static str, alloc::string::String)>> =
-        narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+    static SEEN: narf_lib::sync::SharedRegistryLock<
+        Vec<(u32, &'static str, alloc::string::String)>,
+    > = narf_lib::sync::SharedRegistryLock::new(Vec::new());
     let text = alloc::format!("{error:?} why=\"{}\"", last_refusal().unwrap_or(""));
     {
         let mut seen = SEEN.lock();

@@ -29,7 +29,7 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_lib::sysctl::conntrack::{self as sysctl, timeout_ns, Tunables};
 
 use super::filter::Filter;
@@ -95,7 +95,7 @@ pub fn set_max_from_ram(ram_bytes: u64) {
 }
 
 /// A tracked flow (`struct nf_conn`).
-type Flow<A> = Arc<IrqSafeSpinLock<ConntrackEntry<A>>>;
+type Flow<A> = Arc<SharedRegistryLock<ConntrackEntry<A>>>;
 
 /// `skb->_nfct`: the flow that a packet is of, and how it is
 /// (`enum ip_conntrack_info`).
@@ -467,11 +467,11 @@ impl<A: Address> Flows<A> {
 /// Connection-tracking table of the flows between addresses `A`.
 #[derive(Debug)]
 pub struct Conntrack<A = [u8; 4]> {
-    flows: IrqSafeSpinLock<Flows<A>>,
+    flows: SharedRegistryLock<Flows<A>>,
     /// The id of the next flow.
     next_id: AtomicU64,
     /// The latest packets to leave through loopback, oldest first.
-    looped: IrqSafeSpinLock<VecDeque<Looped<A>>>,
+    looped: SharedRegistryLock<VecDeque<Looped<A>>>,
     /// Hard cap on simultaneous entries; 0 is `nf_conntrack_max`.
     max_entries: usize,
     /// The timeouts and switches of the table's network namespace.
@@ -500,9 +500,9 @@ impl<A: Address> Conntrack<A> {
 
     const fn counted(max_entries: usize, count: Count, sysctl: sysctl::Namespace) -> Self {
         Self {
-            flows: IrqSafeSpinLock::new(Flows::new(count)),
+            flows: SharedRegistryLock::new(Flows::new(count)),
             next_id: AtomicU64::new(1),
-            looped: IrqSafeSpinLock::new(VecDeque::new()),
+            looped: SharedRegistryLock::new(VecDeque::new()),
             max_entries,
             sysctl,
         }
@@ -646,7 +646,7 @@ impl<A: Address> Conntrack<A> {
     fn new_flow(&self, original: Tuple<A>, tcp: Option<TcpTrack>, now_ns: u64) -> Flow<A> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let entry = ConntrackEntry::new(id, original, tcp, &self.sysctl, now_ns);
-        Arc::new(IrqSafeSpinLock::new(entry))
+        Arc::new(SharedRegistryLock::new(entry))
     }
 
     /// `__nf_conntrack_confirm`: from now on both tuples of `flow` find it. When

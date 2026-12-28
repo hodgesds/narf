@@ -119,9 +119,9 @@ pub fn initial_loopback_admin() -> AdminHandle {
 /// happen per request). These carry the authority a Linux caller holding
 /// CAP_NET_ADMIN over the interface's network namespace exercises through
 /// rtnetlink; the netlink layer decides who may use them.
-static KERNEL_ADMIN: narf_lib::sync::IrqSafeSpinLock<
+static KERNEL_ADMIN: narf_lib::sync::SharedRegistryLock<
     alloc::collections::BTreeMap<String, AdminHandle>,
-> = narf_lib::sync::IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+> = narf_lib::sync::SharedRegistryLock::new(alloc::collections::BTreeMap::new());
 
 /// The kernel-held handle for `iface`, or `None` if no such interface exists.
 pub fn kernel_admin(iface: &str) -> Option<AdminHandle> {

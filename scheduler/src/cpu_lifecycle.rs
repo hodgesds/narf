@@ -262,8 +262,8 @@ pub struct PhysicalHooks {
     pub restart: unsafe fn(u32) -> bool,
 }
 
-static PHYSICAL: narf_lib::sync::IrqSafeSpinLock<Option<PhysicalHooks>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static PHYSICAL: narf_lib::sync::SharedRegistryLock<Option<PhysicalHooks>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// Install the architecture's stop and restart.
 pub fn set_physical_hooks(hooks: PhysicalHooks) {

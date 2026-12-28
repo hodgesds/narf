@@ -496,7 +496,7 @@ pub(crate) fn set_port_state(uid: DevUid, state: u8) -> Result<(), i32> {
 #[cfg(any(test, feature = "kernel-test"))]
 mod kernel_smoke {
     use narf_kernel_test::{kernel_test_in, TestResult};
-    use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::sync::SharedRegistryLock;
 
     use super::super::{
         add_port, adopt_address, br_handle_frame, bridge_dellink, fdb_dump, forward,
@@ -517,11 +517,11 @@ mod kernel_smoke {
     /// A bridge with a better priority than the one tested.
     const ROOT: [u8; 8] = [0x10, 0, 0x02, 0, 0, 0xfe, 3, 1];
 
-    static TX0: IrqSafeSpinLock<usize> = IrqSafeSpinLock::new(0);
-    static TX1: IrqSafeSpinLock<usize> = IrqSafeSpinLock::new(0);
+    static TX0: SharedRegistryLock<usize> = SharedRegistryLock::new(0);
+    static TX1: SharedRegistryLock<usize> = SharedRegistryLock::new(0);
 
     /// The bridge-family link messages that were multicast.
-    static NOTES: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+    static NOTES: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
 
     fn note(_net_ns_id: u64, group_mask: u32, message: &[u8]) {
         if group_mask == 1 && message.get(16) == Some(&7) {
@@ -1340,7 +1340,7 @@ mod kernel_smoke {
     kernel_test_in!("net/bridge", smoke_bridge_address_follows_ports);
 
     /// How often the bridge's address changed.
-    static ADDRESSES: IrqSafeSpinLock<Vec<[u8; 6]>> = IrqSafeSpinLock::new(Vec::new());
+    static ADDRESSES: SharedRegistryLock<Vec<[u8; 6]>> = SharedRegistryLock::new(Vec::new());
 
     fn note_address(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
         if event == nn::NETDEV_CHANGEADDR && info.dev.name == BRIDGE {

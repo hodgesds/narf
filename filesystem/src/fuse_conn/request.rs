@@ -16,7 +16,7 @@ use core::sync::atomic::Ordering;
 use core::task::{Context, Poll};
 
 use narf_lib::readiness::WaitQueue;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
 use super::{
@@ -33,7 +33,7 @@ pub(super) type BackgroundEnd = Box<dyn FnOnce(Result<Vec<u8>, i32>) + Send>;
 
 /// Answer slots of the parallel requests in flight, in request order: `None`
 /// until that request's answer (or error) has come in.
-type ReplySlots = Arc<IrqSafeSpinLock<Vec<Option<Result<Vec<u8>, FsError>>>>>;
+type ReplySlots = Arc<SharedRegistryLock<Vec<Option<Result<Vec<u8>, FsError>>>>>;
 
 /// A request that nobody waits for in a [`super::ReplyFuture`].
 pub(super) struct Background {
@@ -290,7 +290,7 @@ impl FuseConnection {
         bodies: Vec<Vec<u8>>,
     ) -> Vec<Result<Vec<u8>, FsError>> {
         self.admit().await.ok();
-        let slots: ReplySlots = Arc::new(IrqSafeSpinLock::new(
+        let slots: ReplySlots = Arc::new(SharedRegistryLock::new(
             core::iter::repeat_with(|| None)
                 .take(bodies.len())
                 .collect(),
@@ -384,7 +384,7 @@ impl FuseConnection {
 }
 
 /// The connections whose server set a timeout.
-static TIMED: IrqSafeSpinLock<Vec<Weak<FuseConnection>>> = IrqSafeSpinLock::new(Vec::new());
+static TIMED: SharedRegistryLock<Vec<Weak<FuseConnection>>> = SharedRegistryLock::new(Vec::new());
 static TIMEOUT_WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(check_timeouts), false);
 
 /// `FUSE_TIMEOUT_TIMER_FREQ`.

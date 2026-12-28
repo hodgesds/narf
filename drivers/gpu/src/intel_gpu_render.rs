@@ -15,7 +15,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use narf_filesystem::{FsError, IoctlContext};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::intel_gpu::Generation;
 use crate::intel_gpu_gem::GemState;
@@ -866,7 +866,7 @@ impl Namespaces {
 /// A private, non-Copy reservation. Only this exact nonce may publish or
 /// roll back its slot; a pending name is never in the claimable context map.
 struct PendingContext<'a> {
-    namespaces: &'a IrqSafeSpinLock<Namespaces>,
+    namespaces: &'a SharedRegistryLock<Namespaces>,
     id: u32,
     nonce: u64,
 }
@@ -918,12 +918,12 @@ impl Drop for PendingContext<'_> {
 #[derive(Debug)]
 pub struct RenderFile {
     pub gem: GemState,
-    pub(crate) syncobjs: Arc<IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
+    pub(crate) syncobjs: Arc<SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
     /// Shared (not merely borrowed) so the i915 OA pin's release callback
     /// — built during PERF_OPEN dispatch — can outlive the dispatch and
     /// unpin the context when the stream closes. Every other use goes
     /// through `Arc`'s deref to the lock and is unchanged.
-    namespaces: Arc<IrqSafeSpinLock<Namespaces>>,
+    namespaces: Arc<SharedRegistryLock<Namespaces>>,
     xe: crate::intel_gpu_xe::XeFile,
 }
 
@@ -938,10 +938,10 @@ impl RenderFile {
         Self {
             gem: GemState::new(),
             xe: crate::intel_gpu_xe::XeFile::new(),
-            syncobjs: Arc::new(IrqSafeSpinLock::new(
+            syncobjs: Arc::new(SharedRegistryLock::new(
                 crate::drm::syncobj::SyncObjTable::new(),
             )),
-            namespaces: Arc::new(IrqSafeSpinLock::new(Namespaces::new())),
+            namespaces: Arc::new(SharedRegistryLock::new(Namespaces::new())),
         }
     }
 
@@ -2578,16 +2578,16 @@ pub(crate) mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     pub(crate) struct User {
-        bytes: IrqSafeSpinLock<Vec<u8>>,
-        fail_write: IrqSafeSpinLock<Option<u64>>,
-        fail_read: IrqSafeSpinLock<Option<u64>>,
+        bytes: SharedRegistryLock<Vec<u8>>,
+        fail_write: SharedRegistryLock<Option<u64>>,
+        fail_read: SharedRegistryLock<Option<u64>>,
     }
     impl User {
         pub(crate) fn new() -> Self {
             Self {
-                bytes: IrqSafeSpinLock::new(vec![0; 32768]),
-                fail_write: IrqSafeSpinLock::new(None),
-                fail_read: IrqSafeSpinLock::new(None),
+                bytes: SharedRegistryLock::new(vec![0; 32768]),
+                fail_write: SharedRegistryLock::new(None),
+                fail_read: SharedRegistryLock::new(None),
             }
         }
         pub(crate) fn store(&self, address: u64, data: &[u8]) {

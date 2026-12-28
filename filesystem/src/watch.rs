@@ -15,7 +15,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::{InodeKey, Mount, MountLookup};
 
@@ -57,9 +57,9 @@ pub struct Watcher {
 }
 
 static IS_WATCHED: AtomicBool = AtomicBool::new(false);
-static WATCHER: IrqSafeSpinLock<Option<Watcher>> = IrqSafeSpinLock::new(None);
+static WATCHER: SharedRegistryLock<Option<Watcher>> = SharedRegistryLock::new(None);
 /// The changes of mount tables that are still locked, or were just now.
-static CHANGES: IrqSafeSpinLock<Vec<MountChange>> = IrqSafeSpinLock::new(Vec::new());
+static CHANGES: SharedRegistryLock<Vec<MountChange>> = SharedRegistryLock::new(Vec::new());
 
 /// Tell `watcher` from now on.
 pub fn watch(watcher: Watcher) {

@@ -8,7 +8,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_lib::sysctl::conntrack::{timeout_ns, INITIAL};
 
 use super::conntrack::tcp::{self, Segment, TcpTrack, ACK, FIN, RST, SYN};
@@ -91,7 +91,7 @@ use Took::{In, Invalid, Last, Passed, Reopen};
 /// A tracked connection. Its opener counts from 1000 and its other side from
 /// 5000.
 struct Conn {
-    flow: Arc<IrqSafeSpinLock<ConntrackEntry>>,
+    flow: Arc<SharedRegistryLock<ConntrackEntry>>,
     now: u64,
 }
 

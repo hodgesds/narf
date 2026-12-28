@@ -115,8 +115,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::net::{callers_net_ns_id, resolve_namespace};
 use super::sys::{register_sysctl, SysctlEntry};
@@ -217,13 +216,13 @@ pub static UNIX_MAX_DGRAM_QLEN: AtomicU32 = AtomicU32::new(10);
 
 /// Active congestion-control algorithm name. Defaults to "cubic".
 /// Valid values: "cubic", "reno", "bbr" (subset of available).
-pub static TCP_CONG_ALG: IrqSafeSpinLock<[u8; 16]> =
-    IrqSafeSpinLock::new(*b"cubic\0\0\0\0\0\0\0\0\0\0\0");
+pub static TCP_CONG_ALG: SharedRegistryLock<[u8; 16]> =
+    SharedRegistryLock::new(*b"cubic\0\0\0\0\0\0\0\0\0\0\0");
 /// Allowed set for writes (validated at write time).
 const AVAILABLE_CONG: &[&str] = &["cubic", "reno", "bbr"];
 /// Allowed congestion algorithms (writable subset of available).
-static TCP_ALLOWED_CONG: IrqSafeSpinLock<[u8; 32]> =
-    IrqSafeSpinLock::new(*b"cubic reno bbr\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+static TCP_ALLOWED_CONG: SharedRegistryLock<[u8; 32]> =
+    SharedRegistryLock::new(*b"cubic reno bbr\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
 
 // ── net.ipv6 atomics ────────────────────────────────────────────────────
 
@@ -249,19 +248,19 @@ fn parse_ipv6_conf(key: narf_lib::sysctl::ipv6::Key, s: &str) -> Result<i32, FsE
 
 // ── Helpers ──────────────────────────────────────────────────────────────
 
-fn read_cstring_16(slot: &IrqSafeSpinLock<[u8; 16]>) -> String {
+fn read_cstring_16(slot: &SharedRegistryLock<[u8; 16]>) -> String {
     let g = slot.lock();
     let end = g.iter().position(|&b| b == 0).unwrap_or(16);
     core::str::from_utf8(&g[..end]).unwrap_or("?").to_string()
 }
 
-fn read_cstring_32(slot: &IrqSafeSpinLock<[u8; 32]>) -> String {
+fn read_cstring_32(slot: &SharedRegistryLock<[u8; 32]>) -> String {
     let g = slot.lock();
     let end = g.iter().position(|&b| b == 0).unwrap_or(32);
     core::str::from_utf8(&g[..end]).unwrap_or("?").to_string()
 }
 
-fn write_cstring_16(slot: &IrqSafeSpinLock<[u8; 16]>, val: &str) -> Result<(), FsError> {
+fn write_cstring_16(slot: &SharedRegistryLock<[u8; 16]>, val: &str) -> Result<(), FsError> {
     let bytes = val.as_bytes();
     if bytes.len() >= 16 {
         return Err(FsError::InvalidData);
@@ -272,7 +271,7 @@ fn write_cstring_16(slot: &IrqSafeSpinLock<[u8; 16]>, val: &str) -> Result<(), F
     Ok(())
 }
 
-fn write_cstring_32(slot: &IrqSafeSpinLock<[u8; 32]>, val: &str) -> Result<(), FsError> {
+fn write_cstring_32(slot: &SharedRegistryLock<[u8; 32]>, val: &str) -> Result<(), FsError> {
     let bytes = val.as_bytes();
     if bytes.len() >= 32 {
         return Err(FsError::InvalidData);
@@ -524,8 +523,8 @@ pub struct DeviceNames {
     pub shown: fn(u64, &str) -> Option<alloc::string::String>,
 }
 
-static DEVICE_NAMES: narf_lib::sync::IrqSafeSpinLock<Option<DeviceNames>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static DEVICE_NAMES: narf_lib::sync::SharedRegistryLock<Option<DeviceNames>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// Install the hooks that tell of network devices. Idempotent.
 pub fn install_device_names(hooks: DeviceNames) {

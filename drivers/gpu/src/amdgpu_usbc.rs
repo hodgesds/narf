@@ -10,7 +10,7 @@ use core::{
     fmt::Write as _,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Detection is distinct from an active scanout. A successful EDID read does
 /// not imply source encoder configuration or DisplayPort link training.
@@ -23,7 +23,7 @@ pub struct Sink {
     pub dpcd: [u8; 16],
     pub edid: Vec<u8>,
 }
-static SINKS: IrqSafeSpinLock<Vec<Sink>> = IrqSafeSpinLock::new(Vec::new());
+static SINKS: SharedRegistryLock<Vec<Sink>> = SharedRegistryLock::new(Vec::new());
 static OWNED: AtomicBool = AtomicBool::new(false);
 // 0 idle, 1 mailbox cycle in progress, 2 suspended. Suspend never waits for
 // another executor task while holding a synchronous PM callback's context.

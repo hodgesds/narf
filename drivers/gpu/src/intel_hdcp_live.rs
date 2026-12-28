@@ -64,7 +64,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use core::task::{Context, Poll};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::drm::card::{ConnectorType, ContentProtection};
 use crate::intel_gpu_aux::MmioWindow;
@@ -266,7 +266,7 @@ fn inherited_edp<M: MmioWindow + Sync + ?Sized>(
     transcoder: u8,
     ddi: Ddi,
 ) -> Result<bool, HdcpError> {
-    static SEEN: IrqSafeSpinLock<Option<(u8, Ddi, bool)>> = IrqSafeSpinLock::new(None);
+    static SEEN: SharedRegistryLock<Option<(u8, Ddi, bool)>> = SharedRegistryLock::new(None);
     if let Some((t, d, edp)) = *SEEN.lock() {
         if (t, d) == (transcoder, ddi) {
             return Ok(edp);
@@ -460,7 +460,7 @@ fn select(routes: Result<Vec<RouteDesc>, HdcpError>) -> Result<Option<RouteDesc>
 // ── CP_IRQ ───────────────────────────────────────────────────────────
 
 /// The sink's CP_IRQs per route key (`hdcp->cp_irq_count`).
-static CP_IRQS: IrqSafeSpinLock<Vec<(u64, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static CP_IRQS: SharedRegistryLock<Vec<(u64, u32)>> = SharedRegistryLock::new(Vec::new());
 
 fn cp_irq_count(key: u64) -> u32 {
     CP_IRQS
@@ -599,7 +599,7 @@ enum GscSlot {
     },
 }
 
-static GSC: IrqSafeSpinLock<GscSlot> = IrqSafeSpinLock::new(GscSlot::Idle);
+static GSC: SharedRegistryLock<GscSlot> = SharedRegistryLock::new(GscSlot::Idle);
 static GSC_TICKET: AtomicU64 = AtomicU64::new(1);
 static GSC_READY: AtomicBool = AtomicBool::new(false);
 /// How long a submission may take end to end (`HZ` for the job, plus the
@@ -853,8 +853,8 @@ impl core::fmt::Debug for Slot {
     }
 }
 
-static SLOTS: IrqSafeSpinLock<Vec<Slot>> = IrqSafeSpinLock::new(Vec::new());
-static ATTACHED: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+static SLOTS: SharedRegistryLock<Vec<Slot>> = SharedRegistryLock::new(Vec::new());
+static ATTACHED: SharedRegistryLock<Vec<u32>> = SharedRegistryLock::new(Vec::new());
 
 /// The DRM card of the probed Intel function.
 fn card_for_bar(bar: &narf_bus::MmioRegion) -> Option<u32> {

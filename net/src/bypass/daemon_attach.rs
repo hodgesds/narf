@@ -63,8 +63,8 @@ impl core::fmt::Debug for AttachRecord {
     }
 }
 
-static RECORDS: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<AttachRecord>> =
-    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static RECORDS: narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<AttachRecord>> =
+    narf_lib::sync::SharedRegistryLock::new(alloc::vec::Vec::new());
 
 /// Real implementation of `stack::attach`. Validates both caps,
 /// registers the daemon's bypass socket as the whole-NIC owner of

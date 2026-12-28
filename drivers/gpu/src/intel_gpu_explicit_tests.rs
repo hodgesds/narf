@@ -10,7 +10,7 @@ use narf_filesystem::{DrmFence, InstallFdError, IoctlContext};
 
 struct Fds {
     user: User,
-    files: IrqSafeSpinLock<BTreeMap<i32, Vec<Arc<dyn DrmFence>>>>,
+    files: SharedRegistryLock<BTreeMap<i32, Vec<Arc<dyn DrmFence>>>>,
     fail_report: AtomicBool,
     full: AtomicBool,
 }
@@ -18,7 +18,7 @@ impl Fds {
     fn new() -> Self {
         Self {
             user: User::new(),
-            files: IrqSafeSpinLock::new(BTreeMap::new()),
+            files: SharedRegistryLock::new(BTreeMap::new()),
             fail_report: AtomicBool::new(false),
             full: AtomicBool::new(false),
         }
@@ -127,13 +127,13 @@ kernel_test_in!(
 
 fn setup(platform: GtPlatform, gt: &GuCGt<Window, Arena>) -> (Arc<Mailbox>, DeviceInfo) {
     let backend = Arc::new(Mailbox {
-        status: IrqSafeSpinLock::new(Some(UserStatus {
+        status: SharedRegistryLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
             submission_version: gt.submission_version(),
             engines: gt.engines().unwrap(),
         })),
-        pending: IrqSafeSpinLock::new(Vec::new()),
+        pending: SharedRegistryLock::new(Vec::new()),
     });
     let info = DeviceInfo {
         device_id: 0xe20b,

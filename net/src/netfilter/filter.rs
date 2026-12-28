@@ -25,8 +25,8 @@ use core::cmp::Reverse;
 use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
-use narf_lib::mutex::Mutex;
-use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::mutex::SharedMutex;
+use narf_lib::sync::{OnceLock, SharedRegistryLock};
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkFuture, WorkRef};
 
 use super::rules::{BaseHook, Chain, ElemData, Garbage, Match, Rule, Table};
@@ -627,10 +627,10 @@ fn next_generation(generation: u32) -> u32 {
 }
 
 /// What was replaced while a packet read it.
-static RETIRED: IrqSafeSpinLock<Vec<Arc<Live>>> = IrqSafeSpinLock::new(Vec::new());
+static RETIRED: SharedRegistryLock<Vec<Arc<Live>>> = SharedRegistryLock::new(Vec::new());
 
 /// What nobody reads and is still to be freed.
-static GARBAGE: IrqSafeSpinLock<Vec<Garbage>> = IrqSafeSpinLock::new(Vec::new());
+static GARBAGE: SharedRegistryLock<Vec<Garbage>> = SharedRegistryLock::new(Vec::new());
 
 /// How many rules, chains and the like are freed at once.
 const FREED_AT_ONCE: usize = 1000;
@@ -711,7 +711,7 @@ impl Current {
 /// The ruleset of a network namespace, and what packets need to know of it.
 #[derive(Debug)]
 pub struct Filter {
-    inner: IrqSafeSpinLock<Current>,
+    inner: SharedRegistryLock<Current>,
     /// What the ruleset needs of each packet, readable without the lock: a
     /// bit for each [`slot`] with a base chain, [`ACTIVE_CT`] and
     /// [`ACTIVE_CT6`].
@@ -720,7 +720,7 @@ pub struct Filter {
     /// ones.
     conntrack_starts: [AtomicU32; 2],
     /// `nft_net->commit_mutex`: held from the start of a batch to its end.
-    pub(crate) commit_mutex: Mutex<()>,
+    pub(crate) commit_mutex: SharedMutex<()>,
 }
 
 impl Default for Filter {
@@ -732,10 +732,10 @@ impl Default for Filter {
 impl Filter {
     pub fn new() -> Self {
         Self {
-            inner: IrqSafeSpinLock::new(Current::new()),
+            inner: SharedRegistryLock::new(Current::new()),
             active: AtomicU16::new(0),
             conntrack_starts: [AtomicU32::new(0), AtomicU32::new(0)],
-            commit_mutex: Mutex::new(()),
+            commit_mutex: SharedMutex::new(()),
         }
     }
 

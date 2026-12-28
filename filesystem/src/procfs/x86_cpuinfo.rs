@@ -7,7 +7,7 @@
 use alloc::string::String;
 use core::fmt::Write;
 use narf_arch::x86_64::{cpu_bugs::CpuFacts, cpuid::cpuid, ident, xsave::read_xcr0};
-use narf_lib::{percpu, sync::IrqSafeSpinLock};
+use narf_lib::{percpu, sync::SharedRegistryLock};
 
 #[derive(Clone, Copy)]
 pub(super) struct CpuInfo {
@@ -29,8 +29,8 @@ pub(super) struct CpuInfo {
     facts: CpuFacts,
 }
 
-static INFO: [IrqSafeSpinLock<Option<CpuInfo>>; percpu::MAX_CPUS] =
-    [const { IrqSafeSpinLock::new(None) }; percpu::MAX_CPUS];
+static INFO: [SharedRegistryLock<Option<CpuInfo>>; percpu::MAX_CPUS] =
+    [const { SharedRegistryLock::new(None) }; percpu::MAX_CPUS];
 
 /// Called by the pinned CPU telemetry worker, including on CPUs without
 /// frequency counters. The slot lock keeps all reads on the same CPU.

@@ -1760,8 +1760,8 @@ fn ipv6_address_events_follow_duplicate_detection() -> narf_kernel_test::TestRes
     fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
         Ok(())
     }
-    static CAPTURED: narf_lib::sync::IrqSafeSpinLock<Vec<(u32, Vec<u8>)>> =
-        narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+    static CAPTURED: narf_lib::sync::SharedRegistryLock<Vec<(u32, Vec<u8>)>> =
+        narf_lib::sync::SharedRegistryLock::new(Vec::new());
     fn capture(_net_ns_id: u64, group_mask: u32, message: &[u8]) {
         CAPTURED.lock().push((group_mask, message.to_vec()));
     }
@@ -1824,8 +1824,8 @@ narf_kernel_test::kernel_test_in!(
 /// takes the lifetimes of IFA_CACHEINFO.
 fn ipv6_address_used_at_once_is_announced() -> narf_kernel_test::TestResult {
     use narf_lib::sysctl::ipv6::{all, set_all, set_device, Key};
-    static CAPTURED: narf_lib::sync::IrqSafeSpinLock<Vec<Vec<u8>>> =
-        narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+    static CAPTURED: narf_lib::sync::SharedRegistryLock<Vec<Vec<u8>>> =
+        narf_lib::sync::SharedRegistryLock::new(Vec::new());
     fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
         Ok(())
     }
@@ -2180,8 +2180,8 @@ fn carrier_change_multicasts_newlink() -> narf_kernel_test::TestResult {
     fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
         Ok(())
     }
-    static CAPTURED: narf_lib::sync::IrqSafeSpinLock<Vec<(u64, u32, Vec<u8>)>> =
-        narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+    static CAPTURED: narf_lib::sync::SharedRegistryLock<Vec<(u64, u32, Vec<u8>)>> =
+        narf_lib::sync::SharedRegistryLock::new(Vec::new());
     fn capture(net_ns_id: u64, group_mask: u32, message: &[u8]) {
         CAPTURED
             .lock()
@@ -3044,8 +3044,8 @@ fn setlink_renames_and_moves_with_a_name() -> narf_kernel_test::TestResult {
     fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
         Ok(())
     }
-    static SEEN: narf_lib::sync::IrqSafeSpinLock<Vec<Vec<u8>>> =
-        narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+    static SEEN: narf_lib::sync::SharedRegistryLock<Vec<Vec<u8>>> =
+        narf_lib::sync::SharedRegistryLock::new(Vec::new());
     fn capture(net_ns_id: u64, group_mask: u32, message: &[u8]) {
         if net_ns_id == 0 && group_mask == 1 {
             SEEN.lock().push(message.to_vec());

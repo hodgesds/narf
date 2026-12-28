@@ -12,6 +12,7 @@
 #![cfg(target_arch = "x86_64")]
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 
 fn smoke_drivers_gpu_mode_and_family() -> TestResult {
     use crate::{GpuFamily, Mode, ModeList, SubmitKind};
@@ -12418,7 +12419,6 @@ fn smoke_amdgpu_vm_gem_va_input_fence_parks_until_signal() -> TestResult {
     use core::future::Future;
     use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
     use narf_filesystem::FsError;
-    use narf_lib::sync::IrqSafeSpinLock;
 
     let gem = GemState::new();
     let state = VmState::new();
@@ -12448,7 +12448,7 @@ fn smoke_amdgpu_vm_gem_va_input_fence_parks_until_signal() -> TestResult {
         .get_mut(sync_handle)
         .unwrap()
         .replace_fence(fence.clone());
-    let syncobjs = IrqSafeSpinLock::new(table);
+    let syncobjs = SharedRegistryLock::new(table);
 
     // A 64-byte MAP with one input fence (the layout `dispatch_inner`
     // reads only when `ioc_size(cmd) >= 64`).
@@ -12543,7 +12543,7 @@ fn smoke_amdgpu_vm_gem_va_input_fence_signalled_returns_at_once() -> TestResult 
     use crate::amdgpu_vm::{self as vm, VmState};
     use crate::drm::syncobj::{BinaryFence, DmaFence, SyncObjTable};
     use crate::drm_uapi::{self, DRM_COMMAND_BASE};
-    use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::sync::SharedRegistryLock;
 
     let gem = GemState::new();
     let state = VmState::new();
@@ -12572,7 +12572,7 @@ fn smoke_amdgpu_vm_gem_va_input_fence_signalled_returns_at_once() -> TestResult 
         .get_mut(sync_handle)
         .unwrap()
         .replace_fence(fence.clone());
-    let syncobjs = IrqSafeSpinLock::new(table);
+    let syncobjs = SharedRegistryLock::new(table);
 
     const BASE_VA: u64 = 0x1_0000_0000;
     const RW: u32 = u::AMDGPU_VM_PAGE_READABLE | u::AMDGPU_VM_PAGE_WRITEABLE;
@@ -12626,7 +12626,7 @@ fn smoke_amdgpu_vm_gem_va_input_fence_unknown_handle() -> TestResult {
     use crate::drm::syncobj::SyncObjTable;
     use crate::drm_uapi::{self, DRM_COMMAND_BASE};
     use narf_filesystem::FsError;
-    use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::sync::SharedRegistryLock;
 
     let gem = GemState::new();
     let state = VmState::new();
@@ -12645,7 +12645,7 @@ fn smoke_amdgpu_vm_gem_va_input_fence_unknown_handle() -> TestResult {
     let handle = u32::from_le_bytes(create[0..4].try_into().unwrap());
 
     let table = SyncObjTable::new();
-    let syncobjs = IrqSafeSpinLock::new(table);
+    let syncobjs = SharedRegistryLock::new(table);
 
     const BASE_VA: u64 = 0x1_0000_0000;
     const RW: u32 = u::AMDGPU_VM_PAGE_READABLE | u::AMDGPU_VM_PAGE_WRITEABLE;
@@ -12694,7 +12694,7 @@ fn smoke_amdgpu_vm_gem_va_input_fence_sync_signalled_ok() -> TestResult {
     use crate::amdgpu_vm::{self as vm, VmState};
     use crate::drm::syncobj::{BinaryFence, DmaFence, SyncObjTable};
     use crate::drm_uapi::{self, DRM_COMMAND_BASE};
-    use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::sync::SharedRegistryLock;
 
     let gem = GemState::new();
     let state = VmState::new();
@@ -12723,7 +12723,7 @@ fn smoke_amdgpu_vm_gem_va_input_fence_sync_signalled_ok() -> TestResult {
         .get_mut(sync_handle)
         .unwrap()
         .replace_fence(fence.clone());
-    let syncobjs = IrqSafeSpinLock::new(table);
+    let syncobjs = SharedRegistryLock::new(table);
 
     const BASE_VA: u64 = 0x1_0000_0000;
     const RW: u32 = u::AMDGPU_VM_PAGE_READABLE | u::AMDGPU_VM_PAGE_WRITEABLE;
@@ -13932,7 +13932,7 @@ kernel_test_in!(
 #[derive(Debug)]
 #[cfg(feature = "amdgpu")]
 struct FakeVramClear {
-    calls: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u64, u64)>>,
+    calls: narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<(u64, u64)>>,
     done: alloc::sync::Arc<core::sync::atomic::AtomicBool>,
     refuse: core::sync::atomic::AtomicBool,
 }
@@ -14015,7 +14015,7 @@ fn smoke_amdgpu_gem_places_hidden_buffers_past_the_bar() -> TestResult {
         return TestResult::Fail("setup: pools");
     };
     let engine = alloc::sync::Arc::new(FakeVramClear {
-        calls: narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new()),
+        calls: narf_lib::sync::SharedRegistryLock::new(alloc::vec::Vec::new()),
         done: Default::default(),
         refuse: Default::default(),
     });
@@ -14469,12 +14469,12 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
 
     struct Fake {
         completed: AtomicU64,
-        seen: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u64, u32, Option<u64>)>>,
+        seen: narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<(u64, u32, Option<u64>)>>,
         /// The dependency contexts of the last submitted job.
-        deps: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<Option<u64>>>,
+        deps: narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<Option<u64>>>,
         /// The last job's context health, and a job that "hung".
         health:
-            narf_lib::sync::IrqSafeSpinLock<Option<alloc::sync::Arc<crate::amdgpu_ctx::Health>>>,
+            narf_lib::sync::SharedRegistryLock<Option<alloc::sync::Arc<crate::amdgpu_ctx::Health>>>,
         hung: AtomicU64,
     }
     impl crate::amdgpu_cs::Submitter for Fake {
@@ -14589,7 +14589,8 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
         w
     };
     let card = 0x7ffe_0000;
-    let syncobjs = narf_lib::sync::IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new());
+    let syncobjs =
+        narf_lib::sync::SharedRegistryLock::new(crate::drm::syncobj::SyncObjTable::new());
     let bo_lists = crate::amdgpu_bo_list::BoListTable::new();
     let cs_open = crate::amdgpu_cs::CsOpen {
         vm: &state,
@@ -14646,9 +14647,9 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
     }
     let fake = alloc::sync::Arc::new(Fake {
         completed: AtomicU64::new(0),
-        seen: narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new()),
-        deps: narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new()),
-        health: narf_lib::sync::IrqSafeSpinLock::new(None),
+        seen: narf_lib::sync::SharedRegistryLock::new(alloc::vec::Vec::new()),
+        deps: narf_lib::sync::SharedRegistryLock::new(alloc::vec::Vec::new()),
+        health: narf_lib::sync::SharedRegistryLock::new(None),
         hung: AtomicU64::new(0),
     });
     register_submitter(card, fake.clone());

@@ -719,8 +719,8 @@ pub(super) fn sync_msi_irqs(kobj: &Arc<Kobject>, addr: PcieAddr) {
 /// Attribute names are `&'static str`; the 256 vector numbers are interned
 /// once.
 fn leak_name(vector: u8) -> &'static str {
-    static NAMES: narf_lib::sync::IrqSafeSpinLock<Vec<(u8, &'static str)>> =
-        narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+    static NAMES: narf_lib::sync::SharedRegistryLock<Vec<(u8, &'static str)>> =
+        narf_lib::sync::SharedRegistryLock::new(Vec::new());
     let mut g = NAMES.lock();
     if let Some((_, n)) = g.iter().find(|(v, _)| *v == vector) {
         return n;

@@ -89,14 +89,14 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Per-namespace xfrm state (`struct netns_xfrm`).
 #[derive(Debug)]
 pub struct NetXfrm {
     pub net_ns_id: u64,
-    pub sad: IrqSafeSpinLock<state::Sad>,
-    pub spd: IrqSafeSpinLock<policy::Spd>,
+    pub sad: SharedRegistryLock<state::Sad>,
+    pub spd: SharedRegistryLock<policy::Spd>,
     mib: [AtomicU64; MIB_COUNT],
 }
 
@@ -104,8 +104,8 @@ impl NetXfrm {
     fn new(net_ns_id: u64) -> Self {
         Self {
             net_ns_id,
-            sad: IrqSafeSpinLock::new(state::Sad::default()),
-            spd: IrqSafeSpinLock::new(policy::Spd::default()),
+            sad: SharedRegistryLock::new(state::Sad::default()),
+            spd: SharedRegistryLock::new(policy::Spd::default()),
             mib: [const { AtomicU64::new(0) }; MIB_COUNT],
         }
     }
@@ -121,7 +121,8 @@ impl NetXfrm {
     }
 }
 
-static NETS: IrqSafeSpinLock<BTreeMap<u64, Arc<NetXfrm>>> = IrqSafeSpinLock::new(BTreeMap::new());
+static NETS: SharedRegistryLock<BTreeMap<u64, Arc<NetXfrm>>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Count of configuration objects across namespaces (states, policies,
 /// socket policies, encapsulation sockets). Zero keeps every packet hook
@@ -343,8 +344,8 @@ pub(crate) fn multicast(net_ns_id: u64, group: u32, msg: &[u8]) -> bool {
 
 /// Kernel tests read the multicasts the xfrm layer emitted.
 #[cfg(any(test, feature = "kernel-test"))]
-pub(crate) static CAPTURED: IrqSafeSpinLock<Vec<(u64, u32, Vec<u8>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+pub(crate) static CAPTURED: SharedRegistryLock<Vec<(u64, u32, Vec<u8>)>> =
+    SharedRegistryLock::new(Vec::new());
 
 #[cfg(any(test, feature = "kernel-test"))]
 fn tests_capture(net_ns_id: u64, group: u32, msg: &[u8]) {

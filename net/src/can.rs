@@ -46,7 +46,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::iface::DevUid;
 use crate::netdev_notifier as nn;
@@ -453,7 +453,7 @@ pub const DEFAULT_BITRATE: u32 = 500_000;
 /// Default FD data-phase bitrate.
 pub const DEFAULT_DATA_BITRATE: u32 = 2_000_000;
 
-static DEVICES: IrqSafeSpinLock<Vec<DeviceEntry>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: SharedRegistryLock<Vec<DeviceEntry>> = SharedRegistryLock::new(Vec::new());
 
 fn can_send_placeholder(_frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     // A CAN netdev has no Ethernet send path; the stack must
@@ -922,7 +922,8 @@ fn transmit_frame(ifindex: u32, frame: &CanFrame, origin: Option<u64>) -> Result
     }
 }
 
-static PENDING_TX: IrqSafeSpinLock<VecDeque<TxAction>> = IrqSafeSpinLock::new(VecDeque::new());
+static PENDING_TX: SharedRegistryLock<VecDeque<TxAction>> =
+    SharedRegistryLock::new(VecDeque::new());
 static TX_DRAINING: AtomicBool = AtomicBool::new(false);
 
 /// How long the frames of an interface wait for room in its
@@ -930,7 +931,7 @@ static TX_DRAINING: AtomicBool = AtomicBool::new(false);
 /// apart (`j1939_tp_txtimer`, J1939_XTP_TX_RETRY_LIMIT).
 const TX_RETRY_NS: u64 = 1_000_000_000;
 /// The interfaces whose controller has no room, and since when.
-static TX_FULL: IrqSafeSpinLock<Vec<(u32, u64)>> = IrqSafeSpinLock::new(Vec::new());
+static TX_FULL: SharedRegistryLock<Vec<(u32, u64)>> = SharedRegistryLock::new(Vec::new());
 
 /// Queue protocol response frames and drain the queue
 /// iteratively. A response that provokes another response
@@ -2282,7 +2283,7 @@ struct J1939Claim {
     needs_reclaim: bool,
 }
 
-static J1939_CLAIMS: IrqSafeSpinLock<Vec<J1939Claim>> = IrqSafeSpinLock::new(Vec::new());
+static J1939_CLAIMS: SharedRegistryLock<Vec<J1939Claim>> = SharedRegistryLock::new(Vec::new());
 
 fn j1939_claimed_addr(ifindex: u32, name: u64) -> Option<u8> {
     J1939_CLAIMS
@@ -3787,7 +3788,7 @@ pub struct CanSock {
     id: u64,
     net_ns_id: u64,
     protocol: u32,
-    inner: IrqSafeSpinLock<SockInner>,
+    inner: SharedRegistryLock<SockInner>,
     readiness: Readiness,
 }
 
@@ -3802,7 +3803,7 @@ impl core::fmt::Debug for CanSock {
 }
 
 static NEXT_SOCK_ID: AtomicU64 = AtomicU64::new(1);
-static SOCKS: IrqSafeSpinLock<Vec<Weak<CanSock>>> = IrqSafeSpinLock::new(Vec::new());
+static SOCKS: SharedRegistryLock<Vec<Weak<CanSock>>> = SharedRegistryLock::new(Vec::new());
 
 fn live_socks() -> Vec<Arc<CanSock>> {
     let mut socks = SOCKS.lock();
@@ -3822,7 +3823,7 @@ impl CanSock {
             id: NEXT_SOCK_ID.fetch_add(1, Ordering::Relaxed),
             net_ns_id,
             protocol,
-            inner: IrqSafeSpinLock::new(SockInner {
+            inner: SharedRegistryLock::new(SockInner {
                 bound_ifindex: 0,
                 raw_bound: false,
                 options: CanSocketOptions::default(),
@@ -4221,14 +4222,14 @@ mod tests {
 
     #[derive(Debug)]
     struct FakeDevice {
-        sent: IrqSafeSpinLock<Vec<CanFrame>>,
-        up: IrqSafeSpinLock<bool>,
+        sent: SharedRegistryLock<Vec<CanFrame>>,
+        up: SharedRegistryLock<bool>,
     }
     impl Default for FakeDevice {
         fn default() -> Self {
             Self {
-                sent: IrqSafeSpinLock::new(Vec::new()),
-                up: IrqSafeSpinLock::new(false),
+                sent: SharedRegistryLock::new(Vec::new()),
+                up: SharedRegistryLock::new(false),
             }
         }
     }
@@ -5141,7 +5142,7 @@ mod kernel_smoke {
     #[derive(Debug)]
     struct SmallFifo {
         room: core::sync::atomic::AtomicUsize,
-        sent: IrqSafeSpinLock<Vec<u8>>,
+        sent: SharedRegistryLock<Vec<u8>>,
     }
 
     impl CanDevice for SmallFifo {
@@ -5167,7 +5168,7 @@ mod kernel_smoke {
     fn smoke_j1939_frames_wait_for_room() -> TestResult {
         let device = Arc::new(SmallFifo {
             room: core::sync::atomic::AtomicUsize::new(3),
-            sent: IrqSafeSpinLock::new(Vec::new()),
+            sent: SharedRegistryLock::new(Vec::new()),
         });
         let Ok((name, ifindex)) = register_device("can%d", "small_fifo", false, device.clone())
         else {
@@ -5213,7 +5214,7 @@ mod kernel_smoke {
         const NET: u64 = 0x6361_6e00;
         let device = Arc::new(SmallFifo {
             room: core::sync::atomic::AtomicUsize::new(0),
-            sent: IrqSafeSpinLock::new(Vec::new()),
+            sent: SharedRegistryLock::new(Vec::new()),
         });
         let Ok((name, ifindex)) = register_device("can%d", "small_fifo", false, device) else {
             return TestResult::Fail("cannot register a controller");

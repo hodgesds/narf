@@ -28,7 +28,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
 
 use narf_filesystem::{FsError, FsFuture};
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::SharedMutex;
 
 use crate::intel_gpu_aux::MmioWindow;
 use crate::intel_gpu_fence::CompletionFence;
@@ -821,14 +821,15 @@ pub(crate) struct Owner {
     dsm: Option<(u64, u64)>,
     bar: narf_bus::bar::MmioRegion,
     card: Arc<crate::drm_devfs_bridge::IntelGpuCard>,
-    state: Mutex<Option<Runtime>>,
+    state: SharedMutex<Option<Runtime>>,
     epoch: AtomicU64,
     clock: AtomicU64,
     /// The published engine set's bits (RCS0 plus the lanes that came up).
     engines: core::sync::atomic::AtomicU32,
-    topology: narf_lib::sync::IrqSafeSpinLock<Option<crate::intel_gpu_legacy_gt::LegacyTopology>>,
+    topology:
+        narf_lib::sync::SharedRegistryLock<Option<crate::intel_gpu_legacy_gt::LegacyTopology>>,
     /// The system-sleep gate ([`SleepGate`], `narf.intel.execlists_suspend=1`).
-    sleep: narf_lib::sync::IrqSafeSpinLock<SleepGate>,
+    sleep: narf_lib::sync::SharedRegistryLock<SleepGate>,
     /// A runtime is installed (set after bring-up stores it, cleared when a
     /// stop takes it): the device-PM late check refuses while it is.
     live: core::sync::atomic::AtomicBool,
@@ -1378,8 +1379,8 @@ impl UserBackend for Backend {
 
 // ── Installation ────────────────────────────────────────────────────
 
-static PENDING: narf_lib::sync::IrqSafeSpinLock<Vec<Arc<Owner>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+static PENDING: narf_lib::sync::SharedRegistryLock<Vec<Arc<Owner>>> =
+    narf_lib::sync::SharedRegistryLock::new(Vec::new());
 
 /// Stage the execlists owner for a Gen9/Gen11 function. `false` when the
 /// platform is not one of them, or another owner holds the function.
@@ -1411,12 +1412,12 @@ pub(crate) fn install(
         dsm,
         bar,
         card,
-        state: Mutex::new(None),
+        state: SharedMutex::new(None),
         epoch: AtomicU64::new(0),
         clock: AtomicU64::new(0),
         engines: core::sync::atomic::AtomicU32::new(0),
-        topology: narf_lib::sync::IrqSafeSpinLock::new(None),
-        sleep: narf_lib::sync::IrqSafeSpinLock::new(SleepGate::new()),
+        topology: narf_lib::sync::SharedRegistryLock::new(None),
+        sleep: narf_lib::sync::SharedRegistryLock::new(SleepGate::new()),
         live: core::sync::atomic::AtomicBool::new(false),
     }));
     true

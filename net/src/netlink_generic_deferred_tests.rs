@@ -37,13 +37,13 @@ impl Drop for Gate {
 #[derive(Debug)]
 struct Sink {
     alive: AtomicBool,
-    messages: IrqSafeSpinLock<Vec<Vec<u8>>>,
+    messages: SharedRegistryLock<Vec<Vec<u8>>>,
 }
 impl Sink {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             alive: AtomicBool::new(true),
-            messages: IrqSafeSpinLock::new(Vec::new()),
+            messages: SharedRegistryLock::new(Vec::new()),
         })
     }
 }
@@ -246,7 +246,7 @@ kernel_test_in!(
     authority_is_retained_and_rechecked_at_terminal_ack_publication
 );
 
-static RECEIPT: IrqSafeSpinLock<Option<Arc<NativeReceipt>>> = IrqSafeSpinLock::new(None);
+static RECEIPT: SharedRegistryLock<Option<Arc<NativeReceipt>>> = SharedRegistryLock::new(None);
 const ID: u16 = 0x7e2e;
 const OPS: &[GenlOperation] = &[
     GenlOperation {
@@ -673,7 +673,7 @@ kernel_test_in!(
 /// Two requests of a socket whose tasks run in the wrong order still reach the
 /// driver in the order they were sent; a place given up holds nobody.
 fn deferred_work_starts_in_request_order() -> TestResult {
-    static ORDER: IrqSafeSpinLock<StartOrder> = IrqSafeSpinLock::new(StartOrder::new());
+    static ORDER: SharedRegistryLock<StartOrder> = SharedRegistryLock::new(StartOrder::new());
     let first = Arc::new(NativeReceipt::default());
     let second = Arc::new(NativeReceipt::default());
     let third = Arc::new(NativeReceipt::default());

@@ -173,7 +173,7 @@ impl Harness {
         self.minor.get_child(&format!("card{}-{name}", self.index))
     }
 
-    fn state(&self) -> Arc<IrqSafeSpinLock<Card>> {
+    fn state(&self) -> Arc<SharedRegistryLock<Card>> {
         crate::drm_registry::mode_state(self.index).unwrap()
     }
 

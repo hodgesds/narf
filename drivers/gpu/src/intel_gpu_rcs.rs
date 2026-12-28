@@ -2318,7 +2318,7 @@ impl GgttArena {
 /// the same GGTT offset.
 #[derive(Clone)]
 pub struct SharedArena {
-    inner: Arc<narf_lib::sync::IrqSafeSpinLock<GgttArena>>,
+    inner: Arc<narf_lib::sync::SharedRegistryLock<GgttArena>>,
 }
 
 impl core::fmt::Debug for SharedArena {
@@ -2331,7 +2331,7 @@ impl SharedArena {
     /// Wrap an arena for sharing between engines.
     pub fn new(arena: GgttArena) -> Self {
         Self {
-            inner: Arc::new(narf_lib::sync::IrqSafeSpinLock::new(arena)),
+            inner: Arc::new(narf_lib::sync::SharedRegistryLock::new(arena)),
         }
     }
 
@@ -4269,8 +4269,8 @@ impl MmioWindow for BarWindow {
 
 type ProductionEngine = RcsEngine<BarWindow, SharedArena>;
 
-static PRODUCTION_ARENA: narf_lib::sync::IrqSafeSpinLock<Option<SharedArena>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static PRODUCTION_ARENA: narf_lib::sync::SharedRegistryLock<Option<SharedArena>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// The one GGTT arena every production engine on the probed
 /// controller allocates from (RCS here, the media engines in
@@ -4293,8 +4293,8 @@ pub fn production_arena(bar: narf_bus::bar::MmioRegion) -> SharedArena {
 /// same BAR0 the engine's window maps).
 type RcsState = Option<(ProductionEngine, Option<ContextId>, Forcewake, BarWindow)>;
 
-static RCS_STATE: narf_lib::sync::IrqSafeSpinLock<RcsState> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static RCS_STATE: narf_lib::sync::SharedRegistryLock<RcsState> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// Power-management submission gate (Q9, #1015). While closed,
 /// [`submit_dwords`] refuses with [`SubmitError::Suspended`]
@@ -4305,8 +4305,8 @@ static RCS_STATE: narf_lib::sync::IrqSafeSpinLock<RcsState> =
 /// state — which is also what makes the drain meaningful:
 /// forcewake holds are scoped to a single submission, so a
 /// closed gate plus a drained engine means zero holds exist.
-static SUBMISSIONS_GATED: narf_lib::sync::IrqSafeSpinLock<bool> =
-    narf_lib::sync::IrqSafeSpinLock::new(false);
+static SUBMISSIONS_GATED: narf_lib::sync::SharedRegistryLock<bool> =
+    narf_lib::sync::SharedRegistryLock::new(false);
 
 /// Close or open the PM submission gate. Idempotent.
 pub fn set_submission_gate(closed: bool) {

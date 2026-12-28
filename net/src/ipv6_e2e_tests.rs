@@ -40,7 +40,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::iface;
 use crate::ipv6::{addrs, mld, ndp, slaac};
@@ -63,7 +63,7 @@ mod bound_device;
 // Mirrors the pattern in e2e_tests.rs (Wave 27) and dhcp_dns_e2e_tests.rs
 // (Wave 31).
 
-static IPV6_TX: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+static IPV6_TX: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
 
 fn v6_capture(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     IPV6_TX.lock().push(frame.to_vec());
@@ -3812,7 +3812,7 @@ fn smoke_v6_waiting_packets_meet_the_hooks_once() -> TestResult {
 
     /// Where a packet met a hook, its protocol and its length.
     type Met = (HookPoint, u8, usize);
-    static MET: IrqSafeSpinLock<Vec<Met>> = IrqSafeSpinLock::new(Vec::new());
+    static MET: SharedRegistryLock<Vec<Met>> = SharedRegistryLock::new(Vec::new());
     /// Takes down what the test sends, not neighbour discovery.
     fn note(ctx: &mut PktCtx<'_>) -> Verdict {
         let packet = ctx.packet();

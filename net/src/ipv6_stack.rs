@@ -33,7 +33,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::arp_cache::{NeighCont, PendingTable};
 use crate::ipv6::{icmp6_sock, ndp, slaac};
@@ -225,7 +225,7 @@ pub struct ExpiredReassembly {
 }
 
 /// Each network namespace's reassemblies.
-static FRAGS: IrqSafeSpinLock<BTreeMap<u64, Frags6>> = IrqSafeSpinLock::new(BTreeMap::new());
+static FRAGS: SharedRegistryLock<BTreeMap<u64, Frags6>> = SharedRegistryLock::new(BTreeMap::new());
 
 /// `net->ipv6.fqdir->high_thresh` (IPV6_FRAG_HIGH_THRESH): a namespace whose
 /// reassemblies use more memory than this takes no further fragment until
@@ -240,8 +240,8 @@ struct PathMtu {
 }
 
 /// Path MTUs below the interface's, by namespace and destination.
-static PMTU: IrqSafeSpinLock<crate::ipv6::exception::ExceptionTable<PathMtu>> =
-    IrqSafeSpinLock::new(crate::ipv6::exception::ExceptionTable::new());
+static PMTU: SharedRegistryLock<crate::ipv6::exception::ExceptionTable<PathMtu>> =
+    SharedRegistryLock::new(crate::ipv6::exception::ExceptionTable::new());
 
 /// `net->ipv6.sysctl.ip6_rt_mtu_expires`: a path MTU is forgotten after ten
 /// minutes, and the path tried with the interface's again (RFC 8201 §5.3).
@@ -737,8 +737,8 @@ enum Pending6 {
 }
 
 /// `nd_tbl`'s waiting packets, with the limits of `arp_tbl`'s.
-static PENDING6: IrqSafeSpinLock<PendingTable<[u8; 16], Pending6>> =
-    IrqSafeSpinLock::new(PendingTable::new());
+static PENDING6: SharedRegistryLock<PendingTable<[u8; 16], Pending6>> =
+    SharedRegistryLock::new(PendingTable::new());
 
 /// Queue `packet`, of `len` bytes, on `neighbor` until it answers
 /// ([`neighbor_resolved`]) or is given up ([`neighbor_failed`]): the caller
@@ -1822,7 +1822,8 @@ fn icmp6_path_mtu(
 /// and the word after the checksum (an echo's identifier and sequence number).
 type LargeIcmp6 = (u64, [u8; 16], [u8; 2], [u8; 4]);
 
-static LARGE_ICMP6: IrqSafeSpinLock<VecDeque<LargeIcmp6>> = IrqSafeSpinLock::new(VecDeque::new());
+static LARGE_ICMP6: SharedRegistryLock<VecDeque<LargeIcmp6>> =
+    SharedRegistryLock::new(VecDeque::new());
 
 /// How many of them are remembered.
 const MAX_LARGE_ICMP6: usize = 64;
@@ -3185,7 +3186,7 @@ pub fn icmpv6_err_convert(icmp_type: u8, icmp_code: u8) -> (i32, bool) {
 /// Tells the userspace layer's AF_INET6 datagram sockets of an error.
 pub type Udp6ErrorHook = fn(&Udp6IcmpError);
 
-static UDP6_ERROR_HOOK: IrqSafeSpinLock<Option<Udp6ErrorHook>> = IrqSafeSpinLock::new(None);
+static UDP6_ERROR_HOOK: SharedRegistryLock<Option<Udp6ErrorHook>> = SharedRegistryLock::new(None);
 
 /// Install the userspace layer's error input. Called once at boot.
 pub fn install_udp6_error_hook(hook: Udp6ErrorHook) {
@@ -3274,7 +3275,7 @@ fn notify_quoted_udp6(net_ns_id: u64, ifindex: u32, offender_ip: [u8; 16], body:
 /// to the second (`__udp6_lib_lookup` in `__udp6_lib_err`).
 pub type Udp6SocketHook = fn(u64, [u8; 16], u16, [u8; 16], u16, u32) -> bool;
 
-static UDP6_SOCKET_HOOK: IrqSafeSpinLock<Option<Udp6SocketHook>> = IrqSafeSpinLock::new(None);
+static UDP6_SOCKET_HOOK: SharedRegistryLock<Option<Udp6SocketHook>> = SharedRegistryLock::new(None);
 
 /// Install the userspace layer's socket lookup, which keeps the AF_INET6
 /// port table this crate cannot see. Called once at boot.

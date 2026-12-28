@@ -117,7 +117,7 @@ struct ClearPending {
     reply: Arc<Reply>,
 }
 struct PublishReply {
-    result: IrqSafeSpinLock<Option<Result<(), FsError>>>,
+    result: SharedRegistryLock<Option<Result<(), FsError>>>,
 }
 struct PublishPending {
     epoch: u64,
@@ -130,8 +130,8 @@ struct Backend {
     ordinary: Arc<Mailbox>,
     facts: crate::intel_gpu_user::DeviceFacts,
     pool: Arc<Vram>,
-    clears: IrqSafeSpinLock<Vec<ClearPending>>,
-    publications: IrqSafeSpinLock<Vec<PublishPending>>,
+    clears: SharedRegistryLock<Vec<ClearPending>>,
+    publications: SharedRegistryLock<Vec<PublishPending>>,
 }
 impl core::fmt::Debug for Backend {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -165,7 +165,7 @@ impl UserBackend for Backend {
     ) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let reply = Arc::new(PublishReply {
-                result: IrqSafeSpinLock::new(None),
+                result: SharedRegistryLock::new(None),
             });
             self.publications.lock().push(PublishPending {
                 epoch,
@@ -198,8 +198,8 @@ impl UserBackend for Backend {
                 return Err(FsError::NoDevice);
             }
             let reply = Arc::new(Reply {
-                result: IrqSafeSpinLock::new(None),
-                waker: IrqSafeSpinLock::new(None),
+                result: SharedRegistryLock::new(None),
+                waker: SharedRegistryLock::new(None),
             });
             self.clears.lock().push(ClearPending {
                 object,
@@ -362,8 +362,8 @@ impl Rig {
             facts: core.gt.device_facts().unwrap(),
             ordinary,
             pool: pool.clone(),
-            clears: IrqSafeSpinLock::new(Vec::new()),
-            publications: IrqSafeSpinLock::new(Vec::new()),
+            clears: SharedRegistryLock::new(Vec::new()),
+            publications: SharedRegistryLock::new(Vec::new()),
         });
         info.vram = Some(pool.clone());
         info.backend = Some(backend.clone());

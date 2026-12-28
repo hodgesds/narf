@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::narf_time::monotonic_ns;
 
 use crate::iface;
@@ -411,7 +411,8 @@ fn smoke_v6_neighbour_timer() -> TestResult {
 }
 kernel_test_in!("net/ipv6_limits", smoke_v6_neighbour_timer);
 
-static UDP6_ERROR: IrqSafeSpinLock<Option<ipv6_stack::Udp6IcmpError>> = IrqSafeSpinLock::new(None);
+static UDP6_ERROR: SharedRegistryLock<Option<ipv6_stack::Udp6IcmpError>> =
+    SharedRegistryLock::new(None);
 
 fn note_udp6_error(error: &ipv6_stack::Udp6IcmpError) {
     *UDP6_ERROR.lock() = Some(error.clone());
@@ -1257,7 +1258,7 @@ kernel_test_in!(
 
 /// The messages of the kernel's own changes to routes and addresses while a test
 /// listens: RTM_*, and the namespace.
-static TOLD: IrqSafeSpinLock<Vec<(u16, u64)>> = IrqSafeSpinLock::new(Vec::new());
+static TOLD: SharedRegistryLock<Vec<(u16, u64)>> = SharedRegistryLock::new(Vec::new());
 
 fn listen(net_ns_id: u64, _groups: u32, message: &[u8]) {
     let kind = u16::from_ne_bytes([message[4], message[5]]);

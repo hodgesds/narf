@@ -9,7 +9,7 @@ use core::{
     ops::{Deref, DerefMut},
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
-use narf_lib::mutex::{Mutex, MutexGuard};
+use narf_lib::mutex::{SharedMutex, SharedMutexGuard};
 
 const FULL: u64 = 1 << 63;
 
@@ -131,7 +131,7 @@ pub fn publish(
 
 #[derive(Debug)]
 pub struct Queue {
-    data: Mutex<PipeBufs>,
+    data: SharedMutex<PipeBufs>,
     state: AtomicU64,
     capacity: AtomicUsize,
     // Advisory only: readers can wait briefly without repeatedly taking the
@@ -145,7 +145,7 @@ impl Queue {
     pub fn new(data: PipeBufs) -> Self {
         let capacity = data.capacity();
         Self {
-            data: Mutex::new(data),
+            data: SharedMutex::new(data),
             state: AtomicU64::new(0),
             capacity: AtomicUsize::new(capacity),
             busy: AtomicBool::new(false),
@@ -180,7 +180,7 @@ impl Queue {
         None
     }
 
-    fn guard<'a>(&'a self, data: MutexGuard<'a, PipeBufs>) -> Guard<'a> {
+    fn guard<'a>(&'a self, data: SharedMutexGuard<'a, PipeBufs>) -> Guard<'a> {
         self.busy.store(true, Ordering::Relaxed);
         Guard { queue: self, data }
     }
@@ -203,7 +203,7 @@ impl Drop for SpinReservation<'_> {
 
 pub struct Guard<'a> {
     queue: &'a Queue,
-    data: MutexGuard<'a, PipeBufs>,
+    data: SharedMutexGuard<'a, PipeBufs>,
 }
 impl core::fmt::Debug for Guard<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

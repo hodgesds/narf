@@ -13,6 +13,7 @@ use core::{
     pin::Pin,
     task::{Context, Poll, Waker},
 };
+use narf_lib::sync::SharedRegistryLock;
 use zeroize::Zeroizing;
 
 #[cfg(feature = "kernel-test")]
@@ -165,8 +166,8 @@ impl DeferredRequest {
 pub type DeferredContextHandler =
     fn(u8, &[u8], bool, RequestContext<'_>, &DeferredRequest) -> Result<Vec<GenlReply>, i32>;
 
-static DEFERRED_HANDLERS: IrqSafeSpinLock<Vec<(u16, DeferredContextHandler)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static DEFERRED_HANDLERS: SharedRegistryLock<Vec<(u16, DeferredContextHandler)>> =
+    SharedRegistryLock::new(Vec::new());
 
 pub fn register_deferred_context_handler(id: u16, handler: DeferredContextHandler) -> bool {
     if !FAMILIES.lock().iter().any(|family| family.id == id) {
@@ -213,16 +214,16 @@ impl StartOrder {
     }
 }
 
-static START_ORDER: IrqSafeSpinLock<StartOrder> = IrqSafeSpinLock::new(StartOrder::new());
+static START_ORDER: SharedRegistryLock<StartOrder> = SharedRegistryLock::new(StartOrder::new());
 
 /// A request's place in a [`StartOrder`]. Dropping it lets the next one start.
 struct StartPlace {
-    order: &'static IrqSafeSpinLock<StartOrder>,
+    order: &'static SharedRegistryLock<StartOrder>,
     place: Option<u64>,
 }
 
 impl StartPlace {
-    fn take(order: &'static IrqSafeSpinLock<StartOrder>) -> Self {
+    fn take(order: &'static SharedRegistryLock<StartOrder>) -> Self {
         let mut o = order.lock();
         let place = o.next;
         o.next += 1;

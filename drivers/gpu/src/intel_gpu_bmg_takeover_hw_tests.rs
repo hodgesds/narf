@@ -17,13 +17,13 @@ use narf_capabilities::{Cap, Write};
 // than freeing a still-mapped frame or consuming one of its eight segment slots
 // for every fault scenario. A nonblocking lease serializes these sync fixtures;
 // no capability or register view from the previous owner remains current.
-static CONFIG_PAGE: narf_lib::mutex::Mutex<Option<narf_memory::frame::PhysFrame>> =
-    narf_lib::mutex::Mutex::new(None);
+static CONFIG_PAGE: narf_lib::mutex::SharedMutex<Option<narf_memory::frame::PhysFrame>> =
+    narf_lib::mutex::SharedMutex::new(None);
 
 struct Physical {
     cfg: narf_memory::frame::PhysFrame,
     cfg_virt: u64,
-    _cfg_lease: narf_lib::mutex::MutexGuard<'static, Option<narf_memory::frame::PhysFrame>>,
+    _cfg_lease: narf_lib::mutex::SharedMutexGuard<'static, Option<narf_memory::frame::PhysFrame>>,
     words: Vec<u32>,
     local_words: Vec<u32>,
     device: narf_bus::BusDevice,

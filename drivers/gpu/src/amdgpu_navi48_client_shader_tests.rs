@@ -53,7 +53,7 @@ struct Model {
     fault: Fault,
     issued: AtomicU32,
     interrupts: Arc<AtomicU32>,
-    first: IrqSafeSpinLock<Option<Arc<gem::GemObject>>>,
+    first: SharedRegistryLock<Option<Arc<gem::GemObject>>>,
 }
 impl Submitter for Model {
     fn ring_for(&self, ip: u32, instance: u32, ring: u32) -> Option<u32> {
@@ -243,7 +243,7 @@ fn run(did: u16, engines: u8, fault: Fault) -> Result<Proof, FsError> {
         fault,
         issued: AtomicU32::new(0),
         interrupts: count.clone(),
-        first: IrqSafeSpinLock::new(None),
+        first: SharedRegistryLock::new(None),
     };
     let mut events = Events { count, fault };
     narf_scheduler::block_on_spin(execute(&owned, &model, &mut events, engines))
@@ -335,7 +335,7 @@ fn client_shader_cancelled_publication_keeps_owned_bo_and_tables() -> TestResult
     use core::task::{Context, Waker};
     let card = crate::drm_registry::register_drm_card(Arc::new(Card(0x7590)));
     let gate = narf_scheduler::block_on_spin(gem::lock_placement_live(card)).unwrap();
-    let storage = Mutex::new(Some(prepare(card, &gate).unwrap()));
+    let storage = SharedMutex::new(Some(prepare(card, &gate).unwrap()));
     let mut retained = narf_scheduler::block_on_spin(storage.lock());
     let clients = &retained.as_ref().unwrap().clients;
     let roots = [clients[0].vm.root_phys(), clients[1].vm.root_phys()];
@@ -345,7 +345,7 @@ fn client_shader_cancelled_publication_keeps_owned_bo_and_tables() -> TestResult
         fault: Fault::Pending,
         issued: AtomicU32::new(0),
         interrupts: count.clone(),
-        first: IrqSafeSpinLock::new(None),
+        first: SharedRegistryLock::new(None),
     };
     let mut events = Events {
         count,

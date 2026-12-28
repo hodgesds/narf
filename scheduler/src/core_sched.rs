@@ -41,11 +41,11 @@
 //! All of it is off until the first cookie is made (Linux `sched_core_get`) and
 //! again some time after the last is gone: one relaxed load ([`enabled`]).
 
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::cpumask::CpuMask;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::affinity::CpuId;
 use crate::priority::{Priority, SchedClass};
@@ -518,13 +518,13 @@ struct Table {
     cpus: Box<[CpuState]>,
     /// The index in `cores` of each CPU's.
     core_of: Box<[usize]>,
-    cores: Box<[IrqSafeSpinLock<Core>]>,
+    cores: Box<[SharedRegistryLock<Core>]>,
 }
 
 impl Table {
     /// The CPUs below `nr`, grouped by `siblings` (Linux `cpu_smt_mask`).
     fn new(nr: usize, siblings: &dyn Fn(usize) -> CpuMask) -> Self {
-        let mut cores: Vec<IrqSafeSpinLock<Core>> = Vec::new();
+        let mut cores: Vec<SharedRegistryLock<Core>> = Vec::new();
         let mut core_of: Vec<usize> = Vec::with_capacity(nr);
         for cpu in 0..nr {
             let mask = siblings(cpu).with(cpu).below(nr);
@@ -533,7 +533,7 @@ impl Table {
                 cores[index].lock().seat_of(cpu).map(|_| index)
             });
             core_of.push(known.unwrap_or_else(|| {
-                cores.push(IrqSafeSpinLock::new(Core::new(mask.iter())));
+                cores.push(SharedRegistryLock::new(Core::new(mask.iter())));
                 cores.len() - 1
             }));
         }
@@ -598,7 +598,7 @@ static TABLE: AtomicPtr<Table> = AtomicPtr::new(core::ptr::null_mut());
 /// Linux `sched_core_count`, and the lock that turns the feature on and off with
 /// it (`sched_core_mutex`).
 static COOKIES: AtomicUsize = AtomicUsize::new(0);
-static FLIP: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+static FLIP: SharedRegistryLock<()> = SharedRegistryLock::new(());
 static NEXT_COOKIE: AtomicU64 = AtomicU64::new(1);
 /// When core scheduling may go off while there is no cookie, in cycles.
 static OFF_AT: AtomicU64 = AtomicU64::new(0);
@@ -862,7 +862,7 @@ pub(crate) fn start(cpu: usize, slot: &TaskSlot, wait: bool) -> Result<(), u64> 
 /// an old one, and is asked for.
 #[cold]
 #[inline(never)]
-pub(crate) fn mark_candidates(cpu: usize, queue: &VecDeque<TaskSlot>) {
+pub(crate) fn mark_candidates(cpu: usize, queue: &narf_memory::SharedVecDeque<TaskSlot>) {
     if let Some(state) = cpu_state(cpu) {
         let epoch = state.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         for slot in queue {
@@ -873,7 +873,11 @@ pub(crate) fn mark_candidates(cpu: usize, queue: &VecDeque<TaskSlot>) {
 
 /// The place in `queue` of the task that `cpu` would run first among those of
 /// `cookie` (Linux `sched_core_find`).
-fn matching(cpu: usize, queue: &VecDeque<TaskSlot>, cookie: u64) -> Option<usize> {
+fn matching(
+    cpu: usize,
+    queue: &narf_memory::SharedVecDeque<TaskSlot>,
+    cookie: u64,
+) -> Option<usize> {
     let now = narf_time::now_cycles();
     let mut best: Option<(usize, crate::StealKey)> = None;
     for (index, slot) in queue.iter().enumerate() {
@@ -906,7 +910,7 @@ pub(crate) fn has_matching(cpu: usize, cookie: u64) -> bool {
 pub(crate) fn pick_matching(
     scheduler: Option<&dyn policy::Scheduler>,
     cpu: CpuId,
-    queue: &mut VecDeque<TaskSlot>,
+    queue: &mut narf_memory::SharedVecDeque<TaskSlot>,
     cookie: u64,
 ) -> Option<(policy::TaskHandle, TaskSlot)> {
     let index = matching(cpu.0 as usize, queue, cookie)?;

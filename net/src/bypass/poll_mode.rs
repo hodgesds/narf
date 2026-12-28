@@ -26,7 +26,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_capabilities::{Cap, Invoke};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::AdminCap;
 
@@ -50,7 +50,7 @@ impl core::fmt::Debug for Entry {
     }
 }
 
-static IRQ_TABLE: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static IRQ_TABLE: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
 
 /// Errors from the poll-mode API.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

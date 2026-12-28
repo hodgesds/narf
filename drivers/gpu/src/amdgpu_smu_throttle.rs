@@ -23,7 +23,7 @@
 //! sienna_cichlid (Navi2x) and smu_v13_0_0 (Navi31) leave it NULL, so on
 //! those the admitted work logs nothing; the count is the whole report.
 use core::sync::atomic::{AtomicU64, Ordering};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// `ratelimit_state_init(&adev->throttling_logging_rs, (60 - 1) * HZ, 1)`.
 // linux: n/a ((60 - 1) * HZ in amdgpu_device.c:amdgpu_device_init)
@@ -73,13 +73,13 @@ pub(crate) struct Throttling {
     /// `smu->throttle_int_counter`.
     count: AtomicU64,
     /// `adev->throttling_logging_rs`.
-    window: IrqSafeSpinLock<Window>,
+    window: SharedRegistryLock<Window>,
 }
 impl Throttling {
     pub(crate) const fn new() -> Self {
         Self {
             count: AtomicU64::new(0),
-            window: IrqSafeSpinLock::new(Window::new(LOG_INTERVAL_NS, LOG_BURST)),
+            window: SharedRegistryLock::new(Window::new(LOG_INTERVAL_NS, LOG_BURST)),
         }
     }
     /// One THERMAL_THROTTLING interrupt at `now_ns`: counted always; true

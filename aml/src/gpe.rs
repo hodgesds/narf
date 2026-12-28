@@ -15,7 +15,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use narf_acpi::gpe_wake::{self, GpeDispatch};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::{NodeKind, Value};
 
@@ -59,8 +59,8 @@ impl core::fmt::Debug for GpeHandler {
 
 // ── Global handler table ──────────────────────────────────────────────────────
 
-static HANDLERS: IrqSafeSpinLock<crate::shared::SharedVec<GpeHandler>> =
-    IrqSafeSpinLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
+static HANDLERS: SharedRegistryLock<crate::shared::SharedVec<GpeHandler>> =
+    SharedRegistryLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
 
 /// Snapshot of a handler's dispatch targets: an optional native function
 /// pointer and an optional fully-qualified AML method path.
@@ -283,7 +283,7 @@ pub fn enable_button_gpe(device: &str) -> bool {
 }
 
 /// Called after a run-time table load that may have added GPE methods.
-static LOAD_HOOK: IrqSafeSpinLock<Option<fn()>> = IrqSafeSpinLock::new(None);
+static LOAD_HOOK: SharedRegistryLock<Option<fn()>> = SharedRegistryLock::new(None);
 
 /// Have `hook` called after every run-time table load. It runs inside the
 /// evaluation that loads the table, so it only arranges for

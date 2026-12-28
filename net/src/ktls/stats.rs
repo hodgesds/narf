@@ -20,7 +20,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// A `LINUX_MIB_TLS*` counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +83,7 @@ pub const NAMES: [&str; 17] = [
     "TlsRxRekeyReceived",
 ];
 
-static MIB: IrqSafeSpinLock<BTreeMap<u64, [u64; 17]>> = IrqSafeSpinLock::new(BTreeMap::new());
+static MIB: SharedRegistryLock<BTreeMap<u64, [u64; 17]>> = SharedRegistryLock::new(BTreeMap::new());
 
 /// `TLS_INC_STATS` in network namespace `ns`.
 pub fn inc(ns: u64, stat: Stat) {

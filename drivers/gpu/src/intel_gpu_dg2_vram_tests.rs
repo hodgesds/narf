@@ -19,7 +19,7 @@ struct ClearBackend {
     ordinary: Arc<Mailbox>,
     facts: crate::intel_gpu_user::DeviceFacts,
     pool: Arc<Vram>,
-    clears: IrqSafeSpinLock<Vec<ClearPending>>,
+    clears: SharedRegistryLock<Vec<ClearPending>>,
 }
 impl core::fmt::Debug for ClearBackend {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -49,8 +49,8 @@ impl UserBackend for ClearBackend {
                 return Err(FsError::NoDevice);
             }
             let reply = Arc::new(Reply {
-                result: IrqSafeSpinLock::new(None),
-                waker: IrqSafeSpinLock::new(None),
+                result: SharedRegistryLock::new(None),
+                waker: SharedRegistryLock::new(None),
             });
             self.clears.lock().push(ClearPending {
                 object,
@@ -124,7 +124,7 @@ impl Rig {
             ordinary,
             facts: gt.device_facts().unwrap(),
             pool: pool.clone(),
-            clears: IrqSafeSpinLock::new(Vec::new()),
+            clears: SharedRegistryLock::new(Vec::new()),
         });
         info.backend = Some(backend.clone());
         info.vram = Some(pool.clone());

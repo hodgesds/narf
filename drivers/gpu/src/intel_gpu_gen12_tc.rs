@@ -15,14 +15,14 @@ use crate::intel_gpu_modeset::ModesetError;
 use crate::intel_gpu_pll::LinkRate;
 use core::sync::atomic::{compiler_fence, Ordering};
 
-static HIP: narf_lib::mutex::Mutex<()> = narf_lib::mutex::Mutex::new(());
+static HIP: narf_lib::mutex::SharedMutex<()> = narf_lib::mutex::SharedMutex::new(());
 struct ColdOwner {
     bar: u64,
     ports: u8,
     aux_owned: u8,
 }
-static COLD: narf_lib::mutex::Mutex<alloc::vec::Vec<ColdOwner>> =
-    narf_lib::mutex::Mutex::new(alloc::vec::Vec::new());
+static COLD: narf_lib::mutex::SharedMutex<alloc::vec::Vec<ColdOwner>> =
+    narf_lib::mutex::SharedMutex::new(alloc::vec::Vec::new());
 
 const fn is_adlp_family(family: Gen12Platform) -> bool {
     matches!(

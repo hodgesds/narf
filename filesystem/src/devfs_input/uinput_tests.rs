@@ -17,7 +17,7 @@ use narf_input::evdev::{bus, key, led, prop, DeviceId, InputId, ROUTER};
 use narf_input::ff::code::{FF_GAIN, FF_PERIODIC, FF_RUMBLE, FF_SINE, FF_SQUARE, FF_TRIANGLE};
 use narf_input::ff::{Envelope, FfEffect, Memless, RumbleSink};
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::evdev_ioctl as evdev;
 use super::evdev_tests::{check, packed, records, run, Memory, Record, ARG};
@@ -627,7 +627,7 @@ kernel_test_in!(
 
 /// The evdev side on a gamepad: motors, no effect memory.
 fn smoke_evdev_force_feedback_ioctls() -> TestResult {
-    struct Motors(IrqSafeSpinLock<Vec<(u16, u16)>>);
+    struct Motors(SharedRegistryLock<Vec<(u16, u16)>>);
     impl RumbleSink for Motors {
         fn rumble(&self, strong: u16, weak: u16) {
             self.0.lock().push((strong, weak));
@@ -641,7 +641,7 @@ fn smoke_evdev_force_feedback_ioctls() -> TestResult {
     }
     run(|| {
         use narf_input::evdev::{DeviceCaps, DeviceOutputs};
-        let motors = alloc::sync::Arc::new(Motors(IrqSafeSpinLock::new(Vec::new())));
+        let motors = alloc::sync::Arc::new(Motors(SharedRegistryLock::new(Vec::new())));
         let mut caps = DeviceCaps::new();
         caps.add_key(narf_input::btn::BTN_SOUTH);
         let ff = Memless::attach(&mut caps, motors.clone());

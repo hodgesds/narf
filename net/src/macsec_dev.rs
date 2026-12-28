@@ -54,6 +54,7 @@ use super::*;
 use crate::rx_mode::{note_result, retry_busy};
 use alloc::boxed::Box;
 use core::sync::atomic::AtomicU8;
+use narf_lib::sync::SharedRegistryLock;
 
 /// The MACsec core's `rtnl_lock()`: the shared [`crate::rtnl`] lock, which
 /// does not mask interrupts, so the offload ops and `iface` calls made
@@ -142,9 +143,9 @@ pub struct MacsecDev {
     /// `ndo_vlan_rx_kill_vid` has nothing to release.
     vids_released: AtomicBool,
     /// `macsec->secy`.
-    pub(crate) secy: IrqSafeSpinLock<SecY>,
+    pub(crate) secy: SharedRegistryLock<SecY>,
     stats: SecyCounters,
-    rx_mode: IrqSafeSpinLock<RxMode>,
+    rx_mode: SharedRegistryLock<RxMode>,
 }
 
 impl MacsecDev {
@@ -174,7 +175,7 @@ impl MacsecDev {
 
 /// Every MACsec device, in creation order (`for_each_netdev` order); a
 /// lower device's `rxd->secys` is its devices in this order.
-static DEVS: IrqSafeSpinLock<Vec<Arc<MacsecDev>>> = IrqSafeSpinLock::new(Vec::new());
+static DEVS: SharedRegistryLock<Vec<Arc<MacsecDev>>> = SharedRegistryLock::new(Vec::new());
 /// `macsec_generation`.
 static GENERATION: AtomicU32 = AtomicU32::new(1);
 
@@ -617,9 +618,9 @@ fn newlink_locked(
         running: AtomicBool::new(false),
         dead: AtomicBool::new(false),
         vids_released: AtomicBool::new(false),
-        secy: IrqSafeSpinLock::new(secy),
+        secy: SharedRegistryLock::new(secy),
         stats: SecyCounters::default(),
-        rx_mode: IrqSafeSpinLock::new(RxMode {
+        rx_mode: SharedRegistryLock::new(RxMode {
             mtu,
             mac,
             ..RxMode::default()
@@ -658,7 +659,7 @@ fn newlink_locked(
 /// The cookie of a device's transmit hook (its send path resolves the
 /// device through it).
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
-static TOKENS: IrqSafeSpinLock<Vec<(u64, DevUid)>> = IrqSafeSpinLock::new(Vec::new());
+static TOKENS: SharedRegistryLock<Vec<(u64, DevUid)>> = SharedRegistryLock::new(Vec::new());
 
 /// `unregister_netdevice` of a device that never joined the list (after
 /// `macsec_newlink`'s `unlink:` label).

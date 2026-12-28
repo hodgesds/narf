@@ -12,9 +12,9 @@
 
 use alloc::string::String;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
-static LAST: IrqSafeSpinLock<Option<String>> = IrqSafeSpinLock::new(None);
+static LAST: SharedRegistryLock<Option<String>> = SharedRegistryLock::new(None);
 
 /// Remember `line`, the gate's full log line (it names the filesystem and
 /// the reason).

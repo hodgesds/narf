@@ -31,7 +31,7 @@ use narf_bus::BusDeviceCap;
 use narf_capabilities::{Cap, Write};
 use narf_edid::DetailedTiming;
 use narf_graphics_driver::generic::GenericFb;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Scanout surfaces are fetched in 256-byte requests, so the pitch is rounded
 /// out to one; the base is page aligned because the pool allocates pages.
@@ -227,8 +227,8 @@ impl Scanout {
 /// module calls it when a stream comes up or goes down.
 /// Told when the active external scanout appears or goes away.
 pub type ScanoutObserver = fn(Option<GenericFb>);
-static ACTIVE: IrqSafeSpinLock<Option<GenericFb>> = IrqSafeSpinLock::new(None);
-static OBSERVER: IrqSafeSpinLock<Option<ScanoutObserver>> = IrqSafeSpinLock::new(None);
+static ACTIVE: SharedRegistryLock<Option<GenericFb>> = SharedRegistryLock::new(None);
+static OBSERVER: SharedRegistryLock<Option<ScanoutObserver>> = SharedRegistryLock::new(None);
 pub fn active_scanout() -> Option<GenericFb> {
     *ACTIVE.lock()
 }
@@ -255,7 +255,7 @@ pub(crate) fn swap_scanout_observer_for_test(
 /// Makes CPU writes to the active scanout visible to display fetch, for owners
 /// whose CPU path is buffered (Navi48 BAR writes pass through HDP).
 pub type ScanoutFlush = fn();
-static FLUSH: IrqSafeSpinLock<Option<ScanoutFlush>> = IrqSafeSpinLock::new(None);
+static FLUSH: SharedRegistryLock<Option<ScanoutFlush>> = SharedRegistryLock::new(None);
 /// Best effort: the owner's flush may be skipped while it is busy, in which
 /// case buffered writes still drain on their own, just not promptly.
 pub fn flush_active_scanout() {
@@ -269,7 +269,7 @@ pub fn flush_active_scanout() {
 /// hardware cursor for it; a busy owner skips the update and returns true, so
 /// the caller never paints a software sprite into a hardware-cursor surface.
 pub type ScanoutCursor = fn(image: (u32, u32, &[u32]), position: Option<(i32, i32)>) -> bool;
-static CURSOR: IrqSafeSpinLock<Option<ScanoutCursor>> = IrqSafeSpinLock::new(None);
+static CURSOR: SharedRegistryLock<Option<ScanoutCursor>> = SharedRegistryLock::new(None);
 /// The active scanout's hardware cursor, if its owner published one.
 pub fn active_scanout_cursor() -> Option<ScanoutCursor> {
     *CURSOR.lock()

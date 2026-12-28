@@ -5,7 +5,6 @@
 //! Blocking-I/O wake metadata. Placement and dispatch decisions remain policy
 //! callbacks; this module only publishes the exact scheduler-owned wakee.
 
-use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{RawWaker, RawWakerVTable, Waker};
@@ -63,7 +62,7 @@ pub(crate) fn note_queued(cpu: usize, cell: &crate::WakeCell) {
 /// authority: the gate is closed first and opened again only if a marked slot
 /// is found, so it closes by itself at the first pick after the last such slot
 /// has left, and nothing has to release it.
-pub(crate) fn queued(cpu: usize, queue: &VecDeque<crate::TaskSlot>) -> bool {
+pub(crate) fn queued(cpu: usize, queue: &narf_memory::SharedVecDeque<crate::TaskSlot>) -> bool {
     let Some(gate) = POSSIBLE.get(cpu) else {
         return false;
     };

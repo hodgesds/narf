@@ -71,7 +71,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::budget::{BudgetEligibility, BudgetView};
 use crate::priority::CgroupCpuConfig;
@@ -300,8 +300,8 @@ pub fn install_memory_pid_provider() {
 /// TaskId) is load-bearing: fork inheritance publishes the child's
 /// config before its slot exists, and every thread of the process —
 /// including ones cloned after the write — folds the same config.
-static CONFIG_BY_KEY: IrqSafeSpinLock<BTreeMap<u64, CgroupCpuConfig>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static CONFIG_BY_KEY: SharedRegistryLock<BTreeMap<u64, CgroupCpuConfig>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Publication generations, sharded by membership key. A slot folds
 /// the registry only when its key's shard has moved since its last
@@ -338,7 +338,7 @@ const SLACK_PERIOD_NS: u64 = 5_000_000;
 /// and no others.
 #[derive(Debug)]
 pub(crate) struct QuotaGroup {
-    pool: IrqSafeSpinLock<QuotaPool>,
+    pool: SharedRegistryLock<QuotaPool>,
 }
 
 /// The CPU time of a [`QuotaGroup`]: every period fills it up, and all members
@@ -548,8 +548,8 @@ impl QuotaPool {
 /// The groups by the ids that their cgroups gave them. The lock is held for one
 /// look or one change, never for a way up the levels, and not at all when a task
 /// is picked: a slot refers to its group itself.
-static QUOTA_GROUPS: IrqSafeSpinLock<BTreeMap<u64, Arc<QuotaGroup>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static QUOTA_GROUPS: SharedRegistryLock<BTreeMap<u64, Arc<QuotaGroup>>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// How often a pool ran out or got time again, other than by a new period, or a
 /// link between two groups changed. It moves before the lock of the group that
@@ -629,7 +629,7 @@ pub fn set_cgroup_quota_group(group: u64, quota_us: Option<u64>, period_us: u64,
     let now = narf_time::now_cycles();
     let new = || {
         Arc::new(QuotaGroup {
-            pool: IrqSafeSpinLock::new(QuotaPool::default()),
+            pool: SharedRegistryLock::new(QuotaPool::default()),
         })
     };
     let group = QUOTA_GROUPS.lock().entry(group).or_insert_with(new).clone();

@@ -31,7 +31,7 @@ use alloc::vec::Vec;
 
 use narf_block::registry::{BlockDeviceSync, BlockIoError};
 use narf_block::BlockTopology;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_memory::zram::{ZramError, ZramStats, ZramStore};
 
 use crate::{FileOps, FsError, FsFuture, IoctlContext, Stat};
@@ -72,7 +72,7 @@ impl State {
 pub struct ZramDevice {
     number: u32,
     name: &'static str,
-    state: IrqSafeSpinLock<State>,
+    state: SharedRegistryLock<State>,
 }
 
 impl core::fmt::Debug for ZramDevice {
@@ -83,9 +83,9 @@ impl core::fmt::Debug for ZramDevice {
     }
 }
 
-static DEVICES: IrqSafeSpinLock<Vec<Arc<ZramDevice>>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: SharedRegistryLock<Vec<Arc<ZramDevice>>> = SharedRegistryLock::new(Vec::new());
 /// The names given out so far: device `n` is `NAMES[n]`.
-static NAMES: IrqSafeSpinLock<Vec<&'static str>> = IrqSafeSpinLock::new(Vec::new());
+static NAMES: SharedRegistryLock<Vec<&'static str>> = SharedRegistryLock::new(Vec::new());
 
 /// `zram<n>`: exactly the names [`add`] gives out, so not `zram01`.
 fn parse_name(name: &str) -> Option<u32> {
@@ -152,7 +152,7 @@ pub fn add() -> Result<u32, FsError> {
         let device = Arc::new(ZramDevice {
             number,
             name: names[number as usize],
-            state: IrqSafeSpinLock::new(State {
+            state: SharedRegistryLock::new(State {
                 store: None,
                 limit_pages: 0,
                 opens: 0,

@@ -16,7 +16,7 @@
 //! (`MP1_C2PMSG_3`), the SMU 13.0.5 graphics mailbox (`MP1_C2PMSG_2/33/34`,
 //! `MP1_FIRMWARE_FLAGS`) and NBIO 7.2's GDC0 doorbell ranges.
 use narf_bus::MmioRegion;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// `regBIF_BX0_PCIE_INDEX2` / `_DATA2` at NBIO `_BASE_IDX 0`, the same in
 /// `nbio_7_2_0_offset.h` and `nbio_7_7_0_offset.h` (`nbio_v7_2/7_7`'s
@@ -59,7 +59,7 @@ pub(crate) const NBIO_VERSIONS_711: &[(u8, u8, u8)] = &[
 pub(crate) const RSMU_INDEX: u64 = 0x00; // linux: regBIF_BX_PF0_RSMU_INDEX
 pub(crate) const RSMU_DATA: u64 = 0x01; // linux: regBIF_BX_PF0_RSMU_DATA
 
-static LATCH: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+static LATCH: SharedRegistryLock<()> = SharedRegistryLock::new(());
 
 /// `RREG32_PCIE(address)`.
 ///

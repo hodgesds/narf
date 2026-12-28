@@ -50,7 +50,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::amdgpu_uapi as uapi;
 use crate::drm_ioctl_bridge::copy_in;
@@ -596,7 +596,7 @@ impl Records {
 #[derive(Debug)]
 struct MappedObject {
     object: alloc::sync::Arc<crate::amdgpu_gem::GemObject>,
-    placement: IrqSafeSpinLock<Option<alloc::sync::Arc<crate::amdgpu_gem::GemPlacement>>>,
+    placement: SharedRegistryLock<Option<alloc::sync::Arc<crate::amdgpu_gem::GemPlacement>>>,
 }
 
 /// Per-open GPU address space.
@@ -631,19 +631,19 @@ type EntityReceipts = hashbrown::HashMap<u64, Arc<EntityReceipt>, rustc_hash::Fx
 #[derive(Debug)]
 pub struct VmInner {
     geometry: Geometry,
-    mappings: IrqSafeSpinLock<Option<Records>>,
+    mappings: SharedRegistryLock<Option<Records>>,
     /// The root page directory and the hierarchy beneath it. `None` until the
     /// first mapping, so an open that never submits allocates nothing.
-    root: IrqSafeSpinLock<Option<Node>>,
+    root: SharedRegistryLock<Option<Node>>,
     /// The DRM card whose engine runs this space's jobs.
     card: Option<u32>,
     /// The last job (ticket) submitted in this space on each ring, 0 for
     /// none. Memory the GPU may still reach is held until the card's engine
     /// completes all of them.
     last_job: [core::sync::atomic::AtomicU64; RINGS],
-    entities: IrqSafeSpinLock<EntityReceipts>,
+    entities: SharedRegistryLock<EntityReceipts>,
     /// This space's PASID, allocated on first use.
-    pasid: IrqSafeSpinLock<Option<crate::amdgpu_vmid::PasidHandle>>,
+    pasid: SharedRegistryLock<Option<crate::amdgpu_vmid::PasidHandle>>,
     /// `amdgpu_vm_tlb_seq`: bumped whenever a mapping is removed, so a
     /// VMID that last flushed at an older value needs a TLB flush. New
     /// mappings fill entries that were invalid, which the GPU never caches.
@@ -654,7 +654,7 @@ pub struct VmInner {
     /// Kernel work mapped buffers wait on (a clear of fresh VRAM), which
     /// every job in this space waits for: Linux's VM update syncs to its
     /// BOs' KERNEL fences, and each job to the VM update.
-    kernel_fences: IrqSafeSpinLock<KernelFences>,
+    kernel_fences: SharedRegistryLock<KernelFences>,
     /// GEM_VA edits that wait for this space's jobs ([`EditHold`]).
     edits: core::sync::atomic::AtomicU32,
 }
@@ -678,7 +678,8 @@ impl core::ops::Deref for VmState {
     }
 }
 
-static VMS: IrqSafeSpinLock<Vec<alloc::sync::Weak<VmInner>>> = IrqSafeSpinLock::new(Vec::new());
+static VMS: SharedRegistryLock<Vec<alloc::sync::Weak<VmInner>>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// A synchronous relocation commit. Jobs and VA edits are excluded by the
 /// caller's card gate. The entries are rewritten before releasing that gate,
@@ -1370,16 +1371,16 @@ impl VmInner {
     fn build(geometry: Geometry, card: Option<u32>) -> Self {
         VmInner {
             geometry,
-            mappings: IrqSafeSpinLock::new(None),
-            root: IrqSafeSpinLock::new(None),
+            mappings: SharedRegistryLock::new(None),
+            root: SharedRegistryLock::new(None),
             card,
-            entities: IrqSafeSpinLock::new(EntityReceipts::default()),
+            entities: SharedRegistryLock::new(EntityReceipts::default()),
             last_job: [const { core::sync::atomic::AtomicU64::new(0) }; RINGS],
-            pasid: IrqSafeSpinLock::new(None),
+            pasid: SharedRegistryLock::new(None),
             tlb_seq: core::sync::atomic::AtomicU64::new(0),
             edits: core::sync::atomic::AtomicU32::new(0),
             owner: core::sync::atomic::AtomicU64::new(0),
-            kernel_fences: IrqSafeSpinLock::new(KernelFences::default()),
+            kernel_fences: SharedRegistryLock::new(KernelFences::default()),
         }
     }
 
@@ -1477,7 +1478,7 @@ impl VmInner {
     ) -> Result<(), FsError> {
         let object = object.map(|object| {
             alloc::sync::Arc::new(MappedObject {
-                placement: IrqSafeSpinLock::new(Some(object.placement())),
+                placement: SharedRegistryLock::new(Some(object.placement())),
                 object,
             })
         });
@@ -1796,7 +1797,7 @@ pub fn dispatch(
     arg: usize,
     vm: &VmState,
     gem: &crate::amdgpu_gem::GemState,
-    syncobjs: Option<&IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
+    syncobjs: Option<&SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
 ) -> Result<u64, FsError> {
     if drm_uapi::ioc_nr(cmd) != drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_VA {
         return Err(FsError::Unsupported);
@@ -1838,7 +1839,7 @@ pub async fn dispatch_async(
     arg: usize,
     vm: &VmState,
     gem: &crate::amdgpu_gem::GemState,
-    syncobjs: Option<&IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
+    syncobjs: Option<&SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
 ) -> Option<Result<u64, FsError>> {
     if drm_uapi::ioc_nr(cmd) != drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_VA {
         return None;
@@ -2041,7 +2042,7 @@ fn check_va_request(
 /// A short (40-byte) layout or no input handles is an empty list.
 fn snapshot_input_fences(
     bytes: &[u8],
-    syncobjs: Option<&IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
+    syncobjs: Option<&SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
 ) -> Result<Vec<Arc<dyn crate::drm::syncobj::DmaFence>>, FsError> {
     if bytes.len() < 64 {
         return Ok(Vec::new());
@@ -2151,7 +2152,7 @@ fn dispatch_inner(
     bytes: &[u8],
     vm: &VmState,
     gem: &crate::amdgpu_gem::GemState,
-    syncobjs: Option<&IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
+    syncobjs: Option<&SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
     input_fences: &[Arc<dyn crate::drm::syncobj::DmaFence>],
 ) -> Result<u64, FsError> {
     let handle = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
@@ -2335,7 +2336,7 @@ pub struct TableHeap {
 }
 
 /// Cards whose client page tables live in VRAM, and their heaps.
-static TABLE_HEAPS: IrqSafeSpinLock<Vec<(u32, TableHeap)>> = IrqSafeSpinLock::new(Vec::new());
+static TABLE_HEAPS: SharedRegistryLock<Vec<(u32, TableHeap)>> = SharedRegistryLock::new(Vec::new());
 
 /// Give DRM card `card` VRAM page tables, as Linux has them on a dGPU from
 /// the start: tables allocated from now on live in `heap`, and every

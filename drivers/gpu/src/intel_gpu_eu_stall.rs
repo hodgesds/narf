@@ -18,7 +18,7 @@ use narf_filesystem::{
     FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, ReadOptions, Stat, POLL_ERR,
     POLL_HUP, POLL_IN,
 };
-use narf_lib::{readiness::Readiness, sync::IrqSafeSpinLock};
+use narf_lib::{readiness::Readiness, sync::SharedRegistryLock};
 
 pub const PER_CORE: usize = 512 * 1024;
 pub const RECORD: usize = 64;
@@ -182,7 +182,7 @@ pub struct Session {
     info: Info,
     config: Config,
     _permit: Permit,
-    queue: IrqSafeSpinLock<Queue>,
+    queue: SharedRegistryLock<Queue>,
     ready: Readiness,
     enabled: AtomicBool,
     stop: AtomicBool,
@@ -219,7 +219,7 @@ impl Session {
             info,
             config,
             _permit: permit,
-            queue: IrqSafeSpinLock::new(Queue {
+            queue: SharedRegistryLock::new(Queue {
                 bytes,
                 head: 0,
                 len: 0,

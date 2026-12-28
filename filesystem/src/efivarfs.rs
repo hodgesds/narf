@@ -39,8 +39,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_block::BlockError;
 use narf_efi::runtime::{self, EfiStatus, EfiVariableId, EfiVariableInfo, EfiVariableValue};
 use narf_efi::variable::{attr, Guid, EFI_GLOBAL_VARIABLE};
-use narf_lib::mutex::Mutex;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::mutex::SharedMutex;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::{
     DirEntry, DirOps, FileAttr, FileOps, FileType, FsError, FsFuture, FsInstance, FsStat,
@@ -106,7 +106,7 @@ struct VariableEntry {
     committed: AtomicBool,
     removed: AtomicBool,
     immutable: AtomicBool,
-    op_lock: Mutex<()>,
+    op_lock: SharedMutex<()>,
 }
 
 impl VariableEntry {
@@ -119,7 +119,7 @@ impl VariableEntry {
             committed: AtomicBool::new(committed),
             removed: AtomicBool::new(false),
             immutable: AtomicBool::new(immutable),
-            op_lock: Mutex::new(()),
+            op_lock: SharedMutex::new(()),
         }
     }
 }
@@ -158,8 +158,8 @@ impl VariableBackend for RuntimeBackend {
 }
 
 struct EfivarInner {
-    backend: Mutex<Box<dyn VariableBackend>>,
-    entries: IrqSafeSpinLock<BTreeMap<VariableKey, Arc<VariableEntry>>>,
+    backend: SharedMutex<Box<dyn VariableBackend>>,
+    entries: SharedRegistryLock<BTreeMap<VariableKey, Arc<VariableEntry>>>,
     uid: u32,
     gid: u32,
     /// No `SetVariable` may be issued: see [`efivars_writable`].
@@ -274,8 +274,8 @@ impl EfivarFs {
         }
         Ok(Self {
             inner: Arc::new(EfivarInner {
-                backend: Mutex::new(backend),
-                entries: IrqSafeSpinLock::new(entries),
+                backend: SharedMutex::new(backend),
+                entries: SharedRegistryLock::new(entries),
                 uid,
                 gid,
                 read_only,
@@ -481,7 +481,7 @@ impl Reads {
     }
 }
 
-static READS: IrqSafeSpinLock<Reads> = IrqSafeSpinLock::new(Reads::new());
+static READS: SharedRegistryLock<Reads> = SharedRegistryLock::new(Reads::new());
 
 /// Whether `uid` may read a variable now.
 fn may_read(uid: u32) -> bool {

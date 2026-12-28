@@ -15,8 +15,8 @@ use core::{
 };
 use narf_filesystem::FsError;
 use narf_lib::{
-    mutex::{Mutex, MutexGuard},
-    sync::IrqSafeSpinLock,
+    mutex::{SharedMutex, SharedMutexGuard},
+    sync::SharedRegistryLock,
 };
 
 use crate::{
@@ -1455,8 +1455,8 @@ pub(crate) struct Device<M: Platform> {
     platform: M,
     generation: Generation,
     bar_len: u64,
-    state: Mutex<State<M>>,
-    geometry: IrqSafeSpinLock<Geometry>,
+    state: SharedMutex<State<M>>,
+    geometry: SharedRegistryLock<Geometry>,
 }
 pub(crate) type Display = Device<Physical>;
 
@@ -1533,7 +1533,7 @@ impl Display {
 #[derive(Debug)]
 pub(crate) struct AuxConversation<'a> {
     platform: &'a Physical,
-    _state: MutexGuard<'a, State<Physical>>,
+    _state: SharedMutexGuard<'a, State<Physical>>,
     _power: crate::intel_gpu_dc_states::DcRef,
     _rpm: Option<DisplayWakeref>,
 }
@@ -1561,7 +1561,7 @@ impl<M: Platform> Device<M> {
 #[derive(Debug)]
 pub(crate) struct Guard<'a, M: Platform> {
     device: &'a Device<M>,
-    state: MutexGuard<'a, State<M>>,
+    state: SharedMutexGuard<'a, State<M>>,
     /// DC_off for the whole session; released after the mutex.
     _power: crate::intel_gpu_dc_states::DcRef,
     /// The session's runtime-PM reference (`intel_display_rpm_get`),
@@ -1582,9 +1582,9 @@ impl<M: Platform> Drop for Guard<'_, M> {
 
 #[derive(Debug)]
 pub(crate) struct LegacyGuard<'a, M: Platform = Physical> {
-    state: MutexGuard<'a, State<M>>,
+    state: SharedMutexGuard<'a, State<M>>,
     platform: &'a M,
-    geometry: &'a IrqSafeSpinLock<Geometry>,
+    geometry: &'a SharedRegistryLock<Geometry>,
     _power: crate::intel_gpu_dc_states::DcRef,
 }
 impl<M: Platform> LegacyGuard<'_, M> {
@@ -1606,7 +1606,7 @@ impl<M: Platform> LegacyGuard<'_, M> {
     }
 }
 
-static DISPLAYS: IrqSafeSpinLock<Vec<Arc<Display>>> = IrqSafeSpinLock::new(Vec::new());
+static DISPLAYS: SharedRegistryLock<Vec<Arc<Display>>> = SharedRegistryLock::new(Vec::new());
 
 pub(crate) fn install(
     index: u32,
@@ -1916,7 +1916,7 @@ pub(crate) fn quarantine_for_gt_reset(bar: &narf_bus::MmioRegion) {
     }
 }
 
-fn quarantine_reset_state<M: Platform>(state: &Mutex<State<M>>, lost: &AtomicBool) {
+fn quarantine_reset_state<M: Platform>(state: &SharedMutex<State<M>>, lost: &AtomicBool) {
     if let Some(mut state) = state.try_lock() {
         if lost.load(Ordering::Acquire)
             || state.presenter.is_some()
@@ -2029,8 +2029,8 @@ impl<M: Platform> Device<M> {
             platform,
             generation,
             bar_len,
-            geometry: IrqSafeSpinLock::new(scanout_geometry(&console)),
-            state: Mutex::new(State {
+            geometry: SharedRegistryLock::new(scanout_geometry(&console)),
+            state: SharedMutex::new(State {
                 console,
                 presenter: None,
                 current: None,
@@ -2464,7 +2464,7 @@ impl<M: Platform> Device<M> {
     /// The admission of [`Self::legacy`], with the owner's mutex taken.
     fn legacy_admit<'a>(
         &'a self,
-        state: MutexGuard<'a, State<M>>,
+        state: SharedMutexGuard<'a, State<M>>,
     ) -> Result<LegacyGuard<'a, M>, FsError> {
         let _power = self.platform.display_power()?;
         if self.platform.reset_lost()

@@ -24,7 +24,7 @@
 use alloc::{sync::Arc, vec::Vec};
 
 use narf_acpi::SdtHeader;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::interpreter::WAIT_MS;
 use crate::sync::{execution_owner, wait_until, ExecutionOwner};
@@ -55,7 +55,7 @@ struct Registry {
     hook: Option<LoadHook>,
 }
 
-static REGISTRY: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(Registry {
+static REGISTRY: SharedRegistryLock<Registry> = SharedRegistryLock::new(Registry {
     installed: Vec::new(),
     root_loaded: Vec::new(),
     hook: None,
@@ -66,7 +66,7 @@ static REGISTRY: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(Registry {
 /// only sound when nothing else was added meanwhile. A cooperative gate,
 /// not a spinlock: `LoadTable`'s parameter store may reach hardware.
 /// Holds who is loading.
-static LOADING: IrqSafeSpinLock<Option<ExecutionOwner>> = IrqSafeSpinLock::new(None);
+static LOADING: SharedRegistryLock<Option<ExecutionOwner>> = SharedRegistryLock::new(None);
 
 #[derive(Debug)]
 pub(crate) struct LoadSerial;

@@ -71,7 +71,7 @@ use core::any::Any;
 
 use narf_lib::cpumask::CpuMask;
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::controller::{Controller, ControllerState};
 use crate::FsError;
@@ -253,14 +253,18 @@ impl Controller for CpuSetController {
             is_root,
             me: me.clone(),
             parent,
-            children: IrqSafeSpinLock::new(Vec::new()),
-            cpus: IrqSafeSpinLock::new(String::new()),
-            exclusive: IrqSafeSpinLock::new(String::new()),
-            mems: IrqSafeSpinLock::new(String::new()),
+            children: SharedRegistryLock::new(Vec::new()),
+            cpus: SharedRegistryLock::new(String::new()),
+            exclusive: SharedRegistryLock::new(String::new()),
+            mems: SharedRegistryLock::new(String::new()),
             // The hierarchy root is always a partition root (Linux);
             // every other level starts as a plain member.
-            partition: IrqSafeSpinLock::new(String::from(if is_root { "root" } else { "member" })),
-            members: IrqSafeSpinLock::new(alloc::collections::BTreeSet::new()),
+            partition: SharedRegistryLock::new(String::from(if is_root {
+                "root"
+            } else {
+                "member"
+            })),
+            members: SharedRegistryLock::new(alloc::collections::BTreeSet::new()),
             live: core::sync::atomic::AtomicBool::new(false),
         });
         if let Some(parent_state) = state.parent_state() {
@@ -287,19 +291,19 @@ pub struct CpuSetState {
     parent: Option<Arc<CpuSetState>>,
     /// Child cpuset states, weakly held: a write here re-propagates
     /// into every live descendant. Dead entries are pruned on use.
-    children: IrqSafeSpinLock<Vec<Weak<CpuSetState>>>,
+    children: SharedRegistryLock<Vec<Weak<CpuSetState>>>,
     /// Requested cpu list, e.g. "0-3" (empty = inherit parent).
-    cpus: IrqSafeSpinLock<String>,
+    cpus: SharedRegistryLock<String>,
     /// `cpuset.cpus.exclusive`: CPUs this level reserves for itself among
     /// its siblings, and claims when it becomes a partition root (empty =
     /// claim `cpuset.cpus`).
-    exclusive: IrqSafeSpinLock<String>,
-    mems: IrqSafeSpinLock<String>,
-    partition: IrqSafeSpinLock<String>,
+    exclusive: SharedRegistryLock<String>,
+    mems: SharedRegistryLock<String>,
+    partition: SharedRegistryLock<String>,
     /// Pids attached at this cgroup level. The core attaches a task
     /// at every ancestor level, so this is the subtree's membership
     /// as seen from here.
-    members: IrqSafeSpinLock<alloc::collections::BTreeSet<u64>>,
+    members: SharedRegistryLock<alloc::collections::BTreeSet<u64>>,
     /// The live hierarchy's root (set by cgroupfs): only its isolated
     /// partitions are published to the scheduler, so a detached tree (a
     /// test's) never changes what the scheduler balances.

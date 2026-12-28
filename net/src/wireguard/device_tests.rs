@@ -21,7 +21,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::addr::{Endpoint, IpAddr};
 use super::allowedips::AllowedIp;
@@ -199,7 +199,7 @@ fn icmp_echo(id: u16, seq: u16) -> Vec<u8> {
 
 // ── the wire ────────────────────────────────────────────────────────────
 
-static WIRE: IrqSafeSpinLock<Vec<(u64, Vec<u8>)>> = IrqSafeSpinLock::new(Vec::new());
+static WIRE: SharedRegistryLock<Vec<(u64, Vec<u8>)>> = SharedRegistryLock::new(Vec::new());
 
 fn wire_send(cookie: u64, frame: &[u8], _: crate::TxMeta) -> Result<(), ()> {
     WIRE.lock().push((cookie, frame.to_vec()));

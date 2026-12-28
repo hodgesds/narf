@@ -67,7 +67,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::workqueue::{DelayedWork, Workqueue};
 
 use crate::iface::{self, DevUid, LinkDuplex, NetIfaceSnapshot};
@@ -366,7 +366,7 @@ struct BondDev {
     /// The kernel's own name of the device ([`iface::NetIfaceEntry::name`]).
     name: String,
     uid: DevUid,
-    state: IrqSafeSpinLock<BondState>,
+    state: SharedRegistryLock<BondState>,
     /// `bond->wq`, ordered: one work of this bond at a time.
     wq: &'static Workqueue,
     mii_work: DelayedWork,
@@ -390,11 +390,11 @@ impl Drop for BondDev {
 }
 
 /// Every bond, oldest first.
-static BONDS: IrqSafeSpinLock<Vec<Arc<BondDev>>> = IrqSafeSpinLock::new(Vec::new());
+static BONDS: SharedRegistryLock<Vec<Arc<BondDev>>> = SharedRegistryLock::new(Vec::new());
 static NR_BONDS: AtomicUsize = AtomicUsize::new(0);
 /// The bond of each slave (`dev->rx_handler_data`).
-static SLAVES: IrqSafeSpinLock<BTreeMap<DevUid, Arc<BondDev>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static SLAVES: SharedRegistryLock<BTreeMap<DevUid, Arc<BondDev>>> =
+    SharedRegistryLock::new(BTreeMap::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn active() -> bool {
@@ -553,7 +553,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         id,
         name: name.clone(),
         uid,
-        state: IrqSafeSpinLock::new(BondState {
+        state: SharedRegistryLock::new(BondState {
             params: BondParams::new(),
             slaves: Vec::new(),
             curr_active: DevUid::NONE,

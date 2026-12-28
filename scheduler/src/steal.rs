@@ -23,7 +23,7 @@
 //!   tiny per-call LCG seeded from (thief, monotonic counter).
 //!
 //! Lock discipline: the executor mutates `READY[victim]` under
-//! `IrqSafeSpinLock`. The steal-strategy slot has its own lock; impls
+//! `SharedRegistryLock`. The steal-strategy slot has its own lock; impls
 //! must NOT be invoked while the queue lock is held. The fast path
 //! clones the `Arc<dyn StealStrategy>` out of the slot, drops the
 //! slot lock, and only then walks victims (taking each victim's
@@ -36,7 +36,7 @@ use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
 use narf_lib::cpumask::CpuMask;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::affinity::CpuId;
 use crate::policy::TaskMeta;
@@ -213,7 +213,7 @@ impl From<CapError> for StealError {
 /// Idle CPUs can search repeatedly; implementations should bound search work
 /// and avoid allocating on each attempt. The legacy ordering adapter remains
 /// available for existing policies. Impls must avoid re-entering
-/// the scheduler or touching any `IrqSafeSpinLock` that an IRQ
+/// the scheduler or touching any `SharedRegistryLock` that an IRQ
 /// handler could be waiting on.
 pub trait StealStrategy: Send + Sync + 'static {
     /// Stable identifier — surfaced by `current_steal_strategy_name`.
@@ -579,11 +579,11 @@ impl StealStrategy for RandomSteal {
 /// can `clone()` out of the slot O(1) and drop the slot lock before
 /// taking any `READY[victim]` lock — see the lock-discipline comment
 /// at the top of the module.
-static STEAL: [IrqSafeSpinLock<Option<Arc<dyn StealStrategy>>>; narf_lib::percpu::MAX_CPUS] =
-    [const { IrqSafeSpinLock::new(None) }; narf_lib::percpu::MAX_CPUS];
+static STEAL: [SharedRegistryLock<Option<Arc<dyn StealStrategy>>>; narf_lib::percpu::MAX_CPUS] =
+    [const { SharedRegistryLock::new(None) }; narf_lib::percpu::MAX_CPUS];
 
 #[inline]
-fn local_slot() -> &'static IrqSafeSpinLock<Option<Arc<dyn StealStrategy>>> {
+fn local_slot() -> &'static SharedRegistryLock<Option<Arc<dyn StealStrategy>>> {
     &STEAL[narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1)]
 }
 

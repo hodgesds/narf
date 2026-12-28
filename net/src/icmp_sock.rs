@@ -38,7 +38,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_lib::sysctl::ipv4 as sysctl;
 
 use crate::iface;
@@ -69,8 +69,8 @@ pub const NO_PING_GROUPS: (u32, u32) = (1, 0);
 
 /// `net.ipv4.ping_group_range` of the namespaces where it was set: the first
 /// and the last group, as the initial user namespace numbers them.
-static PING_GROUP_RANGE: IrqSafeSpinLock<BTreeMap<u64, (u32, u32)>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static PING_GROUP_RANGE: SharedRegistryLock<BTreeMap<u64, (u32, u32)>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// `inet_get_ping_group_range_net`.
 pub fn ping_group_range(net_ns_id: u64) -> (u32, u32) {
@@ -178,7 +178,7 @@ impl EchoSendOpts {
 pub struct IcmpEchoSocket {
     pub identifier: u16,
     pub net_ns_id: u64,
-    rx: IrqSafeSpinLock<EchoRxQueue>,
+    rx: SharedRegistryLock<EchoRxQueue>,
     /// `sk->sk_rcvbuf`.
     rcvbuf: AtomicUsize,
     /// `ping_poll`: writable while the socket is live and readable once any
@@ -193,7 +193,7 @@ impl IcmpEchoSocket {
         Self {
             identifier: id,
             net_ns_id,
-            rx: IrqSafeSpinLock::new(EchoRxQueue::default()),
+            rx: SharedRegistryLock::new(EchoRxQueue::default()),
             rcvbuf: AtomicUsize::new(RMEM_DEFAULT),
             readiness: Readiness::new(crate::raw_sock::POLL_OUT),
         }
@@ -263,7 +263,7 @@ pub enum IcmpFilter {
 pub struct IcmpRawSocket {
     pub net_ns_id: u64,
     pub filter: IcmpFilter,
-    pub rx_queue: IrqSafeSpinLock<VecDeque<IcmpDatagram>>,
+    pub rx_queue: SharedRegistryLock<VecDeque<IcmpDatagram>>,
 }
 
 impl IcmpRawSocket {
@@ -271,7 +271,7 @@ impl IcmpRawSocket {
         Self {
             net_ns_id,
             filter,
-            rx_queue: IrqSafeSpinLock::new(VecDeque::new()),
+            rx_queue: SharedRegistryLock::new(VecDeque::new()),
         }
     }
 }
@@ -290,13 +290,13 @@ type EchoSocketKey = (u64, u16);
 
 #[repr(align(64))]
 struct EchoSocketShard {
-    sockets: IrqSafeSpinLock<BTreeMap<EchoSocketKey, Arc<IcmpEchoSocket>>>,
+    sockets: SharedRegistryLock<BTreeMap<EchoSocketKey, Arc<IcmpEchoSocket>>>,
 }
 
 impl EchoSocketShard {
     const fn new() -> Self {
         Self {
-            sockets: IrqSafeSpinLock::new(BTreeMap::new()),
+            sockets: SharedRegistryLock::new(BTreeMap::new()),
         }
     }
 }
@@ -321,13 +321,13 @@ const RAW_SOCKET_SHARDS: usize = 64;
 
 #[repr(align(64))]
 struct RawSocketShard {
-    sockets: IrqSafeSpinLock<Vec<Arc<IcmpRawSocket>>>,
+    sockets: SharedRegistryLock<Vec<Arc<IcmpRawSocket>>>,
 }
 
 impl RawSocketShard {
     const fn new() -> Self {
         Self {
-            sockets: IrqSafeSpinLock::new(Vec::new()),
+            sockets: SharedRegistryLock::new(Vec::new()),
         }
     }
 }

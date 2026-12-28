@@ -37,7 +37,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::l2_fdb::{self, Fdb, FdbLimits};
@@ -269,7 +269,7 @@ type Members = Vec<(DevUid, u64, bool)>;
 /// by the address it was derived from.
 #[derive(Debug)]
 struct Mdb {
-    groups: IrqSafeSpinLock<BTreeMap<[u8; 4], Members>>,
+    groups: SharedRegistryLock<BTreeMap<[u8; 4], Members>>,
 }
 
 /// The group MAC of an IPv4 multicast group.
@@ -280,7 +280,7 @@ fn group_mac(group: &[u8; 4]) -> [u8; 6] {
 impl Mdb {
     fn new() -> Self {
         Self {
-            groups: IrqSafeSpinLock::new(BTreeMap::new()),
+            groups: SharedRegistryLock::new(BTreeMap::new()),
         }
     }
 
@@ -392,7 +392,7 @@ impl Mdb {
     }
 }
 
-static BRIDGES: IrqSafeSpinLock<Vec<Bridge>> = IrqSafeSpinLock::new(Vec::new());
+static BRIDGES: SharedRegistryLock<Vec<Bridge>> = SharedRegistryLock::new(Vec::new());
 static NR_BRIDGES: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 

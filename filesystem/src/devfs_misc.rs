@@ -315,8 +315,8 @@ pub struct TunHooks {
     pub readable: fn(u64) -> bool,
 }
 
-static TUN_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<TunHooks>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static TUN_HOOKS: narf_lib::sync::SharedRegistryLock<Option<TunHooks>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// Install the tun hooks (frame, at boot).
 pub fn install_tun_hooks(hooks: TunHooks) {
@@ -369,14 +369,14 @@ pub struct DevTun {
     /// it. `None` for the node, which no one has opened.
     net: Option<alloc::sync::Arc<dyn crate::NetNs>>,
     /// The id of the device `TUNSETIFF` attached the file to.
-    attached: narf_lib::sync::IrqSafeSpinLock<Option<u64>>,
+    attached: narf_lib::sync::SharedRegistryLock<Option<u64>>,
 }
 
 impl DevTun {
     fn new(net: Option<alloc::sync::Arc<dyn crate::NetNs>>) -> Self {
         Self {
             net,
-            attached: narf_lib::sync::IrqSafeSpinLock::new(None),
+            attached: narf_lib::sync::SharedRegistryLock::new(None),
         }
     }
 
@@ -605,8 +605,8 @@ pub struct VhostHooks {
     pub ioctl: fn(u64, u32, u64, &[u8]) -> Result<u64, i32>,
 }
 
-static VHOST_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<VhostHooks>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static VHOST_HOOKS: narf_lib::sync::SharedRegistryLock<Option<VhostHooks>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// Install the vhost hooks (frame, at boot).
 pub fn install_vhost_hooks(hooks: VhostHooks) {
@@ -647,14 +647,14 @@ pub(crate) fn vhost_max_mem_regions() -> usize {
 /// One open `/dev/vhost-*` file.
 pub struct DevVhost {
     kind: u32,
-    handle: narf_lib::sync::IrqSafeSpinLock<Option<u64>>,
+    handle: narf_lib::sync::SharedRegistryLock<Option<u64>>,
 }
 
 impl DevVhost {
     pub fn new(kind: u32) -> Self {
         Self {
             kind,
-            handle: narf_lib::sync::IrqSafeSpinLock::new(None),
+            handle: narf_lib::sync::SharedRegistryLock::new(None),
         }
     }
 

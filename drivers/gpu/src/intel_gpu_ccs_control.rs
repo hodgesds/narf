@@ -15,7 +15,7 @@ use narf_filesystem::{
     sysfs::{kobject_add_attr, kobject_add_writable_attr, Kobject},
     FsError,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::{
     intel_gpu_aux::MmioWindow,
@@ -35,11 +35,11 @@ struct Clients {
 }
 
 #[derive(Debug)]
-struct ClientGate(IrqSafeSpinLock<Clients>);
+struct ClientGate(SharedRegistryLock<Clients>);
 
 impl Default for ClientGate {
     fn default() -> Self {
-        Self(IrqSafeSpinLock::new(Clients::default()))
+        Self(SharedRegistryLock::new(Clients::default()))
     }
 }
 
@@ -94,7 +94,7 @@ struct Entry {
     gate: Arc<ClientGate>,
     control: Option<Arc<Control>>,
 }
-static CARDS: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static CARDS: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
 
 /// Only registered Intel card indices can allocate a card-lifetime gate.
 /// This also tracks opens made before firmware/backend publication. While
@@ -213,7 +213,7 @@ struct State {
 #[derive(Debug)]
 pub struct Control {
     gate: Arc<ClientGate>,
-    state: IrqSafeSpinLock<State>,
+    state: SharedRegistryLock<State>,
 }
 
 impl Control {
@@ -253,7 +253,7 @@ impl Control {
     fn with_gate(gate: Arc<ClientGate>) -> Self {
         Self {
             gate,
-            state: IrqSafeSpinLock::new(State {
+            state: SharedRegistryLock::new(State {
                 available: false,
                 confirmed: None,
                 next: 1,

@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::devfs_misc::{
     publish_vhost_parameters, read_vhost_mem_table, swap_vhost_hooks, vhost_max_mem_regions,
@@ -26,7 +26,7 @@ use crate::{DirOps, FileOps, FsError, IoctlContext};
 /// User memory at address 0 whose `nregions` becomes `then` after the first
 /// read, as another thread can make it.
 struct UserTable {
-    bytes: IrqSafeSpinLock<Vec<u8>>,
+    bytes: SharedRegistryLock<Vec<u8>>,
     then: u32,
 }
 
@@ -36,7 +36,7 @@ impl UserTable {
         bytes[..4].copy_from_slice(&nregions.to_ne_bytes());
         bytes[4..8].copy_from_slice(&padding.to_ne_bytes());
         Self {
-            bytes: IrqSafeSpinLock::new(bytes),
+            bytes: SharedRegistryLock::new(bytes),
             then,
         }
     }
@@ -149,7 +149,7 @@ fn smoke_vhost_owner_comes_before_the_table() -> TestResult {
     }));
     // Nothing of it is readable: EFAULT if it is read.
     let nothing = UserTable {
-        bytes: IrqSafeSpinLock::new(Vec::new()),
+        bytes: SharedRegistryLock::new(Vec::new()),
         then: 0,
     };
     let device = DevVhost::new(0);

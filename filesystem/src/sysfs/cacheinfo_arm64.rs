@@ -23,7 +23,7 @@ use alloc::{format, sync::Arc, vec::Vec};
 use narf_bus::of_cpu::{self, PropIter};
 use narf_lib::cpumask::CpuMask;
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// arm64 `MAX_CACHE_LEVEL`.
 const MAX_CACHE_LEVEL: u32 = 7;
@@ -70,8 +70,8 @@ struct CpuCache {
     from_dt: bool,
 }
 
-static CACHES: IrqSafeSpinLock<[Option<Arc<CpuCache>>; MAX_CPUS]> =
-    IrqSafeSpinLock::new([const { None }; MAX_CPUS]);
+static CACHES: SharedRegistryLock<[Option<Arc<CpuCache>>; MAX_CPUS]> =
+    SharedRegistryLock::new([const { None }; MAX_CPUS]);
 
 /// The cache properties of one DT node, read in a single pass.
 #[derive(Clone, Copy, Debug, Default)]

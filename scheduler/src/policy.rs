@@ -29,7 +29,6 @@
 //! are implemented here against the `pub(crate)` field.
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::any::{Any, TypeId};
 use core::fmt;
@@ -37,7 +36,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use narf_lib::cpumask::CpuMask;
 
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::affinity::{Affinity, CpuId};
 use crate::budget::{BudgetAccount, BudgetEligibility, BudgetView, ResourceBudget};
@@ -497,7 +496,7 @@ pub struct CpuStateChange {
 /// can therefore never detach, drop, duplicate, or reorder a core-owned task
 /// slot.
 pub struct RunQueue<'a> {
-    pub(crate) inner: &'a VecDeque<crate::TaskSlot>,
+    pub(crate) inner: &'a narf_memory::SharedVecDeque<crate::TaskSlot>,
     /// A runnable task of this CPU that is in no queue; see
     /// [`RunQueue::with_waiting`].
     pub(crate) waiting: Option<SchedRow>,
@@ -516,7 +515,7 @@ impl<'a> RunQueue<'a> {
     /// projection. Crate-internal; callers go through
     /// `pick_next_for_cpu`.
     #[inline]
-    pub(crate) fn projected(q: &'a VecDeque<crate::TaskSlot>) -> Self {
+    pub(crate) fn projected(q: &'a narf_memory::SharedVecDeque<crate::TaskSlot>) -> Self {
         Self {
             inner: q,
             waiting: None,
@@ -532,7 +531,7 @@ impl<'a> RunQueue<'a> {
     /// alone.
     #[inline]
     pub(crate) fn with_waiting(
-        q: &'a VecDeque<crate::TaskSlot>,
+        q: &'a narf_memory::SharedVecDeque<crate::TaskSlot>,
         waiting: Option<SchedRow>,
     ) -> Self {
         Self { inner: q, waiting }
@@ -613,7 +612,7 @@ impl<'a> RunQueue<'a> {
 /// **Hot-path constraint**: `pick_next` is called once per dispatched
 /// task with the per-CPU queue lock held. Impls must not allocate,
 /// must not re-enter the scheduler, and must not touch any
-/// `IrqSafeSpinLock` that an IRQ handler could be waiting on. The
+/// `SharedRegistryLock` that an IRQ handler could be waiting on. The
 /// detached slot is owned by the executor for the duration of the
 /// poll and re-enqueued after.
 /// The time base a scheduler policy schedules against — a first-class, truthful
@@ -1340,10 +1339,10 @@ struct PublishedScheduler {
 /// Arc-refcount write: it locks only its CPU-local slot and invokes the policy
 /// through the resident reference. Installation is a rare rolling update.
 #[repr(align(64))]
-struct SchedulerCell(IrqSafeSpinLock<Option<PublishedScheduler>>);
+struct SchedulerCell(SharedRegistryLock<Option<PublishedScheduler>>);
 
 impl core::ops::Deref for SchedulerCell {
-    type Target = IrqSafeSpinLock<Option<PublishedScheduler>>;
+    type Target = SharedRegistryLock<Option<PublishedScheduler>>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -1351,7 +1350,7 @@ impl core::ops::Deref for SchedulerCell {
 }
 
 static CPU_SCHEDULERS: [SchedulerCell; narf_lib::percpu::MAX_CPUS] =
-    [const { SchedulerCell(IrqSafeSpinLock::new(None)) }; narf_lib::percpu::MAX_CPUS];
+    [const { SchedulerCell(SharedRegistryLock::new(None)) }; narf_lib::percpu::MAX_CPUS];
 
 /// Total order for concurrent rolling publications. This is an atomic ticket,
 /// not a dispatch lock; the newest issued generation wins each CPU slot.
@@ -1987,7 +1986,7 @@ pub(crate) fn wakeup_scan_count() -> u64 {
 /// against its awake same-class peers under the bounded sleeper-credit
 /// view (`v_eff <= average`, exact wide sums as in `FairWake`).
 fn eevdf_buddy_eligible(
-    q: &alloc::collections::VecDeque<crate::TaskSlot>,
+    q: &narf_memory::SharedVecDeque<crate::TaskSlot>,
     pos: usize,
     cpu: CpuId,
 ) -> bool {
@@ -2016,7 +2015,7 @@ fn eevdf_buddy_eligible(
 pub(crate) fn pick_next_slot(
     scheduler: Option<&dyn Scheduler>,
     cpu: CpuId,
-    q: &mut VecDeque<crate::TaskSlot>,
+    q: &mut narf_memory::SharedVecDeque<crate::TaskSlot>,
 ) -> Option<(TaskHandle, crate::TaskSlot)> {
     pick_slot(scheduler, cpu, q, true)
 }
@@ -2029,7 +2028,7 @@ pub(crate) fn pick_next_slot(
 pub(crate) fn pick_next_slot_in_turn(
     scheduler: Option<&dyn Scheduler>,
     cpu: CpuId,
-    q: &mut VecDeque<crate::TaskSlot>,
+    q: &mut narf_memory::SharedVecDeque<crate::TaskSlot>,
 ) -> Option<(TaskHandle, crate::TaskSlot)> {
     let picked = pick_slot(scheduler, cpu, q, false)?;
     if !picked.1.awake.mm.is_user() || !crate::boost::active(cpu.0 as usize) {
@@ -2056,7 +2055,7 @@ pub(crate) fn pick_next_slot_in_turn(
 fn pick_slot(
     scheduler: Option<&dyn Scheduler>,
     cpu: CpuId,
-    q: &mut VecDeque<crate::TaskSlot>,
+    q: &mut narf_memory::SharedVecDeque<crate::TaskSlot>,
     boost: bool,
 ) -> Option<(TaskHandle, crate::TaskSlot)> {
     crate::user_policy::refresh_queue(cpu.0 as usize, q);

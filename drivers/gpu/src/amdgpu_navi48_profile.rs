@@ -5,12 +5,13 @@
 //! Linux pp_power_profile_mode, serialized and bound to the admitted owner.
 use super::*;
 use alloc::collections::VecDeque;
+use narf_lib::sync::SharedRegistryLock;
 use smu::PowerProfile;
 struct Requests {
     running: bool,
     pending: VecDeque<(u64, ProfileRequest)>,
 }
-static REQUESTS: IrqSafeSpinLock<Requests> = IrqSafeSpinLock::new(Requests {
+static REQUESTS: SharedRegistryLock<Requests> = SharedRegistryLock::new(Requests {
     running: false,
     pending: VecDeque::new(),
 });

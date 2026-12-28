@@ -22,7 +22,7 @@ use super::device::{OffloadDir, TlsDevCtx, TlsDevOps};
 use super::{Zeroizing, TLS_HEADER_SIZE};
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use narf_crypto::api::{alloc_aead_sync, AeadTfm};
-use narf_lib::{errno, sync::IrqSafeSpinLock};
+use narf_lib::{errno, sync::SharedRegistryLock};
 
 const PRE: usize = TLS_HEADER_SIZE + 8;
 const TAG: usize = 16;
@@ -380,14 +380,14 @@ pub enum Call {
 /// A kTLS NIC in software.
 pub struct ModelNic {
     /// Calls in order.
-    pub calls: IrqSafeSpinLock<Vec<Call>>,
-    tx: IrqSafeSpinLock<BTreeMap<u64, TxEngine>>,
-    rx: IrqSafeSpinLock<BTreeMap<u64, RxEngine>>,
+    pub calls: SharedRegistryLock<Vec<Call>>,
+    tx: SharedRegistryLock<BTreeMap<u64, TxEngine>>,
+    rx: SharedRegistryLock<BTreeMap<u64, RxEngine>>,
     /// Make the next `tls_dev_add` fail with this errno.
     pub fail_add: core::sync::atomic::AtomicI32,
     /// The interface to take down while the next `tls_dev_add` runs, and
     /// whether it comes up again before that returns.
-    pub down_in_add: IrqSafeSpinLock<Option<(String, bool)>>,
+    pub down_in_add: SharedRegistryLock<Option<(String, bool)>>,
 }
 
 impl core::fmt::Debug for ModelNic {
@@ -400,11 +400,11 @@ impl ModelNic {
     /// A NIC with no offloaded connection.
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            calls: IrqSafeSpinLock::new(Vec::new()),
-            tx: IrqSafeSpinLock::new(BTreeMap::new()),
-            rx: IrqSafeSpinLock::new(BTreeMap::new()),
+            calls: SharedRegistryLock::new(Vec::new()),
+            tx: SharedRegistryLock::new(BTreeMap::new()),
+            rx: SharedRegistryLock::new(BTreeMap::new()),
             fail_add: core::sync::atomic::AtomicI32::new(0),
-            down_in_add: IrqSafeSpinLock::new(None),
+            down_in_add: SharedRegistryLock::new(None),
         })
     }
 

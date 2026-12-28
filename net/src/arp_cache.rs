@@ -54,7 +54,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Bound;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::narf_time;
 
 use crate::iface;
@@ -169,7 +169,7 @@ struct IfaceArpCache {
     entries: BTreeMap<[u8; 4], ArpEntry>,
 }
 
-static CACHES: IrqSafeSpinLock<Vec<IfaceArpCache>> = IrqSafeSpinLock::new(Vec::new());
+static CACHES: SharedRegistryLock<Vec<IfaceArpCache>> = SharedRegistryLock::new(Vec::new());
 
 // ── Internal helpers ───────────────────────────────────────────────────
 
@@ -815,8 +815,8 @@ pub const GC_THRESH3: usize = 1024;
 
 // Lock order: `CACHES`, then `PENDING`. Queued transmits are never run or
 // freed under either: what a continuation captured may take other locks.
-static PENDING: IrqSafeSpinLock<PendingTable<[u8; 4], NeighCont>> =
-    IrqSafeSpinLock::new(PendingTable::new());
+static PENDING: SharedRegistryLock<PendingTable<[u8; 4], NeighCont>> =
+    SharedRegistryLock::new(PendingTable::new());
 
 /// Queue `cont` (a frame of `len` bytes) on the neighbour `(iface, ip)`. Past
 /// [`UNRES_QLEN_BYTES`] the neighbour's oldest transmits are dropped first.

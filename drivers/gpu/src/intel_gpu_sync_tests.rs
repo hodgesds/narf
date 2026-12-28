@@ -123,7 +123,7 @@ kernel_test_in!(
 
 struct SyncExportUser {
     user: User,
-    installed: IrqSafeSpinLock<Vec<Arc<dyn narf_filesystem::DrmFence>>>,
+    installed: SharedRegistryLock<Vec<Arc<dyn narf_filesystem::DrmFence>>>,
 }
 impl IoctlContext for SyncExportUser {
     fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), FsError> {
@@ -155,7 +155,7 @@ fn smoke_intel_prime_reservations_sync_file_and_copy_fault() -> TestResult {
     let alias = crate::drm_devfs_bridge::intel_dma_buf_file(2, object.clone());
     let ctx = SyncExportUser {
         user: User::new(),
-        installed: IrqSafeSpinLock::new(Vec::new()),
+        installed: SharedRegistryLock::new(Vec::new()),
     };
     let a = Arc::new(CompletionFence::new());
     let b = Arc::new(CompletionFence::new());

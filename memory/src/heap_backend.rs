@@ -496,6 +496,28 @@ unsafe impl core::alloc::Allocator for SharedAlloc {
     }
 }
 
+/// A `Vec` whose buffer is shared memory, for kernel-global lists
+/// grown by whichever domain pushes first (scheduler affinity
+/// table). Prefer this typed form where the container type can
+/// carry the ownership; `narf_lib::sync::SharedRegistryLock` covers
+/// registries whose interiors cannot (`BTreeMap`, `String`).
+pub type SharedVec<T> = alloc::vec::Vec<T, SharedAlloc>;
+
+/// A `VecDeque` whose buffer is shared memory (scheduler ready /
+/// wake queues: pushed from domain polls and IRQ wakes, drained by
+/// the FRAME executor).
+pub type SharedVecDeque<T> = alloc::collections::VecDeque<T, SharedAlloc>;
+
+/// An empty [`SharedVec`].
+pub fn shared_vec<T>() -> SharedVec<T> {
+    alloc::vec::Vec::new_in(SharedAlloc)
+}
+
+/// An empty [`SharedVecDeque`].
+pub fn shared_vec_deque<T>() -> SharedVecDeque<T> {
+    alloc::collections::VecDeque::new_in(SharedAlloc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

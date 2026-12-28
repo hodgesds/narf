@@ -341,7 +341,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::iface::{self, DevUid};
 use crate::l2_fdb::{self, Fdb, FdbLimits};
@@ -410,7 +410,7 @@ struct VxlanDev {
     label: u32,
 }
 
-static DEVS: IrqSafeSpinLock<Vec<VxlanDev>> = IrqSafeSpinLock::new(Vec::new());
+static DEVS: SharedRegistryLock<Vec<VxlanDev>> = SharedRegistryLock::new(Vec::new());
 static NR_DEVS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 

@@ -26,7 +26,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::iface;
 use crate::pkt::{
@@ -42,7 +42,7 @@ const LOCAL_IP: [u8; 4] = [10, 0, 93, 1];
 const PEER_IP: [u8; 4] = [10, 0, 93, 2];
 const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x5d, 0x02];
 
-static TX: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+static TX: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
 
 fn capture(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     TX.lock().push(frame.to_vec());
@@ -561,8 +561,8 @@ impl crate::bypass::classifier::XdpProgram for PassProg {
 /// A native-XDP driver that records `ndo_bpf` (as the program's
 /// `xdp_has_frags`, `None` for a detach) and `ndo_xdp_xmit` calls.
 struct RecDev {
-    setups: IrqSafeSpinLock<Vec<Option<bool>>>,
-    xmits: IrqSafeSpinLock<Vec<(Vec<u8>, u32)>>,
+    setups: SharedRegistryLock<Vec<Option<bool>>>,
+    xmits: SharedRegistryLock<Vec<(Vec<u8>, u32)>>,
     refuse: core::sync::atomic::AtomicI32,
     xmit: bool,
     features: u64,
@@ -598,8 +598,8 @@ impl crate::bypass::classifier::XdpDevice for RecDev {
 fn rec_dev(xmit: bool) -> alloc::sync::Arc<RecDev> {
     use crate::bypass::classifier::{NETDEV_XDP_ACT_BASIC, NETDEV_XDP_ACT_NDO_XMIT};
     alloc::sync::Arc::new(RecDev {
-        setups: IrqSafeSpinLock::new(Vec::new()),
-        xmits: IrqSafeSpinLock::new(Vec::new()),
+        setups: SharedRegistryLock::new(Vec::new()),
+        xmits: SharedRegistryLock::new(Vec::new()),
         refuse: core::sync::atomic::AtomicI32::new(0),
         xmit,
         features: if xmit {

@@ -26,7 +26,7 @@ use crate::amdgpu_smu_navi48_telemetry::{Limits, Metrics, CRIT_HYST_MILLI};
 use alloc::{string::String, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_filesystem::FsError;
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 #[path = "amdgpu_navi48_thermal.rs"]
 pub mod thermal;
@@ -195,7 +195,7 @@ impl Seed {
     }
 }
 
-static SNAPSHOT: IrqSafeSpinLock<Option<Snapshot>> = IrqSafeSpinLock::new(None);
+static SNAPSHOT: SharedRegistryLock<Option<Snapshot>> = SharedRegistryLock::new(None);
 
 pub fn snapshot() -> Option<Snapshot> {
     *SNAPSHOT.lock()
@@ -224,7 +224,7 @@ pub(crate) fn applied_power_cap(watts: u32) {
 
 /// Serializes queued level and `pp_dpm_*` writes without holding an
 /// IRQ-safe lock.
-static LEVEL_CONTROL: Mutex<()> = Mutex::new(());
+static LEVEL_CONTROL: SharedMutex<()> = SharedMutex::new(());
 /// The accepted level and `pp_dpm_*` writes, applied in acceptance order.
 static CONTROLS: crate::amdgpu_dpm_level::ControlQueue<Request> =
     crate::amdgpu_dpm_level::ControlQueue::new();

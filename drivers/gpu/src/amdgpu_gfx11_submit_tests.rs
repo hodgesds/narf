@@ -58,7 +58,7 @@ fn navi31_gc() -> GcInfo {
 /// The ring backend tests drive: records emitted words, answers fences
 /// from per-ring slots the test sets. Nothing here pretends to be hardware.
 struct FixtureBackend {
-    emitted: IrqSafeSpinLock<Vec<(Ring, Vec<u32>)>>,
+    emitted: SharedRegistryLock<Vec<(Ring, Vec<u32>)>>,
     fence: [u64; 3],
     vm_fence: [u64; 3],
     completed: [AtomicU32; 3],
@@ -71,7 +71,7 @@ struct FixtureBackend {
 impl FixtureBackend {
     fn new() -> Self {
         Self {
-            emitted: IrqSafeSpinLock::new(Vec::new()),
+            emitted: SharedRegistryLock::new(Vec::new()),
             fence: [0x1000_0000, 0x2000_0000, 0],
             vm_fence: [0x1000_1000, 0x2000_1000, 0],
             completed: [const { AtomicU32::new(0) }; 3],
@@ -1331,7 +1331,7 @@ fn phoenix_reset_keeps_contexts_without_unfinished_jobs() -> TestResult {
     let (gem, vm, handle) = client_space(CARD, VA, 0x2000);
     let ctx = crate::amdgpu_ctx::CtxState::new();
     let (idle, busy) = (ctx.alloc(0).unwrap(), ctx.alloc(0).unwrap());
-    let syncobjs = IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new());
+    let syncobjs = SharedRegistryLock::new(crate::drm::syncobj::SyncObjTable::new());
     let lists = crate::amdgpu_bo_list::BoListTable::new();
     let open = CsOpen {
         vm: &vm,
@@ -1838,7 +1838,7 @@ struct Client {
     handle: u32,
     ctx: crate::amdgpu_ctx::CtxState,
     id: u32,
-    syncobjs: IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>,
+    syncobjs: SharedRegistryLock<crate::drm::syncobj::SyncObjTable>,
     lists: crate::amdgpu_bo_list::BoListTable,
 }
 impl Client {
@@ -1851,7 +1851,7 @@ impl Client {
             handle,
             id: ctx.alloc(0).unwrap(),
             ctx,
-            syncobjs: IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new()),
+            syncobjs: SharedRegistryLock::new(crate::drm::syncobj::SyncObjTable::new()),
             lists: crate::amdgpu_bo_list::BoListTable::new(),
         }
     }

@@ -59,7 +59,7 @@ use alloc::vec::Vec;
 
 use narf_block::blk_crypto::{self, BlkCryptoError, CryptoProfile, SW_SECRET_SIZE};
 use narf_crypto::api::SkcipherTfm;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use zeroize::Zeroizing;
 
 use super::kdf::{self, Hkdf, SipKey};
@@ -306,14 +306,14 @@ fn claim(uid: u32) -> Result<HeldKey, FsError> {
 }
 
 /// The keys of a superblock. This lock is taken before a key's own.
-type KeyMap = IrqSafeSpinLock<BTreeMap<KeySpec, Arc<MasterKey>>>;
+type KeyMap = SharedRegistryLock<BTreeMap<KeySpec, Arc<MasterKey>>>;
 
 /// One master key (`struct fscrypt_master_key`).
 pub struct MasterKey {
     pub spec: KeySpec,
     /// The keyring that holds this key.
     ring: Weak<KeyMap>,
-    state: IrqSafeSpinLock<MkState>,
+    state: SharedRegistryLock<MkState>,
 }
 
 impl core::fmt::Debug for MasterKey {
@@ -475,7 +475,7 @@ pub struct KeyStatus {
 /// `SB_INLINECRYPT` state.
 pub struct Keyring {
     keys: Arc<KeyMap>,
-    inline: IrqSafeSpinLock<Option<InlineCryptDev>>,
+    inline: SharedRegistryLock<Option<InlineCryptDev>>,
 }
 
 impl core::fmt::Debug for Keyring {
@@ -495,8 +495,8 @@ impl Default for Keyring {
 impl Keyring {
     pub fn new() -> Self {
         Self {
-            keys: Arc::new(IrqSafeSpinLock::new(BTreeMap::new())),
-            inline: IrqSafeSpinLock::new(None),
+            keys: Arc::new(SharedRegistryLock::new(BTreeMap::new())),
+            inline: SharedRegistryLock::new(None),
         }
     }
 
@@ -590,7 +590,7 @@ impl Keyring {
         let mk = Arc::new(MasterKey {
             spec,
             ring: Arc::downgrade(&self.keys),
-            state: IrqSafeSpinLock::new(st),
+            state: SharedRegistryLock::new(st),
         });
         let replaced = keys.insert(spec, mk);
         drop(keys);

@@ -30,7 +30,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use narf_block::scsi::PDT_CD_DVD;
 use narf_block::scsi_device::{self, ScsiInfo};
 use narf_bus::PcieAddr;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::{
     add_writable_uevent, class_register, get_or_create_child, get_root, kobject_add_attr,
@@ -126,10 +126,10 @@ pub enum DiskHost {
     Scsi(ScsiInfo),
 }
 
-static NVME_CONTROLLERS: IrqSafeSpinLock<BTreeMap<u32, NvmeController>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
-static DISK_HOSTS: IrqSafeSpinLock<BTreeMap<String, DiskHost>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static NVME_CONTROLLERS: SharedRegistryLock<BTreeMap<u32, NvmeController>> =
+    SharedRegistryLock::new(BTreeMap::new());
+static DISK_HOSTS: SharedRegistryLock<BTreeMap<String, DiskHost>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Linux `virtio_index_ida`.
 static NEXT_VIRTIO_INDEX: AtomicU32 = AtomicU32::new(0);

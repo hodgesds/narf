@@ -90,7 +90,7 @@ use core::ops::Range;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::amdgpu_clearstate;
 use crate::amdgpu_ctx::Health;
@@ -943,15 +943,15 @@ pub struct Navi31Submitter {
     /// registers a new submitter with a fresh manager, so every VMID is
     /// flushed and remapped before its next use.
     epoch: u64,
-    vmids: IrqSafeSpinLock<VmidManager>,
+    vmids: SharedRegistryLock<VmidManager>,
     /// One lock per ring, not one for both: a submit on the GFX ring
     /// never waits on a submit (or a fence sample) on the compute ring.
-    rings: [IrqSafeSpinLock<RingState>; RING_IDS],
+    rings: [SharedRegistryLock<RingState>; RING_IDS],
     inv_engines: [u32; RING_IDS],
     admission: [crate::amdgpu_admission::Queue; RING_IDS],
     /// One hardware emitter per ring selects ready context heads.
     queues: [crate::amdgpu_cs::SubmitQueue; RING_IDS],
-    jobs: IrqSafeSpinLock<Jobs<RING_IDS>>,
+    jobs: SharedRegistryLock<Jobs<RING_IDS>>,
     /// `amdgpu_fence_navi22::change_sequence()` at the last full sample,
     /// and the monotonic instant of that sample: `progress()` returns the
     /// cached per-ring sequences without touching the device while neither
@@ -964,7 +964,7 @@ pub struct Navi31Submitter {
     /// `SetWorkloadMask` (SMU 13.0.0, 0x24); Navi32 has no boot path,
     /// Navi33's 13.0.7 layout is ungrounded, and Phoenix's SMU 13.0.4
     /// has no such message (see `amdgpu_workload_profile`).
-    workload: IrqSafeSpinLock<crate::amdgpu_workload_profile::WorkloadProfile>,
+    workload: SharedRegistryLock<crate::amdgpu_workload_profile::WorkloadProfile>,
     /// The clear-state preamble has been installed on the gfx ring.
     /// Submissions before it are refused: the CP would run client IBs
     /// against whatever context state the ring held before.
@@ -997,8 +997,8 @@ enum Verdict {
     Reset,
 }
 
-static CURRENT: IrqSafeSpinLock<Option<alloc::sync::Weak<Navi31Submitter>>> =
-    IrqSafeSpinLock::new(None);
+static CURRENT: SharedRegistryLock<Option<alloc::sync::Weak<Navi31Submitter>>> =
+    SharedRegistryLock::new(None);
 
 /// The current submitter, if one is registered and alive.
 fn current() -> Option<Arc<Navi31Submitter>> {
@@ -1067,21 +1067,23 @@ impl Navi31Submitter {
             hub: gfxhub_regs(config.die),
             backend,
             epoch,
-            vmids: IrqSafeSpinLock::new(VmidManager::new(
+            vmids: SharedRegistryLock::new(VmidManager::new(
                 config.client_vmids.0,
                 config.client_vmids.1,
             )),
-            rings: rings.map(IrqSafeSpinLock::new),
+            rings: rings.map(SharedRegistryLock::new),
             inv_engines: config.inv_engines,
             admission: [
                 crate::amdgpu_admission::Queue::new(),
                 crate::amdgpu_admission::Queue::new(),
             ],
             queues: [const { crate::amdgpu_cs::SubmitQueue::new() }; RING_IDS],
-            jobs: IrqSafeSpinLock::new(Jobs::after_reset(epoch)),
+            jobs: SharedRegistryLock::new(Jobs::after_reset(epoch)),
             last_change: core::sync::atomic::AtomicU64::new(0),
             sampled_at: core::sync::atomic::AtomicU64::new(0),
-            workload: IrqSafeSpinLock::new(crate::amdgpu_workload_profile::WorkloadProfile::new()),
+            workload: SharedRegistryLock::new(
+                crate::amdgpu_workload_profile::WorkloadProfile::new(),
+            ),
             preamble: AtomicBool::new(false),
             reports: AtomicU8::new(0),
         })

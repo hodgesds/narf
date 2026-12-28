@@ -15,7 +15,7 @@ use core::task::{Context, Waker};
 use narf_capabilities::{
     Cap, CapError, CapKind, CapSlot, CapTable, CapType, Grant, Read, Rights, Write,
 };
-use narf_lib::{id::DomainId, sync::IrqSafeSpinLock};
+use narf_lib::{id::DomainId, sync::SharedRegistryLock};
 
 use crate::TaskId;
 
@@ -69,13 +69,13 @@ impl DomainState {
 pub struct CallerAuthority {
     id: TaskId,
     pub(crate) domain: Arc<DomainState>,
-    caps: IrqSafeSpinLock<CapTable>,
-    watchers: IrqSafeSpinLock<Vec<Weak<AuthorityWatch>>>,
+    caps: SharedRegistryLock<CapTable>,
+    watchers: SharedRegistryLock<Vec<Weak<AuthorityWatch>>>,
     /// Bootstrap ring-id record (issue #2543): minted ids,
     /// generation, already-bootstrapped latch. The dispatch
     /// gate admits a presented ring id only through this
     /// record plus the table entry it names.
-    bootstrap_rings: IrqSafeSpinLock<crate::bootstrap_ring_admission::BootstrapRingRecord>,
+    bootstrap_rings: SharedRegistryLock<crate::bootstrap_ring_admission::BootstrapRingRecord>,
 }
 
 /// Bootstrap cap marker types (#2543 enumerated set).
@@ -189,9 +189,9 @@ impl CallerAuthority {
         Self {
             id,
             domain: Arc::new(DomainState::new(domain, false)),
-            caps: IrqSafeSpinLock::new(CapTable::new()),
-            watchers: IrqSafeSpinLock::new(Vec::new()),
-            bootstrap_rings: IrqSafeSpinLock::new(
+            caps: SharedRegistryLock::new(CapTable::new()),
+            watchers: SharedRegistryLock::new(Vec::new()),
+            bootstrap_rings: SharedRegistryLock::new(
                 crate::bootstrap_ring_admission::BootstrapRingRecord::new(),
             ),
         }
@@ -396,7 +396,7 @@ impl CallerAuthority {
     /// point from authority to workers, so closure cannot form a task cycle.
     pub fn watch(&self) -> Arc<AuthorityWatch> {
         let watch = Arc::new(AuthorityWatch {
-            waker: IrqSafeSpinLock::new(None),
+            waker: SharedRegistryLock::new(None),
         });
         let mut watchers = self.watchers.lock();
         watchers.retain(|w| w.strong_count() != 0);
@@ -480,7 +480,7 @@ impl CallerAuthority {
 /// itself never locks this cell. Queue waiters arm then recheck admission.
 #[derive(Debug)]
 pub struct AuthorityWatch {
-    waker: IrqSafeSpinLock<Option<Waker>>,
+    waker: SharedRegistryLock<Option<Waker>>,
 }
 impl AuthorityWatch {
     pub fn register(&self, cx: &Context<'_>) {
@@ -499,8 +499,8 @@ impl AuthorityWatch {
 
 // Existing cross-task installation/transfer APIs need an administrative index.
 // It is never consulted by the bound caller-validation path.
-static OWNERS: IrqSafeSpinLock<BTreeMap<TaskId, Arc<CallerAuthority>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static OWNERS: SharedRegistryLock<BTreeMap<TaskId, Arc<CallerAuthority>>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Prepare a user task before constructing its future. Spawn consumes this
 /// same owner; compatibility task preparation does not create native grants.
@@ -753,5 +753,43 @@ mod tests {
     kernel_test_in!(
         "scheduler/authority",
         smoke_authority_scope_survives_suspension
+    );
+
+    fn smoke_registry_grown_in_domain_readable_from_frame() -> TestResult {
+        // Shared-registry contract: owners registered (map grown,
+        // Arcs built under the lock) inside DRIVER_3 must be
+        // readable and removable from FRAME, and the routing byte
+        // must be restored on guard drop. On PKS hardware the
+        // pre-fix registry faults here when DRIVER_3 grew it first.
+        let base = 0xfa01_1000u64;
+        {
+            let _scope = crate::domain_scope::BuiltinDomainScope::enter(DomainId::DRIVER_3);
+            if narf_arch::current_domain_byte() != DomainId::DRIVER_3.raw() {
+                return TestResult::Fail("scope did not enter DRIVER_3");
+            }
+            for i in 0..64u64 {
+                let _ = prepare(TaskId(base + i), DomainId::DRIVER_3);
+            }
+            if narf_arch::current_domain_byte() != DomainId::DRIVER_3.raw() {
+                return TestResult::Fail("registry guard leaked routing byte");
+            }
+        }
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("scope did not restore FRAME");
+        }
+        for i in 0..64u64 {
+            if task_authority(TaskId(base + i)).is_none() {
+                return TestResult::Fail("owner registered in domain unreadable from FRAME");
+            }
+            unregister(TaskId(base + i));
+            if task_authority(TaskId(base + i)).is_some() {
+                return TestResult::Fail("owner not removed from FRAME");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/authority",
+        smoke_registry_grown_in_domain_readable_from_frame
     );
 }

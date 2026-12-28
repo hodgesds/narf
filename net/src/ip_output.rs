@@ -35,7 +35,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
-use narf_lib::sync::{IrqSafeSpinLock, Once, OnceLock};
+use narf_lib::sync::{Once, OnceLock, SharedRegistryLock};
 
 use crate::pkt::ip_checksum;
 
@@ -540,8 +540,8 @@ pub struct FragStats {
     pub creates: u64,
 }
 
-static FRAG_STATS: IrqSafeSpinLock<BTreeMap<u64, FragStats>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static FRAG_STATS: SharedRegistryLock<BTreeMap<u64, FragStats>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 fn bump(net_ns_id: u64, f: impl FnOnce(&mut FragStats)) {
     f(FRAG_STATS.lock().entry(net_ns_id).or_default());

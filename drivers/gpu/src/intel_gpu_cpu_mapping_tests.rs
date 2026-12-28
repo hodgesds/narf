@@ -335,8 +335,8 @@ kernel_test_in!(
 
 /// The VM owner substituted for the window-revocation smoke: exactly the
 /// address spaces the test names.
-static REVOCATION_SPACES: IrqSafeSpinLock<Vec<Arc<AddressSpace>>> =
-    IrqSafeSpinLock::new(Vec::new());
+static REVOCATION_SPACES: SharedRegistryLock<Vec<Arc<AddressSpace>>> =
+    SharedRegistryLock::new(Vec::new());
 
 fn revoke_named_spaces(
     start: u64,

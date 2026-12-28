@@ -161,13 +161,13 @@ pub struct DmubRoute<'d>(MailboxLock<&'d mut Dmub>);
 /// interrupts. A VBIOS command waits up to 100 ms for the DMCUB to drain
 /// its inbox; Linux runs that wait (`dc_wake_and_execute_dmub_cmd` →
 /// `dmub_srv_wait_for_idle`) under `dc_lock`, a mutex, with IRQs on. The
-/// previous `IrqSafeSpinLock` kept interrupts off for the whole wait (the
+/// previous `SharedRegistryLock` kept interrupts off for the whole wait (the
 /// HPD/IH, timer and every other device starved, and a wait that depends
 /// on an IRQ could never finish).
-pub(crate) struct MailboxLock<T>(narf_lib::mutex::Mutex<T>);
+pub(crate) struct MailboxLock<T>(narf_lib::mutex::SharedMutex<T>);
 impl<T> MailboxLock<T> {
     pub(crate) const fn new(value: T) -> Self {
-        Self(narf_lib::mutex::Mutex::new(value))
+        Self(narf_lib::mutex::SharedMutex::new(value))
     }
     /// Run `f` with exclusive access; `None` when already held.
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {

@@ -364,10 +364,7 @@ pub(crate) fn boosted_delta(cycles: u64, weight: u32, level: u8) -> u64 {
 /// Whether the executor would run a boosted task of `queue` next, so that a
 /// block or a yield must not switch to its head directly.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) fn wants_pick(
-    cpu: usize,
-    queue: &alloc::collections::VecDeque<crate::TaskSlot>,
-) -> bool {
+pub(crate) fn wants_pick(cpu: usize, queue: &narf_memory::SharedVecDeque<crate::TaskSlot>) -> bool {
     active(cpu)
         && CPUS[cpu].has_credit()
         && queue

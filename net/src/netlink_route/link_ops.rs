@@ -9,7 +9,7 @@
 //! (`rtnl_link_fill`, `rtnl_fill_link_ifindex`).
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::any::Any;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::nsid;
 use crate::iface::DevUid;
@@ -233,7 +233,7 @@ pub(crate) fn find(attrs: &[u8], kind: u16) -> Option<&[u8]> {
 
 /// The extended-ACK text a kind's op set with `NL_SET_ERR_MSG_MOD` while
 /// failing; the rtnetlink caller takes it with [`take_extack`].
-static EXTACK: IrqSafeSpinLock<Option<&'static str>> = IrqSafeSpinLock::new(None);
+static EXTACK: SharedRegistryLock<Option<&'static str>> = SharedRegistryLock::new(None);
 
 /// `NL_SET_ERR_MSG(extack, msg)` from inside a kind's op.
 pub fn set_extack(msg: &'static str) {
@@ -339,7 +339,7 @@ pub fn slave_changelink(name: &str, data: &[u8]) -> Result<(), i32> {
     (ops.slave_changelink)(&master, name, data)
 }
 
-static KINDS: IrqSafeSpinLock<Vec<&'static RtnlLinkOps>> = IrqSafeSpinLock::new(Vec::new());
+static KINDS: SharedRegistryLock<Vec<&'static RtnlLinkOps>> = SharedRegistryLock::new(Vec::new());
 
 /// `rtnl_link_register`: -EEXIST for a kind already registered.
 pub fn rtnl_link_register(ops: &'static RtnlLinkOps) -> Result<(), i32> {

@@ -28,7 +28,7 @@ use alloc::{
 use core::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use narf_capabilities::{Cap, Spend};
-use narf_lib::sync::{IrqSafeSpinLock, IrqsEnabled, SpinLock};
+use narf_lib::sync::{IrqsEnabled, SharedRegistryLock, SpinLock};
 
 use crate::core_sched::CoreCookie;
 use crate::{BudgetEligibility, BudgetView, CpuBudget, Priority, SchedClass, TaskId};
@@ -180,8 +180,8 @@ struct Desired {
 
 #[derive(Debug)]
 pub(crate) struct UserControl {
-    desired: IrqSafeSpinLock<Desired>,
-    cell: IrqSafeSpinLock<Weak<crate::WakeCell>>,
+    desired: SharedRegistryLock<Desired>,
+    cell: SharedRegistryLock<Weak<crate::WakeCell>>,
     /// The task's utime/stime, created with its identity so the process
     /// layer can hold it before the task is first dispatched and after its
     /// slot is gone (a zombie's times are still reported and reaped).
@@ -202,10 +202,10 @@ pub(crate) struct UserControl {
     /// Charged RT CPU time since the last genuine blocking operation.
     pub(crate) continuous_cycles: AtomicU64,
     /// SCHED_DEADLINE CBS state (inert for every other policy).
-    dl: IrqSafeSpinLock<DlState>,
+    dl: SharedRegistryLock<DlState>,
     /// The task's core scheduling cookie. Its number is also in the wake cell,
     /// where the dispatch reads it; both change under this lock.
-    core_cookie: IrqSafeSpinLock<CookieState>,
+    core_cookie: SharedRegistryLock<CookieState>,
 }
 
 #[derive(Debug, Default)]
@@ -239,12 +239,12 @@ struct DlState {
 impl UserControl {
     fn new() -> Self {
         Self {
-            desired: IrqSafeSpinLock::new(Desired {
+            desired: SharedRegistryLock::new(Desired {
                 config: UserScheduling::default(),
                 authority: None,
                 order: None,
             }),
-            cell: IrqSafeSpinLock::new(Weak::new()),
+            cell: SharedRegistryLock::new(Weak::new()),
             cputime: Arc::new(crate::cputime::TaskCputime::new_child()),
             generation: AtomicU64::new(1),
             home: AtomicU32::new(u32::MAX),
@@ -258,8 +258,8 @@ impl UserControl {
             yielded: AtomicBool::new(false),
             waking: AtomicBool::new(false),
             continuous_cycles: AtomicU64::new(0),
-            dl: IrqSafeSpinLock::new(DlState::default()),
-            core_cookie: IrqSafeSpinLock::new(CookieState::default()),
+            dl: SharedRegistryLock::new(DlState::default()),
+            core_cookie: SharedRegistryLock::new(CookieState::default()),
         }
     }
 
@@ -330,8 +330,8 @@ pub(crate) struct UserSlot {
     base_cap: Option<Cap<CpuBudget, Spend>>,
 }
 
-static CONTROLS: IrqSafeSpinLock<BTreeMap<TaskId, Arc<UserControl>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static CONTROLS: SharedRegistryLock<BTreeMap<TaskId, Arc<UserControl>>> =
+    SharedRegistryLock::new(BTreeMap::new());
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 static SEEN: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicU64::new(0) }; narf_lib::percpu::MAX_CPUS];
@@ -942,7 +942,7 @@ pub(crate) fn refresh(slot: &mut crate::TaskSlot, cpu: usize) {
     }
 }
 
-pub(crate) fn refresh_queue(cpu: usize, queue: &mut alloc::collections::VecDeque<crate::TaskSlot>) {
+pub(crate) fn refresh_queue(cpu: usize, queue: &mut narf_memory::SharedVecDeque<crate::TaskSlot>) {
     let _ = take_request(cpu);
     let generation = GENERATION.load(Ordering::Acquire);
     if SEEN[cpu].load(Ordering::Relaxed) != generation {
@@ -1048,9 +1048,9 @@ struct RtAccount {
     spent: u64,
 }
 #[repr(align(64))]
-struct RtCpu(IrqSafeSpinLock<RtAccount>);
+struct RtCpu(SharedRegistryLock<RtAccount>);
 static RT_CPU: [RtCpu; narf_lib::percpu::MAX_CPUS] =
-    [const { RtCpu(IrqSafeSpinLock::new(RtAccount { end: 0, spent: 0 })) };
+    [const { RtCpu(SharedRegistryLock::new(RtAccount { end: 0, spent: 0 })) };
         narf_lib::percpu::MAX_CPUS];
 
 fn projected(account: RtAccount, cpu: usize, now: u64) -> (RtAccount, u64) {
@@ -1278,7 +1278,7 @@ pub(crate) fn reset_for_test() {
 pub(crate) mod tests {
     use super::*;
     use crate::{Affinity, CpuId, TaskSpec};
-    use alloc::{boxed::Box, collections::VecDeque};
+    use alloc::boxed::Box;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn authority() -> Arc<UserSchedulingAuthority> {
@@ -1290,6 +1290,16 @@ pub(crate) mod tests {
                 })
                 .collect(),
         ))
+    }
+
+    /// A ready queue holding `slots`, allocating shared like the
+    /// production per-CPU queues.
+    pub(crate) fn ready_queue<const N: usize>(
+        slots: [crate::TaskSlot; N],
+    ) -> narf_memory::SharedVecDeque<crate::TaskSlot> {
+        let mut queue = narf_memory::shared_vec_deque();
+        queue.extend(slots);
+        queue
     }
 
     /// [`slot`] with a slice of its own, as `sched_setattr` gives it.
@@ -1333,6 +1343,7 @@ pub(crate) mod tests {
             #[cfg(not(feature = "native-ring"))]
             domain: narf_lib::id::DomainId::FRAME,
             domain_saved: None,
+            shared_depth: 0,
             rt_reservation: None,
             nproc_guard: None,
             vruntime: 0,
@@ -1368,7 +1379,7 @@ pub(crate) mod tests {
         .unwrap();
     }
 
-    fn pick(queue: &mut VecDeque<crate::TaskSlot>) -> crate::TaskSlot {
+    fn pick(queue: &mut narf_memory::SharedVecDeque<crate::TaskSlot>) -> crate::TaskSlot {
         crate::policy::pick_next_slot(
             Some(&crate::ClassScheduler),
             CpuId(narf_lib::percpu::current_cpu() as u32),
@@ -1388,7 +1399,7 @@ pub(crate) mod tests {
         configure(&b, UserPolicy::Fifo, 60, &grant);
         let aid = a.id;
         let bid = b.id;
-        let mut q = VecDeque::from([ordinary, b, a]);
+        let mut q = ready_queue([ordinary, b, a]);
         let a = pick(&mut q);
         if a.id != aid {
             return TestResult::Fail("FIFO admission order lost to physical queue order");
@@ -1421,7 +1432,7 @@ pub(crate) mod tests {
         configure(&b, UserPolicy::RoundRobin, 50, &grant);
         let aid = a.id;
         let bid = b.id;
-        let mut q = VecDeque::from([a, b]);
+        let mut q = ready_queue([a, b]);
         let mut a = pick(&mut q);
         after_dispatch(&a, 400);
         let control = a.user_scheduling.as_ref().unwrap().control.clone();
@@ -1468,7 +1479,7 @@ pub(crate) mod tests {
         configure(&b, UserPolicy::Fifo, 60, &grant);
         configure(&c, UserPolicy::Fifo, 60, &grant);
         let aid = a.id;
-        let mut q = VecDeque::from([b, c, a]);
+        let mut q = ready_queue([b, c, a]);
         // Even an ordinary FIFO policy must preserve the live RT contract.
         let cpu = CpuId(narf_lib::percpu::current_cpu() as u32);
         let a = crate::policy::pick_next_slot(Some(&crate::FifoScheduler), cpu, &mut q)
@@ -1538,7 +1549,7 @@ pub(crate) mod tests {
         batch.vruntime = floor;
         let batch_id = batch.id;
         let normal_id = normal.id;
-        let mut queue = VecDeque::from([normal, batch]);
+        let mut queue = ready_queue([normal, batch]);
         let policy = crate::EevdfScheduler;
         let Some((_, mut first)) =
             crate::policy::pick_next_slot(Some(&policy), CpuId(cpu as u32), &mut queue)
@@ -1649,7 +1660,7 @@ pub(crate) mod tests {
                 boost_level: 0,
             },
         };
-        let queue = VecDeque::from([batch]);
+        let queue = ready_queue([batch]);
         let policy = crate::EevdfScheduler;
         if policy.wakeup_preemption(&ctx, &RunQueue::projected(&queue))
             != WakePreemption::KeepRunning
@@ -1658,7 +1669,7 @@ pub(crate) mod tests {
         }
         // Non-batch wakee against a batch runner: no protected slice.
         let normal = slot();
-        let queue = VecDeque::from([normal]);
+        let queue = ready_queue([normal]);
         ctx.current.batch = true;
         ctx.elapsed = 0;
         if policy.wakeup_preemption(&ctx, &RunQueue::projected(&queue)) != WakePreemption::Now {
@@ -1944,7 +1955,7 @@ pub(crate) mod tests {
         let fifo_id = fifo.id;
         let late_id = late.id;
         let early_id = early.id;
-        let mut q = VecDeque::from([fifo, late, early]);
+        let mut q = ready_queue([fifo, late, early]);
         let early = pick(&mut q);
         if early.id != early_id || early.spec.class != SchedClass::Deadline {
             return TestResult::Fail("DL did not preempt FIFO99 in EDF order");

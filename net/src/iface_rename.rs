@@ -77,7 +77,7 @@ mod tests {
     use alloc::string::String;
     use alloc::vec::Vec;
     use narf_kernel_test::{kernel_test_in, TestResult};
-    use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::sync::SharedRegistryLock;
 
     /// A namespace of these tests alone.
     const NET: u64 = 0x7265_6e6d;
@@ -92,7 +92,7 @@ mod tests {
     }
 
     /// The names that `NETDEV_CHANGENAME` told of, for the devices here.
-    static TOLD: IrqSafeSpinLock<Vec<String>> = IrqSafeSpinLock::new(Vec::new());
+    static TOLD: SharedRegistryLock<Vec<String>> = SharedRegistryLock::new(Vec::new());
 
     /// Refuses the name `renameveto`.
     fn watch(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {

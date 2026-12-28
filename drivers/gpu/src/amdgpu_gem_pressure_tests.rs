@@ -341,8 +341,8 @@ fn a_move_survives_a_lease_taken_while_it_copies() -> TestResult {
         return TestResult::Fail("third eviction");
     }
     let _vm = CommitAtOnce::install();
-    let mapping: Arc<IrqSafeSpinLock<Option<narf_filesystem::MmapBacking>>> =
-        Arc::new(IrqSafeSpinLock::new(None));
+    let mapping: Arc<SharedRegistryLock<Option<narf_filesystem::MmapBacking>>> =
+        Arc::new(SharedRegistryLock::new(None));
     COPIES.store(0, O::Release);
     let (mapper, slot) = (object.clone(), mapping.clone());
     *RELOCATE_COPY_HOOK.lock() = Some(Arc::new(move || {

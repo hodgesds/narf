@@ -14,7 +14,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::core::Tcb;
 use super::state_machine::TcpState;
@@ -45,7 +45,7 @@ pub struct PortUser {
     pub time_wait: bool,
 }
 
-type SharedTcb = Arc<IrqSafeSpinLock<Tcb>>;
+type SharedTcb = Arc<SharedRegistryLock<Tcb>>;
 
 struct User {
     tcb: SharedTcb,
@@ -70,10 +70,10 @@ type Buckets = BTreeMap<(u64, u16), Bucket>;
 /// Number of [`USERS`] shards (power of two), one of which has all of a port.
 const SHARDS: usize = 32;
 
-static USERS: [IrqSafeSpinLock<Buckets>; SHARDS] =
-    [const { IrqSafeSpinLock::new(BTreeMap::new()) }; SHARDS];
+static USERS: [SharedRegistryLock<Buckets>; SHARDS] =
+    [const { SharedRegistryLock::new(BTreeMap::new()) }; SHARDS];
 
-fn shard(port: u16) -> &'static IrqSafeSpinLock<Buckets> {
+fn shard(port: u16) -> &'static SharedRegistryLock<Buckets> {
     &USERS[usize::from(port) & (SHARDS - 1)]
 }
 

@@ -28,7 +28,7 @@ use alloc::sync::Arc;
 use core::any::Any;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::controller::{Controller, ControllerState, ForkCharge};
 use crate::FsError;
@@ -53,7 +53,7 @@ impl Controller for PidsController {
         Arc::new(PidsState {
             current: AtomicU64::new(0),
             peak: AtomicU64::new(0),
-            limit: IrqSafeSpinLock::new(None),
+            limit: SharedRegistryLock::new(None),
             events_max: AtomicU64::new(0),
             events_local_max: AtomicU64::new(0),
         })
@@ -65,7 +65,7 @@ pub struct PidsState {
     current: AtomicU64,
     peak: AtomicU64,
     /// `pids.max`; `None` = "max" (unlimited).
-    limit: IrqSafeSpinLock<Option<u64>>,
+    limit: SharedRegistryLock<Option<u64>>,
     /// `pids.events` `max` counter.
     events_max: AtomicU64,
     /// `pids.events.local` `max` counter.

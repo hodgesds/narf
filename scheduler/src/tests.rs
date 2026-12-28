@@ -10,6 +10,7 @@
 //! smokes without cycling on the higher-level harness.
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 
 fn smoke_scheduler_direct_handoff_is_local_only() -> TestResult {
     if !crate::direct_handoff_is_local(3, 3)
@@ -645,10 +646,9 @@ fn smoke_scheduler_respects_waker() -> TestResult {
     use core::pin::Pin;
     use core::sync::atomic::{AtomicUsize, Ordering};
     use core::task::{Context, Poll, Waker};
-    use narf_lib::sync::IrqSafeSpinLock;
 
     static POLLS: AtomicUsize = AtomicUsize::new(0);
-    static PARKED_WAKER: IrqSafeSpinLock<Option<Waker>> = IrqSafeSpinLock::new(None);
+    static PARKED_WAKER: SharedRegistryLock<Option<Waker>> = SharedRegistryLock::new(None);
 
     struct Parked {
         ready: bool,
@@ -4713,9 +4713,9 @@ fn smoke_scheduler_maintained_task_counts() -> TestResult {
     use core::pin::Pin;
     use core::sync::atomic::{AtomicBool, Ordering};
     use core::task::{Context, Poll, Waker};
-    use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::sync::SharedRegistryLock;
 
-    static PARKED_WAKER: IrqSafeSpinLock<Option<Waker>> = IrqSafeSpinLock::new(None);
+    static PARKED_WAKER: SharedRegistryLock<Option<Waker>> = SharedRegistryLock::new(None);
     static READY: AtomicBool = AtomicBool::new(false);
 
     struct Parked;
@@ -6661,7 +6661,7 @@ fn smoke_scheduler_eevdf_buddy_respects_class_and_eligibility() -> TestResult {
         affinity: crate::Affinity::pinned(cpu_id),
         ..crate::TaskSpec::unthrottled()
     };
-    let pick = |queue: &mut alloc::collections::VecDeque<crate::TaskSlot>| {
+    let pick = |queue: &mut narf_memory::SharedVecDeque<crate::TaskSlot>| {
         crate::policy::pick_next_slot(Some(&EevdfScheduler), cpu_id, queue)
             .map(|(handle, _)| handle.task_id())
     };
@@ -7001,10 +7001,10 @@ fn smoke_scheduler_mid_round_wake_is_visible_to_policy() -> TestResult {
     use core::sync::atomic::{AtomicUsize, Ordering};
     use core::task::{Context, Poll, Waker};
     use narf_capabilities::{Cap, Grant};
-    use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::sync::SharedRegistryLock;
 
     struct State {
-        waker: IrqSafeSpinLock<Option<Waker>>,
+        waker: SharedRegistryLock<Option<Waker>>,
         next: AtomicUsize,
         order: [AtomicUsize; 3],
     }
@@ -7045,7 +7045,7 @@ fn smoke_scheduler_mid_round_wake_is_visible_to_policy() -> TestResult {
             return TestResult::Fail("could not install class policy");
         }
         let state = Arc::new(State {
-            waker: IrqSafeSpinLock::new(None),
+            waker: SharedRegistryLock::new(None),
             next: AtomicUsize::new(0),
             order: [const { AtomicUsize::new(0) }; 3],
         });
@@ -7784,14 +7784,14 @@ fn urgent_class_buddy_order(low: crate::TaskSpec, high: crate::TaskSpec) -> bool
     use alloc::sync::Arc;
     use alloc::vec::Vec;
     use narf_capabilities::{Cap, Grant};
-    use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::sync::SharedRegistryLock;
     crate::__reset_queues_for_test();
     let cap: Cap<crate::SchedPolicy, Grant> =
         Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
         return false;
     }
-    let order = Arc::new(IrqSafeSpinLock::new(Vec::new()));
+    let order = Arc::new(SharedRegistryLock::new(Vec::new()));
     let low_order = order.clone();
     let low = crate::spawn_with_spec(
         async move {
@@ -7858,7 +7858,7 @@ fn smoke_scheduler_pending_local_wake_precedes_idle() -> TestResult {
     }
     let cpu = crate::CpuId(narf_lib::percpu::current_cpu() as u32);
     crate::policy::notify_cpu_state(cpu, crate::CpuState::Idle, None);
-    let stored = Arc::new(narf_lib::sync::IrqSafeSpinLock::new(None::<Waker>));
+    let stored = Arc::new(narf_lib::sync::SharedRegistryLock::new(None::<Waker>));
     let waiter = stored.clone();
     crate::spawn(core::future::poll_fn(move |cx| {
         if WOKEN.load(Ordering::Acquire) {
@@ -9753,8 +9753,8 @@ kernel_test_in!("scheduler/mm-exit", smoke_scheduler_exit_mm_releases_once);
 
 // ── block_on bridge: a cross-CPU wake kicks the halted bridge ──────
 
-static BRIDGE_WAKER: narf_lib::sync::IrqSafeSpinLock<Option<core::task::Waker>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static BRIDGE_WAKER: narf_lib::sync::SharedRegistryLock<Option<core::task::Waker>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 static BRIDGE_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static BRIDGE_WOKE_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Whether the waker saw the bridge's CPU published as halted before waking.

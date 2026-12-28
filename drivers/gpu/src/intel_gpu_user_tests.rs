@@ -19,7 +19,7 @@ use core::{
     task::{Context, Waker},
 };
 use narf_filesystem::{FsError, FsFuture};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 mod vm_dump {
     include!("intel_gpu_vm_dump_hw_tests.rs");
@@ -216,8 +216,8 @@ kernel_test_in!(
 
 #[derive(Debug)]
 struct Reply {
-    result: IrqSafeSpinLock<Option<Result<Arc<CompletionFence>, FsError>>>,
-    waker: IrqSafeSpinLock<Option<Waker>>,
+    result: SharedRegistryLock<Option<Result<Arc<CompletionFence>, FsError>>>,
+    waker: SharedRegistryLock<Option<Waker>>,
 }
 #[derive(Debug)]
 struct Pending {
@@ -227,8 +227,8 @@ struct Pending {
 }
 #[derive(Debug)]
 struct Mailbox {
-    status: IrqSafeSpinLock<Option<UserStatus>>,
-    pending: IrqSafeSpinLock<Vec<Pending>>,
+    status: SharedRegistryLock<Option<UserStatus>>,
+    pending: SharedRegistryLock<Vec<Pending>>,
 }
 impl UserBackend for Mailbox {
     fn status(&self) -> Option<UserStatus> {
@@ -241,8 +241,8 @@ impl UserBackend for Mailbox {
     ) -> FsFuture<'a, Arc<CompletionFence>> {
         Box::pin(async move {
             let reply = Arc::new(Reply {
-                result: IrqSafeSpinLock::new(None),
-                waker: IrqSafeSpinLock::new(None),
+                result: SharedRegistryLock::new(None),
+                waker: SharedRegistryLock::new(None),
             });
             self.pending.lock().push(Pending {
                 context,
@@ -371,13 +371,13 @@ fn smoke_userspace_execbuffer_ioctl_order_close_and_completion() -> TestResult {
     let (w, arena, mut gt) = hardware_model(platform, 0xdfc);
     prime(&mut gt, &w, 0xdfc);
     let backend = Arc::new(Mailbox {
-        status: IrqSafeSpinLock::new(Some(UserStatus {
+        status: SharedRegistryLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
             submission_version: gt.submission_version(),
             engines: gt.engines().unwrap(),
         })),
-        pending: IrqSafeSpinLock::new(Vec::new()),
+        pending: SharedRegistryLock::new(Vec::new()),
     });
     let card = Arc::new(crate::drm_devfs_bridge::IntelGpuCard::new(
         alloc::string::String::new(),
@@ -564,13 +564,13 @@ fn smoke_userspace_i915_copy_engine_legacy_ring_and_engine_map() -> TestResult {
     let (w, arena, mut gt) = hardware_model(platform, 0x130044);
     prime(&mut gt, &w, 0x130044);
     let backend = Arc::new(Mailbox {
-        status: IrqSafeSpinLock::new(Some(UserStatus {
+        status: SharedRegistryLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
             submission_version: gt.submission_version(),
             engines: gt.engines().unwrap(),
         })),
-        pending: IrqSafeSpinLock::new(Vec::new()),
+        pending: SharedRegistryLock::new(Vec::new()),
     });
     let card = Arc::new(crate::drm_devfs_bridge::IntelGpuCard::new(
         alloc::string::String::new(),
@@ -861,13 +861,13 @@ fn smoke_userspace_primary_render_nodes_and_context_namespaces() -> TestResult {
     let (w, arena, mut gt) = hardware_model(platform, 0xdfc);
     prime(&mut gt, &w, 0xdfc);
     let backend = Arc::new(Mailbox {
-        status: IrqSafeSpinLock::new(Some(UserStatus {
+        status: SharedRegistryLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
             submission_version: gt.submission_version(),
             engines: gt.engines().unwrap(),
         })),
-        pending: IrqSafeSpinLock::new(Vec::new()),
+        pending: SharedRegistryLock::new(Vec::new()),
     });
     let card = Arc::new(crate::drm_devfs_bridge::IntelGpuCard::new(
         alloc::string::String::new(),
@@ -1678,13 +1678,13 @@ fn smoke_userspace_i915_copy1_query_map_and_execution() -> TestResult {
     let (w, arena, mut gt) = hardware_model(platform, 0xdfc);
     prime(&mut gt, &w, 0xdfc);
     let backend = Arc::new(Mailbox {
-        status: IrqSafeSpinLock::new(Some(UserStatus {
+        status: SharedRegistryLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
             submission_version: gt.submission_version(),
             engines: gt.engines().unwrap(),
         })),
-        pending: IrqSafeSpinLock::new(Vec::new()),
+        pending: SharedRegistryLock::new(Vec::new()),
     });
     let info = DeviceInfo {
         device_id: 0xe20b,

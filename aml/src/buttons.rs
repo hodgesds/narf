@@ -49,7 +49,7 @@ use narf_capabilities::{Cap, Read, Write};
 use narf_event_bus::{
     create_topic, lookup_topic, PublishError, Publisher, Subscriber, TopicRegistry,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::Value;
 
@@ -114,9 +114,10 @@ pub const TOPIC: &str = "acpi.button";
 pub const CAPACITY: usize = 32;
 
 /// Cached publisher minted at [`init_topic`] time. Held under an
-/// `IrqSafeSpinLock` because publishes happen from SCI bottom-half
+/// `SharedRegistryLock` because publishes happen from SCI bottom-half
 /// (IRQ context).
-static PUBLISHER: IrqSafeSpinLock<Option<Publisher<ButtonEvent>>> = IrqSafeSpinLock::new(None);
+static PUBLISHER: SharedRegistryLock<Option<Publisher<ButtonEvent>>> =
+    SharedRegistryLock::new(None);
 
 /// Initialise the event-bus topic. Idempotent. Separate from
 /// `init()` (which discovers ACPI devices) so callers that want the
@@ -163,11 +164,11 @@ fn fan_out(ev: ButtonEvent) {
 /// Cached AML path of the first `PNP0C0D` lid device found. `None`
 /// until [`init`] runs and discovers one; remains `None` on platforms
 /// without a lid (desktops, tablets without a clamshell).
-static LID_PATH: IrqSafeSpinLock<Option<String>> = IrqSafeSpinLock::new(None);
+static LID_PATH: SharedRegistryLock<Option<String>> = SharedRegistryLock::new(None);
 
 /// Last observed lid state. `None` = no lid device or `_LID` not yet
 /// evaluated. `Some(true)` = open; `Some(false)` = closed.
-static LID_STATE: IrqSafeSpinLock<Option<bool>> = IrqSafeSpinLock::new(None);
+static LID_STATE: SharedRegistryLock<Option<bool>> = SharedRegistryLock::new(None);
 
 /// Decode the integer return value of `_LID`. Per ACPI 6.5 §9.5.1
 /// 0 = closed, non-zero = open. Pulled out so the smoke can pin

@@ -12,13 +12,14 @@
 use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// No cgroup constraint: all node bits accepted by the memory layer.
 pub const ALL_NUMA_NODES: u64 = u64::MAX;
 
-const NEW_MEMS_SHARD: IrqSafeSpinLock<Option<BTreeMap<u64, u64>>> = IrqSafeSpinLock::new(None);
-static TASK_MEMS_ALLOWED: [IrqSafeSpinLock<Option<BTreeMap<u64, u64>>>;
+const NEW_MEMS_SHARD: SharedRegistryLock<Option<BTreeMap<u64, u64>>> =
+    SharedRegistryLock::new(None);
+static TASK_MEMS_ALLOWED: [SharedRegistryLock<Option<BTreeMap<u64, u64>>>;
     narf_lib::percpu::MAX_CPUS] = [NEW_MEMS_SHARD; narf_lib::percpu::MAX_CPUS];
 /// Monotonic fast-path gate. A false value proves no restrictive task mask has
 /// ever been published, so the default lookup cannot find anything but

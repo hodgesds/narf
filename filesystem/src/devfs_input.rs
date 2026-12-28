@@ -60,7 +60,7 @@ use core::mem;
 use narf_input::evdev::{
     syn, DeviceCaps, DeviceId, EvdevEvent, EventClock, EventType, Reader, ROUTER,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
 
@@ -136,8 +136,8 @@ impl NodeKey {
 /// device ids monotonically and never recycles them, so a replugged device
 /// gets a fresh node rather than inheriting the previous occupant's uid/gid —
 /// an invariant pinned by `smoke_evdev_device_ids_are_never_recycled`.
-static EVDEV_NODE_META: IrqSafeSpinLock<Vec<(NodeKey, NodeMeta)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static EVDEV_NODE_META: SharedRegistryLock<Vec<(NodeKey, NodeMeta)>> =
+    SharedRegistryLock::new(Vec::new());
 
 fn node_meta(node: NodeKey) -> NodeMeta {
     EVDEV_NODE_META
@@ -764,10 +764,10 @@ fn input_alias_name(kind: InputAliasKind, caps: &narf_input::evdev::DeviceCaps) 
     }
 }
 
-static INPUT_BY_ID_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
-static INPUT_BY_PATH_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+static INPUT_BY_ID_LINKS: SharedRegistryLock<crate::devfs::DynamicMap> =
+    SharedRegistryLock::new(alloc::collections::BTreeMap::new());
+static INPUT_BY_PATH_LINKS: SharedRegistryLock<crate::devfs::DynamicMap> =
+    SharedRegistryLock::new(alloc::collections::BTreeMap::new());
 
 pub(crate) fn __reset_input_links_for_test() {
     INPUT_BY_ID_LINKS.lock().clear();
@@ -784,7 +784,7 @@ struct DevInputAliasDir {
 }
 
 impl DevInputAliasDir {
-    fn dynamic_map(&self) -> &'static IrqSafeSpinLock<crate::devfs::DynamicMap> {
+    fn dynamic_map(&self) -> &'static SharedRegistryLock<crate::devfs::DynamicMap> {
         match self.kind {
             InputAliasKind::ById => &INPUT_BY_ID_LINKS,
             InputAliasKind::ByPath => &INPUT_BY_PATH_LINKS,

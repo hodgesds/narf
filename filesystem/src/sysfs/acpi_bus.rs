@@ -36,7 +36,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::block_host::rel_link;
 use super::{
@@ -95,7 +95,7 @@ pub struct AcpiSysfsDevice {
 /// when the device-PM owner has not initialised it.
 pub type AcpiPowerStateHook = fn(&str) -> Option<u8>;
 
-static POWER_STATE: IrqSafeSpinLock<Option<AcpiPowerStateHook>> = IrqSafeSpinLock::new(None);
+static POWER_STATE: SharedRegistryLock<Option<AcpiPowerStateHook>> = SharedRegistryLock::new(None);
 
 /// Install the `power_state` source (`narf-power` keeps device PM).
 pub fn set_acpi_power_state_hook(hook: AcpiPowerStateHook) {
@@ -147,9 +147,9 @@ pub(super) struct Registry {
     physical: Vec<Vec<PhysicalNode>>,
 }
 
-pub(super) type Slot = IrqSafeSpinLock<Option<Registry>>;
+pub(super) type Slot = SharedRegistryLock<Option<Registry>>;
 
-static GLOBAL: Slot = IrqSafeSpinLock::new(None);
+static GLOBAL: Slot = SharedRegistryLock::new(None);
 
 /// Publish the enumerated ACPI devices under `/sys/devices` and
 /// `/sys/bus/acpi`, and keep them for every later sysfs populate. A second

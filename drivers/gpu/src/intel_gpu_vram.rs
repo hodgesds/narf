@@ -21,7 +21,7 @@ use alloc::sync::Arc;
 use narf_bus::MmioRegion;
 use narf_filesystem::FsError;
 use narf_graphics_driver::generic::GenericFb;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 const GIB: u64 = 1 << 30;
 
@@ -166,7 +166,7 @@ impl VramLayout {
     }
 }
 
-static BOOT_FRAMEBUFFER: IrqSafeSpinLock<Option<GenericFb>> = IrqSafeSpinLock::new(None);
+static BOOT_FRAMEBUFFER: SharedRegistryLock<Option<GenericFb>> = SharedRegistryLock::new(None);
 
 pub(crate) fn boot_framebuffer() -> Option<GenericFb> {
     *BOOT_FRAMEBUFFER.lock()
@@ -189,17 +189,18 @@ pub struct Vram {
     pool: Pool,
     unmapped: Option<UnmappedPool>,
     grant: Option<Arc<crate::intel_gpu_gt::smallbar::DpaGrant>>,
-    allocation_gate: IrqSafeSpinLock<()>,
+    allocation_gate: SharedRegistryLock<()>,
     /// Kernel CPU access to the LMEM BAR. The GT owner closes it before the
     /// function may leave D0 (the BAR does not decode in D3) and reopens it
     /// once a resumed GT is running again.
-    cpu_gate: IrqSafeSpinLock<CpuGate>,
+    cpu_gate: SharedRegistryLock<CpuGate>,
     pub layout: VramLayout,
     /// LMEM BAR physical base: device address `d` is CPU address `bar + d`
     /// (xe_vram.c dpa_base 0, io_start + tile offset).
     bar: u64,
     page_size: u64,
-    resident: IrqSafeSpinLock<alloc::vec::Vec<alloc::sync::Weak<crate::intel_gpu_gem::GemObject>>>,
+    resident:
+        SharedRegistryLock<alloc::vec::Vec<alloc::sync::Weak<crate::intel_gpu_gem::GemObject>>>,
 }
 
 #[derive(Debug, Default)]
@@ -275,12 +276,12 @@ impl Vram {
             pool,
             unmapped: None,
             grant: None,
-            allocation_gate: IrqSafeSpinLock::new(()),
-            cpu_gate: IrqSafeSpinLock::new(CpuGate::default()),
+            allocation_gate: SharedRegistryLock::new(()),
+            cpu_gate: SharedRegistryLock::new(CpuGate::default()),
             layout,
             bar: bar.phys.raw(),
             page_size,
-            resident: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
+            resident: SharedRegistryLock::new(alloc::vec::Vec::new()),
         }))
     }
 

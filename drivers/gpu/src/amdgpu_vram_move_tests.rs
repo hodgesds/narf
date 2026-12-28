@@ -18,7 +18,7 @@ struct FakeFence {
     /// Give the work up when the fence is next sampled.
     fail_next: AtomicBool,
     /// What the request behind the fence keeps until it is done.
-    held: IrqSafeSpinLock<Option<Arc<dyn Send + Sync>>>,
+    held: SharedRegistryLock<Option<Arc<dyn Send + Sync>>>,
 }
 impl core::fmt::Debug for FakeFence {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -34,7 +34,7 @@ impl FakeFence {
             signalled: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             fail_next: AtomicBool::new(false),
-            held: IrqSafeSpinLock::new(None),
+            held: SharedRegistryLock::new(None),
         })
     }
     fn signalled() -> Arc<Self> {
@@ -79,7 +79,7 @@ struct FakeClear {
     virt: u64,
     fb_base: u64,
     /// The fence of the next clear, when the test wants to signal it itself.
-    pending: IrqSafeSpinLock<Option<Arc<FakeFence>>>,
+    pending: SharedRegistryLock<Option<Arc<FakeFence>>>,
 }
 impl VramClear for FakeClear {
     fn clear(
@@ -118,7 +118,7 @@ impl VramClear for FakeClear {
 struct Engine {
     reads: AtomicUsize,
     writes: AtomicUsize,
-    fence: IrqSafeSpinLock<Option<Arc<FakeFence>>>,
+    fence: SharedRegistryLock<Option<Arc<FakeFence>>>,
     /// The next moves leave no fence behind.
     settled: AtomicBool,
     /// The last move ran under a KERNEL fence of its buffer.
@@ -144,7 +144,7 @@ impl Default for Engine {
         Self {
             reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
-            fence: IrqSafeSpinLock::new(None),
+            fence: SharedRegistryLock::new(None),
             settled: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
         }
@@ -243,13 +243,13 @@ fn setup(card: u32) -> Fixture {
         calls: AtomicUsize::new(0),
         virt: memory.as_mut_ptr() as u64,
         fb_base: FB_BASE,
-        pending: IrqSafeSpinLock::new(None),
+        pending: SharedRegistryLock::new(None),
     });
     let hidden_clear = Arc::new(FakeClear {
         calls: AtomicUsize::new(0),
         virt: 0,
         fb_base: HIDDEN_ORIGIN,
-        pending: IrqSafeSpinLock::new(None),
+        pending: SharedRegistryLock::new(None),
     });
     let _registered = Registered { card };
     register_vram_heap(

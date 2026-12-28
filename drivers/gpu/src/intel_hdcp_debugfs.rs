@@ -42,7 +42,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_filesystem::debugfs::copy_at;
 use narf_filesystem::debugfs::{DebugDir, DebugFile};
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::drm::card::ConnectorType;
 use crate::intel_hdcp::HdcpError;
@@ -63,7 +63,7 @@ static REGISTERED: AtomicBool = AtomicBool::new(false);
 
 /// The connector directories this module made: (card, connector id,
 /// connector name).
-static MADE: IrqSafeSpinLock<Vec<(u32, u32, String)>> = IrqSafeSpinLock::new(Vec::new());
+static MADE: SharedRegistryLock<Vec<(u32, u32, String)>> = SharedRegistryLock::new(Vec::new());
 
 /// Hook the connector files into `/sys/kernel/debug/dri` once, when HDCP
 /// first attaches to a card.

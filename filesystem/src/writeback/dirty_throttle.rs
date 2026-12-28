@@ -35,7 +35,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_time::timer::{jiffies, HZ};
 
 use super::{
@@ -218,7 +218,7 @@ pub(crate) struct FpropLocal {
     events: AtomicI64,
     /// The global period these events were last aged to.
     period: AtomicU32,
-    lock: IrqSafeSpinLock<()>,
+    lock: SharedRegistryLock<()>,
 }
 
 impl FpropLocal {
@@ -226,7 +226,7 @@ impl FpropLocal {
         Self {
             events: AtomicI64::new(0),
             period: AtomicU32::new(0),
-            lock: IrqSafeSpinLock::new(()),
+            lock: SharedRegistryLock::new(()),
         }
     }
 }
@@ -313,7 +313,7 @@ impl FpropGlobal {
 /// `struct wb_domain`: the one global domain (there are no memory-cgroup
 /// domains).
 struct WbDomain {
-    lock: IrqSafeSpinLock<()>,
+    lock: SharedRegistryLock<()>,
     completions: FpropGlobal,
     /// Jiffies at which the completions next age; 0 while nothing is being
     /// written and aging is off.
@@ -325,7 +325,7 @@ struct WbDomain {
 }
 
 static GLOBAL_WB_DOMAIN: WbDomain = WbDomain {
-    lock: IrqSafeSpinLock::new(()),
+    lock: SharedRegistryLock::new(()),
     completions: FpropGlobal {
         events: PerCpuCounters::new(),
         period: AtomicU32::new(0),

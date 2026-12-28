@@ -51,7 +51,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::amdgpu_uapi as uapi;
 use crate::drm_ioctl_bridge::{copy_in, copy_out};
@@ -196,7 +196,7 @@ type Contexts = BTreeMap<u32, (Context, Arc<Health>)>;
 /// Per-open context table (`fpriv->ctx_mgr`).
 #[derive(Debug)]
 pub struct CtxState {
-    contexts: IrqSafeSpinLock<Option<Contexts>>,
+    contexts: SharedRegistryLock<Option<Contexts>>,
     next_id: AtomicU32,
     pub(crate) jobs: crate::amdgpu_cs::History,
 }
@@ -210,7 +210,7 @@ impl Default for CtxState {
 impl CtxState {
     pub const fn new() -> Self {
         CtxState {
-            contexts: IrqSafeSpinLock::new(None),
+            contexts: SharedRegistryLock::new(None),
             jobs: crate::amdgpu_cs::History::new(),
             // Linux allocates from `xa_limit_32b`, which starts at 0. Start at
             // 1 so a zeroed `ctx_id` in a request cannot name a live context

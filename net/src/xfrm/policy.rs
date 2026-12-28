@@ -33,7 +33,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::selector::{addr_any, addr_equal, selector_match, Flow};
 use super::spd::{Kind, Policies};
@@ -184,11 +184,11 @@ pub struct XfrmPolicy {
     pub tmpls: Vec<XfrmTmpl>,
     pos: AtomicU64,
     dead: AtomicBool,
-    pub dynm: IrqSafeSpinLock<PolDyn>,
+    pub dynm: SharedRegistryLock<PolDyn>,
     /// `xp->xdo`: packet offload to a device (`XFRMA_OFFLOAD_DEV`), set
     /// before the policy is inserted; cleared by
     /// [`super::device::policy_release`].
-    pub xdo: IrqSafeSpinLock<Option<super::device::DevOffload>>,
+    pub xdo: SharedRegistryLock<Option<super::device::DevOffload>>,
 }
 
 impl XfrmPolicy {
@@ -217,14 +217,14 @@ impl XfrmPolicy {
             tmpls: tmpls.iter().map(XfrmTmpl::from_user).collect(),
             pos: AtomicU64::new(0),
             dead: AtomicBool::new(false),
-            dynm: IrqSafeSpinLock::new(PolDyn {
+            dynm: SharedRegistryLock::new(PolDyn {
                 curlft: LifetimeCur {
                     add_time: super::now_secs(),
                     ..Default::default()
                 },
                 soft_warned: 0,
             }),
-            xdo: IrqSafeSpinLock::new(None),
+            xdo: SharedRegistryLock::new(None),
         })
     }
 
@@ -303,12 +303,12 @@ impl XfrmPolicy {
             tmpls,
             pos: AtomicU64::new(self.pos()),
             dead: AtomicBool::new(false),
-            dynm: IrqSafeSpinLock::new(PolDyn {
+            dynm: SharedRegistryLock::new(PolDyn {
                 curlft: d.curlft,
                 soft_warned: d.soft_warned,
             }),
             // Moved over by `policy_replace`.
-            xdo: IrqSafeSpinLock::new(None),
+            xdo: SharedRegistryLock::new(None),
         })
     }
 

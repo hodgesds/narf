@@ -264,7 +264,7 @@ use narf_capabilities::{Cap, CapKind, CapType, Spend};
 #[cfg(feature = "native-ring")]
 use narf_capabilities::{CapError, CapSlot, Rights};
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_lib::tracepoint::{self, Tp};
 use narf_memory::AddressSpace;
 use narf_time::Instant;
@@ -279,10 +279,10 @@ type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// hint). `run_until_empty` drains the caller's queue then attempts to steal
 /// one runnable task from another CPU's queue.
 #[repr(align(64))]
-struct ReadyQueueCell(IrqSafeSpinLock<Option<VecDeque<TaskSlot>>>);
+struct ReadyQueueCell(IrqSafeSpinLock<Option<narf_memory::SharedVecDeque<TaskSlot>>>);
 
 impl core::ops::Deref for ReadyQueueCell {
-    type Target = IrqSafeSpinLock<Option<VecDeque<TaskSlot>>>;
+    type Target = IrqSafeSpinLock<Option<narf_memory::SharedVecDeque<TaskSlot>>>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -307,12 +307,12 @@ struct ParkedSlot {
 /// token lookup also checks that id, preventing a stale wake from claiming a
 /// different task after the index is reused.
 struct ParkedTasks {
-    slots: alloc::vec::Vec<ParkedEntry>,
+    slots: narf_memory::SharedVec<ParkedEntry>,
     free: Option<usize>,
     len: usize,
     /// Parked tasks that are idle workers ([`WakeCell::idle_worker`]).
     idle_workers: usize,
-    capped: alloc::vec::Vec<usize>,
+    capped: narf_memory::SharedVec<usize>,
 }
 
 struct ParkedEntry {
@@ -325,11 +325,11 @@ const NOT_PARKED: usize = usize::MAX;
 impl ParkedTasks {
     const fn new() -> Self {
         Self {
-            slots: alloc::vec::Vec::new(),
+            slots: alloc::vec::Vec::new_in(narf_memory::SharedAlloc),
             free: None,
             len: 0,
             idle_workers: 0,
-            capped: alloc::vec::Vec::new(),
+            capped: alloc::vec::Vec::new_in(narf_memory::SharedAlloc),
         }
     }
 
@@ -722,8 +722,8 @@ impl Drop for NprocGuard {
 /// locally owned by an executor. This registry is installed at user-task
 /// spawn, updated by exec, and removed only with the final slot drop.
 type LiveUserAddressSpaces = alloc::vec::Vec<(TaskId, Arc<AddressSpace>)>;
-static LIVE_USER_ADDRESS_SPACES: IrqSafeSpinLock<LiveUserAddressSpaces> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static LIVE_USER_ADDRESS_SPACES: SharedRegistryLock<LiveUserAddressSpaces> =
+    SharedRegistryLock::new(alloc::vec::Vec::new());
 
 fn register_live_user_address_space(id: TaskId, address_space: &Arc<AddressSpace>) {
     narf_memory::as_origin::note_owner(address_space, id.raw());
@@ -1145,14 +1145,14 @@ struct UrgentWakeHint {
     /// one expected to block and hand the CPU over. Written under `cell`
     /// before `task`, and meaningful only beside a nonzero `task`.
     local: AtomicBool,
-    cell: IrqSafeSpinLock<Option<Arc<WakeCell>>>,
+    cell: SharedRegistryLock<Option<Arc<WakeCell>>>,
 }
 
 impl UrgentWakeHint {
     const NEW: Self = Self {
         task: AtomicU64::new(0),
         local: AtomicBool::new(false),
-        cell: IrqSafeSpinLock::new(None),
+        cell: SharedRegistryLock::new(None),
     };
 
     /// A scalar hint, always published by a waker on this CPU.
@@ -1537,14 +1537,14 @@ pub(crate) fn cpu_running_task(cpu: CpuId) -> bool {
 /// it before the lock is released, so it changes only with the slot.
 #[repr(align(64))]
 struct ActiveUserAsCell {
-    slot: narf_lib::sync::IrqSafeSpinLock<Option<Arc<AddressSpace>>>,
+    slot: narf_lib::sync::SharedRegistryLock<Option<Arc<AddressSpace>>>,
     identity: AtomicU64,
 }
 
 impl ActiveUserAsCell {
     const fn new() -> Self {
         Self {
-            slot: narf_lib::sync::IrqSafeSpinLock::new(None),
+            slot: narf_lib::sync::SharedRegistryLock::new(None),
             identity: AtomicU64::new(0),
         }
     }
@@ -1561,7 +1561,7 @@ impl ActiveUserAsCell {
 /// The lock of an [`ActiveUserAsCell`]; republishes the cell's identity on
 /// release.
 struct ActiveUserAsGuard<'a> {
-    guard: narf_lib::sync::IrqSafeSpinLockGuard<'a, Option<Arc<AddressSpace>>>,
+    guard: narf_lib::sync::SharedRegistryLockGuard<'a, Option<Arc<AddressSpace>>>,
     identity: &'a AtomicU64,
 }
 
@@ -2463,7 +2463,7 @@ fn new_wake_cell(id: TaskId, cpu: u32, direct_eligible: bool) -> Arc<WakeCell> {
         id,
         cpu,
         direct_eligible,
-        Arc::new(cputime::TaskCputime::new()),
+        narf_lib::sync::with_shared_alloc(|| Arc::new(cputime::TaskCputime::new())),
     )
 }
 
@@ -2474,40 +2474,44 @@ fn new_wake_cell_with_cputime(
     cputime: Arc<cputime::TaskCputime>,
 ) -> Arc<WakeCell> {
     cputime.trace.bind(id.raw());
-    Arc::new(WakeCell {
-        blocking_wake: AtomicBool::new(false),
-        flag: AtomicBool::new(true),
-        cpu: AtomicU32::new(cpu),
-        parked_location: AtomicUsize::new(NOT_PARKED),
-        activation_queued: AtomicBool::new(false),
-        wake_next: AtomicPtr::new(core::ptr::null_mut()),
-        wake_list: AtomicU64::new(0),
-        task: id.raw(),
-        // Runnable from creation (`flag` starts set): Linux's
-        // `wake_up_new_task` → `sched_info_enqueue` stamps the new task's
-        // `last_queued` too, so its first run delay counts from here and a
-        // task that never runs at all is visible to `dbg_oldest_runnable`.
-        wake_cyc: AtomicU64::new(narf_time::now_cycles()),
-        wake_halt_gen: AtomicU64::new(0),
-        stackful: AtomicPtr::new(core::ptr::null_mut()),
-        user_rt: AtomicBool::new(false),
-        rt_priority: core::sync::atomic::AtomicI8::new(0),
-        idle_worker: AtomicBool::new(false),
-        at_user: AtomicBool::new(true),
-        direct_eligible: AtomicBool::new(direct_eligible),
-        direct_claimed: AtomicBool::new(false),
-        direct_runtime_cycles: AtomicU64::new(0),
-        slept: AtomicBool::new(false),
-        boost: boost::TaskBoost::new(),
-        mm: task_mm::TaskMm::new(),
-        last_run_cycles: AtomicU64::new(0),
-        wakee_flips: wake_affine::WakeeFlips::new(),
-        exec_cpu: AtomicU32::new(NO_EXEC_CPU),
-        wake_cpu: AtomicU32::new(NO_WAKE_CPU),
-        core_cookie: AtomicU64::new(0),
-        core_epoch: AtomicU64::new(0),
-        core_forced_idle: AtomicU64::new(0),
-        cputime: Some(cputime),
+    // Wakers run in IRQ and foreign-domain contexts; the cell must
+    // not be keyed to the spawning domain.
+    narf_lib::sync::with_shared_alloc(|| {
+        Arc::new(WakeCell {
+            blocking_wake: AtomicBool::new(false),
+            flag: AtomicBool::new(true),
+            cpu: AtomicU32::new(cpu),
+            parked_location: AtomicUsize::new(NOT_PARKED),
+            activation_queued: AtomicBool::new(false),
+            wake_next: AtomicPtr::new(core::ptr::null_mut()),
+            wake_list: AtomicU64::new(0),
+            task: id.raw(),
+            // Runnable from creation (`flag` starts set): Linux's
+            // `wake_up_new_task` → `sched_info_enqueue` stamps the new task's
+            // `last_queued` too, so its first run delay counts from here and a
+            // task that never runs at all is visible to `dbg_oldest_runnable`.
+            wake_cyc: AtomicU64::new(narf_time::now_cycles()),
+            wake_halt_gen: AtomicU64::new(0),
+            stackful: AtomicPtr::new(core::ptr::null_mut()),
+            user_rt: AtomicBool::new(false),
+            rt_priority: core::sync::atomic::AtomicI8::new(0),
+            idle_worker: AtomicBool::new(false),
+            at_user: AtomicBool::new(true),
+            direct_eligible: AtomicBool::new(direct_eligible),
+            direct_claimed: AtomicBool::new(false),
+            direct_runtime_cycles: AtomicU64::new(0),
+            slept: AtomicBool::new(false),
+            boost: boost::TaskBoost::new(),
+            mm: task_mm::TaskMm::new(),
+            last_run_cycles: AtomicU64::new(0),
+            wakee_flips: wake_affine::WakeeFlips::new(),
+            exec_cpu: AtomicU32::new(NO_EXEC_CPU),
+            wake_cpu: AtomicU32::new(NO_WAKE_CPU),
+            core_cookie: AtomicU64::new(0),
+            core_epoch: AtomicU64::new(0),
+            core_forced_idle: AtomicU64::new(0),
+            cputime: Some(cputime),
+        })
     })
 }
 
@@ -3593,8 +3597,8 @@ static MIGRATE_PENDING: [AtomicBool; narf_lib::percpu::MAX_CPUS] =
 /// tick ISR (`migrate_task`) and task context (`run_pending_migration`), so it
 /// uses an IRQ-masking lock (the ISR can't be interrupted while the executor
 /// holds it, and vice-versa).
-static PENDING_MIGRATE: [IrqSafeSpinLock<Option<(u64, u32)>>; narf_lib::percpu::MAX_CPUS] =
-    [const { IrqSafeSpinLock::new(None) }; narf_lib::percpu::MAX_CPUS];
+static PENDING_MIGRATE: [SharedRegistryLock<Option<(u64, u32)>>; narf_lib::percpu::MAX_CPUS] =
+    [const { SharedRegistryLock::new(None) }; narf_lib::percpu::MAX_CPUS];
 
 /// Fill `buf` with a load snapshot of every balance-eligible CPU and return the
 /// filled prefix — NARF's analogue of the per-CPU stats Linux `load_balance`
@@ -4994,6 +4998,11 @@ pub(crate) struct TaskSlot {
     /// first dispatch means the task inherits the executor's neutral state;
     /// every later dispatch restores the captured value before polling.
     domain_saved: Option<narf_memory::DomainSavedState>,
+    /// Shared-allocation window depth this task suspended with
+    /// (a shared-mutex/registry guard held across `.await`):
+    /// restored on dispatch, saved on poll return, so FRAME
+    /// routing neither leaks to the next task nor is lost.
+    shared_depth: u8,
     /// Present only for tasks admitted through `spawn_realtime`. Its `Drop`
     /// releases per-CPU, system, and authority-domain bandwidth atomically.
     rt_reservation: Option<admission::RealtimeReservation>,
@@ -5229,6 +5238,8 @@ fn poll_with_domain(slot: &mut TaskSlot, ctx: &mut Context<'_>) -> Poll<()> {
     }
 
     let incoming_reported = narf_arch::current_domain_byte();
+    let incoming_depth = narf_arch::shared_alloc_depth();
+    narf_arch::set_shared_alloc_depth(slot.shared_depth);
     #[cfg(feature = "native-ring")]
     narf_arch::set_current_domain_byte(slot.authority.domain.load(Ordering::Acquire));
     #[cfg(not(feature = "native-ring"))]
@@ -5247,6 +5258,8 @@ fn poll_with_domain(slot: &mut TaskSlot, ctx: &mut Context<'_>) -> Poll<()> {
     if returned_task_domain != executor_domain {
         narf_memory::restore_domain_state(&executor_domain);
     }
+    slot.shared_depth = narf_arch::shared_alloc_depth();
+    narf_arch::set_shared_alloc_depth(incoming_depth);
     narf_arch::set_current_domain_byte(incoming_reported);
     slot.domain_saved = Some(returned_task_domain);
     if softirq {
@@ -5591,7 +5604,7 @@ pub fn init() {
     narf_time::hrtimer::set_hardirq_waker_predicate(is_scheduler_waker);
     for (cpu, q) in READY.iter().enumerate() {
         blocking::reset(cpu);
-        *q.lock() = Some(VecDeque::new());
+        *q.lock() = Some(narf_memory::shared_vec_deque());
         *PARKED[cpu].lock() = Some(ParkedTasks::new());
         RUNNABLE_STATE[cpu].peer.store(false, Ordering::Release);
         RUNNABLE_STATE[cpu].class_mask.store(0, Ordering::Release);
@@ -5884,9 +5897,9 @@ fn effective_affinity(
     }
 }
 
-const NEW_TASK_AFFINITY_SHARD: IrqSafeSpinLock<alloc::vec::Vec<TaskAffinityEntry>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
-static TASK_AFFINITY: [IrqSafeSpinLock<alloc::vec::Vec<TaskAffinityEntry>>;
+const NEW_TASK_AFFINITY_SHARD: IrqSafeSpinLock<narf_memory::SharedVec<TaskAffinityEntry>> =
+    IrqSafeSpinLock::new(alloc::vec::Vec::new_in(narf_memory::SharedAlloc));
+static TASK_AFFINITY: [IrqSafeSpinLock<narf_memory::SharedVec<TaskAffinityEntry>>;
     narf_lib::percpu::MAX_CPUS] = [NEW_TASK_AFFINITY_SHARD; narf_lib::percpu::MAX_CPUS];
 static TASK_AFFINITY_GENERATION: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicU64::new(1) }; narf_lib::percpu::MAX_CPUS];
@@ -7026,9 +7039,11 @@ fn user_ap_affinity() -> Affinity {
 /// one entry under a `try_lock` and a scan bounded by [`STAGED_STEAL_SCAN`]
 /// (`try_steal_staged`), so a task enqueued here is not hostage to this CPU
 /// reaching an executor boundary.
-static WAKE_INBOX: [IrqSafeSpinLock<VecDeque<(TaskSlot, policy::TaskEnqueueReason)>>;
-    narf_lib::percpu::MAX_CPUS] =
-    [const { IrqSafeSpinLock::new(VecDeque::new()) }; narf_lib::percpu::MAX_CPUS];
+static WAKE_INBOX: [IrqSafeSpinLock<
+    narf_memory::SharedVecDeque<(TaskSlot, policy::TaskEnqueueReason)>,
+>; narf_lib::percpu::MAX_CPUS] =
+    [const { IrqSafeSpinLock::new(VecDeque::new_in(narf_memory::SharedAlloc)) };
+        narf_lib::percpu::MAX_CPUS];
 
 /// Lockless depth of `cpu`'s wake inbox, mirrored from `WAKE_INBOX` under its
 /// lock. Lets the idle-halt Dekker final-scan and the halt-poll spin probe the
@@ -7054,7 +7069,7 @@ const WAKE_INBOX_PREALLOC: usize = 64;
 /// Push onto `READY[cpu]`; the caller must have ensured capacity
 /// (`ensure_ready_capacity`, a bring-up floor, or a net-zero move).
 #[inline]
-fn push_ready_no_grow(queue: &mut VecDeque<TaskSlot>, slot: TaskSlot) {
+fn push_ready_no_grow(queue: &mut narf_memory::SharedVecDeque<TaskSlot>, slot: TaskSlot) {
     assert!(
         queue.len() < queue.capacity(),
         "scheduler: READY push would grow the ring under its lock (len {} cap {});          ensure capacity outside the lock first",
@@ -7066,7 +7081,7 @@ fn push_ready_no_grow(queue: &mut VecDeque<TaskSlot>, slot: TaskSlot) {
 
 /// Head-of-queue form of [`push_ready_no_grow`] (donation placement).
 #[inline]
-fn push_ready_front_no_grow(queue: &mut VecDeque<TaskSlot>, slot: TaskSlot) {
+fn push_ready_front_no_grow(queue: &mut narf_memory::SharedVecDeque<TaskSlot>, slot: TaskSlot) {
     assert!(
         queue.len() < queue.capacity(),
         "scheduler: READY push_front would grow the ring under its lock (len {} cap {})",
@@ -7103,7 +7118,7 @@ fn ensure_ready_capacity(cpu: usize, extra: usize) {
             "scheduler: READY[{cpu}] would grow in atomic context (len {len} cap {cap}              extra {extra}); bring-up preallocation exhausted"
         );
         let want = (len + extra).max(cap.saturating_mul(2)).max(READY_PREALLOC);
-        let mut fresh = VecDeque::with_capacity(want);
+        let mut fresh = VecDeque::with_capacity_in(want, narf_memory::SharedAlloc);
         let old = {
             let mut queue = READY[cpu].lock();
             let queue = queue.as_mut().expect("scheduler: READY vanished");
@@ -7136,7 +7151,7 @@ fn ensure_wake_capacity(cpu: usize, extra: usize) {
         let want = (len + extra)
             .max(cap.saturating_mul(2))
             .max(WAKE_INBOX_PREALLOC);
-        let mut fresh = VecDeque::with_capacity(want);
+        let mut fresh = VecDeque::with_capacity_in(want, narf_memory::SharedAlloc);
         let old = {
             let mut inbox = WAKE_INBOX[cpu].lock();
             if inbox.len() + extra <= inbox.capacity() || inbox.len() > fresh.capacity() {
@@ -7217,14 +7232,14 @@ struct ParkedWakeHead {
     generation: AtomicU64,
     /// Leaf lock: publish/detach only, never held over a parked/run-queue lock,
     /// policy callback, allocation, or task teardown.
-    gate: IrqSafeSpinLock<()>,
+    gate: SharedRegistryLock<()>,
 }
 static PARKED_WAKE_INBOX: [ParkedWakeHead; narf_lib::percpu::MAX_CPUS] = [const {
     ParkedWakeHead {
         head: AtomicPtr::new(core::ptr::null_mut()),
         len: AtomicUsize::new(0),
         generation: AtomicU64::new(0),
-        gate: IrqSafeSpinLock::new(()),
+        gate: SharedRegistryLock::new(()),
     }
 };
     narf_lib::percpu::MAX_CPUS];
@@ -8172,7 +8187,12 @@ where
         site: core::panic::Location::caller(),
         user_scheduling: None,
         dispatch_reason: policy::DispatchReason::Policy,
-        task: Box::pin(f),
+        // The executor polls this future from FRAME (or the task's
+        // declared domain), never necessarily the spawner's domain:
+        // box it in shared memory so a domain-spawned task is not
+        // keyed to its spawner. State the future captured before
+        // spawn stays caller-keyed (named remainder in the census).
+        task: narf_lib::sync::with_shared_alloc(|| Box::pin(f)),
         awake,
         id,
         spec,
@@ -8184,6 +8204,7 @@ where
         account: BudgetAccount::new(),
         donation: None,
         domain_saved: None,
+        shared_depth: 0,
         rt_reservation: None,
         nproc_guard: None,
         vruntime: 0,
@@ -8249,7 +8270,9 @@ where
         site: core::panic::Location::caller(),
         user_scheduling: None,
         dispatch_reason: policy::DispatchReason::Policy,
-        task: Box::pin(stackful::StackfulAdapter::with_options(f, opts)),
+        task: narf_lib::sync::with_shared_alloc(|| {
+            Box::pin(stackful::StackfulAdapter::with_options(f, opts))
+        }),
         awake,
         id,
         spec,
@@ -8261,6 +8284,7 @@ where
         account: BudgetAccount::new(),
         donation: None,
         domain_saved: None,
+        shared_depth: 0,
         rt_reservation: Some(reservation),
         nproc_guard: None,
         vruntime: 0,
@@ -8601,22 +8625,24 @@ where
     // executor-private continuation model.
     let user_scheduling = user_policy::attach(id, spec.budget_cap);
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    let task: BoxedTask = Box::pin(stackful::StackfulAdapter::with_user_scheduling(
-        f,
-        crate::StackfulOptions {
-            no_preempt: true,
-            user_preempt: true,
-            // The task's kernel-side work (syscall traps, ABI ring
-            // dispatch) runs in USERSPACE_K — the same value the
-            // authority is initialized with below, so
-            // `current_domain()` and dispatch agree.
-            domain: DomainId::USERSPACE_K,
-            ..Default::default()
-        },
-        user_scheduling.control.clone(),
-    ));
+    let task: BoxedTask = narf_lib::sync::with_shared_alloc(|| {
+        Box::pin(stackful::StackfulAdapter::with_user_scheduling(
+            f,
+            crate::StackfulOptions {
+                no_preempt: true,
+                user_preempt: true,
+                // The task's kernel-side work (syscall traps, ABI ring
+                // dispatch) runs in USERSPACE_K — the same value the
+                // authority is initialized with below, so
+                // `current_domain()` and dispatch agree.
+                domain: DomainId::USERSPACE_K,
+                ..Default::default()
+            },
+            user_scheduling.control.clone(),
+        ))
+    });
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let task: BoxedTask = Box::pin(f);
+    let task: BoxedTask = narf_lib::sync::with_shared_alloc(|| Box::pin(f));
     // Registration merges any pending cpuset mask (fork inheritance
     // attaches before publication); the slot carries the effective
     // affinity so its first dispatch is already inside the cpuset.
@@ -8681,6 +8707,7 @@ where
         account: BudgetAccount::new(),
         donation: None,
         domain_saved: None,
+        shared_depth: 0,
         rt_reservation: None,
         nproc_guard: Some(NprocGuard::new()),
         vruntime: 0,
@@ -9107,9 +9134,9 @@ pub enum DonateError {
 /// 16 slots covers the realistic in-flight donation graph; an
 /// overflow panics so the misuse surfaces at the call site.
 const MAX_PENDING_DONATIONS: usize = 16;
-const NEW_PENDING_DONOR_SHARD: IrqSafeSpinLock<[(TaskId, u64); MAX_PENDING_DONATIONS]> =
-    IrqSafeSpinLock::new([(TaskId::NONE, 0); MAX_PENDING_DONATIONS]);
-static PENDING_DONOR_DEBITS: [IrqSafeSpinLock<[(TaskId, u64); MAX_PENDING_DONATIONS]>;
+const NEW_PENDING_DONOR_SHARD: SharedRegistryLock<[(TaskId, u64); MAX_PENDING_DONATIONS]> =
+    SharedRegistryLock::new([(TaskId::NONE, 0); MAX_PENDING_DONATIONS]);
+static PENDING_DONOR_DEBITS: [SharedRegistryLock<[(TaskId, u64); MAX_PENDING_DONATIONS]>;
     narf_lib::percpu::MAX_CPUS] = [NEW_PENDING_DONOR_SHARD; narf_lib::percpu::MAX_CPUS];
 static PENDING_DONOR_DEBIT_COUNT: [AtomicUsize; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicUsize::new(0) }; narf_lib::percpu::MAX_CPUS];
@@ -12831,7 +12858,7 @@ fn try_steal_counted_mode(
     let mut ready_runnable = 0usize;
     let stolen = policy::try_with_scheduler(victim_id, |scheduler| {
         // Non-blocking: a contended victim queue is skipped, never spun
-        // on. Spinning here holds IRQs masked (IrqSafeSpinLock), which on
+        // on. Spinning here holds IRQs masked (SharedRegistryLock), which on
         // x86_64 stalls inbound TLB-shootdown IPIs — the sender then spins
         // to its 10M ack cap, livelocking dynamically-linked user tasks
         // under user-task-smp. Best-effort stealing makes "skip" correct:
@@ -14031,7 +14058,7 @@ pub fn responsive_spin_until<F: FnMut() -> bool>(
 /// bridge instead of every driver hand-rolling spin loops.
 ///
 /// **Constraints:**
-/// - Caller MUST NOT hold any `IrqSafeSpinLock`. Those locks
+/// - Caller MUST NOT hold any `SharedRegistryLock`. Those locks
 ///   disable IRQs while held, and `halt_until_irq` waits for an
 ///   IRQ — would deadlock forever. Use [`block_on_spin`] for the
 ///   IRQ-disabled / lock-held variant.
@@ -14072,7 +14099,7 @@ pub fn block_on<F: Future>(fut: F) -> F::Output {
 ///
 /// Not from interrupt context (a handler must not take nested IRQs, and
 /// must use [`block_on_spin`] anyway): there the state is left as is.
-/// The caller-holds-no-`IrqSafeSpinLock` rule of [`block_on`] is what
+/// The caller-holds-no-`SharedRegistryLock` rule of [`block_on`] is what
 /// makes unmasking sound — a handler on this CPU cannot spin on a lock
 /// the interrupted waiter holds.
 ///
@@ -14135,7 +14162,7 @@ fn sleeping_wait_exit(unmasked: bool) {
 
 /// Spin-only sync→async bridge. Same shape as [`block_on`] but
 /// never calls `halt_until_irq`, so safe to call with IRQs
-/// disabled (any caller holding an `IrqSafeSpinLock`, panic
+/// disabled (any caller holding an `SharedRegistryLock`, panic
 /// dump path, IRQ handler, SMP startup before the BSP timer is
 /// armed). Trade-off: 100% CPU during the wait. Sleep-pumps
 /// still tick so cursor/FB/serial don't freeze under the spin.

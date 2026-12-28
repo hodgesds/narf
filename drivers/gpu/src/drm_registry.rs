@@ -21,7 +21,7 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 // ── DrmCard trait ──────────────────────────────────────────────────────────
 
@@ -252,7 +252,7 @@ pub struct DrmCardEntry {
     /// Optional because the registry is also used by drivers that
     /// haven't yet built a `drm::card::Card` (early bring-up). The
     /// DRM ioctl path returns ENOTSUP for those cards.
-    pub mode_state: Option<Arc<IrqSafeSpinLock<crate::drm::card::Card>>>,
+    pub mode_state: Option<Arc<SharedRegistryLock<crate::drm::card::Card>>>,
     /// `drm_dev_unplug`: the device is gone. Its index stays allocated (the
     /// table is indexed by position), but no new open finds it and every
     /// ioctl on an existing open fails with ENODEV.
@@ -277,8 +277,8 @@ pub(crate) struct DrmNodeMetadata {
     pub access_acl: Option<alloc::vec::Vec<u8>>,
 }
 
-fn default_primary_metadata() -> Arc<IrqSafeSpinLock<DrmNodeMetadata>> {
-    Arc::new(IrqSafeSpinLock::new(DrmNodeMetadata {
+fn default_primary_metadata() -> Arc<SharedRegistryLock<DrmNodeMetadata>> {
+    Arc::new(SharedRegistryLock::new(DrmNodeMetadata {
         uid: 0,
         gid: 0,
         perms: 0o600,
@@ -286,8 +286,8 @@ fn default_primary_metadata() -> Arc<IrqSafeSpinLock<DrmNodeMetadata>> {
     }))
 }
 
-fn default_render_metadata() -> Arc<IrqSafeSpinLock<DrmNodeMetadata>> {
-    Arc::new(IrqSafeSpinLock::new(DrmNodeMetadata {
+fn default_render_metadata() -> Arc<SharedRegistryLock<DrmNodeMetadata>> {
+    Arc::new(SharedRegistryLock::new(DrmNodeMetadata {
         uid: 0,
         gid: 0,
         perms: 0o600,
@@ -296,8 +296,8 @@ fn default_render_metadata() -> Arc<IrqSafeSpinLock<DrmNodeMetadata>> {
 }
 
 struct DrmCardMetadata {
-    primary: Arc<IrqSafeSpinLock<DrmNodeMetadata>>,
-    render: Arc<IrqSafeSpinLock<DrmNodeMetadata>>,
+    primary: Arc<SharedRegistryLock<DrmNodeMetadata>>,
+    render: Arc<SharedRegistryLock<DrmNodeMetadata>>,
 }
 
 struct RegistryState {
@@ -323,7 +323,7 @@ impl core::fmt::Debug for DrmCardEntry {
     }
 }
 
-static REGISTRY: IrqSafeSpinLock<RegistryState> = IrqSafeSpinLock::new(RegistryState::new());
+static REGISTRY: SharedRegistryLock<RegistryState> = SharedRegistryLock::new(RegistryState::new());
 
 /// Register a DRM card and return its assigned index.
 ///
@@ -362,7 +362,7 @@ pub fn register_drm_card_with_state(
     g.cards.push(DrmCardEntry {
         index,
         card,
-        mode_state: Some(Arc::new(IrqSafeSpinLock::new(mode_state))),
+        mode_state: Some(Arc::new(SharedRegistryLock::new(mode_state))),
         unplugged: false,
     });
     g.metadata.push(DrmCardMetadata {
@@ -378,7 +378,7 @@ pub fn register_drm_card_with_state(
 pub fn attach_mode_state(index: u32, mode_state: crate::drm::card::Card) -> bool {
     let mut g = REGISTRY.lock();
     if let Some(entry) = g.cards.get_mut(index as usize) {
-        entry.mode_state = Some(Arc::new(IrqSafeSpinLock::new(mode_state)));
+        entry.mode_state = Some(Arc::new(SharedRegistryLock::new(mode_state)));
         true
     } else {
         false
@@ -424,7 +424,7 @@ pub fn has_render_node(index: u32) -> bool {
 /// Look up the mode-setting state Arc for a card index. Cheap clone
 /// of an `Arc`; the caller holds the spin-lock only for the duration
 /// of one ioctl dispatch.
-pub fn mode_state(index: u32) -> Option<Arc<IrqSafeSpinLock<crate::drm::card::Card>>> {
+pub fn mode_state(index: u32) -> Option<Arc<SharedRegistryLock<crate::drm::card::Card>>> {
     REGISTRY
         .lock()
         .cards
@@ -471,7 +471,7 @@ pub fn pci_id(index: u32) -> Option<(u16, u16)> {
 pub(crate) fn node_metadata(
     index: u32,
     render: bool,
-) -> Option<Arc<IrqSafeSpinLock<DrmNodeMetadata>>> {
+) -> Option<Arc<SharedRegistryLock<DrmNodeMetadata>>> {
     REGISTRY.lock().metadata.get(index as usize).map(|entry| {
         if render {
             entry.render.clone()

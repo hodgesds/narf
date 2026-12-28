@@ -28,7 +28,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::iface::walk::{changed, Counted};
 use crate::ipv4::Ipv4Addr;
@@ -110,8 +110,8 @@ fn prefix_source(addrs: &[Binding], prefix: IfaceAddr) -> Option<Ipv4Addr> {
 }
 
 /// The addresses of each interface that has one, by its name.
-static IFACE_ADDRS: IrqSafeSpinLock<BTreeMap<String, Vec<Binding>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static IFACE_ADDRS: SharedRegistryLock<BTreeMap<String, Vec<Binding>>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Memory for one address more, asked for by the current task (`ENOBUFS`).
 pub(crate) fn addr_memory() -> Result<ObjMemory, i32> {

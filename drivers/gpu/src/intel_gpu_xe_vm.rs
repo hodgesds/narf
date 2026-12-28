@@ -27,7 +27,7 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_filesystem::{FsError, IoctlContext};
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 use narf_memory::mmu_notifier::{
     MmuInterval, MmuIntervalNotifier, MmuIntervalNotifierOps, MmuNotifierRange,
 };
@@ -52,10 +52,10 @@ pub(crate) struct Vm {
     pub lr: bool,
     pub fault: bool,
     pub dead: AtomicBool,
-    pub state: Mutex<State>,
+    pub state: SharedMutex<State>,
     /// Published MAP_USERPTR bindings. Changed only with `state` held; the
     /// lock is held only to move the list in or out, never across a pin.
-    userptrs: IrqSafeSpinLock<Vec<Userptr>>,
+    userptrs: SharedRegistryLock<Vec<Userptr>>,
     /// The VM's interval-notifier consumer; holds no VM reference, so the
     /// registry never keeps a destroyed VM alive.
     userptr_ops: Arc<UserptrNotifier>,
@@ -64,7 +64,7 @@ pub(crate) struct Vm {
     pub svm: Option<svm::Svm>,
     /// `vm->usm.asid` on a device with USM state; `None` before allocation
     /// and after VM_DESTROY.
-    asid: IrqSafeSpinLock<Option<usm::Asid>>,
+    asid: SharedRegistryLock<Option<usm::Asid>>,
 }
 #[derive(Debug)]
 pub(crate) struct State {
@@ -97,14 +97,14 @@ impl Vm {
             lr,
             fault,
             dead: AtomicBool::new(false),
-            state: Mutex::new(State {
+            state: SharedMutex::new(State {
                 mappings: Vec::new(),
                 active: Vec::new(),
             }),
-            userptrs: IrqSafeSpinLock::new(Vec::new()),
+            userptrs: SharedRegistryLock::new(Vec::new()),
             userptr_ops: Arc::new(UserptrNotifier),
             svm: svm.filter(|_| fault).map(svm::Svm::new),
-            asid: IrqSafeSpinLock::new(None),
+            asid: SharedRegistryLock::new(None),
         }))
     }
 

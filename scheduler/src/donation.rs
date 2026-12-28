@@ -20,7 +20,7 @@
 //!   slower hand-off) while keeping the same cycle ceiling.
 //!
 //! Lock discipline: the executor mutates the per-CPU `READY[cpu]`
-//! VecDeque under `IrqSafeSpinLock`. The donation-policy slot has its
+//! VecDeque under `SharedRegistryLock`. The donation-policy slot has its
 //! own lock; impls must NOT be invoked while the queue lock is held
 //! across the placement act, because the policy returns a placement
 //! intent (`EnqueueDonee::HeadOfQueue` / `BackOfQueue` / `Refuse`)
@@ -32,7 +32,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::policy::{RunQueue, TaskHandle, TaskMeta};
 
@@ -84,7 +84,7 @@ pub enum EnqueueDonee {
 ///
 /// **Hot-path constraint**: every method is called from the donation
 /// fast path. Impls must not allocate, must not re-enter the
-/// scheduler, and must not touch any `IrqSafeSpinLock` that an IRQ
+/// scheduler, and must not touch any `SharedRegistryLock` that an IRQ
 /// handler could be waiting on.
 pub trait DonationPolicy: Send + Sync + 'static {
     /// Stable identifier — surfaced by
@@ -182,11 +182,11 @@ pub const DEFAULT_CYCLE_CEILING: u64 = 1_000_000;
 /// `Box<dyn DonationPolicy>` slot. Init wires a `HeadQueueDonation`
 /// so behaviour out of the box matches the pre-Wave-E inline
 /// `push_front` + 1M-cycle cap byte-for-byte.
-static DONATION: [IrqSafeSpinLock<Option<Arc<dyn DonationPolicy>>>; narf_lib::percpu::MAX_CPUS] =
-    [const { IrqSafeSpinLock::new(None) }; narf_lib::percpu::MAX_CPUS];
+static DONATION: [SharedRegistryLock<Option<Arc<dyn DonationPolicy>>>; narf_lib::percpu::MAX_CPUS] =
+    [const { SharedRegistryLock::new(None) }; narf_lib::percpu::MAX_CPUS];
 
 #[inline]
-fn local_slot() -> &'static IrqSafeSpinLock<Option<Arc<dyn DonationPolicy>>> {
+fn local_slot() -> &'static SharedRegistryLock<Option<Arc<dyn DonationPolicy>>> {
     &DONATION[narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1)]
 }
 

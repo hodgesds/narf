@@ -413,7 +413,7 @@ pub fn set_crtc_active(card: &mut Card, output: usize, active: bool) {
 }
 
 /// The registered amdgpu card's KMS state, if any.
-type CardState = alloc::sync::Arc<narf_lib::sync::IrqSafeSpinLock<Card>>;
+type CardState = alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<Card>>;
 fn amdgpu_card() -> Option<(u32, Option<CardState>)> {
     let index = (0..crate::drm_registry::count() as u32)
         .find(|&i| crate::drm_registry::driver_name(i) == Some("amdgpu"))?;

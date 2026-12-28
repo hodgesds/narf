@@ -43,9 +43,9 @@ use narf_hid::quirks::{self, Details, Id};
 use narf_input::hid_device::{
     self, HidDevice, HidInfo, HidIoError, HidTransport, ReportType, HID_MAX_DESCRIPTOR_SIZE,
 };
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::SharedMutex;
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_time::timer::{jiffies, msecs_to_jiffies, TimeoutHandle};
 
 use crate::{
@@ -175,11 +175,11 @@ struct ChannelInner {
 
 /// The file's read side, which the device holds on to as well.
 struct Channel {
-    inner: IrqSafeSpinLock<ChannelInner>,
+    inner: SharedRegistryLock<ChannelInner>,
     /// `uhid_char_poll`: always writable, readable while events are queued.
     readiness: Readiness,
     /// `uhid->report_lock`: one report request at a time.
-    report: Mutex<()>,
+    report: SharedMutex<()>,
 }
 
 /// An event of `type_` with room for `len` bytes of union.
@@ -193,7 +193,7 @@ fn event(type_: u32, len: usize) -> Vec<u8> {
 impl Channel {
     fn new() -> Self {
         Self {
-            inner: IrqSafeSpinLock::new(ChannelInner {
+            inner: SharedRegistryLock::new(ChannelInner {
                 device: 0,
                 running: false,
                 requests: 0,
@@ -201,7 +201,7 @@ impl Channel {
                 queue: VecDeque::with_capacity(QUEUE_LEN),
             }),
             readiness: Readiness::new(POLL_OUT | POLL_WRNORM),
-            report: Mutex::new(()),
+            report: SharedMutex::new(()),
         }
     }
 
@@ -464,8 +464,8 @@ impl Device {
 /// `/dev/uhid`. Each open is one device to be.
 pub struct UhidFile {
     /// `uhid->devlock`: one write at a time.
-    writes: Mutex<()>,
-    device: IrqSafeSpinLock<Option<Arc<Device>>>,
+    writes: SharedMutex<()>,
+    device: SharedRegistryLock<Option<Arc<Device>>>,
     channel: Arc<Channel>,
 }
 
@@ -513,8 +513,8 @@ impl UhidFile {
     /// `uhid_char_open`.
     pub fn new() -> Self {
         Self {
-            writes: Mutex::new(()),
-            device: IrqSafeSpinLock::new(None),
+            writes: SharedMutex::new(()),
+            device: SharedRegistryLock::new(None),
             channel: Arc::new(Channel::new()),
         }
     }

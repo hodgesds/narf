@@ -1912,7 +1912,7 @@ kernel_test_in!(
 // REGRESSION GUARD for the SMP mount-table deadlock fixed in lib.rs.
 //
 // `VfsRegistry::{resolve_absolute, with_mount, resolve_parent_absolute}`
-// used to run their user closure WHILE HOLDING the `inner` IrqSafeSpinLock.
+// used to run their user closure WHILE HOLDING the `inner` SharedRegistryLock.
 // Callers pass BLOCKING closures (block-I/O resolvers busy-spin in
 // `poll_blocking`), so holding the IRQ-disabling lock across the closure
 // deadlocked the box under an SMP statx storm. The fix clones the
@@ -1923,7 +1923,7 @@ kernel_test_in!(
 // NESTED call back into the SAME registry FROM INSIDE the closure — a call
 // that itself acquires the `inner` lock (`mount_id_at`, and another
 // `resolve_absolute`). If the outer lock were still held, this nested
-// acquisition of the same non-reentrant `IrqSafeSpinLock` would deadlock
+// acquisition of the same non-reentrant `SharedRegistryLock` would deadlock
 // (hang the test forever). A test that RETURNS AT ALL therefore proves the
 // lock was released; we additionally assert the nested lookup returns the
 // correct value for a DIFFERENT mount.

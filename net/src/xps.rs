@@ -46,7 +46,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_lib::cpumask::CpuMask;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::iface::DevUid;
 
@@ -59,8 +59,8 @@ struct TxQueueXps {
     tx_maxrate: u32,
 }
 
-static QUEUES: IrqSafeSpinLock<BTreeMap<(DevUid, u16), TxQueueXps>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static QUEUES: SharedRegistryLock<BTreeMap<(DevUid, u16), TxQueueXps>> =
+    SharedRegistryLock::new(BTreeMap::new());
 /// `xps_needed`: queues with a non-empty `xps_cpus` map.
 static XPS_NEEDED: AtomicUsize = AtomicUsize::new(0);
 /// `xps_rxqs_needed`: queues with a non-empty `xps_rxqs` map.

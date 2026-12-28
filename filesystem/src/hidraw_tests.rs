@@ -25,7 +25,7 @@ use core::task::{Context, Poll, Waker};
 use async_trait::async_trait;
 use narf_input::hid_device::{self, HidDevice, HidInfo, HidIoError, HidTransport, ReportType};
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::hidraw::{
     hidiocgfeature, hidiocginput, hidiocgoutput, hidiocgrawname, hidiocgrawphys, hidiocgrawuniq,
@@ -66,23 +66,23 @@ type Request = (u8, Vec<u8>, ReportType, bool);
 
 #[derive(Debug)]
 struct Fake {
-    outputs: IrqSafeSpinLock<Vec<Vec<u8>>>,
-    requests: IrqSafeSpinLock<Vec<Request>>,
+    outputs: SharedRegistryLock<Vec<Vec<u8>>>,
+    requests: SharedRegistryLock<Vec<Request>>,
     /// `None`: accept the whole report.
-    output_result: IrqSafeSpinLock<Option<Result<usize, HidIoError>>>,
+    output_result: SharedRegistryLock<Option<Result<usize, HidIoError>>>,
     /// `None`: accept a SET, answer a GET with `get_reply`.
-    raw_result: IrqSafeSpinLock<Option<Result<usize, HidIoError>>>,
-    get_reply: IrqSafeSpinLock<Vec<u8>>,
+    raw_result: SharedRegistryLock<Option<Result<usize, HidIoError>>>,
+    get_reply: SharedRegistryLock<Vec<u8>>,
 }
 
 impl Default for Fake {
     fn default() -> Self {
         Self {
-            outputs: IrqSafeSpinLock::new(Vec::new()),
-            requests: IrqSafeSpinLock::new(Vec::new()),
-            output_result: IrqSafeSpinLock::new(None),
-            raw_result: IrqSafeSpinLock::new(None),
-            get_reply: IrqSafeSpinLock::new(Vec::new()),
+            outputs: SharedRegistryLock::new(Vec::new()),
+            requests: SharedRegistryLock::new(Vec::new()),
+            output_result: SharedRegistryLock::new(None),
+            raw_result: SharedRegistryLock::new(None),
+            get_reply: SharedRegistryLock::new(Vec::new()),
         }
     }
 }
@@ -152,7 +152,7 @@ fn now<F: Future>(f: F) -> Option<F::Output> {
 
 /// A fake user address space: `[BASE, BASE + len)` is mapped.
 struct User {
-    bytes: IrqSafeSpinLock<Vec<u8>>,
+    bytes: SharedRegistryLock<Vec<u8>>,
 }
 
 const BASE: u64 = 0x10_0000;
@@ -161,7 +161,7 @@ const BAD: u64 = 0x10;
 impl User {
     fn new(len: usize) -> Self {
         Self {
-            bytes: IrqSafeSpinLock::new(vec![0; len]),
+            bytes: SharedRegistryLock::new(vec![0; len]),
         }
     }
     fn range(&self, address: u64, len: usize) -> Result<core::ops::Range<usize>, FsError> {

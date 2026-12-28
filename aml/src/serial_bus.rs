@@ -26,7 +26,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::acpi_scan::{AcpiDevice, BusType, ACPI_DT_NAMESPACE_HID, ACPI_VIDEO_HID};
 use crate::resource::ResourceItem;
@@ -263,7 +263,7 @@ pub enum SerialBusKind {
 
 pub(crate) type Marks = Vec<(String, SerialBusKind)>;
 
-static ENUMERATED: IrqSafeSpinLock<Marks> = IrqSafeSpinLock::new(Vec::new());
+static ENUMERATED: SharedRegistryLock<Marks> = SharedRegistryLock::new(Vec::new());
 
 /// Test-only: replace the marks, returning the old ones.
 #[cfg(feature = "kernel-test")]

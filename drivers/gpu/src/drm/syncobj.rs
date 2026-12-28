@@ -53,7 +53,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_filesystem::FsFuture;
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 // ── Errors ─────────────────────────────────────────────────────────────
 
@@ -303,7 +303,7 @@ pub struct FenceChain {
     /// The fence this point waits for.
     fence: Arc<dyn DmaFence>,
     /// The previous payload, unlinked once signalled (`chain->prev`).
-    prev: IrqSafeSpinLock<Option<Arc<dyn DmaFence>>>,
+    prev: SharedRegistryLock<Option<Arc<dyn DmaFence>>>,
 }
 
 impl FenceChain {
@@ -329,7 +329,7 @@ impl FenceChain {
             prev_seqno,
             context,
             fence,
-            prev: IrqSafeSpinLock::new(prev),
+            prev: SharedRegistryLock::new(prev),
         })
     }
 
@@ -724,7 +724,7 @@ pub fn from_drm_leaves(leaves: Vec<Arc<dyn narf_filesystem::DrmFence>>) -> Arc<d
 /// Shared by every handle and syncobj fd that names it.
 #[derive(Debug)]
 pub struct SyncObjCore {
-    payload: IrqSafeSpinLock<Payload>,
+    payload: SharedRegistryLock<Payload>,
 }
 
 #[derive(Debug)]
@@ -750,7 +750,7 @@ impl SyncObjCore {
     /// A new object with `fence` as its payload.
     pub fn new(fence: Option<Arc<dyn DmaFence>>) -> Arc<Self> {
         Arc::new(SyncObjCore {
-            payload: IrqSafeSpinLock::new(Payload {
+            payload: SharedRegistryLock::new(Payload {
                 eventfds: Default::default(),
                 fence,
                 change: None,

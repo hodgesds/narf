@@ -48,7 +48,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_console::klog;
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::narf_time::{cycles_to_ns, now_cycles, ns_to_cycles};
 use narf_scheduler::{spawn_with_spec, Affinity, CpuId, TaskSpec};
 
@@ -246,8 +246,8 @@ where
     PHASE.store(phase(generation, ARMED), Ordering::Release);
     let ready = Arc::new(AtomicUsize::new(0));
     let done = Arc::new(AtomicUsize::new(0));
-    let results: Arc<IrqSafeSpinLock<Vec<Option<O>>>> =
-        Arc::new(IrqSafeSpinLock::new((0..n).map(|_| None).collect()));
+    let results: Arc<SharedRegistryLock<Vec<Option<O>>>> =
+        Arc::new(SharedRegistryLock::new((0..n).map(|_| None).collect()));
 
     let mut leader_args = args.remove(0);
     for (i, mut a) in args.into_iter().enumerate() {
@@ -896,8 +896,8 @@ struct RingFrame {
 /// One transmit ring per worker. Frames are routed by flow, not by the CPU
 /// that sent them, so an ACK emitted from a timer on another CPU still lands
 /// in its connection's ring.
-static HAIRPIN_RING: [IrqSafeSpinLock<VecDeque<RingFrame>>; MAX_WORKERS] =
-    [const { IrqSafeSpinLock::new(VecDeque::new()) }; MAX_WORKERS];
+static HAIRPIN_RING: [SharedRegistryLock<VecDeque<RingFrame>>; MAX_WORKERS] =
+    [const { SharedRegistryLock::new(VecDeque::new()) }; MAX_WORKERS];
 static HAIRPIN_TX: [TxCounters; MAX_WORKERS] = [const { TxCounters::new() }; MAX_WORKERS];
 /// Descriptors per ring in the current experiment.
 static HAIRPIN_RING_SIZE: AtomicUsize = AtomicUsize::new(256);

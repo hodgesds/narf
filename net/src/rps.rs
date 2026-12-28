@@ -56,7 +56,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use core::task::Waker;
 
 use narf_lib::cpumask::{CpuMask, CPU_MASK_WORDS};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::iface::{DevUid, NetIfaceSnapshot};
 
@@ -287,11 +287,11 @@ struct RxQueue {
 }
 
 /// The receive queues by device and number.
-static QUEUES: IrqSafeSpinLock<BTreeMap<(DevUid, u16), RxQueue>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static QUEUES: SharedRegistryLock<BTreeMap<(DevUid, u16), RxQueue>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// `rps_sock_flow_table->ents` (length a power of two); `None` = no table.
-static SOCK_FLOW: IrqSafeSpinLock<Option<Vec<u32>>> = IrqSafeSpinLock::new(None);
+static SOCK_FLOW: SharedRegistryLock<Option<Vec<u32>>> = SharedRegistryLock::new(None);
 /// `rps_needed`: maps installed plus the global table.
 static RPS_NEEDED: AtomicUsize = AtomicUsize::new(0);
 /// `rfs_needed`: the global table is installed.
@@ -528,8 +528,8 @@ pub fn sock_rps_delete_flow(hash: u32) {
 // ── RX queue lifetime (`rx_queue_add_kobject` / `rx_queue_release`) ─────
 
 /// `net->core.rps_default_mask` per namespace (`None` = never written).
-static DEFAULT_MASK: IrqSafeSpinLock<BTreeMap<u64, CpuMask>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static DEFAULT_MASK: SharedRegistryLock<BTreeMap<u64, CpuMask>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// `/proc/sys/net/core/rps_default_mask` read (`dump_cpumask` of the mask,
 /// or `cpu_none_mask` before one was written).
@@ -689,8 +689,8 @@ pub trait RxFlowSteer: Send + Sync {
 }
 
 /// `dev->rx_cpu_rmap` / `netdev_ops->ndo_rx_flow_steer` by device.
-static FLOW_STEER: IrqSafeSpinLock<BTreeMap<DevUid, alloc::sync::Arc<dyn RxFlowSteer>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static FLOW_STEER: SharedRegistryLock<BTreeMap<DevUid, alloc::sync::Arc<dyn RxFlowSteer>>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Register (or with `None` remove, `free_irq_cpu_rmap`) the accelerated-RFS
 /// hooks of device `dev`.
@@ -922,8 +922,8 @@ struct BacklogSkb {
 /// `softnet_data->input_pkt_queue` per CPU, its waker, and whether its
 /// backlog task runs.
 struct Backlog {
-    queue: IrqSafeSpinLock<VecDeque<BacklogSkb>>,
-    waker: IrqSafeSpinLock<Option<Waker>>,
+    queue: SharedRegistryLock<VecDeque<BacklogSkb>>,
+    waker: SharedRegistryLock<Option<Waker>>,
     spawned: AtomicBool,
     /// `sd->drop_counters` (`/proc/net/softnet_stat` column 2).
     dropped: AtomicU64,
@@ -932,18 +932,18 @@ struct Backlog {
     /// `sd->received_rps`: RPS IPIs this CPU took (`rps_trigger_softirq`).
     received_rps: AtomicU64,
     /// `sd->flow_limit` (`flow_limit_cpu_bitmap`).
-    flow_limit: IrqSafeSpinLock<Option<alloc::boxed::Box<SdFlowLimit>>>,
+    flow_limit: SharedRegistryLock<Option<alloc::boxed::Box<SdFlowLimit>>>,
 }
 
 static BACKLOGS: [Backlog; MAX_CPUS] = [const {
     Backlog {
-        queue: IrqSafeSpinLock::new(VecDeque::new()),
-        waker: IrqSafeSpinLock::new(None),
+        queue: SharedRegistryLock::new(VecDeque::new()),
+        waker: SharedRegistryLock::new(None),
         spawned: AtomicBool::new(false),
         dropped: AtomicU64::new(0),
         processed: AtomicU64::new(0),
         received_rps: AtomicU64::new(0),
-        flow_limit: IrqSafeSpinLock::new(None),
+        flow_limit: SharedRegistryLock::new(None),
     }
 }; MAX_CPUS];
 

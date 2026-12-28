@@ -40,7 +40,7 @@ use core::{
 };
 use narf_bus::{BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 
 const RING: u64 = 256 * 1024; // linux: IH_RING_SIZE
 const BYTES: u64 = RING + 4096; // ring, then a writeback page
@@ -847,7 +847,7 @@ struct Table {
 /// IRQ-visible state. The handler records the interrupt and wakes one drain task.
 struct Hub {
     service: crate::amdgpu_ih::DrainWake,
-    table: IrqSafeSpinLock<Table>,
+    table: SharedRegistryLock<Table>,
     closed: AtomicU8,
     pending: AtomicBool,
     vector: AtomicU16,
@@ -874,7 +874,7 @@ impl Hub {
     fn new() -> Self {
         Self {
             service: crate::amdgpu_ih::DrainWake::new(),
-            table: IrqSafeSpinLock::new(Table::default()),
+            table: SharedRegistryLock::new(Table::default()),
             closed: AtomicU8::new(0),
             pending: AtomicBool::new(false),
             vector: AtomicU16::new(NO_VECTOR),
@@ -1021,7 +1021,7 @@ trait Port: Send + Sync {
 }
 struct Shared<I: Io> {
     hub: Hub,
-    engine: Mutex<Engine<I>>,
+    engine: SharedMutex<Engine<I>>,
 }
 impl<I: Io> Shared<I> {
     /// `navi10_ih_hw_fini` for an s0ix suspend (`Ih::suspend`): the ring
@@ -1574,7 +1574,7 @@ impl Ih {
         Ok(Self {
             shared: Arc::new(Shared {
                 hub: Hub::new(),
-                engine: Mutex::new(engine),
+                engine: SharedMutex::new(engine),
             }),
             device,
             authority,

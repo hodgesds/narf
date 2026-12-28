@@ -29,7 +29,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::netlink_dump::behind;
 use crate::pkt_ipv6::{
@@ -222,7 +222,7 @@ struct NeighUpdate {
     create: bool,
 }
 
-static NEIGH: IrqSafeSpinLock<Vec<NamespacedNeigh>> = IrqSafeSpinLock::new(Vec::new());
+static NEIGH: SharedRegistryLock<Vec<NamespacedNeigh>> = SharedRegistryLock::new(Vec::new());
 
 fn now_ns() -> u64 {
     narf_scheduler::narf_time::monotonic_ns()
@@ -609,7 +609,7 @@ struct NamespacedRouter {
     router: DefaultRouter,
 }
 
-static ROUTERS: IrqSafeSpinLock<Vec<NamespacedRouter>> = IrqSafeSpinLock::new(Vec::new());
+static ROUTERS: SharedRegistryLock<Vec<NamespacedRouter>> = SharedRegistryLock::new(Vec::new());
 
 pub fn routers() -> Vec<DefaultRouter> {
     routers_in(0)

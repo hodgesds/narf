@@ -25,7 +25,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering}
 use core::task::{Context, Poll, Waker};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_time::timer::{jiffies, HZ};
 
 use crate::page_cache::{self, FileFolio, FileMapping, PageCache, WritebackFolio, PAGE_SIZE};
@@ -92,14 +92,14 @@ fn wait_until(ns: u64, mut done: impl FnMut() -> bool) -> bool {
 /// What one peer run in `smoke_writeback_mkclean_seen_by_second_cpu`
 /// reports back to the driving CPU.
 struct MkcleanPeer {
-    failed: IrqSafeSpinLock<Option<&'static str>>,
+    failed: SharedRegistryLock<Option<&'static str>>,
     done: AtomicBool,
 }
 
 impl MkcleanPeer {
     fn new() -> Self {
         Self {
-            failed: IrqSafeSpinLock::new(None),
+            failed: SharedRegistryLock::new(None),
             done: AtomicBool::new(false),
         }
     }
@@ -115,7 +115,7 @@ impl MkcleanPeer {
 /// The device under the test filesystem.
 struct Disk {
     /// The first byte of each page that was written: `(ino, page)`.
-    pages: IrqSafeSpinLock<BTreeMap<(u64, u64), u8>>,
+    pages: SharedRegistryLock<BTreeMap<(u64, u64), u8>>,
     /// Pages written.
     writes: AtomicUsize,
     /// `->write_inode` calls.
@@ -177,7 +177,7 @@ impl Fixture {
             bdi,
             cache,
             disk: Arc::new(Disk {
-                pages: IrqSafeSpinLock::new(BTreeMap::new()),
+                pages: SharedRegistryLock::new(BTreeMap::new()),
                 writes: AtomicUsize::new(0),
                 inode_writes: AtomicUsize::new(0),
                 fail: AtomicBool::new(false),
@@ -302,7 +302,7 @@ struct GatedNode {
     /// [`GatedNode::set_gate`], which wakes a stalled pass.
     gate: AtomicU8,
     /// The pass stalled at the gate (`wait_event`'s queue entry).
-    waiter: IrqSafeSpinLock<Option<Waker>>,
+    waiter: SharedRegistryLock<Option<Waker>>,
     /// A pass has entered `writepages` (for the unregister-wait test).
     entered: AtomicBool,
 }
@@ -318,7 +318,7 @@ impl GatedNode {
                 wb,
                 disk: fx.disk.clone(),
                 gate: AtomicU8::new(0),
-                waiter: IrqSafeSpinLock::new(None),
+                waiter: SharedRegistryLock::new(None),
                 entered: AtomicBool::new(false),
             }
         })

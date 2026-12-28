@@ -25,7 +25,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::classifier::{count_xdp_tx_drop, ClassifyError, XdpProgram};
 use super::xdp_buff::XdpFrame;
@@ -201,7 +201,7 @@ struct DevXdp {
     slots: [Option<XdpSlot>; 3],
 }
 
-static DEVS: IrqSafeSpinLock<Vec<DevXdp>> = IrqSafeSpinLock::new(Vec::new());
+static DEVS: SharedRegistryLock<Vec<DevXdp>> = SharedRegistryLock::new(Vec::new());
 /// Whether any generic (`XDP_MODE_SKB`) program is attached anywhere, so the
 /// stack's RX path skips the lookup entirely when none is.
 static SKB_ANY: AtomicBool = AtomicBool::new(false);
@@ -746,7 +746,7 @@ pub fn bpf_xdp_link_update(
 /// by the syscall layer, which owns the fd table.
 pub type XdpProgFdResolver = fn(fd: i32) -> Result<Arc<dyn XdpProgram>, i32>;
 
-static FD_RESOLVER: IrqSafeSpinLock<Option<XdpProgFdResolver>> = IrqSafeSpinLock::new(None);
+static FD_RESOLVER: SharedRegistryLock<Option<XdpProgFdResolver>> = SharedRegistryLock::new(None);
 
 /// Install the [`XdpProgFdResolver`] (idempotent).
 pub fn install_prog_fd_resolver(f: XdpProgFdResolver) {

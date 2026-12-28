@@ -1045,7 +1045,7 @@ mod tests {
     // a fixture, which is what "fixture-validated" means here.
 
     use core::sync::atomic::{AtomicI64, Ordering};
-    use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::sync::SharedRegistryLock;
 
     use crate::arp_cache;
     use crate::pkt::{ETH_HDR_LEN, IPV4_HDR_LEN};
@@ -1054,14 +1054,14 @@ mod tests {
     use crate::route;
     use crate::udp_sock::{deliver as udp_deliver, RxIpMeta};
 
-    static FAKE_TX: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+    static FAKE_TX: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
     /// Server-minus-client clock offset the fixture server applies, ns.
     static FAKE_OFFSET_NS: AtomicI64 = AtomicI64::new(0);
     /// Whether the fixture server answers at all (timeout test clears it).
-    static FAKE_ANSWER: IrqSafeSpinLock<bool> = IrqSafeSpinLock::new(true);
+    static FAKE_ANSWER: SharedRegistryLock<bool> = SharedRegistryLock::new(true);
     /// Kiss code the fixture server answers with, if any: stratum 0 +
     /// this code instead of a time reply (KoD poll-round tests set it).
-    static FAKE_KOD: IrqSafeSpinLock<Option<[u8; 4]>> = IrqSafeSpinLock::new(None);
+    static FAKE_KOD: SharedRegistryLock<Option<[u8; 4]>> = SharedRegistryLock::new(None);
 
     const E2E_IFACE: &str = "sntp-e2e";
     const E2E_LOCAL: [u8; 4] = [10, 0, 9, 1];

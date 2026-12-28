@@ -32,7 +32,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::iface;
 use crate::local_ports::LocalPorts;
@@ -260,7 +260,7 @@ pub struct UdpIcmpError {
 }
 
 type UdpIcmpHook = fn(&UdpIcmpError);
-static UDP_ICMP_HOOK: IrqSafeSpinLock<Option<UdpIcmpHook>> = IrqSafeSpinLock::new(None);
+static UDP_ICMP_HOOK: SharedRegistryLock<Option<UdpIcmpHook>> = SharedRegistryLock::new(None);
 
 /// Install the userspace datagram-socket ICMP-error sink. Called once at init.
 pub fn install_udp_icmp_hook(hook: UdpIcmpHook) {
@@ -284,11 +284,11 @@ pub struct UdpSocket {
     pub net_ns_id: u64,
     pub local: SocketAddrV4,
     /// `Some` = connected mode; RX filters to this peer.
-    pub peer: IrqSafeSpinLock<Option<SocketAddrV4>>,
-    pub rx_queue: IrqSafeSpinLock<VecDeque<UdpDatagram>>,
+    pub peer: SharedRegistryLock<Option<SocketAddrV4>>,
+    pub rx_queue: SharedRegistryLock<VecDeque<UdpDatagram>>,
     /// ICMP error queue (SO_ERROR).
-    pub err_queue: IrqSafeSpinLock<VecDeque<SockError>>,
-    pub options: IrqSafeSpinLock<UdpOptions>,
+    pub err_queue: SharedRegistryLock<VecDeque<SockError>>,
+    pub options: SharedRegistryLock<UdpOptions>,
     /// `inet->inet_id`: the IP ID counter a connected socket's datagrams
     /// take (`ip_select_ident_segs`), seeded randomly by `udp_connect`.
     pub inet_id: AtomicU16,
@@ -302,10 +302,10 @@ impl UdpSocket {
         Self {
             net_ns_id,
             local,
-            peer: IrqSafeSpinLock::new(None),
-            rx_queue: IrqSafeSpinLock::new(VecDeque::new()),
-            err_queue: IrqSafeSpinLock::new(VecDeque::new()),
-            options: IrqSafeSpinLock::new(options),
+            peer: SharedRegistryLock::new(None),
+            rx_queue: SharedRegistryLock::new(VecDeque::new()),
+            err_queue: SharedRegistryLock::new(VecDeque::new()),
+            options: SharedRegistryLock::new(options),
             inet_id: AtomicU16::new(0),
             sk_rxhash: AtomicU32::new(0),
         }
@@ -338,13 +338,13 @@ const PORT_SHARDS: usize = 64;
 
 #[repr(align(64))]
 struct PortShard {
-    entries: IrqSafeSpinLock<Vec<(u16, Arc<UdpSocket>)>>,
+    entries: SharedRegistryLock<Vec<(u16, Arc<UdpSocket>)>>,
 }
 
 impl PortShard {
     const fn new() -> Self {
         Self {
-            entries: IrqSafeSpinLock::new(Vec::new()),
+            entries: SharedRegistryLock::new(Vec::new()),
         }
     }
 }
@@ -2161,7 +2161,7 @@ fn smoke_udp_broadcast_classification() -> TestResult {
 }
 kernel_test_in!("net/udp", smoke_udp_broadcast_classification);
 
-static WIRE_CAPTURE: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+static WIRE_CAPTURE: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
 
 fn wire_capture_send(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     WIRE_CAPTURE.lock().push(frame.to_vec());

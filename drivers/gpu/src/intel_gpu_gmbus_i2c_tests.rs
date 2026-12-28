@@ -13,14 +13,14 @@ use narf_drivers_i2c::smbus::SmbusOp;
 use narf_drivers_i2c::xfer::errno::ENXIO;
 use narf_drivers_i2c::{I2cBus, I2cError, I2cMsg};
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::*;
 use crate::intel_gpu_gmbus::tests::FakeGmbus;
 
 /// The fake controller behind a lock, so the adapter is `Sync`.
 #[derive(Debug)]
-struct SyncFake(IrqSafeSpinLock<FakeGmbus>);
+struct SyncFake(SharedRegistryLock<FakeGmbus>);
 
 impl MmioWindow for SyncFake {
     fn read32(&self, off: u64) -> u32 {
@@ -39,7 +39,7 @@ fn smoke_gmbus_adapter_edid_and_nak() -> TestResult {
         String::from("gmbus-test"),
         "dpb",
         PinPair::Pin2Bxt,
-        SyncFake(IrqSafeSpinLock::new(FakeGmbus::with_edid(&edid))),
+        SyncFake(SharedRegistryLock::new(FakeGmbus::with_edid(&edid))),
     );
     if adapter.adapter_name() != "i915 gmbus dpb" {
         return TestResult::Fail("adapter name must be \"i915 gmbus <pin>\"");

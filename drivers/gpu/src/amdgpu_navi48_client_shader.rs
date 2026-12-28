@@ -13,7 +13,7 @@ use crate::{amdgpu_ctx, amdgpu_gem as gem, amdgpu_uapi as uapi, amdgpu_vm as vm}
 use alloc::{vec, vec::Vec};
 use core::sync::atomic::Ordering;
 use narf_filesystem::FsError;
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 
 const VA: u64 = 0x20_0000;
 const BYTES: u64 = 8192;
@@ -44,8 +44,9 @@ struct Owned {
 // Never hold an IRQ-safe lock across an await. This async mutex retains
 // uncertain storage; a successor generation may replace it only after the
 // native full-reset/restart path has registered the replacement submitter.
-static RETAINED: Mutex<Option<Owned>> = Mutex::new(None);
-static RESULT: IrqSafeSpinLock<Option<(u64, Result<Proof, FsError>)>> = IrqSafeSpinLock::new(None);
+static RETAINED: SharedMutex<Option<Owned>> = SharedMutex::new(None);
+static RESULT: SharedRegistryLock<Option<(u64, Result<Proof, FsError>)>> =
+    SharedRegistryLock::new(None);
 pub(super) fn result(generation: u64) -> Option<Result<Proof, FsError>> {
     RESULT
         .lock()

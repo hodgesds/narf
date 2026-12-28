@@ -11,7 +11,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_bus::{BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::amdgpu::AmdGpu;
 use crate::amdgpu_discovery as ip;
@@ -86,7 +86,7 @@ struct Queues {
 /// publication. Its original rings, descriptors, EOP and all DMA writebacks
 /// stay owned until the same GPU lifetime has been reset and retired.
 pub(crate) struct Backend {
-    queues: IrqSafeSpinLock<Queues>,
+    queues: SharedRegistryLock<Queues>,
     writeback: Memory,
     bar2: MmioRegion,
     authority: Cap<BusDeviceCap, Write>,
@@ -126,7 +126,7 @@ impl Backend {
         authority: Cap<BusDeviceCap, Write>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            queues: IrqSafeSpinLock::new(Queues { gfx, compute }),
+            queues: SharedRegistryLock::new(Queues { gfx, compute }),
             writeback: writeback.into(),
             bar2,
             authority,

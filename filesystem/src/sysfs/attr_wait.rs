@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Poll, Waker};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::Kobject;
 
@@ -47,7 +47,7 @@ pub trait AttrWait: Send + Sync {
 
 type Entry = (Weak<Kobject>, &'static str, Arc<dyn AttrWait>);
 
-static WAITS: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static WAITS: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
 /// Whether any blocking attribute exists: the read fast path skips the
 /// lookup otherwise.
 static ANY: AtomicBool = AtomicBool::new(false);

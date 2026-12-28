@@ -55,7 +55,8 @@ use core::sync::atomic::{compiler_fence, Ordering};
 // PSR owners, shares this physical transport exclusion. Try-lock refuses a
 // concurrent/reentrant caller without spinning behind a polled transaction.
 // Keep the encoded request here across hardware retries.
-static AUX_TRANSACTION: narf_lib::mutex::Mutex<[u8; 20]> = narf_lib::mutex::Mutex::new([0; 20]);
+static AUX_TRANSACTION: narf_lib::mutex::SharedMutex<[u8; 20]> =
+    narf_lib::mutex::SharedMutex::new([0; 20]);
 
 use crate::dp_aux::{
     decode_response, encode_request, AuxChannel, AuxError, AuxRequest, AuxResponse,
@@ -645,7 +646,7 @@ impl<'a, M: MmioWindow + ?Sized> AuxChannel for IntelAux<'a, M> {
 /// is a sleeping wait. While it is held, every user that try-locks it
 /// ([`IntelAux::transact`]: link training, PSR, the eDP backlight owner,
 /// HDCP) gets `Deferred`, as those users already get from each other.
-pub struct AuxExclusion(#[allow(dead_code)] narf_lib::mutex::MutexGuard<'static, [u8; 20]>);
+pub struct AuxExclusion(#[allow(dead_code)] narf_lib::mutex::SharedMutexGuard<'static, [u8; 20]>);
 
 impl core::fmt::Debug for AuxExclusion {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

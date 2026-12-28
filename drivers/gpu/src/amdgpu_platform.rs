@@ -17,10 +17,10 @@ use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
 use narf_bus::BusDeviceCap;
 use narf_capabilities::{Cap, CapError, CapOp, Read, Write};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
-static BOOT_FB: IrqSafeSpinLock<Option<narf_graphics_driver::generic::GenericFb>> =
-    IrqSafeSpinLock::new(None);
+static BOOT_FB: SharedRegistryLock<Option<narf_graphics_driver::generic::GenericFb>> =
+    SharedRegistryLock::new(None);
 /// Record the physical boot framebuffer before fbdev replaces its address with
 /// a virtual mapping. Recording geometry performs no GPU access or allocation.
 pub fn record_boot_framebuffer(fb: narf_graphics_driver::generic::GenericFb) {
@@ -3141,13 +3141,14 @@ struct Display {
     /// the allowed domains to put back at resume.
     evicted: Vec<(Arc<crate::amdgpu_gem::GemObject>, u64)>,
 }
-static DISPLAY: narf_lib::mutex::Mutex<Option<Display>> = narf_lib::mutex::Mutex::new(None);
+static DISPLAY: narf_lib::mutex::SharedMutex<Option<Display>> =
+    narf_lib::mutex::SharedMutex::new(None);
 
 /// The display owner, locked for Raphael's client path
 /// (`amdgpu_rdna2_client`): the graphics coordinator lives beside the PSP
 /// session that loaded it, so a client job takes the same lock the display
 /// task holds across its bring-up and modesets.
-pub(crate) struct Graphics(narf_lib::mutex::MutexGuard<'static, Option<Display>>);
+pub(crate) struct Graphics(narf_lib::mutex::SharedMutexGuard<'static, Option<Display>>);
 impl Graphics {
     pub(crate) fn get(&mut self) -> Option<&mut crate::amdgpu_raphael_boot::ColdBoot> {
         self.0.as_mut()?.graphics.as_mut()
@@ -3196,7 +3197,7 @@ pub(crate) async fn graphics_owner() -> Graphics {
 /// I2C-over-AUX adapters and `/dev/drm_dp_aux<N>` (`amdgpu_dm_aux`): the
 /// lock the display task holds across its own AUX users (sink discovery,
 /// link training, modesets), so a userspace request queues behind them.
-pub(crate) struct AuxOwner(narf_lib::mutex::MutexGuard<'static, Option<Display>>);
+pub(crate) struct AuxOwner(narf_lib::mutex::SharedMutexGuard<'static, Option<Display>>);
 impl AuxOwner {
     /// One raw AUX request through the display's DMUB transport. `Busy`
     /// before the firmware booted and after a suspend stopped it.

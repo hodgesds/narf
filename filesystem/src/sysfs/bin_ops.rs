@@ -15,7 +15,7 @@
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::Kobject;
 use crate::FsError;
@@ -60,7 +60,7 @@ impl core::fmt::Debug for BinOps {
 
 type Entry = (Weak<Kobject>, &'static str, BinOps);
 
-static OPS: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static OPS: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
 
 /// Attach `ops` to attribute `name` of `kobj` (replacing earlier ones).
 pub fn set(kobj: &Arc<Kobject>, name: &'static str, ops: BinOps) {

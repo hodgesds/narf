@@ -22,9 +22,9 @@ use narf_filesystem::{dma_buf::DmaResvUsage, FsError};
 struct Stage {
     memory: crate::amdgpu_gart::Stage,
     /// One migration uses the window at a time.
-    access: Mutex<()>,
+    access: SharedMutex<()>,
     /// The last chunk queued through the window, cancelled waiter or not.
-    last: narf_lib::sync::IrqSafeSpinLock<Option<Arc<ClearFence>>>,
+    last: narf_lib::sync::SharedRegistryLock<Option<Arc<ClearFence>>>,
 }
 #[derive(Clone)]
 struct Mover {
@@ -44,8 +44,8 @@ pub(super) fn mover(
 ) -> Arc<dyn crate::amdgpu_gem::VramTransfer> {
     let stage = Stage {
         memory,
-        access: Mutex::new(()),
-        last: narf_lib::sync::IrqSafeSpinLock::new(None),
+        access: SharedMutex::new(()),
+        last: narf_lib::sync::SharedRegistryLock::new(None),
     };
     Arc::new(Mover {
         clearer,

@@ -12,7 +12,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::bypass::classifier::{
     self, ClassifyError, Verdict, XdpAction, XdpDevice, XdpFrame, XdpMode, XdpProgInfo, XdpProgram,
@@ -23,7 +23,7 @@ use crate::iface;
 
 const MAC: [u8; 6] = [0x02, 0, 0, 0, 0x79, 0x01];
 
-static SENT: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+static SENT: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
 
 fn capture(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     SENT.lock().push(frame.to_vec());
@@ -51,7 +51,7 @@ fn prog(id: u32, act: XdpAction) -> Arc<dyn XdpProgram> {
 
 /// A native driver recording `ndo_bpf` program ids (0: detach).
 struct ModeDev {
-    setups: IrqSafeSpinLock<Vec<u32>>,
+    setups: SharedRegistryLock<Vec<u32>>,
     features: u64,
 }
 
@@ -223,7 +223,7 @@ fn smoke_xdp_attach_flags_and_modes() -> TestResult {
     );
     // A native driver: default mode DRV, the stack no longer runs it.
     let dev = Arc::new(ModeDev {
-        setups: IrqSafeSpinLock::new(Vec::new()),
+        setups: SharedRegistryLock::new(Vec::new()),
         features: classifier::NETDEV_XDP_ACT_BASIC,
     });
     let _ = classifier::register_xdp_device(IF, dev.clone());
@@ -404,7 +404,7 @@ fn smoke_netdev_genl_dev_get() -> TestResult {
     let _ = classifier::register_xdp_device(
         IF,
         Arc::new(ModeDev {
-            setups: IrqSafeSpinLock::new(Vec::new()),
+            setups: SharedRegistryLock::new(Vec::new()),
             features: 0x67,
         }),
     );

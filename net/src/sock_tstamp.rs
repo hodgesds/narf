@@ -43,7 +43,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 // ── uapi (include/uapi/linux/net_tstamp.h, errqueue.h, asm-generic/socket.h)
 
@@ -1022,8 +1022,8 @@ pub fn now_real_ns() -> i64 {
 
 static NEXT_TIMESTAMP: AtomicU64 = AtomicU64::new(1 << 63);
 /// Requests whose driver may name them by cookie: `(cookie, clone)`.
-static TX_TIMESTAMPS: IrqSafeSpinLock<Vec<(u64, Arc<TxSkbClone>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static TX_TIMESTAMPS: SharedRegistryLock<Vec<(u64, Arc<TxSkbClone>)>> =
+    SharedRegistryLock::new(Vec::new());
 /// Hardware requests in flight at once (frames in rings and qdiscs).
 const TX_TIMESTAMPS_MAX: usize = 1024;
 
@@ -1678,7 +1678,7 @@ struct MiiEntry {
 }
 
 /// `dev->phydev->mii_ts` by device.
-static MII_TIMESTAMPERS: IrqSafeSpinLock<Vec<MiiEntry>> = IrqSafeSpinLock::new(Vec::new());
+static MII_TIMESTAMPERS: SharedRegistryLock<Vec<MiiEntry>> = SharedRegistryLock::new(Vec::new());
 /// Registered timestampers: the per-frame hooks cost one load without any.
 static MII_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -1773,7 +1773,7 @@ pub fn skb_defer_rx_timestamp(dev: &str, frame: &[u8], meta: &crate::RxMeta) -> 
 /// The receive entry a deferred frame re-enters (`netif_rx`): device name,
 /// frame, metadata. Installed by the receive core.
 type RxReinject = fn(&str, &mut [u8], &crate::RxMeta);
-static RX_REINJECT: IrqSafeSpinLock<Option<RxReinject>> = IrqSafeSpinLock::new(None);
+static RX_REINJECT: SharedRegistryLock<Option<RxReinject>> = SharedRegistryLock::new(None);
 
 /// Install the `netif_rx` a PHY's returned frame takes.
 pub fn install_rx_reinject(f: RxReinject) {

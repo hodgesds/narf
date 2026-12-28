@@ -26,7 +26,7 @@ struct Fixture {
     mode: ModeState,
     // Drop BO ownership before the BAR bytes they can still access.
     gem: GemState,
-    objects: narf_lib::sync::IrqSafeSpinLock<Vec<Arc<GemObject>>>,
+    objects: narf_lib::sync::SharedRegistryLock<Vec<Arc<GemObject>>>,
     _bar: Vec<u8>,
 }
 impl Fixture {
@@ -82,7 +82,7 @@ impl Fixture {
             index,
             mode,
             gem: GemState::for_card(index),
-            objects: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+            objects: narf_lib::sync::SharedRegistryLock::new(Vec::new()),
             _bar: bar,
         })
     }

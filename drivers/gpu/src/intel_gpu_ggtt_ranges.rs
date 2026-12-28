@@ -8,12 +8,12 @@
 //! owner's lifetime; this module does not claim a display TLB invalidation.
 use alloc::{sync::Arc, vec::Vec};
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 const MIB: u64 = 1024 * 1024;
 const DSB_START: u64 = 144 * MIB;
 const DSB_END: u64 = 160 * MIB;
-static CARDS: IrqSafeSpinLock<Vec<(u64, Arc<Ledger>)>> = IrqSafeSpinLock::new(Vec::new());
+static CARDS: SharedRegistryLock<Vec<(u64, Arc<Ledger>)>> = SharedRegistryLock::new(Vec::new());
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Kind {
     Console(u8),
@@ -26,7 +26,7 @@ pub(crate) enum Kind {
 #[derive(Debug)]
 pub(crate) struct Ledger {
     capacity: u64,
-    live: IrqSafeSpinLock<Vec<(u64, u64)>>,
+    live: SharedRegistryLock<Vec<(u64, u64)>>,
 }
 impl Ledger {
     pub(crate) fn for_bar(key: u64, bar_len: u64) -> Result<Arc<Self>, FsError> {
@@ -44,7 +44,7 @@ impl Ledger {
         }
         let ledger = Arc::new(Self {
             capacity,
-            live: IrqSafeSpinLock::new(Vec::new()),
+            live: SharedRegistryLock::new(Vec::new()),
         });
         cards.push((key, ledger.clone()));
         Ok(ledger)

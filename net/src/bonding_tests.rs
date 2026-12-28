@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::bonding;
 use crate::iface;
@@ -41,11 +41,11 @@ const P1: &str = "bondtp1";
 const PMAC0: [u8; 6] = [0x02, 0, 0, 0, 0xb0, 0x11];
 const PMAC1: [u8; 6] = [0x02, 0, 0, 0, 0xb0, 0x12];
 
-type Tx = IrqSafeSpinLock<Vec<Vec<u8>>>;
-static TX0: Tx = IrqSafeSpinLock::new(Vec::new());
-static TX1: Tx = IrqSafeSpinLock::new(Vec::new());
-static PTX0: Tx = IrqSafeSpinLock::new(Vec::new());
-static PTX1: Tx = IrqSafeSpinLock::new(Vec::new());
+type Tx = SharedRegistryLock<Vec<Vec<u8>>>;
+static TX0: Tx = SharedRegistryLock::new(Vec::new());
+static TX1: Tx = SharedRegistryLock::new(Vec::new());
+static PTX0: Tx = SharedRegistryLock::new(Vec::new());
+static PTX1: Tx = SharedRegistryLock::new(Vec::new());
 
 fn capture0(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     TX0.lock().push(frame.to_vec());
@@ -663,7 +663,8 @@ kernel_test_in!("net/bonding", smoke_bond_masters_sysfs);
 /// VID 100 on a slave reaches `bondt0.100`, and never counts as untagged
 /// traffic of the bond's own stack; an 802.1ad tag keeps its protocol.
 fn smoke_bond_tagged_frame_reaches_vlan() -> TestResult {
-    static SEEN: IrqSafeSpinLock<Vec<(Option<u16>, [u8; 2])>> = IrqSafeSpinLock::new(Vec::new());
+    static SEEN: SharedRegistryLock<Vec<(Option<u16>, [u8; 2])>> =
+        SharedRegistryLock::new(Vec::new());
     fn spy(
         _dev: &iface::NetIfaceSnapshot,
         frame: &mut [u8],
@@ -1218,7 +1219,7 @@ kernel_test_in!("net/bonding", smoke_bond_packets_per_slave);
 /// `peer_notif_delay` apart, and never on the old one.
 fn smoke_bond_failover_announces_address() -> TestResult {
     const ADDR: [u8; 4] = [192, 0, 2, 77];
-    fn announced(tx: &IrqSafeSpinLock<Vec<Vec<u8>>>) -> usize {
+    fn announced(tx: &SharedRegistryLock<Vec<Vec<u8>>>) -> usize {
         // An ARP request whose sender and target are the address.
         tx.lock()
             .iter()
@@ -2261,7 +2262,7 @@ fn smoke_bond_balance_tlb() -> TestResult {
 kernel_test_in!("net/bonding", smoke_bond_balance_tlb);
 
 /// The address the hardware of [`NotesMac`] was given last.
-static HW_MAC: IrqSafeSpinLock<[u8; 6]> = IrqSafeSpinLock::new([0; 6]);
+static HW_MAC: SharedRegistryLock<[u8; 6]> = SharedRegistryLock::new([0; 6]);
 
 #[derive(Debug)]
 struct NotesMac;
@@ -2842,7 +2843,7 @@ fn smoke_bond_link_messages() -> TestResult {
     use crate::netlink_route::{self, IFLA_EVENT, RTM_NEWLINK};
     const VLAN: &str = "bondt0.101";
     // The device and the event of each message; 0 for none.
-    static SEEN: IrqSafeSpinLock<Vec<(&'static str, u8)>> = IrqSafeSpinLock::new(Vec::new());
+    static SEEN: SharedRegistryLock<Vec<(&'static str, u8)>> = SharedRegistryLock::new(Vec::new());
     fn sink(_net_ns_id: u64, _group_mask: u32, message: &[u8]) {
         let kind = u16::from_ne_bytes([message[4], message[5]]);
         let about = |name: &str| {

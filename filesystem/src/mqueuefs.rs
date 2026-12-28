@@ -18,7 +18,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::{
     posix_access_ok, AccessRequest, Accessor, DirEntry, DirOps, FileOps, FileOwner, FileType,
@@ -191,7 +191,7 @@ struct Queue {
     mode: u16,
     maxmsg: i64,
     msgsize: i64,
-    state: IrqSafeSpinLock<QueueState>,
+    state: SharedRegistryLock<QueueState>,
     /// Durable per-fd readiness cell (see `narf_lib::readiness`) — the migration
     /// target that gives a poll/epoll parked on an mqd a TARGETED wake instead
     /// of the `notify(0)` herd + ~10 ms backstop. POLL_IN when the queue holds a
@@ -214,7 +214,7 @@ impl Queue {
             mode,
             maxmsg: attr.maxmsg,
             msgsize: attr.msgsize,
-            state: IrqSafeSpinLock::new(QueueState {
+            state: SharedRegistryLock::new(QueueState {
                 messages: Vec::new(),
                 queued_bytes: 0,
                 notification: None,
@@ -385,7 +385,7 @@ impl Registry {
     }
 }
 
-static REGISTRY: IrqSafeSpinLock<Option<Registry>> = IrqSafeSpinLock::new(None);
+static REGISTRY: SharedRegistryLock<Option<Registry>> = SharedRegistryLock::new(None);
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     let mut guard = REGISTRY.lock();

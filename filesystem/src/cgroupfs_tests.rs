@@ -2273,8 +2273,8 @@ kernel_test_in!(
 // must be denied without invoking it; future scoped OOM belongs in a memcg
 // worker after targeted reclaim makes no progress.
 #[cfg(feature = "cgroup-memory")]
-static SCOPED_OOM_PIDS: narf_lib::sync::IrqSafeSpinLock<Option<alloc::vec::Vec<u64>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static SCOPED_OOM_PIDS: narf_lib::sync::SharedRegistryLock<Option<alloc::vec::Vec<u64>>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 #[cfg(feature = "cgroup-memory")]
 struct ScopeRecordingOomKiller;
@@ -5066,8 +5066,9 @@ kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_swap_out_and_in);
 /// Anonymous memory for the reclaim tests: user frames that a pass of reclaim
 /// for a cgroup may take, first in first out.
 #[cfg(feature = "cgroup-memory")]
-static MEMCG_TEST_FRAMES: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<narf_memory::PhysFrame>> =
-    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static MEMCG_TEST_FRAMES: narf_lib::sync::SharedRegistryLock<
+    alloc::vec::Vec<narf_memory::PhysFrame>,
+> = narf_lib::sync::SharedRegistryLock::new(alloc::vec::Vec::new());
 
 #[cfg(feature = "cgroup-memory")]
 struct FrameReclaimer;
@@ -5826,8 +5827,8 @@ kernel_test_in!(
 // process's other threads running. Moves into and out of a frozen cgroup
 // freeze and thaw the moved thread, and a nested `cgroup.freeze` keeps its
 // subtree frozen when an ancestor thaws.
-static FREEZE_CALLS: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u64, bool)>> =
-    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static FREEZE_CALLS: narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<(u64, bool)>> =
+    narf_lib::sync::SharedRegistryLock::new(alloc::vec::Vec::new());
 
 fn record_freeze(tid: u64, freeze: bool) {
     // Only this smoke's ids: a real process frozen meanwhile is not ours.

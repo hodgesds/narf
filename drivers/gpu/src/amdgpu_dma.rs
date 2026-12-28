@@ -11,9 +11,9 @@
 
 use narf_bus::{BusAddr, BusDevice};
 use narf_io::{DmaBuffer, DmaDevice, IoError};
-use narf_lib::{id::DomainId, sync::IrqSafeSpinLock};
+use narf_lib::{id::DomainId, sync::SharedRegistryLock};
 
-static DEVICE: IrqSafeSpinLock<Option<(BusAddr, DmaDevice)>> = IrqSafeSpinLock::new(None);
+static DEVICE: SharedRegistryLock<Option<(BusAddr, DmaDevice)>> = SharedRegistryLock::new(None);
 const DMA_MASK: u64 = (1 << 44) - 1;
 
 pub(crate) fn configure(device: &BusDevice) -> Result<(), IoError> {

@@ -18,8 +18,8 @@ use core::any::Any;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use narf_lib::mutex::{Mutex, MutexGuard};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::mutex::{SharedMutex, SharedMutexGuard};
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::overlay_access::{LayerAccess, OverlayMounter, XATTR_NAME_CAPS};
 use crate::overlay_redirect::{parse_redirect, Redirect, REDIRECT_MAX};
@@ -181,7 +181,7 @@ struct OverlayMount {
     /// Held while a directory is copied up or a name is created, renamed or
     /// removed, so none of them sees a name, or an [`UpperDir`]'s place in the
     /// tree, change under it.
-    layout: Mutex<()>,
+    layout: SharedMutex<()>,
     /// Odd while names change ([`Changing`]). A lookup reads several layers,
     /// so one that saw this change in between starts again: what it found may
     /// be half of a rename. A finished copy-up counts as a change as well: a
@@ -192,7 +192,7 @@ struct OverlayMount {
     /// The lower regular files that were copied up and are still held, by the
     /// key of the copy: Linux's inode hash, which a lookup of the copy by any
     /// name finds the `ovl_inode` in (`ovl_get_inode`).
-    copies: IrqSafeSpinLock<BTreeMap<InodeKey, Weak<OverlayFile>>>,
+    copies: SharedRegistryLock<BTreeMap<InodeKey, Weak<OverlayFile>>>,
     /// Whether there was one yet. Until then a lookup takes no lock.
     has_copies: AtomicBool,
     /// Asked before anything is looked up, read or changed in a layer.
@@ -428,14 +428,14 @@ enum Place {
 /// old name.
 struct UpperDir {
     mount: Arc<OverlayMount>,
-    dir: IrqSafeSpinLock<Option<Arc<dyn DirOps>>>,
+    dir: SharedRegistryLock<Option<Arc<dyn DirOps>>>,
     lower_metadata: Option<Arc<dyn DirOps>>,
-    place: IrqSafeSpinLock<Place>,
+    place: SharedRegistryLock<Place>,
     /// The redirect stored on `dir` (`ovl_dentry_get_redirect`).
-    redirect: IrqSafeSpinLock<Option<Redirect>>,
-    children: IrqSafeSpinLock<BTreeMap<String, Weak<UpperDir>>>,
+    redirect: SharedRegistryLock<Option<Redirect>>,
+    children: SharedRegistryLock<BTreeMap<String, Weak<UpperDir>>>,
     /// The lower files looked up here that are still held.
-    files: IrqSafeSpinLock<BTreeMap<String, Weak<OverlayFile>>>,
+    files: SharedRegistryLock<BTreeMap<String, Weak<OverlayFile>>>,
 }
 
 impl UpperDir {
@@ -448,12 +448,12 @@ impl UpperDir {
     ) -> Arc<Self> {
         Arc::new(Self {
             mount,
-            dir: IrqSafeSpinLock::new(dir),
+            dir: SharedRegistryLock::new(dir),
             lower_metadata,
-            place: IrqSafeSpinLock::new(place),
-            redirect: IrqSafeSpinLock::new(redirect),
-            children: IrqSafeSpinLock::new(BTreeMap::new()),
-            files: IrqSafeSpinLock::new(BTreeMap::new()),
+            place: SharedRegistryLock::new(place),
+            redirect: SharedRegistryLock::new(redirect),
+            children: SharedRegistryLock::new(BTreeMap::new()),
+            files: SharedRegistryLock::new(BTreeMap::new()),
         })
     }
 
@@ -775,7 +775,7 @@ impl Drop for UpperDir {
 
 /// Remove the entry of something being dropped from its directory's table,
 /// unless the name has been given to something else.
-fn forget_dropped<K, Q, T>(table: &IrqSafeSpinLock<BTreeMap<K, Weak<T>>>, name: &Q)
+fn forget_dropped<K, Q, T>(table: &SharedRegistryLock<BTreeMap<K, Weak<T>>>, name: &Q)
 where
     K: Ord + core::borrow::Borrow<Q>,
     Q: Ord + ?Sized,
@@ -952,7 +952,7 @@ pub struct OverlayFs {
     pinned: Vec<Arc<dyn FsInstance>>,
     /// The superblocks that the layers are on (`clone_private_mount`): an
     /// unmount of one goes ahead, and the overlay has it until its own.
-    layer_mounts: IrqSafeSpinLock<Vec<Arc<crate::SuperActive>>>,
+    layer_mounts: SharedRegistryLock<Vec<Arc<crate::SuperActive>>>,
 }
 
 impl fmt::Debug for OverlayFs {
@@ -1000,7 +1000,7 @@ impl OverlayFs {
             mount,
             root_upper,
             pinned: Vec::new(),
-            layer_mounts: IrqSafeSpinLock::new(Vec::new()),
+            layer_mounts: SharedRegistryLock::new(Vec::new()),
         }
     }
 
@@ -1018,10 +1018,10 @@ impl OverlayFs {
             admitted,
             upper: upper.clone(),
             root_lowers,
-            layout: Mutex::new(()),
+            layout: SharedMutex::new(()),
             changes: AtomicU64::new(0),
             unnamed: AtomicU64::new(0),
-            copies: IrqSafeSpinLock::new(BTreeMap::new()),
+            copies: SharedRegistryLock::new(BTreeMap::new()),
             has_copies: AtomicBool::new(false),
             access,
         });
@@ -1060,7 +1060,7 @@ impl OverlayFs {
 
     /// Keep the superblocks of the layers active for as long as this overlay.
     pub fn on_mounts(mut self, layers: Vec<Arc<crate::SuperActive>>) -> Self {
-        self.layer_mounts = IrqSafeSpinLock::new(layers);
+        self.layer_mounts = SharedRegistryLock::new(layers);
         self
     }
 }
@@ -1141,7 +1141,7 @@ struct NewName<'a> {
     /// Set where a whiteout is involved. Without one a lookup finds nothing,
     /// or what was made, and need not wait.
     changing: Option<Changing<'a>>,
-    _layout: MutexGuard<'a, ()>,
+    _layout: SharedMutexGuard<'a, ()>,
     /// The upper directory to make it in.
     upper: Arc<dyn DirOps>,
 }
@@ -2804,17 +2804,17 @@ struct OverlayFile {
     mount: Arc<OverlayMount>,
     /// The directory and name a copy-up puts it at; `None` once that name was
     /// removed, moved or replaced.
-    place: IrqSafeSpinLock<Option<(Arc<UpperDir>, String)>>,
+    place: SharedRegistryLock<Option<(Arc<UpperDir>, String)>>,
     lower: Arc<dyn FileOps>,
     /// What the file is told by if its inode is not the metacopy's.
     key: InodeKey,
     /// The upper file that has the metadata, and gets the data when the file
     /// is copied up (`metacopy=on`).
     metacopy: Option<Arc<dyn FileOps>>,
-    upper_file: IrqSafeSpinLock<Option<Arc<dyn FileOps>>>,
+    upper_file: SharedRegistryLock<Option<Arc<dyn FileOps>>>,
     /// Held while the file is copied up, and while its name is taken away.
     /// `layout` is never waited for under it.
-    copying: Mutex<()>,
+    copying: SharedMutex<()>,
 }
 
 impl fmt::Debug for OverlayFile {
@@ -2848,12 +2848,12 @@ impl OverlayFile {
         Arc::new_cyclic(|this| Self {
             this: Weak::clone(this),
             mount: Arc::clone(&place.0.mount),
-            place: IrqSafeSpinLock::new(Some(place)),
+            place: SharedRegistryLock::new(Some(place)),
             lower,
             key,
             metacopy,
-            upper_file: IrqSafeSpinLock::new(None),
-            copying: Mutex::new(()),
+            upper_file: SharedRegistryLock::new(None),
+            copying: SharedMutex::new(()),
         })
     }
 

@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::dma_buf::{dma_resv_usage_rw, DmaBufObject, DmaResvFence, DmaResvUsage};
 use narf_filesystem::{FsError, IoctlContext, MmapBacking};
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 use narf_memory::frame::{alloc_frame_above_min, free_frame, PhysFrame};
 
 const PAGE: u64 = 4096;
@@ -31,7 +31,7 @@ static NEXT_MMAP: AtomicU64 = AtomicU64::new(MMAP_BASE);
 // All reservation writers, including PRIME imports, and kernel CPU copies
 // take this gate. Poll foreign fences/identity before it; retire references
 // after it. Never retain the gate across an await or user-memory callback.
-static RESERVATIONS: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+static RESERVATIONS: SharedRegistryLock<()> = SharedRegistryLock::new(());
 
 #[path = "intel_gpu_cpu_mapping.rs"]
 pub(crate) mod cpu_mapping;
@@ -69,7 +69,7 @@ struct SuspendBackup {
 }
 
 pub struct GemPages<'a> {
-    backing: narf_lib::sync::IrqSafeSpinLockGuard<'a, GemBacking>,
+    backing: narf_lib::sync::SharedRegistryLockGuard<'a, GemBacking>,
     pins: &'a [narf_memory::address_space::UserPagePin],
     wc: Option<&'a narf_memory::pageattr::WcPages>,
     index: usize,
@@ -131,17 +131,17 @@ impl Iterator for GemPages<'_> {
 
 #[derive(Debug)]
 pub struct GemObject {
-    backing: IrqSafeSpinLock<GemBacking>,
+    backing: SharedRegistryLock<GemBacking>,
     storage: AtomicU8,
     vram_page_sz: AtomicU64,
     preferred_vram: AtomicBool,
-    migrating: Mutex<()>,
+    migrating: SharedMutex<()>,
     private_staging: bool,
     /// Requester mapping owners hold placement stable through invalidation.
     dma_pins: core::sync::atomic::AtomicU32,
     /// Opted-in pending allocation quota follows the actual BO/job graph,
     /// independently of the ioctl waiter and without a back-reference cycle.
-    pending_quota: IrqSafeSpinLock<Option<PendingCharge>>,
+    pending_quota: SharedRegistryLock<Option<PendingCharge>>,
     /// USERPTR: retained caller pages instead of owned frames. Such objects
     /// have no handle, mmap offset, CPU copy path or PRIME export.
     pins: Vec<narf_memory::address_space::UserPagePin>,
@@ -162,7 +162,7 @@ pub struct GemObject {
     /// Integrated Xe2/Xe3: the flat-CCS metadata behind these pages has been
     /// zeroed (`bo->ccs_cleared`). Held across the clear so concurrent
     /// first compressed binds run it once.
-    system_ccs: Mutex<bool>,
+    system_ccs: SharedMutex<bool>,
     /// Published VM bindings naming this object (Linux xe_bo_is_vm_bound).
     vm_binds: core::sync::atomic::AtomicU32,
     /// Purgeable state (Linux `bo->madv_purgeable` / i915 `obj->mm.madv`):
@@ -180,12 +180,12 @@ pub struct GemObject {
     read_only: bool,
     pat_index: Option<u8>,
     /// Serializes kernel CPU copies; never forms references to mapped data.
-    cpu: IrqSafeSpinLock<()>,
+    cpu: SharedRegistryLock<()>,
     /// The reservation and name every dma-buf of this object shares, and
     /// that a foreign import shares too (Linux `dma_buf->resv`).
     pub(crate) dma_buf: Arc<DmaBufObject>,
     /// Exported dma-buf attachments and their pins.
-    prime: IrqSafeSpinLock<PrimeState>,
+    prime: SharedRegistryLock<PrimeState>,
     /// DRM_XE_GEM_CREATE placed this object in VRAM only: no system
     /// placement, so `xe_bo_can_migrate(bo, XE_PL_TT)` is false.
     vram_only: AtomicBool,
@@ -307,7 +307,7 @@ impl GemObject {
             frames.push(frame);
         }
         Ok(Self {
-            backing: IrqSafeSpinLock::new(GemBacking {
+            backing: SharedRegistryLock::new(GemBacking {
                 frames,
                 vram: None,
                 ccs_backup: None,
@@ -319,17 +319,17 @@ impl GemObject {
             storage: AtomicU8::new(STORAGE_SYSTEM),
             vram_page_sz: AtomicU64::new(PAGE),
             preferred_vram: AtomicBool::new(false),
-            migrating: Mutex::new(()),
+            migrating: SharedMutex::new(()),
             private_staging: false,
             dma_pins: core::sync::atomic::AtomicU32::new(0),
-            pending_quota: IrqSafeSpinLock::new(None),
+            pending_quota: SharedRegistryLock::new(None),
             pins: Vec::new(),
             ccs: AtomicU8::new(0),
             wc: None,
             scanout: AtomicBool::new(false),
             wc_caching: AtomicBool::new(false),
             no_compression: AtomicBool::new(false),
-            system_ccs: Mutex::new(false),
+            system_ccs: SharedMutex::new(false),
             vm_binds: core::sync::atomic::AtomicU32::new(0),
             purgeable: AtomicU8::new(0),
             xe: AtomicBool::new(false),
@@ -339,9 +339,9 @@ impl GemObject {
             vm_owner: None,
             read_only: false,
             pat_index: None,
-            cpu: IrqSafeSpinLock::new(()),
+            cpu: SharedRegistryLock::new(()),
             dma_buf: Arc::new(DmaBufObject::new()),
-            prime: IrqSafeSpinLock::new(PrimeState::default()),
+            prime: SharedRegistryLock::new(PrimeState::default()),
             vram_only: AtomicBool::new(false),
             import: None,
         })
@@ -436,7 +436,7 @@ impl GemObject {
 
     /// Whether this object's flat-CCS metadata has been zeroed; see
     /// [`crate::intel_gpu_exec::prepare_system_ccs_clear`].
-    pub(crate) fn system_ccs(&self) -> &Mutex<bool> {
+    pub(crate) fn system_ccs(&self) -> &SharedMutex<bool> {
         &self.system_ccs
     }
 
@@ -862,7 +862,7 @@ impl GemObject {
         epoch: Option<u64>,
         peer2peer: bool,
         mapped_moves: bool,
-    ) -> Result<narf_lib::mutex::MutexGuard<'_, ()>, FsError> {
+    ) -> Result<narf_lib::mutex::SharedMutexGuard<'_, ()>, FsError> {
         let placement = self.migrating.lock().await;
         let pinned = self.externally_pinned() || (self.scanout() && self.is_vram());
         if !peer2peer && self.is_vram() && !pinned {
@@ -1945,12 +1945,12 @@ struct PendingTotals {
 }
 #[derive(Debug)]
 struct PendingBudget {
-    totals: IrqSafeSpinLock<PendingTotals>,
+    totals: SharedRegistryLock<PendingTotals>,
 }
 impl Default for PendingBudget {
     fn default() -> Self {
         Self {
-            totals: IrqSafeSpinLock::new(PendingTotals::default()),
+            totals: SharedRegistryLock::new(PendingTotals::default()),
         }
     }
 }
@@ -1983,8 +1983,8 @@ struct Handles {
 
 #[derive(Debug)]
 pub struct GemState {
-    handles: IrqSafeSpinLock<Handles>,
-    pending_budget: IrqSafeSpinLock<Option<Arc<PendingBudget>>>,
+    handles: SharedRegistryLock<Handles>,
+    pending_budget: SharedRegistryLock<Option<Arc<PendingBudget>>>,
 }
 
 impl Default for GemState {
@@ -1996,8 +1996,8 @@ impl Default for GemState {
 impl GemState {
     pub const fn new() -> Self {
         Self {
-            pending_budget: IrqSafeSpinLock::new(None),
-            handles: IrqSafeSpinLock::new(Handles {
+            pending_budget: SharedRegistryLock::new(None),
+            handles: SharedRegistryLock::new(Handles {
                 next: HANDLE_BASE,
                 bytes: 0,
                 objects: BTreeMap::new(),

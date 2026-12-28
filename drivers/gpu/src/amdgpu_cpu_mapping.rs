@@ -21,12 +21,13 @@
 //! a backing's own placement slot is a leaf lock.
 use super::*;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
+use narf_lib::sync::SharedRegistryLock;
 
 #[derive(Debug)]
 struct CpuBacking {
     object: Arc<GemObject>,
-    placement: IrqSafeSpinLock<Option<Arc<GemPlacement>>>,
-    frames: IrqSafeSpinLock<Vec<u64>>,
+    placement: SharedRegistryLock<Option<Arc<GemPlacement>>>,
+    frames: SharedRegistryLock<Vec<u64>>,
     owners: AtomicUsize,
     pending: AtomicUsize,
     moving: AtomicBool,
@@ -39,8 +40,8 @@ struct CpuMap {
     published: AtomicBool,
 }
 type FrameOwners = BTreeMap<u64, (Arc<CpuBacking>, usize)>;
-static FRAMES: IrqSafeSpinLock<FrameOwners> = IrqSafeSpinLock::new(BTreeMap::new());
-static BACKINGS: IrqSafeSpinLock<Vec<Weak<CpuBacking>>> = IrqSafeSpinLock::new(Vec::new());
+static FRAMES: SharedRegistryLock<FrameOwners> = SharedRegistryLock::new(BTreeMap::new());
+static BACKINGS: SharedRegistryLock<Vec<Weak<CpuBacking>>> = SharedRegistryLock::new(Vec::new());
 
 /// Retire a backing with no mapping owner and no metadata alias. `moving`,
 /// `owners` and `retired` are all decided under `FRAMES`, which `relocate` and
@@ -194,8 +195,8 @@ pub(crate) fn backing(
             None => {
                 let backing = Arc::new(CpuBacking {
                     object: object.clone(),
-                    placement: IrqSafeSpinLock::new(Some(placement.clone())),
-                    frames: IrqSafeSpinLock::new(whole.clone()),
+                    placement: SharedRegistryLock::new(Some(placement.clone())),
+                    frames: SharedRegistryLock::new(whole.clone()),
                     owners: AtomicUsize::new(0),
                     pending: AtomicUsize::new(0),
                     moving: AtomicBool::new(false),

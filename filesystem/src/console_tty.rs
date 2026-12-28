@@ -63,7 +63,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use narf_drivers_serial::uart_8250::Uart8250;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Which device a [`TtyPort`] drives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,20 +115,20 @@ impl Typed {
 /// column state and foreground process group.
 pub struct TtyPort {
     kind: PortKind,
-    termios: IrqSafeSpinLock<Option<Termios>>,
+    termios: SharedRegistryLock<Option<Termios>>,
     /// The tty's `struct winsize`. 80x24 until the framebuffer console
     /// publishes its text grid to the VT (see [`grid_changed`]). Linux
     /// reports 0x0 for a serial line it was never told the size of, and its
     /// readers then fall back to 80 columns; NARF answers 80x24 for
     /// `ttyS0`, which those readers treat the same way.
-    winsize: IrqSafeSpinLock<WinSize>,
-    discipline: IrqSafeSpinLock<LineState>,
+    winsize: SharedRegistryLock<WinSize>,
+    discipline: SharedRegistryLock<LineState>,
     /// Typed characters that no read has taken through the line discipline yet
     /// (the `tty_port`'s flip buffers). For a VT, what was pressed while the VT
     /// was in the foreground. For `ttyS0`, what [`Self::take_serial_input`] took
     /// out of the byte ring, ahead of what is in there. Empty for another UART.
-    keys: IrqSafeSpinLock<Typed>,
-    output: IrqSafeSpinLock<OutputState>,
+    keys: SharedRegistryLock<Typed>,
+    output: SharedRegistryLock<OutputState>,
     /// `atomic_write_lock`: see [`Self::write_lock`].
     writer: crate::devfs_pty::WriteLock,
     /// Foreground process group (job control), 0 when unset. Shared by every
@@ -162,11 +162,11 @@ impl TtyPort {
     const fn new(kind: PortKind) -> Self {
         Self {
             kind,
-            termios: IrqSafeSpinLock::new(None),
-            winsize: IrqSafeSpinLock::new(DEFAULT_WINSIZE),
-            discipline: IrqSafeSpinLock::new(LineState::new()),
-            keys: IrqSafeSpinLock::new(Typed::new()),
-            output: IrqSafeSpinLock::new(OutputState::new()),
+            termios: SharedRegistryLock::new(None),
+            winsize: SharedRegistryLock::new(DEFAULT_WINSIZE),
+            discipline: SharedRegistryLock::new(LineState::new()),
+            keys: SharedRegistryLock::new(Typed::new()),
+            output: SharedRegistryLock::new(OutputState::new()),
             writer: crate::devfs_pty::WriteLock::new(),
             fg_pgrp: AtomicU64::new(0),
             opens: AtomicUsize::new(0),
@@ -1130,7 +1130,7 @@ pub(crate) enum SwitchKey {
 
 /// Such keys and the VT that each was pressed on, until [`keyboard_work`] acts on
 /// them.
-static ACT_KEYS: IrqSafeSpinLock<Vec<(u32, ActKey)>> = IrqSafeSpinLock::new(Vec::new());
+static ACT_KEYS: SharedRegistryLock<Vec<(u32, ActKey)>> = SharedRegistryLock::new(Vec::new());
 
 /// What a control function in the output of `vt` asks for (installed by the userspace
 /// crate as `narf_console`'s event hook). The CPU may hold the line discipline's lock of
@@ -1322,8 +1322,8 @@ pub fn serial_port_by_index(n: u32) -> Option<&'static TtyPort> {
         .copied()
 }
 
-static SERIAL_PORTS: IrqSafeSpinLock<Option<&'static [&'static TtyPort]>> =
-    IrqSafeSpinLock::new(None);
+static SERIAL_PORTS: SharedRegistryLock<Option<&'static [&'static TtyPort]>> =
+    SharedRegistryLock::new(None);
 
 fn build_serial_ports() -> &'static [&'static TtyPort] {
     use narf_drivers_serial::registry::{self, UartFamily};
@@ -1494,7 +1494,7 @@ pub fn parse_console_config(cmdline: &str) -> ConsoleConfig {
     }
 }
 
-static CONFIG: IrqSafeSpinLock<Option<ConsoleConfig>> = IrqSafeSpinLock::new(None);
+static CONFIG: SharedRegistryLock<Option<ConsoleConfig>> = SharedRegistryLock::new(None);
 
 fn config() -> ConsoleConfig {
     let mut slot = CONFIG.lock();
@@ -1788,7 +1788,7 @@ pub fn __test_reset_raw() {
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 /// Capture sink for the output tests: what the VTs write to their screens.
-static CAPTURE: IrqSafeSpinLock<Vec<u8>> = IrqSafeSpinLock::new(Vec::new());
+static CAPTURE: SharedRegistryLock<Vec<u8>> = SharedRegistryLock::new(Vec::new());
 
 /// Have VT output go to [`CAPTURE`] for as long as the value is there.
 struct Capture((usize, usize));
@@ -2429,8 +2429,8 @@ narf_kernel_test::kernel_test_in!(
 /// the console land in plymouth's log and splash; without it plymouthd
 /// refuses to start (`EX_UNAVAILABLE`). Only writes through `/dev/console`
 /// follow it: the kernel log and the VTs are untouched, as on Linux.
-static REDIRECT: IrqSafeSpinLock<Option<alloc::sync::Arc<dyn crate::FileOps>>> =
-    IrqSafeSpinLock::new(None);
+static REDIRECT: SharedRegistryLock<Option<alloc::sync::Arc<dyn crate::FileOps>>> =
+    SharedRegistryLock::new(None);
 
 /// The current redirect target, if one is set.
 pub fn redirect() -> Option<alloc::sync::Arc<dyn crate::FileOps>> {

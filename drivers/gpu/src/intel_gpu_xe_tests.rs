@@ -11,7 +11,7 @@ use narf_filesystem::{IoctlContext, MmapBacking};
 
 struct Cpu {
     wire: User,
-    mapping: IrqSafeSpinLock<Option<MmapBacking>>,
+    mapping: SharedRegistryLock<Option<MmapBacking>>,
     fail_report: core::sync::atomic::AtomicBool,
     pin_calls: core::sync::atomic::AtomicU32,
     /// The process's VMAs: 0x4000 read/write and 0x6000 read-only. USERPTR
@@ -22,7 +22,7 @@ struct Cpu {
     /// modelling a racing munmap/remap during the pin.
     invalidate_on_pin: core::sync::atomic::AtomicU32,
     /// What `remote_mm` grabs (`None`: the context offers none).
-    remote: IrqSafeSpinLock<Option<Arc<dyn narf_filesystem::RemoteMm>>>,
+    remote: SharedRegistryLock<Option<Arc<dyn narf_filesystem::RemoteMm>>>,
 }
 /// The modelled process's pins of `pages` from `address`: each page's VMA
 /// must be readable (and writable for a write pin), and every page is the
@@ -118,12 +118,12 @@ impl Cpu {
             .unwrap();
         Self {
             wire: User::new(),
-            mapping: IrqSafeSpinLock::new(None),
+            mapping: SharedRegistryLock::new(None),
             fail_report: core::sync::atomic::AtomicBool::new(false),
             pin_calls: core::sync::atomic::AtomicU32::new(0),
             space: Arc::new(space),
             invalidate_on_pin: core::sync::atomic::AtomicU32::new(0),
-            remote: IrqSafeSpinLock::new(None),
+            remote: SharedRegistryLock::new(None),
         }
     }
     /// Offer `remote_mm`: this process's address space, every page backed
@@ -280,13 +280,13 @@ fn setup_media<M: MmioWindow, A: BootAllocator>(
     let facts = gt.device_facts().unwrap();
     assert_eq!(facts.reference_clock, 25_000_000);
     let mailbox = Arc::new(Mailbox {
-        status: IrqSafeSpinLock::new(Some(UserStatus {
+        status: SharedRegistryLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
             submission_version: gt.submission_version(),
             engines: gt.engines().unwrap(),
         })),
-        pending: IrqSafeSpinLock::new(Vec::new()),
+        pending: SharedRegistryLock::new(Vec::new()),
     });
     let info = DeviceInfo {
         device_id: match platform {

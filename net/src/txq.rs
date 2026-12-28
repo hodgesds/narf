@@ -98,7 +98,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 /// What the device reports for one transmit ring.
@@ -426,9 +426,9 @@ pub struct TxQueue {
     stopped_at: AtomicU64,
     long_stops: AtomicU64,
     long_stop_seen: AtomicU64,
-    lists: IrqSafeSpinLock<WakeLists>,
+    lists: SharedRegistryLock<WakeLists>,
     /// The queue's `pfifo_fast` qdisc.
-    qdisc: IrqSafeSpinLock<QdiscState>,
+    qdisc: SharedRegistryLock<QdiscState>,
     /// `dev_activate` / `dev_deactivate`: while deactivated the queue's qdisc
     /// is `noop_qdisc`.
     active: AtomicBool,
@@ -500,46 +500,50 @@ impl TxQueue {
             .max_frame_descs
             .saturating_mul(2)
             .clamp(stop_thrs, usable);
-        Arc::new_cyclic(|me| Self {
-            geometry,
-            stop_thrs,
-            wake_thrs,
-            stopped: AtomicBool::new(false),
-            wake_pending: AtomicBool::new(false),
-            restarts: AtomicU64::new(0),
-            busy: AtomicU64::new(0),
-            sent_bytes: AtomicU64::new(0),
-            completed_bytes: AtomicU64::new(0),
-            stopped_at: AtomicU64::new(0),
-            long_stops: AtomicU64::new(0),
-            long_stop_seen: AtomicU64::new(0),
-            lists: IrqSafeSpinLock::new(WakeLists::default()),
-            qdisc: IrqSafeSpinLock::new(QdiscState::default()),
-            active: AtomicBool::new(true),
-            qlen: AtomicU32::new(0),
-            qdisc_running: AtomicBool::new(false),
-            qdisc_missed: AtomicBool::new(false),
-            qdisc_draining: AtomicBool::new(false),
-            qdisc_sched: AtomicBool::new(false),
-            qdisc_drops: AtomicU64::new(0),
-            qdisc_requeues: AtomicU64::new(0),
-            qdisc_overlimits: AtomicU64::new(0),
-            watchdog: narf_scheduler::narf_time::hrtimer::HrTimer::new(
-                fq_watchdog_fn,
-                narf_scheduler::narf_time::hrtimer::ClockId::Monotonic,
-                narf_scheduler::narf_time::hrtimer::HrtimerMode::ABS_SOFT,
-            ),
-            qdisc_kind: core::sync::atomic::AtomicU8::new(QdiscKind::PfifoFast as u8),
-            qdisc_handle: AtomicU32::new(0),
-            fifo_limit: AtomicU32::new(0),
-            fifo_can_bypass: AtomicBool::new(false),
-            bstats_bytes: AtomicU64::new(0),
-            bstats_packets: AtomicU64::new(0),
-            backlog: AtomicU64::new(0),
-            me: me.clone(),
-            dql: crate::dql::Dql::default(),
-            uses_bql,
-            stack_xoff: AtomicBool::new(false),
+        // A queue registered from a module/driver domain is locked
+        // from syscall and DRIVER_0 TX alike: build it shared.
+        narf_lib::sync::with_shared_alloc(|| {
+            Arc::new_cyclic(|me| Self {
+                geometry,
+                stop_thrs,
+                wake_thrs,
+                stopped: AtomicBool::new(false),
+                wake_pending: AtomicBool::new(false),
+                restarts: AtomicU64::new(0),
+                busy: AtomicU64::new(0),
+                sent_bytes: AtomicU64::new(0),
+                completed_bytes: AtomicU64::new(0),
+                stopped_at: AtomicU64::new(0),
+                long_stops: AtomicU64::new(0),
+                long_stop_seen: AtomicU64::new(0),
+                lists: SharedRegistryLock::new(WakeLists::default()),
+                qdisc: SharedRegistryLock::new(QdiscState::default()),
+                active: AtomicBool::new(true),
+                qlen: AtomicU32::new(0),
+                qdisc_running: AtomicBool::new(false),
+                qdisc_missed: AtomicBool::new(false),
+                qdisc_draining: AtomicBool::new(false),
+                qdisc_sched: AtomicBool::new(false),
+                qdisc_drops: AtomicU64::new(0),
+                qdisc_requeues: AtomicU64::new(0),
+                qdisc_overlimits: AtomicU64::new(0),
+                watchdog: narf_scheduler::narf_time::hrtimer::HrTimer::new(
+                    fq_watchdog_fn,
+                    narf_scheduler::narf_time::hrtimer::ClockId::Monotonic,
+                    narf_scheduler::narf_time::hrtimer::HrtimerMode::ABS_SOFT,
+                ),
+                qdisc_kind: core::sync::atomic::AtomicU8::new(QdiscKind::PfifoFast as u8),
+                qdisc_handle: AtomicU32::new(0),
+                fifo_limit: AtomicU32::new(0),
+                fifo_can_bypass: AtomicBool::new(false),
+                bstats_bytes: AtomicU64::new(0),
+                bstats_packets: AtomicU64::new(0),
+                backlog: AtomicU64::new(0),
+                me: me.clone(),
+                dql: crate::dql::Dql::default(),
+                uses_bql,
+                stack_xoff: AtomicBool::new(false),
+            })
         })
     }
 
@@ -1721,7 +1725,7 @@ fn fq_watchdog_fn(
 pub static DEV_TX_WEIGHT: AtomicU32 = AtomicU32::new(64);
 
 /// `weight_p`, `dev_weight_rx_bias`, `dev_weight_tx_bias`.
-static DEV_WEIGHT: IrqSafeSpinLock<(u32, u32, u32)> = IrqSafeSpinLock::new((64, 1, 1));
+static DEV_WEIGHT: SharedRegistryLock<(u32, u32, u32)> = SharedRegistryLock::new((64, 1, 1));
 
 /// `(weight_p, dev_weight_rx_bias, dev_weight_tx_bias)`
 /// (`net.core.dev_weight`, `dev_weight_rx_bias`, `dev_weight_tx_bias`).
@@ -1750,13 +1754,13 @@ pub fn set_dev_weight(weight: Option<u32>, rx_bias: Option<u32>, tx_bias: Option
 /// on that CPU's high-priority workqueue pool. Raising is one queued work
 /// (`raise_softirq_irqoff`); running it takes the whole list.
 struct OutputQueue {
-    list: IrqSafeSpinLock<Vec<Arc<TxQueue>>>,
+    list: SharedRegistryLock<Vec<Arc<TxQueue>>>,
     work: WorkStruct,
 }
 
 static OUTPUT_QUEUES: [OutputQueue; MAX_CPUS] = [const {
     OutputQueue {
-        list: IrqSafeSpinLock::new(Vec::new()),
+        list: SharedRegistryLock::new(Vec::new()),
         // Built-in domain scoping (#4011 S4, census in
         // `docs/BUILTIN_DOMAIN_SCOPING.md`): `net_tx_action` runs in
         // DRIVER_0 ("net"). Audit: the path is qdisc dequeue (FRAME
@@ -1934,8 +1938,8 @@ struct RootEntry {
 /// sweep). Past the cap the record is dropped and the device
 /// reads as its default root, as an unrecorded device does.
 pub const MAX_ROOT_QDISCS: usize = 256;
-static ROOTS: IrqSafeSpinLock<[Option<RootEntry>; MAX_ROOT_QDISCS]> =
-    IrqSafeSpinLock::new([const { None }; MAX_ROOT_QDISCS]);
+static ROOTS: SharedRegistryLock<[Option<RootEntry>; MAX_ROOT_QDISCS]> =
+    SharedRegistryLock::new([const { None }; MAX_ROOT_QDISCS]);
 
 /// `dev->qdisc` of the device `driver` serves. `attach_default_qdiscs`
 /// gives a multi-queue device `mq` (handle 0) and a single-queue one its
@@ -2203,8 +2207,8 @@ pub const TX_POOL_GROW_STEP: usize = 8;
 /// shared-allocation sweep). Past the cap a pool simply does not
 /// grow this round; the next dry frame re-queues it.
 pub const MAX_POOL_GROW: usize = 256;
-static POOL_GROW: IrqSafeSpinLock<[Option<Arc<narf_io::pool::DmaPool>>; MAX_POOL_GROW]> =
-    IrqSafeSpinLock::new([const { None }; MAX_POOL_GROW]);
+static POOL_GROW: SharedRegistryLock<[Option<Arc<narf_io::pool::DmaPool>>; MAX_POOL_GROW]> =
+    SharedRegistryLock::new([const { None }; MAX_POOL_GROW]);
 // Built-in domain scoping (#4011 S4): pool growth runs in DRIVER_0
 // ("net") with the TX action it feeds. Audit: `prefill` allocates
 // coherent DMA buffers in each pool's own declared domain and parks

@@ -121,7 +121,7 @@
 //!
 //! # Thread safety
 //!
-//! The global pool and the key of each processor have an `IrqSafeSpinLock`; the
+//! The global pool and the key of each processor have an `SharedRegistryLock`; the
 //! pool's is taken inside a processor's, never the other way round. Each `fill`
 //! call locks, takes a key, and unlocks before it generates bytes.
 //! Entropy draws (which may spin in the RDSEED bounded-retry loop, and
@@ -141,7 +141,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 use zeroize::Zeroize;
 
@@ -641,7 +641,7 @@ fn fill_pool(
 
 // ── Global pool ──────────────────────────────────────────────────────────────
 
-static POOL: IrqSafeSpinLock<PoolState> = IrqSafeSpinLock::new(PoolState::uninit());
+static POOL: SharedRegistryLock<PoolState> = SharedRegistryLock::new(PoolState::uninit());
 
 /// `base_crng.generation`: another number whenever something went into the
 /// pool's key. Changed under the pool's lock.
@@ -671,7 +671,7 @@ impl CpuCrng {
     /// whether it was.
     fn draw(
         &mut self,
-        pool: &IrqSafeSpinLock<PoolState>,
+        pool: &SharedRegistryLock<PoolState>,
         generation: &AtomicU64,
         len: usize,
     ) -> (Stream, bool) {
@@ -695,13 +695,13 @@ impl CpuCrng {
 
 /// On a cache line of its own.
 #[repr(align(64))]
-struct CpuSlot(IrqSafeSpinLock<CpuCrng>);
+struct CpuSlot(SharedRegistryLock<CpuCrng>);
 
 /// Processors beyond this many share the slots.
 const CPU_SLOTS: usize = 64;
 
 static CPU_CRNGS: [CpuSlot; CPU_SLOTS] =
-    [const { CpuSlot(IrqSafeSpinLock::new(CpuCrng::new())) }; CPU_SLOTS];
+    [const { CpuSlot(SharedRegistryLock::new(CpuCrng::new())) }; CPU_SLOTS];
 
 /// `next_reseed`.
 ///
@@ -1086,7 +1086,7 @@ pub fn pm_notification(resumed: bool) {
 }
 
 /// `vmfork_chain`: whom a copy of this machine concerns.
-static VMFORK_CHAIN: IrqSafeSpinLock<Vec<fn()>> = IrqSafeSpinLock::new(Vec::new());
+static VMFORK_CHAIN: SharedRegistryLock<Vec<fn()>> = SharedRegistryLock::new(Vec::new());
 
 /// `register_random_vmfork_notifier`: have `f` called after the pool of a copied
 /// machine was seeded again.
@@ -1139,7 +1139,7 @@ pub fn fill(buf: &mut [u8]) -> bool {
 }
 
 /// The hash chain [`fill_unseeded`] answers from.
-static UNSEEDED_CHAIN: IrqSafeSpinLock<[u8; 32]> = IrqSafeSpinLock::new([0; 32]);
+static UNSEEDED_CHAIN: SharedRegistryLock<[u8; 32]> = SharedRegistryLock::new([0; 32]);
 
 /// Bytes for [`fill`] without a seed: a SHA-256 chain that takes
 /// in, for every 32 bytes, the clocks, the device timings and what the CPU's

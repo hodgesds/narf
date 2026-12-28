@@ -12,7 +12,7 @@
 //! and firmware is written for that: two methods never interleave between two
 //! of their steps, except where one waits. [`enter`] takes the lock for an
 //! evaluation. [`unlocked`] gives it up while the method sleeps, waits for a
-//! Mutex, an Event or a method mutex, or calls a region handler that is not
+//! SharedMutex, an Event or a method mutex, or calls a region handler that is not
 //! one of ACPICA's own (EC, GPIO, serial buses, IPMI, PCC), and takes it back
 //! afterwards. A nested evaluation by the owner, from inside such a handler or
 //! from a helper of the evaluator, does not wait for itself.
@@ -57,7 +57,7 @@
 //! sleeps on a stackful task.
 
 use narf_lib::readiness::WaitQueue;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::sleep_pumps::{block_nested, NestedBlock};
 use narf_scheduler::{preempt_disable, PreemptGuard};
 
@@ -88,7 +88,7 @@ struct Interpreter {
 }
 
 /// ACPICA's `ACPI_MTX_INTERPRETER`.
-static INTERPRETER: IrqSafeSpinLock<Interpreter> = IrqSafeSpinLock::new(Interpreter {
+static INTERPRETER: SharedRegistryLock<Interpreter> = SharedRegistryLock::new(Interpreter {
     owner: None,
     depth: 0,
     on_cpu: None,
@@ -248,8 +248,8 @@ struct HeldMethod {
     polled_on: Option<usize>,
 }
 
-static METHODS: IrqSafeSpinLock<crate::shared::SharedVec<HeldMethod>> =
-    IrqSafeSpinLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
+static METHODS: SharedRegistryLock<crate::shared::SharedVec<HeldMethod>> =
+    SharedRegistryLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
 
 /// How an attempt to take a method mutex ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -414,7 +414,7 @@ fn find_named_opcode(body: &[u8]) -> Option<bool> {
                 let extended = *body.get(at)?;
                 at += 1;
                 match extended {
-                    // Mutex, Event, CreateField, OperationRegion, Field,
+                    // SharedMutex, Event, CreateField, OperationRegion, Field,
                     // Device, Processor, PowerResource, ThermalZone,
                     // IndexField, BankField, DataTableRegion.
                     0x01 | 0x02 | 0x13 | 0x80..=0x88 => return Some(true),

@@ -9,7 +9,7 @@
 use alloc::string::String;
 use alloc::sync::Weak;
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_memory::{AddressSpace, MmUser};
 
 use crate::FsError;
@@ -92,7 +92,7 @@ pub trait ProcTaskOps: Sync {
     fn arch_status(&self, task: u64) -> String;
 }
 
-static OPS: IrqSafeSpinLock<Option<&'static dyn ProcTaskOps>> = IrqSafeSpinLock::new(None);
+static OPS: SharedRegistryLock<Option<&'static dyn ProcTaskOps>> = SharedRegistryLock::new(None);
 
 /// Install the process layer, in place of the one this returns.
 pub fn install_proc_task_ops(
@@ -200,11 +200,11 @@ enum Opened {
 /// at open(2). An exec gives the task another mm, perhaps one the opener may not
 /// look at, and the file stays with the old one, which is empty then.
 #[derive(Debug)]
-pub(super) struct BoundMm(IrqSafeSpinLock<Opened>);
+pub(super) struct BoundMm(SharedRegistryLock<Opened>);
 
 impl BoundMm {
     pub(super) const fn new() -> Self {
-        Self(IrqSafeSpinLock::new(Opened::No))
+        Self(SharedRegistryLock::new(Opened::No))
     }
 
     /// `__mem_open`, where a task without an mm is ESRCH.

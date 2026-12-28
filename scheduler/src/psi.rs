@@ -62,7 +62,7 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::sync::{OnceLock, SharedRegistryLock};
 
 use crate::loadavg::{calc_load, calc_load_n, FIXED_1, FSHIFT};
 
@@ -256,8 +256,8 @@ struct Averages {
 #[derive(Debug)]
 pub struct PsiGroup {
     system: bool,
-    cpus: Box<[IrqSafeSpinLock<GroupCpu>]>,
-    avgs: IrqSafeSpinLock<Averages>,
+    cpus: Box<[SharedRegistryLock<GroupCpu>]>,
+    avgs: SharedRegistryLock<Averages>,
 }
 
 impl PsiGroup {
@@ -266,7 +266,7 @@ impl PsiGroup {
         let now = narf_time::now_cycles();
         let cpus = (0..n.max(1))
             .map(|_| {
-                IrqSafeSpinLock::new(GroupCpu {
+                SharedRegistryLock::new(GroupCpu {
                     state_start: now,
                     ..GroupCpu::default()
                 })
@@ -275,7 +275,7 @@ impl PsiGroup {
         let group = Arc::new(Self {
             system,
             cpus,
-            avgs: IrqSafeSpinLock::new(Averages {
+            avgs: SharedRegistryLock::new(Averages {
                 last_update: now_ns,
                 next_update: now_ns.saturating_add(PSI_FREQ_NS),
                 ..Averages::default()
@@ -435,18 +435,21 @@ fn update_averages(avgs: &mut Averages, now: u64) {
 // ── Groups ──────────────────────────────────────────────────────────
 
 /// Every group, for the periodic averaging.
-static GROUPS: IrqSafeSpinLock<Vec<alloc::sync::Weak<PsiGroup>>> = IrqSafeSpinLock::new(Vec::new());
+static GROUPS: SharedRegistryLock<Vec<alloc::sync::Weak<PsiGroup>>> =
+    SharedRegistryLock::new(Vec::new());
 
 static SYSTEM: OnceLock<Arc<PsiGroup>> = OnceLock::new();
 
 /// The system-wide group (`psi_system`), behind `/proc/pressure` and the
 /// root cgroup's pressure files. Sized for every possible CPU.
 pub fn system_group() -> &'static Arc<PsiGroup> {
-    SYSTEM.get_or_init(|| PsiGroup::with_cpus(true, narf_lib::percpu::MAX_CPUS))
+    SYSTEM.get_or_init(|| {
+        narf_lib::sync::with_shared_alloc(|| PsiGroup::with_cpus(true, narf_lib::percpu::MAX_CPUS))
+    })
 }
 
 /// The groups of each process's cgroup chain below the root, by pid.
-static CHAINS: IrqSafeSpinLock<BTreeMap<u64, Chain>> = IrqSafeSpinLock::new(BTreeMap::new());
+static CHAINS: SharedRegistryLock<BTreeMap<u64, Chain>> = SharedRegistryLock::new(BTreeMap::new());
 /// Bumped by every [`set_process_groups`]: tasks compare it to re-resolve.
 static CHAIN_GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -545,7 +548,7 @@ struct TaskInner {
 /// groups). Lives in the task's `TaskCputime`.
 #[derive(Debug)]
 pub struct PsiTask {
-    inner: IrqSafeSpinLock<TaskInner>,
+    inner: SharedRegistryLock<TaskInner>,
     /// `flags | cpu << 8`, for the lock-free "already on this CPU" check.
     fast: AtomicU32,
 }
@@ -561,7 +564,7 @@ impl Default for PsiTask {
 impl PsiTask {
     pub const fn new() -> Self {
         Self {
-            inner: IrqSafeSpinLock::new(TaskInner {
+            inner: SharedRegistryLock::new(TaskInner {
                 flags: 0,
                 cpu: 0,
                 pid: 0,

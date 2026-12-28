@@ -17,7 +17,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 type Call = (String, Vec<u8>, u16, u16, Option<u64>);
 
-static CALLS: IrqSafeSpinLock<Vec<Call>> = IrqSafeSpinLock::new(Vec::new());
+static CALLS: SharedRegistryLock<Vec<Call>> = SharedRegistryLock::new(Vec::new());
 
 fn record(
     region_path: &str,

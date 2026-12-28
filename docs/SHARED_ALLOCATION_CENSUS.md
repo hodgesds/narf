@@ -81,47 +81,64 @@ from FRAME (`capabilities`). Both fault on PKS hardware before
 this change when the structure is first touched in the domain;
 without a backend they assert the cross-domain contract.
 
-## Remainder (named, not fixed here)
+## Remainder lane: scheduler / netdev / fs / AML / GPU — closed
 
-These need #5555's `alloc_shared` seam (or an ownership redesign),
-not fixed arrays — they are unbounded, per-object, or in #5555's
-files. Do not read the table above as "shared allocations are
-fixed".
+The unbounded remainder above is fixed by ownership declaration at
+the lock, not by fixed arrays, across every lock in the six
+surfaces (`scheduler`, `net`, `filesystem`, `acpi`, `aml`,
+`drivers/gpu`):
 
-- **Scheduler** (`scheduler/src/lib.rs`, `authority.rs`,
-  `cgroup.rs` — #5555-adjacent): per-CPU `READY`/`PARKED`/
-  `WAKE_INBOX` queues and `TASK_AFFINITY` grow from domain polls
-  (spawn/wake/park inside a scope) and are walked by the FRAME
-  executor and foreign domains; `authority::OWNERS` and the
-  cgroup maps are the same shape; a `DomainTask`/`KernelTask`
-  future and its waker `Arc` are allocated by the spawner, so a
-  domain-spawned task's state is keyed to the spawner while the
-  executor polls it from FRAME (#5555 names the stackful half).
-- **Net device/queue objects**: `IFACES` and the per-family
-  registries (bridge/bond/can/macvlan/…), `TxQueue` and its qdisc
-  `VecDeque` bands, `OUTPUT_QUEUES` per-CPU lists, ARP/FDB caches
-  aged in DRIVER_0 but inserted from RX paths. A netdev registered
-  from a module domain keys its entry/`Arc`s to that domain for
-  syscall and DRIVER_0 TX to fault on.
-- **Filesystem caches**: `MAPPED_FILE_FOLIOS` and `ORPHANS`
-  (unbounded, folio-rate), superblock/dentry/inode caches and the
-  many devfs/sysfs registries, writeback `BDI_LIST`. Mount-time
-  and reclaim-time access cross domains in both directions.
-- **ACPI/AML**: GPE handlers, AML namespace/method/region tables,
-  WMI registries, fan/fixed subscribers beyond the button path
-  fixed here. Mostly FRAME-born today; module-registered handlers
-  are the exposure.
-- **GPU**: card/GEM/VM/submitter registries and the objects behind
-  them, allocated at probe (FRAME or module) and touched from
-  DRM syscalls and DRIVER_2 work in both directions.
-- **IRQ remapping registry** (`interrupts/x86_64/remap`): the
-  `(source, slot)` BTreeMap grows on MSI bind from bus/driver
-  context and is read on affinity moves.
-- **Escaping allocations generally**: any `Arc`/`Box` a domain
-  task or module allocates and publishes (device objects, work
-  items, wakers) is keyed to its birth domain. The seam fixes
-  sites that know they are shared; it cannot infer ownership for
-  transitive growth inside FRAME code called from a domain. That
-  inference gap is the design question behind this census:
-  caller-domain routing is only sound for allocations that stay
-  in the domain, and the tree does not yet mark which those are.
+- `narf_lib::sync::SharedRegistryLock` is an `IrqSafeSpinLock`
+  whose guard opens a shared-allocation window
+  (`with_shared_alloc`): a per-CPU window depth in `arch` makes
+  the allocator route to shared (FRAME-keyed) memory while depth
+  is non-zero. Hardware rights and the reported domain byte are
+  untouched, so capability checks see the true caller; only
+  allocation routing is shared. Every allocation under the guard
+  — registry buffer, `BTreeMap`/`String` interiors, elements
+  constructed under the lock (including constructor arguments,
+  evaluated after `lock()`) — lands shared whoever registered
+  first.
+- **All** `IrqSafeSpinLock`s in the six surfaces convert (456
+  registry statics plus every per-object interior lock: fs
+  inode/dentry/superblock, GPU GEM/VM/card, socket, AML
+  namespace/method/region/GPE/WMI, ACPI, scheduler
+  authority/cgroup/PSI/user-policy), except the typed scheduler
+  queues below, the netdev frame-ring trait (driver-private
+  rings, implementors outside the surface), and #5555's
+  workqueue/stackful files. `IFACES` and per-namespace `PerNet`
+  tables convert at their lock type; the per-frame IFACES
+  counter path uses the documented no-allocation guard variant.
+- `narf_lib::mutex::SharedMutex` is the sleepable counterpart:
+  all sleep-mutex registries/interiors in the surfaces convert
+  (GPU platform owners/controllers/SMU/display, boot log, fs
+  device-mapper/cgroup transition locks, …). Window depth is
+  per-task state the scheduler saves/restores beside the domain
+  byte, so a guard held across `.await` neither leaks FRAME
+  routing to the next task nor loses it on resume.
+- Hot scheduler queues carry typed ownership instead of the
+  window (no per-lock routing swap): `READY`/`WAKE_INBOX` are
+  `SharedVecDeque`, `PARKED` slots/capped and `TASK_AFFINITY`
+  are `SharedVec`, over the `alloc_shared`/`SharedAlloc` seam in
+  `memory` (duplicated from #5555 verbatim in the three memory
+  files, plus the `SharedVec`/`SharedVecDeque` aliases; rebase
+  after #5555 drops the duplicated hunks).
+- Spawn boxes the task future (all four `Box::pin` sites) and
+  its wake cell in shared memory, so a domain-spawned task is
+  not keyed to its spawner while the FRAME executor polls it.
+  `TxQueue` builds shared. OnceLock registries (PSI system
+  group, cgroup root/initial namespace, memcg id tables, shm
+  superblock) construct inside the window.
+
+Boundary, by design: an allocation made with no lock held and
+no window open is caller-owned — that is the domain-private
+heap working as intended (KEYS/module/BPF private state). The
+moment such an object is published into a registry or grown
+under any lock in these surfaces, its growth and interiors are
+shared; constructors that publish directly mark ownership with
+`with_shared_alloc`/`SharedAlloc` at the site (task futures,
+wake cells, `TxQueue`, OnceLock registries above).
+
+Regression smoke: owners registered inside `DRIVER_3` through
+the authority registry are readable/removable from FRAME and
+the reported domain is restored (`scheduler/authority`).

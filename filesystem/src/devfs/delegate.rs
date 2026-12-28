@@ -18,7 +18,7 @@
 
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::{
     dynamic_enumerate, dynamic_lookup_dir, dynamic_lookup_file, dynamic_mkdir, dynamic_rename,
@@ -27,12 +27,12 @@ use super::{
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture};
 
 /// Runtime-created entries of `/dev/dri`. Outlives delegate replacement.
-pub(super) static DRI_DYNAMIC: IrqSafeSpinLock<DynamicMap> =
-    IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+pub(super) static DRI_DYNAMIC: SharedRegistryLock<DynamicMap> =
+    SharedRegistryLock::new(alloc::collections::BTreeMap::new());
 
 /// Runtime-created entries of `/dev/snd`. Outlives delegate replacement.
-pub(super) static SND_DYNAMIC: IrqSafeSpinLock<DynamicMap> =
-    IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+pub(super) static SND_DYNAMIC: SharedRegistryLock<DynamicMap> =
+    SharedRegistryLock::new(alloc::collections::BTreeMap::new());
 
 /// A driver's directory delegate plus the runtime entries beside it.
 pub(super) struct DelegateDir {
@@ -40,7 +40,7 @@ pub(super) struct DelegateDir {
     /// The directory's own number: it stays the same directory when a driver
     /// installs its delegate again.
     pub(super) inode: u64,
-    pub(super) overlay: &'static IrqSafeSpinLock<DynamicMap>,
+    pub(super) overlay: &'static SharedRegistryLock<DynamicMap>,
 }
 
 impl DelegateDir {
@@ -215,7 +215,7 @@ impl DirOps for DelegateDir {
 
 /// Fixture and assertions shared by the `/dev/dri` and `/dev/snd` checks.
 fn alias_publication_through(
-    slot: &IrqSafeSpinLock<Option<Arc<dyn DirOps>>>,
+    slot: &SharedRegistryLock<Option<Arc<dyn DirOps>>>,
     register: fn(Arc<dyn DirOps>),
     directory: &str,
     node: &'static str,

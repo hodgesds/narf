@@ -29,7 +29,7 @@
 use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::arp_cache;
 use crate::iface;
@@ -215,8 +215,8 @@ struct NeighTimer {
 
 type NeighKey = (alloc::string::String, [u8; 4]);
 
-static NEIGH_TIMERS: IrqSafeSpinLock<BTreeMap<NeighKey, alloc::sync::Arc<NeighTimer>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static NEIGH_TIMERS: SharedRegistryLock<BTreeMap<NeighKey, alloc::sync::Arc<NeighTimer>>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Arm `nt` for monotonic `at_ns` (`neigh_add_timer`).
 fn neigh_timer_arm(nt: &alloc::sync::Arc<NeighTimer>, at_ns: u64) {

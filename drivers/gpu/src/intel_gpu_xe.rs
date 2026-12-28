@@ -25,7 +25,7 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_filesystem::{FsError, IoctlContext};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Run the flat-CCS clear for `object` once, holding its CCS state across
 /// the clear so concurrent first compressed binds wait for the same one.
@@ -386,12 +386,12 @@ struct Names {
 }
 #[derive(Debug)]
 pub(crate) struct XeFile {
-    names: IrqSafeSpinLock<Names>,
+    names: SharedRegistryLock<Names>,
 }
 impl XeFile {
     pub const fn new() -> Self {
         Self {
-            names: IrqSafeSpinLock::new(Names {
+            names: SharedRegistryLock::new(Names {
                 next_vm: 1,
                 next_queue: 1,
                 vms: BTreeMap::new(),
@@ -982,7 +982,7 @@ impl XeFile {
         address: u64,
         user: &dyn IoctlContext,
         gem: &GemState,
-        syncobjs: &Arc<IrqSafeSpinLock<SyncObjTable>>,
+        syncobjs: &Arc<SharedRegistryLock<SyncObjTable>>,
     ) -> Option<Result<u64, FsError>> {
         match cmd {
             abi::GEM_CREATE if info.platform.is_discrete() && info.vram.is_some() => {
@@ -1016,7 +1016,7 @@ impl XeFile {
         info: &DeviceInfo,
         address: u64,
         user: &dyn IoctlContext,
-        syncobjs: &Arc<IrqSafeSpinLock<SyncObjTable>>,
+        syncobjs: &Arc<SharedRegistryLock<SyncObjTable>>,
     ) -> Result<u64, FsError> {
         let wire = read(user, address, 32)?;
         if u64_at(&wire, 0) != 0 {
@@ -1260,7 +1260,7 @@ impl XeFile {
         address: u64,
         user: &dyn IoctlContext,
         gem: &GemState,
-        table: &IrqSafeSpinLock<SyncObjTable>,
+        table: &SharedRegistryLock<SyncObjTable>,
     ) -> Result<(), FsError> {
         let wire = read(user, address, 136)?;
         zero(&wire[..8])?;
@@ -1431,7 +1431,7 @@ impl XeFile {
         info: &DeviceInfo,
         address: u64,
         user: &dyn IoctlContext,
-        table: &IrqSafeSpinLock<SyncObjTable>,
+        table: &SharedRegistryLock<SyncObjTable>,
     ) -> Result<(), FsError> {
         let wire = read(user, address, 56)?;
         zero(&wire[..8])?;

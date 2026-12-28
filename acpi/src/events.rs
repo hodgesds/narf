@@ -19,8 +19,7 @@
 //! `evxfevnt.c`.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
-
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::{
     GpeBlockInfo, PM1_EN_GBL, PM1_EN_PWRBTN, PM1_EN_RTC, PM1_EN_SLPBTN, PM1_EN_TMR, PM1_STS_GBL,
@@ -241,9 +240,9 @@ struct FixedEventSubscriber {
 /// protection domain, and a registry buffer grown there would sit
 /// in that domain's keyed slab for the FRAME SCI drain to fault
 /// on (the shared-allocation sweep).
-static FIXED_SUBSCRIBERS: IrqSafeSpinLock<
+static FIXED_SUBSCRIBERS: SharedRegistryLock<
     [Option<FixedEventSubscriber>; ACPI_FIXED_EVENT_MAX_SUBSCRIBERS],
-> = IrqSafeSpinLock::new([None; ACPI_FIXED_EVENT_MAX_SUBSCRIBERS]);
+> = SharedRegistryLock::new([None; ACPI_FIXED_EVENT_MAX_SUBSCRIBERS]);
 
 /// Next subscription id. Monotonic, never reused; 0 is never minted
 /// (it is the KABI's "no subscription" value).
@@ -352,8 +351,8 @@ pub fn pm1_enable_read() -> u16 {
 #[cfg(target_arch = "x86_64")]
 fn pm1_enable_write_bit(bit: u16, set: bool) {
     /// `acpi_gbl_hardware_lock`: the SCI handler writes the register too.
-    static HARDWARE_LOCK: narf_lib::sync::IrqSafeSpinLock<()> =
-        narf_lib::sync::IrqSafeSpinLock::new(());
+    static HARDWARE_LOCK: narf_lib::sync::SharedRegistryLock<()> =
+        narf_lib::sync::SharedRegistryLock::new(());
     let _guard = HARDWARE_LOCK.lock();
     let cur = pm1_enable_read();
     let value = if set { cur | bit } else { cur & !bit };

@@ -38,7 +38,7 @@ use crate::per_net::PerNet;
 
 use super::route::{self, Route};
 use crate::netlink_route::{RTM_DELADDR, RTM_DELROUTE, RTM_NEWADDR, RTM_NEWROUTE, RTN_UNICAST};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// IPv6 address state (RFC 4862 §5.5.4).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -539,7 +539,8 @@ fn dad_run(net_ns_id: u64, iface: &str) {
 
 /// The devices that lost a link-local address when they were set down, by
 /// namespace and name.
-static LINK_LOCAL_LOST: IrqSafeSpinLock<Vec<(u64, String)>> = IrqSafeSpinLock::new(Vec::new());
+static LINK_LOCAL_LOST: SharedRegistryLock<Vec<(u64, String)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// `addrconf_ifdown` for NETDEV_DOWN: the routes out of `iface` go and its
 /// neighbours are forgotten (`rt6_disable_ip`), and its addresses go too. Where

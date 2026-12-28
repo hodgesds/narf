@@ -62,8 +62,8 @@
 //! `BackingDevInfo::pass_lock` nests outside them all: it is taken alone,
 //! before any other writeback lock, around a whole `wb_writeback` pass, and
 //! — unlike the spinlocks — it is held across `.await`s, because a pass
-//! awaits device I/O; it is an async [`Mutex`], never taken while another
-//! lock is held. The spinlocks are [`IrqSafeSpinLock`]s and none is held
+//! awaits device I/O; it is an async [`SharedMutex`], never taken while another
+//! lock is held. The spinlocks are [`SharedRegistryLock`]s and none is held
 //! across an `.await` or while a filesystem callback runs. There is no lock
 //! shared between superblocks on the write path: dirtying a folio takes the
 //! page cache lock of its superblock, and the first dirtying of a clean inode
@@ -93,9 +93,9 @@ use core::sync::atomic::{
 };
 use core::task::{Context, Poll, Waker};
 
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::SharedMutex;
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
-use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::sync::{OnceLock, SharedRegistryLock};
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkFuture, WorkRef, Workqueue};
 use narf_time::timer::{jiffies, msecs_to_jiffies, HZ};
 
@@ -429,7 +429,7 @@ pub struct WbInode {
     ops: Weak<dyn InodeWritebackOps>,
     /// `inode->i_state`. Written under `i_lock`, read without it.
     i_state: AtomicU32,
-    i_lock: IrqSafeSpinLock<InodeLocked>,
+    i_lock: SharedRegistryLock<InodeLocked>,
     /// `inode->i_io_list`: which list, and the key there. Both under
     /// `bdi.list_lock`.
     io_list: AtomicU8,
@@ -474,7 +474,7 @@ impl WbInode {
             ino,
             ops,
             i_state: AtomicU32::new(0),
-            i_lock: IrqSafeSpinLock::new(InodeLocked {
+            i_lock: SharedRegistryLock::new(InodeLocked {
                 pin: None,
                 unlinked: false,
                 sync_waiters: Vec::new(),
@@ -828,20 +828,20 @@ pub struct BackingDevInfo {
     /// `wb->state`.
     state: AtomicU32,
     /// `wb->list_lock`.
-    list_lock: IrqSafeSpinLock<WbLists>,
+    list_lock: SharedRegistryLock<WbLists>,
     /// `wb->dwork`: the flusher.
     dwork: DelayedWork,
     /// `wb->work_lock`: queueing the flusher against `unregister`, so
     /// nothing queues `dwork` once the device is no longer registered.
-    work_lock: IrqSafeSpinLock<()>,
+    work_lock: SharedRegistryLock<()>,
     /// Serialises `wb_writeback` passes on this device: the flusher's pass,
     /// `writeback_inodes_sb` and `sync_inodes_sb` never interleave. Linux
     /// runs one `wb_writeback_work` at a time on the `wb` work list; without
     /// this, a redirty during a flusher pass stamps the inode with the
     /// current time, past a concurrent sync's cutoff, and the sync returns
     /// with data dirtied before it began still unwritten. An async
-    /// [`Mutex`]: a pass awaits device I/O while holding it.
-    pass_lock: Mutex<()>,
+    /// [`SharedMutex`]: a pass awaits device I/O while holding it.
+    pass_lock: SharedMutex<()>,
     /// Whether `dwork` was ever queued, so an unused device is torn down
     /// without waiting for a flusher that never ran.
     dwork_used: AtomicBool,
@@ -849,7 +849,7 @@ pub struct BackingDevInfo {
     stats: Box<PerCpuCounters<4>>,
     /// `wb->completions`: this device's share of recent writeout.
     pub(crate) completions: dirty_throttle::FpropLocal,
-    pub(crate) bw_lock: IrqSafeSpinLock<()>,
+    pub(crate) bw_lock: SharedRegistryLock<()>,
     pub(crate) bw: WbBandwidth,
     /// `wb->dirty_exceeded`.
     pub(crate) dirty_exceeded: AtomicBool,
@@ -864,7 +864,7 @@ pub struct BackingDevInfo {
     cache: OnceLock<Weak<PageCache>>,
     /// `sb->s_wb_err`: the first data write that failed on this superblock
     /// since `syncfs` last reported one.
-    wb_err: IrqSafeSpinLock<Option<FsError>>,
+    wb_err: SharedRegistryLock<Option<FsError>>,
 }
 
 impl core::fmt::Debug for BackingDevInfo {
@@ -878,7 +878,7 @@ impl core::fmt::Debug for BackingDevInfo {
 
 /// `bdi_list`: every registered device. Taken by `sync(2)`, reclaim's
 /// flusher wake and (un)mount — never on the write path.
-static BDI_LIST: IrqSafeSpinLock<Vec<Arc<BackingDevInfo>>> = IrqSafeSpinLock::new(Vec::new());
+static BDI_LIST: SharedRegistryLock<Vec<Arc<BackingDevInfo>>> = SharedRegistryLock::new(Vec::new());
 
 static BDI_WQ: AtomicPtr<Workqueue> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -916,19 +916,19 @@ impl BackingDevInfo {
             name: String::from(name),
             self_weak: self_weak.clone(),
             state: AtomicU32::new(WB_REGISTERED),
-            list_lock: IrqSafeSpinLock::new(WbLists {
+            list_lock: SharedRegistryLock::new(WbLists {
                 b_dirty: BTreeMap::new(),
                 b_io: BTreeMap::new(),
                 b_more_io: BTreeMap::new(),
                 seq: 0,
             }),
             dwork: DelayedWork::new(WorkFn::Async(wb_workfn), false),
-            work_lock: IrqSafeSpinLock::new(()),
-            pass_lock: Mutex::new(()),
+            work_lock: SharedRegistryLock::new(()),
+            pass_lock: SharedMutex::new(()),
             dwork_used: AtomicBool::new(false),
             stats: PerCpuCounters::new_boxed(),
             completions: dirty_throttle::FpropLocal::new(),
-            bw_lock: IrqSafeSpinLock::new(()),
+            bw_lock: SharedRegistryLock::new(()),
             bw: WbBandwidth {
                 time_stamp: AtomicU64::new(now),
                 dirtied_stamp: AtomicU64::new(0),
@@ -943,7 +943,7 @@ impl BackingDevInfo {
             start_all_reason: AtomicU8::new(WbReason::Background as u8),
             last_bdp_sleep: AtomicU64::new(0),
             cache: OnceLock::new(),
-            wb_err: IrqSafeSpinLock::new(None),
+            wb_err: SharedRegistryLock::new(None),
         });
         // The flusher's workqueue exists before anything can be dirtied:
         // the first dirtying may come from a page fault or from reclaim,
