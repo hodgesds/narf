@@ -1280,30 +1280,38 @@ pub(crate) async fn run(
     let mut confirmed_at = super::pm::transitions();
     // Whether the routers still have the wakes of the last sleep.
     let mut wakes_armed = false;
+    // The sessions of `xd` ended for a sleep.
+    let mut logged_out = false;
     let result = async {
         loop {
-            // A system sleep takes the controller's power away, so this
-            // task parks. Tunnels in use keep the system awake: see `pm`.
-            if super::sleep::requested(id) {
-                if tunnels.is_empty() && super::xdomain::live_link_count() == 0 {
-                    super::sleep::park(ctl, &current, recover).await?;
-                    wakes_armed = true;
-                } else {
-                    super::sleep::decline(id);
-                }
+            if core::mem::take(&mut logged_out) {
+                xd.resume();
             }
-            // Tunnel suspend/replay service (#1035): the device-PM
-            // handler latches requests in `tunnel`'s PM state; the
-            // quiesce/replay itself runs here, in task context,
-            // where config transactions may await.
-            if super::tunnel::pm_phase(id) == super::tunnel::PmPhase::SuspendRequested {
-                if let Err(e) = super::tunnel::service_pm_suspend(ctl, &current, &mut tunnels).await
-                {
-                    let _ = writeln!(
-                        narf_console::Writer,
-                        "usb4: domain {id}: tunnel quiesce failed: {e:?}; suspend stays refused"
-                    );
+            // A system sleep takes the controller's power away, so this
+            // task parks. With tunnels in use it does so when the devices
+            // behind them sleep: see `sleep`.
+            if super::sleep::requested(id) {
+                xd.suspend(ctl, &current).await;
+                logged_out = true;
+                if !tunnels.is_empty() {
+                    if !super::sleep::hold(id).await {
+                        continue;
+                    }
+                    // Tunnel suspend/replay service (#1035): the device-PM
+                    // handler latches requests in `tunnel`'s PM state; the
+                    // quiesce/replay itself runs here, where config
+                    // transactions may await.
+                    super::tunnel::service_pm_suspend(
+                        ctl,
+                        &current,
+                        &mut tunnels,
+                        super::tunnel::Quiesce::Displays,
+                    )
+                    .await?;
                 }
+                super::sleep::park(ctl, &current, recover).await?;
+                wakes_armed = true;
+                continue;
             }
             if super::tunnel::pm_phase(id) == super::tunnel::PmPhase::ResumeRequested {
                 // Replay against the re-scanned topology, never
@@ -1335,8 +1343,12 @@ pub(crate) async fn run(
                 // Withdraw the directory of a device that is gone, so
                 // that a later one at its route gets a new one.
                 super::sysfs::publish_domain(&current);
+                if core::mem::take(&mut wakes_armed) {
+                    super::sleep::disable_wakes(ctl, &current).await;
+                }
                 super::tunnel::service_pm_resume(ctl, &current, &mut tunnels).await?;
             }
+            super::sleep::restored(id);
             if matches!(
                 super::tunnel::pm_phase(id),
                 super::tunnel::PmPhase::Quiesced | super::tunnel::PmPhase::SuspendRequested
@@ -1766,12 +1778,13 @@ mod tests {
         /// Quiesce the tunnels for suspend and latch their replay, with
         /// the UID at route 1 changed to `uid` in between.
         fn sleep(&mut self, uid: u32) -> bool {
-            use super::super::tunnel::{pm_on_resume, pm_on_suspend, service_pm_suspend};
+            use super::super::tunnel::{pm_on_resume, pm_on_suspend, service_pm_suspend, Quiesce};
             let quiesced = pm_on_suspend().is_err()
                 && narf_scheduler::block_on_spin(service_pm_suspend(
                     &mut self.model,
                     &self.current,
                     &mut self.tunnels,
+                    Quiesce::All,
                 ))
                 .is_ok()
                 && self.tunnels.is_empty()

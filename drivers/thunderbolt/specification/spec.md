@@ -374,22 +374,23 @@ router carries a PCIe downstream adapter. A PCIe downstream adapter
 serves at most one live PCIe tunnel, and a tunnel's origin is the
 nearest ancestor router carrying one. The native CM joins the
 device-PM fan-out with a state-checked handler: system suspend is refused
-(`Busy`) while tunnels are live and unquiesced, while a host-to-host
-XDomain link is logged in, while a domain's CM has exited with tunnel
-writes unrolled-back, or while a replay failure is outstanding. The
-first tunnel refusal latches a quiesce request; the CM task
-drains each live path (hop drain before credit release, via the
-journaled teardown) and records it, after which the handler reports
-ready — an idle, stopped, cleanly-exited, or fully-quiesced CM with no
-logged-in XDomain link never vetoes suspend. On resume the CM re-scans
+(`Busy`) when a domain's CM has exited with tunnel writes unrolled-back,
+or when a live tunnel or a logged-in XDomain link has no CM task to look
+after it. Live tunnels do not refuse a sleep. In the last suspend phase
+(`tb_suspend_noirq`), when every device behind them sleeps, the CM task
+drains the DisplayPort paths (hop drain before credit release, via the
+journaled teardown) and records them. The USB3 and PCIe paths stay in the
+routers, so the devices behind them can wake the system. In the first
+resume phase (`tb_resume_noirq`) the CM re-scans
 the topology, confirms by UID that each device router is the one it
-recorded (§3, `security`), and replays
-each recorded tunnel through its original activation path; tunnels of a
+recorded (§3, `security`), takes down the paths the routers kept, and
+replays each tunnel through its original activation path, in its original
+order; tunnels of a
 device that changed and endpoints
 missing from the re-scan are dropped, and a replay that fails rolls
 back through its own journal and is named in the replay-failure
-registry (the resume handler reports it as `DriverError`, and the
-suspend handler keeps refusing until a retry restores it). While a
+registry (the resume handler reports it as `DriverError` and retries it
+once; it does not refuse the next sleep). While a
 domain is quiescing or quiesced, its CM does not scan or reconcile —
 rediscovery never reprograms paths suspend drained.
 
@@ -402,11 +403,22 @@ links in use and for the USB 3 and PCIe devices behind them (Linux
 `tb_switch_suspend`), then stops ring zero, the interrupts and bus
 mastering, and touches nothing until the resume hook. After that it brings
 the controller up in the probe order, scans, confirms the devices and turns
-the wakes off. A task has 10 seconds to park. One with live tunnels or a
-logged-in XDomain link does not park, nor does one whose controller does not
-stop; the handler then refuses the sleep (`Busy`), so no controller
-loses its power under a running task. Linux sleeps with tunnels up and
-restores them on resume; NARF does not yet.
+the wakes off. A task has 10 seconds to park. When its controller does not
+stop, the handler refuses the sleep (`Busy`), so no controller loses its
+power under a running task.
+
+A domain with live tunnels parks later, for the devices still work over them.
+Its task holds still from the hook on. The handlers of the two phases with
+interrupts off then have it park and, on resume, bring the tunnels up. No task
+runs in those phases, so the handler polls the domain's future itself
+(`sleep::drive`), for at most 10 seconds on the way down and 20 on the way up.
+A device link from the host interface to each PCIe port that names it in
+`_DSD` (`usb4-host-interface`, Linux `tb_acpi_add_links`) puts that port, and
+all below it, to sleep first and wakes it last.
+
+The loadable module owns ring zero alone and no tunnels. Its sleep callback
+(`narf_register_device_pm`) stops the ring, the interrupts and bus mastering,
+and starts them again on resume.
 
 Host-to-host XDomain runs inside the CM task under the XDomain `_OSC`
 grant: the engine probes each depth-1 router (a peer host) by UUID
@@ -449,12 +461,10 @@ session ends or the peer leaves the topology, the paths are
 disconnected (hop drain before the saved entries are restored)
 before the transport drops and its rings stop. Frames submitted
 to a stopped or full data ring are refused and counted, never
-posted. Because binding follows the login state, the suspend veto
-on a logged-in link covers its live data rings with no separate
-accounting. Suspend composition: a logged-in XDomain link vetoes
-suspend outright — it is not quiesced the way live tunnels are, and
-the veto is checked before any tunnel quiesce is latched; after resume
-the engine re-reads peer properties and re-logs in, which is the
+posted. Suspend composition: before a domain parks or holds still, the
+engine logs out of every session and releases its paths and rings
+(`tbnet_suspend`); a peer that does not answer is torn down here alone. After
+resume the engine re-reads peer properties and re-logs in, which is the
 XDomain half of the replay world (tunnel replay restores paths; XDomain
 replay re-establishes sessions). Transport failure
 clears public snapshots and attempts owned-path

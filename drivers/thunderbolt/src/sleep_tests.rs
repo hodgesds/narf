@@ -235,6 +235,85 @@ kernel_test_in!(
     usb4_manager_parks_for_the_sleep_and_comes_back
 );
 
+/// The task of a domain with a tunnel, up to and after one sleep. It notes
+/// where it got to.
+async fn tunneled_task(log: Arc<IrqSafeSpinLock<Vec<&'static str>>>) {
+    while !requested(DOMAIN) {
+        narf_time::sleep_ms(1).await;
+    }
+    if !hold(DOMAIN).await {
+        log.lock().push("called off");
+        return;
+    }
+    log.lock().push("parks");
+    let domain = Domain {
+        id: DOMAIN,
+        routers: Vec::new(),
+    };
+    let mut hardware = Hardware {
+        stops: true,
+        running: true,
+        recovered: 0,
+    };
+    let _ = park(&mut Control::new(NoLink), &domain, &mut hardware).await;
+    if hardware.recovered == 1 {
+        log.lock().push("tunnels up");
+    }
+    restored(DOMAIN);
+    core::future::pending::<()>().await;
+}
+
+/// `tb_suspend_noirq` and `tb_resume_noirq`: a domain with tunnels holds still
+/// while the devices go to sleep, parks after them, and has its tunnels up
+/// before they wake. No task runs meanwhile.
+fn usb4_domain_with_tunnels_sleeps_after_its_devices() -> TestResult {
+    isolated(|| {
+        let log = Arc::new(IrqSafeSpinLock::new(Vec::new()));
+        let prepare = || {
+            let attached = Attached::new(DOMAIN);
+            let task = DOMAINS.lock()[0].task.clone();
+            *task.future.lock() = Some(Box::pin(tunneled_task(log.clone())));
+            let hold_still = core::future::poll_fn(|cx| {
+                let _ = task.poll(cx);
+                if holding(DOMAIN) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            });
+            let mut prepared = false;
+            let asks = async { prepared = park_all(1000).await.is_ok() };
+            narf_scheduler::block_on_spin(both(asks, hold_still));
+            (prepared, attached)
+        };
+
+        let (prepared, attached) = prepare();
+        if !prepared || !all_still() || all_parked() || !log.lock().is_empty() {
+            return TestResult::Fail("a domain with tunnels did not hold still for its devices");
+        }
+        if !park_late() || !all_parked() || log.lock().as_slice() != ["parks"] {
+            return TestResult::Fail("a domain with tunnels did not park after its devices");
+        }
+        if !wake_late() || log.lock().as_slice() != ["parks", "tunnels up"] || wake_late() {
+            return TestResult::Fail("the tunnels were not up before the devices woke");
+        }
+        drop(attached);
+
+        // A device refused: the domain goes on without a sleep.
+        log.lock().clear();
+        let (prepared, _attached) = prepare();
+        wake_all();
+        if !prepared || !drive(1000, || !log.lock().is_empty()) || log.lock()[0] != "called off" {
+            return TestResult::Fail("a domain that held still did not go on");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!(
+    "drivers/thunderbolt/sleep",
+    usb4_domain_with_tunnels_sleeps_after_its_devices
+);
+
 /// A task that does not answer costs a bounded wait, and the device phase
 /// refuses the sleep while it runs.
 fn usb4_awake_manager_refuses_the_sleep() -> TestResult {
