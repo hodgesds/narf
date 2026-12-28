@@ -52,13 +52,23 @@ extern crate alloc;
 /// device init. `loopback_net_init` registers the namespace's own `lo`
 /// (ifindex 1, down, no address); every other device is moved in explicitly.
 pub fn create_network_namespace(net_ns_id: u64) {
+    create_network_namespace_from(net_ns_id, 0);
+}
+
+/// [`create_network_namespace`] by a task of namespace `creator`, whose settings the
+/// new one may start with (`net.ipv4.tcp_child_ehash_entries`).
+pub fn create_network_namespace_from(net_ns_id: u64, creator: u64) {
+    if net_ns_id != 0 {
+        narf_lib::sysctl::tcp::init_namespace(net_ns_id, creator);
+    }
     iface::create_namespace_loopback(net_ns_id);
 }
 
 /// The bytes that [`create_network_namespace`] takes, for its caller to charge
 /// (`net_cachep` is SLAB_ACCOUNT, and `lo` is a device like any other).
-pub const NETWORK_NAMESPACE_MEMORY: usize =
-    iface::NAMESPACE_MEMORY + size_of::<netfilter::namespace::NetfilterNamespace>();
+pub const NETWORK_NAMESPACE_MEMORY: usize = iface::NAMESPACE_MEMORY
+    + size_of::<netfilter::namespace::NetfilterNamespace>()
+    + narf_lib::sysctl::tcp::NAMESPACE_MEMORY;
 
 /// Reclaim kernel networking state after the final reference to a non-initial
 /// network namespace disappears.
@@ -93,6 +103,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     xfrm::remove_namespace(net_ns_id);
     netfilter::namespace::remove(net_ns_id);
     iface::release_namespace(net_ns_id);
+    narf_lib::sysctl::tcp::remove_namespace(net_ns_id);
     // Last, so that nothing above gives it an id again.
     netlink_route::nsid::removed_namespace(net_ns_id);
 }

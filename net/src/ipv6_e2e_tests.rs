@@ -3050,7 +3050,7 @@ fn smoke_v6_half_open_child_takes_only_the_exact_ack() -> TestResult {
             return TestResult::Fail("a passive connection does not have its listener's port");
         }
 
-        narf_lib::sysctl::ipv4::TCP_SYNCOOKIES.store(2, Ordering::Relaxed);
+        narf_lib::sysctl::tcp::INITIAL.syncookies.set(2);
         let replies = exchange(51_302, 700, 0, FLAG_SYN);
         let [(flags, cookie)] = replies[..] else {
             return TestResult::Fail("expected one SYN-ACK with a cookie");

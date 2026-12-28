@@ -21,6 +21,8 @@
 //!
 //! Linux ref: `net/ipv4/syncookies.c`, `net/ipv6/syncookies.c`.
 
+use narf_lib::sysctl::tcp::Tunables;
+
 use super::options::{OptionsState, ParsedOptions};
 use crate::ip_output::OnceKey;
 
@@ -198,6 +200,7 @@ pub(super) fn decode_options(
     parsed: &ParsedOptions,
     mss: u16,
     our_wscale: u8,
+    ctl: &Tunables,
 ) -> Option<OptionsState> {
     let mut opts = OptionsState::new();
     opts.peer_mss = mss;
@@ -206,7 +209,7 @@ pub(super) fn decode_options(
     let Some((tsval, tsecr)) = parsed.timestamps else {
         return Some(opts);
     };
-    let (ws_ok, ts_ok, sack_ok) = narf_lib::sysctl::ipv4::tcp_option_defaults();
+    let (ws_ok, ts_ok, sack_ok) = ctl.options();
     if !ts_ok {
         return None;
     }
@@ -234,6 +237,7 @@ pub(super) fn decode_options(
 mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
+    use narf_lib::sysctl::tcp::INITIAL;
 
     /// A cookie returns the MSS it was made for, rounded down to the table,
     /// for as long as it lives, and for no other connection, peer sequence
@@ -298,7 +302,7 @@ mod tests {
                     timestamps: Some((77, ts)),
                     ..ParsedOptions::default()
                 };
-                let Some(back) = decode_options(&parsed, 1440, 7) else {
+                let Some(back) = decode_options(&parsed, 1440, 7, &INITIAL) else {
                     return TestResult::Fail("the options of a cookie were refused");
                 };
                 kt_assert_eq!(back.peer_mss, 1440);
@@ -311,7 +315,7 @@ mod tests {
             }
         }
         // No timestamps: nothing but the MSS.
-        let Some(back) = decode_options(&ParsedOptions::default(), 536, 7) else {
+        let Some(back) = decode_options(&ParsedOptions::default(), 536, 7, &INITIAL) else {
             return TestResult::Fail("an ACK without options was refused");
         };
         kt_assert!(!back.timestamps_active && !back.sack_active && !back.wscale_active);

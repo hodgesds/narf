@@ -19,6 +19,7 @@
 //! - [`socket_buf`] — send queue + receive reassembly buffer.
 //! - [`mib`] — the `TcpExt` counters of `/proc/net/netstat`.
 //! - `syncookies` — stateless answers of a listener whose SYN queue is full.
+//! - `tunables` — what a connection takes from the sysctls of its namespace.
 //! - [`core`] — TCB struct, the per-segment arrival processor, the
 //!   `tcp_listen` / `tcp_connect` / `tcp_send` / etc. public API.
 //!
@@ -40,3 +41,4 @@ pub mod socket_buf;
 pub mod state_machine;
 mod syncookies;
 pub mod tstamp;
+mod tunables;

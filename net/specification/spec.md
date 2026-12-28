@@ -1345,9 +1345,10 @@ RX. Used by `verification/` to test the contract without hardware.
 
 Every network namespace has its own `lo` (Linux `loopback_net_init`). The
 initial namespace's is the `iface::register_loopback_iface` registration.
-`create_network_namespace(net_ns_id)` is the `setup_net` hook the namespace
-constructor calls, before the namespace is published; it gives the new
-namespace a `lo` at `iface::LOOPBACK_IFINDEX` (1) that is down, has
+`create_network_namespace_from(net_ns_id, creator)` is the `setup_net` hook the
+namespace constructor calls, before the namespace is published, with the namespace
+of the task that asks for it (`create_network_namespace` is the same for the initial
+one). It gives the new namespace its TCP sysctls (§3.7a) and a `lo` at `iface::LOOPBACK_IFINDEX` (1) that is down, has
 `IFF_LOOPBACK` only and no address, with a 64 KiB MTU.
 `release_network_namespace` removes it. `iface::lookup_in(ns, "lo")` and
 `iface::by_index_in(ns, 1)` resolve to it, and so do the device ioctls and
@@ -2703,7 +2704,7 @@ older by up to an RTO, is processed (`tcp_disordered_ack_check`). Challenge
 ACKs, those for an in-window RST among them, and answers to segments that carry
 no data go out at most once per `net.ipv4.tcp_invalid_ratelimit` (500 ms) per
 connection, and challenge ACKs about `net.ipv4.tcp_challenge_ack_limit` (no
-limit) a second for the host. TIME-WAIT answers every segment but a reset and a
+limit) a second for the network namespace. TIME-WAIT answers every segment but a reset and a
 bare ACK at `RCV.NXT` under the same limit, and a reset that fails PAWS does not
 end it (`tcp_timewait_state_process`). `tcp::mib` counts refusals, challenge
 ACKs and the answers held back. The advertised window ends at the furthest edge
@@ -3494,6 +3495,27 @@ object goes, whoever removes it, and a refusal is Linux's errno.
 | list of next hops of an IPv4 route (`fib_info`), neighbour, nexthop, conntrack entry, xfrm state and policy, qdisc, class and filter, bridge `fdb`/`mdb`, vxlan `fdb`, WireGuard peer | no, as in Linux | their own limits |
 | what the kernel makes itself: address or route from an advertisement, device of a driver | no | |
 
+### 3.7a TCP sysctls (`narf_lib::sysctl::tcp`)
+
+`net.ipv4.tcp_*` and `net.core.somaxconn` have a value for each network namespace
+(`struct netns_ipv4`). `narf_lib::sysctl::tcp::of(net_ns_id)` gives those of one, and
+a connection keeps them as `Tcb::ctl`, so that a segment takes no lock to read one:
+what a namespace changes holds for its connections at once, save what a connection
+takes when it begins (`tcp::tunables::init_sock`: the bounds of its timeout,
+reordering, buffers, congestion control). A new namespace has Linux's defaults
+(`tcp_sk_init`), but the buffer sizes and the congestion control of the initial one.
+`tcp_mem` and `tcp_max_orphans` are one for the machine
+(`narf_lib::sysctl::ipv4`).
+
+`narf_lib::sysctl::ipv4::init_memory_limits(free, all)` sets what goes by the memory
+of the machine as `tcp_init` does. Linux's table of established connections has a
+bucket for each 128 KiB, rounded up to a power of two, from 512 to 524288;
+`tcp_max_syn_backlog` is a 128th of that and at least 128, `tcp_max_orphans` half of
+it. `tcp_rmem[2]` (at least 128 KiB, at most 32 MiB) and `tcp_wmem[2]` (64 KiB to
+4 MiB) are a 128th of the free memory. There is no such table here:
+`tcp_ehash_entries` and `tcp_child_ehash_entries` are the size that the limits of a
+namespace go by.
+
 ### 3.7 In-kernel TCP socket calls and errno (`tcp_stack`)
 
 The kernel-TCP socket paths (`SocketState::InetWired` and
@@ -3584,7 +3606,9 @@ flushes at a driver's RX-poll completion. Any TCP option layout is eligible
 when every segment carries the same option bytes; control, urgent,
 fragmented, out-of-order, or non-IP traffic bypasses GRO.
 
-TCP socket buffers start at 256 KiB and autotune as Linux does. Receive:
+TCP socket buffers start with `tcp_rmem[1]` and `tcp_wmem[1]` (`tcp_init_sock`), the
+send buffer has room for the first window at least once the connection is open
+(`tcp_init_buffer_space`), and both autotune as Linux does. Receive:
 `tcp_rcv_space_adjust`/`tcp_rcvbuf_grow` run on every read; once per receiver
 round trip (estimated by `tcp_rcv_rtt_measure_ts` and `tcp_rcv_rtt_measure`)
 a reader that consumed more than in the previous round has its window limit

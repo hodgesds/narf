@@ -390,7 +390,7 @@ impl SocketFile {
             return Err(SockError::ConnectionRefused);
         }
         // `tcp_conn_request` drops the SYN.
-        if inet_listen::accept_queue_is_full(pending, *backlog) {
+        if inet_listen::accept_queue_is_full(pending, *backlog, self.net_ns_id()) {
             drop(state);
             return Err(SockError::AcceptQueueFull);
         }
