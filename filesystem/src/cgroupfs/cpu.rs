@@ -328,33 +328,34 @@ impl Clamps {
 }
 
 /// Linux `cgroup_parse_float` with two decimals: a number, in hundredths. A third
-/// decimal rounds it, and what follows is not looked at.
+/// decimal rounds it, and what follows is not looked at. The decimals add to a
+/// negative number too, so that "-0.5" is a half.
 fn parse_percent(text: &str) -> Result<i64, FsError> {
     let text = text.trim_start();
-    let (negative, text) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest.trim_start()),
-        None => (false, text),
+    let (sign, text) = match text.strip_prefix('-') {
+        Some(rest) => (-1, rest),
+        None => (1, text),
     };
     let end = text
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(text.len());
     let (whole, rest) = text.split_at(end);
-    if whole.is_empty() {
+    if whole.is_empty() || rest.starts_with(".-") {
         return Err(FsError::InvalidData);
     }
     let whole: i64 = whole.parse().map_err(|_| FsError::OutOfRange)?;
-    let rest = rest.strip_prefix('.').unwrap_or(rest);
     let mut digits = rest
+        .strip_prefix('.')
+        .unwrap_or("")
         .bytes()
         .take_while(u8::is_ascii_digit)
         .map(|digit| i64::from(digit - b'0'));
     let mut next = || digits.next().unwrap_or(0);
     let hundredths = next() * 10 + next() + i64::from(next() >= 5);
-    let value = whole
+    (sign * whole)
         .checked_mul(100)
         .and_then(|whole| whole.checked_add(hundredths))
-        .ok_or(FsError::OutOfRange)?;
-    Ok(if negative { -value } else { value })
+        .ok_or(FsError::OutOfRange)
 }
 
 /// One level's contribution to the effective config.

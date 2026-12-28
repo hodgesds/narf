@@ -2748,6 +2748,120 @@ kernel_test_in!(
     smoke_cgroup_cpu_hierarchy_effective_config
 );
 
+/// `cpu.uclamp.min` and `cpu.uclamp.max`: what `cpu_uclamp_write` takes and
+/// `cpu_uclamp_print` shows, and what `cpu_util_update_eff` leaves of it for the
+/// tasks below.
+#[cfg(feature = "cgroup-cpu")]
+fn smoke_cgroup_cpu_uclamp() -> TestResult {
+    use narf_scheduler::uclamp::Limits;
+
+    const PID: u64 = 4_100_371_104;
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::cpu::CpuController));
+    let root = root_dir();
+    let write = |dir: &Arc<dyn DirOps>, file: &str, text: &str| {
+        dir.lookup(file)
+            .and_then(|file| poll_once(file.write(0, text.as_bytes())))
+            .unwrap_or(Err(FsError::NotFound))
+    };
+    let shows = |dir: &Arc<dyn DirOps>, file: &str, text: &str| {
+        read_attr(dir, file).is_some_and(|got| got.trim_end() == text)
+    };
+    let limits = || {
+        let config = narf_scheduler::cgroup_cpu_config_for_key(PID);
+        config.unwrap_or_default().clamps
+    };
+    let result = (|| {
+        write_attr(&root, "cgroup.subtree_control", b"+cpu").map_err(|()| "no cpu in the root")?;
+        if root.lookup("cpu.uclamp.min").is_some() || root.lookup("cpu.uclamp.max").is_some() {
+            return Err("the root cgroup has cpu.uclamp files");
+        }
+        let Some(Ok(outer)) = poll_once(root.mkdir("t_uclamp")) else {
+            return Err("mkdir failed");
+        };
+        write_attr(&outer, "cgroup.subtree_control", b"+cpu").map_err(|()| "no cpu below")?;
+        let Some(Ok(inner)) = poll_once(outer.mkdir("inner")) else {
+            return Err("mkdir of the inner cgroup failed");
+        };
+        if !shows(&inner, "cpu.uclamp.min", "0.00") || !shows(&inner, "cpu.uclamp.max", "max") {
+            return Err("a new cgroup asks for a clamp");
+        }
+        for (written, shown) in [
+            ("12.34", "12.34"),
+            (" 50\n", "50.00"),
+            ("7.5", "7.50"),
+            // Rounded to two decimals.
+            ("33.335", "33.34"),
+            ("33.3349", "33.33"),
+            // The number that is used is rounded too, here to all of a CPU.
+            ("99.99", "max"),
+            ("100", "max"),
+            ("0", "0.00"),
+            ("max", "max"),
+        ] {
+            if write(&inner, "cpu.uclamp.min", written).is_err()
+                || !shows(&inner, "cpu.uclamp.min", shown)
+            {
+                return Err("cpu.uclamp.min does not show a percentage as Linux does");
+            }
+        }
+        for (written, error) in [
+            ("100.01", FsError::OutOfRange),
+            ("-1", FsError::OutOfRange),
+            ("half", FsError::InvalidData),
+            (".5", FsError::InvalidData),
+        ] {
+            if write(&inner, "cpu.uclamp.max", written) != Err(error)
+                || !shows(&inner, "cpu.uclamp.max", "max")
+            {
+                return Err("cpu.uclamp.max took what is no percentage");
+            }
+        }
+
+        attach_pid(&inner, PID).map_err(|()| "attaching the pid failed")?;
+        // The inner cgroup asks for everything, and there is nothing to have.
+        if limits() != Limits::NONE {
+            return Err("a cgroup got a minimum that the one above it does not have");
+        }
+        let _ = write(&outer, "cpu.uclamp.max", "80");
+        let _ = write(&outer, "cpu.uclamp.min", "50");
+        if limits() != (Limits { min: 512, max: 819 }) {
+            return Err("the clamps of the cgroup above do not hold its members");
+        }
+        // The minimum is below the maximum in the end, whatever was asked for.
+        let _ = write(&outer, "cpu.uclamp.max", "25");
+        if limits() != (Limits { min: 256, max: 256 }) {
+            return Err("a minimum stayed above the maximum");
+        }
+        let _ = write(&inner, "cpu.uclamp.max", "10");
+        let _ = write(&inner, "cpu.uclamp.min", "5");
+        if limits() != (Limits { min: 51, max: 102 }) {
+            return Err("a cgroup does not get the clamps that it may have");
+        }
+        write_attr(&outer, "cgroup.subtree_control", b"-cpu").map_err(|()| "-cpu failed")?;
+        if limits() != (Limits { min: 256, max: 256 }) {
+            return Err("a task kept the clamps of a level that is gone");
+        }
+        attach_pid(&root, PID).map_err(|()| "moving the pid to the root failed")?;
+        if limits() != Limits::NONE || !narf_scheduler::uclamp::used() {
+            return Err("a task in the root cgroup has clamps of a group");
+        }
+        Ok(())
+    })();
+    task_exited(PID);
+    if let Some(outer) = root.lookup_dir("t_uclamp") {
+        let _ = poll_once(outer.rmdir("inner"));
+    }
+    let _ = poll_once(root.rmdir("t_uclamp"));
+    let _ = write_attr(&root, "cgroup.subtree_control", b"-cpu");
+    narf_scheduler::uclamp::__test_reset();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+#[cfg(feature = "cgroup-cpu")]
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_cpu_uclamp);
+
 /// A task answers to the `cpu.max` of every level above it, whatever their
 /// number, order in time and ratios.
 #[cfg(feature = "cgroup-cpu")]
