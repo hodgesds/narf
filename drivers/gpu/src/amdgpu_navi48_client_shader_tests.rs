@@ -3,9 +3,10 @@
 // Linux kernel credits: see LICENSES.md.
 
 use super::*;
-use alloc::boxed::Box;
+use alloc::{boxed::Box, sync::Arc};
 use core::{future::Future, pin::Pin, sync::atomic::AtomicU32};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
 
 struct Card(u16);
 impl crate::drm_registry::DrmCard for Card {
@@ -335,7 +336,7 @@ fn client_shader_cancelled_publication_keeps_owned_bo_and_tables() -> TestResult
     use core::task::{Context, Waker};
     let card = crate::drm_registry::register_drm_card(Arc::new(Card(0x7590)));
     let gate = narf_scheduler::block_on_spin(gem::lock_placement_live(card)).unwrap();
-    let storage = Mutex::new(Some(prepare(card, &gate).unwrap()));
+    let storage = narf_lib::mutex::SharedMutex::new(Some(prepare(card, &gate).unwrap()));
     let mut retained = narf_scheduler::block_on_spin(storage.lock());
     let clients = &retained.as_ref().unwrap().clients;
     let roots = [clients[0].vm.root_phys(), clients[1].vm.root_phys()];

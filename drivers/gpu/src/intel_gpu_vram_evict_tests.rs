@@ -71,7 +71,7 @@ impl UserBackend for EvictBackend {
                 return Err(FsError::NoDevice);
             }
             if !self.pool.requires_ccs_clear() {
-                let mut clear = object.begin_cpu_vram_clear()?;
+                let mut clear = crate::intel_gpu_gem::GemObject::begin_cpu_vram_clear(&object)?;
                 loop {
                     // SAFETY: this fixture exclusively owns its fake LMEM aperture.
                     if let Some(fence) = unsafe { clear.clear_next() } {
@@ -173,13 +173,13 @@ pub(super) fn evict_fixture(
     .unwrap();
     vram_clear::fixture_seed(0, len, bar.virt);
     let mailbox = Arc::new(Mailbox {
-        status: SharedRegistryLock::new(Some(UserStatus {
+        status: IrqSafeSpinLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
             submission_version: gt.submission_version(),
             engines: gt.engines().unwrap(),
         })),
-        pending: SharedRegistryLock::new(Vec::new()),
+        pending: IrqSafeSpinLock::new(Vec::new()),
     });
     let backend = Arc::new(EvictBackend {
         platform,
@@ -231,7 +231,13 @@ fn smoke_dg2_vram_evict_saves_flat_ccs_and_migrates_back() -> TestResult {
     vram_clear::fixture_metadata(dpa, &ccs_pattern);
 
     // Evict to system memory: copies data + saves Flat-CCS into ccs_backup.
-    let freed = poll_now(obj.evict_to_system(backend.as_ref(), epoch, false)).unwrap();
+    let freed = poll_now(crate::intel_gpu_gem::GemObject::evict_to_system(
+        &obj,
+        backend.as_ref(),
+        epoch,
+        false,
+    ))
+    .unwrap();
     assert_eq!(freed, 65536);
     assert!(!obj.is_vram());
     assert!(obj.preferred_vram());
@@ -243,7 +249,14 @@ fn smoke_dg2_vram_evict_saves_flat_ccs_and_migrates_back() -> TestResult {
 
     // Poison freed Flat-CCS sideband, then migrate back to VRAM.
     vram_clear::fixture_metadata(0, &[0x5a; 256]);
-    poll_now(obj.migrate_to_vram(backend.as_ref(), &pool, true, epoch)).unwrap();
+    poll_now(crate::intel_gpu_gem::GemObject::migrate_to_vram(
+        &obj,
+        backend.as_ref(),
+        &pool,
+        true,
+        epoch,
+    ))
+    .unwrap();
     assert!(obj.is_vram());
     assert!(!obj.has_ccs_backup());
     assert_eq!(pool.used(), 65536);
@@ -300,7 +313,7 @@ fn smoke_bmg_vram_oom_eviction_exec_remigration_and_suspend_drain() -> TestResul
     assert_eq!(read1, pattern1);
 
     // An active CPU mapping pins obj3 against eviction.
-    let mapped = obj3.backing(0, 4096).unwrap();
+    let mapped = crate::intel_gpu_gem::GemObject::backing(&obj3, 0, 4096).unwrap();
     assert!(!obj3.is_evictable(false));
     // With obj2 scanout and obj3 CPU-mapped, another strict VRAM create must OOM cleanly.
     assert_eq!(

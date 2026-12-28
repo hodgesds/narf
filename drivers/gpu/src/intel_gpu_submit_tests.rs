@@ -169,10 +169,15 @@ fn smoke_submit_fence_composites_keep_foreign_and_syncobj_completion() -> TestRe
         .unwrap();
     let foreign = Arc::new(Foreign(AtomicBool::new(false)));
     let core = so::SyncObjCore::new(None);
-    core.add_point(so::from_drm_leaves(alloc::vec![producer.clone()]), 7);
+    core.add_point(
+        so::from_drm_leaves(alloc::vec![
+            crate::intel_gpu_fence::CompletionFence::as_drm_fence(&producer)
+        ]),
+        7,
+    );
     core.add_point(so::from_drm_leaves(alloc::vec![foreign.clone()]), 11);
     let leaves = so::to_drm_leaves(&core.fence().unwrap());
-    let exact: Arc<dyn DrmFence> = producer.clone();
+    let exact: Arc<dyn DrmFence> = crate::intel_gpu_fence::CompletionFence::as_drm_fence(&producer);
     assert!(leaves.iter().any(|f| Arc::ptr_eq(f, &exact)));
     assert_eq!(leaves.len(), 2);
     user.files.lock().insert(9, leaves);
@@ -206,7 +211,9 @@ fn smoke_submit_fence_composites_keep_foreign_and_syncobj_completion() -> TestRe
     for timeline in [false, true] {
         let handle = file.syncobjs.lock().create(0).unwrap();
         let core = file.syncobjs.lock().get(handle).unwrap().core().clone();
-        let payload = so::from_drm_leaves(alloc::vec![producer.clone()]);
+        let payload = so::from_drm_leaves(alloc::vec![
+            crate::intel_gpu_fence::CompletionFence::as_drm_fence(&producer)
+        ]);
         if timeline {
             core.add_point(payload, 7);
         } else {
@@ -279,7 +286,12 @@ fn smoke_submit_fence_loss_before_ack_waits_for_proven_reset() -> TestResult {
     let (_, producer) = gt
         .submit_user_batch(100, context.clone(), UserBatch(batch))
         .unwrap();
-    user.files.lock().insert(9, alloc::vec![producer.clone()]);
+    user.files.lock().insert(
+        9,
+        alloc::vec![crate::intel_gpu_fence::CompletionFence::as_drm_fence(
+            &producer
+        )],
+    );
     let mut wire = [0; 64];
     put64(&mut wire, 40, abi::EXEC_FENCE_SUBMIT);
     put64(&mut wire, 56, 9);

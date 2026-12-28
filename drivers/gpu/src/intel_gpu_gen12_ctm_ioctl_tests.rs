@@ -104,7 +104,7 @@ fn smoke_intel_gen12_ctm_only_raw_properties_test_only_and_lut_cursor_refusal() 
     }
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(SharedRegistryLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     request(&cpu, id, NONBLOCK | TEST_ONLY);
     assert!(
         admission(&queue, &cpu, &events, 7, drm_uapi::DRM_IOCTL_MODE_ATOMIC)
@@ -188,7 +188,7 @@ fn smoke_intel_gen12_ctm_raw_fifo_blob_pin_real_latch_and_original_clear() -> Te
         let id = blob(&mode);
         let queue = queue::Queue::new(mode.clone());
         let cpu = Cpu::new();
-        let events = Events::new(SharedRegistryLock::new(Default::default()));
+        let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
         let platform = MockPlatform::new();
         platform.set(COEFFICIENT, ORIGINAL);
         platform.set(0x4804, u32::MAX); // Gen12 never borrows MTL PAT authority.
@@ -272,7 +272,7 @@ fn smoke_intel_gen12_ctm_raw_foreign_route_resources_and_color_refuse_before_arm
         let id = blob(&mode);
         let queue = queue::Queue::new(mode.clone());
         let cpu = Cpu::new();
-        let events = Events::new(SharedRegistryLock::new(Default::default()));
+        let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
         let platform = MockPlatform::new();
         platform.set(register, value);
         let mut worker = Worker {
@@ -305,7 +305,7 @@ fn smoke_intel_gen12_ctm_cancel_and_master_close_restore_without_publication() -
         let id = blob(&mode);
         let queue = queue::Queue::new(mode.clone());
         let cpu = Cpu::new();
-        let events = Events::new(SharedRegistryLock::new(Default::default()));
+        let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
         let platform = MockPlatform::new();
         platform.set(COEFFICIENT, ORIGINAL);
         let device = Arc::new(platform.gen12(Gen12Platform::TigerLake));
@@ -353,7 +353,7 @@ fn smoke_intel_gen12_ctm_reset_requires_original_resource_and_complete_console_p
         let id = blob(&mode);
         let queue = queue::Queue::new(mode.clone());
         let cpu = Cpu::new();
-        let events = Events::new(SharedRegistryLock::new(Default::default()));
+        let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
         let platform = MockPlatform::new();
         platform.set(COEFFICIENT, ORIGINAL);
         let device = Arc::new(platform.gen12(family));
@@ -407,7 +407,7 @@ fn smoke_intel_gen12_ctm_partial_arm_quarantines_until_fresh_original_replay() -
     let id = blob(&mode);
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(SharedRegistryLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let platform = MockPlatform::new();
     platform.set(COEFFICIENT, ORIGINAL);
     platform.refuse_layout(CSC);
@@ -455,7 +455,7 @@ fn smoke_intel_gen12_ctm_replacement_master_projects_and_stale_close_preserves_n
         .unwrap();
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(SharedRegistryLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let platform = MockPlatform::new();
     let device = Arc::new(platform.gen12(Gen12Platform::AlderLakeN));
     let mut worker = Worker {
@@ -517,7 +517,7 @@ fn smoke_intel_gen12_ctm_coexists_with_owned_direct_primary_and_restores_both() 
     };
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(SharedRegistryLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let platform = MockPlatform::new();
     platform.set(COEFFICIENT, ORIGINAL);
     let device = Arc::new(platform.gen12(Gen12Platform::TigerLake));

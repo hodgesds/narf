@@ -23,6 +23,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use narf_arch::x86_64::cr::NARF_X86_NMI_GS_READY;
 use narf_arch::x86_64::msr;
 
 /// Per-CPU kernel-side storage. Field 0 *must* be `kernel_rsp_save`
@@ -119,11 +120,6 @@ static NARF_X86_NMI_KERNEL_GS: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
 /// Bound for the TSC_AUX index into [`NARF_X86_NMI_KERNEL_GS`].
 #[unsafe(no_mangle)]
 static NARF_X86_NMI_KERNEL_GS_LEN: u64 = narf_lib::percpu::MAX_CPUS as u64;
-
-/// Non-zero once RDTSCP is known to exist, so the NMI entry may execute it
-/// to read TSC_AUX. Zero keeps every NMI on the CS rule.
-#[unsafe(no_mangle)]
-static NARF_X86_NMI_GS_READY: AtomicU64 = AtomicU64::new(0);
 
 /// Publish `cpu`'s kernel GS base for the NMI entry.
 fn publish_nmi_kernel_gs(cpu: u32, addr: u64) {

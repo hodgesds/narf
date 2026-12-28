@@ -593,6 +593,8 @@ mod tests {
                 "target/raspi4b/Image",
                 "-dtb",
                 "bcm2711-rpi-4-b.dtb",
+                "-append",
+                "iommu=pt",
             ]
         );
         // A command line rides -append, which QEMU injects into

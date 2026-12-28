@@ -47,10 +47,10 @@ use alloc::string::String;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::FsError;
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::IrqSafeSpinLock};
 
 /// Serializes every queued control change.
-static CONTROL: Mutex<()> = Mutex::new(());
+static CONTROL: SharedMutex<()> = SharedMutex::new(());
 /// Set once a completed boot publishes its controls; cleared on loss.
 static READY: AtomicBool = AtomicBool::new(false);
 /// The applied level ([`ForcedLevel::code`]); the user's level for a
@@ -269,7 +269,8 @@ async fn apply_level(level: ForcedLevel) {
 /// (`gfx_v10_0_set_powergating_state` → `amdgpu_gfx_off_ctrl`): a GFXOFF
 /// disable request held while a profiling level runs.
 async fn umd_reference(hold: bool) {
-    static UMD_GFXOFF: Mutex<Option<crate::amdgpu_navi22_gfxoff::Reference>> = Mutex::new(None);
+    static UMD_GFXOFF: SharedMutex<Option<crate::amdgpu_navi22_gfxoff::Reference>> =
+        SharedMutex::new(None);
     let mut slot = UMD_GFXOFF.lock().await;
     if !hold {
         *slot = None;

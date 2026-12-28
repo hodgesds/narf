@@ -456,7 +456,8 @@ fn kwin_frames_and_probes_return_every_buffer_pin_and_framebuffer() -> TestResul
         // Every sixth frame the client dies first, with its buffer still
         // imported: the framebuffer and the dma-buf keep it until KWin
         // lets go.
-        let weak: narf_lib::tcb_arena::TcbWeak<GemObject> = Arc::downgrade(&buffer);
+        let weak: narf_lib::tcb_arena::TcbWeak<GemObject> =
+            narf_lib::tcb_arena::TcbArc::downgrade(&buffer);
         drop(buffer);
         if i % 6 == 5 {
             let Some(crashed) = DriCardFile::new(f.index) else {
@@ -468,7 +469,10 @@ fn kwin_frames_and_probes_return_every_buffer_pin_and_framebuffer() -> TestResul
             let Ok((fb, held)) = import_fb(&kms, &crashed, h) else {
                 return TestResult::Fail("second client import");
             };
-            let Some(orphan) = f.object(fb).map(|o| Arc::downgrade(&o)) else {
+            let Some(orphan) = f
+                .object(fb)
+                .map(|o| narf_lib::tcb_arena::TcbArc::downgrade(&o))
+            else {
                 return TestResult::Fail("second client framebuffer");
             };
             drop(crashed);
@@ -502,8 +506,10 @@ fn kwin_frames_and_probes_return_every_buffer_pin_and_framebuffer() -> TestResul
     // KWin exits: CLOSEFB of every framebuffer (the last frame's is still
     // on screen and stays, owned by no file), then both opens close.
     let (shown, _, _) = swapchain[47 % 3];
-    let weak: Vec<narf_lib::tcb_arena::TcbWeak<GemObject>> =
-        chain.iter().map(Arc::downgrade).collect();
+    let weak: Vec<narf_lib::tcb_arena::TcbWeak<GemObject>> = chain
+        .iter()
+        .map(narf_lib::tcb_arena::TcbArc::downgrade)
+        .collect();
     drop(chain);
     for (fb, handle, dmabuf) in swapchain {
         if closefb(&kms, fb) != Ok(0) || gem_close(&gbm, handle) != Ok(0) {
