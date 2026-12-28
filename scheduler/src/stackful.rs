@@ -2360,9 +2360,7 @@ unsafe fn try_direct_handoff(
 
         // SAFETY: source is the uniquely running task whose continuation this
         // switch saves; no executor can access its off-queue slot concurrently.
-        source_ref
-            .domain_byte
-            .store(narf_arch::current_domain_byte(), Ordering::Relaxed);
+        source_ref.store_routing(narf_arch::current_routing());
         target_ref.exec_ctx.store(root_exec, Ordering::Release);
         stamp_slice_start(target_ref, cpu);
         // SAFETY: this entire handoff publication runs on `cpu` with
@@ -2407,7 +2405,7 @@ unsafe fn try_direct_handoff(
         source_ref
             .cputime_ctx
             .store(cputime_switch_to(target_ref), Ordering::Relaxed);
-        narf_arch::set_current_domain_byte(target_ref.domain_byte.load(Ordering::Relaxed));
+        narf_arch::set_routing(target_ref.routing());
         // SAFETY: target AS/TLS/stack state was validated and published above.
         unsafe { prepare_direct_arch_state(target_ref) };
         user_fpu_restore_task(cpu, target_ref);
@@ -2501,9 +2499,7 @@ unsafe fn finish_direct_handoff(cpu: usize, current: *mut KernelTask, preempted:
         .foreign_cycles
         .fetch_add(ran, Ordering::Relaxed);
     // SAFETY: current is the uniquely running direct target.
-    current_ref
-        .domain_byte
-        .store(narf_arch::current_domain_byte(), Ordering::Relaxed);
+    current_ref.store_routing(narf_arch::current_routing());
     if current_ref.completed.load(Ordering::Acquire) {
         // SAFETY: same owned target-cell reference established above.
         unsafe { (*target).flag.store(true, Ordering::Release) };
@@ -2521,7 +2517,7 @@ unsafe fn finish_direct_handoff(cpu: usize, current: *mut KernelTask, preempted:
     // no other switch can look for it before it is here.
     // SAFETY: same owned target-cell reference established above.
     unsafe { (*target).mm.put(stopped_on) };
-    narf_arch::set_current_domain_byte(root_ref.domain_byte.load(Ordering::Relaxed));
+    narf_arch::set_routing(root_ref.routing());
     // SAFETY: same owned target-cell reference established above.
     user_perf_switch(unsafe { (*target).task }, false, current_ref);
     user_perf_switch(root_cell.task, true, root_ref);
@@ -3345,6 +3341,11 @@ pub struct KernelTask {
     domain_byte: TcbArc<crate::authority::DomainState>,
     #[cfg(not(feature = "native-ring"))]
     domain_byte: core::sync::atomic::AtomicU8,
+    /// The shared-allocation windows this task has open while it is off the
+    /// CPU, the other half of its [`narf_arch::AllocRouting`]. A direct handoff
+    /// goes from one task's stack to the next one's without the executor, so
+    /// the executor's slot cannot hold them.
+    alloc_windows: core::sync::atomic::AtomicU8,
     #[cfg(feature = "native-ring")]
     authority: Option<TcbArc<crate::CallerAuthority>>,
     /// Declared domain whose hardware scope `task_body_rust`
@@ -3353,6 +3354,9 @@ pub struct KernelTask {
     /// only, like `set_active_domain`. The stack stays FRAME-keyed
     /// for a declared task; see `domain_scope::StackfulDomainScope`.
     declared_domain: Option<narf_lib::id::DomainId>,
+    /// The windows that the future holds open inside the declared scope from
+    /// one poll to the next.
+    declared_windows: crate::domain_scope::CarriedWindows,
     /// Pointer to the executor's `KernelContext`. The executor
     /// stores its own ctx address here before switching in; the
     /// task reads it back to know where to switch when yielding.
@@ -3666,9 +3670,11 @@ impl KernelTask {
             )),
             #[cfg(not(feature = "native-ring"))]
             domain_byte: core::sync::atomic::AtomicU8::new(narf_lib::id::DomainId::FRAME.raw()),
+            alloc_windows: core::sync::atomic::AtomicU8::new(0),
             #[cfg(feature = "native-ring")]
             authority: None,
             declared_domain: None,
+            declared_windows: crate::domain_scope::CarriedWindows::new(),
             // `KernelContext::default()` is a real register struct on x86_64
             // and a unit struct elsewhere; the allow covers the unit-struct
             // arches where clippy would otherwise flag the constructor.
@@ -4079,13 +4085,12 @@ impl KernelTask {
         let perf_task = crate::current_task_id().raw();
         user_perf_switch(perf_task, true, self);
         // SAFETY: Valid memory or trusted environment
-        // The reported domain follows the task, the way the hardware
-        // enforcement state already does inside `ctx`. Restored before the
-        // switch and re-captured after, so a task preempted inside a scope
-        // does not leave `current_domain()` answering with its domain for
-        // whoever runs next.
-        let dispatcher_domain = narf_arch::current_domain_byte();
-        narf_arch::set_current_domain_byte(self.domain_byte.load(Ordering::Relaxed));
+        // The reported domain and the open shared-allocation windows follow
+        // the task, the way the hardware enforcement state already does inside
+        // `ctx`. Restored before the switch and re-captured after, so a task
+        // preempted inside a scope or a window does not leave the allocator
+        // answering with its domain for whoever runs next.
+        let dispatcher_routing = narf_arch::replace_routing(self.routing());
         let resume_irqs_masked = self.resume_irqs_masked.load(Ordering::Acquire);
         if resume_irqs_masked {
             debug_assert!(
@@ -4132,16 +4137,14 @@ impl KernelTask {
         complete_direct_return(resumed_cpu);
         complete_direct_root_poll(resumed_cpu, self as *mut KernelTask);
         // Both a voluntary yield and an involuntary preemption resume here,
-        // so one capture covers both: the CPU still holds the task's byte.
-        self.domain_byte
-            .store(narf_arch::current_domain_byte(), Ordering::Relaxed);
-        // Restore the dispatcher's byte, not FRAME: a nested poll
+        // so one capture covers both: the CPU still holds the task's routing.
+        // Restore the dispatcher's, not FRAME: a nested poll
         // from inside a scoped task's synchronous wait (sleep
         // pumps) must hand the outer task its domain back, and a
         // scoped executor/work item must not be un-scoped by
         // polling a stackful task. At the top level the dispatcher
-        // byte is FRAME, as before.
-        narf_arch::set_current_domain_byte(dispatcher_domain);
+        // reports FRAME.
+        self.store_routing(narf_arch::replace_routing(dispatcher_routing));
         // ── We are resumed here when the task yields back ──
         // Stack-overflow tripwire: catch a task whose kernel stack
         // grew past its bottom during the slice that just ended,
@@ -4280,13 +4283,12 @@ impl KernelTask {
         let perf_task = crate::current_task_id().raw();
         user_perf_switch(perf_task, true, self);
         // SAFETY: both contexts and the task-owned stack remain live.
-        // The reported domain follows the task, the way the hardware
-        // enforcement state already does inside `ctx`. Restored before the
-        // switch and re-captured after, so a task preempted inside a scope
-        // does not leave `current_domain()` answering with its domain for
-        // whoever runs next.
-        let dispatcher_domain = narf_arch::current_domain_byte();
-        narf_arch::set_current_domain_byte(self.domain_byte.load(Ordering::Relaxed));
+        // The reported domain and the open shared-allocation windows follow
+        // the task, the way the hardware enforcement state already does inside
+        // `ctx`. Restored before the switch and re-captured after, so a task
+        // preempted inside a scope or a window does not leave the allocator
+        // answering with its domain for whoever runs next.
+        let dispatcher_routing = narf_arch::replace_routing(self.routing());
         // SAFETY: both contexts and the task-owned stack remain live, and this
         // CPU exclusively owns the executor context for the switch round trip.
         let resume_irqs_masked = self.resume_irqs_masked.load(Ordering::Acquire);
@@ -4330,16 +4332,14 @@ impl KernelTask {
         complete_direct_return(resumed_cpu);
         complete_direct_root_poll(resumed_cpu, self as *mut KernelTask);
         // Both a voluntary yield and an involuntary preemption resume here,
-        // so one capture covers both: the CPU still holds the task's byte.
-        self.domain_byte
-            .store(narf_arch::current_domain_byte(), Ordering::Relaxed);
-        // Restore the dispatcher's byte, not FRAME: a nested poll
+        // so one capture covers both: the CPU still holds the task's routing.
+        // Restore the dispatcher's, not FRAME: a nested poll
         // from inside a scoped task's synchronous wait (sleep
         // pumps) must hand the outer task its domain back, and a
         // scoped executor/work item must not be un-scoped by
         // polling a stackful task. At the top level the dispatcher
-        // byte is FRAME, as before.
-        narf_arch::set_current_domain_byte(dispatcher_domain);
+        // reports FRAME.
+        self.store_routing(narf_arch::replace_routing(dispatcher_routing));
         self.check_stack_canary();
         user_perf_switch(perf_task, false, self);
         // SAFETY: same exclusive per-CPU slot as above.
@@ -4371,6 +4371,23 @@ impl KernelTask {
     /// that hold hardware locks across an `.await`-free region.
     pub fn set_no_preempt(&self, v: bool) {
         self.no_preempt.store(v, Ordering::Release);
+    }
+
+    /// What this CPU's allocations are routed by while the task runs. Read
+    /// before a switch to it.
+    fn routing(&self) -> narf_arch::AllocRouting {
+        narf_arch::AllocRouting::new(
+            self.domain_byte.load(Ordering::Relaxed),
+            self.alloc_windows.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Keep `routing` for the task's next run. Called on the CPU that it
+    /// leaves.
+    fn store_routing(&self, routing: narf_arch::AllocRouting) {
+        self.domain_byte.store(routing.domain(), Ordering::Relaxed);
+        self.alloc_windows
+            .store(routing.windows(), Ordering::Relaxed);
     }
 
     /// Set the domain this task reports (`current_domain()`) while it
@@ -4768,6 +4785,7 @@ extern "C" fn task_body_rust(task: *mut KernelTask) -> ! {
             let _declared_scope = task
                 .declared_domain
                 .map(crate::domain_scope::StackfulDomainScope::enter_declared);
+            let _windows = task.declared_windows.resume();
             // SAFETY: `install_active_poll_waker` initialized this stable,
             // task-owned slot. This lexical scope ends the `Context` borrow
             // before the normal-return destroy below.
@@ -6644,7 +6662,7 @@ impl Drop for StackfulAdapter {
         // RCU deferral wraps the arena box in a heap box purely
         // as the retire vehicle (the wrapper/header allocation
         // is the RCU crate's, named in the census).
-        narf_rcu::retire_box(Box::new(task));
+        narf_rcu::retire_box(narf_lib::sync::shared_box(task));
     }
 }
 
@@ -11938,6 +11956,11 @@ pub mod tests {
                         child
                             .peer_ran_direct
                             .store(direct_handoff_active(this_cpu()), Ordering::Release);
+                        // The root blocked inside a shared-allocation window,
+                        // which is the root's alone.
+                        if narf_arch::current_routing().windows() != 0 {
+                            child.fail(10);
+                        }
                         child.exception_first.store(
                             child.exception_ran.load(Ordering::Acquire),
                             Ordering::Release,
@@ -12033,7 +12056,12 @@ pub mod tests {
                 // SAFETY: this is the current task on its own stack, with its
                 // executor continuation pinned across the switch. Its runnable
                 // flag is clear, so this is a genuine block.
-                unsafe { yield_current_stackful() };
+                narf_lib::sync::with_shared_alloc(|| unsafe {
+                    yield_current_stackful();
+                    if narf_arch::current_routing().windows() != 1 {
+                        parent.fail(11);
+                    }
+                });
                 if parent.peer_runs.load(Ordering::Acquire) != 2 {
                     parent.fail(5);
                 }
@@ -12084,6 +12112,10 @@ pub mod tests {
             }
             8 => return TestResult::Fail("the spawned wakee was not in the run queue"),
             9 => return TestResult::Fail("the wake before the block was not staged"),
+            10 => {
+                return TestResult::Fail("a task inherited the shared window of the one before it")
+            }
+            11 => return TestResult::Fail("a blocked task came back without its shared window"),
             _ => return TestResult::Fail("unexpected block pick failure"),
         }
         if !finished || peer_runs != 3 {
@@ -13310,11 +13342,11 @@ pub mod tests {
                     self.polled = true;
                     // Enter and yield without leaving -- the situation an
                     // involuntary preemption creates.
-                    narf_arch::enter_domain_scope(SCOPED);
+                    let _ = narf_arch::enter_domain_scope(SCOPED);
                     return Poll::Pending;
                 }
                 AFTER_YIELD.store(narf_arch::current_domain_byte(), Ordering::Release);
-                narf_arch::set_current_domain_byte(DomainId::FRAME.raw());
+                narf_arch::set_routing(narf_arch::AllocRouting::NEUTRAL);
                 Poll::Ready(())
             }
         }

@@ -2503,6 +2503,13 @@ pub struct DomainSavedState {
 impl DomainSavedState {
     pub fn current_domain(&self) -> DomainId;
     pub fn is_active(&self) -> bool;
+    /// The kernel's own rights, whatever scope the caller runs in: what a
+    /// task starts with.
+    pub fn neutral() -> Self;
+    /// With the caller's kernel stack reachable (PKS: its key admitted).
+    pub fn on_this_stack(self) -> Self;
+    /// Whether restoring either gives the CPU the same rights.
+    pub fn same_rights(&self, other: &Self) -> bool;
 }
 pub fn save_domain_state() -> DomainSavedState;
 pub fn restore_domain_state(s: &DomainSavedState);

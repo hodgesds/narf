@@ -99,6 +99,12 @@ surfaces (`scheduler`, `net`, `filesystem`, `acpi`, `aml`,
   constructed under the lock (including constructor arguments,
   evaluated after `lock()`) — lands shared whoever registered
   first.
+- A window belongs to the code that opened it. A domain, module or
+  BPF scope opened inside it allocates from its own domain and gives
+  the window back when it ends; an interrupt, a page fault of the
+  kernel and the foreign work of a waiter start without it. So a
+  callback under a registry guard does not turn a driver's private
+  memory into shared, uncharged memory.
 - **All** `IrqSafeSpinLock`s in the six surfaces convert (456
   registry statics plus every per-object interior lock: fs
   inode/dentry/superblock, GPU GEM/VM/card, socket, AML
@@ -114,8 +120,10 @@ surfaces (`scheduler`, `net`, `filesystem`, `acpi`, `aml`,
   (GPU platform owners/controllers/SMU/display, boot log, fs
   device-mapper/cgroup transition locks, …). Window depth is
   per-task state the scheduler saves/restores beside the domain
-  byte, so a guard held across `.await` neither leaks FRAME
-  routing to the next task nor loses it on resume.
+  byte, on a direct handoff as well, so a guard held across `.await`
+  neither leaks FRAME routing to the next task nor loses it on
+  resume. A future that enters its domain per poll carries the
+  windows of its inside itself (`CarriedWindows`).
 - Hot scheduler queues carry typed ownership instead of the
   window (no per-lock routing swap): `READY`/`WAKE_INBOX` are
   `ArenaDeque`, `PARKED` slots/capped and `TASK_AFFINITY` are

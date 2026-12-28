@@ -124,7 +124,7 @@ use crate::{
 /// the crossing as entering the caller's domain outright, which is
 /// also what restores the root that maps the caller's user pages.
 struct CrossingScope {
-    previous: Option<u8>,
+    previous: narf_arch::AllocRouting,
     saved: Option<<narf_arch::Domain as narf_arch::DomainPrimitive>::SavedState>,
     _preempt: narf_scheduler::PreemptGuard,
     _not_send: core::marker::PhantomData<*mut ()>,
@@ -135,17 +135,17 @@ impl CrossingScope {
         use narf_arch::DomainPrimitive;
 
         let preempt = narf_scheduler::preempt_disable();
-        let current = narf_arch::current_domain_byte();
-        if current == caller.raw() && extra.is_none() {
+        // The handler's shared-allocation windows stay behind too: what the
+        // caller's service allocates is the caller's.
+        let previous = narf_scheduler::enter_domain_scope(caller.raw());
+        if previous.domain() == caller.raw() && extra.is_none() {
             return Self {
-                previous: None,
+                previous,
                 saved: None,
                 _preempt: preempt,
                 _not_send: core::marker::PhantomData,
             };
         }
-        let previous =
-            (current != caller.raw()).then(|| narf_scheduler::enter_domain_scope(caller.raw()));
         #[cfg(target_arch = "x86_64")]
         let active = narf_arch::x86_64::pks::is_active() || narf_arch::x86_64::pcid::is_active();
         #[cfg(target_arch = "aarch64")]
@@ -210,9 +210,7 @@ impl Drop for CrossingScope {
             // handler resumes.
             unsafe { narf_arch::Domain::exit_domain(saved) };
         }
-        if let Some(previous) = self.previous {
-            narf_scheduler::exit_domain_scope(previous);
-        }
+        narf_scheduler::exit_domain_scope(self.previous);
     }
 }
 
@@ -678,6 +676,8 @@ pub fn shared_fence(fence: Arc<dyn DrmFence>, instance: DomainId) -> Arc<dyn Drm
 /// memory with the instance key denied.
 struct ScopedFuture<'a, T> {
     domain: DomainId,
+    /// The windows of shared guards that `inner` holds between polls.
+    windows: narf_scheduler::domain_scope::CarriedWindows,
     inner: Option<FsFuture<'a, T>>,
 }
 
@@ -692,9 +692,11 @@ impl<T> core::fmt::Debug for ScopedFuture<'_, T> {
 impl<T> Future for ScopedFuture<'_, T> {
     type Output = Result<T, FsError>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let _scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(self.domain);
-        self.inner
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let _scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(this.domain);
+        let _windows = this.windows.resume();
+        this.inner
             .as_mut()
             .expect("scoped future polled after drop")
             .as_mut()
@@ -706,6 +708,7 @@ impl<T> Drop for ScopedFuture<'_, T> {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
             let _scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(self.domain);
+            let _windows = self.windows.resume();
             drop(inner);
         }
     }
@@ -762,6 +765,7 @@ fn scoped_box<'a, T: 'a>(instance: DomainId, inner: FsFuture<'a, T>) -> FsFuture
     narf_lib::sync::with_shared_alloc(|| -> FsFuture<'a, T> {
         Box::pin(ScopedFuture {
             domain: instance,
+            windows: narf_scheduler::domain_scope::CarriedWindows::new(),
             inner: Some(inner),
         })
     })
@@ -844,6 +848,7 @@ pub fn scope_ioctl<'a>(
         Box::pin(ScopedIoctlFuture {
             inner: ScopedFuture {
                 domain: instance,
+                windows: narf_scheduler::domain_scope::CarriedWindows::new(),
                 inner: Some(inner),
             },
             _context: context,

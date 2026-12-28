@@ -135,6 +135,11 @@ pub trait DomainPrimitive {
     /// Read the live domain-rights state on this CPU into `out`.
     unsafe fn save() -> Self::SavedState;
 
+    /// The kernel's own rights, with no domain scope open: what
+    /// `kernel_switch` leaves on the CPU between two tasks. A process's
+    /// address space and EL0's settings are as they are now.
+    unsafe fn neutral() -> Self::SavedState;
+
     /// Restore `s` to the live domain-rights state on this CPU.
     /// Must serialise with respect to subsequent loads / stores.
     unsafe fn restore(s: Self::SavedState);
@@ -173,6 +178,26 @@ pub trait DomainPrimitive {
 }
 
 pub enum DomainBackend { Pks, Mte }
+
+/// `routing`: what this CPU allocates from. One word per CPU holds the
+/// reported domain and the number of open shared-allocation windows.
+pub struct AllocRouting(/* u16 */);        // Copy, Eq; NEUTRAL = FRAME, no window
+impl AllocRouting {
+    pub const fn new(domain: u8, windows: u8) -> Self;
+    pub const fn domain(self) -> u8;
+    pub const fn windows(self) -> u8;
+    pub const fn allocation_domain(self) -> u8; // FRAME inside a window
+}
+pub fn current_routing() -> AllocRouting;
+pub fn replace_routing(next: AllocRouting) -> AllocRouting;
+pub fn set_routing(saved: AllocRouting);   // on a switch to another task
+pub fn current_domain_byte() -> u8;        // the reported domain, windows or not
+pub fn enter_domain_scope(domain: u8) -> AllocRouting; // sets the windows aside
+pub fn exit_domain_scope(previous: AllocRouting);
+pub fn replace_shared_alloc_windows(windows: u8) -> u8;
+/// FRAME and no window until it drops: interrupts, faults, foreign work.
+pub struct NeutralRouting;
+impl NeutralRouting { pub fn enter() -> Self; }
 
 /// Architecture-owned trap ABI. `frame` materialises this exact layout in
 /// assembly and the executor receives only a typed reference when deciding
@@ -1089,6 +1114,16 @@ pub mod kernel_fpu {
   `BACKEND == Pks` via `#[cfg(target_arch = "x86_64")]` or provide a
   fallback that accepts the MTE discipline cost. Treating the two as
   symmetric is a bug, not a simplification.
+- **Allocation routing follows the code that runs, not the CPU.**
+  `enter_domain_scope` sets the open shared-allocation windows aside with the
+  domain, so code inside a scope allocates its own memory wherever the scope
+  was opened, and `exit_domain_scope` puts both back. A task switch carries the
+  whole `AllocRouting`. An interrupt body, an NMI, the service of a page fault
+  that the kernel took, and the kernel's part of a tick's exit path run under
+  `NeutralRouting` and leave the word as they found it before anything is
+  rescheduled. Every change finds its CPU and touches that CPU's word with
+  interrupts masked, or a task that moved in between would change the routing
+  of whatever runs on the CPU it left.
 - **Speculation policy is current-CPU scoped.** A transition masks and
   restores ordinary IRQ delivery, rejects nested transitions, updates only
   the executing CPU's hardware state, and publishes observable state only
