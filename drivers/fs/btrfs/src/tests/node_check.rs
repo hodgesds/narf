@@ -97,7 +97,7 @@ fn trees(nodes: Vec<Vec<u8>>) -> Option<Arc<BtrfsVolume<narf_block::SyncBlock>>>
         node[..4].copy_from_slice(&sum.to_le_bytes());
         runs.push((total + offset, node));
     }
-    let device = Arc::new(SparseImageDevice {
+    let device = TcbArc::new(SparseImageDevice {
         runs,
         total: total + length,
         lba_size: 512,

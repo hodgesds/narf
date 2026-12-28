@@ -9,6 +9,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockDeviceSync;
 use narf_filesystem::{FsError, FsInstance};
@@ -48,7 +49,7 @@ fn corrupt(dev: &WritableSparseDevice, offset: u64, len: usize) {
 
 /// The laptop fixture (DUP metadata) mounted read-write, with the physical
 /// copies of its fs-tree root node.
-fn dup_fixture() -> Option<(Arc<WritableSparseDevice>, Vol, u64, u64, u64)> {
+fn dup_fixture() -> Option<(TcbArc<WritableSparseDevice>, Vol, u64, u64, u64)> {
     let dev = writable_sparse(FIXTURE_LAPTOP_SPARSE);
     let vol = mount_writable(dev.clone()).ok()?;
     let (node, _) = vol.fs_tree_root();

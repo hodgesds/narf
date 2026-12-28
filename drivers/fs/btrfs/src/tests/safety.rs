@@ -10,6 +10,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FsError, FsInstance};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -785,7 +786,7 @@ kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_root_rw_never_grows);
 /// `total_bytes`: the partition's spare tail is never allocated.
 fn smoke_btrfs_growth_capped_at_device_total_bytes() -> TestResult {
     let base = writable_sparse(FIXTURE_MIRROR_SPARSE);
-    let dev = Arc::new(WritableSparseDevice {
+    let dev = TcbArc::new(WritableSparseDevice {
         reads: core::sync::atomic::AtomicUsize::new(0),
         runs: base.runs.clone(),
         total: base.total + (64 << 20),

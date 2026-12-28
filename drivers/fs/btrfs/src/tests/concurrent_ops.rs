@@ -51,7 +51,7 @@ fn run_parallel(jobs: Vec<(u32, Job)>) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn fresh() -> Result<(Arc<WritableSparseDevice>, Vol), &'static str> {
+fn fresh() -> Result<(TcbArc<WritableSparseDevice>, Vol), &'static str> {
     if narf_lib::smp::cpu_count() < 5 {
         return Err("skip");
     }

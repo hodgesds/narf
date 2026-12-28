@@ -93,7 +93,7 @@ impl Drop for Queued {
 /// The fake RTC in place of the machine's, and a wakeup source with no event
 /// in progress for the device. Both are as before on drop.
 struct Fixture {
-    fake: Arc<FakeRtc>,
+    fake: TcbArc<FakeRtc>,
     old: Option<TcbArc<dyn RtcHardware>>,
     /// The machine has the device already.
     live: bool,
@@ -113,7 +113,7 @@ impl Fixture {
         if !live {
             let _ = wakeup::platform_device_init_wakeup(DEVICE);
         }
-        let fake = Arc::new(FakeRtc {
+        let fake = TcbArc::new(FakeRtc {
             can_wake,
             broken: AtomicBool::new(false),
             alarms: IrqSafeSpinLock::new(Vec::new()),

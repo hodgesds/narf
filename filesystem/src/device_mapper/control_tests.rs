@@ -14,18 +14,18 @@ use narf_lib::tcb_arena::TcbArc;
 /// Two disks of 1024 sectors, each sector filled with its own number, in an
 /// otherwise empty registry.
 struct Disks {
-    a: Arc<Ram>,
+    a: TcbArc<Ram>,
     saved: Option<Vec<narf_block::RegisteredBlockDevice>>,
 }
 
 impl Disks {
     fn new() -> Self {
-        fn disk() -> Arc<Ram> {
+        fn disk() -> TcbArc<Ram> {
             let mut bytes = vec![0u8; 1024 * 512];
             for (i, sector) in bytes.chunks_mut(512).enumerate() {
                 sector.fill(i as u8);
             }
-            Arc::new(Ram(IrqSafeSpinLock::new(bytes)))
+            TcbArc::new(Ram(IrqSafeSpinLock::new(bytes)))
         }
         crate::sysfs::__reset_for_test();
         let saved = Some(registry::__snapshot_for_test());
@@ -771,7 +771,7 @@ impl BlockDeviceSync for Coarse {
 fn block_size_change() -> Result<(), &'static str> {
     let _disks = Disks::new();
     let coarse = Coarse(Ram(IrqSafeSpinLock::new(vec![0u8; 1024 * 512])));
-    narf_block::register_block_device("dmt-c", Arc::new(coarse));
+    narf_block::register_block_device("dmt-c", TcbArc::new(coarse));
     let fine = [(0, 64, "linear", "/dev/dmt-a 0")];
     let dm = activate("dmt-lv", &fine)?;
     let view = narf_block::find_block_device(dm).ok_or("device")?;

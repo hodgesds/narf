@@ -4460,10 +4460,6 @@ impl narf_power::system_pm::AsyncSystemPm
     }
 }
 
-/// All PCI netdevs live under their one physical radio.  The stack's
-/// function-pointer hooks are context-dispatched, so an Ethernet frame can
-/// never fall through to a sibling virtual interface.
-
 /// Arena-backed `AsyncSystemPm` handle for a PCI netdev: the registry
 /// payload is the wrapper; the device object itself stays driver-private.
 struct PciSystemPm(Arc<PciNetdev>);
@@ -4490,6 +4486,9 @@ impl narf_power::system_pm::AsyncSystemPm for PciSystemPm {
     }
 }
 
+/// All PCI netdevs live under their one physical radio.  The stack's
+/// function-pointer hooks are context-dispatched, so an Ethernet frame can
+/// never fall through to a sibling virtual interface.
 static ACTIVE: IrqSafeSpinLock<TcbVec<Arc<PciNetdev>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Snapshot the still-live netdevs bound to one physical WCN6855.  The

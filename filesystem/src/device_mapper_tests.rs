@@ -80,7 +80,7 @@ impl Drop for Cleanup {
 }
 fn lifecycle() -> Result<(), &'static str> {
     let _cleanup = Cleanup;
-    let ram = Arc::new(Ram(IrqSafeSpinLock::new(vec![0x5a; 1024 * 1024])));
+    let ram = TcbArc::new(Ram(IrqSafeSpinLock::new(vec![0x5a; 1024 * 1024])));
     narf_block::register_block_device("dm-test-backing", ram.clone());
     let mut b = request("narf-dm-test");
     text_field(&mut b, 176, 129, "CRYPT-LUKS2-test");
@@ -313,7 +313,7 @@ impl BootRootFixture {
         policy::__set_root_arg_for_test(Some(Some("UUID=01234567-89ab-cdef-0123-456789abcdef")));
         registry::register_block_device(
             "dmroot-disk",
-            Arc::new(Ram(IrqSafeSpinLock::new(vec![0; 512 * 1024]))),
+            TcbArc::new(Ram(IrqSafeSpinLock::new(vec![0; 512 * 1024]))),
         );
         registry::register_partition_device(
             "dmroot-diskp2",

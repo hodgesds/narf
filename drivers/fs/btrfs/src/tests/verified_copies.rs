@@ -48,7 +48,10 @@ fn corrupt(dev: &WritableSparseDevice, offset: u64, len: usize) {
 }
 
 /// The member whose superblock names `devid`.
-fn member(devices: &[Arc<WritableSparseDevice>], devid: u64) -> Option<Arc<WritableSparseDevice>> {
+fn member(
+    devices: &[TcbArc<WritableSparseDevice>],
+    devid: u64,
+) -> Option<TcbArc<WritableSparseDevice>> {
     devices
         .iter()
         .find(|dev| {
@@ -81,7 +84,7 @@ fn payload_reads_back(vol: &Vol) -> bool {
 /// Every direct copy of `logical` on `devices` holds `want`.
 fn every_copy_is(
     vol: &Vol,
-    devices: &[Arc<WritableSparseDevice>],
+    devices: &[TcbArc<WritableSparseDevice>],
     logical: u64,
     want: &[u8],
 ) -> Result<(), &'static str> {
@@ -194,10 +197,10 @@ fn replace_does_not_propagate(fixture: &[&[u8]], redundant: bool) -> Result<(), 
     if !matches!(poll_once(vol.sync_to_disk()), Some(Ok(()))) {
         return Err("sync after the replace failed");
     }
-    let members: Vec<Arc<WritableSparseDevice>> = devices
+    let members: Vec<TcbArc<WritableSparseDevice>> = devices
         .iter()
         .map(|dev| {
-            if Arc::ptr_eq(dev, &bad) {
+            if TcbArc::ptr_eq(dev, &bad) {
                 replacement.clone()
             } else {
                 dev.clone()

@@ -15,7 +15,7 @@ use alloc::string::String;
 use narf_filesystem::{DirOps, FileOps, FsInstance};
 
 type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
-type Device = Arc<WritableSparseDevice>;
+type Device = TcbArc<WritableSparseDevice>;
 type Dir = Arc<dyn DirOps>;
 type Items = Vec<(BtrfsKey, Vec<u8>)>;
 type Outcome = Result<(), &'static str>;

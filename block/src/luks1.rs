@@ -935,7 +935,7 @@ pub(crate) mod tests {
                 Err(BlockIoError::OutOfRange)
             }
         }
-        let disk = Arc::new(UnreadableKeyslot(Image(
+        let disk = TcbArc::new(UnreadableKeyslot(Image(
             header_fixture().to_vec(),
             SECTOR_BYTES,
         )));

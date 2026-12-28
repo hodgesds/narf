@@ -9,7 +9,6 @@
 extern crate alloc;
 use narf_lib::tcb_arena::TcbArc;
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::pin::pin;
 use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -80,7 +79,7 @@ impl RtcHardware for FakeRtc {
 
 /// Swaps the fake in and restores the real RTC (and clock) on drop.
 struct Fixture {
-    fake: Arc<FakeRtc>,
+    fake: TcbArc<FakeRtc>,
     old: Option<TcbArc<dyn RtcHardware>>,
 }
 
@@ -92,7 +91,7 @@ impl Fixture {
     fn with(max_ahead: Option<i64>) -> Self {
         NOW.store(T0, Ordering::Release);
         __set_clock_for_test(Some(fake_now));
-        let fake = Arc::new(FakeRtc {
+        let fake = TcbArc::new(FakeRtc {
             max_ahead: max_ahead.unwrap_or(0),
             programmed: IrqSafeSpinLock::new(Vec::new()),
             irq: AtomicBool::new(false),
@@ -620,7 +619,7 @@ kernel_test_in!("filesystem/rtc_class", smoke_rtc_set_time_round_trip);
 
 fn smoke_rtc_secondary_registry() -> TestResult {
     let mk = |clock: i64| -> TcbArc<dyn RtcHardware> {
-        Arc::new(FakeRtc {
+        TcbArc::new(FakeRtc {
             max_ahead: 86_399,
             programmed: IrqSafeSpinLock::new(Vec::new()),
             irq: AtomicBool::new(false),

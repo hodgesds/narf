@@ -1154,6 +1154,7 @@ fn send_unreliable(
 pub mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::tcb_arena::TcbArc;
 
     use crate::controller::{BringupPhase, Controller};
     use crate::opcode as op;

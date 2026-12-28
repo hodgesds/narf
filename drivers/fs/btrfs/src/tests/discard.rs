@@ -14,7 +14,7 @@ use narf_lib::tcb_arena::TcbArc;
 
 type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
 
-fn mount(device: &Arc<WritableSparseDevice>) -> Result<Vol, &'static str> {
+fn mount(device: &TcbArc<WritableSparseDevice>) -> Result<Vol, &'static str> {
     mount_writable(device.clone()).map_err(|_| "the image did not mount")
 }
 

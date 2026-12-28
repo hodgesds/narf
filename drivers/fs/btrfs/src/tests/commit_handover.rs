@@ -47,8 +47,8 @@ pub(super) fn poll_n<F: core::future::Future + ?Sized>(
 }
 
 /// The device as a crash at this instant would leave it.
-pub(super) fn crash_image(device: &WritableSparseDevice) -> Arc<WritableSparseDevice> {
-    Arc::new(WritableSparseDevice {
+pub(super) fn crash_image(device: &WritableSparseDevice) -> TcbArc<WritableSparseDevice> {
+    TcbArc::new(WritableSparseDevice {
         runs: device.runs.clone(),
         total: device.total,
         lba_size: device.lba_size,

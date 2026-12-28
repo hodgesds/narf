@@ -248,13 +248,13 @@ impl Navi22Pm {
         })
     }
     pub(crate) fn attach(&self, device: &TcbArc<RuntimePmDevice>) {
-        *self.device.lock() = Some(Arc::downgrade(device));
+        *self.device.lock() = Some(TcbArc::downgrade(device));
     }
     fn device(&self) -> Option<TcbArc<RuntimePmDevice>> {
         self.device
             .lock()
             .as_ref()
-            .and_then(alloc::sync::Weak::upgrade)
+            .and_then(narf_lib::tcb_arena::TcbWeak::upgrade)
     }
     /// amdgpu_pmops_runtime_checks: RUNPM_NONE refuses;
     /// `amdgpu_runtime_idle_check_display` against the published outputs;

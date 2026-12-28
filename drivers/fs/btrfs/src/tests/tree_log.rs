@@ -52,7 +52,7 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
-fn mount(device: &Arc<WritableSparseDevice>) -> Result<Vol, &'static str> {
+fn mount(device: &TcbArc<WritableSparseDevice>) -> Result<Vol, &'static str> {
     mount_writable(device.clone()).map_err(|_| "the image did not mount")
 }
 
@@ -135,8 +135,8 @@ const INODE_NLINK: usize = 40;
 /// Mount `image`, a device as a crash left it with a log named: the mount
 /// replays the log and commits, and its superblock no longer names one.
 fn replay(
-    image: Arc<WritableSparseDevice>,
-) -> Result<(Arc<WritableSparseDevice>, Vol), &'static str> {
+    image: TcbArc<WritableSparseDevice>,
+) -> Result<(TcbArc<WritableSparseDevice>, Vol), &'static str> {
     if log_root(&image) == 0 {
         return Err("no log on the device to replay");
     }
@@ -153,12 +153,12 @@ fn replay(
 
 /// [`replay`] of the device as a crash now would leave it.
 fn crash_and_mount(
-    device: &Arc<WritableSparseDevice>,
-) -> Result<(Arc<WritableSparseDevice>, Vol), &'static str> {
+    device: &TcbArc<WritableSparseDevice>,
+) -> Result<(TcbArc<WritableSparseDevice>, Vol), &'static str> {
     replay(crash_image(device))
 }
 
-fn after_crash(device: &Arc<WritableSparseDevice>) -> Result<Vol, &'static str> {
+fn after_crash(device: &TcbArc<WritableSparseDevice>) -> Result<Vol, &'static str> {
     crash_and_mount(device).map(|(_, vol)| vol)
 }
 
@@ -1327,7 +1327,7 @@ kernel_test_in!(
 
 /// Whether the read-write gate would replay the log `device` names, asked
 /// of the device as a crash now would leave it.
-fn gate_admits(device: &Arc<WritableSparseDevice>) -> Result<bool, &'static str> {
+fn gate_admits(device: &TcbArc<WritableSparseDevice>) -> Result<bool, &'static str> {
     let image = crash_image(device);
     let probe = mount_writable_ro(image).map_err(|_| "read-only mount failed")?;
     let verdict = poll_once(crate::write::log_replay::replayable(&probe));
@@ -1469,7 +1469,7 @@ kernel_test_in!(
 
 /// `mount(2)` of `device`, under `narf.disks=root-rw` or without a policy.
 fn mount_as(
-    device: &Arc<WritableSparseDevice>,
+    device: &TcbArc<WritableSparseDevice>,
     root_rw: bool,
     read_only: bool,
 ) -> Result<Vol, FsError> {
@@ -1478,14 +1478,14 @@ fn mount_as(
 
 /// [`mount_as`] with `ro,rescue=nologreplay`.
 fn mount_without_the_log(
-    device: &Arc<WritableSparseDevice>,
+    device: &TcbArc<WritableSparseDevice>,
     root_rw: bool,
 ) -> Result<Vol, FsError> {
     mount_with(device, root_rw, true, true)
 }
 
 fn mount_with(
-    device: &Arc<WritableSparseDevice>,
+    device: &TcbArc<WritableSparseDevice>,
     root_rw: bool,
     read_only: bool,
     nologreplay: bool,

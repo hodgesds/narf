@@ -1598,7 +1598,7 @@ pub mod narf_power {
         struct Registered {
             token: u64,
             name: alloc::string::String,
-            ops: TcbArc<dyn DevicePmOps>,
+            ops: Arc<dyn DevicePmOps>,
         }
 
         static OPS: SpinLock<Vec<Registered>> = SpinLock::new(Vec::new());
@@ -1632,7 +1632,7 @@ pub mod narf_power {
 
         /// `pci_bus_type.pm` around the driver's `dev_pm_ops`: registered
         /// with the kernel's PCI bus PM layer under interface `name`.
-        pub fn register_pci_driver_pm(name: &str, pm: Arc<PciDevPm>, ops: TcbArc<dyn DevicePmOps>) {
+        pub fn register_pci_driver_pm(name: &str, pm: Arc<PciDevPm>, ops: Arc<dyn DevicePmOps>) {
             let ifindex = super::super::super::net::narf_net::iface::ifindex_of(name).unwrap_or(0);
             OPS.lock().push(Registered {
                 token: pm.token,

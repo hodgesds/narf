@@ -24,7 +24,7 @@ const DEV_UUID: usize = format::SUPERBLOCK_DEV_ITEM_OFFSET + format::DEV_ITEM_UU
 /// LBAs of a superblock copy on a [`WritableSparseDevice`].
 const SUPER_BLOCKS: u16 = (format::SUPERBLOCK_SIZE / 512) as u16;
 
-type Disk = Arc<WritableSparseDevice>;
+type Disk = TcbArc<WritableSparseDevice>;
 type Volume = Arc<BtrfsVolume<SyncBlock>>;
 
 fn read_super(disk: &Disk, offset: u64) -> Result<Vec<u8>, &'static str> {
@@ -66,7 +66,7 @@ fn runs_on(vol: &Volume, disks: &[&Disk]) -> bool {
         && members
             .iter()
             .zip(disks)
-            .all(|(member, disk)| Arc::ptr_eq(&member.0, &as_source(disk)))
+            .all(|(member, disk)| TcbArc::ptr_eq(&member.0, &as_source(disk)))
 }
 
 fn mount(disks: &[&Disk]) -> Result<Volume, &'static str> {
@@ -273,7 +273,7 @@ impl BlockDeviceSync for Plugged {
 fn external_disk_follows_the_named_one() -> Result<(), &'static str> {
     // `old` is `two` as it was before the last commit.
     let ([one, two, old], newest) = replaced_set()?;
-    let external: TcbArc<dyn BlockDeviceSync> = Arc::new(Plugged(one));
+    let external: TcbArc<dyn BlockDeviceSync> = TcbArc::new(Plugged(one));
     let (two, old) = (as_source(&two), as_source(&old));
     let mount = |set: [&TcbArc<dyn BlockDeviceSync>; 2]| {
         let devices = set.iter().map(|&disk| SyncBlock::new(disk.clone()));
@@ -291,7 +291,7 @@ fn external_disk_follows_the_named_one() -> Result<(), &'static str> {
             && members
                 .iter()
                 .zip(disks)
-                .all(|(member, &disk)| Arc::ptr_eq(&member.0, disk))
+                .all(|(member, &disk)| TcbArc::ptr_eq(&member.0, disk))
     };
 
     let vol = mount([&old, &external])?;
@@ -422,7 +422,7 @@ fn mounted_filesystem_is_its_own_disks() -> Result<(), &'static str> {
     }
     drop((first, again));
     match mount_shared(&copy) {
-        Ok(vol) if Arc::ptr_eq(&vol.member_devices()[0].0, &copy) => Ok(()),
+        Ok(vol) if TcbArc::ptr_eq(&vol.member_devices()[0].0, &copy) => Ok(()),
         _ => Err("an unmounted filesystem did not mount from its new place"),
     }
 }

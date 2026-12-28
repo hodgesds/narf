@@ -25,7 +25,7 @@ fn done<T>(r: Option<Result<T, FsError>>, why: &'static str) -> Result<T, &'stat
     r.and_then(|r| r.ok()).ok_or(why)
 }
 
-fn mount(device: &Arc<WritableSparseDevice>) -> Result<Vol, &'static str> {
+fn mount(device: &TcbArc<WritableSparseDevice>) -> Result<Vol, &'static str> {
     mount_writable(device.clone()).map_err(|_| "the image did not mount")
 }
 

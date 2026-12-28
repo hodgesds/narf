@@ -17,7 +17,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::{pin, Pin};
@@ -139,7 +139,7 @@ impl Drop for Dev {
         let _ = run(devfreq_remove_device(&self.df));
         // The device keeps the fake: let go of the fake's back reference,
         // so the device's `this` is its one weak reference again.
-        *self.fake.df.lock() = Weak::new();
+        *self.fake.df.lock() = TcbWeak::new();
     }
 }
 
@@ -175,7 +175,7 @@ fn fake(table: &Arc<OppTable>, initial: u64) -> Arc<Fake> {
         fail: AtomicBool::new(false),
         exited: AtomicBool::new(false),
         sleepy: AtomicBool::new(false),
-        df: IrqSafeSpinLock::new(Weak::new()),
+        df: IrqSafeSpinLock::new(TcbWeak::new()),
         locked_in_target: AtomicBool::new(false),
     })
 }
@@ -455,8 +455,8 @@ fn smoke_devfreq_governor_switching() -> TestResult {
             })
         }
     }
-    if run(devfreq_add_governor(Arc::new(TestGov))).is_err()
-        || run(devfreq_add_governor(Arc::new(TestGov))) != Err(FsError::InvalidData)
+    if run(devfreq_add_governor(TcbArc::new(TestGov))).is_err()
+        || run(devfreq_add_governor(TcbArc::new(TestGov))) != Err(FsError::InvalidData)
     {
         return TestResult::Fail("devfreq_add_governor");
     }
@@ -1114,7 +1114,7 @@ fn smoke_devfreq_monitor_polls_and_suspends() -> TestResult {
         return TestResult::Fail("removal must stop the monitor");
     }
     // `this` is the one weak reference left once a stale run freed itself.
-    if !wait(|| Arc::weak_count(&df) == 1 && Arc::weak_count(&edf) == 1) {
+    if !wait(|| TcbArc::weak_count(&df) == 1 && TcbArc::weak_count(&edf) == 1) {
         return TestResult::Fail("a cancelled devfreq work must free itself");
     }
     TestResult::Pass

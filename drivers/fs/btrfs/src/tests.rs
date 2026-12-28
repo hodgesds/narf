@@ -340,7 +340,7 @@ impl narf_block::BlockDeviceSync for SparseImageDevice {
 /// large logical image costs only its non-zero payload in RAM).
 fn mount_sparse_device(sparse: &[u8]) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
     let (total, runs) = decode_sparse_runs(sparse);
-    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = Arc::new(SparseImageDevice {
+    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(SparseImageDevice {
         runs,
         total,
         lba_size: 512,
@@ -351,7 +351,7 @@ fn mount_sparse_device(sparse: &[u8]) -> Result<Arc<BtrfsVolume<narf_block::Sync
 
 fn sparse_async_device(sparse: &[u8]) -> Arc<narf_block::SyncBlock> {
     let (total, runs) = decode_sparse_runs(sparse);
-    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = Arc::new(SparseImageDevice {
+    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(SparseImageDevice {
         runs,
         total,
         lba_size: 512,
@@ -489,9 +489,9 @@ impl narf_block::BlockDeviceSync for WritableSparseDevice {
 }
 
 /// Build a writable sparse-backed device from a `NARFBTR1` fixture (shared `Arc`).
-fn writable_sparse(sparse: &[u8]) -> Arc<WritableSparseDevice> {
+fn writable_sparse(sparse: &[u8]) -> TcbArc<WritableSparseDevice> {
     let (total, runs) = decode_sparse_runs(sparse);
-    Arc::new(WritableSparseDevice {
+    TcbArc::new(WritableSparseDevice {
         runs,
         total,
         lba_size: 512,
@@ -503,8 +503,8 @@ fn writable_sparse(sparse: &[u8]) -> Arc<WritableSparseDevice> {
 impl WritableSparseDevice {
     /// An independent copy of the image as it stands: what a power cut
     /// would leave on this device while the others move on.
-    fn clone_image(&self) -> Arc<WritableSparseDevice> {
-        Arc::new(WritableSparseDevice {
+    fn clone_image(&self) -> TcbArc<WritableSparseDevice> {
+        TcbArc::new(WritableSparseDevice {
             runs: self.runs.clone(),
             total: self.total,
             lba_size: self.lba_size,
@@ -514,8 +514,8 @@ impl WritableSparseDevice {
     }
 }
 
-fn blank_writable(total: u64) -> Arc<WritableSparseDevice> {
-    Arc::new(WritableSparseDevice {
+fn blank_writable(total: u64) -> TcbArc<WritableSparseDevice> {
+    TcbArc::new(WritableSparseDevice {
         runs: Vec::new(),
         total,
         lba_size: 512,
@@ -526,18 +526,18 @@ fn blank_writable(total: u64) -> Arc<WritableSparseDevice> {
 
 /// Mount a writable sparse-backed device (fresh `SyncBlock` over `dev`).
 fn mount_writable(
-    dev: Arc<WritableSparseDevice>,
+    dev: TcbArc<WritableSparseDevice>,
 ) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
     let async_dev = narf_block::SyncBlock::new(dev as TcbArc<dyn narf_block::BlockDeviceSync>);
     poll_once(BtrfsVolume::mount(async_dev, DomainId::DRIVER_0)).ok_or(FsError::InvalidData)?
 }
 
-fn writable_sparse_devices(sparse: &[&[u8]]) -> Vec<Arc<WritableSparseDevice>> {
+fn writable_sparse_devices(sparse: &[&[u8]]) -> Vec<TcbArc<WritableSparseDevice>> {
     sparse.iter().map(|image| writable_sparse(image)).collect()
 }
 
 fn mount_writable_devices(
-    devices: &[Arc<WritableSparseDevice>],
+    devices: &[TcbArc<WritableSparseDevice>],
 ) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
     let async_devices = devices
         .iter()
@@ -1517,7 +1517,7 @@ fn smoke_btrfs_multidevice_write_roundtrip() -> TestResult {
         // syndromes, rather than only the original mkfs parity, are usable.
         if fixtures.as_ptr() != FIXTURE_RAID0.as_ptr() {
             for omitted in 0..devices.len() {
-                let remaining: Vec<Arc<WritableSparseDevice>> = devices
+                let remaining: Vec<TcbArc<WritableSparseDevice>> = devices
                     .iter()
                     .enumerate()
                     .filter_map(|(index, device)| (index != omitted).then_some(device.clone()))
@@ -1544,7 +1544,7 @@ fn smoke_btrfs_multidevice_write_roundtrip() -> TestResult {
         if fixtures.as_ptr() == FIXTURE_RAID6.as_ptr() {
             for first in 0..devices.len() {
                 for second in first + 1..devices.len() {
-                    let remaining: Vec<Arc<WritableSparseDevice>> = devices
+                    let remaining: Vec<TcbArc<WritableSparseDevice>> = devices
                         .iter()
                         .enumerate()
                         .filter_map(|(index, device)| {
@@ -1895,7 +1895,7 @@ fn smoke_btrfs_balance_profile_conversion() -> TestResult {
     // RAID1C3 remains readable with either original member absent, proving the
     // new third copy and both retained copies describe the same logical bytes.
     for omitted in 0..2 {
-        let degraded_members: Vec<Arc<WritableSparseDevice>> = members
+        let degraded_members: Vec<TcbArc<WritableSparseDevice>> = members
             .iter()
             .enumerate()
             .filter(|(index, _)| *index != omitted)
@@ -7990,7 +7990,7 @@ fn smoke_btrfs_autodetect_and_mount() -> TestResult {
     use narf_filesystem::FsInstance;
 
     let img = decode_sparse(FIXTURE_SPARSE);
-    let sync: TcbArc<dyn BlockDeviceSync> = Arc::new(FixtureSyncDevice {
+    let sync: TcbArc<dyn BlockDeviceSync> = TcbArc::new(FixtureSyncDevice {
         data: img,
         lba_size: 512,
     });
@@ -10647,7 +10647,7 @@ fn smoke_btrfs_laptop_image() -> TestResult {
 
     // Reach the `home` subvolume via the top-level tree and read a file in it.
     let (total, runs) = decode_sparse_runs(FIXTURE_LAPTOP_SPARSE);
-    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = Arc::new(SparseImageDevice {
+    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(SparseImageDevice {
         runs,
         total,
         lba_size: 512,
@@ -11811,10 +11811,10 @@ kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_link_new_name);
 /// Mount `device` behind a real `narf.disks=boot-only` guard on an untrusted
 /// disk.
 fn mount_through_boot_only_guard(
-    device: &Arc<WritableSparseDevice>,
+    device: &TcbArc<WritableSparseDevice>,
 ) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
     use narf_block::disk_policy::{DiskPolicy, PolicyGuard};
-    let guard = Arc::new(PolicyGuard::new(
+    let guard = TcbArc::new(PolicyGuard::new(
         "btrfs-ro-test",
         u64::MAX - 0xb7f5,
         device.clone() as TcbArc<dyn narf_block::BlockDeviceSync>,
@@ -11974,7 +11974,7 @@ fn patch_feature_flags(
 }
 
 fn mount_writable_ro(
-    dev: Arc<WritableSparseDevice>,
+    dev: TcbArc<WritableSparseDevice>,
 ) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
     let async_dev = narf_block::SyncBlock::new(dev as TcbArc<dyn narf_block::BlockDeviceSync>);
     poll_once(BtrfsVolume::mount_devices_read_only(
@@ -13303,12 +13303,12 @@ enum DevOp {
 /// fail flushes.
 #[derive(Debug)]
 struct RecordingDevice {
-    inner: Arc<WritableSparseDevice>,
+    inner: TcbArc<WritableSparseDevice>,
     log: narf_lib::sync::IrqSafeSpinLock<Vec<DevOp>>,
     fail_flush: core::sync::atomic::AtomicBool,
     /// A copy of the image at each primary-superblock FUA write: the state
     /// a power cut just after that write would leave behind.
-    super_snapshots: narf_lib::sync::IrqSafeSpinLock<Vec<Arc<WritableSparseDevice>>>,
+    super_snapshots: narf_lib::sync::IrqSafeSpinLock<Vec<TcbArc<WritableSparseDevice>>>,
 }
 
 impl narf_block::BlockDeviceSync for RecordingDevice {
@@ -13331,7 +13331,7 @@ impl narf_block::BlockDeviceSync for RecordingDevice {
         if lba * 512 == format::SUPERBLOCK_OFFSET {
             self.super_snapshots
                 .lock()
-                .push(Arc::new(WritableSparseDevice {
+                .push(TcbArc::new(WritableSparseDevice {
                     runs: self.inner.runs.clone(),
                     total: self.inner.total,
                     lba_size: self.inner.lba_size,
@@ -13361,8 +13361,8 @@ impl narf_block::BlockDeviceSync for RecordingDevice {
     }
 }
 
-fn recording(sparse: &[u8]) -> Arc<RecordingDevice> {
-    Arc::new(RecordingDevice {
+fn recording(sparse: &[u8]) -> TcbArc<RecordingDevice> {
+    TcbArc::new(RecordingDevice {
         inner: writable_sparse(sparse),
         log: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
         fail_flush: core::sync::atomic::AtomicBool::new(false),
@@ -13371,7 +13371,7 @@ fn recording(sparse: &[u8]) -> Arc<RecordingDevice> {
 }
 
 fn mount_recording(
-    dev: &Arc<RecordingDevice>,
+    dev: &TcbArc<RecordingDevice>,
 ) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
     let async_dev =
         narf_block::SyncBlock::new(dev.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
@@ -13728,7 +13728,7 @@ fn read_back(file: &Arc<dyn narf_filesystem::FileOps>, len: usize) -> Option<Vec
 }
 
 struct SizeCase {
-    dev: Arc<WritableSparseDevice>,
+    dev: TcbArc<WritableSparseDevice>,
     vol: SyncVol,
 }
 

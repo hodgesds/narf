@@ -38,7 +38,7 @@ const SNAPSHOTS: &[u64] = &[259, 260, 261, 262, 263];
 
 type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
 
-fn mount_id(dev: &Arc<WritableSparseDevice>, id: u64) -> Result<Vol, FsError> {
+fn mount_id(dev: &TcbArc<WritableSparseDevice>, id: u64) -> Result<Vol, FsError> {
     let async_dev =
         narf_block::SyncBlock::new(dev.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     poll_once(BtrfsVolume::mount_subvol(
@@ -96,7 +96,7 @@ fn collect(dir: &Arc<dyn DirOps>, prefix: &str, out: &mut BTreeMap<String, Vec<u
     }
 }
 
-fn contents(dev: &Arc<WritableSparseDevice>, id: u64) -> Option<BTreeMap<String, Vec<u8>>> {
+fn contents(dev: &TcbArc<WritableSparseDevice>, id: u64) -> Option<BTreeMap<String, Vec<u8>>> {
     let vol = mount_id(dev, id).ok()?;
     let mut out = BTreeMap::new();
     collect(&vol.root(), "", &mut out).then_some(out)

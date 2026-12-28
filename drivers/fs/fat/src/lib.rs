@@ -34,6 +34,7 @@
 extern crate alloc;
 
 use narf_driver_macros::narf_driver;
+#[cfg(feature = "builtin")]
 use narf_lib::tcb_arena::TcbArc;
 
 #[cfg(feature = "builtin")]

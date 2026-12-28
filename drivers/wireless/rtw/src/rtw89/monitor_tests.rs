@@ -15,6 +15,7 @@ use core::{
 };
 use narf_capabilities::{Cap, Read};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::Interface as _;
 use narf_wireless::WirelessNetIface as _;
 const OWN: [u8; 6] = [2, 4, 6, 8, 10, 12];
@@ -321,7 +322,7 @@ kernel_test_in!(
 struct Public {
     device: Arc<interface::Device<Driver>>,
     lifecycle: Arc<Lifecycle<Driver>>,
-    sockets: Vec<Arc<narf_net::raw_sock::PacketSock>>,
+    sockets: Vec<TcbArc<narf_net::raw_sock::PacketSock>>,
 }
 impl Public {
     fn new(desired: Arc<Desired>, name: Option<&str>) -> Result<Self, &'static str> {
@@ -355,7 +356,7 @@ impl Public {
         let mut held = self.lifecycle.retained.try_lock().unwrap();
         op(&mut held.as_mut().unwrap().io.backend)
     }
-    fn bind(&mut self) -> Result<Arc<narf_net::raw_sock::PacketSock>, &'static str> {
+    fn bind(&mut self) -> Result<TcbArc<narf_net::raw_sock::PacketSock>, &'static str> {
         let socket =
             narf_net::raw_sock::PacketSock::create(0, narf_net::raw_sock::SOCK_RAW, 0, 212992);
         socket
@@ -570,7 +571,7 @@ kernel_test_in!(
     "drivers/wireless/rtw89/monitor",
     smoke_rtw8852b_monitor_public_up_raw_capture_flags_channel_and_no_injection
 );
-struct HeldSocket(Arc<narf_net::raw_sock::PacketSock>);
+struct HeldSocket(TcbArc<narf_net::raw_sock::PacketSock>);
 impl Drop for HeldSocket {
     fn drop(&mut self) {
         self.0.release();

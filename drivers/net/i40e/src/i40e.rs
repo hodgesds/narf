@@ -272,8 +272,6 @@ pub const fn name_for(did: u16) -> &'static str {
     }
 }
 
-/// `true` iff this driver claims `did`.
-
 /// Arena-backed `DevicePmOps` handle; the device stays driver-private.
 struct I40ePm(Arc<I40eNic>);
 
@@ -286,6 +284,7 @@ impl narf_power::device_pm::DevicePmOps for I40ePm {
     }
 }
 
+/// `true` iff this driver claims `did`.
 pub fn is_supported_device(did: u16) -> bool {
     let mut i = 0;
     while i < SUPPORTED_DEVICE_IDS.len() {

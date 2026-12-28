@@ -76,7 +76,7 @@ fn smoke_btrfs_small_read_does_not_scan_file_extent_tail() -> TestResult {
     }
     runs.push((total, finish_node(build_internal(1, &pointers), LOGICAL)));
     let length = (LEAVES as u64 + 1) * SECTOR;
-    let dev = Arc::new(WindowDevice {
+    let dev = TcbArc::new(WindowDevice {
         image: SparseImageDevice {
             runs,
             total: total + length,

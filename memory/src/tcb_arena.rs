@@ -165,19 +165,6 @@ fn block_size(layout: Layout) -> usize {
     layout.size().max(layout.align()).max(MIN_BLOCK)
 }
 
-/// Carve a fresh chunk: allocate pages, key them `FRAME_TCB`
-/// on every alias when keying is on, zero them, and only then
-/// publish to the bump cursor. Returns false (allocating
-/// nothing the caller can observe) when pages or keying fail;
-/// the lib seam then falls back to the global heap for that
-/// buffer, flagged, rather than failing the registration.
-///
-/// Called with the arena lock held. Keying allocates nothing
-/// (`pageattr::key_fresh_frames`: a static registry, and page
-/// numbers on the stack), so there is no recursion into this
-/// lock; the frame allocator and CPA path are the same ones
-/// trap-table tagging already runs under.
-///
 /// Map `pages` fresh frames into the aarch64 TCB window at
 /// the window cursor, Tagged Normal with [`TCB_TAG`] on every
 /// granule, and return the tagged base pointer. The cursor
@@ -212,6 +199,18 @@ fn map_window_pages(arena: &mut Arena, pages: usize) -> Option<*mut u8> {
     Some(narf_arch::aarch64::mte::with_tag(base_va, TCB_TAG) as *mut u8)
 }
 
+/// Carve a fresh chunk: allocate pages, key them `FRAME_TCB`
+/// on every alias when keying is on, zero them, and only then
+/// publish to the bump cursor. Returns false (allocating
+/// nothing the caller can observe) when pages or keying fail;
+/// the lib seam then falls back to the global heap for that
+/// buffer, flagged, rather than failing the registration.
+///
+/// Called with the arena lock held. Keying allocates nothing
+/// (`pageattr::key_fresh_frames`: a static registry, and page
+/// numbers on the stack), so there is no recursion into this
+/// lock; the frame allocator and CPA path are the same ones
+/// trap-table tagging already runs under.
 fn carve_chunk(arena: &mut Arena) -> bool {
     #[cfg(target_arch = "aarch64")]
     if KEYING.load(Ordering::Acquire) {
