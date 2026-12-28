@@ -3032,6 +3032,10 @@ fn smoke_v6_half_open_child_takes_only_the_exact_ack() -> TestResult {
                 return TestResult::Fail("a wrong acknowledgement completed the handshake");
             }
         }
+        // A reset in the window, but not at the number that comes next.
+        if exchange(51_301, 102, 0, FLAG_RST) != [(FLAG_ACK, iss.wrapping_add(1))] {
+            return TestResult::Fail("an inexact reset did not get a challenge ACK");
+        }
         let _ = exchange(51_301, 101, iss.wrapping_add(1), FLAG_ACK);
         if !matches!(crate::tcp::core::accept(listener), Ok(Some(_))) {
             return TestResult::Fail("the exact acknowledgement did not complete the handshake");

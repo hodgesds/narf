@@ -2653,7 +2653,9 @@ IPv4 and IPv6 alike: one whose acknowledgement number is not exactly our
 initial sequence number plus one is answered with a reset, one outside the
 64 KiB window the SYN-ACK advertised, with a timestamp that fails PAWS or with
 an echo no SYN-ACK of ours carried with an ACK, a RST that fails any check is
-ignored, and none of these changes the child. A peer that sends its SYN again
+ignored, and none of these changes the child. The acknowledgement number of a RST
+does not count: at exactly the sequence number that comes next it ends the child,
+elsewhere in the window it gets a challenge ACK. A peer that sends its SYN again
 gets the SYN-ACK again at once; another SYN in the window, with or without an
 ACK, is answered with a reset and ends the child (`embryonic_reset`).
 Random bytes come through `ip_output::install_random_hook(fill, ready, stir)`;

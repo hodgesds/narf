@@ -8130,6 +8130,7 @@ fn process_in_state(
                 return;
             }
             ReqCheck::Ack => Incoming::Ack(Mib::AckSkippedSynRecv),
+            ReqCheck::Challenge => Incoming::Challenge,
             ReqCheck::RepeatedSyn => {
                 drop(t);
                 answer_repeated_syn(arc);
@@ -8465,6 +8466,9 @@ enum ReqCheck {
     /// It lies outside the window the SYN-ACK advertised: answer with an ACK
     /// and drop it.
     Ack,
+    /// A reset in the window that is not at exactly the number expected next:
+    /// drop it and answer with a challenge ACK (`tcp_reqsk_send_challenge_ack`).
+    Challenge,
     /// The peer sent its SYN again: repeat the SYN-ACK.
     RepeatedSyn,
     /// Another SYN in the window: the peer has begun anew. Answer with a reset
@@ -8476,9 +8480,10 @@ enum ReqCheck {
 /// for a listener's half-open child must pass before it can complete, reset
 /// or otherwise change it. Shared by IPv4 and IPv6. Only the exact
 /// acknowledgement of our SYN-ACK (`snt_isn + 1`) passes; a segment with no
-/// ACK flag is left to [`handle_in_syn_received`], which ignores it. The
-/// caller never answers a RST, whatever the verdict. `timestamps` are the
-/// segment's `(TSval, TSecr)`.
+/// ACK flag is left to [`handle_in_syn_received`], which ignores it. A RST
+/// passes with any acknowledgement number, but only at exactly `rcv_nxt`, and
+/// the caller answers one for no verdict but [`ReqCheck::Challenge`].
+/// `timestamps` are the segment's `(TSval, TSecr)`, as the peer sent them.
 fn check_req(
     t: &Tcb,
     hdr: &TcpHeader,
@@ -8496,7 +8501,7 @@ fn check_req(
     if flags == FLAG_SYN && hdr.sequence == t.irs && !paws {
         return ReqCheck::RepeatedSyn;
     }
-    if hdr.flags & FLAG_ACK != 0 && hdr.acknowledgement != t.iss.wrapping_add(1) {
+    if flags & (FLAG_ACK | FLAG_RST) == FLAG_ACK && hdr.acknowledgement != t.iss.wrapping_add(1) {
         return ReqCheck::Reset;
     }
     // `tcp_in_window` against the unscaled window of the SYN-ACK
@@ -8521,6 +8526,10 @@ fn check_req(
         || (seq == win_end && seq == end_seq);
     if !in_window {
         return ReqCheck::Ack;
+    }
+    // RFC 9293 §3.10.7.4, RFC 5961 §3.2.
+    if rst && seq != t.rcv_nxt {
+        return ReqCheck::Challenge;
     }
     // "Fourth, check the SYN bit". One at the peer's first number is the SYN
     // we have; what follows it is new.
@@ -8609,8 +8618,14 @@ fn handle_rst(
     let mut t = arc.lock();
     // A half-open child of a listener takes a reset only from a segment
     // `tcp_check_req` accepts.
-    if check_req(&t, hdr, payload_len, timestamps) != ReqCheck::Pass {
-        return;
+    match check_req(&t, hdr, payload_len, timestamps) {
+        ReqCheck::Pass => {}
+        ReqCheck::Challenge => {
+            drop(t);
+            send_challenge_ack(arc);
+            return;
+        }
+        _ => return,
     }
     // SYN-SENT (RFC 9293 §3.10.7.3, `tcp_rcv_synsent_state_process`): a
     // reset counts only when it acknowledges our SYN.
