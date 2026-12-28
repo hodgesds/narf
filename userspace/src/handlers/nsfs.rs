@@ -173,7 +173,10 @@ fn publish(task: u64, held: HeldNs) -> i64 {
 /// off the top without meeting it means the owner sits outside the caller's
 /// authority, and -EPERM is the answer. Without the walk, an ns-fd inside a
 /// container would hand out a route to the host's user namespace.
-fn owner_in_callers_reach(task: u64, held: &HeldNs) -> Result<Arc<crate::namespaces::UserNamespace>, i64> {
+fn owner_in_callers_reach(
+    task: u64,
+    held: &HeldNs,
+) -> Result<Arc<crate::namespaces::UserNamespace>, i64> {
     let Some(owner) = crate::namespaces::owner_user_ns_of(held) else {
         return Err(-EPERM);
     };

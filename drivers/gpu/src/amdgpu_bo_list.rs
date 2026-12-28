@@ -22,7 +22,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::amdgpu_gem::{GemObject, GemState};
 use crate::amdgpu_uapi as uapi;
@@ -37,7 +37,7 @@ pub const MAX_ENTRIES: u32 = 128 * 1024;
 const ENTRY_SIZE: u32 = 8;
 
 /// One validated list: its buffers in priority order.
-pub type BoList = Arc<Vec<Arc<GemObject>>>;
+pub type BoList = Arc<Vec<narf_lib::tcb_arena::TcbArc<GemObject>>>;
 
 /// `amdgpu_bo_create_list_entry_array`: `bo_number` entries of
 /// `bo_info_size` bytes each at `ptr`, each read as its first
@@ -87,7 +87,8 @@ pub fn read_entries(
 /// `amdgpu_bo_list_create`: every handle is one `gem` holds (ENOENT), in
 /// priority order.
 pub fn create(gem: &GemState, entries: &[(u32, u32)]) -> Result<BoList, FsError> {
-    let mut list: Vec<(u32, Arc<GemObject>)> = Vec::with_capacity(entries.len());
+    let mut list: Vec<(u32, narf_lib::tcb_arena::TcbArc<GemObject>)> =
+        Vec::with_capacity(entries.len());
     for &(handle, priority) in entries {
         let object = gem.lookup(handle).ok_or(FsError::NotFound)?;
         list.push((priority.min(MAX_PRIORITY), object));
@@ -99,7 +100,7 @@ pub fn create(gem: &GemState, entries: &[(u32, u32)]) -> Result<BoList, FsError>
 /// Per-open BO lists (`fpriv->bo_list_handles`, an IDR from 1).
 #[derive(Debug)]
 pub struct BoListTable {
-    lists: IrqSafeSpinLock<Vec<(u32, BoList)>>,
+    lists: SharedRegistryLock<Vec<(u32, BoList)>>,
 }
 
 impl Default for BoListTable {
@@ -111,7 +112,7 @@ impl Default for BoListTable {
 impl BoListTable {
     pub const fn new() -> Self {
         BoListTable {
-            lists: IrqSafeSpinLock::new(Vec::new()),
+            lists: SharedRegistryLock::new(Vec::new()),
         }
     }
 

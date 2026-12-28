@@ -242,14 +242,17 @@ const fn overlay_zpos_for(primary_zpos: u8, k: usize) -> u8 {
 /// The card's planes for its CRTCs `crtcs` (in index order): each CRTC's
 /// primary, the overlays and each CRTC's cursor plane, keeping the
 /// committed state of every plane that remains.
-pub fn planes_for(old: &[NativePlane], crtcs: &[u32]) -> Vec<NativePlane> {
+pub fn planes_for(old: &[NativePlane], crtcs: &[u32]) -> narf_lib::tcb_arena::TcbVec<NativePlane> {
     planes_for_params(old, crtcs, PRIMARY_ZPOS, MAX_OVERLAYS, true)
 }
 
 /// DCN 3.0's planes for its CRTCs `crtcs` (Navi22): each CRTC's primary,
 /// the two shared overlays and each CRTC's cursor plane, keeping the
 /// committed state of every plane that remains.
-pub fn dcn30_planes_for(old: &[NativePlane], crtcs: &[u32]) -> Vec<NativePlane> {
+pub fn dcn30_planes_for(
+    old: &[NativePlane],
+    crtcs: &[u32],
+) -> narf_lib::tcb_arena::TcbVec<NativePlane> {
     planes_for_params(old, crtcs, DCN30_PRIMARY_ZPOS, DCN30_MAX_OVERLAYS, true)
 }
 
@@ -259,7 +262,7 @@ fn planes_for_params(
     primary_zpos: u8,
     overlay_count: usize,
     with_primaries: bool,
-) -> Vec<NativePlane> {
+) -> narf_lib::tcb_arena::TcbVec<NativePlane> {
     // A plane keeps its committed state only as the kind of plane it was:
     // an id that was another generation's overlay is not this one's cursor.
     let kind = |p: &NativePlane| (p.primary_of.is_some(), p.cursor_of.is_some());
@@ -282,7 +285,7 @@ fn planes_for_params(
         internal_fb: false,
         legacy_position: (0, 0),
     };
-    let mut out: Vec<NativePlane> = Vec::new();
+    let mut out: narf_lib::tcb_arena::TcbVec<NativePlane> = narf_lib::tcb_arena::TcbVec::new();
     if with_primaries {
         out.extend(crtcs.iter().enumerate().map(|(k, &crtc)| {
             let id = PRIMARY_PLANE_ID_BASE + k as u32;
@@ -331,7 +334,10 @@ fn planes_for_params(
 /// A cursor plane per CRTC alone (amdgpu_dm_crtc_init's
 /// DRM_PLANE_TYPE_CURSOR planes), for a card whose primaries stay
 /// synthesized: DCN 3.0's cursor planes, at 0x46+ after its two overlays.
-pub fn cursor_planes_for(old: &[NativePlane], crtcs: &[u32]) -> Vec<NativePlane> {
+pub fn cursor_planes_for(
+    old: &[NativePlane],
+    crtcs: &[u32],
+) -> narf_lib::tcb_arena::TcbVec<NativePlane> {
     planes_for_params(old, crtcs, DCN30_PRIMARY_ZPOS, DCN30_MAX_OVERLAYS, false)
         .into_iter()
         .filter(NativePlane::is_cursor)
@@ -1089,7 +1095,7 @@ pub fn cursor_image(card: &Card, fb_id: u32) -> Option<crate::amdgpu_navi48_plat
 pub fn cursor_content(
     card: &Card,
     fb_id: u32,
-    pin: Option<alloc::sync::Arc<crate::amdgpu_gem::ScanoutPin>>,
+    pin: Option<narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::ScanoutPin>>,
 ) -> Option<crate::amdgpu_navi48_platform::CursorContent> {
     let fb = card.framebuffer(fb_id).ok()?;
     let (w, h) = (fb.width, fb.height);

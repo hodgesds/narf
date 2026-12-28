@@ -17,7 +17,7 @@ use core::cell::UnsafeCell;
 use core::fmt;
 use core::hint::spin_loop;
 use core::ops::{Deref, DerefMut};
-#[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+#[cfg(all(not(test), target_os = "none"))]
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
@@ -236,6 +236,7 @@ impl<T: ?Sized> SpinLock<T> {
         wait.end();
         SpinLockGuard {
             lock: self,
+            held: HeldPlainLock::take(),
             _irq: IrqsEnabled,
         }
     }
@@ -265,6 +266,7 @@ impl<T: ?Sized> SpinLock<T> {
             .ok()
             .map(|_| SpinLockGuard {
                 lock: self,
+                held: HeldPlainLock::take(),
                 _irq: IrqsEnabled,
             })
     }
@@ -276,6 +278,7 @@ impl<T: ?Sized> SpinLock<T> {
 /// helper — compile error).
 pub struct SpinLockGuard<'a, T: ?Sized, I: IrqState> {
     lock: &'a SpinLock<T>,
+    held: HeldPlainLock,
     _irq: I,
 }
 
@@ -309,6 +312,7 @@ impl<T: ?Sized, I: IrqState> Drop for SpinLockGuard<'_, T, I> {
     #[inline]
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
+        self.held.release();
     }
 }
 
@@ -526,22 +530,349 @@ impl<T: ?Sized> Drop for IrqSafeSpinLockGuard<'_, T> {
     }
 }
 
-/// How many locks that disable IRQs each CPU holds. Counted on aarch64 alone: a
-/// system call runs there with IRQs off from its entry on, so that the flag does
-/// not tell a caller that holds a lock from one that may sleep.
-#[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+/// How many plain (IRQ-enabled) spinlocks each CPU holds. Unlike the
+/// IRQ-safe locks, a plain `SpinLock`/`TicketSpinLock` leaves IRQs
+/// enabled, so the IRQ-mask bit cannot reveal that one is held — yet a
+/// holder is exactly as unable to sleep, or to run inline reclaim that
+/// may take a lock the holder already owns, as an IRQ-safe holder.
+/// Counted on both architectures (plain locks are not on the
+/// allocation hot path the way IRQ-safe locks are, so the per-CPU
+/// counter write is affordable here). The guard records its CPU:
+/// guards are `!Send` and unlocking must happen on the CPU that
+/// locked, so take and release count on the same cell.
+///
+/// That recording is only sound if the holder cannot migrate between
+/// take and release: a task preempted while holding a plain lock and
+/// resumed on another CPU would leave the count on the CPU it left,
+/// and `plain_spinlocks_held` on the CPU it resumed on would read 0 —
+/// inline reclaim would then run under a held lock. Linux closes
+/// this by disabling preemption in `spin_lock`; so does
+/// [`HeldPlainLock::take`], through the scheduler-installed hook
+/// below (this crate sits below the scheduler). Until the hook is
+/// installed no task can be preempted or migrated, so the count is
+/// already exact.
+#[cfg(all(not(test), target_os = "none"))]
+static PLAIN_LOCKS_HELD: [HeldCount; crate::percpu::MAX_CPUS] =
+    [const { HeldCount(AtomicU32::new(0)) }; crate::percpu::MAX_CPUS];
+
+/// Scheduler preemption control for plain-lock holders:
+/// `hook(true)` disables involuntary switching on this CPU (nesting),
+/// `hook(false)` re-enables one level. `0` = not installed yet.
+static PLAIN_LOCK_PREEMPT_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the preemption hook plain locks pin their holder with
+/// (see [`PLAIN_LOCKS_HELD`]). The scheduler installs it at init,
+/// before any task can migrate. The hook must mask IRQs while it
+/// reads the CPU and bumps the depth, so the depth lands on the CPU
+/// the caller then stays on.
+pub fn set_plain_lock_preempt_hook(hook: fn(bool)) {
+    PLAIN_LOCK_PREEMPT_HOOK.store(hook as usize, Ordering::Release);
+}
+
+#[inline(always)]
+fn plain_lock_preempt(disable: bool) {
+    let hook = PLAIN_LOCK_PREEMPT_HOOK.load(Ordering::Acquire);
+    if hook != 0 {
+        // SAFETY: only `set_plain_lock_preempt_hook` writes the cell,
+        // always with a valid `fn(bool)`.
+        let hook: fn(bool) = unsafe { core::mem::transmute(hook) };
+        hook(disable);
+    }
+}
+
+/// A plain-lock guard's part in its CPU's held count, and in that
+/// CPU's preemption depth.
+struct HeldPlainLock {
+    #[cfg(all(not(test), target_os = "none"))]
+    cpu: usize,
+}
+
+impl HeldPlainLock {
+    #[inline(always)]
+    fn take() -> Self {
+        // Pin first, count second: once preemption is off the holder
+        // stays on this CPU until `release`, so the count below and
+        // every `plain_spinlocks_held` read by the holder name the
+        // same cell. Migrating before this point (while spinning for
+        // the lock) is harmless — nothing is counted yet.
+        plain_lock_preempt(true);
+        #[cfg(all(not(test), target_os = "none"))]
+        {
+            let cpu = crate::percpu::current_cpu();
+            PLAIN_LOCKS_HELD[cpu].0.fetch_add(1, Ordering::Relaxed);
+            Self { cpu }
+        }
+        #[cfg(not(all(not(test), target_os = "none")))]
+        Self {}
+    }
+
+    #[inline(always)]
+    fn release(&self) {
+        #[cfg(all(not(test), target_os = "none"))]
+        PLAIN_LOCKS_HELD[self.cpu].0.fetch_sub(1, Ordering::Relaxed);
+        // Unpin last, after the count is gone: a migration the moment
+        // preemption returns must not carry a stale count with it.
+        plain_lock_preempt(false);
+    }
+}
+
+/// How many plain [`SpinLock`]s and [`TicketSpinLock`]s this CPU
+/// holds, or `None` where that is not counted (host builds).
+#[inline]
+pub fn plain_spinlocks_held() -> Option<u32> {
+    #[cfg(all(not(test), target_os = "none"))]
+    {
+        let cpu = crate::percpu::current_cpu();
+        Some(PLAIN_LOCKS_HELD[cpu].0.load(Ordering::Relaxed))
+    }
+    #[cfg(not(all(not(test), target_os = "none")))]
+    None
+}
+
+// ──────────────────────────────────────────────────────────────────
+// Shared-allocation window + registry lock
+// ──────────────────────────────────────────────────────────────────
+//
+// The global allocator routes by the caller's current domain
+// (FRAME/USERSPACE_K shared, every other domain its own PKS/MTE-keyed
+// slab). That is ownership by caller, not by object: a kernel-global
+// registry lazily allocated — or a shared `Vec`/`BTreeMap`/`String`
+// buffer grown — inside a driver/module/KEYS/BPF domain is keyed to
+// that domain, and the foreign reader (FRAME executor, syscall
+// neutralisation, trap dispatch, another domain's work) faults on
+// the key. See `docs/SHARED_ALLOCATION_CENSUS.md`.
+//
+// `with_shared_alloc` is the ownership declaration for one
+// synchronous stretch: allocations inside it land in shared
+// (FRAME-keyed) memory whatever domain is current. It swaps only
+// the allocator-routing domain byte; hardware rights are untouched
+// (FRAME is reachable inside every admitted scope, so nothing
+// widens), and a domain/module/BPF scope opened inside the window
+// still routes its own allocations to its domain, restoring FRAME
+// on exit. The window must not span a context switch or `.await`
+// (the byte is per-CPU, like a domain scope), and the closure must
+// allocate only the shared object it declares — no callbacks into
+// domain code that expect domain-keyed private allocation, which
+// would silently become shared and uncharged. Only the routing
+// byte swaps: the scheduler's authority domain and hardware rights
+// still name the caller's domain, so capability checks under the
+// window see the true caller; `current_domain()` readers see
+// FRAME and must not make authority decisions from it here. Where a typed
+// container can carry the ownership instead, prefer
+// `narf_memory::SharedAlloc` (the `alloc_shared` seam); this window
+// exists for the containers that cannot (`BTreeMap`, `String`,
+// `Arc`/`Box` elements constructed at registration).
+
+#[cfg(not(test))]
+extern "Rust" {
+    fn narf_arch_shared_alloc_enter();
+    fn narf_arch_shared_alloc_exit();
+}
+
+/// Open one shared-allocation window. Host tests have no domain
+/// routing (everything is shared).
+#[inline]
+pub(crate) fn shared_alloc_enter() {
+    #[cfg(not(test))]
+    {
+        // SAFETY: supplied by narf-arch via `#[no_mangle] pub
+        // extern "Rust" fn …`, the same hook pattern as
+        // `narf_arch_current_domain`. It bumps one per-CPU depth.
+        unsafe { narf_arch_shared_alloc_enter() }
+    }
+}
+
+/// Close one window opened by [`shared_alloc_enter`].
+#[inline]
+pub(crate) fn shared_alloc_exit() {
+    #[cfg(not(test))]
+    {
+        // SAFETY: as above; pairs with `shared_alloc_enter`.
+        unsafe { narf_arch_shared_alloc_exit() }
+    }
+}
+
+/// Run `f` with the global allocator routing to shared (FRAME-keyed)
+/// memory, whatever domain is current. See the section comment
+/// above for the contract: synchronous, no context switch, allocate
+/// only the declared shared object.
+#[inline]
+pub fn with_shared_alloc<R>(f: impl FnOnce() -> R) -> R {
+    shared_alloc_enter();
+    // Restore on panic too: a leaked window would route the
+    // panicking domain's later private allocations shared and
+    // uncharged. The guard is a plain value, dropped in order.
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            shared_alloc_exit();
+        }
+    }
+    let _restore = Restore;
+    f()
+}
+
+/// An [`IrqSafeSpinLock`] for kernel-global registries: every
+/// allocation made while the guard is held lands in shared
+/// (FRAME-keyed) memory, whoever registered first.
+///
+/// This is the registry-granularity ownership declaration. A plain
+/// `IrqSafeSpinLock<Vec<…>>` registry grown by a foreign domain
+/// migrates its buffer into that domain's keyed slab and faults for
+/// every other reader; converting the static to this type fixes the
+/// buffer, its `BTreeMap`/`String` interiors, and any element
+/// constructed under the lock, with no call-site change. Elements
+/// constructed *before* taking the lock (an `Arc::new` argument)
+/// are still caller-keyed — construct those inside
+/// [`with_shared_alloc`] or under the guard.
+///
+/// The guard masks IRQs (inherited) and is `!Send`, so the
+/// shared-allocation window cannot span a context switch through
+/// the normal spawn surface. Code under the guard that opens a
+/// domain/module/BPF scope routes that scope's allocations to its
+/// domain as usual. Do not use this for domain-private state whose
+/// allocations must stay domain-keyed and quota-charged.
+pub struct SharedRegistryLock<T: ?Sized> {
+    inner: IrqSafeSpinLock<T>,
+}
+
+impl<T> SharedRegistryLock<T> {
+    pub const fn new(data: T) -> Self {
+        Self {
+            inner: IrqSafeSpinLock::new(data),
+        }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.inner.into_inner()
+    }
+}
+
+impl<T: ?Sized> SharedRegistryLock<T> {
+    /// Raw pointer to the guarded value, without acquiring the lock.
+    /// Same narrow contract as [`IrqSafeSpinLock::as_ptr`]; note the
+    /// shared-allocation window is *not* open through this pointer.
+    #[inline]
+    pub const fn as_ptr(&self) -> *mut T {
+        self.inner.as_ptr()
+    }
+
+    #[inline]
+    pub fn lock(&self) -> SharedRegistryLockGuard<'_, T> {
+        // Acquire first (IRQs masked, no allocation while spinning),
+        // then open the window: the byte swap itself allocates
+        // nothing, and a contended spin must not run with routing
+        // already swapped if the spin hook allocates.
+        let guard = self.inner.lock();
+        shared_alloc_enter();
+        SharedRegistryLockGuard {
+            guard: Some(guard),
+            window: true,
+        }
+    }
+
+    /// Lock *without* opening the shared-allocation window, for a
+    /// hot path that provably allocates nothing and grows nothing
+    /// under the guard (per-frame counter updates on an
+    /// already-shared registry buffer). Allocating or growing
+    /// under this guard reintroduces the caller-keyed bug for that
+    /// allocation; when in doubt use [`Self::lock`].
+    #[inline]
+    pub fn lock_without_shared_window(&self) -> SharedRegistryLockGuard<'_, T> {
+        SharedRegistryLockGuard {
+            guard: Some(self.inner.lock()),
+            window: false,
+        }
+    }
+
+    #[inline]
+    pub fn try_lock(&self) -> Option<SharedRegistryLockGuard<'_, T>> {
+        let guard = self.inner.try_lock()?;
+        shared_alloc_enter();
+        Some(SharedRegistryLockGuard {
+            guard: Some(guard),
+            window: true,
+        })
+    }
+}
+
+impl<T: ?Sized + fmt::Debug> fmt::Debug for SharedRegistryLock<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedRegistryLock").finish_non_exhaustive()
+    }
+}
+
+/// Guard for [`SharedRegistryLock`]: restores the caller's
+/// allocator-routing domain before releasing the lock.
+pub struct SharedRegistryLockGuard<'a, T: ?Sized> {
+    guard: Option<IrqSafeSpinLockGuard<'a, T>>,
+    window: bool,
+}
+
+impl<T: ?Sized> fmt::Debug for SharedRegistryLockGuard<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedRegistryLockGuard")
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: ?Sized> Deref for SharedRegistryLockGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        self.guard.as_ref().expect("guard held until drop")
+    }
+}
+
+impl<T: ?Sized> DerefMut for SharedRegistryLockGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        self.guard.as_mut().expect("guard held until drop")
+    }
+}
+
+impl<T: ?Sized> Drop for SharedRegistryLockGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        // Restore routing while still holding the lock with IRQs
+        // masked, then release: no allocation by this CPU can slip
+        // into the wrong heap on either side of the boundary.
+        if self.window {
+            shared_alloc_exit();
+        }
+        drop(self.guard.take());
+    }
+}
+
+/// How many locks that disable IRQs each CPU holds. Counted on both
+/// architectures: the IRQ flag alone does not tell a caller that holds a
+/// lock from one that may sleep -- an aarch64 system call runs with IRQs
+/// off from its entry on, and on x86_64 a masked entry (the kernel-test
+/// harness, a trap continuation) is indistinguishable from a held lock,
+/// while a holder that re-enables IRQs inside its section looks
+/// sleepable. The count is what `context::might_sleep` gates on; the
+/// guard remembers its CPU so release needs no second CPU-id read.
+#[cfg(all(
+    not(test),
+    target_os = "none",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 static IRQ_LOCKS_HELD: [HeldCount; crate::percpu::MAX_CPUS] =
     [const { HeldCount(AtomicU32::new(0)) }; crate::percpu::MAX_CPUS];
 
 /// A cache line of its own, since every lock of its CPU writes it.
-#[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+#[cfg(all(not(test), target_os = "none"))]
 #[repr(align(64))]
 struct HeldCount(AtomicU32);
 
 /// A guard's part in the count of its CPU. It keeps the CPU's id, so that taking
 /// the lock and letting it go count on the same one.
 struct HeldLock {
-    #[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+    #[cfg(all(
+        not(test),
+        target_os = "none",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     cpu: usize,
 }
 
@@ -549,36 +880,288 @@ impl HeldLock {
     /// Call it with IRQs off and the lock taken.
     #[inline(always)]
     fn take() -> Self {
-        #[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+        #[cfg(all(
+            not(test),
+            target_os = "none",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         {
             let cpu = crate::percpu::current_cpu();
             IRQ_LOCKS_HELD[cpu].0.fetch_add(1, Ordering::Relaxed);
             Self { cpu }
         }
-        #[cfg(not(all(not(test), target_os = "none", target_arch = "aarch64")))]
+        #[cfg(not(all(
+            not(test),
+            target_os = "none",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
         Self {}
     }
 
     /// Call it with IRQs still off.
     #[inline(always)]
     fn release(&self) {
-        #[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+        #[cfg(all(
+            not(test),
+            target_os = "none",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         IRQ_LOCKS_HELD[self.cpu].0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-/// How many [`IrqSafeSpinLock`]s and [`IrqSafeTicketSpinLock`]s this CPU holds,
-/// or `None` where that is not counted, because there IRQs are off whenever one
-/// is held and on in a system call. Ask with IRQs off.
+/// How many [`IrqSafeSpinLock`]s and [`IrqSafeTicketSpinLock`]s this CPU
+/// holds, or `None` where that is not counted (host builds, where many
+/// threads share the one notional CPU). Plain locks are counted
+/// separately ([`plain_spinlocks_held`]). Ask with IRQs off, or accept
+/// that the answer may name the CPU the caller has just left.
 #[inline]
 pub fn irq_safe_locks_held() -> Option<u32> {
-    #[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+    #[cfg(all(
+        not(test),
+        target_os = "none",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     {
         let cpu = crate::percpu::current_cpu();
         Some(IRQ_LOCKS_HELD[cpu].0.load(Ordering::Relaxed))
     }
-    #[cfg(not(all(not(test), target_os = "none", target_arch = "aarch64")))]
+    #[cfg(not(all(
+        not(test),
+        target_os = "none",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
     None
+}
+
+// ──────────────────────────────────────────────────────────────────
+// Pre-reserved Vec growth for IRQ-safe registries.
+//
+// Growing a `Vec` under an `IrqSafeSpinLock` runs the heap allocator
+// (and, on a slab miss, the frame allocator's slow path) with IRQs
+// masked and the registry lock held: a peer that holds a lock the
+// allocator's drain/compaction wants and is itself waiting for this
+// registry closes a deadlock cycle. These helpers allocate the
+// replacement storage with no lock held, then move the live elements
+// into it under the lock — a move of already-owned values allocates
+// and drops nothing — and free the emptied old storage after the lock
+// is released. Linux's shape is `prealloc` + `list_add` under the
+// lock; a Vec registry needs the storage swap instead.
+// ──────────────────────────────────────────────────────────────────
+
+/// Ensure `lock`'s Vec can take `additional` more elements without
+/// allocating under the lock. Allocation happens only with the lock
+/// released; the locked section moves elements and swaps storage.
+pub fn vec_reserve_outside_lock<T>(lock: &IrqSafeSpinLock<alloc::vec::Vec<T>>, additional: usize) {
+    // Bounded: under sustained peer growth the caller's push takes
+    // the ordinary allocating path instead of livelocking here.
+    for _ in 0..4 {
+        let (len, capacity) = {
+            let guard = lock.lock();
+            (guard.len(), guard.capacity())
+        };
+        let want = len.saturating_add(additional);
+        if capacity >= want {
+            return;
+        }
+        // Geometric growth, allocated unlocked. `want` is the floor:
+        // a peer may have grown the Vec while this allocation ran, in
+        // which case the recheck below loops with the new length.
+        let mut spare = alloc::vec::Vec::new();
+        if spare
+            .try_reserve_exact(want.max(capacity.saturating_mul(2)).max(4))
+            .is_err()
+        {
+            // Out of heap: leave the Vec as it is. The caller's push
+            // then takes the ordinary allocating path (or fails the
+            // way it would have without pre-reservation); refusing to
+            // grow here must not turn a registry insert into a panic
+            // the old code did not have.
+            return;
+        }
+        let old = {
+            let mut guard = lock.lock();
+            if guard.capacity() >= guard.len().saturating_add(additional) {
+                return;
+            }
+            if spare.capacity() < guard.len().saturating_add(additional) {
+                continue;
+            }
+            spare.extend(guard.drain(..));
+            core::mem::replace(&mut *guard, spare)
+        };
+        // The emptied old storage is freed with no lock held.
+        drop(old);
+        return;
+    }
+}
+
+/// Push `item` onto `lock`'s Vec, pre-reserving its storage outside
+/// the lock (see [`vec_reserve_outside_lock`]).
+pub fn vec_push_pre_reserved<T>(lock: &IrqSafeSpinLock<alloc::vec::Vec<T>>, item: T) {
+    vec_reserve_outside_lock(lock, 1);
+    lock.lock().push(item);
+}
+
+/// Grow `lock`'s Vec to at least `len` elements, filling with clones
+/// of `fill`, with the storage allocated outside the lock. A no-op
+/// when the Vec is already that long.
+pub fn vec_ensure_len_pre_reserved<T: Clone>(
+    lock: &IrqSafeSpinLock<alloc::vec::Vec<T>>,
+    len: usize,
+    fill: &T,
+) {
+    loop {
+        let current = lock.lock().len();
+        if current >= len {
+            return;
+        }
+        vec_reserve_outside_lock(lock, len - current);
+        let mut guard = lock.lock();
+        if guard.len() >= len {
+            return;
+        }
+        if guard.capacity() < len && current != guard.len() {
+            // A peer grew the length past the reservation; retry
+            // rather than allocate under the lock. (When the length
+            // is unchanged the reservation itself failed — out of
+            // heap — and the resize below is the old allocating
+            // path, not an infinite retry.)
+            continue;
+        }
+        guard.resize(len, fill.clone());
+        return;
+    }
+}
+
+/// Clone `lock`'s Vec into storage reserved outside the lock, so the
+/// locked section only clones elements (for `Arc` elements, atomic
+/// refcount bumps) and never allocates.
+pub fn vec_snapshot_pre_reserved<T: Clone>(
+    lock: &IrqSafeSpinLock<alloc::vec::Vec<T>>,
+) -> alloc::vec::Vec<T> {
+    loop {
+        let len = lock.lock().len();
+        let mut out = alloc::vec::Vec::new();
+        if out.try_reserve_exact(len).is_err() {
+            // Fall back to the allocating clone rather than fail a
+            // snapshot the old code served.
+            return lock.lock().clone();
+        }
+        let guard = lock.lock();
+        if guard.len() > out.capacity() {
+            continue;
+        }
+        out.extend(guard.iter().cloned());
+        return out;
+    }
+}
+
+/// [`vec_reserve_outside_lock`] for a TCB-arena registry: the spare
+/// storage is arena-allocated with no lock held, then live elements
+/// move into it under the lock.
+pub fn tcb_vec_reserve_outside_lock<T>(
+    lock: &IrqSafeSpinLock<crate::tcb_arena::TcbVec<T>>,
+    additional: usize,
+) {
+    for _ in 0..4 {
+        let (len, capacity) = {
+            let guard = lock.lock();
+            (guard.len(), guard.capacity())
+        };
+        let want = len.saturating_add(additional);
+        if capacity >= want {
+            return;
+        }
+        let mut spare = crate::tcb_arena::TcbVec::new();
+        if spare
+            .try_reserve_exact(want.max(capacity.saturating_mul(2)).max(4))
+            .is_err()
+        {
+            return;
+        }
+        let old = {
+            let mut guard = lock.lock();
+            if guard.capacity() >= guard.len().saturating_add(additional) {
+                return;
+            }
+            if spare.capacity() < guard.len().saturating_add(additional) {
+                // A peer grew the Vec past the spare while it was
+                // reserved; retry with the new length.
+                continue;
+            }
+            core::mem::replace(&mut *guard, spare)
+        };
+        let mut guard = lock.lock();
+        guard.extend(old);
+        return;
+    }
+}
+
+/// [`vec_reserve_outside_lock`] for a [`SharedRegistryLock`]: the
+/// spare storage is allocated in shared (FRAME-keyed) memory with no
+/// lock held, so the swapped-in buffer stays shared whoever called,
+/// instead of migrating into the caller's domain slab.
+pub fn vec_reserve_outside_shared_lock<T>(
+    lock: &SharedRegistryLock<alloc::vec::Vec<T>>,
+    additional: usize,
+) {
+    for _ in 0..4 {
+        let (len, capacity) = {
+            let guard = lock.lock();
+            (guard.len(), guard.capacity())
+        };
+        let want = len.saturating_add(additional);
+        if capacity >= want {
+            return;
+        }
+        let mut spare = alloc::vec::Vec::new();
+        let reserved = with_shared_alloc(|| {
+            spare
+                .try_reserve_exact(want.max(capacity.saturating_mul(2)).max(4))
+                .is_ok()
+        });
+        if !reserved {
+            return;
+        }
+        let old = {
+            let mut guard = lock.lock();
+            if guard.capacity() >= guard.len().saturating_add(additional) {
+                return;
+            }
+            if spare.capacity() < guard.len().saturating_add(additional) {
+                continue;
+            }
+            spare.extend(guard.drain(..));
+            core::mem::replace(&mut *guard, spare)
+        };
+        drop(old);
+        return;
+    }
+}
+
+/// [`vec_snapshot_pre_reserved`] for a [`SharedRegistryLock`]. The
+/// snapshot buffer is caller-owned, so it is reserved outside the
+/// lock in the caller's heap; only the element clones run under the
+/// guard.
+pub fn vec_snapshot_pre_reserved_shared<T: Clone>(
+    lock: &SharedRegistryLock<alloc::vec::Vec<T>>,
+) -> alloc::vec::Vec<T> {
+    loop {
+        let len = lock.lock().len();
+        let mut out = alloc::vec::Vec::new();
+        if out.try_reserve_exact(len).is_err() {
+            // Caller-owned fallback clone: allocate in the caller's
+            // heap, not shared, matching the reserved path.
+            return lock.lock_without_shared_window().clone();
+        }
+        let guard = lock.lock();
+        if guard.len() > out.capacity() {
+            continue;
+        }
+        out.extend(guard.iter().cloned());
+        return out;
+    }
 }
 
 /// Opaque saved IRQ state — the value stashed by `irq_save_disable`
@@ -826,6 +1409,7 @@ impl<T: ?Sized> TicketSpinLock<T> {
         self.wait_for_ticket(ticket);
         TicketSpinLockGuard {
             lock: self,
+            held: HeldPlainLock::take(),
             _irq: IrqsEnabled,
         }
     }
@@ -836,6 +1420,7 @@ impl<T: ?Sized> TicketSpinLock<T> {
     pub fn try_lock(&self, _: IrqsEnabled) -> Option<TicketSpinLockGuard<'_, T, IrqsEnabled>> {
         self.try_take_ticket().then(|| TicketSpinLockGuard {
             lock: self,
+            held: HeldPlainLock::take(),
             _irq: IrqsEnabled,
         })
     }
@@ -846,6 +1431,7 @@ impl<T: ?Sized> TicketSpinLock<T> {
 /// as [`SpinLockGuard`] does.
 pub struct TicketSpinLockGuard<'a, T: ?Sized, I: IrqState> {
     lock: &'a TicketSpinLock<T>,
+    held: HeldPlainLock,
     _irq: I,
 }
 
@@ -880,6 +1466,7 @@ impl<T: ?Sized, I: IrqState> Drop for TicketSpinLockGuard<'_, T, I> {
     #[inline]
     fn drop(&mut self) {
         self.lock.release_ticket();
+        self.held.release();
     }
 }
 

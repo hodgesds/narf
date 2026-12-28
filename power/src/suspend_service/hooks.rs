@@ -74,6 +74,7 @@ use core::fmt;
 
 use narf_crypto::aead::{chacha20_poly1305_open, chacha20_poly1305_seal};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 use zeroize::Zeroizing;
 
 use super::custody::Secret32;
@@ -491,8 +492,8 @@ impl<'a> RegionCursor<'a> {
 
 // ── Registry ─────────────────────────────────────────────────────────
 
-static HOOK_REGISTRY: IrqSafeSpinLock<Vec<Arc<dyn SuspendStateHook>>> =
-    IrqSafeSpinLock::new(Vec::new());
+static HOOK_REGISTRY: IrqSafeSpinLock<TcbVec<Arc<dyn SuspendStateHook>>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// Register (or replace, by name) a suspend state hook. Follows the
 /// `system_pm` registry shape: idempotent re-registration by name,
@@ -515,7 +516,7 @@ pub fn suspend_state_hook_count() -> usize {
 /// registry lock is released before any hook runs (the fan-outs
 /// iterate snapshots, never the locked registry).
 pub fn registered_hooks() -> Vec<Arc<dyn SuspendStateHook>> {
-    HOOK_REGISTRY.lock().clone()
+    HOOK_REGISTRY.lock().iter().cloned().collect()
 }
 
 /// Test-only registry reset.

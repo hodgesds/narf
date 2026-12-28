@@ -292,11 +292,14 @@ fn command_encodings_match_linux() -> TestResult {
 kernel_test_in!("io/iommu/amdvi", command_encodings_match_linux);
 
 fn cmdline_opt_in_is_explicit() -> TestResult {
+    // Translated by default (#4014): absent means per-domain, and
+    // `iommu=pt` / `iommu.passthrough=1` is the passthrough opt-in.
     let ok = iommu::per_domain_requested_in("quiet iommu.passthrough=0")
         && iommu::per_domain_requested_in("iommu.passthrough=off")
-        && !iommu::per_domain_requested_in("")
+        && iommu::per_domain_requested_in("")
         && !iommu::per_domain_requested_in("iommu.passthrough=1")
-        && !iommu::per_domain_requested_in("iommu=pt amd_iommu=on");
+        && !iommu::per_domain_requested_in("iommu=pt amd_iommu=on")
+        && iommu::per_domain_requested_in("iommu=pt iommu.passthrough=0");
     if ok {
         TestResult::Pass
     } else {

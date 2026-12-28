@@ -604,11 +604,11 @@ impl PcmHardware for Playback {
         let payload = narf_io::dma_alloc_coherent(
             &self.device.dma,
             slots * message_bytes,
-            DomainId::DRIVER_0,
+            DomainId::DRIVER_3,
         )
         .map_err(|_| SoundError::NoMemory)?;
         let meta =
-            narf_io::dma_alloc_coherent(&self.device.dma, slots * META_BYTES, DomainId::DRIVER_0)
+            narf_io::dma_alloc_coherent(&self.device.dma, slots * META_BYTES, DomainId::DRIVER_3)
                 .map_err(|_| SoundError::NoMemory)?;
         let mut tx = self.tx.lock();
         if !tx.in_flight.is_empty() {
@@ -1046,11 +1046,11 @@ impl PcmHardware for Capture {
         let payload = narf_io::dma_alloc_coherent(
             &self.device.dma,
             slots * message_bytes,
-            DomainId::DRIVER_0,
+            DomainId::DRIVER_3,
         )
         .map_err(|_| SoundError::NoMemory)?;
         let meta =
-            narf_io::dma_alloc_coherent(&self.device.dma, slots * META_BYTES, DomainId::DRIVER_0)
+            narf_io::dma_alloc_coherent(&self.device.dma, slots * META_BYTES, DomainId::DRIVER_3)
                 .map_err(|_| SoundError::NoMemory)?;
         let mut rx = self.rx.lock();
         if !rx.in_flight.is_empty() {

@@ -140,11 +140,7 @@ fn check_attr_tail(attr: &[u8; ATTR_BUF], size: usize) -> Result<(), i64> {
 ///
 /// `extra_flag_mask` is the set of flags the command tolerates at all
 /// (`CHECK_ATTR`'s `~mask` test); everything outside it is `EINVAL`.
-fn common_path(
-    attr: &[u8; ATTR_BUF],
-    size: usize,
-    allowed_flags: u32,
-) -> Result<CheckedPath, i64> {
+fn common_path(attr: &[u8; ATTR_BUF], size: usize, allowed_flags: u32) -> Result<CheckedPath, i64> {
     check_attr_tail(attr, size)?;
 
     let file_flags = u32_at(attr, OB_FILE_FLAGS);
@@ -349,14 +345,17 @@ pub(crate) fn bpf_obj_get(attr_uptr: u64, size: usize) -> i64 {
     // A *new fd holding its own reference*: the object now survives this fd's
     // close only if the pin (or another fd) still holds it.
     let task = current_task_id();
-    match fd::install(task, crate::fd::FdEntry {
+    match fd::install(
+        task,
+        crate::fd::FdEntry {
             ops: obj,
             offset: 0,
             // As `bpf_prog_new_fd` / `bpf_map_new_fd`: `O_CLOEXEC`, because a
             // leaked bpf fd is a leaked capability.
             flags: crate::fd::FD_CLOEXEC,
             status_flags: 0,
-        }) {
+        },
+    ) {
         Some(n) => {
             super::note_bpf_opener(task, n);
             n as i64

@@ -258,6 +258,12 @@ fn give_up_step() {
 /// The panic handler's body. `info` is formatted into the static report, so
 /// neither the heap nor much stack is needed.
 pub fn panic_sink(info: &PanicInfo<'_>) -> ! {
+    // A Rust panic ends the same way a fatal exception does: the
+    // hypervisor exit device is told (after the restart step), so a
+    // test VM does not hang on one path and exit on the other.
+    EXIT_CODE
+        .compare_exchange(0, FATAL_EXIT_CODE, Ordering::AcqRel, Ordering::Acquire)
+        .ok();
     if enter() {
         stop_other_cpus();
         latch_status_panel(info);
@@ -415,9 +421,13 @@ static STEPS: [(&str, fn()); 12] = [
     ("boot log", || {
         run_persist_hook(PersistFlush::Panic(unlogged_report()));
     }),
-    ("hypervisor", leave_hypervisor),
+    // `panic=` restart first: the hypervisor exit must never pre-empt
+    // a requested restart (it ended every CPU of a CI guest before
+    // the restart could run). The exit is the last resort, after the
+    // end line, for a kernel that is staying dead.
     ("restart", restart),
     ("end line", print_end_line),
+    ("hypervisor", leave_hypervisor),
 ];
 
 /// Index into [`STEPS`] of the step to take next, advanced before it runs.
@@ -559,13 +569,39 @@ pub fn run_persist_hook(why: PersistFlush<'_>) {
 /// What the hypervisor's exit device is told; 0 = nothing.
 static EXIT_CODE: AtomicU32 = AtomicU32::new(0);
 
+/// The exit code a fatal exception and a Rust panic both report.
+pub const FATAL_EXIT_CODE: u32 = 42;
+
+/// Whether the hypervisor exit may run: only when no `panic=`
+/// restart is pending. A restart that was requested but could not
+/// run still ends here, so a dead guest does not hang forever.
+fn hypervisor_exit_allowed(timeout: i32) -> bool {
+    timeout == 0
+}
+
 fn leave_hypervisor() {
     let code = EXIT_CODE.load(Ordering::Acquire);
-    if code != 0 {
-        // SAFETY: the kernel is dead, so ending a virtual machine is right;
-        // without the device nothing happens.
-        unsafe { narf_arch::signal_exit(code) };
+    if code == 0 {
+        return;
     }
+    if !hypervisor_exit_allowed(panic_timeout()) {
+        // The restart step already ran (or is counting down in its
+        // hook); ending the VM here would defeat `panic=`.
+        let _ = writeln!(
+            PriorityWriter::<0>,
+            "panic: hypervisor exit suppressed: panic={} restart takes precedence",
+            panic_timeout()
+        );
+        return;
+    }
+    let _ = writeln!(
+        PriorityWriter::<0>,
+        "panic: source=hypervisor-exit code={code}: telling the exit device the kernel died"
+    );
+    // SAFETY: the kernel is dead, no restart is pending, and
+    // `signal_exit` itself is gated to a QEMU/KVM guest; without the
+    // device nothing happens.
+    unsafe { narf_arch::signal_exit(code) };
 }
 
 // ── panic= and the restart ──────────────────────────────────────────

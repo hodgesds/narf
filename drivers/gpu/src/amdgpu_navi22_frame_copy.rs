@@ -10,6 +10,7 @@
 use super::{Frame, ScanError};
 use crate::amdgpu_present_damage as damage;
 use crate::{amdgpu_gem::GemPlacement, amdgpu_navi48_platform::PlaneFrame};
+#[cfg(feature = "kernel-test")]
 use alloc::sync::Arc;
 
 /// The checks every plane frame a HUBP fetches passes: linear 8888,
@@ -91,7 +92,7 @@ pub(super) struct OverlayFrame {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) offset: u64,
-    pub(super) bo: Option<Arc<crate::amdgpu_gem::ScanoutPin>>,
+    pub(super) bo: Option<narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::ScanoutPin>>,
     pub(super) placement: Option<crate::drm::card::Placement>,
     pub(super) per_pixel_alpha: bool,
     pub(super) premultiplied: bool,
@@ -248,7 +249,7 @@ fn direct_address(
 /// completes once SURFACE_EARLIEST_INUSE names its new surface, so a pin
 /// is released as soon as a later flip latches; a failed flip keeps it.
 #[derive(Debug, Default)]
-pub(super) struct ShownPin(Option<Arc<crate::amdgpu_gem::ScanoutPin>>);
+pub(super) struct ShownPin(Option<narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::ScanoutPin>>);
 impl ShownPin {
     pub(super) const fn new() -> Self {
         Self(None)
@@ -261,12 +262,14 @@ impl ShownPin {
     /// A flip to `pin` latched; returns the pin it replaced, now unfetched.
     pub(super) fn latched_external(
         &mut self,
-        pin: Arc<crate::amdgpu_gem::ScanoutPin>,
-    ) -> Option<Arc<crate::amdgpu_gem::ScanoutPin>> {
+        pin: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::ScanoutPin>,
+    ) -> Option<narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::ScanoutPin>> {
         self.0.replace(pin)
     }
     /// A flip to an owned surface latched (or the pipe was relit on one).
-    pub(super) fn latched_owned(&mut self) -> Option<Arc<crate::amdgpu_gem::ScanoutPin>> {
+    pub(super) fn latched_owned(
+        &mut self,
+    ) -> Option<narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::ScanoutPin>> {
         self.0.take()
     }
 }
@@ -329,7 +332,9 @@ pub(super) async fn wait_rendered(pin: &crate::amdgpu_gem::ScanoutPin) -> Result
 
 /// No platform owner or IRQ spinlock may be held here: both rendering
 /// and the SDMA readback worker must be able to take the owner lock.
-pub(super) async fn source(frame: &Frame) -> Result<Option<Arc<GemPlacement>>, ScanError> {
+pub(super) async fn source(
+    frame: &Frame,
+) -> Result<Option<narf_lib::tcb_arena::TcbArc<GemPlacement>>, ScanError> {
     let Some(pin) = frame.bo.as_ref() else {
         return Ok(None);
     };
@@ -344,7 +349,7 @@ pub(super) async fn source(frame: &Frame) -> Result<Option<Arc<GemPlacement>>, S
         .read(pin.object().clone(), placement.clone(), &mut staging)
         .await
         .map_err(error)?;
-    Ok(Some(Arc::new(staging)))
+    Ok(Some(narf_lib::tcb_arena::TcbArc::new(staging)))
 }
 
 /// Caller retains the frame and serializes visible-VRAM CPU reads with
@@ -427,7 +432,7 @@ mod tests {
                 bytes,
             }
         }
-        fn object(&self) -> Arc<gem::GemObject> {
+        fn object(&self) -> narf_lib::tcb_arena::TcbArc<gem::GemObject> {
             let mut request = [0u8; 32];
             request[..8].copy_from_slice(&8192u64.to_le_bytes());
             request[8..16].copy_from_slice(&4096u64.to_le_bytes());

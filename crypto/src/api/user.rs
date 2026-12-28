@@ -21,10 +21,11 @@
 //! old one keep counting toward the driver until they are freed.
 
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbString, TcbVec, TcbWeak};
 
 use super::{
     by_driver_but_hmac, ensure_generic, generic, hash_keyed, AeadTfm, AlgInfo, CryptoError, Entry,
@@ -33,7 +34,8 @@ use super::{
 
 /// Entries a priority change replaced while handles still held them,
 /// with their driver names: those handles still use the driver.
-static RETIRED: IrqSafeSpinLock<Vec<(String, Weak<Entry>)>> = IrqSafeSpinLock::new(Vec::new());
+static RETIRED: IrqSafeSpinLock<TcbVec<(TcbString, TcbWeak<Entry>)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// Every kind, in the order a kind-less lookup tries them.
 const KINDS: [Kind; 9] = [
@@ -78,11 +80,15 @@ pub fn is_instance(driver: &str) -> bool {
     driver.contains('(')
 }
 
-fn users_locked(algs: &[Arc<Entry>], retired: &[(String, Weak<Entry>)], e: &Arc<Entry>) -> u32 {
-    let held = Arc::strong_count(e).saturating_sub(1);
+fn users_locked(
+    algs: &[TcbArc<Entry>],
+    retired: &[(TcbString, TcbWeak<Entry>)],
+    e: &TcbArc<Entry>,
+) -> u32 {
+    let held = TcbArc::strong_count(e).saturating_sub(1);
     let old = retired
         .iter()
-        .filter(|(d, _)| *d == e.info.driver)
+        .filter(|(d, _)| d.as_str() == e.info.driver.as_str())
         .map(|(_, w)| w.strong_count())
         .sum::<usize>();
     let tracked = SPAWNS.lock();
@@ -92,7 +98,8 @@ fn users_locked(algs: &[Arc<Entry>], retired: &[(String, Weak<Entry>)], e: &Arc<
             o.instance
                 && (spawned_on(&o.info.driver, &e.info.driver)
                     || tracked.iter().any(|(d, inners)| {
-                        *d == o.info.driver && inners.iter().any(|i| Arc::ptr_eq(i, e))
+                        d.as_str() == o.info.driver.as_str()
+                            && inners.iter().any(|i| TcbArc::ptr_eq(i, e))
                     }))
         })
         .count();
@@ -123,6 +130,50 @@ pub fn registered() -> Vec<UserAlgRecord> {
             info: e.info.clone(),
             state: e.state,
             users: users_locked(&algs, &retired, e),
+        })
+        .collect()
+}
+
+/// A place among the registrations, for a listing that is made in pieces: behind
+/// the one of `driver`, which was number `index`. The default is before the first.
+#[derive(Clone, Debug, Default)]
+pub struct RegisteredPlace {
+    index: usize,
+    driver: Option<String>,
+}
+
+/// The next few of [`registered`] behind `place`, each with the place behind it.
+/// None when there are no more.
+pub fn registered_behind(place: &RegisteredPlace) -> Vec<(RegisteredPlace, UserAlgRecord)> {
+    const TAKEN: usize = 16;
+    ensure_generic();
+    let algs = ALGS.lock();
+    let retired = RETIRED.lock();
+    let is_last = |e: &Entry| Some(e.info.driver.as_str()) == place.driver.as_deref();
+    let first = match place.driver {
+        None => 0,
+        Some(_) if algs.get(place.index).is_some_and(|e| is_last(e)) => place.index + 1,
+        // Those behind one that is gone moved up to its place.
+        Some(_) => algs
+            .iter()
+            .position(|e| is_last(e))
+            .map_or(place.index, |at| at + 1),
+    };
+    algs.iter()
+        .enumerate()
+        .skip(first)
+        .take(TAKEN)
+        .map(|(index, e)| {
+            let at = RegisteredPlace {
+                index,
+                driver: Some(e.info.driver.as_str().into()),
+            };
+            let record = UserAlgRecord {
+                info: e.info.clone(),
+                state: e.state,
+                users: users_locked(&algs, &retired, e),
+            };
+            (at, record)
         })
         .collect()
 }
@@ -163,7 +214,7 @@ pub fn set_priority(driver: &str, priority: u32) -> Result<(), CryptoError> {
     let old = algs[pos].clone();
     let mut info = old.info.clone();
     info.priority = priority;
-    algs[pos] = Arc::new(Entry {
+    algs[pos] = TcbArc::new(Entry {
         info,
         imp: old.imp.clone(),
         state: old.state,
@@ -173,8 +224,8 @@ pub fn set_priority(driver: &str, priority: u32) -> Result<(), CryptoError> {
         let mut retired = RETIRED.lock();
         retired.retain(|(_, w)| w.strong_count() > 0);
         // `old` itself is one reference; anything beyond it is a handle.
-        if Arc::strong_count(&old) > 1 {
-            retired.push((String::from(driver), Arc::downgrade(&old)));
+        if TcbArc::strong_count(&old) > 1 {
+            retired.push((TcbString::copy_from_str(driver), TcbArc::downgrade(&old)));
         }
     }
     drop(algs);
@@ -201,7 +252,7 @@ pub fn unregister_unused(driver: &str) -> Option<bool> {
     drop(retired);
     let entry = algs.remove(pos);
     drop(algs);
-    SPAWNS.lock().retain(|(d, _)| d != driver);
+    SPAWNS.lock().retain(|(d, _)| d.as_str() != driver);
     drop(entry);
     Some(true)
 }
@@ -324,7 +375,8 @@ pub fn alloc_rng_user(name: &str) -> Result<RngTfm, CryptoError> {
 pub trait UserTfm: Sized {
     /// Whether the algorithm takes a key at all.
     fn takes_key(&self) -> bool;
-    /// Whether it takes one and has none yet (`CRYPTO_TFM_NEED_KEY`).
+    /// Whether it cannot run without one and has none yet
+    /// (`CRYPTO_TFM_NEED_KEY`).
     fn needs_key(&self) -> bool;
     /// A second handle on the same implementation with the same key
     /// (and, for an AEAD, the same tag length).
@@ -340,8 +392,10 @@ impl UserTfm for HashTfm {
         hash_keyed(&self.entry.info)
     }
 
+    /// `crypto_shash_alg_needs_key`: not for a hash whose key is optional
+    /// (`CRYPTO_ALG_OPTIONAL_KEY`).
     fn needs_key(&self) -> bool {
-        self.takes_key() && self.key.is_none()
+        self.digest_key().is_err()
     }
 
     fn duplicate(&self) -> Self {

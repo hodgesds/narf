@@ -452,8 +452,8 @@ fn inherited_ddi_ctl(port: XeLpgPort) -> Option<u64> {
 /// The mode the owned Pipe-A modeset last established with its owned
 /// display-14 resource profile, cleared when Pipe A goes dark. The Pipe
 /// B–D owner adopts a lit Pipe A only as this profile.
-static OWNED_PANEL: narf_lib::sync::IrqSafeSpinLock<Option<Mode>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static OWNED_PANEL: narf_lib::sync::SharedRegistryLock<Option<Mode>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// The owned panel mode on Pipe A: set by a successful owned modeset (one
 /// whose display-14 resource transaction ran), cleared when the modeset
@@ -483,8 +483,8 @@ pub struct PanelOff {
 
 /// The panel's crtc is off by [`XeLpgModeset::panel_off`]; cleared by the
 /// modeset that lights it again.
-static PANEL_OFF: narf_lib::sync::IrqSafeSpinLock<Option<PanelOff>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static PANEL_OFF: narf_lib::sync::SharedRegistryLock<Option<PanelOff>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// The panel-off record, while the panel's crtc is off.
 pub fn panel_off_record() -> Option<PanelOff> {

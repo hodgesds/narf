@@ -241,3 +241,116 @@ kernel_test_in!(
     "net/txpool-hash",
     smoke_txpool_flow_hash_spreads_ports_over_every_queue
 );
+
+/// Source IOVAs may have the same numeric value in different requester
+/// domains. Compatibility must use the domain identity, preserve the frame
+/// metadata and make the destination's required headroom safe to write.
+fn smoke_frame_requester_handoff_and_headroom() -> TestResult {
+    use narf_io::iommu::{self, Bdf, PageTableFormat};
+    use narf_io::iommu_model::ModelIommu;
+    use narf_io::DmaDevice;
+    static MODEL: ModelIommu = ModelIommu::new(PageTableFormat::AmdV1);
+    if MODEL.install().is_err() {
+        iommu::__reset_for_test();
+        return TestResult::Fail("model unavailable");
+    }
+    let result = (|| -> Result<(), &'static str> {
+        let source = DmaDevice::coherent()
+            .with_iommu_domain(iommu::default_domain(Bdf::new(0x71, 0, 0)).map_err(|_| "source")?);
+        let target = DmaDevice::coherent()
+            .with_iommu_domain(iommu::default_domain(Bdf::new(0x72, 0, 0)).map_err(|_| "target")?);
+        let mut buf = source
+            .alloc_coherent(4096, DomainId::DRIVER_0)
+            .map_err(|_| "allocation")?;
+        buf.as_mut_slice()[7..12].copy_from_slice(b"hello");
+        let mut frame = crate::Frame::with_offset_on_queue(buf, 7, 5, 3);
+        frame.set_tx_meta(crate::TxMeta::with_tso(1024));
+        let original = frame.buf().phys_addr();
+        frame.prepare_dma(&source).map_err(|_| "same requester")?;
+        if frame.buf().phys_addr() != original {
+            return Err("same requester copied");
+        }
+        frame.prepare_dma_at(&target, 20).map_err(|_| "handoff")?;
+        if frame.payload() != b"hello"
+            || frame.offset() != 20
+            || frame.queue() != 3
+            || frame.tx_meta().tso_mss != Some(1024)
+            || frame.buf().as_slice()[..20].iter().any(|&b| b != 0)
+            || !target.can_access_buffer(frame.buf())
+            || source.can_access_buffer(frame.buf())
+        {
+            return Err("handoff lost payload, metadata or requester identity");
+        }
+        let pool = DmaPool::new_for(source.clone(), 4096, DomainId::DRIVER_0, 2);
+        if !pool.prepare() {
+            return Err("pool metadata");
+        }
+        pool.release(frame.into_parts().0);
+        if pool.available() != 0 {
+            return Err("foreign mapping recycled");
+        }
+        pool.release(
+            source
+                .alloc_coherent(4096, DomainId::DRIVER_0)
+                .map_err(|_| "pool allocation")?,
+        );
+        if pool.available() != 1 {
+            return Err("own mapping rejected");
+        }
+        let mut cpu = narf_io::alloc_staging(4096, DomainId::DRIVER_0).map_err(|_| "staging")?;
+        cpu.as_mut_slice()[..5].copy_from_slice(b"world");
+        let mut frame = crate::Frame::new(cpu, 5);
+        frame
+            .prepare_dma_at(&target, 12)
+            .map_err(|_| "staging handoff")?;
+        if frame.payload() != b"world" || !target.can_access_buffer(frame.buf()) {
+            return Err("staging handoff failed");
+        }
+        let original = frame.buf().phys_addr();
+        frame
+            .prepare_dma_in(&target, DomainId::DRIVER_1)
+            .map_err(|_| "CPU label handoff")?;
+        if frame.payload() != b"world"
+            || frame.buf().domain() != DomainId::DRIVER_1
+            || frame.buf().phys_addr() == original
+        {
+            return Err("CPU label handoff reused foreign backing");
+        }
+        let umem =
+            crate::bypass::umem::Umem::register(4096, 2048).map_err(|_| "UMEM allocation")?;
+        let mut lease = umem.lease(1).map_err(|_| "UMEM lease")?;
+        lease.prepare_dma(&target).map_err(|_| "UMEM requester")?;
+        let address = lease.address();
+        let physical = umem.desc().base_phys + 2048;
+        if target
+            .iommu_domain()
+            .ok_or("UMEM domain")?
+            .translate(address)
+            .map(|p| p.0)
+            != Some(physical)
+        {
+            return Err("UMEM sub-page address did not translate");
+        }
+        drop(lease);
+        let mut lease = umem
+            .lease(1)
+            .map_err(|_| "UMEM normal completion retained lease")?;
+        lease
+            .prepare_dma(&target)
+            .map_err(|_| "UMEM second requester")?;
+        MODEL.set_fail_flush(true);
+        drop(lease);
+        MODEL.set_fail_flush(false);
+        if umem.lease(1).is_ok() {
+            return Err("failed invalidation recycled UMEM frame");
+        }
+        Ok(())
+    })();
+    iommu::__reset_for_test();
+    MODEL.clear();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("net/dma", smoke_frame_requester_handoff_and_headroom);

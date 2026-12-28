@@ -25,7 +25,7 @@ fn run<T>(future: impl Future<Output = T>) -> T {
     narf_scheduler::block_on_spin(future)
 }
 struct Pci {
-    power: IrqSafeSpinLock<PciPowerState>,
+    power: SharedRegistryLock<PciPowerState>,
     lost: AtomicBool,
     reads: AtomicU32,
     writes: AtomicU32,
@@ -119,7 +119,7 @@ impl Fixture {
     fn new(auto: bool) -> Self {
         let env = ManualEnv::new();
         let pci = Arc::new(Pci {
-            power: IrqSafeSpinLock::new(PciPowerState::D0),
+            power: SharedRegistryLock::new(PciPowerState::D0),
             lost: AtomicBool::new(false),
             reads: AtomicU32::new(0),
             writes: AtomicU32::new(0),

@@ -119,6 +119,7 @@ use alloc_crate::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::zpool::{Zpool, ZpoolError, ZpoolHandle, ZPAGE_COMPRESSED_MAX, ZPAGE_SIZE};
 use crate::PhysAddr;
@@ -427,7 +428,7 @@ struct ZramInner {
     /// `slot index → live zpool handle`. `None` = slot unpopulated. Page-sized
     /// chunks avoid a multi-megabyte contiguous Vec growth under pressure.
     /// Indices still match `SwapSlot::raw()` exactly.
-    handle_chunks: Vec<Vec<Option<ZpoolHandle>>>,
+    handle_chunks: TcbVec<TcbVec<Option<ZpoolHandle>>>,
 }
 
 const ZRAM_HANDLES_PER_CHUNK: usize = ZPAGE_SIZE / core::mem::size_of::<Option<ZpoolHandle>>();
@@ -440,7 +441,7 @@ impl ZramBackend {
             inner: IrqSafeSpinLock::new(ZramInner {
                 pool: Zpool::new(),
                 encode_scratch: [0; ZPAGE_COMPRESSED_MAX],
-                handle_chunks: Vec::new(),
+                handle_chunks: TcbVec::new(),
             }),
         }
     }
@@ -466,13 +467,10 @@ impl ZramInner {
             return Ok(());
         }
         self.handle_chunks
-            .try_reserve(needed - self.handle_chunks.len())
-            .map_err(|_| ZpoolError::OutOfMemory)?;
+            .reserve(needed - self.handle_chunks.len());
         while self.handle_chunks.len() < needed {
-            let mut chunk = Vec::new();
-            chunk
-                .try_reserve_exact(ZRAM_HANDLES_PER_CHUNK)
-                .map_err(|_| ZpoolError::OutOfMemory)?;
+            let mut chunk = TcbVec::new();
+            chunk.reserve(ZRAM_HANDLES_PER_CHUNK);
             chunk.resize(ZRAM_HANDLES_PER_CHUNK, None);
             self.handle_chunks.push(chunk);
         }
@@ -633,10 +631,10 @@ const EXTENT_SCAN_CLUSTERS: usize = 32;
 /// counts the swap PTEs naming the slot.
 #[derive(Debug)]
 struct SlotCluster {
-    refs: Vec<u32>,
+    refs: TcbVec<u32>,
     /// The memory cgroup charged for each slot, 0 for none (Linux
     /// `swap_cgroup`). Ids fit: they stop at 65535.
-    memcgs: Vec<u16>,
+    memcgs: TcbVec<u16>,
     /// Slots of this cluster whose count is 0.
     free: usize,
     /// Slots of this cluster that are [`SLOT_BAD`].
@@ -659,14 +657,12 @@ impl SlotCluster {
     /// A cluster whose first `usable` slots exist; the rest lie beyond the
     /// area's capacity and are absent from `refs`.
     fn try_new(usable: usize) -> Result<Self, SwapError> {
-        let mut refs = Vec::new();
-        refs.try_reserve_exact(usable)
-            .map_err(|_| SwapError::NoSlots)?;
+        // TcbVec reserve is infallible (panics on OOM).
+        let mut refs = TcbVec::new();
+        refs.reserve(usable);
         refs.resize(usable, 0);
-        let mut memcgs = Vec::new();
-        memcgs
-            .try_reserve_exact(usable)
-            .map_err(|_| SwapError::NoSlots)?;
+        let mut memcgs = TcbVec::new();
+        memcgs.reserve(usable);
         memcgs.resize(usable, 0);
         Ok(Self {
             refs,
@@ -750,7 +746,7 @@ struct SlotAllocator {
     discard_clusters: bool,
     /// Clusters that are [`ClusterDiscard::Pending`].
     pending_discards: usize,
-    clusters: Vec<SlotCluster>,
+    clusters: TcbVec<SlotCluster>,
 }
 
 impl SlotAllocator {
@@ -763,7 +759,7 @@ impl SlotAllocator {
             first_free: 0,
             discard_clusters: false,
             pending_discards: 0,
-            clusters: Vec::new(),
+            clusters: TcbVec::new(),
         }
     }
 
@@ -778,10 +774,7 @@ impl SlotAllocator {
         };
         let count = usize::try_from(capacity.div_ceil(SLOTS_PER_CLUSTER as u64))
             .map_err(|_| SwapError::NoSlots)?;
-        slots
-            .clusters
-            .try_reserve_exact(count)
-            .map_err(|_| SwapError::NoSlots)?;
+        slots.clusters.reserve(count);
         for _ in 0..count {
             slots.push_cluster()?;
         }
@@ -844,9 +837,7 @@ impl SlotAllocator {
             return Err(SwapError::NoSlots);
         }
         let cluster = SlotCluster::try_new(usable)?;
-        self.clusters
-            .try_reserve(1)
-            .map_err(|_| SwapError::NoSlots)?;
+        self.clusters.reserve(1);
         self.clusters.push(cluster);
         Ok(())
     }

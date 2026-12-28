@@ -25,43 +25,47 @@ pub(super) fn stop() {
 pub(super) fn start() {
     let epoch = EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     crate::amdgpu_navi48_media_power::media_used();
-    narf_scheduler::spawn(async move {
-        // Linux's idle work runs VCN_IDLE_TIMEOUT after a use.
-        let mut delay = 1_000_000_000; // linux: VCN_IDLE_TIMEOUT
-        loop {
-            // Every engine gated or absent: nothing until the next use.
-            if crate::amdgpu_navi48_media_power::idle_parked() {
-                crate::amdgpu_navi48_media_power::media_in_use().await;
-                delay = 1_000_000_000; // linux: VCN_IDLE_TIMEOUT
-            }
-            narf_time::SleepUntil::new(narf_time::Deadline::after_ns(delay).as_instant()).await;
-            if EPOCH.load(Ordering::Acquire) != epoch {
-                return;
-            }
-            let mut owner = OWNER.lock().await;
-            if EPOCH.load(Ordering::Acquire) != epoch {
-                return;
-            }
-            let Some(boot) = owner.as_mut() else {
-                return;
-            };
-            if let Err(error) = boot.idle_media(narf_time::monotonic_ns()).await {
-                crate::amdgpu_navi48_interrupts::lose();
-                if let Some(submitter) = SUBMITTER.lock().clone() {
-                    submitter.stop_all();
+    // Built-in domain scoping (#4011 S4): DRIVER_2 ("graphics").
+    narf_scheduler::spawn_in_domain(
+        async move {
+            // Linux's idle work runs VCN_IDLE_TIMEOUT after a use.
+            let mut delay = 1_000_000_000; // linux: VCN_IDLE_TIMEOUT
+            loop {
+                // Every engine gated or absent: nothing until the next use.
+                if crate::amdgpu_navi48_media_power::idle_parked() {
+                    crate::amdgpu_navi48_media_power::media_in_use().await;
+                    delay = 1_000_000_000; // linux: VCN_IDLE_TIMEOUT
                 }
-                use core::fmt::Write;
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "amdgpu: rdna4 media idle failed: {error:?}"
-                );
-                return;
+                narf_time::SleepUntil::new(narf_time::Deadline::after_ns(delay).as_instant()).await;
+                if EPOCH.load(Ordering::Acquire) != epoch {
+                    return;
+                }
+                let mut owner = OWNER.lock().await;
+                if EPOCH.load(Ordering::Acquire) != epoch {
+                    return;
+                }
+                let Some(boot) = owner.as_mut() else {
+                    return;
+                };
+                if let Err(error) = boot.idle_media(narf_time::monotonic_ns()).await {
+                    crate::amdgpu_navi48_interrupts::lose();
+                    if let Some(submitter) = SUBMITTER.lock().clone() {
+                        submitter.stop_all();
+                    }
+                    use core::fmt::Write;
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "amdgpu: rdna4 media idle failed: {error:?}"
+                    );
+                    return;
+                }
+                match boot.media_idle_recheck(narf_time::monotonic_ns()) {
+                    Some(ns) => delay = ns,
+                    // Under OWNER, which `begin_media_use` also holds.
+                    None => crate::amdgpu_navi48_media_power::park_idle(),
+                }
             }
-            match boot.media_idle_recheck(narf_time::monotonic_ns()) {
-                Some(ns) => delay = ns,
-                // Under OWNER, which `begin_media_use` also holds.
-                None => crate::amdgpu_navi48_media_power::park_idle(),
-            }
-        }
-    });
+        },
+        narf_lib::id::DomainId::DRIVER_2,
+    );
 }

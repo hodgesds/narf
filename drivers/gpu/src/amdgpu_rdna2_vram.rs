@@ -8,12 +8,14 @@ use crate::amdgpu_navi22_submit::{KernelOp, MAX_PACKET_BYTES};
 use alloc::{collections::VecDeque, sync::Arc};
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_filesystem::{DrmFence, FsError};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 #[derive(Debug)]
 struct Completion(AtomicBool);
 impl DrmFence for Completion {
     fn is_signalled(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.0.load(Ordering::Acquire)
     }
     fn wait(&self, timeout_ms: u64) -> bool {
@@ -43,7 +45,10 @@ struct Request {
     op: KernelOp,
     done: Arc<Completion>,
     held: Option<Arc<dyn Send + Sync>>,
-    upload: Option<(Arc<crate::amdgpu_gem::GemPlacement>, u64)>,
+    upload: Option<(
+        narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
+        u64,
+    )>,
 }
 impl core::fmt::Debug for Request {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -92,16 +97,16 @@ impl Request {
 }
 #[derive(Debug)]
 pub(crate) struct Engine {
-    state: IrqSafeSpinLock<State>,
+    state: SharedRegistryLock<State>,
     active: AtomicBool,
 }
 struct Binding {
     card: u32,
     stage: crate::amdgpu_gart::Stage,
-    access: narf_lib::mutex::Mutex<()>,
-    last: IrqSafeSpinLock<Option<Arc<dyn DrmFence>>>,
+    access: narf_lib::mutex::SharedMutex<()>,
+    last: SharedRegistryLock<Option<Arc<dyn DrmFence>>>,
 }
-static BINDING: IrqSafeSpinLock<Option<Arc<Binding>>> = IrqSafeSpinLock::new(None);
+static BINDING: SharedRegistryLock<Option<Arc<Binding>>> = SharedRegistryLock::new(None);
 
 pub(crate) fn publish(
     card: u32,
@@ -119,8 +124,8 @@ pub(crate) fn publish(
         *BINDING.lock() = Some(Arc::new(Binding {
             card,
             stage,
-            access: narf_lib::mutex::Mutex::new(()),
-            last: IrqSafeSpinLock::new(None),
+            access: narf_lib::mutex::SharedMutex::new(()),
+            last: SharedRegistryLock::new(None),
         }));
     }
     engine().active.store(true, Ordering::Release);
@@ -131,14 +136,14 @@ pub(crate) fn suspend() {
         engine.active.store(false, Ordering::Release);
     }
 }
-static ENGINE: IrqSafeSpinLock<Option<Arc<Engine>>> = IrqSafeSpinLock::new(None);
+static ENGINE: SharedRegistryLock<Option<Arc<Engine>>> = SharedRegistryLock::new(None);
 
 pub(crate) fn engine() -> Arc<Engine> {
     ENGINE
         .lock()
         .get_or_insert_with(|| {
             Arc::new(Engine {
-                state: IrqSafeSpinLock::new(State::default()),
+                state: SharedRegistryLock::new(State::default()),
                 active: AtomicBool::new(false),
             })
         })
@@ -185,7 +190,10 @@ impl Engine {
         self: &Arc<Self>,
         op: KernelOp,
         held: Option<Arc<dyn Send + Sync>>,
-        upload: Option<(Arc<crate::amdgpu_gem::GemPlacement>, u64)>,
+        upload: Option<(
+            narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
+            u64,
+        )>,
     ) -> Result<Arc<dyn DrmFence>, FsError> {
         if !self.active.load(Ordering::Acquire) {
             return Err(FsError::NoDevice);
@@ -275,8 +283,8 @@ pub(crate) fn clearer() -> Arc<dyn crate::amdgpu_gem::VramClear> {
 /// placement admission throughout.
 async fn readback(
     card: u32,
-    object: &Arc<crate::amdgpu_gem::GemObject>,
-    source: &Arc<crate::amdgpu_gem::GemPlacement>,
+    object: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+    source: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
     destination: &mut crate::amdgpu_gem::GemPlacement,
 ) -> Result<(), FsError> {
     let address = source.vram_address().ok_or(FsError::InvalidData)?;
@@ -363,9 +371,9 @@ async fn await_last(binding: &Binding) -> Result<(), FsError> {
 
 async fn upload(
     card: u32,
-    object: &Arc<crate::amdgpu_gem::GemObject>,
-    source: &Arc<crate::amdgpu_gem::GemPlacement>,
-    destination: &Arc<crate::amdgpu_gem::GemPlacement>,
+    object: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+    source: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
+    destination: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
 ) -> Result<(), FsError> {
     let address = destination.vram_address().ok_or(FsError::InvalidData)?;
     let binding = BINDING
@@ -409,8 +417,8 @@ struct Reader(u32);
 impl crate::amdgpu_gem::VramTransfer for Reader {
     fn read<'a>(
         &'a self,
-        object: Arc<crate::amdgpu_gem::GemObject>,
-        source: Arc<crate::amdgpu_gem::GemPlacement>,
+        object: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+        source: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
         destination: &'a mut crate::amdgpu_gem::GemPlacement,
     ) -> core::pin::Pin<
         alloc::boxed::Box<dyn core::future::Future<Output = Result<(), FsError>> + Send + 'a>,
@@ -419,9 +427,9 @@ impl crate::amdgpu_gem::VramTransfer for Reader {
     }
     fn write<'a>(
         &'a self,
-        object: Arc<crate::amdgpu_gem::GemObject>,
-        source: Arc<crate::amdgpu_gem::GemPlacement>,
-        destination: Arc<crate::amdgpu_gem::GemPlacement>,
+        object: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+        source: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
+        destination: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
     ) -> core::pin::Pin<
         alloc::boxed::Box<dyn core::future::Future<Output = Result<(), FsError>> + Send + 'a>,
     > {
@@ -484,7 +492,10 @@ pub(crate) fn reader(card: u32) -> Arc<dyn crate::amdgpu_gem::VramTransfer> {
 
 async fn run(
     op: KernelOp,
-    upload: Option<&(Arc<crate::amdgpu_gem::GemPlacement>, u64)>,
+    upload: Option<&(
+        narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
+        u64,
+    )>,
 ) -> Result<(), FsError> {
     if !engine().active.load(Ordering::Acquire) {
         return Err(FsError::NoDevice);

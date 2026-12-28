@@ -127,7 +127,10 @@ impl Galaxybook {
     /// `gunm` failure (ENXIO); it replaces `buf`.
     fn acpi_method(&self, method: &str, buf: &mut Sawb) -> Result<(), i32> {
         let path = method_path(&self.device, method);
-        let reply = match self.acpi.evaluate(&path, &[Value::Buffer(buf.0.to_vec())]) {
+        let reply = match self
+            .acpi
+            .evaluate(&path, &[Value::Buffer(narf_aml::shared_bytes(&buf.0))])
+        {
             Ok(Some(Value::Buffer(b))) => b,
             _ => {
                 log(format_args!("failed to execute method {method}"));

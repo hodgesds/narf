@@ -56,8 +56,8 @@ pub(crate) fn next_idle_check(
 
 /// The supervisor parked with every engine gated or absent.
 static IDLE_PARKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static IDLE_WAKER: narf_lib::sync::IrqSafeSpinLock<Option<core::task::Waker>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static IDLE_WAKER: narf_lib::sync::SharedRegistryLock<Option<core::task::Waker>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// A media engine is used (`begin_media_use`), or the supervisor must look
 /// (stop): the parked supervisor runs again.
@@ -97,7 +97,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::amdgpu_psp_ring::Error;
     use alloc::{sync::Arc, vec::Vec};
-    pub type Program = Arc<narf_lib::sync::IrqSafeSpinLock<Option<Vec<u32>>>>;
+    pub type Program = Arc<narf_lib::sync::SharedRegistryLock<Option<Vec<u32>>>>;
     pub struct Transport {
         pub program: Program,
         pub images: Vec<(bool, Vec<u32>)>,

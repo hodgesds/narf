@@ -285,15 +285,15 @@ fn smoke_abi_tun_devices_belong_to_the_openers_net_namespace() -> TestResult {
             .ok_or("no private network namespace")?
             .id();
         // The name is free here: the file has a new device, which ends with it.
-        let before = narf_net::iface::dev_get_by_name(0, "abitun0").map(|dev| dev.ifindex);
+        let before = narf_net::iface::dev_get_by_name(0, "abitun0").map(|dev| dev.uid);
         let fd = open()?;
         let made = set_iff(fd, "abitun0", TUN);
-        let theirs = narf_net::iface::dev_get_by_name(ns, "abitun0").map(|dev| dev.ifindex);
+        let theirs = narf_net::iface::dev_get_by_name(ns, "abitun0").map(|dev| dev.uid);
         close(fd);
         if made != 0 || theirs.is_none() || theirs == before {
             return Err("a device of another network namespace was reached");
         }
-        if narf_net::iface::dev_get_by_name(0, "abitun0").map(|dev| dev.ifindex) != before
+        if narf_net::iface::dev_get_by_name(0, "abitun0").map(|dev| dev.uid) != before
             || narf_net::iface::dev_get_by_name(ns, "abitun0").is_some()
         {
             return Err("the end of a device touched the other one of its name");

@@ -813,11 +813,12 @@ impl Igc {
         for route in &controller.irq_routes {
             *ISR_HW[route.vector as usize].lock() =
                 Some((controller.hw, isr_rearm_mask(route.index)));
-            narf_interrupts::dispatch::install_handler_named(
+            narf_interrupts::dispatch::install_handler_named_domain(
                 route.vector,
                 "igc",
                 u64::from(route.vector),
                 igc_isr,
+                9,
             );
         }
         if let Err(error) = controller.start() {
@@ -1864,6 +1865,9 @@ impl narf_net::iface::DeviceControl for Igc {
     fn nic(&self) -> Option<&dyn narf_net::nic::NicControl> {
         Some(self)
     }
+    fn unicast_filter(&self) -> bool {
+        true
+    }
     fn configure(&self, desired: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
         let _control = self.control().map_err(|_| 16)?;
         if !(68..=MAX_MTU).contains(&desired.mtu)
@@ -2201,7 +2205,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         // The stack does not yet maintain a complete IPv6 multicast join
         // list. Make the initial all-multicast policy explicit in IFF_ALLMULTI;
         // an administrator can subsequently install a selective group list.
-        let _ = narf_net::iface::dev_set_allmulti(0, iface.ifindex, 1);
+        let _ = narf_net::iface::dev_set_allmulti(iface.net_ns_id, iface.ifindex, 1);
     }
     narf_power::device_pm::register_device_pm_ops(controller.name(), controller.clone());
     narf_bus::pcie_recovery::register_error_callback(controller.device.addr, controller.clone());
@@ -2866,7 +2870,7 @@ pub(crate) fn native_redirect(
         // builds the skb without the driver's fields. NARF's igc buffers have
         // no XDP headroom to convert in place, so the xdp_frame is a copy.
         XdpAction::RedirectCpu { cpu } if native => {
-            let dev_rx = narf_net::iface::ifindex_of(name).unwrap_or(0);
+            let dev_rx = narf_net::iface::port_of(name).unwrap_or(0);
             let queued = classifier::xdp_frame_copy(&classifier::XdpFrame::linear(bytes), dev_rx)
                 .ok_or(-12)
                 .and_then(|f| classifier::cpu_map_enqueue(cpu, f));
@@ -2903,7 +2907,7 @@ pub(crate) fn native_redirect(
             let mut ports = [0u32; classifier::MAX_XDP_BROADCAST_PORTS];
             let (n, exclude) = classifier::take_xdp_broadcast(&mut ports);
             let ingress = if exclude {
-                narf_net::iface::ifindex_of(name)
+                narf_net::iface::port_of(name)
             } else {
                 None
             };

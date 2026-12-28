@@ -290,9 +290,9 @@ pub fn apply_routed_vrr(
                 (id, value)
             })
             .collect(),
-        None => alloc::vec::Vec::new(),
+        None => narf_lib::tcb_arena::TcbVec::new(),
     };
-    let mut native = alloc::vec::Vec::with_capacity(connectors.len());
+    let mut native = narf_lib::tcb_arena::TcbVec::new();
     for (n, c) in connectors.iter().enumerate() {
         let shown = c.crtc.and_then(|k| crtcs.get(k).copied().flatten());
         // The connector's whole EDID (extension blocks included) when it is
@@ -305,7 +305,7 @@ pub fn apply_routed_vrr(
         let wire = shown.map(|s| timing_wire(s.timing));
         // The running timing first, so a mode that two timings round to the
         // same size and refresh reports the one being scanned out.
-        let mut timings: alloc::vec::Vec<DrmModeModeInfo> = wire.into_iter().collect();
+        let mut timings: narf_lib::tcb_arena::TcbVec<DrmModeModeInfo> = wire.into_iter().collect();
         let offered = shown.map_or_else(
             || if edid.is_some() { c.offered } else { &[] },
             |s| s.offered,
@@ -331,7 +331,7 @@ pub fn apply_routed_vrr(
                 first.r#type = DRIVER;
             }
         }
-        let mut modes: alloc::vec::Vec<Mode> = alloc::vec::Vec::new();
+        let mut modes: narf_lib::tcb_arena::TcbVec<Mode> = narf_lib::tcb_arena::TcbVec::new();
         for m in timings.iter().map(to_mode) {
             if !modes.contains(&m) {
                 modes.push(m);
@@ -355,7 +355,7 @@ pub fn apply_routed_vrr(
             } else {
                 ConnectorStatus::Disconnected
             };
-            have.modes = modes;
+            have.modes = modes.into();
             have.connector_type = c.kind;
         }
         // The amdgpu_dm connector properties stay unattached here:
@@ -365,7 +365,7 @@ pub fn apply_routed_vrr(
         native.push(NativeOutput {
             color_format: None,
             connector: connector_id(c.index),
-            edid: edid.map(<[u8]>::to_vec),
+            edid: edid.map(|e| e.iter().copied().collect()),
             timings,
             // amdgpu_dm attaches it to HDMI and SST DP connectors, which is
             // all these ever are.
@@ -413,7 +413,7 @@ pub fn set_crtc_active(card: &mut Card, output: usize, active: bool) {
 }
 
 /// The registered amdgpu card's KMS state, if any.
-type CardState = alloc::sync::Arc<narf_lib::sync::IrqSafeSpinLock<Card>>;
+type CardState = narf_lib::tcb_arena::TcbArc<narf_lib::sync::IrqSafeSpinLock<Card>>;
 fn amdgpu_card() -> Option<(u32, Option<CardState>)> {
     let index = (0..crate::drm_registry::count() as u32)
         .find(|&i| crate::drm_registry::driver_name(i) == Some("amdgpu"))?;

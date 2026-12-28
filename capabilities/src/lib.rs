@@ -18,8 +18,6 @@ mod tests;
 
 use core::marker::PhantomData;
 
-use alloc::vec::Vec;
-
 // ── Rights ──────────────────────────────────────────────────────────
 
 mod sealed {
@@ -1293,7 +1291,12 @@ pub mod object_table;
 pub struct CapTable {
     /// Dense slots; position = task-local slot number. `EMPTY` = never
     /// installed (or, at position 0, the null-cap sentinel).
-    slots: Vec<CapSlot>,
+    /// Arena-backed (`TcbVec`): a table created or grown inside a
+    /// domain must not key its slots to that domain — dispatch
+    /// reads them from FRAME and from the owning task's scope.
+    /// Growth copies into a fresh arena buffer; it never
+    /// reallocates through the caller's heap.
+    slots: narf_lib::tcb_arena::TcbVec<CapSlot>,
     /// Next free position in the bootstrap region (0..RESERVED_SLOTS).
     next_bootstrap: usize,
     /// Next free position in the general region (RESERVED_SLOTS..).
@@ -1316,8 +1319,10 @@ impl CapTable {
     /// deterministically — unless task creation installs a bootstrap
     /// cap there.
     pub fn new() -> Self {
+        let mut slots = narf_lib::tcb_arena::TcbVec::new();
+        slots.resize(Self::INITIAL_SLOTS, CapSlot::EMPTY);
         Self {
-            slots: alloc::vec![CapSlot::EMPTY; Self::INITIAL_SLOTS],
+            slots,
             next_bootstrap: 0,
             next_general: Self::RESERVED_SLOTS,
         }
@@ -1326,6 +1331,14 @@ impl CapTable {
     /// Current capacity in slots (grows by doubling up to MAX_SLOTS).
     pub fn capacity(&self) -> usize {
         self.slots.len()
+    }
+
+    /// Whether the slot buffer is TCB-arena-backed. False only
+    /// for a table created before the arena provider installed
+    /// (early boot / host) that has not grown since; growth
+    /// migrates it into the arena.
+    pub fn slots_arena_backed(&self) -> bool {
+        self.slots.is_arena_backed()
     }
 
     /// Bootstrap census (#2543): how many reserved-region slots

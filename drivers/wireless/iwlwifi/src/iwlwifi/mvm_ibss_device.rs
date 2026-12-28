@@ -656,7 +656,7 @@ impl Device {
         for bytes in &output {
             if let (Some(rx), Ok(memory)) = (
                 &mut state.receive,
-                super::super::runtime::dma_alloc(bytes.len()),
+                super::super::runtime::staging_alloc(bytes.len()),
             ) {
                 let mut frame = Frame::new(memory, bytes.len() as u32);
                 frame.payload_mut().copy_from_slice(bytes);

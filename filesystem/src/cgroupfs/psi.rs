@@ -39,7 +39,7 @@ pub fn file_name(resource: Resource) -> &'static str {
 }
 
 /// A new cgroup's pressure group: the system's for the root.
-pub(super) fn new_group(root: bool) -> Arc<PsiGroup> {
+pub(super) fn new_group(root: bool) -> narf_lib::tcb_arena::TcbArc<PsiGroup> {
     if root {
         narf_scheduler::psi::system_group().clone()
     } else {

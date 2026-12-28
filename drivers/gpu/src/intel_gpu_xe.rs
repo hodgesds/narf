@@ -17,19 +17,17 @@ use crate::{
     intel_gpu_xe_uapi as abi,
     intel_gpu_xe_vm::{read, zero, Bind, Vm},
 };
-use alloc::{
-    boxed::Box,
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-    vec::Vec,
-};
+use alloc::{boxed::Box, collections::BTreeSet, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_filesystem::{FsError, IoctlContext};
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// Run the flat-CCS clear for `object` once, holding its CCS state across
 /// the clear so concurrent first compressed binds wait for the same one.
-async fn ensure_system_ccs(info: &DeviceInfo, object: Arc<GemObject>) -> Result<(), FsError> {
+async fn ensure_system_ccs(
+    info: &DeviceInfo,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
+) -> Result<(), FsError> {
     let mut cleared = object.system_ccs().lock().await;
     if *cleared {
         return Ok(());
@@ -52,7 +50,7 @@ async fn ensure_system_ccs(info: &DeviceInfo, object: Arc<GemObject>) -> Result<
 
 async fn ensure_vram_residency(
     backend: &dyn UserBackend,
-    pool: &Arc<Vram>,
+    pool: &narf_lib::tcb_arena::TcbArc<Vram>,
     mappings: &[VmMapping],
     epoch: u64,
     range: Option<(u64, u64)>,
@@ -65,11 +63,15 @@ async fn ensure_vram_residency(
         .filter(|obj| obj.preferred_vram() && !obj.is_vram())
     {
         if matches!(
-            obj.migrate_to_vram(backend, pool, visible, epoch).await,
+            crate::intel_gpu_gem::GemObject::migrate_to_vram(obj, backend, pool, visible, epoch)
+                .await,
             Err(FsError::OutOfMemory)
         ) {
             let _ = evict_vram_for(backend, pool, visible, obj.size(), epoch, false).await;
-            let _ = obj.migrate_to_vram(backend, pool, visible, epoch).await;
+            let _ = crate::intel_gpu_gem::GemObject::migrate_to_vram(
+                obj, backend, pool, visible, epoch,
+            )
+            .await;
         }
     }
 }
@@ -154,7 +156,7 @@ fn validate_protected(pxp: &Pxp, mappings: &[VmMapping]) -> Result<(), FsError> 
 #[derive(Debug)]
 struct PxpMembership {
     pxp: Arc<Pxp>,
-    context: Arc<UserContext>,
+    context: narf_lib::tcb_arena::TcbArc<UserContext>,
 }
 impl Drop for PxpMembership {
     fn drop(&mut self) {
@@ -349,8 +351,8 @@ fn exec_queue_extensions(
 
 #[derive(Debug)]
 struct Queue {
-    vm: Arc<Vm>,
-    context: Arc<UserContext>,
+    vm: narf_lib::tcb_arena::TcbArc<Vm>,
+    context: narf_lib::tcb_arena::TcbArc<UserContext>,
     bind: bool,
     dead: AtomicBool,
     /// A PXP queue on `xe->pxp`'s list.
@@ -361,7 +363,7 @@ struct Queue {
 /// before xe_pxp_exec_queue_add and the queue's publication.
 struct PreparedQueue {
     wire: Vec<u8>,
-    context: Arc<UserContext>,
+    context: narf_lib::tcb_arena::TcbArc<UserContext>,
     class: u16,
     priority: u32,
     low_latency: bool,
@@ -381,8 +383,8 @@ impl Queue {
 struct Names {
     next_vm: u32,
     next_queue: u32,
-    vms: BTreeMap<u32, Arc<Vm>>,
-    queues: BTreeMap<u32, Arc<Queue>>,
+    vms: crate::tcb_map::TcbSortedMap<u32, narf_lib::tcb_arena::TcbArc<Vm>>,
+    queues: crate::tcb_map::TcbSortedMap<u32, narf_lib::tcb_arena::TcbArc<Queue>>,
 }
 #[derive(Debug)]
 pub(crate) struct XeFile {
@@ -394,12 +396,12 @@ impl XeFile {
             names: IrqSafeSpinLock::new(Names {
                 next_vm: 1,
                 next_queue: 1,
-                vms: BTreeMap::new(),
-                queues: BTreeMap::new(),
+                vms: crate::tcb_map::TcbSortedMap::new(),
+                queues: crate::tcb_map::TcbSortedMap::new(),
             }),
         }
     }
-    fn vm(&self, id: u32) -> Result<Arc<Vm>, FsError> {
+    fn vm(&self, id: u32) -> Result<narf_lib::tcb_arena::TcbArc<Vm>, FsError> {
         self.names
             .lock()
             .vms
@@ -407,7 +409,7 @@ impl XeFile {
             .cloned()
             .ok_or(FsError::NotFound)
     }
-    fn queue(&self, id: u32) -> Result<Arc<Queue>, FsError> {
+    fn queue(&self, id: u32) -> Result<narf_lib::tcb_arena::TcbArc<Queue>, FsError> {
         self.names
             .lock()
             .queues
@@ -631,7 +633,7 @@ impl XeFile {
                 // xe_vm_create: every userspace VM of a has_asid device takes
                 // an ASID (-EBUSY once all are taken).
                 if let Some(usm) = crate::intel_gpu_xe_usm::for_device(info) {
-                    vm.assign_asid(&usm)?;
+                    crate::intel_gpu_xe_vm::Vm::assign_asid(&vm, &usm)?;
                 }
                 put32(&mut wire, 12, id);
                 user.write(address, &wire)?;
@@ -645,7 +647,11 @@ impl XeFile {
                 let mut names = self.names.lock();
                 let id = u32_at(&wire, 0);
                 let vm = names.vms.get(&id).ok_or(FsError::NotFound)?;
-                if names.queues.values().any(|q| Arc::ptr_eq(&q.vm, vm)) {
+                if names
+                    .queues
+                    .values()
+                    .any(|q| narf_lib::tcb_arena::TcbArc::ptr_eq(&q.vm, vm))
+                {
                     return Err(FsError::Busy);
                 }
                 let vm = names.vms.remove(&id).expect("retained VM");
@@ -951,7 +957,7 @@ impl XeFile {
         }
         let id = names.next_queue;
         let next = id.checked_add(1).ok_or(FsError::OutOfMemory)?;
-        let queue = Arc::new(Queue {
+        let queue = narf_lib::tcb_arena::TcbArc::new(Queue {
             vm,
             context,
             bind: class == 5,
@@ -982,7 +988,7 @@ impl XeFile {
         address: u64,
         user: &dyn IoctlContext,
         gem: &GemState,
-        syncobjs: &Arc<IrqSafeSpinLock<SyncObjTable>>,
+        syncobjs: &narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<SyncObjTable>>,
     ) -> Option<Result<u64, FsError>> {
         match cmd {
             abi::GEM_CREATE if info.platform.is_discrete() && info.vram.is_some() => {
@@ -1016,7 +1022,7 @@ impl XeFile {
         info: &DeviceInfo,
         address: u64,
         user: &dyn IoctlContext,
-        syncobjs: &Arc<IrqSafeSpinLock<SyncObjTable>>,
+        syncobjs: &narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<SyncObjTable>>,
     ) -> Result<u64, FsError> {
         let wire = read(user, address, 32)?;
         if u64_at(&wire, 0) != 0 {
@@ -1228,7 +1234,7 @@ impl XeFile {
                             if names
                                 .vms
                                 .get(&vm_id)
-                                .is_none_or(|live| !Arc::ptr_eq(live, vm))
+                                .is_none_or(|live| !narf_lib::tcb_arena::TcbArc::ptr_eq(live, vm))
                             {
                                 return Err(FsError::NotFound);
                             }
@@ -1270,7 +1276,7 @@ impl XeFile {
         let vm = self.vm(u32_at(&wire, 8))?;
         let queue = if u32_at(&wire, 12) != 0 {
             let queue = self.queue(u32_at(&wire, 12))?;
-            if !queue.bind || !Arc::ptr_eq(&queue.vm, &vm) {
+            if !queue.bind || !narf_lib::tcb_arena::TcbArc::ptr_eq(&queue.vm, &vm) {
                 return Err(FsError::InvalidData);
             }
             Some(queue)
@@ -1411,7 +1417,13 @@ impl XeFile {
                                 .filter_map(|m| m.object.as_ref())
                                 .filter(|obj| obj.is_vram() && obj.is_evictable(false))
                             {
-                                let _ = obj.evict_to_system(backend.as_ref(), epoch, false).await;
+                                let _ = crate::intel_gpu_gem::GemObject::evict_to_system(
+                                    obj,
+                                    backend.as_ref(),
+                                    epoch,
+                                    false,
+                                )
+                                .await;
                             }
                         }
                     }
@@ -1505,7 +1517,7 @@ impl XeFile {
             // xe_vm_validate_rebind: a foreign import whose exporter moved
             // (xe_dma_buf_move_notify) maps its attachment again, so the
             // tables below are built from the new pages.
-            let imports: Vec<Arc<GemObject>> = state
+            let imports: Vec<narf_lib::tcb_arena::TcbArc<GemObject>> = state
                 .mappings
                 .iter()
                 .filter_map(|m| m.object.as_ref())
@@ -1601,7 +1613,9 @@ impl XeFile {
                 Ok(fence) => {
                     state.active.retain(|fence| fence.result().is_none());
                     state.active.push(fence.clone());
-                    sync.publish(so::from_drm_leaves(alloc::vec![fence]));
+                    sync.publish(so::from_drm_leaves(alloc::vec![
+                        crate::intel_gpu_fence::CompletionFence::as_drm_fence(&fence),
+                    ]));
                     return Ok(());
                 }
                 Err(FsError::WouldBlock) => {
@@ -1761,12 +1775,14 @@ impl XeFile {
 /// VRAM bytes saved.
 pub(crate) async fn backup_pinned_vram(
     backend: &dyn crate::intel_gpu_user::UserBackend,
-    pool: &Arc<crate::intel_gpu_vram::Vram>,
+    pool: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>,
     epoch: u64,
 ) -> Result<u64, FsError> {
     let mut saved = 0u64;
     for object in pool.pinned_external() {
-        saved = saved.saturating_add(object.backup_pinned(backend, epoch).await?);
+        saved = saved.saturating_add(
+            crate::intel_gpu_gem::GemObject::backup_pinned(&object, backend, epoch).await?,
+        );
     }
     Ok(saved)
 }
@@ -1776,12 +1792,12 @@ pub(crate) async fn backup_pinned_vram(
 /// unchanged VRAM placement. Returns how many were restored.
 pub(crate) async fn restore_pinned_vram(
     backend: &dyn crate::intel_gpu_user::UserBackend,
-    pool: &Arc<crate::intel_gpu_vram::Vram>,
+    pool: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>,
     epoch: u64,
 ) -> Result<usize, FsError> {
     let mut restored = 0;
     for object in pool.restore_pending() {
-        if object.restore_pinned(backend, epoch).await? {
+        if crate::intel_gpu_gem::GemObject::restore_pinned(&object, backend, epoch).await? {
             restored += 1;
         }
     }
@@ -1801,14 +1817,14 @@ async fn ensure_restored(
         .filter_map(|m| m.object.as_ref())
         .filter(|object| object.restore_pending())
     {
-        object.restore_pinned(backend, epoch).await?;
+        crate::intel_gpu_gem::GemObject::restore_pinned(object, backend, epoch).await?;
     }
     Ok(())
 }
 
 pub(crate) async fn evict_vram_for(
     backend: &dyn crate::intel_gpu_user::UserBackend,
-    pool: &Arc<crate::intel_gpu_vram::Vram>,
+    pool: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>,
     visible_only: bool,
     min_bytes: u64,
     epoch: u64,
@@ -1817,7 +1833,14 @@ pub(crate) async fn evict_vram_for(
     let mut freed = 0u64;
     let candidates = pool.eviction_candidates(visible_only, min_bytes, allow_scanout);
     for object in candidates {
-        match object.evict_to_system(backend, epoch, allow_scanout).await {
+        match crate::intel_gpu_gem::GemObject::evict_to_system(
+            &object,
+            backend,
+            epoch,
+            allow_scanout,
+        )
+        .await
+        {
             Ok(bytes) => {
                 freed = freed.saturating_add(bytes);
                 if min_bytes != 0 && freed >= min_bytes {

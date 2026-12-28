@@ -18,7 +18,7 @@ struct FakeFence {
     /// Give the work up when the fence is next sampled.
     fail_next: AtomicBool,
     /// What the request behind the fence keeps until it is done.
-    held: IrqSafeSpinLock<Option<Arc<dyn Send + Sync>>>,
+    held: SharedRegistryLock<Option<Arc<dyn Send + Sync>>>,
 }
 impl core::fmt::Debug for FakeFence {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -34,7 +34,7 @@ impl FakeFence {
             signalled: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             fail_next: AtomicBool::new(false),
-            held: IrqSafeSpinLock::new(None),
+            held: SharedRegistryLock::new(None),
         })
     }
     fn signalled() -> Arc<Self> {
@@ -79,7 +79,7 @@ struct FakeClear {
     virt: u64,
     fb_base: u64,
     /// The fence of the next clear, when the test wants to signal it itself.
-    pending: IrqSafeSpinLock<Option<Arc<FakeFence>>>,
+    pending: SharedRegistryLock<Option<Arc<FakeFence>>>,
 }
 impl VramClear for FakeClear {
     fn clear(
@@ -118,7 +118,7 @@ impl VramClear for FakeClear {
 struct Engine {
     reads: AtomicUsize,
     writes: AtomicUsize,
-    fence: IrqSafeSpinLock<Option<Arc<FakeFence>>>,
+    fence: SharedRegistryLock<Option<Arc<FakeFence>>>,
     /// The next moves leave no fence behind.
     settled: AtomicBool,
     /// The last move ran under a KERNEL fence of its buffer.
@@ -144,7 +144,7 @@ impl Default for Engine {
         Self {
             reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
-            fence: IrqSafeSpinLock::new(None),
+            fence: SharedRegistryLock::new(None),
             settled: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
         }
@@ -153,8 +153,8 @@ impl Default for Engine {
 impl VramTransfer for Engine {
     fn read<'a>(
         &'a self,
-        object: Arc<GemObject>,
-        source: Arc<GemPlacement>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
+        source: narf_lib::tcb_arena::TcbArc<GemPlacement>,
         destination: &'a mut GemPlacement,
     ) -> core::pin::Pin<
         alloc::boxed::Box<dyn core::future::Future<Output = Result<(), FsError>> + Send + 'a>,
@@ -173,9 +173,9 @@ impl VramTransfer for Engine {
     }
     fn write<'a>(
         &'a self,
-        object: Arc<GemObject>,
-        source: Arc<GemPlacement>,
-        destination: Arc<GemPlacement>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
+        source: narf_lib::tcb_arena::TcbArc<GemPlacement>,
+        destination: narf_lib::tcb_arena::TcbArc<GemPlacement>,
     ) -> core::pin::Pin<
         alloc::boxed::Box<dyn core::future::Future<Output = Result<(), FsError>> + Send + 'a>,
     > {
@@ -243,13 +243,13 @@ fn setup(card: u32) -> Fixture {
         calls: AtomicUsize::new(0),
         virt: memory.as_mut_ptr() as u64,
         fb_base: FB_BASE,
-        pending: IrqSafeSpinLock::new(None),
+        pending: SharedRegistryLock::new(None),
     });
     let hidden_clear = Arc::new(FakeClear {
         calls: AtomicUsize::new(0),
         virt: 0,
         fb_base: HIDDEN_ORIGIN,
-        pending: IrqSafeSpinLock::new(None),
+        pending: SharedRegistryLock::new(None),
     });
     let _registered = Registered { card };
     register_vram_heap(
@@ -280,7 +280,11 @@ fn setup(card: u32) -> Fixture {
 }
 
 impl Fixture {
-    fn make(&self, domains: u64, flags: u64) -> Result<(u32, Arc<GemObject>), FsError> {
+    fn make(
+        &self,
+        domains: u64,
+        flags: u64,
+    ) -> Result<(u32, narf_lib::tcb_arena::TcbArc<GemObject>), FsError> {
         let mut b = [0u64; 4];
         b[0] = 4096;
         b[2] = domains;
@@ -288,7 +292,11 @@ impl Fixture {
         create(&self.state, b.as_mut_ptr() as usize)
             .map(|_| (b[0] as u32, self.state.get(b[0] as u32).unwrap()))
     }
-    fn relocate(&self, object: &Arc<GemObject>, to_vram: bool) -> Result<(), FsError> {
+    fn relocate(
+        &self,
+        object: &narf_lib::tcb_arena::TcbArc<GemObject>,
+        to_vram: bool,
+    ) -> Result<(), FsError> {
         let card = object.card().unwrap();
         narf_scheduler::block_on_spin(async {
             let gate = lock_placement(card).await;
@@ -651,7 +659,7 @@ kernel_test_in!(
 
 /// Poll a move of `object` once. True if it is still waiting; the buffer then
 /// stays where it is.
-fn move_waits(object: &Arc<GemObject>, to_vram: bool) -> bool {
+fn move_waits(object: &narf_lib::tcb_arena::TcbArc<GemObject>, to_vram: bool) -> bool {
     use core::future::Future;
     let was = object.system();
     let card = object.card().unwrap();
@@ -760,7 +768,7 @@ impl crate::amdgpu_cs::Submitter for Jobs {
         &'a self,
         _: &'a crate::amdgpu_vm::VmState,
         _: &'a crate::amdgpu_cs::Submission,
-        _: &'a Arc<crate::amdgpu_ctx::Health>,
+        _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
         _: &'a [Arc<dyn narf_filesystem::DrmFence>],
     ) -> core::pin::Pin<
         alloc::boxed::Box<dyn core::future::Future<Output = Result<u64, FsError>> + Send + 'a>,
@@ -1011,8 +1019,8 @@ fn a_cpu_move_is_refused_while_a_failed_job_is_on_its_ring() -> TestResult {
     impl VramTransfer for Withdrawn {
         fn read<'a>(
             &'a self,
-            _: Arc<GemObject>,
-            _: Arc<GemPlacement>,
+            _: narf_lib::tcb_arena::TcbArc<GemObject>,
+            _: narf_lib::tcb_arena::TcbArc<GemPlacement>,
             _: &'a mut GemPlacement,
         ) -> core::pin::Pin<
             alloc::boxed::Box<dyn core::future::Future<Output = Result<(), FsError>> + Send + 'a>,

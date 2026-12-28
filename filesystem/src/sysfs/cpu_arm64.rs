@@ -15,8 +15,8 @@
 //! sysfs rebuild) registers them straight from the record.
 
 use super::{
-    arch_topology, cacheinfo_arm64, get_or_create_child, get_root, kobject_add_attr,
-    vulnerabilities_arm64, Kobject,
+    arch_topology, cacheinfo_arm64, flat_cpu_locations, get_or_create_child, get_root,
+    kobject_add_attr, populate_cpu_devices_with, vulnerabilities_arm64, Kobject,
 };
 use alloc::{format, sync::Arc};
 use narf_arch::aarch64::cpu_facts::{self, CpuFacts};
@@ -87,9 +87,10 @@ pub(super) fn record_online(n: u32) {
 
 fn smoke_sysfs_cpu_arm64_layout() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
-    let root = Kobject::new_root("cpu");
     let n = smp::cpu_count().clamp(1, narf_lib::percpu::MAX_CPUS as u32);
-    populate(&root, n, || CpuMask::single(0));
+    let locations = flat_cpu_locations(n);
+    let root =
+        populate_cpu_devices_with(&Kobject::new_root("sys"), &locations, || CpuMask::single(0));
     if root.get_child("vulnerabilities").is_none() || root.get_child("cpufreq").is_none() {
         return TestResult::Fail("vulnerabilities/ or the global cpufreq/ is missing");
     }

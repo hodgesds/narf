@@ -16,7 +16,6 @@
 //! connection tracking (`-200`) and address translation (`-100` and `100`)
 //! as their priority says.
 
-use alloc::boxed::Box;
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -24,6 +23,7 @@ use core::cell::Cell;
 use core::cmp::Reverse;
 use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
@@ -627,10 +627,10 @@ fn next_generation(generation: u32) -> u32 {
 }
 
 /// What was replaced while a packet read it.
-static RETIRED: IrqSafeSpinLock<Vec<Arc<Live>>> = IrqSafeSpinLock::new(Vec::new());
+static RETIRED: IrqSafeSpinLock<TcbVec<Arc<Live>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// What nobody reads and is still to be freed.
-static GARBAGE: IrqSafeSpinLock<Vec<Garbage>> = IrqSafeSpinLock::new(Vec::new());
+static GARBAGE: IrqSafeSpinLock<TcbVec<Garbage>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// How many rules, chains and the like are freed at once.
 const FREED_AT_ONCE: usize = 1000;
@@ -667,7 +667,7 @@ fn arm_destroy() {
 }
 
 fn destroy_work(_: WorkRef) -> WorkFuture {
-    Box::pin(async {
+    narf_scheduler::workqueue::work_future(async {
         let retired = core::mem::take(&mut *RETIRED.lock());
         for old in retired {
             // What a packet still reads goes back, for the next run.

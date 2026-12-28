@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! HTT RX, continuous fragments and PFC memory remain with mission-mode DMA.
 use super::{allocate, PciBoot};
@@ -81,7 +82,7 @@ impl HttMemory for PciBoot {
             .prepare_authorized(
                 bytes,
                 || mmio.authorized(),
-                |size| allocate(size).map_err(|_| Error::NoMemory),
+                |size| allocate(&self.dma, size).map_err(|_| Error::NoMemory),
             )
     }
     fn complete_wmi_management(&mut self, ids: &[u32]) -> Result<(), Error> {
@@ -113,7 +114,7 @@ impl HttMemory for PciBoot {
             storage.fragments.as_mut(),
             parameters,
             bytes,
-            |bytes| allocate(bytes).map_err(|_| Error::NoMemory),
+            |bytes| allocate(&self.dma, bytes).map_err(|_| Error::NoMemory),
         )
     }
     fn pop_htt_in_order(
@@ -164,8 +165,9 @@ impl HttMemory for PciBoot {
         if runtime.htt_memory.is_some() {
             return Err(Error::Failed);
         }
-        let storage =
-            Storage::allocate(config, |bytes| allocate(bytes).map_err(|_| Error::NoMemory))?;
+        let storage = Storage::allocate(config, |bytes| {
+            allocate(&self.dma, bytes).map_err(|_| Error::NoMemory)
+        })?;
         let result = storage.configuration();
         // Address production follows ownership transfer. No future can drop
         // this allocation when RX_RING_CFG/FRAG_DESC_BANK_CFG is cancelled.

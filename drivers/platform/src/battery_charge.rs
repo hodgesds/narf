@@ -1047,7 +1047,7 @@ pub mod hp {
                     &[
                         Value::Integer(0),
                         Value::Integer(u64::from(mid)),
-                        Value::Buffer(args.to_vec()),
+                        Value::Buffer(narf_aml::shared_bytes(&args)),
                     ],
                 )
                 .map_err(|_| eio())?;
@@ -1227,14 +1227,14 @@ pub mod acer {
                     &[
                         Value::Integer(0),
                         Value::Integer(u64::from(method_id)),
-                        Value::Buffer(input.to_vec()),
+                        Value::Buffer(narf_aml::shared_bytes(input)),
                     ],
                 )
                 .map_err(|_| eio())?;
             let data = match out {
                 None if min_size != 0 => return Err(FsError::NoData),
                 None => Vec::new(),
-                Some(Value::Buffer(b)) => b,
+                Some(Value::Buffer(b)) => b.into_iter().collect(),
                 Some(Value::Integer(v)) => (v as u32).to_le_bytes().to_vec(),
                 Some(_) => return Err(FsError::InvalidData),
             };

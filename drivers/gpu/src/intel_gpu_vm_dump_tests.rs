@@ -14,11 +14,20 @@ use crate::{
 fn qword(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
 }
-fn object(gem: &GemState, size: u64) -> (u32, Arc<crate::intel_gpu_gem::GemObject>) {
+fn object(
+    gem: &GemState,
+    size: u64,
+) -> (
+    u32,
+    narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
+) {
     let handle = gem.create(size, |_, _| Ok(())).unwrap();
     (handle, gem.object(handle).unwrap())
 }
-fn mapping(object: Option<Arc<crate::intel_gpu_gem::GemObject>>, va: u64) -> VmMapping {
+fn mapping(
+    object: Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>>,
+    va: u64,
+) -> VmMapping {
     VmMapping {
         object,
         va,

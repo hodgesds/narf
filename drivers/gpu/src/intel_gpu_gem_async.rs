@@ -6,7 +6,7 @@
 //! i915_gem_execbuffer.c::eb_move_to_gpu and i915_vma.c::_i915_vma_move_to_active:
 //! ASYNC skips the earlier await, never active ownership or READ/WRITE fences.
 use super::{GemObject, RESERVATIONS};
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 use narf_filesystem::{
     dma_buf::{dma_resv_usage_rw, DmaResvFence, DmaResvUsage},
     FsError,
@@ -16,21 +16,21 @@ use narf_filesystem::{
 /// references stay outside RESERVATIONS. Aliases fold to the strongest access
 /// and any synchronous use of their one underlying reservation identity.
 pub(crate) fn reserve_gpu_mixed(
-    objects: &[(Arc<GemObject>, bool)],
+    objects: &[(narf_lib::tcb_arena::TcbArc<GemObject>, bool)],
     asynchronous: &[bool],
-    completion: &Arc<crate::intel_gpu_fence::CompletionFence>,
+    completion: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
 ) -> Result<(), FsError> {
     if objects.len() != asynchronous.len() || objects.len() > 4096 {
         return Err(FsError::InvalidData);
     }
-    let mut unique: Vec<(Arc<GemObject>, bool, bool)> = Vec::new();
+    let mut unique: Vec<(narf_lib::tcb_arena::TcbArc<GemObject>, bool, bool)> = Vec::new();
     unique
         .try_reserve_exact(objects.len())
         .map_err(|_| FsError::OutOfMemory)?;
     for ((object, writable), asynchronous) in objects.iter().zip(asynchronous) {
         if let Some((_, write, implicit)) = unique
             .iter_mut()
-            .find(|(old, _, _)| Arc::ptr_eq(old, object))
+            .find(|(old, _, _)| narf_lib::tcb_arena::TcbArc::ptr_eq(old, object))
         {
             *write |= *writable;
             *implicit |= !*asynchronous;
@@ -38,7 +38,9 @@ pub(crate) fn reserve_gpu_mixed(
             unique.push((object.clone(), *writable, !*asynchronous));
         }
     }
-    let prepared = DmaResvFence::new(completion.clone());
+    let prepared = DmaResvFence::new(crate::intel_gpu_fence::CompletionFence::as_drm_fence(
+        completion,
+    ));
     let snapshots: Vec<_> = unique
         .iter()
         .map(|(object, _, _)| object.dma_buf.resv.snapshot())

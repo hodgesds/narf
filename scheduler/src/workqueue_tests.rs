@@ -154,7 +154,7 @@ impl Future for Gate {
 }
 
 fn sleeper_fn(_: WorkRef) -> WorkFuture {
-    Box::pin(async {
+    workqueue::work_future(async {
         Gate.await;
         ASYNC_DONE.fetch_add(1, Ordering::AcqRel);
     })
@@ -290,7 +290,7 @@ fn smoke_workqueue_cancel_waits_for_running() -> TestResult {
         work: WorkStruct,
     }
     fn opener_fn(_: WorkRef) -> WorkFuture {
-        Box::pin(async {
+        workqueue::work_future(async {
             while narf_time::monotonic_ns() < OPEN_AT.load(Ordering::Acquire) {
                 crate::yield_now().await;
             }
@@ -365,6 +365,11 @@ fn smoke_workqueue_flush_waiter_is_woken_and_listed_once() -> TestResult {
     }
     if !woken || !finished {
         return TestResult::Fail("the work's completion did not wake its flush waiter");
+    }
+    // The wake drains the waiters but keeps the buffer: the next
+    // registration must not reallocate under the flush lock.
+    if workqueue::__flush_waiter_capacity() == 0 {
+        return TestResult::Fail("flush wake discarded the waiter buffer capacity");
     }
     TestResult::Pass
 }
@@ -571,7 +576,7 @@ impl Future for FreezeGate {
 }
 
 fn freeze_sleeper_fn(_: WorkRef) -> WorkFuture {
-    Box::pin(async {
+    workqueue::work_future(async {
         FreezeGate.await;
         FREEZE_SLEPT.fetch_add(1, Ordering::AcqRel);
     })

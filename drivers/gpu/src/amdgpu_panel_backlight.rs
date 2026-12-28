@@ -62,7 +62,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_drivers_backlight::{BacklightDevice, BacklightKind};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::amdgpu_backlight::{
     user_level_for_percent, EdpPanelHw, EdpPanelSequencer, EdpPanelState, EdpPowerSeq,
@@ -302,7 +302,7 @@ struct BlPmState {
     pm: BacklightPm,
 }
 
-static BL_PM_STATE: IrqSafeSpinLock<Option<BlPmState>> = IrqSafeSpinLock::new(None);
+static BL_PM_STATE: SharedRegistryLock<Option<BlPmState>> = SharedRegistryLock::new(None);
 
 // ── Production `EdpPanelHw` ───────────────────────────────────────
 

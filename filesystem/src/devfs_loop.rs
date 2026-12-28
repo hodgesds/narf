@@ -58,14 +58,15 @@
 //!   guard refuses loop writes like any other untrusted disk's;
 //!   the default `all` policy passes them.
 
+use crate::tcb_map::TcbMap;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::Poll;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_block::registry::{BlockDeviceSync, BlockIoError};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -309,7 +310,7 @@ impl core::fmt::Debug for LoopDevice {
     }
 }
 
-static DEVICES: IrqSafeSpinLock<Vec<Arc<LoopDevice>>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: IrqSafeSpinLock<TcbVec<Arc<LoopDevice>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Linux's `loop_validate_mutex`: held from the walk over a stack of loop
 /// devices until the device that the walk was for has joined it. Taken before
 /// `DEVICES` and any device's state.
@@ -725,19 +726,22 @@ struct HandedOver {
 }
 
 /// Every task that works on a request that was handed over.
-static HANDED_OVER: IrqSafeSpinLock<BTreeMap<narf_scheduler::TaskId, HandedOver>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static HANDED_OVER: IrqSafeSpinLock<TcbMap<narf_scheduler::TaskId, HandedOver>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 impl HandedOver {
     /// What the running task works on.
     fn current() -> Self {
         let task = narf_scheduler::current_task_id();
         let known = HANDED_OVER.lock().get(&task).copied();
-        known.unwrap_or_else(|| Self {
-            times: 0,
-            #[cfg(feature = "cgroup-io")]
-            process: narf_scheduler::current_cgroup_pid(),
-        })
+        match known {
+            Some(known) => known,
+            None => Self {
+                times: 0,
+                #[cfg(feature = "cgroup-io")]
+                process: narf_scheduler::current_cgroup_pid(),
+            },
+        }
     }
 
     /// Run `work`, for this request, in the running task.
@@ -1242,7 +1246,7 @@ fn control_ioctl(cmd: u32, arg: u64) -> Result<u64, FsError> {
         LOOP_CTL_GET_FREE => {
             ensure_preallocated();
             // Lowest unbound existing device first.
-            let existing: Vec<Arc<LoopDevice>> = DEVICES.lock().clone();
+            let existing: Vec<Arc<LoopDevice>> = DEVICES.lock().iter().cloned().collect();
             if let Some(device) = existing.iter().find(|d| !d.is_bound()) {
                 return Ok(u64::from(device.number));
             }
@@ -1311,6 +1315,7 @@ impl core::fmt::Debug for LoopFile {
 
 impl Drop for LoopFile {
     fn drop(&mut self) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         if !self.counted_open {
             return;
         }
@@ -1360,63 +1365,90 @@ impl LoopFile {
 
 impl FileOps for LoopFile {
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            let file = self.block_file();
-            file.read(offset, buf).await
-        })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = {
+            Box::pin(async move {
+                let file = self.block_file();
+                file.read(offset, buf).await
+            })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            let file = self.block_file();
-            file.write(offset, buf).await
-        })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = {
+            Box::pin(async move {
+                let file = self.block_file();
+                file.write(offset, buf).await
+            })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         self.block_file().stat()
     }
 
     fn owners(&self) -> (u32, u32) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         self.block_file().owners()
     }
 
     fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
-        Box::pin(async move {
-            let file = self.block_file();
-            file.set_owners(uid, gid).await
-        })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = {
+            Box::pin(async move {
+                let file = self.block_file();
+                file.set_owners(uid, gid).await
+            })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-        Box::pin(async move {
-            let file = self.block_file();
-            file.set_perms(perms).await
-        })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = {
+            Box::pin(async move {
+                let file = self.block_file();
+                file.set_perms(perms).await
+            })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         crate::devfs::linux_makedev(LOOP_MAJOR, self.device.number)
     }
 
     fn block_limits(&self) -> Option<crate::block_node::BlockLimits> {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         self.block_file().block_limits()
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         0xd002_0000_0000_0000 | self.rdev().wrapping_add(1)
     }
 
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         crate::POLL_IN | crate::POLL_OUT
     }
 
     fn can_poll(&self) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         true
     }
 
     fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
         Ok(Some(Arc::new(Self::open(self.device.clone()))))
+    }
+
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
     }
 
     fn ioctl_user<'a>(
@@ -1440,7 +1472,7 @@ impl FileOps for LoopFile {
         // The generic BLK* ioctls, via the block node.
         Box::pin(async move {
             let file = self.block_file();
-            file.ioctl_user(cmd, arg, context).await
+            file.ioctl_user_scoped(cmd, arg, context).await
         })
     }
 }
@@ -1452,14 +1484,19 @@ pub struct DevLoopControl;
 
 impl FileOps for DevLoopControl {
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async { Err(FsError::InvalidData) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Box::pin(async { Err(FsError::InvalidData) }) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async { Err(FsError::InvalidData) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Box::pin(async { Err(FsError::InvalidData) }) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         Stat {
             size: 0,
             blocks: 0,
@@ -1473,15 +1510,22 @@ impl FileOps for DevLoopControl {
     }
 
     fn owners(&self) -> (u32, u32) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         (0, 6)
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         crate::devfs::linux_makedev(10, 237)
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
+    }
+
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
     }
 
     fn ioctl_user<'a>(

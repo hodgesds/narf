@@ -59,6 +59,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use narf_capabilities::{Cap, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_net::bypass::classifier::ClassifyError;
+use narf_net::iface::DevUid;
 use narf_tracing::dispatch::{ProbeHandlerInstall, RegisterError};
 
 use crate::attach::AttachError;
@@ -125,15 +126,14 @@ pub struct LinkCaps {
     pub probe_install: &'static Cap<ProbeHandlerInstall, Grant>,
 }
 
-/// What a claim is keyed by: a probe by id; an XDP target by the device's
-/// ifindex while the name is registered (`bpf_xdp_link->dev`, a device and
-/// not a name — a device re-registered under the same name is another
-/// device, which a stale link from the old one must not keep claimed), else
-/// by the name.
+/// What a claim is keyed by: a probe by id; an XDP target by the device
+/// while the name is registered (`bpf_xdp_link->dev`, a device and not a name —
+/// a device re-registered under the same name is another device, which a stale
+/// link from the old one must not keep claimed), else by the name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ClaimKey {
     Probe(u32),
-    XdpDev(u32),
+    XdpDev(DevUid),
     XdpName(String),
 }
 
@@ -141,8 +141,8 @@ enum ClaimKey {
 fn claim_key(target: &LinkTarget) -> ClaimKey {
     match target {
         LinkTarget::Probe(id) => ClaimKey::Probe(*id),
-        LinkTarget::Xdp(name) => match narf_net::iface::ifindex_of(name) {
-            Some(ifindex) => ClaimKey::XdpDev(ifindex),
+        LinkTarget::Xdp(name) => match narf_net::iface::uid_of(name) {
+            Some(dev) => ClaimKey::XdpDev(dev),
             None => ClaimKey::XdpName(name.clone()),
         },
     }
@@ -412,8 +412,8 @@ enum LinkMetadata {
 pub struct BpfLink {
     id: u32,
     target: LinkTarget,
-    /// The key the link claimed under (an XDP link: the device's ifindex
-    /// at attach, `bpf_xdp_link->dev`).
+    /// The key the link claimed under (an XDP link: the device at attach,
+    /// `bpf_xdp_link->dev`).
     claim: ClaimKey,
     metadata: LinkMetadata,
     caps: LinkCaps,

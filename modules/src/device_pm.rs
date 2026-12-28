@@ -29,7 +29,8 @@ struct Entry {
     token: u64,
     pm: Arc<narf_power::driver_pm::DriverPm>,
 }
-static DEVICES: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Entry>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 pub fn lookup(owner: u64, token: u64) -> Option<Arc<narf_power::driver_pm::DriverPm>> {
     DEVICES
         .lock()

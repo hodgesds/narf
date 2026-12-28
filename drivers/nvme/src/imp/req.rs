@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
 //
 // The CPU → hardware-queue map follows Linux block/blk-mq-cpumap.c
 // (blk_mq_map_queues, blk_mq_map_hw_queues), block/blk-mq.c
 // (blk_mq_clear_mq_map) and drivers/nvme/host/pci.c (nvme_pci_map_queues,
 // queue_irq_offset), at ~/git/linux ecd997b0189a.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! The gate-free block request path (Linux `nvme_queue_rq` and what blk-mq
 //! wraps around it): a [`NvmeRequest`] future per block request, posted on
@@ -1029,6 +1030,36 @@ impl BlockQueue for NvmeQueue {
         let Some(buffer) = narf_io::resolve_cap(&req.buffer) else {
             return Self::ready(req.user_tag, Err(BlockError::PermissionDenied));
         };
+        if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain {
+            let Some(slot) = super::slot_of(self.instance) else {
+                return Self::ready(req.user_tag, Err(BlockError::DeviceRemoved));
+            };
+            // A read is device-writes (DMA_FROM_DEVICE), a write is
+            // device-reads: map only that direction.
+            let dir = match op {
+                ReqOp::Read => narf_io::DmaDirection::FromDevice,
+                _ => narf_io::DmaDirection::ToDevice,
+            };
+            let pages = match slot
+                .dma
+                .map_buffer_dir(buffer, dir)
+                .map_err(|_| BlockError::IOError)
+            {
+                Ok(pages) => pages,
+                Err(error) => return Self::ready(req.user_tag, Err(error)),
+            };
+            let mut request = NvmeRequest::new(
+                self.instance,
+                self.nsid,
+                op,
+                req.lba,
+                req.blocks.into(),
+                None,
+                req.user_tag,
+            );
+            request.pages = Some((pages, 0));
+            return Box::pin(request);
+        }
         let Some(path) = self.path() else {
             // Dead or mid-reset: the future's own recovery handles it.
             return Box::pin(NvmeRequest::new(
@@ -1161,6 +1192,21 @@ impl BlockQueue for NvmeQueue {
         };
         let Some(list) = req.resolve() else {
             return Self::ready(req.user_tag, Err(BlockError::PermissionDenied));
+        };
+        let Some(slot) = super::slot_of(self.instance) else {
+            return Self::ready(req.user_tag, Err(BlockError::DeviceRemoved));
+        };
+        let dir = match op {
+            ReqOp::Read => narf_io::DmaDirection::FromDevice,
+            _ => narf_io::DmaDirection::ToDevice,
+        };
+        let list = match slot
+            .dma
+            .map_pages_dir(list, dir)
+            .map_err(|_| BlockError::IOError)
+        {
+            Ok(list) => list,
+            Err(error) => return Self::ready(req.user_tag, Err(error)),
         };
         let mut fut = NvmeRequest::new(
             self.instance,

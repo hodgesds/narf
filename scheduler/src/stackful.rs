@@ -6,7 +6,7 @@
 //!
 //! Spec: `scheduler/specification/preemption.md`.
 //!
-//! Wraps a `Pin<Box<dyn Future>>` with a dedicated kernel stack
+//! Wraps an arena-boxed future with a dedicated kernel stack
 //! plus a saved `KernelContext`, so the future's `poll()` runs on
 //! the task's own stack instead of the executor's. Timer traps can switch the
 //! live continuation back to the executor on x86_64 and aarch64.
@@ -63,6 +63,7 @@ use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::{TcbArc, TcbBox};
 
 use narf_memory::kstack::KernelStack;
 
@@ -271,11 +272,70 @@ fn try_acquire_kernel_stack(
     KernelStack::alloc(stack_bytes)
 }
 
+/// Run `f` with rights that reach a domain-keyed stack: FRAME +
+/// TCB + the stack's domain, restored afterwards. The executor
+/// runs at neutral FRAME+TCB rights, which deny a domain stack's
+/// key, so every frame-side touch of such a stack — canary arm /
+/// check, high-water scan, backtrace word reads — must enter this
+/// explicit scope or fault. This is not a silent widening: the
+/// scope names exactly the stack being inspected, touches nothing
+/// else, and restores the caller's rights on the same CPU.
+/// PKS only: on PCID the stack slot is shared and unkeyed, and a
+/// CR3 swap per canary check would be pure cost; on aarch64 domain
+/// stacks do not exist.
+fn with_domain_stack_access<R>(domain: Option<narf_lib::id::DomainId>, f: impl FnOnce() -> R) -> R {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(domain) = domain.filter(|d| d.raw() != 0) {
+            if narf_arch::x86_64::pks::is_active() {
+                // SAFETY: PKS is live; caller runs on a FRAME/TCB
+                // stack (executor, spawner, or the task itself) and
+                // `f` touches only FRAME memory plus this stack.
+                let saved = unsafe { narf_arch::x86_64::pks::enter_irq_scope(domain.raw()) };
+                let out = f();
+                // SAFETY: matching entry above, same CPU.
+                unsafe { narf_arch::x86_64::pks::exit_domain(saved) };
+                return out;
+            }
+        }
+    }
+    let _ = domain;
+    f()
+}
+
 /// [`try_acquire_kernel_stack`] for a task that has to exist: infallible like
 /// the heap allocation it replaces, and the panic names why.
 fn acquire_kernel_stack(stack_bytes: usize) -> KernelStack {
     try_acquire_kernel_stack(stack_bytes)
         .unwrap_or_else(|e| panic!("kernel stack allocation ({stack_bytes} bytes) failed: {e:?}"))
+}
+
+/// Obtain a stack for a task declared in `domain` (#4011 S5
+/// domain-stack wiring): a fresh domain-keyed stack, never a
+/// cached FRAME stack, so the task keeps a usable stack inside
+/// its domain scope and a trap taken on it pushes onto pages its
+/// scope allows. FRAME tasks take the ordinary cached path.
+/// Where the architecture cannot key a stack (aarch64 MTE-tagged
+/// SP switching does not exist) or the domain is outside the key
+/// budget, this falls back to an ordinary stack — the task's
+/// domain is then logical only, exactly as before. Domain stacks
+/// are never recycled into the FRAME cache (see
+/// `recycle_kernel_stack`).
+fn try_acquire_kernel_stack_in_domain(
+    stack_bytes: usize,
+    domain: narf_lib::id::DomainId,
+) -> Result<KernelStack, narf_memory::kstack::KstackError> {
+    if domain == narf_lib::id::DomainId::FRAME {
+        return try_acquire_kernel_stack(stack_bytes);
+    }
+    match KernelStack::alloc_in_domain(stack_bytes, domain) {
+        Ok(stack) => Ok(stack),
+        Err(
+            narf_memory::kstack::KstackError::DomainUnsupported
+            | narf_memory::kstack::KstackError::BadDomain,
+        ) => try_acquire_kernel_stack(stack_bytes),
+        Err(e) => Err(e),
+    }
 }
 
 /// Return a default-size kernel stack to the cache after zeroing it, or let it
@@ -288,8 +348,11 @@ fn acquire_kernel_stack(stack_bytes: usize) -> KernelStack {
 /// every word below it, canary aside, is still zero, so only the top `used`
 /// bytes and the canary words need the scrub.
 fn recycle_kernel_stack(mut stack: KernelStack, used: usize) {
-    if stack.len() != DEFAULT_KERNEL_STACK_BYTES {
-        return; // non-default: unmaps and frees here
+    if stack.len() != DEFAULT_KERNEL_STACK_BYTES || stack.domain().is_some() {
+        // Non-default, or domain-keyed: unmaps and frees here. A
+        // domain stack in the FRAME cache would hand the next
+        // FRAME task a stack its scopes may deny.
+        return;
     }
     // SECURITY: scrub before the stack enters any tier.
     let len = stack.len();
@@ -612,6 +675,28 @@ pub fn preempt_disable() -> PreemptGuard {
     })
 }
 
+/// Plain-spinlock holder pinning, installed into `narf_lib::sync` at
+/// scheduler init: `disable` bumps this CPU's preempt depth (masked,
+/// so the depth lands on the CPU the holder then stays on), the
+/// matching re-enable drops it. A plain lock leaves IRQs on, so
+/// without this its holder could be preempted and resumed on another
+/// CPU, stranding the per-CPU held-lock count on the CPU it left —
+/// the allocator would then believe no lock is held and run inline
+/// reclaim under it. Linux `spin_lock` disables preemption for the
+/// same reason.
+pub(crate) fn plain_lock_preempt(disable: bool) {
+    narf_lib::sync::without_interrupts(|| {
+        let cpu = this_cpu();
+        if disable {
+            let previous = PREEMPT_DEPTH[cpu].fetch_add(1, Ordering::Acquire);
+            assert!(previous != u32::MAX, "scheduler preempt-disable overflow");
+        } else {
+            let previous = PREEMPT_DEPTH[cpu].fetch_sub(1, Ordering::Release);
+            assert!(previous != 0, "scheduler preempt-disable underflow");
+        }
+    })
+}
+
 /// Current CPU's nesting depth, exposed for assertions and diagnostics.
 ///
 /// A caller that is itself preemptible can be moved between the lookup and the
@@ -651,14 +736,17 @@ pub(crate) fn current_preemptible_in_kernel() -> bool {
 /// A stackful continuation gave up its CPU while holding state that belongs
 /// to that CPU.
 ///
-/// Two kinds of state are counted on the CPU that took them: QSBR read guards
-/// (`narf_rcu::pin`) and preempt-disable depth ([`preempt_disable`]). A
-/// continuation that parks or yields with either held leaves its CPU pinned or
-/// unpreemptible while other tasks run there, and, once an idle CPU takes the
-/// sleeping task, runs without that protection itself. `ReadGuard` and
-/// [`PreemptGuard`] are `!Send`, which protects `async fn` state machines; a
-/// stackful continuation is switched as a stack and is never checked by the
-/// compiler.
+/// Three kinds of state are counted on the CPU that took them: QSBR read
+/// guards (`narf_rcu::pin`), preempt-disable depth ([`preempt_disable`]),
+/// and IRQ-safe spinlocks held. A continuation that parks or yields with
+/// any of them held leaves its CPU pinned, unpreemptible, or locked while
+/// other tasks run there, and, once an idle CPU takes the sleeping task,
+/// runs without that protection itself -- for a spinlock, whoever needs
+/// it (the wake, reclaim or completion path included) spins or sleeps
+/// behind a holder that is itself asleep: the `might_sleep` deadlock.
+/// `ReadGuard`, [`PreemptGuard`] and the spinlock guards are `!Send`,
+/// which protects `async fn` state machines; a stackful continuation is
+/// switched as a stack and is never checked by the compiler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParkViolation {
     /// Task that gave up the CPU.
@@ -669,6 +757,8 @@ pub struct ParkViolation {
     pub rcu_readers: usize,
     /// Preempt-disable depth of that CPU at that moment.
     pub preempt_depth: u32,
+    /// IRQ-safe spinlocks held on that CPU at that moment.
+    pub spinlocks_held: u32,
     /// Source location that requested the park or yield.
     pub site: &'static core::panic::Location<'static>,
 }
@@ -712,8 +802,9 @@ pub fn __test_expect_park_violation(expected: bool) {
 }
 
 /// What `cpu` holds that a continuation leaving it must not take along:
-/// `(QSBR read guards, preempt-disable depth)`, or `None` when it holds
-/// neither. Two loads of this CPU's own counters. The switch holds one
+/// `(QSBR read guards, preempt-disable depth, IRQ-safe spinlocks held)`,
+/// or `None` when it holds none of them. Loads of this CPU's own
+/// counters only. The switch holds one
 /// preempt-disable guard itself (see [`yield_current_stackful_from`]), which it
 /// drops before it leaves; that one is not counted.
 ///
@@ -723,27 +814,34 @@ pub fn __test_expect_park_violation(expected: bool) {
 /// CPU with its frame, so there is nothing to report and no way to tell the
 /// two apart; nested rounds are skipped.
 #[inline]
-fn cpu_local_state_held(cpu: usize) -> Option<(usize, u32)> {
+fn cpu_local_state_held(cpu: usize) -> Option<(usize, u32, u32)> {
     let rcu_readers = narf_rcu::reader_nesting();
     let preempt_depth = PREEMPT_DEPTH[cpu].load(Ordering::Relaxed).saturating_sub(1);
-    if (rcu_readers == 0 && preempt_depth == 0) || crate::in_nested_round(cpu) {
+    // Counted on both architectures now; the caller runs on `cpu`.
+    let spinlocks_held = narf_lib::sync::irq_safe_locks_held().unwrap_or(0);
+    if (rcu_readers == 0 && preempt_depth == 0 && spinlocks_held == 0)
+        || crate::in_nested_round(cpu)
+    {
         return None;
     }
-    Some((rcu_readers, preempt_depth))
+    Some((rcu_readers, preempt_depth, spinlocks_held))
 }
 
 /// Whether preempting the interrupted continuation now would switch it out
-/// inside a QSBR read section.
+/// inside a QSBR read section or holding an IRQ-safe spinlock.
 ///
 /// A preempted task is requeued and may be stolen, so it can resume on another
 /// CPU and drop its guard there. Unlike a voluntary park this is nobody's bug:
-/// read sections do not disable preemption. The timer simply does not switch
-/// until the section ends, which is how Linux's non-preemptible RCU treats
-/// `rcu_read_lock()`; the reschedule request stays pending and the next tick
-/// acts on it. The callers check the preempt-disable depth.
+/// read sections do not disable preemption, and a holder that re-enabled
+/// IRQs inside its spinlock section can take the tick. The timer simply
+/// does not switch until the section ends, which is how Linux's
+/// non-preemptible RCU treats `rcu_read_lock()` and its preempt count
+/// treats a held spinlock; the reschedule request stays pending and the
+/// next tick acts on it. The callers check the preempt-disable depth.
 #[inline]
-fn preempt_would_carry_rcu_readers() -> bool {
+fn preempt_would_carry_cpu_local_state() -> bool {
     narf_rcu::reader_nesting() != 0
+        || narf_lib::sync::irq_safe_locks_held().is_some_and(|held| held != 0)
 }
 
 #[cold]
@@ -757,11 +855,12 @@ fn report_park_violation(violation: ParkViolation) {
         }
         panic!(
             "task {} gave up cpu {} holding CPU-local state: {} QSBR read guard(s), \
-             preempt-disable depth {} (requested at {})",
+             preempt-disable depth {}, {} IRQ-safe spinlock(s) (requested at {})",
             violation.task,
             violation.cpu,
             violation.rcu_readers,
             violation.preempt_depth,
+            violation.spinlocks_held,
             violation.site
         );
     }
@@ -793,11 +892,13 @@ fn report_park_violation(violation: ParkViolation) {
         };
         narf_console::klog!(
             "BUG: scheduler: task {} gave up cpu {} holding CPU-local state: {} QSBR read \
-             guard(s), preempt-disable depth {}; requested at {}; syscall nr={} user_pc={:#x}{}",
+             guard(s), preempt-disable depth {}, {} IRQ-safe spinlock(s); requested at {}; \
+             syscall nr={} user_pc={:#x}{}",
             violation.task,
             violation.cpu,
             violation.rcu_readers,
             violation.preempt_depth,
+            violation.spinlocks_held,
             violation.site,
             syscall[0],
             syscall[8],
@@ -861,7 +962,7 @@ pub fn __reset_user_own_stack_for_test() {
         let target = direct.target.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !target.is_null() {
             // SAFETY: the direct-target slot owns one Arc strong reference.
-            let cell = unsafe { Arc::from_raw(target) };
+            let cell = unsafe { crate::WakeRef::from_raw(target) };
             crate::release_direct_handoff_target(&cell, false);
         }
     }
@@ -1098,6 +1199,39 @@ where
         .take_while(|byte| **byte == PAINT)
         .count();
     task.stack.len() - paint_from - untouched
+}
+
+/// Run `f` to completion on a fresh domain-keyed stack, on this
+/// CPU, before returning — the synchronous pilot-dispatch shape
+/// (`frame_close::dispatch_pilot`). The task reports FRAME (no
+/// scope is open yet); `f` enters its gated scope itself, which
+/// verifies the executing stack is keyed to the domain. The fresh
+/// context is seeded with transition rights (see `on_stack`) so
+/// the trampoline's first push survives the neutralising switch.
+/// Preemption is off for the task, as in [`run_on_kernel_stack`].
+pub fn run_on_domain_stack<F>(stack_bytes: usize, domain: narf_lib::id::DomainId, f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    let mut body = Some(f);
+    let mut task = KernelTask::with_stack_size_in_domain(
+        core::future::poll_fn(move |_| {
+            if let Some(f) = body.take() {
+                f();
+            }
+            Poll::Ready(())
+        }),
+        stack_bytes,
+        domain,
+    );
+    task.set_no_preempt(true);
+    let mut exec_ctx = KernelContext::default();
+    let waker = KernelTask::no_op_waker();
+    // SAFETY: the task and context are owned here and polled by no one else.
+    while unsafe { task.poll_to_yield(&mut exec_ctx, &waker) } != Poll::Ready(()) {
+        core::hint::spin_loop();
+    }
+    task.check_stack_canary();
 }
 
 /// The current stackful task's kernel stack as `(bottom, top)`, or `None`
@@ -2111,7 +2245,7 @@ unsafe fn try_direct_handoff(
     }
     narf_lib::sync::without_interrupts(|| {
         let urgent = crate::take_urgent_wake_cell(cpu);
-        let fallback = |cell: &Arc<crate::WakeCell>| crate::fallback_urgent_wake(cell);
+        let fallback = |cell: &crate::WakeRef| crate::fallback_urgent_wake(cell);
         // SAFETY: caller supplies the live current stackful task.
         let source_ref = unsafe { &*source };
         let Some(source_cell) = task_wake_cell(source_ref) else {
@@ -2269,7 +2403,7 @@ unsafe fn try_direct_handoff(
             target.reason == crate::policy::DispatchReason::Wakeup,
             Ordering::Relaxed,
         );
-        let target_raw = Arc::into_raw(target.cell.clone()).cast_mut();
+        let target_raw = crate::WakeRef::into_raw(target.cell.clone()).cast_mut();
         let old = direct_state.target.swap(target_raw, Ordering::AcqRel);
         debug_assert!(old.is_null(), "nested direct target publication");
         direct_state.active.store(true, Ordering::Release);
@@ -2470,7 +2604,7 @@ unsafe fn try_direct_return_to_root(
             Err(()) => return false,
         };
         if let Some(cell) = urgent {
-            if !core::ptr::eq(Arc::as_ptr(&cell), root_cell) {
+            if !core::ptr::eq(cell.as_ptr(), root_cell) {
                 // A target other than the root still takes the bounded executor
                 // path. Restore its exact hint and kick its authoritative home;
                 // the original wake may have deferred that kick for a possible
@@ -2538,7 +2672,7 @@ fn complete_direct_return(cpu: usize) {
         return;
     }
     // SAFETY: the slot owned exactly one strong reference.
-    let cell = unsafe { Arc::from_raw(ptr) };
+    let cell = unsafe { crate::WakeRef::from_raw(ptr) };
     let task = cell.stackful.load(Ordering::Acquire);
     let completed = if task.is_null() {
         false
@@ -3193,12 +3327,12 @@ const fn zeroed_trap_frame() -> TrapFrame {
 
 /// A future + the kernel-side context to run it on its own stack.
 ///
-/// Built around `Pin<Box<dyn Future>>` so existing async functions
+/// Built around an arena-boxed future so existing async functions
 /// continue to compile against this without rewrite. The
 /// "stackful" aspect is the *poll* layer: the executor switches
 /// to a dedicated stack before calling `future.poll(cx)`.
 pub struct KernelTask {
-    user_scheduling: Option<alloc::sync::Arc<crate::user_policy::UserControl>>,
+    user_scheduling: Option<TcbArc<crate::user_policy::UserControl>>,
     /// The CPU's interrupt cycles when this slice started, so that the time
     /// interrupts took since then is not counted as the task's.
     slice_irq_start: AtomicU64,
@@ -3207,7 +3341,7 @@ pub struct KernelTask {
     last_cpu: AtomicU32,
     /// The future being driven. Pinned in a Box so its address is
     /// stable across poll calls.
-    future: Pin<Box<dyn Future<Output = ()> + Send>>,
+    future: crate::tcb::ArenaFuture,
     /// Per-task kernel stack: a guarded vmapped [`KernelStack`] (unmapped VA
     /// below and above). Size captured at `new()` time; stacks don't grow.
     stack: KernelStack,
@@ -3234,11 +3368,17 @@ pub struct KernelTask {
     /// `domain_heap` window and misfires `block::encrypted`'s assertion,
     /// silently in both cases.
     #[cfg(feature = "native-ring")]
-    domain_byte: Arc<crate::authority::DomainState>,
+    domain_byte: TcbArc<crate::authority::DomainState>,
     #[cfg(not(feature = "native-ring"))]
     domain_byte: core::sync::atomic::AtomicU8,
     #[cfg(feature = "native-ring")]
-    authority: Option<Arc<crate::CallerAuthority>>,
+    authority: Option<TcbArc<crate::CallerAuthority>>,
+    /// Declared domain whose hardware scope `task_body_rust`
+    /// enters around each poll (`StackfulOptions::declared_domain`),
+    /// or `None` for a task that only reports a domain. Spawn-time
+    /// only, like `set_active_domain`. The stack stays FRAME-keyed
+    /// for a declared task; see `domain_scope::StackfulDomainScope`.
+    declared_domain: Option<narf_lib::id::DomainId>,
     /// Pointer to the executor's `KernelContext`. The executor
     /// stores its own ctx address here before switching in; the
     /// task reads it back to know where to switch when yielding.
@@ -3420,7 +3560,7 @@ pub struct KernelTask {
     /// Owning scheduler wake cell. Its raw `stackful` back-pointer is cleared
     /// synchronously before this task is retired, while this Arc keeps the
     /// cell and direct address-space owner alive across a handoff.
-    wake_cell: narf_lib::sync::IrqSafeSpinLock<Option<Arc<crate::WakeCell>>>,
+    wake_cell: narf_lib::sync::IrqSafeSpinLock<Option<crate::WakeRef>>,
     /// Borrow-only hot-path view of `wake_cell`. Direct handoff already pins
     /// the root/target KernelTask, so taking the ownership lock and cloning the
     /// Arc at each switch would add three unnecessary locked/refcounted pairs.
@@ -3457,7 +3597,7 @@ impl KernelTask {
     /// Allocate a stack + initial context for `future`. The first
     /// `poll_to_yield` call hands control to `trampoline_entry`,
     /// which calls `task_body_rust` with `self` in `r15`.
-    pub fn new<F>(future: F) -> Box<Self>
+    pub fn new<F>(future: F) -> TcbBox<Self>
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -3467,7 +3607,7 @@ impl KernelTask {
     /// Same as `new` but with a custom stack size. Must be ≥ 4 KiB
     /// (one page), ≤ `KSTACK_MAX_BYTES` (128 KiB) and 16-byte aligned.
     /// Caller-driven for drivers that genuinely need deeper stacks.
-    pub fn with_stack_size<F>(future: F, stack_bytes: usize) -> Box<Self>
+    pub fn with_stack_size<F>(future: F, stack_bytes: usize) -> TcbBox<Self>
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -3484,11 +3624,32 @@ impl KernelTask {
         Self::on_stack(future, acquire_kernel_stack(stack_bytes))
     }
 
+    /// Same as `with_stack_size` for a task declared in `domain`:
+    /// its stack is domain-keyed where the architecture supports
+    /// it (see `try_acquire_kernel_stack_in_domain`).
+    pub fn with_stack_size_in_domain<F>(
+        future: F,
+        stack_bytes: usize,
+        domain: narf_lib::id::DomainId,
+    ) -> TcbBox<Self>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        assert!(
+            stack_bytes <= narf_memory::kstack::KSTACK_MAX_BYTES,
+            "kernel stack must be ≤ 128 KiB"
+        );
+        let stack = try_acquire_kernel_stack_in_domain(stack_bytes, domain).unwrap_or_else(|e| {
+            panic!("kernel stack allocation ({stack_bytes} bytes) failed: {e:?}")
+        });
+        Self::on_stack(future, stack)
+    }
+
     /// The task for `future` on `stack`, which is zeroed as
     /// [`try_acquire_kernel_stack`] hands it out. Inlined, so that a large
     /// `future` is not copied once more on the way.
     #[inline(always)]
-    fn on_stack<F>(future: F, mut stack: KernelStack) -> Box<Self>
+    fn on_stack<F>(future: F, mut stack: KernelStack) -> TcbBox<Self>
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -3500,18 +3661,23 @@ impl KernelTask {
 
         // Arm the overflow tripwire at the LOW end of the stack. See
         // STACK_CANARY: a stack overrunning its bottom pushes through
-        // these words before it reaches the heap object below.
-        for i in 0..STACK_CANARY_WORDS {
-            stack[i * 8..(i + 1) * 8].copy_from_slice(&STACK_CANARY.to_ne_bytes());
-        }
+        // these words before it reaches the heap object below. A
+        // domain-keyed stack may be spawned from another domain's
+        // scope, whose rights deny its key; widen to FRAME + TCB +
+        // the stack's domain for the canary write and restore.
+        with_domain_stack_access(stack.domain(), || {
+            for i in 0..STACK_CANARY_WORDS {
+                stack[i * 8..(i + 1) * 8].copy_from_slice(&STACK_CANARY.to_ne_bytes());
+            }
+        });
 
         // We'll fill in ctx after the Box exists (need its
         // address). Start with a placeholder.
-        let mut me = Box::new(KernelTask {
+        let mut me = TcbBox::new(KernelTask {
             user_scheduling: None,
             slice_irq_start: AtomicU64::new(0),
             last_cpu: AtomicU32::new(u32::MAX),
-            future: Box::pin(future),
+            future: crate::tcb::ArenaFuture::new(future),
             stack,
             // Default: free the stack to the buddy on drop. Set true only on
             // the RCU reclaim path, which is the sole point the stack is
@@ -3520,7 +3686,7 @@ impl KernelTask {
             stack_wait: AtomicPtr::new(core::ptr::null_mut()),
             // A fresh task has no scope open, so it reports FRAME.
             #[cfg(feature = "native-ring")]
-            domain_byte: Arc::new(crate::authority::DomainState::new(
+            domain_byte: TcbArc::new(crate::authority::DomainState::new(
                 narf_lib::id::DomainId::FRAME,
                 true,
             )),
@@ -3528,6 +3694,7 @@ impl KernelTask {
             domain_byte: core::sync::atomic::AtomicU8::new(narf_lib::id::DomainId::FRAME.raw()),
             #[cfg(feature = "native-ring")]
             authority: None,
+            declared_domain: None,
             // `KernelContext::default()` is a real register struct on x86_64
             // and a unit struct elsewhere; the allow covers the unit-struct
             // arches where clippy would otherwise flag the constructor.
@@ -3599,8 +3766,12 @@ impl KernelTask {
 
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            me.ctx =
-                KernelContext::fresh(stack_top, trampoline_entry as usize as u64, task_ptr_as_u64);
+            me.ctx = KernelContext::fresh(
+                stack_top,
+                trampoline_entry as usize as u64,
+                task_ptr_as_u64,
+                me.stack.domain().map(|d| d.raw()),
+            );
         }
         let _ = (stack_top, task_ptr_as_u64);
 
@@ -3640,10 +3811,17 @@ impl KernelTask {
     fn stack_word(&self, at: u64) -> Option<u64> {
         let base = self.stack.as_ptr() as u64;
         let off = at.checked_sub(base)? as usize;
-        let bytes = self.stack.get(off..off.checked_add(8)?)?;
-        let mut w = [0u8; 8];
-        w.copy_from_slice(bytes);
-        Some(u64::from_ne_bytes(w))
+        let end = off.checked_add(8)?;
+        if end > self.stack.len() {
+            return None;
+        }
+        // Frame-side read of a possibly domain-keyed stack (panic
+        // evidence, backtrace): enter the stack's scope for it.
+        with_domain_stack_access(self.stack.domain(), || {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(&self.stack[off..end]);
+            Some(u64::from_ne_bytes(w))
+        })
     }
 
     /// First clobbered canary word at the low end of the stack, as
@@ -3651,14 +3829,18 @@ impl KernelTask {
     /// intact. Split from `check_stack_canary` so the smoke test can
     /// exercise the detector without panicking.
     fn stack_canary_clobbered(&self) -> Option<(usize, u64)> {
-        for i in 0..STACK_CANARY_WORDS {
-            let mut w = [0u8; 8];
-            w.copy_from_slice(&self.stack[i * 8..(i + 1) * 8]);
-            if u64::from_ne_bytes(w) != STACK_CANARY {
-                return Some((i, u64::from_ne_bytes(w)));
+        // Runs on the executor at neutral rights after every
+        // switch-back; a domain stack's canary is behind its key.
+        with_domain_stack_access(self.stack.domain(), || {
+            for i in 0..STACK_CANARY_WORDS {
+                let mut w = [0u8; 8];
+                w.copy_from_slice(&self.stack[i * 8..(i + 1) * 8]);
+                if u64::from_ne_bytes(w) != STACK_CANARY {
+                    return Some((i, u64::from_ne_bytes(w)));
+                }
             }
-        }
-        None
+            None
+        })
     }
 
     /// Deepest bytes of this task's stack ever written: stacks start zeroed
@@ -3671,14 +3853,16 @@ impl KernelTask {
             return self.stack.len();
         }
         let words = self.stack.len() / 8;
-        for i in STACK_CANARY_WORDS..words {
-            let mut w = [0u8; 8];
-            w.copy_from_slice(&self.stack[i * 8..(i + 1) * 8]);
-            if u64::from_ne_bytes(w) != 0 {
-                return self.stack.len() - i * 8;
+        with_domain_stack_access(self.stack.domain(), || {
+            for i in STACK_CANARY_WORDS..words {
+                let mut w = [0u8; 8];
+                w.copy_from_slice(&self.stack[i * 8..(i + 1) * 8]);
+                if u64::from_ne_bytes(w) != 0 {
+                    return self.stack.len() - i * 8;
+                }
             }
-        }
-        0
+            0
+        })
     }
 
     /// Bounds `[base, top)` of this task's kernel stack.
@@ -3689,9 +3873,12 @@ impl KernelTask {
     /// Re-write the low-end canary words (the overflow test's recovery: its
     /// deliberate overflow ran through them before reaching the guard).
     fn rearm_stack_canary(&mut self) {
-        for i in 0..STACK_CANARY_WORDS {
-            self.stack[i * 8..(i + 1) * 8].copy_from_slice(&STACK_CANARY.to_ne_bytes());
-        }
+        let domain = self.stack.domain();
+        with_domain_stack_access(domain, || {
+            for i in 0..STACK_CANARY_WORDS {
+                self.stack[i * 8..(i + 1) * 8].copy_from_slice(&STACK_CANARY.to_ne_bytes());
+            }
+        });
     }
 
     /// Resume the task. Switches to its stack and lets it run
@@ -3923,6 +4110,7 @@ impl KernelTask {
         // switch and re-captured after, so a task preempted inside a scope
         // does not leave `current_domain()` answering with its domain for
         // whoever runs next.
+        let dispatcher_domain = narf_arch::current_domain_byte();
         narf_arch::set_current_domain_byte(self.domain_byte.load(Ordering::Relaxed));
         let resume_irqs_masked = self.resume_irqs_masked.load(Ordering::Acquire);
         if resume_irqs_masked {
@@ -3973,7 +4161,13 @@ impl KernelTask {
         // so one capture covers both: the CPU still holds the task's byte.
         self.domain_byte
             .store(narf_arch::current_domain_byte(), Ordering::Relaxed);
-        narf_arch::set_current_domain_byte(narf_lib::id::DomainId::FRAME.raw());
+        // Restore the dispatcher's byte, not FRAME: a nested poll
+        // from inside a scoped task's synchronous wait (sleep
+        // pumps) must hand the outer task its domain back, and a
+        // scoped executor/work item must not be un-scoped by
+        // polling a stackful task. At the top level the dispatcher
+        // byte is FRAME, as before.
+        narf_arch::set_current_domain_byte(dispatcher_domain);
         // ── We are resumed here when the task yields back ──
         // Stack-overflow tripwire: catch a task whose kernel stack
         // grew past its bottom during the slice that just ended,
@@ -4117,6 +4311,7 @@ impl KernelTask {
         // switch and re-captured after, so a task preempted inside a scope
         // does not leave `current_domain()` answering with its domain for
         // whoever runs next.
+        let dispatcher_domain = narf_arch::current_domain_byte();
         narf_arch::set_current_domain_byte(self.domain_byte.load(Ordering::Relaxed));
         // SAFETY: both contexts and the task-owned stack remain live, and this
         // CPU exclusively owns the executor context for the switch round trip.
@@ -4164,7 +4359,13 @@ impl KernelTask {
         // so one capture covers both: the CPU still holds the task's byte.
         self.domain_byte
             .store(narf_arch::current_domain_byte(), Ordering::Relaxed);
-        narf_arch::set_current_domain_byte(narf_lib::id::DomainId::FRAME.raw());
+        // Restore the dispatcher's byte, not FRAME: a nested poll
+        // from inside a scoped task's synchronous wait (sleep
+        // pumps) must hand the outer task its domain back, and a
+        // scoped executor/work item must not be un-scoped by
+        // polling a stackful task. At the top level the dispatcher
+        // byte is FRAME, as before.
+        narf_arch::set_current_domain_byte(dispatcher_domain);
         self.check_stack_canary();
         user_perf_switch(perf_task, false, self);
         // SAFETY: same exclusive per-CPU slot as above.
@@ -4209,6 +4410,15 @@ impl KernelTask {
         self.domain_byte.store(domain.raw(), Ordering::Release);
     }
 
+    /// Declare the domain whose hardware scope each poll runs in
+    /// (`StackfulOptions::declared_domain`). Spawn-time only:
+    /// `task_body_rust` reads it at the top of every poll, and
+    /// changing it under a parked continuation would desync the
+    /// scope guard live on the task stack from the declaration.
+    pub fn set_declared_domain(&mut self, domain: Option<narf_lib::id::DomainId>) {
+        self.declared_domain = domain;
+    }
+
     /// Enable or disable own-stack CPL3 timer preemption independently of
     /// arbitrary CPL0 kernel preemption.
     pub fn set_user_preempt(&self, v: bool) {
@@ -4248,9 +4458,9 @@ impl KernelTask {
 }
 
 impl KernelTask {
-    fn bind_wake_cell(&self, cell: Arc<crate::WakeCell>) {
+    fn bind_wake_cell(&self, cell: crate::WakeRef) {
         let me = self as *const KernelTask as *mut KernelTask;
-        let cell_ptr = Arc::as_ptr(&cell).cast_mut();
+        let cell_ptr = cell.as_ptr().cast_mut();
         cell.stackful.store(me, Ordering::Release);
         *self.wake_cell.lock() = Some(cell);
         self.wake_cell_ptr.store(cell_ptr, Ordering::Release);
@@ -4573,12 +4783,22 @@ extern "C" fn task_body_rust(task: *mut KernelTask) -> ! {
             }
         };
         let waker = task.install_active_poll_waker(waker);
+        // Declared-domain scope for this poll, entered and dropped
+        // on the task's own stack. It holds no preemption pin, so
+        // the future may park, yield synchronously, sleep or be
+        // preempted inside it: rights/byte/TCO are task context
+        // and travel through kernel_switch (see
+        // domain_scope::StackfulDomainScope). Dropped here, before
+        // the yield back, so the executor never inherits it.
         let result = {
+            let _declared_scope = task
+                .declared_domain
+                .map(crate::domain_scope::StackfulDomainScope::enter_declared);
             // SAFETY: `install_active_poll_waker` initialized this stable,
             // task-owned slot. This lexical scope ends the `Context` borrow
             // before the normal-return destroy below.
             let mut cx = Context::from_waker(unsafe { &*waker });
-            task.future.as_mut().poll(&mut cx)
+            task.future.poll(&mut cx)
         };
         task.drop_active_poll_waker();
         match result {
@@ -4966,7 +5186,7 @@ pub unsafe fn try_preempt(frame: &mut TrapFrame) -> bool {
         }
         return false;
     }
-    if preempt_would_carry_rcu_readers() {
+    if preempt_would_carry_cpu_local_state() {
         return false;
     }
     // SAFETY: Same live-`KernelTask` invariant as above.
@@ -5196,7 +5416,7 @@ pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> b
         }
         return false;
     }
-    if preempt_would_carry_rcu_readers() {
+    if preempt_would_carry_cpu_local_state() {
         return false;
     }
     let exec_ctx = task.exec_ctx.load(Ordering::Acquire);
@@ -5474,12 +5694,13 @@ unsafe fn yield_current_stackful_from(
     // Every voluntary switch-out comes through here, and the sleeping task
     // may be resumed by any allowed CPU. It must not take this CPU's read
     // guards or preempt-disable depth with it (see `ParkViolation`).
-    if let Some((rcu_readers, preempt_depth)) = cpu_local_state_held(cpu) {
+    if let Some((rcu_readers, preempt_depth, spinlocks_held)) = cpu_local_state_held(cpu) {
         report_park_violation(ParkViolation {
             task: crate::current_task_id_on(cpu).raw(),
             cpu: cpu as u32,
             rcu_readers,
             preempt_depth,
+            spinlocks_held,
             site: core::panic::Location::caller(),
         });
     }
@@ -6416,7 +6637,7 @@ pub struct StackfulAdapter {
     // `ManuallyDrop` so the reclaim path can move the `Box<KernelTask>` out
     // and hand it to RCU for deferred free instead of dropping it inline —
     // see `impl Drop for StackfulAdapter`.
-    inner: core::mem::ManuallyDrop<Box<KernelTask>>,
+    inner: core::mem::ManuallyDrop<TcbBox<KernelTask>>,
 }
 
 impl Drop for StackfulAdapter {
@@ -6445,7 +6666,11 @@ impl Drop for StackfulAdapter {
         // buddy. No other `KernelTask` free path sets this, so a stack can only
         // re-enter the cache once it is safe.
         task.mark_stack_recyclable();
-        narf_rcu::retire_box(task);
+        // The task payload and its future are arena storage; the
+        // RCU deferral wraps the arena box in a heap box purely
+        // as the retire vehicle (the wrapper/header allocation
+        // is the RCU crate's, named in the census).
+        narf_rcu::retire_box(Box::new(task));
     }
 }
 
@@ -6477,7 +6702,21 @@ impl StackfulAdapter {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        Self::configured(KernelTask::with_stack_size(future, opts.stack_bytes), opts)
+        // A declared-domain task keeps a FRAME stack: FRAME is
+        // open inside its scope, and a domain-keyed stack would
+        // need seeded fresh-context rights to survive its first
+        // push under neutral dispatcher rights. The reported
+        // domain (opts.domain, e.g. USERSPACE_K) keeps its keyed
+        // stack exactly as before.
+        let stack_domain = if opts.declared_domain.is_some() {
+            narf_lib::id::DomainId::FRAME
+        } else {
+            opts.domain
+        };
+        Self::configured(
+            KernelTask::with_stack_size_in_domain(future, opts.stack_bytes, stack_domain),
+            opts,
+        )
     }
 
     /// [`Self::with_options`] that gives `future` back when there is no memory
@@ -6486,13 +6725,19 @@ impl StackfulAdapter {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        match try_acquire_kernel_stack(opts.stack_bytes) {
+        let stack_domain = if opts.declared_domain.is_some() {
+            narf_lib::id::DomainId::FRAME
+        } else {
+            opts.domain
+        };
+        match try_acquire_kernel_stack_in_domain(opts.stack_bytes, stack_domain) {
             Ok(stack) => Ok(Self::configured(KernelTask::on_stack(future, stack), opts)),
             Err(_) => Err(future),
         }
     }
 
-    fn configured(task: Box<KernelTask>, opts: crate::StackfulOptions) -> Self {
+    fn configured(mut task: TcbBox<KernelTask>, opts: crate::StackfulOptions) -> Self {
+        task.set_declared_domain(opts.declared_domain);
         let inner = core::mem::ManuallyDrop::new(task);
         let me = Self { inner };
         // Cache opts on the adapter for `apply_options` — keep
@@ -6502,14 +6747,15 @@ impl StackfulAdapter {
         me.inner.set_instruction_limit(opts.instruction_limit);
         me.inner.set_no_preempt(opts.no_preempt);
         me.inner.set_user_preempt(opts.user_preempt);
-        me.inner.set_active_domain(opts.domain);
+        me.inner
+            .set_active_domain(opts.declared_domain.unwrap_or(opts.domain));
         me
     }
 
     pub(crate) fn with_user_scheduling<F>(
         future: F,
         opts: crate::StackfulOptions,
-        control: alloc::sync::Arc<crate::user_policy::UserControl>,
+        control: TcbArc<crate::user_policy::UserControl>,
     ) -> Self
     where
         F: Future<Output = ()> + Send + 'static,
@@ -9278,6 +9524,7 @@ pub mod tests {
             user_preempt: true,
             stack_bytes: 32 * 1024,
             domain: narf_lib::id::DomainId::FRAME,
+            declared_domain: None,
         };
         let adapter = StackfulAdapter::with_options(NoopPending, opts);
         if adapter.inner.slice_cycles.load(Ordering::Acquire) != 42_000_000 {
@@ -10808,7 +11055,6 @@ pub mod tests {
     /// runqueue_ns by it.
     #[cfg(target_arch = "x86_64")]
     fn smoke_slice_start_counts_a_dispatch() -> TestResult {
-        use alloc::sync::Arc;
         struct ReadyImmediately;
         impl Future for ReadyImmediately {
             type Output = ();
@@ -10817,7 +11063,7 @@ pub mod tests {
             }
         }
         let cpu = this_cpu();
-        let cputime = Arc::new(crate::cputime::TaskCputime::new());
+        let cputime = TcbArc::new(crate::cputime::TaskCputime::new());
         let cell = crate::new_wake_cell_with_cputime(
             crate::TaskId(24001),
             cpu as u32,
@@ -10848,7 +11094,6 @@ pub mod tests {
     /// double-charge them either.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn smoke_slice_start_feeds_wait_time() -> TestResult {
-        use alloc::sync::Arc;
         struct ReadyImmediately;
         impl Future for ReadyImmediately {
             type Output = ();
@@ -10857,7 +11102,7 @@ pub mod tests {
             }
         }
         let cpu = this_cpu();
-        let cputime = Arc::new(crate::cputime::TaskCputime::new());
+        let cputime = TcbArc::new(crate::cputime::TaskCputime::new());
         let cell = crate::new_wake_cell_with_cputime(
             crate::TaskId(24002),
             cpu as u32,
@@ -10908,7 +11153,6 @@ pub mod tests {
     /// the loop would have its wait charged twice (once per feed).
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn smoke_slice_start_does_not_double_count_executor_dispatch() -> TestResult {
-        use alloc::sync::Arc;
         struct ReadyImmediately;
         impl Future for ReadyImmediately {
             type Output = ();
@@ -10917,7 +11161,7 @@ pub mod tests {
             }
         }
         let cpu = this_cpu();
-        let cputime = Arc::new(crate::cputime::TaskCputime::new());
+        let cputime = TcbArc::new(crate::cputime::TaskCputime::new());
         let cell = crate::new_wake_cell_with_cputime(
             crate::TaskId(24003),
             cpu as u32,
@@ -10965,7 +11209,7 @@ pub mod tests {
     fn smoke_wait_time_starts_at_switch_out() -> TestResult {
         use alloc::sync::Arc;
         struct RunnableWhileRunning {
-            cell: Arc<crate::WakeCell>,
+            cell: crate::WakeRef,
             woken: bool,
             stopped: Arc<AtomicU64>,
         }
@@ -10988,7 +11232,7 @@ pub mod tests {
         const WAIT_NS: u64 = 2_000_000;
         let cpu = this_cpu();
         for woken in [true, false] {
-            let cputime = Arc::new(crate::cputime::TaskCputime::new());
+            let cputime = TcbArc::new(crate::cputime::TaskCputime::new());
             let cell = crate::new_wake_cell_with_cputime(
                 crate::TaskId(24004),
                 cpu as u32,
@@ -11034,7 +11278,7 @@ pub mod tests {
             crate::TaskId(24005),
             this_cpu() as u32,
             false,
-            alloc::sync::Arc::new(crate::cputime::TaskCputime::new()),
+            TcbArc::new(crate::cputime::TaskCputime::new()),
         );
         cell.flag.store(true, Ordering::Release);
         let task = KernelTask::new(core::future::pending());
@@ -13030,6 +13274,29 @@ pub mod tests {
         "scheduler/stackful",
         smoke_preempt_disable_nests_and_unwinds
     );
+
+    /// A held plain spinlock pins its holder: preemption is off for
+    /// the guard's whole life, so the per-CPU held-lock count the
+    /// allocator consults cannot be stranded by migration.
+    fn smoke_plain_lock_pins_its_holder() -> TestResult {
+        use narf_lib::sync::{plain_spinlocks_held, IrqsEnabled, SpinLock};
+        let depth_before = preempt_count();
+        let held_before = plain_spinlocks_held();
+        let lock = SpinLock::new(());
+        let guard = lock.lock(IrqsEnabled);
+        if preempt_count() != depth_before + 1 {
+            return TestResult::Fail("plain lock did not disable preemption");
+        }
+        if plain_spinlocks_held() != held_before.map(|held| held + 1) {
+            return TestResult::Fail("plain lock was not counted on its CPU");
+        }
+        drop(guard);
+        if preempt_count() != depth_before {
+            return TestResult::Fail("plain lock leaked its preemption pin");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("scheduler/stackful", smoke_plain_lock_pins_its_holder);
     kernel_test_in!("scheduler/stackful", smoke_direct_handoff_runs_exact_wakee);
 
     /// The reported domain follows a task across a yield, and does not follow
@@ -13124,6 +13391,73 @@ pub mod tests {
     kernel_test_in!(
         "scheduler/stackful",
         smoke_domain_byte_follows_the_task_across_a_yield
+    );
+
+    /// A declared stackful task runs each poll in its domain, the
+    /// scope spans a synchronous yield inside the poll (the park /
+    /// EC-sleep shape a pump exists for), a nested different domain
+    /// restores the declared one, and the dispatcher is back in
+    /// FRAME between polls. The byte is asserted because it is
+    /// what allocation ownership reads; the hardware rights ride
+    /// the same switch (`smoke_stackful_switch_preserves_domain_state`).
+    fn smoke_declared_stackful_scope_spans_sync_yield() -> TestResult {
+        use core::sync::atomic::{AtomicU8, Ordering};
+        use narf_lib::id::DomainId;
+
+        static SEEN: AtomicU8 = AtomicU8::new(0);
+        // bit0: in DRIVER_3 at poll entry; bit1: still DRIVER_3
+        // after the synchronous yield; bit2: nested KEYS entered;
+        // bit3: back in DRIVER_3 after the nested scope.
+        SEEN.store(0, Ordering::Release);
+        let mut task = KernelTask::new(async {
+            if narf_arch::current_domain_byte() == DomainId::DRIVER_3.raw() {
+                SEEN.fetch_or(1, Ordering::AcqRel);
+            }
+            // Synchronous switch out and back, mid-poll, with the
+            // declared scope guard live on this stack.
+            cooperative_yield();
+            if narf_arch::current_domain_byte() == DomainId::DRIVER_3.raw() {
+                SEEN.fetch_or(2, Ordering::AcqRel);
+            }
+            {
+                let _keys = crate::domain_scope::BuiltinDomainScope::enter(DomainId::KEYS);
+                if narf_arch::current_domain_byte() == DomainId::KEYS.raw() {
+                    SEEN.fetch_or(4, Ordering::AcqRel);
+                }
+            }
+            if narf_arch::current_domain_byte() == DomainId::DRIVER_3.raw() {
+                SEEN.fetch_or(8, Ordering::AcqRel);
+            }
+        });
+        task.set_declared_domain(Some(DomainId::DRIVER_3));
+        task.set_active_domain(DomainId::DRIVER_3);
+        let mut exec_ctx = KernelContext::default();
+        let waker = KernelTask::no_op_waker();
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("test did not start in FRAME");
+        }
+        // SAFETY: single test-owned task/context, no concurrent poll.
+        if unsafe { task.poll_to_yield(&mut exec_ctx, &waker) } != Poll::Pending {
+            return TestResult::Fail("declared task did not yield synchronously");
+        }
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("declared domain leaked to the dispatcher");
+        }
+        // SAFETY: same live task/context as the first round-trip.
+        if unsafe { task.poll_to_yield(&mut exec_ctx, &waker) } != Poll::Ready(()) {
+            return TestResult::Fail("declared task did not complete after resume");
+        }
+        if SEEN.load(Ordering::Acquire) != 0b1111 {
+            return TestResult::Fail("declared scope did not span the yield / nest");
+        }
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("declared domain leaked after completion");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/stackful",
+        smoke_declared_stackful_scope_spans_sync_yield
     );
     #[cfg(target_arch = "aarch64")]
     kernel_test_in!(

@@ -26,7 +26,7 @@ use core::future::Future;
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::mst;
 use super::*;
@@ -85,11 +85,11 @@ impl RegState {
     }
 }
 
-struct Regs(IrqSafeSpinLock<RegState>);
+struct Regs(SharedRegistryLock<RegState>);
 
 impl Regs {
     fn new(t: u8) -> Self {
-        let r = Self(IrqSafeSpinLock::new(RegState::default()));
+        let r = Self(SharedRegistryLock::new(RegState::default()));
         {
             let mut s = r.0.lock();
             s.t = t;
@@ -1929,7 +1929,7 @@ fn smoke_intel_hdcp_aksv_transports() -> TestResult {
     }
     // HDMI: GMBUS index write of 0x10 to 0x3A, five bytes, AKSV source.
     use crate::intel_gpu_gmbus::*;
-    struct Gm(IrqSafeSpinLock<Vec<(u64, u32)>>);
+    struct Gm(SharedRegistryLock<Vec<(u64, u32)>>);
     impl MmioWindow for Gm {
         fn read32(&self, off: u64) -> u32 {
             if off == GMBUS2 {
@@ -1942,7 +1942,7 @@ fn smoke_intel_hdcp_aksv_transports() -> TestResult {
             self.0.lock().push((off, val));
         }
     }
-    let gm = Gm(IrqSafeSpinLock::new(Vec::new()));
+    let gm = Gm(SharedRegistryLock::new(Vec::new()));
     let bus = GmbusBus::new(&gm, PinPair::Pin2Bxt);
     if bus.output_aksv().is_err() {
         return TestResult::Fail("output_aksv failed against the mock");

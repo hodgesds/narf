@@ -21,7 +21,7 @@ use narf_power::runtime_pm_pci::{register_with_io, PciPmIo};
 fn run<T>(f: impl core::future::Future<Output = T>) -> T {
     narf_scheduler::block_on_spin(f)
 }
-type Log = Arc<IrqSafeSpinLock<Vec<String>>>;
+type Log = Arc<SharedRegistryLock<Vec<String>>>;
 fn push(log: &Log, s: &str) {
     log.lock().push(String::from(s));
 }
@@ -45,8 +45,8 @@ struct Card {
     suspend: AtomicU8,
     resume: AtomicU8,
     native: AtomicBool,
-    scan: IrqSafeSpinLock<Option<bool>>,
-    audio: IrqSafeSpinLock<Audio>,
+    scan: SharedRegistryLock<Option<bool>>,
+    audio: SharedRegistryLock<Audio>,
 }
 struct Model(Arc<Card>);
 impl Backend for Model {
@@ -82,7 +82,7 @@ impl Backend for Model {
 
 struct Function {
     log: Log,
-    state: IrqSafeSpinLock<Option<PciPowerState>>,
+    state: SharedRegistryLock<Option<PciPowerState>>,
     vanish: AtomicBool,
 }
 impl PciPmIo for Function {
@@ -134,19 +134,19 @@ struct Fixture {
 fn fixture(runpm: i32, mode: Mode, console_on_gpu: bool) -> Fixture {
     __reset_displays_for_test();
     let env = ManualEnv::new();
-    let log: Log = Arc::new(IrqSafeSpinLock::new(Vec::new()));
+    let log: Log = Arc::new(SharedRegistryLock::new(Vec::new()));
     let card = Arc::new(Card {
         log: log.clone(),
         suspend: AtomicU8::new(OK),
         resume: AtomicU8::new(OK),
         native: AtomicBool::new(true),
-        scan: IrqSafeSpinLock::new(None),
+        scan: SharedRegistryLock::new(None),
         // The RX 6750 XT's HDMI audio function with no driver bound.
-        audio: IrqSafeSpinLock::new(Audio::Unbound),
+        audio: SharedRegistryLock::new(Audio::Unbound),
     });
     let function = Arc::new(Function {
         log: log.clone(),
-        state: IrqSafeSpinLock::new(Some(PciPowerState::D0)),
+        state: SharedRegistryLock::new(Some(PciPowerState::D0)),
         vanish: AtomicBool::new(false),
     });
     let ops = Navi22Pm::new(runpm, mode, Box::new(Model(card.clone())));

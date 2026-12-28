@@ -127,13 +127,15 @@ fn smoke_madt_gic_enabled_mpidrs() -> TestResult {
         ..Gicc::default()
     };
     let gic = MadtGic {
-        cpu_interfaces: alloc::vec![
+        cpu_interfaces: [
             mk(GICC_ENABLED, 0x0),
             mk(GICC_ONLINE_CAPABLE, 0x100),
             mk(0, 0x200),
             mk(GICC_ENABLED, 0x100),
             mk(GICC_ENABLED, 0x300),
-        ],
+        ]
+        .into_iter()
+        .collect(),
         ..MadtGic::default()
     };
     if gic.enabled_mpidrs(64) != alloc::vec![0x0, 0x100, 0x300] {
@@ -149,7 +151,7 @@ kernel_test_in!("acpi/madt_gic", smoke_madt_gic_enabled_mpidrs);
 fn smoke_madt_gic_redistributor_and_translator_lists() -> TestResult {
     // Issue #3222: GICR ranges + ITS ids for boot discovery.
     let gic = MadtGic {
-        redistributors: alloc::vec![
+        redistributors: [
             Gicr {
                 discovery_range_base_address: 0x8000_0000,
                 discovery_range_length: 0x20_0000,
@@ -162,8 +164,10 @@ fn smoke_madt_gic_redistributor_and_translator_lists() -> TestResult {
                 discovery_range_base_address: 0x8000_0000,
                 discovery_range_length: 0x20_0000,
             },
-        ],
-        translators: alloc::vec![
+        ]
+        .into_iter()
+        .collect(),
+        translators: [
             GicIts {
                 translation_id: 0,
                 physical_base_address: 0xa000_0000,
@@ -176,7 +180,9 @@ fn smoke_madt_gic_redistributor_and_translator_lists() -> TestResult {
                 translation_id: 1,
                 physical_base_address: 0xa100_0000,
             },
-        ],
+        ]
+        .into_iter()
+        .collect(),
         ..MadtGic::default()
     };
     if gic.redistributor_ranges(64) != alloc::vec![(0x8000_0000, 0x20_0000)] {
@@ -208,25 +214,31 @@ fn smoke_madt_gic_discovery_publication() -> TestResult {
         return TestResult::Fail("refused publish leaked state");
     }
     let usable = MadtGic {
-        cpu_interfaces: alloc::vec![Gicc {
+        cpu_interfaces: [Gicc {
             flags: GICC_ENABLED,
             mpidr: 0,
             ..Gicc::default()
-        }],
+        }]
+        .into_iter()
+        .collect(),
         distributor: Some(Gicd {
             gic_id: 0,
             physical_base_address: 0x0800_0000,
             system_vector_base: 0,
             gic_version: 3,
         }),
-        redistributors: alloc::vec![Gicr {
+        redistributors: [Gicr {
             discovery_range_base_address: 0x080a_0000,
             discovery_range_length: 0x0040_0000,
-        }],
-        translators: alloc::vec![GicIts {
+        }]
+        .into_iter()
+        .collect(),
+        translators: [GicIts {
             translation_id: 0,
             physical_base_address: 0x0808_0000,
-        }],
+        }]
+        .into_iter()
+        .collect(),
     };
     let gtdt = Gtdt {
         virtual_timer_interrupt: 27,

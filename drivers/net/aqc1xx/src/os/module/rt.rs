@@ -21,10 +21,16 @@
 //!
 //! `narf_dma_alloc_mapped` charges a buffer to one device context, but the
 //! driver allocates without naming a device (`alloc_coherent(len, domain)`,
-//! as built in). Buffers are charged to the first device whose probe
-//! succeeded (the anchor), and to the probing device before there is
-//! one. When the anchored device is removed, the anchor moves to a
-//! still-bound successor (or clears, so the next probe re-anchors):
+//! as built in). The datapath names its device (`AqNicCfg::dma` carries
+//! the function's token, so rings, refill and TX pools are charged to
+//! their own requester); only the unscoped fallback needs attribution.
+//! That fallback is served only when it is unambiguous: the probing
+//! device while no function is bound yet, or the sole bound function.
+//! With two or more bound functions (or a second probe in flight) an
+//! unscoped allocation is refused instead of silently charged to the
+//! first probed function, whose IOMMU domain the other function's DMA
+//! cannot use. When the anchored device is removed, the anchor moves to
+//! a still-bound successor (or clears, so the next probe re-anchors):
 //! charging new buffers to a removed device's retired context would
 //! strand them (tracker #3720 ANCHOR remainder). A failed probe's
 //! context is retired by the bus with its buffers, which only that
@@ -47,12 +53,79 @@ pub fn run() {
 
 static ANCHOR: AtomicU64 = AtomicU64::new(0);
 static PROBING: AtomicU64 = AtomicU64::new(0);
+/// Bound functions' tokens (0 = empty slot), for the ambiguity check in
+/// [`dma_token`]. More bound functions than slots sets [`BOUND_OVERFLOW`],
+/// which refuses unscoped attribution until module exit.
+static BOUND: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static BOUND_OVERFLOW: AtomicBool = AtomicBool::new(false);
 
-/// The device token DMA buffers are charged to.
+fn bound_tokens() -> (usize, u64) {
+    let mut count = 0;
+    let mut sole = 0;
+    for slot in &BOUND {
+        let token = slot.load(Ordering::Acquire);
+        if token != 0 {
+            count += 1;
+            sole = token;
+        }
+    }
+    (count, sole)
+}
+
+/// A probe of `token` succeeded and the function is bound.
+pub fn note_bound(token: u64) {
+    if token == 0 || BOUND.iter().any(|s| s.load(Ordering::Acquire) == token) {
+        return;
+    }
+    for slot in &BOUND {
+        if slot
+            .compare_exchange(0, token, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return;
+        }
+    }
+    BOUND_OVERFLOW.store(true, Ordering::Release);
+}
+
+/// The bound function `token` was removed.
+pub fn note_removed(token: u64) {
+    for slot in &BOUND {
+        let _ = slot.compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+/// Module exit: no function remains bound.
+pub fn clear_bound() {
+    for slot in &BOUND {
+        slot.store(0, Ordering::Release);
+    }
+    BOUND_OVERFLOW.store(false, Ordering::Release);
+    ANCHOR.store(0, Ordering::Release);
+}
+
+/// The device token unscoped DMA buffers are charged to, or 0 when the
+/// requester is ambiguous (callers refuse): the probing device while
+/// nothing is bound, else the sole bound function. With a second
+/// function bound or probing, charging the first function's context
+/// would hand the other function IOVAs from the wrong IOMMU domain.
 pub fn dma_token() -> u64 {
-    match ANCHOR.load(Ordering::Acquire) {
-        0 => PROBING.load(Ordering::Acquire),
-        t => t,
+    if BOUND_OVERFLOW.load(Ordering::Acquire) {
+        return 0;
+    }
+    let (bound, sole) = bound_tokens();
+    let probing = PROBING.load(Ordering::Acquire);
+    if probing != 0 {
+        return if bound == 0 || (bound == 1 && sole == probing) {
+            probing
+        } else {
+            0
+        };
+    }
+    if bound == 1 {
+        sole
+    } else {
+        0
     }
 }
 
@@ -70,6 +143,7 @@ pub fn begin_probe(token: u64) {
 /// The probe of `token` ended; a success anchors DMA when nothing does.
 pub fn end_probe(token: u64, ok: bool) {
     if ok {
+        note_bound(token);
         let _ = ANCHOR.compare_exchange(0, token, Ordering::AcqRel, Ordering::Acquire);
     }
     let _ = PROBING.compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire);

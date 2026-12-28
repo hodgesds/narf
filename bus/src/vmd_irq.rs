@@ -54,17 +54,18 @@ struct ChildVector {
 /// child vector remapped onto it.
 struct BridgeEntry {
     bridge_vector: u8,
-    children: Vec<ChildVector>,
+    children: narf_lib::tcb_arena::TcbVec<ChildVector>,
 }
 
 /// Remap state for one VMD bridge.
 struct IrqDomain {
     segment: u16,
     first_vec: u16,
-    entries: Vec<BridgeEntry>,
+    entries: narf_lib::tcb_arena::TcbVec<BridgeEntry>,
 }
 
-static IRQ_DOMAINS: IrqSafeSpinLock<Vec<IrqDomain>> = IrqSafeSpinLock::new(Vec::new());
+static IRQ_DOMAINS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<IrqDomain>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum VmdIrqError {
@@ -99,7 +100,7 @@ pub fn register_bridge_domain(
                 .iter()
                 .map(|&v| BridgeEntry {
                     bridge_vector: v,
-                    children: Vec::new(),
+                    children: narf_lib::tcb_arena::TcbVec::new(),
                 })
                 .collect(),
         });

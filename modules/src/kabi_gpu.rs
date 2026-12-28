@@ -54,7 +54,8 @@ struct Binding {
     scanout: Option<ScanoutDesc>,
 }
 
-static BINDINGS: IrqSafeSpinLock<Vec<Binding>> = IrqSafeSpinLock::new(Vec::new());
+static BINDINGS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Binding>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 /// Monotonic bind generation source. Never reused, never 0 (0 means "no
 /// bind" to callers), so a retired generation can never alias a later one.
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);

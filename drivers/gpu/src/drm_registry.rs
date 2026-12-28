@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 
-//! DRM card registry — global `Arc<dyn DrmCard>` table.
+//! DRM card registry — global card table (#5565: the registry
+//! buffers, the mode-state object and the node metadata live in
+//! the TCB arena, so a card registered from a driver domain is
+//! readable from FRAME/syscall scopes and vice versa. The
+//! `Arc<dyn DrmCard>` payload itself is the named remainder:
+//! `narf_lib::tcb_arena::TcbArc` is sized-only, so a trait-object
+//! payload cannot move until lib grows an unsized arena Arc;
+//! see `drivers/gpu/TCB_ARENA_CENSUS.md`.)
 //!
 //! Every GPU driver calls `register_drm_card` at probe success and gets
 //! back a card-index that determines the `/dev/dri/card<N>` minor number
@@ -202,7 +209,7 @@ pub trait DrmCard: Send + Sync {
 
     /// Owned, zero-on-allocate local memory of a discrete card.
     #[cfg(feature = "intel")]
-    fn intel_vram(&self) -> Option<Arc<crate::intel_gpu_vram::Vram>> {
+    fn intel_vram(&self) -> Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>> {
         None
     }
 
@@ -252,7 +259,7 @@ pub struct DrmCardEntry {
     /// Optional because the registry is also used by drivers that
     /// haven't yet built a `drm::card::Card` (early bring-up). The
     /// DRM ioctl path returns ENOTSUP for those cards.
-    pub mode_state: Option<Arc<IrqSafeSpinLock<crate::drm::card::Card>>>,
+    pub mode_state: Option<narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<crate::drm::card::Card>>>,
     /// `drm_dev_unplug`: the device is gone. Its index stays allocated (the
     /// table is indexed by position), but no new open finds it and every
     /// ioctl on an existing open fails with ENODEV.
@@ -269,16 +276,16 @@ pub struct DrmCardEntry {
 /// permission check reads back. Without a node-owned store the setxattr would
 /// land in the generic path-keyed xattr table while `acl_of_file` reads the
 /// node's own (empty) xattrs — and card0 would stay EACCES for the greeter.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct DrmNodeMetadata {
     pub uid: u32,
     pub gid: u32,
     pub perms: u16,
-    pub access_acl: Option<alloc::vec::Vec<u8>>,
+    pub access_acl: Option<narf_lib::tcb_arena::TcbVec<u8>>,
 }
 
-fn default_primary_metadata() -> Arc<IrqSafeSpinLock<DrmNodeMetadata>> {
-    Arc::new(IrqSafeSpinLock::new(DrmNodeMetadata {
+fn default_primary_metadata() -> narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<DrmNodeMetadata>> {
+    narf_lib::tcb_arena::TcbArc::new(IrqSafeSpinLock::new(DrmNodeMetadata {
         uid: 0,
         gid: 0,
         perms: 0o600,
@@ -286,8 +293,8 @@ fn default_primary_metadata() -> Arc<IrqSafeSpinLock<DrmNodeMetadata>> {
     }))
 }
 
-fn default_render_metadata() -> Arc<IrqSafeSpinLock<DrmNodeMetadata>> {
-    Arc::new(IrqSafeSpinLock::new(DrmNodeMetadata {
+fn default_render_metadata() -> narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<DrmNodeMetadata>> {
+    narf_lib::tcb_arena::TcbArc::new(IrqSafeSpinLock::new(DrmNodeMetadata {
         uid: 0,
         gid: 0,
         perms: 0o600,
@@ -296,20 +303,20 @@ fn default_render_metadata() -> Arc<IrqSafeSpinLock<DrmNodeMetadata>> {
 }
 
 struct DrmCardMetadata {
-    primary: Arc<IrqSafeSpinLock<DrmNodeMetadata>>,
-    render: Arc<IrqSafeSpinLock<DrmNodeMetadata>>,
+    primary: narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<DrmNodeMetadata>>,
+    render: narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<DrmNodeMetadata>>,
 }
 
 struct RegistryState {
-    cards: Vec<DrmCardEntry>,
-    metadata: Vec<DrmCardMetadata>,
+    cards: narf_lib::tcb_arena::TcbVec<DrmCardEntry>,
+    metadata: narf_lib::tcb_arena::TcbVec<DrmCardMetadata>,
 }
 
 impl RegistryState {
     const fn new() -> Self {
         Self {
-            cards: Vec::new(),
-            metadata: Vec::new(),
+            cards: narf_lib::tcb_arena::TcbVec::new(),
+            metadata: narf_lib::tcb_arena::TcbVec::new(),
         }
     }
 }
@@ -362,7 +369,9 @@ pub fn register_drm_card_with_state(
     g.cards.push(DrmCardEntry {
         index,
         card,
-        mode_state: Some(Arc::new(IrqSafeSpinLock::new(mode_state))),
+        mode_state: Some(narf_lib::tcb_arena::TcbArc::new(IrqSafeSpinLock::new(
+            mode_state,
+        ))),
         unplugged: false,
     });
     g.metadata.push(DrmCardMetadata {
@@ -378,7 +387,9 @@ pub fn register_drm_card_with_state(
 pub fn attach_mode_state(index: u32, mode_state: crate::drm::card::Card) -> bool {
     let mut g = REGISTRY.lock();
     if let Some(entry) = g.cards.get_mut(index as usize) {
-        entry.mode_state = Some(Arc::new(IrqSafeSpinLock::new(mode_state)));
+        entry.mode_state = Some(narf_lib::tcb_arena::TcbArc::new(IrqSafeSpinLock::new(
+            mode_state,
+        )));
         true
     } else {
         false
@@ -424,7 +435,9 @@ pub fn has_render_node(index: u32) -> bool {
 /// Look up the mode-setting state Arc for a card index. Cheap clone
 /// of an `Arc`; the caller holds the spin-lock only for the duration
 /// of one ioctl dispatch.
-pub fn mode_state(index: u32) -> Option<Arc<IrqSafeSpinLock<crate::drm::card::Card>>> {
+pub fn mode_state(
+    index: u32,
+) -> Option<narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<crate::drm::card::Card>>> {
     REGISTRY
         .lock()
         .cards
@@ -471,7 +484,7 @@ pub fn pci_id(index: u32) -> Option<(u16, u16)> {
 pub(crate) fn node_metadata(
     index: u32,
     render: bool,
-) -> Option<Arc<IrqSafeSpinLock<DrmNodeMetadata>>> {
+) -> Option<narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<DrmNodeMetadata>>> {
     REGISTRY.lock().metadata.get(index as usize).map(|entry| {
         if render {
             entry.render.clone()

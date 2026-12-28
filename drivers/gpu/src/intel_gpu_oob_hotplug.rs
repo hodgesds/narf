@@ -148,9 +148,9 @@ pub fn assign_connector_fwnodes(
 #[derive(Debug)]
 struct OobState {
     /// The connector list, from the VBT.
-    connectors: Vec<IntelConnector>,
+    connectors: narf_lib::tcb_arena::TcbVec<IntelConnector>,
     /// `connector->fwnode` per connector, once assigned.
-    fwnodes: Option<Vec<Option<Fwnode>>>,
+    fwnodes: Option<narf_lib::tcb_arena::TcbVec<Option<Fwnode>>>,
     /// `hotplug.oob_hotplug_last_state`, by port.
     last_state: u32,
     /// `hotplug.event_bits`, by port.
@@ -158,7 +158,7 @@ struct OobState {
 }
 
 static OOB: IrqSafeSpinLock<OobState> = IrqSafeSpinLock::new(OobState {
-    connectors: Vec::new(),
+    connectors: narf_lib::tcb_arena::TcbVec::new(),
     fwnodes: None,
     last_state: 0,
     event_bits: 0,
@@ -179,7 +179,7 @@ pub(crate) fn install_vbt(vbt: Option<(&Vbt, VbtPlatform)>) {
         setup_outputs(&vbt.encoders(platform))
     });
     let mut s = OOB.lock();
-    s.connectors = connectors;
+    s.connectors = connectors.into_iter().collect();
     s.fwnodes = None;
 }
 
@@ -207,8 +207,8 @@ fn ensure_assigned() {
     };
     let fwnodes = assign_connector_fwnodes(&connectors, &children, integrated.as_ref());
     let mut s = OOB.lock();
-    if s.fwnodes.is_none() && s.connectors == connectors {
-        s.fwnodes = Some(fwnodes);
+    if s.fwnodes.is_none() && s.connectors.as_slice() == connectors.as_slice() {
+        s.fwnodes = Some(fwnodes.into_iter().collect());
     }
 }
 
@@ -262,7 +262,9 @@ fn schedule_detection() {
     if HOLD_DETECTION.load(Ordering::Acquire) {
         return;
     }
-    let _ = narf_scheduler::spawn(detect());
+    // DRIVER_2: out-of-band hotplug detection reads this GPU's
+    // pins/registers under the external pass; scalar event bits.
+    let _ = narf_scheduler::spawn_in_domain(detect(), narf_lib::id::DomainId::DRIVER_2);
 }
 
 /// `i915_hotplug_work_func` for the out-of-band pins: take the event

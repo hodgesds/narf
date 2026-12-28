@@ -540,8 +540,30 @@ sudo debootstrap --arch=amd64 --variant=minbase trixie /tmp/debroot
 Dynamic Debian glibc + `systemd --version`/`--test` run on NARF under
 KVM today (with caveats around AVX-512/XSAVE and mount fstype breadth);
 this is an active bring-up area rather than a one-command flow, so treat
-it as advanced. There is **no** committed debootstrap REGEN script — you
-assemble the image yourself.
+it as advanced. There is **no** committed REGEN script for a Debian desktop
+or server — you assemble that image yourself. For one built with debootstrap
+for a single purpose, see §5.5.
+
+### 5.5 Compile Rust on NARF
+
+`verification/data/rust-on-narf/` holds a test in which NARF compiles, runs
+and tests a small crate itself. The disk has Ubuntu's gcc and the toolchain of
+`rust-toolchain.toml`, the same tools as in NARF's CI jobs:
+
+```sh
+verification/data/rust-on-narf/REGEN_rust_rootfs.sh   # debootstrap, sudo
+
+NARF_VBLK_IMG=target/narf-rust-vblk.img XTASK_QEMU_SNAPSHOT=1 \
+NARF_QEMU_MEM_MB=4096 NARF_QEMU_SMP=4 XTASK_RI_ECHO_TIMEOUT_SECS=4500 \
+  cargo narf run run-interactive --arch=x86_64 \
+    --cmd "chroot_run /bin/sh /run.sh || poweroff" \
+    --expect RUST-ON-NARF-DONE
+```
+
+`run.sh` prints `RUST-STEP <name>` before each step, and the image script runs
+it on Linux before it packs the disk. After a failure it prints what each
+thread waits for, and the guest powers off. The `rust-on-narf` workflow does
+all of this every day.
 
 ---
 

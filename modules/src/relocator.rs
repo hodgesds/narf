@@ -54,7 +54,7 @@ pub struct RelocContext<'a> {
     /// own exports are excluded — it never unloads. The loader takes a
     /// reference on each of these so a provider cannot be unloaded out from
     /// under a consumer holding a relocated pointer into its text.
-    pub deps: alloc::vec::Vec<crate::symbols::ModuleId>,
+    pub deps: narf_lib::tcb_arena::TcbVec<crate::symbols::ModuleId>,
     /// The module's `.narf_versions` table, parsed once by the loader
     /// before any relocation is applied. Every undefined symbol must
     /// have an entry here; its CRC is handed to `resolve` as the
@@ -136,7 +136,7 @@ pub struct SectionPlacement {
     /// `/sys/module/<name>/sections/` publishes Linux's real names
     /// instead of synthetic `.sec<N>` ones (#4162). Empty when the
     /// image has no usable `.shstrtab`.
-    pub name: alloc::string::String,
+    pub name: narf_lib::tcb_arena::TcbString,
     pub target_addr: u64,
     /// Section size in bytes.
     pub size: usize,

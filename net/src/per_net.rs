@@ -6,8 +6,9 @@
 //! own FIB tables, rules and addresses: how much one namespace configures costs
 //! the others no time.
 
-use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
+
+use crate::tcb_map::TcbMap;
 use alloc::vec::Vec;
 use core::ops::Deref;
 
@@ -18,13 +19,13 @@ pub(crate) struct PerNet<T> {
     initial: IrqSafeSpinLock<T>,
     /// Those of the other namespaces, made with their first entry. The lock is
     /// not held while one of them is.
-    others: IrqSafeSpinLock<BTreeMap<u64, Arc<IrqSafeSpinLock<T>>>>,
+    others: IrqSafeSpinLock<TcbMap<u64, TcbArc<IrqSafeSpinLock<T>>>>,
 }
 
 /// The `T` of one namespace.
 pub(crate) enum Table<'a, T> {
     Initial(&'a IrqSafeSpinLock<T>),
-    Other(Arc<IrqSafeSpinLock<T>>),
+    Other(TcbArc<IrqSafeSpinLock<T>>),
     /// The namespace has none.
     Empty(IrqSafeSpinLock<T>),
 }
@@ -45,7 +46,7 @@ impl<T: Default> PerNet<T> {
     pub(crate) const fn new(initial: T) -> Self {
         Self {
             initial: IrqSafeSpinLock::new(initial),
-            others: IrqSafeSpinLock::new(BTreeMap::new()),
+            others: IrqSafeSpinLock::new(TcbMap::new()),
         }
     }
 
@@ -70,14 +71,15 @@ impl<T: Default> PerNet<T> {
         let mut others = self.others.lock();
         let table = others
             .entry(net_ns_id)
-            .or_insert_with(|| Arc::new(IrqSafeSpinLock::new(T::default())));
+            .or_insert_with(|| TcbArc::new(IrqSafeSpinLock::new(T::default())));
         Table::Other(table.clone())
     }
 
     /// Run `f` on that of every namespace, one after another.
     pub(crate) fn for_each(&self, mut f: impl FnMut(&mut T)) {
         f(&mut self.initial.lock());
-        let others: Vec<Arc<IrqSafeSpinLock<T>>> = self.others.lock().values().cloned().collect();
+        let others: Vec<TcbArc<IrqSafeSpinLock<T>>> =
+            self.others.lock().values().cloned().collect();
         for table in others {
             f(&mut table.lock());
         }

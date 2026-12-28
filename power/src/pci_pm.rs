@@ -69,6 +69,7 @@ use narf_bus::pci::{PciError, SavedPciConfig};
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::device_pm::{DevicePmError, DevicePmOps, HibernationFns, PmFn};
 
@@ -293,7 +294,7 @@ pub const PCIE_RESET_READY_POLL_MS: u64 = 60_000;
 
 /// Every `PciDevPm`, for the `bus->self` / subordinate-bus walks
 /// (`pci_no_d1d2`, `skip_bus_pm`, `__pci_bus_set_current_state`).
-static PCI_DEVS: IrqSafeSpinLock<Vec<Weak<PciDevPm>>> = IrqSafeSpinLock::new(Vec::new());
+static PCI_DEVS: IrqSafeSpinLock<TcbVec<Weak<PciDevPm>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// The `PciDevPm` of `device`, if one exists.
 fn pci_dev_of(device: &BusDevice) -> Option<Arc<PciDevPm>> {
@@ -308,7 +309,7 @@ fn pci_dev_of(device: &BusDevice) -> Option<Arc<PciDevPm>> {
 pub const PME_TIMEOUT_MS: u64 = 1000;
 
 /// `pci_pme_list`: the functions whose PME is polled.
-static PME_LIST: IrqSafeSpinLock<Vec<Weak<PciDevPm>>> = IrqSafeSpinLock::new(Vec::new());
+static PME_LIST: IrqSafeSpinLock<TcbVec<Weak<PciDevPm>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// `pci_pme_work` is queued.
 static PME_WORK_QUEUED: AtomicBool = AtomicBool::new(false);
 /// Fixtures hold the poll work so it cannot race their own scan.

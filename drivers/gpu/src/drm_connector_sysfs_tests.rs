@@ -74,11 +74,15 @@ fn connector(id: u32, kind: ConnectorType, status: ConnectorStatus, encoder: u32
         connector_type_id: 1,
         status,
         encoder_id: Some(encoder),
-        modes: Vec::new(),
+        modes: narf_lib::tcb_arena::TcbVec::new(),
     }
 }
 
-fn native(connector: u32, edid: Option<Vec<u8>>, timings: Vec<DrmModeModeInfo>) -> NativeOutput {
+fn native(
+    connector: u32,
+    edid: Option<narf_lib::tcb_arena::TcbVec<u8>>,
+    timings: narf_lib::tcb_arena::TcbVec<DrmModeModeInfo>,
+) -> NativeOutput {
     NativeOutput {
         connector,
         edid,
@@ -122,7 +126,7 @@ fn fixture_card() -> Card {
         ConnectorStatus::Connected,
         20,
     );
-    dp.modes = alloc::vec![mode(1920, 1080), mode(1280, 720)];
+    dp.modes = [mode(1920, 1080), mode(1280, 720)].into_iter().collect();
     card.connectors.push(dp);
     card.connectors.push(connector(
         31,
@@ -131,17 +135,18 @@ fn fixture_card() -> Card {
         21,
     ));
     let mut edp = connector(32, ConnectorType::Edp, ConnectorStatus::Connected, 22);
-    edp.modes = alloc::vec![mode(1366, 768)];
+    edp.modes = [mode(1366, 768)].into_iter().collect();
     card.connectors.push(edp);
     let mut virt = connector(33, ConnectorType::Virtual, ConnectorStatus::Connected, 23);
-    virt.modes = alloc::vec![mode(1024, 768)];
+    virt.modes = [mode(1024, 768)].into_iter().collect();
     card.connectors.push(virt);
     card.native.push(native(
         30,
-        Some(edid_blob(0)),
-        alloc::vec![wire(1920, 1080), wire(1280, 720)],
+        Some(edid_blob(0).into_iter().collect()),
+        [wire(1920, 1080), wire(1280, 720)].into_iter().collect(),
     ));
-    card.native.push(native(31, None, Vec::new()));
+    card.native
+        .push(native(31, None, narf_lib::tcb_arena::TcbVec::new()));
     card
 }
 
@@ -173,7 +178,7 @@ impl Harness {
         self.minor.get_child(&format!("card{}-{name}", self.index))
     }
 
-    fn state(&self) -> Arc<IrqSafeSpinLock<Card>> {
+    fn state(&self) -> narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<Card>> {
         crate::drm_registry::mode_state(self.index).unwrap()
     }
 
@@ -427,7 +432,7 @@ fn smoke_drm_connector_edid_bin_read() -> TestResult {
         return TestResult::Fail("EDID read past the end or without a blob");
     }
     // A new sink EDID reads back at once.
-    h.state().lock().native[0].edid = Some(edid_blob(7));
+    h.state().lock().native[0].edid = Some(edid_blob(7).into_iter().collect());
     if dp.bin_attr_read("edid", 0, &mut buf) != Some(256) || buf[..256] != edid_blob(7)[..] {
         return TestResult::Fail("EDID not read live");
     }
@@ -593,8 +598,8 @@ fn smoke_drm_connector_hotplug_uevents() -> TestResult {
         let state = h.state();
         let mut card = state.lock();
         card.connectors[1].status = ConnectorStatus::Connected;
-        card.native[1].edid = Some(edid_blob(3));
-        card.native[1].timings = alloc::vec![wire(3840, 2160)];
+        card.native[1].edid = Some(edid_blob(3).into_iter().collect());
+        card.native[1].timings = [wire(3840, 2160)].into_iter().collect();
     }
     if !hpd_irq_event(h.index) {
         return TestResult::Fail("connect not reported");
@@ -629,7 +634,7 @@ fn smoke_drm_connector_hotplug_uevents() -> TestResult {
     {
         let state = h.state();
         let mut card = state.lock();
-        card.native[0].edid = Some(edid_blob(9));
+        card.native[0].edid = Some(edid_blob(9).into_iter().collect());
         card.connectors[2].status = ConnectorStatus::Disconnected;
     }
     let events = h.mine(reader.drain(32));
@@ -665,7 +670,7 @@ fn smoke_drm_connector_hotplug_uevents() -> TestResult {
         connector_type_id: 2,
         status: ConnectorStatus::Disconnected,
         encoder_id: None,
-        modes: Vec::new(),
+        modes: narf_lib::tcb_arena::TcbVec::new(),
     });
     if !hpd_irq_event(h.index) {
         return TestResult::Fail("connector addition not reported");
@@ -802,8 +807,8 @@ fn smoke_drm_connector_status_detect_callback() -> TestResult {
         let state = h.state();
         let mut card = state.lock();
         card.connectors[1].status = ConnectorStatus::Connected;
-        card.native[1].edid = Some(edid_blob(5));
-        card.native[1].timings = alloc::vec![wire(3840, 2160)];
+        card.native[1].edid = Some(edid_blob(5).into_iter().collect());
+        card.native[1].timings = [wire(3840, 2160)].into_iter().collect();
     }
     if hpd_irq_event(h.index)
         || card_events(&h, &mut reader).as_deref() != Some(&[][..])

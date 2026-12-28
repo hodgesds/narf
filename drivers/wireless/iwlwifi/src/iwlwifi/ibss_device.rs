@@ -441,7 +441,7 @@ impl Device {
         let now = now_ms();
         let mut output = Vec::new();
         let management = {
-            let State { hardware, ibss, .. } = &mut *state;
+            let State { hardware, ibss, .. } = state.as_mut();
             let session = ibss.as_mut().unwrap();
             for _ in 0..64 {
                 let Some(packet) = hardware.notifications.pop_front() else {
@@ -496,7 +496,7 @@ impl Device {
                     }
                     if let (Some(producer), Ok(buffer)) = (
                         &mut state.producer,
-                        super::super::runtime::dma_alloc(delivery.bytes.len()),
+                        super::super::runtime::staging_alloc(delivery.bytes.len()),
                     ) {
                         let mut frame = Frame::new(buffer, delivery.bytes.len() as u32);
                         frame.payload_mut().copy_from_slice(&delivery.bytes);

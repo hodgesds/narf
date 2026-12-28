@@ -428,6 +428,10 @@ cargo narf build efi-image
 python3 packaging/test-native-luks.py \
   --kernel target/native-uefi-x86_64/kernel.elf \
   --initramfs target/native-uefi-x86_64/initramfs.cpio
+# Repeat over NVMe with translated DMA (AMD laptop storage path):
+python3 packaging/test-native-luks.py --block-transport nvme --amd-iommu \
+  --kernel target/native-uefi-x86_64/kernel.elf \
+  --initramfs target/native-uefi-x86_64/initramfs.cpio
 ```
 
 The LUKS fixture test needs `cryptsetup`, `mke2fs`, `sfdisk`, QEMU/OVMF, and

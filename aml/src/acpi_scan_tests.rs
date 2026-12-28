@@ -120,16 +120,16 @@ fn smoke_acpi_scan_id_formats() -> TestResult {
         )?;
         check(repair_id("*pnp0c0a") == "PNP0C0A", "_HID repair")?;
         check(repair_id("**ab") == "*AB", "repair drops one asterisk")?;
-        let cls = Value::Package(alloc::vec![
+        let cls = Value::Package(crate::shared::shared_vec_of([
             Value::Integer(0x01),
             Value::Integer(0x06),
-            Value::Integer(0x01)
-        ]);
+            Value::Integer(0x01),
+        ]));
         check(class_code(&cls).as_deref() == Some("010601"), "_CLS")?;
-        let short = Value::Package(alloc::vec![
+        let short = Value::Package(crate::shared::shared_vec_of([
             Value::Integer(0x0c),
-            Value::String(String::new())
-        ]);
+            Value::String(crate::shared::SharedString::new()),
+        ]));
         check(
             class_code(&short).as_deref() == Some("0C0000"),
             "short _CLS",

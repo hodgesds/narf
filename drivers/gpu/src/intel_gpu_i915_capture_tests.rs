@@ -71,7 +71,10 @@ fn accept(
     mailbox: &Mailbox,
     gt: &mut GuCGt<Window, Arena>,
     now: u64,
-) -> (Arc<UserContext>, Arc<CompletionFence>) {
+) -> (
+    narf_lib::tcb_arena::TcbArc<UserContext>,
+    narf_lib::tcb_arena::TcbArc<CompletionFence>,
+) {
     let mut call = core::pin::pin!(file.ioctl_user(abi::GEM_EXECBUFFER2_WR, 64, user));
     assert_eq!(
         call.as_mut().poll(&mut Context::from_waker(Waker::noop())),
@@ -660,8 +663,8 @@ fn smoke_i915_capture_prime_async_cancel_and_exact_terminal_ownership() -> TestR
         .each_ref()
         .map(|export| file.drm_prime_import_file(export).unwrap());
     assert_eq!(file.drm_prime_import_file(&exported[1]), Ok(handles[1]));
-    let prior_code = Arc::new(CompletionFence::new());
-    let prior_data = Arc::new(CompletionFence::new());
+    let prior_code = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
+    let prior_data = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     reserve_gpu(&[(objects[0].clone(), true)], &prior_code).unwrap();
     reserve_gpu(&[(objects[1].clone(), true)], &prior_data).unwrap();
     let id = create(&*file, &user);
@@ -1141,7 +1144,7 @@ kernel_test_in!(
 
 struct Output {
     wire: User,
-    fences: IrqSafeSpinLock<Vec<Arc<dyn DrmFence>>>,
+    fences: SharedRegistryLock<Vec<Arc<dyn DrmFence>>>,
     fail: core::sync::atomic::AtomicBool,
 }
 impl IoctlContext for Output {
@@ -1176,7 +1179,7 @@ fn smoke_i915_capture_faultable_output_rollback_and_exact_native_fence() -> Test
     let file = RenderFile::new();
     let user = Output {
         wire: User::new(),
-        fences: IrqSafeSpinLock::new(Vec::new()),
+        fences: SharedRegistryLock::new(Vec::new()),
         fail: core::sync::atomic::AtomicBool::new(true),
     };
     let handles = make_buffers(&user.wire, |cmd| {

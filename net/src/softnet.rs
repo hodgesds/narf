@@ -22,13 +22,14 @@
 
 extern crate alloc;
 
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbDeque;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::iface::{self, NetIfaceSnapshot};
+use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::rps::NETDEV_MAX_BACKLOG;
 
 /// `dev_weight` (`net.core.dev_weight`): the waiting frames one round takes.
@@ -46,6 +47,13 @@ pub(crate) enum Entry {
     /// The Ethernet frame a tunnel device built around an inner packet
     /// ([`crate::tcp_stack::rx_handler_meta`]).
     Tunnel,
+    /// An Ethernet frame that another device passes on
+    /// ([`crate::rx_core::netif_receive_handed`]).
+    Handed {
+        meta: crate::RxMeta,
+        queue: Option<u16>,
+        pkt_type: u8,
+    },
     /// An IPv6 packet, without a link header.
     Ipv6,
     /// An IP packet an SA decapsulated on an xfrm interface that left the
@@ -57,7 +65,7 @@ pub(crate) enum Entry {
 #[derive(Debug)]
 struct Waiting {
     net_ns_id: u64,
-    ifindex: u32,
+    dev: DevUid,
     entry: Entry,
     frame: Vec<u8>,
 }
@@ -65,7 +73,7 @@ struct Waiting {
 /// `softnet_data->input_pkt_queue` of one CPU.
 #[derive(Debug)]
 struct Backlog {
-    queue: VecDeque<Waiting>,
+    queue: TcbDeque<Waiting>,
     /// `NAPI_STATE_SCHED`: a call or a task receives this queue. Only that
     /// owner clears it, under the lock and with the queue empty, so a frame
     /// queued while it is set is always received.
@@ -74,7 +82,7 @@ struct Backlog {
 
 static BACKLOG: [IrqSafeSpinLock<Backlog>; MAX_CPUS] = [const {
     IrqSafeSpinLock::new(Backlog {
-        queue: VecDeque::new(),
+        queue: TcbDeque::new(),
         draining: false,
     })
 }; MAX_CPUS];
@@ -100,7 +108,7 @@ pub(crate) fn netif_rx(dev: &NetIfaceSnapshot, mut frame: Vec<u8>, entry: Entry)
             }
             backlog.queue.push_back(Waiting {
                 net_ns_id: dev.net_ns_id,
-                ifindex: dev.ifindex,
+                dev: dev.uid,
                 entry,
                 frame,
             });
@@ -131,7 +139,8 @@ fn process_backlog(cpu: usize) -> bool {
         };
         // `flush_backlog`: a frame does not outlive its device, or follow it
         // into another namespace.
-        if let Some(dev) = iface::by_index_in(waiting.net_ns_id, waiting.ifindex) {
+        let dev = iface::lookup_uid(waiting.dev);
+        if let Some(dev) = dev.filter(|dev| dev.net_ns_id == waiting.net_ns_id) {
             deliver(&dev, &mut waiting.frame, waiting.entry);
         }
     }
@@ -179,6 +188,11 @@ fn deliver(dev: &NetIfaceSnapshot, frame: &mut [u8], entry: Entry) {
                 crate::tcp_stack::gro_flush();
             }
         }
+        Entry::Handed {
+            meta,
+            queue,
+            pkt_type,
+        } => crate::rx_core::netif_receive_handed(dev, frame, &meta, queue, pkt_type),
         Entry::Ipv6 => {
             let _ = crate::ipv6_stack::rx_frame_csum(dev.net_ns_id, &dev.name, frame, false);
         }
@@ -201,10 +215,10 @@ const DEPTH_SHARDS: usize = 64;
 /// The transmits in progress, as `(context, depth)`. Linux counts per CPU,
 /// with bottom halves off; a NARF transmit can be preempted and can move to
 /// another CPU, so the count belongs to the task that transmits.
-static XMIT_DEPTH: [IrqSafeSpinLock<Vec<(u64, u32)>>; DEPTH_SHARDS] =
-    [const { IrqSafeSpinLock::new(Vec::new()) }; DEPTH_SHARDS];
+static XMIT_DEPTH: [IrqSafeSpinLock<TcbVec<(u64, u32)>>; DEPTH_SHARDS] =
+    [const { IrqSafeSpinLock::new(TcbVec::new()) }; DEPTH_SHARDS];
 
-fn depth_shard(context: u64) -> &'static IrqSafeSpinLock<Vec<(u64, u32)>> {
+fn depth_shard(context: u64) -> &'static IrqSafeSpinLock<TcbVec<(u64, u32)>> {
     &XMIT_DEPTH[context as usize % DEPTH_SHARDS]
 }
 
@@ -364,7 +378,7 @@ mod kernel_smoke {
             let left = {
                 let mut backlog = backlog.lock();
                 if backlog.draining {
-                    VecDeque::new()
+                    TcbDeque::new()
                 } else {
                     core::mem::take(&mut backlog.queue)
                 }

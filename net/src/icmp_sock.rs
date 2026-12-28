@@ -32,6 +32,7 @@
 
 extern crate alloc;
 
+use crate::tcb_map::TcbMap;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -69,8 +70,8 @@ pub const NO_PING_GROUPS: (u32, u32) = (1, 0);
 
 /// `net.ipv4.ping_group_range` of the namespaces where it was set: the first
 /// and the last group, as the initial user namespace numbers them.
-static PING_GROUP_RANGE: IrqSafeSpinLock<BTreeMap<u64, (u32, u32)>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static PING_GROUP_RANGE: IrqSafeSpinLock<TcbMap<u64, (u32, u32)>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// `inet_get_ping_group_range_net`.
 pub fn ping_group_range(net_ns_id: u64) -> (u32, u32) {

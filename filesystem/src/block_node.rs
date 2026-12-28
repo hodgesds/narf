@@ -6,8 +6,7 @@
 //! What every node of one block device shares: its block size
 //! (`BLKBSZGET`), and which of its blocks are being written.
 
-use alloc::collections::BTreeMap;
-use alloc::string::String;
+use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -139,8 +138,8 @@ pub(crate) struct BlockNode {
     pub(crate) claims: BlockClaims,
 }
 
-static NODES: IrqSafeSpinLock<BTreeMap<String, Weak<BlockNode>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static NODES: IrqSafeSpinLock<TcbMap<ArenaString, Weak<BlockNode>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 impl BlockNode {
     /// For a device that has no name, and so no other node.
@@ -159,7 +158,7 @@ impl BlockNode {
         }
         nodes.retain(|_, node| node.strong_count() != 0);
         let node = Self::unnamed();
-        nodes.insert(String::from(name), Arc::downgrade(&node));
+        nodes.insert(ArenaString::copy_from_str(name), Arc::downgrade(&node));
         node
     }
 

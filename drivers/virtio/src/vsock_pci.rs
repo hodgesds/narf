@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: separate requester IOVAs from the owned CPU mapping.
 
 //! virtio-vsock over modern virtio-PCI transport (VirtIO 1.2 §5.10).
 //!   <https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html>
@@ -480,7 +481,7 @@ impl VirtioVsockPci {
             return None;
         }
         let mut hdr_buf = [0u8; VsockHdr::WIRE_SIZE];
-        // SAFETY: identity-mapped DMA.
+        // SAFETY: the owned coherent allocation supplies this in-bounds CPU view.
         unsafe {
             for (i, slot) in hdr_buf.iter_mut().enumerate() {
                 *slot =
@@ -494,10 +495,8 @@ impl VirtioVsockPci {
         unsafe {
             for (i, slot) in payload.iter_mut().enumerate() {
                 *slot = core::ptr::read_volatile(
-                    narf_memory::PhysAddr::new(
-                        pool_phys + slot_off + (VsockHdr::WIRE_SIZE + i) as u64,
-                    )
-                    .kernel_ptr::<u8>(),
+                    self.rx_pool
+                        .cpu_ptr_at::<u8>(slot_off + (VsockHdr::WIRE_SIZE + i) as u64),
                 );
             }
         }

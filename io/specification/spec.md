@@ -27,6 +27,13 @@ ring-buffer message transport (`ipc/`), interrupt delivery (`interrupts/`).
 
 ## 3. Public interface
 
+`GetBuffer` is a capability operation returning `Arc<DmaBuffer>` from the
+registry during `Cap::invoke`. `resolve_cap` invokes it and returns `None`
+for revoked/stale authority. The cloned owner pins CPU backing; device
+submission additionally maps a requester-owned view and retains it until
+completion.
+
+
 ```rust
 pub struct DmaBuffer<T> { pa: PhysAddr, va: VirtAddr, size: usize, _m: PhantomData<T> }
 
@@ -72,12 +79,31 @@ impl CoherentPool {
 /// `struct device` DMA facts, built by `narf_bus::dma::configure`.
 pub struct DmaDevice { /* coherence + selected pool */ }
 impl DmaDevice {
+    // Domain, device-mask and coherent-pool compatibility; does not grant
+    // capability authority or establish that a device has completed DMA.
+    pub fn can_access_buffer(&self, buffer: &DmaBuffer) -> bool;
+    pub fn alloc_coherent(&self, len: usize, domain: DomainId) -> Result<DmaBuffer, IoError>;
+    // Extra masks only narrow the negotiated coherent mask.
+    pub fn alloc_coherent_masked(&self, len: usize, domain: DomainId, mask: u64)
+        -> Result<DmaBuffer, IoError>;
+    pub fn alloc_coherent_masked_unzeroed(&self, len: usize, domain: DomainId, mask: u64)
+        -> Result<DmaBuffer, IoError>;
+    // Private requester view; keeps original backing pinned, leaving shared
+    // caller mappings untouched. Strict-unmap failure retains the owner.
+    pub fn map_buffer(&self, buffer: Arc<DmaBuffer>) -> Result<Arc<PageList>, IoError>;
+    pub fn map_pages(&self, pages: Arc<PageList>) -> Result<Arc<PageList>, IoError>;
     pub const fn coherent() -> Self;
     /// Device pool wins; else a NonCoherent device takes the default
     /// (`linux,dma-default`) pool; a Coherent device never does.
     pub fn new(c: DmaCoherence, device_pool: Option<Arc<CoherentPool>>,
                default_pool: Option<Arc<CoherentPool>>) -> Self;
     pub fn coherence(&self) -> DmaCoherence;
+    /// The device's NUMA node (Linux `dev_to_node`/`set_dev_node`):
+    /// coherent allocations, IOMMU-mapped or direct, prefer frames
+    /// on it with nearest-first fallback. Unrecorded is `None` and
+    /// prefers the allocating CPU's node — never node 0 by default.
+    pub fn with_node(self, node: usize) -> Self;
+    pub fn node(&self) -> Option<usize>;
     pub fn pool(&self) -> Option<&Arc<CoherentPool>>;
     /// `*dev->dma_mask` / `dev->coherent_dma_mask`: all-ones from
     /// `coherent()` / `new()`; `with_pci_default_masks` sets both to
@@ -111,6 +137,9 @@ pub fn dma_alloc_coherent(dev: &DmaDevice, len: usize, domain: DomainId)
 pub fn alloc_coherent_for(dev: &DmaDevice, len: usize, domain: DomainId,
                           dma_mask: u64) -> Result<DmaBuffer, IoError>;
 impl DmaBuffer {
+    /// An unmapped buffer has no device address in PerDomain mode; calling
+    /// dma_addr in that state panics rather than exposing a physical address.
+    pub fn dma_addr(&self) -> DmaAddr;
     /// Pool buffers resolve `cpu_ptr*`/`as_slice` through the pool mapping.
     pub fn is_pool_backed(&self) -> bool;
     /// Streaming maintenance, Linux `arch_sync_dma_for_device` (clean,
@@ -120,7 +149,62 @@ impl DmaBuffer {
     pub fn sync_for_device(&self, offset: usize, len: usize, dir: DmaDirection);
     pub fn sync_for_cpu(&self, offset: usize, len: usize, dir: DmaDirection);
 }
+/// CPU-only staging for block requests (Linux bio pages), without exposing a
+/// physical DMA address or preventing IOMMU initialization. Hardware consumers
+/// map the pages into their requester's domain; software devices use CPU views.
+pub fn alloc_staging(len: usize, domain: DomainId) -> Result<DmaBuffer, IoError>;
+// An explicit firmware physical-address ABI may constrain CPU backing.
+// This supplies no requester mapping or device address.
+pub fn alloc_staging_masked(len: usize, domain: DomainId, physical_mask: u64)
+    -> Result<DmaBuffer, IoError>;
 pub enum DmaDirection { Bidirectional, ToDevice, FromDevice }
+impl DmaDirection { pub const fn perms(self) -> iommu::IommuPerms; }
+impl DmaDevice {
+    /// Streaming maps carry only the direction's IOMMU permissions
+    /// (ToDevice = READ, FromDevice = WRITE); the non-`_dir` forms
+    /// are Bidirectional for payloads the device reads and writes.
+    /// Coherent allocation stays read/write (Linux iommu_dma_alloc).
+    pub fn map_sg_dir(&self, list: &mut sg::PageList, dir: DmaDirection)
+        -> Result<(), IoError>;
+    pub fn map_pages_dir(&self, list: Arc<sg::PageList>, dir: DmaDirection)
+        -> Result<Arc<sg::PageList>, IoError>;
+    pub fn map_buffer_dir(&self, buffer: Arc<DmaBuffer>, dir: DmaDirection)
+        -> Result<Arc<sg::PageList>, IoError>;
+}
+pub mod smmuv3 {
+    /// Firmware ranges only (DT iommu-map / ACPI IORT / explicit
+    /// platform registration); None refuses attach, never SID == RID.
+    pub fn sid_for(bdf: iommu::Bdf) -> Option<u32>;
+    /// Register the ACPI IORT SMMUv3 unit + its ID mappings when no
+    /// DT unit is registered (called by iommu::init on aarch64).
+    pub fn register_iort_from_acpi() -> bool;
+}
+pub mod iommu {
+    pub enum IommuMode { Disabled, Identity, PerDomain, Blocked }
+    impl IommuMode { pub const fn identity_dma_allowed(self) -> bool;
+                     pub const fn dma_blocked(self) -> bool; }
+    /// Fail-closed entry gate (Blocked or pre-init under the
+    /// default policy): configure/alloc/map/mastering refuse.
+    pub fn dma_blocked() -> bool;
+    pub fn dma_blocked_for(bdf: Bdf) -> bool;
+    pub fn bus_mastering_refused() -> bool;
+    pub fn bus_mastering_refused_for(endpoint: Option<Bdf>) -> bool;
+    pub fn pre_init_blocked() -> bool;
+    pub fn log_dma_refusal_once(what: &str);
+    /// Single-use claim, scoped to the claimant requester, letting
+    /// a probed backend (virtio-iommu, not behind itself) lift
+    /// Blocked by flipping to PerDomain; other requesters stay
+    /// refused while the claim is held.
+    pub fn claim_backend_bringup(bdf: Bdf) -> bool;
+    pub fn release_backend_bringup();
+    pub fn backend_bringup_claimant() -> Option<Bdf>;
+    pub fn identity_dma_issued() -> bool;
+    /// Per-domain entry for a probed backend (virtio-iommu) under
+    /// the boot policy: iommu=pt stays identity, and a flip after
+    /// another device holds a physical DMA address is refused.
+    pub fn enable_per_domain_if_requested(hw: &'static dyn IommuHw,
+        identity_issued_before: bool) -> PerDomainOptIn;
+}
 pub enum IoError { /* … */ NoCoherentPool, PoolRejected, MaskUnsupported }
 
 /// Bounded recycler for one hardware RX or TX queue. Construct, `prepare`,
@@ -137,6 +221,9 @@ impl DmaPool {
     /// Fresh buffers from dma_alloc_coherent(&dev, buf_len) (its coherent
     /// mask and pool) instead of alloc_coherent.
     pub fn new_for(dev: DmaDevice, buf_len: usize, domain: DomainId, cap: usize) -> Self;
+    pub fn device(&self) -> Option<&DmaDevice>;
+    // Recycle only compatible buffers: CPU label, capacity, requester,
+    // negotiated masks and required coherent pool must match.
     pub fn prepare(&self) -> bool;
     pub fn prefill(&self, n: usize) -> usize;
     pub fn try_acquire(&self) -> Option<DmaBuffer>;
@@ -193,6 +280,21 @@ pub fn register_fault_handler(dev: &BusDevice, h: IoFaultHandler);
 IOMMU: each driver gets its own IOMMU context so a malicious device
 cannot DMA outside the buffers its driver explicitly mapped.
 
+**Locking.** Per-domain map/unmap/attach/detach are claim/install:
+the IOVA range (pending/live/tearing-down/quarantined) and the
+requester attachment are claimed under the domain paging lock, and
+page-table frame allocation, registry storage growth, and every
+backend hardware wait (attach, detach, map publication, IOTLB
+invalidation) run with that lock released; leaves are installed
+from pre-allocated frames into pre-reserved storage. The DMA
+buffer/page-list registry, coherent-pool registry, group/default
+-domain registries, and dma-buf reservation/importer lists likewise
+pre-reserve their `Vec` storage outside their IRQ-safe locks and
+drop displaced entries unlocked. `alloc_coherent*` is a
+sleepable-context operation (Linux `GFP_KERNEL`); debug builds
+assert it is not called from IRQ/trap context — IRQ paths
+pre-allocate through `DmaPool`.
+
 **Non-coherent devices.** `alloc_coherent*` returns write-back RAM through
 the direct map; that is coherent only on a snooping interconnect (all
 x86_64, QEMU `virt`). Linux arm64 remaps RAM Normal-NC for a non-snooping
@@ -236,7 +338,20 @@ still owns after a timeout, a killed waiter's abandoned request — fails
 what keeps them allocated in the list itself (a bio's page references): the
 owner drops with the list, after the last command over it completed, so a
 waiter that gives up early (a killable read) can drop its future without
-freeing frames a device is still writing.
+freeing frames a device is still writing. Strict invalidation failure retains
+both the domain and the owner; it never returns those frames to reuse.
+`PageList::unmap(&mut self) -> Result<(), IoError>` permits an external
+backing owner to tear down a quiesced list before freeing its pages. An
+error requires retaining that backing, and the list must never be submitted
+again: `dma_addr` yields `None` and `is_mapped` is false. A failed unmap is
+terminal, including for Drop, so successfully released IOVAs are never retried
+after another request reuses them. Partial mapping failures retain their
+mappings for this same teardown. `iommu_model::ModelIommu` supports failing a
+selected one-based flush call to exercise mixed successful/failed retirement.
+A map timeout also poisons the list and retains its owner, even if no page
+completed mapping; `ModelIommu::set_fail_sync_map` tests publication and
+rollback timeouts on that first page.
+
 
 **Per-domain IOMMU translation** (module `iommu`, `iova`; Linux
 `iommu.c` + `dma-iommu.c` + `iova.c` + `generic_pt/fmt/{amdv1,vtdss}.h`).
@@ -289,6 +404,16 @@ impl DmaDevice { pub fn with_iommu_domain(self, d: Arc<IommuDomain>) -> Self;
                  pub fn iommu_domain(&self) -> Option<&Arc<IommuDomain>>; }
 impl DmaBuffer { pub fn iommu_domain_id(&self) -> Option<u16>; }
 ```
+
+IOVA allocation uses separate cached downward-search positions for 32-bit and
+wider windows (Linux `cached32_node` / `cached_node`). A missed fit below the
+cursor retries the complete mask-bounded window, including upper alignment
+gaps. Failed searches are cached by limit, size and alignment until a completed
+free within that window; a quarantined range never advances reuse. Thus
+page-by-page GPU mappings do not repeatedly scan the occupied prefix,
+including an exhausted PCI 32-bit
+window. A completed free moves the appropriate cursor up and invalidates failed
+searches; reservation and invalidation ordering are unchanged.
 
 In `PerDomain`, `alloc_coherent_for(dev, ..)` with a domain allocates frames
 anywhere, maps them read/write at a size-aligned top-down IOVA `<= dma_mask`
@@ -457,16 +582,34 @@ pub mod irq_remap {
   it jumps into a hibernation image): VT-d masks fault events and clears
   `IRE`; AMD-Vi `disable_units` turns each unit off (`disable_iommus`).
 
-- **Opt-in only.** `init` keeps selecting `Identity` unless the kernel
-  command line carries `iommu.passthrough=0` (Linux's switch for
-  DMA-translated default domains). Interrupt remapping is separate: on
-  AMD-Vi it enables the units in identity mode too (every DTE pass-through),
-  and the per-domain opt-in reuses that backend. VT-d DMA uses the live
+- **Translated by default, fail-closed entry.** `init` selects
+  per-domain translation unless the kernel command line opts into
+  passthrough (`iommu=pt` / `iommu=off` / `iommu.passthrough=1`;
+  `iommu.passthrough=0` is Linux's switch for DMA-translated
+  default domains). Under the default policy every failure to
+  bring a backend up — no tables, no units, dead MMIO, no
+  backend, bring-up failure, a physical DMA address already
+  handed out (`DmaAlreadyHandedOut`) — enters `Blocked`, never
+  `Identity`: bus mastering, DMA configuration, coherent
+  allocation and mapping refuse, and the boot log names the
+  `iommu=pt` escape (bring-up, a root disk behind no working
+  IOMMU). The one exit besides rebooting is a probed backend
+  (virtio-iommu) claiming the single backend bring-up window and
+  flipping to `PerDomain` (the claim exempts only that endpoint;
+  its queue buffers keep physical DMA addresses after the flip).
+  DMA entry before `init` runs is likewise refused under the
+  default policy. Entering `Blocked` also attempts hardware
+  blocking behind the software gate — AMD-Vi blocking DTEs, VT-d
+  absent-context roots with translation on (directly programmed
+  when no interrupt remapper came up), SMMUv3 abort stream tables
+  on every described unit — and logs the result; a unit that
+  cannot be programmed stays software-gated. Interrupt remapping
+  is separate: on AMD-Vi it enables the units in identity mode
+  too (every DTE pass-through), and the per-domain backend
+  reuses it. VT-d DMA uses the live
   interrupt remapper's command registers and invalidation queue.
   `frame/` initializes IOMMU hardware before the driver initcalls.
-  If a physical DMA address has already been handed out, the opt-in
-  leaves the mode at `Identity` and reports `DmaAlreadyHandedOut`.
-  Without opt-in it logs inherited AMD-Vi control and device-table-base
+  Under the passthrough opt-in it logs inherited AMD-Vi control and device-table-base
   registers for each IVRS unit before interrupt remapping touches them,
   without writes or firmware-table dereferences.
   Each diagnostic window uses the backend's checked Device mapping; it must

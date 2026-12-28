@@ -1078,14 +1078,15 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::cell::RefCell;
+    extern crate std;
+    use std::sync::Mutex;
 
     /// Register model: reads return programmed values,
     /// `CORESOFTRESET`/`CmdAct` self-clear on read (hardware
     /// completion), every write is logged.
     struct Model {
-        regs: RefCell<[u32; 0x4000]>,
-        writes: RefCell<Vec<(usize, u32)>>,
+        regs: Mutex<[u32; 0x4000]>,
+        writes: Mutex<Vec<(usize, u32)>>,
     }
 
     impl Model {
@@ -1093,13 +1094,14 @@ mod tests {
             let mut regs = [0u32; 0x4000];
             regs[regs::GSNPSID / 4] = 0x5533_310a;
             Self {
-                regs: RefCell::new(regs),
-                writes: RefCell::new(Vec::new()),
+                regs: Mutex::new(regs),
+                writes: Mutex::new(Vec::new()),
             }
         }
         fn wrote(&self, off: usize) -> Option<u32> {
             self.writes
-                .borrow()
+                .lock()
+                .expect("model lock")
                 .iter()
                 .rev()
                 .find(|(o, _)| *o == off)
@@ -1109,7 +1111,7 @@ mod tests {
 
     impl Dwc3Io for Model {
         fn read32(&self, off: usize) -> u32 {
-            let mut regs = self.regs.borrow_mut();
+            let mut regs = self.regs.lock().expect("model lock");
             let value = regs[off / 4];
             // Hardware self-clearing bits.
             if off == regs::GCTL {
@@ -1123,8 +1125,8 @@ mod tests {
             value
         }
         fn write32(&self, off: usize, val: u32) {
-            self.regs.borrow_mut()[off / 4] = val;
-            self.writes.borrow_mut().push((off, val));
+            self.regs.lock().expect("model lock")[off / 4] = val;
+            self.writes.lock().expect("model lock").push((off, val));
         }
     }
 

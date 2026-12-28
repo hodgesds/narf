@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: separate Intel CPU backing from requester DMA addresses.
 
 //! Retained fixed64x64 ARGB cursor DMA. MIT Linux b90c984d intel_cursor.c:
 //! i9xx_cursor_update_arm (CTL,POS,BASE ordering), intel_cursor_regs.h,
@@ -43,7 +44,8 @@ struct Target {
 pub(crate) struct Owner<M: DisplayAccess + Clone> {
     io: M,
     lease: Option<Lease>,
-    object: Option<Arc<GemObject>>,
+    object: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
+    dma: Option<Arc<narf_io::sg::PageList>>,
     installed: bool,
     front: Option<usize>,
     x: i32,
@@ -106,7 +108,7 @@ impl<M: DisplayAccess + Clone> Owner<M> {
             return Err(FsError::Unsupported);
         }
         let key = io.ggtt_key().ok_or(FsError::Unsupported)?;
-        let lease = Ledger::for_bar(key, bar_len)?.reserve_cursor(BYTES)?;
+        let lease = Ledger::reserve_cursor(&Ledger::for_bar(key, bar_len)?, BYTES)?;
         for page in 0..BYTES / 4096 {
             let r = GGTT_ARRAY_BASE + (lease.start / 4096 + page) * 8;
             if io.read32(r) != 0 || io.read32(r + 4) != 0 {
@@ -120,6 +122,7 @@ impl<M: DisplayAccess + Clone> Owner<M> {
             io,
             lease: Some(lease),
             object: Some(object),
+            dma: None,
             installed: false,
             front: None,
             x: 0,
@@ -214,13 +217,14 @@ impl<M: DisplayAccess + Clone> Owner<M> {
             return Err(FsError::NoDevice);
         }
         let (format, pat) = self.pte;
-        let pages: Vec<u64> = object
-            .pages()
-            .map(|phys| {
-                crate::intel_gpu_gtt::encode_display_pte(format, phys, pat)
-                    .map_err(|_| FsError::InvalidData)
-            })
-            .collect::<Result<_, _>>()?;
+        let pages: Vec<u64> =
+            crate::intel_gpu::dma::object_pages(self.io.ggtt_key(), object, &mut self.dma)?
+                .into_iter()
+                .map(|phys| {
+                    crate::intel_gpu_gtt::encode_display_pte(format, phys, pat)
+                        .map_err(|_| FsError::InvalidData)
+                })
+                .collect::<Result<_, _>>()?;
         // Before first exposure, any failure may drop an empty reservation.
         // Afterward this exact BO/VA is retained forever: no display/cursor
         // translation-cache invalidation or speculative reset is assumed.
@@ -240,7 +244,7 @@ impl<M: DisplayAccess + Clone> Owner<M> {
     pub(crate) fn stage(
         &mut self,
         profile: Profile,
-        image: Option<&Arc<GemObject>>,
+        image: Option<&narf_lib::tcb_arena::TcbArc<GemObject>>,
         replace: bool,
         position: Option<(i32, i32)>,
     ) -> Result<Vec<(u64, u32)>, FsError> {
@@ -254,7 +258,7 @@ impl<M: DisplayAccess + Clone> Owner<M> {
     pub(crate) fn stage_with(
         &mut self,
         registers: impl FnOnce(bool) -> Vec<(u64, u32)>,
-        image: Option<&Arc<GemObject>>,
+        image: Option<&narf_lib::tcb_arena::TcbArc<GemObject>>,
         replace: bool,
         position: Option<(i32, i32)>,
     ) -> Result<Vec<(u64, u32)>, FsError> {
@@ -396,6 +400,9 @@ impl<M: DisplayAccess + Clone> Drop for Owner<M> {
             }
             if let Some(object) = self.object.take() {
                 core::mem::forget(object)
+            }
+            if let Some(mapping) = self.dma.take() {
+                core::mem::forget(mapping);
             }
             core::mem::forget(self.io.clone());
         }

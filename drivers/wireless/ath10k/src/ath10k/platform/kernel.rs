@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Built-in platform: the kernel's own crates, re-exported unchanged.
 
@@ -34,7 +35,10 @@ pub mod time {
 
 /// Coherent DMA memory.
 pub mod dma {
-    pub use narf_io::{alloc_coherent, alloc_coherent_masked, DmaBuffer};
+    pub use narf_io::{alloc_coherent, alloc_coherent_masked, DmaBuffer, DmaDevice};
+    pub fn for_device(device: &narf_bus::BusDevice) -> Result<DmaDevice, narf_io::IoError> {
+        narf_bus::dma::configure_masked(device, u32::MAX.into())
+    }
     pub use narf_lib::id::DomainId;
 }
 

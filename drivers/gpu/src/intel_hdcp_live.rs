@@ -460,7 +460,8 @@ fn select(routes: Result<Vec<RouteDesc>, HdcpError>) -> Result<Option<RouteDesc>
 // ── CP_IRQ ───────────────────────────────────────────────────────────
 
 /// The sink's CP_IRQs per route key (`hdcp->cp_irq_count`).
-static CP_IRQS: IrqSafeSpinLock<Vec<(u64, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static CP_IRQS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, u32)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 fn cp_irq_count(key: u64) -> u32 {
     CP_IRQS
@@ -853,8 +854,10 @@ impl core::fmt::Debug for Slot {
     }
 }
 
-static SLOTS: IrqSafeSpinLock<Vec<Slot>> = IrqSafeSpinLock::new(Vec::new());
-static ATTACHED: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+static SLOTS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Slot>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+static ATTACHED: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<u32>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// The DRM card of the probed Intel function.
 fn card_for_bar(bar: &narf_bus::MmioRegion) -> Option<u32> {

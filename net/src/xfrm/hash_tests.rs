@@ -19,6 +19,7 @@ use super::selector::{addr_equal, Flow};
 use super::state::*;
 use super::tests::{in_ns, A, A6, B, B6, O1, O2};
 use super::uapi::*;
+use crate::iface::DevUid;
 use crate::route_tests::Numbers;
 
 macro_rules! check {
@@ -516,7 +517,7 @@ fn some_policy(n: &mut Numbers) -> (u8, Arc<XfrmPolicy>) {
     if n.below(12) == 0 {
         *pol.xdo.lock() = Some(DevOffload {
             // No device has it.
-            ifindex: u32::MAX - 1,
+            dev: DevUid::from_raw(u32::MAX - 1),
             net_ns_id: 0,
             dir: info.dir,
             ty: XFRM_DEV_OFFLOAD_PACKET,

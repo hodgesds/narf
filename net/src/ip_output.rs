@@ -31,7 +31,7 @@
 //! interface's MTU clamped to `IP_MAX_MTU`. For the same reason no route
 //! has a locked MTU, so `ip_dont_fragment` is true for every WANT socket.
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
@@ -540,8 +540,7 @@ pub struct FragStats {
     pub creates: u64,
 }
 
-static FRAG_STATS: IrqSafeSpinLock<BTreeMap<u64, FragStats>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static FRAG_STATS: IrqSafeSpinLock<TcbMap<u64, FragStats>> = IrqSafeSpinLock::new(TcbMap::new());
 
 fn bump(net_ns_id: u64, f: impl FnOnce(&mut FragStats)) {
     f(FRAG_STATS.lock().entry(net_ns_id).or_default());

@@ -66,7 +66,8 @@ static PENDING_LEVEL: crate::amdgpu_dpm_level::PendingLevel =
 static USER_PROFILE: AtomicU8 = AtomicU8::new(PowerProfile::BootupDefault as u8);
 /// The `pp_power_profile_mode` text: PMFW's tables change only through
 /// this file's writes, so it is read at publish and after each write.
-static PROFILES: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
+static PROFILES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbString> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbString::new());
 static PROFILE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static FEATURES_GENERATION: AtomicU64 = AtomicU64::new(0);
 static RUNNING: AtomicU64 = AtomicU64::new(0);
@@ -289,9 +290,9 @@ async fn umd_reference(hold: bool) {
 /// text. Caller holds [`CONTROL`].
 async fn refresh_profiles() {
     match crate::amdgpu_navi22_platform::power_profiles().await {
-        Ok(text) => *PROFILES.lock() = text,
+        Ok(text) => *PROFILES.lock() = narf_lib::tcb_arena::TcbString::copy_from_str(&text),
         Err(error) => {
-            PROFILES.lock().clear();
+            *PROFILES.lock() = narf_lib::tcb_arena::TcbString::new();
             let _ = writeln!(
                 narf_console::Writer,
                 "amdgpu: rdna2 activity monitor tables unreadable: {error:?}"
@@ -322,7 +323,7 @@ async fn apply_profile(profile: PowerProfile, params: &[i64]) -> bool {
 /// its controls.
 pub fn profiles() -> String {
     if READY.load(Ordering::Acquire) {
-        PROFILES.lock().clone()
+        String::from(PROFILES.lock().as_str())
     } else {
         String::new()
     }
@@ -381,7 +382,12 @@ enum Request {
 /// Accept a write and spawn the task that applies the oldest one.
 fn submit(request: Request) {
     CONTROLS.push(request);
-    narf_scheduler::spawn(CONTROLS.run_next(&CONTROL, apply_request));
+    // DRIVER_2 (graphics): queued level/DPM/profile/feature writes
+    // applied through this GPU's SMU owner; no escaping alloc.
+    narf_scheduler::spawn_in_domain(
+        CONTROLS.run_next(&CONTROL, apply_request),
+        narf_lib::id::DomainId::DRIVER_2,
+    );
 }
 
 /// Apply one accepted write; caller holds [`CONTROL`].

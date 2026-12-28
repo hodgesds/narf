@@ -157,8 +157,9 @@ impl FileOps for ProcPressureFile {
         POLL_OUT
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        Some(&self.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        f(&self.readiness);
+        true
     }
 }
 

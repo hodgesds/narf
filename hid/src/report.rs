@@ -25,8 +25,7 @@ use crate::descriptor::{Field, FieldFlags};
 pub enum ReportError {
     /// Buffer too short for the field's last bit.
     Short,
-    /// Field's `report_size` is 0 or > 32 — we cap at 32 because no
-    /// real HID field exceeds that, and we work in `i32`.
+    /// Field's `report_size` is 0.
     UnsupportedSize,
 }
 
@@ -36,10 +35,12 @@ pub enum ReportError {
 /// IDs (`ReportDescriptor::has_report_ids`).
 ///
 /// Sign-extension is applied iff `field.logical_min < 0`. Otherwise
-/// the value is returned as the unsigned bit pattern in `i32`.
+/// the value is returned as the unsigned bit pattern in `i32`. Of an
+/// element longer than 32 bits the first 32 are read
+/// (`hid_field_extract`).
 pub fn extract(field: &Field, body: &[u8]) -> Result<Vec<i32>, ReportError> {
     let size = field.report_size;
-    if size == 0 || size > 32 {
+    if size == 0 {
         return Err(ReportError::UnsupportedSize);
     }
     let count = field.report_count as usize;
@@ -51,7 +52,7 @@ pub fn extract(field: &Field, body: &[u8]) -> Result<Vec<i32>, ReportError> {
     let signed = field.logical_min < 0;
     for i in 0..count {
         let bit = field.bit_offset as u64 + (i as u64) * (size as u64);
-        let v = read_bits(body, bit, size as usize, signed)?;
+        let v = read_bits(body, bit, size.min(32) as usize, signed)?;
         out.push(v);
     }
     Ok(out)
@@ -66,14 +67,14 @@ pub fn extract(field: &Field, body: &[u8]) -> Result<Vec<i32>, ReportError> {
 /// `ReportDescriptor::report_body_bits` rounded up to bytes.
 pub fn pack(field: &Field, body: &mut [u8], values: &[i32]) -> Result<(), ReportError> {
     let size = field.report_size;
-    if size == 0 || size > 32 {
+    if size == 0 {
         return Err(ReportError::UnsupportedSize);
     }
     let count = field.report_count as usize;
     #[allow(clippy::needless_range_loop)]
     for i in 0..count.min(values.len()) {
         let bit = field.bit_offset as u64 + (i as u64) * (size as u64);
-        write_bits(body, bit, size as usize, values[i])?;
+        write_bits(body, bit, size.min(32) as usize, values[i])?;
     }
     Ok(())
 }

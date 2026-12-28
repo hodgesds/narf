@@ -647,7 +647,7 @@ impl Adapter {
             }
             t.qas &= !port.no_qas;
         }
-        let Ok(buf) = narf_io::dma_alloc_coherent(&self.dma, ECHO, DomainId::DRIVER_0) else {
+        let Ok(buf) = narf_io::dma_alloc_coherent(&self.dma, ECHO, DomainId::DRIVER_1) else {
             return;
         };
         let member = target & MEMBER != 0;

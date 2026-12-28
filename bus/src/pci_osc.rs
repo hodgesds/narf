@@ -106,7 +106,7 @@ impl PortsOverride {
 struct OscState {
     negotiated: bool,
     over: PortsOverride,
-    roots: Vec<RootGrant>,
+    roots: narf_lib::tcb_arena::TcbVec<RootGrant>,
 }
 
 static STATE: IrqSafeSpinLock<OscState> = IrqSafeSpinLock::new(OscState {
@@ -116,7 +116,7 @@ static STATE: IrqSafeSpinLock<OscState> = IrqSafeSpinLock::new(OscState {
         native: false,
         dpc_native: false,
     },
-    roots: Vec::new(),
+    roots: narf_lib::tcb_arena::TcbVec::new(),
 });
 
 /// Apply the `pcie_ports=` boot option.
@@ -144,7 +144,7 @@ pub fn record_root(grant: RootGrant) {
 
 /// Every recorded root grant, for diagnostics and tests.
 pub fn roots() -> Vec<RootGrant> {
-    STATE.lock().roots.clone()
+    STATE.lock().roots.iter().copied().collect()
 }
 
 /// The root whose range holds `(segment, bus)`: the narrowest match,

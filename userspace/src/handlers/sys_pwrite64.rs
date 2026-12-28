@@ -30,7 +30,7 @@ pub(crate) fn sys_pwrite64(ctx: &mut dyn TrapContext) {
     {
         use narf_filesystem::FileType;
         let ty = endpoint.ops.stat().mode.file_type;
-        if ty == FileType::Fifo || ty == FileType::Socket {
+        if ty == FileType::Fifo || ty == FileType::Socket || !endpoint.ops.positioned() {
             ctx.set_return(errno_ret(ESPIPE));
             return;
         }
@@ -59,6 +59,7 @@ pub(super) fn write_at(
     // vfs_write -> rw_verify_area: offset + count past LLONG_MAX is -EINVAL
     // (`pwrite(fd, buf, 1, INT64_MAX)`), checked on the uncapped count.
     rw_verify_area_file(endpoint.ops.as_ref(), offset, requested)?;
+    endpoint.may_write(Some(offset), requested)?;
     let count = core::cmp::min(requested, LINUX_MAX_RW_COUNT);
     if let Some(device) = endpoint.ops.message_ops() {
         return handler_sys_write::write_message(endpoint, device, count, |at, part| {
@@ -96,11 +97,10 @@ pub(super) fn write_at(
             }
         };
         // `generic_perform_write`: killable, see `killable_wait::write`.
-        let sync = crate::killable_wait::WriteSync::of_description(
-            endpoint.description.status_flags(),
-        )
-        .with_sb_flags(endpoint.description.sb_flags())
-        .with_inode_flags(endpoint.ops.inode_flags());
+        let sync =
+            crate::killable_wait::WriteSync::of_description(endpoint.description.status_flags())
+                .with_sb_flags(endpoint.description.sb_flags())
+                .with_inode_flags(endpoint.ops.inode_flags());
         let outcome = match write_step(endpoint, task, offset, &mut payload, sync) {
             Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
             Err(crate::killable_wait::Killed) => return Err(EINTR),
@@ -142,7 +142,7 @@ pub(super) fn write_at(
     }
 
     if total != 0 {
-        crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
+        endpoint.modified();
     }
     Ok(total)
 }

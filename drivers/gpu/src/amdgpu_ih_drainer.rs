@@ -211,7 +211,8 @@ pub fn start_ih_hpd(handle: &Handle) -> Result<(), StartError> {
             StartError::Unavailable
         }
     })?;
-    narf_scheduler::spawn(serve_ih_hpd(subscription));
+    // Built-in domain scoping (#4011 S4): DRIVER_2 ("graphics").
+    narf_scheduler::spawn_in_domain(serve_ih_hpd(subscription), narf_lib::id::DomainId::DRIVER_2);
     Ok(())
 }
 

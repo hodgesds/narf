@@ -150,10 +150,12 @@ pub(crate) fn int(v: u64) -> Obj {
     Obj::Value(Value::Integer(v))
 }
 pub(crate) fn pkg(items: &[Value]) -> Obj {
-    Obj::Value(Value::Package(items.to_vec()))
+    Obj::Value(Value::Package(narf_aml::shared_vec_of(
+        items.iter().cloned(),
+    )))
 }
 pub(crate) fn path(p: &str) -> Value {
-    Value::String(String::from(p))
+    Value::String(narf_aml::SharedString::from(p))
 }
 
 /// Restores `acpi_target_system_state` after a test changed it.
@@ -481,7 +483,10 @@ fn smoke_power_acpi_prw_gpe_block_device_is_not_wake_capable() -> TestResult {
             (
                 "\\_SB.PCI0.RP01._PRW",
                 pkg(&[
-                    Value::Package(alloc::vec![path("\\_SB.GPE1"), Value::Integer(5)]),
+                    Value::Package(narf_aml::shared_vec_of([
+                        path("\\_SB.GPE1"),
+                        Value::Integer(5),
+                    ])),
                     Value::Integer(3),
                     path("\\_SB.PR01"),
                 ]),
@@ -533,7 +538,7 @@ fn smoke_power_acpi_prw_gpe_block_device_is_not_wake_capable() -> TestResult {
             (
                 "\\_SB.PCI0.RP01._PRW",
                 pkg(&[
-                    Value::Package(alloc::vec![path("\\_SB.GPE1")]),
+                    Value::Package(narf_aml::shared_vec_of([path("\\_SB.GPE1")])),
                     Value::Integer(3),
                 ]),
             ),

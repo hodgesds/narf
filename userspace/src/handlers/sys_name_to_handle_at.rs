@@ -4,13 +4,13 @@
 
 #[allow(unused_imports)]
 use super::*;
+use crate::file_handle::{self, FileHandle};
+use crate::fsnotify::object::Inode;
 
 /// `name_to_handle_at(dirfd, pathname, handle, mount_id, flags)`.
 pub(crate) fn sys_name_to_handle_at(ctx: &mut dyn TrapContext) {
     const AT_EMPTY_PATH: u64 = 0x1000;
     const AT_SYMLINK_FOLLOW: u64 = 0x400;
-    const AT_HANDLE_FID: u64 = 0x200;
-    const AT_HANDLE_MNT_ID_UNIQUE: u64 = 0x001;
     const AT_HANDLE_CONNECTABLE: u64 = 0x002;
     let a = *ctx.args();
     let flags = a.arg4;
@@ -41,11 +41,7 @@ pub(crate) fn sys_name_to_handle_at(ctx: &mut dyn TrapContext) {
         }
     };
     // AT_EMPTY_PATH form: name_to_handle_at(fd, "", &handle, &mnt_id,
-    // AT_EMPTY_PATH) requests a handle for the fd itself. Callers such as
-    // systemd's cg_fd_get_cgroupid read this to obtain a cgroup's id — an
-    // 8-byte f_handle whose value is a stable per-object identifier. Return
-    // an exactly-8-byte handle: the fd's inode if the backing FS exposes one,
-    // else a stable hash of the fd's path.
+    // AT_EMPTY_PATH) requests a handle for the fd itself.
     if raw.is_empty() {
         // `user_path_at` without LOOKUP_EMPTY: `getname` refuses an empty
         // name with -ENOENT, the same as every other path syscall. (-EINVAL
@@ -69,8 +65,7 @@ pub(crate) fn sys_name_to_handle_at(ctx: &mut dyn TrapContext) {
         // `nsfs_encode_fh` carries id, type AND inode: the id alone would
         // locate the namespace, and the other two are what let the decoder
         // notice that a handle kept across a reboot now names a different
-        // one. A generic 8-byte inode handle would round-trip to a path,
-        // which a namespace does not have.
+        // one.
         #[cfg(feature = "container")]
         {
             let held = fd::with_table(task, |t| {
@@ -121,63 +116,16 @@ pub(crate) fn sys_name_to_handle_at(ctx: &mut dyn TrapContext) {
                 return;
             }
         }
-        let id: Option<u64> = fd::with_table(task, |t| t.get(dirfd).map(|e| e.ops.ino()))
-            .flatten()
-            .filter(|&i| i != 0)
-            .or_else(|| {
-                fd_path_for_task(task, dirfd).map(|p| {
-                    // FNV-1a over the fd's backing path — stable per object.
-                    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-                    for b in p.as_bytes() {
-                        h ^= *b as u64;
-                        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-                    }
-                    h
-                })
-            });
-        let id = match id {
-            Some(i) => i,
-            None => {
-                ctx.set_return(SyscallReturn::ok((-ENOENT) as u64));
-                return;
-            }
-        };
-        // handle->handle_bytes capacity check (first u32 of the caller's buf).
-        let mut cap = [0u8; 4];
-        // SAFETY: copy_from_user validates the 4-byte read.
-        if unsafe { copy_from_user(&mut cap, a.arg2) }.is_err() {
-            ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
-            return;
-        }
-        if (u32::from_ne_bytes(cap) as usize) < 8 {
-            // SAFETY: copy_to_user validates the 4-byte destination.
-            let _ = unsafe { copy_to_user(a.arg2, &8u32.to_ne_bytes()) };
-            ctx.set_return(SyscallReturn::ok((-EOVERFLOW) as u64));
-            return;
-        }
-        let kernfs = walk_empty_path(task, a.arg0 as i64).is_ok_and(|p| has_kernfs_handle(&p));
-        let handle_type = if kernfs {
-            FILEID_KERNFS
+        let named = if dirfd as i32 == AT_FDCWD {
+            walk_empty_path(task, i64::from(AT_FDCWD))
+                .map_err(|errno| -errno)
+                .and_then(|path| handle_of_path(task, &path))
         } else {
-            NARF_HANDLE_TYPE
+            fd::lookup(task, dirfd)
+                .ok_or(EBADF)
+                .and_then(|file| handle_of_file(&*file.ops, &file.description))
         };
-        let mut hdr = [0u8; 8];
-        hdr[0..4].copy_from_slice(&8u32.to_ne_bytes());
-        hdr[4..8].copy_from_slice(&handle_type.to_ne_bytes());
-        // SAFETY: copy_to_user validates the 8-byte header destination.
-        let h1 = unsafe { copy_to_user(a.arg2, &hdr) };
-        // SAFETY: copy_to_user validates the 8-byte id destination.
-        let h2 = unsafe { copy_to_user(a.arg2 + 8, &id.to_ne_bytes()) };
-        if h1.is_err() || h2.is_err() {
-            ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
-            return;
-        }
-        if a.arg3 != 0 {
-            let mount_id = crate::mqueue::fd_mount_id(task, dirfd).unwrap_or(0) as i32;
-            // SAFETY: copy_to_user validates the 4-byte destination.
-            let _ = unsafe { copy_to_user(a.arg3, &mount_id.to_ne_bytes()) };
-        }
-        ctx.set_return(SyscallReturn::ok(0));
+        ctx.set_return(give_handle(named, flags, a.arg2, a.arg3));
         return;
     }
     // Honour a real directory fd (same shape as sys_readlinkat/sys_statx):
@@ -205,121 +153,116 @@ pub(crate) fn sys_name_to_handle_at(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    let mount_id = current_mount_id_at(&path).unwrap_or(0) as i32;
-    // Dir-aware resolution (files, directories, mount roots and mount
-    // ancestors alike), carrying the object's stable inode. A dir-only
-    // node — e.g. a cgroup directory, whose children exist purely as
-    // `lookup_dir` targets — has no FileOps shape, so a file-shape
-    // resolve alone reports ENOENT for exactly the paths systemd's
-    // cg_path_get_cgroupid asks about (/sys/fs/cgroup/.../<svc>.service).
     // A failed walk reports why (ENOTDIR for a file prefix, ELOOP, EACCES),
     // as `user_path_at` does, rather than a flat ENOENT.
-    let path_ino = match stat_ino_path_dir_aware_ext(&path, path.follows(follow)) {
-        Ok((_, ino, ..)) => ino,
-        Err(error) => {
-            ctx.set_return(SyscallReturn::ok(
-                (-path_lookup_errno(&path, Some(error))) as u64,
-            ));
-            return;
-        }
+    if let Err(error) = stat_ino_path_dir_aware_ext(&path, path.follows(follow)) {
+        ctx.set_return(errno_ret(path_lookup_errno(&path, Some(error))));
+        return;
+    }
+    let named = match open_file_at(&path) {
+        Some((file, opened)) => handle_of_file(&*file, &opened),
+        None => handle_of_path(task, &path),
     };
-    // handle->handle_bytes (the caller's f_handle capacity) is the first u32.
-    let mut cap = [0u8; 4];
-    // SAFETY: copy_from_user validates the 4-byte read.
-    if unsafe { copy_from_user(&mut cap, a.arg2) }.is_err() {
-        ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
-        return;
+    ctx.set_return(give_handle(named, flags, a.arg2, a.arg3));
+}
+
+const AT_HANDLE_FID: u64 = 0x200;
+const AT_HANDLE_MNT_ID_UNIQUE: u64 = 0x001;
+
+/// What a handle is asked for.
+struct Named {
+    handle: FileHandle,
+    /// The filesystem finds the file again by it (`exportfs_can_decode_fh`).
+    can_decode: bool,
+    mount_id: u64,
+}
+
+fn decodes(superblock: &narf_filesystem::SuperActive) -> bool {
+    let fs = superblock.filesystem();
+    fs.is_some_and(|fs| file_handle::can_decode(fs.fs_type()))
+}
+
+/// The handle of the open file `file`. A pipe, a socket or a memfd is on a
+/// filesystem that has none.
+fn handle_of_file(
+    file: &dyn narf_filesystem::FileOps,
+    description: &fd::OpenFileDescription,
+) -> Result<Named, i64> {
+    let superblock = description.mount_reference().ok_or(EOPNOTSUPP)?;
+    let inode = Inode::of(file, Some(&superblock));
+    let name = description.name();
+    if let Some(name) = name.as_ref().filter(|name| name.leads_there()) {
+        file_handle::note_place(inode, &name.path);
     }
-    let cap = u32::from_ne_bytes(cap) as usize;
-    // `kernfs_encode_fh`: a handle on cgroupfs is the file's 64-bit id, however
-    // large the buffer is. Callers that ask with an empty one for the size and
-    // then read a cgroup's id depend on both.
-    if has_kernfs_handle(&path) {
-        const MAX_HANDLE_SZ: usize = 128;
-        const FILEID_INVALID: i32 = 0xff;
-        if cap > MAX_HANDLE_SZ {
-            ctx.set_return(SyscallReturn::ok((-EINVAL) as u64));
-            return;
+    Ok(Named {
+        handle: FileHandle::of(&inode),
+        can_decode: decodes(&superblock),
+        mount_id: name.and_then(|name| name.mount_id).unwrap_or(0),
+    })
+}
+
+/// The handle of what `path` leads to, itself and not what it links to.
+fn handle_of_path(task: u64, path: &str) -> Result<Named, i64> {
+    let (mount_id, _, superblock) = mount_reference_at(task, path).ok_or(EOPNOTSUPP)?;
+    let inode = crate::fsnotify::hooks::inode_at(path).ok_or(ENOENT)?;
+    file_handle::note_place(inode, path);
+    Ok(Named {
+        handle: FileHandle::of(&inode),
+        can_decode: decodes(&superblock),
+        mount_id,
+    })
+}
+
+/// `do_sys_name_to_handle`: write the handle to `to`, if it fits, and the mount id
+/// to `mount_to`.
+fn give_handle(named: Result<Named, i64>, flags: u64, to: u64, mount_to: u64) -> SyscallReturn {
+    let written = named.and_then(|named| {
+        if flags & AT_HANDLE_FID == 0 && !named.can_decode {
+            return Err(EOPNOTSUPP);
         }
-        // The header and the mount id are written even if the handle does not
-        // fit (`do_sys_name_to_handle`).
-        let fits = cap >= 8;
-        let handle_type = if fits { FILEID_KERNFS } else { FILEID_INVALID };
-        let mut handle = [0u8; 16];
-        handle[0..4].copy_from_slice(&8u32.to_ne_bytes());
-        handle[4..8].copy_from_slice(&handle_type.to_ne_bytes());
-        handle[8..16].copy_from_slice(&path_ino.to_ne_bytes());
-        let len = if fits { 16 } else { 8 };
-        // SAFETY: copy_to_user validates the destination.
-        let mut written = unsafe { copy_to_user(a.arg2, &handle[..len]) }.is_ok();
-        if a.arg3 != 0 {
-            // SAFETY: copy_to_user validates the 4-byte destination.
-            written &= unsafe { copy_to_user(a.arg3, &mount_id.to_ne_bytes()) }.is_ok();
+        let mut room = [0u8; 4];
+        // SAFETY: copy_from_user validates the 4-byte read.
+        unsafe { copy_from_user(&mut room, to) }.map_err(|_| EFAULT)?;
+        let room = u32::from_ne_bytes(room) as usize;
+        if room > file_handle::MAX_HANDLE_SZ {
+            return Err(EINVAL);
         }
-        ctx.set_return(if !written {
-            errno_ret(EFAULT)
-        } else if !fits {
-            errno_ret(EOVERFLOW)
+        let bytes = named.handle.bytes();
+        // The size and the mount id are told also if the handle does not fit.
+        let fits = bytes.len() <= room;
+        let kind = if fits {
+            named.handle.kind
         } else {
-            SyscallReturn::ok(0)
-        });
-        return;
-    }
-    // Inode-form handle: a caller advertising an exactly-8-byte f_handle
-    // (e.g. systemd's cg_path_get_cgroupid, which reads a cgroup's id from a
-    // single u64) expects the object's id, as Linux returns. Resolve the
-    // path's inode and emit an 8-byte handle. Larger capacities keep the
-    // path-carrying handle form that open_by_handle_at round-trips.
-    if cap == 8 {
-        let mut hdr = [0u8; 8];
-        hdr[0..4].copy_from_slice(&8u32.to_ne_bytes());
-        hdr[4..8].copy_from_slice(&NARF_HANDLE_TYPE.to_ne_bytes());
-        // SAFETY: copy_to_user validates the 8-byte header destination.
-        let h1 = unsafe { copy_to_user(a.arg2, &hdr) };
-        // SAFETY: copy_to_user validates the 8-byte id destination.
-        let h2 = unsafe { copy_to_user(a.arg2 + 8, &path_ino.to_ne_bytes()) };
-        if h1.is_err() || h2.is_err() {
-            ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
-            return;
+            file_handle::FILEID_INVALID
+        };
+        let mut out = alloc::vec::Vec::with_capacity(8 + bytes.len());
+        out.extend_from_slice(&(bytes.len() as u32).to_ne_bytes());
+        out.extend_from_slice(&i32::from(kind).to_ne_bytes());
+        if fits {
+            out.extend_from_slice(bytes);
         }
-        if a.arg3 != 0 {
-            // SAFETY: copy_to_user validates the 4-byte destination.
-            let _ = unsafe { copy_to_user(a.arg3, &mount_id.to_ne_bytes()) };
+        let id = named.mount_id.to_ne_bytes();
+        let short_id = (named.mount_id as i32).to_ne_bytes();
+        let id: &[u8] = if flags & AT_HANDLE_MNT_ID_UNIQUE != 0 {
+            &id
+        } else {
+            &short_id
+        };
+        // SAFETY: copy_to_user validates the destination.
+        let told_mount = mount_to == 0 || unsafe { copy_to_user(mount_to, id) }.is_ok();
+        // SAFETY: copy_to_user validates the destination.
+        let told_handle = told_mount && unsafe { copy_to_user(to, &out) }.is_ok();
+        if !told_handle {
+            return Err(EFAULT);
         }
-        ctx.set_return(SyscallReturn::ok(0));
-        return;
+        if fits {
+            Ok(())
+        } else {
+            Err(EOVERFLOW)
+        }
+    });
+    match written {
+        Ok(()) => SyscallReturn::ok(0),
+        Err(errno) => errno_ret(errno),
     }
-    // `exportfs_can_encode_fh`. LINUX-GAP: this form of the handle is the path, so
-    // there is none for a file that no path leads to.
-    if open_file_at(&path).is_some() {
-        ctx.set_return(errno_ret(EOPNOTSUPP));
-        return;
-    }
-    let needed = path.len();
-    if cap < needed {
-        // Report the required size and fail — the caller retries bigger.
-        // SAFETY: copy_to_user validates the 4-byte destination.
-        let _ = unsafe { copy_to_user(a.arg2, &(needed as u32).to_ne_bytes()) };
-        ctx.set_return(SyscallReturn::ok((-EOVERFLOW) as u64));
-        return;
-    }
-    // Write the 8-byte header { handle_bytes, handle_type } then the path.
-    let mut hdr = [0u8; 8];
-    hdr[0..4].copy_from_slice(&(needed as u32).to_ne_bytes());
-    hdr[4..8].copy_from_slice(&NARF_HANDLE_TYPE.to_ne_bytes());
-    // SAFETY: copy_to_user validates the 8-byte header destination.
-    let h1 = unsafe { copy_to_user(a.arg2, &hdr) };
-    // SAFETY: copy_to_user validates the path destination range.
-    let h2 = unsafe { copy_to_user(a.arg2 + 8, path.as_bytes()) };
-    if h1.is_err() || h2.is_err() {
-        ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
-        return;
-    }
-    // Linux exposes the visible mount's ID here. systemd compares it with
-    // the parent mount ID to verify that a bind target became a mount point.
-    if a.arg3 != 0 {
-        // SAFETY: copy_to_user validates the 4-byte destination.
-        let _ = unsafe { copy_to_user(a.arg3, &mount_id.to_ne_bytes()) };
-    }
-    ctx.set_return(SyscallReturn::ok(0));
 }

@@ -1285,7 +1285,7 @@ fn smoke_abi_signal_sigaltstack_onstack_not_stored() -> TestResult {
         const SS_ONSTACK: u32 = 1;
         const SS_DISABLE: u32 = 2;
         const SS_AUTODISARM: u32 = 1 << 31;
-        let mut stack = [0u8; MIN_SIGSTKSZ_TEST as usize];
+        let mut stack = alloc::vec![0u8; MIN_SIGSTKSZ_TEST as usize];
         let mut ss = [0u8; 24];
         ss[0..8].copy_from_slice(&(stack.as_mut_ptr() as u64).to_ne_bytes());
         ss[8..12].copy_from_slice(&(SS_ONSTACK | SS_AUTODISARM).to_ne_bytes());

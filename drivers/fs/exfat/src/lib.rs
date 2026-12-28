@@ -69,6 +69,8 @@ mod module_probe;
 mod tests;
 #[cfg(feature = "builtin")]
 mod time_tests;
+#[cfg(feature = "builtin")]
+mod unlinked_tests;
 
 narf_driver! {
     name: "exfat",

@@ -554,7 +554,7 @@ pub trait Submitter: Send + Sync {
         &'a self,
         vm: &'a VmState,
         submission: &'a Submission,
-        health: &'a Arc<crate::amdgpu_ctx::Health>,
+        health: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
         deps: &'a [Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>>;
     /// Refuse unsupported entity combinations before dependency waits or BO
@@ -623,21 +623,106 @@ pub trait Submitter: Send + Sync {
     }
 }
 
-static SUBMITTERS: IrqSafeSpinLock<Vec<(u32, Arc<dyn Submitter>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+/// A concrete submitter allocated in the TCB arena, behind the
+/// `Arc<dyn Submitter>` the registry hands out. `TcbArc` is sized-only, so
+/// the trait object itself stays a heap `Arc`; this one-word wrapper is
+/// that allocation, and the submitter object (queues, job ledger, VMID
+/// manager) lives in the arena where every domain that submits, samples
+/// fences or runs the watchdog can reach it.
+struct ArenaSubmitter<T>(narf_lib::tcb_arena::TcbArc<T>);
+
+impl<T: Submitter> Submitter for ArenaSubmitter<T> {
+    fn submit<'a>(
+        &'a self,
+        vm: &'a VmState,
+        submission: &'a Submission,
+        health: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
+        deps: &'a [Arc<dyn narf_filesystem::DrmFence>],
+    ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
+        self.0.submit(vm, submission, health, deps)
+    }
+    fn validate_submission(&self, submission: &Submission) -> Result<(), FsError> {
+        self.0.validate_submission(submission)
+    }
+    fn signalled(&self, ticket: u64) -> bool {
+        self.0.signalled(ticket)
+    }
+    fn scheduled(&self, ticket: u64) -> bool {
+        self.0.scheduled(ticket)
+    }
+    fn retired(&self, ticket: u64) -> bool {
+        self.0.retired(ticket)
+    }
+    fn gone(&self, ticket: u64) -> bool {
+        self.0.gone(ticket)
+    }
+    fn error(&self, ticket: u64) -> Option<FsError> {
+        self.0.error(ticket)
+    }
+    fn signal_time(&self, ticket: u64) -> Option<u64> {
+        self.0.signal_time(ticket)
+    }
+    fn ring_for(&self, ip_type: u32, ip_instance: u32, ring: u32) -> Option<u32> {
+        self.0.ring_for(ip_type, ip_instance, ring)
+    }
+    fn max_ibs(&self, ring: u32) -> u32 {
+        self.0.max_ibs(ring)
+    }
+    fn wait(
+        &self,
+        seq: u64,
+        deadline_ns: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, FsError>> + Send + '_>> {
+        self.0.wait(seq, deadline_ns)
+    }
+    fn resetting(&self) -> bool {
+        self.0.resetting()
+    }
+}
+
+/// Registered submitters by card, with the concrete object's identity
+/// (its data address) so a watchdog holding the arena object can tell
+/// whether it is still the registered one.
+type SubmitterEntry = (u32, Arc<dyn Submitter>, usize);
+static SUBMITTERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<SubmitterEntry>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Let DRM card `card`'s clients submit through `submitter`.
 pub fn register_submitter(card: u32, submitter: Arc<dyn Submitter>) {
+    let identity = Arc::as_ptr(&submitter) as *const () as usize;
     let mut s = SUBMITTERS.lock();
-    s.retain(|(c, _)| *c != card);
-    s.push((card, submitter));
+    s.retain(|(c, _, _)| *c != card);
+    s.push((card, submitter, identity));
     // A new engine numbers its own jobs.
     ISSUED.lock().retain(|(c, _, _)| *c != card);
 }
 
+/// [`register_submitter`] for a concrete submitter allocated in the TCB
+/// arena (see [`ArenaSubmitter`]).
+pub fn register_submitter_arena<T: Submitter + 'static>(
+    card: u32,
+    submitter: narf_lib::tcb_arena::TcbArc<T>,
+) {
+    let identity = &*submitter as *const T as usize;
+    let wrapped: Arc<dyn Submitter> = Arc::new(ArenaSubmitter(submitter));
+    let mut s = SUBMITTERS.lock();
+    s.retain(|(c, _, _)| *c != card);
+    s.push((card, wrapped, identity));
+    ISSUED.lock().retain(|(c, _, _)| *c != card);
+}
+
+/// Whether `submitter` is still card `card`'s registered engine.
+pub(crate) fn submitter_is<T>(card: u32, submitter: &narf_lib::tcb_arena::TcbArc<T>) -> bool {
+    let identity = &**submitter as *const T as usize;
+    SUBMITTERS
+        .lock()
+        .iter()
+        .any(|(c, _, id)| *c == card && *id == identity)
+}
+
 /// Stop accepting submissions for DRM card `card`.
 pub fn unregister_submitter(card: u32) {
-    SUBMITTERS.lock().retain(|(c, _)| *c != card);
+    SUBMITTERS.lock().retain(|(c, _, _)| *c != card);
     ISSUED.lock().retain(|(c, _, _)| *c != card);
 }
 
@@ -645,8 +730,8 @@ pub(crate) fn submitter(card: u32) -> Option<Arc<dyn Submitter>> {
     SUBMITTERS
         .lock()
         .iter()
-        .find(|(c, _)| *c == card)
-        .map(|(_, s)| s.clone())
+        .find(|(c, _, _)| *c == card)
+        .map(|(_, s, _)| s.clone())
 }
 
 /// Whether a reset that keeps VRAM is about to replace `card`'s engine
@@ -678,7 +763,7 @@ pub(crate) struct QueuedJob {
     pub order: Option<LaneOrder>,
     pub vm: VmState,
     pub submission: Submission,
-    pub health: Arc<crate::amdgpu_ctx::Health>,
+    pub health: narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
     pub deps: Vec<Arc<dyn narf_filesystem::DrmFence>>,
     pub ticket: u64,
 }
@@ -698,7 +783,7 @@ mod queue;
 pub(crate) use queue::{serve_queue, LaneOrder, LaneTails, SchedJob, SubmitQueue};
 
 impl SchedJob for QueuedJob {
-    fn health(&self) -> &Arc<crate::amdgpu_ctx::Health> {
+    fn health(&self) -> &narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health> {
         &self.health
     }
     fn deps(&self) -> &[Arc<dyn narf_filesystem::DrmFence>] {
@@ -737,7 +822,8 @@ pub(crate) fn elide_ordered_deps(
 
 /// The last ticket each (card, ring) handed out — `centity->sequence - 1`,
 /// kept per ring rather than per context entity (tickets are per ring).
-static ISSUED: IrqSafeSpinLock<Vec<(u32, u32, u64)>> = IrqSafeSpinLock::new(Vec::new());
+static ISSUED: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u32, u32, u64)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 fn note_issued(card: u32, ticket: u64) {
     let ring = (ticket >> 32) as u32;
@@ -921,32 +1007,49 @@ impl narf_filesystem::DrmFence for JobFence {
         self: Arc<Self>,
         deadline_ns: u64,
     ) -> Option<narf_filesystem::FsFuture<'static, bool>> {
-        crate::drm::syncobj::DmaFence::completion_hint(self, deadline_ns)
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { crate::drm::syncobj::DmaFence::completion_hint(self, deadline_ns) };
+        __inner.map(|__fut| {
+            narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __fut)
+        })
     }
 
     fn is_signalled(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.engine.signalled(self.seq)
     }
     fn is_submit_ready(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.engine.scheduled(self.seq)
     }
     fn wait(&self, timeout_ms: u64) -> bool {
         crate::drm::syncobj::DmaFence::wait(self, timeout_ms.saturating_mul(1_000_000))
     }
     fn context(&self) -> Option<u64> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.timeline
     }
     fn seqno(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.seq
     }
     fn driver_name(&self) -> &str {
         "amdgpu"
     }
     fn owner(&self) -> Option<u64> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Some(self.owner)
     }
     /// `dma_fence.timestamp`: when the engine saw the job complete.
     fn timestamp_ns(&self) -> Option<u64> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.engine.signal_time(self.seq)
     }
 }
@@ -955,6 +1058,8 @@ impl narf_filesystem::DrmFence for JobFence {
 struct Scheduled(Arc<JobFence>);
 impl narf_filesystem::DrmFence for Scheduled {
     fn is_signalled(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.0.engine.scheduled(self.0.seq)
     }
     fn wait(&self, timeout_ms: u64) -> bool {
@@ -986,7 +1091,9 @@ impl narf_filesystem::DrmFence for Scheduled {
 /// Memory a running job may still reach, freed once its card's engine
 /// completes every ticket it waits for.
 type Held = Box<dyn core::any::Any + Send + Sync>;
-static DEFERRED: IrqSafeSpinLock<Vec<(u32, Vec<u64>, Held)>> = IrqSafeSpinLock::new(Vec::new());
+static DEFERRED: IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<(u32, narf_lib::tcb_arena::TcbVec<u64>, Held)>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 // A hold can be registered after its ticket completed, including from
 // another CPU. Let native reapers cheaply detect that case on a cache hit.
@@ -1000,7 +1107,7 @@ pub(crate) fn deferred_registrations() -> u64 {
 /// Keep `held` until DRM card `card`'s engine completes all of `tickets`.
 pub fn defer_until(card: u32, tickets: Vec<u64>, held: Held) {
     let mut deferred = DEFERRED.lock();
-    deferred.push((card, tickets, held));
+    deferred.push((card, tickets.into_iter().collect(), held));
     DEFERRED_REGISTRATIONS.fetch_add(1, core::sync::atomic::Ordering::Release);
 }
 
@@ -1273,7 +1380,7 @@ fn syncs_to(owner: Option<u64>, own: u64, explicit: bool) -> bool {
 async fn admit_submission<'a>(
     card: u32,
     vm: &VmState,
-    objects: &[&'a Arc<crate::amdgpu_gem::GemObject>],
+    objects: &[&'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>],
     started: u64,
 ) -> Result<SubmissionAdmission<'a>, FsError> {
     let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(5000);
@@ -1436,7 +1543,7 @@ async fn dispatch_on(
     // amdgpu_cs_parser_bos: a BO list handle, or the BO_HANDLES chunk, not
     // both (EINVAL); an unknown list is ENOENT. Every listed BO is one this
     // open holds (ENOENT). LINUX-GAP: the list sets no residency.
-    let listed: Vec<Arc<crate::amdgpu_gem::GemObject>> =
+    let listed: Vec<narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>> =
         match (&submission.bo_handles, bo_list_handle) {
             (Some(_), h) if h != 0 => return Err(FsError::InvalidData),
             (Some(handles), _) => handles
@@ -1447,7 +1554,10 @@ async fn dispatch_on(
             (None, h) => open.bo_lists.get(h)?.as_ref().clone(),
         };
     // amdgpu_cs_p2_syncobj_out / _timeline_signal: unknown handles EINVAL.
-    let out: Vec<(Arc<crate::drm::syncobj::SyncObjCore>, u64)> = {
+    let out: Vec<(
+        narf_lib::tcb_arena::TcbArc<crate::drm::syncobj::SyncObjCore>,
+        u64,
+    )> = {
         let table = open.syncobjs.lock();
         submission
             .out_syncobjs
@@ -1526,7 +1636,7 @@ async fn dispatch_on(
                 return Err(FsError::InvalidData);
             }
             submission.fence_buffer = Some(crate::amdgpu_gart::FenceBuffer::new(
-                object.mapping(),
+                crate::amdgpu_gem::GemObject::mapping(&object),
                 u64::from(offset),
             ));
             Some(object)
@@ -1551,7 +1661,7 @@ async fn dispatch_on(
     // reservation. The listed BOs and the user fence BO receive the job's
     // write fence. AMDGPU_SYNC_NE_OWNER skips this VM's own job fences.
     let own = vm.owner();
-    let locked: Vec<&Arc<crate::amdgpu_gem::GemObject>> =
+    let locked: Vec<&narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>> =
         listed.iter().chain(user_fence.as_ref()).collect();
     // Hold admission from the final fence check through queue publication,
     // note_job and reservation-fence attachment so a relocator sees the job.

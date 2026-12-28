@@ -113,6 +113,12 @@ pub fn cpu_bring_up(
     {
         return Err(HotPlugError::Busy);
     }
+    // Prepare the CPU's queues, workqueue pools and timer bases
+    // before publishing it online: once online, wakes and work can
+    // be routed here from atomic context, where none of that may
+    // allocate. Idempotent; also covers a CPU that was started by
+    // boot without this call and is only now being recorded.
+    crate::prepare_cpu(id as usize);
     if ONLINE_MASK.set(id as usize, Ordering::AcqRel) {
         Err(HotPlugError::NoChange)
     } else {
@@ -256,8 +262,8 @@ pub struct PhysicalHooks {
     pub restart: unsafe fn(u32) -> bool,
 }
 
-static PHYSICAL: narf_lib::sync::IrqSafeSpinLock<Option<PhysicalHooks>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static PHYSICAL: narf_lib::sync::SharedRegistryLock<Option<PhysicalHooks>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// Install the architecture's stop and restart.
 pub fn set_physical_hooks(hooks: PhysicalHooks) {

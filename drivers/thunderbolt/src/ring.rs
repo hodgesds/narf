@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! USB4 NHI ring zero. Register/descriptor layout: Linux nhi_regs.h and
 //! nhi.c. Control packets are raw 256-byte frames, including CRC32C.
@@ -12,7 +13,7 @@ use core::{
 use narf_bus::{BusDevice, BusDeviceCap, MmioRegion, MsixTable};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
 use narf_interrupts::{dispatch, vector};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 
 const COUNT: usize = 16;
@@ -94,6 +95,7 @@ impl Drop for IrqRoute {
 
 #[derive(Debug)]
 pub(crate) struct Ring {
+    dma: narf_io::DmaDevice,
     bar: MmioRegion,
     hops: u16,
     intel: bool,
@@ -110,17 +112,34 @@ pub(crate) struct Ring {
 impl Ring {
     /// # Safety
     /// Caller exclusively owns the NHI and has negotiated native USB4 control.
+    #[cfg(any(test, feature = "kernel-test"))]
     pub unsafe fn new(bar: MmioRegion, hops: u16, intel: bool) -> Result<Self, Error> {
+        // SAFETY: The caller supplies exclusive NHI ownership and native control;
+        // the register-model constructor uses the test DMA context.
+        unsafe { Self::new_for(narf_io::DmaDevice::coherent(), bar, hops, intel) }
+    }
+
+    /// # Safety
+    /// The caller exclusively owns this requester's native NHI.
+    pub unsafe fn new_for(
+        dma: narf_io::DmaDevice,
+        bar: MmioRegion,
+        hops: u16,
+        intel: bool,
+    ) -> Result<Self, Error> {
         // USB4 implementations use a small hop count; bound all bitmap and
         // vector banks by the documented MMIO aperture, including bad devices.
         if hops == 0 || hops > 256 || bar.len < 0x39948 {
             return Err(Error::Invalid);
         }
-        let descriptors =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| Error::Allocation)?;
-        let buffers =
-            alloc_coherent(2 * COUNT * FRAME, DomainId::DRIVER_0).map_err(|_| Error::Allocation)?;
+        let descriptors = dma
+            .alloc_coherent(4096, DomainId::HOST)
+            .map_err(|_| Error::Allocation)?;
+        let buffers = dma
+            .alloc_coherent(2 * COUNT * FRAME, DomainId::HOST)
+            .map_err(|_| Error::Allocation)?;
         Ok(Self {
+            dma,
             bar,
             hops,
             intel,
@@ -145,6 +164,9 @@ impl Ring {
         self.bar
     }
     /// The NHI's hop count, bounding data-ring HopIDs.
+    pub(crate) fn dma(&self) -> &narf_io::DmaDevice {
+        &self.dma
+    }
     pub(crate) fn hops(&self) -> u16 {
         self.hops
     }
@@ -208,11 +230,14 @@ impl Ring {
             intel: self.intel,
             pending: AtomicBool::new(false),
         });
-        dispatch::install_handler_named(
+        // Declared HOST (#4011 S4): the handler acks the NHI
+        // whose control ring labels HOST.
+        dispatch::install_handler_named_domain(
             vector,
             "usb4-ring0",
             Arc::as_ptr(&state) as u64,
             interrupt,
+            narf_lib::id::DomainId::HOST.raw(),
         );
         let mut route = IrqRoute {
             vector,

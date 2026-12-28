@@ -12,7 +12,7 @@
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 const UNKNOWN: u8 = 0;
 const ABSENT: u8 = 1;
@@ -27,7 +27,7 @@ struct Clock {
     mask: AtomicU64,
     irq_total: AtomicU64,
     irq_sequence: AtomicU64,
-    init: IrqSafeSpinLock<()>,
+    init: SharedRegistryLock<()>,
 }
 
 static CLOCKS: [Clock; MAX_CPUS] = [const {
@@ -36,7 +36,7 @@ static CLOCKS: [Clock; MAX_CPUS] = [const {
         mask: AtomicU64::new(0),
         irq_total: AtomicU64::new(0),
         irq_sequence: AtomicU64::new(0),
-        init: IrqSafeSpinLock::new(()),
+        init: SharedRegistryLock::new(()),
     }
 }; MAX_CPUS];
 

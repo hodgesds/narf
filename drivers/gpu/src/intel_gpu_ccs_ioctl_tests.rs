@@ -103,7 +103,7 @@ fn smoke_intel_ccs_primary_commits_through_the_presenter() -> TestResult {
     }
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(SharedRegistryLock::new(Default::default()));
     request(&cpu, ccs, 0, 0, NONBLOCK, None);
     let first = submit(&queue, &cpu, &events);
     let p = MockPlatform::new();
@@ -172,7 +172,7 @@ fn smoke_intel_ccs_panned_primary_takes_linux_offsets() -> TestResult {
     };
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(SharedRegistryLock::new(Default::default()));
     request(&cpu, ccs, 160, 0, NONBLOCK, None);
     let first = submit(&queue, &cpu, &events);
     let p = MockPlatform::new();

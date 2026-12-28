@@ -31,14 +31,22 @@
 //     scheduler; `SCHED_FLAG_DL_OVERRUN` records a pending overrun
 //     there (SIGXCPU delivery is not wired yet).
 
-static SCHED_UPDATES: narf_lib::sync::IrqSafeSpinLock<()> = narf_lib::sync::IrqSafeSpinLock::new(());
-static USER_SCHEDULING_AUTHORITY: narf_lib::sync::IrqSafeSpinLock<Option<alloc::sync::Arc<narf_scheduler::UserSchedulingAuthority>>> = narf_lib::sync::IrqSafeSpinLock::new(None);
+static SCHED_UPDATES: narf_lib::sync::IrqSafeSpinLock<()> =
+    narf_lib::sync::IrqSafeSpinLock::new(());
+static USER_SCHEDULING_AUTHORITY: narf_lib::sync::IrqSafeSpinLock<
+    Option<narf_lib::tcb_arena::TcbArc<narf_scheduler::UserSchedulingAuthority>>,
+> = narf_lib::sync::IrqSafeSpinLock::new(None);
 
 /// Trusted boot delegates existing CPU grants explicitly to the compatibility
 /// service. The setter never creates a capability or replaces these grants.
-pub fn install_user_scheduling_authority(authority: alloc::sync::Arc<narf_scheduler::UserSchedulingAuthority>) {
+pub fn install_user_scheduling_authority(
+    authority: narf_lib::tcb_arena::TcbArc<narf_scheduler::UserSchedulingAuthority>,
+) {
     let mut installed = USER_SCHEDULING_AUTHORITY.lock();
-    assert!(installed.is_none(), "user scheduling authority installed twice");
+    assert!(
+        installed.is_none(),
+        "user scheduling authority installed twice"
+    );
     *installed = Some(authority);
 }
 
@@ -46,7 +54,12 @@ fn apply_user_scheduling(task: u64, state: &SchedState, nice: i32) -> Result<(),
     apply_user_scheduling_from(task, state, nice, None)
 }
 
-fn apply_user_scheduling_from(task: u64, state: &SchedState, nice: i32, parent: Option<u64>) -> Result<(), i64> {
+fn apply_user_scheduling_from(
+    task: u64,
+    state: &SchedState,
+    nice: i32,
+    parent: Option<u64>,
+) -> Result<(), i64> {
     use narf_scheduler::{TaskId, UserPolicy, UserScheduling, UserSchedulingError};
     let id = TaskId(task);
     let policy = match state.policy {
@@ -843,9 +856,15 @@ fn sched_setscheduler_locked(task: u64, attr: &SchedAttr) -> Result<(), i64> {
             };
         }
     }
-    let nice = if fair_policy(policy) { attr.nice } else { read_nice(task) };
+    let nice = if fair_policy(policy) {
+        attr.nice
+    } else {
+        read_nice(task)
+    };
     apply_user_scheduling(task, &next, nice)?;
-    if fair_policy(policy) { let _ = write_nice_raw(task, nice); }
+    if fair_policy(policy) {
+        let _ = write_nice_raw(task, nice);
+    }
     write_sched_state(task, next);
     Ok(())
 }
@@ -947,8 +966,12 @@ fn sched_fork(parent: u64, child: u64) {
     // explicitly delegated per-CPU grants and inherits before it can run.
     apply_user_scheduling_from(child, &st, nice, Some(parent))
         .expect("registered fork child must inherit its parent's scheduling grant");
-    if st != SchedState::DEFAULT { write_sched_state(child, st); }
-    if nice != 0 { let _ = write_nice_raw(child, nice); }
+    if st != SchedState::DEFAULT {
+        write_sched_state(child, st);
+    }
+    if nice != 0 {
+        let _ = write_nice_raw(child, nice);
+    }
 }
 
 /// An exec by the thread `from` goes on as the task `to`: same policy, priority

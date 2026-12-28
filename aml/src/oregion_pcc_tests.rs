@@ -14,9 +14,10 @@
 use super::*;
 use crate::Value;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 
 /// (subspace, buffer the handler got).
-static CALLS: IrqSafeSpinLock<Vec<(u64, Vec<u8>)>> = IrqSafeSpinLock::new(Vec::new());
+static CALLS: SharedRegistryLock<Vec<(u64, Vec<u8>)>> = SharedRegistryLock::new(Vec::new());
 
 /// A platform that doubles DAT0 into DAT1 and sets the complete flag.
 fn pcc(region: &OpRegionInfo, buffer: &mut [u8]) -> Result<(), FieldAccessError> {

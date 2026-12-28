@@ -25,10 +25,9 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use narf_aml::Value;
+use narf_aml::{SharedString, Value};
 use narf_filesystem::sysfs::{get_or_create_child, get_root, kobject_add_writable_attr, Kobject};
 use narf_filesystem::{wait_sync, FsError};
 use narf_lib::mutex::{Mutex, MutexGuard};
@@ -64,7 +63,7 @@ trait Dsm: Send + Sync {
 }
 
 /// [`Dsm`] of the ACPI device at this path.
-struct AmlDsm(String);
+struct AmlDsm(SharedString);
 
 impl Dsm for AmlDsm {
     fn evaluate(&self, function: u64, argument: Value) -> Option<Value> {
@@ -76,7 +75,7 @@ impl Dsm for AmlDsm {
 /// answers with the functions that exist, as an integer or as up to eight
 /// bytes.
 fn check_dsm(dsm: &dyn Dsm) -> bool {
-    let mask = match dsm.evaluate(0, Value::Package(Vec::new())) {
+    let mask = match dsm.evaluate(0, Value::Package(narf_aml::shared_vec())) {
         Some(Value::Integer(mask)) => mask,
         Some(Value::Buffer(bytes)) => (bytes.iter().take(8).enumerate())
             .fold(0, |mask, (i, &byte)| mask | (u64::from(byte) << (i * 8))),
@@ -223,6 +222,7 @@ pub fn probe_all() -> narf_init::InitResult {
 #[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
 
@@ -270,7 +270,7 @@ mod tests {
     /// The probe sets the mode of the module parameter, and refuses a device
     /// without the function or a word that is no mode.
     fn smoke_amd_x3d_probe() -> TestResult {
-        let fw = Firmware::new(Value::Buffer(alloc::vec![0b11]));
+        let fw = Firmware::new(Value::Buffer(narf_aml::shared_vec_of([0b11])));
         let Ok(data) = probe(&fw, "cache") else {
             return TestResult::Fail("the device did not bind");
         };
@@ -281,10 +281,10 @@ mod tests {
             return TestResult::Fail("an unknown mode was accepted");
         }
         for functions in [
-            Value::Buffer(alloc::vec![0b01]),
-            Value::Buffer(alloc::vec![0b10]),
-            Value::Buffer(Vec::new()),
-            Value::Package(Vec::new()),
+            Value::Buffer(narf_aml::shared_vec_of([0b01])),
+            Value::Buffer(narf_aml::shared_vec_of([0b10])),
+            Value::Buffer(narf_aml::shared_vec()),
+            Value::Package(narf_aml::shared_vec()),
         ] {
             if probe(&Firmware::new(functions), "cache").err() != Some(ENODEV) {
                 return TestResult::Fail("a _DSM without the function was accepted");
@@ -300,7 +300,7 @@ mod tests {
     /// `amd_x3d_mode` reads the mode in force and a write changes it; a call
     /// that fails keeps the old one, and a resume sets it again.
     fn smoke_amd_x3d_mode_attribute() -> TestResult {
-        let fw = Firmware::new(Value::Buffer(alloc::vec![0b11, 0]));
+        let fw = Firmware::new(Value::Buffer(narf_aml::shared_vec_of([0b11, 0])));
         let Ok(data) = probe(&fw, "frequency") else {
             return TestResult::Fail("the device did not bind");
         };

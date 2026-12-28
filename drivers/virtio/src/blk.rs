@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! narf-drivers-virtio — virtio-blk device driver.
 //!
@@ -21,6 +22,7 @@
 //! drive completion from a pump task instead of an IRQ.
 
 use alloc::collections::BTreeMap;
+use alloc::{sync::Arc, vec::Vec};
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
@@ -40,7 +42,7 @@ use narf_block::{
 };
 use narf_bus::{BusDevice, BusDeviceCap, MsixTable};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent, DmaBuffer, GetPhysAddr};
+use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -51,6 +53,7 @@ const REQUEST_QUEUE: u16 = 0;
 /// A VirtIO block device.
 #[derive(Debug)]
 pub struct VirtioBlkDevice {
+    dma: DmaDevice,
     mmio: VirtioMmioDevice,
     /// Shared state between submit and completion.
     inner: IrqSafeSpinLock<Option<VirtioBlkInner>>,
@@ -103,6 +106,7 @@ struct InFlightRequest {
     waker: Option<Waker>,
     /// Index in the DmaPool for header and status.
     pool_idx: usize,
+    _mapping: Arc<narf_io::sg::PageList>,
 }
 
 #[derive(Debug)]
@@ -176,8 +180,14 @@ impl DmaPool {
 impl VirtioBlkDevice {
     /// Create a new VirtIO block device from a probed transport.
     pub fn new(mmio: VirtioMmioDevice) -> Self {
+        Self::new_for(mmio, DmaDevice::coherent())
+    }
+
+    /// Construct with the firmware-described MMIO requester's DMA context.
+    pub fn new_for(mmio: VirtioMmioDevice, dma: DmaDevice) -> Self {
         Self {
             mmio,
+            dma,
             inner: IrqSafeSpinLock::new(None),
             queue_buf: None,
             pool: None,
@@ -194,8 +204,11 @@ impl VirtioBlkDevice {
     /// correctly mapped virtio-blk MMIO register window (a real virtio-blk
     /// device probed via [`VirtioMmioDevice`]); this function performs the
     /// device reset/feature-negotiation handshake and programs queue base
-    /// addresses by writing to those registers. `domain` must be a valid IOMMU
-    /// domain for the DMA allocations. Calling this with bogus MMIO or while
+    /// addresses by writing to those registers. `domain` is the CPU
+    /// domain label for the DMA allocations; a virtio-blk device is
+    /// block family, so callers pass `DomainId::DRIVER_1` (as the
+    /// PCI path and the `virtio_blk` module's `target_domain:
+    /// "block"` do). Calling this with bogus MMIO or while
     /// another agent drives the same device is undefined behaviour.
     pub unsafe fn init(&mut self, domain: DomainId) -> Result<(), VirtioError> {
         // 1. Reset device and wait for the reset to complete
@@ -257,7 +270,10 @@ impl VirtioBlkDevice {
         self.mmio
             .write_u32(VirtioMmioDevice::REG_QUEUE_NUM, queue_size as u32);
 
-        let q_buf = alloc_coherent(4096, domain).map_err(|_| VirtioError::NoMemory)?;
+        let q_buf = self
+            .dma
+            .alloc_coherent(4096, domain)
+            .map_err(|_| VirtioError::NoMemory)?;
         let q_ptr = q_buf.dma_addr().raw();
 
         let layout = VirtqueueLayout::new(queue_size, q_ptr).ok_or(VirtioError::QueueTooLarge)?;
@@ -298,7 +314,10 @@ impl VirtioBlkDevice {
                 | VIRTIO_STATUS_DRIVER_OK,
         );
 
-        let p_buf = alloc_coherent(4096, domain).map_err(|_| VirtioError::NoMemory)?;
+        let p_buf = self
+            .dma
+            .alloc_coherent(4096, domain)
+            .map_err(|_| VirtioError::NoMemory)?;
         self.pool = Some(DmaPool::new(p_buf));
         self.queue_buf = Some(q_buf);
         // SAFETY: `layout` was just produced by VirtqueueLayout::new over
@@ -388,7 +407,13 @@ impl VirtioBlkDevice {
         // unconditionally inside `on_irq`, so the handler body can be
         // empty — the async submit path drains the used ring after
         // the await resolves.
-        narf_interrupts::install_handler(vector, blk_irq_noop);
+        narf_interrupts::install_handler_named_domain(
+            vector,
+            "virtio-blk",
+            0,
+            blk_irq_entry,
+            DomainId::DRIVER_1.raw(),
+        );
 
         self.irq_vector = Some(vector);
         self.msix = Some(table);
@@ -487,6 +512,12 @@ fn map_msix_err(e: VirtioPciError) -> VirtioError {
 /// used ring after the await resolves.
 fn blk_irq_noop() {}
 
+/// IRQ entry declared DRIVER_1 (#4011 S4), matching the queue DMA.
+fn blk_irq_entry(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
+    blk_irq_noop();
+    narf_interrupts::dispatch::IrqStatus::Handled
+}
+
 impl BlockDevice for VirtioBlkDevice {
     fn logical_block_size(&self) -> u32 {
         512
@@ -508,6 +539,23 @@ impl BlockDevice for VirtioBlkDevice {
         if matches!(req.op, BlockOp::Trim | BlockOp::WriteZeroes) {
             return BlkRequestFuture::error(req.user_tag, BlockError::IOError);
         }
+        let Some(buffer) = narf_io::resolve_cap(&req.buffer) else {
+            return BlkRequestFuture::error(req.user_tag, BlockError::PermissionDenied);
+        };
+        let dir = match req.op {
+            BlockOp::Read => narf_io::DmaDirection::FromDevice,
+            _ => narf_io::DmaDirection::ToDevice,
+        };
+        let pages = match self.dma.map_buffer_dir(buffer, dir) {
+            Ok(pages) => pages,
+            Err(_) => return BlkRequestFuture::error(req.user_tag, BlockError::IOError),
+        };
+        let Some(length) = (req.blocks as usize).checked_mul(512) else {
+            return BlkRequestFuture::error(req.user_tag, BlockError::IOError);
+        };
+        let Some(segments) = pages.segments_in(0, length) else {
+            return BlkRequestFuture::error(req.user_tag, BlockError::IOError);
+        };
         let mut inner_guard = self.inner.lock();
         let inner = if let Some(ref mut i) = *inner_guard {
             i
@@ -559,45 +607,31 @@ impl BlockDevice for VirtioBlkDevice {
             *s_ptr = 0xFF; // Pending
         }
 
-        let buffer_phys = match req.buffer.invoke(GetPhysAddr) {
-            Ok(p) => p.raw(),
-            Err(_) => {
-                // SAFETY: `inner_guard` is still held, serialising all
-                // access to `self.pool`; this raw &mut to our own field is the
-                // only live mutable borrow as we roll back the allocation.
-                // SAFETY: Valid MMIO bounds or trusted driver environment
-                let pool_slot = unsafe { &mut *core::ptr::addr_of!(self.pool).cast_mut() };
-                if let Some(ref mut pool) = pool_slot {
-                    pool.free(pool_idx);
-                }
-                return BlkRequestFuture::error(req.user_tag, BlockError::PermissionDenied);
-            }
-        };
-
-        let mut descs = [
-            VirtqDesc {
-                addr: header_phys,
-                len: 16,
-                flags: 0,
+        let mut descs = Vec::with_capacity(segments.len() + 2);
+        descs.push(VirtqDesc {
+            addr: header_phys,
+            len: 16,
+            flags: 0,
+            next: 0,
+        });
+        for segment in segments {
+            descs.push(VirtqDesc {
+                addr: segment.dma,
+                len: segment.len,
+                flags: if req.op == BlockOp::Read {
+                    VIRTQ_DESC_F_WRITE
+                } else {
+                    0
+                },
                 next: 0,
-            },
-            VirtqDesc {
-                addr: buffer_phys,
-                len: req.blocks * 512,
-                flags: 0,
-                next: 0,
-            },
-            VirtqDesc {
-                addr: status_phys,
-                len: 1,
-                flags: VIRTQ_DESC_F_WRITE,
-                next: 0,
-            },
-        ];
-
-        if req.op == BlockOp::Read {
-            descs[1].flags |= VIRTQ_DESC_F_WRITE;
+            });
         }
+        descs.push(VirtqDesc {
+            addr: status_phys,
+            len: 1,
+            flags: VIRTQ_DESC_F_WRITE,
+            next: 0,
+        });
 
         if let Some(id) = inner.queue.add_buffer(&descs) {
             inner.requests.insert(
@@ -606,6 +640,7 @@ impl BlockDevice for VirtioBlkDevice {
                     _user_tag: req.user_tag,
                     waker: None,
                     pool_idx,
+                    _mapping: pages,
                 },
             );
 

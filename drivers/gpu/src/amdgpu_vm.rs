@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! GPU virtual memory for GMC 11 — `amdgpu_vm.c`, `amdgpu_vm_pt.c`,
 //! `gmc_v11_0.c`.
@@ -44,7 +45,6 @@
 //! synchronously with the VA ioctl, so a delayed UNMAP, CLEAR or REPLACE waits
 //! for the space's jobs as well.
 
-use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -544,58 +544,103 @@ struct Entry {
     mapping: Mapping,
     /// The buffer behind it; none for a PRT range (`AMDGPU_VM_PAGE_PRT`),
     /// which Linux maps through the open's buffer-less `prt_va`.
-    object: Option<alloc::sync::Arc<MappedObject>>,
+    object: Option<narf_lib::tcb_arena::TcbArc<MappedObject>>,
 }
 
 /// An address space's mappings by address, and which of them are of one buffer
 /// (`bo_va->valids` and `bo_va->invalids`).
+///
+/// The records live in the TCB arena: a VM is created by one open and its
+/// mappings are edited and read from other opens' ioctls and from relocation
+/// work, so the table must not be keyed to the creating domain. Entries are
+/// kept sorted by start address in one arena vector; neighbour and range
+/// lookups binary-search it, and the per-buffer scan (`of`) walks it (the
+/// relocation paths that use it already walk every registered VM).
 #[derive(Debug, Default)]
 struct Records {
-    by_address: BTreeMap<u64, Entry>,
-    /// A buffer's identity ([`Records::key`]) and the address of a mapping.
-    by_object: BTreeSet<(usize, u64)>,
-}
-impl core::ops::Deref for Records {
-    type Target = BTreeMap<u64, Entry>;
-    fn deref(&self) -> &Self::Target {
-        &self.by_address
-    }
+    entries: narf_lib::tcb_arena::TcbVec<Entry>,
 }
 impl Records {
-    /// The buffer stays at its address as long as a mapping names it.
-    fn key(object: &Arc<crate::amdgpu_gem::GemObject>) -> usize {
-        Arc::as_ptr(object) as usize
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+    fn values(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.iter()
+    }
+    /// Index of the first entry starting at or after `va`.
+    fn lower_bound(&self, va: u64) -> usize {
+        self.entries.partition_point(|entry| entry.mapping.va < va)
+    }
+    fn get(&self, va: &u64) -> Option<&Entry> {
+        let at = self.lower_bound(*va);
+        self.entries.get(at).filter(|entry| entry.mapping.va == *va)
+    }
+    /// Entries starting at or before `va`, by address.
+    fn range_to(&self, va: u64) -> impl Iterator<Item = &Entry> {
+        let hi = self.entries.partition_point(|entry| entry.mapping.va <= va);
+        self.entries[..hi].iter()
+    }
+    /// Entries starting at or after `va`, by address.
+    fn range_from(&self, va: u64) -> impl Iterator<Item = &Entry> {
+        let lo = self.lower_bound(va);
+        self.entries[lo..].iter()
+    }
+    /// Entries starting before `va`, by address.
+    fn range_before(&self, va: u64) -> impl Iterator<Item = &Entry> {
+        let hi = self.lower_bound(va);
+        self.entries[..hi].iter()
+    }
+    /// Entries starting in `[va, end)`, by address.
+    fn range_between(&self, va: u64, end: u64) -> impl Iterator<Item = &Entry> {
+        let lo = self.lower_bound(va);
+        let hi = self.lower_bound(end).max(lo);
+        self.entries[lo..hi].iter()
     }
     /// The caller has checked that no record is at `entry`'s address.
     fn insert(&mut self, entry: Entry) {
-        let va = entry.mapping.va;
-        if let Some(mapped) = &entry.object {
-            self.by_object.insert((Self::key(&mapped.object), va));
+        let at = self.lower_bound(entry.mapping.va);
+        if self
+            .entries
+            .get(at)
+            .is_some_and(|old| old.mapping.va == entry.mapping.va)
+        {
+            self.entries[at] = entry;
+        } else {
+            self.entries.insert(at, entry);
         }
-        self.by_address.insert(va, entry);
     }
     fn remove(&mut self, va: u64) -> Option<Entry> {
-        let entry = self.by_address.remove(&va)?;
-        if let Some(mapped) = &entry.object {
-            self.by_object.remove(&(Self::key(&mapped.object), va));
+        let at = self.lower_bound(va);
+        if self
+            .entries
+            .get(at)
+            .is_some_and(|entry| entry.mapping.va == va)
+        {
+            Some(self.entries.remove(at))
+        } else {
+            None
         }
-        Some(entry)
     }
     /// The mappings of `object`, by address.
-    fn of(&self, object: &Arc<crate::amdgpu_gem::GemObject>) -> impl Iterator<Item = &Entry> {
-        let key = Self::key(object);
-        let by_address = &self.by_address;
-        self.by_object
-            .range((key, 0)..=(key, u64::MAX))
-            .filter_map(move |(_, va)| by_address.get(va))
+    fn of<'a>(
+        &'a self,
+        object: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+    ) -> impl Iterator<Item = &'a Entry> + 'a {
+        self.entries.iter().filter(move |entry| {
+            entry
+                .object
+                .as_ref()
+                .is_some_and(|mapped| narf_lib::tcb_arena::TcbArc::ptr_eq(&mapped.object, object))
+        })
     }
 }
 
 /// The identity used for reservation synchronization and its address lease.
 #[derive(Debug)]
 struct MappedObject {
-    object: alloc::sync::Arc<crate::amdgpu_gem::GemObject>,
-    placement: IrqSafeSpinLock<Option<alloc::sync::Arc<crate::amdgpu_gem::GemPlacement>>>,
+    object: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+    placement:
+        IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>>>,
 }
 
 /// Per-open GPU address space.
@@ -604,14 +649,14 @@ struct MappedObject {
 /// than a scan. Linux keeps the same thing in an interval tree per
 /// `amdgpu_vm`, one per DRM file.
 #[derive(Clone, Debug)]
-pub struct VmState(alloc::sync::Arc<VmInner>);
+pub struct VmState(narf_lib::tcb_arena::TcbArc<VmInner>);
 
 /// Per-entity lifetime receipt. A later ticket on another context can finish
 /// first, even on the same hardware ring. Keep its predecessor's VM pinned.
 #[derive(Debug)]
 pub(crate) struct EntityReceipt {
     ticket: core::sync::atomic::AtomicU64,
-    health: alloc::sync::Weak<crate::amdgpu_ctx::Health>,
+    health: narf_lib::tcb_arena::TcbWeak<crate::amdgpu_ctx::Health>,
     engine: alloc::sync::Weak<dyn crate::amdgpu_cs::Submitter>,
 }
 impl EntityReceipt {
@@ -623,7 +668,7 @@ impl EntityReceipt {
         self.ticket.load(core::sync::atomic::Ordering::Acquire)
     }
 }
-type EntityReceipts = hashbrown::HashMap<u64, Arc<EntityReceipt>, rustc_hash::FxBuildHasher>;
+type EntityReceipts = crate::tcb_map::TcbMap<u64, narf_lib::tcb_arena::TcbArc<EntityReceipt>>;
 
 /// Shared VM state, retained by a relocation transaction while its file closes.
 #[doc(hidden)]
@@ -677,18 +722,19 @@ impl core::ops::Deref for VmState {
     }
 }
 
-static VMS: IrqSafeSpinLock<Vec<alloc::sync::Weak<VmInner>>> = IrqSafeSpinLock::new(Vec::new());
+static VMS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbWeak<VmInner>>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// A synchronous relocation commit. Jobs and VA edits are excluded by the
 /// caller's card gate. The entries are rewritten before releasing that gate,
 /// even if copying or allocation fails, in tables that exist already
 /// (`VmInner::prepare_move`).
 struct Rebind {
-    object: alloc::sync::Arc<crate::amdgpu_gem::GemObject>,
-    bindings: Vec<(
-        alloc::sync::Arc<VmInner>,
+    object: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+    bindings: narf_lib::tcb_arena::TcbVec<(
+        narf_lib::tcb_arena::TcbArc<VmInner>,
         Mapping,
-        alloc::sync::Arc<MappedObject>,
+        narf_lib::tcb_arena::TcbArc<MappedObject>,
     )>,
 }
 impl Drop for Rebind {
@@ -776,6 +822,8 @@ impl Drop for MoveFence {
 }
 impl narf_filesystem::DrmFence for Moved {
     fn is_signalled(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.0.load(core::sync::atomic::Ordering::Acquire)
     }
     fn wait(&self, timeout_ms: u64) -> bool {
@@ -822,7 +870,7 @@ impl narf_filesystem::DrmFence for Moved {
 /// and the page-table update behind it, and goes on.
 pub(crate) async fn relocate(
     gate: &crate::amdgpu_gem::PlacementGuard,
-    object: &alloc::sync::Arc<crate::amdgpu_gem::GemObject>,
+    object: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
     to_vram: bool,
 ) -> Result<(), FsError> {
     let deadline = narf_time::monotonic_ns().saturating_add(RELOCATE_WAIT_NS);
@@ -833,7 +881,7 @@ pub(crate) async fn relocate(
 /// most: one time for all moves under the same gate.
 pub(crate) async fn relocate_until(
     gate: &crate::amdgpu_gem::PlacementGuard,
-    object: &alloc::sync::Arc<crate::amdgpu_gem::GemObject>,
+    object: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
     to_vram: bool,
     deadline: u64,
 ) -> Result<(), FsError> {
@@ -861,7 +909,7 @@ pub(crate) async fn relocate_until(
         .filter_map(|vm| vm.upgrade())
         .filter(|vm| vm.card == Some(card))
         .collect();
-    let mut bindings = Vec::new();
+    let mut bindings = narf_lib::tcb_arena::TcbVec::new();
     let mut jobs = Vec::new();
     for vm in vms {
         let mapped: Vec<_> = {
@@ -925,7 +973,7 @@ pub(crate) async fn relocate_until(
     // mappings. Copy with GPU leases intact; cancellation preserves all PTEs.
     let mut leases: Vec<_> = bindings
         .iter()
-        .map(|(_, _, entry)| alloc::sync::Arc::as_ptr(entry) as usize)
+        .map(|(_, _, entry)| &**entry as *const _ as usize)
         .collect();
     leases.sort_unstable();
     leases.dedup();
@@ -941,7 +989,7 @@ pub(crate) async fn relocate_until(
             }
             let mut destination = crate::amdgpu_gem::GemPlacement::new_system(object.byte_len)?;
             match crate::amdgpu_gem::readback(gate, object, &source, &mut destination).await {
-                Ok(()) => Some((source, alloc::sync::Arc::new(destination))),
+                Ok(()) => Some((source, narf_lib::tcb_arena::TcbArc::new(destination))),
                 // The engine went away (suspend withdrew it) between the
                 // plan and the copy — no engine was registered, so fall
                 // back to the CPU copy below. A NoDevice is different:
@@ -963,7 +1011,7 @@ pub(crate) async fn relocate_until(
             match crate::amdgpu_gem::hidden_destination(card, object) {
                 Ok(destination) => {
                     object.check_transfer_source(&source, leases.len())?;
-                    let destination = alloc::sync::Arc::new(destination);
+                    let destination = narf_lib::tcb_arena::TcbArc::new(destination);
                     match crate::amdgpu_gem::upload(gate, object, &source, &destination).await {
                         Ok(()) => staged = Some((source.clone(), destination)),
                         // No engine was registered at copy time: fall
@@ -984,7 +1032,7 @@ pub(crate) async fn relocate_until(
                 match crate::amdgpu_gem::cpu_mapping::destination(object, true) {
                     Ok(destination) => {
                         object.check_transfer_source(&source, leases.len())?;
-                        let destination = alloc::sync::Arc::new(destination);
+                        let destination = narf_lib::tcb_arena::TcbArc::new(destination);
                         match crate::amdgpu_gem::upload(gate, object, &source, &destination).await {
                             Ok(()) => staged = Some((source, destination)),
                             Err(FsError::Unsupported) => {}
@@ -1066,7 +1114,7 @@ pub(crate) async fn relocate_until(
 /// or not.
 pub(crate) fn jobs_reaching(
     card: u32,
-    object: &alloc::sync::Arc<crate::amdgpu_gem::GemObject>,
+    object: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
 ) -> Vec<u64> {
     let spaces: Vec<_> = VMS
         .lock()
@@ -1084,7 +1132,7 @@ pub(crate) fn jobs_reaching(
 /// VM update dependencies and the last complete, empty reservation scan.
 #[derive(Default)]
 struct KernelFences {
-    held: Vec<alloc::sync::Arc<dyn narf_filesystem::DrmFence>>,
+    held: narf_lib::tcb_arena::TcbVec<alloc::sync::Arc<dyn narf_filesystem::DrmFence>>,
     revision: u64,
     clear_at: Option<u64>,
     /// The last scan found a mapped buffer whose clear was given up.
@@ -1144,11 +1192,13 @@ impl VmState {
     }
 
     fn build(geometry: Geometry, card: Option<u32>) -> Self {
-        let state = Self(alloc::sync::Arc::new(VmInner::build(geometry, card)));
+        let state = Self(narf_lib::tcb_arena::TcbArc::new(VmInner::build(
+            geometry, card,
+        )));
         if card.is_some() {
             let mut vms = VMS.lock();
             vms.retain(|vm| vm.strong_count() != 0);
-            vms.push(alloc::sync::Arc::downgrade(&state.0));
+            vms.push(narf_lib::tcb_arena::TcbArc::downgrade(&state.0));
         }
         state
     }
@@ -1170,9 +1220,9 @@ impl VmInner {
     pub(crate) fn entity_receipt(
         &self,
         timeline: u64,
-        health: &Arc<crate::amdgpu_ctx::Health>,
+        health: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
         engine: &Arc<dyn crate::amdgpu_cs::Submitter>,
-    ) -> Result<Arc<EntityReceipt>, FsError> {
+    ) -> Result<narf_lib::tcb_arena::TcbArc<EntityReceipt>, FsError> {
         let closed: Vec<_> = {
             let entities = self.entities.lock();
             if let Some(receipt) = entities.get(&timeline) {
@@ -1201,10 +1251,11 @@ impl VmInner {
         if let Some(receipt) = entities.get(&timeline) {
             return Ok(receipt.clone());
         }
-        entities.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
-        let receipt = Arc::new(EntityReceipt {
+        // The arena has no fallible reserve; allocation failure is fatal
+        // there, as for the other arena registries.
+        let receipt = narf_lib::tcb_arena::TcbArc::new(EntityReceipt {
             ticket: core::sync::atomic::AtomicU64::new(0),
-            health: Arc::downgrade(health),
+            health: narf_lib::tcb_arena::TcbArc::downgrade(health),
             engine: Arc::downgrade(engine),
         });
         entities.insert(timeline, receipt.clone());
@@ -1262,8 +1313,8 @@ impl VmInner {
             .flat_map(|mappings| mappings.values())
             .filter_map(|entry| entry.object.as_ref().map(|object| object.object.clone()))
             .collect();
-        objects.sort_unstable_by_key(|object| alloc::sync::Arc::as_ptr(object) as usize);
-        objects.dedup_by(|a, b| alloc::sync::Arc::ptr_eq(a, b));
+        objects.sort_unstable_by_key(|object| &**object as *const _ as usize);
+        objects.dedup_by(|a, b| narf_lib::tcb_arena::TcbArc::ptr_eq(a, b));
         for object in &objects {
             for fence in object
                 .dma_buf()
@@ -1426,32 +1477,35 @@ impl VmInner {
     pub fn lookup(&self, va: u64) -> Option<Mapping> {
         let g = self.mappings.lock();
         let map = g.as_ref()?;
-        map.range(..=va)
-            .next_back()
-            .map(|(_, e)| e.mapping)
+        map.range_to(va)
+            .last()
+            .map(|e| e.mapping)
             .filter(|m| va < m.va.saturating_add(m.size))
     }
 
     /// The buffer the mapping covering `va` holds alive, if any.
-    pub fn mapped_object(&self, va: u64) -> Option<alloc::sync::Arc<crate::amdgpu_gem::GemObject>> {
+    pub fn mapped_object(
+        &self,
+        va: u64,
+    ) -> Option<narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>> {
         let g = self.mappings.lock();
         g.as_ref()?
-            .range(..=va)
-            .next_back()
-            .filter(|(_, e)| va < e.mapping.va.saturating_add(e.mapping.size))
-            .and_then(|(_, e)| e.object.as_ref().map(|o| o.object.clone()))
+            .range_to(va)
+            .last()
+            .filter(|e| va < e.mapping.va.saturating_add(e.mapping.size))
+            .and_then(|e| e.object.as_ref().map(|o| o.object.clone()))
     }
 
     fn overlaps(map: &Records, va: u64, size: u64) -> bool {
         let end = va.saturating_add(size);
         // The mapping starting at or before `va`, and the one after it.
-        if let Some((_, prev)) = map.range(..=va).next_back() {
+        if let Some(prev) = map.range_to(va).last() {
             if va < prev.mapping.va.saturating_add(prev.mapping.size) {
                 return true;
             }
         }
-        if let Some((next_va, _)) = map.range(va..).next() {
-            if *next_va < end {
+        if let Some(next) = map.range_from(va).next() {
+            if next.mapping.va < end {
                 return true;
             }
         }
@@ -1459,7 +1513,7 @@ impl VmInner {
     }
 
     /// Whether a mapping here names `object`.
-    fn maps(&self, object: &alloc::sync::Arc<crate::amdgpu_gem::GemObject>) -> bool {
+    fn maps(&self, object: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>) -> bool {
         self.mappings
             .lock()
             .as_ref()
@@ -1469,11 +1523,11 @@ impl VmInner {
     fn insert(
         &self,
         mapping: Mapping,
-        object: Option<alloc::sync::Arc<crate::amdgpu_gem::GemObject>>,
+        object: Option<narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>>,
         replace: bool,
     ) -> Result<(), FsError> {
         let object = object.map(|object| {
-            alloc::sync::Arc::new(MappedObject {
+            narf_lib::tcb_arena::TcbArc::new(MappedObject {
                 placement: IrqSafeSpinLock::new(Some(object.placement())),
                 object,
             })
@@ -1510,19 +1564,23 @@ impl VmInner {
     /// does, and takes the first [`RECORDS_PER_HOLD`] of them: [`Self::clear`]
     /// takes them all. Returns the removed records' buffers, for the caller to
     /// release.
-    fn clear_range(map: &mut Records, va: u64, size: u64) -> Vec<alloc::sync::Arc<MappedObject>> {
+    fn clear_range(
+        map: &mut Records,
+        va: u64,
+        size: u64,
+    ) -> narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<MappedObject>> {
         let end = va.saturating_add(size);
-        let mut removed = Vec::new();
+        let mut removed = narf_lib::tcb_arena::TcbVec::new();
         // Records do not overlap: besides those that start inside the range,
         // only the last one before it can reach in.
         let doomed: Vec<u64> = map
-            .range(..va)
-            .next_back()
-            .filter(|(_, e)| va < e.mapping.va.saturating_add(e.mapping.size))
+            .range_before(va)
+            .last()
+            .filter(|e| va < e.mapping.va.saturating_add(e.mapping.size))
             .into_iter()
-            .chain(map.range(va..end))
+            .chain(map.range_between(va, end))
             .take(RECORDS_PER_HOLD)
-            .map(|(k, _)| *k)
+            .map(|e| e.mapping.va)
             .collect();
         for k in doomed {
             let Some(Entry { mapping: m, object }) = map.remove(k) else {
@@ -1559,12 +1617,14 @@ impl VmInner {
     /// The mapping at `va` of the buffer `object`, or of a PRT range.
     fn mapping_of(
         map: &Records,
-        object: Option<&alloc::sync::Arc<crate::amdgpu_gem::GemObject>>,
+        object: Option<&narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>>,
         va: u64,
     ) -> Result<Mapping, FsError> {
         map.get(&va)
             .filter(|entry| match (&entry.object, object) {
-                (Some(mapped), Some(object)) => alloc::sync::Arc::ptr_eq(&mapped.object, object),
+                (Some(mapped), Some(object)) => {
+                    narf_lib::tcb_arena::TcbArc::ptr_eq(&mapped.object, object)
+                }
                 (None, None) => true,
                 _ => false,
             })
@@ -1578,9 +1638,15 @@ impl VmInner {
     /// (`retire_range`) before it releases the buffer.
     fn unmap_object(
         &self,
-        object: Option<&alloc::sync::Arc<crate::amdgpu_gem::GemObject>>,
+        object: Option<&narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>>,
         va: u64,
-    ) -> Result<(Mapping, Vec<alloc::sync::Arc<MappedObject>>), FsError> {
+    ) -> Result<
+        (
+            Mapping,
+            narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<MappedObject>>,
+        ),
+        FsError,
+    > {
         let mut g = self.mappings.lock();
         let map = g.get_or_insert_with(Records::default);
         let mapping = Self::mapping_of(map, object, va)?;
@@ -1592,7 +1658,12 @@ impl VmInner {
     /// starts at `va` with exactly `size` bytes. Its buffer comes back to the
     /// caller, which must clear the entries (`retire_range`) before releasing
     /// it.
-    fn unmap(&self, va: u64, size: u64) -> Result<Vec<alloc::sync::Arc<MappedObject>>, FsError> {
+    fn unmap(
+        &self,
+        va: u64,
+        size: u64,
+    ) -> Result<narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<MappedObject>>, FsError>
+    {
         let mut g = self.mappings.lock();
         let map = g.get_or_insert_with(Records::default);
         let removed = match map.get(&va).map(|e| e.mapping) {
@@ -1607,8 +1678,12 @@ impl VmInner {
     /// the removed buffers are the caller's to release after `retire_range`.
     /// The lock is dropped after every [`RECORDS_PER_HOLD`] records; what a
     /// step puts back lies outside the range, so the steps end.
-    fn clear(&self, va: u64, size: u64) -> Vec<alloc::sync::Arc<MappedObject>> {
-        let mut removed = Vec::new();
+    fn clear(
+        &self,
+        va: u64,
+        size: u64,
+    ) -> narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<MappedObject>> {
+        let mut removed = narf_lib::tcb_arena::TcbVec::new();
         loop {
             let mut g = self.mappings.lock();
             let map = g.get_or_insert_with(Records::default);
@@ -1628,7 +1703,12 @@ impl VmInner {
     /// this space's jobs before reaching here; retaining the BO alone cannot
     /// keep a running shader's translation valid. MAP rollback only removes
     /// a fresh range that was never admitted for submission.
-    fn retire_range(&self, va: u64, size: u64, removed: Vec<alloc::sync::Arc<MappedObject>>) {
+    fn retire_range(
+        &self,
+        va: u64,
+        size: u64,
+        removed: narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<MappedObject>>,
+    ) {
         // Counts what it clears.
         self.dematerialise(va, size);
         self.release(removed);
@@ -1637,7 +1717,7 @@ impl VmInner {
     /// `amdgpu_vm_bo_del` and `amdgpu_vm_clear_freed` for the closed buffer
     /// `object`: drop every mapping of it. As for any destructive edit, no job
     /// of this space may be left that could use one.
-    fn unmap_all(&self, object: &Arc<crate::amdgpu_gem::GemObject>) {
+    fn unmap_all(&self, object: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>) {
         loop {
             let removed: Vec<Entry> = {
                 let mut mappings = self.mappings.lock();
@@ -1670,7 +1750,7 @@ impl VmInner {
         &self,
         gate: &crate::amdgpu_gem::PlacementGuard,
         handle: u32,
-        object: alloc::sync::Arc<crate::amdgpu_gem::GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
         va: u64,
         flags: u32,
     ) -> Result<(), FsError> {
@@ -1697,7 +1777,7 @@ impl VmInner {
         self.insert(mapping, Some(object.clone()), false)?;
         if let Err(error) = self.materialise(
             &mapping,
-            &|offset| placement.locate(offset),
+            &|offset| placement.gpu_run(offset),
             placement.system,
             object.flags,
         ) {
@@ -2247,7 +2327,7 @@ fn dispatch_inner(
             // The buffer's creation flags can force the memory type (and on
             // GMC 12 set DCC), whatever the mapping asked for; its placement
             // decides the entry address and whether it is system memory.
-            let at = |offset| placement.locate(offset);
+            let at = |offset| placement.gpu_run(offset);
             if let Err(error) = vm.materialise(&mapping, &at, placement.system, object.flags) {
                 // Leave neither half-written tables nor a mapping record
                 // claiming translations that do not exist.
@@ -2332,7 +2412,8 @@ pub struct TableHeap {
 }
 
 /// Cards whose client page tables live in VRAM, and their heaps.
-static TABLE_HEAPS: IrqSafeSpinLock<Vec<(u32, TableHeap)>> = IrqSafeSpinLock::new(Vec::new());
+static TABLE_HEAPS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u32, TableHeap)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Give DRM card `card` VRAM page tables, as Linux has them on a dGPU from
 /// the start: tables allocated from now on live in `heap`, and every
@@ -2416,6 +2497,7 @@ struct VramTable {
 #[derive(Debug)]
 struct PageTable {
     phys: u64,
+    memory: narf_io::DmaBuffer,
     order: u8,
     entries: u64,
     vram: Option<VramTable>,
@@ -2460,12 +2542,16 @@ impl PageTable {
             order += 1;
         }
         crate::amdgpu_gem::charge_table(GPU_PAGE_SIZE << order)?;
-        let Ok(frame) = narf_memory::frame::alloc_pages_on(0, order) else {
+        let Ok(memory) = crate::amdgpu_dma::alloc_coherent(
+            (GPU_PAGE_SIZE << order) as usize,
+            narf_lib::id::DomainId::DRIVER_2,
+        ) else {
             crate::amdgpu_gem::uncharge_table(GPU_PAGE_SIZE << order);
             return Err(FsError::OutOfMemory);
         };
         let mut table = PageTable {
-            phys: frame.start_address().raw(),
+            phys: memory.phys_addr().raw(),
+            memory,
             order,
             entries,
             vram: None,
@@ -2528,7 +2614,7 @@ impl PageTable {
     fn pde(&self) -> Result<u64, FsError> {
         match &self.vram {
             Some(vram) => Ok(vram.device | PTE_VALID),
-            None => make_pde(self.phys),
+            None => make_pde(self.memory.dma_addr().raw()),
         }
     }
 
@@ -2567,7 +2653,7 @@ impl PageTable {
         // SAFETY: physical memory is kernel-mapped at a fixed offset, and the
         // caller bounds `index` against the allocation.
         let entry = unsafe {
-            let base = narf_memory::PhysAddr::new(self.phys).kernel_mut_ptr::<u64>();
+            let base = self.memory.cpu_mut_ptr::<u64>();
             let entry = base.add(index as usize);
             entry.write_volatile(value);
             entry
@@ -2602,7 +2688,7 @@ impl PageTable {
     unsafe fn read(&self, index: u64) -> u64 {
         // SAFETY: as above.
         unsafe {
-            let base = narf_memory::PhysAddr::new(self.phys).kernel_ptr::<u64>();
+            let base = self.memory.cpu_ptr::<u64>();
             base.add(index as usize).read_volatile()
         }
     }
@@ -2610,8 +2696,6 @@ impl PageTable {
 
 impl Drop for PageTable {
     fn drop(&mut self) {
-        let frame = narf_memory::PhysFrame::containing(narf_memory::PhysAddr::new(self.phys));
-        narf_memory::frame::free_pages(frame, self.order);
         crate::amdgpu_gem::uncharge_table(GPU_PAGE_SIZE << self.order);
     }
 }
@@ -2883,9 +2967,13 @@ where
 
     // An address space with nothing mapped has no root directory. Binding a
     // VMID to address 0 would point the MMU at physical page 0.
-    let root = vm.root_phys().ok_or(ActivateError::NoPageTables)?;
+    let root = vm.root_pde().ok_or(ActivateError::NoPageTables)?;
     let geometry = vm.geometry();
-    let vmid = pool.bind(pasid, root).map_err(ActivateError::Vmid)?;
+    // The pool tracks the aligned device address. The hub registers need the
+    // complete directory descriptor, including SYSTEM/SNOOPED/VALID below.
+    let vmid = pool
+        .bind(pasid, root & !(GPU_PAGE_SIZE - 1))
+        .map_err(ActivateError::Vmid)?;
 
     let depth = geometry.num_level();
     let block_size = geometry.block_size as u8;
@@ -2918,6 +3006,10 @@ where
 #[cfg(feature = "kernel-test")]
 #[path = "amdgpu_vm_tables_tests.rs"]
 mod tables_tests;
+
+#[cfg(feature = "kernel-test")]
+#[path = "amdgpu_dma_vm_tests.rs"]
+mod dma_vm_tests;
 
 #[cfg(feature = "kernel-test")]
 #[path = "amdgpu_vm_retirement_tests.rs"]

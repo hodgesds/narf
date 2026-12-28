@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
 // The control IRQ's affinity follows Linux
 // drivers/net/ethernet/mellanox/mlx5/core/pci_irq.c (mlx5_ctrl_irq_request,
 // mlx5_irq_alloc), at ~/git/linux ecd997b0189a.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! mlx5 — Mellanox / NVIDIA ConnectX-4/5/6/7 HCA driver.
 //!
@@ -33,7 +34,7 @@ use core::sync::atomic::{compiler_fence, Ordering};
 use alloc::sync::Arc;
 use narf_bus::{map_bar, BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::DmaBuffer;
 use narf_ipc::{channel, Consumer, Producer};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -355,6 +356,7 @@ impl fmt::Debug for LiveEq {
 }
 
 pub struct Mlx5Hca {
+    dma_device: narf_io::DmaDevice,
     mmio: MmioRegion,
     segment: InitSegment,
     /// Stage 3: 4-KiB DMA-coherent backing for the command queue.
@@ -677,6 +679,9 @@ impl Mlx5Hca {
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Arc<Self>, Mlx5Error> {
+        let dma_device =
+            narf_bus::dma::configure_masked(device, u64::MAX).map_err(|_| Mlx5Error::CmdqAlloc)?;
+
         // SAFETY: caller-authority over the device.
         let mmio = unsafe { map_bar(device, 0) }.map_err(|_| Mlx5Error::BarMapFailed)?;
 
@@ -711,7 +716,8 @@ impl Mlx5Hca {
         let segment = decode_init_segment(&raw);
 
         // Stage 3: cmdq allocation + register programming.
-        let cmdq = alloc_coherent(STAGE3_CMDQ_PAGE_LEN, DomainId::DRIVER_0)
+        let cmdq = dma_device
+            .alloc_coherent(STAGE3_CMDQ_PAGE_LEN, DomainId::DRIVER_0)
             .map_err(|_| Mlx5Error::CmdqAlloc)?;
         let cmdq_phys = cmdq.dma_addr().raw();
         program_cmdq_registers(&mmio, cmdq_phys, STAGE3_CMDQ_LOG_SIZE);
@@ -720,6 +726,7 @@ impl Mlx5Hca {
         let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
 
         let hca = Arc::new(Self {
+            dma_device,
             mmio,
             segment,
             cmdq,
@@ -833,7 +840,7 @@ impl Mlx5Hca {
         let own_phys = slot_phys + CQE_OFF_STATUS_OWN as u64;
         let done = narf_scheduler::responsive_spin_until(
             // SAFETY: identity-mapped DMA.
-            || unsafe { core::ptr::read_volatile(narf_memory::PhysAddr::new(own_phys).kernel_ptr::<u8>()) } & STATUS_OWN_BIT == 0,
+            || unsafe { core::ptr::read_volatile((self.cmdq).cpu_ptr_at::<u8>((own_phys) - (self.cmdq).dma_addr().raw())) } & STATUS_OWN_BIT == 0,
             narf_time::Deadline::after_ms(CMD_DEADLINE_MS),
         );
         if !done {
@@ -899,12 +906,18 @@ impl Mlx5Hca {
         let mut in_blocks: Vec<DmaBuffer> = Vec::with_capacity(n_in);
         let mut out_blocks: Vec<DmaBuffer> = Vec::with_capacity(n_out);
         for _ in 0..n_in {
-            in_blocks
-                .push(alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| Mlx5Error::CmdqAlloc)?);
+            in_blocks.push(
+                self.dma_device
+                    .alloc_coherent(4096, DomainId::DRIVER_0)
+                    .map_err(|_| Mlx5Error::CmdqAlloc)?,
+            );
         }
         for _ in 0..n_out {
-            out_blocks
-                .push(alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| Mlx5Error::CmdqAlloc)?);
+            out_blocks.push(
+                self.dma_device
+                    .alloc_coherent(4096, DomainId::DRIVER_0)
+                    .map_err(|_| Mlx5Error::CmdqAlloc)?,
+            );
         }
         let in_phys: Vec<u64> = in_blocks.iter().map(|b| b.dma_addr().raw()).collect();
         let out_phys: Vec<u64> = out_blocks.iter().map(|b| b.dma_addr().raw()).collect();
@@ -934,22 +947,20 @@ impl Mlx5Hca {
         for i in 0..n_out {
             let next = if i + 1 < n_out { out_phys[i + 1] } else { 0 };
             // Write next-pointer at offset 0x1F0 / 0x1F4 (BE).
-            let phys = out_phys[i];
             let h = (next >> 32) as u32;
             let l = (next & 0xFFFF_FFFF) as u32;
             // SAFETY: identity-mapped DMA; offsets within block.
             unsafe {
-                // `phys` here is an element of `out_phys`, NOT a DmaBuffer
-                // handle, so this stays a PhysAddr conversion.
+                // The output mailbox has separate CPU and device views.
                 for (j, &b) in h.to_be_bytes().iter().enumerate() {
                     core::ptr::write_volatile(
-                        narf_memory::PhysAddr::new(phys + 0x1F0 + j as u64).kernel_mut_ptr::<u8>(),
+                        out_blocks[i].cpu_mut_ptr_at::<u8>(0x1F0 + j as u64),
                         b,
                     );
                 }
                 for (j, &b) in l.to_be_bytes().iter().enumerate() {
                     core::ptr::write_volatile(
-                        narf_memory::PhysAddr::new(phys + 0x1F4 + j as u64).kernel_mut_ptr::<u8>(),
+                        out_blocks[i].cpu_mut_ptr_at::<u8>(0x1F4 + j as u64),
                         b,
                     );
                 }
@@ -982,7 +993,7 @@ impl Mlx5Hca {
         let own_phys = slot_phys + CQE_OFF_STATUS_OWN as u64;
         let done = narf_scheduler::responsive_spin_until(
             // SAFETY: identity-mapped DMA.
-            || unsafe { core::ptr::read_volatile(narf_memory::PhysAddr::new(own_phys).kernel_ptr::<u8>()) } & STATUS_OWN_BIT == 0,
+            || unsafe { core::ptr::read_volatile((self.cmdq).cpu_ptr_at::<u8>((own_phys) - (self.cmdq).dma_addr().raw())) } & STATUS_OWN_BIT == 0,
             narf_time::Deadline::after_ms(CMD_DEADLINE_MS),
         );
         if !done {
@@ -1038,8 +1049,11 @@ impl Mlx5Hca {
         let n_in = mailbox::block_count_for(input.len());
         let mut in_blocks: Vec<DmaBuffer> = Vec::with_capacity(n_in);
         for _ in 0..n_in {
-            in_blocks
-                .push(alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| Mlx5Error::CmdqAlloc)?);
+            in_blocks.push(
+                self.dma_device
+                    .alloc_coherent(4096, DomainId::DRIVER_0)
+                    .map_err(|_| Mlx5Error::CmdqAlloc)?,
+            );
         }
         let in_phys: Vec<u64> = in_blocks.iter().map(|b| b.dma_addr().raw()).collect();
         let in_data = mailbox::write_input_chain(input, &in_phys, token);
@@ -1074,7 +1088,7 @@ impl Mlx5Hca {
         let own_phys = slot_phys + CQE_OFF_STATUS_OWN as u64;
         let done = narf_scheduler::responsive_spin_until(
             // SAFETY: identity-mapped DMA.
-            || unsafe { core::ptr::read_volatile(narf_memory::PhysAddr::new(own_phys).kernel_ptr::<u8>()) } & STATUS_OWN_BIT == 0,
+            || unsafe { core::ptr::read_volatile((self.cmdq).cpu_ptr_at::<u8>((own_phys) - (self.cmdq).dma_addr().raw())) } & STATUS_OWN_BIT == 0,
             narf_time::Deadline::after_ms(CMD_DEADLINE_MS),
         );
         if !done {
@@ -1101,7 +1115,11 @@ impl Mlx5Hca {
     pub fn create_eq(&self, params: eq::EqParams, page_count: usize) -> Result<u32, Mlx5Error> {
         let mut pages: Vec<DmaBuffer> = Vec::with_capacity(page_count);
         for _ in 0..page_count {
-            pages.push(alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| Mlx5Error::CmdqAlloc)?);
+            pages.push(
+                self.dma_device
+                    .alloc_coherent(4096, DomainId::DRIVER_0)
+                    .map_err(|_| Mlx5Error::CmdqAlloc)?,
+            );
         }
         let phys: Vec<u64> = pages.iter().map(|p| p.dma_addr().raw()).collect();
         let payload = eq::build_create_eq_input(params, &phys).map_err(Mlx5Error::EqBuild)?;
@@ -1198,7 +1216,11 @@ impl Mlx5Hca {
     pub fn create_cq(&self, params: cq::CqParams, page_count: usize) -> Result<u32, Mlx5Error> {
         let mut pages: Vec<DmaBuffer> = Vec::with_capacity(page_count);
         for _ in 0..page_count {
-            pages.push(alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| Mlx5Error::CmdqAlloc)?);
+            pages.push(
+                self.dma_device
+                    .alloc_coherent(4096, DomainId::DRIVER_0)
+                    .map_err(|_| Mlx5Error::CmdqAlloc)?,
+            );
         }
         let phys: Vec<u64> = pages.iter().map(|p| p.dma_addr().raw()).collect();
         let payload = cq::build_create_cq_input(params, &phys).map_err(Mlx5Error::CqBuild)?;
@@ -1239,7 +1261,11 @@ impl Mlx5Hca {
     pub fn create_qp(&self, params: qp::QpParams, page_count: usize) -> Result<u32, Mlx5Error> {
         let mut pages: Vec<DmaBuffer> = Vec::with_capacity(page_count);
         for _ in 0..page_count {
-            pages.push(alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| Mlx5Error::CmdqAlloc)?);
+            pages.push(
+                self.dma_device
+                    .alloc_coherent(4096, DomainId::DRIVER_0)
+                    .map_err(|_| Mlx5Error::CmdqAlloc)?,
+            );
         }
         let phys: Vec<u64> = pages.iter().map(|p| p.dma_addr().raw()).collect();
         let payload = qp::build_create_qp_input(params, &phys).map_err(Mlx5Error::QpBuild)?;
@@ -1324,7 +1350,8 @@ impl Mlx5Hca {
         unsafe {
             for (i, &b) in wqe_bytes.iter().enumerate() {
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(dst + i as u64).kernel_mut_ptr::<u8>(),
+                    (q.pages[0])
+                        .cpu_mut_ptr_at::<u8>((dst + i as u64) - (q.pages[0]).dma_addr().raw()),
                     b,
                 );
             }
@@ -1358,7 +1385,8 @@ impl Mlx5Hca {
         unsafe {
             for (i, &b) in wqe_bytes.iter().enumerate() {
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(dst + i as u64).kernel_mut_ptr::<u8>(),
+                    (q.pages[0])
+                        .cpu_mut_ptr_at::<u8>((dst + i as u64) - (q.pages[0]).dma_addr().raw()),
                     b,
                 );
             }
@@ -1859,10 +1887,14 @@ impl Mlx5Hca {
             inline_rqn: qp_number,
             transport_domain: 0,
         })?;
-        let rx_pool = alloc_coherent(MLX5_RQ_N * MLX5_RX_SLOT_LEN, DomainId::DRIVER_0)
+        let rx_pool = self
+            .dma_device
+            .alloc_coherent(MLX5_RQ_N * MLX5_RX_SLOT_LEN, DomainId::DRIVER_0)
             .map_err(|_| Mlx5Error::NoMemory)?;
         let rx_lkey = self.register_pool(&rx_pool, pd)?;
-        let tx_pool = alloc_coherent(MLX5_TX_STAGE_N * MLX5_TX_SLOT_LEN, DomainId::DRIVER_0)
+        let tx_pool = self
+            .dma_device
+            .alloc_coherent(MLX5_TX_STAGE_N * MLX5_TX_SLOT_LEN, DomainId::DRIVER_0)
             .map_err(|_| Mlx5Error::NoMemory)?;
         let tx_lkey = self.register_pool(&tx_pool, pd)?;
         *self.datapath.lock() = Some(DatapathState {
@@ -2038,7 +2070,7 @@ impl Mlx5Hca {
         let len = (byte_count as usize).min(MLX5_RX_SLOT_LEN);
         let slot_ptr = (rx_base + slot * MLX5_RX_SLOT_LEN) as *const u8;
         if len > 0 {
-            if let Ok(buf) = alloc_coherent(len, DomainId::DRIVER_0) {
+            if let Ok(buf) = narf_io::alloc_staging(len, DomainId::DRIVER_0) {
                 // SAFETY: `slot_ptr` names `MLX5_RX_SLOT_LEN`
                 // coherent DMA bytes the HCA just filled; `len` is
                 // clamped to the slot.
@@ -2110,6 +2142,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     if CONTROLLERS.lock().iter().any(|c| c.addr == device.addr) {
         return Ok(());
     }
+    // Attach the requester before permitting PCI DMA; constructors
+    // retain this same domain for initial rings and later refills.
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    narf_bus::dma::configure_masked(&device, u64::MAX)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,

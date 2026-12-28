@@ -33,6 +33,11 @@ NARF.
 
 ## 3. Public interface
 
+The per-volume capability-bound scratch pool uses `narf_io::alloc_staging`:
+these are CPU transfer pages, mapped by the hardware block driver for its
+requester at submission. Software block devices (including LUKS) copy through
+the CPU view and do not require an IOMMU domain of their own.
+
 `register_fstypes()` installs `ext2`, `ext3`, `ext4` in the shared named-mount
 registry without constructing a volume. Both mount syscall APIs invoke the
 registered constructor with a block source and options, then attach its returned
@@ -69,7 +74,8 @@ The constructor takes the whole `MountRequest`:
   error, `errors=panic` panics, `errors=continue` keeps going (the
   `narf.disks=root-rw` profile still stops writes); `data_err=abort`
   aborts the journal rather than committing a transaction whose ordered
-  data failed to write.
+  data failed to write. Every such error is told by `narf_filesystem::watch::tell_error`
+  first, with the inode it is in (fanotify's `FAN_FS_ERROR`).
 
 The driver implements `narf_filesystem::FsInstance` for `Ext2Volume`.
 Per-node ops live on `Ext2Node`, which implements both `FileOps` and

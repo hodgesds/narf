@@ -815,7 +815,7 @@ pub(crate) fn processor_paths() -> Vec<(String, usize)> {
             };
             let apic = narf_acpi::apic_id_for_processor_uid(uid)?;
             let cpu = narf_acpi::cpu_of_apic_id(apic)?;
-            Some((node.path, cpu))
+            Some((node.path.to_string(), cpu))
         })
         .collect()
 }

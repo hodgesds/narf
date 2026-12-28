@@ -19,7 +19,7 @@
 //! A waiter with its own stack sleeps, any other looks again in a loop. The
 //! holder may lock again.
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::sync::{self, EvaluationScope, ExecutionOwner};
 use crate::AmlError;
@@ -39,7 +39,7 @@ struct Holder {
 /// See the module's text.
 #[derive(Debug)]
 pub struct SleepMutex {
-    holder: IrqSafeSpinLock<Option<Holder>>,
+    holder: SharedRegistryLock<Option<Holder>>,
 }
 
 impl Default for SleepMutex {
@@ -65,7 +65,7 @@ impl core::fmt::Debug for SleepMutexGuard<'_> {
 impl SleepMutex {
     pub const fn new() -> Self {
         Self {
-            holder: IrqSafeSpinLock::new(None),
+            holder: SharedRegistryLock::new(None),
         }
     }
 

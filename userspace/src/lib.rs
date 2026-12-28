@@ -66,7 +66,9 @@ pub mod errno;
 mod exec_lock;
 pub mod fd;
 mod file_caps;
+pub(crate) mod file_handle;
 mod fork_signals;
+pub(crate) mod fsnotify;
 mod futex_pi;
 pub mod futex_policy;
 mod group_exec;
@@ -211,6 +213,7 @@ mod abi_drm_prime_tests;
 mod abi_espintcp_tests;
 mod abi_execve_pagein_tests;
 mod abi_execve_paths_tests;
+mod abi_fanotify_tests;
 mod abi_fault_write_tests;
 mod abi_faultaround_tests;
 mod abi_fdio2_tests;
@@ -218,6 +221,7 @@ mod abi_fdio_tests;
 mod abi_file_privs_tests;
 mod abi_filemap_tests;
 mod abi_fsnotify_ns_tests;
+mod abi_fsnotify_tests;
 mod abi_fsx2_tests;
 mod abi_fsx_tests;
 mod abi_futex_pi_tests;
@@ -333,15 +337,16 @@ mod tests;
 pub use interp::{lookup_interpreter, register_interpreter};
 
 pub use fd::{FdEntry, FdTable, FD_CLOEXEC};
+pub use fsnotify::hooks::notify_modify_inode;
 
 pub use handlers::StatBuf;
 pub use pipe::{pipe_pair, PipeRead, PipeWrite};
 
-/// The last user of an address space is gone, or is about to be: its mappings no
-/// longer keep a file open for writing. Whether that user must also unmap it
-/// before it goes on (`mapped_file::closes_promptly`).
+/// The last user of an address space is gone, or is about to be: its mappings keep
+/// no file open any more. Whether that user must also unmap it before it goes on
+/// (`mapped_file::closes_promptly`).
 pub fn release_mapped_file_writers(address_space_id: u64) -> bool {
-    mapped_file::release_writers(address_space_id);
+    mapped_file::release_files(address_space_id);
     mapped_file::closes_promptly(address_space_id)
 }
 

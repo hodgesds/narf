@@ -40,7 +40,7 @@ fn source_bytes(path: &str) -> Result<Vec<u8>, AmlError> {
         // A Field resolves to its data; one too narrow to be a Buffer is
         // an Integer, which Load refuses.
         NodeKind::Field | NodeKind::Name => match named_object(path)?.snapshot()? {
-            PublicValue::Buffer(bytes) => Ok(bytes),
+            PublicValue::Buffer(bytes) => Ok(bytes.into_iter().collect()),
             _ => Err(AmlError::TypeMismatch),
         },
         _ => Err(AmlError::TypeMismatch),
@@ -106,7 +106,7 @@ pub(super) fn load_table(
         // A relative ParameterPath starts from the RootPath node.
         let start = match parameter_path[0] {
             b'\\' | b'^' => state.scope.clone(),
-            _ => parent.clone(),
+            _ => narf_lib::tcb_arena::TcbString::copy_from_str(&parent),
         };
         Some(resolve_string_path(&parameter_path, &start)?)
     };
@@ -126,7 +126,7 @@ pub(super) fn load_table(
 /// to a hex string first; NARF accepts only a String.
 fn string_operand(v: Value) -> Result<Vec<u8>, AmlError> {
     match v.snapshot()? {
-        PublicValue::String(s) => Ok(s.into_bytes()),
+        PublicValue::String(s) => Ok(s.into_bytes().into_iter().collect()),
         _ => Err(AmlError::TypeMismatch),
     }
 }
@@ -177,6 +177,6 @@ fn resolve_string_path(path: &[u8], scope: &str) -> Result<String, AmlError> {
         &name
     };
     resolve_name(lookup, scope)
-        .map(|node| node.path)
+        .map(|node| node.path.to_string())
         .ok_or(AmlError::NameNotFound)
 }

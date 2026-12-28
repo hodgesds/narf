@@ -10,7 +10,7 @@
 //!   policy that decides (a) the order in which an idle thief tries
 //!   victim CPUs and (b) whether a particular task on a victim's
 //!   queue is eligible to be stolen.
-//! - `static STEAL` slot holds one `Arc<dyn StealStrategy>` so the
+//! - `static STEAL` slot holds one `ArenaArcDyn<dyn StealStrategy>` so the
 //!   executor can snapshot-out before taking any per-CPU queue lock,
 //!   avoiding the STEAL → READY[victim] lock-order inversion.
 //! - `install_steal_strategy(&cap, impl)` swaps it under a
@@ -23,20 +23,19 @@
 //!   tiny per-call LCG seeded from (thief, monotonic counter).
 //!
 //! Lock discipline: the executor mutates `READY[victim]` under
-//! `IrqSafeSpinLock`. The steal-strategy slot has its own lock; impls
+//! `SharedRegistryLock`. The steal-strategy slot has its own lock; impls
 //! must NOT be invoked while the queue lock is held. The fast path
-//! clones the `Arc<dyn StealStrategy>` out of the slot, drops the
+//! clones the `ArenaArcDyn<dyn StealStrategy>` out of the slot, drops the
 //! slot lock, and only then walks victims (taking each victim's
 //! READY lock per attempt).
 
-use alloc::boxed::Box;
-use alloc::sync::Arc;
+use crate::tcb::{arena_arc_dyn, ArenaArcDyn};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
 use narf_lib::cpumask::CpuMask;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::affinity::CpuId;
 use crate::policy::TaskMeta;
@@ -230,7 +229,7 @@ impl From<CapError> for StealError {
 /// Idle CPUs can search repeatedly; implementations should bound search work
 /// and avoid allocating on each attempt. The legacy ordering adapter remains
 /// available for existing policies. Impls must avoid re-entering
-/// the scheduler or touching any `IrqSafeSpinLock` that an IRQ
+/// the scheduler or touching any `SharedRegistryLock` that an IRQ
 /// handler could be waiting on.
 pub trait StealStrategy: Send + Sync + 'static {
     /// Stable identifier — surfaced by `current_steal_strategy_name`.
@@ -592,20 +591,21 @@ impl StealStrategy for RandomSteal {
     }
 }
 
-/// `Arc<dyn StealStrategy>` slot. Arc (not Box) so the steal-fast-path
+/// Arena-backed steal-strategy slot. Refcounted so the steal-fast-path
 /// can `clone()` out of the slot O(1) and drop the slot lock before
 /// taking any `READY[victim]` lock — see the lock-discipline comment
 /// at the top of the module.
-static STEAL: [IrqSafeSpinLock<Option<Arc<dyn StealStrategy>>>; narf_lib::percpu::MAX_CPUS] =
-    [const { IrqSafeSpinLock::new(None) }; narf_lib::percpu::MAX_CPUS];
+static STEAL: [SharedRegistryLock<Option<ArenaArcDyn<dyn StealStrategy>>>;
+    narf_lib::percpu::MAX_CPUS] =
+    [const { SharedRegistryLock::new(None) }; narf_lib::percpu::MAX_CPUS];
 
 #[inline]
-fn local_slot() -> &'static IrqSafeSpinLock<Option<Arc<dyn StealStrategy>>> {
+fn local_slot() -> &'static SharedRegistryLock<Option<ArenaArcDyn<dyn StealStrategy>>> {
     &STEAL[narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1)]
 }
 
 /// Install a steal strategy. Cap-gated on `Cap<Steal, Grant>`.
-/// Replaces the previous active strategy; the displaced `Arc` is
+/// Replaces the previous active strategy; the displaced strategy is
 /// dropped (its refcount hits zero once the last in-flight steal
 /// snapshot also drops).
 pub fn install_steal_strategy<S: StealStrategy>(
@@ -613,7 +613,7 @@ pub fn install_steal_strategy<S: StealStrategy>(
     s: S,
 ) -> Result<(), StealError> {
     cap.check_live()?;
-    let replacement: Arc<dyn StealStrategy> = Arc::from(Box::new(s) as Box<dyn StealStrategy>);
+    let replacement = arena_arc_dyn(s, |s| s as &mut dyn StealStrategy);
     for slot in &STEAL {
         *slot.lock() = Some(replacement.clone());
     }
@@ -629,11 +629,11 @@ pub fn install_steal_strategy<S: StealStrategy>(
 /// entry); access control is the debugfs file's mode. The swap takes
 /// effect on the next steal snapshot on every CPU.
 pub fn install_builtin_steal_strategy(name: &str) -> Result<(), StealError> {
-    let replacement: Arc<dyn StealStrategy> = match name {
-        "numa-aware" => Arc::new(NumaAwareSteal),
-        "llc-aware" => Arc::new(LlcAwareSteal),
-        "pick2" => Arc::new(Pick2Steal::new()),
-        "random" => Arc::new(RandomSteal),
+    let replacement: ArenaArcDyn<dyn StealStrategy> = match name {
+        "numa-aware" => arena_arc_dyn(NumaAwareSteal, |s| s as &mut dyn StealStrategy),
+        "llc-aware" => arena_arc_dyn(LlcAwareSteal, |s| s as &mut dyn StealStrategy),
+        "pick2" => arena_arc_dyn(Pick2Steal::new(), |s| s as &mut dyn StealStrategy),
+        "random" => arena_arc_dyn(RandomSteal, |s| s as &mut dyn StealStrategy),
         _ => return Err(StealError::UnknownStrategy),
     };
     for slot in &STEAL {
@@ -653,13 +653,13 @@ pub fn current_steal_strategy_name() -> Option<&'static str> {
 /// strategy is yet installed. Idempotent — re-calling after an explicit
 /// `install_steal_strategy` is a no-op. Called from `crate::init`.
 pub(crate) fn install_default_if_unset() {
-    let replacement: Arc<dyn StealStrategy> =
+    let replacement: ArenaArcDyn<dyn StealStrategy> =
         if BOOT_STEAL_POLICY.load(Ordering::Acquire) == BootStealPolicy::Llc as u8 {
-            Arc::new(LlcAwareSteal)
+            arena_arc_dyn(LlcAwareSteal, |s| s as &mut dyn StealStrategy)
         } else if BOOT_STEAL_POLICY.load(Ordering::Acquire) == BootStealPolicy::Pick2 as u8 {
-            Arc::new(Pick2Steal::new())
+            arena_arc_dyn(Pick2Steal::new(), |s| s as &mut dyn StealStrategy)
         } else {
-            Arc::new(NumaAwareSteal)
+            arena_arc_dyn(NumaAwareSteal, |s| s as &mut dyn StealStrategy)
         };
     for slot in &STEAL {
         let mut slot = slot.lock();
@@ -670,13 +670,13 @@ pub(crate) fn install_default_if_unset() {
 }
 
 /// Executor-side snapshot. Clones the active strategy out of the
-/// slot, drops the slot lock, and returns the `Arc`. Callers walk
+/// slot, drops the slot lock, and returns the handle. Callers walk
 /// the resulting victim list without ever holding the STEAL lock
 /// concurrently with any `READY[victim]` lock.
 ///
 /// Returns `None` when nothing is installed (pre-`init` very early
 /// boot path); the caller treats that as "no steal".
 #[inline]
-pub(crate) fn snapshot() -> Option<Arc<dyn StealStrategy>> {
+pub(crate) fn snapshot() -> Option<ArenaArcDyn<dyn StealStrategy>> {
     local_slot().lock().as_ref().cloned()
 }

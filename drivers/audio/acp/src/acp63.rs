@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Phoenix ACP 6.3 PDM capture, native (no DSP firmware).
 //! References: Linux sound/soc/amd/ps/{pci-ps,ps-common,ps-pdm-dma}.c
@@ -53,6 +54,7 @@ struct Capture {
 #[derive(Debug)]
 struct Controller {
     mmio: MmioRegion,
+    dma: narf_io::DmaDevice,
     irq: Arc<State>,
     route: Option<Route>,
     capture: IrqSafeSpinLock<Capture>,
@@ -132,7 +134,11 @@ impl Controller {
         Ok(())
     }
 
+    #[cfg(feature = "kernel-test")]
     fn init(mmio: MmioRegion) -> Result<Self, SoundError> {
+        Self::init_for(mmio, narf_io::DmaDevice::coherent())
+    }
+    fn init_for(mmio: MmioRegion, dma: narf_io::DmaDevice) -> Result<Self, SoundError> {
         if mmio.len < SCRATCH + 64 {
             return Err(SoundError::NoSuchDevice);
         }
@@ -144,6 +150,7 @@ impl Controller {
         Self::power_up_and_reset(mmio)?;
         Ok(Self {
             mmio,
+            dma,
             irq: State::new(mmio, Kind::Acp),
             route: None,
             capture: IrqSafeSpinLock::new(Capture::default()),
@@ -489,7 +496,7 @@ impl PcmHardware for Pcm {
         }
         // A parked block cannot program the capture engine.
         self.0.ensure_active()?;
-        let ring = Ring::new(params)?;
+        let ring = Ring::new_for(&self.0.dma, params, u64::MAX)?;
         let mut state = self.0.capture.lock();
         self.0.stop(&mut state)?;
         state.ring = Some(ring);
@@ -686,6 +693,10 @@ fn probe_63(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf
         return Err(ProbeError::NotForThisDriver);
     }
     crate::native_pci::power_on(&device, &cap)?;
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let dma =
+        narf_bus::dma::configure_masked(&device, u64::MAX).map_err(|_| ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -696,7 +707,7 @@ fn probe_63(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf
     .map_err(|_| ProbeError::BadDevice)?;
     // SAFETY: Bus probing has exclusively claimed this function and its BAR.
     let mmio = unsafe { narf_bus::bar::map_bar(&device, 0) }.map_err(|_| ProbeError::BadDevice)?;
-    let mut dev = Controller::init(mmio).map_err(|_| ProbeError::BadDevice)?;
+    let mut dev = Controller::init_for(mmio, dma).map_err(|_| ProbeError::BadDevice)?;
     // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
     if !pin_config_has_pdm(unsafe { mmio.read32(PIN_CONFIG) }) {
         return Err(ProbeError::NotForThisDriver);
@@ -725,18 +736,27 @@ fn probe_63(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf
     // the result is deliberately swallowed.
     let _ = crate::acp63_sdw::bind_composed(dev.mmio, &device);
     let weak = Arc::downgrade(&dev);
-    narf_scheduler::spawn(async move {
-        loop {
-            narf_time::SleepUntil::new(Deadline::after_ms(2).as_instant()).await;
-            let Some(dev) = weak.upgrade() else {
-                break;
-            };
-            if !dev.suspended.load(Ordering::Acquire) {
-                dev.irq.service();
-                dev.update(&mut dev.capture.lock());
+    // Built-in domain scoping (#4011 S4): audio service tasks
+    // declare DRIVER_3, the census domain for audio/input. Audit:
+    // the loop services its own controller/codec over MMIO and the
+    // sound core's FRAME-heap card state; no foreign tagged heap,
+    // private slot or confined BPF window, and sleeping is between
+    // polls, so the per-poll scope never spans it.
+    narf_scheduler::spawn_in_domain(
+        async move {
+            loop {
+                narf_time::SleepUntil::new(Deadline::after_ms(2).as_instant()).await;
+                let Some(dev) = weak.upgrade() else {
+                    break;
+                };
+                if !dev.suspended.load(Ordering::Acquire) {
+                    dev.irq.service();
+                    dev.update(&mut dev.capture.lock());
+                }
             }
-        }
-    });
+        },
+        narf_lib::id::DomainId::DRIVER_3,
+    );
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: "acp63-pdm".into(),
         kind: narf_drivers::BoundKind::Audio,
@@ -802,7 +822,7 @@ mod tests {
     impl Fixture {
         fn new() -> Result<Self, SoundError> {
             let memory =
-                alloc_coherent(0x11000, DomainId::DRIVER_0).map_err(|_| SoundError::NoMemory)?;
+                alloc_coherent(0x11000, DomainId::DRIVER_3).map_err(|_| SoundError::NoMemory)?;
             let mmio = MmioRegion {
                 phys: memory.phys_addr(),
                 virt: memory.cpu_mut_ptr::<u8>() as u64,

@@ -182,9 +182,7 @@ pub(super) struct DeviceIoctlContext {
 }
 
 /// `fget` for the calling task, which does not hand out an `O_PATH` file.
-pub(super) fn fget(
-    number: i32,
-) -> Result<narf_filesystem::OpenedFile, narf_filesystem::FsError> {
+pub(super) fn fget(number: i32) -> Result<narf_filesystem::OpenedFile, narf_filesystem::FsError> {
     crate::fd::with_table(current_task_id(), |t| {
         let flags = t.status_flags(number as u32)?;
         let entry = t.get(number as u32)?;
@@ -443,7 +441,7 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
         report(reservation.fd() as i32).map_err(narf_filesystem::InstallFdError::Report)?;
         reservation
             .install(fd::FdEntry {
-                ops: Arc::new(file),
+                ops: narf_filesystem::ioctl_domain::shared_file(file),
                 offset: 0,
                 flags: fd::FD_CLOEXEC,
                 status_flags: 0,
@@ -1027,7 +1025,7 @@ impl DrmSyncFile {
         ctx.write(arg, &data)?;
         reservation
             .install(fd::FdEntry {
-                ops: Arc::new(merged),
+                ops: narf_filesystem::ioctl_domain::shared_file(merged),
                 offset: 0,
                 flags: fd::FD_CLOEXEC,
                 status_flags: 0,
@@ -1121,13 +1119,19 @@ impl narf_filesystem::FileOps for DrmSyncFile {
     /// (`fs/anon_inodes.c::anon_inode_inode`), so all of them report the
     /// same `(st_dev, st_ino)`.
     fn ino(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         narf_filesystem::inode_id::anon_inode().ino
     }
     fn anon_name(&self) -> Option<&'static str> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Some("sync_file")
     }
 
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         narf_filesystem::inode_id::anon_inode().attrs()
     }
 
@@ -1136,14 +1140,22 @@ impl narf_filesystem::FileOps for DrmSyncFile {
         _offset: u64,
         _buf: &'a mut [u8],
     ) -> narf_filesystem::FsFuture<'a, usize> {
-        Box::pin(async { Err(narf_filesystem::FsError::Unsupported) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { Box::pin(async { Err(narf_filesystem::FsError::Unsupported) }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> narf_filesystem::FsFuture<'a, usize> {
-        Box::pin(async { Err(narf_filesystem::FsError::Unsupported) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { Box::pin(async { Err(narf_filesystem::FsError::Unsupported) }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn stat(&self) -> narf_filesystem::Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         narf_filesystem::Stat {
             size: 0,
             blocks: 0,
@@ -1158,6 +1170,9 @@ impl narf_filesystem::FileOps for DrmSyncFile {
     /// `sync_file_ioctl`: MERGE, FILE_INFO and SET_DEADLINE; everything else
     /// is -ENOTTY, answered here rather than through the generic relay so an
     /// unknown command never touches its argument pointer.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_2
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -1176,6 +1191,8 @@ impl narf_filesystem::FileOps for DrmSyncFile {
 
     /// `sync_file_poll`: EPOLLIN once the file's fence (every leaf) signalled.
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         if self.signalled() {
             narf_filesystem::POLL_IN
         } else {
@@ -1185,13 +1202,23 @@ impl narf_filesystem::FileOps for DrmSyncFile {
 
     /// `poll_wait(file, &sync_file->wq, wait)`: a pending file's completion
     /// watch raises this level, so poll and epoll park on it with no timer.
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        self.completion_readiness()
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        match self.completion_readiness() {
+            Some(cell) => {
+                f(cell);
+                true
+            }
+            None => false,
+        }
     }
 
     /// A pending file's level is raised by its completion watch; a signalled
     /// one is readable for good.
     fn readiness_notifies(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         true
     }
 
@@ -1241,7 +1268,7 @@ mod tests {
             if FileOps::poll_deadline(file).is_some() {
                 return TestResult::Fail("pending sync_file published a re-poll deadline");
             }
-            if FileOps::readiness(file).is_none() || FileOps::poll_readiness(file) != 0 {
+            if FileOps::readiness_mask(file).is_none() || FileOps::poll_readiness(file) != 0 {
                 return TestResult::Fail("pending sync_file has no wait queue to park on");
             }
         }
@@ -1572,7 +1599,7 @@ fn relay_fs_ioctl(
                 uid,
                 gid,
             };
-            return poll_blocking(dir.ioctl_new_dir_async(cmd, arg, input, attrs));
+            return poll_blocking(dir.ioctl_new_dir_async_scoped(cmd, arg, input, attrs));
         }
     }
     if let Some(id) = subvolume {
@@ -1585,9 +1612,9 @@ fn relay_fs_ioctl(
         }
         by_id[16..24].copy_from_slice(&flags.to_ne_bytes());
         by_id[56..64].copy_from_slice(&id.to_ne_bytes());
-        return poll_blocking(ops.ioctl_async(BTRFS_IOC_SNAP_DESTROY_V2, arg, &by_id, 0));
+        return poll_blocking(ops.ioctl_async_scoped(BTRFS_IOC_SNAP_DESTROY_V2, arg, &by_id, 0));
     }
-    poll_blocking(ops.ioctl_async(cmd, arg, input, out_size))
+    poll_blocking(ops.ioctl_async_scoped(cmd, arg, input, out_size))
 }
 
 /// [`btrfs_ioctl_permission`] for a snapshot of `source` in `destination`,
@@ -1658,6 +1685,12 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
     // what it may be used for.
     if status_flags & crate::fd::O_PATH != 0 {
         ctx.set_return(errno_ret(EBADF));
+        return;
+    }
+    // The numbers that `compat_sys_ioctl` makes for the VT layer are no program's.
+    const VT_COMPAT: u32 = narf_filesystem::console_tty::COMPAT_VT_IOCTL;
+    if matches!(cmd ^ VT_COMPAT, 0x4B66 | 0x4B67 | 0x4B72) && !ctx.in_ia32_syscall() {
+        ctx.set_return(errno_ret(ENOTTY));
         return;
     }
     // `security_file_ioctl` -> `hook_file_ioctl_common`.
@@ -2271,6 +2304,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 if let Some(path) = peer_path {
                     let mount_id = current_mount_id_at(&path);
                     crate::mqueue::register_fd_path_owned(task, f, path, mount_id);
+                    crate::fsnotify::hooks::opened(task, f);
                 }
                 ctx.set_return(SyscallReturn::ok(f as u64));
             }
@@ -2615,7 +2649,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
 
     let mut ioctl_context = DeviceIoctlContext::new(status_flags);
     ioctl_context.mount_read_only = file_want_write(file.as_deref()).is_err();
-    let ioctl_result = poll_blocking(ops.ioctl_user(cmd, arg as u64, &ioctl_context))
+    let ioctl_result = poll_blocking(ops.ioctl_user_scoped(cmd, arg as u64, &ioctl_context))
         .unwrap_or(Err(narf_filesystem::FsError::WouldBlock));
     // An interruptible driver wait (-ERESTARTSYS): park, then re-execute the
     // ioctl from its original arguments. Nothing above this point has a side
@@ -2672,7 +2706,9 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 };
                 let fence_fd = reservation
                     .install(fd::FdEntry {
-                        ops: Arc::new(DrmSyncFile::vblank(deadline_ns)),
+                        ops: narf_filesystem::ioctl_domain::shared_file(DrmSyncFile::vblank(
+                            deadline_ns,
+                        )),
                         offset: 0,
                         flags: fd::FD_CLOEXEC,
                         status_flags: 0,
@@ -2693,12 +2729,17 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             // driver produced one; a driver without fenced submission keeps
             // the pre-signalled fallback (the stub fence).
             let file = match ops.drm_execbuf_fence() {
-                Some(fence) => DrmSyncFile::device(fence),
+                // Shared fence header: the sync file retains/clones
+                // it in the caller's domain.
+                Some(fence) => DrmSyncFile::device(narf_filesystem::ioctl_domain::shared_fence(
+                    fence,
+                    narf_lib::id::DomainId::DRIVER_2,
+                )),
                 None => DrmSyncFile::signalled_stub(),
             };
             let fence_fd = reservation
                 .install(fd::FdEntry {
-                    ops: Arc::new(file),
+                    ops: narf_filesystem::ioctl_domain::shared_file(file),
                     offset: 0,
                     flags: fd::FD_CLOEXEC,
                     status_flags: 0,
@@ -2753,9 +2794,9 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 ctx.set_return(errno_ret(EOPNOTSUPP));
                 return;
             }
-            if ops.inotify_instance().is_some() {
-                // `inotify_ioctl` handles its small command set directly and
-                // returns ENOTTY for every other request, irrespective of
+            if ops.inotify_instance().is_some() || ops.fanotify_instance().is_some() {
+                // `inotify_ioctl` and `fanotify_ioctl` handle their small command
+                // sets directly and return ENOTTY for every other request, irrespective of
                 // that request's `_IOC` direction/size bits. Do this before
                 // the generic filesystem ioctl relay: decoding an arbitrary
                 // unknown request there can instead fault its invented input
@@ -2773,9 +2814,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             }
             // `btrfs_ioctl_subvol_setflags` asks before it reads the flags.
             if cmd == BTRFS_IOC_SUBVOL_SETFLAGS {
-                if let Err(errno) =
-                    btrfs_ioctl_permission(task, &*ops, file.as_deref(), cmd, &[])
-                {
+                if let Err(errno) = btrfs_ioctl_permission(task, &*ops, file.as_deref(), cmd, &[]) {
                     ctx.set_return(errno_ret(errno));
                     return;
                 }

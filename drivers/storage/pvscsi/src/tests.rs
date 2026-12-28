@@ -524,7 +524,7 @@ fn smoke_pvscsi_model_timeouts() -> TestResult {
     let Some((m, a)) = model() else {
         return TestResult::Fail("bring-up on the model failed");
     };
-    let Ok(buf) = narf_io::alloc_coherent(4096, DomainId::DRIVER_0) else {
+    let Ok(buf) = narf_io::alloc_coherent(4096, DomainId::DRIVER_1) else {
         return TestResult::Fail("alloc");
     };
     let buf = Arc::new(buf);
@@ -590,7 +590,7 @@ fn smoke_pvscsi_model_shutdown() -> TestResult {
     let Some((m, a)) = model() else {
         return TestResult::Fail("bring-up on the model failed");
     };
-    let Ok(buf) = narf_io::alloc_coherent(4096, DomainId::DRIVER_0) else {
+    let Ok(buf) = narf_io::alloc_coherent(4096, DomainId::DRIVER_1) else {
         return TestResult::Fail("alloc");
     };
     let buf = Arc::new(buf);
@@ -625,7 +625,7 @@ fn smoke_pvscsi_model_queue() -> TestResult {
     let Some((m, a)) = model() else {
         return TestResult::Fail("bring-up on the model failed");
     };
-    let Ok(buf) = narf_io::alloc_coherent(4096, DomainId::DRIVER_0) else {
+    let Ok(buf) = narf_io::alloc_coherent(4096, DomainId::DRIVER_1) else {
         return TestResult::Fail("alloc");
     };
     let buf = Arc::new(buf);
@@ -780,7 +780,7 @@ fn smoke_pvscsi_live_queued_io() -> TestResult {
     kt_assert_eq!(d.read(base, (N as u32 * BLOCKS) as u16, &mut saved), Ok(()));
     let mut caps = Vec::new();
     for i in 0..2 * N {
-        let Ok(b) = narf_io::alloc_coherent(bytes, DomainId::DRIVER_0) else {
+        let Ok(b) = narf_io::alloc_coherent(bytes, DomainId::DRIVER_1) else {
             return TestResult::Fail("alloc");
         };
         let p = pattern(i as u8, bytes);

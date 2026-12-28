@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
 // SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 // Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Checked BE-only ring/FWCMD owner. Existing AX/BE source APIs intact.
@@ -785,6 +787,7 @@ fn dma_barrier() {
 /// Native port for checked DMA and the following source FWDL CPU controls.
 /// Common power/packet gates are read-only here; no broad raw MMIO adapter.
 pub(super) struct Native<'a> {
+    dma: Option<narf_io::DmaDevice>,
     region: &'a narf_bus::MmioRegion,
     cap: &'a narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
     fault: Option<power::Error>,
@@ -792,6 +795,21 @@ pub(super) struct Native<'a> {
     qualification: Option<super::be_qualification::Grant<'a>>,
 }
 impl<'a> Native<'a> {
+    pub(super) fn with_device(mut self, device: &narf_bus::BusDevice) -> Self {
+        self.dma = narf_bus::dma::configure_masked(device, 0xff_ffff_ffff).ok();
+        self
+    }
+    pub(super) fn allocate_dma(
+        &self,
+        len: usize,
+        mask: u64,
+    ) -> Result<narf_io::DmaBuffer, power::Error> {
+        self.dma
+            .as_ref()
+            .ok_or(power::Error::Access)?
+            .alloc_coherent_masked(len, narf_lib::id::DomainId::DRIVER_0, mask)
+            .map_err(|_| power::Error::Access)
+    }
     fn packet_source(&self) -> Result<(), power::Error> {
         if let Some(response) = self.qualification.and_then(|grant| grant.packet_response()) {
             super::be_packet_qualification::closed(self.region)?;
@@ -808,6 +826,7 @@ impl<'a> Native<'a> {
         cap: &'a narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
     ) -> Self {
         Self {
+            dma: Some(narf_io::DmaDevice::coherent()),
             region,
             cap,
             fault: None,
@@ -1239,12 +1258,10 @@ unsafe impl cold::DownloadPort for Port<'_, '_> {
         let length = fw::FWCMD_TXDESC_LEN
             .checked_add(bytes.len())
             .ok_or(f::Error::Transport)?;
-        let mut memory = narf_io::alloc_coherent_masked(
-            length,
-            narf_lib::id::DomainId::DRIVER_0,
-            0xff_ffff_ffff,
-        )
-        .map_err(|_| f::Error::Transport)?;
+        let mut memory = self
+            .io
+            .allocate_dma(length, 0xff_ffff_ffff)
+            .map_err(|_| f::Error::Transport)?;
         memory
             .write(0, &descriptor)
             .map_err(|_| f::Error::Transport)?;

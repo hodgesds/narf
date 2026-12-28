@@ -113,7 +113,8 @@ struct Node {
 }
 
 /// Every connector device, by card.
-static NODES: IrqSafeSpinLock<Vec<Node>> = IrqSafeSpinLock::new(Vec::new());
+static NODES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Node>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Run `f` on card `card`'s KMS state, `ENODEV` when the card or the
 /// connector is gone (the device is about to be removed).

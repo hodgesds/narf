@@ -34,7 +34,6 @@
 //!   collection runs when a writer needs space.
 //! - `rp_size=` is accepted and shown but does not reserve space for
 //!   root.
-//! - An unlinked inode goes at once, not at its last close.
 
 #![no_std]
 
@@ -56,12 +55,12 @@ use alloc::sync::{Arc, Weak};
 use narf_drivers_storage_mtd::{registry as mtd_registry, MtdInfo};
 use narf_filesystem::fs_registry::MountRequest;
 use narf_filesystem::{DirOps, FsError, FsFuture, FsInstance, FsStat};
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::compr::ComprMode;
 use crate::format::{JFFS2_MAX_NAME_LEN, JFFS2_SUPER_MAGIC, PAGE_SIZE};
-use crate::fs::{Jffs2, Options};
+use crate::fs::{Jffs2, OpenInodes, Options};
 
 /// Options a mount was given, as `jffs2_show_options` prints them.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -102,6 +101,8 @@ pub fn parse_options(options: &str, mtd_size: u64) -> Result<MountOpts, FsError>
 /// superblock).
 pub struct Jffs2Volume {
     pub(crate) fs: Mutex<Jffs2>,
+    /// `Jffs2::open`, for whoever cannot wait for `fs`.
+    pub(crate) open: Arc<OpenInodes>,
     pub(crate) dev: u64,
     mtd_index: i32,
     opts: IrqSafeSpinLock<MountOpts>,
@@ -129,12 +130,21 @@ impl Jffs2Volume {
             },
         )?;
         Ok(Arc::new_cyclic(|weak| Self {
+            open: Arc::clone(&fs.open),
             fs: Mutex::new(fs),
             dev: narf_filesystem::inode_id::alloc_anon_dev(),
             mtd_index: index,
             opts: IrqSafeSpinLock::new(opts),
             self_weak: weak.clone(),
         }))
+    }
+
+    /// Lock the filesystem, without the inodes that were removed and are not
+    /// open any more.
+    pub(crate) async fn lock_fs(&self) -> MutexGuard<'_, Jffs2> {
+        let mut fs = self.fs.lock().await;
+        fs.evict_removed();
+        fs
     }
 
     fn arc(&self) -> Arc<Self> {
@@ -174,7 +184,7 @@ impl FsInstance for Jffs2Volume {
     /// `jffs2_statfs`.
     fn statfs<'a>(&'a self) -> FsFuture<'a, FsStat> {
         alloc::boxed::Box::pin(async move {
-            let fs = self.fs.lock().await;
+            let fs = self.lock_fs().await;
             let u = fs.usage();
             let page = u64::from(PAGE_SIZE);
             Ok(FsStat {
@@ -207,6 +217,13 @@ impl FsInstance for Jffs2Volume {
         out
     }
 
+    /// `evict_inodes`: what was removed and closed is marked obsolete on flash.
+    fn kill_sb(&self) {
+        if let Some(mut fs) = self.fs.try_lock() {
+            fs.evict_removed();
+        }
+    }
+
     fn always_read_only(&self) -> bool {
         self.fs.try_lock().is_some_and(|fs| fs.read_only)
     }
@@ -221,12 +238,17 @@ impl FsInstance for Jffs2Volume {
     ) -> FsFuture<'a, ()> {
         alloc::boxed::Box::pin(async move {
             use narf_filesystem::sb_flags::RDONLY;
-            let mut fs = self.fs.lock().await;
+            let mut fs = self.lock_fs().await;
             let new = parse_options(options, u64::from(fs.nr_blocks) * u64::from(fs.sector_size))?;
             if sb_mask & RDONLY != 0 {
                 let ro = sb_flags & RDONLY != 0;
                 if !ro && !fs.can_write {
                     return Err(FsError::ReadOnly);
+                }
+                // `sb_prepare_remount_readonly`: the last close of a removed
+                // file writes.
+                if ro && !fs.read_only && self.open.any_removed() {
+                    return Err(FsError::Busy);
                 }
                 fs.read_only = ro;
             }

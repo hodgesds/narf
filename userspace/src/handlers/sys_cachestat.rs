@@ -81,9 +81,7 @@ pub(crate) fn sys_cachestat(ctx: &mut dyn TrapContext) {
     // A filesystem with no page cache of its own reports all-zero, which is
     // the truth for it: nothing of the file is cached, so a caller should
     // read rather than assume.
-    let cs = entry_ops
-        .cachestat_range(first, last)
-        .unwrap_or_default();
+    let cs = entry_ops.cachestat_range(first, last).unwrap_or_default();
 
     let mut out = [0u8; 40];
     for (i, v) in [

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
 //
 // Live EHCI/OHCI/UHCI operation follows the host-controller
 // programming models of Linux drivers/usb/host/ehci-hcd.c,
@@ -8,6 +8,7 @@
 // register sequences and schedule shapes; the implementation here
 // is written against the public EHCI 1.0, OpenHCI 1.0a and UHCI
 // 1.1 specifications cited in ehci.rs / ohci.rs / uhci.rs.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 /*! Live EHCI / OHCI / UHCI host controllers (issue #749).
 //!
@@ -61,9 +62,9 @@
 //! A per-controller supervisor task polls root-hub ports (and
 //! hub downstream ports), debounces connects, resets, assigns
 //! addresses, reads descriptors, sets the configuration and
-//! dispatches: hubs are walked by the supervisor itself, boot
-//! keyboard/mouse interfaces are pumped into the input stack,
-//! and everything else is offered to the USB class-driver
+//! dispatches: hubs are walked by the supervisor itself, HID
+//! interfaces bind through usbhid ([`crate::hid::raw`]) as they do
+//! on xHCI, and everything else is offered to the USB class-driver
 //! registry with a [`crate::device::USBDevice`], exactly as the
 //! xHCI cascade offers it. Each device is registered with
 //! [`crate::usbdev`] first, and stays unconfigured until
@@ -231,13 +232,14 @@ struct Arena {
     free: Vec<u32>,
 }
 
-fn arena_chunk() -> Option<DmaBuffer> {
-    narf_io::alloc_coherent_masked(SLOT_SIZE * ARENA_SLOTS, DomainId::DRIVER_0, 0xFFFF_FFFF).ok()
+fn arena_chunk(dma: &narf_io::DmaDevice) -> Option<DmaBuffer> {
+    dma.alloc_coherent_masked(SLOT_SIZE * ARENA_SLOTS, DomainId::HOST, 0xFFFF_FFFF)
+        .ok()
 }
 
 impl Arena {
-    fn new() -> Option<Self> {
-        let buf = arena_chunk()?;
+    fn new(dma: &narf_io::DmaDevice) -> Option<Self> {
+        let buf = arena_chunk(dma)?;
         // The frame list must be 4 KiB aligned (EHCI
         // PERIODICLISTBASE / UHCI FRBASEADD) and the HCCA 256 B
         // aligned; a coherent allocation is page-aligned, but
@@ -515,6 +517,7 @@ const SETTLE_MS: u64 = 500;
 
 /// One bound legacy host controller.
 pub struct LegacyController {
+    dma: narf_io::DmaDevice,
     id: u8,
     kind: Kind,
     bus_addr: BusAddr,
@@ -706,6 +709,8 @@ fn bring_up(
     cap: &Cap<BusDeviceCap, Write>,
 ) -> Result<LegacyController, &'static str> {
     use narf_bus::pci::cmd;
+    let dma = narf_bus::dma::configure_masked(device, u32::MAX.into())
+        .map_err(|_| "DMA configuration")?;
     let (regs, op_off, n_ports, n_companions) = match kind {
         Kind::Ehci => {
             // SAFETY: probe owns the function; BAR0 is the EHCI
@@ -783,7 +788,7 @@ fn bring_up(
     };
 
     let inner = Inner {
-        arena: Arena::new().ok_or("dma arena")?,
+        arena: Arena::new(&dma).ok_or("dma arena")?,
         devices: BTreeMap::new(),
         next_generation: 1,
         next_serial: 1,
@@ -800,6 +805,7 @@ fn bring_up(
         tt_clears: Vec::new(),
     };
     let controller = LegacyController {
+        dma,
         id: 0,
         kind,
         bus_addr: device.addr,
@@ -1142,6 +1148,13 @@ impl LegacyController {
 /// latched status (shared line) and wake its supervisor.
 /// Completion itself is read from TD status words by the
 /// waiter, so the handler never touches schedule memory.
+/// IRQ entry declared HOST (#4011 S4): the ISR acks controllers
+/// whose descriptor arena labels HOST.
+fn legacy_isr_entry(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
+    legacy_isr();
+    narf_interrupts::dispatch::IrqStatus::Handled
+}
+
 fn legacy_isr() {
     let controllers = CONTROLLERS.lock();
     for c in controllers.iter() {
@@ -1223,10 +1236,6 @@ fn install_intx(controller: &LegacyController, device: &BusDevice, cap: &Cap<Bus
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        fn isr(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
-            legacy_isr();
-            narf_interrupts::dispatch::IrqStatus::Handled
-        }
         static LINES: IrqSafeSpinLock<Vec<narf_interrupts::shared_intx::SharedLine>> =
             IrqSafeSpinLock::new(Vec::new());
         let Ok(pin) = narf_bus::pci::read_intx_pin(cap, device) else {
@@ -1243,7 +1252,7 @@ fn install_intx(controller: &LegacyController, device: &BusDevice, cap: &Cap<Bus
         // every registered legacy controller and acks status.
         let requested =
             // SAFETY: as above; registration is one-shot per function.
-            unsafe { narf_bus::brcmstb::request_intx(addr.bus, devfn, pin, "usb-legacy", 0, isr) };
+            unsafe { narf_bus::brcmstb::request_intx(addr.bus, devfn, pin, "usb-legacy", 0, legacy_isr_entry) };
         if let Ok(line) = requested {
             LINES.lock().push(line);
             let _ = narf_bus::pci::clear_command(cap, device, narf_bus::pci::cmd::INTX_DISABLE);
@@ -1281,7 +1290,12 @@ fn route_intx_x86(device: &BusDevice, cap: &Cap<BusDeviceCap, Write>) -> Option<
     }
     let gsi = route.entry.source_index;
     let vector = narf_interrupts::vector::alloc().ok()?;
-    narf_interrupts::install_handler(vector, legacy_isr);
+    narf_interrupts::install_handler_named_domain_once(
+        vector,
+        "usb-legacy",
+        legacy_isr_entry,
+        DomainId::HOST.raw(),
+    );
     // SAFETY: vector + handler installed above before routing;
     // PCI INTx is level-triggered, active-low.
     let ok = unsafe {
@@ -2268,7 +2282,7 @@ impl LegacyController {
     /// Make room for `count` descriptors.
     fn reserve(&self, count: usize) -> Result<(), UsbError> {
         while self.inner.lock().arena.free.len() < count {
-            let chunk = arena_chunk().ok_or(UsbError::HardwareError(0xFB))?;
+            let chunk = arena_chunk(&self.dma).ok_or(UsbError::HardwareError(0xFB))?;
             self.inner.lock().arena.grow(chunk);
         }
         Ok(())
@@ -2365,7 +2379,9 @@ impl LegacyController {
         self.reserve(td_count)?;
         let data_off = if setup.is_some() { 8 } else { 0 };
         let buf_len = (data_off + len).max(64);
-        let buf = narf_io::alloc_coherent_masked(buf_len, DomainId::DRIVER_0, 0xFFFF_FFFF)
+        let buf = self
+            .dma
+            .alloc_coherent_masked(buf_len, DomainId::HOST, 0xFFFF_FFFF)
             .map_err(|_| UsbError::HardwareError(0xFB))?;
         // SAFETY: fresh coherent buffer, not yet device-visible.
         unsafe {
@@ -3815,18 +3831,12 @@ fn route_in(devices: &BTreeMap<u8, Device>, slot: u8) -> Route {
     route
 }
 
-enum HidBinding {
-    Keyboard(crate::hid::BootKeyboard),
-    Mouse(crate::hid::mouse::BootMouse),
-}
-
 struct Bound {
     usb: crate::device::USBDevice,
     root_port: u8,
     #[allow(dead_code)]
     parent: Option<(u8, u8)>,
     hub_ports: Option<u8>,
-    hid: Option<(HidBinding, u8)>, // binding + interrupt dci
     /// Downstream slots by hub port.
     children: BTreeMap<u8, u8>,
     /// Hub ports released/failed, with retry tick (ms).
@@ -3857,8 +3867,7 @@ impl Bound {
 
     /// Whether a kernel driver holds the device.
     fn driven(&self) -> bool {
-        self.hid.is_some()
-            || self.hub_ports.is_some()
+        self.hub_ports.is_some()
             || self.rec.as_ref().is_some_and(|rec| {
                 rec.claims()
                     .iter()
@@ -4137,7 +4146,6 @@ async fn new_device(
         root_port,
         parent,
         hub_ports: None,
-        hid: None,
         children: BTreeMap::new(),
         hub_retry: BTreeMap::new(),
         descriptor,
@@ -4202,16 +4210,12 @@ async fn hub_descriptor(usb: &crate::device::USBDevice) -> Option<HubDescriptor>
     HubDescriptor::decode(buf.get(..n)?)
 }
 
-/// Bind the drivers of a configured device: hub walk, boot HID pump, or
-/// the class-driver registry. An interface that is not authorized binds
-/// nothing (`usb_probe_interface`).
+/// Bind the drivers of a configured device: hub walk, or the class-driver
+/// registry and, for the HID interfaces, usbhid. An interface that is not
+/// authorized binds nothing (`usb_probe_interface`).
 async fn bind_drivers(controller: &Arc<LegacyController>, bound: &mut Bound, cfg: &[u8]) {
     let slot = bound.usb.slot_id();
-    let parent = bound.parent;
-    let descriptor = bound.descriptor;
-    let vid = u16::from_le_bytes([descriptor[8], descriptor[9]]);
-    let pid = u16::from_le_bytes([descriptor[10], descriptor[11]]);
-    if descriptor[4] == 0x09 {
+    if bound.descriptor[4] == 0x09 {
         let iface = crate::hub::find_hub_interface(cfg).unwrap_or(0);
         if !bound.may_bind(iface) {
             return;
@@ -4249,68 +4253,42 @@ async fn bind_drivers(controller: &Arc<LegacyController>, bound: &mut Bound, cfg
         narf_time::sleep_ms((u64::from(desc.poweron_time_2ms) * 2).max(100)).await;
         return;
     }
-    // Boot keyboard / mouse: pump reports in the supervisor.
-    if let Ok((iface, ep)) = crate::hid::find_boot_keyboard(cfg) {
-        if bound.may_bind(iface) {
-            let dci = ep.dci();
-            let _ = bound
-                .usb
-                .control_out(0x21, 0x0B, 0, u16::from(iface), &[])
-                .await;
-            let _ = bound
-                .usb
-                .control_out(0x21, 0x0A, 0, u16::from(iface), &[])
-                .await;
-            if bound.usb.arm_interrupt_in(dci, 8).is_ok() {
-                let identity = narf_input::evdev::InputId::new(
-                    narf_input::evdev::bus::USB,
-                    vid,
-                    pid,
-                    u16::from_le_bytes([descriptor[12], descriptor[13]]),
-                );
-                let kbd = crate::hid::BootKeyboard::from_configured_endpoint(
-                    slot, iface, dci, parent, identity,
-                );
-                bound.hid = Some((HidBinding::Keyboard(kbd), dci));
-                bound.claim(cfg, &AttachOutcome::Keyboard);
-                return;
-            }
-        }
-    }
-    if let Ok((iface, ep)) = crate::hid::mouse::find_boot_mouse(cfg) {
-        if bound.may_bind(iface) {
-            let dci = ep.dci();
-            let _ = bound
-                .usb
-                .control_out(0x21, 0x0B, 0, u16::from(iface), &[])
-                .await;
-            if bound.usb.arm_interrupt_in(dci, 8).is_ok() {
-                let mouse = crate::hid::mouse::BootMouse::from_configured_endpoint(
-                    slot, iface, dci, parent, vid, pid,
-                );
-                bound.hid = Some((HidBinding::Mouse(mouse), dci));
-                bound.claim(cfg, &AttachOutcome::Mouse);
-                return;
-            }
-        }
-    }
     // Class-driver registry (rtl8xxxu, module drivers, ...). A driver there
-    // takes the whole device, so every interface has to be authorized.
-    if !crate::usbdev::interfaces_of(cfg)
+    // takes every interface that is not HID, so all of them have to be
+    // authorized. It does not see HID interfaces that are not.
+    let interfaces = crate::usbdev::interfaces_of(cfg);
+    let may_bind = |number: u8| bound.may_bind(number);
+    let whole = interfaces
         .iter()
-        .all(|i| bound.may_bind(i.number))
-    {
-        return;
+        .all(|i| i.class == 0x03 || may_bind(i.number));
+    if whole && interfaces.iter().any(|i| may_bind(i.number)) {
+        let dev = Arc::new(bound.usb.clone());
+        let view = crate::usb_intf::strip_interfaces(cfg, may_bind);
+        if crate::class_registry::dispatch_probe(dev, &view, bound.parent) {
+            bound.claim(cfg, &AttachOutcome::UsbClassDriver);
+        }
     }
-    let dev = Arc::new(bound.usb.clone());
-    if crate::class_registry::dispatch_probe(dev, cfg, parent) {
-        bound.claim(cfg, &AttachOutcome::UsbClassDriver);
+    if let Some(rec) = &bound.rec {
+        Box::pin(crate::hid::raw::bind_unclaimed(rec)).await;
     }
 }
 
 /// Take every kernel driver off the device in `slot`; a hub's devices are
 /// disconnected (`hub_disconnect`).
 async fn unbind_drivers(
+    controller: &Arc<LegacyController>,
+    bound: &mut BTreeMap<u8, Bound>,
+    slot: u8,
+) {
+    unbind_class_drivers(controller, bound, slot).await;
+    crate::hid::raw::detach(controller.id, slot).await;
+    if let Some(rec) = bound.get(&slot).and_then(|b| b.rec.as_ref()) {
+        let _ = rec.release_drivers(|_, _| false);
+    }
+}
+
+/// [`unbind_drivers`] but for usbhid, which binds per interface.
+async fn unbind_class_drivers(
     controller: &Arc<LegacyController>,
     bound: &mut BTreeMap<u8, Bound>,
     slot: u8,
@@ -4326,17 +4304,6 @@ async fn unbind_drivers(
     let Some(b) = bound.get_mut(&slot) else {
         return;
     };
-    if let Some((hid, dci)) = b.hid.take() {
-        if let HidBinding::Mouse(mouse) = &hid {
-            mouse.unregister_evdev();
-        }
-        // Dropping a keyboard unregisters its evdev node.
-        drop(hid);
-        // `usb_disable_interface`: the armed transfer goes too.
-        if let Some(token) = controller.pending_token(slot, b.usb.generation(), dci) {
-            let _ = controller.stop_token(&token).await;
-        }
-    }
     b.hub_retry.clear();
     if b.hub_ports.take().is_some() {
         controller.set_hub(slot, None);
@@ -4348,12 +4315,15 @@ async fn unbind_drivers(
     // deadlines.
     crate::enumeration_wait::run(
         crate::class_registry::wait_for_probes(controller.id, Some(slot)),
-        || pump_hid(bound),
+        || crate::hid::raw::pump_legacy_reports(controller.id),
     )
     .await;
     crate::class_registry::dispatch_unbind(controller.id, slot);
     if let Some(rec) = bound.get(&slot).and_then(|b| b.rec.as_ref()) {
-        let _ = rec.release_drivers(|_, _| false);
+        let _ = rec.release_drivers(|iface, owner| {
+            *owner == Owner::Driver("usbhid")
+                && crate::hid::raw::binds_interface(controller.id, slot, iface)
+        });
     }
 }
 
@@ -4425,14 +4395,20 @@ async fn run_authorization(controller: &Arc<LegacyController>, bound: &mut BTree
             continue;
         };
         if unbind {
-            match rec.owner(iface) {
+            let owner = rec.owner(iface);
+            if owner == Some(Owner::Driver("usbhid"))
+                && crate::hid::raw::unbind_interface(id, key.1, iface).await
+            {
+                continue;
+            }
+            match owner {
                 Some(Owner::File(_)) => {
                     crate::usbfs::disconnect_interface(&rec, iface).await;
                     continue;
                 }
-                // A class driver holds the whole device. What is still
-                // authorized is bound again below.
-                Some(Owner::Driver(_)) => unbind_drivers(controller, bound, key.1).await,
+                // A class driver holds every interface that is not HID. What
+                // is still authorized is bound again below.
+                Some(Owner::Driver(_)) => unbind_class_drivers(controller, bound, key.1).await,
                 None => continue,
             }
         } else if rec.owner(iface).is_some() {
@@ -4446,6 +4422,14 @@ async fn run_authorization(controller: &Arc<LegacyController>, bound: &mut BTree
             .filter(|b| !b.driven() && rec.claims().is_empty())
         {
             bind_drivers(controller, b, &cfg).await;
+        } else if !unbind {
+            // usbhid binds an interface on its own.
+            let offset = crate::hid::raw::hid_interface_offsets(&cfg)
+                .into_iter()
+                .find(|&at| cfg.get(at + 2) == Some(&iface));
+            if let Some(offset) = offset {
+                let _ = crate::hid::raw::bind_interface(&rec, &cfg, offset).await;
+            }
         }
     }
 }
@@ -4466,54 +4450,6 @@ async fn clear_translators(controller: &Arc<LegacyController>, bound: &BTreeMap<
             let _ = hub
                 .usb
                 .control_out(request.kind, request.code, value, request.index, &[])
-                .await;
-        }
-    }
-}
-
-/// Take one report of every bound HID device and arm the next.
-fn pump_hid(bound: &mut BTreeMap<u8, Bound>) {
-    for b in bound.values_mut() {
-        if let Some((hid, dci)) = &mut b.hid {
-            let dci = *dci;
-            let mut buf = [0u8; 8];
-            match b.usb.poll_interrupt_in(dci, &mut buf) {
-                Ok(Some(n)) => {
-                    match hid {
-                        HidBinding::Keyboard(kbd) => {
-                            let mut report = [0u8; 8];
-                            report[..n.min(8)].copy_from_slice(&buf[..n.min(8)]);
-                            kbd.translate_report(crate::hid::KbdReport::from_bytes(report));
-                        }
-                        HidBinding::Mouse(mouse) => {
-                            mouse.translate_report(crate::hid::mouse::MouseReport::from_bytes(
-                                &buf[..n.min(8)],
-                            ));
-                        }
-                    }
-                    let _ = b.usb.arm_interrupt_in(dci, 8);
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    let _ = b.usb.arm_interrupt_in(dci, 8);
-                }
-            }
-        }
-    }
-}
-
-/// Send the lamps of every bound keyboard that wants them changed.
-async fn send_leds(bound: &mut BTreeMap<u8, Bound>) {
-    for b in bound.values_mut() {
-        let Some((HidBinding::Keyboard(kbd), _)) = &mut b.hid else {
-            continue;
-        };
-        if let Some(leds) = kbd.leds_due() {
-            // SET_REPORT, output report 0.
-            let interface = u16::from(kbd.interface_num);
-            let _ = b
-                .usb
-                .control_out(0x21, 0x09, 0x0200, interface, &[leds])
                 .await;
         }
     }
@@ -4554,9 +4490,15 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
         // doorbell back.
         controller.ack_advance();
         controller.reap();
-        // HID pump.
-        pump_hid(&mut bound);
-        send_leds(&mut bound).await;
+        {
+            // Runtime phase (#4011 S4): the raw-HID pump is
+            // DRIVER_3; enumeration/bind/detach in this loop is
+            // the FRAME bind-all phase of the supervisor task.
+            let _scope = narf_scheduler::domain_scope::StackfulNestedScope::enter(
+                narf_lib::id::DomainId::DRIVER_3,
+            );
+            crate::hid::raw::pump_legacy(controller.id).await;
+        }
         // The ports of a deauthorized or hub-less root hub, and disabled
         // ones, count as empty.
         let bus = crate::usbdev::legacy_busnum(controller.id);
@@ -5003,8 +4945,8 @@ mod legacy_tests {
     /// A controller over ordinary memory in place of its registers. It
     /// "runs" when the test moves the frame counter.
     fn rig(kind: Kind) -> Option<(LegacyController, DmaBuffer)> {
-        let window = narf_io::alloc_coherent_masked(4096, DomainId::DRIVER_0, 0xFFFF_FFFF).ok()?;
-        let mut arena = Arena::new()?;
+        let window = narf_io::alloc_coherent_masked(4096, DomainId::HOST, 0xFFFF_FFFF).ok()?;
+        let mut arena = Arena::new(&narf_io::DmaDevice::coherent())?;
         let heads = [arena.alloc()?, arena.alloc()?, arena.alloc()?];
         let stop_qtd = arena.alloc()?;
         write_stop_qtd(&arena, stop_qtd);
@@ -5021,6 +4963,7 @@ mod legacy_tests {
             regs.write32(crate::ohci::regs::HC_CONTROL as u64, control.0);
         }
         let controller = LegacyController {
+            dma: narf_io::DmaDevice::coherent(),
             id: LEGACY_ID_BASE,
             kind,
             bus_addr: BusAddr::Mmio(window.phys_addr()),

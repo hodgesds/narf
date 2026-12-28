@@ -36,7 +36,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_power::runtime_pm::{
     RpmActiveRef, RpmEnv, RpmError, RpmFuture, RuntimePmDevice, RuntimePmOps, SchedulerEnv,
 };
@@ -227,7 +227,7 @@ pub(crate) struct Navi22Pm {
     runpm: i32,
     mode: Mode,
     backend: Box<dyn Backend>,
-    device: IrqSafeSpinLock<Option<alloc::sync::Weak<RuntimePmDevice>>>,
+    device: SharedRegistryLock<Option<alloc::sync::Weak<RuntimePmDevice>>>,
 }
 impl core::fmt::Debug for Navi22Pm {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -243,7 +243,7 @@ impl Navi22Pm {
             runpm,
             mode,
             backend,
-            device: IrqSafeSpinLock::new(None),
+            device: SharedRegistryLock::new(None),
         })
     }
     pub(crate) fn attach(&self, device: &Arc<RuntimePmDevice>) {
@@ -326,7 +326,7 @@ struct Registered {
     card: Option<u32>,
     mode: Mode,
 }
-static REGISTERED: IrqSafeSpinLock<Option<Arc<Registered>>> = IrqSafeSpinLock::new(None);
+static REGISTERED: SharedRegistryLock<Option<Arc<Registered>>> = SharedRegistryLock::new(None);
 
 fn registered() -> Option<Arc<Registered>> {
     REGISTERED.lock().clone()

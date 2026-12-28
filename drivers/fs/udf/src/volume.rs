@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! UDF Volume management — AVDP lookup, VDS walk, mount, sector I/O.
 //!
@@ -29,7 +30,7 @@ use alloc::vec;
 use narf_block::{BlockDevice, BlockError, BlockOp, BlockRequest, QosHint};
 use narf_capabilities::{Cap, Read, Write};
 use narf_filesystem::{DirOps, FsError, FsInstance};
-use narf_io::{alloc_coherent, register_with_cap, resolve_cap, unregister, DmaBuffer};
+use narf_io::{alloc_staging, register_with_cap, resolve_cap, unregister, DmaBuffer};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -217,7 +218,7 @@ impl<B: BlockDevice + 'static> UdfVolume<B> {
         // exactly one object-table slot for the lifetime of the
         // volume.
         let buffer =
-            alloc_coherent(SECTOR_SIZE, domain).map_err(|_| FsError::Io(BlockError::IOError))?;
+            alloc_staging(SECTOR_SIZE, domain).map_err(|_| FsError::Io(BlockError::IOError))?;
         let cap = register_with_cap(buffer);
         let io = VolumeIo { cap };
 

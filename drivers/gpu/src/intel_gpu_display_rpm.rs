@@ -80,7 +80,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_power::runtime_pm::{RpmStatus, RuntimePmDevice};
 
 use crate::intel_gpu::Generation;
@@ -285,7 +285,7 @@ struct Entry {
 /// Per-function display wakeref state, keyed by BAR0 physical address.
 #[derive(Debug)]
 pub(crate) struct Registry {
-    entries: IrqSafeSpinLock<Vec<Entry>>,
+    entries: SharedRegistryLock<Vec<Entry>>,
 }
 
 static REGISTRY: Registry = Registry::new();
@@ -293,7 +293,7 @@ static REGISTRY: Registry = Registry::new();
 impl Registry {
     pub(crate) const fn new() -> Self {
         Self {
-            entries: IrqSafeSpinLock::new(Vec::new()),
+            entries: SharedRegistryLock::new(Vec::new()),
         }
     }
 

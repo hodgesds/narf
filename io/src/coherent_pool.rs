@@ -35,15 +35,14 @@
 extern crate alloc;
 
 use alloc::sync::Arc;
-use alloc::vec;
-use alloc::vec::Vec;
 use core::fmt;
 
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 use narf_memory::{PhysAddr, PAGE_SIZE};
 
-use crate::{alloc_with, Coherency, DmaBuffer, IoError};
+use crate::{Coherency, DmaBuffer, IoError};
 
 /// Linux `dev_is_dma_coherent`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -64,7 +63,7 @@ pub struct CoherentPool {
     /// Kernel virtual base of the pool's mapping.
     virt: usize,
     /// One bit per page; set = allocated.
-    bitmap: IrqSafeSpinLock<Vec<u64>>,
+    bitmap: IrqSafeSpinLock<TcbVec<u64>>,
 }
 
 impl fmt::Debug for CoherentPool {
@@ -77,8 +76,14 @@ impl fmt::Debug for CoherentPool {
     }
 }
 
+fn zeroed_bitmap(pages: usize) -> TcbVec<u64> {
+    let mut bitmap = TcbVec::new();
+    bitmap.resize(pages.div_ceil(64), 0);
+    bitmap
+}
+
 /// Every reserved pool created so far, keyed by its physical range.
-static POOLS: IrqSafeSpinLock<Vec<Arc<CoherentPool>>> = IrqSafeSpinLock::new(Vec::new());
+static POOLS: IrqSafeSpinLock<TcbVec<Arc<CoherentPool>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 fn check_range(phys: u64, size: u64) -> Result<usize, IoError> {
     let page = PAGE_SIZE;
@@ -104,18 +109,29 @@ impl CoherentPool {
     /// for the life of the kernel.
     pub unsafe fn reserved(phys: u64, size: u64) -> Result<Arc<Self>, IoError> {
         let pages = check_range(phys, size)?;
-        // Creation is serialized under the registry lock so two callers can
-        // never build two bitmaps over one shared (cached) mapping.
-        let mut pools = POOLS.lock();
         let end = phys + size;
-        for pool in pools.iter() {
-            let pool_end = pool.phys + (pool.pages as u64) * PAGE_SIZE;
-            if pool.phys == phys && pool_end == end {
-                return Ok(pool.clone());
+        // Claim/install: the registry is checked under its lock, the
+        // mapping and bitmap are built with no lock held (ioremap
+        // allocates page tables and may flush TLBs), and install
+        // rechecks under the lock with pre-reserved storage. A
+        // racing creator of the same range wins; the loser's pool
+        // (never published, its bitmap untouched) drops unlocked.
+        // The ioremap itself is cached/shared, so building it twice
+        // aliases nothing.
+        let check = |pools: &[Arc<Self>]| -> Result<Option<Arc<Self>>, IoError> {
+            for pool in pools {
+                let pool_end = pool.phys + (pool.pages as u64) * PAGE_SIZE;
+                if pool.phys == phys && pool_end == end {
+                    return Ok(Some(pool.clone()));
+                }
+                if phys < pool_end && pool.phys < end {
+                    return Err(IoError::PoolRejected);
+                }
             }
-            if phys < pool_end && pool.phys < end {
-                return Err(IoError::PoolRejected);
-            }
+            Ok(None)
+        };
+        if let Some(pool) = check(&POOLS.lock())? {
+            return Ok(pool);
         }
         if (0..pages as u64)
             .any(|i| narf_memory::frame::is_system_ram(PhysAddr::new(phys + i * PAGE_SIZE)))
@@ -140,10 +156,30 @@ impl CoherentPool {
             phys,
             pages,
             virt,
-            bitmap: IrqSafeSpinLock::new(vec![0; pages.div_ceil(64)]),
+            bitmap: IrqSafeSpinLock::new(zeroed_bitmap(pages)),
         });
-        pools.push(pool.clone());
-        Ok(pool)
+        for attempt in 0..4 {
+            narf_lib::sync::tcb_vec_reserve_outside_lock(&POOLS, 1);
+            let install = {
+                let mut pools = POOLS.lock();
+                match check(&pools) {
+                    Ok(Some(existing)) => Ok(existing),
+                    Ok(None) if pools.len() < pools.capacity() || attempt == 3 => {
+                        pools.push(pool.clone());
+                        Ok(pool.clone())
+                    }
+                    Ok(None) => Err(None),
+                    Err(e) => Err(Some(e)),
+                }
+            };
+            match install {
+                Ok(installed) => return Ok(installed),
+                Err(Some(e)) => return Err(e),
+                // Reservation consumed by a peer; grow and retry.
+                Err(None) => continue,
+            }
+        }
+        Err(IoError::NoMemory)
     }
 
     /// A pool over memory the caller has already mapped at `virt`. Used by
@@ -165,7 +201,7 @@ impl CoherentPool {
             phys,
             pages,
             virt,
-            bitmap: IrqSafeSpinLock::new(vec![0; pages.div_ceil(64)]),
+            bitmap: IrqSafeSpinLock::new(zeroed_bitmap(pages)),
         }))
     }
 
@@ -257,6 +293,7 @@ impl CoherentPool {
             cpu_base: core::num::NonZeroUsize::new(cpu),
             pool: Some((self.clone(), first)),
             iommu: None,
+            bringup_bdf: None,
         })
     }
 }
@@ -275,9 +312,17 @@ pub struct DmaDevice {
     /// window first (Linux unless `iommu.forcedac`), and its requester
     /// ID is the BDF. Platform devices behind an SMMU are not PCI.
     pci: bool,
+    /// Backend bring-up claimant requester (see
+    /// `iommu::claim_backend_bringup`): allocation for this device
+    /// is exempt from fail-closed entry while the claim is held.
+    bringup_bdf: Option<u16>,
     /// `*dev->dma_mask` (streaming) and `dev->coherent_dma_mask`.
     dma_mask: u64,
     coherent_dma_mask: u64,
+    /// The device's NUMA node (Linux `dev_to_node`), when firmware
+    /// described one. Coherent allocations prefer it; `None`
+    /// prefers the allocating CPU's node. Never node 0 by default.
+    node: Option<usize>,
 }
 
 /// Linux `DMA_BIT_MASK(n)`.
@@ -314,6 +359,119 @@ pub fn dma_direct_supported(mask: u64, ram_end: u64) -> bool {
 }
 
 impl DmaDevice {
+    /// Whether this buffer's published address is valid in this requester's
+    /// domain and negotiated mask. This does not replace a capability check.
+    pub fn can_access_buffer(&self, buffer: &DmaBuffer) -> bool {
+        if self.coherence == DmaCoherence::NonCoherent
+            && !matches!((&self.pool, &buffer.pool),
+                (Some(device), Some((mapped, _))) if Arc::ptr_eq(device, mapped))
+        {
+            return false;
+        }
+        let address = match (&self.iommu, buffer.iommu.as_deref()) {
+            (Some(device), Some((mapped, iova))) if Arc::ptr_eq(device, mapped) => *iova,
+            (None, None)
+                if crate::iommu::mode().identity_dma_allowed()
+                    || (self.bringup_bdf.is_some() && buffer.bringup_bdf == self.bringup_bdf) =>
+            {
+                buffer.phys_addr().raw()
+            }
+            _ => return false,
+        };
+        address
+            .checked_add(buffer.len().saturating_sub(1) as u64)
+            .is_some_and(|end| end <= self.dma_mask.min(self.coherent_dma_mask))
+    }
+
+    /// Zeroed coherent storage in this requester's DMA domain, under its
+    /// coherent mask. `domain` labels the CPU allocation, not the requester.
+    pub fn alloc_coherent(&self, len: usize, domain: DomainId) -> Result<DmaBuffer, IoError> {
+        dma_alloc_coherent(self, len, domain)
+    }
+
+    /// An additional address ceiling may narrow, never raise, the device's
+    /// negotiated coherent mask.
+    pub fn alloc_coherent_masked(
+        &self,
+        len: usize,
+        domain: DomainId,
+        mask: u64,
+    ) -> Result<DmaBuffer, IoError> {
+        alloc_coherent_for(self, len, domain, mask.min(self.coherent_dma_mask))
+    }
+
+    /// As `alloc_coherent_masked`, without zeroing buddy storage. Every byte
+    /// read by the CPU or device must first be initialized by its producer.
+    pub fn alloc_coherent_masked_unzeroed(
+        &self,
+        len: usize,
+        domain: DomainId,
+        mask: u64,
+    ) -> Result<DmaBuffer, IoError> {
+        alloc_coherent_for_unzeroed(self, len, domain, mask.min(self.coherent_dma_mask))
+    }
+
+    /// A request-owned view of CPU transfer pages, mapped for this
+    /// device with only `dir`'s IOMMU permissions. The original
+    /// owner stays pinned through completion and failed unmap.
+    pub fn map_buffer_dir(
+        &self,
+        buffer: Arc<DmaBuffer>,
+        dir: crate::DmaDirection,
+    ) -> Result<Arc<crate::sg::PageList>, IoError> {
+        let page = narf_memory::PAGE_SIZE as usize;
+        let frames = (0..buffer.len().div_ceil(page))
+            .map(|index| crate::PhysAddr::new(buffer.phys_addr().raw() + (index * page) as u64))
+            .collect();
+        let views = (0..buffer.len().div_ceil(page))
+            .map(|index| buffer.cpu_mut_ptr_at::<u8>((index * page) as u64) as usize)
+            .collect();
+        let list = crate::sg::PageList::new(frames, buffer.len(), buffer.domain())?
+            .with_cpu_views(views)
+            .with_owner(alloc::boxed::Box::new(buffer));
+        self.map_pages_dir(Arc::new(list), dir)
+    }
+
+    /// [`Self::map_buffer_dir`] bidirectional: only for payloads
+    /// the device both reads and writes.
+    pub fn map_buffer(&self, buffer: Arc<DmaBuffer>) -> Result<Arc<crate::sg::PageList>, IoError> {
+        self.map_buffer_dir(buffer, crate::DmaDirection::Bidirectional)
+    }
+
+    /// Map a private view without changing the caller's mappings,
+    /// with only `dir`'s IOMMU permissions. This is required when
+    /// one page list is submitted to several requesters.
+    pub fn map_pages_dir(
+        &self,
+        list: Arc<crate::sg::PageList>,
+        dir: crate::DmaDirection,
+    ) -> Result<Arc<crate::sg::PageList>, IoError> {
+        if crate::iommu::mode().identity_dma_allowed() || self.bringup_exempt() {
+            self.check_direct_pages(&list)?;
+            return Ok(list);
+        }
+        if crate::iommu::dma_blocked() {
+            return Err(IoError::NotMapped);
+        }
+        let frames = (0..list.page_count())
+            .map(|index| list.page(index).ok_or(IoError::InvalidPageList))
+            .collect::<Result<alloc::vec::Vec<_>, _>>()?;
+        let mut mapped = crate::sg::PageList::new(frames, list.len(), list.domain())?
+            .copy_cpu_views_from(&list)
+            .with_owner(alloc::boxed::Box::new(list));
+        self.map_sg_dir(&mut mapped, dir)?;
+        Ok(Arc::new(mapped))
+    }
+
+    /// [`Self::map_pages_dir`] bidirectional: only for payloads
+    /// the device both reads and writes (GPU buffers, UMEM).
+    pub fn map_pages(
+        &self,
+        list: Arc<crate::sg::PageList>,
+    ) -> Result<Arc<crate::sg::PageList>, IoError> {
+        self.map_pages_dir(list, crate::DmaDirection::Bidirectional)
+    }
+
     /// A snooping device with no pool: exactly [`crate::alloc_coherent`].
     /// Its masks are all-ones, so [`dma_alloc_coherent`] is that too.
     pub const fn coherent() -> Self {
@@ -322,8 +480,10 @@ impl DmaDevice {
             pool: None,
             iommu: None,
             pci: false,
+            bringup_bdf: None,
             dma_mask: u64::MAX,
             coherent_dma_mask: u64::MAX,
+            node: None,
         }
     }
 
@@ -397,14 +557,29 @@ impl DmaDevice {
             pool,
             iommu: None,
             pci: false,
+            bringup_bdf: None,
             dma_mask: u64::MAX,
             coherent_dma_mask: u64::MAX,
+            node: None,
         }
     }
 
     /// Route this device's DMA through `domain`: every
     /// [`alloc_coherent_for`] buffer is mapped there and its
     /// `dma_addr()` is the IOVA.
+    /// Record the device's NUMA node (Linux `set_dev_node`):
+    /// coherent allocations for this device — IOMMU-mapped or
+    /// direct — prefer frames on it, falling back nearest-first.
+    pub fn with_node(mut self, node: usize) -> Self {
+        self.node = Some(node);
+        self
+    }
+
+    /// The device's NUMA node, if firmware described one.
+    pub fn node(&self) -> Option<usize> {
+        self.node
+    }
+
     pub fn with_iommu_domain(mut self, domain: Arc<crate::iommu::IommuDomain>) -> Self {
         self.iommu = Some(domain);
         self
@@ -413,6 +588,20 @@ impl DmaDevice {
     /// The device's IOMMU DMA domain, if it translates.
     pub fn iommu_domain(&self) -> Option<&Arc<crate::iommu::IommuDomain>> {
         self.iommu.as_ref()
+    }
+
+    /// Tag this device as the backend bring-up claimant (bus code
+    /// only, after matching the claim to the device's BDF).
+    pub fn with_backend_bringup(mut self, bdf: u16) -> Self {
+        self.bringup_bdf = Some(bdf);
+        self
+    }
+
+    /// Whether this device currently holds the backend bring-up
+    /// exemption for its own allocations.
+    fn bringup_exempt(&self) -> bool {
+        self.bringup_bdf.is_some()
+            && crate::iommu::backend_bringup_claimant().map(|b| b.raw()) == self.bringup_bdf
     }
 
     /// Mark the device a PCI function (bus code, from the device kind).
@@ -426,22 +615,50 @@ impl DmaDevice {
         self.pci
     }
 
-    /// Linux `dma_map_sg(dev, …)`: map `list` into this device's IOMMU
-    /// domain under its streaming `dma_mask`, so
+    /// Linux `dma_map_sg(dev, …, dir)`: map `list` into this
+    /// device's IOMMU domain under its streaming `dma_mask` with
+    /// only `dir`'s permissions, so
     /// [`crate::sg::PageList::segments`] yields IOVAs. Outside
     /// per-domain mode there is nothing to map and segments are
     /// physical. In per-domain mode a device without a domain is
     /// refused (`NotMapped`) — its segments would be physical
-    /// addresses under translation. The mapping lives until the list
-    /// drops (strict unmap + invalidation there).
-    pub fn map_sg(&self, list: &mut crate::sg::PageList) -> Result<(), IoError> {
+    /// addresses under translation. The mapping lives until the
+    /// list drops (strict unmap + invalidation there).
+    pub fn map_sg_dir(
+        &self,
+        list: &mut crate::sg::PageList,
+        dir: crate::DmaDirection,
+    ) -> Result<(), IoError> {
         match &self.iommu {
-            Some(domain) => list.map_into_masked(domain, self.dma_mask, self.pci),
-            None if crate::iommu::mode() == crate::iommu::IommuMode::PerDomain => {
+            Some(domain) => list.map_into_masked_dir(domain, self.dma_mask, self.pci, dir),
+            None if crate::iommu::mode() == crate::iommu::IommuMode::PerDomain
+                || (crate::iommu::dma_blocked() && !self.bringup_exempt()) =>
+            {
                 Err(IoError::NotMapped)
             }
-            None => Ok(()),
+            None => self.check_direct_pages(list),
         }
+    }
+
+    /// [`Self::map_sg_dir`] bidirectional: only for payloads the
+    /// device both reads and writes.
+    pub fn map_sg(&self, list: &mut crate::sg::PageList) -> Result<(), IoError> {
+        self.map_sg_dir(list, crate::DmaDirection::Bidirectional)
+    }
+
+    fn check_direct_pages(&self, list: &crate::sg::PageList) -> Result<(), IoError> {
+        let segments = list.segments();
+        if segments.is_empty()
+            || segments.iter().any(|segment| {
+                segment
+                    .dma
+                    .checked_add(segment.len as u64 - 1)
+                    .is_none_or(|end| end > self.dma_mask)
+            })
+        {
+            return Err(IoError::MaskUnsupported);
+        }
+        Ok(())
     }
 
     pub fn coherence(&self) -> DmaCoherence {
@@ -496,9 +713,13 @@ fn alloc_coherent_for_zeroed(
     dma_mask: u64,
     zero: bool,
 ) -> Result<DmaBuffer, IoError> {
+    crate::assert_coherent_alloc_context();
+    let dma_mask = dma_mask.min(dev.coherent_dma_mask);
     let phys_mask = match &dev.iommu {
         Some(_) => u64::MAX,
-        None if crate::iommu::mode() == crate::iommu::IommuMode::PerDomain => {
+        None if crate::iommu::mode() == crate::iommu::IommuMode::PerDomain
+            || (crate::iommu::dma_blocked() && !dev.bringup_exempt()) =>
+        {
             return Err(IoError::NotMapped)
         }
         None => {
@@ -510,13 +731,15 @@ fn alloc_coherent_for_zeroed(
         (Some(pool), _) => pool.alloc(len, domain, phys_mask)?,
         (None, DmaCoherence::Coherent) => {
             let mask = (phys_mask != u64::MAX).then_some(phys_mask);
-            alloc_with(len, domain, Coherency::Coherent, mask, zero)?
+            crate::alloc_with_node(len, domain, Coherency::Coherent, mask, zero, dev.node)?
         }
         (None, DmaCoherence::NonCoherent) => return Err(IoError::NoCoherentPool),
     };
     if let Some(iommu) = &dev.iommu {
         // On failure `buf` drops and returns its frames: nothing was mapped.
         buf.map_into(iommu, dma_mask, dev.pci)?;
+    } else if dev.bringup_exempt() {
+        buf.bringup_bdf = dev.bringup_bdf;
     }
     Ok(buf)
 }

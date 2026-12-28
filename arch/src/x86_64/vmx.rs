@@ -313,9 +313,12 @@ pub mod proc_secondary {
     pub const ENABLE_ENCLV_EXITING: u32 = 1 << 28;
 }
 
-// VM-exit controls (SDM, "VM-Exit Controls"). Bits past 22 (CET /
-// PKRS / PT loads) are left unnamed until a slice needs them; the
-// raw allowed masks in `ControlCaps` still carry them.
+// VM-exit controls (SDM, "VM-Exit Controls"). The CET / PT load
+// bits past 22 are left unnamed until a slice needs them; the raw
+// allowed masks in `ControlCaps` still carry them. The PKRS load
+// is named: it is the host half of guest PKRS save/restore (every
+// VM exit saves IA32_PKRS into the guest-state field; this bit
+// makes the exit load the host-state field back).
 pub mod exit_ctl {
     pub const SAVE_DEBUG_CONTROLS: u32 = 1 << 2;
     pub const HOST_ADDRESS_SPACE_SIZE: u32 = 1 << 9;
@@ -326,6 +329,7 @@ pub mod exit_ctl {
     pub const SAVE_IA32_EFER: u32 = 1 << 20;
     pub const LOAD_IA32_EFER: u32 = 1 << 21;
     pub const SAVE_VMX_PREEMPTION_TIMER: u32 = 1 << 22;
+    pub const LOAD_IA32_PKRS: u32 = 1 << 29;
 }
 
 // VM-entry controls (SDM, "VM-Entry Controls").
@@ -337,6 +341,10 @@ pub mod entry_ctl {
     pub const LOAD_IA32_PERF_GLOBAL_CTRL: u32 = 1 << 13;
     pub const LOAD_IA32_PAT: u32 = 1 << 14;
     pub const LOAD_IA32_EFER: u32 = 1 << 15;
+    /// Load IA32_PKRS from the guest-state field on entry (the
+    /// guest half of PKRS save/restore; pair with
+    /// `exit_ctl::LOAD_IA32_PKRS`).
+    pub const LOAD_IA32_PKRS: u32 = 1 << 22;
 }
 
 // ---------------------------------------------------------------------
@@ -676,10 +684,18 @@ pub mod field {
     pub const GUEST_PDPTE1: u32 = 0x280C;
     pub const GUEST_PDPTE2: u32 = 0x280E;
     pub const GUEST_PDPTE3: u32 = 0x2810;
+    /// Guest IA32_PKRS (64-bit guest state; written by hardware
+    /// on every VM exit, loaded on entry when the entry control
+    /// is set). Only the low 32 bits are defined.
+    pub const GUEST_IA32_PKRS: u32 = 0x2818;
     // 64-bit host state.
     pub const HOST_IA32_PAT: u32 = 0x2C00;
     pub const HOST_IA32_EFER: u32 = 0x2C02;
     pub const HOST_IA32_PERF_GLOBAL_CTRL: u32 = 0x2C04;
+    /// Host IA32_PKRS, loaded on VM exit when the exit control
+    /// is set. Software must refresh it whenever the host value
+    /// changes between entries (Linux `vmx_sync_vmcs_host_state`).
+    pub const HOST_IA32_PKRS: u32 = 0x2C06;
     // 32-bit control.
     pub const PIN_BASED_VM_EXECUTION_CONTROLS: u32 = 0x4000;
     pub const PRIMARY_PROCESSOR_BASED_VM_EXECUTION_CONTROLS: u32 = 0x4002;

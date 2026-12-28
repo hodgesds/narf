@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: separate Intel CPU backing from requester DMA addresses.
 
 //! Per-PCI-function GT startup and scheduling service. No singleton GT BAR or
 //! ambient firmware bytes: every instance retains its card, PCI authority,
@@ -17,11 +18,7 @@ use crate::{
     intel_gpu_guc_gt::{GtError, GtState, GuCGt},
     intel_gpu_rcs::{GgttArena, SharedArena},
 };
-use alloc::{
-    boxed::Box,
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Read, Write};
@@ -85,7 +82,7 @@ struct State {
     /// The device's HuC image: GT0's on exact TGL, the media GT's on
     /// MTL/Arrow (xe_huc.c::xe_huc_init).
     huc: Option<crate::intel_gpu_huc::Firmware>,
-    probe: Option<Arc<CompletionFence>>,
+    probe: Option<narf_lib::tcb_arena::TcbArc<CompletionFence>>,
     recovery: recovery::Coordinator,
     phase: Phase,
     firmware_frame: Option<(crate::intel_gpu_pipes::Pipe, u32, u64)>,
@@ -349,7 +346,7 @@ struct Owner {
     /// The runtime-PM reference a system sleep holds from preparation to
     /// resume (`pci_pm_suspend` resumes a runtime-suspended function first).
     system_awake: IrqSafeSpinLock<Option<Awake>>,
-    runtime_power: Arc<crate::intel_gpu_power_controls::runtime::Control>,
+    runtime_power: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_power_controls::runtime::Control>,
     state: Mutex<State>,
     suspended: AtomicBool,
     user_epoch: Arc<AtomicU64>,
@@ -368,7 +365,7 @@ struct Owner {
     hwmon: Option<Arc<crate::intel_gpu_hwmon::Monitor>>,
     ccs_control: Option<Arc<crate::intel_gpu_ccs_control::Control>>,
     /// `xe->usm` under `narf.intel.svm=1` on a USM device.
-    usm: Option<Arc<crate::intel_gpu_xe_usm::Usm>>,
+    usm: Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_xe_usm::Usm>>,
     /// The endpoint's gated D3cold platform provider, registered with
     /// the runtime-PM node; `park` opens its gate only for a park
     /// `d3cold::allowed` admitted and VRAM eviction proved.
@@ -379,7 +376,7 @@ struct Owner {
 
 #[derive(Debug)]
 struct Backend {
-    owner: Weak<Owner>,
+    owner: narf_lib::tcb_arena::TcbWeak<Owner>,
     epoch: Arc<AtomicU64>,
     version: Arc<AtomicU32>,
     engines: Arc<core::sync::atomic::AtomicU32>,
@@ -388,7 +385,7 @@ struct Backend {
     facts: Arc<IrqSafeSpinLock<Option<crate::intel_gpu_user::DeviceFacts>>>,
     power_controls: Arc<crate::intel_gpu_power_controls::PowerControls>,
     ccs_control: Option<Arc<crate::intel_gpu_ccs_control::Control>>,
-    usm: Option<Arc<crate::intel_gpu_xe_usm::Usm>>,
+    usm: Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_xe_usm::Usm>>,
     rc6_residency: IrqSafeSpinLock<crate::intel_gpu_rc6::EpochResidency>,
 }
 
@@ -676,9 +673,9 @@ impl crate::intel_gpu_user::UserBackend for Backend {
     }
     fn clear_system_ccs(
         &self,
-        object: Arc<crate::intel_gpu_gem::GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         epoch: u64,
-    ) -> narf_filesystem::FsFuture<'_, Option<Arc<CompletionFence>>> {
+    ) -> narf_filesystem::FsFuture<'_, Option<narf_lib::tcb_arena::TcbArc<CompletionFence>>> {
         Box::pin(async move {
             let owner = self
                 .owner
@@ -711,9 +708,9 @@ impl crate::intel_gpu_user::UserBackend for Backend {
     }
     fn clear_vram(
         &self,
-        object: Arc<crate::intel_gpu_gem::GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         epoch: u64,
-    ) -> narf_filesystem::FsFuture<'_, Arc<CompletionFence>> {
+    ) -> narf_filesystem::FsFuture<'_, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         Box::pin(async move {
             let owner = self
                 .owner
@@ -797,7 +794,7 @@ impl crate::intel_gpu_user::UserBackend for Backend {
                 return Ok(fence);
             }
             if !pool.requires_ccs_clear() {
-                let mut clear = object.begin_cpu_vram_clear()?;
+                let mut clear = crate::intel_gpu_gem::GemObject::begin_cpu_vram_clear(&object)?;
                 // Reserve before any BAR write. Busy callers still own only
                 // untouched private storage and can be cancelled immediately.
                 let reserve_deadline = narf_time::monotonic_ns().saturating_add(100_000_000);
@@ -1025,9 +1022,9 @@ impl crate::intel_gpu_user::UserBackend for Backend {
     fn publish_vram<'a>(
         &'a self,
         epoch: u64,
-        pool: Arc<crate::intel_gpu_vram::Vram>,
-        object: Arc<crate::intel_gpu_gem::GemObject>,
-        fence: Arc<CompletionFence>,
+        pool: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>,
+        object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
+        fence: narf_lib::tcb_arena::TcbArc<CompletionFence>,
         publish: crate::intel_gpu_user::VramPublish<'a>,
     ) -> narf_filesystem::FsFuture<'a, ()> {
         Box::pin(async move {
@@ -1047,7 +1044,9 @@ impl crate::intel_gpu_user::UserBackend for Backend {
                         && !owner.suspended.load(Ordering::Acquire)
                         && owner.user_epoch.load(Ordering::Acquire) == epoch
                         && crate::drm_registry::DrmCard::intel_vram(&*owner.pending.card)
-                            .is_some_and(|owned| Arc::ptr_eq(&owned, &pool))
+                            .is_some_and(|owned| {
+                                narf_lib::tcb_arena::TcbArc::ptr_eq(&owned, &pool)
+                            })
                         && object.in_vram_pool(&pool)
                         && object.initialization_complete(&fence)
                         && owner.pending.window.current()
@@ -1088,7 +1087,7 @@ impl crate::intel_gpu_user::UserBackend for Backend {
         &self,
         request: crate::intel_gpu_exec::copy::CopyRequest,
         epoch: u64,
-    ) -> narf_filesystem::FsFuture<'_, Arc<CompletionFence>> {
+    ) -> narf_filesystem::FsFuture<'_, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         Box::pin(async move {
             let owner = self
                 .owner
@@ -1166,7 +1165,7 @@ impl crate::intel_gpu_user::UserBackend for Backend {
     fn cpu_addr_mirror(&self) -> bool {
         crate::intel_gpu_xe_vm::svm::opted_in()
     }
-    fn usm(&self) -> Option<Arc<crate::intel_gpu_xe_usm::Usm>> {
+    fn usm(&self) -> Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_xe_usm::Usm>> {
         self.usm.clone()
     }
     fn native_xe(&self) -> bool {
@@ -1467,9 +1466,9 @@ impl crate::intel_gpu_user::UserBackend for Backend {
     }
     fn submit<'a>(
         &'a self,
-        context: Arc<crate::intel_gpu_user::UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
         batch: crate::intel_gpu_user::UserBatch,
-    ) -> narf_filesystem::FsFuture<'a, Arc<CompletionFence>> {
+    ) -> narf_filesystem::FsFuture<'a, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         Box::pin(async move {
             self.submit_request(context, batch, None)
                 .await
@@ -1484,7 +1483,7 @@ impl crate::intel_gpu_user::UserBackend for Backend {
 
     fn submit_with_output<'a>(
         &'a self,
-        context: Arc<crate::intel_gpu_user::UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
         batch: crate::intel_gpu_user::UserBatch,
         output: crate::intel_gpu_user::UserOutput<'a>,
     ) -> crate::intel_gpu_user::OutputFuture<'a> {
@@ -1495,10 +1494,11 @@ impl crate::intel_gpu_user::UserBackend for Backend {
 impl Backend {
     async fn submit_request(
         &self,
-        context: Arc<crate::intel_gpu_user::UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
         batch: crate::intel_gpu_user::UserBatch,
         output: Option<&crate::intel_gpu_user::UserOutput<'_>>,
-    ) -> Result<Arc<CompletionFence>, crate::intel_gpu_user::OutputError> {
+    ) -> Result<narf_lib::tcb_arena::TcbArc<CompletionFence>, crate::intel_gpu_user::OutputError>
+    {
         use crate::intel_gpu_user::OutputError;
         let owner = self
             .owner
@@ -1592,7 +1592,7 @@ impl Backend {
 
 /// Runtime-PM callbacks, bound to the owner once it exists. Until then (and
 /// after the owner is gone) suspension is refused and resume is a no-op.
-struct PmOps(IrqSafeSpinLock<Weak<Owner>>);
+struct PmOps(IrqSafeSpinLock<narf_lib::tcb_arena::TcbWeak<Owner>>);
 impl RuntimePmOps for PmOps {
     fn runtime_suspend(&self) -> RpmFuture<'_> {
         let owner = self.0.lock().upgrade();
@@ -1613,7 +1613,7 @@ impl RuntimePmOps for PmOps {
                 owner.pme_capable && owner.pci_pm.pci_enable_wake(d3hot, true) == 0;
             let pme_enabled = display_rpm::pme_enabled(owner.pme_capable, false, enable_wake_ok);
             owner.pme_enabled.store(pme_enabled, Ordering::Release);
-            let result = owner.park().await;
+            let result = Owner::park(&owner).await;
             if result.is_err() && pme_enabled {
                 // A failed suspend disarms wake and clears the flag;
                 // the function stays in D0 and polling continues.
@@ -1645,7 +1645,7 @@ const AUTOSUSPEND_MS: i32 = 1000;
 /// One bounded private BAR write under current PCI capability invocation.
 struct ClearVramChunk<'a>(&'a mut crate::intel_gpu_gem::CpuVramClear);
 impl narf_capabilities::CapOp<BusDeviceCap, Write> for ClearVramChunk<'_> {
-    type Output = Option<Arc<CompletionFence>>;
+    type Output = Option<narf_lib::tcb_arena::TcbArc<CompletionFence>>;
     fn execute(
         self,
         _: &Cap<BusDeviceCap, Write>,
@@ -1669,7 +1669,7 @@ impl Awake {
         Ok(Self(device))
     }
     /// Release when `fence` reaches a terminal state, not at ioctl return.
-    fn until(self, fence: Arc<CompletionFence>) {
+    fn until(self, fence: narf_lib::tcb_arena::TcbArc<CompletionFence>) {
         narf_scheduler::spawn(async move {
             let _ = fence.wait().await;
             drop(self);
@@ -1687,7 +1687,7 @@ impl Drop for Awake {
 /// refused and every user mapping of the BAR window revoked. Dropping it
 /// ends the user revocation, then reopens kernel access.
 struct VramCpuRevocation {
-    pool: Arc<crate::intel_gpu_vram::Vram>,
+    pool: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>,
     revocation: Option<narf_filesystem::mmap_relocation::DeviceFrameRevocation>,
 }
 impl Drop for VramCpuRevocation {
@@ -1702,7 +1702,7 @@ impl Drop for VramCpuRevocation {
 /// published running; that publication drops the revocation first, so the
 /// retried access maps the same frame. A failed resume is `Bus` (SIGBUS),
 /// as xe reports a lost device.
-struct VramRefault(Weak<Owner>);
+struct VramRefault(narf_lib::tcb_arena::TcbWeak<Owner>);
 impl narf_filesystem::mmap_relocation::DeviceFrameRefault for VramRefault {
     fn refault(
         &self,
@@ -1721,8 +1721,10 @@ impl narf_filesystem::mmap_relocation::DeviceFrameRefault for VramRefault {
     }
 }
 
-static PENDING: IrqSafeSpinLock<Vec<Pending>> = IrqSafeSpinLock::new(Vec::new());
-static OWNERS: IrqSafeSpinLock<Vec<Arc<Owner>>> = IrqSafeSpinLock::new(Vec::new());
+static PENDING: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Pending>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+static OWNERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<Owner>>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// The PCI function behind DRM card `card`, when a GT owner (started or
 /// still pending) holds it: the provider or client of a cross-device dma-buf
@@ -1924,7 +1926,9 @@ pub(crate) fn start_pending() {
     let pending = core::mem::take(&mut *PENDING.lock());
     for p in pending {
         let name = alloc::format!("intel-gt-{}", p.index);
-        let ops = Arc::new(PmOps(IrqSafeSpinLock::new(Weak::new())));
+        let ops = Arc::new(PmOps(IrqSafeSpinLock::new(
+            narf_lib::tcb_arena::TcbWeak::new(),
+        )));
         // The probe and forbid references keep the function in D0 until a
         // running, eligible GT explicitly allows autosuspend. The gated
         // ACPI platform provider lets the PCI layer remove power after
@@ -1963,7 +1967,9 @@ pub(crate) fn start_pending() {
             })
             .map(|_| crate::intel_gpu_xe_usm::Usm::new());
         if let Some(usm) = &usm {
-            narf_scheduler::spawn(crate::intel_gpu_xe_usm::serve(Arc::downgrade(usm)));
+            narf_scheduler::spawn(crate::intel_gpu_xe_usm::serve(
+                narf_lib::tcb_arena::TcbArc::downgrade(usm),
+            ));
         }
         let coredump = crate::intel_gpu_error::coredump::arm(p.index);
         let user_epoch = Arc::new(AtomicU64::new(0));
@@ -2018,7 +2024,7 @@ pub(crate) fn start_pending() {
             user_epoch.clone(),
             profile.is_ok(),
         );
-        let owner = Arc::new(Owner {
+        let owner = narf_lib::tcb_arena::TcbArc::new(Owner {
             pending: p,
             pm,
             pci_pm,
@@ -2086,9 +2092,9 @@ pub(crate) fn start_pending() {
             d3cold_platform,
             root_d3cold_platform,
         });
-        *ops.0.lock() = Arc::downgrade(&owner);
+        *ops.0.lock() = narf_lib::tcb_arena::TcbArc::downgrade(&owner);
         let backend = Arc::new(Backend {
-            owner: Arc::downgrade(&owner),
+            owner: narf_lib::tcb_arena::TcbArc::downgrade(&owner),
             epoch: owner.user_epoch.clone(),
             version: owner.user_version.clone(),
             engines: owner.user_engines.clone(),
@@ -2131,11 +2137,11 @@ pub(crate) fn start_pending() {
         // granted, skips both and leaves the runtime wake setting.
         let bus_pm = Arc::new(narf_power::pci_pm::PciSystemPm::new_async_prepared(
             owner.pci_pm.clone(),
-            owner.clone(),
+            Arc::new(OwnerPm(owner.clone())),
         ));
         narf_power::device_pm::register_device_pm_ops(&name, bus_pm);
-        narf_power::system_pm::register_async_system_pm(&name, owner.clone());
-        narf_scheduler::spawn(async move { owner.run().await });
+        narf_power::system_pm::register_async_system_pm(&name, Arc::new(OwnerPm(owner.clone())));
+        narf_scheduler::spawn(async move { Owner::run(owner).await });
     }
 }
 
@@ -2972,13 +2978,13 @@ impl Owner {
         Ok(())
     }
 
-    async fn run(self: Arc<Self>) {
+    async fn run(this: narf_lib::tcb_arena::TcbArc<Self>) {
         // Read-only display format discovery is refreshed after successful GT
         // publication, outside this owner's mutex and without waiting for KMS.
         let mut display_formats_pending = None;
         // The future owns availability. Cancellation closes cached admission,
         // while this card-lifetime Owner continues retaining any DMA graph.
-        let Ok(_worker) = self.reset_publication.worker(self.user_epoch.clone()) else {
+        let Ok(_worker) = this.reset_publication.worker(this.user_epoch.clone()) else {
             return;
         };
         let mut reconfiguration_power = None;
@@ -2992,31 +2998,31 @@ impl Owner {
         loop {
             // Policy changes may invoke PCI resume/GT park callbacks, so
             // service the card-lifetime actor before acquiring the GT mutex.
-            self.runtime_power
+            this.runtime_power
                 .service(|| {
-                    !self.suspended.load(Ordering::Acquire)
-                        && self.user_epoch.load(Ordering::Acquire) != 0
+                    !this.suspended.load(Ordering::Acquire)
+                        && this.user_epoch.load(Ordering::Acquire) != 0
                         && matches!(
-                            narf_bus::pci::power_state(&self.pending.cap, &self.pending.device,),
+                            narf_bus::pci::power_state(&this.pending.cap, &this.pending.device,),
                             Ok(Some(_))
                         )
                 })
                 .await;
-            if !self.suspended.load(Ordering::Acquire) {
-                if !self.display_profile() || self.pm.device.status() == RpmStatus::Active {
+            if !this.suspended.load(Ordering::Acquire) {
+                if !this.display_profile() || this.pm.device.status() == RpmStatus::Active {
                     hpd_poll.active();
-                    crate::intel_gpu::service_external_sst(&self.pending.bar);
+                    crate::intel_gpu::service_external_sst(&this.pending.bar);
                 } else if hpd_awake.is_none()
                     && hpd_poll.due(
                         narf_time::monotonic_ns(),
-                        self.pme_enabled.load(Ordering::Acquire),
+                        this.pme_enabled.load(Ordering::Acquire),
                     )
                 {
                     // A runtime-suspended display touches no register: one
                     // polled detect per DRM_OUTPUT_POLL_PERIOD, under a
                     // wakeref that resumes the function first.
-                    if let Ok(awake) = Awake::take(&self).await {
-                        crate::intel_gpu::service_external_sst(&self.pending.bar);
+                    if let Ok(awake) = Awake::take(&this).await {
+                        crate::intel_gpu::service_external_sst(&this.pending.bar);
                         hpd_awake = Some(awake);
                     }
                 }
@@ -3025,18 +3031,18 @@ impl Owner {
             // Runtime resume can acquire this same GT mutex. Never request
             // power while holding it, and retain the usage reference across
             // verified stop, all new probes and epoch publication.
-            if self
+            if this
                 .ccs_control
                 .as_ref()
                 .is_some_and(|control| control.needs_power())
-                && !self.suspended.load(Ordering::Acquire)
+                && !this.suspended.load(Ordering::Acquire)
             {
                 if reconfiguration_power.is_none() {
-                    match Awake::take(&self).await {
+                    match Awake::take(&this).await {
                         Ok(awake) => reconfiguration_power = Some(awake),
                         Err(_) => {
                             reconfiguration_power_failed = true;
-                            if let Some(control) = &self.ccs_control {
+                            if let Some(control) = &this.ccs_control {
                                 control.close();
                             }
                         }
@@ -3048,8 +3054,8 @@ impl Owner {
             let mut wait = None;
             let mut delay_us = 500;
             let mut settled = false;
-            if !self.suspended.load(Ordering::Acquire) {
-                let mut state = self.state.lock().await;
+            if !this.suspended.load(Ordering::Acquire) {
+                let mut state = this.state.lock().await;
                 // Snapshot the IRQ epoch before servicing any status. The
                 // waiter observes an edge even before its first poll.
                 if let Some(irq) = state.irq.as_ref().filter(|_| !reconfiguration_power_failed) {
@@ -3060,7 +3066,7 @@ impl Owner {
                             drop(wait.take());
                             state.irq.take();
                             log(
-                                self.pending.index,
+                                this.pending.index,
                                 "IRQ delivery closed; using timer completion",
                             );
                         }
@@ -3069,7 +3075,7 @@ impl Owner {
                 let stepped = if reconfiguration_power_failed {
                     Err(RuntimeError::Authority)
                 } else {
-                    self.step(&mut state, reconfiguration_power.is_some())
+                    this.step(&mut state, reconfiguration_power.is_some())
                 };
                 if let Err(error) = stepped {
                     state.recovery.fault();
@@ -3102,19 +3108,19 @@ impl Owner {
                             RuntimeError::Gt(_) => Reason::Recovery,
                             _ => Reason::State,
                         };
-                        let window = self.pending.window.clone();
+                        let window = this.pending.window.clone();
                         let report = gt.error_report(
                             reason,
-                            self.user_epoch.load(Ordering::Acquire),
+                            this.user_epoch.load(Ordering::Acquire),
                             narf_time::monotonic_ns(),
                             || {
-                                narf_bus::pci::power_state(&self.pending.cap, &self.pending.device)
+                                narf_bus::pci::power_state(&this.pending.cap, &this.pending.device)
                                     == Ok(Some(narf_bus::pci::PciPowerState::D0))
                             },
                             |offset| {
                                 if narf_bus::pci::power_state(
-                                    &self.pending.cap,
-                                    &self.pending.device,
+                                    &this.pending.cap,
+                                    &this.pending.device,
                                 ) != Ok(Some(narf_bus::pci::PciPowerState::D0))
                                 {
                                     return None;
@@ -3134,33 +3140,33 @@ impl Owner {
                                     .map_or([0; 32], |firmware| firmware.digest),
                                 || {
                                     narf_bus::pci::power_state(
-                                        &self.pending.cap,
-                                        &self.pending.device,
+                                        &this.pending.cap,
+                                        &this.pending.device,
                                     ) == Ok(Some(narf_bus::pci::PciPowerState::D0))
                                 },
                             );
                         }
-                        crate::intel_gpu_error::record(self.pending.index, report);
+                        crate::intel_gpu_error::record(this.pending.index, report);
                     }
-                    self.close_controls();
-                    if let Some(control) = &self.ccs_control {
+                    this.close_controls();
+                    if let Some(control) = &this.ccs_control {
                         control.close();
                     }
-                    self.close_user_epoch();
+                    this.close_user_epoch();
                     // A display waiter can depend on one of our fences.
                     // Poison its proofs synchronously before reset; never
                     // await the KMS mutex while holding this GT reset mutex.
-                    crate::intel_gpu_kms::quarantine_for_gt_reset(&self.pending.bar);
+                    crate::intel_gpu_kms::quarantine_for_gt_reset(&this.pending.bar);
                     state.parked_epoch = None; // a failed resume is a real loss
                     use core::fmt::Write as _;
                     let _ = writeln!(
                         narf_console::Writer,
                         "intel-gt card{}: closed after {:?}",
-                        self.pending.index,
+                        this.pending.index,
                         error
                     );
                     state.phase = Phase::Failed;
-                    let _ = self.retire_media(&mut state, narf_time::monotonic_ns());
+                    let _ = this.retire_media(&mut state, narf_time::monotonic_ns());
                     // All owner-specific diagnostics/IRQ/admission/display
                     // ordering above precedes the shared hardware cleanup.
                     let State { recovery, gt, .. } = &mut *state;
@@ -3172,18 +3178,18 @@ impl Owner {
                 }
                 if state.phase == Phase::DisplayRecovery {
                     drop(state);
-                    if crate::intel_gpu_kms::recover_after_gt_reset(&self.pending.bar)
+                    if crate::intel_gpu_kms::recover_after_gt_reset(&this.pending.bar)
                         .await
                         .is_err()
                     {
                         log(
-                            self.pending.index,
+                            this.pending.index,
                             "display recovery failed; retained scanout remains quarantined",
                         );
                     }
-                    state = self.state.lock().await;
+                    state = this.state.lock().await;
                     if state.phase == Phase::DisplayRecovery
-                        && !self.suspended.load(Ordering::Acquire)
+                        && !this.suspended.load(Ordering::Acquire)
                     {
                         if let Some(epoch) = state.gt.as_ref().and_then(GuCGt::user_epoch) {
                             let configuration =
@@ -3207,14 +3213,14 @@ impl Owner {
                                 }
                                 reset_published = true;
                                 display_formats_pending = Some(epoch);
-                                self.power_controls.activate(epoch);
-                                self.runtime_power.activate(epoch);
-                                if let Some(hwmon) = &self.hwmon {
+                                this.power_controls.activate(epoch);
+                                this.runtime_power.activate(epoch);
+                                if let Some(hwmon) = &this.hwmon {
                                     hwmon.activate(epoch);
                                 }
-                                self.user_epoch.store(epoch, Ordering::Release);
+                                this.user_epoch.store(epoch, Ordering::Release);
                                 crate::intel_gpu_guc_log::stream::publish(
-                                    &self.log_publication,
+                                    &this.log_publication,
                                     log_incarnation,
                                 );
                                 state.parked_epoch = None;
@@ -3226,7 +3232,7 @@ impl Owner {
                                     clients.release();
                                 }
                             };
-                            let configured = match (&self.ccs_control, configuration) {
+                            let configured = match (&this.ccs_control, configuration) {
                                 (Some(control), Some(configuration)) => {
                                     control.publish_with(epoch, configuration, publish)
                                 }
@@ -3240,9 +3246,9 @@ impl Owner {
                                 // DisplayRecovery is not a polling phase:
                                 // the next step returns State and takes the
                                 // common fatal/reset path before admission.
-                                self.close_controls();
-                                self.close_user_epoch();
-                                if let Some(control) = &self.ccs_control {
+                                this.close_controls();
+                                this.close_user_epoch();
+                                if let Some(control) = &this.ccs_control {
                                     control.close();
                                 }
                                 drop(state);
@@ -3254,22 +3260,22 @@ impl Owner {
                 }
                 if state.phase == Phase::Running {
                     if let Some(gt) = state.gt.as_mut() {
-                        self.power_controls.service(
+                        this.power_controls.service(
                             gt,
-                            self.user_epoch.load(Ordering::Acquire),
+                            this.user_epoch.load(Ordering::Acquire),
                             narf_time::monotonic_ns(),
                         );
                     }
                 }
                 if state.phase == Phase::Running {
-                    if let Some(hwmon) = &self.hwmon {
-                        let mmio = self.pending.window.clone();
+                    if let Some(hwmon) = &this.hwmon {
+                        let mmio = this.pending.window.clone();
                         hwmon.service_mmio(
-                            self.user_epoch.load(Ordering::Acquire),
+                            this.user_epoch.load(Ordering::Acquire),
                             narf_time::monotonic_ns(),
                             &mmio,
                             || {
-                                narf_bus::pci::power_state(&self.pending.cap, &self.pending.device)
+                                narf_bus::pci::power_state(&this.pending.cap, &this.pending.device)
                                     == Ok(Some(narf_bus::pci::PciPowerState::D0))
                             },
                         );
@@ -3283,18 +3289,18 @@ impl Owner {
                         .and_then(GuCGt::engines)
                         .unwrap_or_default();
                     state.irq = crate::intel_gpu_gt_irq::GtIrq::for_device(
-                        self.pending.window.clone(),
-                        self.pending.cap,
-                        self.pending.device,
+                        this.pending.window.clone(),
+                        this.pending.cap,
+                        this.pending.device,
                         engines,
                     )
                     .ok();
                     if state.irq.is_some() {
-                        log(self.pending.index, "MSI completion delivery installed");
+                        log(this.pending.index, "MSI completion delivery installed");
                         delay_us = 10; // first drain before opening tile master
                     } else {
                         log(
-                            self.pending.index,
+                            this.pending.index,
                             "MSI unavailable; using timer completion",
                         );
                     }
@@ -3303,24 +3309,24 @@ impl Owner {
                 let failed = state.phase == Phase::Failed;
                 if client_gate_failed != failed {
                     client_gate_failed = failed;
-                    crate::intel_gpu_ccs_control::owner_failed(self.pending.index, failed);
+                    crate::intel_gpu_ccs_control::owner_failed(this.pending.index, failed);
                 }
             }
             if let Some(epoch) = display_formats_pending {
-                if crate::intel_gpu_kms::refresh_formats_after_publication(&self.pending.bar, epoch)
+                if crate::intel_gpu_kms::refresh_formats_after_publication(&this.pending.bar, epoch)
                 {
                     display_formats_pending = None;
                 }
             }
             if (settled && display_formats_pending.is_none())
-                || self.suspended.load(Ordering::Acquire)
+                || this.suspended.load(Ordering::Acquire)
             {
                 // The polled detect's resume finished (or cannot), including
                 // the post-publication display pass: its put re-arms
                 // autosuspend against a running GT.
                 drop(hpd_awake.take());
             }
-            self.arm_autosuspend().await;
+            this.arm_autosuspend().await;
             narf_scheduler::yield_now().await;
             let deadline = narf_time::Deadline::after_us(delay_us);
             if let Some(wait) = wait {
@@ -4073,23 +4079,23 @@ impl Owner {
     /// route, VRAM below threshold) is VRAM evicted first and the
     /// platform gate opened for the PCI layer; anything else is an
     /// honest D3hot park with LMEM preserved.
-    async fn park(self: &Arc<Self>) -> Result<(), RpmError> {
+    async fn park(this: &narf_lib::tcb_arena::TcbArc<Self>) -> Result<(), RpmError> {
         // A previous park's admission never carries into this one.
-        self.d3cold_platform.set_allowed(false);
-        let mut state = self.state.lock().await;
+        this.d3cold_platform.set_allowed(false);
+        let mut state = this.state.lock().await;
         // xe_display_pm_runtime_suspend{,_late}: the display wakerefs already
         // kept the RPM core from calling here; re-read the holds (lit pipes,
         // DC_off, the deferred DC re-entry, external routes, KMS work).
-        let display = if self.display_profile() {
-            display_rpm::hold(self.pending.index, &self.pending.bar)
+        let display = if this.display_profile() {
+            display_rpm::hold(this.pending.index, &this.pending.bar)
         } else {
             None
         };
-        let local = self.pending.card.intel_vram_used();
+        let local = this.pending.card.intel_vram_used();
         if display_rpm::park_refusal(
-            self.suspended.load(Ordering::Acquire),
+            this.suspended.load(Ordering::Acquire),
             state.phase == Phase::Running,
-            self.profile,
+            this.profile,
             display,
         )
         .is_some()
@@ -4100,15 +4106,15 @@ impl Owner {
         // No DMI source in this crate yet: the BMG NUC13RNG zero
         // threshold is fixture-pinned in `d3cold` only.
         let battlemage =
-            GtPlatform::from_pci(self.pending.device.id.vendor, self.pending.device.id.device)
+            GtPlatform::from_pci(this.pending.device.id.vendor, this.pending.device.id.device)
                 == Some(GtPlatform::Battlemage);
         let d3cold = d3cold::allowed(
             d3cold::evaluate(
-                &self.pending.device,
-                self.root_d3cold_platform
+                &this.pending.device,
+                this.root_d3cold_platform
                     .as_ref()
                     .and_then(|root| root.pr3_present()),
-                self.d3cold_platform.platform_d3cold_supported(),
+                this.d3cold_platform.platform_d3cold_supported(),
             ),
             local.unwrap_or(0),
             d3cold::threshold_mb(battlemage, None),
@@ -4118,49 +4124,49 @@ impl Owner {
         let mut d3cold_armed = false;
         if d3cold.is_ok() {
             drop(state);
-            d3cold_armed = self.evict_vram_all().await.is_ok() && !self.vram_unsaved();
+            d3cold_armed = this.evict_vram_all().await.is_ok() && !this.vram_unsaved();
             if !d3cold_armed {
                 // Power stays on: pinned data is still in VRAM.
-                self.discard_vram_backups().await;
+                this.discard_vram_backups().await;
             }
-            state = self.state.lock().await;
-            let display = if self.display_profile() {
-                display_rpm::hold(self.pending.index, &self.pending.bar)
+            state = this.state.lock().await;
+            let display = if this.display_profile() {
+                display_rpm::hold(this.pending.index, &this.pending.bar)
             } else {
                 None
             };
             if display_rpm::park_refusal(
-                self.suspended.load(Ordering::Acquire),
+                this.suspended.load(Ordering::Acquire),
                 state.phase == Phase::Running,
-                self.profile,
+                this.profile,
                 display,
             )
             .is_some()
             {
                 if d3cold_armed {
-                    self.discard_vram_backups().await;
+                    this.discard_vram_backups().await;
                 }
                 return Err(RpmError::Busy);
             }
         }
-        let vram_cpu = match self.close_vram_cpu() {
+        let vram_cpu = match Owner::close_vram_cpu(this) {
             Ok(vram_cpu) => vram_cpu,
             Err(()) => {
                 if d3cold_armed {
-                    self.discard_vram_backups().await;
+                    this.discard_vram_backups().await;
                 }
                 return Err(RpmError::Busy);
             }
         };
         // The media GuC shares GT0's GGTT: prove its stop before GT0 parks.
         // A refusal leaves GT0 running; an unproven stop forbids D3.
-        if !self.stop_media(&mut state).await {
+        if !this.stop_media(&mut state).await {
             if d3cold_armed {
-                self.discard_vram_backups().await;
+                this.discard_vram_backups().await;
             }
             return Err(RpmError::Busy);
         }
-        let epoch = self.user_epoch.load(Ordering::Acquire);
+        let epoch = this.user_epoch.load(Ordering::Acquire);
         let (epoch, engines, compute) = {
             let State { recovery, gt, .. } = &mut *state;
             let accepted = gt.as_ref().ok_or(RpmError::Failed).and_then(|gt| {
@@ -4176,33 +4182,33 @@ impl Owner {
                 Ok(accepted) => accepted,
                 Err(error) => {
                     if d3cold_armed {
-                        self.discard_vram_backups().await;
+                        this.discard_vram_backups().await;
                     }
                     return Err(error);
                 }
             }
         };
         state.irq.take(); // mask and synchronize while still in D0
-        self.close_controls();
+        this.close_controls();
         // Runtime park preserves user_epoch but retires this firmware upload.
         // A queued diagnostic open must never migrate to the resumed image.
-        self.close_log_publication();
+        this.close_log_publication();
         state.irq_tried = false;
         let gt = state.gt.as_mut().expect("running GT");
         let stopped = gt.begin_stop(narf_time::monotonic_ns()).is_ok()
             && gt
                 .wait_with_access(|| {
-                    narf_bus::pci::power_state(&self.pending.cap, &self.pending.device)
+                    narf_bus::pci::power_state(&this.pending.cap, &this.pending.device)
                         == Ok(Some(narf_bus::pci::PciPowerState::D0))
                 })
                 .await
                 == Ok(GtState::Stopped);
         if !stopped {
             // Uncertain hardware: close admission; the worker owns recovery.
-            self.close_user_epoch();
+            this.close_user_epoch();
             state.phase = Phase::Failed;
             if d3cold_armed {
-                self.discard_vram_backups().await;
+                this.discard_vram_backups().await;
             }
             return Err(RpmError::Failed);
         }
@@ -4211,17 +4217,17 @@ impl Owner {
         state.parked_epoch = Some((epoch, engines, compute));
         state.vram_cpu = vram_cpu;
         state.phase = Phase::Parked;
-        if self.display_profile() {
+        if this.display_profile() {
             // The DMC program and DC target stay across D3hot; the first
             // publication after the resume re-verifies the program.
-            crate::intel_gpu_dc_states::runtime_suspend_for_bar(&self.pending.bar);
+            crate::intel_gpu_dc_states::runtime_suspend_for_bar(&this.pending.bar);
         }
         // Open the platform gate only now: the PCI layer removes power
         // after D3hot exactly for this admitted, evicted park
         // (`pci_d3cold_enable`); `unpark` closes it again.
-        self.d3cold_platform.set_allowed(d3cold_armed);
+        this.d3cold_platform.set_allowed(d3cold_armed);
         log(
-            self.pending.index,
+            this.pending.index,
             &alloc::format!(
                 "runtime suspended (idle) to {}; D3cold {d3cold:?}",
                 if d3cold_armed { "D3cold" } else { "D3hot" }
@@ -4234,8 +4240,10 @@ impl Owner {
     /// refuse kernel BAR access (refused while one is in flight), then revoke
     /// the BAR window's user mappings (refused while a fork or an unseen
     /// alias is in flight). `None` without a published VRAM pool.
-    fn close_vram_cpu(self: &Arc<Self>) -> Result<Option<VramCpuRevocation>, ()> {
-        let Some(pool) = crate::drm_registry::DrmCard::intel_vram(&*self.pending.card) else {
+    fn close_vram_cpu(
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
+    ) -> Result<Option<VramCpuRevocation>, ()> {
+        let Some(pool) = crate::drm_registry::DrmCard::intel_vram(&*this.pending.card) else {
             return Ok(None);
         };
         if !pool.close_cpu_access() {
@@ -4246,7 +4254,7 @@ impl Owner {
             revocation: None,
         };
         let (start, len) = closed.pool.cpu_window();
-        let refault = Arc::new(VramRefault(Arc::downgrade(self)));
+        let refault = Arc::new(VramRefault(narf_lib::tcb_arena::TcbArc::downgrade(this)));
         // On refusal `closed` drops here and reopens kernel access.
         closed.revocation = Some(
             crate::intel_gpu_gem::cpu_mapping::revoke_window(start, len, refault)
@@ -4434,6 +4442,46 @@ impl Owner {
             drop(state);
             narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
         }
+    }
+}
+
+/// `Arc<dyn ...>` view of the arena-held owner for the power
+/// registries, which hold trait objects.
+struct OwnerPm(narf_lib::tcb_arena::TcbArc<Owner>);
+
+impl core::fmt::Debug for OwnerPm {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OwnerPm").finish_non_exhaustive()
+    }
+}
+
+impl narf_power::device_pm::DevicePmOps for OwnerPm {
+    fn prepare(&self) -> Result<bool, narf_power::device_pm::DeviceSuspendError> {
+        narf_power::device_pm::DevicePmOps::prepare(&*self.0)
+    }
+    fn runtime_suspended(&self) -> bool {
+        narf_power::device_pm::DevicePmOps::runtime_suspended(&*self.0)
+    }
+    fn may_wakeup(&self) -> bool {
+        narf_power::device_pm::DevicePmOps::may_wakeup(&*self.0)
+    }
+    fn complete(&self) {
+        narf_power::device_pm::DevicePmOps::complete(&*self.0)
+    }
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DeviceSuspendError> {
+        narf_power::device_pm::DevicePmOps::suspend(&*self.0)
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DeviceSuspendError> {
+        narf_power::device_pm::DevicePmOps::resume(&*self.0)
+    }
+}
+
+impl narf_power::system_pm::AsyncSystemPm for OwnerPm {
+    fn prepare_suspend(&self) -> narf_power::system_pm::SystemPmFuture<'_> {
+        narf_power::system_pm::AsyncSystemPm::prepare_suspend(&*self.0)
+    }
+    fn resume_from_suspend(&self) -> narf_power::system_pm::SystemPmFuture<'_> {
+        narf_power::system_pm::AsyncSystemPm::resume_from_suspend(&*self.0)
     }
 }
 
@@ -4706,7 +4754,7 @@ const RESTORE_WAIT_NS: u64 = 60_000_000_000;
 async fn restore_pinned_after_resume(
     card: u32,
     backend: Arc<dyn crate::intel_gpu_user::UserBackend>,
-    pool: Arc<crate::intel_gpu_vram::Vram>,
+    pool: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>,
 ) {
     let deadline = narf_time::monotonic_ns().saturating_add(RESTORE_WAIT_NS);
     loop {
@@ -4736,7 +4784,9 @@ async fn restore_pinned_after_resume(
 /// Queue another owned kernel context probe on the actual registered function.
 /// The per-card worker owns CT progression; cancelling the returned waiter
 /// never removes the context or releases DMA memory.
-pub async fn kernel_probe(index: u32) -> Result<Arc<CompletionFence>, RuntimeError> {
+pub async fn kernel_probe(
+    index: u32,
+) -> Result<narf_lib::tcb_arena::TcbArc<CompletionFence>, RuntimeError> {
     let owner = OWNERS
         .lock()
         .iter()
@@ -4831,7 +4881,7 @@ fn seed_discrete_display_card(
     kms.native.push(NativeOutput {
         connector: 3,
         edid: None,
-        timings: alloc::vec::Vec::new(),
+        timings: narf_lib::tcb_arena::TcbVec::new(),
         color_format: None,
         broadcast_rgb: Some(0),
         vrr_capable: None,
@@ -4859,6 +4909,12 @@ pub(crate) fn probe_nvl_display(
     if GtPlatform::from_pci(device.id.vendor, device.id.device) != Some(GtPlatform::NovaLakeS) {
         return Err(narf_bus::ProbeError::NotForThisDriver);
     }
+    if !crate::intel_gpu::dma::nova_firmware_route_allowed(
+        GtPlatform::NovaLakeS,
+        narf_io::iommu::mode(),
+    ) {
+        return Err(narf_bus::ProbeError::NotForThisDriver);
+    }
     if PENDING.lock().iter().any(|p| p.device.addr == device.addr)
         || OWNERS
             .lock()
@@ -4867,6 +4923,11 @@ pub(crate) fn probe_nvl_display(
     {
         return Ok(());
     }
+    // This route preserves the verified firmware-lit display. The caller's
+    // primary readout already proved D0 and stable decoded BAR0; parking PCI
+    // here would destroy the display this explicit route exists to retain.
+    let dma =
+        crate::intel_gpu::dma::configure(&device).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -4877,6 +4938,8 @@ pub(crate) fn probe_nvl_display(
     .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     // SAFETY: the PCI probe grants exclusive ownership of this function's BAR0.
     let bar = unsafe { narf_bus::bar::map_bar(&device, 0) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    crate::intel_gpu::dma::install(&device, bar, dma)
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     let index = crate::drm_registry::count() as u32;
     let card = Arc::new(IntelGpuCard::new(
@@ -4938,6 +5001,10 @@ pub(crate) fn probe_discrete(
     {
         return Ok(());
     }
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let dma =
+        crate::intel_gpu::dma::configure(&device).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -4948,6 +5015,8 @@ pub(crate) fn probe_discrete(
     .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     // SAFETY: the PCI probe grants exclusive ownership of this function's BAR0.
     let bar = unsafe { narf_bus::bar::map_bar(&device, 0) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    crate::intel_gpu::dma::install(&device, bar, dma)
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     // LMEM BAR: write-combining for the prefetchable window. A failed or
     // conflicting mapping leaves VRAM unpublished rather than refusing the GT.
@@ -5087,7 +5156,7 @@ mod tests {
         assert!(pool.cpu_access().is_none());
         drop(guard);
         assert!(pool.cpu_access().is_some());
-        let mut refault = VramRefault(Weak::new()).refault(bar.phys);
+        let mut refault = VramRefault(narf_lib::tcb_arena::TcbWeak::new()).refault(bar.phys);
         let outcome = refault
             .as_mut()
             .poll(&mut Context::from_waker(core::task::Waker::noop()));

@@ -13,8 +13,9 @@
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::{
-    IommuDeviceConfig, IommuOp, ReqAttach, ReqDetach, ReqHeader, ReqMap, ReqUnmap,
-    VIRTIO_IOMMU_PCI_DEVICE, VIRTIO_IOMMU_PCI_VENDOR,
+    unattached_bypass, IommuDeviceConfig, IommuOp, ReqAttach, ReqDetach, ReqHeader, ReqMap,
+    ReqUnmap, VIRTIO_IOMMU_F_BYPASS, VIRTIO_IOMMU_F_BYPASS_CONFIG, VIRTIO_IOMMU_PCI_DEVICE,
+    VIRTIO_IOMMU_PCI_VENDOR,
 };
 
 // ── Stage 1: PCI match + device-cfg decode ─────────────────────────
@@ -48,7 +49,9 @@ fn smoke_virtio_iommu_pci_config_decode() -> TestResult {
     // Synthesised §5.16.4 wire image. Decode → re-encode must
     // reproduce the bytes verbatim.
     let cfg = IommuDeviceConfig {
-        bypass: 0,
+        // Pin the bypass byte at +0x24: it used to fall outside
+        // the truncated wire size and always decode as 0.
+        bypass: 1,
         page_size_mask: 0x0000_0000_0000_F000, // 4 KiB only
         input_range_start: 0x0000_0000_0000_0000,
         input_range_end: 0x0000_FFFF_FFFF_FFFF,
@@ -74,6 +77,25 @@ fn smoke_virtio_iommu_pci_config_decode() -> TestResult {
     // Short slice → None.
     if IommuDeviceConfig::decode(&bytes[..0x20]).is_some() {
         return TestResult::Fail("decode accepted short slice");
+    }
+    if bytes[0x24] != 1 {
+        return TestResult::Fail("bypass byte not at +0x24");
+    }
+    // Pre-F_BYPASS_CONFIG config (through probe_size) still decodes.
+    match IommuDeviceConfig::decode(&bytes[..0x24]) {
+        Some(c) if c.bypass == 0 && c.probe_size == 64 => {}
+        _ => return TestResult::Fail("short legacy config refused"),
+    }
+    // Blocking default: neither legacy F_BYPASS negotiated nor the
+    // bypass byte set. The byte counts even unnegotiated (it is in
+    // effect whenever offered).
+    if unattached_bypass(0, 0)
+        || !unattached_bypass(1u64 << VIRTIO_IOMMU_F_BYPASS, 0)
+        || !unattached_bypass(0, 1)
+        || !unattached_bypass(1u64 << VIRTIO_IOMMU_F_BYPASS_CONFIG, 1)
+        || unattached_bypass(1u64 << VIRTIO_IOMMU_F_BYPASS_CONFIG, 0)
+    {
+        return TestResult::Fail("unattached_bypass polarity wrong");
     }
     TestResult::Pass
 }

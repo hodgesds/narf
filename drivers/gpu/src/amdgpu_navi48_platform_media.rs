@@ -30,7 +30,7 @@ impl Submitter {
     pub(super) fn vmids_for(
         &self,
         ring: u32,
-    ) -> &narf_lib::sync::IrqSafeSpinLock<crate::amdgpu_vmid::VmidManager> {
+    ) -> &narf_lib::sync::SharedRegistryLock<crate::amdgpu_vmid::VmidManager> {
         if matches!(ring, MEDIA_RING | JPEG_RING) {
             &self.mm_vmids
         } else {

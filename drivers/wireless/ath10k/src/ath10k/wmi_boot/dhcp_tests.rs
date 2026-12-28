@@ -253,7 +253,7 @@ impl Harness {
     ) -> Self {
         let (profile, snapshot) = source;
         let hardware = profile.radio.hardware;
-        let radio = radio_boot_source_version(
+        let mut radio = radio_boot_source_version(
             version,
             dialect,
             profile.features,
@@ -262,7 +262,7 @@ impl Harness {
             profile.ht,
             profile.radio,
         );
-        let mut radio = radio.with_hardware_keys(profile.hardware_keys);
+        radio.set_hardware_keys(profile.hardware_keys);
         if profile.features & (1 << 6) != 0 {
             // ATH10K_FW_FEATURE_WOWLAN_SUPPORT images advertise TLV service
             // WMI_TLV_SERVICE_WOW (13): word 3, bit 1 (`ath10k_wow_init`).

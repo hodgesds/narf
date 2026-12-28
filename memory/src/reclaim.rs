@@ -97,11 +97,11 @@
 
 extern crate alloc as alloc_crate;
 
-use alloc_crate::collections::VecDeque;
 use alloc_crate::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
 use crate::buddy::{Zone, NUM_ZONES};
 use crate::{PhysAddr, VirtAddr};
@@ -138,6 +138,14 @@ static WMARK_HIGH: [AtomicU64; NUM_ZONES] = [const { AtomicU64::new(0) }; NUM_ZO
 /// low/high band can be re-derived whenever `min` or the scale factor
 /// changes at runtime.
 static WMARK_TOTAL_PAGES: [AtomicU64; NUM_ZONES] = [const { AtomicU64::new(0) }; NUM_ZONES];
+/// Whether `min` came from the `vm.min_free_kbytes` override rather
+/// than auto-sizing. A hotplug recompute re-derives the band from
+/// the new totals but must not silently drop an operator's `min`
+/// (Linux `setup_per_zone_wmarks` likewise keeps `min_free_kbytes`
+/// across memory hotplug, redistributing it over the new zones).
+static WMARK_MIN_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
+/// The overridden `min` total, redistributed on hotplug.
+static WMARK_MIN_OVERRIDE_PAGES: AtomicU64 = AtomicU64::new(0);
 
 /// Lower clamp on `min` (pages): keep at least ~2 MiB free even on
 /// tiny memories so an allocation storm always has a little headroom.
@@ -183,6 +191,42 @@ pub fn init_watermarks_from_allocator() {
     );
 }
 
+/// Re-derive the watermarks (and the auto lowmem reserve) after
+/// memory hotplug changed the managed totals: online/offline of a
+/// range, or a reserved range released to the buddy. Without this
+/// the bands stay sized for the boot machine — a node added at
+/// runtime gets no reserve share, and a node removed leaves `min`
+/// claiming pages that no longer exist. Operator overrides survive:
+/// a `vm.min_free_kbytes` total is redistributed over the new zone
+/// totals, and a `lowmem_reserve=` cmdline value is kept (only the
+/// auto reserve re-derives). No-op before boot init installs the
+/// first band, so early hotplug-shaped donations stay inert.
+/// Allocation-free; call with no zone/hotplug lock held.
+pub fn recompute_watermarks_after_hotplug() {
+    if WMARK_TOTAL_PAGES
+        .iter()
+        .all(|t| t.load(Ordering::Relaxed) == 0)
+        && watermark_min() == 0
+    {
+        return;
+    }
+    let dma32 = crate::frame::zone_total(Zone::Dma32) as u64;
+    let normal = crate::frame::zone_total(Zone::Normal) as u64;
+    WMARK_TOTAL_PAGES[Zone::Dma32.index()].store(dma32, Ordering::Relaxed);
+    WMARK_TOTAL_PAGES[Zone::Normal.index()].store(normal, Ordering::Relaxed);
+    if WMARK_MIN_OVERRIDDEN.load(Ordering::Relaxed) {
+        // Redistribute the operator's total over the new totals;
+        // `set_min_free_pages` re-records the same override.
+        set_min_free_pages(WMARK_MIN_OVERRIDE_PAGES.load(Ordering::Relaxed));
+    } else {
+        install_zone_watermarks(Zone::Dma32, dma32);
+        install_zone_watermarks(Zone::Normal, normal);
+    }
+    if !LOWMEM_RESERVE_OVERRIDDEN.load(Ordering::Relaxed) {
+        init_lowmem_reserve(normal as usize);
+    }
+}
+
 /// Compute + install the free-memory watermarks from the total usable
 /// page count. Call once, at boot, after the frame allocator reports
 /// its total. The total is split across zones by the allocator's live
@@ -211,6 +255,7 @@ pub fn init_watermarks(total_pages: usize) {
 /// [`init_watermarks`] is the boot entry point; this is the direct
 /// form for callers that already know the split.
 pub fn init_watermarks_zoned(dma32_pages: usize, normal_pages: usize) {
+    WMARK_MIN_OVERRIDDEN.store(false, Ordering::Relaxed);
     install_zone_watermarks(Zone::Dma32, dma32_pages as u64);
     install_zone_watermarks(Zone::Normal, normal_pages as u64);
     // The lowmem reserve is sized from the Normal total; install the
@@ -239,6 +284,8 @@ fn install_zone_watermarks(zone: Zone, total_pages: u64) {
 /// floor; realistic guests round-trip exactly. Intended to back a future
 /// `/proc/sys/vm/min_free_kbytes` write.
 pub fn set_min_free_pages(min_pages: u64) {
+    WMARK_MIN_OVERRIDE_PAGES.store(min_pages, Ordering::Relaxed);
+    WMARK_MIN_OVERRIDDEN.store(true, Ordering::Relaxed);
     let total = min_pages.clamp(
         WMARK_MIN_FLOOR_PAGES,
         WMARK_MIN_CEIL_PAGES * NUM_ZONES as u64,
@@ -529,6 +576,9 @@ const LOWMEM_RESERVE_MAX_MIB: u64 = 1_048_576;
 /// the auto size (or the cmdline override applies); the gates treat an
 /// unset reserve exactly like the unset watermarks — inert.
 static LOWMEM_RESERVE_PAGES: AtomicU64 = AtomicU64::new(0);
+/// Whether the reserve came from `lowmem_reserve=` (kept across a
+/// hotplug recompute) rather than auto-sizing.
+static LOWMEM_RESERVE_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
 
 /// The current lowmem reserve in pages (0 when unconfigured).
 pub fn lowmem_reserve_pages() -> u64 {
@@ -551,9 +601,11 @@ pub fn init_lowmem_reserve(normal_pages: usize) {
 /// exactly that many MiB (clamped to [`LOWMEM_RESERVE_MAX_MIB`]).
 pub fn set_lowmem_reserve_mib(mib: u64) {
     if mib == 0 {
+        LOWMEM_RESERVE_OVERRIDDEN.store(false, Ordering::Relaxed);
         init_lowmem_reserve(crate::frame::zone_total(Zone::Normal));
         return;
     }
+    LOWMEM_RESERVE_OVERRIDDEN.store(true, Ordering::Relaxed);
     LOWMEM_RESERVE_PAGES.store(
         mib.min(LOWMEM_RESERVE_MAX_MIB)
             .saturating_mul(1024 * 1024 / crate::PAGE_SIZE),
@@ -1109,6 +1161,22 @@ fn publish_reclaim_work(
     authorize_oom: bool,
     oom_requires_waiter: bool,
 ) -> Option<ReclaimTicket> {
+    // Reclaim itself (kswapd / OOM reap, `PF_MEMALLOC`) must not request
+    // reclaim or OOM: it is already running, and an OOM authorized by its
+    // own metadata allocation would kill to satisfy the reclaimer. An
+    // atomic allocation likewise never authorizes OOM (`GFP_ATOMIC` has no
+    // direct-reclaim/OOM leg); its plain request still wakes kswapd.
+    let flags = crate::context::alloc_flags();
+    if flags.contains(crate::context::AllocFlags::MEMALLOC) {
+        return None;
+    }
+    // Inferred atomicity (a lock happens to be held) does not strip an
+    // explicit authorization: publishing is atomic-safe and the waiter
+    // waits outside the lock. IRQ context and an explicit atomic scope do.
+    let authorize_oom = authorize_oom
+        && !narf_lib::context::in_irq()
+        && !crate::context::explicit_alloc_flags().contains(crate::context::AllocFlags::ATOMIC);
+    let oom_requires_waiter = oom_requires_waiter && authorize_oom;
     let request = RECLAIM_REQUESTS.get(node)?;
     let oom = if authorize_oom { RECLAIM_OOM_BIT } else { 0 };
     let previous = request
@@ -1445,6 +1513,62 @@ mod reclaim_request_tests {
         "memory/reclaim",
         smoke_reclaim_page_waits_end_when_others_keep_the_page
     );
+
+    /// `wake_kswapd` under a lock only pends the node's bit — the hook
+    /// (waker lock + scheduler wake) runs at the deferred drain, never
+    /// under the caller's lock. Inside a memalloc scope neither a wake
+    /// nor a reclaim/OOM request is published at all.
+    fn smoke_wake_kswapd_pends_under_lock() -> TestResult {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        const NODE: usize = crate::frame::MAX_NUMA_NODES - 1;
+        static WAKES: AtomicUsize = AtomicUsize::new(0);
+        fn counting_hook(_node: usize) {
+            WAKES.fetch_add(1, Ordering::AcqRel);
+        }
+        fn noop_hook(_node: usize) {}
+        super::set_kswapd_wake_hook(counting_hook);
+        super::drain_pending_kswapd_wakes();
+        let before = WAKES.load(Ordering::Acquire);
+        {
+            let lock = narf_lib::sync::IrqSafeSpinLock::new(());
+            let _guard = lock.lock();
+            super::wake_kswapd(NODE);
+            if super::__kswapd_wake_pending_for_test() & (1u64 << NODE) == 0 {
+                super::set_kswapd_wake_hook(noop_hook);
+                return TestResult::Fail("wake under lock did not pend the bit");
+            }
+            if WAKES.load(Ordering::Acquire) != before {
+                super::set_kswapd_wake_hook(noop_hook);
+                return TestResult::Fail("wake hook ran under the caller's lock");
+            }
+        }
+        super::drain_pending_kswapd_wakes();
+        if WAKES.load(Ordering::Acquire) != before + 1
+            || super::__kswapd_wake_pending_for_test() & (1u64 << NODE) != 0
+        {
+            super::set_kswapd_wake_hook(noop_hook);
+            return TestResult::Fail("deferred drain did not wake exactly once");
+        }
+        // Memalloc scope: no wake, no request, no OOM authorization.
+        let _ = take_reclaim_request(NODE);
+        {
+            let _scope = crate::context::MemallocScope::reclaim();
+            super::wake_kswapd(NODE);
+            request_reclaim_with_oom(NODE, 4);
+            if super::__kswapd_wake_pending_for_test() & (1u64 << NODE) != 0 {
+                super::set_kswapd_wake_hook(noop_hook);
+                return TestResult::Fail("memalloc scope woke kswapd");
+            }
+        }
+        if take_reclaim_request(NODE) != ReclaimRequest::NONE {
+            super::set_kswapd_wake_hook(noop_hook);
+            return TestResult::Fail("memalloc scope published a reclaim request");
+        }
+        super::set_kswapd_wake_hook(noop_hook);
+        TestResult::Pass
+    }
+
+    kernel_test_in!("memory/reclaim", smoke_wake_kswapd_pends_under_lock);
 }
 
 // ── Overcommit policy (vm.overcommit_memory analogue) ──────────────────
@@ -1499,25 +1623,123 @@ narf_kernel_test::kernel_test_in!(
     smoke_overcommit_boot_default_matches_linux
 );
 
+/// Nodes whose kswapd wake is pending: bit `node` set means a wake was
+/// requested but the hook has not run for it yet. `wake_kswapd` only sets
+/// the bit when the caller may hold a lock (or is in IRQ) — the hook takes
+/// the waker lock and wakes through the scheduler, so running it under an
+/// allocator/filesystem lock inverts against kswapd's own lock order. The
+/// deferred-work drain (`Work::KswapdWake`, run by the scheduler with no
+/// lock held) or the next lock-free `wake_kswapd` runs the hook for every
+/// pending bit. No wake is lost: every setter either drains or raises the
+/// deferred work, and a bit set after a drain's swap is drained/raised by
+/// its own setter.
+static KSWAPD_WAKE_PENDING: AtomicU64 = AtomicU64::new(0);
+
 /// Install the reclaimer wake hook (the kernel binary passes a `fn(usize)` that
 /// wakes the parked `kswapd<node>` kthread for the given NUMA node). Call once
-/// at boot.
+/// at boot. Also registers the deferred drain for wakes requested under a
+/// lock, and flushes any wake pended before the hook existed.
 pub fn set_kswapd_wake_hook(hook: fn(usize)) {
     KSWAPD_WAKE_HOOK.store(hook as usize, Ordering::Release);
+    narf_lib::deferred_wake::set_work(
+        narf_lib::deferred_wake::Work::KswapdWake,
+        drain_pending_kswapd_wakes,
+    );
+    drain_pending_kswapd_wakes();
+}
+
+/// Run the wake hook for every pending node. Called with no lock held: by a
+/// lock-free `wake_kswapd`, by the scheduler's deferred-work drain, and at
+/// hook install. Bits pended before a hook exists stay pended.
+pub fn drain_pending_kswapd_wakes() {
+    let p = KSWAPD_WAKE_HOOK.load(Ordering::Acquire);
+    if p == 0 {
+        return;
+    }
+    // SAFETY: `p` was stored by `set_kswapd_wake_hook` from a live
+    // `fn(usize)`, and `fn(usize)` and `usize` are the same width here.
+    let hook: fn(usize) = unsafe { core::mem::transmute::<usize, fn(usize)>(p) };
+    let mut pending = KSWAPD_WAKE_PENDING.swap(0, Ordering::AcqRel);
+    while pending != 0 {
+        let node = pending.trailing_zeros() as usize;
+        pending &= pending - 1;
+        if node < crate::frame::MAX_NUMA_NODES {
+            hook(node);
+        }
+    }
+}
+
+/// Test-only: pending kswapd wake bits (see [`KSWAPD_WAKE_PENDING`]).
+#[doc(hidden)]
+pub fn __kswapd_wake_pending_for_test() -> u64 {
+    KSWAPD_WAKE_PENDING.load(Ordering::Acquire)
 }
 
 /// Wake the parked `kswapd<node>` kthread for NUMA `node`, if one is installed.
-/// Cheap and safe to call from the allocation path: the hook only flags + wakes
-/// a waker. No-op before the kthreads are spawned. The allocator passes its
-/// local (pressured) node so only that node's kswapd is roused.
+/// Safe from any context, including under a spinlock and in IRQ: there it
+/// only sets the node's pending bit and raises deferred work — the hook
+/// itself (waker lock + scheduler wake) never runs under the caller's lock.
+/// A lock-free caller drains pending bits inline. Inside a memalloc scope
+/// (kswapd/OOM itself) this is a no-op: the reclaimer is already awake.
+/// The allocator passes its local (pressured) node so only that node's
+/// kswapd is roused.
 pub fn wake_kswapd(node: usize) {
-    let p = KSWAPD_WAKE_HOOK.load(Ordering::Acquire);
-    if p != 0 {
-        // SAFETY: `p` was stored by `set_kswapd_wake_hook` from a live
-        // `fn(usize)`, and `fn(usize)` and `usize` are the same width here.
-        let hook: fn(usize) = unsafe { core::mem::transmute::<usize, fn(usize)>(p) };
-        hook(node);
+    if node >= crate::frame::MAX_NUMA_NODES
+        || crate::context::alloc_flags().contains(crate::context::AllocFlags::MEMALLOC)
+    {
+        return;
     }
+    KSWAPD_WAKE_PENDING.fetch_or(1u64 << node, Ordering::AcqRel);
+    if narf_lib::context::in_irq() || crate::context::may_hold_spinlock() {
+        narf_lib::deferred_wake::raise_work(narf_lib::deferred_wake::Work::KswapdWake);
+    } else {
+        drain_pending_kswapd_wakes();
+    }
+}
+
+/// Nodes whose free memory crossed back above the high watermark
+/// on a free since the last drain. The free path only sets a bit
+/// and raises deferred work — it may hold a zone lock, so it must
+/// not wake waiters (scheduler locks) inline.
+static FREE_ABOVE_HIGH_NODES: AtomicU64 = AtomicU64::new(0);
+
+/// Record that `node`'s free pages crossed its high-watermark
+/// share upward. Allocation waiters parked for that node are
+/// woken by the deferred-work handler (installed by the frame
+/// crate) so they retry against the freed memory instead of
+/// waiting for a kswapd cycle — and its OOM authority — that the
+/// free made unnecessary. Atomic-only; safe under any lock.
+pub(crate) fn note_free_above_high(node: usize) {
+    if node < crate::frame::MAX_NUMA_NODES {
+        FREE_ABOVE_HIGH_NODES.fetch_or(1u64 << node, Ordering::Release);
+        narf_lib::deferred_wake::raise_work(narf_lib::deferred_wake::Work::AllocWaiters);
+    }
+}
+
+/// Test-only: publish a free-above-high crossing for `node`.
+#[doc(hidden)]
+pub fn __test_note_free_above_high(node: usize) {
+    note_free_above_high(node);
+}
+
+/// Take the pending free-above-high node mask (deferred handler).
+pub fn take_free_above_high_nodes() -> u64 {
+    FREE_ABOVE_HIGH_NODES.swap(0, Ordering::AcqRel)
+}
+
+/// Whether `node`'s free pages are at or above its high-watermark
+/// share (false while watermarks are unset). A waiter registering
+/// after the crossing wake already drained rechecks this, closing
+/// the lost-wake window between its failed allocation and parking.
+pub fn node_above_high(node: usize) -> bool {
+    // Per zone, not just the node total: a node can sit above its
+    // total high share while the zone an allocation needs is
+    // below its own, and a waiter told to retry on the total
+    // alone would spin between failed attempts and this recheck.
+    [Zone::Dma32, Zone::Normal].iter().all(|&zone| {
+        let high = watermark_high_node_zone(node, zone);
+        high == 0 || crate::frame::node_zone_free(node, zone) as u64 >= high
+    }) && watermark_high_node(node) != 0
 }
 
 /// Wake EVERY online node's `kswapd<node>`. Used on genuine GLOBAL kernel
@@ -1973,8 +2195,9 @@ static SHRINKERS: IrqSafeSpinLock<[Option<Shrinker>; MAX_SHRINKERS]> =
 /// Per-slot scan tokens. A shrinker claimed by one reclaim pass is
 /// skipped (not queued) by concurrent passes until its `scan`
 /// returns, so N per-node kswapds no longer overscan the same
-/// global cache N ways. Claimed after the registry lock is dropped
-/// and released after `scan`; never held across the registry lock.
+/// global cache N ways. The token guards `scan` only — never
+/// `count`, never another shrinker's scan — and is claimed after
+/// the registry lock is dropped and released after `scan`.
 /// This is the interim mechanism until shrinkers register per-node
 /// instances and can be scanned concurrently per node.
 static SHRINKER_SCAN_TOKENS: [AtomicBool; MAX_SHRINKERS] =
@@ -2125,43 +2348,57 @@ fn shrink_snapshot(snap: &[Option<Shrinker>; MAX_SHRINKERS], ctx: &ReclaimCtx) -
     if target_pages == 0 {
         return 0;
     }
-    // Claim every available shrinker up front (allocation-free
-    // fixed arrays). Concurrent passes skip claimed slots; shares
-    // below are proportional over claimed shrinkers only.
-    let mut claimed = [false; MAX_SHRINKERS];
+    // Count every shrinker WITHOUT its scan token: `count` is a
+    // read-only size probe, and holding the token across it (and
+    // across every earlier shrinker's scan, as claiming all tokens
+    // up front did) made one slow count/scan exclude concurrent
+    // passes from shrinkers this pass had not even reached. The
+    // token now guards `scan` alone — the only callback that
+    // mutates the cache — claimed immediately before it and
+    // released immediately after.
     let mut counts = [0usize; MAX_SHRINKERS];
     let mut total = 0usize;
     for (slot, entry) in snap.iter().enumerate() {
         let Some(shrinker) = entry else {
             continue;
         };
-        if !claim_scan_token(slot) {
+        // Peek (never hold) the token: a shrinker a concurrent
+        // pass is already scanning is excluded from the shares,
+        // so it does not eat this pass's budget. The claim before
+        // `scan` below is the authoritative check; a token taken
+        // between peek and claim just skips that shrinker.
+        if SHRINKER_SCAN_TOKENS[slot].load(Ordering::Acquire) {
             continue;
         }
-        claimed[slot] = true;
         counts[slot] = (shrinker.count)(ctx);
         total = total.saturating_add(counts[slot]);
     }
     let mut freed = 0usize;
     for (slot, entry) in snap.iter().enumerate() {
-        if !claimed[slot] {
+        let Some(shrinker) = entry else {
+            continue;
+        };
+        if freed >= target_pages || counts[slot] == 0 || total == 0 {
             continue;
         }
-        // Release each token as soon as its scan is done (or
-        // skipped) so a concurrent pass can take it over.
-        let shrinker = entry.expect("claimed slot was occupied");
-        if freed < target_pages && counts[slot] > 0 && total > 0 {
-            // Proportional share, at least 1 so a small cache still
-            // contributes; clamped to the remaining budget.
-            let remaining = target_pages - freed;
-            let share = (((target_pages as u128) * (counts[slot] as u128) / (total as u128))
-                as usize)
-                .max(1)
-                .min(remaining);
-            let scanned = (shrinker.scan)(ctx, share);
-            debug_assert!(scanned <= share, "shrinker exceeded its page budget");
-            freed += scanned.min(share);
+        if !claim_scan_token(slot) {
+            // A concurrent pass is scanning this one; its share
+            // stays in the remaining budget for later shrinkers.
+            continue;
         }
+        // A snapshot entry unregistered since the snapshot may
+        // still be scanned once: the callbacks are `'static` and
+        // the cache is global, so the scan only frees reclaimable
+        // pages — it cannot touch freed state.
+        // Proportional share, at least 1 so a small cache still
+        // contributes; clamped to the remaining budget.
+        let remaining = target_pages - freed;
+        let share = (((target_pages as u128) * (counts[slot] as u128) / (total as u128)) as usize)
+            .max(1)
+            .min(remaining);
+        let scanned = (shrinker.scan)(ctx, share);
+        debug_assert!(scanned <= share, "shrinker exceeded its page budget");
+        freed += scanned.min(share);
         release_scan_token(slot);
     }
     freed
@@ -2277,6 +2514,10 @@ pub fn try_to_free(target: usize) -> usize {
 /// target, per [`reclaim_target_pages_node`]), and the shrinker
 /// arm is scan-token serialized. A global pass walks every shard.
 pub fn try_to_free_ctx(ctx: &ReclaimCtx) -> usize {
+    // Direct reclaim runs under the memalloc scope (Linux `PF_MEMALLOC`
+    // during shrink): its allocations may draw the reserve and must not
+    // re-enter reclaim, request OOM, or wake kswapd.
+    let _scope = crate::context::MemallocScope::reclaim();
     let target = ctx.target_pages;
     if target == 0 {
         return 0;
@@ -2357,6 +2598,7 @@ pub fn reclaim_last_try(constraint: Constraint, target: usize) -> usize {
 /// partitions node 0's shard). Only worker 0 wakes flushers (one
 /// wake per pass, not one per worker).
 pub fn try_to_free_worker(ctx: &ReclaimCtx, worker: usize, workers: usize) -> usize {
+    let _scope = crate::context::MemallocScope::reclaim();
     let target = ctx.target_pages;
     if target == 0 || worker >= workers.max(1) {
         return 0;
@@ -2470,6 +2712,7 @@ pub fn reclaim_anon_pages(target_pages: usize) -> usize {
 /// its node so the policy can scope the aspace scan (the current
 /// policy is still node-blind — tracker remainder).
 pub fn reclaim_anon_pages_ctx(ctx: &ReclaimCtx) -> usize {
+    let _scope = crate::context::MemallocScope::reclaim();
     if ctx.target_pages == 0 {
         return 0;
     }
@@ -2485,6 +2728,7 @@ pub fn reclaim_anon_pages_ctx(ctx: &ReclaimCtx) -> usize {
 /// Worker-partitioned [`reclaim_anon_pages_ctx`] for parallel
 /// kswapd: `ctx` carries the node scope and this chunk's target.
 pub fn reclaim_anon_pages_worker(ctx: &ReclaimCtx, worker: usize, workers: usize) -> usize {
+    let _scope = crate::context::MemallocScope::reclaim();
     if ctx.target_pages == 0 || worker >= workers.max(1) {
         return 0;
     }
@@ -3069,6 +3313,73 @@ mod frame_lru_tests {
     }
     kernel_test_in!("memory/reclaim", smoke_try_to_free_drains_frame_lru);
 
+    /// Registration growth is preallocated outside the shard lock:
+    /// after registering past the initial capacity, both lists and
+    /// the slot buffer hold room for every tracked page, so list
+    /// transfers never reallocate under the lock.
+    fn smoke_lru_register_preallocates_growth() -> TestResult {
+        __reset_lru_for_test();
+        let mut handles = [PageHandle::NONE; 40];
+        for (i, handle) in handles.iter_mut().enumerate() {
+            *handle = register_page(mk_entry(
+                0x40_0000 + i as u64 * 0x1000,
+                handler_always_freed,
+            ));
+        }
+        let room = {
+            let state = super::shard(0).lock();
+            state.slots.capacity() >= state.slots.len()
+                && state.active.capacity() >= state.slots.len()
+                && state.inactive.capacity() >= state.slots.len()
+        };
+        for handle in handles {
+            super::mark_accessed(handle);
+        }
+        let stats = lru_stats_node(0);
+        __reset_lru_for_test();
+        if !room {
+            return TestResult::Fail("LRU buffers do not cover the tracked pages");
+        }
+        if stats.active != 40 || stats.total != 40 {
+            return TestResult::Fail("LRU promotion lost pages");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/reclaim", smoke_lru_register_preallocates_growth);
+
+    /// A hotplug recompute re-derives the band from the live zone
+    /// totals and keeps an operator `min` override instead of
+    /// silently returning to auto-sizing.
+    fn smoke_hotplug_watermark_recompute_keeps_override() -> TestResult {
+        use super::{
+            init_watermarks_from_allocator, lowmem_reserve_pages,
+            recompute_watermarks_after_hotplug, set_min_free_pages, watermark_high, watermark_low,
+            watermark_min, WMARK_TOTAL_PAGES,
+        };
+        let saved_reserve = lowmem_reserve_pages();
+        set_min_free_pages(2048);
+        recompute_watermarks_after_hotplug();
+        let totals_live = WMARK_TOTAL_PAGES[super::Zone::Dma32.index()].load(Ordering::Relaxed)
+            == crate::frame::zone_total(super::Zone::Dma32) as u64
+            && WMARK_TOTAL_PAGES[super::Zone::Normal.index()].load(Ordering::Relaxed)
+                == crate::frame::zone_total(super::Zone::Normal) as u64;
+        let band = (watermark_min(), watermark_low(), watermark_high());
+        // Restore the boot band and reserve for later tests.
+        init_watermarks_from_allocator();
+        super::__set_lowmem_reserve_pages_for_test(saved_reserve);
+        if !totals_live {
+            return TestResult::Fail("hotplug recompute did not adopt live zone totals");
+        }
+        if band.0 < 2048 || band.1 <= band.0 || band.2 <= band.1 {
+            return TestResult::Fail("hotplug recompute dropped the min override");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "memory/reclaim",
+        smoke_hotplug_watermark_recompute_keeps_override
+    );
+
     // ── Oldest-first orientation + callback-window routing ────
     //
     // Registration order A, B, C must reclaim A first (front of
@@ -3578,13 +3889,13 @@ struct Slot {
 /// time and never holds two shard locks at once.
 #[derive(Debug)]
 struct ReclaimState {
-    slots: Vec<Slot>,
+    slots: TcbVec<Slot>,
     /// Hot list: newest at the back, oldest at the front.
-    active: VecDeque<PageHandle>,
+    active: TcbDeque<PageHandle>,
     /// Cold list: reclaim candidates. Front = oldest =
     /// `reclaim_target_pages*` consumes from here; registrations
     /// and reclaim survivors join the back (newest cold).
-    inactive: VecDeque<PageHandle>,
+    inactive: TcbDeque<PageHandle>,
     /// Pages isolated for an in-flight reclaim callback (on
     /// neither list).
     inflight: usize,
@@ -3596,9 +3907,9 @@ struct ReclaimState {
 impl ReclaimState {
     const fn new() -> Self {
         Self {
-            slots: Vec::new(),
-            active: VecDeque::new(),
-            inactive: VecDeque::new(),
+            slots: TcbVec::new(),
+            active: TcbDeque::new(),
+            inactive: TcbDeque::new(),
             inflight: 0,
             reclaim_count: 0,
             reclaim_attempts: 0,
@@ -3659,10 +3970,62 @@ pub struct LruStats {
     pub sweep_count: u64,
 }
 
+impl ReclaimState {
+    /// Room for one more registration without allocating under the
+    /// shard lock: a free slot (or slot-buffer room) plus list room.
+    /// Both lists are kept at least as capacious as the slot count,
+    /// so every later transfer between them (`mark_accessed`, the
+    /// sweep, the reclaim outcome router) also pushes into claimed
+    /// room and never reallocates under the lock.
+    fn register_room(&self) -> bool {
+        let slots = self.slots.len() + 1;
+        (self.slots.iter().any(|s| s.entry.is_none()) || self.slots.capacity() >= slots)
+            && self.active.capacity() >= slots
+            && self.inactive.capacity() >= slots
+    }
+
+    fn growth_target(&self) -> usize {
+        let slots = self.slots.len() + 1;
+        (self.slots.capacity() * 2)
+            .max(self.active.capacity() * 2)
+            .max(self.inactive.capacity() * 2)
+            .max(slots)
+            .max(8)
+    }
+
+    /// Swap in spare buffers allocated outside the shard lock.
+    fn install_spares(
+        &mut self,
+        mut slots: TcbVec<Slot>,
+        mut active: TcbDeque<PageHandle>,
+        mut inactive: TcbDeque<PageHandle>,
+    ) {
+        if slots.capacity() > self.slots.capacity() {
+            slots.extend(self.slots.iter().copied());
+            self.slots = slots;
+        }
+        if active.capacity() > self.active.capacity() {
+            active.extend(self.active.iter().copied());
+            self.active = active;
+        }
+        if inactive.capacity() > self.inactive.capacity() {
+            inactive.extend(self.inactive.iter().copied());
+            self.inactive = inactive;
+        }
+    }
+}
+
 /// Register `entry` on its node's shard, at the back of `inactive`
 /// (newest cold; reclaim consumes oldest first). Returns the
 /// handle the caller stashes for `mark_accessed` /
 /// `unregister_page`.
+///
+/// Growth never allocates under the shard lock: when the shard is
+/// full, spare buffers are allocated with the lock dropped and
+/// swapped in, then registration retries into claimed room (see
+/// [`ReclaimState::register_room`]). Callers may therefore register
+/// while holding locks reclaim must not nest under, as long as the
+/// spare allocation itself is legal in their context.
 pub fn register_page(entry: PageEntry) -> PageHandle {
     let node = if entry.node < MAX_LRU_SHARDS {
         entry.node
@@ -3678,35 +4041,51 @@ pub fn register_page(entry: PageEntry) -> PageHandle {
             .without(PageFlags::PENDING_UNREGISTER),
         ..entry
     };
-    let mut state = shard(node).lock();
-    // Reuse a free slot (generation bump invalidates stale
-    // handles) or grow. Registration may allocate; reclaim may not.
-    let idx = match state.slots.iter().position(|s| s.entry.is_none()) {
-        Some(idx) => {
-            let generation = state.slots[idx].generation.wrapping_add(1).max(1);
-            // Generation 0 is NONE; never issue it (wrap skips it).
-            let generation = if generation as u64 & HANDLE_GEN_MASK == 0 {
-                1
-            } else {
-                generation
-            };
-            state.slots[idx] = Slot {
-                generation,
-                entry: Some(entry),
-            };
-            idx
-        }
-        None => {
-            state.slots.push(Slot {
-                generation: 1,
-                entry: Some(entry),
-            });
-            state.slots.len() - 1
-        }
-    };
-    let handle = PageHandle::encode(node, state.slots[idx].generation, idx);
-    state.inactive.push_back(handle);
-    handle
+    // The room check and the insert share one lock hold, so a
+    // racing registration cannot take the last room between them;
+    // only the spare allocation happens outside the lock.
+    loop {
+        let target = {
+            let mut state = shard(node).lock();
+            if state.register_room() {
+                // Reuse a free slot (generation bump invalidates
+                // stale handles) or take the claimed slot-buffer
+                // room. Neither push can reallocate.
+                let idx = match state.slots.iter().position(|s| s.entry.is_none()) {
+                    Some(idx) => {
+                        let generation = state.slots[idx].generation.wrapping_add(1).max(1);
+                        // Generation 0 is NONE; never issue it.
+                        let generation = if generation as u64 & HANDLE_GEN_MASK == 0 {
+                            1
+                        } else {
+                            generation
+                        };
+                        state.slots[idx] = Slot {
+                            generation,
+                            entry: Some(entry),
+                        };
+                        idx
+                    }
+                    None => {
+                        state.slots.push(Slot {
+                            generation: 1,
+                            entry: Some(entry),
+                        });
+                        state.slots.len() - 1
+                    }
+                };
+                let handle = PageHandle::encode(node, state.slots[idx].generation, idx);
+                state.inactive.push_back(handle);
+                return handle;
+            }
+            state.growth_target()
+        };
+        let mut slots = TcbVec::new();
+        slots.reserve(target);
+        let active = TcbDeque::with_capacity(target);
+        let inactive = TcbDeque::with_capacity(target);
+        shard(node).lock().install_spares(slots, active, inactive);
+    }
 }
 
 /// Drop `handle` from its shard. Idempotent; stale handles (slot
@@ -3985,7 +4364,7 @@ fn reclaim_from_shard(node: usize, n: usize, partition: Option<(usize, usize)>) 
             let mut scanned = 0usize;
             while cand_len < take && scanned < state.inactive.len() {
                 let pos = scanned;
-                let handle = state.inactive[pos];
+                let handle = *state.inactive.get(pos).expect("scanned in range");
                 let Some(idx) = state.find(handle) else {
                     state.inactive.remove(pos);
                     continue; // phantom: drop, keep filling
@@ -4132,6 +4511,7 @@ pub fn lru_stats_node(node: usize) -> LruStats {
 
 /// Periodic-sweep entry point for sleep-pump registration.
 pub fn reclaim_sweep_pump() {
+    let _scope = crate::context::MemallocScope::reclaim();
     let _ = reclaim_sweep();
 }
 

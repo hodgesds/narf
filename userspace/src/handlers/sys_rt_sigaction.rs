@@ -47,9 +47,9 @@ pub(crate) fn sys_rt_sigaction(ctx: &mut dyn TrapContext) {
     // `oact`, so a faulting `act` is -EFAULT even when `oact` is valid).
     let new_action: Option<SigAction> = if act_ptr != 0 {
         let mut buf = [0u8; 32]; // sa_handler(8) + sa_flags(8) + sa_restorer(8) + sa_mask(8)
-        // SAFETY: `act_ptr` is the user sigaction pointer (non-zero, checked);
-        // copy_from_user range-validates it and SMAP-brackets the read of
-        // the ABI's struct size.
+                                 // SAFETY: `act_ptr` is the user sigaction pointer (non-zero, checked);
+                                 // copy_from_user range-validates it and SMAP-brackets the read of
+                                 // the ABI's struct size.
         if unsafe { copy_from_user(&mut buf[..act_size], act_ptr) }.is_err() {
             ctx.set_return(errno_ret(EFAULT));
             return;

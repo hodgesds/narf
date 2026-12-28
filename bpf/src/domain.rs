@@ -16,6 +16,24 @@
 //! today a verified-but-wrong program is an arbitrary-Ring-0 primitive;
 //! confined, its blast radius is the domains `enter_domain` leaves open.
 //!
+//! The program's own memory is keyed to this domain: the per-CPU
+//! stack, the arena window, the JIT text window, map storage (the
+//! map-store window) and sleepable heap stacks all carry
+//! `DomainId::BPF` on PKS, direct-map aliases included (arena
+//! granules and map storage carry an MTE tag on aarch64), so a
+//! foreign domain scope cannot reach them through any kernel VA
+//! and neutral FRAME state cannot either — FRAME-side consumers
+//! copy through scoped accessors, the Frame-mediated map-sharing
+//! decision in `bpf/specification/domain-confinement.md` §5. PK
+//! bits are written into leaves unconditionally, inert until
+//! `CR4.PKS` is set, so nothing needs re-keying when PKS goes
+//! live. A non-probe fault in native code is contained by the
+//! extable (exact prologue entries, whole-body abort range
+//! covering the epilogues) and stops the program as
+//! `Trap::DomainFault`; an enforcement fault in the interpreter
+//! or a kfunc shim is contained by [`run_guarded`]'s trampoline
+//! and stops the program the same way.
+//!
 //! FRAME stays read-*write*, not read-only: a read-only FRAME would fault
 //! the interpreter's own stack writes and the `#PF` handler's, cascading
 //! to a triple fault. Protection of a subsystem's state therefore comes
@@ -166,13 +184,72 @@ pub fn enter() -> Confined {
 /// would restore one CPU's prior state after the future migrated to another.
 /// This wrapper instead leaves every suspension point in neutral scheduler
 /// state and re-enters on whichever CPU performs the next poll.
-pub async fn run_sleepable<F: Future>(future: F) -> F::Output {
+pub async fn run_sleepable<F: Future>(future: F) -> Option<F::Output> {
     let mut future = core::pin::pin!(future);
     core::future::poll_fn(|cx| {
         let _confined = enter();
-        future.as_mut().poll(cx)
+        match run_guarded(|| future.as_mut().poll(cx)) {
+            Ok(core::task::Poll::Ready(out)) => core::task::Poll::Ready(Some(out)),
+            Ok(core::task::Poll::Pending) => core::task::Poll::Pending,
+            // Contained enforcement fault: the future's frames were
+            // abandoned mid-poll and must never be polled again.
+            Err(()) => core::task::Poll::Ready(None),
+        }
     })
     .await
+}
+
+/// Run one synchronous BPF execution slice — interpreter drive,
+/// native invoke, or one sleepable poll — under the domain-fault
+/// trampoline, inside an already-open [`Confined`] scope (the
+/// guard stays outside so its `Drop` — PKRS/CR3 restore, preempt
+/// release, guard cleanup — still runs on the fault path).
+///
+/// Only enforcement faults are contained: `PF_PK`, a PCID
+/// private/confined-slot refusal (including an unpopulated
+/// arena/map-store page), or an MTE tag-check fault. The extable
+/// is consulted before the trampoline hook, so JIT body faults
+/// keep their own recovery; what reaches here is an interp/kfunc
+/// fault, which stops the program as `Trap::DomainFault` at the
+/// caller. Abandonment contract, as for modules: frames between
+/// here and the fault are abandoned without unwinding, so inner
+/// locks/captures may leak — strictly better than the panic this
+/// replaces, and the program is not resumed. The armed range is
+/// the whole address space because the faulting RIP is kernel
+/// text (interp/kfunc shim), module text, or JIT text depending
+/// on the slice; the gate is owner task + open BPF domain +
+/// enforcement classification, not the RIP.
+pub fn run_guarded<T>(f: impl FnOnce() -> T) -> Result<T, ()> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let owner = narf_scheduler::current_task_id().raw();
+        #[cfg(target_arch = "x86_64")]
+        {
+            narf_arch::x86_64::domain_fault::run_guarded(
+                owner,
+                narf_lib::id::DomainId::BPF.raw(),
+                1,
+                u64::MAX,
+                f,
+            )
+            .map_err(|_| ())
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            narf_arch::aarch64::domain_fault::run_guarded(
+                owner,
+                narf_lib::id::DomainId::BPF.raw(),
+                1,
+                u64::MAX,
+                f,
+            )
+            .map_err(|_| ())
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        Ok(f())
+    }
 }
 
 impl Drop for Confined {

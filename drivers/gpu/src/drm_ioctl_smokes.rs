@@ -97,7 +97,7 @@ fn make_test_card() -> Card {
         connector_type_id: 1,
         status: ConnectorStatus::Connected,
         encoder_id: Some(21),
-        modes: alloc::vec::Vec::new(),
+        modes: narf_lib::tcb_arena::TcbVec::new(),
     });
     card
 }
@@ -247,11 +247,11 @@ fn smoke_drm_native_connector_timings_count_copy_and_admission() -> TestResult {
     };
     {
         let mut card = ms.lock();
-        card.connectors[0].modes = vec![mode];
+        card.connectors[0].modes = [mode].into_iter().collect();
         card.native.push(NativeOutput {
             connector: 31,
             edid: None,
-            timings: vec![first, second],
+            timings: [first, second].into_iter().collect(),
             color_format: None,
             broadcast_rgb: None,
             vrr_capable: None,
@@ -727,7 +727,7 @@ fn smoke_drm_ioctl_broadcast_rgb_property() -> TestResult {
         color_format: None,
         connector: 31,
         edid: None,
-        timings: alloc::vec::Vec::new(),
+        timings: narf_lib::tcb_arena::TcbVec::new(),
         broadcast_rgb: Some(0),
         vrr_capable: None,
         colorspace: None,
@@ -941,14 +941,14 @@ fn smoke_drm_ioctl_vrr_properties() -> TestResult {
             color_format: None,
             connector: 31,
             edid: None,
-            timings: alloc::vec::Vec::new(),
+            timings: narf_lib::tcb_arena::TcbVec::new(),
             broadcast_rgb: None,
             vrr_capable: Some(true),
             colorspace: None,
             hdr_output_metadata: None,
             max_bpc: None,
         });
-        card.vrr_enabled = alloc::vec![(11, false), (12, false)];
+        card.vrr_enabled = [(11, false), (12, false)].into_iter().collect();
     }
     let connector = read(idx, 31, CONNECTOR);
     if connector.as_ref().and_then(|l| l.last().copied()) != Some((0x62, 1))
@@ -1023,7 +1023,7 @@ fn smoke_drm_ioctl_vrr_properties() -> TestResult {
     let Some(ms) = crate::drm_registry::mode_state(idx) else {
         return TestResult::Fail("no virtio mode state");
     };
-    ms.lock().vrr_enabled = alloc::vec![(11, false), (12, false)];
+    ms.lock().vrr_enabled = [(11, false), (12, false)].into_iter().collect();
     let atomic = |flags: u32, value: u64| {
         let objects = [11u32];
         let prop_counts = [1u32];
@@ -1082,7 +1082,7 @@ fn smoke_drm_ioctl_vrr_intel_modeset() -> TestResult {
     let Some(ms) = crate::drm_registry::mode_state(idx) else {
         return TestResult::Fail("no intel mode state");
     };
-    ms.lock().vrr_enabled = alloc::vec![(11, false), (12, false)];
+    ms.lock().vrr_enabled = [(11, false), (12, false)].into_iter().collect();
     let atomic = |flags: u32, value: u64| {
         let objects = [11u32];
         let prop_counts = [1u32];
@@ -1353,16 +1353,18 @@ fn color_card() -> Option<u32> {
     let ms = crate::drm_registry::mode_state(idx)?;
     let mut card = ms.lock();
     card.native_atomic = true;
-    card.crtc_color = alloc::vec![
+    card.crtc_color = [
         crate::drm::card::CrtcColor::new(11),
         crate::drm::card::CrtcColor::new(12),
-    ];
+    ]
+    .into_iter()
+    .collect();
     card.encoders[0].crtc_id = Some(11);
     card.native.push(crate::drm::card::NativeOutput {
         color_format: None,
         connector: 31,
         edid: None,
-        timings: alloc::vec::Vec::new(),
+        timings: narf_lib::tcb_arena::TcbVec::new(),
         broadcast_rgb: None,
         vrr_capable: None,
         colorspace: Some(0),
@@ -3877,9 +3879,9 @@ impl narf_filesystem::DrmFence for PendingTestFence {
 /// Offset-addressed ioctl memory plus the syscall layer's sync_file seam:
 /// fd 7 is a sync_file holding `import`; exports are captured.
 struct DmaBufCtx {
-    bytes: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<u8>>,
+    bytes: narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<u8>>,
     import: Arc<dyn narf_filesystem::DrmFence>,
-    exported: narf_lib::sync::IrqSafeSpinLock<
+    exported: narf_lib::sync::SharedRegistryLock<
         Option<alloc::vec::Vec<Arc<dyn narf_filesystem::DrmFence>>>,
     >,
 }
@@ -3891,9 +3893,9 @@ impl DmaBufCtx {
 
     fn with_len(len: usize, import: Arc<dyn narf_filesystem::DrmFence>) -> Self {
         Self {
-            bytes: narf_lib::sync::IrqSafeSpinLock::new(vec![0u8; len]),
+            bytes: narf_lib::sync::SharedRegistryLock::new(vec![0u8; len]),
             import,
-            exported: narf_lib::sync::IrqSafeSpinLock::new(None),
+            exported: narf_lib::sync::SharedRegistryLock::new(None),
         }
     }
 
@@ -4182,7 +4184,7 @@ fn smoke_drm_ioctl_vblank_waits_and_sequences() -> TestResult {
         return TestResult::Fail("no mode state");
     };
     let caps = crate::drm_ioctl_bridge::DrmClientCaps::new();
-    let events = narf_lib::sync::IrqSafeSpinLock::new(crate::drm::card::DrmEventQueue::new());
+    let events = narf_lib::sync::SharedRegistryLock::new(crate::drm::card::DrmEventQueue::new());
     let call = |nr: u32, buf: &mut [u8; 24], render: bool| {
         crate::drm_ioctl_bridge::dispatch_card_for_file(
             idx,
@@ -6537,7 +6539,7 @@ fn smoke_drm_native_connector_without_edid_has_no_edid_blob() -> TestResult {
     ms.lock().native.push(NativeOutput {
         connector: 31,
         edid: None,
-        timings: vec![],
+        timings: [].into_iter().collect(),
         color_format: None,
         broadcast_rgb: None,
         vrr_capable: None,
@@ -6631,7 +6633,7 @@ fn smoke_drm_committed_mode_identity_and_mode_id_readback() -> TestResult {
         card.native.push(NativeOutput {
             connector: 31,
             edid: None,
-            timings: vec![rb, cta],
+            timings: [rb, cta].into_iter().collect(),
             color_format: None,
             broadcast_rgb: None,
             vrr_capable: None,

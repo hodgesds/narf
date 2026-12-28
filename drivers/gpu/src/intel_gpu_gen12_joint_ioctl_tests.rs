@@ -8,7 +8,6 @@
 use super::*;
 use crate::intel_gpu_color::{Profile, GAMMA, MODE};
 use crate::intel_gpu_gt::Gen12Platform;
-use alloc::sync::Weak;
 use core::pin::Pin;
 
 const SURF: u64 = 0x7019c;
@@ -57,7 +56,7 @@ fn fixture(family: Gen12Platform) -> (MockPlatform, ModeState, queue::Queue, Wor
             connector_type_id: 1,
             status: crate::drm::card::ConnectorStatus::Connected,
             encoder_id: Some(2),
-            modes: vec![fixed],
+            modes: [fixed].into_iter().collect(),
         });
     }
     let q = queue::Queue::new(mode.clone());
@@ -77,7 +76,7 @@ fn fixture(family: Gen12Platform) -> (MockPlatform, ModeState, queue::Queue, Wor
         q,
         worker,
         Cpu::new(),
-        Events::new(IrqSafeSpinLock::new(Default::default())),
+        Events::new(SharedRegistryLock::new(Default::default())),
     )
 }
 fn frame(mode: &ModeState, open: u64) -> Option<u32> {
@@ -90,7 +89,10 @@ fn frame(mode: &ModeState, open: u64) -> Option<u32> {
         Err(e) => panic!("Gen12 joint WC frame: {e:?}"),
     }
 }
-fn weak(mode: &ModeState, fb: u32) -> Weak<crate::intel_gpu_gem::GemObject> {
+fn weak(
+    mode: &ModeState,
+    fb: u32,
+) -> narf_lib::tcb_arena::TcbWeak<crate::intel_gpu_gem::GemObject> {
     Arc::downgrade(
         &mode
             .lock()
@@ -544,7 +546,7 @@ fn smoke_gen12_joint_raw_cancel_master_handoff_retains_both_owners_until_fresh_c
         mode.lock().master_release(7);
         mode.lock().master_open(8);
         assert!(old.upgrade().is_some());
-        let replacement = Events::new(IrqSafeSpinLock::new(Default::default()));
+        let replacement = Events::new(SharedRegistryLock::new(Default::default()));
         let (done, _, _) = run(q.submit(8, observe(), geometry(), 1, &cpu, Some(&replacement)))
             .unwrap()
             .unwrap();

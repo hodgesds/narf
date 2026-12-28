@@ -30,11 +30,10 @@
 
 extern crate alloc as alloc_crate;
 
-use alloc_crate::boxed::Box;
-use alloc_crate::vec::Vec;
 use core::ops::{Deref, DerefMut};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbBox, TcbVec};
 
 /// Fixed-capacity pool of pre-allocated `T`s. Construction
 /// happens in sleepable context; get / put are IRQ-safe.
@@ -44,7 +43,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 /// pool reference).
 #[derive(Debug)]
 pub struct AtomicPool<T: 'static> {
-    free: IrqSafeSpinLock<Vec<Box<T>>>,
+    free: IrqSafeSpinLock<TcbVec<TcbBox<T>>>,
     capacity: usize,
 }
 
@@ -55,9 +54,10 @@ impl<T: 'static> AtomicPool<T> {
     /// `capacity * size_of::<Box<T>>()` for the stack +
     /// `capacity * size_of::<T>()` for the items.
     pub fn new(capacity: usize, mut init: impl FnMut() -> T) -> Self {
-        let mut free = Vec::with_capacity(capacity);
+        let mut free = TcbVec::new();
+        free.reserve(capacity);
         for _ in 0..capacity {
-            free.push(Box::new(init()));
+            free.push(TcbBox::new(init()));
         }
         Self {
             free: IrqSafeSpinLock::new(free),
@@ -101,7 +101,7 @@ pub struct Pooled<T: 'static> {
     pool: &'static AtomicPool<T>,
     // `Option` so Drop can move the item out without violating
     // the no-default-and-no-Clone surface.
-    item: Option<Box<T>>,
+    item: Option<TcbBox<T>>,
 }
 
 impl<T: 'static> Deref for Pooled<T> {

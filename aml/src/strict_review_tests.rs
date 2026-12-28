@@ -106,8 +106,9 @@ fn logical_true_and_fixed_name_stores_preserve_supported_aml_semantics() -> Test
         }
     }
     if evaluate_object("\\ZRV1.NUMB", &[]) != Ok(Value::Integer(7))
-        || evaluate_object("\\ZRV1.TEXT", &[]) != Ok(Value::String(String::from("keep")))
-        || evaluate_object("\\ZRV1.BUFF", &[]) != Ok(Value::Buffer(vec![0xa5, 0x5a]))
+        || evaluate_object("\\ZRV1.TEXT", &[]) != Ok(Value::String("keep".into()))
+        || evaluate_object("\\ZRV1.BUFF", &[])
+            != Ok(Value::Buffer(crate::shared::shared_bytes(&[0xa5, 0x5a])))
     {
         return TestResult::Fail(
             "refused fixed-target Store changed type, content or buffer length",

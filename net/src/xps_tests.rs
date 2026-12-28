@@ -20,10 +20,11 @@ extern crate alloc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
+use crate::iface::DevUid;
 use crate::xps;
 
-/// A device index no real interface takes in these smokes.
-const IFINDEX: u32 = 0x5850_5301;
+/// A device number no real interface takes in these smokes.
+const DEV: DevUid = DevUid::from_raw(0x5850_5301);
 
 fn isolated(body: impl FnOnce() -> TestResult) -> TestResult {
     xps::__reset_for_test();
@@ -45,28 +46,28 @@ fn frame(sport: u16) -> [u8; 38] {
 /// map: this CPU steered to queue 2 of 4, an empty mask removes it.
 fn smoke_xps_cpus_store_show_and_pick() -> TestResult {
     isolated(|| {
-        if xps::xps_needed() || xps::get_xps_queue(IFINDEX, 4, None, &frame(1)).is_some() {
+        if xps::xps_needed() || xps::get_xps_queue(DEV, 4, None, &frame(1)).is_some() {
             return TestResult::Fail("unconfigured XPS steers a frame");
         }
         let me = this_cpu();
         let text = alloc::format!("{:x}\n", 1u64 << me);
-        if xps::store_xps_cpus(IFINDEX, 2, &text).is_err() || !xps::xps_needed() {
+        if xps::store_xps_cpus(DEV, 2, &text).is_err() || !xps::xps_needed() {
             return TestResult::Fail("storing this CPU's xps_cpus mask failed");
         }
-        if !xps::show_xps_cpus(IFINDEX, 2).contains(&alloc::format!("{:x}", 1u64 << me)) {
+        if !xps::show_xps_cpus(DEV, 2).contains(&alloc::format!("{:x}", 1u64 << me)) {
             return TestResult::Fail("xps_cpus does not read back the stored CPU");
         }
-        if xps::get_xps_queue(IFINDEX, 4, None, &frame(1)) != Some(2) {
+        if xps::get_xps_queue(DEV, 4, None, &frame(1)) != Some(2) {
             return TestResult::Fail("the CPU map did not steer this CPU to queue 2");
         }
         // A single-queue device has no choice: XPS has no effect.
-        if xps::get_xps_queue(IFINDEX, 1, None, &frame(1)).is_some() {
+        if xps::get_xps_queue(DEV, 1, None, &frame(1)).is_some() {
             return TestResult::Fail("XPS steered a single-queue device");
         }
-        if xps::store_xps_cpus(IFINDEX, 2, "zz") != Err(22) {
+        if xps::store_xps_cpus(DEV, 2, "zz") != Err(22) {
             return TestResult::Fail("a non-hex xps_cpus mask must be -EINVAL");
         }
-        if xps::store_xps_cpus(IFINDEX, 2, "0\n").is_err() || xps::xps_needed() {
+        if xps::store_xps_cpus(DEV, 2, "0\n").is_err() || xps::xps_needed() {
             return TestResult::Fail("an empty xps_cpus mask did not remove the map");
         }
         TestResult::Pass
@@ -81,22 +82,22 @@ fn smoke_xps_rxqs_wins_over_cpus() -> TestResult {
     isolated(|| {
         let me = this_cpu();
         // CPU map: this CPU -> queue 1. RX map: rx queue 3 -> queue 2.
-        if xps::store_xps_cpus(IFINDEX, 1, &alloc::format!("{:x}\n", 1u64 << me)).is_err()
-            || xps::store_xps_rxqs(IFINDEX, 2, 4, "8\n").is_err()
+        if xps::store_xps_cpus(DEV, 1, &alloc::format!("{:x}\n", 1u64 << me)).is_err()
+            || xps::store_xps_rxqs(DEV, 2, 4, "8\n").is_err()
             || !xps::xps_rxqs_needed()
         {
             return TestResult::Fail("storing the XPS maps failed");
         }
-        if xps::show_xps_rxqs(IFINDEX, 2, 4) != "8\n" {
+        if xps::show_xps_rxqs(DEV, 2, 4) != "8\n" {
             return TestResult::Fail("xps_rxqs does not read back over the RX queue count");
         }
-        if xps::get_xps_queue(IFINDEX, 4, Some(3), &frame(1)) != Some(2) {
+        if xps::get_xps_queue(DEV, 4, Some(3), &frame(1)) != Some(2) {
             return TestResult::Fail("the receive-queue map did not win over the CPU map");
         }
-        if xps::get_xps_queue(IFINDEX, 4, Some(0), &frame(1)) != Some(1) {
+        if xps::get_xps_queue(DEV, 4, Some(0), &frame(1)) != Some(1) {
             return TestResult::Fail("an unclaimed RX queue did not fall through to the CPU map");
         }
-        if xps::store_xps_rxqs(IFINDEX, 2, 4, "10\n") != Err(75) {
+        if xps::store_xps_rxqs(DEV, 2, 4, "10\n") != Err(75) {
             return TestResult::Fail("an xps_rxqs bit past the RX queues must be -EOVERFLOW");
         }
         TestResult::Pass
@@ -111,21 +112,21 @@ fn smoke_xps_hash_among_claimants() -> TestResult {
     isolated(|| {
         let me = this_cpu();
         let text = alloc::format!("{:x}\n", 1u64 << me);
-        if xps::store_xps_cpus(IFINDEX, 1, &text).is_err()
-            || xps::store_xps_cpus(IFINDEX, 3, &text).is_err()
+        if xps::store_xps_cpus(DEV, 1, &text).is_err()
+            || xps::store_xps_cpus(DEV, 3, &text).is_err()
         {
             return TestResult::Fail("storing the claimant maps failed");
         }
         let mut seen = [false; 4];
         for sport in 1..64u16 {
-            let q = xps::get_xps_queue(IFINDEX, 4, None, &frame(sport));
+            let q = xps::get_xps_queue(DEV, 4, None, &frame(sport));
             match q {
                 Some(1) | Some(3) => seen[usize::from(q.unwrap())] = true,
                 _ => {
                     return TestResult::Fail("the hash picked a queue that does not claim the CPU")
                 }
             }
-            if xps::get_xps_queue(IFINDEX, 4, None, &frame(sport)) != q {
+            if xps::get_xps_queue(DEV, 4, None, &frame(sport)) != q {
                 return TestResult::Fail("the same flow did not stay on its queue");
             }
         }
@@ -141,7 +142,7 @@ kernel_test_in!("net/xps", smoke_xps_hash_among_claimants);
 /// a channel shrink drops maps and rate limits past the new count.
 fn smoke_tx_maxrate_and_channel_shrink() -> TestResult {
     isolated(|| {
-        if xps::show_tx_maxrate(IFINDEX, 0) != "0\n" {
+        if xps::show_tx_maxrate(DEV, 0) != "0\n" {
             return TestResult::Fail("an unconfigured queue is not unlimited");
         }
         for (text, want) in [("100\n", 100), ("0x64\n", 100), ("0144\n", 100), ("0\n", 0)] {
@@ -154,16 +155,16 @@ fn smoke_tx_maxrate_and_channel_shrink() -> TestResult {
         {
             return TestResult::Fail("a bad tx_maxrate must be -EINVAL / -ERANGE");
         }
-        xps::set_tx_maxrate(IFINDEX, 3, 250);
+        xps::set_tx_maxrate(DEV, 3, 250);
         let me = this_cpu();
-        if xps::store_xps_cpus(IFINDEX, 3, &alloc::format!("{:x}\n", 1u64 << me)).is_err() {
+        if xps::store_xps_cpus(DEV, 3, &alloc::format!("{:x}\n", 1u64 << me)).is_err() {
             return TestResult::Fail("storing the queue 3 map failed");
         }
-        if xps::tx_maxrate(IFINDEX, 3) != 250 || xps::show_tx_maxrate(IFINDEX, 3) != "250\n" {
+        if xps::tx_maxrate(DEV, 3) != 250 || xps::show_tx_maxrate(DEV, 3) != "250\n" {
             return TestResult::Fail("tx_maxrate does not read back");
         }
-        xps::netif_set_real_num_tx_queues(IFINDEX, 2);
-        if xps::tx_maxrate(IFINDEX, 3) != 0 || xps::xps_needed() {
+        xps::netif_set_real_num_tx_queues(DEV, 2);
+        if xps::tx_maxrate(DEV, 3) != 0 || xps::xps_needed() {
             return TestResult::Fail("a channel shrink kept a dropped queue's XPS state");
         }
         TestResult::Pass

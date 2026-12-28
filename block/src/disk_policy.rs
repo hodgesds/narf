@@ -72,12 +72,14 @@
 //! see the boot-time audit in `docs/BOOTING_ON_CACHYOS.md`.
 
 use crate::stats::{Accounting, Operation};
+use crate::tcb_map::ArenaString;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -323,7 +325,7 @@ fn new_dev_id() -> DevId {
 }
 
 /// Disks identified as the boot medium.
-static TRUSTED: IrqSafeSpinLock<Vec<DiskId>> = IrqSafeSpinLock::new(Vec::new());
+static TRUSTED: IrqSafeSpinLock<TcbVec<DiskId>> = IrqSafeSpinLock::new(TcbVec::new());
 
 fn disk_trusted(disk: DiskId) -> bool {
     TRUSTED.lock().contains(&disk)
@@ -547,13 +549,13 @@ static DESIGNATED_DEV: AtomicU64 = AtomicU64::new(0);
 /// Set once a designation is revoked; never cleared outside tests.
 static REVOKED: AtomicBool = AtomicBool::new(false);
 /// Test-only override of the command line's `root=` value.
-static ROOT_ARG_OVERRIDE: IrqSafeSpinLock<Option<Option<String>>> = IrqSafeSpinLock::new(None);
+static ROOT_ARG_OVERRIDE: IrqSafeSpinLock<Option<Option<ArenaString>>> = IrqSafeSpinLock::new(None);
 
 /// The single `root=` value on the command line (`None` when absent or
 /// repeated).
 fn root_arg_text() -> Option<String> {
     if let Some(over) = ROOT_ARG_OVERRIDE.lock().clone() {
-        return over;
+        return over.map(|s| String::from(s.as_str()));
     }
     let mut values = narf_boot::args().values("root");
     let first = values.next()?;
@@ -574,13 +576,14 @@ pub fn root_uuid_arg() -> Option<[u8; 16]> {
 }
 
 /// Test-only override of the command line's `narf.esp_rw=` value.
-static ESP_RW_ARG_OVERRIDE: IrqSafeSpinLock<Option<Option<String>>> = IrqSafeSpinLock::new(None);
+static ESP_RW_ARG_OVERRIDE: IrqSafeSpinLock<Option<Option<ArenaString>>> =
+    IrqSafeSpinLock::new(None);
 
 /// The single `narf.esp_rw=` value on the command line (`None` when absent
 /// or repeated).
 fn esp_rw_arg_text() -> Option<String> {
     if let Some(over) = ESP_RW_ARG_OVERRIDE.lock().clone() {
-        return over;
+        return over.map(|s| String::from(s.as_str()));
     }
     let mut values = narf_boot::args().values(ESP_RW_ARG);
     let first = values.next()?;
@@ -612,7 +615,7 @@ pub fn esp_rw_partuuid_arg() -> Option<[u8; 16]> {
 /// = absent; `None` = use the real command line).
 #[doc(hidden)]
 pub fn __set_esp_rw_arg_for_test(value: Option<Option<&str>>) {
-    *ESP_RW_ARG_OVERRIDE.lock() = value.map(|v| v.map(String::from));
+    *ESP_RW_ARG_OVERRIDE.lock() = value.map(|v| v.map(ArenaString::copy_from_str));
 }
 
 /// Designate the GPT EFI System Partition `device_name` as writable under
@@ -635,7 +638,7 @@ pub fn designate_esp(device_name: &str) -> Result<(), PolicyError> {
 /// `root=`; `None` = use the real command line).
 #[doc(hidden)]
 pub fn __set_root_arg_for_test(value: Option<Option<&str>>) {
-    *ROOT_ARG_OVERRIDE.lock() = value.map(|v| v.map(String::from));
+    *ROOT_ARG_OVERRIDE.lock() = value.map(|v| v.map(ArenaString::copy_from_str));
 }
 
 /// Test-only: forget the designation and any revocation.

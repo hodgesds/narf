@@ -31,7 +31,7 @@
 //!   adapter's delay, so the synchronous session layer drives
 //!   them with `narf_scheduler::block_on_spin` — the bridge
 //!   primitive the repo reserves for callers holding an
-//!   `IrqSafeSpinLock` or running with IRQs off (the HPD path
+//!   `SharedRegistryLock` or running with IRQs off (the HPD path
 //!   is both, at different times).
 //! - [`MstLink`] is one MST link on one DDI: connect (MST
 //!   enable), topology probe, and per-stream bring-up /

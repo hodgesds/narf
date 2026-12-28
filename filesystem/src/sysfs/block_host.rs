@@ -20,7 +20,7 @@
 //! the disk in it. A disk no driver describes stays a virtual device
 //! (`/sys/devices/virtual/block`), as Linux places dm, loop, zram and ram.
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -126,10 +126,10 @@ pub enum DiskHost {
     Scsi(ScsiInfo),
 }
 
-static NVME_CONTROLLERS: IrqSafeSpinLock<BTreeMap<u32, NvmeController>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
-static DISK_HOSTS: IrqSafeSpinLock<BTreeMap<String, DiskHost>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static NVME_CONTROLLERS: IrqSafeSpinLock<TcbMap<u32, NvmeController>> =
+    IrqSafeSpinLock::new(TcbMap::new());
+static DISK_HOSTS: IrqSafeSpinLock<TcbMap<ArenaString, DiskHost>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// Linux `virtio_index_ida`.
 static NEXT_VIRTIO_INDEX: AtomicU32 = AtomicU32::new(0);
@@ -169,7 +169,9 @@ pub fn unpublish_nvme_controller(instance: u32) {
 /// Name the physical parent of whole disk `disk`; call before registering
 /// it. Replaces an earlier parent of the same name.
 pub fn set_disk_host(disk: &str, host: DiskHost) {
-    DISK_HOSTS.lock().insert(disk.to_string(), host);
+    DISK_HOSTS
+        .lock()
+        .insert(ArenaString::copy_from_str(disk), host);
 }
 
 /// Forget the parent of `disk`.

@@ -190,14 +190,14 @@ pub(super) const fn fixed() -> Keyframe {
         reduced_tx_set: false,
     }
 }
-/// Validate dynamic encoder output bounds and parsed quant/filter/tx fields before
-/// any address publication. This does not parse or trust an arbitrary client IB.
+#[cfg(feature = "kernel-test")]
 pub(super) fn keyframe_message(frame: Keyframe) -> Result<[u8; 3828], Error> {
     let mut out = [0; 3828];
     keyframe_message_into(frame, &mut out)?;
     Ok(out)
 }
-/// [`keyframe_message`] into zeroed caller storage, so a caller that patches
+/// Validate the parsed fields before publishing any addresses. Write into
+/// zeroed caller storage, so a caller that patches
 /// it (the 320x128 variant) holds one 3.8 KB array. Taken by value, its frame
 /// held this one and its own whenever LLVM kept the copy, and flipped between
 /// 3896 and 8440 bytes from build to build across the kernel frame budget.

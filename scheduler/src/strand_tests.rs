@@ -32,19 +32,19 @@ use core::task::{Context, Poll, Waker};
 use alloc::sync::Arc;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_time::hrtimer::{ClockId, HrTimer, HrtimerMode, HrtimerRestart};
 
 use crate::affinity::{Affinity, CpuId, CpuSet};
 use crate::policy::{CpuState, TaskEnqueueReason};
 use crate::CpuMask;
-use crate::{TaskId, TaskSpec, WakeCell};
+use crate::{TaskId, TaskSpec};
 
 const PROBES: usize = 4;
 const NO_CPU: usize = usize::MAX;
 
-static PROBE_WAKER: [IrqSafeSpinLock<Option<Waker>>; PROBES] =
-    [const { IrqSafeSpinLock::new(None) }; PROBES];
+static PROBE_WAKER: [SharedRegistryLock<Option<Waker>>; PROBES] =
+    [const { SharedRegistryLock::new(None) }; PROBES];
 static PROBE_POLLS: [AtomicUsize; PROBES] = [const { AtomicUsize::new(0) }; PROBES];
 static PROBE_LAST_CPU: [AtomicUsize; PROBES] = [const { AtomicUsize::new(NO_CPU) }; PROBES];
 
@@ -184,7 +184,7 @@ fn park_probe_on(
     parks: usize,
     home: usize,
     affinity: Option<Affinity>,
-) -> Option<(TaskId, Arc<WakeCell>)> {
+) -> Option<(TaskId, crate::WakeRef)> {
     let me = narf_lib::percpu::current_cpu();
     let id = crate::spawn_with_spec(Probe { slot, parks }, any_cpu_preferring(me));
     crate::poll_one_round();
@@ -359,7 +359,7 @@ fn smoke_scheduler_migrated_wakee_rewake_needs_no_old_home_drain() -> TestResult
     if let Some(waker) = take_waker(0) {
         waker.wake();
     }
-    let moved = crate::try_migrate_wakee_to(stuck.0 as u32, me as u32, Arc::as_ptr(&cell));
+    let moved = crate::try_migrate_wakee_to(stuck.0 as u32, me as u32, cell.as_ptr());
     crate::poll_one_round();
     let ran_after_move = polls(0);
     let reparked_here = parked_on(me, id);
@@ -1051,8 +1051,8 @@ const STRESS_TASKS: usize = STRESS_FREE + STRESS_PINNED;
 const STRESS_ROUNDS: usize = 60;
 const STRESS_LIMIT_NS: u64 = 20_000_000_000;
 
-static STRESS_WAKER: [IrqSafeSpinLock<Option<Waker>>; STRESS_TASKS] =
-    [const { IrqSafeSpinLock::new(None) }; STRESS_TASKS];
+static STRESS_WAKER: [SharedRegistryLock<Option<Waker>>; STRESS_TASKS] =
+    [const { SharedRegistryLock::new(None) }; STRESS_TASKS];
 static STRESS_IN_POLL: [AtomicBool; STRESS_TASKS] =
     [const { AtomicBool::new(false) }; STRESS_TASKS];
 static STRESS_POLLS: [AtomicUsize; STRESS_TASKS] = [const { AtomicUsize::new(0) }; STRESS_TASKS];
@@ -1320,7 +1320,7 @@ fn smoke_scheduler_owner_drain_takes_relinked_node_along() -> TestResult {
     }
     // SAFETY: a detached node carries the inbox's reference, which this takes
     // over exactly as `drain_parked_wakes` does.
-    let node = unsafe { Arc::from_raw(batch.cast_const()) };
+    let node = unsafe { crate::WakeRef::from_raw(batch.cast_const()) };
     let rest = crate::release_drained_wake(stuck.0, &node);
     // Another CPU wakes the task in that window. The claim is free and the
     // token still names the stuck CPU, so the cell goes back on its list.
@@ -1567,8 +1567,8 @@ kernel_test_in!(
 /// One more than a pull judges in one visit, plus the task behind them.
 const CROWD: usize = 34;
 
-static CROWD_WAKER: [IrqSafeSpinLock<Option<Waker>>; CROWD] =
-    [const { IrqSafeSpinLock::new(None) }; CROWD];
+static CROWD_WAKER: [SharedRegistryLock<Option<Waker>>; CROWD] =
+    [const { SharedRegistryLock::new(None) }; CROWD];
 static CROWD_POLLS: [AtomicUsize; CROWD] = [const { AtomicUsize::new(0) }; CROWD];
 
 /// Sleeps once, then finishes.
@@ -2117,7 +2117,7 @@ fn take_probe_here(
 /// Put a fresh probe straight into `cpu`'s ready queue, as that CPU's own
 /// round-start activation of a woken task does (`activate_wake_list`): no
 /// enqueue kick. Returns its wake cell.
-fn ready_probe_on(slot: usize, cpu: usize, affinity: Option<Affinity>) -> Option<Arc<WakeCell>> {
+fn ready_probe_on(slot: usize, cpu: usize, affinity: Option<Affinity>) -> Option<crate::WakeRef> {
     let task = take_probe_here(slot, 0, affinity)?;
     let id = task.id;
     task.awake.cpu.store(cpu as u32, Ordering::Release);
@@ -2245,11 +2245,11 @@ kernel_test_in!(
     smoke_scheduler_tick_kick_sees_ready_queue_work
 );
 
-static MAINT_PROBE: IrqSafeSpinLock<Option<crate::TaskSlot>> = IrqSafeSpinLock::new(None);
+static MAINT_PROBE: SharedRegistryLock<Option<crate::TaskSlot>> = SharedRegistryLock::new(None);
 static MAINT_STARTED: AtomicBool = AtomicBool::new(false);
 static MAINT_RELEASE: AtomicBool = AtomicBool::new(false);
 static MAINT_DONE: AtomicBool = AtomicBool::new(false);
-static MAINT_HOLDER_WAKER: IrqSafeSpinLock<Option<Waker>> = IrqSafeSpinLock::new(None);
+static MAINT_HOLDER_WAKER: SharedRegistryLock<Option<Waker>> = SharedRegistryLock::new(None);
 static MAINT_HOLDER_DONE: AtomicBool = AtomicBool::new(false);
 static MAINT_PUSHED: AtomicBool = AtomicBool::new(false);
 
@@ -3292,7 +3292,7 @@ fn sleeping_partner_on(
     slot: usize,
     home: usize,
     affinity: Option<Affinity>,
-) -> Option<(TaskId, Arc<WakeCell>)> {
+) -> Option<(TaskId, crate::WakeRef)> {
     let (id, cell) = park_probe_on(slot, 1, home, affinity)?;
     cell.direct_eligible.store(true, Ordering::Release);
     Some((id, cell))
@@ -3458,7 +3458,7 @@ static PARTNER_PLACED_ON: AtomicUsize = AtomicUsize::new(NO_CPU);
 fn sync_wake_here(
     waker: Waker,
     id: TaskId,
-    cell: Arc<WakeCell>,
+    cell: crate::WakeRef,
     realtime: Option<crate::Priority>,
 ) -> usize {
     let me = narf_lib::percpu::current_cpu();
@@ -3915,7 +3915,7 @@ static STAMP_DONE: AtomicBool = AtomicBool::new(false);
 fn smoke_scheduler_wake_is_stamped_before_it_is_seen() -> TestResult {
     const ROUNDS: usize = 200_000;
     reset_probes();
-    let cell = Arc::new(crate::new_wake_cell(TaskId(24_110), 0, false));
+    let cell = crate::new_wake_cell(TaskId(24_110), 0, false);
     cell.flag.store(false, Ordering::SeqCst);
     let _ = cell.take_wake_stamp();
 
@@ -3939,7 +3939,7 @@ fn smoke_scheduler_wake_is_stamped_before_it_is_seen() -> TestResult {
     STAMP_ROUNDS.store(0, Ordering::Release);
     STAMP_READY.store(false, Ordering::Release);
     STAMP_DONE.store(false, Ordering::Release);
-    let seen = Arc::clone(&cell);
+    let seen = cell.clone();
     // The dispatch side: take the bit, then the stamp, as the executor does.
     crate::spawn_with_spec(
         async move {

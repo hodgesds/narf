@@ -54,7 +54,10 @@ pub mod status {
 /// Install the handler. Idempotent; it resolves adapters on every
 /// access, so it can go in before any SMBus host has probed.
 pub fn install() {
-    narf_aml::oregion::register_smbus_region_handler(handle);
+    narf_aml::oregion::register_smbus_region_handler_in_domain(
+        handle,
+        narf_lib::id::DomainId::DRIVER_3,
+    );
 }
 
 /// The SMBus region handler (`SerialRegionHandler`).

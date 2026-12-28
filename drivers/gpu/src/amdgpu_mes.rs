@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! AMD MES (Micro Engine Scheduler) v11 — Phoenix scheduler bring-up.
 //!
@@ -2261,7 +2262,7 @@ mod owned_tests {
     fn cancelled_mes_command_cannot_reuse_status_slots() -> TestResult {
         let mut queue = MesQueue::new(16, 0x16).unwrap();
         let backing =
-            narf_driver_runtime::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_0)
+            crate::amdgpu_dma::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_2)
                 .unwrap();
         let bar = MmioRegion {
             phys: narf_memory::PhysAddr::new(0),

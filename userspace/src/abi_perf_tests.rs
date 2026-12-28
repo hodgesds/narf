@@ -1091,8 +1091,8 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         let metadata_frames = metadata_ring.frames.clone();
         let task = crate::handlers::current_task_id();
         let pid = crate::handlers::task_to_pid_raw(task).unwrap_or(task);
-        crate::perf_event::on_mmap(task, -1, 0x4000_0000, 0x2000, 0, 5, 0x22);
-        crate::perf_event::on_mmap(task, -1, 0x5000_0000, 0x3000, 0, 3, 0x21);
+        crate::perf_event::on_mmap(task, None, 0x4000_0000, 0x2000, 0, 5, 0x22);
+        crate::perf_event::on_mmap(task, None, 0x5000_0000, 0x3000, 0, 3, 0x21);
         crate::perf_event::on_comm(task, "worker");
         crate::perf_event::on_fork(pid, 77, task, 88);
         // Every thread's exit is one record.

@@ -32,6 +32,7 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_capabilities::{Cap, Invoke};
 
@@ -63,8 +64,8 @@ impl core::fmt::Debug for AttachRecord {
     }
 }
 
-static RECORDS: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<AttachRecord>> =
-    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static RECORDS: narf_lib::sync::IrqSafeSpinLock<TcbVec<AttachRecord>> =
+    narf_lib::sync::IrqSafeSpinLock::new(TcbVec::new());
 
 /// Real implementation of `stack::attach`. Validates both caps,
 /// registers the daemon's bypass socket as the whole-NIC owner of

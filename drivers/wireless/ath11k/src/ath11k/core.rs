@@ -758,6 +758,18 @@ fn wmi_decode_error(id: u32, e: WmiError) -> TransportError {
 }
 
 impl<H: Hif, Q: QmiFw> Ath11kCore<H, Q> {
+    // Keep the full core Result out of the async bring-up and recovery
+    // frames. On failure the caller still owns the transport and session.
+    #[inline(never)]
+    #[allow(clippy::result_large_err)]
+    pub(super) fn new_boxed(
+        hif: H,
+        qmi: Q,
+        cfg: CoreConfig,
+    ) -> Result<Box<Self>, (TransportError, H, Q)> {
+        Self::new(hif, qmi, cfg).map(Box::new)
+    }
+
     /// A core over `hif` and the FW_READY session `qmi`.
     /// `ath11k_wmi_attach` + `ath11k_htc_init` run here (no I/O). On
     /// failure `hif` and `qmi` come back (the session must outlive the
@@ -813,6 +825,14 @@ impl<H: Hif, Q: QmiFw> Ath11kCore<H, Q> {
     /// [`Self::new`] runs `ath11k_wmi_attach` + `ath11k_htc_init` again,
     /// as `ath11k_core_start` does.
     pub fn into_parts(self) -> (H, Q, CoreConfig) {
+        (self.hif, self.qmi, self.cfg)
+    }
+
+    #[expect(
+        clippy::boxed_local,
+        reason = "(*core).into_parts() copies the entire core onto the recovery stack"
+    )]
+    pub(super) fn into_retained_parts(self: Box<Self>) -> (H, Q, CoreConfig) {
         (self.hif, self.qmi, self.cfg)
     }
 

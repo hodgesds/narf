@@ -27,7 +27,7 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_block::registry::{BlockDeviceSync, BlockIoError};
 use narf_block::BlockTopology;
@@ -83,9 +83,9 @@ impl core::fmt::Debug for ZramDevice {
     }
 }
 
-static DEVICES: IrqSafeSpinLock<Vec<Arc<ZramDevice>>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: IrqSafeSpinLock<TcbVec<Arc<ZramDevice>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// The names given out so far: device `n` is `NAMES[n]`.
-static NAMES: IrqSafeSpinLock<Vec<&'static str>> = IrqSafeSpinLock::new(Vec::new());
+static NAMES: IrqSafeSpinLock<TcbVec<&'static str>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// `zram<n>`: exactly the names [`add`] gives out, so not `zram01`.
 fn parse_name(name: &str) -> Option<u32> {
@@ -428,6 +428,7 @@ impl core::fmt::Debug for ZramFile {
 
 impl Drop for ZramFile {
     fn drop(&mut self) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         if self.counted_open {
             self.device.state.lock().opens -= 1;
         }
@@ -445,34 +446,46 @@ impl ZramFile {
 
 impl FileOps for ZramFile {
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { self.block_file().read(offset, buf).await })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Box::pin(async move { self.block_file().read(offset, buf).await }) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { self.block_file().write(offset, buf).await })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Box::pin(async move { self.block_file().write(offset, buf).await }) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         self.block_file().stat()
     }
 
     fn owners(&self) -> (u32, u32) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         self.block_file().owners()
     }
 
     fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.block_file().set_owners(uid, gid).await })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Box::pin(async move { self.block_file().set_owners(uid, gid).await }) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.block_file().set_perms(perms).await })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Box::pin(async move { self.block_file().set_perms(perms).await }) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         crate::devfs::linux_makedev(ZRAM_MAJOR, self.device.number)
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         0xd002_0000_0000_0000 | self.rdev().wrapping_add(1)
     }
 
@@ -481,14 +494,17 @@ impl FileOps for ZramFile {
     }
 
     fn block_limits(&self) -> Option<crate::block_node::BlockLimits> {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         self.block_file().block_limits()
     }
 
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         crate::POLL_IN | crate::POLL_OUT
     }
 
     fn can_poll(&self) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         true
     }
 
@@ -508,13 +524,17 @@ impl FileOps for ZramFile {
         })))
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
         arg: u64,
         context: &'a dyn IoctlContext,
     ) -> FsFuture<'a, u64> {
-        Box::pin(async move { self.block_file().ioctl_user(cmd, arg, context).await })
+        Box::pin(async move { self.block_file().ioctl_user_scoped(cmd, arg, context).await })
     }
 }
 

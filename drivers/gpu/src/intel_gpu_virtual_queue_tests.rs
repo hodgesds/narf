@@ -146,7 +146,7 @@ fn smoke_virtual_queue_guc_selection_migration_and_saved_context() -> TestResult
             assert_eq!(context.placements(), placements);
             if let Some(previous) = &identity {
                 assert!(
-                    Arc::ptr_eq(previous, &context),
+                    narf_lib::tcb_arena::TcbArc::ptr_eq(previous, &context),
                     "one persistent virtual LRC"
                 );
             }

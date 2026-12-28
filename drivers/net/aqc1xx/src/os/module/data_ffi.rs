@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! The module netdev datapath exports (`modules/src/kabi.rs`, "Module
 //! netdev datapath"; kernel side `modules/src/kabi_data*.rs`) and the codes
@@ -28,6 +29,7 @@ unsafe extern "C" {
     pub fn narf_txq_create(ring_len: u32, max_frame_descs: u32) -> u64;
     pub fn narf_txq_op(txq: u64, op: u32, a: u64, b: u64) -> i64;
     pub fn narf_txq_release(txq: u64) -> i32;
+    pub fn narf_txpool_create_for(dev: u64, buf_len: usize, cap: usize) -> u64;
     pub fn narf_txpool_create(buf_len: usize, cap: usize) -> u64;
     pub fn narf_txpool_op(pool: u64, op: u32, arg: u64) -> i64;
     pub fn narf_txpool_release(pool: u64) -> i32;

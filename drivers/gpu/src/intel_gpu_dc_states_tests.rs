@@ -134,8 +134,8 @@ pub(crate) fn firmware() -> Result<Arc<Vec<u8>>, DcRefusal> {
 
 /// A core past probe: sanitized, Init held, program loaded and the
 /// Init release due at `now`. Returns the deadline.
-fn booted(fake: &Fake, now: u64) -> (IrqSafeSpinLock<DcCore>, u64) {
-    let core = IrqSafeSpinLock::new(DcCore::new(XELPDP_ALLOWED_DC_MASK));
+fn booted(fake: &Fake, now: u64) -> (SharedRegistryLock<DcCore>, u64) {
+    let core = SharedRegistryLock::new(DcCore::new(XELPDP_ALLOWED_DC_MASK));
     {
         let mut c = core.lock();
         let _ = c.sanitize(fake);
@@ -146,7 +146,7 @@ fn booted(fake: &Fake, now: u64) -> (IrqSafeSpinLock<DcCore>, u64) {
 }
 
 /// [`booted`] and re-entered DC6.
-fn armed(fake: &Fake) -> IrqSafeSpinLock<DcCore> {
+fn armed(fake: &Fake) -> SharedRegistryLock<DcCore> {
     let (core, due) = booted(fake, 0);
     let _ = core.lock().arm_if_due(fake, due, ArmGates::default());
     core
@@ -227,7 +227,7 @@ fn smoke_dc_states_init_held_until_program_loaded() -> TestResult {
     // Firmware left DC6 enabled; bit 11 is unrelated and must survive.
     fake.set(DC_STATE_EN, 0x802);
     fake.set(DC5_COUNT, 40);
-    let core = IrqSafeSpinLock::new(DcCore::new(XELPDP_ALLOWED_DC_MASK));
+    let core = SharedRegistryLock::new(DcCore::new(XELPDP_ALLOWED_DC_MASK));
     {
         let mut c = core.lock();
         if c.sanitize(&fake) != Ok(()) || c.tracked() != 0x2 {
@@ -298,7 +298,7 @@ kernel_test_in!(
 fn smoke_dc_states_bad_firmware_fails_closed() -> TestResult {
     // A container that fails display-14 validation.
     let fake = Fake::default();
-    let core = IrqSafeSpinLock::new(DcCore::new(XELPDP_ALLOWED_DC_MASK));
+    let core = SharedRegistryLock::new(DcCore::new(XELPDP_ALLOWED_DC_MASK));
     let _ = core.lock().get(&fake, DcUser::Init);
     let mut corrupt = mtl_container(&[1]);
     put32(&mut corrupt, 128 + 400, 0xDEAD_BEEF);
@@ -326,7 +326,7 @@ fn smoke_dc_states_bad_firmware_fails_closed() -> TestResult {
     // A container that parses but does not read back as loaded.
     let fake = Fake::default();
     fake.drop_program_ram.set(true);
-    let core = IrqSafeSpinLock::new(DcCore::new(XELPDP_ALLOWED_DC_MASK));
+    let core = SharedRegistryLock::new(DcCore::new(XELPDP_ALLOWED_DC_MASK));
     let _ = core.lock().get(&fake, DcUser::Init);
     if publication_step(&core, &fake, 0, firmware).is_some() {
         return TestResult::Fail("a failed verification must not release Init");
@@ -608,7 +608,7 @@ kernel_test_in!(
 );
 
 fn smoke_dc_states_arm_gates_refuse() -> TestResult {
-    let release = |core: &IrqSafeSpinLock<DcCore>, fake: &Fake| -> u64 {
+    let release = |core: &SharedRegistryLock<DcCore>, fake: &Fake| -> u64 {
         let mut c = core.lock();
         let _ = c.get(fake, DcUser::Kms);
         c.put(DcUser::Kms, 0).unwrap_or(0)
@@ -655,7 +655,7 @@ fn smoke_dc_states_arm_gates_refuse() -> TestResult {
     // UTIL_PIN check is a DC6-only precondition.
     let fake = Fake::default();
     fake.set(UTIL_PIN_CTL, UTIL_PIN_ENABLE | UTIL_PIN_MODE_PWM);
-    let core = IrqSafeSpinLock::new(DcCore::new(DC_STATE_EN_UPTO_DC5));
+    let core = SharedRegistryLock::new(DcCore::new(DC_STATE_EN_UPTO_DC5));
     let _ = core.lock().get(&fake, DcUser::Init);
     let Some(due) = publication_step(&core, &fake, 0, firmware) else {
         return TestResult::Fail("DC5-only core must still load");
@@ -667,7 +667,7 @@ fn smoke_dc_states_arm_gates_refuse() -> TestResult {
     }
     // An empty mask never targets anything.
     let fake = Fake::default();
-    let core = IrqSafeSpinLock::new(DcCore::new(0));
+    let core = SharedRegistryLock::new(DcCore::new(0));
     let _ = core.lock().get(&fake, DcUser::Init);
     let due = publication_step(&core, &fake, 0, firmware).unwrap_or(0);
     if core.lock().arm_if_due(&fake, due, ArmGates::default()) != Err(ArmBlock::NoTarget) {
@@ -797,7 +797,7 @@ fn fake_route_live() -> bool {
 /// `DcUser::External` reference per hardware pass; a refused DC exit runs
 /// nothing.
 fn fake_with_dc_off<R>(
-    core: &IrqSafeSpinLock<DcCore>,
+    core: &SharedRegistryLock<DcCore>,
     regs: &Fake,
     now: u64,
     f: impl FnOnce() -> R,
@@ -970,7 +970,7 @@ fn mtl_container_with_pipes() -> Vec<u8> {
 
 fn smoke_dc_states_pipe_dmc_follows_pipe_lifetime() -> TestResult {
     let fake = Fake::default();
-    let core = IrqSafeSpinLock::new(DcCore::new(XELPDP_ALLOWED_DC_MASK));
+    let core = SharedRegistryLock::new(DcCore::new(XELPDP_ALLOWED_DC_MASK));
     {
         let mut c = core.lock();
         let _ = c.sanitize(&fake);

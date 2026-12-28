@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
 // SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 // Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Retained one-shot native RTL8922AE closed bootstrap.
@@ -21,7 +23,7 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use narf_bus::{BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent_masked, DmaBuffer};
+use narf_io::DmaBuffer;
 use narf_lib::{id::DomainId, mutex::Mutex, sync::IrqSafeSpinLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,7 +325,10 @@ impl Supervisor {
         self.current()?;
         // Still unpublished, so an allocation failure can normally drop these
         // fresh maps. After adopt, every path retains them through uncertainty.
-        let storage = storage()?;
+        let dma_device =
+            narf_bus::dma::configure_masked(&self.device, super::tx_8922a::BUFFER_DMA_MASK)
+                .map_err(|_| Error::Memory)?;
+        let storage = storage(&dma_device)?;
         let factory = runtime
             .factory
             .as_ref()
@@ -350,8 +355,9 @@ impl Supervisor {
         let prepared = runtime.prepared.as_mut().ok_or(Error::Identity)?;
         // SAFETY: exact original live BAR/current authority, complete original
         // DMA owner retained above; no competing reset/removal/producer.
-        let mut dma_port =
-            unsafe { dma::Native::new(region, &self.authority) }.cancel_with(&self.removed);
+        let mut dma_port = unsafe { dma::Native::new(region, &self.authority) }
+            .with_device(&self.device)
+            .cancel_with(&self.removed);
         prepared.reset_program(&mut dma_port).map_err(Error::Dma)?;
         self.stage(Stage::Rings);
         // Select/authenticate both actual suits before granting PCI DMA.
@@ -459,9 +465,9 @@ fn select_firmware_plans(
     );
     Ok((normal, bb))
 }
-fn storage() -> Result<dma::Storage<DmaBuffer>, Error> {
+fn storage(dma: &narf_io::DmaDevice) -> Result<dma::Storage<DmaBuffer>, Error> {
     let allocate = |length| {
-        alloc_coherent_masked(length, DomainId::DRIVER_0, super::tx_8922a::BUFFER_DMA_MASK)
+        dma.alloc_coherent_masked(length, DomainId::DRIVER_0, super::tx_8922a::BUFFER_DMA_MASK)
             .map_err(|_| Error::Memory)
     };
     let mut tx = Vec::new();

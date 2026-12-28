@@ -73,6 +73,8 @@ narf_drivers_gpu::amdgpu_gc11_gating::Seq<I>::rd # GPU register sequence read ch
 narf_drivers_gpu::amdgpu_navi48_boot::modeset::admit_selection_candidates_with::search # modeset candidate search backtracking; depth is the candidate count
 aarch64 narf_drivers_gpu::amdgpu_rdna2_gating::Seq<I>::rd # GPU register sequence read chain; depth is the sequence nesting
 narf_drivers_gpu::amdgpu_rdna2_gmc::vm::stop_tables # GPU VM page-table teardown; depth is page-table level count
+narf_drivers_gpu::amdgpu_vm::pt::Node::clear # each call advances Level::below from Pdb3 toward Ptb, at most five table levels
+narf_drivers_gpu::amdgpu_vm::pt::Node::tables # Node::descend creates children only at Level::below, at most five table levels from Pdb3 to Ptb
 narf_drivers_gpu::intel_gpu_ppgtt::Ppgtt::free_subtree # GPU PPGTT subtree free; depth is page-table level count
 narf_drivers_gpu::intel_gpu_scanout::View::footprint # scanout view tree footprint; depth is view nesting
 narf_drivers_nvme::imp::mq::IoQueue::poll_cmd # NVMe completion poll re-entry on queue refill; depth is the refill chain
@@ -83,7 +85,6 @@ narf_drivers_thunderbolt::xdomain::prop_block_len::total # Thunderbolt property-
 narf_drivers_wireless_ath10k::ath10k::wmi_runtime::ap_wire::Plan::new_role # AP wire plan role construction; depth is the role nesting in the plan
 narf_drivers_wireless_iwlwifi::iwlwifi::sc_security::Profile::negotiate # security profile negotiation fallback chain; depth is the profile candidate count
 narf_filesystem::sysfs::coldplug_walk # device-tree coldplug walk; depth is device nesting
-narf_graphics::console::FbConsole::write_byte # console escape-sequence handling re-entry; depth is the escape nesting in one write
 narf_memory::address_space::region_index::RegionIndex<V>::build_balanced_sorted_range # balanced region-index tree recursion; depth is tree height, O(log n) in region count
 narf_memory::address_space::region_index::RegionIndex<V>::remove_index # balanced region-index tree recursion; depth is tree height, O(log n) in region count
 narf_memory::address_space::region_index::RegionIndex<V>::visit_mut # balanced region-index tree recursion; depth is tree height, O(log n) in region count
@@ -95,6 +96,7 @@ narf_modules::kabi_platform::decode_aml_node # AML term/object nesting from firm
 narf_modules::kabi_platform::encode_aml_node # AML term/object nesting from firmware tables; depth is the table's term nesting
 narf_modules::kabi_platform::encode_aml_result::count_nodes # AML term/object nesting from firmware tables; depth is the table's term nesting
 narf_modules::kabi_platform::encoded_aml_len::nodes::{{closure}} # AML term/object nesting from firmware tables; depth is the table's term nesting
+narf_net::bonding::arp::device_path # both callers start at zero, each upper device adds one and level > MAX_NEST_DEV (8) stops descent, at most ten frames
 narf_net::wireguard::allowedips::remove_peer_at # allowed-ips trie descent; depth bounded by address key length (32/128 bits)
 narf_power::runtime_pm_pci::bridge_node # PCI bridge chain walk; depth is bridge nesting in the topology
 narf_scheduler::enqueue_on # wake-list enqueue re-entry; depth is the nested wake chain on this CPU

@@ -243,6 +243,39 @@ fn smoke_wait_for_irq_resolves_after_on_irq() -> TestResult {
 }
 kernel_test_in!("interrupts", smoke_wait_for_irq_resolves_after_on_irq);
 
+/// Dispatch runs handlers from a snapshot after dropping the chain
+/// lock: a handler may read its own vector's chain (and allocate
+/// doing so) without deadlocking on the dispatch lock. Under the
+/// old walk-under-lock this handler spun on its own lock forever.
+fn smoke_irq_handler_runs_unlocked() -> TestResult {
+    use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    static SAW_SELF: AtomicBool = AtomicBool::new(false);
+    static VECTOR: AtomicU8 = AtomicU8::new(0);
+    fn handler(_cookie: u64) -> crate::dispatch::IrqStatus {
+        let names = crate::dispatch::installed_handler_names(VECTOR.load(Ordering::Acquire));
+        if names.contains(&"unlocked-probe") {
+            SAW_SELF.store(true, Ordering::Release);
+        }
+        crate::dispatch::IrqStatus::Handled
+    }
+    let Ok(v) = crate::vector::alloc() else {
+        return TestResult::Fail("alloc failed");
+    };
+    VECTOR.store(v, Ordering::Release);
+    SAW_SELF.store(false, Ordering::Release);
+    crate::dispatch::install_handler_named(v, "unlocked-probe", 0, handler);
+    crate::on_irq(v);
+    let saw = SAW_SELF.load(Ordering::Acquire);
+    crate::dispatch::remove_handler(v, "unlocked-probe", 0);
+    let _ = crate::vector::free(v);
+    if saw {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("handler did not observe its own chain unlocked")
+    }
+}
+kernel_test_in!("interrupts", smoke_irq_handler_runs_unlocked);
+
 #[cfg(target_arch = "x86_64")]
 fn smoke_tlb_shootdown_bridge_smp_fanout() -> TestResult {
     // End-to-end: with SMP up, passing a (tag, va) request and explicit peer

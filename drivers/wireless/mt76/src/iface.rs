@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Retained MT76 station interface and bounded network service.
 //! Registration requires real NIC/EFUSE/MAC initialization. Packet progress
@@ -516,7 +517,7 @@ impl Mt76Iface {
             |data| narf_net::iface::on_rx_frame_from(&self.name, data),
             |data, epoch| {
                 if let Ok(mut buffer) =
-                    narf_io::alloc_coherent(data.len(), narf_lib::id::DomainId::DRIVER_0)
+                    narf_io::alloc_staging(data.len(), narf_lib::id::DomainId::DRIVER_0)
                 {
                     buffer.as_mut_slice()[..data.len()].copy_from_slice(&data);
                     let frame = Frame::new(buffer, data.len() as u32);
@@ -766,7 +767,7 @@ impl Mt76Iface {
         if !self.link_up() {
             return Err(());
         }
-        let mut buffer = narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+        let mut buffer = narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
             .map_err(|_| ())?;
         buffer.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
         self.tx_ring
@@ -2411,7 +2412,7 @@ mod tests {
         let (mut tx, tx_cons) = narf_ipc::channel::<Frame, TX_RING_N>();
         let (mut rx, rx_cons) = narf_ipc::channel::<Frame, RX_RING_N>();
         for (producer, value) in [(&mut tx, 0x55u8), (&mut rx, 0xaau8)] {
-            let Ok(buffer) = narf_io::alloc_coherent(32, narf_lib::id::DomainId::DRIVER_0) else {
+            let Ok(buffer) = narf_io::alloc_staging(32, narf_lib::id::DomainId::DRIVER_0) else {
                 return TestResult::Fail("repeat-registration frame allocation");
             };
             let mut frame = Frame::new(buffer, 32);
@@ -2643,7 +2644,7 @@ mod tests {
 
     fn mt76_receive_ipc_preserves_current_epoch_and_retires_queued_old_frames() -> TestResult {
         fn frame(value: u8) -> Frame {
-            let mut buffer = narf_io::alloc_coherent(60, narf_lib::id::DomainId::DRIVER_0).unwrap();
+            let mut buffer = narf_io::alloc_staging(60, narf_lib::id::DomainId::DRIVER_0).unwrap();
             buffer.as_mut_slice()[..60].fill(value);
             Frame::new(buffer, 60)
         }
@@ -3079,7 +3080,7 @@ mod tests {
             &tx_payload[..13],
         ] {
             let Ok(mut buffer) =
-                narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+                narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
             else {
                 return TestResult::Skip("alloc_coherent unavailable");
             };
@@ -3096,7 +3097,7 @@ mod tests {
             }
         }
         let mut tx_buf =
-            match narf_io::alloc_coherent(tx_payload.len(), narf_lib::id::DomainId::DRIVER_0) {
+            match narf_io::alloc_staging(tx_payload.len(), narf_lib::id::DomainId::DRIVER_0) {
                 Ok(b) => b,
                 Err(_) => return TestResult::Skip("alloc_coherent unavailable"),
             };
@@ -3125,7 +3126,7 @@ mod tests {
 
         let rx_payload = [2, 0, 0xde, 0xad, 0xbe, 0xef, 2, 0, 0, 0, 0, 2, 0x08, 0x00];
         let mut rx_buf =
-            match narf_io::alloc_coherent(rx_payload.len(), narf_lib::id::DomainId::DRIVER_0) {
+            match narf_io::alloc_staging(rx_payload.len(), narf_lib::id::DomainId::DRIVER_0) {
                 Ok(b) => b,
                 Err(_) => return TestResult::Skip("alloc_coherent unavailable"),
             };

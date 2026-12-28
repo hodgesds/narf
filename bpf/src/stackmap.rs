@@ -20,7 +20,6 @@
 //! goes into the stack's bucket or back to the free ones. There are a few more
 //! elements than the map may hold, for the walks that are going on.
 
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use narf_filesystem::procfs::sys_kernel::{perf_event_max_stack, PerfCallchainUser};
@@ -46,8 +45,9 @@ struct Head {
 /// The elements, in one piece. Their places are named by index plus one, 0 for
 /// none.
 struct Elements {
-    heads: Vec<Head>,
-    data: Vec<AtomicU64>,
+    /// BPF-keyed storage like every map kind; see [`crate::storage`].
+    heads: crate::storage::KeyedVec<Head>,
+    data: crate::storage::KeyedVec<AtomicU64>,
     /// Words of `data` for each.
     words: usize,
     /// The first free one, below a count of the changes.
@@ -56,23 +56,14 @@ struct Elements {
 
 impl Elements {
     fn new(count: usize, words: usize) -> Result<Self, MapError> {
-        let mut heads = Vec::new();
-        let mut data = Vec::new();
         let total = count.checked_mul(words).ok_or(MapError::TooBig)?;
-        heads
-            .try_reserve_exact(count)
-            .map_err(|_| MapError::NoMemory)?;
-        data.try_reserve_exact(total)
-            .map_err(|_| MapError::NoMemory)?;
-        data.resize_with(total, || AtomicU64::new(0));
+        let data = crate::storage::KeyedVec::<AtomicU64>::zeroed(total)?;
         // Each is followed by the next one, the last by none.
-        for next in 2..=count as u32 + 1 {
-            heads.push(Head {
-                hash: AtomicU32::new(0),
-                len: AtomicU32::new(0),
-                next: AtomicU32::new(if next as usize <= count { next } else { 0 }),
-            });
-        }
+        let heads = crate::storage::KeyedVec::from_fn(count, |i| Head {
+            hash: AtomicU32::new(0),
+            len: AtomicU32::new(0),
+            next: AtomicU32::new(if i + 2 <= count { i as u32 + 2 } else { 0 }),
+        })?;
         Ok(Self {
             heads,
             data,
@@ -144,7 +135,7 @@ pub struct StackMap {
     max_stack: u32,
     _limit: PerfCallchainUser,
     /// The place of each bucket's element. A power of two of them.
-    buckets: Vec<AtomicU32>,
+    buckets: crate::storage::KeyedVec<AtomicU32>,
     elements: Elements,
     /// How many elements are in a bucket, or on their way to one.
     used: AtomicU32,
@@ -197,11 +188,7 @@ impl StackMap {
         let max_stack = perf_event_max_stack();
         let limit = PerfCallchainUser::new(max_stack).ok_or(MapError::Invalid)?;
         let count = (attr.max_entries as usize).next_power_of_two();
-        let mut buckets = Vec::new();
-        buckets
-            .try_reserve_exact(count)
-            .map_err(|_| MapError::NoMemory)?;
-        buckets.resize_with(count, || AtomicU32::new(0));
+        let buckets = crate::storage::KeyedVec::<AtomicU32>::zeroed(count)?;
         Ok(Self {
             attr,
             build_id,
@@ -246,6 +233,7 @@ impl StackMap {
     /// `EFAULT` for an empty stack, `EEXIST` if another one has the bucket and
     /// is to stay, and `ENOMEM` when the map is full.
     pub(crate) fn keep(&self, stack: &Stack<'_>, flags: u64) -> Result<u32, i64> {
+        let _storage = crate::storage::enter_storage();
         let place = self.elements.take().ok_or(ENOMEM)?;
         let result = self.keep_at(place, stack, flags);
         match result {
@@ -337,6 +325,7 @@ impl StackMap {
 
     /// `bpf_stackmap_extract`: copy the stack `key` to `out`, and keep it or not.
     fn extract(&self, key: &[u8], out: &mut [u8], delete: bool) -> Result<(), MapError> {
+        let _storage = crate::storage::enter_storage();
         let key = index_of(key)?;
         if out.len() != self.attr.value_size as usize {
             return Err(MapError::Invalid);
@@ -392,6 +381,7 @@ impl BpfMapOps for StackMap {
 
     /// `stack_map_delete_elem`.
     fn delete(&self, key: &[u8]) -> Result<(), MapError> {
+        let _storage = crate::storage::enter_storage();
         let bucket = self
             .buckets
             .get(index_of(key)? as usize)
@@ -410,6 +400,7 @@ impl BpfMapOps for StackMap {
 
     /// `stack_map_get_next_key`.
     fn next_key(&self, key: Option<&[u8]>, out: &mut [u8]) -> Result<(), MapError> {
+        let _storage = crate::storage::enter_storage();
         let held = |at: usize| {
             self.buckets
                 .get(at)

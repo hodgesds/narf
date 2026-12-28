@@ -182,7 +182,7 @@ pub(super) fn mkdir_path(ctx: &mut dyn TrapContext, raw_path: &str, start: WalkS
                     ctx.set_return(errno_ret(errno));
                     return;
                 }
-                crate::mqueue::notify_create(&path, true);
+                crate::fsnotify::hooks::created(&path, true);
             }
             ctx.set_return(SyscallReturn::ok(0));
         }
@@ -190,9 +190,9 @@ pub(super) fn mkdir_path(ctx: &mut dyn TrapContext, raw_path: &str, start: WalkS
         // above); a read-only backing fs → EROFS; anything else keeps a
         // precise errno rather than a bare -1 → EPERM (which aborts busybox
         // `mkdir -p` and systemd's cgroup/hierarchy setup).
-        Some(Err(
-            narf_filesystem::FsError::Busy | narf_filesystem::FsError::AlreadyExists,
-        )) => ctx.set_return(errno_ret(EEXIST)),
+        Some(Err(narf_filesystem::FsError::Busy | narf_filesystem::FsError::AlreadyExists)) => {
+            ctx.set_return(errno_ret(EEXIST))
+        }
         Some(Err(narf_filesystem::FsError::ReadOnly)) => ctx.set_return(errno_ret(EROFS)),
         Some(Err(narf_filesystem::FsError::NoSpace)) => ctx.set_return(errno_ret(ENOSPC)),
         Some(Err(narf_filesystem::FsError::QuotaExceeded)) => ctx.set_return(errno_ret(EDQUOT)),

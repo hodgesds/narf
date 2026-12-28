@@ -813,7 +813,10 @@ fn its_fdt_discovers_its_redistributors_and_msi_map() -> TestResult {
             }],
         "ITS base + phandle"
     );
-    check!(g.rd_regions == [(0x080A_0000, 0x00F6_0000)], "GICR region");
+    check!(
+        g.rd_regions.as_slice() == [(0x080A_0000, 0x00F6_0000)],
+        "GICR region"
+    );
     check!(
         g.pci_hosts.len() == 1 && g.pci_hosts[0].segment == 0,
         "one host bridge"
@@ -902,10 +905,13 @@ fn its_madt_gicc_gicr_and_its_structures() -> TestResult {
             }],
         "GIC ITS"
     );
-    check!(g.rd_regions == [(0x3000_0000, 0x40_0000)], "GICR range");
+    check!(
+        g.rd_regions.as_slice() == [(0x3000_0000, 0x40_0000)],
+        "GICR range"
+    );
     // Aff3 from MPIDR[39:32] packs into bits [31:24].
     check!(
-        g.gicc_rd == [(0, 0x3000_0000), (0x0100_0101, 0x3002_0000)],
+        g.gicc_rd.as_slice() == [(0, 0x3000_0000), (0x0100_0101, 0x3002_0000)],
         "GICC redistributor + MPIDR"
     );
     TestResult::Pass
@@ -975,8 +981,10 @@ fn its_iort_maps_rid_through_smmu_to_its_group() -> TestResult {
         "single mapping ignores the input ID"
     );
     check!(fw::iort_map_rid(&t, 9, 0x0300).is_none(), "unknown segment");
+    let mut iort = narf_lib::tcb_arena::TcbVec::new();
+    iort.extend_from_slice(&t);
     let g = GicFirmware {
-        iort: Some(t),
+        iort: Some(iort),
         ..GicFirmware::default()
     };
     check!(g.pci_device_id(1, 0x0010) == Some(0x1_0010), "IORT wins");

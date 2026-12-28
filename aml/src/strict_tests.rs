@@ -125,10 +125,10 @@ fn unsupported_or_failed_opregion_operations_never_become_success() -> Result<()
     }
     // A recognized Field whose region was never registered is a hardware
     // access error, not a namespace read of Integer(0).
-    crate::push_field_node(String::from("\\ZRG0.LOST"));
+    crate::push_field_node(crate::shared::SharedString::from("\\ZRG0.LOST"));
     crate::oregion::register_field(crate::oregion::FieldInfo {
-        path: String::from("\\ZRG0.LOST"),
-        region_path: String::from("\\ZRG0.NONE"),
+        path: narf_lib::tcb_arena::TcbString::copy_from_str("\\ZRG0.LOST"),
+        region_path: narf_lib::tcb_arena::TcbString::copy_from_str("\\ZRG0.NONE"),
         bit_offset: 0,
         bit_length: 8,
         access_kind: 1,
@@ -187,19 +187,19 @@ fn package_power_resource_references() -> TestResult {
     }
     let prw = evaluate_object("\\DEV0._PRW", &[]);
     if prw
-        != Ok(Value::Package(alloc::vec![
+        != Ok(Value::Package(crate::shared::shared_vec_of([
             Value::Integer(0x0d),
             Value::Integer(3),
             Value::String(pr.path.clone()),
-        ]))
+        ])))
     {
         return TestResult::Fail("a power-resource element must be a reference path");
     }
     if evaluate_object("\\PKGI", &[])
-        != Ok(Value::Package(alloc::vec![
+        != Ok(Value::Package(crate::shared::shared_vec_of([
             Value::Integer(5),
-            Value::Integer(7)
-        ]))
+            Value::Integer(7),
+        ])))
     {
         return TestResult::Fail("a data Name element must keep its value");
     }
