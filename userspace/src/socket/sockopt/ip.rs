@@ -147,8 +147,8 @@ impl SocketFile {
                 if short || !(0..=255).contains(&val) {
                     return Some(EINVAL_R);
                 }
-                // LINUX-GAP: IP_MINTTL — stored and reported; received
-                // packets are not filtered by TTL.
+                // TCP segments with a lower TTL are dropped
+                // (`narf_net::tcp::ip_fields`).
                 o.ext.ip_minttl = val;
                 OK
             }
@@ -159,7 +159,7 @@ impl SocketFile {
                 }
                 // Read by the IPv4 output path (`narf_net::ip_output`): DF,
                 // the EMSGSIZE limit and local fragmentation for UDP and
-                // ping sockets.
+                // ping sockets; DF of TCP segments.
                 o.ext.ip_pmtudisc = val;
                 OK
             }

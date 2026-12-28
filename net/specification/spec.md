@@ -3597,6 +3597,34 @@ buffer, and `net.ipv4.tcp_moderate_rcvbuf=0` disables receive growth. A receive
 limit never shrinks, a send limit only for want of memory
 (`sk_stream_moderate_sndbuf`). `tcp_info.rcv_space` reports the current receive limit.
 
+#### IP headers of TCP segments (`tcp::ip_fields`)
+
+`IpFields` is what a socket says for the IP headers of its segments: `IP_TTL`,
+`IP_TOS`, `IP_MTU_DISCOVER`, and over IPv6 `IPV6_UNICAST_HOPS` and `IPV6_TCLASS`.
+`ConnectOptions::ip` has it for the SYN, `tcp::core::set_ip_fields` for every
+segment after a `setsockopt`, and a child takes that of its listener, SYN-ACK
+included. An IPv4 connection of an AF_INET6 socket goes by the options of IPv4.
+IPv4 segments are numbered one after another from a random start (`inet_id`), one
+number for each segment that the device makes of a large one, and only
+`IP_PMTUDISC_DO` and `IP_PMTUDISC_WANT` set DF. A SYN-ACK has DF and no number.
+
+What no socket sends has DF, no number and the default TTL or hop limit: a reset
+that answers a segment, with the segment's type of service or traffic class; an ACK
+for a request in the SYN queue, with the same; and an ACK in TIME-WAIT, with that of
+the connection. The ECN bits are left out of all three (`tcp_v4_send_reset`,
+`tcp_v4_reqsk_send_ack`, `tcp_v4_timewait_ack`, `tcp_v6_send_response`).
+With `net.ipv4.tcp_reflect_tos`, which each network namespace has for itself
+(`ip_sysctl`), the SYN-ACK and the child have the type of service or traffic class
+of the SYN, and so has the socket that accept(2) makes.
+
+`handle_segment_from` and `handle_segment6_from` take with a segment how it arrived
+(`Arrived`: device, TTL or hop limit, type of service or traffic class). A listener
+or connection with `IP_MINTTL` or `IPV6_MINHOPCOUNT` drops one with less and counts
+it as `TCPMinTTLDrop`, as well as an ICMP error: over IPv4 by the TTL that the quoted
+header has left, over IPv6 by the hop limit of the error. A request and TIME-WAIT ask
+for nothing. A connection within the host has no segments: there the TTL counts at
+the connect, which ends with `ETIMEDOUT`.
+
 ### Transmit backpressure (`txq`)
 
 `txq::TxBackpressure` is the driver contract (documented in

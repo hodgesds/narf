@@ -1855,7 +1855,8 @@ pub struct SockOptions {
     pub ipv6_recvhoplimit: bool,
     pub ipv6_dontfrag: bool,
     // IP
-    pub ip_ttl: u32,
+    /// `inet->uc_ttl`: `None` takes `net.ipv4.ip_default_ttl`, see [`Self::ttl`].
+    pub ip_ttl: Option<u8>,
     pub ip_tos: u32,
     pub ip_pktinfo: bool,
     pub ip_recvttl: bool,
@@ -1883,6 +1884,25 @@ impl SockOptions {
             ipv6_v6only: domain == AF_INET6
                 && ip_sysctl::get(net_ns_id, ip_sysctl::Key::BindV6Only) != 0,
             ..Self::default()
+        }
+    }
+
+    /// `ip_select_ttl`: the TTL of a packet over IPv4 to one host.
+    fn ttl(&self) -> u8 {
+        self.ip_ttl
+            .unwrap_or_else(narf_lib::sysctl::ipv4::ip_default_ttl)
+    }
+
+    /// What a TCP connection or listener with these puts into IP headers.
+    fn ip_fields(&self) -> narf_net::tcp::ip_fields::IpFields {
+        narf_net::tcp::ip_fields::IpFields {
+            ttl: self.ip_ttl,
+            tos: self.ip_tos as u8,
+            min_ttl: self.ext.ip_minttl as u8,
+            pmtudisc: self.ext.ip_pmtudisc,
+            hop_limit: u8::try_from(self.ipv6_unicast_hops).ok(),
+            tclass: self.ext.ipv6_tclass as u8,
+            min_hop_limit: self.ext.ipv6_minhopcount as u8,
         }
     }
 
@@ -1940,7 +1960,7 @@ impl Default for SockOptions {
             ipv6_recvpktinfo: false,
             ipv6_recvhoplimit: false,
             ipv6_dontfrag: false,
-            ip_ttl: 64,
+            ip_ttl: None,
             ip_tos: 0,
             ip_pktinfo: false,
             ip_recvttl: false,
@@ -2801,11 +2821,23 @@ impl SocketFile {
         // `sk->sk_priority`: every segment's `skb->priority`.
         let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
         let _ = narf_net::tcp::core::set_route_by(id, self.route_by(&opts));
+        narf_net::tcp::core::set_ip_fields(id, opts.ip_fields());
         narf_net::tcp_stack::set_oobinline(id, opts.ext.oobinline);
         // `sk->sk_max_pacing_rate` (`SO_MAX_PACING_RATE` set before
         // connect): the EDT pacing ceiling.
         let _ = narf_net::tcp::core::set_max_pacing_rate(id, opts.ext.max_pacing_rate);
         narf_net::tcp::core::set_pmtudisc6(id, opts.ipv6_mtu_discover);
+    }
+
+    /// The type of service and the traffic class of a socket that accept(2) makes
+    /// for the connection `id` are those of the connection, which may have them of
+    /// the peer (`net.ipv4.tcp_reflect_tos`).
+    fn take_reflected_tos(&self, id: u32) {
+        if let Some(fields) = narf_net::tcp::core::ip_fields_of(id) {
+            let mut options = self.options.lock();
+            options.ip_tos = u32::from(fields.tos);
+            options.ext.ipv6_tclass = i32::from(fields.tclass);
+        }
     }
 
     /// Give the TCB of this connection or listener, if there is one, what
@@ -10374,6 +10406,9 @@ impl SocketFile {
                 }
             });
         }
+        if level == IPPROTO_IP || level == IPPROTO_IPV6 {
+            self.update_tcb(|id, opts| narf_net::tcp::core::set_ip_fields(id, opts.ip_fields()));
+        }
         if level == SOL_SOCKET && name == SO_KEEPALIVE {
             self.update_tcb(|id, opts| {
                 let _ = narf_net::tcp_stack::setsockopt_int(
@@ -10826,11 +10861,11 @@ impl SocketFile {
             // optval (`optlen >= sizeof(char)`).
             (IPPROTO_IP, IP_TTL) => match read_ip_int(value) {
                 Some(-1) => {
-                    opts.ip_ttl = 64;
+                    opts.ip_ttl = None;
                     SocketOpResult::Ok(0)
                 }
                 Some(v) if (1..=255).contains(&v) => {
-                    opts.ip_ttl = v as u32;
+                    opts.ip_ttl = Some(v as u8);
                     SocketOpResult::Ok(0)
                 }
                 _ => SocketOpResult::Err(SockError::InvalidArg),
@@ -11229,7 +11264,7 @@ impl SocketFile {
                 buf[..n].copy_from_slice(&bytes[..n]);
                 SocketOpResult::OptValue { n }
             }
-            (IPPROTO_IP, IP_TTL) => write_ip(buf, opts.ip_ttl),
+            (IPPROTO_IP, IP_TTL) => write_ip(buf, u32::from(opts.ttl())),
             (IPPROTO_IP, IP_TOS) => write_ip(buf, opts.ip_tos),
             // `do_ip_getsockopt` IP_MTU: no cached route (unconnected) →
             // ENOTCONN.
@@ -12917,6 +12952,7 @@ impl SocketFile {
                         *child.options.lock() = self.options.lock().clone();
                         // The listener may be bound to another device since.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
+                        child.take_reflected_tos(child_id);
                         child.inherit_tstamp(self);
                         child.charge_accepted();
                         child.apply_tcp_options_to_tcb(child_id);
@@ -13205,18 +13241,26 @@ impl SocketFile {
     }
 
     /// A connect of this host to itself, whose two ends are joined without
-    /// segments: the netfilter hooks see its handshake as it would pass `lo`.
-    /// `None` when they let it through. One that they drop is a handshake that
+    /// segments: the netfilter hooks see its handshake as it would pass `lo`, and
+    /// IP_MINTTL counts for it. `None` when they let it through. One that they drop is a handshake that
     /// nobody hears: the socket is SS_CONNECTING with a TCB, and ends with
     /// ETIMEDOUT.
     fn inet_connect_hooks(
         &self,
         from: core::net::SocketAddr,
         to: core::net::SocketAddr,
-        listening: bool,
+        listener: Option<&Self>,
     ) -> Option<SocketOpResult> {
         let ns = self.net_ns_id();
-        if narf_net::tcp_stack::loopback_handshake_passes(ns, from, to, listening) {
+        let ours = self.options.lock().ip_fields();
+        let theirs = listener.map(|listener| listener.options.lock().ip_fields());
+        // `tcp_v4_rcv`, `tcp_v6_rcv`: the SYN and its answer arrive with the TTL
+        // that they leave with.
+        let v6 = to.is_ipv6();
+        let taken = theirs.is_none_or(|theirs| {
+            theirs.takes_from(ns, v6, &ours) && ours.takes_from(ns, v6, &theirs)
+        });
+        if taken && narf_net::tcp_stack::loopback_handshake_passes(ns, from, to, ours, theirs) {
             return None;
         }
         let options = {
@@ -13224,6 +13268,7 @@ impl SocketFile {
             narf_net::tcp_stack::ConnectOptions {
                 syn_retries: o.tcp_syncnt as u8,
                 priority: o.ext.priority,
+                ip: o.ip_fields(),
                 v6only: o.ipv6_v6only,
                 inet6: self.family() == AF_INET6,
                 ..Default::default()
@@ -14294,6 +14339,7 @@ impl SocketFile {
                         // `tcp_v6_syn_recv_sock`: bound to `ir_iif`, which
                         // for a link-local peer is where its SYN arrived.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
+                        child.take_reflected_tos(child_id);
                         child.inherit_tstamp(self);
                         child.charge_accepted();
                         child.apply_tcp_options_to_tcb(child_id);

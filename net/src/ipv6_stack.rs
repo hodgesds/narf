@@ -2796,7 +2796,9 @@ fn dispatch_l4(
             handle_icmp6(net_ns_id, iface, src_ip, dst_ip, meta.ttl, l4, &err_ctx)
         }
         NEXT_HEADER_UDP => handle_udp6(net_ns_id, iface, src_ip, dst_ip, meta, l4, err_ctx),
-        NEXT_HEADER_TCP => handle_tcp6(net_ns_id, iface, src_ip, dst_ip, l4, csum_unnecessary),
+        NEXT_HEADER_TCP => {
+            handle_tcp6(net_ns_id, iface, src_ip, dst_ip, meta, l4, csum_unnecessary)
+        }
         _ => false,
     }
 }
@@ -2806,6 +2808,7 @@ fn handle_tcp6(
     iface: &str,
     src_ip: [u8; 16],
     dst_ip: [u8; 16],
+    meta: crate::udp_sock::RxIpMeta,
     segment: &[u8],
     csum_unnecessary: bool,
 ) -> bool {
@@ -2815,8 +2818,12 @@ fn handle_tcp6(
     if !csum_unnecessary && pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_TCP, segment) != 0 {
         return true;
     }
-    let dif = crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0);
-    crate::tcp::core::handle_segment6_on(net_ns_id, src_ip, dst_ip, segment, dif);
+    let rx = crate::tcp::ip_fields::Arrived {
+        dif: crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0),
+        ttl: meta.ttl,
+        tos: meta.tos,
+    };
+    crate::tcp::core::handle_segment6_from(net_ns_id, src_ip, dst_ip, segment, rx);
     true
 }
 
@@ -2943,6 +2950,16 @@ fn handle_icmp6(
                                 let orig_src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
                                 let orig_dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
                                 let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+                                if crate::tcp::ip_fields::refuses_error6(
+                                    net_ns_id,
+                                    ifindex,
+                                    (invoking.src_ip, orig_src_port),
+                                    (invoking.dst_ip, orig_dst_port),
+                                    hop_limit,
+                                ) {
+                                    deliver_raw();
+                                    return true;
+                                }
                                 crate::tcp::core::signal_icmp6_error_in(
                                     net_ns_id,
                                     ifindex,
@@ -2964,7 +2981,7 @@ fn handle_icmp6(
             true
         }
         ICMPV6_PACKET_TOO_BIG => {
-            update_path_mtu(net_ns_id, iface, ifindex, body);
+            update_path_mtu(net_ns_id, iface, ifindex, hop_limit, body);
             notify_quoted_udp6(net_ns_id, ifindex, src_ip, body);
             deliver_raw();
             true
@@ -3314,7 +3331,7 @@ fn learned_path_mtu(net_ns_id: u64, destination: &[u8; 16]) -> Option<u32> {
 /// LINUX-GAP: `icmpv6_err` believes a quoted ICMPv6 message whether or not it
 /// was sent, so that anybody can set the path MTU to any destination.
 #[inline(never)]
-fn update_path_mtu(net_ns_id: u64, iface: &str, ifindex: u32, body: &[u8]) {
+fn update_path_mtu(net_ns_id: u64, iface: &str, ifindex: u32, hop_limit: u8, body: &[u8]) {
     // ICMPv6 error body: type/code/checksum, 32-bit MTU, then the invoking
     // packet.
     let Some(quoted) = body.get(8..) else {
@@ -3363,6 +3380,17 @@ fn update_path_mtu(net_ns_id: u64, iface: &str, ifindex: u32, body: &[u8]) {
                         ifindex,
                     )
                 })
+        }
+        NEXT_HEADER_TCP
+            if crate::tcp::ip_fields::refuses_error6(
+                net_ns_id,
+                ifindex,
+                (sent.src_ip, source_port),
+                (sent.dst_ip, destination_port),
+                hop_limit,
+            ) =>
+        {
+            false
         }
         NEXT_HEADER_TCP => crate::tcp::core::packet_too_big6(
             (

@@ -29,7 +29,7 @@ impl SocketFile {
                     },
                     route_by: self.route_by(&o),
                 },
-                ttl: o.ip_ttl as u8,
+                ttl: o.ttl(),
                 tos: o.ip_tos as u8,
                 hdrincl: o.ext.ip_hdrincl,
                 pmtudisc: o.ext.ip_pmtudisc,

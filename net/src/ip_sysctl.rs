@@ -19,15 +19,19 @@ use crate::tcb_map::TcbMap;
 pub enum Key {
     /// `net.ipv6.bindv6only`: what `IPV6_V6ONLY` of a new socket is.
     BindV6Only,
+    /// `net.ipv4.tcp_reflect_tos`: a connection has the type of service, or the
+    /// traffic class, of the SYN that asked for it.
+    TcpReflectTos,
 }
 
-const KEYS: usize = 1;
+const KEYS: usize = 2;
 
 impl Key {
     /// The largest value that a write may set.
     fn most(self) -> u8 {
         match self {
             Self::BindV6Only => u8::MAX,
+            Self::TcpReflectTos => 1,
         }
     }
 }

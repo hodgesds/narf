@@ -568,3 +568,87 @@ kernel_test_in!(
     "syscall_abi/tcp-bind-connect",
     smoke_abi_tcp6_link_local_scopes
 );
+
+/// The IPv6 headers of the segments that the NIC sent since the last call: traffic
+/// class, hop limit and TCP flags.
+fn headers6() -> Vec<(u8, u8, u8)> {
+    let frames = core::mem::take(&mut *TX.lock());
+    frames
+        .iter()
+        .filter(|f| f.len() >= 74 && f[12..14] == [0x86, 0xdd] && f[20] == 6)
+        .map(|f| ((f[14] << 4) | (f[15] >> 4), f[21], f[67]))
+        .collect()
+}
+
+/// A segment without data from port 80 of the peer arrives at `port` with the
+/// traffic class `tos` and the hop limit `ttl`.
+fn arrive6(port: u16, seq: u32, flags: u8, tos: u8, ttl: u8) {
+    let mut header = narf_net::pkt_tcp::TcpHeader {
+        src_port: 80,
+        dst_port: port,
+        sequence: seq,
+        header_len: 20,
+        flags,
+        window: 65535,
+        ..Default::default()
+    };
+    let sum = narf_net::pkt_ipv6::pseudo_checksum(ula(2), NIC_ADDR, 6, &header.encode());
+    header.checksum = sum;
+    let rx = narf_net::tcp::ip_fields::Arrived { dif: 0, ttl, tos };
+    narf_net::tcp::core::handle_segment6_from(0, ula(2), NIC_ADDR, &header.encode(), rx);
+}
+
+/// `ip6_xmit`, `tcp_v6_send_synack`, `tcp_v6_send_response`, `ip6_min_hopcount`:
+/// IPV6_TCLASS and IPV6_UNICAST_HOPS are in the segments of a connection and in the
+/// SYN-ACK of a listener. A reset has the traffic class of the segment, without the
+/// ECN bits. With IPV6_MINHOPCOUNT what comes from farther away is dropped.
+fn header_fields(_nic: u32) -> Result<(), &'static str> {
+    const PORT: u16 = 34_140;
+    const IPV6_MINHOPCOUNT: u64 = 73;
+    const SYN: u8 = 2;
+    const RST: u8 = 4;
+    const ACK: u8 = 16;
+    let set = |fd: u64, name: u64, value: i32| -> Result<(), &'static str> {
+        match sockopt_set_int(fd, so::IPPROTO_IPV6, name, value)? {
+            0 => Ok(()),
+            _ => Err("an option of IPPROTO_IPV6 was refused"),
+        }
+    };
+    let client = stream()?;
+    set(client, so::IPV6_UNICAST_HOPS, 42)?;
+    set(client, so::IPV6_TCLASS, 0xbb)?;
+    let _ = headers6();
+    if connect(client, ula(2), 80, 0) != Some(EINPROGRESS) || headers6() != [(0xb8, 42, SYN)] {
+        return Err("a SYN does not have IPV6_TCLASS and IPV6_UNICAST_HOPS");
+    }
+    let server = stream()?;
+    set(server, so::IPV6_UNICAST_HOPS, 43)?;
+    set(server, so::IPV6_TCLASS, 0x28)?;
+    set(server, IPV6_MINHOPCOUNT, 200)?;
+    if bind(server, NIC_ADDR, PORT, 0) != Some(0) {
+        return Err("bind failed");
+    }
+    listen(server)?;
+    arrive6(PORT, 100, SYN, 0x13, 199);
+    if !headers6().is_empty() {
+        return Err("a listener with IPV6_MINHOPCOUNT answered a SYN from afar");
+    }
+    arrive6(PORT, 100, SYN, 0x13, 200);
+    if headers6() != [(0x28, 43, SYN | ACK)] {
+        return Err("a SYN-ACK does not have the header of its listener");
+    }
+    arrive6(PORT, 101, RST, 0, 255);
+    arrive6(PORT + 1, 100, SYN, 0x13, 64);
+    if headers6() != [(0x10, 64, RST | ACK)] {
+        return Err("a reset does not have the traffic class of the segment");
+    }
+    sockopt_close(&[client, server]);
+    Ok(())
+}
+fn smoke_abi_tcp6_segments_have_the_sockets_header() -> TestResult {
+    with_nic(header_fields)
+}
+kernel_test_in!(
+    "syscall_abi/tcp-header",
+    smoke_abi_tcp6_segments_have_the_sockets_header
+);

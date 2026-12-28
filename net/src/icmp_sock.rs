@@ -1147,13 +1147,23 @@ pub fn deliver_error_in(
             // Signal the TCP connection.
             // Bytes 4..8 of the quoted TCP header: the offending segment's
             // sequence number, which `tcp_v4_err` checks against the window.
+            let orig_dst_port = u16::from_be_bytes([orig_l4[2], orig_l4[3]]);
+            if crate::tcp::ip_fields::refuses_error4(
+                net_ns_id,
+                dif,
+                (orig_src_ip, orig_src_port),
+                (orig_dst_ip, orig_dst_port),
+                orig_ip_body[8],
+            ) {
+                return;
+            }
             crate::tcp_stack::signal_icmp_error_in(
                 net_ns_id,
                 dif,
                 orig_src_ip,
                 orig_src_port,
                 orig_dst_ip,
-                u16::from_be_bytes([orig_l4[2], orig_l4[3]]),
+                orig_dst_port,
                 icmp_type,
                 icmp_code,
                 u32::from_be_bytes([orig_l4[4], orig_l4[5], orig_l4[6], orig_l4[7]]),

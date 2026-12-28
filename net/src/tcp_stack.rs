@@ -1116,12 +1116,16 @@ fn local_deliver_finish(
                 return;
             }
             // The arrival device (`inet_iif`) for SO_BINDTODEVICE matching.
-            crate::tcp::core::handle_segment_on(
+            crate::tcp::core::handle_segment_from(
                 net_ns_id,
                 ip.src_ip,
                 ip.dst_ip,
                 payload,
-                iface::ifindex_of(iface_in).unwrap_or(0),
+                crate::tcp::ip_fields::Arrived {
+                    dif: iface::ifindex_of(iface_in).unwrap_or(0),
+                    ttl,
+                    tos,
+                },
             )
         }
         IP_PROTO_UDP => handle_udp(

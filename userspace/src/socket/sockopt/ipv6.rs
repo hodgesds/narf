@@ -72,8 +72,8 @@ impl SocketFile {
                 if short || !(0..=255).contains(&val) {
                     return Some(EINVAL_R);
                 }
-                // LINUX-GAP: IPV6_MINHOPCOUNT — stored and reported; received
-                // packets are not filtered by hop limit.
+                // TCP segments with a lower hop limit are dropped
+                // (`narf_net::tcp::ip_fields`).
                 o.ext.ipv6_minhopcount = val;
                 OK
             }
@@ -228,8 +228,6 @@ impl SocketFile {
                 if self.kind == SOCK_STREAM {
                     v = (v & !3) | (o.ext.ipv6_tclass & 3);
                 }
-                // LINUX-GAP: IPV6_TCLASS — stored and reported; the IPv6
-                // output path sends traffic class 0.
                 o.ext.ipv6_tclass = v;
                 OK
             }

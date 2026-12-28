@@ -17,6 +17,7 @@ use crate::abi_proc2_tests::read_proc_file;
 use crate::socket::SocketFile;
 use alloc::vec::Vec;
 
+mod headers;
 mod listener;
 
 const ANY6: [u8; 16] = [0; 16];

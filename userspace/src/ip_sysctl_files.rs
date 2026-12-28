@@ -13,11 +13,20 @@ use crate::rps_files::sysctl_errno;
 /// Install the files (from `init_per_task_state`, which runs at boot and in the
 /// kernel-test harness).
 pub(crate) fn install() {
-    NetSysctl {
-        path: "net/ipv6/bindv6only",
-        read: |ns| ip_sysctl::show(ns, Key::BindV6Only),
-        write: |ns, s| ip_sysctl::store(ns, Key::BindV6Only, s).map_err(sysctl_errno),
-        append: None,
+    for key in [
+        NetSysctl {
+            path: "net/ipv6/bindv6only",
+            read: |ns| ip_sysctl::show(ns, Key::BindV6Only),
+            write: |ns, s| ip_sysctl::store(ns, Key::BindV6Only, s).map_err(sysctl_errno),
+            append: None,
+        },
+        NetSysctl {
+            path: "net/ipv4/tcp_reflect_tos",
+            read: |ns| ip_sysctl::show(ns, Key::TcpReflectTos),
+            write: |ns, s| ip_sysctl::store(ns, Key::TcpReflectTos, s).map_err(sysctl_errno),
+            append: None,
+        },
+    ] {
+        key.register();
     }
-    .register();
 }
