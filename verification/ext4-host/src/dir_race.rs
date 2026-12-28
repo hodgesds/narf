@@ -26,7 +26,6 @@
 use narf_lib::tcb_arena::TcbArc;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use narf_drivers_fs_ext2::htree;

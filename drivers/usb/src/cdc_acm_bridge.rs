@@ -60,7 +60,6 @@
 //!     non-zero argument is drain-only and issues nothing.
 //!     `TCSBRKP` is not implemented.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -69,6 +68,7 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockError;
 use narf_filesystem::{

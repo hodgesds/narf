@@ -32,12 +32,12 @@
 //! (GPL-2.0-or-later).  Major 81 = `VIDEO_MAJOR` as defined in
 //! `include/uapi/linux/major.h`.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use core::future::Future;
 use core::sync::atomic::{AtomicUsize, Ordering};

@@ -6,9 +6,9 @@
 //! `f_op->mmap` decide them once, when the mapping is made, and `mprotect(2)`
 //! and `pkey_mprotect(2)` are held to them (`mm/mprotect.c::mprotect_fixup`).
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat};
+use narf_lib::tcb_arena::TcbArc;
 use narf_memory::{AddressSpace, AddressSpaceError, RegionPerms, VirtAddr};
 
 use crate::abi_test_support::*;

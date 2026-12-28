@@ -10,12 +10,12 @@
 
 mod model;
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};

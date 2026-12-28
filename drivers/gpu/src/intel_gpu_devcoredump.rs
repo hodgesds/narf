@@ -14,11 +14,11 @@
 //! device header, the guilty queue's policy, its batch addresses and one
 //! HW-engine register snapshot (GuC error capture or the manual fallback).
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{fence, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::{ContextInfo, ContextPhase, Report, Snapshot, MAX_CARDS, MAX_REPORT_BYTES};
 use crate::{intel_gpu_guc_log::Identity, intel_gpu_rcs::GpuBacking};

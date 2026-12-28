@@ -37,13 +37,13 @@
 //! with `--subsystem userspace/hotpath_bench`.
 #![cfg(all(feature = "kernel-test", feature = "hotpath-bench"))]
 
-use narf_lib::tcb_arena::TcbArc;
 use crate::abi_test_support::*;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 const SAMPLES: usize = 30;
 

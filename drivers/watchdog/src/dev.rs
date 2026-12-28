@@ -16,12 +16,12 @@
 //! process opens the node again in time. A timer the firmware left running
 //! is kept alive by the kernel until userspace first opens it.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::devfs::{char_device_inode, linux_makedev, register_provider, DeviceProvider};
 use narf_filesystem::sysfs::class_glue::class_device_virtual;

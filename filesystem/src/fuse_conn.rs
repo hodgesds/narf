@@ -3388,7 +3388,11 @@ impl FileOps for FuseFile {
         self.conn.has(FuseInitFlag::HandleKillpriv) || self.conn.has(FuseInitFlag::HandleKillprivV2)
     }
 
-    fn open_file<'a>(&'a self, flags: u32, made: bool) -> Option<FsFuture<'a, TcbArc<dyn FileOps>>> {
+    fn open_file<'a>(
+        &'a self,
+        flags: u32,
+        made: bool,
+    ) -> Option<FsFuture<'a, TcbArc<dyn FileOps>>> {
         // A name that FUSE_CREATE made is open already.
         if self.inode.format != S_IFREG || (made && self.known_handle().is_some()) {
             return None;

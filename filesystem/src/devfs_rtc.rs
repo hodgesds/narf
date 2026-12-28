@@ -43,10 +43,9 @@
 //! matching the `dev` attr this module publishes under
 //! `/sys/class/rtc/rtc0/`.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
 

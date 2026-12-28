@@ -26,8 +26,8 @@
 
 extern crate alloc;
 
-use narf_lib::tcb_arena::TcbArc;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use zeroize::Zeroizing;
 
 mod credentials;

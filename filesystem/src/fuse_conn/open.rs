@@ -8,10 +8,10 @@
 //! Modified 2026-12-25: a file that is closed queues its FUSE_RELEASE, and
 //! waits for the writes in progress end with a fatal signal.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::request::BackgroundEnd;
 use super::writeback::LastWrite;

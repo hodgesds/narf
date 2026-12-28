@@ -99,7 +99,6 @@
 
 extern crate alloc;
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -109,6 +108,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::{Context, Poll, Waker};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_tpm::{TpmDevice, TpmError as HighLevelTpmError, TpmInfo};
 
 use crate::tpm::{self, CrbRegs};

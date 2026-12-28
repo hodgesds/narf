@@ -42,11 +42,10 @@
 //! Linux ref: `kernel/sched/psi.c` (`psi_show`, `psi_trigger_create`)
 //! and `Documentation/accounting/psi.rst`.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::slice_read;
 use crate::{DirEntry, DirOps, FileOps, FileType, FsFuture, Mode, Stat, POLL_OUT};

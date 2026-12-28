@@ -29,12 +29,12 @@
 //! `seccomp_check_filter`, so a program Linux accepts is accepted here and one
 //! Linux rejects with EINVAL is rejected with EINVAL.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{
     FileOps, FsError, FsFuture, IoctlContext, Mode, Stat, POLL_HUP, POLL_IN, POLL_OUT,

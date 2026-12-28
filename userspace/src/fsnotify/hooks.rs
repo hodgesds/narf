@@ -10,10 +10,10 @@
 //! Each function returns at once unless somebody in the system wants such an event
 //! ([`mark::interested`]).
 
-use narf_lib::tcb_arena::TcbWeak;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbWeak;
 
 use narf_filesystem::{
     AccessRequest, DirOps, FileOps, FileType, FsInstance, HeldInode, InodeHold, InodeKey,

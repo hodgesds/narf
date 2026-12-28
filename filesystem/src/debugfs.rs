@@ -64,11 +64,10 @@
 //! [`attrs`], as Linux's `debugfs_get_inode` numbers every entry from
 //! `get_next_ino()` on the one superblock.
 
-use narf_lib::tcb_arena::TcbArc;
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 mod blk_mq;
 mod sched_boost;

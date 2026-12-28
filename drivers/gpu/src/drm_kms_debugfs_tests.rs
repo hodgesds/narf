@@ -6,7 +6,6 @@
 //! `drm_debugfs.c::drm_clients_info`, `drm_framebuffer.c::
 //! drm_framebuffer_print_info` and `drm_gem.c::drm_gem_print_info`.
 
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use crate::drm_debugfs::tests::{poll_once, vfs_dri, TestCard};
 use crate::drm_file::{client_line, client_row, clients_header, ClientRow, DrmFileHandle};
@@ -15,6 +14,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_filesystem::FileOps;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 /// The whole text of a debugfs file, read on until EOF.
 fn read_text(file: &TcbArc<dyn FileOps>) -> Result<String, narf_filesystem::FsError> {

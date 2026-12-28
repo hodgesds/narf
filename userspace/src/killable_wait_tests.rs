@@ -4,12 +4,12 @@
 
 //! A task waiting on a filesystem future must die on SIGKILL — and the
 //! operation it was waiting on must still reach its own completion.
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use narf_filesystem::{FsError, FsFuture, Mode, Stat};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Non-zero while a [`DetachFixture`] is live: killed operations go to it
 /// instead of the scheduler, so a test can finish them by hand.

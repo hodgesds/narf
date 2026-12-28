@@ -7,10 +7,10 @@
 //! Files in flight: who they are counted for and up to where, and that
 //! sockets which are queued in each other all go when nobody has them.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use core::sync::atomic::Ordering;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::{collect, ScmRightsFile, SOCKETS_IN_FLIGHT};
 use crate::abi_test_support::*;

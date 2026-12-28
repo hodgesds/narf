@@ -10,13 +10,12 @@
 //! area of the `zram` boot option has none, and no size either, so it is not
 //! listed.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::{proc_attrs, slice_read, ProcFile};
 use crate::swapfile::{self, SwapRow};

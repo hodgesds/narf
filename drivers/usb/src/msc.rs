@@ -75,8 +75,8 @@
 //! streams, or on a streamless controller bind BOT exactly as
 //! before.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};

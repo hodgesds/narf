@@ -9,13 +9,13 @@
 //! cannot delay final-close effects. Readers upgrade under a pin, revalidate
 //! both directory and slot identity, and leave the pin before using the file.
 
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use super::{locks, Description, FdEntry, FdTable, OpenFileDescription};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use narf_filesystem::FileOps;
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 const COLD: u8 = 0;
 const LIVE: u8 = 1;

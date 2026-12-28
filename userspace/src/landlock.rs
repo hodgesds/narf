@@ -23,12 +23,12 @@
 //! NARF's audit protocol has no record for them, so the `LOG_*` flags are
 //! accepted and change nothing.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{DirOps, FileOps, FileType, InodeHold, InodeKey};
 use narf_lib::sync::IrqSafeSpinLock;

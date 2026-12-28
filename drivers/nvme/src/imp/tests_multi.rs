@@ -9,7 +9,6 @@
 //! per-controller teardown on the real driver.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};

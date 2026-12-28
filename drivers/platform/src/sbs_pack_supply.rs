@@ -12,13 +12,13 @@
 //! `present` and `health` follow sbs_get_battery_presence_and_health and, for
 //! TI bq20z65/bq20z75 gauges, sbs_get_ti_battery_presence_and_health.
 
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use alloc::format;
 use core::fmt::Write;
 use narf_filesystem::sysfs::{
     acpi_bus, class_glue, kobject_add_attr, kobject_add_fallible_attr, kobject_add_uevent_attr,
 };
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Clone, Copy)]
 enum Unit {

@@ -15,10 +15,10 @@
 //! the byte `CIRC_SPACE` always leaves free, read-only (overwrite) rings and
 //! `write_backward` events.
 
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use alloc::sync::Arc;
 use narf_filesystem::{FileOps, FsError, MmapBacking};
+use narf_lib::tcb_arena::TcbArc;
 use narf_linux_perf_uapi::{
     PerfEventAttr, PERF_ATTR_FLAG_WRITE_BACKWARD, PERF_COUNT_SW_DUMMY, PERF_SAMPLE_IP,
     PERF_TYPE_SOFTWARE,

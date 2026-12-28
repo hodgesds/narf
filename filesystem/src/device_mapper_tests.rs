@@ -3,11 +3,11 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Device-mapper ABI lifecycle and secret-buffer regression tests.
-use narf_lib::tcb_arena::TcbArc;
 use super::control::*;
 use super::*;
 use crate::IoctlContext;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 #[path = "device_mapper/control_tests.rs"]
 mod control_tests;

@@ -13274,7 +13274,11 @@ fn smoke_btrfs_shared_instance_nvme() -> TestResult {
 }
 
 /// [`files_intact`] for a device whose I/O completes asynchronously.
-fn files_intact_blocking(dir: &TcbArc<dyn narf_filesystem::DirOps>, prefix: &str, count: u8) -> bool {
+fn files_intact_blocking(
+    dir: &TcbArc<dyn narf_filesystem::DirOps>,
+    prefix: &str,
+    count: u8,
+) -> bool {
     (0..count).all(|i| {
         narf_scheduler::block_on(async {
             let f = dir.lookup_async(&alloc::format!("{prefix}-{i}")).await?;

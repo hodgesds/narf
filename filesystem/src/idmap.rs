@@ -1362,10 +1362,7 @@ impl FileOps for IdmappedFile {
         self.inner.supports_mmap_fault()
     }
 
-    fn mmap_pinned_file(
-        &self,
-        _own: TcbArc<dyn FileOps>,
-    ) -> TcbArc<dyn FileOps> {
+    fn mmap_pinned_file(&self, _own: TcbArc<dyn FileOps>) -> TcbArc<dyn FileOps> {
         // The mapping needs no owners.
         self.inner.mmap_pinned_file(TcbArc::clone(&self.inner))
     }
@@ -1438,17 +1435,11 @@ impl FileOps for IdmappedFile {
         self.inner.as_prime_gem_handle()
     }
 
-    fn drm_prime_export_file(
-        &self,
-        gem_handle: u32,
-    ) -> Result<TcbArc<dyn FileOps>, FsError> {
+    fn drm_prime_export_file(&self, gem_handle: u32) -> Result<TcbArc<dyn FileOps>, FsError> {
         self.inner.drm_prime_export_file(gem_handle)
     }
 
-    fn drm_prime_import_file(
-        &self,
-        dmabuf: &TcbArc<dyn FileOps>,
-    ) -> Result<u32, FsError> {
+    fn drm_prime_import_file(&self, dmabuf: &TcbArc<dyn FileOps>) -> Result<u32, FsError> {
         self.inner.drm_prime_import_file(dmabuf)
     }
 
@@ -1546,7 +1537,11 @@ impl FileOps for IdmappedFile {
         Ok(file.map(|file| self.map.file(file)))
     }
 
-    fn open_file<'a>(&'a self, flags: u32, made: bool) -> Option<FsFuture<'a, TcbArc<dyn FileOps>>> {
+    fn open_file<'a>(
+        &'a self,
+        flags: u32,
+        made: bool,
+    ) -> Option<FsFuture<'a, TcbArc<dyn FileOps>>> {
         let opened = self.inner.open_file(flags, made)?;
         Some(Box::pin(async move { Ok(self.map.file(opened.await?)) }))
     }

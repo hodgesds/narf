@@ -12,11 +12,11 @@
 //! that has some takes a lock, for as long as it takes to copy a pointer to its
 //! list, which a change of the marks replaces and never edits.
 
-use narf_lib::tcb_arena::TcbWeak;
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbWeak;
 
 use narf_filesystem::InodeHold;
 use narf_lib::sync::IrqSafeSpinLock;

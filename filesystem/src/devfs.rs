@@ -26,7 +26,6 @@
 //! `FileType::Block` values so Linux `stat` and `getdents` consumers see
 //! `S_IFCHR`/`DT_CHR` and `S_IFBLK`/`DT_BLK` respectively.
 
-use narf_lib::tcb_arena::TcbArc;
 use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -34,6 +33,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat, POLL_OUT,
@@ -2085,7 +2085,11 @@ impl DirOps for DevEmptyDir {
     fn enumerate(&self, _cursor: usize, _max: usize) -> Vec<(String, FileType)> {
         Vec::new()
     }
-    fn symlink<'a>(&'a self, _name: &'a str, _target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
+    fn symlink<'a>(
+        &'a self,
+        _name: &'a str,
+        _target: &'a str,
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::ReadOnly) })
     }
 }
@@ -2107,7 +2111,10 @@ pub(crate) fn dynamic_lookup_file(
     }
 }
 
-fn dynamic_lookup_dir(nodes: &IrqSafeSpinLock<DynamicMap>, name: &str) -> Option<TcbArc<dyn DirOps>> {
+fn dynamic_lookup_dir(
+    nodes: &IrqSafeSpinLock<DynamicMap>,
+    name: &str,
+) -> Option<TcbArc<dyn DirOps>> {
     match nodes.lock().get(name).cloned()? {
         DynamicNode::Directory(dir) => Some(dir as TcbArc<dyn DirOps>),
         DynamicNode::Node(_) | DynamicNode::Symlink { .. } => None,

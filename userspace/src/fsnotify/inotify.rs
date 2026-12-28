@@ -7,12 +7,12 @@
 //! inotify(7) on top of the shared marks: an instance is a group, and a watch is
 //! its mark on an inode.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FileOps, FsError, FsFuture, IoctlContext, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;

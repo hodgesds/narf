@@ -18,10 +18,10 @@
 //! taken by `poll`, the SIGIO reason an overflow leaves, side-band records
 //! by CPU, and the last unmap of a ring under `event->mmap_mutex`.
 
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use alloc::sync::Arc;
 use narf_filesystem::{FileOps, MmapBacking, POLL_HUP, POLL_IN, POLL_RDNORM};
+use narf_lib::tcb_arena::TcbArc;
 use narf_linux_perf_uapi::{
     PerfEventAttr, PERF_ATTR_FLAG_AUX_OUTPUT, PERF_ATTR_FLAG_COMM, PERF_ATTR_FLAG_DISABLED,
     PERF_ATTR_FLAG_ENABLE_ON_EXEC, PERF_ATTR_FLAG_INHERIT, PERF_ATTR_FLAG_INHERIT_STAT,

@@ -28,9 +28,9 @@
 //! The policy, key and crypto logic is `narf_filesystem::fscrypt`; this
 //! is ext4's `struct fscrypt_operations`.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockDevice;
 use narf_filesystem::fscrypt::{fname, Context, FsParams, InodeKey, InodeKind, MasterKey, Setup};

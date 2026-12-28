@@ -383,7 +383,11 @@ impl<B: BlockDevice + 'static> DirOps for SquashfsNode<B> {
     fn create<'a>(&'a self, _name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         readonly()
     }
-    fn create_socket<'a>(&'a self, _name: &'a str, _perms: u16) -> FsFuture<'a, TcbArc<dyn FileOps>> {
+    fn create_socket<'a>(
+        &'a self,
+        _name: &'a str,
+        _perms: u16,
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         readonly()
     }
     fn mknod<'a>(
@@ -400,7 +404,11 @@ impl<B: BlockDevice + 'static> DirOps for SquashfsNode<B> {
     fn rmdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, ()> {
         readonly()
     }
-    fn symlink<'a>(&'a self, _name: &'a str, _target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
+    fn symlink<'a>(
+        &'a self,
+        _name: &'a str,
+        _target: &'a str,
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         readonly()
     }
     fn rename<'a>(&'a self, _old_name: &'a str, _new_name: &'a str) -> FsFuture<'a, ()> {
@@ -429,7 +437,12 @@ impl<B: BlockDevice + 'static> DirOps for SquashfsNode<B> {
     fn link_node<'a>(&'a self, _name: &'a str, _node: TcbArc<dyn FileOps>) -> FsFuture<'a, ()> {
         readonly()
     }
-    fn tmpfile<'a>(&'a self, _mode: u32, _uid: u32, _gid: u32) -> FsFuture<'a, TcbArc<dyn FileOps>> {
+    fn tmpfile<'a>(
+        &'a self,
+        _mode: u32,
+        _uid: u32,
+        _gid: u32,
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         readonly()
     }
 

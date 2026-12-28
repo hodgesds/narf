@@ -10,10 +10,10 @@
 
 extern crate alloc;
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use core::pin::Pin;
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 

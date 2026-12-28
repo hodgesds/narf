@@ -51,7 +51,6 @@
 //! detach of the same probe id — recording that here rather than pretending
 //! otherwise, because the alternative is a comment this code does not enforce.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;

@@ -32,13 +32,13 @@
 //! write (leaf split + rebalance on insert) is deferred — new
 //! dirents land at the tail via the linear walker.
 
-use narf_lib::tcb_arena::TcbWeak;
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 
 use narf_block::BlockDevice;
 use narf_filesystem::page_cache::wait_for_folio;
@@ -2366,7 +2366,9 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
         if self.state.lock().stat.mode.file_type != FileType::Dir {
             return None;
         }
-        self.self_weak.upgrade().map(|node| node as TcbArc<dyn DirOps>)
+        self.self_weak
+            .upgrade()
+            .map(|node| node as TcbArc<dyn DirOps>)
     }
 }
 

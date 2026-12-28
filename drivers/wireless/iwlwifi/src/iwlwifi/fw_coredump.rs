@@ -10,11 +10,11 @@
 //! read-only file, `/sys/kernel/debug/iwlwifi/<pci device>/devcoredump`
 //! (Linux's iwlwifi debugfs directory names), readable with CAP_SYSLOG
 //! because it holds raw device memory.
-use narf_lib::tcb_arena::TcbArc;
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_filesystem::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `DEVCD_TIMEOUT`.
 const TIMEOUT_NS: u64 = 5 * 60 * 1_000_000_000;

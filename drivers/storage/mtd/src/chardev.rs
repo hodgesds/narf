@@ -43,13 +43,13 @@
 //! statistics around each call, so a concurrent reader's errors can
 //! be counted in.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockError;
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};

@@ -5,8 +5,8 @@
 //! Actual log descriptors, immutable firmware copies and literal LFD1.0 wire
 //! vectors from Linux b90c984d xe_guc_log.c + guc_{lic,lfd,log}_abi.h.
 
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 fn configure(memory: &Memory) {
     for (offset, value) in [

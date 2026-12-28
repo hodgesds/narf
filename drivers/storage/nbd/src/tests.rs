@@ -379,7 +379,12 @@ fn open(name: &str) -> Result<TcbArc<dyn FileOps>, &'static str> {
         .ok_or("the device does not open")
 }
 
-async fn ioctl(file: &TcbArc<dyn FileOps>, cmd: u32, arg: u64, who: &Caller) -> Result<u64, FsError> {
+async fn ioctl(
+    file: &TcbArc<dyn FileOps>,
+    cmd: u32,
+    arg: u64,
+    who: &Caller,
+) -> Result<u64, FsError> {
     file.ioctl_user(cmd, arg, who).await
 }
 

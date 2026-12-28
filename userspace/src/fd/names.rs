@@ -744,7 +744,10 @@ fn move_deleted(files: &[(Arc<str>, Arc<OpenFileDescription>)], from: &str, to: 
     }
 }
 
-fn mark_deleted(files: &[(Arc<str>, Arc<OpenFileDescription>)], parent: Option<&TcbArc<dyn DirOps>>) {
+fn mark_deleted(
+    files: &[(Arc<str>, Arc<OpenFileDescription>)],
+    parent: Option<&TcbArc<dyn DirOps>>,
+) {
     let directory = parent.map(|dir| object::directory_key(&**dir));
     for (_, file) in files {
         let parent = parent.map(|dir| Parent::of(dir, file));

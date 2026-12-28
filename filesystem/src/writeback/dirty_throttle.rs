@@ -31,7 +31,6 @@
 //! counters are per-CPU, the per-task state is three atomics and the limits
 //! are recomputed from atomics.
 
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 

@@ -3,8 +3,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Linux syscall ABI conformance — fdio group.
-use narf_lib::tcb_arena::TcbArc;
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Local helpers ──────────────────────────────────────────────────
 //

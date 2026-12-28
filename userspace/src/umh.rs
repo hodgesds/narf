@@ -26,11 +26,11 @@
 //! [`crate::handlers::wait_init`], the core dumper, and `request_key(2)`, which
 //! waits for its program to end (`UMH_WAIT_PROC`, [`run_helper`]).
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::write_count::WriteCount;
 use narf_lib::sync::IrqSafeSpinLock;

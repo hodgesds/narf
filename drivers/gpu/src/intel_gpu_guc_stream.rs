@@ -8,7 +8,6 @@
 //! xe/abi/guc_log_abi.h. NARFGSTR v2 reports firmware modulo-counter lower
 //! bounds and exact per-reader host overwrites. Only the GT worker accesses
 //! live DMA/CT; descriptor reads and readiness are entirely cached.
-use narf_lib::tcb_arena::TcbArc;
 use crate::{
     intel_gpu_aux::MmioWindow,
     intel_gpu_guc::GuCMessage,
@@ -25,6 +24,7 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::{
     FileOps, FileType, FsError, FsFuture, Mode, Stat, POLL_ERR, POLL_HUP, POLL_IN,
 };
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{readiness::Readiness, sync::SharedRegistryLock};
 
 const MAX_CARDS: usize = 64;

@@ -21,7 +21,6 @@
 //! list in place and frees the old one, with the program, after the last look
 //! ([`inflight`]). An event takes its own out before it goes away.
 
-use narf_lib::tcb_arena::TcbArc;
 use super::callchain::program::{program_context, Place};
 use super::*;
 use alloc::string::String;
@@ -30,6 +29,7 @@ use narf_bpf::interp::Outcome;
 use narf_bpf::perf::{Chain, PerfOps, Raw, Site};
 use narf_bpf::prog::{BpfProg, BPF_PROG_TYPE_PERF_EVENT, BPF_PROG_TYPE_TRACEPOINT};
 use narf_lib::percpu::current_cpu;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tracepoint::TaskInfo;
 use narf_linux_perf_uapi::{PERF_ATTR_FLAG_PRECISE_IP_MASK, PERF_COUNT_SW_BPF_OUTPUT};
 #[cfg(feature = "kernel-test")]

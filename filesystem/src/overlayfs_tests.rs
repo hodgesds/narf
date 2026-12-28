@@ -97,7 +97,11 @@ fn options(text: &str) -> OverlayOpts {
     request.resolve(true, true).expect("overlay options")
 }
 
-fn overlay(upper: &TcbArc<dyn DirOps>, lowers: &[TcbArc<dyn DirOps>], text: &str) -> TcbArc<dyn DirOps> {
+fn overlay(
+    upper: &TcbArc<dyn DirOps>,
+    lowers: &[TcbArc<dyn DirOps>],
+    text: &str,
+) -> TcbArc<dyn DirOps> {
     OverlayFs::new("ov-rename", Arc::clone(upper), lowers.to_vec())
         .with_options(options(text))
         .root()
@@ -1108,8 +1112,9 @@ fn smoke_overlay_dir_xattrs_are_in_its_layers() -> TestResult {
     let (lower, upper) = (layer("ovr-lower"), layer("ovr-upper"));
     seed(&lower, &["low/", "both/"]);
     seed(&upper, &["both/"]);
-    let get =
-        |root: &TcbArc<dyn DirOps>, path: &str, name: &str| now(dir_at(root, path)?.get_xattr(name));
+    let get = |root: &TcbArc<dyn DirOps>, path: &str, name: &str| {
+        now(dir_at(root, path)?.get_xattr(name))
+    };
     let set = |root: &TcbArc<dyn DirOps>, path: &str, name: &str, value: &[u8]| {
         now(dir_at(root, path)?.set_xattr(name, value, 0))
     };

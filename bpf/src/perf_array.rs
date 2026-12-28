@@ -21,10 +21,9 @@
 //! A program finds an element without a lock ([`PerfEventArray::with`]); one that
 //! is taken out is dropped after the last look ([`crate::inflight`]).
 
-use narf_lib::tcb_arena::TcbArc;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicPtr, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::FileOps;
 

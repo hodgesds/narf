@@ -4,8 +4,6 @@
 
 //! A seeded random workload, applied to NARF and mirrored into the model.
 
-use std::sync::Arc;
-
 use narf_filesystem::{DirOps, FileOps, FsError, FsInstance};
 
 use crate::host::block_on;

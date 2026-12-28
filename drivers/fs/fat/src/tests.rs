@@ -7,9 +7,9 @@
 //! FAT entry codec). Mounted I/O paths exercise via the higher-level
 //! VFS smoke tests in `verification/`.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::bpb::{Bpb, Fat32ExtBpb};
 use super::dir::calculate_checksum;

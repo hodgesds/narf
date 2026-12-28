@@ -12,7 +12,6 @@
 //! bytes by a fresh FAT mount that bypasses the VFS. Nothing else on that
 //! disk, and nothing on a second disk with its own ESP, may change.
 
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};

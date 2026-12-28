@@ -5,12 +5,11 @@
 //! `/proc/<pid>/{pagemap,clear_refs}` and the fields of `smaps`:
 //! `fs/proc/task_mmu.c`.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use narf_lib::tcb_arena::TcbArc;
 use narf_memory::{
     pagemap, AddressSpace, ClearRefs, MemSizeStats, PageView, RegionPerms, VirtAddr,
 };

@@ -20,9 +20,9 @@
 //! address space, real syscall dispatch — the same harness shape as
 //! `abi_readahead_tests`, whose fixture this file's is copied from.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use core::future::Future;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::ram::RamBlockDevice;
 use narf_block::{

@@ -283,8 +283,7 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<TcbArc<dyn FsInstance>, FsError
     }
     let overlay_opts = request.resolve(upperdir.is_some(), capable(CAP_SYS_ADMIN))?;
 
-    let mut lowers: alloc::vec::Vec<TcbArc<dyn narf_filesystem::DirOps>> =
-        alloc::vec::Vec::new();
+    let mut lowers: alloc::vec::Vec<TcbArc<dyn narf_filesystem::DirOps>> = alloc::vec::Vec::new();
     let mut resolved_lower_paths = alloc::vec::Vec::new();
     let mut mounts = alloc::vec::Vec::new();
     let mounter = super::overlay_cred::current_mounter();

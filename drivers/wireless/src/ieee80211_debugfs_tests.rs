@@ -6,7 +6,6 @@
 //! `net/mac80211/debugfs.c` and `debugfs_netdev.c`, with two fake radios:
 //! a mac80211 one with a station netdev and a FullMAC one.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -16,6 +15,7 @@ use narf_filesystem::{DirOps, FileOps, FsError, FsInstance};
 use narf_ipc::{Consumer, Producer};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use narf_wireless::iface::{HwCaps, WirelessModes};
 use narf_wireless::{

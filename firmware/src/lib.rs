@@ -41,8 +41,8 @@
 
 extern crate alloc;
 
-use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::string::String;
 use alloc::vec::Vec;

@@ -26,13 +26,13 @@
 //! [period_size:u32][periods:u32]`. Any write at a normal offset
 //! (< 0xFFFF_0000) is treated as sample data.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -745,7 +745,9 @@ impl DirOps for DevSndDir {
                     if !crate::pcm_devices(card, false).contains(&m) {
                         return None;
                     }
-                    return Some(TcbArc::new(SoundPcmPlaybackFile::new(n, m)) as TcbArc<dyn FileOps>);
+                    return Some(
+                        TcbArc::new(SoundPcmPlaybackFile::new(n, m)) as TcbArc<dyn FileOps>
+                    );
                 }
                 true => {
                     if !crate::pcm_devices(card, true).contains(&m) {

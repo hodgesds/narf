@@ -34,14 +34,13 @@
 //! without `CONFIG_KPROBE_EVENTS` and `CONFIG_UPROBE_EVENTS`: `kprobe_events`,
 //! `uprobe_events` and `dynamic_events` are not there.
 
-use narf_lib::tcb_arena::TcbArc;
 use crate::debugfs::copy_at;
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tracepoint::filter::Symbol;
 use narf_lib::tracepoint::format as trace_format;
 use narf_lib::tracepoint::{ids, syscalls, EVENTS};

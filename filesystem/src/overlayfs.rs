@@ -9,17 +9,17 @@
 //! The markers are an internal representation and are never exposed through
 //! the merged view. `.wh..wh..opq` provides opaque-directory semantics.
 
-use narf_lib::tcb_arena::TcbWeak;
 use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::TcbWeak;
 
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -125,7 +125,10 @@ async fn probe_file_async(
     probe(dir.lookup_async(name).await)
 }
 
-async fn probe_dir_async(dir: &dyn DirOps, name: &str) -> Result<Option<TcbArc<dyn DirOps>>, FsError> {
+async fn probe_dir_async(
+    dir: &dyn DirOps,
+    name: &str,
+) -> Result<Option<TcbArc<dyn DirOps>>, FsError> {
     probe(dir.lookup_dir_async(name).await)
 }
 
@@ -307,7 +310,11 @@ impl OverlayMount {
     }
 
     /// Make the empty file `name` in the upper directory `dir`.
-    async fn make_file(&self, dir: &dyn DirOps, name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
+    async fn make_file(
+        &self,
+        dir: &dyn DirOps,
+        name: &str,
+    ) -> Result<TcbArc<dyn FileOps>, FsError> {
         let file = match self.access.ids() {
             Some((uid, gid)) => dir.create_with_attrs(name, 0o600, uid, gid).await?,
             None => return dir.create_with_attrs(name, 0o600, 0, 0).await,
@@ -980,7 +987,11 @@ impl fmt::Debug for OverlayFs {
 
 impl OverlayFs {
     /// Construct a writable overlay. `lowers[0]` has the highest priority.
-    pub fn new(name: &'static str, upper: TcbArc<dyn DirOps>, lowers: Vec<TcbArc<dyn DirOps>>) -> Self {
+    pub fn new(
+        name: &'static str,
+        upper: TcbArc<dyn DirOps>,
+        lowers: Vec<TcbArc<dyn DirOps>>,
+    ) -> Self {
         Self::from_layers(name, Some(upper), lowers)
     }
 
@@ -1495,7 +1506,9 @@ impl OverlayDir {
             // An upper file that a copy-up has yet to finish: the lower one is
             // still what the name is, and a rename has to wait for the copy.
             Ok(Some(FoundFile::Upper(file))) => match self.upper.known_file(name) {
-                Some(copying) if copying.copied_up().is_none() => Ok(copying as TcbArc<dyn FileOps>),
+                Some(copying) if copying.copied_up().is_none() => {
+                    Ok(copying as TcbArc<dyn FileOps>)
+                }
                 // Who holds a file from before its copy-up and who looks it up
                 // now have the same inode.
                 _ => Ok(match self.mount.copied_from(file.as_ref()) {
@@ -2897,7 +2910,8 @@ impl OverlayFile {
 
     /// The file that has the data (`ovl_path_realdata`).
     fn active(&self) -> TcbArc<dyn FileOps> {
-        self.copied_up().unwrap_or_else(|| TcbArc::clone(&self.lower))
+        self.copied_up()
+            .unwrap_or_else(|| TcbArc::clone(&self.lower))
     }
 
     /// The file that has the metadata (`ovl_path_real`).
@@ -3166,7 +3180,11 @@ impl OverlayFile {
     }
 
     /// Create an empty file of the lower one's type.
-    async fn create_in(&self, upper: &dyn DirOps, name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
+    async fn create_in(
+        &self,
+        upper: &dyn DirOps,
+        name: &str,
+    ) -> Result<TcbArc<dyn FileOps>, FsError> {
         let stat = self.lower.stat();
         let created = match stat.mode.file_type {
             FileType::File => return self.mount.make_file(upper, name).await,

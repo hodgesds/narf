@@ -16,13 +16,13 @@
 //! the program running. The syscalls are in `handlers/sys_bpf_attach.rs` and
 //! `handlers/sys_bpf_info.rs`.
 
-use narf_lib::tcb_arena::TcbArc;
 use super::bpf::{free_program, set_program, tracepoint_name};
 use super::*;
 use alloc::string::String;
 use core::fmt::Write;
 use narf_bpf::idreg::IdRegistry;
 use narf_bpf::prog::{BpfProg, BPF_PROG_TYPE_PERF_EVENT};
+use narf_lib::tcb_arena::TcbArc;
 
 /// `enum bpf_link_type`.
 pub(crate) const BPF_LINK_TYPE_PERF_EVENT: u32 = 7;

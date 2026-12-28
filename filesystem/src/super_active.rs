@@ -762,7 +762,10 @@ mod tests {
         let dynfs: TcbArc<dyn FsInstance> = fs.clone();
         let active = super::activate(&dynfs, None);
         let hold = |dir: &TcbArc<CountDir>| active.hold_inode(HeldInode::Dir(dir.clone()));
-        let (short, long) = (TcbArc::new(CountDir::default()), TcbArc::new(CountDir::default()));
+        let (short, long) = (
+            TcbArc::new(CountDir::default()),
+            TcbArc::new(CountDir::default()),
+        );
         let (short_hold, long_hold) = (hold(&short), hold(&long));
         if TcbArc::strong_count(&short) != 2 || TcbArc::strong_count(&long) != 2 {
             return TestResult::Fail("hold_inode did not keep the inode");

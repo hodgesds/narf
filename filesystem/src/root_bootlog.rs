@@ -4,12 +4,12 @@
 
 //! Persist boot messages from the first successful writable root mount.
 
-use narf_lib::tcb_arena::TcbArc;
 use crate::{FileOps, FsError, FsInstance};
 use alloc::{format, sync::Arc};
 use core::fmt::Write;
 use narf_console::{klog, Writer};
 use narf_lib::mutex::Mutex;
+use narf_lib::tcb_arena::TcbArc;
 
 const FILE_LIMIT: usize = 4 * 1024 * 1024;
 const CHUNK: usize = 32 * 1024;

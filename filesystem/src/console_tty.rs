@@ -55,7 +55,6 @@
 //! `kernel/printk/printk.c` (`console=`, `console_setup`),
 //! `drivers/tty/tty_io.c` (`show_cons_active`, `tty_lookup_driver`).
 
-use narf_lib::tcb_arena::TcbArc;
 use crate::devfs_pty::{Termios, WinSize};
 use crate::ntty::{self, LineState, OutputState};
 use alloc::boxed::Box;
@@ -64,6 +63,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use narf_drivers_serial::uart_8250::Uart8250;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 /// Which device a [`TtyPort`] drives.
@@ -2438,8 +2438,7 @@ narf_kernel_test::kernel_test_in!(
 /// the console land in plymouth's log and splash; without it plymouthd
 /// refuses to start (`EX_UNAVAILABLE`). Only writes through `/dev/console`
 /// follow it: the kernel log and the VTs are untouched, as on Linux.
-static REDIRECT: IrqSafeSpinLock<Option<TcbArc<dyn crate::FileOps>>> =
-    IrqSafeSpinLock::new(None);
+static REDIRECT: IrqSafeSpinLock<Option<TcbArc<dyn crate::FileOps>>> = IrqSafeSpinLock::new(None);
 
 /// The current redirect target, if one is set.
 pub fn redirect() -> Option<TcbArc<dyn crate::FileOps>> {

@@ -28,9 +28,9 @@
 //! These bytes are the device's raw output, not the kernel pool's:
 //! `rngd` and similar tools read them to feed the pool themselves.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use core::task::Waker;
 

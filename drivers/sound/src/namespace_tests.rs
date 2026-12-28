@@ -3,7 +3,6 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Exercise the registered filesystem nodes and backend leases together.
-use narf_lib::tcb_arena::TcbArc;
 use crate::tests_support::poll_once;
 use crate::{
     format::HwParams,
@@ -14,6 +13,7 @@ use alloc::{boxed::Box, format, string::String, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use narf_filesystem::{FileOps, FileType, FsError, FsInstance};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Debug, Default)]
 struct Backend {

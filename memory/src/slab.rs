@@ -39,7 +39,6 @@
 //! The trait surface here is intentionally minimal — `alloc(layout)`
 //! and `dealloc(ptr, layout)` — independent of the central representation.
 
-use narf_lib::tcb_arena::TcbArc;
 use core::alloc::Layout;
 use core::cell::UnsafeCell;
 use core::num::NonZeroU64;

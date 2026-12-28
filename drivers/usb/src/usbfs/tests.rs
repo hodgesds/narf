@@ -6,13 +6,13 @@
 //! controller pipe and a modelled user address space. Errnos and their
 //! check order follow `drivers/usb/core/devio.c`.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use async_trait::async_trait;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FileOps, FsError, IoctlContext, POLL_ERR, POLL_HUP};
 use narf_kernel_test::{kernel_test_in, TestResult};

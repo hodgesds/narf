@@ -22,10 +22,9 @@
 //!   `ext2_rename`.
 //! - OSDev Wiki, "Ext2 — Directory Entry" — wire format reference.
 
-use narf_lib::tcb_arena::TcbArc;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockDevice;
 use narf_filesystem::{FsError, NewDirAttrs};

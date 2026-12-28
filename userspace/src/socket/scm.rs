@@ -20,7 +20,6 @@
 //! - They can hold each other after every descriptor is closed. [`collect`]
 //!   finds such sockets and empties their queues.
 
-use narf_lib::tcb_arena::TcbArc;
 use super::{RingInner, SockError, SocketFile, SocketState, AF_UNIX};
 use crate::ucounts::{Counted, Ucounts};
 use alloc::collections::BTreeMap;
@@ -29,6 +28,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use narf_filesystem::FileOps;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Open-file state transported by `SCM_RIGHTS`.
 ///

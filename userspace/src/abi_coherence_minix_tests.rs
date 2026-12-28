@@ -18,8 +18,8 @@
 //!   through the mapping followed by `msync(MS_SYNC)` must be what
 //!   `read(2)` serves afterwards.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::ram::RamBlockDevice;
 use narf_filesystem::{FileOps, FsInstance};

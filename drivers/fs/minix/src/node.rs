@@ -1268,10 +1268,11 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             for (n, ino) in entries {
                 if n == name {
                     let child = self.volume.read_inode(ino).await?;
-                    return Ok(
-                        TcbArc::new(MinixNode::new_with_inode(self.volume.clone(), ino, child))
-                            as TcbArc<dyn FileOps>,
-                    );
+                    return Ok(TcbArc::new(MinixNode::new_with_inode(
+                        self.volume.clone(),
+                        ino,
+                        child,
+                    )) as TcbArc<dyn FileOps>);
                 }
             }
             Err(FsError::NotFound)
@@ -1292,10 +1293,11 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
                     if child.mode & mode::IFMT != mode::IFDIR {
                         return Err(FsError::InvalidPath);
                     }
-                    return Ok(
-                        TcbArc::new(MinixNode::new_with_inode(self.volume.clone(), ino, child))
-                            as TcbArc<dyn DirOps>,
-                    );
+                    return Ok(TcbArc::new(MinixNode::new_with_inode(
+                        self.volume.clone(),
+                        ino,
+                        child,
+                    )) as TcbArc<dyn DirOps>);
                 }
             }
             Err(FsError::NotFound)

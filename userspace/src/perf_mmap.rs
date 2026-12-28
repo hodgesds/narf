@@ -81,10 +81,10 @@
 //! split (`FileOps::mmap_vm_flags`): fork does not copy it, because what it
 //! pinned is charged to one address space, and a core dump leaves it out.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
+use narf_lib::tcb_arena::TcbArc;
 
 use core::sync::atomic::AtomicBool;
 use narf_filesystem::{FileOps, FsError, MmapBacking, MmapLifetime};
@@ -729,7 +729,10 @@ impl PerfEventFile {
     /// Linux `perf_event_set_output`: send this event's records to the ring
     /// of `output`, a perf event, or with `None` stop sending them elsewhere.
     /// Every refusal is `EINVAL`.
-    pub(super) fn set_output(&self, output_file: Option<TcbArc<dyn FileOps>>) -> Result<u64, FsError> {
+    pub(super) fn set_output(
+        &self,
+        output_file: Option<TcbArc<dyn FileOps>>,
+    ) -> Result<u64, FsError> {
         let output = output_file.as_ref().and_then(as_perf_event);
         if let Some(output) = output {
             // "don't allow circular references"

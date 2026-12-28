@@ -5,7 +5,6 @@
 //! `usb/devices` against Linux 7.4-rc6 `drivers/usb/core/devices.c`, with
 //! fake device records (never registered) and synthetic root hubs.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -13,6 +12,7 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{DirOps, FileOps, FsInstance};
 use narf_kernel_test::{kernel_test_in, TestResult};

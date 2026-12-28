@@ -12,8 +12,8 @@
 //! the success path that spawns a real child task is unreachable here and
 //! is exercised only with its error/stub return.
 
-use narf_lib::tcb_arena::TcbArc;
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 // A block request bypasses the VFS character counters. Exercise the
 // production submitter lookup and both raw and guarded partition windows.

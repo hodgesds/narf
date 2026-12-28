@@ -30,11 +30,10 @@
 //! inside an executor poll or an IRQ handler it skips the filesystem and
 //! behaves as `open()`.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_capabilities::{Cap, Read};
 use narf_filesystem::{DirOps, FileType, FsError};

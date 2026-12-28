@@ -4,10 +4,10 @@
 
 //! Exercise the real publication/invalidation paths, including weak-reference
 //! retirement. These tests manipulate owner metadata, not page tables.
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Default)]
 struct Observed {

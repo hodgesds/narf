@@ -55,7 +55,6 @@
 //! Two kinds are not of this module's making and take no lock at all when a
 //! program uses them: [`crate::perf_array`] and [`crate::stackmap`].
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 

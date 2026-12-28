@@ -12,12 +12,11 @@
 //! syscall-level twin with real credentials is
 //! `userspace/src/abi_kallsyms_tests.rs`.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_observability::kallsyms as ksyms;

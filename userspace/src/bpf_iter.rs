@@ -25,10 +25,10 @@
 //! because Linux's `iter_info` is a BTF-based descriptor NARF cannot resolve.
 //! // LINUX-GAP: no BTF `bpf_iter_link_info`.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bpf::prog::BpfProg;
 use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat};

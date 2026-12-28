@@ -26,11 +26,10 @@
 //! is all the Linux consumers here need. Every mount shows the same tree,
 //! as every Linux securityfs mount is the one superblock.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;

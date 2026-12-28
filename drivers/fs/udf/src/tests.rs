@@ -35,9 +35,9 @@
 //!   56, L_EA at 168, L_AD at 172, AD area starts at offset 176).
 //! - ECMA-167 §4/14.14.2 (long_ad — 16 bytes).
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::vec;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 

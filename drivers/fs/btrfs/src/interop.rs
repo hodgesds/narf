@@ -31,7 +31,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
@@ -75,7 +74,10 @@ pub const JOURNAL_PREALLOC: u64 = 8 << 20;
 /// Size of the journal files the image ships.
 pub const JOURNAL_SIZE: u64 = 256 * 1024;
 
-pub(crate) async fn dir_at(root: &TcbArc<dyn DirOps>, path: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
+pub(crate) async fn dir_at(
+    root: &TcbArc<dyn DirOps>,
+    path: &str,
+) -> Result<TcbArc<dyn DirOps>, FsError> {
     let mut dir = root.clone();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         dir = dir.lookup_dir_async(part).await?;

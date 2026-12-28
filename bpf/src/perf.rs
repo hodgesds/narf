@@ -23,10 +23,9 @@
 //! Everything here may run in an NMI. It takes no lock, allocates nothing and
 //! drops no last reference.
 
-use narf_lib::tcb_arena::TcbArc;
-use alloc::sync::Arc;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bpf_verifier::kfunc::{ArgDesc, ArgFlags, Context, PtrKind, TypeKey, TypeKind};
 use narf_bpf_verifier::{KfuncCallSite, ValidityDomain};

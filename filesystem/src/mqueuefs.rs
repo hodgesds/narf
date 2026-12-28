@@ -10,16 +10,16 @@
 //! queue descriptions retain the queue after unlink, and [`MqueueFs`] exposes
 //! the same live names and queue-status files through the VFS.
 
-use narf_lib::tcb_arena::TcbWeak;
-use narf_lib::tcb_arena::TcbArc;
 use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::TcbWeak;
 
 use narf_lib::sync::IrqSafeSpinLock;
 

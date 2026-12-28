@@ -10,10 +10,10 @@
 //! Modified 2026-12-25: the last use of a mapping starts its writeback and does
 //! not wait for it, and a wait for the server ends with a fatal signal.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::request::encode_front;
 use super::{
@@ -509,8 +509,9 @@ impl FuseHandle {
     /// on its way to the server, from where the end of the connection would take it
     /// back.
     pub(super) fn last_use(self: Arc<Self>) {
-        let owes =
-            |host: &&TcbArc<WbInode>| host.state() & I_DIRTY != 0 || host.mapping_tagged_writeback();
+        let owes = |host: &&TcbArc<WbInode>| {
+            host.state() & I_DIRTY != 0 || host.mapping_tagged_writeback()
+        };
         let Some(host) = self.inode.host().filter(owes).cloned() else {
             return;
         };

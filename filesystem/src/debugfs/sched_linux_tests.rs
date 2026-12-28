@@ -6,10 +6,9 @@
 //! 7.4-rc6 `kernel/sched/debug.c` (`sched_feat_show`, `sched_feat_write`,
 //! `sched_scaling_show`, the `debugfs_create_u32` knobs).
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 

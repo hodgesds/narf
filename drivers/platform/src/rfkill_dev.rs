@@ -23,14 +23,14 @@
 //!   that type. Other ops are `EINVAL`. A hard block is reported but never
 //!   cleared from here.
 //! - `poll` is always writable and readable while the queue holds events.
-use narf_lib::tcb_arena::TcbWeak;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::Poll;
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat, POLL_IN, POLL_OUT};
 use narf_lib::readiness::Readiness;

@@ -27,7 +27,6 @@
 
 use narf_lib::tcb_arena::TcbArc;
 use std::path::Path;
-use std::sync::Arc;
 
 use narf_filesystem::{DirOps, FileOps, FsInstance};
 

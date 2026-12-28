@@ -10,8 +10,8 @@
 //! socket syscalls, the bootstrap/ring-kick ring machinery, and
 //! firmware-install. Shares the harness in [`crate::abi_test_support`].
 
-use narf_lib::tcb_arena::TcbArc;
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const BAD_PTR: u64 = 0x0001_0000_0000_0000;
 

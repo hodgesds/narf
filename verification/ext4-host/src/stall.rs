@@ -33,7 +33,7 @@
 //! the files read back with `debugfs`.
 
 use narf_lib::tcb_arena::TcbArc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use narf_block::{BlockCaps, BlockDeviceSync, BlockIoError};

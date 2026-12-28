@@ -5,7 +5,6 @@
 //! Regression oracles: /usr/src/linux/sound/core/{pcm_native,pcm_lib,control}.c
 //! and include/uapi/asm-generic/{errno-base,errno}.h. Exercise actual FileOps
 //! dispatch and dedicated mmap pages, not just structure serialization.
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use crate::{format::*, hardware::*, mixer::*, SoundError};
 use alloc::{boxed::Box, sync::Arc};
@@ -13,6 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use narf_filesystem::{FileOps, FsFuture, POLL_ERR, POLL_IN, POLL_NVAL, POLL_OUT};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 struct Memory {
     bytes: IrqSafeSpinLock<Vec<u8>>,

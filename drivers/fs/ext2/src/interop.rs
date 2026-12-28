@@ -20,12 +20,11 @@
 //! `root=UUID=` names and the ext4 inside it must both carry the harness
 //! UUID prefix.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{DirOps, FileOps, FsError};
 
@@ -89,7 +88,11 @@ async fn dir_at(root: &TcbArc<dyn DirOps>, path: &str) -> Result<TcbArc<dyn DirO
     Ok(dir)
 }
 
-async fn write_all(file: &TcbArc<dyn FileOps>, mut at: u64, mut data: &[u8]) -> Result<(), FsError> {
+async fn write_all(
+    file: &TcbArc<dyn FileOps>,
+    mut at: u64,
+    mut data: &[u8],
+) -> Result<(), FsError> {
     while !data.is_empty() {
         let n = file.write(at, data).await?;
         if n == 0 {

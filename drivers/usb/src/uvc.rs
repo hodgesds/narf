@@ -51,9 +51,9 @@
 //!   0x11 VS_FRAME_FRAME_BASED
 //!   0x12 VS_FORMAT_STREAM_BASED   — MPEG-2 TS etc. (Table A-6)
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Class triple ───────────────────────────────────────────────────
 

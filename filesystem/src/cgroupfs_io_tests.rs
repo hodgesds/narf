@@ -13,7 +13,6 @@
 //! are driven through the controller's charge entry point directly.
 
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write as _;

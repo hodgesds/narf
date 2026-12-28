@@ -6,12 +6,12 @@
 
 extern crate alloc;
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::format;
 #[cfg(target_arch = "x86_64")]
 use alloc::sync::Arc;
 use narf_graphics_driver::generic::GenericFb;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::*;
 

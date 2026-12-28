@@ -4,7 +4,6 @@
 
 //! Userspace ELF coredump generator.
 
-use narf_lib::tcb_arena::TcbArc;
 use crate::handlers::{poll_blocking, resolve_from_pin, resolve_parent_dir_async};
 #[cfg(target_arch = "x86_64")]
 use crate::user_task::with_user_task_ctx;
@@ -17,6 +16,7 @@ use core::{
     task::{Context, Poll},
 };
 use narf_filesystem::{FileOps, FsError};
+use narf_lib::tcb_arena::TcbArc;
 use narf_memory::AddressSpace;
 
 #[repr(C)]
@@ -1507,8 +1507,12 @@ fn dump_to_pipe(
         Arc::new(crate::pidfd::PidFdFile::new(state)) as TcbArc<dyn FileOps>
     });
     let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    match crate::umh::spawn_helper_with_stdio(&argv_refs, &[], Some(rd as TcbArc<dyn FileOps>), pidfd)
-    {
+    match crate::umh::spawn_helper_with_stdio(
+        &argv_refs,
+        &[],
+        Some(rd as TcbArc<dyn FileOps>),
+        pidfd,
+    ) {
         Ok(()) => {}
         Err(errno) => {
             let _ = writeln!(

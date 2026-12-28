@@ -1792,7 +1792,11 @@ pub trait ReservedFd: Send + core::fmt::Debug {
     /// given status flags (see [`IoctlContext::install_file_flags`]),
     /// returning the number. On error nothing is installed and the
     /// reservation is released with the guard.
-    fn install(self: Box<Self>, file: TcbArc<dyn FileOps>, status_flags: u32) -> Result<i32, FsError>;
+    fn install(
+        self: Box<Self>,
+        file: TcbArc<dyn FileOps>,
+        status_flags: u32,
+    ) -> Result<i32, FsError>;
 }
 
 /// Filesystem-native quota inheritance requested while creating a snapshot.
@@ -3260,10 +3264,7 @@ pub trait FileOps: Send + Sync {
     /// to a different file. Linux pins the real file in the VMA at `mmap`
     /// time for the same reason (`ovl_mmap`); a fresh mapping created
     /// after the switch resolves afresh and pins the new target.
-    fn mmap_pinned_file(
-        &self,
-        own: TcbArc<dyn FileOps>,
-    ) -> TcbArc<dyn FileOps> {
+    fn mmap_pinned_file(&self, own: TcbArc<dyn FileOps>) -> TcbArc<dyn FileOps> {
         own
     }
 
@@ -3468,20 +3469,14 @@ pub trait FileOps: Send + Sync {
     /// Linux routes `DRM_IOCTL_PRIME_HANDLE_TO_FD` through the calling
     /// `drm_file` too: an integer handle is meaningful only in that open.
     /// `NotFound` for a handle the open does not hold.
-    fn drm_prime_export_file(
-        &self,
-        _gem_handle: u32,
-    ) -> Result<TcbArc<dyn FileOps>, FsError> {
+    fn drm_prime_export_file(&self, _gem_handle: u32) -> Result<TcbArc<dyn FileOps>, FsError> {
         Err(FsError::Unsupported)
     }
 
     /// Import a PRIME dma-buf file into this DRM open and return its local GEM
     /// handle. The source stays type-erased at the VFS boundary; a driver can
     /// recover its own dma-buf implementation through [`FileOps::as_any`].
-    fn drm_prime_import_file(
-        &self,
-        _dmabuf: &TcbArc<dyn FileOps>,
-    ) -> Result<u32, FsError> {
+    fn drm_prime_import_file(&self, _dmabuf: &TcbArc<dyn FileOps>) -> Result<u32, FsError> {
         Err(FsError::Unsupported)
     }
 
@@ -3665,7 +3660,11 @@ pub trait FileOps: Send + Sync {
     /// checks of the mode and before `O_TRUNC` cuts the file off. `None` if there
     /// is nothing to open, and for a file that this open has `made` if it came
     /// open ([`DirOps::create_served`]).
-    fn open_file<'a>(&'a self, _flags: u32, _made: bool) -> Option<FsFuture<'a, TcbArc<dyn FileOps>>> {
+    fn open_file<'a>(
+        &'a self,
+        _flags: u32,
+        _made: bool,
+    ) -> Option<FsFuture<'a, TcbArc<dyn FileOps>>> {
         None
     }
 
@@ -4605,7 +4604,11 @@ pub trait DirOps: Send + Sync {
     /// for a pathname AF_UNIX `bind()`), with the given permission bits.
     /// Default: unsupported — `bind` to a pathname on a filesystem that can't
     /// hold a socket inode fails with EPERM.
-    fn create_socket<'a>(&'a self, _name: &'a str, _perms: u16) -> FsFuture<'a, TcbArc<dyn FileOps>> {
+    fn create_socket<'a>(
+        &'a self,
+        _name: &'a str,
+        _perms: u16,
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
@@ -4729,7 +4732,11 @@ pub trait DirOps: Send + Sync {
 
     /// Create a symlink entry named `name` pointing at the textual
     /// `target` path.
-    fn symlink<'a>(&'a self, _name: &'a str, _target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
+    fn symlink<'a>(
+        &'a self,
+        _name: &'a str,
+        _target: &'a str,
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
@@ -4836,7 +4843,12 @@ pub trait DirOps: Send + Sync {
     /// The returned node can later be materialised with [`DirOps::link_node`].
     /// Filesystems which only support named creation retain the
     /// `Unsupported` default.
-    fn tmpfile<'a>(&'a self, _mode: u32, _uid: u32, _gid: u32) -> FsFuture<'a, TcbArc<dyn FileOps>> {
+    fn tmpfile<'a>(
+        &'a self,
+        _mode: u32,
+        _uid: u32,
+        _gid: u32,
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
@@ -5659,7 +5671,10 @@ pub fn resolve_directory_dentry_async<'a>(
 ///   bounds the recursion; exceeding it returns
 ///   `FsError::InvalidPath` (POSIX would name this `ELOOP`).
 /// - An absolute symlink target restarts the walk from `root`.
-pub fn resolve_async<'a>(root: TcbArc<dyn DirOps>, path: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
+pub fn resolve_async<'a>(
+    root: TcbArc<dyn DirOps>,
+    path: &'a str,
+) -> FsFuture<'a, TcbArc<dyn FileOps>> {
     resolve_async_dentry_ext(pathwalk::Dentry::detached_root(root), path, true)
 }
 
@@ -5747,7 +5762,10 @@ pub fn resolve_async_dentry_parent_nofollow<'a>(
 }
 
 /// [`resolve_async_dentry_parent`] from a directory.
-pub fn resolve_async_parent<'a>(root: TcbArc<dyn DirOps>, path: &'a str) -> FsFuture<'a, OpenTarget> {
+pub fn resolve_async_parent<'a>(
+    root: TcbArc<dyn DirOps>,
+    path: &'a str,
+) -> FsFuture<'a, OpenTarget> {
     resolve_async_dentry_parent(pathwalk::Dentry::detached_root(root), path)
 }
 

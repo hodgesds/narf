@@ -25,7 +25,6 @@
 //! when the IP stack lands — `dispatch_op` switches on family,
 //! everything below shares the SocketFile/FdEntry plumbing.
 
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use crate::errno;
 use crate::perf_event::KernelCharge;
 use alloc::boxed::Box;
@@ -35,6 +34,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_filesystem::{FileOps, FsError, FsFuture, InodeHold, InodeKey, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;

@@ -17,7 +17,6 @@
 //! - `lib/buildid.c`: `parse_build_id`, `get_build_id_64`
 //! - `mm/mprotect.c`: `mprotect_fixup`
 
-use narf_lib::tcb_arena::TcbArc;
 use super::{
     current_task_id, deferred, perf_hook_idle, perf_task_identity, queue_sample_drain,
     PerfEventFile, RecordIdentity, SampleIdTrailer, ACTIVE_PERF_EVENTS, PERF_EVENT_REGISTRY,
@@ -30,6 +29,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_filesystem::procfs::ProcVma;
 use narf_filesystem::FileOps;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_linux_perf_uapi::{
     PerfEventAttr, PERF_ATTR_FLAG_BPF_EVENT, PERF_ATTR_FLAG_BUILD_ID,
     PERF_ATTR_FLAG_CONTEXT_SWITCH, PERF_ATTR_FLAG_KSYMBOL, PERF_ATTR_FLAG_MMAP,

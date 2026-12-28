@@ -6,9 +6,9 @@
 //! cost time — the read decompresses or re-reads what the cache would have
 //! held — and never leave a read waiting.
 
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use narf_filesystem::FsInstance;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Read `file` a page at a time, as demand paging does; `None` if a read
 /// did not complete or came back short.

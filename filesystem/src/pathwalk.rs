@@ -20,7 +20,6 @@
 //! period.
 
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -2023,7 +2022,9 @@ mod tests {
 
     /// `present` (a file) and `sub/leaf` (a file in a directory) under a
     /// fault-injecting root.
-    fn faulty_tree(name: &'static str) -> Result<(TcbArc<FaultyDir>, TcbArc<Dentry>), &'static str> {
+    fn faulty_tree(
+        name: &'static str,
+    ) -> Result<(TcbArc<FaultyDir>, TcbArc<Dentry>), &'static str> {
         let fs = crate::MemFs::new(name);
         let inner = crate::FsInstance::root(&fs);
         if !matches!(poll_once(inner.create("present")), Some(Ok(_))) {

@@ -17,8 +17,8 @@
 //! datagram socket, glibc `__opensock`), then RTM_NEWADDR 127.0.0.1/8 with
 //! NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK, then RTM_NEWLINK IFF_UP with
 //! NLM_F_ACK, each acknowledged with error 0 to the bound port id.
-use narf_lib::tcb_arena::TcbArc;
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::string::String;
 

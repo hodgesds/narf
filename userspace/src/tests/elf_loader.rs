@@ -5,8 +5,8 @@
 //! `elf_loader` test group (mechanically split from the original flat `tests` module).
 
 #![allow(unused_imports)]
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 // execve's /proc/self/fd/N magic-symlink parse: glibc fexecve and systemd
 // 257's sd-executor spawn execve("/proc/self/fd/<N>") after opening the

@@ -13,11 +13,10 @@
 //! The generic netlink family `nbd`, through which `nbd-client` and others
 //! connect devices without a process that stays.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{wait_sync, FileOps, FsError};
 use narf_net::netlink_generic::{

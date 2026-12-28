@@ -10,9 +10,8 @@
 //! the `u32` files beside this directory, but nothing is truncated or clamped:
 //! a value outside the file's range is `EINVAL`, and changes nothing.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_scheduler::{BoostTunable, BOOST_TUNABLES};
 

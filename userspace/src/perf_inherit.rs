@@ -15,8 +15,8 @@
 //! children in `inherited_tasks` and keeps each task's part of the count in
 //! [`sched::TaskCounts`].
 
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use narf_linux_perf_uapi::PERF_RECORD_READ;
 
 const CLONE_THREAD: u64 = 0x0001_0000;

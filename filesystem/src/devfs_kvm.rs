@@ -134,13 +134,13 @@
 //!   tasks (Linux `vcpu_run`). Other ioctls on the same vCPU fd
 //!   wait until it ends.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 #[cfg(all(target_arch = "x86_64", not(test)))]
 use core::sync::atomic::AtomicU8;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::{IrqSafeSpinLock, IrqsEnabled, SpinLock, SpinLockGuard};

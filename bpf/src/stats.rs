@@ -9,7 +9,6 @@
 //! created stats file description remains live; duplicating one fd does not
 //! add another enable because both descriptors share the same file object.
 
-use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// Linux rejects new enables well before its static-key reference count can

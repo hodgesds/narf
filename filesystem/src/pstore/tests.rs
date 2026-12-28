@@ -4,7 +4,6 @@
 
 //! pstore suite. Every record goes to a store in memory, never to firmware.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -12,6 +11,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::disk_policy::{self, DiskPolicy};
 use narf_console::kmsg_dump::KmsgDumpReason;

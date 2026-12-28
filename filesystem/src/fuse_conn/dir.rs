@@ -9,15 +9,14 @@
 //! Modified 2026-12-25: one read goes on until it has as many entries as the
 //! caller asked for, and a name is kept by the connection in place of a dentry.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::collections::BTreeSet;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::mutex::MutexGuard;
 use narf_lib::sync::IrqSafeSpinLock;

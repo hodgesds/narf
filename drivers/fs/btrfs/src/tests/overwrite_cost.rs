@@ -5,9 +5,9 @@
 //! What a small overwrite costs against the number of extent items the
 //! file already has.
 
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use narf_filesystem::FsInstance;
+use narf_lib::tcb_arena::TcbArc;
 
 const PAGE: usize = 4096;
 

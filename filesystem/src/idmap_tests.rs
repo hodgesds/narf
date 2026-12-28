@@ -179,7 +179,8 @@ fn acl(user: u32, group: u32) -> Vec<u8> {
 fn acls_and_capabilities_are_mapped() -> Outcome {
     let (fs, mapped) = fixture()?;
     let (stored, shown) = (file(&fs, "f")?, file(&mapped, "f")?);
-    let get = |file: &TcbArc<dyn FileOps>, name: &str| now(file.get_xattr(name)).unwrap_or_default();
+    let get =
+        |file: &TcbArc<dyn FileOps>, name: &str| now(file.get_xattr(name)).unwrap_or_default();
 
     let name = XATTR_NAME_POSIX_ACL_ACCESS;
     if now(shown.set_xattr(name, &acl(100_050, 100_060), 0)).is_err() {

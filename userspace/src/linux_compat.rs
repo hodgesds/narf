@@ -24,10 +24,10 @@
 //! collide with the Linux ioctl space (the fcntl handler dispatches
 //! by fd type explicitly, not by cmd-word decode).
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, MmapLifetime, Mode, Stat, POLL_IN};
 use narf_lib::mutex::Mutex;

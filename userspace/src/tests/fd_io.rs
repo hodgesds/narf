@@ -5,8 +5,8 @@
 //! `fd_io` test group (mechanically split from the original flat `tests` module).
 
 #![allow(unused_imports)]
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 fn smoke_userspace_open_routes_through_vfs() -> TestResult {
     // Kernel-test fixture: this smoke calls the syscall entry point directly and

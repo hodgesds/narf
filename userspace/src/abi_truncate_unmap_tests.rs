@@ -30,9 +30,9 @@
 //!      second shrink/grow cycle repeats the zap, and a `MAP_FIXED`
 //!      mapping over the zapped window replaces the retained tail.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::ram::RamBlockDevice;
 use narf_filesystem::{FileOps, FsInstance};

@@ -14,8 +14,8 @@
 //! paths. Every test asserts the CURRENT NARF behavior (regression pin);
 //! Every case here pins the Linux errno itself, so an assertion that only
 //! required "some failure" is a bug in the case, not a divergence to note.
-use narf_lib::tcb_arena::TcbArc;
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Local helpers (mirrors abi_fdio_tests.rs; kept private to this file) ──
 

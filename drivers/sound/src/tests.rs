@@ -16,7 +16,6 @@
 //! quirk/init-table coverage moved with the tables to
 //! `narf_audio::hda::quirks` (smoke `audio/hda-quirks`).
 
-use narf_lib::tcb_arena::TcbArc;
 use crate::format::{pack_sdfmt, ChannelCount, HwParams, SampleFormat, SampleRate};
 use crate::hda::streams::{
     BdlEntry, StreamDescriptor, SDCTL_DEIE, SDCTL_FEIE, SDCTL_IOCE, SDCTL_RUN,
@@ -25,6 +24,7 @@ use crate::mixer::{self, ControlInfo, ControlKind, ControlValue};
 use crate::pcm::{PcmSubstream, SubstreamState};
 use crate::{list_cards, mixer as mixer_open, open_playback, register_card, SoundError};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 // ── #5: BDL entry encode ────────────────────────────────────────────
 

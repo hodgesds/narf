@@ -44,11 +44,11 @@
 //! ioctls work as on a read-only Linux mount: setting a policy is
 //! `EROFS`, `FS_IOC_GET_ENCRYPTION_PWSALT` is `ENOTTY`.
 
-use narf_lib::tcb_arena::TcbWeak;
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbWeak;
 
 use narf_filesystem::fscrypt::ioctl::{self as fsioctl, FscryptInode};
 use narf_filesystem::fscrypt::{

@@ -627,7 +627,11 @@ impl<B: BlockDevice + 'static> DirOps for UdfNode<B> {
         Box::pin(async move { Err(FsError::ReadOnly) })
     }
 
-    fn symlink<'a>(&'a self, _name: &'a str, _target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
+    fn symlink<'a>(
+        &'a self,
+        _name: &'a str,
+        _target: &'a str,
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::ReadOnly) })
     }
 

@@ -56,7 +56,10 @@ struct Fixture {
     fd_link: u64,
 }
 
-fn open_name(volume: &TcbArc<Ext2Volume<RamBlockDevice>>, name: &str) -> Option<TcbArc<dyn FileOps>> {
+fn open_name(
+    volume: &TcbArc<Ext2Volume<RamBlockDevice>>,
+    name: &str,
+) -> Option<TcbArc<dyn FileOps>> {
     match crate::handlers::poll_io_to_completion(volume.root().lookup_async(name)) {
         Some(Ok(ops)) => Some(ops),
         _ => None,

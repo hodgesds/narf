@@ -7,11 +7,10 @@
 //! (`include/uapi/linux/joystick.h`, `drivers/input/joydev.c`,
 //! `drivers/input/mousedev.c`), written out.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_input::evdev::{key, rel, DeviceCaps, EventType, InputId, ROUTER};
 use narf_input::{abs, btn, AxisInfo};

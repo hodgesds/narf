@@ -23,11 +23,11 @@
 //! `FsError::BrokenPipe`, which the Linux syscall layer translates to
 //! SIGPIPE plus `EPIPE`.
 
-use narf_lib::tcb_arena::TcbArc;
 use crate::errno::*;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FileOps, FsFuture, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;

@@ -17,8 +17,8 @@
 //! placeholder derived from the fd's `FileOps` type, so an open MemFs fd is
 //! enough to reach the success path.
 
-use narf_lib::tcb_arena::TcbArc;
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 // ENODATA is the wire value the xattr handlers use for "no such attribute";
 // it isn't in the shared harness errno set, so define it locally.

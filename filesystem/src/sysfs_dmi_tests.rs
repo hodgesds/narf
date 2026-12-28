@@ -14,10 +14,9 @@
 
 extern crate alloc;
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_firmware_smbios::{scan_machine, PhysRead, Sources};
 use narf_kernel_test::{kernel_test_in, TestResult};

@@ -7,10 +7,10 @@
 //! Linux's (`include/uapi/linux/input.h`, `drivers/input/evdev.c`), written
 //! out here rather than taken from the implementation.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_input::evdev::{
     dispatch_key_with_scan_to_node, key, msc, rel, DeviceCaps, DeviceId, DeviceNode, EvdevEvent,

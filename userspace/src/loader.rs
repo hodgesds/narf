@@ -25,8 +25,8 @@
 //! doesn't call the frame allocator directly so tests can hand it a
 //! deterministic sequence.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_memory::{AddressSpace, AddressSpaceError, PhysAddr, Region, RegionPerms, VirtAddr};
 

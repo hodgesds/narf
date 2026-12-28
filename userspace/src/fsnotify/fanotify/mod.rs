@@ -11,7 +11,6 @@
 pub(crate) mod read;
 pub(crate) mod syscalls;
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -19,6 +18,7 @@ use alloc::vec::Vec;
 use core::future::poll_fn;
 use core::sync::atomic::Ordering;
 use core::task::{Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FileOps, HeldInode};
 use narf_lib::sync::IrqSafeSpinLock;

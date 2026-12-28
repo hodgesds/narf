@@ -64,7 +64,6 @@
 //! short APDUs and the GET_RESPONSE / T=1 block handling inside
 //! `send_apdu_t0` / `send_apdu_t1` — work through the raw surface.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -72,6 +71,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockError;
 use narf_filesystem::{

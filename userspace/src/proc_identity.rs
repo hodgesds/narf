@@ -9,9 +9,9 @@
 //! copies a fixed-size snapshot of references, never the argv/environment or
 //! mapping paths. No identity lock nests another identity lock.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 // Linux semantic reference (local reference HEAD
 // b90c984d615e8ce2af96f5b1411a962d83fed2ad): kernel/fork.c

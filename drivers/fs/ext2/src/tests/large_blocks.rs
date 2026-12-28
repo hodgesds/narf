@@ -7,7 +7,6 @@
 //! Filesystem blocks larger than a page, on disks whose blocks may be as
 //! large, and block sizes that a disk or a feature does not allow.
 
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 

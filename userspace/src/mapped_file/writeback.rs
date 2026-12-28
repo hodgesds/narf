@@ -86,7 +86,6 @@
 //! nothing and the clean copy goes away. `userspace/specification/spec.md`
 //! records it.
 
-use narf_lib::tcb_arena::TcbArc;
 use super::{
     shared_file_identity, FileSlot, SharedFileIdentity, SharedFileKey, SharedFilePage,
     SharedFilePages, SHARED_FILE_PAGES,
@@ -101,6 +100,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize
 use core::task::{Context, Poll, Waker};
 use narf_filesystem::{FileOps, FsError};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_memory::PhysAddr;
 
 /// Pages one batch pins, and so the most one filesystem operation writes:
@@ -1642,7 +1642,12 @@ pub(super) static OVERLAY_LOCKS: AtomicU64 = AtomicU64::new(0);
 /// `epoch` is [`read_epoch`] sampled before the filesystem read: a page a
 /// batch wrote since then is taken whatever its generation, since the
 /// filesystem may have answered from before that write.
-pub(crate) fn overlay_dirty(ops: &TcbArc<dyn FileOps>, offset: u64, buf: &mut [u8], epoch: ReadEpoch) {
+pub(crate) fn overlay_dirty(
+    ops: &TcbArc<dyn FileOps>,
+    offset: u64,
+    buf: &mut [u8],
+    epoch: ReadEpoch,
+) {
     if buf.is_empty() {
         return;
     }

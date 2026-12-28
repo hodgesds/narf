@@ -5,11 +5,11 @@
 //! `dynamic_debug/control` in debugfs and procfs, after Linux 7.4-rc6
 //! `lib/dynamic_debug.c` (`ddebug_proc_show`, `ddebug_proc_write`).
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 

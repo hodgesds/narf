@@ -121,8 +121,8 @@ mod e2e_tests;
 #[cfg(feature = "kernel-test")]
 mod fake_usb_hci;
 
-use narf_lib::tcb_arena::TcbArc;
 use narf_capabilities::{Cap, CapKind, CapType, Grant};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Cap-type marker for the Bluetooth control surface.
 #[derive(Copy, Clone, Debug)]
@@ -239,9 +239,7 @@ pub fn register_initcalls() {
     // Stage: install /dev/rfcomm<N> lookup + enumerate hooks into devfs.
     // Linux ref: net/bluetooth/rfcomm/tty.c:rfcomm_dev_add().
     narf_init::register(Stage::Late, "bluetooth-devfs", || {
-        fn rfcomm_lookup_hook(
-            name: &str,
-        ) -> Option<TcbArc<dyn narf_filesystem::FileOps>> {
+        fn rfcomm_lookup_hook(name: &str) -> Option<TcbArc<dyn narf_filesystem::FileOps>> {
             crate::devfs_bridge::lookup_rfcomm_file(name)
         }
         fn rfcomm_enum_hook() -> alloc::vec::Vec<(alloc::string::String, narf_filesystem::FileType)>

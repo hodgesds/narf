@@ -3,9 +3,9 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Linux /dev/ptpN character devices backed by the precision-clock registry.
-use narf_lib::tcb_arena::TcbArc;
 use crate::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Debug)]
 pub struct PtpFile {

@@ -33,12 +33,12 @@ mod engine;
 #[cfg(feature = "kernel-test")]
 mod tests;
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat, POLL_ERR,
@@ -563,7 +563,8 @@ fn provider_lookup(_name: &str) -> Option<TcbArc<dyn FileOps>> {
 }
 
 fn provider_lookup_dir(name: &str) -> Option<TcbArc<dyn DirOps>> {
-    (name == "bus" && !usbdev::root_hubs().is_empty()).then(|| TcbArc::new(BusDir) as TcbArc<dyn DirOps>)
+    (name == "bus" && !usbdev::root_hubs().is_empty())
+        .then(|| TcbArc::new(BusDir) as TcbArc<dyn DirOps>)
 }
 
 fn provider_enumerate() -> Vec<(String, FileType)> {
@@ -2439,7 +2440,11 @@ pub fn __reset_for_test() {
 
 /// Open `target` over a model pipe, no pump task (smokes).
 #[doc(hidden)]
-pub fn __open_for_test(target: Target, pipe: Option<Arc<dyn Pipe>>, write: bool) -> TcbArc<UsbfsFile> {
+pub fn __open_for_test(
+    target: Target,
+    pipe: Option<Arc<dyn Pipe>>,
+    write: bool,
+) -> TcbArc<UsbfsFile> {
     let meta = meta_for(&target);
     UsbfsFile::with_pipe(target, meta, pipe, write, false)
 }

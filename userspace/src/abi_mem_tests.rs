@@ -3,8 +3,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Linux syscall ABI conformance — mem group.
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{AddressSpace, RegionPerms, VirtAddr};

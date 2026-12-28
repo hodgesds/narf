@@ -60,14 +60,13 @@
 
 extern crate alloc;
 
-use narf_lib::tcb_arena::TcbWeak;
 use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbWeak;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -558,7 +557,6 @@ impl FsInstance for BpfFs {
 
 mod smoke {
     use super::*;
-    use alloc::sync::Weak;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     /// A stand-in for a BPF object fd wrapper. Carries nothing: every

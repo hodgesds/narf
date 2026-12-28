@@ -64,12 +64,12 @@
 //! `ctx.read`/`ctx.write` propagate as [`FsError::BadAddress`] (→ `EFAULT`).
 //! All errno numbers below are the `asm-generic` values Linux uses.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use core::future::Future;
 use core::pin::Pin;

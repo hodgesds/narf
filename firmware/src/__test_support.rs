@@ -3,9 +3,8 @@
 //!
 //! Everything built here is synthetic. No vendor firmware is involved.
 
-use narf_lib::tcb_arena::TcbArc;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{DirOps, FsError, FsInstance, MemFs};
 

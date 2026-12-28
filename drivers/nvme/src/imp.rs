@@ -55,10 +55,10 @@ mod tests_mq;
 mod tests_multi;
 mod tests_retry;
 
-use narf_lib::tcb_arena::TcbArc;
 use core::cell::UnsafeCell;
 use core::future::Future;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;

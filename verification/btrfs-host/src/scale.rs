@@ -45,7 +45,6 @@
 use narf_lib::tcb_arena::TcbArc;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use narf_drivers_fs_btrfs::stats::{self, Totals};
@@ -89,7 +88,11 @@ fn err<E: std::fmt::Debug>(what: &str) -> impl Fn(E) -> String + '_ {
     move |e| format!("{what}: {e:?}")
 }
 
-async fn write_all(file: &TcbArc<dyn FileOps>, mut off: u64, mut body: &[u8]) -> Result<(), String> {
+async fn write_all(
+    file: &TcbArc<dyn FileOps>,
+    mut off: u64,
+    mut body: &[u8],
+) -> Result<(), String> {
     while !body.is_empty() {
         let n = file.write(off, body).await.map_err(err("write"))?;
         if n == 0 {

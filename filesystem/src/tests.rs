@@ -7275,10 +7275,7 @@ fn smoke_fs_fuse_dev_clone_endpoint() -> TestResult {
 kernel_test_in!("filesystem", smoke_fs_fuse_dev_clone_endpoint);
 
 /// `file` as the server's descriptor for it, open for writing or not.
-pub(crate) fn opened(
-    file: TcbArc<dyn crate::FileOps>,
-    writable: bool,
-) -> crate::OpenedFile {
+pub(crate) fn opened(file: TcbArc<dyn crate::FileOps>, writable: bool) -> crate::OpenedFile {
     crate::OpenedFile {
         file,
         writable,
@@ -8394,7 +8391,11 @@ fn smoke_overlay_linux_opaque_xattr_hides_lower() -> TestResult {
         return TestResult::Fail("could not plant lower secret2");
     }
 
-    let ov = OverlayFs::new("ovo", upper.root(), vec![lower.root() as TcbArc<dyn DirOps>]);
+    let ov = OverlayFs::new(
+        "ovo",
+        upper.root(),
+        vec![lower.root() as TcbArc<dyn DirOps>],
+    );
     let root = ov.root();
     for (dir_name, kept, secret) in [("dir", Some("kept"), "secret"), ("dir2", None, "secret2")] {
         let Some(Some(dir)) = poll_once_overlay(root.lookup_dir_async(dir_name)).map(|r| r.ok())
@@ -8433,7 +8434,11 @@ fn smoke_overlay_create_lands_in_upper() -> TestResult {
     let lower_root = lower.root();
     let upper_root = upper.root();
 
-    let ov = OverlayFs::new("ov2", upper.root(), vec![lower.root() as TcbArc<dyn DirOps>]);
+    let ov = OverlayFs::new(
+        "ov2",
+        upper.root(),
+        vec![lower.root() as TcbArc<dyn DirOps>],
+    );
     let root = ov.root();
 
     // Create `fresh` via the overlay.
@@ -8583,7 +8588,11 @@ fn smoke_overlay_whiteout_unlink() -> TestResult {
     let lower_root = lower.root();
     let upper_root = upper.root();
 
-    let ov = OverlayFs::new("ov3", upper.root(), vec![lower.root() as TcbArc<dyn DirOps>]);
+    let ov = OverlayFs::new(
+        "ov3",
+        upper.root(),
+        vec![lower.root() as TcbArc<dyn DirOps>],
+    );
     let root = ov.root();
 
     // Precondition: both visible in the union.
@@ -8688,7 +8697,11 @@ fn smoke_overlay_copy_up_on_write() -> TestResult {
     let lower_root = lower.root();
     let upper_root = upper.root();
 
-    let ov = OverlayFs::new("ov4", upper.root(), vec![lower.root() as TcbArc<dyn DirOps>]);
+    let ov = OverlayFs::new(
+        "ov4",
+        upper.root(),
+        vec![lower.root() as TcbArc<dyn DirOps>],
+    );
     let root = ov.root();
 
     // Open the lower-only file through the overlay and overwrite byte 0.
@@ -8978,7 +8991,11 @@ fn smoke_overlay_unlink_upper_with_lower_origin() -> TestResult {
 
     let lower = TcbArc::new(MemFs::with_seeds("ov-rm-lower", &[("same", b"low")]));
     let upper = TcbArc::new(MemFs::with_seeds("ov-rm-upper", &[("same", b"up")]));
-    let ov = OverlayFs::new("ov-rm", upper.root(), vec![lower.root() as TcbArc<dyn DirOps>]);
+    let ov = OverlayFs::new(
+        "ov-rm",
+        upper.root(),
+        vec![lower.root() as TcbArc<dyn DirOps>],
+    );
     let root = ov.root();
     if !matches!(poll_once_overlay(root.unlink("same")), Some(Ok(()))) {
         return TestResult::Fail("unlink of upper-over-lower failed");
@@ -11161,16 +11178,10 @@ impl crate::DirOps for DiskDir {
     fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn crate::DirOps>> {
         None
     }
-    fn try_lookup(
-        &self,
-        _name: &str,
-    ) -> Result<TcbArc<dyn crate::FileOps>, crate::FsError> {
+    fn try_lookup(&self, _name: &str) -> Result<TcbArc<dyn crate::FileOps>, crate::FsError> {
         Err(crate::FsError::Unsupported)
     }
-    fn try_lookup_dir(
-        &self,
-        _name: &str,
-    ) -> Result<TcbArc<dyn crate::DirOps>, crate::FsError> {
+    fn try_lookup_dir(&self, _name: &str) -> Result<TcbArc<dyn crate::DirOps>, crate::FsError> {
         Err(crate::FsError::Unsupported)
     }
     fn iter<'a>(&'a self) -> alloc::boxed::Box<dyn Iterator<Item = crate::DirEntry> + 'a> {
@@ -11195,8 +11206,7 @@ impl crate::DirOps for DiskDir {
                 found => found?,
             };
             let cached = self.cached;
-            Ok(TcbArc::new(DiskDir { inner, cached })
-                as TcbArc<dyn crate::DirOps>)
+            Ok(TcbArc::new(DiskDir { inner, cached }) as TcbArc<dyn crate::DirOps>)
         })
     }
 }

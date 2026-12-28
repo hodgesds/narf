@@ -1015,7 +1015,8 @@ fn unnamed_files() -> Result<(), &'static str> {
             _ => Err("write failed"),
         }
     };
-    let link = |name: &str, file: &TcbArc<dyn FileOps>| poll_once(root.link_node(name, file.clone()));
+    let link =
+        |name: &str, file: &TcbArc<dyn FileOps>| poll_once(root.link_node(name, file.clone()));
     let holds = |file: &TcbArc<dyn FileOps>, body: &[u8]| {
         let mut read = vec![0u8; body.len() + 1];
         matches!(poll_once(file.read(0, &mut read)), Some(Ok(n)) if read[..n] == *body)

@@ -14,8 +14,8 @@
 //! The walk also decides which directory the call works on: one that is put in
 //! its place afterwards is not it.
 
-use narf_lib::tcb_arena::TcbArc;
 use core::ffi::CStr;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::abi_test_support::*;
 use crate::handlers::{current_resolve_parent_absolute, walk_path, WalkStart};

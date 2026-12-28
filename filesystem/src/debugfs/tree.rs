@@ -22,13 +22,13 @@
 //! that directory, and bring the owner's entries up to date with the
 //! idempotent builder calls below.
 
-use narf_lib::tcb_arena::TcbArc;
 use crate::tcb_map::ArenaString;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};

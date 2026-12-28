@@ -7,13 +7,13 @@
 //! the dentry cache, which has no say from a filesystem here
 //! ([`crate::DirOps::rcu_walkable`]).
 
-use narf_lib::tcb_arena::TcbArc;
 use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use super::{FuseConnection, FuseInode};

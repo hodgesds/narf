@@ -6,12 +6,12 @@
 //! which events each call raises, in which order (inotify(7),
 //! `include/linux/fsnotify.h`).
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::CStr;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{DirEntry, DirOps, FileOps};
 use narf_lib::sync::IrqSafeSpinLock;

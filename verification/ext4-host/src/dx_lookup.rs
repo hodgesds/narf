@@ -28,7 +28,7 @@ use narf_lib::tcb_arena::TcbArc;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use narf_block::{BlockCaps, BlockDeviceSync, BlockIoError};
 use narf_filesystem::{DirOps, FsError, FsInstance};

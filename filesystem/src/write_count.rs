@@ -20,9 +20,9 @@
 //! holds one, and what shares the description shares the count: a `fork` or an
 //! exit of a process with others changes no table.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use core::fmt;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 

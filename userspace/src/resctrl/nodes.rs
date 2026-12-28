@@ -3,7 +3,6 @@
 // Linux resctrl files: fs/resctrl/rdtgroup.c (ecd997b0189a). Uses the NARF
 // synthetic filesystem contracts in filesystem/src/lib.rs (a6ab6bf18).
 
-use narf_lib::tcb_arena::TcbArc;
 use super::Policy;
 use alloc::{
     boxed::Box,
@@ -15,6 +14,7 @@ use alloc::{
 use narf_filesystem::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat,
 };
+use narf_lib::tcb_arena::TcbArc;
 
 pub(super) struct Mount(pub(super) Arc<Policy>);
 impl FsInstance for Mount {

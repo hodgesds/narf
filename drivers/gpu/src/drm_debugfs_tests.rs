@@ -6,11 +6,11 @@
 //! Linux 7.4-rc6 `drm_debugfs.c`: `drm_name_info`, `drm_debugfs_dev_init`
 //! (`dri/<unique>`) and `drm_debugfs_register` (`dri/<minor>` links).
 
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use alloc::boxed::Box;
 use narf_filesystem::{DirOps, FileOps, FileType, FsInstance};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 /// A card with no real device behind it (a vendor no fixture uses), so its
 /// parent is the test PCI slot `drm_sysfs_bridge` reserves.

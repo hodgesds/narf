@@ -16,11 +16,10 @@
 //! What they wait for besides the socket is the caller's: `stop` ends the
 //! wait, and the caller sees to it that the task is woken when it changes.
 
-use narf_lib::tcb_arena::TcbArc;
-use alloc::sync::Arc;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_time::{Deadline, SleepUntil};
 

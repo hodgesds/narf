@@ -16,8 +16,8 @@
 //! MemFs scratch mount. The `*at` cases cover both `AT_FDCWD` and real
 //! directory-fd anchoring.
 
-use narf_lib::tcb_arena::TcbArc;
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
 

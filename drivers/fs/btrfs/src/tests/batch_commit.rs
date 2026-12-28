@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use narf_filesystem::{FileOps, FsInstance};
+use narf_lib::tcb_arena::TcbArc;
 
 /// A small workload that fits this fixture still amortizes its commit once.
 /// The larger workloads exercise metadata-pressure reclamation; they may need

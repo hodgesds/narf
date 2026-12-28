@@ -19,7 +19,7 @@
 //! - OSDev Wiki, "Ext2": <https://wiki.osdev.org/Ext2>
 
 use alloc::collections::BTreeMap;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::task::{Context, Poll, Waker};
@@ -2055,7 +2055,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// [`Self::iget`] when the caller has just read or written `inode`. A
     /// node that became live meanwhile wins (its cached inode was refreshed
     /// by the write funnel), so two racing lookups still share one node.
-    pub(crate) fn iget_with(&self, inode_no: u32, inode: Inode) -> TcbArc<super::node::Ext2Node<B>> {
+    pub(crate) fn iget_with(
+        &self,
+        inode_no: u32,
+        inode: Inode,
+    ) -> TcbArc<super::node::Ext2Node<B>> {
         self.iget_if(inode_no, inode, None)
             .expect("no stamp to fail")
     }

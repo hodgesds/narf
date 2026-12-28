@@ -44,12 +44,12 @@
 
 extern crate alloc;
 
-use narf_lib::tcb_arena::TcbArc;
 use crate::tcb_map::TcbMap;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
@@ -3714,7 +3714,9 @@ impl FileOps for DevPtmx {
         let node = TcbArc::new(DevPtmx {
             fsi: Arc::clone(&self.fsi),
         }) as TcbArc<dyn FileOps>;
-        Ok(Some(TcbArc::new(PtyMaster::new(pty, node)) as TcbArc<dyn FileOps>))
+        Ok(Some(
+            TcbArc::new(PtyMaster::new(pty, node)) as TcbArc<dyn FileOps>
+        ))
     }
 
     fn rdev(&self) -> u64 {

@@ -9,11 +9,11 @@
 //!   `fs/eventpoll.c`:ep_insert / ep_modify / ep_remove / ep_poll
 //!   (GPL-2.0-or-later, kernel.org).
 
-use narf_lib::tcb_arena::TcbWeak;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbWeak;
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat};

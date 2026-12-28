@@ -26,11 +26,10 @@
 //! finds the locator at `narf.resume=<device> narf.resume_offset=<block>`,
 //! Linux's `resume=` and `resume_offset=` (4 KiB units).
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{DirOps, FileOps, FsError};
 

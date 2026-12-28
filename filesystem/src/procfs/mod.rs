@@ -24,7 +24,6 @@
 //! (`install_proc_hooks`); without the hooks installed, /proc/[pid]
 //! lookups return NotFound and /proc/self resolves to pid 0.
 
-use narf_lib::tcb_arena::TcbArc;
 use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::boxed::Box;
 use alloc::format;
@@ -34,6 +33,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Thread ids of a thread group, for `/proc/<pid>/task/`.
 ///
@@ -3265,9 +3265,11 @@ impl DirOps for ProcRoot {
                         ProcNodeSnapshot::File(f) => TcbArc::new(ProcDynFile {
                             file: f,
                             ino: registry_ino(&[name]),
-                        }) as TcbArc<dyn FileOps>,
+                        })
+                            as TcbArc<dyn FileOps>,
                         ProcNodeSnapshot::Dir(_) => {
-                            TcbArc::new(ProcDirMarker::new(registry_ino(&[name]))) as TcbArc<dyn FileOps>
+                            TcbArc::new(ProcDirMarker::new(registry_ino(&[name])))
+                                as TcbArc<dyn FileOps>
                         }
                     });
                 }
@@ -3287,7 +3289,10 @@ impl DirOps for ProcRoot {
                     }
                     if let Some(pid) = pid_resolve(n) {
                         if task_info(pid, TaskInfoQuery::Identity).is_some() {
-                            return Some(TcbArc::new(ProcDirMarker::for_task(pid_dir_ino(pid), pid)));
+                            return Some(TcbArc::new(ProcDirMarker::for_task(
+                                pid_dir_ino(pid),
+                                pid,
+                            )));
                         }
                     }
                 }

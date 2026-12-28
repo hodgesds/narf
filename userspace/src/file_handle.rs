@@ -12,11 +12,11 @@
 //! NARF's filesystems cannot be asked for an inode by its number, so [`find`]
 //! looks where the inode was seen last and then through the mount.
 
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_filesystem::inode_id::PseudoFs;
 use narf_filesystem::{DirOps, FileOps, FileType, FsInstance, HeldInode, InodeKey};

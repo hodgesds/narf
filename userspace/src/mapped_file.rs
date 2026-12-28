@@ -19,7 +19,6 @@
 //! this table from bookkeeping into the thing that makes `Arena::drop` sound.
 //! `memory/src/bpf_arena.rs`'s `Arena::drop` names the test that pins it.
 
-use narf_lib::tcb_arena::TcbWeak;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
@@ -27,6 +26,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_filesystem::{FileOps, FsError, FsFuture, MmapLifetime, Mode, Stat};
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::tcb_arena::TcbWeak;
 use narf_memory::{
     AddressSpace, AddressSpaceError, FileFaultError, MappingReceipt, PhysAddr, RegionPerms,
     VirtAddr, VmaAdvice, ZapOutcome,

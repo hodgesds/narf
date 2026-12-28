@@ -9,7 +9,6 @@
 //! and unmaps them through the same release hook memory calls. The engine
 //! is polled by hand where a test needs to stop it half way.
 
-use narf_lib::tcb_arena::TcbArc;
 use super::super::{
     drop_address_space, note_file_written, publish_shared_file_pages, release_shared_file_page,
     retain_shared_file_page, retain_shared_file_page_writable,
@@ -19,6 +18,7 @@ use alloc::vec;
 use core::sync::atomic::AtomicU8;
 use narf_filesystem::{FsFuture, InodeAttrs, Mode, Stat};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 const WRITES: u8 = 0;
 /// The write never completes: anything that waits for it waits for ever.
@@ -2605,7 +2605,8 @@ fn smoke_fill_racing_an_invalidation_is_read_again() -> TestResult {
     for (what, change) in [
         (
             "an invalidation",
-            (|ops: &TcbArc<dyn FileOps>| invalidate_beyond_eof(ops.as_ref())) as fn(&TcbArc<dyn FileOps>),
+            (|ops: &TcbArc<dyn FileOps>| invalidate_beyond_eof(ops.as_ref()))
+                as fn(&TcbArc<dyn FileOps>),
         ),
         ("a write(2) fold", |ops: &TcbArc<dyn FileOps>| {
             super::super::note_file_written(ops, 0, &[0x77], write_stamp())

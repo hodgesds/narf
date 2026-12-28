@@ -21,13 +21,13 @@
 //! lets the device answer, and count the polls made by the calling CPU during
 //! the call. They say nothing about who writes the pages instead, or when --
 //! only that the pages are not discarded.
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Polls of one write after which a caller that spins on it is let through,
 /// so a teardown that busy-polls fails the test instead of hanging it.

@@ -59,7 +59,7 @@ pub mod tnc;
 mod tests;
 
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_drivers_storage_mtd::ubi::{self, UbiVolumeDesc, VolumeMode};

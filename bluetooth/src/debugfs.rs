@@ -41,12 +41,12 @@
 //! NARF's pump uses fixed values for them, and a store nothing follows
 //! would be a lie.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::debugfs::{DebugDir, DebugFile};
 use narf_filesystem::FsError;

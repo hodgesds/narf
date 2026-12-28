@@ -3053,7 +3053,8 @@ kernel_test_in!(
 /// A full volume with file "f" on it: its four extents fill the root, and
 /// the last maps blocks 8..48. A transaction takes one chunk of a block.
 #[allow(clippy::type_complexity)]
-fn full_volume_with_full_root() -> Option<(TcbArc<Ext2Volume<RamBlockDevice>>, TcbArc<dyn FileOps>)> {
+fn full_volume_with_full_root() -> Option<(TcbArc<Ext2Volume<RamBlockDevice>>, TcbArc<dyn FileOps>)>
+{
     const BS: u64 = FS_BS as u64;
     let (_, volume) = journaled_volume(crate::superblock::incompat::EXTENTS)?;
     let file = run(volume.root().create("f")).ok()?;

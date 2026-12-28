@@ -10,7 +10,6 @@
 //! Charging tests grow the 2 MiB pool by two pages and restore it; with no
 //! free 2 MiB buddy block they skip, as the memory crate's hugetlb smokes do.
 
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 
@@ -27,7 +26,10 @@ const PAGE: u64 = 2 * 1024 * 1024;
 
 /// Enable `hugetlb` on the root, run `f` on a fresh root child, then remove
 /// the child and disable the controller again.
-fn with_hugetlb_child(child: &str, f: impl FnOnce(&TcbArc<dyn DirOps>) -> TestResult) -> TestResult {
+fn with_hugetlb_child(
+    child: &str,
+    f: impl FnOnce(&TcbArc<dyn DirOps>) -> TestResult,
+) -> TestResult {
     register_controller(TcbArc::new(HugetlbController));
     let root = root_dir();
     if write_attr(&root, "cgroup.subtree_control", b"+hugetlb").is_err() {

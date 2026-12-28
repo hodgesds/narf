@@ -3,8 +3,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Builtin device nodes, including mountpoints and optional driver delegates.
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 pub(super) struct Entry {
     pub name: &'static str,

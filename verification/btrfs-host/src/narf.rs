@@ -204,7 +204,10 @@ pub fn split(path: &str) -> (&str, &str) {
     }
 }
 
-pub async fn file_at(root: &TcbArc<dyn DirOps>, path: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
+pub async fn file_at(
+    root: &TcbArc<dyn DirOps>,
+    path: &str,
+) -> Result<TcbArc<dyn FileOps>, FsError> {
     let (p, n) = split(path);
     dir_at(root, p).await?.lookup_async(n).await
 }

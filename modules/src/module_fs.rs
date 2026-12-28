@@ -1315,7 +1315,9 @@ impl DirOps for ModuleFsNode {
     }
 
     fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
-        self.child(name).ok().map(|node| node as TcbArc<dyn FileOps>)
+        self.child(name)
+            .ok()
+            .map(|node| node as TcbArc<dyn FileOps>)
     }
 
     fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
@@ -1494,7 +1496,8 @@ impl DirOps for ModuleFsNode {
 
 impl FsInstance for ModuleFsInstance {
     fn root(&self) -> TcbArc<dyn DirOps> {
-        ModuleFsNode::wrap(self.entry.clone(), self.instance, self.root, false) as TcbArc<dyn DirOps>
+        ModuleFsNode::wrap(self.entry.clone(), self.instance, self.root, false)
+            as TcbArc<dyn DirOps>
     }
 
     fn name(&self) -> &str {

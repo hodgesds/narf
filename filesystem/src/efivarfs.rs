@@ -27,7 +27,6 @@
 
 extern crate alloc;
 
-use narf_lib::tcb_arena::TcbArc;
 use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::boxed::Box;
 use alloc::format;
@@ -36,6 +35,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockError;
 use narf_efi::runtime::{self, EfiStatus, EfiVariableId, EfiVariableInfo, EfiVariableValue};

@@ -18,10 +18,10 @@
 //! - ECMA-119 §9.1 (Directory Record layout).
 //! - ECMA-119 §9.1.11.1 ("." = 0x00, ".." = 0x01).
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 

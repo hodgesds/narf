@@ -5,8 +5,8 @@
 //! `epoll_poll` test group (mechanically split from the original flat `tests` module).
 
 #![allow(unused_imports)]
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 // A canonical-hole address on x86_64 and outside NARF's user range on every
 // supported architecture. Unlike address 1, this remains invalid in the

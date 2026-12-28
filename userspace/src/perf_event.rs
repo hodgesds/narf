@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use crate::errno::to_ret as errno_ret;
 use crate::errno::*;
 use crate::fd::{self, FdEntry};
@@ -20,6 +19,7 @@ use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 use narf_lib::perf_limits::LIMITS;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 #[cfg(feature = "cgroup")]
 pub(crate) use narf_memory::KernelCharge;
 #[path = "perf_attr.rs"]

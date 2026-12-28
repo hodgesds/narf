@@ -22,9 +22,9 @@
 //! `abi_faultaround_tests`, whose fixture this file deliberately
 //! mirrors.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use core::future::Future;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::ram::RamBlockDevice;
 use narf_block::{

@@ -40,12 +40,12 @@
 //! assigns a minor number and calls `device_create` → `kobject_add`; the
 //! major number for tty USB serial ports is 188 (TTY_MAJOR_USB_SERIAL).
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 

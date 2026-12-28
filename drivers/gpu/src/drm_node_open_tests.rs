@@ -6,8 +6,8 @@
 //! `drm_open`, `drm_master_open` and `drm_master_check_perm`
 //! (`drivers/gpu/drm/drm_file.c`, `drm_auth.c`).
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{DirOps, FileOps, FsError, IoctlContext};
 use narf_kernel_test::{kernel_test_in, TestResult};

@@ -10,11 +10,11 @@
 //!
 //! References: `walk(5)`, `open(5)`, `read(5)`, `stat(5)`, `clunk(5)`.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat, StatSync, WallNs,

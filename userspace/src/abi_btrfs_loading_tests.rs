@@ -5,10 +5,10 @@
 //! The loader's writable-Btrfs cache sequence, through mmap/close/munmap and
 //! the actual file-demand fault hook. No host disk is attached to this test.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::{sync::Arc, vec, vec::Vec};
 use narf_block::ram::RamBlockDevice;
 use narf_filesystem::{FileOps, FsInstance};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{id::DomainId, sync::IrqSafeSpinLock};
 use narf_memory::{AddressSpace, VirtAddr};
 

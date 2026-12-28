@@ -11,11 +11,11 @@
 //!    The image is built byte-by-byte in `build_ext2_image` — the
 //!    load-bearing proof that this driver is real, not paperware.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::dir::{ftype, parse_entry};
 use super::group_desc::GroupDesc;
@@ -8730,25 +8730,24 @@ fn smoke_ext4_collapse_and_insert_range_shift_the_file() -> TestResult {
     {
         return TestResult::Fail("seeding the file failed");
     }
-    let blocks_of = |file: &TcbArc<dyn narf_filesystem::FileOps>,
-                     n: u64|
-     -> Option<alloc::vec::Vec<u8>> {
-        let mut buf = alloc::vec![0u8; (n * BS) as usize];
-        match poll_once(file.read(0, &mut buf)) {
-            Some(Ok(got)) if got == buf.len() => Some(
-                buf.chunks(BS as usize)
-                    .map(|c| {
-                        if c.iter().all(|&b| b == c[0]) {
-                            c[0]
-                        } else {
-                            0xff
-                        }
-                    })
-                    .collect(),
-            ),
-            _ => None,
-        }
-    };
+    let blocks_of =
+        |file: &TcbArc<dyn narf_filesystem::FileOps>, n: u64| -> Option<alloc::vec::Vec<u8>> {
+            let mut buf = alloc::vec![0u8; (n * BS) as usize];
+            match poll_once(file.read(0, &mut buf)) {
+                Some(Ok(got)) if got == buf.len() => Some(
+                    buf.chunks(BS as usize)
+                        .map(|c| {
+                            if c.iter().all(|&b| b == c[0]) {
+                                c[0]
+                            } else {
+                                0xff
+                            }
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            }
+        };
     let before = file.stat().blocks;
     // Unaligned, and reaching EOF: EINVAL.
     if !matches!(

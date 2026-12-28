@@ -20,13 +20,13 @@
 //! calls `attach_to(current_task, ops)` after VFS resolves a path.
 //! `detach(task_id)` removes the whole table on task exit.
 
-use narf_lib::tcb_arena::TcbWeak;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use narf_lib::tcb_arena::TcbWeak;
 
 use narf_filesystem::write_count::WriteCount;
 use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat, SuperActive};
@@ -1318,10 +1318,7 @@ impl FdTable {
     }
 
     /// Whether a descriptor in this table refers to `ops`.
-    pub(crate) fn contains_ops(
-        &self,
-        ops: &TcbArc<dyn narf_filesystem::FileOps>,
-    ) -> bool {
+    pub(crate) fn contains_ops(&self, ops: &TcbArc<dyn narf_filesystem::FileOps>) -> bool {
         self.slots.iter().any(|slot| {
             slot.as_ref()
                 .map(|entry| alloc::sync::Arc::ptr_eq(&entry.ops, ops))

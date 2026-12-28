@@ -19,9 +19,9 @@
 //!   registration; NARF has no `/sys/module/ec_sys/parameters` to flip it
 //!   at run time.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use core::fmt::Write as _;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::debugfs::{DebugDir, DebugFile};
 use narf_filesystem::FsError;

@@ -4,8 +4,8 @@
 
 //! Per-crate smoke tests for `narf-initramfs`.
 
-use narf_lib::tcb_arena::TcbArc;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 // Hand-built CPIO newc archive — single file "hello" / "world".
 // Identical to the fixture in `narf-filesystem`'s tests; kept
@@ -200,12 +200,10 @@ fn smoke_initramfs_mount_at_root() -> TestResult {
     }
     // Resolve through the registry to confirm the proxy actually
     // serves the staged entries.
-    let pair: Option<(
-        TcbArc<dyn narf_filesystem::DirOps>,
-        alloc::string::String,
-    )> = narf_filesystem::registry().resolve_absolute("/initramfs-smoke/hello", |fs, rel| {
-        (fs.root(), alloc::string::String::from(rel))
-    });
+    let pair: Option<(TcbArc<dyn narf_filesystem::DirOps>, alloc::string::String)> =
+        narf_filesystem::registry().resolve_absolute("/initramfs-smoke/hello", |fs, rel| {
+            (fs.root(), alloc::string::String::from(rel))
+        });
     if pair.is_none() {
         return TestResult::Fail(
             "registry didn't return the mounted FS for /initramfs-smoke/hello",

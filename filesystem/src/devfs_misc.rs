@@ -25,10 +25,10 @@
 //!   layer (`filesystem/src/fuse.rs` carries the protocol types but the
 //!   channel device node is deferred until a full FUSE daemon is available).
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 
@@ -351,8 +351,7 @@ pub struct DevNetDir;
 
 impl crate::DirOps for DevNetDir {
     fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
-        (name == "tun")
-            .then(|| TcbArc::new(DevTun::new(None)) as TcbArc<dyn FileOps>)
+        (name == "tun").then(|| TcbArc::new(DevTun::new(None)) as TcbArc<dyn FileOps>)
     }
     fn iter<'a>(&'a self) -> alloc::boxed::Box<dyn Iterator<Item = crate::DirEntry> + 'a> {
         alloc::boxed::Box::new(core::iter::once(crate::DirEntry {

@@ -6,8 +6,8 @@
 //!
 //! Lookup and directory enumeration consult the same provider snapshots.
 //! Driver callbacks always run after releasing the registry lock.
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 pub type DeviceLookup = fn(&str) -> Option<TcbArc<dyn FileOps>>;

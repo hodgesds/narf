@@ -27,12 +27,12 @@
 //! LINUX-GAP: `/dev/vcs*` show the text the framebuffer console keeps for each VT,
 //! and are empty without one. They send no `SIGIO`.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::console_tty::{is_callers_ctty, vt_perm, TtyPort};
 use crate::uaccess::{copy_in, copy_out};
