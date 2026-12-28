@@ -36,8 +36,9 @@ impl<F: FnOnce() -> T, T> CapOp<BusDeviceCap, Write> for Op<F> {
         Ok((self.0)())
     }
 }
-struct CopyToc;
-impl CapOp<narf_firmware::FirmwareBlob, Read> for CopyToc {
+/// Copies a firmware container that passes its check.
+struct CopyContainer(fn(&[u8]) -> Result<(), Error>);
+impl CapOp<narf_firmware::FirmwareBlob, Read> for CopyContainer {
     type Output = Result<Vec<u8>, Error>;
     fn execute(
         self,
@@ -45,7 +46,7 @@ impl CapOp<narf_firmware::FirmwareBlob, Read> for CopyToc {
     ) -> Result<Self::Output, CapError> {
         Ok((|| {
             let view = narf_firmware::view_of(cap).map_err(|_| Error::Invalid)?;
-            crate::amdgpu_psp_ring::toc_payload(view.bytes).map_err(Error::Psp)?;
+            (self.0)(view.bytes)?;
             let mut bytes = Vec::new();
             bytes
                 .try_reserve_exact(view.bytes.len())
@@ -55,8 +56,9 @@ impl CapOp<narf_firmware::FirmwareBlob, Read> for CopyToc {
         })())
     }
 }
-struct OpenToc(&'static str);
-impl CapOp<narf_firmware::FirmwareRegistry, Read> for OpenToc {
+/// Opens a firmware container by its name, with the check for it.
+struct OpenContainer(&'static str, fn(&[u8]) -> Result<(), Error>);
+impl CapOp<narf_firmware::FirmwareRegistry, Read> for OpenContainer {
     type Output = Result<Vec<u8>, Error>;
     fn execute(
         self,
@@ -70,45 +72,23 @@ impl CapOp<narf_firmware::FirmwareRegistry, Read> for OpenToc {
                 )));
             }
         };
-        blob.invoke(CopyToc)
+        blob.invoke(CopyContainer(self.1))
     }
 }
-struct CopyAsd;
-impl CapOp<narf_firmware::FirmwareBlob, Read> for CopyAsd {
-    type Output = Result<Vec<u8>, Error>;
-    fn execute(
-        self,
-        cap: &Cap<narf_firmware::FirmwareBlob, Read>,
-    ) -> Result<Self::Output, CapError> {
-        Ok((|| {
-            let view = narf_firmware::view_of(cap).map_err(|_| Error::Invalid)?;
-            crate::amdgpu_psp_ring::asd_payload(view.bytes).map_err(Error::Psp)?;
-            let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(view.bytes.len())
-                .map_err(|_| Error::Allocation)?;
-            bytes.extend_from_slice(view.bytes);
-            Ok(bytes)
-        })())
-    }
+fn check_toc(bytes: &[u8]) -> Result<(), Error> {
+    crate::amdgpu_psp_ring::toc_payload(bytes)
+        .map(|_| ())
+        .map_err(Error::Psp)
 }
-struct OpenAsd(&'static str);
-impl CapOp<narf_firmware::FirmwareRegistry, Read> for OpenAsd {
-    type Output = Result<Vec<u8>, Error>;
-    fn execute(
-        self,
-        cap: &Cap<narf_firmware::FirmwareRegistry, Read>,
-    ) -> Result<Self::Output, CapError> {
-        let blob = match narf_firmware::open(self.0, cap) {
-            Ok(blob) => blob,
-            Err(error) => {
-                return Ok(Err(Error::Firmware(
-                    crate::amdgpu_dmub::FirmwareError::Registry(error),
-                )));
-            }
-        };
-        blob.invoke(CopyAsd)
-    }
+fn check_asd(bytes: &[u8]) -> Result<(), Error> {
+    crate::amdgpu_psp_ring::asd_payload(bytes)
+        .map(|_| ())
+        .map_err(Error::Psp)
+}
+fn check_applications(bytes: &[u8]) -> Result<(), Error> {
+    crate::amdgpu_psp_firmware::Applications::parse(bytes)
+        .map(|_| ())
+        .map_err(|_| Error::Invalid)
 }
 
 /// The PSP image `prepare()` authenticated: a standalone TOC for PSP
@@ -1047,14 +1027,14 @@ fn prepare_boxed() -> Result<alloc::boxed::Box<(Loader, Arc<Pool>)>, Error> {
         PspImage::Toc(stage_failed(
             "psp-toc-open",
             fw_cap
-                .invoke(OpenToc(psp_name))
+                .invoke(OpenContainer(psp_name, check_toc))
                 .map_err(|_| Error::Revoked)?,
         )?)
     } else {
         PspImage::Asd(stage_failed(
             "psp-asd-open",
             fw_cap
-                .invoke(OpenAsd(psp_name))
+                .invoke(OpenContainer(psp_name, check_asd))
                 .map_err(|_| Error::Revoked)?,
         )?)
     };
@@ -1129,6 +1109,22 @@ fn prepare_boxed() -> Result<alloc::boxed::Box<(Loader, Arc<Pool>)>, Error> {
                 PspImage::Asd(asd) => Loader::new_psp12(gpu, cap, &pool, &firmware, asd),
             }
         })?;
+        if gpu.chip.family == crate::amdgpu::Family::Phoenix {
+            // Optional, as in `psp_dtm_initialize`.
+            let open = OpenContainer(crate::amdgpu_psp_firmware::PSP13_0_4_TA, check_applications);
+            let container = fw_cap
+                .invoke(open)
+                .map_err(|_| Error::Revoked)
+                .and_then(|result| result)
+                .and_then(|container| loader.set_applications(container));
+            if let Err(error) = container {
+                use core::fmt::Write as _;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: PSP applications not available: {error:?}"
+                );
+            }
+        }
         if let Some(set) = phoenix_set {
             stage_failed("graphics-preflight", loader.set_graphics_phoenix(set))?;
             // SAFETY: same exclusive GPU and inventory pool as the loader.

@@ -145,6 +145,8 @@ const FEC_CONFIGURATION: u32 = 0x120;
 const DPHY_PRBS_EN: u32 = 0x0000_0001;
 /// `CONNECTOR_ID_EDP`, for a PHY command's `connobj_id`.
 const CONNECTOR_EDP: u8 = 20;
+/// `setup_panel_mode`'s value for a panel with the alternate scrambler reset.
+const DP_PANEL_MODE_EDP: u32 = 1;
 /// DPCD `DP_EDP_CONFIGURATION_SET`. Bit 0 is the panel's alternate scrambler
 /// reset.
 const EDP_CONFIGURATION_SET: u32 = 0x10a;
@@ -187,8 +189,16 @@ pub trait Phy: Send {
         address: u32,
         data: &mut [u8],
     ) -> impl Future<Output = Result<(), AuxError>> + Send;
+    /// `enable_assr`: have the security processor let the encoder `backend` use
+    /// an eDP panel's scrambler reset. False if nothing does.
+    fn unlock_assr(&mut self, _backend: u8) -> impl Future<Output = bool> + Send {
+        core::future::ready(false)
+    }
 }
 impl Phy for Loader {
+    async fn unlock_assr(&mut self, backend: u8) -> bool {
+        Loader::unlock_assr(self, backend).await
+    }
     async fn command(&mut self, command: [u8; 64]) -> Result<(), Error> {
         Loader::command(self, command)
             .await
@@ -659,6 +669,11 @@ impl<I: Io, P: Phy> LinkIo for Adapter<'_, I, P> {
         self.source.disable(self.phy).await
     }
     async fn panel_mode(&mut self) -> Result<(), Error> {
+        let assr = |panel: PanelMode| panel.wanted == DP_PANEL_MODE_EDP;
+        if self.source.panel.is_some_and(assr) {
+            // `edp_set_panel_assr`. If it fails, the register shows it.
+            self.phy.unlock_assr(self.source.route.backend).await;
+        }
         self.source.setup_panel_mode()?;
         let Some(panel) = self.source.panel else {
             return Ok(());

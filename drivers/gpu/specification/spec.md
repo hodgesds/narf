@@ -17183,17 +17183,21 @@ before (four attempts and no fallback, as in Linux), the level of a panel that
 takes it over AUX (`edp_set_backlight_level_nits`), the stream, the newest
 picture, the backlight once the panel reports the picture (T7), and the dither of
 the pipe as it was. Self refresh stays off: nothing here runs the source's half
-of it. The panel gets the scrambler reset mode that DP_DPHY_INTERNAL_CTRL really holds, as
-the PSP may lock it. A link that does not train still gets the stream, as in
-Linux. A wake that fails starts again from DMCUB, three times, and then every 2 s
+of it. Before each training the PSP is asked to unlock the encoder for a panel with
+the alternate scrambler reset (`edp_set_panel_assr`, `enable_assr`): the command
+TOPOLOGY_ASSR_ENABLE to its display topology application (DTM). ASD and DTM come
+from `psp_13_0_4_ta.bin`. The PSP loads them as the last step of a boot
+(`psp_asd_initialize`, `psp_dtm_initialize`) and unloads them before the TMR
+goes. Without the file, or if the PSP refuses, the panel is told the mode that
+DP_DPHY_INTERNAL_CTRL really holds, so both ends still agree. A link that does
+not train still gets the stream, as in Linux. A wake that fails starts again from DMCUB, three times, and then every 2 s
 up to ten times beside the running system. The external stream comes back if a
 sink with the same EDID answers. If not, the held back discovery sets up what is
 there now.
 
 The PCI function is not touched. amdgpu uses neither D3 nor BACO in s0ix.
 
-LINUX-GAP: Linux also does this around s0ix on this chip, and NARF does not:
-the PSP is asked to unlock ASSR. None of the display part ran on hardware.
+None of the display part ran on hardware.
 
 S3 and S4 are refused before the hardware is touched. The entry
 without the async phase (`s2idle::suspend_to_idle`) is refused too.

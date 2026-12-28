@@ -43,11 +43,17 @@ struct Fw {
     fail_aux: bool,
     /// DPCD EDP_CONFIGURATION_SET as the panel has it.
     edp: u8,
+    /// The encoders whose scrambler reset was asked for.
+    unlocked: Vec<u8>,
 }
 impl Phy for Fw {
     async fn command(&mut self, command: [u8; 64]) -> Result<(), Error> {
         self.commands.push(command);
         Ok(())
+    }
+    async fn unlock_assr(&mut self, backend: u8) -> bool {
+        self.unlocked.push(backend);
+        true
     }
     async fn typec(&mut self, _: u8) -> Result<(bool, bool, bool), Error> {
         Ok(self.typec.unwrap_or((false, false, false)))
@@ -564,6 +570,9 @@ fn dio_panel_keeps_the_scrambler_mode_the_source_really_has() -> TestResult {
         if set != told || source.io.values[MODE] != u32::from(!locked) {
             return TestResult::Fail("panel and source disagree on the scrambler reset");
         }
+        if fw.unlocked != [1] {
+            return TestResult::Fail("the security processor was not asked");
+        }
         if fw.commands.iter().any(|command| command[14] != 20) {
             return TestResult::Fail("a PHY command does not name the eDP connector");
         }
@@ -626,6 +635,10 @@ fn dio_panel_link_keeps_its_error_correction() -> TestResult {
         } else {
             states.iter().all(|state| *state == 0)
         };
+        // This panel uses the ordinary scrambler reset.
+        if !fw.unlocked.is_empty() {
+            return TestResult::Fail("an unlock that no one needs");
+        }
         if told != on || !right {
             return TestResult::Fail("panel and source disagree on error correction");
         }
