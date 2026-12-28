@@ -3618,10 +3618,14 @@ fn smoke_abi_ioerrno_open_by_handle_at_needs_dac_read_search() -> TestResult {
             0,
             "name_to_handle_at setup failed",
         )?;
+        // The handle is looked up on the mount of this.
+        let mount = call_open(c"/abi-fhcap".as_ptr() as u64, 0)
+            .filter(|fd| *fd >= 0)
+            .ok_or("opening the mount failed")? as u64;
         let open = |handle: &[u8]| {
             call(
                 Syscall::OpenByHandleAt.raw(),
-                a2(AT_FDCWD, handle.as_ptr() as u64, 0),
+                a2(mount, handle.as_ptr() as u64, 0),
             )
         };
         let task = crate::handlers::current_task_id();

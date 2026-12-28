@@ -20,7 +20,7 @@ use super::*;
 /// NARF has one id space, the mountinfo one, so the unique id is that id
 /// plus the offset. Both are reported: `mnt_id` carries the offset form and
 /// `mnt_id_old` the raw one, which is what `/proc` shows.
-const MNT_UNIQUE_ID_OFFSET: u64 = 1 << 31;
+pub(super) const MNT_UNIQUE_ID_OFFSET: u64 = 1 << 31;
 
 /// `LSMT_ROOT` — "list from the namespace root" (`listmount` only).
 const LSMT_ROOT: u64 = u64::MAX;
