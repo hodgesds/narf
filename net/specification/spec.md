@@ -2644,8 +2644,9 @@ Data past a gap is held in `tcp::socket_buf::RecvBuf` as an ordered map of
 disjoint runs, each charged the memory it takes plus the 576 bytes of an skb's
 own structures (`SKB_TRUESIZE_OVERHEAD`). Together with the in-order data they
 stay within `sk_rcvbuf` (`RecvBuf::can_ingest`), and the same sum counts against
-`tcp_mem`. Past `sk_rcvbuf` `tcp::mem` first joins the runs that touch
-(`tcp_collapse_ofo_queue`); if that is not enough, or past `tcp_mem`, it drops the
+`tcp_mem`. Past `sk_rcvbuf` `tcp::mem` first joins the runs that touch, if an eighth
+of `sk_rcvbuf` was queued since it last did (`tp->rcv_collapse_credit`,
+`tcp_collapse_ofo_queue`); if that is not enough, or past `tcp_mem`, it drops the
 runs furthest from the gap (`tcp_prune_ofo_queue`), and no SACK block names what
 was dropped. The peer's FIN drops all of them.
 A segment for a SYN-RECEIVED child passes `tcp_check_req`'s checks first, for

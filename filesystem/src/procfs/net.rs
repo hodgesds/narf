@@ -994,7 +994,6 @@ const TCP_EXT_NAMES: &[&str] = &[
     "TCPAOKeyNotFound",
     "TCPAOGood",
     "TCPAODroppedIcmps",
-    "TCPRcvCollapseSkipped",
 ];
 
 /// The two `TcpExt` rows: every column of Linux, 0 for what NARF does not
