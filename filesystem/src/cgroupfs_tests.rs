@@ -98,9 +98,22 @@ fn write_attr(dir: &Arc<dyn DirOps>, name: &str, data: &[u8]) -> Result<(), ()> 
     }
 }
 
-/// Move a pid into `dir`'s cgroup via a cgroup.procs write.
+/// Move a pid into `dir`'s cgroup via a cgroup.procs write. No task has the pids of
+/// these tests, so a new one is first put where every process starts.
 fn attach_pid(dir: &Arc<dyn DirOps>, pid: u64) -> Result<(), ()> {
+    if !crate::cgroupfs::names_a_process(pid) {
+        crate::cgroupfs::attach_to_root(pid);
+    }
     write_attr(dir, "cgroup.procs", pid.to_string().as_bytes())
+}
+
+/// Run `body` where a pid is a process's only if a cgroup knows it. Without the
+/// process table, every number would be one.
+fn without_other_processes<R>(body: impl FnOnce() -> R) -> R {
+    fn nobody(_pid: u64) -> Option<u64> {
+        None
+    }
+    narf_scheduler::cgroup::with_process_task_resolver_for_test(nobody, body)
 }
 
 /// Run `body` with the credential of an ordinary user, [`USER_ID`], who may write
@@ -261,6 +274,10 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_procs_roundtrip);
 /// `cgroup_procs_write_start`: a kernel task bound to a CPU does not move
 /// (-EINVAL), by either file.
 fn smoke_cgroup_refuses_a_bound_kernel_task() -> TestResult {
+    without_other_processes(refuses_a_bound_kernel_task)
+}
+
+fn refuses_a_bound_kernel_task() -> TestResult {
     let root = root_dir();
     let name = "t_bound";
     let Some(Ok(child)) = poll_once(root.mkdir(name)) else {
@@ -300,6 +317,61 @@ fn smoke_cgroup_refuses_a_bound_kernel_task() -> TestResult {
 kernel_test_in!(
     "filesystem/cgroupfs",
     smoke_cgroup_refuses_a_bound_kernel_task
+);
+
+/// `cgroup_procs_write_start`: a number that no process has is `ESRCH`, also in the
+/// first pid namespace, and leaves nobody in the cgroup; what no pid can be is
+/// `EINVAL`. The files that take 0 or 1 are `ERANGE` for another number.
+fn smoke_cgroup_write_of_a_pid_that_nobody_has() -> TestResult {
+    without_other_processes(write_of_a_pid_that_nobody_has)
+}
+
+fn write_of_a_pid_that_nobody_has() -> TestResult {
+    let root = root_dir();
+    let name = "t_nobody";
+    let Some(Ok(child)) = poll_once(root.mkdir(name)) else {
+        return TestResult::Fail("mkdir failed");
+    };
+    let write = |file: &str, text: &str| {
+        let file = child.lookup(file)?;
+        poll_once(file.write(0, text.as_bytes()))?.err()
+    };
+    let nobody = (2_000_000_000u64..2_000_001_000)
+        .find(|&pid| !crate::cgroupfs::names_a_process(pid))
+        .map(|pid| pid.to_string());
+    let result = (|| {
+        let nobody = nobody.ok_or("a thousand pids are all taken")?;
+        for file in ["cgroup.procs", "cgroup.threads"] {
+            if write(file, &nobody) != Some(FsError::NoSuchProcess) {
+                return Err("a pid that nobody has was not ESRCH");
+            }
+            for text in ["-1", " ", "one", "2147483648", "0x"] {
+                if write(file, text) != Some(FsError::InvalidData) {
+                    return Err("what is no pid was not EINVAL");
+                }
+            }
+        }
+        if read_attr(&child, "cgroup.events").is_none_or(|text| !text.contains("populated 0")) {
+            return Err("a pid that nobody has is in the cgroup");
+        }
+        for file in ["cgroup.freeze", "cgroup.kill", "cgroup.max.depth"] {
+            if write(file, "-1") != Some(FsError::OutOfRange)
+                || write(file, "x") != Some(FsError::InvalidData)
+            {
+                return Err("a number out of range was not ERANGE");
+            }
+        }
+        Ok(())
+    })();
+    let _ = poll_once(root.rmdir(name));
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_write_of_a_pid_that_nobody_has
 );
 
 // ── 4. cgroup.events populated tracking ─────────────────────────────

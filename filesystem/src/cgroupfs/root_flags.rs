@@ -19,10 +19,13 @@
 //!   the delegatable ones (`cgroup_file_write`), and `cgroup.procs` /
 //!   `cgroup.threads` refuse to move a process from or to a cgroup outside
 //!   the writer's namespace with `ENOENT` (`cgroup_procs_write_permission`).
-//! - `favordynmods`: in Linux, trades fork/exit cost for moves that do not wait
-//!   for a grace period (`cgroup_threadgroup_rwsem`). A move never waits for one
-//!   here (see `threadgroup.rs`), so it is recorded and shown and there is
-//!   nothing to trade.
+//! - `favordynmods`: the option of Linux v6.17, where one
+//!   `cgroup_threadgroup_rwsem` serves the system: it trades fork/exit cost for
+//!   moves that do not wait for a grace period (`cgroup_favor_dynmods`). The lock
+//!   here is one too, and a move never waits for a grace period (see
+//!   `threadgroup.rs`), so the option is recorded and shown, and moves are fast
+//!   with it and without. `cgroup_favordynmods=` on the kernel command line sets
+//!   it for every mount.
 //! - `memory_recursiveprot`: recursive `memory.min` / `memory.low`
 //!   protection. LINUX-GAP: NARF stores those protections but does not act
 //!   on them (no per-cgroup reclaim, see `memory.rs`), so the flag is
@@ -83,11 +86,26 @@ fn caller_in_initial_ns() -> bool {
         .is_none_or(|pid| Arc::ptr_eq(&cgroup_namespace_of(pid), &initial_cgroup_namespace()))
 }
 
+/// `cgroup_favordynmods=<bool>` on the kernel command line `args`
+/// (`have_favordynmods`): what every mount and remount begins with. The last one
+/// that is a boolean counts.
+fn favored_at_boot(args: &narf_boot::KernelCmdline<'_>) -> u32 {
+    let favored = (args.values("cgroup_favordynmods"))
+        .filter_map(|value| crate::sysfs::kstrtobool(value.as_bytes()).ok())
+        .last();
+    if favored == Some(true) {
+        FAVOR_DYNMODS
+    } else {
+        0
+    }
+}
+
 /// `apply_cgroup_root_flags`: a mount or remount from the initial cgroup
 /// namespace replaces the flags; from any other namespace it changes
 /// nothing.
 pub fn apply(flags: u32) {
     if caller_in_initial_ns() {
+        let flags = flags | favored_at_boot(&narf_boot::args());
         ROOT_FLAGS.store(flags, Ordering::Release);
     }
 }
@@ -214,6 +232,14 @@ fn smoke_cgroup2_root_flags() -> narf_kernel_test::TestResult {
     __set_flags_for_test(saved);
     if shown != ",nsdelegate,memory_recursiveprot" {
         return TestResult::Fail("cgroup_show_options order or spelling differs");
+    }
+    let at_boot = |line| favored_at_boot(&narf_boot::KernelCmdline::new(line));
+    if at_boot("quiet cgroup_favordynmods=on") != FAVOR_DYNMODS
+        || at_boot("cgroup_favordynmods=1 cgroup_favordynmods=maybe") != FAVOR_DYNMODS
+        || at_boot("cgroup_favordynmods=true cgroup_favordynmods=0") != 0
+        || at_boot("quiet") != 0
+    {
+        return TestResult::Fail("cgroup_favordynmods= is not the default of a mount");
     }
     if features() != "nsdelegate\nfavordynmods\nmemory_recursiveprot\n"
         || !delegate().starts_with("cgroup.procs\ncgroup.threads\ncgroup.subtree_control\n")

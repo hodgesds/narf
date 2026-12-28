@@ -2367,11 +2367,8 @@ fn parse_max(text: &str) -> Result<Option<u64>, FsError> {
     if t == "max" {
         Ok(None)
     } else {
-        let value = t.parse::<u64>().map_err(|_| FsError::InvalidData)?;
         // Linux stores both limits as non-negative `int` values.
-        if value > i32::MAX as u64 {
-            return Err(FsError::InvalidData);
-        }
+        let value = u64::try_from(parse_int(t)?).map_err(|_| FsError::OutOfRange)?;
         Ok(Some(value))
     }
 }
@@ -2409,29 +2406,53 @@ fn thread_subtree_members(cg: &Arc<Cgroup>, out: &mut BTreeSet<u64>) {
     }
 }
 
-/// Parse a `cgroup.procs` / `cgroup.threads` write into an outer id. `0`
-/// names the writer itself (`caller`); any other id is in the WRITER's pid
-/// namespace and is translated to the outer id cgroup membership keys on.
-/// An id invisible in the writer's namespace is rejected.
-fn parse_writer_id(text: &str, caller: impl FnOnce() -> Option<u64>) -> Result<u64, FsError> {
-    let id: u64 = text.trim().parse().map_err(|_| FsError::InvalidData)?;
-    if id == 0 {
-        caller().ok_or(FsError::InvalidData)
+/// Linux `cgroup_procs_write_start`: the task that a write to `cgroup.procs` or
+/// `cgroup.threads` names, as the outer id that membership is kept by. `0` is the
+/// writer itself (`caller`), any other number a pid in the writer's namespace:
+/// `ESRCH` in every namespace if nobody has it, and `EINVAL` if it is not a
+/// number that a pid can be. A process that has exited counts until it is reaped.
+///
+/// A kernel task whose CPUs are the kernel's decision (`PF_NO_SETAFFINITY`), one
+/// bound to a CPU or a workqueue worker, does not leave the root cgroup, where a
+/// cpuset could not confine it (`EINVAL`). Kernel tasks have no pid and are known
+/// by their scheduler id only, so an id that names a process or a thread of one is
+/// not looked up as such.
+fn named_task(text: &str, caller: impl FnOnce() -> Option<u64>) -> Result<u64, FsError> {
+    let text = text.trim();
+    if crate::fsopts::kstrtoint(text, 0) == Some(0) {
+        return caller().ok_or(FsError::InvalidData);
+    }
+    let number = crate::fsopts::kstrtou64(text, 0).ok_or(FsError::InvalidData)?;
+    let id = resolve_pid(number);
+    if let Some(id) = id.filter(|&id| names_a_process(id) || is_exiting(id)) {
+        return Ok(id);
+    }
+    let is_bound = |id| narf_scheduler::task_affinity_is_bound(narf_scheduler::TaskId(id));
+    if i32::try_from(number).is_err() || id.is_some_and(is_bound) {
+        Err(FsError::InvalidData)
     } else {
-        resolve_pid(id).ok_or(FsError::InvalidData)
+        Err(FsError::NoSuchProcess)
     }
 }
 
-/// Linux `cgroup_procs_write_start`: a kernel task whose CPUs are the kernel's
-/// decision (`PF_NO_SETAFFINITY`), one bound to a CPU or a workqueue worker,
-/// does not leave the root cgroup, where a cpuset could not confine it. Kernel
-/// tasks are known by their scheduler id only, so an id that names a process or
-/// a thread of one is not looked up as such.
-fn refuse_bound_kernel_task(id: u64) -> Result<(), FsError> {
-    if narf_scheduler::task_affinity_is_bound(narf_scheduler::TaskId(id)) && !names_a_process(id) {
-        Err(FsError::InvalidData)
-    } else {
-        Ok(())
+/// `kstrtoint(strstrip(buf), 0, &value)`: `ERANGE` for a number that no `int`
+/// holds, `EINVAL` for what is no number.
+fn parse_int(text: &str) -> Result<i32, FsError> {
+    let text = text.trim();
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    match crate::fsopts::kstrtoint(text, 0) {
+        Some(value) => Ok(value),
+        None if crate::fsopts::kstrtou64(digits, 0).is_some() => Err(FsError::OutOfRange),
+        None => Err(FsError::InvalidData),
+    }
+}
+
+/// The value of a file that takes 0 or 1; another number is `ERANGE`.
+fn parse_switch(text: &str) -> Result<bool, FsError> {
+    match parse_int(text)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(FsError::OutOfRange),
     }
 }
 
@@ -2454,8 +2475,7 @@ fn write_thread(dst: &Arc<Cgroup>, tid: u64, mover: &Mover) -> Result<(), FsErro
     let tgid = if leader {
         tid
     } else {
-        // A tid with no recorded process is treated as a lone leader, as a
-        // `cgroup.procs` write of an unplaced pid is.
+        // A process that is in no cgroup yet: `tid` is its leader's.
         THREAD_TGID.lock().get(&tid).copied().unwrap_or(tid)
     };
     move_from_where_it_is(|| {
@@ -2569,16 +2589,16 @@ fn render_core(cg: &Arc<Cgroup>, f: CoreFile) -> String {
 
 fn store_core(cg: &Arc<Cgroup>, f: CoreFile, buf: &[u8], mover: &Mover) -> Result<usize, FsError> {
     let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
-    // `cgroup_kn_lock_live`: nothing moves into a cgroup that `rmdir` removed.
-    if matches!(f, CoreFile::Procs | CoreFile::Threads) && !cg.is_online() {
+    // `kernfs_get_active`: a file that is still open does nothing any more once
+    // `rmdir` removed its cgroup.
+    if !cg.is_online() {
         return Err(FsError::NoDevice);
     }
     match f {
         CoreFile::Procs => {
             // Linux: writing "0" moves the writing process itself — the
             // form systemd's cg_attach uses to place PID 1.
-            let id = parse_writer_id(text, caller_pid)?;
-            refuse_bound_kernel_task(id)?;
+            let id = named_task(text, caller_pid)?;
             // A non-leader tid names its whole thread group, as Linux's
             // `cgroup_procs_write_start` takes `group_leader`.
             let pid = THREAD_TGID.lock().get(&id).copied().unwrap_or(id);
@@ -2587,13 +2607,12 @@ fn store_core(cg: &Arc<Cgroup>, f: CoreFile, buf: &[u8], mover: &Mover) -> Resul
         }
         CoreFile::Threads => {
             // "0" names the writing thread.
-            let tid = parse_writer_id(text, || {
+            let tid = named_task(text, || {
                 Some(crate::procfs::current_tid())
                     .filter(|&tid| tid != 0)
                     .and_then(resolve_pid)
                     .or_else(caller_pid)
             })?;
-            refuse_bound_kernel_task(tid)?;
             write_thread(cg, tid, mover)?;
             Ok(buf.len())
         }
@@ -2602,24 +2621,18 @@ fn store_core(cg: &Arc<Cgroup>, f: CoreFile, buf: &[u8], mover: &Mover) -> Resul
             Ok(buf.len())
         }
         CoreFile::Freeze => {
-            let want = match text.trim() {
-                "0" => false,
-                "1" => true,
-                _ => return Err(FsError::InvalidData),
-            };
-            set_frozen(cg, want);
+            set_frozen(cg, parse_switch(text)?);
             Ok(buf.len())
         }
         CoreFile::Kill => {
+            if !parse_switch(text)? {
+                return Err(FsError::OutOfRange);
+            }
             if cg.is_threaded() {
                 return Err(FsError::Unsupported);
             }
-            if text.trim() == "1" {
-                kill_subtree(cg);
-                Ok(buf.len())
-            } else {
-                Err(FsError::InvalidData)
-            }
+            kill_subtree(cg);
+            Ok(buf.len())
         }
         CoreFile::Type => {
             if text.trim() == "threaded" {
@@ -2639,11 +2652,7 @@ fn store_core(cg: &Arc<Cgroup>, f: CoreFile, buf: &[u8], mover: &Mover) -> Resul
         }
         #[cfg(feature = "cgroup-psi")]
         CoreFile::Pressure => {
-            let want = match text.trim() {
-                "0" => false,
-                "1" => true,
-                _ => return Err(FsError::InvalidData),
-            };
+            let want = parse_switch(text)?;
             if cg.psi_enabled.swap(want, Ordering::AcqRel) != want {
                 psi::republish_subtree(cg);
             }
@@ -3243,6 +3252,9 @@ impl FileOps for CgroupAttrFile {
         };
         let opener = self.opener.clone().unwrap_or_else(Mover::current);
         Box::pin(async move {
+            if buf.is_empty() {
+                return Ok(0);
+            }
             root_flags::check_file_write(opener.ns(), &self.cg, name)?;
             // The other controllers keep their settings consistent themselves.
             let _one_at_a_time = match &self.kind {

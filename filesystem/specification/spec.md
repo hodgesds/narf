@@ -2300,7 +2300,11 @@ descriptor still shows it: a move into it and a `mkdir` in it are `ENODEV`. A
 `EAGAIN` (`cgroup_check_hierarchy_limits`). A move that
 fails leaves the task charged where it was. No controller refuses a move, as in
 Linux: `pids.current` may pass `pids.max` that way. Moving a task that exits
-meanwhile is `ESRCH`.
+meanwhile is `ESRCH`. So is, in every pid namespace, a number that no process
+has; `0` is the writer itself, and what no pid can be is `EINVAL`. `cgroup.freeze`,
+`cgroup.kill`, `cgroup.pressure` and the two `cgroup.max` files take a number as
+`kstrtoint` reads it and are `ERANGE` for one they have no meaning for. A file of a
+removed cgroup that is still open is `ENODEV`.
 
 A `cgroup2` mount made in a cgroup namespace (`CgroupFs::for_mounter`) starts
 at the namespace's root; `CgroupFs::new` is the whole hierarchy. Which cgroup
@@ -2318,8 +2322,10 @@ opened inside a cgroup namespace gets `EPERM` for a write to any of its namespac
 root's files but `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control`,
 `memory.oom.group` and `memory.reclaim`, and `ENOENT` moving a process whose
 source or destination cgroup is outside its namespace. `favordynmods` and
-`memory_recursiveprot` are recorded and shown only (no move waits for a grace
-period; `memory.min`/`memory.low` are not enforced). `/sys/kernel/cgroup/delegate` and
+`memory_recursiveprot` are recorded and shown only (`cgroup_threadgroup_rwsem` is
+one lock, as in Linux v6.17, and no move waits for a grace
+period; `memory.min`/`memory.low` are not enforced). `cgroup_favordynmods=` on the
+kernel command line sets `favordynmods` for every mount. `/sys/kernel/cgroup/delegate` and
 `features` list the delegatable files and the accepted options.
 
 A new cgroup's directory and interface files belong to who made it

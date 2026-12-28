@@ -30,7 +30,8 @@
 //! A change of one thread happens often and a move seldom, so a change counts
 //! itself on its own CPU alone, as with Linux's per-CPU semaphore. A move looks
 //! at the count of every CPU. It waits for no grace period, which is what the
-//! mount option `favordynmods` saves on Linux. A move lets the changes that wait
+//! mount option `favordynmods` saves on Linux v6.17, where this lock is one for the
+//! system as well (`cgroup_favor_dynmods`). A move lets the changes that wait
 //! go first, so many moves in a row keep nobody from a fork or an exit.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
