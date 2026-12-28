@@ -979,6 +979,7 @@ impl<T: ?Sized> TcbArc<T> {
             // `get_mut` on another CPU has the count locked while
             // it looks whether it has the only reference.
             if cur == WEAK_LOCKED {
+                crate::sync::service_masked_spin();
                 core::hint::spin_loop();
                 cur = weak.load(Ordering::Relaxed);
                 continue;
@@ -1023,18 +1024,22 @@ impl<T: ?Sized> TcbArc<T> {
     fn is_unique(this: &mut Self) -> bool {
         // SAFETY: this strong ref keeps the inner block alive.
         let inner = unsafe { this.ptr.as_ref() };
-        // Pairs with the Release of a dropped weak ref.
-        if inner
-            .weak
-            .compare_exchange(1, WEAK_LOCKED, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            return false;
-        }
-        // Pairs with the Release of a dropped strong ref.
-        let unique = inner.strong.load(Ordering::Acquire) == 1;
-        inner.weak.store(1, Ordering::Release);
-        unique
+        // An interrupt here that takes a weak ref through another
+        // strong one would wait for the count it interrupted.
+        crate::sync::without_interrupts(|| {
+            // Pairs with the Release of a dropped weak ref.
+            if inner
+                .weak
+                .compare_exchange(1, WEAK_LOCKED, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                return false;
+            }
+            // Pairs with the Release of a dropped strong ref.
+            let unique = inner.strong.load(Ordering::Acquire) == 1;
+            inner.weak.store(1, Ordering::Release);
+            unique
+        })
     }
     pub fn get_mut(this: &mut Self) -> Option<&mut T> {
         if Self::is_unique(this) {
