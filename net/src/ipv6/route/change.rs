@@ -249,7 +249,7 @@ fn on_link(g: &Fib6, gateway: &[u8; 16], oif: Option<&str>) -> Option<Option<Str
 impl Route {
     /// `fib6_add_rt2node` for a route that is there already: it ends when the same one that
     /// comes now does, unless it has no end.
-    fn end_with(&mut self, new: &Self) {
+    pub(super) fn end_with(&mut self, new: &Self) {
         if self.valid_deadline_ns != 0 {
             self.valid_deadline_ns = new.valid_deadline_ns;
         }

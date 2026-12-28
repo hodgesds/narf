@@ -4,10 +4,8 @@
 
 //! Router advertisements (`ndisc_router_discovery`, net/ipv6/ndisc.c, and
 //! `addrconf_prefix_rcv`, net/ipv6/addrconf.c of v6.17): what a device takes from them,
-//! as its `accept_ra_*` say.
-//!
-//! LINUX-GAP: route information options (RFC 4191 §2.3, `accept_ra_rt_info_*`) and
-//! RTM_NEWNDUSEROPT for the options that are a program's.
+//! as its `accept_ra_*` say. Programs hear of the options that are for them
+//! ([`nduseropt`]).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -16,11 +14,13 @@ use narf_lib::sysctl::ipv6::{self as sysctl, device_in, Key};
 
 use super::route::{self, Route};
 use super::{addrs, conf, ndp};
-use crate::netlink_route::inet6_link;
+use crate::netlink_route::{inet6_link, nduseropt};
 use crate::pkt_ipv6::{
     self, iter_nd_options, ICMPV6_ROUTER_ADVERTISEMENT, ND_OPT_PREFIX_INFORMATION,
     ND_OPT_SOURCE_LINK_LAYER_ADDR,
 };
+
+mod route_info;
 
 const SECOND_NS: u64 = 1_000_000_000;
 
@@ -106,6 +106,14 @@ pub fn on_ra_in(
     if !ndp::is_link_local(&src_addr) {
         return None;
     }
+    // `ndisc_parse_options`: a message with an option that does not end within it, or has
+    // the length 0, says nothing.
+    let whole: usize = iter_nd_options(&body[16..])
+        .map(|opt| opt.data.len() + 2)
+        .sum();
+    if whole != body.len() - 16 {
+        return None;
+    }
     let sll = ndp::lladdr_option(&body[16..], ND_OPT_SOURCE_LINK_LAYER_ADDR).ok()?;
     let listens = sysctl::accept_ra(iface);
     let mut changed = false;
@@ -130,6 +138,13 @@ pub fn on_ra_in(
         mtu: None,
         sllao: sll.is_some(),
     };
+    if route_info::takes_any(net_ns_id, iface, &src_addr) {
+        for opt in iter_nd_options(&body[16..]) {
+            if opt.typ == route_info::ND_OPT_ROUTE_INFO {
+                let _ = route_info::received(net_ns_id, iface, src_addr, opt.data, now_ns);
+            }
+        }
+    }
     let takes_prefixes = device_in(net_ns_id, iface, Key::AcceptRaPinfo) != 0;
     for opt in iter_nd_options(&body[16..]) {
         match opt.typ {
@@ -154,6 +169,9 @@ pub fn on_ra_in(
         if device_in(net_ns_id, iface, Key::AcceptRaMtu) != 0 {
             changed |= conf::set_router_mtu(net_ns_id, iface, mtu);
         }
+    }
+    for opt in iter_nd_options(&body[16..]) {
+        nduseropt::notify(net_ns_id, iface, &src_addr, &opt);
     }
     if changed {
         inet6_link::notify(net_ns_id, iface);

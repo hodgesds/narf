@@ -59,6 +59,7 @@ use crate::prefix_trie::{At, PrefixTrie};
 use crate::route::{refusal, refused, NoRoute, TABLE_LOCAL, TABLE_MAIN};
 
 mod change;
+mod info;
 mod query;
 
 #[cfg(any(test, feature = "kernel-test"))]
@@ -68,6 +69,7 @@ pub(crate) use change::{
     add_own_in, delete_in, device_of_in, gateway_device_in, groups_from, insert_in,
     own_prefix_route_in, Group, RouteKey,
 };
+pub(crate) use info::learn_info_in;
 pub(crate) use query::taken_in;
 
 /// Next-hop classification.
@@ -115,8 +117,8 @@ pub const PREF_HIGH: u8 = 1;
 /// `ICMPV6_ROUTER_PREF_LOW`.
 pub const PREF_LOW: u8 = 3;
 
-/// The default routers, and as many on-link prefixes, one interface keeps
-/// from Router Advertisements at least. It is `max_addresses`' default: an
+/// The default routers, as many on-link prefixes and as many prefixes behind routers, one
+/// interface keeps from Router Advertisements at least. It is `max_addresses`' default: an
 /// interface takes an address from no more prefixes than that, and one that
 /// may have more addresses keeps more of these ([`learned_limit`]).
 ///
@@ -124,9 +126,12 @@ pub const PREF_LOW: u8 = 3;
 /// advertise as many as it likes.
 pub const MAX_LEARNED: usize = 16;
 
-/// `rtr_probe_interval`: a router that did not answer is asked again after a
-/// minute, if a packet would have gone to it.
-const ROUTER_PROBE_NS: u64 = 60_000_000_000;
+/// `router_probe_interval` of `iface`: how long after it left a question unanswered a
+/// router is asked again, if a packet would have gone to it.
+fn router_probe_ns(net_ns_id: u64, iface: &str) -> u64 {
+    let seconds = sysctl::device_in(net_ns_id, iface, sysctl::Key::RtrProbeInterval);
+    u64::try_from(seconds).unwrap_or(0) * 1_000_000_000
+}
 
 #[derive(Clone, Debug)]
 struct NamespacedRoute {
@@ -530,8 +535,8 @@ fn remove_from(
     routes.len() != before
 }
 
-/// How many default routers, and on-link prefixes, `iface` keeps from
-/// advertisements: as many as it takes addresses (`max_addresses`, where 0 is
+/// How many default routers, on-link prefixes, and prefixes behind routers `iface` keeps
+/// from advertisements: as many as it takes addresses (`max_addresses`, where 0 is
 /// no limit), and never less than [`MAX_LEARNED`].
 fn learned_limit(iface: &str) -> usize {
     match usize::try_from(sysctl::max_addresses(iface)) {
@@ -585,7 +590,7 @@ pub(crate) fn learn_in(net_ns_id: u64, route: Route) -> bool {
             .filter(|r| {
                 r.learned
                     && r.route.iface == route.iface
-                    && r.route.gateway.is_some() == route.gateway.is_some()
+                    && info::kind(&r.route) == info::kind(&route)
             })
             .count();
         if held >= limit {
@@ -1169,7 +1174,8 @@ fn find_rr_leaf(
                 continue;
             }
             if let (Some(ask), Some(since)) = (ask.as_deref_mut(), r.silent_since) {
-                if now_ns.saturating_sub(since) >= ROUTER_PROBE_NS {
+                let wait_ns = router_probe_ns(r.net_ns_id, &r.route.iface);
+                if now_ns.saturating_sub(since) >= wait_ns {
                     r.silent_since = Some(now_ns);
                     r.ask = true;
                     *ask = true;
@@ -1540,7 +1546,7 @@ mod silent_router_tests {
     use super::*;
 
     /// `rt6_probe`: a router that did not answer is asked again when a packet
-    /// would have gone to it, once a minute.
+    /// would have gone to it, once a minute or as often as `router_probe_interval` says.
     fn smoke_v6_silent_router_is_asked_again() -> TestResult {
         const NS: u64 = 1;
         const SINCE: u64 = 5;
@@ -1555,20 +1561,30 @@ mod silent_router_tests {
             pref: PREF_MEDIUM,
         };
         let mut routes = [NamespacedRoute::new(NS, route, true)];
-        routes[0].silent_since = Some(SINCE);
-        for (now, due) in [
-            (SINCE + ROUTER_PROBE_NS - 1, false),
-            (SINCE + ROUTER_PROBE_NS, true),
-            (SINCE + ROUTER_PROBE_NS + 1, false),
-        ] {
-            let mut ask = false;
-            let found = find_rr_leaf(&mut routes, Oif::Any, now, Some(&mut ask));
-            if found.is_some() {
-                return TestResult::Fail("a silent router counted as one that answers");
+        let mut asked_after = |wait_ns: u64| {
+            routes[0].silent_since = Some(SINCE);
+            for (now, due) in [
+                (SINCE + wait_ns - 1, false),
+                (SINCE + wait_ns, true),
+                (SINCE + wait_ns + 1, false),
+            ] {
+                let mut ask = false;
+                let found = find_rr_leaf(&mut routes, Oif::Any, now, Some(&mut ask));
+                if found.is_some() {
+                    return Err("a silent router counted as one that answers");
+                }
+                if ask != due || core::mem::take(&mut routes[0].ask) != due {
+                    return Err("a silent router is not asked again when it should be");
+                }
             }
-            if ask != due || core::mem::take(&mut routes[0].ask) != due {
-                return TestResult::Fail("a silent router is not asked again once a minute");
-            }
+            Ok(())
+        };
+        let minute = asked_after(60_000_000_000);
+        sysctl::set_device_in(NS, "v6-ask", sysctl::Key::RtrProbeInterval, 5);
+        let as_set = asked_after(5_000_000_000);
+        sysctl::forget_device_conf("v6-ask");
+        if let Err(why) = minute.and(as_set) {
+            return TestResult::Fail(why);
         }
         if find_rr_leaf(&mut routes, Oif::Any, SINCE, None) != Some(0) {
             return TestResult::Fail("the only router is not used");

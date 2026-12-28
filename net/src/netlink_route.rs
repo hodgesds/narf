@@ -4649,6 +4649,8 @@ pub(crate) mod inet6_link;
 #[path = "netlink_route/link_ops.rs"]
 pub mod link_ops;
 mod multipath;
+#[path = "netlink_route/nduseropt.rs"]
+pub(crate) mod nduseropt;
 #[path = "netlink_route/netconf.rs"]
 pub mod netconf;
 mod next_hop;

@@ -10,11 +10,12 @@ use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sysctl::ipv6::{self as sysctl, Key};
 use narf_scheduler::narf_time::monotonic_ns;
 
 use crate::iface;
 use crate::ipv6::addrs::{self, AddrState, Ifa6Config, Ipv6IfAddr};
-use crate::ipv6::route;
+use crate::ipv6::{ndp, route};
 use crate::netlink_route::{self as rt, addrlabel, ReplyOptions, AF_INET6};
 
 type Outcome = Result<(), &'static str>;
@@ -350,8 +351,7 @@ fn a_source_is_chosen_by_the_preferences() -> TestResult {
         if [0, PUBLIC, TMP].map(source) != [Some(public), Some(public), Some(temporary)] {
             return Err("the preferences do not choose between public and temporary");
         }
-        let key = narf_lib::sysctl::ipv6::Key::UseTempaddr;
-        narf_lib::sysctl::ipv6::set_device_in(net, "v6src-a", key, 2);
+        set_conf(net, "v6src-a", Key::UseTempaddr, 2);
         if [0, PUBLIC, TMP].map(source) != [Some(temporary), Some(public), Some(temporary)] {
             return Err("the preferences do not come before use_tempaddr");
         }
@@ -672,3 +672,177 @@ fn an_address_with_an_end_waits_for_its_device() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_addr", an_address_with_an_end_waits_for_its_device);
+
+/// Run `body` with a device `name` of the namespace that is up, has the link-local address
+/// fe80::1 and makes none itself.
+fn with_link(
+    net_ns_id: u64,
+    name: &str,
+    body: impl FnOnce(u64, &str, u32) -> Outcome,
+) -> TestResult {
+    with_devices(net_ns_id, [name], |net, [dev]| {
+        set_conf(net, name, Key::AddrGenMode, sysctl::GEN_MODE_NONE);
+        set_conf(net, name, Key::Autoconf, 0);
+        iface::set_link_state(name, true);
+        give(net, name, address("fe80::1"), false);
+        body(net, name, dev)
+    })
+}
+
+fn set_conf(net: u64, iface: &str, key: Key, v: i32) {
+    sysctl::set_device_in(net, iface, key, v);
+}
+
+/// A router advertisement without a default route that has `options`.
+fn advertisement(options: &[Vec<u8>]) -> Vec<u8> {
+    crate::pkt_ipv6::router_advertisement(64, 0, 0, 0, 0, &options.concat())
+}
+
+/// A Route Information option (RFC 4191 §2.3) with room for `room` bytes of the prefix.
+fn route_info(prefix: &str, len: u8, room: usize, pref: u8, lifetime_s: u32) -> Vec<u8> {
+    let mut option = alloc::vec![24, (1 + room / 8) as u8, len, pref << 3];
+    option.extend_from_slice(&lifetime_s.to_be_bytes());
+    option.extend_from_slice(&address(prefix)[..room]);
+    option
+}
+
+/// `ndisc_router_discovery`, `rt6_route_rcv`: a Route Information option makes, changes and
+/// ends a route through the router, as far as `accept_ra_rt_info_{min,max}_plen`,
+/// `accept_ra_rtr_pref` and `accept_ra_min_lft` let it. A device keeps a bounded number.
+fn a_router_says_which_prefixes_are_behind_it() -> TestResult {
+    const NET: u64 = 0x7636_0028;
+    with_link(NET, "v6ri-a", |net, name, _| {
+        let router = address("fe80::9");
+        let now = monotonic_ns();
+        let hear = |options: &[Vec<u8>]| {
+            let body = advertisement(options);
+            let _ = ndp::on_ra_in(net, name, router, &body, now);
+        };
+        // The preference and the end of the route to 2001:db8:80::/48, in seconds.
+        let route = || {
+            let routes = route::list_prefix_in(net, &address("2001:db8:80::"), 48);
+            let of_router = |r: &&route::Route| r.gateway == Some(router) && r.iface == name;
+            let found = routes.iter().find(of_router)?;
+            let kind = (found.metric, found.protocol);
+            let ends = found.valid_deadline_ns.saturating_sub(now) / SECOND_NS;
+            (kind == (1024, route::RTPROT_RA)).then_some((found.pref, ends))
+        };
+        let info = |pref: u8, lifetime_s: u32| {
+            // The bits behind the prefix do not count.
+            route_info("2001:db8:80:ffff::", 48, 8, pref, lifetime_s)
+        };
+        hear(&[info(1, 600)]);
+        if route().is_some() {
+            return Err("a route was taken although accept_ra_rt_info_max_plen is 0");
+        }
+        set_conf(net, name, Key::AcceptRaRtInfoMaxPlen, 64);
+        let messages = told(net, || hear(&[info(1, 600)]));
+        if route() != Some((route::PREF_HIGH, 600)) {
+            return Err("a Route Information option made no route");
+        }
+        let prefix = address("2001:db8:80::");
+        if kinds_with(&messages, &prefix) != [rt::RTM_NEWROUTE] {
+            return Err("nobody was told of the route");
+        }
+        let messages = told(net, || hear(&[info(3, u32::MAX)]));
+        if route() != Some((route::PREF_LOW, 0)) || !kinds_with(&messages, &prefix).is_empty() {
+            return Err("the route did not take another preference and end silently");
+        }
+        // The reserved preference, one that is too long for its option, and one that ends
+        // before `accept_ra_min_lft`.
+        set_conf(net, name, Key::AcceptRaMinLft, 100);
+        hear(&[
+            info(2, 600),
+            info(1, 99),
+            route_info("2001:db8:81::", 64, 0, 0, 600),
+        ]);
+        let other = route::list_prefix_in(net, &address("2001:db8:81::"), 64);
+        if route() != Some((route::PREF_LOW, 0)) || !other.is_empty() {
+            return Err("an option that says nothing changed a route");
+        }
+        for (key, off, on) in [
+            (Key::AcceptRaRtInfoMinPlen, 49, 0),
+            (Key::AcceptRaRtrPref, 0, 1),
+        ] {
+            set_conf(net, name, key, off);
+            hear(&[info(0, 0)]);
+            if route().is_none() {
+                return Err("a device took an option that its settings leave out");
+            }
+            set_conf(net, name, key, on);
+        }
+        let messages = told(net, || hear(&[info(0, 0)]));
+        if route().is_some() || kinds_with(&messages, &prefix) != [rt::RTM_DELROUTE] {
+            return Err("the lifetime 0 did not end the route");
+        }
+        // No prefix at all: the router is a default router, with the usual metric.
+        hear(&[route_info("::", 0, 0, 1, 600)]);
+        let defaults = route::list_prefix_in(net, &[0; 16], 0);
+        if !matches!(&defaults[..], [r] if r.gateway == Some(router) && r.pref == 1) {
+            return Err("an option without a prefix made no default route");
+        }
+        let many: Vec<Vec<u8>> = (0..40)
+            .map(|n| route_info(&alloc::format!("2001:db8:{n:x}::"), 48, 8, 0, 600))
+            .collect();
+        hear(&many);
+        let held = route::list_all_in(net);
+        let behind = held.iter().filter(|r| r.prefix_len == 48).count();
+        if behind != route::MAX_LEARNED {
+            return Err("a router made as many routes as it liked");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_addr", a_router_says_which_prefixes_are_behind_it);
+
+/// `ndisc_ra_useropt`: programs hear of each option that is for them as it was, with the
+/// device and the router, and of nothing where the device does not listen to routers.
+/// `ndisc_parse_options`: a message with a broken option says nothing.
+fn programs_hear_of_the_options_for_them() -> TestResult {
+    const NET: u64 = 0x7636_0029;
+    const RTM_NEWNDUSEROPT: u16 = 68;
+    with_link(NET, "v6uo-a", |net, name, dev| {
+        let router = address("fe80::9");
+        let mut servers = alloc::vec![25, 3, 0, 0, 0, 0, 0x0e, 0x10];
+        servers.extend_from_slice(&address("2001:db8::53"));
+        let mtu = alloc::vec![5, 1, 0, 0, 0, 0, 5, 0xdc];
+        let pref64 = alloc::vec![38, 2, 0, 8, 0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0];
+        let portal = alloc::vec![37, 1, b'h', b't', b't', b'p', b':', 0];
+        let hear = |options: &[Vec<u8>]| {
+            let body = advertisement(options);
+            let messages = told(net, || {
+                let _ = ndp::on_ra_in(net, name, router, &body, monotonic_ns());
+            });
+            let ours = |m: &Vec<u8>| kind_of(m) == RTM_NEWNDUSEROPT;
+            messages.into_iter().filter(ours).collect::<Vec<_>>()
+        };
+        let options = [servers.clone(), mtu, pref64.clone(), portal.clone()];
+        let messages = hear(&options);
+        let shown: Vec<&[u8]> = messages
+            .iter()
+            .filter_map(|m| m.get(32..32 + usize::from(u16::from_ne_bytes([m[18], m[19]]))))
+            .collect();
+        if shown != [&servers[..], &pref64[..], &portal[..]] {
+            return Err("programs do not hear of the options for them as they were");
+        }
+        // `struct nduseroptmsg`: AF_INET6, the device, and a router advertisement.
+        let from_router = |m: &Vec<u8>| {
+            m[16] == AF_INET6
+                && m[20..24] == dev.to_ne_bytes()
+                && m[24..26] == [134, 0]
+                && attr(m, 16 + usize::from(m[18]), 1) == Some(&router[..])
+        };
+        if !messages.iter().all(from_router) {
+            return Err("a message has not the device or the router");
+        }
+        if !hear(&[servers.clone(), alloc::vec![31, 0, 0, 0, 0, 0, 0, 0]]).is_empty() {
+            return Err("a message with an option of the length 0 was taken");
+        }
+        set_conf(net, name, Key::AcceptRa, 0);
+        if !hear(&options).is_empty() {
+            return Err("programs hear of what the device does not listen to");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_addr", programs_hear_of_the_options_for_them);

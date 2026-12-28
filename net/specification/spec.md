@@ -5262,7 +5262,7 @@ References (public-only, all IETF documents):
 - Routes from Router Advertisements stand beside configured ones; a
   configured route to the same prefix and interface replaces them until the
   next advertisement. An interface keeps `net.ipv6.conf.<dev>.max_addresses`
-  default routers and as many on-link prefixes (never less than
+  default routers, as many on-link prefixes and as many prefixes behind routers (never less than
   `route::MAX_LEARNED` = 16; 0 is no limit), each until its lifetime ends;
   lifetime 0 removes it, and so does a Neighbor Advertisement of the router
   without the Router flag (`route::clean_tohost_in`).
@@ -5271,8 +5271,8 @@ References (public-only, all IETF documents):
   first (`find_rr_leaf`); an expired route does not count. On a host, a route
   whose router did not answer three solicitations (`route::neighbours_failed`)
   is used only while no other route covers the destination, not even a less
-  specific one; the router is asked again at most once a minute
-  (`rt6_probe`).
+  specific one; the router is asked again at most every `router_probe_interval` seconds
+  (60, `rt6_probe`).
 - The settings of a device are `narf_lib::sysctl::ipv6`'s (`Key`, with the
   numbers of DEVCONF_*), for `all`, `default` and each device of each network
   namespace; a write goes through `ipv6::conf::write`, which does what belongs to
@@ -5293,7 +5293,17 @@ References (public-only, all IETF documents):
 - An advertisement (`ipv6::ra`) gives a device whose `accept_ra` is 2, or 1 while it
   is no router, what the `accept_ra_*` let it: a default route with
   `ra_defrtr_metric`, the hop limit, the MTU of IPv6, the times of neighbours, on-link
-  prefixes and addresses. RTNLGRP_IPV6_IFINFO, _PREFIX and _ROUTE tell of them.
+  prefixes and addresses. RTNLGRP_IPV6_IFINFO, _PREFIX and _ROUTE tell of them. One with an
+  option that does not end within it is dropped (`ndisc_parse_options`).
+- A Route Information option (RFC 4191 §2.3, `ipv6::ra::route_info`, `rt6_route_rcv`) makes
+  a route to its prefix through the router, with metric 1024 and its preference, changes
+  the preference and the end of one that is there, and with lifetime 0 ends it; without a
+  prefix it is a default route. `accept_ra_rtr_pref` must be on, the length of the prefix be
+  within `accept_ra_rt_info_min_plen` and `_max_plen` (0 at first: no such route), and
+  the lifetime be `accept_ra_min_lft` at least.
+- RTNLGRP_ND_USEROPT hears of the options that are for programs (RTM_NEWNDUSEROPT,
+  `netlink_route::nduseropt`): prefixes, name servers and search lists, 6CO, the captive
+  portal and PREF64, each as it was, with the device and the router.
 - SLAAC stops at `net.ipv6.conf.<dev>.max_addresses` addresses
   (16) and refreshes the lifetimes of those it has
   (RFC 4862 §5.5.3 e, `ra_honor_pio_life`). An address with
