@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 use super::*;
-use alloc::{boxed::Box, collections::BTreeMap};
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc};
 use core::{
     future::Future,
     pin::Pin,
@@ -11,6 +11,7 @@ use core::{
     task::{Context, Poll},
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
 
 struct Card(u16);
 impl crate::drm_registry::DrmCard for Card {

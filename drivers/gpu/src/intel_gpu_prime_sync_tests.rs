@@ -13,6 +13,7 @@ use core::{
 };
 use narf_filesystem::{dma_buf::*, DrmFence, InstallFdError, IoctlContext};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 
 struct Cpu {
     bytes: SharedRegistryLock<[u8; 32]>,
@@ -333,7 +334,7 @@ impl DrmFence for Race {
             self.object
                 .upgrade()
                 .unwrap()
-                .import_fences(vec![self.inserted.clone()], true);
+                .import_fences(vec![CompletionFence::as_drm_fence(&self.inserted)], true);
         }
         false
     }
@@ -345,7 +346,7 @@ fn smoke_intel_prime_racing_import_invalidates_cpu_and_all_object_gpu_admission(
     let b = object();
     let object = object();
     let race = Arc::new(Race {
-        object: Arc::downgrade(&object),
+        object: narf_lib::tcb_arena::TcbArc::downgrade(&object),
         armed: AtomicBool::new(false),
         inserted: narf_lib::tcb_arena::TcbArc::new(CompletionFence::new()),
     });
@@ -378,7 +379,7 @@ fn smoke_intel_prime_mapping_and_shared_fences_outlive_handles_and_descriptors()
     let importer = GemState::new();
     let imported = importer.import(&object).unwrap();
     let mapping = file.mmap_backing(0, PAGE as usize).unwrap();
-    let weak = Arc::downgrade(&object);
+    let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
     let foreign = Foreign::new(&object, 95, 1);
     let raw: Arc<dyn DrmFence> = foreign.clone();
     let cpu = Cpu::new();
@@ -431,7 +432,7 @@ fn smoke_intel_prime_foreign_import_mmap_maps_exporter_pages_under_cpu_sync() ->
     let (owner, within) = importer
         .mapping_object(offset + PAGE, PAGE as usize)
         .unwrap();
-    assert!(Arc::ptr_eq(&owner, &exporter) && within == PAGE);
+    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(&owner, &exporter) && within == PAGE);
     // dma_buf_mmap: pgoff + vma_pages beyond the buffer is -EINVAL.
     assert_eq!(
         importer

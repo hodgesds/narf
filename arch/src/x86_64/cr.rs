@@ -39,6 +39,13 @@ use narf_lib::percpu::MAX_CPUS;
 #[unsafe(no_mangle)]
 pub static NARF_X86_CACHED_CR4: AtomicU64 = AtomicU64::new(0);
 
+/// Non-zero once RDTSCP is known to exist, so the NMI entry may execute it
+/// to read TSC_AUX. Zero keeps every NMI on the CS rule. Defined here, not
+/// in frame, because arch entry assembly references it by symbol and
+/// arch-only links (fuzz targets) must resolve it.
+#[unsafe(no_mangle)]
+pub static NARF_X86_NMI_GS_READY: AtomicU64 = AtomicU64::new(0);
+
 /// Per-CPU CR4 snapshots, maintained by [`write_cr4`] on the executing
 /// CPU. Entry assembly indexes this by TSC_AUX; Rust code that needs
 /// the exact executing CPU's value uses [`cached_cr4`].

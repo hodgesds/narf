@@ -43,7 +43,7 @@ fn fixture(family: Gen12Platform) -> (MockPlatform, ModeState, queue::Queue, Wor
         q,
         worker,
         Cpu::new(),
-        Events::new(SharedRegistryLock::new(Default::default())),
+        Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default())),
     )
 }
 fn gamma(profile: Profile, variant: bool) -> Vec<u8> {

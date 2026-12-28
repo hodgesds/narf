@@ -8,6 +8,7 @@
 use super::*;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 
 /// A fence the test signals by hand: an in-flight job, a clear, or a move
 /// fence.
@@ -358,7 +359,10 @@ fn user_fence_in_vram_is_written_at_its_own_address() -> TestResult {
         let Ok((_, object)) = fx.make(domains, flags) else {
             return TestResult::Fail("VRAM buffer");
         };
-        let buffer = crate::amdgpu_gart::FenceBuffer::new(object.mapping(), 0x20);
+        let buffer = crate::amdgpu_gart::FenceBuffer::new(
+            crate::amdgpu_gem::GemObject::mapping(&object),
+            0x20,
+        );
         let Ok(writes) = crate::amdgpu_gart::writes(CARD, Some(&buffer), 3) else {
             return TestResult::Fail("a VRAM buffer needs no window");
         };
@@ -746,7 +750,7 @@ fn lookup_promotion_does_not_misplace_no_cpu_access() -> TestResult {
         return TestResult::Fail("sync relocate did not refuse the NO_CPU_ACCESS copy");
     }
     let looked_up = fx.state.object(handle).unwrap();
-    if !looked_up.system() || !Arc::ptr_eq(&looked_up, &object) {
+    if !looked_up.system() || !narf_lib::tcb_arena::TcbArc::ptr_eq(&looked_up, &object) {
         return TestResult::Fail("lookup promotion misplaced the NO_CPU_ACCESS buffer");
     }
     TestResult::Pass

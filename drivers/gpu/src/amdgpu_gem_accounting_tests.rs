@@ -86,7 +86,7 @@ fn accounting_names_the_heap_its_holders_and_its_pins() -> TestResult {
     if b.import(&a1).is_err() {
         return TestResult::Fail("import");
     }
-    let Ok(pin) = a1.pin_scanout() else {
+    let Ok(pin) = crate::amdgpu_gem::GemObject::pin_scanout(&a1) else {
         return TestResult::Fail("pin");
     };
 
@@ -188,7 +188,7 @@ fn full_heap_falls_back_to_system_pages_or_is_refused_and_counted() -> TestResul
         if object.system() {
             return TestResult::Fail("fill landed outside VRAM");
         }
-        match object.pin_scanout() {
+        match crate::amdgpu_gem::GemObject::pin_scanout(&object) {
             Ok(pin) => pins.push(pin),
             Err(_) => return TestResult::Fail("pin"),
         }
@@ -325,7 +325,9 @@ fn a_failure_is_reported_with_the_placement_gate_released() -> TestResult {
     // to system pages.
     let mut pins = Vec::new();
     for _ in 0..2 {
-        match create(&state, 1, vram, 0).and_then(|object| object.pin_scanout()) {
+        match create(&state, 1, vram, 0)
+            .and_then(|object| crate::amdgpu_gem::GemObject::pin_scanout(&object))
+        {
             Ok(pin) => pins.push(pin),
             Err(_) => return TestResult::Fail("fill"),
         }

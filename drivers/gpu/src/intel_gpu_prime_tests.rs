@@ -86,14 +86,19 @@ fn smoke_xe_prime_peer_vram_maps_lmem_bar_bus_addresses_and_pins() -> TestResult
         }]
     );
     // The bus address is the BAR frame a CPU mmap of the same BO uses.
-    let view = object.backing(0, 4096).unwrap();
+    let view = crate::intel_gpu_gem::GemObject::backing(&object, 0, 4096).unwrap();
     assert_eq!(view.frames[0], bus);
     drop(view);
     // The pin keeps VRAM: no eviction, and the suspend drain frees nothing.
     assert!(object.is_vram() && object.externally_pinned() && peer.pinned());
     assert!(!object.is_evictable(true));
     assert_eq!(
-        block_on_spin(object.evict_to_system(backend.as_ref(), epoch, true)),
+        block_on_spin(crate::intel_gpu_gem::GemObject::evict_to_system(
+            &object,
+            backend.as_ref(),
+            epoch,
+            true
+        )),
         Err(FsError::Busy)
     );
     assert_eq!(
@@ -150,7 +155,12 @@ fn smoke_xe_prime_peer_vram_maps_lmem_bar_bus_addresses_and_pins() -> TestResult
     drop(importer);
     assert!(!object.externally_pinned());
     assert_eq!(
-        block_on_spin(object.evict_to_system(backend.as_ref(), epoch, true)),
+        block_on_spin(crate::intel_gpu_gem::GemObject::evict_to_system(
+            &object,
+            backend.as_ref(),
+            epoch,
+            true
+        )),
         Ok(BO)
     );
     let mut back = alloc::vec![0; BO as usize];
@@ -211,18 +221,22 @@ fn smoke_xe_prime_import_without_p2p_migrates_to_system_and_binds() -> TestResul
     // pages; the import has no kernel CPU access of its own.
     let offset = importer.gem.mmap_offset(imported_handle).unwrap();
     let (owner, within) = importer.gem.mapping_object(offset, 4096).unwrap();
-    assert!(Arc::ptr_eq(&owner, &object) && within == 0);
+    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(&owner, &object) && within == 0);
     drop(owner);
     assert_eq!(imported.read(0, &mut [0]), Err(FsError::Unsupported));
     assert_eq!(imported.write(0, &[0]), Err(FsError::Unsupported));
-    assert_eq!(imported.backing(0, 4096).err(), Some(FsError::Unsupported));
+    assert_eq!(
+        crate::intel_gpu_gem::GemObject::backing(&imported, 0, 4096).err(),
+        Some(FsError::Unsupported)
+    );
     assert!(!imported.can_migrate_to_system());
     // A reimport of the same buffer is the same handle; a re-export names the
     // original buffer and card.
     assert_eq!(importer.gem.imported_handle(&object), Some(imported_handle));
     assert!(imported
         .prime_origin()
-        .is_some_and(|(card, origin)| card == EXPORTER_CARD && Arc::ptr_eq(&origin, &object)));
+        .is_some_and(|(card, origin)| card == EXPORTER_CARD
+            && narf_lib::tcb_arena::TcbArc::ptr_eq(&origin, &object)));
 
     // VM_BIND validates the import: pin-on-map migrates the exporter to
     // system memory through the eviction copy, then maps its pages.
@@ -251,7 +265,13 @@ fn smoke_xe_prime_import_without_p2p_migrates_to_system_and_binds() -> TestResul
     assert_eq!(back, pattern(5));
     // The pin refuses exec's re-migration (xe_bo_migrate -EBUSY on a pinned BO).
     assert_eq!(
-        block_on_spin(object.migrate_to_vram(backend.as_ref(), &pool, true, epoch)),
+        block_on_spin(crate::intel_gpu_gem::GemObject::migrate_to_vram(
+            &object,
+            backend.as_ref(),
+            &pool,
+            true,
+            epoch
+        )),
         Err(FsError::Busy)
     );
 
@@ -260,7 +280,13 @@ fn smoke_xe_prime_import_without_p2p_migrates_to_system_and_binds() -> TestResul
     drop(importer);
     assert!(!object.externally_pinned());
     assert_eq!(
-        block_on_spin(object.migrate_to_vram(backend.as_ref(), &pool, true, epoch)),
+        block_on_spin(crate::intel_gpu_gem::GemObject::migrate_to_vram(
+            &object,
+            backend.as_ref(),
+            &pool,
+            true,
+            epoch
+        )),
         Ok(())
     );
     assert!(object.is_vram());
@@ -335,7 +361,12 @@ fn smoke_xe_prime_pinned_and_vram_only_refusals() -> TestResult {
     // The placement list decides, not the current placement: evicted to
     // system memory, the VRAM-only object still refuses a host attachment.
     assert_eq!(
-        block_on_spin(only.evict_to_system(backend.as_ref(), epoch, false)),
+        block_on_spin(crate::intel_gpu_gem::GemObject::evict_to_system(
+            &only,
+            backend.as_ref(),
+            epoch,
+            false
+        )),
         Ok(BO)
     );
     assert_eq!(host_attach(&only).err(), Some(FsError::Unsupported));
@@ -470,7 +501,12 @@ fn smoke_xe_prime_move_notify_invalidates_and_rebinds_dynamic_import() -> TestRe
     // VRAM pressure evicts the export. The importer is notified before the
     // move: its binding has no pages, not the freed VRAM.
     assert_eq!(
-        block_on_spin(object.evict_to_system(backend.as_ref(), epoch, false)),
+        block_on_spin(crate::intel_gpu_gem::GemObject::evict_to_system(
+            &object,
+            backend.as_ref(),
+            epoch,
+            false
+        )),
         Ok(BO)
     );
     assert!(!object.is_vram());
@@ -492,7 +528,13 @@ fn smoke_xe_prime_move_notify_invalidates_and_rebinds_dynamic_import() -> TestRe
     // The exporter migrates it back (its exec's re-migration): notified
     // again, and a VM_BIND of the same range rebinds the new BAR pages.
     assert_eq!(
-        block_on_spin(object.migrate_to_vram(backend.as_ref(), &pool, true, epoch)),
+        block_on_spin(crate::intel_gpu_gem::GemObject::migrate_to_vram(
+            &object,
+            backend.as_ref(),
+            &pool,
+            true,
+            epoch
+        )),
         Ok(())
     );
     assert!(object.is_vram() && !imported.import_mapped());
@@ -518,7 +560,12 @@ fn smoke_xe_prime_move_notify_invalidates_and_rebinds_dynamic_import() -> TestRe
 
     // A move the importer has not mapped since makes exec map again first.
     assert_eq!(
-        block_on_spin(object.evict_to_system(backend.as_ref(), epoch, false)),
+        block_on_spin(crate::intel_gpu_gem::GemObject::evict_to_system(
+            &object,
+            backend.as_ref(),
+            epoch,
+            false
+        )),
         Ok(BO)
     );
     exec_import(&importer, &info, &user, queue);
@@ -601,7 +648,13 @@ fn smoke_xe_prime_dynamic_host_import_follows_exporter_migration() -> TestResult
     // Unpinned, the export may go back to VRAM (a static attachment's pin
     // refuses this with -EBUSY); the importer is notified.
     assert_eq!(
-        block_on_spin(object.migrate_to_vram(backend.as_ref(), &pool, true, epoch)),
+        block_on_spin(crate::intel_gpu_gem::GemObject::migrate_to_vram(
+            &object,
+            backend.as_ref(),
+            &pool,
+            true,
+            epoch
+        )),
         Ok(())
     );
     assert!(object.is_vram() && !imported.import_mapped());
@@ -671,13 +724,23 @@ fn smoke_xe_prime_foreign_import_mmap_maps_exporter_bar_and_holds_placement() ->
     // The alias is the exporter's: no eviction while it is mapped.
     assert!(!object.is_evictable(false));
     assert_eq!(
-        block_on_spin(object.evict_to_system(backend.as_ref(), epoch, false)),
+        block_on_spin(crate::intel_gpu_gem::GemObject::evict_to_system(
+            &object,
+            backend.as_ref(),
+            epoch,
+            false
+        )),
         Err(FsError::Busy)
     );
     assert!(object.is_vram());
     drop(view);
     assert_eq!(
-        block_on_spin(object.evict_to_system(backend.as_ref(), epoch, false)),
+        block_on_spin(crate::intel_gpu_gem::GemObject::evict_to_system(
+            &object,
+            backend.as_ref(),
+            epoch,
+            false
+        )),
         Ok(BO)
     );
     // After the move the same offset maps the exporter's system pages.
@@ -772,7 +835,10 @@ fn smoke_xe_prime_pinned_vram_export_survives_suspend_in_place() -> TestResult {
     // no eviction.
     assert_eq!(object.read(0, &mut [0]), Err(FsError::WouldBlock));
     assert_eq!(object.write(0, &[0]), Err(FsError::WouldBlock));
-    assert_eq!(object.backing(0, 4096).err(), Some(FsError::WouldBlock));
+    assert_eq!(
+        crate::intel_gpu_gem::GemObject::backing(&object, 0, 4096).err(),
+        Some(FsError::WouldBlock)
+    );
     assert!(!object.is_evictable(true));
 
     // S3 loses LMEM: poison the fixture aperture behind the object.
@@ -844,9 +910,11 @@ fn smoke_xe_prime_pinned_vram_export_survives_suspend_in_place() -> TestResult {
     // Identity-mode peer BAR imports keep their existing masked direct
     // resource addresses while requester owners pin the exporter placement.
     // No CPU pointer is derived from the private DMA view.
-    let direct = imported
-        .map_system_for_device(&narf_io::DmaDevice::coherent())
-        .unwrap();
+    let direct = crate::intel_gpu_gem::GemObject::map_system_for_device(
+        &imported,
+        &narf_io::DmaDevice::coherent(),
+    )
+    .unwrap();
     assert_eq!(direct.dma_addr(0), Some(bus));
     assert_eq!(direct.page_count() as u64 * 4096, BO);
     drop(direct);
