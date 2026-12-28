@@ -7714,8 +7714,9 @@ fn reset_prepare(
     };
     let name = ns::controller_name(instance);
     let mut wait = pm_drain_wait(&name);
-    match suspend_slot(slot, cap, SHUTDOWN_DRAIN_TIMEOUT_MS, &mut wait) {
-        SlotSuspend::Suspended(_) => {
+    // Without a `PciDevPm` it is shut down, never left in a low power state.
+    match suspend_slot(slot, cap, None, SHUTDOWN_DRAIN_TIMEOUT_MS, &mut wait) {
+        SlotSuspend::Suspended(_) | SlotSuspend::LowPower => {
             RESET_PREPARED.lock().push(instance);
             Ok(())
         }

@@ -1402,10 +1402,8 @@ fn smoke_hid_generic_reset_resume() -> TestResult {
         rig.wire.0.lock().set.clear();
         rig.hid.reset_resume();
         settle();
-        check(
-            rig.wire.0.lock().set == [[0u8, 1]],
-            "the multiplier is set again",
-        )
+        let set = rig.wire.0.lock().set.clone();
+        check(set == [[0u8, 1]], "the multiplier is set again")
     })
 }
 kernel_test_in!("drivers/input/hid_generic", smoke_hid_generic_reset_resume);
