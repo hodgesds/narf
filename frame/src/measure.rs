@@ -183,6 +183,26 @@ pub fn sha256(data: &[u8]) -> [u8; SHA256_DIGEST_SIZE] {
     h.finalize()
 }
 
+/// How much of a measured object is hashed before the other tasks of the CPU
+/// get their turn.
+const HASH_PIECE: usize = 64 * 1024;
+
+/// [`sha256`] for a task: an initramfs of some hundred megabytes keeps a CPU
+/// busy for seconds in an emulator, so the hash gives way after each piece.
+/// Linux `ima_calc_file_hash_tfm` hashes a file by the page, where the task can
+/// be preempted.
+async fn sha256_in_pieces(data: &[u8]) -> [u8; SHA256_DIGEST_SIZE] {
+    let mut hash = Sha256::new();
+    let mut pieces = data.chunks(HASH_PIECE).peekable();
+    while let Some(piece) = pieces.next() {
+        hash.update(piece);
+        if pieces.peek().is_some() {
+            narf_scheduler::yield_now().await;
+        }
+    }
+    hash.finalize()
+}
+
 /// Apply the PCR-extend formula in software:
 ///
 /// ```text
@@ -656,7 +676,7 @@ pub async fn measure_with_type(
     label: &'static str,
     data: &[u8],
 ) -> Result<(), TpmError> {
-    let digest = sha256(data);
+    let digest = sha256_in_pieces(data).await;
     record(pcr, event_type, label, &digest, data.len() as u64);
 
     // Shadow first, hardware second. This way a panic between the two
@@ -1042,6 +1062,42 @@ fn smoke_measure_sha256_known_vector() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("frame/measure", smoke_measure_sha256_known_vector);
+
+/// The hash of a large object gives way between its pieces and has the value
+/// of the hash in one go. That of a small one ends in its first poll.
+fn smoke_measure_hash_gives_way() -> TestResult {
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+    let mut data = alloc::vec![0u8; 3 * HASH_PIECE + 5];
+    for (at, byte) in data.iter_mut().enumerate() {
+        *byte = (at % 251) as u8;
+    }
+    for (len, turns) in [
+        (0, 0),
+        (5, 0),
+        (HASH_PIECE, 0),
+        (HASH_PIECE + 1, 1),
+        (data.len(), 3),
+    ] {
+        let mut hash = Box::pin(sha256_in_pieces(&data[..len]));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut gave_way = 0;
+        let digest = loop {
+            match hash.as_mut().poll(&mut cx) {
+                Poll::Ready(digest) => break digest,
+                Poll::Pending => gave_way += 1,
+            }
+        };
+        if digest != sha256(&data[..len]) {
+            return TestResult::Fail("the hash in pieces has another value");
+        }
+        if gave_way != turns {
+            return TestResult::Fail("the hash did not give way between its pieces");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("frame/measure", smoke_measure_hash_gives_way);
 
 fn smoke_measure_pcr_extend_chain() -> TestResult {
     // Two extends starting from zero: PCR_1 := SHA(0^32 || D1);
