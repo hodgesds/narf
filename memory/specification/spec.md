@@ -3173,20 +3173,37 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
 - `GlobalAlloc` invokes its selected backend exactly once. On failure it
   publishes a bounded per-node reclaim request, wakes kswapd, and returns null;
   it never invokes a shrinker, sleeps, or retries while its caller may hold an
-  arbitrary kernel lock. In IRQ context it is magazine-only
-  (`try_alloc_atomic`, null on a miss): the full backend path takes central
-  locks, grows through the buddy, and can enter reclaim, each of which can
-  spin on a lock the interrupted context holds. Inside a domain scope the
-  atomic path pops that domain's central list under a try-lock instead of
-  the shared magazine; one reserve page per `(domain, class)` is pre-grown
-  when domains become ready and refilled by the maintenance drain (reclaim
-  keeps the reserve floor), so a cold domain's first gated allocation —
-  which may not grow, since mapping the window page takes `pt_lock` —
-  succeeds from the reserve rather than failing with memory plentiful.
-  An IRQ-context free parks in
-  the magazine or queues on the freeing CPU's bounded deferred-free ring
-  (overflow leaks, counted), completed by the executor maintenance drain —
-  never inline, where a large/domain free would unmap under `pt_lock`.
+  arbitrary kernel lock.
+- **GFP_ATOMIC equivalent (non-blocking allocation).** Flags are
+  `context::Gfp` (= `AllocFlags`): `KERNEL` (sleepable, may reclaim),
+  `NOFS`/`NOIO` (ambient `MemallocScope` restrictions), `ATOMIC`
+  (never blocks), composable via `union`; `MemallocScope::atomic()`
+  installs the atomic restriction for a synchronous section. Entry
+  points: `slab::alloc_gfp` / `alloc_shared_gfp` (fallible),
+  `slab::try_alloc_atomic` / `try_alloc_shared_atomic`,
+  `frame::alloc_pages_gfp` / `try_alloc_pages_atomic[_zoned]`.
+  Atomic guarantees: no sleeping, reclaim, compaction, writeback,
+  deferred-drain waits, shootdown waits, or lock acquisition that can
+  spin on a holder the caller interrupted — per-CPU magazines,
+  central/domain lists under try-locks, and pre-grown reserves only,
+  all bounded work. Reserves (sleepable allocations may not draw
+  them; maintenance drain refills in sleepable context): one page per
+  `(domain, class)` plus one pre-mapped large block per order 1..=3
+  per own-slab domain (charged to that domain, carved/popped under
+  owner rights), one central page per shared size class, and shared
+  large blocks orders 1..=4 counts [4,2,1,1]; frame allocations draw
+  the atomic watermark headroom under a zone try-lock. Exhaustion is
+  a fallible `None`/`NoMemory`; an infallible `Box`/`Vec` panics only
+  on true reserve exhaustion. Backstop: the global allocator and
+  `slab::alloc[_shared]` auto-route IRQ/spinlock-held (or explicit
+  atomic-scope) callers onto the atomic form whether or not flags
+  were spelled — no silent blocking anywhere in the tree. Atomic
+  frees park in the magazine/reserve or queue on the freeing CPU's
+  bounded deferred-free ring (overflow leaks, counted), completed by
+  the executor maintenance drain — never inline, where a large/domain
+  free would unmap under `pt_lock`. DMA coherent allocation remains
+  sleepable claim/install; `try_alloc_pages_atomic_zoned` is the
+  bounded atomic building block under it.
 - Direct (inline) reclaim is context-gated
   (`context::inline_reclaim_unsafe`: IRQ context, a spinlock held — plain
   locks counted, since they leave IRQs on — or, on x86_64, IRQs masked;

@@ -637,8 +637,10 @@ unsafe impl GlobalAlloc for BumpAllocator {
             // skips initialization.
             None => return core::ptr::null_mut(),
         };
-        if narf_lib::context::in_irq() {
-            // IRQ context: atomic-only (shared magazine, or the
+        if crate::context::is_atomic_context() {
+            // GFP_ATOMIC context (IRQ, spinlock held, or explicit
+            // atomic scope): atomic-only (shared magazine/central
+            // reserve, or the
             // current domain's pre-grown central reserve). The full
             // backend path takes central locks, grows through the
             // buddy, and can enter
@@ -646,8 +648,11 @@ unsafe impl GlobalAlloc for BumpAllocator {
             // context holds (the `pt_lock` -> alloc -> reclaim ->
             // domain-unmap cycle is the concrete instance). A
             // atomic miss returns null and publishes background
-            // reclaim; it never retries, grows, or reports through
-            // the console from IRQ context.
+            // reclaim; it never retries, grows, blocks on a lock, or
+            // reports through the console from atomic context. This
+            // is the backstop for every Box/Vec allocated under a
+            // spinlock anywhere in the tree: no caller sweep can be
+            // complete enough to replace it.
             return match backend.try_alloc_atomic(layout) {
                 // A misaligned magazine block leaks and reads as a
                 // miss, exactly as on the sleepable path.
@@ -691,8 +696,8 @@ unsafe impl GlobalAlloc for BumpAllocator {
             // silent leak is the least-bad outcome.
             None => return,
         };
-        if narf_lib::context::in_irq() {
-            // IRQ context: magazine push or defer. The full dealloc
+        if crate::context::is_atomic_context() {
+            // Atomic context: magazine/reserve push or defer. The full dealloc
             // takes central locks and, for large/domain blocks,
             // unmaps and frees frames — locks the interrupted
             // context may hold. What cannot park in the magazine
@@ -703,17 +708,6 @@ unsafe impl GlobalAlloc for BumpAllocator {
             if unsafe { backend.try_dealloc_atomic(ptr, layout) }.is_err() {
                 defer_irq_free(ptr, layout);
             }
-            return;
-        }
-        if crate::slab::dealloc_needs_sleepable(ptr, layout) && crate::context::may_hold_spinlock()
-        {
-            // Spinlock-held free of a large/domain/quarantine block:
-            // completing it inline can unmap under `pt_lock` or take
-            // the registry/owner locks against the holder. Defer to
-            // the maintenance drain, exactly as an IRQ free defers.
-            // Small shared frees skip this check's cost and complete
-            // inline — they touch only magazine/central state.
-            defer_irq_free(ptr, layout);
             return;
         }
         // SAFETY: caller asserts the pointer/layout pair came from

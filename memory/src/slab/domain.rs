@@ -1033,6 +1033,11 @@ pub fn alloc_in_domain(layout: Layout, domain: DomainId) -> Result<NonNull<u8>, 
     let need = layout.size().max(layout.align()).max(MIN_BLOCK);
     match class_for(need) {
         Some(c) => alloc_class(domain, c),
+        // Large gated allocations draw the pre-mapped large reserve;
+        // mapping a fresh window page would take `pt_lock`.
+        None if crate::context::inline_reclaim_unsafe() => {
+            try_alloc_large_atomic(layout, domain).ok_or(SlabError::NoMemory)
+        }
         None => alloc_large(domain, layout),
     }
 }
@@ -1430,7 +1435,158 @@ pub fn refill_atomic_reserve() {
                 }
             }
         }
+        refill_large_reserve(domain);
     }
+}
+
+/// Large atomic reserve: one pre-mapped block per order 1..=3
+/// (8/16/32 KiB) per domain, parked in these slots (0 = empty).
+/// Footprint is charged at refill; usage is charged only when an
+/// atomic allocation pops the block, so a parked reserve does not
+/// eat the domain's live-usage quota. 14 domains x 56 KiB worst case.
+const LARGE_RESERVE_ORDERS: usize = 3;
+static LARGE_RESERVE: [IrqSafeSpinLock<[usize; LARGE_RESERVE_ORDERS]>; N_DOMAINS] =
+    [const { IrqSafeSpinLock::new([0; LARGE_RESERVE_ORDERS]) }; N_DOMAINS];
+
+fn refill_large_reserve(domain: DomainId) {
+    let d = usize::from(domain.raw()) % N_DOMAINS;
+    for i in 0..LARGE_RESERVE_ORDERS {
+        if LARGE_RESERVE[d].lock()[i] != 0 {
+            continue;
+        }
+        let order = (i + 1) as u8;
+        let bytes = (1usize << order) * PAGE_SIZE_USIZE;
+        let Ok(layout) = Layout::from_size_align(bytes, PAGE_SIZE_USIZE) else {
+            continue;
+        };
+        let Ok(ptr) = alloc_large(domain, layout) else {
+            continue;
+        };
+        // Parked: footprint stays charged, usage/live do not.
+        uncharge_usage(domain, bytes);
+        state(domain).live_objects.fetch_sub(1, Ordering::Relaxed);
+        let mut slots = LARGE_RESERVE[d].lock();
+        if slots[i] == 0 {
+            slots[i] = ptr.as_ptr() as usize;
+        } else {
+            drop(slots);
+            // Raced refill won; return ours through the normal free
+            // (re-charge first so its uncharge balances).
+            charge_usage_over_limit(domain, bytes);
+            state(domain).live_objects.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: just allocated above with `layout`, freed once.
+            unsafe { dealloc_large(ptr, layout) };
+        }
+    }
+}
+
+/// Pop a pre-mapped large reserve block for `layout`. Try-lock only;
+/// `None` on an empty/contended slot or quota refusal (maintenance
+/// refill is armed either way).
+fn try_alloc_large_atomic(layout: Layout, domain: DomainId) -> Option<NonNull<u8>> {
+    let n_pages = layout.size().div_ceil(PAGE_SIZE_USIZE);
+    let order = pages_to_order(n_pages).ok()?;
+    if order == 0 || order as usize > LARGE_RESERVE_ORDERS {
+        state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+        return None;
+    }
+    let d = usize::from(domain.raw()) % N_DOMAINS;
+    let bytes = (1usize << order) * PAGE_SIZE_USIZE;
+    let ptr = {
+        let mut slots = LARGE_RESERVE[d].try_lock()?;
+        let slot = &mut slots[order as usize - 1];
+        if *slot == 0 {
+            state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+            return None;
+        }
+        if !charge_usage(domain, bytes) {
+            state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+            return None;
+        }
+        let ptr = *slot;
+        *slot = 0;
+        ptr
+    };
+    let st = state(domain);
+    st.live_objects.fetch_add(1, Ordering::Relaxed);
+    st.allocs.fetch_add(1, Ordering::Relaxed);
+    st.wants_reclaim.store(true, Ordering::Relaxed);
+    // SAFETY: parked reserve block, page-aligned window VA, exclusively
+    // popped under the slot lock.
+    Some(unsafe { NonNull::new_unchecked(ptr as *mut u8) })
+}
+
+/// GFP_ATOMIC domain allocation: pop the pre-grown reserve/central
+/// list (small) or the pre-mapped large reserve, under try-locks and
+/// owner rights. Never grows, maps, reclaims, or spins on a lock a
+/// holder this context interrupted may own. `None` is exhaustion /
+/// contention; the maintenance drain refills.
+pub fn try_alloc_atomic(layout: Layout, domain: DomainId) -> Option<NonNull<u8>> {
+    if phase() != BootstrapPhase::Ready || layout.align() > PAGE_SIZE_USIZE {
+        return None;
+    }
+    let need = layout.size().max(layout.align()).max(MIN_BLOCK);
+    match class_for(need) {
+        Some(c) => {
+            if !charge_usage(domain, class_size(c)) {
+                state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+                return None;
+            }
+            match pop_central(domain, c, true) {
+                Some(p) => Some(p),
+                None => {
+                    uncharge_usage(domain, class_size(c));
+                    state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+                    None
+                }
+            }
+        }
+        None => try_alloc_large_atomic(layout, domain),
+    }
+}
+
+/// GFP_ATOMIC domain free (small classes): push back onto the owner's
+/// central list under a try-lock and owner rights, replenishing the
+/// reserve. `false` = contended; caller defers the free. Large frees
+/// unmap (shootdowns) and always defer to sleepable context.
+///
+/// # Safety
+/// Same contract as [`dealloc_in_domain`]; `domain`/`c` are the
+/// block's owner and class.
+pub unsafe fn try_dealloc_atomic(ptr: NonNull<u8>, domain: DomainId, c: usize) -> bool {
+    let d = usize::from(domain.raw()) % N_DOMAINS;
+    let class = &DOMAIN_CLASSES[d][c];
+    let blk = ptr.cast::<FreeBlock>();
+    let pushed = with_owner_rights(domain, || {
+        let Some(mut g) = class.head.try_lock() else {
+            return false;
+        };
+        // SAFETY: caller owns the block being freed; word 1 is in bounds.
+        unsafe {
+            let w1 = canary_word(blk).read();
+            if canary_matches(blk, w1) && g.frames.contains(blk) {
+                panic!(
+                    "domain slab: double free of block {:p} (domain {}, class {} B)",
+                    blk.as_ptr(),
+                    d,
+                    class_size(c),
+                );
+            }
+            canary_arm(blk);
+            // SAFETY: exclusively owned free block; class lock held.
+            g.push_back(blk);
+        }
+        class.central_free.fetch_add(1, Ordering::Relaxed);
+        true
+    });
+    if !pushed {
+        return false;
+    }
+    let st = state(domain);
+    st.live_objects.fetch_sub(1, Ordering::Relaxed);
+    st.frees.fetch_add(1, Ordering::Relaxed);
+    uncharge_usage(domain, class_size(c));
+    true
 }
 
 /// Owning `(domain, class)` of a slab block, from its frame record.

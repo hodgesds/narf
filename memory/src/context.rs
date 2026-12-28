@@ -179,6 +179,13 @@ pub struct AllocFlags(u32);
 impl AllocFlags {
     /// No restriction: may enter filesystem reclaim (Linux `GFP_KERNEL`).
     pub const NONE: Self = Self(0);
+    /// Linux `GFP_KERNEL`: sleepable, may reclaim. Alias of [`Self::NONE`]
+    /// so call sites can spell the GFP pair symmetrically.
+    pub const KERNEL: Self = Self::NONE;
+    /// Linux `GFP_NOFS`. Alias of [`Self::NO_FS`].
+    pub const NOFS: Self = Self::NO_FS;
+    /// Linux `GFP_NOIO`. Alias of [`Self::NO_IO`].
+    pub const NOIO: Self = Self::NO_IO;
     /// Must not enter filesystem reclaim (`GFP_NOFS`): the caller holds a
     /// filesystem lock reclaim would need.
     pub const NO_FS: Self = Self(1 << 0);
@@ -203,6 +210,12 @@ impl AllocFlags {
     #[inline]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    /// Whether this is the non-blocking (Linux `GFP_ATOMIC`) form.
+    #[inline]
+    pub const fn is_atomic(self) -> bool {
+        self.contains(Self::ATOMIC)
     }
 
     /// Whether the allocator may enter reclaim work (direct slab reclaim,
@@ -238,6 +251,15 @@ pub fn alloc_flags() -> AllocFlags {
         flags = flags.union(AllocFlags::ATOMIC);
     }
     flags
+}
+
+/// True when allocation here must not block: IRQ context, a spinlock
+/// may be held, or an explicit atomic scope is installed. This is the
+/// GFP_ATOMIC boundary the global allocator auto-routes on — a caller
+/// that forgot to declare atomicity still never blocks.
+#[inline]
+pub fn is_atomic_context() -> bool {
+    alloc_flags().is_atomic()
 }
 
 /// The flags a scope explicitly installed, without the inferred `ATOMIC`
@@ -298,6 +320,16 @@ impl MemallocScope {
     pub fn noio() -> Self {
         Self::enter(AllocFlags::NO_IO.union(AllocFlags::NO_FS))
     }
+
+    /// Non-blocking scope (Linux `GFP_ATOMIC`): allocations inside draw
+    /// only on pre-grown reserves / per-CPU magazines under try-locks —
+    /// no sleeping, reclaim, compaction, writeback, or lock waits.
+    /// For a synchronous section that knows it cannot block even
+    /// though no IRQ/spinlock state proves it (e.g. a driver completion
+    /// path about to take a device lock).
+    pub fn atomic() -> Self {
+        Self::enter(AllocFlags::ATOMIC)
+    }
 }
 
 impl Drop for MemallocScope {
@@ -312,3 +344,11 @@ impl Drop for MemallocScope {
         SCOPE_FLAGS[self.cpu].store(self.previous, Ordering::Release);
     }
 }
+
+/// Linux-style spelling of [`AllocFlags`]: `Gfp::KERNEL` / `Gfp::ATOMIC`
+/// / `Gfp::NOFS` / `Gfp::NOIO`, composable with
+/// [`AllocFlags::union`]. The slab entry points taking flags are
+/// `slab::alloc_gfp` / `slab::try_alloc_gfp` (and the `_shared` forms);
+/// the global allocator auto-routes IRQ/spinlock-held allocations onto
+/// the atomic form whether or not the caller spelled it.
+pub type Gfp = AllocFlags;

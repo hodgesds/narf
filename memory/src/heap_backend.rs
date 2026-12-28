@@ -363,7 +363,7 @@ pub fn alloc_shared(layout: Layout) -> *mut u8 {
     install_default_if_unset();
     use core::sync::atomic::Ordering;
     let ptr = match HEAP_BACKEND_KIND.load(Ordering::Acquire) {
-        K_SLAB => match crate::slab::alloc_shared(layout) {
+        K_SLAB => match crate::slab::alloc_shared_gfp(layout, crate::context::alloc_flags()) {
             Ok(p) => p.as_ptr(),
             Err(_) => core::ptr::null_mut(),
         },
