@@ -1153,4 +1153,68 @@ mod tests {
         "scheduler/domain",
         smoke_sleeps_of_one_domain_do_not_stop_another
     );
+
+    /// A task of one domain waits for a mutex, on a wait queue and on a waker
+    /// list, and a task of another domain wakes it: what the wait enters into
+    /// them may not be the waiter's alone.
+    fn smoke_waits_of_one_domain_are_woken_by_another() -> TestResult {
+        use alloc::sync::Arc;
+        use core::future::Future;
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use core::task::{Context, Waker};
+        use narf_lib::{mutex::Mutex, readiness::WaitQueue, waker_list::WakerList};
+        use narf_memory::slab::domain;
+
+        struct Woken(AtomicU32);
+        impl alloc::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("not in FRAME before the waits");
+        }
+        let woken = Arc::new(Woken(AtomicU32::new(0)));
+        let waker = Waker::from(woken.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mutex = Mutex::new(());
+        let queue = WaitQueue::new();
+        let list = WakerList::new();
+        let Some(held) = mutex.try_lock() else {
+            return TestResult::Fail("a new mutex is locked");
+        };
+        let mut locking = core::pin::pin!(mutex.lock());
+        domain::mark_domains_ready();
+        let enabled = domain::enabled();
+        domain::set_enabled(true);
+        let waits = {
+            let _acpi = BuiltinDomainScope::enter(DomainId::ACPI);
+            list.add(&waker);
+            locking.as_mut().poll(&mut cx).is_pending()
+                && queue.arm(1, 1, &waker, || 0).is_pending()
+        };
+        {
+            let _driver = BuiltinDomainScope::enter(DomainId::DRIVER_3);
+            drop(held);
+            queue.wake(1);
+            list.wake_all();
+        }
+        let locked = locking.as_mut().poll(&mut cx).is_ready();
+        domain::set_enabled(enabled);
+        if !waits {
+            return TestResult::Fail("a wait ended before its wake");
+        }
+        if woken.0.load(Ordering::Acquire) != 3 || !locked {
+            return TestResult::Fail("a wait of another domain was not woken");
+        }
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("a scope leaked past the waits");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/domain",
+        smoke_waits_of_one_domain_are_woken_by_another
+    );
 }

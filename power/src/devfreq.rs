@@ -677,9 +677,13 @@ impl DevfreqWork {
         df: Weak<Devfreq>,
         domain: narf_lib::id::DomainId,
     ) -> usize {
-        let w: &'static DevfreqWork = Box::leak(Box::new(DevfreqWork {
-            dw: DelayedWork::new_in_domain(WorkFn::Async(f), deferrable, domain),
-            df,
+        // Shared: the wheel and the workqueue link it, whichever protection
+        // domain the driver runs in.
+        let w: &'static DevfreqWork = Box::leak(narf_lib::sync::with_shared_alloc(|| {
+            Box::new(DevfreqWork {
+                dw: DelayedWork::new_in_domain(WorkFn::Async(f), deferrable, domain),
+                df,
+            })
         }));
         w as *const DevfreqWork as usize
     }

@@ -110,7 +110,7 @@ use narf_io::sg::PageList;
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, OnceLock};
 use narf_memory::PhysAddr;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef, WorkStruct, Workqueue};
 
@@ -590,7 +590,8 @@ impl WakeList {
                     w.resize(idx + 1, None);
                 }
             } else {
-                let mut grown: Vec<Option<Waker>> = Vec::with_capacity(idx + 1);
+                let mut grown: Vec<Option<Waker>> =
+                    with_shared_alloc(|| Vec::with_capacity(idx + 1));
                 let mut w = self.wakers.lock();
                 if w.len() <= idx {
                     if w.capacity() > idx {
@@ -747,33 +748,37 @@ struct Entry {
 impl Entry {
     fn new(path: &Path<'_>, hctx: usize, req: Req) -> Arc<Self> {
         let user_tag = req.user_tag;
-        Arc::new(Self {
-            hctx,
-            key: path.key,
-            inner: path.inner.clone(),
-            accounting: path.accounting.clone(),
-            knobs: path.knobs.clone(),
-            lbs: path.lbs(),
-            start_sector: path.start_sector,
-            writes: req.dir() == Dir::Write,
-            urgent: AtomicBool::new(false),
-            st: IrqSafeSpinLock::new(EntryState {
-                phase: Phase::Queued(req),
-                parts: alloc::vec![Part {
-                    user_tag,
-                    alive: true,
-                    done: false,
-                }],
-            }),
-            wake: Arc::new(WakeList {
-                wakers: IrqSafeSpinLock::new(Vec::new()),
-                woken: AtomicBool::new(false),
-                restless: AtomicBool::new(false),
-                driven: AtomicBool::new(false),
-                slot: AtomicU64::new(0),
-                cpu: narf_lib::percpu::current_cpu() as u32,
+        // Shared: a task of any protection domain submits it, and the block
+        // workers and the device's completion go through it.
+        with_shared_alloc(|| {
+            Arc::new(Self {
+                hctx,
+                key: path.key,
+                inner: path.inner.clone(),
+                accounting: path.accounting.clone(),
                 knobs: path.knobs.clone(),
-            }),
+                lbs: path.lbs(),
+                start_sector: path.start_sector,
+                writes: req.dir() == Dir::Write,
+                urgent: AtomicBool::new(false),
+                st: IrqSafeSpinLock::new(EntryState {
+                    phase: Phase::Queued(req),
+                    parts: alloc::vec![Part {
+                        user_tag,
+                        alive: true,
+                        done: false,
+                    }],
+                }),
+                wake: Arc::new(WakeList {
+                    wakers: IrqSafeSpinLock::new(Vec::new()),
+                    woken: AtomicBool::new(false),
+                    restless: AtomicBool::new(false),
+                    driven: AtomicBool::new(false),
+                    slot: AtomicU64::new(0),
+                    cpu: narf_lib::percpu::current_cpu() as u32,
+                    knobs: path.knobs.clone(),
+                }),
+            })
         })
     }
 
@@ -859,11 +864,13 @@ impl Entry {
         }
         req.blocks = blocks;
         let idx = st.parts.len();
-        st.parts.push(Part {
+        let part = Part {
             user_tag: new.user_tag,
             alive: true,
             done: false,
-        });
+        };
+        // Shared, as in `Self::new`.
+        with_shared_alloc(|| st.parts.push(part));
         Some((idx, !back))
     }
 

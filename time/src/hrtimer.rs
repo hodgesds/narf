@@ -70,7 +70,7 @@ use core::sync::atomic::{
 use core::task::Waker;
 
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, IrqSafeSpinLockGuard};
 use narf_lib::tracepoint::{self, Tp};
 use narf_memory::SharedAlloc;
 
@@ -1047,7 +1047,9 @@ fn run_hrtimer(base: &'static HrTimerCpuBase, mut g: Guard, timer: &HrTimer, now
         let basenow = add_offset(now, base_offset(index));
         tracepoint::hrtimer_expire_entry(address, basenow, timer.function as usize);
     }
-    let restart = (timer.function)(timer);
+    // The callback is not the interrupted task's code: what it allocates is
+    // not that task's protection domain's.
+    let restart = with_shared_alloc(|| (timer.function)(timer));
     tracepoint::hrtimer_expire_exit(address);
     let mut g = base.inner.lock();
     if restart == HrtimerRestart::Restart && timer.state.load(Ordering::Relaxed) == STATE_INACTIVE {

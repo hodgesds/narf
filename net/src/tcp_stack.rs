@@ -29,7 +29,7 @@
 use crate::tcb_map::TcbMap;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::arp_cache;
 use crate::iface;
@@ -215,8 +215,11 @@ struct NeighTimer {
 
 type NeighKey = (alloc::string::String, [u8; 4]);
 
-static NEIGH_TIMERS: IrqSafeSpinLock<TcbMap<NeighKey, alloc::sync::Arc<NeighTimer>>> =
-    IrqSafeSpinLock::new(TcbMap::new());
+/// Shared, names and timers included: a driver's task may be the one that
+/// transmits, and the timer wheel links a timer with those of every protection
+/// domain.
+static NEIGH_TIMERS: SharedRegistryLock<TcbMap<NeighKey, alloc::sync::Arc<NeighTimer>>> =
+    SharedRegistryLock::new(TcbMap::new());
 
 /// Arm `nt` for monotonic `at_ns` (`neigh_add_timer`).
 fn neigh_timer_arm(nt: &alloc::sync::Arc<NeighTimer>, at_ns: u64) {

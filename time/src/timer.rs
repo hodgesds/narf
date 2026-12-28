@@ -37,7 +37,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, IrqSafeSpinLockGuard};
 use narf_lib::tracepoint::{self, Tp};
 use narf_memory::SharedAlloc;
 
@@ -935,7 +935,10 @@ fn run_base(base: &'static TimerBase) -> u64 {
             if tracepoint::enabled(Tp::TimerExpireEntry) {
                 tracepoint::timer_expire_entry(head as usize, jiffies(), f as usize, baseclk);
             }
-            f(TimerRef(head));
+            // As in the interrupt (`run_hrtimer`): a round may run nested in a
+            // task that waits, and what the callback allocates is not that
+            // task's protection domain's.
+            with_shared_alloc(|| f(TimerRef(head)));
             tracepoint::timer_expire_exit(head as usize);
             ran += 1;
             // `t` may be freed by now: only its address is compared.
