@@ -33,6 +33,25 @@ const EINVAL: i32 = -22;
 const EOPNOTSUPP: i32 = -95;
 const ENOBUFS: i32 = -105;
 
+/// `WAKE_*`: the options of ethtool. Not every driver has every one.
+mod options {
+    #![allow(dead_code)]
+    /// A link change.
+    pub const WAKE_PHY: u32 = 1 << 0;
+    /// A frame to the station address.
+    pub const WAKE_UCAST: u32 = 1 << 1;
+    /// A multicast frame.
+    pub const WAKE_MCAST: u32 = 1 << 2;
+    /// A broadcast frame.
+    pub const WAKE_BCAST: u32 = 1 << 3;
+    /// An ARP request for the address of the interface.
+    pub const WAKE_ARP: u32 = 1 << 4;
+    /// A magic packet.
+    pub const WAKE_MAGIC: u32 = 1 << 5;
+}
+#[allow(unused_imports)] // Drivers with a list of their own.
+pub use options::*;
+
 /// `ethtool_ops.get_wol` and `set_wol` of a driver.
 pub trait WakeOnLan {
     /// The supported and the armed options, both `WAKE_*` masks.

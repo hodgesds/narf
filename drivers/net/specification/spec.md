@@ -643,7 +643,8 @@ powers the link down). The ethtool surface is a driver-local read struct
 parameters, WoL, RSS sizes, live RX/TX counters). ethtool sets the WoL
 filters that the suspend program arms (`igb_set_wol`); the port-A-or-APME
 gate, the 82576 and I350 NVM words and the I350 boards that start with WoL
-off are `igb/nvm.rs`.
+off are `igb/nvm.rs`. `sleep.rs` holds the filters and the suspend program;
+`igb.ko` compiles both files too.
 Suspend masks interrupts, disables queue 0, and arms WoL or stops DMA and
 powers the PHY down; resume clears WUS, programs the station address, the
 link settings, the VLAN filter and the rings again, for D3 may have reset
@@ -1035,7 +1036,7 @@ the callback, waits for the passes that run, stops the transmit queue, and keeps
 polling, transmits and ethtool out until the device is back. A driver that
 answers `Nic::wake_on_lan` gets the two ethtool operations and the wake flag of
 its function (`module_wake.rs`). `atheros.ko`,
-`forcedeth.ko`, `mlx4_en.ko`, `mlx5_core.ko`, `rtl8139.ko`, `tg3.ko` and
+`forcedeth.ko`, `igb.ko`, `mlx4_en.ko`, `mlx5_core.ko`, `rtl8139.ko`, `tg3.ko` and
 `vmxnet3.ko` do it.
 
 ### 3.4 Receive mode (`ndo_set_rx_mode`)

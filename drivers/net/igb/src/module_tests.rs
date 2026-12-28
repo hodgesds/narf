@@ -35,24 +35,9 @@ fn received() -> Vec<Vec<u8>> {
     core::mem::take(&mut hw::MODEL.lock().unwrap().rx)
 }
 
-#[test]
-fn module_probe_datapath_and_recovery() {
-    hw::MODEL.lock().unwrap().setup_igb();
-    assert_eq!(crate::register(), 0);
-    assert_eq!(hw::probe(TOKEN), 0);
-    {
-        let m = hw::MODEL.lock().unwrap();
-        assert_eq!(m.igb_resets, 1, "one global reset at probe");
-        // Memory decode for the reset, bus mastering only afterwards.
-        assert_eq!(m.pci_commands, [(0u16, 0x0402u16), (0, 0x0406)]);
-        assert!(m.retain, "DMA pinned until a proven quiesce");
-        assert!(m.tx_queue && m.tx_running);
-        assert_eq!(m.tx_ring_len, 256);
-        assert!(m.irq && m.budgeted, "MSI-X vector drives the poller");
-        assert_eq!(m.irq_mask, None, "EIAM auto-masks; no zero-write mask");
-        assert!(m.carrier);
-    }
-    let checks = [
+/// What a reset and the program after it leave in the registers.
+fn checks_after_reset() -> Vec<(&'static str, bool)> {
+    std::vec![
         (
             "CTRL.VME clear (no tag stripping)",
             reg(0x0) & 0x4000_0000 == 0,
@@ -78,10 +63,32 @@ fn module_probe_datapath_and_recovery() {
         ("EIAC", reg(0x152c) == 1),
         ("EIAM", reg(0x1530) == 1),
         ("IMS", reg(0xd0) == 0x9d),
-        ("vector masked until the poller rearms it", reg(0x1524) == 0),
-    ];
-    let failures: Vec<_> = checks.iter().filter(|(_, ok)| !ok).collect();
+    ]
+}
+
+#[test]
+fn module_probe_datapath_and_recovery() {
+    hw::MODEL.lock().unwrap().setup_igb();
+    assert_eq!(crate::register(), 0);
+    assert_eq!(hw::probe(TOKEN), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.igb_resets, 1, "one global reset at probe");
+        // Memory decode for the reset, bus mastering only afterwards.
+        assert_eq!(m.pci_commands, [(0u16, 0x0402u16), (0, 0x0406)]);
+        assert!(m.retain, "DMA pinned until a proven quiesce");
+        assert!(m.tx_queue && m.tx_running);
+        assert_eq!(m.tx_ring_len, 256);
+        assert!(m.irq && m.budgeted, "MSI-X vector drives the poller");
+        assert_eq!(m.irq_mask, None, "EIAM auto-masks; no zero-write mask");
+        assert!(m.carrier);
+    }
+    let failures: Vec<_> = checks_after_reset()
+        .into_iter()
+        .filter(|(_, ok)| !ok)
+        .collect();
     assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(reg(0x1524), 0, "vector masked until the poller rearms it");
 
     // Link details come from STATUS on the first poll; the vector is
     // unmasked again when the poll finds nothing left to do.
@@ -163,6 +170,59 @@ fn module_probe_datapath_and_recovery() {
     assert_eq!(hw::MODEL.lock().unwrap().sent, [resumed]);
     assert_eq!(hw::poll(TOKEN), 0);
     assert_eq!(hw::MODEL.lock().unwrap().tx_completed, 2);
+
+    // igb_probe arms the magic packet on port A. A sleep keeps the receiver on
+    // for it (__igb_shutdown), and a link that is up is no wake-up source.
+    assert_eq!(hw::wol(), (0x2f, 0x20));
+    assert_eq!(hw::MODEL.lock().unwrap().wakeup, Some(true));
+    assert_eq!(hw::set_wol(0x10), -95, "no ARP filter");
+    assert_eq!(hw::set_wol(0x21), 0);
+    assert_eq!(hw::suspend(), 0);
+    assert_eq!(hw::transmit(TOKEN, &frame(0xa0, 60)), -100);
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        assert_eq!((m.reg(1, 0x5800), m.reg(1, 0x5808)), (0x2, 0x2));
+        assert_ne!(m.reg(1, 0x0) & 0x0010_0000, 0, "CTRL.ADVD3WUC");
+        assert_ne!(m.reg(1, 0x100) & 2, 0, "RCTL.EN");
+        assert_eq!(m.reg(1, 0x400) & 2, 0, "TCTL.EN");
+        assert_eq!((m.reg(1, 0x2828), m.reg(1, 0x3828)), (0, 0), "queues");
+        assert!(!m.carrier);
+        // The registers are gone, but for those that the NVM loads.
+        m.regs
+            .retain(|&(_, off), _| matches!(off, 0x8 | 0x10 | 0x5400 | 0x5404));
+        m.igb_resets = 0;
+    }
+    assert_eq!(hw::resume(), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.igb_resets, 1);
+        assert_eq!((m.reg(1, 0x5800), m.reg(1, 0x5808)), (0, 0));
+        assert_eq!(m.reg(1, 0x5810), u32::MAX, "WUS is write-1-to-clear");
+    }
+    for (what, ok) in checks_after_reset() {
+        assert!(ok, "{what} after a sleep");
+    }
+    assert_eq!(reg(0x1524), 1, "EIMS");
+    let woken = frame(0xaa, 64);
+    inject(&woken, DD_EOP);
+    assert_eq!(hw::poll(TOKEN), 0);
+    assert_eq!(received(), [woken.clone()]);
+    assert_eq!(hw::transmit(TOKEN, &woken), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().sent.last(), Some(&woken));
+    assert_eq!(hw::poll(TOKEN), 0);
+
+    // Nothing armed: the receiver is off and the PHY has no power, until
+    // autonegotiation starts it again.
+    assert_eq!(hw::set_wol(0), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().wakeup, Some(false));
+    assert_eq!(hw::suspend(), 0);
+    assert_eq!((reg(0x5800), reg(0x5808)), (0, 0));
+    assert_eq!(reg(0x100) & 2, 0, "RCTL.EN");
+    assert_eq!(reg(0x20), 0x1420_0800, "BMCR_PDOWN");
+    assert_eq!(hw::resume(), 0);
+    assert_eq!(reg(0x20), 0x1420_1200, "BMCR_ANENABLE | BMCR_ANRESTART");
+    assert_eq!(hw::poll(TOKEN), 0);
+    assert!(hw::MODEL.lock().unwrap().carrier);
 
     // Unload: master drained and bus mastering cleared before the DMA
     // mappings are released.

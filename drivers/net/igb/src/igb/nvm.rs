@@ -9,8 +9,7 @@
 
 //! What the NVM and the board say about Wake-on-LAN of a port.
 
-use super::pm::RegBank;
-use super::{EEPROM_APME, IGB_82576, IGB_82576_NS, IGB_I350_COPPER};
+use crate::sleep::{wol_supported, RegBank, EEPROM_APME, IGB_82576, IGB_82576_NS, IGB_I350_COPPER};
 
 /// `E1000_EECD`, with its request and grant bits.
 const REG_EECD: u64 = 0x0_0010;
@@ -90,7 +89,7 @@ fn release_swfw_sync(bank: &impl RegBank) {
 
 /// One NVM word: `igb_acquire_nvm_82575`, `igb_read_nvm_eerd` and
 /// `igb_release_nvm_82575`. `None` when a step does not answer.
-pub(super) fn read_word(bank: &impl RegBank, offset: u16) -> Option<u16> {
+pub(crate) fn read_word(bank: &impl RegBank, offset: u16) -> Option<u16> {
     if !acquire_swfw_sync(bank) {
         return None;
     }
@@ -122,7 +121,7 @@ pub struct WolBoard {
 
 /// `igb_probe`'s decision for PCI function `func` of a board with this
 /// `subsystem` (vendor, device).
-pub(super) fn wol_board(
+pub(crate) fn wol_board(
     bank: &impl RegBank,
     device_id: u16,
     func: u8,
@@ -140,7 +139,7 @@ pub(super) fn wol_board(
     let apme = init_control3
         .and_then(|offset| read_word(bank, offset))
         .is_some_and(|word| word & EEPROM_APME != 0);
-    let supported = super::wol_supported(func == 0, apme, can_wake);
+    let supported = wol_supported(func == 0, apme, can_wake);
     let mut board = WolBoard {
         supported,
         magic: supported,
@@ -162,7 +161,7 @@ pub(super) fn wol_board(
     board
 }
 
-#[cfg(any(test, feature = "builtin"))]
+#[cfg(feature = "builtin")]
 mod tests {
     use super::*;
     use core::cell::RefCell;
