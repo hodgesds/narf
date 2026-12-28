@@ -123,6 +123,8 @@ pub mod irq;
 /// Per-family MTU policy (issue #802): maxima, frame accounting
 /// and the register program for a requested MTU. Pure — no MMIO.
 pub(crate) mod mtu;
+/// Shadow RAM reads and the Wake-on-LAN record of the board.
+mod nvm;
 use core::mem::ManuallyDrop;
 use core::sync::atomic::AtomicBool;
 pub mod offload;
@@ -479,6 +481,10 @@ pub enum AqOpcode {
     DriverVersion = 0x0002,
     /// Tell firmware the driver is unloading (direct).
     QueueShutdown = 0x0003,
+    /// Own a resource that the PFs share, like the NVM (direct).
+    RequestResource = 0x0008,
+    /// Give it back (direct).
+    ReleaseResource = 0x0009,
     /// Read the port's MAC addresses (indirect).
     MacAddressRead = 0x0107,
     /// Change the MAC addresses (direct). Used by WoL
@@ -508,6 +514,10 @@ pub enum AqOpcode {
     SetVsiPromiscuousModes = 0x0254,
     /// Enable the link and restart auto-negotiation (direct).
     SetLinkRestartAn = 0x0605,
+    /// Read from the NVM (indirect).
+    NvmRead = 0x0701,
+    /// Read a register at its physical address (direct).
+    DebugReadReg = 0xFF03,
 }
 
 /// Firmware return codes — `enum libie_aq_err`.
@@ -2649,10 +2659,15 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         domain: narf_drivers::BoundKind::Net.default_domain(),
     });
 
+    let wol_board = nic.wol_board();
     // Hand the net stack its ends of the frame rings.
     let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
     let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
     let nic = Arc::new(I40eNic::new(nic, rx_cons, tx_prod));
+    // `i40e_probe`: a port that can wake does so until ethtool says no.
+    nic.set_wol_board(wol_board);
+    let wake = crate::wake::WakeFunction::new(cap, device);
+    wake.set(nic.set_wol(wol::WAKE_MAGIC).is_ok());
     let index = {
         let mut g = CONTROLLERS.lock();
         g.push(nic.clone());
@@ -2673,7 +2688,13 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     );
     nic.set_ifname(eth_name.clone());
     // MTU hook (issue #802): installed once the netdev name exists.
-    narf_net::iface::set_device_control(&eth_name, Arc::new(I40eMtuControl { nic: nic.clone() }));
+    narf_net::iface::set_device_control(
+        &eth_name,
+        Arc::new(I40eMtuControl {
+            nic: nic.clone(),
+            wake: Some(wake),
+        }),
+    );
     narf_net::iface::set_owned_send_context(&eth_name, index as u64, i40e_send_frame_owned);
     // PTP hardware clock (#4076): start the PRTTSYN counter and
     // register the PHC so /dev/ptpN + ethtool ts_info report it.
@@ -2744,6 +2765,7 @@ const ALWAYS_ALL_MULTICAST: bool = !narf_net::iface::STACK_REGISTERS_MC_GROUPS;
 #[derive(Debug)]
 pub struct I40eMtuControl {
     nic: Arc<I40eNic>,
+    wake: Option<crate::wake::WakeFunction>,
 }
 
 impl narf_net::iface::DeviceControl for I40eMtuControl {
@@ -2772,6 +2794,24 @@ impl narf_net::iface::DeviceControl for I40eMtuControl {
 }
 
 impl narf_net::nic::NicControl for I40eMtuControl {
+    /// Linux `i40e_get_wol`.
+    fn wol(&self) -> narf_net::nic::Result<narf_net::nic::WolInfo> {
+        let (supported, wolopts) = self.nic.get_wol();
+        Ok(narf_net::nic::WolInfo {
+            supported,
+            wolopts,
+            sopass: [0; 6],
+        })
+    }
+    /// Linux `i40e_set_wol`.
+    fn set_wol(&self, wol: narf_net::nic::WolInfo) -> narf_net::nic::Result<()> {
+        self.nic.set_wol(wol.wolopts).map_err(|_| 95)?;
+        if let Some(function) = &self.wake {
+            function.set(wol.wolopts != 0);
+        }
+        Ok(())
+    }
+
     /// Linux `i40e_ethtool_get_pauseparam`: pause bits and AN state
     /// from the firmware-reported PHY abilities.
     fn pause_status(&self) -> narf_net::nic::Result<narf_net::nic::Pause> {

@@ -1229,11 +1229,13 @@ fn smoke_ixgbe_wol_board_cap() -> TestResult {
     if WolBoardCap::default().allows() {
         return TestResult::Fail("default board record must permit nothing");
     }
-    // Generation split: X540/X550/X550EM_x are X540-or-newer;
+    // Generation split: X540, X550, X550EM and E610 are X540-or-newer;
     // 82599EB is not, and unknown parts are neither.
     if !is_x540_or_newer(super::IXGBE_DEV_X540)
         || !is_x540_or_newer(super::IXGBE_DEV_X550)
         || !is_x540_or_newer(super::IXGBE_DEV_X550EM_X)
+        || !is_x540_or_newer(super::IXGBE_DEV_X550EM_A_1G_T)
+        || !is_x540_or_newer(super::IXGBE_DEV_E610_SFP)
         || is_x540_or_newer(super::IXGBE_DEV_82599EB)
         || is_x540_or_newer(0xFFFF)
     {
@@ -5945,6 +5947,7 @@ impl SriovFixture {
             fdir_state: IrqSafeSpinLock::new(super::fdir::FdirState::default()),
             atr_sample_rate: core::sync::atomic::AtomicU32::new(super::fdir::ATR_SAMPLE_RATE),
             wol_armed: IrqSafeSpinLock::new(None),
+            wol: IrqSafeSpinLock::new(super::wol::WolConfig::default()),
             eee_state: IrqSafeSpinLock::new(None),
             wol_board_cap: IrqSafeSpinLock::new(super::wol::WolBoardCap::default()),
             quiesced: IrqSafeSpinLock::new(false),
@@ -6016,6 +6019,7 @@ fn smoke_ixgbe_phc_clock() -> TestResult {
     }
     let control = super::IxgbeMtuControl {
         controller: device.clone(),
+        wake: None,
     };
     if control.clock_index() != -1 || control.timestamp_info() != (0x47, 3, 3) {
         return TestResult::Fail("ixgbe ts_info/clock_index wrong before registration");
@@ -6876,6 +6880,7 @@ impl TxTimeoutFixture {
             fdir_state: IrqSafeSpinLock::new(super::fdir::FdirState::default()),
             atr_sample_rate: core::sync::atomic::AtomicU32::new(super::fdir::ATR_SAMPLE_RATE),
             wol_armed: IrqSafeSpinLock::new(None),
+            wol: IrqSafeSpinLock::new(super::wol::WolConfig::default()),
             eee_state: IrqSafeSpinLock::new(None),
             wol_board_cap: IrqSafeSpinLock::new(super::wol::WolBoardCap::default()),
             quiesced: IrqSafeSpinLock::new(false),
@@ -7241,6 +7246,48 @@ fn smoke_ixgbe_resume_from_d3() -> TestResult {
 }
 kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_resume_from_d3);
 
+/// What ethtool sets is what a system sleep arms, on a board that can wake.
+fn smoke_ixgbe_sleep_arms_what_ethtool_set() -> TestResult {
+    use super::wol::{REG_WUC, REG_WUFC, SUBDEV_82599_SFP};
+    use crate::wake::{WAKE_MAGIC, WAKE_MCAST, WAKE_PHY, WAKE_UCAST};
+    use narf_power::device_pm::DevicePmOps;
+    let mut fixture = TxTimeoutFixture::new();
+    fixture.device.did = super::IXGBE_DEV_82599EB;
+    fixture.device.subsystem_id = 0;
+    if fixture.device.set_wol(WAKE_MAGIC) != Err(95) || fixture.device.set_wol(0) != Ok(false) {
+        return TestResult::Fail("a board without Wake-on-LAN took a filter");
+    }
+    fixture.device.subsystem_id = SUBDEV_82599_SFP;
+    let device = &fixture.device;
+    if device.set_wol(WAKE_PHY) != Err(95) {
+        return TestResult::Fail("ixgbe took a wake by link change");
+    }
+    let modes = WAKE_MAGIC | WAKE_UCAST | WAKE_MCAST;
+    if device.set_wol(modes) != Ok(true) || device.wol.lock().wolopts() != modes {
+        return TestResult::Fail("ixgbe did not keep the filters");
+    }
+    if DevicePmOps::suspend(device).is_err() {
+        return TestResult::Fail("ixgbe suspend failed on the fake device");
+    }
+    // SAFETY: fixture-owned fake MMIO.
+    let read = |reg| unsafe { device.mmio.read32(reg) };
+    // WUFC: MAG, EX and MC; WUC: PME_EN.
+    if (read(REG_WUFC), read(REG_WUC) & 2) != (0xE, 2) {
+        return TestResult::Fail("the sleep did not arm the filters of ethtool");
+    }
+    if DevicePmOps::resume(device).is_err() || read(REG_WUFC) != 0 {
+        return TestResult::Fail("ixgbe did not come back from the sleep");
+    }
+    if device.set_wol(0) != Ok(false) || DevicePmOps::suspend(device).is_err() {
+        return TestResult::Fail("ixgbe did not turn Wake-on-LAN off");
+    }
+    if (read(REG_WUFC), read(REG_WUC) & 2) != (0, 0) {
+        return TestResult::Fail("the sleep armed a filter that is off");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_sleep_arms_what_ethtool_set);
+
 /// Recovery after CTRL.RST must restore MAXFRS for the stored MTU,
 /// as `resume` does: the reset returns MFS to its 1518-byte default,
 /// so a jumbo-MTU interface would drop every jumbo frame after a
@@ -7563,6 +7610,7 @@ impl AtrFixture {
             fdir_state: IrqSafeSpinLock::new(super::fdir::FdirState::default()),
             atr_sample_rate: core::sync::atomic::AtomicU32::new(super::fdir::ATR_SAMPLE_RATE),
             wol_armed: IrqSafeSpinLock::new(None),
+            wol: IrqSafeSpinLock::new(super::wol::WolConfig::default()),
             eee_state: IrqSafeSpinLock::new(None),
             wol_board_cap: IrqSafeSpinLock::new(super::wol::WolBoardCap::default()),
             quiesced: IrqSafeSpinLock::new(false),

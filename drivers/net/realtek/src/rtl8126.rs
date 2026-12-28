@@ -754,6 +754,9 @@ pub struct Rtl8126Nic {
     rx_mode: IrqSafeSpinLock<crate::rtl8168::mac::RxMode>,
     /// Last WoL option set programmed via [`Rtl8126Nic::set_wol_opts`].
     wol_opts: IrqSafeSpinLock<crate::features::WolOpts>,
+    /// The modes that a sleep with Wake-on-LAN took back from the PHY;
+    /// `resume` advertises them again.
+    slowed_from: IrqSafeSpinLock<Option<crate::rtl8168::gphy::FullSpeed>>,
     /// True when PHYStatus.LinkSts read 1 at bring-up.
     pub link_up: bool,
     /// Set by `suspend`, cleared by `resume`: the datapath gates
@@ -987,6 +990,7 @@ impl Rtl8126Nic {
             mtu: IrqSafeSpinLock::new(1500),
             rx_mode: IrqSafeSpinLock::new(rx_mode),
             wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
+            slowed_from: IrqSafeSpinLock::new(None),
             link_up,
             suspended: AtomicBool::new(false),
             poll_gate: narf_net::napi::PollGate::new(),
@@ -1355,6 +1359,8 @@ impl Rtl8126Nic {
             );
             self.mmio.write8(REG_9346CR, EEM_NORMAL);
             *self.wol_opts.lock() = opts;
+            // The D3 PLL may power down only when no wake source needs it.
+            crate::rtl8168::mac::set_d3_pll_down(&mut regs, VER, opts.0 == 0);
             let access = crate::phy_access::PhyAccess::new(&self.mmio);
             let linkup_val: u16 = if opts.contains(crate::features::WolOpts::PHY) {
                 0x13
@@ -1415,15 +1421,27 @@ impl Rtl8126Nic {
 
     /// Suspend the device for system suspend (issue #793): mask
     /// interrupts, acknowledge pending causes, stop the TX/RX DMA
-    /// engines via the shared `pm` plan, and publish link down. A
-    /// second suspend is a no-op success. After it the PCI layer may
-    /// put the chip into D3.
+    /// engines via the shared `pm` plan, and publish link down. With
+    /// Wake-on-LAN armed the link stays, at the slowest speed, and the
+    /// receiver stays open. A second suspend is a no-op success. After
+    /// it the PCI layer may put the chip into D3.
     pub fn suspend(&self) -> Result<(), NicError> {
         if self.suspended.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
         let _stopped = self.poll_gate.stop();
         crate::pm::suspend_plan(&crate::pm::MmioBank::new(&self.mmio), crate::pm::IMR_WIDE);
+        if self.wol_opts().0 != 0 {
+            // `rtl_prepare_power_down`.
+            let mut regs = crate::features::MmioRegs(&self.mmio);
+            // SAFETY: this controller owns BAR2; the datapath is stopped.
+            unsafe {
+                if let Ok(full) = crate::rtl8168::gphy::speed_down(&mut regs, true) {
+                    *self.slowed_from.lock() = full;
+                }
+                crate::rtl8168::mac::wol_enable_rx(&mut regs, VER);
+            }
+        }
         crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
         Ok(())
     }
@@ -1453,6 +1471,11 @@ impl Rtl8126Nic {
         }
         self.reset_work()?;
         let _ = self.set_wol_opts(self.wol_opts());
+        if let Some(full) = self.slowed_from.lock().take() {
+            let mut regs = crate::features::MmioRegs(&self.mmio);
+            // SAFETY: as above.
+            let _ = unsafe { crate::rtl8168::gphy::speed_up(&mut regs, full) };
+        }
         let phy = crate::phy_access::PhyAccess::new(&self.mmio);
         if let Ok(bmcr) = phy.phyar_read(crate::phy_access::MII_BMCR_REG) {
             if let Some(word) = crate::phy_access::bmcr_restart_value(bmcr) {
@@ -1888,6 +1911,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             Arc::new(Rtl8126MtuControl {
                 controller: ctrl.clone(),
                 name,
+                wake: Some(crate::wake::WakeFunction::new(cap, device)),
             }),
         );
         let initial = crate::features::mtu_transition(ctrl.mac_version_opt(), 1500)
@@ -2275,9 +2299,13 @@ const EINVAL: i32 = 22;
 pub struct Rtl8126MtuControl {
     controller: Arc<Rtl8126Nic>,
     name: &'static str,
+    wake: Option<crate::wake::WakeFunction>,
 }
 
 impl narf_net::iface::DeviceControl for Rtl8126MtuControl {
+    fn nic(&self) -> Option<&dyn narf_net::nic::NicControl> {
+        Some(self)
+    }
     fn configure(&self, config: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
         // MTU first: a rejected MTU (`-EINVAL`) changes nothing.
         if config.mtu != *self.controller.mtu.lock() {
@@ -2297,6 +2325,33 @@ impl narf_net::iface::DeviceControl for Rtl8126MtuControl {
             .collect();
         self.controller
             .set_rx_filter(config.promiscuous, config.all_multicast, &multicast);
+        Ok(())
+    }
+}
+
+/// The ethtool operations: Wake-on-LAN. The others stay -EOPNOTSUPP.
+impl narf_net::nic::NicControl for Rtl8126MtuControl {
+    fn channels_supported(&self) -> bool {
+        false
+    }
+    fn rss_supported(&self) -> bool {
+        false
+    }
+    /// Linux `rtl8169_get_wol`.
+    fn wol(&self) -> Result<narf_net::nic::WolInfo, i32> {
+        Ok(narf_net::nic::WolInfo {
+            supported: u32::from(crate::features::WolOpts::ANY.0),
+            wolopts: u32::from(self.controller.wol_opts().0),
+            sopass: [0; 6],
+        })
+    }
+    /// Linux `rtl8169_set_wol`.
+    fn set_wol(&self, wol: narf_net::nic::WolInfo) -> Result<(), i32> {
+        let opts = crate::r8169::wol_opts_from_ethtool(wol.wolopts).ok_or(EINVAL)?;
+        self.controller.set_wol_opts(opts).map_err(|_| 5)?;
+        if let Some(function) = &self.wake {
+            function.set(opts.0 != 0);
+        }
         Ok(())
     }
 }

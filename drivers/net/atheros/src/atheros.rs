@@ -507,6 +507,9 @@ pub struct AtlNic {
     pub duplex_full: bool,
     /// WoL filters the suspend sequence will arm (issue #792).
     wol_filters: IrqSafeSpinLock<crate::wol::WolFilters>,
+    /// `MII_ADVERTISE` and `MII_CTRL1000` from before the link was slowed
+    /// down for a sleep with Wake-on-LAN; `resume` writes them back.
+    slowed_from: IrqSafeSpinLock<Option<(u16, u16)>>,
     /// True while the device is suspended (datapath gate).
     suspended: AtomicBool,
     /// Keeps the receive pump off the device while `suspend`, `resume` and
@@ -704,6 +707,7 @@ impl AtlNic {
             speed_1000: an_complete,
             duplex_full: true,
             wol_filters: IrqSafeSpinLock::new(crate::wol::WolFilters::default()),
+            slowed_from: IrqSafeSpinLock::new(None),
             suspended: AtomicBool::new(false),
             poll_gate: narf_net::napi::PollGate::new(),
             is_l2cb_v11,
@@ -987,6 +991,17 @@ impl AtlNic {
         };
         let target = crate::wol::ps_link_target(link_up, lpa);
         if let Some(adv) = target.advertise {
+            if let (Ok(advertise), Ok(ctrl1000)) = (
+                self.phy_read(crate::wol::MII_ADVERTISE),
+                self.phy_read(crate::wol::MII_CTRL1000),
+            ) {
+                *self.slowed_from.lock() = Some((advertise, ctrl1000));
+                // `atl1c_phy_setup_adv`: none of the slow modes is a gigabit one.
+                let _ = self.phy_write(
+                    crate::wol::MII_CTRL1000,
+                    ctrl1000 & !crate::wol::ADVERTISE_1000_ALL,
+                );
+            }
             let _ = self.phy_write(crate::wol::MII_ADVERTISE, adv);
             let _ = self.phy_write(
                 MII_BMCR,
@@ -1008,10 +1023,10 @@ impl AtlNic {
     /// renegotiate the PHY down to the lowest partner mode when WoL
     /// is armed (`atl1c_phy_to_ps_link`), run the power-saving
     /// program (`atl1c_power_saving`), and publish link down.
-    /// Idempotent: a second suspend is a no-op success. The PCI PME
-    /// enable is the platform power layer's job
-    /// (`narf_bus::pci_pme`); this programs only the device-side
-    /// wake filtering.
+    /// Idempotent: a second suspend is a no-op success. The bus layer
+    /// arms PME, as [`crate::wake::WolControl`] marked the function as
+    /// one that may wake; this programs only the device-side wake
+    /// filtering.
     ///
     /// Issue #793: the `pm::suspend_plan` runs first — it masks
     /// IMR, acknowledges pending interrupt causes (ISR), and clears
@@ -1135,6 +1150,22 @@ impl AtlNic {
                 rrs: self.rrs_ring.dma_addr().raw(),
             },
         );
+        // `atl1c_phy_reset`: the sleep powered the PHY down or left it
+        // hibernating, and D3hot may have kept it that way.
+        // SAFETY: identity-mapped MMIO.
+        let gphy = unsafe { self.mmio.read32(crate::wol::REG_GPHY_CTRL) };
+        let (hold, release) = crate::wol::phy_reset_words(gphy);
+        // SAFETY: as above.
+        unsafe { self.mmio.write32(crate::wol::REG_GPHY_CTRL, hold) };
+        delay_us(10);
+        // SAFETY: as above.
+        unsafe { self.mmio.write32(crate::wol::REG_GPHY_CTRL, release) };
+        delay_us(crate::wol::PHY_RESET_WAIT_US);
+        // `atl1c_phy_setup_adv`: the modes from before the slow link.
+        if let Some((advertise, ctrl1000)) = self.slowed_from.lock().take() {
+            let _ = self.phy_write(crate::wol::MII_ADVERTISE, advertise);
+            let _ = self.phy_write(crate::wol::MII_CTRL1000, ctrl1000);
+        }
         // PHY re-init: restart autoneg (Linux `phy_init` re-runs
         // it; the igb resume uses the same ANENABLE|ANRESTART word).
         let _ = self.phy_write(
@@ -1148,6 +1179,11 @@ impl AtlNic {
         );
         Ok(())
     }
+}
+
+/// Busy-wait `us` microseconds; the sleep pumps keep running.
+fn delay_us(us: u64) {
+    let _ = narf_scheduler::responsive_spin_until(|| false, narf_time::Deadline::after_us(us));
 }
 
 // ── PHY MDIO helper ─────────────────────────────────────────────────
@@ -1287,6 +1323,17 @@ impl AtlNic {
     }
 }
 
+impl crate::wake::WakeOnLan for AtlNic {
+    fn wol(&self) -> (u32, u32) {
+        self.get_wol()
+    }
+    fn set_wol(&self, wolopts: u32) -> Result<bool, i32> {
+        const EOPNOTSUPP: i32 = 95;
+        self.set_wol(wolopts).map_err(|_| EOPNOTSUPP)?;
+        Ok(self.wol_filters().to_wufc() != 0)
+    }
+}
+
 impl narf_power::device_pm::DevicePmOps for AtlNic {
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
         self.suspend()
@@ -1391,6 +1438,14 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // the entry from yet — the CONTROLLER slot is never drained
     // either, so the entry lives as long as the device does.
     narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
+
+    // `atl1c_sw_init`: Wake-on-LAN is off until ethtool asks for it.
+    let function = crate::wake::WakeFunction::new(cap, device);
+    function.set(false);
+    let _ = narf_net::iface::set_device_control(
+        dev.ifname(),
+        Arc::new(crate::wake::WolControl::new(dev.clone(), Some(function))),
+    );
 
     // Stage-4 registry (cap-gated)
     let auth = match narf_net::trusted_net_authority() {

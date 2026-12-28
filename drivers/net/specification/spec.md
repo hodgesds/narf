@@ -640,8 +640,10 @@ program (runtime suspend arms link-change only, system suspend arms the
 caller's filters minus link-change when the link is up, an empty armed set
 powers the link down). The ethtool surface is a driver-local read struct
 (drvinfo, forced-link settings, ring parameters, EITR coalesce, pause
-parameters, WoL, RSS sizes, live RX/TX counters); set-side ops are absent
-except WoL (`set_wol_filters` stores the filters the suspend program arms).
+parameters, WoL, RSS sizes, live RX/TX counters). ethtool sets the WoL
+filters that the suspend program arms (`igb_set_wol`); the port-A-or-APME
+gate, the 82576 and I350 NVM words and the I350 boards that start with WoL
+off are `igb/nvm.rs`.
 Suspend masks interrupts, disables queue 0, and arms WoL or stops DMA and
 powers the PHY down; resume clears WUS, programs the station address, the
 link settings, the VLAN filter and the rings again, for D3 may have reset
@@ -812,18 +814,23 @@ frame itself and builds its descriptors from the shared builders.
   the system (`device_set_wakeup_enable`), so the bus arms PME in D3. The
   RTL8126 and RTL8127 resume from a full reset (MAC address, PHY, rings,
   receive filter, MTU). While a Realtek chip sleeps its pumps and its
-  transmit watchdog keep off the registers. The other wired families
-  arm magic-packet WoL with their own driver-local surfaces
-  (issue #792): igb programs WUC/WUFC/WUS (`set_wol_filters` +
-  `suspend`); ixgbe arms WUC/WUFC/WUS plus IPv4/IPv6 wake
-  addresses, gated by the board-cap word; i40e programs
-  `PFPM_APM`/`PFPM_WUFC` plus the two `mac_address_write`
-  magic-wake steps, gated by the board record (controlling PF +
-  NVM WoL word + MC-magic-wake capability); forcedeth programs
-  `WakeUpFlags` (`0x1111`) with the `PFF_ALWAYS|MYADDR` + RX-start
-  suspend program; atl1c programs `WOL_CTRL` via
-  `atl1c_power_saving` (magic + link-change, with the AR8161 rev
-  0xc1 pattern quirk). e1000 WoL stays unimplemented — blocked on
+  transmit watchdog keep off the registers. From the RTL8168G on, a chip
+  that waits for a wake-up slows its link (`phy_speed_down`), receives what
+  the filters need, and advertises its full speeds again on resume. The other
+  wired families give ethtool the same get and set (`NicControl::wol`,
+  `set_wol`), with Linux's default at probe:
+  igb programs WUC/WUFC/WUS; `nvm.rs` asks the NVM and the board which ports
+  can wake, and those start with the magic packet. ixgbe arms WUC/WUFC/WUS,
+  gated by the board-cap word, magic packet at first; the E610 takes its
+  filters at once and gives up the wake by APM for them. i40e programs
+  `PFPM_APM`/`PFPM_WUFC` plus the two `mac_address_write` magic-wake steps
+  for the controlling PF of a board whose NVM allows it, magic packet at
+  first. forcedeth programs `WakeUpFlags` (`0x1111`) with the
+  `PFF_ALWAYS|MYADDR` + RX-start suspend program, off at first. atl1c
+  programs `WOL_CTRL` via `atl1c_power_saving` (magic + link-change, with the
+  AR8161 rev 0xc1 pattern quirk), off at first, and its resume powers the PHY
+  again. tg3 has no Wake-on-LAN: it needs the NVRAM configuration and the
+  chip bring-up first. e1000 WoL stays unimplemented — blocked on
   the gap-4 PM/suspend contract + P5 scope call.
 - **EEE.** Each driver exposes its LPI capabilities
   (`eee_caps`, Linux's `rtl8169_get_lpi_caps` shape: 100/1000FD
@@ -991,8 +998,10 @@ Between the two callbacks the receive pumps, the link sampling and the
 transmit watchdogs touch no register.
 
 A driver that lets ethtool arm Wake-on-LAN also calls
-`device_set_wakeup_enable`, as Linux's `set_wol` does (r8169, igc): the bus
-arms PME only with it.
+`device_set_wakeup_enable`, as Linux's `set_wol` does: the bus arms PME only
+with it. `core/src/wake.rs` holds that call (`WakeFunction`), the `WAKE_*`
+bits, and the whole control of a driver that has no other ethtool setting
+(`WolControl`, for atl1c and forcedeth).
 
 ### 3.4 Receive mode (`ndo_set_rx_mode`)
 

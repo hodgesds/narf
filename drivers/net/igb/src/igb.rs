@@ -57,6 +57,8 @@ use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};
 
+use crate::wake;
+
 /// SR-IOV / VMDq state: VF pools, VF MAC/VLAN filters, and the
 /// PF↔VF mailbox dispatcher (issue #1253). Pure register math and
 /// shadow state; the wiring below seeds the shadows from live MMIO
@@ -71,6 +73,9 @@ pub mod eee;
 /// Per-family MTU policy (issue #802): maxima, frame accounting and
 /// the register program for a requested MTU. Pure — no MMIO.
 pub(crate) mod mtu;
+
+/// Which ports can wake the system, from the NVM and the board.
+pub mod nvm;
 
 // ── PCI device IDs ──────────────────────────────────────────────────
 //
@@ -704,10 +709,8 @@ pub fn strip_vlan_tag_in_place(frame: &mut [u8], len: usize) -> Option<usize> {
 // filter fired (write-1-to-clear; Linux clears it with ~0 on resume).
 // The live device does not arm WoL at bring-up: arming belongs to
 // the suspend sequence (`Igb::suspend` programs WUC/WUFC via
-// `wol_suspend_program`), and the EEPROM support probe
-// below still needs NVM access NARF's igb does not have yet — the
-// support decode is provided so the suspend path can use it the
-// moment NVM reads land, not as a claim that probe knows it today.
+// `wol_suspend_program`). Probe asks `nvm::wol_board` whether the
+// port can wake at all, and ethtool changes the filters.
 
 /// WUC — Wakeup Control.
 const REG_WUC: u64 = 0x5800;
@@ -749,6 +752,38 @@ pub struct WolFilters {
 }
 
 impl WolFilters {
+    /// Every `WAKE_*` option that has a filter.
+    pub const ALL_WOLOPTS: u32 =
+        wake::WAKE_PHY | wake::WAKE_UCAST | wake::WAKE_MCAST | wake::WAKE_BCAST | wake::WAKE_MAGIC;
+
+    /// The filters for `ethtool_wolinfo.wolopts`. `None` when an option has
+    /// none.
+    pub const fn from_wolopts(wolopts: u32) -> Option<Self> {
+        if wolopts & !Self::ALL_WOLOPTS != 0 {
+            return None;
+        }
+        Some(Self {
+            link_change: wolopts & wake::WAKE_PHY != 0,
+            magic: wolopts & wake::WAKE_MAGIC != 0,
+            directed_exact: wolopts & wake::WAKE_UCAST != 0,
+            multicast: wolopts & wake::WAKE_MCAST != 0,
+            broadcast: wolopts & wake::WAKE_BCAST != 0,
+        })
+    }
+
+    /// The filters as `ethtool_wolinfo.wolopts`.
+    pub const fn wolopts(&self) -> u32 {
+        (if self.link_change { wake::WAKE_PHY } else { 0 })
+            | (if self.magic { wake::WAKE_MAGIC } else { 0 })
+            | (if self.directed_exact {
+                wake::WAKE_UCAST
+            } else {
+                0
+            })
+            | (if self.multicast { wake::WAKE_MCAST } else { 0 })
+            | (if self.broadcast { wake::WAKE_BCAST } else { 0 })
+    }
+
     /// Magic-packet-only, Linux's default when WoL is supported.
     pub const fn magic_only() -> Self {
         Self {
@@ -861,8 +896,8 @@ pub const fn wus_clear_word() -> u32 {
 // statistics set — rather than a wire protocol. Counters are real:
 // the RX drain and the TX completion paths below bump them, so the
 // snapshot reports observed traffic, not constants. Set-side ops
-// (set_wol, set_rxfh, set_coalesce, set_ringparam) are deliberately
-// absent (pause is wired through NicControl, #4075): changing rings or the RETA table on a live device needs
+// (set_rxfh, set_coalesce, set_ringparam) are deliberately
+// absent (pause and WoL are wired through NicControl, #4075): changing rings or the RETA table on a live device needs
 // the stop/reconfigure sequence the PM commit adds, and advertising
 // setters before it would be a lie. EEE set is the exception (see
 // `Igb::set_eee`): it programs PHY advertisement + MAC LPI live
@@ -945,9 +980,8 @@ pub struct EthtoolInfo {
     pub rings: EthtoolRings,
     pub coalesce: EthtoolCoalesce,
     pub pause: EthtoolPause,
-    /// WoL support: `None` while NVM access (hence the EEPROM APME
-    /// probe) is unavailable — unknown, not false.
-    pub wol_supported: Option<bool>,
+    /// The port can wake the system (`IGB_FLAG_WOL_SUPPORTED`).
+    pub wol_supported: bool,
     pub wol: WolFilters,
     pub rss_indir_size: usize,
     pub rss_key_size: usize,
@@ -1823,6 +1857,8 @@ pub struct Igb {
     stats: IgbStats,
     /// WoL filters the suspend sequence will arm (default: none).
     wol_filters: IrqSafeSpinLock<WolFilters>,
+    /// `IGB_FLAG_WOL_SUPPORTED`, set once at probe.
+    wol_supported: AtomicBool,
     /// Configured pause policy (`igb_get/set_pauseparam`),
     /// programmed into CTRL.RFCE/TFCE, FCRTL/FCRTH and the PHY
     /// advertisement by [`Igb::set_pause`].
@@ -2235,6 +2271,7 @@ impl Igb {
             sriov_auth: IrqSafeSpinLock::new(Some((*device, *cap))),
             stats: IgbStats::default(),
             wol_filters: IrqSafeSpinLock::new(WolFilters::default()),
+            wol_supported: AtomicBool::new(false),
             pause: IrqSafeSpinLock::new(EthtoolPause::default()),
             suspended: AtomicBool::new(false),
             detached: AtomicBool::new(false),
@@ -2382,6 +2419,48 @@ impl Igb {
         *self.wol_filters.lock() = filters;
     }
 
+    /// The Wake-on-LAN half of `igb_probe`. Returns whether the function may
+    /// wake the system with the filters it starts with.
+    fn init_wol(&self, id: narf_bus::DeviceId, func: u8, can_wake: bool) -> bool {
+        let board = nvm::wol_board(
+            &pm::MmioBank::new(&self.mmio),
+            id.device,
+            func,
+            (id.subsystem_vendor, id.subsystem_id),
+            can_wake,
+        );
+        self.wol_supported.store(board.supported, Ordering::Release);
+        if board.magic {
+            self.set_wol_filters(WolFilters::magic_only());
+        }
+        board.supported
+    }
+
+    /// Linux `igb_get_wol`: the supported and the armed `WAKE_*` options.
+    pub fn wol(&self) -> (u32, u32) {
+        if self.wol_supported.load(Ordering::Acquire) {
+            (WolFilters::ALL_WOLOPTS, self.wol_filters.lock().wolopts())
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Linux `igb_set_wol`: the next system sleep arms these filters. Returns
+    /// whether the port may wake the system with them.
+    pub fn set_wol(&self, wolopts: u32) -> Result<bool, i32> {
+        const EOPNOTSUPP: i32 = 95;
+        let filters = WolFilters::from_wolopts(wolopts).ok_or(EOPNOTSUPP)?;
+        if !self.wol_supported.load(Ordering::Acquire) {
+            return if wolopts == 0 {
+                Ok(false)
+            } else {
+                Err(EOPNOTSUPP)
+            };
+        }
+        self.set_wol_filters(filters);
+        Ok(wolopts != 0)
+    }
+
     /// Whole ethtool read surface for this device, from live state.
     pub fn ethtool_info(&self) -> EthtoolInfo {
         let link_up = self.link_up();
@@ -2403,7 +2482,7 @@ impl Igb {
                 tx_usecs: eitr_to_usecs(EITR_START | EITR_CNT_IGNR),
             },
             pause: *self.pause.lock(),
-            wol_supported: None,
+            wol_supported: self.wol_supported.load(Ordering::Acquire),
             wol: *self.wol_filters.lock(),
             rss_indir_size: RETA_SIZE,
             rss_key_size: RSS_KEY_SIZE,
@@ -4574,6 +4653,8 @@ impl Igb {
 #[derive(Debug)]
 pub struct IgbMtuControl {
     controller: Arc<Igb>,
+    /// `None` for a register model.
+    wake: Option<wake::WakeFunction>,
 }
 
 impl narf_net::iface::DeviceControl for IgbMtuControl {
@@ -4586,6 +4667,25 @@ impl narf_net::iface::DeviceControl for IgbMtuControl {
 }
 
 impl narf_net::nic::NicControl for IgbMtuControl {
+    /// Linux `igb_get_wol`.
+    fn wol(&self) -> narf_net::nic::Result<narf_net::nic::WolInfo> {
+        let (supported, wolopts) = self.controller.wol();
+        Ok(narf_net::nic::WolInfo {
+            supported,
+            wolopts,
+            sopass: [0; 6],
+        })
+    }
+
+    /// Linux `igb_set_wol`.
+    fn set_wol(&self, wol: narf_net::nic::WolInfo) -> narf_net::nic::Result<()> {
+        let may_wake = self.controller.set_wol(wol.wolopts)?;
+        if let Some(function) = &self.wake {
+            function.set(may_wake);
+        }
+        Ok(())
+    }
+
     /// Linux `igb_get_pauseparam`: the configured policy.
     fn pause_status(&self) -> narf_net::nic::Result<narf_net::nic::Pause> {
         let p = self.controller.pause();
@@ -5106,10 +5206,17 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         g.push(dev.clone());
         g.len() - 1
     };
+    let func = match device.addr {
+        narf_bus::BusAddr::Pcie(pci) => pci.function,
+        narf_bus::BusAddr::Mmio(_) => 0,
+    };
+    let wake = wake::WakeFunction::new(cap, device);
+    wake.set(dev.init_wol(device.id, func, wake.can_wake()));
     // MTU hook (issue #802): clone for the hook before `dev` is
     // shared; installed after `iface::register` below.
     let mtu_control = Arc::new(IgbMtuControl {
         controller: dev.clone(),
+        wake: Some(wake),
     });
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: alloc::string::String::from(name_for(device.id.device)),
@@ -5673,6 +5780,7 @@ mod tests {
             sriov_auth: IrqSafeSpinLock::new(None),
             stats: IgbStats::default(),
             wol_filters: IrqSafeSpinLock::new(WolFilters::default()),
+            wol_supported: AtomicBool::new(false),
             pause: IrqSafeSpinLock::new(EthtoolPause::default()),
             suspended: AtomicBool::new(false),
             detached: AtomicBool::new(false),
@@ -5730,6 +5838,7 @@ mod tests {
         }
         let control = super::IgbMtuControl {
             controller: igb.clone(),
+            wake: None,
         };
         if control.clock_index() != -1 || control.timestamp_info() != (0x47, 3, 3) {
             return TestResult::Fail("igb ts_info/clock_index wrong before registration");
@@ -6399,6 +6508,7 @@ mod tests {
         };
         let ctl = super::IgbMtuControl {
             controller: alloc::sync::Arc::new(igb),
+            wake: None,
         };
         if DeviceControl::nic(&ctl).is_none() {
             return TestResult::Fail("IgbMtuControl does not expose NicControl");
@@ -6425,6 +6535,7 @@ mod tests {
         igb._msix = None;
         let ctl = super::IgbMtuControl {
             controller: alloc::sync::Arc::new(igb),
+            wake: None,
         };
         if ctl.set_sriov_num_vfs(2) != Err(95) {
             return TestResult::Fail("enable without MSI-X was not EOPNOTSUPP");
@@ -7065,6 +7176,52 @@ mod tests {
     }
     kernel_test_in!("drivers/net/igb", smoke_igb_wol_filters_and_registers);
 
+    /// `igb_get_wol` and `igb_set_wol` through the control.
+    fn smoke_igb_ethtool_wol() -> TestResult {
+        use crate::wake::{WAKE_MAGIC, WAKE_PHY};
+        use narf_net::nic::{NicControl, WolInfo};
+        let Some((igb, _backing)) = fixture_igb_vt() else {
+            return TestResult::Fail("alloc igb WoL fixture");
+        };
+        let ask = |wolopts| WolInfo {
+            supported: 0,
+            wolopts,
+            sopass: [0; 6],
+        };
+        let ctl = super::IgbMtuControl {
+            controller: alloc::sync::Arc::new(igb),
+            wake: None,
+        };
+        // A port that cannot wake says so, and takes no option.
+        if ctl.wol().map(|w| (w.supported, w.wolopts)) != Ok((0, 0))
+            || ctl.set_wol(ask(WAKE_MAGIC)) != Err(95)
+            || ctl.set_wol(ask(0)) != Ok(())
+        {
+            return TestResult::Fail("a port without Wake-on-LAN took an option");
+        }
+        let id = narf_bus::DeviceId {
+            vendor: 0x8086,
+            device: super::IGB_I350_COPPER,
+            class: 0x02_0000,
+            subsystem_vendor: 0x8086,
+            subsystem_id: 1,
+        };
+        if !ctl.controller.init_wol(id, 0, true)
+            || ctl.wol().map(|w| (w.supported, w.wolopts))
+                != Ok((WolFilters::ALL_WOLOPTS, WAKE_MAGIC))
+        {
+            return TestResult::Fail("port A does not start with the magic packet");
+        }
+        if ctl.set_wol(ask(WAKE_MAGIC | WAKE_PHY)) != Ok(())
+            || ctl.controller.wol_filters.lock().to_wufc() != WUFC_MAG | WUFC_LNKC
+            || ctl.set_wol(ask(1 << 4)) != Err(95)
+        {
+            return TestResult::Fail("ethtool did not change what the sleep arms");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/igb", smoke_igb_ethtool_wol);
+
     fn smoke_igb_wol_suspend_and_status() -> TestResult {
         // System suspend with magic-only arms PME + MAG, keeps the
         // link powered (wake needs it).
@@ -7412,6 +7569,7 @@ mod tests {
                 sriov_auth: IrqSafeSpinLock::new(None),
                 stats: IgbStats::default(),
                 wol_filters: IrqSafeSpinLock::new(WolFilters::default()),
+                wol_supported: AtomicBool::new(false),
                 pause: IrqSafeSpinLock::new(EthtoolPause::default()),
                 suspended: AtomicBool::new(false),
                 detached: AtomicBool::new(false),

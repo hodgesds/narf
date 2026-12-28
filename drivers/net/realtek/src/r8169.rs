@@ -1979,8 +1979,8 @@ impl RtlNic {
     /// `rtl_wol_enable_rx`), and tell the OOB firmware the driver
     /// stopped unless WoL needs it (`rtl8168_driver_stop`).
     ///
-    /// LINUX-GAP: `phy_speed_down` (renegotiating the slowest speed
-    /// for WoL) and the tally-counter dump are not done.
+    /// LINUX-GAP: the tally-counter dump is not done, nor
+    /// `phy_speed_down` before the RTL8168G.
     pub async fn down(&self) {
         let ver = self.ver();
         self.up.store(false, Ordering::Release);
@@ -1995,18 +1995,11 @@ impl RtlNic {
             let _ = crate::rtl8168::mac::cleanup(&mut regs, ver);
             crate::rtl8168::mac::disable_exit_l1(&mut regs, ver);
             if wol {
-                use crate::rtl8168::mac;
-                if ver >= 25 {
-                    mac::mod32(
-                        &mut regs,
-                        mac::RX_CONFIG,
-                        0,
-                        mac::ACCEPT_BROADCAST | mac::ACCEPT_MULTICAST | mac::ACCEPT_MY_PHYS,
-                    );
-                }
                 if ver >= 40 {
-                    mac::disable_rxdvgate(&mut regs);
+                    // `config_aneg` of `up_path` is the way back.
+                    let _ = crate::rtl8168::gphy::speed_down(&mut regs, false);
                 }
+                crate::rtl8168::mac::wol_enable_rx(&mut regs, ver);
             }
         }
         if self.dash_type != crate::rtl8168::mac::DashType::None && !wol {
@@ -2820,7 +2813,7 @@ fn r8169_ethtool_bounds() -> narf_net::nic::SettingsBounds {
 
 /// SWOL `wolopts` validation: only the `WAKE_ANY` set Linux
 /// `rtl8169_set_wol` accepts (no WAKE_MAGICSECURE/SecureOn).
-fn wol_opts_from_ethtool(wolopts: u32) -> Option<crate::features::WolOpts> {
+pub(crate) fn wol_opts_from_ethtool(wolopts: u32) -> Option<crate::features::WolOpts> {
     if wolopts & !u32::from(crate::features::WolOpts::ANY.0) != 0 {
         return None;
     }

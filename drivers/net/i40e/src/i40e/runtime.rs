@@ -427,10 +427,8 @@ impl I40eNic {
 
     // ── Wake-on-LAN (issue #792) ────────────────────────────────────
 
-    /// Install the platform-supplied WoL board record (Linux's NVM
-    /// word + partition + capability discovery, once that lane
-    /// lands). Until then the default record reports WoL
-    /// unsupported.
+    /// Install the WoL record of the board (`Hardware::wol_board`). The
+    /// default record reports WoL unsupported.
     pub fn set_wol_board(&self, board: wol::WolBoard) {
         self.wol.lock().board = board;
     }
@@ -467,8 +465,8 @@ impl I40eNic {
     /// regardless of the AQ outcome, as in Linux — and publish
     /// link down. The queue/TX pumps idle on the `suspended`
     /// gate until resume. Idempotent: a second suspend is a
-    /// no-op. The PCI PME enable is the platform power layer's
-    /// job (`narf_bus::pci_pme`); this programs only the
+    /// no-op. The bus layer arms PME of a function that may wake
+    /// ([`crate::wake::WakeFunction`]); this programs only the
     /// device-side wake filtering. A failed magic-wake AQ command
     /// is logged and does not stop the PFPM arming or fail the
     /// suspend: Linux `i40e_suspend` -> `i40e_io_suspend` returns 0
