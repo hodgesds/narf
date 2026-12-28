@@ -10,6 +10,7 @@
 extern crate alloc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
 
 // Tiny CPIO newc archive with a single file "hello" containing "world".
 // Hand-built so the test has zero dependency on a host cpio tool;
@@ -927,7 +928,6 @@ fn smoke_filesystem_fifo_wakes_follow_pipe_rules() -> TestResult {
     {
         return TestResult::Fail("empty FIFO did not park a blocking reader");
     }
-    let cell = reader.readiness().expect("FIFO readiness cell");
     let result = 'checks: {
         if !matches!(fifo_poll_once(writer.write(0, &[1; 64])), Some(Ok(64)))
             || blocked.0.load(Ordering::Relaxed) != 1
@@ -936,10 +936,10 @@ fn smoke_filesystem_fifo_wakes_follow_pipe_rules() -> TestResult {
                 "a write to an empty FIFO did not wake the reader once",
             );
         }
-        let seq = cell.seq();
+        let seq = reader.readiness_seq().expect("FIFO readiness cell");
         if !matches!(fifo_poll_once(writer.write(0, &[2; 64])), Some(Ok(64)))
             || blocked.0.load(Ordering::Relaxed) != 1
-            || cell.seq() != seq
+            || reader.readiness_seq() != Some(seq)
         {
             break 'checks TestResult::Fail("a write to a non-empty FIFO issued a wakeup");
         }
@@ -2004,6 +2004,98 @@ fn smoke_fs_filetype_variants_distinct() -> TestResult {
 kernel_test_in!("filesystem", smoke_fs_filetype_variants_distinct);
 
 // ── filesystem/root_mount ──────────────────────────────────────────
+
+/// A volume whose public LUKS header and raw ext magic overlap detector
+/// signatures. Root selection must classify the container, not its contents.
+struct RootProbeDisk(alloc::vec::Vec<u8>);
+
+impl narf_block::BlockDeviceSync for RootProbeDisk {
+    fn lba_size(&self) -> u32 {
+        512
+    }
+    fn capacity(&self) -> u64 {
+        (self.0.len() / 512) as u64
+    }
+    fn read(&self, lba: u64, blocks: u16, out: &mut [u8]) -> Result<(), narf_block::BlockIoError> {
+        let start = usize::try_from(lba)
+            .ok()
+            .and_then(|lba| lba.checked_mul(512))
+            .ok_or(narf_block::BlockIoError::OutOfRange)?;
+        let len = usize::from(blocks) * 512;
+        let end = start
+            .checked_add(len)
+            .ok_or(narf_block::BlockIoError::OutOfRange)?;
+        let bytes = self
+            .0
+            .get(start..end)
+            .ok_or(narf_block::BlockIoError::OutOfRange)?;
+        out.get_mut(..len)
+            .ok_or(narf_block::BlockIoError::BufferTooSmall)?
+            .copy_from_slice(bytes);
+        Ok(())
+    }
+    fn write(&self, _: u64, _: u16, _: &[u8]) -> Result<(), narf_block::BlockIoError> {
+        Err(narf_block::BlockIoError::DriverError)
+    }
+}
+
+fn smoke_root_luks_header_precedes_filesystem_magic() -> TestResult {
+    use crate::root_mount::{root_volume_kind, RootVolumeKind};
+    use alloc::sync::Arc;
+    use narf_block::fs_detect::{detect_filesystem, FsType};
+    let mut bytes = alloc::vec![0; 4096];
+    bytes[..6].copy_from_slice(b"LUKS\xba\xbe");
+    bytes[6..8].copy_from_slice(&1u16.to_be_bytes());
+    bytes[168..204].copy_from_slice(b"01234567-89ab-cdef-0123-456789abcdef");
+    bytes[1080..1082].copy_from_slice(&0xef53u16.to_le_bytes());
+    let disk: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(RootProbeDisk(bytes));
+    if !matches!(detect_filesystem(&disk), Ok(Some(FsType::Ext))) {
+        return TestResult::Fail("fixture does not reproduce the raw filesystem false match");
+    }
+    match root_volume_kind(&disk) {
+        Ok(Some(RootVolumeKind::Luks)) => TestResult::Pass,
+        _ => TestResult::Fail("filesystem magic hid the LUKS container"),
+    }
+}
+kernel_test_in!(
+    "filesystem/root_mount",
+    smoke_root_luks_header_precedes_filesystem_magic
+);
+
+fn smoke_root_plain_filesystem_classification() -> TestResult {
+    use crate::root_mount::{root_volume_kind, RootVolumeKind};
+    use alloc::sync::Arc;
+    let mut bytes = alloc::vec![0; 4096];
+    bytes[1080..1082].copy_from_slice(&0xef53u16.to_le_bytes());
+    let disk: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(RootProbeDisk(bytes));
+    match root_volume_kind(&disk) {
+        Ok(Some(RootVolumeKind::Filesystem(narf_block::fs_detect::FsType::Ext))) => {
+            TestResult::Pass
+        }
+        _ => TestResult::Fail("plaintext ext volume was not classified"),
+    }
+}
+kernel_test_in!(
+    "filesystem/root_mount",
+    smoke_root_plain_filesystem_classification
+);
+
+fn smoke_root_header_io_error_is_preserved() -> TestResult {
+    use crate::root_mount::{root_volume_kind, RootMountError};
+    use alloc::sync::Arc;
+    let disk: Arc<dyn narf_block::BlockDeviceSync> =
+        Arc::new(RootProbeDisk(alloc::vec::Vec::new()));
+    match root_volume_kind(&disk) {
+        Err(RootMountError::LuksUnlock(narf_block::encrypted::LuksOpenError::Io(
+            narf_block::BlockIoError::OutOfRange,
+        ))) => TestResult::Pass,
+        _ => TestResult::Fail("root header I/O error was hidden"),
+    }
+}
+kernel_test_in!(
+    "filesystem/root_mount",
+    smoke_root_header_io_error_is_preserved
+);
 
 fn smoke_fs_root_mount_factory_register_lookup() -> TestResult {
     use crate::root_mount::{__reset_for_test, factory_count, lookup_factory, register_fs_factory};
@@ -4814,7 +4906,6 @@ fn smoke_fs_fuse_attributes_and_the_page_cache() -> TestResult {
     use alloc::vec::Vec;
     use core::cell::Cell;
     use core::task::{Context, Poll, Waker};
-    use narf_lib::sync::IrqSafeSpinLock;
 
     const NODE: u64 = 3;
     const PAGE: usize = 4096;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Intel iwlwifi PCIe — Wi-Fi 6 / 6E / 7 chips.
 //!
@@ -284,6 +285,7 @@ pub const INTEL_VENDOR: u16 = 0x8086;
 
 #[cfg(feature = "builtin")]
 struct IwlDevice {
+    dma: narf_io::DmaDevice,
     cap: Cap<narf_bus::BusDeviceCap, Write>,
     mmio: MmioRegion,
     chip: ChipConfig,
@@ -350,7 +352,9 @@ impl IwlDevice {
 
         // Serialise MAC header + body into a coherent buffer.
         let total = pkt.mac_hdr_len + pkt.payload.len();
-        let buf = narf_io::alloc_coherent(total, DomainId::DRIVER_0)
+        let buf = self
+            .dma
+            .alloc_coherent(total, DomainId::DRIVER_0)
             .map_err(|_| WirelessError::HardwareError)?;
         // SAFETY: `buf` is a freshly-allocated coherent DMA buffer of
         // exactly `total = mac_hdr_len + payload.len()` bytes, so both
@@ -410,6 +414,7 @@ impl IwlDevice {
     // wide constructor mirroring the device's allocated DMA resources
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        dma: narf_io::DmaDevice,
         mmio: MmioRegion,
         cap: Cap<narf_bus::BusDeviceCap, Write>,
         chip: ChipConfig,
@@ -423,6 +428,7 @@ impl IwlDevice {
         irq_vector: Option<u8>,
     ) -> Self {
         Self {
+            dma,
             mmio,
             cap,
             chip,
@@ -598,7 +604,7 @@ impl WirelessNetIface for IwlDevice {
         let cmd_body = mlme::scan_request_cmd(&iwl_req);
 
         let payload_dma = if let Ok(pd) =
-            narf_io::alloc_coherent(cmd_body.len(), DomainId::DRIVER_0)
+            self.dma.alloc_coherent(cmd_body.len(), DomainId::DRIVER_0)
         {
             // SAFETY: `pd` was just allocated by `alloc_coherent` with
             // length `cmd_body.len()`, so copying exactly that many
@@ -707,7 +713,9 @@ impl WirelessNetIface for IwlDevice {
         };
 
         let frame_bytes = mlme::build_assoc_request(&params);
-        let buf = narf_io::alloc_coherent(frame_bytes.len(), DomainId::DRIVER_0)
+        let buf = self
+            .dma
+            .alloc_coherent(frame_bytes.len(), DomainId::DRIVER_0)
             .map_err(|_| WirelessError::HardwareError)?;
         let mut frame = Frame::new(buf, frame_bytes.len() as u32);
         frame.payload_mut().copy_from_slice(&frame_bytes);
@@ -848,7 +856,7 @@ impl rx::RxHandler for IwlRxHandler {
                     }
                 }
                 // Push to network stack.
-                if let Ok(buf) = narf_io::alloc_coherent(payload.len(), DomainId::DRIVER_0) {
+                if let Ok(buf) = narf_io::alloc_staging(payload.len(), DomainId::DRIVER_0) {
                     let mut frame = Frame::new(buf, payload.len() as u32);
                     frame.payload_mut().copy_from_slice(payload);
                     let _ = self.rx_prod.try_send(frame);

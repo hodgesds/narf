@@ -18,11 +18,11 @@
 extern crate alloc;
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 /// `PM_QOS_DEFAULT_VALUE`: "use the default".
 pub const PM_QOS_DEFAULT_VALUE: i32 = -1;
@@ -55,12 +55,12 @@ pub type FreqQosNotifier = Arc<dyn Fn(i32) + Send + Sync>;
 #[derive(Default)]
 struct Inner {
     /// `(request id, value)`.
-    min: Vec<(u64, i32)>,
-    max: Vec<(u64, i32)>,
+    min: TcbVec<(u64, i32)>,
+    max: TcbVec<(u64, i32)>,
 }
 
 impl Inner {
-    fn list(&mut self, ty: FreqQosType) -> &mut Vec<(u64, i32)> {
+    fn list(&mut self, ty: FreqQosType) -> &mut TcbVec<(u64, i32)> {
         match ty {
             FreqQosType::Min => &mut self.min,
             FreqQosType::Max => &mut self.max,
@@ -88,7 +88,7 @@ enum Action {
 /// requests.
 pub struct FreqQos {
     inner: IrqSafeSpinLock<Inner>,
-    notifiers: IrqSafeSpinLock<Vec<(u64, FreqQosType, FreqQosNotifier)>>,
+    notifiers: IrqSafeSpinLock<TcbVec<(u64, FreqQosType, FreqQosNotifier)>>,
     next_id: AtomicU64,
 }
 
@@ -111,7 +111,7 @@ impl FreqQos {
     pub fn new() -> Arc<Self> {
         Arc::new(FreqQos {
             inner: IrqSafeSpinLock::new(Inner::default()),
-            notifiers: IrqSafeSpinLock::new(Vec::new()),
+            notifiers: IrqSafeSpinLock::new(TcbVec::new()),
             next_id: AtomicU64::new(1),
         })
     }
@@ -142,7 +142,7 @@ impl FreqQos {
         if prev == curr {
             return false;
         }
-        let run: Vec<FreqQosNotifier> = self
+        let run: alloc::vec::Vec<FreqQosNotifier> = self
             .notifiers
             .lock()
             .iter()

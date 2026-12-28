@@ -45,7 +45,7 @@
 use core::sync::atomic::{compiler_fence, Ordering};
 // Every current iGPU PCODE client (modeset and retained cursor/DSB profile)
 // uses this port exclusion. BMG hwmon owns a different PCI function/port.
-static TRANSACTION: narf_lib::mutex::Mutex<()> = narf_lib::mutex::Mutex::new(());
+static TRANSACTION: narf_lib::mutex::SharedMutex<()> = narf_lib::mutex::SharedMutex::new(());
 
 use crate::intel_gpu_aux::MmioWindow;
 

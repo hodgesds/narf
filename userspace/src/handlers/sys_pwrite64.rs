@@ -97,11 +97,10 @@ pub(super) fn write_at(
             }
         };
         // `generic_perform_write`: killable, see `killable_wait::write`.
-        let sync = crate::killable_wait::WriteSync::of_description(
-            endpoint.description.status_flags(),
-        )
-        .with_sb_flags(endpoint.description.sb_flags())
-        .with_inode_flags(endpoint.ops.inode_flags());
+        let sync =
+            crate::killable_wait::WriteSync::of_description(endpoint.description.status_flags())
+                .with_sb_flags(endpoint.description.sb_flags())
+                .with_inode_flags(endpoint.ops.inode_flags());
         let outcome = match write_step(endpoint, task, offset, &mut payload, sync) {
             Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
             Err(crate::killable_wait::Killed) => return Err(EINTR),

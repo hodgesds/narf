@@ -78,7 +78,7 @@ impl Drop for Console {
 }
 
 fn selected() -> Vec<u8> {
-    SELECTED.lock().clone().unwrap_or_default()
+    SELECTED.lock().clone().unwrap_or_default().into()
 }
 
 /// Characters, words and rows, and what is stored of them.
@@ -150,7 +150,7 @@ fn smoke_vt_paste_types_the_selection() -> TestResult {
     let port = vt_port(VT);
     let mut buf = vec![0u8; 1000];
     let nothing = narf_scheduler::block_on_spin(Paste::new(VT));
-    *SELECTED.lock() = Some(b"f-g".to_vec());
+    *SELECTED.lock() = Some(b"f-g".to_vec().into());
     let plain = narf_scheduler::block_on_spin(Paste::new(VT));
     let typed = port.read(&mut buf).map(|n| buf[..n].to_vec());
     MOUSE.store(1, Ordering::Relaxed);
@@ -160,7 +160,7 @@ fn smoke_vt_paste_types_the_selection() -> TestResult {
     let report = port.read(&mut buf).map(|n| buf[..n].to_vec());
 
     MOUSE.store(0, Ordering::Relaxed);
-    *SELECTED.lock() = Some(vec![b'x'; narf_input::BYTE_RING_CAPACITY + 500]);
+    *SELECTED.lock() = Some(vec![b'x'; narf_input::BYTE_RING_CAPACITY + 500].into());
     let woken = Arc::new(Counter(AtomicU32::new(0)));
     let waker = Waker::from(woken.clone());
     let mut cx = Context::from_waker(&waker);

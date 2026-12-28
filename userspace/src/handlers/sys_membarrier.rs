@@ -30,7 +30,6 @@
 //! * `*_RSEQ` needs restartable sequences. `sys_rseq` answers -ENOSYS here,
 //!   so this is Linux's `CONFIG_RSEQ=n` arm, same treatment.
 
-
 #[allow(unused_imports)]
 use super::*;
 
@@ -238,9 +237,7 @@ pub(crate) fn sys_membarrier(ctx: &mut dyn TrapContext) {
         // distinguishes it from GLOBAL_EXPEDITED: it reaches every CPU that
         // runs a program.
         CMD_GLOBAL => barrier_on(|_| true),
-        CMD_GLOBAL_EXPEDITED => {
-            barrier_on(|mm| mm.membarrier_state() & ST_GLOBAL_EXPEDITED != 0)
-        }
+        CMD_GLOBAL_EXPEDITED => barrier_on(|mm| mm.membarrier_state() & ST_GLOBAL_EXPEDITED != 0),
         CMD_REGISTER_GLOBAL_EXPEDITED => match mm() {
             Some(as_ref) => register(&as_ref, ST_GLOBAL_EXPEDITED, ST_GLOBAL_EXPEDITED_READY),
             None => -ENOMEM,

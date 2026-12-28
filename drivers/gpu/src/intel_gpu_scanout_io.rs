@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: separate Intel CPU backing from requester DMA addresses.
 
 //! Production display-only GGTT posting and poll-only primary-plane status.
 //!
@@ -665,6 +666,9 @@ impl<M: DisplayAccess> MmioWindow for PollIo<M> {
 // because the arena is unreachable by those clients; posted reads plus the
 // hardware barrier order PTE writes before plane arm and address reuse.
 unsafe impl<M: DisplayAccess> ScanoutIo for PollIo<M> {
+    fn dma_bar(&self) -> Option<u64> {
+        self.mmio.ggtt_key()
+    }
     fn supports_xr30(&self) -> bool {
         self.xr30_qualified.get()
             && self.format == PteFormat::XeLpg

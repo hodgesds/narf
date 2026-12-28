@@ -130,7 +130,10 @@ pub(crate) fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
         made: IrqSafeSpinLock::new(None),
     });
     hid.hw_open();
-    narf_scheduler::spawn(pad.clone().start());
+    // Built-in domain scoping (#4011 S4): pad service tasks declare
+    // DRIVER_3 ("input"); they talk to their own device over its
+    // transport and the input core's FRAME-heap state.
+    narf_scheduler::spawn_in_domain(pad.clone().start(), narf_lib::id::DomainId::DRIVER_3);
     Some(Arc::new(Binding(pad)))
 }
 
@@ -596,9 +599,12 @@ impl Pad {
             return;
         }
         if let Some(pad) = self.this.upgrade() {
-            narf_scheduler::spawn(async move {
-                pad.send(|state| core::mem::take(&mut state.changes)).await;
-            });
+            narf_scheduler::spawn_in_domain(
+                async move {
+                    pad.send(|state| core::mem::take(&mut state.changes)).await;
+                },
+                narf_lib::id::DomainId::DRIVER_3,
+            );
         }
     }
 
@@ -726,7 +732,10 @@ impl Pad {
             state.show_colour();
         });
         if let Some(pad) = self.this.upgrade() {
-            narf_scheduler::spawn(pad.calibrate_dongle());
+            narf_scheduler::spawn_in_domain(
+                pad.calibrate_dongle(),
+                narf_lib::id::DomainId::DRIVER_3,
+            );
         }
         false
     }

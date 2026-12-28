@@ -28,11 +28,12 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, VecDeque};
+use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -110,13 +111,13 @@ pub struct UeventEnv {
     /// `ACTION=<x>`
     pub action: UeventAction,
     /// `DEVPATH=<path>` — absolute path under /sys.
-    pub devpath: String,
+    pub devpath: ArenaString,
     /// `SUBSYSTEM=<x>` — class name.
-    pub subsystem: String,
+    pub subsystem: ArenaString,
     /// Sequence number (monotonic, assigned on emit).
     pub seqnum: u64,
     /// Extra `KEY=value` pairs appended after the mandatory trio.
-    pub extras: Vec<(String, String)>,
+    pub extras: TcbVec<(ArenaString, ArenaString)>,
     /// The network namespace whose event this is, `None` for one of all
     /// (`kobj_ns_ops`).
     pub net_ns: Option<u64>,
@@ -194,16 +195,16 @@ impl UeventEnv {
 struct Lane {
     /// Whether a reader listens: each one holds this.
     listener: Weak<()>,
-    entries: VecDeque<UeventEnv>,
+    entries: TcbDeque<UeventEnv>,
     /// As [`Ring::floor`].
     floor: u64,
 }
 
 struct Ring {
-    entries: VecDeque<UeventEnv>,
-    lanes: BTreeMap<u64, Lane>,
+    entries: TcbDeque<UeventEnv>,
+    lanes: TcbMap<u64, Lane>,
     /// The readers that hear more than one namespace.
-    hearers: Vec<Weak<Hearing>>,
+    hearers: TcbVec<Weak<Hearing>>,
     next_seqnum: u64,
     /// Lowest seqnum still deliverable: one past the newest event the ring
     /// has ever evicted. A reader whose cursor sits below this missed
@@ -215,9 +216,9 @@ struct Ring {
 impl Ring {
     const fn new() -> Self {
         Self {
-            entries: VecDeque::new(),
-            lanes: BTreeMap::new(),
-            hearers: Vec::new(),
+            entries: TcbDeque::new(),
+            lanes: TcbMap::new(),
+            hearers: TcbVec::new(),
             next_seqnum: 1,
             floor: 1,
         }
@@ -324,7 +325,7 @@ type Heard = (Arc<UeventEnv>, Option<i32>);
 /// The receive queue of such a socket.
 #[derive(Debug, Default)]
 struct HeardQueue {
-    entries: VecDeque<Heard>,
+    entries: TcbDeque<Heard>,
     /// `NETLINK_S_CONGESTED`: an event found no room, and none is taken until the
     /// queue is empty.
     congested: bool,
@@ -355,10 +356,20 @@ impl Hearing {
                 continue;
             }
             // Two events may come here in another order than they were numbered.
-            let at = queue
+            // TcbDeque has no indexed insert; heard events are nearly
+            // ordered, so rebuild only when this one is out of order.
+            if queue
                 .entries
-                .partition_point(|(held, _)| held.seqnum <= event.seqnum);
-            queue.entries.insert(at, (event.clone(), nsid));
+                .back()
+                .is_none_or(|(held, _)| held.seqnum <= event.seqnum)
+            {
+                queue.entries.push_back((event.clone(), nsid));
+            } else {
+                let mut all: Vec<Heard> = core::mem::take(&mut queue.entries).into_iter().collect();
+                let at = all.partition_point(|(held, _)| held.seqnum <= event.seqnum);
+                all.insert(at, (event.clone(), nsid));
+                queue.entries = all.into_iter().collect();
+            }
         }
     }
 
@@ -366,7 +377,7 @@ impl Hearing {
     fn take(&self, max: usize) -> Vec<Heard> {
         let mut queue = self.queue.lock();
         let n = max.min(queue.entries.len());
-        let taken = queue.entries.drain(..n).collect();
+        let taken: Vec<Heard> = (0..n).filter_map(|_| queue.entries.pop_front()).collect();
         // `netlink_rcv_wake`.
         queue.congested &= !queue.entries.is_empty();
         taken
@@ -411,10 +422,18 @@ pub(crate) fn emit_in(
     let env = UeventEnv {
         net_ns: net_ns.or(tagged.then_some(0)),
         action,
-        devpath,
-        subsystem,
+        devpath: ArenaString::copy_from_str(&devpath),
+        subsystem: ArenaString::copy_from_str(&subsystem),
         seqnum: 0, // filled in by Ring::push
-        extras,
+        extras: extras
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    ArenaString::copy_from_str(&k),
+                    ArenaString::copy_from_str(&v),
+                )
+            })
+            .collect(),
     };
     let heard = UEVENT_RING.lock().push(env);
     if let Some((event, hearers)) = heard {
@@ -468,8 +487,8 @@ pub fn boot_replay_dump(max: usize) -> Vec<(u64, &'static str, String, String)> 
             (
                 e.seqnum,
                 e.action.as_str(),
-                e.subsystem.clone(),
-                e.devpath.clone(),
+                String::from(e.subsystem.as_str()),
+                String::from(e.devpath.as_str()),
             )
         })
         .collect()
@@ -624,7 +643,7 @@ impl UeventReader {
         self._listens = match scope {
             UeventScope::Initial => None,
             UeventScope::Namespace(net_ns) | UeventScope::OwnDevices(net_ns) => {
-                let lane = ring.lanes.entry(net_ns).or_default();
+                let lane = ring.lanes.get_or_insert_default(net_ns);
                 let listens = lane.listener.upgrade().unwrap_or_else(|| Arc::new(()));
                 lane.listener = Arc::downgrade(&listens);
                 Some(listens)
@@ -649,10 +668,14 @@ impl UeventReader {
             }
             let (own, _) = ring.read_from(self.next_seqnum, usize::MAX, self.scope);
             let own = own.into_iter().map(|event| (Arc::new(event), None));
-            queue.entries.extend(own);
+            for item in own {
+                queue.entries.push_back(item);
+            }
             // The newest are lost, as in [`Hearing::deliver`].
             if queue.entries.len() > HEARD_AT_FIRST {
-                queue.entries.truncate(HEARD_AT_FIRST);
+                while queue.entries.len() > HEARD_AT_FIRST {
+                    queue.entries.pop_back();
+                }
                 queue.congested = true;
                 queue.overrun = true;
             }

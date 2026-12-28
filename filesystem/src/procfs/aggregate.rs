@@ -824,6 +824,19 @@ fn gen_vmstat() -> Vec<u8> {
     let _ = writeln!(s, "thp_fault_fallback 0");
     let _ = writeln!(s, "thp_collapse_alloc 0");
     let _ = writeln!(s, "thp_collapse_alloc_failed 0");
+    // NARF allocator-deadlock programme counters (not Linux fields):
+    // global allocations entered while a spinlock may have been held,
+    // and slab double-free confirmations cut short by the scan cap.
+    let _ = writeln!(
+        s,
+        "alloc_under_lock {}",
+        narf_memory::context::alloc_under_lock_count()
+    );
+    let _ = writeln!(
+        s,
+        "double_free_scan_truncations {}",
+        narf_memory::slab::double_free_scan_truncations()
+    );
 
     s.into_bytes()
 }
@@ -1931,6 +1944,30 @@ fn smoke_vmstat_slab_unreclaimable_uses_page_units() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/aggregate",
     smoke_vmstat_slab_unreclaimable_uses_page_units
+);
+
+/// `/proc/vmstat` publishes the allocator-deadlock counters.
+fn smoke_vmstat_publishes_alloc_deadlock_counters() -> TestResult {
+    let bytes = gen_vmstat();
+    let Ok(text) = core::str::from_utf8(&bytes) else {
+        return TestResult::Fail("vmstat is not valid UTF-8");
+    };
+    let has = |name: &str| {
+        text.lines().any(|line| {
+            line.strip_prefix(name)
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .is_some()
+        })
+    };
+    if has("alloc_under_lock ") && has("double_free_scan_truncations ") {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("vmstat is missing allocator-deadlock counters")
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/aggregate",
+    smoke_vmstat_publishes_alloc_deadlock_counters
 );
 
 /// /proc/vmstat `numa_*` are the sums of the per-node counters, not a

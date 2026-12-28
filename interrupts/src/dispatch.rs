@@ -34,11 +34,24 @@
 //!
 //! ## Concurrency
 //!
-//! `on_irq` reads handler / waker lists under each vector's
-//! `IrqSafeSpinLock`. Calls happen with IRQs disabled on the
-//! current CPU (interrupt gate clears IF), so the lock is
-//! uncontested in IRQ context on the same CPU. Cross-CPU concurrent
-//! delivery of the same vector serializes via the spinlock.
+//! The handler / waker lists are fixed-capacity arrays in the
+//! static slot, never heap buffers: a list first grown by a driver
+//! or module running in its protection domain would land in that
+//! domain's keyed slab, and trap-context dispatch (FRAME + TCB +
+//! the handler's declared domain) would fault walking a neighbour
+//! domain's chain. Registration therefore allocates nothing,
+//! whoever calls it; overflow is a loud panic, as an allocation
+//! failure on the old `Vec` push was.
+//!
+//! `on_irq` snapshots the handler / waker lists under each
+//! vector's `IrqSafeSpinLock` and runs handlers and wakes after
+//! dropping it: both allocate and take allocator / workqueue /
+//! scheduler locks, which must never nest inside the dispatch
+//! locks. Calls happen with IRQs disabled on the current CPU
+//! (interrupt gate clears IF). Cross-CPU concurrent delivery of
+//! the same vector may run the same handler concurrently, as
+//! shared-INTx handlers must already tolerate; `in_flight` /
+//! `synchronize_irq` still bounds teardown.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use core::task::Waker;
@@ -80,6 +93,16 @@ pub struct HandlerEntry {
     /// `installed_handler_names(vector)` for diagnostics. `'static`
     /// because the entry is stored for the lifetime of the bind.
     pub name: &'static str,
+    /// Protection domain the handler is declared in (raw
+    /// `DomainId`; 0 = FRAME, the undeclared default). On PKS the
+    /// handler runs scoped to FRAME + TCB + this domain
+    /// (`DomainPrimitive::enter_irq_scope`), so a handler that
+    /// touches its device domain's keyed memory must declare it
+    /// here via [`install_handler_named_domain`]; an undeclared
+    /// handler is denied every driver domain. Backends that
+    /// cannot express the scope run the handler with trap-entry
+    /// rights and this field is bookkeeping only.
+    pub domain: u8,
 }
 
 impl core::fmt::Debug for HandlerEntry {
@@ -88,6 +111,173 @@ impl core::fmt::Debug for HandlerEntry {
             .field("name", &self.name)
             .field("cookie", &self.cookie)
             .finish_non_exhaustive()
+    }
+}
+
+/// Handlers one vector's chain holds. Shared INTx lines chain
+/// every sharer; 32 is far past any wired line's sharer count and
+/// bounds the static slot (see the module docs for why the chain
+/// is not a `Vec`).
+pub const MAX_HANDLERS_PER_VECTOR: usize = 32;
+/// Wakers one vector holds. Waiters past this are a driver bug
+/// (each queue waits on its own vector in the standard shape);
+/// overflow panics rather than silently dropping a wake.
+pub const MAX_WAKERS_PER_VECTOR: usize = 32;
+
+/// One vector's handler chain: fixed storage, install order.
+pub struct HandlerChain {
+    entries: [Option<HandlerEntry>; MAX_HANDLERS_PER_VECTOR],
+    len: usize,
+}
+
+impl HandlerChain {
+    pub const fn new() -> Self {
+        Self {
+            entries: [None; MAX_HANDLERS_PER_VECTOR],
+            len: 0,
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &HandlerEntry> + '_ {
+        self.entries[..self.len].iter().filter_map(Option::as_ref)
+    }
+    pub fn first(&self) -> Option<&HandlerEntry> {
+        self.entries[0].as_ref()
+    }
+    fn push(&mut self, entry: HandlerEntry) {
+        assert!(
+            self.len < MAX_HANDLERS_PER_VECTOR,
+            "narf-interrupts: handler chain full ({MAX_HANDLERS_PER_VECTOR} handlers on one vector)"
+        );
+        self.entries[self.len] = Some(entry);
+        self.len += 1;
+    }
+    fn retain(&mut self, mut keep: impl FnMut(&HandlerEntry) -> bool) {
+        let mut write = 0;
+        for read in 0..self.len {
+            let entry = self.entries[read].expect("chain entries below len are present");
+            if keep(&entry) {
+                self.entries[write] = Some(entry);
+                write += 1;
+            }
+        }
+        for slot in &mut self.entries[write..self.len] {
+            *slot = None;
+        }
+        self.len = write;
+    }
+    fn clear(&mut self) {
+        self.entries = [None; MAX_HANDLERS_PER_VECTOR];
+        self.len = 0;
+    }
+    /// Copy the chain out (entries are `Copy`) so dispatch can run the
+    /// handlers after dropping the lock: a handler allocates, queues
+    /// work and wakes tasks, none of which may nest inside the
+    /// dispatch lock (allocator/workqueue/scheduler locks would order
+    /// against every path that takes them before this one).
+    fn snapshot(&self) -> ([Option<HandlerEntry>; MAX_HANDLERS_PER_VECTOR], usize) {
+        (self.entries, self.len)
+    }
+}
+
+impl Default for HandlerChain {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl core::fmt::Debug for HandlerChain {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// One vector's pending wakers: fixed storage, registration order.
+pub struct WakerList {
+    entries: [Option<Waker>; MAX_WAKERS_PER_VECTOR],
+    len: usize,
+}
+
+impl WakerList {
+    pub const fn new() -> Self {
+        Self {
+            entries: [const { None }; MAX_WAKERS_PER_VECTOR],
+            len: 0,
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &Waker> + '_ {
+        self.entries[..self.len].iter().filter_map(Option::as_ref)
+    }
+    fn push(&mut self, waker: Waker) {
+        assert!(
+            self.len < MAX_WAKERS_PER_VECTOR,
+            "narf-interrupts: waker list full ({MAX_WAKERS_PER_VECTOR} wakers on one vector)"
+        );
+        self.entries[self.len] = Some(waker);
+        self.len += 1;
+    }
+    fn retain(&mut self, mut keep: impl FnMut(&Waker) -> bool) {
+        let mut write = 0;
+        for read in 0..self.len {
+            let entry = self.entries[read]
+                .take()
+                .expect("wakers below len are present");
+            if keep(&entry) {
+                self.entries[write] = Some(entry);
+                write += 1;
+            }
+        }
+        self.len = write;
+    }
+    fn clear(&mut self) {
+        for slot in &mut self.entries[..self.len] {
+            *slot = None;
+        }
+        self.len = 0;
+    }
+    /// Clone every waker out, in registration order, leaving the
+    /// registrations in place: trap dispatch wakes the clones after
+    /// dropping the lock (a wake takes scheduler locks and may
+    /// allocate; neither nests inside the waker lock). The registered
+    /// originals stay owned by the list, so dropping a clone after
+    /// the wake is a refcount decrement, not the free the old
+    /// wake-by-reference-under-lock was avoiding.
+    fn snapshot(&self) -> [Option<Waker>; MAX_WAKERS_PER_VECTOR] {
+        let mut out = [const { None }; MAX_WAKERS_PER_VECTOR];
+        for (dst, src) in out.iter_mut().zip(self.entries[..self.len].iter()) {
+            *dst = src.clone();
+        }
+        out
+    }
+    /// Take every waker out, in registration order (the synchronous
+    /// dispatch path consumes them).
+    fn drain(&mut self) -> [Option<Waker>; MAX_WAKERS_PER_VECTOR] {
+        let taken = core::mem::replace(&mut self.entries, [const { None }; MAX_WAKERS_PER_VECTOR]);
+        self.len = 0;
+        taken
+    }
+}
+
+impl Default for WakerList {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl core::fmt::Debug for WakerList {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WakerList").field("len", &self.len).finish()
     }
 }
 
@@ -238,11 +428,11 @@ pub struct Slot {
     pub masked: AtomicBool,
     /// Chain of synchronous handlers. Multiple installed handlers
     /// fire in install order; each can claim or pass the IRQ.
-    pub handlers: IrqSafeSpinLock<Vec<HandlerEntry>>,
+    pub handlers: IrqSafeSpinLock<HandlerChain>,
     /// List of pending wakers. `on_irq` swaps the list out, wakes
     /// every entry, leaves the slot empty for the futures to
     /// re-register on their next poll.
-    pub wakers: IrqSafeSpinLock<Vec<Waker>>,
+    pub wakers: IrqSafeSpinLock<WakerList>,
     /// Count of wake() / wake_by_ref() invocations on registered
     /// Wakers for this vector. Used to debug "future never resolved"
     /// failures where the test's Waker fires but `fired` for the
@@ -279,8 +469,8 @@ impl Slot {
             spurious: AtomicU64::new(0),
             in_flight: AtomicU32::new(0),
             masked: AtomicBool::new(false),
-            handlers: IrqSafeSpinLock::new(Vec::new()),
-            wakers: IrqSafeSpinLock::new(Vec::new()),
+            handlers: IrqSafeSpinLock::new(HandlerChain::new()),
+            wakers: IrqSafeSpinLock::new(WakerList::new()),
             wakes_invoked: AtomicU64::new(0),
             masked_fired: AtomicU64::new(0),
             unhandled: SpuriousState::new(),
@@ -310,12 +500,58 @@ static SLOTS: [Slot; NUM_VECTORS] = [const { Slot::new() }; NUM_VECTORS];
 /// `cookie` is an opaque per-binding value passed back to the
 /// handler (typically a pointer cast to u64).
 pub fn install_handler_named(vector: u8, name: &'static str, cookie: u64, handler: SyncHandler) {
+    install_handler_named_domain(vector, name, cookie, handler, 0);
+}
+
+/// [`install_handler_named`] for a handler declared in protection
+/// `domain` (raw `DomainId`, 0..=15): on PKS the handler runs
+/// scoped to FRAME + TCB + `domain` and faults on every other
+/// domain's keyed memory. Declare the domain whose keyed heap /
+/// image the handler touches; FRAME (0) is the undeclared scope
+/// and denies all driver domains. Out-of-budget domains are
+/// clamped to FRAME rather than widening the scope by accident.
+pub fn install_handler_named_domain(
+    vector: u8,
+    name: &'static str,
+    cookie: u64,
+    handler: SyncHandler,
+    domain: u8,
+) {
     check_no_reentry("install_handler_named", vector);
     let mut g = SLOTS[vector as usize].handlers.lock();
     g.push(HandlerEntry {
         handler,
         cookie,
         name,
+        domain: if domain < 16 { domain } else { 0 },
+    });
+}
+
+/// [`install_handler_named_domain`] for a context-free handler that
+/// services every instance of its family (the USB host ISRs drain
+/// all controllers): installing the same `name` + handler on a
+/// vector again is a no-op, so several controllers sharing one
+/// INTx vector chain the handler once, as the legacy shim did,
+/// while still declaring its domain. A different handler under
+/// the same name is a programming error and still chains.
+pub fn install_handler_named_domain_once(
+    vector: u8,
+    name: &'static str,
+    handler: SyncHandler,
+    domain: u8,
+) {
+    check_no_reentry("install_handler_named_domain_once", vector);
+    let mut g = SLOTS[vector as usize].handlers.lock();
+    if g.iter()
+        .any(|h| h.name == name && h.handler as usize == handler as usize)
+    {
+        return;
+    }
+    g.push(HandlerEntry {
+        handler,
+        cookie: 0,
+        name,
+        domain: if domain < 16 { domain } else { 0 },
     });
 }
 
@@ -344,8 +580,10 @@ fn legacy_install(vector: u8, handler: fn()) {
     // legacy handler just replaces the stored fn pointer.
     let chain_present = {
         let g = SLOTS[vector as usize].handlers.lock();
-        g.iter()
-            .any(|h| h.handler as usize == legacy_bridge as usize)
+        let present = g
+            .iter()
+            .any(|h| h.handler as usize == legacy_bridge as usize);
+        present
     };
     if !chain_present {
         install_handler_named(vector, "legacy", vector as u64, legacy_bridge);
@@ -394,6 +632,19 @@ pub fn installed_handler_names(vector: u8) -> Vec<&'static str> {
         .lock()
         .iter()
         .map(|h| h.name)
+        .collect()
+}
+
+/// Snapshot the declared protection domain of each handler in
+/// `vector`'s chain, in install order (0 = FRAME/undeclared).
+/// Diagnostics and tests: the census of which handlers declared
+/// a domain is what makes the IRQ scope auditable.
+pub fn installed_handler_domains(vector: u8) -> Vec<u8> {
+    SLOTS[vector as usize]
+        .handlers
+        .lock()
+        .iter()
+        .map(|h| h.domain)
         .collect()
 }
 
@@ -565,6 +816,36 @@ fn publish_interrupted_state(
     }
 }
 
+/// Run `body` inside the IRQ scope for `domain` (FRAME + TCB +
+/// `domain` on PKS), restoring the trap-entry rights after. A
+/// backend that cannot express the scope (`None`) runs `body`
+/// with the rights trap entry installed — never a silent claim
+/// of handler scoping.
+///
+/// Only real trap dispatch is scoped: there the body runs on the
+/// hardirq stack (TCB-keyed once guarded), which the scope keeps
+/// reachable. A synchronous `on_irq` call (smoke tests, driver
+/// self-tests) keeps the caller's rights instead — the caller
+/// may be on a domain-keyed stack the handler scope would deny,
+/// and it chose to run the handler inline.
+fn with_irq_scope<R>(domain: u8, body: impl FnOnce() -> R) -> R {
+    use narf_arch::DomainPrimitive;
+    if !narf_lib::context::in_trap_handler() {
+        return body();
+    }
+    // SAFETY: backend preconditions are the trait's; the PKS impl
+    // checks `pks::is_active()` itself and refuses otherwise, and
+    // the scope is exited on this CPU before returning.
+    let saved = unsafe { narf_arch::Domain::enter_irq_scope(domain) };
+    let result = body();
+    if let Some(saved) = saved {
+        // SAFETY: matching entry above, same CPU, IRQs masked by
+        // the interrupt gate / synchronous-dispatch contract.
+        unsafe { narf_arch::Domain::exit_domain(saved) };
+    }
+    result
+}
+
 fn dispatch_irq(vector: u8) {
     let s = &SLOTS[vector as usize];
 
@@ -599,39 +880,55 @@ fn dispatch_irq(vector: u8) {
     {
         let _dispatch = DispatchGuard::new(vector);
 
-        // Walk the handler chain under the lock. No allocation
-        // (clone()) here because we're in IRQ context — the
-        // sleepable allocator path would panic. Same-vector
-        // re-entry from a handler is now a clear panic via
-        // check_no_reentry rather than a silent deadlock.
+        // Snapshot the handler chain under the lock, then run the
+        // handlers unlocked. A handler is arbitrary driver code: it
+        // allocates, queues work and wakes tasks, and holding the
+        // dispatch lock across it orders the allocator, workqueue
+        // and scheduler locks inside this one — the inverse of
+        // paths that reach dispatch state while holding them, and a
+        // same-vector install/remove from a handler would spin on
+        // its own lock. Entries are `Copy`, so the snapshot is a
+        // fixed stack array: no allocation in IRQ context.
+        // Same-vector re-entry from a handler is still a clear
+        // panic via check_no_reentry (the dispatch marker above is
+        // held for the whole walk), and `in_flight` still covers
+        // the walk, so `synchronize_irq` teardown semantics are
+        // unchanged: a handler removed mid-dispatch may still run
+        // for this delivery, exactly as one removed after the old
+        // lock was taken on another CPU could.
+        let (chain, chain_len) = s.handlers.lock().snapshot();
+        let chain_was_nonempty = chain_len != 0;
         let mut any_handled = false;
-        let chain_was_nonempty;
+        for h in chain[..chain_len].iter().flatten() {
+            tracepoint::irq_handler_entry(u32::from(vector), h.name);
+            // Each handler runs in its declared domain scope
+            // (FRAME for undeclared), never with the interrupted
+            // context's full rights and never with a chained
+            // neighbour's domain.
+            let status = with_irq_scope(h.domain, || (h.handler)(h.cookie));
+            let handled = matches!(status, IrqStatus::Handled);
+            tracepoint::irq_handler_exit(u32::from(vector), handled);
+            any_handled |= handled;
+        }
         let mut bad: Option<(u32, BadIrqHandlers)> = None;
-        {
+        // Linux `note_interrupt`, under the same lock that serialises
+        // the chain (Linux's `desc->lock`): a handled interrupt on a
+        // vector with no recent unhandled one costs one load. The
+        // lock is re-taken only for the accounting, after the
+        // handlers have run unlocked; the report copies the chain
+        // as it stands then.
+        if chain_was_nonempty && irqdebug_applies(vector) {
+            let now = if any_handled {
+                0
+            } else {
+                narf_time::now_cycles()
+            };
             let g = s.handlers.lock();
-            chain_was_nonempty = !g.is_empty();
-            for h in g.iter() {
-                tracepoint::irq_handler_entry(u32::from(vector), h.name);
-                let status = (h.handler)(h.cookie);
-                let handled = matches!(status, IrqStatus::Handled);
-                tracepoint::irq_handler_exit(u32::from(vector), handled);
-                any_handled |= handled;
-            }
-            // Linux `note_interrupt`, under the same lock that serialises
-            // the chain (Linux's `desc->lock`): a handled interrupt on a
-            // vector with no recent unhandled one costs one load.
-            if chain_was_nonempty && irqdebug_applies(vector) {
-                let now = if any_handled {
-                    0
-                } else {
-                    narf_time::now_cycles()
-                };
-                if let Some(unhandled) =
-                    s.unhandled
-                        .note(any_handled, now, narf_time::ns_to_cycles(UNHANDLED_GAP_NS))
-                {
-                    bad = Some((unhandled, BadIrqHandlers::copy(&g)));
-                }
+            if let Some(unhandled) =
+                s.unhandled
+                    .note(any_handled, now, narf_time::ns_to_cycles(UNHANDLED_GAP_NS))
+            {
+                bad = Some((unhandled, BadIrqHandlers::copy(&g)));
             }
         }
         if chain_was_nonempty && !any_handled {
@@ -644,12 +941,15 @@ fn dispatch_irq(vector: u8) {
         // Wake registered futures. Two paths:
         //
         // 1. Real trap context (called from trap.rs which set
-        //    `in_trap_handler`) — use `wake_by_ref` so we don't
-        //    drop the Waker's Arc. Arc drops can trigger a
-        //    sleepable allocator free, which panics in IRQ
-        //    context. Wakers stay in the dispatch vec — futures
+        //    `in_trap_handler`) — snapshot-clone the wakers under
+        //    the lock and `wake_by_ref` the clones after dropping
+        //    it: a wake takes scheduler locks and may allocate,
+        //    which must not nest inside the waker lock. The
+        //    registered originals stay in the list — futures
         //    re-register on each poll and call `clear_waker` on
-        //    completion, so this doesn't leak in steady state.
+        //    completion — so dropping a clone after its wake is a
+        //    refcount decrement against the still-registered
+        //    original, not a free in IRQ context.
         // 2. Synchronous call (smoke tests, non-trap callers) —
         //    drain + wake() (consume), since the caller is
         //    allowed to allocate and expects "after on_irq
@@ -660,20 +960,27 @@ fn dispatch_irq(vector: u8) {
         // harness disables IRQs for some smokes which would
         // mis-identify them as real trap context.
         if narf_lib::context::in_trap_handler() {
-            let g = s.wakers.lock();
-            let count = g.len();
-            for w in g.iter() {
-                w.wake_by_ref();
-            }
-            s.wakes_invoked.fetch_add(count as u64, Ordering::Relaxed);
-            // Don't drain — wake_by_ref kept the Wakers in place.
-            // Stale entries are cleaned up by `clear_waker` from
-            // the future's Drop path or by the next IRQ's wake
-            // (idempotent for already-completed tasks).
+            let snapshot = s.wakers.lock().snapshot();
+            let mut count = 0u64;
+            // Waking is frame work (scheduler queues): FRAME scope,
+            // no driver domain, whatever the handlers declared.
+            with_irq_scope(0, || {
+                for w in snapshot.iter().flatten() {
+                    w.wake_by_ref();
+                    count += 1;
+                }
+            });
+            s.wakes_invoked.fetch_add(count, Ordering::Relaxed);
+            // Don't drain — the registrations stay in place; only
+            // the snapshot clones drop here. Stale entries are
+            // cleaned up by `clear_waker` from the future's Drop
+            // path or by the next IRQ's wake (idempotent for
+            // already-completed tasks).
         } else {
             // Synchronous: drain + consume.
             let mut count = 0u64;
-            for w in s.wakers.lock().drain(..) {
+            let drained = s.wakers.lock().drain();
+            for w in drained.into_iter().flatten() {
                 w.wake();
                 count += 1;
             }
@@ -1030,9 +1337,9 @@ struct BadIrqHandlers {
 }
 
 impl BadIrqHandlers {
-    fn copy(chain: &[HandlerEntry]) -> Self {
+    fn copy(chain: &HandlerChain) -> Self {
         let mut entries = [None; 8];
-        for (slot, h) in entries.iter_mut().zip(chain) {
+        for (slot, h) in entries.iter_mut().zip(chain.iter()) {
             *slot = Some(*h);
         }
         Self {
@@ -1361,3 +1668,37 @@ pub fn nmi_fire_count() -> u64 {
 pub fn nmi_spurious_count() -> u64 {
     NMI_SPURIOUS.load(Ordering::Acquire)
 }
+
+/// A handler chain and waker list first touched inside a driver
+/// domain stay usable from FRAME: their storage is the static slot,
+/// so registration allocates nothing into the registering domain's
+/// keyed slab (the shared-allocation sweep; trap dispatch walks
+/// these lists with FRAME + TCB + the handler's domain rights and
+/// would fault on a neighbour domain's heap buffer).
+fn smoke_dispatch_lists_registered_in_domain_usable_in_frame() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    fn handler(_cookie: u64) -> IrqStatus {
+        IrqStatus::Handled
+    }
+    let Ok(vector) = crate::vector::alloc() else {
+        return TestResult::Skip("no free vector");
+    };
+    {
+        let _scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(
+            narf_lib::id::DomainId::DRIVER_3,
+        );
+        install_handler_named_domain(vector, "domain-registered", 7, handler, 12);
+    }
+    let names = installed_handler_names(vector);
+    let domains = installed_handler_domains(vector);
+    let removed = remove_handler(vector, "domain-registered", 7);
+    let _ = crate::vector::free(vector);
+    if names != ["domain-registered"] || domains != [12] || !removed {
+        return TestResult::Fail("a domain-registered handler is not usable from FRAME");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "interrupts/dispatch",
+    smoke_dispatch_lists_registered_in_domain_usable_in_frame
+);

@@ -27,6 +27,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -42,10 +43,10 @@ const EADDRNOTAVAIL: i32 = 99;
 #[derive(Clone, Debug)]
 struct Dummy {
     id: u64,
-    name: String,
+    name: narf_lib::tcb_arena::TcbString,
 }
 
-static DUMMIES: IrqSafeSpinLock<Vec<Dummy>> = IrqSafeSpinLock::new(Vec::new());
+static DUMMIES: IrqSafeSpinLock<TcbVec<Dummy>> = IrqSafeSpinLock::new(TcbVec::new());
 static NR_DUMMIES: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -131,7 +132,7 @@ fn dummy_newlink(req: &LinkReq<'_>, _data: Option<&[u8]>) -> Result<String, i32>
         let mut g = DUMMIES.lock();
         g.push(Dummy {
             id,
-            name: name.clone(),
+            name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
         });
         NR_DUMMIES.store(g.len(), Ordering::Release);
     }
@@ -194,7 +195,11 @@ pub static DUMMY_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
 /// Every dummy device, for tests.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    let names: Vec<String> = DUMMIES.lock().iter().map(|d| d.name.clone()).collect();
+    let names: Vec<String> = DUMMIES
+        .lock()
+        .iter()
+        .map(|d| String::from(d.name.as_str()))
+        .collect();
     for name in names {
         let _ = dummy_dellink(&name);
     }

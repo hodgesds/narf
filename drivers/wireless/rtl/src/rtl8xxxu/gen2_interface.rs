@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Gen2 (RTL8192EU / RTL8723BU) station netdev publication over one
 //! retained native USB owner, after `wait_admit` qualified this exact
@@ -558,7 +559,7 @@ impl<C: ControlIo, B: PacketIo> Device<C, B> {
                 }
             }
             for bytes in &frames {
-                if let Ok(buffer) = crate::platform::io::alloc_coherent(
+                if let Ok(buffer) = crate::platform::io::alloc_staging(
                     bytes.len(),
                     crate::platform::lib::id::DomainId::DRIVER_0,
                 ) {
@@ -589,7 +590,7 @@ impl<C: ControlIo, B: PacketIo> Device<C, B> {
         {
             return Err(());
         }
-        let buffer = crate::platform::io::alloc_coherent(
+        let buffer = crate::platform::io::alloc_staging(
             bytes.len(),
             crate::platform::lib::id::DomainId::DRIVER_0,
         )

@@ -136,14 +136,15 @@ static OWNER: Mutex<Option<alloc::boxed::Box<boot::ColdBoot>>> = Mutex::new(None
 // Advancing generation excludes old readers from replacement hardware.
 static READ_GENERATION: narf_lib::sync::IrqSafeSpinLock<u64> =
     narf_lib::sync::IrqSafeSpinLock::new(0);
-static SUBMITTER: narf_lib::sync::IrqSafeSpinLock<Option<Arc<Submitter>>> =
+static SUBMITTER: narf_lib::sync::IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbArc<Submitter>>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
 #[allow(
     clippy::vec_box,
     reason = "retain large owners without moving them onto the kernel stack"
 )]
-static QUARANTINED: narf_lib::sync::IrqSafeSpinLock<Vec<alloc::boxed::Box<boot::ColdBoot>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+static QUARANTINED: narf_lib::sync::IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<alloc::boxed::Box<boot::ColdBoot>>,
+> = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 static RECOVERY_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 static RECOVERIES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub fn recoveries() -> u64 {
@@ -387,11 +388,21 @@ unsafe fn prepare_owner(
     );
     // SAFETY: inventory covers every inherited client and CPU framebuffer
     // writers are paused. Construction performs bounded reads, never writes.
-    let prepared =
-        unsafe { boot::ColdBoot::new(gpu, pci, authority, &pool, unmapped, firmware, training) }
-            .map_err(Error::Firmware)?;
-    *owner = Some(alloc::boxed::Box::new(prepared));
+    *owner = Some(box_owner(unsafe {
+        boot::ColdBoot::new(gpu, pci, authority, &pool, unmapped, firmware, training)
+    })?);
     Ok(Some(affected))
+}
+
+// Consume the constructor's result directly. Extracting the 3.8 KiB
+// owner with ? before boxing it kept two copies in the planning frame.
+#[inline(never)]
+fn box_owner(
+    prepared: Result<boot::ColdBoot, boot::Error>,
+) -> Result<alloc::boxed::Box<boot::ColdBoot>, Error> {
+    prepared
+        .map(alloc::boxed::Box::new)
+        .map_err(Error::Firmware)
 }
 
 /// Prepare all firmware and VRAM exclusions, then reserve exclusive MMIO
@@ -519,7 +530,7 @@ fn register_submitter(
     watches: [crate::amdgpu_ring_watch::RingWatch; RINGS],
 ) {
     if let (Some(card), Some(fence)) = (boot::ColdBoot::drm_card(), boot.client_fence_reader()) {
-        let submitter = Arc::new(Submitter {
+        let submitter = narf_lib::tcb_arena::TcbArc::new(Submitter {
             card,
             generation: *READ_GENERATION.lock(),
             fence,
@@ -553,7 +564,7 @@ fn register_submitter(
             boot.proven_video(),
             boot.client_media_firmware_version(),
         );
-        crate::amdgpu_cs::register_submitter(card, submitter.clone());
+        crate::amdgpu_cs::register_submitter_arena(card, submitter.clone());
         narf_scheduler::spawn(watchdog(submitter));
         if SHADER_PROOF.load(core::sync::atomic::Ordering::Acquire)
             && matches!(boot.shader_result(), Some(Ok(_)))
@@ -622,7 +633,10 @@ async unsafe fn recover_placed(
 /// eviction widened.
 struct Suspended {
     quiesced: Quiesced,
-    domains: Vec<(Arc<crate::amdgpu_gem::GemObject>, u64)>,
+    domains: Vec<(
+        narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+        u64,
+    )>,
     /// Runtime suspend through BACO/BAMACO: how PMFW was told to enter.
     baco: Option<Baco>,
 }
@@ -1127,7 +1141,7 @@ pub unsafe fn register_system_pm() {
 /// A withdrawn owner between `quiesce` and `restart`.
 struct Quiesced {
     retained: RecoveryOwner,
-    old_submitter: Option<Arc<Submitter>>,
+    old_submitter: Option<narf_lib::tcb_arena::TcbArc<Submitter>>,
     old_clearer: ResetClearer,
     placement: ResetPlacement,
     restart_display: bool,
@@ -1143,8 +1157,8 @@ struct ResetPlacement {
     quarantine: fn(crate::amdgpu_gem::PlacementGuard),
 }
 static QUARANTINED_PLACEMENTS: narf_lib::sync::IrqSafeSpinLock<
-    Vec<crate::amdgpu_gem::PlacementGuard>,
-> = narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+    narf_lib::tcb_arena::TcbVec<crate::amdgpu_gem::PlacementGuard>,
+> = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 impl ResetPlacement {
     /// # Safety
     /// A whole-device reset completed; no old DMA can reach its resources.
@@ -1173,8 +1187,9 @@ struct ResetClearer {
     clearer: Option<VramClearer>,
     quarantine: fn(VramClearer),
 }
-static QUARANTINED_CLEARERS: narf_lib::sync::IrqSafeSpinLock<Vec<VramClearer>> =
-    narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+static QUARANTINED_CLEARERS: narf_lib::sync::IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<VramClearer>,
+> = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 impl ResetClearer {
     /// # Safety
     /// A whole-device reset completed; no old DMA can reach its resources.
@@ -2038,34 +2053,34 @@ impl Submitter {
         })
     }
     /// Emit eligible entity heads and record their hardware fences.
-    async fn drain(self: Arc<Self>, ring: usize) {
+    async fn drain(this: narf_lib::tcb_arena::TcbArc<Self>, ring: usize) {
         loop {
-            let Some((guard, ready)) = self.queues[ring].next(self.card).await else {
+            let Some((guard, ready)) = this.queues[ring].next(this.card).await else {
                 return;
             };
             let job = guard.job();
             if job.health.lost_vram() {
                 job.health.mark_canceled();
                 let ticket = job.ticket;
-                self.fail_queued(ring, ticket, narf_filesystem::FsError::Canceled);
+                this.fail_queued(ring, ticket, narf_filesystem::FsError::Canceled);
                 guard.disarm();
                 continue;
             }
             if let Some(error) = job.health.error() {
                 let ticket = job.ticket;
-                self.fail_queued(ring, ticket, error);
+                this.fail_queued(ring, ticket, error);
                 guard.disarm();
                 continue;
             }
             if let Err(error) = ready {
                 let ticket = job.ticket;
-                self.fail_queued(ring, ticket, error);
+                this.fail_queued(ring, ticket, error);
                 guard.disarm();
                 continue;
             }
-            if let Err(error) = self.emit(job, ring as u32).await {
+            if let Err(error) = this.emit(job, ring as u32).await {
                 let ticket = job.ticket;
-                self.fail_queued(ring, ticket, error);
+                this.fail_queued(ring, ticket, error);
             }
             guard.disarm();
         }
@@ -2269,12 +2284,10 @@ pub(crate) fn fence_interrupt() {
 
 /// Check the card's rings for timed-out jobs every 100 ms while `submitter`
 /// stays the card's registered one.
-async fn watchdog(submitter: Arc<Submitter>) {
+async fn watchdog(submitter: narf_lib::tcb_arena::TcbArc<Submitter>) {
     loop {
         narf_time::SleepUntil::new(narf_time::Deadline::after_us(100_000).as_instant()).await;
-        let current = crate::amdgpu_cs::submitter(submitter.card);
-        let ours: Arc<dyn crate::amdgpu_cs::Submitter> = submitter.clone();
-        if !current.is_some_and(|c| Arc::ptr_eq(&c, &ours)) {
+        if !crate::amdgpu_cs::submitter_is(submitter.card, &submitter) {
             return;
         }
         submitter.watch().await;
@@ -2350,7 +2363,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
         &'a self,
         vm: &'a crate::amdgpu_vm::VmState,
         submission: &'a crate::amdgpu_cs::Submission,
-        health: &'a Arc<crate::amdgpu_ctx::Health>,
+        health: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
         deps: &'a [Arc<dyn narf_filesystem::DrmFence>],
     ) -> core::pin::Pin<
         alloc::boxed::Box<
@@ -2480,7 +2493,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                 narf_scheduler::spawn(crate::amdgpu_cs::serve_queue(
                     this,
                     move |s| &s.queues[id],
-                    move |s| s.drain(id),
+                    move |s| Submitter::drain(s, id),
                 ));
             }
             Ok(ticket)
@@ -2963,7 +2976,11 @@ enum Work {
         dst: u64,
         bytes: u64,
         flags: u32,
-        upload: Option<(Arc<crate::amdgpu_gem::GemPlacement>, u64, usize)>,
+        upload: Option<(
+            narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
+            u64,
+            usize,
+        )>,
     },
 }
 impl core::fmt::Debug for Work {
@@ -3075,6 +3092,8 @@ impl narf_filesystem::DrmFence for ClearFence {
     /// Signalled for a job given up as well, so that its waiters go on;
     /// `status` tells the two apart.
     fn is_signalled(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         use core::sync::atomic::Ordering;
         if self.gone.load(Ordering::Acquire) || self.landed.load(Ordering::Acquire) {
             return true;
@@ -3093,6 +3112,8 @@ impl narf_filesystem::DrmFence for ClearFence {
     }
     /// ENODEV for a job that was given up.
     fn status(&self) -> i32 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         if self.gone.load(core::sync::atomic::Ordering::Acquire) {
             return -19;
         }
@@ -4586,7 +4607,7 @@ struct CommitFrames {
     format: SurfaceFormat,
     setup: boot::PlaneSetup,
     /// The pins of the client framebuffers the update scans out in place.
-    pins: Vec<Arc<crate::amdgpu_gem::ScanoutPin>>,
+    pins: Vec<narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::ScanoutPin>>,
 }
 impl CommitFrames {
     /// Slot `slot`'s framebuffer in the waiting frame, its format and its
@@ -5086,9 +5107,9 @@ fn retire_scanout_pins(boot: &boot::ColdBoot, display: u8) {
 /// in, taken out (the others stay): what cleanup_fb may unpin once the
 /// HUBPs report those addresses in use.
 pub(crate) fn retire_unfetched(
-    pins: &mut Vec<Arc<crate::amdgpu_gem::ScanoutPin>>,
+    pins: &mut Vec<narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::ScanoutPin>>,
     fetched: &[Option<u64>],
-) -> Vec<Arc<crate::amdgpu_gem::ScanoutPin>> {
+) -> Vec<narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::ScanoutPin>> {
     let (keep, retired) = core::mem::take(pins).into_iter().partition(|pin| {
         let (start, len) = (pin.address(), pin.byte_len());
         fetched
@@ -5182,7 +5203,9 @@ struct PresentSlot {
     /// The pinned client framebuffers its HUBPs may fetch: the planes
     /// scanned out in place, until `retire_scanout_pins` sees them no
     /// longer fetched.
-    pins: narf_lib::sync::IrqSafeSpinLock<Vec<Arc<crate::amdgpu_gem::ScanoutPin>>>,
+    pins: narf_lib::sync::IrqSafeSpinLock<
+        Vec<narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::ScanoutPin>>,
+    >,
     /// What the primary's staged buffers hold, for damaged (DIRTYFB) frames.
     damage: narf_lib::sync::IrqSafeSpinLock<crate::amdgpu_present_damage::Damage>,
 }
@@ -6155,7 +6178,7 @@ pub enum CursorContent {
 /// programs the cursor), then copies the rows for the hardware cursor.
 #[derive(Clone, Debug)]
 pub struct GemCursor {
-    pub pin: Arc<crate::amdgpu_gem::ScanoutPin>,
+    pub pin: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::ScanoutPin>,
     pub offset: u32,
     pub pitch: u32,
     pub width: u32,
@@ -6183,7 +6206,7 @@ impl GemCursor {
     }
     /// The same commit's content: the same pin.
     pub(crate) fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.pin, &other.pin)
+        narf_lib::tcb_arena::TcbArc::ptr_eq(&self.pin, &other.pin)
     }
 }
 /// How long the cursor task waits for a GEM cursor's writes before it
@@ -10268,7 +10291,7 @@ mod tests {
                 || x.pitch_bytes != 512
                 || x.chroma.is_some()
                 || frames.pins.len() != 1
-                || !Arc::ptr_eq(&frames.pins[0], &pin)
+                || !narf_lib::tcb_arena::TcbArc::ptr_eq(&frames.pins[0], &pin)
             {
                 return Err("in-place surface or its pin");
             }

@@ -53,6 +53,7 @@ pub mod scsi_device;
 pub mod sealed_blob;
 pub mod sg;
 pub mod stats;
+pub(crate) mod tcb_map;
 pub mod topology;
 pub mod volume_key_slot;
 

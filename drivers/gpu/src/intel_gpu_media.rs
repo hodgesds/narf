@@ -611,8 +611,8 @@ struct MediaState {
     engines: Vec<(EngineSpec, MediaProductionEngine, Option<ContextId>)>,
 }
 
-static MEDIA_STATE: narf_lib::sync::IrqSafeSpinLock<Option<MediaState>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static MEDIA_STATE: narf_lib::sync::SharedRegistryLock<Option<MediaState>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 fn attach_media(lease: &crate::intel_gpu_gt::ownership::LegacyLease) -> Result<(), MediaError> {
     let built = crate::intel_gpu::with_controller(|gpu| {

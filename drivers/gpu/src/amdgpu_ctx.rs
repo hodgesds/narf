@@ -46,12 +46,10 @@
 //! reading the state back sees what it set, which is what the GET op is for,
 //! but the hardware clock does not change.
 
-use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::amdgpu_uapi as uapi;
 use crate::drm_ioctl_bridge::{copy_in, copy_out};
@@ -191,12 +189,12 @@ impl Health {
 }
 
 /// Contexts by id, each with its health.
-type Contexts = BTreeMap<u32, (Context, Arc<Health>)>;
+type Contexts = crate::tcb_map::TcbSortedMap<u32, (Context, narf_lib::tcb_arena::TcbArc<Health>)>;
 
 /// Per-open context table (`fpriv->ctx_mgr`).
 #[derive(Debug)]
 pub struct CtxState {
-    contexts: IrqSafeSpinLock<Option<Contexts>>,
+    contexts: SharedRegistryLock<Option<Contexts>>,
     next_id: AtomicU32,
     pub(crate) jobs: crate::amdgpu_cs::History,
 }
@@ -210,7 +208,7 @@ impl Default for CtxState {
 impl CtxState {
     pub const fn new() -> Self {
         CtxState {
-            contexts: IrqSafeSpinLock::new(None),
+            contexts: SharedRegistryLock::new(None),
             jobs: crate::amdgpu_cs::History::new(),
             // Linux allocates from `xa_limit_32b`, which starts at 0. Start at
             // 1 so a zeroed `ctx_id` in a request cannot name a live context
@@ -228,7 +226,7 @@ impl CtxState {
     }
 
     /// Context `id`'s health, which its jobs report to.
-    pub fn health(&self, id: u32) -> Option<Arc<Health>> {
+    pub fn health(&self, id: u32) -> Option<narf_lib::tcb_arena::TcbArc<Health>> {
         self.contexts
             .lock()
             .as_ref()
@@ -245,19 +243,20 @@ impl CtxState {
             return Err(FsError::NoSpace);
         }
         let mut g = self.contexts.lock();
-        g.get_or_insert_with(BTreeMap::new).insert(
-            id,
-            (
-                Context {
-                    priority,
-                    stable_pstate: uapi::AMDGPU_CTX_STABLE_PSTATE_NONE,
-                    reset_epoch: recoveries(),
-                    reset_queried: recoveries(),
-                    hang_reported: false,
-                },
-                Arc::new(Health::default()),
-            ),
-        );
+        g.get_or_insert_with(crate::tcb_map::TcbSortedMap::new)
+            .insert(
+                id,
+                (
+                    Context {
+                        priority,
+                        stable_pstate: uapi::AMDGPU_CTX_STABLE_PSTATE_NONE,
+                        reset_epoch: recoveries(),
+                        reset_queried: recoveries(),
+                        hang_reported: false,
+                    },
+                    narf_lib::tcb_arena::TcbArc::new(Health::default()),
+                ),
+            );
         Ok(id)
     }
 

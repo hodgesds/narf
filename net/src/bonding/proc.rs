@@ -18,7 +18,7 @@ use super::{
     BOND_LINK_DOWN, BOND_LINK_FAIL, BOND_LINK_UP, BOND_MODE_8023AD, BOND_MODE_ACTIVEBACKUP,
     BOND_MODE_ALB, BOND_MODE_BROADCAST, BOND_MODE_ROUNDROBIN, BOND_MODE_TLB, BOND_MODE_XOR,
 };
-use crate::iface::LinkDuplex;
+use crate::iface::{DevUid, LinkDuplex};
 
 /// The kernel release (`UTS_RELEASE`) `uname(2)` reports, see userspace's
 /// `sys_uname`.
@@ -33,7 +33,7 @@ static PROC_HOOKS: IrqSafeSpinLock<Option<ProcHooks>> = IrqSafeSpinLock::new(Non
 /// for bonds that already exist.
 pub fn install_proc_hooks(add: fn(&str, u64), remove: fn(&str)) {
     *PROC_HOOKS.lock() = Some((add, remove));
-    let bonds: Vec<Arc<BondDev>> = BONDS.lock().clone();
+    let bonds: Vec<Arc<BondDev>> = BONDS.lock().iter().cloned().collect();
     for bond in bonds {
         if let Some(dev) = bond.dev() {
             add(&bond.name, dev.net_ns_id);
@@ -99,14 +99,14 @@ pub fn proc_dev_show(name: &str, net_admin: bool) -> String {
         if ad {
             let _ = show_ad_master(&mut out, name, &s, net_admin);
         }
-        let slaves: Vec<u32> = s.slaves.iter().map(|sl| sl.ifindex).collect();
+        let slaves: Vec<DevUid> = s.slaves.iter().map(|sl| sl.uid).collect();
         (ad, slaves)
     };
     // One slave at a time: the lock keeps interrupts off.
-    for ifindex in slaves {
+    for uid in slaves {
         let (slave, aggregator) = {
             let s = bond.state.lock();
-            let Some(slave) = s.slave(ifindex) else {
+            let Some(slave) = s.slave(uid) else {
                 continue;
             };
             (slave.clone(), ad::aggregator_id(&s.slaves, slave))

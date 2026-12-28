@@ -50,12 +50,14 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
-use crate::fib_rules::{RuleFlow, RuleSet, THIS_HOST};
+use crate::fib_rules::{RuleFlow, RuleSet, Shown, THIS_HOST};
 use crate::ifaddr::{iface_addrs, prefix_to_mask, IfaceAddr};
 use crate::ipv4::Ipv4Addr;
+use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
-use crate::prefix_trie::{At, PrefixTrie};
+use crate::prefix_trie::{At, Place, PrefixTrie};
 
 mod hops;
 mod nexthop;
@@ -162,6 +164,9 @@ pub struct FibAlias {
     /// `route` are then those of the first (`fib_info_nhc`). Empty where `route`
     /// has the only one.
     pub(crate) hops: Hops,
+    /// `fn_alias_kmem` and `trie_leaf_kmem` are SLAB_ACCOUNT. Empty for a
+    /// kernel's own route, whose address has room for it ([`Self::MEMORY`]).
+    pub(crate) _memory: ObjMemory,
 }
 
 /// The type of a route of `table` for which none is named.
@@ -204,11 +209,15 @@ impl From<Route> for FibAlias {
             onlink: false,
             default_at: -1,
             hops: Hops::default(),
+            _memory: ObjMemory::default(),
         }
     }
 }
 
 impl FibAlias {
+    /// What a route of its own prefix takes.
+    pub(crate) const MEMORY: usize = PrefixTrie::<Self>::NODE + size_of::<Self>();
+
     /// `fib_find_alias`: the order of the routes of one prefix, the highest
     /// type of service first, then the lowest metric.
     fn rank(&self) -> (core::cmp::Reverse<u8>, u32) {
@@ -477,7 +486,7 @@ pub struct RouteResult {
 // ── Global table ───────────────────────────────────────────────────────
 
 /// The tables by their ID.
-type Tables = Vec<(u32, PrefixTrie<FibAlias>)>;
+type Tables = TcbVec<(u32, PrefixTrie<FibAlias>)>;
 
 /// The routing tables of a network namespace (`net->ipv4.fib_table_hash`).
 /// One that had a route stays, as in Linux (`fib_new_table`), while there are few.
@@ -509,7 +518,7 @@ fn table_in(tables: &mut Tables, id: u32) -> Option<&mut PrefixTrie<FibAlias>> {
 impl Fib {
     const fn new() -> Self {
         Self {
-            tables: Vec::new(),
+            tables: TcbVec::new(),
             rules: RuleSet::new(DEFAULT_RULES),
         }
     }
@@ -616,11 +625,16 @@ fn insert_alias(fib: &mut Fib, alias: FibAlias) {
 /// NLM_F_APPEND puts it behind them, and none of these before them. The very
 /// same route twice is `EEXIST`. A route is made only with NLM_F_CREATE
 /// (`ENOENT`). A caller that may not change `any_iface` takes no route out of
-/// another device away (`EPERM`).
+/// another device away (`EPERM`). `ENOBUFS` when the memory cgroup of the task
+/// has no room for it.
 pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Result<(), i32> {
     use crate::netlink_route::{NLM_F_APPEND, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
-    use narf_lib::errno::{EEXIST, ENOENT, EPERM};
+    use narf_lib::errno::{EEXIST, ENOBUFS, ENOENT, EPERM};
     let has = |flag: u16| nlflags & flag != 0;
+    let alias = FibAlias {
+        _memory: ObjMemory::take(FibAlias::MEMORY, ENOBUFS as i32)?,
+        ..alias
+    };
     let fib = ROUTE_TABLE.of_mut(alias.route.net_ns_id);
     let mut fib = fib.lock();
     let table = fib.new_table(alias.route.table);
@@ -748,6 +762,7 @@ pub fn route_list_in(net_ns_id: u64) -> Vec<Route> {
 }
 
 /// [`route_list_in`] with what the tables know of the routes besides.
+#[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn alias_list_in(net_ns_id: u64) -> Vec<FibAlias> {
     ROUTE_TABLE
         .of(net_ns_id)
@@ -755,6 +770,57 @@ pub(crate) fn alias_list_in(net_ns_id: u64) -> Vec<FibAlias> {
         .aliases()
         .cloned()
         .collect()
+}
+
+/// The next few routes of namespace `net_ns_id` from `place` on, of all tables or
+/// of `only` one, each with the place behind it, and the place to go on from;
+/// `None` behind the last (`fib_table_dump`).
+pub(crate) fn aliases_from(
+    net_ns_id: u64,
+    mut place: Place,
+    only: Option<u32>,
+) -> (Vec<(Place, FibAlias)>, Option<Place>) {
+    /// So many routes are taken, and tables without one looked at, with the lock
+    /// held.
+    const TAKEN: usize = 32;
+    let fib = ROUTE_TABLE.of(net_ns_id);
+    let fib = fib.lock();
+    let mut taken = Vec::with_capacity(TAKEN);
+    if let Some(only) = only.filter(|only| *only != place.table) {
+        place = Place::start_of(only);
+    }
+    let first = fib.tables.partition_point(|(id, _)| *id < place.table);
+    for (looked_at, (id, table)) in fib.tables[first..].iter().enumerate() {
+        if only.is_some_and(|only| only != *id) {
+            break;
+        }
+        if *id != place.table {
+            place = Place::start_of(*id);
+        }
+        let mut walk = table.by_address_from(place);
+        while let Some(alias) = walk.next() {
+            if taken.len() == TAKEN {
+                return (taken, Some(place));
+            }
+            place = walk.place(*id);
+            taken.push((place, alias.clone()));
+        }
+        if looked_at == TAKEN {
+            return (taken, id.checked_add(1).map(Place::start_of));
+        }
+    }
+    (taken, None)
+}
+
+/// Whether the local table of namespace `net_ns_id` has 127.0.0.0/8 out of `lo`.
+pub(crate) fn has_loopback_in(net_ns_id: u64) -> bool {
+    let fib = ROUTE_TABLE.of(net_ns_id);
+    let fib = fib.lock();
+    let Some(local) = fib.table(TABLE_LOCAL) else {
+        return false;
+    };
+    let at = local.find(key(Ipv4Addr([127, 0, 0, 0])), 8);
+    at.is_some_and(|at| local.items(at).iter().any(|a| a.route.iface == "lo"))
 }
 
 /// Whether there is a table `id` (`fib_get_table`). The local table and main
@@ -805,7 +871,13 @@ pub(crate) fn has_rules_in(net_ns_id: u64) -> bool {
     RULES_CHANGED.load(Ordering::Relaxed) && ROUTE_TABLE.of(net_ns_id).lock().rules.is_changed()
 }
 
+/// [`RuleSet::list_from`] of the rules of namespace `net_ns_id`.
+pub(crate) fn fib_rules_from(net_ns_id: u64, place: (u32, usize)) -> Vec<Shown> {
+    ROUTE_TABLE.of(net_ns_id).lock().rules.list_from(place)
+}
+
 /// The rules of namespace `net_ns_id` in their order, the default ones too.
+#[cfg(any(test, feature = "kernel-test"))]
 pub fn fib_rules_in(net_ns_id: u64) -> Vec<FibRule> {
     ROUTE_TABLE.of(net_ns_id).lock().rules.list()
 }

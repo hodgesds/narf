@@ -42,6 +42,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv6 as sysctl;
@@ -50,8 +51,9 @@ use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
 use super::addrs::AddrScope;
 use super::exception::ExceptionTable;
-use crate::fib_rules::{FibRule, RuleSet};
+use crate::fib_rules::{FibRule, RuleSet, Shown};
 use crate::netlink_route::{RTM_DELROUTE, RTN_UNICAST};
+use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, PrefixTrie};
 use crate::route::{refusal, refused, NoRoute, TABLE_LOCAL, TABLE_MAIN};
@@ -59,10 +61,12 @@ use crate::route::{refusal, refused, NoRoute, TABLE_LOCAL, TABLE_MAIN};
 mod change;
 mod query;
 
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) use change::list_groups_in;
 pub use change::Flow6;
 pub(crate) use change::{
-    delete_in, device_of_in, gateway_device_in, insert_in, list_groups_in, own_prefix_route_in,
-    Group, RouteKey,
+    delete_in, device_of_in, gateway_device_in, groups_from, insert_in, own_prefix_route_in, Group,
+    RouteKey,
 };
 pub(crate) use query::taken_in;
 
@@ -146,7 +150,12 @@ struct NamespacedRoute {
     dead: bool,
     /// RTNH_F_LINKDOWN: the device has no carrier.
     linkdown: bool,
+    /// `fib6_node_kmem` is SLAB_ACCOUNT. Empty for a route of the kernel's own.
+    _memory: ObjMemory,
 }
+
+/// What a route of its own prefix takes.
+pub(super) const ROUTE_MEMORY: usize = Fib6::NODE + size_of::<NamespacedRoute>();
 
 impl NamespacedRoute {
     fn new(net_ns_id: u64, route: Route, learned: bool) -> Self {
@@ -160,6 +169,7 @@ impl NamespacedRoute {
             ask: false,
             dead: false,
             linkdown: false,
+            _memory: ObjMemory::default(),
         }
     }
 
@@ -226,7 +236,7 @@ struct Tables {
     /// gave go here (RT6_TABLE_DFLT, RT6_TABLE_PREFIX).
     main: Fib6,
     /// The other tables by their number.
-    others: Vec<(u32, Fib6)>,
+    others: TcbVec<(u32, Fib6)>,
     /// Which of them a packet is looked up in (`net->ipv6.fib6_rules_ops`).
     rules: RuleSet,
 }
@@ -253,7 +263,7 @@ impl Tables {
     const fn new() -> Self {
         Self {
             main: PrefixTrie::new(),
-            others: Vec::new(),
+            others: TcbVec::new(),
             rules: RuleSet::new(DEFAULT_RULES),
         }
     }
@@ -414,7 +424,7 @@ impl Redirect {
 const MAX_REDIRECTORS: usize = 4;
 
 // Lock order: never held together with `ROUTES`.
-static REDIRECTS: IrqSafeSpinLock<ExceptionTable<Vec<Redirect>>> =
+static REDIRECTS: IrqSafeSpinLock<ExceptionTable<TcbVec<Redirect>>> =
     IrqSafeSpinLock::new(ExceptionTable::new());
 /// Whether `REDIRECTS` holds anything: a lookup takes its lock only then.
 static REDIRECTED: AtomicBool = AtomicBool::new(false);
@@ -739,7 +749,13 @@ pub(crate) fn ports_count_in(net_ns_id: u64) -> bool {
     crate::multipath::ports_count(true) || ROUTES.of(net_ns_id).lock().rules.is_changed()
 }
 
+/// [`RuleSet::list_from`] of the rules of namespace `net_ns_id`.
+pub(crate) fn fib_rules_from(net_ns_id: u64, place: (u32, usize)) -> Vec<Shown> {
+    ROUTES.of(net_ns_id).lock().rules.list_from(place)
+}
+
 /// The rules of namespace `net_ns_id` in their order, the default ones too.
+#[cfg(any(test, feature = "kernel-test"))]
 pub fn fib_rules_in(net_ns_id: u64) -> Vec<FibRule> {
     ROUTES.of(net_ns_id).lock().rules.list()
 }
@@ -1252,31 +1268,80 @@ fn forget_orphaned_redirects() {
     });
 }
 
-/// `rt6_nh_dump_exceptions`: each destination that a route of `net_ns_id`
-/// does not treat like the others, as a route of its own (`RTF_CACHE`), with
-/// its path MTU if that is known, and the number of its table.
-pub(crate) fn exceptions_in(net_ns_id: u64) -> Vec<(u32, Route, Option<u32>)> {
+/// A destination that a route does not treat like the others, as a route of its
+/// own (`RTF_CACHE`), with its path MTU if that is known, and the number of its
+/// table.
+type Exception = (u32, Route, Option<u32>);
+
+/// `rt6_nh_dump_exceptions`: the next few destinations of `net_ns_id` behind
+/// `last`, or the first ones, each with its exceptions, which may be none. No
+/// destinations when there are no more.
+pub(crate) fn exceptions_from(
+    net_ns_id: u64,
+    last: Option<[u8; 16]>,
+) -> Vec<([u8; 16], Vec<Exception>)> {
+    /// So many destinations at a time.
+    const TAKEN: usize = 32;
     let now = monotonic_ns();
-    let mut routes: Tables = ROUTES.of(net_ns_id).lock().clone();
-    let redirected: Vec<([u8; 16], Vec<Redirect>)> = REDIRECTS
+    let mut redirected: BTreeMap<[u8; 16], Vec<Redirect>> = REDIRECTS
         .lock()
-        .iter_in(net_ns_id)
-        .map(|(dst, redirects)| (*dst, redirects.clone()))
+        .iter_behind(net_ns_id, last)
+        .take(TAKEN)
+        .map(|(dst, redirects)| (*dst, redirects.clone().into()))
         .collect();
-    let cached = |route: &Route, dst: [u8; 16], gateway, expires_ns| Route {
-        prefix: dst,
-        prefix_len: 128,
-        gateway,
-        valid_deadline_ns: expires_ns,
-        ..route.clone()
-    };
-    // Each destination's, with the gateway of the route they belong to.
-    type Cached = (Option<[u8; 16]>, u32, Route, Option<u32>);
-    let mut found: BTreeMap<[u8; 16], Vec<Cached>> = BTreeMap::new();
-    for (dst, redirects) in redirected {
+    let mut mtus: BTreeMap<[u8; 16], (u32, u64)> =
+        crate::ipv6_stack::path_mtus_behind(net_ns_id, last, TAKEN)
+            .into_iter()
+            .map(|(dst, mtu, expires_ns)| (dst, (mtu, expires_ns)))
+            .collect();
+    let mut dsts: Vec<[u8; 16]> = redirected.keys().chain(mtus.keys()).copied().collect();
+    dsts.sort_unstable();
+    dsts.dedup();
+    dsts.truncate(TAKEN);
+    let mut found = Vec::with_capacity(dsts.len());
+    if dsts.is_empty() {
+        return found;
+    }
+    let mut ask = false;
+    let routes = ROUTES.of(net_ns_id);
+    let mut routes = routes.lock();
+    for dst in dsts {
+        let redirects = redirected.remove(&dst).unwrap_or_default();
+        let mtu = mtus.remove(&dst);
+        let exceptions = routes.exceptions_of(net_ns_id, &dst, &redirects, mtu, now, &mut ask);
+        found.push((dst, exceptions));
+    }
+    drop(routes);
+    if ask {
+        ask_soon();
+    }
+    found
+}
+
+impl Tables {
+    /// The exceptions for `dst`: what is left of its `redirects`, and its path
+    /// `mtu` with the time when it is forgotten.
+    fn exceptions_of(
+        &mut self,
+        net_ns_id: u64,
+        dst: &[u8; 16],
+        redirects: &[Redirect],
+        mtu: Option<(u32, u64)>,
+        now: u64,
+        ask: &mut bool,
+    ) -> Vec<Exception> {
+        let cached = |route: &Route, gateway, expires_ns| Route {
+            prefix: *dst,
+            prefix_len: 128,
+            gateway,
+            valid_deadline_ns: expires_ns,
+            ..route.clone()
+        };
+        // Each with the gateway of the route it belongs to.
+        let mut found: Vec<(Option<[u8; 16]>, Exception)> = Vec::new();
         for redirect in redirects.iter().filter(|r| r.in_use(now)) {
             let of_router = |routes: &Fib6| {
-                let mut up = routes.longest(key(&dst));
+                let mut up = routes.longest(key(dst));
                 while let Some(node) = up {
                     let mut held = routes.items(node).iter().map(|r| &r.route);
                     let route = held
@@ -1288,50 +1353,51 @@ pub(crate) fn exceptions_in(net_ns_id: u64) -> Vec<(u32, Route, Option<u32>)> {
                 }
                 None
             };
-            let from = routes
+            let from = self
                 .all()
                 .find_map(|(id, table)| Some((id, of_router(table)?)));
             if let Some((id, from)) = from {
-                let gateway = (redirect.target != dst).then_some(redirect.target);
-                found.entry(dst).or_default().push((
-                    from.gateway,
-                    id,
-                    cached(&from, dst, gateway, 0),
-                    None,
-                ));
+                let gateway = (redirect.target != *dst).then_some(redirect.target);
+                found.push((from.gateway, (id, cached(&from, gateway, 0), None)));
             }
         }
+        if let Some((mtu, expires_ns)) = mtu {
+            let place = self.lookup(net_ns_id, dst, Oif::Any, &Flow6::default(), ask);
+            if let Some(Ok((id, node, at))) = place {
+                if let Some(table) = self.table(id) {
+                    let from = &table.items(node)[at].route;
+                    let same = found.iter_mut().find(|(router, (_, route, _))| {
+                        *router == from.gateway && route.iface == from.iface
+                    });
+                    if let Some((_, (_, route, known))) = same {
+                        route.valid_deadline_ns = expires_ns;
+                        *known = Some(mtu);
+                    } else {
+                        let route = cached(from, from.gateway, expires_ns);
+                        found.push((from.gateway, (id, route, Some(mtu))));
+                    }
+                }
+            }
+        }
+        found.into_iter().map(|(_, exception)| exception).collect()
     }
-    for (dst, mtu, expires_ns) in crate::ipv6_stack::path_mtus_in(net_ns_id) {
-        let place = routes.lookup(net_ns_id, &dst, Oif::Any, &Flow6::default(), &mut false);
-        let Some(Ok((id, node, at))) = place else {
-            continue;
-        };
-        let Some(table) = routes.table(id) else {
-            continue;
-        };
-        let from = &table.items(node)[at].route;
-        let of_dst = found.entry(dst).or_default();
-        if let Some((_, _, route, known)) = of_dst
-            .iter_mut()
-            .find(|(router, _, route, _)| *router == from.gateway && route.iface == from.iface)
-        {
-            route.valid_deadline_ns = expires_ns;
-            *known = Some(mtu);
-        } else {
-            of_dst.push((
-                from.gateway,
-                id,
-                cached(from, dst, from.gateway, expires_ns),
-                Some(mtu),
-            ));
+}
+
+/// All exceptions of `net_ns_id`.
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn exceptions_in(net_ns_id: u64) -> Vec<Exception> {
+    let mut all = Vec::new();
+    let mut last = None;
+    loop {
+        let found = exceptions_from(net_ns_id, last);
+        if found.is_empty() {
+            return all;
+        }
+        for (dst, mut exceptions) in found {
+            all.append(&mut exceptions);
+            last = Some(dst);
         }
     }
-    found
-        .into_values()
-        .flatten()
-        .map(|(_, id, route, mtu)| (id, route, mtu))
-        .collect()
 }
 
 /// Redirects held in `net_ns_id`.

@@ -26,6 +26,7 @@
 //! driver registry before binding the daemon. A future userspace ABI opcode
 //! still needs per-task cap-table resolution before it can expose this path.
 
+use crate::tcb_map::TcbMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 
@@ -119,9 +120,8 @@ pub fn initial_loopback_admin() -> AdminHandle {
 /// happen per request). These carry the authority a Linux caller holding
 /// CAP_NET_ADMIN over the interface's network namespace exercises through
 /// rtnetlink; the netlink layer decides who may use them.
-static KERNEL_ADMIN: narf_lib::sync::IrqSafeSpinLock<
-    alloc::collections::BTreeMap<String, AdminHandle>,
-> = narf_lib::sync::IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+static KERNEL_ADMIN: narf_lib::sync::IrqSafeSpinLock<TcbMap<String, AdminHandle>> =
+    narf_lib::sync::IrqSafeSpinLock::new(TcbMap::new());
 
 /// The kernel-held handle for `iface`, or `None` if no such interface exists.
 pub fn kernel_admin(iface: &str) -> Option<AdminHandle> {
@@ -450,15 +450,35 @@ impl AdminHandle {
         if prefix_len > 32 {
             return Err(AdminError::InvalidPrefix);
         }
+        self.validate_ipv4(addr, |known| known.prefix_len == prefix_len)?;
+        let memory = crate::ifaddr::addr_memory().map_err(AdminError::DeviceError)?;
         crate::iface::add_peer_addr(
             &self.iface_name,
             addr,
             peer,
             prefix_len,
             ifa_flags & IFA_F_NOPREFIXROUTE == 0,
+            memory,
         );
         crate::route::address_added(&self.iface_name);
         Ok(())
+    }
+
+    /// `inetaddr_validator_chain` for a new address: not one that another ipvlan
+    /// device of the same lower device has. The device keeps one that is `known`.
+    fn validate_ipv4(
+        &self,
+        addr: [u8; 4],
+        known: impl Fn(&crate::ifaddr::IfaceAddr) -> bool,
+    ) -> Result<(), AdminError> {
+        const EADDRINUSE: i32 = 98;
+        let own = crate::ifaddr::iface_addrs(&self.iface_name);
+        if own.iter().any(|a| a.addr.0 == addr && known(a))
+            || !crate::ipvlan::addr4_busy(&self.iface_name, addr)
+        {
+            return Ok(());
+        }
+        Err(AdminError::DeviceError(EADDRINUSE))
     }
 
     /// Set the primary IPv4 binding and its connected route under RTNL.
@@ -468,8 +488,10 @@ impl AdminHandle {
         if prefix_len > 32 {
             return Err(AdminError::InvalidPrefix);
         }
+        self.validate_ipv4(addr, |_| true)?;
         let dev = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
-        crate::iface::set_primary_ipv4(&dev, addr, prefix_len);
+        let memory = crate::ifaddr::addr_memory().map_err(AdminError::DeviceError)?;
+        crate::iface::set_primary_ipv4(&dev, addr, prefix_len, memory);
         crate::route::address_added(&self.iface_name);
         Ok(())
     }
@@ -498,14 +520,20 @@ impl AdminHandle {
         let Some(iface) = crate::iface::lookup(&self.iface_name) else {
             return Err(AdminError::NoIface);
         };
+        // `inet6addr_validator_chain`, for a new address: EADDRINUSE.
+        if !crate::ipv6::addrs::is_local_on_in(iface.net_ns_id, &self.iface_name, &addr)
+            && crate::ipvlan::addr6_busy(&self.iface_name, addr)
+        {
+            return Err(AdminError::DeviceError(98));
+        }
         crate::ipv6::addrs::configure_in(
             iface.net_ns_id,
             &self.iface_name,
             addr,
             prefix_len,
             config,
-        );
-        Ok(())
+        )
+        .map_err(AdminError::DeviceError)
     }
 
     pub fn del_ipv6(&self, addr: [u8; 16], prefix_len: u8) -> Result<(), AdminError> {

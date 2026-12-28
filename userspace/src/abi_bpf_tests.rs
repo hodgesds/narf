@@ -3909,8 +3909,7 @@ fn smoke_abi_bpf_obj_get_info_dump_pos() -> TestResult {
         }
         let jited = prog_behind_fd(fd)
             .ok_or("program fd did not hold BpfProg")?
-            .jited_bytes()
-            .to_vec();
+            .jited_bytes();
         if jited.len() < 2 {
             return Err("trivial program did not produce a dumpable JIT image");
         }
@@ -4010,8 +4009,7 @@ fn smoke_abi_bpf_obj_get_info_jited_needs_syslog() -> TestResult {
         }
         let jited = prog_behind_fd(loaded)
             .ok_or("program fd did not hold BpfProg")?
-            .jited_bytes()
-            .to_vec();
+            .jited_bytes();
         if jited.is_empty() {
             return Err("trivial program did not produce a JIT image");
         }
@@ -5873,6 +5871,63 @@ fn smoke_bpf_syscall_link_close_detaches_xdp() -> TestResult {
     })
 }
 kernel_test_in!("bpf", smoke_bpf_syscall_link_close_detaches_xdp);
+
+/// `dev_get_by_index(net, target_ifindex)`: BPF_LINK_CREATE finds a device of the
+/// caller's network namespace, and never one that has the number in another.
+#[cfg(feature = "container")]
+fn smoke_abi_bpf_link_create_in_a_network_namespace() -> TestResult {
+    use narf_net::bypass::classifier::{classify, Verdict};
+    use narf_net::netlink_route::link_ops::{rtnl_link_ops_get, LinkReq};
+    const CLONE_NEWNET: u64 = 0x4000_0000;
+    const IFACE: &str = "bpf-abi-xdp0";
+    fn discard(_frame: &[u8], _meta: narf_net::TxMeta) -> Result<(), ()> {
+        Ok(())
+    }
+    with_setup(|| {
+        narf_net::iface::register(IFACE, [0x02, 0, 0, 0, 0xB9, 1], discard);
+        let ifindex = narf_net::iface::ifindex_of(IFACE).ok_or("no ifindex")?;
+        let fd = load_prog(BPF_PROG_TYPE_XDP, &xdp_bounded_byte_program()).ok_or("bpf() not Ok")?;
+        if fd < 0 {
+            return Err("BPF_PROG_LOAD rejected a trivial program");
+        }
+        if call(Syscall::Unshare.raw(), a0(CLONE_NEWNET)) != Some(0) {
+            return Err("unshare(CLONE_NEWNET)");
+        }
+        let attach = link_attr(fd as u32, ifindex, BPF_XDP);
+        if bpf(BPF_LINK_CREATE, &attach) != Some(ENODEV) {
+            return Err("a device of another network namespace was found");
+        }
+        let net_ns_id = crate::namespaces::current_net_ns(FAKE_TASK)
+            .ok_or("no private network namespace")?
+            .id();
+        let req = LinkReq {
+            ifname: Some("bpfabi0"),
+            net_ns_id,
+            ifindex,
+            ..LinkReq::default()
+        };
+        let dummy = rtnl_link_ops_get("dummy").ok_or("no dummy kind")?;
+        let mine = (dummy.newlink)(&req, None).map_err(|_| "no dummy")?;
+        let link_fd = bpf(BPF_LINK_CREATE, &attach).ok_or("bpf() not Ok")?;
+        if link_fd < 0 {
+            return Err("BPF_LINK_CREATE on a device of the namespace failed");
+        }
+        let mut frame = [0u8; 64];
+        frame[12] = 0x11;
+        let here = classify(&mine, &mut frame).0;
+        let there = classify(IFACE, &mut frame).0;
+        let closed = call(Syscall::Close.raw(), a0(link_fd as u64));
+        if !matches!(here, Verdict::Dropped) || !matches!(there, Verdict::PassThrough) {
+            return Err("the program is on the device of another network namespace");
+        }
+        if closed != Some(0) {
+            return Err("closing the link fd failed");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!("bpf", smoke_abi_bpf_link_create_in_a_network_namespace);
 
 // ════════════════════════════════════════════════════════════════════
 // The link and BTF id commands — BPF_LINK_GET_NEXT_ID (33) /

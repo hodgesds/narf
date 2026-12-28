@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! rtlwifi TX/RX DMA-ring allocator + per-queue base programming.
 //!
@@ -30,7 +32,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, Ordering};
 
 use crate::platform::bus::MmioRegion;
-use crate::platform::io::{alloc_coherent, DmaBuffer, IoError};
+use crate::platform::io::{DmaBuffer, DmaDevice, IoError};
 use crate::platform::lib::id::DomainId;
 
 use super::mac::{
@@ -94,9 +96,9 @@ pub struct TxRing {
 
 impl TxRing {
     /// Allocate and zero a new TX ring of `depth` descriptors.
-    pub fn new(queue: usize, depth: usize) -> Result<Self, DmaError> {
+    pub fn new(dma: &DmaDevice, queue: usize, depth: usize) -> Result<Self, DmaError> {
         let total = depth.saturating_mul(TX_DESC_SIZE);
-        let buf = alloc_coherent(total, DomainId::DRIVER_0)?;
+        let buf = dma.alloc_coherent(total, DomainId::DRIVER_0)?;
         // `alloc_coherent` returns a zeroed page; rely on that.
         Ok(Self {
             buf,
@@ -148,9 +150,9 @@ pub struct RxRing {
 }
 
 impl RxRing {
-    pub fn new(depth: usize) -> Result<Self, DmaError> {
+    pub fn new(dma: &DmaDevice, depth: usize) -> Result<Self, DmaError> {
         let total = depth.saturating_mul(RX_DESC_SIZE);
-        let buf = alloc_coherent(total, DomainId::DRIVER_0)?;
+        let buf = dma.alloc_coherent(total, DomainId::DRIVER_0)?;
         Ok(Self {
             buf,
             depth: depth as u16,
@@ -251,12 +253,12 @@ pub struct MinRingSet {
 }
 
 impl MinRingSet {
-    pub fn allocate() -> Result<Self, DmaError> {
+    pub fn allocate(dma: &DmaDevice) -> Result<Self, DmaError> {
         Ok(Self {
-            be: TxRing::new(BE_QUEUE, TX_RING_DEPTH_BE)?,
-            mgt: TxRing::new(MGNT_QUEUE, TX_RING_DEPTH_DEFAULT)?,
-            hi: TxRing::new(HIGH_QUEUE, TX_RING_DEPTH_DEFAULT)?,
-            rx: RxRing::new(RX_RING_DEPTH)?,
+            be: TxRing::new(dma, BE_QUEUE, TX_RING_DEPTH_BE)?,
+            mgt: TxRing::new(dma, MGNT_QUEUE, TX_RING_DEPTH_DEFAULT)?,
+            hi: TxRing::new(dma, HIGH_QUEUE, TX_RING_DEPTH_DEFAULT)?,
+            rx: RxRing::new(dma, RX_RING_DEPTH)?,
         })
     }
 

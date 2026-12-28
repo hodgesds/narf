@@ -97,7 +97,7 @@ pub fn late_init() {
         return;
     }
     mce::late_init();
-    narf_scheduler::spawn(poll_loop());
+    narf_scheduler::spawn_in_domain(poll_loop(), narf_lib::id::DomainId::ACPI);
 }
 
 pub fn register_initcalls() {

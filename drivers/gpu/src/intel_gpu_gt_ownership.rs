@@ -10,7 +10,7 @@
 
 use alloc::vec::Vec;
 use narf_bus::{bar::MmioRegion, BusAddr};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClaimError {
@@ -111,7 +111,7 @@ impl Registry {
     }
 }
 
-static OWNERS: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(Registry::new());
+static OWNERS: SharedRegistryLock<Registry> = SharedRegistryLock::new(Registry::new());
 
 /// An unforgeable legacy attachment token. Its persistent registry entry is
 /// the exclusion proof; dropping this token does not release hardware state.

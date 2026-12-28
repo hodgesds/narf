@@ -21,8 +21,9 @@ use narf_filesystem::procfs::sys_net::{
 use narf_filesystem::{FileOps, POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_net::netfilter::NetfilterAdminHandle;
+use narf_net::netlink_dump::{messages, Callback, Dump, Reader, Skb, Walk};
 
-use super::netlink_queue::RunningDump;
+use super::netlink_queue::{CurrentTask, RunningDump};
 use super::send_room::SendRoom;
 use super::sockopt::SO_MEMINFO;
 use super::{
@@ -719,122 +720,196 @@ fn reply(kind: u16, flags: u16) -> Vec<u8> {
 }
 
 /// The kernel's replies are charged as well. What comes while there is no room
-/// is lost, and the socket is told so. But a dump goes on as it is read, until
-/// its end, and the socket has no other one until then.
-fn smoke_netlink_replies_are_limited_and_a_dump_is_whole() -> TestResult {
+/// is lost, and the socket is told so.
+fn smoke_netlink_replies_are_limited() -> TestResult {
     const NLMSG_ERROR: u16 = 2;
-    const NLMSG_DONE: u16 = 3;
-    const RTM_NEWLINK: u16 = 16;
-    const RTM_GETLINK: u16 = 18;
-    const NLM_F_MULTI: u16 = 2;
-    const NLM_F_REQUEST_DUMP: u16 = 0x301;
-    const EBUSY: i32 = 16;
-    const ENOBUFS: i32 = 105;
     let run = || -> Result<(), &'static str> {
         let socket = netlink(NETLINK_ROUTE, RCVBUF)?;
-        let mut dump = vec![reply(RTM_NEWLINK, NLM_F_MULTI); 2 * HELD];
-        dump.push(reply(NLMSG_DONE, NLM_F_MULTI));
-        let ack = vec![reply(NLMSG_ERROR, 0)];
-        let request = reply(RTM_GETLINK, NLM_F_REQUEST_DUMP);
-        let queue = |replies: &[Vec<u8>]| {
-            check(
-                socket
-                    .queue_netlink_replies(&request, replies.to_vec())
-                    .is_ok(),
-                "a request failed because its reply was lost",
-            )
-        };
-        let next = || -> Result<Vec<u8>, SockError> {
-            let mut buf = vec![0u8; 64];
-            let len = receive(&socket, &mut buf)?;
-            buf.truncate(len);
-            Ok(buf)
-        };
-        let read = |wanted: &[Vec<u8>]| -> Result<(), &'static str> {
-            for want in wanted {
-                check(
-                    socket.netlink_rmem.load(Ordering::Relaxed) <= HELD * SMALL,
-                    "more is queued than SO_RCVBUF",
-                )?;
-                check(
-                    next().as_ref() == Ok(want),
-                    "a reply is missing or comes too early",
-                )?;
-            }
-            Ok(())
-        };
-
-        // An acknowledgement that was asked for as well does not come.
-        queue(&[&dump[..], &ack[..]].concat())?;
-        read(&dump)?;
+        let acks = vec![reply(NLMSG_ERROR, 0); HELD + 1];
         check(
-            next() == Err(SockError::WouldBlock),
-            "a dump is acknowledged after its end",
+            socket.queue_netlink_replies(&acks).is_ok(),
+            "a request failed because its reply was lost",
         )?;
-
-        // Four messages of a dump are more than half of SO_RCVBUF, and six
-        // messages all of it.
-        queue(&dump)?;
-        queue(&ack)?;
-        queue(&dump)?;
-        queue(&ack)?;
+        let mut buf = [0u8; 64];
         check(
-            next() == Err(SockError::NoBufs),
+            receive(&socket, &mut buf) == Err(SockError::NoBufs),
             "the socket was not told of a lost reply",
         )?;
-        read(&dump[..4])?;
-        read(&ack)?;
-        let busy = next().map_err(|_| "a second dump got no answer")?;
+        for _ in 0..HELD {
+            check(receive(&socket, &mut buf) == Ok(16), "a reply is missing")?;
+        }
         check(
-            busy.len() == 36
-                && busy[4..6] == NLMSG_ERROR.to_ne_bytes()
-                && busy[16..20] == (-EBUSY).to_ne_bytes()
-                && busy[20..] == request[..],
-            "a second dump is not EBUSY",
-        )?;
-        read(&dump[4..])?;
-        check(
-            next() == Err(SockError::WouldBlock),
+            receive(&socket, &mut buf) == Err(SockError::WouldBlock),
             "a reply was queued beyond SO_RCVBUF",
-        )?;
-
-        // A dump that finds no room at all starts when there is some.
-        let acks = vec![reply(NLMSG_ERROR, 0); HELD];
-        queue(&acks)?;
-        queue(&dump)?;
-        check(
-            next() == Err(SockError::NoBufs),
-            "the socket was not told that its dump waits",
-        )?;
-        read(&acks)?;
-        read(&dump)?;
-
-        // The first message may not fill SO_RCVBUF. An answer may.
-        queue(&acks[1..])?;
-        queue(&dump)?;
-        read(&acks[1..])?;
-        let refused = next().map_err(|_| "a dump that waits got no answer")?;
-        check(
-            refused.len() == 36
-                && refused[4..6] == NLMSG_ERROR.to_ne_bytes()
-                && refused[16..20] == (-ENOBUFS).to_ne_bytes(),
-            "a dump that waits is not ENOBUFS",
-        )?;
-        read(&dump)?;
-        queue(&ack)?;
-        read(&ack)?;
-        check(
-            next() == Err(SockError::WouldBlock)
-                && matches!(*socket.netlink_dump.lock(), RunningDump::None),
-            "something is left of a dump that was read",
         )
     };
     verdict(run())
 }
-kernel_test_in!(
-    "userspace/socket",
-    smoke_netlink_replies_are_limited_and_a_dump_is_whole
-);
+kernel_test_in!("userspace/socket", smoke_netlink_replies_are_limited);
+
+/// The numbers from `next` to `end` in messages of 1016 bytes, three to a
+/// datagram for a reader with a small buffer, then `result`.
+struct Numbers {
+    next: u32,
+    end: u32,
+    result: i32,
+    /// Lives as long as the listing.
+    _held: Arc<()>,
+}
+
+impl Walk for Numbers {
+    fn start(&mut self, _reader: &dyn Reader) -> Result<(), i32> {
+        if self.next > self.end {
+            return Err(self.result);
+        }
+        Ok(())
+    }
+
+    fn pass(&mut self, skb: &mut Skb, _cb: &mut Callback, _reader: &dyn Reader) -> Result<(), i32> {
+        const NLM_F_MULTI: u16 = 2;
+        while self.next < self.end {
+            let mut message = reply(0x20, NLM_F_MULTI);
+            message.extend_from_slice(&self.next.to_ne_bytes());
+            message.resize(1016, 0);
+            message[0..4].copy_from_slice(&1016u32.to_ne_bytes());
+            skb.put(&message, 0)?;
+            self.next += 1;
+        }
+        match self.result {
+            0 => Ok(()),
+            errno => Err(errno),
+        }
+    }
+}
+
+/// `netlink_dump`: a listing is made one datagram at a time, as the socket reads
+/// it, up to its end, and the socket has no other one until then.
+fn smoke_netlink_dump_is_made_as_it_is_read() -> TestResult {
+    const NLMSG_ERROR: u16 = 2;
+    const NLMSG_DONE: u16 = 3;
+    const EIO: i32 = 5;
+    const EBUSY: i32 = 16;
+    const EINVAL: i32 = 22;
+    /// `NLMSG_GOODSIZE`, and the `truesize` of a datagram with that room.
+    const ROOM: usize = 3776;
+    const DATAGRAM: usize = 4352;
+    let held = Arc::new(());
+    let request = reply(18, 0x301);
+    let begin = |socket: &Arc<SocketFile>, next, end, result| {
+        let numbers = Numbers {
+            next,
+            end,
+            result,
+            _held: held.clone(),
+        };
+        let dump = Dump::new(7, alloc::boxed::Box::new(numbers));
+        socket.start_netlink_dump(&request, dump, &CurrentTask::new(socket));
+    };
+    let next = |socket: &Arc<SocketFile>, room: usize| -> Result<Vec<u8>, SockError> {
+        let mut buf = vec![0u8; room];
+        let len = receive(socket, &mut buf)?;
+        buf.truncate(len);
+        Ok(buf)
+    };
+    let numbers = |datagram: &[u8]| -> Vec<u32> {
+        let number = |message: &[u8]| u32::from_ne_bytes([message[16], message[17], 0, 0]);
+        messages(datagram).map(number).collect()
+    };
+    // The type of a message alone in its datagram, and its errno.
+    let end = |datagram: Result<Vec<u8>, SockError>| -> Option<(u16, i32)> {
+        let datagram = datagram.ok().filter(|datagram| datagram.len() >= 20)?;
+        let errno = i32::from_ne_bytes(*datagram[16..].first_chunk()?);
+        Some((u16::from_ne_bytes([datagram[4], datagram[5]]), -errno))
+    };
+    let run = || -> Result<(), &'static str> {
+        let socket = netlink(NETLINK_ROUTE, 4 * RCVBUF)?;
+        begin(&socket, 0, 30, 0);
+        begin(&socket, 0, 1, 0);
+        for datagram in 0..10u32 {
+            check(
+                socket.netlink_rmem.load(Ordering::Relaxed) <= 2 * DATAGRAM,
+                "more of a dump was made than half of SO_RCVBUF is for",
+            )?;
+            let listed = next(&socket, ROOM).map(|datagram| numbers(&datagram));
+            let first = 3 * datagram;
+            check(
+                listed == Ok(vec![first, first + 1, first + 2]),
+                "a datagram of a dump is missing or not full",
+            )?;
+            if datagram == 0 {
+                check(
+                    end(next(&socket, ROOM)) == Some((NLMSG_ERROR, EBUSY)),
+                    "a second dump is not EBUSY",
+                )?;
+            }
+        }
+        check(
+            end(next(&socket, ROOM)) == Some((NLMSG_DONE, 0))
+                && next(&socket, ROOM) == Err(SockError::WouldBlock)
+                && matches!(*socket.netlink_dump.lock(), RunningDump::None),
+            "a dump does not end with one NLMSG_DONE",
+        )?;
+
+        // Later datagrams are as large as the buffer of the reader.
+        begin(&socket, 0, 40, EIO);
+        let mut listed = Vec::new();
+        let last = loop {
+            let datagram = next(&socket, 16_384).map_err(|_| "a dump stopped")?;
+            if datagram[4..6] == NLMSG_DONE.to_ne_bytes() {
+                break datagram;
+            }
+            listed.push(numbers(&datagram));
+        };
+        let counts: Vec<usize> = listed.iter().map(Vec::len).collect();
+        check(
+            counts == [3, 16, 16, 5] && listed.concat().iter().copied().eq(0..40),
+            "a dump does not use the room of its reader",
+        )?;
+        check(
+            end(Ok(last)) == Some((NLMSG_DONE, EIO)),
+            "the error of a dump is not in its NLMSG_DONE",
+        )?;
+
+        // One that cannot start is an error, and leaves the socket free.
+        begin(&socket, 1, 0, EINVAL);
+        check(
+            end(next(&socket, ROOM)) == Some((NLMSG_ERROR, EINVAL))
+                && matches!(*socket.netlink_dump.lock(), RunningDump::None),
+            "a dump that cannot start is not an error",
+        )?;
+
+        // One that finds no room goes on when there is some.
+        let small = netlink(NETLINK_ROUTE, RCVBUF)?;
+        let acks = vec![reply(NLMSG_ERROR, 0); HELD];
+        let _ = small.queue_netlink_replies(&acks);
+        begin(&small, 0, 30, 0);
+        check(
+            next(&small, 64) == Err(SockError::NoBufs),
+            "the socket was not told that its dump waits",
+        )?;
+        for ack in &acks {
+            check(next(&small, 64).as_ref() == Ok(ack), "a reply is missing")?;
+        }
+        let listed = next(&small, ROOM).map(|datagram| numbers(&datagram));
+        check(
+            listed == Ok(vec![0, 1, 2]),
+            "a dump that waited is not whole",
+        )?;
+
+        // It ends with the socket.
+        check(
+            Arc::strong_count(&held) == 2,
+            "a dump is kept after its end",
+        )?;
+        drop(small);
+        check(
+            Arc::strong_count(&held) == 1,
+            "a dump is kept without its socket",
+        )
+    };
+    verdict(run())
+}
+kernel_test_in!("userspace/socket", smoke_netlink_dump_is_made_as_it_is_read);
 
 /// `netlink_rcv_skb`: a send does not learn of a malformed message, which ends
 /// the datagram. The messages before it are handled, and what is no request is

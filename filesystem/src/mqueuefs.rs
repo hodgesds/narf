@@ -10,13 +10,14 @@
 //! queue descriptions retain the queue after unlink, and [`MqueueFs`] exposes
 //! the same live names and queue-status files through the VFS.
 
+use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -173,12 +174,12 @@ pub struct MqueueNotification {
 #[derive(Debug)]
 struct Message {
     priority: u32,
-    bytes: Vec<u8>,
+    bytes: TcbVec<u8>,
 }
 
 #[derive(Debug)]
 struct QueueState {
-    messages: Vec<Message>,
+    messages: TcbVec<Message>,
     queued_bytes: usize,
     notification: Option<MqueueNotification>,
 }
@@ -197,7 +198,7 @@ struct Queue {
     /// of the `notify(0)` herd + ~10 ms backstop. POLL_IN when the queue holds a
     /// message, POLL_OUT when it has room below `maxmsg` — exactly what
     /// `poll_readiness` reports. Lives on the shared `Arc<Queue>`, so
-    /// `MqueueFile::readiness()` reaches it directly and the default
+    /// `MqueueFile::with_readiness` reaches it directly and the default
     /// `arm_readiness`/`disarm_readiness` serve it — the SOLE readiness mechanism
     /// (there is no edge token). `send` publishes and `notify`s POLL_IN; `receive`
     /// publishes and `notify`s POLL_OUT. `notify` fires the wait-queue
@@ -215,7 +216,7 @@ impl Queue {
             maxmsg: attr.maxmsg,
             msgsize: attr.msgsize,
             state: IrqSafeSpinLock::new(QueueState {
-                messages: Vec::new(),
+                messages: TcbVec::new(),
                 queued_bytes: 0,
                 notification: None,
             }),
@@ -337,12 +338,13 @@ impl FileOps for MqueueFile {
         ready
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
         // The cell reaches this FileOps type directly through the shared
         // `Arc<Queue>`, so the default `arm_readiness`/`disarm_readiness`
         // delegate here — a `send` (POLL_IN edge) or a `receive` (POLL_OUT edge)
         // fires exactly the waiter armed on this mqd.
-        Some(&self.queue.readiness)
+        f(&self.queue.readiness);
+        true
     }
 
     fn mq_queue_id(&self) -> Option<u64> {
@@ -352,16 +354,16 @@ impl FileOps for MqueueFile {
 
 #[derive(Debug)]
 struct Registry {
-    names: BTreeMap<(u64, String), Arc<Queue>>,
-    handles: BTreeMap<u64, Weak<MqueueFile>>,
+    names: TcbMap<(u64, ArenaString), Arc<Queue>>,
+    handles: TcbMap<u64, Weak<MqueueFile>>,
     next_id: u64,
 }
 
 impl Default for Registry {
     fn default() -> Self {
         Self {
-            names: BTreeMap::new(),
-            handles: BTreeMap::new(),
+            names: TcbMap::new(),
+            handles: TcbMap::new(),
             // Inode 1 is the mounted root.
             next_id: 1,
         }
@@ -493,7 +495,7 @@ pub fn open(
     let name = normalize_name(name)?.to_string();
     let want = requested_access(flags)?;
     with_registry(|registry| {
-        let key = (namespace, name);
+        let key = (namespace, ArenaString::copy_from_str(&name));
         let queue = if let Some(queue) = registry.names.get(&key) {
             if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) {
                 return Err(MqueueError::Exists);
@@ -561,7 +563,7 @@ pub fn owners_of(namespace: u64, name: &str) -> Option<(u32, u32)> {
     with_registry(|registry| {
         registry
             .names
-            .get(&(namespace, name.to_string()))
+            .get(&(namespace, ArenaString::copy_from_str(name)))
             .map(|queue| (queue.owner, queue.group))
     })
 }
@@ -599,7 +601,7 @@ pub fn unlink(
 ) -> Result<(), MqueueError> {
     let name = normalize_name(name)?;
     with_registry(|registry| {
-        let key = (namespace, name.to_string());
+        let key = (namespace, ArenaString::copy_from_str(name));
         let Some(queue) = registry.names.get(&key) else {
             return Err(MqueueError::NotFound);
         };
@@ -660,7 +662,10 @@ pub fn send(
     }
     let was_empty = state.messages.is_empty();
     state.queued_bytes += bytes.len();
-    state.messages.push(Message { priority, bytes });
+    state.messages.push(Message {
+        priority,
+        bytes: bytes.into_iter().collect(),
+    });
     let notification = if was_empty {
         state.notification.take()
     } else {
@@ -736,7 +741,7 @@ pub fn receive(handle_id: u64, buffer_len: usize) -> Result<(Vec<u8>, u32), Mque
     // republish + fire the wait-queue so a writer parked on this mqd's cell wakes
     // directly, even on a same-level free.
     file.queue.sync_readiness(POLL_OUT);
-    Ok((message.bytes, message.priority))
+    Ok((message.bytes.as_slice().to_vec(), message.priority))
 }
 
 /// A mount of one IPC namespace's live mqueue registry.
@@ -765,7 +770,7 @@ impl DirOps for MqueueDir {
         with_registry(|registry| {
             let queue = registry
                 .names
-                .get(&(self.namespace, name.to_string()))?
+                .get(&(self.namespace, ArenaString::copy_from_str(name)))?
                 .clone();
             // The open file says which of the two it was opened for, and the
             // system calls ask it.
@@ -785,7 +790,7 @@ impl DirOps for MqueueDir {
                 .filter(|(namespace, _)| *namespace == self.namespace)
                 .skip(cursor)
                 .take(max)
-                .map(|(_, name)| (name.clone(), FileType::File))
+                .map(|(_, name)| (String::from(name.as_str()), FileType::File))
                 .collect()
         })
     }
@@ -799,7 +804,7 @@ impl DirOps for MqueueDir {
             with_registry(|registry| {
                 registry
                     .names
-                    .remove(&(self.namespace, name.to_string()))
+                    .remove(&(self.namespace, ArenaString::copy_from_str(name)))
                     .map(|_| ())
                     .ok_or(FsError::NotFound)
             })

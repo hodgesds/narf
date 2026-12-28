@@ -872,3 +872,11 @@ pub unsafe fn init_mmu(max_ram_phys: u64) -> Result<PhysAddr, MmuError> {
 
     Ok(pml4_addr)
 }
+
+/// Early page tables range for FRAME_TCB tagging.
+pub fn early_page_tables_range() -> (u64, u64) {
+    (
+        core::ptr::addr_of!(EARLY_PAGE_TABLES) as u64,
+        core::mem::size_of::<EarlyPageTables>() as u64,
+    )
+}

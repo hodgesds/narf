@@ -199,7 +199,7 @@ kernel_test_in!("drivers/gpu/intel_dp_aux", smoke_intel_dp_aux_power_request);
 #[derive(Debug)]
 struct FakeOwner {
     sink: Arc<FakeSink>,
-    opened: IrqSafeSpinLock<Vec<XeLpgPort>>,
+    opened: SharedRegistryLock<Vec<XeLpgPort>>,
 }
 
 #[async_trait]
@@ -218,7 +218,7 @@ fn smoke_intel_dp_aux_channels() -> TestResult {
     let card_index = 0x7d1;
     let owner = Arc::new(FakeOwner {
         sink: FakeSink::new(0x100),
-        opened: IrqSafeSpinLock::new(Vec::new()),
+        opened: SharedRegistryLock::new(Vec::new()),
     });
     let ports = [XeLpgPort::A, XeLpgPort::B, XeLpgPort::Tc1];
     if install_with(card, card_index, &ports, owner.clone(), None, true) != 3 {

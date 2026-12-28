@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/ethernet/intel/ixgbe/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! ixgbe driver smokes — co-located per project convention.
 //!
@@ -5909,6 +5910,7 @@ impl SriovFixture {
         let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
         let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
         let device = Ixgbe {
+            dma_device: narf_io::DmaDevice::coherent(),
             mmio: csr,
             tx_queues: alloc::vec![TxQueueState {
                 tx_ring,
@@ -6839,6 +6841,7 @@ impl TxTimeoutFixture {
         let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
         let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
         let device = Ixgbe {
+            dma_device: narf_io::DmaDevice::coherent(),
             mmio: csr,
             tx_queues: alloc::vec![TxQueueState {
                 tx_ring,
@@ -7493,6 +7496,7 @@ impl AtrFixture {
         let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
         let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
         let device = Ixgbe {
+            dma_device: narf_io::DmaDevice::coherent(),
             mmio: csr,
             tx_queues,
             rx_queues,

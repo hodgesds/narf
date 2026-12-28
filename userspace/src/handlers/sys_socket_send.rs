@@ -124,14 +124,7 @@ pub(crate) fn sys_socket_send(ctx: &mut dyn TrapContext) {
 /// `errno`: an AF_PACKET socket judges the address and the length first, but not
 /// for data outside the user half (`import_ubuf`).
 #[cold]
-fn copy_errno(
-    fd: u32,
-    buf_ptr: u64,
-    len: usize,
-    addr_ptr: u64,
-    addr_len: u64,
-    errno: i64,
-) -> i64 {
+fn copy_errno(fd: u32, buf_ptr: u64, len: usize, addr_ptr: u64, addr_len: u64, errno: i64) -> i64 {
     if validate_user_range(buf_ptr, len).is_err() {
         return errno;
     }
@@ -260,13 +253,21 @@ pub(super) fn unix_blocking_send(
     resumed: Option<u64>,
     nonblocking: bool,
 ) {
-    unix_send_from(ctx, flags, sock, buf_len, resumed, nonblocking, |offset, dst, len| {
-        // SAFETY: the caller validated the complete range and `dst` has room
-        // for `len` bytes. This bounded copy still handles an unmap race;
-        // after committed progress Linux returns that prefix rather than
-        // replacing it with EFAULT.
-        unsafe { copy_raw_from_user(dst, buf_ptr + offset as u64, len) }
-    });
+    unix_send_from(
+        ctx,
+        flags,
+        sock,
+        buf_len,
+        resumed,
+        nonblocking,
+        |offset, dst, len| {
+            // SAFETY: the caller validated the complete range and `dst` has room
+            // for `len` bytes. This bounded copy still handles an unmap race;
+            // after committed progress Linux returns that prefix rather than
+            // replacing it with EFAULT.
+            unsafe { copy_raw_from_user(dst, buf_ptr + offset as u64, len) }
+        },
+    );
 }
 
 /// [`unix_blocking_send`] of `total` bytes that `fetch(offset, dst, len)`
@@ -284,8 +285,7 @@ pub(super) fn unix_send_from(
     let mut staging = SendStaging::new();
     let outcome = unix_stream_send_loop(ctx, sock, total, resumed, nonblocking, |done| {
         let bytes = staging.from(done, total, |offset, dst, len| {
-            fetch(offset, dst, len)
-                .map_err(|errno| crate::socket::SockError::Stack(errno as i32))
+            fetch(offset, dst, len).map_err(|errno| crate::socket::SockError::Stack(errno as i32))
         })?;
         sock.stream_sendmsg(bytes, alloc::vec::Vec::new(), None)
     });

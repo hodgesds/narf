@@ -18,7 +18,7 @@
 #![cfg_attr(not(any(test, feature = "kernel-test")), allow(dead_code))]
 
 use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::drm::hdr::HdrOutputMetadata;
 use crate::intel_gpu_aux::MmioWindow;
@@ -281,7 +281,7 @@ pub struct IntelConnectorColorRequest {
 pub struct IntelConnectorColorState {
     colorspace: [AtomicU32; 4],
     broadcast_rgb: [AtomicU8; 4],
-    hdr_metadata: [IrqSafeSpinLock<Option<HdrOutputMetadata>>; 4],
+    hdr_metadata: [SharedRegistryLock<Option<HdrOutputMetadata>>; 4],
 }
 
 impl Default for IntelConnectorColorState {
@@ -306,10 +306,10 @@ impl IntelConnectorColorState {
                 AtomicU8::new(0),
             ],
             hdr_metadata: [
-                IrqSafeSpinLock::new(None),
-                IrqSafeSpinLock::new(None),
-                IrqSafeSpinLock::new(None),
-                IrqSafeSpinLock::new(None),
+                SharedRegistryLock::new(None),
+                SharedRegistryLock::new(None),
+                SharedRegistryLock::new(None),
+                SharedRegistryLock::new(None),
             ],
         }
     }

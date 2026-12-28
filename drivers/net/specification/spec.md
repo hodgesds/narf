@@ -27,6 +27,19 @@ a raw-frame Narf-Ring and nothing higher.
 
 ## 3. Public interface
 
+Every controller/queue retains its actual requester's `DmaDevice`, including
+later RX refills and reset HMC allocations. i40e `LanHmc::alloc(&dma, ...)`
+and `QueuePair::alloc(dma, ...)` require that context. Owned TX frames are
+prepared for the destination requester before publishing addresses; pools
+reject foreign mappings. CPU-only RX fanout copies use staging pages.
+GENET `bring_up_for(dma, region, node)` uses the firmware-resolved platform
+context; its legacy `bring_up` cannot allocate under translated DMA.
+
+
+The RTL8168/RTL8169 built-in driver configures its PCI requester's DMA domain
+and 64-bit coherent mask before ring and packet-pool allocation. RX fan-out
+copies use CPU staging; hardware descriptors use only device-mapped buffers.
+
 RTL8125 built-in and module controls share `rtl8125::control`: station address,
 receive filters, version-bounded MTU, advertisement/forced link settings,
 pause/EEE/WoL, counters and register inspection. Controls are serialized with

@@ -50,7 +50,6 @@
 //! Which program type may call which helper is checked at load, as Linux's
 //! `func_proto` tables do: [`is_sk_msg_kfunc`] / [`is_sk_skb_kfunc`].
 
-use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicPtr, Ordering};
@@ -796,10 +795,184 @@ impl MapProgs {
     }
 }
 
+/// Sockhash storage: a fixed-capacity chained table whose buckets,
+/// keys and values all live in BPF-keyed storage (see
+/// [`crate::storage`]), preallocated at map creation like every
+/// other map kind — no allocation on the update path, and no
+/// heap-node structure whose nodes would land in whichever domain
+/// inserted them. `next_key` keeps the ordered-walk semantics by
+/// scanning for the smallest key past the given one.
+#[derive(Debug)]
+struct SockHash {
+    key_size: usize,
+    buckets: crate::storage::KeyedVec<u32>,
+    keys: crate::storage::KeyedVec<u8>,
+    vals: crate::storage::KeyedVec<Option<Arc<Psock>>>,
+    link: crate::storage::KeyedVec<u32>,
+    live: crate::storage::KeyedVec<bool>,
+    free: u32,
+    count: usize,
+}
+
+const SOCK_NIL: u32 = u32::MAX;
+
+impl SockHash {
+    fn new(attr: MapAttr) -> Result<Self, MapError> {
+        let n = attr.max_entries as usize;
+        let key_size = attr.key_size as usize;
+        let bucket_count = (n * 2).next_power_of_two().max(1);
+        let buckets = crate::storage::KeyedVec::from_fn(bucket_count, |_| SOCK_NIL)?;
+        let keys =
+            crate::storage::KeyedVec::zeroed(n.checked_mul(key_size).ok_or(MapError::TooBig)?)?;
+        let vals = crate::storage::KeyedVec::<Option<Arc<Psock>>>::zeroed(n)?;
+        let link =
+            crate::storage::KeyedVec::from_fn(
+                n,
+                |i| {
+                    if i + 1 < n {
+                        i as u32 + 1
+                    } else {
+                        SOCK_NIL
+                    }
+                },
+            )?;
+        let live = crate::storage::KeyedVec::<bool>::zeroed(n)?;
+        Ok(Self {
+            key_size,
+            buckets,
+            keys,
+            vals,
+            link,
+            live,
+            free: if n == 0 { SOCK_NIL } else { 0 },
+            count: 0,
+        })
+    }
+
+    fn key_at(&self, i: usize) -> &[u8] {
+        &self.keys[i * self.key_size..][..self.key_size]
+    }
+
+    fn bucket_of(&self, key: &[u8]) -> usize {
+        // FNV-1a; the table is chained, so hash quality only bounds
+        // chain length, and keys are not attacker-chosen beyond what
+        // a sockhash update already admits.
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in key {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        (h as usize) & (self.buckets.len() - 1)
+    }
+
+    /// Index of the live entry holding `key`, if any. Storage scope
+    /// must be open.
+    fn find(&self, key: &[u8]) -> Option<usize> {
+        let mut cur = self.buckets[self.bucket_of(key)];
+        while cur != SOCK_NIL {
+            let i = cur as usize;
+            if self.key_at(i) == key {
+                return Some(i);
+            }
+            cur = self.link[i];
+        }
+        None
+    }
+
+    fn get(&self, key: &[u8]) -> Option<Arc<Psock>> {
+        let i = self.find(key)?;
+        self.vals[i].clone()
+    }
+
+    fn contains(&self, key: &[u8]) -> bool {
+        self.find(key).is_some()
+    }
+
+    /// Insert or replace; returns the displaced psock. Caller has
+    /// checked capacity for a new key. Storage scope must be open.
+    fn insert(&mut self, key: &[u8], psock: Arc<Psock>) -> Option<Arc<Psock>> {
+        if let Some(i) = self.find(key) {
+            return self.vals[i].replace(psock);
+        }
+        let i = self.free as usize;
+        debug_assert!(self.free != SOCK_NIL);
+        self.free = self.link[i];
+        self.keys[i * self.key_size..][..self.key_size].copy_from_slice(key);
+        self.vals[i] = Some(psock);
+        self.live[i] = true;
+        let b = self.bucket_of(key);
+        self.link[i] = self.buckets[b];
+        self.buckets[b] = i as u32;
+        self.count += 1;
+        None
+    }
+
+    fn remove(&mut self, key: &[u8]) -> Option<Arc<Psock>> {
+        let b = self.bucket_of(key);
+        let mut cur = self.buckets[b];
+        let mut prev = SOCK_NIL;
+        while cur != SOCK_NIL {
+            let i = cur as usize;
+            if self.key_at(i) == key {
+                if prev == SOCK_NIL {
+                    self.buckets[b] = self.link[i];
+                } else {
+                    self.link[prev as usize] = self.link[i];
+                }
+                let old = self.vals[i].take();
+                self.live[i] = false;
+                self.link[i] = self.free;
+                self.free = cur;
+                self.count -= 1;
+                return old;
+            }
+            prev = cur;
+            cur = self.link[i];
+        }
+        None
+    }
+
+    /// Smallest live key strictly past `after`, or the smallest
+    /// overall when `after` is `None` or not held — the ordered
+    /// walk `sock_hash_get_next_key` exposes. Storage scope open.
+    fn next_key(&self, after: Option<&[u8]>) -> Option<Vec<u8>> {
+        let held = after.is_some_and(|k| self.contains(k));
+        let mut best: Option<&[u8]> = None;
+        for i in 0..self.live.len() {
+            if !self.live[i] {
+                continue;
+            }
+            let k = self.key_at(i);
+            if held && k <= after.unwrap() {
+                continue;
+            }
+            if best.is_none_or(|b| k < b) {
+                best = Some(k);
+            }
+        }
+        best.map(<[u8]>::to_vec)
+    }
+
+    /// Drain every entry. Storage scope must be open.
+    fn drain(&mut self) -> Vec<(Vec<u8>, Arc<Psock>)> {
+        let mut out = Vec::new();
+        for i in 0..self.live.len() {
+            if self.live[i] {
+                if let Some(p) = self.vals[i].take() {
+                    out.push((self.key_at(i).to_vec(), p));
+                }
+                self.live[i] = false;
+            }
+        }
+        self.count = 0;
+        out
+    }
+}
+
 #[derive(Debug)]
 enum Slots {
-    Array(Vec<Option<Arc<Psock>>>),
-    Hash(BTreeMap<Vec<u8>, Arc<Psock>>),
+    Array(crate::storage::KeyedVec<Option<Arc<Psock>>>),
+    Hash(SockHash),
 }
 
 /// A sockmap or sockhash: the storage behind `MapKind::SockMap` /
@@ -854,13 +1027,11 @@ impl SockMap {
     pub fn new(attr: MapAttr) -> Result<Arc<Self>, MapError> {
         Self::check_attr(attr)?;
         let slots = if attr.kind == MapKind::SockMap {
-            let n = attr.max_entries as usize;
-            let mut v = Vec::new();
-            v.try_reserve_exact(n).map_err(|_| MapError::NoMemory)?;
-            v.resize_with(n, || None);
-            Slots::Array(v)
+            Slots::Array(crate::storage::KeyedVec::<Option<Arc<Psock>>>::zeroed(
+                attr.max_entries as usize,
+            )?)
         } else {
-            Slots::Hash(BTreeMap::new())
+            Slots::Hash(SockHash::new(attr)?)
         };
         Ok(Arc::new_cyclic(|me| Self {
             attr,
@@ -888,13 +1059,14 @@ impl SockMap {
     /// The psock at `key`, for the redirect helpers. Runs with IRQs masked.
     #[must_use]
     pub fn lookup_psock(&self, key: &[u8]) -> Option<Arc<Psock>> {
+        let _storage = crate::storage::enter_storage();
         let g = self.slots.lock();
         match &*g {
             Slots::Array(v) => {
                 let i = self.index(key)?;
                 v.get(i)?.clone()
             }
-            Slots::Hash(h) => h.get(key).cloned(),
+            Slots::Hash(h) => h.get(key),
         }
     }
 
@@ -944,6 +1116,7 @@ impl SockMap {
         let me: Weak<dyn PsockMap> = self.me.clone();
         psock.link(me, key.to_vec(), &self.psock_progs())?;
         let placed = {
+            let _storage = crate::storage::enter_storage();
             let mut g = self.slots.lock();
             match &mut *g {
                 Slots::Array(v) => {
@@ -956,16 +1129,16 @@ impl SockMap {
                     }
                 }
                 Slots::Hash(h) => {
-                    let present = h.contains_key(key);
+                    let present = h.contains(key);
                     if present && flags == BPF_NOEXIST {
                         Err(EEXIST)
                     } else if !present && flags == BPF_EXIST {
                         Err(ENOENT)
-                    } else if !present && h.len() >= self.attr.max_entries as usize {
+                    } else if !present && h.count >= self.attr.max_entries as usize {
                         // sock_hash_alloc_elem: the element count is the bound.
                         Err(E2BIG)
                     } else {
-                        Ok(h.insert(key.to_vec(), Arc::clone(psock)))
+                        Ok(h.insert(key, Arc::clone(psock)))
                     }
                 }
             }
@@ -993,6 +1166,7 @@ impl SockMap {
     /// `sock_hash_delete_elem`).
     fn remove(&self, key: &[u8]) -> Result<(), MapError> {
         let old = {
+            let _storage = crate::storage::enter_storage();
             let mut g = self.slots.lock();
             match &mut *g {
                 Slots::Array(v) => {
@@ -1108,9 +1282,10 @@ impl SockMap {
     /// How many sockets the map holds.
     #[must_use]
     pub fn len(&self) -> usize {
+        let _storage = crate::storage::enter_storage();
         match &*self.slots.lock() {
             Slots::Array(v) => v.iter().filter(|s| s.is_some()).count(),
-            Slots::Hash(h) => h.len(),
+            Slots::Hash(h) => h.count,
         }
     }
 
@@ -1131,6 +1306,7 @@ fn unref(psock: &Arc<Psock>, ident: *const (), key: &[u8]) {
 
 impl PsockMap for SockMap {
     fn unlink(&self, key: &[u8], psock: &Psock) {
+        let _storage = crate::storage::enter_storage();
         let mut g = self.slots.lock();
         match &mut *g {
             Slots::Array(v) => {
@@ -1145,7 +1321,7 @@ impl PsockMap for SockMap {
             }
             Slots::Hash(h) => {
                 if h.get(key)
-                    .is_some_and(|p| core::ptr::eq(Arc::as_ptr(p), psock))
+                    .is_some_and(|p| core::ptr::eq(Arc::as_ptr(&p), psock))
                 {
                     h.remove(key);
                 }
@@ -1158,13 +1334,16 @@ impl Drop for SockMap {
     /// `sock_map_free` / `sock_hash_free`: every socket leaves the map.
     fn drop(&mut self) {
         let ident = self.ident();
-        let entries: Vec<(Vec<u8>, Arc<Psock>)> = match &mut *self.slots.lock() {
-            Slots::Array(v) => v
-                .iter_mut()
-                .enumerate()
-                .filter_map(|(i, s)| s.take().map(|p| ((i as u32).to_le_bytes().to_vec(), p)))
-                .collect(),
-            Slots::Hash(h) => core::mem::take(h).into_iter().collect(),
+        let entries: Vec<(Vec<u8>, Arc<Psock>)> = {
+            let _storage = crate::storage::enter_storage();
+            match &mut *self.slots.lock() {
+                Slots::Array(v) => v
+                    .iter_mut()
+                    .enumerate()
+                    .filter_map(|(i, s)| s.take().map(|p| ((i as u32).to_le_bytes().to_vec(), p)))
+                    .collect(),
+                Slots::Hash(h) => h.drain(),
+            }
         };
         for (key, psock) in entries {
             unref(&psock, ident, &key);
@@ -1210,6 +1389,7 @@ impl BpfMapOps for SockMap {
     /// filled; `sock_hash_get_next_key` walks the entries, restarting at the
     /// first for a key it does not hold.
     fn next_key(&self, key: Option<&[u8]>, out: &mut [u8]) -> Result<(), MapError> {
+        let _storage = crate::storage::enter_storage();
         match &*self.slots.lock() {
             Slots::Array(_) => {
                 let max = self.attr.max_entries;
@@ -1229,20 +1409,11 @@ impl BpfMapOps for SockMap {
                 Ok(())
             }
             Slots::Hash(h) => {
-                let next = match key {
-                    Some(k) if h.contains_key(k) => h
-                        .range::<[u8], _>((
-                            core::ops::Bound::Excluded(k),
-                            core::ops::Bound::Unbounded,
-                        ))
-                        .next(),
-                    _ => h.iter().next(),
-                };
-                let (k, _) = next.ok_or(MapError::NotFound)?;
+                let k = h.next_key(key).ok_or(MapError::NotFound)?;
                 if out.len() != k.len() {
                     return Err(MapError::Invalid);
                 }
-                out.copy_from_slice(k);
+                out.copy_from_slice(&k);
                 Ok(())
             }
         }

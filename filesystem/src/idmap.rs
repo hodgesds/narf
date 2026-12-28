@@ -42,7 +42,7 @@ use crate::{
     FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InodeKey, InstallFdError,
     IoctlContext, MessageOps, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NewDirAttrs,
     NewTimes, OpenedFile, PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, RemoteMm,
-    ReservedFd, ServedCreate, Stat, StatSync, UserIo, WallNs,
+    ReservedFd, ServedCreate, Stat, StatSync, UserIo, WallNs, WriteOptions,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -514,7 +514,7 @@ impl DirOps for IdmappedDir {
         input: &'a [u8],
         out_size: usize,
     ) -> FsFuture<'a, FsIoctlReply> {
-        self.inner.ioctl_async(cmd, arg, input, out_size)
+        self.inner.ioctl_async_scoped(cmd, arg, input, out_size)
     }
 
     fn ioctl_new_dir_async<'a>(
@@ -527,8 +527,14 @@ impl DirOps for IdmappedDir {
         Box::pin(async move {
             let (uid, gid) = self.map.owners_from(attrs.uid, attrs.gid)?;
             let attrs = NewDirAttrs { uid, gid, ..attrs };
-            self.inner.ioctl_new_dir_async(cmd, arg, input, attrs).await
+            self.inner
+                .ioctl_new_dir_async_scoped(cmd, arg, input, attrs)
+                .await
         })
+    }
+
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        self.inner.ioctl_domain()
     }
 
     fn ioctl_user<'a>(
@@ -542,7 +548,7 @@ impl DirOps for IdmappedDir {
                 inner: context,
                 map: &self.map,
             };
-            self.inner.ioctl_user(cmd, arg, &context).await
+            self.inner.ioctl_user_scoped(cmd, arg, &context).await
         })
     }
 
@@ -862,6 +868,15 @@ impl FileOps for IdmappedFile {
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         self.inner.write(offset, buf)
+    }
+
+    fn write_with_options<'a>(
+        &'a self,
+        offset: u64,
+        buf: &'a [u8],
+        options: WriteOptions,
+    ) -> FsFuture<'a, usize> {
+        self.inner.write_with_options(offset, buf, options)
     }
 
     fn write_refers_to(&self, buf: &[u8]) -> Option<(u64, usize)> {
@@ -1186,8 +1201,8 @@ impl FileOps for IdmappedFile {
         self.inner.poll_readiness_at(offset)
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        self.inner.readiness()
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        self.inner.with_readiness(f)
     }
 
     fn arm_readiness(
@@ -1248,7 +1263,14 @@ impl FileOps for IdmappedFile {
     }
 
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
+        // Legacy sync dispatch enters the forwarded instance domain
+        // directly; `ioctl_user_scoped` is the async entry.
+        let _instance_scope = crate::ioctl_domain::enter_instance(self.inner.ioctl_domain());
         self.inner.ioctl(cmd, arg)
+    }
+
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        self.inner.ioctl_domain()
     }
 
     fn ioctl_user<'a>(
@@ -1262,7 +1284,7 @@ impl FileOps for IdmappedFile {
                 inner: context,
                 map: &self.map,
             };
-            self.inner.ioctl_user(cmd, arg, &context).await
+            self.inner.ioctl_user_scoped(cmd, arg, &context).await
         })
     }
 
@@ -1273,7 +1295,7 @@ impl FileOps for IdmappedFile {
         input: &'a [u8],
         out_size: usize,
     ) -> FsFuture<'a, FsIoctlReply> {
-        self.inner.ioctl_async(cmd, arg, input, out_size)
+        self.inner.ioctl_async_scoped(cmd, arg, input, out_size)
     }
 
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<alloc::vec::Vec<u64>, FsError> {

@@ -22,6 +22,7 @@ use core::future::Future;
 use core::pin::Pin;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 use crate::device_pm::DevicePmError;
 
@@ -90,7 +91,7 @@ pub trait AsyncSystemPm: Send + Sync {
 
 #[derive(Clone)]
 struct Entry {
-    name: String,
+    name: TcbString,
     ops: Arc<dyn AsyncSystemPm>,
 }
 
@@ -102,7 +103,7 @@ impl fmt::Debug for Entry {
     }
 }
 
-static REGISTRY: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static REGISTRY: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Register or replace a named asynchronous system-PM hook.  Replacing by
 /// name makes driver re-probe idempotent without perturbing parent/child
@@ -110,10 +111,10 @@ static REGISTRY: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
 pub fn register_async_system_pm(name: &str, ops: Arc<dyn AsyncSystemPm>) {
     let mut registry = REGISTRY.lock();
     let entry = Entry {
-        name: String::from(name),
+        name: TcbString::copy_from_str(name),
         ops,
     };
-    if let Some(slot) = registry.iter_mut().find(|slot| slot.name == name) {
+    if let Some(slot) = registry.iter_mut().find(|slot| slot.name.as_str() == name) {
         *slot = entry;
     } else {
         registry.push(entry);
@@ -122,7 +123,7 @@ pub fn register_async_system_pm(name: &str, ops: Arc<dyn AsyncSystemPm>) {
 
 /// Withdraw a device before its owner/module context is retired.
 pub fn unregister_async_system_pm(name: &str) {
-    REGISTRY.lock().retain(|entry| entry.name != name);
+    REGISTRY.lock().retain(|entry| entry.name.as_str() != name);
 }
 
 /// Number of registered asynchronous system-PM hooks.
@@ -145,7 +146,7 @@ pub struct AsyncPrepareFailure {
 pub struct AsyncSystemPmTransition {
     // Stored in the order preparation ran: leaf → root.  Resume reverses it
     // to restore root → leaf.
-    prepared: Vec<Entry>,
+    prepared: TcbVec<Entry>,
     failure: Option<AsyncPrepareFailure>,
 }
 
@@ -166,9 +167,9 @@ impl AsyncSystemPmTransition {
         let mut failures = Vec::new();
         for entry in self.prepared.iter().rev() {
             if let Err(error) = entry.ops.resume_from_suspend().await {
-                crate::device_pm::pm_dev_err(&entry.name, "resume", "", error);
+                crate::device_pm::pm_dev_err(entry.name.as_str(), "resume", "", error);
                 failures.push(AsyncPrepareFailure {
-                    name: entry.name.clone(),
+                    name: String::from(entry.name.as_str()),
                     error,
                 });
             }
@@ -188,7 +189,7 @@ pub async fn prepare_async_system_pm() -> AsyncSystemPmTransition {
 /// Run preparation for the coordinator's actual target, retaining the same
 /// ordering, cancellation and rollback contract as the legacy S3 entry.
 pub async fn prepare_async_system_pm_for(target: SystemSleepState) -> AsyncSystemPmTransition {
-    let snapshot = REGISTRY.lock().clone();
+    let snapshot: Vec<Entry> = REGISTRY.lock().iter().cloned().collect();
     prepare_entries(snapshot, target).await
 }
 
@@ -196,7 +197,8 @@ async fn prepare_entries(
     snapshot: Vec<Entry>,
     target: SystemSleepState,
 ) -> AsyncSystemPmTransition {
-    let mut prepared = Vec::with_capacity(snapshot.len());
+    let mut prepared = TcbVec::new();
+    prepared.reserve(snapshot.len());
     for entry in snapshot.iter().rev() {
         match entry.ops.prepare_suspend_target(target).await {
             Ok(()) => prepared.push(entry.clone()),
@@ -204,7 +206,7 @@ async fn prepare_entries(
                 return AsyncSystemPmTransition {
                     prepared,
                     failure: Some(AsyncPrepareFailure {
-                        name: entry.name.clone(),
+                        name: String::from(entry.name.as_str()),
                         error,
                     }),
                 };
@@ -226,7 +228,7 @@ pub fn __reset_for_test() {
 /// Scoped async-hook registry isolation; queued scheduler work is untouched.
 #[cfg(feature = "wake-test")]
 #[derive(Debug)]
-pub struct TestRegistry(Vec<Entry>);
+pub struct TestRegistry(TcbVec<Entry>);
 
 /// # Safety
 /// Serialize registry registration/preparation against this scope and drive

@@ -75,9 +75,21 @@ of the evaluator may evaluate a method. A task on its own stack sleeps until
 the lock is free. Plain kernel tasks, boot code and callers with interrupts or
 preemption off spin; for them the owner is not preempted and has no task polled
 on its stack while it holds the lock, so it always makes progress. A wait ends
-after 30 s (`ACPI_MAX_LOOP_TIMEOUT`) with `ExecutionLimit`; ACPICA has no
-limit. A caller must not hold a spinlock that a region handler takes. No
-interrupt handler evaluates AML.
+after 30 s (`ACPI_MAX_LOOP_TIMEOUT`) with `InterpreterTimeout`; ACPICA has no
+interpreter-lock wait limit. This contention error is retryable and distinct
+from firmware execution exhausting `ExecutionLimit`. A caller must not hold
+a spinlock that a region handler takes. No interrupt handler evaluates AML.
+
+Compatibility evaluation shares a 65,536-step budget and a 30-second elapsed
+deadline across the outer owner's method frames, deferred data evaluation and
+public reentry. The clock starts at the first compatibility opcode, excluding
+the initial interpreter wait. Both statements and expression terms consume
+fuel, including empty While predicates. Exhaustion aborts with
+`ExecutionLimit`; it never acts as Break or permits following hardware writes.
+The elapsed bound follows ACPICA's loop timeout; the shared fuel and the
+deadline covering the complete evaluation are NARF resource bounds while its
+interpreter owner is not preemptible. The strict evaluator retains its own
+existing budget.
 
 ### 3.2 Serialized methods and sync levels
 

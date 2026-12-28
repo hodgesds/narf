@@ -14,9 +14,11 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::OnceCell;
+use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::errno::{EACCES, EEXIST, EINVAL, ENETUNREACH, ENOENT};
+use narf_lib::errno::{EACCES, EEXIST, EINVAL, ENETUNREACH, ENOENT, ENOMEM};
 
+use crate::obj_memory::ObjMemory;
 use crate::prefix_trie::mask;
 
 /// `FR_ACT_*`: what a rule does with the packets it is for.
@@ -315,13 +317,52 @@ fn default_rules(defaults: &[(u32, u32)]) -> Vec<FibRule> {
     defaults.iter().map(rule).collect()
 }
 
+/// A rule for a listing.
+#[derive(Clone, Debug)]
+pub(crate) struct Shown {
+    pub(crate) rule: FibRule,
+    /// The place behind it ([`RuleSet::list_from`]).
+    pub(crate) behind: (u32, usize),
+    /// There is a rule with the priority that it sends to.
+    pub(crate) followed: bool,
+}
+
+/// A rule as the list keeps it.
+#[derive(Clone, Debug)]
+struct Held {
+    rule: FibRule,
+    /// `fib_nl2rule` allocates with GFP_KERNEL_ACCOUNT. Empty for a default rule.
+    _memory: ObjMemory,
+}
+
+impl From<FibRule> for Held {
+    fn from(rule: FibRule) -> Self {
+        Self {
+            rule,
+            _memory: ObjMemory::default(),
+        }
+    }
+}
+
+fn default_held(defaults: &[(u32, u32)]) -> TcbVec<Held> {
+    default_rules(defaults)
+        .into_iter()
+        .map(Held::from)
+        .collect()
+}
+
+/// Memory for one rule more, asked for by the current task (`ENOMEM`).
+pub(crate) fn rule_memory() -> Result<ObjMemory, i32> {
+    ObjMemory::take(size_of::<Held>(), ENOMEM as i32)
+}
+
 /// The rules of a namespace for one address family (`struct fib_rules_ops`).
 #[derive(Clone, Debug)]
 pub(crate) struct RuleSet {
     /// The priorities and tables of `fib_default_rules_init`.
     defaults: &'static [(u32, u32)],
     /// By priority; `None` while they are the default ones.
-    held: Option<Vec<FibRule>>,
+    held: Option<TcbVec<Held>>,
 }
 
 impl RuleSet {
@@ -333,11 +374,46 @@ impl RuleSet {
     }
 
     /// Every rule in its order.
+    #[cfg(any(test, feature = "kernel-test"))]
     pub(crate) fn list(&self) -> Vec<FibRule> {
         match &self.held {
-            Some(rules) => rules.clone(),
+            Some(rules) => rules.iter().map(|held| held.rule.clone()).collect(),
             None => default_rules(self.defaults),
         }
+    }
+
+    /// The next few rules from `(priority, number)` on, the number among those
+    /// with that priority (`dump_rules`). None are left when it gives none.
+    pub(crate) fn list_from(&self, (priority, number): (u32, usize)) -> Vec<Shown> {
+        const TAKEN: usize = 32;
+        let defaults: TcbVec<Held>;
+        let rules = match &self.held {
+            Some(rules) => rules,
+            None => {
+                defaults = default_held(self.defaults);
+                &defaults
+            }
+        };
+        let first_of = |priority: u32| rules.partition_point(|held| held.rule.priority < priority);
+        // When rules of `priority` went out, it goes on with those behind them.
+        let end = rules.partition_point(|held| held.rule.priority <= priority);
+        let from = end.min(first_of(priority) + number);
+        let shown = |(at, held): (usize, &Held)| {
+            let target = held.rule.target;
+            let to = rules.get(first_of(target));
+            Shown {
+                rule: held.rule.clone(),
+                behind: (held.rule.priority, at + 1 - first_of(held.rule.priority)),
+                followed: to.is_some_and(|to| to.rule.priority == target),
+            }
+        };
+        rules
+            .iter()
+            .enumerate()
+            .skip(from)
+            .take(TAKEN)
+            .map(shown)
+            .collect()
     }
 
     /// Whether they are other than the default ones.
@@ -349,7 +425,10 @@ impl RuleSet {
     /// default ones.
     pub(crate) fn named_tables(&self) -> Vec<u32> {
         let rules = self.held.as_deref().unwrap_or(&[]);
-        let to_table = rules.iter().filter(|rule| rule.action == ACT_TO_TABLE);
+        let to_table = rules
+            .iter()
+            .map(|held| &held.rule)
+            .filter(|rule| rule.action == ACT_TO_TABLE);
         let mut named: Vec<u32> = to_table.map(|rule| rule.table).collect();
         named.sort_unstable();
         named
@@ -357,38 +436,43 @@ impl RuleSet {
 
     /// How many rules there are besides the default ones.
     pub(crate) fn len(&self) -> usize {
-        let held = self.held.as_ref().map_or(0, Vec::len);
+        let held = self.held.as_ref().map_or(0, |rules| rules.len());
         held.saturating_sub(self.defaults.len())
     }
 
     /// Forget the list if it holds the default rules again.
     fn settle(&mut self) {
         let defaults = self.defaults;
-        self.held = self
-            .held
-            .take()
-            .filter(|rules| rules.len() != defaults.len() || *rules != default_rules(defaults));
+        self.held = self.held.take().filter(|rules| {
+            rules.len() != defaults.len()
+                || !rules
+                    .iter()
+                    .map(|held| &held.rule)
+                    .eq(&default_rules(defaults))
+        });
     }
 
     /// `fib_newrule`: add `rule` behind those of its priority; without a
     /// `priority`, ahead of all but the first (`fib_default_rule_pref`).
     /// `EEXIST` when `exclusive` (NLM_F_EXCL) and there is one just like it.
+    /// `memory` is that of the rule ([`rule_memory`]).
     pub(crate) fn insert(
         &mut self,
         rule: FibRule,
         priority: Option<u32>,
         exclusive: bool,
         msg: &mut Option<&'static str>,
+        memory: ObjMemory,
     ) -> Result<FibRule, i32> {
         let defaults = self.defaults;
-        let rules = self.held.get_or_insert_with(|| default_rules(defaults));
-        let second = rules.get(1).map_or(0, |rule| rule.priority);
+        let rules = self.held.get_or_insert_with(|| default_held(defaults));
+        let second = rules.get(1).map_or(0, |held| held.rule.priority);
         let priority = priority.unwrap_or(second.saturating_sub(1));
         let rule = FibRule { priority, ..rule };
         let refused = if rule.action == ACT_GOTO && rule.target <= priority {
             *msg = Some("Backward goto not supported");
             Some(EINVAL as i32)
-        } else if exclusive && rules.iter().any(|held| held.serves_as(&rule)) {
+        } else if exclusive && rules.iter().any(|held| held.rule.serves_as(&rule)) {
             Some(EEXIST as i32)
         } else {
             None
@@ -397,8 +481,12 @@ impl RuleSet {
             self.settle();
             return Err(errno);
         }
-        let at = rules.partition_point(|held| held.priority <= priority);
-        rules.insert(at, rule.clone());
+        let at = rules.partition_point(|held| held.rule.priority <= priority);
+        let held = Held {
+            rule: rule.clone(),
+            _memory: memory,
+        };
+        rules.insert(at, held);
         Ok(rule)
     }
 
@@ -406,11 +494,11 @@ impl RuleSet {
     /// only with `by_priority`.
     pub(crate) fn remove(&mut self, asked: &FibRule, by_priority: bool) -> Result<FibRule, i32> {
         let defaults = self.defaults;
-        let rules = self.held.get_or_insert_with(|| default_rules(defaults));
+        let rules = self.held.get_or_insert_with(|| default_held(defaults));
         let found = rules
             .iter()
-            .position(|rule| rule.is_named_by(asked, by_priority));
-        let gone = found.map(|at| rules.remove(at));
+            .position(|held| held.rule.is_named_by(asked, by_priority));
+        let gone = found.map(|at| rules.remove(at).rule);
         self.settle();
         gone.ok_or(ENOENT as i32)
     }
@@ -419,7 +507,7 @@ impl RuleSet {
     /// (`rule->ctarget`).
     pub(crate) fn has_priority(&self, target: u32) -> bool {
         match &self.held {
-            Some(rules) => rules.iter().any(|rule| rule.priority == target),
+            Some(rules) => rules.iter().any(|held| held.rule.priority == target),
             None => self
                 .defaults
                 .iter()
@@ -442,7 +530,7 @@ impl RuleSet {
         let flow = flow();
         let names = Names::default();
         let mut at = 0;
-        while let Some(rule) = rules.get(at) {
+        while let Some(Held { rule, .. }) = rules.get(at) {
             at += 1;
             if !rule.matches(&flow, &names) {
                 continue;
@@ -451,8 +539,11 @@ impl RuleSet {
                 ACT_TO_TABLE => table(rule.table, Some(rule)),
                 ACT_GOTO => {
                     // A target is always further on.
-                    let target = rules.partition_point(|r| r.priority < rule.target);
-                    if rules.get(target).is_some_and(|r| r.priority == rule.target) {
+                    let target = rules.partition_point(|r| r.rule.priority < rule.target);
+                    if rules
+                        .get(target)
+                        .is_some_and(|r| r.rule.priority == rule.target)
+                    {
                         at = target.max(at);
                     }
                     None
@@ -472,12 +563,14 @@ impl RuleSet {
     /// Give the set `n` rules besides the default ones.
     #[cfg(any(test, feature = "kernel-test"))]
     pub(crate) fn fill_for_test(&mut self, n: usize) {
-        let mut rules = default_rules(self.defaults);
-        rules.extend((0..n as u32).map(|n| FibRule {
-            priority: 40_000 + n,
-            mark: 1,
-            mask: u32::MAX,
-            ..FibRule::default()
+        let mut rules = default_held(self.defaults);
+        rules.extend((0..n as u32).map(|n| {
+            Held::from(FibRule {
+                priority: 40_000 + n,
+                mark: 1,
+                mask: u32::MAX,
+                ..FibRule::default()
+            })
         }));
         self.held = Some(rules);
     }

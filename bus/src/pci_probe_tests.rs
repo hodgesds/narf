@@ -234,6 +234,9 @@ fn pci_mastering_refused_only_under_recorded_stale_translation() -> TestResult {
         || unrecorded.mastering_refused(IommuMode::Identity)
         || stale.mastering_refused(IommuMode::PerDomain)
         || stale.mastering_refused(IommuMode::Disabled)
+        // Fail-closed entry refuses mastering whatever the record.
+        || !clean.mastering_refused(IommuMode::Blocked)
+        || !unrecorded.mastering_refused(IommuMode::Blocked)
     {
         return TestResult::Fail("stale-translation mastering verdict drifted");
     }

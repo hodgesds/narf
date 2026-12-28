@@ -12,13 +12,10 @@
 # address-space teardown -> printk/panic tail), dominated by the
 # ath11k bring-up closure frames. Census: kernel-test images at
 # 662b5dbd (#4035); lowered after boxing the pci_start core/hooks
-# and heap-building its sub-futures (ci 50838322944). On aarch64 the
-# deepest path is now the bring-up of a Navi 48 display (amdgpu_boot ->
-# OutOfLine polls -> interrupt drain -> spawn -> the same teardown).
-# On x86_64 it is now a system call that ends its task: coredump ->
-# usermode helper -> opening its program -> closing a socket -> tcp,
-# xfrm and ipv6 transmit.
-x86_64 85600 # a system call that ends its task, down to the network stack (ci 51793286600); shrink the frames of the tcp and umh code to lower it
-aarch64 77168 # the display bring-up of a Navi 48 card (ci 51793273057); shrink the frames of its boxed futures to lower it
-x86_64 native-ring 87280 # native-ring inlining of the same system call path; shrink the frames of the tcp and umh code to lower it
-aarch64 native-ring 78272 # native-ring inlining of the same display bring-up path (ci 51677768021)
+# and heap-building its sub-futures (ci 50838322944).
+# Both default kernel-test paths now run from a test syscall through
+# task exit, coredump, the usermode helper, socket close and TCP transmit.
+x86_64 84296 # RAISED from 81040 (#5583 estimate; pre-#5563 ceiling 83376): measured at ec7f5af ci 52210982154 after domain/alloc merges lengthened the seccomp-coredump-umh-TCP-ESP path; #5563 shrinks verified in-path (after_segment 2984->1512, send_ns_in 1224->168)
+aarch64 72384 # raised from 69400 (#5583 estimate, still under pre-#5563 72976): measured at ec7f5af ci 52210982154
+x86_64 native-ring 86208 # raised from 83500 (#5583 estimate, still under pre-#5563 87280): measured at ec7f5af ci 52210982154
+aarch64 native-ring 72368 # lowered from 74800 (#5583 estimate): measured at ec7f5af ci 52210982154

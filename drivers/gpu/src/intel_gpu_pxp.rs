@@ -54,7 +54,7 @@ use alloc::{
     vec::Vec,
 };
 use core::task::Poll;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Default-off opt-in for PXP, with the shared pre-`--` grammar of
 /// `narf.intel.media_gt=1` and `narf.intel.gsc=1`.
@@ -386,7 +386,7 @@ enum Outcome {
 /// One PXP queue: its context and the runtime-PM reference it holds while
 /// it is on the list (xe_pxp_exec_queue_add's xe_pm_runtime_get).
 struct Member {
-    context: Weak<crate::intel_gpu_user::UserContext>,
+    context: narf_lib::tcb_arena::TcbWeak<crate::intel_gpu_user::UserContext>,
     _wakeref: Box<dyn core::any::Any + Send>,
 }
 
@@ -477,7 +477,7 @@ enum Work {
 
 /// `struct xe_pxp`'s software state, shared by the uAPI and the worker.
 pub struct Pxp {
-    core: IrqSafeSpinLock<Core>,
+    core: SharedRegistryLock<Core>,
 }
 
 impl core::fmt::Debug for Pxp {
@@ -518,12 +518,12 @@ impl QueueAdd {
     /// Begin adding `context`, holding `wakeref` (the queue's runtime-PM
     /// reference) until the queue leaves the list.
     pub(crate) fn new(
-        context: &Arc<crate::intel_gpu_user::UserContext>,
+        context: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
         wakeref: Box<dyn core::any::Any + Send>,
     ) -> Self {
         Self {
             member: Some(Member {
-                context: Arc::downgrade(context),
+                context: narf_lib::tcb_arena::TcbArc::downgrade(context),
                 _wakeref: wakeref,
             }),
             phase: Phase::Start,
@@ -545,7 +545,7 @@ impl Pxp {
     /// NEEDS_TERMINATION, key instance 1, both completions done.
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            core: IrqSafeSpinLock::new(Core {
+            core: SharedRegistryLock::new(Core {
                 status: Status::NeedsTermination,
                 activation_done: true,
                 termination_done: true,
@@ -707,12 +707,15 @@ impl Pxp {
     }
 
     /// xe_pxp_exec_queue_remove: safe to call again for the same queue.
-    pub(crate) fn exec_queue_remove(&self, context: &Arc<crate::intel_gpu_user::UserContext>) {
+    pub(crate) fn exec_queue_remove(
+        &self,
+        context: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
+    ) {
         let removed = {
             let mut core = self.core.lock();
             core.queues
                 .iter()
-                .position(|member| core::ptr::eq(member.context.as_ptr(), Arc::as_ptr(context)))
+                .position(|member| core::ptr::eq(member.context.as_ptr(), &**context as *const _))
                 .map(|at| core.queues.swap_remove(at))
         };
         drop(removed);
@@ -940,7 +943,7 @@ pub(crate) trait Client {
 /// no handle or mapping names (Linux: XE_BO_FLAG_SYSTEM | PINNED |
 /// NEEDS_UC, bound WB in the XE_VM_FLAG_GSC VM).
 pub(crate) struct GemClient {
-    object: Arc<crate::intel_gpu_gem::GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
     platform: crate::intel_gpu_gt::GtPlatform,
 }
 
@@ -1512,7 +1515,7 @@ impl<C: Client> Runtime<C> {
 /// The PXP the display checks plane keys against (`xe->pxp` as
 /// `xe_pxp_obj_key_check` reaches it): published when PXP initializes on
 /// the media GT, withdrawn with it.
-static DISPLAY_PXP: IrqSafeSpinLock<Option<Weak<Pxp>>> = IrqSafeSpinLock::new(None);
+static DISPLAY_PXP: SharedRegistryLock<Option<Weak<Pxp>>> = SharedRegistryLock::new(None);
 
 /// Publish (or withdraw) the PXP whose key the display checks.
 pub(crate) fn set_display_pxp(pxp: Option<&Arc<Pxp>>) {

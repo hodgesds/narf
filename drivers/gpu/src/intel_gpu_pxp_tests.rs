@@ -247,7 +247,7 @@ fn request_header(payload: u32, handle: u64) -> Vec<u8> {
     header
 }
 
-fn context() -> Arc<UserContext> {
+fn context() -> narf_lib::tcb_arena::TcbArc<UserContext> {
     UserContext::for_placements(EngineSet::of(&[Hw::Vcs0])).unwrap()
 }
 

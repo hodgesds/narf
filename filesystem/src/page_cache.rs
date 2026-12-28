@@ -41,7 +41,7 @@
 //! * `Inner` is an [`IrqSafeSpinLock`]. It is **never held across an
 //!   `.await`** (the fill runs unlocked) and **never held while calling a
 //!   waker** (waiters are collected under the lock and woken after it drops).
-//! * Allocation while `Inner` is held (BTreeMap / VecDeque / waiter-Vec
+//! * Allocation while `Inner` is held (arena map / deque / waiter-vec
 //!   growth) is sound only because `GlobalAlloc` never enters reclaim:
 //!   `narf_memory::reclaim::GLOBAL_ALLOC_RUNS_SHRINKERS` is `false`, pinned by
 //!   memory's `smoke_global_alloc_failure_has_no_inline_reclaim_or_retry`,
@@ -54,7 +54,17 @@
 //!   `super_cache_scan`.
 //! * Folio frames are allocated *outside* the lock (`CacheFolio::alloc_*`),
 //!   by the filler, after it owns the ticket.
-//! * Registry order is `PAGE_CACHE_REGISTRY` → `Inner`.
+//! * Eviction unlinks the slot under `Inner` but **drops it outside**:
+//!   an evicted folio is solely cache-owned, so dropping it returns its
+//!   frames to the buddy (zone locks, slab frees) — work that must not
+//!   nest under `Inner` or the registry. Every eviction path
+//!   (ceiling/watermark enforcement, `shrink`, `shrink_memcg`) therefore
+//!   evicts one folio per lock hold and drops it after unlocking.
+//! * Registry order is `PAGE_CACHE_REGISTRY` → `Inner`, but the shrinker
+//!   never actually nests them: it snapshots one cache `Arc` at a time
+//!   under the registry, releases it, and only then shrinks (or counts)
+//!   that cache, so eviction drops and the snapshot's own last-`Arc`
+//!   drop both happen with no registry lock held.
 //! * `MAPPED_FILE_FOLIOS` never nests with either registry or `Inner`.
 //!   A demand-fault answer registers the physical-page identity and acquires
 //!   one alias count before returning it to memory; failed publication and
@@ -94,7 +104,6 @@
 //! is read-only, a store before the write-protect is in the bytes writeback
 //! reads, and a store after it faults and dirties the folio again.
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::Future;
@@ -103,6 +112,9 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::tcb_arena::{TcbDeque, TcbVec};
+
+use crate::tcb_map::{TcbMap, TcbSet};
 use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 use crate::writeback::{
@@ -206,13 +218,24 @@ fn free_pages_available() -> Option<usize> {
 // filesystem's cache falls out). A single `page-cache` shrinker is
 // registered with `narf_memory::reclaim` the first time any cache
 // appears; its count/scan iterate this registry. The scan/count paths
-// are allocation-free (iterate + upgrade under the registry lock, no
-// `Vec`) so they are safe to drive from the memory-reclaim path.
-// Lock order is always REGISTRY → cache-inner, and the cache-inner side
-// is only ever `try_lock`ed from here.
+// are allocation-free (snapshot one cache `Arc` at a time, no `Vec`) so
+// they are safe to drive from the memory-reclaim path. The registry
+// lock is never held across a cache's shrink/count: eviction drops
+// return frames to the buddy, and the snapshot `Arc` may be a cache's
+// last, so both drops happen after the registry is released. The
+// cache-inner side is only ever `try_lock`ed from here.
 
-static PAGE_CACHE_REGISTRY: IrqSafeSpinLock<Vec<Weak<PageCache>>> =
-    IrqSafeSpinLock::new(Vec::new());
+/// Live page caches, one per mount. Fixed storage, never a heap
+/// buffer: registration runs at mount (syscall, or a filesystem
+/// module's domain) and the shrinker walks the registry from the
+/// reclaim path in whatever domain allocation failed in, so a
+/// buffer grown by the mounter would sit in its keyed slab for
+/// reclaim to fault on (the shared-allocation sweep). Past the
+/// cap a cache is simply not shrinker-registered; its pages are
+/// still evicted by its own pressure paths.
+pub const MAX_PAGE_CACHES: usize = 128;
+static PAGE_CACHE_REGISTRY: IrqSafeSpinLock<[Option<Weak<PageCache>>; MAX_PAGE_CACHES]> =
+    IrqSafeSpinLock::new([const { None }; MAX_PAGE_CACHES]);
 static SHRINKER_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 /// Physical pages which have been offered by [`FileFolio::mmap_frame`]. A
@@ -238,8 +261,14 @@ struct MappedOwner {
     anchor: usize,
 }
 
-static MAPPED_FILE_FOLIOS: IrqSafeSpinLock<BTreeMap<u64, MappedFileFolio>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+/// Arena-backed (#5565): fault/unmap/reclaim touch this from
+/// whichever domain is current, so its buffer must never key
+/// itself to the domain that offered a folio. The `Arc`/`Weak`
+/// folio payloads are the escaping-Arc remainder (public
+/// `Arc<CacheFolio>` surface); their frames are buddy pages,
+/// not slab.
+static MAPPED_FILE_FOLIOS: IrqSafeSpinLock<TcbMap<u64, MappedFileFolio>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// Retain a page-cache folio for one shared PTE alias. Returns false when
 /// `phys` does not identify a page offered by [`FileFolio::mmap_frame`].
@@ -293,8 +322,14 @@ pub fn release_mapped_folio(phys: u64) -> bool {
 pub fn register_for_reclaim(cache: &Arc<PageCache>) {
     {
         let mut g = PAGE_CACHE_REGISTRY.lock();
-        g.retain(|w| w.strong_count() > 0);
-        g.push(Arc::downgrade(cache));
+        for slot in g.iter_mut() {
+            if slot.as_ref().is_some_and(|w| w.strong_count() == 0) {
+                *slot = None;
+            }
+        }
+        if let Some(slot) = g.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(Arc::downgrade(cache));
+        }
     }
     if !SHRINKER_REGISTERED.swap(true, Ordering::AcqRel) {
         narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
@@ -304,6 +339,21 @@ pub fn register_for_reclaim(cache: &Arc<PageCache>) {
         });
         narf_memory::memcg::register_file_reclaimer(page_cache_reclaim_memcg);
     }
+}
+
+/// Snapshot the cache registered at `index`: outer `None` past the end
+/// of the registry, inner `None` for an empty or dead slot. The registry
+/// lock is released before the caller touches the cache, so a shrink's
+/// eviction drops — and dropping this snapshot itself, which may be the
+/// cache's last `Arc` — never nest under the registry. One cache at a
+/// time also keeps interrupts from being held off for all of them; a
+/// cache that registers or goes away mid-walk may be missed or seen
+/// twice, which reclaim tolerates.
+fn page_cache_at(index: usize) -> Option<Option<Arc<PageCache>>> {
+    PAGE_CACHE_REGISTRY
+        .lock()
+        .get(index)
+        .map(|slot| slot.as_ref().and_then(Weak::upgrade))
 }
 
 /// The page cache's part of memory-cgroup reclaim: shed up to `nr` clean pages
@@ -318,11 +368,8 @@ fn page_cache_reclaim(node: Option<usize>, memcg: u32, nr: usize, priority: u32)
     let mut total = FileReclaimed::default();
     let mut index = 0;
     while total.freed < nr {
-        // One cache at a time, so that interrupts are not held off for all of
-        // them. A cache that comes or goes meanwhile may be missed.
-        let cache = match PAGE_CACHE_REGISTRY.lock().get(index) {
-            Some(cache) => cache.upgrade(),
-            None => break,
+        let Some(cache) = page_cache_at(index) else {
+            break;
         };
         index += 1;
         if let Some(cache) = cache {
@@ -345,11 +392,12 @@ fn page_cache_shrinker_count(ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
         // unmaps them.
         return clean_pages(ctx.node).saturating_sub(mapped_pages(ctx.node));
     }
-    let g = PAGE_CACHE_REGISTRY.lock();
     let mut n = 0usize;
-    for w in g.iter() {
-        if let Some(c) = w.upgrade() {
-            n = n.saturating_add(c.reclaimable());
+    let mut index = 0;
+    while let Some(cache) = page_cache_at(index) {
+        index += 1;
+        if let Some(cache) = cache {
+            n = n.saturating_add(cache.reclaimable());
         }
     }
     n
@@ -365,8 +413,9 @@ pub fn clean_pages(node: Option<usize>) -> usize {
 
 /// Shrinker `scan`: shed up to `nr` clean pages across live caches, from the node
 /// in `ctx` if it names one. Allocation-free (upgrades a `Weak` — no heap — and
-/// evicts in place). The last try before the OOM killer runs goes through all of
-/// every cache, and takes pages used lately too.
+/// evicts one folio per cache-lock hold, dropping it outside both locks). The last
+/// try before the OOM killer runs goes through all of every cache, and takes
+/// pages used lately too.
 fn page_cache_shrinker_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
     if ctx
         .flags
@@ -374,14 +423,15 @@ fn page_cache_shrinker_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -
     {
         return page_cache_reclaim(ctx.node, 0, nr, 0).freed;
     }
-    let g = PAGE_CACHE_REGISTRY.lock();
     let mut freed = 0usize;
-    for w in g.iter() {
-        if freed >= nr {
+    let mut index = 0;
+    while freed < nr {
+        let Some(cache) = page_cache_at(index) else {
             break;
-        }
-        if let Some(c) = w.upgrade() {
-            freed = freed.saturating_add(c.shrink_on(ctx.node, nr - freed));
+        };
+        index += 1;
+        if let Some(cache) = cache {
+            freed = freed.saturating_add(cache.shrink_on(ctx.node, nr - freed));
         }
     }
     freed
@@ -663,7 +713,7 @@ enum SlotState {
         /// folio no longer mapped costs one registry lookup per writeback.
         mapped: bool,
         /// Tasks waiting for `writeback` to clear.
-        wb_waiters: Vec<Waker>,
+        wb_waiters: TcbVec<Waker>,
     },
     /// A fill is reading this folio's `pages` pages. Linux's locked,
     /// !uptodate folio: concurrent misses on any covered page park in
@@ -671,7 +721,7 @@ enum SlotState {
     Filling {
         ticket: u64,
         pages: usize,
-        waiters: Vec<Waker>,
+        waiters: TcbVec<Waker>,
     },
 }
 
@@ -718,7 +768,7 @@ impl Slot {
 #[derive(Debug)]
 struct Rings {
     /// By node, up to the highest one that had a folio here.
-    nodes: Vec<VecDeque<(PageKey, u64)>>,
+    nodes: TcbVec<TcbDeque<(PageKey, u64)>>,
     /// The node that an eviction without a node in mind looks at next.
     next: usize,
 }
@@ -726,21 +776,21 @@ struct Rings {
 impl Rings {
     const fn new() -> Self {
         Self {
-            nodes: Vec::new(),
+            nodes: TcbVec::new(),
             next: 0,
         }
     }
 
     fn push(&mut self, node: usize, key: PageKey, queued: u64) {
         if self.nodes.len() <= node {
-            self.nodes.resize_with(node + 1, VecDeque::new);
+            self.nodes.resize_with(node + 1, TcbDeque::new);
         }
         self.nodes[node].push_back((key, queued));
     }
 
     /// The entries of all nodes, stale ones included.
     fn len(&self) -> usize {
-        self.nodes.iter().map(VecDeque::len).sum()
+        self.nodes.iter().map(TcbDeque::len).sum()
     }
 
     /// The rings to look at for `node`; `None` for all.
@@ -757,9 +807,14 @@ impl Rings {
 /// page of each.
 type MappedFolios = Vec<(u64, Arc<CacheFolio>)>;
 
+/// Arena-backed throughout (#5565): fills, faults, writeback
+/// and reclaim all grow/shrink this index from different
+/// domains; no buffer here may key to any of them. Folio
+/// payloads are buddy frames behind the public
+/// `Arc<CacheFolio>` (escaping-Arc remainder).
 #[derive(Debug)]
 struct Inner {
-    folios: BTreeMap<PageKey, Slot>,
+    folios: TcbMap<PageKey, Slot>,
     /// Resident base pages (fill tickets own no frame and are not counted).
     resident_pages: usize,
     /// CLOCK rings of resident keys. Eviction sweeps one from the front,
@@ -771,18 +826,18 @@ struct Inner {
     /// to once per [`WATERMARK_CHECK_INTERVAL`] inserts.
     since_watermark_check: usize,
     /// `PAGECACHE_TAG_DIRTY`: the heads of the dirty folios.
-    dirty: BTreeSet<PageKey>,
+    dirty: TcbSet<PageKey>,
     /// `PAGECACHE_TAG_TOWRITE`: the folios a tagged writeback pass set out
     /// to write.
-    towrite: BTreeSet<PageKey>,
+    towrite: TcbSet<PageKey>,
     /// `PAGECACHE_TAG_WRITEBACK`: the folios under writeback.
-    writeback: BTreeSet<PageKey>,
+    writeback: TcbSet<PageKey>,
 }
 
 /// Why a resident folio left the index, for [`Inner::untag`].
 struct Untagged {
     was_dirty: bool,
-    waiters: Vec<Waker>,
+    waiters: TcbVec<Waker>,
 }
 
 impl Inner {
@@ -941,7 +996,9 @@ pub fn __swap_unmap_hook(hook: Option<UnmapHook>) -> Option<UnmapHook> {
 /// The frames that a store found in a user mapping after they had left the
 /// cache, for [`unmap_left_pages`]: the anchor, the byte offset in the file, and
 /// the frame.
-static ORPHANS: IrqSafeSpinLock<Vec<(usize, u64, u64)>> = IrqSafeSpinLock::new(Vec::new());
+/// Arena-backed (#5565): pushed from fault context in a
+/// foreign domain, drained by work/FRAME.
+static ORPHANS: IrqSafeSpinLock<TcbVec<(usize, u64, u64)>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Whether there are any. Changes under the lock of [`ORPHANS`].
 static ORPHANED: AtomicBool = AtomicBool::new(false);
 static ORPHAN_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(unmap_orphans));
@@ -1055,12 +1112,12 @@ pub fn mapped_clean_pages(nodes: u64, from: u64, pages: &mut [MappedPage]) -> (u
         // owner is not dropped under it.
         let (phys, owner) = {
             let mapped = MAPPED_FILE_FOLIOS.lock();
-            let mut entry = mapped.range(next..).next();
+            let mut entry = mapped.range_from(&next).first();
             if entry.is_none() && !wrapped {
                 wrapped = true;
-                entry = mapped.range(..from).next();
+                entry = mapped.range_to(&from).first();
             }
-            let Some((phys, entry)) = entry.filter(|(phys, _)| !wrapped || **phys < from) else {
+            let Some((phys, entry)) = entry.filter(|(phys, _)| !wrapped || *phys < from) else {
                 break;
             };
             let node = narf_memory::frame::node_for_phys(*phys);
@@ -1152,7 +1209,7 @@ pub fn mapped_folio_write_fault(phys: u64) -> bool {
 /// the probe negligible.
 const WATERMARK_CHECK_INTERVAL: usize = 64;
 
-/// Unified page cache. A `BTreeMap` of folio heads under a single lock,
+/// Unified page cache. An arena sorted map of folio heads under a single lock,
 /// reclaimed by CLOCK-LRU under a base-page ceiling and a free-memory
 /// watermark. See the module docs for the fill protocol and lock order.
 #[derive(Debug)]
@@ -1224,13 +1281,13 @@ impl PageCache {
     pub const fn with_capacity(max_pages: usize) -> Self {
         Self {
             inner: IrqSafeSpinLock::new(Inner {
-                folios: BTreeMap::new(),
+                folios: TcbMap::new(),
                 resident_pages: 0,
                 clock: Rings::new(),
                 since_watermark_check: 0,
-                dirty: BTreeSet::new(),
-                towrite: BTreeSet::new(),
-                writeback: BTreeSet::new(),
+                dirty: TcbSet::new(),
+                towrite: TcbSet::new(),
+                writeback: TcbSet::new(),
             }),
             max_pages,
             next_ticket: AtomicU64::new(1),
@@ -1258,7 +1315,8 @@ impl PageCache {
 
     /// The head of the slot (resident folio or fill ticket) covering `key`.
     fn containing_key(inner: &Inner, key: PageKey) -> Option<PageKey> {
-        let (&base, slot) = inner.folios.range(..=key).next_back()?;
+        let (base, slot) = inner.folios.range_to_inclusive(&key).last()?;
+        let base = *base;
         if base.fs_id != key.fs_id || base.inode != key.inode {
             return None;
         }
@@ -1297,9 +1355,14 @@ impl PageCache {
         if Self::containing_key(inner, head).is_some() {
             return Probe::Conflict;
         }
-        if inner.folios.range(head..).next().is_some_and(|(k, _)| {
-            k.fs_id == head.fs_id && k.inode == head.inode && k.page_off < end
-        }) {
+        if inner
+            .folios
+            .range_from(&head)
+            .first()
+            .is_some_and(|(k, _)| {
+                k.fs_id == head.fs_id && k.inode == head.inode && k.page_off < end
+            })
+        {
             return Probe::Conflict;
         }
         Probe::Miss
@@ -1381,7 +1444,7 @@ impl PageCache {
                                 state: SlotState::Filling {
                                     ticket,
                                     pages: pages as usize,
-                                    waiters: Vec::new(),
+                                    waiters: TcbVec::new(),
                                 },
                                 referenced: false,
                                 queued: ticket,
@@ -1456,7 +1519,7 @@ impl PageCache {
                     dirty: false,
                     writeback: false,
                     mapped: false,
-                    wb_waiters: Vec::new(),
+                    wb_waiters: TcbVec::new(),
                 },
             );
             waiters = match old {
@@ -1466,11 +1529,13 @@ impl PageCache {
             g.clock.push(node, head, ticket);
             g.resident_pages = g.resident_pages.saturating_add(page_count);
             writeback::node_stat_mod(node, NodeStat::FilePages, page_count as i64);
-            self.enforce_limits(&mut g, page_count);
         }
         for w in waiters {
             w.wake();
         }
+        // After unlocking: enforcement evicts, and an evicted slot is
+        // dropped outside `Inner` (its frames return to the buddy).
+        self.enforce_limits(page_count);
         true
     }
 
@@ -1500,7 +1565,7 @@ impl PageCache {
                 state: SlotState::Filling {
                     ticket,
                     pages: 1,
-                    waiters: Vec::new(),
+                    waiters: TcbVec::new(),
                 },
                 referenced: false,
                 queued: ticket,
@@ -1559,11 +1624,13 @@ impl PageCache {
             return false;
         }
         if page_count > 1 {
-            if let Some((&next, _)) = g
+            if let Some((next, _)) = g
                 .folios
-                .range(key..)
-                .find(|(candidate, _)| **candidate != key)
+                .range_from(&key)
+                .iter()
+                .find(|(candidate, _)| *candidate != key)
             {
+                let next = *next;
                 if next.fs_id == key.fs_id && next.inode == key.inode && next.page_off < end {
                     return false;
                 }
@@ -1577,7 +1644,7 @@ impl PageCache {
             dirty: false,
             writeback: false,
             mapped: false,
-            wb_waiters: Vec::new(),
+            wb_waiters: TcbVec::new(),
         };
         let mut replaced = None;
         match g.folios.get_mut(&key) {
@@ -1619,7 +1686,6 @@ impl PageCache {
                 writeback::node_stat_mod(node, NodeStat::FilePages, page_count as i64);
             }
         }
-        self.enforce_limits(&mut g, page_count);
         drop(g);
         if let Some((old_pages, (old_folio, untagged))) = replaced {
             if let (true, Some(bdi), Some(old)) = (untagged.was_dirty, self.bdi.get(), &old_folio) {
@@ -1630,12 +1696,14 @@ impl PageCache {
             }
             drop(old_folio);
         }
+        self.enforce_limits(page_count);
         true
     }
 
     /// Apply the hard ceiling and the free-memory watermark after `added`
-    /// pages became resident. Runs under `Inner`; allocation-free.
-    fn enforce_limits(&self, g: &mut Inner, added: usize) {
+    /// pages became resident. Allocation-free; takes `Inner` itself, one
+    /// eviction per hold, so each evicted slot drops outside the lock.
+    fn enforce_limits(&self, added: usize) {
         // Hard-ceiling backstop. `usize::MAX` follows the RAM-sized global
         // default; `0` means unbounded (watermark reclaim only).
         let cap = if self.max_pages == usize::MAX {
@@ -1644,8 +1712,19 @@ impl PageCache {
             self.max_pages
         };
         if cap != 0 {
-            while g.resident_pages > cap {
-                if Self::evict_one_anywhere(g, usize::MAX) == 0 {
+            loop {
+                let evicted = {
+                    let mut g = self.inner.lock();
+                    if g.resident_pages <= cap {
+                        break;
+                    }
+                    Self::evict_one_anywhere(&mut g, usize::MAX)
+                };
+                // The slot drops here, outside `Inner`: its folio is
+                // solely cache-owned, so this returns frames to the buddy.
+                let (pages, slot) = evicted;
+                drop(slot);
+                if pages == 0 {
                     break; // nothing clean to shed
                 }
             }
@@ -1654,23 +1733,44 @@ impl PageCache {
         // Free-memory watermark reclaim (Linux-shaped). Only when a
         // watermark is configured and the allocator is under it. The
         // free-memory probe is rate-limited (it locks the allocator), so
-        // it never rides every 4 KiB read.
+        // it never rides every 4 KiB read — and it runs with no cache
+        // lock held, so the allocator locks it takes never nest under
+        // `Inner`.
         let low = LOW_WATERMARK_PAGES.load(Ordering::Relaxed);
-        g.since_watermark_check = g.since_watermark_check.saturating_add(added);
-        if low > 0 && g.since_watermark_check >= WATERMARK_CHECK_INTERVAL {
-            g.since_watermark_check = 0;
-            if let Some(free) = free_pages_available() {
-                if free < low {
-                    let mut shed = 0;
-                    while shed < RECLAIM_BATCH_PAGES && g.resident_pages > RECLAIM_FLOOR_PAGES {
-                        let freed = Self::evict_one_anywhere(g, RECLAIM_BATCH_PAGES - shed);
-                        if freed == 0 {
-                            break;
-                        }
-                        shed += freed;
-                    }
-                }
+        let probe = {
+            let mut g = self.inner.lock();
+            g.since_watermark_check = g.since_watermark_check.saturating_add(added);
+            if low > 0 && g.since_watermark_check >= WATERMARK_CHECK_INTERVAL {
+                g.since_watermark_check = 0;
+                true
+            } else {
+                false
             }
+        };
+        if !probe {
+            return;
+        }
+        let Some(free) = free_pages_available() else {
+            return;
+        };
+        if free >= low {
+            return;
+        }
+        let mut shed = 0;
+        while shed < RECLAIM_BATCH_PAGES {
+            let evicted = {
+                let mut g = self.inner.lock();
+                if g.resident_pages <= RECLAIM_FLOOR_PAGES {
+                    break;
+                }
+                Self::evict_one_anywhere(&mut g, RECLAIM_BATCH_PAGES - shed)
+            };
+            let (pages, slot) = evicted;
+            drop(slot);
+            if pages == 0 {
+                break;
+            }
+            shed += pages;
         }
     }
 
@@ -1701,30 +1801,37 @@ impl PageCache {
 
     /// [`Self::evict_one_cold_clean`] for a limit that knows no nodes: the nodes
     /// take turns.
-    fn evict_one_anywhere(inner: &mut Inner, max_pages: usize) -> usize {
+    fn evict_one_anywhere(inner: &mut Inner, max_pages: usize) -> (usize, Option<Slot>) {
         let nodes = inner.clock.nodes.len();
         for _ in 0..nodes {
             let node = inner.clock.next % nodes;
             inner.clock.next = node + 1;
-            let pages = Self::evict_one_cold_clean(inner, node, max_pages);
-            if pages != 0 {
-                return pages;
+            let evicted = Self::evict_one_cold_clean(inner, node, max_pages);
+            if evicted.0 != 0 {
+                return evicted;
             }
         }
-        0
+        (0, None)
     }
 
     /// One CLOCK sweep step on the ring of `node`, which has one: evict a cold,
-    /// clean folio. Gives referenced
-    /// folios a second chance and skips dirty folios and fill tickets.
-    /// Returns the number of constituent pages evicted. A folio larger than
+    /// clean folio. Gives referenced folios a second chance and skips dirty folios
+    /// and fill tickets.
+    /// Returns the number of constituent pages evicted and the unlinked
+    /// slot, which the caller drops after releasing `Inner` — the folio
+    /// is solely cache-owned, so dropping it returns its frames to the
+    /// buddy and must not nest under the cache lock. A folio larger than
     /// `max_pages` is skipped because reclaim must not split retained data.
     ///
     /// The scan is bounded to a small constant window so eviction stays
     /// O(1) regardless of cache size. Within the window a cold clean page is
     /// preferred; failing that, the first clean page seen is evicted
     /// (recency-approximate, still correctness-preserving).
-    fn evict_one_cold_clean(inner: &mut Inner, node: usize, max_pages: usize) -> usize {
+    fn evict_one_cold_clean(
+        inner: &mut Inner,
+        node: usize,
+        max_pages: usize,
+    ) -> (usize, Option<Slot>) {
         const MAX_SCAN: usize = 128;
         let ring = &mut inner.clock.nodes[node];
         let scan = ring.len().min(MAX_SCAN);
@@ -1765,15 +1872,16 @@ impl PageCache {
                 victim = Some(k);
             }
         }
-        victim.map_or(0, |key| Self::evict(inner, key))
+        victim.map_or((0, None), |key| Self::evict(inner, key))
     }
 
     /// The clean folio at `key`, which no ring holds any more, leaves the index
     /// through reclaim: its share of `NR_FILE_PAGES` goes, and a stale to-write tag
-    /// with it. Returns its pages.
-    fn evict(inner: &mut Inner, key: PageKey) -> usize {
+    /// with it. Returns its pages and the slot, for the caller to drop once it has
+    /// released `Inner`.
+    fn evict(inner: &mut Inner, key: PageKey) -> (usize, Option<Slot>) {
         let Some(slot) = inner.folios.remove(&key) else {
-            return 0;
+            return (0, None);
         };
         let pages = slot.pages();
         inner.resident_pages = inner.resident_pages.saturating_sub(pages);
@@ -1783,7 +1891,7 @@ impl PageCache {
         if let SlotState::Resident { folio, .. } = &slot.state {
             writeback::node_stat_mod(folio.node(), NodeStat::FilePages, -(pages as i64));
         }
-        pages
+        (pages, Some(slot))
     }
 
     /// `folio_test_set_dirty` and the dirty tag, with the accounting of
@@ -1894,7 +2002,7 @@ impl PageCache {
         {
             let mut g = self.inner.lock();
             let inner = &mut *g;
-            let keys: Vec<PageKey> = inner.dirty.range(lo..hi).copied().collect();
+            let keys: Vec<PageKey> = inner.dirty.range(&lo, &hi).to_vec();
             for key in keys {
                 inner.dirty.remove(&key);
                 inner.towrite.remove(&key);
@@ -1930,13 +2038,18 @@ impl PageCache {
     /// `mapping_tagged(mapping, PAGECACHE_TAG_DIRTY)`.
     pub(crate) fn mapping_tagged_dirty(&self, fs_id: u32, inode: u64) -> bool {
         let (lo, hi) = inode_bounds(fs_id, inode);
-        self.inner.lock().dirty.range(lo..=hi).next().is_some()
+        !self.inner.lock().dirty.range_inclusive(&lo, &hi).is_empty()
     }
 
     /// `mapping_tagged(mapping, PAGECACHE_TAG_WRITEBACK)`.
     pub(crate) fn mapping_tagged_writeback(&self, fs_id: u32, inode: u64) -> bool {
         let (lo, hi) = inode_bounds(fs_id, inode);
-        self.inner.lock().writeback.range(lo..=hi).next().is_some()
+        !self
+            .inner
+            .lock()
+            .writeback
+            .range_inclusive(&lo, &hi)
+            .is_empty()
     }
 
     /// Whether any folio of pages `[first_page, end_page)` is under
@@ -1966,7 +2079,7 @@ impl PageCache {
         };
         let g = self.inner.lock();
         let lo = Self::containing_key(&g, lo).unwrap_or(lo);
-        g.writeback.range(lo..=hi).next().is_some()
+        !g.writeback.range_inclusive(&lo, &hi).is_empty()
     }
 
     /// `tag_pages_for_writeback`: tag the folios of pages `first_page..=
@@ -1989,7 +2102,7 @@ impl PageCache {
         let mut g = self.inner.lock();
         let lo = Self::containing_key(&g, lo).unwrap_or(lo);
         let inner = &mut *g;
-        for key in inner.dirty.range(lo..=hi) {
+        for key in inner.dirty.range_inclusive(&lo, &hi) {
             inner.towrite.insert(*key);
         }
     }
@@ -2032,7 +2145,7 @@ impl PageCache {
                     break WritebackGet::Done;
                 }
                 let tag = if tagged { &inner.towrite } else { &inner.dirty };
-                let Some(key) = tag.range(next..=hi).next().copied() else {
+                let Some(key) = tag.range_inclusive(&next, &hi).first().copied() else {
                     break WritebackGet::Done;
                 };
                 let Some(after) = key.page_off.checked_add(1) else {
@@ -2121,7 +2234,7 @@ impl PageCache {
                     }
                     waiters
                 }
-                _ => Vec::new(),
+                _ => narf_lib::tcb_arena::TcbVec::new(),
             }
         };
         if let Some(bdi) = self.bdi.get() {
@@ -2172,7 +2285,7 @@ impl PageCache {
                 if next >= hi {
                     None
                 } else {
-                    g.writeback.range(next..hi).next().copied()
+                    g.writeback.range(&next, &hi).first().copied()
                 }
             };
             let Some(key) = key else {
@@ -2196,11 +2309,7 @@ impl PageCache {
                 let g = self.inner.lock();
                 match after {
                     None => g.writeback.first().copied(),
-                    Some(key) => g
-                        .writeback
-                        .range((core::ops::Bound::Excluded(key), core::ops::Bound::Unbounded))
-                        .next()
-                        .copied(),
+                    Some(key) => g.writeback.range_after(&key).first().copied(),
                 }
             };
             let Some(key) = key else {
@@ -2289,7 +2398,8 @@ impl PageCache {
         let mut removed: Vec<Arc<CacheFolio>> = Vec::new();
         {
             let mut g = self.inner.lock();
-            let mut victims: Vec<PageKey> = g.folios.range(lo..hi).map(|(k, _)| *k).collect();
+            let mut victims: Vec<PageKey> =
+                g.folios.range(&lo, &hi).iter().map(|(k, _)| *k).collect();
             if let Some(head) = Self::containing_key(&g, lo) {
                 if head != lo {
                     victims.push(head);
@@ -2384,7 +2494,8 @@ impl PageCache {
         let mut removed: Vec<Arc<CacheFolio>> = Vec::new();
         {
             let mut g = self.inner.lock();
-            let mut victims: Vec<PageKey> = g.folios.range(lo..hi).map(|(k, _)| *k).collect();
+            let mut victims: Vec<PageKey> =
+                g.folios.range(&lo, &hi).iter().map(|(k, _)| *k).collect();
             if let Some(head) = Self::containing_key(&g, lo) {
                 if head != lo {
                     victims.push(head);
@@ -2459,7 +2570,8 @@ impl PageCache {
             let mut g = self.inner.lock();
             let mut victims: Vec<PageKey> = g
                 .folios
-                .range(lo..hi)
+                .range(&lo, &hi)
+                .iter()
                 .filter(|(_, slot)| Self::evictable(slot, usize::MAX))
                 .map(|(k, _)| *k)
                 .collect();
@@ -2540,7 +2652,8 @@ impl PageCache {
     /// There is no list per cgroup, so the clock hand passes over the pages of
     /// others, which it leaves as they are. It passes over a part of the cache
     /// that grows as `priority` falls to 0, the whole of it, where recent use
-    /// no longer spares a page either. The lock is dropped now and then.
+    /// no longer spares a page either. The lock is dropped around every
+    /// evicted folio's drop, and at least every chunk of the walk.
     pub fn shrink_memcg(&self, memcg: u32, nr: usize, priority: u32) -> FileReclaimed {
         self.shrink_memcg_on(None, memcg, nr, priority)
     }
@@ -2576,53 +2689,60 @@ impl PageCache {
         let mut dirty = false;
         let mut left = None;
         while freed < nr && left != Some(0) {
-            let Some(mut guard) = self.inner.try_lock() else {
-                break;
-            };
-            let g = &mut *guard;
-            let len = g.clock.nodes.get(node).map_or(0, VecDeque::len);
-            let scan = left.get_or_insert_with(|| {
-                (len >> (2 * priority).min(usize::BITS - 1)).max(len.min(8 * CHUNK))
-            });
-            for _ in 0..CHUNK.min(*scan) {
-                *scan -= 1;
-                let entry = g.clock.nodes.get_mut(node).and_then(VecDeque::pop_front);
-                let Some((key, queued)) = entry else {
-                    *scan = 0;
+            // One eviction per lock hold: the evicted slot is dropped
+            // after unlocking, since dropping it returns its frames to
+            // the buddy. The scan budget (`left`) and the clock hand
+            // persist across holds, so the walk is unchanged.
+            let mut evicted = None;
+            {
+                let Some(mut guard) = self.inner.try_lock() else {
                     break;
                 };
-                let slot = g.folios.get_mut(&key);
-                let Some(slot) = slot.filter(|slot| slot.queued == queued) else {
-                    continue; // stale, as in `evict_one_cold_clean`
-                };
-                let SlotState::Resident {
-                    folio,
-                    dirty: to_write,
-                    writeback,
-                    ..
-                } = &slot.state
-                else {
-                    continue;
-                };
-                let within = |folio: &CacheFolio| {
-                    memcg == 0
-                        || narf_memory::memcg::frame_within(folio.frame.start_address(), memcg)
-                };
-                if !dirty && (*to_write || *writeback) {
-                    dirty = within(folio);
-                }
-                let takes = Self::evictable(slot, nr - freed) && within(folio);
-                if takes && slot.referenced && priority != 0 {
-                    slot.referenced = false;
-                } else if takes {
-                    freed += Self::evict(g, key);
-                    if freed >= nr {
+                let g = &mut *guard;
+                let len = g.clock.nodes.get(node).map_or(0, TcbDeque::len);
+                let scan = left.get_or_insert_with(|| {
+                    (len >> (2 * priority).min(usize::BITS - 1)).max(len.min(8 * CHUNK))
+                });
+                for _ in 0..CHUNK.min(*scan) {
+                    *scan -= 1;
+                    let ring = g.clock.nodes.get_mut(node);
+                    let Some((key, queued)) = ring.and_then(TcbDeque::pop_front) else {
+                        *scan = 0;
+                        break;
+                    };
+                    let slot = g.folios.get_mut(&key);
+                    let Some(slot) = slot.filter(|slot| slot.queued == queued) else {
+                        continue; // stale, as in `evict_one_cold_clean`
+                    };
+                    let SlotState::Resident {
+                        folio,
+                        dirty: to_write,
+                        writeback,
+                        ..
+                    } = &slot.state
+                    else {
+                        continue;
+                    };
+                    let within = |folio: &CacheFolio| {
+                        memcg == 0
+                            || narf_memory::memcg::frame_within(folio.frame.start_address(), memcg)
+                    };
+                    if !dirty && (*to_write || *writeback) {
+                        dirty = within(folio);
+                    }
+                    let takes = Self::evictable(slot, nr - freed) && within(folio);
+                    if takes && slot.referenced && priority != 0 {
+                        slot.referenced = false;
+                    } else if takes {
+                        let (pages, slot) = Self::evict(g, key);
+                        evicted = slot;
+                        freed += pages;
                         break;
                     }
-                    continue;
+                    g.clock.push(node, key, queued);
                 }
-                g.clock.push(node, key, queued);
             }
+            drop(evicted);
         }
         FileReclaimed { freed, dirty }
     }
@@ -2631,7 +2751,9 @@ impl PageCache {
     /// number actually evicted. Dirty pages are never touched. This is the
     /// shrinker `scan`: memory reclaim calls it under pressure. Allocation-
     /// free, and it only `try_lock`s the cache — a contended cache is
-    /// skipped this round rather than spun on (see module docs).
+    /// skipped this round rather than spun on (see module docs). One
+    /// eviction per lock hold, dropped outside the lock: the folio is
+    /// solely cache-owned, so its drop returns frames to the buddy.
     pub fn shrink(&self, nr: usize) -> usize {
         self.shrink_on(None, nr)
     }
@@ -2639,19 +2761,34 @@ impl PageCache {
     /// [`Self::shrink`] for the pages that lie on `node`; `None` for all.
     pub(crate) fn shrink_on(&self, node: Option<usize>, nr: usize) -> usize {
         // Dirty or mapped folios in one window say nothing about those behind
-        // them. Bounded, since the cache's lock is held.
+        // them. Bounded, since the cache's lock is held per window.
         const MAX_EMPTY_WINDOWS: usize = 16;
-        let Some(mut g) = self.inner.try_lock() else {
-            return 0;
-        };
         let mut freed = 0;
-        for node in g.clock.of(node) {
-            let mut windows = (g.clock.nodes[node].len() / 128 + 1).min(MAX_EMPTY_WINDOWS);
-            while freed < nr && windows != 0 {
-                match Self::evict_one_cold_clean(&mut g, node, nr - freed) {
-                    0 => windows -= 1,
-                    pages => freed += pages,
-                }
+        let Some(nodes) = self.inner.try_lock().map(|g| g.clock.of(node)) else {
+            return freed;
+        };
+        for node in nodes {
+            let mut windows = None;
+            while freed < nr {
+                let evicted = {
+                    let Some(mut g) = self.inner.try_lock() else {
+                        return freed;
+                    };
+                    let len = g.clock.nodes.get(node).map_or(0, TcbDeque::len);
+                    let windows =
+                        windows.get_or_insert_with(|| (len / 128 + 1).min(MAX_EMPTY_WINDOWS));
+                    if *windows == 0 || len == 0 {
+                        break;
+                    }
+                    let evicted = Self::evict_one_cold_clean(&mut g, node, nr - freed);
+                    if evicted.0 == 0 {
+                        *windows -= 1;
+                    }
+                    evicted
+                };
+                let (pages, slot) = evicted;
+                drop(slot);
+                freed += pages;
             }
         }
         freed

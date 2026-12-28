@@ -12,7 +12,7 @@
 //! and firmware is written for that: two methods never interleave between two
 //! of their steps, except where one waits. [`enter`] takes the lock for an
 //! evaluation. [`unlocked`] gives it up while the method sleeps, waits for a
-//! Mutex, an Event or a method mutex, or calls a region handler that is not
+//! SharedMutex, an Event or a method mutex, or calls a region handler that is not
 //! one of ACPICA's own (EC, GPIO, serial buses, IPMI, PCC), and takes it back
 //! afterwards. A nested evaluation by the owner, from inside such a handler or
 //! from a helper of the evaluator, does not wait for itself.
@@ -30,8 +30,33 @@
 //! interpreter lock.
 //!
 //! Task context only: an interrupt handler evaluates no AML.
-
-use alloc::{string::String, vec::Vec};
+//!
+//! **Domain position (#4011 S4): AML evaluates in the ACPI
+//! domain, whoever called it.** Key 7, formerly the reserved
+//! OBSERVE key, is assigned to ACPI/platform (observability
+//! merges into TRACER; see security-model spec §4.1 for the
+//! audit). Every evaluation nests
+//! `NestedDomainScope::enter(DomainId::ACPI)` at
+//! `sync::evaluation_scope`, so a driver task, syscall context,
+//! boot code, or a module through the AML kabi export all
+//! evaluate with ACPI+FRAME rights and never their own domain;
+//! evaluating AML cannot widen a module caller to FRAME.
+//! Stored namespace objects, live values and every runtime
+//! registry are arena-backed (`TcbVec`/`TcbString`/`TcbArc`
+//! under `IrqSafeSpinLock`), and method results and resource
+//! decodings allocate on the shared seam (`crate::shared`), so
+//! both escape to callers in every domain without faulting them
+//! or charging ACPI's quota; evaluation-private locals stay
+//! ACPI-tagged and never escape. Operation-region handlers nest
+//! their family domain at dispatch (EC/IPMI/PCC in ACPI,
+//! GPIO/SMBus/GenericSerialBus in DRIVER_3), Notify handlers
+//! nest their registered domain, and the platform dispatch
+//! tasks (SCI drain, thermal monitor, _AEI drain, PMF) are
+//! declared ACPI. Stack depth is bounded by the
+//! method/nesting budgets in `lib.rs`; the owner already runs
+//! preemption-pinned with the interpreter held and releases it
+//! to sleep, and the nested scope spans those sleeps on a
+//! stackful task.
 
 use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -137,10 +162,17 @@ fn leave(owner: ExecutionOwner, levels: u32) -> u32 {
 
 /// Take the lock for `owner` at `depth` levels, waiting until it is free.
 fn wait_to_enter(owner: ExecutionOwner, depth: u32) -> Result<(), AmlError> {
+    wait_to_enter_until(owner, depth, narf_time::Deadline::after_ms(WAIT_MS))
+}
+
+fn wait_to_enter_until(
+    owner: ExecutionOwner,
+    depth: u32,
+    deadline: narf_time::Deadline,
+) -> Result<(), AmlError> {
     if try_enter(owner, depth) {
         return Ok(());
     }
-    let deadline = narf_time::Deadline::after_ms(WAIT_MS);
     while sync::sleep_on(&WAITERS, FREE, deadline, || {
         INTERPRETER.lock().owner.is_none()
     }) {
@@ -148,7 +180,7 @@ fn wait_to_enter(owner: ExecutionOwner, depth: u32) -> Result<(), AmlError> {
             return Ok(());
         }
         if deadline.expired() {
-            return Err(AmlError::ExecutionLimit);
+            return Err(AmlError::InterpreterTimeout);
         }
     }
     // The owner runs on another CPU: it never leaves its own with the lock.
@@ -167,7 +199,7 @@ fn wait_to_enter(owner: ExecutionOwner, depth: u32) -> Result<(), AmlError> {
     if entered {
         Ok(())
     } else {
-        Err(AmlError::ExecutionLimit)
+        Err(AmlError::InterpreterTimeout)
     }
 }
 
@@ -208,7 +240,7 @@ const SERIALIZED: u8 = 1 << 3;
 /// A method mutex that is held (`method_desc->method.mutex`).
 #[derive(Debug)]
 struct HeldMethod {
-    path: String,
+    path: narf_lib::tcb_arena::TcbString,
     owner: ExecutionOwner,
     /// `acquisition_depth`: the owner's recursive calls.
     depth: u32,
@@ -218,7 +250,10 @@ struct HeldMethod {
     polled_on: Option<usize>,
 }
 
-static METHODS: IrqSafeSpinLock<Vec<HeldMethod>> = IrqSafeSpinLock::new(Vec::new());
+/// Arena-backed: method mutexes are taken by evaluations in
+/// any domain and released/waited on from others.
+static METHODS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<HeldMethod>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// How an attempt to take a method mutex ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,7 +282,7 @@ impl Drop for MethodRun<'_> {
         };
         let outer_level = {
             let mut methods = METHODS.lock();
-            let Some(index) = methods.iter().position(|m| m.path == self.path) else {
+            let Some(index) = methods.iter().position(|m| m.path.as_str() == self.path) else {
                 return;
             };
             let held = &mut methods[index];
@@ -274,9 +309,9 @@ fn try_begin(
     polled_on: Option<usize>,
 ) -> Option<Attempt> {
     let mut methods = METHODS.lock();
-    let Some(held) = methods.iter_mut().find(|m| m.path == path) else {
+    let Some(held) = methods.iter_mut().find(|m| m.path.as_str() == path) else {
         methods.push(HeldMethod {
-            path: String::from(path),
+            path: narf_lib::tcb_arena::TcbString::copy_from_str(path),
             owner,
             depth: 1,
             outer_level,
@@ -383,7 +418,7 @@ fn find_named_opcode(body: &[u8]) -> Option<bool> {
                 let extended = *body.get(at)?;
                 at += 1;
                 match extended {
-                    // Mutex, Event, CreateField, OperationRegion, Field,
+                    // SharedMutex, Event, CreateField, OperationRegion, Field,
                     // Device, Processor, PowerResource, ThermalZone,
                     // IndexField, BankField, DataTableRegion.
                     0x01 | 0x02 | 0x13 | 0x80..=0x88 => return Some(true),

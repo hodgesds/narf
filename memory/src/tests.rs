@@ -1059,7 +1059,11 @@ fn smoke_pcid_confined_slot_policy() -> TestResult {
     let frame = DomainId::FRAME.raw();
     let bpf = DomainId::BPF.raw();
 
-    for slot in [BPF_TEXT_PML4_SLOT, BPF_ARENA_PML4_SLOT] {
+    for slot in [
+        BPF_TEXT_PML4_SLOT,
+        BPF_ARENA_PML4_SLOT,
+        crate::bpf_map_store::MAP_STORE_L0_SLOT,
+    ] {
         if !clone_keeps_slot(frame, slot) {
             return TestResult::Fail("FRAME must keep the BPF slots: it loads and JITs");
         }
@@ -1102,7 +1106,11 @@ fn smoke_pcid_confined_slots_applied() -> TestResult {
         return TestResult::Skip("PCID enforcer not active (PKS-class CPU)");
     }
 
-    for slot in [BPF_TEXT_PML4_SLOT, BPF_ARENA_PML4_SLOT] {
+    for slot in [
+        BPF_TEXT_PML4_SLOT,
+        BPF_ARENA_PML4_SLOT,
+        crate::bpf_map_store::MAP_STORE_L0_SLOT,
+    ] {
         for d in 0u8..16 {
             match (shared_slot_present(d, slot), clone_keeps_slot(d, slot)) {
                 (Some(true), true) | (Some(false), false) => {}
@@ -8013,8 +8021,9 @@ fn smoke_context_initial_state_sleepable() -> TestResult {
 }
 kernel_test_in!("memory/context", smoke_context_initial_state_sleepable);
 
-/// With interrupts off a lock held is seen, on aarch64 by the count of locks,
-/// because a system call has them off there without a lock.
+/// With interrupts off a lock held is seen by the count of locks, on both
+/// architectures: a system call (aarch64) or the test harness (x86_64) has
+/// them off without a lock, so the flag alone cannot tell.
 fn smoke_context_sees_a_held_spinlock() -> TestResult {
     use crate::context::may_hold_spinlock;
     use narf_lib::sync::{irq_safe_locks_held, IrqSafeSpinLock, IrqSafeTicketSpinLock};
@@ -8024,8 +8033,8 @@ fn smoke_context_sees_a_held_spinlock() -> TestResult {
     narf_lib::sync::without_interrupts(|| {
         let before = irq_safe_locks_held();
         let more = |locks: u32| before.map(|held| held + locks);
-        if cfg!(target_arch = "aarch64") != before.is_some() {
-            return TestResult::Fail("locks are counted where a system call has interrupts off");
+        if before.is_none() {
+            return TestResult::Fail("IRQ-safe locks are not counted on this architecture");
         }
         if may_hold_spinlock() != (before != Some(0)) {
             return TestResult::Fail("no lock is held, but one was seen");
@@ -8047,6 +8056,64 @@ fn smoke_context_sees_a_held_spinlock() -> TestResult {
     })
 }
 kernel_test_in!("memory/context", smoke_context_sees_a_held_spinlock);
+
+/// A plain spinlock leaves IRQs enabled, so the mask bit cannot reveal
+/// it; the per-CPU plain-lock count must. Inline reclaim entered under
+/// one could take a lock the holder owns, so `may_hold_spinlock` and
+/// the reclaim gate must both see it.
+fn smoke_context_sees_a_held_plain_spinlock() -> TestResult {
+    use crate::context::{inline_reclaim_unsafe, may_hold_spinlock};
+    use narf_lib::sync::{plain_spinlocks_held, IrqsEnabled, SpinLock, TicketSpinLock};
+
+    let before = plain_spinlocks_held();
+    let more = |locks: u32| before.map(|held| held + locks);
+    let lock = SpinLock::new(());
+    let ticket_lock = TicketSpinLock::new(());
+    let guard = lock.lock(IrqsEnabled);
+    let ticket_guard = ticket_lock.lock(IrqsEnabled);
+    if plain_spinlocks_held() != more(2) {
+        return TestResult::Fail("held plain spinlocks were not counted");
+    }
+    if !may_hold_spinlock() || !inline_reclaim_unsafe() {
+        return TestResult::Fail("reclaim gate does not see a held plain spinlock");
+    }
+    if lock.try_lock(IrqsEnabled).is_some() || plain_spinlocks_held() != more(2) {
+        return TestResult::Fail("a refused plain try_lock counted as a lock");
+    }
+    drop(guard);
+    drop(ticket_guard);
+    if plain_spinlocks_held() != before {
+        return TestResult::Fail("a plain lock let go is still counted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory/context", smoke_context_sees_a_held_plain_spinlock);
+
+/// The alloc-under-lock counter (the `/proc/vmstat` burn-down
+/// measure) counts a global allocation entered under a plain
+/// spinlock and does not count one entered lock-free.
+fn smoke_alloc_under_lock_is_counted() -> TestResult {
+    extern crate alloc;
+    use crate::context::alloc_under_lock_count;
+    use narf_lib::sync::{IrqsEnabled, SpinLock};
+    let before = alloc_under_lock_count();
+    let lock_free = alloc::vec::Vec::<u8>::with_capacity(64);
+    if alloc_under_lock_count() != before {
+        return TestResult::Fail("lock-free allocation counted as under-lock");
+    }
+    drop(lock_free);
+    let lock = SpinLock::new(());
+    let guard = lock.lock(IrqsEnabled);
+    let under_lock = alloc::vec::Vec::<u8>::with_capacity(64);
+    let counted = alloc_under_lock_count();
+    drop(under_lock);
+    drop(guard);
+    if counted != before + 1 {
+        return TestResult::Fail("allocation under a plain spinlock was not counted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory/context", smoke_alloc_under_lock_is_counted);
 
 fn smoke_context_enter_exit_round_trip() -> TestResult {
     // enter_irq increments, in_irq becomes true, is_sleepable
@@ -11745,6 +11812,8 @@ fn smoke_vmalloc_valloc_maps_scattered_and_reclaims() -> TestResult {
     }
     // SAFETY: pointer + size came from the matching `valloc`.
     unsafe { crate::vmalloc::vfree(p, SIZE) };
+    // The unmap is deferred; drain is the synchronous point.
+    crate::deferred_free::drain();
     // Full reclamation: data frames AND the emptied page table are returned, so
     // the free count is EXACTLY restored (no bounded page-table retention).
     if crate::frame::stats().free != free_before {
@@ -11755,6 +11824,7 @@ fn smoke_vmalloc_valloc_maps_scattered_and_reclaims() -> TestResult {
         Some(p2) => {
             // SAFETY: matching valloc/vfree.
             unsafe { crate::vmalloc::vfree(p2, SIZE) };
+            crate::deferred_free::drain();
             TestResult::Pass
         }
         None => TestResult::Fail("valloc VA not reclaimed after vfree"),

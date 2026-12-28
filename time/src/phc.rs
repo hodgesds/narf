@@ -16,12 +16,12 @@
 //! (`ptp->dialed_frequency`, see [`ClockHandle::adjtime`]).
 extern crate alloc;
 use alloc::{
-    collections::VecDeque,
     sync::{Arc, Weak},
     vec::Vec,
 };
 use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbDeque, TcbVec};
 
 /// Linux `struct ptp_clock_time` (the `reserved` word is not kept).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -361,7 +361,7 @@ pub trait HardwareClock: core::fmt::Debug + Send + Sync {
 /// `struct timestamp_event_queue`).
 #[derive(Debug)]
 pub struct EventQueue {
-    events: IrqSafeSpinLock<VecDeque<ExtTsEvent>>,
+    events: IrqSafeSpinLock<TcbDeque<ExtTsEvent>>,
     mask: IrqSafeSpinLock<[u64; (PTP_MAX_CHANNELS / 64) as usize]>,
     waker: IrqSafeSpinLock<Option<core::task::Waker>>,
     defunct: AtomicBool,
@@ -369,7 +369,7 @@ pub struct EventQueue {
 impl EventQueue {
     fn new() -> Self {
         Self {
-            events: IrqSafeSpinLock::new(VecDeque::new()),
+            events: IrqSafeSpinLock::new(TcbDeque::new()),
             mask: IrqSafeSpinLock::new([u64::MAX; (PTP_MAX_CHANNELS / 64) as usize]),
             waker: IrqSafeSpinLock::new(None),
             defunct: AtomicBool::new(false),
@@ -408,7 +408,13 @@ impl EventQueue {
     pub fn pop(&self, max: usize) -> Vec<ExtTsEvent> {
         let mut q = self.events.lock();
         let n = q.len().min(max);
-        q.drain(..n).collect()
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            if let Some(event) = q.pop_front() {
+                out.push(event);
+            }
+        }
+        out
     }
     /// The clock was unregistered (`ptp->defunct`): readers get -ENODEV.
     pub fn defunct(&self) -> bool {
@@ -435,20 +441,20 @@ impl EventQueue {
 
 #[derive(Debug)]
 struct ClockState {
-    pins: IrqSafeSpinLock<Vec<PinDesc>>,
-    queues: IrqSafeSpinLock<Vec<Weak<EventQueue>>>,
+    pins: IrqSafeSpinLock<TcbVec<PinDesc>>,
+    queues: IrqSafeSpinLock<TcbVec<Weak<EventQueue>>>,
     /// `ptp->dialed_frequency`: the `freq` of the last successful
     /// `ADJ_FREQUENCY` (scaled ppm), 0 at registration.
     dialed_frequency: AtomicI64,
 }
 
-type Entry = (Arc<dyn HardwareClock>, Arc<ClockState>);
-static CLOCKS: IrqSafeSpinLock<Vec<Option<Entry>>> = IrqSafeSpinLock::new(Vec::new());
+type Entry = (Arc<dyn HardwareClock>, TcbArc<ClockState>);
+static CLOCKS: IrqSafeSpinLock<TcbVec<Option<Entry>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 pub fn register(clock: Arc<dyn HardwareClock>) -> u32 {
-    let state = Arc::new(ClockState {
-        pins: IrqSafeSpinLock::new(clock.pin_config()),
-        queues: IrqSafeSpinLock::new(Vec::new()),
+    let state = TcbArc::new(ClockState {
+        pins: IrqSafeSpinLock::new(clock.pin_config().into_iter().collect()),
+        queues: IrqSafeSpinLock::new(TcbVec::new()),
         dialed_frequency: AtomicI64::new(0),
     });
     let mut clocks = CLOCKS.lock();
@@ -498,7 +504,7 @@ pub fn indices() -> Vec<u32> {
 #[derive(Clone, Debug)]
 pub struct ClockHandle {
     clock: Arc<dyn HardwareClock>,
-    state: Arc<ClockState>,
+    state: TcbArc<ClockState>,
 }
 
 /// The clock at `index` with its pin table and event queues.

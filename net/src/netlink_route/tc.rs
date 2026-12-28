@@ -511,6 +511,48 @@ pub(super) fn dump_messages(
     Some(out)
 }
 
+/// `tc_dump_tclass` for a device with a transmit-queue contract: the
+/// classes of its root `mq`, one a queue (`mq_dump_class`), each holding
+/// that queue's qdisc. A root that is not classful has none. `None` for
+/// a device without a contract.
+pub(super) fn class_messages(
+    net_ns_id: u64,
+    ifindex: u32,
+    seq: u32,
+    pid: u32,
+) -> Option<Vec<Vec<u8>>> {
+    const RTM_NEWTCLASS: u16 = 40;
+    let dev = crate::iface::by_index_in(net_ns_id, ifindex)?;
+    let driver = dev.tx_backpressure()?.clone();
+    let RootQdisc::Mq { handle } = crate::txq::root_qdisc(&driver) else {
+        return Some(Vec::new());
+    };
+    let txqs = queues(&driver);
+    let mut out = Vec::new();
+    for (n, q) in txqs.iter().enumerate() {
+        // `mq_dump_class`: the class, its leaf qdisc as `tcm_info`.
+        let mut message = fill_qdisc(
+            ifindex,
+            tc_h_maj(handle) | (n as u32 + 1),
+            TC_H_ROOT,
+            1,
+            "mq",
+            None,
+            None,
+            &q.qdisc_stats(),
+            RTM_NEWTCLASS,
+            NLM_F_MULTI,
+            seq,
+            pid,
+        );
+        // tcm_info is the leaf's handle, at body offset 16.
+        let info = NLMSG_HDRLEN + 16;
+        message[info..info + 4].copy_from_slice(&q.qdisc_handle().to_ne_bytes());
+        out.push(message);
+    }
+    Some(out)
+}
+
 /// Where a qdisc sits in the device's tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slot {

@@ -34,13 +34,13 @@ const ABANDONED: u8 = 2;
 pub(crate) struct CpuClearLease {
     id: u64,
     state: Arc<AtomicU8>,
-    completion: Arc<CompletionFence>,
+    completion: narf_lib::tcb_arena::TcbArc<CompletionFence>,
 }
 impl CpuClearLease {
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
-    pub(crate) fn completion(&self) -> Arc<CompletionFence> {
+    pub(crate) fn completion(&self) -> narf_lib::tcb_arena::TcbArc<CompletionFence> {
         self.completion.clone()
     }
     pub(crate) fn ready(&self) {
@@ -55,9 +55,9 @@ impl Drop for CpuClearLease {
     }
 }
 struct RetainedClear {
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
     state: Arc<AtomicU8>,
-    completion: Arc<CompletionFence>,
+    completion: narf_lib::tcb_arena::TcbArc<CompletionFence>,
     draining: bool,
 }
 
@@ -194,13 +194,13 @@ impl Mert {
     }
     pub(crate) fn retain_cpu_clear(
         &mut self,
-        object: Arc<GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
         epoch: u64,
         now: u64,
     ) -> Result<CpuClearLease, SlpcError> {
         let id = self.request_flush(epoch, now)?;
         let state = Arc::new(AtomicU8::new(WRITING));
-        let completion = Arc::new(CompletionFence::new());
+        let completion = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
         self.clear = Some(RetainedClear {
             object,
             state: state.clone(),

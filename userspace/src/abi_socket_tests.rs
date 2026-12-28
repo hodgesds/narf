@@ -7454,6 +7454,19 @@ fn netlink_recv(fd: u64, buf: &mut [u8]) -> Option<i64> {
     netlink_recv_flags(fd, buf, MSG_DONTWAIT)
 }
 
+/// The messages of the next datagram, and none when nothing waits.
+fn netlink_messages(fd: u64) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, &'static str> {
+    let mut buf = alloc::vec![0u8; 8192];
+    match netlink_recv(fd, &mut buf) {
+        Some(EAGAIN) => Ok(alloc::vec::Vec::new()),
+        Some(n) if n >= NLMSG_HDRLEN as i64 => {
+            let messages = narf_net::netlink_dump::messages(&buf[..n as usize]);
+            Ok(messages.map(<[u8]>::to_vec).collect())
+        }
+        _ => Err("a netlink socket gave no whole message"),
+    }
+}
+
 fn netlink_recv_flags(fd: u64, buf: &mut [u8], flags: u64) -> Option<i64> {
     call(
         Syscall::SocketRecv.raw(),
@@ -7523,7 +7536,7 @@ fn smoke_abi_netlink_route_siocinq() -> TestResult {
         if queued < NLMSG_HDRLEN as u32 {
             return Err("SIOCINQ did not report the queued route datagram");
         }
-        let mut reply = [0u8; 512];
+        let mut reply = alloc::vec![0u8; 8192];
         let received = netlink_recv(fd, &mut reply).ok_or("route recv")?;
         if received != queued as i64 {
             return Err("SIOCINQ route size disagreed with recv length");
@@ -7543,13 +7556,13 @@ fn smoke_abi_netlink_route_msg_peek() -> TestResult {
             return Err("RTM_GETLINK send failed");
         }
         let queued = netlink_inq(fd)?;
-        let mut peeked = [0u8; 512];
+        let mut peeked = alloc::vec![0u8; 8192];
         let peek_n =
             netlink_recv_flags(fd, &mut peeked, MSG_DONTWAIT | MSG_PEEK).ok_or("peek recv")?;
         if peek_n != queued as i64 || netlink_inq(fd)? != queued {
             return Err("MSG_PEEK consumed or resized the queued netlink datagram");
         }
-        let mut consumed = [0u8; 512];
+        let mut consumed = alloc::vec![0u8; 8192];
         let recv_n = netlink_recv(fd, &mut consumed).ok_or("consume recv")?;
         if recv_n != peek_n || consumed[..recv_n as usize] != peeked[..peek_n as usize] {
             return Err("MSG_PEEK bytes differed from the consumed netlink datagram");
@@ -7982,8 +7995,8 @@ kernel_test_in!(
     smoke_abi_netlink_route_mutation_needs_cap_net_admin
 );
 
-/// Every dump NARF builds is one message per object plus the terminator, so
-/// this is a runaway guard — not an expected message count.
+/// A dump is one message per object plus the terminator, so this is a runaway
+/// guard — not an expected message count.
 const MAX_DUMP_MESSAGES: usize = 4096;
 
 /// Drain a netlink dump to its terminating `NLMSG_DONE`, running `check` on
@@ -8007,20 +8020,33 @@ fn drain_dump_to_done(
     fd: u64,
     mut check: impl FnMut(&[u8]) -> Result<(), &'static str>,
 ) -> Result<usize, &'static str> {
-    for seen in 0..MAX_DUMP_MESSAGES {
-        let mut msg = [0u8; 2048];
-        let n = netlink_recv(fd, &mut msg).ok_or("dump recv status")?;
-        if n < NLMSG_HDRLEN as i64 {
-            // The recv is MSG_DONTWAIT, so a short answer (or -EAGAIN) means
-            // the queue is empty: the dump ended without its terminator.
+    let mut seen = 0;
+    while seen < MAX_DUMP_MESSAGES {
+        let messages = netlink_messages(fd)?;
+        if messages.is_empty() {
+            // The recv is MSG_DONTWAIT, so -EAGAIN means that the queue is
+            // empty: the dump ended without its terminator.
             return Err("the dump's reply queue ran dry before NLMSG_DONE");
         }
-        if nlmsg_type_of(&msg) == NLMSG_DONE {
-            return Ok(seen);
+        for msg in messages {
+            if nlmsg_type_of(&msg) == NLMSG_DONE {
+                return Ok(seen);
+            }
+            check(&msg)?;
+            seen += 1;
         }
-        check(&msg[..n as usize])?;
     }
     Err("dump did not terminate with NLMSG_DONE")
+}
+
+/// The messages of a netlink dump before its `NLMSG_DONE`.
+fn dumped_messages(fd: u64) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, &'static str> {
+    let mut messages = alloc::vec::Vec::new();
+    drain_dump_to_done(fd, |msg| {
+        messages.push(msg.to_vec());
+        Ok(())
+    })?;
+    Ok(messages)
 }
 
 /// Every RTM_NEWLINK of a link dump: `(ifindex, ifi_type, ifi_flags, name)`.
@@ -8033,16 +8059,10 @@ fn rtnl_links(
         return Err("RTM_GETLINK send failed");
     }
     let mut links = alloc::vec::Vec::new();
-    for _ in 0..MAX_DUMP_MESSAGES {
-        let mut msg = [0u8; 2048];
-        let n = netlink_recv(fd, &mut msg).ok_or("dump recv")? as usize;
-        if n < NLMSG_HDRLEN {
-            return Err("the dump's reply queue ran dry before NLMSG_DONE");
-        }
-        match nlmsg_type_of(&msg) {
-            NLMSG_DONE => return Ok(links),
-            RTM_NEWLINK => {}
-            _ => return Err("unexpected message in a link dump"),
+    drain_dump_to_done(fd, |msg| {
+        let n = msg.len();
+        if nlmsg_type_of(msg) != RTM_NEWLINK {
+            return Err("unexpected message in a link dump");
         }
         let ifi_type = u16::from_ne_bytes([msg[18], msg[19]]);
         let index = i32::from_ne_bytes(msg[20..24].try_into().unwrap());
@@ -8063,8 +8083,9 @@ fn rtnl_links(
             at += (len + 3) & !3;
         }
         links.push((index, ifi_type, flags, name));
-    }
-    Err("link dump did not end")
+        Ok(())
+    })?;
+    Ok(links)
 }
 
 /// The link list is Linux's: one `lo` (ifindex 1, ARPHRD_LOOPBACK, up with
@@ -8448,19 +8469,16 @@ fn smoke_abi_netlink_route_getlink_dump() -> TestResult {
             return Err("send(RTM_GETLINK) did not echo the request length");
         }
         // First reply must be a well-formed RTM_NEWLINK naming `lo`.
-        let mut buf = [0u8; 512];
-        let n = netlink_recv(fd, &mut buf).ok_or("recv status")?;
-        if n < NLMSG_HDRLEN as i64 {
-            return Err("recv did not return a full RTM_NEWLINK message");
-        }
-        let n = n as usize;
-        if nlmsg_type_of(&buf) != RTM_NEWLINK {
+        let links = dumped_messages(fd)?;
+        let buf = links.first().ok_or("a link dump has no message")?;
+        let n = buf.len();
+        if nlmsg_type_of(buf) != RTM_NEWLINK {
             return Err("first dump message was not RTM_NEWLINK");
         }
-        // The nlmsg_len field must match the returned byte count.
+        // The nlmsg_len field must match the message.
         let len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-        if len != n {
-            return Err("RTM_NEWLINK nlmsg_len disagrees with recv byte count");
+        if len.next_multiple_of(4) != n {
+            return Err("RTM_NEWLINK nlmsg_len disagrees with the message");
         }
         // The loopback link carries an IFLA_IFNAME rtattr with "lo".
         if !window_contains(&buf[..n], b"lo\0") {
@@ -8469,9 +8487,6 @@ fn smoke_abi_netlink_route_getlink_dump() -> TestResult {
         if !window_contains(&buf[..n], b"noqueue\0") {
             return Err("RTM_NEWLINK dump did not contain the qdisc");
         }
-        // Drain the remaining links — one message per interface, however
-        // many this kernel has — until NLMSG_DONE terminates the dump.
-        drain_dump_to_done(fd, |_| Ok(()))?;
         let _ = call(Syscall::Close.raw(), a0(fd));
         Ok(())
     })
@@ -8485,20 +8500,16 @@ fn smoke_abi_netlink_route_getaddr_dump() -> TestResult {
         if netlink_send(fd, &req).ok_or("send status")? != req.len() as i64 {
             return Err("send(RTM_GETADDR) did not echo the request length");
         }
-        let mut buf = [0u8; 512];
-        let n = netlink_recv(fd, &mut buf).ok_or("recv status")?;
-        if n < NLMSG_HDRLEN as i64 {
-            return Err("recv did not return a full RTM_NEWADDR message");
-        }
-        if nlmsg_type_of(&buf) != RTM_NEWADDR {
+        // Terminates with NLMSG_DONE.
+        let addresses = dumped_messages(fd)?;
+        let buf = addresses.first().ok_or("an address dump has no message")?;
+        if nlmsg_type_of(buf) != RTM_NEWADDR {
             return Err("first addr-dump message was not RTM_NEWADDR");
         }
         // ifaddrmsg.ifa_family (offset 16) must be AF_INET (2).
         if buf[NLMSG_HDRLEN] != AF_INET as u8 {
             return Err("RTM_NEWADDR ifa_family was not AF_INET");
         }
-        // Terminates with NLMSG_DONE.
-        drain_dump_to_done(fd, |_| Ok(()))?;
         let _ = call(Syscall::Close.raw(), a0(fd));
         Ok(())
     })
@@ -8573,9 +8584,9 @@ fn smoke_abi_netlink_route_getaddr_family_filter() -> TestResult {
         if netlink_send(fd, &req).ok_or("filtered addr send")? != req.len() as i64 {
             return Err("filtered RTM_GETADDR send failed");
         }
-        let mut reply = [0u8; 64];
-        let n = netlink_recv(fd, &mut reply).ok_or("filtered addr recv")?;
-        if n < NLMSG_HDRLEN as i64 || nlmsg_type_of(&reply) != RTM_NEWADDR {
+        let replies = dumped_messages(fd)?;
+        let reply = replies.first().ok_or("an IPv6 address dump is empty")?;
+        if nlmsg_type_of(reply) != RTM_NEWADDR || reply.len() < 44 {
             return Err("IPv6-filtered address dump did not return loopback ::1");
         }
         if reply[NLMSG_HDRLEN] != 10
@@ -8585,10 +8596,8 @@ fn smoke_abi_netlink_route_getaddr_family_filter() -> TestResult {
         {
             return Err("IPv6-filtered address dump did not describe ::1/128");
         }
-        let mut done = [0u8; 64];
-        let n = netlink_recv(fd, &mut done).ok_or("filtered addr done recv")?;
-        if n < NLMSG_HDRLEN as i64 || nlmsg_type_of(&done) != NLMSG_DONE {
-            return Err("IPv6-filtered address dump did not terminate with NLMSG_DONE");
+        if replies.iter().any(|reply| reply[NLMSG_HDRLEN] != 10) {
+            return Err("IPv6-filtered address dump has an address of another family");
         }
         let _ = call(Syscall::Close.raw(), a0(fd));
         Ok(())
@@ -8606,18 +8615,14 @@ fn smoke_abi_netlink_route_getroute_dump() -> TestResult {
         if netlink_send(fd, &req).ok_or("send status")? != req.len() as i64 {
             return Err("send(RTM_GETROUTE) did not echo the request length");
         }
-        let mut buf = [0u8; 512];
-        let n = netlink_recv(fd, &mut buf).ok_or("recv status")?;
-        if n < (NLMSG_HDRLEN + 12) as i64 {
-            return Err("recv did not return a full RTM_NEWROUTE message");
-        }
-        if nlmsg_type_of(&buf) != RTM_NEWROUTE {
+        let routes = dumped_messages(fd)?;
+        let buf = routes.first().ok_or("a route dump has no message")?;
+        if nlmsg_type_of(buf) != RTM_NEWROUTE {
             return Err("first route-dump message was not RTM_NEWROUTE");
         }
         if buf[NLMSG_HDRLEN] != AF_INET as u8 {
             return Err("RTM_NEWROUTE rtm_family was not AF_INET");
         }
-        drain_dump_to_done(fd, |_| Ok(()))?;
         let _ = call(Syscall::Close.raw(), a0(fd));
         Ok(())
     })
@@ -8718,20 +8723,17 @@ fn smoke_abi_netlink_route_getrule_dump() -> TestResult {
             return Err("send(RTM_GETRULE) did not echo the request length");
         }
         // Those of IPv4, then those of IPv6.
-        for expected_priority in [0u32, 32_766, 32_767, 0, 32_766] {
-            let mut buf = [0u8; 512];
-            let n = netlink_recv(fd, &mut buf).ok_or("recv status")?;
-            if n < (NLMSG_HDRLEN + 12) as i64 || nlmsg_type_of(&buf) != RTM_NEWRULE {
-                return Err("RTM_GETRULE did not return the default RTM_NEWRULE entries");
-            }
-            if !window_contains(&buf[..n as usize], &expected_priority.to_ne_bytes()) {
+        let priorities = [0u32, 32_766, 32_767, 0, 32_766];
+        let rules = dumped_messages(fd)?;
+        if rules.len() != priorities.len()
+            || rules.iter().any(|rule| nlmsg_type_of(rule) != RTM_NEWRULE)
+        {
+            return Err("RTM_GETRULE did not return the default RTM_NEWRULE entries");
+        }
+        for (rule, expected_priority) in rules.iter().zip(priorities) {
+            if !window_contains(rule, &expected_priority.to_ne_bytes()) {
                 return Err("RTM_NEWRULE priority was missing");
             }
-        }
-        let mut done = [0u8; 64];
-        let n = netlink_recv(fd, &mut done).ok_or("done recv")?;
-        if n < NLMSG_HDRLEN as i64 || nlmsg_type_of(&done) != NLMSG_DONE {
-            return Err("RTM_GETRULE did not terminate with NLMSG_DONE");
         }
         let _ = call(Syscall::Close.raw(), a0(fd));
         Ok(())
@@ -8748,15 +8750,14 @@ fn smoke_abi_netlink_route_getqdisc_dump() -> TestResult {
         if netlink_send(fd, &req).ok_or("send status")? != req.len() as i64 {
             return Err("send(RTM_GETQDISC) did not echo the request length");
         }
-        let mut first = [0u8; 512];
-        let n = netlink_recv(fd, &mut first).ok_or("recv status")?;
-        if n < (NLMSG_HDRLEN + 20) as i64 || nlmsg_type_of(&first) != RTM_NEWQDISC {
+        let qdiscs = dumped_messages(fd)?;
+        let first = qdiscs.first().ok_or("a qdisc dump has no message")?;
+        if nlmsg_type_of(first) != RTM_NEWQDISC {
             return Err("RTM_GETQDISC did not return RTM_NEWQDISC");
         }
-        if !window_contains(&first[..n as usize], b"noqueue\0") {
+        if !window_contains(first, b"noqueue\0") {
             return Err("RTM_NEWQDISC did not identify noqueue");
         }
-        drain_dump_to_done(fd, |_| Ok(()))?;
         let _ = call(Syscall::Close.raw(), a0(fd));
         Ok(())
     })
@@ -8864,12 +8865,14 @@ fn rtnl_exchange(
     }
     let mut replies = alloc::vec::Vec::new();
     for _ in 0..256 {
-        let mut buf = [0u8; 2048];
-        match netlink_recv(fd, &mut buf) {
-            Some(n) if n == EAGAIN => return Ok(replies),
-            Some(n) if n >= (NLMSG_HDRLEN + 4) as i64 => replies.push(buf[..n as usize].to_vec()),
-            _ => return Err("rtnetlink recv returned a malformed reply"),
+        let messages = netlink_messages(fd)?;
+        if messages.is_empty() {
+            return Ok(replies);
         }
+        if messages.iter().any(|reply| reply.len() < NLMSG_HDRLEN + 4) {
+            return Err("rtnetlink recv returned a malformed reply");
+        }
+        replies.extend(messages);
     }
     Err("rtnetlink reply stream did not drain")
 }

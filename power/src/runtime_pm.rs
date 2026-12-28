@@ -37,15 +37,14 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 /// Linux `enum rpm_status` (without `RPM_INVALID` / `RPM_BLOCKED`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -204,7 +203,7 @@ struct Inner {
     timer_autosuspends: bool,
     /// The parent reference this device's active state holds.
     counted_in_parent: bool,
-    waiters: Vec<Waker>,
+    waiters: TcbVec<Waker>,
     suspends: u64,
     resumes: u64,
     accounting_at_ns: u64,
@@ -238,7 +237,7 @@ pub struct RpmState {
 
 /// Linux `struct device`'s runtime-PM half.
 pub struct RuntimePmDevice {
-    name: String,
+    name: TcbString,
     ops: Option<Arc<dyn RuntimePmOps>>,
     parent: Option<Arc<RuntimePmDevice>>,
     env: Arc<dyn RpmEnv>,
@@ -259,7 +258,7 @@ impl fmt::Debug for RuntimePmDevice {
 struct Deferred {
     queue_work: bool,
     arm_timer: Option<u64>,
-    wake: Vec<Waker>,
+    wake: TcbVec<Waker>,
 }
 
 impl RuntimePmDevice {
@@ -273,7 +272,7 @@ impl RuntimePmDevice {
     ) -> Arc<Self> {
         let no_callbacks = ops.is_none();
         Arc::new(Self {
-            name: String::from(name),
+            name: TcbString::copy_from_str(name),
             ops,
             parent,
             env,
@@ -296,7 +295,7 @@ impl RuntimePmDevice {
                 timer_expires: 0,
                 timer_autosuspends: false,
                 counted_in_parent: false,
-                waiters: Vec::new(),
+                waiters: TcbVec::new(),
                 suspends: 0,
                 resumes: 0,
                 accounting_at_ns: 0,
@@ -1343,8 +1342,8 @@ pub struct ManualEnv {
 #[derive(Default)]
 struct ManualInner {
     now_ns: u64,
-    work: Vec<Arc<RuntimePmDevice>>,
-    timers: Vec<(u64, Arc<RuntimePmDevice>)>,
+    work: TcbVec<Arc<RuntimePmDevice>>,
+    timers: TcbVec<(u64, Arc<RuntimePmDevice>)>,
 }
 impl fmt::Debug for ManualEnv {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

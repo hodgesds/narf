@@ -28,12 +28,12 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::Waker;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 /// `freeze_timeout_msecs`' boot value: how long [`freeze_processes`] waits
 /// for every task to reach a freeze point.
@@ -93,7 +93,7 @@ static HOOKS: IrqSafeSpinLock<Option<Hooks>> = IrqSafeSpinLock::new(None);
 /// `pm_freezing`.
 static FREEZING: AtomicBool = AtomicBool::new(false);
 /// The frozen tasks, each with the waker that thaws it.
-static FROZEN: IrqSafeSpinLock<BTreeMap<u64, Waker>> = IrqSafeSpinLock::new(BTreeMap::new());
+static FROZEN: IrqSafeSpinLock<TcbVec<(u64, Waker)>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Install the task runtime's hooks, returning the ones they replace.
 /// Without hooks there is nothing to freeze, and [`freeze_processes`]
@@ -115,19 +115,26 @@ pub fn try_to_freeze(task: u64, waker: &Waker) -> bool {
     if !freezing() {
         return false;
     }
-    FROZEN.lock().insert(task, waker.clone());
+    {
+        let mut frozen = FROZEN.lock();
+        if let Some((_, slot)) = frozen.iter_mut().find(|(t, _)| *t == task) {
+            *slot = waker.clone();
+        } else {
+            frozen.push((task, waker.clone()));
+        }
+    }
     // A thaw that cleared the flag before the insert drained the map
     // without this waker: take the entry back and run on.
     if freezing() {
         return true;
     }
-    FROZEN.lock().remove(&task);
+    FROZEN.lock().retain(|(t, _)| *t != task);
     false
 }
 
 /// `frozen(p)`: `task` is parked at a freeze point.
 pub fn frozen(task: u64) -> bool {
-    FROZEN.lock().contains_key(&task)
+    FROZEN.lock().iter().any(|(t, _)| *t == task)
 }
 
 /// One `try_to_freeze_tasks` pass: kick every live task that is not yet
@@ -140,7 +147,7 @@ fn pass() -> Vec<u64> {
     let todo: Vec<u64> = {
         let frozen = FROZEN.lock();
         live.into_iter()
-            .filter(|t| !frozen.contains_key(t))
+            .filter(|t| !frozen.iter().any(|(f, _)| f == t))
             .collect()
     };
     for &task in &todo {

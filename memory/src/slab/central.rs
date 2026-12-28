@@ -8,16 +8,23 @@
 //! address tree, or per-object header is needed. A frame with every object on
 //! its central chain is on `empty`; other nonempty chains are on `partial`.
 
+use core::num::NonZeroU64;
 use core::ptr::NonNull;
 
-use super::{canary_check_free, class_size, FreeBlock, PAGE_SIZE_USIZE};
+use super::{
+    block_entry, canary_check_free, class_size, read_next, reconstruct_entry, write_next,
+    FreeBlock, PAGE_SIZE_USIZE,
+};
 
 /// Fits in the existing 48 bytes of permanent frame-descriptor padding.
 /// Zero is an untracked frame, including slabs grown before publication of
 /// that descriptor array. Such frames retain the legacy bounded FIFO path.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FrameState {
-    head: Option<NonNull<FreeBlock>>,
+    /// Head of this frame's central chain as an integer entry, never
+    /// a pointer; validated against this frame + class before the
+    /// one guarded reconstruction.
+    head: Option<NonZeroU64>,
     prev: usize,
     next: usize,
     count: usize,
@@ -42,12 +49,37 @@ impl FrameState {
 
 const PARTIAL: usize = 1;
 const EMPTY: usize = 2;
+/// Corrupt chain: frame removed from both lists, never detached to
+/// the buddy, later pushes leak.  Fail-closed quarantine.
+const QUARANTINED: usize = 3;
 
 fn frame_of(node: NonNull<FreeBlock>) -> usize {
     node.as_ptr() as usize & !(PAGE_SIZE_USIZE - 1)
 }
 
 fn state(frame: usize) -> Option<*mut FrameState> {
+    // A domain slab page is named by its keyed window VA, not the
+    // direct map: recover its frame through the window mapping. Any
+    // other non-direct-map pointer (module-heap quarantine block,
+    // vmalloc) has no slab record — answering `None` here is what
+    // keeps free routing from deriving a frame it does not own.
+    if super::domain::in_slab_window(frame) {
+        let physical = super::domain::window_phys(frame)?;
+        return crate::frame::cow::slab_frame_state(physical).map(|cell| cell.get());
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let base = crate::addr::direct_map_base();
+        if base != 0 && (frame as u64) < base {
+            return None;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if (frame as u64) & crate::KERNEL_PHYS_OFFSET != crate::KERNEL_PHYS_OFFSET {
+            return None;
+        }
+    }
     let physical = crate::PhysAddr::from_kernel_ptr(frame as *const u8);
     crate::frame::cow::slab_frame_state(physical).map(|cell| cell.get())
 }
@@ -57,10 +89,31 @@ fn required_state(frame: usize) -> *mut FrameState {
 }
 
 fn valid_node(frame: usize, node: NonNull<FreeBlock>, class: usize) -> bool {
-    let address = node.as_ptr() as usize;
-    address >= frame
+    valid_addr(frame, node.as_ptr() as u64, class)
+}
+
+/// Is integer entry `addr` a block of `class` inside `frame`?
+/// Checked before any reconstruction/dereference of a stored link.
+fn valid_addr(frame: usize, addr: u64, class: usize) -> bool {
+    let address = addr as usize;
+    addr != 0
+        && address >= frame
         && address - frame < PAGE_SIZE_USIZE
         && ((address - frame) & (class_size(class) - 1)) == 0
+}
+
+/// Reconstruct a stored chain entry only if it names a block of
+/// `class` inside `frame`.
+fn reconstruct_in_frame(
+    frame: usize,
+    entry: NonZeroU64,
+    class: usize,
+) -> Option<NonNull<FreeBlock>> {
+    if valid_addr(frame, entry.get(), class) {
+        reconstruct_entry(entry, class)
+    } else {
+        None
+    }
 }
 
 /// Decode the `(domain, class)` owner of the slab frame containing `ptr`,
@@ -83,10 +136,12 @@ pub(super) fn frame_owner(ptr: usize) -> Option<(usize, usize)> {
     Some((v / 16, v % 16))
 }
 
-/// Whether `frame` has a permanent PFN record a domain slab page can be
-/// registered in. See `register_domain`.
-pub(super) fn frame_tracked(frame: usize) -> bool {
-    state(frame).is_some()
+/// Whether the frame at `physical` has a permanent PFN record a
+/// domain slab page can be registered in. See `register_domain`.
+/// Asked by physical address because the grow path checks before the
+/// window mapping that would let `state` translate exists.
+pub(super) fn frame_tracked(physical: crate::PhysAddr) -> bool {
+    crate::frame::cow::slab_frame_state(physical).is_some()
 }
 
 #[derive(Debug)]
@@ -231,25 +286,75 @@ impl FrameLists {
         true
     }
 
+    /// Remove `frame` from whichever list holds it and mark it
+    /// quarantined: its chain is corrupt, so the frame and every
+    /// block on it leak — never handed out, never detached to the
+    /// buddy, later pushes into it leak too.
+    ///
     /// # Safety
-    /// The class lock protects every listed frame and its object chain.
-    pub unsafe fn front(&self) -> Option<NonNull<FreeBlock>> {
-        let frame = if self.partial.head != 0 {
-            self.partial.head
-        } else {
-            self.empty.head
-        };
-        if frame == 0 {
-            return None;
+    /// Class lock held; `frame` is a tracked member or already
+    /// quarantined.
+    unsafe fn quarantine(&mut self, frame: usize) {
+        let record = required_state(frame);
+        // SAFETY: exclusive class lock owns record and both lists.
+        unsafe {
+            match (*record).list {
+                PARTIAL => self.partial.remove(frame, PARTIAL),
+                EMPTY => self.empty.remove(frame, EMPTY),
+                _ => {}
+            }
+            (*record).head = None;
+            (*record).list = QUARANTINED;
         }
-        // SAFETY: the frame is a current member of this class's list.
-        unsafe { (*required_state(frame)).head }
     }
 
-    /// Return false only for a frame without an initialized tracking record.
+    /// Head block of the first tracked frame, validating the stored
+    /// integer entry against its frame and class.  A frame whose
+    /// head entry is corrupt is quarantined and the next frame is
+    /// tried; the loop is bounded by the frame-list lengths.
+    ///
+    /// # Safety
+    /// The class lock protects every listed frame and its object chain.
+    pub unsafe fn front(&mut self) -> Option<NonNull<FreeBlock>> {
+        let mut budget = self.partial.len + self.empty.len;
+        loop {
+            let frame = if self.partial.head != 0 {
+                self.partial.head
+            } else {
+                self.empty.head
+            };
+            if frame == 0 {
+                return None;
+            }
+            // SAFETY: the frame is a current member of this class's list.
+            let (head, class, count) = unsafe {
+                let record = required_state(frame);
+                ((*record).head, ((*record).class - 1) % 16, (*record).count)
+            };
+            if let Some(blk) = head
+                .filter(|_| count > 0)
+                .and_then(|e| reconstruct_in_frame(frame, e, class))
+            {
+                return Some(blk);
+            }
+            // Corrupt head/count: quarantine and try the next frame.
+            if budget == 0 {
+                return None;
+            }
+            budget -= 1;
+            // SAFETY: class lock held; frame is a listed member.
+            unsafe { self.quarantine(frame) };
+        }
+    }
+
+    /// Return false only for a frame without an initialized tracking record
+    /// (caller falls back to the legacy queue).  A node that is invalid
+    /// for its frame, overflows the frame count, or targets a
+    /// quarantined frame is consumed and leaked (`true`): publishing
+    /// it anywhere would corrupt a free pool.
     /// # Safety
     /// Caller exclusively owns a valid free object and holds its class lock.
-    pub unsafe fn push(&mut self, mut node: NonNull<FreeBlock>) -> bool {
+    pub unsafe fn push(&mut self, node: NonNull<FreeBlock>) -> bool {
         let frame = frame_of(node);
         let Some(record) = state(frame) else {
             return false;
@@ -259,13 +364,34 @@ impl FrameLists {
             if (*record).class == 0 {
                 return false;
             }
+            if (*record).list == QUARANTINED {
+                return true; // leak into quarantine
+            }
             let class = ((*record).class - 1) % 16;
-            assert!(valid_node(frame, node, class), "invalid slab object offset");
+            if !valid_node(frame, node, class) {
+                return true; // invalid offset: leak, never link
+            }
             let count = (*record).count;
             let capacity = PAGE_SIZE_USIZE / class_size(class);
-            assert!(count < capacity, "slab frame central count overflow");
-            node.as_mut().next = (*record).head;
-            (*record).head = Some(node);
+            if count >= capacity {
+                return true; // count overflow / double free: leak
+            }
+            // Existing head must itself be valid before linking in
+            // front of it; a corrupt chain quarantines the frame.
+            if let Some(head) = (*record).head {
+                if reconstruct_in_frame(frame, head, class).is_none() {
+                    self.quarantine(frame);
+                    return true;
+                }
+            } else if count != 0 {
+                self.quarantine(frame);
+                return true;
+            }
+            let Some(entry) = block_entry(node, class) else {
+                return true;
+            };
+            write_next(node, (*record).head);
+            (*record).head = Some(entry);
             (*record).count = count + 1;
             if count + 1 == capacity {
                 if count != 0 {
@@ -279,41 +405,74 @@ impl FrameLists {
         true
     }
 
+    /// Pop the head block of the first tracked frame.  Stored links
+    /// are validated as integers against frame+class before
+    /// reconstruction; a corrupt head/next/count quarantines the
+    /// frame (chain leaks) and the next frame is tried, bounded by
+    /// the frame-list lengths.
+    ///
     /// # Safety
     /// Class lock held; all published nodes have intact free-state canaries.
     pub unsafe fn pop(&mut self) -> Option<NonNull<FreeBlock>> {
-        let frame = if self.partial.head != 0 {
-            self.partial.head
-        } else {
-            self.empty.head
-        };
-        if frame == 0 {
-            return None;
-        }
-        let record = required_state(frame);
-        // SAFETY: this class exclusively owns the record, chain and lists.
-        unsafe {
-            let mut node = (*record).head.expect("nonempty frame has head");
-            let class = ((*record).class - 1) % 16;
-            assert!(valid_node(frame, node, class), "invalid central slab link");
-            canary_check_free(node, class);
-            let was_empty = (*record).list == EMPTY;
-            (*record).head = node.as_ref().next;
-            (*record).count -= 1;
-            node.as_mut().next = None;
-            if was_empty {
-                self.empty.remove(frame, EMPTY);
-                if (*record).count != 0 {
-                    self.partial.push(frame, PARTIAL);
-                }
-            } else if (*record).count == 0 {
-                self.partial.remove(frame, PARTIAL);
+        let mut budget = self.partial.len + self.empty.len;
+        loop {
+            let frame = if self.partial.head != 0 {
+                self.partial.head
+            } else {
+                self.empty.head
+            };
+            if frame == 0 {
+                return None;
             }
-            Some(node)
+            let record = required_state(frame);
+            // SAFETY: this class exclusively owns the record, chain and lists.
+            unsafe {
+                let class = ((*record).class - 1) % 16;
+                let count = (*record).count;
+                let capacity = PAGE_SIZE_USIZE / class_size(class);
+                let node = (*record)
+                    .head
+                    .and_then(|e| reconstruct_in_frame(frame, e, class));
+                let Some(node) = node.filter(|_| count > 0 && count <= capacity) else {
+                    if budget == 0 {
+                        return None;
+                    }
+                    budget -= 1;
+                    self.quarantine(frame);
+                    continue;
+                };
+                canary_check_free(node, class);
+                let next = read_next(node);
+                let next_valid = match next {
+                    None => count == 1,
+                    Some(e) => count > 1 && reconstruct_in_frame(frame, e, class).is_some(),
+                };
+                let was_empty = (*record).list == EMPTY;
+                (*record).head = next;
+                (*record).count = count - 1;
+                write_next(node, None);
+                if !next_valid {
+                    // Remainder of the chain is corrupt: quarantine
+                    // the frame so it can never detach to the buddy.
+                    self.quarantine(frame);
+                    return Some(node);
+                }
+                if was_empty {
+                    self.empty.remove(frame, EMPTY);
+                    if (*record).count != 0 {
+                        self.partial.push(frame, PARTIAL);
+                    }
+                } else if (*record).count == 0 {
+                    self.partial.remove(frame, PARTIAL);
+                }
+                return Some(node);
+            }
         }
     }
 
     /// Confirm an incoming canary match using only this frame's bounded chain.
+    /// Entries are validated as integers before reconstruction; an
+    /// invalid link stops the walk (`false`) instead of being followed.
     /// # Safety
     /// Class lock held; node denotes a block belonging to this size class.
     pub unsafe fn contains(&self, node: NonNull<FreeBlock>) -> bool {
@@ -323,21 +482,21 @@ impl FrameLists {
         };
         // SAFETY: all chain reads are protected by the owning class lock.
         unsafe {
-            if (*record).class == 0 {
+            if (*record).class == 0 || (*record).list == QUARANTINED {
                 return false;
             }
             let class = ((*record).class - 1) % 16;
+            let capacity = PAGE_SIZE_USIZE / class_size(class);
             let mut current = (*record).head;
-            for _ in 0..(*record).count {
-                let Some(candidate) = current else { break };
-                assert!(
-                    valid_node(frame, candidate, class),
-                    "invalid central slab link"
-                );
-                if candidate == node {
+            for _ in 0..(*record).count.min(capacity) {
+                let Some(entry) = current else { break };
+                if entry.get() == node.as_ptr() as u64 {
                     return true;
                 }
-                current = candidate.as_ref().next;
+                let Some(candidate) = reconstruct_in_frame(frame, entry, class) else {
+                    break;
+                };
+                current = read_next(candidate);
             }
         }
         false
@@ -345,6 +504,9 @@ impl FrameLists {
 
     /// Select empty frames in O(1), then validate only their own object chains.
     /// No more than `node_budget` links are examined under one class lock.
+    /// A frame whose chain fails validation (bad link, duplicate,
+    /// short/long) is quarantined — never detached to the buddy —
+    /// and selection continues with the next empty frame.
     /// # Safety
     /// Class lock held; output frames must be returned to buddy exactly once,
     /// after unlocking. `class` is the owning size class.
@@ -363,28 +525,47 @@ impl FrameLists {
             let frame = self.empty.head;
             let record = required_state(frame);
             // SAFETY: this complete frame and all its nodes belong to the class.
-            unsafe {
-                assert_eq!((*record).class, domain * 16 + class + 1);
-                assert_eq!((*record).count, capacity);
+            let valid = unsafe {
+                let mut ok =
+                    (*record).class == domain * 16 + class + 1 && (*record).count == capacity;
                 let mut seen = [0u64; 4];
                 let mut current = (*record).head;
                 for _ in 0..capacity {
-                    let node = current.expect("short full-frame free chain");
-                    assert!(valid_node(frame, node, class), "cross-frame free link");
+                    let Some(entry) = current else {
+                        ok = false;
+                        break;
+                    };
+                    let Some(node) = reconstruct_in_frame(frame, entry, class) else {
+                        ok = false;
+                        break;
+                    };
                     let slot = (node.as_ptr() as usize - frame) / class_size(class);
                     let bit = 1u64 << (slot % 64);
-                    assert_eq!(seen[slot / 64] & bit, 0, "duplicate central slab object");
+                    if seen[slot / 64] & bit != 0 {
+                        ok = false;
+                        break;
+                    }
                     seen[slot / 64] |= bit;
                     canary_check_free(node, class);
-                    current = node.as_ref().next;
+                    current = read_next(node);
                 }
-                assert!(current.is_none(), "long full-frame free chain");
-                self.empty.remove(frame, EMPTY);
-                *record = FrameState::empty();
-            }
-            frames[detached] = frame;
-            detached += 1;
+                if ok && current.is_some() {
+                    ok = false; // long full-frame chain / cycle
+                }
+                if ok {
+                    self.empty.remove(frame, EMPTY);
+                    *record = FrameState::empty();
+                }
+                ok
+            };
             examined += capacity;
+            if valid {
+                frames[detached] = frame;
+                detached += 1;
+            } else {
+                // SAFETY: class lock held; frame is the empty-list head.
+                unsafe { self.quarantine(frame) };
+            }
         }
         (detached, examined)
     }
@@ -483,7 +664,7 @@ mod tests {
         {
             // Negative control: the prior FIFO search cannot complete its first
             // partial candidate within the same 2,048-node budget.
-            let mut legacy = super::super::CentralList::new();
+            let mut legacy = super::super::CentralList::new_for_class(class);
             for i in 0..=PARTIAL_FRAMES {
                 let count = if i == PARTIAL_FRAMES {
                     capacity
@@ -500,7 +681,7 @@ mod tests {
                 return TestResult::Fail("legacy negative control unexpectedly finished");
             }
         }
-        let mut tracked = super::super::CentralList::new();
+        let mut tracked = super::super::CentralList::new_for_class(class);
         for i in 0..=PARTIAL_FRAMES {
             // SAFETY: raw pages are exclusively owned; old private FIFO has
             // been discarded, so it retains no references to these objects.

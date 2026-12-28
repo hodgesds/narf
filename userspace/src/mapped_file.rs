@@ -876,6 +876,19 @@ pub(crate) fn release_retired(address_space_id: u64) {
         mine
     };
     RETIRED_ROWS.fetch_sub(mine.len() as u64, Ordering::Release);
+    // vm_ops->close waits (FUSE writeback) before munmap returns, once
+    // per file however many of its mappings went.
+    let mut waited: Vec<usize> = Vec::new();
+    for (_, owner) in &mine {
+        let identity = owner.ops.mmap_backing_identity();
+        if waited.contains(&identity) {
+            continue;
+        }
+        waited.push(identity);
+        if let Some(close) = owner.ops.mmap_closed() {
+            let _ = crate::handlers::poll_blocking(close);
+        }
+    }
     drop(mine);
 }
 
@@ -5778,7 +5791,7 @@ pub(crate) use writeback::shrink_all_for_test;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use writeback::BATCH_PAGES as WRITEBACK_BATCH_PAGES;
 pub(crate) use writeback::{
-    device_mapped, forget_device, read_epoch, sync_all_files_async, write_and_note,
+    device_mapped, forget_device, read_epoch, sync_all_files_async, write_and_note_with_options,
 };
 pub(crate) use writeback::{
     fallocate_serialized, flush_file_for_read, overlay_dirty, size_change_serialized,

@@ -82,7 +82,7 @@ pub struct XdpFrameBuf {
     pub frame_sz: u32,
     /// `xdpf->mem_type`.
     pub mem_type: XdpMemType,
-    /// `xdpf->dev_rx->ifindex` (0: unknown).
+    /// `xdpf->dev_rx`, as [`crate::iface::port_of`] gives it (0: unknown).
     pub dev_rx: u32,
     mem: Option<Box<dyn Send>>,
 }
@@ -116,7 +116,7 @@ pub struct XdpFrameInfo {
     pub metasize: u32,
     /// `xdp->frame_sz`.
     pub frame_sz: u32,
-    /// `xdp->rxq->dev->ifindex`.
+    /// `xdp->rxq->dev`, as [`crate::iface::port_of`] gives it.
     pub dev_rx: u32,
 }
 

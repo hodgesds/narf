@@ -28,8 +28,8 @@
 //! daemon over a virtqueue would plug into the exact same
 //! [`FuseConnection`].
 
+use crate::tcb_map::TcbMap;
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -39,6 +39,7 @@ use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
@@ -242,7 +243,7 @@ struct FuseInode {
     /// Itself, for the writeback of the pages.
     weak: Weak<FuseInode>,
     /// `fi->write_files`: the files open for writing.
-    writers: IrqSafeSpinLock<Vec<Weak<FuseHandle>>>,
+    writers: IrqSafeSpinLock<TcbVec<Weak<FuseHandle>>>,
     page_writes: IrqSafeSpinLock<PageWrites>,
     /// `fi->page_waitq`: a write of pages ended.
     page_wait: narf_lib::readiness::WaitQueue,
@@ -1061,25 +1062,25 @@ pub struct FuseConnection {
     /// has none admits everybody.
     access: OnceLock<FuseAccess>,
     sysfs_registered: AtomicBool,
-    pending: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
+    pending: IrqSafeSpinLock<TcbDeque<TcbVec<u8>>>,
     /// Requests that the daemon has and whose callers got a signal, to tell it
     /// of before anything in `pending` (`fuse_iqueue::interrupts`), by the
     /// number that the daemon knows them by. Nests inside `replies`.
-    interrupts: IrqSafeSpinLock<VecDeque<u64>>,
+    interrupts: IrqSafeSpinLock<TcbDeque<u64>>,
     /// The daemon does not implement FUSE_INTERRUPT (`fuse_conn::no_interrupt`).
     no_interrupt: AtomicBool,
     /// `fuse_iqueue::waitq`: the daemon's `/dev/fuse` pollers and blocking
     /// readers sleep here; every enqueue onto `pending` and the disconnect
     /// wake it after the queue change is visible.
     request_wait: narf_lib::readiness::WaitQueue,
-    background_deferred: IrqSafeSpinLock<VecDeque<(Vec<u8>, Background)>>,
-    background_active: IrqSafeSpinLock<BTreeMap<u64, Background>>,
-    replies: IrqSafeSpinLock<BTreeMap<u64, FuseReplySlot>>,
+    background_deferred: IrqSafeSpinLock<TcbDeque<(TcbVec<u8>, Background)>>,
+    background_active: IrqSafeSpinLock<TcbMap<u64, Background>>,
+    replies: IrqSafeSpinLock<TcbMap<u64, FuseReplySlot>>,
     /// What the daemon has read and not answered, for a daemon that asks for it
     /// again (`fuse_pqueue::processing`).
-    delivered: IrqSafeSpinLock<BTreeMap<u64, Vec<u8>>>,
-    poll_requests: IrqSafeSpinLock<BTreeMap<u64, PendingPoll>>,
-    poll_handles: IrqSafeSpinLock<BTreeMap<u64, PollState>>,
+    delivered: IrqSafeSpinLock<TcbMap<u64, TcbVec<u8>>>,
+    poll_requests: IrqSafeSpinLock<TcbMap<u64, PendingPoll>>,
+    poll_handles: IrqSafeSpinLock<TcbMap<u64, PollState>>,
     next_unique: AtomicU64,
     connected: core::sync::atomic::AtomicBool,
     destroyed: AtomicBool,
@@ -1135,7 +1136,7 @@ pub struct FuseConnection {
     no_create: AtomicBool,
     no_tmpfile: AtomicBool,
     next_backing_id: AtomicU32,
-    backing_files: IrqSafeSpinLock<BTreeMap<i32, Arc<FuseBacking>>>,
+    backing_files: IrqSafeSpinLock<TcbMap<i32, Arc<FuseBacking>>>,
     /// `fuse_conn::max_stack_depth`: every backing file is on a filesystem
     /// stacked less deep than this, and this connection's files count as
     /// stacked this deep. 0 without passthrough. The first FUSE_INIT decides
@@ -1148,9 +1149,9 @@ pub struct FuseConnection {
     /// link to any of the open inodes.
     names_version: AtomicU64,
     /// The nodes that something here refers to.
-    inodes: IrqSafeSpinLock<BTreeMap<u64, Weak<FuseInode>>>,
+    inodes: IrqSafeSpinLock<TcbMap<u64, Weak<FuseInode>>>,
     /// The names that the server said for how long they hold.
-    entries: IrqSafeSpinLock<entry::EntryCache>,
+    entries: Arc<IrqSafeSpinLock<entry::EntryCache>>,
     /// `st_dev` of the filesystem.
     dev: crate::inode_id::LazyAnonDev,
     /// The pages of all of them, once there are any, and where they are written
@@ -1180,20 +1181,22 @@ impl Default for FuseConnection {
 
 impl FuseConnection {
     pub fn new() -> Self {
+        let entries = Arc::new(IrqSafeSpinLock::new(entry::EntryCache::default()));
+        entry::register(&entries);
         FuseConnection {
             connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             access: OnceLock::new(),
             sysfs_registered: AtomicBool::new(false),
-            pending: IrqSafeSpinLock::new(VecDeque::new()),
-            interrupts: IrqSafeSpinLock::new(VecDeque::new()),
+            pending: IrqSafeSpinLock::new(TcbDeque::new()),
+            interrupts: IrqSafeSpinLock::new(TcbDeque::new()),
             no_interrupt: AtomicBool::new(false),
             request_wait: narf_lib::readiness::WaitQueue::new(),
-            background_deferred: IrqSafeSpinLock::new(VecDeque::new()),
-            background_active: IrqSafeSpinLock::new(BTreeMap::new()),
-            replies: IrqSafeSpinLock::new(BTreeMap::new()),
-            delivered: IrqSafeSpinLock::new(BTreeMap::new()),
-            poll_requests: IrqSafeSpinLock::new(BTreeMap::new()),
-            poll_handles: IrqSafeSpinLock::new(BTreeMap::new()),
+            background_deferred: IrqSafeSpinLock::new(TcbDeque::new()),
+            background_active: IrqSafeSpinLock::new(TcbMap::new()),
+            replies: IrqSafeSpinLock::new(TcbMap::new()),
+            delivered: IrqSafeSpinLock::new(TcbMap::new()),
+            poll_requests: IrqSafeSpinLock::new(TcbMap::new()),
+            poll_handles: IrqSafeSpinLock::new(TcbMap::new()),
             next_unique: AtomicU64::new(FUSE_REQ_ID_STEP),
             connected: core::sync::atomic::AtomicBool::new(true),
             destroyed: AtomicBool::new(false),
@@ -1229,12 +1232,12 @@ impl FuseConnection {
             no_create: AtomicBool::new(false),
             no_tmpfile: AtomicBool::new(false),
             next_backing_id: AtomicU32::new(1),
-            backing_files: IrqSafeSpinLock::new(BTreeMap::new()),
+            backing_files: IrqSafeSpinLock::new(TcbMap::new()),
             max_stack_depth: AtomicU32::new(STACK_DEPTH_UNDECIDED),
             attr_version: AtomicU64::new(1),
             names_version: AtomicU64::new(0),
-            inodes: IrqSafeSpinLock::new(BTreeMap::new()),
-            entries: IrqSafeSpinLock::new(entry::EntryCache::default()),
+            inodes: IrqSafeSpinLock::new(TcbMap::new()),
+            entries,
             dev: crate::inode_id::LazyAnonDev::new(),
             page_cache: OnceLock::new(),
             notify_replies: AtomicUsize::new(0),
@@ -1295,7 +1298,7 @@ impl FuseConnection {
                         io_wait: narf_lib::readiness::WaitQueue::new(),
                         pages: OnceLock::new(),
                         weak: weak.clone(),
-                        writers: IrqSafeSpinLock::new(Vec::new()),
+                        writers: IrqSafeSpinLock::new(TcbVec::new()),
                         page_writes: IrqSafeSpinLock::new(PageWrites::default()),
                         page_wait: narf_lib::readiness::WaitQueue::new(),
                         dir: DirState::default(),
@@ -1383,7 +1386,22 @@ impl FuseConnection {
     /// (`fuse_permission` without `default_permissions`). For a filesystem
     /// without a [`FuseAccess`] the VFS goes by the mode.
     fn server_decides(&self) -> bool {
-        (self.access.get()).is_some_and(|access| !access.options.default_permissions)
+        // FUSE_POSIX_ACL forces default_permissions in Linux.
+        !self.has(FuseInitFlag::PosixAcl)
+            && (self.access.get()).is_some_and(|access| !access.options.default_permissions)
+    }
+
+    pub fn export_support(&self) -> bool {
+        self.negotiated_flags() & FUSE_NO_EXPORT_SUPPORT == 0
+            && self.has(FuseInitFlag::ExportSupport)
+    }
+
+    pub fn no_export_support(&self) -> bool {
+        self.negotiated_flags() & FUSE_NO_EXPORT_SUPPORT != 0
+    }
+
+    pub fn allow_idmap(&self) -> bool {
+        self.negotiated_flags() & FUSE_ALLOW_IDMAP != 0
     }
 
     /// True until the daemon closes its `/dev/fuse` fd.
@@ -1776,7 +1794,7 @@ impl FuseConnection {
                 break;
             };
             active.insert(wire_unique(&request), background);
-            pending.push_back(request);
+            pending.push_back(request.into_iter().collect());
             promoted = true;
         }
         drop(pending);
@@ -1790,7 +1808,7 @@ impl FuseConnection {
     /// `fuse_dev_queue_req`: append one request for the daemon, then wake
     /// the daemon's `/dev/fuse` waiters (`wake_up(&fiq->waitq)`).
     fn queue_request(&self, request: Vec<u8>) {
-        self.pending.lock().push_back(request);
+        self.pending.lock().push_back(request.into_iter().collect());
         self.request_wait.wake(POLL_IN);
     }
 
@@ -1821,14 +1839,17 @@ impl FuseConnection {
     fn remove_pending(&self, unique: u64) -> bool {
         let mut pending = self.pending.lock();
         // The server chose the number of a FUSE_NOTIFY_REPLY.
-        let this = |request: &Vec<u8>| {
+        let this = |request: &TcbVec<u8>| {
             pod_from_bytes::<FuseInHeader>(request).is_some_and(|header| {
                 request_of(header.unique) == unique
                     && header.opcode != FuseOpcode::NotifyReply as u32
             })
         };
         match pending.iter().position(this) {
-            Some(at) => pending.remove(at).is_some(),
+            Some(_at) => {
+                pending.retain(|request| !this(request));
+                true
+            }
             None => false,
         }
     }
@@ -1841,7 +1862,7 @@ impl FuseConnection {
         }
         {
             let mut interrupts = self.interrupts.lock();
-            if interrupts.contains(&unique) {
+            if interrupts.iter().any(|&other| other == unique) {
                 return;
             }
             interrupts.push_back(unique);
@@ -1860,7 +1881,7 @@ impl FuseConnection {
     }
 
     fn interrupt_delivered(&self, unique: u64) {
-        let known_by = |message: &Vec<u8>| wire_unique(message);
+        let known_by = |message: &TcbVec<u8>| wire_unique(message);
         let Some(wire) = self.delivered.lock().get(&unique).map(known_by) else {
             return;
         };
@@ -1890,7 +1911,9 @@ impl FuseConnection {
             return;
         }
         let request = request_of(header.unique);
-        self.delivered.lock().insert(request, message);
+        self.delivered
+            .lock()
+            .insert(request, message.into_iter().collect());
         let interrupted = |slot: &FuseReplySlot| slot.interrupted;
         let told = self.replies.lock().get(&request).map(interrupted);
         if told == Some(true) {
@@ -1942,7 +1965,7 @@ impl FuseConnection {
                 self.notify_replies
                     .fetch_sub(front.len(), Ordering::Relaxed);
             }
-            let request = pending.pop_front();
+            let request = pending.pop_front().map(|r| r.as_slice().to_vec());
             if fits {
                 return Ok(request);
             }
@@ -1957,15 +1980,16 @@ impl FuseConnection {
         let max_entries =
             ((max_len - fixed) / core::mem::size_of::<FuseForgetOne>()).min(MAX_FORGETS);
         let mut entries = Vec::new();
-        let mut index = 0;
-        while index < pending.len() && entries.len() < max_entries {
-            let request = &pending[index];
+        let mut taken = Vec::new();
+        for index in 0..pending.len() {
+            if entries.len() >= max_entries {
+                break;
+            }
+            let request = pending.get(index).expect("index in queue");
             let Some(candidate) = pod_from_bytes::<FuseInHeader>(request) else {
-                index += 1;
                 continue;
             };
             if candidate.opcode != FuseOpcode::Forget as u32 {
-                index += 1;
                 continue;
             }
             let body_offset = core::mem::size_of::<FuseInHeader>();
@@ -1975,7 +1999,15 @@ impl FuseConnection {
                 nodeid: candidate.nodeid,
                 nlookup: forget.nlookup,
             });
-            pending.remove(index);
+            taken.push(index);
+        }
+        if !taken.is_empty() {
+            let mut index = 0;
+            pending.retain(|_| {
+                let keep = !taken.contains(&index);
+                index += 1;
+                keep
+            });
         }
         if entries.is_empty() {
             return Err(FsError::InvalidData);
@@ -2092,7 +2124,7 @@ impl FuseConnection {
             }
             self.notify_replies
                 .store(queued + request.len(), Ordering::Relaxed);
-            pending.push_back(request);
+            pending.push_back(request.into_iter().collect());
         }
         self.request_wait.wake(POLL_IN);
         Ok(())
@@ -2136,7 +2168,7 @@ impl FuseConnection {
         // request that is to be read again is to none.
         let request = request_of(hdr.unique);
         let known_by = hdr.unique & !FUSE_INT_REQ_BIT;
-        let names = |message: &Vec<u8>| wire_unique(message) == known_by;
+        let names = |message: &TcbVec<u8>| wire_unique(message) == known_by;
         if !self.is_connected() || !self.delivered.lock().get(&request).is_some_and(names) {
             return Err(FsError::NotFound);
         }
@@ -2222,7 +2254,24 @@ impl FuseConnection {
                 }
                 if let Ok(offset) = u64::try_from(notify.offset) {
                     let len = u64::try_from(notify.len).unwrap_or(0);
-                    inode.invalidate(offset, if len == 0 { u64::MAX } else { len });
+                    let len = if len == 0 { u64::MAX } else { len };
+                    // fuse_launder_folio: dirty pages are written and waited
+                    // for before they are dropped, so the daemon may change
+                    // its backing data once this notify returns.
+                    for _ in 0..16 {
+                        if crate::wait_sync(inode.write_back(offset, len)).is_err()
+                            || !self.is_connected()
+                        {
+                            break;
+                        }
+                        inode.invalidate(offset, len);
+                        if !inode.host().is_some_and(|host| {
+                            host.mapping_tagged_dirty() || host.mapping_tagged_writeback()
+                        }) {
+                            break;
+                        }
+                    }
+                    inode.invalidate(offset, len);
                 }
                 Ok(())
             }
@@ -2955,6 +3004,13 @@ impl MessageOps for DevFuse {
 }
 
 impl FileOps for DevFuse {
+    /// Explicit FRAME declaration: FUSE connection state is shared FRAME core; clone/backing ioctls are syscall-layer FRAME arms. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
+
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
             self.read_message(buf.len(), &mut |message| {
@@ -3141,10 +3197,12 @@ impl FileOps for FuseFile {
         self.conn.server_decides()
     }
 
-    /// Without FUSE_POSIX_ACL the server is not asked for one
-    /// (`fuse_get_inode_acl`).
     fn access_acl_present(&self) -> Option<bool> {
-        Some(false)
+        if self.conn.has(FuseInitFlag::PosixAcl) {
+            None
+        } else {
+            Some(false)
+        }
     }
 
     fn fs_stack_depth(&self) -> u32 {
@@ -3193,10 +3251,49 @@ impl FileOps for FuseFile {
                 return Ok(0);
             }
             let handle = self.opened(true).await?;
-            let written = handle.write(offset, buf).await?;
+            let written = handle.write(offset, buf, 0).await?;
             narf_block::stats::account_write(written as u64);
             Ok(written)
         })
+    }
+
+    fn write_with_options<'a>(
+        &'a self,
+        offset: u64,
+        buf: &'a [u8],
+        options: crate::WriteOptions,
+    ) -> FsFuture<'a, usize> {
+        Box::pin(async move {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            // fuse_write_flags: RWF_DSYNC/RWF_SYNC become O_DSYNC/O_SYNC
+            // in fuse_write_in.flags.
+            let sync_flags = if options.sync_full {
+                0o10000 | 0o4000000
+            } else if options.sync_data {
+                0o10000
+            } else {
+                0
+            };
+            let handle = self.opened(true).await?;
+            let written = handle.write(offset, buf, sync_flags).await?;
+            narf_block::stats::account_write(written as u64);
+            Ok(written)
+        })
+    }
+
+    fn mmap_closed<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
+        let inode = Arc::clone(&self.inode);
+        Some(Box::pin(async move {
+            // fuse_vma_close: filemap_write_and_wait, error to the mapping.
+            if let Err(error) = inode.write_back(0, u64::MAX).await {
+                if let Some(host) = inode.host() {
+                    host.set_error(error);
+                }
+            }
+            Ok(())
+        }))
     }
 
     fn stat(&self) -> Stat {
@@ -3710,6 +3807,12 @@ impl FileOps for FuseFile {
         })
     }
 
+    /// Explicit FRAME declaration: FUSE connection/inode state is shared FRAME core; the daemon is userspace. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_async<'a>(
         &'a self,
         cmd: u32,
@@ -4319,6 +4422,58 @@ impl DirOps for FuseDir {
         Box::pin(async move { self.conn.request_access(self.nodeid, mask, real_ids).await })
     }
 
+    /// Explicit FRAME declaration: FUSE connection/inode state is shared FRAME core; the daemon is userspace. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
+    fn ioctl_async<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        input: &'a [u8],
+        out_size: usize,
+    ) -> FsFuture<'a, FsIoctlReply> {
+        Box::pin(async move {
+            if !self.conn.has(FuseInitFlag::HasIoctlDir) {
+                return Err(FsError::Unsupported);
+            }
+            let handle = self.open_handle(O_LARGEFILE).await?;
+            let in_size = u32::try_from(input.len()).map_err(|_| FsError::InvalidData)?;
+            let out_size_u32 = u32::try_from(out_size).map_err(|_| FsError::InvalidData)?;
+            let mut body = pod_as_bytes(&FuseIoctlIn {
+                fh: handle.fh(),
+                flags: FUSE_IOCTL_DIR,
+                cmd,
+                arg,
+                in_size,
+                out_size: out_size_u32,
+            });
+            body.extend_from_slice(input);
+            let reply = self
+                .conn
+                .request(FuseOpcode::Ioctl, self.nodeid, body)
+                .await;
+            let _ = self.release_handle(handle).await;
+            let reply = reply?;
+            let out: FuseIoctlOut = pod_from_bytes(&reply).ok_or(FsError::InvalidData)?;
+            if out.flags & FUSE_IOCTL_RETRY != 0 || out.in_iovs != 0 || out.out_iovs != 0 {
+                return Err(FsError::InvalidData);
+            }
+            let data = reply
+                .get(core::mem::size_of::<FuseIoctlOut>()..)
+                .ok_or(FsError::InvalidData)?;
+            if data.len() > out_size {
+                return Err(FsError::InvalidData);
+            }
+            Ok(FsIoctlReply {
+                result: out.result,
+                output: data.to_vec(),
+            })
+        })
+    }
+
     fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], flags: u32) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let set = self.conn.set_xattr(self.nodeid, name, value, flags);
@@ -4344,9 +4499,12 @@ impl DirOps for FuseDir {
         })
     }
 
-    /// As for a file: no FUSE_POSIX_ACL.
     fn access_acl_present(&self) -> Option<bool> {
-        Some(false)
+        if self.conn.has(FuseInitFlag::PosixAcl) {
+            None
+        } else {
+            Some(false)
+        }
     }
 
     fn dir_mode(&self) -> u16 {

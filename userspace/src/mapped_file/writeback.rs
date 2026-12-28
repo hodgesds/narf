@@ -1450,16 +1450,17 @@ pub(super) fn note_writer(ops: &Arc<dyn FileOps>) {
 /// before the filesystem's own locks and the cache lock; a writeback batch
 /// takes it before the cache lock and the filesystem's locks too. Callers
 /// hold none of those.
-pub(crate) async fn write_and_note(
+pub(crate) async fn write_and_note_with_options(
     ops: Arc<dyn FileOps>,
     offset: u64,
     bytes: Vec<u8>,
+    options: narf_filesystem::WriteOptions,
 ) -> (Result<usize, FsError>, Vec<u8>) {
     // A pipe, socket or anon-inode file has no pages to keep in step with:
     // Linux reaches `generic_perform_write` only through a file's
     // `address_space`, and `eventfd_write` or `sock_write_iter` never does.
     if !super::holds_file_pages(ops.as_ref()) {
-        let result = ops.write(offset, &bytes).await;
+        let result = ops.write_with_options(offset, &bytes, options).await;
         return (result, bytes);
     }
     let entry = entry_identity(ops.as_ref())
@@ -1484,7 +1485,7 @@ pub(crate) async fn write_and_note(
     } else {
         write_stamp()
     };
-    let result = ops.write(offset, &bytes).await;
+    let result = ops.write_with_options(offset, &bytes, options).await;
     if let Ok(written) = result {
         if written != 0 && written <= bytes.len() {
             super::note_file_written(&ops, offset, &bytes[..written], stamp);
@@ -2554,7 +2555,7 @@ fn writeback_interval_ms() -> u64 {
 /// flusher was kicked during the pass — while anybody can still dirty a
 /// page or pages wait.
 fn wb_workfn(_: narf_scheduler::workqueue::WorkRef) -> narf_scheduler::workqueue::WorkFuture {
-    alloc::boxed::Box::pin(async {
+    narf_scheduler::workqueue::work_future(async {
         // Kicks before this pass are served by it.
         KICKED.store(false, Ordering::Release);
         background_pass().await;

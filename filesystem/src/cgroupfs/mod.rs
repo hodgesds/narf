@@ -56,6 +56,7 @@ pub mod rdma;
 pub mod root_flags;
 mod threadgroup;
 
+use crate::tcb_map::{ArenaString, TcbMap, TcbSet};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -198,14 +199,14 @@ pub struct Cgroup {
     /// Unique, stable inode / cgroup id (see [`NEXT_CGROUP_INO`]).
     ino: u64,
     /// Directory name (`""` for the root).
-    name: String,
+    name: ArenaString,
     /// Parent cgroup; `None` only for the root. Strong `Arc` — the tree
     /// is rooted in `CGROUP_ROOT` and is a DAG kept alive from the root.
     parent: Option<Arc<Cgroup>>,
     /// Distance from the root (root = 0). For `cgroup.max.depth`.
     depth: u64,
     /// Child cgroups by name.
-    children: IrqSafeSpinLock<BTreeMap<String, Arc<Cgroup>>>,
+    children: IrqSafeSpinLock<TcbMap<ArenaString, Arc<Cgroup>>>,
     /// How many cgroups are below this one (`nr_descendants`).
     nr_descendants: AtomicU64,
     /// How many of these there are: a set of member processes that is not
@@ -214,9 +215,9 @@ pub struct Cgroup {
     /// with its lock held, so this is never lower than what is there.
     nr_populated: AtomicU64,
     /// Pids of member processes (v2: a process is in exactly one cgroup).
-    members: IrqSafeSpinLock<BTreeSet<u64>>,
+    members: IrqSafeSpinLock<TcbSet<u64>>,
     /// Tids of member threads, for threaded cgroups.
-    threads: IrqSafeSpinLock<BTreeSet<u64>>,
+    threads: IrqSafeSpinLock<TcbSet<u64>>,
     /// Set once `"threaded"` is written to `cgroup.type`. Linux stores the
     /// same fact as `dom_cgrp != self`; the other three types ("domain",
     /// "domain threaded", "domain invalid") are derived from the tree on
@@ -232,10 +233,10 @@ pub struct Cgroup {
     /// them reads it under that lock, so nothing is added from then on.
     dead: AtomicBool,
     /// `cgroup.subtree_control`: controllers enabled for *children*.
-    enabled: IrqSafeSpinLock<BTreeSet<&'static str>>,
+    enabled: IrqSafeSpinLock<TcbSet<&'static str>>,
     /// Per-controller state active on *this* cgroup (its name is in the
     /// parent's `enabled` set). Keyed by controller name.
-    ctrl_state: IrqSafeSpinLock<BTreeMap<&'static str, Arc<dyn ControllerState>>>,
+    ctrl_state: IrqSafeSpinLock<TcbMap<&'static str, Arc<dyn ControllerState>>>,
     /// `cgroup.max.depth` / `cgroup.max.descendants` (`None` = "max").
     max_depth: IrqSafeSpinLock<Option<u64>>,
     max_descendants: IrqSafeSpinLock<Option<u64>>,
@@ -247,7 +248,7 @@ pub struct Cgroup {
     psi_enabled: AtomicBool,
     /// Its pressure group (the system's for the root).
     #[cfg(feature = "cgroup-psi")]
-    psi: Arc<narf_scheduler::psi::PsiGroup>,
+    psi: narf_lib::tcb_arena::TcbArc<narf_scheduler::psi::PsiGroup>,
     /// `cgroup.events` change generation. Bumped on every transition of
     /// a field reported by `cgroup.events` (`populated`, `frozen`). An
     /// open `cgroup.events` file (`CgroupAttrFile`) captures this value
@@ -279,7 +280,7 @@ pub struct Cgroup {
     /// INDIVIDUALLY, and Linux tracks each kernfs node separately, so a
     /// per-file entry is required rather than one owner for the whole
     /// cgroup. Absent entry = [`Self::creator`].
-    file_owners: IrqSafeSpinLock<BTreeMap<u64, (u32, u32)>>,
+    file_owners: IrqSafeSpinLock<TcbMap<u64, (u32, u32)>>,
     /// Who made the cgroup: `cgroup_add_file` gives them its interface files.
     /// Those of a controller that is enabled later have an entry in
     /// `file_owners` instead ([`Self::add_files`]).
@@ -287,7 +288,7 @@ pub struct Cgroup {
     /// The inode numbers of the interface files, by name. Lookup makes fresh
     /// `FileOps` objects, so what keeps a number the same across path walks is
     /// here; it goes with the cgroup.
-    attr_inos: IrqSafeSpinLock<BTreeMap<&'static str, u64>>,
+    attr_inos: IrqSafeSpinLock<TcbMap<&'static str, u64>>,
     /// Directory permission bits (kernfs default 0755).
     mode: IrqSafeSpinLock<u16>,
     /// Per-attribute-file permission bits, keyed by the file's inode.
@@ -300,15 +301,15 @@ pub struct Cgroup {
     /// never even reached, and the message named ownership — which is why
     /// fixing `set_owners` alone did not clear it. Absent entry = the
     /// kind-derived default from `stat()`.
-    file_modes: IrqSafeSpinLock<BTreeMap<u64, u16>>,
+    file_modes: IrqSafeSpinLock<TcbMap<u64, u16>>,
     /// The extended attributes of the directory and of its files, by inode
     /// (`kernfs_iattrs::xattrs`). They go with the cgroup.
-    xattrs: IrqSafeSpinLock<BTreeMap<u64, simple_xattr::Attrs>>,
+    xattrs: IrqSafeSpinLock<TcbMap<u64, simple_xattr::Attrs>>,
     /// `cgroup->bpf`: per-attach-type state that another subsystem hangs on
     /// this cgroup (BPF cgroup programs). Opaque here because cgroupfs sits
     /// below the BPF crate; dropped with the cgroup, as Linux's
     /// `cgroup_bpf_release` detaches a freed cgroup's programs.
-    attachments: IrqSafeSpinLock<BTreeMap<u32, CgroupAttachment>>,
+    attachments: IrqSafeSpinLock<TcbMap<u32, CgroupAttachment>>,
 }
 
 /// One entry of [`Cgroup`]'s attachment table. See [`Cgroup::attachment`].
@@ -350,20 +351,20 @@ impl Cgroup {
     fn new_root() -> Arc<Self> {
         Arc::new(Cgroup {
             ino: alloc_cgroup_ino(),
-            name: String::new(),
+            name: ArenaString::new(),
             parent: None,
             depth: 0,
-            children: IrqSafeSpinLock::new(BTreeMap::new()),
+            children: IrqSafeSpinLock::new(TcbMap::new()),
             nr_descendants: AtomicU64::new(0),
             nr_populated: AtomicU64::new(0),
-            members: IrqSafeSpinLock::new(BTreeSet::new()),
-            threads: IrqSafeSpinLock::new(BTreeSet::new()),
+            members: IrqSafeSpinLock::new(TcbSet::new()),
+            threads: IrqSafeSpinLock::new(TcbSet::new()),
             threaded: AtomicBool::new(false),
             frozen: AtomicBool::new(false),
             kill_seq: AtomicU64::new(0),
             dead: AtomicBool::new(false),
-            enabled: IrqSafeSpinLock::new(BTreeSet::new()),
-            ctrl_state: IrqSafeSpinLock::new(BTreeMap::new()),
+            enabled: IrqSafeSpinLock::new(TcbSet::new()),
+            ctrl_state: IrqSafeSpinLock::new(TcbMap::new()),
             max_depth: IrqSafeSpinLock::new(None),
             max_descendants: IrqSafeSpinLock::new(None),
             #[cfg(feature = "cgroup-psi")]
@@ -374,13 +375,13 @@ impl Cgroup {
             events_wait: narf_lib::readiness::WaitQueue::new(),
             last_populated: AtomicBool::new(false),
             owner: IrqSafeSpinLock::new((0, 0)),
-            file_owners: IrqSafeSpinLock::new(BTreeMap::new()),
+            file_owners: IrqSafeSpinLock::new(TcbMap::new()),
             creator: (0, 0),
-            attr_inos: IrqSafeSpinLock::new(BTreeMap::new()),
+            attr_inos: IrqSafeSpinLock::new(TcbMap::new()),
             mode: IrqSafeSpinLock::new(0o755),
-            file_modes: IrqSafeSpinLock::new(BTreeMap::new()),
-            xattrs: IrqSafeSpinLock::new(BTreeMap::new()),
-            attachments: IrqSafeSpinLock::new(BTreeMap::new()),
+            file_modes: IrqSafeSpinLock::new(TcbMap::new()),
+            xattrs: IrqSafeSpinLock::new(TcbMap::new()),
+            attachments: IrqSafeSpinLock::new(TcbMap::new()),
         })
     }
 
@@ -389,7 +390,7 @@ impl Cgroup {
         // The child's active controllers = the parent's enabled set.
         // Build each child state, linking to the parent cgroup's state
         // for the same controller (for value inheritance) when present.
-        let mut state = BTreeMap::new();
+        let mut state = TcbMap::new();
         let enabled: Vec<_> = parent.enabled.lock().iter().copied().collect();
         for cname in enabled {
             if let Some(ctrl) = controller::find(cname) {
@@ -399,19 +400,19 @@ impl Cgroup {
         }
         Arc::new(Cgroup {
             ino: alloc_cgroup_ino(),
-            name,
+            name: ArenaString::copy_from_str(&name),
             parent: Some(parent),
             depth,
-            children: IrqSafeSpinLock::new(BTreeMap::new()),
+            children: IrqSafeSpinLock::new(TcbMap::new()),
             nr_descendants: AtomicU64::new(0),
             nr_populated: AtomicU64::new(0),
-            members: IrqSafeSpinLock::new(BTreeSet::new()),
-            threads: IrqSafeSpinLock::new(BTreeSet::new()),
+            members: IrqSafeSpinLock::new(TcbSet::new()),
+            threads: IrqSafeSpinLock::new(TcbSet::new()),
             threaded: AtomicBool::new(false),
             frozen: AtomicBool::new(false),
             kill_seq: AtomicU64::new(0),
             dead: AtomicBool::new(false),
-            enabled: IrqSafeSpinLock::new(BTreeSet::new()),
+            enabled: IrqSafeSpinLock::new(TcbSet::new()),
             ctrl_state: IrqSafeSpinLock::new(state),
             max_depth: IrqSafeSpinLock::new(None),
             max_descendants: IrqSafeSpinLock::new(None),
@@ -423,13 +424,13 @@ impl Cgroup {
             events_wait: narf_lib::readiness::WaitQueue::new(),
             last_populated: AtomicBool::new(false),
             owner: IrqSafeSpinLock::new(creator),
-            file_owners: IrqSafeSpinLock::new(BTreeMap::new()),
+            file_owners: IrqSafeSpinLock::new(TcbMap::new()),
             creator,
-            attr_inos: IrqSafeSpinLock::new(BTreeMap::new()),
+            attr_inos: IrqSafeSpinLock::new(TcbMap::new()),
             mode: IrqSafeSpinLock::new(0o755),
-            file_modes: IrqSafeSpinLock::new(BTreeMap::new()),
-            xattrs: IrqSafeSpinLock::new(BTreeMap::new()),
-            attachments: IrqSafeSpinLock::new(BTreeMap::new()),
+            file_modes: IrqSafeSpinLock::new(TcbMap::new()),
+            xattrs: IrqSafeSpinLock::new(TcbMap::new()),
+            attachments: IrqSafeSpinLock::new(TcbMap::new()),
         })
     }
 
@@ -452,11 +453,9 @@ impl Cgroup {
 
     /// The inode number of the interface file `name`.
     fn attr_ino(&self, name: &'static str) -> u64 {
-        *self
-            .attr_inos
-            .lock()
-            .entry(name)
-            .or_insert_with(|| NEXT_CGROUP_ATTR_INO.fetch_add(1, Ordering::Relaxed))
+        *self.attr_inos.lock().get_or_insert_with(name, || {
+            NEXT_CGROUP_ATTR_INO.fetch_add(1, Ordering::Relaxed)
+        })
     }
 
     /// The owner of the interface file whose inode is `ino`: who it was last
@@ -490,7 +489,7 @@ impl Cgroup {
     fn set_xattr(&self, ino: u64, name: &str, value: &[u8], flags: u32) -> Result<(), FsError> {
         let value = value.to_vec();
         let mut xattrs = self.xattrs.lock();
-        let old = simple_xattr::set(xattrs.entry(ino).or_default(), name, value, flags)?;
+        let old = simple_xattr::set(xattrs.get_or_insert_default(ino), name, value, flags)?;
         drop(xattrs);
         drop(old);
         Ok(())
@@ -499,7 +498,10 @@ impl Cgroup {
     /// `kernfs_xattr_get`.
     fn xattr(&self, ino: u64, name: &str) -> Result<Vec<u8>, FsError> {
         let xattrs = self.xattrs.lock();
-        let value = xattrs.get(&ino).and_then(|attrs| attrs.get(name)).cloned();
+        let value = xattrs
+            .get(&ino)
+            .and_then(|attrs| attrs.get(name))
+            .map(|v| v.as_slice().to_vec());
         value.ok_or(FsError::NotFound)
     }
 
@@ -573,11 +575,25 @@ impl Cgroup {
         &self,
         enter: impl Fn(&Cgroup) -> bool,
     ) -> impl Iterator<Item = Arc<Cgroup>> {
-        let mut stack: Vec<Arc<Cgroup>> = self.children.lock().values().rev().cloned().collect();
+        let mut stack: Vec<Arc<Cgroup>> = self
+            .children
+            .lock()
+            .entries()
+            .iter()
+            .rev()
+            .map(|(_, c)| c.clone())
+            .collect();
         core::iter::from_fn(move || loop {
             let cg = stack.pop()?;
             if enter(&cg) {
-                stack.extend(cg.children.lock().values().rev().cloned());
+                stack.extend(
+                    cg.children
+                        .lock()
+                        .entries()
+                        .iter()
+                        .rev()
+                        .map(|(_, c)| c.clone()),
+                );
                 return Some(cg);
             }
         })
@@ -608,7 +624,7 @@ impl Cgroup {
     }
 
     /// Take `id` out of `ids`, which is this cgroup's `members` or `threads`.
-    fn forget(&self, ids: &IrqSafeSpinLock<BTreeSet<u64>>, id: u64) {
+    fn forget(&self, ids: &IrqSafeSpinLock<TcbSet<u64>>, id: u64) {
         let mut ids = ids.lock();
         if ids.remove(&id) && ids.is_empty() {
             self.update_populated(false);
@@ -772,7 +788,7 @@ impl Cgroup {
         let mut cur = Some(self);
         while let Some(c) = cur {
             if !c.name.is_empty() {
-                parts.push(&c.name);
+                parts.push(c.name.as_str());
             }
             cur = c.parent.as_deref();
         }
@@ -855,25 +871,24 @@ impl Cgroup {
 static CGROUP_ROOT: OnceLock<Arc<Cgroup>> = OnceLock::new();
 
 /// pid → its cgroup. Absent ⇒ implicitly the root cgroup.
-static TASK_CGROUP: IrqSafeSpinLock<BTreeMap<u64, Arc<Cgroup>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static TASK_CGROUP: IrqSafeSpinLock<TcbMap<u64, Arc<Cgroup>>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// Linux TID -> cgroup override for members of a threaded subtree. Absent
 /// means the thread uses its process's `TASK_CGROUP` membership.
-static THREAD_CGROUP: IrqSafeSpinLock<BTreeMap<u64, Arc<Cgroup>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static THREAD_CGROUP: IrqSafeSpinLock<TcbMap<u64, Arc<Cgroup>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// Linux TID -> outer TGID for threads recorded in `THREAD_CGROUP`.
 /// Kept outside `THREAD_CGROUP` (and never locked together with it) so
 /// whole-process exit (`task_exited`) and domain migration (`place`) can
 /// sweep or migrate all sibling threads belonging to a tgid.
-static THREAD_TGID: IrqSafeSpinLock<BTreeMap<u64, u64>> = IrqSafeSpinLock::new(BTreeMap::new());
+static THREAD_TGID: IrqSafeSpinLock<TcbMap<u64, u64>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// Mutate the reverse index without recursively charging allocations made by
 /// the map itself. The charge hook resolves a pid through `TASK_CGROUP`, so a
-/// BTreeMap node allocation/free while this lock is held must be treated as
+/// arena-map buffer allocation/free while this lock is held must be treated as
 /// kernel cgroup metadata rather than charged to the current task.
-fn mutate_task_cgroup<R>(f: impl FnOnce(&mut BTreeMap<u64, Arc<Cgroup>>) -> R) -> R {
+fn mutate_task_cgroup<R>(f: impl FnOnce(&mut TcbMap<u64, Arc<Cgroup>>) -> R) -> R {
     let mut membership = TASK_CGROUP.lock();
     #[cfg(feature = "cgroup-memory")]
     let _charge_bypass = memory::bypass_charge();
@@ -902,14 +917,14 @@ impl From<FsError> for NotMoved {
 
 impl Placed {
     /// Those of them in `cg`.
-    fn ids(self, cg: &Cgroup) -> &IrqSafeSpinLock<BTreeSet<u64>> {
+    fn ids(self, cg: &Cgroup) -> &IrqSafeSpinLock<TcbSet<u64>> {
         match self {
             Placed::Process => &cg.members,
             Placed::Thread => &cg.threads,
         }
     }
 
-    fn with_index<R>(self, f: impl FnOnce(&mut BTreeMap<u64, Arc<Cgroup>>) -> R) -> R {
+    fn with_index<R>(self, f: impl FnOnce(&mut TcbMap<u64, Arc<Cgroup>>) -> R) -> R {
         match self {
             Placed::Process => mutate_task_cgroup(f),
             Placed::Thread => f(&mut THREAD_CGROUP.lock()),
@@ -992,12 +1007,12 @@ fn move_from_where_it_is<T>(
     }
 }
 
-/// Mutate a controller-state map without charging its own BTreeMap metadata.
+/// Mutate a controller-state map without charging its own arena-map metadata.
 /// The memory charge hook walks these maps, so an allocation or final `Arc`
 /// drop while one is locked must not recursively enter that walk.
 fn mutate_ctrl_state<R>(
     cg: &Cgroup,
-    f: impl FnOnce(&mut BTreeMap<&'static str, Arc<dyn ControllerState>>) -> R,
+    f: impl FnOnce(&mut TcbMap<&'static str, Arc<dyn ControllerState>>) -> R,
 ) -> R {
     let mut states = cg.ctrl_state.lock();
     #[cfg(feature = "cgroup-memory")]
@@ -1069,7 +1084,7 @@ fn root() -> Arc<Cgroup> {
                 cpuset.mark_hierarchy_root();
             }
             mutate_ctrl_state(&root, |states| {
-                states.entry(name).or_insert(state);
+                states.get_or_insert(name, state);
             });
         }
     }
@@ -1686,7 +1701,7 @@ fn place_thread(
     }
     if previous.as_ref().is_some_and(|old| Arc::ptr_eq(old, dst)) {
         if tgid != 0 {
-            THREAD_TGID.lock().entry(tid).or_insert(tgid);
+            THREAD_TGID.lock().get_or_insert(tid, tgid);
         }
         return Ok(());
     }
@@ -2079,8 +2094,8 @@ fn initial_cgroup_namespace() -> Arc<CgroupNamespace> {
 
 /// pid → its cgroup namespace. A process appears here once it unshares or
 /// joins a namespace; absent means the shared initial namespace.
-static TASK_NS_ROOT: IrqSafeSpinLock<BTreeMap<u64, Arc<CgroupNamespace>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static TASK_NS_ROOT: IrqSafeSpinLock<TcbMap<u64, Arc<CgroupNamespace>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// `CLONE_NEWCGROUP`: make `pid`'s *current* cgroup its
 /// cgroup-namespace root, so subsequent `/proc/[pid]/cgroup` paths
@@ -2198,7 +2213,7 @@ fn cgroup_components(cg: &Arc<Cgroup>) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     let mut cur = cg.clone();
     while let Some(p) = cur.parent.clone() {
-        parts.push(cur.name.clone());
+        parts.push(String::from(cur.name.as_str()));
         cur = p;
     }
     parts.reverse();
@@ -2841,7 +2856,7 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
             let state = ctrl.new_state(parent_cs.clone());
             child.add_files(state.files(), maker);
             mutate_ctrl_state(child, |states| {
-                states.entry(name).or_insert_with(|| state.clone());
+                states.get_or_insert_with(name, || state.clone());
             });
             for tid in subtree_tids(child) {
                 state.on_enable(tid);
@@ -3361,7 +3376,7 @@ impl CgroupDir {
             return Err(FsError::Busy);
         }
         let child = Cgroup::new_child(name.to_string(), self.cg.clone(), creator);
-        children.insert(name.to_string(), child.clone());
+        children.insert(ArenaString::copy_from_str(name), child.clone());
         Ok(child)
     }
 
@@ -3562,7 +3577,7 @@ impl DirOps for CgroupDir {
             }
         }
         for name in self.cg.children.lock().keys() {
-            out.push((name.clone(), FileType::Dir));
+            out.push((String::from(name.as_str()), FileType::Dir));
         }
         out.into_iter().skip(cursor).take(max).collect()
     }

@@ -47,7 +47,8 @@ pub(crate) fn sys_prlimit64(ctx: &mut dyn TrapContext) {
         // signed 32-bit pid_t before find_task_by_vpid.
         let Some(task) = (pid >= 0)
             .then(|| prlimit_target_task(caller, pid as u64))
-            .flatten() else {
+            .flatten()
+        else {
             ctx.set_return(errno_ret(ESRCH));
             return;
         };

@@ -390,14 +390,15 @@ fn alloc_msi(dev: u64, want: &'static hw::MsiConfig) -> Result<MsiState, ProbeEr
             return Err(ProbeError::MsiUnavailable);
         }
         match mhi_vector_cookie(state.config, state.ep_base_data, state.n_vectors, i) {
-            Some(cookie) => crate::ath11k::platform::irq::install_handler_named(
+            Some(cookie) => crate::ath11k::platform::irq::install_handler_named_domain(
                 vector,
                 "ath11k-mhi",
                 cookie,
                 mhi_msi_irq,
+                9,
             ),
-            None => crate::ath11k::platform::irq::install_handler_named(
-                vector, "ath11k", i as u64, msi_irq,
+            None => crate::ath11k::platform::irq::install_handler_named_domain(
+                vector, "ath11k", i as u64, msi_irq, 9,
             ),
         }
     }

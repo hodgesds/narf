@@ -18,7 +18,6 @@
 //! xfrm core and are announced to both key managers (netlink and
 //! PF_KEY) by [`crate::xfrm::netlink`]'s notifiers.
 
-use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -33,14 +32,14 @@ use super::msg::{
 use super::policy;
 use super::uapi::*;
 use super::{
-    broadcast, DumpItem, PfkeySock, BROADCAST_ALL, BROADCAST_ONE, BROADCAST_REGISTERED, EBUSY,
-    EEXIST, EINVAL, ENOBUFS, ENOENT, ENOSYS, EOPNOTSUPP, ESRCH,
+    broadcast, DumpSource, PfkeySock, SpPlace, BROADCAST_ALL, BROADCAST_ONE, BROADCAST_REGISTERED,
+    EBUSY, EEXIST, EINVAL, ENOBUFS, ENOENT, ENOSYS, EOPNOTSUPP, ESRCH,
 };
 use crate::xfrm::algo::AlgSpec;
 use crate::xfrm::netlink;
 use crate::xfrm::policy::XfrmPolicy;
-use crate::xfrm::selector::{addr_equal, prefix_match};
-use crate::xfrm::state::{proto_match, StateConfig, XfrmState, KM_DEAD};
+use crate::xfrm::selector::addr_equal;
+use crate::xfrm::state::{StateConfig, XfrmState};
 use crate::xfrm::uapi::{
     rd_u16, rd_u32, rd_u64, LifetimeCfg, Mark, Selector, UserKmaddress, UserMigrate,
     UserpolicyInfo, UsersaInfo, XfrmId, AF_INET, AF_INET6, IPPROTO_AH, IPPROTO_COMP, IPPROTO_ESP,
@@ -530,24 +529,16 @@ fn dump(sk: &Arc<PfkeySock>, _: &[u8], hdr: &Hdr, exts: &Exts<'_>) -> Result<(),
         }
         None => None,
     };
-    let items: VecDeque<DumpItem> = net(sk)
-        .states()
-        .into_iter()
-        .filter(|x| x.km_state() != KM_DEAD && proto_match(x.proto, proto))
-        .filter(|x| {
-            let Some((saddr, daddr, family, splen, dplen)) = &filter else {
-                return true;
-            };
-            if (*family == AF_INET || *family == AF_INET6) && x.family != *family {
-                return false;
-            }
-            // `addr_match` over the whole 128-bit address.
-            prefix_match(&x.saddr, saddr, *splen, AF_INET6)
-                && prefix_match(&x.daddr, daddr, *dplen, AF_INET6)
-        })
-        .map(DumpItem::Sa)
-        .collect();
-    sk.start_dump(items, hdr.version, hdr.pid)
+    sk.start_dump(
+        DumpSource::Sa {
+            net: net(sk),
+            proto,
+            filter,
+            last: u64::MAX,
+        },
+        hdr.version,
+        hdr.pid,
+    )
 }
 
 /// `pfkey_promisc`: a header-only request switches promiscuous mode
@@ -727,15 +718,15 @@ fn spddump(sk: &Arc<PfkeySock>, _: &[u8], hdr: &Hdr, _: &Exts<'_>) -> Result<(),
     if sk.dump_active() {
         return Err(EBUSY);
     }
-    let n = net(sk);
-    let mut all = n.policies();
-    all.retain(|(_, p)| p.ptype == XFRM_POLICY_TYPE_MAIN);
-    all.sort_by_key(|(_, p)| core::cmp::Reverse(p.insert_pos()));
-    let mut items: VecDeque<DumpItem> = all.into_iter().map(|(d, p)| DumpItem::Sp(d, p)).collect();
-    for (d, p) in crate::xfrm::sock::socket_policies(sk.net_ns_id) {
-        items.push_back(DumpItem::Sp(XFRM_POLICY_MAX + d, p));
-    }
-    sk.start_dump(items, hdr.version, hdr.pid)
+    sk.start_dump(
+        DumpSource::Sp {
+            net: net(sk),
+            net_ns_id: sk.net_ns_id,
+            place: SpPlace::Table(u64::MAX),
+        },
+        hdr.version,
+        hdr.pid,
+    )
 }
 
 /// `pfkey_spdflush`: every main policy.

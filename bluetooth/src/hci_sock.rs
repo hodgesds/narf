@@ -55,12 +55,16 @@ pub fn send(dev: u16, packet: &[u8]) -> bool {
     }
 }
 
-pub(crate) fn socket_iso(mut body: Vec<u8>) -> Option<Vec<u8>> {
+pub(crate) fn socket_iso(body: Vec<u8>) -> Option<alloc::vec::Vec<u8, narf_memory::SharedAlloc>> {
     if !crate::hci::IsoData::exact_frame(&body) {
         return None;
     }
-    body.insert(0, HCI_ISODATA_PKT);
-    Some(body)
+    // Copy into the shared fan-out seam (#4011 S4): the frame
+    // crosses from the DRIVER_3 pump to socket readers.
+    let mut out = alloc::vec::Vec::new_in(narf_memory::SharedAlloc);
+    out.push(HCI_ISODATA_PKT);
+    out.extend_from_slice(&body);
+    Some(out)
 }
 
 /// Drain an HCI event or ISO packet from controller `dev`. Events use
@@ -76,14 +80,15 @@ pub(crate) fn socket_iso(mut body: Vec<u8>) -> Option<Vec<u8>> {
 /// so the direct path returns `None` while parked.
 pub fn drain_event(dev: u16) -> Option<Vec<u8>> {
     if crate::pump::is_attached(dev as usize) {
-        return crate::pump::take_socket_event(dev as usize);
+        // Copy out of the shared queue into the caller's domain.
+        return crate::pump::take_socket_event(dev as usize).map(|frame| frame.to_vec());
     }
     if crate::pm::is_parked(dev as usize) {
         return None;
     }
     let controller = controller::get_live(dev as usize)?;
     let Some(event) = controller.transport().recv_event().ok()? else {
-        return socket_iso(controller.transport().recv_iso().ok()??);
+        return socket_iso(controller.transport().recv_iso().ok()??).map(|frame| frame.to_vec());
     };
     // HCI_EVENT_PKT || code || param-length || params.
     let mut out = Vec::with_capacity(3 + event.params.len());

@@ -30,6 +30,9 @@ discard/TRIM, flush, write-zeroes, zone management (deferred).
 
 ## 3. Public interface
 
+Software encryption fallback bounce buffers use CPU staging pages; the
+underlying hardware driver maps each submitted request for its own device.
+
 ### 3.1 Device trait
 
 ```rust

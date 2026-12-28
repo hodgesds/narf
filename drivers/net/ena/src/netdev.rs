@@ -4,7 +4,8 @@
 // Linux sources for this file:
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v6.8/drivers/net/ethernet/amazon/ena/ena_netdev.c
 // Modified 2026-12-24: rewritten in Rust over NARF's network interfaces.
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! The network interface over an [`Adapter`]: probe, the queues' pollers,
 //! and the stack's way to the transmit queues.
@@ -205,7 +206,7 @@ impl Port {
             // The copy comes first: whoever is next may rewrite the frame.
             if mirrored {
                 if let Ok(buf) =
-                    narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+                    narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
                 {
                     let mut copy = Frame::new(buf, bytes.len() as u32);
                     copy.payload_mut().copy_from_slice(bytes);

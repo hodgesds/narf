@@ -1655,6 +1655,12 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
         narf_filesystem::wait_sync(self.set_times_async(atime_ns, mtime_ns))
     }
 
+    /// Explicit FRAME declaration: filesystem metadata/page cache are shared FRAME state. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_async<'a>(
         &'a self,
         cmd: u32,
@@ -1952,6 +1958,12 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         })
     }
 
+    /// Explicit FRAME declaration: filesystem metadata/page cache are shared FRAME state. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_async<'a>(
         &'a self,
         cmd: u32,

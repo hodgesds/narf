@@ -1077,6 +1077,34 @@ pub fn record_level(level: u32, s: &str) {
     }
 }
 
+/// Non-blocking [`record_level`]: `false` when the store lock is
+/// held (by any CPU, this one included) and nothing was recorded.
+/// For callers that may hold arbitrary locks — the allocator's
+/// failure report is the one that matters — where waiting for the
+/// store could deadlock against a holder waiting on them. The
+/// caller defers and retries; a refused record is not counted as
+/// dropped, because the retry is expected to land it.
+pub fn try_record_level(level: u32, s: &str) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    let cpu = narf_lib::percpu::current_cpu();
+    if IN_RECORD.load(Ordering::Acquire) == cpu {
+        return false;
+    }
+    let Some(mut store) = RING.try_lock() else {
+        return false;
+    };
+    IN_RECORD.store(cpu, Ordering::Release);
+    let ts = now_ns();
+    report_dropped(&mut store, ts);
+    store.append(level.min(7) as u8, ts, task_caller(cpu), s.as_bytes());
+    IN_RECORD.store(usize::MAX, Ordering::Release);
+    drop(store);
+    clear_trap_wait_expired();
+    true
+}
+
 /// Trap text: never wait for a store lock the interrupted code on this CPU
 /// holds, and wait only a bounded time for one held elsewhere (see
 /// [`TRAP_WAIT_NS`]). Text that cannot be stored is counted and reported by

@@ -42,6 +42,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -867,7 +868,7 @@ pub fn tstamp_frame(
     req: &TxReq,
 ) -> Option<crate::Frame> {
     let mut buffer =
-        narf_io::alloc_coherent(bytes.len().max(1), narf_lib::id::DomainId::DRIVER_0).ok()?;
+        narf_io::alloc_staging(bytes.len().max(1), narf_lib::id::DomainId::DRIVER_0).ok()?;
     buffer.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
     let mut frame = crate::Frame::new(buffer, bytes.len() as u32);
     attach_tstamp(dev, &mut frame, req);
@@ -1022,8 +1023,8 @@ pub fn now_real_ns() -> i64 {
 
 static NEXT_TIMESTAMP: AtomicU64 = AtomicU64::new(1 << 63);
 /// Requests whose driver may name them by cookie: `(cookie, clone)`.
-static TX_TIMESTAMPS: IrqSafeSpinLock<Vec<(u64, Arc<TxSkbClone>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static TX_TIMESTAMPS: IrqSafeSpinLock<TcbVec<(u64, Arc<TxSkbClone>)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 /// Hardware requests in flight at once (frames in rings and qdiscs).
 const TX_TIMESTAMPS_MAX: usize = 1024;
 
@@ -1678,7 +1679,7 @@ struct MiiEntry {
 }
 
 /// `dev->phydev->mii_ts` by device.
-static MII_TIMESTAMPERS: IrqSafeSpinLock<Vec<MiiEntry>> = IrqSafeSpinLock::new(Vec::new());
+static MII_TIMESTAMPERS: IrqSafeSpinLock<TcbVec<MiiEntry>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Registered timestampers: the per-frame hooks cost one load without any.
 static MII_COUNT: AtomicU32 = AtomicU32::new(0);
 

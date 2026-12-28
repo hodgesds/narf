@@ -15,11 +15,12 @@
 //! The record is kept here, not in the filesystems, so that it holds for every
 //! type. A superblock without one belongs to the initial user namespace.
 
-use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::tcb_map::TcbMap;
 
 use crate::{FsInstance, NsOwner};
 
@@ -36,7 +37,9 @@ impl Owned {
 }
 
 /// By [`FsInstance::backing_identity`].
-static OWNED: IrqSafeSpinLock<BTreeMap<usize, Owned>> = IrqSafeSpinLock::new(BTreeMap::new());
+/// Arena-backed (#5565): recorded at mount, read on exec/admin
+/// paths in other domains.
+static OWNED: IrqSafeSpinLock<TcbMap<usize, Owned>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// `fs`, which was just made, belongs to `owner`; `None` is the initial user
 /// namespace. One that exists already keeps the owner it has.

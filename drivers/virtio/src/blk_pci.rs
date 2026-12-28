@@ -553,7 +553,7 @@ impl VirtioBlkPci {
         let qsize = if qsize == 0 { 4 } else { qsize.min(qsize_max) };
 
         // Allocate the queue backing page.
-        let q_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let q_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_1)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let q_phys = q_buf.dma_addr().raw();
         let layout = VirtqueueLayout::new(qsize, q_phys).ok_or(VirtioPciError::QueueTooSmall)?;
@@ -595,7 +595,7 @@ impl VirtioBlkPci {
                 break;
             }
             let qs = qsize.min(qmax);
-            let buf = match narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0) {
+            let buf = match narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_1) {
                 Ok(b) => b,
                 Err(_) => break,
             };
@@ -633,7 +633,7 @@ impl VirtioBlkPci {
         let pool = narf_io::dma_alloc_coherent(
             &dma,
             (slots * crate::blk_mq::SLOT_BYTES).max(4096),
-            DomainId::DRIVER_0,
+            DomainId::DRIVER_1,
         )
         .map_err(|_| VirtioPciError::BarMapFailed)?;
 
@@ -650,7 +650,7 @@ impl VirtioBlkPci {
             let epool = narf_io::dma_alloc_coherent(
                 &dma,
                 (((qs / 3).max(1) as usize) * crate::blk_mq::SLOT_BYTES).max(4096),
-                DomainId::DRIVER_0,
+                DomainId::DRIVER_1,
             )
             .map_err(|_| VirtioPciError::BarMapFailed)?;
             // SAFETY: caller-owned notify cap, remapped per queue.
@@ -787,7 +787,7 @@ impl VirtioBlkPci {
         if data.is_empty() || data.len() % 512 != 0 || data.len() > MAX_IO_SECTORS as usize * 512 {
             return Err(VirtioPciError::QueueTooSmall);
         }
-        let payload = narf_io::dma_alloc_coherent(&self.dma, data.len(), DomainId::DRIVER_0)
+        let payload = narf_io::dma_alloc_coherent(&self.dma, data.len(), DomainId::DRIVER_1)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         // SAFETY: the fresh DMA allocation covers data.len() bytes, cannot
         // overlap the caller's live slice, and stays pinned by the request
@@ -877,7 +877,7 @@ impl VirtioBlkPci {
         if self.features.negotiated & (1u64 << VIRTIO_BLK_F_LIFETIME) == 0 || out.is_empty() {
             return Err(VirtioPciError::DeviceRejectedFeatures);
         }
-        let payload = narf_io::dma_alloc_coherent(&self.dma, out.len(), DomainId::DRIVER_0)
+        let payload = narf_io::dma_alloc_coherent(&self.dma, out.len(), DomainId::DRIVER_1)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let payload = alloc::sync::Arc::new(payload);
         let status = crate::blk_mq::submit_sync(
@@ -932,7 +932,7 @@ impl VirtioBlkPci {
         if out.len() < bytes {
             return Err(VirtioPciError::QueueTooSmall);
         }
-        let payload = narf_io::dma_alloc_coherent(&self.dma, bytes, DomainId::DRIVER_0)
+        let payload = narf_io::dma_alloc_coherent(&self.dma, bytes, DomainId::DRIVER_1)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let payload = alloc::sync::Arc::new(payload);
         let status = crate::blk_mq::submit_sync(
@@ -975,7 +975,7 @@ pub async fn read_sector_irq_async(sector: u64) -> Result<[u8; 512], VirtioPciEr
         (alloc::sync::Arc::clone(c.mq()), c.dma.clone())
     };
     let payload = alloc::sync::Arc::new(
-        narf_io::dma_alloc_coherent(&dma, 512, DomainId::DRIVER_0)
+        narf_io::dma_alloc_coherent(&dma, 512, DomainId::DRIVER_1)
             .map_err(|_| VirtioPciError::BarMapFailed)?,
     );
     let status = crate::blk_mq::submit_async(
@@ -1003,7 +1003,7 @@ pub async fn write_sector_irq_async(sector: u64, data: [u8; 512]) -> Result<(), 
         let (_gate, c) = probed_device().ok_or(VirtioPciError::NoQueues)?;
         (alloc::sync::Arc::clone(c.mq()), c.dma.clone())
     };
-    let payload = narf_io::dma_alloc_coherent(&dma, 512, DomainId::DRIVER_0)
+    let payload = narf_io::dma_alloc_coherent(&dma, 512, DomainId::DRIVER_1)
         .map_err(|_| VirtioPciError::BarMapFailed)?;
     // SAFETY: fresh 512-byte coherent buffer, pinned by the request.
     unsafe {

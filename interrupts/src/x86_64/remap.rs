@@ -30,7 +30,6 @@
 //! `irq_set_affinity` on an IR domain only touches the IRTE), so a
 //! device's message never changes after it is first programmed.
 
-use alloc::collections::BTreeMap;
 use core::fmt::Write as _;
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
@@ -140,7 +139,13 @@ struct Block {
 /// The `(source, slot) -> entries` map: what each interrupt source was
 /// given. A plain struct so tests can drive it against a model chip.
 pub struct Registry {
-    map: IrqSafeSpinLock<BTreeMap<(IrSource, u32), Block>>,
+    /// Arena-backed sorted table, not a heap map: binds grow it
+    /// from bus/driver context (possibly inside a domain) and
+    /// affinity moves read it from FRAME; a `BTreeMap` node
+    /// allocated by the binder would key the registry to that
+    /// domain. Kept sorted by `(source, slot)` so `find` keeps
+    /// the map's range semantics; bind/retarget are cold paths.
+    map: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<((IrSource, u32), Block)>>,
 }
 
 impl core::fmt::Debug for Registry {
@@ -160,18 +165,31 @@ impl Default for Registry {
 impl Registry {
     pub const fn new() -> Self {
         Self {
-            map: IrqSafeSpinLock::new(BTreeMap::new()),
+            map: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
         }
     }
 
     /// The block holding `slot` of `source`, with the slot's offset in it.
-    fn find(
-        map: &BTreeMap<(IrSource, u32), Block>,
-        source: IrSource,
-        slot: u32,
-    ) -> Option<(u32, Block)> {
-        let (&(s, base), b) = map.range(..=(source, slot)).next_back()?;
+    fn find(map: &[((IrSource, u32), Block)], source: IrSource, slot: u32) -> Option<(u32, Block)> {
+        // Sorted table: the last entry at or below the key, as
+        // the old map's `range(..=key).next_back()`.
+        let &((s, base), ref b) = map
+            .iter()
+            .take_while(|(k, _)| *k <= (source, slot))
+            .last()?;
         (s == source && slot < base + b.count).then_some((base, *b))
+    }
+
+    fn get(map: &[((IrSource, u32), Block)], key: (IrSource, u32)) -> Option<&Block> {
+        map.iter().find(|(k, _)| *k == key).map(|(_, b)| b)
+    }
+
+    fn remove(
+        map: &mut narf_lib::tcb_arena::TcbVec<((IrSource, u32), Block)>,
+        key: (IrSource, u32),
+    ) -> Option<Block> {
+        let at = map.iter().position(|(k, _)| *k == key)?;
+        Some(map.remove(at).1)
     }
 
     /// Entries for `count` slots of `source` from `slot`, written to
@@ -194,11 +212,11 @@ impl Registry {
             return Err(IrError::Unreachable);
         }
         let mut map = self.map.lock();
-        let reuse = match map.get(&(source, slot)) {
+        let reuse = match Self::get(&map, (source, slot)) {
             Some(b) if b.count == count && index.is_none_or(|i| i == b.first.index) => Some(*b),
             Some(b) => {
                 let b = *b;
-                map.remove(&(source, slot));
+                Self::remove(&mut map, (source, slot));
                 chip.free(source, b.first, b.count);
                 None
             }
@@ -210,12 +228,12 @@ impl Registry {
                 // A new block must not overlap another of this source's.
                 let end = slot + count;
                 let clash: alloc::vec::Vec<(u32, Block)> = map
-                    .range((source, 0)..(source, end))
-                    .filter(|(&(_, base), b)| base + b.count > slot)
-                    .map(|(&(_, base), b)| (base, *b))
+                    .iter()
+                    .filter(|((s, base), b)| *s == source && *base < end && base + b.count > slot)
+                    .map(|((_, base), b)| (*base, *b))
                     .collect();
                 for (base, b) in clash {
-                    map.remove(&(source, base));
+                    Self::remove(&mut map, (source, base));
                     chip.free(source, b.first, b.count);
                 }
                 let first = chip.alloc(source, count, index)?;
@@ -224,7 +242,11 @@ impl Registry {
                     count,
                     level: target.level,
                 };
-                map.insert((source, slot), b);
+                let at = map
+                    .iter()
+                    .position(|(k, _)| *k > (source, slot))
+                    .unwrap_or(map.len());
+                map.insert(at, ((source, slot), b));
                 b
             }
         };
@@ -239,7 +261,7 @@ impl Registry {
             };
             chip.write(source, at, &t)?;
         }
-        if let Some(b) = map.get_mut(&(source, slot)) {
+        if let Some((_, b)) = map.iter_mut().find(|(k, _)| *k == (source, slot)) {
             b.level = target.level;
         }
         Ok(block.first)
@@ -279,7 +301,7 @@ impl Registry {
     pub fn release(&self, chip: &dyn IrChip, source: IrSource, slot: u32) {
         let mut map = self.map.lock();
         if let Some((base, b)) = Self::find(&map, source, slot) {
-            map.remove(&(source, base));
+            Self::remove(&mut map, (source, base));
             chip.free(source, b.first, b.count);
         }
     }
@@ -288,11 +310,12 @@ impl Registry {
     pub fn release_source(&self, chip: &dyn IrChip, source: IrSource) {
         let mut map = self.map.lock();
         let keys: alloc::vec::Vec<(IrSource, u32)> = map
-            .range((source, 0)..=(source, u32::MAX))
+            .iter()
+            .filter(|((s, _), _)| *s == source)
             .map(|(k, _)| *k)
             .collect();
         for k in keys {
-            if let Some(b) = map.remove(&k) {
+            if let Some(b) = Self::remove(&mut map, k) {
                 chip.free(source, b.first, b.count);
             }
         }

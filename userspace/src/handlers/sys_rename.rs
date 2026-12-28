@@ -120,9 +120,10 @@ impl RenameSide {
     }
     fn is_dir(&self) -> bool {
         self.subdir.is_some()
-            || self.node.as_ref().is_some_and(|n| {
-                n.stat().mode.file_type == narf_filesystem::FileType::Dir
-            })
+            || self
+                .node
+                .as_ref()
+                .is_some_and(|n| n.stat().mode.file_type == narf_filesystem::FileType::Dir)
     }
     /// This side for Landlock; `path` is what it was probed at.
     pub(super) fn name<'a>(&'a self, path: &'a str) -> crate::landlock::Name<'a> {
@@ -167,9 +168,9 @@ pub(super) fn probe_rename_side(path: &str) -> Option<RenameSide> {
         let node = parent
             .lookup(leaf)
             .or_else(|| probed(poll_blocking(parent.lookup_async(leaf)), &mut failed));
-        let node_is_dir_marker = node.as_ref().is_some_and(|n| {
-            n.stat().mode.file_type == narf_filesystem::FileType::Dir
-        });
+        let node_is_dir_marker = node
+            .as_ref()
+            .is_some_and(|n| n.stat().mode.file_type == narf_filesystem::FileType::Dir);
         let subdir = if node.is_none() || node_is_dir_marker {
             parent
                 .lookup_dir(leaf)

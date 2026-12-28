@@ -14,14 +14,18 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use narf_lib::errno::{EEXIST, ENOENT, EPERM};
+use narf_lib::errno::{EEXIST, ENOENT, ENOMEM, EPERM};
 use narf_scheduler::narf_time::monotonic_ns;
 
-use super::{forget_orphaned_redirects, insert_sorted, key, Fib6, NamespacedRoute, Route, ROUTES};
+use super::{
+    forget_orphaned_redirects, insert_sorted, key, Fib6, NamespacedRoute, Route, ROUTES,
+    ROUTE_MEMORY,
+};
 use crate::fib_rules::{RuleFlow, THIS_HOST};
 use crate::multipath::Keys;
 use crate::netlink_route::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
-use crate::prefix_trie::At;
+use crate::obj_memory::ObjMemory;
+use crate::prefix_trie::{At, Place};
 use crate::route::{refusal, RouteBy, TABLE_MAIN};
 
 /// The routes an RTM_DELROUTE names (`struct fib6_config`).
@@ -73,7 +77,7 @@ fn of_metric(held: &[NamespacedRoute], metric: u32) -> Range<usize> {
 /// siblings of that one go; with nothing to replace it is `ENOENT` unless
 /// NLM_F_CREATE is set too. Without NLM_F_CREATE a route is still added. A
 /// caller that may not change `any_iface` takes no route out of another device
-/// away (`EPERM`).
+/// away (`EPERM`). `ENOMEM` when the memory cgroup of the task has no room for it.
 pub(crate) fn insert_in(
     net_ns_id: u64,
     table: u32,
@@ -83,6 +87,7 @@ pub(crate) fn insert_in(
     nlflags: u16,
     any_iface: bool,
 ) -> Result<(), i32> {
+    let memory = ObjMemory::take(ROUTE_MEMORY, ENOMEM as i32)?;
     let iface = route.iface.clone();
     let linkdown = super::without_carrier(net_ns_id, &iface);
     let routes = ROUTES.of_mut(net_ns_id);
@@ -92,6 +97,7 @@ pub(crate) fn insert_in(
         kind,
         weight,
         linkdown,
+        _memory: memory,
         ..NamespacedRoute::new(net_ns_id, route, false)
     };
     let replace = nlflags & NLM_F_REPLACE != 0;
@@ -426,6 +432,24 @@ impl Group {
         }
     }
 
+    /// The route at `at` of `held` in the table `table`, with the siblings behind
+    /// it. `None` if it is itself one of those of a route in front of it.
+    fn beginning(table: u32, held: &[NamespacedRoute], at: usize) -> Option<Self> {
+        let first = &held[at];
+        let equals = of_metric(held, first.route.metric);
+        let shares = first.shares();
+        if shares && held[equals.start..at].iter().any(NamespacedRoute::shares) {
+            return None;
+        }
+        let end = if shares { equals.end } else { at + 1 };
+        let siblings = held[at..end].iter().filter(|r| !shares || r.shares());
+        Some(Self {
+            table,
+            kind: first.kind,
+            routes: siblings.map(Sibling::of).collect(),
+        })
+    }
+
     /// `route` alone.
     pub(crate) fn of_one(table: u32, kind: u8, route: Route) -> Self {
         let alone = Sibling {
@@ -441,41 +465,59 @@ impl Group {
     }
 }
 
-/// Every route as rtnetlink shows them: siblings together, the others each for
-/// itself, in the order of [`super::list_all`].
+/// Every route as [`groups_from`] gives them.
+#[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn list_groups_in(net_ns_id: u64) -> Vec<Group> {
-    let tables = ROUTES.of(net_ns_id);
-    let tables = tables.lock();
     let mut groups = Vec::new();
-    for (id, table) in tables.all() {
-        groups_of(id, table, &mut groups);
+    let mut next = Some(Place::start_of(0));
+    while let Some(place) = next {
+        let (more, behind) = groups_from(net_ns_id, place, None);
+        groups.extend(more.into_iter().map(|(_, group)| group));
+        next = behind;
     }
-    groups.into_iter().map(|(_, group)| group).collect()
+    groups
 }
 
-/// Add the routes of `table`, with whether they have siblings.
-fn groups_of(id: u32, table: &Fib6, groups: &mut Vec<(bool, Group)>) {
-    let start = groups.len();
-    for r in table.inner_first() {
-        let shares = r.shares();
-        let sibling = Sibling::of(r);
-        // Routes of one prefix are listed one after the other, by metric.
-        let group = groups[start..].iter_mut().rev().take_while(|(_, group)| {
-            let first = &group.routes[0].route;
-            first.prefix == r.route.prefix
-                && first.prefix_len == r.route.prefix_len
-                && first.metric == r.route.metric
-        });
-        match group.filter(|(other, _)| shares && *other).last() {
-            Some((_, group)) => group.routes.push(sibling),
-            None => groups.push((
-                shares,
-                Group {
-                    table: id,
-                    kind: r.kind,
-                    routes: alloc::vec![sibling],
-                },
-            )),
-        }
+/// The next few routes of `net_ns_id` from `place` on, of all tables or of `only`
+/// one, as rtnetlink shows them: siblings together, the others each for itself, in
+/// the order of [`super::list_all`]. Each comes with the place behind it. Then the
+/// place to go on from; `None` behind the last (`fib6_dump_table`).
+pub(crate) fn groups_from(
+    net_ns_id: u64,
+    mut place: Place,
+    only: Option<u32>,
+) -> (Vec<(Place, Group)>, Option<Place>) {
+    /// So many groups are taken, and routes and tables looked at, with the lock
+    /// held.
+    const TAKEN: usize = 32;
+    const LOOKED_AT: usize = 256;
+    let tables = ROUTES.of(net_ns_id);
+    let tables = tables.lock();
+    let mut taken = Vec::with_capacity(TAKEN);
+    let mut looked_at = 0;
+    if let Some(only) = only.filter(|only| *only != place.table) {
+        place = Place::start_of(only);
     }
+    for (id, table) in tables.all() {
+        if id < place.table || only.is_some_and(|only| only != id) {
+            continue;
+        }
+        if id != place.table {
+            place = Place::start_of(id);
+        }
+        let mut walk = table.inner_first_from(place);
+        while walk.next().is_some() {
+            if taken.len() == TAKEN || looked_at >= LOOKED_AT {
+                return (taken, Some(place));
+            }
+            looked_at += 1;
+            place = walk.place(id);
+            let (node, at) = walk.at();
+            if let Some(group) = Group::beginning(id, table.items(node), at) {
+                taken.push((place, group));
+            }
+        }
+        looked_at += 1;
+    }
+    (taken, None)
 }

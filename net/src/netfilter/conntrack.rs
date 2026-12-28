@@ -25,7 +25,8 @@
 //! reply), so lookup from either side finds the same entry — matches
 //! `__nf_conntrack_find()` in `net/netfilter/nf_conntrack_core.c:790`.
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use crate::tcb_map::TcbMap;
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -337,11 +338,11 @@ struct Flows<A> {
     count: Count,
     /// Tuple → Entry id. Both `original` and `reply` tuples are keyed
     /// to the same id so a lookup from either side finds the flow.
-    by_tuple: BTreeMap<Tuple<A>, u64>,
+    by_tuple: TcbMap<Tuple<A>, u64>,
     /// Entry storage, oldest flow first.
-    by_id: BTreeMap<u64, Flow<A>>,
+    by_id: TcbMap<u64, Flow<A>>,
     /// The ids of the flows whose source is translated (`nf_nat_bysource`).
-    by_source: BTreeSet<(Source<A>, u64)>,
+    by_source: TcbMap<(Source<A>, u64), ()>,
     /// Where the next [`Self::sweep`] begins.
     cursor: u64,
 }
@@ -390,9 +391,9 @@ impl<A: Address> Flows<A> {
     const fn new(count: Count) -> Self {
         Self {
             count,
-            by_tuple: BTreeMap::new(),
-            by_id: BTreeMap::new(),
-            by_source: BTreeSet::new(),
+            by_tuple: TcbMap::new(),
+            by_id: TcbMap::new(),
+            by_source: TcbMap::new(),
             cursor: 0,
         }
     }
@@ -539,12 +540,13 @@ impl<A: Address> Conntrack<A> {
     /// the source of `original` leaves `address` from.
     pub(super) fn port_of_source(&self, original: &Tuple<A>, address: A) -> Option<u16> {
         let source = source(original);
-        let flows = self.flows.lock();
+        let guard = self.flows.lock();
+        let flows = &*guard;
         flows
             .by_source
             .range((source, 0)..=(source, u64::MAX))
             .take(SWEEP)
-            .find_map(|(_, id)| {
+            .find_map(|((_, id), _)| {
                 let (_, reply) = tuples(flows.by_id.get(id)?);
                 (reply.dst_ip == address).then_some(reply.dst_port)
             })
@@ -689,7 +691,7 @@ impl<A: Address> Conntrack<A> {
         flows.by_tuple.insert(original, id);
         flows.by_tuple.insert(reply, id);
         if reply != original.invert() {
-            flows.by_source.insert((source(&original), id));
+            flows.by_source.insert((source(&original), id), ());
         }
         flows.by_id.insert(id, flow.clone());
         Ok(())

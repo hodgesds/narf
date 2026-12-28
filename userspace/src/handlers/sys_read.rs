@@ -404,7 +404,11 @@ fn vfs_read(ctx: &mut dyn TrapContext) {
             }
             let status_flags = endpoint.status_flags;
             let context = handler_sys_ioctl::DeviceIoctlContext::new(status_flags);
-            match io.read_user(user_ptr, count, &context) {
+            match narf_filesystem::ioctl_domain::scope_user_io(
+                endpoint.ops.ioctl_domain(),
+                &context,
+                |context| io.read_user(user_ptr, count, context),
+            ) {
                 Ok(read) => {
                     if read != 0 {
                         endpoint.accessed();

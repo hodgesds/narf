@@ -18,8 +18,6 @@
 //! function enables its upstream bridges once (`pci_enable_bridge`), and a
 //! bridge's reference is never dropped by its children.
 
-use alloc::vec::Vec;
-
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::addr::BusAddr;
@@ -39,7 +37,8 @@ struct EnableState {
     bridge: bool,
 }
 
-static STATE: IrqSafeSpinLock<Vec<EnableState>> = IrqSafeSpinLock::new(Vec::new());
+static STATE: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<EnableState>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 fn update(addr: BusAddr, f: impl FnOnce(&mut EnableState)) {
     let mut g = STATE.lock();

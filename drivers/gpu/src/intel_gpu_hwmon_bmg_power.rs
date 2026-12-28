@@ -18,7 +18,7 @@ use super::{
 use alloc::{format, string::String};
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 #[derive(Clone, Copy, Debug)]
 enum Channel {
@@ -171,7 +171,7 @@ struct State {
 pub(super) struct Power {
     channel: Channel,
     admission: AtomicU64,
-    state: IrqSafeSpinLock<State>,
+    state: SharedRegistryLock<State>,
 }
 impl Power {
     pub(super) fn new() -> Self {
@@ -184,7 +184,7 @@ impl Power {
         Self {
             channel,
             admission: AtomicU64::new(0),
-            state: IrqSafeSpinLock::new(State {
+            state: SharedRegistryLock::new(State {
                 epoch: 0,
                 next: 1,
                 boot: [None; 2],

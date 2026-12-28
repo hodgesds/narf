@@ -35,9 +35,9 @@ pub fn discover() -> bool {
 pub fn discover_blob(blob: &[u8]) -> bool {
     let mut found = false;
     narf_firmware_fdt::for_each_compatible(blob, "arm,smmu-v3", |_path, props, parent_cells| {
-        if found {
-            return;
-        }
+        // Every unit is registered (fail-closed blocking programs
+        // all of them); the backend drives the first.
+
         let mut reg = None;
         let mut disabled = false;
         for (name, value) in props {

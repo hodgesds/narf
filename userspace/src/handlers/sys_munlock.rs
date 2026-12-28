@@ -50,9 +50,7 @@ pub(crate) fn sys_munlock(ctx: &mut dyn TrapContext) {
         Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
         // Linux munlock(2): EINVAL for an out-of-range request, else ENOMEM for
         // a range that spans an unmapped hole.
-        Err(narf_memory::AddressSpaceError::OutOfRange) => {
-            ctx.set_return(errno_ret(EINVAL))
-        }
+        Err(narf_memory::AddressSpaceError::OutOfRange) => ctx.set_return(errno_ret(EINVAL)),
         Err(_) => ctx.set_return(errno_ret(ENOMEM)),
     }
 }

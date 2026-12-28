@@ -3,7 +3,6 @@
 // Linux kernel credits: see LICENSES.md.
 
 use super::*;
-use alloc::vec;
 use narf_aml::Value;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -36,10 +35,12 @@ impl Dsm for Fake {
     fn call(&mut self, uuid: [u8; 16], revision: u64, function: u32) -> Option<Value> {
         if function == 0 {
             let (_, mask) = self.masks.iter().find(|(u, _)| *u == uuid)?;
-            return mask.clone().map(Value::Buffer);
+            return mask
+                .as_deref()
+                .map(|m| Value::Buffer(narf_aml::shared_bytes(m)));
         }
         self.calls.push((name(uuid), revision, function));
-        Some(Value::Buffer(vec![0]))
+        Some(Value::Buffer(narf_aml::shared_vec_of([0])))
     }
 }
 

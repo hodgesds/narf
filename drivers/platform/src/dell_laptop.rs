@@ -279,7 +279,11 @@ pub fn smbios_wmi_invoke(cmd: &DellSmbiosCmd) -> Result<[u32; 4], i32> {
     input.try_reserve_exact(len).map_err(|_| ENOMEM)?;
     input.extend_from_slice(&cmd.encode());
     input.resize(len, 0);
-    match narf_aml::wmi::invoke_method(&guid, 1, &[narf_aml::Value::Buffer(input)]) {
+    match narf_aml::wmi::invoke_method(
+        &guid,
+        1,
+        &[narf_aml::Value::Buffer(narf_aml::shared_bytes(&input))],
+    ) {
         Ok(narf_aml::Value::Buffer(b)) if b.len() >= len => {
             let std: &[u8; CALLING_BUFFER_LEN] =
                 b[..CALLING_BUFFER_LEN].try_into().map_err(|_| ENODATA)?;

@@ -353,7 +353,9 @@ impl Interrupts {
         }));
         mask(&mut shared.lock().mmio);
         let cookie = (&*shared as *const IrqSafeSpinLock<Shared>) as u64;
-        narf_interrupts::dispatch::install_handler_named(vector, "iwlwifi", cookie, handler);
+        narf_interrupts::dispatch::install_handler_named_domain(
+            vector, "iwlwifi", cookie, handler, 9,
+        );
         let mut this = Self {
             cap: *cap,
             table,

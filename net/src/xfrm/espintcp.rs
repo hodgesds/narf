@@ -38,7 +38,8 @@
 //! messages and pushes pending output (Linux's `strparser` data-ready
 //! and the `write_space` work).
 
-use alloc::collections::{BTreeMap, VecDeque};
+use crate::tcb_map::TcbMap;
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -92,7 +93,7 @@ struct Ctx {
     out_queue: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
 }
 
-static CTXS: IrqSafeSpinLock<BTreeMap<u32, Arc<Ctx>>> = IrqSafeSpinLock::new(BTreeMap::new());
+static CTXS: IrqSafeSpinLock<TcbMap<u32, Arc<Ctx>>> = IrqSafeSpinLock::new(TcbMap::new());
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether any connection is attached (one load on the TCP receive path).
@@ -182,7 +183,10 @@ pub fn after_segment(tcb: u32, dif: u32) {
 /// `espintcp_parse` / `espintcp_rcv`); ESP messages are returned in
 /// `esp` for the caller to feed to xfrm without the parser's lock.
 fn drain(n: &NetXfrm, c: &Ctx, r: &mut Rx, esp: &mut Vec<Vec<u8>>) {
-    let mut chunk = [0u8; 2048];
+    // Heap, not stack: `drain` inlines into `after_segment`, which sits
+    // on the worst direct-call path (frame-worst-path.txt); a 2 KiB
+    // stack chunk there is 2 KiB of that path.
+    let mut chunk = alloc::vec![0u8; 2048];
     while !r.stopped {
         match crate::tcp::core::recv_errno(c.tcb, &mut chunk) {
             Ok(0) => {

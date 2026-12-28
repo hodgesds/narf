@@ -122,7 +122,7 @@ fn exec_band(
     ring: u64,
     now: u64,
     band: u32,
-) -> Arc<UserContext> {
+) -> narf_lib::tcb_arena::TcbArc<UserContext> {
     file.gem
         .object(handles[1])
         .unwrap()
@@ -372,7 +372,7 @@ fn smoke_i915_priority_raise_reaches_the_registered_job_through_the_next_request
     assert!(second.as_mut().poll(&mut cx).is_pending());
     assert_eq!(mailbox.pending.lock().len(), 1);
     let (same, fence) = mailbox.accept(&mut gt, 20_000_200);
-    assert!(Arc::ptr_eq(&same, &context));
+    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(&same, &context));
     assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(Some(Ok(0))));
     run_band(&mut gt, &w, &fence, 20_000_201, 1);
     // The third registers at its own NORMAL3.

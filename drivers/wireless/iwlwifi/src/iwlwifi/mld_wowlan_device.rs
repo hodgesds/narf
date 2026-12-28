@@ -196,7 +196,7 @@ impl Device {
                 hardware,
                 connection,
                 ..
-            } = &mut *state;
+            } = state.as_mut();
             let connection = connection.as_mut().unwrap();
             crate::future_heap::build(|| {
                 connection.wowlan_suspend(hardware, &wake, &api, external.as_deref(), self.mac)
@@ -244,7 +244,7 @@ impl Device {
                 hardware,
                 connection,
                 ..
-            } = &mut *state;
+            } = state.as_mut();
             match (api, handoff, connection.as_mut()) {
                 (Some(api), Some(handoff), Some(connection)) => {
                     crate::future_heap::build(|| connection.wowlan_resume(hardware, &api, handoff))

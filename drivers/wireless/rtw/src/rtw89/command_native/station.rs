@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
 // SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 // Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Adapters borrowing the one retained Native. No diagnostic rings or IO clone.
@@ -725,7 +727,9 @@ unsafe impl packet::Port for Access<'_> {
         .map_err(|_| packet::Error::Access)?
     }
     fn allocate(&mut self, length: usize) -> Result<DmaBuffer, packet::Error> {
-        alloc_coherent_masked(length, DomainId::DRIVER_0, DEVICE_DMA_MASK)
+        narf_bus::dma::configure_masked(&self.native.device, DEVICE_DMA_MASK)
+            .map_err(|_| packet::Error::Memory)?
+            .alloc_coherent(length, DomainId::DRIVER_0)
             .map_err(|_| packet::Error::Memory)
     }
     fn receive(&mut self) -> Result<packet::RxStep, packet::Error> {
@@ -901,12 +905,15 @@ impl Native {
             }
         }
         let header = command_queue::descriptor(self.chip, kind, bytes.len())?;
-        let packet = alloc_coherent_masked(
-            header.len() + bytes.len(),
-            DomainId::DRIVER_0,
-            DEVICE_DMA_MASK,
-        )
-        .map_err(|_| Error::NoMemory)?;
+        let dma = narf_bus::dma::configure_masked(&self.device, DEVICE_DMA_MASK)
+            .map_err(|_| Error::NoMemory)?;
+        let packet = dma
+            .alloc_coherent_masked(
+                header.len() + bytes.len(),
+                DomainId::DRIVER_0,
+                DEVICE_DMA_MASK,
+            )
+            .map_err(|_| Error::NoMemory)?;
         let bd = command_queue::txbd(packet.dma_addr().raw(), header.len() + bytes.len())?;
         let ring = self.ring.as_ref().ok_or(Error::Terminal)?;
         let calibration = &self.calibration;

@@ -361,7 +361,7 @@ impl Adapter {
 
     /// Ask unit 0 of `target` what it is. `Err`: how that went wrong.
     pub(crate) fn inquire(&self, target: u32) -> Result<LongInquiry, HostStatus> {
-        let buf = narf_io::dma_alloc_coherent(&self.dma, 256, DomainId::DRIVER_0)
+        let buf = narf_io::dma_alloc_coherent(&self.dma, 256, DomainId::DRIVER_1)
             .map_err(|_| HostStatus::Error)?;
         let buf = Arc::new(buf);
         let ask = |len: u8| {

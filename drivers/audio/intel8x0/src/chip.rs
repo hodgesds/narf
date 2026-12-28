@@ -6,8 +6,9 @@
 //   intel8x0_measure_ac97_clock, power management) (GPL-2.0-or-later)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v6.8/sound/pci/intel8x0.c
 // Modified 2026-12-24: rewritten in Rust, with the position taken from the
+// Modified 2026-12-26: retain requester-scoped DMA contexts for audio rings.
 // descriptor in use rather than from counted interrupts.
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
 
 //! The streams and the codecs of one controller.
 //!
@@ -579,7 +580,7 @@ impl Chip {
             period_size: 4096,
             periods: 2,
         };
-        let Ok(mut ring) = Ring::allocate(params, u64::from(u32::MAX)) else {
+        let Ok(mut ring) = Ring::allocate_for(&self.regs.dma, params, u64::from(u32::MAX)) else {
             return;
         };
         ring.noncoherent = self.uncached;
@@ -758,6 +759,9 @@ impl Dma {
 }
 
 impl Engine for Chip {
+    fn dma(&self) -> narf_io::DmaDevice {
+        self.regs.dma.clone()
+    }
     fn stream(&self, index: usize) -> &IrqSafeSpinLock<Stream> {
         &self.streams[index]
     }

@@ -56,7 +56,6 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -219,9 +218,9 @@ fn decode_aml_node(
             let bytes = &payload[off..end];
             if tag == AML_TAG_STRING {
                 let s = core::str::from_utf8(bytes).map_err(|_| -22)?;
-                Ok((narf_aml::Value::String(String::from(s)), 1))
+                Ok((narf_aml::Value::String(narf_aml::SharedString::from(s)), 1))
             } else {
-                Ok((narf_aml::Value::Buffer(bytes.to_vec()), 1))
+                Ok((narf_aml::Value::Buffer(narf_aml::shared_bytes(bytes)), 1))
             }
         }
         AML_TAG_PACKAGE => {
@@ -229,7 +228,7 @@ fn decode_aml_node(
             if len != 0 || count > AML_MAX_NODES {
                 return Err(-22);
             }
-            let mut children = Vec::new();
+            let mut children = narf_aml::shared_vec();
             let mut consumed = 1usize;
             for _ in 0..count {
                 if pos + consumed >= quads.len() / AML_QUAD_LEN {
@@ -430,12 +429,12 @@ pub fn aml_errno(e: narf_aml::AmlError) -> i32 {
 /// device paths its probe has claimed.
 struct AcpiDriverEntry {
     owner: u64,
-    name: String,
-    hids: Vec<String>,
+    name: narf_lib::tcb_arena::TcbString,
+    hids: narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbString>,
     probe: usize,
     remove: usize,
     cookie: u64,
-    claimed: Vec<String>,
+    claimed: narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbString>,
 }
 
 impl core::fmt::Debug for AcpiDriverEntry {
@@ -449,7 +448,8 @@ impl core::fmt::Debug for AcpiDriverEntry {
     }
 }
 
-static ACPI_DRIVERS: IrqSafeSpinLock<Vec<AcpiDriverEntry>> = IrqSafeSpinLock::new(Vec::new());
+static ACPI_DRIVERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<AcpiDriverEntry>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Maximum HIDs in one driver's table (Linux `acpi_device_id` tables
 /// are small; the ThinkPad driver passes three).
@@ -500,12 +500,15 @@ pub fn register_acpi_driver(
         }
         g.push(AcpiDriverEntry {
             owner,
-            name: String::from(name),
-            hids,
+            name: narf_lib::tcb_arena::TcbString::copy_from_str(name),
+            hids: hids
+                .iter()
+                .map(|h| narf_lib::tcb_arena::TcbString::copy_from_str(h))
+                .collect(),
             probe,
             remove,
             cookie,
-            claimed: Vec::new(),
+            claimed: narf_lib::tcb_arena::TcbVec::new(),
         });
     }
     rematch_acpi_driver(owner);
@@ -531,7 +534,7 @@ fn rematch_acpi_driver(owner: u64) {
     for hid in &hids {
         for node in narf_aml::find_all_devices_by_hid(hid) {
             if !paths.iter().any(|p| p == &node.path) {
-                paths.push(node.path);
+                paths.push(node.path.to_string());
             }
         }
     }
@@ -551,8 +554,9 @@ fn rematch_acpi_driver(owner: u64) {
         if rc == 0 {
             let mut g = ACPI_DRIVERS.lock();
             if let Some(e) = g.iter_mut().find(|e| e.owner == owner) {
-                if !e.claimed.iter().any(|p| p == &path) {
-                    e.claimed.push(path);
+                if !e.claimed.iter().any(|p| p.as_str() == path.as_str()) {
+                    e.claimed
+                        .push(narf_lib::tcb_arena::TcbString::copy_from_str(&path));
                 }
             }
             // If the entry is gone (concurrent unregister), the claim
@@ -620,7 +624,7 @@ pub fn unregister_module_acpi_drivers(owner: u64) {
 /// One module notify subscription.
 struct NotifyShimEntry {
     owner: u64,
-    path: String,
+    path: narf_lib::tcb_arena::TcbString,
     handler: usize,
     cookie: u64,
 }
@@ -634,7 +638,8 @@ impl core::fmt::Debug for NotifyShimEntry {
     }
 }
 
-static NOTIFY_SHIMS: IrqSafeSpinLock<Vec<NotifyShimEntry>> = IrqSafeSpinLock::new(Vec::new());
+static NOTIFY_SHIMS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<NotifyShimEntry>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// The single core-side handler for every module notify path. Looks
 /// up the path's module entries and delivers the notify to each
@@ -677,14 +682,18 @@ pub fn register_notify_shim(owner: u64, path: &str, handler: usize, cookie: u64)
         let first_for_path = !g.iter().any(|e| e.path == path);
         g.push(NotifyShimEntry {
             owner,
-            path: String::from(path),
+            path: narf_lib::tcb_arena::TcbString::copy_from_str(path),
             handler,
             cookie,
         });
         first_for_path
     };
     if register_core_shim {
-        narf_aml::sync::register_notify_handler(path, kabi_notify_shim);
+        narf_aml::sync::register_notify_handler_in_domain(
+            path,
+            kabi_notify_shim,
+            narf_lib::id::DomainId::FRAME,
+        );
     }
     0
 }
@@ -723,8 +732,11 @@ pub fn unregister_module_notify_shims(owner: u64) {
         let mut removed = Vec::new();
         g.retain(|e| {
             if e.owner == owner {
-                if !removed.iter().any(|p: &String| p == &e.path) {
-                    removed.push(e.path.clone());
+                if !removed
+                    .iter()
+                    .any(|p: &String| p.as_str() == e.path.as_str())
+                {
+                    removed.push(String::from(e.path.as_str()));
                 }
                 false
             } else {
@@ -734,7 +746,10 @@ pub fn unregister_module_notify_shims(owner: u64) {
         removed
     };
     for path in removed_paths {
-        let still_used = NOTIFY_SHIMS.lock().iter().any(|e| e.path == path);
+        let still_used = NOTIFY_SHIMS
+            .lock()
+            .iter()
+            .any(|e| e.path.as_str() == path.as_str());
         if !still_used {
             narf_aml::sync::unregister_notify_handler(&path, kabi_notify_shim);
         }
@@ -779,8 +794,8 @@ impl core::fmt::Debug for FixedEventEntry {
 }
 
 /// Live module subscriptions; unallocated until the first subscribe.
-static FIXED_EVENT_ENTRIES: IrqSafeSpinLock<Vec<FixedEventEntry>> =
-    IrqSafeSpinLock::new(Vec::new());
+static FIXED_EVENT_ENTRIES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<FixedEventEntry>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Next generation. Monotonic, never reused; 0 is never minted.
 static NEXT_FIXED_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -913,7 +928,7 @@ pub fn unregister_module_fixed_event_subscribers(owner: u64) {
 /// through the module's callbacks under the gate; the core never
 /// touches module text directly.
 pub struct ModuleLedShim {
-    name: String,
+    name: narf_lib::tcb_arena::TcbString,
     max_brightness: u32,
     owner: u64,
     set_brightness: usize,
@@ -1016,8 +1031,8 @@ impl narf_drivers_leds::LedDevice for ModuleLedShim {
 /// and trigger in the core; only the computed per-channel levels
 /// cross into module text.
 pub struct ModuleMcShim {
-    name: String,
-    channels: Vec<narf_drivers_leds::LedColor>,
+    name: narf_lib::tcb_arena::TcbString,
+    channels: narf_lib::tcb_arena::TcbVec<narf_drivers_leds::LedColor>,
     max_brightness: u32,
     owner: u64,
     set_channels: usize,
@@ -1068,11 +1083,12 @@ impl narf_drivers_leds::MulticolorLed for ModuleMcShim {
 /// Live. Single-color and multicolor LEDs share it.
 struct LedOwnerEntry {
     owner: u64,
-    name: String,
+    name: narf_lib::tcb_arena::TcbString,
     shim: Arc<dyn narf_drivers_leds::LedDevice>,
 }
 
-static LED_OWNERS: IrqSafeSpinLock<Vec<LedOwnerEntry>> = IrqSafeSpinLock::new(Vec::new());
+static LED_OWNERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<LedOwnerEntry>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register a module LED: build the shim, publish it with the LED
 /// class (same-name replacement follows the class rule), record
@@ -1100,7 +1116,7 @@ pub fn register_module_led(
     default_trigger: Option<&str>,
 ) -> i32 {
     let shim = Arc::new(ModuleLedShim {
-        name: String::from(name),
+        name: narf_lib::tcb_arena::TcbString::copy_from_str(name),
         max_brightness,
         owner,
         set_brightness,
@@ -1132,7 +1148,7 @@ fn record_led_owner(owner: u64, name: &str, shim: Arc<dyn narf_drivers_leds::Led
     } else {
         g.push(LedOwnerEntry {
             owner,
-            name: String::from(name),
+            name: narf_lib::tcb_arena::TcbString::copy_from_str(name),
             shim,
         });
     }
@@ -1165,7 +1181,8 @@ pub fn register_module_multicolor_led(
     cookie: u64,
     default_trigger: Option<&str>,
 ) -> i32 {
-    let mut channels = Vec::with_capacity(colors.len());
+    let mut channels = narf_lib::tcb_arena::TcbVec::new();
+    channels.reserve(colors.len());
     for &id in colors {
         let Some(color) = narf_drivers_leds::LedColor::from_id(id) else {
             return -22;
@@ -1179,7 +1196,7 @@ pub fn register_module_multicolor_led(
         return -16; // -EBUSY: another module owns this LED name.
     }
     let hw = Arc::new(ModuleMcShim {
-        name: String::from(name),
+        name: narf_lib::tcb_arena::TcbString::copy_from_str(name),
         channels,
         max_brightness,
         owner,
@@ -1236,7 +1253,7 @@ pub fn unregister_module_leds(owner: u64) {
         let mut names = Vec::new();
         g.retain(|e| {
             if e.owner == owner {
-                names.push(e.name.clone());
+                names.push(String::from(e.name.as_str()));
                 false
             } else {
                 true
@@ -1376,7 +1393,9 @@ pub fn led_activity(source: u32, index: u32) -> u64 {
 /// (owner → trigger name) records for the backstop. The LED core
 /// owns the (name → closure) registry; this crate only tracks who
 /// registered what.
-static TRIGGER_OWNERS: IrqSafeSpinLock<Vec<(u64, String)>> = IrqSafeSpinLock::new(Vec::new());
+static TRIGGER_OWNERS: IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<(u64, narf_lib::tcb_arena::TcbString)>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register a module trigger: wrap the module's `compute` callback
 /// in a gate-crossing closure and hand it to the LED core. The
@@ -1400,8 +1419,8 @@ pub fn register_module_trigger(owner: u64, name: &str, compute: usize, cookie: u
     match narf_drivers_leds::triggers::register_module_trigger(name, closure) {
         Ok(_handle) => {
             let mut g = TRIGGER_OWNERS.lock();
-            if !g.iter().any(|(o, n)| *o == owner && n == name) {
-                g.push((owner, String::from(name)));
+            if !g.iter().any(|(o, n)| *o == owner && n.as_str() == name) {
+                g.push((owner, narf_lib::tcb_arena::TcbString::copy_from_str(name)));
             }
             0
         }
@@ -1470,8 +1489,8 @@ pub fn register_module_trigger_attrs(
     ) {
         Ok(_handle) => {
             let mut g = TRIGGER_OWNERS.lock();
-            if !g.iter().any(|(o, n)| *o == owner && n == name) {
-                g.push((owner, String::from(name)));
+            if !g.iter().any(|(o, n)| *o == owner && n.as_str() == name) {
+                g.push((owner, narf_lib::tcb_arena::TcbString::copy_from_str(name)));
             }
             0
         }
@@ -1486,8 +1505,8 @@ pub fn register_module_trigger_attrs(
 pub fn unregister_module_trigger(owner: u64, name: &str) -> i32 {
     {
         let g = TRIGGER_OWNERS.lock();
-        if !g.iter().any(|(o, n)| *o == owner && n == name) {
-            return if g.iter().any(|(_, n)| n == name) {
+        if !g.iter().any(|(o, n)| *o == owner && n.as_str() == name) {
+            return if g.iter().any(|(_, n)| n.as_str() == name) {
                 -16 // -EBUSY: another module owns this trigger.
             } else {
                 -19 // -ENODEV
@@ -1498,7 +1517,7 @@ pub fn unregister_module_trigger(owner: u64, name: &str) -> i32 {
         Ok(()) => {
             TRIGGER_OWNERS
                 .lock()
-                .retain(|(o, n)| !(*o == owner && n == name));
+                .retain(|(o, n)| !(*o == owner && n.as_str() == name));
             0
         }
         Err(errno) => errno,
@@ -1515,7 +1534,7 @@ pub fn unregister_module_triggers(owner: u64) {
         let mut names = Vec::new();
         g.retain(|(o, n)| {
             if *o == owner {
-                names.push(n.clone());
+                names.push(String::from(n.as_str()));
                 false
             } else {
                 true
@@ -1562,11 +1581,11 @@ fn smoke_kabi_platform_quad_round_trip() -> TestResult {
         _ => return TestResult::Fail("Integer result must round-trip"),
     }
     // String + Buffer + nested Package.
-    let v = narf_aml::Value::Package(vec![
-        narf_aml::Value::String(String::from("MLCS")),
-        narf_aml::Value::Buffer(vec![1, 2, 3]),
-        narf_aml::Value::Package(vec![narf_aml::Value::Integer(7)]),
-    ]);
+    let v = narf_aml::Value::Package(narf_aml::shared_vec_of([
+        narf_aml::Value::String(narf_aml::SharedString::from("MLCS")),
+        narf_aml::Value::Buffer(narf_aml::shared_bytes(&[1, 2, 3])),
+        narf_aml::Value::Package(narf_aml::shared_vec_of([narf_aml::Value::Integer(7)])),
+    ]));
     let need = encoded_aml_len(&v);
     // 5 quads (package + 3 children + 1 grandchild) + 4 + 3 payload bytes.
     if need != 5 * AML_QUAD_LEN + 7 {

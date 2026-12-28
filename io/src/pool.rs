@@ -27,11 +27,11 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::{alloc_coherent, DmaBuffer};
 
@@ -51,7 +51,7 @@ pub struct DmaPoolStats {
 /// queue pairs serializes their completion paths and does not scale.
 #[derive(Debug)]
 pub struct DmaPool {
-    free: IrqSafeSpinLock<Vec<DmaBuffer>>,
+    free: IrqSafeSpinLock<TcbVec<DmaBuffer>>,
     buf_len: usize,
     domain: DomainId,
     /// The device fresh buffers are allocated for (`dma_alloc_coherent(dev,
@@ -69,7 +69,7 @@ impl DmaPool {
     /// can hold one in a `static` and fill it lazily on first `acquire`.
     pub const fn new(buf_len: usize, domain: DomainId, cap: usize) -> Self {
         Self {
-            free: IrqSafeSpinLock::new(Vec::new()),
+            free: IrqSafeSpinLock::new(TcbVec::new()),
             buf_len,
             domain,
             dev: None,
@@ -109,6 +109,20 @@ impl DmaPool {
         self.buf_len
     }
 
+    /// The requester used for both fresh allocations and recycled buffers.
+    pub fn device(&self) -> Option<&crate::DmaDevice> {
+        self.dev.as_ref()
+    }
+
+    fn accepts(&self, buffer: &DmaBuffer) -> bool {
+        buffer.len() >= self.buf_len
+            && buffer.domain() == self.domain
+            && match &self.dev {
+                Some(device) => device.can_access_buffer(buffer),
+                None => crate::iommu::mode().identity_dma_allowed(),
+            }
+    }
+
     /// Number of recycled buffers currently parked in the free-list.
     pub fn available(&self) -> usize {
         self.free.lock().len()
@@ -124,17 +138,15 @@ impl DmaPool {
             return true;
         }
 
-        let mut replacement = Vec::new();
-        if replacement.try_reserve_exact(self.cap).is_err() {
-            return false;
-        }
+        let mut replacement = TcbVec::new();
+        replacement.reserve(self.cap);
 
         let mut free = self.free.lock();
         if free.capacity() >= self.cap {
             return true;
         }
         debug_assert!(free.len() <= self.cap);
-        replacement.extend(free.drain(..));
+        replacement.append(&mut free);
         *free = replacement;
         true
     }
@@ -189,7 +201,7 @@ impl DmaPool {
     /// wrong-sized buffer. This function never grows the free-list.
     pub fn release(&self, buf: DmaBuffer) {
         let mut buf = Some(buf);
-        if buf.as_ref().is_some_and(|buf| buf.len() < self.buf_len) {
+        if buf.as_ref().is_some_and(|buf| !self.accepts(buf)) {
             self.recycle_drops.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -220,10 +232,7 @@ impl DmaPool {
                 let Some(buf) = slot.as_ref() else {
                     continue;
                 };
-                if buf.len() < self.buf_len
-                    || free.len() >= self.cap
-                    || free.len() >= free.capacity()
-                {
+                if !self.accepts(buf) || free.len() >= self.cap || free.len() >= free.capacity() {
                     continue;
                 }
                 // `take` moves ownership into the already-reserved Vec.

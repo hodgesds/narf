@@ -24,15 +24,14 @@
 //! (`install_proc_hooks`); without the hooks installed, /proc/[pid]
 //! lookups return NotFound and /proc/self resolves to pid 0.
 
+use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
-
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// Thread ids of a thread group, for `/proc/<pid>/task/`.
@@ -1805,7 +1804,7 @@ pub trait ProcFile: Send + Sync + core::fmt::Debug {
 /// directory containing more nodes.
 pub(crate) enum ProcNode {
     File(Arc<dyn ProcFile>),
-    Dir(BTreeMap<String, ProcNode>),
+    Dir(TcbMap<ArenaString, ProcNode>),
 }
 
 impl core::fmt::Debug for ProcNode {
@@ -1817,7 +1816,7 @@ impl core::fmt::Debug for ProcNode {
     }
 }
 
-pub(crate) static REGISTRY: IrqSafeSpinLock<Option<BTreeMap<String, ProcNode>>> =
+pub(crate) static REGISTRY: IrqSafeSpinLock<Option<TcbMap<ArenaString, ProcNode>>> =
     IrqSafeSpinLock::new(None);
 
 /// Register a procfs file at `path` (relative to `/proc`, e.g.
@@ -1835,12 +1834,12 @@ pub fn register_proc(path: &str, file: Arc<dyn ProcFile>) {
     }
     let components: Vec<&str> = path.split('/').collect();
     let mut g = REGISTRY.lock();
-    let root = g.get_or_insert_with(BTreeMap::new);
+    let root = g.get_or_insert_with(TcbMap::new);
     insert_into(root, &components, file);
 }
 
 fn insert_into(
-    mut map: &mut BTreeMap<String, ProcNode>,
+    mut map: &mut TcbMap<ArenaString, ProcNode>,
     components: &[&str],
     file: Arc<dyn ProcFile>,
 ) {
@@ -1848,22 +1847,22 @@ fn insert_into(
         return;
     };
     for dir in dirs {
-        let entry = map
-            .entry(String::from(*dir))
-            .or_insert_with(|| ProcNode::Dir(BTreeMap::new()));
+        let entry = map.get_or_insert_with(ArenaString::copy_from_str(dir), || {
+            ProcNode::Dir(TcbMap::new())
+        });
         // Hard cutover: if the slot was a file, replace it with
         // a directory holding the new path. Loses the old file,
         // matches Linux behaviour where a registration would
         // simply fail with -EEXIST today.
         if let ProcNode::File(_) = entry {
-            *entry = ProcNode::Dir(BTreeMap::new());
+            *entry = ProcNode::Dir(TcbMap::new());
         }
         let ProcNode::Dir(child_map) = entry else {
             return;
         };
         map = child_map;
     }
-    map.insert(String::from(*name), ProcNode::File(file));
+    map.insert(ArenaString::copy_from_str(name), ProcNode::File(file));
 }
 
 /// A `proc_symlink` entry (fs/proc/generic.c): a fixed link target, which
@@ -1901,7 +1900,7 @@ pub fn unregister_proc(path: &str) -> bool {
     remove_from(root, &components)
 }
 
-fn remove_from(map: &mut BTreeMap<String, ProcNode>, components: &[&str]) -> bool {
+fn remove_from(map: &mut TcbMap<ArenaString, ProcNode>, components: &[&str]) -> bool {
     match components {
         [] => false,
         [name] => map.remove(*name).is_some(),
@@ -1991,7 +1990,7 @@ impl FileOps for ProcSelfSymlink {
     }
 }
 
-fn snapshot_dir(m: &BTreeMap<String, ProcNode>) -> Vec<(String, ProcNodeKind)> {
+fn snapshot_dir(m: &TcbMap<ArenaString, ProcNode>) -> Vec<(String, ProcNodeKind)> {
     m.iter()
         .map(|(k, v)| {
             let kind = match v {
@@ -1999,7 +1998,7 @@ fn snapshot_dir(m: &BTreeMap<String, ProcNode>) -> Vec<(String, ProcNodeKind)> {
                 ProcNode::File(_) => ProcNodeKind::File,
                 ProcNode::Dir(_) => ProcNodeKind::Dir,
             };
-            (k.clone(), kind)
+            (String::from(k.as_str()), kind)
         })
         .collect()
 }

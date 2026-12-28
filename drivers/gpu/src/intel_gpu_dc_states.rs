@@ -150,7 +150,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_capabilities::{Cap, CapError, CapOp, Read};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::intel_gpu_aux::MmioWindow;
 use crate::intel_gpu_dmc::{
@@ -1190,7 +1190,7 @@ pub fn load_and_verify_for<M: MmioWindow + ?Sized>(
 /// (re)load the program outside the core lock, then release the Init
 /// and Suspend references. Returns a re-entry deadline to schedule.
 pub fn publication_step<M: MmioWindow + ?Sized>(
-    core: &IrqSafeSpinLock<DcCore>,
+    core: &SharedRegistryLock<DcCore>,
     regs: &M,
     now: u64,
     acquire: impl FnOnce() -> Result<Arc<Vec<u8>>, DcRefusal>,
@@ -1219,7 +1219,7 @@ pub fn publication_step<M: MmioWindow + ?Sized>(
 /// One re-entry attempt. A lost program is reloaded outside the core
 /// lock; the reload's own release then reschedules (`NotDue`).
 pub fn arm_step<M: MmioWindow + ?Sized>(
-    core: &IrqSafeSpinLock<DcCore>,
+    core: &SharedRegistryLock<DcCore>,
     regs: &M,
     now: u64,
     gates: ArmGates,
@@ -1323,11 +1323,11 @@ pub(crate) struct DcService {
     bar: narf_bus::MmioRegion,
     /// The core's container rules, fixed at install.
     platform: DmcPlatform,
-    core: IrqSafeSpinLock<DcCore>,
+    core: SharedRegistryLock<DcCore>,
     arming: AtomicBool,
 }
 
-static SERVICE: IrqSafeSpinLock<Option<Arc<DcService>>> = IrqSafeSpinLock::new(None);
+static SERVICE: SharedRegistryLock<Option<Arc<DcService>>> = SharedRegistryLock::new(None);
 
 /// The service's register view: the PCI-authorized BAR, plus, on display
 /// 20, Wa_15015404425 (xe_device_wa_oob.rules `PLATFORM(LUNARLAKE)`;
@@ -1364,7 +1364,7 @@ impl DcService {
 }
 
 /// The registered external-output liveness predicate (display 14).
-static EXTERNAL_LIVE: IrqSafeSpinLock<Option<fn() -> bool>> = IrqSafeSpinLock::new(None);
+static EXTERNAL_LIVE: SharedRegistryLock<Option<fn() -> bool>> = SharedRegistryLock::new(None);
 
 /// Register (or, with `None`, clear) the predicate that reports an
 /// external route as live or quarantined; returns the previous one. It is
@@ -1746,10 +1746,15 @@ fn schedule_arm(service: &Arc<DcService>) {
         return;
     };
     let service = service.clone();
-    narf_scheduler::spawn(async move {
-        arm_task(service).await;
-        drop(wakeref);
-    });
+    // DRIVER_2: DC-state arm timing on this GPU's display window;
+    // scalar deadlines, the wakeref was taken by the caller.
+    narf_scheduler::spawn_in_domain(
+        async move {
+            arm_task(service).await;
+            drop(wakeref);
+        },
+        narf_lib::id::DomainId::DRIVER_2,
+    );
 }
 
 async fn arm_task(service: Arc<DcService>) {
@@ -1863,7 +1868,7 @@ pub(crate) fn install(
         },
         bar,
         platform,
-        core: IrqSafeSpinLock::new(DcCore::new_for(platform, allowed)),
+        core: SharedRegistryLock::new(DcCore::new_for(platform, allowed)),
         arming: AtomicBool::new(false),
     };
     {

@@ -654,6 +654,10 @@ pub fn controller_removed(index: usize) {
         SESSION_COUNT.store(sessions.len(), Ordering::Release);
         gone
     };
+    // Net-stack crossing (#4011 S4), as in `service`: session
+    // state above is DRIVER_3, unregister runs nested DRIVER_0.
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_0);
     for name in gone {
         narf_net::iface::unregister(&name);
     }
@@ -665,7 +669,7 @@ fn receive(
     s: &mut Session,
     pkt: &[u8],
     replies: &mut Vec<Vec<u8>>,
-    deliver: &mut Vec<(String, Vec<u8>)>,
+    deliver: &mut Vec<(String, Vec<u8, narf_memory::SharedAlloc>)>,
 ) {
     let Some(res) = decapsulate(pkt, &s.local, &s.remote) else {
         return;
@@ -676,7 +680,11 @@ fn receive(
         }
     }
     if let Some(frame) = res.frame {
-        deliver.push((s.ifname.clone(), frame));
+        // Copy into the shared seam: the frame crosses from the
+        // DRIVER_3 pump to the DRIVER_0 net stack below.
+        let mut shared = Vec::new_in(narf_memory::SharedAlloc);
+        shared.extend_from_slice(&frame);
+        deliver.push((s.ifname.clone(), shared));
     }
 }
 
@@ -716,7 +724,7 @@ pub(crate) fn service(index: usize, core: &mut PumpCore) {
     if SESSION_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut deliver: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut deliver: Vec<(String, Vec<u8, narf_memory::SharedAlloc>)> = Vec::new();
     let mut gone: Vec<String> = Vec::new();
     {
         let mut sessions = SESSIONS.lock();
@@ -764,15 +772,21 @@ pub(crate) fn service(index: usize, core: &mut PumpCore) {
         });
         SESSION_COUNT.store(sessions.len(), Ordering::Release);
     }
-    for name in &gone {
-        narf_net::iface::unregister(name);
-    }
-    deliver.retain(|(name, _)| !gone.contains(name));
-    if deliver.is_empty() {
-        return;
-    }
-    for (name, mut frame) in deliver {
-        narf_net::iface::on_rx_frame_from(&name, &mut frame);
+    // Net-stack crossing (#4011 S4): unregister and frame
+    // delivery run nested in DRIVER_0; frames arrive on the
+    // shared seam and the stack copies what it keeps. Session
+    // and channel state above stays DRIVER_3 with the pump.
+    {
+        let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(
+            narf_lib::id::DomainId::DRIVER_0,
+        );
+        for name in &gone {
+            narf_net::iface::unregister(name);
+        }
+        deliver.retain(|(name, _)| !gone.contains(name));
+        for (name, mut frame) in deliver {
+            narf_net::iface::on_rx_frame_from(&name, &mut frame);
+        }
     }
     // Send whatever the stack answered with in this same step.
     let mut sessions = SESSIONS.lock();

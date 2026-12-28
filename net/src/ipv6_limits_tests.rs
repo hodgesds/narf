@@ -1106,7 +1106,7 @@ fn smoke_v6_dad_follows_its_sysctls() -> TestResult {
         };
         set_all(Key::AcceptDad, 0);
         set_device(iface, Key::DadTransmits, 3);
-        addrs::configure_in(0, iface, asked, 64, Ifa6Config::default());
+        let _ = addrs::configure_in(0, iface, asked, 64, Ifa6Config::default());
         if state(asked) != Some(AddrState::Tentative)
             || addrs::is_local(&asked)
             || addrs::pick_source(iface, &global(23, 9)).is_some()
@@ -1122,7 +1122,7 @@ fn smoke_v6_dad_follows_its_sysctls() -> TestResult {
             return Err("an address nobody claims was not used after the last probe");
         }
         set_device(iface, Key::AcceptDad, 0);
-        addrs::configure_in(0, iface, unasked, 64, Ifa6Config::default());
+        let _ = addrs::configure_in(0, iface, unasked, 64, Ifa6Config::default());
         if state(unasked) != Some(AddrState::Preferred) {
             return Err("detection ran although it is turned off");
         }
@@ -1154,8 +1154,8 @@ fn smoke_v6_configured_duplicate_is_marked() -> TestResult {
             flags: addrs::IFA_F_NODAD,
             ..Ifa6Config::default()
         };
-        addrs::configure_in(0, iface, addr, 64, Ifa6Config::default());
-        addrs::configure_in(0, iface, sure, 64, nodad);
+        let _ = addrs::configure_in(0, iface, addr, 64, Ifa6Config::default());
+        let _ = addrs::configure_in(0, iface, sure, 64, nodad);
         if flags(sure) != Some(0x80) {
             return Err("IFA_F_NODAD did not skip the detection");
         }
@@ -1219,14 +1219,14 @@ fn smoke_v6_configured_address_has_lifetimes_and_a_prefix_route() -> TestResult 
             valid_lft: 60,
             ..forever
         };
-        addrs::configure_in(0, iface, ends, 64, lasting);
+        let _ = addrs::configure_in(0, iface, ends, 64, lasting);
         if state(ends) != Some(AddrState::Deprecated) || route_to(26).is_none_or(|at| at == 0) {
             return Err("an address or its prefix route has not the lifetime it was given");
         }
         if route::lookup_in(0, &global(26, 9), None) != NextHop::Direct(String::from(iface)) {
             return Err("the prefix of a configured address is not on the link");
         }
-        addrs::configure_in(0, iface, stays, 64, forever);
+        let _ = addrs::configure_in(0, iface, stays, 64, forever);
         if state(stays) != Some(AddrState::Preferred) || route_to(26) != Some(0) {
             return Err("an address without an end did not make its prefix route last");
         }
@@ -1234,7 +1234,7 @@ fn smoke_v6_configured_address_has_lifetimes_and_a_prefix_route() -> TestResult 
         if route_to(26).is_none_or(|at| at == 0) {
             return Err("the prefix route does not end with the last address that needs it");
         }
-        addrs::configure_in(0, iface, ends, 64, forever);
+        let _ = addrs::configure_in(0, iface, ends, 64, forever);
         addrs::remove(iface, &ends);
         if route_to(26).is_some() {
             return Err("the prefix route outlived its last address");
@@ -1243,7 +1243,7 @@ fn smoke_v6_configured_address_has_lifetimes_and_a_prefix_route() -> TestResult 
             flags: addrs::IFA_F_NODAD | addrs::IFA_F_NOPREFIXROUTE,
             ..Ifa6Config::default()
         };
-        addrs::configure_in(0, iface, bare, 64, noprefixroute);
+        let _ = addrs::configure_in(0, iface, bare, 64, noprefixroute);
         if route_to(27).is_some() {
             return Err("IFA_F_NOPREFIXROUTE did not keep the prefix route away");
         }
@@ -1308,19 +1308,19 @@ fn a_device_that_is_down_keeps_what_its_sysctl_says() -> TestResult {
             ..Ifa6Config::default()
         };
         let configure = || {
-            addrs::configure_in(0, iface, own, 64, nodad);
-            addrs::configure_in(0, iface, stays, 64, Ifa6Config::default());
+            let _ = addrs::configure_in(0, iface, own, 64, nodad);
+            let _ = addrs::configure_in(0, iface, stays, 64, Ifa6Config::default());
             let metric = Ifa6Config {
                 rt_priority: 77,
                 ..nodad
             };
-            addrs::configure_in(0, iface, sure, 64, metric);
+            let _ = addrs::configure_in(0, iface, sure, 64, metric);
             let lasting = Ifa6Config {
                 preferred_lft: 60,
                 valid_lft: 60,
                 ..nodad
             };
-            addrs::configure_in(0, iface, ends, 64, lasting);
+            let _ = addrs::configure_in(0, iface, ends, 64, lasting);
             ndp::neigh_upsert(Neigh {
                 iface: String::from(iface),
                 ip: global(28, 9),

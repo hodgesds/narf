@@ -19,8 +19,8 @@
 //! Linux ref: `drivers/tty/n_tty.c` (`n_tty_receive_buf`, `n_tty_read`).
 
 use crate::devfs_pty::Termios;
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
 /// n_tty's read buffer size (`N_TTY_BUF_SIZE`, `drivers/tty/n_tty.c`): the
 /// most input a tty's line discipline holds before it stops accepting more
@@ -42,9 +42,9 @@ pub enum Flow {
 pub struct LineState {
     /// Completed input ready for `read`: whole lines (cooked) or raw
     /// bytes (non-canonical), in FIFO order.
-    pub ready: VecDeque<u8>,
+    pub ready: TcbDeque<u8>,
     /// The cooked-mode line currently being edited (before Enter).
-    pub line: Vec<u8>,
+    pub line: TcbVec<u8>,
     /// A `^D` on an empty line raised EOF; the next read returns 0.
     pub eof: bool,
     /// VLNEXT (`^V`) was seen: the next byte is taken literally, with no
@@ -58,7 +58,7 @@ pub struct LineState {
     pub tco_stopped: bool,
     /// Echo that came while output was stopped, before OPOST. Linux
     /// `ldata->echo_buf`.
-    pub held_echo: Vec<u8>,
+    pub held_echo: TcbVec<u8>,
     /// Mid-erase under ECHOPRT: a `\` has been echoed and the matching `/`
     /// is still owed. Linux `ldata->erasing`, closed by `finish_erasing`.
     pub erasing: bool,
@@ -67,13 +67,13 @@ pub struct LineState {
 impl LineState {
     pub const fn new() -> Self {
         Self {
-            ready: VecDeque::new(),
-            line: Vec::new(),
+            ready: TcbDeque::new(),
+            line: TcbVec::new(),
             eof: false,
             lnext: false,
             stopped: false,
             tco_stopped: false,
-            held_echo: Vec::new(),
+            held_echo: TcbVec::new(),
             erasing: false,
         }
     }
@@ -104,12 +104,15 @@ impl LineState {
         if !self.stopped && self.held_echo.is_empty() {
             return echo;
         }
-        self.held_echo.append(&mut echo);
+        self.held_echo.extend_from_slice(&echo);
+        echo.clear();
         if !self.stopped {
-            return core::mem::take(&mut self.held_echo);
+            return core::mem::take(&mut self.held_echo).into_iter().collect();
         }
         let lost = self.held_echo.len().saturating_sub(N_TTY_BUF_SIZE);
-        self.held_echo.drain(..lost);
+        for _ in 0..lost {
+            self.held_echo.remove(0);
+        }
         echo
     }
 
@@ -615,7 +618,7 @@ pub fn feed_byte(
             if do_echo {
                 echo_char(t, b, echo);
                 echo(b'\n');
-                let pending: alloc::vec::Vec<u8> = state.line.clone();
+                let pending: alloc::vec::Vec<u8> = state.line.as_slice().to_vec();
                 for c in pending {
                     echo_char(t, c, echo);
                 }
@@ -628,7 +631,9 @@ pub fn feed_byte(
             if state.line.is_empty() {
                 state.eof = true;
             } else {
-                state.ready.extend(state.line.drain(..));
+                for b in core::mem::take(&mut state.line) {
+                    state.ready.push_back(b);
+                }
             }
             return;
         }
@@ -652,7 +657,9 @@ pub fn feed_byte(
                 echo_char(t, b, echo);
             }
         }
-        state.ready.extend(state.line.drain(..));
+        for b in core::mem::take(&mut state.line) {
+            state.ready.push_back(b);
+        }
         return;
     }
 

@@ -219,6 +219,7 @@ narf_tx_tstamp_op 760dfffe
 narf_txf_free 1f4dd7ca
 narf_txf_recycle abc18b08
 narf_txpool_create 19f2c5d9
+narf_txpool_create_for 46dc8fea
 narf_txpool_op 3167c76a
 narf_txpool_release 3ea55cd2
 narf_txq_create 91f105fa

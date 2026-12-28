@@ -1834,6 +1834,12 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
     /// and writes the range back with `len` holding the bytes
     /// actually trimmed. Any other command keeps the default
     /// `ENOTTY` behaviour.
+    /// Explicit FRAME declaration: filesystem metadata/page cache are shared FRAME state; fscrypt nests KEYS itself. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -2416,6 +2422,12 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     /// fd). `input` is the already-copied `struct fstrim_range`
     /// image; the reply carries it back with `len` holding the
     /// bytes actually trimmed.
+    /// Explicit FRAME declaration: filesystem metadata/page cache are shared FRAME state; fscrypt nests KEYS itself. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_async<'a>(
         &'a self,
         cmd: u32,

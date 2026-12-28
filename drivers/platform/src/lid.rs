@@ -180,7 +180,7 @@ fn lid_notify(target: &str, value: u64) {
 pub fn init() {
     let mut count = 0u32;
     for dev in find_all_devices_by_hid("PNP0C0D") {
-        let lid = Arc::new(LidDevice::new(dev.path.clone()));
+        let lid = Arc::new(LidDevice::new(dev.path.to_string()));
         // Prime the cache with the boot-time state.
         let _ = lid.refresh();
         register_notify_handler(&dev.path, lid_notify);

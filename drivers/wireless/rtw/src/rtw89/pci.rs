@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! RTW89 PCI probe.
 //!
@@ -36,7 +37,7 @@ use super::tx_transport::{self, Ticket, TxQueue};
 use crate::rtw89::datapath::{RxChannelState, TxChannelState};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use narf_io::{alloc_coherent, alloc_coherent_masked, DmaBuffer};
+use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 
 /// One bound RTW89 device.
@@ -71,7 +72,10 @@ pub struct Rtw89Device {
     /// Prepared 8922A transport owner (chip-row step 5): factory
     /// identity, station pool, BE data + H2C transport, ring state.
     /// `None` for AX chips, whose transport stays with `native_tx`.
-    pub(crate) be_8922a: Option<IrqSafeSpinLock<super::prepared_8922a::Prepared8922a>>,
+    /// Keep the 8922A owner out of each by-value PCI probe result,
+    /// including on AX hardware that has no such owner.
+    pub(crate) be_8922a:
+        Option<alloc::boxed::Box<IrqSafeSpinLock<super::prepared_8922a::Prepared8922a>>>,
     pub irq_vector: Option<u8>,
 }
 
@@ -279,6 +283,8 @@ unsafe fn bring_up_registers(
     // installs and owns its actual completion path.
     let irq_vector = None;
 
+    let dma = narf_bus::dma::configure_masked(device, (1u64 << 36) - 1)
+        .map_err(|_| ProbeError::NoMemory)?;
     // ── DMA Ring Allocation ──
     use crate::rtw89::dma::*;
 
@@ -296,7 +302,8 @@ unsafe fn bring_up_registers(
         }
     }
     for ch in 0..TXCH_NUM as u8 {
-        let buf = alloc_coherent(tx_ring_bytes(DEFAULT_TXBD_NUM), DomainId::DRIVER_0)
+        let buf = dma
+            .alloc_coherent(tx_ring_bytes(DEFAULT_TXBD_NUM), DomainId::DRIVER_0)
             .map_err(|_| ProbeError::NoMemory)?;
         // SAFETY: `buf` is a fresh DMA-coherent allocation of exactly
         // `tx_ring_bytes(DEFAULT_TXBD_NUM)` bytes, so `as_mut_ptr()` is valid and
@@ -317,7 +324,8 @@ unsafe fn bring_up_registers(
     let mut rx_ring_dma = Vec::new();
     let mut rx_buffers = Vec::new();
     for ch in 0..RXCH_NUM as u8 {
-        let buf = alloc_coherent(rx_ring_bytes(DEFAULT_RXBD_NUM), DomainId::DRIVER_0)
+        let buf = dma
+            .alloc_coherent(rx_ring_bytes(DEFAULT_RXBD_NUM), DomainId::DRIVER_0)
             .map_err(|_| ProbeError::NoMemory)?;
         // SAFETY: `buf` is a fresh DMA-coherent allocation of exactly
         // `rx_ring_bytes(DEFAULT_RXBD_NUM)` bytes, so `as_mut_ptr()` is valid and
@@ -329,8 +337,9 @@ unsafe fn bring_up_registers(
         let mut bufs = Vec::with_capacity(DEFAULT_RXBD_NUM as usize);
         let ring_ptr = buf.as_mut_ptr() as *mut RxBd;
         for i in 0..DEFAULT_RXBD_NUM {
-            let pkt_buf =
-                alloc_coherent(2048, DomainId::DRIVER_0).map_err(|_| ProbeError::NoMemory)?;
+            let pkt_buf = dma
+                .alloc_coherent(2048, DomainId::DRIVER_0)
+                .map_err(|_| ProbeError::NoMemory)?;
             // SAFETY: `ring_ptr` points into the `DEFAULT_RXBD_NUM`-entry RX ring
             // buffer just allocated and zeroed above; `i < DEFAULT_RXBD_NUM`, so
             // `ring_ptr.add(i)` is an in-bounds, properly aligned `RxBd` slot, and
@@ -370,7 +379,7 @@ unsafe fn bring_up_registers(
             if let Some(ver) = chip_ver_8922a {
                 owner.record_chip_ver(ver);
             }
-            Some(IrqSafeSpinLock::new(owner))
+            Some(alloc::boxed::Box::new(IrqSafeSpinLock::new(owner)))
         }
         None => None,
     };
@@ -670,10 +679,14 @@ impl Rtw89Device {
         } else {
             0xff_ffff_ffff
         };
-        let payload = alloc_coherent_masked(frame.len(), DomainId::DRIVER_0, mask)
+        let payload = narf_bus::dma::configure_masked(&self.device, (1u64 << 36) - 1)
+            .map_err(|_| tx_transport::Error::NoMemory)?
+            .alloc_coherent_masked(frame.len(), DomainId::DRIVER_0, mask)
             .map_err(|_| tx_transport::Error::NoMemory)?;
         let header = tx_transport::prepare_header(chip, info, 0, payload.dma_addr().raw(), frame)?;
-        let header_dma = alloc_coherent_masked(header.len(), DomainId::DRIVER_0, 0xff_ffff_ffff)
+        let header_dma = narf_bus::dma::configure_masked(&self.device, (1u64 << 36) - 1)
+            .map_err(|_| tx_transport::Error::NoMemory)?
+            .alloc_coherent_masked(header.len(), DomainId::DRIVER_0, 0xff_ffff_ffff)
             .map_err(|_| tx_transport::Error::NoMemory)?;
         let ticket = owner
             .reserve(
@@ -812,16 +825,19 @@ impl Rtw89Device {
             .try_into()
             .map_err(|_| Error::Transport(super::tx_8922a::Error::BadMacId))?;
         let owner_lock = self.be_8922a.as_ref().ok_or(Error::NoOwner)?;
-        let frame_dma_buf = alloc_coherent_masked(frame.len(), DomainId::DRIVER_0, FRAME_DMA_MASK)
+        let frame_dma_buf = narf_bus::dma::configure_masked(&self.device, (1u64 << 36) - 1)
+            .map_err(|_| Error::NoMemory)?
+            .alloc_coherent_masked(frame.len(), DomainId::DRIVER_0, FRAME_DMA_MASK)
             .map_err(|_| Error::NoMemory)?;
         // SAFETY: fresh owned allocation covers exactly the frame length.
         unsafe {
             core::ptr::copy_nonoverlapping(frame.as_ptr(), frame_dma_buf.as_mut_ptr(), frame.len());
         }
         frame_dma_buf.sync(0, frame.len());
-        let header_dma_buf =
-            alloc_coherent_masked(MAX_HEADER_BYTES, DomainId::DRIVER_0, BUFFER_DMA_MASK)
-                .map_err(|_| Error::NoMemory)?;
+        let header_dma_buf = narf_bus::dma::configure_masked(&self.device, (1u64 << 36) - 1)
+            .map_err(|_| Error::NoMemory)?
+            .alloc_coherent_masked(MAX_HEADER_BYTES, DomainId::DRIVER_0, BUFFER_DMA_MASK)
+            .map_err(|_| Error::NoMemory)?;
         let mut body = [0u8; super::txrx_be::TXWD_BODY_V2_SIZE];
         super::txrx_be::encode_txwd_be(&info, &mut body)
             .ok_or(Error::Transport(super::tx_8922a::Error::BadFrame))?;
@@ -1010,7 +1026,9 @@ impl Rtw89Device {
             .ok_or(Error::Transport(super::tx_8922a::Error::BadFrame))?;
         let total = FWCMD_TXDESC_LEN + buf.len();
         let owner_lock = self.be_8922a.as_ref().ok_or(Error::NoOwner)?;
-        let dma_buf = alloc_coherent_masked(total, DomainId::DRIVER_0, BUFFER_DMA_MASK)
+        let dma_buf = narf_bus::dma::configure_masked(&self.device, (1u64 << 36) - 1)
+            .map_err(|_| Error::NoMemory)?
+            .alloc_coherent_masked(total, DomainId::DRIVER_0, BUFFER_DMA_MASK)
             .map_err(|_| Error::NoMemory)?;
         // SAFETY: fresh owned allocation covers exactly `total` bytes:
         // the descriptor then the payload.

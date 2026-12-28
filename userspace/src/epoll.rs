@@ -165,6 +165,9 @@ struct EpollRegistration {
     /// The epoll's user has it (`epoll_watches`). `None` if that is one too
     /// many: it is then not linked.
     counted: Option<Holding>,
+    /// `eventpoll_epi` and `eventpoll_pwq` are SLAB_ACCOUNT. `None` if the
+    /// memory cgroup of the task has no room for it: it is then not linked.
+    memory: Option<narf_memory::KernelCharge>,
     offset: u64,
     state: IrqSafeSpinLock<EpollItemState>,
     /// The instance this registration belongs to; see [`EpollBackref`]. Every
@@ -200,6 +203,15 @@ struct EpollItemState {
 }
 
 impl EpollRegistration {
+    /// `ep_insert`: ENOSPC without a watch left for the user, ENOMEM without
+    /// memory.
+    fn paid(&self) -> Result<(), i64> {
+        if self.counted.is_none() {
+            return Err(ENOSPC);
+        }
+        self.memory.as_ref().map(|_| ()).ok_or(ENOMEM)
+    }
+
     fn new(
         fd: i32,
         sub_id: u64,
@@ -220,6 +232,7 @@ impl EpollRegistration {
             file: Arc::downgrade(file),
             nests: as_epoll(file).is_some(),
             counted: None,
+            memory: None,
             offset,
             state: IrqSafeSpinLock::new(EpollItemState {
                 events,
@@ -1248,6 +1261,8 @@ impl EpollInstance {
         let mut registration = EpollRegistration::new(fd, sub_id, file, offset, events, data, self);
         if let Some(new) = Arc::get_mut(&mut registration) {
             new.counted = counted;
+            let bytes = size_of::<EpollRegistration>() as u64;
+            new.memory = narf_memory::KernelCharge::current(bytes);
         }
         with_nesting(self, registration.nests, |held| {
             if held {
@@ -1318,8 +1333,8 @@ impl EpollInstance {
             {
                 return Some(Err(EEXIST));
             }
-            if registration.counted.is_none() {
-                return Some(Err(ENOSPC));
+            if let Err(errno) = registration.paid() {
+                return Some(Err(errno));
             }
             // Linux removes an epoll interest when the watched open file's
             // last descriptor closes. Lazily reap the equivalent dead Weak
@@ -1341,8 +1356,8 @@ impl EpollInstance {
 
     /// [`Self::link`] with [`NESTING`] held, for a registration that can make a
     /// wakeup pass through more than one epoll. `do_epoll_ctl`'s order: ELOOP
-    /// for the nesting, EEXIST, ENOSPC for the user's watches, then EINVAL for
-    /// the number of wakeup paths.
+    /// for the nesting, EEXIST, ENOSPC for the user's watches, ENOMEM, then
+    /// EINVAL for the number of wakeup paths.
     fn link_nested(
         &self,
         registration: &Arc<EpollRegistration>,
@@ -1361,9 +1376,7 @@ impl EpollInstance {
         if taken {
             return Err(EEXIST);
         }
-        if registration.counted.is_none() {
-            return Err(ENOSPC);
-        }
+        registration.paid()?;
         if let Some(target) = as_epoll(file) {
             target.track(&mut files);
         }
@@ -2108,6 +2121,13 @@ impl EpollInstance {
 }
 
 impl FileOps for EpollInstance {
+    /// Explicit FRAME declaration: epoll state is shared FRAME core (arms readiness on files of every domain). Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
+
     /// Linux `epoll_create1` uses `anon_inode_getfile("[eventpoll]")`: every such file shares the ONE `anon_inodefs` inode
     /// (`fs/anon_inodes.c::anon_inode_inode`), so all of them report the
     /// same `(st_dev, st_ino)`.
@@ -2240,8 +2260,9 @@ impl FileOps for EpollInstance {
     /// `poll(2)` arms a persistent per-fd waker on this instance when it is
     /// nested. The wake is chained from [`EpollInstance::push_ready`];
     /// [`EpollInstance::poll_readiness`] remains the authoritative level query.
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        Some(&self.self_readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        f(&self.self_readiness);
+        true
     }
 
     /// A parent epoll arming its persistent per-fd waker (Linux `eppoll_entry`)
@@ -3730,8 +3751,9 @@ mod tests {
             0
         }
 
-        fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-            Some(&self.readiness)
+        fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+            f(&self.readiness);
+            true
         }
 
         fn arm_readiness_persistent(
@@ -3866,8 +3888,9 @@ mod tests {
                     mtime_cycles: 0,
                 }
             }
-            fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-                Some(&self.readiness)
+            fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+                f(&self.readiness);
+                true
             }
             fn poll_readiness(&self) -> u32 {
                 // Cap the fixture's re-notifications so a broken unbounded

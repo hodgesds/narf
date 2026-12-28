@@ -10,7 +10,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
 use narf_bus::MmioRegion;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -23,14 +23,14 @@ pub enum Error {
 struct Inner {
     mapping: MmioRegion,
     address: u64,
-    used: IrqSafeSpinLock<Vec<Range<u64>>>,
+    used: SharedRegistryLock<Vec<Range<u64>>>,
     /// The entries of `used` that are permanent exclusions (the bootstrap
     /// inventory and [`Pool::claim`]s), never reservations. Locked after
     /// `used`.
-    protected: IrqSafeSpinLock<Vec<Range<u64>>>,
+    protected: SharedRegistryLock<Vec<Range<u64>>>,
     /// Published ranges whose reservation was dropped: still excluded
     /// (hardware may reach them) until a proven power cycle reclaims them.
-    retired: IrqSafeSpinLock<Vec<Range<u64>>>,
+    retired: SharedRegistryLock<Vec<Range<u64>>>,
 }
 #[derive(Clone, Debug)]
 pub struct Pool(Arc<Inner>);
@@ -100,9 +100,9 @@ impl Pool {
         Ok(Self(Arc::new(Inner {
             mapping,
             address,
-            used: IrqSafeSpinLock::new(used),
-            protected: IrqSafeSpinLock::new(protected),
-            retired: IrqSafeSpinLock::new(Vec::new()),
+            used: SharedRegistryLock::new(used),
+            protected: SharedRegistryLock::new(protected),
+            retired: SharedRegistryLock::new(Vec::new()),
         })))
     }
     /// Return every retired range (a dropped reservation that was exposed
@@ -422,9 +422,9 @@ fn claim(
 struct Unmapped {
     address: u64,
     len: u64,
-    used: IrqSafeSpinLock<Vec<Range<u64>>>,
+    used: SharedRegistryLock<Vec<Range<u64>>>,
     /// As `Inner::protected`.
-    protected: IrqSafeSpinLock<Vec<Range<u64>>>,
+    protected: SharedRegistryLock<Vec<Range<u64>>>,
 }
 #[derive(Clone, Debug)]
 pub struct UnmappedPool(Arc<Unmapped>);
@@ -476,8 +476,8 @@ impl UnmappedPool {
         Ok(Self(Arc::new(Unmapped {
             address,
             len,
-            used: IrqSafeSpinLock::new(merged),
-            protected: IrqSafeSpinLock::new(protected),
+            used: SharedRegistryLock::new(merged),
+            protected: SharedRegistryLock::new(protected),
         })))
     }
     /// Reserve `size` bytes at a power-of-two GPU-address `alignment`.

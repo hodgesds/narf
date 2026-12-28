@@ -4,7 +4,8 @@
 // Derived work from Linux: https://github.com/torvalds/linux/blob/v6.8/drivers/net/ethernet/intel/e100.c
 // Modified 2026-12-22: rewritten in Rust; receive buffers are reused in
 // place instead of being handed to the stack.
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! One 8255x: its rings, its filters and its way up and down.
 //!
@@ -23,7 +24,7 @@ use narf_bus::pci::{self, SavedPciConfig};
 use narf_bus::{BusAddr, BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_drivers_net_core::publish::{IfName, LinkSample};
-use narf_io::{alloc_coherent_masked, DmaBuffer};
+use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_net::iface::LinkDuplex;
@@ -90,10 +91,10 @@ struct Slots {
 impl Slots {
     const CHUNK: usize = 16 * 1024;
 
-    fn new(count: usize, stride: usize) -> Option<Self> {
+    fn new(dma: &narf_io::DmaDevice, count: usize, stride: usize) -> Option<Self> {
         let per_chunk = Self::CHUNK / stride;
         let chunks = (0..count.div_ceil(per_chunk))
-            .map(|_| alloc_coherent_masked(Self::CHUNK, DomainId::DRIVER_0, DMA_MASK).ok())
+            .map(|_| narf_io::dma_alloc_coherent(dma, Self::CHUNK, DomainId::DRIVER_0).ok())
             .collect::<Option<_>>()?;
         Some(Self {
             chunks,
@@ -374,6 +375,8 @@ impl E100 {
         revision: u8,
         ich: bool,
     ) -> Result<Arc<Self>, E100Error> {
+        let dma_device =
+            narf_bus::dma::configure_masked(&device, DMA_MASK).map_err(|_| E100Error::Pci)?;
         let mac = Mac::new(revision, ich);
         let chip = Chip::new(mmio).ok_or(E100Error::Registers)?;
         chip.reset();
@@ -401,11 +404,13 @@ impl E100 {
             permanent_mac: address,
             eeprom: IrqSafeSpinLock::new(eeprom),
             ucode,
-            shared: alloc_coherent_masked(shared::LEN, DomainId::DRIVER_0, DMA_MASK)
+            shared: dma_device
+                .alloc_coherent(shared::LEN, DomainId::DRIVER_0)
                 .map_err(|_| e())?,
-            cbs: Slots::new(COMMANDS, hw::CB_BYTES.next_multiple_of(64)).ok_or_else(e)?,
-            tx_bufs: Slots::new(COMMANDS, 2048).ok_or_else(e)?,
-            rfds: Slots::new(RFDS, 2048).ok_or_else(e)?,
+            cbs: Slots::new(&dma_device, COMMANDS, hw::CB_BYTES.next_multiple_of(64))
+                .ok_or_else(e)?,
+            tx_bufs: Slots::new(&dma_device, COMMANDS, 2048).ok_or_else(e)?,
+            rfds: Slots::new(&dma_device, RFDS, 2048).ok_or_else(e)?,
             commands: IrqSafeSpinLock::new(Commands::new()),
             receiving: Claim::default(),
             rx_next: AtomicUsize::new(0),

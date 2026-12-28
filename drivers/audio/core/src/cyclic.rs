@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // The stream states follow the sound core's PCM contract, for which Linux's
 // is sound/core/pcm_native.c.
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! PCM streams of the plain bus masters: one cyclic buffer per stream, an
 //! interrupt per period, and a register that tells the position.
@@ -139,6 +140,7 @@ impl Stream {
 /// A controller with [`Stream`]s. A stream's lock is held, and interrupts are
 /// off, in every call that takes a [`Ring`]; the others may wait.
 pub trait Engine: Send + Sync + core::fmt::Debug + 'static {
+    fn dma(&self) -> narf_io::DmaDevice;
     fn stream(&self, index: usize) -> &IrqSafeSpinLock<Stream>;
     fn limits(&self, index: usize) -> Limits;
     /// A stream was opened or closed.
@@ -307,7 +309,7 @@ impl<E: Engine> PcmHardware for Lease<E> {
         let limits = self.engine.limits(self.index);
         limits.check(params)?;
         self.clear();
-        let mut ring = Ring::allocate(params, limits.dma_mask)?;
+        let mut ring = Ring::allocate_for(&self.engine.dma(), params, limits.dma_mask)?;
         ring.noncoherent = limits.noncoherent;
         self.engine.configure(self.index, &params)?;
         self.engine.stream(self.index).lock().ring = Some(ring);
@@ -521,6 +523,9 @@ mod tests {
     }
 
     impl Engine for Fake {
+        fn dma(&self) -> narf_io::DmaDevice {
+            narf_io::DmaDevice::coherent()
+        }
         fn stream(&self, index: usize) -> &IrqSafeSpinLock<Stream> {
             &self.streams[index]
         }

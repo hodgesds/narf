@@ -85,7 +85,7 @@ use alloc::sync::Arc;
 use core::fmt::Write as FmtWrite;
 
 use narf_drivers_backlight::{register_backlight, BacklightDevice, BacklightKind, Ownership};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::dp_aux::AuxChannel;
 
@@ -108,12 +108,12 @@ pub const DPCD_BACKLIGHT_BRIGHTNESS_LSB: u32 = 0x723;
 ///
 /// Generic over the channel so production (`IntelAux`-backed) and
 /// fixture (panel-model) channels run the same device code. The
-/// channel is held behind an [`IrqSafeSpinLock`] because
+/// channel is held behind an [`SharedRegistryLock`] because
 /// [`BacklightDevice`] methods take `&self` while
 /// [`AuxChannel::transact`] takes `&mut self`.
 pub struct DpcdBacklightDevice<C: AuxChannel> {
     name: String,
-    channel: IrqSafeSpinLock<C>,
+    channel: SharedRegistryLock<C>,
     /// True when the panel uses the LSB register (16-bit levels).
     lsb_used: bool,
 }
@@ -137,7 +137,7 @@ impl<C: AuxChannel> DpcdBacklightDevice<C> {
     pub fn new(name: &str, channel: C, lsb_used: bool) -> Self {
         Self {
             name: String::from(name),
-            channel: IrqSafeSpinLock::new(channel),
+            channel: SharedRegistryLock::new(channel),
             lsb_used,
         }
     }

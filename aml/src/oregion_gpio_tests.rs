@@ -129,13 +129,17 @@ fn check() -> Result<(), &'static str> {
     let pwen = conn("\\GPI0.PWEN")?;
     let rstn = conn("\\GPI0.RSTN")?;
     let pin2 = conn("\\GPI0.PIN2")?;
-    if pwen.connection != FieldConnection::Inline(inline.clone()) || pwen.pin_index != 0 {
+    if pwen.connection != FieldConnection::Inline(inline.iter().copied().collect())
+        || pwen.pin_index != 0
+    {
         return Err("gpio opregion: inline Connection() bytes / first pin index");
     }
     if rstn.connection != pwen.connection || rstn.pin_index != 1 {
         return Err("gpio opregion: second unit after a Connection() is pin index 1");
     }
-    if pin2.connection != FieldConnection::Named(String::from("\\GPI0.CONN")) || pin2.pin_index != 0
+    if pin2.connection
+        != FieldConnection::Named(narf_lib::tcb_arena::TcbString::copy_from_str("\\GPI0.CONN"))
+        || pin2.pin_index != 0
     {
         return Err("gpio opregion: named Connection() resets the pin index");
     }

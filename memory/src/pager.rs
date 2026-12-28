@@ -56,12 +56,12 @@
 
 extern crate alloc as alloc_crate;
 
-use alloc_crate::collections::BTreeMap;
 use alloc_crate::sync::Arc;
 use core::fmt;
 
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::frame::{alloc_frame_anywhere, free_frame, PhysFrame};
 use crate::reclaim::PageFlags;
@@ -235,12 +235,20 @@ pub struct ZpoolPagerStats {
     pub rejected: u64,
 }
 
+fn take_slot(slots: &mut TcbVec<(u64, ZpoolHandle)>, id: u64) -> Option<ZpoolHandle> {
+    let at = slots
+        .binary_search_by_key(&id, |&(slot_id, _)| slot_id)
+        .ok()?;
+    Some(slots.remove(at).1)
+}
+
 #[derive(Debug)]
 struct ZpoolPagerInner {
     pool: Zpool,
     /// Live slot id → pool handle. Ids are monotonic and never
     /// reused, so this table is also the stale-slot check.
-    slots: BTreeMap<u64, ZpoolHandle>,
+    /// Sorted by slot id (ids are monotonic, so appends keep order).
+    slots: TcbVec<(u64, ZpoolHandle)>,
     /// Next slot id to mint. Starts at 1: 0 is never a live slot.
     next_slot: u64,
     capacity_pages: Option<usize>,
@@ -290,7 +298,7 @@ impl ZpoolPager {
         Self {
             inner: IrqSafeSpinLock::new(ZpoolPagerInner {
                 pool: Zpool::new(),
-                slots: BTreeMap::new(),
+                slots: TcbVec::new(),
                 next_slot: 1,
                 capacity_pages,
                 page_outs: 0,
@@ -370,13 +378,14 @@ impl Pager for ZpoolPager {
                 return Err(PagerError::NoBacking);
             }
         };
-        if inner.slots.insert(slot_id, handle).is_some() {
+        if inner.slots.iter().any(|(id, _)| *id == slot_id) {
             // Unreachable while ids are monotonic; never leak the
             // compressed copy if the invariant is ever broken.
             inner.pool.free(handle);
             inner.rejected = inner.rejected.saturating_add(1);
             return Err(PagerError::NoBacking);
         }
+        inner.slots.push((slot_id, handle));
         inner.next_slot = next_slot;
         inner.page_outs = inner.page_outs.saturating_add(1);
         Ok(SwapSlot(slot_id))
@@ -396,7 +405,7 @@ impl Pager for ZpoolPager {
         };
         let phys = frame.start_address();
         let mut inner = self.inner.lock();
-        let Some(handle) = inner.slots.remove(&slot.0) else {
+        let Some(handle) = take_slot(&mut inner.slots, slot.0) else {
             drop(inner);
             free_frame(frame);
             return Err(PagerError::SlotNotFound);
@@ -425,7 +434,7 @@ impl Pager for ZpoolPager {
 
     fn discard(&self, slot: SwapSlot) {
         let mut inner = self.inner.lock();
-        if let Some(handle) = inner.slots.remove(&slot.0) {
+        if let Some(handle) = take_slot(&mut inner.slots, slot.0) {
             inner.pool.free(handle);
             inner.discards = inner.discards.saturating_add(1);
         }
@@ -436,6 +445,9 @@ impl Pager for ZpoolPager {
 // `install_default_if_unset` can land `NoopPager` and
 // `install_pager` can swap it without an extra allocation per
 // dispatched call. Mirrors `power::GOVERNOR`.
+/// TCB-arena leftover, justified: `TcbArc` has no unsized
+/// coercion, so `Arc<dyn Pager>` cannot migrate until lib grows
+/// one. The slot itself is a fixed static.
 static PAGER: IrqSafeSpinLock<Option<Arc<dyn Pager>>> = IrqSafeSpinLock::new(None);
 
 /// Install a `Pager` impl. Cap-gated on `Cap<PagerAuthority, Grant>`.

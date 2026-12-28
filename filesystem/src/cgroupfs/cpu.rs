@@ -51,6 +51,7 @@
 //! Linux ref: `kernel/sched/fair.c` (group scheduling, CFS bandwidth),
 //! `Documentation/admin-guide/cgroup-v2.rst` §"CPU".
 
+use crate::tcb_map::TcbMap;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
@@ -90,7 +91,7 @@ static NEXT_STATE_ID: AtomicU64 = AtomicU64::new(1);
 /// on both attach and detach; the first call for a key is the leaf,
 /// later calls are ancestors that must not republish (that was the
 /// root-overwrites-leaf bug). Detach at the leaf removes the entry.
-static LEAF_BY_KEY: IrqSafeSpinLock<BTreeMap<u64, Leaf>> = IrqSafeSpinLock::new(BTreeMap::new());
+static LEAF_BY_KEY: IrqSafeSpinLock<TcbMap<u64, Leaf>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// The nearest level of a task. To look at more than the id, let go of the lock
 /// first: the reference may turn out to be the last one.
@@ -154,7 +155,7 @@ impl Controller for CpuController {
             id: NEXT_STATE_ID.fetch_add(1, Ordering::Relaxed),
             me: me.clone(),
             parent,
-            children: IrqSafeSpinLock::new(Vec::new()),
+            children: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
             weight: IrqSafeSpinLock::new(100),
             // `cpu.max`: (quota, period); None quota = "max".
             quota: IrqSafeSpinLock::new(None),
@@ -162,8 +163,8 @@ impl Controller for CpuController {
             period: IrqSafeSpinLock::new(100_000),
             burst: IrqSafeSpinLock::new(0),
             idle: IrqSafeSpinLock::new(0),
-            members: IrqSafeSpinLock::new(BTreeSet::new()),
-            direct: IrqSafeSpinLock::new(BTreeSet::new()),
+            members: IrqSafeSpinLock::new(crate::tcb_map::TcbSet::new()),
+            direct: IrqSafeSpinLock::new(crate::tcb_map::TcbSet::new()),
         });
         if let Some(parent) = &state.parent {
             parent.register_child(Arc::downgrade(&state));
@@ -181,7 +182,7 @@ pub struct CpuState {
     parent: Option<Arc<CpuState>>,
     /// Child cpu states (weak: the tree owns them), for subtree
     /// reapply on a tunable write.
-    children: IrqSafeSpinLock<Vec<Weak<CpuState>>>,
+    children: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Weak<CpuState>>>,
     weight: IrqSafeSpinLock<u64>,
     quota: IrqSafeSpinLock<Option<u64>>,
     /// The quota group of the `cpu.max` that is set, or was last; 0 before the
@@ -193,10 +194,10 @@ pub struct CpuState {
     idle: IrqSafeSpinLock<u64>,
     /// Keys attached at this level or below (the chain walk charges
     /// every ancestor). Drives `cpu.stat` usage.
-    members: IrqSafeSpinLock<BTreeSet<u64>>,
+    members: IrqSafeSpinLock<crate::tcb_map::TcbSet<u64>>,
     /// Keys whose leaf is this cgroup. Only these are published with
     /// this level's effective config.
-    direct: IrqSafeSpinLock<BTreeSet<u64>>,
+    direct: IrqSafeSpinLock<crate::tcb_map::TcbSet<u64>>,
 }
 
 impl Drop for CpuState {

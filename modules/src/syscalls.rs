@@ -12,7 +12,7 @@
 //! syscall dispatcher in `narf-userspace` calls them with the
 //! caller's arguments already extracted from the trap frame.
 
-use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use crate::loader::{self, LoadError, Module};
 use crate::registry;
@@ -28,7 +28,9 @@ use crate::registry;
 /// `bytes` must be a valid slice for `len` bytes. Caller checks the
 /// user pointer first (this function is the kernel-side wrapper, not
 /// the syscall trap directly).
-pub fn sys_init_module(bytes: &[u8]) -> Result<Arc<Module>, ModuleSyscallError> {
+pub fn sys_init_module(
+    bytes: &[u8],
+) -> Result<narf_lib::tcb_arena::TcbArc<Module>, ModuleSyscallError> {
     sys_init_module_with_params(bytes, "")
 }
 
@@ -41,7 +43,14 @@ pub fn sys_init_module(bytes: &[u8]) -> Result<Arc<Module>, ModuleSyscallError> 
 pub fn sys_init_module_with_params(
     bytes: &[u8],
     params: &str,
-) -> Result<Arc<Module>, ModuleSyscallError> {
+) -> Result<narf_lib::tcb_arena::TcbArc<Module>, ModuleSyscallError> {
+    // One load or unload at a time, whole (Linux `module_mutex`):
+    // relocation, the registry claim, init and the failure unwind
+    // must not interleave with another load resolving against a
+    // provider this one is retiring, or an unload sweeping exports
+    // mid-resolution. Reentrant for the owning task, so an init
+    // that loads a dependency synchronously nests.
+    let _lifecycle = loader::claim_lifecycle();
     // The normal boot initcall installs this before userspace can load a
     // module; repeat it here so isolated loader tests exercise the same
     // fail-closed callback path.
@@ -50,15 +59,50 @@ pub fn sys_init_module_with_params(
         .split_ascii_whitespace()
         .filter_map(|param| param.strip_prefix("domain="))
         .next_back();
-    let module = loader::load_image_with_domain(bytes, domain).map_err(ModuleSyscallError::Load)?;
+    // Operator grant (`crate::operator_grant`): `caps=Kind:Right,...`
+    // in the load parameters is the load-authority holder granting
+    // caps beyond the ambient allowlist; `modules_caps=` on the
+    // kernel command line is the boot-time, name-keyed equivalent
+    // and is resolved in the loader once the manifest name is known.
+    let mut granted_caps = Vec::new();
+    for spec in params
+        .split_ascii_whitespace()
+        .filter_map(|param| param.strip_prefix("caps="))
+    {
+        granted_caps.extend(
+            crate::operator_grant::parse_grant(spec)
+                .map_err(|e| ModuleSyscallError::Load(LoadError::BadOperatorGrant(e)))?,
+        );
+    }
+    let allow_unconfined = params.split_ascii_whitespace().any(|param| {
+        matches!(
+            param,
+            "allow_unconfined" | "allow_unconfined=1" | "allow_unconfined=yes"
+        )
+    }) || narf_boot::args().has_key("modules_allow_unconfined");
+    let options = loader::LoadOptions {
+        domain,
+        granted_caps,
+        cmdline_caps: narf_boot::args().value("modules_caps"),
+        allow_unconfined,
+    };
+    let module =
+        loader::load_image_with_options(bytes, &options).map_err(ModuleSyscallError::Load)?;
 
     // Claim the name atomically. A `contains` check followed by a separate
     // insert lets two concurrent loads of the same name both observe
     // "absent" and both register. A built-in module's name is taken too:
     // its `/sys/module/<name>/` exists (`mod_sysfs_init`).
-    if narf_filesystem::sysfs::is_builtin_module(module.name())
-        || !registry::insert_unique(module.clone())
-    {
+    // The loader already checked cross-module confinement against
+    // the resident set; `insert_unique_confined` repeats it under
+    // the registry lock so two concurrent loads in different
+    // domains cannot both pass on an unconfining backend.
+    let insert = if narf_filesystem::sysfs::is_builtin_module(module.name()) {
+        Err(registry::InsertRefusal::NameTaken)
+    } else {
+        registry::insert_unique_confined(module.clone(), options.allow_unconfined)
+    };
+    if let Err(refusal) = insert {
         // The relocator already pinned every provider this image
         // resolved a symbol from; drop those pins before the image
         // goes away, or the provider could never unload.
@@ -66,9 +110,10 @@ pub fn sys_init_module_with_params(
         // SAFETY: the module never entered the registry and its init never
         // ran, so nothing can be referencing its image.
         unsafe { loader::release_image(&module) };
-        return Err(ModuleSyscallError::Load(LoadError::AlreadyLoaded(
-            module.name().into(),
-        )));
+        return Err(ModuleSyscallError::Load(match refusal {
+            registry::InsertRefusal::NameTaken => LoadError::AlreadyLoaded(module.name().into()),
+            registry::InsertRefusal::CrossModuleUnconfined => LoadError::CrossModuleUnconfined,
+        }));
     }
 
     // The relocator took a reference on every provider this image
@@ -165,7 +210,7 @@ pub(crate) fn apply_param_overrides<'a>(
         let Some((key, value)) = token.split_once('=') else {
             continue;
         };
-        if key == "domain" {
+        if matches!(key, "domain" | "caps" | "allow_unconfined") {
             continue;
         }
         if let Some(slot) = crate::params::find(slots, key) {
@@ -192,7 +237,9 @@ fn drop_dependency_refs(module: &Module) {
 /// the image from a file descriptor. NARF surfaces this as a thin
 /// wrapper that asks the FS layer for the bytes; once read, the
 /// load path is identical to `sys_init_module`.
-pub fn sys_finit_module(bytes: &[u8]) -> Result<Arc<Module>, ModuleSyscallError> {
+pub fn sys_finit_module(
+    bytes: &[u8],
+) -> Result<narf_lib::tcb_arena::TcbArc<Module>, ModuleSyscallError> {
     sys_init_module(bytes)
 }
 
@@ -201,7 +248,7 @@ pub fn sys_finit_module(bytes: &[u8]) -> Result<Arc<Module>, ModuleSyscallError>
 pub fn sys_finit_module_with_params(
     bytes: &[u8],
     params: &str,
-) -> Result<Arc<Module>, ModuleSyscallError> {
+) -> Result<narf_lib::tcb_arena::TcbArc<Module>, ModuleSyscallError> {
     sys_init_module_with_params(bytes, params)
 }
 
@@ -218,9 +265,16 @@ pub fn sys_finit_module_with_params(
 ///      `resolve` call (DESIGN.md §6)
 ///   3. remove from registry (drops the Arc, freeing placements)
 pub fn sys_delete_module(name: &str) -> Result<(), ModuleSyscallError> {
+    // Serialised with loads whole; see `sys_init_module_with_params`.
+    // The image unmap itself is deferred past this claim
+    // (`module_text::free`), which is safe because the gate is
+    // closed and exports are swept before the claim drops — a
+    // reload under the next claim allocates fresh VA while the old
+    // image drains.
+    let _lifecycle = loader::claim_lifecycle();
     let module = registry::lookup(name).ok_or(ModuleSyscallError::NotFound)?;
 
-    // SAFETY: registry::lookup gave us an Arc<Module> that owns its
+    // SAFETY: registry::lookup gave us an TcbArc<Module> that owns its
     // placements; we hold it until invoke_exit returns, after which
     // registry::remove drops the registry's reference.
     unsafe { loader::invoke_exit(&module) }.map_err(ModuleSyscallError::ExitFailed)?;
@@ -265,7 +319,7 @@ pub fn sys_delete_module(name: &str) -> Result<(), ModuleSyscallError> {
     registry::remove(name);
 
     // Drop /sys/module/<name>/ with the module. Its attribute closures
-    // hold Arc<Module> clones, so leaving it would keep a dead module
+    // hold TcbArc<Module> clones, so leaving it would keep a dead module
     // alive and a reload would inherit the previous load's tree.
     crate::sysfs_module::remove_module(name);
 
@@ -382,6 +436,10 @@ impl ModuleSyscallError {
             ModuleSyscallError::Load(LoadError::Image(_)) => -12,
             // -ENOEXEC: right file format, wrong machine.
             ModuleSyscallError::Load(LoadError::WrongArch { .. }) => -8,
+            // -EPERM: operator policy refused unconfined cross-module
+            // coexistence.
+            ModuleSyscallError::Load(LoadError::CrossModuleUnconfined) => -1,
+            ModuleSyscallError::Load(LoadError::BadOperatorGrant(_)) => -22,
             ModuleSyscallError::InitFailed(_) => -22,
             ModuleSyscallError::ExitFailed(crate::lifecycle::LifecycleError::Busy(_)) => -16,
             // Linux `delete_module`: a module still initialising or already

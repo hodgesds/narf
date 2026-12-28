@@ -152,7 +152,10 @@ fn set_fs_mount_key(
 ) {
     let previous = {
         let mut shard = FS_MOUNTS_TABLE[task_map_shard(key)].map.lock();
-        let mounts = shard.get_or_insert_with(BTreeMap::new).entry(key).or_default();
+        let mounts = shard
+            .get_or_insert_with(BTreeMap::new)
+            .entry(key)
+            .or_default();
         let slot = if root {
             &mut mounts.root
         } else {
@@ -222,7 +225,14 @@ pub(crate) fn set_fs_pwd(
     task_map_set(&CWD_TABLE, key, user_abs);
     set_fs_mount_key(key, false, active.clone());
     if let Some((dentry, mount_id)) = pin {
-        set_pwd_pin_key(key, FsPath { dentry, mount_id, active });
+        set_pwd_pin_key(
+            key,
+            FsPath {
+                dentry,
+                mount_id,
+                active,
+            },
+        );
     }
 }
 
@@ -311,8 +321,8 @@ pub(crate) fn personality_exec(task: u64) {
 pub(crate) fn personality_exec_image(task: u64, new_as: &AddressSpace) {
     #[cfg(target_arch = "x86_64")]
     if new_as.is_compat32_layout() {
-        let wants = crate::compat32::mm::lookup(new_as.identity())
-            .is_some_and(|mm| mm.read_implies_exec);
+        let wants =
+            crate::compat32::mm::lookup(new_as.identity()).is_some_and(|mm| mm.read_implies_exec);
         if wants {
             write_personality(task, read_personality(task) | READ_IMPLIES_EXEC);
         }
@@ -344,7 +354,6 @@ pub fn __test_personality_reset() {
 pub fn personality_of_pid(pid: u64) -> u32 {
     read_personality(proc_pid_to_tid(pid))
 }
-
 
 /// Initialise the per-task cwd registry. Boot calls this once
 /// before any user task can issue `Syscall::Chdir` / `Getcwd`.
@@ -640,7 +649,14 @@ pub(crate) fn set_fs_pwd_mount(
     let key = fs_key(task);
     set_fs_mount_key(key, false, active.clone());
     if let Some((dentry, mount_id)) = pin {
-        set_pwd_pin_key(key, FsPath { dentry, mount_id, active });
+        set_pwd_pin_key(
+            key,
+            FsPath {
+                dentry,
+                mount_id,
+                active,
+            },
+        );
     }
 }
 
@@ -676,10 +692,7 @@ pub(crate) enum PinRender {
     Unavailable,
 }
 
-fn mount_link_for_task(
-    task: u64,
-    mount_id: u64,
-) -> Option<narf_filesystem::MountLink> {
+fn mount_link_for_task(task: u64, mount_id: u64) -> Option<narf_filesystem::MountLink> {
     match mount_namespace_of(task) {
         Some(ns) => ns.mount_by_id(mount_id),
         None => narf_filesystem::registry().mount_by_id(mount_id),
@@ -800,16 +813,18 @@ pub(crate) fn cwd_from_pin(task: u64) -> PinnedCwd {
 /// always has one.
 fn initial_fs_path(task: u64) -> Option<FsPath> {
     let (dentry, mount_id) = match mount_namespace_of(task) {
-        Some(ns) => ns.resolve_absolute_with_root_identity("/", |_fs, root, _rel, (id, _)| {
-            (root, id)
-        })?,
-        None => narf_filesystem::registry().resolve_absolute_with_root_identity(
-            "/",
-            |_fs, root, _rel, (id, _)| (root, id),
-        )?,
+        Some(ns) => {
+            ns.resolve_absolute_with_root_identity("/", |_fs, root, _rel, (id, _)| (root, id))?
+        }
+        None => narf_filesystem::registry()
+            .resolve_absolute_with_root_identity("/", |_fs, root, _rel, (id, _)| (root, id))?,
     };
     let active = mount_active_at(task, "/");
-    Some(FsPath { dentry, mount_id, active })
+    Some(FsPath {
+        dentry,
+        mount_id,
+        active,
+    })
 }
 
 /// Run `f` on the table of `task`'s mount namespace.
@@ -847,9 +862,8 @@ pub(crate) fn task_chrooted(task: u64) -> bool {
         return root.as_deref().unwrap_or("/") != namespace_root_of(task);
     };
     // Where nothing is mounted at the root of the namespace, nobody has it.
-    namespace_root_path(task).is_none_or(|top| {
-        root.mount_id != top.mount_id || !Arc::ptr_eq(&root.dentry, &top.dentry)
-    })
+    namespace_root_path(task)
+        .is_none_or(|top| root.mount_id != top.mount_id || !Arc::ptr_eq(&root.dentry, &top.dentry))
 }
 
 /// [`normalize_abs`] of the host path `host`. No `..` leads out of the root of
@@ -901,10 +915,7 @@ fn set_pwd_pin_key(key: u64, pwd: FsPath) {
 fn set_root_pin_key(key: u64, root: FsPath, initial_pwd: Option<FsPath>) {
     ensure_fs_paths_key(key, initial_pwd);
     let mut shard = FS_PATH_TABLE[task_map_shard(key)].map.lock();
-    if let Some(paths) = shard
-        .as_mut()
-        .and_then(|entries| entries.get_mut(&key))
-    {
+    if let Some(paths) = shard.as_mut().and_then(|entries| entries.get_mut(&key)) {
         paths.root = Some(root);
     }
 }
@@ -963,8 +974,7 @@ pub(crate) fn path_at_or_under(path: &str, prefix: &str) -> bool {
     if prefix == "/" {
         return true;
     }
-    path == prefix
-        || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+    path == prefix || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
 }
 
 /// Which mount table `table` is, to tell it from the others.
@@ -974,8 +984,7 @@ fn mount_table_key(table: &narf_filesystem::VfsRegistry) -> usize {
 
 /// The keys of every fs_struct in use, by the mount table
 /// ([`mount_table_key`]) of the tasks that use it.
-fn fs_structs_by_table(
-) -> alloc::collections::BTreeMap<usize, alloc::collections::BTreeSet<u64>> {
+fn fs_structs_by_table() -> alloc::collections::BTreeMap<usize, alloc::collections::BTreeSet<u64>> {
     let table_of = |task: u64| match mount_namespace_of(task) {
         Some(ns) => mount_table_key(ns.store()),
         None => mount_table_key(narf_filesystem::registry()),
@@ -1732,7 +1741,9 @@ fn fd_inode(owner: u64, n: u32) -> Option<narf_filesystem::HeldInode> {
 fn linked_inode(owner: u64, link: OpenLink) -> Option<narf_filesystem::HeldInode> {
     match link {
         OpenLink::Fd(n) => fd_inode(owner, n),
-        OpenLink::Exe => Some(narf_filesystem::HeldInode::of_file(executable_of(owner)?.ops)),
+        OpenLink::Exe => Some(narf_filesystem::HeldInode::of_file(
+            executable_of(owner)?.ops,
+        )),
     }
 }
 
@@ -1740,7 +1751,10 @@ fn linked_inode(owner: u64, link: OpenLink) -> Option<narf_filesystem::HeldInode
 fn linked_file(
     owner: u64,
     link: OpenLink,
-) -> Option<(alloc::sync::Arc<dyn narf_filesystem::FileOps>, crate::fd::Description)> {
+) -> Option<(
+    alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    crate::fd::Description,
+)> {
     match link {
         OpenLink::Fd(n) => fd::with_table(owner, |table| {
             Some((table.get(n)?.ops.clone(), table.description(n)?))
@@ -1864,7 +1878,10 @@ fn search_after(resolved: &PinnedResolved) -> narf_filesystem::PinnedSearch {
     let below = resolved.remaining.len() + usize::from(leaf);
     new_search(
         path_components(&resolved.host_path).saturating_sub(below),
-        resolved.dir.directory().map(narf_filesystem::HeldInode::Dir),
+        resolved
+            .dir
+            .directory()
+            .map(narf_filesystem::HeldInode::Dir),
     )
 }
 
@@ -1886,9 +1903,17 @@ fn search_by_name(
     // `..` is left for the walk: it searches the directory that it leads out of.
     let (spelled, components, held) = if let Some(host) = path.strip_prefix(HOST_ANCHORED) {
         let base = base.trim_start_matches(HOST_ANCHORED);
-        (alloc::string::String::from(host), path_components(base), start.held)
+        (
+            alloc::string::String::from(host),
+            path_components(base),
+            start.held,
+        )
     } else if path.starts_with('/') {
-        (apply_chroot(path), path_components(&apply_chroot(base)), start.held)
+        (
+            apply_chroot(path),
+            path_components(&apply_chroot(base)),
+            start.held,
+        )
     } else {
         let cwd = apply_chroot(&cwd_of(task));
         let held = start.held.or_else(|| {
@@ -1896,7 +1921,11 @@ fn search_by_name(
             Some(narf_filesystem::HeldInode::Dir(pwd))
         });
         let components = path_components(&cwd) + path_components(base);
-        (alloc::format!("{}/{path}", cwd.trim_end_matches('/')), components, held)
+        (
+            alloc::format!("{}/{path}", cwd.trim_end_matches('/')),
+            components,
+            held,
+        )
     };
     // A root that is known by its name alone does not stop the walk of a `..`.
     let is_bound = root_pin(task).is_some() || root_dir_prefix(task).is_none_or(|root| root == "/");
@@ -2008,21 +2037,16 @@ const SYMLOOP_MAX: usize = 40;
 /// a component "crosses a mount", which the single-fs fast walk cannot see.
 fn current_single_mount_root(
     path: &str,
-) -> Option<(
-    alloc::sync::Arc<narf_filesystem::Dentry>,
-    &str,
-    u64,
-)> {
+) -> Option<(alloc::sync::Arc<narf_filesystem::Dentry>, &str, u64)> {
     let (root, rel_start, mount_id) = if let Some(namespace) = current_mount_namespace() {
-        namespace.resolve_absolute_single_mount_with_root(
-            path,
-            |_fs, root, rel, mount_id| (root, path.len() - rel.len(), mount_id),
-        )?
+        namespace.resolve_absolute_single_mount_with_root(path, |_fs, root, rel, mount_id| {
+            (root, path.len() - rel.len(), mount_id)
+        })?
     } else {
-        narf_filesystem::registry().resolve_absolute_single_mount_with_root(
-            path,
-            |_fs, root, rel, mount_id| (root, path.len() - rel.len(), mount_id),
-        )?
+        narf_filesystem::registry()
+            .resolve_absolute_single_mount_with_root(path, |_fs, root, rel, mount_id| {
+                (root, path.len() - rel.len(), mount_id)
+            })?
     };
     Some((root, &path[rel_start..], mount_id))
 }
@@ -2151,7 +2175,6 @@ fn symlink_refused(scope: Option<&ResolveScope>, link_path: &str) -> bool {
     // `MOUNT_ATTR_NOSYMFOLLOW` on the mount the LINK lives on.
     current_mount_flags_at(link_path) & narf_filesystem::mnt_flags::NOSYMFOLLOW != 0
 }
-
 
 /// Fast path for [`resolve_vfs_symlink_path`]: a single O(depth) forward walk
 /// that carries the parent-directory handle and looks each component up
@@ -2465,35 +2488,30 @@ fn resolve_vfs_symlink_path_impl(
     // and every mount it crosses is reached through the root. A result is
     // then inside the scope by construction; there is nothing to judge
     // afterwards, and no mountpoint dentry or recorded parent id is read.
-    let scoped_resolved = scope
-        .as_ref()
-        .filter(|sc| sc.is_scoped())
-        .and_then(|sc| {
-            let pin = sc.root_pin.as_ref()?;
-            // `expanded` and `sc.root` are both host-absolute; the walk
-            // below the root can only be what is below it.
-            let rel = host_path_below(&expanded, &sc.root)?;
-            let mut walker = pinned_scope_from(&scope, stat_exe);
-            walker.beneath = sc.beneath;
-            exempt_below(search.as_deref_mut(), &expanded, rel);
-            run_pinned_walk(
-                pin.clone(),
-                pin.clone(),
-                rel,
-                follow_final,
-                walker,
-                search.as_deref_mut(),
-            )
-        });
+    let scoped_resolved = scope.as_ref().filter(|sc| sc.is_scoped()).and_then(|sc| {
+        let pin = sc.root_pin.as_ref()?;
+        // `expanded` and `sc.root` are both host-absolute; the walk
+        // below the root can only be what is below it.
+        let rel = host_path_below(&expanded, &sc.root)?;
+        let mut walker = pinned_scope_from(&scope, stat_exe);
+        walker.beneath = sc.beneath;
+        exempt_below(search.as_deref_mut(), &expanded, rel);
+        run_pinned_walk(
+            pin.clone(),
+            pin.clone(),
+            rel,
+            follow_final,
+            walker,
+            search.as_deref_mut(),
+        )
+    });
     let walked_from_root = scoped_resolved.is_some();
     let finish = |resolved: PinnedResolved| {
         if let Some(sc) = scope.as_ref() {
             // No scope root pin to walk from (a detached mount's dirfd, or
             // a name the walk could not resolve): judge the rendered
             // HOST path against the HOST path of the scope root.
-            if sc.is_scoped()
-                && !walked_from_root
-                && !path_is_within(&resolved.host_path, &sc.root)
+            if sc.is_scoped() && !walked_from_root && !path_is_within(&resolved.host_path, &sc.root)
             {
                 return Err(EXDEV);
             }
@@ -2506,8 +2524,7 @@ fn resolve_vfs_symlink_path_impl(
     // active: a scoped call needs the dentry checks above, which the fast
     // path's bare string cannot carry.
     if scope.is_none() {
-        if let Some(resolved) = resolve_vfs_symlink_path_fast(&expanded, follow_final, &scope)
-        {
+        if let Some(resolved) = resolve_vfs_symlink_path_fast(&expanded, follow_final, &scope) {
             return Ok((resolved, None));
         }
     }
@@ -2633,7 +2650,10 @@ fn path_is_within(path: &str, root: &str) -> bool {
         return true;
     }
     let root = root.trim_end_matches('/');
-    path == root || (path.len() > root.len() && path.starts_with(root) && path.as_bytes()[root.len()] == b'/')
+    path == root
+        || (path.len() > root.len()
+            && path.starts_with(root)
+            && path.as_bytes()[root.len()] == b'/')
 }
 
 /// The join-and-normalize half of [`resolve_cwd_path`] — the USER-VIEW
@@ -2718,11 +2738,7 @@ fn normalize_user_walk(task: u64, joined: &str) -> WalkedPath {
             name => out.push(alloc::string::String::from(name)),
         }
         let walked_on = components[index + 1..].iter().any(|next| !next.is_empty());
-        if !walked_on
-            || jumps >= SYMLOOP_MAX
-            || out.len() < 2
-            || out[out.len() - 2] != "fd"
-        {
+        if !walked_on || jumps >= SYMLOOP_MAX || out.len() < 2 || out[out.len() - 2] != "fd" {
             continue;
         }
         let prefix = alloc::format!("/{}", out.join("/"));
@@ -3023,10 +3039,7 @@ pub(crate) fn resolve_dir_absolute(
 /// alone. Refs #3177.
 fn resolve_dir_dentry_absolute(
     path: &str,
-) -> Option<(
-    alloc::sync::Arc<narf_filesystem::Dentry>,
-    u64,
-)> {
+) -> Option<(alloc::sync::Arc<narf_filesystem::Dentry>, u64)> {
     fn walk(path: &str) -> Option<(alloc::sync::Arc<narf_filesystem::Dentry>, u64)> {
         current_resolve_absolute_with_root_identity(path, |fs, root, rel, (mount_id, _)| {
             if rel.is_empty() && fs.root_file().is_some() {
@@ -3041,8 +3054,7 @@ fn resolve_dir_dentry_absolute(
         })
         .flatten()
     }
-    walk(path)
-        .or_else(|| resolve_vfs_symlink_path(path, true).and_then(|expanded| walk(&expanded)))
+    walk(path).or_else(|| resolve_vfs_symlink_path(path, true).and_then(|expanded| walk(&expanded)))
 }
 
 /// Resolve a path to its file-shaped node in the current task's mount
@@ -3076,7 +3088,11 @@ pub(crate) fn resolve_file_absolute_ext(
 /// Apply Linux `*at` anchoring before the ordinary cwd/chroot rewrite.
 /// Absolute paths ignore `dirfd`; relative paths require `AT_FDCWD` or an
 /// open directory fd. Errors are negative Linux errno values.
-pub(crate) fn resolve_at_path(task: u64, dirfd: i64, raw: &str) -> Result<alloc::string::String, i64> {
+pub(crate) fn resolve_at_path(
+    task: u64,
+    dirfd: i64,
+    raw: &str,
+) -> Result<alloc::string::String, i64> {
     const AT_FDCWD: i64 = -100;
     let dirfd = dirfd as i32 as i64;
     if raw.starts_with('/') || dirfd == AT_FDCWD {
@@ -3497,7 +3513,9 @@ fn open_file_landing(owner: u64, link: OpenLink) -> Option<ProcFdLanding> {
     let (ops, name) = crate::fd::with_table(owner, |table| {
         Some((
             table.get(n)?.ops.clone(),
-            table.description(n).and_then(|description| description.name()),
+            table
+                .description(n)
+                .and_then(|description| description.name()),
         ))
     })
     .flatten()?;
@@ -3515,7 +3533,14 @@ fn open_file_landing(owner: u64, link: OpenLink) -> Option<ProcFdLanding> {
 /// The stat tuple of an object a walk landed on rather than looked up.
 fn path_stat_of(ops: &dyn narf_filesystem::FileOps) -> PathStat {
     let (uid, gid) = ops.owners();
-    (ops.stat(), ops.ino(), ops.rdev(), uid, gid, ops.inode_attrs())
+    (
+        ops.stat(),
+        ops.ino(),
+        ops.rdev(),
+        uid,
+        gid,
+        ops.inode_attrs(),
+    )
 }
 
 /// The object that a chmod or chown by name is about. Errors are negative
@@ -3710,9 +3735,7 @@ fn name_too_long_in(dir: &str, comp: &str) -> bool {
         return false;
     }
     let dir = if dir.is_empty() { "/" } else { dir };
-    !current_resolve_absolute(dir, |fs, _root, _rel| {
-        matches!(fs.name(), "proc" | "sysfs")
-    })
+    !current_resolve_absolute(dir, |fs, _root, _rel| matches!(fs.name(), "proc" | "sysfs"))
         .unwrap_or(false)
 }
 
@@ -3818,8 +3841,7 @@ fn path_walk_failure(path: &str) -> Option<narf_filesystem::FsError> {
             // PermissionDenied: a `/proc/<pid>` link that the caller may not
             // follow.
             Some(Err(error))
-                if error.stops_lookup()
-                    || error == narf_filesystem::FsError::PermissionDenied =>
+                if error.stops_lookup() || error == narf_filesystem::FsError::PermissionDenied =>
             {
                 Some(error)
             }
@@ -3918,7 +3940,9 @@ fn stat_walked(
     follow_final: bool,
     request: StatRequest,
 ) -> Result<(PathStat, StatLanding), narf_filesystem::FsError> {
-    let landing = walked.link_landing(PtraceCreds::Fs).filter(|_| follow_final);
+    let landing = walked
+        .link_landing(PtraceCreds::Fs)
+        .filter(|_| follow_final);
     match landing {
         Some(ProcFdLanding::Object(ops)) => {
             let mut landing = StatLanding {
@@ -4064,9 +4088,7 @@ fn stat_ino_path_dir_aware_depth(
     // `filename_lookup`'s. Trying the path's other shapes now could only
     // turn it into a wrong ENOENT.
     if let Some(error) = first.filter(|error| {
-        refused_link
-            || error.stops_lookup()
-            || *error == narf_filesystem::FsError::PermissionDenied
+        refused_link || error.stops_lookup() || *error == narf_filesystem::FsError::PermissionDenied
     }) {
         return Err(error);
     }
@@ -4075,8 +4097,7 @@ fn stat_ino_path_dir_aware_depth(
     let retried = |result: Result<PathStat, narf_filesystem::FsError>| {
         result.map_err(|error| match first {
             Some(first)
-                if !error.stops_lookup()
-                    && error != narf_filesystem::FsError::PermissionDenied =>
+                if !error.stops_lookup() && error != narf_filesystem::FsError::PermissionDenied =>
             {
                 first
             }
@@ -4342,7 +4363,10 @@ impl narf_filesystem::FileOps for DirFdFile {
         input: &'a [u8],
         out_size: usize,
     ) -> narf_filesystem::FsFuture<'a, narf_filesystem::FsIoctlReply> {
-        self.dir.ioctl_async(cmd, arg, input, out_size)
+        self.dir.ioctl_async_scoped(cmd, arg, input, out_size)
+    }
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        self.dir.ioctl_domain()
     }
     fn ioctl_user<'a>(
         &'a self,
@@ -4350,7 +4374,7 @@ impl narf_filesystem::FileOps for DirFdFile {
         arg: u64,
         context: &'a dyn narf_filesystem::IoctlContext,
     ) -> narf_filesystem::FsFuture<'a, u64> {
-        self.dir.ioctl_user(cmd, arg, context)
+        self.dir.ioctl_user_scoped(cmd, arg, context)
     }
     /// A directory fd has no readable/writable stream (read/write are
     /// EISDIR; enumeration is getdents64). Report NOT ready so a poll/epoll
@@ -4410,16 +4434,21 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
     }
 
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, narf_filesystem::FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(self.inner.ioctl_domain());
         self.inner.ioctl(cmd, arg)
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        self.inner.ioctl_domain()
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
         arg: u64,
         context: &'a dyn narf_filesystem::IoctlContext,
     ) -> narf_filesystem::FsFuture<'a, u64> {
-        self.inner.ioctl_user(cmd, arg, context)
+        self.inner.ioctl_user_scoped(cmd, arg, context)
     }
 
     fn poll_readiness(&self) -> u32 {
@@ -4470,8 +4499,11 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
     // a blocking read had no readiness source to park on and failed EAGAIN
     // (sudo / su password prompts).
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        self.inner.readiness()
+    fn with_readiness(
+        &self,
+        f: &mut dyn FnMut(&narf_lib::readiness::Readiness),
+    ) -> bool {
+        self.inner.with_readiness(f)
     }
 
     fn readiness_notifies(&self) -> bool {
@@ -4538,7 +4570,7 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
         input: &'a [u8],
         out_size: usize,
     ) -> narf_filesystem::FsFuture<'a, narf_filesystem::FsIoctlReply> {
-        self.inner.ioctl_async(cmd, arg, input, out_size)
+        self.inner.ioctl_async_scoped(cmd, arg, input, out_size)
     }
 
     fn flush<'a>(&'a self, lock_owner: u64) -> narf_filesystem::FsFuture<'a, ()> {
@@ -4586,12 +4618,15 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
 #[doc(hidden)]
 pub fn __test_open_dir_fd(task: u64, path: &str) -> Option<u32> {
     let dirops = resolve_dir_absolute(path)?;
-    fd::install(task, crate::fd::FdEntry {
+    fd::install(
+        task,
+        crate::fd::FdEntry {
             ops: alloc::sync::Arc::new(DirFdFile { dir: dirops }),
             offset: 0,
             flags: 0,
             status_flags: 0,
-        })
+        },
+    )
 }
 
 // ── Brk — per-task heap break ──────────────────────────────────────
@@ -4754,9 +4789,10 @@ impl core::fmt::Debug for ExecSource {
                 .debug_struct("ExecSource::Mem")
                 .field("len", &bytes.len())
                 .finish(),
-            ExecSource::File { size, .. } => {
-                f.debug_struct("ExecSource::File").field("size", size).finish()
-            }
+            ExecSource::File { size, .. } => f
+                .debug_struct("ExecSource::File")
+                .field("size", size)
+                .finish(),
         }
     }
 }
@@ -4771,9 +4807,7 @@ impl crate::elf::ExecBytes for ExecSource {
 
     fn read_exact_at(&self, off: u64, dst: &mut [u8]) -> Result<(), crate::elf::ElfError> {
         match self {
-            ExecSource::Mem(bytes) => {
-                crate::elf::ExecBytes::read_exact_at(&bytes[..], off, dst)
-            }
+            ExecSource::Mem(bytes) => crate::elf::ExecBytes::read_exact_at(&bytes[..], off, dst),
             ExecSource::File { ops, size } => {
                 let end = off
                     .checked_add(dst.len() as u64)
@@ -4792,7 +4826,8 @@ impl crate::elf::ExecBytes for ExecSource {
                     // task dies on its way out), and the read, which may have a
                     // virtio-blk request DMA-ing into a pooled scratch buffer,
                     // finishes in the background into its own buffer.
-                    match crate::killable_wait::read_into(ops, off + done as u64, &mut dst[done..]) {
+                    match crate::killable_wait::read_into(ops, off + done as u64, &mut dst[done..])
+                    {
                         // A read that stops short of a range inside the file
                         // means the file changed under us or the device is
                         // lying; either way the caller must not get zeros.
@@ -5274,7 +5309,9 @@ fn do_execve_resolved(
                     .iter()
                     .position(|&c| c == b'\n')
                     .unwrap_or(prefix.len());
-                let line = core::str::from_utf8(&prefix[2..line_end]).unwrap_or("").trim();
+                let line = core::str::from_utf8(&prefix[2..line_end])
+                    .unwrap_or("")
+                    .trim();
                 // interpreter = first whitespace-delimited token; the remainder
                 // (trimmed) is a SINGLE optional argument (Linux semantics).
                 let (interp, optarg) = match line.find([' ', '\t']) {
@@ -5764,14 +5801,14 @@ pub(crate) fn exec_commit(
         narf_lib::sync::without_interrupts(|| {
             let _ = new_as.activate();
             crate::perf_event::exec_mm_switched(new_as.identity());
-        // Publish the new CR3 so a later preempt/park resume re-activates the
-        // post-execve AS (not the pre-execve one) — see set_current_user_cr3.
-        #[cfg(target_arch = "x86_64")]
-        {
-            let cr3: u64;
-            // SAFETY: Reading the current CPU's CR3 register has no side-effects.
-            unsafe {
-                core::arch::asm!("mov {v}, cr3", v = out(reg) cr3,
+            // Publish the new CR3 so a later preempt/park resume re-activates the
+            // post-execve AS (not the pre-execve one) — see set_current_user_cr3.
+            #[cfg(target_arch = "x86_64")]
+            {
+                let cr3: u64;
+                // SAFETY: Reading the current CPU's CR3 register has no side-effects.
+                unsafe {
+                    core::arch::asm!("mov {v}, cr3", v = out(reg) cr3,
                     options(nostack, nomem, preserves_flags));
                 }
                 narf_scheduler::stackful::set_current_user_cr3(cr3);
@@ -5850,7 +5887,8 @@ pub(crate) fn exec_commit(
         // (`start_thread` comes before both on Linux), and start it with what
         // the tracer left in them.
         crate::task_events::exec_returned(traced_call);
-        let traced = crate::ptrace::is_traced(task) && report_exec_with_image(ctx, entry, rsp, old_tid);
+        let traced =
+            crate::ptrace::is_traced(task) && report_exec_with_image(ctx, entry, rsp, old_tid);
         let top = narf_scheduler::stackful::current_stackful_stack_top();
         // `flush_thread`'s clean FPSIMD state for the new image. Loaded last,
         // right before each jump: kernel code is hard-float, so anything
@@ -5884,7 +5922,9 @@ pub(crate) fn exec_commit(
                 if ia32 {
                     // SAFETY: as below, in compatibility mode.
                     unsafe {
-                        narf_arch::x86_64::user_mode::enter_user_mode_compat_resume_at_top(state, top)
+                        narf_arch::x86_64::user_mode::enter_user_mode_compat_resume_at_top(
+                            state, top,
+                        )
                     };
                 }
                 // SAFETY: `reset_fp` is live and aligned and FPEN is enabled;
@@ -5902,9 +5942,7 @@ pub(crate) fn exec_commit(
             // SAFETY: as below; the loader mapped entry/rsp below 4 GiB. CS =
             // __USER32_CS with the fresh-image data segments and zero FS/GS
             // bases (Linux `start_thread_ia32`).
-            unsafe {
-                narf_arch::x86_64::user_mode::enter_user_mode_compat_at_top(entry, rsp, top)
-            };
+            unsafe { narf_arch::x86_64::user_mode::enter_user_mode_compat_at_top(entry, rsp, top) };
         }
         // SAFETY: `reset_fp` (aarch64) is live and aligned and FPEN is
         // enabled; new AS active; entry/rsp mapped by the loader; resets the
@@ -6128,10 +6166,7 @@ fn proc_task_link_path(task: u64, host_path: &str) -> bool {
 /// failed open as "this client is sandboxed", parking the connection until it
 /// is disconnected (`src/modules/flatpak-utils.h`, `module-access.c`). Every
 /// PipeWire client in a container hangs at connect without it.
-pub(crate) fn proc_task_link_target(
-    task: u64,
-    host_path: &str,
-) -> Option<alloc::string::String> {
+pub(crate) fn proc_task_link_target(task: u64, host_path: &str) -> Option<alloc::string::String> {
     if !proc_task_link_path(task, host_path) {
         return None;
     }
@@ -6186,10 +6221,7 @@ pub(crate) const FMODE_EXEC: u64 = 0x20;
 /// ACL. A capability overrides those only for a file with at least one x bit.
 /// Errors are POSITIVE errnos.
 #[inline(never)]
-pub(crate) fn may_exec_inode(
-    task: u64,
-    file: &dyn narf_filesystem::FileOps,
-) -> Result<(), i64> {
+pub(crate) fn may_exec_inode(task: u64, file: &dyn narf_filesystem::FileOps) -> Result<(), i64> {
     let is_regular =
         |mode: narf_filesystem::Mode| mode.file_type == narf_filesystem::FileType::File;
     if !file.admits_caller() || !is_regular(file.stat().mode) {
@@ -7007,15 +7039,17 @@ pub(crate) unsafe fn cmpxchg_user_u32(uptr: u64, old: u32, new: u32) -> Result<u
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     unsafe {
         let a = &*(ptr as *const core::sync::atomic::AtomicU32);
-        Ok(match a.compare_exchange(
-            old,
-            new,
-            core::sync::atomic::Ordering::SeqCst,
-            core::sync::atomic::Ordering::SeqCst,
-        ) {
-            Ok(v) => v,
-            Err(v) => v,
-        })
+        Ok(
+            match a.compare_exchange(
+                old,
+                new,
+                core::sync::atomic::Ordering::SeqCst,
+                core::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(v) => v,
+                Err(v) => v,
+            },
+        )
     }
 }
 
@@ -7078,7 +7112,11 @@ pub(crate) unsafe fn copy_to_user(dst_uptr: u64, src: &[u8]) -> Result<(), u64> 
 /// `src` must retain at least `len` readable bytes for the duration of the
 /// copy. Destination must obey copy_to_user's user-access contract. No Rust
 /// reference may alias externally mutable source bytes during the copy.
-pub(crate) unsafe fn copy_raw_to_user(dst_uptr: u64, src: *const u8, len: usize) -> Result<(), u64> {
+pub(crate) unsafe fn copy_raw_to_user(
+    dst_uptr: u64,
+    src: *const u8,
+    len: usize,
+) -> Result<(), u64> {
     validate_user_range(dst_uptr, len)?;
     let dst = dst_uptr as *mut u8;
     // SAFETY: src is a live kernel slice; dst is range-validated; the
@@ -7348,9 +7386,7 @@ pub(crate) fn snapshot_current_mount_namespace(
 /// `None` means the initial user namespace, which is also the answer in
 /// builds without the `container` feature — there are no user namespaces
 /// there, so every mount namespace is the host's.
-pub(crate) fn ns_owner_for(
-    task: u64,
-) -> Option<alloc::sync::Arc<dyn narf_filesystem::NsOwner>> {
+pub(crate) fn ns_owner_for(task: u64) -> Option<alloc::sync::Arc<dyn narf_filesystem::NsOwner>> {
     #[cfg(feature = "container")]
     {
         crate::namespaces::user_ns_of(task)
@@ -7956,11 +7992,7 @@ fn current_bind_mount(
 
 /// Whether `path_pivot_root` refuses this pivot because one of the mounts it
 /// would detach from or attach to is shared, or the new root is locked.
-pub(crate) fn current_pivot_is_refused(
-    old_root: &str,
-    new_root: &str,
-    put_old: &str,
-) -> bool {
+pub(crate) fn current_pivot_is_refused(old_root: &str, new_root: &str, put_old: &str) -> bool {
     if let Some(ns) = current_mount_namespace() {
         ns.pivot_is_refused(old_root, new_root, put_old)
     } else {
@@ -8039,9 +8071,9 @@ pub fn namespace_fd_for_task(
             })
     };
     let held = match flavour {
-        NsFlavour::Mnt => HeldNs::Mnt(
-            mount_namespace_of(task).unwrap_or_else(narf_filesystem::initial_mount_ns),
-        ),
+        NsFlavour::Mnt => {
+            HeldNs::Mnt(mount_namespace_of(task).unwrap_or_else(narf_filesystem::initial_mount_ns))
+        }
         NsFlavour::Cgroup => {
             #[cfg(feature = "cgroup")]
             {
@@ -8092,8 +8124,7 @@ pub fn task_is_in_fs_namespace(task: u64, held: &crate::namespaces::HeldNs) -> b
         HeldNs::Mnt(ns) => {
             // No per-task entry means the task is in the INITIAL mount
             // namespace, which is a real object with a reserved id.
-            let mine = mount_namespace_of(task)
-                .map_or(narf_filesystem::NS_INIT_ID_MNT, |n| n.id());
+            let mine = mount_namespace_of(task).map_or(narf_filesystem::NS_INIT_ID_MNT, |n| n.id());
             mine == ns.id()
         }
         #[cfg(feature = "cgroup")]
@@ -8240,18 +8271,8 @@ pub fn proc_ns_mountinfo(pid: u64) -> Option<alloc::string::String> {
     let task = proc_pid_to_tid(pid);
     let mut s = alloc::string::String::new();
     use core::fmt::Write as _;
-    for (
-        id,
-        parent,
-        visible,
-        name,
-        mnt_opts,
-        sb_opts,
-        super_flags,
-        source,
-        root,
-        propagation,
-    ) in mountinfo_rows_seen_by(task)
+    for (id, parent, visible, name, mnt_opts, sb_opts, super_flags, source, root, propagation) in
+        mountinfo_rows_seen_by(task)
     {
         // Then the option halves: this attachment's MNT_* flags, the
         // filesystem's `show_options` text, and the superblock's `rw`/`ro` +
@@ -8262,16 +8283,7 @@ pub fn proc_ns_mountinfo(pid: u64) -> Option<alloc::string::String> {
         let _ = writeln!(
             s,
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            id,
-            parent,
-            visible,
-            name,
-            mnt_opts,
-            sb_opts,
-            super_flags,
-            source,
-            root,
-            propagation
+            id, parent, visible, name, mnt_opts, sb_opts, super_flags, source, root, propagation
         );
     }
     (!has_left_fs(task)).then_some(s)
@@ -8595,8 +8607,7 @@ pub fn proc_ns_idmap_owners(pid: u64) -> Option<(u32, u32)> {
 
 static ROOT_DIR_TABLE: TaskMapTable<alloc::string::String> =
     [const { TaskMapShard::new() }; TASK_MAP_SHARDS];
-static ROOT_DIR_COUNT: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
+static ROOT_DIR_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 #[inline]
 fn root_dir_prefix(task: u64) -> Option<alloc::string::String> {
@@ -8795,7 +8806,11 @@ pub(crate) fn set_fs_root(
     set_root_dir_key(key, root);
     set_fs_mount_key(key, true, active.clone());
     if let Some((dentry, mount_id)) = pin {
-        let pin = FsPath { dentry, mount_id, active };
+        let pin = FsPath {
+            dentry,
+            mount_id,
+            active,
+        };
         // A new entry starts with the initial pwd pin; an existing
         // entry keeps the one it has.
         let initial_pwd = if task_map_get(&FS_PATH_TABLE, key).is_none() {
@@ -8863,7 +8878,6 @@ pub fn install_root_dir(task: u64, root: &str) -> bool {
     true
 }
 
-
 /// Test hook — drop every per-task entry.
 #[doc(hidden)]
 pub fn __test_root_dir_reset() {
@@ -8923,7 +8937,6 @@ pub(crate) fn apply_chroot(path: &str) -> alloc::string::String {
     out.push_str(path);
     out
 }
-
 
 // ── Wave-71: chroot(2) ────────────────────────────────────────────
 
@@ -9139,8 +9152,7 @@ pub(crate) fn cpu_clock_res_ns(clock: i32) -> u64 {
 // wrong answer — and it could not be fixed without re-keying first.
 static IOPRIO_TABLE: narf_lib::sync::IrqSafeSpinLock<
     Option<BTreeMap<u64, alloc::sync::Arc<core::sync::atomic::AtomicU32>>>,
-> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+> = narf_lib::sync::IrqSafeSpinLock::new(None);
 static IOPRIO_ROWS: AtomicUsize = AtomicUsize::new(0);
 
 /// Linux's default when a task has no io_context: `IOPRIO_CLASS_BE` in the
@@ -9453,10 +9465,7 @@ fn note_pending_transition(before: u64, after: u64) {
     }
 }
 
-fn pending_signal_bits_update<R>(
-    task: u64,
-    update: impl FnOnce(&mut u64) -> R,
-) -> Option<R> {
+fn pending_signal_bits_update<R>(task: u64, update: impl FnOnce(&mut u64) -> R) -> Option<R> {
     let (result, added) = {
         let mut values = SIGNAL_PENDING[signal_bits_bucket(task)].values.lock();
         let slot = values.as_mut()?.entry(task).or_insert(0);
@@ -10362,7 +10371,10 @@ pub(crate) fn exec_move_private_pending(from: u64, to: u64) {
         let bits = signal_bits_get(&SIGNAL_PENDING, from);
         let mut infos = alloc::vec::Vec::new();
         for signum in 1..=64 {
-            let waiting = queue.infos.as_mut().and_then(|map| map.remove(&(from, signum)));
+            let waiting = queue
+                .infos
+                .as_mut()
+                .and_then(|map| map.remove(&(from, signum)));
             infos.extend(waiting.map(|waiting| (signum, waiting)));
             queue.clear(signum);
         }
@@ -10480,7 +10492,6 @@ pub(crate) fn take_sigqueue_info(task: u64, signum: u32) -> Option<SigqueuePaylo
 pub(crate) fn sigqueue_more_queued(task: u64, signum: u32) -> bool {
     PendingQueue::lock(task).oldest(signum).is_some()
 }
-
 
 /// Drop every queued payload and its pending bit for `(task, signum)` when
 /// the signal is consumed by an ignoring disposition (SIG_IGN / default-Ignore):
@@ -10749,10 +10760,7 @@ fn smoke_sigreturn_prunes_abandoned_regular_frames() -> narf_kernel_test::TestRe
     TestResult::Pass
 }
 #[cfg(feature = "kernel-test")]
-narf_kernel_test::kernel_test_in!(
-    "userspace",
-    smoke_sigreturn_prunes_abandoned_regular_frames
-);
+narf_kernel_test::kernel_test_in!("userspace", smoke_sigreturn_prunes_abandoned_regular_frames);
 
 /// Record the pre-handler mask on the CURRENT (top) delivery record.
 fn set_sigreturn_saved_mask(task: u64, mask: u64) {
@@ -10810,7 +10818,10 @@ static SUSPEND_SAVED_MASKS: AtomicUsize = AtomicUsize::new(0);
 
 fn set_suspend_saved_mask(task: u64, mask: u64) {
     let mut g = SUSPEND_SAVED_MASK.lock();
-    if g.get_or_insert_with(BTreeMap::new).insert(task, mask).is_none() {
+    if g.get_or_insert_with(BTreeMap::new)
+        .insert(task, mask)
+        .is_none()
+    {
         SUSPEND_SAVED_MASKS.fetch_add(1, Ordering::Release);
     }
 }
@@ -10876,14 +10887,19 @@ fn smoke_delivery_mask_preserves_suspend_record() -> narf_kernel_test::TestResul
     let retained = take_suspend_saved_mask(task);
     let ordinary = signal_mask_for_delivery();
     set_signal_mask_for_task(task, old);
-    if let Some(prior) = prior_suspend { set_suspend_saved_mask(task, prior); }
+    if let Some(prior) = prior_suspend {
+        set_suspend_saved_mask(task, prior);
+    }
     if selected != sig_bit(12) || retained != Some(sig_bit(12)) || ordinary != sig_bit(15) {
         return TestResult::Fail("frame mask did not preserve the original suspended-wait mask");
     }
     TestResult::Pass
 }
 #[cfg(feature = "kernel-test")]
-narf_kernel_test::kernel_test_in!("userspace/signals", smoke_delivery_mask_preserves_suspend_record);
+narf_kernel_test::kernel_test_in!(
+    "userspace/signals",
+    smoke_delivery_mask_preserves_suspend_record
+);
 
 /// Install a syscall-scoped temporary signal mask while preserving the mask
 /// from the syscall's first entry across RIP-rewind park/re-executions.
@@ -11007,8 +11023,14 @@ fn signal_pending_for_delivery(task: u64) -> u64 {
     }
     let notified = crate::user_task::with_user_task_ctx(task, |ctx| {
         ctx.signal_delivery_notified.load(Ordering::Acquire)
-    }).unwrap_or(true);
-    private | if notified { shared } else { shared & UNBLOCKABLE_MASK }
+    })
+    .unwrap_or(true);
+    private
+        | if notified {
+            shared
+        } else {
+            shared & UNBLOCKABLE_MASK
+        }
 }
 
 #[cfg(feature = "kernel-test")]
@@ -11063,8 +11085,14 @@ fn smoke_shared_signal_selected_thread_and_consumers() -> narf_kernel_test::Test
     if signal_pending_of(LEADER) & alarm != 0 {
         return TestResult::Fail("sigwait did not consume the process-wide instance");
     }
-    leader.uctx.signal_delivery_notified.store(false, Ordering::Release);
-    sibling.uctx.signal_delivery_notified.store(false, Ordering::Release);
+    leader
+        .uctx
+        .signal_delivery_notified
+        .store(false, Ordering::Release);
+    sibling
+        .uctx
+        .signal_delivery_notified
+        .store(false, Ordering::Release);
     ensure_signal_pending_slot(LEADER);
     if !raise_group_signal_irq(LEADER, 14)
         || !has_interrupting_signal(LEADER)
@@ -11078,29 +11106,44 @@ fn smoke_shared_signal_selected_thread_and_consumers() -> narf_kernel_test::Test
     if has_interrupting_signal(LEADER) || !has_interrupting_signal(SIBLING) {
         return TestResult::Fail("mask change did not retarget the shared signal");
     }
-    leader.uctx.signal_delivery_notified.store(false, Ordering::Release);
+    leader
+        .uctx
+        .signal_delivery_notified
+        .store(false, Ordering::Release);
     set_signal_mask_for_task(LEADER, 0);
     if !has_interrupting_signal(LEADER) {
         return TestResult::Fail("unblocking pending shared work did not notify the thread");
     }
     flush_group_pending_signal(LEADER, 14);
-    sibling.uctx.signal_delivery_notified.store(false, Ordering::Release);
+    sibling
+        .uctx
+        .signal_delivery_notified
+        .store(false, Ordering::Release);
     // Thread-directed pending is independent of the shared notification gate.
     raise_signal_pending(SIBLING, 10);
-    sibling.uctx.signal_delivery_notified.store(false, Ordering::Release);
+    sibling
+        .uctx
+        .signal_delivery_notified
+        .store(false, Ordering::Release);
     if !has_interrupting_signal(SIBLING) {
         return TestResult::Fail("private pending was suppressed by shared selection");
     }
     clear_signal_pending(SIBLING, 10);
     let _ = raise_group_signal(LEADER, 19, GroupSigInfo::Kernel);
-    sibling.uctx.signal_delivery_notified.store(false, Ordering::Release);
+    sibling
+        .uctx
+        .signal_delivery_notified
+        .store(false, Ordering::Release);
     if !is_signal_pending(SIBLING) {
         return TestResult::Fail("unnotified sibling suppressed an uncatchable stop");
     }
     TestResult::Pass
 }
 #[cfg(feature = "kernel-test")]
-narf_kernel_test::kernel_test_in!("userspace/signals", smoke_shared_signal_selected_thread_and_consumers);
+narf_kernel_test::kernel_test_in!(
+    "userspace/signals",
+    smoke_shared_signal_selected_thread_and_consumers
+);
 
 /// The return-to-user gate (Linux `TIF_SIGPENDING`) is set by every writer
 /// that can make work actionable for a thread and stays clear otherwise:
@@ -11145,7 +11188,9 @@ fn smoke_signal_return_gate_follows_writers() -> narf_kernel_test::TestResult {
     let quiet = |tid: u64| {
         __test_signal_hint_clear(tid);
         let _ = crate::task::with_task_ref(tid, |t| {
-            t.uctx.signal_delivery_notified.store(false, Ordering::Release)
+            t.uctx
+                .signal_delivery_notified
+                .store(false, Ordering::Release)
         });
     };
     let needs = |tid: u64| __test_signal_return_needs_work(tid) == Some(true);
@@ -11214,7 +11259,10 @@ fn smoke_signal_return_gate_follows_writers() -> narf_kernel_test::TestResult {
     TestResult::Pass
 }
 #[cfg(feature = "kernel-test")]
-narf_kernel_test::kernel_test_in!("userspace/signals", smoke_signal_return_gate_follows_writers);
+narf_kernel_test::kernel_test_in!(
+    "userspace/signals",
+    smoke_signal_return_gate_follows_writers
+);
 
 /// A shell's child-reaping loop: block SIGCHLD, fork, and `sigsuspend` with
 /// it unblocked. When the child exits before the parent reaches `sigsuspend`,
@@ -11325,7 +11373,6 @@ narf_kernel_test::kernel_test_in!(
     smoke_sigsuspend_unblocks_shared_pending_signal
 );
 
-
 /// Consume one instance of the lowest pending signal in `set` for a
 /// `rt_sigtimedwait` caller: the private set first, then the group's shared
 /// set (`dequeue_signal`).
@@ -11393,12 +11440,7 @@ pub(crate) fn flush_group_pending_signal(task: u64, signum: u32) {
 /// discards every pending instance of it, in the shared set and in every
 /// thread. One that no longer does raises it again for the POSIX timers that
 /// expired meanwhile.
-pub(crate) fn note_disposition_change(
-    task: u64,
-    signum: u32,
-    old: SigAction,
-    new: SigAction,
-) {
+pub(crate) fn note_disposition_change(task: u64, signum: u32, old: SigAction, new: SigAction) {
     let ignores = |action: SigAction| match action.handler {
         0 => matches!(
             default_signal_action(signum),
@@ -11563,8 +11605,10 @@ pub fn __test_pending_signal_task_count() -> usize {
 
 pub fn signal_readable_generation(task: u64) -> u64 {
     // A raise to either set advances what this task can read.
-    signal_bits_get(&SIGNAL_READABLE_GEN, task)
-        .wrapping_add(signal_bits_get(&SIGNAL_READABLE_GEN, shared_pending_key(task)))
+    signal_bits_get(&SIGNAL_READABLE_GEN, task).wrapping_add(signal_bits_get(
+        &SIGNAL_READABLE_GEN,
+        shared_pending_key(task),
+    ))
 }
 
 /// Per-task raise generation — bumped on every signal raise. See
@@ -11639,7 +11683,6 @@ pub fn default_signal_action(signum: u32) -> DefaultAction {
 // Both are populated at task-creation time (boot init, sys_execve)
 // and queried by the proc_task_info hook below. The comm name is
 // also writable through prctl(PR_SET_NAME).
-
 
 // /proc/[pid]/exe target: the absolute path of the last successfully
 // exec'd image (for a `#!` script, the interpreter — Linux points the
@@ -11781,20 +11824,19 @@ fn proc_image_mapping_for_range(
             .iter()
             .find(|mapping| mapping.start <= start && end <= mapping.end)
     };
-    found
-        .and_then(|mapping| {
-            let mut pathname = alloc::string::String::new();
-            pathname.try_reserve_exact(mapping.pathname.len()).ok()?;
-            pathname.push_str(&mapping.pathname);
-            Some((
-                mapping
-                    .file_offset
-                    .saturating_add(start.saturating_sub(mapping.start)),
-                mapping.device,
-                mapping.inode,
-                pathname,
-            ))
-        })
+    found.and_then(|mapping| {
+        let mut pathname = alloc::string::String::new();
+        pathname.try_reserve_exact(mapping.pathname.len()).ok()?;
+        pathname.push_str(&mapping.pathname);
+        Some((
+            mapping
+                .file_offset
+                .saturating_add(start.saturating_sub(mapping.start)),
+            mapping.device,
+            mapping.inode,
+            pathname,
+        ))
+    })
 }
 
 pub(crate) fn proc_identity_fork(parent_task: u64, child_task: u64) {
@@ -11828,8 +11870,8 @@ pub(crate) fn set_proc_exe_with_file(
 /// Record the program that the kernel starts `task` with, from the file at the
 /// host path `path`.
 pub fn set_proc_exe_at(task: u64, path: &str) {
-    let path = resolve_vfs_symlink_path(path, true)
-        .unwrap_or_else(|| alloc::string::String::from(path));
+    let path =
+        resolve_vfs_symlink_path(path, true).unwrap_or_else(|| alloc::string::String::from(path));
     let file = crate::process::resolve_exec_file(&path);
     let file = file.map(|(ops, _)| executable_at(ops, &path));
     set_proc_exe_image(task, &alloc::format!("{HOST_ANCHORED}{path}"), file);
@@ -12044,7 +12086,9 @@ pub fn set_proc_argv(pid: u64, argv: &[&str]) {
 /// Pre-packed variant — the caller already owns the NUL-separated bytes.
 pub fn set_proc_argv_packed(pid: u64, packed: alloc::vec::Vec<u8>) {
     let packed = Arc::new(packed);
-    drop(crate::proc_identity::update(pid, |state| state.argv.replace(packed)));
+    drop(crate::proc_identity::update(pid, |state| {
+        state.argv.replace(packed)
+    }));
 }
 
 /// Set the per-task comm name, preserving the existing 15-character limit.
@@ -12212,9 +12256,7 @@ pub fn proc_sched_snapshot(pid: u64) -> narf_filesystem::procfs::ProcSchedSnapsh
 
 /// A thread stack names the reader-visible TID, including a non-leader in a
 /// nested PID namespace. Do not resolve it through the process-ID helper.
-pub fn proc_thread_sched_snapshot(
-    tid: u64,
-) -> Option<narf_filesystem::procfs::ProcSchedSnapshot> {
+pub fn proc_thread_sched_snapshot(tid: u64) -> Option<narf_filesystem::procfs::ProcSchedSnapshot> {
     Some(proc_sched_snapshot_for_task(task_of_visible_tid(tid)?))
 }
 
@@ -12222,8 +12264,12 @@ fn proc_sched_snapshot_for_task(task: u64) -> narf_filesystem::procfs::ProcSched
     let (timeslices, voluntary_switches, involuntary_switches) = crate::task::switch_counts(task);
     let syscall = proc_task_syscall_frame(task);
     let wchan = proc_wchan_of_frame(syscall);
-    let wait_site = wchan.as_ref().and_then(|_| crate::handlers::parked_wait_site(task));
-    let park_site = wchan.as_ref().and_then(|_| crate::handlers::parked_park_site(task));
+    let wait_site = wchan
+        .as_ref()
+        .and_then(|_| crate::handlers::parked_wait_site(task));
+    let park_site = wchan
+        .as_ref()
+        .and_then(|_| crate::handlers::parked_park_site(task));
     // Not parked, but inside a syscall: on a CPU, or runnable after a
     // scheduling point.
     let running_in = if wchan.is_none() {
@@ -12239,7 +12285,11 @@ fn proc_sched_snapshot_for_task(task: u64) -> narf_filesystem::procfs::ProcSched
     let sched = read_sched_state(task);
     let (exec_start_ns, vruntime_ns, migrations) = crate::task::with_task_ref(task, |t| {
         let cputime = &t.cputime;
-        (cputime.exec_start_ns(), cputime.vruntime_ns(), cputime.migrations())
+        (
+            cputime.exec_start_ns(),
+            cputime.vruntime_ns(),
+            cputime.migrations(),
+        )
     })
     .unwrap_or_default();
     let cpu = narf_scheduler::task_last_cpu(narf_scheduler::TaskId(task)).unwrap_or(0);
@@ -12364,7 +12414,9 @@ pub fn proc_comm_of_task_into(tid: u64, buf: &mut [u8; 16]) -> usize {
 #[cfg(feature = "unix-latency-trace")]
 pub fn proc_comm_of_task_try(tid: u64) -> Option<alloc::string::String> {
     crate::proc_identity::try_read(tid, |state| {
-        state.comm.map(|comm| alloc::string::String::from(comm.as_str()))
+        state
+            .comm
+            .map(|comm| alloc::string::String::from(comm.as_str()))
     })
     .flatten()
 }
@@ -12511,7 +12563,10 @@ pub fn narf_tasks_report() -> alloc::vec::Vec<u8> {
     use core::fmt::Write as _;
     let mut ids = narf_scheduler::task_diagnostics();
     ids.sort_unstable_by(|a, b| {
-        b.times.total_ns().cmp(&a.times.total_ns()).then(a.id.cmp(&b.id))
+        b.times
+            .total_ns()
+            .cmp(&a.times.total_ns())
+            .then(a.id.cmp(&b.id))
     });
     let mut visible = 0usize;
     let mut hidden = 0usize;
@@ -12547,8 +12602,12 @@ pub fn narf_tasks_report() -> alloc::vec::Vec<u8> {
             .or_else(|| crate::handlers::parked_park_site(tid))
             .or_else(|| crate::handlers::yielded_site(tid));
         let space = narf_scheduler::address_space_of(id);
-        let rss = space.as_ref().map_or(0, |s| s.memory_stats().resident_pages);
-        let as_refs = space.as_ref().map_or(0, |s| Arc::strong_count(s).saturating_sub(1));
+        let rss = space
+            .as_ref()
+            .map_or(0, |s| s.memory_stats().resident_pages);
+        let as_refs = space
+            .as_ref()
+            .map_or(0, |s| Arc::strong_count(s).saturating_sub(1));
         if space.is_some() {
             hidden_as += 1;
             hidden_rss = hidden_rss.saturating_add(rss);
@@ -12620,7 +12679,9 @@ pub fn narf_tasks_report() -> alloc::vec::Vec<u8> {
     let mut sorted: alloc::vec::Vec<_> = groups.into_iter().collect();
     sorted.sort_unstable_by(|a, b| {
         let runtime = |v: &HiddenTaskTotals| v.utime_ns.saturating_add(v.stime_ns);
-        runtime(&b.1).cmp(&runtime(&a.1)).then(b.1.count.cmp(&a.1.count))
+        runtime(&b.1)
+            .cmp(&runtime(&a.1))
+            .then(b.1.count.cmp(&a.1.count))
     });
     for (key, totals) in sorted.iter().take(40) {
         let _ = writeln!(
@@ -12682,7 +12743,9 @@ pub fn narf_mm_orphans_report() -> alloc::vec::Vec<u8> {
         let sched = tid != 0
             && narf_scheduler::address_space_of_live(narf_scheduler::TaskId(tid)).is_some();
         let (file, line) = info.origin.map_or(("?", 0), |o| (o.file(), o.line()));
-        let opt = |v: Option<usize>| v.map_or(alloc::string::String::from("-"), |v| alloc::format!("{v}"));
+        let opt = |v: Option<usize>| {
+            v.map_or(alloc::string::String::from("-"), |v| alloc::format!("{v}"))
+        };
         let key = alloc::format!(
             "origin={}:{} owner={}{} strong={} exit_strong={} held_site={:#x} held_by_owner={} mm_users={}",
             file,
@@ -12997,10 +13060,8 @@ pub fn proc_task_info(
             let mut found = None;
             for_each_group_member(pid, |member| {
                 if member == tid
-                    || !crate::task::with_task_ref(member, |t| {
-                        t.pid.load(Ordering::Acquire) == pid
-                    })
-                    .unwrap_or(false)
+                    || !crate::task::with_task_ref(member, |t| t.pid.load(Ordering::Acquire) == pid)
+                        .unwrap_or(false)
                 {
                     return true;
                 }
@@ -13151,89 +13212,90 @@ pub fn proc_task_info(
                 RegionSnapshot::Maps(regions) => regions.len(),
                 RegionSnapshot::Numa(regions) => regions.len(),
             });
-            let mut append_vma = |r: narf_memory::RegionMetadata,
-                                  detail: Option<&narf_memory::NumaRegionSnapshot>| {
-                // Diagnostics must remain fallible under heap pressure.
-                if vmas.try_reserve(1).is_err() {
-                    return;
-                }
-                let base = r.base.as_u64();
-                let end = base + r.len;
-                let prot = r.perms.prot_only();
-                let (numa_policy, numa_nodemask) = if detail.is_some() {
-                    // `show_numa_map`: the mapping's policy in the process
-                    // shown, else that task's.
-                    let policy =
-                        vma_policy_in(as_arc.identity(), base).unwrap_or_else(|| task_policy(tid));
-                    (
-                        policy.mode,
-                        mpol_effective_nodemask(policy, online_mems_allowed(tid)),
-                    )
-                } else {
-                    (0, 0)
-                };
-                // `vma_is_initial_heap` and `vma_is_initial_stack`.
-                let label: &'static str = if base < brk_top && start_brk < end {
-                    "[heap]"
-                } else if stack_top != 0 && base <= stack_top && stack_top <= end {
-                    "[stack]"
-                } else {
-                    ""
-                };
-                // `show_map_vma`: `pgoff = vm_pgoff << PAGE_SHIFT` of the VMA's
-                // own start, so a VMA split off an owner row (mprotect) reports
-                // the offset of its first byte.
-                // A protected subrange can split a VMA inside the same owner.
-                // Only the predecessor can contain its start; it may end in a gap.
-                let next = owners.partition_point(|owner| owner.base <= base);
-                let owner = owners[..next].last().filter(|o| base - o.base < o.len);
-                let owned = owner.and_then(|o| {
-                    let file = o.provenance.as_ref()?;
-                    Some((
-                        o.file_offset.saturating_add(base - o.base),
-                        file.device,
-                        file.inode,
-                        file.pathname
-                            .as_deref()
-                            .map(|path| strip_root_prefix(reader_root.as_deref(), path)),
-                    ))
-                });
-                let (file_offset, device, inode, pathname) = owned.unwrap_or_else(|| {
-                    proc_image_mapping_for_range(
-                        image_mappings.as_deref().map_or(&[], |m| m.as_slice()),
-                        image_indexed,
-                        base,
-                        end,
-                    )
+            let mut append_vma =
+                |r: narf_memory::RegionMetadata,
+                 detail: Option<&narf_memory::NumaRegionSnapshot>| {
+                    // Diagnostics must remain fallible under heap pressure.
+                    if vmas.try_reserve(1).is_err() {
+                        return;
+                    }
+                    let base = r.base.as_u64();
+                    let end = base + r.len;
+                    let prot = r.perms.prot_only();
+                    let (numa_policy, numa_nodemask) = if detail.is_some() {
+                        // `show_numa_map`: the mapping's policy in the process
+                        // shown, else that task's.
+                        let policy = vma_policy_in(as_arc.identity(), base)
+                            .unwrap_or_else(|| task_policy(tid));
+                        (
+                            policy.mode,
+                            mpol_effective_nodemask(policy, online_mems_allowed(tid)),
+                        )
+                    } else {
+                        (0, 0)
+                    };
+                    // `vma_is_initial_heap` and `vma_is_initial_stack`.
+                    let label: &'static str = if base < brk_top && start_brk < end {
+                        "[heap]"
+                    } else if stack_top != 0 && base <= stack_top && stack_top <= end {
+                        "[stack]"
+                    } else {
+                        ""
+                    };
+                    // `show_map_vma`: `pgoff = vm_pgoff << PAGE_SHIFT` of the VMA's
+                    // own start, so a VMA split off an owner row (mprotect) reports
+                    // the offset of its first byte.
+                    // A protected subrange can split a VMA inside the same owner.
+                    // Only the predecessor can contain its start; it may end in a gap.
+                    let next = owners.partition_point(|owner| owner.base <= base);
+                    let owner = owners[..next].last().filter(|o| base - o.base < o.len);
+                    let owned = owner.and_then(|o| {
+                        let file = o.provenance.as_ref()?;
+                        Some((
+                            o.file_offset.saturating_add(base - o.base),
+                            file.device,
+                            file.inode,
+                            file.pathname
+                                .as_deref()
+                                .map(|path| strip_root_prefix(reader_root.as_deref(), path)),
+                        ))
+                    });
+                    let (file_offset, device, inode, pathname) = owned.unwrap_or_else(|| {
+                        proc_image_mapping_for_range(
+                            image_mappings.as_deref().map_or(&[], |m| m.as_slice()),
+                            image_indexed,
+                            base,
+                            end,
+                        )
                         .map(|(file_offset, device, inode, pathname)| {
                             (file_offset, device, inode, Some(pathname))
                         })
                         .unwrap_or((0, 0, 0, None))
-                });
-                vmas.push(ProcVma {
-                    start: base,
-                    end,
-                    vm_flags: owner.map_or_else(Default::default, |m| m.vm_flags),
-                    advice: owner.map_or(0, |m| m.madvise),
-                    readable: prot.contains(RegionPerms::READ),
-                    writable: prot.contains(RegionPerms::WRITE),
-                    executable: prot.contains(RegionPerms::EXEC),
-                    // From the UN-stripped perms — prot_only() drops the
-                    // SHARED bit. Feeds maps' s/p column.
-                    shared: r.perms.contains(RegionPerms::SHARED),
-                    file_offset,
-                    device,
-                    inode,
-                    pathname,
-                    label,
-                    numa_policy,
-                    numa_nodemask,
-                    numa_node_pages: detail
-                        .map_or([0; narf_memory::frame::MAX_NUMA_NODES], |d| d.node_pages),
-                    resident_pages: detail.map_or(0, |d| d.resident_pages),
-                    kernel_page_kb: r.kernel_page_kb,
-                });
-            };
+                    });
+                    vmas.push(ProcVma {
+                        start: base,
+                        end,
+                        vm_flags: owner.map_or_else(Default::default, |m| m.vm_flags),
+                        advice: owner.map_or(0, |m| m.madvise),
+                        readable: prot.contains(RegionPerms::READ),
+                        writable: prot.contains(RegionPerms::WRITE),
+                        executable: prot.contains(RegionPerms::EXEC),
+                        // From the UN-stripped perms — prot_only() drops the
+                        // SHARED bit. Feeds maps' s/p column.
+                        shared: r.perms.contains(RegionPerms::SHARED),
+                        file_offset,
+                        device,
+                        inode,
+                        pathname,
+                        label,
+                        numa_policy,
+                        numa_nodemask,
+                        numa_node_pages: detail
+                            .map_or([0; narf_memory::frame::MAX_NUMA_NODES], |d| d.node_pages),
+                        resident_pages: detail.map_or(0, |d| d.resident_pages),
+                        kernel_page_kb: r.kernel_page_kb,
+                    });
+                };
             match snapshot {
                 RegionSnapshot::Maps(regions) => {
                     for r in regions {
@@ -13567,7 +13629,9 @@ pub fn set_proc_environ(task: u64, envp: &[&str]) {
         packed.push(0);
     }
     let packed = Arc::new(packed);
-    drop(crate::proc_identity::update(task, |state| state.environ.replace(packed)));
+    drop(crate::proc_identity::update(task, |state| {
+        state.environ.replace(packed)
+    }));
 }
 
 /// Record packed auxv (key, value) pairs for a scheduler task at execve time.
@@ -13582,7 +13646,9 @@ pub fn set_proc_auxv_pairs(task: u64, aux: &[(u64, u64)]) {
     packed.extend_from_slice(&0u64.to_le_bytes());
     packed.extend_from_slice(&0u64.to_le_bytes());
     let packed = Arc::new(packed);
-    drop(crate::proc_identity::update(task, |state| state.auxv.replace(packed)));
+    drop(crate::proc_identity::update(task, |state| {
+        state.auxv.replace(packed)
+    }));
 }
 
 /// Return the backing description for fd `n` of `pid`.  Shaped like
@@ -13662,7 +13728,9 @@ fn pathless_fd_link(ops: &dyn narf_filesystem::FileOps) -> alloc::string::String
 /// namespace leads to: one created unlinked there
 /// ([`narf_filesystem::FileOps::internal_name`], `/memfd:<name> (deleted)`),
 /// or a dma-buf (`dmabuffs_dname`, `/dmabuf:<name>` — NARF's are unnamed).
-pub(crate) fn internal_file_path(ops: &dyn narf_filesystem::FileOps) -> Option<alloc::string::String> {
+pub(crate) fn internal_file_path(
+    ops: &dyn narf_filesystem::FileOps,
+) -> Option<alloc::string::String> {
     if let Some(name) = ops.internal_name() {
         return Some(alloc::format!("/{name} (deleted)"));
     }
@@ -13689,7 +13757,9 @@ pub fn fd_path_of(pid: u64, n: u32) -> Option<narf_filesystem::procfs::ProcFdSna
             table.offset(n)?,
             table.status_flags(n)?,
             entry.ops.clone(),
-            table.description(n).and_then(|description| description.name()),
+            table
+                .description(n)
+                .and_then(|description| description.name()),
         ))
     })
     .flatten()?;
@@ -13755,7 +13825,8 @@ pub(crate) fn open_file_name(path: &str) -> alloc::string::String {
         Some((dir, leaf)) => (dir, leaf),
         None => return alloc::string::String::from(path),
     };
-    let dir = resolve_vfs_symlink_path(dir, true).unwrap_or_else(|| alloc::string::String::from(dir));
+    let dir =
+        resolve_vfs_symlink_path(dir, true).unwrap_or_else(|| alloc::string::String::from(dir));
     alloc::format!("{}/{leaf}", dir.trim_end_matches('/'))
 }
 
@@ -13994,9 +14065,10 @@ impl GroupSigInfo {
             GroupSigInfo::Kernel => (0, SI_KERNEL),
             GroupSigInfo::Sender(code) => (0, *code),
             GroupSigInfo::Queued(info) => match info.extra {
-                SiginfoExtra::Raw(raw) => {
-                    (i32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]), info.code)
-                }
+                SiginfoExtra::Raw(raw) => (
+                    i32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]),
+                    info.code,
+                ),
                 _ => (0, info.code),
             },
         }
@@ -14148,7 +14220,6 @@ pub(crate) const SI_KERNEL: i32 = 0x80;
 /// process (the caller waits for each thread to acknowledge) and silently
 /// dropped pthread_cancel.
 pub(crate) const SI_TKILL: i32 = -6;
-
 
 /// `do_send_specific` of `tkill(2)`/`tgkill(2)`, for the thread it found: check
 /// the permission, and send `signum` with `SI_TKILL` and the sender's pid. The
@@ -14736,9 +14807,8 @@ fn send_to_process(pid: u64, signum: u32, info: GroupSigInfo) -> Result<(), i64>
         Some(leader_tid)
     } else {
         thread_group_members(pid).into_iter().find(|&tid| {
-            crate::task::task_get(tid).is_some_and(|task| {
-                task.state.load(Ordering::Acquire) == crate::task::TASK_RUNNING
-            })
+            crate::task::task_get(tid)
+                .is_some_and(|task| task.state.load(Ordering::Acquire) == crate::task::TASK_RUNNING)
         })
     };
     let Some(target) = target else {
@@ -15007,11 +15077,7 @@ fn imported_for(target: u64, sig: u32, info: ImportedSiginfo) -> GroupSigInfo {
 /// (`rt_sigqueueinfo(pid)`, `pidfd_send_signal` with info): queue the payload
 /// on the thread group's shared set (`kill_pid_info` -> `PIDTYPE_TGID`).
 /// `None` = RT queue full (-EAGAIN).
-fn sigqueue_deliver_imported_group(
-    target: u64,
-    sig: u32,
-    info: ImportedSiginfo,
-) -> Option<usize> {
+fn sigqueue_deliver_imported_group(target: u64, sig: u32, info: ImportedSiginfo) -> Option<usize> {
     raise_group_signal(target, sig, imported_for(target, sig, info))
 }
 
@@ -15197,11 +15263,11 @@ fn futex_wake_op(
     let mut cur = u32::from_ne_bytes(b);
     let oldval = loop {
         let newval = match op {
-            0 => oparg as u32,                      // FUTEX_OP_SET
-            1 => cur.wrapping_add(oparg as u32),    // FUTEX_OP_ADD
-            2 => cur | oparg as u32,                // FUTEX_OP_OR
-            3 => cur & !(oparg as u32),             // FUTEX_OP_ANDN
-            4 => cur ^ oparg as u32,                // FUTEX_OP_XOR
+            0 => oparg as u32,                   // FUTEX_OP_SET
+            1 => cur.wrapping_add(oparg as u32), // FUTEX_OP_ADD
+            2 => cur | oparg as u32,             // FUTEX_OP_OR
+            3 => cur & !(oparg as u32),          // FUTEX_OP_ANDN
+            4 => cur ^ oparg as u32,             // FUTEX_OP_XOR
             _ => return -ENOSYS,
         };
         // SAFETY: uaddr2 is range- and alignment-validated by the
@@ -15375,11 +15441,7 @@ pub(crate) fn get_futex_key_write(private: bool, uaddr: u64) -> Result<FutexKey,
 /// Rejection order, which Linux fixes and this reproduces: alignment
 /// (-EINVAL) before accessibility (-EFAULT), then the node word's own
 /// readability (-EFAULT) before its validity (-EINVAL).
-pub(crate) fn get_futex_key_flags(
-    private: bool,
-    uaddr: u64,
-    flags: u64,
-) -> Result<FutexKey, i64> {
+pub(crate) fn get_futex_key_flags(private: bool, uaddr: u64, flags: u64) -> Result<FutexKey, i64> {
     use handler_sys_futex_wait::{FUTEX2_MPOL, FUTEX2_NUMA, FUTEX2_SIZE_MASK, FUTEX_NO_NODE};
     let numa = flags & FUTEX2_NUMA != 0;
     let word = 1u64 << (flags & FUTEX2_SIZE_MASK);
@@ -15869,7 +15931,10 @@ impl FutexQ {
         } else {
             *cache = Some(Arc::new(Self::new(core::iter::once(key))));
         }
-        cache.as_ref().expect("single futex cache initialized").clone()
+        cache
+            .as_ref()
+            .expect("single futex cache initialized")
+            .clone()
     }
 
     fn entry(&self, idx: usize) -> &FutexEntry {
@@ -15988,7 +16053,10 @@ impl FutexWaiter {
 }
 
 #[inline]
-fn futex_remove_woken(queue: &mut FutexWaitQueue, handle: futex_queue::Handle) -> Option<FutexWaiter> {
+fn futex_remove_woken(
+    queue: &mut FutexWaitQueue,
+    handle: futex_queue::Handle,
+) -> Option<FutexWaiter> {
     let waiter = queue.remove(handle)?;
     waiter.mark_woken();
     Some(waiter)
@@ -16001,7 +16069,10 @@ struct FutexWaitQueue {
 
 impl FutexWaitQueue {
     const fn new() -> Self {
-        Self { entries: futex_queue::Queue::new(), policy: None }
+        Self {
+            entries: futex_queue::Queue::new(),
+            policy: None,
+        }
     }
 
     /// `__futex_queue`: real-time tasks wait in front, by priority, and all
@@ -16011,18 +16082,24 @@ impl FutexWaitQueue {
     fn queue(&mut self, waiter: FutexWaiter) -> futex_queue::Handle {
         match waiter.priority {
             0 => self.entries.push_back(waiter),
-            priority => self.entries.push_before(waiter, |other| other.priority < priority),
+            priority => self
+                .entries
+                .push_before(waiter, |other| other.priority < priority),
         }
     }
 }
 
 impl core::ops::Deref for FutexWaitQueue {
     type Target = futex_queue::Queue<FutexWaiter>;
-    fn deref(&self) -> &Self::Target { &self.entries }
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
 }
 
 impl core::ops::DerefMut for FutexWaitQueue {
-    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.entries }
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.entries
+    }
 }
 
 #[repr(align(64))]
@@ -16070,7 +16147,9 @@ fn futex_select_waiter(
     if let Some(policy) = &queue.policy {
         return futex_select_ranked_waiter(&queue.entries, policy.as_ref(), key, bitset);
     }
-    queue.iter().find(|(_, w)| w.key == key && w.bitset & bitset != 0)
+    queue
+        .iter()
+        .find(|(_, w)| w.key == key && w.bitset & bitset != 0)
         .map(|(handle, _)| handle)
 }
 
@@ -16081,7 +16160,9 @@ fn futex_select_ranked_waiter(
     key: FutexKey,
     bitset: u32,
 ) -> Option<futex_queue::Handle> {
-    let mut eligible = queue.iter().filter(|(_, w)| w.key == key && w.bitset & bitset != 0);
+    let mut eligible = queue
+        .iter()
+        .filter(|(_, w)| w.key == key && w.bitset & bitset != 0);
     let (mut best, waiter) = eligible.next()?;
     let mut best_rank = policy.rank(futex_waiter_info(waiter));
     for (handle, waiter) in eligible {
@@ -16104,10 +16185,14 @@ fn futex_take_wake_waiters(
     n: u32,
     bitset: u32,
 ) -> (alloc::vec::Vec<FutexWaiter>, bool) {
-    if n == 0 { return (alloc::vec::Vec::new(), false); }
+    if n == 0 {
+        return (alloc::vec::Vec::new(), false);
+    }
     let (waiters, pi) = match &queue.policy {
         None => futex_take_waiters(queue, key, n, bitset),
-        Some(policy) => futex_take_ranked_waiters(&mut queue.entries, policy.as_ref(), key, n, bitset),
+        Some(policy) => {
+            futex_take_ranked_waiters(&mut queue.entries, policy.as_ref(), key, n, bitset)
+        }
     };
     for waiter in &waiters {
         waiter.mark_woken();
@@ -16123,17 +16208,28 @@ fn futex_take_ranked_waiters(
     n: u32,
     bitset: u32,
 ) -> (alloc::vec::Vec<FutexWaiter>, bool) {
-    if queue.iter().any(|(_, waiter)| waiter.key == key && waiter.is_pi()) {
+    if queue
+        .iter()
+        .any(|(_, waiter)| waiter.key == key && waiter.is_pi())
+    {
         return (alloc::vec::Vec::new(), true);
     }
-    let mut ranked: alloc::vec::Vec<_> = queue.iter()
+    let mut ranked: alloc::vec::Vec<_> = queue
+        .iter()
         .filter(|(_, w)| w.key == key && w.bitset & bitset != 0)
         .enumerate()
         .map(|(order, (handle, waiter))| {
-            (core::cmp::Reverse(policy.rank(futex_waiter_info(waiter))), order, handle)
-        }).collect();
+            (
+                core::cmp::Reverse(policy.rank(futex_waiter_info(waiter))),
+                order,
+                handle,
+            )
+        })
+        .collect();
     ranked.sort_unstable_by_key(|&(rank, order, _)| (rank, order));
-    let waiters = ranked.into_iter().take(n as usize)
+    let waiters = ranked
+        .into_iter()
+        .take(n as usize)
         .map(|(_, _, handle)| queue.remove(handle).expect("ranked futex waiter"))
         .collect();
     (waiters, false)
@@ -16163,7 +16259,10 @@ fn futex_drop_task_waiters(task_id: u64) {
     // them to, so sweep them all.
     if matches!(key, Some((_, true))) {
         for bucket in &FUTEX_WAITERS {
-            bucket.values.lock().retain(|w| w.tid != task_id || w.slot == FUTEX_PARK_SLOT);
+            bucket
+                .values
+                .lock()
+                .retain(|w| w.tid != task_id || w.slot == FUTEX_PARK_SLOT);
         }
     }
     let key = key.map(|(k, _)| k);
@@ -16181,9 +16280,9 @@ fn futex_drop_task_waiters(task_id: u64) {
 }
 
 fn futex_has_task_waiter(task_id: u64) -> bool {
-    FUTEX_WAITERS.iter().any(|bucket| {
-        bucket.values.lock().iter().any(|(_, w)| w.tid == task_id)
-    })
+    FUTEX_WAITERS
+        .iter()
+        .any(|bucket| bucket.values.lock().iter().any(|(_, w)| w.tid == task_id))
 }
 
 /// Register `task_id`'s waker as parked on futex word `uaddr`. Called from
@@ -16233,17 +16332,24 @@ pub(crate) fn futex_register_waiter_key_bitset_gen(
     let mut queue = futex_wait_bucket(key).values.lock();
     // The legacy re-execute park identifies its registration by task rather
     // than a saved handle. Refresh it in place, preserving its position.
-    let existing = queue.iter().find(|(_, w)| {
-        w.key == key && w.tid == task_id && w.slot == FUTEX_PARK_SLOT
-    }).map(|(handle, _)| handle);
+    let existing = queue
+        .iter()
+        .find(|(_, w)| w.key == key && w.tid == task_id && w.slot == FUTEX_PARK_SLOT)
+        .map(|(handle, _)| handle);
     if let Some(handle) = existing {
         let waiter = queue.get_mut(handle).expect("queued futex waiter");
         waiter.waker = waker;
         waiter.bitset = bitset;
     } else {
         queue.queue(FutexWaiter {
-            key, priority, tid: task_id, slot: FUTEX_PARK_SLOT, waker, bitset,
-            pi: FutexPi::None, q: None,
+            key,
+            priority,
+            tid: task_id,
+            slot: FUTEX_PARK_SLOT,
+            waker,
+            bitset,
+            pi: FutexPi::None,
+            q: None,
         });
     }
     // Still under the bucket lock: the generation as of the moment this
@@ -16259,9 +16365,10 @@ pub fn futex_drop_waiter(uaddr: u64, task_id: u64) {
 
 pub(crate) fn futex_drop_waiter_key(key: FutexKey, task_id: u64) {
     let mut queue = futex_wait_bucket(key).values.lock();
-    let handle = queue.iter().find(|(_, w)| {
-        w.key == key && w.tid == task_id && w.slot == FUTEX_PARK_SLOT
-    }).map(|(handle, _)| handle);
+    let handle = queue
+        .iter()
+        .find(|(_, w)| w.key == key && w.tid == task_id && w.slot == FUTEX_PARK_SLOT)
+        .map(|(handle, _)| handle);
     if let Some(handle) = handle {
         queue.remove(handle);
     }
@@ -16278,7 +16385,12 @@ fn futex_wake_waiters(uaddr: u64, n: u32) -> usize {
 
 /// How many tasks have a waker registered on `key` — parked on the word.
 pub(crate) fn futex_waiter_count_key(key: FutexKey) -> usize {
-    futex_wait_bucket(key).values.lock().iter().filter(|(_, w)| w.key == key).count()
+    futex_wait_bucket(key)
+        .values
+        .lock()
+        .iter()
+        .filter(|(_, w)| w.key == key)
+        .count()
 }
 
 /// What `futex_top_waiter` finds on a key.
@@ -16392,7 +16504,13 @@ pub(crate) fn futex_next_requeue_pi(
     let mut waiters = queue.iter();
     match waiters.find(|(handle, w)| w.key == key && queue.arrived_by(*handle, arrivals)) {
         None => Ok(None),
-        Some((_, FutexWaiter { pi: FutexPi::Requeue(waiter), .. })) => Ok(Some(waiter.clone())),
+        Some((
+            _,
+            FutexWaiter {
+                pi: FutexPi::Requeue(waiter),
+                ..
+            },
+        )) => Ok(Some(waiter.clone())),
         Some(_) => Err(EINVAL),
     }
 }
@@ -16442,7 +16560,11 @@ pub(crate) fn futex_wake_checked(key: FutexKey, n: u32, bitset: u32) -> Result<u
     for waiter in drained {
         waiter.wake(false);
     }
-    if pi { Err(EINVAL) } else { Ok(count) }
+    if pi {
+        Err(EINVAL)
+    } else {
+        Ok(count)
+    }
 }
 
 /// Wake ONE waiter on `key` with a NON-urgent (spread) wake. The urgent
@@ -16537,9 +16659,12 @@ fn futex_retarget_waiter(
     retarget: &mut alloc::vec::Vec<u64>,
 ) {
     match &waiter.q {
-        Some(q) => *q.location((waiter.slot - 1) as usize).lock() = FutexLocation {
-            key: waiter.key, handle: Some(handle),
-        },
+        Some(q) => {
+            *q.location((waiter.slot - 1) as usize).lock() = FutexLocation {
+                key: waiter.key,
+                handle: Some(handle),
+            }
+        }
         None => retarget.push(waiter.tid),
     }
 }
@@ -16560,7 +16685,11 @@ fn futex_insert_waiters(
         } else {
             queue.queue(waiter)
         };
-        futex_retarget_waiter(queue.get(handle).expect("futex queue link"), handle, &mut retarget);
+        futex_retarget_waiter(
+            queue.get(handle).expect("futex queue link"),
+            handle,
+            &mut retarget,
+        );
     }
     (moved, retarget)
 }
@@ -16575,9 +16704,10 @@ fn futex_legacy_duplicate(
     if waiter.slot != FUTEX_PARK_SLOT {
         return None;
     }
-    queue.iter().find(|(_, w)| {
-        w.key == waiter.key && w.tid == waiter.tid && w.slot == FUTEX_PARK_SLOT
-    }).map(|(handle, _)| handle)
+    queue
+        .iter()
+        .find(|(_, w)| w.key == waiter.key && w.tid == waiter.tid && w.slot == FUTEX_PARK_SLOT)
+        .map(|(handle, _)| handle)
 }
 
 /// `waiter` takes the place of its task's other registration. That goes with the
@@ -16588,7 +16718,10 @@ fn futex_replace_duplicate(
     waiter: FutexWaiter,
 ) {
     let other = queue.get_mut(handle).expect("legacy futex registration");
-    *other = FutexWaiter { priority: other.priority, ..waiter };
+    *other = FutexWaiter {
+        priority: other.priority,
+        ..waiter
+    };
 }
 
 /// Linux keeps a node in place when both keys hash to the same bucket.
@@ -16617,11 +16750,18 @@ fn futex_requeue_same_bucket(
         let duplicate = if key != key2 {
             let waiter = queue.get(handle).expect("futex queue link");
             if waiter.slot == FUTEX_PARK_SLOT {
-                queue.iter().find(|(_, w)| {
-                    w.key == key2 && w.tid == waiter.tid && w.slot == FUTEX_PARK_SLOT
-                }).map(|(handle, _)| handle)
-            } else { None }
-        } else { None };
+                queue
+                    .iter()
+                    .find(|(_, w)| {
+                        w.key == key2 && w.tid == waiter.tid && w.slot == FUTEX_PARK_SLOT
+                    })
+                    .map(|(handle, _)| handle)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let target = if let Some(target) = duplicate {
             let mut waiter = queue.remove(handle).expect("futex queue link");
             waiter.key = key2;
@@ -16634,7 +16774,11 @@ fn futex_requeue_same_bucket(
             }
             handle
         };
-        futex_retarget_waiter(queue.get(target).expect("futex queue link"), target, &mut retarget);
+        futex_retarget_waiter(
+            queue.get(target).expect("futex queue link"),
+            target,
+            &mut retarget,
+        );
         moved += 1;
     }
     (moved, retarget, false)
@@ -16711,7 +16855,11 @@ pub(crate) fn futex_requeue_waiters_keyed(
     // with each other and no other futex ops. We should never be requeueing a
     // futex_q with a pi_state, which is awaiting a futex_unlock_pi()." What was
     // moved before it stays moved.
-    if pi { Err(EINVAL) } else { Ok((woken, moved)) }
+    if pi {
+        Err(EINVAL)
+    } else {
+        Ok((woken, moved))
+    }
 }
 
 /// Read the 4-byte futex word at user address `uaddr` in the CURRENT
@@ -16930,7 +17078,11 @@ pub fn __test_futex_wake_scoped(namespace: u64, uaddr: u64, n: u32) -> usize {
 /// `FUTEX_WAKE` — the lost-waiter signature the park census looks for.
 pub fn dbg_futex_waiter_registered(namespace: u64, uaddr: u64, tid: u64) -> bool {
     let key = futex_key(namespace, uaddr);
-    futex_wait_bucket(key).values.lock().iter().any(|(_, w)| w.key == key && w.tid == tid)
+    futex_wait_bucket(key)
+        .values
+        .lock()
+        .iter()
+        .any(|(_, w)| w.key == key && w.tid == tid)
 }
 
 /// Fatal-path futex snapshot: `(bucket_generation_hint, registered_waiters)`.
@@ -17002,7 +17154,13 @@ fn futex_queue(
     }
     q.entry(idx).woken.store(false, Ordering::Relaxed);
     location.handle = Some(queue.queue(FutexWaiter {
-        key, priority, tid, slot: idx as u32 + 1, waker, bitset, pi: FutexPi::None,
+        key,
+        priority,
+        tid,
+        slot: idx as u32 + 1,
+        waker,
+        bitset,
+        pi: FutexPi::None,
         q: Some(q.clone()),
     }));
 }
@@ -17022,7 +17180,10 @@ fn futex_unqueue(q: &FutexQ, idx: usize, _tid: u64) -> bool {
         if *location != before {
             continue;
         }
-        return location.handle.take().is_some_and(|handle| queue.remove(handle).is_some());
+        return location
+            .handle
+            .take()
+            .is_some_and(|handle| queue.remove(handle).is_some());
     }
 }
 
@@ -17165,7 +17326,10 @@ pub(crate) fn futex_block(
         let mut setup_errno = 0;
         for (idx, w) in words.iter().enumerate() {
             // A requeue during an earlier pass may have moved this entry.
-            *q.location(idx).lock() = FutexLocation { key: w.key, handle: None };
+            *q.location(idx).lock() = FutexLocation {
+                key: w.key,
+                handle: None,
+            };
             q.entry(idx).woken.store(false, Ordering::Relaxed);
             let Some((gen, current)) =
                 futex_wait_seqlock_read_key(w.key, || futex_read_user_word(w.uaddr))
@@ -17676,12 +17840,14 @@ fn signal_delivery_with(
         // tail below re-sets it if deliverable work is left behind.
         uctx.sigpending.swap(false, Ordering::AcqRel);
     }
-    let notified = user.map(|ptr| {
-        // SAFETY: the in-flight task owns this poller-pinned context.
-        let task = unsafe { &*ptr };
-        task.signal_delivery_notified.load(Ordering::Acquire)
-            && task.signal_delivery_notified.swap(false, Ordering::AcqRel)
-    }).unwrap_or(true);
+    let notified = user
+        .map(|ptr| {
+            // SAFETY: the in-flight task owns this poller-pinned context.
+            let task = unsafe { &*ptr };
+            task.signal_delivery_notified.load(Ordering::Acquire)
+                && task.signal_delivery_notified.swap(false, Ordering::AcqRel)
+        })
+        .unwrap_or(true);
     let task = current_task_id();
     // The common syscall-return case has no pending signals anywhere and no
     // stop to take part in. Avoid locking the task's sharded B-tree until a
@@ -17694,7 +17860,11 @@ fn signal_delivery_with(
         return false;
     }
     let selected = notified || signal_pending_private(task) & !signal_mask_of(task) != 0;
-    let allowed = if selected { restrict } else { restrict & UNBLOCKABLE_MASK };
+    let allowed = if selected {
+        restrict
+    } else {
+        restrict & UNBLOCKABLE_MASK
+    };
     let delivered = signal_delivery_loop(ctx, syscall_no, allowed, prerewound, at);
     if let Some(ptr) = user {
         // SAFETY: as above; only atomic notification state is touched.
@@ -18068,7 +18238,14 @@ fn deliver_to_handler(
     }
     // The siginfo it was sent with, or the one its tracer gave it.
     let mut params = build_delivery_params(
-        task, action, signum, syscall_no, info.si_code, info.si_addr, info.si_value, info.si_pid,
+        task,
+        action,
+        signum,
+        syscall_no,
+        info.si_code,
+        info.si_addr,
+        info.si_value,
+        info.si_pid,
     );
     params.si_uid = info.si_uid;
     params.prerewound_syscall = prerewound;
@@ -18203,8 +18380,8 @@ fn force_signal_frame_fault(ctx: &mut dyn TrapContext, failed_signal: u32) {
 fn reset_unusable_sigsegv(task: u64, failed_signal: u32) {
     let mask = signal_mask_of(task);
     let blocked = mask & sig_bit(SIGSEGV) != 0;
-    let ignored = sigaction_lookup_full(task, SIGSEGV as usize)
-        .is_some_and(|action| action.handler <= 1);
+    let ignored =
+        sigaction_lookup_full(task, SIGSEGV as usize).is_some_and(|action| action.handler <= 1);
     if failed_signal == SIGSEGV || blocked || ignored {
         if let Some(actions) = task_map_get(&SIGACTION_TABLE, task) {
             actions.lock()[SIGSEGV as usize].handler = 0;
@@ -18458,7 +18635,11 @@ fn dump_fatal_x86_address_space(fault_va: u64) {
         let _ = writeln!(narf_console::Writer, "  expected-walk: pdpte=<unreachable>");
         return;
     };
-    let _ = writeln!(narf_console::Writer, "  expected-walk: pdpte={:#018x}", pdpte.raw());
+    let _ = writeln!(
+        narf_console::Writer,
+        "  expected-walk: pdpte={:#018x}",
+        pdpte.raw()
+    );
     if !pdpte.is_present() || pdpte.flags().contains(PtFlags::HUGE_PAGE) {
         return;
     }
@@ -18467,14 +18648,22 @@ fn dump_fatal_x86_address_space(fault_va: u64) {
         let _ = writeln!(narf_console::Writer, "  expected-walk: pde=<unreachable>");
         return;
     };
-    let _ = writeln!(narf_console::Writer, "  expected-walk: pde={:#018x}", pde.raw());
+    let _ = writeln!(
+        narf_console::Writer,
+        "  expected-walk: pde={:#018x}",
+        pde.raw()
+    );
     if !pde.is_present() || pde.flags().contains(PtFlags::HUGE_PAGE) {
         return;
     }
 
     match entry_at(pde.addr(), idx.pt) {
         Some(pte) => {
-            let _ = writeln!(narf_console::Writer, "  expected-walk: pte={:#018x}", pte.raw());
+            let _ = writeln!(
+                narf_console::Writer,
+                "  expected-walk: pte={:#018x}",
+                pte.raw()
+            );
         }
         None => {
             let _ = writeln!(narf_console::Writer, "  expected-walk: pte=<unreachable>");
@@ -18501,7 +18690,11 @@ pub(crate) fn page_fault_si_code(addr: u64) -> i32 {
     let va = narf_memory::VirtAddr::new(addr);
     let mapped = current_address_space()
         .is_some_and(|space| space.contains_address(va) && !space.is_guard_page(va));
-    if mapped { 2 /* SEGV_ACCERR */ } else { 1 /* SEGV_MAPERR */ }
+    if mapped {
+        2 /* SEGV_ACCERR */
+    } else {
+        1 /* SEGV_MAPERR */
+    }
 }
 
 /// Serial output is line-locked, but a `writeln!` is assembled through several
@@ -18731,7 +18924,8 @@ fn deliver_sync_signal(
     // jumped to address 1, which faulted again).
     let forced = force_sig_action(task, signum, false);
     forced_signal_generated(task, signum, &ptrace_info);
-    let traced = match trace_forced_signal(ctx, task, signum, ptrace_info, crate::ptrace::At::User) {
+    let traced = match trace_forced_signal(ctx, task, signum, ptrace_info, crate::ptrace::At::User)
+    {
         ForcedTrace::Done => return SyncDelivery::Answered(true),
         ForcedTrace::NoFrame(failed) => return SyncDelivery::NoFrame(failed),
         ForcedTrace::Deliver(info) => info,
@@ -18800,11 +18994,9 @@ fn deliver_sync_signal(
                     // SAFETY: copy_from_user range-validates the source VA and
                     // SMAP-brackets the read; a bad/partial read just errors.
                     if unsafe { copy_from_user(&mut ibytes, rip) }.is_ok() {
-                        let _ =
-                            writeln!(narf_console::Writer, "  insn@{:x}={:02x?}", rip, ibytes);
+                        let _ = writeln!(narf_console::Writer, "  insn@{:x}={:02x?}", rip, ibytes);
                     } else {
-                        let _ =
-                            writeln!(narf_console::Writer, "  insn@{:x}=<unreadable>", rip);
+                        let _ = writeln!(narf_console::Writer, "  insn@{:x}=<unreadable>", rip);
                     }
                 }
                 #[cfg(target_arch = "x86_64")]
@@ -19102,7 +19294,12 @@ pub(crate) fn peek_queued_siginfo(key: u64, index: u64) -> Option<[u8; 128]> {
 }
 
 /// The `last_siginfo` of a synchronous fault's signal-delivery stop.
-pub(crate) fn ptrace_fault_siginfo(signum: u32, si_code: i32, si_addr: u64, si_value: u64) -> [u8; 128] {
+pub(crate) fn ptrace_fault_siginfo(
+    signum: u32,
+    si_code: i32,
+    si_addr: u64,
+    si_value: u64,
+) -> [u8; 128] {
     SigDeliveryParams {
         handler: 0,
         restorer: 0,
@@ -19203,7 +19400,8 @@ pub(crate) fn force_sigsys_seccomp(
         si_value: u64::from(nr) | (u64::from(arch) << 32),
         si_pid: u32::from(data),
         ..Default::default()
-    }.siginfo_bytes();
+    }
+    .siginfo_bytes();
     let action = force_sig_action(task, SIGSYS, force_coredump);
     forced_signal_generated(task, SIGSYS, &ptrace_info);
     // A kill action's SIGSYS is `SA_IMMUTABLE`: its tracer does not see it.
@@ -19336,8 +19534,7 @@ fn new_sighand() -> SigHand {
 // so unrelated processes installing or delivering signals never bounce one
 // global registry lock between CPUs. The inner SigHand remains the authority
 // for CLONE_SIGHAND serialization.
-static SIGACTION_TABLE: TaskMapTable<SigHand> =
-    [const { TaskMapShard::new() }; TASK_MAP_SHARDS];
+static SIGACTION_TABLE: TaskMapTable<SigHand> = [const { TaskMapShard::new() }; TASK_MAP_SHARDS];
 
 /// Get (or create) `task`'s sighand reference. The `Arc` clone lets
 /// callers operate on the table after the registry lock is released;
@@ -19501,10 +19698,7 @@ fn smoke_sigaction_shards_preserve_inheritance() -> narf_kernel_test::TestResult
     TestResult::Pass
 }
 #[cfg(feature = "kernel-test")]
-narf_kernel_test::kernel_test_in!(
-    "userspace",
-    smoke_sigaction_shards_preserve_inheritance
-);
+narf_kernel_test::kernel_test_in!("userspace", smoke_sigaction_shards_preserve_inheritance);
 
 /// `signal_fork` copies the handler table DEEP (a handler installed by
 /// the child afterwards does not reach the parent) and seeds the child's
@@ -19599,7 +19793,9 @@ fn current_socket(fd: u32) -> Option<alloc::sync::Arc<crate::socket::SocketFile>
 /// errors.  `current_socket()` predates exact errno reporting and returns
 /// `None` for both an absent slot and a live non-socket file; send-family
 /// syscalls must distinguish those as `EBADF` and `ENOTSOCK` respectively.
-pub(crate) fn current_socket_result(fd: u32) -> Result<alloc::sync::Arc<crate::socket::SocketFile>, i64> {
+pub(crate) fn current_socket_result(
+    fd: u32,
+) -> Result<alloc::sync::Arc<crate::socket::SocketFile>, i64> {
     let task = current_task_id();
     let file = fd::lookup(task, fd).ok_or(EBADF)?;
     socket_from_file_ops(file.ops).ok_or(ENOTSOCK)
@@ -19750,7 +19946,11 @@ fn copy_user_addr_result(ptr: u64, raw_len: u64) -> Result<crate::socket::SockAd
 /// fault) and the FULL `klen` is stored back so a caller can detect
 /// truncation. `None` reports an empty address (`klen == 0`), as a
 /// connection-oriented protocol that fills no `msg_name` does.
-fn move_addr_to_user(addr: Option<&crate::socket::SockAddr>, uaddr: u64, ulen: u64) -> Result<(), i64> {
+fn move_addr_to_user(
+    addr: Option<&crate::socket::SockAddr>,
+    uaddr: u64,
+    ulen: u64,
+) -> Result<(), i64> {
     let mut len_raw = [0u8; 4];
     // SAFETY: copy_from_user range-validates `ulen` (NULL included) and
     // SMAP-brackets the read.
@@ -19904,12 +20104,7 @@ fn accept_common(ctx: &mut dyn TrapContext, flags: u32) {
             } else {
                 0
             };
-            let status_flags = crate::fd::O_RDWR
-                | if nonblock {
-                    crate::fd::O_NONBLOCK
-                } else {
-                    0
-                };
+            let status_flags = crate::fd::O_RDWR | if nonblock { crate::fd::O_NONBLOCK } else { 0 };
             let task = current_task_id();
             // Pairs with UNIXENQ (socket.rs Connect): stamps when the
             // listener's owner finally accept()ed, so connect→accept
@@ -19928,12 +20123,15 @@ fn accept_common(ctx: &mut dyn TrapContext, flags: u32) {
                     );
                 }
             }
-            let new_fd = match fd::install(task, crate::fd::FdEntry {
+            let new_fd = match fd::install(
+                task,
+                crate::fd::FdEntry {
                     ops: socket,
                     offset: 0,
                     flags: fd_flags,
                     status_flags,
-                }) {
+                },
+            ) {
                 Some(n) => n,
                 None => {
                     // `net/socket.c::__sys_accept4_file`:
@@ -19992,10 +20190,7 @@ struct ScmSendAncillary {
 /// Parse Linux `SOL_SOCKET` send control messages. `SCM_RIGHTS` descriptors
 /// are resolved in the sender's table and explicit `SCM_CREDENTIALS` are
 /// authenticated before any payload is published.
-fn parse_scm_send_ancillary(
-    ctrl_ptr: u64,
-    ctrl_len: usize,
-) -> Result<ScmSendAncillary, i64> {
+fn parse_scm_send_ancillary(ctrl_ptr: u64, ctrl_len: usize) -> Result<ScmSendAncillary, i64> {
     const SOL_SOCKET: i32 = 1;
     const SCM_RIGHTS: i32 = 1;
     const SCM_CREDENTIALS: i32 = 2;
@@ -20054,8 +20249,7 @@ fn parse_scm_send_ancillary(
                     }
                     for i in 0..nfds {
                         let fpos = off + 16 + i * 4;
-                        let fd =
-                            i32::from_ne_bytes(ctrl[fpos..fpos + 4].try_into().unwrap());
+                        let fd = i32::from_ne_bytes(ctrl[fpos..fpos + 4].try_into().unwrap());
                         if fd < 0 {
                             return Err(EBADF);
                         }
@@ -20068,8 +20262,7 @@ fn parse_scm_send_ancillary(
                                 description: Some(description),
                             })
                         })
-                        .flatten()
-                        else {
+                        .flatten() else {
                             return Err(EBADF);
                         };
                         out.fds.push(passed);
@@ -20221,11 +20414,7 @@ fn install_netlink_ancillary(
     // the common SCM credential record. The order determines which record a
     // short control buffer preserves.
     if let Some(group) = pktinfo_group {
-        records.push((
-            SOL_NETLINK,
-            NETLINK_PKTINFO,
-            group.to_ne_bytes().to_vec(),
-        ));
+        records.push((SOL_NETLINK, NETLINK_PKTINFO, group.to_ne_bytes().to_vec()));
     }
     if let Some((kind, nsid)) = listen_all_nsid {
         records.push((SOL_NETLINK, kind, nsid.to_ne_bytes().to_vec()));
@@ -20369,7 +20558,12 @@ fn install_ipv4_ancillary(
     let mut records = alloc::vec::Vec::new();
     if let Some(rx) = rx {
         // `sock_recv_cmsgs` → `__sock_recv_timestamp`.
-        records.extend(sock.recv_tstamp_cmsgs(rx.tstamp_ns, rx.hwtstamp_ns, rx.ifindex, rx.pkt_len));
+        records.extend(sock.recv_tstamp_cmsgs(
+            rx.tstamp_ns,
+            rx.hwtstamp_ns,
+            rx.ifindex,
+            rx.pkt_len,
+        ));
         push_udp_gro_cmsg(&mut records, udp_gro, rx.gso_size);
         push_ip_cmsgs(&mut records, &rx, opts);
     }
@@ -20428,9 +20622,9 @@ fn install_ipv4_errqueue(msg_ptr: u64, ext: crate::socket::ExtSockError) -> bool
     data.push(0); // ee_pad
     data.extend_from_slice(&ext.info.to_ne_bytes()); // ee_info (MTU)
     data.extend_from_slice(&0u32.to_ne_bytes()); // ee_data
-    // Offender sockaddr_in. `ip_recv_error` zeroes it and fills family +
-    // address only when `ipv4_datagram_support_cmsg` holds — true for an
-    // ICMP-origin error, false for SO_EE_ORIGIN_LOCAL.
+                                                 // Offender sockaddr_in. `ip_recv_error` zeroes it and fills family +
+                                                 // address only when `ipv4_datagram_support_cmsg` holds — true for an
+                                                 // ICMP-origin error, false for SO_EE_ORIGIN_LOCAL.
     if ext.origin == crate::socket::SO_EE_ORIGIN_ICMP {
         data.extend_from_slice(&2u16.to_ne_bytes());
         data.extend_from_slice(&0u16.to_be_bytes());
@@ -21123,7 +21317,10 @@ pub fn spawn_dispatcher_for(task_id: u64) -> Option<narf_scheduler::TaskId> {
 /// past the systemd job timeout). Genuine NARF-module failures and
 /// argument errors keep their real errno.
 fn init_module_result(
-    r: Result<alloc::sync::Arc<narf_modules::Module>, narf_modules::syscalls::ModuleSyscallError>,
+    r: Result<
+        narf_lib::tcb_arena::TcbArc<narf_modules::Module>,
+        narf_modules::syscalls::ModuleSyscallError,
+    >,
 ) -> u64 {
     match r {
         Ok(_) => 0,
@@ -22237,11 +22434,7 @@ pub fn install_core_syscalls(table: &mut SyscallTable) {
         RawFnHandler(crate::epoll::sys_epoll_create),
     );
     // x86_64 284. Likewise separate from eventfd2: it has no flag word.
-    table.install_raw(
-        Syscall::EventfdLegacy,
-        "eventfd",
-        RawFnHandler(sys_eventfd),
-    );
+    table.install_raw(Syscall::EventfdLegacy, "eventfd", RawFnHandler(sys_eventfd));
     table.install_raw(
         Syscall::EpollCtl,
         "epoll_ctl",
@@ -22617,7 +22810,10 @@ mod aio {
         let mut refund = 0u32;
         if let Some(outer) = AIO_CONTEXTS.lock().as_mut() {
             if let Some(inner) = outer.remove(&tid) {
-                refund = inner.values().map(|c| c.nr_events).fold(0, u32::saturating_add);
+                refund = inner
+                    .values()
+                    .map(|c| c.nr_events)
+                    .fold(0, u32::saturating_add);
             }
         }
         // Refund off the table lock: a task that forgets `io_destroy` must
@@ -22899,7 +23095,11 @@ mod aio {
             IOCB_CMD_PWRITEV => do_rw(ctx, tid, file, iocb, true, true),
             IOCB_CMD_FSYNC | IOCB_CMD_FDSYNC => {
                 let data_only = iocb.aio_lio_opcode == IOCB_CMD_FDSYNC;
-                match super::handler_sys_fsync::sync_file(&file.ops, file.description.clone(), data_only) {
+                match super::handler_sys_fsync::sync_file(
+                    &file.ops,
+                    file.description.clone(),
+                    data_only,
+                ) {
                     Ok(()) => 0,
                     Err(errno) => -errno,
                 }
@@ -23438,10 +23638,21 @@ mod handler_sys_move_pages;
 pub(crate) use handler_sys_move_pages::{
     migrate_registry_shared_page, move_registry_frame, registry_page_mappings,
 };
+#[path = "sys_cachestat.rs"]
+mod handler_sys_cachestat;
+#[path = "sys_file_attr.rs"]
+mod handler_sys_file_attr;
+#[path = "sys_kexec.rs"]
+mod handler_sys_kexec;
+#[cfg(feature = "container")]
+#[path = "sys_listns.rs"]
+mod handler_sys_listns;
 #[path = "sys_mprotect.rs"]
 mod handler_sys_mprotect;
 #[path = "sys_mremap.rs"]
 mod handler_sys_mremap;
+#[path = "sys_mseal.rs"]
+mod handler_sys_mseal;
 #[path = "sys_msgget.rs"]
 mod handler_sys_msgget;
 #[path = "sys_msync.rs"]
@@ -23502,6 +23713,8 @@ mod handler_sys_preadv2;
 mod handler_sys_prlimit64;
 #[path = "sys_process_madvise.rs"]
 mod handler_sys_process_madvise;
+#[path = "sys_process_mrelease.rs"]
+mod handler_sys_process_mrelease;
 #[path = "sys_process_vm_readv.rs"]
 mod handler_sys_process_vm_readv;
 #[path = "sys_process_vm_writev.rs"]
@@ -23526,8 +23739,6 @@ mod handler_sys_readlink;
 mod handler_sys_readlinkat;
 #[path = "sys_readv.rs"]
 mod handler_sys_readv;
-#[path = "sys_kexec.rs"]
-mod handler_sys_kexec;
 #[path = "sys_reboot.rs"]
 mod handler_sys_reboot;
 #[path = "sys_removexattr.rs"]
@@ -23631,27 +23842,12 @@ mod handler_sys_settimeofday;
 mod handler_sys_setuid;
 #[path = "sys_setxattr.rs"]
 mod handler_sys_setxattr;
-#[path = "sys_cachestat.rs"]
-mod handler_sys_cachestat;
-#[path = "sys_file_attr.rs"]
-mod handler_sys_file_attr;
-#[path = "sys_mseal.rs"]
-mod handler_sys_mseal;
-#[cfg(feature = "container")]
-#[path = "sys_listns.rs"]
-mod handler_sys_listns;
 #[path = "sys_syslog.rs"]
 mod handler_sys_syslog;
-#[path = "sys_process_mrelease.rs"]
-mod handler_sys_process_mrelease;
 pub use handler_sys_syslog::__test_syslog_reset;
 #[cfg(feature = "container")]
 #[path = "nsfs.rs"]
 mod handler_nsfs;
-#[path = "sys_statmount.rs"]
-mod handler_sys_statmount;
-#[path = "sys_xattrat.rs"]
-mod handler_sys_xattrat;
 #[path = "sys_shmat.rs"]
 mod handler_sys_shmat;
 #[path = "sys_shmctl.rs"]
@@ -23726,6 +23922,8 @@ mod handler_sys_splice;
 mod handler_sys_stat_linux;
 #[path = "sys_statfs.rs"]
 mod handler_sys_statfs;
+#[path = "sys_statmount.rs"]
+mod handler_sys_statmount;
 #[path = "sys_statx.rs"]
 mod handler_sys_statx;
 #[path = "sys_swapon.rs"]
@@ -23772,6 +23970,8 @@ mod handler_sys_umount2;
 mod handler_sys_umount2_for_test;
 #[path = "sys_uname.rs"]
 mod handler_sys_uname;
+#[path = "sys_xattrat.rs"]
+mod handler_sys_xattrat;
 use handler_sys_rename::{probe_rename_side, RenameSide};
 pub(crate) use handler_sys_uname::UTS_RELEASE;
 #[path = "sys_unlink.rs"]
@@ -23867,6 +24067,7 @@ pub(crate) use {
     handler_sys_adjtimex::sys_adjtimex,
     handler_sys_at2_reshape::sys_at2_reshape,
     handler_sys_brk::sys_brk,
+    handler_sys_cachestat::sys_cachestat,
     handler_sys_capget::sys_capget,
     handler_sys_capset::sys_capset,
     handler_sys_chdir::sys_chdir,
@@ -23905,6 +24106,7 @@ pub(crate) use {
     handler_sys_fchmodat_or_fchownat::sys_fchmodat_or_fchownat,
     handler_sys_fcntl::sys_fcntl,
     handler_sys_fgetxattr::sys_fgetxattr,
+    handler_sys_file_attr::{sys_file_getattr, sys_file_setattr},
     handler_sys_finit_module::sys_finit_module,
     handler_sys_firmware_install::sys_firmware_install,
     handler_sys_flistxattr::sys_flistxattr,
@@ -23952,6 +24154,7 @@ pub(crate) use {
     handler_sys_ioprio_get::sys_ioprio_get,
     handler_sys_ioprio_set::sys_ioprio_set,
     handler_sys_kcmp::sys_kcmp,
+    handler_sys_kexec::{kexec_execute, sys_kexec_file_load, sys_kexec_load},
     handler_sys_kill::sys_kill,
     handler_sys_link::sys_link,
     handler_sys_linkat::sys_linkat,
@@ -23976,6 +24179,7 @@ pub(crate) use {
     handler_sys_move_pages::sys_move_pages,
     handler_sys_mprotect::sys_mprotect,
     handler_sys_mremap::sys_mremap,
+    handler_sys_mseal::{drop_address_space_seals, fork_address_space_seals, sys_mseal},
     handler_sys_msync::sys_msync,
     handler_sys_munlock::sys_munlock,
     handler_sys_munlockall::sys_munlockall,
@@ -24012,7 +24216,6 @@ pub(crate) use {
     handler_sys_readlink::sys_readlink,
     handler_sys_readlinkat::sys_readlinkat,
     handler_sys_readv::sys_readv,
-    handler_sys_kexec::{kexec_execute, sys_kexec_file_load, sys_kexec_load},
     handler_sys_reboot::{cad_pid_released, sys_reboot},
     handler_sys_removexattr::{sys_lremovexattr, sys_removexattr},
     handler_sys_rename::{rename_at, sys_rename},
@@ -24061,15 +24264,6 @@ pub(crate) use {
     handler_sys_settimeofday::sys_settimeofday,
     handler_sys_setuid::sys_setuid,
     handler_sys_setxattr::{sys_lsetxattr, sys_setxattr},
-    handler_sys_cachestat::sys_cachestat,
-    handler_sys_file_attr::{sys_file_getattr, sys_file_setattr},
-    handler_sys_mseal::{drop_address_space_seals, fork_address_space_seals, sys_mseal},
-    handler_sys_statmount::{sys_listmount, sys_statmount},
-    handler_sys_xattrat::{
-        sys_getxattrat, sys_listxattrat, sys_removexattrat, sys_setxattrat, xattr_get_at,
-        xattr_list_at, xattr_remove_at, xattr_set_at, AT_EMPTY_PATH_ARG, AT_FDCWD_ARG,
-        AT_SYMLINK_NOFOLLOW_ARG,
-    },
     handler_sys_shmem_create::sys_shmem_create,
     handler_sys_shmem_destroy::sys_shmem_destroy,
     handler_sys_shmem_map::sys_shmem_map,
@@ -24102,6 +24296,7 @@ pub(crate) use {
     handler_sys_socketpair::sys_socketpair,
     handler_sys_splice::sys_splice,
     handler_sys_statfs::sys_statfs,
+    handler_sys_statmount::{sys_listmount, sys_statmount},
     handler_sys_swapon::{device_holds_swap, sys_swapoff, sys_swapon},
     handler_sys_symlink::{symlink_absolute, sys_symlink},
     handler_sys_symlinkat::sys_symlinkat,
@@ -24134,6 +24329,11 @@ pub(crate) use {
     handler_sys_waitid::sys_waitid,
     handler_sys_write::sys_write,
     handler_sys_writev::sys_writev,
+    handler_sys_xattrat::{
+        sys_getxattrat, sys_listxattrat, sys_removexattrat, sys_setxattrat, xattr_get_at,
+        xattr_list_at, xattr_remove_at, xattr_set_at, AT_EMPTY_PATH_ARG, AT_FDCWD_ARG,
+        AT_SYMLINK_NOFOLLOW_ARG,
+    },
     handler_sys_yield::sys_yield,
 };
 

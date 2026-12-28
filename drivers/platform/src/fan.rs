@@ -523,65 +523,68 @@ impl CoolingDevice for PwmFan {
         let target_ptr = (&self.target_level as *const core::sync::atomic::AtomicU8) as usize;
         let inflight_ptr =
             (&self.worker_inflight as *const core::sync::atomic::AtomicBool) as usize;
-        narf_scheduler::spawn(async move {
-            // SAFETY: pointers are to fields of an Arc-kept-alive
-            // PwmFan; safe to dereference for the duration of
-            // this task.
-            // SAFETY: Valid MMIO bounds or trusted driver environment
-            let target = unsafe { &*(target_ptr as *const core::sync::atomic::AtomicU8) };
-            // SAFETY: inflight_ptr was formed from &self.worker_inflight above;
-            // self is a PwmFan kept alive by an Arc in the fan registry for the
-            // lifetime of this task, so the AtomicBool it points at is live and
-            // properly aligned for the whole loop below.
-            // SAFETY: Valid MMIO bounds or trusted driver environment
-            let inflight = unsafe { &*(inflight_ptr as *const core::sync::atomic::AtomicBool) };
-            loop {
-                let lvl = target.load(Ordering::Acquire);
-                // Board ladder first: `cooling-levels[i]` is the
-                // PWM duty for cooling state `i`, so the governor
-                // level picks its state by index; without a ladder
-                // the level IS the duty (linear, as before).
-                let duty_value: u64 = if levels.is_empty() {
-                    lvl as u64
-                } else {
-                    let idx = (lvl as usize * (levels.len() - 1)) / 255;
-                    levels[idx] as u64
-                };
-                let duty_ns = (period_ns * duty_value) / 255;
-                let cfg = PwmConfig {
-                    frequency_hz: (1_000_000_000u64 / period_ns) as u32,
-                    duty_cycle_ns: duty_ns,
-                    polarity,
-                };
-                let _ = p.set_config(ch, &cfg).await;
-                if lvl > 0 {
-                    let _ = p.enable(ch).await;
-                } else {
-                    let _ = p.disable(ch).await;
+        narf_scheduler::spawn_in_domain(
+            async move {
+                // SAFETY: pointers are to fields of an Arc-kept-alive
+                // PwmFan; safe to dereference for the duration of
+                // this task.
+                // SAFETY: Valid MMIO bounds or trusted driver environment
+                let target = unsafe { &*(target_ptr as *const core::sync::atomic::AtomicU8) };
+                // SAFETY: inflight_ptr was formed from &self.worker_inflight above;
+                // self is a PwmFan kept alive by an Arc in the fan registry for the
+                // lifetime of this task, so the AtomicBool it points at is live and
+                // properly aligned for the whole loop below.
+                // SAFETY: Valid MMIO bounds or trusted driver environment
+                let inflight = unsafe { &*(inflight_ptr as *const core::sync::atomic::AtomicBool) };
+                loop {
+                    let lvl = target.load(Ordering::Acquire);
+                    // Board ladder first: `cooling-levels[i]` is the
+                    // PWM duty for cooling state `i`, so the governor
+                    // level picks its state by index; without a ladder
+                    // the level IS the duty (linear, as before).
+                    let duty_value: u64 = if levels.is_empty() {
+                        lvl as u64
+                    } else {
+                        let idx = (lvl as usize * (levels.len() - 1)) / 255;
+                        levels[idx] as u64
+                    };
+                    let duty_ns = (period_ns * duty_value) / 255;
+                    let cfg = PwmConfig {
+                        frequency_hz: (1_000_000_000u64 / period_ns) as u32,
+                        duty_cycle_ns: duty_ns,
+                        polarity,
+                    };
+                    let _ = p.set_config(ch, &cfg).await;
+                    if lvl > 0 {
+                        let _ = p.enable(ch).await;
+                    } else {
+                        let _ = p.disable(ch).await;
+                    }
+                    // If the target hasn't changed since we started
+                    // this iteration, release the slot. Re-checking
+                    // after the release would race with another
+                    // set_level — order is: drop slot, then re-check.
+                    // If the racer set the target between our load and
+                    // our store(false), they'll see worker_inflight =
+                    // true and skip; we re-acquire below and apply.
+                    inflight.store(false, Ordering::SeqCst);
+                    let cur = target.load(Ordering::SeqCst);
+                    if cur == lvl {
+                        return;
+                    }
+                    // Target changed under us. Try to re-claim the
+                    // slot; if someone else got here first, they'll
+                    // apply the change.
+                    if inflight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
-                // If the target hasn't changed since we started
-                // this iteration, release the slot. Re-checking
-                // after the release would race with another
-                // set_level — order is: drop slot, then re-check.
-                // If the racer set the target between our load and
-                // our store(false), they'll see worker_inflight =
-                // true and skip; we re-acquire below and apply.
-                inflight.store(false, Ordering::SeqCst);
-                let cur = target.load(Ordering::SeqCst);
-                if cur == lvl {
-                    return;
-                }
-                // Target changed under us. Try to re-claim the
-                // slot; if someone else got here first, they'll
-                // apply the change.
-                if inflight
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        });
+            },
+            narf_lib::id::DomainId::ACPI,
+        );
     }
 }
 

@@ -37,7 +37,6 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
@@ -47,6 +46,7 @@ use narf_bus::pci::{PciError, PciPowerState, SavedPciConfig};
 use narf_bus::{BusDevice, BusDeviceCap, BusKind, PcieAddr};
 use narf_capabilities::{Cap, Write};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::runtime_pm::{RpmEnv, RpmError, RpmFuture, RuntimePmDevice, RuntimePmOps};
 
@@ -393,8 +393,8 @@ pub struct PciRuntimeNode {
     pub pci: Arc<PciRuntimePm>,
 }
 
-static BRIDGES: IrqSafeSpinLock<Vec<(PcieAddr, Arc<RuntimePmDevice>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static BRIDGES: IrqSafeSpinLock<TcbVec<(PcieAddr, Arc<RuntimePmDevice>)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// The shared runtime-PM node of `bridge` and its ancestors: active and
 /// enabled, with runtime PM forbidden (an unbound Linux bridge).

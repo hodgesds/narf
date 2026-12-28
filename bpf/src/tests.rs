@@ -275,12 +275,12 @@ fn load_xdp(
     load_xdp_with_maps(name, insns, alloc::vec::Vec::new())
 }
 
-/// An XDP program bound to device `ifindex` (`BPF_F_XDP_DEV_BOUND_ONLY`
+/// An XDP program bound to device `uid` (`BPF_F_XDP_DEV_BOUND_ONLY`
 /// with `prog_ifindex`).
 fn load_xdp_dev_bound(
     name: &str,
     insns: Vec<Insn>,
-    ifindex: u32,
+    uid: u32,
 ) -> Result<alloc::sync::Arc<BpfProg>, crate::prog::LoadError> {
     BpfProg::load_with_metadata(
         load_cap(),
@@ -294,7 +294,7 @@ fn load_xdp_dev_bound(
         },
         crate::prog::LoadMetadata {
             linux_prog_type: Some(crate::prog::BPF_PROG_TYPE_XDP),
-            xdp_dev_bound_ifindex: ifindex,
+            xdp_dev_bound_uid: uid,
             ..crate::prog::LoadMetadata::default()
         },
     )
@@ -1431,7 +1431,7 @@ fn smoke_bpf_sleepable_confinement_is_per_poll() -> TestResult {
     if unsafe { Pks::save() } != neutral {
         return TestResult::Fail("sleepable BPF leaked domain rights while parked");
     }
-    if wrapped.as_mut().poll(&mut cx) != Poll::Ready(true) {
+    if wrapped.as_mut().poll(&mut cx) != Poll::Ready(Some(true)) {
         return TestResult::Fail("sleepable BPF was not confined on resume");
     }
     // SAFETY: active backend; completion must also restore the caller's state.
@@ -5038,7 +5038,7 @@ fn smoke_bpf_map_freeze_separates_syscall_and_program_writes() -> TestResult {
             return Err("freeze did not report an active syscall writer as Busy");
         }
         writer
-            .update(&key, &before, BPF_ANY)
+            .update(0, &key, &before, BPF_ANY)
             .map_err(|_| "admitted syscall writer could not update")?;
         drop(writer);
 
@@ -5363,6 +5363,80 @@ fn smoke_bpf_devmap_shape_and_lookup() -> TestResult {
     })
 }
 kernel_test_in!("bpf", smoke_bpf_devmap_shape_and_lookup);
+
+/// `dev_map_update_elem`: a number is one of the writer's network namespace, the slot
+/// keeps the device, and is empty once that is gone (`dev_map_notification`).
+/// `bpf_redirect` takes a number of the receiving device's namespace.
+fn smoke_bpf_redirects_go_to_devices_of_one_namespace() -> TestResult {
+    use narf_net::bypass::classifier::{XdpAction, XdpProgram};
+    use narf_net::iface::{by_index_in, NetIfaceSnapshot};
+    use narf_net::netlink_route::link_ops::{rtnl_link_ops_get, LinkReq};
+    const NET: u64 = 0x6465_766d;
+    /// A number that no device of the initial namespace has.
+    const NUMBER: u32 = 0x6465_766d;
+    let dummy = |name: &str| -> Result<NetIfaceSnapshot, &'static str> {
+        let ops = rtnl_link_ops_get("dummy").ok_or("no dummy kind")?;
+        let req = LinkReq {
+            ifname: Some(name),
+            net_ns_id: NET,
+            ifindex: NUMBER,
+            ..LinkReq::default()
+        };
+        (ops.newlink)(&req, None).map_err(|_| "no dummy")?;
+        by_index_in(NET, NUMBER).ok_or("the dummy is not found")
+    };
+    narf_net::create_network_namespace(NET);
+    let result = checked(|| {
+        let dev = dummy("bpfdevm0")?;
+        let m = mk(MapKind::DevMap, 4, 4, 4).map_err(|_| "DevMap create failed")?;
+        let write = m.begin_sys_write().map_err(|_| "no writer")?;
+        let value = NUMBER.to_le_bytes();
+        if write.update(0, &k32(1), &value, BPF_ANY) != Err(MapError::Invalid) {
+            return Err("a number of another namespace was taken");
+        }
+        write
+            .update(NET, &k32(1), &value, BPF_ANY)
+            .map_err(|_| "a device of the namespace refused")?;
+        let mut out = [0u8; 4];
+        if m.devmap_lookup(1) != Some(dev.uid.port())
+            || m.ops().lookup(&k32(1), &mut out).is_err()
+            || out != value
+        {
+            return Err("the slot does not hold the device and its number");
+        }
+        let mut next = [0u8; 4];
+        if m.ops().next_key(Some(&k32(1)), &mut next).is_err() || next != k32(2) {
+            return Err("the key after 1 is not 2");
+        }
+
+        let redirect = asm(&[
+            mov_imm(1, NUMBER as i32),
+            mov_imm(2, 0),
+            call("bpf_redirect"),
+            EXIT,
+        ]);
+        let prog = load_xdp("xdp-redir-net", redirect).map_err(|_| "load rejected")?;
+        let xdp = crate::attach_xdp::BpfXdp::for_test(prog, &dev.name);
+        let port = dev.uid.port();
+        if xdp.run(&dev.name, &mut [0u8; 64]).0 != (XdpAction::Redirect { ifindex: port }) {
+            return Err("bpf_redirect does not name the device of the frame's namespace");
+        }
+
+        let ops = rtnl_link_ops_get("dummy").ok_or("no dummy kind")?;
+        ops.dellink.ok_or("no dellink")?(&dev.name).map_err(|_| "dellink refused")?;
+        let later = dummy("bpfdevm1")?;
+        if later.uid == dev.uid || m.devmap_lookup(1).is_some() {
+            return Err("a slot went on to the next device of the number");
+        }
+        if m.ops().lookup(&k32(1), &mut out) != Err(MapError::NotFound) {
+            return Err("an empty slot has a value");
+        }
+        Ok(())
+    });
+    narf_net::release_network_namespace(NET);
+    result
+}
+kernel_test_in!("bpf", smoke_bpf_redirects_go_to_devices_of_one_namespace);
 
 fn smoke_bpf_redirect_map_arms_target() -> TestResult {
     use crate::kfuncs::{clear_xdp_redirect_target, take_xdp_redirect_target, RedirectTarget};
@@ -6713,6 +6787,84 @@ fn smoke_bpf_domain_confines_cross_domain_writes() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("bpf", smoke_bpf_domain_confines_cross_domain_writes);
+
+/// BPF-specific PKS verification fixture (TCG-runnable; the silicon
+/// run is the operator's, and the generic opt-in instrument is
+/// separate): map storage is mediated from FRAME, and an
+/// enforcement fault inside the BPF scope is contained by
+/// `domain::run_guarded` — the interp/kfunc path — instead of
+/// panicking. Skips where PKS is absent.
+#[cfg(target_arch = "x86_64")]
+fn smoke_bpf_pks_verify_map_mediation_and_guarded_fault() -> TestResult {
+    use narf_arch::x86_64::Features;
+    use narf_lib::id::DomainId;
+    use narf_memory::paging::{map_4kb, read_cr3, unmap_4kb, PtFlags};
+    use narf_memory::{alloc_frame, free_frame, VirtAddr};
+
+    // SAFETY: CPUID is always legal.
+    if !unsafe { Features::probe() }.pks {
+        return TestResult::Skip("PKS not exposed");
+    }
+    // Mediated map access from neutral FRAME state: the bytes are
+    // BPF-keyed in the map store, the accessor copies through the
+    // scope.
+    let Ok(map) = mk(MapKind::Array, 4, 8, 4) else {
+        return TestResult::Fail("array map create failed");
+    };
+    if map
+        .ops()
+        .update(&k32(1), &0xB9F5_7003u64.to_le_bytes(), 0)
+        .is_err()
+    {
+        return TestResult::Fail("mediated map update failed");
+    }
+    let mut out = [0u8; 8];
+    if map.ops().lookup(&k32(1), &mut out).is_err() || u64::from_le_bytes(out) != 0xB9F5_7003 {
+        return TestResult::Fail("mediated map lookup did not round-trip");
+    }
+    if narf_memory::bpf_map_store::stats().0 == 0 {
+        return TestResult::Fail("map storage is not in the map store");
+    }
+    // Guarded enforcement fault: a store into a SCHED-keyed page
+    // from inside the BPF scope must be contained, not panic.
+    // SAFETY: read_cr3 is always safe.
+    let pml4 = unsafe { read_cr3() };
+    let Ok(frame) = alloc_frame() else {
+        return TestResult::Fail("alloc_frame failed");
+    };
+    let va = VirtAddr::new(0x0000_0102_0000_4000);
+    // SAFETY: live PML4 modification into an empty range.
+    let mapped = unsafe {
+        map_4kb(
+            pml4,
+            va,
+            frame.start_address(),
+            PtFlags::WRITABLE | PtFlags::pk(DomainId::SCHED.raw()),
+        )
+    };
+    if mapped.is_err() {
+        free_frame(frame);
+        return TestResult::Fail("map_4kb of a test page failed");
+    }
+    let confined = crate::domain::enter();
+    let contained = crate::domain::run_guarded(|| {
+        // SAFETY: store expected to PK-fault; the trampoline
+        // contains it.
+        unsafe { core::ptr::write_volatile(va.raw() as *mut u8, 1) };
+    });
+    drop(confined);
+    // SAFETY: live PML4 modification.
+    unsafe {
+        let _ = unmap_4kb(pml4, va);
+    }
+    free_frame(frame);
+    if contained.is_ok() {
+        return TestResult::Fail("guarded cross-domain store was not contained");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("bpf", smoke_bpf_pks_verify_map_mediation_and_guarded_fault);
 
 fn load_socket_filter(
     name: &str,

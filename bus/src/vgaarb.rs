@@ -22,8 +22,6 @@
 //! NARF has no `/dev/vga_arbiter` and no VGA resource locking; only the
 //! default-device decision exists.
 
-use alloc::vec::Vec;
-
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::addr::BusAddr;
@@ -58,13 +56,13 @@ struct Candidate {
 }
 
 struct State {
-    devs: Vec<VgaDev>,
+    devs: narf_lib::tcb_arena::TcbVec<VgaDev>,
     /// `Some(default)` once decided; the inner `None` = no default.
     decided: Option<Option<Candidate>>,
 }
 
 static STATE: IrqSafeSpinLock<State> = IrqSafeSpinLock::new(State {
-    devs: Vec::new(),
+    devs: narf_lib::tcb_arena::TcbVec::new(),
     decided: None,
 });
 

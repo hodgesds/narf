@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/ethernet/realtek/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Realtek RTL8168 / RTL8111 family driver — PCIe Gigabit Ethernet
 //! controller used on a wide swathe of consumer / laptop boards
@@ -75,8 +76,8 @@ use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};
 // `narf-driver-runtime` for the rationale + the cap-mediated
 // userspace plumbing roadmap.
 use narf_driver_runtime::{
-    alloc_coherent, map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId,
-    Lock as IrqSafeSpinLock, MmioRegion, Write,
+    map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId, Lock as IrqSafeSpinLock,
+    MmioRegion, Write,
 };
 
 // ── PCI ids ─────────────────────────────────────────────────────────
@@ -614,6 +615,8 @@ impl RtlNic {
         cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Arc<Self>, NicError> {
         use crate::rtl8168::mac;
+        let dma =
+            narf_bus::dma::configure_masked(device, u64::MAX).map_err(|_| NicError::NoMemory)?;
         // RTL8168 lays its operational registers in BAR2 (MMIO);
         // BAR0 is the legacy I/O alias. We always take the MMIO BAR.
         // SAFETY: caller-asserted exclusive ownership.
@@ -661,24 +664,30 @@ impl RtlNic {
 
         // Rings + buffer pools. `alloc_coherent` returns zeroed
         // pages: every descriptor starts host-owned.
-        let tx_ring =
-            alloc_coherent(RING_BYTES, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?;
-        let rx_ring =
-            alloc_coherent(RING_BYTES, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?;
+        let tx_ring = dma
+            .alloc_coherent(RING_BYTES, DomainId::DRIVER_0)
+            .map_err(|_| NicError::NoMemory)?;
+        let rx_ring = dma
+            .alloc_coherent(RING_BYTES, DomainId::DRIVER_0)
+            .map_err(|_| NicError::NoMemory)?;
         let mut rx_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(RING_LEN);
         for _ in 0..RING_LEN {
             rx_pool.push(
-                alloc_coherent(RX_BUF_LEN, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?,
+                dma.alloc_coherent(RX_BUF_LEN, DomainId::DRIVER_0)
+                    .map_err(|_| NicError::NoMemory)?,
             );
         }
         let mut tx_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(RING_LEN);
         for _ in 0..RING_LEN {
             tx_pool.push(
-                alloc_coherent(TX_BUF_LEN, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?,
+                dma.alloc_coherent(TX_BUF_LEN, DomainId::DRIVER_0)
+                    .map_err(|_| NicError::NoMemory)?,
             );
         }
 
-        let counters = alloc_coherent(64, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?;
+        let counters = dma
+            .alloc_coherent(64, DomainId::DRIVER_0)
+            .map_err(|_| NicError::NoMemory)?;
         let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
         let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
 
@@ -984,8 +993,9 @@ impl RtlNic {
             // SAFETY: coherent DMA ring page; i < RING_LEN.
             unsafe {
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(rx_ring_phys + (i * 16) as u64)
-                        .kernel_mut_ptr::<Desc>(),
+                    (self.rx_ring).cpu_mut_ptr_at::<Desc>(
+                        (rx_ring_phys + (i * 16) as u64) - (self.rx_ring).dma_addr().raw(),
+                    ),
                     d,
                 );
             }
@@ -1145,7 +1155,9 @@ impl RtlNic {
         // descriptor is still in flight (ring full from the host's POV).
         // SAFETY: identity-mapped DMA ring; slot < RING_LEN.
         let cur_flags = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr).kernel_ptr::<u32>())
+            core::ptr::read_volatile(
+                (self.tx_ring).cpu_ptr_at::<u32>((desc_addr) - (self.tx_ring).dma_addr().raw()),
+            )
         };
         if cur_flags & TXD_OWN != 0 {
             return Err(NicError::TxRingFull);
@@ -1180,15 +1192,18 @@ impl RtlNic {
         // SAFETY: identity-mapped DMA ring.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr + 4).kernel_mut_ptr::<u32>(),
+                (self.tx_ring)
+                    .cpu_mut_ptr_at::<u32>((desc_addr + 4) - (self.tx_ring).dma_addr().raw()),
                 d.vlan,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr + 8).kernel_mut_ptr::<u32>(),
+                (self.tx_ring)
+                    .cpu_mut_ptr_at::<u32>((desc_addr + 8) - (self.tx_ring).dma_addr().raw()),
                 d.addr_lo,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr + 12).kernel_mut_ptr::<u32>(),
+                (self.tx_ring)
+                    .cpu_mut_ptr_at::<u32>((desc_addr + 12) - (self.tx_ring).dma_addr().raw()),
                 d.addr_hi,
             );
         }
@@ -1204,7 +1219,7 @@ impl RtlNic {
         // SAFETY: same.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<u32>(),
+                (self.tx_ring).cpu_mut_ptr_at::<u32>((desc_addr) - (self.tx_ring).dma_addr().raw()),
                 d.flags_len,
             );
         }
@@ -1240,9 +1255,9 @@ impl RtlNic {
             let slot = g.dirty as usize % RING_LEN;
             // SAFETY: coherent DMA ring; slot < RING_LEN.
             let status = unsafe {
-                core::ptr::read_volatile(
-                    narf_memory::PhysAddr::new(ring + (slot * 16) as u64).kernel_ptr::<u32>(),
-                )
+                core::ptr::read_volatile((self.tx_ring).cpu_ptr_at::<u32>(
+                    (ring + (slot * 16) as u64) - (self.tx_ring).dma_addr().raw(),
+                ))
             };
             if status & TXD_OWN != 0 {
                 break;
@@ -1408,7 +1423,9 @@ impl RtlNic {
             let desc_addr = self.rx_ring.dma_addr().raw() + (slot * 16) as u64;
             // SAFETY: coherent DMA ring; slot < RING_LEN.
             let status = unsafe {
-                core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr).kernel_ptr::<u32>())
+                core::ptr::read_volatile(
+                    (self.rx_ring).cpu_ptr_at::<u32>((desc_addr) - (self.rx_ring).dma_addr().raw()),
+                )
             };
             if status & RXD_OWN != 0 {
                 return None;
@@ -1481,20 +1498,23 @@ impl RtlNic {
         // address go first, then (after the fence) the OWN word.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr + 4).kernel_mut_ptr::<u32>(),
+                (self.rx_ring)
+                    .cpu_mut_ptr_at::<u32>((desc_addr + 4) - (self.rx_ring).dma_addr().raw()),
                 0,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr + 8).kernel_mut_ptr::<u32>(),
+                (self.rx_ring)
+                    .cpu_mut_ptr_at::<u32>((desc_addr + 8) - (self.rx_ring).dma_addr().raw()),
                 buf_phys as u32,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr + 12).kernel_mut_ptr::<u32>(),
+                (self.rx_ring)
+                    .cpu_mut_ptr_at::<u32>((desc_addr + 12) - (self.rx_ring).dma_addr().raw()),
                 (buf_phys >> 32) as u32,
             );
             compiler_fence(Ordering::SeqCst);
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<u32>(),
+                (self.rx_ring).cpu_mut_ptr_at::<u32>((desc_addr) - (self.rx_ring).dma_addr().raw()),
                 flags,
             );
         }
@@ -2112,6 +2132,8 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     if CONTROLLERS.lock().iter().any(|c| c.addr == device.addr) {
         return Ok(());
     }
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     // MEM_SPACE to map BAR2; INTX_DISABLE silences the legacy line.
     // BUS_MASTER is left to `RtlNic::open`, after the chip reset
     // (Linux `rtl8169_up`, commit bb41c13c05c2): a chip a previous
@@ -2482,7 +2504,7 @@ fn deliver_rx(
 ) {
     // An allocation failure drops the frame and counts it, as `rtl_rx`
     // does when `napi_alloc_skb` fails (r8169_main.c:4816-4820).
-    let Ok(dma_buf) = alloc_coherent(pkt.len(), DomainId::DRIVER_0) else {
+    let Ok(dma_buf) = narf_io::alloc_staging(pkt.len(), DomainId::DRIVER_0) else {
         device.rx_dropped.fetch_add(1, Ordering::Relaxed);
         return;
     };
@@ -2972,14 +2994,15 @@ pub fn with_controller<R>(index: usize, f: impl FnOnce(&RtlNic) -> R) -> Option<
 #[cfg(any(test, feature = "builtin"))]
 mod tests {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use narf_io::alloc_coherent;
 
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     use super::{
-        alloc_coherent, channel, tx_note_completed, tx_stalled, Desc, DmaBuffer, DomainId, Frame,
-        IrqSafeSpinLock, MmioRegion, RtlNic, TxMeta, CR_RE, CR_TE, RCR_AB, RCR_AM, RCR_APM,
-        RCR_MXDMA_UNLIMITED, RCR_RXFTH_NONE, REG_CR, REG_IMR, REG_RCR, REG_RDSAR, REG_RMS, REG_TCR,
-        REG_TNPDS, RING_BYTES, RING_LEN, RXD_EOR, RXD_OWN, RX_BUF_LEN, RX_RING_N, TCR_IFG_STD,
+        channel, tx_note_completed, tx_stalled, Desc, DmaBuffer, DomainId, Frame, IrqSafeSpinLock,
+        MmioRegion, RtlNic, TxMeta, CR_RE, CR_TE, RCR_AB, RCR_AM, RCR_APM, RCR_MXDMA_UNLIMITED,
+        RCR_RXFTH_NONE, REG_CR, REG_IMR, REG_RCR, REG_RDSAR, REG_RMS, REG_TCR, REG_TNPDS,
+        RING_BYTES, RING_LEN, RXD_EOR, RXD_OWN, RX_BUF_LEN, RX_RING_N, TCR_IFG_STD,
         TCR_MXDMA_UNLIMITED, TX_BUF_LEN, TX_RING_N, TX_TIMEOUT_NS,
     };
 
@@ -3350,8 +3373,9 @@ mod tests {
                 // SAFETY: fixture-owned DMA ring.
                 unsafe {
                     core::ptr::write_volatile(
-                        narf_memory::PhysAddr::new(rx_ring_phys + (i * 16) as u64)
-                            .kernel_mut_ptr::<Desc>(),
+                        (device.rx_ring).cpu_mut_ptr_at::<Desc>(
+                            (rx_ring_phys + (i * 16) as u64) - (device.rx_ring).dma_addr().raw(),
+                        ),
                         d,
                     );
                 }
@@ -3689,7 +3713,7 @@ mod tests {
         // SAFETY: fixture-owned DMA ring.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc).kernel_mut_ptr::<u32>(),
+                (device.rx_ring).cpu_mut_ptr_at::<u32>((desc) - (device.rx_ring).dma_addr().raw()),
                 status,
             )
         };
@@ -3699,7 +3723,9 @@ mod tests {
         let desc = device.rx_ring.dma_addr().raw() + (slot * 16) as u64;
         // SAFETY: fixture-owned DMA ring.
         let w = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(desc).kernel_ptr::<u32>())
+            core::ptr::read_volatile(
+                (device.rx_ring).cpu_ptr_at::<u32>((desc) - (device.rx_ring).dma_addr().raw()),
+            )
         };
         w & RXD_OWN != 0 && w & 0x3fff == RX_BUF_LEN as u32
     }
@@ -3949,8 +3975,9 @@ mod tests {
                 core::ptr::read_volatile(b.add(51)),
             ];
             let desc = d.tx_ring.dma_addr().raw();
-            let opts2 =
-                core::ptr::read_volatile(narf_memory::PhysAddr::new(desc + 4).kernel_ptr::<u32>());
+            let opts2 = core::ptr::read_volatile(
+                (d.tx_ring).cpu_ptr_at::<u32>((desc + 4) - (d.tx_ring).dma_addr().raw()),
+            );
             (field, opts2)
         };
         if field == [0x12, 0x34] || opts2 & ((1 << 29) | (1 << 30)) != 0 {
@@ -4052,8 +4079,9 @@ mod tests {
                 core::ptr::read_volatile(b.add(54 + 17)),
             ];
             let desc = d.tx_ring.dma_addr().raw() + (slot * 16) as u64;
-            let opts1 =
-                core::ptr::read_volatile(narf_memory::PhysAddr::new(desc).kernel_ptr::<u32>());
+            let opts1 = core::ptr::read_volatile(
+                (d.tx_ring).cpu_ptr_at::<u32>((desc) - (d.tx_ring).dma_addr().raw()),
+            );
             (field, opts1)
         };
         let mut body = v6[54..].to_vec();

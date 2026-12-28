@@ -1396,7 +1396,7 @@ pub struct SharedRingPair {
 #[cfg(feature = "native-ring")]
 pub(crate) struct NativeSession {
     pub(crate) shared: SharedRingPair,
-    pub(crate) authority: Arc<narf_scheduler::CallerAuthority>,
+    pub(crate) authority: narf_lib::tcb_arena::TcbArc<narf_scheduler::CallerAuthority>,
     pub(crate) image: u64,
     pub(crate) closed: Arc<AtomicBool>,
     // AddressSpace ownership alone does not retain pages after munmap.
@@ -1654,11 +1654,10 @@ fn proc_net_namespace(
     // Exit marks the task dead before releasing its namespace. Checking after
     // taking the reference prevents a racing exit from exposing the initial namespace.
     #[cfg(feature = "container")]
-    let namespace = crate::namespaces::current_net_ns(task)
-        .map_or(TableNamespace::Initial, |ns| {
-            let root = ns.root_ids();
-            TableNamespace::Private(ns, root)
-        });
+    let namespace = crate::namespaces::current_net_ns(task).map_or(TableNamespace::Initial, |ns| {
+        let root = ns.root_ids();
+        TableNamespace::Private(ns, root)
+    });
     #[cfg(not(feature = "container"))]
     let namespace = TableNamespace::Initial;
     if outer_id.is_some() && crate::task::task_has_exited(task) {
@@ -1969,7 +1968,9 @@ fn proc_namespace_link(
 
     let relative = path.strip_prefix(proc_prefix)?.strip_prefix('/')?;
     // Only a procfs has such links, and `<pid>/ns` is as far as this looks.
-    let (dir, _) = path.rsplit_once('/').filter(|(dir, _)| dir.ends_with("/ns"))?;
+    let (dir, _) = path
+        .rsplit_once('/')
+        .filter(|(dir, _)| dir.ends_with("/ns"))?;
     if !is_on_procfs(dir) {
         return None;
     }
@@ -2678,8 +2679,7 @@ fn open_impl_reserved(
                 if flags & O_EXCL != 0 {
                     node.forbid_first_link();
                 }
-                let asked =
-                    crate::fsnotify::hooks::may_open_tmpfile(task, &node, path, &dir);
+                let asked = crate::fsnotify::hooks::may_open_tmpfile(task, &node, path, &dir);
                 if let Err(errno) = asked {
                     ctx.set_return(errno_ret(errno));
                     return;
@@ -3648,11 +3648,7 @@ pub(crate) fn open_served_file(
 ) -> Result<Arc<dyn narf_filesystem::FileOps>, i64> {
     let opened = match ops.open_file(served_open_flags(flags), made) {
         None => None,
-        Some(opened) => Some(
-            poll_blocking(opened)
-                .ok_or(EIO)?
-                .map_err(copy_fs_errno)?,
-        ),
+        Some(opened) => Some(poll_blocking(opened).ok_or(EIO)?.map_err(copy_fs_errno)?),
     };
     Ok(opened.unwrap_or(ops))
 }
@@ -3700,6 +3696,15 @@ pub(crate) fn may_open_inode(
         // `inode_permission`: "Nobody gets write access to an immutable file",
         // before its mode. What the mode allows is refused later
         // ([`inode_flags_refuse_open`]).
+        None if ops.setattr_forced() => {
+            // Without default_permissions the server decides at FUSE_OPEN;
+            // only immutable-write is refused here (fuse_permission).
+            if may_write && ops.inode_flags() & narf_filesystem::FS_IMMUTABLE_FL != 0 {
+                Err(EPERM)
+            } else {
+                Ok(())
+            }
+        }
         None => {
             update_permission(ops)?;
             mode_permits_open(task, ops, want_r, may_write).map_err(|errno| {
@@ -4102,7 +4107,7 @@ fn open_fifo(
     let task = current_task_id();
     let can_read = access_mode == 0 || access_mode == 2; // O_RDONLY | O_RDWR
     let can_write = access_mode == 1 || access_mode == 2; // O_WRONLY | O_RDWR
-    // `fifo_open`: `default: ret = -EINVAL;` for a file that is neither.
+                                                          // `fifo_open`: `default: ret = -EINVAL;` for a file that is neither.
     if !can_read && !can_write {
         ctx.set_return(errno_ret(EINVAL));
         return;
@@ -5764,7 +5769,7 @@ fn unlink_errno(e: narf_filesystem::FsError) -> u64 {
     let code: i64 = match e {
         // An owner the mount, or an overlay's layer, does not map.
         FsError::Overflow => -EOVERFLOW,
-        FsError::NotFound => -ENOENT,    // may_delete_dentry: d_is_negative
+        FsError::NotFound => -ENOENT, // may_delete_dentry: d_is_negative
         FsError::InvalidPath => -EISDIR, // may_delete_dentry: d_is_dir(victim)
         // `inode_permission(idmap, dir, MAY_WRITE | MAY_EXEC)`, whose two
         // failures are these: sb_permission gives EROFS, the mode check EACCES.
@@ -6263,9 +6268,7 @@ fn unix_inode_key(
 /// That nothing is there is for the caller to find out, and so is whether the
 /// socket is of its type, and with that whether its inode was accessed. Errors
 /// are positive errnos.
-pub(crate) fn unix_find_path(
-    path: &str,
-) -> Result<(Option<UnixNodeKey>, Option<UnixInode>), i64> {
+pub(crate) fn unix_find_path(path: &str) -> Result<(Option<UnixNodeKey>, Option<UnixInode>), i64> {
     let task = current_task_id();
     // Kept until the end: what follows is looked up where this walk ended.
     let walked = walk_path(task, path, WalkStart::default())
@@ -7867,8 +7870,7 @@ fn copy_fd_to_tty(
         end = match lock_tty_write(ctx, lock, output.nonblocking()) {
             Ok(()) => {
                 let to = total.saturating_add(BATCH).min(count);
-                let end =
-                    copy_batch_to_tty(ctx, input, &output, lock, explicit_in, &mut total, to);
+                let end = copy_batch_to_tty(ctx, input, &output, lock, explicit_in, &mut total, to);
                 lock.unlock();
                 end
             }
@@ -8770,10 +8772,7 @@ impl CapCred {
     pub(crate) fn may_ptrace(self, target: u64) -> bool {
         #[cfg(feature = "container")]
         {
-            self.ns_capable(
-                &crate::namespaces::current_user_ns(target),
-                CAP_SYS_PTRACE,
-            )
+            self.ns_capable(&crate::namespaces::current_user_ns(target), CAP_SYS_PTRACE)
         }
         #[cfg(not(feature = "container"))]
         {
@@ -10559,7 +10558,10 @@ fn kill_suidgid(
     if file.kills_suidgid() {
         return Ok(true);
     }
-    update_attributes(file, StatRequest::new(narf_filesystem::STATX_MODE, AT_STATX_FORCE_SYNC))?;
+    update_attributes(
+        file,
+        StatRequest::new(narf_filesystem::STATX_MODE, AT_STATX_FORCE_SYNC),
+    )?;
     let (mode, kill) = droppable();
     if kill == 0 {
         return Ok(true);
@@ -10634,8 +10636,7 @@ pub fn __test_exec_credentials(task: u64, path: &str) -> bool {
     let file = resolve_file_absolute_ext(&mount_path, true);
     let mount_id = current_mount_id_at(&mount_path);
     let shared = FsExec::begin(task).is_shared();
-    let Ok(cred) =
-        exec_prepare_credentials(task, file.as_deref(), &mount_path, mount_id, shared)
+    let Ok(cred) = exec_prepare_credentials(task, file.as_deref(), &mount_path, mount_id, shared)
     else {
         return false;
     };
@@ -11107,12 +11108,7 @@ fn xattr_at_path(
 }
 
 /// The `filename_lookup` half of [`xattr_at_path`].
-fn xattr_lookup(
-    task: u64,
-    path: &str,
-    start: WalkStart,
-    follow: bool,
-) -> Result<CheckedPath, i64> {
+fn xattr_lookup(task: u64, path: &str, start: WalkStart, follow: bool) -> Result<CheckedPath, i64> {
     // The VFS-level symlink walk, exactly as `open` runs it. This is where
     // LOOKUP_FOLLOW actually lives. It has the mount
     // table, so it can follow an ABSOLUTE symlink target out of the
@@ -11769,10 +11765,7 @@ fn xattr_caps_check(value: &[u8], target: Option<&XattrTarget>, task: u64) -> Re
 /// The rest of `cap_convert_nscap`: file capabilities belong to a root user,
 /// and are stored with that user's id. One set without an id, or with an id of
 /// the caller's user namespace, gets the kernel's.
-fn caps_from_user(
-    task: u64,
-    value: alloc::vec::Vec<u8>,
-) -> Result<alloc::vec::Vec<u8>, i64> {
+fn caps_from_user(task: u64, value: alloc::vec::Vec<u8>) -> Result<alloc::vec::Vec<u8>, i64> {
     let Some(root) = narf_filesystem::idmap::caps_root(&value) else {
         return Ok(value);
     };
@@ -11786,10 +11779,7 @@ fn caps_from_user(
 /// `cap_inode_getsecurity`: file capabilities as `task` reads them. Those of
 /// its own root, or of an ancestor's, have no id; those of another user it can
 /// name have that user's.
-fn caps_to_user(
-    task: u64,
-    value: alloc::vec::Vec<u8>,
-) -> Result<alloc::vec::Vec<u8>, i64> {
+fn caps_to_user(task: u64, value: alloc::vec::Vec<u8>) -> Result<alloc::vec::Vec<u8>, i64> {
     let Some(kroot) = narf_filesystem::idmap::caps_root(&value) else {
         return Ok(value);
     };
@@ -12090,9 +12080,7 @@ fn xattr_store(
     }
     let sb_flags = xattr_sb_flags(&path, held.as_ref());
     // A path can name a file or a directory; both are inodes with xattrs.
-    let target = held
-        .map(|held| held.target)
-        .or_else(|| xattr_target(&path));
+    let target = held.map(|held| held.target).or_else(|| xattr_target(&path));
     // `vfs_setxattr`: `cap_convert_nscap` for `security.capability`, then
     // `xattr_permission` + the LSM hook, then `xattr_resolve_name`.
     let checked = (if name == XATTR_NAME_CAPS {
@@ -12211,9 +12199,7 @@ fn xattr_get_core(
     name: alloc::string::String,
     ctx: &mut dyn TrapContext,
 ) {
-    let target = held
-        .map(|held| held.target)
-        .or_else(|| xattr_target(&path));
+    let target = held.map(|held| held.target).or_else(|| xattr_target(&path));
     // `vfs_getxattr`: `xattr_permission(MAY_READ)`, then the handler lookup.
     if let Err(errno) = xattr_permission_check(target.as_ref(), &name, false, current_task_id())
         .and_then(|()| xattr_resolve_name(&name))
@@ -12305,9 +12291,7 @@ fn xattr_list_core(path: CheckedPath, held: Option<HeldXattr>, ctx: &mut dyn Tra
     // `security_inode_listxattr`, which commoncap does not implement. A
     // mode-000 file owned by someone else still lists (probed on Linux
     // 6.18), so demanding READ here answered EACCES where Linux succeeds.
-    let target = held
-        .map(|held| held.target)
-        .or_else(|| xattr_target(&path));
+    let target = held.map(|held| held.target).or_else(|| xattr_target(&path));
     // The filesystem may have one of its own (`fuse_listxattr`).
     if target
         .as_ref()
@@ -12401,9 +12385,7 @@ fn xattr_forget(
         return false;
     }
     let sb_flags = xattr_sb_flags(&path, held.as_ref());
-    let target = held
-        .map(|held| held.target)
-        .or_else(|| xattr_target(&path));
+    let target = held.map(|held| held.target).or_else(|| xattr_target(&path));
     // `vfs_removexattr`: `xattr_permission(MAY_WRITE)`, the LSM hook, then
     // the handler lookup in `__vfs_removexattr`.
     if let Err(errno) = xattr_permission_check(target.as_ref(), &name, true, task)
@@ -12432,7 +12414,11 @@ fn xattr_forget(
         // only a miss in both stores is ENODATA.
         Some(Err(narf_filesystem::FsError::NotFound | narf_filesystem::FsError::NoData)) => {
             let removed = xattr_side_remove(&path, &name);
-            ctx.set_return(SyscallReturn::ok(if removed { 0 } else { XE_NODATA as u64 }));
+            ctx.set_return(SyscallReturn::ok(if removed {
+                0
+            } else {
+                XE_NODATA as u64
+            }));
             return removed;
         }
         Some(Err(error)) => {
@@ -12449,7 +12435,11 @@ fn xattr_forget(
         g.as_mut().map(|m| m.remove(&key).is_some())
     };
     let removed = removed == Some(true);
-    ctx.set_return(SyscallReturn::ok(if removed { 0 } else { XE_NODATA as u64 }));
+    ctx.set_return(SyscallReturn::ok(if removed {
+        0
+    } else {
+        XE_NODATA as u64
+    }));
     removed
 }
 
@@ -15498,8 +15488,8 @@ fn mprotect_apply(
     key: Option<u8>,
 ) -> Result<(), i64> {
     let (perms, execute_only) = mprotect_perms(as_ref, prot, key);
-    let data = read_rlimit(current_task_id(), RLIMIT_DATA)
-        .unwrap_or(default_rlimits()[RLIMIT_DATA]);
+    let data =
+        read_rlimit(current_task_id(), RLIMIT_DATA).unwrap_or(default_rlimits()[RLIMIT_DATA]);
     let protection = narf_memory::pkeys::Protection::from(perms)
         .with_keys(key, execute_only)
         .with_data_limit(data.cur, data.max);
@@ -15960,14 +15950,14 @@ fn place_clone_into_cgroup(
     )
     .map_err(|error| {
         match error {
-            narf_filesystem::FsError::NotFound => 2, // ENOENT
-            narf_filesystem::FsError::NoDevice => 19, // ENODEV
+            narf_filesystem::FsError::NotFound => 2,          // ENOENT
+            narf_filesystem::FsError::NoDevice => 19,         // ENODEV
             narf_filesystem::FsError::PermissionDenied => 13, // EACCES
-            narf_filesystem::FsError::Busy => 16,    // EBUSY
-            narf_filesystem::FsError::BadFd => 9,    // EBADF
-            narf_filesystem::FsError::Unsupported => 95, // EOPNOTSUPP
-            narf_filesystem::FsError::TryAgain => 11, // EAGAIN
-            _ => 22,                                 // EINVAL
+            narf_filesystem::FsError::Busy => 16,             // EBUSY
+            narf_filesystem::FsError::BadFd => 9,             // EBADF
+            narf_filesystem::FsError::Unsupported => 95,      // EOPNOTSUPP
+            narf_filesystem::FsError::TryAgain => 11,         // EAGAIN
+            _ => 22,                                          // EINVAL
         }
     });
     if narf_filesystem::cgroupfs::cgevt_trace_enabled() {
@@ -15988,10 +15978,7 @@ fn place_clone_into_cgroup(
 /// fd table of `task`. It goes by the open directory and not by its path: a
 /// mount can show the hierarchy from any cgroup down, wherever it is.
 #[cfg(feature = "cgroup")]
-pub(crate) fn cgroup_of_fd(
-    task: u64,
-    fd: u32,
-) -> Option<Arc<narf_filesystem::cgroupfs::Cgroup>> {
+pub(crate) fn cgroup_of_fd(task: u64, fd: u32) -> Option<Arc<narf_filesystem::cgroupfs::Cgroup>> {
     let ops = fd::with_table(task, |table| Some(table.get(fd)?.ops.clone())).flatten()?;
     narf_filesystem::cgroupfs::cgroup_of_dir(&*ops.as_dir()?)
 }
@@ -16744,6 +16731,17 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         ctx.set_return(errno_ret(EAGAIN));
         return;
     }
+    // `copy_net_ns`: the caller's memory cgroup pays for the namespace.
+    #[cfg(feature = "container")]
+    let net_memory = if flags & crate::namespaces::CLONE_NEWNET != 0 {
+        let Some(memory) = crate::namespaces::NetNamespace::memory() else {
+            ctx.set_return(errno_ret(ENOMEM));
+            return;
+        };
+        memory
+    } else {
+        Default::default()
+    };
     // `cgroup_can_fork` → `pids_can_fork`, threads included: the child would
     // take a level of the parent's cgroup past pids.max. It is counted from
     // here on, and no more if this call fails. A CLONE_INTO_CGROUP child joins
@@ -17361,10 +17359,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // the TaskId raw, getpid translates TaskId → PID.
     if share_thread {
         #[cfg(feature = "cgroup")]
-        if let Some(fork) = cgroup_fork
-            .as_mut()
-            .filter(|_| !clone_into_cgroup_placed)
-        {
+        if let Some(fork) = cgroup_fork.as_mut().filter(|_| !clone_into_cgroup_placed) {
             let parent_tgid = task_to_pid_raw(parent_pid).unwrap_or(parent_pid);
             let parent_tid = task_to_linux_tid_raw(parent_pid).unwrap_or(parent_tgid);
             fork.join_thread(parent_tid, parent_tgid, allocated_linux_id);
@@ -17383,10 +17378,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         // became visible. Ordinary clones inherit here; explicitly placed
         // children retain the already-committed target membership.
         #[cfg(feature = "cgroup")]
-        if let Some(fork) = cgroup_fork
-            .as_mut()
-            .filter(|_| !clone_into_cgroup_placed)
-        {
+        if let Some(fork) = cgroup_fork.as_mut().filter(|_| !clone_into_cgroup_placed) {
             // cgroup membership is keyed by ProcessId — look the parent up by
             // its ProcessId, not the raw TaskId (see sys_fork). The child
             // starts in the cloning THREAD's cgroup, which may be threaded.
@@ -17535,7 +17527,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
             crate::namespaces::unshare_uts(child);
         }
         if flags & crate::namespaces::CLONE_NEWNET != 0 {
-            crate::namespaces::unshare_net(child);
+            crate::namespaces::unshare_net(child, net_memory);
         }
         if flags & crate::namespaces::CLONE_NEWIPC != 0 {
             crate::namespaces::unshare_ipc(child);
@@ -18691,6 +18683,11 @@ pub fn wait_init() {
             narf_console::flush_vt_text_wakeups();
             // Echo is written under the line discipline's lock, and drawn here.
             narf_console::draw_pending_vt();
+            // Deferred vfree/stack/module-text unmaps and any
+            // allocator console report that could not print without
+            // waiting: drained here, with no lock held, instead of
+            // under whatever lock the freeing context held.
+            narf_memory::deferred_free::drain();
         });
     }
     // The orderly power-off (power button with no logind, thermal trip)
@@ -22310,7 +22307,10 @@ fn hang_up_pgrp(pgrp: u64, wake: bool, exiting: Option<u64>) {
         return;
     }
     // One `kill_pgrp` for each signal.
-    for signum in [Some(SIGHUP), wake.then_some(SIGCONT)].into_iter().flatten() {
+    for signum in [Some(SIGHUP), wake.then_some(SIGCONT)]
+        .into_iter()
+        .flatten()
+    {
         let (send, mut processes) = GroupSend::begin(|_| pgrp_processes(pgrp));
         let mut next = 0;
         while let Some(&(process, member)) = processes.get(next) {
@@ -26210,9 +26210,11 @@ fn shm_fork_process(
     }
 
     // A mapping the child did not get is not attached there.
-    let withheld: alloc::vec::Vec<_> =
-        crate::mapped_file::mappings_with(parent_as, RegionPerms::DONT_FORK | RegionPerms::SYSV_SHM)
-            .collect();
+    let withheld: alloc::vec::Vec<_> = crate::mapped_file::mappings_with(
+        parent_as,
+        RegionPerms::DONT_FORK | RegionPerms::SYSV_SHM,
+    )
+    .collect();
     let inherited = {
         let mut attachments = SHM_ATTACHMENTS.lock();
         let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);

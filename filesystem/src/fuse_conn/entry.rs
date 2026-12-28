@@ -7,22 +7,23 @@
 //! the dentry cache, which has no say from a filesystem here
 //! ([`crate::DirOps::rcu_walkable`]).
 
-use alloc::collections::BTreeMap;
-use alloc::string::String;
-use alloc::sync::Arc;
+use crate::tcb_map::{ArenaString, TcbMap};
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use super::{FuseConnection, FuseInode};
 
-/// The most names that one connection keeps, as many as the dentry cache is made
-/// for: the least recently used go first.
-const MAX_ENTRIES: usize = 16384;
-/// And the most bytes of all these names. Reclaim cannot take them back.
-const MAX_NAME_BYTES: usize = MAX_ENTRIES * 128;
+/// Charged size of one kept name beyond its bytes (entry, two map nodes,
+/// inode references): what the shrinker accounts, in the manner of the
+/// dentry cache. There is no per-connection cap; reclaim sheds names.
+const ENTRY_OVERHEAD: usize = 192;
 
 /// A directory's node and a name in it.
-type Name = (u64, String);
+type Name = (u64, ArenaString);
 
 struct Entry {
     /// Keeps the node of the directory known while it has names here.
@@ -43,9 +44,9 @@ type Gone = Vec<Entry>;
 
 #[derive(Default)]
 pub(super) struct EntryCache {
-    entries: BTreeMap<Name, Entry>,
+    entries: TcbMap<Name, Entry>,
     /// The names in the order of their last use.
-    ages: BTreeMap<u64, Name>,
+    ages: TcbMap<u64, Name>,
     /// Of the names in `entries`.
     bytes: usize,
     last_stamp: u64,
@@ -57,20 +58,13 @@ impl EntryCache {
     fn remove(&mut self, name: &Name) -> Option<Entry> {
         let entry = self.entries.remove(name)?;
         self.ages.remove(&entry.stamp);
-        self.bytes -= name.1.len();
+        self.bytes -= name.1.len() + ENTRY_OVERHEAD;
         Some(entry)
     }
 
     fn insert(&mut self, name: Name, mut entry: Entry) -> Gone {
-        let mut gone: Gone = self.remove(&name).into_iter().collect();
-        self.bytes += name.1.len();
-        while self.entries.len() >= MAX_ENTRIES || self.bytes > MAX_NAME_BYTES {
-            let Some((_, oldest)) = self.ages.pop_first() else {
-                break;
-            };
-            self.bytes -= oldest.1.len();
-            gone.extend(self.entries.remove(&oldest));
-        }
+        let gone: Gone = self.remove(&name).into_iter().collect();
+        self.bytes += name.1.len() + ENTRY_OVERHEAD;
         self.last_stamp += 1;
         entry.stamp = self.last_stamp;
         self.ages.insert(entry.stamp, name.clone());
@@ -127,7 +121,7 @@ impl FuseConnection {
 
 impl FuseInode {
     fn name(&self, name: &str) -> Name {
-        (self.nodeid, String::from(name))
+        (self.nodeid, ArenaString::copy_from_str(name))
     }
 
     /// What is known of `name` in this directory: its node, or that there is
@@ -238,4 +232,76 @@ impl FuseInode {
         };
         drop(gone);
     }
+}
+
+type SharedCache = Arc<IrqSafeSpinLock<EntryCache>>;
+static REGISTRY: IrqSafeSpinLock<TcbVec<Weak<IrqSafeSpinLock<EntryCache>>>> =
+    IrqSafeSpinLock::new(TcbVec::new());
+static REGISTERED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn register(cache: &SharedCache) {
+    {
+        let mut registry = REGISTRY.lock();
+        registry.retain(|weak| weak.strong_count() > 0);
+        registry.push(Arc::downgrade(cache));
+    }
+    if !REGISTERED.swap(true, Ordering::AcqRel) {
+        narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
+            name: "fuse-entries",
+            count: shrinker_count,
+            scan: shrinker_scan,
+        });
+    }
+}
+
+fn shrinker_count(_ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
+    let registry = REGISTRY.lock();
+    registry
+        .iter()
+        .filter_map(Weak::upgrade)
+        .map(|cache| cache.lock().bytes / 4096)
+        .sum()
+}
+
+fn shrinker_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
+    let mut freed_bytes = 0usize;
+    let want = nr.saturating_mul(4096);
+    while freed_bytes < want {
+        let caches: Vec<SharedCache> = REGISTRY.lock().iter().filter_map(Weak::upgrade).collect();
+        let mut progressed = false;
+        for cache in caches {
+            if freed_bytes >= want {
+                break;
+            }
+            // Evict a batch of least-recently-used names; drop them off-lock
+            // (dropping may emit FUSE_FORGET).
+            let gone: Gone = {
+                let mut cache = cache.lock();
+                let mut gone = Vec::new();
+                while gone.len() < 64 && freed_bytes + gone_bytes(&gone) < want {
+                    let Some((_, oldest)) = cache.ages.pop_first() else {
+                        break;
+                    };
+                    cache.bytes -= oldest.1.len() + ENTRY_OVERHEAD;
+                    gone.extend(cache.entries.remove(&oldest));
+                }
+                gone
+            };
+            if !gone.is_empty() {
+                progressed = true;
+                freed_bytes += gone_bytes(&gone);
+                drop(gone);
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    (freed_bytes / 4096).min(nr)
+}
+
+fn gone_bytes(gone: &Gone) -> usize {
+    // Entry does not retain its name; charge the overhead share. Name bytes
+    // were already subtracted from the cache accounting.
+    gone.len() * ENTRY_OVERHEAD
 }

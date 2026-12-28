@@ -58,7 +58,7 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_power::system_pm::SystemSleepState;
 
 use crate::intel_gpu_aux::MmioWindow;
@@ -813,7 +813,7 @@ struct Installed {
     window: crate::intel_gpu_gt_hw::AuthorizedWindow,
     panel: Panel,
     mode: crate::intel_gpu_modeset::Mode,
-    state: IrqSafeSpinLock<Transition>,
+    state: SharedRegistryLock<Transition>,
 }
 
 /// One system-sleep transition's progress.
@@ -827,7 +827,7 @@ struct Transition {
     early: Option<Result<(), Gen9SuspendError>>,
 }
 
-static OWNER: IrqSafeSpinLock<Option<Arc<Installed>>> = IrqSafeSpinLock::new(None);
+static OWNER: SharedRegistryLock<Option<Arc<Installed>>> = SharedRegistryLock::new(None);
 
 fn owner() -> Option<Arc<Installed>> {
     OWNER.lock().clone()
@@ -897,7 +897,7 @@ pub(crate) fn install(
         window: crate::intel_gpu_gt_hw::AuthorizedWindow::new(bar, cap),
         panel,
         mode,
-        state: IrqSafeSpinLock::new(Transition::default()),
+        state: SharedRegistryLock::new(Transition::default()),
     }));
     drop(slot);
     dc::hand_suspend_to_owner(&bar);

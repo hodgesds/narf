@@ -125,8 +125,14 @@ impl narf_filesystem::FileOps for Provider {
     fn poll_readiness(&self) -> u32 {
         narf_filesystem::POLL_OUT
     }
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        self.cell.as_ref()
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        match self.cell.as_ref() {
+            Some(cell) => {
+                f(cell);
+                true
+            }
+            None => false,
+        }
     }
     fn poll_requires_rescan(&self) -> bool {
         self.rescan

@@ -60,7 +60,8 @@ pub(crate) fn sys_readlinkat(ctx: &mut dyn TrapContext) {
         match opened {
             None => ctx.set_return(errno_ret(EBADF)),
             Some((file, description))
-                if file.stat().mode.file_type == narf_filesystem::FileType::Symlink => {
+                if file.stat().mode.file_type == narf_filesystem::FileType::Symlink =>
+            {
                 description.accessed(&*file);
                 readlink_node(ctx, &file, buf_ptr, buf_len as usize);
             }

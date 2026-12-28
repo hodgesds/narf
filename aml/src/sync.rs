@@ -2,14 +2,14 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! AML Mutex / Event runtime + Notify dispatch.
+//! AML SharedMutex / Event runtime + Notify dispatch.
 //!
-//! Provides the runtime state for AML `Mutex` and `Event` objects,
+//! Provides the runtime state for AML `SharedMutex` and `Event` objects,
 //! plus a simple `Notify` dispatch table. All state is held in
-//! `IrqSafeSpinLock<Vec<...>>` statics; entries are lazily created on
+//! `IrqSafeSpinLock<TcbVec<...>>` statics; entries are lazily created on
 //! first use by looking up the corresponding namespace node.
 //!
-//! Mutex recursion belongs to one scheduler task (or one tagged boot CPU),
+//! SharedMutex recursion belongs to one scheduler task (or one tagged boot CPU),
 //! not to every firmware caller. Owner and depth change together under the
 //! runtime table lock. Outer evaluation scopes release abandoned acquisitions
 //! on normal/error return, as ACPICA's acquired-mutex list does.
@@ -27,17 +27,17 @@
 
 extern crate alloc;
 
-use alloc::collections::VecDeque;
-use alloc::string::String;
-use alloc::vec::Vec;
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll};
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbDeque, TcbString, TcbVec};
 
 use narf_lib::readiness::WaitQueue;
-use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::shared::{shared_vec, SharedVec};
 use crate::{AmlError, NodeKind};
+use narf_lib::id::DomainId;
 
 /// ACPICA's OS-thread identity. Boot evaluation has no scheduler TaskId, so
 /// its CPU identity uses a disjoint enum tag rather than a colliding sentinel.
@@ -66,15 +66,15 @@ pub(crate) fn execution_owner() -> ExecutionOwner {
 /// `acpi_ex_release_mutex_object` on the global-lock mutex).
 pub const GLOBAL_LOCK: &str = "\\_GL";
 
-/// Resource bound for AML 0xffff indefinite Mutex/Event waits. Expiry is an
+/// Resource bound for AML 0xffff indefinite SharedMutex/Event waits. Expiry is an
 /// evaluation error, distinct from an explicitly requested finite timeout.
 pub const MAX_INDEFINITE_WAIT_MS: u64 = 5_000;
 
 // ── MutexState ────────────────────────────────────────────────────────────────
 
-/// Runtime state for a single AML Mutex object.
+/// Runtime state for a single AML SharedMutex object.
 pub struct MutexState {
-    pub path: String,
+    pub path: TcbString,
     /// `SyncLevel` of the declaration.
     pub sync_level: u8,
     /// These two fields are published/released together under MUTEXES.
@@ -100,7 +100,7 @@ impl core::fmt::Debug for MutexState {
 
 /// Runtime state for a single AML Event object.
 pub struct EventState {
-    pub path: String,
+    pub path: TcbString,
     /// Signal count: 0 = not signaled, >0 = signaled (Wait consumes one).
     pub signaled: AtomicU32,
 }
@@ -119,8 +119,13 @@ impl core::fmt::Debug for EventState {
 pub type NotifyHandler = fn(target: &str, value: u64);
 
 struct NotifyEntry {
-    path: String,
+    path: TcbString,
     handler: NotifyHandler,
+    /// Domain the handler runs in, nested at dispatch. The
+    /// registry is arena-backed, so registration from any domain
+    /// is safe; the handler's own allocations are tagged with
+    /// this domain and must not escape to the evaluating caller.
+    domain: DomainId,
 }
 
 impl core::fmt::Debug for NotifyEntry {
@@ -133,13 +138,17 @@ impl core::fmt::Debug for NotifyEntry {
 
 // ── Global statics ────────────────────────────────────────────────────────────
 
-static MUTEXES: IrqSafeSpinLock<Vec<MutexState>> = IrqSafeSpinLock::new(Vec::new());
-static EVENTS: IrqSafeSpinLock<Vec<EventState>> = IrqSafeSpinLock::new(Vec::new());
+/// Arena-backed throughout: mutexes/events/handlers/evaluations
+/// are created by AML evaluation and notify registration in any
+/// domain and waited on / dispatched from others, so neither
+/// the tables nor their path strings may key to the creator.
+static MUTEXES: IrqSafeSpinLock<TcbVec<MutexState>> = IrqSafeSpinLock::new(TcbVec::new());
+static EVENTS: IrqSafeSpinLock<TcbVec<EventState>> = IrqSafeSpinLock::new(TcbVec::new());
 static EVALUATIONS: IrqSafeSpinLock<Evaluations> = IrqSafeSpinLock::new(Evaluations {
-    running: Vec::new(),
+    running: TcbVec::new(),
     closed: None,
 });
-static HANDLERS: IrqSafeSpinLock<Vec<NotifyEntry>> = IrqSafeSpinLock::new(Vec::new());
+static HANDLERS: IrqSafeSpinLock<TcbVec<NotifyEntry>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// `struct acpi_thread_state`, one per owner that is evaluating AML.
 #[derive(Debug)]
@@ -149,11 +158,12 @@ struct Evaluation {
     depth: u32,
     /// `current_sync_level` of the innermost evaluation.
     sync_level: u8,
+    budget: TcbArc<crate::budget::ExecutionBudget>,
 }
 
 #[derive(Debug)]
 struct Evaluations {
-    running: Vec<Evaluation>,
+    running: TcbVec<Evaluation>,
     /// Set from [`stop_evaluations`] to [`allow_evaluations`].
     closed: Option<Closed>,
 }
@@ -182,7 +192,7 @@ impl Evaluations {
     }
 }
 
-/// Tasks asleep until a Mutex or method mutex is free, an Event is signaled, or
+/// Tasks asleep until a SharedMutex or method mutex is free, an Event is signaled, or
 /// evaluations are allowed again.
 static WAITERS: WaitQueue = WaitQueue::new();
 /// [`WAITERS`]' only event.
@@ -191,7 +201,7 @@ const CHANGED: u32 = 1;
 /// failed attempt and going to sleep.
 static CHANGES: AtomicU32 = AtomicU32::new(0);
 
-/// A Mutex or method mutex was freed, or an Event signaled.
+/// A SharedMutex or method mutex was freed, or an Event signaled.
 pub(crate) fn released() {
     CHANGES.fetch_add(1, Ordering::AcqRel);
     WAITERS.wake(CHANGED);
@@ -207,13 +217,41 @@ pub(crate) struct EvaluationScope {
     /// The sync level of the evaluation around this one.
     outer_level: u8,
     interpreter: Option<crate::interpreter::Entered>,
+    /// AML evaluates in the ACPI domain whoever called it: a
+    /// driver task, syscall context, boot, or a module through
+    /// the AML kabi export (which then holds ACPI+FRAME, never
+    /// its own domain, and cannot be widened to FRAME by
+    /// evaluating). Stored namespace objects and registries
+    /// are arena-backed and results shared-seam, so they
+    /// escape safely; region and Notify
+    /// handlers nest their own domains from inside. Dropped
+    /// after `run_notifies` in the `Drop` impl, so handlers
+    /// nest from ACPI.
+    domain: Option<narf_scheduler::domain_scope::NestedDomainScope>,
     _not_send: core::marker::PhantomData<*mut ()>,
 }
 
 pub(crate) fn evaluation_scope() -> Result<EvaluationScope, AmlError> {
     let mut scope = begin_evaluation()?;
+    scope.domain = Some(narf_scheduler::domain_scope::NestedDomainScope::enter(
+        DomainId::ACPI,
+    ));
     scope.interpreter = Some(crate::interpreter::enter()?);
     Ok(scope)
+}
+
+/// Snapshot once per evaluator frame, outside the opcode loop. Public reentry
+/// (including a region helper evaluating AML) shares its owner's budget.
+/// Parser-only decoding outside an evaluation gets a separate bounded walk.
+pub(crate) fn execution_budget() -> TcbArc<crate::budget::ExecutionBudget> {
+    let owner = execution_owner();
+    let budget = EVALUATIONS
+        .lock()
+        .running
+        .iter()
+        .find(|evaluation| evaluation.owner == owner)
+        .map(|evaluation| evaluation.budget.clone());
+    budget.unwrap_or_else(|| TcbArc::new(crate::budget::ExecutionBudget::new()))
 }
 
 /// An [`EvaluationScope`] without the interpreter. Waits while a system sleep
@@ -282,6 +320,7 @@ fn try_begin_evaluation(owner: ExecutionOwner, synchronous: bool) -> Option<Eval
             owner,
             depth: 1,
             sync_level: 0,
+            budget: TcbArc::new(crate::budget::ExecutionBudget::new()),
         });
         0
     };
@@ -289,6 +328,7 @@ fn try_begin_evaluation(owner: ExecutionOwner, synchronous: bool) -> Option<Eval
         owner,
         outer_level,
         interpreter: None,
+        domain: None,
         _not_send: core::marker::PhantomData,
     })
 }
@@ -416,7 +456,7 @@ pub(crate) fn set_sync_level(level: u8) {
 
 /// Ensure a `MutexState` entry exists for `path`, creating it if not.
 /// Returns `AmlError::Truncated` if the namespace node exists but is
-/// not a Mutex kind.
+/// not a SharedMutex kind.
 fn ensure_mutex(path: &str) -> Result<(), AmlError> {
     {
         let g = MUTEXES.lock();
@@ -430,7 +470,7 @@ fn ensure_mutex(path: &str) -> Result<(), AmlError> {
         0
     } else {
         let node = crate::find_node(path).ok_or(AmlError::Truncated)?;
-        if node.kind != NodeKind::Mutex {
+        if node.kind != NodeKind::SharedMutex {
             return Err(AmlError::Truncated);
         }
         node.method_flags & 0x0F
@@ -439,7 +479,7 @@ fn ensure_mutex(path: &str) -> Result<(), AmlError> {
     // Double-check (benign on single-CPU but good hygiene).
     if !g.iter().any(|m| m.path == path) {
         g.push(MutexState {
-            path: String::from(path),
+            path: TcbString::copy_from_str(path),
             sync_level,
             owner: None,
             depth: 0,
@@ -465,7 +505,7 @@ fn ensure_event(path: &str) -> Result<(), AmlError> {
     let mut g = EVENTS.lock();
     if !g.iter().any(|e| e.path == path) {
         g.push(EventState {
-            path: String::from(path),
+            path: TcbString::copy_from_str(path),
             signaled: AtomicU32::new(0),
         });
     }
@@ -575,7 +615,7 @@ pub(crate) fn contention_yield() {
     nesting.store(false, Ordering::Release);
 }
 
-/// A task asleep for a Mutex or Event looks again this often even without a
+/// A task asleep for a SharedMutex or Event looks again this often even without a
 /// wake: the firmware gives the global lock back without one here.
 const LOOK_AGAIN_MS: u64 = 10;
 
@@ -675,7 +715,7 @@ fn try_acquire_owned(path: &str, owner: ExecutionOwner) -> Result<bool, AmlError
     }
 }
 
-/// Acquire the named Mutex. Finite timeout returns Ok(false); an exhausted
+/// Acquire the named SharedMutex. Finite timeout returns Ok(false); an exhausted
 /// indefinite-wait resource bound aborts evaluation with ExecutionLimit.
 pub fn acquire(path: &str, timeout_ms: u16) -> Result<bool, AmlError> {
     ensure_mutex(path)?;
@@ -710,7 +750,7 @@ fn release_owned(path: &str, owner: ExecutionOwner) -> Result<bool, AmlError> {
     Ok(free)
 }
 
-/// Only the real owner can decrement recursion or release this Mutex.
+/// Only the real owner can decrement recursion or release this SharedMutex.
 pub fn release(path: &str) -> Result<(), AmlError> {
     ensure_mutex(path)?;
     release_owned(path, execution_owner()).map(|_| ())
@@ -849,11 +889,30 @@ pub fn reset(path: &str) -> Result<(), AmlError> {
 
 /// Register a handler for Notify events targeting `target_path`.
 /// Multiple handlers for the same path are all called in order.
+/// The handler runs nested in the ACPI domain; a handler owned
+/// by another family registers with
+/// [`register_notify_handler_in_domain`] instead.
 pub fn register_notify_handler(target_path: &str, handler: NotifyHandler) {
+    register_notify_handler_in_domain(target_path, handler, DomainId::ACPI);
+}
+
+/// Register a Notify handler that runs nested in `domain` at
+/// dispatch: input/hotkey handlers in DRIVER_3, the module shim
+/// in FRAME (it re-nests the module's own domain per call), the
+/// platform/power family in ACPI. The handler reports by value,
+/// queues work, or re-evaluates AML (which re-nests ACPI); its
+/// domain-tagged allocations must not escape to the caller that
+/// queued the Notify.
+pub fn register_notify_handler_in_domain(
+    target_path: &str,
+    handler: NotifyHandler,
+    domain: DomainId,
+) {
     let mut g = HANDLERS.lock();
     g.push(NotifyEntry {
-        path: String::from(target_path),
+        path: TcbString::copy_from_str(target_path),
         handler,
+        domain,
     });
 }
 
@@ -880,14 +939,18 @@ pub fn unregister_notify_handler(target_path: &str, handler: NotifyHandler) -> b
 pub fn dispatch_notify(target_path: &str, value: u64) {
     // Collect matching handlers without holding the lock while calling
     // them (avoids reentrancy issues with recursive AML evaluation).
-    let handlers: Vec<NotifyHandler> = {
+    let handlers: SharedVec<(NotifyHandler, DomainId)> = {
         let g = HANDLERS.lock();
-        g.iter()
-            .filter(|e| e.path == target_path)
-            .map(|e| e.handler)
-            .collect()
+        let mut out = shared_vec();
+        out.extend(
+            g.iter()
+                .filter(|e| e.path == target_path)
+                .map(|e| (e.handler, e.domain)),
+        );
+        out
     };
-    for h in handlers {
+    for (h, domain) in handlers {
+        let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(domain);
         h(target_path, value);
     }
 }
@@ -904,14 +967,14 @@ struct Notifies {
     owner: ExecutionOwner,
     /// The owner is running them.
     running: bool,
-    events: VecDeque<(String, u64)>,
+    events: TcbDeque<(TcbString, u64)>,
 }
 
-static NOTIFIES: IrqSafeSpinLock<Vec<Notifies>> = IrqSafeSpinLock::new(Vec::new());
+static NOTIFIES: IrqSafeSpinLock<TcbVec<Notifies>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// The AML `Notify` operator (`acpi_ev_queue_notify_request`). As in ACPICA
 /// the handlers do not run inside the method: they run when the evaluation is
-/// over, with no interpreter, Mutex or method mutex held, so that a handler
+/// over, with no interpreter, SharedMutex or method mutex held, so that a handler
 /// may evaluate AML or wait for a lock whose holder evaluates AML. ACPICA has
 /// a work queue run them; here the evaluating task does, before its call
 /// returns.
@@ -920,13 +983,15 @@ pub(crate) fn queue_notify(target_path: &str, value: u64) {
         return;
     }
     let owner = execution_owner();
-    let event = (String::from(target_path), value);
+    let event = (TcbString::copy_from_str(target_path), value);
     let mut notifies = NOTIFIES.lock();
     let Some(index) = notifies.iter().position(|n| n.owner == owner) else {
+        let mut events = TcbDeque::new();
+        events.push_back(event);
         notifies.push(Notifies {
             owner,
             running: false,
-            events: VecDeque::from([event]),
+            events,
         });
         return;
     };
@@ -952,7 +1017,7 @@ fn run_notifies(owner: ExecutionOwner) {
         let Some((target, value)) = next else {
             break;
         };
-        dispatch_notify(&target, value);
+        dispatch_notify(target.as_str(), value);
     }
     NOTIFIES.lock().retain(|n| n.owner != owner);
 }
@@ -1150,7 +1215,7 @@ pub(crate) struct SyncFixture {
 impl SyncFixture {
     pub(crate) fn mutex(path: &'static str) -> Self {
         MUTEXES.lock().push(MutexState {
-            path: String::from(path),
+            path: TcbString::copy_from_str(path),
             sync_level: 0,
             owner: None,
             depth: 0,
@@ -1161,7 +1226,7 @@ impl SyncFixture {
     }
     fn event(path: &'static str) -> Self {
         EVENTS.lock().push(EventState {
-            path: String::from(path),
+            path: TcbString::copy_from_str(path),
             signaled: AtomicU32::new(0),
         });
         Self { path }

@@ -48,6 +48,7 @@ use super::replay::Replay;
 use super::selector::{addr_any, addr_equal, selector_match, Flow};
 use super::uapi::*;
 use super::NetXfrm;
+use crate::iface::DevUid;
 
 /// `enum xfrm_state_*` (`km.state`).
 pub const KM_VOID: u8 = 0;
@@ -643,8 +644,8 @@ fn seq_hash(seq: u32) -> u32 {
     hash(&[u64::from(seq)])
 }
 
-fn device_hash(ifindex: u32, handle: u32) -> u32 {
-    hash(&[(u64::from(ifindex) << 32) | u64::from(handle)])
+fn device_hash(dev: DevUid, handle: u32) -> u32 {
+    hash(&[(u64::from(dev.raw()) << 32) | u64::from(handle)])
 }
 
 impl Hashed<CHAINS> for Arc<XfrmState> {
@@ -659,7 +660,7 @@ impl Hashed<CHAINS> for Arc<XfrmState> {
             },
             BY_SEQ => (self.km_seq != 0).then(|| seq_hash(self.km_seq)),
             BY_SERIAL => Some(hash(&[self.serial])),
-            _ => self.offload().map(|o| device_hash(o.ifindex, o.handle)),
+            _ => self.offload().map(|o| device_hash(o.dev, o.handle)),
         }
     }
 
@@ -846,17 +847,17 @@ impl NetXfrm {
             .cloned()
     }
 
-    /// The outbound crypto-offload SA that the device `ifindex` knows as
+    /// The outbound crypto-offload SA that the device `dev` knows as
     /// `handle`.
-    pub(crate) fn state_find_offloaded(&self, ifindex: u32, handle: u32) -> Option<Arc<XfrmState>> {
+    pub(crate) fn state_find_offloaded(&self, dev: DevUid, handle: u32) -> Option<Arc<XfrmState>> {
         let sad = self.sad.lock();
         let found = sad
             .states
-            .chain(BY_DEVICE, device_hash(ifindex, handle))
+            .chain(BY_DEVICE, device_hash(dev, handle))
             .map(|(_, x)| x)
             .find(|x| {
                 x.offload().is_some_and(|o| {
-                    o.ifindex == ifindex
+                    o.dev == dev
                         && o.handle == handle
                         && o.dir == super::device::XFRM_DEV_OFFLOAD_OUT
                         && o.ty == super::device::XFRM_DEV_OFFLOAD_CRYPTO
@@ -1186,6 +1187,14 @@ impl NetXfrm {
         all.into_iter().map(|(_, x)| x).collect()
     }
 
+    /// The next few SAs that are older than the one with the number `than`, the
+    /// newest first, each with its number (`xfrm_state_walk`).
+    pub fn states_before(&self, than: u64) -> Vec<(u64, Arc<XfrmState>)> {
+        let sad = self.sad.lock();
+        let older = sad.states.older(than).take(super::WALKED);
+        older.map(|(at, x)| (at, x.clone())).collect()
+    }
+
     /// `xfrm_alloc_spi`: give the larval state `x` an SPI in
     /// `[min, max]` that no other SA of its protocol has
     /// (`xfrm_state_lookup_spi_proto`); `-ENOENT` when there is none. Each free SPI is as likely as another; the SAD is
@@ -1254,7 +1263,7 @@ impl NetXfrm {
         // device; a software one never takes those.
         let pol_xdo = pol.offload().filter(|o| o.is_packet());
         let offload_ok = |x: &XfrmState| match (&pol_xdo, x.offload()) {
-            (Some(p), Some(o)) => o.is_packet() && o.ifindex == p.ifindex,
+            (Some(p), Some(o)) => o.is_packet() && o.dev == p.dev,
             (Some(_), None) => false,
             (None, o) => !o.is_some_and(|o| o.is_packet()),
         };

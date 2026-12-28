@@ -56,7 +56,9 @@ pub(super) fn fork_cpu(
     allowed: narf_scheduler::CpuSet,
     share_vm: bool,
 ) -> Option<narf_scheduler::CpuId> {
-    let candidates = allowed.intersection(narf_scheduler::online_cpu_set()).mask();
+    let candidates = allowed
+        .intersection(narf_scheduler::online_cpu_set())
+        .mask();
     let current_cpu = narf_lib::percpu::current_cpu() as u32;
     let rotated = match crate::task::current_next_fork_sequence(current_cpu) {
         Some((base_cpu, sequence)) => {
@@ -65,7 +67,11 @@ pub(super) fn fork_cpu(
         None => round_robin_cpu(candidates, NEXT_FORK_CPU.fetch_add(1, Ordering::Relaxed)),
     };
     let preferred = rotated.unwrap_or(narf_scheduler::CpuId(current_cpu));
-    let node = if share_vm { numa_preferred_node() } else { None };
+    let node = if share_vm {
+        numa_preferred_node()
+    } else {
+        None
+    };
     narf_scheduler::select_fork_cpu_near(allowed, preferred, node).or(rotated)
 }
 
@@ -563,7 +569,8 @@ mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_fork_cpu_rotation_is_parent_local_and_sparse_safe() -> TestResult {
-        let candidates = narf_lib::cpumask::CpuMask::from_u64((1u64 << 1) | (1u64 << 3) | (1u64 << 7));
+        let candidates =
+            narf_lib::cpumask::CpuMask::from_u64((1u64 << 1) | (1u64 << 3) | (1u64 << 7));
         let observed = [0, 1, 2, 3].map(|sequence| {
             parent_rotated_cpu(candidates, narf_scheduler::CpuId(3), sequence)
                 .map(|cpu| cpu.0)

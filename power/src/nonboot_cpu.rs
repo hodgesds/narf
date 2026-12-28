@@ -23,6 +23,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 /// The disable/enable plan for one suspend transition.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,7 +63,7 @@ impl CpuPhasePlan {
     /// abort the transition (Linux returns the error and the
     /// suspend unwinds with all CPUs back online).
     pub fn rollback(&self, failed: u32) -> Vec<u32> {
-        let mut done = Vec::new();
+        let mut done = TcbVec::new();
         for cpu in &self.disable_order {
             if *cpu == failed {
                 break;
@@ -70,7 +71,7 @@ impl CpuPhasePlan {
             done.push(*cpu);
         }
         done.reverse();
-        done
+        done.into()
     }
 }
 
@@ -131,7 +132,7 @@ pub type CpuHotplugHook = fn(u32) -> Result<(), i32>;
 
 static DISABLE_HOOK: AtomicUsize = AtomicUsize::new(0);
 static ENABLE_HOOK: AtomicUsize = AtomicUsize::new(0);
-static DISABLED: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+static DISABLED: IrqSafeSpinLock<TcbVec<u32>> = IrqSafeSpinLock::new(TcbVec::new());
 static PHASE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Install the hotplug hooks (composition root, once).
@@ -245,7 +246,7 @@ fn disable_cpus(unplug: bool) -> Result<(), i32> {
         }
         done.push(*cpu);
     }
-    *DISABLED.lock() = done;
+    *DISABLED.lock() = done.into();
     PHASE_ACTIVE.store(true, Ordering::Release);
     Ok(())
 }

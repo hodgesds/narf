@@ -180,7 +180,7 @@ fn sa(o: SaOpt) -> Option<Arc<XfrmState>> {
 
 fn xso(dir: u8, ty: u8, handle: u32) -> DevOffload {
     DevOffload {
-        ifindex: 7,
+        dev: narf_net::iface::DevUid::from_raw(7),
         net_ns_id: 0,
         dir,
         ty,
@@ -556,7 +556,7 @@ fn smoke_mlx5_ipsec_crypto_offload() -> TestResult {
     let payload = udp(37);
     let frame = crypto_tx_frame(1, &payload);
     let txo = XfrmTxOffload {
-        ifindex: NonZeroU32::MIN.saturating_add(6),
+        dev: NonZeroU32::MIN.saturating_add(6),
         handle: ho,
         esp_offset: 20,
         proto: IPPROTO_UDP,
@@ -729,7 +729,7 @@ fn smoke_mlx5_ipsec_packet_offload() -> TestResult {
     let payload = udp(21);
     let frame = ip4_frame(LOCAL, PEER, IPPROTO_UDP, &payload);
     let pxo = XfrmTxOffload {
-        ifindex: NonZeroU32::MIN.saturating_add(6),
+        dev: NonZeroU32::MIN.saturating_add(6),
         handle: ho,
         esp_offset: 20,
         proto: IPPROTO_UDP,
@@ -889,9 +889,9 @@ fn smoke_mlx5_ipsec_netdev() -> TestResult {
         return TestResult::Fail("lookup");
     };
     kt_assert!(iface::active_features(&name).unwrap_or(0) & NETIF_F_HW_ESP != 0);
-    kt_assert!(xdev::xfrmdev_ops(dev.ifindex).is_some());
+    kt_assert!(xdev::xfrmdev_ops(dev.uid).is_some());
     drv.cleanup(Some(&name));
-    kt_assert!(xdev::xfrmdev_ops(dev.ifindex).is_none());
+    kt_assert!(xdev::xfrmdev_ops(dev.uid).is_none());
     let _ = iface::unregister(&name);
     kt_assert_eq!(model.objects(), Objects::default());
     TestResult::Pass

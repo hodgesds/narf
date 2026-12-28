@@ -20,7 +20,7 @@ use crate::{
     amdgpu_reg_window::model::{self, Attached, Device},
 };
 use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 pub(crate) const DCN: [u32; 4] = [0x12, 0xc0, 0x34c0, 0x9000];
 pub(crate) const NBIF: [u32; 4] = [0x0, 0x14, 0xd20, 0x10400];
@@ -83,7 +83,7 @@ impl State {
         *self.mem.get(&dword).unwrap_or(&0)
     }
 }
-pub(crate) struct Model(pub IrqSafeSpinLock<State>);
+pub(crate) struct Model(pub SharedRegistryLock<State>);
 
 /// DAL DPM levels in MHz per PPCLK id: SOCCLK, UCLK, FCLK, DCFCLK,
 /// DISPCLK, PIXCLK, PHYCLK.
@@ -260,7 +260,7 @@ impl Bench {
                 prefetchable: false,
             },
         };
-        let model = Arc::new(Model(IrqSafeSpinLock::new(State::default())));
+        let model = Arc::new(Model(SharedRegistryLock::new(State::default())));
         // Representative Navi22 GB_ADDR_CONFIG: 8 pipes / 8 packers,
         // 256-byte interleave and 2 compressed fragments.
         model.0.lock().mem.insert(0x263e, 0x343);

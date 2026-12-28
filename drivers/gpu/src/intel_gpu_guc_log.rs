@@ -15,7 +15,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{fence, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::SharedMutex;
 
 #[path = "intel_gpu_guc_lfd.rs"]
 mod lfd;
@@ -373,7 +373,7 @@ struct File {
     gate: Gate,
     format: Format,
     size: AtomicU64,
-    snapshot: Mutex<Option<Captured>>,
+    snapshot: SharedMutex<Option<Captured>>,
 }
 impl core::fmt::Debug for File {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -405,7 +405,7 @@ impl FileOps for Node {
             gate: self.gate,
             format: self.format,
             size: AtomicU64::new(self.format.initial_size()),
-            snapshot: Mutex::new(None),
+            snapshot: SharedMutex::new(None),
         })))
     }
     fn read<'a>(&'a self, _offset: u64, _output: &'a mut [u8]) -> FsFuture<'a, usize> {

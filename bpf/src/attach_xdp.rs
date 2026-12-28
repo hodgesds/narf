@@ -76,7 +76,8 @@ impl BpfXdp {
     /// Map a run's outcome to the action: Linux's XDP action constants
     /// (DROP=1, PASS=2, TX=3, REDIRECT=4), anything else returned is
     /// `XDP_ABORTED`; `None` for a trap or a declined run (the frame passes).
-    fn action(outcome: Option<crate::interp::Outcome>) -> Option<XdpAction> {
+    /// `iface` is the device that received the frame.
+    fn action(iface: &str, outcome: Option<crate::interp::Outcome>) -> Option<XdpAction> {
         let v = match outcome? {
             crate::interp::Outcome::Returned(v) => v,
             crate::interp::Outcome::Trapped(_) => return None,
@@ -84,27 +85,58 @@ impl BpfXdp {
         Some(match v {
             1 => XdpAction::Drop,
             2 => XdpAction::Pass,
+            // Reflect the (possibly-rewritten) frame out the ingress iface.
             3 => XdpAction::Tx,
-            4 => match crate::kfuncs::take_xdp_redirect_target() {
-                Some(crate::kfuncs::RedirectTarget::Iface(ifindex)) => {
-                    XdpAction::Redirect { ifindex }
-                }
-                Some(crate::kfuncs::RedirectTarget::Cpu(cpu)) => XdpAction::RedirectCpu { cpu },
-                Some(crate::kfuncs::RedirectTarget::Xsk(id)) => XdpAction::RedirectXsk { id },
-                Some(crate::kfuncs::RedirectTarget::Broadcast { n, exclude_ingress }) => {
-                    let mut ports = [0u32; crate::kfuncs::MAX_BROADCAST_PORTS];
-                    let n = (n as usize).min(ports.len());
-                    let count = crate::kfuncs::copy_broadcast_ports(&mut ports[..n]);
-                    narf_net::bypass::classifier::stage_xdp_broadcast(
-                        &ports[..count],
-                        exclude_ingress,
-                    );
-                    XdpAction::Broadcast
-                }
-                None => XdpAction::Aborted,
-            },
+            4 => Self::redirect(iface),
             _ => XdpAction::Aborted,
         })
+    }
+
+    /// The target that the program's `bpf_redirect` or `bpf_redirect_map` stashed
+    /// for this frame on this CPU. A bare `return 4` with no preceding call has no
+    /// target, which is `Aborted` (a redirect with nowhere to go is a program
+    /// bug), matching Linux, where `XDP_REDIRECT` without a prior helper that
+    /// primed the redirect info is dropped as an error.
+    fn redirect(iface: &str) -> XdpAction {
+        use crate::kfuncs::RedirectTarget;
+        match crate::kfuncs::take_xdp_redirect_target() {
+            Some(RedirectTarget::Iface(target)) => XdpAction::Redirect {
+                ifindex: redirect_port(iface, target),
+            },
+            // A cpumap redirect: deliver to the CPU's stack.
+            Some(RedirectTarget::Cpu(cpu)) => XdpAction::RedirectCpu { cpu },
+            // An XSK map redirect: the socket's map id.
+            Some(RedirectTarget::Xsk(id)) => XdpAction::RedirectXsk { id },
+            // A devmap broadcast: copy the staged ports out of the BPF-side buffer
+            // and hand them to the net classifier, which owns the deferred fan-out
+            // send. This is the one place both crates meet, so the port list
+            // crosses here rather than bloating the per-frame
+            // `XdpAction`/`Verdict` with an inline array.
+            Some(RedirectTarget::Broadcast { n, exclude_ingress }) => {
+                let mut ports = [0u32; crate::kfuncs::MAX_BROADCAST_PORTS];
+                let n = (n as usize).min(ports.len());
+                let staged = crate::kfuncs::copy_broadcast_ports(&mut ports[..n]);
+                // The receiving device, in either form that a port may have.
+                let ingress = exclude_ingress.then(|| {
+                    let uid = narf_net::iface::uid_of(iface);
+                    [
+                        uid.map(narf_net::iface::DevUid::port),
+                        narf_net::iface::port_of(iface),
+                    ]
+                });
+                let mut count = 0;
+                for at in 0..staged {
+                    let port = redirect_port(iface, ports[at]);
+                    if ingress.is_none_or(|ingress| !ingress.contains(&Some(port))) {
+                        ports[count] = port;
+                        count += 1;
+                    }
+                }
+                narf_net::bypass::classifier::stage_xdp_broadcast(&ports[..count], exclude_ingress);
+                XdpAction::Broadcast
+            }
+            None => XdpAction::Aborted,
+        }
     }
 }
 
@@ -123,19 +155,19 @@ impl XdpProgram for BpfXdp {
     }
 
     /// `prog->aux->offload->netdev` of a `BPF_F_XDP_DEV_BOUND_ONLY` program.
-    fn dev_bound_ifindex(&self) -> u32 {
-        self.prog.xdp_dev_bound_ifindex()
+    fn dev_bound_uid(&self) -> u32 {
+        self.prog.xdp_dev_bound_uid()
     }
 
     /// [`Self::run`] with the driver's `xdp_metadata_ops` answers, which a
     /// device-bound program's `bpf_xdp_metadata_rx_*` calls return.
     fn run_meta(
         &self,
-        _iface: &str,
+        iface: &str,
         frame: &mut [u8],
         meta: &narf_net::bypass::xdp_buff::XdpRxMeta,
     ) -> (XdpAction, usize) {
-        self.run_with(frame, Some(meta))
+        self.run_with(iface, frame, Some(meta))
     }
 
     /// `bpf_prog_run_xdp` on a driver's `xdp_buff`: the program runs on the
@@ -144,15 +176,15 @@ impl XdpProgram for BpfXdp {
     /// [`Self::run`] does.
     fn run_buff(
         &self,
-        _iface: &str,
+        iface: &str,
         xdp: &mut narf_net::bypass::xdp_buff::XdpBuff<'_>,
     ) -> XdpAction {
         crate::kfuncs::clear_xdp_redirect_target();
-        Self::action(self.prog.run_xdp_buff(xdp)).unwrap_or(XdpAction::Pass)
+        Self::action(iface, self.prog.run_xdp_buff(xdp)).unwrap_or(XdpAction::Pass)
     }
 
-    fn run(&self, _iface: &str, frame: &mut [u8]) -> (XdpAction, usize) {
-        self.run_with(frame, None)
+    fn run(&self, iface: &str, frame: &mut [u8]) -> (XdpAction, usize) {
+        self.run_with(iface, frame, None)
     }
 }
 
@@ -161,6 +193,7 @@ impl BpfXdp {
     /// when it has any (`None`: no `xdp_metadata_ops`).
     fn run_with(
         &self,
+        iface: &str,
         frame: &mut [u8],
         meta: Option<&narf_net::bypass::xdp_buff::XdpRxMeta>,
     ) -> (XdpAction, usize) {
@@ -184,60 +217,13 @@ impl BpfXdp {
         // copied into `frame[..len]`). A non-resizing program returns
         // `frame.len()` unchanged.
         match self.prog.run_xdp_meta(frame, meta) {
-            // Linux's XDP action constants: DROP=1, PASS=2, TX=3, REDIRECT=4.
-            // Matching those keeps a program written against Linux's constants
-            // behaving the same way.
-            Some((crate::interp::Outcome::Returned(v), len)) => {
-                let action = match v {
-                    1 => XdpAction::Drop,
-                    2 => XdpAction::Pass,
-                    // Reflect the (possibly-rewritten) frame out the ingress
-                    // iface.
-                    3 => XdpAction::Tx,
-                    // Redirect: the target ifindex is whatever `bpf_redirect`
-                    // stashed for this frame on this CPU. A bare `return 4` with
-                    // no preceding `bpf_redirect` has no target — treat that as
-                    // `Aborted` (a redirect with nowhere to go is a program bug),
-                    // matching Linux, where `XDP_REDIRECT` without a prior helper
-                    // that primed the redirect info is dropped as an error.
-                    4 => match crate::kfuncs::take_xdp_redirect_target() {
-                        Some(crate::kfuncs::RedirectTarget::Iface(ifindex)) => {
-                            XdpAction::Redirect { ifindex }
-                        }
-                        // A cpumap redirect: deliver to the CPU's stack, which on
-                        // NARF's single RX-processing context is local delivery.
-                        Some(crate::kfuncs::RedirectTarget::Cpu(cpu)) => {
-                            XdpAction::RedirectCpu { cpu }
-                        }
-                        // An XSK map redirect: the socket's map id.
-                        Some(crate::kfuncs::RedirectTarget::Xsk(id)) => {
-                            XdpAction::RedirectXsk { id }
-                        }
-                        // A devmap broadcast: copy the staged ports out of the
-                        // BPF-side buffer and hand them to the net classifier,
-                        // which owns the deferred fan-out send. This is the one
-                        // place both crates meet — `attach_xdp` already bridges
-                        // BPF and net — so the port list crosses here rather than
-                        // bloating the per-frame `XdpAction`/`Verdict` with an
-                        // inline array.
-                        Some(crate::kfuncs::RedirectTarget::Broadcast { n, exclude_ingress }) => {
-                            let mut ports = [0u32; crate::kfuncs::MAX_BROADCAST_PORTS];
-                            let n = (n as usize).min(ports.len());
-                            let count = crate::kfuncs::copy_broadcast_ports(&mut ports[..n]);
-                            narf_net::bypass::classifier::stage_xdp_broadcast(
-                                &ports[..count],
-                                exclude_ingress,
-                            );
-                            XdpAction::Broadcast
-                        }
-                        None => XdpAction::Aborted,
-                    },
-                    // Any other *returned* value is a program bug. Linux treats
-                    // an unknown action as XDP_ABORTED, and so does this —
-                    // dropping while counting it, so a broken program is visible
-                    // rather than silently passing everything.
-                    _ => XdpAction::Aborted,
-                };
+            // [`Self::action`]: Linux's XDP action constants, so that a program
+            // written against them behaves the same way. Any other *returned*
+            // value is a program bug, which Linux treats as XDP_ABORTED, and so
+            // does this — dropping while counting it, so a broken program is
+            // visible rather than silently passing everything.
+            Some((outcome @ crate::interp::Outcome::Returned(_), len)) => {
+                let action = Self::action(iface, Some(outcome)).unwrap_or(XdpAction::Pass);
                 (action, len)
             }
             // Trapped, or declined by the stack provider: pass the frame
@@ -246,6 +232,16 @@ impl BpfXdp {
             Some((crate::interp::Outcome::Trapped(_), _)) | None => (XdpAction::Pass, frame.len()),
         }
     }
+}
+
+/// A target from the program as [`narf_net::iface::lookup_port`] takes it: a
+/// devmap's device is one already, and an ifindex names a device in the namespace
+/// of `iface`, which received the frame.
+fn redirect_port(iface: &str, target: u32) -> u32 {
+    if target > i32::MAX as u32 {
+        return target;
+    }
+    narf_net::iface::redirect_port(iface, target)
 }
 
 /// Attach `prog` to `iface` ahead of the bypass table.

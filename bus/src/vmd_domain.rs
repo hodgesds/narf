@@ -34,8 +34,6 @@
 //! [`crate::vmd_irq`]; the two registries are keyed by the same
 //! synthetic segment the VMD driver allocates per bridge.
 
-use alloc::vec::Vec;
-
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::device::{BusDevice, BusKind};
@@ -128,10 +126,11 @@ struct DomainState {
     /// `(base, size)` ranges inside the apertures that are taken:
     /// the bridges' reserved heads (seeded at registration) plus
     /// every noted child BAR.
-    occupied: Vec<(u64, u64)>,
+    occupied: narf_lib::tcb_arena::TcbVec<(u64, u64)>,
 }
 
-static DOMAINS: IrqSafeSpinLock<Vec<DomainState>> = IrqSafeSpinLock::new(Vec::new());
+static DOMAINS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<DomainState>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum VmdDomainError {
@@ -153,7 +152,7 @@ pub fn register_domain(info: VmdDomainInfo) -> Result<(), VmdDomainError> {
     if g.iter().any(|d| d.info.segment == info.segment) {
         return Err(VmdDomainError::DuplicateSegment);
     }
-    let mut occupied = Vec::new();
+    let mut occupied = narf_lib::tcb_arena::TcbVec::new();
     for w in [info.membar1, info.membar2].into_iter().flatten() {
         if w.reserve_head > 0 {
             occupied.push((w.base, w.reserve_head));

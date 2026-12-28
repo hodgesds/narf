@@ -21,7 +21,7 @@ fn gas(space_id: u8, bit_width: u8, bit_offset: u8, address: u64) -> Value {
     let mut b = alloc::vec![0x82, 12, 0, space_id, bit_width, bit_offset, 4];
     b.extend_from_slice(&address.to_le_bytes());
     b.extend_from_slice(&[0x79, 0]);
-    Value::Buffer(b)
+    Value::Buffer(narf_aml::shared_bytes(&b))
 }
 
 fn cap1_field(offset: u8) -> Value {
@@ -46,7 +46,7 @@ fn cpc_package(highest: Value) -> Value {
     entries.push(Value::Integer(0)); // REFERENCE_PERF: unsupported
     entries.push(Value::Integer(400)); // LOWEST_FREQ (MHz)
     entries.push(Value::Integer(3300)); // NOMINAL_FREQ (MHz)
-    Value::Package(entries)
+    Value::Package(narf_aml::shared_vec_of(entries))
 }
 
 fn smoke_acpi_cppc_decode_and_perf_caps() -> TestResult {

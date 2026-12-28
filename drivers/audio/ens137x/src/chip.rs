@@ -7,8 +7,9 @@
 //   (GPL-2.0-or-later)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v6.8/sound/pci/ens1370.c
 // Modified 2026-12-24: rewritten in Rust, with streams that survive a
+// Modified 2026-12-26: retain requester-scoped DMA contexts for audio rings.
 // system sleep, and one rate for the two converters that share a clock.
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
 
 //! The three channels, DAC1, DAC2 and the ADC, each of which plays or
 //! records one buffer in circles.
@@ -24,7 +25,7 @@ use narf_drivers_sound::format::{ChannelCount, HwParams, SampleFormat, SampleRat
 use narf_drivers_sound::mixer::{ControlId, ControlValue};
 use narf_drivers_sound::SoundError;
 use narf_interrupts::IrqStatus;
-use narf_io::{alloc_coherent_masked, DmaBuffer};
+use narf_io::{dma_alloc_coherent, DmaBuffer};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -69,7 +70,7 @@ impl Chip {
             return Err(ChipError::Dead);
         }
         let phantom = if regs.id.is_es1370() {
-            let buffer = alloc_coherent_masked(4096, DomainId::DRIVER_0, u64::from(u32::MAX))
+            let buffer = dma_alloc_coherent(&regs.dma, 4096, DomainId::DRIVER_3)
                 .map_err(|_| ChipError::NoMemory)?;
             Some(buffer)
         } else {
@@ -331,6 +332,9 @@ fn phantom_address(buffer: Option<&DmaBuffer>) -> u32 {
 }
 
 impl Engine for Chip {
+    fn dma(&self) -> narf_io::DmaDevice {
+        self.regs.dma.clone()
+    }
     fn stream(&self, index: usize) -> &IrqSafeSpinLock<Stream> {
         &self.streams[index]
     }

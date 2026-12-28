@@ -460,6 +460,11 @@ pub mod narf_net {
         /// `narf_netif_set_ethtool_callback` (`ctl.rs`).
         pub trait DeviceControl: core::fmt::Debug + Send + Sync {
             fn configure(&self, config: &DeviceConfig) -> Result<(), i32>;
+            /// The kernel asks a module's device to be promiscuous while it has
+            /// other unicast addresses, whatever this says.
+            fn unicast_filter(&self) -> bool {
+                false
+            }
             fn nic(&self) -> Option<&dyn super::nic::NicControl> {
                 None
             }
@@ -730,6 +735,12 @@ pub mod narf_net {
                 .iter()
                 .find(|n| n.name == name)
                 .map(|n| n.ifindex)
+        }
+
+        /// The interface as `xdpf->dev_rx`. The kernel leaves it out of a broadcast
+        /// that excludes it, before the module sees the ports.
+        pub fn port_of(name: &str) -> Option<u32> {
+            ifindex_of(name)
         }
 
         /// A frame to the stack (`napi_gro_receive`) with the skb fields the

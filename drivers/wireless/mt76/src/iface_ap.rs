@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Concrete AP control publication. The shared request grant, native BSS
 //! receipt and completed net-interface identity are independent owners.
@@ -199,7 +200,7 @@ impl Mt76Iface {
             |data| narf_net::iface::on_rx_frame_from(&self.name, data),
             |data, epoch| {
                 if let Ok(mut buffer) =
-                    narf_io::alloc_coherent(data.len(), narf_lib::id::DomainId::DRIVER_0)
+                    narf_io::alloc_staging(data.len(), narf_lib::id::DomainId::DRIVER_0)
                 {
                     buffer.as_mut_slice()[..data.len()].copy_from_slice(&data);
                     let frame = Frame::new(buffer, data.len() as u32);

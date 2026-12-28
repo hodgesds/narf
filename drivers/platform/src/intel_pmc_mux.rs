@@ -990,7 +990,7 @@ pub fn intel_pmc_mux_probe_all() -> narf_init::InitResult {
         );
         let desc = PmcUsbDesc {
             name: name.clone(),
-            fwnode: Fwnode::Acpi(node.path.clone()),
+            fwnode: Fwnode::Acpi(node.path.to_string()),
             parent: Some(parent),
         };
         match pmc_usb_probe(desc, probe_iom_acpi) {

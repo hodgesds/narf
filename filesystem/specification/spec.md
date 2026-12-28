@@ -805,6 +805,14 @@ names it, from `/dev/mapper/<name>`; `MountReport::device_name` is the
 registry name. Missing credentials and authenticated
 unlock failures surface as `RootMountError::LuksUnlock`; they never fall
 through to an unrelated disk.
+Root classification checks the LUKS header before plaintext filesystem
+signatures: ciphertext that resembles an ext or other superblock never skips
+the credential provider. A required encrypted-root failure reports a bounded
+inventory of registered block devices, their cached volume UUIDs and policy
+eligibility, bus/probe counts and storage-controller bindings before panicking;
+this diagnostic uses cached metadata and performs no further device I/O.
+The panic message retains the inventory counts even when its backtrace scrolls
+the detailed inventory off the display.
 The decrypted view is registered before named filesystem construction so
 `ro` and `rootflags=` work. Failed construction or attachment withdraws the
 mapping. In root-ro/root-rw policy, selection uses the outer container UUID
@@ -1344,7 +1352,9 @@ pub trait FileOps {
     fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError>;
     fn llseek_pos(&self, offset: i64, whence: u32, pos: u64) -> Option<Result<u64, i64>>;
     fn unsigned_offsets(&self) -> bool;
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness>;
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness))
+        -> bool; // scoped accessor: cell lent inside entry scope only,
+                 // results by value (readiness_mask/seq/id copy-outs)
     fn arm_readiness(&self, task_id: u64, interest: u32, waker: &Waker)
         -> Option<Poll<u32>>;
     fn arm_readiness_exclusive(&self, task_id: u64, interest: u32, waker: &Waker)
@@ -1396,7 +1406,10 @@ pub trait NetNs: Send + Sync + Debug {
 }
 fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool;
 fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool)
-    -> Result<i32, FsError>; // O_RDONLY; full table is TooManyOpenFiles (EMFILE)
+    -> Result<i32, FsError>; // O_RDONLY; full table is TooManyOpenFiles (EMFILE);
+                             // from a declared ioctl the file's Arc header must
+                             // be shared-allocated (ioctl_domain::shared_file),
+                             // a domain-owned header is refused InvalidData
 fn reserve_fd(&self, cloexec: bool)
     -> Result<Box<dyn ReservedFd>, FsError>; // get_unused_fd_flags; EMFILE first
 fn install_file_flags(&self, file: Arc<dyn FileOps>, cloexec: bool,
@@ -1765,6 +1778,24 @@ overlay forwards it to the active file of a special file, and refuses one on a
 regular file that was in a lower layer when it was looked up, as
 `ovl_file_operations` has no ioctl handler.
 Drivers never dereference process addresses themselves.
+Every file that overrides `ioctl`, `ioctl_user` or `ioctl_async`
+declares `ioctl_domain()` explicitly: a driver domain, a forwarded
+inner domain (proxies), or `FRAME` with the shared-core reason at
+the declaration. The default is FRAME only for a file with no
+ioctl handler (ENOTTY). Dispatch through `ioctl_user_scoped` /
+`ioctl_async_scoped` (the syscall layer, the generic
+filesystem-ioctl relay and forwarding wrappers) runs the handler's
+prologue and every poll in that instance domain, while
+`IoctlContext` user copies and caller services cross back to the
+caller's domain (copies with the instance key unioned for the
+kernel buffer). Cross-entry points that can touch allocations an
+ioctl retained — read/write, poll/readiness, mmap
+validate/backing/fault, flush/fsync, release — enter the same
+instance domain at the implementation entry (`enter_instance` /
+`scope_future`); a FRAME file's retained state is shared-heap and
+FRAME-reachable from every scope. The census in
+`docs/BUILTIN_DOMAIN_SCOPING.md` ends at zero undeclared. See
+`filesystem/src/ioctl_domain.rs`.
 `caller_file(fd: i32) -> Result<Arc<dyn FileOps>, FsError>` is the lookup for a
 request that names a descriptor and arrives without an `IoctlContext`, such as
 a netlink message: the calling process's table, `BadFd` for a descriptor that is
@@ -2338,7 +2369,8 @@ is charged to no cgroup when it is allocated, so no kernel allocation can be
 refused by a cgroup limit. The owner of an object that a task has the kernel
 make may charge it (`narf_memory::KernelCharge`: perf events, queued AF_UNIX
 messages, BPF maps and programs, a running netlink dump, the UMEM of an XDP
-socket); that is `kernel` in `memory.stat`. Every memory cgroup has a
+socket, sockets, epoll watches, and what the network keeps); that is `kernel` in
+`memory.stat`. Every memory cgroup has a
 `MemcgId` (Linux `mem_cgroup_id`, 1..=65535); the allocator records it on each
 charged frame, and the frame's
 final free uncharges that cgroup and its ancestors, never whichever task is
@@ -3687,9 +3719,15 @@ securityfs and mqueue. Advisory locks and `write_count` go by it.
   page cache `const`-asserts and memory's
   `smoke_global_alloc_failure_has_no_inline_reclaim_or_retry` pins. The
   shrinker entry points (`shrink`, `reclaimable`) only `try_lock` the cache,
-  so reclaim can never deadlock against it. Registry order is
-  `PAGE_CACHE_REGISTRY` → cache lock. The mapped-folio physical registry
-  does not nest with either and drops its last strong hold after unlocking.
+  so reclaim can never deadlock against it. Eviction unlinks a folio under
+  the cache lock but drops it outside — an evicted folio is solely
+  cache-owned, so its drop returns frames to the buddy — one eviction per
+  lock hold on the ceiling, watermark, `shrink`, and `shrink_memcg` paths.
+  The shrinker snapshots one registered cache at a time and releases
+  `PAGE_CACHE_REGISTRY` before shrinking or counting it, so neither the
+  eviction drops nor the snapshot's own last-`Arc` drop nest under the
+  registry. The mapped-folio physical registry does not nest with either
+  and drops its last strong hold after unlocking.
 - Capacity, watermark reclaim, and shrinker counts are expressed in base
   pages, not folio heads. CLOCK recency and dirty/writeback state are per
   folio; reclaim never splits a folio and never evicts a dirty folio, a
@@ -4161,10 +4199,17 @@ has read and not answered at the head of the queue again, the oldest first
 (`fuse_resend`). The ID of such a request has `FUSE_UNIQUE_RESEND` (bit 63), and
 only an answer with that ID counts from then on.
 
-`FUSE_SUPPORTED_INIT_FLAGS` is what `FUSE_INIT` offers. LINUX-GAP: it leaves out
+`FUSE_SUPPORTED_INIT_FLAGS` is what `FUSE_INIT` offers, including
+`FUSE_HAS_IOCTL_DIR` and `FUSE_POSIX_ACL` (the latter forces
+`default_permissions`, as in Linux). LINUX-GAP: it leaves out
 `FUSE_EXPORT_SUPPORT`, `FUSE_NO_EXPORT_SUPPORT`, the three `FUSE_SPLICE_*`,
-`FUSE_HAS_IOCTL_DIR`, `FUSE_POSIX_ACL`, `FUSE_ALLOW_IDMAP`, `FUSE_OVER_IO_URING` and
-those for DAX.
+`FUSE_ALLOW_IDMAP`, `FUSE_OVER_IO_URING` (no io_uring) and those for DAX
+(no virtiofs DAX window). Without `default_permissions` the server decides
+at `FUSE_OPEN`/`FUSE_ACCESS`; the mode is not checked first. With
+`FUSE_ASYNC_DIO` the pieces of a long direct read or write are submitted
+together. `RWF_DSYNC`/`RWF_SYNC` appear as `O_DSYNC`/`O_SYNC` in
+`fuse_write_in.flags`. Closing a mapping writes its dirty pages and waits
+(`fuse_vma_close`); `INVAL_INODE` launders dirty pages before dropping them.
 
 NARF advertises Linux's `FUSE_NO_OPEN_SUPPORT` and
 `FUSE_NO_OPENDIR_SUPPORT` negotiation bits. An `ENOSYS` response to the first
@@ -4595,8 +4640,8 @@ reclaimed like any other). A daemon's notification about any other node is
   `default_permissions`. Impossible attributes, or those of another type of node, are
   `EIO` and make the inode unusable (`fuse_make_bad`).
 - A name holds for its `entry_valid`, and one that is not there for that of an answer
-  with node 0. The connection keeps up to 16384 of them and 2 MiB of names, the least
-  recently used go first. One that no longer holds is asked for again, and its node stays what it was if
+  with node 0. Names are kept without a per-connection cap and shed by a
+  shrinker under memory pressure, least recently used first. One that no longer holds is asked for again, and its node stays what it was if
   the server says so. An answer that was on its way when a name was invalidated, made or
   removed is used, but not kept.
 - A node id that comes back with another generation or type gets a new inode, and a
@@ -4934,10 +4979,12 @@ socket with `NETLINK_LISTEN_ALL_NSID`: the `UeventEar` says from which namespace
 event is heard, and `drain_heard` gives it once for each with the id of the
 namespace. What was unread before goes into its queue, up to 512 events; the reader is
 told of a loss. `install_net_device_hook(fn(&str) -> Option<NetIfaceInfo>)` tells of one
-device by its key. `bonding_masters` is an attribute that every namespace has for
+device by its key, and `install_net_iflink_hook(fn(&str) -> Option<u32>)` of the
+number that `iflink` shows. `bonding_masters` is an attribute that every namespace has for
 itself: its functions get the namespace of the sysfs that the file is in.
 Each device carries Linux's net-sysfs attributes —
-`ifindex` and `iflink` (the rtnetlink ifindex udev keys its database on),
+`ifindex` (the rtnetlink ifindex udev keys its database on), `iflink` (the lower
+device's number in its own network namespace, else the device's own; read live),
 `type` (`ARPHRD_ETHER`/`ARPHRD_LOOPBACK`), `addr_len`, `dev_id`, `address`,
 `broadcast`, `operstate` (`unknown` for `lo`), `mtu`, `flags` (`dev->flags`,
 never the volatile `IFF_RUNNING`; `IFF_PROMISC`/`IFF_ALLMULTI` while the
@@ -5156,7 +5203,9 @@ table. IPv6 socket table headers use Linux's `remote_address` label, including
 `tcp6`, `udp6`, and `raw6`, so lsof accepts their inode-bearing rows.
 `/proc/net/sockstat` and `sockstat6` expose Linux's line and field names and
 derive protocol in-use, TIME-WAIT, and allocation counts from the same
-namespace-scoped socket snapshots as the protocol tables.
+namespace-scoped socket snapshots as the protocol tables. The `mem` fields are the
+pages of a protocol in all namespaces, and `orphan` its closed connections
+(`narf_net::sk_mem`, `narf_net::tcp::mem`).
 `/proc/net/netstat` emits positionally paired `TcpExt`, `IpExt`, and
 `MPTcpExt` header/value rows; `TcpExt` has every Linux column, 0 where NARF
 does not count. `/proc/net/snmp6` uses Linux's one-counter-per-line

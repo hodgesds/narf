@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Realtek RTL8139 — clean-room.
 //!
@@ -35,7 +36,7 @@ use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 use alloc::sync::Arc;
 use narf_bus::{map_bar, BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent, alloc_coherent_masked, DmaBuffer};
+use narf_io::{alloc_coherent, DmaBuffer};
 use narf_ipc::{channel, Consumer, Producer};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -190,9 +191,8 @@ fn tx_stalled(posted_at: &[u64; TX_BUF_COUNT], now: u64, timeout: u64) -> bool {
 /// machine with RAM there (the default zone is then `Normal`), and
 /// the 32-bit register write silently truncated it, pointing the
 /// chip's DMA at unrelated memory.
-fn alloc_dma32(len: usize) -> Result<DmaBuffer, Rtl8139Error> {
-    alloc_coherent_masked(len, DomainId::DRIVER_0, RTL8139_DMA_MASK)
-        .map_err(|_| Rtl8139Error::NoMemory)
+fn alloc_dma32(dma: &narf_io::DmaDevice, len: usize) -> Result<DmaBuffer, Rtl8139Error> {
+    narf_io::dma_alloc_coherent(dma, len, DomainId::DRIVER_0).map_err(|_| Rtl8139Error::NoMemory)
 }
 
 /// Low 32 bits of a buffer's bus address for RBSTART / TSADn. The
@@ -380,6 +380,9 @@ impl Rtl8139 {
         _rx_cons: Consumer<Frame, RX_RING_N>,
         _tx_prod: Producer<Frame, TX_RING_N>,
     ) -> Result<Arc<Self>, Rtl8139Error> {
+        let dma_device = narf_bus::dma::configure_masked(device, RTL8139_DMA_MASK)
+            .map_err(|_| Rtl8139Error::NoMemory)?;
+
         // SAFETY: caller-asserted. RTL8139 advertises both BAR0
         // (IO) and BAR1 (MMIO); MMIO is more portable + cross-arch
         // friendly.
@@ -402,12 +405,12 @@ impl Rtl8139 {
         // 4. Allocate RX + TX buffers below 4 GiB (RBSTART / TSADn
         //    are 32-bit; see `alloc_dma32`, which zero-fills). No
         //    such memory fails probe rather than truncating.
-        let rx_ring = alloc_dma32(RX_RING_BYTES)?;
+        let rx_ring = alloc_dma32(&dma_device, RX_RING_BYTES)?;
         let tx_bufs: [DmaBuffer; TX_BUF_COUNT] = [
-            alloc_dma32(TX_BUF_BYTES)?,
-            alloc_dma32(TX_BUF_BYTES)?,
-            alloc_dma32(TX_BUF_BYTES)?,
-            alloc_dma32(TX_BUF_BYTES)?,
+            alloc_dma32(&dma_device, TX_BUF_BYTES)?,
+            alloc_dma32(&dma_device, TX_BUF_BYTES)?,
+            alloc_dma32(&dma_device, TX_BUF_BYTES)?,
+            alloc_dma32(&dma_device, TX_BUF_BYTES)?,
         ];
 
         // Bring-up steps 5–8: ring addresses + config + IRQ mask
@@ -861,6 +864,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     if CONTROLLERS.lock().iter().any(|c| c.addr == device.addr) {
         return Ok(());
     }
+    // Attach the requester before permitting PCI DMA; constructors
+    // retain this same domain for initial rings and later refills.
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    narf_bus::dma::configure_masked(&device, RTL8139_DMA_MASK)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -979,7 +988,8 @@ async fn rtl8139_rx_pump(device: Arc<Rtl8139>, mut rx_prod: Producer<Frame, RX_R
             None => 0,
         };
         if n > 0 {
-            let dma_buf = alloc_coherent(n, DomainId::DRIVER_0).expect("Frame alloc failed");
+            let dma_buf =
+                narf_io::alloc_staging(n, DomainId::DRIVER_0).expect("Frame alloc failed");
             let mut frame = Frame::new(dma_buf, n as u32);
             frame.payload_mut().copy_from_slice(&buf[..n]);
             // RX fan-out (issue #784), e1000's `dispatch_rx_frame`
@@ -1107,7 +1117,7 @@ mod tests {
     /// machine with RAM there, which the register write truncated.
     fn smoke_rtl8139_dma_buffers_below_4g() -> TestResult {
         for len in [RX_RING_BYTES, TX_BUF_BYTES] {
-            let buf = match alloc_dma32(len) {
+            let buf = match alloc_dma32(&narf_io::DmaDevice::coherent(), len) {
                 Ok(b) => b,
                 Err(_) => return TestResult::Fail("rtl8139 32-bit DMA allocation failed"),
             };
@@ -1210,12 +1220,12 @@ mod tests {
             }
             // Rings below 4 GiB, as bring-up allocates them:
             // recovery reprograms RBSTART / TSADn from these.
-            let rx_ring = alloc_dma32(RX_RING_BYTES).unwrap();
+            let rx_ring = alloc_dma32(&narf_io::DmaDevice::coherent(), RX_RING_BYTES).unwrap();
             let tx_bufs: [DmaBuffer; TX_BUF_COUNT] = [
-                alloc_dma32(TX_BUF_BYTES).unwrap(),
-                alloc_dma32(TX_BUF_BYTES).unwrap(),
-                alloc_dma32(TX_BUF_BYTES).unwrap(),
-                alloc_dma32(TX_BUF_BYTES).unwrap(),
+                alloc_dma32(&narf_io::DmaDevice::coherent(), TX_BUF_BYTES).unwrap(),
+                alloc_dma32(&narf_io::DmaDevice::coherent(), TX_BUF_BYTES).unwrap(),
+                alloc_dma32(&narf_io::DmaDevice::coherent(), TX_BUF_BYTES).unwrap(),
+                alloc_dma32(&narf_io::DmaDevice::coherent(), TX_BUF_BYTES).unwrap(),
             ];
             let (_rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
             let (tx_prod, _tx_cons) = channel::<Frame, TX_RING_N>();

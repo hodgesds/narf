@@ -19,7 +19,7 @@ use crate::route::{alias_list_in, device_down, device_up, lookup_raw, Flow4, TAB
 
 const CREATE: u16 = NLM_F_CREATE | NLM_F_EXCL;
 const RTA_MULTIPATH: u16 = 9;
-const DEVS: [&str; 2] = ["mphop0", "mphop1"];
+pub(super) const DEVS: [&str; 2] = ["mphop0", "mphop1"];
 const NEAR: [u8; 4] = [198, 51, 100, 0];
 const NEAR6: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
@@ -43,7 +43,7 @@ fn hops(hops: &[(u32, u8, &[u8])]) -> Vec<u8> {
 }
 
 /// Run `f` with two devices of namespace `net_ns_id` that are up.
-fn with_devices(
+pub(super) fn with_devices(
     net_ns_id: u64,
     f: impl FnOnce([u32; 2]) -> Result<(), &'static str>,
 ) -> TestResult {
@@ -295,8 +295,10 @@ fn ipv6_route_get_shows_the_way_of_the_packets() -> TestResult {
             mask: u32::MAX,
             ..Default::default()
         };
-        crate::ipv6::route::with_rules(NET, |rules| rules.insert(rule, None, false, &mut None))
-            .map_err(|_| "a rule was refused")?;
+        crate::ipv6::route::with_rules(NET, |rules| {
+            rules.insert(rule, None, false, &mut None, Default::default())
+        })
+        .map_err(|_| "a rule was refused")?;
         let get = |dst: &[u8; 16], flags: u32, mark: u32, oif: u32| {
             let mut body = alloc::vec![AF_INET6, 128, 0, 0, 0, 0, 0, 0];
             body.extend_from_slice(&flags.to_ne_bytes());

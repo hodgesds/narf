@@ -26,6 +26,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 /// ACPI `ToUUID` byte order, as Linux's `guid_parse` produces it: the first
 /// three groups little-endian, the rest as written.
@@ -211,16 +212,17 @@ impl Dsm for AmlDsm<'_> {
             uuid,
             revision,
             u64::from(function),
-            narf_aml::Value::Package(Vec::new()),
+            narf_aml::Value::Package(narf_aml::shared_vec()),
         )
         .ok()
     }
 }
 
 /// The attached device's namespace path and masks.
-static DEVICE: IrqSafeSpinLock<Option<(String, Lps0)>> = IrqSafeSpinLock::new(None);
+static DEVICE: IrqSafeSpinLock<Option<(TcbString, Lps0)>> = IrqSafeSpinLock::new(None);
 /// `lps0_s2idle_devops_head`.
-static HANDLERS: IrqSafeSpinLock<Vec<&'static dyn Handler>> = IrqSafeSpinLock::new(Vec::new());
+static HANDLERS: IrqSafeSpinLock<TcbVec<&'static dyn Handler>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// The first device whose `_HID` or `_CID` is `PNP0D80`, with its `_HID`.
 fn find_device() -> Option<(String, Option<String>)> {
@@ -262,7 +264,7 @@ pub fn setup() -> bool {
             lps0.microsoft
         );
     }
-    *DEVICE.lock() = Some((path, lps0));
+    *DEVICE.lock() = Some((TcbString::copy_from_str(&path), lps0));
     true
 }
 /// Whether an LPS0 device attached.
@@ -279,10 +281,13 @@ pub fn has_handler(name: &str) -> bool {
     HANDLERS.lock().iter().any(|h| h.name() == name)
 }
 fn handlers() -> Vec<&'static dyn Handler> {
-    HANDLERS.lock().clone()
+    HANDLERS.lock().iter().copied().collect()
 }
 fn device() -> Option<(String, Lps0)> {
-    DEVICE.lock().clone()
+    DEVICE
+        .lock()
+        .as_ref()
+        .map(|(path, lps0)| (String::from(path.as_str()), *lps0))
 }
 
 /// `acpi_s2idle_prepare_late_lps0`. Nothing without an attached device.

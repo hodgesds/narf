@@ -9,7 +9,7 @@
 
 use core::sync::atomic::{compiler_fence, Ordering};
 use narf_driver_runtime::MmioRegion;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// The INDEX/DATA pair is a shared hardware latch: a concurrent
 /// accessor between the index write and the data read takes the
@@ -21,7 +21,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 /// interleave with a modeset or bring-up read. The lock is a leaf:
 /// held only for one INDEX/DATA sequence, never across an await
 /// or another lock.
-static INDEX_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+static INDEX_LOCK: SharedRegistryLock<()> = SharedRegistryLock::new(());
 
 const INDEX: u64 = 0;
 const DATA: u64 = 4;

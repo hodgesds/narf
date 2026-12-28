@@ -4,7 +4,6 @@
 
 //! Per-card TTM-style counters. Register before client allocation so a frozen
 //! relocation commit only updates existing storage: no allocation or callbacks.
-use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -32,18 +31,20 @@ impl CardStats {
         &self.failures
     }
 }
-static CARDS: IrqSafeSpinLock<Vec<(u32, Arc<CardStats>)>> = IrqSafeSpinLock::new(Vec::new());
+static CARDS: IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<(u32, narf_lib::tcb_arena::TcbArc<CardStats>)>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
-pub(super) fn register(card: u32) -> Arc<CardStats> {
+pub(super) fn register(card: u32) -> narf_lib::tcb_arena::TcbArc<CardStats> {
     let mut cards = CARDS.lock();
     if let Some((_, stats)) = cards.iter().find(|(c, _)| *c == card) {
         return stats.clone();
     }
-    let stats = Arc::new(CardStats::default());
+    let stats = narf_lib::tcb_arena::TcbArc::new(CardStats::default());
     cards.push((card, stats.clone()));
     stats
 }
-pub(super) fn for_card(card: Option<u32>) -> Option<Arc<CardStats>> {
+pub(super) fn for_card(card: Option<u32>) -> Option<narf_lib::tcb_arena::TcbArc<CardStats>> {
     card.map(register)
 }
 /// Card indices are never reused. Keep cumulative counts across heap recovery.

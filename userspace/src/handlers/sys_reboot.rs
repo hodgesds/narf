@@ -224,12 +224,7 @@ fn parse_int(v: &str) -> Result<i32, narf_filesystem::FsError> {
 
 /// `free_pid`: the number may name another process from now on.
 pub(crate) fn cad_pid_released(pid: u64) {
-    let _ = CAD_PID.compare_exchange(
-        pid,
-        pid | CAD_PID_GONE,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    );
+    let _ = CAD_PID.compare_exchange(pid, pid | CAD_PID_GONE, Ordering::AcqRel, Ordering::Acquire);
 }
 
 /// `ctrl_alt_del`: the keys were pressed on a virtual terminal. Restart the

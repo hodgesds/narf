@@ -633,10 +633,10 @@ mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
     fn table(revision: u8, fields: Vec<Value>) -> Value {
-        Value::Package(alloc::vec![
+        Value::Package(narf_aml::shared_vec_of([
             Value::Integer(u64::from(revision)),
-            Value::Package(fields)
-        ])
+            Value::Package(narf_aml::shared_vec_of(fields)),
+        ]))
     }
     fn smoke_iwl_mld_wrds_optional_profile_and_native_v10_v11_literals() -> TestResult {
         for (revision, chains, bands) in [(0, 2, 5), (1, 2, 11), (2, 4, 11), (3, 4, 12)] {

@@ -17,9 +17,9 @@
 //! not nominal capacity.
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::zpool::{Zpool, ZpoolHandle, ZpoolStats, ZPAGE_SIZE};
 
@@ -34,7 +34,7 @@ pub const LBA_BYTES: u32 = ZPAGE_SIZE as u32;
 /// a third LBA.
 struct Inner {
     pool: Zpool,
-    index: Vec<Option<ZpoolHandle>>,
+    index: TcbVec<Option<ZpoolHandle>>,
 }
 
 /// Compressed-RAM disk. Reads of unmapped LBAs return zeros;
@@ -73,7 +73,7 @@ impl CompressedRamDisk {
     /// pre-allocated; the zpool starts empty and grows as writes
     /// land.
     pub fn new(capacity_lba: u64) -> Arc<Self> {
-        let mut index = Vec::new();
+        let mut index = TcbVec::new();
         index.resize(capacity_lba as usize, None);
         Arc::new(Self {
             inner: IrqSafeSpinLock::new(Inner {

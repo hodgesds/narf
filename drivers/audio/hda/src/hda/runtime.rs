@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
 //
 // The jack service runs where the controller's interrupt lands, as Linux
 // sound/hda/core/bus.c (snd_hdac_bus_queue_event) queues `unsol_work` from
 // it, at ~/git/linux ecd997b0189a.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Linux behavioral reference: sound/hda/core/device.c::snd_hdac_device_init
 //! and setup_fg_nodes at b90c984d615e8ce2af96f5b1411a962d83fed2ad
@@ -22,7 +23,7 @@ use core::{
 };
 use narf_bus::{bar, BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent_masked, DmaBuffer};
+use narf_io::{dma_alloc_coherent, DmaBuffer, DmaDevice};
 use narf_lib::{id::DomainId, sync::IrqSafeSpinLock};
 use narf_time::Deadline;
 
@@ -52,6 +53,7 @@ struct Commands {
 
 pub struct IntelHda {
     pub(super) bar0: bar::MmioRegion,
+    pub(super) dma: DmaDevice,
     corb: ManuallyDrop<DmaBuffer>,
     rirb: ManuallyDrop<DmaBuffer>,
     commands: IrqSafeSpinLock<Commands>,
@@ -394,11 +396,7 @@ impl IntelHda {
     /// The DMA address ceiling the preset imposes
     /// (`AZX_DCAPS_NO_64BIT` on NVIDIA), for stream rings.
     pub(crate) fn dma_mask(&self) -> u64 {
-        if self.preset.no_64bit {
-            0xffff_ffff
-        } else {
-            u64::MAX
-        }
+        self.dma.coherent_dma_mask()
     }
 
     /// # Safety
@@ -446,8 +444,10 @@ impl IntelHda {
                 }
             }
         }
-        // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
-        let mut dev = unsafe { Self::initialize(bar, preset) }?;
+        let dma = narf_bus::dma::configure(device).map_err(|_| HdaError::DmaAllocFailed)?;
+        // SAFETY: The caller exclusively owns this function and its DMA engines;
+        // the BAR is mapped above and dma belongs to the same requester.
+        let mut dev = unsafe { Self::initialize_for(bar, preset, dma) }?;
         dev.runtime_pm.store(
             super::runtime_pm(device.id.vendor, device.id.device),
             Ordering::Release,
@@ -474,9 +474,19 @@ impl IntelHda {
 
     /// # Safety
     /// The window is exclusively owned and has space for all advertised streams.
+    #[cfg(feature = "kernel-test")]
     pub(super) unsafe fn initialize(
         bar: bar::MmioRegion,
         preset: ControllerPreset,
+    ) -> Result<Self, HdaError> {
+        // SAFETY: forwarded exclusive BAR and DMA-engine ownership.
+        unsafe { Self::initialize_for(bar, preset, DmaDevice::coherent()) }
+    }
+
+    unsafe fn initialize_for(
+        bar: bar::MmioRegion,
+        preset: ControllerPreset,
+        mut dma: DmaDevice,
     ) -> Result<Self, HdaError> {
         let noncoherent = preset.snoop == SnoopKind::Off;
         // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
@@ -497,20 +507,23 @@ impl IntelHda {
         if !gcap_decoded.fits_bar(bar.len) {
             return Err(HdaError::BarMapFailed);
         }
-        let dma_mask = if preset.no_64bit {
+        let dma_mask = if preset.no_64bit || gcap & 1 == 0 {
             0xffff_ffff
         } else {
             u64::MAX
         };
-        let corb = alloc_coherent_masked(4096, DomainId::DRIVER_0, dma_mask)
+        dma.dma_set_mask_and_coherent(dma_mask)
             .map_err(|_| HdaError::DmaAllocFailed)?;
-        let rirb = alloc_coherent_masked(4096, DomainId::DRIVER_0, dma_mask)
+        let corb = dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
+            .map_err(|_| HdaError::DmaAllocFailed)?;
+        let rirb = dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| HdaError::DmaAllocFailed)?;
         if gcap & 1 == 0 && (corb.dma_addr().raw() >> 32 != 0 || rirb.dma_addr().raw() >> 32 != 0) {
             return Err(HdaError::DmaAllocFailed);
         }
         let mut dev = Self {
             bar0: bar,
+            dma,
             corb: ManuallyDrop::new(corb),
             rirb: ManuallyDrop::new(rirb),
             commands: IrqSafeSpinLock::new(Commands::default()),
@@ -2780,7 +2793,7 @@ fn sdw_link_mask() -> u32 {
     let mut paths: Vec<alloc::string::String> = Vec::new();
     narf_aml::for_each_device(|node| {
         if node.path.ends_with(".SNDW") {
-            paths.push(node.path.clone());
+            paths.push(node.path.to_string());
         }
     });
     let mut mask = 0;
@@ -2898,6 +2911,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         return Ok(());
     }
     crate::native_pci::power_on(&device, &cap)?;
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    narf_bus::dma::configure(&device).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -2918,7 +2934,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             device.id.vendor,
             device.id.device,
         ));
-        narf_scheduler::spawn(deferred_i915_probe(device, cap));
+        // Built-in domain scoping (#4011 S4): audio tasks declare
+        // DRIVER_3 (see the stream service below).
+        narf_scheduler::spawn_in_domain(
+            deferred_i915_probe(device, cap),
+            narf_lib::id::DomainId::DRIVER_3,
+        );
         return Ok(());
     }
     // SAFETY: Bus probing has exclusively claimed this function and its BAR.
@@ -2934,7 +2955,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             ));
             // Linux returns 0 from the probe and keeps the device ("keep
             // things up") while the delayed probe work retries.
-            narf_scheduler::spawn(retry_probe(device, cap));
+            narf_scheduler::spawn_in_domain(
+                retry_probe(device, cap),
+                narf_lib::id::DomainId::DRIVER_3,
+            );
             Ok(())
         }
         Err(error) => Err(probe_error(error)),
@@ -3089,12 +3113,25 @@ fn register_controller(device: &BusDevice, dev: IntelHda) -> Result<(), narf_bus
             dev.service();
         }
     };
+    // Built-in domain scoping (#4011 S4): the stream, jack and
+    // autosuspend services declare DRIVER_3, the census domain for
+    // audio/input. Audit: they service their own controller over
+    // MMIO/DMA rings (coherent buffers are not CPU-domain tagged)
+    // and the sound core's FRAME-heap card state, waking waiters
+    // rather than polling them inline; no foreign tagged heap,
+    // private slot or confined BPF window, and sleeping is between
+    // polls, so the per-poll scope never spans it. The deferred and
+    // retry probes above run the same bring-up in the same domain.
     match dev.irq_vector {
         Some(vector) => {
-            narf_interrupts::irq_thread::spawn_irq_thread(vector, streams);
+            narf_interrupts::irq_thread::spawn_irq_thread_in_domain(
+                vector,
+                streams,
+                narf_lib::id::DomainId::DRIVER_3,
+            );
         }
         None => {
-            narf_scheduler::spawn(streams);
+            narf_scheduler::spawn_in_domain(streams, narf_lib::id::DomainId::DRIVER_3);
         }
     }
     // The jack service is the bottom half of the controller's interrupt
@@ -3104,14 +3141,21 @@ fn register_controller(device: &BusDevice, dev: IntelHda) -> Result<(), narf_bus
     let jacks = jack_service(Arc::downgrade(&dev));
     match dev.irq_vector {
         Some(vector) => {
-            narf_interrupts::irq_thread::spawn_irq_thread(vector, jacks);
+            narf_interrupts::irq_thread::spawn_irq_thread_in_domain(
+                vector,
+                jacks,
+                narf_lib::id::DomainId::DRIVER_3,
+            );
         }
         None => {
-            narf_scheduler::spawn(jacks);
+            narf_scheduler::spawn_in_domain(jacks, narf_lib::id::DomainId::DRIVER_3);
         }
     }
     // Runtime PM: park the controller `power_save` after the last PCM closed.
-    narf_scheduler::spawn(autosuspend_service(Arc::downgrade(&dev)));
+    narf_scheduler::spawn_in_domain(
+        autosuspend_service(Arc::downgrade(&dev)),
+        narf_lib::id::DomainId::DRIVER_3,
+    );
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: "hda".into(),
         kind: narf_drivers::BoundKind::Audio,

@@ -1639,9 +1639,10 @@ impl Device {
                 ),
             };
             for (bytes, meta) in &output {
-                if let (Some(rx), Ok(memory)) =
-                    (&mut state.receive, super::runtime::dma_alloc(bytes.len()))
-                {
+                if let (Some(rx), Ok(memory)) = (
+                    &mut state.receive,
+                    super::runtime::staging_alloc(bytes.len()),
+                ) {
                     let mut frame = Frame::new(memory, bytes.len() as u32);
                     frame.payload_mut().copy_from_slice(bytes);
                     frame.set_rx_meta(*meta);
@@ -1789,7 +1790,7 @@ impl Device {
         super::mei::tx_copy(self.mac, bytes);
         let authority = self.fence.lock().clone().ok_or(())?;
         let result = (|| {
-            let memory = super::runtime::dma_alloc(bytes.len())?;
+            let memory = super::runtime::staging_alloc(bytes.len())?;
             let mut frame = Frame::new(memory, bytes.len() as u32);
             frame.payload_mut().copy_from_slice(bytes);
             frame.set_tx_meta(narf_net::TxMeta {

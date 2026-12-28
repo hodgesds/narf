@@ -22,8 +22,9 @@
 //! a third that is merged into one makes them adjacent nor when one is inserted
 //! next to the other. There are no zoned disks, so no zone locking.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use crate::tcb_map::TcbMap;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbDeque;
 
 mod tests;
 
@@ -131,9 +132,9 @@ struct Waiting {
 /// `struct dd_per_prio`, one direction of it.
 struct Queue<T> {
     /// `sort_list`.
-    sorted: BTreeMap<Key, T>,
+    sorted: TcbMap<Key, T>,
     /// `fifo_list`, by arrival number.
-    fifo: BTreeMap<u64, Waiting>,
+    fifo: TcbMap<u64, Waiting>,
     /// Sector of the request last dispatched.
     latest: u64,
 }
@@ -141,8 +142,8 @@ struct Queue<T> {
 impl<T> Default for Queue<T> {
     fn default() -> Self {
         Self {
-            sorted: BTreeMap::new(),
-            fifo: BTreeMap::new(),
+            sorted: TcbMap::new(),
+            fifo: TcbMap::new(),
             latest: 0,
         }
     }
@@ -152,8 +153,8 @@ impl<T> Queue<T> {
     /// `deadline_next_request`: the first at or after the last one.
     fn next(&self) -> Option<Key> {
         self.sorted
-            .range((self.latest, 0)..)
-            .next()
+            .range_from(&(self.latest, 0))
+            .first()
             .map(|(k, _)| *k)
     }
 
@@ -205,7 +206,7 @@ struct Place {
 pub(crate) struct Deadline<T> {
     classes: [Class<T>; 3],
     /// Requests that go before all others (`dd->dispatch`).
-    head: VecDeque<(Prio, T)>,
+    head: TcbDeque<(Prio, T)>,
     /// The latest time told, in milliseconds.
     clock: u64,
     last_dir: Dir,
@@ -242,7 +243,7 @@ impl<T> Deadline<T> {
     pub(crate) fn new() -> Self {
         Self {
             classes: [Class::default(), Class::default(), Class::default()],
-            head: VecDeque::new(),
+            head: TcbDeque::new(),
             clock: 0,
             last_dir: Dir::Write,
             batching: 0,
@@ -368,8 +369,9 @@ impl<T> Deadline<T> {
             let queue = self.queue(prio, Dir::Write);
             queue.fifo.clear();
             let sorted = core::mem::take(&mut queue.sorted);
-            self.head
-                .extend(sorted.into_values().map(|item| (prio, item)));
+            for item in sorted.into_values() {
+                self.head.push_back((prio, item));
+            }
         }
     }
 
@@ -402,17 +404,13 @@ impl<T> Deadline<T> {
         if !simple {
             // The one before it (`elv_rqhash_find`) and the one after it
             // (`dd_request_merge`).
-            candidates[1] = queue
-                .sorted
-                .range(..(sector, 0))
-                .next_back()
-                .map(|(k, _)| *k);
+            candidates[1] = queue.sorted.range_to(&(sector, 0)).last().map(|(k, _)| *k);
             if front_merges {
                 let end = sector.saturating_add(sectors);
                 candidates[2] = queue
                     .sorted
-                    .range((end, 0)..)
-                    .next()
+                    .range_from(&(end, 0))
+                    .first()
                     .map(|(k, _)| *k)
                     .filter(|k| k.0 == end);
             }
@@ -542,8 +540,21 @@ impl<T> Deadline<T> {
 
     /// Withdraw the request `is` tells, which then is [`Self::completed`].
     pub(crate) fn withdraw(&mut self, is: impl Fn(&T) -> bool) -> Option<T> {
-        if let Some(at) = self.head.iter().position(|(_, item)| is(item)) {
-            let (prio, item) = self.head.remove(at)?;
+        let at = self.head.iter().position(|(_, item)| is(item));
+        if let Some(at) = at {
+            let mut taken = None;
+            let mut index = 0;
+            let mut kept = TcbDeque::new();
+            while let Some(entry) = self.head.pop_front() {
+                if index == at {
+                    taken = Some(entry);
+                } else {
+                    kept.push_back(entry);
+                }
+                index += 1;
+            }
+            self.head = kept;
+            let (prio, item) = taken?;
             self.count_out(prio);
             return Some(item);
         }
@@ -580,7 +591,8 @@ impl<T> Deadline<T> {
             .map(|((_, seq), item)| (seq, item))
             .collect();
         all.sort_by_key(|(seq, _)| *seq);
-        let head = self.head.into_iter().map(|(_, item)| item);
+        let mut head_deque = self.head;
+        let head = core::iter::from_fn(move || head_deque.pop_front()).map(|(_, item)| item);
         head.chain(all.into_iter().map(|(_, item)| item)).collect()
     }
 }

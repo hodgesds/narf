@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! `narf_io` for the module: frame buffers and coherent DMA.
 //!
@@ -200,6 +201,11 @@ pub fn alloc_coherent_masked(
             generation,
         },
     })
+}
+
+/// CPU-only packet storage; the module network bridge copies bytes.
+pub fn alloc_staging(len: usize, _domain: DomainId) -> Result<DmaBuffer, NoMemory> {
+    heap(len)
 }
 
 /// `narf_io::alloc_coherent`: `len` zeroed bytes (at least one). Heap on

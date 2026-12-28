@@ -10,21 +10,22 @@
 //! and the banner has to say why. The refused mount usually returned an
 //! error and left no instance to ask, so each gate records its line here.
 
+use crate::tcb_map::ArenaString;
 use alloc::string::String;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-static LAST: IrqSafeSpinLock<Option<String>> = IrqSafeSpinLock::new(None);
+static LAST: IrqSafeSpinLock<Option<ArenaString>> = IrqSafeSpinLock::new(None);
 
 /// Remember `line`, the gate's full log line (it names the filesystem and
 /// the reason).
 pub fn record(line: &str) {
-    *LAST.lock() = Some(String::from(line));
+    *LAST.lock() = Some(ArenaString::copy_from_str(line));
 }
 
 /// The most recent refusal line, if any.
 pub fn last() -> Option<String> {
-    LAST.lock().clone()
+    LAST.lock().as_ref().map(|s| String::from(s.as_str()))
 }
 
 #[doc(hidden)]

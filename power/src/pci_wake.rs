@@ -23,14 +23,15 @@ use narf_bus::pci::pme::{self, PmeError, WakeState};
 use narf_bus::registry::BusDeviceCap;
 use narf_capabilities::{Cap, CapError, CapOp, Grant, Read, Write};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 use crate::Power;
 
 pub(super) static AUTHORITY: IrqSafeSpinLock<Option<Cap<Power, Grant>>> =
     IrqSafeSpinLock::new(None);
-static QUARANTINED: IrqSafeSpinLock<Vec<Owned>> = IrqSafeSpinLock::new(Vec::new());
+static QUARANTINED: IrqSafeSpinLock<TcbVec<Owned>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Armed owners retained for an S5 wake ([`PciWake::keep_armed_through_poweroff`]).
-static POWEROFF_ARMED: IrqSafeSpinLock<Vec<Owned>> = IrqSafeSpinLock::new(Vec::new());
+static POWEROFF_ARMED: IrqSafeSpinLock<TcbVec<Owned>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Number of wake routes kept armed for power-off.
 pub fn poweroff_armed_count() -> usize {
@@ -97,8 +98,8 @@ impl SleepState {
 
 #[derive(Clone, Debug)]
 struct Route {
-    path: String,
-    endpoint_path: Option<String>,
+    path: TcbString,
+    endpoint_path: Option<TcbString>,
     gpe: u32,
     deepest_sleep: u8,
 }
@@ -361,8 +362,11 @@ fn discover_route(
             return Err(WakeError::Unsupported);
         }
         return Ok(Route {
-            path,
-            endpoint_path: matched.exact_endpoint,
+            path: TcbString::copy_from_str(&path),
+            endpoint_path: matched
+                .exact_endpoint
+                .as_deref()
+                .map(TcbString::copy_from_str),
             gpe: *gpe as u32,
             deepest_sleep: *deepest as u8,
         });

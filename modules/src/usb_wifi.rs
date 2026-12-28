@@ -25,7 +25,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 /// Live pollers: `(owner, token, id)`. A later spawn for the same device
 /// replaces the entry, which the earlier loop notices before its next run.
-static POLLERS: IrqSafeSpinLock<Vec<(u64, u64, u64)>> = IrqSafeSpinLock::new(Vec::new());
+static POLLERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, u64, u64)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Most concurrent USB pollers (one per bound USB function).
@@ -93,12 +94,13 @@ pub fn spawn_poller(
 struct UsbNetif {
     owner: u64,
     token: u64,
-    name: String,
+    name: narf_lib::tcb_arena::TcbString,
     ifindex: u32,
     tx_callback: narf_bus::ModuleTxCtxFn,
 }
 
-static NETIFS: IrqSafeSpinLock<Vec<UsbNetif>> = IrqSafeSpinLock::new(Vec::new());
+static NETIFS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<UsbNetif>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `narf_usb_netif_register_with_context`: register `wlan%d` for the USB
 /// function `token` of module `owner`.
@@ -131,7 +133,7 @@ pub fn netif_register(
     netifs.push(UsbNetif {
         owner,
         token,
-        name,
+        name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
         ifindex,
         tx_callback,
     });
@@ -221,7 +223,7 @@ pub fn netif_set_ipv4(
 /// A device context went away (the module-context-retired hook): withdraw
 /// its interface and stop its poller.
 pub fn retire_token(owner: u64, token: u64) {
-    let gone: Vec<UsbNetif> = {
+    let gone: narf_lib::tcb_arena::TcbVec<UsbNetif> = {
         let mut netifs = NETIFS.lock();
         let (gone, kept) = core::mem::take(&mut *netifs)
             .into_iter()

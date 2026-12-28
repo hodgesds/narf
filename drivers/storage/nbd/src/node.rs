@@ -70,34 +70,55 @@ impl NbdFile {
 
 impl FileOps for NbdFile {
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { self.block_file().read(offset, buf).await })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Box::pin(async move { self.block_file().read(offset, buf).await }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { self.block_file().write(offset, buf).await })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Box::pin(async move { self.block_file().write(offset, buf).await }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn fsync<'a>(&'a self, datasync: bool) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.block_file().fsync(datasync).await })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Box::pin(async move { self.block_file().fsync(datasync).await }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         self.block_file().stat()
     }
 
     fn owners(&self) -> (u32, u32) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         self.block_file().owners()
     }
 
     fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.block_file().set_owners(uid, gid).await })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Box::pin(async move { self.block_file().set_owners(uid, gid).await }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.block_file().set_perms(perms).await })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Box::pin(async move { self.block_file().set_perms(perms).await }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         let (major, minor) = device::device_number(self.device.name).unwrap_or((device::MAJOR, 0));
         linux_makedev(major, minor)
     }
@@ -107,14 +128,20 @@ impl FileOps for NbdFile {
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         self.block_file().ino()
     }
 
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT
     }
 
     fn can_poll(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         true
     }
 
@@ -125,6 +152,10 @@ impl FileOps for NbdFile {
         })))
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -133,7 +164,7 @@ impl FileOps for NbdFile {
     ) -> FsFuture<'a, u64> {
         Box::pin(async move {
             if cmd >> 8 & 0xff != 0xab {
-                return self.block_file().ioctl_user(cmd, arg, context).await;
+                return self.block_file().ioctl_user_scoped(cmd, arg, context).await;
             }
             let opened = self.opened.as_ref().ok_or(FsError::NoDeviceAddress)?;
             self.device.ioctl(&opened.config, cmd, arg, context).await

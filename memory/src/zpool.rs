@@ -20,6 +20,8 @@
 use alloc::vec::Vec;
 use core::mem::size_of;
 
+use narf_lib::tcb_arena::TcbVec;
+
 use crate::compress::{self, CompressError};
 
 /// 4 KiB — the only page size the pool understands.
@@ -70,7 +72,7 @@ pub struct ZpoolStats {
 /// One slot. `None` means the slot was freed and is on the free-list.
 #[derive(Debug)]
 enum ZpoolSlot {
-    Live { data: Vec<u8>, raw_len: u32 },
+    Live { data: TcbVec<u8>, raw_len: u32 },
     Free(Option<u32>), // next-free index, or None for end of list
 }
 
@@ -85,7 +87,7 @@ const _: () = assert!(ZPOOL_SLOTS_PER_CHUNK > 0);
 /// `CompressedRamDisk` consumer wraps this in an `IrqSafeSpinLock`.
 #[derive(Debug)]
 pub struct Zpool {
-    slot_chunks: Vec<Vec<ZpoolSlot>>,
+    slot_chunks: TcbVec<TcbVec<ZpoolSlot>>,
     slot_count: usize,
     free_head: Option<u32>,
     stats: ZpoolStats,
@@ -101,7 +103,7 @@ impl Zpool {
     /// Empty pool. Doesn't pre-allocate any slots.
     pub const fn new() -> Self {
         Self {
-            slot_chunks: Vec::new(),
+            slot_chunks: TcbVec::new(),
             slot_count: 0,
             free_head: None,
             stats: ZpoolStats {
@@ -143,13 +145,11 @@ impl Zpool {
         let index = self.slot_count;
         let chunk_index = index / ZPOOL_SLOTS_PER_CHUNK;
         if chunk_index == self.slot_chunks.len() {
-            self.slot_chunks
-                .try_reserve(1)
-                .map_err(|_| ZpoolError::OutOfMemory)?;
-            let mut chunk = Vec::new();
-            chunk
-                .try_reserve_exact(ZPOOL_SLOTS_PER_CHUNK)
-                .map_err(|_| ZpoolError::OutOfMemory)?;
+            // TcbVec reserve is infallible (panics on OOM, like
+            // `Vec::push`); the fallible pre-check is gone.
+            self.slot_chunks.reserve(1);
+            let mut chunk = TcbVec::new();
+            chunk.reserve(ZPOOL_SLOTS_PER_CHUNK);
             self.slot_chunks.push(chunk);
         }
         let chunk = &mut self.slot_chunks[chunk_index];
@@ -192,9 +192,8 @@ impl Zpool {
             // codec can grow new error kinds without breaking us.
             Err(_) => return Err(ZpoolError::OutOfMemory),
         };
-        let mut data = Vec::new();
-        data.try_reserve_exact(n)
-            .map_err(|_| ZpoolError::OutOfMemory)?;
+        let mut data = TcbVec::new();
+        data.reserve(n);
         data.extend_from_slice(&scratch[..n]);
 
         let slot = ZpoolSlot::Live {

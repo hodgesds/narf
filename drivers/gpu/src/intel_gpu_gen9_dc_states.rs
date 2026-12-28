@@ -172,7 +172,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::intel_gpu_aux::MmioWindow;
 use crate::intel_gpu_dc_states::{
@@ -1781,11 +1781,11 @@ pub fn boot_if_requested<M: MmioWindow + ?Sized>(
 struct Gen9Service {
     window: crate::intel_gpu_gt_hw::AuthorizedWindow,
     bar: narf_bus::MmioRegion,
-    core: IrqSafeSpinLock<Gen9DcCore>,
+    core: SharedRegistryLock<Gen9DcCore>,
     arming: AtomicBool,
 }
 
-static SERVICE: IrqSafeSpinLock<Option<Arc<Gen9Service>>> = IrqSafeSpinLock::new(None);
+static SERVICE: SharedRegistryLock<Option<Arc<Gen9Service>>> = SharedRegistryLock::new(None);
 
 fn service() -> Option<Arc<Gen9Service>> {
     SERVICE.lock().clone()
@@ -1991,7 +1991,8 @@ fn schedule_arm(service: &Arc<Gen9Service>) {
         return;
     }
     let service = service.clone();
-    let _ = narf_scheduler::spawn(arm_task(service));
+    // DRIVER_2: as the Xe DC arm task — display window, scalars.
+    let _ = narf_scheduler::spawn_in_domain(arm_task(service), narf_lib::id::DomainId::DRIVER_2);
 }
 
 async fn arm_task(service: Arc<Gen9Service>) {
@@ -2054,7 +2055,7 @@ pub(crate) fn install(
     *slot = Some(Arc::new(Gen9Service {
         window,
         bar,
-        core: IrqSafeSpinLock::new(core),
+        core: SharedRegistryLock::new(core),
         arming: AtomicBool::new(false),
     }));
     drop(slot);

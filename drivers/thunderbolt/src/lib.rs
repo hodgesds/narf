@@ -97,7 +97,7 @@ narf_driver! {
         license: "GPL-2.0-or-later",
         author: "narf",
         description: "USB4/Thunderbolt NHI host controller",
-        target_domain: "scratch",
+        target_domain: "host",
         required_caps: "BusDevice:Write,DmaBuffer:Write",
     },
     register: do_register,

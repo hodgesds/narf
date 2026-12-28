@@ -126,7 +126,7 @@ pub(crate) const AUX_LOG: u64 = 1 << 40;
 pub(crate) const PANEL_LOG: u64 = 1 << 41;
 #[derive(Clone, Debug)]
 pub(crate) struct MockPlatform(
-    Arc<IrqSafeSpinLock<Hardware>>,
+    Arc<SharedRegistryLock<Hardware>>,
     Arc<AtomicBool>,
     bool,
     Option<crate::intel_gpu_gt::Gen12Platform>,
@@ -134,7 +134,7 @@ pub(crate) struct MockPlatform(
 impl MockPlatform {
     pub(crate) fn new() -> Self {
         let platform = Self(
-            Arc::new(IrqSafeSpinLock::new(Hardware {
+            Arc::new(SharedRegistryLock::new(Hardware {
                 ggtt_key: NEXT_GGTT_KEY.fetch_add(1, Ordering::Relaxed),
                 regs: [
                     (0x70180, 0x84000000),
@@ -1392,10 +1392,13 @@ pub(crate) fn complete<F: Future>(future: F) -> F::Output {
     }
     panic!("native KMS conversation did not finish");
 }
-pub(crate) fn object(wc: bool) -> Result<Arc<GemObject>, FsError> {
+pub(crate) fn object(wc: bool) -> Result<narf_lib::tcb_arena::TcbArc<GemObject>, FsError> {
     object_sized(wc, 8192)
 }
-pub(crate) fn object_sized(wc: bool, size: u64) -> Result<Arc<GemObject>, FsError> {
+pub(crate) fn object_sized(
+    wc: bool,
+    size: u64,
+) -> Result<narf_lib::tcb_arena::TcbArc<GemObject>, FsError> {
     use crate::intel_gpu_gem::{GemState, Placement};
     let gem = GemState::new();
     let handle = gem.create_placed(

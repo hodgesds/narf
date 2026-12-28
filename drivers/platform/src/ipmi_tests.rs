@@ -8,7 +8,6 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -163,7 +162,7 @@ fn check(ok: bool, what: &'static str) -> Result<(), &'static str> {
 
 fn region() -> OpRegionInfo {
     OpRegionInfo {
-        path: String::from("\\_SB.BMC0.IPMR"),
+        path: narf_lib::tcb_arena::TcbString::copy_from_str("\\_SB.BMC0.IPMR"),
         space: RegionSpace::Ipmi,
         offset: 0,
         length: 0x10000,

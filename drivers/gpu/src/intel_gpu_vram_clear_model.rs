@@ -8,7 +8,7 @@
 use crate::intel_gpu_gt::GtPlatform;
 use alloc::vec::Vec;
 use core::ops::Range;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 struct Model {
     range: Range<u64>,
@@ -18,7 +18,7 @@ struct Model {
     metadata: Vec<u8>,
     clears: Vec<Range<u64>>,
 }
-static MODEL: IrqSafeSpinLock<Option<Model>> = IrqSafeSpinLock::new(None);
+static MODEL: SharedRegistryLock<Option<Model>> = SharedRegistryLock::new(None);
 pub(crate) fn fixture_seed(base: u64, size: u64, cpu: u64) {
     assert_eq!((base | size) & 65535, 0);
     let old = MODEL.lock().replace(Model {

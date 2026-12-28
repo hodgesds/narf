@@ -532,8 +532,8 @@ impl<E: AhbEnv> LiveAhb<E> {
         // 10_872 bytes on main). Holding `Box`es keeps the future's state
         // and the poll's by-value moves pointer-sized; behaviour is
         // unchanged.
-        let mut core = match Ath11kCore::new(hif, w, cfg) {
-            Ok(c) => Box::new(c),
+        let mut core = match Ath11kCore::new_boxed(hif, w, cfg) {
+            Ok(c) => c,
             Err((e, hif, _w)) => {
                 self.hif = Some(hif);
                 self.failure = Some(e);
