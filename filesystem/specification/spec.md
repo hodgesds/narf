@@ -1806,7 +1806,14 @@ ioctl retained — read/write, poll/readiness, mmap
 validate/backing/fault, flush/fsync, release — enter the same
 instance domain at the implementation entry (`enter_instance` /
 `scope_future`); a FRAME file's retained state is shared-heap and
-FRAME-reachable from every scope. The census in
+FRAME-reachable from every scope. What the caller keeps leaves the
+domain as shared memory: the file (`shared_file`), a mapping's frame
+list and owner (`shared_mmap_backing`, `shared_lifetime`, and
+`driver_lifetime` for the owner in `mmap_published`), and a returned
+buffer (`shared_vec`, an error and no panic when there is no memory).
+What the file keeps goes into one `InstanceOwned`, which is dropped in
+the instance domain. A `Drop` body cannot do that: the fields of a file
+are dropped after it, when its scope has ended. The census in
 `docs/BUILTIN_DOMAIN_SCOPING.md` ends at zero undeclared. See
 `filesystem/src/ioctl_domain.rs`.
 `caller_file(fd: i32) -> Result<Arc<dyn FileOps>, FsError>` is the lookup for a
