@@ -1010,7 +1010,7 @@ fn dump_nsid(d: &mut Dump<'_>) -> Result<(), i32> {
 const IFINFOMSG_LEN: usize = 16;
 const IFLA_MASTER: usize = 10;
 const IFLA_LINKINFO: usize = 18;
-const IFLA_EXT_MASK: usize = 29;
+pub(super) const IFLA_EXT_MASK: usize = 29;
 const IFLA_TARGET_NETNSID: usize = 46;
 
 /// Nonzero `__ifi_pad`, `ifi_type`, `ifi_flags`, or `ifi_change`.
@@ -1071,6 +1071,7 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
     let mut flags = 0;
     let mut master_idx = 0i32;
     let mut kind_ops: Option<&'static str> = None;
+    let mut ext_mask = 0;
     match valid_dump_ifinfo_req(d) {
         Err(err) if d.strict => return Err(err),
         Err(_) => {} // non-strict: `goto walk_entries`
@@ -1084,7 +1085,7 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
                             return Err(err);
                         }
                     }
-                    IFLA_EXT_MASK => {}
+                    IFLA_EXT_MASK => ext_mask = attr_u32(d.req, attr),
                     IFLA_MASTER => master_idx = attr_u32(d.req, attr) as i32,
                     // `linkinfo_to_kind_ops`: a registered kind filters the
                     // dump to its devices; an unknown one does not filter.
@@ -1131,7 +1132,7 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
         if kind_ops.is_some_and(|kind| link.kind != Some(kind)) {
             return Ok(());
         }
-        let message = build_newlink(&link, d.seq, 0, d.net_admin);
+        let message = build_newlink(&link, d.seq, 0, d.net_admin, ext_mask);
         d.push_target(message, flags, IFLA_TARGET_NETNSID)
     });
     // A pass holds no lock over all devices: what changed meanwhile marks the

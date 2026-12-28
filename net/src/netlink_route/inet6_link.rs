@@ -14,7 +14,7 @@ use narf_lib::sysctl::neigh6;
 use super::{
     enumerate_in, find_nla, frame_message, link_ops, multicast, push_rtattr, LinkInfo, AF_INET6,
     EINVAL, IFF_LOWER_UP, IFF_RUNNING, IFF_UP, IFLA_ADDRESS, IFLA_IFNAME, IFLA_LINK, IFLA_MTU,
-    IFLA_OPERSTATE, IFLA_PROTINFO, IF_OPER_DOWN, IF_OPER_UP, RTM_NEWLINK,
+    IFLA_OPERSTATE, IFLA_PROTINFO, IF_OPER_DOWN, IF_OPER_UP, RTEXT_FILTER_SKIP_STATS, RTM_NEWLINK,
 };
 use crate::ipv6::conf;
 
@@ -32,8 +32,9 @@ const IPV6_IFINFO_GROUP: u32 = 1 << (12 - 1);
 /// `RTNLGRP_IPV6_PREFIX`.
 const IPV6_PREFIX_GROUP: u32 = 1 << (18 - 1);
 
-/// `inet6_fill_ifla6_attrs` for the device `name`, empty if it has no IPv6.
-pub(super) fn fill_attrs(net_ns_id: u64, name: &str) -> Vec<u8> {
+/// `inet6_fill_ifla6_attrs` for the device `name`, empty if it has no IPv6. The statistics
+/// are left out if `ext_mask`, `IFLA_EXT_MASK` of the request, says so.
+pub(super) fn fill_attrs(net_ns_id: u64, name: &str, ext_mask: u32) -> Vec<u8> {
     let mut out = Vec::new();
     if !conf::is_there(net_ns_id, name) {
         return out;
@@ -56,13 +57,15 @@ pub(super) fn fill_attrs(net_ns_id: u64, name: &str) -> Vec<u8> {
     let values = sysctl::devconf(net_ns_id, name);
     let values: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
     push_rtattr(&mut out, IFLA_INET6_CONF, &values);
-    let (ip, icmp) = crate::ipv6::mib::link_stats(net_ns_id, name);
-    for (kind, stats) in [
-        (IFLA_INET6_STATS, &ip[..]),
-        (IFLA_INET6_ICMP6STATS, &icmp[..]),
-    ] {
-        let raw: Vec<u8> = stats.iter().flat_map(|n| n.to_ne_bytes()).collect();
-        push_rtattr(&mut out, kind, &raw);
+    if ext_mask & RTEXT_FILTER_SKIP_STATS == 0 {
+        let (ip, icmp) = crate::ipv6::mib::link_stats(net_ns_id, name);
+        for (kind, stats) in [
+            (IFLA_INET6_STATS, &ip[..]),
+            (IFLA_INET6_ICMP6STATS, &icmp[..]),
+        ] {
+            let raw: Vec<u8> = stats.iter().flat_map(|n| n.to_ne_bytes()).collect();
+            push_rtattr(&mut out, kind, &raw);
+        }
     }
     push_rtattr(&mut out, IFLA_INET6_TOKEN, &dev.token);
     let mode = sysctl::device_in(net_ns_id, name, sysctl::Key::AddrGenMode);
@@ -98,7 +101,7 @@ pub(super) fn fill_ifinfo(link: &LinkInfo, seq: u32, flags: u16) -> Vec<u8> {
     let up = link.flags & IFF_UP != 0 && link.carrier;
     let state = if up { IF_OPER_UP } else { IF_OPER_DOWN };
     push_rtattr(&mut body, IFLA_OPERSTATE, &[state]);
-    let attrs = fill_attrs(link.nets.0, &link.name);
+    let attrs = fill_attrs(link.nets.0, &link.name, 0);
     push_rtattr(&mut body, IFLA_PROTINFO, &attrs);
     frame_message(RTM_NEWLINK, flags, seq, 0, &body)
 }

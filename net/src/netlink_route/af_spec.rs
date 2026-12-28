@@ -35,8 +35,8 @@ fn nested(mut raw: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
 }
 
 /// `rtnl_fill_link_af`: the payload of `IFLA_AF_SPEC`, a nest for each family that the
-/// device has.
-pub(super) fn fill(link: &LinkInfo) -> Vec<u8> {
+/// device has. `ext_mask` is `IFLA_EXT_MASK` of the request.
+pub(super) fn fill(link: &LinkInfo, ext_mask: u32) -> Vec<u8> {
     let (net_ns_id, name) = (link.nets.0, link.name.as_str());
     let mut out = Vec::new();
     // `inet_fill_link_af`.
@@ -47,7 +47,7 @@ pub(super) fn fill(link: &LinkInfo) -> Vec<u8> {
         push_rtattr(&mut inet, IFLA_INET_CONF, &values);
         push_rtattr(&mut out, INET, &inet);
     }
-    let inet6 = inet6_link::fill_attrs(net_ns_id, name);
+    let inet6 = inet6_link::fill_attrs(net_ns_id, name, ext_mask);
     if !inet6.is_empty() {
         push_rtattr(&mut out, INET6, &inet6);
     }

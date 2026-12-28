@@ -426,7 +426,7 @@ pub(crate) fn process_fragment_in(
         // `inet_frag_find`: over the threshold nothing is looked up or
         // created.
         if frags.mem > high_thresh {
-            None
+            Err(None)
         } else {
             if let crate::tcb_map::Entry::Vacant(slot) = frags.queues.entry(key) {
                 let deadline_ns =
@@ -460,11 +460,20 @@ pub(crate) fn process_fragment_in(
     if let Some(deadline_ns) = started {
         crate::ipv6::timer::arm_at(deadline_ns);
     }
+    let done = done.unwrap_or_else(|more| {
+        let counters = mib::of(net_ns_id, fragment.iface);
+        counters.ip(Ip6::ReasmFails, 1);
+        if let Some(more) = more {
+            counters.ip(more, 1);
+        }
+        None
+    });
     (done, expired)
 }
 
 /// `ip6_frag_queue`: enter `fragment`, the bytes `offset..end` of the
-/// datagram `key`, and take the datagram when that completes it.
+/// datagram `key`, and take the datagram when that completes it. The error is what a
+/// datagram counts that is given up beside [`Ip6::ReasmFails`], if anything.
 fn queue_fragment(
     frags: &mut Frags6,
     key: &FragKey,
@@ -473,8 +482,10 @@ fn queue_fragment(
     offset: usize,
     end: usize,
     more: bool,
-) -> Option<ReassembledCsum> {
-    let buf = frags.queues.get_mut(key)?;
+) -> Result<Option<ReassembledCsum>, Option<Ip6>> {
+    let Some(buf) = frags.queues.get_mut(key) else {
+        return Err(None);
+    };
     // A last fragment that disagrees with an earlier one about where the
     // datagram ends or ends before data already here, a piece reaching past
     // a known end, and an empty one cannot belong to one consistent datagram.
@@ -485,16 +496,16 @@ fn queue_fragment(
     };
     if inconsistent || end == offset {
         frags.remove(key);
-        return None;
+        return Err(None);
     }
     match crate::ip_fragment::queue_insert(&mut buf.runs, offset, end, fragment.payload) {
         crate::ip_fragment::Insert::Ok => {}
-        crate::ip_fragment::Insert::Dup => return None,
+        crate::ip_fragment::Insert::Dup => return Ok(None),
         // RFC 5722 / RFC 8200 §4.5: overlapping fragments abandon the whole
         // reassembly.
         crate::ip_fragment::Insert::Overlap => {
             frags.remove(key);
-            return None;
+            return Err(Some(Ip6::ReasmOverlaps));
         }
     }
     buf.last_in |= !more;
@@ -518,14 +529,16 @@ fn queue_fragment(
     buf.mem += charge;
     frags.mem += charge;
     if !(buf.first_in && buf.last_in && buf.meat == buf.len) {
-        return None;
+        return Ok(None);
     }
-    let buf = frags.remove(key)?;
+    let Some(buf) = frags.remove(key) else {
+        return Err(None);
+    };
     let mut assembled = Vec::with_capacity(buf.len);
     for run in buf.runs.values() {
         assembled.extend_from_slice(run);
     }
-    Some((buf.nh, assembled, !buf.csum_none))
+    Ok(Some((buf.nh, assembled, !buf.csum_none)))
 }
 
 /// `ip6_frag_expire`: abandon every reassembly that has not completed in time and
@@ -2675,7 +2688,7 @@ pub fn send_icmp6_error_in(
     // and before any frame is built or queued so a limited error costs
     // nothing.
     if !icmp_limit::allows(net_ns_id, kind.icmp_type(), &dst_ip) {
-        mib::of(net_ns_id, iface_name).icmp(Icmp6::OutRateLimitHost);
+        mib::of(net_ns_id, iface_name).limited();
         return Err(Icmp6SendError::RateLimited);
     }
     if net6::is_rate_limited(net_ns_id, kind.icmp_type())
@@ -3437,7 +3450,7 @@ fn handle_icmp6(
                 return true;
             };
             if !icmp_limit::allows(net_ns_id, ICMPV6_ECHO_REPLY, &src_ip) {
-                counters.icmp(Icmp6::OutRateLimitHost);
+                counters.limited();
                 return true;
             }
             // The reply has the traffic class of the request, and its label if

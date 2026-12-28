@@ -537,6 +537,22 @@ fn link_messages_have_and_set_ipv6() -> TestResult {
         if values.len() != 4 * sysctl::DEVCONF_MAX || values[12..16] != 1i32.to_ne_bytes() {
             return Err("the link message has not the settings of the device");
         }
+        // IFLA_EXT_MASK, RTEXT_FILTER_SKIP_STATS.
+        let brief = nest(29, &8u32.to_ne_bytes());
+        let brief = rt::build_dump_in(0, &request(rt::RTM_GETLINK, &brief));
+        let spec = |answer: &[Vec<u8>]| attr(answer.first()?, 16, IFLA_AF_SPEC).map(<[u8]>::len);
+        let stats = |answer: &[Vec<u8>]| {
+            let link = answer.first();
+            link.is_some_and(|link| attr(link, 16, rt::IFLA_STATS64).is_some())
+        };
+        if !stats(&link) || shown(3).is_none() || shown(6).is_none() {
+            return Err("a link message has no statistics");
+        }
+        // Those of IPv6: 38 and 7 numbers.
+        let without = spec(&link).map(|len| len - 2 * 4 - (38 + 7) * 8);
+        if stats(&brief) || spec(&brief).is_none() || spec(&brief) != without {
+            return Err("a link message has statistics that the reader does not want");
+        }
         let pio = ndp::RaPrefix {
             prefix: global(2, 0),
             prefix_len: 64,
@@ -1247,6 +1263,13 @@ fn packets_are_counted_for_their_device() -> TestResult {
                 if expected.iter().any(|(name, n)| count(name) != Some(*n)) {
                     return Err("a packet was not counted, or not for its device");
                 }
+                // Messages are limited for the whole namespace, and there is no UDP-Lite.
+                if count("Icmp6OutRateLimitHost").is_some() == device.is_some()
+                    || text.contains("UdpLite6")
+                    || text.contains("ReasmOverlaps")
+                {
+                    return Err("a file has a line that is not its own");
+                }
                 let has_index = count("ifIndex").is_some();
                 if has_index != device.is_some() || count("Udp6NoPorts").is_some() == has_index {
                     return Err("a file has not the lines that it should have");
@@ -1260,6 +1283,59 @@ fn packets_are_counted_for_their_device() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_conf", packets_are_counted_for_their_device);
+
+/// `__snmp6_fill_stats64`: a link message has the counters by `IPSTATS_MIB_*`, among them
+/// one of overlapping fragments, which the files do not have.
+fn link_messages_have_the_counters_in_order() -> TestResult {
+    use crate::ipv6::mib::{self, Icmp6, Ip6};
+    with_wire("v6conf-ord", |name| {
+        iface::set_link_state(name, true);
+        let counters = mib::of(0, name);
+        // Each as often as its place says.
+        for (place, what) in [
+            (1, Ip6::InReceives),
+            (4, Ip6::InNoECTPkts),
+            (8, Ip6::OutRequests),
+            (9, Ip6::OutTransmits),
+            (11, Ip6::OutForwDatagrams),
+            (12, Ip6::InHdrErrors),
+            (20, Ip6::OutNoRoutes),
+            (24, Ip6::ReasmFails),
+            (29, Ip6::OutMcastPkts),
+            (32, Ip6::InMcastOctets),
+            (35, Ip6::OutBcastOctets),
+        ] {
+            counters.ip(what, 1000 + place);
+        }
+        counters.icmp(Icmp6::OutErrors);
+        let piece = |offset: u16, more: u16, payload: &[u8]| {
+            let mut packet = alloc::vec![0x60, 0, 0, 0, 0, 8 + payload.len() as u8, 44, 64];
+            packet.extend_from_slice(&link_local(9));
+            packet.extend_from_slice(&addrs::ALL_NODES_MULTICAST);
+            packet.extend_from_slice(&[17, 0]);
+            packet.extend_from_slice(&(offset | more).to_be_bytes());
+            packet.extend_from_slice(&[0x76, 0x36, 0, 1]);
+            packet.extend_from_slice(payload);
+            packet
+        };
+        for packet in [piece(8, 1, &[0; 16]), piece(16, 1, &[0; 16])] {
+            let _ = crate::ipv6_stack::rx_frame_csum(0, name, &packet, false);
+        }
+        let (ip, icmp) = mib::link_stats(0, name);
+        if ip[0] != 38 || icmp[0] != 7 || icmp[4] != 1 || icmp[6] != 0 {
+            return Err("the lengths, or the counters of ICMPv6, are not where they should be");
+        }
+        let own = [4, 8, 9, 11, 12, 20, 24, 29, 32, 35].map(|place| ip[place] / 1000);
+        if own != [1; 10] || ip[11] != 1011 || ip[20] != 1020 {
+            return Err("a counter is not in its place");
+        }
+        if ip[37] != 1 || ip[24] != 1025 {
+            return Err("fragments that overlap are not counted");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_conf", link_messages_have_the_counters_in_order);
 
 /// `ip6_output`: a device that IPv6 is disabled on sends nothing and counts what it
 /// discards, which the sender does not hear of.

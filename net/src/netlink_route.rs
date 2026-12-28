@@ -126,6 +126,8 @@ pub const IFLA_LINKMODE: u16 = 17;
 pub const IFLA_STATS64: u16 = 23;
 pub const IFLA_GROUP: u16 = 27;
 pub const IFLA_AF_SPEC: u16 = 26;
+/// In `IFLA_EXT_MASK`: a link message is to be without statistics.
+const RTEXT_FILTER_SKIP_STATS: u32 = 1 << 3;
 pub const IFLA_CARRIER: u16 = 33;
 /// `IFLA_XDP` and its nested `IFLA_XDP_*`.
 pub const IFLA_XDP: u16 = 43;
@@ -423,8 +425,8 @@ fn master_ifindex(name: &str) -> Option<u32> {
 /// Build one `RTM_NEWLINK` message. Payload is `struct ifinfomsg` +
 /// IFLA_IFNAME / IFLA_ADDRESS / IFLA_MTU attributes.
 /// `net_admin`: the reader is `capable(CAP_NET_ADMIN)`, see
-/// [`link_ops::fill_link`].
-fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool) -> Vec<u8> {
+/// [`link_ops::fill_link`]. `ext_mask` is `IFLA_EXT_MASK` of its request.
+fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool, ext_mask: u32) -> Vec<u8> {
     // struct ifinfomsg: family(u8) pad(u8) type(u16) index(i32) flags(u32) change(u32)
     let mut body = Vec::new();
     body.push(0u8); // ifi_family = AF_UNSPEC
@@ -464,7 +466,9 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool) -> Vec<u8
     push_rtattr(&mut body, IFLA_LINKMODE, &[link.link_mode]);
     push_rtattr(&mut body, IFLA_GROUP, &link.netdev_group.to_ne_bytes());
     push_rtattr(&mut body, IFLA_CARRIER, &[u8::from(link.carrier)]);
-    push_rtattr(&mut body, IFLA_STATS64, &link_stats64(link.stats.as_ref()));
+    if ext_mask & RTEXT_FILTER_SKIP_STATS == 0 {
+        push_rtattr(&mut body, IFLA_STATS64, &link_stats64(link.stats.as_ref()));
+    }
     // `put_master_ifindex`: the master upper device (`netdev_master_upper_dev_get`).
     if let Some(master) = master_ifindex(&link.name) {
         push_rtattr(&mut body, IFLA_MASTER, &master.to_ne_bytes());
@@ -474,7 +478,7 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool) -> Vec<u8
     let info = link_ops::fill_link(&link.name, link.ifindex, link.nets, net_admin);
     body.extend_from_slice(&info);
     push_rtattr(&mut body, IFLA_XDP, &rtnl_xdp_fill(&link.name));
-    let af_spec = af_spec::fill(link);
+    let af_spec = af_spec::fill(link, ext_mask);
     if !af_spec.is_empty() {
         push_rtattr(&mut body, IFLA_AF_SPEC, &af_spec);
     }
@@ -1483,7 +1487,8 @@ pub(crate) fn build_get_in(
                 }
             });
             if let Some(link) = selected {
-                let mut message = build_newlink(link, seq, pid, net_admin);
+                let ext_mask = tb[dump::IFLA_EXT_MASK].map_or(0, |attr| dump::attr_u32(req, attr));
+                let mut message = build_newlink(link, seq, pid, net_admin, ext_mask);
                 clear_multipart(&mut message);
                 if let Some((_, id)) = &target {
                     let kind = link_ops::IFLA_TARGET_NETNSID;
@@ -4320,7 +4325,7 @@ pub fn build_replies_and_notifications_in(
 /// multicast (`rtnl_fill_ifinfo`, kernel-originated: seq and pid 0) for
 /// `RTNLGRP_LINK` (legacy mask 1).
 fn link_notification(link: &LinkInfo, msg_type: u16) -> (u32, Vec<u8>) {
-    let mut message = build_newlink(link, 0, 0, true);
+    let mut message = build_newlink(link, 0, 0, true, 0);
     clear_multipart(&mut message);
     message[4..6].copy_from_slice(&msg_type.to_ne_bytes());
     message[6..8].copy_from_slice(&0u16.to_ne_bytes());
@@ -4641,7 +4646,7 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
                     || requested_name.is_some_and(|name| *name == *link.ifname)
             })
             .map(|link| {
-                let mut message = build_newlink(&link, 0, 0, true);
+                let mut message = build_newlink(&link, 0, 0, true, 0);
                 clear_multipart(&mut message);
                 message
             })

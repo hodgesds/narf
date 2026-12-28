@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! What IPv6 counts for each device and network namespace, and
-//! `/proc/net/{snmp6,dev_snmp6/<dev>}` (net/ipv6/proc.c of v6.17).
+//! `/proc/net/{snmp6,dev_snmp6/<dev>}` (net/ipv6/proc.c of v7.4).
 
 use alloc::string::String;
 use core::fmt::Write as _;
@@ -30,16 +30,16 @@ macro_rules! counters {
 }
 
 counters! {
-    /// `snmp6_ipstats_list`.
+    /// `snmp6_ipstats_list`, and `IPSTATS_MIB_REASM_OVERLAPS`, which link messages alone have.
     Ip6: InReceives, InHdrErrors, InTooBigErrors, InNoRoutes, InAddrErrors, InUnknownProtos,
     InTruncatedPkts, InDiscards, InDelivers, OutForwDatagrams, OutRequests, OutDiscards,
     OutNoRoutes, ReasmTimeout, ReasmReqds, ReasmOKs, ReasmFails, FragOKs, FragFails, FragCreates,
     InMcastPkts, OutMcastPkts, InOctets, OutOctets, InMcastOctets, OutMcastOctets, InBcastOctets,
-    OutBcastOctets, InNoECTPkts, InECT1Pkts, InECT0Pkts, InCEPkts, OutTransmits,
+    OutBcastOctets, InNoECTPkts, InECT1Pkts, InECT0Pkts, InCEPkts, OutTransmits, ReasmOverlaps,
 }
 
 counters! {
-    /// `snmp6_icmp6_list`.
+    /// `snmp6_icmp6_list`. The last one is counted for the namespace alone.
     Icmp6: InMsgs, InErrors, OutMsgs, OutErrors, InCsumErrors, OutRateLimitHost,
 }
 
@@ -119,6 +119,11 @@ impl Counters {
 
     pub(crate) fn icmp(&self, what: Icmp6) {
         self.each(|mib| add(&mib.icmp[what as usize], 1));
+    }
+
+    /// `ICMP6_MIB_RATELIMITHOST`: a destination has had enough messages.
+    pub(crate) fn limited(&self) {
+        add(&self.all.icmp[Icmp6::OutRateLimitHost as usize], 1);
     }
 
     pub(crate) fn udp(&self, what: Udp6) {
@@ -270,43 +275,47 @@ pub(super) fn remove_namespace(net_ns_id: u64) {
 }
 
 /// `snmp6_fill_stats`: `IFLA_INET6_STATS` and `IFLA_INET6_ICMP6STATS`, each with its
-/// length first. The former have their places by `IPSTATS_MIB_*`.
+/// length first.
 pub(crate) fn link_stats(net_ns_id: u64, name: &str) -> ([u64; 38], [u64; 7]) {
-    /// Those that the files do not have are left out.
-    const PLACES: [(usize, Ip6); 33] = [
-        (1, Ip6::InReceives),
-        (2, Ip6::InOctets),
-        (3, Ip6::InDelivers),
-        (4, Ip6::OutForwDatagrams),
-        (5, Ip6::OutRequests),
-        (6, Ip6::OutOctets),
-        (7, Ip6::InHdrErrors),
-        (8, Ip6::InTooBigErrors),
-        (9, Ip6::InNoRoutes),
-        (10, Ip6::InAddrErrors),
-        (11, Ip6::InUnknownProtos),
-        (12, Ip6::InTruncatedPkts),
-        (13, Ip6::InDiscards),
-        (14, Ip6::OutDiscards),
-        (15, Ip6::OutNoRoutes),
-        (16, Ip6::ReasmTimeout),
-        (17, Ip6::ReasmReqds),
-        (18, Ip6::ReasmOKs),
-        (19, Ip6::ReasmFails),
-        (20, Ip6::FragOKs),
-        (21, Ip6::FragFails),
-        (22, Ip6::FragCreates),
-        (23, Ip6::InMcastPkts),
-        (24, Ip6::OutMcastPkts),
-        (27, Ip6::InMcastOctets),
-        (28, Ip6::OutMcastOctets),
-        (29, Ip6::InBcastOctets),
-        (30, Ip6::OutBcastOctets),
-        (32, Ip6::InNoECTPkts),
-        (33, Ip6::InECT1Pkts),
-        (34, Ip6::InECT0Pkts),
-        (35, Ip6::InCEPkts),
-        (37, Ip6::OutTransmits),
+    /// `IPSTATS_MIB_*` from 1 on. There are no packets to all, and no checksum.
+    const ORDER: [Option<Ip6>; 37] = [
+        Some(Ip6::InReceives),
+        Some(Ip6::InOctets),
+        Some(Ip6::InDelivers),
+        Some(Ip6::InNoECTPkts),
+        Some(Ip6::InECT1Pkts),
+        Some(Ip6::InECT0Pkts),
+        Some(Ip6::InCEPkts),
+        Some(Ip6::OutRequests),
+        Some(Ip6::OutTransmits),
+        Some(Ip6::OutOctets),
+        Some(Ip6::OutForwDatagrams),
+        Some(Ip6::InHdrErrors),
+        Some(Ip6::InTooBigErrors),
+        Some(Ip6::InNoRoutes),
+        Some(Ip6::InAddrErrors),
+        Some(Ip6::InUnknownProtos),
+        Some(Ip6::InTruncatedPkts),
+        Some(Ip6::InDiscards),
+        Some(Ip6::OutDiscards),
+        Some(Ip6::OutNoRoutes),
+        Some(Ip6::ReasmTimeout),
+        Some(Ip6::ReasmReqds),
+        Some(Ip6::ReasmOKs),
+        Some(Ip6::ReasmFails),
+        Some(Ip6::FragOKs),
+        Some(Ip6::FragFails),
+        Some(Ip6::FragCreates),
+        Some(Ip6::InMcastPkts),
+        Some(Ip6::OutMcastPkts),
+        None,
+        None,
+        Some(Ip6::InMcastOctets),
+        Some(Ip6::OutMcastOctets),
+        Some(Ip6::InBcastOctets),
+        Some(Ip6::OutBcastOctets),
+        None,
+        Some(Ip6::ReasmOverlaps),
     ];
     let mut ip = [0; 38];
     let mut icmp = [0; 7];
@@ -314,8 +323,8 @@ pub(crate) fn link_stats(net_ns_id: u64, name: &str) -> ([u64; 38], [u64; 7]) {
     icmp[0] = 7;
     let mib = MIBS.of(net_ns_id).lock().devices.get(name).cloned();
     if let Some(mib) = mib {
-        for (at, what) in PLACES {
-            ip[at] = mib.ip[what as usize].load(Ordering::Relaxed);
+        for (to, what) in ip[1..].iter_mut().zip(ORDER) {
+            *to = what.map_or(0, |what| mib.ip[what as usize].load(Ordering::Relaxed));
         }
         // Their names are in the order of `ICMP6_MIB_*`.
         for (to, from) in icmp[1..].iter_mut().zip(&mib.icmp) {
@@ -347,10 +356,12 @@ pub fn render(net_ns_id: u64, device: Option<&str>) -> String {
         );
     }
     let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-    for (name, counter) in Ip6::NAMES.iter().zip(&mib.ip) {
+    let shown = Ip6::ReasmOverlaps as usize;
+    for (name, counter) in Ip6::NAMES.iter().zip(&mib.ip).take(shown) {
         line(&mut out, "Ip6", name, load(counter));
     }
-    for (name, counter) in Icmp6::NAMES.iter().zip(&mib.icmp) {
+    let shown = ICMP6 - usize::from(device.is_some());
+    for (name, counter) in Icmp6::NAMES.iter().zip(&mib.icmp).take(shown) {
         line(&mut out, "Icmp6", name, load(counter));
     }
     // `snmp6_seq_show_icmpv6msg`: by name, and what there was by number.
@@ -378,10 +389,6 @@ pub fn render(net_ns_id: u64, device: Option<&str>) -> String {
             let more = memory.iter().find(|(what, _)| *what as usize == at);
             let more = more.map_or(0, |(_, n)| *n);
             line(&mut out, "Udp6", name, load(counter) + more);
-        }
-        // `snmp6_udplite6_list`: there is no UDP-Lite.
-        for name in Udp6::NAMES.iter().filter(|name| **name != "IgnoredMulti") {
-            line(&mut out, "UdpLite6", name, 0);
         }
     }
     out

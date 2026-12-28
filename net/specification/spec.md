@@ -5525,7 +5525,11 @@ References (public-only, all IETF documents):
   adds it (ENOMEM); there is no other limit.
 - `ipv6::mib` counts the packets and messages of each device and namespace
   (`IPSTATS_MIB_*`, `ICMP6_MIB_*`, `UDP_MIB_*`) while it is registered, a datagram as
-  received when a program has read it, and `mib::render` is `/proc/net/snmp6` and `/proc/net/dev_snmp6/<dev>`.
+  received when a program has read it, and `mib::render` is `/proc/net/snmp6` and
+  `/proc/net/dev_snmp6/<dev>`. The messages that a destination has had enough of count
+  for the namespace alone. Link messages have the counters of the device in the order of
+  `IPSTATS_MIB_*` and `ICMP6_MIB_*`, and no statistics at all if IFLA_EXT_MASK has
+  `RTEXT_FILTER_SKIP_STATS`.
 - `ipv6::mcast` keeps the multicast groups of each device: those that it joins by
   itself (all nodes, all routers while it forwards, the solicited-node group of each
   address) and those of sockets, with the sources that all of them together want to
