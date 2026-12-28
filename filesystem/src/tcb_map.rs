@@ -17,9 +17,9 @@
 //! `TcbVec`: lookup is binary search, insert/remove shift the
 //! tail inside the arena buffer. That trades the B-tree's
 //! O(log n) insert for a memmove, which is the right trade for
-//! the registry/cache tables here (bounded or cold-path, except
-//! the page-cache index, whose keys arrive largely in order so
-//! the shift is at the tail); what it must never trade is
+//! the registry/cache tables here (bounded or cold-path; one with
+//! a row for every page or name that programs make is a
+//! [`TcbTree`](crate::tcb_tree::TcbTree)); what it must never trade is
 //! ownership — growth copies into a fresh arena buffer and is
 //! never re-keyed to the caller's domain. [`ArenaString`] is
 //! `TcbString` plus the `Ord`/`Eq`/`Borrow<str>` surface a map

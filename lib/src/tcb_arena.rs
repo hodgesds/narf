@@ -1119,8 +1119,7 @@ impl<T> TcbDeque<T> {
         if needed <= self.buf.capacity() {
             return Ok(());
         }
-        self.grow_to(needed.max(self.buf.capacity() * 2).max(8));
-        Ok(())
+        self.grow_to(needed.max(self.buf.capacity().saturating_mul(2)).max(8))
     }
     pub fn reserve(&mut self, additional: usize) {
         self.try_reserve(additional)
@@ -1130,11 +1129,12 @@ impl<T> TcbDeque<T> {
         if self.len < self.buf.capacity() {
             return;
         }
-        self.grow_to((self.buf.capacity() * 2).max(8));
+        self.grow_to((self.buf.capacity() * 2).max(8))
+            .expect("TcbDeque allocation failure");
     }
-    fn grow_to(&mut self, new_cap: usize) {
+    fn grow_to(&mut self, new_cap: usize) -> Result<(), ()> {
         let mut next: TcbVec<core::mem::MaybeUninit<T>> = TcbVec::new();
-        next.reserve(new_cap);
+        next.try_reserve_exact(new_cap)?;
         // Extend length over uninit slots; `resize_with`
         // needs no `T: Copy` bound (unlike `resize`).
         next.resize_with(new_cap, core::mem::MaybeUninit::uninit);
@@ -1146,6 +1146,7 @@ impl<T> TcbDeque<T> {
         }
         self.buf = next;
         self.head = 0;
+        Ok(())
     }
     pub fn push_back(&mut self, value: T) {
         self.grow_if_full();

@@ -33,6 +33,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use crate::tcb_map::{list_locked, ArenaString, TcbMap};
+use crate::tcb_tree::TcbTree;
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard, OnceLock};
 use narf_lib::tcb_arena::{TcbBox, TcbVec};
@@ -1456,6 +1457,8 @@ impl Xattrs {
         // so a failed set leaves the budget exactly as it found it.
         let charge = simple_xattr_space(name, value.len());
         lease.charge_xattr(charge)?;
+        // Up to 64 KiB: copied before the lock is taken.
+        let stored = value.iter().copied().collect();
         let mut guard = self.entries.lock();
         let attrs = guard.get_or_insert_with(|| TcbBox::new(TcbMap::new()));
         let previous = attrs.get(name).map(|old| old.len());
@@ -1472,11 +1475,9 @@ impl Xattrs {
             lease.uncharge_xattr(charge);
             return Err(error);
         }
-        attrs.insert(
-            ArenaString::copy_from_str(name),
-            value.iter().copied().collect(),
-        );
+        let replaced = attrs.insert(ArenaString::copy_from_str(name), stored);
         drop(guard);
+        drop(replaced);
         if let Some(old_len) = previous {
             lease.uncharge_xattr(simple_xattr_space(name, old_len));
         }
@@ -1488,15 +1489,26 @@ impl Xattrs {
     }
 
     fn list(&self) -> Vec<u8> {
-        let guard = self.entries.lock();
+        // As long as a program makes it: listed into a buffer that was
+        // allocated with the lock free.
         let mut list = Vec::new();
-        if let Some(attrs) = guard.as_ref() {
+        loop {
+            let guard = self.entries.lock();
+            let Some(attrs) = guard.as_ref() else {
+                return list;
+            };
+            let length: usize = attrs.keys().map(|name| name.as_bytes().len() + 1).sum();
+            if length > list.capacity() {
+                drop(guard);
+                list.reserve(length);
+                continue;
+            }
             for name in attrs.keys() {
                 list.extend_from_slice(name.as_bytes());
                 list.push(0);
             }
+            return list;
         }
-        list
     }
 
     fn remove(&self, lease: &InodeLease, name: &str, allow_user: bool) -> Result<(), FsError> {
@@ -1521,27 +1533,34 @@ impl Xattrs {
     // match.
 
     fn raw_get(&self, name: &str) -> Option<Vec<u8>> {
-        self.entries
-            .lock()
-            .as_ref()
-            .and_then(|attrs| attrs.get(name).map(|v| v.as_slice().to_vec()))
+        let mut out = Vec::new();
+        loop {
+            let guard = self.entries.lock();
+            let value = guard.as_ref()?.get(name)?;
+            let length = value.len();
+            if length > out.capacity() {
+                drop(guard);
+                out.reserve(length);
+                continue;
+            }
+            out.extend_from_slice(value);
+            return Some(out);
+        }
     }
 
     fn raw_insert(&self, name: &str, value: Vec<u8>) {
-        self.entries
+        let value = value.into_iter().collect();
+        let replaced = self
+            .entries
             .lock()
             .get_or_insert_with(|| TcbBox::new(TcbMap::new()))
-            .insert(
-                ArenaString::copy_from_str(name),
-                value.into_iter().collect(),
-            );
+            .insert(ArenaString::copy_from_str(name), value);
+        drop(replaced);
     }
 
     fn raw_remove(&self, name: &str) -> Option<Vec<u8>> {
-        self.entries
-            .lock()
-            .as_mut()
-            .and_then(|attrs| attrs.remove(name).map(|v| v.as_slice().to_vec()))
+        let removed = self.entries.lock().as_mut()?.remove(name);
+        removed.map(|value| value.as_slice().to_vec())
     }
 }
 
@@ -1812,7 +1831,7 @@ const STEPS_PER_YIELD: usize = 32;
 
 struct FileData {
     len: u64,
-    pages: TcbMap<u64, FilePage>,
+    pages: TcbTree<u64, FilePage>,
     /// Pages removed from the file's contents while a mapping could still
     /// reach them, by file page and frame. They are no longer part of the
     /// file — reads see a hole — but their frames stay owned until the inode
@@ -1820,7 +1839,7 @@ struct FileData {
     /// `mmap`-then-punch cannot become an unaccounted allocation. When the
     /// file gets a page there again it is this one ([`FileData::revive`]), so
     /// they do not add up either.
-    retired: TcbMap<(u64, u64), FilePage>,
+    retired: TcbTree<(u64, u64), FilePage>,
     /// How many pages a truncate took out of the file and has not let go yet.
     /// They are charged until it has.
     leaving: u64,
@@ -1831,8 +1850,8 @@ impl FileData {
     fn empty() -> Self {
         Self {
             len: 0,
-            pages: TcbMap::new(),
-            retired: TcbMap::new(),
+            pages: TcbTree::new(),
+            retired: TcbTree::new(),
             leaving: 0,
         }
     }
@@ -1901,7 +1920,7 @@ impl FileData {
     /// what it had when it left the file, so it stays out.
     fn revive(&mut self, first: u64, stop: u64) {
         let mut from = (first, 0);
-        while let Some(&(key, ref page)) = self.retired.range(&from, &(stop, 0)).first() {
+        while let Some((&key, page)) = self.retired.range(&from, &(stop, 0)).next() {
             from = (key.0, key.1 + 1);
             if self.pages.contains_key(&key.0) || narf_memory::frame::frame_is_held(page.frame) {
                 continue;
@@ -2307,7 +2326,7 @@ impl MemFile {
             let mut seen = 0;
             let mut released = 0;
             let mut data = self.data.lock();
-            for (index, page) in data.pages.range(&next, &stop).iter().take(STEP_PAGES) {
+            for (index, page) in data.pages.range(&next, &stop).take(STEP_PAGES) {
                 seen += 1;
                 next = *index + 1;
                 if which(page) {
@@ -2333,7 +2352,7 @@ impl MemFile {
     /// Take the pages past `len` out of the file. In one go, so that a write
     /// which grows the file again keeps what it writes; [`Self::let_go`] frees
     /// them one by one after the lock.
-    fn take_tail(&self, len: u64) -> TcbMap<u64, FilePage> {
+    fn take_tail(&self, len: u64) -> TcbTree<u64, FilePage> {
         let mut data = self.data.lock();
         let removed = data.pages.split_off(&len.div_ceil(PAGE_SIZE));
         data.leaving += removed.len() as u64;
@@ -2349,7 +2368,7 @@ impl MemFile {
     /// Free what [`Self::take_tail`] took, and then release its charge. A page
     /// that a mapping can still reach stays charged
     /// ([`FileData::release_page`]).
-    fn let_go(&self, removed: TcbMap<u64, FilePage>) {
+    fn let_go(&self, removed: TcbTree<u64, FilePage>) {
         let mut released = 0;
         for (index, page) in removed {
             if page.mapped {
@@ -2385,7 +2404,7 @@ impl MemFile {
         let mut data = self.data.lock();
         let (uid, gid) = self.owners();
         data.revive(first, stop);
-        let mut missing = (stop - first) - data.pages.range(&first, &stop).len() as u64;
+        let mut missing = (stop - first) - data.pages.range(&first, &stop).count() as u64;
         superblock.reserve_blocks(uid, gid, missing)?;
         for index in first..stop {
             if !data.pages.contains_key(&index) {
@@ -2913,7 +2932,7 @@ impl FileOps for MemFile {
     /// ones.
     fn cachestat_range(&self, first: u64, last: u64) -> Option<CacheStat> {
         let data = self.data.lock();
-        let nr_cache = data.pages.range_inclusive(&first, &last).len() as u64;
+        let nr_cache = data.pages.range_inclusive(&first, &last).count() as u64;
         Some(CacheStat {
             nr_cache,
             nr_dirty: nr_cache,
@@ -2989,7 +3008,7 @@ impl FileOps for MemFile {
                     } else {
                         data.pages
                             .range_from(&(page_index + 1))
-                            .first()
+                            .next()
                             .map(|(index, _)| *index * PAGE_SIZE)
                             .filter(|&position| position < data.len)
                             .ok_or(FsError::NoSpace)
@@ -3506,8 +3525,8 @@ struct DirSlot {
 /// offset and `simple_offset_rename_exchange` swaps the dentries between the
 /// two offsets.
 struct DirMap {
-    by_name: TcbMap<ArenaString, DirSlot>,
-    by_offset: TcbMap<u64, ArenaString>,
+    by_name: TcbTree<ArenaString, DirSlot>,
+    by_offset: TcbTree<u64, ArenaString>,
     /// Where the next offset search starts (`offset_ctx::next_offset`).
     next_offset: u64,
     /// `IS_DEADDIR`: the directory was removed, and takes no more names.
@@ -3517,8 +3536,8 @@ struct DirMap {
 impl DirMap {
     const fn new() -> Self {
         Self {
-            by_name: TcbMap::new(),
-            by_offset: TcbMap::new(),
+            by_name: TcbTree::new(),
+            by_offset: TcbTree::new(),
             next_offset: DIR_OFFSET_MIN,
             dead: false,
         }
@@ -3549,18 +3568,15 @@ impl DirMap {
     }
 
     /// `may_create`'s `IS_DEADDIR`, then [`Self::has_room_for`]: whether `name`
-    /// can be linked. Where it can, there is memory for it in the maps too.
-    fn make_room(&mut self, name: &str) -> Result<(), FsError> {
+    /// can be linked.
+    fn check_room(&self, name: &str) -> Result<(), FsError> {
         if self.dead {
             return Err(FsError::NotFound);
         }
         if !self.has_room_for(name) {
             return Err(FsError::NoSpace);
         }
-        self.by_name
-            .try_reserve(1)
-            .and_then(|()| self.by_offset.try_reserve(1))
-            .map_err(|()| FsError::OutOfMemory)
+        Ok(())
     }
 
     /// `vfs_rmdir`: a directory without names is dead from here on.
@@ -3575,7 +3591,7 @@ impl DirMap {
     /// `mtree_alloc_cyclic` over `DIR_OFFSET_MIN..=DIR_OFFSET_MAX` from
     /// `next_offset`.
     fn alloc_offset(&mut self) -> Result<u64, FsError> {
-        self.make_room("")?;
+        self.check_room("")?;
         let mut offset = self.next_offset.clamp(DIR_OFFSET_MIN, DIR_OFFSET_MAX);
         // At least one offset is free, so this ends within one lap.
         while self.by_offset.contains_key(&offset) {
@@ -3595,7 +3611,7 @@ impl DirMap {
 
     /// Link `entry` under `name`, returning the entry it replaces. A name
     /// already linked keeps its offset; a new one takes the next free offset
-    /// ([`Self::make_room`] answers ahead of time whether there is one).
+    /// ([`Self::check_room`] answers ahead of time whether there is one).
     fn insert(&mut self, name: String, entry: Entry) -> Result<Option<Entry>, FsError> {
         if let Some(slot) = self.by_name.get_mut(name.as_str()) {
             return Ok(Some(core::mem::replace(&mut slot.entry, entry)));
@@ -3651,12 +3667,7 @@ impl DirMap {
         } else {
             pos
         };
-        let mut walk = self
-            .by_offset
-            .range_to_inclusive(&start)
-            .iter()
-            .rev()
-            .peekable();
+        let mut walk = self.by_offset.back_from(&start).peekable();
         while out.len() < max {
             let Some((_, name)) = walk.next() else {
                 break;
@@ -3664,7 +3675,7 @@ impl DirMap {
             let Some(slot) = self.by_name.get(name.as_str()) else {
                 continue;
             };
-            let next = walk.peek().map_or(DIR_OFFSET_EOD, |(offset, _)| *offset);
+            let next = walk.peek().map_or(DIR_OFFSET_EOD, |(offset, _)| **offset);
             out.push(crate::ReaddirEntry {
                 name: String::from(name.as_str()),
                 file_type: entry_file_type(&slot.entry),
@@ -3770,7 +3781,7 @@ impl Drop for MemDir {
 /// Out of line like the drop of a directory, which comes back here once, with no
 /// names: the stack-frame gate takes no function that calls itself.
 #[inline(never)]
-fn drop_names(mut names: TcbMap<ArenaString, DirSlot>) {
+fn drop_names(mut names: TcbTree<ArenaString, DirSlot>) {
     let mut levels = alloc::collections::LinkedList::new();
     loop {
         let Some((_, slot)) = names.pop_last() else {
@@ -3805,7 +3816,7 @@ impl fmt::Debug for MemDir {
 impl MemDir {
     /// Everything in the directory, for its drop. The offsets go once the lock,
     /// which keeps interrupts off, is free: there are as many as names.
-    fn take_names(&self) -> TcbMap<ArenaString, DirSlot> {
+    fn take_names(&self) -> TcbTree<ArenaString, DirSlot> {
         let entries = core::mem::replace(&mut *self.entries.lock(), DirMap::new());
         entries.by_name
     }
@@ -4064,7 +4075,7 @@ impl MemDir {
             }
             // `shmem_rename2`'s `simple_offset_add(new_dentry)`: a new name
             // needs an offset before anything moves.
-            entries.make_room(new_name)?;
+            entries.check_room(new_name)?;
             let source = entries.remove(old_name).ok_or(FsError::NotFound)?;
             // A replaced destination loses its name — for a file that is a
             // link count going down (and possibly to zero), for a directory
@@ -4136,7 +4147,7 @@ impl MemDir {
             }
             Self::validate_replacement(source, target)?;
         }
-        destination_entries.make_room(new_name)?;
+        destination_entries.check_room(new_name)?;
         let source = source_entries.remove(old_name).ok_or(FsError::NotFound)?;
         let source_is_dir = Self::entry_is_dir(&source);
         Self::adjust_entry_nlink(&source, 0);
@@ -4172,7 +4183,7 @@ impl MemDir {
             return Err(FsError::Busy);
         }
         let linked = Self::clone_linkable(source.get(old_name).ok_or(FsError::NotFound)?)?;
-        target.make_room(new_name)?;
+        target.check_room(new_name)?;
         Self::adjust_entry_nlink(&linked, 1);
         target.insert(new_name.to_string(), linked)?;
         drop(locked);
@@ -4690,7 +4701,7 @@ impl DirOps for MemDir {
             // AT_SYMLINK_FOLLOW). Directories can't be hard-linked
             // (Linux: EPERM).
             let aliased = Self::clone_linkable(g.get(old_name).ok_or(FsError::NotFound)?)?;
-            g.make_room(new_name)?;
+            g.check_room(new_name)?;
             Self::adjust_entry_nlink(&aliased, 1);
             g.insert(new_name.to_string(), aliased)?;
             drop(g);
@@ -4780,7 +4791,7 @@ impl DirOps for MemDir {
             // the bytes already written through the fd are visible under
             // the name the instant it appears.
             let entry = Entry::Node(Arc::clone(&node));
-            g.make_room(name)?;
+            g.check_room(name)?;
             // `linkat(AT_EMPTY_PATH)` on an O_TMPFILE fd is what gives the
             // inode its first name: Linux's `shmem_tmpfile` leaves
             // `i_nlink == 0` and `vfs_link` -> `inc_nlink` raises it here.
