@@ -271,6 +271,11 @@ with the 3.x generation's PGFSM power-on handshake, CLKMUX select,
 external-interrupt block and SRAM PTE base. Any other revision stays
 unbound. `acp3x::is_probed`, `acp3x::capture_card` mirror the 6.3 entry
 points, and `AudioReader` capture selection falls back 6.3 → 3.x → HDA.
+For a system sleep both stop the block, and the PCI layer puts the function into
+D3; the resume powers it up from its reset. A running 3.x capture ends in an
+overrun. The SoundWire manager goes off too. The resume enumerates its bus again,
+expects the same codecs under the same numbers, and initialises them and their
+jack detection again; when another codec answers, the cards stay down.
 The Renoir APU's HDA display-audio function (1002:1637) binds through
 `HDA_ATI_HDMI_NS_DEVICES`, receiving the ATI HDMI preset's no-snoop
 treatment (`ati_hdmi_noncoherent`) like the other ATI HDMI functions.

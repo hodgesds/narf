@@ -27,7 +27,7 @@ use crate::{
     native_pcm::Ring,
 };
 use alloc::{boxed::Box, sync::Arc};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 use narf_bus::{BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
 use narf_drivers_sound::{
@@ -90,6 +90,8 @@ struct Controller {
     /// (87 = unity). Same rationale as the 6.3 card: no hardware
     /// gain stage exists in-tree for the PDM block.
     capture_volume: IrqSafeSpinLock<(u8, u8)>,
+    /// The registers are not there: a system sleep, or a resume that failed.
+    asleep: AtomicBool,
 }
 fn wait(predicate: impl FnMut() -> bool) -> bool {
     narf_scheduler::responsive_spin_until(predicate, Deadline::after_ms(100))
@@ -119,13 +121,28 @@ impl Controller {
         if mmio.len < SCRATCH + 64 {
             return Err(SoundError::NoSuchDevice);
         }
-        // Linux rn_acp_power_on: PGFSM status 0 means already on; any
-        // other state needs a power-on request unless one is in flight.
         // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
         let state = unsafe { mmio.read32(PGFSM_STATUS) };
         if state == u32::MAX {
             return Err(SoundError::NoSuchDevice);
         }
+        Self::power_up_and_reset(mmio)?;
+        Ok(Self {
+            mmio,
+            dma,
+            irq: State::new(mmio, Kind::Acp3x),
+            route: None,
+            capture: IrqSafeSpinLock::new(Capture::default()),
+            capture_volume: IrqSafeSpinLock::new((87, 87)),
+            asleep: AtomicBool::new(false),
+        })
+    }
+    /// `rn_acp_init`: power on, reset, the PDM clock, no interrupts.
+    fn power_up_and_reset(mmio: MmioRegion) -> Result<(), SoundError> {
+        // Linux rn_acp_power_on: PGFSM status 0 means already on; any
+        // other state needs a power-on request unless one is in flight.
+        // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
+        let state = unsafe { mmio.read32(PGFSM_STATUS) };
         if state != 0 {
             if state & 3 != 1 {
                 // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
@@ -152,14 +169,34 @@ impl Controller {
             mmio.write32(INTR_ENABLE, 0);
             mmio.write32(INTR_STATUS, u32::MAX);
         }
-        Ok(Self {
-            mmio,
-            dma,
-            irq: State::new(mmio, Kind::Acp3x),
-            route: None,
-            capture: IrqSafeSpinLock::new(Capture::default()),
-            capture_volume: IrqSafeSpinLock::new((87, 87)),
-        })
+        Ok(())
+    }
+    /// `snd_rn_acp_suspend`: no capture and no interrupts. A running capture
+    /// ends in an overrun, from which its program prepares again.
+    fn suspend(&self) -> Result<(), SoundError> {
+        let mut state = self.capture.lock();
+        let running = state.ring.as_ref().is_some_and(|ring| ring.running);
+        self.stop(&mut state)?;
+        if let Some(ring) = state.ring.as_mut() {
+            ring.xrun |= running;
+        }
+        // SAFETY: Stream lock serializes access; fixed registers lie within the controller's validated mapping.
+        unsafe {
+            self.mmio.write32(INTR_CONTROL, 0);
+            self.mmio.write32(INTR_ENABLE, 0);
+        }
+        self.asleep.store(true, Ordering::Release);
+        Ok(())
+    }
+    /// `snd_rn_acp_resume`.
+    fn resume(&self) -> Result<(), SoundError> {
+        if !self.asleep.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        Self::power_up_and_reset(self.mmio)?;
+        self.irq.failed.store(false, Ordering::Release);
+        self.asleep.store(false, Ordering::Release);
+        Ok(())
     }
     fn count(&self) -> Result<u64, SoundError> {
         // Counter can roll over between reads; bounded high/low/high snapshot.
@@ -466,6 +503,21 @@ impl Drop for Pcm {
     }
 }
 static CONTROLLER: IrqSafeSpinLock<Option<(Arc<Controller>, u32)>> = IrqSafeSpinLock::new(None);
+
+type PmResult = Result<(), narf_power::device_pm::DevicePmError>;
+
+/// Run `f` on the bound controller, for the sleep callbacks.
+fn pm_run(f: fn(&Controller) -> Result<(), SoundError>) -> PmResult {
+    let dev = CONTROLLER.lock().as_ref().map(|(dev, _)| dev.clone());
+    dev.map_or(Ok(()), |dev| f(&dev))
+        .map_err(|_| narf_power::device_pm::DeviceSuspendError::DriverError)
+}
+fn pm_suspend() -> PmResult {
+    pm_run(Controller::suspend)
+}
+fn pm_resume() -> PmResult {
+    pm_run(Controller::resume)
+}
 pub fn is_probed() -> bool {
     CONTROLLER.lock().is_some()
 }
@@ -539,8 +591,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
                 let Some(dev) = weak.upgrade() else {
                     break;
                 };
-                dev.irq.service();
-                dev.update(&mut dev.capture.lock());
+                if !dev.asleep.load(Ordering::Acquire) {
+                    dev.irq.service();
+                    dev.update(&mut dev.capture.lock());
+                }
             }
         },
         narf_lib::id::DomainId::DRIVER_3,
@@ -552,13 +606,13 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         pci_did: Some(DEVICE),
         domain: narf_drivers::BoundKind::Audio.default_domain(),
     });
+    narf_power::device_pm::register_device_pm("acp3x-pdm", pm_suspend, pm_resume);
     Ok(())
 }
 
 #[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
-    use core::sync::atomic::AtomicBool;
     use narf_io::{alloc_coherent, DmaBuffer};
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::id::DomainId;
@@ -636,6 +690,55 @@ mod tests {
             *MODEL.lock() = 0;
         }
     }
+    /// A sleep stops the capture and starts the block again from its reset,
+    /// since D3 took its registers. The program prepares and goes on.
+    fn native_acp3x_sleep_stops_and_restores_the_block() -> TestResult {
+        let fixture = match Fixture::new(0) {
+            Ok(f) => f,
+            Err(_) => return TestResult::Fail("ACP3x init"),
+        };
+        let dev = fixture.dev.as_ref().unwrap().clone();
+        let card = Card(dev.clone());
+        let Ok(mut pcm) = card.open(true, 0) else {
+            return TestResult::Fail("ACP3x open");
+        };
+        if pcm.configure(card.default_params(true)).is_err()
+            || pcm.prepare().is_err()
+            || pcm.start().is_err()
+        {
+            return TestResult::Fail("ACP3x start");
+        }
+        if dev.suspend().is_err() || !dev.asleep.load(Ordering::Acquire) {
+            return TestResult::Fail("ACP3x suspend");
+        }
+        // SAFETY: Fixture owns the fake MMIO/DMA allocations until all test leases are dropped.
+        unsafe {
+            if dev.mmio.read32(DMA_ENABLE) != 0 || dev.mmio.read32(INTR_ENABLE) != 0 {
+                return TestResult::Fail("ACP3x runs in the sleep");
+            }
+            dev.mmio.write32(CONTROL, 0);
+            dev.mmio.write32(CLKMUX_SEL, 0);
+        }
+        if dev.resume().is_err() || dev.asleep.load(Ordering::Acquire) {
+            return TestResult::Fail("ACP3x resume");
+        }
+        // SAFETY: Fixture owns the fake MMIO/DMA allocations until all test leases are dropped.
+        unsafe {
+            if dev.mmio.read32(CONTROL) != 1 || dev.mmio.read32(CLKMUX_SEL) != 3 {
+                return TestResult::Fail("ACP3x block not restored");
+            }
+        }
+        let mut output = [0; 64];
+        if pcm.read(&mut output).is_ok() || pcm.prepare().is_err() || pcm.start().is_err() {
+            return TestResult::Fail("ACP3x capture must start again after a prepare");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "audio/acp3x",
+        native_acp3x_sleep_stops_and_restores_the_block
+    );
+
     fn native_acp3x_pdm_dma_and_failed_stop() -> TestResult {
         let mut fixture = match Fixture::new(0) {
             Ok(f) => f,
