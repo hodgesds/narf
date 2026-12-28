@@ -298,7 +298,7 @@ fn scanout_maps_retained_pages_and_reuses_only_after_invalidation() -> TestResul
     let mut owner = presenter(&model);
     let object = object(16384);
     let pages: Vec<u64> = object.pages().collect();
-    let weak = Arc::downgrade(&object);
+    let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
     // WB test pages exercise the same mapping/lifetime core on both arches;
     // the public admission above still refuses them for real display fetch.
     let id = owner.prepare_object(object, geometry()).expect("map");
@@ -337,7 +337,7 @@ fn scanout_latch_requires_fresh_status_live_address_and_frame() -> TestResult {
         .prepare_object(object(8192), geometry())
         .expect("first");
     let next_object = object(8192);
-    let next_weak = Arc::downgrade(&next_object);
+    let next_weak = narf_lib::tcb_arena::TcbArc::downgrade(&next_object);
     let next = owner.prepare_object(next_object, geometry()).expect("next");
     // Old flip-done plus an unrelated cursor status: arming clears only bit3.
     model.set(0x44408, 8 | (1 << 11));
@@ -402,7 +402,7 @@ fn scanout_timeout_and_failed_stop_retain_pending_and_previous() -> TestResult {
     let model = Model::new();
     let mut owner = presenter(&model);
     let first_object = object(8192);
-    let first_weak = Arc::downgrade(&first_object);
+    let first_weak = narf_lib::tcb_arena::TcbArc::downgrade(&first_object);
     let first = owner
         .prepare_object(first_object, geometry())
         .expect("first");
@@ -410,7 +410,7 @@ fn scanout_timeout_and_failed_stop_retain_pending_and_previous() -> TestResult {
     model.land(0x0a000000, 41);
     owner.poll(1).expect("first poll").expect("first latch");
     let next_object = object(8192);
-    let next_weak = Arc::downgrade(&next_object);
+    let next_weak = narf_lib::tcb_arena::TcbArc::downgrade(&next_object);
     let next = owner.prepare_object(next_object, geometry()).expect("next");
     owner.arm(next, 2, 2).expect("next arm");
     if owner.poll(1_000_000_002) != Err(ScanoutError::Timeout)
@@ -445,7 +445,7 @@ fn scanout_failed_mapping_and_arm_keep_their_owners() -> TestResult {
         let model = Model::new();
         let mut owner = presenter(&model);
         let object = object(8192);
-        let weak = Arc::downgrade(&object);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
         model.0.borrow_mut().drop_ptes = mapping_failure;
         let result = owner.prepare_object(object, geometry());
         if mapping_failure {
@@ -521,7 +521,8 @@ fn scanout_gpu_writer_and_foreign_geometry_refuse_before_surface_arm() -> TestRe
     let id = owner
         .prepare_object(object.clone(), geometry())
         .expect("map");
-    let completion = Arc::new(crate::intel_gpu_fence::CompletionFence::new());
+    let completion =
+        narf_lib::tcb_arena::TcbArc::new(crate::intel_gpu_fence::CompletionFence::new());
     crate::intel_gpu_gem::reserve_gpu(&[(object, true)], &completion).expect("writer");
     let writes = model.0.borrow().writes.len();
     if owner.arm(id, 4, 0) != Err(ScanoutError::Busy) || model.0.borrow().writes.len() != writes {
@@ -565,7 +566,7 @@ fn scanout_fault_and_device_loss_never_complete() -> TestResult {
         let model = Model::new();
         let mut owner = presenter(&model);
         let object = object(8192);
-        let weak = Arc::downgrade(&object);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
         let id = owner.prepare_object(object, geometry()).expect("map");
         owner.arm(id, 6, 0).expect("arm");
         model.land(0x0a000000, 41);
@@ -633,7 +634,7 @@ fn scanout_public_prepare_requires_wc_scanout_and_waits_for_writer() -> TestResu
             return TestResult::Fail("x86 WC system allocation refused");
         };
         let object = gem.object(handle).expect("WC object");
-        let weak = Arc::downgrade(&object);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
         let model = Model::new();
         let mut owner = presenter(&model);
         if owner.prepare(object.clone(), geometry()) != Err(ScanoutError::Unsupported)
@@ -642,7 +643,8 @@ fn scanout_public_prepare_requires_wc_scanout_and_waits_for_writer() -> TestResu
             return TestResult::Fail("non-SCANOUT WC object was published");
         }
         object.mark_scanout();
-        let fence = Arc::new(crate::intel_gpu_fence::CompletionFence::new());
+        let fence =
+            narf_lib::tcb_arena::TcbArc::new(crate::intel_gpu_fence::CompletionFence::new());
         crate::intel_gpu_gem::reserve_gpu(&[(object.clone(), true)], &fence).expect("writer");
         if owner.prepare(object.clone(), geometry()) != Err(ScanoutError::Busy)
             || !model.0.borrow().writes.is_empty()
@@ -739,7 +741,7 @@ fn scanout_console_restore_requires_fresh_latch_before_reclaim() -> TestResult {
     let model = Model::new();
     let mut owner = presenter(&model);
     let front = object(8192);
-    let front_weak = Arc::downgrade(&front);
+    let front_weak = narf_lib::tcb_arena::TcbArc::downgrade(&front);
     let id = owner
         .prepare_object(front, geometry())
         .expect("front mapping");
@@ -797,7 +799,7 @@ fn scanout_console_restore_cannot_replace_pending_or_be_abandoned() -> TestResul
     let model = Model::new();
     let mut owner = presenter(&model);
     let front = object(8192);
-    let weak = Arc::downgrade(&front);
+    let weak = narf_lib::tcb_arena::TcbArc::downgrade(&front);
     let first = owner.prepare_object(front, geometry()).expect("first");
     let second = owner
         .prepare_object(object(8192), geometry())
@@ -840,7 +842,7 @@ fn scanout_failed_console_write_and_invalidation_retain_front() -> TestResult {
         let model = Model::new();
         let mut owner = presenter(&model);
         let front = object(8192);
-        let weak = Arc::downgrade(&front);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&front);
         let id = owner.prepare_object(front, geometry()).expect("front");
         owner.arm(id, 1, 0).expect("arm");
         model.land(0x0a000000, 41);

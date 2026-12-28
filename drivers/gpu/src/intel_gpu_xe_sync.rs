@@ -10,7 +10,7 @@ use crate::{
 };
 use alloc::{sync::Arc, vec::Vec};
 use narf_filesystem::{FsError, IoctlContext};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 pub(crate) struct Sync {
     waits: Vec<Arc<dyn DmaFence>>,
@@ -25,7 +25,7 @@ impl Sync {
         user: &dyn IoctlContext,
         address: u64,
         count: u32,
-        table: &SharedRegistryLock<SyncObjTable>,
+        table: &IrqSafeSpinLock<SyncObjTable>,
     ) -> Result<Self, FsError> {
         if count > 1024 {
             return Err(FsError::InvalidData);

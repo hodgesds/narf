@@ -68,7 +68,7 @@ fn non_wb_cache_refusal(file: &RenderFile, card: u32, user: &Cpu, handle: u32) {
     let object = file.gem.object(handle).unwrap();
     assert!(object.is_wc() || object.is_vram());
     let offset = file.gem.mmap_offset(handle).unwrap();
-    let mapping = object.backing(0, 4096).unwrap();
+    let mapping = crate::intel_gpu_gem::GemObject::backing(&object, 0, 4096).unwrap();
     assert_eq!(mapping.memory_type, narf_memory::MemoryType::WriteCombining);
     let reservations = object.dma_buf.resv.fences(DmaResvUsage::Write);
     for cmd in [abi::GEM_GET_CACHING, abi::GEM_SET_CACHING] {
@@ -105,7 +105,7 @@ fn non_wb_cache_refusal(file: &RenderFile, card: u32, user: &Cpu, handle: u32) {
         Some(Ok(0))
     );
     assert_eq!(u64_at(&user.wire.load(64, 40), 16), offset);
-    let after = object.backing(0, 4096).unwrap();
+    let after = crate::intel_gpu_gem::GemObject::backing(&object, 0, 4096).unwrap();
     assert_eq!(after.memory_type, mapping.memory_type);
     assert_eq!(after.frames, mapping.frames);
     let after = object.dma_buf.resv.fences(DmaResvUsage::Write);
@@ -465,7 +465,10 @@ fn smoke_i915_xe_shared_wb_reservations_syncobjs_and_private_vm_lifetimes() -> T
     assert_eq!(arena.live_allocations(), allocations);
     assert_eq!(object.vm_owner(), Some(owner));
     assert_eq!(object.busy(), 0);
-    assert!(Arc::ptr_eq(&object, &file.gem.object(associated).unwrap()));
+    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(
+        &object,
+        &file.gem.object(associated).unwrap()
+    ));
     assert!(object
         .dma_buf
         .resv
@@ -493,7 +496,8 @@ fn smoke_i915_xe_shared_wb_reservations_syncobjs_and_private_vm_lifetimes() -> T
         .unwrap()
         .write(0, &code)
         .unwrap();
-    let weak = handles.map(|h| Arc::downgrade(&file.gem.object(h).unwrap()));
+    let weak =
+        handles.map(|h| narf_lib::tcb_arena::TcbArc::downgrade(&file.gem.object(h).unwrap()));
     let id = prototype(&file, card, &user);
     balanced_map(&user.wire, id, &[(0xffff, 0xffff)], 0, &[(1, 0), (1, 1)]);
     assert_eq!(
@@ -551,7 +555,7 @@ fn smoke_i915_xe_shared_wb_reservations_syncobjs_and_private_vm_lifetimes() -> T
         accepted
     };
     let output = core.fence().unwrap();
-    let exact: Arc<dyn DrmFence> = legacy.clone();
+    let exact: Arc<dyn DrmFence> = crate::intel_gpu_fence::CompletionFence::as_drm_fence(&legacy);
     assert!(crate::drm::syncobj::to_drm_leaves(&output)
         .iter()
         .any(|f| Arc::ptr_eq(f, &exact)));
@@ -628,7 +632,8 @@ fn smoke_i915_balanced_close_full_reset_and_stale_epoch_never_reclaim_early() ->
     let handles = make_buffers(&user.wire, |cmd| {
         assert_eq!(file.dispatch_card(card, cmd, 64, &user), Some(Ok(0)))
     });
-    let weak = handles.map(|h| Arc::downgrade(&file.gem.object(h).unwrap()));
+    let weak =
+        handles.map(|h| narf_lib::tcb_arena::TcbArc::downgrade(&file.gem.object(h).unwrap()));
     legacy_exec(&user.wire, handles, id);
     set_ring(&user.wire, 0);
     let (context, fence) = {

@@ -10,6 +10,7 @@ use crate::intel_gpu_aux::{AUX_CTL_DONE, AUX_CTL_MSGSIZE_SHIFT, AUX_CTL_SEND_BUS
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use core::task::{Context, Poll, Waker};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 
 const CTL: u64 = 0x64010;
 const DATA: u64 = 0x64014;

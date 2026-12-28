@@ -307,7 +307,7 @@ fn announced(reader: &mut UeventReader, dm: &str) -> Vec<(UeventAction, Option<S
         e.extras
             .iter()
             .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
+            .map(|(_, v)| v.to_string())
     };
     reader
         .drain(256)

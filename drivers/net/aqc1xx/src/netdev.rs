@@ -756,7 +756,12 @@ pub fn aq_ndev_start_xmit(nic: &AqNic, frame: &[u8], meta: &TxMeta) -> AqResult 
 /// is `SKBTX_HW_TSTAMP`: `aq_ptp_xmit` keeps it with the frame on the PTP
 /// skb ring and `aq_ptp_tx_hwtstamp` delivers the timestamp to it.
 pub fn aq_ndev_start_xmit_frame(nic: &AqNic, frame: Frame, meta: &TxMeta) -> AqResult {
-    aq_ndev_xmit(nic, AqSkb::Owned(frame), meta, None)
+    aq_ndev_xmit(
+        nic,
+        AqSkb::Owned(narf_lib::tcb_arena::TcbBox::new(frame)),
+        meta,
+        None,
+    )
 }
 
 /// `dev_hard_start_xmit` → `aq_ndev_start_xmit`. The device-wide gate
@@ -1342,10 +1347,15 @@ pub fn aq_ndev_try_xmit_requeue(
         return Err((TxRefusal::Busy, Some(frame)));
     }
     let owned = |skb: Option<AqSkb<'_>>| match skb {
-        Some(AqSkb::Owned(f)) => Some(f),
+        Some(AqSkb::Owned(f)) => Some(f.into_inner()),
         _ => None,
     };
-    match aq_ndev_xmit_skb(nic, AqSkb::Owned(frame), &meta, Some(q)) {
+    match aq_ndev_xmit_skb(
+        nic,
+        AqSkb::Owned(narf_lib::tcb_arena::TcbBox::new(frame)),
+        &meta,
+        Some(q),
+    ) {
         Ok(()) => Ok(()),
         Err((NicError::TxRingFull, skb)) => {
             if !nic.ndev.tx_enabled.load(Ordering::Acquire) || !netif_device_present(nic) {
