@@ -1776,8 +1776,8 @@ pub struct SockOptions {
 }
 
 impl SockOptions {
-    /// Those of a new socket (`sock_init_data`, `tcp_init_sock`,
-    /// `mptcp_init_sock`).
+    /// Those of a new socket (`sock_init_data`, `inet6_create`,
+    /// `tcp_init_sock`, `mptcp_init_sock`).
     fn of_new_socket(domain: u16, kind: u32, protocol: u32) -> Self {
         let tcp =
             matches!(domain, AF_INET | AF_INET6) && kind == SOCK_STREAM && protocol != IPPROTO_SCTP;
@@ -1785,6 +1785,8 @@ impl SockOptions {
         Self {
             sndbuf,
             rcvbuf,
+            // `inet6_create`.
+            ipv6_v6only: domain == AF_INET6 && narf_filesystem::procfs::sys_net::ipv6_bindv6only(),
             ..Self::default()
         }
     }
@@ -2535,10 +2537,13 @@ impl SocketFile {
     // Serialize with listen and reread the current option in state -> options
     // lock order so concurrent binds cannot install an obsolete value.
     fn update_bound_device(&self) {
-        if !matches!(self.domain, AF_INET | AF_INET6) || self.kind != SOCK_STREAM {
+        if !matches!(self.domain, AF_INET | AF_INET6) {
             return;
         }
-        self.tcp_update_bind();
+        self.update_bind();
+        if self.kind != SOCK_STREAM {
+            return;
+        }
         let connection = match &*self.state.lock() {
             SocketState::InetListener {
                 listen_id: Some(id),
@@ -10333,7 +10338,7 @@ impl SocketFile {
                 Ok(v) => {
                     opts.reuseaddr = v != 0;
                     drop(opts);
-                    self.tcp_update_bind();
+                    self.update_bind();
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -13328,6 +13333,7 @@ impl SocketFile {
             narf_net::tcp_stack::ConnectOptions {
                 syn_retries: o.tcp_syncnt as u8,
                 priority: o.ext.priority,
+                v6only: o.ipv6_v6only,
                 ..Default::default()
             }
         };
@@ -14318,6 +14324,9 @@ impl SocketFile {
                         Ok(p) => p,
                         Err(e) => return SocketOpResult::Err(e),
                     };
+                    if inet6_dgram::ipv6_only_address(&ip) {
+                        self.options.lock().ipv6_v6only = true;
+                    }
                     *state = SocketState::Inet6Listener {
                         addr: ip,
                         port,
@@ -14906,6 +14915,7 @@ impl SocketFile {
             priority,
             route_by,
             port_sharing: self.tcp_port_sharing(),
+            v6only: self.options.lock().ipv6_v6only,
             ..Default::default()
         };
         let started =

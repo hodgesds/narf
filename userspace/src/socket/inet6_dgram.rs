@@ -24,6 +24,28 @@ pub(super) fn mapped_v4(addr: &[u8; 16]) -> Option<[u8; 4]> {
     }
 }
 
+/// Whether a socket bound to `addr` is an IPv6-only one from then on, whatever
+/// IPV6_V6ONLY says (`__inet6_bind`): neither `::` nor a v4-mapped address.
+pub(super) fn ipv6_only_address(addr: &[u8; 16]) -> bool {
+    *addr != UNSPEC && mapped_v4(addr).is_none()
+}
+
+/// `ipv6_chk_addr` with a device: whether the address `ip` of this host is on
+/// another one than `dev`, 0 for any. That counts for a link-local address and
+/// for `::1` alone.
+fn is_elsewhere(ns: u64, ip: &[u8; 16], dev: u32) -> bool {
+    match dev {
+        0 => false,
+        dev if *ip == LOOPBACK => dev != super::sockopt::LOOPBACK_IFINDEX,
+        dev => {
+            inet6_is_link_local(ip)
+                && !narf_net::ipv6::addrs::snapshot_in(ns)
+                    .iter()
+                    .any(|a| a.addr == *ip && a.ifindex == dev)
+        }
+    }
+}
+
 type Inet6DgramMap = BTreeMap<(u64, u16), Vec<Arc<SocketFile>>>;
 pub(super) static INET6_DGRAM_BOUND: IrqSafeSpinLock<Option<Inet6DgramMap>> =
     IrqSafeSpinLock::new(None);
@@ -40,40 +62,6 @@ fn state_view(sock: &SocketFile) -> Option<([u8; 16], u32, Option<Inet6Peer>)> {
         } => Some((*local_addr, *local_scope_id, *peer)),
         _ => None,
     }
-}
-
-fn conflicts(map: &Inet6DgramMap, ns: u64, port: u16, addr: [u8; 16], me: &SocketFile) -> bool {
-    let (my_reuseaddr, my_reuseport, my_uid) = {
-        let o = me.options.lock();
-        (o.reuseaddr, o.reuseport, me.local_cred.lock().uid)
-    };
-    map.get(&(ns, port)).is_some_and(|socks| {
-        socks.iter().any(|other| {
-            if core::ptr::eq(Arc::as_ptr(other), me) {
-                return false;
-            }
-            let Some((other_addr, _, _)) = state_view(other) else {
-                return false;
-            };
-            let o = other.options.lock();
-            if o.reuseaddr && my_reuseaddr {
-                return false;
-            }
-            let overlap = addr == UNSPEC || other_addr == UNSPEC || addr == other_addr;
-            overlap && !(o.reuseport && my_reuseport && other.local_cred.lock().uid == my_uid)
-        })
-    })
-}
-
-/// Pick a port of `ns`'s `ip_local_port_range` that no socket conflicts on, of
-/// either family, and reserve it for `me` at `addr`.
-fn alloc_port(
-    map: &Inet6DgramMap,
-    ns: u64,
-    me: &Arc<SocketFile>,
-    addr: inet_port::BindAddr,
-) -> Option<u16> {
-    inet_port::pick_and_reserve(me, addr, |port| conflicts(map, ns, port, UNSPEC, me))
 }
 
 fn lookup(
@@ -445,8 +433,7 @@ impl SocketFile {
         };
         let v6only = self.options.lock().ipv6_v6only;
         let bind_addr = inet_port::BindAddr::V6 { addr, v6only };
-        let port =
-            alloc_port(map, self.net_ns_id(), self, bind_addr).ok_or(SockError::WouldBlock)?;
+        let port = inet_port::pick_and_reserve(self, bind_addr).ok_or(SockError::WouldBlock)?;
         self.install_inet6_binding(addr, port, scope_id, false);
         map.entry((self.net_ns_id(), port))
             .or_default()
@@ -454,35 +441,45 @@ impl SocketFile {
         Ok(())
     }
 
-    /// The scope of the address `ip` for a bind, or why this host cannot bind
-    /// it (`__inet6_bind`).
+    /// The scope of the address `ip` for a bind, 0 where it needs none
+    /// (`__ipv6_addr_needs_scope_id`), or why this host cannot bind it
+    /// (`__inet6_bind`).
     fn inet6_bind_scope(&self, ip: &[u8; 16], scope_id: u32) -> Result<u32, SockError> {
-        let bound_dev = self.options.lock().bindtodevice_index;
-        let link_local =
-            narf_net::ipv6::addrs::scope_of(ip) == narf_net::ipv6::addrs::AddrScope::LinkLocal;
-        let effective_scope = if scope_id != 0 { scope_id } else { bound_dev };
-        if link_local && effective_scope == 0 {
+        let (bound_dev, freebind) = {
+            let o = self.options.lock();
+            (o.bindtodevice_index, o.ip_freebind || o.ext.ip_transparent)
+        };
+        let multicast = super::sockopt::is_multicast_v6(ip);
+        let needs_scope = inet6_is_link_local(ip) || (multicast && matches!(ip[1] & 0xf, 1 | 2));
+        let scope = match (needs_scope, scope_id) {
+            (false, _) => 0,
+            (true, 0) => bound_dev,
+            (true, named) => named,
+        };
+        if needs_scope && scope == 0 {
             return Err(SockError::InvalidArg);
         }
-        if effective_scope != 0
+        let dev = if needs_scope { scope } else { bound_dev };
+        if *ip != UNSPEC
+            && dev != 0
             && !narf_net::iface::snapshot_all_in(self.net_ns_id())
                 .iter()
-                .any(|entry| narf_net::iface::ifindex_of(&entry.name) == Some(effective_scope))
+                .any(|entry| narf_net::iface::ifindex_of(&entry.name) == Some(dev))
         {
             return Err(SockError::NoDevice);
         }
         let bindable = match mapped_v4(ip) {
-            Some(v4) => inet4_bindable(self.net_ns_id(), u32::from_be_bytes(v4), false),
+            Some(v4) => inet4_bindable(self.net_ns_id(), u32::from_be_bytes(v4), freebind),
             None => {
                 *ip == UNSPEC
                     || *ip == LOOPBACK
                     || narf_net::ipv6::addrs::is_local_in(self.net_ns_id(), ip)
             }
         };
-        if !bindable {
+        if (!bindable || is_elsewhere(self.net_ns_id(), ip, dev)) && !freebind && !multicast {
             return Err(SockError::AddrNotAvail);
         }
-        Ok(effective_scope)
+        Ok(scope)
     }
 
     fn inet6_dgram_bind(self: &Arc<Self>, addr: &SockAddr) -> SocketOpResult {
@@ -511,29 +508,30 @@ impl SocketFile {
         if mapped_v4(&ip).is_some() && v6only {
             return SocketOpResult::Err(SockError::InvalidArg);
         }
-        let effective_scope = match scope {
+        let scope = match scope {
             Ok(scope) => scope,
             Err(e) => return SocketOpResult::Err(e),
         };
+        // Other binds are compared with the device that this one names.
+        if scope != 0 {
+            self.options.lock().bindtodevice_index = scope;
+        }
+        // The option says it only once the bind has succeeded.
+        let v6only = v6only || ipv6_only_address(&ip);
         let bind_addr = inet_port::BindAddr::V6 { addr: ip, v6only };
         let port = if requested_port == 0 {
-            match alloc_port(map, ns, self, bind_addr) {
+            match inet_port::pick_and_reserve(self, bind_addr) {
                 Some(p) => p,
                 None => return SocketOpResult::Err(SockError::AddrInUse),
             }
         } else {
-            if conflicts(map, ns, requested_port, ip, self) {
-                return SocketOpResult::Err(SockError::AddrInUse);
-            }
             if let Err(e) = inet_port::reserve(self, requested_port, bind_addr) {
                 return SocketOpResult::Err(e);
             }
             requested_port
         };
-        self.install_inet6_binding(ip, port, effective_scope, requested_port != 0);
-        if scope_id != 0 {
-            self.options.lock().bindtodevice_index = scope_id;
-        }
+        self.install_inet6_binding(ip, port, scope, requested_port != 0);
+        self.options.lock().ipv6_v6only = v6only;
         map.entry((ns, port)).or_default().insert(0, self.clone());
         SocketOpResult::Ok(0)
     }
@@ -613,6 +611,7 @@ impl SocketFile {
         };
         if let Some(dev) = new_bound_dev {
             self.options.lock().bindtodevice_index = dev;
+            self.update_bind();
         }
         if let SocketState::Inet6Dgram {
             local_addr,
@@ -623,6 +622,11 @@ impl SocketFile {
         {
             if *local_addr == UNSPEC {
                 *local_addr = src_addr;
+                let bind_addr = inet_port::BindAddr::V6 {
+                    addr: src_addr,
+                    v6only,
+                };
+                inet_port::set_address(self, bind_addr);
                 // `inet6_getname` reports `ipv6_iface_scope_id(addr,
                 // sk->sk_bound_dev_if)`: a link-local source carries the
                 // socket's bound device — the one this connect bound for a
@@ -651,6 +655,7 @@ impl SocketFile {
     fn inet6_dgram_disconnect(self: &Arc<Self>) {
         let ns = self.net_ns_id();
         let mut bound = INET6_DGRAM_BOUND.lock();
+        let v6only = self.options.lock().ipv6_v6only;
         let freed = {
             let mut state = self.state.lock();
             if let SocketState::Inet6Dgram {
@@ -667,6 +672,11 @@ impl SocketFile {
                 if !*addr_locked {
                     *local_addr = UNSPEC;
                     *local_scope_id = 0;
+                    let bind_addr = inet_port::BindAddr::V6 {
+                        addr: UNSPEC,
+                        v6only,
+                    };
+                    inet_port::set_address(self, bind_addr);
                 }
                 if !*port_locked && *local_port != 0 {
                     let port = *local_port;
@@ -684,6 +694,7 @@ impl SocketFile {
             let mut options = self.options.lock();
             options.bindtodevice_index = 0;
         }
+        self.update_bind();
         if let Some(port) = freed {
             if let Some(map) = bound.as_mut() {
                 if let Some(sockets) = map.get_mut(&(ns, port)) {

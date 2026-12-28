@@ -19,9 +19,10 @@
 //! - `net/core/sock.c` — `sock_alloc_send_pskb` (EPIPE after `SHUT_WR`).
 //!
 //! Lock order: [`INET_DGRAM_BOUND`] → a socket's `state` → its `options` /
-//! `local_cred` / `pending_error`. Bind-conflict checks and receive-side
-//! socket lookup read OTHER sockets' state while holding the table lock, so
-//! nothing may take the table lock while holding a socket's `state`.
+//! `local_cred` / `pending_error`. Receive-side socket lookup reads OTHER
+//! sockets' state while holding the table lock, so nothing may take the table
+//! lock while holding a socket's `state`. Which sockets may share a port is for
+//! `inet_port` to say.
 
 use super::*;
 use narf_net::netlink_diag::UserUdpPlace;
@@ -58,15 +59,13 @@ type InetDgramMap = BTreeMap<(u64, u16), Vec<Arc<SocketFile>>>;
 pub(super) static INET_DGRAM_BOUND: IrqSafeSpinLock<Option<InetDgramMap>> =
     IrqSafeSpinLock::new(None);
 
-/// What bind-conflict and receive lookup need to know about a bound socket.
+/// What a receive lookup needs to know about a bound socket.
 #[derive(Clone, Copy)]
 struct BindView {
     addr: u32,
     peer: Option<(u32, u16)>,
     dev: u32,
-    reuseaddr: bool,
     reuseport: bool,
-    uid: u32,
 }
 
 /// Read `s`'s binding. Call with [`INET_DGRAM_BOUND`] held.
@@ -77,17 +76,15 @@ fn view_of(s: &SocketFile) -> Option<BindView> {
         } => (*local_addr, *peer),
         _ => return None,
     };
-    let (dev, reuseaddr, reuseport) = {
+    let (dev, reuseport) = {
         let o = s.options.lock();
-        (o.bindtodevice_index, o.reuseaddr, o.reuseport)
+        (o.bindtodevice_index, o.reuseport)
     };
     Some(BindView {
         addr,
         peer,
         dev,
-        reuseaddr,
         reuseport,
-        uid: s.local_cred.lock().uid,
     })
 }
 
@@ -209,51 +206,6 @@ fn sin_of(addr: &SockAddr) -> (u32, u16) {
         u32::from_be_bytes([b[2], b[3], b[4], b[5]]),
         u16::from_be_bytes([b[0], b[1]]),
     )
-}
-
-/// Would binding `me` to `port` collide with a socket already there?
-///
-/// `udp_lib_lport_inuse` (`net/ipv4/udp.c:150`): another socket conflicts
-/// unless BOTH set `SO_REUSEADDR`, or they are pinned to different devices,
-/// or their addresses do not overlap (`inet_rcv_saddr_equal` with
-/// `match_wildcard`, so INADDR_ANY overlaps everything); an overlapping pair
-/// may still share when BOTH set `SO_REUSEPORT` and have the same uid.
-fn lport_inuse(map: &InetDgramMap, ns: u64, port: u16, me: &BindView, skip: &SocketFile) -> bool {
-    let Some(socks) = map.get(&(ns, port)) else {
-        return false;
-    };
-    socks.iter().any(|other| {
-        if core::ptr::eq(Arc::as_ptr(other), skip) {
-            return false;
-        }
-        let Some(o) = view_of(other) else {
-            return false;
-        };
-        if o.reuseaddr && me.reuseaddr {
-            return false;
-        }
-        if o.dev != 0 && me.dev != 0 && o.dev != me.dev {
-            return false;
-        }
-        let overlap = o.addr == me.addr || o.addr == INADDR_ANY || me.addr == INADDR_ANY;
-        if !overlap {
-            return false;
-        }
-        !(o.reuseport && me.reuseport && o.uid == me.uid)
-    })
-}
-
-/// Pick a port of `ns`'s `ip_local_port_range` that no socket conflicts on, of
-/// either family, and reserve it for `skip`.
-///
-/// Exhaustion is the caller's to map: `bind()` reports EADDRINUSE
-/// (`udp_lib_get_port`'s `error = -EADDRINUSE`, `net/ipv4/udp.c:246`), while
-/// `connect()` / `sendto()` autobind reports EAGAIN (`inet_autobind`,
-/// `net/ipv4/af_inet.c:182`).
-fn alloc_port(map: &InetDgramMap, ns: u64, me: &BindView, skip: &Arc<SocketFile>) -> Option<u16> {
-    super::inet_port::pick_and_reserve(skip, super::inet_port::BindAddr::V4(me.addr), |p| {
-        lport_inuse(map, ns, p, me, skip)
-    })
 }
 
 /// `inet->inet_num == 0`: never bound, or unhashed again by a disconnect
@@ -775,7 +727,10 @@ impl SocketFile {
         // `net/ipv4/af_inet.c:500`); INADDR_ANY, local unicast, broadcast and
         // multicast are all bindable.
         // IP_FREEBIND / IP_TRANSPARENT lift the check.
-        let freebind = self.options.lock().ip_freebind;
+        let freebind = {
+            let o = self.options.lock();
+            o.ip_freebind || o.ext.ip_transparent
+        };
         if !super::inet4_bindable(ns, ip, freebind) {
             return SocketOpResult::Err(SockError::AddrNotAvail);
         }
@@ -791,27 +746,13 @@ impl SocketFile {
         if !is_unbound(&self.state.lock()) {
             return SocketOpResult::Err(SockError::InvalidArg);
         }
-        let me = {
-            let o = self.options.lock();
-            BindView {
-                addr: ip,
-                peer: None,
-                dev: o.bindtodevice_index,
-                reuseaddr: o.reuseaddr,
-                reuseport: o.reuseport,
-                uid: self.local_cred.lock().uid,
-            }
-        };
+        let bind_addr = super::inet_port::BindAddr::V4(ip);
         let port = if port == 0 {
-            match alloc_port(map, ns, &me, self) {
+            match super::inet_port::pick_and_reserve(self, bind_addr) {
                 Some(p) => p,
                 None => return SocketOpResult::Err(SockError::AddrInUse),
             }
-        } else if lport_inuse(map, ns, port, &me, self) {
-            return SocketOpResult::Err(SockError::AddrInUse);
-        } else if let Err(e) =
-            super::inet_port::reserve(self, port, super::inet_port::BindAddr::V4(ip))
-        {
+        } else if let Err(e) = super::inet_port::reserve(self, port, bind_addr) {
             return SocketOpResult::Err(e);
         } else {
             port
@@ -872,21 +813,11 @@ impl SocketFile {
                 _ => (INADDR_ANY, false),
             }
         };
-        let ns = self.net_ns_id();
-        let me = {
-            let o = self.options.lock();
-            BindView {
-                addr,
-                peer: None,
-                dev: o.bindtodevice_index,
-                reuseaddr: o.reuseaddr,
-                reuseport: o.reuseport,
-                uid: self.local_cred.lock().uid,
-            }
-        };
-        let port = alloc_port(map, ns, &me, self).ok_or(SockError::WouldBlock)?;
+        let bind_addr = super::inet_port::BindAddr::V4(addr);
+        let port =
+            super::inet_port::pick_and_reserve(self, bind_addr).ok_or(SockError::WouldBlock)?;
         self.install_binding(addr, port, addr_locked, false);
-        hash(map, ns, port, self);
+        hash(map, self.net_ns_id(), port, self);
         Ok(())
     }
 
@@ -950,6 +881,7 @@ impl SocketFile {
             // (`net/ipv4/datagram.c:64-70`).
             if *local_addr == INADDR_ANY {
                 *local_addr = src;
+                super::inet_port::set_address(self, super::inet_port::BindAddr::V4(src));
             }
             *peer = Some((ip, port));
         }
@@ -983,6 +915,7 @@ impl SocketFile {
                 *peer = None;
                 if !*addr_locked {
                     *local_addr = INADDR_ANY;
+                    super::inet_port::set_address(self, super::inet_port::BindAddr::V4(INADDR_ANY));
                 }
                 if *port_locked || *local_port == 0 {
                     None
@@ -1002,6 +935,7 @@ impl SocketFile {
             let mut o = self.options.lock();
             o.bindtodevice_index = 0;
         }
+        self.update_bind();
         if let Some(p) = freed_port {
             if let Some(map) = bound.as_mut() {
                 unhash(map, ns, p, self);

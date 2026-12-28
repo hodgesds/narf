@@ -652,6 +652,12 @@ pub fn ip_forward() -> bool {
     narf_lib::sysctl::ipv4::ip_forward()
 }
 
+/// `net.ipv6.bindv6only`: what IPV6_V6ONLY of a new IPv6 socket is.
+#[inline]
+pub fn ipv6_bindv6only() -> bool {
+    IPV6_BINDV6ONLY.load(Ordering::Relaxed) != 0
+}
+
 /// True iff IPv6 forwarding is globally enabled.
 #[inline]
 pub fn ipv6_forwarding() -> bool {

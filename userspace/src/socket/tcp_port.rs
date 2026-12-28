@@ -16,6 +16,7 @@
 use narf_net::local_ports::{LocalPorts, PortSet};
 use narf_net::tcp::port_users::{self, LocalAddr, PortSharing};
 
+use super::inet_port::BindAddr;
 use super::*;
 
 /// The address of one end.
@@ -32,13 +33,6 @@ impl TcpAddr {
             Self::V6(addr) => addr == [0; 16],
         }
     }
-
-    fn same_family(self, other: Self) -> bool {
-        matches!(
-            (self, other),
-            (Self::V4(_), Self::V4(_)) | (Self::V6(_), Self::V6(_))
-        )
-    }
 }
 
 /// What two binds are compared by.
@@ -46,6 +40,8 @@ impl TcpAddr {
 struct Binding {
     ns: u64,
     addr: TcpAddr,
+    /// `sk->sk_ipv6only`.
+    v6only: bool,
     /// `sk->sk_bound_dev_if`.
     oif: u32,
     sharing: PortSharing,
@@ -90,25 +86,35 @@ impl Binding {
         Self {
             ns,
             addr,
+            v6only: o.ipv6_v6only,
             oif: o.bindtodevice_index,
             sharing: socket.sharing(&o),
         }
     }
 
+    /// The addresses that a socket with this binding receives on.
+    fn receives_on(&self) -> BindAddr {
+        match self.addr {
+            TcpAddr::V4(addr) => BindAddr::V4(addr),
+            TcpAddr::V6(addr) => BindAddr::V6 {
+                addr,
+                v6only: self.v6only,
+            },
+        }
+    }
+
     /// `inet_bind_conflict`: whether `other` keeps a socket with this binding
-    /// off its port. Two binds of one family overlap when their addresses are
-    /// equal or either is the unspecified one, and their devices are the same
-    /// or either has none. They still share the port when both set
-    /// SO_REUSEPORT and have one uid, or both set SO_REUSEADDR and `other` is
-    /// not `listening`.
+    /// off its port. Two binds, of whichever family, overlap when one address
+    /// can come to both, and their devices are the same or either has none.
+    /// They still share the port when both set SO_REUSEPORT and have one uid,
+    /// or both set SO_REUSEADDR and `other` is not `listening`.
     ///
     /// A bind that names its port has `named` set. Where the kernel picks the
     /// port, SO_REUSEPORT does not count, and SO_REUSEADDR does only with
     /// `relax` (`ip_autobind_reuse`).
     fn conflicts(&self, other: &Self, listening: bool, named: bool, relax: bool) -> bool {
         let overlap = self.ns == other.ns
-            && self.addr.same_family(other.addr)
-            && (self.addr == other.addr || self.addr.is_any() || other.addr.is_any())
+            && self.receives_on().overlaps(other.receives_on())
             && (self.oif == 0 || other.oif == 0 || self.oif == other.oif);
         let (ours, theirs) = (&self.sharing, &other.sharing);
         let reuseport = ours.reuseport && theirs.reuseport && ours.uid == theirs.uid;
@@ -121,9 +127,7 @@ impl Binding {
     }
 
     /// [`Self::conflicts`] with a connection of the TCP stack that has `port`.
-    /// One in TIME-WAIT has no owner any more, whose uid would count. Where the
-    /// kernel picks the port for the unspecified address, one of the other
-    /// family counts too: Linux compares addresses that both can receive on.
+    /// One in TIME-WAIT has no owner any more, whose uid would count.
     fn conflicts_with_connection(&self, port: u16, named: bool, relax: bool) -> bool {
         if named && self.sharing.reuseaddr && port_users::all_reuse_address(self.ns, port) {
             return false;
@@ -139,11 +143,11 @@ impl Binding {
                     LocalAddr::V4(addr) => TcpAddr::V4(u32::from_be_bytes(addr)),
                     LocalAddr::V6(addr) => TcpAddr::V6(addr),
                 },
+                v6only: user.v6only,
                 oif: user.oif,
                 sharing,
             };
-            let other_family = !named && self.addr.is_any() && !self.addr.same_family(other.addr);
-            other_family || self.conflicts(&other, false, named, relax)
+            self.conflicts(&other, false, named, relax)
         })
     }
 }
@@ -175,7 +179,11 @@ impl SocketFile {
     ) -> Result<u16, SockError> {
         let ns = self.net_ns_id();
         let mut binds = BINDS.lock();
-        let binding = Binding::of(self, ns, addr);
+        let mut binding = Binding::of(self, ns, addr);
+        if let (TcpAddr::V6(addr), None) = (addr, peer) {
+            // The option is set once the bind has succeeded.
+            binding.v6only |= inet6_dgram::ipv6_only_address(&addr);
+        }
         let range = self.options.lock().ext.ip_local_port_range;
         binds.retain(TcpBind::is_live);
         let chosen = if port != 0 {
@@ -199,14 +207,10 @@ impl SocketFile {
             // What is taken still with `ip_autobind_reuse`.
             let mut kept = PortSet::default();
             for held in binds.iter().filter(|held| held.binding.ns == ns) {
-                // The other family's ports are left out where Linux would
-                // compare addresses that both can receive on.
-                let other_family =
-                    !addr.same_family(held.binding.addr) && (held.peer.is_none() || addr.is_any());
-                if other_family || binding.conflicts(&held.binding, held.listening, false, false) {
+                if binding.conflicts(&held.binding, held.listening, false, false) {
                     taken.insert(held.port);
                 }
-                if other_family || binding.conflicts(&held.binding, held.listening, false, true) {
+                if binding.conflicts(&held.binding, held.listening, false, true) {
                     kept.insert(held.port);
                 }
             }
