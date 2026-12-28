@@ -201,8 +201,14 @@ impl SocketFile {
             SO_RCVLOWAT => {
                 let mut v = if val < 0 { i32::MAX } else { val };
                 if self.is_tcp() {
-                    // `tcp_set_rcvlowat`: capped at half of tcp_rmem[2].
-                    v = v.min(6_291_456 >> 1);
+                    // `tcp_set_rcvlowat`: at most what a full buffer offers, that of
+                    // SO_RCVBUF or the largest that tcp_rmem allows.
+                    let o = self.options.lock();
+                    let most = match o.ext.buf_lock & SOCK_RCVBUF_LOCK {
+                        0 => narf_lib::sysctl::ipv4::TCP_RMEM_MAX.load(Ordering::Relaxed),
+                        _ => o.rcvbuf,
+                    };
+                    v = v.min((most / 2) as i32);
                 }
                 // `sk_setsockopt` SO_RCVLOWAT: stream readiness and
                 // blocking reads wait for this many buffered bytes

@@ -3651,6 +3651,10 @@ up to `net.ipv4.tcp_wmem[2]`, unless TCP is short of memory
 buffer, and `net.ipv4.tcp_moderate_rcvbuf=0` disables receive growth. A receive
 limit never shrinks, a send limit only for want of memory
 (`sk_stream_moderate_sndbuf`). `tcp_info.rcv_space` reports the current receive limit.
+`SO_RCVLOWAT` (`tcp::core::set_rcvlowat`) raises the receive limit to what the reader
+waits for, unless `SO_RCVBUF` set it (`tcp_set_rcvlowat`). `PollState::rcv_full` says
+that no more comes before something is read, which ends a wait for `SO_RCVLOWAT`
+(`tcp_epollin_ready`).
 
 ### Transmit backpressure (`txq`)
 

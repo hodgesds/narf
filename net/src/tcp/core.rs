@@ -3731,6 +3731,9 @@ pub struct PollState {
     /// `tcp_poll` compares it against `SO_RCVLOWAT`, and `SIOCINQ`
     /// reports it.
     pub rcv_bytes: usize,
+    /// A reader must not wait for `SO_RCVLOWAT`: no more comes before it has read
+    /// something.
+    pub rcv_full: bool,
     pub writable: bool,
     pub err: bool,
     pub hup: bool,
@@ -3790,6 +3793,7 @@ fn poll_state_tcp(id: u32) -> PollState {
             PollState {
                 readable: t.user_can_read(),
                 rcv_bytes: t.recv_buf.in_order_len(),
+                rcv_full: window::needs_a_read(&t),
                 writable: t.user_can_write(),
                 err: t.sk_err != 0,
                 hup: t.is_over(),
@@ -3805,6 +3809,7 @@ fn poll_state_tcp(id: u32) -> PollState {
         None => PollState {
             readable: true,
             rcv_bytes: 0,
+            rcv_full: false,
             writable: true,
             err: TOMBSTONES
                 .lock()
@@ -4908,7 +4913,9 @@ pub fn set_buffer_limits(id: u32, snd: Option<u32>, rcv: Option<u32>) -> Result<
 /// `SO_RCVLOWAT`: a reader waits for `bytes`, 1 at least.
 pub fn set_rcvlowat(id: u32, bytes: i32) -> Result<(), ()> {
     let arc = lookup_tcb(id).ok_or(())?;
-    arc.lock().rcvlowat = bytes.max(1) as u32;
+    window::set_rcvlowat(&mut arc.lock(), bytes.max(1) as u32);
+    // It may wait for less now (`tcp_data_ready`).
+    crate::readiness::notify(id as u64);
     Ok(())
 }
 

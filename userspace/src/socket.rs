@@ -63,6 +63,8 @@ mod netlink_queue;
 mod optmem;
 #[cfg(feature = "kernel-test")]
 mod queue_limit_tests;
+#[cfg(feature = "kernel-test")]
+mod rcvlowat_tests;
 mod rtnl_net;
 mod scm;
 mod send_room;
@@ -6902,9 +6904,11 @@ impl SocketFile {
                 // or deliver is not here yet.
                 let rx_closed = rx.is_closed() && !rx.psock.eof_held();
                 // `tcp_poll` / `unix_poll`: readable once the buffered
-                // bytes reach SO_RCVLOWAT; a shut receive side (EOF) is
-                // readable at any count so the reader sees the close.
-                if rx.len() >= self.rcvlowat() || rx_closed {
+                // bytes reach SO_RCVLOWAT, or no more fit; a shut receive
+                // side (EOF) is readable at any count so the reader sees
+                // the close.
+                let full = self.domain != AF_UNIX && !rx.has_space();
+                if rx.len() >= self.rcvlowat() || rx_closed || full {
                     bits |= narf_filesystem::POLL_IN;
                     if self.domain == AF_UNIX || self.kind == SOCK_STREAM {
                         bits |= narf_filesystem::POLL_RDNORM;
@@ -7008,10 +7012,15 @@ impl SocketFile {
                 let poll = narf_net::tcp_stack::poll_state(*tcb_id);
                 let mut bits = 0;
                 // `tcp_poll`: EPOLLIN once `rcv_nxt - copied_seq` reaches
-                // SO_RCVLOWAT, or at once on receive shutdown / close /
-                // error (the reader must observe EOF and the error).
+                // SO_RCVLOWAT or the buffer is full, or at once on receive
+                // shutdown / close / error (the reader must observe EOF and
+                // the error).
                 if poll.readable
-                    && (poll.rcv_bytes >= self.rcvlowat() || poll.rdhup || poll.hup || poll.err)
+                    && (poll.rcv_bytes >= self.rcvlowat()
+                        || poll.rcv_full
+                        || poll.rdhup
+                        || poll.hup
+                        || poll.err)
                 {
                     bits |= narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM;
                 }
@@ -7403,7 +7412,8 @@ impl SocketFile {
     /// waiting for `SO_RCVLOWAT`: some bytes are buffered but fewer than
     /// `min(sk_rcvlowat, buf_len)` (Linux `sock_rcvlowat(sk, waitall,
     /// len)` is the `tcp_recvmsg` target), and the stream is not at EOF
-    /// or in error, either of which ends the wait at any count. An empty
+    /// or in error, either of which ends the wait at any count, as a TCP
+    /// buffer that takes no more does until it has been read. An empty
     /// queue is the ordinary WouldBlock wait, not this one; datagram
     /// sockets never wait for the mark (`datagram_poll`).
     pub(crate) fn stream_rcv_below_lowat(&self, buf_len: usize) -> bool {
@@ -7418,9 +7428,20 @@ impl SocketFile {
         if queued == 0 || queued >= target {
             return false;
         }
+        let full = match &*self.state.lock() {
+            SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } => {
+                narf_net::tcp_stack::poll_state(*tcb_id).rcv_full
+            }
+            SocketState::InetConnected { rx, .. } | SocketState::Inet6Connected { rx, .. } => {
+                !rx.has_space()
+            }
+            _ => false,
+        };
         let bits = self.poll_readiness();
-        bits & (narf_filesystem::POLL_HUP | crate::epoll::EPOLLRDHUP | narf_filesystem::POLL_ERR)
-            == 0
+        !full
+            && bits
+                & (narf_filesystem::POLL_HUP | crate::epoll::EPOLLRDHUP | narf_filesystem::POLL_ERR)
+                == 0
     }
 
     /// Per-op dispatcher. The SocketOp enum carries the operation

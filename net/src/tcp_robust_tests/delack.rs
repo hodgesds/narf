@@ -190,6 +190,14 @@ fn smoke_acks_go_with_the_window_and_the_reader() -> TestResult {
                 && recv_errno(id, &mut buf) == Ok(6)
                 && sent() == [(FLAG_ACK, 0, 5_850)],
             "the ACK of a message does not go out with the read of its end",
+        )?;
+
+        window(64_000, 64_000);
+        let _ = __with_tcb_mut(id, |t| t.rcvlowat = 10_000);
+        check(
+            arrive(peer, 5_850, 1_460, 0).is_empty()
+                && arrive(peer, 7_310, 1_460, 0) == [(FLAG_ACK, 0, 8_770)],
+            "a reader that waits for SO_RCVLOWAT keeps the ACKs back",
         )
     })
 }

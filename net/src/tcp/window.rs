@@ -299,6 +299,28 @@ pub(super) fn known_part(t: &Tcb, seq: u32) -> Option<SackBlock> {
     })
 }
 
+/// `tcp_epollin_ready`, as far as it does not go by `SO_RCVLOWAT`: a reader has to take
+/// something before more can come.
+pub(super) fn needs_a_read(t: &Tcb) -> bool {
+    t.recv_buf.has_data()
+        && (t.mem.under_pressure()
+            || t.recv_buf.is_nearly_full()
+            || receive_window(t) <= rcv_mss(t))
+}
+
+/// `tcp_set_rcvlowat`: a reader waits for `bytes`, for which the buffer has room from now
+/// on, unless `SO_RCVBUF` has set its size.
+pub(super) fn set_rcvlowat(t: &mut Tcb, bytes: u32) {
+    t.rcvlowat = bytes.max(1);
+    if t.rcv_space.locked || bytes as usize <= t.recv_buf.limit {
+        return;
+    }
+    t.recv_buf.limit = bytes as usize;
+    if t.window_clamp != 0 {
+        t.window_clamp = t.window_clamp.max(bytes);
+    }
+}
+
 /// `tcp_grow_window`: `len` bytes arrived and were kept, so the next windows may be
 /// larger, by two segments or by twice of that.
 pub(super) fn grow(t: &mut Tcb, len: u32) {

@@ -511,6 +511,13 @@ impl RecvBuf {
         self.charged() > self.rcvbuf()
     }
 
+    /// `tcp_rmem_pressure`: more than seven eighths of `sk_rcvbuf` are taken. In-order data
+    /// counts twice, as the window that it takes away.
+    pub fn is_nearly_full(&self) -> bool {
+        let limit = self.rcvbuf();
+        self.charged() + self.in_order.len() > limit - limit / 8
+    }
+
     /// Give a run's memory back that has left `ofo`.
     fn uncharge(&mut self, run: &Vec<u8>) {
         self.ofo_bytes -= run.len();
