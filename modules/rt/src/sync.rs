@@ -25,6 +25,18 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 
+/// A waiter's part in the holder's progress: the holder may allocate, which can
+/// flush every CPU's TLB and wait for each to answer. The kernel answers for a
+/// caller with interrupts masked when that caller reads the clock.
+fn answer_other_cpus() {
+    // Host tests wait for no CPU.
+    #[cfg(target_os = "none")]
+    // SAFETY: takes nothing and reads a clock.
+    unsafe {
+        crate::abi::narf_monotonic_ns();
+    }
+}
+
 /// A test-and-test-and-set spin lock.
 pub struct SpinLock<T: ?Sized> {
     locked: AtomicBool,
@@ -55,12 +67,17 @@ impl<T> SpinLock<T> {
 impl<T: ?Sized> SpinLock<T> {
     /// Spin until the lock is acquired.
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
+        let mut spins: u32 = 0;
         loop {
             if let Some(guard) = self.try_lock() {
                 return guard;
             }
             while self.locked.load(Ordering::Relaxed) {
                 core::hint::spin_loop();
+                spins = spins.wrapping_add(1);
+                if spins & 0xFF == 0 {
+                    answer_other_cpus();
+                }
             }
         }
     }
