@@ -30,6 +30,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::addr_groups::{self, RTM_GETMULTICAST};
 use super::devices::{self, Device, Numbers};
 use super::link_ops::{LinkNet, LinkNets};
 use super::nsid::{self, net_by_id_capable};
@@ -551,6 +552,8 @@ enum Table {
     Addr4,
     /// `inet6_dump_ifaddr`.
     Addr6,
+    /// `inet6_dump_ifmcaddr`.
+    AddrGroups(addr_groups::Kind),
     /// `inet_dump_fib`.
     Route4,
     /// `inet6_dump_fib`.
@@ -601,6 +604,7 @@ fn registered(msg_type: u16, family: u8) -> Option<&'static [Table]> {
         (RTM_GETADDR, 0) => &[Table::Addr4, Table::Addr6],
         (RTM_GETADDR, AF_INET) => &[Table::Addr4],
         (RTM_GETADDR, AF_INET6) => &[Table::Addr6],
+        (RTM_GETMULTICAST, AF_INET6) => &[Table::AddrGroups(addr_groups::Kind::Multicast)],
         (RTM_GETROUTE, 0) => &[Table::Route4, Table::Route6, Table::Ipmr, Table::Ip6mr],
         (RTM_GETROUTE, AF_INET) => &[Table::Route4],
         (RTM_GETROUTE, AF_INET6) => &[Table::Route6],
@@ -635,6 +639,7 @@ pub fn is_dump_type(msg_type: u16) -> bool {
         msg_type,
         RTM_GETLINK
             | RTM_GETADDR
+            | RTM_GETMULTICAST
             | RTM_GETROUTE
             | RTM_GETNEIGH
             | RTM_GETRULE
@@ -868,6 +873,7 @@ impl Table {
             Self::LinkIpmr => dump_ipmr_link(d),
             Self::Addr4 => dump_addr4(d),
             Self::Addr6 => dump_addr6(d),
+            Self::AddrGroups(kind) => dump_addr_groups(d, kind),
             Self::Route4 => dump_fib4(d),
             Self::Route6 => dump_fib6(d),
             Self::Ipmr => dump_mr(d, RTNL_FAMILY_IPMR),
@@ -1406,6 +1412,37 @@ fn dump_addr6(d: &mut Dump<'_>) -> Result<(), i32> {
         }
         d.reader.cond_resched();
     }
+}
+
+/// `inet6_dump_addr` for the multicast groups of the devices.
+fn dump_addr_groups(d: &mut Dump<'_>, kind: addr_groups::Kind) -> Result<(), i32> {
+    let mut only = 0;
+    let mut flags = 0;
+    if d.strict {
+        only = valid_dump_ifaddr_req(d, true)?;
+        if only != 0 {
+            flags = NLM_F_DUMP_FILTERED;
+            if !d.dev_exists(only) {
+                return Err(ENODEV);
+            }
+        }
+    }
+    let (net, seq) = (d.net(), d.seq);
+    d.cb.seq = base_seq(net, Counted::Ipv6);
+    d.for_each_device(|d, device| {
+        let ifindex = device.ifindex();
+        if only != 0 && only != ifindex {
+            return Ok(());
+        }
+        let entries = addr_groups::of_device(net, kind, device.name());
+        for entry in entries.iter().skip(d.place.index) {
+            let message = addr_groups::dumped(kind, seq, entry);
+            d.push_target(message, flags, IFA_TARGET_NETNSID)?;
+            d.place.index += 1;
+        }
+        d.place.index = 0;
+        Ok(())
+    })
 }
 
 // ── RTM_GETROUTE ────────────────────────────────────────────────────────

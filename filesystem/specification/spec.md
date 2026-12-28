@@ -5163,9 +5163,11 @@ administers the namespace the owner's mode bits (`net_ctl_permissions`).
 The raw IPv4 and IPv6 tables enumerate raw IP sockets with their creator UID,
 inode and IP protocol in the local port column. The multicast tables show
 interface indices, group addresses and device membership counts for the
-selected namespace, including implicit all-hosts and all-nodes groups, and in `igmp6`
-the solicited-node groups of the addresses and those of all routers. `mcfilter6` has its
-heading alone.
+selected namespace, including implicit all-hosts and all-nodes groups. `igmp6` lists
+those of each device from the newest on, the solicited-node groups of the addresses and
+those of all routers among them, with their `MAF_*` flags and the time until the next
+report; `mcfilter6` has the sources that sockets want or exclude there
+(`install_ipv6_groups`).
 
 `/proc/net/tcp` rows follow Linux `get_tcp4_sock` column order through the
 congestion-window and slow-start-threshold tail. Timer, probe, RTO, delayed-ACK,

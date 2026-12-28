@@ -119,9 +119,18 @@ pub(super) struct NamespacedAddr {
     /// How many temporary addresses were tried for this one, or whether the next was
     /// made for a temporary one (`regen_count`).
     pub(super) regen_count: i32,
+    /// What the device is in for its sake.
+    brought: Brought,
     /// `ipv6_add_addr` allocates with `__GFP_ACCOUNT`. Empty for an address that
     /// the kernel gave itself.
     _memory: ObjMemory,
+}
+
+/// The groups that a device is in for the sake of an address.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Brought {
+    /// The solicited-node group of the address (`addrconf_join_solict`).
+    solicited: bool,
 }
 
 /// `struct inet6_ifaddr` as `inet6_fill_ifaddr` shows it.
@@ -136,6 +145,7 @@ pub(crate) struct Ifa {
     pub(crate) proto: u8,
     pub(crate) cstamp_ns: u64,
     pub(crate) tstamp_ns: u64,
+    brought: Brought,
 }
 
 impl NamespacedAddr {
@@ -161,6 +171,7 @@ impl NamespacedAddr {
             tstamp_ns: now_ns,
             public: None,
             regen_count: 0,
+            brought: Brought::default(),
             _memory: ObjMemory::default(),
         }
     }
@@ -173,6 +184,7 @@ impl NamespacedAddr {
             proto: self.proto,
             cstamp_ns: self.cstamp_ns,
             tstamp_ns: self.tstamp_ns,
+            brought: self.brought,
         }
     }
 
@@ -203,6 +215,7 @@ impl From<Ipv6IfAddr> for Ifa {
             addr,
             cstamp_ns: 0,
             tstamp_ns: 0,
+            brought: Brought::default(),
         }
     }
 }
@@ -422,29 +435,33 @@ pub fn multicast_mac(group: &[u8; 16]) -> [u8; 6] {
     [0x33, 0x33, group[12], group[13], group[14], group[15]]
 }
 
-/// Register/drop the hardware multicast groups an IPv6 address
-/// needs on its device (Linux `addrconf_join_solict` /
-/// `igmp6_join_group` -> `dev_mc_add`): the solicited-node
-/// group for DAD/ND and the all-nodes group. Refcounted in
-/// `dev_hw_addr_add`, so several addresses sharing a
-/// solicited-node group (same low 24 bits) hold one entry.
-/// Loopback has no Ethernet filter and is skipped. A device
-/// that is not (yet) registered simply has nowhere to record
-/// the group; address configuration itself must not fail.
-fn mc_hw_addr(net_ns_id: u64, iface: &str, addr: &[u8; 16], add: bool) {
-    if iface == "lo" || *addr == LOOPBACK {
-        return;
-    }
-    let Some(dev) = crate::iface::lookup_in(net_ns_id, iface) else {
-        return;
-    };
-    for group in [ALL_NODES_MULTICAST, solicited_node_multicast(addr)] {
-        let mac = multicast_mac(&group);
-        if add {
-            let _ = crate::iface::dev_hw_addr_add(net_ns_id, dev.ifindex, mac, false);
-        } else {
-            let _ = crate::iface::dev_hw_addr_del(net_ns_id, dev.ifindex, mac, false);
+/// Have `iface` in what its addresses bring with them: the solicited-node group of each,
+/// which probes and solicitations for it go to (`addrconf_join_solict`).
+#[inline(never)]
+pub(super) fn join_groups(net_ns_id: u64, iface: &str) {
+    let solicited = iface != "lo" && !asks_nobody(iface);
+    let mut wanted = Vec::new();
+    for e in ADDRS
+        .of(net_ns_id)
+        .lock()
+        .iter_mut()
+        .filter(|e| e.addr.iface == iface)
+    {
+        if solicited && !e.brought.solicited {
+            e.brought.solicited = true;
+            wanted.push(e.addr.addr);
         }
+    }
+    for addr in &wanted {
+        super::mcast::solicited(net_ns_id, iface, addr, true);
+    }
+}
+
+/// `__ipv6_ifa_notify` for RTM_DELADDR: `addr` is gone from its device, and with it what
+/// it had `brought`.
+fn leave_groups(net_ns_id: u64, addr: &Ipv6IfAddr, brought: Brought) {
+    if brought.solicited {
+        super::mcast::solicited(net_ns_id, &addr.iface, &addr.addr, false);
     }
 }
 
@@ -466,12 +483,12 @@ pub(crate) fn add_for_task_in(net_ns_id: u64, addr: Ipv6IfAddr) -> Result<(), i3
 }
 
 fn insert_in(net_ns_id: u64, addr: Ipv6IfAddr, memory: ObjMemory) {
-    let existed = {
+    let before = {
         let addrs = ADDRS.of_mut(net_ns_id);
         let mut g = addrs.lock();
         changed(net_ns_id, Counted::Ipv6);
         let same = |e: &NamespacedAddr| e.addr.iface == addr.iface && e.addr.addr == addr.addr;
-        let existed = g.iter().any(same);
+        let before = g.iter().find(|e| same(e)).map(NamespacedAddr::shown);
         g.retain(|e| !same(e));
         g.push(NamespacedAddr {
             addr: addr.clone(),
@@ -482,12 +499,12 @@ fn insert_in(net_ns_id: u64, addr: Ipv6IfAddr, memory: ObjMemory) {
             _memory: memory,
             ..NamespacedAddr::new(net_ns_id, addr.clone(), None, monotonic_ns())
         });
-        existed
+        before
     };
-    // Re-adding the same address (lifetime refresh) must not
-    // double-count its multicast groups.
-    if !existed {
-        mc_hw_addr(net_ns_id, &addr.iface, &addr.addr, true);
+    join_groups(net_ns_id, &addr.iface);
+    // Only now, so that the device does not leave what it is to be in.
+    if let Some(before) = before {
+        leave_groups(net_ns_id, &before.addr, before.brought);
     }
 }
 
@@ -575,7 +592,7 @@ pub(crate) fn configure_in(
     if known.is_some() {
         return Ok(());
     }
-    mc_hw_addr(net_ns_id, iface, &addr, true);
+    join_groups(net_ns_id, iface);
     match dad {
         // The link may have become ready since it was looked at.
         Some(dad) if dad.held => dad_run(net_ns_id, iface),
@@ -807,6 +824,7 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
     let keeps = sysctl::keep_addr_on_down(net_ns_id, iface);
     let dad = Dad::begin(net_ns_id, iface, true, 0);
     let mut gone = Vec::new();
+    let mut kept = Vec::new();
     {
         let table = ADDRS.of(net_ns_id);
         let mut addrs = table.lock();
@@ -824,6 +842,8 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
                 addrs.remove(at);
                 continue;
             }
+            // [`device_up`] has the device join them again.
+            kept.push((e.addr.clone(), core::mem::take(&mut e.brought)));
             if dad.is_some() && !e.nodad {
                 e.dad = dad;
                 e.addr.state = AddrState::Tentative;
@@ -832,10 +852,14 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
         }
     }
     changed(net_ns_id, Counted::Ipv6);
+    for (addr, brought) in &kept {
+        leave_groups(net_ns_id, addr, *brought);
+    }
     for ifa in &gone {
-        mc_hw_addr(net_ns_id, iface, &ifa.addr.addr, false);
+        leave_groups(net_ns_id, &ifa.addr, ifa.brought);
         crate::netlink_route::rtmsg_ifaddr6(net_ns_id, RTM_DELADDR, ifa);
     }
+    super::mcast::down(net_ns_id, iface);
 }
 
 /// `addrconf_notify` for NETDEV_UP: the prefixes of the addresses without an end
@@ -857,6 +881,11 @@ pub(crate) fn device_up(net_ns_id: u64, iface: &str) {
             continue;
         }
         add_prefix_route(net_ns_id, addr, *metric);
+    }
+    join_groups(net_ns_id, iface);
+    if iface == "lo" {
+        // [`super::conf`] does it for the others, once they have carrier.
+        super::mcast::up(net_ns_id, iface);
     }
 }
 
@@ -901,7 +930,7 @@ fn remove_where(net_ns_id: u64, iface: &str, gone: impl Fn(&NamespacedAddr) -> b
         changed(net_ns_id, Counted::Ipv6);
     }
     for (ifa, has_route) in &taken {
-        mc_hw_addr(net_ns_id, iface, &ifa.addr.addr, false);
+        leave_groups(net_ns_id, &ifa.addr, ifa.brought);
         if *has_route {
             drop_prefix_route(net_ns_id, &ifa.addr);
         }
@@ -1025,7 +1054,7 @@ pub(super) fn autoconf_in(
         }
         Some(_) => {}
         None => {
-            mc_hw_addr(net_ns_id, &addr.iface, &addr.addr, true);
+            join_groups(net_ns_id, &addr.iface);
             super::timer::arm_at(dad.map_or(0, |dad| dad.next_ns));
         }
     }
@@ -1104,6 +1133,7 @@ fn dad_completed(done: &Completed) {
     let (net_ns_id, addr) = (done.net_ns_id, &done.ifa.addr);
     changed(net_ns_id, Counted::Ipv6);
     crate::netlink_route::rtmsg_ifaddr6(net_ns_id, RTM_NEWADDR, &done.ifa);
+    join_groups(net_ns_id, &addr.iface);
     if done.announce && sysctl::is_on(net_ns_id, &addr.iface, Key::NdiscNotify) {
         let _ = crate::ipv6_stack::send_unsolicited_na_for_in(net_ns_id, &addr.iface, addr.addr);
     }
@@ -1195,7 +1225,7 @@ pub(super) fn push(new: NamespacedAddr, iface: &str) {
         changed(net_ns_id, Counted::Ipv6);
         table.push(new);
     }
-    mc_hw_addr(net_ns_id, iface, &addr, true);
+    join_groups(net_ns_id, iface);
     super::timer::arm_at(due);
 }
 
@@ -1224,7 +1254,7 @@ fn dad_stop(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
         }
         g.remove(at)
     };
-    mc_hw_addr(net_ns_id, iface, addr, false);
+    leave_groups(net_ns_id, &gone.addr, gone.brought);
     crate::netlink_route::rtmsg_ifaddr6(net_ns_id, RTM_DELADDR, &gone.shown());
     if let Some(public) = gone.public {
         tempaddr::make(net_ns_id, iface, &public, monotonic_ns());
@@ -1283,7 +1313,7 @@ pub fn remove_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) -> bool {
     let Some(gone) = removed else {
         return false;
     };
-    mc_hw_addr(net_ns_id, iface, addr, false);
+    leave_groups(net_ns_id, &gone.addr, gone.brought);
     if gone.addr.permanent() && !gone.noprefixroute {
         drop_prefix_route(net_ns_id, &gone.addr);
     }
@@ -1605,7 +1635,7 @@ pub fn age_tick(now_ns: u64) -> Option<u64> {
     // explicit remove; the iface lock is never taken under ADDRS.
     for (net_ns_id, ifa) in &ended {
         changed(*net_ns_id, Counted::Ipv6);
-        mc_hw_addr(*net_ns_id, &ifa.addr.iface, &ifa.addr.addr, false);
+        leave_groups(*net_ns_id, &ifa.addr, ifa.brought);
         crate::netlink_route::rtmsg_ifaddr6(*net_ns_id, RTM_DELADDR, ifa);
     }
     (next < FOREVER_NS).then_some(next)

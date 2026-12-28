@@ -14,7 +14,7 @@ use narf_lib::sysctl::ipv6::{self as sysctl, Key, Target};
 use narf_lib::tcb_arena::TcbString;
 use narf_scheduler::narf_time::monotonic_ns;
 
-use super::{addrs, ifid};
+use super::{addrs, ifid, mcast};
 use crate::iface::walk::{changed, Counted};
 use crate::iface::{self, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
@@ -94,7 +94,7 @@ static IDEVS: PerNet<TcbMap<TcbString, Idev>> = PerNet::new(TcbMap::new());
 pub(crate) const NAMESPACE_MEMORY: usize = sysctl::NAMESPACE_MEMORY + 2 * super::mib::MIB_MEMORY;
 /// What it keeps for a device.
 pub(crate) const DEVICE_MEMORY: usize =
-    size_of::<Idev>() + sysctl::DEVICE_MEMORY + super::mib::MIB_MEMORY;
+    size_of::<Idev>() + sysctl::DEVICE_MEMORY + super::mib::MIB_MEMORY + mcast::DEVICE_MEMORY;
 
 /// Whether a device may have an `mtu` below its own (`net.ipv6.conf.<dev>.mtu`).
 static MTU_LIMITED: AtomicBool = AtomicBool::new(false);
@@ -229,7 +229,7 @@ pub(super) fn is_registered(net_ns_id: u64, name: &str) -> bool {
     iface::mac_in(net_ns_id, name).is_some()
 }
 
-fn has_room(dev: &NetIfaceSnapshot) -> bool {
+pub(super) fn has_room(dev: &NetIfaceSnapshot) -> bool {
     dev.mtu >= IPV6_MIN_MTU || dev.name == "lo"
 }
 
@@ -263,6 +263,7 @@ pub(crate) fn is_disabled(net_ns_id: u64, name: &str) -> bool {
 
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     IDEVS.remove(net_ns_id);
+    mcast::remove_namespace(net_ns_id);
     super::mib::remove_namespace(net_ns_id);
 }
 
@@ -305,11 +306,18 @@ fn netdevice_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
             if get(net_ns_id, name).flags & IF_READY == 0 {
                 came_up(dev);
             } else {
+                // It may be on another link now, whose switches do not know its groups.
+                if !is_slave(name) && may_send(dev) {
+                    mcast::up(net_ns_id, name);
+                }
                 addrs::dad_run(net_ns_id, name);
             }
         }
+        // `ipv6_mc_netdev_event`.
+        nn::NETDEV_RESEND_IGMP => mcast::resend(net_ns_id, name),
         nn::NETDEV_CHANGEMTU => mtu_changed(dev, info.old_mtu),
         nn::NETDEV_UNREGISTER => {
+            mcast::remove_device(net_ns_id, name);
             addrs::remove_interface(name);
             IDEVS.of(net_ns_id).lock().remove(name);
             super::mib::remove_device(net_ns_id, name);
@@ -332,9 +340,7 @@ pub(crate) fn device_came(dev: &NetIfaceSnapshot) {
     if ifid::has_no_address(name) {
         sysctl::set_device_in(net_ns_id, name, Key::UseTempaddr, -1);
     }
-    if sysctl::device_in(net_ns_id, name, Key::Forwarding) != 0 {
-        super::mcast::routers_changed(net_ns_id, name, true);
-    }
+    mcast::came(net_ns_id, name);
     netconf::notify(net_ns_id, netconf::Place::Device(name), Changed::Everything);
     // One whose driver registers it up.
     if dev.link_up {
@@ -355,23 +361,26 @@ fn is_slave(name: &str) -> bool {
     crate::bonding::bond_of_slave(name).is_some()
 }
 
+/// `addrconf_link_ready`: the device is up and has carrier, and IPv6 is not disabled on
+/// it.
+fn may_send(dev: &NetIfaceSnapshot) -> bool {
+    dev.link_up && !dev.no_carrier() && !is_disabled(dev.net_ns_id, &dev.name)
+}
+
 /// `addrconf_notify` for a device that is up now, or has carrier: it takes the addresses
 /// that it makes itself, and duplicate address detection starts for those that wait
 /// for it.
 #[inline(never)]
 fn came_up(dev: &NetIfaceSnapshot) {
     let (net_ns_id, name) = (dev.net_ns_id, dev.name.as_str());
-    if !dev.link_up || is_slave(name) || !has_room(dev) || is_disabled(net_ns_id, name) {
-        return;
-    }
-    // `addrconf_link_ready`.
-    if dev.no_carrier() {
+    if is_slave(name) || !has_room(dev) || !may_send(dev) {
         return;
     }
     with(net_ns_id, name, |state| {
         state.flags |= IF_READY;
         state.tstamp_ns = monotonic_ns();
     });
+    mcast::up(net_ns_id, name);
     make_addresses(dev);
     addrs::dad_run(net_ns_id, name);
     // It may have changed while the device was down.
@@ -399,11 +408,13 @@ fn mtu_changed(dev: &NetIfaceSnapshot, old: Option<u32>) {
     if !has_room(dev) {
         addrs::device_down(net_ns_id, name);
         addrs::flush(net_ns_id, name);
+        mcast::remove_device(net_ns_id, name);
         return;
     }
     let mtu = i32::try_from(dev.mtu).unwrap_or(i32::MAX);
     sysctl::set_device_in(net_ns_id, name, Key::Mtu, mtu);
-    if old.is_some_and(|old| old < IPV6_MIN_MTU) && dev.link_up {
+    if old.is_some_and(|old| old < IPV6_MIN_MTU) {
+        mcast::came(net_ns_id, name);
         came_up(dev);
     }
 }
@@ -505,10 +516,11 @@ fn seconds(net_ns_id: u64, name: &str, key: Key) -> u64 {
     u64::try_from(s).unwrap_or(0) * 1_000_000_000
 }
 
-/// `addrconf_dad_completed` for the first link-local address of the device: it asks for
-/// routers until one answers, less and less often (RFC 7559), as
+/// `addrconf_dad_completed` for the first link-local address of the device: it reports
+/// its groups, and asks for routers until one answers, less and less often (RFC 7559), as
 /// `router_solicitations` and its like say.
 pub(super) fn solicit_routers(net_ns_id: u64, name: &str) {
+    mcast::first_address(net_ns_id, name);
     if name != "lo"
         && sysctl::accept_ra(name)
         && sysctl::device_in(net_ns_id, name, Key::RtrSolicits) != 0
@@ -710,7 +722,7 @@ fn set_told(net_ns_id: u64, target: Target<'_>, key: Key, what: Changed, v: i32)
 /// which takes its own default routes from nobody (`rt6_purge_dflt_routers`).
 fn set_forwarding(net_ns_id: u64, target: Target<'_>, v: i32) {
     for name in set_told(net_ns_id, target, Key::Forwarding, Changed::Forwarding, v) {
-        super::mcast::routers_changed(net_ns_id, &name, v != 0);
+        mcast::routers_changed(net_ns_id, &name, v != 0);
     }
     if v != 0 && target != Target::Default {
         super::ndp::purge_default_routers(net_ns_id);

@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! IPv6 connection layer: NDP, SLAAC, DHCPv6 client, routing, ICMPv6
-//! socket, MLD skeleton.
+//! socket, multicast groups.
 //!
 //! This module groups the protocol-level state machines for IPv6. The
 //! wire-format codecs live in `crate::pkt_ipv6` and `crate::pkt_dhcpv6`;
@@ -18,7 +18,8 @@
 //! - `slaac`  — Stateless Address Autoconfig + RFC 8981 privacy.
 //! - `dhcpv6` — DHCPv6 client state machine (RFC 8415).
 //! - `icmp6_sock` — Echo (Ping6) + raw type-filtered receive.
-//! - `mld`    — MLDv2 report builder (skeleton).
+//! - `mcast`  — the groups of a device, and what routers are told of them.
+//! - `mld`    — the messages of Multicast Listener Discovery (RFC 2710, RFC 3810).
 //! - `exception` — per-destination path MTUs and redirects, bounded.
 //! - `timer`  — what retransmits, expires and collects the state above.
 

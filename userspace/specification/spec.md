@@ -1869,7 +1869,8 @@ has no option memory left, returns `ENOBUFS`. The option memory of a socket
 (`sk_omem_alloc`) is its filter, the multicast groups it joined, and the control
 messages and `AF_ALG` keys of the calls being served; all of it stays below
 `net.core.optmem_max`. A filter that does not fit is `ENOMEM`, an IPv4 group
-`ENOBUFS`, an IPv6 group `ENOMEM`. `sendmmsg` resolves its
+`ENOBUFS`, an IPv6 group `ENOMEM`, and the list of sources of an
+IPv6 group `ENOBUFS`. `sendmmsg` resolves its
 socket even when `vlen` is zero, caps `vlen` to 1024, returns the exact first
 message or `msg_len` write-back error when no message completed, and suppresses
 a later error only in favor of the number of already-completed messages.
@@ -5151,6 +5152,17 @@ against a mapped peer. With V6ONLY disabled, IPv4-mapped destinations use the ca
 UDP route/ARP/checksum path and IPv4 receive fallback reports the peer as
 `::ffff:a.b.c.d`; V6ONLY rejects a mapped bind with `EINVAL` and mapped
 connect/send with `ENETUNREACH`.
+An AF_INET6 socket that is no TCP socket joins multicast groups of a device
+(`IPV6_ADD_MEMBERSHIP`, `MCAST_JOIN_GROUP`) and may name the sources that it
+excludes there (`MCAST_BLOCK_SOURCE`) or those alone that it wants
+(`MCAST_JOIN_SOURCE_GROUP`), or set and read all at once (`MCAST_MSFILTER`, a
+`struct group_filter`): at most `net.ipv6.mld_max_msf`, and as many as its option
+memory has room for. The last wanted source that goes, or a filter that wants
+nobody, leaves the group. A datagram reaches the socket only from a source that it
+hears (`inet6_mc_check`), and the device only one that some socket there hears.
+All of it ends with the socket, and an accepted connection has none of what its listener joined
+(`socket/sockopt/mcast6.rs`).
+
 IPv4 and dual-stack IPv6 UDP bindings share one atomic cross-family port
 reservation space. This mirrors Linux's `udp_v4_get_port` and
 `udp_v6_get_port` convergence on `udp_lib_get_port` and its primary

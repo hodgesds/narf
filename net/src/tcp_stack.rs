@@ -713,11 +713,9 @@ fn dispatch_l3_proto(
             // (default off: silent drop, as a non-forwarding host).
             // Multicast (ff00::/8: NDP/RA/MLD) and loopback (::1)
             // always pass to local delivery, where `rx_frame` drops a
-            // `::1` that did not arrive on `lo`. NOTE: this calls
-            // `rx_frame`, not `rx_frame_l2` — the `L2Dst` threading
-            // lives on open draft #2038 and does not exist on main
-            // yet; switching the arm once #2038 lands is a one-line
-            // follow-up.
+            // `::1` that did not arrive on `lo`. That part is told what the
+            // frame was sent to (`skb->pkt_type`): a packet to many has no
+            // error for an answer (RFC 4443 §2.4(e.4)).
             let iface = iface_name.unwrap_or("");
             // `ip6_rcv_core`: a packet to one host in a frame to many is forged on
             // 802.11, where every station has the key of the group.
@@ -731,7 +729,8 @@ fn dispatch_l3_proto(
             if let Some(l3s) = crate::ipvlan::l3_rcv(iface, ETHERTYPE_IPV6, body) {
                 let _ = crate::ipv6_stack::rx_l3s(net_ns_id, iface, &l3s, body, csum.l4);
             } else if ipv6_deliver_locally(net_ns_id, body) {
-                let _ = crate::ipv6_stack::rx_frame_csum(net_ns_id, iface, body, csum.l4);
+                let l2_dst = crate::ipv6_stack::L2Dst::from_mac(eth.dst);
+                let _ = crate::ipv6_stack::rx_frame_to(net_ns_id, iface, body, l2_dst, csum.l4);
             } else if eth.dst[0] & 1 == 0 {
                 // RFC 4443 §2.4(e.3) companion at L2: never forward
                 // or answer a frame that arrived by link-layer

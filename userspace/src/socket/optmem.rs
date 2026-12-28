@@ -60,7 +60,12 @@ impl SockOptions {
         };
         filter
             + self.ext.ip_mc_list.len() * IP_MC_SOCKLIST
-            + self.ext.ipv6_mc_list.len() * IPV6_MC_SOCKLIST
+            + self
+                .ext
+                .ipv6_mc_list
+                .iter()
+                .map(|membership| membership.optmem())
+                .sum::<usize>()
     }
 }
 

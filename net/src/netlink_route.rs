@@ -1377,7 +1377,7 @@ pub fn build_dump_in(net_ns_id: u64, req: &[u8]) -> Vec<Vec<u8>> {
 /// `NETLINK_GET_STRICT_CHK`, `ext_ack` its `NETLINK_EXT_ACK`; `nets` resolves the
 /// namespace that the request asks about; `net_admin` is the reader's
 /// `CAP_NET_ADMIN`.
-fn build_get_in(
+pub(crate) fn build_get_in(
     net_ns_id: u64,
     req: &[u8],
     strict: bool,
@@ -1561,6 +1561,10 @@ fn build_get_in(
                 _ => Err(EOPNOTSUPP),
             };
             out.push(reply.unwrap_or_else(|errno| build_error(errno, seq, pid, req)));
+        }
+        // This is for dumps alone.
+        addr_groups::RTM_GETMULTICAST => {
+            out.push(build_error(EOPNOTSUPP, seq, pid, req));
         }
         // LINUX-GAP: the other RTM_GET* doits (inet6_rtm_getaddr, neigh_get,
         // tc_get_qdisc, rtm_get_nexthop, ...) are not implemented; a request
@@ -4771,6 +4775,8 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
     Some((group, message))
 }
 
+#[path = "netlink_route/addr_groups.rs"]
+pub mod addr_groups;
 #[path = "netlink_route/bridge.rs"]
 pub(crate) mod bridge;
 #[path = "netlink_route/devices.rs"]

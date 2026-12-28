@@ -135,7 +135,7 @@ fn mcast_targets(
                     (local == UNSPEC || local == group)
                         && peer.is_none_or(|p| p.0 == src && p.1 == sport)
                 })
-                && super::sockopt::inet6_mc_check(sock, &group)
+                && super::sockopt::inet6_mc_check(sock, &group, &src)
         })
         .cloned()
         .collect()
@@ -1087,7 +1087,8 @@ impl SocketFile {
             None if local == UNSPEC => mc_source_v6(ns, egress),
             None => local,
         };
-        if options.ext.ipv6_mc_loop && super::sockopt::host_joined_v6(ns, egress, &dest.0) {
+        let hears = || super::sockopt::host_joined_v6(ns, egress, &dest.0, &source);
+        if options.ext.ipv6_mc_loop && hears() {
             let received = match narf_net::ipv6_stack::udp_copy_passes(
                 ns,
                 egress,
@@ -1352,8 +1353,10 @@ pub(super) fn deliver_wire(
     meta: narf_net::udp_sock::RxIpMeta,
 ) -> bool {
     if super::sockopt::is_multicast_v6(&dst_ip) {
-        // `ip6_mc_input`: only groups the arrival device joined.
-        if in_ifindex != 0 && !super::sockopt::host_joined_v6(net_ns_id, in_ifindex, &dst_ip) {
+        // `ip6_mc_input`: only groups the arrival device joined, and what somebody there
+        // wants to hear.
+        let hears = || super::sockopt::host_joined_v6(net_ns_id, in_ifindex, &dst_ip, &src_ip);
+        if in_ifindex != 0 && !hears() {
             return false;
         }
         let targets = {

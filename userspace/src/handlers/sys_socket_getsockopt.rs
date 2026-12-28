@@ -90,6 +90,10 @@ pub(crate) fn sys_socket_getsockopt(ctx: &mut dyn TrapContext) {
         ctx.set_return(SyscallReturn::ok(0));
         return;
     }
+    if sock.is_group_filter(level, name) {
+        ctx.set_return(group_filter(&sock, val_ptr, len_ptr, in_len));
+        return;
+    }
     // Optional Unix-peer metadata needs a typed "protocol option unavailable"
     // result. The generic unknown-option sentinel is -1 (EPERM to libc) and is
     // treated as fatal.
@@ -267,4 +271,26 @@ fn peer_pidfd(sock: &crate::socket::SocketFile, val_ptr: u64, len_ptr: u64, in_l
         return -EFAULT;
     }
     0
+}
+
+/// `ipv6_get_msfilter`: `optval` names a group, and how many of its sources there is room
+/// for. The answer takes its place, however long `optlen` says that it is.
+fn group_filter(
+    sock: &crate::socket::SocketFile,
+    val_ptr: u64,
+    len_ptr: u64,
+    len: usize,
+) -> SyscallReturn {
+    let mut asked = [0u8; crate::socket::FILTER_HEADER];
+    if len < asked.len() {
+        return errno_ret(EINVAL);
+    }
+    // SAFETY: copy_from_user range-validates `val_ptr` and brackets SMAP.
+    if unsafe { copy_from_user(&mut asked, val_ptr) }.is_err() {
+        return errno_ret(EFAULT);
+    }
+    match sock.group_filter(&asked) {
+        Ok(filter) => copy_sockopt_out(val_ptr, len_ptr, &filter),
+        Err(e) => SyscallReturn::ok((-(e.errno() as i64)) as u64),
+    }
 }

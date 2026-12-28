@@ -149,6 +149,8 @@ mod ipv6_conf_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_limits_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_mcast_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_route_tests;
 pub mod ipv6_stack;
 pub mod ipvlan;

@@ -89,7 +89,8 @@ pub use proc_sockets::{
     raw4_snapshot_in, raw6_snapshot_in, tcp4_loopback_snapshot_in, tcp6_loopback_snapshot_in,
 };
 pub(crate) use scm::{collect_if_needed, note_close, ScmRightsFile};
-pub use sockopt::{igmp6_snapshot_in, igmp_snapshot_in};
+pub use sockopt::igmp_snapshot_in;
+pub(crate) use sockopt::FILTER_HEADER;
 pub use sockopt::{timeo_ns, SockOptExt};
 use tcp_port::TcpAddr;
 pub(crate) use tstamp::{ErrQueueEntry, SendTsCmsg};
@@ -2826,6 +2827,9 @@ impl SocketFile {
             // route sockets through the net crate's sink; installing it here
             // covers listen-only sockets that never send a request.
             narf_net::netlink_route::install_event_sink(SocketFile::broadcast_netlink_route_kernel);
+            narf_net::netlink_route::addr_groups::install_group_sink(
+                SocketFile::broadcast_netlink_route_group,
+            );
             SocketState::NetlinkRoute {
                 replies: VecDeque::new(),
             }
@@ -3481,6 +3485,21 @@ impl SocketFile {
                 continue;
             }
             let group = group_mask.trailing_zeros() + 1;
+            if let Some(origin) = socket.hear_namespace(net_ns_id, group) {
+                socket.queue_netlink_multicast(origin, message);
+            }
+        }
+        narf_net::readiness::notify(0);
+    }
+
+    /// [`Self::broadcast_netlink_route_kernel`] for a group that has a number alone.
+    fn broadcast_netlink_route_group(net_ns_id: u64, group: u32, message: &[u8]) {
+        for socket in netlink_port::netlink_sockets() {
+            if socket.protocol != NETLINK_ROUTE
+                || !socket.netlink_memberships.lock().contains(&group)
+            {
+                continue;
+            }
             if let Some(origin) = socket.hear_namespace(net_ns_id, group) {
                 socket.queue_netlink_multicast(origin, message);
             }
@@ -12769,6 +12788,7 @@ impl SocketFile {
                         let child = SocketFile::new(AF_INET, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
                         *child.options.lock() = self.options.lock().clone();
+                        child.options.lock().ext.forget_groups();
                         // The listener may be bound to another device since.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
                         child.inherit_tstamp(self);
@@ -14411,6 +14431,7 @@ impl SocketFile {
                         let child = SocketFile::new(AF_INET6, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
                         *child.options.lock() = self.options.lock().clone();
+                        child.options.lock().ext.forget_groups();
                         // `tcp_v6_syn_recv_sock`: bound to `ir_iif`, which
                         // for a link-local peer is where its SYN arrived.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));

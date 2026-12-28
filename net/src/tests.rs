@@ -5333,33 +5333,6 @@ fn smoke_ipv6_solicited_node_multicast() -> TestResult {
 }
 kernel_test_in!("net/ipv6", smoke_ipv6_solicited_node_multicast);
 
-/// MLDv2 join report contains the requested group address.
-fn smoke_ipv6_mld_join_report() -> TestResult {
-    use crate::ipv6::mld::{build_join_report, ICMPV6_MLD2_REPORT};
-
-    // Group: ff02::fb (mDNS).
-    let mut group = [0u8; 16];
-    group[0] = 0xFF;
-    group[1] = 0x02;
-    group[15] = 0xFB;
-    let body = build_join_report(group);
-    if body[0] != ICMPV6_MLD2_REPORT {
-        return TestResult::Fail("MLD2 Report type wrong");
-    }
-    // Body bytes 6..8 = number of records (1 for join).
-    let nr = u16::from_be_bytes([body[6], body[7]]);
-    if nr != 1 {
-        return TestResult::Fail("expected exactly one record");
-    }
-    // Record header: type(1) + auxlen(1) + #sources(2) + group(16).
-    // Starts at byte 8.
-    if body[12..28] != group {
-        return TestResult::Fail("group not embedded correctly");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("net/ipv6", smoke_ipv6_mld_join_report);
-
 // ── netfilter smokes ────────────────────────────────────────────────
 
 /// Build a minimal IPv4 + TCP packet for the netfilter smokes.

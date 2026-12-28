@@ -39,7 +39,7 @@ use narf_lib::sysctl::ipv6::{device_in, Key};
 
 use crate::arp_cache::{NeighCont, PendingTable};
 use crate::ipv6::mib::{self, Icmp6, Ip6, Udp6};
-use crate::ipv6::{icmp6_sock, ndp, slaac};
+use crate::ipv6::{icmp6_sock, mcast, mld, ndp, slaac};
 use crate::netfilter::HOOKS_IN;
 use crate::pkt::{ip_checksum, write_eth_header, ETHERTYPE_IPV6, ETH_HDR_LEN};
 use crate::pkt_ipv6::{
@@ -1619,6 +1619,60 @@ pub(crate) fn send_router_solicitation(net_ns_id: u64, iface: &str, source: [u8;
     );
 }
 
+/// `mld_sendpack`, `igmp6_send`: tell those on the link of the device, or ask them, about
+/// groups. The Router Alert option has every router look at the message.
+pub(crate) fn send_mld(net_ns_id: u64, name: &str, to: [u8; 16], message: &[u8]) {
+    const ROUTER_ALERT: [u8; 8] = [NEXT_HEADER_ICMPV6, 0, 5, 2, 0, 0, 1, 0];
+    const HOP_LIMIT: u8 = 1;
+    const TC_PRIO_CONTROL: u32 = 7;
+    let Some(iface) = crate::iface::lookup_in(net_ns_id, name) else {
+        return;
+    };
+    // The unspecified address where none of the link is in use yet (RFC 3590).
+    let source = crate::ipv6::addrs::link_local_of(net_ns_id, name).unwrap_or([0; 16]);
+    let mut body = ROUTER_ALERT.to_vec();
+    body.extend_from_slice(message);
+    let sum = pseudo_checksum(source, to, NEXT_HEADER_ICMPV6, message);
+    body[ROUTER_ALERT.len() + 2..][..2].copy_from_slice(&sum.to_be_bytes());
+    let counters = mib::of(net_ns_id, name);
+    let passes = || passes_out(&iface, source, to, NEXT_HEADER_HBH, HOP_LIMIT, 0, &body);
+    if !iface.link_up || !passes() {
+        counters.ip(Ip6::OutRequests, 1);
+        counters.ip(Ip6::OutDiscards, 1);
+        return;
+    }
+    let info = crate::iface::TxSkbInfo {
+        priority: TC_PRIO_CONTROL,
+        rx_queue: None,
+        edt_ns: 0,
+    };
+    let spec = Ipv6FrameSpec {
+        src_mac: iface.mac,
+        dst_mac: crate::ipv6::addrs::multicast_mac(&to),
+        src_ip: source,
+        dst_ip: to,
+        next_header: NEXT_HEADER_HBH,
+        hop_limit: HOP_LIMIT,
+        body: &body,
+    };
+    let sent = crate::xfrm::active()
+        && crate::xfrm::output::local_out6(
+            net_ns_id,
+            &source,
+            &to,
+            NEXT_HEADER_HBH,
+            HOP_LIMIT,
+            0,
+            &body,
+            iface.mtu,
+        );
+    if sent || xmit_ipv6(&iface, spec, 0, info).is_ok() {
+        counters.icmp_message(message.first().copied().unwrap_or(0), true);
+    } else {
+        counters.ip(Ip6::OutDiscards, 1);
+    }
+}
+
 /// Build an ICMPv6 Echo Request, set the checksum, return the body.
 pub fn build_echo_request(
     src_ip: [u8; 16],
@@ -2613,6 +2667,25 @@ pub fn rx_frame_csum(
     )
 }
 
+/// [`rx_frame_csum`] for one that came in a frame to `l2_dst`.
+pub(crate) fn rx_frame_to(
+    net_ns_id: u64,
+    iface: &str,
+    frame_after_eth: &[u8],
+    l2_dst: L2Dst,
+    csum_unnecessary: bool,
+) -> bool {
+    rx_frame_l2_at_csum(
+        net_ns_id,
+        iface,
+        None,
+        frame_after_eth,
+        l2_dst,
+        narf_scheduler::narf_time::monotonic_ns(),
+        csum_unnecessary,
+    )
+}
+
 /// [`rx_frame_csum`] for a packet that the device `iface` of namespace
 /// `net_ns_id` received for the ipvlan device `l3s`: it passes the netfilter
 /// hooks here and goes on there.
@@ -2722,6 +2795,10 @@ fn rx_frame_l2_at_csum(
     {
         return false;
     }
+    // `ip6_mc_input`: a packet for a group that the device is not in is nobody's.
+    if ip.dst_ip[0] == 0xff && mcast::is_member(net_ns_id, iface, &ip.dst_ip, None) == Some(false) {
+        return false;
+    }
     // Handle a single Fragment header up front (RFC 8200 §4.5).
     if nh == NEXT_HEADER_FRAGMENT {
         if payload.len() < 8 {
@@ -2812,6 +2889,36 @@ fn rx_frame_l2_at_csum(
     )
 }
 
+fn is_link_local(addr: &[u8; 16]) -> bool {
+    addr[0] == 0xfe && addr[1] & 0xc0 == 0x80
+}
+
+/// `ipv6_hop_ra`: what the Router Alert option of `packet` says, which starts with its
+/// IPv6 header (RFC 2711).
+fn router_alert(packet: &[u8]) -> Option<u16> {
+    const PAD1: u8 = 0;
+    const ROUTER_ALERT: u8 = 5;
+    if packet.get(6) != Some(&NEXT_HEADER_HBH) {
+        return None;
+    }
+    let header = packet.get(IPV6_HDR_LEN..)?;
+    let mut options = header.get(2..(usize::from(*header.get(1)?) + 1) * 8)?;
+    while let Some((&kind, rest)) = options.split_first() {
+        if kind == PAD1 {
+            options = rest;
+            continue;
+        }
+        let (&len, rest) = rest.split_first()?;
+        let (value, rest) = rest.split_at_checked(usize::from(len))?;
+        if kind == ROUTER_ALERT {
+            let value = <[u8; 2]>::try_from(value).ok()?;
+            return Some(u16::from_be_bytes(value));
+        }
+        options = rest;
+    }
+    None
+}
+
 /// The context an L4 handler needs to originate an ICMPv6 error in
 /// reply to the packet being dispatched (RFC 4443 §2.4(e)): the
 /// invoking packet, quoted in the error body (§3), and the class of
@@ -2853,6 +2960,16 @@ fn dispatch_l4(
         proto,
         NEXT_HEADER_ICMPV6 | NEXT_HEADER_UDP | NEXT_HEADER_TCP
     );
+    // Nobody in the group wants to hear the sender. Routers and what they answer to are
+    // heard all the same (`ipv6_is_mld`).
+    if known
+        && dst_ip[0] == 0xff
+        && !(proto == NEXT_HEADER_ICMPV6 && l4.first().is_some_and(|kind| mld::is_mld(*kind)))
+        && mcast::is_member(net_ns_id, iface, &dst_ip, Some(&src_ip)) == Some(false)
+    {
+        mib::of(net_ns_id, iface).ip(Ip6::InDiscards, 1);
+        return false;
+    }
     let what = if known {
         Ip6::InDelivers
     } else {
@@ -3206,6 +3323,29 @@ fn handle_icmp6(
         }
         ICMPV6_REDIRECT => {
             let _ = ndp::on_redirect_in(net_ns_id, iface, src_ip, body);
+            true
+        }
+        mld::QUERY => {
+            // `__mld_query_work`: only a router on this link asks for groups, and all
+            // that it passes look at what it asks (RFC 3810 §6.2).
+            let asked = is_link_local(&src_ip) && hop_limit == 1;
+            if asked && router_alert(ctx.invoking) == Some(0) {
+                mcast::heard_query(net_ns_id, iface, body);
+            }
+            deliver_raw();
+            true
+        }
+        mld::REPORT_V1 => {
+            // `__mld_report_work`: not one that only this host has got, as the router
+            // may not have heard it.
+            let shared = iface != "lo" && ctx.l2_dst != L2Dst::Unicast;
+            let from_link = src_ip == [0; 16] || is_link_local(&src_ip);
+            if let Some(group) = body.get(8..24).filter(|_| shared && from_link) {
+                let mut addr = [0; 16];
+                addr.copy_from_slice(group);
+                mcast::heard_report(net_ns_id, iface, &addr);
+            }
+            deliver_raw();
             true
         }
         _ => {

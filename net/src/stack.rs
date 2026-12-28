@@ -520,20 +520,20 @@ impl AdminHandle {
         let Some(iface) = crate::iface::lookup(&self.iface_name) else {
             return Err(AdminError::NoIface);
         };
+        let (net_ns_id, name) = (iface.net_ns_id, self.iface_name.as_str());
+        // `ipv6_find_idev`: the groups are reported anew.
+        crate::ipv6::conf::may_have_addresses(net_ns_id, name).map_err(AdminError::DeviceError)?;
+        if iface.link_up {
+            crate::ipv6::mcast::up(net_ns_id, name);
+        }
         // `inet6addr_validator_chain`, for a new address: EADDRINUSE.
-        if !crate::ipv6::addrs::is_local_on_in(iface.net_ns_id, &self.iface_name, &addr)
-            && crate::ipvlan::addr6_busy(&self.iface_name, addr)
+        if !crate::ipv6::addrs::is_local_on_in(net_ns_id, name, &addr)
+            && crate::ipvlan::addr6_busy(name, addr)
         {
             return Err(AdminError::DeviceError(98));
         }
-        crate::ipv6::addrs::configure_in(
-            iface.net_ns_id,
-            &self.iface_name,
-            addr,
-            prefix_len,
-            config,
-        )
-        .map_err(AdminError::DeviceError)
+        crate::ipv6::addrs::configure_in(net_ns_id, name, addr, prefix_len, config)
+            .map_err(AdminError::DeviceError)
     }
 
     pub fn del_ipv6(&self, addr: [u8; 16], prefix_len: u8) -> Result<(), AdminError> {

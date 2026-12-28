@@ -290,7 +290,10 @@ fn install_net_stack() {
 
     // The kernel's own tests count the frames and routes of their devices.
     #[cfg(feature = "kernel-test")]
-    narf_lib::sysctl::ipv6::configure_for_tests();
+    {
+        narf_lib::sysctl::ipv6::configure_for_tests();
+        narf_net::ipv6::mcast::configure_for_tests();
+    }
     narf_net::ipv6::conf::init();
 
     // The IPv4 ID generator (`__ip_select_ident`) and the `inet_id` seed
@@ -653,6 +656,10 @@ fn install_procfs_net_hooks() {
     pn::install_conntrack_count(narf_net::netfilter::conntrack::count_in);
     pn::install_sock_mem(sock_mem_adapter);
     pn::install_snmp6(narf_net::ipv6::mib::render);
+    pn::install_ipv6_groups(pn::Ipv6Groups {
+        igmp6: narf_net::ipv6::mcast::render_igmp6,
+        mcfilter6: narf_net::ipv6::mcast::render_mcfilter6,
+    });
     let frames = narf_memory::frame_stats();
     narf_lib::sysctl::ipv4::init_memory_limits(frames.free as u64, frames.total as u64);
     pn::install_hooks(
@@ -667,7 +674,6 @@ fn install_procfs_net_hooks() {
         conntrack_adapter,
         snmp_adapter,
         narf_userspace::socket::igmp_snapshot_in,
-        narf_userspace::socket::igmp6_snapshot_in,
         tcp6_adapter,
         udp6_adapter,
         narf_userspace::socket::raw6_snapshot_in,
