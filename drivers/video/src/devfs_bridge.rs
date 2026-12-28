@@ -10,17 +10,14 @@
 //! [`register_video`] which:
 //!
 //! 1. Allocates the next `/dev/video<N>` index.
-//! 2. Registers a [`VideoFile`] node that exposes the camera's frame
-//!    queue as a byte-stream file.
+//! 2. Registers a [`VideoFile`] node, whose ioctls and mappings
+//!    ([`crate::v4l2_ioctl`]) stream the camera's frames.
 //! 3. Registers `/sys/class/video4linux/video<N>/` kobject with `dev`,
 //!    `name`, and `index` attributes.
 //!
 //! ## FileOps
 //!
-//! - `read`  → return next reassembled frame bytes (waits if streaming not
-//!   yet delivered a frame; returns 0 / empty on no frame in NARF
-//!   since there is no blocking sleep here — caller polls).
-//! - `write` → `InvalidData` (V4L2 output devices not supported).
+//! - `read`, `write` → `EINVAL`: `uvc_fops` has neither.
 //! - `poll_readiness` → `POLL_IN` when a frame is ready.
 //!
 //! ## Sysfs
@@ -34,12 +31,6 @@
 //! `drivers/media/v4l2-core/v4l2-dev.c::__video_register_device`
 //! (GPL-2.0-or-later).  Major 81 = `VIDEO_MAJOR` as defined in
 //! `include/uapi/linux/major.h`.
-//!
-//! ## Deferred
-//!
-//! - V4L2 VIDIOC_* ioctl surface (NARF has no ioctl today).
-//! - mmap'd buffer delivery (VIDIOC_MMAP / DMABUF).
-//! - V4L2 control ioctls (brightness, contrast, etc.).
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -72,26 +63,17 @@ fn alloc_index() -> usize {
     VIDEO_NEXT_INDEX.fetch_add(1, Ordering::Relaxed)
 }
 
-// ── Per-device frame buffer ───────────────────────────────────────────────
-
-/// A single captured video frame stored as a heap-allocated byte vector.
-#[derive(Clone, Debug)]
-pub struct VideoFrame {
-    pub data: Vec<u8>,
-}
+// ── Per-device state ──────────────────────────────────────────────────────
 
 /// Shared state for one video device.
 ///
-/// The camera driver enqueues completed frames here via `push_frame`;
-/// the devfs file node dequeues them via `pop_frame` (raw-read path) or the
-/// V4L2 `DQBUF` ioctl fills a streaming buffer from the same queue.
+/// The camera driver hands completed frames to `deliver_frame`, which fills
+/// the first queued buffer; the V4L2 `DQBUF` ioctl gives that to the reader.
 #[derive(Debug)]
 pub struct VideoDevice {
     pub index: usize,
     /// Camera description string (e.g. "USB 2.0 Camera").
     pub name: String,
-    /// Pending frame queue (FIFO, capacity 4).
-    frames: Vec<VideoFrame>,
     /// Current negotiated capture format (`VIDIOC_G/S_FMT`).
     pub format: crate::v4l2_ioctl::PixFormat,
     /// Supported pixel formats for `VIDIOC_ENUM_FMT`.
@@ -141,9 +123,9 @@ pub struct VideoDevice {
     /// Running capture sequence counter, stamped into dequeued buffers.
     pub sequence: u32,
     /// Poll/epoll readiness cell. `POLL_IN` is raised when a frame is ready
-    /// (a `Done` MMAP buffer or a queued raw-read frame) and cleared when
-    /// drained. Shared (`Arc`) with every [`VideoFile`] so `FileOps::with_readiness`
-    /// can borrow it without taking the device lock.
+    /// (a `Done` buffer) and cleared when drained. Shared (`Arc`) with every
+    /// [`VideoFile`] so `FileOps::with_readiness` can borrow it without taking
+    /// the device lock.
     pub readiness: Arc<Readiness>,
     /// The capture stream failed for good (vb2's `q->error`): `QBUF` and a
     /// waiting `DQBUF` fail with `EIO` and `poll` reports `POLLERR` until
@@ -170,7 +152,6 @@ impl VideoDevice {
         VideoDevice {
             index,
             name,
-            frames: Vec::new(),
             format,
             formats,
             frame_interval: 0,
@@ -203,39 +184,26 @@ impl VideoDevice {
         .0
     }
 
-    /// Enqueue a complete frame. Drops oldest if over capacity (4).
-    pub fn push_frame(&mut self, data: Vec<u8>) {
-        if self.frames.len() >= 4 {
-            self.frames.remove(0);
-        }
-        self.frames.push(VideoFrame { data });
-    }
-
     /// Deliver a freshly captured frame from the driver's capture pump.
     ///
-    /// While streaming with a queued MMAP buffer, the frame is copied straight
-    /// into that buffer and stamped with a monotonic capture timestamp (the
-    /// live `DQBUF` path). Otherwise it falls back to the raw-read FIFO. Either
-    /// way `POLL_IN` is raised so blocked `poll`/`select`/`epoll`/`DQBUF`
-    /// waiters wake.
+    /// The frame is copied straight into the first queued buffer and stamped
+    /// with a monotonic capture timestamp, and `POLL_IN` is raised so blocked
+    /// `poll`/`select`/`epoll`/`DQBUF` waiters wake. A frame that no buffer
+    /// waits for is lost (`uvc_queue_get_current_buffer`).
     pub fn deliver_frame(&mut self, data: Vec<u8>) {
         let ts = narf_time::monotonic_ns();
         if self.streaming && crate::v4l2_ioctl::fill_queued_buffer(self, &data, ts) {
             self.refresh_readiness();
-            return;
         }
-        self.push_frame(data);
-        self.refresh_readiness();
     }
 
-    /// Recompute the `POLL_IN` readiness level from the current frame/buffer
+    /// Recompute the `POLL_IN` readiness level from the current buffer
     /// state. Called after every produce/consume transition.
     pub fn refresh_readiness(&self) {
-        let ready = !self.frames.is_empty()
-            || self
-                .buffers
-                .iter()
-                .any(|b| b.state == crate::v4l2_ioctl::QState::Done);
+        let ready = self
+            .buffers
+            .iter()
+            .any(|b| b.state == crate::v4l2_ioctl::QState::Done);
         if ready {
             self.readiness.set(POLL_IN, 0);
         } else {
@@ -272,30 +240,10 @@ impl VideoDevice {
         self.readiness.set(POLL_ERR | POLL_HUP, 0);
     }
 
-    /// Dequeue the oldest frame, if any.
-    pub fn pop_frame(&mut self) -> Option<VideoFrame> {
-        if self.frames.is_empty() {
-            None
-        } else {
-            Some(self.frames.remove(0))
-        }
-    }
-
-    /// Drop all pending frames (e.g. on `VIDIOC_STREAMOFF`).
-    pub fn clear_frames(&mut self) {
-        self.frames.clear();
-    }
-
     /// The queue has no buffers, stream or owner any more.
     pub(crate) fn give_up_queue(&mut self) {
-        self.clear_frames();
         self.owner = None;
         self.refresh_readiness();
-    }
-
-    /// `true` when at least one frame is waiting.
-    pub fn has_frame(&self) -> bool {
-        !self.frames.is_empty()
     }
 }
 
@@ -551,52 +499,19 @@ impl FileOps for VideoFile {
         narf_filesystem::devfs::char_device_inode(self.rdev())
     }
 
-    /// Return the next complete frame's bytes.
-    ///
-    /// Returns 0 bytes (EOF-ish) when no frame is queued; callers that
-    /// want blocking behaviour poll on `poll_readiness` returning `POLL_IN`.
-    ///
-    /// Note: real V4L2 needs VIDIOC_* ioctl for format negotiation and
-    /// DMABUF/MMAP buffer mapping; this simple read path is sufficient for
-    /// a single-frame capture test without ioctl support.
-    ///
-    /// While another open has the buffer queue, `EBUSY` (`vb2_fop_read`).
-    ///
-    /// Linux ref: `v4l2_read` → `vb2_read` in
-    /// `drivers/media/common/videobuf2/videobuf2-v4l2.c`.
-    fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+    /// `v4l2_read` of a device whose driver reads nothing.
+    fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        let __inner = {
-            Box::pin(async move {
-                crate::v4l2_ioctl::wait_for_release(&self.dev).await;
-                let mut dev = self.dev.lock();
-                if crate::v4l2_ioctl::is_busy(&dev, &self.open.events) {
-                    return Err(FsError::Busy);
-                }
-                let n = match dev.pop_frame() {
-                    Some(f) => {
-                        let copy = f.data.len().min(buf.len());
-                        buf[..copy].copy_from_slice(&f.data[..copy]);
-                        copy
-                    }
-                    None => 0,
-                };
-                dev.refresh_readiness();
-                Ok(n)
-            })
-        };
+        let __inner = Box::pin(async move { Err(FsError::InvalidData) });
         narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
-    /// Video capture devices do not support write.
-    ///
-    /// Linux: `v4l2_write` returns `-EINVAL` for capture devices.
-    /// NARF has no `FsError::InvalidData`; `Unsupported` is the closest match.
+    /// `v4l2_write`, as [`Self::read`].
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        let __inner = { Box::pin(async move { Err(FsError::Unsupported) }) };
+        let __inner = Box::pin(async move { Err(FsError::InvalidData) });
         narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
@@ -624,8 +539,7 @@ impl FileOps for VideoFile {
     }
 
     /// Current readiness level: `POLL_IN` when a captured frame is ready
-    /// (a `Done` MMAP buffer or a queued raw-read frame), plus `POLL_PRI` when
-    /// a V4L2 event is pending for this fd (`DQEVENT`).
+    /// (a `Done` buffer), plus `POLL_PRI` when a V4L2 event is pending for this fd (`DQEVENT`).
     fn poll_readiness(&self) -> u32 {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
@@ -811,35 +725,23 @@ pub mod tests {
     }
     kernel_test_in!("drivers/video/devfs_bridge", smoke_video_sysfs_name_attr);
 
-    /// /dev/video0 read returns frame bytes after frame push.
-    fn smoke_video_read_returns_frame() -> TestResult {
+    /// A camera has neither `read` nor `write`.
+    fn smoke_video_has_no_read_or_write() -> TestResult {
         __reset_for_test();
         let idx = register_video("TestCam");
-        let dev = get_device(idx).unwrap();
-        // Simulate a captured frame.
-        dev.lock().push_frame(alloc::vec![0xABu8; 64]);
-        let _file = VideoFile::new(dev.clone());
-        let mut out = [0u8; 128];
-        let n = {
-            let frame = dev.lock().pop_frame();
-            match frame {
-                Some(f) => {
-                    let copy = f.data.len().min(out.len());
-                    out[..copy].copy_from_slice(&f.data[..copy]);
-                    copy
-                }
-                None => 0,
-            }
-        };
-        if n != 64 {
-            return TestResult::Fail("expected 64 frame bytes");
-        }
-        if out[0] != 0xAB {
-            return TestResult::Fail("frame byte mismatch");
+        let file = VideoFile::new(get_device(idx).unwrap());
+        let mut byte = [0u8; 1];
+        if narf_scheduler::block_on(file.read(0, &mut byte)) != Err(FsError::InvalidData)
+            || narf_scheduler::block_on(file.write(0, &byte)) != Err(FsError::InvalidData)
+        {
+            return TestResult::Fail("read and write should be EINVAL");
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/video/devfs_bridge", smoke_video_read_returns_frame);
+    kernel_test_in!(
+        "drivers/video/devfs_bridge",
+        smoke_video_has_no_read_or_write
+    );
 
     /// lookup_video("video0") returns Some after registration.
     fn smoke_video_lookup() -> TestResult {
@@ -1025,8 +927,13 @@ pub mod v4l2_tests {
         if version != 0x0007_0000 {
             return TestResult::Fail("version should be KERNEL_VERSION(7,0,0)");
         }
-        if caps & 0x0000_0001 == 0 || caps & 0x0400_0000 == 0 {
-            return TestResult::Fail("caps must advertise CAPTURE|STREAMING");
+        // DEVICE_CAPS | STREAMING | EXT_PIX_FORMAT | VIDEO_CAPTURE, and of the
+        // node itself all but the first.
+        if caps != 0x8420_0001 || m.get_u32(88) != 0x0420_0001 {
+            return TestResult::Fail("caps are not those of uvcvideo");
+        }
+        if m.get_str(0, 16) != "uvcvideo" {
+            return TestResult::Fail("driver should be uvcvideo");
         }
         if m.get_str(16, 32) != "TestCam" {
             return TestResult::Fail("card should echo the device name");
@@ -1212,7 +1119,7 @@ pub mod v4l2_tests {
             return TestResult::Fail("DQBUF w/o frame (nonblock) should be EAGAIN");
         }
         // Deliver a frame and DQBUF it.
-        dev.lock().push_frame(alloc::vec![0xABu8; 4096]);
+        dev.lock().deliver_frame(alloc::vec![0xABu8; 4096]);
         m.put_u32(4, 1);
         m.put_u32(60, 1);
         if ioctl(&dev, &m, ioc(DIR_WR, 17, 88)) != 0 {
@@ -1450,9 +1357,6 @@ pub mod v4l2_tests {
         if reqbufs(&*second, 1) != eno(16) {
             return TestResult::Fail("REQBUFS on the queue of another open should be EBUSY");
         }
-        if run(second.read(0, &mut [0u8; 1])) != Err(FsError::Busy) {
-            return TestResult::Fail("read from the queue of another open should be EBUSY");
-        }
         m.put_u32(0, 0);
         m.put_u32(4, 1);
         if file_ioctl(&*second, &m, ioc(DIR_WR, 9, 88)) != 0 {
@@ -1478,7 +1382,6 @@ pub mod v4l2_tests {
         if dev.lock().buffers.len() != 1 || !dev.lock().streaming {
             return TestResult::Fail("a mapping should keep its open file");
         }
-        dev.lock().push_frame(vec![1]);
         let Some(third) = open() else {
             return TestResult::Fail("open");
         };
@@ -1490,9 +1393,8 @@ pub mod v4l2_tests {
             let g = dev.lock();
             g.releasing && !g.streaming && g.buffers.is_empty()
         };
-        let mut byte = [0u8; 1];
         let waits = third
-            .read(0, &mut byte)
+            .ioctl_user(ioc(DIR_WR, 8, 20), ARG, &m)
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_pending();
@@ -1505,7 +1407,7 @@ pub mod v4l2_tests {
         }
         {
             let g = dev.lock();
-            if !g.buffers.is_empty() || g.streaming || g.has_frame() || g.owner.is_some() {
+            if !g.buffers.is_empty() || g.streaming || g.owner.is_some() {
                 return TestResult::Fail("the last close should free the queue");
             }
         }
@@ -1804,7 +1706,7 @@ pub mod v4l2_tests {
         ioctl(&dev, &m, ioc(DIR_WR, 15, 88)); // QBUF 0
         m.put_u32(0, 1);
         ioctl(&dev, &m, ioc(DIR_W, 18, 4)); // STREAMON
-        dev.lock().push_frame(alloc::vec![0u8; 16]);
+        dev.lock().deliver_frame(alloc::vec![0u8; 16]);
         // STREAMOFF.
         m.put_u32(0, 1);
         if ioctl(&dev, &m, ioc(DIR_W, 19, 4)) != 0 {
@@ -1813,9 +1715,6 @@ pub mod v4l2_tests {
         let g = dev.lock();
         if g.streaming {
             return TestResult::Fail("STREAMOFF should clear streaming");
-        }
-        if g.has_frame() {
-            return TestResult::Fail("STREAMOFF should drop pending frames");
         }
         if g.buffers
             .iter()
@@ -2353,7 +2252,8 @@ pub mod v4l2_tests {
     }
     kernel_test_in!("drivers/video/v4l2", events_subscribe_ctrl_dqevent);
 
-    /// CROPCAP/G_SELECTION/G_CROP all report the full (uncropped) frame.
+    /// CROPCAP and the two crop limits of G_SELECTION report the full frame.
+    /// A camera has no crop rectangle and nothing sets one.
     fn selection_reports_full_frame() -> TestResult {
         let dev = fresh("c"); // default YUYV 640x480
         let m = Mock::new(true);
@@ -2368,25 +2268,29 @@ pub mod v4l2_tests {
         if m.get_u32(36) != 1 || m.get_u32(40) != 1 {
             return TestResult::Fail("pixelaspect should be 1:1");
         }
-        // G_SELECTION target CROP.
-        for off in 0..16 {
-            m.put_u32(off * 4, 0);
+        // G_SELECTION: CROP, CROP_DEFAULT, CROP_BOUNDS, COMPOSE.
+        for (target, want) in [(0, eno(22)), (1, 0), (2, 0), (0x100, eno(22))] {
+            for off in 0..16 {
+                m.put_u32(off * 4, 0);
+            }
+            m.put_u32(0, 1); // type
+            m.put_u32(4, target);
+            if ioctl(&dev, &m, ioc(DIR_WR, 94, 64)) != want {
+                return TestResult::Fail("G_SELECTION knows the crop limits alone");
+            }
+            if want == 0 && (m.get_u32(20), m.get_u32(24)) != (640, 480) {
+                return TestResult::Fail("G_SELECTION r should be the full frame");
+            }
         }
-        m.put_u32(0, 1); // type
-        m.put_u32(4, 0); // V4L2_SEL_TGT_CROP
-        if ioctl(&dev, &m, ioc(DIR_WR, 94, 64)) != 0 {
-            return TestResult::Fail("G_SELECTION should succeed");
-        }
-        if m.get_u32(20) != 640 || m.get_u32(24) != 480 {
-            return TestResult::Fail("G_SELECTION r should be the full frame");
-        }
-        // G_CROP.
         m.put_u32(0, 1);
-        if ioctl(&dev, &m, ioc(DIR_WR, 59, 20)) != 0 {
-            return TestResult::Fail("G_CROP should succeed");
+        if ioctl(&dev, &m, ioc(DIR_WR, 59, 20)) != eno(22) {
+            return TestResult::Fail("G_CROP should be EINVAL");
         }
-        if m.get_u32(12) != 640 || m.get_u32(16) != 480 {
-            return TestResult::Fail("G_CROP c should be the full frame");
+        // S_CROP and S_SELECTION.
+        for cmd in [ioc(DIR_W, 60, 20), ioc(DIR_WR, 95, 64)] {
+            if ioctl(&dev, &m, cmd) != eno(25) {
+                return TestResult::Fail("a camera has no way to set a crop rectangle");
+            }
         }
         TestResult::Pass
     }
@@ -2738,63 +2642,41 @@ pub mod v4l2_tests {
     }
     kernel_test_in!("drivers/video/v4l2", dmabuf_import_holds_the_dmabuf);
 
-    /// Multiplanar: QUERYCAP advertises MPLANE, S_FMT/G_FMT negotiate a
-    /// single-plane pix_mp, and QUERYBUF fills the plane array.
-    fn mplane_format_and_querybuf() -> TestResult {
+    /// A camera has the single-planar capture queue alone, and a request is
+    /// known by its whole number.
+    fn single_planar_queue_and_exact_requests() -> TestResult {
         const MPLANE: u32 = 9;
-        const YUYV: u32 =
-            (b'Y' as u32) | ((b'U' as u32) << 8) | ((b'Y' as u32) << 16) | ((b'V' as u32) << 24);
-        let dev = fresh("c"); // YUYV 640x480
+        let dev = fresh("c");
         let m = Mock::new(true);
-        // QUERYCAP advertises the MPLANE capability.
-        if ioctl(&dev, &m, ioc(DIR_R, 0, 104)) != 0 || m.get_u32(84) & 0x1000 == 0 {
-            return TestResult::Fail("QUERYCAP should advertise CAPTURE_MPLANE");
-        }
-        // S_FMT MPLANE YUYV 640x480.
-        for off in 0..52 {
-            m.put_u32(off * 4, 0);
-        }
-        m.put_u32(0, MPLANE);
-        m.put_u32(8, 640);
-        m.put_u32(12, 480);
-        m.put_u32(16, YUYV);
-        if ioctl(&dev, &m, ioc(DIR_WR, 5, 208)) != 0 {
-            return TestResult::Fail("S_FMT MPLANE should succeed");
-        }
-        if m.get_u32(188) & 0xff != 1 {
-            return TestResult::Fail("num_planes should be 1");
-        }
-        if m.get_u32(28) != 640 * 480 * 2 {
-            return TestResult::Fail("plane_fmt[0].sizeimage mismatch");
-        }
-        // REQBUFS MPLANE MMAP 1.
-        for off in 0..5 {
-            m.put_u32(off * 4, 0);
-        }
-        m.put_u32(0, 1);
-        m.put_u32(4, MPLANE);
-        m.put_u32(8, 1);
-        if ioctl(&dev, &m, ioc(DIR_WR, 8, 20)) != 0 || m.get_u32(0) != 1 {
-            return TestResult::Fail("REQBUFS MPLANE should grant 1");
-        }
-        // QUERYBUF MPLANE with a plane array at ARG + 512.
-        let planes = ARG + 512;
-        for off in 0..22 {
-            m.put_u32(off * 4, 0);
-        }
-        m.put_u32(4, MPLANE);
-        m.put_u32(64, planes as u32);
-        m.put_u32(68, (planes >> 32) as u32);
-        if ioctl(&dev, &m, ioc(DIR_WR, 9, 88)) != 0 {
-            return TestResult::Fail("QUERYBUF MPLANE should succeed");
-        }
-        if m.get_u32(512 + 4) != 640 * 480 * 2 {
-            return TestResult::Fail("plane[0].length mismatch");
-        }
-        if m.get_u32(512 + 8) != 0 {
-            return TestResult::Fail("plane[0].m.mem_offset should be buffer 0");
+        // (nr, size, offset of the buffer type)
+        for (nr, size, at) in [
+            (2, 64, 4),
+            (4, 208, 0),
+            (5, 208, 0),
+            (64, 208, 0),
+            (8, 20, 4),
+            (9, 88, 4),
+            (15, 88, 4),
+            (17, 88, 4),
+            (21, 204, 0),
+            (22, 204, 0),
+        ] {
+            for off in 0..52 {
+                m.put_u32(off * 4, 0);
+            }
+            m.put_u32(at, MPLANE);
+            if ioctl(&dev, &m, ioc(DIR_WR, nr, size)) != eno(22) {
+                return TestResult::Fail("the multi-planar queue should be EINVAL");
+            }
+            // The same number with another size or direction.
+            m.put_u32(at, 1);
+            if ioctl(&dev, &m, ioc(DIR_WR, nr, size - 4)) != eno(25)
+                || ioctl(&dev, &m, ioc(DIR_W, nr, size)) != eno(25)
+            {
+                return TestResult::Fail("another size or direction is another request");
+            }
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/video/v4l2", mplane_format_and_querybuf);
+    kernel_test_in!("drivers/video/v4l2", single_planar_queue_and_exact_requests);
 }

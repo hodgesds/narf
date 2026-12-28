@@ -444,13 +444,15 @@ fn smoke_module_datapath_video_node() -> TestResult {
         {
             return TestResult::Fail("a request was pending before any STREAMON");
         }
+        narf_drivers_video::v4l2_ioctl::__stream_for_test(&mut dev.lock());
         if module_usb::video_frame(OWNER, token, node, b"FRAME") != 0
             || module_usb::video_frame(OTHER, token, node, b"FRAME") != ENODEV
             || module_usb::video_frame(OWNER, token, node, &[]) != EINVAL
         {
             return TestResult::Fail("frame delivery ownership or bounds not enforced");
         }
-        if dev.lock().pop_frame().map(|f| f.data) != Some(b"FRAME".to_vec()) {
+        let taken = narf_drivers_video::v4l2_ioctl::__take_frame_for_test(&mut dev.lock());
+        if taken != Some(b"FRAME".to_vec()) {
             return TestResult::Fail("delivered frame did not reach the node");
         }
         // OWNER is no loaded module, so the call gate refuses to enter it:

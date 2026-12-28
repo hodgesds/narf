@@ -11528,7 +11528,7 @@ fn uvc_fixture_bound_with_blob(
     ctx.put_u32(8, 640);
     ctx.put_u32(12, 480);
     ctx.put_u32(16, yuyv);
-    if fixture_ioctl(&dev, &events, &ctx, fixture_ioc(1, 5, 208))? != 0 {
+    if fixture_ioctl(&dev, &events, &ctx, fixture_ioc(3, 5, 208))? != 0 {
         return Err("S_FMT should succeed");
     }
     // REQBUFS: 2 MMAP buffers.
@@ -11802,8 +11802,8 @@ fn smoke_uvc_isoc_pipeline_high_bandwidth() -> TestResult {
     // every packet carries 1022 payload bytes (a 1024-byte transfer
     // minus the 2-byte UVC header), each filled with one marker
     // byte per (frame, packet), so any reordering or drop changes
-    // the dequeued bytes.
-    let mut expected: Vec<Vec<u8>> = Vec::new();
+    // the dequeued bytes. Each frame is dequeued before the camera sends the
+    // next: one that no buffer waits for is lost.
     for f in 0..6u8 {
         let fid = if f % 2 == 0 { 0x00 } else { 0x01 };
         let mut frame: Vec<u8> = Vec::new();
@@ -11814,27 +11814,24 @@ fn smoke_uvc_isoc_pipeline_high_bandwidth() -> TestResult {
             transport.stage_packet(uvc_fixture_packet(flags, &payload));
             frame.extend_from_slice(&payload);
         }
-        expected.push(frame);
-    }
-    let mut got: Vec<Vec<u8>> = Vec::new();
-    for _ in 0..100_000 {
-        let _ = fixture_poll(pump.as_mut());
-        match fixture_dqbuf(&dev, &events, &ctx) {
-            FixtureDqbuf::Frame(bytes) => {
-                if fixture_qbuf_index(&dev, &events, &ctx, ctx.get_u32(0)).is_err() {
-                    return TestResult::Fail("QBUF should succeed");
-                }
-                got.push(bytes);
-                if got.len() == expected.len() {
+        let mut got = None;
+        for _ in 0..10_000 {
+            let _ = fixture_poll(pump.as_mut());
+            match fixture_dqbuf(&dev, &events, &ctx) {
+                FixtureDqbuf::Frame(bytes) => {
+                    if fixture_qbuf_index(&dev, &events, &ctx, ctx.get_u32(0)).is_err() {
+                        return TestResult::Fail("QBUF should succeed");
+                    }
+                    got = Some(bytes);
                     break;
                 }
+                FixtureDqbuf::Again => continue,
+                FixtureDqbuf::Failed(e) => return TestResult::Fail(e),
             }
-            FixtureDqbuf::Again => continue,
-            FixtureDqbuf::Failed(e) => return TestResult::Fail(e),
         }
-    }
-    if got != expected {
-        return TestResult::Fail("high-bandwidth frames must dequeue byte-exact and in order");
+        if got != Some(frame) {
+            return TestResult::Fail("high-bandwidth frames must dequeue byte-exact and in order");
+        }
     }
     if transport.max_isoch_in_flight() != narf_drivers_video::uvc::ISOC_DEPTH {
         return TestResult::Fail("pipelined pump should keep ISOC_DEPTH transfers in flight");
@@ -11955,6 +11952,7 @@ fn smoke_usb_uvc_stream_based_pump_completes_on_length() -> TestResult {
         &*transport,
         generation,
     ));
+    narf_drivers_video::v4l2_ioctl::__stream_for_test(&mut dev.lock());
     // Four 4-byte payloads, constant FID=0, no EOF anywhere.
     let packets: [Vec<u8>; 4] = [
         alloc::vec![2u8, 0x80, 0xA0, 0xA1, 0xA2, 0xA3],
@@ -11970,7 +11968,7 @@ fn smoke_usb_uvc_stream_based_pump_completes_on_length() -> TestResult {
         if transport.pending_packets() != 0 {
             return TestResult::Fail("pump must consume each staged packet");
         }
-        let has = dev.lock().has_frame();
+        let has = dev.lock().buffers[0].state == narf_drivers_video::v4l2_ioctl::QState::Done;
         if i < 3 && has {
             return TestResult::Fail("pump must not deliver before the 16th byte");
         }
@@ -11978,11 +11976,12 @@ fn smoke_usb_uvc_stream_based_pump_completes_on_length() -> TestResult {
             return TestResult::Fail("pump must deliver at the 16th byte");
         }
     }
-    let frame = match dev.lock().pop_frame() {
+    let taken = narf_drivers_video::v4l2_ioctl::__take_frame_for_test(&mut dev.lock());
+    let frame = match taken {
         Some(f) => f,
         None => return TestResult::Fail("delivered frame must be dequeueable"),
     };
-    if frame.data
+    if frame
         != alloc::vec![
             0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD,
             0xAE, 0xAF,
@@ -12090,7 +12089,7 @@ fn smoke_usb_uvc_stream_based_streamon_unmapped_e2e() -> TestResult {
     ctx.put_u32(8, 640);
     ctx.put_u32(12, 480);
     ctx.put_u32(16, mpeg);
-    match fixture_ioctl(&dev, &events, &ctx, fixture_ioc(1, 5, 208)) {
+    match fixture_ioctl(&dev, &events, &ctx, fixture_ioc(3, 5, 208)) {
         Ok(0) => {}
         Ok(_) => return TestResult::Fail("S_FMT should succeed"),
         Err(e) => return TestResult::Fail(e),

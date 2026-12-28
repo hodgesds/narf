@@ -5,10 +5,10 @@
 //! V4L2 `VIDIOC_*` ioctl surface and MMAP streaming buffers for
 //! `/dev/video<N>`.
 //!
-//! This is the ioctl/mmap half of the camera bridge; the byte-stream
-//! `read()` path lives in [`crate::devfs_bridge`]. Together they let real
-//! userspace (libv4l / ffmpeg / gstreamer / Chrome) negotiate a format,
-//! allocate `V4L2_MEMORY_MMAP` buffers, map them, and queue/dequeue frames.
+//! They let real userspace (libv4l / ffmpeg / gstreamer / Chrome) negotiate a
+//! format, allocate `V4L2_MEMORY_MMAP` buffers, map them, and queue/dequeue
+//! frames. The node answers as Linux's `uvcvideo` does: one single-planar
+//! capture queue, no `read()`.
 //!
 //! ## What is implemented
 //!
@@ -113,20 +113,11 @@ const IOC_DIRSHIFT: u32 = IOC_SIZESHIFT + IOC_SIZEBITS;
 const IOC_WRITE: u32 = 1;
 /// Direction bits: userspace reads (kernel copies out).
 const IOC_READ: u32 = 2;
+const IOC_READ_WRITE: u32 = IOC_READ | IOC_WRITE;
 
-#[inline]
-fn ioc_type(cmd: u32) -> u32 {
-    (cmd >> IOC_TYPESHIFT) & ((1 << IOC_TYPEBITS) - 1)
-}
-#[inline]
-fn ioc_nr(cmd: u32) -> u32 {
-    (cmd >> IOC_NRSHIFT) & ((1 << IOC_NRBITS) - 1)
-}
-#[inline]
 fn ioc_size(cmd: u32) -> usize {
     ((cmd >> IOC_SIZESHIFT) & ((1 << IOC_SIZEBITS) - 1)) as usize
 }
-#[inline]
 fn ioc_dir(cmd: u32) -> u32 {
     (cmd >> IOC_DIRSHIFT) & 0x3
 }
@@ -134,52 +125,53 @@ fn ioc_dir(cmd: u32) -> u32 {
 /// V4L2 ioctl magic: `'V'`.
 const V4L2_IOC_MAGIC: u32 = b'V' as u32;
 
-/// Upper bound on a single ioctl's kernel staging buffer. The largest V4L2
-/// capture struct is `v4l2_format` at 208 bytes; 256 leaves headroom.
-const MAX_IOCTL_BUF: usize = 256;
+/// The request `nr` of `videodev2.h`, whose argument has `size` bytes.
+const fn vidioc(dir: u32, nr: u32, size: usize) -> u32 {
+    (dir << IOC_DIRSHIFT)
+        | ((size as u32) << IOC_SIZESHIFT)
+        | (V4L2_IOC_MAGIC << IOC_TYPESHIFT)
+        | (nr << IOC_NRSHIFT)
+}
 
 // ── VIDIOC_* numbers (videodev2.h) ─────────────────────────────────────────
 
-const VIDIOC_QUERYCAP: u32 = 0;
-const VIDIOC_ENUM_FMT: u32 = 2;
-const VIDIOC_G_FMT: u32 = 4;
-const VIDIOC_S_FMT: u32 = 5;
-const VIDIOC_REQBUFS: u32 = 8;
-const VIDIOC_QUERYBUF: u32 = 9;
-const VIDIOC_QBUF: u32 = 15;
-const VIDIOC_EXPBUF: u32 = 16;
-const VIDIOC_DQBUF: u32 = 17;
-const VIDIOC_STREAMON: u32 = 18;
-const VIDIOC_STREAMOFF: u32 = 19;
-const VIDIOC_G_PARM: u32 = 21;
-const VIDIOC_S_PARM: u32 = 22;
-const VIDIOC_ENUMINPUT: u32 = 26;
-const VIDIOC_G_CTRL: u32 = 27;
-const VIDIOC_S_CTRL: u32 = 28;
-const VIDIOC_QUERYCTRL: u32 = 36;
-const VIDIOC_QUERYMENU: u32 = 37;
-const VIDIOC_QUERY_EXT_CTRL: u32 = 103;
-const VIDIOC_G_EXT_CTRLS: u32 = 71;
-const VIDIOC_S_EXT_CTRLS: u32 = 72;
-const VIDIOC_TRY_EXT_CTRLS: u32 = 73;
-const VIDIOC_CROPCAP: u32 = 58;
-const VIDIOC_G_CROP: u32 = 59;
-const VIDIOC_S_CROP: u32 = 60;
-const VIDIOC_DQEVENT: u32 = 89;
-const VIDIOC_SUBSCRIBE_EVENT: u32 = 90;
-const VIDIOC_UNSUBSCRIBE_EVENT: u32 = 91;
-const VIDIOC_G_SELECTION: u32 = 94;
-const VIDIOC_S_SELECTION: u32 = 95;
-const VIDIOC_G_INPUT: u32 = 38;
-const VIDIOC_S_INPUT: u32 = 39;
-const VIDIOC_TRY_FMT: u32 = 64;
-const VIDIOC_ENUM_FRAMESIZES: u32 = 74;
-const VIDIOC_ENUM_FRAMEINTERVALS: u32 = 75;
+const VIDIOC_QUERYCAP: u32 = vidioc(IOC_READ, 0, SZ_CAPABILITY);
+const VIDIOC_ENUM_FMT: u32 = vidioc(IOC_READ_WRITE, 2, SZ_FMTDESC);
+const VIDIOC_G_FMT: u32 = vidioc(IOC_READ_WRITE, 4, SZ_FORMAT);
+const VIDIOC_S_FMT: u32 = vidioc(IOC_READ_WRITE, 5, SZ_FORMAT);
+const VIDIOC_REQBUFS: u32 = vidioc(IOC_READ_WRITE, 8, SZ_REQUESTBUFFERS);
+const VIDIOC_QUERYBUF: u32 = vidioc(IOC_READ_WRITE, 9, SZ_BUFFER);
+const VIDIOC_QBUF: u32 = vidioc(IOC_READ_WRITE, 15, SZ_BUFFER);
+const VIDIOC_EXPBUF: u32 = vidioc(IOC_READ_WRITE, 16, SZ_EXPORTBUFFER);
+const VIDIOC_DQBUF: u32 = vidioc(IOC_READ_WRITE, 17, SZ_BUFFER);
+const VIDIOC_STREAMON: u32 = vidioc(IOC_WRITE, 18, 4);
+const VIDIOC_STREAMOFF: u32 = vidioc(IOC_WRITE, 19, 4);
+const VIDIOC_G_PARM: u32 = vidioc(IOC_READ_WRITE, 21, SZ_STREAMPARM);
+const VIDIOC_S_PARM: u32 = vidioc(IOC_READ_WRITE, 22, SZ_STREAMPARM);
+const VIDIOC_ENUMINPUT: u32 = vidioc(IOC_READ_WRITE, 26, SZ_INPUT);
+const VIDIOC_G_CTRL: u32 = vidioc(IOC_READ_WRITE, 27, SZ_CONTROL);
+const VIDIOC_S_CTRL: u32 = vidioc(IOC_READ_WRITE, 28, SZ_CONTROL);
+const VIDIOC_QUERYCTRL: u32 = vidioc(IOC_READ_WRITE, 36, SZ_QUERYCTRL);
+const VIDIOC_QUERYMENU: u32 = vidioc(IOC_READ_WRITE, 37, SZ_QUERYMENU);
+const VIDIOC_G_INPUT: u32 = vidioc(IOC_READ, 38, 4);
+const VIDIOC_S_INPUT: u32 = vidioc(IOC_READ_WRITE, 39, 4);
+const VIDIOC_CROPCAP: u32 = vidioc(IOC_READ_WRITE, 58, SZ_CROPCAP);
+const VIDIOC_G_CROP: u32 = vidioc(IOC_READ_WRITE, 59, SZ_CROP);
+const VIDIOC_TRY_FMT: u32 = vidioc(IOC_READ_WRITE, 64, SZ_FORMAT);
+const VIDIOC_G_EXT_CTRLS: u32 = vidioc(IOC_READ_WRITE, 71, SZ_EXT_CONTROLS);
+const VIDIOC_S_EXT_CTRLS: u32 = vidioc(IOC_READ_WRITE, 72, SZ_EXT_CONTROLS);
+const VIDIOC_TRY_EXT_CTRLS: u32 = vidioc(IOC_READ_WRITE, 73, SZ_EXT_CONTROLS);
+const VIDIOC_ENUM_FRAMESIZES: u32 = vidioc(IOC_READ_WRITE, 74, SZ_FRMSIZEENUM);
+const VIDIOC_ENUM_FRAMEINTERVALS: u32 = vidioc(IOC_READ_WRITE, 75, SZ_FRMIVALENUM);
+const VIDIOC_DQEVENT: u32 = vidioc(IOC_READ, 89, SZ_EVENT);
+const VIDIOC_SUBSCRIBE_EVENT: u32 = vidioc(IOC_WRITE, 90, SZ_EVENT_SUBSCRIPTION);
+const VIDIOC_UNSUBSCRIBE_EVENT: u32 = vidioc(IOC_WRITE, 91, SZ_EVENT_SUBSCRIPTION);
+const VIDIOC_G_SELECTION: u32 = vidioc(IOC_READ_WRITE, 94, SZ_SELECTION);
+const VIDIOC_QUERY_EXT_CTRL: u32 = vidioc(IOC_READ_WRITE, 103, SZ_QUERY_EXT_CTRL);
 
 // ── V4L2 enums / flags (videodev2.h) ───────────────────────────────────────
 
 const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
-const V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
 const V4L2_MEMORY_MMAP: u32 = 1;
 const V4L2_MEMORY_USERPTR: u32 = 2;
 const V4L2_MEMORY_DMABUF: u32 = 4;
@@ -187,8 +179,6 @@ const V4L2_FIELD_NONE: u32 = 1;
 const V4L2_COLORSPACE_SRGB: u32 = 8;
 
 const V4L2_CAP_VIDEO_CAPTURE: u32 = 0x0000_0001;
-const V4L2_CAP_VIDEO_CAPTURE_MPLANE: u32 = 0x0000_1000;
-const V4L2_CAP_READWRITE: u32 = 0x0100_0000;
 const V4L2_CAP_STREAMING: u32 = 0x0400_0000;
 const V4L2_CAP_EXT_PIX_FORMAT: u32 = 0x0020_0000;
 const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000;
@@ -214,6 +204,9 @@ const V4L2_FRMIVAL_TYPE_DISCRETE: u32 = 1;
 const V4L2_FRMIVAL_TYPE_CONTINUOUS: u32 = 2;
 
 const V4L2_INPUT_TYPE_CAMERA: u32 = 2;
+
+const V4L2_SEL_TGT_CROP_DEFAULT: u32 = 1;
+const V4L2_SEL_TGT_CROP_BOUNDS: u32 = 2;
 
 const V4L2_CTRL_TYPE_INTEGER: u32 = 1;
 const V4L2_CTRL_TYPE_BOOLEAN: u32 = 2;
@@ -309,9 +302,6 @@ const SZ_CROP: usize = 20;
 const SZ_SELECTION: usize = 64;
 /// `v4l2_exportbuffer`: type/index/plane/flags/fd + reserved[11].
 const SZ_EXPORTBUFFER: usize = 64;
-/// `v4l2_plane` (64-bit): bytesused/length + 8-byte `m` union + data_offset +
-/// reserved[11].
-const SZ_PLANE: usize = 64;
 
 const _: () = assert!(SZ_CAPABILITY == 104);
 const _: () = assert!(SZ_FMTDESC == 64);
@@ -334,37 +324,6 @@ const _: () = assert!(SZ_CROPCAP == 44);
 const _: () = assert!(SZ_CROP == 20);
 const _: () = assert!(SZ_SELECTION == 64);
 const _: () = assert!(SZ_EXPORTBUFFER == 64);
-const _: () = assert!(SZ_PLANE == 64);
-
-/// Kernel staging-buffer size for a given request number. The dispatcher
-/// allocates `max(_IOC_SIZE(cmd), this)` so handlers can index their struct's
-/// fixed offsets even if userspace declared a shorter (older-ABI) struct.
-fn struct_size(nr: u32) -> usize {
-    match nr {
-        VIDIOC_QUERYCAP => SZ_CAPABILITY,
-        VIDIOC_ENUM_FMT => SZ_FMTDESC,
-        VIDIOC_G_FMT | VIDIOC_S_FMT | VIDIOC_TRY_FMT => SZ_FORMAT,
-        VIDIOC_REQBUFS => SZ_REQUESTBUFFERS,
-        VIDIOC_QUERYBUF | VIDIOC_QBUF | VIDIOC_DQBUF => SZ_BUFFER,
-        VIDIOC_EXPBUF => SZ_EXPORTBUFFER,
-        VIDIOC_STREAMON | VIDIOC_STREAMOFF | VIDIOC_G_INPUT | VIDIOC_S_INPUT => 4,
-        VIDIOC_G_PARM | VIDIOC_S_PARM => SZ_STREAMPARM,
-        VIDIOC_G_CTRL | VIDIOC_S_CTRL => SZ_CONTROL,
-        VIDIOC_QUERYCTRL => SZ_QUERYCTRL,
-        VIDIOC_QUERYMENU => SZ_QUERYMENU,
-        VIDIOC_QUERY_EXT_CTRL => SZ_QUERY_EXT_CTRL,
-        VIDIOC_G_EXT_CTRLS | VIDIOC_S_EXT_CTRLS | VIDIOC_TRY_EXT_CTRLS => SZ_EXT_CONTROLS,
-        VIDIOC_DQEVENT => SZ_EVENT,
-        VIDIOC_SUBSCRIBE_EVENT | VIDIOC_UNSUBSCRIBE_EVENT => SZ_EVENT_SUBSCRIPTION,
-        VIDIOC_CROPCAP => SZ_CROPCAP,
-        VIDIOC_G_CROP | VIDIOC_S_CROP => SZ_CROP,
-        VIDIOC_G_SELECTION | VIDIOC_S_SELECTION => SZ_SELECTION,
-        VIDIOC_ENUMINPUT => SZ_INPUT,
-        VIDIOC_ENUM_FRAMESIZES => SZ_FRMSIZEENUM,
-        VIDIOC_ENUM_FRAMEINTERVALS => SZ_FRMIVALENUM,
-        _ => 0,
-    }
-}
 
 // ── Native-endian field accessors ──────────────────────────────────────────
 //
@@ -589,7 +548,7 @@ pub type StreamHookFuture = Pin<Box<dyn Future<Output = Result<(), i64>> + Send>
 ///   (stream-off always completes locally).
 ///
 /// Devices with no hooks keep the historical local-state-only
-/// behaviour (synthetic/fixture nodes fed through `push_frame`).
+/// behaviour (synthetic/fixture nodes fed through `deliver_frame`).
 #[derive(Copy, Clone, Debug)]
 pub struct StreamOps {
     pub start: fn(node: usize, format: PixFormat) -> StreamHookFuture,
@@ -1266,9 +1225,9 @@ pub(crate) async fn wait_for_release(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) {
 }
 
 /// The requests that use the buffer queue, or the format that it is made for.
-fn is_queue_request(nr: u32) -> bool {
+fn is_queue_request(cmd: u32) -> bool {
     matches!(
-        nr,
+        cmd,
         VIDIOC_S_FMT
             | VIDIOC_REQBUFS
             | VIDIOC_QBUF
@@ -1281,9 +1240,9 @@ fn is_queue_request(nr: u32) -> bool {
 
 /// The requests that set the queue up, start or stop it, or change the format
 /// that it is made for. They go one at a time ([`VideoDevice::queue_lock`]).
-fn changes_queue(nr: u32) -> bool {
+fn changes_queue(cmd: u32) -> bool {
     matches!(
-        nr,
+        cmd,
         VIDIOC_S_FMT | VIDIOC_REQBUFS | VIDIOC_STREAMON | VIDIOC_STREAMOFF
     )
 }
@@ -1408,36 +1367,22 @@ pub fn dispatch<'a>(
     events: Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> FsFuture<'a, u64> {
     Box::pin(async move {
-        if ioc_type(cmd) != V4L2_IOC_MAGIC {
-            return Ok(errno(ENOTTY));
-        }
         // An unplugged camera answers nothing (v4l2-dev.c: `v4l2_ioctl`
         // returns -ENODEV once the video device is unregistered).
         if dev.lock().disconnected {
             return Ok(errno(ENODEV));
         }
-        let nr = ioc_nr(cmd);
-        let need = struct_size(nr);
-        if need == 0 {
-            // Known magic but unimplemented request → ENOTTY, as the v4l2 core
-            // returns for an op the driver does not provide.
-            return Ok(errno(ENOTTY));
-        }
-
-        // Stage buffer large enough for our fixed field offsets, but copy only
-        // the user-declared `_IOC_SIZE` so an older/smaller ABI is not overrun.
-        let csize = ioc_size(cmd).min(MAX_IOCTL_BUF);
         let dir = ioc_dir(cmd);
-        let mut buf = vec![0u8; need.max(csize)];
-        if dir & IOC_WRITE != 0 && csize > 0 {
-            ctx.read(arg, &mut buf[..csize])?;
+        let mut buf = vec![0u8; ioc_size(cmd)];
+        if dir & IOC_WRITE != 0 {
+            ctx.read(arg, &mut buf)?;
         }
 
-        if is_control_request(nr) {
+        if is_control_request(cmd) {
             wait_for_controls(&dev).await;
         }
         let queue_lock = dev.lock().queue_lock.clone();
-        let turn = if changes_queue(nr) {
+        let turn = if changes_queue(cmd) {
             Some(queue_lock.lock().await)
         } else {
             None
@@ -1446,22 +1391,22 @@ pub fn dispatch<'a>(
         if turn.is_some() && dev.lock().disconnected {
             return Ok(errno(ENODEV));
         }
-        if is_queue_request(nr) {
+        if is_queue_request(cmd) {
             wait_for_release(&dev).await;
         }
-        let ret = handle(&dev, nr, &mut buf, arg, ctx, &events).await?;
+        let ret = handle(&dev, cmd, &mut buf, arg, ctx, &events).await?;
 
-        if ret == 0 && dir & IOC_READ != 0 && csize > 0 {
-            ctx.write(arg, &buf[..csize])?;
+        if ret == 0 && dir & IOC_READ != 0 {
+            ctx.write(arg, &buf)?;
         }
         Ok(ret)
     })
 }
 
 /// The requests that read or change the control list.
-fn is_control_request(nr: u32) -> bool {
+fn is_control_request(cmd: u32) -> bool {
     matches!(
-        nr,
+        cmd,
         VIDIOC_G_CTRL
             | VIDIOC_S_CTRL
             | VIDIOC_QUERYCTRL
@@ -1499,22 +1444,32 @@ async fn wait_for_controls(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) {
 /// in place for copy-out.
 async fn handle(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
-    nr: u32,
+    cmd: u32,
     b: &mut [u8],
     arg: u64,
     ctx: &dyn IoctlContext,
     events: &Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> Result<u64, FsError> {
+    // `check_fmt`: a camera has the single-planar capture queue alone.
+    let buf_type = match cmd {
+        VIDIOC_ENUM_FMT | VIDIOC_QUERYBUF | VIDIOC_QBUF | VIDIOC_DQBUF | VIDIOC_REQBUFS => 4,
+        VIDIOC_G_FMT | VIDIOC_S_FMT | VIDIOC_TRY_FMT | VIDIOC_G_PARM | VIDIOC_S_PARM
+        | VIDIOC_CROPCAP | VIDIOC_G_SELECTION => 0,
+        _ => usize::MAX,
+    };
+    if buf_type != usize::MAX && rd_u32(b, buf_type) != V4L2_BUF_TYPE_VIDEO_CAPTURE {
+        return Ok(errno(EINVAL));
+    }
     // `vb2_ioctl_qbuf` and its like. QUERYBUF is for everybody, and REQBUFS
     // looks at its arguments first.
     if matches!(
-        nr,
+        cmd,
         VIDIOC_QBUF | VIDIOC_EXPBUF | VIDIOC_DQBUF | VIDIOC_STREAMON | VIDIOC_STREAMOFF
     ) && is_busy(&dev.lock(), events)
     {
         return Ok(errno(EBUSY));
     }
-    Ok(match nr {
+    Ok(match cmd {
         VIDIOC_QUERYCAP => query_cap(dev, b),
         VIDIOC_ENUM_FMT => enum_fmt(dev, b),
         VIDIOC_G_FMT => g_fmt(dev, b),
@@ -1523,7 +1478,7 @@ async fn handle(
         VIDIOC_ENUM_FRAMESIZES => enum_framesizes(dev, b),
         VIDIOC_ENUM_FRAMEINTERVALS => enum_frameintervals(dev, b),
         VIDIOC_REQBUFS => reqbufs(dev, b, events),
-        VIDIOC_QUERYBUF => querybuf(dev, b, ctx)?,
+        VIDIOC_QUERYBUF => querybuf(dev, b),
         VIDIOC_QBUF => qbuf(dev, b, ctx).await?,
         VIDIOC_EXPBUF => expbuf(dev, b, ctx)?,
         VIDIOC_DQBUF => dqbuf(dev, b, ctx).await?,
@@ -1543,13 +1498,12 @@ async fn handle(
         VIDIOC_UNSUBSCRIBE_EVENT => unsubscribe_event(b, events),
         VIDIOC_DQEVENT => dqevent(b, events),
         VIDIOC_CROPCAP => cropcap(dev, b),
-        VIDIOC_G_CROP => g_crop(dev, b),
-        VIDIOC_S_CROP => s_crop(b),
+        // `v4l_g_crop` asks for the crop rectangle, see `g_selection`.
+        VIDIOC_G_CROP => errno(EINVAL),
         VIDIOC_G_SELECTION => g_selection(dev, b),
-        VIDIOC_S_SELECTION => s_selection(dev, b),
         VIDIOC_ENUMINPUT => enuminput(b),
         VIDIOC_G_INPUT => g_input(b),
-        VIDIOC_S_INPUT => s_input(b),
+        VIDIOC_S_INPUT => s_input(dev, b),
         _ => errno(ENOTTY),
     })
 }
@@ -1559,27 +1513,19 @@ fn query_cap(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
         let g = dev.lock();
         (g.name.clone(), g.index)
     };
-    wr_cstr(b, 0, 16, "narf-uvc"); // driver[16]
+    wr_cstr(b, 0, 16, "uvcvideo"); // driver[16]
     wr_cstr(b, 16, 32, &name); // card[32]
     let bus = alloc::format!("usb-narf-{}", idx);
     wr_cstr(b, 48, 32, &bus); // bus_info[32]
     wr_u32(b, 80, V4L2_VERSION); // version
-    let caps = V4L2_CAP_VIDEO_CAPTURE
-        | V4L2_CAP_VIDEO_CAPTURE_MPLANE
-        | V4L2_CAP_STREAMING
-        | V4L2_CAP_READWRITE
-        | V4L2_CAP_EXT_PIX_FORMAT
-        | V4L2_CAP_DEVICE_CAPS;
-    wr_u32(b, 84, caps); // capabilities
-    wr_u32(b, 88, caps & !V4L2_CAP_DEVICE_CAPS); // device_caps
+    let caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING | V4L2_CAP_EXT_PIX_FORMAT;
+    wr_u32(b, 84, caps | V4L2_CAP_DEVICE_CAPS); // capabilities
+    wr_u32(b, 88, caps); // device_caps
     0
 }
 
 fn enum_fmt(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     let index = rd_u32(b, 0) as usize;
-    if rd_u32(b, 4) != V4L2_BUF_TYPE_VIDEO_CAPTURE {
-        return errno(EINVAL);
-    }
     let g = dev.lock();
     let Some(fmt) = g.formats.get(index) else {
         return errno(EINVAL);
@@ -1615,33 +1561,7 @@ fn write_pix_format(b: &mut [u8], fmt: &PixFormat, sizeimage: u32) {
     wr_u32(b, 32, V4L2_COLORSPACE_SRGB); // pix.colorspace
 }
 
-/// Write the `v4l2_pix_format_mplane` form of a `v4l2_format` buffer as a single
-/// plane (UVC is single-planar). `pix_mp` begins at offset 8 like `pix`; its
-/// `plane_fmt[0]` is at offset 28 (`sizeimage`,`bytesperline`) and `num_planes`
-/// at offset 188.
-fn write_pix_format_mplane(b: &mut [u8], fmt: &PixFormat, sizeimage: u32) {
-    wr_u32(b, 0, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE); // type
-    wr_u32(b, 8, fmt.width); // pix_mp.width
-    wr_u32(b, 12, fmt.height); // pix_mp.height
-    wr_u32(b, 16, fmt.fourcc); // pix_mp.pixelformat
-    wr_u32(b, 20, V4L2_FIELD_NONE); // pix_mp.field
-    wr_u32(b, 24, V4L2_COLORSPACE_SRGB); // pix_mp.colorspace
-    wr_u32(b, 28, sizeimage); // plane_fmt[0].sizeimage
-    wr_u32(b, 32, fmt.bytesperline()); // plane_fmt[0].bytesperline
-    b[188] = 1; // num_planes
-}
-
-/// `true` for the single-planar capture buf type, `false` for the multiplanar
-/// one; any other buf type is rejected by the caller.
-fn is_mplane(btype: u32) -> bool {
-    btype == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
-}
-
 fn g_fmt(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
-    let btype = rd_u32(b, 0);
-    if btype != V4L2_BUF_TYPE_VIDEO_CAPTURE && !is_mplane(btype) {
-        return errno(EINVAL);
-    }
     let (fmt, sizeimage) = {
         let g = dev.lock();
         (g.format, image_size(&g.formats, &g.format))
@@ -1649,11 +1569,7 @@ fn g_fmt(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     for byte in b.iter_mut() {
         *byte = 0;
     }
-    if is_mplane(btype) {
-        write_pix_format_mplane(b, &fmt, sizeimage);
-    } else {
-        write_pix_format(b, &fmt, sizeimage);
-    }
+    write_pix_format(b, &fmt, sizeimage);
     0
 }
 
@@ -1706,12 +1622,6 @@ fn resolve_format(formats: &[FmtEntry], fourcc: u32, w: u32, h: u32) -> PixForma
 }
 
 fn s_fmt(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8], commit: bool) -> u64 {
-    let btype = rd_u32(b, 0);
-    if btype != V4L2_BUF_TYPE_VIDEO_CAPTURE && !is_mplane(btype) {
-        return errno(EINVAL);
-    }
-    // width/height/pixelformat live at offsets 8/12/16 for both `pix` and
-    // `pix_mp` (their leading fields coincide).
     let req_w = rd_u32(b, 8);
     let req_h = rd_u32(b, 12);
     let req_fourcc = rd_u32(b, 16);
@@ -1729,11 +1639,7 @@ fn s_fmt(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8], commit: bool) ->
     for byte in b.iter_mut() {
         *byte = 0;
     }
-    if is_mplane(btype) {
-        write_pix_format_mplane(b, &adjusted, sizeimage);
-    } else {
-        write_pix_format(b, &adjusted, sizeimage);
-    }
+    write_pix_format(b, &adjusted, sizeimage);
     0
 }
 
@@ -1801,12 +1707,8 @@ fn reqbufs(
 ) -> u64 {
     // Clamp to a sane maximum (vb2 caps at VB2_MAX_FRAME = 32).
     let count = rd_u32(b, 0).min(32);
-    let btype = rd_u32(b, 4);
     let memory = rd_u32(b, 8);
     if !matches!(
-        btype,
-        V4L2_BUF_TYPE_VIDEO_CAPTURE | V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
-    ) || !matches!(
         memory,
         V4L2_MEMORY_MMAP | V4L2_MEMORY_USERPTR | V4L2_MEMORY_DMABUF
     ) {
@@ -1886,18 +1788,14 @@ fn reqbufs(
     0
 }
 
-/// Fill the inline `v4l2_buffer` (88 B) describing `buf` at `index` for buf-type
-/// `btype`. For single-planar buffers this also writes `m.offset`/`length`; for
-/// multiplanar it writes `length = num_planes (1)` and leaves `m.planes`
-/// untouched — the caller restores the user's plane pointer and writes the
-/// `v4l2_plane` with [`write_plane`].
-fn write_buffer_desc(b: &mut [u8], index: u32, buf: &V4l2Buffer, btype: u32) {
+/// `__fill_v4l2_buffer`: the `v4l2_buffer` that describes `buf` at `index`.
+fn write_buffer_desc(b: &mut [u8], index: u32, buf: &V4l2Buffer) {
     for byte in b.iter_mut().take(SZ_BUFFER) {
         *byte = 0;
     }
     wr_u32(b, 0, index); // index
-    wr_u32(b, 4, btype); // type
-    wr_u32(b, 8, buf.bytesused); // bytesused (single-planar; 0 for mplane)
+    wr_u32(b, 4, V4L2_BUF_TYPE_VIDEO_CAPTURE); // type
+    wr_u32(b, 8, buf.bytesused); // bytesused
     let mut flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
     if buf.mapped() {
         flags |= V4L2_BUF_FLAG_MAPPED;
@@ -1914,57 +1812,18 @@ fn write_buffer_desc(b: &mut [u8], index: u32, buf: &V4l2Buffer, btype: u32) {
     wr_u32(b, 16, V4L2_FIELD_NONE); // field
     wr_u32(b, 56, buf.sequence); // sequence
     wr_u32(b, 60, buf.memory); // memory
-    if is_mplane(btype) {
-        wr_u32(b, 8, 0); // bytesused lives in the plane for mplane
-        wr_u32(b, 72, 1); // length = num_planes
-    } else {
-        wr_u32(b, 64, buf.mmap_offset); // m.offset
-        wr_u32(b, 72, buf.length); // length
-    }
+    wr_u32(b, 64, buf.mmap_offset); // m.offset
+    wr_u32(b, 72, buf.length); // length
 }
 
-/// Write a single `v4l2_plane` (64 B) at the user address `ptr` (MPLANE path).
-fn write_plane(
-    ctx: &dyn IoctlContext,
-    ptr: u64,
-    bytesused: u32,
-    length: u32,
-    mem_offset: u32,
-) -> Result<(), FsError> {
-    let mut p = [0u8; SZ_PLANE];
-    wr_u32(&mut p, 0, bytesused);
-    wr_u32(&mut p, 4, length);
-    wr_u32(&mut p, 8, mem_offset); // m.mem_offset
-    ctx.write(ptr, &p)
-}
-
-fn querybuf(
-    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
-    b: &mut [u8],
-    ctx: &dyn IoctlContext,
-) -> Result<u64, FsError> {
-    let index = rd_u32(b, 0) as usize;
-    let btype = rd_u32(b, 4);
-    if !matches!(
-        btype,
-        V4L2_BUF_TYPE_VIDEO_CAPTURE | V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
-    ) {
-        return Ok(errno(EINVAL));
-    }
-    // Preserve the user's plane-array pointer across the struct rewrite (mplane).
-    let planes_ptr = rd_u64(b, 64);
+fn querybuf(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
+    let index = rd_u32(b, 0);
     let g = dev.lock();
-    let Some(buf) = g.buffers.get(index) else {
-        return Ok(errno(EINVAL));
+    let Some(buf) = g.buffers.get(index as usize) else {
+        return errno(EINVAL);
     };
-    let (used, length, offset) = (buf.bytesused, buf.length, buf.mmap_offset);
-    write_buffer_desc(b, index as u32, buf, btype);
-    drop(g);
-    if is_mplane(btype) {
-        wr_u64(b, 64, planes_ptr); // restore m.planes
-        write_plane(ctx, planes_ptr, used, length, offset)?;
-    }
-    Ok(0)
+    write_buffer_desc(b, index, buf);
+    0
 }
 
 async fn qbuf(
@@ -1973,34 +1832,17 @@ async fn qbuf(
     ctx: &dyn IoctlContext,
 ) -> Result<u64, FsError> {
     let index = rd_u32(b, 0) as usize;
-    let btype = rd_u32(b, 4);
     let memory = rd_u32(b, 60);
-    if !matches!(
-        btype,
-        V4L2_BUF_TYPE_VIDEO_CAPTURE | V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
-    ) {
-        return Ok(errno(EINVAL));
-    }
     // vb2_core_qbuf: a failed queue takes no buffers until it is reset.
     if dev.lock().queue_error {
         return Ok(errno(EIO));
     }
-    // The `m` union (fd / userptr) is inline for single-planar buffers and in
-    // `plane[0]` for multiplanar.
-    let planes_ptr = rd_u64(b, 64);
-    let (fd_val, userptr_val) = if is_mplane(btype) {
-        let mut p = [0u8; SZ_PLANE];
-        ctx.read(planes_ptr, &mut p)?;
-        (rd_i32(&p, 8), rd_u64(&p, 8))
-    } else {
-        (rd_i32(b, 64), rd_u64(b, 64))
-    };
     // For DMABUF, resolve the imported file's frames before taking the lock.
     let mut imported = None;
     if memory == V4L2_MEMORY_DMABUF {
         // `__prepare_dmabuf`: EINVAL for a descriptor that is not a dma-buf,
         // and for a dma-buf shorter than the buffer.
-        let file = ctx.file(fd_val).map_err(|_| FsError::InvalidData)?;
+        let file = ctx.file(rd_i32(b, 64)).map_err(|_| FsError::InvalidData)?;
         let length = dev.lock().buffers.get(index).map(|buf| buf.length as usize);
         if let Some(len) = length {
             imported = import_dmabuf(file, len).await;
@@ -2009,12 +1851,6 @@ async fn qbuf(
             return Ok(errno(EINVAL));
         }
     }
-    let userptr = if memory == V4L2_MEMORY_USERPTR {
-        userptr_val
-    } else {
-        0
-    };
-
     // The import that this one replaces, which goes after the lock.
     let mut replaced = None;
     let mut g = dev.lock();
@@ -2030,7 +1866,7 @@ async fn qbuf(
         return Ok(errno(EINVAL));
     }
     match memory {
-        V4L2_MEMORY_USERPTR => buf.userptr = userptr,
+        V4L2_MEMORY_USERPTR => buf.userptr = rd_u64(b, 64),
         V4L2_MEMORY_DMABUF => {
             if let Some((frames, import)) = imported.take() {
                 buf.frames = frames;
@@ -2042,39 +1878,17 @@ async fn qbuf(
     buf.state = QState::Queued;
     buf.bytesused = 0;
     buf.failed = false;
-    let (length, offset) = (buf.length, buf.mmap_offset);
-    write_buffer_desc(b, index as u32, buf, btype);
+    write_buffer_desc(b, index as u32, buf);
     drop(g);
     drop(replaced);
-    if is_mplane(btype) {
-        wr_u64(b, 64, planes_ptr);
-        write_plane(ctx, planes_ptr, 0, length, offset)?;
-    }
     Ok(0)
 }
 
-/// Try to complete one queued buffer from a pending captured frame. Returns the
-/// index of a `Done` buffer ready for dequeue, if any.
-fn try_complete_buffer(g: &mut VideoDevice) -> Option<usize> {
-    // Already-done buffer? Return the oldest by sequence.
-    if let Some((i, _)) = g
-        .buffers
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| b.state == QState::Done)
-        .min_by_key(|(_, b)| b.sequence)
-    {
-        return Some(i);
-    }
-    // Otherwise, pull a frame from the fallback queue and fill the first queued
-    // buffer, stamping the timestamp now (less precise than the live
-    // `fill_queued_buffer` path, used only when a frame arrived before QBUF).
-    let frame = g.pop_frame()?;
-    if fill_queued_buffer(g, &frame.data, narf_time::monotonic_ns()) {
-        g.buffers.iter().position(|b| b.state == QState::Done)
-    } else {
-        None
-    }
+/// The buffer that was filled first.
+fn first_done(g: &VideoDevice) -> Option<usize> {
+    let done = g.buffers.iter().enumerate();
+    let done = done.filter(|(_, buf)| buf.state == QState::Done);
+    done.min_by_key(|(_, buf)| buf.sequence).map(|(i, _)| i)
 }
 
 /// Fill the first `Queued` buffer with `data`, stamping `ts_ns` and the next
@@ -2097,23 +1911,48 @@ pub fn fill_queued_buffer(dev: &mut VideoDevice, data: &[u8], ts_ns: u64) -> boo
     true
 }
 
+#[doc(hidden)]
+/// Test-only: have `dev` stream into one queued buffer of a page.
+pub fn __stream_for_test(dev: &mut VideoDevice) {
+    let own = PoolFrames::alloc(1);
+    dev.buffers = vec![V4l2Buffer {
+        frames: own.as_ref().map_or(Vec::new(), |own| own.0.clone()),
+        length: PAGE as u32,
+        mmap_offset: 0,
+        bytesused: 0,
+        sequence: 0,
+        timestamp_ns: 0,
+        state: QState::Queued,
+        memory: V4L2_MEMORY_MMAP,
+        own,
+        userptr: 0,
+        staged: Vec::new(),
+        import: None,
+        failed: false,
+    }];
+    dev.streaming = true;
+}
+
+#[doc(hidden)]
+/// Test-only: the frame in the buffer of [`__stream_for_test`], which is then
+/// queued again. `None` before there is one.
+pub fn __take_frame_for_test(dev: &mut VideoDevice) -> Option<Vec<u8>> {
+    let index = first_done(dev)?;
+    let buf = &mut dev.buffers[index];
+    let mut data = vec![0u8; buf.bytesused as usize];
+    let page = buf.frames.first()?.start_address().kernel_ptr::<u8>();
+    // SAFETY: the buffer is one page of RAM that it owns, and `fill` holds
+    // `bytesused` to its length.
+    unsafe { core::ptr::copy_nonoverlapping(page, data.as_mut_ptr(), data.len()) };
+    buf.state = QState::Queued;
+    Some(data)
+}
+
 async fn dqbuf(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     b: &mut [u8],
     ctx: &dyn IoctlContext,
 ) -> Result<u64, FsError> {
-    let btype = rd_u32(b, 4);
-    let memory = rd_u32(b, 60);
-    let planes_ptr = rd_u64(b, 64);
-    if !matches!(
-        btype,
-        V4L2_BUF_TYPE_VIDEO_CAPTURE | V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
-    ) || !matches!(
-        memory,
-        V4L2_MEMORY_MMAP | V4L2_MEMORY_USERPTR | V4L2_MEMORY_DMABUF
-    ) {
-        return Ok(errno(EINVAL));
-    }
     // Streaming must be active and buffers queued (vb2: EINVAL otherwise).
     {
         let g = dev.lock();
@@ -2131,7 +1970,7 @@ async fn dqbuf(
     loop {
         {
             let mut g = dev.lock();
-            if let Some(idx) = try_complete_buffer(&mut g) {
+            if let Some(idx) = first_done(&g) {
                 // Dequeued state → write_buffer_desc emits flags without
                 // QUEUED/DONE (the buffer is now owned by userspace).
                 g.buffers[idx].state = QState::Dequeued;
@@ -2148,24 +1987,15 @@ async fn dqbuf(
                 } else {
                     None
                 };
-                let (used, length, offset) = (
-                    g.buffers[idx].bytesused,
-                    g.buffers[idx].length,
-                    g.buffers[idx].mmap_offset,
-                );
-                write_buffer_desc(b, idx as u32, &g.buffers[idx], btype);
+                write_buffer_desc(b, idx as u32, &g.buffers[idx]);
                 g.buffers[idx].failed = false;
-                if !is_mplane(btype) && g.buffers[idx].memory == V4L2_MEMORY_USERPTR {
+                if g.buffers[idx].memory == V4L2_MEMORY_USERPTR {
                     wr_u64(b, 64, g.buffers[idx].userptr); // m.userptr echo
                 }
                 wr_u64(b, 24, ns / 1_000_000_000); // timestamp.tv_sec
                 wr_u64(b, 32, (ns % 1_000_000_000) / 1_000); // timestamp.tv_usec
                 g.refresh_readiness();
                 drop(g);
-                if is_mplane(btype) {
-                    wr_u64(b, 64, planes_ptr); // restore m.planes
-                    write_plane(ctx, planes_ptr, used, length, offset)?;
-                }
                 if let Some((addr, bytes)) = userptr_copy {
                     ctx.write(addr, &bytes)?;
                 }
@@ -2249,7 +2079,6 @@ async fn streamon(
         buf.bytesused = 0;
         buf.failed = false;
     }
-    g.clear_frames();
     g.clear_queue_error();
     g.refresh_readiness();
     drop(g);
@@ -2260,9 +2089,6 @@ async fn streamon(
 
 /// `VIDIOC_G_PARM`: the capture frame interval STREAMON requests.
 fn g_parm(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
-    if rd_u32(b, 0) != V4L2_BUF_TYPE_VIDEO_CAPTURE {
-        return errno(EINVAL);
-    }
     let (_, fract) = {
         let g = dev.lock();
         effective_frame_interval(&g.formats, &g.format, g.frame_interval)
@@ -2278,9 +2104,6 @@ fn g_parm(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
 /// `EBUSY` while streaming: the interval is part of the committed stream
 /// parameters, as on Linux.
 fn s_parm(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
-    if rd_u32(b, 0) != V4L2_BUF_TYPE_VIDEO_CAPTURE {
-        return errno(EINVAL);
-    }
     // capture.timeperframe sits at offset 12 (capability, capturemode).
     let requested = fract_to_interval(rd_u32(b, 12), rd_u32(b, 16));
     let fract = {
@@ -2748,9 +2571,6 @@ fn frame_dims(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) -> (u32, u32) {
 /// `VIDIOC_CROPCAP`: the camera does not crop, so `bounds == defrect ==` the
 /// full frame and the pixel aspect ratio is 1:1.
 fn cropcap(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
-    if rd_u32(b, 0) != V4L2_BUF_TYPE_VIDEO_CAPTURE {
-        return errno(EINVAL);
-    }
     let (w, h) = frame_dims(dev);
     wr_rect(b, 4, 0, 0, w, h); // bounds
     wr_rect(b, 20, 0, 0, w, h); // defrect
@@ -2759,41 +2579,17 @@ fn cropcap(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     0
 }
 
-/// `VIDIOC_G_CROP`: the crop rectangle is always the full frame.
-fn g_crop(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
-    if rd_u32(b, 0) != V4L2_BUF_TYPE_VIDEO_CAPTURE {
-        return errno(EINVAL);
-    }
-    let (w, h) = frame_dims(dev);
-    wr_rect(b, 4, 0, 0, w, h);
-    0
-}
-
-/// `VIDIOC_S_CROP`: accepted but a no-op (no hardware cropping).
-fn s_crop(b: &[u8]) -> u64 {
-    if rd_u32(b, 0) != V4L2_BUF_TYPE_VIDEO_CAPTURE {
-        return errno(EINVAL);
-    }
-    0
-}
-
-/// `VIDIOC_G_SELECTION`: every target resolves to the full frame.
+/// `uvc_ioctl_g_selection`: what a camera could crop, which is the whole
+/// frame. It crops nothing, so there is no crop rectangle to ask for.
 fn g_selection(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
-    if rd_u32(b, 0) != V4L2_BUF_TYPE_VIDEO_CAPTURE {
+    if !matches!(
+        rd_u32(b, 4),
+        V4L2_SEL_TGT_CROP_DEFAULT | V4L2_SEL_TGT_CROP_BOUNDS
+    ) {
         return errno(EINVAL);
     }
     let (w, h) = frame_dims(dev);
     wr_rect(b, 12, 0, 0, w, h); // r
-    0
-}
-
-/// `VIDIOC_S_SELECTION`: clamp to the full frame (no cropping) and echo it back.
-fn s_selection(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
-    if rd_u32(b, 0) != V4L2_BUF_TYPE_VIDEO_CAPTURE {
-        return errno(EINVAL);
-    }
-    let (w, h) = frame_dims(dev);
-    wr_rect(b, 12, 0, 0, w, h);
     0
 }
 
@@ -2818,7 +2614,10 @@ fn g_input(b: &mut [u8]) -> u64 {
     0
 }
 
-fn s_input(b: &mut [u8]) -> u64 {
+fn s_input(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
+    if !dev.lock().buffers.is_empty() {
+        return errno(EBUSY);
+    }
     if rd_u32(b, 0) != 0 {
         return errno(EINVAL);
     }
